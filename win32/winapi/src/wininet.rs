@@ -19,6 +19,7 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 /// INTERNET_PROXY_INFO { INTERNET_OPEN_TYPE_DIRECT, no proxy, no bypass list }: what Wine
 /// reports with no proxy configured. Halo asks this when it lists internet games (0x571d37) and
 /// uses a proxy only if one is named. Other options and handles: FALSE.
+// provenance: wine-informed dlls/wininet/internet.c InternetQueryOptionA (LGPL-2.1-or-later)
 // Wine: dlls/wininet/internet.c:3276-3295 InternetQueryOptionA (a handle it doesn't know:
 // ERROR_INVALID_HANDLE, checked first), query_global_option:2920 (PROXY: no proxy).
 #[win32_derive::dllexport]
@@ -94,7 +95,24 @@ mod tests {
             len
         ));
         assert_eq!(ctx.memory.read::<u32>(len), 12);
-        // Another option: FALSE, logged (faked.rs).
+        // provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/wininet_oracle.c)
+        // The boundary (Wine 12.0-rc1: deusex-web tools/wine_oracle/wininet_oracle.c): exactly
+        // 12 bytes is TRUE; 11, or no buffer, FALSE with ERROR_INSUFFICIENT_BUFFER and 12.
+        // Found by: mutation (have < 12 -> <= survived).
+        for (have, buffer, ok) in [(12, buf, true), (11, buf, false), (0, 0, false)] {
+            ctx.memory.write::<u32>(len, have);
+            crate::kernel32::set_last_error(0xdead_beef);
+            assert_eq!(
+                InternetQueryOptionA(&mut ctx, 0, INTERNET_OPTION_PROXY, buffer, len),
+                ok,
+                "{have} bytes"
+            );
+            assert_eq!(ctx.memory.read::<u32>(len), 12);
+            if !ok {
+                assert_eq!(crate::kernel32::last_error(), ERROR_INSUFFICIENT_BUFFER);
+            }
+        }
+        // Another option or a handle: FALSE, logged (faked.rs).
         ctx.memory.write::<u32>(len, 0x3ff);
         assert!(!InternetQueryOptionA(&mut ctx, 0, 50, buf, len));
         assert_eq!(crate::kernel32::last_error(), ERROR_INTERNET_INVALID_OPTION);

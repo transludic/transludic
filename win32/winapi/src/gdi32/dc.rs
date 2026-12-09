@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// rop2_pixel's ROP2 table and the rop2_modes test carry data from Wine
+// (dlls/win32u/dibdrv/objects.c, LGPL-2.1-or-later); the rest is Apache-2.0.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::sync::Arc;
 
 use runtime::Context;
@@ -5,7 +9,6 @@ use runtime::Context;
 use crate::{
     HANDLE, POINT, Ptr,
     gdi32::{self, Bitmap, COLORREF, HBITMAP, HGDIOBJ, HPEN, Pen, State},
-    stub,
 };
 
 pub type HDC = HANDLE;
@@ -46,6 +49,15 @@ pub struct DC {
     pub break_rem: i32,
     /// The window a window DC (GetDC, BeginPaint) draws into: drawing marks its pixels dirty.
     pub hwnd: u32,
+    /// The mapping mode and the window/viewport origins and extents (mapping.rs).
+    pub mapping: super::Mapping,
+    /// A DC of the display (CreateDC("DISPLAY"), GetDC(NULL)): OBJ_DC, not OBJ_MEMDC.
+    pub display: bool,
+    /// The miter limit (Wine: dlls/win32u/dc.c set_initial_dc_state, 10.0).
+    pub miter_limit: f32,
+    /// SetStretchBltMode's mode, which StretchBlt shrinks by (Wine: dlls/win32u/dc.c
+    /// set_initial_dc_state, BLACKONWHITE).
+    pub stretch_mode: i32,
 }
 
 impl DC {
@@ -65,6 +77,10 @@ impl DC {
             break_extra: 0,
             break_rem: 0,
             hwnd: 0,
+            mapping: super::Mapping::default(),
+            display: false,
+            miter_limit: 10.0,
+            stretch_mode: super::BLACKONWHITE,
         }
     }
 
@@ -98,9 +114,54 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
     }
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn DeleteDC(_ctx: &mut Context, _hdc: HDC) -> bool {
-    stub!(true)
+/// Wine: dlls/gdi32/dc.c DeleteDC (get_dc_attr: an unknown DC is FALSE with
+/// ERROR_INVALID_HANDLE) and dlls/win32u/dc.c DC_DeleteObject. A window's DC (GetDC) goes too:
+/// win32u/dce.c delete_dce frees a cached DCE (only a CS_OWNDC/CS_CLASSDC one is refused, and
+/// ours are all cached).
+#[win32_derive::dllexport]
+pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
+    if gdi32::lock().dcs.remove(hdc).is_none() {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    true
+}
+
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+/// Wine: dlls/win32u/dc.c NtGdiGetMiterLimit (a null `limit` is fine).
+#[win32_derive::dllexport]
+pub fn GetMiterLimit(ctx: &mut Context, hdc: HDC, plimit: u32) -> bool {
+    let Some(limit) = gdi32::lock().dcs.get(hdc).map(|dc| dc.miter_limit) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    if plimit != 0 {
+        ctx.memory.write::<f32>(plimit, limit);
+    }
+    true
+}
+
+/// Wine: dlls/gdi32/dc.c SetMiterLimit (below 1.0: FALSE, the limit kept) and
+/// dlls/win32u/dc.c NtGdiSetMiterLimit (the old limit out when asked).
+#[win32_derive::dllexport]
+pub fn SetMiterLimit(ctx: &mut Context, hdc: HDC, limit: f32, pold: u32) -> bool {
+    let mut gdi = gdi32::lock();
+    let Some(dc) = gdi.dcs.get_mut(hdc) else {
+        drop(gdi);
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    if limit < 1.0 {
+        return false;
+    }
+    let old = std::mem::replace(&mut dc.miter_limit, limit);
+    drop(gdi);
+    if pold != 0 {
+        ctx.memory.write::<f32>(pold, old);
+    }
+    true
 }
 
 #[win32_derive::dllexport]
@@ -108,7 +169,7 @@ pub fn GetLayout(_ctx: &mut Context, _hdc: HDC) -> u32 {
     0 // LTR
 }
 
-#[derive(Debug, win32_derive::ABIEnum)]
+#[derive(Debug, Clone, Copy, win32_derive::ABIEnum)]
 pub enum R2 {
     BLACK = 1,
     NOTMERGEPEN = 2,
@@ -128,17 +189,167 @@ pub enum R2 {
     WHITE = 16,
 }
 
+/// Wine: dlls/gdi32/dc.c SetROP2: a mode outside R2_BLACK..R2_WHITE is 0 with
+/// ERROR_INVALID_PARAMETER; an unknown DC is 0 (get_dc_attr: ERROR_INVALID_HANDLE).
 #[win32_derive::dllexport]
-pub fn SetROP2(_ctx: &mut Context, hdc: HDC, rop2: R2) -> i32 {
+pub fn SetROP2(_ctx: &mut Context, hdc: HDC, rop2: Result<R2, u32>) -> i32 {
+    let Ok(rop2) = rop2 else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
     let mut state = gdi32::lock();
-    let dc = state.dcs.get_mut(hdc).unwrap();
+    let Some(dc) = state.dcs.get_mut(hdc) else {
+        drop(state);
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
     std::mem::replace(&mut dc.rop2, rop2) as i32
 }
 
-fn ascending(a: i32, b: i32) -> std::ops::RangeInclusive<i32> {
-    if a < b { a..=b } else { b..=a }
+/// One pixel (R, G, B, A bytes) of a line in ROP2 mode `rop2`. The mode's number less one is
+/// its truth table over pen bit P and destination bit D (bit 2P+D): Wine's table of the 16
+/// ROP2s (dlls/win32u/dibdrv/objects.c, the comment above rop2_and_array, and
+/// calc_and_xor_masks). The alpha byte stays opaque, as COLORREF::to_pixel's.
+// provenance: wine-data dlls/win32u/dibdrv/objects.c rop2_and_array, rop2_xor_array (the ROP2 truth table) (LGPL-2.1-or-later)
+fn rop2_pixel(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    let t = (rop2 as u32).wrapping_sub(1) & 0xf;
+    let bit = |p: u8, d: u8| -> u8 {
+        let mut v = 0u8;
+        if t & 1 != 0 {
+            v |= !p & !d;
+        }
+        if t & 2 != 0 {
+            v |= !p & d;
+        }
+        if t & 4 != 0 {
+            v |= p & !d;
+        }
+        if t & 8 != 0 {
+            v |= p & d;
+        }
+        v
+    };
+    let [pr, pg, pb, _] = pen;
+    let [dr, dg, db, _] = dst;
+    [bit(pr, dr), bit(pg, dg), bit(pb, db), 0xff]
 }
 
+/// The first `i` in `a..b` where `pred` holds, `b` if none: `pred` is false, then true, over the
+/// range (a binary search). (The values here are far inside i128: its arithmetic saturates
+/// only so that no step can panic.)
+fn first_true(mut a: i128, mut b: i128, pred: impl Fn(i128) -> bool) -> i128 {
+    while a < b {
+        let m = a.saturating_add(b.saturating_sub(a) >> 1);
+        if pred(m) {
+            b = m
+        } else {
+            a = m.saturating_add(1)
+        }
+    }
+    a
+}
+
+/// Calls `plot` for each point of the line from `from` to `to` that lies in the `w` x `h`
+/// bitmap, `to` itself left out (Windows and Wine draw lines without their last pixel):
+/// Bresenham, as Wine's dibdrv (dlls/win32u/dibdrv/objects.c solid_pen_line,
+/// bres_line_with_bias). Like Wine, which clips the line to the clip region before stepping
+/// along it (objects.c clip_line), only the visible run is walked: the work is bounded by the
+/// bitmap, not by the program's coordinates (a LineTo to (0x7fffffff, 1) steps at most `w`
+/// points). Divergence: Wine breaks ties by its octant bias (objects.c get_bias); this rounds
+/// half down in every octant, so a line through an exact midpoint may take the other of its two
+/// pixels there.
+// provenance: wine-informed dlls/win32u/dibdrv/objects.c solid_pen_line, bres_line_with_bias, clip_line
+fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl FnMut(i64, i64)) {
+    let (x0, y0) = (from.x as i128, from.y as i128);
+    let (dx, dy) = (
+        (to.x as i128).saturating_sub(x0),
+        (to.y as i128).saturating_sub(y0),
+    );
+    let (ax, ay) = (dx.saturating_abs(), dy.saturating_abs());
+    // Step i (0 <= i < major) along the major axis; the minor axis has moved k(i) =
+    // ceil((i * minor - major / 2) / major) steps by then (0 while that is negative): the
+    // error term starting at major / 2, less minor each step, plus major at each minor step.
+    let (major, minor, m0, n0, sm, sn, mlim, nlim) = if ax >= ay {
+        (
+            ax,
+            ay,
+            x0,
+            y0,
+            dx.signum(),
+            dy.signum(),
+            w as i128,
+            h as i128,
+        )
+    } else {
+        (
+            ay,
+            ax,
+            y0,
+            x0,
+            dy.signum(),
+            dx.signum(),
+            h as i128,
+            w as i128,
+        )
+    };
+    if major == 0 {
+        return;
+    }
+    let half = major >> 1;
+    let k = |i: i128| -> i128 {
+        let e = i.saturating_mul(minor).saturating_sub(half);
+        if e <= 0 {
+            0
+        } else {
+            // (major > 0 here.)
+            e.saturating_add(major.saturating_sub(1))
+                .checked_div(major)
+                .unwrap_or(0)
+        }
+    };
+    // The steps whose major coordinate m0 + sm * i is in 0..mlim.
+    let (mut lo, mut hi) = if sm > 0 {
+        (m0.saturating_neg(), mlim.saturating_sub(m0))
+    } else {
+        (
+            m0.saturating_sub(mlim).saturating_add(1),
+            m0.saturating_add(1),
+        )
+    };
+    lo = lo.max(0);
+    hi = hi.min(major);
+    if lo >= hi {
+        return;
+    }
+    // ... and whose minor coordinate n0 + sn * k(i) is in 0..nlim: k never decreases, so these
+    // are one run of steps.
+    let n = |i: i128| n0.saturating_add(sn.saturating_mul(k(i)));
+    match sn {
+        0 if !(0..nlim).contains(&n0) => return,
+        0 => {}
+        1 => {
+            let (l, h) = (
+                first_true(lo, hi, |i| n(i) >= 0),
+                first_true(lo, hi, |i| n(i) >= nlim),
+            );
+            (lo, hi) = (l, h);
+        }
+        _ => {
+            let (l, h) = (
+                first_true(lo, hi, |i| n(i) < nlim),
+                first_true(lo, hi, |i| n(i) < 0),
+            );
+            (lo, hi) = (l, h);
+        }
+    }
+    for i in lo..hi {
+        let (m, n) = (m0.saturating_add(sm.saturating_mul(i)), n(i));
+        let (x, y) = if ax >= ay { (m, n) } else { (n, m) };
+        plot(x as i64, y as i64);
+    }
+}
+
+// provenance: wine-informed dlls/gdi32/painting.c LineTo, dlls/win32u/dibdrv/objects.c solid_pen_line
 #[win32_derive::dllexport]
 pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     let mut state = gdi32::lock();
@@ -157,31 +368,10 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         return true;
     }
 
-    // The mixes drawn: R2_COPYPEN, R2_BLACK, R2_WHITE; R2_NOP draws nothing. Others draw
-    // nothing either (faked).
-    let color = match dc.rop2 {
-        R2::COPYPEN => Some(dc.pen.1.0),
-        R2::WHITE => Some(COLORREF::from_rgb(0xff, 0xff, 0xff)),
-        R2::BLACK => Some(COLORREF::from_rgb(0, 0, 0)),
-        R2::NOP => None,
-        _ => {
-            crate::faked::faked!(
-                "gdi32",
-                "LineTo with a ROP2 mix other than COPYPEN, BLACK, WHITE, NOP: nothing drawn"
-            );
-            None
-        }
-    };
+    // Every ROP2 mix, as Wine's dibdrv applies it (rop2_pixel); R2_NOP leaves the pixels.
+    let (pen, rop2) = (dc.pen.1.0.to_pixel(), dc.rop2);
     let from = dc.pos;
     dc.pos = POINT { x, y };
-    let Some(color) = color else {
-        return true;
-    };
-    if x != from.x && y != from.y {
-        // Only axis-aligned lines are drawn.
-        crate::faked::faked!("gdi32", "LineTo of a diagonal line: nothing drawn");
-        return true;
-    }
     // (Like Windows, the end point itself isn't drawn; points outside the bitmap are clipped.)
     let (w, h, stride) = (
         bitmap.width as i64,
@@ -189,28 +379,19 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         bitmap.stride() as i64,
     );
     let pixels = bitmap.pixels_mut(&mut ctx.memory);
-    let points: Vec<(i32, i32)> = if x == from.x {
-        ascending(from.y, y).map(|py| (x, py)).collect()
-    } else {
-        ascending(from.x, x).map(|px| (px, y)).collect()
-    };
-    for (px, py) in points {
-        if (px, py) == (x, y) || !(0..w).contains(&(px as i64)) || !(0..h).contains(&(py as i64)) {
-            continue;
-        }
-        let i = (py as i64)
+    for_each_line_point(from, POINT { x, y }, w, h, |px, py| {
+        let i = py
             .saturating_mul(stride)
-            .saturating_add((px as i64).saturating_mul(4));
+            .saturating_add(px.saturating_mul(4));
         if let Some(dst) = usize::try_from(i)
             .ok()
             .and_then(|i| pixels.get_mut(i..))
             .and_then(|p| p.get_mut(..4))
+            .and_then(|d| <&mut [u8; 4]>::try_from(d).ok())
         {
-            for (d, s) in dst.iter_mut().zip(color.to_pixel()) {
-                *d = s;
-            }
+            *dst = rop2_pixel(rop2, pen, *dst);
         }
-    }
+    });
     true
 }
 
@@ -238,4 +419,97 @@ pub fn SetLayout(_ctx: &mut Context, _hdc: HDC, _l: u32 /* DC_LAYOUT */) -> u32 
 pub fn SetPixel(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _color: COLORREF) -> COLORREF {
     log::warn!("SetPixel: not drawn");
     _color
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    /// The ROP2 modes as Wine's table of them (dlls/win32u/dibdrv/objects.c, above
+    /// rop2_and_array): COPYPEN is P, XORPEN P ^ D, NOT ~D, BLACK 0, WHITE 1, NOP D,
+    /// MASKPEN P & D, MERGEPEN P | D, NOTCOPYPEN ~P.
+    // provenance: wine-data dlls/win32u/dibdrv/objects.c (the ROP2 table's comment) (LGPL-2.1-or-later)
+    #[test]
+    fn rop2_modes() {
+        let (p, d) = ([0xf0, 0x0f, 0xff, 0xff], [0xcc, 0xcc, 0x00, 0x12]);
+        assert_eq!(rop2_pixel(R2::COPYPEN, p, d), [0xf0, 0x0f, 0xff, 0xff]);
+        assert_eq!(rop2_pixel(R2::XORPEN, p, d), [0x3c, 0xc3, 0xff, 0xff]);
+        assert_eq!(rop2_pixel(R2::NOT, p, d), [0x33, 0x33, 0xff, 0xff]);
+        assert_eq!(rop2_pixel(R2::BLACK, p, d), [0, 0, 0, 0xff]);
+        assert_eq!(rop2_pixel(R2::WHITE, p, d), [0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(rop2_pixel(R2::NOP, p, d), [0xcc, 0xcc, 0x00, 0xff]);
+        assert_eq!(rop2_pixel(R2::MASKPEN, p, d), [0xc0, 0x0c, 0x00, 0xff]);
+        assert_eq!(rop2_pixel(R2::MERGEPEN, p, d), [0xfc, 0xcf, 0xff, 0xff]);
+        assert_eq!(rop2_pixel(R2::NOTCOPYPEN, p, d), [0x0f, 0xf0, 0x00, 0xff]);
+    }
+
+    fn points(from: (i32, i32), to: (i32, i32), w: i64, h: i64) -> Vec<(i64, i64)> {
+        let mut v = Vec::new();
+        let (from, to) = (
+            POINT {
+                x: from.0,
+                y: from.1,
+            },
+            POINT { x: to.0, y: to.1 },
+        );
+        for_each_line_point(from, to, w, h, |x, y| v.push((x, y)));
+        v
+    }
+
+    /// Every step, without its end point (Wine's dibdrv draws lines without their last pixel),
+    /// in each direction; along an axis too.
+    #[test]
+    fn line_steps() {
+        assert_eq!(points((0, 0), (3, 3), 10, 10), vec![(0, 0), (1, 1), (2, 2)]);
+        assert_eq!(points((3, 3), (0, 0), 10, 10), vec![(3, 3), (2, 2), (1, 1)]);
+        assert_eq!(points((1, 2), (1, 5), 10, 10), vec![(1, 2), (1, 3), (1, 4)]);
+        assert_eq!(points((4, 2), (1, 2), 10, 10), vec![(4, 2), (3, 2), (2, 2)]);
+        let p = points((0, 4), (4, 2), 10, 10);
+        assert_eq!(p.len(), 4);
+        assert_eq!(p.first(), Some(&(0, 4)));
+        assert!(
+            p.windows(2)
+                .all(|s| s[1].0 == s[0].0 + 1 && (2..=4).contains(&s[1].1))
+        );
+        assert!(points((2, 2), (2, 2), 10, 10).is_empty());
+    }
+
+    /// Clipping: only the points inside the bitmap, the same as stepping the whole line and
+    /// dropping the others.
+    #[test]
+    fn line_clipped_as_unclipped() {
+        for (from, to) in [
+            ((-5, -3), (12, 9)),
+            ((12, 1), (-7, 6)),
+            ((3, -9), (5, 14)),
+            ((9, 9), (-9, -2)),
+        ] {
+            let all = points(from, to, i64::MAX, i64::MAX);
+            let unclipped: Vec<_> = points(from, to, 1 << 40, 1 << 40);
+            assert_eq!(all, unclipped);
+            // (Points with negative coordinates aren't in any bitmap: shift into view to check.)
+            let shift = |(x, y): (i32, i32)| (x + 20, y + 20);
+            let full = points(shift(from), shift(to), 100, 100);
+            let want: Vec<_> = full
+                .iter()
+                .copied()
+                .filter(|&(x, y)| (20..28).contains(&x) && (20..26).contains(&y))
+                .map(|(x, y)| (x - 20, y - 20))
+                .collect();
+            assert_eq!(points(from, to, 8, 6), want, "{from:?} -> {to:?}");
+        }
+    }
+
+    /// A line to coordinates far outside the bitmap (a program's garbage): the work and the
+    /// points are bounded by the bitmap, not the coordinates (a list of the line's 2^31 points
+    /// was 16 GB).
+    #[test]
+    fn line_to_far_coordinates() {
+        let p = points((0, 0), (i32::MAX, 1), 4, 4);
+        assert_eq!(p, vec![(0, 0), (1, 0), (2, 0), (3, 0)]);
+        let p = points((i32::MIN, i32::MIN), (i32::MAX, i32::MAX), 3, 3);
+        assert_eq!(p, vec![(0, 0), (1, 1), (2, 2)]);
+        let p = points((2, i32::MAX), (2, i32::MIN), 4, 4);
+        assert_eq!(p, vec![(2, 3), (2, 2), (2, 1), (2, 0)]);
+    }
 }

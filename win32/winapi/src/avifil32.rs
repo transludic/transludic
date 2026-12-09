@@ -4,6 +4,7 @@
 //! a file that is missing fails as Wine's does; opening one that exists, or creating one, is
 //! refused with AVIERR_UNSUPPORTED through faked!. No AVI object is ever handed out, so every
 //! function taking one sees NULL (Wine's argument checks) or a pointer that isn't winapi's.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 

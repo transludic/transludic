@@ -19,14 +19,17 @@ const FILE: &str = "extern_builtins.local";
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed={VAR}");
+    // Either name (envvar: UTSUSHI_EXTERN_BUILTINS first).
+    for name in envvar::rerun_names(VAR) {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
     // The setting file may not exist, and a missing file would rerun this script, and so rebuild
     // winapi, on every build. The package's directory always exists: a change to any file in it
     // reruns the script and rebuilds winapi, as a change to its sources or Cargo.toml would anyway
     // (README.md is the one other file there).
     println!("cargo:rerun-if-changed={}", manifest.display());
 
-    let entries: Vec<(String, PathBuf)> = match std::env::var_os(VAR) {
+    let entries: Vec<(String, PathBuf)> = match envvar::var_os(VAR) {
         Some(v) => {
             let v = v.into_string().expect("THESEUS_EXTERN_BUILTINS: not UTF-8");
             v.split(':')

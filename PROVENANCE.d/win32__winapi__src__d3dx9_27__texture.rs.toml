@@ -1,0 +1,12 @@
+# win32/winapi/src/d3dx9_27/texture.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dx9_27/texture.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["replacement_format", "alpha_replacement_format", "check_texture_requirements", "check_cube_requirements", "check_volume_requirements", "load_level", "mip_filter_value", "texture_from_file", "D3DXLoadSurfaceFromFileInMemory", "load_surface_from_surface", "load_volume_from_px", "boxed", "load_volume_from_file", "D3DXLoadVolumeFromFileInMemory", "D3DXLoadVolumeFromFileA", "load_volume_from_volume", "filter_texture", "fill_texture", "save_texture"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/d3dx9_36/texture.c", "wine-12.0-rc1 dlls/d3dx9_36/surface.c", "wine-12.0-rc1 dlls/d3dx9_36/volume.c", "wine-12.0-rc1 dlls/d3dx9_36/core.c"]
+introduced_by = ["a6412a67"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; judgement: Wine texture.c volume.c core.c LGPL"

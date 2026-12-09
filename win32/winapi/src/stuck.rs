@@ -8,7 +8,7 @@
 use runtime::Context;
 
 pub fn start() {
-    let Some(secs) = std::env::var("THESEUS_STUCK")
+    let Some(secs) = envvar::var("THESEUS_STUCK")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
     else {

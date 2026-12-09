@@ -1,0 +1,13 @@
+# win32/winapi/src/gdi32/misc.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/misc.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["GetDeviceCaps"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/driver.c nulldrv GetDeviceCaps constants"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "the lane says wine-data; the provenance review read GetDeviceCaps as clean (its RASTERCAPS differs from Wine's): the more tainted class is kept, for the user"
+pending = "uicov-fixes"

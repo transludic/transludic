@@ -118,7 +118,7 @@ mod stats {
 
     pub fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("THESEUS_INTERP_STATS").is_some())
+        *ON.get_or_init(|| envvar::var_os("THESEUS_INTERP_STATS").is_some())
     }
 
     thread_local! {
@@ -431,6 +431,44 @@ fn note_entry(ctx: &Context, pc: u32) {
         let f: ReportFn = unsafe { std::mem::transmute(p) };
         f(pc, region);
     }
+}
+
+// ---- Translation gaps.
+
+/// Where tc met an instruction it couldn't translate (an operand form or instruction the code
+/// generators don't handle, typically in data decoded as code), its translation calls this
+/// with the instruction's address and tc's description instead of panicking: the interpreter
+/// runs from `pc` with a translated function's contract (`run`), so the caller returns what
+/// this returns. Reported once per address: a warning, and the `interp` report with region
+/// "gap" (telemetry, the bots). Where the interpreter can't take `pc` (THESEUS_INTERP=0,
+/// 64-bit or DOS code), it is a failure: `note_failure("translation-gap")` and a panic naming
+/// the instruction, which crash.rs reports.
+#[cold]
+#[inline(never)]
+pub fn translation_gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
+    let first = ENTERED
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashSet::new)
+        .insert(pc);
+    // run's own entry report would call it "image": this one is the gap's.
+    SEEN.with(|s| s.borrow_mut().insert(pc));
+    if first {
+        log::warn!("translation gap at {pc:#x} ({what}): interpreting");
+        let p = REPORT.load(Ordering::Relaxed);
+        if !p.is_null() {
+            let f: ReportFn = unsafe { std::mem::transmute(p) };
+            f(pc, "gap");
+        }
+    }
+    if accepts(ctx, pc) {
+        return run(ctx, pc);
+    }
+    crate::note_failure("translation-gap", pc);
+    panic!(
+        "translation gap at {pc:#x}: {what} (tc couldn't translate it, and the interpreter \
+         fallback can't run it here)"
+    );
 }
 
 // ---- Decoding.

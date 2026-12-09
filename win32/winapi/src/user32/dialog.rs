@@ -1,7 +1,8 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 use crate::{
-    Ptr, stub,
+    Ptr,
     user32::{HINSTANCE, HWND},
 };
 
@@ -126,6 +127,7 @@ fn parse_template(bytes: &[u8]) -> Option<Template> {
         r.skip(usize::from(extra))?;
         // #128 is BUTTON.
         if class.eq_ignore_ascii_case("#128") || class.eq_ignore_ascii_case("button") {
+            // provenance: wine-informed dlls/user32/dialog.c DIALOG_CreateControls32 (LGPL-2.1-or-later)
             // Each later default push button takes over from the one before (Wine:
             // dlls/user32/dialog.c:289-297 DIALOG_CreateControls32 sets the earlier back to
             // BS_PUSHBUTTON, and idResult to the new one's id).
@@ -335,13 +337,6 @@ pub fn SendDlgItemMessageA(
 #[win32_derive::dllexport]
 pub fn IsDlgButtonChecked(_ctx: &mut Context, _hDlg: HWND, _nIDButton: i32) -> u32 {
     0 // BST_UNCHECKED: no such control
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn GetDlgItem(_ctx: &mut Context, _hDlg: HWND, _nIDDlgItem: i32) -> HWND {
-    // Dialog boxes are stubbed out (see DialogBoxParamA), so there are no
-    // controls to find.
-    stub!(HWND::null())
 }
 
 #[win32_derive::dllexport]

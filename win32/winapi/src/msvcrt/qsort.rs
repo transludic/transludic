@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// The sort is a port of FreeBSD libc (the notice below); the rest is Apache-2.0.
+// See NOTICE and doc/LICENSING.md.
+
 //! qsort over guest memory, with the program's comparator.
 //!
 //! Provenance: a Rust port of FreeBSD libc's lib/libc/stdlib/qsort.c (Bentley & McIlroy's
@@ -49,6 +53,7 @@ impl Sorter<'_> {
         call_cdecl(self.ctx, self.cmp, &[a, b])
     }
 
+    // provenance-begin: other-BSD-3-Clause FreeBSD libc (freebsd-ltp/fbsd-src/lib/libc) stdlib/qsort.c swapfunc (56-65), med3 (81-90), local_qsort (104-198) (BSD-3-Clause)
     /// Swap `n` bytes at `a` and `b` (swapfunc; vecswap when n may be 0).
     fn swap(&mut self, a: u32, b: u32, n: u32) {
         let m = &mut self.ctx.memory;
@@ -174,8 +179,10 @@ impl Sorter<'_> {
             return;
         }
     }
+    // provenance-end
 }
 
+// provenance: other-BSD-3-Clause lib/libc/stdlib/qsort.c [qsort] (BSD-3-Clause)
 #[win32_derive::dllexport(cdecl)]
 pub fn qsort(ctx: &mut Context, base: u32, nmemb: u32, size: u32, compar: u32) {
     if size == 0 {

@@ -8,7 +8,8 @@
 # The fixture win32/tests/exthello and this mechanism's own docs are exempt.
 # Usage: extern-builtins-check.sh [--strict]   (--strict: exit 1 on a warning, for a
 # pre-commit hook; build-wasm.sh runs it without). Reads the same setting as winapi's build.rs:
-# THESEUS_EXTERN_BUILTINS if set, else win32/winapi/extern_builtins.local.
+# UTSUSHI_EXTERN_BUILTINS if set, else THESEUS_EXTERN_BUILTINS (the old name) if set, else
+# win32/winapi/extern_builtins.local.
 set -uo pipefail
 strict=0; [ "${1:-}" = --strict ] && strict=1
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null) || exit 0
@@ -20,7 +21,10 @@ warn() { echo "extern-builtins-check: warning: $*" >&2; warnings=$((warnings + 1
 
 # The configured directories (as build.rs reads them).
 dirs=()
-if [ -n "${THESEUS_EXTERN_BUILTINS+set}" ]; then
+if [ -n "${UTSUSHI_EXTERN_BUILTINS+set}" ]; then
+  IFS=: read -ra entries <<< "$UTSUSHI_EXTERN_BUILTINS"
+  base=/
+elif [ -n "${THESEUS_EXTERN_BUILTINS+set}" ]; then
   IFS=: read -ra entries <<< "$THESEUS_EXTERN_BUILTINS"
   base=/
 else
