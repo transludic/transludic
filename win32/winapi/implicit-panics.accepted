@@ -19,9 +19,7 @@ advapi32.rs::SetSecurityDescriptorDacl::arith::pSecurityDescriptor+2 2
 advapi32.rs::SetSecurityDescriptorGroup::arith::pSecurityDescriptor+8 1
 advapi32.rs::SetSecurityDescriptorOwner::arith::pSecurityDescriptor+4 1
 advapi32.rs::registry::create::arith::r.next+=1 1
-advapi32.rs::registry::load::explicit::panic!("THESEUS_REGISTRY{path}:{e}") 1
 advapi32.rs::registry::open::arith::r.next+=1 1
-advapi32.rs::registry::with::unwrap::REGISTRY.lock().unwrap() 1
 advapi32.rs::sid_len::arith::8+4*count 1
 bitmap_format.rs::BITMAPCOREHEADER::stride::arith::(((self.bcWidth*self.bcBitCount)asusize)+31) 1
 bitmap_format.rs::BITMAPINFOHEADER::stride::arith::((self.biWidthasusize*self.biBitCountasusize)+31) 1
@@ -2108,11 +2106,7 @@ kernel32/dll.rs::copy_module_path::arith::sizeasusize-1 1
 kernel32/dll.rs::copy_module_path::slice::units[..n] 1
 kernel32/dll.rs::normalize_module_name::unwrap::name.rsplit(['\\','/']).next().unwrap() 1
 kernel32/dll.rs::warn_once::unwrap::SEEN.lock().unwrap() 1
-kernel32/env.rs::GetEnvironmentStrings::slice::_ctx.memory[addr..][..2] 1
-kernel32/env.rs::GetEnvironmentStringsW::guest-mem::ctx.memory[addr..][..4] 1
 kernel32/env.rs::GetEnvironmentVariableA::arith::b.len()asu32+1 1
-kernel32/env.rs::env_get::unwrap::SET_VARS.lock().unwrap() 1
-kernel32/env.rs::env_set::unwrap::SET_VARS.lock().unwrap() 1
 kernel32/event.rs::ReleaseMutex::arith::m.count-=1 1
 kernel32/event.rs::ReleaseSemaphore::arith::s.count+=lReleaseCount 1
 kernel32/event.rs::ReleaseSemaphore::arith::s.countasu64+lReleaseCountasu64 1
@@ -2140,9 +2134,6 @@ kernel32/extra.rs::GetSystemInfo::arith::p+32 1
 kernel32/extra.rs::GetSystemInfo::arith::p+34 1
 kernel32/extra.rs::GetSystemInfo::arith::p+4 1
 kernel32/extra.rs::GetSystemInfo::arith::p+8 1
-kernel32/extra.rs::GetVersionExW::arith::p+20 1
-kernel32/extra.rs::GetVersionExW::arith::p+4+4*iasu32 1
-kernel32/extra.rs::GlobalMemoryStatus::arith::lpBuffer+4*iasu32 1
 kernel32/extra.rs::LocalFileTimeToFileTime::arith::-host::wall_clock().1 1
 kernel32/extra.rs::MulDiv::arith::-q 1
 kernel32/extra.rs::MulDiv::arith::d.abs()/2 1
@@ -2218,22 +2209,6 @@ kernel32/misc.rs::virtual_alloc_at::arith::(addrasu64+dwSize.max(1)asu64+0xfff) 
 kernel32/misc.rs::virtual_alloc_at::arith::(clean_from-folded) 1
 kernel32/misc.rs::virtual_alloc_at::arith::(end-baseasu64) 1
 kernel32/misc.rs::virtual_alloc_at::slice::mem[base..][..n] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-kernel32/nls.rs::GetStringTypeA::arith::ctx.memory.read_cstr(lpSrcStr.addr).len()+1 1
-kernel32/nls.rs::GetStringTypeA::arith::lpCharType.addr+i*2 1
-kernel32/nls.rs::GetStringTypeA::arith::lpSrcStr.addr+i 1
-kernel32/nls.rs::GetStringTypeW::arith::lpCharType.addr+i*2 1
-kernel32/nls.rs::GetStringTypeW::arith::lpSrcStr.addr+i*2 1
-kernel32/nls.rs::GetStringTypeW::arith::lpSrcStr.addr+n*2 1
-kernel32/nls.rs::GetStringTypeW::arith::n+1 1
-kernel32/nls.rs::GetStringTypeW::arith::n+=1 1
-kernel32/nls.rs::LCMapStringA::arith::ctx.memory.read_cstr(lpSrcStr.addr).len()asu32+1 1
-kernel32/nls.rs::LCMapStringA::arith::lpDestStr.addr+i 1
-kernel32/nls.rs::LCMapStringA::arith::lpSrcStr.addr+i 1
-kernel32/nls.rs::LCMapStringW::arith::lpDestStr.addr+i*2 1
-kernel32/nls.rs::LCMapStringW::arith::lpSrcStr.addr+i*2 1
-kernel32/nls.rs::LCMapStringW::arith::lpSrcStr.addr+n*2 1
-kernel32/nls.rs::LCMapStringW::arith::n+1 1
-kernel32/nls.rs::LCMapStringW::arith::n+=1 1
 kernel32/nls.rs::MultiByteToWideChar::arith::lpWideCharStr.addr+2*iasu32 1
 kernel32/nls.rs::MultiByteToWideChar::slice::out[..n] 1
 kernel32/nls.rs::WideCharToMultiByte::arith::lpWideCharStr.addr+2*i 1
@@ -2315,7 +2290,6 @@ kernel32/seh.rs::seh_after_handler::explicit::panic!("handlercontinuedanoncontin
 kernel32/seh.rs::write_context::arith::at+o 2
 kernel32/state.rs::init_state::unwrap::STATE.lock().unwrap() 1
 kernel32/state.rs::mappings::unwrap::MAPPINGS.lock().unwrap() 1
-kernel32/strings.rs::read_counted_w::arith::addr+=2 2
 kernel32/sync.rs::InitializeCriticalSection::arith::lpCriticalSection+4 1
 kernel32/sync.rs::InitializeCriticalSection::arith::lpCriticalSection+4*i 1
 kernel32/sync.rs::LeaveCriticalSection::arith::cs+CS_OWNER 2
@@ -2401,11 +2375,6 @@ kernel32/vista.rs::GetProcessTimes::arith::host::host().time()asu64*10_000 1
 kernel32/vista.rs::GetStartupInfoW::guest-mem::ctx.memory[lpStartupInfo..][..68] 1
 kernel32/vista.rs::GetTempPathA::arith::s.len()+1 1
 kernel32/vista.rs::GetTempPathA::arith::s.len()asu32+1 1
-kernel32/vista.rs::GlobalMemoryStatusEx::arith::2*total 1
-kernel32/vista.rs::GlobalMemoryStatusEx::arith::3*total 1
-kernel32/vista.rs::GlobalMemoryStatusEx::arith::4*total 1
-kernel32/vista.rs::GlobalMemoryStatusEx::arith::lpBuffer+4 1
-kernel32/vista.rs::GlobalMemoryStatusEx::arith::lpBuffer+8+8*iasu32 1
 kernel32/vista.rs::LocalAlloc::slice::ctx.memory[ptr..][..uBytesasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 kernel32/vista.rs::MapViewOfFile::arith::addr+offsetasu32 1
 kernel32/vista.rs::MapViewOfFile::arith::total+=n 1
@@ -2413,7 +2382,6 @@ kernel32/vista.rs::MapViewOfFile::slice::ctx.memory[addr..][..lenasusize] 1 # bu
 kernel32/vista.rs::MapViewOfFile::slice::buf[total..] 1
 kernel32/vista.rs::MapViewOfFile::unwrap::VIEWS.lock().unwrap() 1
 kernel32/vista.rs::SizeofResource::unwrap::RESOURCE_SIZES.lock().unwrap() 1
-kernel32/vista.rs::UnmapViewOfFile::unwrap::VIEWS.lock().unwrap() 1
 kernel32/vista.rs::find_resource_addr::unwrap::RESOURCE_SIZES.lock().unwrap() 1
 kernel32/vista.rs::lstrcpynA::arith::i+=1 1
 kernel32/vista.rs::lstrcpynA::arith::iMaxLengthasu32-1 1
@@ -3570,10 +3538,6 @@ user32/wnd.rs::set_window_long::slice::w.extra[iasusize..iasusize+4] 1
 user32/wnd.rs::set_window_long::unwrap::r.try_into().unwrap() 1
 user32/wnd.rs::take_host_window::arith::(rect.bottom-rect.top) 1
 user32/wnd.rs::take_host_window::arith::(rect.right-rect.left) 1
-version.rs::GetFileVersionInfoA::arith::r.startasusize+n 1
-version.rs::VerQueryValueA::arith::pBlock+2 1
-version.rs::VerQueryValueA::arith::pBlock+40 1
-version.rs::version_resource::arith::start+res.len()asu32 1
 webgpu/native.rs::J::value::arith::*i+4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/native.rs::J::value::arith::*i+=1 11 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/native.rs::J::value::arith::*i+=4 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
