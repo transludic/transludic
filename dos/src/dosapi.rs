@@ -214,7 +214,7 @@ pub fn free(ctx: &mut Context) {
     }
 }
 
-// provenance: clean fact: INT 21h AH=4Ah resize memory block (RBIL INT 21/AH=4Ah); AX on success is the block's segment. Standard DOS behaviour, not taken from DOSBox (user, 2026-12-08; issue 0668)
+// provenance: clean fact: INT 21h AH=4Ah resize memory block; AX = the block's segment on success: value as observed (RBIL doesn't document it) (issue 0668)
 /// Resize memory (RBIL INT 21/AH=4Ah): the block at ES to BX paragraphs, in place; 08h with
 /// BX = the most it can have if the memory after it is in use, 09h if ES isn't a block.
 pub fn resize(ctx: &mut Context) {
@@ -263,7 +263,7 @@ fn mz(buf: &[u8]) -> Option<Mz> {
     })
 }
 
-// provenance: clean fact: INT 21h AX=4B03h load overlay (RBIL INT 21/AH=4Bh); AX and DX zero on success. Standard DOS behaviour, not taken from DOSBox (user, 2026-12-08; issue 0668)
+// provenance: clean fact: INT 21h AX=4B03h load overlay; AX and DX zero on success: value as observed (RBIL doesn't document it) (issue 0668)
 /// Load overlay (RBIL INT 21/AX=4B03h): DS:DX the file, ES:BX the parameter block (WORD the
 /// segment to load at, WORD the relocation factor). An MZ file's load image goes there, its
 /// relocations adjusted by the factor; another file is loaded whole, as it is. A missing file
