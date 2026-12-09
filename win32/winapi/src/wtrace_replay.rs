@@ -514,10 +514,12 @@ fn make_window(ctx: &mut Context) -> Option<u32> {
 
 /// Scratch for the COM recipes: out pointers, IIDs and descriptors (past the call arena).
 const COM_AT: u32 = 0x7800;
+// provenance-begin: wine-data/fact include/ddraw.h IID_IDirectDraw4, IID_IDirectDraw7 (Microsoft-defined GUIDs)
 const IID_IDIRECTDRAW4: [u8; 16] =
     *b"\x9a\x50\x59\x9c\xbd\x39\xd1\x11\x8c\x4a\x00\xc0\x4f\xd9\x30\xc5";
 const IID_IDIRECTDRAW7: [u8; 16] =
     *b"\xc0\x5e\xe6\x15\x9c\x3b\xd2\x11\xb9\x2f\x00\x60\x97\x97\xea\x5b";
+// provenance-end
 
 /// Call a creator whose last useful argument is an out pointer at COM_AT; the object (HRESULT 0
 /// and a pointer written), pushed on `made` as `iface`.
