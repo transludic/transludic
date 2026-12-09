@@ -830,6 +830,7 @@ fn wine_fixme_stubs_answer_invalidcall() {
 /// with a default-pool texture alive" checks); ours goes on, and says so through faked.rs
 /// ("differs"). Managed and system-memory resources, the device's own back buffer, a texture's
 /// levels and released objects don't block (none logged).
+// provenance: wine-data dlls/d3d9/tests/device.c test_reset (LGPL-2.1-or-later)
 #[test]
 fn reset_with_default_pool_resources_is_logged() {
     in_own_process(

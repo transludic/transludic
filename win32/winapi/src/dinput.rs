@@ -734,6 +734,7 @@ pub mod IDirectInputDevice {
     // Wine: dlls/dinput/device.c dinput_device_Acquire (an acquired device is left as it is),
     // keyboard.c keyboard_acquire/keyboard_unacquire (the device sees keys only while acquired):
     // the latch starts from the presses so far when the device becomes acquired, not at a repeat
+    // provenance: wine-informed dlls/dinput/device.c dinput_device_Acquire (LGPL-2.1-or-later)
     // Acquire, which some programs make before every read; that repeat is DI_NOEFFECT, as
     // Wine's (device.c:483-484).
     pub fn Acquire(_ctx: &mut Context, this: u32) -> u32 {

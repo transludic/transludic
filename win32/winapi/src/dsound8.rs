@@ -66,6 +66,7 @@ fn buffer_query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
             dsound::IDirectSoundBuffer::AddRef(ctx, this);
             this
         }
+        // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface (LGPL-2.1-or-later)
         // The 3D interfaces as dsound.rs's buffer QueryInterface answers them (Wine buffer.c:920-933:
         // a CTRL3D secondary's IDirectSound3DBuffer; IDirectSound3DListener only on the primary,
         // never on a secondary buffer).
@@ -766,6 +767,7 @@ pub mod IDirectSound3DBuffer {
 
     /// ULONG ()
     // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_AddRef
+    // provenance: wine-informed dlls/dsound/sound3d.c IDirectSound3DBufferImpl_AddRef/Release (LGPL-2.1-or-later)
     // (sound3d.c:406-417: its own count, ref3D.)
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
@@ -1119,6 +1121,7 @@ pub mod IDirectSound3DListener {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_QueryInterface
+    // provenance: wine-informed dlls/dsound/sound3d.c IDirectSound3DListenerImpl_QueryInterface/AddRef/Release (LGPL-2.1-or-later)
     // (sound3d.c:797-805: the primary buffer's QueryInterface: the buffer for IUnknown and
     // IDirectSoundBuffer, the listener again, E_NOINTERFACE (logged) for anything else.)
     #[win32_derive::dllexport]

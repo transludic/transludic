@@ -819,6 +819,7 @@ fn buffer_controls_as_wine_body() {
 /// dsound8.c IDirectSound8_test:71-84): IUnknown and IDirectSound give the object on both kinds;
 /// IDirectSound8 is E_NOINTERFACE on a DirectSoundCreate object, S_OK on a DirectSoundCreate8 one;
 /// a NULL out pointer is E_INVALIDARG (dsound.c:617-620).
+// provenance: wine-data dlls/dsound/tests/dsound.c IDirectSound_test (LGPL-2.1-or-later)
 #[test]
 fn direct_sound_query_interface() {
     in_own_process(
@@ -870,6 +871,7 @@ fn direct_sound_query_interface() {
 /// IDirectSound3DListener: its own count, and QueryInterface is the primary buffer's
 /// (ds3d.c:1199-1229: IDirectSoundBuffer gives the primary, released back to 1; the listener
 /// released to 0; an unknown IID refused).
+// provenance: wine-data dlls/dsound/tests/ds3d.c test_secondary (LGPL-2.1-or-later)
 #[test]
 fn ds3d_reference_counts() {
     in_own_process(concat!(module_path!(), "::ds3d_reference_counts"), || {
