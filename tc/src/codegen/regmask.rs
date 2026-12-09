@@ -88,13 +88,22 @@ fn inline_builtin(blocks: &HashMap<u32, Block>, i: &Instr) -> bool {
 
 /// Registers a system call may change.
 pub fn builtin_writes(name: &str) -> u8 {
-    const WHOLE_CONTEXT: [&str; 6] = [
+    // msvcrt's exception handling: _CxxThrowException and __RT* (which throw) raise and
+    // redirect; the frame handlers jump to catch and __except blocks with esp and ebp set;
+    // _EH_prolog sets ebp and esp; _local_unwind2/_global_unwind2 run handlers.
+    const WHOLE_CONTEXT: [&str; 12] = [
         "RaiseException",
         "RtlUnwind",
         "Unwind",
         "longjmp",
         "Context",
         "seh_",
+        "CxxThrowException",
+        "CxxFrameHandler",
+        "except_handler",
+        "_EH_prolog",
+        "_unwind",
+        "__RT",
     ];
     if WHOLE_CONTEXT.iter().any(|w| name.contains(w)) {
         ALL

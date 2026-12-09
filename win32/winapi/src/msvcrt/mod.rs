@@ -28,6 +28,9 @@ mod batch8_tests;
 #[cfg(test)]
 mod batch9_tests;
 mod cxx;
+mod cxx_eh;
+#[cfg(test)]
+mod cxx_eh_tests;
 mod heap;
 mod locale;
 mod math;
@@ -40,6 +43,7 @@ mod musl_data;
 mod path;
 pub(crate) mod printf;
 mod qsort;
+mod rtti;
 mod scanf;
 mod setjmp;
 mod startup;
@@ -50,10 +54,12 @@ mod string;
 #[cfg(test)]
 mod tests;
 mod time;
+mod undname;
 pub mod version;
 mod wide;
 
 pub use cxx::*;
+pub use cxx_eh::*;
 pub use heap::*;
 pub use locale::*;
 pub use math::*;
@@ -62,6 +68,7 @@ pub use msvcr71::*;
 pub use path::*;
 pub use printf::*;
 pub use qsort::*;
+pub use rtti::*;
 pub use scanf::*;
 pub use setjmp::*;
 pub use startup::*;
@@ -81,6 +88,13 @@ use crate::kernel32;
 /// msvcrt's variables (data exports): their import slots hold the variable's address (see
 /// crate::data_imports).
 pub const DATA_EXPORTS: &[&str] = &[
+    // msvcrt's classes' vtables (rtti.rs).
+    // provenance-begin: wine-data/fact dlls/msvcrt/msvcrt.spec (export names)
+    "??_7exception@@6B@",
+    "??_7bad_typeid@@6B@",
+    "??_7bad_cast@@6B@",
+    "??_7__non_rtti_object@@6B@",
+    // provenance-end
     "_acmdln",
     "_wcmdln",
     "__initenv",
@@ -294,6 +308,9 @@ fn call_cdecl(ctx: &mut Context, f: u32, args: &[u32]) -> i32 {
 /// it. None if msvcrt has no such variable.
 pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
     let ps = ptr_size(ctx);
+    if let Some(vt) = rtti::vtable_export(ctx, name) {
+        return Some(vt);
+    }
     Some(match name {
         "_acmdln" => {
             let cmd = kernel32::lock().command_line.command_line_8;
@@ -423,11 +440,6 @@ pub fn __doserrno(ctx: &mut Context) -> u32 {
 
 #[win32_derive::dllexport(cdecl)]
 pub fn _XcptFilter(_ctx: &mut Context) {
-    todo!()
-}
-
-#[win32_derive::dllexport(cdecl)]
-pub fn _except_handler3(_ctx: &mut Context) {
     todo!()
 }
 

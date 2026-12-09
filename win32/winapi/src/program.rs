@@ -495,6 +495,20 @@ pub fn run(
     blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));
     blocks.push((kernel32::SEH_AFTER_HANDLER, kernel32::seh_after_handler));
     blocks.push((kernel32::SEH_NESTED_HANDLER, kernel32::seh_nested_handler));
+    // msvcrt's C++ exception handling: a catch block's return, its nested-exception frame's
+    // handler, and type_info's vector deleting destructor (msvcrt/cxx_eh.rs, rtti.rs).
+    blocks.push((
+        crate::msvcrt::CXX_AFTER_CATCH,
+        crate::msvcrt::cxx_after_catch,
+    ));
+    blocks.push((
+        crate::msvcrt::CXX_CATCH_NESTED_HANDLER,
+        crate::msvcrt::cxx_catch_nested_handler,
+    ));
+    blocks.push((
+        crate::msvcrt::TYPE_INFO_VECTOR_DTOR,
+        crate::msvcrt::type_info_vector_dtor,
+    ));
     blocks.sort_by_key(|(a, _)| *a);
     blocks.dedup_by_key(|(a, _)| *a);
     let mut funcs: Vec<(u32, FuncFn)> = all.iter().flat_map(|m| m.funcs.iter().copied()).collect();
