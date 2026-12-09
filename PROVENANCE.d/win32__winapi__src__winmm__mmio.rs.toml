@@ -9,4 +9,4 @@ introduced_by = ["87785a5f"]
 found_by = "review"
 status = "tainted"
 replaced_by = {}
-note = "found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"
+note = "found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit; jksw4-fixes moves the mmio API (mmioDescend included) to winmm/mmio_wine.rs and leaves mmio.rs MCI only: drop this entry when jksw4 merges"
