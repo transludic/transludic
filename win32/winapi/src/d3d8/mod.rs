@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// ValidateVertexShader and ValidatePixelShader follow Wine's, with its message strings; the rest
+// is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3d8/d3d8_main.c:
+//   Copyright 2005 Oliver Stieber
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+
 //! Direct3D 8 (IDirect3D8, IDirect3DDevice8 and their resources) as a front end on the Direct3D 9
 //! device (d3d9/): one object model and one renderer for both, as Wine shares wined3d between its
 //! d3d8 and d3d9. Semantics follow Wine's d3d8 (dlls/d3d8, LGPL; read, not linked), cited at
@@ -302,6 +312,7 @@ pub fn D3D8GetSWInfo(_ctx: &mut Context) -> u32 {
     0
 }
 
+// provenance: wine-port dlls/d3d8/d3d8_main.c ValidateVertexShader/ValidatePixelShader done: label (lines 92-99, 137-144) (LGPL-2.1-or-later)
 /// The error text ValidateVertexShader/ValidatePixelShader hand back: a process heap string
 /// (empty unless the caller asked for errors), as Wine's HeapAlloc.
 fn validation_message(ctx: &mut Context, return_error: u32, errors: u32, message: &str) {
@@ -317,6 +328,7 @@ fn validation_message(ctx: &mut Context, return_error: u32, errors: u32, message
     ctx.memory.write::<u32>(errors, addr);
 }
 
+// provenance: wine-port dlls/d3d8/d3d8_main.c [ValidateVertexShader] (LGPL-2.1-or-later)
 /// ValidateVertexShader: the version only (vs 1.0 or 1.1, not past the caps'), as Wine's.
 /// Wine: dlls/d3d8/d3d8_main.c ValidateVertexShader (a FIXME: no validation beyond it).
 #[win32_derive::dllexport]
@@ -349,6 +361,7 @@ pub fn ValidateVertexShader(
     hr
 }
 
+// provenance: wine-port dlls/d3d8/d3d8_main.c [ValidatePixelShader] (LGPL-2.1-or-later)
 /// ValidatePixelShader: the version only (ps 1.0 to 1.4, not past the caps'), as Wine's.
 /// Wine: dlls/d3d8/d3d8_main.c ValidatePixelShader.
 #[win32_derive::dllexport]
@@ -636,6 +649,7 @@ fn in_gl(usage: u32) -> bool {
     usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0
 }
 
+// provenance: wine-informed dlls/d3d8/device.c d3d8_device_CopyRects (lines 1395-1480) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IDirect3DDevice8::CopyRects: rectangles of one surface copied to points of another of the
 /// same format, without stretching. Wine: dlls/d3d8/device.c d3d8_device_CopyRects (no depth
 /// stencil surfaces; the formats must match; no rects and no points copy the whole source; rects
@@ -935,6 +949,7 @@ fn make_object(
     if hr == S_OK { Ok(obj) } else { Err(hr) }
 }
 
+// provenance: wine-informed dlls/d3d8/shader.c d3d8_vertex_shader_init; dlls/d3d8/device.c d3d8_device_CreateVertexShader (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: d3d8_device_CreateVertexShader, d3d8_vertex_shader_init: the declaration converted (a
 /// d3d9 declaration), the byte code given its inputs' dcls (a d3d9 shader); a handle above
 /// VS_HIGHESTFIXEDFXF. Failures write a zero handle.

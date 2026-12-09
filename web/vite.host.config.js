@@ -3,6 +3,7 @@
 // variables (config.ts). public/ isn't used: it holds the dev server's game files.
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
+import { siteEnv } from "./siteenv.mjs";
 
 const site = resolve(import.meta.dirname, "site");
 
@@ -28,11 +29,11 @@ const noExeAssets = {
   },
 };
 
-/** THESEUS_SITE_SOURCEMAP_DIR=<dir> (coverage runs only: deusex-web tools/webcov.sh): source maps
+/** THESEUS_SITE_SOURCEMAP_DIR=<dir> (or UTSUSHI_SITE_SOURCEMAP_DIR, siteenv.mjs; coverage runs only: deusex-web tools/webcov.sh): source maps
  * are generated ("hidden": no sourceMappingURL in the modules) and moved out of the site into <dir>
  * as soon as they are written, at their paths in the site (assets/<module>.js.map). The site itself
  * never holds a map, so a publish from the same output can't carry one. */
-const mapsDir = process.env.THESEUS_SITE_SOURCEMAP_DIR;
+const mapsDir = siteEnv("SITE_SOURCEMAP_DIR");
 const mapsOut = {
   name: "theseus-maps-out",
   apply: "build",
@@ -54,12 +55,12 @@ export default defineConfig({
   worker: { plugins: () => (mapsDir ? [noExeAssets, mapsOut] : [noExeAssets]) }, // (worker.ts is built by the worker pipeline)
   // "/" for a site at its domain's root (Cloudflare Pages); "./" (THESEUS_SITE_BASE) for one
   // served from any path (GitHub Pages' /<repo>/): every URL in the pages and modules relative.
-  base: process.env.THESEUS_SITE_BASE ?? "/",
+  base: siteEnv("SITE_BASE") ?? "/",
   publicDir: resolve(site, "public"),
   cacheDir: resolve(import.meta.dirname, ".vite-host"),
   envDir: false,
   build: {
-    outDir: process.env.THESEUS_SITE_OUT ?? resolve(import.meta.dirname, "dist-host"),
+    outDir: siteEnv("SITE_OUT") ?? resolve(import.meta.dirname, "dist-host"),
     emptyOutDir: true,
     // Shown as is (no source maps): the page's code is open source anyway, but maps would carry paths.
     // A coverage run's build (THESEUS_SITE_SOURCEMAP_DIR) has them, outside the site (mapsOut).

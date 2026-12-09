@@ -1,5 +1,6 @@
 //! Interface for the host environment, for APIs like "create window" or "play sound".
 //! Implemented using SDL or web technologies.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![cfg_attr(
     all(target_family = "wasm", feature = "wasm_worker"),
@@ -350,10 +351,11 @@ pub fn report(kind: &str, json: &str) {
 }
 
 /// A configuration variable (THESEUS_CMDLINE, THESEUS_INPUT...): the environment natively;
-/// on the web, which has none, values the page sets with `set_env` before starting.
+/// on the web, which has none, values the page sets with `set_env` before starting. A
+/// THESEUS_X key is read as UTSUSHI_X first, then THESEUS_X (envvar::lookup).
 #[cfg(not(target_family = "wasm"))]
 pub fn env_var(key: &str) -> Option<String> {
-    std::env::var(key).ok()
+    envvar::var(key).ok()
 }
 
 #[cfg(target_family = "wasm")]
@@ -362,12 +364,19 @@ static ENV: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec:
 /// A configuration variable: the values the page set with `set_env` (see the native one).
 #[cfg(target_family = "wasm")]
 pub fn env_var(key: &str) -> Option<String> {
-    ENV.lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.clone()) // the last set wins
+    page_env_var(&ENV.lock().unwrap(), key)
+}
+
+/// `key` among `env`, the page's variables in the order set: the last set of a name wins, and
+/// a THESEUS_X key is read as UTSUSHI_X first, then THESEUS_X (envvar::lookup).
+#[cfg(any(target_family = "wasm", test))]
+fn page_env_var(env: &[(String, String)], key: &str) -> Option<String> {
+    envvar::lookup(key, |name| {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    })
 }
 
 #[cfg(target_family = "wasm")]
@@ -381,7 +390,7 @@ pub fn set_env(key: &str, value: &str) {
 /// Which winapi calls to trace, in the syntax `trace::init` parses.
 #[cfg(not(target_family = "wasm"))]
 pub fn trace_spec() -> String {
-    std::env::var("THESEUS_TRACE").unwrap_or_default()
+    envvar::var("THESEUS_TRACE").unwrap_or_default()
 }
 
 /// The web build has no environment to read a spec from, so the page sets one
@@ -445,6 +454,66 @@ pub fn random_bytes(buf: &mut [u8]) -> bool {
         std::fs::File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(buf))
             .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    fn page(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// The page's variables (web): the old name, the new name, the new one winning, the last
+    /// set winning within a name.
+    #[test]
+    fn page_env_var() {
+        let env = page(&[("THESEUS_CMDLINE", "a.exe"), ("UTSUSHI_CWD", "C:\\x")]);
+        assert_eq!(
+            super::page_env_var(&env, "THESEUS_CMDLINE").as_deref(),
+            Some("a.exe")
+        );
+        assert_eq!(
+            super::page_env_var(&env, "THESEUS_CWD").as_deref(),
+            Some("C:\\x")
+        );
+        assert_eq!(super::page_env_var(&env, "THESEUS_INPUT"), None);
+        let env = page(&[
+            ("UTSUSHI_SCREEN", "800x600"),
+            ("THESEUS_SCREEN", "640x480"),
+            ("THESEUS_TRACE", "a"),
+            ("THESEUS_TRACE", "b"),
+        ]);
+        assert_eq!(
+            super::page_env_var(&env, "THESEUS_SCREEN").as_deref(),
+            Some("800x600")
+        );
+        assert_eq!(
+            super::page_env_var(&env, "THESEUS_TRACE").as_deref(),
+            Some("b")
+        );
+    }
+
+    /// The process environment (native), with names no other test uses.
+    #[test]
+    fn env_var_native() {
+        // SAFETY: only this test touches these names.
+        unsafe {
+            std::env::set_var("THESEUS_HOST_ENV_SELFTEST_OLD", "1");
+            std::env::set_var("UTSUSHI_HOST_ENV_SELFTEST_NEW", "2");
+            std::env::set_var("THESEUS_HOST_ENV_SELFTEST_NEW", "1");
+        }
+        assert_eq!(
+            super::env_var("THESEUS_HOST_ENV_SELFTEST_OLD").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            super::env_var("THESEUS_HOST_ENV_SELFTEST_NEW").as_deref(),
+            Some("2")
+        );
+        assert_eq!(super::env_var("THESEUS_HOST_ENV_SELFTEST_NONE"), None);
     }
 }
 
@@ -522,6 +591,21 @@ pub fn load_code_module(index: usize) {
     wasm::load_code_module(index);
     #[cfg(not(target_family = "wasm"))]
     let _ = index;
+}
+
+/// Whether split code module `index` is callable in this thread, making it so only if that
+/// needs no download: it is instantiated here already, or its file is all in the page's store
+/// (asked of the page at most once a second; it is then read, compiled and instantiated, which
+/// takes a while for a large module). For code fetched in the background (the cold module of a
+/// pruned build, runtime cold.rs). Natively there are no code modules: false.
+pub fn code_module_ready(index: usize) -> bool {
+    #[cfg(target_family = "wasm")]
+    return wasm::code_module_ready(index);
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let _ = index;
+        false
+    }
 }
 
 /// End the calling thread (not the first) from anywhere in its stack, without returning. Its

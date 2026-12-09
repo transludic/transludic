@@ -1,6 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// is_window_unicode restates Wine's test data (found by the provenance review, issue 628 follow-
+// up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/tests/win.c:
+//   Copyright 2002 Bill Medland
+//   Copyright 2002 Alexandre Julliard
+//   Copyright 2003 Dmitry Timoshkov
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! The window, cursor and mouse with degenerate host values: a window 0x0, 1x1, 0 on one side or
 //! huge, as a video mode change passes through (Halo moved its window to 0x0 while changing its
 //! resolution, and the next mouse event panicked: min > max in Mouse::at's clamp).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use crate::test_util::{context, in_own_process};
 use crate::user32::HWND;
@@ -181,7 +192,7 @@ fn dinput_accelerated_moves_are_exact() {
         concat!(module_path!(), "::dinput_accelerated_moves_are_exact"),
         || {
             // SAFETY: this test's own process, before anything reads the environment.
-            unsafe { std::env::set_var("THESEUS_DINPUT_ACCEL", "0.05") };
+            unsafe { envvar::set_var("THESEUS_DINPUT_ACCEL", "0.05") };
             let _ctx = context();
             window(640, 480);
             crate::user32::state().input.borrow_mut().mouse.dinput = true;
@@ -216,8 +227,9 @@ fn dinput_accelerated_moves_are_exact() {
     );
 }
 
-/// MoveWindow to a size of 0 or less keeps the window's size (as SetWindowPos does); any other
-/// size, 1x1 or huge, is taken.
+/// MoveWindow's size as Wine's SetWindowPos takes it (dlls/win32u/window.c: 0..=32767): the
+/// program's window is that size (GetClientRect, 0x0 included), while the host window, which
+/// can't show 0 pixels, keeps its size for a 0 width or height.
 #[test]
 fn move_window_degenerate_sizes() {
     in_own_process(
@@ -226,14 +238,25 @@ fn move_window_degenerate_sizes() {
             let mut ctx = context();
             window(640, 480);
             let hwnd = HWND::from_raw(1);
-            for (w, h, want) in [
-                (0, 0, (640, 480)),
-                (-1, 300, (640, 480)),
-                (300, 0, (640, 480)),
-                (1, 1, (1, 1)),
-                (1 << 20, 1 << 20, (1 << 20, 1 << 20)),
+            for (w, h, want, client) in [
+                (0, 0, (640, 480), (0, 0)),
+                (-1, 300, (640, 480), (0, 300)),
+                (300, 0, (640, 480), (300, 0)),
+                (1, 1, (1, 1), (1, 1)),
+                (1 << 20, 1 << 20, (32767, 32767), (32767, 32767)),
             ] {
                 crate::user32::MoveWindow(&mut ctx, hwnd, 0, 0, w, h, false);
+                assert!(crate::user32::GetClientRect(
+                    &mut ctx,
+                    hwnd,
+                    crate::Ptr::new(0x3000)
+                ));
+                let r = ctx.memory.read::<crate::RECT>(0x3000);
+                assert_eq!(
+                    (r.right, r.bottom),
+                    client,
+                    "client after MoveWindow to {w}x{h}"
+                );
                 let win = crate::user32::state()
                     .window
                     .borrow()
@@ -358,7 +381,7 @@ fn screen_desktop_split_is_faked() {
             let mut ctx = context();
             crate::user32::GetSystemMetrics(&mut ctx, 0);
             let snap = crate::faked::snapshot_json();
-            if crate::user32::screen() != crate::user32::DESKTOP_SIZE {
+            if crate::user32::screen() != crate::user32::desktop_size() {
                 assert!(snap.contains("SM_CXSCREEN"), "{snap}");
             }
         },
@@ -377,6 +400,7 @@ fn char_next_a() {
     assert_eq!(crate::user32::CharNextA(&mut ctx, p + 2), p + 2);
 }
 
+// provenance: wine-data dlls/user32/tests/win.c test_IsWindowUnicode (lines ~6580-6625) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IsWindowUnicode (Wine: dlls/user32/tests/win.c test_IsWindowUnicode): a window is Unicode as
 /// its class was registered (W or A), SetWindowLongW/A(GWL_WNDPROC) makes it W or A, and a handle
 /// that isn't a window is FALSE.

@@ -1,0 +1,13 @@
+# win32/winapi/src/kernel32/file.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/file.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["fixup_mask", "is_wildcard", "match_filename_part", "dos_match"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernelbase/file.c fixup_mask", "wine-12.0-rc1 dlls/ntdll/unix/file.c is_wildcard, match_filename, match_filename_part"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""
+pending = "reviewfix-fixes"

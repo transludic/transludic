@@ -10,6 +10,18 @@ export interface SplitList {
   modules: { name: string; file: string; size: number; hash: string }[];
   /** Absent in builds before split images. */
   images?: { name: string; file: string; size: number; hash: string }[];
+  /** Prune to profile: the cold functions' list (runtime cold.rs), mounted as
+   * /theseus-split/cold.funcs; the cold code is the code module "cold". */
+  cold?: { name: string; file: string; size: number; hash: string };
+}
+
+/** The program's environment for a split build: THESEUS_SPLIT names the code modules (host
+ * code_module_index), THESEUS_COLD the cold list of a profile-pruned build. */
+export function splitEnv(split: SplitList): [string, string][] {
+  return [
+    ["THESEUS_SPLIT", split.modules.map((m) => m.name).join(",")],
+    ...(split.cold ? [["THESEUS_COLD", "/theseus-split/cold.funcs"] as [string, string]] : []),
+  ];
 }
 
 /** [path, size, hash, url] per file (opfs.ts's extra files), `url` mapping a file of the
@@ -18,5 +30,6 @@ export function splitFiles(split: SplitList, url: (file: string) => string): [st
   return [
     ...split.modules.map((m): [string, number, string, string] => [`theseus-split/${m.name}.wasm`, m.size, m.hash, url(m.file)]),
     ...(split.images ?? []).map((i): [string, number, string, string] => [`theseus-split/${i.name}.img`, i.size, i.hash, url(i.file)]),
+    ...(split.cold ? [[`theseus-split/cold.funcs`, split.cold.size, split.cold.hash, url(split.cold.file)] as [string, number, string, string]] : []),
   ];
 }

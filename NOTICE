@@ -1,0 +1,150 @@
+Utsushi
+https://github.com/utsushiapp/utsushi
+
+Utsushi is a modified version of Theseus, by Evan Martin and the Theseus
+contributors (https://github.com/evmar/theseus), licensed under the Apache
+License, Version 2.0 (LICENSE).
+
+Utsushi began as a fork of Theseus, and its history before the fork is
+Theseus's history (the repository keeps it). Since the fork, files of
+Theseus in this repository have been modified, and files have been added;
+"git log" on a file shows what changed in it and when.
+
+The project's own code, original and modified, is under the Apache License
+2.0. The files listed below contain code or data derived from other projects
+and keep those projects' licences: each such file starts with an
+SPDX-License-Identifier line and the upstream copyright lines, and the
+licence texts are in LICENSES/. Where a file says "Apache-2.0 AND <licence>",
+the part derived from the other project is under that licence and the rest is
+Apache-2.0; a "// provenance:" marker beside each derived function or table
+says where. doc/LICENSING.md has the full list, how each file was classified,
+and the files that only follow another project's documented behaviour.
+
+Wine (https://www.winehq.org), version 12.0-rc1:
+GNU Lesser General Public License 2.1 or later (LICENSES/LGPL-2.1-or-later.txt).
+Copyright lines of the Wine files each one derives from are at its top.
+  win32/winapi/src/d3dx9_27/: fx.rs, values.rs, preshader.rs, shader.rs,
+    pixel.rs, math.rs, effect.rs (ports); image.rs, surface.rs, texture.rs
+    (in part); image_test_data.rs, surface_test_data.rs, shader_test_data.rs,
+    math_tests.rs, shader_tests.rs (Wine's test data); image_tests.rs,
+    surface_tests.rs, texture_tests.rs (Wine's case tables, in part)
+  win32/winapi/src/d3d9/: stateblock.rs, stateblock_tests.rs (ports); ffp.rs,
+    ffp_wgsl.rs, mod.rs, edge_tests.rs (in part)
+  win32/winapi/src/d3d8/mod.rs, d3d6/d3d.rs, dsound.rs, kernel32/vista.rs
+    (in part)
+  win32/winapi/src/kernel32/file.rs (when present): the FindFirstFile
+    pattern-matching functions fixup_mask and match_filename_part, adapted
+    from Wine's dlls/kernelbase/file.c and dlls/ntdll/unix/file.c
+  win32/winapi/src/user32/text.rs (port)
+  win32/winapi/src/kernel32/format_msg.rs, gdi32/font.rs, gdi32/text.rs,
+    win32/winapi/src/dplayx.rs (in part)
+  Found by the provenance review (issue 628 follow-up; PROVENANCE.d/ has each
+  file's functions and Wine sources), in part:
+    win32/winapi/src/: bitmap_format.rs, dsound8.rs, imagehlp.rs, netapi32.rs,
+      rpcrt4.rs, shlwapi.rs, urlmon.rs, wintrust.rs (ports); powrprof.rs
+      (Wine's data); dsound_edge_tests.rs (Wine's test data)
+    win32/winapi/src/d3d8/: translate.rs (ports, including caps_8: issue 0672);
+      edge_tests.rs (Wine's test data)
+    win32/winapi/src/d3d9/: backend.rs (port)
+    win32/winapi/src/d3dx9_27/: store_tests.rs (Wine's test data, via
+      shader_test_data.rs)
+    win32/winapi/src/gdi32/: object.rs (Wine's data and test data)
+    win32/winapi/src/kernel32/: dll.rs (Wine's test data)
+    win32/winapi/src/msvcrt/: stdio.rs, time.rs (ports)
+    win32/winapi/src/user32/: edge_tests.rs, input.rs (Wine's test data)
+    win32/winapi/src/winmm/: mmio.rs (port); wave.rs (Wine's data)
+  and more of the files above than first listed: gdi32/text.rs (ext_text_out,
+  outline_fields, outline_metrics, textmetric_a, GetTextFaceA, stock_logfont,
+  two font tests), dplayx.rs (write_conn, conn_size, CreateAddress,
+  EnumAddress, three tests), gdi32/text.rs enum_fonts,
+  kernel32/format_msg.rs (FormatMessageA/W), d3dx9_27/dxt.rs (encode: Wine's
+  d3dx_compress_block), d3d9/ffp.rs and ffp_wgsl.rs (the fragment stages) and
+  d3d9/mod.rs (get_private_data).
+  When present (they come with lane branches; PROVENANCE.d/ keys each one
+  `pending`): win32/winapi/src/d3dim/ (Direct3D immediate mode from
+  dlls/ddraw and dlls/wined3d/device.c); msvcrt/cxx_eh.rs, rtti.rs,
+  undname.rs (dlls/msvcrt C++ exceptions, RTTI and undname; undname.rs is
+  being replaced by a port of LLVM's MicrosoftDemangle); msvcrt/strftime.rs,
+  msvcr71.rs, locale.rs and string.rs ERRLIST (dlls/msvcrt); msvcrt/startup.rs
+  exception_filter; kernel32/sort.rs and the nls_*.bin sort tables (from
+  nls/sortdefault.nls); kernel32/memstatus_wine.rs (GlobalMemoryStatus's clamps);
+  kernel32/wine_ported_tests.rs; opengl32/pixelformat.rs (choose) and
+  glcov_tests.rs; ddraw/surface.rs, ddraw/ddraw.rs (release_surface's
+  cleanup) and ddraw/wine_probe_tests.rs; gdi32/dc.rs (the ROP2 table),
+  gdi32/palette.rs, stretch_wine.rs, stretch_blt_wine_tests.rs; wing32.rs,
+  wing32_tests.rs; dinput.rs (object tables, device_instance_bytes and a size
+  test); msvcrt/locale_wine.rs (setlocale's name matching, dlls/msvcrt/locale.c);
+  kernel32/console_wine.rs and winmm/errtext_wine.rs (conhost, kernelbase console,
+  winmm.rc error texts);
+  msacm32_adpcm_wine.rs (dlls/msadp32.acm); ws2_32_tests.rs (a test table);
+  msvcrt/string.rs strtok (dlls/msvcrt/string.c); shell32.rs (a test); user32/wine_tests.rs; gdi32/misc.rs (the
+  GetDeviceCaps constants); ws2_32.rs and kernel32/heap.rs (a test each);
+  kernel32/nls.rs and nls_casemap.bin, nls_ctype.bin (from Wine's nls/);
+  kernel32/console.rs (FillConsoleOutputCharacterA, the set_output_info
+  checks); d3d9/mod.rs out_blob and Query GetData; more of gdi32/font.rs
+  (the fonts lanes' ports and tests)
+
+bcdec (Sergii Kudlai) and stb_dxt (Sean Barrett), as Wine carries them:
+MIT (LICENSES/MIT.txt), with Wine's tweak under the LGPL.
+  win32/winapi/src/d3dx9_27/dxt.rs
+    Copyright (c) 2022 Sergii Kudlai
+    Copyright (c) 2017 Sean Barrett
+
+ymfm (Aaron Giles): BSD-3-Clause, the notice in the file.
+  dos/src/flat/opl3.rs
+    Copyright (c) 2021, Aaron Giles
+
+FreeBSD libc: BSD-3-Clause, the notices in the files.
+  win32/winapi/src/msvcrt/printf.rs, scanf.rs, qsort.rs; string.rs (parse_int)
+    Copyright (c) 1990, 1993 The Regents of the University of California
+    Copyright (c) 1992, 1993 The Regents of the University of California
+    Copyright (c) 2011 The FreeBSD Foundation
+    Copyright (c) 2023 Dag-Erling Smørgrav
+
+Arm optimized-routines, as musl ships them: MIT, the notice in musl.rs.
+  win32/winapi/src/msvcrt/musl.rs, musl_data.rs
+    Copyright (c) 2018, Arm Limited.
+
+FAudio's F3DAudio: zlib (LICENSES/Zlib.txt, the notice in the file). This is
+an altered source version, marked as such in the file.
+  win32/winapi/src/x3daudio1_1.rs
+    Copyright (c) 2011-2024 Ethan Lee, Luigi Auriemma, and the MonoGame Team
+
+Shaders in web/scalers.ts, each with its notice beside it:
+  xBR (libretro glsl-shaders): MIT, Copyright (C) 2011-2016 Hyllian
+  ScaleFX (libretro glsl-shaders): MIT, Copyright (c) 2016 Sp00kyFox
+  MMPX: MIT, Copyright 2020 Morgan McGuire & Mara Gagiu
+  FSR 1 EASU/RCAS (via libretro glsl-shaders): MIT, Copyright (c) 2021
+    Advanced Micro Devices, Inc.
+  crt-lottes: public domain (Timothy Lottes)
+  sharp bilinear (SHARP): after libretro's sharp-bilinear-simple (rsn8887, based
+    on TheMaister), public domain
+
+coi-serviceworker v0.1.7 (Guido Zuidhof and contributors): MIT
+(LICENSES/MIT.txt), unmodified and minified.
+  web/public/coi-serviceworker.min.js
+
+SGI GLU's matrix inverse (__gluInvertMatrixd), as Wine carries it in
+dlls/glu32/project.c: SGI Free Software License B, version 2.0
+(LICENSES/SGI-B-2.0.txt; http://oss.sgi.com/projects/FreeB/).
+  win32/winapi/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (inverse)
+    Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
+
+OpenGL prototypes and enum values in win32/winapi/src/opengl32/compat.rs and
+opengl32_ext/mod.rs, generated from the Khronos GL headers: MIT (LICENSES/MIT.txt).
+
+rustc-hash's FxHash (MIT OR Apache-2.0, used under Apache-2.0).
+  win32/winapi/src/fxhash.rs
+
+The Rust port of musl's libm: MIT (its LICENSE.txt).
+  third_party/libm
+
+Mesa (https://mesa3d.org): MIT (LICENSES/MIT.txt). When present (glcov2-fixes):
+  win32/winapi/src/opengl32/lighting.rs, texenv.rs (in part)
+
+Howard Hinnant's civil-date algorithms (days_from_civil, civil_from_days), from
+"chrono-Compatible Low-Level Date Algorithms"
+(https://howardhinnant.github.io/date_algorithms.html), which says of them
+"Consider these donated to the public domain." In part:
+  dos/src/flat/bios.rs, win32/winapi/src/kernel32/time.rs, kernel32/extra.rs,
+  kernel32/wide.rs, win32/winapi/src/msvcrt/time.rs

@@ -1,0 +1,12 @@
+# win32/winapi/src/shlwapi.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/shlwapi.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["file_name_at", "PathFindExtensionA"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/kernelbase/path.c PathFindFileNameA (lines 1631-1646)", "dlls/kernelbase/path.c PathFindExtensionA (lines 1200-1219)"]
+introduced_by = ["6ed6ae82"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

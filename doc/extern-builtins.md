@@ -55,8 +55,9 @@ crate's build.
 
 The setting is the first of these that is present:
 
-1. The environment variable `THESEUS_EXTERN_BUILTINS`: entries separated by `:`, with absolute
-   directories. Set but empty means no modules, whatever the file says.
+1. The environment variable `UTSUSHI_EXTERN_BUILTINS`, or its old name `THESEUS_EXTERN_BUILTINS`
+   (the new name wins when both are set): entries separated by `:`, with absolute directories.
+   Set but empty means no modules, whatever the file says.
 2. The file `win32/winapi/extern_builtins.local` (ignored by git): one entry per line, `#`
    comments, relative directories relative to `win32/winapi`.
 

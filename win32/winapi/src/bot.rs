@@ -69,7 +69,7 @@ pub fn draws_skipped() -> bool {
 
 fn update_skip(frames_left: u32, shot: bool) {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let all = *ALL.get_or_init(|| std::env::var("THESEUS_BOT_DRAWS").as_deref() == Ok("all"));
+    let all = *ALL.get_or_init(|| envvar::var("THESEUS_BOT_DRAWS").as_deref() == Ok("all"));
     // A scripted wait for a pixel (until/tapuntil) looks at frames the step doesn't end with.
     let probing = crate::user32::script::pixel_wanted().is_some();
     SKIP_DRAWS.store(
@@ -662,7 +662,7 @@ impl Bot {
 /// From program::run, after the modules registered their coverage and before the program's
 /// code runs: connect and wait for the first step.
 pub fn init() {
-    let Some(path) = std::env::var("THESEUS_BOT").ok().filter(|p| !p.is_empty()) else {
+    let Some(path) = envvar::var("THESEUS_BOT").ok().filter(|p| !p.is_empty()) else {
         return;
     };
     if !host::vclock::on() {
@@ -673,7 +673,7 @@ pub fn init() {
     // A virtual CPU: every PREEMPT_BLOCKS instructions of guest code (coverage counts builds) the
     // clock moves PREEMPT_NS and the turn goes round, so a thread spinning on what another
     // thread or a timer changes lets it run, deterministically.
-    let blocks = std::env::var("THESEUS_BOT_QUANTUM")
+    let blocks = envvar::var("THESEUS_BOT_QUANTUM")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(PREEMPT_BLOCKS);
@@ -940,8 +940,8 @@ mod tests {
         });
         let name = format!("theseus-bot-test-{}", std::process::id());
         unsafe {
-            std::env::set_var("THESEUS_VCLOCK", "1");
-            std::env::set_var("THESEUS_BOT", format!("@{name}"));
+            envvar::set_var("THESEUS_VCLOCK", "1");
+            envvar::set_var("THESEUS_BOT", format!("@{name}"));
         }
         use std::os::linux::net::SocketAddrExt;
         let addr = std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap();

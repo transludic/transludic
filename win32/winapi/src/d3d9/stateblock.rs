@@ -1,3 +1,20 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/wined3d/stateblock.c dlls/d3d9/stateblock.c (LGPL-2.1-or-later)
+// A port of Wine's state blocks. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/wined3d/stateblock.c:
+//   Copyright 2002 Raphael Junqueira
+//   Copyright 2004 Jason Edmeades
+//   Copyright 2005 Oliver Stieber
+//   Copyright 2007 Stefan Dösinger for CodeWeavers
+//   Copyright 2009 Henri Verbeet for CodeWeavers
+//   Copyright 2019,2020,2022-2024 Elizabeth Figura for CodeWeavers
+// Wine 12.0-rc1 dlls/d3d9/stateblock.c:
+//   Copyright 2002-2003 Raphael Junqueira
+//   Copyright 2002-2003 Jason Edmeades
+//   Copyright 2005 Oliver Stieber
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! IDirect3DStateBlock9: the states a block holds, their values, Capture and Apply, and the
 //! device's recording mode (BeginStateBlock/EndStateBlock). A port of Wine's
 //! dlls/wined3d/stateblock.c (struct wined3d_saved_states, stateblock_savedstates_set_*,

@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use runtime::Context;
@@ -1029,28 +1030,157 @@ pub fn FindFirstFileA(
         .add(Object::FindHandle(FindHandle { entries, index: 1 }))
 }
 
-/// A name against a FindFirstFile pattern, as Windows matches it: a "." followed by "*" or "?"
-/// also matches the end of a name without one (Wine: dlls/kernelbase/file.c fixup_mask makes it
-/// DOS_DOT), so "*.*" is every name and "name.*" is "name" too. Halo lists its profiles with
-/// "savegames\*.*": the profile directory "New001" has no dot, and it found no profile.
-fn dos_match(pattern: &str, name: &str) -> bool {
-    if wildcard_match(pattern.as_bytes(), name.as_bytes()) {
-        return true;
+// provenance: wine-informed dlls/kernelbase/file.c fixup_mask (lines 1261-1280)
+/// A FindFirstFile pattern made into NtQueryDirectoryFile's mask, as Wine does: trailing dots
+/// and spaces are dropped; a "." before "*" or "?" becomes DOS_DOT ('"'), every other "?"
+/// DOS_QM ('>'); a pattern that ended in "." with a last "*" makes it DOS_STAR ('<').
+// provenance: wine-port dlls/kernelbase/file.c fixup_mask (LGPL-2.1-or-later)
+// Wine: dlls/kernelbase/file.c:1261-1280 fixup_mask
+fn fixup_mask(pattern: &str) -> Vec<char> {
+    let mut m: Vec<char> = pattern.chars().collect();
+    let no_ext = m.last() == Some(&'.');
+    while matches!(m.last(), Some('.' | ' ')) {
+        m.pop();
     }
-    let p = pattern.as_bytes();
-    // The DOS_DOT: a "." whose rest is only wildcards can match the name's end instead.
-    (0..p.len()).any(|i| {
-        let Some((head, rest)) = p.split_at_checked(i) else {
-            return false;
-        };
-        let Some((&b'.', wild)) = rest.split_first() else {
-            return false;
-        };
-        matches!(wild.first(), Some(b'*' | b'?'))
-            && wild.iter().all(|&c| c == b'*' || c == b'?')
-            && !name.contains('.')
-            && wildcard_match(head, name.as_bytes())
-    })
+    for i in 0..m.len() {
+        let next = m.get(i.wrapping_add(1)).copied();
+        match m.get_mut(i) {
+            Some(c @ '.') if matches!(next, Some('*' | '?')) => *c = '"',
+            Some(c @ '?') => *c = '>',
+            _ => {}
+        }
+    }
+    if no_ext && let Some(c @ '*') = m.last_mut() {
+        *c = '<';
+    }
+    m
+}
+
+// provenance: wine-port dlls/ntdll/unix/file.c is_wildcard (LGPL-2.1-or-later)
+fn is_wildcard(c: char) -> bool {
+    matches!(c, '*' | '?' | '>' | '<' | '"')
+}
+
+fn upper(c: char) -> char {
+    c.to_uppercase().next().unwrap_or(c)
+}
+
+/// A name part against a fixed-up mask, case-insensitively (Windows' default).
+// provenance: wine-port dlls/ntdll/unix/file.c match_filename_part (LGPL-2.1-or-later)
+// Wine: dlls/ntdll/unix/file.c:1135-1225 match_filename_part, line by line.
+fn match_filename_part(name: &[char], mask: &[char]) -> bool {
+    let (mut n, mut m) = (0, 0);
+    while let (Some(&nc), Some(&mc)) = (name.get(n), mask.get(m)) {
+        match mc {
+            '*' => {
+                m = m.saturating_add(1);
+                while mask.get(m) == Some(&'*') {
+                    m = m.saturating_add(1);
+                }
+                let Some(&next) = mask.get(m) else {
+                    return true; // the rest of the mask is all '*'
+                };
+                let c = if next == '"' { '.' } else { next };
+                while n < name.len() {
+                    if !is_wildcard(c) {
+                        while name.get(n).is_some_and(|&x| upper(x) != upper(c)) {
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    if match_filename_part(
+                        name.get(n..).unwrap_or(&[]),
+                        mask.get(m..).unwrap_or(&[]),
+                    ) {
+                        return true;
+                    }
+                    n = n.saturating_add(1);
+                }
+            }
+            '<' => {
+                m = m.saturating_add(1);
+                let mut had_dot = false;
+                while n < name.len() {
+                    let mut next_dot = n;
+                    while name.get(next_dot).is_some_and(|&x| x != '.') {
+                        next_dot = next_dot.saturating_add(1);
+                    }
+                    if next_dot == name.len() && had_dot {
+                        break;
+                    }
+                    if next_dot < name.len() {
+                        had_dot = true;
+                        next_dot = next_dot.saturating_add(1);
+                    }
+                    if let Some(&next) = mask.get(m) {
+                        let c = if next == '"' { '.' } else { next };
+                        while n < next_dot {
+                            if !is_wildcard(c) {
+                                while n < next_dot
+                                    && name.get(n).is_some_and(|&x| upper(x) != upper(c))
+                                {
+                                    n = n.saturating_add(1);
+                                }
+                            }
+                            if match_filename_part(
+                                name.get(n..).unwrap_or(&[]),
+                                mask.get(m..).unwrap_or(&[]),
+                            ) {
+                                return true;
+                            }
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    n = next_dot;
+                }
+                break;
+            }
+            '?' => {
+                m = m.saturating_add(1);
+                n = n.saturating_add(1);
+            }
+            '>' => {
+                m = m.saturating_add(1);
+                if nc == '.' {
+                    while mask.get(m) == Some(&'>') {
+                        m = m.saturating_add(1);
+                    }
+                    if m == mask.len() {
+                        n = n.saturating_add(1);
+                    }
+                } else {
+                    n = n.saturating_add(1);
+                }
+            }
+            _ => {
+                let c = if mc == '"' { '.' } else { mc };
+                if upper(c) != upper(nc) {
+                    return false;
+                }
+                m = m.saturating_add(1);
+                n = n.saturating_add(1);
+            }
+        }
+    }
+    while matches!(mask.get(m), Some('*' | '<' | '"' | '>')) {
+        m = m.saturating_add(1);
+    }
+    n == name.len() && m == mask.len()
+}
+
+/// A name against a FindFirstFile pattern, as Windows matches it (Wine's fixup_mask, then
+/// NtQueryDirectoryFile's match_filename): "*.*" and "name.*" find names without an extension
+/// (Halo lists its profiles with "savegames\*.*": the profile directory "New001" has no dot),
+/// "*." finds only those, "ab??" finds "ab", and a trailing dot is dropped ("New001." finds
+/// "New001").
+// provenance: wine-port dlls/ntdll/unix/file.c match_filename (LGPL-2.1-or-later)
+// Wine: dlls/ntdll/unix/file.c:1233-1240 match_filename (".." is matched as ".")
+fn dos_match(pattern: &str, name: &str) -> bool {
+    let mask = fixup_mask(pattern);
+    let mut name: Vec<char> = name.chars().collect();
+    if name == ['.', '.'] {
+        name.truncate(1);
+    }
+    match_filename_part(&name, &mask)
 }
 
 /// The directory entries a FindFirstFile pattern matches, sorted by name.

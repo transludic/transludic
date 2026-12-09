@@ -14,6 +14,7 @@
 //! fresh buffer, the old one kept for them. Objects destroyed go after the pending commands ran.
 //!
 //! Native runs only (a frame is read back at Present and shown through user32, like opengl32's).
+// provenance-file: clean (read function by function against Wine and Mesa, 2026-12-08; make_view is wine-informed)
 
 use super::rec::MAGIC;
 use glow::HasContext;
@@ -1071,6 +1072,7 @@ impl Player {
         }
     }
 
+    // provenance: wine-informed dlls/wined3d/view.c create_texture_view (the stencil-view fact)
     fn make_view(&mut self, d: &J) -> Obj {
         let Obj::Texture(t) = self.obj(d.get("tex").u()) else {
             return Obj::None;
@@ -2095,7 +2097,7 @@ impl Player {
 thread_local! {
     /// The GL winding WebGPU's "cw" front faces have under the upper-left origin
     /// (THESEUS_WGPU_FRONT=ccw swaps it, for checking).
-    static FRONT_FACE: u32 = if std::env::var("THESEUS_WGPU_FRONT").as_deref() == Ok("ccw") {
+    static FRONT_FACE: u32 = if envvar::var("THESEUS_WGPU_FRONT").as_deref() == Ok("ccw") {
         glow::CCW
     } else {
         glow::CW

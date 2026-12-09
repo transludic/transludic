@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Ported shaders, each with its notice beside it (MIT; crt-lottes is public domain); SHARP and
+// the glue are Apache-2.0.
+// See NOTICE and doc/LICENSING.md.
+
 /** Fragment shaders for the presenter's scalers (present.ts): each is GLSL ES 3.00 after
  * PRELUDE, which declares the pass's input (`Source`, `SourceSize` in pixels), its output's size
  * (`OutputSize`) and `vTex`, the output position from 0 to 1 with v = 0 at the top row (every
@@ -31,6 +36,7 @@ void main() {
 export const COPY = `
 void main() { FragColor = vec4(texture(Source, vTex).rgb, 1.0); }`;
 
+// provenance: other-LicenseRef-PublicDomain libretro glsl-shaders interpolation/shaders/sharp-bilinear-simple.glsl (rsn8887, based on TheMaister; "License: Public domain") (LicenseRef-PublicDomain)
 /** Sharp bilinear: as if scaled nearest-neighbour to the largest whole multiple that fits, then
  * bilinearly for the rest; one bilinear sample at a position moved toward its texel's center.
  * After the idea of Themaister's sharp-bilinear (libretro, public domain). */
@@ -74,6 +80,7 @@ void main() {
    Incorporates some of the ideas from SABR shader. Thanks to Joshua Street.
 */
 /** xBR-lv2, drawn at a whole multiple (`Scale`) of its input; the presenter scales the rest. */
+// provenance: other-MIT libretro glsl-shaders xbr/shaders/xbr-lv2.glsl (MIT)
 export const XBR = `
 uniform float Scale;
 const float XBR_EQ_THRESHOLD = 15.0;
@@ -203,6 +210,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 */
 /** ScaleFX pass 0: color distances to neighbours (into a float target, 1x). */
+// provenance: other-MIT libretro glsl-shaders scalefx/shaders/scalefx-pass0.glsl (MIT)
 export const SFX0 = `
 // Reference: http://www.compuphase.com/cmetric.htm
 float dist(vec3 A, vec3 B) {
@@ -222,6 +230,7 @@ void main() {
 }`;
 
 /** ScaleFX pass 1: corner strength (float target, 1x). Source is pass 0. */
+// provenance: other-MIT libretro glsl-shaders scalefx/shaders/scalefx-pass1.glsl (MIT)
 export const SFX1 = `
 const float SFX_CLR = 0.5;
 const float SFX_SAA = 1.0;
@@ -245,6 +254,7 @@ void main() {
 }`;
 
 /** ScaleFX pass 2: junctions and edges (1x). Source is pass 1, Metric pass 0. */
+// provenance: other-MIT libretro glsl-shaders scalefx/shaders/scalefx-pass2.glsl (MIT)
 export const SFX2 = `
 uniform highp sampler2D Metric;
 #define LE(x, y) (1. - step(y, x))
@@ -300,6 +310,7 @@ void main() {
 }`;
 
 /** ScaleFX pass 3: edge levels and subpixel tags (1x). Source is pass 2. */
+// provenance: other-MIT libretro glsl-shaders scalefx/shaders/scalefx-pass3.glsl (MIT)
 export const SFX3 = `
 const float SFX_SCN = 1.0;
 bvec4 loadCorn(vec4 x){ return bvec4(floor(mod(x*15. + 0.5, 2.))); }
@@ -374,6 +385,7 @@ void main() {
 
 /** ScaleFX pass 4: the 3x output, each subpixel a copy of a neighbour. Source is pass 3,
  * Original the image. */
+// provenance: other-MIT libretro glsl-shaders scalefx/shaders/scalefx-pass4.glsl (MIT)
 export const SFX4 = `
 uniform highp sampler2D Original;
 vec4 loadCrn(vec4 x){ return floor(mod(x*80. + 0.5, 9.)); }
@@ -412,6 +424,7 @@ void main() {
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
 /** MMPX: 2x, colors compared exactly (as 32-bit ABGR). */
+// provenance: other-MIT MMPX.glc (McGuire & Gagiu 2021) (MIT)
 export const MMPX = `
 #define ABGR8 uint
 ivec2 srcMax;
@@ -508,6 +521,7 @@ void main() {
 */
 /** CRT (Lottes): scanlines, a shadow mask and a little bloom, drawn at the output's size. The
  * screen isn't curved (warp 0): input maps to a flat picture. */
+// provenance: other-LicenseRef-public-domain libretro glsl-shaders crt/shaders/crt-lottes.glsl
 export const CRT = `
 const float hardScan = -8.0;
 const float hardPix = -3.0;
@@ -656,6 +670,7 @@ void main() {
 */
 /** FSR EASU: edge-adaptive upsampling to the output's size. The integer output position is
  * the pixel's index, as in AMD's code (the libretro port passed its center, half a pixel off). */
+// provenance: other-MIT libretro glsl-shaders fsr/shaders/fsr-pass0.glsl, AMD FidelityFX ffx_fsr1.h (MIT)
 export const EASU = `
 vec3 FsrEasuCF(vec2 p) { return texture(Source, p).rgb; }
 void FsrEasuCon(out vec4 con0, out vec4 con1, out vec4 con2, out vec4 con3,
@@ -764,6 +779,7 @@ void main() {
 }`;
 
 /** FSR RCAS: contrast-adaptive sharpening of EASU's output, at the same size. */
+// provenance: other-MIT libretro glsl-shaders fsr/shaders/fsr-pass1.glsl, AMD FidelityFX ffx_fsr1.h (MIT)
 export const RCAS = `
 const float FSR_SHARPENING = 0.2; // stops below maximum sharpness
 #define FSR_RCAS_LIMIT (0.25-(1.0/16.0))

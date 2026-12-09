@@ -1,3 +1,21 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/d3d9/tests/stateblock.c dlls/d3d9/tests/device.c (LGPL-2.1-or-later)
+// A port of Wine's state block tests. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3d9/tests/stateblock.c:
+//   Copyright (C) 2005 Henri Verbeet
+//   Copyright (C) 2006 Ivan Gyurdiev
+// Wine 12.0-rc1 dlls/d3d9/tests/device.c:
+//   Copyright (C) 2006 Ivan Gyurdiev
+//   Copyright (C) 2006 Vitaliy Margolen
+//   Copyright (C) 2006 Chris Robinson
+//   Copyright 2006-2008, 2010-2011, 2013 Stefan Dösinger for CodeWeavers
+//   Copyright 2005, 2006, 2007 Henri Verbeet
+//   Copyright 2013-2014 Henri Verbeet for CodeWeavers
+//   Copyright (C) 2008 Rico Schüller
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+// provenance-file: wine-data wine-12.0-rc1 dlls/d3d9/tests/stateblock.c, dlls/d3d9/tests/device.c (ported test framework and event chains) (LGPL-2.1-or-later)
+
 //! State blocks against Wine's own checks: dlls/d3d9/tests/stateblock.c test_state_management
 //! (its event chains over shader constants, lights, transforms, render states and resources,
 //! with what D3DSBT_ALL, VERTEXSTATE and PIXELSTATE blocks hold), and the state block checks of
