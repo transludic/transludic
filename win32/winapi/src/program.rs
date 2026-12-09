@@ -218,7 +218,7 @@ impl LoaderLock {
                 let mut l = LOADER.lock().unwrap_or_else(|e| e.into_inner());
                 match *l {
                     None => *l = Some((me, 1)),
-                    Some((t, n)) if t == me => *l = Some((t, n + 1)),
+                    Some((t, n)) if t == me => *l = Some((t, n.saturating_add(1))),
                     Some((t, _)) => {
                         if !logged {
                             log::info!("loader lock: thread {me} waits for thread {t}");
@@ -240,7 +240,7 @@ impl Drop for LoaderLock {
     fn drop(&mut self) {
         let mut l = LOADER.lock().unwrap_or_else(|e| e.into_inner());
         *l = match *l {
-            Some((t, n)) if n > 1 => Some((t, n - 1)),
+            Some((t, n)) if n > 1 => Some((t, n.saturating_sub(1))),
             _ => None,
         };
         drop(l);
