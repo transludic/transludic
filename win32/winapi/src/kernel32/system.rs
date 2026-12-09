@@ -114,7 +114,10 @@ pub fn LocalFree(ctx: &mut Context, hMem: u32) -> u32 {
 /// one with '=' after its first character.
 // provenance: wine-informed dlls/ntdll/env.c ENV_FindVariable
 fn expand_lookup(name: &[u16]) -> Option<Vec<u16>> {
-    if name.is_empty() || name[1..].contains(&u16::from(b'=')) {
+    let Some((_, rest)) = name.split_first() else {
+        return None;
+    };
+    if rest.contains(&u16::from(b'=')) {
         return None;
     }
     super::env_get(&String::from_utf16_lossy(name)).map(|v| v.encode_utf16().collect())
@@ -164,7 +167,11 @@ pub fn ExpandEnvironmentStringsA(ctx: &mut Context, lpSrc: u32, lpDst: u32, nSiz
         crate::guest::bad_pointer("ExpandEnvironmentStringsA", lpDst);
         return 0;
     }
-    if needed >= nSize { needed + 1 } else { needed }
+    if needed >= nSize {
+        needed.saturating_add(1)
+    } else {
+        needed
+    }
 }
 
 /// ExpandEnvironmentStringsW: the total size needed with the terminator, whatever fit

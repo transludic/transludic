@@ -1180,10 +1180,14 @@ fn private_profile_string(
             String::new()
         }
     });
-    let n = value.len().min(nSize as usize - 1);
+    let n = value.len().min((nSize as usize).saturating_sub(1));
     // Wine: dlls/kernel32/profile.c GetPrivateProfileStringA stores the string (a bad pointer
     // faults: guest::bad_pointer, 0).
-    if !crate::guest::write_cstr(&mut ctx.memory, lpReturnedString, &value.as_bytes()[..n]) {
+    if !crate::guest::write_cstr(
+        &mut ctx.memory,
+        lpReturnedString,
+        value.as_bytes().get(..n).unwrap_or(&[]),
+    ) {
         crate::guest::bad_pointer("GetPrivateProfileStringA", lpReturnedString);
         return 0;
     }

@@ -120,7 +120,11 @@ pub(crate) fn pipe_read(ctx: &mut Context, h: HANDLE, buf: u32, n: u32, read: u3
                 return None;
             }
             let k = (n as usize).min(b.data.len());
-            Some(Some(b.data.drain(..k).collect::<Vec<u8>>()))
+            Some(Some(
+                std::iter::from_fn(|| b.data.pop_front())
+                    .take(k)
+                    .collect::<Vec<u8>>(),
+            ))
         },
         || None,
     )

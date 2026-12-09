@@ -157,7 +157,7 @@ pub fn _llseek(ctx: &mut Context, hFile: u32, lOffset: i32, iOrigin: u32) -> u32
 
 /// A u32 of guest scratch below the stack, for the count the wrapped call stores.
 fn scratch_u32(ctx: &mut Context) -> u32 {
-    (ctx.cpu.regs.esp - 0x200) & !3
+    ctx.cpu.regs.esp.wrapping_sub(0x200) & !3
 }
 
 /// Whether a name holds a path of its own (Wine's contains_path: not a plain relative name,
@@ -165,7 +165,7 @@ fn scratch_u32(ctx: &mut Context) -> u32 {
 fn contains_path(name: &str) -> bool {
     let b = name.as_bytes();
     let sep = |c: u8| c == b'\\' || c == b'/';
-    if b.first().copied().is_some_and(sep) || (b.len() >= 2 && b[1] == b':') {
+    if b.first().copied().is_some_and(sep) || b.get(1) == Some(&b':') {
         return true;
     }
     if b.first() != Some(&b'.') {
@@ -179,7 +179,7 @@ fn contains_path(name: &str) -> bool {
 fn append_ext(name: &str, ext: Option<&str>) -> Option<String> {
     let ext = ext?;
     match name.rfind('.') {
-        Some(i) if !name[i..].contains(['\\', '/']) => None,
+        Some(i) if !name.get(i..).unwrap_or("").contains(['\\', '/']) => None,
         _ => Some(format!("{name}{ext}")),
     }
 }
@@ -193,8 +193,8 @@ fn exists(name: &str) -> bool {
 fn default_search_path() -> Vec<String> {
     let mut dirs = Vec::new();
     if let Some(exe) = super::dll::module_path(0) {
-        if let Some(i) = exe.rfind('\\') {
-            dirs.push(exe[..i].to_string());
+        if let Some((dir, _)) = exe.rsplit_once('\\') {
+            dirs.push(dir.to_string());
         }
     }
     dirs.push(".".to_string());
@@ -300,21 +300,23 @@ fn put_search_result(
     let units: Vec<u16> = full.encode_utf16().collect();
     let len = units.len() as u32;
     if size <= len {
-        return len + 1;
+        return len.saturating_add(1);
     }
     let unit = if wide { 2 } else { 1 };
     for (i, &u) in units.iter().chain(std::iter::once(&0)).enumerate() {
         if wide {
-            ctx.memory.write::<u16>(buf + 2 * i as u32, u);
+            ctx.memory
+                .write::<u16>(buf.wrapping_add(2u32.wrapping_mul(i as u32)), u);
         } else {
-            ctx.memory.write::<u8>(buf + i as u32, u as u8);
+            ctx.memory.write::<u8>(buf.wrapping_add(i as u32), u as u8);
         }
     }
     if file_part != 0 {
         let at = full
-            .rfind('\\')
-            .map_or(0, |i| full[..i + 1].encode_utf16().count() as u32);
-        ctx.memory.write::<u32>(file_part, buf + at * unit);
+            .rsplit_once('\\')
+            .map_or(0, |(dir, _)| dir.encode_utf16().count() as u32 + 1);
+        ctx.memory
+            .write::<u32>(file_part, buf.wrapping_add(at.wrapping_mul(unit)));
     }
     len
 }
@@ -328,9 +330,9 @@ pub fn OpenFile(ctx: &mut Context, lpFileName: u32, lpReOpenBuff: u32, uStyle: u
     if ofs == 0 {
         return HFILE_ERROR;
     }
-    let path_at = ofs + 8;
+    let path_at = ofs.wrapping_add(8);
     ctx.memory.write::<u8>(ofs, 136); // sizeof(OFSTRUCT)
-    ctx.memory.write::<u16>(ofs + 2, 0);
+    ctx.memory.write::<u16>(ofs.wrapping_add(2), 0);
     let name = if uStyle & OF_REOPEN != 0 {
         ctx.memory.read_str(path_at).to_string()
     } else if lpFileName != 0 {
@@ -340,7 +342,7 @@ pub fn OpenFile(ctx: &mut Context, lpFileName: u32, lpReOpenBuff: u32, uStyle: u
     };
     let fail = |ctx: &mut Context| {
         let err = super::last_error();
-        ctx.memory.write::<u16>(ofs + 2, err as u16);
+        ctx.memory.write::<u16>(ofs.wrapping_add(2), err as u16);
         HFILE_ERROR
     };
     let full = super::extra::full_path(&name);
@@ -350,7 +352,7 @@ pub fn OpenFile(ctx: &mut Context, lpFileName: u32, lpReOpenBuff: u32, uStyle: u
     }
     put_path(ctx, path_at, &full);
     if uStyle & OF_PARSE != 0 {
-        ctx.memory.write::<u8>(ofs + 1, 1); // fFixedDisk: not DRIVE_REMOVABLE
+        ctx.memory.write::<u8>(ofs.wrapping_add(1), 1); // fFixedDisk: not DRIVE_REMOVABLE
         return 0;
     }
     let handle = if uStyle & OF_CREATE != 0 {
@@ -387,8 +389,8 @@ pub fn OpenFile(ctx: &mut Context, lpFileName: u32, lpReOpenBuff: u32, uStyle: u
                 "OpenFile(OF_VERIFY): file dates aren't kept, so it always matches"
             );
         }
-        ctx.memory.write::<u16>(ofs + 4, 0);
-        ctx.memory.write::<u16>(ofs + 6, 0);
+        ctx.memory.write::<u16>(ofs.wrapping_add(4), 0);
+        ctx.memory.write::<u16>(ofs.wrapping_add(6), 0);
         h
     };
     if uStyle & OF_EXIST != 0 {
@@ -400,7 +402,7 @@ pub fn OpenFile(ctx: &mut Context, lpFileName: u32, lpReOpenBuff: u32, uStyle: u
 
 fn put_path(ctx: &mut Context, at: u32, path: &str) {
     for (i, b) in path.bytes().chain(std::iter::once(0)).enumerate() {
-        ctx.memory.write::<u8>(at + i as u32, b);
+        ctx.memory.write::<u8>(at.wrapping_add(i as u32), b);
     }
 }
 
@@ -445,39 +447,40 @@ fn long_path(name: &str, short: bool) -> Result<String, u32> {
     let b = name.as_bytes();
     let mut out = String::new();
     let mut rest = name;
-    if b.len() >= 2 && b[0] != b'/' && b[1] == b':' {
-        out.push_str(&name[..2]);
-        rest = &name[2..];
+    if b.first() != Some(&b'/')
+        && b.get(1) == Some(&b':')
+        && let Some((drive, after)) = name.split_at_checked(2)
+    {
+        out.push_str(drive);
+        rest = after;
     }
     if rest.contains(['*', '?']) {
         return Err(123); // ERROR_INVALID_NAME
     }
-    let mut i = 0;
-    let rb = rest.as_bytes();
-    while i < rb.len() {
-        if rb[i] == b'\\' || rb[i] == b'/' {
-            out.push(rb[i] as char);
-            i += 1;
-            continue;
-        }
-        let end = rest[i..].find(['\\', '/']).map_or(rest.len(), |j| i + j);
-        let comp = &rest[i..end];
-        if comp == "." || comp == ".." {
-            out.push_str(comp);
-            i = end;
-            continue;
-        }
-        let probe = format!("{out}{comp}");
-        let entries = super::file::find_entries(&probe);
-        let Some(found) = entries.first() else {
-            return Err(2); // ERROR_FILE_NOT_FOUND
+    // Each piece is a component and the separator after it (the last may have none; a
+    // separator alone is an empty component).
+    for piece in rest.split_inclusive(['\\', '/']) {
+        let (comp, sep) = match piece.char_indices().last() {
+            Some((k, c)) if c == '\\' || c == '/' => piece.split_at(k),
+            _ => (piece, ""),
         };
-        if !short && is_8dot3(comp) {
-            out.push_str(&found.name);
-        } else {
-            out.push_str(comp);
+        if !comp.is_empty() {
+            if comp == "." || comp == ".." {
+                out.push_str(comp);
+            } else {
+                let probe = format!("{out}{comp}");
+                let entries = super::file::find_entries(&probe);
+                let Some(found) = entries.first() else {
+                    return Err(2); // ERROR_FILE_NOT_FOUND
+                };
+                if !short && is_8dot3(comp) {
+                    out.push_str(&found.name);
+                } else {
+                    out.push_str(comp);
+                }
+            }
         }
-        i = end;
+        out.push_str(sep);
     }
     Ok(out)
 }
@@ -503,7 +506,8 @@ fn put_path_result(
     }
     for (i, &u) in units.iter().chain(std::iter::once(&0)).enumerate() {
         if wide {
-            ctx.memory.write::<u16>(buf.wrapping_add(2 * i as u32), u);
+            ctx.memory
+                .write::<u16>(buf.wrapping_add(2u32.wrapping_mul(i as u32)), u);
         } else {
             ctx.memory.write::<u8>(buf.wrapping_add(i as u32), u as u8);
         }
@@ -525,7 +529,7 @@ pub fn GetLongPathNameA(
     let name = ctx.memory.read_str(lpszShortPath).to_string();
     // Wine: the A form works in a MAX_PATH buffer: a longer result is ERROR_FILENAME_EXCED_RANGE.
     let r = long_path(&name, false).and_then(|p| {
-        if p.encode_utf16().count() + 1 > 260 {
+        if p.encode_utf16().count() >= 260 {
             Err(206)
         } else {
             Ok(p)

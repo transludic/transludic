@@ -21,51 +21,56 @@ pub(crate) fn expand(
     let mut count = count;
     let mut total = 1usize;
     let mut s = src;
+    let pct = u16::from(b'%');
+    // Store `units` at `at`, growing the buffer as needed.
     let put = |dst: &mut Vec<u16>, at: usize, units: &[u16]| {
-        if dst.len() < at + units.len() {
-            dst.resize(at + units.len(), 0);
+        let end = at.saturating_add(units.len());
+        if dst.len() < end {
+            dst.resize(end, 0);
         }
-        dst[at..at + units.len()].copy_from_slice(units);
+        if let Some(d) = dst.get_mut(at..end) {
+            d.copy_from_slice(units);
+        }
     };
     let mut pos = 0usize; // where the next copy goes in dst
-    while !s.is_empty() {
+    while let Some((&first, after)) = s.split_first() {
         let (var, len, copy_len): (Vec<u16>, usize, usize);
-        if s[0] != u16::from(b'%') {
-            let l = s
-                .iter()
-                .position(|&c| c == u16::from(b'%'))
-                .unwrap_or(s.len());
-            var = s[..l].to_vec();
-            s = &s[l..];
+        if first != pct {
+            let l = s.iter().position(|&c| c == pct).unwrap_or(s.len());
+            let (text, rest) = s.split_at(l);
+            var = text.to_vec();
+            s = rest;
             len = l;
             copy_len = l;
         } else {
-            let close = s[1..]
-                .iter()
-                .position(|&c| c == u16::from(b'%'))
-                .map(|i| i + 1);
-            match close {
-                Some(l) => match lookup(&s[1..l]) {
-                    Some(value) => {
-                        s = &s[l + 1..];
-                        len = value.len();
-                        let mut c = len;
-                        if count <= c {
-                            c = 0; // the entire value, or nothing at all
+            // `after` is s without its '%'; `name` runs to the closing '%'.
+            match after.iter().position(|&c| c == pct) {
+                Some(n) => {
+                    let (name, rest) = after.split_at(n);
+                    let rest = rest.get(1..).unwrap_or(&[]); // past the closing '%'
+                    match lookup(name) {
+                        Some(value) => {
+                            s = rest;
+                            len = value.len();
+                            let mut c = len;
+                            if count <= c {
+                                c = 0; // the entire value, or nothing at all
+                            }
+                            if count != 0 {
+                                put(&mut dst, pos.saturating_add(c), &[0]);
+                            }
+                            var = value;
+                            copy_len = c;
                         }
-                        if count != 0 {
-                            put(&mut dst, pos + c, &[0]);
+                        None => {
+                            // "%name%" as written
+                            len = n.saturating_add(2);
+                            var = s.get(..len).unwrap_or(s).to_vec();
+                            s = rest;
+                            copy_len = len;
                         }
-                        var = value;
-                        copy_len = c;
                     }
-                    None => {
-                        var = s[..l + 1].to_vec();
-                        len = l + 1;
-                        s = &s[l + 1..];
-                        copy_len = len;
-                    }
-                },
+                }
                 None => {
                     var = s.to_vec();
                     len = s.len();
@@ -74,19 +79,16 @@ pub(crate) fn expand(
                 }
             }
         }
-        total += len;
+        total = total.saturating_add(len);
         if count != 0 {
             let mut copy = copy_len;
-            let mut l = len;
-            if count < l {
-                l = count;
-            }
+            let l = len.min(count);
             if count <= copy {
-                copy = count - 1; // one unit short when it doesn't fit
+                copy = count.saturating_sub(1); // one unit short when it doesn't fit
             }
-            put(&mut dst, pos, &var[..copy.min(var.len())]);
-            count -= l;
-            pos += copy;
+            put(&mut dst, pos, var.get(..copy.min(var.len())).unwrap_or(&[]));
+            count = count.saturating_sub(l);
+            pos = pos.saturating_add(copy);
         }
     }
     if count != 0 {

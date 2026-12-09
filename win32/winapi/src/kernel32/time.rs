@@ -361,13 +361,35 @@ fn checked_filetime(f: [u16; 8]) -> Option<u64> {
     {
         return None;
     }
-    let y2 = if m <= 2 { y - 1 } else { y };
+    // Days from 1970-01-01 (the civil-from-days algorithm), then 100 ns units from 1601. The
+    // fields are range-checked above, so none of this overflows; checked all the same.
+    let y2 = if m <= 2 { y.checked_sub(1)? } else { y };
     let era = y2.div_euclid(400);
-    let yoe = y2 - era * 400;
-    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
-    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
-    let ms_total = (days * 86400 + hh * 3600 + mm * 60 + ss) * 1000 + ms;
-    Some((ms_total * 10_000 + 116_444_736_000_000_000) as u64)
+    let yoe = y2.rem_euclid(400);
+    let mp = m.checked_add(9)?.rem_euclid(12);
+    let doy = mp
+        .checked_mul(153)?
+        .checked_add(2)?
+        .checked_div(5)?
+        .checked_add(d)?
+        .checked_sub(1)?;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(yoe.checked_mul(365)?)?
+        .checked_add(yoe.checked_div(4)?)?
+        .checked_sub(yoe.checked_div(100)?)?
+        .checked_add(doy)?
+        .checked_sub(719_468)?;
+    let secs = days
+        .checked_mul(86400)?
+        .checked_add(hh.checked_mul(3600)?)?
+        .checked_add(mm.checked_mul(60)?)?
+        .checked_add(ss)?;
+    let ms_total = secs.checked_mul(1000)?.checked_add(ms)?;
+    let ft = ms_total
+        .checked_mul(10_000)?
+        .checked_add(116_444_736_000_000_000)?;
+    u64::try_from(ft).ok()
 }
 
 /// Set the clock to `ft` (UTC): the host's clock isn't the program's to change, so as Wine's
@@ -377,8 +399,8 @@ fn checked_filetime(f: [u16; 8]) -> Option<u64> {
 fn set_system_time(ft: u64) -> bool {
     let (ms, _) = host::wall_clock();
     let now = ((ms / 1000.0 + 11_644_473_600.0) * 1e7) as i64;
-    let diff = ft as i64 - now;
-    if diff.abs() < 5_000_000 {
+    let diff = (ft as i64).saturating_sub(now);
+    if diff.unsigned_abs() < 5_000_000 {
         return true;
     }
     super::set_last_error(1314); // ERROR_PRIVILEGE_NOT_HELD
@@ -386,7 +408,10 @@ fn set_system_time(ft: u64) -> bool {
 }
 
 fn read_system_time(ctx: &Context, at: u32) -> [u16; 8] {
-    std::array::from_fn(|i| ctx.memory.read::<u16>(at + 2 * i as u32))
+    std::array::from_fn(|i| {
+        ctx.memory
+            .read::<u16>(at.wrapping_add(2u32.wrapping_mul(i as u32)))
+    })
 }
 
 // provenance: wine-informed dlls/kernelbase/time.c SetLocalTime
@@ -396,7 +421,7 @@ pub fn SetLocalTime(ctx: &mut Context, lpSystemTime: u32) -> bool {
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     };
-    set_system_time(shift_filetime(local, -host::wall_clock().1))
+    set_system_time(shift_filetime(local, host::wall_clock().1.saturating_neg()))
 }
 
 // provenance: wine-informed dlls/kernelbase/time.c SetSystemTime

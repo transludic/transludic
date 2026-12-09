@@ -704,7 +704,8 @@ const STATUS_PENDING: u32 = 0x103;
 /// The file offset an OVERLAPPED (at `ov`, if not 0) names: Offset | OffsetHigh << 32.
 fn overlapped_offset(ctx: &Context, ov: u32) -> Option<u64> {
     (ov != 0).then(|| {
-        ctx.memory.read::<u32>(ov + 8) as u64 | (ctx.memory.read::<u32>(ov + 12) as u64) << 32
+        ctx.memory.read::<u32>(ov.wrapping_add(8)) as u64
+            | (ctx.memory.read::<u32>(ov.wrapping_add(12)) as u64) << 32
     })
 }
 
@@ -713,8 +714,8 @@ fn overlapped_offset(ctx: &Context, ov: u32) -> Option<u64> {
 /// complete synchronous I/O in the call and set the event; kernel32_push_missing.c).
 fn overlapped_done(ctx: &mut Context, ov: u32, status: u32, bytes: u32) {
     ctx.memory.write::<u32>(ov, status);
-    ctx.memory.write::<u32>(ov + 4, bytes);
-    let event = ctx.memory.read::<u32>(ov + 16);
+    ctx.memory.write::<u32>(ov.wrapping_add(4), bytes);
+    let event = ctx.memory.read::<u32>(ov.wrapping_add(16));
     if event != 0 {
         super::event::signal_event(crate::HANDLE::from_raw(event & !1));
     }
@@ -745,7 +746,7 @@ pub fn GetOverlappedResult(
             "GetOverlappedResult(bWait) on a STATUS_PENDING OVERLAPPED: returns at once"
         );
     }
-    let bytes = ctx.memory.read::<u32>(lpOverlapped + 4);
+    let bytes = ctx.memory.read::<u32>(lpOverlapped.wrapping_add(4));
     ctx.memory.write::<u32>(lpNumberOfBytesTransferred, bytes);
     let error = match status {
         0 | STATUS_PENDING => 0,

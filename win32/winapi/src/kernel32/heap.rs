@@ -112,7 +112,7 @@ pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32)
     if total <= NumberOfHeaps {
         for (i, h) in list.iter().enumerate() {
             ctx.memory
-                .write::<u32>(ProcessHeaps.wrapping_add(4 * i as u32), *h);
+                .write::<u32>(ProcessHeaps.wrapping_add(4u32.wrapping_mul(i as u32)), *h);
         }
     }
     total
