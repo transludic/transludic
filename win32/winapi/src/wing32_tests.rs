@@ -8,6 +8,7 @@
 use super::*;
 use crate::gdi32::{GetDIBColorTable, GetObjectType, SelectObject};
 
+// provenance: clean tools/wineprobe/wing32.c (Wine 12 run outputs) (LGPL-2.1-or-later)
 const PROBE: &str = include_str!("wing32_wine_probe.txt");
 
 /// The probe's line for case `name`, after the name.
@@ -462,6 +463,7 @@ fn halftone_palette_and_brush() {
     );
 }
 
+// provenance: wine-data dlls/wing32/tests/wing32.c test_WinGGetDIBPointer (LGPL-2.1-or-later)
 /// Wine's dlls/wing32/tests/wing32.c test_WinGGetDIBPointer: a 1x1 24-bit DIB from
 /// WinGCreateBitmap; WinGGetDIBPointer(NULL, NULL) is NULL, of the bitmap (with or without a
 /// BITMAPINFO) not NULL.

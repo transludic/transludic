@@ -5,6 +5,7 @@
 //!
 //! Programs load it by name (LoadLibrary("WING32.DLL") and GetProcAddress): a layout opts in with
 //! "dynamic wing32" (lib.rs DYNAMIC_EXPORTS).
+// provenance: wine-port dlls/wing32/wing32.c (all ten exports, thin gdi32 forwards) (LGPL-2.1-or-later)
 // Wine: dlls/wing32/wing32.c (all ten exports of wing32.spec).
 
 use runtime::Context;

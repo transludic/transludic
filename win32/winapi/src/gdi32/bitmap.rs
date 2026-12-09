@@ -33,6 +33,7 @@ pub fn BitBlt(
     StretchBlt(ctx, hdc, x, y, cx, cy, hdcSrc, x1, y1, cx, cy, rop)
 }
 
+// provenance: wine-port dlls/win32u/dibdrv/bitblt.c calc_1d_stretch_params, stretch_bitmapinfo; dlls/win32u/dibdrv/primitives.c stretch_row_*, shrink_row_* (LGPL-2.1-or-later)
 /// SetStretchBltMode's modes (wingdi.h): STRETCH_ANDSCANS, STRETCH_ORSCANS,
 /// STRETCH_DELETESCANS (COLORONCOLOR), STRETCH_HALFTONE.
 pub const BLACKONWHITE: i32 = 1;

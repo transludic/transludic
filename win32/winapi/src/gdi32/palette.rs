@@ -5,6 +5,7 @@ use runtime::Context;
 
 use crate::gdi32::{self, COLORREF, HDC, HGDIOBJ, Object};
 
+// provenance: wine-data dlls/win32u/dib.c get_default_color_table (LGPL-2.1-or-later)
 /// Wine's 8-bit default colour table, which its halftone palette is (dlls/win32u/dib.c
 /// get_default_color_table, table_8: RGBQUADs, blue first; the first and last ten entries are
 /// the default system palette's).
@@ -267,6 +268,7 @@ const TABLE_8: [[u8; 3]; 256] = [
     [0xff, 0xff, 0xff],
 ];
 
+// provenance: wine-port dlls/win32u/palette.c NtGdiCreateHalftonePalette (LGPL-2.1-or-later)
 /// CreateHalftonePalette: a logical palette of Wine's 256 halftone colours, flags 0.
 // Wine: dlls/win32u/palette.c NtGdiCreateHalftonePalette (get_default_color_table(8) whatever
 // the DC: Wine's FIXME, the halftone palette of a display deeper than 8 bits)
@@ -282,6 +284,7 @@ pub fn CreateHalftonePalette(_ctx: &mut Context, _hdc: HDC) -> HGDIOBJ {
 /// PALETTEENTRY's peFlags: an entry the program may animate.
 const PC_RESERVED: u8 = 0x01;
 
+// provenance: wine-port dlls/win32u/palette.c animate_palette (LGPL-2.1-or-later)
 /// AnimatePalette: entries `start..start + count` (cut at the palette's end) replaced by
 /// `entries`' where the palette's entry is PC_RESERVED, the others left. TRUE; FALSE for a
 /// handle that isn't a palette or a start past its end. The stock DEFAULT_PALETTE is left as
@@ -329,6 +332,7 @@ pub fn AnimatePalette(
     true
 }
 
+// provenance: wine-port dlls/win32u/palette.c NtGdiGetNearestPaletteIndex (LGPL-2.1-or-later)
 /// GetNearestPaletteIndex: the index of the palette entry nearest `crColor` (least squared
 /// distance in red, green and blue; the first of equals; an exact match ends the search). 0 for
 /// a handle that isn't a palette.
@@ -356,6 +360,7 @@ pub fn GetNearestPaletteIndex(_ctx: &mut Context, hpal: HGDIOBJ, crColor: COLORR
     best.0
 }
 
+// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs) (LGPL-2.1-or-later)
 #[cfg(test)]
 mod tests {
     use super::*;
