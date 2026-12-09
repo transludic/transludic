@@ -37,12 +37,21 @@ comments), for a cleanup baseline.
 --deny-hash H and --private-hash H add a sha256 to the identity and wording lists.
 """
 import argparse
+import base64
+import binascii
+import bz2
 import fnmatch
+import gzip
 import hashlib
+import io
+import lzma
 import os
 import re
 import subprocess
 import sys
+import tarfile
+import tomllib
+import zipfile
 
 # sha256 of lowercase identifiers that must appear nowhere: e-mail addresses, the local user name
 # and host name of the machine the project is developed on.
@@ -90,13 +99,26 @@ SECRET_NAMES = ["*_token.txt", "*token*.txt", ".env", ".env.*", "rclone.conf", "
                 "id_ed25519*", ".netrc", "credentials.json", ".dev.vars"]
 SECRET_RE = re.compile(r"-----BEGIN (RSA |EC |OPENSSH |DSA |)PRIVATE KEY-----|\bghp_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{40,}"
                        r"|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}")
-GAME_EXT = re.compile(r"\.(grp|mpq|pk3|pk4|wad|gob|rez|u|utx|unr|uax|umx|dmo|rts|bik|smk|iso|bin|cue|mdf|nrg|cab|hdr|art|con|voc|kvx)$", re.I)
+GAME_EXT = re.compile(r"\.(grp|mpq|pk3|pk4|pak|wad|gob|rez|u|utx|unr|uax|umx|dmo|rts|bik|smk|iso|bin|cue|mdf|nrg|cab|hdr|art|con|voc|kvx"
+                      r"|ogg|dat|shr|wasm)(\.(gz|bz2|xz))?$", re.I)
 # Markers convert/convert.py leaves: a work directory (the game's files, its build, the site) and a
 # translated program's crates under out/<id>/. Every file below either is the game's or made from it.
 MARKERS = (".utsushi-work", ".utsushi-convert")
-GAME_EXT_OK = re.compile(r"^(web/public/icons/|out/[^/]+/(data|[^/]+/data)/)")
-# The upstream project's translated test programs keep their images here.
-EXE_OK = re.compile(r"^(out/([^/]+/)+data/[0-9a-f]{8}\.raw|win32/tests/[^/]+/[^/]+\.exe)$")
+# A path with this component is a convert.py work directory (its default name), wherever it is and
+# whatever git ignores: its markers are themselves ignored, so a clone never has them.
+WORK_DIR_NAME = "utsushi-work"
+# The project's own files that the game and executable rules would otherwise refuse: the upstream
+# test programs' images and the project's own test executables, each pinned by path and sha256.
+ALLOW_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leak_allow.sha256")
+# Limits for looking inside archives and embedded blobs (a decompression bomb must not stall CI).
+NEST_DEPTH = 4
+NEST_BYTES = 1 << 30
+# Embedded data in text: runs of byte literals (0x12, 255, b"\x12"), base64 and hex, decoded and
+# checked like a file. Shorter runs are left alone (tables of constants, hashes).
+BYTE_RUN_RE = re.compile(r"(?:(?:0[xX][0-9a-fA-F]{1,2}|\d{1,3})(?:u8)?\s*,\s*){63,}(?:0[xX][0-9a-fA-F]{1,2}|\d{1,3})")
+ESC_RUN_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){64,}")
+B64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{44,}={0,2}")
+HEX_RUN_RE = re.compile(r"\b[0-9a-fA-F]{256,}\b")
 HOST_RE = re.compile(r"\b(127\.0\.0\.1|localhost|0\.0\.0\.0):(?!(8080|8000)\b)\d{2,5}\b|\b192\.168\.\d{1,3}\.\d{1,3}\b|\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")
 WORDING = [
     ("session link", re.compile(r"\bsession_[0-9A-Za-z]{12,}|/code/sess[i]on", re.I)),
@@ -114,18 +136,120 @@ def files_of(root):
     return sorted(set(git("ls-files", "-z") + git("ls-files", "-z", "--others", "--exclude-standard")))
 
 
-def recipe_hashes(root):
-    """Every sha256 a recipe lists (the game's own files)."""
-    out = {}
+def recipe_hashes(root, files=()):
+    """Every sha256 any recipe lists (the game's own files and installers), in any case and any
+    TOML form, from every recipe.toml: under recipes/ and anywhere else among the files checked.
+    Returns ({sha256: where}, {recipe ids})."""
+    out, ids = {}, set()
+    paths = set()
     rdir = os.path.join(root, "recipes")
-    if not os.path.isdir(rdir):
-        return out
-    for d, _, names in os.walk(rdir):
-        for n in names:
-            if n == "recipe.toml":
-                for m in re.finditer(r'^\s*"?([^"=\n]+?)"?\s*=\s*"([0-9a-f]{64})"', open(os.path.join(d, n)).read(), re.M):
-                    out[m.group(2)] = f"{os.path.relpath(d, root)}: {m.group(1)}"
-    return out
+    if os.path.isdir(rdir):
+        for d, _, names in os.walk(rdir):
+            paths.update(os.path.join(d, n) for n in names if n == "recipe.toml")
+    paths.update(os.path.join(root, f) for f in files if os.path.basename(f) == "recipe.toml")
+    for p in sorted(paths):
+        if not os.path.isfile(p) or os.path.islink(p):
+            continue
+        rel = os.path.relpath(os.path.dirname(p), root)
+        ids.add(os.path.basename(os.path.dirname(p)))
+        text = open(p, "rb").read().decode("utf-8", "replace")
+        try:
+            data = tomllib.loads(text)
+            if isinstance(data.get("id"), str):
+                ids.add(data["id"])
+        except tomllib.TOMLDecodeError:
+            pass
+        # Every 64-digit hex string in the file, whatever its case or the table form around it.
+        for m in re.finditer(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])", text):
+            out.setdefault(m.group(0).lower(), f"{rel}/recipe.toml")
+    return out, ids
+
+
+def load_allow(path=ALLOW_FILE):
+    """{path: sha256} of the project's own files the game rules allow."""
+    allow = {}
+    if os.path.isfile(path):
+        for line in open(path):
+            line = line.split("#")[0].strip()
+            if line:
+                h, rel = line.split(None, 1)
+                allow[rel.strip()] = h.lower()
+    return allow
+
+
+def nested(body, depth=0, budget=None):
+    """(label, bytes) for what is inside body: zip members (self-extracting ones too), tar members,
+    and gzip, bzip2 and xz contents, recursively, within NEST_DEPTH and NEST_BYTES."""
+    budget = budget if budget is not None else [NEST_BYTES]
+    if depth >= NEST_DEPTH or budget[0] <= 0:
+        return
+    bio = io.BytesIO(body)
+    inner = []
+    try:
+        if zipfile.is_zipfile(bio):
+            with zipfile.ZipFile(bio) as z:
+                for info in z.infolist():
+                    if not info.is_dir() and info.file_size <= budget[0]:
+                        inner.append((info.filename, z.read(info)))
+    except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError, EOFError, ValueError):
+        pass
+    if not inner:
+        try:
+            with tarfile.open(fileobj=io.BytesIO(body), mode="r:*") as t:
+                for m in t.getmembers():
+                    if m.isfile() and m.size <= budget[0]:
+                        f = t.extractfile(m)
+                        if f:
+                            inner.append((m.name, f.read()))
+        except (tarfile.TarError, OSError, EOFError, ValueError, lzma.LZMAError):
+            pass
+    if not inner:
+        for magic, fn, name in ((b"\x1f\x8b", gzip.decompress, "(gzip)"), (b"BZh", bz2.decompress, "(bzip2)"),
+                                (b"\xfd7zXZ", lzma.decompress, "(xz)")):
+            if body.startswith(magic):
+                try:
+                    inner.append((name, fn(body)))
+                except (OSError, EOFError, ValueError, lzma.LZMAError):
+                    pass
+    for label, data in inner:
+        budget[0] -= len(data)
+        if budget[0] < 0:
+            return
+        yield label, data
+        for sub, d in nested(data, depth + 1, budget):
+            yield f"{label}/{sub}", d
+
+
+def embedded(text):
+    """(label, bytes) for data embedded in a text file: byte-literal arrays, \\x escape runs, base64
+    and long hex runs, decoded."""
+    for m in BYTE_RUN_RE.finditer(text):
+        vals = [int(v, 16) if v.lower().startswith("0x") else int(v) for v in re.findall(r"0[xX][0-9a-fA-F]{1,2}|\d{1,3}", m.group(0))]
+        if all(v < 256 for v in vals):
+            yield "byte array", bytes(vals)
+    for m in ESC_RUN_RE.finditer(text):
+        yield "escaped bytes", bytes.fromhex(m.group(0).replace("\\x", ""))
+    for m in B64_RUN_RE.finditer(text):
+        v = m.group(0)
+        try:
+            yield "base64", base64.b64decode(v + "=" * (-len(v) % 4), validate=True)
+        except (binascii.Error, ValueError):
+            pass
+    for m in HEX_RUN_RE.finditer(text):
+        if len(m.group(0)) % 2 == 0:
+            yield "hex", bytes.fromhex(m.group(0))
+
+
+def game_content(data, games):
+    """Why these bytes are a game's file or made from one, or None."""
+    h = hashlib.sha256(data).hexdigest()
+    if h in games:
+        return f"a game's file ({games[h]})"
+    if data[:4] == b"\0asm":
+        return "a WebAssembly module (a translated program)"
+    if data[:2] == b"MZ":
+        return "an executable image (MZ header)"
+    return None
 
 
 def strict(rel, prefixes):
@@ -145,13 +269,24 @@ def marked_dir(root, rel, cache):
         d = os.path.dirname(d)
 
 
-def check(root, files, prefixes, deny, report=False, private=PRIVATE_SHA256):
+def check(root, files, prefixes, deny, report=False, private=PRIVATE_SHA256, allow=None):
     findings, baseline = [], {}
-    games = recipe_hashes(root)
+    games, ids = recipe_hashes(root, files)
+    allow = load_allow() if allow is None else allow
     marks = {}
     for rel in files:
         path = os.path.join(root, rel)
-        if not os.path.isfile(path) or os.path.islink(path):
+        parts = rel.replace("\\", "/").split("/")
+        # Where it is: a work directory (by name, at any depth) or a recipe's translation
+        # (out/<recipe id>/), whatever markers or ignore files say.
+        if any(p.lower() == WORK_DIR_NAME for p in parts[:-1]):
+            findings.append((rel, "game", f"inside a {WORK_DIR_NAME}/ directory (a convert.py work directory)"))
+        if len(parts) > 2 and parts[0] == "out" and parts[1] in ids:
+            findings.append((rel, "game", f"inside out/{parts[1]}/ (a recipe's translated game code)"))
+        if os.path.islink(path):
+            findings.append((rel, "game", "a symbolic link (not allowed in the repository: it could point at anything)"))
+            continue
+        if not os.path.isfile(path):
             continue
         name = os.path.basename(rel)
         body = open(path, "rb").read()
@@ -159,21 +294,33 @@ def check(root, files, prefixes, deny, report=False, private=PRIVATE_SHA256):
         if any(fnmatch.fnmatch(name, p) for p in SECRET_NAMES):
             findings.append((rel, "secret", f"a credentials file name ({name})"))
         h = hashlib.sha256(body).hexdigest()
-        if h in games:
-            findings.append((rel, "game", f"it is a game's file ({games[h]})"))
-        if GAME_EXT.search(rel) and not GAME_EXT_OK.search(rel):
+        allowed = allow.get(rel) == h
+        why = game_content(body, games)
+        if why and not allowed:
+            findings.append((rel, "game", why))
+        if GAME_EXT.search(rel) and not allowed:
             findings.append((rel, "game", "a game data file extension"))
-        if body[:2] == b"MZ" and not EXE_OK.search(rel):
-            findings.append((rel, "game", "an executable image (MZ header)"))
-        # A translated program, wherever it is: every wasm module here is a build of one.
-        if body[:4] == b"\0asm":
-            findings.append((rel, "game", "a WebAssembly module (a translated program)"))
+        # Inside archives and compressed files, at any depth.
+        for label, data in nested(body):
+            why = game_content(data, games)
+            if why:
+                findings.append((rel, "game", f"{label}: {why}"))
+            elif GAME_EXT.search(label):
+                findings.append((rel, "game", f"{label}: a game data file extension"))
         if name in MARKERS:
             findings.append((rel, "game", "a convert.py work or translation marker"))
         m = marked_dir(root, rel, marks)
         if m:
             findings.append((rel, "game", f"inside a convert.py work or translation directory ({m})"))
         binary = b"\0" in body[:8192]
+        # Data embedded in text (byte arrays, escapes, base64, hex), decoded, and inside that.
+        if not binary and not allowed:
+            text = body.decode("utf-8", "replace")
+            for label, data in embedded(text):
+                why = game_content(data, games)
+                inner = None if why else next(((l, w) for l, d in nested(data) for w in [game_content(d, games)] if w), None)
+                if why or inner:
+                    findings.append((rel, "game", f"embedded {label}: " + (why or f"{inner[0]}: {inner[1]}")))
         # Words: hashed and compared with both lists (binary files too, for the identity list).
         for w in set(WORD_RE.findall(body)):
             for t in {w.lower(), w.lower().strip(b"._-"), w.lower().split(b".")[0]}:

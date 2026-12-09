@@ -71,9 +71,18 @@ The example is Duke Nukem 3D's shareware episode, whose licence lets it be passe
 To run only some stages, use `--from` and `--to`, e.g. `--from page` after changing the page. Each
 stage's output stays in the work directory: `./utsushi-work/<recipe id>/` by default, or `--work DIR`,
 or `UTSUSHI_WORK=DIR`. That directory holds the game's files and everything made from them, so
-convert.py marks it and writes a `.gitignore` into it (git ignores it wherever it is), and
-`convert/leak_check.py` refuses any file from it. The translated crates under `out/<recipe id>/`
-are marked and ignored the same way. Keep work directories out of anything you publish.
+convert.py writes a `.gitignore` into it, so git ignores it wherever it is, and the translated
+crates under `out/<recipe id>/` get one too. That only keeps them out of `git add`: a forced add, a
+copy, or an archive of the folder still carries the game. `convert/leak_check.py` refuses what it
+can recognise:
+- anything in a directory named `utsushi-work`, and anything under `out/<recipe id>/`;
+- files a recipe lists by hash, also inside zip, tar and compressed files, and when embedded as
+  byte arrays, base64 or hex in source files;
+- WebAssembly modules and executables, and files with common game-data extensions.
+
+A work directory given another name with `--work`, or game data in a form it doesn't recognise,
+is not caught. Give a work directory of another name a place outside the repository, and keep
+every work directory out of anything you publish.
 
 The end of a successful run looks like this:
 
@@ -113,7 +122,8 @@ licence note above before putting it anywhere other people can reach.
 | `convert/import_gate.sh`, `convert/import_gate.py`, `convert/winapi_have.py` | the import gate (Windows programs) |
 | `convert/translate_program.sh` | translates a Windows program's exe and DLLs (a tc layout) into crates |
 | `convert/web_index.py` | the page's index of the game's files |
-| `convert/leak_check.py`, `convert/check.sh` | the repository's leak check and the tooling's tests (CI) |
+| `convert/leak_check.py`, `convert/leak_allow.sha256`, `convert/check.sh` | the repository's leak check, the project's own executables it allows (by hash), and the tooling's tests |
+| `convert/ci/` | a GitHub Actions workflow for `convert/check.sh`, not enabled (`convert/ci/NOTE.md`) |
 | `recipes/<id>/` | one game's recipe: data only |
 
 Settings are read as `UTSUSHI_<NAME>`, with `THESEUS_<NAME>`, the project's earlier name, as a
@@ -132,6 +142,15 @@ recipe, and it does not belong in the shared engine crates. A recipe names a hoo
 (`translate.env`, e.g. `TC_HOOK`). Where the hook code itself should live is still open; one
 proposal is a crate per game under `games/<id>/`, linked by the program crate when the recipe asks
 for it. Every game must still run without its hooks, perhaps slower or rougher.
+
+## Recipes you run are trusted
+
+A recipe is data, but it decides which files are copied where, which addresses tc hooks, and
+which settings the game gets. convert.py checks what it can: recipe paths must be plain relative
+paths inside the recipe and the work directory, recipes may not contain symbolic links, and tc's
+settings and flags come from a short allow-list. It still runs the translator and the compiler on
+what the recipe describes, so only run recipes from this repository or from people you trust,
+and read a recipe before running it.
 
 ## When it fails
 

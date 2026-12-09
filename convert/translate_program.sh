@@ -56,7 +56,8 @@ add_member() {
   grep -q "\"$m\"" "$WS" || sed -i "s|^members = \[|members = [\n  \"$m\",|" "$WS"
 }
 # tc's time and memory in its log, where GNU time is installed.
-TIME=(); [ -x /usr/bin/time ] && TIME=(/usr/bin/time -f "tc: %es %MKB")
+# (GNU time only: the BSD/macOS one has no -f.)
+TIME=(); /usr/bin/time -f "" true >/dev/null 2>&1 && TIME=(/usr/bin/time -f "tc: %es %MKB")
 stems=(); deps=""; jobs_=(); x64=0
 # The stem names a crate: lowercase, and dots or dashes (ioquake3.x86_64.exe) become _.
 stem_of() { local s; s=$(basename "$1"); s=${s%.*}; echo "$s" | tr 'A-Z.-' 'a-z__'; }
