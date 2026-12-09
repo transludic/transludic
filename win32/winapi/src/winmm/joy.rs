@@ -33,8 +33,14 @@ pub fn joyGetDevCapsA(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u3
         return JOYERR_PARMS;
     }
     if uJoyID == u32::MAX {
-        // Wine answers JOYERR_NOERROR and copies its (unset) W caps: zeroes here.
-        if !crate::guest::write_bytes(&mut ctx.memory, pjc, &vec![0; cbjc as usize]) {
+        // Wine answers JOYERR_NOERROR with its W caps zeroed but for szRegKey "DINPUT.DLL",
+        // converted: JOYCAPSA's szRegKey is at 112 (wMid, wPid, szPname[32], 15 UINTs).
+        const REGKEY_AT: usize = 112;
+        let mut caps = vec![0u8; cbjc as usize];
+        for (d, s) in caps.iter_mut().skip(REGKEY_AT).zip(b"DINPUT.DLL") {
+            *d = *s;
+        }
+        if !crate::guest::write_bytes(&mut ctx.memory, pjc, &caps) {
             crate::guest::bad_pointer("joyGetDevCapsA", pjc);
             return MMSYSERR_INVALPARAM;
         }
@@ -71,7 +77,7 @@ pub fn joyGetPos(_ctx: &mut Context, _uJoyID: u32, pji: u32) -> u32 {
     JOYERR_PARMS
 }
 
-// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs) (LGPL-2.1-or-later)
+// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs)
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +130,20 @@ mod tests {
             joyGetDevCapsA(ctx, 0, 0, SIZEOF_JOYCAPSA),
             want("joydevcaps_null")
         );
+        // id ~0: the caps zeroed but for szRegKey (the probe fills them with 0xcc first).
+        assert!(crate::guest::write_bytes(
+            &mut ctx.memory,
+            caps,
+            &[0xcc; 404]
+        ));
+        let r = joyGetDevCapsA(ctx, u32::MAX, caps, SIZEOF_JOYCAPSA);
+        let regkey = ctx.memory.read_str(caps + 112);
+        let pname0 = ctx.memory.read::<u8>(caps + 4);
+        let xmax = ctx.memory.read::<u32>(caps + 40);
+        let oem0 = ctx.memory.read::<u8>(caps + 144);
+        let got = format!(
+            "joydevcaps_minus1 ret={r} regkey={regkey} pname0={pname0} xmax={xmax} oem0={oem0}"
+        );
+        assert!(probe.lines().any(|l| l == got), "{got}");
     }
 }

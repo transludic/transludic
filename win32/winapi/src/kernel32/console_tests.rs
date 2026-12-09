@@ -5,7 +5,7 @@
 
 use super::*;
 
-// provenance: clean tools/wineprobe/kernel32_console.c (Wine 12 run outputs) (LGPL-2.1-or-later)
+// provenance: clean tools/wineprobe/kernel32_console.c (Wine 12 run outputs)
 const PROBE: &str = include_str!("console_wine_probe.txt");
 
 fn probe(name: &str) -> &'static str {
@@ -143,6 +143,18 @@ fn console_as_wine() {
             SetConsoleCursorPosition(c, out, at(79, 24))
         });
         info(ctx, "info_cursor3", out);
+        // The window follows the cursor.
+        for (name, x, y) in [
+            ("scroll_down", 3, 100),
+            ("scroll_end", 3, 149),
+            ("scroll_up", 3, 40),
+            ("scroll_top", 0, 0),
+        ] {
+            call(ctx, &format!("cursorpos_{name}"), |c| {
+                SetConsoleCursorPosition(c, out, at(x, y))
+            });
+            info(ctx, &format!("info_{name}"), out);
+        }
         let ci = cursor_info(ctx, 25, 0);
         call(ctx, "cursorinfo", |c| SetConsoleCursorInfo(c, out, ci));
         {
@@ -209,6 +221,20 @@ fn console_as_wine() {
             FillConsoleOutputCharacterA(c, out, b'C'.into(), 3, at(-1, 0), OUT)
         });
         written(ctx, "fill_neg_written");
+        // x -1 on row 1: the start wraps to row 0's last cell.
+        ctx.memory.write::<u32>(OUT, 0xdead);
+        call(ctx, "fill_wrapstart", |c| {
+            FillConsoleOutputCharacterA(c, out, b'E'.into(), 3, at(-1, 1), OUT)
+        });
+        written(ctx, "fill_wrapstart_written");
+        {
+            let con = console();
+            let cells = &con.as_ref().unwrap().chars[78..82];
+            assert_eq!(
+                format!("n=4 text={}", String::from_utf8_lossy(cells)),
+                probe("fill_wrapstart_read")
+            );
+        }
         call(ctx, "fill_nullwritten", |c| {
             FillConsoleOutputCharacterA(c, out, b'D'.into(), 3, at(0, 0), 0)
         });
@@ -262,5 +288,12 @@ fn console_as_wine() {
         call(ctx, "title_freed", |c| SetConsoleTitleA(c, t));
         call(ctx, "alloc3", AllocConsole);
         call(ctx, "free4", FreeConsole);
+        super::super::set_last_error(0xdead_beef);
+        let r = AllocConsole(ctx);
+        assert_eq!(
+            format!("ret={} err={}", r as i32, super::super::GetLastError(ctx)),
+            probe("alloc_lasterror")
+        );
+        FreeConsole(ctx);
     });
 }

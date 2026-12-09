@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
 //! The console a GUI program opens for itself (AllocConsole): Jedi Knight's debug console, and
 //! the like. A browser has no console window, so this one lives in memory: a screen buffer of
 //! Wine's size, its cursor, attributes and title, which the calls below read and change as
@@ -43,6 +44,39 @@ struct Console {
     cursor_size: u32,
     cursor_visible: bool,
     title: Vec<u8>,
+    /// The window onto the buffer: left, top, right, bottom (it follows the cursor).
+    win: [i16; 4],
+}
+
+// provenance: wine-port programs/conhost/conhost.c scroll_to_cursor (LGPL-2.1-or-later)
+/// The window moved, keeping its size, so the cursor is inside it.
+// Wine: programs/conhost/conhost.c scroll_to_cursor (get_bounded_cursor_x: x at most width - 1)
+fn scroll_to_cursor(c: &mut Console) {
+    let [mut left, mut top, right, bottom] = c.win.map(i32::from);
+    let (width, height) = (WIDTH as i32, HEIGHT as i32);
+    let w = right.saturating_sub(left).saturating_add(1);
+    let h = bottom.saturating_sub(top).saturating_add(1);
+    let cx = i32::try_from(c.cursor.0)
+        .unwrap_or(i32::MAX)
+        .min(width.saturating_sub(1));
+    let cy = i32::try_from(c.cursor.1).unwrap_or(i32::MAX);
+    if cx < left {
+        left = cx.min(width.saturating_sub(w));
+    } else if cx > right {
+        left = cx.max(w).saturating_sub(w).saturating_add(1);
+    }
+    if cy < top {
+        top = cy.min(height.saturating_sub(h));
+    } else if cy > bottom {
+        top = cy.max(h).saturating_sub(h).saturating_add(1);
+    }
+    let s = |v: i32| i16::try_from(v).unwrap_or(i16::MAX);
+    c.win = [
+        s(left),
+        s(top),
+        s(left.saturating_add(w).saturating_sub(1)),
+        s(top.saturating_add(h).saturating_sub(1)),
+    ];
 }
 
 static CONSOLE: std::sync::Mutex<Option<Console>> = std::sync::Mutex::new(None);
@@ -150,8 +184,12 @@ pub fn AllocConsole(_ctx: &mut Context) -> bool {
         cursor_size: DEFAULT_CURSOR_SIZE,
         cursor_visible: true,
         title: Vec::new(),
+        win: WINDOW,
     });
     log::info!("console: allocated ({WIDTH}x{HEIGHT})");
+    drop(c);
+    // Wine: alloc_console ends SetLastError( ERROR_SUCCESS ).
+    super::set_last_error(0);
     true
 }
 
@@ -179,10 +217,10 @@ pub fn GetConsoleScreenBufferInfo(ctx: &mut Context, hConsoleOutput: u32, lpInfo
             s(c.cursor.0),
             s(c.cursor.1),
             c.attr as i16,
-            WINDOW[0],
-            WINDOW[1],
-            WINDOW[2],
-            WINDOW[3],
+            c.win[0],
+            c.win[1],
+            c.win[2],
+            c.win[3],
             MAX_WINDOW[0].min(s(WIDTH)),
             MAX_WINDOW[1].min(s(HEIGHT)),
         ];
@@ -199,6 +237,7 @@ pub fn GetConsoleScreenBufferInfo(ctx: &mut Context, hConsoleOutput: u32, lpInfo
     true
 }
 
+// provenance: wine-port programs/conhost/conhost.c set_output_info (SET_CONSOLE_OUTPUT_INFO_CURSOR_GEOM's checks) (LGPL-2.1-or-later)
 /// SetConsoleCursorInfo: the cursor's height (1..=100 percent of a cell, else
 /// ERROR_INVALID_PARAMETER) and visibility, from the CONSOLE_CURSOR_INFO at `lpInfo`.
 // Wine: dlls/kernelbase/console.c SetConsoleCursorInfo -> programs/conhost/conhost.c
@@ -229,6 +268,7 @@ pub fn SetConsoleCursorInfo(ctx: &mut Context, hConsoleOutput: u32, lpInfo: u32)
     .is_some()
 }
 
+// provenance: wine-port programs/conhost/conhost.c set_output_info (SET_CONSOLE_OUTPUT_INFO_CURSOR_POS's checks) (LGPL-2.1-or-later)
 /// SetConsoleCursorPosition: the cursor to `dwCursorPosition`, which must be inside the buffer
 /// (else ERROR_INVALID_PARAMETER).
 // Wine: dlls/kernelbase/console.c SetConsoleCursorPosition -> conhost.c set_output_info
@@ -247,7 +287,10 @@ pub fn SetConsoleCursorPosition(
         if x >= WIDTH || y >= HEIGHT {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        c.cursor = (x, y);
+        if c.cursor != (x, y) {
+            c.cursor = (x, y);
+            scroll_to_cursor(c);
+        }
         Ok(())
     })
     .is_some()
@@ -265,6 +308,7 @@ pub fn SetConsoleTextAttribute(ctx: &mut Context, hConsoleOutput: u32, wAttribut
     .is_some()
 }
 
+// provenance: wine-port dlls/kernelbase/console.c FillConsoleOutputCharacterW; programs/conhost/conhost.c fill_output (LGPL-2.1-or-later)
 /// FillConsoleOutputCharacterA: `nLength` cells from `dwWriteCoord` on set to `cCharacter`,
 /// wrapping at the end of a row and stopping at the end of the buffer; the cells filled into
 /// `lpNumberOfCharsWritten` (which must not be NULL: ERROR_INVALID_ACCESS). The cursor and
@@ -291,21 +335,20 @@ pub fn FillConsoleOutputCharacterA(
         return false;
     }
     let (x, y) = coord(dwWriteCoord);
-    // condrv_fill_output_params' x and y are unsigned ints: a negative COORD is huge.
-    let (x, y) = (u64::from(x as u16), u64::from(y as u16));
-    let x = if x >= 0x8000 { x | 0xffff_0000 } else { x };
-    let y = if y >= 0x8000 { y | 0xffff_0000 } else { y };
+    // condrv_fill_output_params' x and y are unsigned ints (a negative COORD is huge), and
+    // fill_output's y * width + x is unsigned int arithmetic: it wraps.
+    let (x, y) = (i32::from(x) as u32, i32::from(y) as u32);
     let ch = cCharacter as u8; // a CHAR argument
     let Some(n) = with_console(ctx, hConsoleOutput, Kind::Output, |c| {
-        let (w, h) = (u64::from(WIDTH), u64::from(HEIGHT));
+        let (w, h) = (WIDTH, HEIGHT);
         if y >= h {
             // Wine returns success without a count: the probe saw whatever the reply buffer
             // held (24); 0 here.
             return Ok(0);
         }
         let end = w.saturating_mul(h);
-        let start = y.saturating_mul(w).saturating_add(x).min(end);
-        let count = u64::from(nLength).min(end.saturating_sub(start));
+        let start = y.wrapping_mul(w).wrapping_add(x).min(end);
+        let count = nLength.min(end.saturating_sub(start));
         let (Ok(s), Ok(n)) = (usize::try_from(start), usize::try_from(count)) else {
             return Ok(0);
         };
@@ -313,7 +356,7 @@ pub fn FillConsoleOutputCharacterA(
             cells.fill(ch);
         }
         log::debug!("console: fill {n} x {:?} at ({x}, {y})", ch as char);
-        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+        Ok(count)
     }) else {
         return false;
     };

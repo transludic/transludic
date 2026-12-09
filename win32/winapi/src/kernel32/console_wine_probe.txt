@@ -1,5 +1,5 @@
 # wine: wine-12.0-rc1
-# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7AD50000: builtin
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B540000: builtin
 start
 free1 ret=1 err=0
 free2 ret=1 err=0
@@ -30,6 +30,14 @@ cursorpos_neg ret=0 err=87
 info_cursor2 ret=1 size=80,150 cursor=10,5 attr=30 window=0,0,79,24 max=80,46
 cursorpos_corner ret=1 err=0
 info_cursor3 ret=1 size=80,150 cursor=79,24 attr=30 window=0,0,79,24 max=80,46
+cursorpos_scroll_down ret=1 err=0
+info_scroll_down ret=1 size=80,150 cursor=3,100 attr=30 window=0,76,79,100 max=80,46
+cursorpos_scroll_end ret=1 err=0
+info_scroll_end ret=1 size=80,150 cursor=3,149 attr=30 window=0,125,79,149 max=80,46
+cursorpos_scroll_up ret=1 err=0
+info_scroll_up ret=1 size=80,150 cursor=3,40 attr=30 window=0,40,79,64 max=80,46
+cursorpos_scroll_top ret=1 err=0
+info_scroll_top ret=1 size=80,150 cursor=0,0 attr=30 window=0,0,79,24 max=80,46
 cursorinfo ret=1 err=0
 getcursorinfo ret=1 err=0
 getcursorinfo_val size=25 visible=0
@@ -49,10 +57,13 @@ fill_past ret=1 err=0
 fill_past_written n=24
 fill_neg ret=1 err=0
 fill_neg_written n=0
+fill_wrapstart ret=1 err=0
+fill_wrapstart_written n=3
+fill_wrapstart_read n=4 text= EEE
 fill_nullwritten ret=0 err=12
 fill_zero ret=1 err=0
 fill_zero_written n=0
-info_after_fill ret=1 size=80,150 cursor=79,24 attr=30 window=0,0,79,24 max=80,46
+info_after_fill ret=1 size=80,150 cursor=0,0 attr=30 window=0,0,79,24 max=80,46
 fill_input ret=0 err=6
 fill_input_written n=0
 flush ret=1 err=0
@@ -71,4 +82,5 @@ textattr_freed ret=0 err=6
 title_freed ret=0 err=6
 alloc3 ret=1 err=0
 free4 ret=1 err=0
+alloc_lasterror ret=1 err=0
 done
