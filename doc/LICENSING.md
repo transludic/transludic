@@ -151,6 +151,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/d3dim/vertex.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/wined3d/device.c |
 | win32/winapi/src/d3dim/viewport.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/viewport.c |
 | win32/winapi/src/ddraw/ddraw.rs (when present) | `release_surface cleanup loop` (port; comes with ddcov-fixes) | dlls/ddraw/surface.c |
+| win32/winapi/src/ddraw/flip_chain.rs (when present) | the whole file: flip-chain attach, detach, back buffer counts and release cleanup (port; comes with ddcov-fixes) | dlls/ddraw/surface.c |
 | win32/winapi/src/ddraw/surface.rs (when present) | `add_attached_surface`, `attachable_for_flip`, `attach_for_flip`, `update_backbuffer_count`, `detach_from_flip` (port; comes with ddcov-fixes) | dlls/ddraw/surface.c |
 | win32/winapi/src/ddraw/wine_probe_tests.rs (when present) | `cube_map_faces_as_wine`, `explicit_flip_chain_as_wine`, `z_buffer_attaches_to_3d_device_surface` (data; comes with ddcov-fixes) | - |
 | win32/winapi/src/dinput.rs (when present) | `objects`, `input_guid`, `object_table_like_wine` (data; comes with todo2-fixes) | dlls/dinput/keyboard.c, dlls/dinput/mouse.c, include/dinput.h |
@@ -181,6 +182,9 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/winmm/errtext_wine.rs (when present) | (data and a port; comes with jksw3-fixes) | dlls/winmm/winmm.rc, waveform.c, winmm.c |
 | win32/winapi/src/msacm32_adpcm_wine.rs (when present) | (port; comes with misccov-fixes) | dlls/msadp32.acm/msadp32.c |
 | win32/winapi/src/ws2_32_tests.rs (when present) | `INET_ADDR` (data; comes with misccov-fixes) | dlls/ws2_32/tests/protocol.c |
+| win32/winapi/src/winmm/mmio_wine.rs (when present) | (port; comes with jksw4-fixes) | dlls/winmm/mmio.c |
+| win32/winapi/src/winmm/mmio_tests.rs, wave_flags_tests.rs (when present) | (Wine's tests; comes with jksw4-fixes) | dlls/winmm/tests/mmio.c, wave.c |
+| win32/winapi/src/program.rs | `LoadError::win32_error` (two status-to-error entries; data) | dlls/ntdll/error.c |
 | win32/winapi/src/msvcrt/locale_wine.rs (when present) | (port; comes with locale-fixes) | dlls/msvcrt/locale.c |
 | win32/winapi/src/msvcrt/string.rs | `strtok` (port; `ERRLIST` data comes with crtcov7-fixes) | dlls/msvcrt/string.c, dlls/msvcrt/errno.c |
 | win32/winapi/src/gdi32/misc.rs (when present) | `GetDeviceCaps` constants (data; comes with uicov-fixes) | dlls/win32u/driver.c |

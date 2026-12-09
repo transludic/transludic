@@ -69,7 +69,8 @@ Copyright lines of the Wine files each one derives from are at its top.
   exception_filter; kernel32/sort.rs and the nls_*.bin sort tables (from
   nls/sortdefault.nls); kernel32/memstatus_wine.rs (GlobalMemoryStatus's clamps);
   kernel32/wine_ported_tests.rs; opengl32/pixelformat.rs (choose) and
-  glcov_tests.rs; ddraw/surface.rs, ddraw/ddraw.rs (release_surface's
+  glcov_tests.rs; ddraw/flip_chain.rs (flip chains, dlls/ddraw/surface.c),
+  ddraw/surface.rs, ddraw/ddraw.rs (release_surface's
   cleanup) and ddraw/wine_probe_tests.rs; gdi32/dc.rs (the ROP2 table),
   gdi32/palette.rs, stretch_wine.rs, stretch_blt_wine_tests.rs; wing32.rs,
   wing32_tests.rs; dinput.rs (object tables, device_instance_bytes and a size
@@ -77,9 +78,13 @@ Copyright lines of the Wine files each one derives from are at its top.
   kernel32/console_wine.rs and winmm/errtext_wine.rs (conhost, kernelbase console,
   winmm.rc error texts);
   msacm32_adpcm_wine.rs (dlls/msadp32.acm); ws2_32_tests.rs (a test table);
+  winmm/mmio_wine.rs, mmio_tests.rs, wave_flags_tests.rs (dlls/winmm mmio.c and
+  its tests);
   msvcrt/string.rs strtok (dlls/msvcrt/string.c); shell32.rs (a test); user32/wine_tests.rs; user32/misc.rs (system colors
   25-30, dlls/win32u/sysparams.c); gdi32/misc.rs (the
-  GetDeviceCaps constants); ws2_32.rs and kernel32/heap.rs (a test each);
+  GetDeviceCaps constants); win32/winapi/src/ws2_32.rs and kernel32/heap.rs (a test
+  each); win32/winapi/src/program.rs (LoadError::win32_error's two dlls/ntdll/error.c
+  entries);
   kernel32/nls.rs and nls_casemap.bin, nls_ctype.bin (from Wine's nls/);
   kernel32/console.rs (FillConsoleOutputCharacterA, the set_output_info
   checks); d3d9/mod.rs out_blob and Query GetData; more of gdi32/font.rs

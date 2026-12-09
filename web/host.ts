@@ -1571,11 +1571,17 @@ class Host implements exe.WasmHost {
       const now = performance.now();
       if (frame && FPS > 0) {
         // Against a schedule, so the rate doesn't drift; after a pause (a level loading), anew.
-        this.glDue = Math.max(this.glDue + 1000 / FPS, now);
-        if (this.glDue > now) setTimeout(done, this.glDue - now);
-        else done();
+        // A frame's read-back, or the GPU too many frames behind (webgpu.ts present), first.
+        const paced = () => {
+          const at = performance.now();
+          this.glDue = Math.max(this.glDue + 1000 / FPS, at);
+          if (this.glDue > at) setTimeout(done, this.glDue - at);
+          else done();
+        };
+        if (pending) pending.then(paced, paced);
+        else paced();
       } else if (pending) {
-        // A read-back: the worker waits until its bytes are in memory.
+        // A read-back, or the GPU too many frames behind: the worker waits for it.
         pending.then(done, done);
       } else {
         done();

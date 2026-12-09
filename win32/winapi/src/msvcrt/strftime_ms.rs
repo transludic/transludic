@@ -454,6 +454,19 @@ fn strftime_ms(
     // before the buffer when none was (it writes there: deusex-web's msvcrt_ms probe sees it);
     // msvcrt.dll clears the result, as Wine does (6.00 leaves it unterminated).
     if super::ms::ms71() {
+        if out.pos == 0 {
+            // Microsoft's msvcr71 does write here, outside the caller's buffer: logged so a byte
+            // changed before a strftime buffer can be traced.
+            log::warn!(
+                "msvcrt strftime: nothing fit in {max} bytes at {str:#x}; msvcr71 writes its terminator at {:#x}, before the buffer",
+                str.wrapping_sub(1)
+            );
+            crate::faked::faked!(
+                kind: "differs",
+                "msvcrt",
+                "strftime (msvcr71): nothing fit, so the terminator goes in the byte before the buffer, as Microsoft's msvcr71 does"
+            );
+        }
         out.ctx
             .memory
             .write::<u8>(str.wrapping_add(out.pos).wrapping_sub(1), 0);

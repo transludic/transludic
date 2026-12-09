@@ -126,8 +126,14 @@ pub const CLASSES: &[&str] = &[
     "CLSID_DxDiagProvider",
     "CLSID_DirectPlay",
     "CLSID_DirectPlayLobby",
+    "CLSID_DirectDraw",
+    "CLSID_DirectDraw7",
+    "CLSID_DirectDrawClipper",
 ];
 
+const CLSID_DIRECTDRAW: u128 = 0xd7b70ee0_4340_11cf_b063_0020afc2cd35;
+const CLSID_DIRECTDRAW7: u128 = 0x3c305196_50db_11d3_9cfe_00c04fd930c5;
+const CLSID_DIRECTDRAWCLIPPER: u128 = 0x593817a0_7db3_11cf_a2de_00aa00b93356;
 const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
 const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
 const CLSID_DXDIAGPROVIDER: u128 = 0xa65b8071_3bfe_4213_9a5b_491da4461ca7;
@@ -150,10 +156,14 @@ pub const CLASS_DLLS: &[(&str, u128, &str)] = &[
         crate::dplayx::CLSID_DIRECTPLAYLOBBY,
         "dplayx",
     ),
+    ("CLSID_DirectDraw", CLSID_DIRECTDRAW, "ddraw"),
+    ("CLSID_DirectDraw7", CLSID_DIRECTDRAW7, "ddraw"),
+    ("CLSID_DirectDrawClipper", CLSID_DIRECTDRAWCLIPPER, "ddraw"),
 ];
 
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
-/// starts the same), the DxDiag provider (dxdiagn.rs) and DirectPlay and its lobby (dplayx.rs).
+/// starts the same), the DxDiag provider (dxdiagn.rs), DirectPlay and its lobby (dplayx.rs),
+/// and DirectDraw and its clipper (ddraw/).
 /// Others, such as the A3D and EAX drivers that audio libraries probe for, are reported as not
 /// registered.
 // Wine: dlls/combase/combase.c CoCreateInstance (CoCreateInstanceEx: REGDB_E_CLASSNOTREG for a class
@@ -197,6 +207,19 @@ pub fn CoCreateInstance(
                     return hr;
                 }
             }
+        }
+        // Wine: dlls/ddraw/main.c CF_CreateDirectDraw, CF_CreateDirectDrawClipper. A layout
+        // without "dynamic ddraw" can't make the object: refused, faked (com::try_new_object).
+        CLSID_DIRECTDRAW | CLSID_DIRECTDRAW7 | CLSID_DIRECTDRAWCLIPPER => {
+            let hr = if clsid == CLSID_DIRECTDRAWCLIPPER {
+                crate::ddraw::class_create_clipper(ctx, pUnkOuter, riid, ppv)
+            } else {
+                crate::ddraw::class_create_ddraw(ctx, pUnkOuter, riid, ppv)
+            };
+            if hr != 0 {
+                ctx.memory.write::<u32>(ppv, 0);
+            }
+            return hr;
         }
         _ => {
             log::info!("CoCreateInstance: class {clsid:032x} not available");
@@ -344,6 +367,13 @@ mod tests {
                             crate::dplayx::IDirectPlay4::EXPORTS,
                             crate::dplayx::IDirectPlayLobby3::EXPORTS,
                             crate::dplayx::IDirectPlayLobby3A::EXPORTS,
+                        ],
+                        "ddraw" => &[
+                            crate::ddraw::IDirectDraw::EXPORTS,
+                            crate::ddraw::IDirectDraw2::EXPORTS,
+                            crate::ddraw::IDirectDraw4::EXPORTS,
+                            crate::ddraw::IDirectDraw7::EXPORTS,
+                            crate::ddraw::IDirectDrawClipper::EXPORTS,
                         ],
                         _ => panic!("{dll}: add its interfaces to this test"),
                     }
