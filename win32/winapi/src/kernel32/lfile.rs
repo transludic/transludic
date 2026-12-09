@@ -313,9 +313,9 @@ fn put_search_result(
         }
     }
     if file_part != 0 {
-        let at = full
-            .rsplit_once('\\')
-            .map_or(0, |(dir, _)| dir.encode_utf16().count() as u32 + 1);
+        let at = full.rsplit_once('\\').map_or(0, |(dir, _)| {
+            (dir.encode_utf16().count() as u32).wrapping_add(1)
+        });
         ctx.memory
             .write::<u32>(file_part, buf.wrapping_add(at.wrapping_mul(unit)));
     }
@@ -462,7 +462,9 @@ fn long_path(name: &str, short: bool) -> Result<String, u32> {
     // separator alone is an empty component).
     for piece in rest.split_inclusive(['\\', '/']) {
         let (comp, sep) = match piece.char_indices().last() {
-            Some((k, c)) if c == '\\' || c == '/' => piece.split_at(k),
+            Some((k, c)) if c == '\\' || c == '/' => {
+                piece.split_at_checked(k).unwrap_or((piece, ""))
+            }
             _ => (piece, ""),
         };
         if !comp.is_empty() {

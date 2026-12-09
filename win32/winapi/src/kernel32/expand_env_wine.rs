@@ -29,7 +29,9 @@ pub(crate) fn expand(
             dst.resize(end, 0);
         }
         if let Some(d) = dst.get_mut(at..end) {
-            d.copy_from_slice(units);
+            for (x, &u) in d.iter_mut().zip(units) {
+                *x = u;
+            }
         }
     };
     let mut pos = 0usize; // where the next copy goes in dst
@@ -37,7 +39,7 @@ pub(crate) fn expand(
         let (var, len, copy_len): (Vec<u16>, usize, usize);
         if first != pct {
             let l = s.iter().position(|&c| c == pct).unwrap_or(s.len());
-            let (text, rest) = s.split_at(l);
+            let (text, rest) = s.split_at_checked(l).unwrap_or((s, &[]));
             var = text.to_vec();
             s = rest;
             len = l;
@@ -46,7 +48,7 @@ pub(crate) fn expand(
             // `after` is s without its '%'; `name` runs to the closing '%'.
             match after.iter().position(|&c| c == pct) {
                 Some(n) => {
-                    let (name, rest) = after.split_at(n);
+                    let (name, rest) = after.split_at_checked(n).unwrap_or((after, &[]));
                     let rest = rest.get(1..).unwrap_or(&[]); // past the closing '%'
                     match lookup(name) {
                         Some(value) => {
