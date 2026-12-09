@@ -31,6 +31,9 @@ mod cxx;
 mod heap;
 mod locale;
 mod math;
+mod ms;
+#[cfg(test)]
+mod ms_tests;
 mod msvcr71;
 mod musl;
 mod musl_data;
@@ -42,6 +45,7 @@ mod setjmp;
 mod startup;
 mod stdio;
 mod strftime;
+mod strftime_ms;
 mod string;
 #[cfg(test)]
 mod tests;
@@ -53,6 +57,7 @@ pub use cxx::*;
 pub use heap::*;
 pub use locale::*;
 pub use math::*;
+pub use ms::*;
 pub use msvcr71::*;
 pub use path::*;
 pub use printf::*;
@@ -61,7 +66,7 @@ pub use scanf::*;
 pub use setjmp::*;
 pub use startup::*;
 pub use stdio::*;
-pub use strftime::*;
+pub use strftime_ms::*;
 pub use string::*;
 pub use time::*;
 pub use wide::*;
@@ -129,6 +134,9 @@ struct State {
     beginthread_handles: HashMap<u32, u32>,
     /// _set_purecall_handler's handler.
     purecall_handler: u32,
+    /// The time zone names strftime's %Z gives in Microsoft's runtimes: read from TZ once, at the
+    /// first use (strftime_ms; issue 0736).
+    ms_tzname: Option<[Vec<u8>; 2]>,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.

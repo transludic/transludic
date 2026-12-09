@@ -386,6 +386,9 @@ fn units(ctx: &Context, at: u32, n: usize) -> String {
 fn printf_family() {
     in_own_process(concat!(module_path!(), "::printf_family"), || {
         use Arg::*;
+        // As msvcr80, whose printf has "ll" in Microsoft's runtime and Wine's alike: msvcrt.dll
+        // and msvcr71 read one 32-bit argument for it (issue 0730; ms_tests checks that).
+        super::version::set_msvcr_ver(80);
         let mut ctx = ctx();
         let buf = 0x5000;
         let fmt = |ctx: &mut Context, f: &str| put(ctx, A, f.as_bytes());

@@ -232,7 +232,7 @@ impl Out<'_> {
 // Wine: dlls/msvcrt/time.c _tzset (TZ: lstrcpynA(tzname[0], tz, 3), so at most two characters,
 // then after the offset lstrcpynA(tzname[1], tz, 3); else WideCharToMultiByte of
 // tzi.StandardName/DaylightName) (tools/wineprobe/msvcrt_batch7).
-fn tzname(ctx: &mut Context, dst: bool) -> Vec<u8> {
+pub(super) fn tzname(ctx: &mut Context, dst: bool) -> Vec<u8> {
     let tz_name = super::static_str(ctx, "TZ");
     let tz = super::getenv(ctx, tz_name);
     let tz = if tz == 0 {
@@ -305,7 +305,14 @@ fn tz_env_name(tz: &[u8], dst: bool) -> Vec<u8> {
 
 /// strftime_impl: returns the length written, or 0 (with str[0] = 0) on overflow (ERANGE) or a
 /// bad field or conversion (EINVAL).
-fn strftime_impl(ctx: &mut Context, str: u32, max: u32, format: u32, tm: u32, td: u32) -> u32 {
+pub(super) fn strftime_impl(
+    ctx: &mut Context,
+    str: u32,
+    max: u32,
+    format: u32,
+    tm: u32,
+    td: u32,
+) -> u32 {
     if str == 0 || format == 0 {
         if str != 0 && max != 0 {
             ctx.memory.write::<u8>(str, 0);
@@ -468,26 +475,4 @@ fn conversions(out: &mut Out, fmt: &[u8], tm: Option<&Tm>, year: i32) -> Result<
         }
     }
     Ok(())
-}
-
-/// strftime: format `tm` by `format` in the C locale.
-// Wine: dlls/msvcrt/time.c strftime (strftime_helper with no time data: the locale's)
-// (tools/wineprobe/msvcrt_batch7).
-#[win32_derive::dllexport(cdecl)]
-pub fn strftime(ctx: &mut Context, str: u32, max: u32, format: u32, tm: u32) -> u32 {
-    strftime_impl(ctx, str, max, format, tm, 0)
-}
-
-/// _Strftime: strftime with the names and patterns of `time_data` (the C locale's when NULL).
-// Wine: dlls/msvcrt/time.c _Strftime (strftime_helper with time_data).
-#[win32_derive::dllexport(cdecl)]
-pub fn _Strftime(
-    ctx: &mut Context,
-    str: u32,
-    max: u32,
-    format: u32,
-    tm: u32,
-    time_data: u32,
-) -> u32 {
-    strftime_impl(ctx, str, max, format, tm, time_data)
 }
