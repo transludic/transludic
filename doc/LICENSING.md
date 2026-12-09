@@ -177,7 +177,6 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/wing32.rs (when present) | (port; comes with wing-fixes) | dlls/wing32/wing32.c |
 | win32/winapi/src/wing32_tests.rs (when present) | `test_WinGGetDIBPointer port` (data; comes with wing-fixes) | dlls/wing32/tests/wing32.c |
 | win32/winapi/src/msvcrt/string.rs | `strtok` (port; `ERRLIST` data comes with crtcov7-fixes) | dlls/msvcrt/string.c, dlls/msvcrt/errno.c |
-| win32/winapi/src/ddraw/types.rs (when present) | `D3DERR_SURFACENOTINVIDMEM` (data; comes with d3dlegacy-fixes) | include/d3d.h |
 | win32/winapi/src/gdi32/misc.rs (when present) | `GetDeviceCaps` constants (data; comes with uicov-fixes) | dlls/win32u/driver.c |
 | win32/winapi/src/kernel32/console.rs (when present) | `FillConsoleOutputCharacterA`, the `set_output_info` checks (port; comes with jksw-fixes) | dlls/kernelbase/console.c, programs/conhost |
 | win32/winapi/src/kernel32/heap.rs (when present) | `global_alloc_full_heap_is_null` (data; comes with panicburn-fixes) | dlls/kernel32/tests/heap.c |

@@ -612,6 +612,7 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ));
             set_cf(ctx, true);
         }
+        // provenance-begin: gpl-informed FreeDOS kernel/inthndlr.c int21_service (read while writing 7c31228b; GPL-2.0-or-later; no code copied; being replaced clean-room, plans/PROVENANCE.md section 9)
         // Functions no DOS we are has (RBIL: AH=EDh is OS/286-OS/386's "get segment or
         // window descriptor" and NetWare's "clear file"; AH=F3h DoubleDOS's "add character to
         // keyboard buffer", NetWare's "file server file copy"): answered as DOS answers a
@@ -623,6 +624,7 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ));
             ctx.cpu.regs.set_al(0);
         }
+        // provenance-end
         _ => {
             todo_once(format!("int 21h {ah:02x}h (al={al:02x})"));
             err(ctx, 1);

@@ -1,0 +1,12 @@
+# dos/src/flat/svc_tests/int21.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "dos/src/flat/svc_tests/int21.rs"
+class = "gpl-informed"
+scope = "partial"
+functions = ["int21_ed_f3_unknown_function"]
+licence = "none (no code copied); GPL-2.0-or-later source was read"
+upstream = ["FreeDOS kernel/inthndlr.c int21_service"]
+introduced_by = ["7c31228b"]
+found_by = "dosclean audit"
+status = "being-replaced"
+replaced_by = {spec = "dosclean clean-room spec (pending)"}
+note = "the author quoted FreeDOS kernel source while writing it (user rule 2026-12-08: never open GPL source; redo clean-room)"

@@ -409,6 +409,7 @@ fn int21_ff_dos4g() {
     });
 }
 
+// provenance: gpl-informed FreeDOS kernel/inthndlr.c int21_service (read while writing 7c31228b; GPL-2.0-or-later; no code copied; being replaced clean-room, plans/PROVENANCE.md section 9)
 /// EDh and F3h are no DOS function (RBIL: OS/386, NetWare, DoubleDOS only): DOS answers a
 /// function it doesn't have with AL = 00h, AH and the carry flag as they were (FreeDOS's
 /// int21_service default).
