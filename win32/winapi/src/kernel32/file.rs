@@ -437,6 +437,33 @@ fn first_failure(path: &std::path::Path) -> bool {
 /// Handles of files whose writes are echoed (see echoed).
 static ECHO: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
+// provenance: wine-informed dlls/kernelbase/file.c ReadFile, WriteFile (NtReadFile/NtWriteFile access check) (LGPL-2.1-or-later)
+/// The access each CreateFile handle was granted (its dwDesiredAccess), by raw handle (handle
+/// values aren't reused). The host file can be open for more than that: CREATE_NEW and a
+/// creating OPEN_ALWAYS open it writable even for GENERIC_READ (the host needs write access to
+/// create), and access 0 opens it readable. Wine checks the handle's access in the server
+/// (NtReadFile/NtWriteFile get the fd for FILE_READ_DATA / FILE_WRITE_DATA): ERROR_ACCESS_DENIED.
+static FILE_ACCESS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether a file handle may read (or write) data: GENERIC_READ / FILE_READ_DATA
+/// (GENERIC_WRITE / FILE_WRITE_DATA / FILE_APPEND_DATA), GENERIC_ALL or MAXIMUM_ALLOWED.
+/// Handles CreateFile didn't make (none recorded) may.
+pub(super) fn file_access_allows(handle: u32, write: bool) -> bool {
+    let guard = FILE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(access) = guard.as_ref().and_then(|m| m.get(&handle)).copied() else {
+        return true;
+    };
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let rights = if write {
+        GENERIC_WRITE | 0x2 | 0x4 // FILE_WRITE_DATA, FILE_APPEND_DATA
+    } else {
+        GENERIC_READ | 0x1 // FILE_READ_DATA
+    };
+    access & (rights | GENERIC_ALL | MAXIMUM_ALLOWED) != 0
+}
+
 pub(super) fn create_file(
     name: &str,
     dwDesiredAccess: u32,
@@ -473,7 +500,11 @@ pub(super) fn create_file(
             opts.write(true).create_new(true);
         }
         CreationDisposition::CREATE_ALWAYS => {
-            opts.create(true).truncate(true);
+            // As CREATE_NEW: Windows creates (or truncates) the file for any access, 0 and
+            // GENERIC_READ too (file.c test_CreateFile rows 8, 9, 13); the host needs write
+            // access to create or truncate. The handle's own access (FILE_ACCESS) still
+            // refuses writes.
+            opts.write(true).create(true).truncate(true);
         }
         CreationDisposition::OPEN_EXISTING => {}
         CreationDisposition::OPEN_ALWAYS => {
@@ -500,6 +531,11 @@ pub(super) fn create_file(
                 super::set_last_error(if existed { 183 } else { 0 }); // ERROR_ALREADY_EXISTS
             }
             let handle = lock().objects.add(Object::File(file));
+            FILE_ACCESS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .insert(handle.to_raw(), dwDesiredAccess);
             log::debug!("CreateFile({name:?}) = {handle:?}");
             if write && echoed(name) {
                 ECHO.lock().unwrap().push(handle.to_raw());
@@ -544,6 +580,11 @@ pub fn ReadFile(
         log::warn!("ReadFile({hFile:?}): unknown handle");
         return false;
     };
+    if !file_access_allows(hFile.to_raw(), false) {
+        drop(kernel32);
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
     // Wine: dlls/kernelbase/file.c ReadFile -> NtReadFile, whose check of the user buffer fails
     // the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS) for memory the process can't write.
     let Some(buf) = crate::guest::bytes_mut(
@@ -622,6 +663,11 @@ pub fn WriteFile(
         log::warn!("WriteFile({hFile:x}): unknown handle");
         return 0;
     };
+    if !file_access_allows(hFile, true) {
+        drop(kernel32);
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return 0;
+    }
     let Some(buf) = crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
     else {
         return 0; // (checked above)

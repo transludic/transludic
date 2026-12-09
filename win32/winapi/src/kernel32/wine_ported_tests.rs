@@ -1835,6 +1835,7 @@ fn wtrace_0506_0508() {
     }
 }
 
+// provenance: wine-data dlls/kernel32/tests/locale.c test_CompareStringA, comparestringa_data; matrix is a Wine-run output (LGPL-2.1-or-later)
 // ---- CompareString (Wine: dlls/kernel32/tests/locale.c, and a Wine 12 probe)
 
 const CSTR_LESS: i32 = 1;
@@ -2087,4 +2088,103 @@ fn compare_string_wine_matrix() {
         assert!(res.next().is_none());
     }
     assert_eq!(checked, 10 * 92 * 92 + 2 * 224 * 224);
+}
+
+// provenance: wine-data dlls/kernel32/tests/file.c test_CreateFile td[] (LGPL-2.1-or-later)
+/// file.c test_CreateFile (4526-4650), the td[] loop: each disposition and access on a temp file
+/// GetTempFileNameA made; a handle without GENERIC_WRITE fails WriteFile with
+/// ERROR_ACCESS_DENIED (issue 0612: CREATE_NEW and OPEN_ALWAYS open the host file writable for
+/// GENERIC_READ). Rows 22, 23 and 26 (TRUNCATE_EXISTING without GENERIC_WRITE) are todo_wine
+/// in Wine 12: left out. SetFileTime's access checks are todo_wine too.
+#[test]
+fn create_file_access_and_write() {
+    in_own_process(
+        concat!(module_path!(), "::create_file_access_and_write"),
+        || {
+            const R: u32 = 0x8000_0000;
+            const W: u32 = 0x4000_0000;
+            use CreationDisposition::*;
+            let disposition = |n: u32| match n {
+                1 => Ok(CREATE_NEW),
+                2 => Ok(CREATE_ALWAYS),
+                3 => Ok(OPEN_EXISTING),
+                4 => Ok(OPEN_ALWAYS),
+                5 => Ok(TRUNCATE_EXISTING),
+                _ => Err(n),
+            };
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("createaccess");
+            put_a(&mut ctx, 0x2000, b".\\\0");
+            put_a(&mut ctx, 0x2100, b"tmp\0");
+            assert_ne!(GetTempFileNameA(&mut ctx, 0x2000, 0x2100, 0, 0x2200), 0);
+            #[rustfmt::skip]
+            let td: &[(u32, u32, u32, bool)] = &[
+                (0, 0, 87, false),
+                (0, R, 87, false),
+                (0, R | W, 87, false),
+                (1, 0, 80, true),
+                (1, 0, 0, true),
+                (1, R, 0, true),
+                (1, W, 0, true),
+                (1, R | W, 0, false),
+                (2, 0, 0, false),
+                (2, R, 0, false),
+                (2, W, 0, false),
+                (2, R | W, 0, true),
+                (3, 0, 2, false),
+                (2, 0, 0, false),
+                (3, 0, 0, false),
+                (3, R, 0, false),
+                (3, W, 0, false),
+                (3, R | W, 0, true),
+                (4, 0, 0, false),
+                (4, R, 0, false),
+                (4, W, 0, false),
+                (4, R | W, 0, false),
+                (5, W, 0, false),
+                (5, R | W, 0, false),
+            ];
+            for (i, &(disp, access, error, clean_up)) in td.iter().enumerate() {
+                set_last_error(0xdeadbeef);
+                let h = CreateFileA(
+                    &mut ctx,
+                    Ptr::new(0x2200),
+                    access,
+                    0,
+                    Ptr::new(0),
+                    disposition(disp),
+                    0,
+                    0,
+                );
+                if error == 0 {
+                    assert!(!h.is_invalid(), "{i}: CreateFile error {}", last_error());
+                    put_a(&mut ctx, 0x2800, &[0; 4]);
+                    set_last_error(0xdeadbeef);
+                    let ret = WriteFile(
+                        &mut ctx,
+                        h.to_raw(),
+                        Ptr::new(0x2800),
+                        4,
+                        Ptr::new(0x2900),
+                        Ptr::new(0),
+                    );
+                    if access & W != 0 {
+                        assert_ne!(ret, 0, "{i}: WriteFile error {}", last_error());
+                    } else {
+                        assert_eq!(ret, 0, "{i}: WriteFile should fail");
+                        assert_eq!(last_error(), 5, "{i}: ERROR_ACCESS_DENIED");
+                    }
+                    assert!(CloseHandle(&mut ctx, h));
+                } else {
+                    assert!(h.is_invalid(), "{i}: CreateFile should fail");
+                    assert_eq!(last_error(), error, "{i}");
+                }
+                if clean_up {
+                    DeleteFileA(&mut ctx, Ptr::new(0x2200));
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        },
+    );
 }
