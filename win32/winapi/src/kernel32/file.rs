@@ -1202,6 +1202,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         if !dos_match(file_pattern, &entry.name) {
             continue;
         }
+        // provenance: wine-informed dlls/ntdll/unix/file.c fill_file_info
         // A directory's size is 0 (Wine: dlls/ntdll/unix/file.c fill_file_info sets
         // EndOfFile/AllocationSize to 0 for directories); the host's (4096 on Linux) isn't.
         entries.push(FindEntry {
