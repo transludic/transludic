@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 //! CheckDeviceFormat: Wine's checks and the games' probes.
 
 use super::format::fmt::*;
@@ -15,6 +14,7 @@ fn check(usage: u32, rtype: u32, format: u32) -> u32 {
     check_format(0, X8R8G8B8, usage, rtype, format, true)
 }
 
+// provenance: wine-informed dlls/d3d9/tests/device.c test_check_device_format (the expected answers; the code is ours)
 /// Wine's d3d9 tests (dlls/d3d9/tests/device.c test_format_unknown / test_check_device_format).
 #[test]
 fn wine_conformance() {

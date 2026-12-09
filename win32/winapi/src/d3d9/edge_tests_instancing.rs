@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 //! SetStreamSourceFreq (instancing).
 
 use super::*;

@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 //! UpdateSurface rectangles and LockRect's dirty rectangle.
 
 use super::*;
