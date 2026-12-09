@@ -1,5 +1,6 @@
 //! ws2_32.dll (Winsock 2): no network. WSAStartup fails, so programs run without networking
 //! (a game then plays locally); anything that gets further fails as a network that is down.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case, unused_variables)]
 

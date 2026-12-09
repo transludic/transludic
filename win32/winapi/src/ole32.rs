@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 const S_OK: u32 = 0;
