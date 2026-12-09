@@ -118,7 +118,7 @@ mod stats {
 
     pub fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("THESEUS_INTERP_STATS").is_some())
+        *ON.get_or_init(|| envvar::var_os("THESEUS_INTERP_STATS").is_some())
     }
 
     thread_local! {
@@ -403,8 +403,12 @@ fn note_entry(ctx: &Context, pc: u32) {
     {
         return;
     }
-    let region = if ctx.find_func_raw(pc).is_some() {
-        "forced"
+    let region = if let Some(f) = ctx.find_func_raw(pc) {
+        if crate::cold::active() && crate::cold::is_cold(ctx.funcs, f) {
+            "cold"
+        } else {
+            "forced"
+        }
     } else if IMAGE_RANGES
         .lock()
         .unwrap()
@@ -576,6 +580,11 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     if ctx.depth >= crate::interrupt::max_depth() {
         return pc;
     }
+    if crate::cold::active()
+        && let Some(r) = cold_entry(ctx, pc)
+    {
+        return r;
+    }
     if !SEEN.with(|s| s.borrow().contains(&pc)) {
         note_entry(ctx, pc);
     }
@@ -608,6 +617,28 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
         eprintln!("interp: leave to {r:#x}");
     }
     r
+}
+
+/// An entry at `pc` with cold code in the program (cold.rs): if `pc` is in a cold function whose
+/// translation is callable in this thread now, drop this thread's cached interpreter entries
+/// (dispatch's caches, the decode cache's "no translation here") and enter the translation
+/// instead: at the function's entry, or where the flags are dead (`exit_ok`; a translated
+/// mid-function entry may start from zeroed flags). Otherwise count the hit (cold::hits).
+#[cold]
+#[inline(never)]
+fn cold_entry(ctx: &mut Context, pc: u32) -> Option<u32> {
+    let f = ctx.find_func_raw(pc)?;
+    if !crate::cold::is_cold(ctx.funcs, f) {
+        return None;
+    }
+    if crate::cold::ready() && !df_set(ctx) && (crate::cold::is_entry(pc) || exit_ok(ctx, pc)) {
+        ctx.func_cache = Context::new_func_cache();
+        *ctx.cache.borrow_mut() = Default::default();
+        CACHE.with(|c| c.borrow_mut().iter_mut().for_each(|d| *d = None));
+        return Some(ctx.dispatch(pc));
+    }
+    crate::cold::hit(pc);
+    None
 }
 
 /// `pc` is handed to the trampoline to resume the interpreted code there later (after a call

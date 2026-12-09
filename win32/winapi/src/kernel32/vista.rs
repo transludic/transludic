@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// temp_file_name is a port of Wine's GetTempFileNameW; the rest is this project's. See NOTICE and
+// doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernelbase/file.c:
+//   Copyright 1993 John Burton
+//   Copyright 1996, 2004 Alexandre Julliard
+//   Copyright 2008 Jeff Zaroyko
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! kernel32 functions of the newer (Vista/7-era) CRT and SDL2, and file mappings: what Warcraft
 //! II Remastered's statically linked MSVC 14.38 CRT, SDL 2.30.1 and Storm call.
 
@@ -589,6 +600,7 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 /// The last number a name was made from (Wine's `static UINT last`).
 static LAST_TEMP: Mutex<u32> = Mutex::new(0);
 
+// provenance: wine-port dlls/kernelbase/file.c [GetTempFileNameW] (LGPL-2.1-or-later)
 /// GetTempFileName's name and number, or 0 with the last error set.
 // Wine: dlls/kernelbase/file.c GetTempFileNameW: the directory must exist (else
 // ERROR_DIRECTORY); a '\' is added if missing; at most 3 prefix characters; a nonzero unique

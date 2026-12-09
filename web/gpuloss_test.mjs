@@ -21,6 +21,7 @@ await ts("gpuloss");
 await ts("webgl");
 writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 await ts("gljournal");
+await ts("envname"); // webgl.ts: ?env. flags (envname.ts)
 const { GpuLoss, DEVICE_OK, DEVICE_LOST, DEVICE_NOT_RESET, POLL, watchWebGpu, verifyWebGL, verifyWebGpu, showGpuBlocked, REJECTED, watchRestore } = await import(join(dir, "gpuloss.js"));
 
 // ---- a fake environment: time moves by hand, intervals run when it does
@@ -146,6 +147,64 @@ const word = () => new Uint32Array(new SharedArrayBuffer(4));
   await e2.advance(GpuLoss.RECREATE_MS + 10);
   await done;
   assert.deepEqual(e2.reloaded[0]?.params, { d3d9: "gl" });
+}
+
+// 3b. A second loss while the first is handled (issue 502): during the DEVICE_NOT_RESET wait, and
+// just after the program's Reset (before the page's next poll), and while recreating. Each time the
+// program is told at once (DEVICE_LOST, buffers dropped) and the page makes a device again; it
+// never leaves the program drawing on the dead one.
+{
+  const e = env(), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  let made = 0;
+  const recreate = async () => (made++, true);
+  const first = g.lost("WebGPU device", recreate);
+  await flush();
+  assert.equal(Atomics.load(w, 0), DEVICE_NOT_RESET);
+  // The new device is lost too while the program hasn't reset yet.
+  void g.lost("WebGPU device", recreate);
+  assert.equal(Atomics.load(w, 0), DEVICE_LOST, "a loss during DEVICE_NOT_RESET reaches the program");
+  assert.equal(g.dropping(), true);
+  await e.advance(200);
+  await first;
+  await flush();
+  assert.equal(made, 2, "a second device is made");
+  assert.equal(Atomics.load(w, 0), DEVICE_NOT_RESET);
+  // The program resets; the device is lost again before the page's next 100 ms check.
+  Atomics.store(w, 0, DEVICE_OK);
+  void g.lost("WebGPU device", recreate);
+  assert.equal(Atomics.load(w, 0), DEVICE_LOST, "a loss just after Reset reaches the program");
+  await e.advance(200);
+  await flush();
+  assert.equal(made, 3);
+  assert.equal(Atomics.load(w, 0), DEVICE_NOT_RESET);
+  Atomics.store(w, 0, DEVICE_OK);
+  await e.advance(200);
+  assert.equal(g.outcome, "in-place");
+  assert.equal(g.dropping(), false);
+  assert.deepEqual(e.reloaded, []);
+}
+{
+  // Lost again while the page is still recreating: the first device isn't handed to the program.
+  const e = env(), g = new GpuLoss(e), w = word();
+  g.attach(w);
+  let made;
+  let asked = 0;
+  const recreate = () => (asked++, new Promise((ok) => (made = ok)));
+  const done = g.lost("WebGPU device", recreate);
+  void g.lost("WebGPU device", recreate);
+  assert.equal(Atomics.load(w, 0), DEVICE_LOST);
+  made(true);
+  await flush();
+  assert.equal(asked, 2, "the second loss makes a device again");
+  assert.equal(Atomics.load(w, 0), DEVICE_LOST, "not NOT_RESET on the device lost meanwhile");
+  made(true);
+  await flush();
+  assert.equal(Atomics.load(w, 0), DEVICE_NOT_RESET);
+  Atomics.store(w, 0, DEVICE_OK);
+  await e.advance(200);
+  await done;
+  assert.equal(g.outcome, "in-place");
 }
 
 // 4. No word (no Direct3D 9 device): reload at once; past MAX_RELOADS lately: stop.

@@ -1,0 +1,19 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7AEA0000: builtin
+localeconv==locinfo->lconv 1
+lconv decimal_point=. chars 127 127 127 127 127 127 127 127
+category 1 refcount+1 1 back 1 wrefcount 0
+category 2 refcount+1 1 back 1 wrefcount 0
+category 3 refcount+1 1 back 1 wrefcount 0
+category 4 refcount+1 1 back 1 wrefcount 0
+category 5 refcount+1 1 back 1 wrefcount 0
+__lconv_init=0 chars 255 255 255 255 255 255 255 255
+setlocale(6)=NULL setlocale(-1)=NULL setlocale(LC_ALL, NULL)=C
+setlocale(LC_ALL, "") is C 0
+msvcrt.dll loaded 1: _get_current_locale=1 _free_locale=1 __get_current_locale=0 __free_locale=0 ___lc_handle_func=1 __lconv_init=1 localeconv=1
+msvcr70.dll loaded 1: _get_current_locale=0 _free_locale=0 __get_current_locale=0 __free_locale=0 ___lc_handle_func=1 __lconv_init=1 localeconv=1
+msvcr71.dll loaded 1: _get_current_locale=0 _free_locale=0 __get_current_locale=0 __free_locale=0 ___lc_handle_func=1 __lconv_init=1 localeconv=1
+msvcr80.dll loaded 1: _get_current_locale=1 _free_locale=1 __get_current_locale=1 __free_locale=1 ___lc_handle_func=1 __lconv_init=1 localeconv=1
+msvcr90.dll loaded 1: _get_current_locale=1 _free_locale=1 __get_current_locale=1 __free_locale=1 ___lc_handle_func=1 __lconv_init=1 localeconv=1
+msvcr100.dll loaded 1: _get_current_locale=1 _free_locale=1 __get_current_locale=1 __free_locale=1 ___lc_handle_func=1 __lconv_init=1 localeconv=1
+msvcr110.dll loaded 1: _get_current_locale=1 _free_locale=1 __get_current_locale=1 __free_locale=1 ___lc_handle_func=0 __lconv_init=1 localeconv=1

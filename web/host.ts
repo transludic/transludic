@@ -13,22 +13,26 @@ import { MAGIC as WEBGPU_MAGIC, WebGPUPlayer, requestGpu } from "./webgpu.js";
 import { frameShown, framesShown, pressHeld } from "./frames.js";
 import { WakeLock } from "./wakelock.js";
 import { d3d9Backend, type D3d9Backend } from "./d3d9backend.js";
-import { Telemetry, telemetryAllowed, telemetryNotice } from "./telemetry.js";
+import { linkAllowed, Telemetry, telemetryAllowed, telemetryNotice, telemetrySampled } from "./telemetry.js";
 import { CoverageUpload, pickCoverage } from "./coverage.js";
 import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
 import { mouseSlider, mouseSpeed, setMouseProgram } from "./mousespeed.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
+import { hasGameFiles, hostedBeacon } from "./beacon.js";
+import { EVENTS_URL } from "./config.js";
 import { Presenter } from "./present.js";
 import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
 import { showEnded } from "./ended.js";
 import * as load from "./loading.js";
 import { diag, installDiag } from "./diag.js";
+import { splitEnv, splitFiles as splitFileList } from "./splitfiles.js";
 import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
+import { envKey, envParams, hasEnvParam } from "./envname.js";
 import { DEVICE_WORD, gpuLoss, setGpuTelemetry, showGpuBlocked, verifyWebGL, verifyWebGpu, watchRejections, watchWebGpu } from "./gpuloss.js";
 
 class MessageQueue implements PadSink {
@@ -811,9 +815,9 @@ const FPS = Number(new URLSearchParams(window.location.search).get("fps") ?? (AP
 /** The shortest interval between refreshes counted for a program that waits for them (see
  * refresh_counter), ms: a 90 Hz display's every one, a 120 Hz one's every other. */
 const REFRESH_MIN_MS = 10;
-/** ?env.THESEUS_GL_STATS: log the time the page spends running GL commands, as the worker logs
- * its side (opengl32's remote.rs). */
-const GL_STATS = new URLSearchParams(window.location.search).has("env.THESEUS_GL_STATS");
+/** ?env.THESEUS_GL_STATS (or UTSUSHI_GL_STATS): log the time the page spends running GL
+ * commands, as the worker logs its side (opengl32's remote.rs). */
+const GL_STATS = hasEnvParam(new URLSearchParams(window.location.search), "THESEUS_GL_STATS");
 const ONE_PIXEL = new Uint8Array(4);
 
 
@@ -1972,11 +1976,12 @@ async function main() {
   // Before anything can fail, so the failure is reported.
   // The dev server's ?telemetry; a hosted build's with a telemetry server (config.ts TELEMETRY_URL),
   // unless the visitor opted out: held until the start screen's tap, whose notice can turn it off.
-  // A fraction of hosted sessions (or ?telemetry) also send frame statistics and the log.
+  // A random fraction of hosted sessions also send frame statistics and the log (or ?telemetry, in
+  // a browser whose visitor allowed it with the notice's control: telemetrySampled).
   const telemetry = !HOSTED && params.has("telemetry")
     ? new Telemetry("./__telemetry")
     : HOSTED && TELEMETRY_URL && telemetryAllowed(params)
-      ? new Telemetry(TELEMETRY_URL, { hosted: true, sampled: params.has("telemetry") || Math.random() < TELEMETRY_FRAMES, start: { build: BUILD } })
+      ? new Telemetry(TELEMETRY_URL, { hosted: true, sampled: telemetrySampled(params, TELEMETRY_FRAMES), start: { build: BUILD } })
       : undefined;
 
   if (!HOSTED && !params.has("exe")) {
@@ -2000,6 +2005,10 @@ async function main() {
     window.location.replace("./");
     return;
   }
+  // The event beacon (beacon.ts; a build with EVENTS_URL): page_view now, then how far the visit
+  // gets, with the telemetry's opt-out. Whether the game's files are here already, for its play.
+  const beacon = HOSTED && EVENTS_URL ? hostedBeacon(EVENTS_URL, "play", name, params) : undefined;
+  const returning = beacon ? hasGameFiles(name) : undefined;
   // Why there is no WebGPU device, to the console and telemetry.
   const gpuLog = (t: string) => {
     console.warn(t);
@@ -2024,11 +2033,16 @@ async function main() {
   }
   // The start screen's line about telemetry, with its opt-out link.
   let notice: HTMLElement | undefined;
-  if (HOSTED && TELEMETRY_URL) startScreenHooks.push((screen) => (notice = telemetryNotice(screen, telemetry)));
+  if (HOSTED && (TELEMETRY_URL || EVENTS_URL)) startScreenHooks.push((screen) => (notice = telemetryNotice(screen, telemetry, TELEMETRY_FRAMES, COVERAGE_GAMES.includes(name) ? COVERAGE_PERCENT : 0, EVENTS_URL ? (beacon?.sending ? "on" : "off") : "", !!TELEMETRY_URL)));
   const start = HOSTED && program ? await startScreen(program) : undefined;
   notice?.remove();
+  if (beacon && start) {
+    beacon.bytes = () => start.received;
+    start.onDone = () => beacon.ready();
+    beacon.play(await returning!);
+  }
   // The coverage variant of the program, for some of the visitors who send telemetry (coverage.ts).
-  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT)) setVariant("cov");
+  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT, linkAllowed())) setVariant("cov");
   telemetry?.release(exeVariant() ? { variant: exeVariant(), covBuild: COVERAGE_BUILD } : {});
   load.started();
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)
@@ -2061,6 +2075,7 @@ async function main() {
     host.firstFrame = () => {
       diag("first frame");
       start.frame();
+      beacon?.firstFrame();
     };
     host.onWorkerError = (json) => start.failed(`The game stopped: ${json.slice(0, 300)}`);
   }
@@ -2143,7 +2158,8 @@ async function main() {
     if (paused) touchControls?.release();
   };
 
-  const env = [...(program.env ?? [])];
+  // The program's variables, then the page's, in one spelling (envname.ts: UTSUSHI_X as THESEUS_X).
+  const env = (program.env ?? []).map(([k, v]): [string, string] => [envKey(k), v]);
   // Direct3D 9 programs render with WebGPU where the browser has it (?d3d9=gl: WebGL 2). The device
   // is made now: the worker records commands without asking the page. With it, the WebGL probe below
   // is skipped (no throwaway context; in headless Chrome a failed WebGL context restarted the GPU
@@ -2241,18 +2257,17 @@ async function main() {
   // a game's strict.accepted, comma-separated). Off otherwise until the pages carry the games'
   // baselines; every page reports what was faked (the "faked" reports, testrun.ts).
   if (!HOSTED && params.has("strict")) env.push(["THESEUS_STRICT", "1"]);
-  // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
-  for (const [param, value] of params) {
-    if (param.startsWith("env.")) env.push([param.slice(4), value]);
-  }
+  // ?env.NAME=value sets a variable (host::env_var), after the program's defaults; NAME may use
+  // the new prefix, ?env.UTSUSHI_X (envname.ts).
+  for (const [key, value] of envParams(params)) env.push([key, value]);
   // Code split out of the program's module (worker.ts SplitCode): each DLL's module is one of the
   // program's files (/theseus-split/<dll>.wasm, read when the program loads the DLL), so it's
   // kept in OPFS and downloaded for offline play with the game's files.
   const split = program.split && program.files ? await splitInfo(name) : undefined;
   const splitFiles: [string, number, string, string][] = [];
   if (split) {
-    env.push(["THESEUS_SPLIT", split.modules.map((m) => m.name).join(",")]);
-    for (const m of split.modules) splitFiles.push([`theseus-split/${m.name}.wasm`, m.size, m.hash, exeUrl(name, m.file)]);
+    env.push(...splitEnv(split));
+    splitFiles.push(...splitFileList(split, (file) => exeUrl(name, file)));
     console.log(`${name}: ${split.modules.length} code modules loaded with their DLLs (${split.modules.map((m) => m.name).join(", ")})`);
   }
   // THESEUS_SCREEN=auto (from program.json or ?env.THESEUS_SCREEN=auto): resolve to the page's

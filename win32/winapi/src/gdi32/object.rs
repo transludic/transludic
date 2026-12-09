@@ -77,7 +77,11 @@ pub struct BITMAP {
 // Wine: dlls/win32u/bitmap.c BITMAP_GetObject (a DDB: bmBits NULL, rows 2-byte aligned) and
 // dlls/win32u/dib.c DIB_GetObject (a DIB section: its bits, rows 4-byte aligned, biHeight as
 // a positive number). A buffer smaller than a BITMAP gets nothing (0).
-fn bitmap_object(bitmap: &crate::bitmap_format::Bitmap, count: u32, out: u32) -> (u32, Vec<u8>) {
+pub(crate) fn bitmap_object(
+    bitmap: &crate::bitmap_format::Bitmap,
+    count: u32,
+    out: u32,
+) -> (u32, Vec<u8>) {
     const BITMAP_SIZE: u32 = 24;
     const DIBSECTION_SIZE: u32 = 84;
     if out == 0 {
@@ -179,8 +183,101 @@ pub enum GetStockObjectArg {
     DC_PEN = 19,
 }
 
+/// The stock objects' handles (GetStockObject's): system objects, which DeleteObject keeps
+/// (Wine: dlls/win32u/gdiobj.c make_gdi_object_system).
+static STOCK: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn stock() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u32>> {
+    STOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The default bitmap (Wine's stock object STOCK_LAST + 1, DEFAULT_BITMAP: 1x1 monochrome),
+/// one handle, a stock object.
+pub(crate) fn default_bitmap() -> HGDIOBJ {
+    static DEFAULT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let raw = *DEFAULT.get_or_init(|| {
+        let bitmap = Bitmap {
+            width: 1,
+            height: 1,
+            is_bottom_up: false,
+            bit_count: 1,
+            palette: Box::new([COLORREF::default()]),
+            pixels: 0,
+            bgrx: false,
+            masks: crate::bitmap_format::MASKS_555,
+            dib: false,
+        };
+        let h = gdi32::lock().new_bitmap_handle(bitmap).0;
+        stock().insert(h.to_raw());
+        h.to_raw()
+    });
+    HGDIOBJ::from_raw(raw)
+}
+
+/// Wine: dlls/win32u/gdiobj.c NtGdiDeleteObjectApp: an unknown handle is FALSE (no last error);
+/// a stock object is kept (TRUE); one selected into a DC is deleted when deselected (TRUE: here
+/// it is kept, faked); a DIB section's bits are released (dib.c dib_DeleteObject's
+/// NtFreeVirtualMemory). A DC handle is deleted as DeleteDC deletes it.
 #[win32_derive::dllexport]
-pub fn GetStockObject(_ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOBJ {
+pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
+    if ho.is_null() {
+        return false;
+    }
+    if stock().contains(&ho.to_raw()) {
+        return true;
+    }
+    let mut state = gdi32::lock();
+    if state.objects.get(ho).is_none() {
+        if state.dcs.get(ho).is_some() {
+            drop(state);
+            return gdi32::DeleteDC(ctx, ho);
+        }
+        return false;
+    }
+    let selected = state
+        .dcs
+        .iter()
+        .any(|(_, dc)| dc.bitmap.0 == ho || dc.pen.0 == ho || dc.font == ho)
+        || SELECTED_PALETTES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|&(_, p)| p == ho);
+    if selected {
+        crate::faked::faked!(
+            "gdi32",
+            "DeleteObject of an object selected into a DC: kept, not deleted on deselection"
+        );
+        return true;
+    }
+    let dib_bits = match state.objects.remove(ho) {
+        Some(Object::Bitmap(b)) if b.dib && b.pixels != 0 => Some(b.pixels),
+        _ => None,
+    };
+    drop(state);
+    if let Some(bits) = dib_bits {
+        const MEM_RELEASE: u32 = 0x8000;
+        crate::kernel32::VirtualFree(ctx, crate::Ptr::new(bits), 0, MEM_RELEASE);
+    }
+    true
+}
+
+#[win32_derive::dllexport]
+pub fn GetStockObject(ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOBJ {
+    // Wine: dlls/gdi32/objects.c GetStockObject: the system objects, which DeleteObject keeps
+    // (win32u gdiobj.c make_gdi_object_system).
+    let h = stock_object(ctx, i);
+    if !h.is_null() {
+        stock().insert(h.to_raw());
+    }
+    h
+}
+
+// Wine: dlls/win32u/gdiobj.c GetStockObject (the objects init_gdi_objects makes).
+fn stock_object(_ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOBJ {
     use GetStockObjectArg::*;
     // No such stock object: NULL, as Windows answers.
     let Ok(i) = i else {
@@ -249,7 +346,7 @@ pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
 static SELECTED_PALETTES: std::sync::Mutex<Vec<(HDC, HGDIOBJ)>> = std::sync::Mutex::new(Vec::new());
 
 /// DEFAULT_PALETTE: the 20 static colors.
-fn default_palette() -> HGDIOBJ {
+pub(crate) fn default_palette() -> HGDIOBJ {
     static DEFAULT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let raw = *DEFAULT.get_or_init(|| {
         const STATIC: [u32; 20] = [

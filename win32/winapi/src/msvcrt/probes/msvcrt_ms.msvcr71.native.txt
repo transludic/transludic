@@ -1,0 +1,145 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"Z:\\home\\mattmacy\\.cache\\dxw-wine-probe-native\\msvcrt_ms.msvcr71\\msvcr71.dll" at 7C340000: native (Microsoft 7.10.3052.4, sha256 8094af5ee310714caebccaeee7769ffb08048503ba478b879edfef5f1a24fefe)
+_fpclass(snan)=0x2
+_fpclass(-snan)=0x2
+printf ll=[55667788|287454020]
+printf I64=[1122334455667788|7]
+printf lld=[-5|-1]
+_sys_nerr=43
+_sys_errlist[0]=No error
+_sys_errlist[1]=Operation not permitted
+_sys_errlist[2]=No such file or directory
+_sys_errlist[3]=No such process
+_sys_errlist[4]=Interrupted function call
+_sys_errlist[5]=Input/output error
+_sys_errlist[6]=No such device or address
+_sys_errlist[7]=Arg list too long
+_sys_errlist[8]=Exec format error
+_sys_errlist[9]=Bad file descriptor
+_sys_errlist[10]=No child processes
+_sys_errlist[11]=Resource temporarily unavailable
+_sys_errlist[12]=Not enough space
+_sys_errlist[13]=Permission denied
+_sys_errlist[14]=Bad address
+_sys_errlist[15]=Unknown error
+_sys_errlist[16]=Resource device
+_sys_errlist[17]=File exists
+_sys_errlist[18]=Improper link
+_sys_errlist[19]=No such device
+_sys_errlist[20]=Not a directory
+_sys_errlist[21]=Is a directory
+_sys_errlist[22]=Invalid argument
+_sys_errlist[23]=Too many open files in system
+_sys_errlist[24]=Too many open files
+_sys_errlist[25]=Inappropriate I/O control operation
+_sys_errlist[26]=Unknown error
+_sys_errlist[27]=File too large
+_sys_errlist[28]=No space left on device
+_sys_errlist[29]=Invalid seek
+_sys_errlist[30]=Read-only file system
+_sys_errlist[31]=Too many links
+_sys_errlist[32]=Broken pipe
+_sys_errlist[33]=Domain error
+_sys_errlist[34]=Result too large
+_sys_errlist[35]=Unknown error
+_sys_errlist[36]=Resource deadlock avoided
+_sys_errlist[37]=Unknown error
+_sys_errlist[38]=Filename too long
+_sys_errlist[39]=No locks available
+_sys_errlist[40]=Function not implemented
+_sys_errlist[41]=Directory not empty
+_sys_errlist[42]=Illegal byte sequence
+_sys_errlist[43]=Unknown error
+strerror(2)=No such file or directory
+strerror(99)=Unknown error
+ungetc(0x141)=65 getc=65
+ungetc(-2)=254 getc=254
+sscanf empty %d=-1
+sscanf blanks %d=-1
+sscanf whitespace on empty=0
+sscanf empty literal=-1
+sscanf empty %c=-1
+sscanf empty format on empty=0
+sscanf 5 %d %d=1
+sscanf 5 blank %d %d=1
+sscanf 5 then literal at end=1
+swscanf empty %d=0
+swscanf blanks %d=0
+swscanf whitespace on empty=0
+swscanf empty literal=0
+swscanf empty %c=0
+swscanf empty %ls=0
+swscanf empty format on empty=0
+swscanf 5 %d %d=1
+swscanf 7 x=1
+swscanf %ls stops at 3000=1 len=4
+swscanf %ls skips 3000=1 [007a]
+swscanf %ls stops at 00a0=1 len=4
+swscanf %ls skips 00a0=1 [007a]
+swscanf %ls stops at 2028=1 len=4
+swscanf %ls skips 2028=1 [007a]
+swscanf %ls stops at 000b=1 len=2
+swscanf %ls skips 000b=1 [007a]
+swscanf %ls stops at 0085=1 len=4
+swscanf %ls skips 0085=1 [0085]
+swscanf %ls stops at 0020=1 len=2
+swscanf %ls skips 0020=1 [007a]
+swscanf %ls stops at 0009=1 len=2
+swscanf %ls skips 0009=1 [007a]
+swscanf %hs non-Latin=1 e9.00.3f.3f before=3f
+fscanf %c last byte=1 feof=0
+fscanf whitespace at EOF=0
+fscanf literal at EOF=-1
+fscanf %d at EOF=-1 feof=1
+fscanf blank %d at EOF=-1
+fscanf empty format at EOF=0
+fscanf literal last byte=1 a=5 feof=0
+fscanf %d last byte=1 feof=1
+fscanf %s last byte=1 feof=1
+fscanf %2c whole file=1 feof=0
+fwscanf %lc last byte=1 feof=0
+fwscanf whitespace at EOF=0
+fwscanf %d at EOF=0
+strftime "%Y-%m" in 5=0 errno=0 [x2004]
+strftime "%Y" in 4=0 errno=0 []
+strftime "abc" in 3=0 errno=0 [xab]
+strftime "ab%dcd" in 6=0 errno=0 [xab09c]
+strftime "%A" in 4=0 errno=0 [xTue]
+strftime "%d" in 3=2 errno=0 [x09]
+strftime "%d" in 2=0 errno=0 []
+strftime "a%A" in 8=0 errno=0 [xaTuesda]
+strftime "%j" in 4=3 errno=0 [x069]
+strftime "%j" in 3=0 errno=0 []
+strftime "%p" in 2=0 errno=0 [xP]
+strftime "%x" in 8=0 errno=0 [x03/09]
+strftime "%Z" in 2=0 errno=0 [xA]
+strftime "%%" in 1=0 errno=0 [x]
+strftime "x" in 1=0 errno=0 [x]
+strftime "" in 1=0 errno=0 [x]
+strftime %m field 4=12: 2 errno=0 [13]
+strftime %m field 4=-1: 2 errno=0 [00]
+strftime %y field 5=-1: 2 errno=0 [0/]
+strftime %y field 5=-101: 2 errno=0 [0/]
+strftime %d field 3=40: 2 errno=0 [40]
+strftime %d field 3=0: 2 errno=0 [00]
+strftime %d field 3=123: 2 errno=0 [23]
+strftime %H field 2=24: 2 errno=0 [24]
+strftime %I field 2=24: 2 errno=0 [12]
+strftime %M field 1=60: 2 errno=0 [60]
+strftime %S field 0=61: 2 errno=0 [61]
+strftime %j field 7=400: 3 errno=0 [401]
+strftime %j field 7=-2: 3 errno=0 [00/]
+strftime %w field 6=7: 1 errno=0 [7]
+strftime %Y field 5=-1901: 4 errno=0 [000/]
+strftime %Y field 5=9000: 4 errno=0 [0900]
+strftime %U field 7=400: 2 errno=0 [57]
+strftime %W field 6=9: 2 errno=0 [09]
+strftime %p field 2=30: 2 errno=0 [PM]
+strftime a%Qb=2 errno=0 [ab]
+TZ=ABC+05DEF after _tzset std=5 [ABC] dst=5 [DEF]
+TZ=XYZ-1 after _tzset std=5 [XYZ] dst=2 []
+TZ=ABCD+05DEFG after _tzset std=5 [ABC] dst=5 [D+0]
+TZ=AB after _tzset std=4 [AB] dst=5 [DEF]
+TZ=XY-1:30:15QRS after _tzset std=5 [XY-] dst=5 [QRS]
+TZ=QRS+1 without _tzset std=5 [XY-]
+_Gettnames lcid=0x409

@@ -384,18 +384,34 @@ impl<'a> CodeGen<'a> {
                 ));
             }
 
-            // A flat DOS program's interrupt flag lives in runtime::dos (IF), since function-mode
-            // code doesn't carry the flags across calls: cli/sti set it, pushfd/popfd save and
-            // restore it (Watcom's DisableInterrupts/RestoreInterrupts).
-            Cli if self.module.is_flat_dos() => self.line(format!(
+            // A DOS program's interrupt flag lives in runtime::dos (IF), since function-mode
+            // code doesn't carry the flags across calls: cli/sti set it, pushf(d)/popf(d) save and
+            // restore it (Watcom's DisableInterrupts/RestoreInterrupts). Hardware interrupts
+            // (dos::flat::deliver_pending) wait while it is clear. Real-mode (MZ/COM) programs
+            // too, whose IRQs go to their own IVT handlers: their `cli ... sti` sections must
+            // not be pre-empted by them (issue 497; Intel SDM CLI/STI/PUSHF/POPF: IF is bit 9).
+            Cli if self.module.is_flat_dos() || self.module.is_dos() => self.line(format!(
                 "runtime::dos::set_if_at(false, {:#x});",
                 instr.ip32()
             )),
-            Sti if self.module.is_flat_dos() => self.line("runtime::dos::set_if(true);"),
-            Pushfd if self.module.is_flat_dos() => {
+            Sti if self.module.is_flat_dos() || self.module.is_dos() => {
+                self.line("runtime::dos::set_if(true);")
+            }
+            Pushf if self.module.is_dos() => self.line(
+                "ctx.push16(((ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit()) as u16);",
+            ),
+            Popf if self.module.is_dos() => {
+                self.line("let popped_flags = ctx.pop16();");
+                self.line(format!(
+                    "runtime::dos::set_if_at(popped_flags & 0x200 != 0, {:#x});",
+                    instr.ip32()
+                ));
+                self.line("ctx.cpu.flags = Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xFFFF_0000) | popped_flags as u32);");
+            }
+            Pushfd if self.module.is_flat_dos() || self.module.is_dos() => {
                 self.line("ctx.push32((ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit());")
             }
-            Popfd if self.module.is_flat_dos() => {
+            Popfd if self.module.is_flat_dos() || self.module.is_dos() => {
                 self.line("let popped_flags = ctx.pop32();");
                 self.line(format!(
                     "runtime::dos::set_if_at(popped_flags & 0x200 != 0, {:#x});",

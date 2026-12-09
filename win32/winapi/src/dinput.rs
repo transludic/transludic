@@ -28,6 +28,8 @@ pub(crate) const GUID_SysKeyboard: GUID = GUID((
 ));
 
 const DI_OK: u32 = 0;
+/// S_FALSE: the call changed nothing (a repeat Acquire). Wine: include/dinput.h.
+const DI_NOEFFECT: u32 = 1;
 /// More events were buffered than the app's buffer could hold.
 const DI_BUFFEROVERFLOW: u32 = 1;
 /// DirectInput reports plain win32 error codes as HRESULTs, which is what
@@ -40,6 +42,7 @@ const fn make_dierror(win32_code: u32) -> u32 {
 pub(crate) const DIERR_DEVICENOTREG: u32 = 0x80040154;
 const DIERR_NOTACQUIRED: u32 = make_dierror(0x0c); // ERROR_INVALID_ACCESS
 const DIERR_INVALIDPARAM: u32 = make_dierror(0x57); // ERROR_INVALID_PARAMETER
+const E_POINTER: u32 = 0x80004003;
 
 /// One buffered event, as GetDeviceData reports it.
 #[repr(C)]
@@ -226,13 +229,16 @@ pub struct State {
 }
 
 impl Device {
-    /// Acquire: a device that becomes acquired starts its latch from the presses so far; one
-    /// already acquired keeps it (see IDirectInputDevice::Acquire).
-    pub fn acquire(&mut self, input: &user32::Input) {
-        if !self.acquired {
-            self.latch.sync(input);
-            self.acquired = true;
+    /// Acquire: a device that becomes acquired starts its latch from the presses so far (DI_OK);
+    /// one already acquired keeps it, and the call is DI_NOEFFECT (see
+    /// IDirectInputDevice::Acquire). Wine: dlls/dinput/device.c:483-484 dinput_device_Acquire.
+    pub fn acquire(&mut self, input: &user32::Input) -> u32 {
+        if self.acquired {
+            return DI_NOEFFECT;
         }
+        self.latch.sync(input);
+        self.acquired = true;
+        DI_OK
     }
 }
 
@@ -545,6 +551,50 @@ pub mod IDirectInput {
     }
 }
 
+/// A DIDEVICEINSTANCE of `size` bytes, as Wine fills one, for the sizes Wine accepts: A's
+/// DIDEVICEINSTANCE_DX3A (560) and DIDEVICEINSTANCEA (580) (dlls/dinput/ansi.c
+/// dinput_device_a_GetDeviceInfo), W's DIDEVICEINSTANCE_DX3W (1080) and DIDEVICEINSTANCEW
+/// (1100) (device.c dinput_device_GetDeviceInfo). None for any other size (DIERR_INVALIDPARAM).
+/// Our devices serve the A and W interfaces with one object (QueryInterface hands the A object
+/// out for the W IIDs, a faked feature), so the size alone picks the layout: the strings as
+/// CHAR[260] or WCHAR[260], then guidFFDriver (zero) and wUsagePage/wUsage in the full ones.
+pub(crate) fn device_instance_bytes(
+    size: u32,
+    guid: &GUID,
+    devtype: u32,
+    name: &[u8],
+    usage: u32,
+) -> Option<Vec<u8>> {
+    // (Offsets: tszProductName, and wUsagePage in the full structures.)
+    let (wide, product, usage_at) = match size {
+        560 | 580 => (false, 300, 576),
+        1080 | 1100 => (true, 560, 1096),
+        _ => return None,
+    };
+    let text: Vec<u8> = if wide {
+        name.iter().flat_map(|&c| [c, 0]).collect()
+    } else {
+        name.to_vec()
+    };
+    let guid = crate::dinput8::guid_bytes(guid);
+    let mut b = vec![0u8; size as usize];
+    let fields: [(usize, &[u8]); 7] = [
+        (0, &size.to_le_bytes()),
+        (4, &guid),  // guidInstance
+        (20, &guid), // guidProduct
+        (36, &devtype.to_le_bytes()),
+        (40, &text), // tszInstanceName
+        (product, &text),
+        (usage_at, &usage.to_le_bytes()), // wUsagePage, wUsage (past a DX3 structure's end)
+    ];
+    for (off, bytes) in fields {
+        for (d, s) in b.iter_mut().skip(off).zip(bytes) {
+            *d = *s;
+        }
+    }
+    Some(b)
+}
+
 pub mod IDirectInputDevice {
     use super::*;
 
@@ -647,18 +697,38 @@ pub mod IDirectInputDevice {
     // Wine: dlls/dinput/device.c dinput_device_GetCapabilities (dwDevType by the object's version:
     // keyboard.c, mouse.c)
     #[win32_derive::dllexport]
+    // Wine: device.c dinput_device_GetCapabilities: NULL is E_POINTER; a dwSize that is neither
+    // DIDEVCAPS_DX3's (24) nor DIDEVCAPS' (44) is DIERR_INVALIDPARAM (tests/joystick8.c); a bad
+    // pointer faults (guest::bad_pointer, E_POINTER).
     pub fn GetCapabilities(ctx: &mut Context, this: u32, lpCaps: u32) -> u32 {
-        let size = ctx.memory.read::<u32>(lpCaps).clamp(8, 44);
-        ctx.memory[lpCaps + 4..][..size as usize - 4].fill(0);
+        if lpCaps == 0 {
+            return E_POINTER;
+        }
+        let Some(size) = crate::Ptr::<u32>::new(lpCaps).read(&ctx.memory) else {
+            crate::guest::bad_pointer("IDirectInputDevice::GetCapabilities", lpCaps);
+            return E_POINTER;
+        };
+        if size != 24 && size != 44 {
+            return DIERR_INVALIDPARAM;
+        }
         let (ty, axes, buttons) = match device(this).0 {
             DeviceKind::Keyboard => (LEGACY_DEVTYPE_KEYBOARD, 0, 128),
             DeviceKind::Mouse => (LEGACY_DEVTYPE_MOUSE, 3, 4),
         };
-        // DIDC_ATTACHED
-        for (off, v) in [(4, 1), (8, ty), (12, axes), (16, buttons)] {
-            if off + 4 <= size {
-                ctx.memory.write::<u32>(lpCaps + off, v);
+        // dwSize, dwFlags (DIDC_ATTACHED), dwDevType, dwAxes, dwButtons; the rest 0.
+        let mut caps = [0u8; 44];
+        for (field, v) in caps.chunks_exact_mut(4).zip([size, 1, ty, axes, buttons]) {
+            for (d, s) in field.iter_mut().zip(v.to_le_bytes()) {
+                *d = s;
             }
+        }
+        if !crate::guest::write_user(
+            &mut ctx.memory,
+            lpCaps,
+            caps.get(..size as usize).unwrap_or(&[]),
+        ) {
+            crate::guest::bad_pointer("IDirectInputDevice::GetCapabilities", lpCaps);
+            return E_POINTER;
         }
         DI_OK
     }
@@ -765,25 +835,93 @@ pub mod IDirectInputDevice {
     // Wine: dlls/dinput/device.c dinput_device_Acquire (an acquired device is left as it is),
     // keyboard.c keyboard_acquire/keyboard_unacquire (the device sees keys only while acquired):
     // the latch starts from the presses so far when the device becomes acquired, not at a repeat
-    // Acquire, which some programs make before every read. (Wine returns DI_NOEFFECT for that
-    // repeat; this returns DI_OK as before.)
+    // provenance: wine-informed dlls/dinput/device.c dinput_device_Acquire (LGPL-2.1-or-later)
+    // Acquire, which some programs make before every read; that repeat is DI_NOEFFECT, as
+    // Wine's (device.c:483-484).
     pub fn Acquire(_ctx: &mut Context, this: u32) -> u32 {
-        if let Some(device) = lock().devices.get_mut(&this) {
-            device.acquire(&user32::state().input.borrow());
-        }
+        let hr = match lock().devices.get_mut(&this) {
+            Some(device) => device.acquire(&user32::state().input.borrow()),
+            None => DI_OK,
+        };
         if device(this).0 == DeviceKind::Mouse {
             user32::state().input.borrow_mut().mouse.dinput = true;
         }
-        DI_OK
+        hr
     }
 
+    // provenance: wine-informed dlls/dinput/device.c dinput_device_Unacquire (LGPL-2.1-or-later)
+    // Wine: dlls/dinput/device.c dinput_device_Unacquire (a device that isn't acquired:
+    // DI_NOEFFECT; tests/device8.c test_sys_mouse checks it before the first Acquire)
     #[win32_derive::dllexport]
     pub fn Unacquire(_ctx: &mut Context, this: u32) -> u32 {
+        if !device(this).1 {
+            return DI_NOEFFECT;
+        }
         set_acquired(this, false);
         if device(this).0 == DeviceKind::Mouse {
             user32::state().input.borrow_mut().mouse.dinput = false;
         }
         DI_OK
+    }
+
+    #[cfg(test)]
+    // provenance: wine-data dlls/dinput/tests/device8.c test_sys_mouse (its Acquire/Unacquire checks) (LGPL-2.1-or-later)
+    mod acquire_tests {
+        //! IDirectInputDevice::Acquire and Unacquire as Jedi Knight (DirectInput 3) calls them, in the
+        //! order Wine's dlls/dinput/tests/device8.c test_sys_mouse checks them: Unacquire before any
+        //! Acquire is DI_NOEFFECT, Acquire DI_OK, a repeat Acquire DI_NOEFFECT, Unacquire DI_OK, and
+        //! GetDeviceState after it DIERR_NOTACQUIRED (dinput_device_GetDeviceState). Expected values:
+        //! those checks (Wine's device.c dinput_device_Acquire/Unacquire).
+        use super::*;
+
+        const DI_OK: u32 = 0;
+        const DI_NOEFFECT: u32 = 1;
+
+        #[test]
+        fn acquire_unacquire_as_wine() {
+            crate::test_util::in_own_process(
+                concat!(module_path!(), "::acquire_unacquire_as_wine"),
+                || {
+                    let mut ctx = crate::test_util::context();
+                    let ctx = &mut ctx;
+                    for (this, kind) in
+                        [(0x5000, DeviceKind::Keyboard), (0x5100, DeviceKind::Mouse)]
+                    {
+                        super::super::lock().devices.insert(
+                            this,
+                            super::super::Device {
+                                kind,
+                                acquired: false,
+                                legacy: true,
+                                latch: Default::default(),
+                                event: 0,
+                            },
+                        );
+                        assert_eq!(
+                            Unacquire(ctx, this),
+                            DI_NOEFFECT,
+                            "{kind:?}: not acquired yet"
+                        );
+                        assert_eq!(Acquire(ctx, this), DI_OK, "{kind:?}");
+                        assert!(device(this).1);
+                        assert_eq!(
+                            Acquire(ctx, this),
+                            DI_NOEFFECT,
+                            "{kind:?}: already acquired"
+                        );
+                        assert_eq!(Unacquire(ctx, this), DI_OK, "{kind:?}");
+                        assert!(!device(this).1);
+                        assert_eq!(Unacquire(ctx, this), DI_NOEFFECT, "{kind:?}: again");
+                        assert_eq!(
+                            GetDeviceState(ctx, this, 256, 0x2000),
+                            super::super::DIERR_NOTACQUIRED,
+                            "{kind:?}: read after Unacquire"
+                        );
+                        assert_eq!(Acquire(ctx, this), DI_OK, "{kind:?}: reacquired");
+                    }
+                },
+            );
+        }
     }
 
     /// Read immediate device state into the caller's buffer.
@@ -796,6 +934,10 @@ pub mod IDirectInputDevice {
     // Wine: dlls/dinput/device.c dinput_device_GetDeviceState; the tap latch is ours (KeyLatch).
     #[win32_derive::dllexport]
     pub fn GetDeviceState(ctx: &mut Context, this: u32, cbData: u32, lpvData: u32) -> u32 {
+        // Wine: no buffer is DIERR_INVALIDPARAM, before anything else.
+        if lpvData == 0 {
+            return DIERR_INVALIDPARAM;
+        }
         let (kind, acquired) = device(this);
         if !acquired {
             return DIERR_NOTACQUIRED;
@@ -847,7 +989,12 @@ pub mod IDirectInputDevice {
             }
         }
         drop(input);
-        ctx.memory[lpvData..][..len].copy_from_slice(&buf);
+        // Wine copies the state into the buffer, which faults on one outside the memory
+        // (guest::bad_pointer, E_POINTER).
+        if !crate::guest::write_user(&mut ctx.memory, lpvData, &buf) {
+            crate::guest::bad_pointer("IDirectInputDevice::GetDeviceState", lpvData);
+            return E_POINTER;
+        }
         DI_OK
     }
 
@@ -1014,29 +1161,35 @@ pub mod IDirectInputDevice {
     }
 
     /// DIDEVICEINSTANCEA { dwSize, guidInstance, guidProduct, dwDevType, tszInstanceName[260],
-    /// tszProductName[260], ... }: the system keyboard or mouse.
+    /// tszProductName[260], guidFFDriver, wUsagePage, wUsage }: the system keyboard or mouse.
+    // Wine: dlls/dinput/ansi.c dinput_device_a_GetDeviceInfo (A: 580 or DX3's 560) and device.c
+    // dinput_device_GetDeviceInfo (W: 1100 or DX3's 1080): NULL is E_POINTER; any other dwSize
+    // is DIERR_INVALIDPARAM (tests/joystick8.c); a bad pointer faults (guest::bad_pointer,
+    // E_POINTER). The layout by size: device_instance_bytes.
     #[win32_derive::dllexport]
     pub fn GetDeviceInfo(ctx: &mut Context, this: u32, pdidi: u32) -> u32 {
-        let size = ctx.memory.read::<u32>(pdidi).clamp(4, 580);
-        ctx.memory[pdidi + 4..][..size as usize - 4].fill(0);
-        let (guid, ty, name) = match device(this).0 {
-            DeviceKind::Keyboard => (GUID_SysKeyboard, 3 | (1 << 8), &b"Keyboard"[..]),
-            DeviceKind::Mouse => (GUID_SysMouse, 2 | (1 << 8), &b"Mouse"[..]),
-        };
-        if size >= 44 {
-            // guidInstance and guidProduct: the device's GUID.
-            let (d1, d2, d3, d4) = guid.0;
-            for at in [pdidi + 4, pdidi + 20] {
-                ctx.memory.write::<u32>(at, d1);
-                ctx.memory.write::<u16>(at + 4, d2);
-                ctx.memory.write::<u16>(at + 6, d3);
-                ctx.memory[at + 8..][..8].copy_from_slice(&d4);
-            }
-            ctx.memory.write::<u32>(pdidi + 36, ty);
+        if pdidi == 0 {
+            return E_POINTER;
         }
-        if size >= 40 + 260 + 260 {
-            ctx.memory[pdidi + 40..][..name.len()].copy_from_slice(name);
-            ctx.memory[pdidi + 300..][..name.len()].copy_from_slice(name);
+        let Some(size) = crate::Ptr::<u32>::new(pdidi).read(&ctx.memory) else {
+            crate::guest::bad_pointer("IDirectInputDevice::GetDeviceInfo", pdidi);
+            return E_POINTER;
+        };
+        let (guid, ty, name, usage) = match device(this).0 {
+            DeviceKind::Keyboard => (
+                GUID_SysKeyboard,
+                3 | (1 << 8),
+                &b"Keyboard"[..],
+                0x0006_0001,
+            ),
+            DeviceKind::Mouse => (GUID_SysMouse, 2 | (1 << 8), &b"Mouse"[..], 0x0002_0001),
+        };
+        let Some(info) = device_instance_bytes(size, &guid, ty, name, usage) else {
+            return DIERR_INVALIDPARAM;
+        };
+        if !crate::guest::write_user(&mut ctx.memory, pdidi, &info) {
+            crate::guest::bad_pointer("IDirectInputDevice::GetDeviceInfo", pdidi);
+            return E_POINTER;
         }
         DI_OK
     }
@@ -1244,7 +1397,7 @@ mod tests {
             latch: Default::default(),
             event: 0,
         };
-        device.acquire(&input);
+        assert_eq!(device.acquire(&input), DI_OK);
         let key = host::KeyMessage {
             scancode: 0x1e,
             vkey: b'A',
@@ -1254,7 +1407,8 @@ mod tests {
         };
         input.on_key(&key, true);
         input.on_key(&key, false);
-        device.acquire(&input);
+        // Wine: device.c:483-484, a repeat Acquire is DI_NOEFFECT.
+        assert_eq!(device.acquire(&input), DI_NOEFFECT);
         let now = host::host().time();
         assert_eq!(device.latch.read(&input, now)[0x1e], user32::KEY_DOWN);
         input.on_key(&key, true);
@@ -1262,5 +1416,96 @@ mod tests {
         device.acquired = false; // Unacquire
         device.acquire(&input);
         assert_eq!(device.latch.read(&input, now)[0x1e], 0);
+    }
+
+    /// GetCapabilities and GetDeviceInfo check their structure as Wine's device.c and ansi.c do
+    /// (tests/joystick8.c): NULL is E_POINTER; a dwSize that isn't one of the structure's sizes
+    /// is DIERR_INVALIDPARAM, nothing written; the sizes it knows are filled up to dwSize. A
+    /// structure running past the guest memory fails (it sliced past the memory: dwSize was
+    /// clamped, not checked).
+    #[test]
+    fn caps_and_info_sizes() {
+        let mut ctx = crate::test_util::context();
+        let this = 0xD1_0000; // no device: the keyboard
+        let at = 0x2000;
+        let end = ctx.memory.bytes.len() as u32;
+        use IDirectInputDevice::{GetCapabilities, GetDeviceInfo, GetDeviceState};
+        assert_eq!(GetCapabilities(&mut ctx, this, 0), E_POINTER);
+        assert_eq!(GetDeviceInfo(&mut ctx, this, 0), E_POINTER);
+        assert_eq!(GetDeviceState(&mut ctx, this, 256, 0), DIERR_INVALIDPARAM);
+        for size in [0, 23, 25, 43, 45, 0xffff_ffff] {
+            ctx.memory.write::<u32>(at, size);
+            ctx.memory.write::<u32>(at + 4, 0x5a5a_5a5a);
+            assert_eq!(
+                GetCapabilities(&mut ctx, this, at),
+                DIERR_INVALIDPARAM,
+                "{size}"
+            );
+            assert_eq!(ctx.memory.read::<u32>(at + 4), 0x5a5a_5a5a);
+        }
+        for size in [
+            0,
+            4,
+            559,
+            561,
+            579,
+            581,
+            1079,
+            1081,
+            1099,
+            1101,
+            0xffff_ffff,
+        ] {
+            ctx.memory.write::<u32>(at, size);
+            assert_eq!(
+                GetDeviceInfo(&mut ctx, this, at),
+                DIERR_INVALIDPARAM,
+                "{size}"
+            );
+        }
+        // DIDEVCAPS_DX3 (24, older programs) and DIDEVCAPS (44): nothing past dwSize written.
+        for size in [24, 44] {
+            ctx.memory.write::<u32>(at + size, 0x5a5a_5a5a);
+            ctx.memory.write::<u32>(at, size);
+            assert_eq!(GetCapabilities(&mut ctx, this, at), DI_OK);
+            assert_eq!(ctx.memory.read::<u32>(at + size), 0x5a5a_5a5a);
+            assert_eq!(ctx.memory.read::<u32>(at + 16), 128); // dwButtons
+            assert_eq!(ctx.memory.read::<u32>(at), size);
+            assert_eq!(ctx.memory.read::<u32>(at + 4), 1); // DIDC_ATTACHED
+        }
+        // DX3's sizes (older programs pass them) and the full ones, A and W (Wine's ansi.c and
+        // device.c; tests/joystick8.c checks DIDEVICEINSTANCE_DX3W succeeds): the layout by size,
+        // nothing written past dwSize.
+        for size in [560, 580] {
+            ctx.memory.write::<u32>(at + size, 0x5a5a_5a5a);
+            ctx.memory.write::<u32>(at, size);
+            assert_eq!(GetDeviceInfo(&mut ctx, this, at), DI_OK);
+            assert_eq!(ctx.memory.read::<u32>(at), size);
+            assert_eq!(ctx.memory.read::<[u8; 9]>(at + 40), *b"Keyboard\0");
+            assert_eq!(ctx.memory.read::<[u8; 9]>(at + 300), *b"Keyboard\0");
+            assert_eq!(ctx.memory.read::<u32>(at + size), 0x5a5a_5a5a);
+        }
+        assert_eq!(ctx.memory.read::<u32>(at + 576), 0x0006_0001); // wUsagePage 1, wUsage 6
+        for size in [1080, 1100] {
+            ctx.memory.write::<u32>(at + size, 0x5a5a_5a5a);
+            ctx.memory.write::<u32>(at, size);
+            assert_eq!(GetDeviceInfo(&mut ctx, this, at), DI_OK);
+            assert_eq!(ctx.memory.read::<u32>(at), size);
+            assert_eq!(
+                ctx.memory.read::<[u16; 4]>(at + 40),
+                [b'K' as u16, b'e' as u16, b'y' as u16, b'b' as u16]
+            );
+            assert_eq!(ctx.memory.read::<[u16; 2]>(at + 560 + 14), [b'd' as u16, 0]);
+            assert_eq!(ctx.memory.read::<u32>(at + size), 0x5a5a_5a5a);
+        }
+        assert_eq!(ctx.memory.read::<u32>(at + 1096), 0x0006_0001);
+        // dwSize readable, the rest past the memory: fails, as Windows faults.
+        ctx.memory.write::<u32>(end - 8, 44);
+        crate::kernel32::set_last_error(0);
+        assert_eq!(GetCapabilities(&mut ctx, this, end - 8), E_POINTER);
+        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 998);
+        ctx.memory.write::<u32>(end - 8, 580);
+        assert_eq!(GetDeviceInfo(&mut ctx, this, end - 8), E_POINTER);
+        assert_eq!(GetCapabilities(&mut ctx, this, end + 0x100), E_POINTER);
     }
 }

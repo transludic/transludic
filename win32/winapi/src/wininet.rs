@@ -1,6 +1,8 @@
 //! WinINet: no internet. Options a program reads to find its way online answer as Wine's do
-//! for a machine without a proxy, and anything else fails with a logged
-//! ERROR_INTERNET_INVALID_OPTION (no silent stubs).
+//! for a machine without a proxy; other global options fail with ERROR_INTERNET_INVALID_OPTION,
+//! logged through faked.rs (Wine answers several of them: no silent stubs). No
+//! internet handle is ever handed out, so any handle is ERROR_INVALID_HANDLE, as Wine's answer
+//! for a handle it doesn't know.
 
 use runtime::Context;
 
@@ -11,11 +13,15 @@ const INTERNET_OPEN_TYPE_DIRECT: u32 = 1;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INTERNET_INVALID_OPTION: u32 = 12009;
+const ERROR_INVALID_HANDLE: u32 = 6;
 
 /// InternetQueryOptionA. With no handle (the process's settings), INTERNET_OPTION_PROXY is
 /// INTERNET_PROXY_INFO { INTERNET_OPEN_TYPE_DIRECT, no proxy, no bypass list }: what Wine
 /// reports with no proxy configured. Halo asks this when it lists internet games (0x571d37) and
 /// uses a proxy only if one is named. Other options and handles: FALSE.
+// provenance: wine-informed dlls/wininet/internet.c InternetQueryOptionA (LGPL-2.1-or-later)
+// Wine: dlls/wininet/internet.c:3276-3295 InternetQueryOptionA (a handle it doesn't know:
+// ERROR_INVALID_HANDLE, checked first), query_global_option:2920 (PROXY: no proxy).
 #[win32_derive::dllexport]
 pub fn InternetQueryOptionA(
     ctx: &mut Context,
@@ -24,12 +30,24 @@ pub fn InternetQueryOptionA(
     lpBuffer: u32,
     lpdwBufferLength: u32,
 ) -> bool {
+    if hInternet != 0 {
+        // No handle of ours exists (InternetOpen isn't implemented): Wine's get_handle_object
+        // finds none.
+        log::warn!("InternetQueryOptionA({hInternet:#x}, option {dwOption}): no such handle");
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
     if lpdwBufferLength == 0 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    if hInternet != 0 || dwOption != INTERNET_OPTION_PROXY {
-        log::warn!("InternetQueryOptionA({hInternet:#x}, option {dwOption}): not supported");
+    if dwOption != INTERNET_OPTION_PROXY {
+        log::warn!("InternetQueryOptionA(NULL, option {dwOption}): not supported");
+        crate::faked::hit_dyn(
+            "faked",
+            "wininet",
+            &format!("InternetQueryOptionA global option {dwOption} (Wine answers some)"),
+        );
         crate::kernel32::set_last_error(ERROR_INTERNET_INVALID_OPTION);
         return false;
     }
@@ -77,9 +95,20 @@ mod tests {
             len
         ));
         assert_eq!(ctx.memory.read::<u32>(len), 12);
-        // Another option or a handle: FALSE.
+        // Another option: FALSE, logged (faked.rs).
         ctx.memory.write::<u32>(len, 0x3ff);
         assert!(!InternetQueryOptionA(&mut ctx, 0, 50, buf, len));
+        assert_eq!(crate::kernel32::last_error(), ERROR_INTERNET_INVALID_OPTION);
+        assert!(
+            crate::faked::snapshot()
+                .iter()
+                .any(|(kind, area, what, _)| *kind == "faked"
+                    && *area == "wininet"
+                    && what.contains("option 50")),
+            "the refusal is in the faked registry"
+        );
+        // A handle (none of ours exists): Wine's ERROR_INVALID_HANDLE (internet.c:3279-3292),
+        // before the length check.
         assert!(!InternetQueryOptionA(
             &mut ctx,
             0xcc,
@@ -87,6 +116,9 @@ mod tests {
             buf,
             len
         ));
+        assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_HANDLE);
+        assert!(!InternetQueryOptionA(&mut ctx, 0xcc, 50, buf, 0));
+        assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_HANDLE);
         assert!(!InternetQueryOptionA(
             &mut ctx,
             0,

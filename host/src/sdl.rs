@@ -37,7 +37,7 @@ pub struct Host {
 
 impl Host {
     pub fn new() -> Self {
-        let headless = std::env::var("THESEUS_HEADLESS").unwrap_or_default() != "";
+        let headless = envvar::var("THESEUS_HEADLESS").unwrap_or_default() != "";
         Self {
             main_thread: SingleThreader::new(MainThread::new(headless)),
             headless,
@@ -273,7 +273,7 @@ impl MainThread {
             ));
             // THESEUS_VSYNC=0: present without waiting for (or simulating, with the dummy
             // video driver) the display's refresh, e.g. to measure frame rates above 60.
-            let vsync = if std::env::var("THESEUS_VSYNC").as_deref() == Ok("0") {
+            let vsync = if envvar::var("THESEUS_VSYNC").as_deref() == Ok("0") {
                 c"0"
             } else {
                 c"1"

@@ -8,7 +8,6 @@ use runtime::Context;
 use crate::{
     HANDLE, POINT, Ptr,
     gdi32::{self, Bitmap, COLORREF, HBITMAP, HGDIOBJ, HPEN, Pen, State},
-    stub,
 };
 
 pub type HDC = HANDLE;
@@ -41,8 +40,23 @@ pub struct DC {
     pub bk_color: u32,
     pub bk_mode: i32,
     pub text_align: u32,
+    /// SetTextCharacterExtra's spacing, and SetTextJustification's extra pixels for each break
+    /// character with the remainder spread one by one over the first breaks. Wine: win32u/dc.c
+    /// set_initial_dc_state (all 0), font.c NtGdiSetTextJustification.
+    pub char_extra: i32,
+    pub break_extra: i32,
+    pub break_rem: i32,
     /// The window a window DC (GetDC, BeginPaint) draws into: drawing marks its pixels dirty.
     pub hwnd: u32,
+    /// The mapping mode and the window/viewport origins and extents (mapping.rs).
+    pub mapping: super::Mapping,
+    /// A DC of the display (CreateDC("DISPLAY"), GetDC(NULL)): OBJ_DC, not OBJ_MEMDC.
+    pub display: bool,
+    /// The miter limit (Wine: dlls/win32u/dc.c set_initial_dc_state, 10.0).
+    pub miter_limit: f32,
+    /// SetStretchBltMode's mode, which StretchBlt shrinks by (Wine: dlls/win32u/dc.c
+    /// set_initial_dc_state, BLACKONWHITE).
+    pub stretch_mode: i32,
 }
 
 impl DC {
@@ -58,7 +72,14 @@ impl DC {
             bk_color: 0xffffff,
             bk_mode: super::text::OPAQUE,
             text_align: 0,
+            char_extra: 0,
+            break_extra: 0,
+            break_rem: 0,
             hwnd: 0,
+            mapping: super::Mapping::default(),
+            display: false,
+            miter_limit: 10.0,
+            stretch_mode: super::BLACKONWHITE,
         }
     }
 
@@ -92,9 +113,54 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
     }
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn DeleteDC(_ctx: &mut Context, _hdc: HDC) -> bool {
-    stub!(true)
+/// Wine: dlls/gdi32/dc.c DeleteDC (get_dc_attr: an unknown DC is FALSE with
+/// ERROR_INVALID_HANDLE) and dlls/win32u/dc.c DC_DeleteObject. A window's DC (GetDC) goes too:
+/// win32u/dce.c delete_dce frees a cached DCE (only a CS_OWNDC/CS_CLASSDC one is refused, and
+/// ours are all cached).
+#[win32_derive::dllexport]
+pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
+    if gdi32::lock().dcs.remove(hdc).is_none() {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    true
+}
+
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+/// Wine: dlls/win32u/dc.c NtGdiGetMiterLimit (a null `limit` is fine).
+#[win32_derive::dllexport]
+pub fn GetMiterLimit(ctx: &mut Context, hdc: HDC, plimit: u32) -> bool {
+    let Some(limit) = gdi32::lock().dcs.get(hdc).map(|dc| dc.miter_limit) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    if plimit != 0 {
+        ctx.memory.write::<f32>(plimit, limit);
+    }
+    true
+}
+
+/// Wine: dlls/gdi32/dc.c SetMiterLimit (below 1.0: FALSE, the limit kept) and
+/// dlls/win32u/dc.c NtGdiSetMiterLimit (the old limit out when asked).
+#[win32_derive::dllexport]
+pub fn SetMiterLimit(ctx: &mut Context, hdc: HDC, limit: f32, pold: u32) -> bool {
+    let mut gdi = gdi32::lock();
+    let Some(dc) = gdi.dcs.get_mut(hdc) else {
+        drop(gdi);
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    if limit < 1.0 {
+        return false;
+    }
+    let old = std::mem::replace(&mut dc.miter_limit, limit);
+    drop(gdi);
+    if pold != 0 {
+        ctx.memory.write::<f32>(pold, old);
+    }
+    true
 }
 
 #[win32_derive::dllexport]
@@ -122,10 +188,20 @@ pub enum R2 {
     WHITE = 16,
 }
 
+/// Wine: dlls/gdi32/dc.c SetROP2: a mode outside R2_BLACK..R2_WHITE is 0 with
+/// ERROR_INVALID_PARAMETER; an unknown DC is 0 (get_dc_attr: ERROR_INVALID_HANDLE).
 #[win32_derive::dllexport]
-pub fn SetROP2(_ctx: &mut Context, hdc: HDC, rop2: R2) -> i32 {
+pub fn SetROP2(_ctx: &mut Context, hdc: HDC, rop2: Result<R2, u32>) -> i32 {
+    let Ok(rop2) = rop2 else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
     let mut state = gdi32::lock();
-    let dc = state.dcs.get_mut(hdc).unwrap();
+    let Some(dc) = state.dcs.get_mut(hdc) else {
+        drop(state);
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
     std::mem::replace(&mut dc.rop2, rop2) as i32
 }
 

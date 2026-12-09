@@ -2,6 +2,7 @@ mod callprof;
 pub use interrupt::spin_wait;
 mod code_copy;
 mod codemap;
+mod cold;
 mod coverage;
 mod exe;
 mod flags;
@@ -38,12 +39,15 @@ pub mod interp_api {
         set_force, set_force_suspended, set_heap_code, set_log, set_report,
     };
 }
+pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
 pub mod dos;
 pub mod interrupt;
 pub use interrupt::max_depth;
 
-pub use exe::{EXEData, ModuleData};
+pub use exe::{
+    EXEData, ModuleData, place_split_image, split_image, split_image_pending, split_image_sections,
+};
 #[cfg(feature = "x64")]
 pub use exe::{register_data_import, take_data_imports};
 pub use flags::{FlagSet, Flags, LFlags};
@@ -85,7 +89,7 @@ pub const RETURN_FROM_X86_ADDR16: SegOfs = SegOfs::new(0xffff, 0xfffe);
 /// into tc via --entry-points-file. Set THESEUS_MISSING_ADDRS to a file path.
 pub fn log_missing_addr(addr: u32) {
     #[cfg(not(target_family = "wasm"))]
-    if let Ok(path) = std::env::var("THESEUS_MISSING_ADDRS") {
+    if let Ok(path) = envvar::var("THESEUS_MISSING_ADDRS") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)

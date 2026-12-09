@@ -57,3 +57,108 @@ pub fn register_data_import(iat: u32, dll: &'static str, name: &'static str) {
 pub fn take_data_imports() -> Vec<(u32, &'static str, &'static str)> {
     std::mem::take(&mut *DATA_IMPORTS.lock().unwrap())
 }
+
+/// Modules whose image isn't in the program's binary (on the web, build-wasm.sh `split_image`:
+/// a DLL the program loads only sometimes, whose image would weigh on every download): their
+/// init reserves the mappings but copies nothing, and registers here which sections the image
+/// has, as (address, length) in file order. winapi's loader places the image (the sections'
+/// bytes, one after the other, from a file of their own) when the program loads the module,
+/// before its DllMain (winapi program.rs). Keyed by the image base.
+static SPLIT_IMAGES: std::sync::Mutex<Vec<(u32, &'static [(u32, u32)])>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A module's init (generated, tc gen_init): its image is placed later (see SPLIT_IMAGES).
+pub fn split_image(base: u32, sections: &'static [(u32, u32)]) {
+    let mut images = SPLIT_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    images.retain(|&(b, _)| b != base);
+    images.push((base, sections));
+}
+
+/// Whether the module at `base` still waits for its image (split_image, not placed yet).
+pub fn split_image_pending(base: u32) -> bool {
+    SPLIT_IMAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(b, _)| b == base)
+}
+
+/// The sections of the module at `base` whose image waits to be placed, if any.
+pub fn split_image_sections(base: u32) -> Option<&'static [(u32, u32)]> {
+    SPLIT_IMAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(b, _)| b == base)
+        .map(|&(_, s)| s)
+}
+
+/// Place the image of the module at `base` from `bytes` (its sections, one after the other):
+/// Err (nothing written) if their lengths don't add up to the file's, or a section lies outside
+/// guest memory. Once placed, the module no longer waits (split_image_pending is false).
+pub fn place_split_image(memory: &mut Memory, base: u32, bytes: &[u8]) -> Result<(), String> {
+    let Some(sections) = split_image_sections(base) else {
+        return Err(format!("no split image registered at {base:#x}"));
+    };
+    let total: u64 = sections.iter().map(|&(_, len)| len as u64).sum();
+    if total != bytes.len() as u64 {
+        return Err(format!(
+            "image at {base:#x}: {} bytes, its sections add up to {total}",
+            bytes.len()
+        ));
+    }
+    let size = memory.bytes.len() as u64;
+    if let Some(&(addr, len)) = sections
+        .iter()
+        .find(|&&(addr, len)| addr as u64 + len as u64 > size)
+    {
+        return Err(format!(
+            "image at {base:#x}: section {addr:#x}+{len:#x} outside guest memory"
+        ));
+    }
+    let mut at = 0usize;
+    for &(addr, len) in sections {
+        let len = len as usize;
+        memory.bytes[addr as usize..][..len].copy_from_slice(&bytes[at..at + len]);
+        at += len;
+    }
+    SPLIT_IMAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(b, _)| b != base);
+    Ok(())
+}
+
+#[cfg(test)]
+mod split_image_tests {
+    use super::*;
+
+    static SECTIONS: [(u32, u32); 2] = [(0x10000, 4), (0x11000, 2)];
+
+    #[test]
+    fn placed_once_and_checked() {
+        let mut memory = Memory::leak_new(0x20000);
+        split_image(0x10000, &SECTIONS);
+        assert!(split_image_pending(0x10000));
+        // Wrong length: refused, nothing written, still pending.
+        assert!(place_split_image(&mut memory, 0x10000, &[1, 2, 3]).is_err());
+        assert_eq!(memory.bytes[0x10000], 0);
+        assert!(split_image_pending(0x10000));
+        place_split_image(&mut memory, 0x10000, &[1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(&memory.bytes[0x10000..0x10004], &[1, 2, 3, 4]);
+        assert_eq!(&memory.bytes[0x11000..0x11002], &[5, 6]);
+        assert!(!split_image_pending(0x10000));
+        // Placed: a second placement has nothing to place (it can't clobber .data).
+        assert!(place_split_image(&mut memory, 0x10000, &[9, 9, 9, 9, 9, 9]).is_err());
+        assert_eq!(memory.bytes[0x10000], 1);
+    }
+
+    #[test]
+    fn outside_memory_refused() {
+        static FAR: [(u32, u32); 1] = [(0x30000, 4)];
+        let mut memory = Memory::leak_new(0x20000);
+        split_image(0x30000, &FAR);
+        assert!(place_split_image(&mut memory, 0x30000, &[1, 2, 3, 4]).is_err());
+        assert!(split_image_pending(0x30000));
+    }
+}
