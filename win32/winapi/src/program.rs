@@ -218,6 +218,7 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) -> 
     // Its image, if the program's binary left it out: before any of its code runs. Without it
     // the module isn't loaded (and a later LoadLibrary tries again), as Windows fails a DLL
     // whose file can't be read (Wine: dlls/ntdll/loader.c load_dll, STATUS_DLL_NOT_FOUND).
+    // provenance: wine-informed dlls/ntdll/loader.c load_dll
     if !place_image(ctx, data) {
         let mut mods = MODULES.lock().unwrap();
         if let Some(m) = mods.iter_mut().find(|m| std::ptr::eq(m.data, data)) {
