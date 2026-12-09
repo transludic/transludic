@@ -2979,24 +2979,23 @@ pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
     }
     let (pitch, _) = super::image_size(dst.format, dst.width, dst.height);
     let bpp = super::format_block(dst.format).1;
-    // 16-bit render targets (DirectDraw's 16-bit display modes, d3d6) are packed back.
+    // provenance: clean (from Wine-run output: wine_probe_d3dim.txt's render lines)
+    // 16-bit render targets (DirectDraw's 16-bit display modes, d3d6) are packed back, each
+    // channel rounded to its width as GL rounds a color stored into a 16-bit format (Wine's
+    // render targets are those formats: a D3DCOLOR 0x3f green clears an RGB565 target to 16,
+    // not 63 >> 2; wine_probe_d3dim.txt's render lines).
     use format::fmt;
+    fn q(v: u8, max: u16) -> u16 {
+        ((u32::from(v) * u32::from(max) + 127) / 255) as u16
+    }
     let pack16: Option<fn(&[u8]) -> u16> = match dst.format {
-        fmt::R5G6B5 => {
-            Some(|s| (s[0] as u16 >> 3) << 11 | (s[1] as u16 >> 2) << 5 | s[2] as u16 >> 3)
+        fmt::R5G6B5 => Some(|s| q(s[0], 31) << 11 | q(s[1], 63) << 5 | q(s[2], 31)),
+        fmt::X1R5G5B5 | fmt::A1R5G5B5 => {
+            Some(|s| q(s[3], 1) << 15 | q(s[0], 31) << 10 | q(s[1], 31) << 5 | q(s[2], 31))
         }
-        fmt::X1R5G5B5 | fmt::A1R5G5B5 => Some(|s| {
-            (s[3] as u16 >> 7) << 15
-                | (s[0] as u16 >> 3) << 10
-                | (s[1] as u16 >> 3) << 5
-                | s[2] as u16 >> 3
-        }),
-        fmt::A4R4G4B4 | fmt::X4R4G4B4 => Some(|s| {
-            (s[3] as u16 >> 4) << 12
-                | (s[0] as u16 >> 4) << 8
-                | (s[1] as u16 >> 4) << 4
-                | s[2] as u16 >> 4
-        }),
+        fmt::A4R4G4B4 | fmt::X4R4G4B4 => {
+            Some(|s| q(s[3], 15) << 12 | q(s[0], 15) << 8 | q(s[1], 15) << 4 | q(s[2], 15))
+        }
         _ => None,
     };
     if let Some(pack) = pack16 {

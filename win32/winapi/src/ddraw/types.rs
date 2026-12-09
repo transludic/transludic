@@ -89,6 +89,10 @@ pub enum DD {
     ERR_HWNDSUBCLASSED = 0x8876023a,
     ERR_HWNDALREADYSET = 0x8876023b,
     ERR_NOPALETTEATTACHED = 0x8876023c,
+    // provenance: wine-data include/d3d.h D3DERR_SURFACENOTINVIDMEM (LGPL-2.1-or-later)
+    /// Direct3D's D3DERR_SURFACENOTINVIDMEM (a HAL device on a surface not in video memory),
+    /// which surface QueryInterface for a device GUID passes on (d3dim).
+    D3DERR_SURFACENOTINVIDMEM = 0x887602eb,
     ERR_NOPALETTEHW = 0x8876023d,
     ERR_BLTFASTCANTCLIP = 0x8876023e,
     ERR_NOBLTHW = 0x8876023f,

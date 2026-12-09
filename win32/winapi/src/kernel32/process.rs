@@ -11,6 +11,8 @@ use crate::{
 pub fn ExitProcess(_ctx: &mut Context, uExitCode: u32) -> u32 {
     // Not a crash (the web build traps here): reported, so a run that ends is told apart.
     crate::crash::report_exit(uExitCode);
+    // Direct3D 3/5's upload and read-back counts (d3dim bridge), when it ran.
+    crate::d3dim::bridge::log_counters();
     std::process::exit(uExitCode as i32);
 }
 

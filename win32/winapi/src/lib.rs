@@ -47,6 +47,7 @@ pub mod d3d6;
 pub mod d3d8;
 pub mod d3d9;
 pub mod d3d9_validator;
+pub mod d3dim;
 pub mod d3dx9_27;
 mod data_imports;
 pub mod ddraw;
@@ -275,6 +276,21 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("d3d6", d3d6::IDirect3DVertexBuffer::EXPORTS),
     ("d3d6", d3d6::IDirect3DMaterial3::EXPORTS),
     ("d3d6", d3d6::IDirect3DLight::EXPORTS),
+    // Direct3D 3 and 5 on crate::ddraw's surfaces (d3dim.rs): their COM methods under the
+    // pseudo-DLL "d3dim", which a layout opts into with "dynamic d3dim" (a DLL name of its own,
+    // so no other program's builtins renumber).
+    ("d3dim", d3dim::IDirect3D::EXPORTS),
+    ("d3dim", d3dim::IDirect3D2::EXPORTS),
+    ("d3dim", d3dim::IDirect3DDevice::EXPORTS),
+    ("d3dim", d3dim::IDirect3DDevice2::EXPORTS),
+    ("d3dim", d3dim::IDirect3DExecuteBuffer::EXPORTS),
+    ("d3dim", d3dim::IDirect3DViewport3::EXPORTS),
+    ("d3dim", d3dim::IDirect3DMaterial::EXPORTS),
+    ("d3dim", d3dim::IDirect3DMaterial2::EXPORTS),
+    ("d3dim", d3dim::IDirect3DMaterial3::EXPORTS),
+    ("d3dim", d3dim::IDirect3DLight::EXPORTS),
+    ("d3dim", d3dim::IDirect3DTexture::EXPORTS),
+    ("d3dim", d3dim::IDirect3DTexture2::EXPORTS),
     // dsound's class objects (DllGetClassObject; dsound8.rs), under the opt-in "dsound8" and
     // last, so no program's builtins renumber.
     ("dsound8", dsound8::IClassFactory::EXPORTS),
