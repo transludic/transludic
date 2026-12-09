@@ -937,10 +937,30 @@ fn surface_get_dc_as_wine() {
             assert_eq!(S::ReleaseDC(&mut ctx, plain, dc), S_OK);
         }
         assert_eq!((objects(), dcs()), before);
-        // A DC still out when its surface goes is freed with it.
-        assert_eq!(S::GetDC(&mut ctx, plain, dc_at), S_OK);
-        super::drop_surface_dcs(plain);
+        // A DC still out when its surface is released (through COM, to its last reference) is
+        // freed with it.
+        let out = 0x2020;
+        // com::new_object finds the vtable in the program's layout, which a unit test has none
+        // of: any address does, nothing calls through it.
+        unsafe { crate::d3d9::IDirect3DSurface9::VTABLE = crate::test_util::RET };
+        assert_eq!(
+            crate::d3d9::IDirect3DDevice9::CreateOffscreenPlainSurface(
+                &mut ctx,
+                0,
+                32,
+                16,
+                D3DFMT_X8R8G8B8,
+                2, // D3DPOOL_SYSTEMMEM
+                out,
+                0
+            ),
+            S_OK
+        );
+        let made = ctx.memory.read::<u32>(out);
+        assert_eq!(S::GetDC(&mut ctx, made, dc_at), S_OK);
+        assert_eq!(dcs(), before.1 + 1);
+        assert_eq!(S::Release(&mut ctx, made), 0);
         assert_eq!((objects(), dcs()), before);
-        assert!(super::surface_dcs().iter().all(|&(s, _, _)| s != plain));
+        assert!(super::surface_dcs().iter().all(|&(s, _, _)| s != made));
     });
 }
