@@ -1128,3 +1128,41 @@ fn failed_set_clip_list_leaves_none() {
         },
     );
 }
+
+/// A Z buffer attaches to a 3D device surface through IDirectDrawSurface (ported from Wine's
+/// dlls/ddraw/tests/ddraw2.c create_device: "Failed to attach depth buffer"), as
+/// ddraw_surface4_AddAttachedSurface's PRIMARYSURFACE|3DDEVICE + ZBUFFER arm allows; an
+/// offscreen plain surface without 3DDEVICE still refuses it.
+#[test]
+fn z_buffer_attaches_to_3d_device_surface() {
+    in_own_process(
+        concat!(module_path!(), "::z_buffer_attaches_to_3d_device_surface"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd1 = new_ddraw(ctx, None);
+            let make = |ctx: &mut Context, flags: u32, caps: u32, zbits: u32| {
+                let d = DESC + 0x100;
+                fill(ctx, d, 108, 0);
+                wr(ctx, d, 108);
+                wr(ctx, d + 4, flags);
+                wr(ctx, d + 8, 16);
+                wr(ctx, d + 12, 16);
+                wr(ctx, d + 24, zbits); // dwZBufferBitDepth
+                wr(ctx, d + 104, caps);
+                assert_eq!(IDirectDraw::CreateSurface(ctx, dd1, d, OUT, 0), DD::OK);
+                rd(ctx, OUT)
+            };
+            // DDSD_CAPS | HEIGHT | WIDTH; OFFSCREENPLAIN | 3DDEVICE | SYSTEMMEMORY
+            let rt = make(ctx, 0x7, 0x40 | 0x2000 | 0x800, 0);
+            let plain = make(ctx, 0x7, 0x40 | 0x800, 0);
+            // DDSD_ZBUFFERBITDEPTH; DDSCAPS_ZBUFFER | SYSTEMMEMORY
+            let ds = make(ctx, 0x7 | 0x40, 0x20000 | 0x800, 16);
+            assert_eq!(
+                IDirectDrawSurface::AddAttachedSurface(ctx, plain, ds),
+                DD::ERR_CANNOTATTACHSURFACE
+            );
+            assert_eq!(IDirectDrawSurface::AddAttachedSurface(ctx, rt, ds), DD::OK);
+        },
+    );
+}

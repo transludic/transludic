@@ -1599,12 +1599,21 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
             && x.primary.is_none()
             && !caps_has(x, DDSCAPS::ZBUFFER | DDSCAPS::TEXTURE | DDSCAPS::OVERLAY)
     };
-    if caps_has(&sb, pos) && caps_has(&ab, pos) {
-        if (sb.width, sb.height) != (ab.width, ab.height) {
+    // Wine: ddraw_surface7_AddAttachedSurface takes any Z buffer (checked above);
+    // ddraw_surface4_AddAttachedSurface (and 1-3, which call it) takes same-sized primary or
+    // offscreen-plain pairs, a Z buffer on a primary or 3D device surface, or a flip-chain
+    // attachment of version-1 surfaces.
+    if iface != SurfIface::V7 {
+        if caps_has(&sb, pos) && caps_has(&ab, pos) {
+            if (sb.width, sb.height) != (ab.width, ab.height) {
+                return DD::ERR_CANNOTATTACHSURFACE;
+            }
+        } else if (!caps_has(&sb, DDSCAPS::PRIMARYSURFACE | DDSCAPS::_3DDEVICE)
+            || !caps_has(&ab, DDSCAPS::ZBUFFER))
+            && !(flip_ok(&sb) && flip_ok(&ab))
+        {
             return DD::ERR_CANNOTATTACHSURFACE;
         }
-    } else if !(flip_ok(&sb) && flip_ok(&ab)) {
-        return DD::ERR_CANNOTATTACHSURFACE;
     }
     if ab.primary.is_some()
         || sb.explicit.iter().any(|e| Rc::ptr_eq(e, &a))
