@@ -19,6 +19,8 @@ import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
 import { mouseSlider, mouseSpeed, setMouseProgram } from "./mousespeed.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
+import { hasGameFiles, hostedBeacon } from "./beacon.js";
+import { EVENTS_URL } from "./config.js";
 import { Presenter } from "./present.js";
 import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
@@ -2003,6 +2005,10 @@ async function main() {
     window.location.replace("./");
     return;
   }
+  // The event beacon (beacon.ts; a build with EVENTS_URL): page_view now, then how far the visit
+  // gets, with the telemetry's opt-out. Whether the game's files are here already, for its play.
+  const beacon = HOSTED && EVENTS_URL ? hostedBeacon(EVENTS_URL, "play", name, params) : undefined;
+  const returning = beacon ? hasGameFiles(name) : undefined;
   // Why there is no WebGPU device, to the console and telemetry.
   const gpuLog = (t: string) => {
     console.warn(t);
@@ -2027,9 +2033,14 @@ async function main() {
   }
   // The start screen's line about telemetry, with its opt-out link.
   let notice: HTMLElement | undefined;
-  if (HOSTED && TELEMETRY_URL) startScreenHooks.push((screen) => (notice = telemetryNotice(screen, telemetry, TELEMETRY_FRAMES, COVERAGE_GAMES.includes(name) ? COVERAGE_PERCENT : 0)));
+  if (HOSTED && (TELEMETRY_URL || EVENTS_URL)) startScreenHooks.push((screen) => (notice = telemetryNotice(screen, telemetry, TELEMETRY_FRAMES, COVERAGE_GAMES.includes(name) ? COVERAGE_PERCENT : 0, EVENTS_URL ? (beacon?.sending ? "on" : "off") : "", !!TELEMETRY_URL)));
   const start = HOSTED && program ? await startScreen(program) : undefined;
   notice?.remove();
+  if (beacon && start) {
+    beacon.bytes = () => start.received;
+    start.onDone = () => beacon.ready();
+    beacon.play(await returning!);
+  }
   // The coverage variant of the program, for some of the visitors who send telemetry (coverage.ts).
   if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT, linkAllowed())) setVariant("cov");
   telemetry?.release(exeVariant() ? { variant: exeVariant(), covBuild: COVERAGE_BUILD } : {});
@@ -2064,6 +2075,7 @@ async function main() {
     host.firstFrame = () => {
       diag("first frame");
       start.frame();
+      beacon?.firstFrame();
     };
     host.onWorkerError = (json) => start.failed(`The game stopped: ${json.slice(0, 300)}`);
   }
