@@ -214,6 +214,41 @@ pub struct Object {
     pub dropped: bool,
     /// Locked again after an upload: it keeps its guest copy from then on.
     pub keep: bool,
+    /// 2D and cube textures: SetAutoGenFilterType's filter (None: the default by usage).
+    pub autogen_filter: Option<u32>,
+}
+
+const D3DUSAGE_AUTOGENMIPMAP: u32 = 0x400;
+const D3DTEXF_NONE: u32 = 0;
+const D3DTEXF_LINEAR: u32 = 2;
+
+// provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init (LGPL-2.1-or-later)
+/// GetAutoGenFilterType of a 2D or cube texture. Wine: dlls/d3d9/texture.c d3d9_texture_init
+/// starts it at D3DTEXF_LINEAR with D3DUSAGE_AUTOGENMIPMAP, else D3DTEXF_NONE;
+/// d3d9_texture_2d/cube_GetAutoGenFilterType return it.
+fn autogen_filter(this: u32) -> u32 {
+    lock().objects.get(&this).map_or(D3DTEXF_NONE, |o| {
+        o.autogen_filter
+            .unwrap_or(if o.usage & D3DUSAGE_AUTOGENMIPMAP != 0 {
+                D3DTEXF_LINEAR
+            } else {
+                D3DTEXF_NONE
+            })
+    })
+}
+
+// provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType (LGPL-2.1-or-later)
+/// SetAutoGenFilterType of a 2D or cube texture. Wine: dlls/d3d9/texture.c
+/// d3d9_texture_2d/cube_SetAutoGenFilterType: D3DTEXF_NONE is D3DERR_INVALIDCALL; any other is
+/// kept (with or without AUTOGENMIPMAP, a WARN there), D3D_OK.
+fn set_autogen_filter(this: u32, filter: u32) -> u32 {
+    if filter == D3DTEXF_NONE {
+        return D3DERR_INVALIDCALL;
+    }
+    if let Some(o) = lock().objects.get_mut(&this) {
+        o.autogen_filter = Some(filter);
+    }
+    S_OK
 }
 
 #[derive(Default)]
@@ -255,6 +290,9 @@ pub struct State {
     /// setting the device's state (Wine: device->recording, device->update_state).
     pub recording: Option<Box<StateBlock>>,
     pub palettes: HashMap<u32, [[u8; 4]; 256]>,
+    /// ddraw's screen palette (opaque) and the objects converted through it, as handed to the
+    /// backend (backend::set_screen_palette; issue 503).
+    pub screen_palette: Option<([[u8; 4]; 256], Vec<u32>)>,
     pub current_palette: u32,
     /// The last of SetFVF / SetVertexDeclaration was the declaration.
     pub use_decl: bool,
@@ -399,6 +437,10 @@ fn rebuild_backend(ctx: &mut Context, width: u32, height: u32) -> bool {
     }
     backend::recreate(ctx.thread_id, width, height);
     let mut st = lock();
+    // The new backend starts without ddraw's screen palette (issue 503): hand it again.
+    if let Some((entries, objs)) = st.screen_palette.clone() {
+        backend::set_screen_palette(&entries, &objs);
+    }
     // Levels whose guest copy was freed (THESEUS_D3D9_COPIES=drop) have nothing to come back from.
     st.uploaded.clear();
     let gone = st.objects.values().filter(|o| o.dropped).count();
@@ -1862,30 +1904,50 @@ mod read_shader_tests {
     }
 }
 
-/// Copy `blob` to guest memory at `data` with its size in `*size` (GetFunction,
-/// GetDeclaration): null `data` asks for the size only.
-// Wine: dlls/wined3d/shader.c wined3d_shader_get_byte_code (GetFunction, `unit` 1): NULL data
-// stores the size; otherwise a *size smaller than the byte code is D3DERR_INVALIDCALL (MSDN's
-// D3DERR_MOREDATA "is not actually true"), and *size is left as it was. d3d9/
-// vertexdeclaration.c d3d9_vertex_declaration_GetDeclaration (`unit` 8): *count always, then the
-// elements if there's an array. A bad pointer faults (guest::bad_pointer, D3DERR_INVALIDCALL).
-fn out_blob(ctx: &mut Context, blob: &[u8], data: u32, size: u32, unit: u32) -> u32 {
-    let count = crate::Ptr::<u32>::new(size);
-    let n = blob.len() as u32 / unit;
-    if unit == 1 && data != 0 {
-        let Some(have) = count.read(&ctx.memory) else {
-            crate::guest::bad_pointer("GetFunction", size);
-            return D3DERR_INVALIDCALL;
-        };
-        if have < n {
-            return D3DERR_INVALIDCALL;
-        }
-    } else if count.write(&mut ctx.memory, n).is_none() {
-        crate::guest::bad_pointer("GetFunction/GetDeclaration", size);
+// provenance: wine-informed dlls/wined3d/shader.c wined3d_shader_get_byte_code (LGPL-2.1-or-later)
+/// A shader's bytecode out (GetFunction). Wine: dlls/wined3d/shader.c
+/// wined3d_shader_get_byte_code: NULL `data` answers the size in *size; a *size smaller than
+/// the bytecode is D3DERR_INVALIDCALL with nothing written (not D3DERR_MOREDATA, despite MSDN);
+/// else the bytecode is copied and *size left as it was. (A NULL `size` crashes in Wine:
+/// D3DERR_INVALIDCALL here.)
+fn out_bytecode(ctx: &mut Context, blob: &[u8], data: u32, size: u32) -> u32 {
+    if size == 0 {
         return D3DERR_INVALIDCALL;
     }
-    if data != 0 && !crate::guest::write_user(&mut ctx.memory, data, blob) {
-        crate::guest::bad_pointer("GetFunction/GetDeclaration", data);
+    let len = blob.len() as u32;
+    if data == 0 {
+        if !crate::guest::write_bytes(&mut ctx.memory, size, &len.to_le_bytes()) {
+            return D3DERR_INVALIDCALL;
+        }
+        return S_OK;
+    }
+    let have = crate::guest::bytes(&ctx.memory, size, 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes);
+    match have {
+        Some(have) if have >= len => {
+            if crate::guest::write_bytes(&mut ctx.memory, data, blob) {
+                S_OK
+            } else {
+                crate::guest::bad_pointer("GetFunction", data);
+                D3DERR_INVALIDCALL
+            }
+        }
+        _ => D3DERR_INVALIDCALL,
+    }
+}
+
+// provenance: wine-informed dlls/d3d9/vertexdeclaration.c d3d9_vertex_declaration_GetDeclaration (LGPL-2.1-or-later)
+/// A vertex declaration's elements out (GetDeclaration). Wine: dlls/d3d9/vertexdeclaration.c
+/// d3d9_vertex_declaration_GetDeclaration: *count is always written; the elements are copied
+/// when `elements` isn't NULL (no size check, as Wine's).
+fn out_elements(ctx: &mut Context, blob: &[u8], elements: u32, count: u32) -> u32 {
+    let n = (blob.len() >> 3) as u32; // 8-byte D3DVERTEXELEMENT9s
+    if count == 0 || !crate::guest::write_bytes(&mut ctx.memory, count, &n.to_le_bytes()) {
+        return D3DERR_INVALIDCALL;
+    }
+    if elements != 0 && !crate::guest::write_bytes(&mut ctx.memory, elements, blob) {
+        crate::guest::bad_pointer("GetDeclaration", elements);
         return D3DERR_INVALIDCALL;
     }
     S_OK
@@ -2136,8 +2198,14 @@ pub mod IDirect3D9 {
         _this: u32,
         _pInitializeFunction: u32,
     ) -> u32 {
+        // Wine: dlls/d3d9/directx.c d3d9_RegisterSoftwareDevice ->
+        // wined3d_register_software_device, a stub returning WINED3D_OK; the device is unused.
         note("IDirect3D9::RegisterSoftwareDevice");
-        E_NOTIMPL
+        crate::faked::faked!(
+            "d3d9",
+            "IDirect3D9::RegisterSoftwareDevice accepted and unused (as Wine's stub)"
+        );
+        S_OK
     }
 
     /// UINT ()
@@ -4977,11 +5045,14 @@ pub mod IDirect3DDevice9 {
                 Stride
             );
         }
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_stream_source: past
+        // WINED3D_MAX_STREAMS, D3DERR_INVALIDCALL, recording or not.
+        if StreamNumber as usize >= super::stateblock::STREAMS {
+            return D3DERR_INVALIDCALL;
+        }
         let s = (pStreamData, OffsetInBytes, Stride);
         let mut st = lock();
         let old = match st.recording.as_mut() {
-            // Wine: wined3d_stateblock_set_stream_source: past WINED3D_MAX_STREAMS,
-            // D3DERR_INVALIDCALL.
             Some(b) => match b.record_stream(StreamNumber, s) {
                 Some(old) => old,
                 None => return D3DERR_INVALIDCALL,
@@ -6482,16 +6553,18 @@ pub mod IDirect3DTexture9 {
 
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
     #[win32_derive::dllexport]
-    pub fn SetAutoGenFilterType(_ctx: &mut Context, _this: u32, _FilterType: u32) -> u32 {
+    pub fn SetAutoGenFilterType(_ctx: &mut Context, this: u32, FilterType: u32) -> u32 {
+        // Wine: dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType
         note("IDirect3DTexture9::SetAutoGenFilterType");
-        S_OK
+        super::set_autogen_filter(this, FilterType)
     }
 
     /// D3DTEXTUREFILTERTYPE ()
     #[win32_derive::dllexport]
-    pub fn GetAutoGenFilterType(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetAutoGenFilterType(_ctx: &mut Context, this: u32) -> u32 {
+        // Wine: dlls/d3d9/texture.c d3d9_texture_2d_GetAutoGenFilterType
         note("IDirect3DTexture9::GetAutoGenFilterType");
-        2 // D3DTEXF_LINEAR
+        super::autogen_filter(this)
     }
 
     /// void ()
@@ -6734,16 +6807,18 @@ pub mod IDirect3DCubeTexture9 {
 
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
     #[win32_derive::dllexport]
-    pub fn SetAutoGenFilterType(_ctx: &mut Context, _this: u32, _FilterType: u32) -> u32 {
+    pub fn SetAutoGenFilterType(_ctx: &mut Context, this: u32, FilterType: u32) -> u32 {
+        // Wine: dlls/d3d9/texture.c d3d9_texture_cube_SetAutoGenFilterType
         note("IDirect3DCubeTexture9::SetAutoGenFilterType");
-        S_OK
+        super::set_autogen_filter(this, FilterType)
     }
 
     /// D3DTEXTUREFILTERTYPE ()
     #[win32_derive::dllexport]
-    pub fn GetAutoGenFilterType(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetAutoGenFilterType(_ctx: &mut Context, this: u32) -> u32 {
+        // Wine: dlls/d3d9/texture.c d3d9_texture_cube_GetAutoGenFilterType
         note("IDirect3DCubeTexture9::GetAutoGenFilterType");
-        2 // D3DTEXF_LINEAR
+        super::autogen_filter(this)
     }
 
     /// void ()
@@ -6980,15 +7055,17 @@ pub mod IDirect3DVolumeTexture9 {
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
     #[win32_derive::dllexport]
     pub fn SetAutoGenFilterType(_ctx: &mut Context, _this: u32, _FilterType: u32) -> u32 {
+        // Wine: dlls/d3d9/texture.c d3d9_texture_3d_SetAutoGenFilterType
         note("IDirect3DVolumeTexture9::SetAutoGenFilterType");
-        S_OK
+        D3DERR_INVALIDCALL
     }
 
     /// D3DTEXTUREFILTERTYPE ()
     #[win32_derive::dllexport]
     pub fn GetAutoGenFilterType(_ctx: &mut Context, _this: u32) -> u32 {
+        // Wine: dlls/d3d9/texture.c d3d9_texture_3d_GetAutoGenFilterType
         note("IDirect3DVolumeTexture9::GetAutoGenFilterType");
-        2 // D3DTEXF_LINEAR
+        super::D3DTEXF_NONE
     }
 
     /// void ()
@@ -7109,12 +7186,14 @@ pub mod IDirect3DVertexDeclaration9 {
     #[win32_derive::dllexport]
     pub fn GetDeclaration(ctx: &mut Context, this: u32, a0: u32, pNumElements: u32) -> u32 {
         note("IDirect3DVertexDeclaration9::GetDeclaration");
+        // provenance: wine-informed dlls/d3d9/vertexdeclaration.c d3d9_vertex_declaration_GetDeclaration
+        // Wine: dlls/d3d9/vertexdeclaration.c d3d9_vertex_declaration_GetDeclaration
         let blob = lock()
             .objects
             .get(&this)
             .map(|o| o.blob.clone())
             .unwrap_or_default();
-        out_blob(ctx, &blob, a0, pNumElements, 8)
+        out_elements(ctx, &blob, a0, pNumElements)
     }
 }
 
@@ -7177,12 +7256,14 @@ pub mod IDirect3DVertexShader9 {
     #[win32_derive::dllexport]
     pub fn GetFunction(ctx: &mut Context, this: u32, a0: u32, pSizeOfData: u32) -> u32 {
         note("IDirect3DVertexShader9::GetFunction");
+        // provenance: wine-informed dlls/d3d9/shader.c d3d9_vertexshader_GetFunction
+        // Wine: dlls/d3d9/shader.c d3d9_vertexshader_GetFunction (wined3d_shader_get_byte_code)
         let blob = lock()
             .objects
             .get(&this)
             .map(|o| o.blob.clone())
             .unwrap_or_default();
-        out_blob(ctx, &blob, a0, pSizeOfData, 1)
+        out_bytecode(ctx, &blob, a0, pSizeOfData)
     }
 }
 
@@ -7245,12 +7326,14 @@ pub mod IDirect3DPixelShader9 {
     #[win32_derive::dllexport]
     pub fn GetFunction(ctx: &mut Context, this: u32, a0: u32, pSizeOfData: u32) -> u32 {
         note("IDirect3DPixelShader9::GetFunction");
+        // provenance: wine-informed dlls/d3d9/shader.c d3d9_pixelshader_GetFunction
+        // Wine: dlls/d3d9/shader.c d3d9_pixelshader_GetFunction (wined3d_shader_get_byte_code)
         let blob = lock()
             .objects
             .get(&this)
             .map(|o| o.blob.clone())
             .unwrap_or_default();
-        out_blob(ctx, &blob, a0, pSizeOfData, 1)
+        out_bytecode(ctx, &blob, a0, pSizeOfData)
     }
 }
 
@@ -7486,6 +7569,8 @@ pub mod IDirect3DQuery9 {
 
 #[cfg(test)]
 mod edge_tests;
+#[cfg(test)]
+mod edge_tests_ddcov;
 #[cfg(test)]
 mod stateblock_tests;
 
