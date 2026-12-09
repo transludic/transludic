@@ -358,6 +358,7 @@ impl Pit {
     }
 
     /// The clocks channel 2 has counted since its count was loaded (or last retriggered).
+    // provenance: clean 82C54 datasheet (Intersil FN2970) Figure 15 (counting only while gated); SPEC.md §2.1, §2.5
     fn t2(&self, now: u64) -> u64 {
         let running = self.ch2_since.map_or(0, |s| now.saturating_sub(s));
         self.ch2_counted.saturating_add(running)
@@ -401,6 +402,7 @@ impl Pit {
     /// periods after the load (tick_due moves it by the divisor), so counting from it gives
     /// the same value and keeps the count in step with IRQ0. Modes 2 and 3 read back as the
     /// 82C54 counts (SPEC.md §2.4); other modes keep the rate generator's count.
+    // provenance: clean IBM PC/AT Technical Reference (GATE 0 tied high), 82C54 datasheet (Intersil FN2970) Modes 2 and 3; SPEC.md §2.4
     fn count0(&self, now: u64) -> u16 {
         let t = now.saturating_sub(self.last);
         match self.ch0.mode {
@@ -540,6 +542,7 @@ impl Hardware {
     /// refresh toggle (bit 4, every 15 us) and timer channel 2's output (bit 5): in modes 2
     /// and 3 OUT itself (high while the gate is low, 82C54 Figure 15); in the others while its
     /// gate is on, as before.
+    // provenance: clean IBM PC/AT Technical Reference (port 61h bit 5: timer 2 OUT), 82C54 datasheet (Intersil FN2970) Figure 15; SPEC.md §2.5, §2.6
     pub fn read_61_at(&self, now_ns: u64) -> u8 {
         let refresh = (now_ns.checked_div(15_000).unwrap_or(0) & 1) as u8;
         let gated = self.port61 & 1 != 0 || matches!(self.pit.ch2.mode, 2 | 3);

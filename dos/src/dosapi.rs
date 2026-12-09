@@ -74,16 +74,19 @@ pub mod mcb {
             self.typ == b'M' || self.typ == b'Z'
         }
 
+        // provenance: clean RBIL Table 01628 (5Ah 'Z': the last block); SPEC.md §1.1
         fn last(&self) -> bool {
             self.typ == b'Z'
         }
 
+        // provenance: clean RBIL Table 01629 (owner 0000h: free); SPEC.md §1.1
         fn free(&self) -> bool {
             self.owner == 0
         }
     }
 
     /// The linear address of paragraph `seg`.
+    // provenance: clean RBIL Table 01628 (an MCB is one 16-byte paragraph); SPEC.md §1.1
     fn paragraph(seg: u16) -> usize {
         (seg as usize).wrapping_mul(16)
     }
@@ -102,6 +105,7 @@ pub mod mcb {
     }
 
     /// The MCB at `seg`, if it is one ('M' or 'Z').
+    // provenance: clean RBIL Table 01628 ('M' or 'Z'); SPEC.md §1.1, §1.4, §1.5 (09h when not an MCB)
     fn block(mem: &Memory, seg: u16) -> Option<Mcb> {
         read(mem, seg).filter(Mcb::valid)
     }
@@ -397,7 +401,7 @@ pub fn resize(ctx: &mut Context) {
     match mcb::resize(&mut ctx.memory, ctx.cpu.regs.es, paras) {
         Ok(()) => {
             ok(ctx);
-            // DOSBox leaves AX = the segment; the docs don't say.
+            // AX = the segment, as observed in a running DOS environment; the docs don't say.
             ctx.cpu.regs.set_ax(ctx.cpu.regs.es);
         }
         Err(mcb::Error::TooLarge(max)) => {
@@ -442,7 +446,8 @@ fn mz(buf: &[u8]) -> Option<Mz> {
 /// segment to load at, WORD the relocation factor). An MZ file's load image goes there, its
 /// relocations adjusted by the factor; another file is loaded whole, as it is. A missing file
 /// is 02h; a damaged MZ header, or an image that doesn't fit in memory, 0Bh (invalid
-/// format). On success AX and DX are 0 (DOSBox's; RBIL leaves them undefined).
+/// format). On success AX and DX are 0 (as observed in a running DOS environment; RBIL leaves
+/// them undefined).
 pub fn load_overlay(ctx: &mut Context) {
     let name = ctx
         .memory

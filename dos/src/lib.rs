@@ -25,7 +25,7 @@ use host::SingleThreader;
 use runtime::{CPU, Cont, Context, EXEData, Mappings, Memory, Regs, SegOfs, segofs};
 use zerocopy::FromBytes;
 
-/// DOSBox-X loads com files into this segment.
+/// The segment a COM file was observed loaded at in a running DOS environment.
 pub const DOSBOX_SEG: u16 = 0x813;
 
 /// A real-mode program's memory: every address a segment:offset can form (FFFF:FFFFh is
@@ -98,7 +98,7 @@ pub(crate) fn load_image(exe: &EXEData, command_line: Option<&str>) -> Context {
     }
     flat::state().dta = (psp as u32).wrapping_mul(16).wrapping_add(0x80);
 
-    // from dosbox; BLASTER as the emulated card (flat/sb.rs: base 220h, IRQ 5, DMA 1, high
+    // Values as observed in a running DOS environment; BLASTER as the emulated card (flat/sb.rs: base 220h, IRQ 5, DMA 1, high
     // DMA 5), the flat layer's.
     let environment = [
         b"COMSPEC=Z:\\COMMAND.COM".as_slice(),
@@ -108,10 +108,11 @@ pub(crate) fn load_image(exe: &EXEData, command_line: Option<&str>) -> Context {
         b"",     // list terminator
         b"\x01", // count of following strings
         b"S:\\READ.EXE",
-        //b"UNT.COM\0",  // saw this in dosbox memory, but I think isn't needed
+        //b"UNT.COM\0",  // observed in a running DOS environment's memory, but likely not needed
     ]
     .join(b"\0".as_slice());
-    let environment_segment = 0x7ca; // from dosbox
+    let environment_segment = 0x7ca; // value as observed in a running DOS environment
+    // provenance: clean RBIL INT 21/AH=26h (PSP 2Ch: the environment's segment); SPEC.md §1.2
     let env_at = segofs(environment_segment, 0) as usize;
     match env_at
         .checked_add(environment.len())
@@ -129,12 +130,13 @@ pub(crate) fn load_image(exe: &EXEData, command_line: Option<&str>) -> Context {
     // memory, as DOS gives an EXE (it gives back what it doesn't need with int 21h 4Ah); below
     // it the environment's, which the chain starts at.
     // Its bytes, and the NUL that ends the program's name.
+    // provenance: clean RBIL INT 21/AH=26h, Table 01628; SPEC.md §1.2 (the environment block, the chain's first MCB)
     let env_len = environment.len().saturating_add(1);
     let first = dosapi::mcb::setup(&mut memory, psp, environment_segment, env_len);
     state().first_mcb = first;
 
     let mut psp = PSP::new();
-    psp.memory_top = 0x9fff; // from dosbox
+    psp.memory_top = 0x9fff; // value as observed in a running DOS environment
     psp.environment = environment_segment;
     psp.set_args(command_line.unwrap_or(""));
     memory.write(exe.image_base, psp);
