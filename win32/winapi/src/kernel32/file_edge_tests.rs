@@ -92,3 +92,98 @@ fn bad_enum_arguments() {
         }
     });
 }
+
+/// A directory's listing as Windows gives it: "." and ".." first (they match "*.*" and "*"),
+/// then the entries by name case-insensitively (NTFS's order); a pattern that names one file
+/// has no dots, and a missing directory has no entries at all.
+#[test]
+fn find_entries_dots_and_order() {
+    in_own_process(
+        concat!(module_path!(), "::find_entries_dots_and_order"),
+        || {
+            let root = std::env::temp_dir().join(format!("winapi-find-{}", std::process::id()));
+            let prof = root.join("savegames").join("New001");
+            std::fs::create_dir_all(prof.join("checkpoints")).unwrap();
+            for f in ["New001", "blam.sav", "savegame.bin"] {
+                std::fs::write(prof.join(f), b"x").unwrap();
+            }
+            std::env::set_current_dir(&root).unwrap();
+            let names = |p: &str| -> Vec<(String, bool)> {
+                find_entries(p)
+                    .into_iter()
+                    .map(|e| (e.name, e.is_dir))
+                    .collect()
+            };
+            let d = |n: &str, dir: bool| (n.to_string(), dir);
+            assert_eq!(
+                names("savegames\\*.*"),
+                [d(".", true), d("..", true), d("New001", true)]
+            );
+            assert_eq!(
+                names("savegames\\New001\\*"),
+                [
+                    d(".", true),
+                    d("..", true),
+                    d("blam.sav", false),
+                    d("checkpoints", true),
+                    d("New001", false),
+                    d("savegame.bin", false),
+                ]
+            );
+            assert_eq!(names("savegames\\New001\\blam.sav"), [d("blam.sav", false)]);
+            assert!(names("missing\\*").is_empty());
+            let _ = std::fs::remove_dir_all(&root);
+        },
+    );
+}
+
+/// FindFirstFile's pattern rules: the expected values are Wine's own, from its fixup_mask
+/// (dlls/kernelbase/file.c:1261-1280) and match_filename/match_filename_part
+/// (dlls/ntdll/unix/file.c:1135-1240) compiled from the 12.0-rc1 source and run on each case
+/// (a C harness; the case-insensitive default). "New001." finds "New001" (trailing dots go),
+/// "ab??" finds "ab", "*." finds only names without an extension, "a.b.*" finds "a.b".
+#[test]
+fn dos_match_extension_wildcards() {
+    for (pattern, name, want) in [
+        ("*.*", "New001", true),
+        ("*.*", "blam.sav", true),
+        ("*", "New001", true),
+        ("New001.*", "New001", true),
+        ("*.sav", "New001", false),
+        ("*.sav", "blam.sav", true),
+        ("*.???", "README", true),
+        ("a.*", "b", false),
+        ("*.*", ".", true),
+        ("New001.", "New001", true),
+        (".", "New001", false),
+        ("", "New001", false),
+        ("", "", true),
+        (".*", "", true),
+        ("a.b.*", "a.b", true),
+        ("ab??", "ab", true),
+        ("*.", "abc", true),
+        ("*.", "a.txt", false),
+        ("*.txt", "a.txt", true),
+        ("*.txt", "a.txt.bak", false),
+        ("?", "ab", false),
+        ("a?c", "abc", true),
+        ("A?C", "abc", true),
+        ("*", "..", true),
+        (".", "..", false),
+        ("*.*", "..", true),
+        ("x.", "x.y", false),
+        ("ab?", "ab.c", false),
+        ("*.tx?", "a.tx", true),
+        ("*.", ".", true),
+        ("New001 ", "New001", true),
+        ("a*b", "aXXb", true),
+        ("a*b", "aXXc", false),
+        ("*.???", "a.b.c", true),
+        ("file.?", "file", true),
+        ("?.?", "a", true),
+        ("*.BAK", "save.bak", true),
+        ("S*.dat", "save1.DAT", true),
+    ] {
+        assert_eq!(dos_match(pattern, name), want, "{pattern} vs {name}");
+    }
+}

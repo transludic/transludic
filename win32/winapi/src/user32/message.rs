@@ -110,7 +110,10 @@ fn mouse_msg(wm: WM, hwnd: HWND, message: &host::MouseMessage) -> MSG {
         message: wm as u32,
         wParam: wParam.bits(),
         lParam: (message.y as u16 as u32) << 16 | message.x as u16 as u32,
-        time: 0, // todo
+        // When the event happened, where the host knows (the page's event.timeStamp), else now.
+        // Wine: server/queue.c queue_mouse_message (input->mouse.time, else the cursor's last
+        // change).
+        time: message.time.unwrap_or_else(|| host::host().time()),
         // TODO: screen coordinates
         pt: POINT {
             x: message.x as i32,
@@ -153,7 +156,9 @@ fn key_msg(hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG {
         message: message as u32,
         wParam: message_vkey(key.vkey) as u32,
         lParam,
-        time: host::host().time(),
+        // When the key went down or up, where the host knows (the page's event.timeStamp), else
+        // now. Wine: server/queue.c queue_keyboard_message (input->kbd.time, else get_tick_count).
+        time: key.time.unwrap_or_else(|| host::host().time()),
         pt: POINT::default(),
     }
 }
@@ -256,6 +261,9 @@ impl MessageQueue {
         for message in super::script::due_events() {
             self.enqueue_message(message);
         }
+        for message in super::input::take_injected() {
+            self.enqueue_message(message);
+        }
         let Some(message) = host::host().poll() else {
             return;
         };
@@ -267,6 +275,9 @@ impl MessageQueue {
     pub fn poll_host_all(&mut self) {
         crate::bot::tick();
         for message in super::script::due_events() {
+            self.enqueue_message(message);
+        }
+        for message in super::input::take_injected() {
             self.enqueue_message(message);
         }
         while let Some(message) = host::host().poll() {
@@ -283,6 +294,7 @@ impl MessageQueue {
     fn enqueue_message(&mut self, msg: host::Message) {
         match msg {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
+            host::Message::MouseRebase { x, y } => return self.rebase(x, y),
             host::Message::MouseWheel(delta) => return self.wheel(delta),
             host::Message::Activate => {
                 let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else {
@@ -333,9 +345,10 @@ impl MessageQueue {
                     // a view keeps turning).
                     let mut input = state().input.borrow_mut();
                     let to = input.mouse.moved(dx, dy);
+                    // (Wrapping: host motion and positions are i32 the host chose.)
                     let beyond = (
-                        dx - (to.x as i32 - input.mouse.x),
-                        dy - (to.y as i32 - input.mouse.y),
+                        dx.wrapping_sub((to.x as i32).wrapping_sub(input.mouse.x)),
+                        dy.wrapping_sub((to.y as i32).wrapping_sub(input.mouse.y)),
                     );
                     input.motion_beyond(beyond.0, beyond.1);
                     MouseMove(to)
@@ -366,6 +379,18 @@ impl MessageQueue {
                 | host::Message::MouseMove(mouse) => input.on_mouse(mouse),
                 _ => {}
             }
+        }
+        // DirectInput's event notification (auto-repeat changes no device state).
+        match &msg {
+            host::Message::KeyDown(key) | host::Message::KeyUp(key) if !key.repeat => {
+                crate::dinput::notify(crate::dinput::DeviceKind::Keyboard)
+            }
+            host::Message::MouseDown(_)
+            | host::Message::MouseUp(_)
+            | host::Message::MouseMove(_) => {
+                crate::dinput::notify(crate::dinput::DeviceKind::Mouse)
+            }
+            _ => {}
         }
 
         // No window yet (input while the program starts, or a page reload's leftover keys): the
@@ -436,10 +461,35 @@ impl MessageQueue {
                         dinput_reads(x, *DINPUT_ACCEL),
                         dinput_reads(y, *DINPUT_ACCEL),
                     );
-                    let (mut cx, mut cy) = (0, 0);
+                    let (mut cx, mut cy) = (0i32, 0i32);
                     for i in 0..px.len().max(py.len()) {
-                        cx += px.get(i).copied().unwrap_or(0);
-                        cy += py.get(i).copied().unwrap_or(0);
+                        cx = px.get(i).map_or(cx, |&v| cx.saturating_add(v));
+                        cy = py.get(i).map_or(cy, |&v| cy.saturating_add(v));
+                        input.move_to(cx, cy);
+                        input.mouse.segment();
+                    }
+                    input.mouse.x = x;
+                    input.mouse.y = y;
+                }
+            } else if input.mouse.dinput && *DINPUT_ACCEL > 0.0 {
+                // A move (no homing) for a program that accelerates each read's motion: the way
+                // from user32's cursor to (x, y) in reads it moves its cursor by exactly, so the
+                // cursor it draws keeps under the pointer after one homing (the page then homes only
+                // a click after a rebase: a homing in a 3D view turns it).
+                let (x0, y0) = (input.mouse.x, input.mouse.y);
+                let signed = |d: i32| -> Vec<i32> {
+                    let reads = dinput_reads(d.saturating_abs(), *DINPUT_ACCEL);
+                    reads
+                        .into_iter()
+                        .map(|v| v.saturating_mul(d.signum()))
+                        .collect()
+                };
+                let (px, py) = (signed(x.saturating_sub(x0)), signed(y.saturating_sub(y0)));
+                if !px.is_empty() || !py.is_empty() {
+                    let (mut cx, mut cy) = (x0, y0);
+                    for i in 0..px.len().max(py.len()) {
+                        cx = px.get(i).map_or(cx, |&v| cx.saturating_add(v));
+                        cy = py.get(i).map_or(cy, |&v| cy.saturating_add(v));
                         input.move_to(cx, cy);
                         input.mouse.segment();
                     }
@@ -499,6 +549,45 @@ impl MessageQueue {
         }
     }
 
+    /// The pointer is at (x, y), and where it was before is stale (host::Message::MouseRebase):
+    /// a fresh reference for the MouseTo moves that follow, with no motion of its own.
+    /// - A program that draws its own cursor from WM_MOUSEMOVE distances (Mouse::drives_own):
+    ///   homed there, whose moves end where they started (no turn of a 3D view).
+    /// - Any other: user32's cursor is put there without a message or DirectInput motion. A
+    ///   cursor the program reads (GetCursorPos) is then there; one it draws from DirectInput's
+    ///   relative motion (Halo) stays where it was, and the moves that follow move it by as much
+    ///   as the pointer moves, instead of by the pointer's stale distance from where it was last
+    ///   seen (the start screen, before the lock), which threw Halo's view at the sky.
+    fn rebase(&mut self, x: i32, y: i32) {
+        if self.window.is_none() {
+            return;
+        }
+        let (w, h) = super::host_window_size().unwrap_or((640, 480));
+        let (x, y) = (
+            // (Saturating: a host size past i32 is clamped to the window anyway.)
+            x.clamp(
+                0,
+                i32::try_from(w)
+                    .unwrap_or(i32::MAX)
+                    .saturating_sub(1)
+                    .max(0),
+            ),
+            y.clamp(
+                0,
+                i32::try_from(h)
+                    .unwrap_or(i32::MAX)
+                    .saturating_sub(1)
+                    .max(0),
+            ),
+        );
+        let mut input = state().input.borrow_mut();
+        if input.mouse.drives_own() {
+            drop(input);
+            return self.cursor_to(x, y, true);
+        }
+        input.mouse.rebase(x, y);
+    }
+
     /// The wheel turned (host::Message::MouseWheel): WM_MOUSEWHEEL, at the cursor.
     fn wheel(&mut self, delta: i32) {
         let Some(hwnd) = self.window.as_ref().map(|w| w.borrow().hwnd) else {
@@ -525,7 +614,12 @@ impl MessageQueue {
             MouseDown(mouse) => mouse_msg(mouse_button_to_wm(true, &mouse), hwnd, &mouse),
             MouseUp(mouse) => mouse_msg(mouse_button_to_wm(false, &mouse), hwnd, &mouse),
             MouseMove(mouse) => mouse_msg(WM::MOUSEMOVE, hwnd, &mouse),
-            MouseMotion(..) | MouseTo { .. } | MouseWheel(..) | ViewScroll(..) | Activate => {
+            MouseMotion(..)
+            | MouseTo { .. }
+            | MouseRebase { .. }
+            | MouseWheel(..)
+            | ViewScroll(..)
+            | Activate => {
                 unreachable!("converted in enqueue_message")
             }
             KeyDown(key) => key_msg(hwnd, &key, true),
@@ -554,7 +648,12 @@ pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
-    let msg = lpMsg.read(&ctx.memory).unwrap();
+    // Wine: dlls/user32/message.c DispatchMessageW reads *msg (a bad pointer faults:
+    // guest::bad_pointer).
+    let Some(msg) = lpMsg.read(&ctx.memory) else {
+        crate::guest::bad_pointer("DispatchMessage", lpMsg.addr);
+        return 0;
+    };
     let hwnd = msg.hwnd.to_raw();
     // A SetTimer callback: TIMERPROC(hwnd, WM_TIMER, id, time) instead of the window procedure.
     if msg.message == WM::TIMER as u32
@@ -567,15 +666,28 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
         );
         return 0;
     }
-    let ret = if state().windows.borrow().windows.contains_key(&hwnd) {
+    // A thread message (no window) has no procedure to go to: 0 (the yield below still runs).
+    // Wine: dlls/user32/message.c dispatch_message → win32u init_window_call_params (fails for
+    // a handle that isn't a window of this thread, and the message isn't delivered).
+    let wndclass = state()
+        .wndclass
+        .borrow()
+        .as_ref()
+        .map(|c| c.wndproc.clone());
+    let ret = if hwnd == 0 {
+        0
+    } else if state().windows.borrow().windows.contains_key(&hwnd) {
         super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
-    } else {
-        let wndproc = state().wndclass.borrow().as_ref().unwrap().wndproc.clone();
+    } else if let Some(wndproc) = wndclass {
+        // (An unknown window goes to the registered class's procedure, as it did before.)
         // WNDPROC
         ctx.call_guest(
             wndproc,
             &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
         );
+        0
+    } else {
+        log::warn!("DispatchMessage to {hwnd:#x}: no window and no window class: dropped");
         0
     };
     // A message loop that always has a message to dispatch never reaches PeekMessage's own
@@ -610,6 +722,7 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
     true
 }
 
+// Wine: dlls/user32/message.c PeekMessageA (win32u NtUserPeekMessage)
 #[win32_derive::dllexport]
 pub fn PeekMessageA(
     ctx: &mut Context,
@@ -620,6 +733,12 @@ pub fn PeekMessageA(
     wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
 ) -> bool {
     let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
+    // Wine: dlls/user32/message.c PeekMessageW stores *msg (a bad pointer faults:
+    // guest::bad_pointer). Checked before a message is taken, so none is lost.
+    if !lpMsg.valid(&ctx.memory) {
+        crate::guest::bad_pointer("PeekMessage", lpMsg.addr);
+        return false;
+    }
     if ctx.thread_id != MAIN_THREAD_ID {
         // Another thread's own message loop (e.g. StarCraft's network provider, standard.snp,
         // pumps one): it sees only what was posted to it. The windows, input and timers are
@@ -632,14 +751,14 @@ pub fn PeekMessageA(
             return false;
         };
         note_consumed(&msg);
-        lpMsg.write(&mut ctx.memory, msg).unwrap();
+        let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
         return true;
     }
     let peek = |ctx: &mut Context| peek_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax, remove);
     // THESEUS_PACE_2D: a frame shown since the last look waits for the display's refresh.
     crate::pace::before_peek(ctx);
     if ctx.thread_id == MAIN_THREAD_ID {
-        host::heartbeat(); // (the page's stall check: the message loop goes round)
+        crate::idle::main_heartbeat(); // (the page's stall check: the message loop goes round)
     }
     crate::idle::peek_enter();
     let msg = match peek(ctx) {
@@ -660,7 +779,7 @@ pub fn PeekMessageA(
     };
     crate::idle::progress(crate::idle::Progress::Message);
     note_consumed(&msg);
-    lpMsg.write(&mut ctx.memory, msg).unwrap();
+    let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
     true
 }
 
@@ -760,6 +879,15 @@ fn peek_message(
     crate::dsound::pump(ctx);
     crate::crash::poll(ctx);
     run_pump_hooks(ctx);
+    // Text drawn into a window DC that is kept (never released): shown here, as Wine flushes
+    // window surfaces while a thread waits for messages. Wine: dlls/win32u/dce.c
+    // flush_window_surfaces, from message.c's waits.
+    if crate::gdi32::WINDOW_DRAWN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        let window = super::state().window.borrow();
+        if let Some(window) = window.as_ref() {
+            window.borrow_mut().flush(ctx);
+        }
+    }
 
     let mut queue = state().message_queue.borrow_mut();
     queue.poll_host();
@@ -819,6 +947,8 @@ pub fn GetMessageA(
     GetMessageW(ctx, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax)
 }
 
+// Wine: dlls/user32/message.c GetMessageW (win32u NtUserGetMessage: WM_TIMER is made when
+// nothing else is pending)
 #[win32_derive::dllexport]
 pub fn GetMessageW(
     ctx: &mut Context,
@@ -829,14 +959,20 @@ pub fn GetMessageW(
 ) -> i32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     crate::crash::poll(ctx);
+    // Windows' GetMessage returns -1 for an invalid lpMsg (Wine's stores *msg, which faults:
+    // guest::bad_pointer). Checked before a message is taken, so none is lost.
+    if !lpMsg.valid(&ctx.memory) {
+        crate::guest::bad_pointer("GetMessage", lpMsg.addr);
+        return -1;
+    }
     if ctx.thread_id != MAIN_THREAD_ID {
         let msg = read_thread_message(ctx.thread_id);
         note_consumed(&msg);
-        lpMsg.write(&mut ctx.memory, msg).unwrap();
+        let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
         return (msg.message != WM::QUIT as u32) as i32;
     }
     crate::winmm::run_timers(ctx);
-    host::heartbeat(); // (the page's stall check: the message loop goes round)
+    crate::idle::main_heartbeat(); // (the page's stall check: the message loop goes round)
     let msg = get_main_message();
     crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {
@@ -852,7 +988,7 @@ pub fn GetMessageW(
         assert_eq!(msg.hwnd, hWnd);
     }
     note_consumed(&msg);
-    lpMsg.write(&mut ctx.memory, msg).unwrap();
+    let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
 
     1 // no error, no WM_QUIT
 }

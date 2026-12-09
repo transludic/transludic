@@ -4,16 +4,28 @@ found before a user hits it. On wasm a panic aborts the whole game: Halo's mouse
 `x.clamp(0, w as i32 - 1)` while a mode change had the window 0 pixels wide (min > max).
 audit-panics.py finds the explicit ones (todo!, untranslated instructions); this finds the rest.
 
-Usage: audit-implicit-panics.py <clippy.json>... [--src <winapi src>] [--accepted <file>]
-                                [--report <file>] [--top N] [--accept]
+Usage: audit-implicit-panics.py <clippy.json>... [--crate <path>] [--entry <regex>]
+                                [--src <src>] [--accepted <file>] [--report <file>] [--top N]
+                                [--accept]
   <clippy.json>  cargo clippy --message-format=json output with the restriction lints below
                  (audit-implicit-panics.sh runs it, natively and for wasm32); several are merged
-  --src          winapi's sources (default: this checkout's win32/winapi/src)
-  --accepted     the accepted findings (default: win32/winapi/implicit-panics.accepted)
+  --crate        the crate audited, by its path in this checkout (default win32/winapi; the dos
+                 crate is dos): its sources are <crate>/src, its accepted list
+                 <crate>/implicit-panics.accepted
+  --entry        a regex of function names that are the crate's entry points (tier 1), for a
+                 crate without dllexports: the DOS layers' dispatchers and port handlers, which
+                 translated code calls with the guest's registers
+  --src          the crate's sources (default: <crate>/src)
+  --accepted     the accepted findings (default: <crate>/implicit-panics.accepted)
   --report       write the full ranked list there (default: none; stdout gets the top N)
   --top          how many findings to print (default 40)
   --accept       rewrite the accepted file with the current findings (keeping '# why' comments);
                  only after looking at each new one
+  --shrink       rewrite the accepted file without the keys no finding has any more and with
+                 lower counts where fewer remain; it never adds a key or raises a count (the
+                 burn-down's step after a fix; other lines and their '# why' stay as they are)
+  --keys         write each finding's key, site (file:line), category and tier there, one per
+                 line, tab-separated (audit-panic-tiers.py reads it)
 
 Findings, by category (how they panic):
   clamp       x.clamp(lo, hi) with a bound that isn't a literal: panics when lo > hi (heuristic
@@ -34,6 +46,10 @@ Findings, by category (how they panic):
   clamp-guarded  a clamp whose bounds' variables the function compared or bounded first
   slice-api   split_at/copy_from_slice/chunks/step_by/windows/drain with a computed argument
               (heuristic source scan)
+  dyn-export  a dynamic export's lookup (lookup_export/get_proc_address) unwrapped or panicking
+              when the address is missing: a layout without "dynamic <dll>" turns a Win32 call
+              into a crash (issue 302: CoCreateInstance(CLSID_DxDiagProvider) in Halo); refuse
+              instead (com::try_new_object, can_make) (heuristic source scan)
   explicit    panic!/todo!/unimplemented!/unreachable! (audit-panics.py's territory; listed
               only so the gate sees new ones)
 
@@ -61,7 +77,7 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 
 WEIGHT = {
-    "clamp": 10, "div": 8, "abi-enum": 7, "slice": 7, "sub-feeds": 7, "str-slice": 6, "slice-api": 6,
+    "clamp": 10, "dyn-export": 9, "div": 8, "abi-enum": 7, "slice": 7, "sub-feeds": 7, "str-slice": 6, "slice-api": 6,
     "index": 5, "unwrap": 4, "explicit": 3, "clamp-guarded": 2, "index-guarded": 2, "guest-mem": 2, "arith": 1,
 }
 TIER_WEIGHT = {1: 3, 2: 2, 3: 1}
@@ -234,6 +250,8 @@ def enclosing(funcs, line):
 
 LIT = r"\s*-?\*?(0x[0-9a-fA-F_]+(_?[iu](8|16|32|64|size))?|\d[\d_]*(\.\d*)?([eE][+-]?\d+)?(_?[iuf](8|16|32|64|128|size))?|[A-Z][A-Z0-9_]*(::[A-Z][A-Z0-9_]*)*|(i|u|f)(8|16|32|64|128|size)::(MIN|MAX))\s*"
 CLAMP = re.compile(r"\.clamp\s*\(")
+DYN_LOOKUP = re.compile(r"\b(lookup_export|get_proc_address)\s*\(")
+DYN_PANIC = re.compile(r"\s*\.\s*(unwrap\s*\(|expect\s*\(|unwrap_or_else\s*\(\s*\|[^|]*\|\s*\{?\s*(panic|unreachable|todo|unimplemented)!)")
 SLICE_API = re.compile(r"\.(split_at|split_at_mut|copy_from_slice|clone_from_slice|chunks|chunks_exact|chunks_mut|chunks_exact_mut|step_by|windows|drain|swap_remove|split_off|rotate_left|rotate_right)\s*\(")
 
 
@@ -273,6 +291,19 @@ def source_findings(rel, s, line_at):
             continue
         line = line_at[m.start()]
         out.append((line, "clamp", ".clamp(" + ", ".join(a.strip() for a in args) + ")", "clamp with a computed bound"))
+    for m in DYN_LOOKUP.finditer(s):
+        if re.search(r"\bfn\s*$", s[max(0, m.start() - 8):m.start()]):
+            continue
+        args = call_args(s, m.end() - 1)
+        if args is None:
+            continue
+        # The call's closing parenthesis: the arguments' text plus their commas.
+        close = m.end() + sum(len(x) for x in args) + max(0, len(args) - 1) + 1
+        tail = DYN_PANIC.match(s, close)
+        if tail:
+            line = line_at[m.start()]
+            out.append((line, "dyn-export", f"{m.group(1)}(" + ", ".join(a.strip() for a in args) + ")." + tail.group(1).split("(")[0].strip(),
+                        "a missing dynamic export panics: refuse instead (layout without its \"dynamic <dll>\")"))
     for m in SLICE_API.finditer(s):
         args = call_args(s, m.end() - 1)
         if args is None:
@@ -333,8 +364,9 @@ def span_text(sp):
     return " ".join(p.strip() for p in parts)
 
 
-def clippy_findings(paths, src_root):
-    """{(rel, line, col): (category, code, message)} from clippy JSON, winapi's files only."""
+def clippy_findings(paths, src_root, prefix="win32/winapi/src/"):
+    """{(rel, line, col): (category, code, message)} from clippy JSON, the audited crate's
+    files only (`prefix`: its sources' path in the checkout)."""
     found = {}
     for p in paths:
         with open(p) as f:
@@ -353,13 +385,13 @@ def clippy_findings(paths, src_root):
                 if not sp:
                     continue
                 # The span where the code is written, not inside a macro's expansion.
-                while sp.get("expansion") and sp["expansion"].get("span") and "winapi/src" not in sp["file_name"]:
+                while sp.get("expansion") and sp["expansion"].get("span") and prefix not in sp["file_name"]:
                     sp = sp["expansion"]["span"]
                 fn = sp["file_name"]
-                k = fn.find("win32/winapi/src/")
+                k = fn.find(prefix)
                 if k < 0:
                     continue
-                rel = fn[k + len("win32/winapi/src/"):]
+                rel = fn[k + len(prefix):]
                 cat = LINT_CAT[code]
                 text = span_text(sp)
                 if cat == "index" and re.search(r"\[[^\]]*\.\.[^\]]*\]\s*$", text):
@@ -369,10 +401,7 @@ def clippy_findings(paths, src_root):
                 # Division by a constant can't panic (it only rounds): plain arithmetic.
                 if cat == "div" and all(safe_divisor(d) for d in divisors(text)):
                     cat = "arith"
-                # Guest memory at a guest pointer: out of range, Windows faults too (an access
-                # violation); ranked low, apart from computed lengths (sub-feeds, slice-api).
-                if cat in ("index", "slice") and re.match(r"(ctx\.)?(memory|mem)\s*\[", text):
-                    cat = "guest-mem"
+                cat = guest_cat(cat, text)
                 key = (rel, sp["line_start"], sp["column_start"])
                 prev = found.get(key)
                 if prev is None or WEIGHT[cat] > WEIGHT[prev[0]]:
@@ -381,6 +410,24 @@ def clippy_findings(paths, src_root):
 
 
 # ---- ranking and the gate ---------------------------------------------------------------------
+
+
+# A length that can't be the guest's: a literal, a CONSTANT or a size_of.
+LITERAL_LEN = re.compile(r"^\s*\.\.=?\s*(\d+(usize|u32)?|[A-Z][A-Z0-9_]*|(std::mem::|mem::)?size_of::<[^>]+>\(\))\s*$")
+
+
+def guest_cat(cat, text):
+    """Guest memory at a guest pointer (memory[p], memory[p..]): out of range, Windows faults
+    too (an access violation), so "guest-mem", ranked low. A second range whose length isn't a
+    literal (memory[p..][..n]) is a slice by a computed or guest-returned length, which Windows
+    doesn't fault on the same way (issue 0462: d3dx9 open_include's ID3DXInclude::Open byte
+    count): "slice"."""
+    if cat not in ("index", "slice") or not re.match(r"(ctx\.)?(memory|mem)\s*\[", text):
+        return cat
+    m = re.search(r"\]\s*\[([^\[\]]*)\]\s*$", text)
+    if m and not LITERAL_LEN.match(m.group(1)):
+        return "slice"
+    return "guest-mem"
 
 
 def unwrap_weight(line):
@@ -402,6 +449,14 @@ def guarded(var, before):
 
 def norm_code(t):
     return re.sub(r"\s+", "", t)[:120]
+
+
+def is_test_file(rel):
+    """A unit-test source: a tests.rs or *_tests.rs, or a file in a tests or *_tests directory
+    (dos's svc_tests/)."""
+    parts = rel.split("/")
+    return any(p == "tests" or p.endswith("_tests") for p in parts[:-1]) or \
+        parts[-1] == "tests.rs" or parts[-1].endswith("_tests.rs")
 
 
 def load_accepted(path):
@@ -426,12 +481,22 @@ def load_accepted(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("clippy", nargs="+")
-    ap.add_argument("--src", default=str(HERE / "win32/winapi/src"))
-    ap.add_argument("--accepted", default=str(HERE / "win32/winapi/implicit-panics.accepted"))
+    ap.add_argument("--crate", default="win32/winapi")
+    ap.add_argument("--entry")
+    ap.add_argument("--src")
+    ap.add_argument("--accepted")
     ap.add_argument("--report")
     ap.add_argument("--top", type=int, default=40)
     ap.add_argument("--accept", action="store_true")
+    ap.add_argument("--keys")
+    ap.add_argument("--shrink", action="store_true")
     a = ap.parse_args()
+    crate = a.crate.strip("/")
+    name = crate.rsplit("/", 1)[-1]
+    prefix = crate + "/src/"
+    a.src = a.src or str(HERE / crate / "src")
+    a.accepted = a.accepted or str(HERE / crate / "implicit-panics.accepted")
+    entry = re.compile(a.entry) if a.entry else None
     src_root = pathlib.Path(a.src)
     if not src_root.is_dir():
         print(f"audit-implicit-panics: no {src_root}", file=sys.stderr)
@@ -445,6 +510,9 @@ def main():
     files, funcs_by_file, by_name = {}, {}, collections.defaultdict(list)
     for path in sorted(src_root.rglob("*.rs")):
         rel = str(path.relative_to(src_root))
+        # Unit tests panic by design (their assertions) and never run in a game.
+        if is_test_file(rel):
+            continue
         src = path.read_text(errors="replace")
         funcs, s, line_at = scan_file(rel, src)
         files[rel] = (src.splitlines(), s, line_at)
@@ -457,6 +525,8 @@ def main():
     frontier = []
     for fs in funcs_by_file.values():
         for f in fs:
+            if entry and entry.fullmatch(f.name):
+                f.export = True
             if f.export or f.host:
                 tier[id(f)] = 1
                 frontier.append(f)
@@ -489,7 +559,7 @@ def main():
                     enum_args.append((rel, line, 0, "abi-enum", f"{m.group(1)}: {ty}",
                                       "a guest value outside the enum panics in from_abi"))
 
-    clip = clippy_findings(a.clippy, src_root)
+    clip = clippy_findings(a.clippy, src_root, prefix)
     if not clip:
         print("audit-implicit-panics: no clippy findings in the input (wrong lints, or a build error?)", file=sys.stderr)
         return 2
@@ -537,7 +607,7 @@ def main():
         t = tier.get(id(f), 3) if f else 3
         w = unwrap_weight(src_line) if cat == "unwrap" else WEIGHT[cat]
         score = w * TIER_WEIGHT[t] + (FOCUS_BONUS if FOCUS.match(rel) else 0)
-        why = ("dllexport" if f and f.export else "host values" if f and f.host else
+        why = (("entry" if entry else "dllexport") if f and f.export else "host values" if f and f.host else
                "called from an entry" if t == 2 else "")
         findings.append({
             "file": rel, "line": line, "fn": f.qual if f else "-", "cat": cat, "tier": t,
@@ -550,15 +620,19 @@ def main():
     for x in findings:
         x["key"] = f'{x["file"]}::{x["fn"]}::{x["key_cat"]}::{norm_code(x["code"])}'
     counts = collections.Counter(x["key"] for x in findings)
+    if a.keys:
+        with open(a.keys, "w") as out:
+            for x in findings:
+                out.write(f'{x["key"]}\t{prefix}{x["file"]}:{x["line"]}\t{x["cat"]}\tt{x["tier"]}\n')
 
     by_cat = collections.Counter(x["cat"] for x in findings)
     by_tier = collections.Counter(x["tier"] for x in findings)
-    head = (f"implicit panics in winapi: {len(findings)} findings; by category: "
+    head = (f"implicit panics in {name}: {len(findings)} findings; by category: "
             + ", ".join(f"{c} {n}" for c, n in sorted(by_cat.items(), key=lambda kv: -WEIGHT[kv[0]]))
             + f"; tier 1 {by_tier[1]}, tier 2 {by_tier[2]}, tier 3 {by_tier[3]}")
 
     def fmt(x):
-        return (f'{x["score"]:3d} t{x["tier"]} {x["cat"]:<9} win32/winapi/src/{x["file"]}:{x["line"]}  '
+        return (f'{x["score"]:3d} t{x["tier"]} {x["cat"]:<9} {prefix}{x["file"]}:{x["line"]}  '
                 f'{x["fn"]}{" (" + x["why"] + ")" if x["why"] else ""}\n      {x["src"][:150]}')
 
     if a.report:
@@ -568,9 +642,32 @@ def main():
                 out.write(fmt(x) + "\n")
 
     acc = load_accepted(a.accepted)
+    if a.shrink:
+        out, dropped, lowered = [], 0, 0
+        with open(a.accepted) as f:
+            for line in f:
+                if line.lstrip().startswith("#") or not line.strip():
+                    out.append(line)
+                    continue
+                key, _, rest = line.rstrip("\n").partition(" ")
+                n = acc.get(key, (1, ""))[0]
+                have = counts.get(key, 0)
+                if have == 0:
+                    dropped += 1
+                    continue
+                if have < n:
+                    lowered += 1
+                    count, _, tail = rest.strip().partition(" ")
+                    line = f"{key} {have}" + (f" {tail}" if tail else "") + "\n"
+                out.append(line)
+        with open(a.accepted, "w") as f:
+            f.writelines(out)
+        print(head)
+        print(f"audit-implicit-panics: shrank {a.accepted}: {dropped} keys dropped, {lowered} counts lowered")
+        return 0
     if a.accept:
         with open(a.accepted, "w") as out:
-            out.write("# Implicit panics in winapi, accepted (audit-implicit-panics.py): one key and its count\n"
+            out.write(f"# Implicit panics in {name}, accepted (audit-implicit-panics.py): one key and its count\n"
                       "# per line, '# why' after it. A finding not here (or more often) fails the gate.\n")
             for key in sorted(counts):
                 why = acc.get(key, (0, ""))[1]

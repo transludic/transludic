@@ -902,7 +902,9 @@ fn globals(g: &Gen, arr: &str, consts: usize) -> String {
             v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32
         );
     }
-    let temps = if g.stage == Stage::Vertex { 32 } else { 32 };
+    // vs_3_0 and ps_3_0 both have 32 temporaries, r0-r31 (Wine: dlls/wined3d keeps them in a
+    // 32-bit reg_maps->temporary mask).
+    let temps = 32;
     let used: std::collections::BTreeSet<u16> =
         g.sh.ins
             .iter()

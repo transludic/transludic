@@ -25,8 +25,10 @@ export interface TelemetryOptions {
 }
 
 /** What an unsampled hosted session sends: its start, its failures (and the log before each),
- * stalls, and which graphics backend it got. */
-const CRASH_KINDS = new Set(["start", "fail", "error", "stall", "static", "interp-entry", "webgpu", "gpucheck", "d3d9", "webgl", "log"]);
+ * stalls, which graphics backend it got, and the table of features winapi faked for the program
+ * ("faked", testrun.ts: kind, area, what and a count each; no input, nothing the player typed),
+ * which the catalog's scorecard reads for every session, not a sample (C5). */
+const CRASH_KINDS = new Set(["start", "fail", "error", "stall", "static", "interp-entry", "webgpu", "gpucheck", "d3d9", "webgl", "log", "faked"]);
 /** A hosted session's failure reports at most (a program failing in a loop). */
 const MAX_CRASHES = 50;
 /** The program's log sent with a hosted session's failure: its last this many characters. */
@@ -98,16 +100,9 @@ export class Telemetry {
     addEventListener("resize", viewport);
     navigator.storage?.estimate?.().then((s) => this.push({ kind: "storage", usage: s.usage, quota: s.quota }));
     setInterval(() => this.summarize(), SUMMARY_MS);
-    try {
-      this.watchdog = new Worker(new URL("./watchdog.js", import.meta.url), { type: "module" });
-      this.watchdog.postMessage({ init: { url: new URL(url, location.href).href, session: this.session, origin: performance.timeOrigin } });
-      const beat = () => this.watchdog?.postMessage({ beat: performance.now(), visible: document.visibilityState === "visible" });
-      beat();
-      setInterval(beat, 1000);
-      document.addEventListener("visibilitychange", beat);
-    } catch {
-      // No watchdog: the page's own reports only.
-    }
+    // The watchdog posts by itself, so it starts only when the page's own posts may: at once for
+    // the dev server's ?telemetry, at the tap (release) for a hosted session (issue 335).
+    if (!this.held) this.startWatchdog();
     // The last window, when the tab goes away (sendBeacon survives the page closing).
     addEventListener("pagehide", () => {
       this.beforeFinal?.();
@@ -122,6 +117,7 @@ export class Telemetry {
   release(start: Record<string, unknown> = {}): void {
     if (this.off || !this.held) return;
     this.held = false;
+    this.startWatchdog();
     // What was decided at the tap (the program's variant): in the start sample, not sent yet.
     const first = this.queue.find((s) => s["kind"] === "start");
     if (first) Object.assign(first, start);
@@ -133,7 +129,29 @@ export class Telemetry {
     this.off = true;
     this.queue = [];
     this.log = "";
+    // Its own posts stop too (issue 335).
+    this.watchdog?.postMessage({ stop: true });
+    this.watchdog?.terminate();
+    this.watchdog = undefined;
   }
+
+  /** The watchdog worker (watchdog.ts), told where to post, with the page's beats from now on. */
+  private startWatchdog(): void {
+    if (this.watchdog || this.off) return;
+    try {
+      this.watchdog = new Worker(new URL("./watchdog.js", import.meta.url), { type: "module" });
+      this.watchdog.postMessage({ init: { url: new URL(this.url, location.href).href, session: this.session, origin: performance.timeOrigin } });
+      if (this.threadSlots) this.watchdog.postMessage({ threads: this.threadSlots });
+      const beat = () => this.watchdog?.postMessage({ beat: performance.now(), visible: document.visibilityState === "visible" });
+      beat();
+      setInterval(beat, 1000);
+      document.addEventListener("visibilitychange", beat);
+    } catch {
+      // No watchdog: the page's own reports only.
+    }
+  }
+  /** Where the threads' latest-call slots are, kept for a watchdog started later. */
+  private threadSlots: { buffer: SharedArrayBuffer; addr: number; slots: number } | undefined;
 
   /** Whether the visitor left it on (it may still be held). */
   get enabled(): boolean {
@@ -152,7 +170,9 @@ export class Telemetry {
 
   /** The guest threads' latest-call slots (host.ts last_calls), for the watchdog to read. */
   threads(buffer: ArrayBufferLike, addr: number, slots: number): void {
-    if (buffer instanceof SharedArrayBuffer) this.watchdog?.postMessage({ threads: { buffer, addr, slots } });
+    if (!(buffer instanceof SharedArrayBuffer)) return;
+    this.threadSlots = { buffer, addr, slots };
+    this.watchdog?.postMessage({ threads: this.threadSlots });
   }
 
   /** The program's memory, whose size each summary reports. */

@@ -20,10 +20,28 @@ pub fn ordinal8(ctx: &mut Context, pvarg: u32) -> u32 {
     0
 }
 
-/// VariantClear (ordinal 9): VT_EMPTY. What it held isn't released: no BSTR or interface is
-/// ever handed out in one here.
+/// VariantClear (ordinal 9): a BSTR is freed (SysFreeString: the process heap, where
+/// SysAllocStringLen and DxDiag's properties put them), then VT_EMPTY. Interfaces, arrays and
+/// records aren't released (none is handed out in a VARIANT here), logged.
+// Wine: dlls/oleaut32/variant.c VariantClear
 #[win32_derive::dllexport]
 pub fn ordinal9(ctx: &mut Context, pvarg: u32) -> u32 {
+    const VT_BSTR: u16 = 8;
+    const VT_BYREF: u16 = 0x4000;
+    let vt = ctx.memory.read::<u16>(pvarg);
+    if vt == VT_BSTR {
+        let bstr = ctx.memory.read::<u32>(pvarg.wrapping_add(8));
+        if bstr != 0 {
+            crate::kernel32::lock()
+                .process_heap
+                .free(&mut ctx.memory, bstr.wrapping_sub(4));
+        }
+    } else if vt & VT_BYREF == 0 && vt > VT_BSTR {
+        crate::faked::faked!(
+            "oleaut32",
+            "VariantClear: an interface, array or record isn't released"
+        );
+    }
     ctx.memory.write::<u16>(pvarg, 0);
     0 // S_OK
 }
@@ -32,23 +50,32 @@ pub fn ordinal9(ctx: &mut Context, pvarg: u32) -> u32 {
 /// heap, the characters copied when given, terminated.
 #[win32_derive::dllexport]
 pub fn ordinal4(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
-    let bytes = ui.saturating_mul(2);
+    // Wine: a length over 0x7fffffff bytes (with the header and terminator) is NULL.
+    let Some(bytes) = ui.checked_mul(2).filter(|&b| b <= 0x7fff_fff0) else {
+        return 0;
+    };
+    // The source must be readable before anything is allocated.
+    let src = if strIn != 0 {
+        match crate::guest::bytes(&ctx.memory, strIn, bytes as usize) {
+            Some(b) => Some(b.to_vec()),
+            None => return 0,
+        }
+    } else {
+        None
+    };
     let p = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, bytes + 6);
+        .alloc(&mut ctx.memory, bytes.saturating_add(6));
     if p == 0 {
         return 0;
     }
     ctx.memory.write::<u32>(p, bytes);
-    if strIn != 0 {
-        ctx.memory
-            .bytes
-            .copy_within(strIn as usize..(strIn + bytes) as usize, p as usize + 4);
-    } else {
-        ctx.memory[p + 4..][..bytes as usize].fill(0);
+    let mut body = src.unwrap_or_else(|| vec![0; bytes as usize]);
+    body.extend_from_slice(&[0, 0]);
+    if !crate::guest::write_bytes(&mut ctx.memory, p.saturating_add(4), &body) {
+        return 0;
     }
-    ctx.memory.write::<u16>(p + 4 + bytes, 0);
-    p + 4
+    p.saturating_add(4)
 }
 
 /// VariantChangeType (ordinal 12): no conversions (DISP_E_TYPEMISMATCH). id Tech 4's WMI query
@@ -62,4 +89,60 @@ pub fn ordinal12(
     _vt: u16,
 ) -> u32 {
     0x8002_0005
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    /// SysAllocStringLen with a length past what a BSTR can hold, or a source running past the
+    /// guest memory, is NULL instead of a panic; a good one copies and terminates.
+    #[test]
+    fn sys_alloc_string_len_edges() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::sys_alloc_string_len_edges"),
+            || {
+                let mut ctx = crate::test_util::context();
+                crate::kernel32::init_state(0, 0..0);
+                crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x8000, 0x4000);
+                let end = ctx.memory.bytes.len() as u32;
+                assert_eq!(ordinal4(&mut ctx, 0x2000, u32::MAX), 0);
+                assert_eq!(ordinal4(&mut ctx, 0x2000, 0x4000_0000), 0);
+                assert_eq!(ordinal4(&mut ctx, end - 2, 8), 0);
+                ctx.memory[0x2000..][..4].copy_from_slice(&[b'h', 0, b'i', 0]);
+                let b = ordinal4(&mut ctx, 0x2000, 2);
+                assert_ne!(b, 0);
+                assert_eq!(ctx.memory.read::<u32>(b - 4), 4);
+                assert_eq!(ctx.memory.read::<[u8; 6]>(b), [b'h', 0, b'i', 0, 0, 0]);
+                assert_ne!(ordinal4(&mut ctx, 0, 3), 0);
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_util::{context, in_own_process};
+
+    /// VariantClear frees a BSTR from SysAllocStringLen (its block back on the heap: the next
+    /// allocation of the size reuses it) and leaves VT_EMPTY (Wine: oleaut32/tests/vartest.c
+    /// test_VariantClear).
+    #[test]
+    fn variant_clear_frees_bstr() {
+        in_own_process(
+            concat!(module_path!(), "::variant_clear_frees_bstr"),
+            || {
+                let mut ctx = context();
+                crate::kernel32::init_state(0, 0..0);
+                crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+                let s = super::ordinal4(&mut ctx, 0, 5);
+                assert_ne!(s, 0);
+                let var = 0x2000;
+                ctx.memory.write::<[u32; 4]>(var, [8, 0, s, 0]);
+                assert_eq!(super::ordinal9(&mut ctx, var), 0);
+                assert_eq!(ctx.memory.read::<u16>(var), 0);
+                assert_eq!(super::ordinal4(&mut ctx, 0, 5), s);
+            },
+        );
+    }
 }

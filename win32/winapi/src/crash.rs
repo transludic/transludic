@@ -18,7 +18,7 @@
 //!   code).
 //!
 //! **Coverage** (coverage builds, tc TC_COVERAGE=1, which register one byte per block with the
-//! runtime): natively `THESEUS_COVERAGE=<file>` writes them at exit, on a panic and every
+//! runtime): natively `THESEUS_COVERAGE=<file>` (`%p` in it: the process id) writes them at exit, on a panic and every
 //! THESEUS_COVERAGE_EVERY seconds (default 30), as JSON (`coverage_json`); on the web the page
 //! gets where the arrays are and reads them itself from the shared memory, at any time.
 //!
@@ -55,6 +55,10 @@ const STACK_SCAN: u32 = 64 << 10;
 
 /// Whether the bytes before `ret` are a call instruction (rel32, or `call r/m32` in any form).
 pub(crate) fn after_call(mem: &Memory, ret: u32) -> bool {
+    // The call would start up to 7 bytes before `ret` (THESEUS_INTERP_DIFF passes any [esp]).
+    if ret < 8 {
+        return false;
+    }
     let b = |k: u32| mem.read::<u8>(ret - k);
     let call_rm = |k: u32| b(k) == 0xff && (b(k - 1) >> 3) & 7 == 2;
     let md = |k: u32| (b(k) >> 6, b(k) & 7);
@@ -371,10 +375,26 @@ pub fn dump_coverage() {
         .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
         .unwrap_or_default();
     let json = coverage_json(&exe, "native");
-    let path = std::path::PathBuf::from(path);
+    let path = std::path::PathBuf::from(coverage_path(&path.to_string_lossy(), std::process::id()));
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// THESEUS_COVERAGE's file name with `%p` replaced by the process id: a test suite that starts the
+/// program many times (tools/bots/regress.sh) keeps each run's dump instead of the last one's.
+#[cfg(not(target_family = "wasm"))]
+fn coverage_path(path: &str, pid: u32) -> String {
+    path.replace("%p", &pid.to_string())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod coverage_path_tests {
+    #[test]
+    fn pid_placeholder() {
+        assert_eq!(super::coverage_path("/t/cov-%p.json", 42), "/t/cov-42.json");
+        assert_eq!(super::coverage_path("/t/cov.json", 42), "/t/cov.json");
     }
 }
 
@@ -550,6 +570,19 @@ extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_v
             _ => {
                 libc::signal(libc::SIGSEGV, libc::SIG_DFL);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A return address too low to follow a call (THESEUS_INTERP_DIFF's hook passes any [esp])
+    /// isn't one, instead of underflowing `ret - k`.
+    #[test]
+    fn after_call_low_addresses() {
+        let ctx = crate::test_util::context();
+        for ret in 0..8 {
+            assert!(!super::after_call(&ctx.memory, ret));
         }
     }
 }

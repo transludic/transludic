@@ -81,6 +81,141 @@ fn mouse_messages_in_degenerate_windows() {
     );
 }
 
+/// A rebase (the pointer re-entered the game, the page came back) moves user32's cursor with no
+/// motion: a program that reads DirectInput's relative motion (Halo) sees only what the pointer
+/// moves after it, not the stale distance from where the pointer was last seen. Issue 324.
+#[test]
+fn rebase_is_no_motion() {
+    in_own_process(concat!(module_path!(), "::rebase_is_no_motion"), || {
+        let _ctx = context();
+        window(640, 480);
+        let mut queue = crate::user32::state().message_queue.borrow_mut();
+        let to = |x, y| host::Message::MouseTo { x, y, home: false };
+        queue.enqueue_message(to(100, 100));
+        queue.enqueue_message(to(110, 100));
+        let input = || {
+            crate::user32::state()
+                .input
+                .borrow_mut()
+                .mouse
+                .take_motion()
+        };
+        assert_eq!(input(), (10, 0), "a move of 10 is motion of 10");
+        // The pointer left and came back elsewhere: a rebase there, then a move of 5.
+        queue.enqueue_message(host::Message::MouseRebase { x: 400, y: 300 });
+        queue.enqueue_message(to(405, 300));
+        assert_eq!(input(), (5, 0), "only the move after the rebase is motion");
+        let mouse = &crate::user32::state().input.borrow().mouse;
+        assert_eq!((mouse.x, mouse.y), (405, 300), "user32's cursor follows");
+        queue.messages.clear();
+    });
+}
+
+/// What a DirectInput mouse reads (GetDeviceState's lX/lY: Mouse::take_state) for an unlocked
+/// pointer's moves (MouseTo without homing), in a program that draws no cursor of its own through
+/// WM_MOUSEMOVE (Halo): exactly the pointer's motion, lY 0 for a horizontal move. A homing MouseTo
+/// pins the cursor far up and left first: a large motion a 3D view turns by, which is why the page
+/// homes only for a click and takes a fresh reference (MouseRebase) otherwise. Issue 324.
+#[test]
+fn dinput_reads_unlocked_moves() {
+    in_own_process(
+        concat!(module_path!(), "::dinput_reads_unlocked_moves"),
+        || {
+            let _ctx = context();
+            window(640, 480);
+            crate::user32::state().input.borrow_mut().mouse.dinput = true;
+            let mut queue = crate::user32::state().message_queue.borrow_mut();
+            let read = || {
+                crate::user32::state()
+                    .input
+                    .borrow_mut()
+                    .mouse
+                    .take_state()
+                    .0
+            };
+            queue.enqueue_message(host::Message::MouseRebase { x: 320, y: 240 });
+            assert_eq!(read(), (0, 0), "a rebase is no motion");
+            for n in [1, 4, 8, 40] {
+                queue.enqueue_message(host::Message::MouseTo {
+                    x: 320 + n,
+                    y: 240,
+                    home: false,
+                });
+                assert_eq!(read(), (n, 0), "a move of {n} px right: lX {n}, lY 0");
+                queue.enqueue_message(host::Message::MouseTo {
+                    x: 320,
+                    y: 240,
+                    home: false,
+                });
+                assert_eq!(read(), (-n, 0), "and back");
+            }
+            queue.enqueue_message(host::Message::MouseTo {
+                x: 320,
+                y: 247,
+                home: false,
+            });
+            assert_eq!(read(), (0, 7), "a move of 7 px down: lX 0, lY 7");
+            // Homing: the first read is the far move up and left.
+            queue.enqueue_message(host::Message::MouseTo {
+                x: 328,
+                y: 247,
+                home: true,
+            });
+            let (hx, hy) = read();
+            assert!(
+                hx < -1000 && hy < -1000,
+                "a homing MouseTo reads as a large motion: {hx}, {hy}"
+            );
+            queue.messages.clear();
+        },
+    );
+}
+
+/// A program that accelerates each GetDeviceState read's motion (THESEUS_DINPUT_ACCEL, Halo's
+/// menu cursor: trunc(v + k·v·|v|)) gets a move without homing in reads it moves its cursor by
+/// exactly the pointer's distance, either way, so that cursor stays under the pointer between
+/// clicks and a click needn't home (a homing turns a 3D view). Issue 331.
+#[test]
+fn dinput_accelerated_moves_are_exact() {
+    in_own_process(
+        concat!(module_path!(), "::dinput_accelerated_moves_are_exact"),
+        || {
+            // SAFETY: this test's own process, before anything reads the environment.
+            unsafe { std::env::set_var("THESEUS_DINPUT_ACCEL", "0.05") };
+            let _ctx = context();
+            window(640, 480);
+            crate::user32::state().input.borrow_mut().mouse.dinput = true;
+            let mut queue = crate::user32::state().message_queue.borrow_mut();
+            let gain = |v: i32| (v as f64 * (1.0 + 0.05 * v.abs() as f64)) as i32;
+            // What the program's cursor moves by over every read the move queued.
+            let drawn = || {
+                let mut sum = (0, 0);
+                for _ in 0..16 {
+                    let ((dx, dy), _) =
+                        crate::user32::state().input.borrow_mut().mouse.take_state();
+                    sum = (sum.0 + gain(dx), sum.1 + gain(dy));
+                }
+                sum
+            };
+            queue.enqueue_message(host::Message::MouseRebase { x: 300, y: 200 });
+            assert_eq!(drawn(), (0, 0));
+            for (dx, dy) in [(8, 0), (-8, 0), (40, 0), (-37, 12), (0, -100), (200, 150)] {
+                let (x0, y0) = {
+                    let m = &crate::user32::state().input.borrow().mouse;
+                    (m.x, m.y)
+                };
+                queue.enqueue_message(host::Message::MouseTo {
+                    x: x0 + dx,
+                    y: y0 + dy,
+                    home: false,
+                });
+                assert_eq!(drawn(), (dx, dy), "a move of ({dx}, {dy})");
+            }
+            queue.messages.clear();
+        },
+    );
+}
+
 /// MoveWindow to a size of 0 or less keeps the window's size (as SetWindowPos does); any other
 /// size, 1x1 or huge, is taken.
 #[test]
@@ -165,4 +300,136 @@ fn get_message_gets_wm_timer() {
             );
         },
     );
+}
+
+/// DispatchMessage of a thread message (hwnd 0, as PostThreadMessage queues), with no window
+/// class registered: nothing to call, 0 (it panicked unwrapping the missing class).
+#[test]
+fn dispatch_thread_message() {
+    in_own_process(concat!(module_path!(), "::dispatch_thread_message"), || {
+        use crate::user32::DispatchMessageW;
+        let mut ctx = context();
+        let msg_at = 0x2000;
+        ctx.memory
+            .write::<[u32; 7]>(msg_at, [0, 0x400, 1, 2, 0, 0, 0]);
+        assert_eq!(DispatchMessageW(&mut ctx, crate::Ptr::new(msg_at)), 0);
+    });
+}
+
+/// GetDC and ReleaseDC of the desktop before any window exists (Deus Ex's launcher): a memory
+/// DC, released without a window to flush (it panicked unwrapping the missing window).
+#[test]
+fn desktop_dc_without_window() {
+    in_own_process(
+        concat!(module_path!(), "::desktop_dc_without_window"),
+        || {
+            use crate::user32::{GetDC, ReleaseDC};
+            let mut ctx = context();
+            let desktop = HWND::from_raw(crate::user32::DESKTOP_HWND);
+            let dc = GetDC(&mut ctx, desktop);
+            assert!(!dc.is_null());
+            assert_eq!(ReleaseDC(&mut ctx, desktop, dc), 1);
+        },
+    );
+}
+
+/// Host mouse motion at the i32 extremes: the motion beyond the window's edge is computed
+/// wrapping, not overflowing.
+#[test]
+fn extreme_mouse_motion() {
+    in_own_process(concat!(module_path!(), "::extreme_mouse_motion"), || {
+        let _ctx = context();
+        window(640, 480);
+        let mut queue = crate::user32::state().message_queue.borrow_mut();
+        for (dx, dy) in [(i32::MAX, i32::MIN), (i32::MIN, i32::MAX), (1, -1)] {
+            queue.enqueue_message(host::Message::MouseMotion(dx, dy));
+        }
+        queue.messages.clear();
+    });
+}
+
+/// While the screen and the desktop are two sizes, asking for the screen's size records the
+/// divergence in the faked-feature registry (and never silently).
+#[test]
+fn screen_desktop_split_is_faked() {
+    in_own_process(
+        concat!(module_path!(), "::screen_desktop_split_is_faked"),
+        || {
+            let mut ctx = context();
+            crate::user32::GetSystemMetrics(&mut ctx, 0);
+            let snap = crate::faked::snapshot_json();
+            if crate::user32::screen() != crate::user32::DESKTOP_SIZE {
+                assert!(snap.contains("SM_CXSCREEN"), "{snap}");
+            }
+        },
+    );
+}
+
+/// CharNextA (Wine: dlls/kernelbase/string.c CharNextExA): one byte on in a single-byte code
+/// page, and never past the terminator.
+#[test]
+fn char_next_a() {
+    let mut ctx = context();
+    let p = 0x2000;
+    ctx.memory.write::<[u8; 3]>(p, *b"a\xe9\0");
+    assert_eq!(crate::user32::CharNextA(&mut ctx, p), p + 1);
+    assert_eq!(crate::user32::CharNextA(&mut ctx, p + 1), p + 2);
+    assert_eq!(crate::user32::CharNextA(&mut ctx, p + 2), p + 2);
+}
+
+/// IsWindowUnicode (Wine: dlls/user32/tests/win.c test_IsWindowUnicode): a window is Unicode as
+/// its class was registered (W or A), SetWindowLongW/A(GWL_WNDPROC) makes it W or A, and a handle
+/// that isn't a window is FALSE.
+#[test]
+fn is_window_unicode() {
+    in_own_process(concat!(module_path!(), "::is_window_unicode"), || {
+        use crate::user32::{IsWindowUnicode, SetWindowLongA, SetWindowLongW, WndInfo, state};
+        let mut ctx = context();
+        let info = |unicode| WndInfo {
+            class: 0xc000,
+            wndproc: 0x1234,
+            unicode,
+            style: 0,
+            ex_style: 0,
+            parent: 0,
+            id: 0,
+            hinstance: 0,
+            userdata: 0,
+            extra: vec![],
+            rect: crate::RECT::default(),
+            visible: false,
+        };
+        {
+            let mut ws = state().windows.borrow_mut();
+            ws.windows.insert(0x10010, info(true));
+            ws.windows.insert(0x10014, info(false));
+        }
+        let (w, a) = (HWND::from_raw(0x10010), HWND::from_raw(0x10014));
+        assert!(IsWindowUnicode(&mut ctx, w));
+        assert!(!IsWindowUnicode(&mut ctx, a));
+        assert!(!IsWindowUnicode(&mut ctx, HWND::from_raw(0xdead)));
+        assert_eq!(SetWindowLongW(&mut ctx, a, -4, 0x5678), 0x1234);
+        assert!(IsWindowUnicode(&mut ctx, a));
+        SetWindowLongA(&mut ctx, w, -4, 0x5678);
+        assert!(!IsWindowUnicode(&mut ctx, w));
+        // Other indexes leave it.
+        SetWindowLongA(&mut ctx, a, -21, 7);
+        assert!(IsWindowUnicode(&mut ctx, a));
+    });
+}
+
+/// LoadImageA with types and flags Wine's cursoricon tests pass (dlls/user32/tests/cursoricon.c
+/// test_LoadImage): an unknown type (IMAGE_ENHMETAFILE 3, 0x55) is 0 as in Wine's LoadImageW,
+/// LR_LOADFROMFILE is refused, an icon is a handle; none panics.
+#[test]
+fn load_image_types() {
+    use crate::Ptr;
+    let mut ctx = context();
+    let load =
+        |ctx: &mut _, typ, flags| crate::user32::LoadImageA(ctx, 0, Ptr::new(1), typ, 0, 0, flags);
+    assert!(load(&mut ctx, 3, 0).is_null());
+    assert!(load(&mut ctx, 0x55, 0).is_null());
+    assert!(load(&mut ctx, 0, 0x10).is_null());
+    assert!(!load(&mut ctx, 1, 0).is_null());
+    assert!(!load(&mut ctx, 2, 0x8000).is_null());
 }

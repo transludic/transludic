@@ -1,6 +1,6 @@
 use std::sync::{
     Mutex,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 use web_sys::wasm_bindgen::prelude::*;
@@ -115,8 +115,9 @@ const RING_BYTES: usize = 1 << 18;
 
 pub struct AudioStream {
     ring: &'static Ring,
-    /// The drain while nothing plays, and whether the page was playing at the last look.
-    idle: Mutex<(host::Drain, bool)>,
+    /// The ring's queue while the page plays it, a wall-clock drain while it doesn't
+    /// (host::RingQueue, switched by the page's `running` flag).
+    queue: Mutex<host::RingQueue>,
     spec: host::AudioSpec,
     /// Bytes put_data couldn't fit in the ring: since the last report, in all, and when that
     /// report was (real ms).
@@ -136,30 +137,30 @@ impl AudioStream {
 
     pub fn queued_bytes(&self) -> u32 {
         let ring = self.ring;
-        let mut idle = self.idle.lock().unwrap();
-        if ring.running.load(Ordering::Acquire) != 0 {
-            idle.1 = true;
-            return ring
-                .write
-                .load(Ordering::Relaxed)
-                .wrapping_sub(ring.read.load(Ordering::Acquire));
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let (queued, switched) = queue.queued(
+            ring.running.load(Ordering::Acquire) != 0,
+            ring.read.load(Ordering::Acquire),
+            ring.write.load(Ordering::Relaxed),
+            host::host().time(),
+        );
+        match switched {
+            Some(true) => log::warn!("audio: the page's audio plays again: the ring's queue"),
+            Some(false) => {
+                log::warn!("audio: the page's audio stopped: the queue drains by the clock")
+            }
+            None => {}
         }
-        if idle.1 {
-            // Stopped: what was waiting in the ring won't play.
-            idle.1 = false;
-            idle.0 = host::Drain::new(self.spec);
-        }
-        idle.0.queued(host::host().time())
+        queued
     }
 
     pub fn put_data(&self, data: &[u8]) {
         let ring = self.ring;
         if ring.running.load(Ordering::Acquire) == 0 {
-            self.idle
+            self.queue
                 .lock()
-                .unwrap()
-                .0
-                .put(host::host().time(), data.len());
+                .unwrap_or_else(|e| e.into_inner())
+                .put_idle(host::host().time(), data.len());
             return;
         }
         let write = ring.write.load(Ordering::Relaxed);
@@ -264,7 +265,7 @@ impl Host {
         self.chan.lock().unwrap().audio_open(ring, spec);
         AudioStream {
             ring,
-            idle: Mutex::new((host::Drain::new(spec), false)),
+            queue: Mutex::new(host::RingQueue::new(spec)),
             spec,
             dropped: Mutex::new((0, 0, f64::NEG_INFINITY)),
         }
@@ -285,10 +286,7 @@ impl Host {
     }
 
     pub fn time(&self) -> u32 {
-        if crate::vclock::on() {
-            return (crate::vclock::now_ns() / 1_000_000) as u32;
-        }
-        now_ms() as u32
+        time_now()
     }
 
     pub fn console_write(&self, text: &[u8]) {
@@ -322,6 +320,11 @@ impl Host {
     /// which may be the guest's own buffer (ReadFile). False if the page couldn't.
     pub fn read_file(&self, path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
         self.chan.lock().unwrap().read_file(path, offset, buf)
+    }
+
+    /// Whether the page has the whole file without downloading anything (code_module_ready).
+    pub fn file_here(&self, path: &str) -> bool {
+        self.chan.lock().unwrap().file_here(path)
     }
 
     /// The guest memory in use (runtime GUEST_TOP): the page reads it for its telemetry.
@@ -689,6 +692,39 @@ pub(crate) fn load_code_module(i: usize) {
     );
 }
 
+/// Split modules whose file the page said it has whole (code_module_ready), bit i: module i.
+static SPLIT_HERE_FILE: AtomicU64 = AtomicU64::new(0);
+/// When code_module_ready last asked the page (ms, now_ms), for any module.
+static SPLIT_ASKED: Mutex<f64> = Mutex::new(f64::NEG_INFINITY);
+
+pub(crate) fn code_module_ready(i: usize) -> bool {
+    if i >= SPLIT_MAX {
+        return false;
+    }
+    if SPLIT_HERE.get() & (1 << i) != 0 {
+        return true;
+    }
+    if SPLIT_HERE_FILE.load(Ordering::Acquire) & (1 << i) == 0 {
+        {
+            let now = now_ms();
+            let mut asked = SPLIT_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+            if now - *asked < 1000.0 {
+                return false;
+            }
+            *asked = now;
+        }
+        let Some(name) = split_names().into_iter().nth(i) else {
+            return false;
+        };
+        if !crate::host().file_here(&format!("/theseus-split/{name}.wasm")) {
+            return false;
+        }
+        SPLIT_HERE_FILE.fetch_or(1 << i, Ordering::AcqRel);
+    }
+    load_code_module(i);
+    SPLIT_HERE.get() & (1 << i) != 0
+}
+
 /// Where SPLIT_BYTES is (web/worker.ts reads it once, after instantiating).
 #[wasm_bindgen]
 pub fn split_registry() -> u32 {
@@ -767,6 +803,14 @@ export interface WasmHost {
 #[wasm_bindgen]
 extern "C" {
     fn send_to_host(msg: &str, args: js_sys::Array, ret: u32);
+}
+
+/// Host::time: the virtual clock's ms when it runs, else the worker's.
+fn time_now() -> u32 {
+    if crate::vclock::on() {
+        return (crate::vclock::now_ns() / 1_000_000) as u32;
+    }
+    now_ms() as u32
 }
 
 impl WebHostSendChannel {
@@ -863,6 +907,15 @@ impl WebHostSendChannel {
         self.send_sync("read_file", args) == 1
     }
 
+    /// Whether the page has the whole file in its store (or memory): reading it needs no
+    /// download. Never waits on the network (io.ts file_here).
+    pub fn file_here(&mut self, path: &str) -> bool {
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from(path));
+        // 1: here; 2 (or FAILED): not, or no such file.
+        self.send_sync("file_here", args) == 1
+    }
+
     /// 1: stored; 2 (or FAILED): not (no file tree, or the browser couldn't write it).
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> bool {
         let args = js_sys::Array::new();
@@ -896,7 +949,12 @@ impl WebHostSendChannel {
         self.send_sync("set_indexed", args);
     }
 
-    fn parse_message(buf: &[i32; 4]) -> Option<host::Message> {
+    /// A message from the page: [kind, a, b, c, age], where age is how many ms ago the browser's
+    /// event happened (event.timeStamp, web/eventage.ts) for a key or button: the event's time
+    /// is `now` (this host's time()) less that.
+    fn parse_message(buf: &[i32; 5], now: u32) -> Option<host::Message> {
+        // (0: the page doesn't know, or the event is that fresh.)
+        let time = (buf[4] > 0).then(|| now.wrapping_sub(buf[4] as u32));
         // TOOD: some sort of structured encoding
         Some(match buf[0] {
             // No message, or the page failed to give one (FAILED).
@@ -912,6 +970,7 @@ impl WebHostSendChannel {
                     y: buf[2] as u32,
                     button,
                     buttons,
+                    time,
                 };
                 match buf[0] {
                     2 => host::Message::MouseDown(mouse),
@@ -929,6 +988,7 @@ impl WebHostSendChannel {
                     vkey: buf[2] as u8,
                     extended: buf[3] & 1 != 0,
                     repeat: buf[3] & 2 != 0,
+                    time,
                 };
                 if buf[0] == 5 {
                     host::Message::KeyDown(key)
@@ -937,6 +997,11 @@ impl WebHostSendChannel {
                 }
             }
             7 => host::Message::MouseMotion(buf[1], buf[2]),
+            // (Bit 1 of the flags: a rebase. A page older than that sends only bit 0.)
+            8 if buf[3] & 2 != 0 => host::Message::MouseRebase {
+                x: buf[1],
+                y: buf[2],
+            },
             8 => host::Message::MouseTo {
                 x: buf[1],
                 y: buf[2],
@@ -956,20 +1021,20 @@ impl WebHostSendChannel {
         if REGISTERED.load(Ordering::Relaxed) && PENDING.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let mut buf = [0i32; 4];
+        let mut buf = [0i32; 5];
         let addr = PENDING.as_ptr() as u32;
         self.send_sync_buf("poll_message", js_sys::Array::of1(&addr.into()), &mut buf);
         REGISTERED.store(true, Ordering::Relaxed);
-        Self::parse_message(&buf)
+        Self::parse_message(&buf, time_now())
     }
 
     pub fn wait_message(&mut self) -> host::Message {
         loop {
-            let mut buf = [0i32; 4];
+            let mut buf = [0i32; 5];
             self.send_sync_buf("wait_message", js_sys::Array::new(), &mut buf);
             // FAILED: the page couldn't pass on the event it had (it dropped it): wait for the
             // next one.
-            if let Some(msg) = Self::parse_message(&buf) {
+            if let Some(msg) = Self::parse_message(&buf, time_now()) {
                 return msg;
             }
         }

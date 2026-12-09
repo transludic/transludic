@@ -13,8 +13,12 @@ use zerocopy::FromBytes;
 use crate::{dllexport::win32flags, heap::Heap, kernel32};
 
 const MMSYSERR_NOERROR: u32 = 0;
-const MMIOERR_CANNOTOPEN: u32 = 258;
-const MMIOERR_CHUNKNOTFOUND: u32 = 261;
+// Wine: include/mmsystem.h (MMIOERR_BASE 256). This was 261 (MMIOERR_CANNOTREAD's value).
+const MMIOERR_CHUNKNOTFOUND: u32 = 265;
+const MMSYSERR_INVALPARAM: u32 = 11;
+/// What mmioClose, mmioAscend, mmioGetInfo, mmioSetInfo and mmioAdvance return for a handle that
+/// isn't open (Wine: dlls/winmm/mmio.c, MMIO_Get failing). Was MMIOERR_CANNOTOPEN.
+const MMSYSERR_INVALHANDLE: u32 = 5;
 
 /// mmioRead/mmioSeek report failure as -1.
 const MMIO_FAILURE: i32 = -1;
@@ -138,16 +142,141 @@ fn ensure_buffer(ctx: &mut Context, hmmio: u32) -> Option<(u32, u32, u32)> {
     Some((addr, pos, len))
 }
 
-#[win32_derive::dllexport(stub)]
+const MCIERR_BASE: u32 = 256;
+const MCIERR_NULL_PARAMETER_BLOCK: u32 = MCIERR_BASE + 41;
+const MCI_ALL_DEVICE_ID: u32 = 0xffff;
+
+// provenance: wine-informed dlls/winmm/mci.c MCI_Open (LGPL-2.1-or-later)
+/// MCI_OPEN: the parameter checks Wine makes before it looks for the device's driver, then
+/// MCIERR_CANNOT_LOAD_DRIVER: no MCI driver exists here (faked).
+// Wine: dlls/winmm/mci.c MCI_Open (NULL parameters, a NULL type name or element name:
+// MCIERR_NULL_PARAMETER_BLOCK; MCI_OPEN_TYPE_ID outside MCI_DEVTYPE_FIRST..=LAST:
+// MCIERR_BAD_INTEGER; MCI_OPEN_ELEMENT_ID: MCIERR_UNRECOGNIZED_KEYWORD)
+fn mci_open(ctx: &mut Context, flags: u32, parms: u32) -> u32 {
+    const MCIERR_UNRECOGNIZED_KEYWORD: u32 = MCIERR_BASE + 3;
+    const MCIERR_CANNOT_LOAD_DRIVER: u32 = MCIERR_BASE + 10;
+    const MCIERR_BAD_INTEGER: u32 = MCIERR_BASE + 14;
+    const MCI_OPEN_ELEMENT: u32 = 0x200;
+    const MCI_OPEN_ELEMENT_ID: u32 = 0x800;
+    const MCI_OPEN_TYPE_ID: u32 = 0x1000;
+    const MCI_OPEN_TYPE: u32 = 0x2000;
+    const MCI_DEVTYPE_FIRST: u32 = 513;
+    const MCI_DEVTYPE_LAST: u32 = 523;
+    // MCI_OPEN_PARMSA: dwCallback, wDeviceID, lpstrDeviceType, lpstrElementName, lpstrAlias.
+    if parms == 0 {
+        return MCIERR_NULL_PARAMETER_BLOCK;
+    }
+    let Some([_, _, dev_type, element]) = crate::Ptr::<[u32; 4]>::new(parms).read(&ctx.memory)
+    else {
+        crate::guest::bad_pointer("mciSendCommandA MCI_OPEN", parms);
+        return MCIERR_NULL_PARAMETER_BLOCK;
+    };
+    if flags & MCI_OPEN_TYPE != 0 {
+        if flags & MCI_OPEN_TYPE_ID != 0 {
+            if !(MCI_DEVTYPE_FIRST..=MCI_DEVTYPE_LAST).contains(&(dev_type & 0xffff)) {
+                return MCIERR_BAD_INTEGER;
+            }
+        } else if dev_type == 0 {
+            return MCIERR_NULL_PARAMETER_BLOCK;
+        }
+    }
+    if flags & MCI_OPEN_ELEMENT != 0 {
+        if flags & MCI_OPEN_ELEMENT_ID != 0 {
+            return MCIERR_UNRECOGNIZED_KEYWORD;
+        }
+        if element == 0 {
+            return MCIERR_NULL_PARAMETER_BLOCK;
+        }
+    }
+    crate::faked::faked!(
+        "winmm",
+        "mciSendCommand MCI_OPEN: no MCI drivers (CD audio, MIDI sequencer, AVI, wave): MCIERR_CANNOT_LOAD_DRIVER"
+    );
+    MCIERR_CANNOT_LOAD_DRIVER
+}
+
+// provenance: wine-informed dlls/winmm/mci.c MCI_SysInfo (LGPL-2.1-or-later)
+/// MCI_SYSINFO: Wine's checks; MCI_SYSINFO_QUANTITY counts no drivers, installed or open (Wine
+/// counts the 7 it installs, and 1 of a CD audio, wave or sequencer type: faked). The other
+/// queries name a device, and none is open: MCIERR_INVALID_DEVICE_ID (faked).
+// Wine: dlls/winmm/mci.c MCI_SysInfo (NULL parameters MCIERR_NULL_PARAMETER_BLOCK, a NULL
+// lpstrReturn or a dwRetSize below a DWORD MCIERR_PARAM_OVERFLOW; the quantity written to
+// lpstrReturn, the call's own answer MCI_INTEGER_RETURNED, which mciSendCommandA gives as 0)
+fn mci_sysinfo(ctx: &mut Context, flags: u32, parms: u32) -> u32 {
+    const MCIERR_INVALID_DEVICE_ID: u32 = MCIERR_BASE + 1;
+    const MCIERR_PARAM_OVERFLOW: u32 = MCIERR_BASE + 12;
+    const MCI_SYSINFO_QUANTITY: u32 = 0x100;
+    const MCI_SYSINFO_OPEN: u32 = 0x200;
+    const MCI_NOTIFY: u32 = 1;
+    const MCI_WAIT: u32 = 2;
+    // MCI_SYSINFO_PARMSA: dwCallback, lpstrReturn, dwRetSize, dwNumber, wDeviceType.
+    if parms == 0 {
+        return MCIERR_NULL_PARAMETER_BLOCK;
+    }
+    let Some([_, out, size]) = crate::Ptr::<[u32; 3]>::new(parms).read(&ctx.memory) else {
+        crate::guest::bad_pointer("mciSendCommandA MCI_SYSINFO", parms);
+        return MCIERR_NULL_PARAMETER_BLOCK;
+    };
+    if out == 0 {
+        return MCIERR_PARAM_OVERFLOW;
+    }
+    if flags & !(MCI_SYSINFO_OPEN | MCI_NOTIFY | MCI_WAIT) != MCI_SYSINFO_QUANTITY {
+        crate::faked::faked!(
+            "winmm",
+            "mciSendCommand MCI_SYSINFO other than QUANTITY: no MCI device (MCIERR_INVALID_DEVICE_ID)"
+        );
+        return MCIERR_INVALID_DEVICE_ID;
+    }
+    if size < 4 {
+        return MCIERR_PARAM_OVERFLOW;
+    }
+    if flags & MCI_SYSINFO_OPEN == 0 {
+        crate::faked::faked!(
+            "winmm",
+            "mciSendCommand MCI_SYSINFO_QUANTITY: no MCI drivers installed (Wine counts its 7, or 1 of a CD/wave/sequencer type)"
+        );
+    }
+    // Installed or open, of all types or of one: none.
+    if !crate::guest::write_bytes(&mut ctx.memory, out, &0u32.to_le_bytes()) {
+        crate::guest::bad_pointer("mciSendCommandA MCI_SYSINFO", out);
+        return MCIERR_PARAM_OVERFLOW;
+    }
+    0
+}
+
+// provenance: wine-informed dlls/winmm/mci.c mciSendCommandA, MCI_SendCommand (LGPL-2.1-or-later)
+/// mciSendCommandA: no MCI device can be opened here (no CD audio, sequencer, AVI or wave
+/// drivers), so it answers as Wine does when the device's driver won't load: MCI_OPEN is
+/// MCIERR_CANNOT_LOAD_DRIVER (MCIERR_NULL_PARAMETER_BLOCK without parameters), a command to a
+/// device id MCIERR_INVALID_DEVICE_ID (none is ever open), MCI_CLOSE of MCI_ALL_DEVICE_ID 0
+/// (nothing to close), MCI_SYSINFO as mci_sysinfo, any other command to MCI_ALL_DEVICE_ID
+/// MCIERR_CANNOT_USE_ALL.
+// Wine: dlls/winmm/mci.c mciSendCommandA -> MCI_SendCommand (MCI_Open: NULL parameters
+// MCIERR_NULL_PARAMETER_BLOCK; MCI_Close: no such device MCIERR_INVALID_DEVICE_ID; other
+// commands to MCI_ALL_DEVICE_ID MCIERR_CANNOT_USE_ALL, to a device MCI_SendCommandFrom32's
+// MCIERR_INVALID_DEVICE_ID); the answers recorded by deusex-web's tools/wineprobe/jksw_misc.c
+#[win32_derive::dllexport]
 pub fn mciSendCommandA(
-    _ctx: &mut Context,
-    _mciId: u32,
-    _uMsg: u32,
-    _dwParam1: u32,
-    _dwParam2: u32,
+    ctx: &mut Context,
+    mciId: u32,
+    uMsg: u32,
+    dwParam1: u32,
+    dwParam2: u32,
 ) -> u32 {
-    // CD audio etc.; pretend success and play nothing.
-    crate::stub!(0)
+    const MCIERR_BASE: u32 = 256;
+    const MCIERR_INVALID_DEVICE_ID: u32 = MCIERR_BASE + 1;
+    const MCIERR_CANNOT_USE_ALL: u32 = MCIERR_BASE + 23;
+    const MCI_OPEN: u32 = 0x0803;
+    const MCI_CLOSE: u32 = 0x0804;
+    const MCI_SYSINFO: u32 = 0x0810;
+    let all = mciId & 0xffff == MCI_ALL_DEVICE_ID;
+    match uMsg & 0xffff {
+        MCI_OPEN => mci_open(ctx, dwParam1, dwParam2),
+        MCI_CLOSE if all => 0,
+        MCI_SYSINFO => mci_sysinfo(ctx, dwParam1, dwParam2),
+        _ if all => MCIERR_CANNOT_USE_ALL,
+        _ => MCIERR_INVALID_DEVICE_ID,
+    }
 }
 
 #[win32_derive::dllexport]
@@ -198,12 +327,13 @@ pub fn mmioOpenA(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, _dwOpenFla
     handle
 }
 
+// Wine: dlls/winmm/mmio.c mmioClose
 #[win32_derive::dllexport]
 pub fn mmioClose(ctx: &mut Context, hmmio: u32, _wFlags: u32) -> u32 {
     let mut winmm = super::state();
     let mmio = winmm.mmio();
     let Some(file) = mmio.files.remove(&hmmio) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     if file.owned {
         mmio.heap().free(&mut ctx.memory, file.buffer);
@@ -217,11 +347,17 @@ pub fn mmioRead(ctx: &mut Context, hmmio: u32, pch: u32, cch: u32) -> i32 {
     let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
         return MMIO_FAILURE;
     };
-    let end = (file.pos + cch as usize).min(file.data.len());
-    let read = end - file.pos;
-    ctx.memory[pch..][..read].copy_from_slice(&file.data[file.pos..end]);
-    file.pos = end;
-    read as i32
+    // Wine: dlls/winmm/mmio.c mmioRead copies what is left of the buffer or file into pch (a
+    // bad pointer faults: guest::bad_pointer, -1 as its read errors). The position is at most
+    // the data's length (mmioSeek, mmioDescend clamp it); taken as such here too.
+    let data = file.data.get(file.pos..).unwrap_or(&[]);
+    let chunk = data.get(..cch as usize).unwrap_or(data);
+    if !crate::guest::write_bytes(&mut ctx.memory, pch, chunk) {
+        crate::guest::bad_pointer("mmioRead", pch);
+        return -1;
+    }
+    file.pos = file.pos.saturating_add(chunk.len());
+    chunk.len() as i32
 }
 
 #[win32_derive::dllexport]
@@ -244,71 +380,83 @@ pub fn mmioSeek(_ctx: &mut Context, hmmio: u32, lOffset: i32, iOrigin: i32) -> i
     file.pos as i32
 }
 
+// Wine: dlls/winmm/mmio.c mmioDescend: a NULL chunk is MMSYSERR_INVALPARAM; with a parent, the
+// position must be inside the parent's data (the search itself isn't bounded by it). Each chunk
+// header (ckid, cksize and the next dword as fccType) is read into *lpck as it is examined; a
+// short read is MMIOERR_CHUNKNOTFOUND, with the position put back. FINDCHUNK matches ckid (0: any
+// chunk), FINDRIFF and FINDLIST a RIFF or LIST chunk whose fccType is lpck's (0: any). The found
+// chunk's dwFlags is 0; the position is past the form type of a RIFF or LIST, else at the data,
+// and fccType 0.
 #[win32_derive::dllexport]
 pub fn mmioDescend(ctx: &mut Context, hmmio: u32, lpck: u32, lpckParent: u32, wFlags: MMIO) -> u32 {
-    let mut want = ctx.memory.read::<MMCKINFO>(lpck);
-    // A parent chunk bounds the search to its contents.
-    let parent_end = if lpckParent != 0 {
-        let parent = ctx.memory.read::<MMCKINFO>(lpckParent);
-        parent.dwDataOffset.saturating_add(parent.cksize) as usize
-    } else {
-        usize::MAX
-    };
+    if lpck == 0 {
+        return MMSYSERR_INVALPARAM;
+    }
+    let mut ck = ctx.memory.read::<MMCKINFO>(lpck);
+    let parent = (lpckParent != 0).then(|| ctx.memory.read::<MMCKINFO>(lpckParent));
 
     let mut winmm = super::state();
     let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMIOERR_CHUNKNOTFOUND;
     };
-
-    loop {
-        let header = file.pos;
-        if header + 8 > file.data.len() || header + 8 > parent_end {
+    let start = file.pos;
+    if let Some(parent) = parent {
+        let begin = parent.dwDataOffset as usize;
+        if start < begin || start >= begin.saturating_add(parent.cksize as usize) {
             return MMIOERR_CHUNKNOTFOUND;
         }
-        let ckid = file.read_u32(header).unwrap();
-        let cksize = file.read_u32(header + 4).unwrap();
-        // RIFF and LIST chunks start with a form type, and the API reports
-        // dwDataOffset pointing at it.
-        let body = header + 8;
-        let container = ckid == FOURCC_RIFF || ckid == FOURCC_LIST;
-        let fcc_type = if container {
-            file.read_u32(body).unwrap_or(0)
-        } else {
-            0
-        };
-
-        let matched = if wFlags.contains(MMIO::FINDRIFF) {
-            ckid == FOURCC_RIFF && fcc_type == want.fccType
-        } else if wFlags.contains(MMIO::FINDLIST) {
-            ckid == FOURCC_LIST && fcc_type == want.fccType
-        } else if wFlags.contains(MMIO::FINDCHUNK) {
-            ckid == want.ckid
-        } else {
-            true // just describe whatever chunk is here
-        };
-
-        if matched {
-            want.ckid = ckid;
-            want.cksize = cksize;
-            want.fccType = fcc_type;
-            want.dwDataOffset = body as u32;
-            // Descending leaves the file at the chunk's readable contents,
-            // which for a container is past the form type.
-            file.pos = if container { body + 4 } else { body };
-            ctx.memory.write(lpck, want);
-            return MMSYSERR_NOERROR;
-        }
-
-        // On to the next sibling; chunks are word-aligned.
-        let mut next = body + cksize as usize;
-        next += next % 2;
-        if next <= header || next >= file.data.len() || next >= parent_end {
-            return MMIOERR_CHUNKNOTFOUND;
-        }
-        file.pos = next;
     }
+    let (mut find_id, mut find_type) = (0, 0);
+    if wFlags.contains(MMIO::FINDCHUNK) {
+        find_id = ck.ckid;
+    }
+    if wFlags.contains(MMIO::FINDLIST) {
+        (find_id, find_type) = (FOURCC_LIST, ck.fccType);
+    }
+    if wFlags.contains(MMIO::FINDRIFF) {
+        (find_id, find_type) = (FOURCC_RIFF, ck.fccType);
+    }
+
+    let mut pos = start;
+    loop {
+        // mmioRead of three dwords into *lpck: what is there of them.
+        let Some(ckid) = file.read_u32(pos) else {
+            file.pos = start;
+            ctx.memory.write(lpck, ck);
+            return MMIOERR_CHUNKNOTFOUND;
+        };
+        ck.ckid = ckid;
+        let Some(cksize) = file.read_u32(pos.saturating_add(4)) else {
+            file.pos = start;
+            ctx.memory.write(lpck, ck);
+            return MMIOERR_CHUNKNOTFOUND;
+        };
+        ck.cksize = cksize;
+        if let Some(fcc) = file.read_u32(pos.saturating_add(8)) {
+            ck.fccType = fcc;
+        }
+        ck.dwDataOffset = pos.saturating_add(8) as u32;
+        if (find_id == 0 || find_id == ck.ckid) && (find_type == 0 || find_type == ck.fccType) {
+            break;
+        }
+        pos = pos
+            .saturating_add(8)
+            .saturating_add((cksize as usize).saturating_add(1) & !1);
+    }
+    ck.dwFlags = 0;
+    file.pos = if ck.ckid == FOURCC_RIFF || ck.ckid == FOURCC_LIST {
+        (ck.dwDataOffset as usize).saturating_add(4)
+    } else {
+        ck.fccType = 0;
+        ck.dwDataOffset as usize
+    };
+    // (mmioSeek past the end of the data clamps here: a chunk cut short reads as empty.)
+    file.pos = file.pos.min(file.data.len());
+    ctx.memory.write(lpck, ck);
+    MMSYSERR_NOERROR
 }
 
+// Wine: dlls/winmm/mmio.c mmioAscend
 #[win32_derive::dllexport]
 pub fn mmioAscend(ctx: &mut Context, hmmio: u32, lpck: u32, _wFlags: u32) -> u32 {
     let chunk = ctx.memory.read::<MMCKINFO>(lpck);
@@ -316,20 +464,22 @@ pub fn mmioAscend(ctx: &mut Context, hmmio: u32, lpck: u32, _wFlags: u32) -> u32
     end += end % 2;
     let mut winmm = super::state();
     let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     file.pos = end.min(file.data.len());
     MMSYSERR_NOERROR
 }
 
 /// Expose the file's contents as a buffer the caller can read from directly.
+// Wine: dlls/winmm/mmio.c mmioGetInfo (our buffer is the whole resident file, not an
+// MMIO_ALLOCBUF window: issue 219)
 #[win32_derive::dllexport]
 pub fn mmioGetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32) -> u32 {
     let Some((buffer, pos, len)) = ensure_buffer(ctx, hmmio) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     let Ok(info) = <MMIOINFO>::mut_from_prefix(&mut ctx.memory[lpmmioinfo..]) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     let info = info.0;
     // MMIO_DIRTY is for writing, which we don't support; report a plain
@@ -349,15 +499,16 @@ pub fn mmioGetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
 }
 
 /// Take back the file position the caller advanced through pchNext.
+// Wine: dlls/winmm/mmio.c mmioSetInfo (buffer model as mmioGetInfo, issue 219)
 #[win32_derive::dllexport]
 pub fn mmioSetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32) -> u32 {
     let Ok((info, _)) = <MMIOINFO>::ref_from_prefix(&ctx.memory[lpmmioinfo..]) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     let (next, buffer) = (info.pchNext, info.pchBuffer);
     let mut winmm = super::state();
     let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     file.pos = (next.saturating_sub(buffer) as usize).min(file.data.len());
     MMSYSERR_NOERROR
@@ -365,25 +516,26 @@ pub fn mmioSetInfo(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32)
 
 /// Refill the caller's buffer window. The whole file is already resident, so
 /// this only syncs the position; pchNext == pchEndRead then signals EOF.
+// Wine: dlls/winmm/mmio.c mmioAdvance (buffer model as mmioGetInfo, issue 219)
 #[win32_derive::dllexport]
 pub fn mmioAdvance(ctx: &mut Context, hmmio: u32, lpmmioinfo: u32, _wFlags: u32) -> u32 {
     let Some((buffer, _, len)) = ensure_buffer(ctx, hmmio) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     let Ok((info, _)) = <MMIOINFO>::ref_from_prefix(&ctx.memory[lpmmioinfo..]) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     let pos = info.pchNext.saturating_sub(buffer).min(len);
     {
         let mut winmm = super::state();
         let Some(file) = winmm.mmio().files.get_mut(&hmmio) else {
-            return MMIOERR_CANNOTOPEN;
+            return MMSYSERR_INVALHANDLE;
         };
         file.pos = pos as usize;
     }
 
     let Ok(info) = <MMIOINFO>::mut_from_prefix(&mut ctx.memory[lpmmioinfo..]) else {
-        return MMIOERR_CANNOTOPEN;
+        return MMSYSERR_INVALHANDLE;
     };
     let info = info.0;
     info.pchNext = buffer + pos;

@@ -21,6 +21,9 @@ pub struct Timer {
     /// The callback services a DirectSound buffer (it asked for a play position): the mixer
     /// runs it before each chunk it mixes, see `run_audio_timers`.
     audio: bool,
+    /// TIME_CALLBACK_EVENT_SET (0x10) or TIME_CALLBACK_EVENT_PULSE (0x20): `callback` is an
+    /// event handle to set or pulse instead of a function; 0 for a function.
+    event: u32,
 }
 
 #[win32_derive::dllexport]
@@ -30,7 +33,11 @@ pub fn timeGetTime(_ctx: &mut Context) -> u32 {
 }
 
 const TIMERR_NOERROR: u32 = 0;
-const MMSYSERR_INVALPARAM: u32 = 11;
+const TIMERR_NOCANDO: u32 = 97;
+/// Wine: dlls/winmm/time.c MMSYSTIME_MININTERVAL, MMSYSTIME_MAXINTERVAL; timers[16].
+const MIN_DELAY: u32 = 1;
+const MAX_DELAY: u32 = 65535;
+const MAX_TIMERS: usize = 16;
 
 #[win32_derive::dllexport]
 pub fn timeBeginPeriod(_ctx: &mut Context, _uPeriod: u32) -> u32 {
@@ -42,6 +49,8 @@ pub fn timeEndPeriod(_ctx: &mut Context, _uPeriod: u32) -> u32 {
     TIMERR_NOERROR
 }
 
+// Wine: dlls/winmm/time.c timeSetEvent: a delay outside 1..=65535 or a 17th timer fails (0);
+// TIME_CALLBACK_EVENT_SET/PULSE make lpTimeProc an event to set or pulse (TIME_MMSysTimeCallback).
 #[win32_derive::dllexport]
 pub fn timeSetEvent(
     ctx: &mut Context,
@@ -52,11 +61,13 @@ pub fn timeSetEvent(
     fuEvent: u32,
 ) -> u32 {
     const TIME_PERIODIC: u32 = 1;
-    if fuEvent & 0xf0 != 0 {
-        log::warn!("timeSetEvent: event timers ({fuEvent:#x}) are not supported");
+    if !(MIN_DELAY..=MAX_DELAY).contains(&uDelay) {
         return 0;
     }
     let mut state = state();
+    if state.timers.len() >= MAX_TIMERS {
+        return 0;
+    }
     state.next_timer_id += 1;
     let id = state.next_timer_id;
     state.timers.push(Timer {
@@ -67,6 +78,7 @@ pub fn timeSetEvent(
         callback: lpTimeProc,
         user_data: dwUser,
         audio: false,
+        event: fuEvent & 0x30,
     });
     publish(&state.timers);
     start_interrupts(ctx);
@@ -112,15 +124,42 @@ fn start_interrupts(ctx: &Context) {
 }
 
 /// The interrupt handler: due timer callbacks, unless this thread is inside a critical section,
-/// which a timer thread would wait for.
+/// which a timer thread would wait for, or its esp isn't on its stack. An interrupt comes at
+/// any function entry, including inside hand-written loops that use esp as a data register
+/// (Deus Ex's renderer: esp 0x47 with ebp in its data); the callback's frame pushed there
+/// overwrote that data and returned to a corrupt stack. The timers then run at the next
+/// interrupt or message call, as a timer thread would have run them beside the loop.
 fn on_interrupt(ctx: &mut Context) {
-    if ctx.thread_id == TIMER_THREAD.load(Ordering::Relaxed)
-        && !crate::kernel32::in_critical_section()
+    if ctx.thread_id != TIMER_THREAD.load(Ordering::Relaxed)
+        || crate::kernel32::in_critical_section()
     {
+        return;
+    }
+    if esp_on_stack(ctx) {
         run_timers(ctx);
+    } else {
+        // Deferred, not dropped: the next run catches the ticks missed meanwhile up (`run`).
+        DEFERRED.store(true, Ordering::Relaxed);
     }
 }
 
+/// A timer interrupt was skipped (esp off the stack) since the last run: that run runs the
+/// periodic ticks it missed (up to MAX_CATCH_UP each) instead of dropping them.
+static DEFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const MAX_CATCH_UP: u32 = 8;
+
+/// Whether esp is inside the thread's stack (TEB NtTib StackLimit..=StackBase).
+fn esp_on_stack(ctx: &mut Context) -> bool {
+    let esp = ctx.cpu.regs.esp;
+    if ctx.cpu.regs.fs_base == 0 {
+        return true; // no TEB (unit tests): nothing to check against
+    }
+    let tib = &crate::kernel32::teb(ctx).Tib;
+    let (base, limit) = (tib.StackBase, tib.StackLimit);
+    base == 0 || (limit <= esp && esp <= base)
+}
+
+// Wine: dlls/winmm/time.c timeKillEvent: an id that isn't a live timer is TIMERR_NOCANDO.
 #[win32_derive::dllexport]
 pub fn timeKillEvent(_ctx: &mut Context, uTimerID: u32) -> u32 {
     let mut state = state();
@@ -130,7 +169,7 @@ pub fn timeKillEvent(_ctx: &mut Context, uTimerID: u32) -> u32 {
     if state.timers.len() < count {
         TIMERR_NOERROR
     } else {
-        MMSYSERR_INVALPARAM
+        TIMERR_NOCANDO
     }
 }
 
@@ -198,13 +237,49 @@ pub fn take_timer_counts() -> (u32, u32) {
     )
 }
 
+/// The thread running timer callbacks (`run`), 0 if none. Windows runs them on one timer
+/// thread, one at a time; here any thread that waits or polls runs them, so two threads must
+/// not both be in a pass: a callback that blocks (Sleep, a contended critical section) hands
+/// the turn over, and the next thread's wait would run the same callbacks again, the first
+/// call still unfinished. `CURRENT` alone is per thread and doesn't see that.
+static RUNNING: AtomicU32 = AtomicU32::new(0);
+
+/// This thread's claim on RUNNING, for one pass of `run`.
+struct Pass;
+
+impl Pass {
+    fn take(thread_id: u32) -> Option<Pass> {
+        RUNNING
+            .compare_exchange(0, thread_id, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+            .map(|_| Pass)
+    }
+}
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        RUNNING.store(0, Ordering::Release);
+    }
+}
+
+/// A thread ends without returning (ExitThread, possibly inside a timer callback): its pass,
+/// if it had one, ends with it, or no timer would run again.
+pub fn thread_exiting(thread_id: u32) {
+    let _ = RUNNING.compare_exchange(thread_id.max(1), 0, Ordering::AcqRel, Ordering::Relaxed);
+}
+
 fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
     if in_timer() {
         return; // no nesting: a callback that pumps messages doesn't run timers again
     }
+    // Nor beside another thread's pass (see RUNNING).
+    let Some(_pass) = Pass::take(ctx.thread_id.max(1)) else {
+        return;
+    };
     // The due timers' ids. One-shot timers stay in the list until just before their call, so
     // a callback earlier in this pass can still kill them (timeKillEvent), as it can kill a
     // periodic one.
+    let catch_up = DEFERRED.swap(false, Ordering::Relaxed);
     let due: Vec<u32> = {
         let mut state = state();
         let mut due = Vec::new();
@@ -213,11 +288,22 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
             if !t.periodic {
                 continue;
             }
-            // Ticks missed while the program was busy are dropped, not run in a burst.
+            // Ticks missed while the program was busy are dropped, not run in a burst; those
+            // missed while an interrupt was deferred (on_interrupt) run now, up to MAX_CATCH_UP.
             t.next = t.next.wrapping_add(t.period);
             if now.wrapping_sub(t.next) as i32 >= 0 {
-                let missed = now.wrapping_sub(t.next) / t.period + 1;
-                DROPPED.fetch_add(missed, Ordering::Relaxed);
+                let missed = now
+                    .wrapping_sub(t.next)
+                    .checked_div(t.period)
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let caught = if catch_up {
+                    missed.min(MAX_CATCH_UP)
+                } else {
+                    0
+                };
+                due.extend(std::iter::repeat_n(t.id, caught as usize));
+                DROPPED.fetch_add(missed.saturating_sub(caught), Ordering::Relaxed);
                 t.next = now.wrapping_add(t.period);
             }
         }
@@ -225,48 +311,68 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
         due
     };
     for id in due {
-        // Skip a timer killed by an earlier callback of this pass; a one-shot timer ends here.
-        let (callback, user_data) = {
+        // Skip a timer killed by an earlier callback of this pass. A one-shot timer stays set
+        // while its callback runs (the callback may kill it: TIMERR_NOERROR) and ends after it,
+        // as Wine's TIME_MMSysTimeCallback.
+        let (callback, user_data, periodic, event) = {
             let mut state = state();
-            let Some(i) = state.timers.iter().position(|t| t.id == id) else {
+            let Some(t) = state.timers.iter_mut().find(|t| t.id == id) else {
                 continue;
             };
-            let t = &state.timers[i];
-            let call = (t.callback, t.user_data);
             if !t.periodic {
-                state.timers.remove(i);
-                publish(&state.timers);
+                // Not due again while its callback runs (a wait elsewhere would spin on it).
+                t.next = now.wrapping_add(i32::MAX as u32);
             }
+            let call = (t.callback, t.user_data, t.periodic, t.event);
+            publish(&state.timers);
             call
         };
         RUNS.fetch_add(1, Ordering::Relaxed);
-        // The callback is called from inside some API call: keep that caller's registers.
-        let (regs, flags) = (ctx.cpu.regs.clone(), ctx.cpu.flags);
-        CURRENT.set(Some(id));
-        let f = ctx.indirect32(callback);
-        // LPTIMECALLBACK(uTimerID, uMsg, dwUser, dw1, dw2)
-        ctx.call_guest(f, &[id, 0, user_data, 0, 0]);
-        CURRENT.set(None);
-        (ctx.cpu.regs, ctx.cpu.flags) = (regs, flags);
+        match event {
+            0x10 => {
+                crate::kernel32::SetEvent(ctx, crate::HANDLE::from_raw(callback));
+            }
+            0x20 => {
+                crate::kernel32::PulseEvent(ctx, crate::HANDLE::from_raw(callback));
+            }
+            _ => {
+                // The callback is called from inside some API call: keep that caller's registers.
+                let (regs, flags) = (ctx.cpu.regs.clone(), ctx.cpu.flags);
+                CURRENT.set(Some(id));
+                let f = ctx.indirect32(callback);
+                // LPTIMECALLBACK(uTimerID, uMsg, dwUser, dw1, dw2)
+                ctx.call_guest(f, &[id, 0, user_data, 0, 0]);
+                CURRENT.set(None);
+                (ctx.cpu.regs, ctx.cpu.flags) = (regs, flags);
+            }
+        }
+        if !periodic {
+            let mut state = state();
+            state.timers.retain(|t| t.id != id);
+            publish(&state.timers);
+        }
     }
 }
 
 /// timeGetDevCaps: TIMECAPS {wPeriodMin, wPeriodMax} in ms.
+// Wine: dlls/kernel32/sync.c timeGetDevCaps: a NULL struct or one shorter than TIMECAPS is
+// TIMERR_NOCANDO; the periods are MMSYSTIME_MININTERVAL..MAXINTERVAL (1..65535).
 #[win32_derive::dllexport]
 pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
-    if cbtc < 8 {
-        return 97; // TIMERR_STRUCT
+    if ptc == 0 || cbtc < 8 {
+        return TIMERR_NOCANDO;
     }
-    ctx.memory.write::<u32>(ptc, 1);
-    ctx.memory.write::<u32>(ptc + 4, 1_000_000);
+    ctx.memory.write::<u32>(ptc, MIN_DELAY);
+    ctx.memory.write::<u32>(ptc + 4, MAX_DELAY);
     TIMERR_NOERROR
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Timer, run, timeKillEvent};
+    use super::{DEFERRED, RUNNING, Timer, esp_on_stack, run, timeKillEvent};
     use crate::test_util::{CALLBACK_A, CALLBACK_B, ON_CALLBACK, context};
     use crate::winmm::state;
+    use std::sync::atomic::Ordering;
 
     fn timer(id: u32, periodic: bool, callback: u32) -> Timer {
         Timer {
@@ -277,6 +383,7 @@ mod tests {
             callback,
             user_data: id,
             audio: false,
+            event: 0,
         }
     }
 
@@ -284,6 +391,15 @@ mod tests {
     /// or a one-shot timer killed by an earlier callback of the pass doesn't fire.
     #[test]
     fn timers_killed_in_the_same_pass_dont_fire() {
+        // Its own process: the timers, RUNNING and DEFERRED are global, and run() skips its
+        // pass beside another thread's (a parallel test's).
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::timers_killed_in_the_same_pass_dont_fire"),
+            timers_killed_in_the_same_pass_dont_fire_body,
+        );
+    }
+
+    fn timers_killed_in_the_same_pass_dont_fire_body() {
         let mut ctx = context();
         // Ids far from timeSetEvent's, picked by user data so other tests' timers stay out.
         let (a, b, c, d) = (0x7000_0001, 0x7000_0002, 0x7000_0003, 0x7000_0004);
@@ -312,6 +428,126 @@ mod tests {
         fired.borrow_mut().clear();
         run(&mut ctx, mine, 100);
         assert!(fired.borrow().is_empty());
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+    }
+
+    /// As Wine's: a one-shot timer is still set while its callback runs, so the callback can
+    /// kill it (TIMERR_NOERROR); afterwards, or for an id never set, it's TIMERR_NOCANDO.
+    #[test]
+    fn one_shot_kills_itself_in_its_callback() {
+        // Its own process: the timers, RUNNING and DEFERRED are global, and run() skips its
+        // pass beside another thread's (a parallel test's).
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::one_shot_kills_itself_in_its_callback"),
+            one_shot_kills_itself_in_its_callback_body,
+        );
+    }
+
+    fn one_shot_kills_itself_in_its_callback_body() {
+        let mut ctx = context();
+        let a = 0x7100_0001;
+        let mine = move |t: &Timer| t.id == a;
+        state().timers.push(timer(a, false, CALLBACK_A));
+        let results = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let r = results.clone();
+        ON_CALLBACK.with(|cb| {
+            *cb.borrow_mut() = Some(Box::new(move |ctx, _addr, args| {
+                r.borrow_mut().push(timeKillEvent(ctx, args[0]));
+            }))
+        });
+        run(&mut ctx, mine, 0);
+        assert_eq!(*results.borrow(), vec![super::TIMERR_NOERROR]);
+        assert_eq!(timeKillEvent(&mut ctx, a), super::TIMERR_NOCANDO);
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+    }
+
+    /// Timer interrupts only run with esp on the thread's stack (TEB StackLimit..=StackBase): not
+    /// inside code that uses esp as a data register (Deus Ex's renderer loops).
+    #[test]
+    fn interrupts_need_esp_on_the_stack() {
+        // Its own process: the timers, RUNNING and DEFERRED are global, and run() skips its
+        // pass beside another thread's (a parallel test's).
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::interrupts_need_esp_on_the_stack"),
+            interrupts_need_esp_on_the_stack_body,
+        );
+    }
+
+    fn interrupts_need_esp_on_the_stack_body() {
+        let mut ctx = context();
+        let teb = 0x2000;
+        ctx.memory.write::<[u32; 3]>(teb, [0, 0x8000, 0x4000]); // ExceptionList, base, limit
+        ctx.cpu.regs.fs_base = teb;
+        for (esp, ok) in [
+            (0x6000, true),
+            (0x8000, true),
+            (0x4000, true),
+            (0x47, false),
+        ] {
+            ctx.cpu.regs.esp = esp;
+            assert_eq!(esp_on_stack(&mut ctx), ok, "{esp:#x}");
+        }
+    }
+
+    /// A periodic timer's ticks missed while busy are dropped (one call), but those missed while
+    /// an interrupt was deferred (esp off the stack) run in the next pass, up to MAX_CATCH_UP.
+    #[test]
+    fn deferred_ticks_catch_up() {
+        // DEFERRED and RUNNING are process-wide: other tests' passes stay out.
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::deferred_ticks_catch_up"),
+            deferred_ticks_catch_up_body,
+        );
+    }
+
+    fn deferred_ticks_catch_up_body() {
+        let mut ctx = context();
+        let id = 0x7100_0001;
+        let mine = move |t: &Timer| t.id == id;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let c = calls.clone();
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = Some(Box::new(move |_, _, _| c.set(c.get() + 1))));
+        state().timers.push(timer(id, true, CALLBACK_A));
+        // Due at 0, period 10; at 35 three more ticks were missed (10, 20, 30).
+        run(&mut ctx, mine, 35);
+        assert_eq!(calls.get(), 1, "busy: missed ticks dropped");
+        // Next due 45; deferred, then run at 80: 55..75 missed.
+        DEFERRED.store(true, Ordering::Relaxed);
+        run(&mut ctx, mine, 80);
+        assert_eq!(calls.get(), 1 + 1 + 3, "deferred: missed ticks caught up");
+        state().timers.retain(|t| !mine(t));
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+    }
+
+    /// While another thread is in a pass of timer callbacks (one blocked inside its callback,
+    /// the turn handed over), a wait or poll on this thread runs none: the periodic timer's
+    /// callback isn't entered a second time. Once that pass ends, it runs here.
+    #[test]
+    fn no_pass_beside_another_threads() {
+        // RUNNING is process-wide: the other tests' passes stay out.
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::no_pass_beside_another_threads"),
+            no_pass_beside_another_threads_body,
+        );
+    }
+
+    fn no_pass_beside_another_threads_body() {
+        use std::sync::atomic::Ordering;
+        let mut ctx = context();
+        let id = 0x7100_0001;
+        let mine = move |t: &Timer| t.id == id;
+        state().timers.push(timer(id, true, CALLBACK_A));
+        let fired = std::rc::Rc::new(std::cell::Cell::new(0));
+        let f = fired.clone();
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = Some(Box::new(move |_, _, _| f.set(f.get() + 1))));
+        RUNNING.store(99, Ordering::Relaxed); // thread 99 is inside a callback
+        run(&mut ctx, mine, 0);
+        assert_eq!(fired.get(), 0);
+        RUNNING.store(0, Ordering::Relaxed);
+        run(&mut ctx, mine, 0);
+        assert_eq!(fired.get(), 1);
+        assert_eq!(RUNNING.load(Ordering::Relaxed), 0, "the pass let go");
+        state().timers.retain(|t| t.id != id);
         ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
     }
 }

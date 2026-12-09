@@ -1,8 +1,10 @@
-//! Guest threads take turns: one runs at a time, and the running one hands over only when it
+//! Guest threads take turns: one runs at a time, and the running one hands over when it
 //! blocks (Sleep, a wait on an object, a thread's GetMessage), yields (Sleep(0),
 //! SwitchToThread, the main thread's empty PeekMessage while another thread waits for its
-//! turn) or ends. winapi's state (user32's windows, the heaps) isn't thread-safe; this makes
-//! threads behave as on a single CPU that only switches at those calls, and keeps a program like
+//! turn), ends, or has used up its time slice while another thread waits (at its next return
+//! from a builtin; see `TIME_SLICE_MS`). winapi's state (user32's windows, the heaps) isn't
+//! thread-safe; this makes threads behave as on a single CPU that only switches at those calls
+//! (and at builtin returns once a slice is used up), and keeps a program like
 //! Unreal Tournament, whose launcher draws its splash screen from a second thread, from racing
 //! the main thread through user32. Natively threads are host threads; on the web each is a
 //! worker on the same memory (threads/PLAN.md), and those waiting for their turn wait in
@@ -40,23 +42,25 @@ impl Turn {
 
     fn take(&mut self) -> u64 {
         let t = self.next;
-        self.next += 1;
+        // (A u64 of tickets doesn't wrap: one a nanosecond would take 584 years.)
+        self.next = self.next.wrapping_add(1);
         t
     }
 
     /// The turn goes to the next ticket that someone holds.
     fn advance(&mut self) {
-        self.serving += 1;
-        while let Some(i) = self.retired.iter().position(|&t| t == self.serving) {
-            self.retired.swap_remove(i);
-            self.serving += 1;
+        self.serving = self.serving.wrapping_add(1);
+        while self.retired.contains(&self.serving) {
+            let served = self.serving;
+            self.retired.retain(|&t| t != served);
+            self.serving = self.serving.wrapping_add(1);
         }
     }
 
     /// Ticket `t` will never be waited on: give it back if it's the last one taken, or else
     /// have the turn skip it.
     fn retire(&mut self, t: u64) {
-        if t + 1 == self.next {
+        if t.wrapping_add(1) == self.next {
             self.next = t;
         } else if t == self.serving {
             self.advance();
@@ -67,13 +71,233 @@ impl Turn {
 
     /// Whether a ticket besides the one being served is held.
     fn others_queued(&self) -> bool {
-        self.next - self.serving - self.retired.len() as u64 > 1
+        self.next
+            .saturating_sub(self.serving)
+            .saturating_sub(self.retired.len() as u64)
+            > 1
     }
 }
 
 /// The first thread holds ticket 0.
 static TURN: Mutex<Turn> = Mutex::new(Turn::new());
 static PASSED: Condvar = Condvar::new();
+/// Every builtin's wrapper (win32-derive's dllexport) enters winapi through `enter`, the guard
+/// living until the builtin returns: where the parallel-threads prototype (branch `parallel`,
+/// deusex-web threads/PARALLEL.md, THESEUS_THREADS=parallel) takes its winapi lock. Here, with
+/// turns only, a guard that does nothing.
+#[must_use]
+pub struct Enter;
+
+/// `name`: the builtin's (the prototype's per-builtin lock statistics).
+#[inline(always)]
+pub fn enter(_name: &'static str) -> Enter {
+    held::event(held::ENTER);
+    Enter
+}
+
+impl Drop for Enter {
+    /// The builtin returns to the program's code: where a thread that has run out its time
+    /// slice hands the turn over (`time_slice`). One load when no thread waits for the turn.
+    #[inline(always)]
+    fn drop(&mut self) {
+        held::event(held::RETURN);
+        if WAITING.load(Ordering::Relaxed) != 0 {
+            time_slice();
+        }
+    }
+}
+
+/// The turn held with no builtin call (`turn-held`): a thread that loops in its own code
+/// without calling winapi keeps the turn, and the threads waiting for it never run; when what it
+/// waits for is their work, nothing moves again. tc's spin checks (spin_wait) hand the turn over
+/// in the loops that only read; a loop that also stores doesn't (deusex-web threads/hangs.c
+/// flagspin, counting, stopflag, storespin: PARALLEL.md, a known limit of turns, which parallel
+/// mode lifts). So that it shows if a game ever does it, a thread waiting for the turn checks
+/// once a second: the same turn, no builtin entered or left for HELD_MS, and the last thing the
+/// holder did was return to its code (or start a thread's; a callback the program runs from
+/// inside a builtin, e.g. a window procedure, counts as the builtin). Then a `turn-held`
+/// failure (crash.rs: THESEUS_FAIL natively, telemetry on the web) gives the holder's last
+/// return address, once per hold.
+/// Costs a builtin two relaxed loads and three stores (no locked instruction).
+pub mod held {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    pub const ENTER: u32 = 0;
+    pub const RETURN: u32 = 1;
+    /// How long the turn may stay with a thread in its own code, with another waiting (ms).
+    pub const HELD_MS: u32 = 5000;
+
+    /// Builtin entries and returns (only the turn's holder makes them, so a plain increment).
+    static EVENTS: AtomicU32 = AtomicU32::new(0);
+    /// The latest event: ENTER or RETURN.
+    static LAST: AtomicU32 = AtomicU32::new(ENTER);
+    /// Where the latest builtin call returns to (trace::note_call).
+    static RET: AtomicU32 = AtomicU32::new(0);
+
+    #[inline(always)]
+    pub fn event(kind: u32) {
+        EVENTS.store(
+            EVENTS.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Relaxed,
+        );
+        LAST.store(kind, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn note_ret(ret: u32) {
+        RET.store(ret, Ordering::Relaxed);
+    }
+
+    /// What a waiting thread saw: the turn being served, the events, and since when (ms).
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub struct Seen {
+        pub serving: u64,
+        pub events: u32,
+        pub since: u32,
+        pub reported: bool,
+    }
+
+    impl Seen {
+        pub fn new(serving: u64, now: u32) -> Self {
+            Seen {
+                serving,
+                events: EVENTS.load(Ordering::Relaxed),
+                since: now,
+                reported: false,
+            }
+        }
+    }
+
+    /// A waiting thread's check (once a second): whether to report the turn held now. `seen`
+    /// is updated: a change of turn or an event starts the count again.
+    pub fn check(seen: &mut Seen, serving: u64, events: u32, in_guest: bool, now: u32) -> bool {
+        if seen.serving != serving || seen.events != events {
+            *seen = Seen {
+                serving,
+                events,
+                since: now,
+                reported: false,
+            };
+            return false;
+        }
+        if seen.reported || !in_guest || now.wrapping_sub(seen.since) < HELD_MS {
+            return false;
+        }
+        seen.reported = true;
+        true
+    }
+
+    /// The check with the live counters; reports when it fires.
+    pub fn watch(seen: &mut Seen, serving: u64) {
+        let now = host::host().time();
+        let events = EVENTS.load(Ordering::Relaxed);
+        let in_guest = LAST.load(Ordering::Relaxed) == RETURN;
+        if check(seen, serving, events, in_guest, now) {
+            let ret = RET.load(Ordering::Relaxed);
+            let secs = now.wrapping_sub(seen.since).checked_div(1000).unwrap_or(0);
+            log::warn!(
+                "turn-held|{ret:#x}: the turn has been in the program's code for {secs} s with no winapi call, another thread waiting"
+            );
+            crate::crash::report_failure(
+                "turn-held",
+                &format!(
+                    ",\"addr\":\"{ret:#x}\",\"msg\":\"the turn held {secs} s in the program's code (no winapi call) with a thread waiting for it\""
+                ),
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn seen(serving: u64, events: u32, since: u32) -> Seen {
+            Seen {
+                serving,
+                events,
+                since,
+                reported: false,
+            }
+        }
+
+        /// Held in the program's code past HELD_MS: reported once; a builtin call, a hand-over,
+        /// or a holder inside a builtin (a long host call) don't count.
+        #[test]
+        fn held_reported_once() {
+            let mut s = seen(3, 10, 1000);
+            assert!(!check(&mut s, 3, 10, true, 1000 + HELD_MS - 1));
+            assert!(check(&mut s, 3, 10, true, 1000 + HELD_MS));
+            assert!(!check(&mut s, 3, 10, true, 1000 + 3 * HELD_MS));
+            // An event: counting starts again.
+            assert!(!check(&mut s, 3, 11, true, 1000 + 4 * HELD_MS));
+            assert_eq!(s, seen(3, 11, 1000 + 4 * HELD_MS));
+            assert!(check(&mut s, 3, 11, true, 1000 + 5 * HELD_MS));
+            // The turn moved on.
+            let mut s = seen(3, 10, 0);
+            assert!(!check(&mut s, 4, 10, true, HELD_MS));
+            // Inside a builtin all along: not the program's code.
+            let mut s = seen(3, 10, 0);
+            assert!(!check(&mut s, 3, 10, false, 2 * HELD_MS));
+            // The clock wraps.
+            let mut s = seen(3, 10, u32::MAX - 100);
+            assert!(check(&mut s, 3, 10, true, HELD_MS));
+        }
+    }
+}
+
+/// Host time (ms, `host().time()`) at which the running thread took the turn.
+static TURN_AT: AtomicU32 = AtomicU32::new(0);
+/// Turns handed over because the running thread's time slice was used up (THESEUS_THREAD_STATS).
+pub static PREEMPTIONS: AtomicU32 = AtomicU32::new(0);
+
+/// The time slice (ms): THESEUS_TIMESLICE_MS, 0 turns preemption off.
+///
+/// Windows preempts a thread at the end of its quantum (2 clock ticks, ~31 ms, on client
+/// systems; more for the foreground process) and at once for a thread of higher priority; Wine
+/// runs every thread as a host thread the host kernel preempts (Wine: dlls/ntdll/unix/thread.c
+/// NtCreateThreadEx, a pthread per thread). With turns, a thread that computes without blocking
+/// kept the turn for as long as it computed: Hitman: Blood Money loads a mission on its main
+/// thread for 18-25 s without a blocking call while its loading thread, the one that draws the
+/// loading screen (created at THREAD_PRIORITY_HIGHEST, 0x4af07a), waited for its turn the whole
+/// time, so the screen stayed black. Here a thread that held the turn for a slice hands it to
+/// the threads waiting for it at its next return from a builtin. Thread priorities aren't
+/// modelled (SetThreadPriority is a logged stub), so the slice is shorter than Windows's
+/// foreground quantum: the waiting thread may be one Windows would have run at once.
+pub const TIME_SLICE_MS: u32 = 20;
+
+fn time_slice_ms() -> u32 {
+    static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        host::env_var("THESEUS_TIMESLICE_MS")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(TIME_SLICE_MS)
+    })
+}
+
+/// Whether a thread that took the turn at `since` (ms) has used up a slice of `slice` ms by
+/// `now` (ms, wrapping). A slice of 0: never (preemption off).
+fn slice_used(now: u32, since: u32, slice: u32) -> bool {
+    slice != 0 && now.wrapping_sub(since) >= slice
+}
+
+/// A thread waits for the turn: hand it over if this one's slice is used up. (Deterministic
+/// turns have their own quantum, bot.rs.)
+#[cold]
+#[inline(never)]
+fn time_slice() {
+    if parked::on() {
+        return;
+    }
+    let now = host::host().time();
+    if !slice_used(now, TURN_AT.load(Ordering::Relaxed), time_slice_ms()) {
+        return;
+    }
+    if yield_now() {
+        PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
+        stats_tick();
+    }
+}
+
 /// Threads started besides the first: without any, nothing needs handing over.
 static OTHERS: AtomicU32 = AtomicU32::new(0);
 /// Threads waiting for their turn (ready to run).
@@ -99,10 +323,11 @@ fn stats_tick() {
     }
     LAST.store(now, Ordering::Relaxed);
     log::info!(
-        "turn stats: {} blocking calls, {} hand-overs, {} yields",
+        "turn stats: {} blocking calls, {} hand-overs, {} yields, {} preemptions",
         BLOCKING.swap(0, Ordering::Relaxed),
         HANDOVERS.swap(0, Ordering::Relaxed),
-        YIELDS.swap(0, Ordering::Relaxed)
+        YIELDS.swap(0, Ordering::Relaxed),
+        PREEMPTIONS.swap(0, Ordering::Relaxed)
     );
 }
 
@@ -223,11 +448,20 @@ fn acquire_turn() {
     let mut turn = TURN.lock().unwrap();
     let ticket = turn.take();
     WAITING.fetch_add(1, Ordering::Relaxed);
+    // Waiting, check once a second that the holder isn't stuck in its own code (`held`).
+    let mut seen = held::Seen::new(turn.serving, host::host().time());
     while turn.serving != ticket {
-        turn = PASSED.wait(turn).unwrap();
+        let (t, waited) = PASSED
+            .wait_timeout(turn, std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        turn = t;
+        if waited.timed_out() && turn.serving != ticket {
+            held::watch(&mut seen, turn.serving);
+        }
     }
     WAITING.fetch_sub(1, Ordering::Relaxed);
     drop(turn);
+    TURN_AT.store(host::host().time(), Ordering::Relaxed);
     crate::trace::note_state(0);
 }
 
@@ -248,6 +482,53 @@ fn release() {
     } else {
         PASSED.notify_all();
     }
+}
+
+/// The guest threads that take turns: the first and those started since (`thread_created`),
+/// less those that ended or failed to start.
+pub fn thread_count() -> u32 {
+    OTHERS.load(Ordering::Relaxed).saturating_add(1)
+}
+
+/// Whether the turn's lock is free (tfork's check of a fork's child: no thread was copied
+/// inside it).
+pub fn turn_free() -> bool {
+    !matches!(TURN.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// Test only: a thread waiting for its turn leaves its futex wait and stays out, blocked on the
+/// turn's lock (as a spurious wake-up at the wrong moment would leave it), until the returned
+/// guard is dropped. The lock is held throughout, so a fork meanwhile copies it held: torn.
+#[cfg(test)]
+pub(crate) struct Stall(
+    Option<std::sync::mpsc::Sender<()>>,
+    Option<std::thread::JoinHandle<()>>,
+);
+
+#[cfg(test)]
+impl Drop for Stall {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        if let Some(h) = self.1.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn stall_waiters() -> Stall {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let h = std::thread::spawn(move || {
+        let turn = TURN.lock().unwrap();
+        parked::wake(&parked::TURN_SEQ);
+        held_tx.send(()).unwrap();
+        // Until the guard goes (its sender dropped).
+        let _ = release_rx.recv();
+        drop(turn);
+    });
+    held_rx.recv().unwrap();
+    Stall(Some(release_tx), Some(h))
 }
 
 /// Whether other threads exist, so that waits hand over the turn.
@@ -435,7 +716,10 @@ pub fn wait_until<T>(
             continue;
         }
         if parked::on() {
-            // Deterministic turns (see `parked`): look again at the next turn.
+            // Deterministic turns (see `parked`): look again at the next turn. A bot step's
+            // time can run out here too: when every thread waits for good (a deadlock), the
+            // clock moves only through these waits.
+            crate::bot::tick();
             waiting.0 = true;
             idle_turn(now, cap.map(|ms| now.wrapping_add(ms)), false);
             pass_turn();
@@ -491,6 +775,8 @@ pub fn thread_body(ticket: u64, body: impl FnOnce()) {
         acquire();
     }
     let _done = Done;
+    // The thread's entry point: the program's code (`held`), as at a builtin's return.
+    held::event(held::RETURN);
     body();
 }
 
@@ -524,7 +810,9 @@ pub fn thread_created() -> u64 {
 pub fn thread_failed(ticket: u64) {
     OTHERS.fetch_sub(1, Ordering::Relaxed);
     if parked::on() {
-        TURN.lock().unwrap().retire(ticket);
+        TURN.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retire(ticket);
     }
 }
 
@@ -622,6 +910,69 @@ mod tests {
                 "the clock reached the waiter's time while the other thread was busy: {} ms",
                 busy.wrapping_sub(start)
             );
+        });
+    }
+
+    #[test]
+    fn time_slice_is_used_up_after_its_length() {
+        assert!(!super::slice_used(1019, 1000, 20));
+        assert!(super::slice_used(1020, 1000, 20));
+        // Host time wraps.
+        assert!(super::slice_used(5, u32::MAX - 20, 20));
+        assert!(!super::slice_used(5, u32::MAX - 5, 20));
+        // 0: preemption off.
+        assert!(!super::slice_used(u32::MAX / 2, 0, 0));
+    }
+
+    /// A thread that computes without blocking, returning from builtins (`enter` guards), while
+    /// another waits for the turn: runs `spin_ms` and says whether the other thread ran meanwhile.
+    fn waiter_runs_during_busy_thread(spin_ms: u32) -> bool {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        watchdog(20);
+        let ticket = super::thread_created();
+        let ran = Arc::new(AtomicBool::new(false));
+        let r = ran.clone();
+        let t = std::thread::spawn(move || super::thread_body(ticket, || r.store(true, SeqCst)));
+        // The other thread waits for its turn.
+        while super::WAITING.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        let start = host::host().time();
+        let mut ran_meanwhile = false;
+        while host::host().time().wrapping_sub(start) < spin_ms {
+            drop(super::enter("busy"));
+            if ran.load(SeqCst) {
+                ran_meanwhile = true;
+                break;
+            }
+        }
+        // Let it finish either way.
+        super::blocking(|| ());
+        t.join().unwrap();
+        assert!(ran.load(SeqCst));
+        ran_meanwhile
+    }
+
+    /// Hitman: Blood Money's mission load: the main thread computes for many seconds without
+    /// blocking while the loading screen's thread waits for its turn. It gets it once the
+    /// main thread's slice is used up, at the main thread's next return from a builtin.
+    #[test]
+    fn busy_thread_is_preempted_after_its_slice() {
+        in_own_process(
+            "gil::tests::busy_thread_is_preempted_after_its_slice",
+            || {
+                assert!(waiter_runs_during_busy_thread(2000));
+            },
+        );
+    }
+
+    /// THESEUS_TIMESLICE_MS=0: no preemption (the turn only changes hands at blocking calls).
+    #[test]
+    fn time_slice_zero_turns_preemption_off() {
+        in_own_process("gil::tests::time_slice_zero_turns_preemption_off", || {
+            unsafe { std::env::set_var("THESEUS_TIMESLICE_MS", "0") };
+            assert!(!waiter_runs_during_busy_thread(300));
         });
     }
 

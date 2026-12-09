@@ -215,6 +215,9 @@ pub struct Unit {
     /// The texture's base format gives color / alpha (GL's texture function tables).
     pub has_rgb: bool,
     pub has_alpha: bool,
+    /// An INTENSITY texture (I in every channel): GL_BLEND and GL_ADD treat its alpha as a
+    /// color, not as a factor (GL 1.3 spec table 3.23 and ARB_texture_env_add's table).
+    pub intensity: bool,
     /// Combine: function, (source, operand) x 3, scale (0 1x, 1 2x, 2 4x); rgb then alpha.
     /// Operands: 0 SRC_COLOR, 1 ONE_MINUS_SRC_COLOR, 2 SRC_ALPHA, 3 ONE_MINUS_SRC_ALPHA.
     pub rgb: (u8, [(u8, u8); 3], u8),
@@ -326,18 +329,19 @@ pub fn fragment(k: &PsKey) -> String {
                 },
                 "prev.a".into(),
             ),
+            #[allow(clippy::if_same_then_else)] // glcov fixing: GL_BLEND intensity alpha
             ENV_BLEND => (
                 if u.has_rgb {
                     format!("mix(prev.rgb, {env}.rgb, {t}.rgb)")
                 } else {
                     "prev.rgb".into()
                 },
-                if u.has_alpha {
-                    if u.has_rgb || !u.has_alpha {
-                        format!("prev.a * {t}.a")
-                    } else {
-                        format!("prev.a * {t}.a")
-                    }
+                // GL 1.3 spec table 3.23, GL_BLEND: Av = Af * At for ALPHA, LUMINANCE_ALPHA
+                // and RGBA; Av = Af * (1 - It) + Ac * It for INTENSITY.
+                if u.intensity {
+                    format!("mix(prev.a, {env}.a, {t}.a)")
+                } else if u.has_alpha {
+                    format!("prev.a * {t}.a")
                 } else {
                     "prev.a".into()
                 },
@@ -348,7 +352,11 @@ pub fn fragment(k: &PsKey) -> String {
                 } else {
                     "prev.rgb".into()
                 },
-                if u.has_alpha {
+                // ARB_texture_env_add (GL 1.3 table 3.23), GL_ADD: Av = Af * At, but Af + It
+                // for INTENSITY.
+                if u.intensity {
+                    format!("prev.a + {t}.a")
+                } else if u.has_alpha {
                     format!("prev.a * {t}.a")
                 } else {
                     "prev.a".into()
@@ -445,6 +453,7 @@ mod tests {
             mode: ENV_COMBINE,
             has_rgb: true,
             has_alpha: true,
+            intensity: false,
             rgb: (C_INTERPOLATE, [(0, 0), (3, 1), (2, 2)], 1),
             alpha: (C_MODULATE, [(0, 2), (2, 3), (0, 0)], 0),
         };
@@ -453,10 +462,50 @@ mod tests {
             mode: ENV_COMBINE,
             has_rgb: true,
             has_alpha: false,
+            intensity: false,
             rgb: (C_DOT3_RGBA, [(3, 0), (0, 0), (0, 0)], 0),
             alpha: (C_REPLACE, [(3, 2), (0, 0), (0, 0)], 0),
         };
         let f = fragment(&pk);
         crate::gl::arb::tests::validate(&f).unwrap_or_else(|e| panic!("{e}\n{f}"));
+    }
+    /// GL 1.3 spec table 3.23: an INTENSITY texture's alpha under GL_BLEND is
+    /// Af * (1 - It) + Ac * It and under GL_ADD Af + It; the other alpha-carrying formats
+    /// multiply (Af * At). Clippy's if_same_then_else found the BLEND branch had lost the
+    /// difference (issue in deusex-web/issues).
+    #[test]
+    fn intensity_blend_and_add_alpha() {
+        let unit = |mode, intensity| {
+            let mut pk = PsKey::default();
+            pk.units[0] = Unit {
+                target: 1,
+                mode,
+                has_rgb: true,
+                has_alpha: true,
+                intensity,
+                ..Default::default()
+            };
+            let f = fragment(&pk);
+            crate::gl::arb::tests::validate(&f).unwrap_or_else(|e| panic!("{e}\n{f}"));
+            f.lines()
+                .find(|l| l.contains("prev = saturate"))
+                .unwrap_or_default()
+                .to_string()
+        };
+        let env = format!("D[pb + {}u]", PB_ENV);
+        let blend_i = unit(ENV_BLEND, true);
+        assert!(
+            blend_i.contains(&format!("mix(prev.a, {env}.a, tex0.a)")),
+            "{blend_i}"
+        );
+        let blend_rgba = unit(ENV_BLEND, false);
+        assert!(blend_rgba.contains(", prev.a * tex0.a)"), "{blend_rgba}");
+        let add_i = unit(ENV_ADD, true);
+        assert!(add_i.contains(", prev.a + tex0.a)"), "{add_i}");
+        let add_rgba = unit(ENV_ADD, false);
+        assert!(add_rgba.contains(", prev.a * tex0.a)"), "{add_rgba}");
+        // REPLACE and MODULATE read It as alpha like any other alpha (table 3.23).
+        assert!(unit(ENV_REPLACE, true).contains(", tex0.a)"));
+        assert!(unit(ENV_MODULATE, true).contains(", prev.a * tex0.a)"));
     }
 }

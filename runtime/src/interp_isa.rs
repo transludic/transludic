@@ -712,7 +712,10 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
             }
             ctx.cpu.flags.set(Flags::ZF, eq);
         }
-        Pause | Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
+        // A spin-wait loop's pause: the turn to a thread waiting for it, as tc emits
+        // runtime::spin_wait() for it.
+        Pause => crate::interrupt::spin_wait(),
+        Lfence | Mfence | Sfence | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2
         | Prefetchw | Endbr32 | Nop | Wait => {}
         Cmp => {
             binop_flags(ctx, i, true);
@@ -794,6 +797,20 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
                 let _ = size;
                 set(ctx, i, 0, index);
             }
+        }
+        // tzcnt (BMI1): trailing zeros, the operand's width for 0; CF for a 0 source, ZF for a 0
+        // result (as tc's codegen/misc.rs).
+        Tzcnt => {
+            let size = size_of(i, 0) * 8;
+            let v = get(ctx, i, 1);
+            let n = if v == 0 {
+                size
+            } else {
+                v.trailing_zeros().min(size)
+            };
+            ctx.cpu.flags.set(Flags::CF, v == 0);
+            ctx.cpu.flags.set(Flags::ZF, n == 0);
+            set(ctx, i, 0, n);
         }
         Lahf => {
             let ah = (flag(ctx, Flags::SF) as u32) << 7

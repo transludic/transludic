@@ -2,10 +2,7 @@ use std::sync::Arc;
 
 use runtime::Context;
 
-use crate::{
-    Ptr,
-    gdi32::{self, Bitmap, COLORREF, HDC, HGDIOBJ, HPEN},
-};
+use crate::gdi32::{self, Bitmap, COLORREF, HDC, HGDIOBJ, HPEN};
 
 #[derive(Debug, Clone)]
 pub struct Brush(pub COLORREF);
@@ -13,6 +10,9 @@ pub struct Brush(pub COLORREF);
 #[derive(Debug, Clone)]
 pub struct Pen(pub COLORREF);
 
+// Wine: dlls/gdi32/objects.c CreatePen (a style outside PS_SOLID..PS_INSIDEFRAME is PS_SOLID),
+// dlls/win32u/pen.c NtGdiCreatePen (PS_NULL is the stock NULL_PEN). Any style and width make a
+// pen; LineTo draws every pen solid and one pixel wide (faked below).
 #[win32_derive::dllexport]
 pub fn CreatePen(
     _ctx: &mut Context,
@@ -20,8 +20,23 @@ pub fn CreatePen(
     cWidth: i32,
     color: COLORREF,
 ) -> HPEN {
-    assert_eq!(iStyle, 0); // PS_SOLID
-    assert_eq!(cWidth, 1);
+    const PS_NULL: u32 = 5;
+    const PS_INSIDEFRAME: u32 = 6;
+    let style = if iStyle as i32 > PS_INSIDEFRAME as i32 || (iStyle as i32) < 0 {
+        0
+    } else {
+        iStyle
+    };
+    if style == PS_NULL {
+        return GetStockObject(_ctx, Ok(GetStockObjectArg::NULL_PEN));
+    }
+    if style != 0 || cWidth > 1 {
+        crate::faked::faked!(
+            kind: "flag",
+            "gdi32",
+            "CreatePen style other than PS_SOLID, or wider than 1: drawn solid, 1 pixel wide"
+        );
+    }
     let pen = Pen(color);
     gdi32::lock().objects.add(Object::Pen(pen))
 }
@@ -30,8 +45,8 @@ pub enum Object {
     Bitmap(Arc<Bitmap>),
     Brush(Brush),
     Pen(Pen),
-    /// Text isn't drawn; fonts only need to exist.
-    Font,
+    /// A font: its LOGFONTW (text.rs).
+    Font(Box<gdi32::LogFontW>),
     /// A logical palette: its PALETTEENTRYs (red, green, blue, flags; little-endian u32s). It
     /// only holds colors: an 8-bit game's screen palette is DirectDraw's.
     Palette(Vec<u32>),
@@ -56,30 +71,89 @@ pub struct BITMAP {
     bmBits: u32,
 }
 
-#[win32_derive::dllexport]
-pub fn GetObjectA(ctx: &mut Context, handle: HGDIOBJ, size: u32, lpOut: Ptr<BITMAP>) -> u32 {
-    let state = gdi32::lock();
-    // A bitmap's BITMAP (a DIBSECTION's leading BITMAP for a larger buffer); other objects
-    // aren't described (0, as for an invalid handle).
-    let Some(Object::Bitmap(bitmap)) = state.objects.get(handle) else {
-        log::warn!("GetObjectA({handle:?}): not a bitmap");
-        return 0;
-    };
-    let size = std::mem::size_of::<BITMAP>() as u32;
-    if lpOut.addr == 0 {
-        return size;
+/// A bitmap's GetObject answer: BITMAP (24 bytes), or for a DIB section and a buffer of at
+/// least sizeof(DIBSECTION) (84 bytes) the DIBSECTION: BITMAP, BITMAPINFOHEADER,
+/// dsBitfields[3], dshSection, dsOffset.
+// Wine: dlls/win32u/bitmap.c BITMAP_GetObject (a DDB: bmBits NULL, rows 2-byte aligned) and
+// dlls/win32u/dib.c DIB_GetObject (a DIB section: its bits, rows 4-byte aligned, biHeight as
+// a positive number). A buffer smaller than a BITMAP gets nothing (0).
+fn bitmap_object(bitmap: &crate::bitmap_format::Bitmap, count: u32, out: u32) -> (u32, Vec<u8>) {
+    const BITMAP_SIZE: u32 = 24;
+    const DIBSECTION_SIZE: u32 = 84;
+    if out == 0 {
+        return (BITMAP_SIZE, Vec::new());
     }
-    let fields = BITMAP {
-        bmType: 0,
-        bmWidth: bitmap.width,
-        bmHeight: bitmap.height,
-        bmWidthBytes: 0,
-        bmPlanes: 0,
-        bmBitsPixel: bitmap.bit_count as u16,
-        bmBits: 0,
+    if count < BITMAP_SIZE {
+        return (0, Vec::new());
+    }
+    let bpp = bitmap.bit_count as u32;
+    let row_bits = bitmap.width.saturating_mul(bpp);
+    let stride = if bitmap.dib {
+        (row_bits.saturating_add(31) >> 5).saturating_mul(4)
+    } else {
+        (row_bits.saturating_add(15) >> 4).saturating_mul(2)
     };
-    lpOut.write(&mut ctx.memory, fields).unwrap();
-    size
+    let mut v = Vec::with_capacity(DIBSECTION_SIZE as usize);
+    let put = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
+    put(&mut v, 0); // bmType
+    put(&mut v, bitmap.width);
+    put(&mut v, bitmap.height);
+    put(&mut v, stride);
+    v.extend_from_slice(&1u16.to_le_bytes()); // bmPlanes
+    v.extend_from_slice(&(bpp as u16).to_le_bytes());
+    put(&mut v, if bitmap.dib { bitmap.pixels } else { 0 });
+    if !bitmap.dib || count < DIBSECTION_SIZE {
+        return (BITMAP_SIZE, v);
+    }
+    // BITMAPINFOHEADER
+    put(&mut v, 40);
+    put(&mut v, bitmap.width);
+    put(&mut v, bitmap.height);
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&(bpp as u16).to_le_bytes());
+    let bitfields = bpp == 16 && bitmap.masks != crate::bitmap_format::MASKS_555;
+    put(&mut v, if bitfields { 3 } else { 0 }); // biCompression: BI_BITFIELDS or BI_RGB
+    put(&mut v, stride.saturating_mul(bitmap.height)); // biSizeImage
+    put(&mut v, 0);
+    put(&mut v, 0);
+    put(&mut v, bitmap.palette.len() as u32); // biClrUsed
+    put(&mut v, 0);
+    for m in if bitfields { bitmap.masks } else { [0; 3] } {
+        put(&mut v, m);
+    }
+    put(&mut v, 0); // dshSection: not from a file mapping
+    put(&mut v, 0); // dsOffset
+    (DIBSECTION_SIZE, v)
+}
+
+fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32, ansi: bool) -> u32 {
+    let state = gdi32::lock();
+    // Bitmaps and fonts are described; other objects aren't yet (0, as for an invalid handle).
+    let (ret, bytes) = match state.objects.get(handle) {
+        Some(Object::Bitmap(bitmap)) => bitmap_object(bitmap, count, out),
+        Some(Object::Font(raw)) => gdi32::font_object(raw, count, out, ansi),
+        _ => {
+            crate::faked::faked!("gdi32", "GetObject of a pen, brush or palette: 0");
+            return 0;
+        }
+    };
+    drop(state);
+    if !bytes.is_empty() && !crate::guest::write_bytes(&mut ctx.memory, out, &bytes) {
+        return 0;
+    }
+    ret
+}
+
+// Wine: dlls/gdi32/objects.c GetObjectA (as GetObjectW but for fonts' LOGFONTA)
+#[win32_derive::dllexport]
+pub fn GetObjectA(ctx: &mut Context, handle: HGDIOBJ, c: i32, pv: u32) -> u32 {
+    get_object(ctx, handle, c.max(0) as u32, pv, true)
+}
+
+// Wine: dlls/gdi32/objects.c GetObjectW
+#[win32_derive::dllexport]
+pub fn GetObjectW(ctx: &mut Context, handle: HGDIOBJ, c: i32, pv: u32) -> u32 {
+    get_object(ctx, handle, c.max(0) as u32, pv, false)
 }
 
 #[derive(Debug, win32_derive::ABIEnum)]
@@ -123,20 +197,35 @@ pub fn GetStockObject(_ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> 
         BLACK_BRUSH => Object::Brush(Brush(COLORREF::from_rgb(0x00, 0x00, 0x00))),
         WHITE_PEN => Object::Pen(Pen(COLORREF::from_rgb(0xff, 0xff, 0xff))),
         BLACK_PEN | NULL_PEN | DC_PEN => Object::Pen(Pen(COLORREF::from_rgb(0, 0, 0))),
-        _ => Object::Font, // the fonts, and DEFAULT_PALETTE
+        DEFAULT_PALETTE => return default_palette(),
+        // The fonts: the same handle each time. Wine: dlls/win32u/gdiobj.c init_gdi_objects
+        OEM_FIXED_FONT | ANSI_FIXED_FONT | ANSI_VAR_FONT | SYSTEM_FONT | DEVICE_DEFAULT_FONT
+        | SYSTEM_FIXED_FONT | DEFAULT_GUI_FONT => {
+            return gdi32::stock_font(&mut gdi32::lock(), i as u32);
+        }
     };
     gdi32::lock().objects.add(object)
 }
 
 #[win32_derive::dllexport]
 pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
+    // Wine: dlls/gdi32/objects.c SelectObject: an unknown DC is NULL with ERROR_INVALID_HANDLE
+    // (gdi32/dc.c get_dc_attr); an unknown object selects nothing (NULL).
+    let state = &mut *gdi32::lock();
+    if state.dcs.get(hdc).is_none() {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return HGDIOBJ::null();
+    }
     if h.is_null_or_invalid() {
         log::warn!("SelectObject: ignoring null select, likely from a prior stub");
         return HGDIOBJ::null();
     }
-    let state = &mut *gdi32::lock();
-    let dc = state.dcs.get_mut(hdc).unwrap();
-    let object = state.objects.get(h).unwrap();
+    if let Some(Object::Font(_)) = state.objects.get(h) {
+        return gdi32::select_font(state, hdc, h);
+    }
+    let (Some(dc), Some(object)) = (state.dcs.get_mut(hdc), state.objects.get(h)) else {
+        return HGDIOBJ::null();
+    };
     match object {
         Object::Bitmap(bitmap) => {
             let prev = dc.bitmap.0;
@@ -148,8 +237,9 @@ pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
             dc.pen = (h, pen.clone());
             prev
         }
-        // Brushes and fonts don't affect anything drawn here.
-        Object::Brush(_) | Object::Font => HGDIOBJ::null(),
+        // Brushes don't affect anything drawn here.
+        Object::Brush(_) => HGDIOBJ::null(),
+        Object::Font(_) => HGDIOBJ::null(), // select_font, above
         // SelectPalette selects palettes.
         Object::Palette(_) => HGDIOBJ::null(),
     }
@@ -257,4 +347,36 @@ pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: b
 #[win32_derive::dllexport]
 pub fn RealizePalette(_ctx: &mut Context, _hdc: HDC) -> u32 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bitmap_object;
+    use crate::bitmap_format::Bitmap;
+
+    fn u32_at(v: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(v[at..at + 4].try_into().unwrap())
+    }
+
+    /// Wine's gdi32 bitmap.c test_dib_info: a DIB section's BITMAP has its bits and 4-byte
+    /// rows; a DDB's has no bits and 2-byte rows; a DIBSECTION for an 84-byte buffer.
+    #[test]
+    fn get_object_bitmaps_as_wine() {
+        let mut dib = Bitmap::new_simple(3, 5, 0x1000);
+        dib.bit_count = 24;
+        dib.dib = true;
+        let (n, v) = bitmap_object(&dib, 24, 0x2000);
+        assert_eq!((n, v.len()), (24, 24));
+        assert_eq!((u32_at(&v, 4), u32_at(&v, 8), u32_at(&v, 12)), (3, 5, 12));
+        assert_eq!(u32_at(&v, 20), 0x1000);
+        let (n, v) = bitmap_object(&dib, 84, 0x2000);
+        assert_eq!((n, v.len()), (84, 84));
+        assert_eq!((u32_at(&v, 24), u32_at(&v, 32)), (40, 5));
+        assert_eq!(u32_at(&v, 44), 60); // biSizeImage
+        let ddb = Bitmap::new_simple(3, 5, 0x1000);
+        let (n, v) = bitmap_object(&ddb, 84, 0x2000);
+        assert_eq!((n, u32_at(&v, 12), u32_at(&v, 20)), (24, 12, 0));
+        assert_eq!(bitmap_object(&ddb, 23, 0x2000).0, 0);
+        assert_eq!(bitmap_object(&ddb, 0, 0).0, 24);
+    }
 }

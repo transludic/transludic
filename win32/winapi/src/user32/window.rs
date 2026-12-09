@@ -187,6 +187,20 @@ pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height
     window.show_pixels(ctx);
 }
 
+/// The scripted wait's pixel (`script::pixel_wanted`) in a presented frame.
+fn probe_pixel(pixels: &[u8], width: u32, height: u32, (x, y): (u32, u32)) {
+    if x >= width || y >= height {
+        return;
+    }
+    let at = (y as usize)
+        .checked_mul(width as usize)
+        .and_then(|i| i.checked_add(x as usize))
+        .and_then(|i| i.checked_mul(4));
+    if let Some([r, g, b, ..]) = at.and_then(|i| pixels.get(i..)) {
+        super::script::pixel_seen(u32::from(*r) << 16 | u32::from(*g) << 8 | u32::from(*b));
+    }
+}
+
 /// THESEUS_SHOT_DIR=<dir> (native runs): write every THESEUS_SHOT_EVERY-th presented frame
 /// (default 250) to <dir>/frame-NNNNN.ppm, for looking at headless runs.
 /// `rgba` is only called for a frame that is dumped (8-bit surfaces reach the host as indices).
@@ -197,19 +211,24 @@ pub(crate) fn dump_frame<'a>(
 ) {
     use std::sync::atomic::Ordering;
     let n = super::script::FRAMES.fetch_add(1, Ordering::Relaxed);
+    crate::interp::cold_report();
+    // A scripted step waiting for a pixel (THESEUS_INPUT until/tapuntil, or a bot step's
+    // input) looks at every other frame.
+    let probe = super::script::pixel_wanted().filter(|_| n % 2 == 0);
     // The test bots (bot.rs) count frames here and look at the ones that end a step.
     if crate::bot::on() {
-        if crate::bot::wants_frame() {
+        let wanted = crate::bot::wants_frame();
+        if wanted || probe.is_some() {
             let pixels = rgba();
-            crate::bot::frame(width, height, pixels.as_deref());
+            if let (Some(px), Some(at)) = (pixels.as_deref(), probe) {
+                probe_pixel(px, width, height, at);
+            }
+            crate::bot::frame(width, height, pixels.as_deref().filter(|_| wanted));
         } else {
             crate::bot::frame(width, height, None);
         }
         return;
     }
-    // A scripted step waiting for a pixel (THESEUS_INPUT until/tapuntil) looks at every other
-    // frame.
-    let probe = super::script::pixel_wanted().filter(|_| n % 2 == 0);
     let dir = std::env::var("THESEUS_SHOT_DIR").ok();
     let every = std::env::var("THESEUS_SHOT_EVERY")
         .ok()
@@ -236,13 +255,8 @@ pub(crate) fn dump_frame<'a>(
             log::warn!("frame {n}: {}% near-white", white * 100 / total);
         }
     }
-    if let Some((x, y)) = probe.filter(|&(x, y)| x < width && y < height) {
-        let i = (y * width + x) as usize * 4;
-        if let Some(p) = pixels.get(i..i + 3) {
-            super::script::pixel_seen(
-                u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]),
-            );
-        }
+    if let Some(at) = probe {
+        probe_pixel(&pixels, width, height, at);
     }
     let Some(dir) = dir.filter(|_| shot) else {
         return;
@@ -619,20 +633,30 @@ pub fn RegisterClassW(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
     if super::wnd::class_windows() {
         return super::wnd::register_class(ctx, lpWndClass.addr, true);
     }
-    let wndclass = lpWndClass.read(&ctx.memory).unwrap();
+    // Wine: dlls/user32/class.c RegisterClassW reads *wc (a bad pointer faults:
+    // guest::bad_pointer).
+    let Some(wndclass) = lpWndClass.read(&ctx.memory) else {
+        crate::guest::bad_pointer("RegisterClass", lpWndClass.addr);
+        return 0;
+    };
     let background = if wndclass.hbrBackground.is_null() {
         None
     } else if wndclass.hbrBackground.to_raw() < 32 {
         let color = COLOR::from_abi(wndclass.hbrBackground.to_raw());
         Some(Brush(color.to_colorref()))
     } else {
-        Some(
-            gdi32::lock()
-                .objects
-                .get(wndclass.hbrBackground)
-                .unwrap()
-                .unwrap_brush(),
-        )
+        // Wine keeps hbrBackground as given (win32u class.c): a handle that isn't a brush
+        // erases nothing (NtGdiFillRgn with it fails), so no background here.
+        match gdi32::lock().objects.get(wndclass.hbrBackground) {
+            Some(gdi32::Object::Brush(brush)) => Some(brush.clone()),
+            _ => {
+                log::warn!(
+                    "RegisterClass: hbrBackground {:?} isn't a brush: no background",
+                    wndclass.hbrBackground
+                );
+                None
+            }
+        }
     };
     state().register_class(WndClass {
         wndproc: ctx.indirect32(wndclass.lpfnWndProc),
@@ -652,6 +676,12 @@ pub struct PAINTSTRUCT {
 
 #[win32_derive::dllexport]
 pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> HDC {
+    // Wine: dlls/win32u/dce.c NtUserBeginPaint stores *ps (a bad pointer faults:
+    // guest::bad_pointer); checked before anything is painted.
+    if !lpPaint.valid(&ctx.memory) {
+        crate::guest::bad_pointer("BeginPaint", lpPaint.addr);
+        return HDC::null();
+    }
     let window = state().window.borrow();
     let mut window = window.as_ref().unwrap().borrow_mut();
 
@@ -673,31 +703,37 @@ pub fn BeginPaint(ctx: &mut Context, hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> H
     drop(window);
 
     let hdc = GetDC(ctx, hWnd);
-    lpPaint
-        .write(
-            &mut ctx.memory,
-            PAINTSTRUCT {
-                hdc,
-                fErase: wndclass.background.is_none() as u32,
-                rcPaint,
-                reserved: [0; 10],
-            },
-        )
-        .unwrap();
+    let paint = PAINTSTRUCT {
+        hdc,
+        fErase: wndclass.background.is_none() as u32,
+        rcPaint,
+        reserved: [0; 10],
+    };
+    let _ = lpPaint.write(&mut ctx.memory, paint); // (valid: checked above)
     hdc
 }
 
 #[win32_derive::dllexport]
 pub fn EndPaint(ctx: &mut Context, _hWnd: HWND, lpPaint: Ptr<PAINTSTRUCT>) -> bool {
+    // Wine: dlls/win32u/dce.c NtUserEndPaint: NULL is FALSE; it reads ps->hdc (a bad pointer
+    // faults: guest::bad_pointer).
+    if lpPaint.addr == 0 {
+        return false;
+    }
+    let Some(paint) = lpPaint.read(&ctx.memory) else {
+        crate::guest::bad_pointer("EndPaint", lpPaint.addr);
+        return false;
+    };
     let window = state().window.borrow();
     let mut window = window.as_ref().unwrap().borrow_mut();
-    let paint = lpPaint.read(&ctx.memory).unwrap();
     gdi32::lock().release_dc(paint.hdc);
     window.dirty = false;
     window.flush(ctx);
     true
 }
 
+// Wine: dlls/user32/painting.c GetDC (win32u dce.c NtUserGetDCEx): a DC drawing into the
+// window's surface, which ReleaseDC (or a message wait, flush_window_surfaces) shows.
 #[win32_derive::dllexport]
 pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
     if hWnd.is_null() || hWnd.to_raw() == DESKTOP_HWND {
@@ -715,17 +751,21 @@ pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
 
     let mut lock = gdi32::lock();
     let (hbitmap, bitmap) = lock.new_bitmap_handle(bitmap);
-    let dc = DC::new(hbitmap, bitmap);
-    // dc.hwnd = Some(hWnd);
+    let mut dc = DC::new(hbitmap, bitmap);
+    dc.hwnd = hWnd.to_raw();
     lock.dcs.add(dc)
 }
 
 #[win32_derive::dllexport]
 pub fn ReleaseDC(ctx: &mut Context, hWnd: HWND, hDC: HDC) -> i32 {
-    if !hWnd.is_null() {
+    // The screen's DC (GetDC of 0 or the desktop) is a memory DC with no window to show: Deus
+    // Ex's launcher releases one before it has a window (it panicked unwrapping the missing
+    // window). Wine: dlls/win32u/dce.c release_dc (1 for a DC in use; ours is always 1).
+    if !hWnd.is_null() && hWnd.to_raw() != DESKTOP_HWND {
         let window = user32::state().window.borrow();
-        let mut window = window.as_ref().unwrap().borrow_mut();
-        window.flush(ctx);
+        if let Some(window) = window.as_ref() {
+            window.borrow_mut().flush(ctx);
+        }
     }
     gdi32::lock().release_dc(hDC);
     1 // success
@@ -940,10 +980,25 @@ pub fn MapWindowPoints(
     let to = window_origin(hWndTo);
     let delta = from.sub(to);
 
+    // Wine: dlls/user32/win.c MapWindowPoints updates each of the points (a bad pointer faults:
+    // guest::bad_pointer, which MSDN's failure value 0 reports). The whole array is checked
+    // first, so a failed call changes none.
+    let len = (cPoints as usize).checked_mul(std::mem::size_of::<POINT>());
+    if cPoints != 0
+        && (lpPoints.addr < 0x1000
+            || len
+                .and_then(|n| crate::guest::bytes(&ctx.memory, lpPoints.addr, n))
+                .is_none())
+    {
+        crate::guest::bad_pointer("MapWindowPoints", lpPoints.addr);
+        return 0;
+    }
     let mut points = lpPoints;
     for _ in 0..cPoints {
-        let point = points.read(&ctx.memory).unwrap();
-        points.write(&mut ctx.memory, point.add(delta)).unwrap();
+        // (Valid: checked above.)
+        if let Some(point) = points.read(&ctx.memory) {
+            let _ = points.write(&mut ctx.memory, point.add(delta));
+        }
         points.advance();
     }
 

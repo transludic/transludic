@@ -6,7 +6,7 @@ use super::types::*;
 use crate::{
     RECT,
     ddraw::{GUID, ddraw1, ddraw7, state},
-    kernel32,
+    gdi32, kernel32,
     user32::{self, HWND},
 };
 
@@ -492,6 +492,88 @@ pub struct Palette {
     pub entries: Vec<PALETTEENTRY>,
 }
 
+/// The surfaces that have a DC out (GetDC until ReleaseDC), and the DC.
+static SURFACE_DCS: std::sync::Mutex<Vec<(u32, gdi32::HDC)>> = std::sync::Mutex::new(Vec::new());
+
+/// A surface's pixels as a GDI bitmap in its own format (wined3d texture_get_dc makes a DIB
+/// section of the texture's format): 8-bit with its palette, 16-bit RGB565, else 32-bit RGBA.
+fn surface_bitmap(surface: &Surface, pixels: u32) -> gdi32::Bitmap {
+    let mut bmp = gdi32::Bitmap::new_simple(surface.width, surface.height, pixels);
+    match surface.bytes_per_pixel {
+        1 => {
+            bmp.bit_count = 8;
+            bmp.palette = surface
+                .palette
+                .as_ref()
+                .map(|p| {
+                    p.borrow()
+                        .entries
+                        .iter()
+                        .map(|e| gdi32::COLORREF::from_rgb(e.peRed, e.peGreen, e.peBlue))
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        2 => {
+            bmp.bit_count = 16;
+            bmp.masks = [0xf800, 0x07e0, 0x001f];
+        }
+        _ => {}
+    }
+    bmp
+}
+
+/// IDirectDrawSurface*::GetDC: a DC over the surface's memory, until ReleaseDC. Wine:
+/// dlls/ddraw/surface.c ddraw_surface7_GetDC (NULL: DDERR_INVALIDPARAMS; a second one:
+/// DDERR_DCALREADYCREATED; the 8-bit palette applied to the DC).
+pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
+    if lphdc == 0 {
+        return DD::ERR_INVALIDPARAMS;
+    }
+    let mut dcs = SURFACE_DCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if dcs.iter().any(|&(s, _)| s == this) {
+        return DD::ERR_DCALREADYCREATED;
+    }
+    let surfaces = state().surf.borrow_mut();
+    let Some(surface) = surfaces.get(&this) else {
+        return DD::ERR_INVALIDPARAMS;
+    };
+    let mut surface = surface.borrow_mut();
+    let pixels = surface.lock(&mut ctx.memory);
+    let bmp = surface_bitmap(&surface, pixels);
+    if bmp.bit_count == 8 && bmp.palette.is_empty() {
+        crate::faked::faked!(
+            "ddraw",
+            "GetDC of an 8-bit surface without a palette: drawn with black"
+        );
+    }
+    let hdc = gdi32::lock().new_memory_dc(bmp);
+    ctx.memory.write(lphdc, hdc.to_raw());
+    dcs.push((this, hdc));
+    DD::OK
+}
+
+/// IDirectDrawSurface*::ReleaseDC: what was drawn goes to the surface (and the screen for the
+/// primary, as Unlock). Wine: dlls/ddraw/surface.c ddraw_surface7_ReleaseDC (no DC out:
+/// DDERR_NODC).
+pub fn release_dc(ctx: &mut Context, this: u32, hdc: gdi32::HDC) -> DD {
+    let mut dcs = SURFACE_DCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(at) = dcs.iter().position(|&(s, _)| s == this) else {
+        return DD::ERR_NODC;
+    };
+    dcs.remove(at);
+    gdi32::lock().release_dc(hdc);
+    let surfaces = state().surf.borrow_mut();
+    if let Some(surface) = surfaces.get(&this) {
+        surface.borrow_mut().unlock(&mut ctx.memory);
+    }
+    DD::OK
+}
+
 /// The pixel format of a surface or display mode with this many bits per pixel: 8 is
 /// palettized, 16 is RGB565 (what Surface::to_rgba converts 2-byte pixels from), anything else
 /// the 32-bit format.
@@ -545,20 +627,15 @@ pub fn DirectDrawEnumerateExA(
     ctx: &mut Context,
     lpCallback: u32,
     lpContext: u32,
-    _dwFlags: u32,
+    dwFlags: u32,
 ) -> DD {
-    static STRINGS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-    let &(desc, name) = STRINGS.get_or_init(|| {
-        let mut put = |s: &[u8]| {
-            let a = crate::kernel32::lock()
-                .process_heap
-                .alloc(&mut ctx.memory, s.len() as u32 + 1);
-            ctx.memory[a..][..s.len()].copy_from_slice(s);
-            ctx.memory.write::<u8>(a + s.len() as u32, 0);
-            a
-        };
-        (put(b"Primary Display Driver"), put(b"display"))
-    });
+    // Wine: dlls/ddraw/main.c DirectDrawEnumerateExA: flags other than DDENUM_ATTACHED-
+    // SECONDARYDEVICES, DETACHEDSECONDARYDEVICES and NONDISPLAYDEVICES are invalid. (Secondary
+    // devices: there are none.)
+    if dwFlags & !0x7 != 0 {
+        return DD::ERR_INVALIDPARAMS;
+    }
+    let (desc, name) = enum_strings(ctx);
     ctx.call_guest(
         Cont(Context::enter_func, lpCallback),
         &[0, desc, name, lpContext, 0],
@@ -566,9 +643,60 @@ pub fn DirectDrawEnumerateExA(
     DD::OK
 }
 
+/// The enumerated device's description and driver name, in guest memory allocated once.
+fn enum_strings(ctx: &mut Context) -> (u32, u32) {
+    static STRINGS: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *STRINGS.get_or_init(|| {
+        // (Short constant strings: their lengths can't overflow.)
+        let mut put = |s: &[u8]| {
+            let len = (s.len() as u32).saturating_add(1);
+            let a = crate::kernel32::lock()
+                .process_heap
+                .alloc(&mut ctx.memory, len);
+            crate::guest::write_bytes(&mut ctx.memory, a, s);
+            crate::guest::write_bytes(&mut ctx.memory, a.wrapping_add(s.len() as u32), &[0]);
+            a
+        };
+        (put(b"Primary Display Driver"), put(b"display"))
+    })
+}
+
+// Wine: dlls/ddraw/main.c DirectDrawEnumerateA
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> DD {
+    let (desc, name) = enum_strings(ctx);
+    ctx.call_guest(
+        Cont(Context::enter_func, lpCallback),
+        &[0, desc, name, lpContext],
+    );
+    DD::OK
+}
+
+/// Not implemented on Windows. Wine: dlls/ddraw/main.c DirectDrawEnumerateW.
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateW(_ctx: &mut Context, lpCallback: u32, _lpContext: u32) -> DD {
+    if lpCallback == 0 {
+        DD::ERR_INVALIDPARAMS
+    } else {
+        DD::ERR_UNSUPPORTED
+    }
+}
+
+/// Not implemented on Windows. Wine: dlls/ddraw/main.c DirectDrawEnumerateExW.
+#[win32_derive::dllexport]
+pub fn DirectDrawEnumerateExW(
+    _ctx: &mut Context,
+    _lpCallback: u32,
+    _lpContext: u32,
+    _dwFlags: u32,
+) -> DD {
+    DD::ERR_UNSUPPORTED
+}
+
+// Wine: dlls/ddraw/main.c DirectDrawCreate (DDRAW_Create for IDirectDraw).
 #[win32_derive::dllexport]
 pub fn DirectDrawCreate(ctx: &mut Context, lpGUID: u32, lplpDD: u32, pUnkOuter: u32) -> DD {
-    DirectDrawCreateEx(ctx, lpGUID, lplpDD, 0, pUnkOuter)
+    create(ctx, lpGUID, lplpDD, None, pUnkOuter)
 }
 
 #[win32_derive::dllexport]
@@ -577,23 +705,39 @@ pub fn DirectDrawCreateEx(
     lpGuid: u32,
     lplpDD: u32,
     iid: u32,
-    _pUnkOuter: u32,
+    pUnkOuter: u32,
 ) -> DD {
-    assert!(lpGuid == 0);
-    let iid = if iid == 0 {
-        None
-    } else {
-        Some(ctx.memory.read::<GUID>(iid))
-    };
+    // Wine: dlls/ddraw/main.c DirectDrawCreateEx: only IDirectDraw7, else DDERR_INVALIDPARAMS.
+    let iid = crate::Ptr::<GUID>::new(iid).read(&ctx.memory);
+    if iid != Some(ddraw7::IID_IDirectDraw7) {
+        return DD::ERR_INVALIDPARAMS;
+    }
+    create(ctx, lpGuid, lplpDD, iid, pUnkOuter)
+}
 
+/// Wine: dlls/ddraw/main.c DDRAW_Create: the driver GUID picks a device type (any other value
+/// is the default HAL), *out is cleared first, and aggregation is refused.
+fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u32) -> DD {
+    if lplpDD != 0 {
+        ctx.memory.write(lplpDD, 0u32);
+    }
+    if outer != 0 {
+        return DD::CLASS_E_NOAGGREGATION;
+    }
     let addr: u32 = match iid {
         None => ddraw1::IDirectDraw::new(ctx),
-        Some(ddraw7::IID_IDirectDraw7) => ddraw7::IDirectDraw7::new(ctx),
-        _ => panic!(),
+        Some(_) => ddraw7::IDirectDraw7::new(ctx),
     };
 
     let mut ddraw = state().ddraw.borrow_mut();
-    assert!(ddraw.is_none());
+    if ddraw.is_some() {
+        // One DirectDraw object at a time (Release doesn't count references): a program that
+        // made one before, released or not, gets a new one in its place. Wine keeps each.
+        crate::faked::faked!(
+            "ddraw",
+            "a second DirectDraw object replaces the first (one object at a time)"
+        );
+    }
     *ddraw = Some(DirectDraw {
         addr,
         bytes_per_pixel: 4,
@@ -925,5 +1069,65 @@ mod tests {
         assert_eq!(pixel_format(8).dwRGBBitCount, 8);
         assert_eq!(pixel_format(8).dwFlags, 0x60);
         assert_eq!(pixel_format(32).dwRGBBitCount, 32);
+    }
+
+    /// GetDC hands out a DC over the surface in its own format (16-bit here, text drawn as
+    /// RGB565), once until ReleaseDC; Wine's errors for a second GetDC, a ReleaseDC without
+    /// one, and a NULL pointer.
+    #[test]
+    fn surface_get_dc_as_wine() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::surface_get_dc_as_wine"),
+            || {
+                let mut ctx = crate::test_util::context();
+                crate::gdi32::font::use_wine_fonts();
+                crate::user32::create_host_window("t", 640, 480);
+                let window = crate::user32::state().window.borrow().clone().unwrap();
+                let mut dd = DirectDraw {
+                    addr: 0x3000,
+                    bytes_per_pixel: 2,
+                    window: Some(window.clone()),
+                };
+                let params = SurfaceParams {
+                    is_primary: false,
+                    width: 32,
+                    height: 20,
+                    bytes_per_pixel: 2,
+                };
+                let surf = dd.create_one_surface(0x3100, &params);
+                const PIXELS: u32 = 0x9000;
+                surf.borrow_mut().pixels = Some(PIXELS);
+                crate::guest::bytes_mut(&mut ctx.memory, PIXELS, 32 * 20 * 2)
+                    .unwrap()
+                    .fill(0xff);
+                assert_eq!(
+                    get_dc(&mut ctx, 0x3100, 0) as u32,
+                    DD::ERR_INVALIDPARAMS as u32
+                );
+                assert_eq!(get_dc(&mut ctx, 0x3100, 0x2000) as u32, DD::OK as u32);
+                assert_eq!(
+                    get_dc(&mut ctx, 0x3100, 0x2004) as u32,
+                    DD::ERR_DCALREADYCREATED as u32
+                );
+                let hdc = gdi32::HDC::from_raw(ctx.memory.read::<u32>(0x2000));
+                gdi32::SetBkMode(&mut ctx, hdc, 1);
+                let h: Vec<u8> = "H".encode_utf16().flat_map(u16::to_le_bytes).collect();
+                crate::guest::write_bytes(&mut ctx.memory, 0x2100, &h);
+                assert!(gdi32::TextOutW(&mut ctx, hdc, 0, 0, 0x2100, 1));
+                assert_eq!(release_dc(&mut ctx, 0x3100, hdc) as u32, DD::OK as u32);
+                assert_eq!(
+                    release_dc(&mut ctx, 0x3100, hdc) as u32,
+                    DD::ERR_NODC as u32
+                );
+                let px = crate::guest::bytes(&ctx.memory, PIXELS, 32 * 20 * 2).unwrap();
+                let black = px.chunks_exact(2).filter(|p| *p == [0, 0]).count();
+                let other = px
+                    .chunks_exact(2)
+                    .filter(|p| *p != [0, 0] && *p != [0xff, 0xff])
+                    .count();
+                assert!(black > 10, "ink {black}");
+                assert_eq!(other, 0, "1-bit text, 16-bit pixels");
+            },
+        );
     }
 }

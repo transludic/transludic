@@ -2361,8 +2361,13 @@ impl Gpu {
             ModKey::Vs(_, k) => {
                 // User clip planes, as they are (clip space), after the position fixup.
                 if k.clip != 0 {
-                    for (n, p) in st.clip_planes.iter().enumerate() {
-                        b[1 + n] = f4(*p);
+                    for (n, p) in st
+                        .clip_planes
+                        .iter()
+                        .take(super::MAX_CLIP_PLANES)
+                        .enumerate()
+                    {
+                        b[1 + n] = *p;
                     }
                 }
                 let n = (l.consts as usize).min(st.vs_const_f.len());
@@ -2427,8 +2432,13 @@ impl Gpu {
                 // of the fixed-function pipeline)
                 if k.clip != 0 && size >= vs::CLIP_SIZE {
                     let it = transpose(&invert(&view).unwrap_or(ident));
-                    for (n, p) in st.clip_planes.iter().enumerate() {
-                        b[(vs::CLIP as usize) + n] = f4(transform4(&it, *p));
+                    for (n, p) in st
+                        .clip_planes
+                        .iter()
+                        .take(super::MAX_CLIP_PLANES)
+                        .enumerate()
+                    {
+                        b[(vs::CLIP as usize) + n] = f4(transform4(&it, p.map(f32::from_bits)));
                     }
                 }
                 b[vs::POINTSIZE as usize] = [
@@ -2574,6 +2584,20 @@ impl Backend for WebGpu {
             let (w, h) = crate::user32::host_window_size().unwrap_or((width, height));
             *g = Some(Gpu::new(w, h));
         }
+    }
+
+    /// The page's new device has none of the old one's objects (web/gpuloss.ts made a new player
+    /// for it): a new recorder, numbering them from the start, and every texture and buffer
+    /// filled from its guest copy when it's made again.
+    fn recreate(thread: u32, width: u32, height: u32) {
+        if let Ok(mut g) = GPU.lock() {
+            g.take();
+        }
+        Self::init(thread, width, height);
+    }
+
+    fn wait_idle() {
+        crate::webgpu::rec::wait_idle();
     }
 
     fn forget(this: u32) {

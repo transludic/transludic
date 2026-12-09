@@ -1,0 +1,115 @@
+//! Guest memory at guest-controlled addresses and lengths, without panicking: a range that
+//! isn't wholly inside the guest memory (or crosses a guest-fold boundary) is None, for the
+//! caller to fail as Windows' function would (an error code, NULL) instead of indexing past
+//! the memory. (On Windows such a range is an access violation inside the function, which
+//! programs don't rely on; Wine's functions mostly check the pointers they're handed.)
+
+use runtime::Memory;
+
+pub const ERROR_NOACCESS: u32 = 998;
+
+/// A call handed a guest pointer it can't use (the null page, or past the guest memory): on
+/// Windows, and in Wine's plain `*out = x` stores, an access violation inside the function; the
+/// NT kernel's checks of user buffers fail the call with STATUS_ACCESS_VIOLATION instead
+/// (ReadFile: FALSE, ERROR_NOACCESS). We have no guest access-violation path, so every such call
+/// fails like the kernel's check: the caller returns its failure value after this sets
+/// ERROR_NOACCESS. Logged per call site (its first 3 hits, then at powers of two) and counted
+/// as one faked feature: a game that wraps such a call in SEH and relies on the exception
+/// would behave differently; if telemetry ever shows one, a guest access-violation path is the
+/// real fix (coordinator, 2026-12-08).
+#[cold]
+#[track_caller]
+pub fn bad_pointer(call: &str, addr: u32) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SITES: Mutex<Option<HashMap<(&'static str, u32), u64>>> = Mutex::new(None);
+    let at = std::panic::Location::caller();
+    let n = {
+        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        let n = sites
+            .get_or_insert_with(HashMap::new)
+            .entry((at.file(), at.line()))
+            .or_insert(0);
+        *n = n.saturating_add(1);
+        *n
+    };
+    if n <= 3 || n.is_power_of_two() {
+        log::warn!(
+            "{call}: bad guest pointer {addr:#x} (hit {n} at {at}): the call fails with ERROR_NOACCESS"
+        );
+    }
+    crate::faked::faked!(
+        "guest",
+        "bad guest pointer: the call fails with ERROR_NOACCESS instead of an access violation (SEH around it isn't run)"
+    );
+    crate::kernel32::set_last_error(ERROR_NOACCESS);
+}
+
+/// The `len` bytes at guest address `addr`, if all of them are guest memory.
+pub fn bytes<'m>(mem: &'m Memory, addr: u32, len: usize) -> Option<&'m [u8]> {
+    let start = range(addr, len)?;
+    mem.bytes.get(start..start.checked_add(len)?)
+}
+
+/// The `len` bytes at guest address `addr`, writable, if all of them are guest memory.
+pub fn bytes_mut<'m>(mem: &'m mut Memory, addr: u32, len: usize) -> Option<&'m mut [u8]> {
+    let start = range(addr, len)?;
+    mem.bytes.get_mut(start..start.checked_add(len)?)
+}
+
+/// Copy `src` to guest address `addr`; false (nothing written) if it doesn't fit.
+pub fn write_bytes(mem: &mut Memory, addr: u32, src: &[u8]) -> bool {
+    match bytes_mut(mem, addr, src.len()) {
+        Some(dst) => {
+            // (The same length, by bytes_mut.)
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = *s;
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Copy `src` and a terminating nul to guest address `addr`; false (nothing written) if they
+/// don't fit.
+pub fn write_cstr(mem: &mut Memory, addr: u32, src: &[u8]) -> bool {
+    let Some(dst) = src.len().checked_add(1).and_then(|n| bytes_mut(mem, addr, n)) else {
+        return false;
+    };
+    // (dst is one byte longer than src: the text, then the nul the chain's end leaves.)
+    for (d, s) in dst.iter_mut().zip(src.iter().chain(std::iter::once(&0))) {
+        *d = *s;
+    }
+    true
+}
+
+/// Where `addr` is in the guest memory's bytes, if `len` bytes from it fold to one range.
+fn range(addr: u32, len: usize) -> Option<usize> {
+    let len32 = u32::try_from(len).ok()?;
+    if !runtime::folds_contiguous(addr, len32) {
+        return None;
+    }
+    addr.checked_add(len32.saturating_sub(1))?;
+    Some(runtime::fold(addr) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Inside the memory: the bytes; past its end, or wrapping past 4 GB: None.
+    #[test]
+    fn ranges() {
+        let mut ctx = crate::test_util::context();
+        let end = ctx.memory.bytes.len() as u32;
+        assert_eq!(bytes(&ctx.memory, 0x2000, 4).map(|b| b.len()), Some(4));
+        assert!(bytes(&ctx.memory, end - 4, 4).is_some());
+        assert!(bytes(&ctx.memory, end - 3, 4).is_none());
+        assert!(bytes(&ctx.memory, u32::MAX, 2).is_none());
+        assert!(bytes(&ctx.memory, end, 0).is_some_and(|b| b.is_empty()));
+        assert!(write_bytes(&mut ctx.memory, 0x2000, b"abc"));
+        assert_eq!(ctx.memory.read::<[u8; 3]>(0x2000), *b"abc");
+        assert!(!write_bytes(&mut ctx.memory, end - 2, b"abc"));
+    }
+}

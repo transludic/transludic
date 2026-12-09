@@ -24,6 +24,8 @@ pub(crate) const GUID_SysKeyboard: GUID = GUID((
 ));
 
 const DI_OK: u32 = 0;
+/// S_FALSE: the call changed nothing (a repeat Acquire). Wine: include/dinput.h.
+const DI_NOEFFECT: u32 = 1;
 /// More events were buffered than the app's buffer could hold.
 const DI_BUFFEROVERFLOW: u32 = 1;
 /// DirectInput reports plain win32 error codes as HRESULTs, which is what
@@ -203,31 +205,84 @@ pub enum DeviceKind {
 pub struct Device {
     pub kind: DeviceKind,
     pub acquired: bool,
+    /// Made by a DirectInput 3-7 object (see State::legacy): it reports DIDEVTYPE_* device
+    /// types, not DirectInput 8's DI8DEVTYPE_*.
+    pub legacy: bool,
+    /// A keyboard's GetDeviceState view (user32::KeyLatch): taps between its reads are seen.
+    pub latch: user32::KeyLatch,
+    /// SetEventNotification's event (0: none), set when the acquired device's state changes.
+    pub event: u32,
 }
 
 #[derive(Default)]
 pub struct State {
     /// Maps an IDirectInputDevice interface pointer to the device it represents.
     pub devices: HashMap<u32, Device>,
+    /// DirectInput 8 objects handed out for DirectInputCreateA (DirectInput 3 to 7): their
+    /// devices report the older device types, as Wine's dinput does for a version below 0x800.
+    pub legacy: std::collections::HashSet<u32>,
+}
+
+impl Device {
+    /// Acquire: a device that becomes acquired starts its latch from the presses so far (DI_OK);
+    /// one already acquired keeps it, and the call is DI_NOEFFECT (see
+    /// IDirectInputDevice::Acquire). Wine: dlls/dinput/device.c:483-484 dinput_device_Acquire.
+    pub fn acquire(&mut self, input: &user32::Input) -> u32 {
+        if self.acquired {
+            return DI_NOEFFECT;
+        }
+        self.latch.sync(input);
+        self.acquired = true;
+        DI_OK
+    }
+}
+
+/// DIDEVTYPE_KEYBOARD with DIDEVTYPEKEYBOARD_PCENH, DIDEVTYPE_MOUSE with
+/// DIDEVTYPEMOUSE_TRADITIONAL: what DirectInput 3 to 7 report (Wine's keyboard.c, mouse.c).
+pub const LEGACY_DEVTYPE_KEYBOARD: u32 = 3 | (4 << 8);
+pub const LEGACY_DEVTYPE_MOUSE: u32 = 2 | (2 << 8);
+
+/// Whether the device `this` belongs to a DirectInput 3-7 object (see State::legacy).
+pub fn is_legacy(this: u32) -> bool {
+    lock().devices.get(&this).is_some_and(|d| d.legacy)
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 type Lock = LockedState<State>;
 
-fn lock() -> Lock {
+pub(crate) fn lock() -> Lock {
     LockedState::from_or_init(&STATE, Default::default)
 }
 
 /// Make the interface pointer `this` (another DirectInput version's device, dinput8.rs) a
 /// device of `kind`, served by IDirectInputDevice's methods.
-pub fn register_device(this: u32, kind: DeviceKind) {
+pub fn register_device(this: u32, kind: DeviceKind, legacy: bool) {
     lock().devices.insert(
         this,
         Device {
             kind,
             acquired: false,
+            legacy,
+            latch: Default::default(),
+            event: 0,
         },
     );
+}
+
+/// The input state of `kind` changed (user32's queue took a key, button or motion): set the
+/// notification event of each acquired device of that kind.
+// Wine: dlls/dinput/keyboard.c keyboard_handle_event, mouse.c dinput_mouse_hook (SetEvent on
+// the device's hEvent when its state changed; the hooks only run while it is acquired).
+pub fn notify(kind: DeviceKind) {
+    let events: Vec<u32> = lock()
+        .devices
+        .values()
+        .filter(|d| d.kind == kind && d.acquired && d.event != 0)
+        .map(|d| d.event)
+        .collect();
+    for event in events {
+        kernel32::signal_event(crate::HANDLE::from_raw(event));
+    }
 }
 
 /// A new interface pointer on the translator's vtable (a single translated exe). A program
@@ -280,7 +335,11 @@ pub mod IDirectInput {
 
     pub fn new(ctx: &mut Context) -> u32 {
         match unsafe { VTABLE } {
-            0 => crate::dinput8::IDirectInput8::new(ctx),
+            0 => {
+                let di = crate::dinput8::IDirectInput8::new(ctx);
+                lock().legacy.insert(di);
+                di
+            }
             vtable => new_interface(ctx, vtable),
         }
     }
@@ -322,6 +381,7 @@ pub mod IDirectInput {
         0
     }
 
+    // Wine: dlls/dinput/ansi.c dinput7_a_CreateDevice (dinput7_CreateDevice)
     #[win32_derive::dllexport]
     pub fn CreateDevice(
         ctx: &mut Context,
@@ -330,7 +390,14 @@ pub mod IDirectInput {
         lplpDirectInputDevice: u32,
         _pUnkOuter: u32,
     ) -> u32 {
-        let guid = crate::Ptr::<GUID>::new(lpGUID).read(&ctx.memory).unwrap();
+        // Wine: dlls/dinput/dinput.c dinput7_CreateDeviceEx/dinput8_CreateDevice: a NULL guid is
+        // E_POINTER; a bad one faults (guest::bad_pointer: E_POINTER here too).
+        let Some(guid) = crate::Ptr::<GUID>::new(lpGUID).read(&ctx.memory) else {
+            if lpGUID != 0 {
+                crate::guest::bad_pointer("CreateDevice", lpGUID);
+            }
+            return 0x80004003; // E_POINTER
+        };
         let kind = if guid == GUID_SysKeyboard {
             DeviceKind::Keyboard
         } else if guid == GUID_SysMouse {
@@ -345,6 +412,9 @@ pub mod IDirectInput {
             Device {
                 kind,
                 acquired: false,
+                legacy: true,
+                latch: Default::default(),
+                event: 0,
             },
         );
         ctx.memory.write::<u32>(lplpDirectInputDevice, device);
@@ -476,14 +546,17 @@ pub mod IDirectInputDevice {
     }
 
     /// DIDEVCAPS { dwSize, dwFlags, dwDevType, dwAxes, dwButtons, dwPOVs, ... }: an attached
-    /// keyboard (DIDEVTYPE_KEYBOARD 3, 128 keys) or mouse (DIDEVTYPE_MOUSE 2, 3 axes, 4 buttons).
+    /// keyboard (LEGACY_DEVTYPE_KEYBOARD, 128 keys) or mouse (LEGACY_DEVTYPE_MOUSE, 3 axes, 4
+    /// buttons).
+    // Wine: dlls/dinput/device.c dinput_device_GetCapabilities (dwDevType by the object's version:
+    // keyboard.c, mouse.c)
     #[win32_derive::dllexport]
     pub fn GetCapabilities(ctx: &mut Context, this: u32, lpCaps: u32) -> u32 {
         let size = ctx.memory.read::<u32>(lpCaps).clamp(8, 44);
         ctx.memory[lpCaps + 4..][..size as usize - 4].fill(0);
         let (ty, axes, buttons) = match device(this).0 {
-            DeviceKind::Keyboard => (3 | (1 << 8), 0, 128),
-            DeviceKind::Mouse => (2 | (1 << 8), 3, 4),
+            DeviceKind::Keyboard => (LEGACY_DEVTYPE_KEYBOARD, 0, 128),
+            DeviceKind::Mouse => (LEGACY_DEVTYPE_MOUSE, 3, 4),
         };
         // DIDC_ATTACHED
         for (off, v) in [(4, 1), (8, ty), (12, axes), (16, buttons)] {
@@ -593,16 +666,30 @@ pub mod IDirectInputDevice {
     }
 
     #[win32_derive::dllexport]
+    // Wine: dlls/dinput/device.c dinput_device_Acquire (an acquired device is left as it is),
+    // keyboard.c keyboard_acquire/keyboard_unacquire (the device sees keys only while acquired):
+    // the latch starts from the presses so far when the device becomes acquired, not at a repeat
+    // Acquire, which some programs make before every read; that repeat is DI_NOEFFECT, as
+    // Wine's (device.c:483-484).
     pub fn Acquire(_ctx: &mut Context, this: u32) -> u32 {
-        set_acquired(this, true);
+        let hr = match lock().devices.get_mut(&this) {
+            Some(device) => device.acquire(&user32::state().input.borrow()),
+            None => DI_OK,
+        };
         if device(this).0 == DeviceKind::Mouse {
             user32::state().input.borrow_mut().mouse.dinput = true;
         }
-        DI_OK
+        hr
     }
 
+    // provenance: wine-informed dlls/dinput/device.c dinput_device_Unacquire (LGPL-2.1-or-later)
+    // Wine: dlls/dinput/device.c dinput_device_Unacquire (a device that isn't acquired:
+    // DI_NOEFFECT; tests/device8.c test_sys_mouse checks it before the first Acquire)
     #[win32_derive::dllexport]
     pub fn Unacquire(_ctx: &mut Context, this: u32) -> u32 {
+        if !device(this).1 {
+            return DI_NOEFFECT;
+        }
         set_acquired(this, false);
         if device(this).0 == DeviceKind::Mouse {
             user32::state().input.borrow_mut().mouse.dinput = false;
@@ -610,11 +697,74 @@ pub mod IDirectInputDevice {
         DI_OK
     }
 
+    #[cfg(test)]
+    // provenance: wine-data dlls/dinput/tests/device8.c test_sys_mouse (its Acquire/Unacquire checks) (LGPL-2.1-or-later)
+    mod acquire_tests {
+        //! IDirectInputDevice::Acquire and Unacquire as Jedi Knight (DirectInput 3) calls them, in the
+        //! order Wine's dlls/dinput/tests/device8.c test_sys_mouse checks them: Unacquire before any
+        //! Acquire is DI_NOEFFECT, Acquire DI_OK, a repeat Acquire DI_NOEFFECT, Unacquire DI_OK, and
+        //! GetDeviceState after it DIERR_NOTACQUIRED (dinput_device_GetDeviceState). Expected values:
+        //! those checks (Wine's device.c dinput_device_Acquire/Unacquire).
+        use super::*;
+
+        const DI_OK: u32 = 0;
+        const DI_NOEFFECT: u32 = 1;
+
+        #[test]
+        fn acquire_unacquire_as_wine() {
+            crate::test_util::in_own_process(
+                concat!(module_path!(), "::acquire_unacquire_as_wine"),
+                || {
+                    let mut ctx = crate::test_util::context();
+                    let ctx = &mut ctx;
+                    for (this, kind) in
+                        [(0x5000, DeviceKind::Keyboard), (0x5100, DeviceKind::Mouse)]
+                    {
+                        super::super::lock().devices.insert(
+                            this,
+                            super::super::Device {
+                                kind,
+                                acquired: false,
+                                legacy: true,
+                                latch: Default::default(),
+                                event: 0,
+                            },
+                        );
+                        assert_eq!(
+                            Unacquire(ctx, this),
+                            DI_NOEFFECT,
+                            "{kind:?}: not acquired yet"
+                        );
+                        assert_eq!(Acquire(ctx, this), DI_OK, "{kind:?}");
+                        assert!(device(this).1);
+                        assert_eq!(
+                            Acquire(ctx, this),
+                            DI_NOEFFECT,
+                            "{kind:?}: already acquired"
+                        );
+                        assert_eq!(Unacquire(ctx, this), DI_OK, "{kind:?}");
+                        assert!(!device(this).1);
+                        assert_eq!(Unacquire(ctx, this), DI_NOEFFECT, "{kind:?}: again");
+                        assert_eq!(
+                            GetDeviceState(ctx, this, 256, 0x2000),
+                            super::super::DIERR_NOTACQUIRED,
+                            "{kind:?}: read after Unacquire"
+                        );
+                        assert_eq!(Acquire(ctx, this), DI_OK, "{kind:?}: reacquired");
+                    }
+                },
+            );
+        }
+    }
+
     /// Read immediate device state into the caller's buffer.
     ///
-    /// Keyboard: a byte array indexed by DIK scan code (0x80 = pressed).
+    /// Keyboard: a byte array indexed by DIK scan code (0x80 = pressed), with a key tapped since
+    /// this device's last read reported down for this read (user32::KeyLatch).
     /// Mouse: a DIMOUSESTATE — lX/lY/lZ relative to the last read, then one
-    /// byte per button.
+    /// byte per button, a button clicked since the last read reported down for this read
+    /// (user32::Mouse::pressed).
+    // Wine: dlls/dinput/device.c dinput_device_GetDeviceState; the tap latch is ours (KeyLatch).
     #[win32_derive::dllexport]
     pub fn GetDeviceState(ctx: &mut Context, this: u32, cbData: u32, lpvData: u32) -> u32 {
         let (kind, acquired) = device(this);
@@ -644,8 +794,13 @@ pub mod IDirectInputDevice {
         let mut input = user32::state().input.borrow_mut();
         match kind {
             DeviceKind::Keyboard => {
-                let keys = len.min(256);
-                buf[..keys].copy_from_slice(&input.dik_state()[..keys]);
+                let state = match lock().devices.get_mut(&this) {
+                    Some(device) => device.latch.read(&input, host::host().time()),
+                    None => *input.dik_state(),
+                };
+                for (byte, key) in buf.iter_mut().zip(state.iter()) {
+                    *byte = *key;
+                }
             }
             DeviceKind::Mouse => {
                 let ((dx, dy), buttons) = input.mouse.take_state();
@@ -699,10 +854,14 @@ pub mod IDirectInputDevice {
         if SEEN.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
             log::info!("dinput: the program reads the {kind:?} with GetDeviceData");
         }
+        // Wine: dlls/dinput/device.c dinput_device_GetDeviceData returns every queued event that
+        // fits; a read into an array here ends before a tap's release (user32 tap_split), which
+        // the next read returns. A flush (null array) takes them all.
         let (events, overflowed) = user32::state().input.borrow_mut().take_events(
             kind == DeviceKind::Keyboard,
             capacity,
             peek,
+            rgdod != 0,
         );
 
         if rgdod != 0 {
@@ -722,11 +881,33 @@ pub mod IDirectInputDevice {
             }
         }
         ctx.memory.write::<u32>(pdwInOut, events.len() as u32);
-        if !events.is_empty() {
-            log::debug!("dinput: {kind:?}: {} events", events.len());
+        if !events.is_empty() && log::log_enabled!(log::Level::Debug) {
+            // (Each event's offset/data@time: how a tap was split across reads, and when.)
+            let list: Vec<String> = events
+                .iter()
+                .map(|e| format!("{:x}/{:x}@{}", e.ofs, e.data, e.time))
+                .collect();
+            log::debug!(
+                "dinput: {kind:?}: {} events (of {capacity}): {} now {}",
+                events.len(),
+                list.join(" "),
+                host::host().time()
+            );
         }
 
-        if overflowed { DI_BUFFEROVERFLOW } else { DI_OK }
+        data_result(overflowed, is_legacy(this))
+    }
+
+    /// GetDeviceData's success code: DI_BUFFEROVERFLOW when events were dropped, but only for a
+    /// DirectInput 8 device.
+    // Wine: dlls/dinput/device.c dinput_device_GetDeviceData (DI_BUFFEROVERFLOW only when
+    // This->dinput->dwVersion == 0x0800; DI_OK for DirectInput 3 to 7).
+    pub fn data_result(overflowed: bool, legacy: bool) -> u32 {
+        if overflowed && !legacy {
+            DI_BUFFEROVERFLOW
+        } else {
+            DI_OK
+        }
     }
 
     #[win32_derive::dllexport]
@@ -734,8 +915,13 @@ pub mod IDirectInputDevice {
         DI_OK
     }
 
+    // Wine: dlls/dinput/device.c dinput_device_SetEventNotification (the handle is kept as it
+    // is; NULL turns notification off). See `notify`.
     #[win32_derive::dllexport]
-    pub fn SetEventNotification(_ctx: &mut Context, _this: u32, _hEvent: u32) -> u32 {
+    pub fn SetEventNotification(_ctx: &mut Context, this: u32, hEvent: u32) -> u32 {
+        if let Some(device) = lock().devices.get_mut(&this) {
+            device.event = hEvent;
+        }
         DI_OK
     }
 
@@ -842,5 +1028,52 @@ pub mod IDirectInputDevice {
     #[win32_derive::dllexport]
     pub fn SendDeviceData(_ctx: &mut Context, _this: u32) -> u32 {
         todo!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DI_BUFFEROVERFLOW only for a DirectInput 8 device (Wine's dwVersion == 0x0800).
+    #[test]
+    fn overflow_result_by_version() {
+        use IDirectInputDevice::data_result;
+        assert_eq!(data_result(true, false), DI_BUFFEROVERFLOW);
+        assert_eq!(data_result(true, true), DI_OK);
+        assert_eq!(data_result(false, false), DI_OK);
+    }
+
+    /// A tap, then Acquire again on the acquired device (some programs acquire before every
+    /// read): the next read still sees the tap. Acquired anew (after Unacquire), it doesn't.
+    #[test]
+    fn repeat_acquire_keeps_latch() {
+        let mut input = user32::Input::default();
+        let mut device = Device {
+            kind: DeviceKind::Keyboard,
+            acquired: false,
+            legacy: false,
+            latch: Default::default(),
+            event: 0,
+        };
+        assert_eq!(device.acquire(&input), DI_OK);
+        let key = host::KeyMessage {
+            scancode: 0x1e,
+            vkey: b'A',
+            extended: false,
+            repeat: false,
+            time: None,
+        };
+        input.on_key(&key, true);
+        input.on_key(&key, false);
+        // Wine: device.c:483-484, a repeat Acquire is DI_NOEFFECT.
+        assert_eq!(device.acquire(&input), DI_NOEFFECT);
+        let now = host::host().time();
+        assert_eq!(device.latch.read(&input, now)[0x1e], user32::KEY_DOWN);
+        input.on_key(&key, true);
+        input.on_key(&key, false);
+        device.acquired = false; // Unacquire
+        device.acquire(&input);
+        assert_eq!(device.latch.read(&input, now)[0x1e], 0);
     }
 }

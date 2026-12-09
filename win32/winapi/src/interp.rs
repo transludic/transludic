@@ -8,7 +8,7 @@
 //!   natively a `THESEUS_INTERP {"kind":"interp-entry","addr":..,"region":..}` line on stderr,
 //!   on the web the page's console and telemetry (web/testrun.ts). Regions: "image" (code tc
 //!   missed: feed it to tc's --entry-points-file; natively also THESEUS_MISSING_ADDRS=<file>),
-//!   "heap" (made at run time), "forced" (THESEUS_INTERP_FORCE).
+//!   "heap" (made at run time), "forced" (THESEUS_INTERP_FORCE), "cold" (THESEUS_COLD).
 //! - THESEUS_INTERP=0: off (dispatch panics on untranslated code, as without the feature).
 //!   THESEUS_INTERP_LOG=1: every entry and exit on stderr.
 //! - THESEUS_INTERP_FORCE=<list>: drop translated functions from the code map so that dispatch
@@ -57,7 +57,84 @@ pub fn configure() {
         log::info!("THESEUS_INTERP_FORCE: entries {entries:x?}, ranges {ranges:x?}, auto {auto:?}");
         set_force(entries, ranges, auto);
     }
+    configure_cold();
     set_report(report);
+}
+
+/// THESEUS_COLD=<file>: the program's cold functions (prune to profile, runtime cold.rs), their
+/// entry addresses in hex, one per line (web/wasm_split.py writes it with the cold module). Until
+/// the cold module is callable in a thread (cold_ready), the interpreter runs them there.
+/// Natively there's none: every cold function stays interpreted, which is how a pruned build's
+/// interpreter cost is measured with an ordinary one. Each interpreted entry at a cold address is
+/// counted: `cold_report` (every COLD_REPORT_FRAMES presented frames) reports the counts, through
+/// `host::report("cold")` (THESEUS_COLD lines natively; the page's console and telemetry) and,
+/// natively, as the file THESEUS_COLD_HITS=<file> ("<addr> <count>" lines, most first): the next
+/// build's keep list adds them (deusex-web tools/keep_funcs.py).
+fn configure_cold() {
+    let Some(path) = host::env_var("THESEUS_COLD") else {
+        return;
+    };
+    let text = match host::fs::read(&path) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => {
+            // Without the list cold code would be entered before its module is there.
+            log::error!("THESEUS_COLD: can't read {path}: {e}");
+            runtime::note_failure("cold-list", 0);
+            return;
+        }
+    };
+    let entries: Vec<u32> = text
+        .split_whitespace()
+        .filter_map(|w| u32::from_str_radix(w.trim_start_matches("0x"), 16).ok())
+        .collect();
+    log::info!("THESEUS_COLD: {} cold functions ({path})", entries.len());
+    runtime::set_cold(entries, cold_ready);
+}
+
+/// Whether the cold code is callable in this thread: its module is instantiated here, or it is
+/// fully downloaded and can be now (host code_module_ready; never waits on the network).
+fn cold_ready() -> bool {
+    static INDEX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    INDEX
+        .get_or_init(|| host::code_module_index("cold"))
+        .is_some_and(host::code_module_ready)
+}
+
+const COLD_REPORT_FRAMES: u64 = 600;
+
+/// A presented frame (user32 dump_frame, gdi32 SwapBuffers): every COLD_REPORT_FRAMES-th
+/// reports the interpreted entries at cold addresses, when there are new ones (configure_cold).
+pub(crate) fn cold_report() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let frame = FRAMES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if frame % COLD_REPORT_FRAMES != 0 || !runtime::cold_active() {
+        return;
+    }
+    let hits = runtime::cold_hits();
+    let total: u64 = hits.iter().map(|&(_, n)| n).sum();
+    if total == LAST.swap(total, Ordering::Relaxed) {
+        return;
+    }
+    let top: Vec<String> = hits
+        .iter()
+        .take(20)
+        .map(|(a, n)| format!(r#"["{a:#x}",{n}]"#))
+        .collect();
+    host::report(
+        "cold",
+        &format!(
+            r#"{{"kind":"cold-hits","frame":{frame},"addrs":{},"hits":{total},"top":[{}]}}"#,
+            hits.len(),
+            top.join(",")
+        ),
+    );
+    #[cfg(not(target_family = "wasm"))]
+    if let Ok(path) = std::env::var("THESEUS_COLD_HITS") {
+        let lines: String = hits.iter().map(|(a, n)| format!("{a:#x} {n}\n")).collect();
+        let _ = std::fs::write(path, lines);
+    }
 }
 
 fn report(addr: u32, region: &'static str) {

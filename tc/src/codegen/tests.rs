@@ -180,7 +180,7 @@ fn gen16_dos(bytes: &[u8]) -> String {
         module: Module::DOS(crate::DOSModule::default()),
         ..Default::default()
     };
-    let cg = CodeGen::new(&state, false, false, false);
+    let mut cg = CodeGen::new(&state, false, false, false);
     let iced =
         iced_x86::Decoder::with_ip(16, bytes, 0x100, iced_x86::DecoderOptions::NONE).decode();
     assert_eq!(iced.len(), bytes.len(), "{bytes:02x?} decodes as {iced}");
@@ -189,7 +189,6 @@ fn gen16_dos(bytes: &[u8]) -> String {
         iced,
         hint: None,
     };
-    let mut cg = cg;
     cg.gen_instr(&instr).unwrap();
     cg.buf.split_once('\n').unwrap().1.trim().to_string()
 }
@@ -202,4 +201,387 @@ fn smsw_pe_by_mode() {
     assert!(win.contains("0x33u16"), "{win}");
     let dos = gen16_dos(&[0x0f, 0x01, 0xe0]);
     assert!(dos.contains("0x32u16"), "{dos}");
+}
+
+/// Coverage builds: a block that loops on itself (emitted as a Rust `loop`) marks coverage, and
+/// so counts down the bots' preemption budget (runtime::cov_tick), on every iteration, not once
+/// before the loop: a spin on one block must still be preempted.
+#[test]
+fn coverage_mark_inside_a_self_loop() {
+    use crate::{Block, BlockType};
+    use std::collections::HashMap;
+    // 0x1000: inc eax; cmp eax, ecx; jne 0x1000 / 0x1005: ret
+    let code = [0x40u8, 0x39, 0xc8, 0x75, 0xfb, 0xc3];
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let decode = |state: &State, at: usize, len: usize| -> Vec<Instr> {
+        iced_x86::Decoder::with_ip(
+            32,
+            &code[at..at + len],
+            0x1000 + at as u64,
+            iced_x86::DecoderOptions::NONE,
+        )
+        .into_iter()
+        .map(|iced| Instr {
+            ip: state.module.local_addr(iced.ip32()),
+            iced,
+            hint: None,
+        })
+        .collect()
+    };
+    let loop_block = decode(&state, 0, 5);
+    let ret_block = decode(&state, 5, 1);
+    for (addr, instrs) in [(0x1000, loop_block), (0x1005, ret_block)] {
+        state.blocks.insert(
+            addr,
+            Block {
+                name: None,
+                ty: BlockType::Instrs(instrs),
+            },
+        );
+    }
+    let mut part = super::func::partition(&state.blocks, &state.jump_targets, 0x1000, &[]);
+    // The dispatcher form (`match pc`), where a self-looping block is a `loop` of its own: a
+    // chunk of a split function keeps it (structure.rs's labeled loops already mark inside).
+    part.split.insert(0x1000, 0x1000);
+    let mut cg = CodeGen::new(&state, false, true, false);
+    cg.coverage = Some(super::coverage::Coverage::new(
+        part.owner.keys().copied(),
+        &state.blocks,
+    ));
+    let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
+    cg.gen_function(f, &part, &state.blocks, &HashMap::new());
+    let text = &cg.buf;
+    let block = &text[text.find("0x1000 => {").expect(text)..];
+    let mark = block.find("cv(").expect(text);
+    let lp = block.find("loop {").expect(text);
+    assert!(
+        lp < mark,
+        "the coverage mark is outside the block's loop:\n{text}"
+    );
+}
+
+#[test]
+fn funcs_map() {
+    // One function of two blocks: `xor eax, eax; call $+5` and `ret 8`. The map gives its
+    // extent, the bytes its ret pops and that it calls.
+    use crate::{Block, BlockType, IP};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let block = |addr: u32, bytes: &[u8]| {
+        let instrs =
+            iced_x86::Decoder::with_ip(32, bytes, addr as u64, iced_x86::DecoderOptions::NONE)
+                .into_iter()
+                .map(|iced| Instr {
+                    ip: IP::Flat(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
+        Block {
+            name: None,
+            ty: BlockType::Instrs(instrs),
+        }
+    };
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
+    let mut blocks = HashMap::new();
+    blocks.insert(
+        0x1000,
+        block(0x1000, &[0x31, 0xc0, 0xe8, 0x00, 0x00, 0x00, 0x00]),
+    );
+    blocks.insert(0x1007, block(0x1007, &[0xc2, 0x08, 0x00]));
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        funcs: vec![super::func::Func {
+            entry: 0x1000,
+            blocks: BTreeSet::from([0x1000, 0x1007]),
+        }],
+        owner: BTreeMap::from([(0x1000, 0x1000), (0x1007, 0x1000)]),
+        emitted_blocks: 2,
+        split: HashMap::new(),
+    };
+    let dir = std::env::temp_dir().join(format!("tc-funcs-map-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    super::func::write_funcs_map(dir.to_str().unwrap(), &part, &blocks, &HashMap::new()).unwrap();
+    let text = std::fs::read_to_string(dir.join("funcs.map")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        text,
+        "# theseus funcs map 1\nS 1\nF 0x1000 0x1000 8 0 1 2\nb 0x1000 0x1007\nb 0x1007 0x100a\n"
+    );
+}
+
+#[test]
+fn fnstsw_top_with_static_stack() {
+    // fnstsw ax with the x87 stack in locals (depth 1): TOP is ctx's entry top less the depth,
+    // not 0 (a real x87 with one value pushed on an empty stack reads TOP = 7).
+    let s = gen32_fpu(&[0xdf, 0xe0], Some(1));
+    assert!(
+        s.contains("ctx.cpu.fpu.cc") && s.contains("wrapping_sub(1)") && s.contains("<< 11"),
+        "{s}"
+    );
+    // Dynamic stack: the runtime's status word, which includes TOP.
+    assert!(gen32_fpu(&[0xdf, 0xe0], None).contains("ctx.cpu.fpu.status()"));
+}
+
+/// The text tc generates for the instruction in `bytes`, decoded as 16-bit real-mode code at
+/// 0823:0100h in a DOS (MZ/COM) module.
+fn gen16(bytes: &[u8]) -> String {
+    let state = State {
+        module: Module::DOS(crate::DOSModule {
+            is_com: true,
+            psp_segment: 0x813,
+            load_segment: 0x823,
+            stack_segment: 0x823,
+            stack_pointer: 0xfffe,
+            entry_point: 0x100,
+            code_memory: 0..0x10000,
+        }),
+        ..Default::default()
+    };
+    let mut cg = CodeGen::new(&state, false, false, false);
+    let iced =
+        iced_x86::Decoder::with_ip(16, bytes, 0x100, iced_x86::DecoderOptions::NONE).decode();
+    assert_eq!(iced.len(), bytes.len(), "{bytes:02x?} decodes as {iced}");
+    let instr = Instr {
+        ip: state.module.local_addr(0x100),
+        iced,
+        hint: None,
+    };
+    cg.gen_instr(&instr).unwrap();
+    cg.buf.split_once('\n').unwrap().1.trim().to_string()
+}
+
+/// Port I/O in real-mode code: byte forms call dos::in_/out, word forms (`in ax,dx`, `out
+/// dx,ax`, `out 40h,ax`) dos::in16/out16 (each takes and returns the whole word; a byte call
+/// would not compile).
+#[test]
+fn real_mode_port_io_sizes() {
+    let in8 = gen16(&[0xec]); // in al,dx
+    assert!(
+        in8.contains("dos::in_(ctx, ") && !in8.contains("in16"),
+        "{in8}"
+    );
+    let in16 = gen16(&[0xed]); // in ax,dx
+    assert!(in16.contains("dos::in16(ctx, "), "{in16}");
+    assert!(in16.contains("set_ax(input)"), "{in16}");
+    let out8 = gen16(&[0xee]); // out dx,al
+    assert!(
+        out8.starts_with("dos::out(ctx, ") && out8.contains("get_al()"),
+        "{out8}"
+    );
+    let out16 = gen16(&[0xef]); // out dx,ax
+    assert!(
+        out16.starts_with("dos::out16(ctx, ") && out16.contains("get_ax()"),
+        "{out16}"
+    );
+    let out16i = gen16(&[0xe7, 0x40]); // out 40h,ax
+    assert_eq!(out16i, "dos::out16(ctx, 0x40u16, ctx.cpu.regs.get_ax());");
+    let in8i = gen16(&[0xe4, 0x60]); // in al,60h
+    assert!(in8i.contains("dos::in_(ctx, 0x60"), "{in8i}");
+}
+
+/// The interrupt flag in real-mode code (issue 497): cli/sti set runtime::dos's IF, which
+/// hardware interrupt delivery reads (Intel SDM CLI/STI); pushf/pushfd push it as bit 9 and
+/// popf/popfd restore it, so `pushf; cli; ...; popf` sections hold off the program's own IRQ
+/// handlers as on the CPU.
+#[test]
+fn real_mode_interrupt_flag() {
+    let cli = gen16(&[0xfa]);
+    assert!(cli.contains("runtime::dos::set_if_at(false, "), "{cli}");
+    let sti = gen16(&[0xfb]);
+    assert!(sti.contains("runtime::dos::set_if(true)"), "{sti}");
+    let pushf = gen16(&[0x9c]);
+    assert!(
+        pushf.contains("push16") && pushf.contains("runtime::dos::if_bit()"),
+        "{pushf}"
+    );
+    let popf = gen16(&[0x9d]);
+    assert!(
+        popf.contains("pop16") && popf.contains("set_if_at(popped_flags & 0x200 != 0"),
+        "{popf}"
+    );
+    let pushfd = gen16(&[0x66, 0x9c]);
+    assert!(pushfd.contains("runtime::dos::if_bit()"), "{pushfd}");
+    let popfd = gen16(&[0x66, 0x9d]);
+    assert!(
+        popfd.contains("set_if_at(popped_flags & 0x200 != 0"),
+        "{popfd}"
+    );
+}
+
+/// Blocks of 32-bit code, one per (address, bytes), decoded at their addresses.
+fn blocks32(code: &[(u32, &[u8])]) -> std::collections::HashMap<u32, crate::Block> {
+    code.iter()
+        .map(|&(addr, bytes)| {
+            let instrs =
+                iced_x86::Decoder::with_ip(32, bytes, addr as u64, iced_x86::DecoderOptions::NONE)
+                    .into_iter()
+                    .map(|iced| Instr {
+                        ip: crate::IP::Flat(iced.ip32()),
+                        iced,
+                        hint: None,
+                    })
+                    .collect();
+            (
+                addr,
+                crate::Block {
+                    name: None,
+                    ty: crate::BlockType::Instrs(instrs),
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn cold_functions_closure() {
+    // 0x1000 (the module entry): call 0x1010; ret. 0x1010, 0x1020, 0x1030: ret. 0x1040: a
+    // chunk split from 0x1020. Kept: 0x1030 only.
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
+    let blocks = blocks32(&[
+        (0x1000, &[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3]),
+        (0x1010, &[0xc3]),
+        (0x1020, &[0xc3]),
+        (0x1030, &[0xc3]),
+        (0x1040, &[0xc3]),
+    ]);
+    let entries = [0x1000, 0x1010, 0x1020, 0x1030, 0x1040];
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        funcs: entries
+            .iter()
+            .map(|&e| super::func::Func {
+                entry: e,
+                blocks: BTreeSet::from([e]),
+            })
+            .collect(),
+        owner: entries.iter().map(|&e| (e, e)).collect::<BTreeMap<_, _>>(),
+        emitted_blocks: entries.len(),
+        split: HashMap::from([(0x1040, 0x1020)]),
+    };
+    let cold = |keep: &[u32]| {
+        let keep: HashSet<u32> = keep.iter().copied().collect();
+        super::func::cold_functions(&part, &blocks, &HashMap::new(), &keep, 0x1000)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    // The entry and what it calls stay hot, as does the kept function; the unreached function
+    // and its chunk are cold together.
+    assert_eq!(cold(&[0x1030]), vec![0x1020, 0x1040]);
+    // Keeping a chunk keeps the function it belongs to.
+    assert_eq!(cold(&[0x1040]), vec![0x1030]);
+    // A guarded call site's targets count as named (guards.rs): 0x1000's call guards 0x1030.
+    let guards = HashMap::from([(0x1000, vec![0x1030])]);
+    let keep = HashSet::new();
+    let c: Vec<u32> = super::func::cold_functions(&part, &blocks, &guards, &keep, 0x1000)
+        .into_iter()
+        .collect();
+    assert_eq!(c, vec![0x1020, 0x1040]);
+    // A thunk (a lone jmp) is never cold, its target as cold as before: 0x1050 jumps to 0x1020.
+    let blocks = blocks32(&[
+        (0x1000, &[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3]),
+        (0x1010, &[0xc3]),
+        (0x1020, &[0xc3]),
+        (0x1030, &[0xc3]),
+        (0x1040, &[0xc3]),
+        (0x1050, &[0xeb, 0xce]),
+    ]);
+    let mut part = part;
+    part.funcs.push(super::func::Func {
+        entry: 0x1050,
+        blocks: BTreeSet::from([0x1050]),
+    });
+    part.owner.insert(0x1050, 0x1050);
+    let c: Vec<u32> = super::func::cold_functions(&part, &blocks, &HashMap::new(), &keep, 0x1000)
+        .into_iter()
+        .collect();
+    assert_eq!(c, vec![0x1020, 0x1030, 0x1040]);
+}
+
+/// gen_init of a layout DLL whose image is one header page and one section at 0x10000.
+fn gen_init_dll(tls: bool) -> (String, Option<Vec<u8>>) {
+    use crate::memory::Memory;
+    let base = 0x10000u32;
+    let mut mem = Memory::default();
+    mem.reserve("dll header".into(), base, 0x1000);
+    mem.reserve("dll .text".into(), base + 0x1000, 0x1000);
+    mem.write(base + 0x3c, 0x80u32);
+    mem.write(base + 0x80, 0x4550u32);
+    if tls {
+        mem.write(base + 0x80 + 24 + 96 + 9 * 8, base + 0x1800);
+    }
+    mem.write_bytes(base + 0x1000, &[0xc3, 0x90, 0x90]);
+    let module = |stem: &str, base: u32| crate::layout::LayoutModule {
+        file: format!("{stem}.dll"),
+        win_path: format!("C:\\{stem}.dll"),
+        stem: stem.into(),
+        base,
+        size: 0x2000,
+        exports: Default::default(),
+        ordinals: Default::default(),
+        imports: Vec::new(),
+        smc: false,
+    };
+    let layout = crate::layout::Layout {
+        modules: vec![module("exe", 0x400000), module("dll", base)],
+        bits: 32,
+        builtins: Default::default(),
+        layer: Default::default(),
+    };
+    let state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            image_base: base,
+            is_dll: true,
+            ..Default::default()
+        }),
+        mem,
+        layout: Some((layout, 1)),
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!("tc-split-image-{}-{tls}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cg = CodeGen::new(&state, false, false, false);
+    cg.gen_init(dir.to_str().unwrap()).unwrap();
+    let img = std::fs::read(dir.join("data/split.img")).ok();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (cg.buf.clone(), img)
+}
+
+#[test]
+fn split_image_init() {
+    let (text, img) = gen_init_dll(false);
+    // Each copy happens only without the feature; with it, the sections are registered for
+    // the loader, and their bytes are data/split.img in the same order.
+    assert_eq!(
+        text.matches("#[cfg(not(feature = \"split_image\"))]")
+            .count(),
+        2,
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "#[cfg(feature = \"split_image\")]\nruntime::split_image(0x10000, &[(0x10000, 0x1000),(0x11000, 0x1000),]);"
+        ),
+        "{text}"
+    );
+    let img = img.expect("data/split.img");
+    assert_eq!(img.len(), 0x2000);
+    assert_eq!(&img[0x80..0x84], b"PE\0\0");
+    assert_eq!(&img[0x1000..0x1003], &[0xc3, 0x90, 0x90]);
+    // A DLL with a TLS directory can't be split: the feature is a compile error, and the
+    // copies are unconditional.
+    let (text, img) = gen_init_dll(true);
+    assert!(img.is_none());
+    assert!(!text.contains("not(feature = \"split_image\")"), "{text}");
+    assert!(
+        text.contains("compile_error!(\"split_image: this DLL has a TLS directory"),
+        "{text}"
+    );
 }

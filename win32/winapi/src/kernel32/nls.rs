@@ -209,7 +209,7 @@ const CP1252_HIGH: [u16; 32] = [
 
 const CP_UTF8: u32 = 65001;
 
-fn cp1252_to_unicode(b: u8) -> u16 {
+pub(crate) fn cp1252_to_unicode(b: u8) -> u16 {
     match b {
         0x80..=0x9f => match CP1252_HIGH[(b - 0x80) as usize] {
             0 => b as u16,
@@ -219,7 +219,7 @@ fn cp1252_to_unicode(b: u8) -> u16 {
     }
 }
 
-fn unicode_to_cp1252(u: u16) -> Option<u8> {
+pub(crate) fn unicode_to_cp1252(u: u16) -> Option<u8> {
     match u {
         0..=0x7f | 0xa0..=0xff => Some(u as u8),
         _ => CP1252_HIGH
@@ -242,14 +242,30 @@ pub fn MultiByteToWideChar(
     lpWideCharStr: Ptr<u16>,
     cchWideChar: i32,
 ) -> i32 {
+    // Wine: dlls/kernelbase/locale.c MultiByteToWideChar: no source, a zero source length, a
+    // destination size without a destination or a negative one is ERROR_INVALID_PARAMETER.
+    if lpMultiByteStr.addr == 0
+        || cbMultiByte == 0
+        || (lpWideCharStr.addr == 0 && cchWideChar != 0)
+        || cchWideChar < 0
+    {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
     let src: Vec<u8> = match cbMultiByte {
-        0 => return 0,
         n if n < 0 => {
             let mut v = ctx.memory.read_cstr(lpMultiByteStr.addr).to_vec();
             v.push(0);
             v
         }
-        n => ctx.memory[lpMultiByteStr.addr..][..n as usize].to_vec(),
+        // Wine reads srclen bytes (a bad pointer faults: guest::bad_pointer).
+        n => match crate::guest::bytes(&ctx.memory, lpMultiByteStr.addr, n as usize) {
+            Some(b) => b.to_vec(),
+            None => {
+                crate::guest::bad_pointer("MultiByteToWideChar", lpMultiByteStr.addr);
+                return 0;
+            }
+        },
     };
     let out: Vec<u16> = if CodePage == CP_UTF8 {
         String::from_utf8_lossy(&src).encode_utf16().collect()
@@ -283,8 +299,17 @@ pub fn WideCharToMultiByte(
     lpDefaultChar: Ptr<u8>,
     lpUsedDefaultChar: Ptr<bool>,
 ) -> i32 {
+    // Wine: dlls/kernelbase/locale.c WideCharToMultiByte: no source, a zero source length, a
+    // destination size without a destination or a negative one is ERROR_INVALID_PARAMETER.
+    if lpWideCharStr.addr == 0
+        || cchWideChar == 0
+        || (lpMultiByteStr.addr == 0 && cbMultiByte != 0)
+        || cbMultiByte < 0
+    {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
     let src: Vec<u16> = match cchWideChar {
-        0 => return 0,
         n if n < 0 => {
             let mut v = ctx.memory.read_wstr(lpWideCharStr.addr).into_vec();
             v.push(0);
@@ -323,7 +348,12 @@ pub fn WideCharToMultiByte(
     // _wtol relies on it: it converts into a 20-byte buffer and parses what is there, so
     // _wtoi("11]=...") (a longer string) must still give 11.
     let n = out.len().min(cbMultiByte as usize);
-    ctx.memory[lpMultiByteStr.addr..][..n].copy_from_slice(&out[..n]);
+    // Wine stores into dst (a bad pointer faults: guest::bad_pointer).
+    let Some(prefix) = out.get(..n) else { return 0 }; // (n <= out.len())
+    if !crate::guest::write_bytes(&mut ctx.memory, lpMultiByteStr.addr, prefix) {
+        crate::guest::bad_pointer("WideCharToMultiByte", lpMultiByteStr.addr);
+        return 0;
+    }
     if n < out.len() {
         super::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return 0;

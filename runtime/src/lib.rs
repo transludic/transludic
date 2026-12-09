@@ -2,6 +2,7 @@ mod callprof;
 pub use interrupt::spin_wait;
 mod code_copy;
 mod codemap;
+mod cold;
 mod coverage;
 mod exe;
 mod flags;
@@ -38,12 +39,15 @@ pub mod interp_api {
         set_force, set_force_suspended, set_heap_code, set_log, set_report,
     };
 }
+pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code};
 pub mod dos;
 pub mod interrupt;
 pub use interrupt::max_depth;
 
-pub use exe::{EXEData, ModuleData};
+pub use exe::{
+    EXEData, ModuleData, place_split_image, split_image, split_image_pending, split_image_sections,
+};
 #[cfg(feature = "x64")]
 pub use exe::{register_data_import, take_data_imports};
 pub use flags::{FlagSet, Flags, LFlags};
@@ -53,8 +57,8 @@ pub use fpu::{
 pub use machine::{BlockCache, CPU, Context, set_code_hook, set_follow_thunks};
 pub use mapping::{Mapping, Mappings, round_to_page};
 pub use memory::{
-    FOLD_MASK, GUEST_DYNAMIC, GUEST_SIZE, GUEST_TOP, Memory, fold, folds_contiguous, guest_size,
-    init_guest_size, note_guest_top,
+    AtomicWord, FOLD_MASK, GUEST_DYNAMIC, GUEST_SIZE, GUEST_TOP, Memory, fold, folds_contiguous,
+    guest_size, init_guest_size, note_guest_top,
 };
 pub use mmx::MMX;
 pub use ops::*;

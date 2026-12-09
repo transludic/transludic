@@ -202,12 +202,61 @@ pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -
 /// wait_handles, and if `alertable`, also until an APC is queued for this thread (by itself
 /// before, or by another thread during the wait): its APCs then run and the wait returns
 /// WAIT_IO_COMPLETION (SleepEx, WaitFor*ObjectsEx, MsgWaitForMultipleObjectsEx).
+// provenance: wine-informed server/thread.c wait_on
 pub fn wait_handles_ex(
     ctx: &mut Context,
     handles: &[HANDLE],
     all: bool,
     ms: u32,
     alertable: bool,
+) -> u32 {
+    // Wine: server/thread.c wait_on grab_object()s each object for the wait, so a CloseHandle of
+    // the waited handle meanwhile (msvcrt's _endthread closes _beginthread's) doesn't end the
+    // object under the waiter (issue 0670); end_wait releases them before user APCs run.
+    let held = WaitRefs::take(handles);
+    wait_handles_held(ctx, handles, all, ms, alertable, held)
+}
+
+/// The references a wait holds on its objects, released when the wait ends (before its APCs
+/// run) or when dropped. Handles here are the objects' keys with a count, not slots: a second,
+/// stale CloseHandle of an already closed handle during a wait takes the waiter's reference,
+/// where Wine's handle table would refuse it (dlls/../server/handle.c close_handle) (issue 0697).
+struct WaitRefs(Vec<HANDLE>);
+
+impl WaitRefs {
+    fn take(handles: &[HANDLE]) -> Self {
+        let mut k = lock();
+        WaitRefs(
+            handles
+                .iter()
+                .copied()
+                .filter(|&h| match k.objects.get_mut(h).and_then(Object::refs) {
+                    Some(refs) => {
+                        *refs = refs.saturating_add(1);
+                        true
+                    }
+                    None => false,
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Drop for WaitRefs {
+    fn drop(&mut self) {
+        for h in std::mem::take(&mut self.0) {
+            close(h);
+        }
+    }
+}
+
+fn wait_handles_held(
+    ctx: &mut Context,
+    handles: &[HANDLE],
+    all: bool,
+    ms: u32,
+    alertable: bool,
+    held: WaitRefs,
 ) -> u32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let tid = ctx.thread_id;
@@ -232,7 +281,10 @@ pub fn wait_handles_ex(
                     }
                 }
                 for &h in handles {
-                    try_claim(k.objects.get_mut(h).unwrap(), tid, true);
+                    // (All of them were found just above.)
+                    if let Some(o) = k.objects.get_mut(h) {
+                        try_claim(o, tid, true);
+                    }
                 }
                 return Some(Ok(WAIT_OBJECT_0));
             }
@@ -268,6 +320,11 @@ pub fn wait_handles_ex(
             }
         },
     );
+    // The wait is over: give back its references before any APC runs (one may never return).
+    drop(held);
+    if !handles.is_empty() {
+        crate::idle::note_wait(tid, r.is_none());
+    }
     match r {
         None => {
             // A poll (a zero timeout) that finds nothing hands the turn to a thread ready to run,
@@ -416,6 +473,14 @@ fn set_event(h: HANDLE, f: impl FnOnce(&mut Event)) -> bool {
     if !ok {
         set_last_error(ERROR_INVALID_HANDLE);
     }
+    ok
+}
+
+/// SetEvent from winapi's own code (DirectInput's SetEventNotification): false if `h` isn't an
+/// event.
+pub(crate) fn signal_event(h: HANDLE) -> bool {
+    let ok = set_event(h, |e| e.signaled = true);
+    crate::gil::signal();
     ok
 }
 
@@ -623,6 +688,8 @@ pub fn CreateWaitableTimerA(
 /// SetWaitableTimer: the due time is FILETIME units, negative for relative ones (absolute
 /// times count from now too: the guest's clock is the host's); `lPeriod` in ms. Completion
 /// routines aren't supported (none was seen).
+// Wine: dlls/kernelbase/sync.c SetWaitableTimer (NtSetTimer; its completion routine, an APC,
+// isn't queued here: faked)
 #[win32_derive::dllexport]
 pub fn SetWaitableTimer(
     ctx: &mut Context,
@@ -635,9 +702,21 @@ pub fn SetWaitableTimer(
 ) -> bool {
     let due = ctx.memory.read::<i64>(lpDueTime);
     if pfnCompletionRoutine != 0 {
-        log::warn!("SetWaitableTimer: completion routine {pfnCompletionRoutine:#x} not run");
+        crate::faked::faked!(
+            "kernel32",
+            "SetWaitableTimer: the completion routine (an APC) isn't queued"
+        );
     }
-    let ms = if due < 0 { ((-due) / 10_000) as u32 } else { 0 };
+    // A relative due time (negative, 100 ns units), in ms: at most i32::MAX (the timer's due
+    // is compared as a signed difference), so even i64::MIN doesn't overflow.
+    let ms = if due < 0 {
+        due.unsigned_abs()
+            .checked_div(10_000)
+            .unwrap_or(0)
+            .min(i32::MAX as u64) as u32
+    } else {
+        0
+    };
     let mut k = lock();
     match k.objects.get_mut(hTimer) {
         Some(Object::Timer(t)) => {
@@ -662,5 +741,91 @@ pub fn CancelWaitableTimer(_ctx: &mut Context, hTimer: HANDLE) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    /// SetWaitableTimer with the most negative due time (i64::MIN, whose negation overflows)
+    /// or any other: no panic, the timer is set.
+    #[test]
+    fn waitable_timer_extreme_due_times() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::waitable_timer_extreme_due_times"),
+            || {
+                let mut ctx = crate::test_util::context();
+                crate::kernel32::init_state(0, 0..0);
+                let t = CreateWaitableTimerA(&mut ctx, 0, false, 0);
+                for due in [i64::MIN, -1, 0, i64::MAX] {
+                    ctx.memory.write::<i64>(0x2000, due);
+                    assert!(
+                        SetWaitableTimer(&mut ctx, t, 0x2000, -5, 0, 0, false),
+                        "{due}"
+                    );
+                }
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod wait_ref_tests {
+    use super::*;
+    use crate::test_util::context;
+
+    /// A wait holds a reference on each object it waits on and gives it back (issue 0670): the
+    /// object outlives a CloseHandle made during the wait and is gone after the last one.
+    #[test]
+    fn wait_holds_and_returns_a_reference() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::wait_holds_and_returns_a_reference"),
+            || {
+                let mut ctx = context();
+                crate::kernel32::init_state(0x40_0000, 0..0);
+                let h = CreateEventA(&mut ctx, crate::Ptr::new(0), true, true, crate::Ptr::new(0));
+                let refs = |h| lock().objects.get_mut(h).and_then(Object::refs).copied();
+                let before = refs(h);
+                assert_eq!(WaitForSingleObject(&mut ctx, h, 0), WAIT_OBJECT_0);
+                assert_eq!(refs(h), before);
+                // During a wait the waiter's reference keeps the object through a close.
+                add_ref(h); // as wait_handles_ex does
+                close(h);
+                assert!(lock().objects.get(h).is_some());
+                close(h);
+                assert!(lock().objects.get(h).is_none());
+            },
+        );
+    }
+
+    /// Issue 0670 as msvcrt's _beginthread meets it: another thread closes the waited handle
+    /// (as _endthread does) and then signals the object, all during a wait. The waiter's own
+    /// reference keeps the object, so the wait sees the signal (WAIT_OBJECT_0); without it the
+    /// object would be gone and the wait would fail (Wine 12: msvcrt_batch7's "wait on running
+    /// _beginthread handle=0").
+    #[test]
+    fn close_during_a_wait_keeps_the_object() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::close_during_a_wait_keeps_the_object"),
+            || {
+                let mut ctx = context();
+                crate::kernel32::init_state(0x40_0000, 0..0);
+                let h = CreateEventA(
+                    &mut ctx,
+                    crate::Ptr::new(0),
+                    true,
+                    false,
+                    crate::Ptr::new(0),
+                );
+                let (_t, _) = lock().create_thread(&mut ctx, "closer".into(), false, move |ctx| {
+                    assert!(crate::kernel32::CloseHandle(ctx, h));
+                    assert!(SetEvent(ctx, h), "the waiter's reference keeps the event");
+                });
+                assert_eq!(WaitForSingleObject(&mut ctx, h, 5000), WAIT_OBJECT_0);
+                // The waiter's reference was the last: the event is gone now.
+                assert!(lock().objects.get(h).is_none());
+            },
+        );
     }
 }

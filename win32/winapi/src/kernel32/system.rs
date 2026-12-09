@@ -109,8 +109,14 @@ pub fn ExpandEnvironmentStringsA(ctx: &mut Context, lpSrc: u32, lpDst: u32, nSiz
     let s = ctx.memory.read_str(lpSrc);
     let n = s.len() as u32 + 1;
     if lpDst != 0 && nSize >= n {
-        ctx.memory[lpDst..][..s.len()].copy_from_slice(s.as_bytes());
-        ctx.memory.write::<u8>(lpDst + s.len() as u32, 0);
+        // Wine: dlls/kernelbase/process.c ExpandEnvironmentStringsA stores the result (a bad
+        // pointer faults: guest::bad_pointer, 0 as its failure).
+        let mut z = s.as_bytes().to_vec();
+        z.push(0);
+        if !crate::guest::write_bytes(&mut ctx.memory, lpDst, &z) {
+            crate::guest::bad_pointer("ExpandEnvironmentStringsA", lpDst);
+            return 0;
+        }
     }
     n
 }

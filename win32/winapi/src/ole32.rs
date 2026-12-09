@@ -1,34 +1,201 @@
 use runtime::Context;
 
-#[win32_derive::dllexport]
-pub fn CoInitialize(_ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
-    0 // S_OK
+const S_OK: u32 = 0;
+const S_FALSE: u32 = 1;
+const E_INVALIDARG: u32 = 0x8007_0057;
+const CO_E_NOTINITIALIZED: u32 = 0x8004_01f0;
+const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+const APTTYPE_CURRENT: u32 = -1i32 as u32;
+const APTTYPE_STA: u32 = 0;
+const APTTYPE_MTA: u32 = 1;
+const APTTYPE_MAINSTA: u32 = 3;
+const APTTYPEQUALIFIER_NONE: u32 = 0;
+const APTTYPEQUALIFIER_IMPLICIT_MTA: u32 = 1;
+
+/// Each thread's COM apartment, as Wine's combase keeps it (tlsdata->apt and ->inits): which
+/// model the thread entered, how many times, and the process's main STA (the first STA made
+/// while there is none) and multithreaded apartment (alive while a thread is in it). No
+/// marshalling: objects are used directly from any thread, so this is bookkeeping for what
+/// CoInitializeEx and CoGetApartmentType answer.
+#[derive(Default)]
+struct Apartments {
+    /// thread id -> (multithreaded, inits)
+    threads: crate::fxhash::FxHashMap<u32, (bool, u32)>,
+    /// Threads in the multithreaded apartment.
+    mta_threads: u32,
+    /// The thread whose STA is the main one.
+    main_sta: Option<u32>,
 }
 
+impl Apartments {
+    // Wine: dlls/combase/combase.c CoInitializeEx, apartment.c enter_apartment
+    fn enter(&mut self, thread: u32, model: u32) -> u32 {
+        let mta = model & COINIT_APARTMENTTHREADED == 0;
+        match self.threads.get_mut(&thread) {
+            None => {
+                self.threads.insert(thread, (mta, 1));
+                if mta {
+                    self.mta_threads = self.mta_threads.saturating_add(1);
+                } else if self.main_sta.is_none() {
+                    self.main_sta = Some(thread);
+                }
+                S_OK
+            }
+            Some((m, _)) if *m != mta => RPC_E_CHANGED_MODE,
+            Some((_, inits)) => {
+                *inits = inits.saturating_add(1);
+                S_FALSE
+            }
+        }
+    }
+
+    // Wine: dlls/combase/combase.c CoUninitialize, apartment.c leave_apartment (a mismatched
+    // call does nothing).
+    fn leave(&mut self, thread: u32) {
+        let Some((mta, inits)) = self.threads.get_mut(&thread) else {
+            return;
+        };
+        *inits = inits.saturating_sub(1);
+        if *inits > 0 {
+            return;
+        }
+        let mta = *mta;
+        self.threads.remove(&thread);
+        if mta {
+            self.mta_threads = self.mta_threads.saturating_sub(1);
+        } else if self.main_sta == Some(thread) {
+            self.main_sta = None;
+        }
+    }
+
+    // Wine: dlls/combase/combase.c CoGetApartmentType: (result, type, qualifier). A thread
+    // outside any apartment is in the MTA implicitly while the process has one.
+    fn query(&self, thread: u32) -> (u32, u32, u32) {
+        match self.threads.get(&thread) {
+            Some((true, _)) => (S_OK, APTTYPE_MTA, APTTYPEQUALIFIER_NONE),
+            Some((false, _)) if self.main_sta == Some(thread) => {
+                (S_OK, APTTYPE_MAINSTA, APTTYPEQUALIFIER_NONE)
+            }
+            Some((false, _)) => (S_OK, APTTYPE_STA, APTTYPEQUALIFIER_NONE),
+            None if self.mta_threads > 0 => (S_OK, APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA),
+            None => (CO_E_NOTINITIALIZED, APTTYPE_CURRENT, APTTYPEQUALIFIER_NONE),
+        }
+    }
+}
+
+static APARTMENTS: std::sync::Mutex<Option<Apartments>> = std::sync::Mutex::new(None);
+
+fn apartments<R>(f: impl FnOnce(&mut Apartments) -> R) -> R {
+    let mut guard = APARTMENTS.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(Default::default))
+}
+
+/// CoInitialize: CoInitializeEx with COINIT_APARTMENTTHREADED.
+// Wine: dlls/ole32/compobj.c CoInitialize
 #[win32_derive::dllexport]
-pub fn CoUninitialize(_ctx: &mut Context) {}
+pub fn CoInitialize(ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
+    apartments(|a| a.enter(ctx.thread_id, COINIT_APARTMENTTHREADED))
+}
+
+// Wine: dlls/combase/combase.c CoUninitialize (leave_apartment)
+#[win32_derive::dllexport]
+pub fn CoUninitialize(ctx: &mut Context) {
+    apartments(|a| a.leave(ctx.thread_id));
+}
+
+/// CoGetApartmentType: the calling thread's apartment.
+// Wine: dlls/combase/combase.c CoGetApartmentType
+#[win32_derive::dllexport]
+pub fn CoGetApartmentType(ctx: &mut Context, pAptType: u32, pAptQualifier: u32) -> u32 {
+    if pAptType == 0 || pAptQualifier == 0 {
+        return E_INVALIDARG;
+    }
+    let (hr, apt, qualifier) = apartments(|a| a.query(ctx.thread_id));
+    ctx.memory.write::<u32>(pAptType, apt);
+    ctx.memory.write::<u32>(pAptQualifier, qualifier);
+    hr
+}
 
 /// The classes CoCreateInstance makes (iids.rs names; tc --report-imports reads this).
-pub const CLASSES: &[&str] = &["CLSID_DirectSound", "CLSID_DirectSound8"];
+pub const CLASSES: &[&str] = &[
+    "CLSID_DirectSound",
+    "CLSID_DirectSound8",
+    "CLSID_DxDiagProvider",
+    "CLSID_DirectPlay",
+    "CLSID_DirectPlayLobby",
+];
+
+const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
+const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
+const CLSID_DXDIAGPROVIDER: u128 = 0xa65b8071_3bfe_4213_9a5b_491da4461ca7;
+
+/// Each class in CLASSES: its CLSID and the DLL whose methods a program translated whole needs in
+/// its layout ("dynamic <dll>") for CoCreateInstance to make it. deusex-web's
+/// tools/layout_com_check.py reads this table (one `("CLSID_..", 0x.., "dll"),` per line) and fails
+/// a layout whose binaries hold a CLSID here without its DLL's line (issue 302).
+pub const CLASS_DLLS: &[(&str, u128, &str)] = &[
+    ("CLSID_DirectSound", CLSID_DIRECTSOUND, "dsound"),
+    ("CLSID_DirectSound8", CLSID_DIRECTSOUND8, "dsound"),
+    ("CLSID_DxDiagProvider", CLSID_DXDIAGPROVIDER, "dxdiagn"),
+    (
+        "CLSID_DirectPlay",
+        crate::dplayx::CLSID_DIRECTPLAY,
+        "dplayx",
+    ),
+    (
+        "CLSID_DirectPlayLobby",
+        crate::dplayx::CLSID_DIRECTPLAYLOBBY,
+        "dplayx",
+    ),
+];
 
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
-/// starts the same). Others, such as the A3D and EAX drivers that audio libraries probe for,
-/// are reported as not registered.
+/// starts the same), the DxDiag provider (dxdiagn.rs) and DirectPlay and its lobby (dplayx.rs).
+/// Others, such as the A3D and EAX drivers that audio libraries probe for, are reported as not
+/// registered.
+// Wine: dlls/combase/combase.c CoCreateInstance (CoCreateInstanceEx: REGDB_E_CLASSNOTREG for a class
+// without a registered server)
 #[win32_derive::dllexport]
 pub fn CoCreateInstance(
     ctx: &mut Context,
     rclsid: u32,
-    _pUnkOuter: u32,
+    pUnkOuter: u32,
     _dwClsContext: u32,
-    _riid: u32,
+    riid: u32,
     ppv: u32,
 ) -> u32 /* HRESULT */ {
-    const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
-    const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
-    const REGDB_E_CLASSNOTREG: u32 = 0x8004_0154;
+    const REGDB_E_CLASSNOTREG: u32 = crate::com::REGDB_E_CLASSNOTREG;
     let clsid = read_guid(ctx, rclsid);
     let obj = match clsid {
-        CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 => crate::dsound::create(ctx),
+        // A layout without "dynamic dsound": refused, faked (com::try_new_object, issue 302).
+        CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 => match crate::dsound::try_create(ctx) {
+            Ok(obj) => obj,
+            Err(hr) => {
+                ctx.memory.write::<u32>(ppv, 0);
+                return hr;
+            }
+        },
+        // Wine: dlls/dxdiagn/dxdiag_main.c DXDiagCF_CreateInstance -> DXDiag_CreateDXDiagProvider
+        CLSID_DXDIAGPROVIDER => match crate::dxdiagn::create(ctx, riid) {
+            Ok(obj) => obj,
+            Err(hr) => {
+                ctx.memory.write::<u32>(ppv, 0);
+                return hr;
+            }
+        },
+        // Wine: dlls/dplayx/dpclassfactory.c IClassFactoryImpl_CreateInstance -> dplay_create,
+        // dplobby_create
+        crate::dplayx::CLSID_DIRECTPLAY | crate::dplayx::CLSID_DIRECTPLAYLOBBY => {
+            let lobby = clsid == crate::dplayx::CLSID_DIRECTPLAYLOBBY;
+            match crate::dplayx::create_instance(ctx, lobby, pUnkOuter, riid) {
+                Ok(obj) => obj,
+                Err(hr) => {
+                    ctx.memory.write::<u32>(ppv, 0);
+                    return hr;
+                }
+            }
+        }
         _ => {
             log::info!("CoCreateInstance: class {clsid:032x} not available");
             // A class Windows has (iids.rs) is a faked feature; others (A3D, EAX drivers
@@ -88,9 +255,11 @@ pub fn CLSIDFromString(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("ole32!CLSIDFromString", 0x800401f3u32, a0, a1)
 }
 
+/// CoInitializeEx: enter the thread's apartment of `dwCoInit`'s model (Apartments).
+// Wine: dlls/combase/combase.c CoInitializeEx
 #[win32_derive::dllexport]
-pub fn CoInitializeEx(_ctx: &mut Context, _a0: u32, _a1: u32) -> u32 {
-    0x0
+pub fn CoInitializeEx(ctx: &mut Context, _pvReserved: u32, dwCoInit: u32) -> u32 {
+    apartments(|a| a.enter(ctx.thread_id, dwCoInit))
 }
 
 #[win32_derive::dllexport]
@@ -138,4 +307,125 @@ pub fn CoSetProxyBlanket(
     _dwCapabilities: u32,
 ) -> u32 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every class CoCreateInstance makes (CLASSES), in a program whose layout didn't opt in to
+    /// the class's DLL: REGDB_E_CLASSNOTREG and a null object, not a panic (issue 302: Halo's
+    /// CLSID_DxDiagProvider without "dynamic dxdiagn"); with the methods registered, S_OK.
+    #[test]
+    fn classes_without_layout_opt_in() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::classes_without_layout_opt_in"),
+            || {
+                let mut ctx = crate::test_util::context();
+                crate::kernel32::init_state(0, 0..0);
+                crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+                // Each class's interfaces, by the DLL CLASS_DLLS names.
+                let ifaces = |dll: &str| -> &[&[&str]] {
+                    match dll {
+                        "dsound" => &[crate::dsound::IDirectSound::EXPORTS],
+                        "dxdiagn" => &[
+                            crate::dxdiagn::IDxDiagProvider::EXPORTS,
+                            crate::dxdiagn::IDxDiagContainer::EXPORTS,
+                        ],
+                        "dplayx" => &[
+                            crate::dplayx::IDirectPlay::EXPORTS,
+                            crate::dplayx::IDirectPlay2A::EXPORTS,
+                            crate::dplayx::IDirectPlay2::EXPORTS,
+                            crate::dplayx::IDirectPlay3A::EXPORTS,
+                            crate::dplayx::IDirectPlay3::EXPORTS,
+                            crate::dplayx::IDirectPlay4A::EXPORTS,
+                            crate::dplayx::IDirectPlay4::EXPORTS,
+                            crate::dplayx::IDirectPlayLobby3::EXPORTS,
+                            crate::dplayx::IDirectPlayLobby3A::EXPORTS,
+                        ],
+                        _ => panic!("{dll}: add its interfaces to this test"),
+                    }
+                };
+                let classes: Vec<(&str, u128, &str, &[&[&str]])> = CLASS_DLLS
+                    .iter()
+                    .map(|&(n, g, dll)| (n, g, dll, ifaces(dll)))
+                    .collect();
+                assert_eq!(
+                    classes.iter().map(|c| c.0).collect::<Vec<_>>(),
+                    CLASSES,
+                    "CLASS_DLLS and CLASSES differ"
+                );
+                let (clsid, riid, ppv) = (0x2000, 0x2010, 0x2020);
+                let write_guid = |ctx: &mut Context, at: u32, g: u128| {
+                    ctx.memory.write::<u32>(at, (g >> 96) as u32);
+                    ctx.memory.write::<u16>(at + 4, (g >> 80) as u16);
+                    ctx.memory.write::<u16>(at + 6, (g >> 64) as u16);
+                    ctx.memory
+                        .write::<[u8; 8]>(at + 8, (g as u64).to_be_bytes());
+                };
+                // IID_IUnknown.
+                write_guid(&mut ctx, riid, 0x00000000_0000_0000_c000_000000000046);
+                for &(name, g, _, _) in &classes {
+                    write_guid(&mut ctx, clsid, g);
+                    ctx.memory.write::<u32>(ppv, 0xdead);
+                    assert_eq!(
+                        CoCreateInstance(&mut ctx, clsid, 0, 1, riid, ppv),
+                        crate::com::REGDB_E_CLASSNOTREG,
+                        "{name} without its layout opt-in"
+                    );
+                    assert_eq!(ctx.memory.read::<u32>(ppv), 0, "{name}");
+                }
+                // Opted in: the methods' addresses, as a program's registration gives them.
+                let mut addr = 0x100;
+                for &(_, _, dll, ifaces) in &classes {
+                    for m in ifaces.iter().copied().flatten() {
+                        crate::kernel32::register_export(dll, m, addr);
+                        addr += 1;
+                    }
+                }
+                for &(name, g, _, _) in &classes {
+                    write_guid(&mut ctx, clsid, g);
+                    assert_eq!(
+                        CoCreateInstance(&mut ctx, clsid, 0, 1, riid, ppv),
+                        0,
+                        "{name} opted in"
+                    );
+                    assert_ne!(ctx.memory.read::<u32>(ppv), 0, "{name}");
+                }
+            },
+        );
+    }
+
+    /// Wine's combase tests (dlls/combase/tests/roapi.c, dlls/dsound/tests/dsound.c
+    /// check_apttype): a thread's apartment, the main STA, the implicit MTA.
+    #[test]
+    fn apartment_types() {
+        let mut a = Apartments::default();
+        assert_eq!(a.query(1), (CO_E_NOTINITIALIZED, APTTYPE_CURRENT, 0));
+        assert_eq!(a.enter(1, COINIT_APARTMENTTHREADED), S_OK);
+        assert_eq!(a.query(1), (S_OK, APTTYPE_MAINSTA, 0));
+        // A second STA isn't the main one; other threads aren't in any apartment.
+        assert_eq!(a.enter(2, COINIT_APARTMENTTHREADED), S_OK);
+        assert_eq!(a.query(2), (S_OK, APTTYPE_STA, 0));
+        assert_eq!(a.query(3), (CO_E_NOTINITIALIZED, APTTYPE_CURRENT, 0));
+        // Again: S_FALSE; another model: RPC_E_CHANGED_MODE.
+        assert_eq!(a.enter(1, COINIT_APARTMENTTHREADED), S_FALSE);
+        assert_eq!(a.enter(1, 0), RPC_E_CHANGED_MODE);
+        a.leave(1);
+        assert_eq!(a.query(1), (S_OK, APTTYPE_MAINSTA, 0));
+        a.leave(1);
+        assert_eq!(a.query(1), (CO_E_NOTINITIALIZED, APTTYPE_CURRENT, 0));
+        // An MTA makes every thread outside an apartment implicitly in it.
+        assert_eq!(a.enter(4, 0), S_OK);
+        assert_eq!(a.query(4), (S_OK, APTTYPE_MTA, 0));
+        assert_eq!(
+            a.query(3),
+            (S_OK, APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA)
+        );
+        a.leave(4);
+        assert_eq!(a.query(3), (CO_E_NOTINITIALIZED, APTTYPE_CURRENT, 0));
+        // A mismatched CoUninitialize does nothing.
+        a.leave(5);
+        assert_eq!(a.query(2), (S_OK, APTTYPE_STA, 0));
+    }
 }

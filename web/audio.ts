@@ -9,7 +9,7 @@
 import { Resampler } from "./resample.js";
 
 // Counters at the ring's start, as i32 slots: bytes written, bytes read, page playing.
-const WRITE = 0, READ = 1, RUNNING = 2;
+import { publishAudioState, READ, RUNNING, WRITE } from "./audiostate.js";
 
 const processor = `
 const Resampler = ${Resampler.toString()};
@@ -209,13 +209,9 @@ function context(): AudioContext {
     ctx = new AudioContext({ sampleRate: 44100, latencyHint: "interactive" });
     ctx.onstatechange = () => {
       report(`audio: ${ctx!.state}`);
-      const running = ctx!.state === "running";
-      for (const { counters } of rings.values()) {
-        // Starting over: skip what was left in the ring when it stopped. The program doesn't
-        // write the ring while it isn't running, so this can't race with it.
-        if (running) Atomics.store(counters, READ, Atomics.load(counters, WRITE));
-        Atomics.store(counters, RUNNING, running ? 1 : 0);
-      }
+      // Every state but "running" (suspended, iOS's "interrupted", closed) stops the ring; the
+      // program's queue then drains by the clock (audiostate.ts).
+      for (const { counters } of rings.values()) publishAudioState(ctx!.state, counters);
     };
   }
   return ctx;
@@ -294,7 +290,7 @@ export async function openAudio(
   const counters = new Int32Array(buffer, countersAddr, 3);
   rings.set(countersAddr, { counters, node });
   if (paused) await c.suspend();
-  Atomics.store(counters, RUNNING, c.state === "running" ? 1 : 0);
+  publishAudioState(c.state, counters);
   report(`audio: ${rate} Hz, ${channels} ch, context ${c.sampleRate} Hz, ${c.state}` +
     (c.state === "running" ? "" : " (tap to start)"));
   (globalThis as any).audioStats = audioStats;

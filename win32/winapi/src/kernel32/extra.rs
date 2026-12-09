@@ -66,6 +66,43 @@ pub fn IsBadCodePtr(ctx: &mut Context, lpfn: u32) -> bool {
     bad_ptr(ctx, lpfn, 1)
 }
 
+/// IsBadStringPtrA/W: NULL is bad; otherwise the string is read up to its terminator or `max`
+/// characters, and a character outside guest memory makes it bad.
+// Wine: dlls/kernel32/virtual.c IsBadStringPtrA, dlls/kernelbase/memory.c IsBadStringPtrW
+fn bad_string(ctx: &Context, p: u32, max: u32, unit: u32) -> bool {
+    if p == 0 {
+        return true;
+    }
+    let len = ctx.memory.bytes.len();
+    for i in 0..max as usize {
+        let at = (p as usize).saturating_add(i.saturating_mul(unit as usize));
+        if at.saturating_add(unit as usize) > len {
+            return true;
+        }
+        let c = if unit == 2 {
+            ctx.memory.read::<u16>(at as u32) as u32
+        } else {
+            ctx.memory.read::<u8>(at as u32) as u32
+        };
+        if c == 0 {
+            break;
+        }
+    }
+    false
+}
+
+// Wine: dlls/kernel32/virtual.c IsBadStringPtrA
+#[win32_derive::dllexport]
+pub fn IsBadStringPtrA(ctx: &mut Context, lpsz: u32, ucchMax: u32) -> bool {
+    bad_string(ctx, lpsz, ucchMax, 1)
+}
+
+// Wine: dlls/kernelbase/memory.c IsBadStringPtrW
+#[win32_derive::dllexport]
+pub fn IsBadStringPtrW(ctx: &mut Context, lpsz: u32, ucchMax: u32) -> bool {
+    bad_string(ctx, lpsz, ucchMax, 2)
+}
+
 // ---- console
 
 #[win32_derive::dllexport]
@@ -212,7 +249,7 @@ pub fn HeapWalk(_ctx: &mut Context, _hHeap: u32, _lpEntry: u32) -> bool {
 // ---- paths and drives
 
 /// Absolute, normalized Windows path for `name` (relative to the current directory).
-fn full_path(name: &str) -> String {
+pub(crate) fn full_path(name: &str) -> String {
     let name = name.replace('/', "\\");
     let joined = if name.len() >= 2 && name.as_bytes()[1] == b':' {
         // "C:dir" (no backslash after the colon) is relative to the drive's current directory:
@@ -341,8 +378,13 @@ pub fn GetLogicalDriveStringsA(ctx: &mut Context, nBufferLength: u32, lpBuffer: 
         return out.len() as u32 + 1;
     }
     out.push(0);
-    ctx.memory.bytes[lpBuffer as usize..lpBuffer as usize + out.len()].copy_from_slice(&out);
-    out.len() as u32 - 1
+    // Wine: dlls/kernelbase/volume.c GetLogicalDriveStringsW stores the list (a bad pointer
+    // faults: guest::bad_pointer, 0 as its failure).
+    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &out) {
+        crate::guest::bad_pointer("GetLogicalDriveStringsA", lpBuffer);
+        return 0;
+    }
+    out.len().saturating_sub(1) as u32
 }
 
 /// Volume label, serial number, longest file name component, flags and file system: the
@@ -519,36 +561,6 @@ pub fn GetProcessWorkingSetSize(
     true
 }
 
-#[win32_derive::dllexport]
-pub fn FormatMessageA(
-    _ctx: &mut Context,
-    _dwFlags: u32,
-    _lpSource: u32,
-    dwMessageId: u32,
-    _dwLanguageId: u32,
-    _lpBuffer: u32,
-    _nSize: u32,
-    _Arguments: u32,
-) -> u32 {
-    log::warn!("FormatMessageA({dwMessageId}): no message tables");
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn FormatMessageW(
-    _ctx: &mut Context,
-    _dwFlags: u32,
-    _lpSource: u32,
-    dwMessageId: u32,
-    _dwLanguageId: u32,
-    _lpBuffer: u32,
-    _nSize: u32,
-    _Arguments: u32,
-) -> u32 {
-    log::warn!("FormatMessageW({dwMessageId}): no message tables");
-    0
-}
-
 // ---- arithmetic, atoms, time conversion
 
 #[win32_derive::dllexport]
@@ -676,11 +688,11 @@ fn mapped(mappings: &[runtime::Mapping], addr: u32, len: u32) -> bool {
 /// `mapped`, with addresses folded by `mask` (runtime::FOLD_MASK; all ones: none).
 fn mapped_folded(mappings: &[runtime::Mapping], addr: u32, len: u32, mask: u32) -> bool {
     // A range across a fold boundary isn't contiguous in guest memory.
-    if len != 0 && (addr & !mask) != (addr.wrapping_add(len - 1) & !mask) {
+    if len != 0 && (addr & !mask) != (addr.wrapping_add(len.wrapping_sub(1)) & !mask) {
         return false;
     }
     let addr = addr & mask;
-    let end = addr as u64 + len as u64;
+    let end = u64::from(addr).saturating_add(u64::from(len));
     if end > runtime::guest_size() as u64 {
         return false;
     }
@@ -689,7 +701,10 @@ fn mapped_folded(mappings: &[runtime::Mapping], addr: u32, len: u32, mask: u32) 
         if at >= end {
             break;
         }
-        let (start, stop) = (m.addr as u64, m.addr as u64 + m.size as u64);
+        let (start, stop) = (
+            u64::from(m.addr),
+            u64::from(m.addr).saturating_add(u64::from(m.size)),
+        );
         if stop <= at {
             continue;
         }
@@ -763,6 +778,27 @@ pub fn DisableThreadLibraryCalls(_ctx: &mut Context, _hLibModule: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::mapped;
+
+    /// Wine's kernel32 tests (virtual.c test_IsBadStringPtr...): NULL is bad, a string in memory
+    /// isn't, whatever `max`; one running off the end of guest memory is.
+    #[test]
+    fn is_bad_string_ptr() {
+        let mut ctx = crate::test_util::context();
+        for (i, u) in "ab\0".encode_utf16().enumerate() {
+            ctx.memory.write::<u16>(0x2000 + 2 * i as u32, u);
+        }
+        assert!(super::IsBadStringPtrW(&mut ctx, 0, 4));
+        assert!(!super::IsBadStringPtrW(&mut ctx, 0x2000, 4));
+        assert!(!super::IsBadStringPtrW(&mut ctx, 0x2000, u32::MAX));
+        assert!(!super::IsBadStringPtrW(&mut ctx, 0x2000, 0));
+        ctx.memory.write::<[u8; 3]>(0x2100, *b"ab\0");
+        assert!(!super::IsBadStringPtrA(&mut ctx, 0x2100, u32::MAX));
+        assert!(super::IsBadStringPtrA(&mut ctx, 0, 1));
+        let end = ctx.memory.bytes.len() as u32 - 2;
+        ctx.memory.write::<u16>(end, 0x41);
+        assert!(super::IsBadStringPtrW(&mut ctx, end, 4));
+        assert!(!super::IsBadStringPtrW(&mut ctx, end, 1));
+    }
 
     fn m(addr: u32, size: u32) -> runtime::Mapping {
         runtime::Mapping {
@@ -879,8 +915,12 @@ pub fn GetPrivateProfileStringA(
         }
     });
     let n = value.len().min(nSize as usize - 1);
-    ctx.memory[lpReturnedString..][..n].copy_from_slice(&value.as_bytes()[..n]);
-    ctx.memory.write::<u8>(lpReturnedString + n as u32, 0);
+    // Wine: dlls/kernel32/profile.c GetPrivateProfileStringA stores the string (a bad pointer
+    // faults: guest::bad_pointer, 0).
+    if !crate::guest::write_cstr(&mut ctx.memory, lpReturnedString, &value.as_bytes()[..n]) {
+        crate::guest::bad_pointer("GetPrivateProfileStringA", lpReturnedString);
+        return 0;
+    }
     n as u32
 }
 

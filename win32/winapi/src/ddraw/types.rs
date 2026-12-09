@@ -9,11 +9,20 @@ use crate::{ABIReturn, dllexport::win32flags};
 pub enum DD {
     OK = 0,
     E_NOINTERFACE = 0x80004002,
+    CLASS_E_NOAGGREGATION = 0x80040110,
+    ERR_INVALIDPARAMS = 0x80070057,
+    ERR_UNSUPPORTED = 0x80004001,
     ERR_GENERIC = 0x80004005,
+    /// A method called on an object winapi doesn't know (a released one: Windows and Wine
+    /// would use freed memory).
+    ERR_INVALIDOBJECT = 0x887600a2,
     ERR_CANNOTATTACHSURFACE = 0x8876000a,
     ERR_NOCOLORKEY = 0x887600d4,
     ERR_NOTFOUND = 0x887600ff,
     ERR_SURFACEALREADYATTACHED = 0x8876019a,
+    ERR_CANTCREATEDC = 0x88760249,
+    ERR_NODC = 0x8876024a,
+    ERR_DCALREADYCREATED = 0x8876026c,
 }
 
 /// DDCKEY_* flags, selecting which of a surface's color keys an operation

@@ -495,7 +495,17 @@ pub fn ReadFile(
         log::warn!("ReadFile({hFile:?}): unknown handle");
         return false;
     };
-    let buf = &mut ctx.memory[lpBuffer.addr..][..nNumberOfBytesToRead as usize];
+    // Wine: dlls/kernelbase/file.c ReadFile -> NtReadFile, whose check of the user buffer fails
+    // the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS) for memory the process can't write.
+    let Some(buf) = crate::guest::bytes_mut(
+        &mut ctx.memory,
+        lpBuffer.addr,
+        nNumberOfBytesToRead as usize,
+    ) else {
+        drop(kernel32);
+        crate::guest::bad_pointer("ReadFile", lpBuffer.addr);
+        return false;
+    };
     let mut total = 0;
     while total < buf.len() {
         match file.read(&mut buf[total..]) {
@@ -509,10 +519,14 @@ pub fn ReadFile(
     }
     drop(kernel32);
     crate::idle::progress(crate::idle::Progress::Read);
-    if lpNumberOfBytesRead.addr != 0 {
-        lpNumberOfBytesRead
+    // Wine: ReadFile stores *result when result isn't NULL (a bad one faults: guest::bad_pointer).
+    if lpNumberOfBytesRead.addr != 0
+        && lpNumberOfBytesRead
             .write(&mut ctx.memory, total as u32)
-            .unwrap();
+            .is_none()
+    {
+        crate::guest::bad_pointer("ReadFile", lpNumberOfBytesRead.addr);
+        return false;
     }
     true
 }
@@ -527,15 +541,31 @@ pub fn WriteFile(
     lpOverlapped: Ptr<()>,
 ) -> u32 {
     assert_eq!(lpOverlapped.addr, 0);
-    if hFile == STDOUT_HFILE || hFile == STDERR_HFILE {
-        let buf = &ctx.memory[lpBuffer.addr..][..nNumberOfBytesToWrite as usize];
-        host::host().console_write(buf);
-        if lpNumberOfBytesWritten.addr != 0 {
-            lpNumberOfBytesWritten
+    // Wine: dlls/kernelbase/file.c WriteFile -> NtWriteFile: a buffer the process can't read
+    // fails the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS); *result is stored when
+    // result isn't NULL (a bad one faults: guest::bad_pointer).
+    let written = |ctx: &mut Context| -> u32 {
+        if lpNumberOfBytesWritten.addr != 0
+            && lpNumberOfBytesWritten
                 .write(&mut ctx.memory, nNumberOfBytesToWrite)
-                .unwrap();
+                .is_none()
+        {
+            crate::guest::bad_pointer("WriteFile", lpNumberOfBytesWritten.addr);
+            return 0;
         }
-        return 1;
+        1
+    };
+    if crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize).is_none() {
+        crate::guest::bad_pointer("WriteFile", lpBuffer.addr);
+        return 0;
+    }
+    if hFile == STDOUT_HFILE || hFile == STDERR_HFILE {
+        if let Some(buf) =
+            crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
+        {
+            host::host().console_write(buf);
+        }
+        return written(ctx);
     }
 
     let mut kernel32 = lock();
@@ -543,19 +573,17 @@ pub fn WriteFile(
         log::warn!("WriteFile({hFile:x}): unknown handle");
         return 0;
     };
-    let buf = &ctx.memory[lpBuffer.addr..][..nNumberOfBytesToWrite as usize];
+    let Some(buf) = crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
+    else {
+        return 0; // (checked above)
+    };
     if ECHO.lock().unwrap().contains(&hFile) {
         host::host().console_write(buf);
     }
     match file.write_all(buf) {
         Ok(()) => {
             drop(kernel32);
-            if lpNumberOfBytesWritten.addr != 0 {
-                lpNumberOfBytesWritten
-                    .write(&mut ctx.memory, nNumberOfBytesToWrite)
-                    .unwrap();
-            }
-            1
+            written(ctx)
         }
         Err(err) => {
             log::warn!("WriteFile({hFile:x}): {err}");
@@ -576,8 +604,13 @@ pub fn SetFilePointer(
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return INVALID_SET_FILE_POINTER;
     };
+    // Wine: dlls/kernelbase/file.c SetFilePointer reads and stores *highword when highword
+    // isn't NULL (a bad one faults: guest::bad_pointer).
     let distance = if lpDistanceToMoveHigh.addr != 0 {
-        let high = lpDistanceToMoveHigh.read(&ctx.memory).unwrap();
+        let Some(high) = lpDistanceToMoveHigh.read(&ctx.memory) else {
+            crate::guest::bad_pointer("SetFilePointer", lpDistanceToMoveHigh.addr);
+            return INVALID_SET_FILE_POINTER;
+        };
         ((high as i64) << 32) | (lDistanceToMove as u32 as i64)
     } else {
         lDistanceToMove as i64
@@ -595,10 +628,13 @@ pub fn SetFilePointer(
     match file.seek(from) {
         Ok(pos) => {
             drop(kernel32);
-            if lpDistanceToMoveHigh.addr != 0 {
-                lpDistanceToMoveHigh
+            if lpDistanceToMoveHigh.addr != 0
+                && lpDistanceToMoveHigh
                     .write(&mut ctx.memory, (pos >> 32) as i32)
-                    .unwrap();
+                    .is_none()
+            {
+                crate::guest::bad_pointer("SetFilePointer", lpDistanceToMoveHigh.addr);
+                return INVALID_SET_FILE_POINTER;
             }
             pos as u32
         }
@@ -639,10 +675,18 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     true
 }
 
+// Wine: dlls/kernelbase/file.c DeleteFileA -> DeleteFileW: FALSE with the last error set
+// (ERROR_FILE_NOT_FOUND for a missing file; kernel32 path.c test_GetTempFileNameA checks it).
 #[win32_derive::dllexport]
 pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpFileName.addr);
-    host::fs::remove_file(&resolve_path(&name)).is_ok()
+    match host::fs::remove_file(&resolve_path(&name)) {
+        Ok(()) => true,
+        Err(err) => {
+            super::set_last_error(super::io_error_code(&err));
+            false
+        }
+    }
 }
 
 #[win32_derive::dllexport]
@@ -675,9 +719,11 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
     if (nBufferLength as usize) < bytes.len() + 1 {
         return bytes.len() as u32 + 1;
     }
-    ctx.memory[lpBuffer.addr..][..bytes.len()].copy_from_slice(bytes);
-    ctx.memory
-        .write::<u8>(lpBuffer.addr + bytes.len() as u32, 0);
+    // Wine: dlls/kernelbase/file.c GetCurrentDirectoryA stores the string (a bad pointer faults: guest::bad_pointer).
+    if !crate::guest::write_cstr(&mut ctx.memory, lpBuffer.addr, bytes) {
+        crate::guest::bad_pointer("GetCurrentDirectoryA", lpBuffer.addr);
+        return 0;
+    }
     bytes.len() as u32
 }
 
@@ -806,15 +852,169 @@ pub fn FindFirstFileA(
     let pattern = ctx.memory.read_str(lpFileName.addr);
     let entries = find_entries(&pattern);
     log::debug!("FindFirstFile({pattern:?}): {} entries", entries.len());
-    if entries.is_empty() {
+    let Some(first) = entries.first() else {
+        return crate::HANDLE::invalid();
+    };
+    // Wine: dlls/kernelbase/file.c FindFirstFileExW stores *data (a bad pointer faults:
+    // guest::bad_pointer).
+    if lpFindFileData
+        .write(&mut ctx.memory, find_data(first))
+        .is_none()
+    {
+        crate::guest::bad_pointer("FindFirstFileA", lpFindFileData.addr);
         return crate::HANDLE::invalid();
     }
-    lpFindFileData
-        .write(&mut ctx.memory, find_data(&entries[0]))
-        .unwrap();
     lock()
         .objects
         .add(Object::FindHandle(FindHandle { entries, index: 1 }))
+}
+
+/// A FindFirstFile pattern made into NtQueryDirectoryFile's mask, as Wine does: trailing dots
+/// and spaces are dropped; a "." before "*" or "?" becomes DOS_DOT ('"'), every other "?"
+/// DOS_QM ('>'); a pattern that ended in "." with a last "*" makes it DOS_STAR ('<').
+// Wine: dlls/kernelbase/file.c:1261-1280 fixup_mask
+fn fixup_mask(pattern: &str) -> Vec<char> {
+    let mut m: Vec<char> = pattern.chars().collect();
+    let no_ext = m.last() == Some(&'.');
+    while matches!(m.last(), Some('.' | ' ')) {
+        m.pop();
+    }
+    for i in 0..m.len() {
+        let next = m.get(i.wrapping_add(1)).copied();
+        match m.get_mut(i) {
+            Some(c @ '.') if matches!(next, Some('*' | '?')) => *c = '"',
+            Some(c @ '?') => *c = '>',
+            _ => {}
+        }
+    }
+    if no_ext && let Some(c @ '*') = m.last_mut() {
+        *c = '<';
+    }
+    m
+}
+
+fn is_wildcard(c: char) -> bool {
+    matches!(c, '*' | '?' | '>' | '<' | '"')
+}
+
+fn upper(c: char) -> char {
+    c.to_uppercase().next().unwrap_or(c)
+}
+
+/// A name part against a fixed-up mask, case-insensitively (Windows' default).
+// Wine: dlls/ntdll/unix/file.c:1135-1225 match_filename_part, line by line.
+fn match_filename_part(name: &[char], mask: &[char]) -> bool {
+    let (mut n, mut m) = (0, 0);
+    while let (Some(&nc), Some(&mc)) = (name.get(n), mask.get(m)) {
+        match mc {
+            '*' => {
+                m = m.saturating_add(1);
+                while mask.get(m) == Some(&'*') {
+                    m = m.saturating_add(1);
+                }
+                let Some(&next) = mask.get(m) else {
+                    return true; // the rest of the mask is all '*'
+                };
+                let c = if next == '"' { '.' } else { next };
+                while n < name.len() {
+                    if !is_wildcard(c) {
+                        while name.get(n).is_some_and(|&x| upper(x) != upper(c)) {
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    if match_filename_part(
+                        name.get(n..).unwrap_or(&[]),
+                        mask.get(m..).unwrap_or(&[]),
+                    ) {
+                        return true;
+                    }
+                    n = n.saturating_add(1);
+                }
+            }
+            '<' => {
+                m = m.saturating_add(1);
+                let mut had_dot = false;
+                while n < name.len() {
+                    let mut next_dot = n;
+                    while name.get(next_dot).is_some_and(|&x| x != '.') {
+                        next_dot = next_dot.saturating_add(1);
+                    }
+                    if next_dot == name.len() && had_dot {
+                        break;
+                    }
+                    if next_dot < name.len() {
+                        had_dot = true;
+                        next_dot = next_dot.saturating_add(1);
+                    }
+                    if let Some(&next) = mask.get(m) {
+                        let c = if next == '"' { '.' } else { next };
+                        while n < next_dot {
+                            if !is_wildcard(c) {
+                                while n < next_dot
+                                    && name.get(n).is_some_and(|&x| upper(x) != upper(c))
+                                {
+                                    n = n.saturating_add(1);
+                                }
+                            }
+                            if match_filename_part(
+                                name.get(n..).unwrap_or(&[]),
+                                mask.get(m..).unwrap_or(&[]),
+                            ) {
+                                return true;
+                            }
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    n = next_dot;
+                }
+                break;
+            }
+            '?' => {
+                m = m.saturating_add(1);
+                n = n.saturating_add(1);
+            }
+            '>' => {
+                m = m.saturating_add(1);
+                if nc == '.' {
+                    while mask.get(m) == Some(&'>') {
+                        m = m.saturating_add(1);
+                    }
+                    if m == mask.len() {
+                        n = n.saturating_add(1);
+                    }
+                } else {
+                    n = n.saturating_add(1);
+                }
+            }
+            _ => {
+                let c = if mc == '"' { '.' } else { mc };
+                if upper(c) != upper(nc) {
+                    return false;
+                }
+                m = m.saturating_add(1);
+                n = n.saturating_add(1);
+            }
+        }
+    }
+    while matches!(mask.get(m), Some('*' | '<' | '"' | '>')) {
+        m = m.saturating_add(1);
+    }
+    n == name.len() && m == mask.len()
+}
+
+/// A name against a FindFirstFile pattern, as Windows matches it (Wine's fixup_mask, then
+/// NtQueryDirectoryFile's match_filename): "*.*" and "name.*" find names without an extension
+/// (Halo lists its profiles with "savegames\*.*": the profile directory "New001" has no dot),
+/// "*." finds only those, "ab??" finds "ab", and a trailing dot is dropped ("New001." finds
+/// "New001").
+// Wine: dlls/ntdll/unix/file.c:1233-1240 match_filename (".." is matched as ".")
+fn dos_match(pattern: &str, name: &str) -> bool {
+    let mask = fixup_mask(pattern);
+    let mut name: Vec<char> = name.chars().collect();
+    if name == ['.', '.'] {
+        name.truncate(1);
+    }
+    match_filename_part(&name, &mask)
 }
 
 /// The directory entries a FindFirstFile pattern matches, sorted by name.
@@ -826,10 +1026,14 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
         None => (".", &pattern[..]),
     };
+    // A directory other than a drive's root lists "." and ".." first, as Windows (and Wine:
+    // dlls/ntdll/unix/file.c read_directory_data, which passes them on from the host's
+    // directory, and dlls/kernelbase/file.c FindFirstFileExW, which keeps them).
+    let root = dir.len() <= 3 && (dir == "/" || dir.as_bytes().get(1) == Some(&b':'));
     let dir = resolve_real(dir);
     let mut entries = Vec::new();
     for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
-        if !wildcard_match(file_pattern.as_bytes(), entry.name.as_bytes()) {
+        if !dos_match(file_pattern, &entry.name) {
             continue;
         }
         entries.push(FindEntry {
@@ -838,7 +1042,25 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
             is_dir: entry.is_dir,
         });
     }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    // In NTFS's order: by name, case-insensitively (a program may take the first entry that is a
+    // directory: Halo's profile list, 0x54cb11).
+    entries.sort_by(|a, b| {
+        (a.name.to_ascii_uppercase(), &a.name).cmp(&(b.name.to_ascii_uppercase(), &b.name))
+    });
+    if !root && host::fs::is_dir(&dir) {
+        for d in ["..", "."] {
+            if dos_match(file_pattern, d) {
+                entries.insert(
+                    0,
+                    FindEntry {
+                        name: d.into(),
+                        size: 0,
+                        is_dir: true,
+                    },
+                );
+            }
+        }
+    }
     if entries.is_empty() {
         super::set_last_error(2); // ERROR_FILE_NOT_FOUND
     }
@@ -864,7 +1086,11 @@ pub fn FindNextFileA(
     let data = find_data(entry);
     find.index += 1;
     drop(kernel32);
-    lpFindFileData.write(&mut ctx.memory, data).unwrap();
+    // Wine: dlls/kernelbase/file.c FindNextFileW stores *data (a bad pointer faults).
+    if lpFindFileData.write(&mut ctx.memory, data).is_none() {
+        crate::guest::bad_pointer("FindNextFileA", lpFindFileData.addr);
+        return false;
+    }
     true
 }
 

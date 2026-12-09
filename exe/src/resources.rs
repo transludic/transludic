@@ -30,7 +30,10 @@ struct IMAGE_RESOURCE_DIRECTORY {
 
 impl IMAGE_RESOURCE_DIRECTORY {
     fn entries(mem: &[u8]) -> impl Iterator<Item = IMAGE_RESOURCE_DIRECTORY_ENTRY> + '_ {
-        let (header, body) = <IMAGE_RESOURCE_DIRECTORY>::read_from_prefix(mem).unwrap();
+        // A directory cut short (an image without resources has an empty section): no entries.
+        let Ok((header, body)) = <IMAGE_RESOURCE_DIRECTORY>::read_from_prefix(mem) else {
+            return iter_pod_n::<IMAGE_RESOURCE_DIRECTORY_ENTRY>(&[], 0, 0);
+        };
         let count = (header.NumberOfIdEntries + header.NumberOfNamedEntries) as u32;
         // Entries are in memory immediately after the directory.
         iter_pod_n::<IMAGE_RESOURCE_DIRECTORY_ENTRY>(body, 0, count)

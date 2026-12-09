@@ -3,6 +3,7 @@ import type * as exe from "./exe/basicdd/basicdd.js";
 import type * as worker from "./worker.js";
 import { closeAudio, openAudio } from "./audio.js";
 import { KEYS } from "./keys.js";
+import { eventAge } from "./eventage.js";
 import { Gamepads, layoutFor, type PadSink } from "./gamepad.js";
 import { TouchControls, holdOrdersOn, holdRightChoice, onTouchSettings, touchLayoutFor, touchSettings, type TouchLayout } from "./touchui.js";
 import { renderScale, watchScale } from "./renderscale.js";
@@ -11,21 +12,25 @@ import { WebGL } from "./webgl.js";
 import { MAGIC as WEBGPU_MAGIC, WebGPUPlayer, requestGpu } from "./webgpu.js";
 import { frameShown, framesShown, pressHeld } from "./frames.js";
 import { WakeLock } from "./wakelock.js";
+import { d3d9Backend, type D3d9Backend } from "./d3d9backend.js";
 import { Telemetry, telemetryAllowed, telemetryNotice } from "./telemetry.js";
 import { CoverageUpload, pickCoverage } from "./coverage.js";
 import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
+import { mouseSlider, mouseSpeed, setMouseProgram } from "./mousespeed.js";
 import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./screen.js";
 import { Presenter } from "./present.js";
-import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
+import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
 import { showEnded } from "./ended.js";
 import * as load from "./loading.js";
 import { diag, installDiag } from "./diag.js";
+import { splitEnv, splitFiles as splitFileList } from "./splitfiles.js";
 import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
+import { DEVICE_WORD, gpuLoss, setGpuTelemetry, showGpuBlocked, verifyWebGL, verifyWebGpu, watchRejections, watchWebGpu } from "./gpuloss.js";
 
 class MessageQueue implements PadSink {
   private messages: Event[] = [];
@@ -100,8 +105,9 @@ class MessageQueue implements PadSink {
     this.canvas = dom;
     // Pointer events cover mouse, trackpad, pen and touch (iPad). A mouse or trackpad click
     // takes pointer lock where there is one, so the game gets unbounded motion for
-    // mouse-look. Without it (iPad Safari; ?nolock: RELATIVE), the pointer's positions go as
-    // MouseTo, which user32 turns into the motion that puts a cursor the game draws itself
+    // mouse-look. Without it (iPad Safari; ?nolock; and on any browser while the lock isn't held:
+    // before the first click, after Escape released it, or when the browser refused it), the
+    // pointer's positions go as MouseTo, which user32 turns into the motion that puts a cursor the game draws itself
     // (from relative motion, as Deus Ex does) under the pointer. Touch is direct too: the
     // cursor goes under the finger, and a tap clicks what is there.
     dom.style.touchAction = "none";
@@ -113,16 +119,23 @@ class MessageQueue implements PadSink {
           try {
             (dom.requestPointerLock() as any)?.catch?.(() => {});
           } catch {
-            // No pointer lock after all: RELATIVE handles motion.
+            // No pointer lock after all: mouseRelative handles motion.
           }
         }
         // Without pointer lock, the button acts where the pointer is: the game's cursor is
-        // put there first (see pointerTo).
-        if (!RELATIVE) return this.enqueue(e);
-        this.pointerTo(...canvasPos(dom, e.clientX, e.clientY), true);
+        // put there first (see pointerTo). (The lock asked for above comes later, if at all.)
+        // Homed only the first time after its position went stale (a rebase, other input): a
+        // homing turns a 3D view (Halo, a DirectInput program: a far move up and left), and
+        // after it the moves keep the cursor under the pointer (user32 cursor_to), so a click
+        // while playing (firing, with an iPad's trackpad) doesn't turn the view.
+        if (!mouseRelative(dom)) return this.enqueue(e);
+        const homeNow = !this.aligned || !this.following || this.fresh;
+        this.pointerTo(...canvasPos(dom, e.clientX, e.clientY), homeNow);
+        this.aligned = true;
+        this.fresh = false;
         this.enqueue(e);
         // Moves while the button is held follow on from here (drags), never homing.
-        [this.following, this.followed] = [true, performance.now()];
+        this.following = true;
         return;
       }
       // A second finger on the game: Escape (the game's menu; skips cutscenes), for touch-only
@@ -197,10 +210,12 @@ class MessageQueue implements PadSink {
       this.touch(() => this.enqueue(new PointerEvent("pointermove", e)));
       this.touch(() => this.enqueue(e));
     };
-    const other = (e: PointerEvent) => {
+    /** `cancelled`: the browser took the touch over (iOS: a system gesture, a scroll), so a
+     * held press is let go but nothing is clicked. */
+    const other = (e: PointerEvent, cancelled = false) => {
       debug(e);
       const touch = e.pointerType !== "mouse";
-      if ((touch ? TOUCH_RELATIVE : RELATIVE) && e.type === "pointermove") {
+      if ((touch ? TOUCH_RELATIVE : mouseRelative(dom)) && e.type === "pointermove") {
         if (touch && this.scroll) {
           if (this.scroll.at.has(e.pointerId)) {
             this.scroll.at.set(e.pointerId, [e.clientX, e.clientY]);
@@ -252,11 +267,17 @@ class MessageQueue implements PadSink {
           this.touch(() => this.pointerTo(x, y, false), 0);
         } else {
           // A mouse or trackpad: the game's cursor follows the pointer exactly (a 3D view
-          // turns by as much as the pointer moves). It is re-found (homed) after other input
-          // or a pause, either of which may have moved it (a menu that opened, say).
-          const now = performance.now();
-          this.pointerTo(x, y, e.buttons === 0 && (!this.following || now - this.followed > 500));
-          [this.following, this.followed] = [true, now];
+          // turns by as much as the pointer moves). Where the pointer was before is stale once
+          // it (re)entered the game, the page got the focus back, the lock was released or other
+          // input came: the first move after any of those is a fresh reference
+          // (rebase), no motion, not the pointer's distance from where it was last seen (that
+          // threw Halo's view at the sky). Never a homing MouseTo: for a program that draws its
+          // cursor from DirectInput's motion (Halo) that is a far move up and left, which turned its
+          // view by 70-200 px at every move after a rest (a click still homes: pointerdown).
+          if (e.buttons === 0 && (this.fresh || !this.following)) this.rebase(x, y);
+          else this.pointerTo(x, y, false);
+          this.fresh = false;
+          this.following = true;
         }
         return;
       }
@@ -276,6 +297,11 @@ class MessageQueue implements PadSink {
         this.tap = undefined;
         if (!tap) return;
         clearTimeout(tap.press);
+        if (cancelled) {
+          this.disarm(tap);
+          if (tap.held) this.touch(() => this.touchButton(false), 0);
+          return;
+        }
         // The button is chosen once for the tap, as it lifts: the right one for an armed
         // long-press or in Order mode (a mode button released before the click's own release,
         // a step later, doesn't split it).
@@ -305,13 +331,21 @@ class MessageQueue implements PadSink {
         const wait = this.mouseDownAt + TOUCH_STEP_MS - performance.now();
         if (wait > 0) return void setTimeout(() => this.enqueue(e), wait);
       }
-      if (!touch && e.type === "pointermove" && document.pointerLockElement === dom) return this.lockedMotion(e.movementX, e.movementY);
+      if (!touch && e.type === "pointermove" && document.pointerLockElement === dom) {
+        // Scaled by the player's mouse speed (mousespeed.ts; the fractions carry over).
+        const k = mouseSpeed();
+        return this.lockedMotion(e.movementX * k, e.movementY * k);
+      }
       if (!touch) return this.enqueue(e);
       if (e.isPrimary) this.touch(() => this.enqueue(e), TOUCH_STEP_MS, e.type === "pointerup");
     };
     dom.onpointerup = other;
+    // The pointer (re)enters the game: where it was is stale (see rebase).
+    dom.onpointerenter = () => {
+      this.fresh = true;
+    };
     dom.onpointermove = other;
-    dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e));
+    dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e), true);
     dom.oncontextmenu = this.discard;
     // The wheel (and two-finger trackpad scrolling) in notches: Deus Ex switches belt items,
     // lists scroll. Pixel deltas add up to a notch every WHEEL_PX.
@@ -401,7 +435,7 @@ class MessageQueue implements PadSink {
     if (ix || iy) this.relative(ix, iy);
   }
 
-  /** The finger down (RELATIVE): where it landed, whether it has moved off there, whether it
+  /** The finger down (TOUCH_RELATIVE): where it landed, whether it has moved off there, whether it
    * holds the button down (pressed and held still), and the timer that presses it. */
   private tap: { from: [number, number]; moved: boolean; held: boolean; armed: boolean; hover: boolean; press: number } | undefined;
   /** What a finger on the game does, set by the on-screen controls (touchui.ts) while a mode button
@@ -612,7 +646,7 @@ class MessageQueue implements PadSink {
     const [x, y] = edge ?? s.rest;
     this.touch(() => this.pointerTo(x, y, true), 0);
   }
-  /** The finger on the game's canvas (RELATIVE), by pointerId. */
+  /** The finger on the game's canvas (TOUCH_RELATIVE), by pointerId. */
   private finger: number | undefined;
   /** A mouse button (the left one unless said), pressed or released by touch, where the game's
    * cursor is. */
@@ -621,9 +655,21 @@ class MessageQueue implements PadSink {
     this.enqueue(new PointerEvent(down ? "pointerdown" : "pointerup", at));
   }
   /** The game's cursor is where the last pointer move put it: only pointer moves came since
-   * (RELATIVE; see enqueue). */
+   * (mouseRelative; see enqueue). */
   private following = false;
-  private followed = 0;
+  /** The pointer's last position is stale (it entered the game, the page got the focus back, the
+   * lock changed): its next move is a rebase. True as the game starts. */
+  private fresh = true;
+  /** The game's cursor was homed under the pointer by a click since the last rebase (see
+   * onpointerdown). */
+  private aligned = false;
+  /** A fresh reference for the game's cursor at canvas pixel (x, y), with no motion
+   * (host::Message::MouseRebase: bit 1 of MouseTo's flags; a program from before it takes a plain
+   * MouseTo there, as before). */
+  private rebase(x: number, y: number) {
+    this.aligned = false;
+    this.enqueue(new CustomEvent("pointerto", { detail: [x, y, 2] }));
+  }
   /** Relative motion, in steps of at most 32 pixels (few enough for a DirectInput buffer). */
   private relative(dx: number, dy: number) {
     const n = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 32));
@@ -662,7 +708,8 @@ class MessageQueue implements PadSink {
       if (e.type === "keydown") this.held.add(e.code);
       else this.held.delete(e.code);
       if (e.code === "Escape") this.lastEscape = performance.now();
-      else if (e.type === "keydown") this.lastOtherKey = performance.now();
+      // (Not a held key's auto-repeat: holding W, Escape would never count as the lock's loss.)
+      else if (e.type === "keydown" && !e.repeat) this.lastOtherKey = performance.now();
       this.enqueue(e);
     };
     window.addEventListener("keydown", key);
@@ -686,6 +733,7 @@ class MessageQueue implements PadSink {
       if (!deactivated) return;
       deactivated = false;
       this.enqueue(new CustomEvent("activate"));
+      this.fresh = true;
     };
     window.addEventListener("focus", activate);
     document.addEventListener("visibilitychange", activate);
@@ -694,6 +742,7 @@ class MessageQueue implements PadSink {
     // Firefox also drops the lock on its own (seen at a Return, typing StarCraft's ID name), and an
     // Escape there cancelled the dialog; nor when the page lost focus or was hidden.
     document.addEventListener("pointerlockchange", () => {
+      this.fresh = true;
       if (document.pointerLockElement) return;
       const now = performance.now();
       if (now - this.lastEscape < 200) return;
@@ -721,7 +770,15 @@ const LOCKED_MOTION = new WeakSet<Event>();
 const NO_LOCK = new URLSearchParams(window.location.search).has("nolock") || !("requestPointerLock" in Element.prototype);
 /** Without pointer lock: pointer and touch positions as MouseTo (?absolute: plain positions). */
 const ABSOLUTE = new URLSearchParams(window.location.search).has("absolute");
-const RELATIVE = NO_LOCK && !ABSOLUTE;
+/** A mouse's positions go as MouseTo (pointerto) unless the canvas holds the pointer lock: not only
+ * where there is no lock (?nolock, iPad Safari), but also on a desktop browser while it isn't held
+ * (before the first click on the game, after Escape released it, a request the browser refused).
+ * Sent as plain positions instead (WM_MOUSEMOVE at the pointer), they broke every program that
+ * re-centres the cursor and reads motion from there (Deus Ex, Thief): each move counted as the
+ * pointer's whole distance from the centre (the menu cursor jumped off, the view spun). */
+function mouseRelative(canvas: HTMLCanvasElement): boolean {
+  return !ABSOLUTE && document.pointerLockElement !== canvas;
+}
 /** Touch is handled the same way whether or not the browser has pointer lock (which is for a
  * mouse): the cursor under the finger, taps, holds, two-finger scrolling, looking (?absolute:
  * plain positions). */
@@ -810,11 +867,25 @@ class Host implements exe.WasmHost {
   /** Pauses the program while the page is hidden (lifecycle.ts). */
   pause: Pause | undefined;
 
+  /** Calls from the worker this page has no method for, reported once each. */
+  private unknownCalls = new Set<string>();
+
   onMessage(e: MessageEvent<exe.Msg>) {
     // Paused: the call waits, and the program with it if it waits for the answer.
     if (this.pause?.hold(() => this.onMessage(e), !!e.data.retAddr)) return;
     const msg = e.data;
     this.lastCall = { func: msg.func, at: performance.now(), waiting: !!msg.retAddr };
+    if (typeof (this as any)[msg.func] !== "function") {
+      // A call this page doesn't have (a newer worker than the page: a hosted build pairing an
+      // older page with newer wasm): logged once by name; one waited for gets a failure.
+      if (!this.unknownCalls.has(msg.func)) {
+        this.unknownCalls.add(msg.func);
+        console.warn(`the worker called ${msg.func}, which this page doesn't have: ignored`);
+        this.telemetry?.error(`unknown host call: ${msg.func}`);
+      }
+      if (msg.retAddr) this.finishSync(msg.retAddr, SYNC_FAILED);
+      return;
+    }
     let ret;
     try {
       ret = (this as any)[msg.func](...msg.args);
@@ -979,7 +1050,10 @@ class Host implements exe.WasmHost {
   /** A start-up milestone, from the page or the worker (worker.ts). */
   mark(name: string, ms?: number): void {
     this.telemetry?.mark(name, ms);
+    this.onMark?.(name);
   }
+  /** The page's own use of the milestones (the start screen's stages, start.ts). */
+  onMark: ((name: string) => void) | undefined;
 
   console_write(text: string): void {
     this.telemetry?.write(text);
@@ -1057,11 +1131,32 @@ class Host implements exe.WasmHost {
   /** The frame the window shows, at the game's size (globalThis.shownFrame, for test harnesses
    * that wait for a screen or compare scalers). */
   shownFrame = (globalThis as any).shownFrame = (): { w: number; h: number; rgba: Uint8Array | Uint8ClampedArray } | undefined => {
+    if (this.glCanvas) {
+      // GL or WebGPU frames: the canvas reads blank outside the task that drew it, so its frames
+      // are copied as they come once this is asked for (snapShown), the latest returned. (The
+      // presenter, which a program may have made for 2D frames before, shows nothing now.)
+      this.wantShown = true;
+      const c = this.glShown;
+      return c && { w: c.width, h: c.height, rgba: c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data };
+    }
     if (this.presenter) return this.presenter.readShown();
     const s = this.shown;
     if (!s) return undefined;
     return { w: s.width, h: s.height, rgba: s.getContext("2d")!.getImageData(0, 0, s.width, s.height).data };
   };
+
+  /** shownFrame for GL and WebGPU: asked for, and the last frame at the game's size. */
+  private wantShown = false;
+  private glShown: HTMLCanvasElement | undefined;
+  private snapShown() {
+    const src = this.glCanvas!;
+    const [w, h] = gameSize(src);
+    const c = (this.glShown ??= document.createElement("canvas"));
+    if (c.width !== w || c.height !== h) [c.width, c.height] = [w, h];
+    // (?gpupad: the frame is the canvas's top rows.)
+    const rows = this.webgpu?.frameRows() || src.height;
+    c.getContext("2d", { willReadFrequently: true })!.drawImage(src, 0, 0, src.width, rows, 0, 0, w, h);
+  }
 
   /** The surface the window shows, and scratch for scaling it (screen.ts draw2d). */
   private shown: HTMLCanvasElement | undefined;
@@ -1135,12 +1230,13 @@ class Host implements exe.WasmHost {
   }
 
   private serializeMessage(event: Event): number[] {
-    const msg = this.serializeEvent(event);
+    // [kind, a, b, c, age]: age, how long ago the event happened (eventage.ts).
+    const msg = [...this.serializeEvent(event), eventAge(event.timeStamp, performance.now())];
     if (debugDom) console.log(`input ${event.type} ${(event as PointerEvent).pointerType ?? ""} -> ${msg}`);
     // ?telemetry: every message the program takes, as [ms, frames presented, ...message], posted
     // in "input" samples (a player's session, for replaying it: tools/bots).
     if (this.telemetry) {
-      this.inputLog.push([Math.round(performance.now()), this.renderStats.frames, ...msg]);
+      this.inputLog.push([Math.round(performance.now()), this.renderStats.frames, ...msg.slice(0, 4)]);
       if (this.inputLog.length >= 200 || performance.now() - this.inputLogAt > 2000) {
         this.telemetry.sample({ kind: "input", events: this.inputLog });
         this.inputLog = [];
@@ -1213,8 +1309,9 @@ class Host implements exe.WasmHost {
           return atCursor;
         }
         // Motion arrives as pointerto/pointerrel (listen); buttons where the guest's cursor is.
-        // (Touch: whether or not the browser has pointer lock, see TOUCH_RELATIVE.)
-        if (RELATIVE || (TOUCH_RELATIVE && e.pointerType !== "mouse")) return e.type === "pointermove" ? [7, 0, 0, 0] : atCursor;
+        // (A mouse without the lock, see mouseRelative; touch whether or not the browser has
+        // pointer lock, see TOUCH_RELATIVE.)
+        if (!ABSOLUTE) return e.type === "pointermove" ? [7, 0, 0, 0] : atCursor;
         const [x, y] = canvasPos(canvas, e.clientX, e.clientY);
         const down = e.type === "pointermove" ? 0 : 1 << button;
         return [code, x, y, down | (hostButtons(e.buttons) << 16)];
@@ -1325,6 +1422,8 @@ class Host implements exe.WasmHost {
     const word = new Uint32Array(this.wasmMemory.buffer, addr, 1);
     const words = ((globalThis as any).guestWords ??= {});
     words[name] = () => Atomics.load(word, 0);
+    // d3d9's device state: the page tells the program of a lost GPU device through it.
+    if (name === DEVICE_WORD) gpuLoss().attach(word);
   }
 
   /** Runtime interrupts (Host::start_ticker in host/src/wasm.rs): store 0 to the word at
@@ -1391,6 +1490,20 @@ class Host implements exe.WasmHost {
   /** GL_STATS: frames, and ms spent running their commands. */
   private glStats = { frames: 0, ms: 0, since: performance.now() };
 
+  /** d3d9's WebGPU device: when it's lost (gpuloss.ts watchWebGpu), a new one, and a new player
+   * on the canvas. */
+  watchGpu(device: any, features: string[], log: (text: string) => void) {
+    watchWebGpu(device, features, requestGpu, log, (fresh) => {
+      this.gpuDevice = fresh;
+      if (this.glCanvas && this.webgpu) {
+        this.webgpu = new WebGPUPlayer(this.wasmMemory, this.glCanvas, fresh, (text: string) => {
+          console.error(text);
+          this.console_write(text + "\n");
+        });
+      }
+    });
+  }
+
   /** GL commands from the worker (host/src/wasm.rs run_gl): `len` words at `ptr`, run on the
    * game's canvas. Then the word at `busy` is cleared (and notified): the worker records the next
    * frame meanwhile and waits for this buffer only to start the one after. `frame`: the commands
@@ -1398,6 +1511,13 @@ class Host implements exe.WasmHost {
    * program (and the page shows each frame as soon as it comes). */
   gl_run(ptr: number, len: number, busy: number, frame: number, workerMs?: number): void {
     const flag = new Int32Array(this.wasmMemory.buffer, busy, 1);
+    if (gpuLoss().dropping()) {
+      // Recorded for a lost GPU device (gpuloss.ts): not run (its objects are the lost device's),
+      // nor counted as a frame. The worker goes on at once.
+      Atomics.store(flag, 0, 0);
+      Atomics.notify(flag, 0);
+      return;
+    }
     const start = performance.now();
     let pending: Promise<void> | undefined;
     try {
@@ -1421,7 +1541,7 @@ class Host implements exe.WasmHost {
           console.error(text);
           this.console_write(text + "\n");
         };
-        if (gpu) this.webgpu = new WebGPUPlayer(this.wasmMemory, c, this.gpuDevice, log);
+        if (gpu) this.webgpu = new WebGPUPlayer(this.wasmMemory, c, this.gpuDevice, log, (t) => this.telemetry?.error(t));
         else this.webgl = new WebGL(this.wasmMemory, c, log);
         this.firstFrame?.();
       }
@@ -1430,6 +1550,7 @@ class Host implements exe.WasmHost {
       // Count the GPU's time too, what drawing at a higher resolution (?res) costs: reading a
       // pixel waits for everything drawn before it (finish() didn't wait, in Chrome).
       if (GL_STATS && frame) this.webgl?.gl.readPixels(0, 0, 1, 1, WebGL2RenderingContext.RGBA, WebGL2RenderingContext.UNSIGNED_BYTE, ONE_PIXEL);
+      if (frame && this.wantShown && this.glCanvas) this.snapShown();
       if (frame && this.captures.length && this.glCanvas) {
         const shot = shotOf(this.glCanvas);
         for (const ok of this.captures.splice(0)) ok(shot);
@@ -1563,6 +1684,9 @@ type Program = {
   scrollView?: boolean;
   /** A Direct3D 9 program: it renders with WebGPU where there is a device (`?d3d9=gl|webgpu`). */
   d3d9?: boolean;
+  /** The Direct3D 9 backend it starts on without `?d3d9=` (default WebGPU; WebGL 2 stays the
+   * fallback either way): d3d9backend.ts. */
+  d3d9Backend?: D3d9Backend;
   /** It doesn't run properly without WebGPU: where the browser has no WebGPU device, the page says
    * so before downloading anything, with a link to try anyway (`?gpucheck=0`; `?gpucheck=1` checks for any program). */
   needsWebGPU?: boolean;
@@ -1811,9 +1935,11 @@ async function startScreen(program: Program): Promise<StartScreen> {
   document.title = title;
   const screen = new StartScreen(title);
   let total: number | undefined;
+  let wasm: number | undefined;
   try {
     const first = await (await fetch(program.files!.first!, { cache: "no-cache" })).json();
     total = first.wasm + first.files;
+    wasm = first.wasm;
   } catch {
     // Unknown: the bar shows the bytes alone.
   }
@@ -1821,7 +1947,7 @@ async function startScreen(program: Program): Promise<StartScreen> {
   await screen.tap(`The first start downloads ${mb}; the browser keeps them for the next time.`,
     "The rest of the game downloads in the background while you play.");
   diag("tap", { total });
-  screen.downloading(total);
+  screen.downloading(total, wasm);
   return screen;
 }
 
@@ -1867,6 +1993,7 @@ async function main() {
     return;
   }
   const name = params.get("exe") ?? "";
+  setMouseProgram(name);
   // Not in a hosted build: only its own programs.
   const program = PROGRAMS.get(name) ?? (HOSTED ? undefined : await externalProgram(name));
   // A hosted build starts with a tap (start.ts), then shows the download until the first frame.
@@ -1879,6 +2006,9 @@ async function main() {
     console.warn(t);
     telemetry?.sample({ kind: "webgpu", text: t });
   };
+  // Unhandled promise rejections as telemetry, by signature (gpuloss.ts).
+  watchRejections((sample) => telemetry?.sample(sample as any));
+  setGpuTelemetry((sample) => telemetry?.sample(sample as any));
   // Before the start screen and any download: a program that needs WebGPU, in a browser without it.
   let gpu: Awaited<ReturnType<typeof requestGpu>> | undefined;
   let gpuAsked = false;
@@ -1925,6 +2055,10 @@ async function main() {
   const host = new Host(memory);
   if (start) {
     host.onProgress = (bytes) => start.wasmBytes(bytes);
+    // The worker's module compiled and instantiated (worker.ts): "Starting game…".
+    host.onMark = (name) => {
+      if (name === "wasm-ready") start.instantiated();
+    };
     host.firstFrame = () => {
       diag("first frame");
       start.frame();
@@ -1965,6 +2099,8 @@ async function main() {
     };
   }
   // ?remote: commands from the dev server (remote.ts), for testing on a device like an iPad.
+  // Never in a hosted build: HOSTED is a build-time constant, and the hosted bundle doesn't carry
+  // remote.ts at all (it can drive the program and read its memory; hosted_gate_test.mjs).
   if (!HOSTED && params.has("remote")) new Remote(host, "./__remote");
   // Safari ignores user-scalable=no: a pinch or double tap can still zoom the page and leave
   // part of the game off screen. Its own gesture events can be cancelled.
@@ -2013,24 +2149,47 @@ async function main() {
   // is made now: the worker records commands without asking the page. With it, the WebGL probe below
   // is skipped (no throwaway context; in headless Chrome a failed WebGL context restarted the GPU
   // process, which lost the device).
+  // A device made at the check above, before the start tap, may have been lost meanwhile (a GPU
+  // process restart, the tab in the background): asked for again (d3d9 falls back to WebGL 2
+  // without one).
+  if (gpu?.lost) {
+    gpuLog("WebGPU: the device made at the start was lost: asking again");
+    gpu = await requestGpu(gpuLog);
+  }
   if (program.webgpu) {
     if (!gpuAsked) gpu = await requestGpu((t) => console.warn(t));
     gpuAsked = true;
+    // A device that doesn't draw, or none where the browser has WebGPU (3D blocked for the site
+    // after GPU crashes): a message, not a white canvas (gpuloss.ts).
+    const checked = gpu ? await verifyWebGpu(gpu.device) : { ok: !(navigator as any).gpu, why: "no WebGPU adapter" };
+    if (!checked.ok) return showGpuBlocked(checked.why);
     if (gpu) {
       host.gpuDevice = gpu.device;
       env.push(["THESEUS_WEBGPU_FEATURES", gpu.features.join(",")]);
+      // Lost: a reload (no Direct3D 9 device to rebuild in place), which checks again.
+      host.watchGpu(gpu.device, gpu.features, gpuLog);
     }
     console.log(`OpenGL on WebGPU: ${gpu ? `${gpu.adapter}; features: ${gpu.features.join(", ") || "none"}` : "no WebGPU device: nothing will be drawn"}`);
     telemetry?.sample({ kind: "gl", backend: gpu ? "webgpu" : "none", adapter: gpu?.adapter, features: gpu?.features });
   }
   if (program.d3d9) {
-    const want = params.get("d3d9") ?? "webgpu";
+    const want = d3d9Backend(params, name, program, D3D9_BACKENDS);
     if (want !== "webgpu") gpu = undefined;
     else if (!gpuAsked) gpu = await requestGpu(gpuLog);
+    // Each backend checked before it's declared ready (gpuloss.ts: Chrome may have turned 3D off
+    // for the site after GPU crashes); with neither, a message, not a white canvas.
+    const checked = gpu && (await verifyWebGpu(gpu.device));
+    if (gpu && checked && !checked.ok) {
+      gpuLog(`WebGPU: the device doesn't draw (${checked.why}): WebGL 2 instead`);
+      gpu = undefined;
+    }
     if (gpu) {
       host.gpuDevice = gpu.device;
       env.push(["THESEUS_D3D9_BACKEND", "webgpu"], ["THESEUS_WEBGPU_FEATURES", gpu.features.join(",")]);
+      host.watchGpu(gpu.device, gpu.features, gpuLog);
     } else {
+      const gl = verifyWebGL();
+      if (!gl.ok) return showGpuBlocked(gl.why, (sample) => telemetry?.sample(sample as any));
       env.push(["THESEUS_D3D9_BACKEND", "gl"]);
     }
     console.log(`d3d9: ${gpu ? `WebGPU (${gpu.adapter}; features: ${gpu.features.join(", ") || "none"})` : "WebGL 2"}`);
@@ -2093,8 +2252,8 @@ async function main() {
   const split = program.split && program.files ? await splitInfo(name) : undefined;
   const splitFiles: [string, number, string, string][] = [];
   if (split) {
-    env.push(["THESEUS_SPLIT", split.modules.map((m) => m.name).join(",")]);
-    for (const m of split.modules) splitFiles.push([`theseus-split/${m.name}.wasm`, m.size, m.hash, exeUrl(name, m.file)]);
+    env.push(...splitEnv(split));
+    splitFiles.push(...splitFileList(split, (file) => exeUrl(name, file)));
     console.log(`${name}: ${split.modules.length} code modules loaded with their DLLs (${split.modules.map((m) => m.name).join(", ")})`);
   }
   // THESEUS_SCREEN=auto (from program.json or ?env.THESEUS_SCREEN=auto): resolve to the page's
@@ -2150,6 +2309,7 @@ async function main() {
           load.fileStats(m.stats);
           // The start screen counts what the game waits for, not the background download.
           start?.fileBytes(m.stats.fetched - m.stats.fillFetched, m.stats.fgInflight);
+          start?.fileReads(m.stats.reads);
         }
         else if (m.prefetch) {
           // The working set downloading before the program starts (io.ts).
@@ -2175,7 +2335,10 @@ async function main() {
     io = channel.port2;
   }
   // The menu (menu.ts): offline download, saves export and import, the home screen prompt.
-  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, touchSettings(touchLayout, holdRight, name));
+  // (Settings: the mouse speed under pointer lock (mousespeed.ts), then the touch controls'.)
+  const settings = document.createElement("div");
+  settings.append(mouseSlider(), ...[touchSettings(touchLayout, holdRight, name)].filter((e) => e !== undefined));
+  setupMenu(name, ioClient, program.files?.index, (text) => host.console_write(text + "\n"), host.pause, settings);
   host.threadInit = { name, ioWorker, clock: host.pause.enabled ? host.pause.clock : undefined, ...(split ? { split } : {}), ...(exeVariant() ? { variant: exeVariant() } : {}) };
   const park = Number(params.get("parkthreads") ?? 0);
   const message: worker.StartMessage = { env, name, memory, files, ...(park ? { park } : {}), ...(split ? { split } : {}), ...(host.pause.enabled ? { clock: host.pause.clock } : {}), ...(io ? { io } : {}), ...(exeVariant() ? { variant: exeVariant() } : {}) };

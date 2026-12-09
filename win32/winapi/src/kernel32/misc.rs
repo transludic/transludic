@@ -4,17 +4,50 @@ use crate::{Ptr, kernel32, stub};
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 
+/// The thread's last error is its TEB's LastErrorValue, as on Windows: code may read and write
+/// it there directly (Wine's own headers inline GetLastError/SetLastError that way). Builtins
+/// set it through set_last_error (no Context at hand), which keeps it here; the dllexport
+/// wrapper's end (ucsnap) copies it to the TEB (flush_last_error).
+// Wine: dlls/ntdll/error.c RtlGetLastWin32Error / RtlSetLastWin32Error (NtCurrentTeb()->LastErrorValue)
 #[win32_derive::dllexport]
-pub fn GetLastError(_ctx: &mut Context) -> u32 {
-    LAST_ERROR.with(|e| e.get())
+pub fn GetLastError(ctx: &mut Context) -> u32 {
+    flush_last_error(ctx);
+    match teb_last_error(ctx) {
+        Some(at) => {
+            let v = ctx.memory.read::<u32>(at);
+            LAST_ERROR.with(|e| e.set(v));
+            v
+        }
+        None => LAST_ERROR.with(|e| e.get()),
+    }
 }
 
 thread_local! {
     static LAST_ERROR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// set_last_error since the last flush_last_error.
+    static LAST_ERROR_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn set_last_error(code: u32) {
     LAST_ERROR.with(|e| e.set(code));
+    LAST_ERROR_DIRTY.with(|d| d.set(true));
+}
+
+/// The address of the running thread's TEB LastErrorValue (32-bit code with a TEB).
+fn teb_last_error(ctx: &Context) -> Option<u32> {
+    let fs = ctx.cpu.regs.fs_base;
+    (fs != 0 && !ctx.cpu.long_mode()).then(|| fs.wrapping_add(0x34))
+}
+
+/// Copy an error set_last_error set to the TEB (after every builtin: lib.rs ucsnap).
+#[inline(always)]
+pub fn flush_last_error(ctx: &mut Context) {
+    if LAST_ERROR_DIRTY.with(|d| d.replace(false)) {
+        if let Some(at) = teb_last_error(ctx) {
+            let v = LAST_ERROR.with(|e| e.get());
+            ctx.memory.write::<u32>(at, v);
+        }
+    }
 }
 
 /// This thread's last error (GetLastError).
@@ -34,9 +67,11 @@ pub fn io_error_code(err: &std::io::Error) -> u32 {
     }
 }
 
+// Wine: dlls/ntdll/error.c RtlSetLastWin32Error
 #[win32_derive::dllexport]
-pub fn SetLastError(_ctx: &mut Context, dwErrCode: u32) {
+pub fn SetLastError(ctx: &mut Context, dwErrCode: u32) {
     set_last_error(dwErrCode);
+    flush_last_error(ctx);
 }
 
 #[win32_derive::dllexport]
@@ -46,8 +81,11 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
     if (size as usize) < name.len() + 1 {
         return false;
     }
-    ctx.memory[lpBuffer.addr..][..name.len()].copy_from_slice(name);
-    ctx.memory.write::<u8>(lpBuffer.addr + name.len() as u32, 0);
+    // Wine: dlls/kernel32/computername.c GetComputerNameA stores the string (a bad pointer faults: guest::bad_pointer).
+    if !crate::guest::write_cstr(&mut ctx.memory, lpBuffer.addr, name) {
+        crate::guest::bad_pointer("GetComputerNameA", lpBuffer.addr);
+        return false;
+    }
     nSize.write(&mut ctx.memory, name.len() as u32);
     true
 }
@@ -108,7 +146,11 @@ pub fn GetStartupInfoA(ctx: &mut Context, lpStartupInfo: Ptr<STARTUPINFOA>) {
         cb: std::mem::size_of::<STARTUPINFOA>() as u32,
         ..Default::default()
     };
-    lpStartupInfo.write(&mut ctx.memory, info).unwrap();
+    // Wine: dlls/kernelbase/process.c GetStartupInfoW stores *info (a bad pointer faults:
+    // guest::bad_pointer; the function returns nothing).
+    if lpStartupInfo.write(&mut ctx.memory, info).is_none() {
+        crate::guest::bad_pointer("GetStartupInfoA", lpStartupInfo.addr);
+    }
 }
 
 #[win32_derive::dllexport]
@@ -130,7 +172,12 @@ pub struct OSVERSIONINFO {
 
 #[win32_derive::dllexport]
 pub fn GetVersionExA(ctx: &mut Context, lpVersionInformation: Ptr<OSVERSIONINFO>) -> bool {
-    let size = ctx.memory.read::<u32>(lpVersionInformation.addr);
+    // Wine: dlls/kernelbase/version.c GetVersionExA reads dwOSVersionInfoSize and stores the
+    // structure (a bad pointer faults: guest::bad_pointer).
+    let Some(size) = Ptr::<u32>::new(lpVersionInformation.addr).read(&ctx.memory) else {
+        crate::guest::bad_pointer("GetVersionExA", lpVersionInformation.addr);
+        return false;
+    };
     if size < std::mem::size_of::<OSVERSIONINFO>() as u32 {
         log::error!("GetVersionExA undersized buffer");
         return false;
@@ -141,8 +188,10 @@ pub fn GetVersionExA(ctx: &mut Context, lpVersionInformation: Ptr<OSVERSIONINFO>
         dwPlatformId: 2,   /* VER_PLATFORM_WIN32_NT */
         ..Default::default()
     };
-    lpVersionInformation.write(&mut ctx.memory, info).unwrap();
-
+    if lpVersionInformation.write(&mut ctx.memory, info).is_none() {
+        crate::guest::bad_pointer("GetVersionExA", lpVersionInformation.addr);
+        return false;
+    }
     true
 }
 
@@ -171,6 +220,8 @@ fn find_aligned(mappings: &runtime::Mappings, size: u32) -> u32 {
     start
 }
 
+// Wine: dlls/kernelbase/memory.c VirtualAlloc (NtAllocateVirtualMemory: a reservation at an
+// address starts at the 64 KiB boundary below it)
 #[win32_derive::dllexport]
 pub fn VirtualAlloc(
     ctx: &mut Context,
@@ -196,8 +247,29 @@ pub fn VirtualAlloc(
         virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize)
     };
     // Executable memory: code made at run time, which the interpreter may run.
-    crate::interp::note_protection(addr, dwSize, flProtect);
+    let (at, len) = protected_range(lpAddress.addr, dwSize, addr);
+    crate::interp::note_protection(at, len, flProtect);
     addr
+}
+
+/// The range VirtualAlloc's protection covers: from the address returned (`got`) to the end of
+/// what was asked for (`requested`, `size`). A new reservation at an unaligned address starts at
+/// the 64 KiB boundary below it, so it is longer than `size`: registering only `size` bytes
+/// from there left the tail (the code at the address asked for) unregistered for the
+/// interpreter. (0, 0) if it failed.
+fn protected_range(requested: u32, size: u32, got: u32) -> (u32, u32) {
+    if got == 0 {
+        return (0, 0);
+    }
+    let from = if requested != 0 && requested >= got {
+        requested
+    } else {
+        got
+    };
+    // At most to 4 GB; got <= from, so the length never underflows.
+    let end = u64::from(from).saturating_add(u64::from(size)).min(1 << 32);
+    let len = end.saturating_sub(u64::from(got));
+    (got, u32::try_from(len).unwrap_or(u32::MAX))
 }
 
 /// VirtualAlloc at `addr`: inside an earlier reservation, committing (or re-protecting) part of
@@ -281,6 +353,29 @@ pub fn VirtualFree(
 
 #[cfg(test)]
 mod tests {
+
+    /// A new reservation at an unaligned address (it starts at the 64 KiB boundary below)
+    /// registers its protection up to the end of what was asked for, not `size` bytes from the
+    /// boundary; an allocation anywhere else covers its own size.
+    #[test]
+    fn protected_range_covers_request() {
+        use super::protected_range;
+        assert_eq!(
+            protected_range(0x1_2345, 0x100, 0x1_0000),
+            (0x1_0000, 0x2445)
+        );
+        assert_eq!(protected_range(0, 0x100, 0x5_0000), (0x5_0000, 0x100));
+        assert_eq!(
+            protected_range(0x5_0000, 0x100, 0x5_0000),
+            (0x5_0000, 0x100)
+        );
+        assert_eq!(protected_range(0x1_2345, 0x100, 0), (0, 0));
+        assert_eq!(
+            protected_range(0xffff_f000, 0x2000, 0xffff_0000),
+            (0xffff_0000, 0x1_0000)
+        );
+    }
+
     /// VirtualAlloc at an address reserves exactly there (rounded to 64 KiB), commits inside a
     /// reservation succeed, and an overlapping or out-of-guest request fails.
     #[test]
@@ -353,20 +448,51 @@ pub fn OutputDebugStringW(ctx: &mut Context, lpOutputString: Ptr<u16>) {
 
 #[win32_derive::dllexport]
 pub fn lstrcpyW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> u32 /* WSTR */ {
-    let buf = &ctx.memory[lpString2.addr..];
-    let len = buf.chunks_exact(2).position(|c| c == &[0, 0]).unwrap();
-    let src = lpString2.addr as usize;
-    let dst = lpString1.addr as usize;
-    ctx.memory
-        .bytes
-        .copy_within(src..src + len + 2, dst as usize);
+    // Wine: dlls/kernel32/virtual.c lstrcpyW: wcscpy under __TRY; a fault (a string without a
+    // terminator in memory, a destination outside it, NULL) is NULL with
+    // ERROR_INVALID_PARAMETER.
+    let fail = || {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        0
+    };
+    if lpString1.addr == 0 || lpString2.addr == 0 {
+        return fail();
+    }
+    let mem = &ctx.memory.bytes;
+    let Some(units) = mem.get(runtime::fold(lpString2.addr) as usize..) else {
+        return fail();
+    };
+    let Some(len) = units.chunks_exact(2).position(|c| c == [0, 0]) else {
+        return fail();
+    };
+    let Some(src) = units
+        .get(..len.saturating_mul(2).saturating_add(2))
+        .map(|s| s.to_vec())
+    else {
+        return fail();
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, lpString1.addr, &src) {
+        return fail();
+    }
     lpString1.addr
 }
 
 #[win32_derive::dllexport]
 pub fn lstrlenW(ctx: &mut Context, lpString: Ptr<u16>) -> i32 {
-    let buf = &ctx.memory[lpString.addr..];
-    buf.chunks_exact(2).position(|c| c == &[0, 0]).unwrap() as i32
+    // Wine: dlls/kernelbase/string.c KERNELBASE_lstrlenW: 0 with ERROR_INVALID_PARAMETER for a
+    // string that faults.
+    let (p, mem) = (runtime::fold(lpString.addr) as usize, &ctx.memory.bytes);
+    let len = (p != 0)
+        .then(|| mem.get(p..))
+        .flatten()
+        .and_then(|b| b.chunks_exact(2).position(|c| c == [0, 0]));
+    match len {
+        Some(n) => n as i32,
+        None => {
+            crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+            0
+        }
+    }
 }
 
 #[win32_derive::dllexport(stub)]

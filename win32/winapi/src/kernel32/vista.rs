@@ -30,38 +30,86 @@ pub fn DecodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
     Ptr
 }
 
-/// SLIST_HEADER (8 bytes: Next, Depth|Sequence). Threads take turns (gil.rs), so plain
-/// accesses are atomic enough.
+/// SLIST_HEADER (8 bytes: Next, Depth (u16), Sequence (u16)), all zero.
+/// Wine: dlls/ntdll/sync.c RtlInitializeSListHead
 #[win32_derive::dllexport]
 pub fn InitializeSListHead(ctx: &mut Context, ListHead: u32) {
     ctx.memory.write::<u64>(ListHead, 0);
 }
+
+/// Pushes `ListEntry` and returns the previous first entry. A 64-bit compare-and-swap of the
+/// whole header, as Windows does it, so it stays atomic against guest code doing its own
+/// cmpxchg8b on the header and against threads running in parallel; the depth and the sequence
+/// count up. Wine: dlls/ntdll/sync.c RtlInterlockedPushEntrySList (32-bit header).
 #[win32_derive::dllexport]
 pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u32) -> u32 {
-    let first = ctx.memory.read::<u32>(ListHead);
-    ctx.memory.write::<u32>(ListEntry, first);
-    ctx.memory.write::<u32>(ListHead, ListEntry);
-    let depth = ctx.memory.read::<u16>(ListHead + 4);
-    ctx.memory.write::<u16>(ListHead + 4, depth.wrapping_add(1));
-    first
+    let mut old = ctx.memory.atomic_load::<u64>(ListHead);
+    loop {
+        let (first, depth, sequence) = (old as u32, (old >> 32) as u16, (old >> 48) as u16);
+        ctx.memory.write::<u32>(ListEntry, first);
+        let new = ListEntry as u64
+            | (depth.wrapping_add(1) as u64) << 32
+            | (sequence.wrapping_add(1) as u64) << 48;
+        match ctx.memory.atomic_cas::<u64>(ListHead, old, new) {
+            Ok(_) => return first,
+            Err(now) => old = now,
+        }
+    }
 }
 
-/// The features `ctx.cpuid_sse2()` reports (tc --sse): MMX, SSE, SSE2 and RDTSC; not SSE3 or
-/// later (the CRT's and libvpx's SSSE3+ paths stay cold), no cmpxchg8b (tc lacks it), no
-/// __fastfail (int 29h).
+/// IsProcessorFeaturePresent: what the program's own `cpuid` says, as Wine derives the
+/// features from CPUID: the runtime's cpuid (a Pentium II: FPU, TSC, MMX), or with the x64
+/// feature, which programs translated with tc --sse are built with, cpuid_sse2 (adds CX8, CMOV,
+/// FXSR, SSE, SSE2), as the interpreter's cpuid does. Two divergences from Wine, which reports
+/// both on every x86: PF_COMPARE_EXCHANGE_DOUBLE only when cpuid has CX8 (tc translates
+/// cmpxchg8b only with --sse), and no PF_FASTFAIL_AVAILABLE (int 29h isn't handled).
+// Wine: dlls/kernelbase/process.c IsProcessorFeaturePresent, dlls/ntdll/unix/system.c
+// get_cpuinfo (the features from CPUID leaf 1)
 #[win32_derive::dllexport]
-pub fn IsProcessorFeaturePresent(_ctx: &mut Context, ProcessorFeature: u32) -> bool {
-    const PF_MMX_INSTRUCTIONS_AVAILABLE: u32 = 3;
-    const PF_XMMI_INSTRUCTIONS_AVAILABLE: u32 = 6;
-    const PF_RDTSC_INSTRUCTION_AVAILABLE: u32 = 8;
-    const PF_XMMI64_INSTRUCTIONS_AVAILABLE: u32 = 10;
-    matches!(
-        ProcessorFeature,
-        PF_MMX_INSTRUCTIONS_AVAILABLE
-            | PF_XMMI_INSTRUCTIONS_AVAILABLE
-            | PF_RDTSC_INSTRUCTION_AVAILABLE
-            | PF_XMMI64_INSTRUCTIONS_AVAILABLE
-    )
+pub fn IsProcessorFeaturePresent(ctx: &mut Context, ProcessorFeature: u32) -> bool {
+    let (ecx, edx) = cpuid_leaf1(ctx);
+    let bit = |r: u32, n: u32| r & (1 << n) != 0;
+    match ProcessorFeature {
+        0 => false,                        // PF_FLOATING_POINT_PRECISION_ERRATA
+        1 => !bit(edx, 0),                 // PF_FLOATING_POINT_EMULATED
+        2 => bit(edx, 8),                  // PF_COMPARE_EXCHANGE_DOUBLE
+        3 => bit(edx, 23),                 // PF_MMX_INSTRUCTIONS_AVAILABLE
+        6 => bit(edx, 24) && bit(edx, 25), // PF_XMMI_INSTRUCTIONS_AVAILABLE (FXSR and SSE)
+        8 => bit(edx, 4),                  // PF_RDTSC_INSTRUCTION_AVAILABLE
+        9 => bit(edx, 6),                  // PF_PAE_ENABLED
+        10 => bit(edx, 26),                // PF_XMMI64_INSTRUCTIONS_AVAILABLE
+        13 => bit(ecx, 0),                 // PF_SSE3_INSTRUCTIONS_AVAILABLE
+        14 => bit(ecx, 13),                // PF_COMPARE_EXCHANGE128
+        17 => bit(ecx, 27),                // PF_XSAVE_ENABLED
+        36 => bit(ecx, 9),                 // PF_SSSE3_INSTRUCTIONS_AVAILABLE
+        37 => bit(ecx, 19),                // PF_SSE4_1_INSTRUCTIONS_AVAILABLE
+        38 => bit(ecx, 20),                // PF_SSE4_2_INSTRUCTIONS_AVAILABLE
+        39 => bit(ecx, 28),                // PF_AVX_INSTRUCTIONS_AVAILABLE
+        _ => false,
+    }
+}
+
+/// CPUID leaf 1's ecx and edx, from the cpuid the program executes (runtime ops/misc.rs).
+fn cpuid_leaf1(ctx: &mut Context) -> (u32, u32) {
+    let saved = (
+        ctx.cpu.regs.eax,
+        ctx.cpu.regs.ebx,
+        ctx.cpu.regs.ecx,
+        ctx.cpu.regs.edx,
+    );
+    ctx.cpu.regs.eax = 1;
+    #[cfg(feature = "x64")]
+    ctx.cpuid_sse2();
+    #[cfg(not(feature = "x64"))]
+    ctx.cpuid();
+    let r = (ctx.cpu.regs.ecx, ctx.cpu.regs.edx);
+    (
+        ctx.cpu.regs.eax,
+        ctx.cpu.regs.ebx,
+        ctx.cpu.regs.ecx,
+        ctx.cpu.regs.edx,
+    ) = saved;
+    r
 }
 
 #[win32_derive::dllexport]
@@ -223,6 +271,8 @@ pub fn EnumSystemLocalesW(_ctx: &mut Context, lpLocaleEnumProc: u32, dwFlags: u3
 
 // --- modules ---------------------------------------------------------------------------------
 
+/// LoadLibraryW; the flags (LOAD_LIBRARY_AS_DATAFILE, the search-path ones) aren't honoured.
+// Wine: dlls/kernelbase/loader.c LoadLibraryExW
 #[win32_derive::dllexport]
 pub fn LoadLibraryExW(
     ctx: &mut Context,
@@ -230,7 +280,31 @@ pub fn LoadLibraryExW(
     hFile: u32,
     dwFlags: u32,
 ) -> kernel32::HMODULE {
+    if dwFlags != 0 {
+        crate::faked::faked!(
+            "kernel32",
+            "LoadLibraryEx flags (as data file, search paths): loaded as LoadLibrary"
+        );
+    }
     kernel32::LoadLibraryW(ctx, lpLibFileName)
+}
+
+/// LoadLibraryA; the flags aren't honoured, as LoadLibraryExW.
+// Wine: dlls/kernelbase/loader.c LoadLibraryExA
+#[win32_derive::dllexport]
+pub fn LoadLibraryExA(
+    ctx: &mut Context,
+    lpLibFileName: Ptr<u8>,
+    hFile: u32,
+    dwFlags: u32,
+) -> kernel32::HMODULE {
+    if dwFlags != 0 {
+        crate::faked::faked!(
+            "kernel32",
+            "LoadLibraryEx flags (as data file, search paths): loaded as LoadLibrary"
+        );
+    }
+    kernel32::LoadLibraryA(ctx, lpLibFileName)
 }
 
 /// GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) names a module by an address in it: the exe's.
@@ -454,23 +528,123 @@ pub fn GetFileInformationByHandleEx(
 
 const TEMP_DIR: &str = "C:\\TEMP\\";
 
+/// The temporary directory, created if it is missing: on Windows the directory GetTempPath
+/// names exists (Wine: dlls/kernelbase/file.c GetTempPathW takes TMP/TEMP/USERPROFILE, which
+/// the prefix has), and programs create files in it without checking (Wine's imagehlp tests
+/// write C:\TEMP\testdll.dll). Ours is C:\TEMP under the guest drive.
+fn ensure_temp_dir() {
+    let path = super::resolve_path(TEMP_DIR.trim_end_matches('\\'));
+    if !host::fs::is_dir(&path) {
+        // A fallback, reported: the setup tree (ingest, setup_tree.sh) should provide C:\TEMP
+        // as a Wine prefix does; making it writes a directory into the game's C: drive.
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "GetTempPath created a missing C:\\TEMP in the game's C: drive (Windows and a Wine prefix have it)"
+        );
+        if let Err(e) = host::fs::create_dir(&path) {
+            log::warn!("GetTempPath: creating {TEMP_DIR}: {e}");
+        }
+    }
+}
+
+// Wine: dlls/kernelbase/file.c GetTempPathA (GetTempPathW, then converted): the length without
+// the terminator, or the size needed with it when the buffer is too small.
 #[win32_derive::dllexport]
 pub fn GetTempPathA(ctx: &mut Context, nBufferLength: u32, lpBuffer: u32) -> u32 {
+    ensure_temp_dir();
     let s = TEMP_DIR.as_bytes();
     if (nBufferLength as usize) < s.len() + 1 {
         return s.len() as u32 + 1;
     }
-    ctx.memory[lpBuffer..][..s.len()].copy_from_slice(s);
-    ctx.memory.write::<u8>(lpBuffer + s.len() as u32, 0);
+    // Wine: dlls/kernelbase/file.c copy_filename_WtoA stores the string only into a non-NULL
+    // buffer (NULL gets the size needed); the store isn't under __TRY, so a bad buffer faults
+    // there: guest::bad_pointer (ERROR_NOACCESS), 0.
+    if lpBuffer == 0 {
+        return (s.len() as u32).saturating_add(1);
+    }
+    if !crate::guest::write_cstr(&mut ctx.memory, lpBuffer, s) {
+        crate::guest::bad_pointer("GetTempPathA", lpBuffer);
+        return 0;
+    }
     s.len() as u32
 }
 
+// Wine: dlls/kernelbase/file.c GetTempPathW
 #[win32_derive::dllexport]
 pub fn GetTempPathW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr<u16>) -> u32 {
+    ensure_temp_dir();
     put_wstr(ctx, lpBuffer, nBufferLength, TEMP_DIR)
 }
 
-/// The name only (prefix + hex number + .tmp); the file isn't created.
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_DIRECTORY: u32 = 267;
+const ERROR_FILE_EXISTS: u32 = 80;
+const ERROR_SHARING_VIOLATION: u32 = 32;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+/// The last number a name was made from (Wine's `static UINT last`).
+static LAST_TEMP: Mutex<u32> = Mutex::new(0);
+
+/// GetTempFileName's name and number, or 0 with the last error set.
+// Wine: dlls/kernelbase/file.c GetTempFileNameW: the directory must exist (else
+// ERROR_DIRECTORY); a '\' is added if missing; at most 3 prefix characters; a nonzero unique
+// (low 16 bits) only names the file ("%X.tmp"); with 0, numbers from the tick count are tried
+// (not within 10 of the last one used) until CreateFile(CREATE_NEW) makes a new file, stopping
+// on an error other than ERROR_FILE_EXISTS/ERROR_SHARING_VIOLATION (the number is returned
+// either way, as Wine does).
+fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
+    let attr = file_attributes(dir);
+    if attr == u32::MAX || attr & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        set_last_error(ERROR_DIRECTORY);
+        return (String::new(), 0);
+    }
+    let mut base = dir.to_string();
+    if !base.ends_with('\\') {
+        base.push('\\');
+    }
+    base.extend(prefix.chars().take(3));
+    let unique = unique & 0xffff;
+    if unique != 0 {
+        return (format!("{base}{unique:X}.tmp"), unique);
+    }
+    let mut last = LAST_TEMP.lock().unwrap_or_else(|e| e.into_inner());
+    let mut num = (crate::idle::clock_ns().checked_div(1_000_000).unwrap_or(0) as u32) & 0xffff;
+    if last.wrapping_sub(num) < 10 {
+        num = last.wrapping_add(1);
+    }
+    if num == 0 {
+        num = 1;
+    }
+    let mut unique = num;
+    loop {
+        let name = format!("{base}{unique:X}.tmp");
+        let h = super::create_file(
+            &name,
+            0x4000_0000, /* GENERIC_WRITE */
+            super::CreationDisposition::CREATE_NEW,
+        );
+        if !h.is_invalid() {
+            super::event::close(h);
+            *last = unique;
+            return (name, unique);
+        }
+        let err = kernel32::last_error();
+        if err != ERROR_FILE_EXISTS && err != ERROR_SHARING_VIOLATION {
+            return (name, unique);
+        }
+        unique = unique.wrapping_add(1);
+        if unique & 0xffff == 0 {
+            unique = 1;
+        }
+        if unique == num {
+            return (name, unique);
+        }
+    }
+}
+
+// Wine: dlls/kernelbase/file.c GetTempFileNameA (GetTempFileNameW on the converted strings;
+// a NULL path or buffer is ERROR_INVALID_PARAMETER, a NULL prefix is none).
 #[win32_derive::dllexport]
 pub fn GetTempFileNameA(
     ctx: &mut Context,
@@ -479,23 +653,49 @@ pub fn GetTempFileNameA(
     uUnique: u32,
     lpTempFileName: u32,
 ) -> u32 {
+    if lpPathName == 0 || lpTempFileName == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let dir = ctx.memory.read_str(lpPathName).to_string();
-    let prefix: String = ctx
-        .memory
-        .read_str(lpPrefixString)
-        .chars()
-        .take(3)
-        .collect();
-    let n = if uUnique != 0 {
-        uUnique & 0xffff
+    let prefix = if lpPrefixString == 0 {
+        String::new()
     } else {
-        (host::host().time() as u32 & 0xffff).max(1)
+        ctx.memory.read_str(lpPrefixString).to_string()
     };
-    let sep = if dir.ends_with('\\') { "" } else { "\\" };
-    let name = format!("{dir}{sep}{prefix}{n:X}.tmp");
-    let b = name.as_bytes();
-    ctx.memory[lpTempFileName..][..b.len()].copy_from_slice(b);
-    ctx.memory.write::<u8>(lpTempFileName + b.len() as u32, 0);
+    let (name, n) = temp_file_name(&dir, &prefix, uUnique);
+    if n != 0 {
+        let mut z = name.into_bytes();
+        z.push(0);
+        crate::guest::write_bytes(&mut ctx.memory, lpTempFileName, &z);
+    }
+    n
+}
+
+// Wine: dlls/kernelbase/file.c GetTempFileNameW
+#[win32_derive::dllexport]
+pub fn GetTempFileNameW(
+    ctx: &mut Context,
+    lpPathName: Ptr<u16>,
+    lpPrefixString: Ptr<u16>,
+    uUnique: u32,
+    lpTempFileName: Ptr<u16>,
+) -> u32 {
+    if lpPathName.addr == 0 || lpTempFileName.addr == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let dir = wstr(ctx, lpPathName);
+    let prefix = if lpPrefixString.addr == 0 {
+        String::new()
+    } else {
+        wstr(ctx, lpPrefixString)
+    };
+    let (name, n) = temp_file_name(&dir, &prefix, uUnique);
+    if n != 0 {
+        // MAX_PATH units, as Wine's swprintf bound.
+        put_wstr(ctx, lpTempFileName, 260, &name);
+    }
     n
 }
 
@@ -531,15 +731,21 @@ static SHARED: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
 
 const SHARED_DESC: &str = "shared memory";
 
+fn shared() -> std::sync::MutexGuard<'static, Vec<(u32, u32, u32)>> {
+    SHARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether shared memory `e` (address, size, holds) holds `addr`.
+fn holds(e: &(u32, u32, u32), addr: u32) -> bool {
+    addr >= e.0 && addr.wrapping_sub(e.0) < e.1
+}
+
 /// Take a hold on the shared memory holding `addr`.
 fn shared_hold(addr: u32) {
-    if let Some(e) = SHARED
-        .lock()
-        .unwrap()
-        .iter_mut()
-        .find(|e| (e.0..e.0 + e.1).contains(&addr))
-    {
-        e.2 += 1;
+    if let Some(e) = shared().iter_mut().find(|e| holds(e, addr)) {
+        e.2 = e.2.saturating_add(1);
     }
 }
 
@@ -547,12 +753,21 @@ fn shared_hold(addr: u32) {
 /// false if no shared memory holds it.
 pub(super) fn shared_release(addr: u32) -> bool {
     let freed = {
-        let mut shared = SHARED.lock().unwrap();
-        let Some(i) = shared.iter().position(|e| (e.0..e.0 + e.1).contains(&addr)) else {
+        let mut shared = shared();
+        let Some(i) = shared.iter().position(|e| holds(e, addr)) else {
             return false;
         };
-        shared[i].2 -= 1;
-        (shared[i].2 == 0).then(|| shared.remove(i).0)
+        let left = shared.get_mut(i).map_or(0, |e| {
+            e.2 = e.2.saturating_sub(1);
+            e.2
+        });
+        if left != 0 {
+            None
+        } else {
+            let base = shared.get(i).map(|e| e.0);
+            shared.retain(|e| !holds(e, addr));
+            base
+        }
     };
     if let Some(base) = freed {
         super::state::mappings().remove(base, SHARED_DESC);
@@ -568,6 +783,9 @@ fn room_for(size: u64) -> bool {
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
+// Wine: dlls/kernel32/sync.c CreateFileMappingA (kernelbase CreateFileMappingW: a name that
+// exists is the same section, ERROR_ALREADY_EXISTS; a paging-file mapping of size 0 is
+// ERROR_INVALID_PARAMETER)
 #[win32_derive::dllexport]
 pub fn CreateFileMappingA(
     ctx: &mut Context,
@@ -578,6 +796,47 @@ pub fn CreateFileMappingA(
     dwMaximumSizeLow: u32,
     lpName: u32,
 ) -> HANDLE {
+    let name = (lpName != 0).then(|| ctx.memory.read_str(lpName).to_string());
+    create_file_mapping(
+        ctx,
+        hFile,
+        flProtect,
+        dwMaximumSizeHigh,
+        dwMaximumSizeLow,
+        name,
+    )
+}
+
+// Wine: dlls/kernelbase/sync.c CreateFileMappingW (CreateFileMappingA's, with a UTF-16 name).
+#[win32_derive::dllexport]
+pub fn CreateFileMappingW(
+    ctx: &mut Context,
+    hFile: HANDLE,
+    lpFileMappingAttributes: u32,
+    flProtect: u32,
+    dwMaximumSizeHigh: u32,
+    dwMaximumSizeLow: u32,
+    lpName: u32,
+) -> HANDLE {
+    let name = (lpName != 0).then(|| ctx.memory.read_wstr(lpName).to_string_lossy());
+    create_file_mapping(
+        ctx,
+        hFile,
+        flProtect,
+        dwMaximumSizeHigh,
+        dwMaximumSizeLow,
+        name,
+    )
+}
+
+fn create_file_mapping(
+    ctx: &mut Context,
+    hFile: HANDLE,
+    flProtect: u32,
+    dwMaximumSizeHigh: u32,
+    dwMaximumSizeLow: u32,
+    name: Option<String>,
+) -> HANDLE {
     if hFile.to_raw() == u32::MAX {
         // Backed by the paging file: zeroed memory of the maximum size.
         let size = dwMaximumSizeLow;
@@ -587,12 +846,11 @@ pub fn CreateFileMappingA(
         }
         // A name made before (by this process: there is no other) is the same mapping, another
         // handle to it, with ERROR_ALREADY_EXISTS (its size stays).
-        let name = (lpName != 0).then(|| ctx.memory.read_str(lpName).to_string());
         if let Some(name) = &name {
             let mut k = lock();
             if let Some(&h) = k.names.get(name) {
                 if let Some(Object::FileMapping(m)) = k.objects.get_mut(h) {
-                    m.refs += 1;
+                    m.refs = m.refs.saturating_add(1);
                     drop(k);
                     set_last_error(ERROR_ALREADY_EXISTS);
                     return h;
@@ -605,11 +863,10 @@ pub fn CreateFileMappingA(
             return HANDLE::null();
         }
         let addr = super::state::mappings().alloc(SHARED_DESC.into(), size);
-        ctx.memory[addr..][..size as usize].fill(0);
-        SHARED
-            .lock()
-            .unwrap()
-            .push((addr, runtime::round_to_page(size), 1));
+        if let Some(bytes) = crate::guest::bytes_mut(&mut ctx.memory, addr, size as usize) {
+            bytes.fill(0);
+        }
+        shared().push((addr, runtime::round_to_page(size), 1));
         log::debug!("CreateFileMappingA: shared memory {name:?} ({size:#x} bytes) at {addr:#x}");
         let mut k = lock();
         let h = k.objects.add(Object::FileMapping(FileMapping {
@@ -741,6 +998,25 @@ pub fn FreeLibraryAndExitThread(ctx: &mut Context, hLibModule: u32, dwExitCode: 
 
 #[cfg(test)]
 mod tests {
+    /// InterlockedPushEntrySList links the entry in front and counts depth and sequence up, as
+    /// Wine's RtlInterlockedPushEntrySList (kernel32 tests/sync.c test_slist pushes then reads
+    /// the depth).
+    #[test]
+    fn slist_push() {
+        crate::test_util::in_own_process(concat!(module_path!(), "::slist_push"), || {
+            let mut ctx = crate::test_util::context();
+            let (head, a, b) = (0x2000, 0x2010, 0x2020);
+            super::InitializeSListHead(&mut ctx, head);
+            assert_eq!(super::InterlockedPushEntrySList(&mut ctx, head, a), 0);
+            assert_eq!(super::InterlockedPushEntrySList(&mut ctx, head, b), a);
+            assert_eq!(ctx.memory.read::<u32>(head), b);
+            assert_eq!(ctx.memory.read::<u32>(b), a);
+            assert_eq!(ctx.memory.read::<u32>(a), 0);
+            assert_eq!(ctx.memory.read::<u16>(head + 4), 2, "depth");
+            assert_eq!(ctx.memory.read::<u16>(head + 6), 2, "sequence");
+        });
+    }
+
     use super::*;
     use crate::test_util::{context, in_own_process};
 
@@ -754,6 +1030,9 @@ mod tests {
             concat!(module_path!(), "::shared_memory_named_and_freed"),
             || {
                 let mut ctx = context();
+                // Room above the first 64 KB, where mappings go (runtime LOWEST_AUTO).
+                ctx.memory = runtime::Memory::leak_new(0x4_0000);
+                ctx.memory.null_page = false;
                 crate::kernel32::init_state(0, 0..0);
                 {
                     let mut m = super::super::state::mappings();
@@ -799,5 +1078,126 @@ mod tests {
                 assert_eq!(crate::kernel32::last_error(), ERROR_NOT_ENOUGH_MEMORY);
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+
+    /// The features follow the program's cpuid (Wine derives them from CPUID too):
+    /// MMX and RDTSC always, SSE and SSE2 exactly when cpuid reports them, nothing past SSE2.
+    #[test]
+    fn processor_features_match_cpuid() {
+        let mut ctx = crate::test_util::context();
+        ctx.cpu.regs.eax = 0x1234;
+        let (_, edx) = cpuid_leaf1(&mut ctx);
+        assert_eq!(ctx.cpu.regs.eax, 0x1234, "registers restored");
+        assert!(IsProcessorFeaturePresent(&mut ctx, 3)); // MMX
+        assert!(IsProcessorFeaturePresent(&mut ctx, 8)); // RDTSC
+        assert!(!IsProcessorFeaturePresent(&mut ctx, 1)); // an FPU
+        let sse = edx & (1 << 25) != 0;
+        assert_eq!(IsProcessorFeaturePresent(&mut ctx, 6), sse);
+        assert_eq!(
+            IsProcessorFeaturePresent(&mut ctx, 10),
+            edx & (1 << 26) != 0
+        );
+        assert_eq!(sse, cfg!(feature = "x64"));
+        assert!(!IsProcessorFeaturePresent(&mut ctx, 13)); // SSE3
+        assert!(!IsProcessorFeaturePresent(&mut ctx, 23)); // PF_FASTFAIL_AVAILABLE
+    }
+}
+
+#[cfg(test)]
+mod temp_tests {
+    use super::*;
+    use crate::test_util::in_own_process;
+
+    fn put_a(ctx: &mut Context, at: u32, s: &str) -> u32 {
+        let mut z = s.as_bytes().to_vec();
+        z.push(0);
+        assert!(crate::guest::write_bytes(&mut ctx.memory, at, &z));
+        at
+    }
+
+    fn put_w(ctx: &mut Context, at: u32, s: &str) -> Ptr<u16> {
+        let z: Vec<u8> = s
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(crate::guest::write_bytes(&mut ctx.memory, at, &z));
+        Ptr::new(at)
+    }
+
+    /// Wine's GetTempFileName contract (dlls/kernelbase/file.c; checks from Wine's
+    /// dlls/kernel32/tests/path.c test_GetTempFileNameA and test_GetTempPathW): GetTempPath's
+    /// directory exists; a nonzero unique only names "<dir>\<3 prefix chars><HEX>.tmp" and
+    /// creates nothing; 0 creates a new file and returns its number; a missing directory is
+    /// ERROR_DIRECTORY; a NULL path or buffer is ERROR_INVALID_PARAMETER.
+    #[test]
+    fn temp_file_names() {
+        in_own_process(concat!(module_path!(), "::temp_file_names"), || {
+            let root = std::env::temp_dir().join(format!("winapi-temp-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            std::env::set_current_dir(&root).unwrap();
+            let mut ctx = crate::test_util::context();
+            kernel32::init_state(0, 0..0);
+            assert_eq!(GetTempPathA(&mut ctx, 260, 0x1000), 8);
+            assert_eq!(ctx.memory.read_str(0x1000), "C:\\TEMP\\");
+            assert!(root.join("TEMP").is_dir(), "GetTempPath's directory exists");
+
+            let dir = put_a(&mut ctx, 0x2000, "C:\\TEMP");
+            let pre = put_a(&mut ctx, 0x2100, "wineprefix");
+            assert_eq!(
+                GetTempFileNameA(&mut ctx, dir, pre, 0x1_abcd, 0x3000),
+                0xabcd
+            );
+            assert_eq!(ctx.memory.read_str(0x3000), "C:\\TEMP\\winABCD.tmp");
+            assert!(
+                !root.join("TEMP").join("winABCD.tmp").exists(),
+                "only named"
+            );
+            // ... so deleting it fails with ERROR_FILE_NOT_FOUND (path.c checks this).
+            set_last_error(0xdead_beef);
+            assert!(!kernel32::DeleteFileA(&mut ctx, Ptr::new(0x3000)));
+            assert_eq!(kernel32::last_error(), 2);
+
+            let n = GetTempFileNameA(&mut ctx, dir, 0, 0, 0x3000);
+            assert!(n != 0 && n <= 0xffff);
+            let name = ctx.memory.read_str(0x3000).to_string();
+            assert_eq!(name, format!("C:\\TEMP\\{n:X}.tmp"));
+            assert!(
+                root.join("TEMP").join(format!("{n:X}.tmp")).is_file(),
+                "created"
+            );
+            let m = GetTempFileNameA(&mut ctx, dir, 0, 0, 0x3000);
+            assert!(m != 0 && m != n, "a second call makes another file");
+
+            let wdir = put_w(&mut ctx, 0x4000, "C:\\TEMP\\");
+            let wpre = put_w(&mut ctx, 0x4100, "ab");
+            let k = GetTempFileNameW(
+                &mut ctx,
+                Ptr::new(wdir.addr),
+                Ptr::new(wpre.addr),
+                0,
+                Ptr::new(0x5000),
+            );
+            assert!(k != 0);
+            let wname = ctx.memory.read_wstr(0x5000).to_string_lossy();
+            assert_eq!(wname, format!("C:\\TEMP\\ab{k:X}.tmp"));
+            assert!(root.join("TEMP").join(format!("ab{k:X}.tmp")).is_file());
+
+            let missing = put_a(&mut ctx, 0x2200, "C:\\no-such-dir");
+            set_last_error(0xdead_beef);
+            assert_eq!(GetTempFileNameA(&mut ctx, missing, pre, 0, 0x3000), 0);
+            assert_eq!(kernel32::last_error(), ERROR_DIRECTORY);
+            set_last_error(0xdead_beef);
+            assert_eq!(GetTempFileNameA(&mut ctx, 0, pre, 0, 0x3000), 0);
+            assert_eq!(kernel32::last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(GetTempFileNameW(&mut ctx, wdir, wpre, 0, Ptr::new(0)), 0);
+            assert_eq!(kernel32::last_error(), ERROR_INVALID_PARAMETER);
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 }

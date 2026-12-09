@@ -10,8 +10,8 @@ use crate::{
 #[derive(zerocopy::FromBytes, zerocopy::Immutable, zerocopy::IntoBytes)]
 pub struct NT_TIB {
     ExceptionList: u32,
-    StackBase: u32,
-    StackLimit: u32,
+    pub(crate) StackBase: u32,
+    pub(crate) StackLimit: u32,
     SubSystemTib: u32,
     FiberData: u32,
     ArbitraryUserPointer: u32,
@@ -316,6 +316,8 @@ fn return_value(ctx: &Context) -> u32 {
 /// and it hands over its turn for good. Returns only to `create_thread`'s body, which then
 /// returns through gil::thread_body.
 fn end_thread(ctx: &mut Context, code: u32) {
+    // Its fiber-local values' callbacks (Wine: LdrShutdownThread's RtlProcessFlsData).
+    super::fls::fls_thread_ended(ctx);
     let teb_addr = ctx.cpu.regs.fs_base;
     {
         kernel32::lock().tebs.retain(|&t| t != teb_addr);
@@ -342,6 +344,7 @@ pub fn exit_thread(ctx: &mut Context, code: u32) -> ! {
         std::process::exit(code as i32);
     }
     end_thread(ctx, code);
+    crate::winmm::thread_exiting(ctx.thread_id);
     crate::gil::thread_gone();
     host::exit_thread()
 }
@@ -356,6 +359,13 @@ pub fn CreateThread(
     dwCreationFlags: u32, /* THREAD_CREATION_FLAGS */
     lpThreadId: Ptr<u32>,
 ) -> HANDLE {
+    // Wine: dlls/kernelbase/thread.c CreateRemoteThreadEx stores *id when id isn't NULL (a bad
+    // pointer faults): checked before the thread exists, so a failed call starts none
+    // (guest::bad_pointer).
+    if lpThreadId.addr != 0 && lpThreadId.write(&mut ctx.memory, 0).is_none() {
+        crate::guest::bad_pointer("CreateThread", lpThreadId.addr);
+        return HANDLE::null();
+    }
     let mut lock = kernel32::lock();
     let name = format!("thread {}@{:x}", lock.next_thread_id, lpStartAddress.addr);
     let suspended = dwCreationFlags & CREATE_SUSPENDED != 0;
@@ -366,7 +376,8 @@ pub fn CreateThread(
     });
     drop(lock);
     if lpThreadId.addr != 0 {
-        lpThreadId.write(&mut ctx.memory, id).unwrap();
+        // (Writable: checked above.)
+        let _ = lpThreadId.write(&mut ctx.memory, id);
     }
     handle
 }

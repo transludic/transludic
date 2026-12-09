@@ -12,12 +12,19 @@ use super::{bios, sb, script, state, todo_once};
 
 const PIT_HZ: u64 = 1_193_182;
 
+/// The two 8259A interrupt controllers (master at 20h/21h, slave at A0h/A1h). Reference: the
+/// Intel 8259A datasheet (ICW1-4, OCW1-3).
 #[derive(Default)]
 pub struct Pic {
-    /// Interrupt mask registers (master, slave).
+    /// Interrupt mask registers (OCW1: master, slave).
     pub mask: [u8; 2],
     /// IRQs being serviced (until the handler returns).
     in_service: u16,
+    /// OCW3's read register select: port 20h/A0h reads the ISR (true) or the IRR (false).
+    read_isr: [bool; 2],
+    /// An initialization sequence (ICW1 written): the ICWs still to come on the data port
+    /// (2 = ICW2 next; 3 = ICW3; 4 = ICW4), and whether ICW3 and ICW4 are part of it.
+    icw: [Option<(u8, bool, bool)>; 2],
 }
 
 impl Pic {
@@ -32,6 +39,171 @@ impl Pic {
     pub fn end_of_interrupt(&mut self, irq: u8) {
         self.in_service &= !(1 << irq);
     }
+
+    /// A write to the command port (20h, A0h) of controller `chip` (0 master, 1 slave).
+    fn command(&mut self, chip: usize, v: u8) {
+        let base = chip as u8 * 8;
+        if v & 0x10 != 0 {
+            // ICW1: start initialization. The IMR is cleared; ICW2 (and ICW3 unless single,
+            // bit 1; ICW4 if bit 0) follow on the data port.
+            self.mask[chip] = 0;
+            self.in_service &= !(0xff << base);
+            self.read_isr[chip] = false;
+            self.icw[chip] = Some((2, v & 2 == 0, v & 1 != 0));
+        } else if v & 0x08 == 0 {
+            // OCW2: bits 7-5 R, SL, EOI; bits 2-0 the level for the specific forms.
+            match v & 0xe0 {
+                // Non-specific EOI (and rotate on non-specific EOI): the highest-priority IRQ
+                // in service on this chip.
+                0x20 | 0xa0 => {
+                    let isr = self.in_service >> base & 0xff;
+                    if isr != 0 {
+                        self.end_of_interrupt(base + isr.trailing_zeros() as u8);
+                    }
+                }
+                // Specific EOI (and rotate on specific EOI): level L2-L0.
+                0x60 | 0xe0 => self.end_of_interrupt(base + (v & 7)),
+                // No operation.
+                0x40 => {}
+                // Priority rotation (automatic, or set lowest priority): fixed priority here.
+                _ => todo_once(format!("8259 OCW2 {v:02x}h (priority rotation)")),
+            }
+        } else {
+            // OCW3: bit 1 = read register command, bit 0 = which (1 ISR, 0 IRR).
+            if v & 2 != 0 {
+                self.read_isr[chip] = v & 1 != 0;
+            }
+            if v & 0x44 != 0 {
+                todo_once(format!("8259 OCW3 {v:02x}h (poll or special mask mode)"));
+            }
+        }
+    }
+
+    /// A write to the data port (21h, A1h): an ICW during initialization, else the mask (OCW1).
+    fn data(&mut self, chip: usize, v: u8) {
+        match self.icw[chip] {
+            Some((2, icw3, icw4)) => {
+                // ICW2: the vector base. The vectors stay at the PC's 08h and 70h.
+                let default = if chip == 0 { 0x08 } else { 0x70 };
+                if v & 0xf8 != default {
+                    todo_once(format!(
+                        "8259 ICW2: IRQ{} vectors moved to {v:02x}h (not emulated)",
+                        chip * 8
+                    ));
+                }
+                self.icw[chip] = match (icw3, icw4) {
+                    (true, _) => Some((3, icw3, icw4)),
+                    (false, true) => Some((4, icw3, icw4)),
+                    (false, false) => None,
+                };
+            }
+            Some((3, icw3, icw4)) => {
+                self.icw[chip] = if icw4 { Some((4, icw3, icw4)) } else { None };
+            }
+            Some(_) => {
+                // ICW4: 8086 mode expected; automatic EOI isn't emulated.
+                if v & 2 != 0 {
+                    todo_once("8259 ICW4: automatic EOI (not emulated)".into());
+                }
+                self.icw[chip] = None;
+            }
+            None => self.mask[chip] = v,
+        }
+    }
+
+    /// A read of the command port: the IRR or the ISR, as OCW3 selected. The IRR shows the
+    /// requests known without consuming them: the keyboard's queue (IRQ1).
+    fn read(&self, chip: usize, kbd_waiting: bool) -> u8 {
+        if self.read_isr[chip] {
+            (self.in_service >> (chip * 8)) as u8
+        } else if chip == 0 && kbd_waiting {
+            0x02
+        } else {
+            0
+        }
+    }
+}
+
+/// One 8253/8254 counter's programming: its access mode (control word bits 5-4: 1 the low
+/// byte, 2 the high byte, 3 low then high), mode (bits 3-1), the byte pending of a low/high
+/// write, a latched count and which byte of a low/high read is next. Reference: the Intel 8254
+/// datasheet.
+#[derive(Clone, Copy)]
+struct Access {
+    access: u8,
+    mode: u8,
+    lobyte: Option<u8>,
+    latch: Option<u16>,
+    read_hi: bool,
+}
+
+impl Default for Access {
+    fn default() -> Self {
+        Access {
+            access: 3,
+            mode: 3,
+            lobyte: None,
+            latch: None,
+            read_hi: false,
+        }
+    }
+}
+
+impl Access {
+    /// A control word for this counter (not a latch command): access and mode, and the
+    /// byte sequences start over.
+    fn control(&mut self, v: u8) {
+        self.access = (v >> 4) & 3;
+        self.mode = match (v >> 1) & 7 {
+            6 => 2,
+            7 => 3,
+            m => m,
+        };
+        self.lobyte = None;
+        self.latch = None;
+        self.read_hi = false;
+    }
+
+    /// A data write: the new count (0 = 65536) once complete.
+    fn write(&mut self, v: u8) -> Option<u32> {
+        let d = match self.access {
+            1 => v as u32,
+            2 => (v as u32) << 8,
+            _ => match self.lobyte.take() {
+                Some(lo) => (v as u32) << 8 | lo as u32,
+                None => {
+                    self.lobyte = Some(v);
+                    return None;
+                }
+            },
+        };
+        Some(if d == 0 { 65536 } else { d })
+    }
+
+    /// A data read of count `now` (the latched one if latched).
+    fn read(&mut self, now: u16) -> u8 {
+        let v = self.latch.unwrap_or(now);
+        match self.access {
+            1 => {
+                self.latch = None;
+                v as u8
+            }
+            2 => {
+                self.latch = None;
+                (v >> 8) as u8
+            }
+            _ => {
+                if self.read_hi {
+                    self.latch = None;
+                    self.read_hi = false;
+                    (v >> 8) as u8
+                } else {
+                    self.read_hi = true;
+                    v as u8
+                }
+            }
+        }
+    }
 }
 
 pub struct Pit {
@@ -39,9 +211,17 @@ pub struct Pit {
     /// interrupt.
     divisor: u32,
     last: u64,
-    lobyte: Option<u8>,
-    latch: Option<u16>,
-    latch_hi: bool,
+    ch0: Access,
+    /// Channel 2 (the speaker's, gated by port 61h bit 0): its count (N, 1-65536), and its
+    /// programming. Programs time short delays on its output (61h bit 5).
+    ch2_divisor: u32,
+    ch2: Access,
+    /// GATE 2 (port 61h bit 0; low until the first write), and the clocks channel 2 has
+    /// counted since its count was loaded: `ch2_counted` before the current run, plus those
+    /// since `ch2_since` while it runs (None: stopped, or in modes 1 and 5 not yet triggered).
+    gate2: bool,
+    ch2_counted: u64,
+    ch2_since: Option<u64>,
     /// PIT ticks of the timer interrupts delivered: the program's time, which stands still
     /// while it is stopped (scripted input waits by it).
     pub delivered: u64,
@@ -52,12 +232,54 @@ impl Default for Pit {
         Pit {
             divisor: 65536,
             last: 0,
-            lobyte: None,
-            latch: None,
-            latch_hi: false,
+            ch0: Access::default(),
+            ch2_divisor: 65536,
+            ch2: Access::default(),
+            gate2: false,
+            ch2_counted: 0,
+            ch2_since: None,
             delivered: 0,
         }
     }
+}
+
+/// An 8254 counter's value in mode 2 (rate generator), `t` clocks after its count `n` (1-65536)
+/// was loaded: n, n-1, ..., 1, then n again; 65536 reads as 0000h.
+// provenance: clean 82C54 datasheet (Intersil FN2970) Mode 2, Figure 11; SPEC.md §2.2
+fn mode2_count(n: u32, t: u64) -> u16 {
+    let n = n as u64;
+    let phase = t.checked_rem(n).unwrap_or(0);
+    n.saturating_sub(phase) as u16
+}
+
+/// An 8254 counter's value in mode 3 (square wave), `t` clocks after its count `n` (1-65536)
+/// was loaded. The period, n clocks, is two halves; each starts from n. Even n drops by 2 a
+/// clock in each half of n/2. Odd n: the first half, (n+1)/2 clocks, drops by 1 and then by
+/// 2; the second, (n-1)/2 clocks, by 3 and then by 2 (so odd values show). n = 1, below the
+/// minimum count, reads 1 (SPEC.md §2.3's choice). 65536 reads as 0000h.
+// provenance: clean 82C54 datasheet (Intersil FN2970) Mode 3, Figure 12, "Mode 3 Is Implemented As Follows"; SPEC.md §2.3
+fn mode3_count(n: u32, t: u64) -> u16 {
+    let n = n as u64;
+    if n <= 1 {
+        return n as u16;
+    }
+    let phase = t.checked_rem(n).unwrap_or(0);
+    let first_half = n.div_ceil(2);
+    // Clocks into the current half, and the value after its first clock.
+    let (s, after_first) = if n & 1 == 0 {
+        let s = phase.checked_rem(n >> 1).unwrap_or(0);
+        (s, n.saturating_sub(2))
+    } else if phase < first_half {
+        (phase, n.saturating_sub(1))
+    } else {
+        (phase.saturating_sub(first_half), n.saturating_sub(3))
+    };
+    let v = if s == 0 {
+        n
+    } else {
+        after_first.saturating_sub(s.saturating_sub(1).saturating_mul(2))
+    };
+    v as u16
 }
 
 fn pit_now() -> u64 {
@@ -72,50 +294,172 @@ fn ns_to_pit(ns: u64) -> u64 {
 
 impl Pit {
     fn out(&mut self, port: u16, v: u8) {
+        self.out_at(port, v, pit_now())
+    }
+
+    fn out_at(&mut self, port: u16, v: u8, now: u64) {
         match port {
-            0x40 => match self.lobyte.take() {
-                Some(lo) => {
-                    let d = (v as u32) << 8 | lo as u32;
-                    self.divisor = if d == 0 { 65536 } else { d };
-                    self.last = pit_now();
+            0x40 => {
+                if let Some(d) = self.ch0.write(v) {
+                    self.divisor = d;
+                    self.last = now;
                     log::info!(
                         "pit: channel 0 at {:.1} Hz",
                         PIT_HZ as f64 / self.divisor as f64
                     );
                 }
-                None => self.lobyte = Some(v),
-            },
-            0x43 => {
-                if v >> 6 == 0 {
-                    if (v >> 4) & 3 == 0 {
-                        // Latch the counter.
-                        let elapsed = pit_now().saturating_sub(self.last) % self.divisor as u64;
-                        self.latch = Some((self.divisor as u64 - elapsed) as u16);
-                        self.latch_hi = false;
-                    } else {
-                        self.lobyte = None;
-                    }
+            }
+            0x42 => {
+                if let Some(d) = self.ch2.write(v) {
+                    self.load2(d, now);
                 }
             }
-            _ => {} // channels 1 and 2 (the PC speaker)
+            0x43 => match (v >> 6, (v >> 4) & 3) {
+                // Counter latch commands.
+                (0, 0) => {
+                    self.ch0.latch = Some(self.count0(now));
+                    self.ch0.read_hi = false;
+                }
+                (2, 0) => {
+                    self.ch2.latch = Some(self.count2(now));
+                    self.ch2.read_hi = false;
+                }
+                (0, _) => {
+                    self.ch0.control(v);
+                    if !matches!(self.ch0.mode, 2 | 3) {
+                        todo_once(format!(
+                            "pit: channel 0 mode {} (only the periodic modes 2 and 3 interrupt)",
+                            self.ch0.mode
+                        ));
+                    }
+                }
+                (2, _) => self.ch2.control(v),
+                // Channel 1 (DRAM refresh) isn't there to program; 3 is the 8254's
+                // read-back command.
+                _ => todo_once(format!("pit: control word {v:02x}h")),
+            },
+            // Channel 1: DRAM refresh.
+            _ => todo_once(format!("pit: write {v:02x}h to port {port:02x}h")),
+        }
+    }
+
+    /// Channel 2's count `n` written (its last byte) at clock `now`: loaded at once (SPEC.md
+    /// §2.1's choice). In modes 0, 2, 3 and 4 it counts from now if GATE 2 is high, and holds
+    /// at N until the gate rises if it is low; in modes 1 and 5 it waits for a trigger (a
+    /// rising gate), reading N until then (SPEC.md §2.5's choice).
+    // provenance: clean 82C54 datasheet (Intersil FN2970) mode definitions, Figure 15; SPEC.md §2.1, §2.5
+    fn load2(&mut self, n: u32, now: u64) {
+        self.ch2_divisor = n;
+        self.ch2_counted = 0;
+        self.ch2_since = match self.ch2.mode {
+            1 | 5 => None,
+            _ => self.gate2.then_some(now),
+        };
+    }
+
+    /// The clocks channel 2 has counted since its count was loaded (or last retriggered).
+    // provenance: clean 82C54 datasheet (Intersil FN2970) Figure 15 (counting only while gated); SPEC.md §2.1, §2.5
+    fn t2(&self, now: u64) -> u64 {
+        let running = self.ch2_since.map_or(0, |s| now.saturating_sub(s));
+        self.ch2_counted.saturating_add(running)
+    }
+
+    /// GATE 2 set to `level` at clock `now` (port 61h bit 0; AT Technical Reference). From
+    /// the 82C54's Figure 15 (Gate Pin Operations Summary): low stops the count in modes 0, 2,
+    /// 3 and 4 (holding it), and doesn't matter in 1 and 5; rising resumes modes 0 and 4 from
+    /// the held count, and in modes 1, 2, 3 and 5 reloads N and counts from it.
+    // provenance: clean 82C54 datasheet (Intersil FN2970) Figure 15, the per-mode GATE paragraphs; SPEC.md §2.5
+    pub fn set_gate2(&mut self, level: bool, now: u64) {
+        if level == self.gate2 {
+            return;
+        }
+        match (level, self.ch2.mode) {
+            (true, 0 | 4) => {
+                if self.ch2_since.is_none() {
+                    self.ch2_since = Some(now);
+                }
+            }
+            (true, _) => {
+                self.ch2_counted = 0;
+                self.ch2_since = Some(now);
+            }
+            (false, 1 | 5) => {}
+            (false, _) => {
+                self.ch2_counted = self.t2(now);
+                self.ch2_since = None;
+            }
+        }
+        self.gate2 = level;
+    }
+
+    /// Channel 0's count (1-65536): the timer interrupt's period in PIT ticks.
+    pub fn divisor(&self) -> u32 {
+        self.divisor
+    }
+
+    /// Channel 0's count. Its gate is tied high (AT Technical Reference), so it counts on
+    /// from its load; `last`, the start of the current timer period, is a whole number of
+    /// periods after the load (tick_due moves it by the divisor), so counting from it gives
+    /// the same value and keeps the count in step with IRQ0. Modes 2 and 3 read back as the
+    /// 82C54 counts (SPEC.md §2.4); other modes keep the rate generator's count.
+    // provenance: clean IBM PC/AT Technical Reference (GATE 0 tied high), 82C54 datasheet (Intersil FN2970) Modes 2 and 3; SPEC.md §2.4
+    fn count0(&self, now: u64) -> u16 {
+        let t = now.saturating_sub(self.last);
+        match self.ch0.mode {
+            3 => mode3_count(self.divisor, t),
+            _ => mode2_count(self.divisor, t),
+        }
+    }
+
+    /// Channel 2's count: modes 0, 1, 4 and 5 count down once and on from FFFFh (the 82C54's
+    /// "Operation Common To All Modes"); 2 and 3 periodically.
+    // provenance: clean 82C54 datasheet (Intersil FN2970) modes 0-5; SPEC.md §2.2, §2.3, §2.5
+    fn count2(&self, now: u64) -> u16 {
+        let t = self.t2(now);
+        match self.ch2.mode {
+            2 => mode2_count(self.ch2_divisor, t),
+            3 => mode3_count(self.ch2_divisor, t),
+            _ => (self.ch2_divisor as u64).wrapping_sub(t) as u16,
+        }
+    }
+
+    /// Channel 2's output (port 61h bit 5): mode 0 (interrupt on terminal count) goes high when
+    /// the count runs out; mode 3 (square wave) is high for the first half of each period; mode
+    /// 2 (rate generator) is low for one clock per period. In modes 2 and 3 a low gate sets it
+    /// high at once (82C54 Figure 15); in the others the port 61h read shows it only while the
+    /// gate is high (`read_61_at`), as before.
+    // provenance: clean 82C54 datasheet (Intersil FN2970) Figure 15 (mode 2/3 gate low: OUT high); SPEC.md §2.5
+    fn out2(&self, now: u64) -> bool {
+        let t = self.t2(now);
+        let d = self.ch2_divisor as u64;
+        let phase = t.checked_rem(d).unwrap_or(0);
+        match self.ch2.mode {
+            2 | 3 if !self.gate2 => true,
+            0 | 1 => t >= d,
+            2 => phase != d.saturating_sub(1),
+            _ => phase < d.div_ceil(2),
         }
     }
 
     fn in_(&mut self, port: u16) -> u8 {
-        if port != 0x40 {
-            return 0;
-        }
-        let v = self.latch.unwrap_or_else(|| {
-            let elapsed = pit_now().saturating_sub(self.last) % self.divisor as u64;
-            (self.divisor as u64 - elapsed) as u16
-        });
-        if self.latch_hi {
-            self.latch = None;
-            self.latch_hi = false;
-            (v >> 8) as u8
-        } else {
-            self.latch_hi = true;
-            v as u8
+        self.in_at(port, pit_now())
+    }
+
+    fn in_at(&mut self, port: u16, now: u64) -> u8 {
+        match port {
+            0x40 => {
+                let c = self.count0(now);
+                self.ch0.read(c)
+            }
+            0x42 => {
+                let c = self.count2(now);
+                self.ch2.read(c)
+            }
+            // The control port is write-only; channel 1 isn't emulated.
+            _ => {
+                todo_once(format!("pit: read of port {port:02x}h"));
+                0xff
+            }
         }
     }
 
@@ -167,6 +511,8 @@ pub struct Hardware {
     /// EOI first): port 60h reads in it see the delivered byte, not the next one.
     kbd_handler: bool,
     pub cmos_index: u8,
+    /// Port 61h's writable bits: 0 channel 2's gate, 1 the speaker's data enable.
+    pub port61: u8,
     /// Host time (ms) of the last host poll.
     last_poll: u32,
     /// The pointer's last absolute position (for programs that only see relative motion).
@@ -182,6 +528,46 @@ impl Hardware {
             self.pit.divisor,
             self.kbd_queue.len()
         )
+    }
+
+    /// A write of `v` to port 61h at PIT clock `now`: bit 0 drives GATE 2 (AT Technical
+    /// Reference; SPEC.md §2.6), bit 1 the speaker.
+    // provenance: clean IBM PC/AT Technical Reference (port 61h); SPEC.md §2.6
+    pub fn write_61_at(&mut self, v: u8, now: u64) {
+        self.pit.set_gate2(v & 1 != 0, now);
+        self.port61 = v & 0x0f;
+    }
+
+    /// Port 61h read at host time `now_ns`: the gate and speaker bits as written, the DRAM
+    /// refresh toggle (bit 4, every 15 us) and timer channel 2's output (bit 5): in modes 2
+    /// and 3 OUT itself (high while the gate is low, 82C54 Figure 15); in the others while its
+    /// gate is on, as before.
+    // provenance: clean IBM PC/AT Technical Reference (port 61h bit 5: timer 2 OUT), 82C54 datasheet (Intersil FN2970) Figure 15; SPEC.md §2.5, §2.6
+    pub fn read_61_at(&self, now_ns: u64) -> u8 {
+        let refresh = (now_ns.checked_div(15_000).unwrap_or(0) & 1) as u8;
+        let gated = self.port61 & 1 != 0 || matches!(self.pit.ch2.mode, 2 | 3);
+        let out2 = gated && self.pit.out2(ns_to_pit(now_ns));
+        self.port61 & 0x0f | refresh << 4 | (out2 as u8) << 5
+    }
+
+    /// The PC speaker's tone (Hz), if it sounds one: port 61h's gate (bit 0) and speaker data
+    /// enable (bit 1) on, with timer channel 2 in a periodic mode (2 or 3) driving it. With the
+    /// gate off and bit 1 toggled by the program (sampled speech through the speaker) nothing
+    /// is played (logged).
+    pub fn speaker_tone(&self) -> Option<u32> {
+        match self.port61 & 3 {
+            3 if matches!(self.pit.ch2.mode, 2 | 3) => {
+                Some((PIT_HZ / self.pit.ch2_divisor as u64) as u32)
+            }
+            3 => None,
+            2 => {
+                super::info_once(
+                    "PC speaker driven directly (port 61h bit 1, gate off): not played".into(),
+                );
+                None
+            }
+            _ => None,
+        }
     }
 
     /// When the timer's next interrupt is due (host ns), if the program takes it.
@@ -259,6 +645,35 @@ impl Hardware {
     }
 }
 
+/// Ports of devices this machine doesn't have, which programs probe for: the monochrome
+/// adapter (3B4h/3B5h CRTC, 3B8h mode, 3BFh Hercules config), SVGA chipsets' extensions
+/// (3CDh Tseng segment select, 3D6h/3D7h and 3DEh/3DFh Paradise/Oak/Trident, 1CEh/1CFh ATI,
+/// 46E8h, 103h), the 8514/A and S3 (42ECh, 42EDh, 52ECh) and the PC's Super I/O or POST ports
+/// (14h, 4Eh-56h).
+fn absent(port: u16) -> bool {
+    matches!(
+        port,
+        0x14 | 0x4e
+            ..=0x56
+                | 0x103
+                | 0x1ce
+                | 0x1cf
+                | 0x3b4
+                | 0x3b5
+                | 0x3b8
+                | 0x3bf
+                | 0x3cd
+                | 0x3d6
+                | 0x3d7
+                | 0x3de
+                | 0x3df
+                | 0x42ec
+                | 0x42ed
+                | 0x46e8
+                | 0x52ec
+    )
+}
+
 fn cmos(index: u8) -> u8 {
     let bcd = |v: u8| ((v / 10) << 4) | (v % 10);
     let (h, m, s, _) = bios::time();
@@ -329,12 +744,17 @@ fn vga_status() -> u8 {
     v
 }
 
+/// A port read of `size` bits. A 16-bit one reads `port` (the low byte) and the next port (the
+/// high byte; Intel SDM vol. 1 ch. 19); after FFFFh the port number wraps to 0000h (SPEC.md
+/// §3's choice).
+// provenance: clean Intel SDM vol. 1 ch. 19 "Input/Output", vol. 2 IN; SPEC.md §3
 pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
     if size == 16 {
         let lo = port_in(ctx, port, 8);
-        let hi = port_in(ctx, port + 1, 8);
+        let hi = port_in(ctx, port.wrapping_add(1), 8);
         return lo | hi << 8;
     }
+    crate::services::note_port(port, false);
     if stats::on() {
         match port {
             0x3da | 0x3ba => stats::count(Stat::Retrace),
@@ -347,16 +767,16 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
     let mut st = state();
     let v: u8 = match port {
         0x00..=0x0f | 0x80..=0x8f | 0xc0..=0xdf => st.sb.dma.in_(port),
-        0x20 | 0xa0 => 0,
+        0x20 | 0xa0 => {
+            let kbd = !st.hw.kbd_queue.is_empty();
+            st.hw.pic.read((port == 0xa0) as usize, kbd)
+        }
         0x21 => st.hw.pic.mask[0],
         0xa1 => st.hw.pic.mask[1],
         0x40..=0x43 => st.hw.pit.in_(port),
         0x60 => st.hw.read_60(),
-        // Port B (speaker, refresh toggle).
-        0x61 => {
-            let t = host::host().time_ns() as u64 / 15_000;
-            ((t & 1) << 4) as u8
-        }
+        // Port B: the gate and speaker bits, the refresh toggle and channel 2's output.
+        0x61 => st.hw.read_61_at(host::host().time_ns()),
         // Keyboard controller status: output buffer full while a byte waits.
         0x64 => st.hw.status_64(),
         0x71 => cmos(st.hw.cmos_index),
@@ -365,7 +785,7 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
         0x224..=0x22f => st.sb.in_(port),
         0x3c4 => st.vga.seq_index,
         0x3c5 => st.vga.seq[(st.vga.seq_index & 7) as usize],
-        0x3c7..=0x3c9 => st.vga.dac_in(port),
+        0x3c6..=0x3c9 => st.vga.dac_in(port),
         0x3cc => 0x63, // misc output: color
         0x3ce => st.vga.gc_index,
         0x3cf => st.vga.gc[(st.vga.gc_index as usize).min(8)],
@@ -383,8 +803,22 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
         0x3c2 => 0,
         // The game port: no joystick.
         0x201 => 0xff,
+        // The parallel ports (LPT at 378h, 278h, 3BCh: data, status, control): none on this
+        // machine (the BIOS data area lists no LPT), an empty bus.
+        0x278..=0x27a | 0x378..=0x37a | 0x3bc..=0x3be => {
+            drop(st);
+            super::info_once(format!("in {port:04x}h: no parallel port (reads FFh)"));
+            return 0xff;
+        }
         // MPU-401, GUS and others: nothing there.
         0x330 | 0x331 => 0xff,
+        // Devices this machine (a plain VGA, no monochrome adapter, no SVGA chipset or 8514,
+        // no Super I/O) doesn't have, which programs probe: an empty bus reads FFh.
+        p if absent(p) => {
+            drop(st);
+            super::info_once(format!("in {p:04x}h: no device there (reads FFh)"));
+            return 0xff;
+        }
         _ => {
             drop(st);
             todo_once(format!("in {port:04x}h"));
@@ -394,36 +828,38 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
     v as u32
 }
 
+/// A port write of `size` bits. A 16-bit one writes the low byte to `port` and the high byte
+/// to the next port (Intel SDM vol. 1 ch. 19); after FFFFh the port number wraps to 0000h
+/// (SPEC.md §3's choice).
+// provenance: clean Intel SDM vol. 1 ch. 19 "Input/Output", vol. 2 OUT; SPEC.md §3
 pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
     if size == 16 {
         port_out(ctx, port, 8, value & 0xff);
-        port_out(ctx, port + 1, 8, (value >> 8) & 0xff);
+        port_out(ctx, port.wrapping_add(1), 8, (value >> 8) & 0xff);
         return;
     }
     let v = value as u8;
+    crate::services::note_port(port, true);
     let mut st = state();
     match port {
         0x00..=0x0f | 0x80..=0x8f | 0xc0..=0xdf => st.sb.dma.out(port, v),
-        // EOI (and other PIC commands).
-        0x20 | 0xa0 => {
-            if v & 0x20 != 0 {
-                let base = if port == 0xa0 { 8 } else { 0 };
-                let isr = st.hw.pic.in_service >> base & 0xff;
-                if isr != 0 {
-                    let irq = base + isr.trailing_zeros() as u8;
-                    st.hw.pic.end_of_interrupt(irq);
-                }
-            }
-        }
-        0x21 => st.hw.pic.mask[0] = v,
-        0xa1 => st.hw.pic.mask[1] = v,
+        // PIC commands: EOIs, OCW3, initialization.
+        0x20 | 0xa0 => st.hw.pic.command((port == 0xa0) as usize, v),
+        0x21 | 0xa1 => st.hw.pic.data((port == 0xa1) as usize, v),
         0x40..=0x43 => {
             st.hw.pit.out(port, v);
             let hw = &st.hw;
             update_ticker(hw);
+            let tone = st.hw.speaker_tone();
+            st.sb.speaker = tone;
         }
         0x60 | 0x64 => {} // keyboard LEDs and commands
-        0x61 => {}
+        // Port B: channel 2's gate (bit 0, write_61_at) and the speaker.
+        0x61 => {
+            st.hw.write_61_at(v, pit_now());
+            let tone = st.hw.speaker_tone();
+            st.sb.speaker = tone;
+        }
         0x70 => st.hw.cmos_index = v,
         0x71 => {}
         0x388..=0x38b | 0x220..=0x223 | 0x228 | 0x229 => {
@@ -443,8 +879,7 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
             let i = (st.vga.seq_index & 7) as usize;
             st.vga.seq[i] = v;
         }
-        0x3c6 => {} // DAC mask
-        0x3c7..=0x3c9 => st.vga.dac_out(port, v),
+        0x3c6..=0x3c9 => st.vga.dac_out(port, v),
         0x3ce => st.vga.gc_index = v,
         0x3cf => {
             let i = (st.vga.gc_index as usize).min(8);
@@ -455,7 +890,20 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
             let i = (st.vga.crtc_index & 0x1f) as usize;
             st.vga.crtc[i] = v;
         }
-        0x201 | 0x330 | 0x331 | 0x378 => {}
+        0x201 | 0x330 | 0x331 => {}
+        // No parallel port (see port_in).
+        0x278..=0x27a | 0x378..=0x37a | 0x3bc..=0x3be => {
+            drop(st);
+            super::info_once(format!("out {port:04x}h: no parallel port (ignored)"));
+        }
+        // Clear the FPU's busy latch (386/486 with an external coprocessor): nothing to do.
+        0xf0 => {}
+        // The read-only miscellaneous output port (3CCh): writes go nowhere on a VGA.
+        0x3cc => {}
+        p if absent(p) => {
+            drop(st);
+            super::info_once(format!("out {p:04x}h: no device there (ignored)"));
+        }
         _ => {
             drop(st);
             todo_once(format!("out {port:04x}h"));
@@ -547,6 +995,8 @@ pub fn poll_host(ctx: &mut Context) {
             }
             // A touch or a pointer without lock, at a frame pixel: motion from the last
             // position, except when homed (a finger landing), which must not turn the view.
+            // A fresh reference (the pointer entered, the page came back): no motion.
+            host::Message::MouseRebase { x, y } => st.hw.last_abs = Some((x, y)),
             host::Message::MouseTo { x, y, home } => {
                 if let Some((lx, ly)) = st.hw.last_abs.filter(|_| !home) {
                     st.mouse.motion(x - lx, y - ly);
@@ -572,22 +1022,30 @@ pub fn poll_host(ctx: &mut Context) {
             _ => {}
         }
     }
-    let st = &mut *st;
-    st.vga.present(&ctx.memory, now, false);
-    #[cfg(not(target_family = "wasm"))]
-    if let Some(first) = trace_mem(&ctx.memory, st.vga.frames) {
-        trace_shot(&st.vga, &ctx.memory, first, st.vga.frames);
+    {
+        let st = &mut *st;
+        st.vga.sync_window(&mut ctx.memory);
+        let cursor = st.mouse.cursor();
+        st.vga.present(&ctx.memory, now, false, cursor);
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(first) = trace_mem(&ctx.memory, st.vga.frames) {
+            trace_shot(&st.vga, &ctx.memory, first, st.vga.frames);
+        }
+        let ticks = st.hw.pit.delivered;
+        st.sb.pump(&ctx.memory, ticks);
     }
-    let ticks = st.hw.pit.delivered;
-    st.sb.pump(&ctx.memory, ticks);
+    drop(st);
     stats::log(now);
+    bios::mouse_events(ctx);
 }
 
 /// The program finished a frame (pace.rs): present it now (and trace it).
 pub fn present_frame(ctx: &mut Context, now: u32) {
     let mut st = state();
     let st = &mut *st;
-    st.vga.frame_done(&ctx.memory, now);
+    st.vga.sync_window(&mut ctx.memory);
+    let cursor = st.mouse.cursor();
+    st.vga.frame_done(&ctx.memory, now, cursor);
     #[cfg(not(target_family = "wasm"))]
     if let Some(first) = trace_mem(&ctx.memory, st.vga.frames) {
         trace_shot(&st.vga, &ctx.memory, first, st.vga.frames);
@@ -752,5 +1210,259 @@ mod tests {
         }
         // The first call drops the backlog; then ~120 in the second.
         assert!((118..=122).contains(&ticks), "{ticks}");
+    }
+
+    /// The 8254's counts on an explicit clock (PIT ticks): channel 0 counts down from its
+    /// divisor, restarting each period; a latch (43h 00h) holds the count until both bytes
+    /// are read; the access modes read low byte only (1), high byte only (2) or both (3).
+    #[test]
+    fn pit_channel0_counts_and_latches() {
+        let mut pit = Pit::default();
+        pit.out_at(0x43, 0x34, 0); // channel 0, low/high, mode 2
+        pit.out_at(0x40, 0x00, 1000);
+        pit.out_at(0x40, 0x10, 1000); // 4096, loaded at t = 1000
+        assert_eq!(pit.divisor(), 0x1000);
+        let read16 =
+            |pit: &mut Pit, now| pit.in_at(0x40, now) as u16 | (pit.in_at(0x40, now) as u16) << 8;
+        assert_eq!(read16(&mut pit, 1000), 0x1000);
+        assert_eq!(read16(&mut pit, 1100), 0x1000 - 100);
+        assert_eq!(
+            read16(&mut pit, 1000 + 0x1000 + 5),
+            0x1000 - 5,
+            "the next period"
+        );
+        // Latched at t = 1200: the reads later see 4096 - 200.
+        pit.out_at(0x43, 0x00, 1200);
+        assert_eq!(pit.in_at(0x40, 3000), 0x38);
+        assert_eq!(pit.in_at(0x40, 3500), 0x0f);
+        // The latch is released: the count moves again.
+        assert_eq!(read16(&mut pit, 1300), 0x1000 - 300);
+        // Low byte only, high byte only.
+        pit.out_at(0x43, 0x14, 0);
+        assert_eq!(pit.in_at(0x40, 1300), (0x1000u16 - 300) as u8);
+        assert_eq!(
+            pit.in_at(0x40, 1300),
+            (0x1000u16 - 300) as u8,
+            "no flip-flop"
+        );
+        pit.out_at(0x43, 0x24, 0);
+        assert_eq!(pit.in_at(0x40, 1300), ((0x1000u16 - 300) >> 8) as u8);
+    }
+
+    /// Channel 2 (gated from t = 0): mode 0's output is low until the count runs out, then
+    /// high, and the count goes on down from FFFFh; mode 3's output is high for the first
+    /// half of each period.
+    #[test]
+    fn pit_channel2_output() {
+        let mut pit = Pit::default();
+        pit.set_gate2(true, 0); // port 61h bit 0 set at t = 0
+        pit.out_at(0x43, 0xb0, 0); // channel 2, low/high, mode 0
+        pit.out_at(0x42, 100, 0);
+        pit.out_at(0x42, 0, 0);
+        assert!(!pit.out2(0));
+        assert!(!pit.out2(99));
+        assert!(pit.out2(100));
+        assert!(pit.out2(5000), "stays high");
+        pit.out_at(0x43, 0x80, 50); // latch
+        let c = pit.in_at(0x42, 60) as u16 | (pit.in_at(0x42, 60) as u16) << 8;
+        assert_eq!(c, 50);
+        let c = pit.in_at(0x42, 101) as u16 | (pit.in_at(0x42, 101) as u16) << 8;
+        assert_eq!(c, 0xffff, "past zero: from FFFFh on");
+        pit.out_at(0x43, 0xb6, 0); // mode 3
+        pit.out_at(0x42, 10, 0);
+        pit.out_at(0x42, 0, 0);
+        let wave: Vec<bool> = (0..20).map(|t| pit.out2(t)).collect();
+        assert_eq!(
+            &wave[..10],
+            [
+                true, true, true, true, true, false, false, false, false, false
+            ]
+        );
+        assert_eq!(&wave[10..], &wave[..10]);
+    }
+    // The 8254's read-back and GATE 2 (clean-room redo, issue 698): TESTS.md P1-P7, G1-G7,
+    // from SPEC.md §2 (the 82C54 datasheet's modes 2 and 3, Figure 15; port 61h per the AT
+    // Technical Reference). Times are PIT clocks, decimal.
+
+    /// A latch-free read of the 16-bit count (low, then high) of `port` at clock `t`.
+    fn read16(pit: &mut Pit, port: u16, t: u64) -> u16 {
+        pit.in_at(port, t) as u16 | (pit.in_at(port, t) as u16) << 8
+    }
+
+    /// Control word `ctl`, then count `n` (low, high) written to `port` at clock `t`.
+    fn load(pit: &mut Pit, ctl: u8, port: u16, n: u16, t: u64) {
+        pit.out_at(0x43, ctl, t);
+        pit.out_at(port, n as u8, t);
+        pit.out_at(port, (n >> 8) as u8, t);
+    }
+
+    /// Channel 0's reads at clocks 0.. after `ctl` and count `n` at 0.
+    fn ch0_reads(ctl: u8, n: u16, upto: u64) -> Vec<u16> {
+        let mut pit = Pit::default();
+        load(&mut pit, ctl, 0x40, n, 0);
+        (0..upto).map(|t| read16(&mut pit, 0x40, t)).collect()
+    }
+
+    /// TESTS.md P1: mode 2 counts N..1 and reloads.
+    #[test]
+    fn pit_p1_ch0_mode2() {
+        assert_eq!(ch0_reads(0x34, 6, 8), [6, 5, 4, 3, 2, 1, 6, 5]);
+    }
+
+    /// TESTS.md P2: mode 3, even N: down by 2 in each half.
+    #[test]
+    fn pit_p2_ch0_mode3_even() {
+        assert_eq!(ch0_reads(0x36, 6, 8), [6, 4, 2, 6, 4, 2, 6, 4]);
+    }
+
+    /// TESTS.md P3: mode 3, odd N: a first half of (N+1)/2 clocks, then (N-1)/2.
+    #[test]
+    fn pit_p3_ch0_mode3_odd() {
+        assert_eq!(ch0_reads(0x36, 7, 10), [7, 6, 4, 2, 7, 4, 2, 7, 6, 4]);
+    }
+
+    /// TESTS.md P4: mode 3, N = 3.
+    #[test]
+    fn pit_p4_ch0_mode3_three() {
+        assert_eq!(ch0_reads(0x36, 3, 6), [3, 2, 3, 3, 2, 3]);
+    }
+
+    /// TESTS.md P5: mode 3, N = 0 (65536), which reads 0000h.
+    #[test]
+    fn pit_p5_ch0_mode3_65536() {
+        let mut pit = Pit::default();
+        load(&mut pit, 0x36, 0x40, 0, 0);
+        let reads: Vec<u16> = [0, 1, 32767, 32768, 32769]
+            .into_iter()
+            .map(|t| read16(&mut pit, 0x40, t))
+            .collect();
+        assert_eq!(reads, [0x0000, 0xfffe, 0x0002, 0x0000, 0xfffe]);
+    }
+
+    /// TESTS.md P6: mode 3, N = 1 always reads 1 (the chosen behaviour).
+    #[test]
+    fn pit_p6_ch0_mode3_one() {
+        let mut pit = Pit::default();
+        load(&mut pit, 0x36, 0x40, 1, 0);
+        let reads: Vec<u16> = [0, 5, 100]
+            .into_iter()
+            .map(|t| read16(&mut pit, 0x40, t))
+            .collect();
+        assert_eq!(reads, [1, 1, 1]);
+    }
+
+    /// TESTS.md P7: mode 3, N = 9: odd values are not masked.
+    #[test]
+    fn pit_p7_ch0_mode3_nine() {
+        assert_eq!(ch0_reads(0x36, 9, 9), [9, 8, 6, 4, 2, 9, 6, 4, 2]);
+    }
+
+    /// gate(L, t): port 61h bit 0 written at clock `t` (the other bits 0).
+    fn gate(hw: &mut Hardware, level: bool, t: u64) {
+        hw.write_61_at(level as u8, t);
+    }
+
+    /// TESTS.md G1: mode 2 holds with the gate low, and restarts from N when it rises.
+    #[test]
+    fn pit_g1_ch2_mode2_gate() {
+        let mut hw = Hardware::default();
+        load(&mut hw.pit, 0xb4, 0x42, 0x300, 100);
+        let mut got = vec![read16(&mut hw.pit, 0x42, 400)];
+        gate(&mut hw, true, 500);
+        got.push(read16(&mut hw.pit, 0x42, 600));
+        gate(&mut hw, false, 650);
+        got.push(read16(&mut hw.pit, 0x42, 900));
+        gate(&mut hw, true, 1000);
+        got.push(read16(&mut hw.pit, 0x42, 1000));
+        got.push(read16(&mut hw.pit, 0x42, 1010));
+        assert_eq!(got, [0x0300, 0x029c, 0x026a, 0x0300, 0x02f6]);
+    }
+
+    /// TESTS.md G2: mode 0 holds with the gate low, resumes without a reload, and wraps past
+    /// 0000h to FFFFh.
+    #[test]
+    fn pit_g2_ch2_mode0_hold_resume_wrap() {
+        let mut hw = Hardware::default();
+        gate(&mut hw, true, 0);
+        load(&mut hw.pit, 0xb0, 0x42, 0x50, 0);
+        let mut got = vec![read16(&mut hw.pit, 0x42, 48)];
+        gate(&mut hw, false, 48);
+        got.push(read16(&mut hw.pit, 0x42, 144));
+        gate(&mut hw, true, 160);
+        got.push(read16(&mut hw.pit, 0x42, 176));
+        got.push(read16(&mut hw.pit, 0x42, 240));
+        assert_eq!(got, [0x0020, 0x0020, 0x0010, 0xffd0]);
+    }
+
+    /// TESTS.md G3: mode 3 holds with the gate low and restarts from N when it rises.
+    #[test]
+    fn pit_g3_ch2_mode3_gate() {
+        let mut hw = Hardware::default();
+        gate(&mut hw, true, 0);
+        load(&mut hw.pit, 0xb6, 0x42, 8, 0);
+        let mut got: Vec<u16> = (0..3).map(|t| read16(&mut hw.pit, 0x42, t)).collect();
+        gate(&mut hw, false, 3);
+        got.push(read16(&mut hw.pit, 0x42, 3));
+        got.push(read16(&mut hw.pit, 0x42, 10));
+        gate(&mut hw, true, 11);
+        got.push(read16(&mut hw.pit, 0x42, 11));
+        got.push(read16(&mut hw.pit, 0x42, 12));
+        assert_eq!(got, [8, 6, 4, 2, 2, 8, 6]);
+    }
+
+    /// TESTS.md G4: mode 1 reads N until triggered; a falling gate doesn't stop it; a rising
+    /// one retriggers.
+    #[test]
+    fn pit_g4_ch2_mode1_trigger() {
+        let mut hw = Hardware::default();
+        load(&mut hw.pit, 0xb2, 0x42, 0x40, 0);
+        let mut got = vec![read16(&mut hw.pit, 0x42, 10)];
+        gate(&mut hw, true, 20);
+        got.push(read16(&mut hw.pit, 0x42, 30));
+        gate(&mut hw, false, 40);
+        got.push(read16(&mut hw.pit, 0x42, 50));
+        gate(&mut hw, true, 60);
+        got.push(read16(&mut hw.pit, 0x42, 60));
+        got.push(read16(&mut hw.pit, 0x42, 70));
+        assert_eq!(got, [0x0040, 0x0036, 0x0022, 0x0040, 0x0036]);
+    }
+
+    /// TESTS.md G5: mode 0, a count written with the gate low reads N.
+    #[test]
+    fn pit_g5_ch2_mode0_loaded_gate_low() {
+        let mut hw = Hardware::default();
+        gate(&mut hw, false, 0);
+        load(&mut hw.pit, 0xb0, 0x42, 0x25, 5);
+        assert_eq!(read16(&mut hw.pit, 0x42, 50), 0x0025);
+    }
+
+    /// The host nanosecond that is PIT clock `t` (the first one ns_to_pit maps to it).
+    fn pit_to_ns(t: u64) -> u64 {
+        (t * 1_000_000_000).div_ceil(PIT_HZ)
+    }
+
+    /// TESTS.md G6: in mode 3, OUT (port 61h bit 5) goes high when the gate drops, even in the
+    /// second half.
+    #[test]
+    fn pit_g6_ch2_mode3_gate_low_out_high() {
+        let mut hw = Hardware::default();
+        gate(&mut hw, true, 0);
+        load(&mut hw.pit, 0xb6, 0x42, 8, 0);
+        assert_eq!(ns_to_pit(pit_to_ns(5)), 5);
+        assert_eq!(
+            hw.read_61_at(pit_to_ns(5)) & 0x20,
+            0,
+            "second half: OUT low"
+        );
+        gate(&mut hw, false, 5);
+        assert_eq!(hw.read_61_at(pit_to_ns(5)) & 0x20, 0x20);
+    }
+
+    /// TESTS.md G7: before any port 61h write the gate is low: channel 2 doesn't count.
+    #[test]
+    fn pit_g7_ch2_gate_starts_low() {
+        let mut hw = Hardware::default();
+        load(&mut hw.pit, 0xb4, 0x42, 0x10, 0);
+        assert_eq!(read16(&mut hw.pit, 0x42, 100), 0x0010);
     }
 }

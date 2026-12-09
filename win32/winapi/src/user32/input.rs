@@ -19,7 +19,7 @@ const KEY_TOGGLED: u8 = 0x01;
 /// VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, in DIMOUSESTATE's order (left, right, middle).
 const MOUSE_BUTTON_KEYS: [u8; 3] = [0x01, 0x02, 0x04];
 
-/// DirectInput drops the oldest events when a device's buffer fills. Apps ask
+/// DirectInput drops new events while a device's buffer is full (see EventBuffer::push). Apps ask
 /// for a size via DIPROP_BUFFERSIZE; this caps what we'll honor so an app that
 /// never drains its buffer can't grow us without bound.
 const MAX_BUFFER_SIZE: usize = 1024;
@@ -235,6 +235,7 @@ impl Mouse {
             y: y.clamp(0, (h as i32 - 1).max(0)) as u32,
             button: host::MouseButton::empty(),
             buttons: self.held(),
+            time: None,
         }
     }
 
@@ -257,6 +258,15 @@ impl Mouse {
         self.show_count < 0 && self.warped && !*ABSOLUTE
     }
 
+    /// The pointer is at (x, y) as of now (MessageQueue::rebase): the tracked cursor goes there
+    /// with no relative motion, and unlike `warp` the program didn't move it.
+    pub fn rebase(&mut self, x: i32, y: i32) {
+        self.x = x;
+        self.y = y;
+        self.have_position = true;
+        self.own_cursor = None;
+    }
+
     /// Move the tracked cursor without generating relative motion, so a
     /// SetCursorPos warp isn't mistaken for the user moving the mouse.
     pub fn warp(&mut self, x: i32, y: i32) {
@@ -277,13 +287,21 @@ struct EventBuffer {
 }
 
 impl EventBuffer {
+    /// Queue an event, unless the buffer is full: then the event is dropped and the buffer marked
+    /// overflowed, and nothing more is queued until a read (not a peek) takes the events and
+    /// clears the mark. The events kept are the oldest, so the press a program hasn't read yet
+    /// isn't lost to later ones.
+    // Wine: dlls/dinput/device.c queue_event (returns at once while This->overflow; a full queue
+    // sets it and drops the event), dinput_device_GetDeviceData (a non-peek read clears it).
+    // (Wine's ring holds one event fewer than DIPROP_BUFFERSIZE, next_pos == queue_tail meaning
+    // full; this holds as many as asked.)
     fn push(&mut self, event: DeviceEvent) {
-        if self.size == 0 {
+        if self.size == 0 || self.overflowed {
             return;
         }
         if self.events.len() >= self.size {
-            self.events.pop_front();
             self.overflowed = true;
+            return;
         }
         self.events.push_back(event);
     }
@@ -305,6 +323,37 @@ impl EventBuffer {
     }
 }
 
+/// How many of the first `max` buffered events one GetDeviceData read returns: all of them, unless
+/// a key's (or mouse button's) release follows its press among them, when the read ends just
+/// before that release; the release and what came after stay buffered, in order, for the next read.
+///
+/// Deliberately unlike Windows and Wine (dlls/dinput/device.c dinput_device_GetDeviceData returns
+/// every queued event that fits). Seen with Hitman: Blood Money on the web at a few frames a
+/// second (it reads with room for 256 events): a read returning a key's press and its release
+/// together was ignored (the menu didn't move), and the same pair over two reads was taken. With
+/// the release held back, the game's next read (8-30 ms later in its logs) returns it, and every
+/// tap was taken. At 60 fps on Windows a tap's press and release hardly ever wait for the same
+/// read; at our frame rates, and with an iPad's touch controls, many do. A program that reads
+/// until the buffer is empty gets the release at its next call. Axes aren't split.
+fn tap_split(events: &VecDeque<DeviceEvent>, max: usize, keyboard: bool) -> usize {
+    let button = |ofs: u32| {
+        keyboard
+            || (MOUSE_BUTTON_0..MOUSE_BUTTON_0.saturating_add(MOUSE_BUTTONS as u32)).contains(&ofs)
+    };
+    let mut pressed: Vec<u32> = Vec::new();
+    for (i, event) in events.iter().take(max).enumerate() {
+        if !button(event.ofs) {
+            continue;
+        }
+        if event.data & KEY_DOWN as u32 != 0 {
+            pressed.push(event.ofs);
+        } else if pressed.contains(&event.ofs) {
+            return i;
+        }
+    }
+    max
+}
+
 pub struct Input {
     /// Indexed by VK_* code, holding GetKeyState's KEY_DOWN|KEY_TOGGLED bits.
     /// The keyboard as of the last key message the app retrieved, which is what GetKeyState
@@ -314,8 +363,17 @@ pub struct Input {
     keys: [u8; 256],
     /// Indexed by DirectInput scan code, holding KEY_DOWN.
     dik: [u8; 256],
-    /// Keys pressed since GetAsyncKeyState last reported them, by VK_* code.
+    /// Keys pressed since GetAsyncKeyState last reported them, by VK_* code: Wine's 0x40
+    /// "pressed since last asked" bit of the desktop key state (see async_key_state).
     async_pressed: [bool; 256],
+    /// Host time (ms) each key was last released, by VK_* code: how long a press latched in
+    /// async_pressed may still read as down (ASYNC_LATCH_MS).
+    async_released: [u32; 256],
+    /// Presses so far of each DirectInput key (wrapping), by DIK code: a KeyLatch compares them
+    /// with the counts it saw at its last read.
+    dik_presses: [u32; 256],
+    /// Host time (ms) each DirectInput key was last released, by DIK code (KeyLatch's expiry).
+    dik_released: [u32; 256],
     keyboard_buffer: EventBuffer,
     mouse_buffer: EventBuffer,
     next_sequence: u32,
@@ -329,11 +387,78 @@ impl Default for Input {
             keys: [0; 256],
             dik: [0; 256],
             async_pressed: [false; 256],
+            async_released: [0; 256],
+            dik_presses: [0; 256],
+            dik_released: [0; 256],
             keyboard_buffer: Default::default(),
             mouse_buffer: Default::default(),
             next_sequence: 0,
             mouse: Default::default(),
         }
+    }
+}
+
+/// How long after its release a press GetAsyncKeyState hasn't yet reported still reads as down
+/// (see Input::async_key_state).
+const ASYNC_LATCH_MS: u32 = 2000;
+
+/// One DirectInput keyboard device's view of the keys for GetDeviceState: a key pressed since
+/// the device's last read reads as down at this read even if it was released meanwhile.
+///
+/// Deliberately unlike Windows (and Wine: dlls/dinput/keyboard.c keyboard_handle_event keeps only
+/// the current state in device_state, which dinput_device_GetDeviceState copies out). There a
+/// press shorter than the program's frame is missed by a program that reads the state once a
+/// frame; at 60 fps that hardly happens, but at the few frames a second a loaded machine or an
+/// iPad gives us, a quick tap (a touch control's) would be lost. So a key-down released before
+/// this device's next read stays down for exactly that one read, then reads up. Two taps between
+/// reads read as one press (down once, then up): polled state can't show a count, and reporting
+/// the second press on a later read would make it land late, which is worse than dropping it (a
+/// late press overshoots: the player presses again). GetDeviceData still has both.
+///
+/// Each device keeps its own latch (Wine keeps a device_state per device), so one device's read
+/// doesn't consume another's press.
+pub struct KeyLatch {
+    /// Input::dik_presses as of this device's last read (or Acquire).
+    seen: [u32; 256],
+}
+
+impl Default for KeyLatch {
+    fn default() -> Self {
+        KeyLatch { seen: [0; 256] }
+    }
+}
+
+impl KeyLatch {
+    /// Forget presses so far: the device was (re)acquired, and Wine's dinput only sees the
+    /// keyboard while acquired (keyboard_unacquire clears device_state).
+    pub fn sync(&mut self, input: &Input) {
+        self.seen = input.dik_presses;
+    }
+
+    /// The 256-byte keyboard state for one GetDeviceState read through this latch.
+    /// A press older than ASYNC_LATCH_MS since its release isn't latched (a device left acquired
+    /// but unread doesn't report keys tapped long ago).
+    pub fn read(&mut self, input: &Input, now: u32) -> [u8; 256] {
+        let mut state = input.dik;
+        for (((key, seen), presses), released) in state
+            .iter_mut()
+            .zip(self.seen.iter())
+            .zip(input.dik_presses.iter())
+            .zip(input.dik_released.iter())
+        {
+            if seen != presses && now.wrapping_sub(*released) <= ASYNC_LATCH_MS {
+                if *key == 0 {
+                    crate::faked::faked!(
+                        kind: "differs",
+                        "dinput",
+                        "GetDeviceState reported a key released since the last read as down (Wine reports it up)"
+                    );
+                }
+                *key = KEY_DOWN;
+            }
+        }
+        self.seen = input.dik_presses;
+        state
     }
 }
 
@@ -429,7 +554,8 @@ impl Input {
         }
     }
 
-    /// The 256-byte array a DirectInput keyboard reports.
+    /// The 256-byte array a DirectInput keyboard reports, as the keys physically are (a
+    /// device's GetDeviceState reads it through its KeyLatch).
     pub fn dik_state(&self) -> &[u8; 256] {
         &self.dik
     }
@@ -440,7 +566,10 @@ impl Input {
         sequence
     }
 
-    fn set_key(&mut self, vkey: u8, down: bool, toggle: bool) {
+    // Wine: server/queue.c set_input_key_state, update_key_state (a desktop key-down sets
+    // 0x80|0x40, auto-repeat included; a key-up clears 0x80 only, leaving 0x40 for
+    // GetAsyncKeyState).
+    fn set_key(&mut self, vkey: u8, down: bool, toggle: bool, now: u32) {
         let state = &mut self.keys[vkey as usize];
         if down {
             if toggle && is_toggle_key(vkey) {
@@ -450,21 +579,61 @@ impl Input {
             self.async_pressed[vkey as usize] = true;
         } else {
             *state &= !KEY_DOWN;
+            if let Some(released) = self.async_released.get_mut(vkey as usize) {
+                *released = now;
+            }
         }
     }
 
-    /// Whether the key was pressed since this was last asked, clearing the
-    /// flag; the low bit of GetAsyncKeyState's result.
-    pub fn take_async_press(&mut self, vkey: u8) -> bool {
-        std::mem::take(&mut self.async_pressed[vkey as usize])
+    /// GetAsyncKeyState's result for `vkey` at host time `now`: 0x8000 while the key is down,
+    /// 0x0001 when it was pressed since the last call for this key (that bit is cleared here).
+    ///
+    /// Wine: dlls/win32u/input.c NtUserGetAsyncKeyState, server/queue.c get_key_state (req->async
+    /// returns the desktop key state and clears its 0x40 "pressed since" bit). Only 0x8000 and
+    /// 0x0001 are reported: the toggle bit is GetKeyState's, not this one's.
+    ///
+    /// Deliberately unlike Windows: a press released before any GetAsyncKeyState call for the key
+    /// saw it still reads as down (0x8001) on that first call, then up. Windows reports only the
+    /// physical state, so a tap shorter than the program's frame is missed by a program that tests
+    /// 0x8000 once a frame; at 60 fps on Windows that hardly happens, but at the few frames a
+    /// second a loaded machine or an iPad gives us, a touch control's quick tap would be lost.
+    /// The latch lasts ASYNC_LATCH_MS after the release, so a key tapped long ago on a screen
+    /// that never asked about it doesn't read as down later.
+    pub fn async_key_state(&mut self, vkey: u32, now: u32) -> u16 {
+        // (A key outside 0..255 indexes nothing: 0, as Wine.)
+        let i = vkey as usize;
+        if i >= 256 {
+            return 0;
+        }
+        let pressed = self.async_pressed.get_mut(i).is_some_and(std::mem::take);
+        let down = self.keys.get(i).is_some_and(|k| k & KEY_DOWN != 0);
+        let latched = pressed
+            && self
+                .async_released
+                .get(i)
+                .is_some_and(|&t| now.wrapping_sub(t) <= ASYNC_LATCH_MS);
+        if latched && !down {
+            crate::faked::faked!(
+                kind: "differs",
+                "user32",
+                "GetAsyncKeyState reported a key released since the last call as down (Wine reports it up)"
+            );
+        }
+        (if down || latched { 0x8000 } else { 0 }) | pressed as u16
     }
 
+    /// A key went down or up. A buffered event's dwTimeStamp is when it happened, where the
+    /// host knows (the page's event.timeStamp), not when it was taken: a key the page took late
+    /// still carries its true press and release times.
+    // Wine: dlls/dinput/keyboard.c keyboard_handle_event (queue_event with GetCurrentTime() as
+    // the hook receives the key: on Windows, when it happened).
     pub fn on_key(&mut self, key: &host::KeyMessage, down: bool) {
-        self.set_key(key.vkey, down, !key.repeat);
+        let now = key.time.unwrap_or_else(|| host::host().time());
+        self.set_key(key.vkey, down, !key.repeat, now);
         if let Some((generic, other)) = key_sides(key.vkey) {
             // The generic entry stays down while either side is held.
             if down || !self.key_down(other) {
-                self.set_key(generic, down, false);
+                self.set_key(generic, down, false, now);
             }
         }
 
@@ -474,18 +643,25 @@ impl Input {
             return;
         }
         self.dik[dik as usize] = if down { KEY_DOWN } else { 0 };
+        if down {
+            if let Some(presses) = self.dik_presses.get_mut(dik as usize) {
+                *presses = presses.wrapping_add(1);
+            }
+        } else if let Some(released) = self.dik_released.get_mut(dik as usize) {
+            *released = now;
+        }
         let sequence = self.next_sequence();
         self.keyboard_buffer.push(DeviceEvent {
             ofs: dik as u32,
             data: if down { KEY_DOWN as u32 } else { 0 },
-            time: host::host().time(),
+            time: now,
             sequence,
         });
     }
 
     pub fn on_mouse(&mut self, mouse: &host::MouseMessage) {
         self.move_to(mouse.x as i32, mouse.y as i32);
-        self.set_buttons(mouse.buttons);
+        self.set_buttons(mouse.buttons, mouse.time);
     }
 
     /// The cursor is at (x, y), which may be outside the window (MouseTo): DirectInput sees
@@ -542,7 +718,8 @@ impl Input {
         self.mouse.dy = self.mouse.dy.saturating_add(dy);
     }
 
-    fn set_buttons(&mut self, held: host::MouseButton) {
+    /// The buttons held now; `time`: when they changed, where the host knows (see on_key).
+    fn set_buttons(&mut self, held: host::MouseButton, time: Option<u32>) {
         // DIMOUSESTATE orders buttons left, right, middle.
         let buttons = [
             host::MouseButton::Left,
@@ -557,12 +734,13 @@ impl Input {
             self.mouse.buttons[index] = down;
             self.mouse.pressed[index] |= down;
             // GetAsyncKeyState(VK_LBUTTON): Red Alert holds a selection box while it says so.
-            self.set_key(MOUSE_BUTTON_KEYS[index], down != 0, false);
+            let now = time.unwrap_or_else(|| host::host().time());
+            self.set_key(MOUSE_BUTTON_KEYS[index], down != 0, false, now);
             let sequence = self.next_sequence();
             self.mouse_buffer.push(DeviceEvent {
                 ofs: MOUSE_BUTTON_0 + index as u32,
                 data: down as u32,
-                time: host::host().time(),
+                time: now,
                 sequence,
             });
         }
@@ -582,20 +760,40 @@ impl Input {
         } else {
             &mut self.mouse_buffer
         };
+        // Wine: dlls/dinput/device.c dinput_device_set_property DIPROP_BUFFERSIZE (queue emptied,
+        // overflow cleared, at most 1024).
         buffer.size = size.min(MAX_BUFFER_SIZE);
         buffer.events.clear();
+        buffer.overflowed = false;
     }
 
+    /// Up to `max` buffered events for GetDeviceData, oldest first, and whether the buffer
+    /// overflowed. `split` (a read into an array, not a flush) ends the read before the release
+    /// of a key or button whose press it returns (see tap_split).
     pub fn take_events(
         &mut self,
         keyboard: bool,
         max: usize,
         peek: bool,
+        split: bool,
     ) -> (Vec<DeviceEvent>, bool) {
         let buffer = if keyboard {
             &mut self.keyboard_buffer
         } else {
             &mut self.mouse_buffer
+        };
+        let max = if split {
+            let cut = tap_split(&buffer.events, max, keyboard);
+            if cut < max.min(buffer.events.len()) {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "dinput",
+                    "GetDeviceData read ended before a tap's release (Wine returns all)"
+                );
+            }
+            cut
+        } else {
+            max
         };
         buffer.take(max, peek)
     }
@@ -787,14 +985,18 @@ pub fn GetKeyState(_ctx: &mut Context, nVirtKey: u32) -> i16 {
     ((state as i16) << 8) | (state & KEY_TOGGLED) as i16
 }
 
+/// The physical state of a key: 0x8000 down, 0x0001 pressed since the last call for it, with a
+/// tap no call saw latched down once (see Input::async_key_state).
+// Wine: dlls/win32u/input.c NtUserGetAsyncKeyState (a key outside 0..255 returns 0; events are
+// pumped first, check_for_events).
 #[win32_derive::dllexport]
 pub fn GetAsyncKeyState(_ctx: &mut Context, vKey: u32) -> i16 {
+    if vKey >= 256 {
+        return 0;
+    }
     pump_host_input();
-    // The low bit means "pressed since the last call for this key", which is
-    // how games poll for a fresh press, so it has to be consumed here.
-    let pressed_since = state().input.borrow_mut().take_async_press(vKey as u8);
-    let state = state().input.borrow().key_state(vKey as u8);
-    ((state as i16) << 8) | (pressed_since as i16)
+    let now = host::host().time();
+    state().input.borrow_mut().async_key_state(vKey, now) as i16
 }
 
 /// The key states as of the last key message the program took, as GetKeyState reports
@@ -813,9 +1015,358 @@ pub fn MapVirtualKeyW(ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
     MapVirtualKeyA(ctx, uCode, uMapType)
 }
 
+/// Input the program synthesized (SendInput, keybd_event, mouse_event), in the order sent:
+/// the message queue takes it as host input (poll_host), so window messages, GetKeyState,
+/// GetAsyncKeyState and DirectInput see it as they see the user's.
+static INJECTED: std::sync::Mutex<VecDeque<host::Message>> = std::sync::Mutex::new(VecDeque::new());
+
+/// The synthesized input not yet taken (message.rs's poll).
+pub(super) fn take_injected() -> Vec<host::Message> {
+    let mut q = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    q.drain(..).collect()
+}
+
+const KEYEVENTF_EXTENDEDKEY: u32 = 0x1;
+const KEYEVENTF_KEYUP: u32 = 0x2;
+const KEYEVENTF_UNICODE: u32 = 0x4;
+const KEYEVENTF_SCANCODE: u32 = 0x8;
+
+/// The virtual key of a set-1 scan code (`extended`: 0xe0-prefixed), side-specific where
+/// Windows has sides (MAPVK_VSC_TO_VK_EX); 0 for none.
+// Wine: dlls/win32u/input.c map_scan_to_kbd_vkey over the US layout's kbdus tables.
+fn scan_vkey(scan: u8, extended: bool) -> u8 {
+    if extended {
+        // The keys whose scan codes the keypad shares, and the right-hand modifiers.
+        let ext = match scan {
+            0x1c => Some(0x0d), // keypad enter: VK_RETURN
+            0x1d => Some(0xa3), // VK_RCONTROL
+            0x35 => Some(0x6f), // VK_DIVIDE
+            0x38 => Some(0xa5), // VK_RMENU
+            0x47 => Some(0x24), // VK_HOME
+            0x48 => Some(0x26), // VK_UP
+            0x49 => Some(0x21), // VK_PRIOR
+            0x4b => Some(0x25), // VK_LEFT
+            0x4d => Some(0x27), // VK_RIGHT
+            0x4f => Some(0x23), // VK_END
+            0x50 => Some(0x28), // VK_DOWN
+            0x51 => Some(0x22), // VK_NEXT
+            0x52 => Some(0x2d), // VK_INSERT
+            0x53 => Some(0x2e), // VK_DELETE
+            0x5b => Some(0x5b), // VK_LWIN
+            0x5c => Some(0x5c), // VK_RWIN
+            0x5d => Some(0x5d), // VK_APPS
+            _ => None,
+        };
+        if let Some(v) = ext {
+            return v;
+        }
+    }
+    match scan {
+        0x2a => 0xa0, // VK_LSHIFT
+        0x36 => 0xa1, // VK_RSHIFT
+        0x1d => 0xa2, // VK_LCONTROL
+        0x38 => 0xa4, // VK_LMENU
+        0 => 0,
+        _ => (1..=0xfe).find(|&v| vkey_scancode(v) == scan).unwrap_or(0),
+    }
+}
+
+/// One KEYBDINPUT as the queue's key message.
+// Wine: dlls/win32u/message.c send_hardware_message (KEYEVENTF_SCANCODE: the vkey from the
+// scan code, which keeps its low byte; the scan code's 0xe0 prefix is KEYEVENTF_EXTENDEDKEY) and
+// server/queue.c queue_keyboard_message (VK_SHIFT, VK_CONTROL, VK_MENU become the left or right
+// key, by KEYEVENTF_EXTENDEDKEY). Otherwise the vkey and scan code are the caller's, unchecked: a
+// keybd_event(VK_SPACE, 0, ...) carries scan code 0, which DirectInput reports as such.
+fn key_input(vk: u16, scan: u16, flags: u32) -> Option<host::Message> {
+    if flags & KEYEVENTF_UNICODE != 0 {
+        // VK_PACKET, a character with no key: there's no WM_CHAR path for it here.
+        crate::faked::faked!(
+            "user32",
+            "SendInput KEYEVENTF_UNICODE (VK_PACKET) input dropped"
+        );
+        return None;
+    }
+    let mut extended = flags & KEYEVENTF_EXTENDEDKEY != 0;
+    let scancode = (scan & 0xff) as u8;
+    let vkey = if flags & KEYEVENTF_SCANCODE != 0 {
+        let v = scan_vkey(scancode, extended);
+        // (map_scan_to_kbd_vkey: the extended flag is the scan code's own.)
+        extended = extended && v != 0;
+        v
+    } else {
+        match vk as u8 {
+            0x10 | 0xa0 | 0xa1 => {
+                if extended {
+                    0xa1
+                } else {
+                    0xa0
+                }
+            }
+            0x11 | 0xa2 | 0xa3 => {
+                if extended {
+                    0xa3
+                } else {
+                    0xa2
+                }
+            }
+            0x12 | 0xa4 | 0xa5 => {
+                if extended {
+                    0xa5
+                } else {
+                    0xa4
+                }
+            }
+            v => v,
+        }
+    };
+    let key = host::KeyMessage {
+        scancode,
+        vkey,
+        extended,
+        repeat: false,
+        time: None,
+    };
+    Some(if flags & KEYEVENTF_KEYUP != 0 {
+        host::Message::KeyUp(key)
+    } else {
+        host::Message::KeyDown(key)
+    })
+}
+
+const MOUSEEVENTF_MOVE: u32 = 0x1;
+const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+const MOUSEEVENTF_WHEEL: u32 = 0x800;
+const MOUSEEVENTF_XDOWN: u32 = 0x80;
+const MOUSEEVENTF_XUP: u32 = 0x100;
+const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+
+/// One MOUSEINPUT as the queue's mouse messages: motion first, then the buttons in
+/// MOUSEEVENTF_* order, then the wheel (the order of the flag bits, which is the order
+/// server/queue.c queue_mouse_message posts them in).
+// Wine: dlls/win32u/input.c update_mouse_coords: absolute coordinates are 0..65535 over the
+// primary monitor; relative ones are accelerated by SPI_GETMOUSE, which is off here (wnd.rs),
+// so they are taken as they are.
+fn mouse_input(
+    dx: i32,
+    dy: i32,
+    data: u32,
+    flags: u32,
+    held: &mut host::MouseButton,
+) -> Vec<host::Message> {
+    let mut out = Vec::new();
+    if flags & MOUSEEVENTF_MOVE != 0 {
+        if flags & MOUSEEVENTF_ABSOLUTE != 0 {
+            let (w, h) = crate::user32::screen();
+            // (i64 products of an i32 and a u32 can't overflow.)
+            let x = ((dx as i64).wrapping_mul(w as i64) >> 16).max(0) as u32;
+            let y = ((dy as i64).wrapping_mul(h as i64) >> 16).max(0) as u32;
+            out.push(host::Message::MouseMove(host::MouseMessage {
+                x,
+                y,
+                button: host::MouseButton::empty(),
+                buttons: *held,
+                time: None,
+            }));
+        } else if (dx, dy) != (0, 0) {
+            out.push(host::Message::MouseMotion(dx, dy));
+        }
+    }
+    use host::MouseButton as B;
+    for (bit, button, down) in [
+        (0x02, B::Left, true),
+        (0x04, B::Left, false),
+        (0x08, B::Right, true),
+        (0x10, B::Right, false),
+        (0x20, B::Middle, true),
+        (0x40, B::Middle, false),
+    ] {
+        if flags & bit == 0 {
+            continue;
+        }
+        held.set(button, down);
+        let m = host::MouseMessage {
+            x: host::AT_CURSOR,
+            y: host::AT_CURSOR,
+            button,
+            buttons: *held,
+            time: None,
+        };
+        out.push(if down {
+            host::Message::MouseDown(m)
+        } else {
+            host::Message::MouseUp(m)
+        });
+    }
+    if flags & (MOUSEEVENTF_XDOWN | MOUSEEVENTF_XUP | MOUSEEVENTF_HWHEEL) != 0 {
+        // X buttons and the horizontal wheel: the input state has neither.
+        crate::faked::faked!(
+            "user32",
+            "SendInput X button or horizontal wheel input dropped"
+        );
+    }
+    if flags & MOUSEEVENTF_WHEEL != 0 {
+        out.push(host::Message::MouseWheel(data as i32));
+    }
+    out
+}
+
+/// Queue synthesized input (`inputs`, in order) and take it into the input state at once, as
+/// the queue's next poll would: on Windows it is the raw input thread's at once too.
+fn inject(inputs: Vec<host::Message>) {
+    if inputs.is_empty() {
+        return;
+    }
+    INJECTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(inputs);
+    // (try: a SendInput from inside a message dispatch that holds the queue is taken at the
+    // queue's next poll.)
+    if let Ok(mut queue) = state().message_queue.try_borrow_mut() {
+        queue.poll_host_all();
+    }
+}
+
+/// sizeof(INPUT) on i386: the type, then the largest of MOUSEINPUT (24 bytes), KEYBDINPUT and
+/// HARDWAREINPUT.
+const INPUT_SIZE: u32 = 28;
+
+// Wine: dlls/win32u/input.c NtUserSendInput: a size other than sizeof(INPUT) and a count of 0
+// are ERROR_INVALID_PARAMETER, a NULL array ERROR_NOACCESS (all returning 0); INPUT_HARDWARE
+// stops there with ERROR_CALL_NOT_IMPLEMENTED; the result is how many were sent.
+#[win32_derive::dllexport]
+pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> u32 {
+    if cbSize as u32 != INPUT_SIZE || cInputs == 0 {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    if pInputs == 0 {
+        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+        return 0;
+    }
+    let mut held = state().input.borrow().mouse.held();
+    let mut out = Vec::new();
+    let mut sent = 0;
+    for i in 0..cInputs {
+        let at = pInputs.wrapping_add(i.wrapping_mul(INPUT_SIZE));
+        let read = |off: u32| ctx.memory.read::<u32>(at.wrapping_add(off));
+        match read(0) {
+            0 => out.extend(mouse_input(
+                read(4) as i32,
+                read(8) as i32,
+                read(12),
+                read(16),
+                &mut held,
+            )),
+            1 => out.extend(key_input(read(4) as u16, (read(4) >> 16) as u16, read(8))),
+            2 => {
+                inject(out);
+                crate::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+                return 0;
+            }
+            _ => {}
+        }
+        sent = i.wrapping_add(1);
+    }
+    inject(out);
+    sent
+}
+
+// Wine: dlls/user32/input.c keybd_event (one INPUT_KEYBOARD through SendInput).
+#[win32_derive::dllexport]
+pub fn keybd_event(_ctx: &mut Context, bVk: u32, bScan: u32, dwFlags: u32, _dwExtraInfo: u32) {
+    // (BYTE arguments: their low bytes.)
+    inject(
+        key_input(bVk as u8 as u16, bScan as u8 as u16, dwFlags)
+            .into_iter()
+            .collect(),
+    );
+}
+
+// Wine: dlls/user32/input.c mouse_event (one INPUT_MOUSE through SendInput).
+#[win32_derive::dllexport]
+pub fn mouse_event(
+    _ctx: &mut Context,
+    dwFlags: u32,
+    dx: u32,
+    dy: u32,
+    dwData: u32,
+    _dwExtraInfo: u32,
+) {
+    let mut held = state().input.borrow().mouse.held();
+    inject(mouse_input(
+        dx as i32, dy as i32, dwData, dwFlags, &mut held,
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sent_key(m: Option<host::Message>) -> (bool, u8, u8, bool) {
+        match m.expect("a key message") {
+            host::Message::KeyDown(k) => (true, k.vkey, k.scancode, k.extended),
+            host::Message::KeyUp(k) => (false, k.vkey, k.scancode, k.extended),
+            _ => panic!("not a key message"),
+        }
+    }
+
+    /// SendInput's keyboard input as Wine's send_hardware_message and queue_keyboard_message
+    /// make it: a scan code names the key, the generic modifiers become a side.
+    #[test]
+    fn send_input_keys_as_wine() {
+        // keybd_event(0, DIK_F, KEYEVENTF_SCANCODE): 'F'.
+        assert_eq!(
+            sent_key(key_input(0, 0x21, KEYEVENTF_SCANCODE)),
+            (true, b'F', 0x21, false)
+        );
+        // Extended scan codes: right control, the arrow keys (not the keypad's).
+        assert_eq!(
+            sent_key(key_input(
+                0,
+                0x1d,
+                KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY
+            )),
+            (true, 0xa3, 0x1d, true)
+        );
+        assert_eq!(
+            sent_key(key_input(
+                0,
+                0x48,
+                KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+            )),
+            (false, 0x26, 0x48, true)
+        );
+        // VK_SHIFT is the left shift unless extended; the scan code is the caller's, even 0.
+        assert_eq!(sent_key(key_input(0x10, 0, 0)), (true, 0xa0, 0, false));
+        assert_eq!(
+            sent_key(key_input(0x10, 0x36, KEYEVENTF_EXTENDEDKEY)),
+            (true, 0xa1, 0x36, true)
+        );
+        assert_eq!(
+            sent_key(key_input(0x20, 0x39, KEYEVENTF_KEYUP)),
+            (false, 0x20, 0x39, false)
+        );
+        assert!(key_input(0, 'a' as u16, KEYEVENTF_UNICODE).is_none());
+    }
+
+    /// SendInput's mouse input: motion, then each button's press or release, then the wheel.
+    #[test]
+    fn send_input_mouse_order() {
+        let mut held = host::MouseButton::empty();
+        let out = mouse_input(10, -5, 120, 0x1 | 0x2 | 0x800, &mut held);
+        assert!(matches!(out[0], host::Message::MouseMotion(10, -5)));
+        assert!(
+            matches!(&out[1], host::Message::MouseDown(m) if m.button == host::MouseButton::Left && m.x == host::AT_CURSOR)
+        );
+        assert!(matches!(out[2], host::Message::MouseWheel(120)));
+        assert_eq!(held, host::MouseButton::Left);
+        let out = mouse_input(0, 0, 0, 0x4, &mut held);
+        assert!(matches!(&out[0], host::Message::MouseUp(m) if m.buttons.is_empty()));
+    }
 
     /// A tap (a MouseTo's way in segments, then a click), then the cursor parked elsewhere
     /// before the program read any of it: the click is read where the tap was, the park's
@@ -849,6 +1400,285 @@ mod tests {
                 ((500, 0), up), // then the park
             ]
         );
+    }
+
+    /// A key's buffered event carries when it happened (the host's time, e.g. the page's
+    /// event.timeStamp), not when it was taken; without one, now.
+    #[test]
+    fn event_time_from_host() {
+        let mut input = Input::default();
+        input.set_buffer_size(true, 8);
+        let key = |time| host::KeyMessage {
+            scancode: 0x1e,
+            vkey: b'A',
+            extended: false,
+            repeat: false,
+            time,
+        };
+        input.on_key(&key(Some(1000)), true);
+        input.on_key(&key(Some(1120)), false);
+        let (events, _) = input.take_events(true, 8, false, false);
+        assert_eq!(
+            events.iter().map(|e| e.time).collect::<Vec<_>>(),
+            [1000, 1120]
+        );
+        let before = host::host().time();
+        input.on_key(&key(None), true);
+        let (events, _) = input.take_events(true, 8, false, false);
+        assert!(events.iter().all(|e| e.time >= before));
+    }
+
+    /// A DirectInput key event for the scan code `scancode` (A is 0x1e).
+    fn key(input: &mut Input, scancode: u8, down: bool) {
+        let key = host::KeyMessage {
+            scancode,
+            vkey: b'A',
+            extended: false,
+            repeat: false,
+            time: None,
+        };
+        input.on_key(&key, down);
+    }
+
+    /// A tap between two GetDeviceState reads: the next read sees it down, the one after up.
+    #[test]
+    fn latch_tap_between_reads_seen_once() {
+        let mut input = Input::default();
+        let mut latch = KeyLatch::default();
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], 0);
+        key(&mut input, 0x1e, true);
+        key(&mut input, 0x1e, false);
+        assert_eq!(input.dik_state()[0x1e], 0);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], KEY_DOWN);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], 0);
+    }
+
+    /// A key held across reads reads down at each, then up once released, as without the latch.
+    #[test]
+    fn latch_key_held_across_reads() {
+        let mut input = Input::default();
+        let mut latch = KeyLatch::default();
+        key(&mut input, 0x1e, true);
+        for _ in 0..3 {
+            assert_eq!(latch.read(&input, host::host().time())[0x1e], KEY_DOWN);
+        }
+        key(&mut input, 0x1e, false);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], 0);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], 0);
+    }
+
+    /// Two taps between reads: one press (down at one read, then up), not one per tap.
+    #[test]
+    fn latch_double_tap_reads_as_one_press() {
+        let mut input = Input::default();
+        let mut latch = KeyLatch::default();
+        for _ in 0..2 {
+            key(&mut input, 0x1e, true);
+            key(&mut input, 0x1e, false);
+        }
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], KEY_DOWN);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], 0);
+        // Released then pressed again between reads: down at the read (it is down anyway).
+        key(&mut input, 0x1e, true);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], KEY_DOWN);
+        key(&mut input, 0x1e, false);
+        key(&mut input, 0x1e, true);
+        assert_eq!(latch.read(&input, host::host().time())[0x1e], KEY_DOWN);
+    }
+
+    /// Each device has its own latch: one device's read doesn't use up another's tap; and a
+    /// (re)acquired device doesn't see taps from before.
+    #[test]
+    fn latch_per_device_and_sync() {
+        let mut input = Input::default();
+        let (mut a, mut b) = (KeyLatch::default(), KeyLatch::default());
+        key(&mut input, 0x1e, true);
+        key(&mut input, 0x1e, false);
+        assert_eq!(a.read(&input, host::host().time())[0x1e], KEY_DOWN);
+        assert_eq!(b.read(&input, host::host().time())[0x1e], KEY_DOWN);
+        key(&mut input, 0x1e, true);
+        key(&mut input, 0x1e, false);
+        a.sync(&input);
+        assert_eq!(a.read(&input, host::host().time())[0x1e], 0);
+    }
+
+    /// GetAsyncKeyState: a tap between calls reads 0x8001 once, then 0.
+    #[test]
+    fn async_tap_between_calls_seen_once() {
+        let mut input = Input::default();
+        input.set_key(b'A', true, true, 100);
+        input.set_key(b'A', false, false, 150);
+        assert_eq!(input.async_key_state(b'A' as u32, 300), 0x8001);
+        assert_eq!(input.async_key_state(b'A' as u32, 400), 0);
+    }
+
+    /// Held across calls: 0x8001 (pressed since), then 0x8000 while held, 0 once released.
+    #[test]
+    fn async_key_held_across_calls() {
+        let mut input = Input::default();
+        input.set_key(b'A', true, true, 100);
+        assert_eq!(input.async_key_state(b'A' as u32, 200), 0x8001);
+        assert_eq!(input.async_key_state(b'A' as u32, 300), 0x8000);
+        input.set_key(b'A', false, false, 350);
+        assert_eq!(input.async_key_state(b'A' as u32, 400), 0);
+    }
+
+    /// Two taps between calls: one press, 0x8001 then 0.
+    #[test]
+    fn async_double_tap_reads_as_one_press() {
+        let mut input = Input::default();
+        for t in [100, 200] {
+            input.set_key(b'A', true, true, t);
+            input.set_key(b'A', false, false, t + 50);
+        }
+        assert_eq!(input.async_key_state(b'A' as u32, 300), 0x8001);
+        assert_eq!(input.async_key_state(b'A' as u32, 400), 0);
+    }
+
+    /// A DirectInput tap older than ASYNC_LATCH_MS since its release isn't latched.
+    #[test]
+    fn latch_expires() {
+        let mut input = Input::default();
+        let mut latch = KeyLatch::default();
+        key(&mut input, 0x1e, true);
+        key(&mut input, 0x1e, false);
+        let late = host::host().time().wrapping_add(ASYNC_LATCH_MS + 1);
+        assert_eq!(latch.read(&input, late)[0x1e], 0);
+    }
+
+    /// Wine's user32 test_get_async_key_state: a key outside 0..255 (1000000, -1000000) is 0.
+    #[test]
+    fn async_out_of_range_is_zero() {
+        let mut input = Input::default();
+        assert_eq!(input.async_key_state(1000000, 0), 0);
+        assert_eq!(input.async_key_state(-1000000i32 as u32, 0), 0);
+    }
+
+    /// A tap no call saw for longer than ASYNC_LATCH_MS keeps only Wine's 0x0001 bit; the
+    /// toggle bit (caps lock) never shows in GetAsyncKeyState's result.
+    #[test]
+    fn async_latch_expires_and_no_toggle_bit() {
+        let mut input = Input::default();
+        input.set_key(b'A', true, true, 100);
+        input.set_key(b'A', false, false, 150);
+        assert_eq!(
+            input.async_key_state(b'A' as u32, 150 + ASYNC_LATCH_MS + 1),
+            0x0001
+        );
+        input.set_key(0x14, true, true, 100); // VK_CAPITAL
+        assert_eq!(input.async_key_state(0x14, 200), 0x8001);
+        input.set_key(0x14, false, false, 250);
+        assert_eq!(input.async_key_state(0x14, 300), 0);
+    }
+
+    /// A mouse button clicked between GetDeviceState reads (no MouseTo under way): the next read
+    /// sees it down, the one after up (Mouse::pressed).
+    #[test]
+    fn mouse_click_between_reads_seen_once() {
+        let mut input = Input::default();
+        let mut held = host::MouseButton::empty();
+        held |= host::MouseButton::Left;
+        input.set_buttons(held, None);
+        input.set_buttons(host::MouseButton::empty(), None);
+        let mut down = [0; MOUSE_BUTTONS];
+        down[0] = KEY_DOWN;
+        assert_eq!(input.mouse.take_state().1, down);
+        assert_eq!(input.mouse.take_state().1, [0; MOUSE_BUTTONS]);
+        // Held across reads: down at each.
+        input.set_buttons(held, None);
+        assert_eq!(input.mouse.take_state().1, down);
+        assert_eq!(input.mouse.take_state().1, down);
+        // GetAsyncKeyState(VK_LBUTTON) latches the same way.
+        input.set_buttons(host::MouseButton::empty(), None);
+        input.set_buttons(held, None);
+        input.set_buttons(host::MouseButton::empty(), None);
+        let now = host::host().time();
+        assert_eq!(input.async_key_state(0x01, now), 0x8001);
+        assert_eq!(input.async_key_state(0x01, now), 0);
+    }
+
+    /// A full buffer drops new events (not the oldest) and stays overflowed, queuing nothing,
+    /// until a read takes the events; a peek doesn't clear it.
+    #[test]
+    fn buffer_overflow_drops_new_events() {
+        let mut buffer = EventBuffer::default();
+        buffer.size = 2;
+        let event = |sequence| DeviceEvent {
+            ofs: 0x1e,
+            data: 0x80,
+            time: 0,
+            sequence,
+        };
+        for sequence in 0..3 {
+            buffer.push(event(sequence));
+        }
+        let (events, overflowed) = buffer.take(usize::MAX, true);
+        assert_eq!(
+            events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert!(overflowed);
+        // Overflowed: nothing more is queued, even with room after a peek.
+        buffer.push(event(3));
+        let (events, overflowed) = buffer.take(1, false);
+        assert_eq!(events.iter().map(|e| e.sequence).collect::<Vec<_>>(), [0]);
+        assert!(overflowed);
+        // The read cleared it: events queue again.
+        buffer.push(event(4));
+        let (events, overflowed) = buffer.take(usize::MAX, false);
+        assert_eq!(
+            events.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            [1, 4]
+        );
+        assert!(!overflowed);
+    }
+
+    /// A tap's press and release buffered before one read: the read returns up to the press,
+    /// the next the release and the rest. A flush (no split) and a held key's lone release don't
+    /// split; mouse motion doesn't.
+    #[test]
+    fn tap_split_between_reads() {
+        let event = |ofs, data, sequence| DeviceEvent {
+            ofs,
+            data,
+            time: 0,
+            sequence,
+        };
+        let mut input = Input::default();
+        input.set_buffer_size(true, 16);
+        for e in [
+            event(0x1c, 0, 0),    // a held key's release
+            event(0x1e, 0x80, 1), // A down
+            event(0x1f, 0x80, 2), // S down
+            event(0x1e, 0, 3),    // A up
+            event(0x1f, 0, 4),    // S up
+        ] {
+            input.keyboard_buffer.push(e);
+        }
+        let seq = |(events, _): (Vec<DeviceEvent>, bool)| {
+            events.iter().map(|e| e.sequence).collect::<Vec<_>>()
+        };
+        assert_eq!(seq(input.take_events(true, 16, true, true)), [0, 1, 2]);
+        assert_eq!(seq(input.take_events(true, 16, false, true)), [0, 1, 2]);
+        assert_eq!(seq(input.take_events(true, 16, false, true)), [3, 4]);
+        // A flush takes everything.
+        input.keyboard_buffer.push(event(0x1e, 0x80, 5));
+        input.keyboard_buffer.push(event(0x1e, 0, 6));
+        assert_eq!(
+            seq(input.take_events(true, usize::MAX, false, false)),
+            [5, 6]
+        );
+        // Mouse: motion between a click's press and release doesn't split; the release does.
+        input.set_buffer_size(false, 16);
+        for e in [
+            event(MOUSE_BUTTON_0, 0x80, 7),
+            event(MOUSE_AXIS_X, 5, 8),
+            event(MOUSE_BUTTON_0, 0, 9),
+        ] {
+            input.mouse_buffer.push(e);
+        }
+        assert_eq!(seq(input.take_events(false, 16, false, true)), [7, 8]);
+        assert_eq!(seq(input.take_events(false, 16, false, true)), [9]);
     }
 
     /// With no MouseTo under way (pointer lock), motion and buttons are read together as before.

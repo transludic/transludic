@@ -196,6 +196,9 @@ pub struct SoundBlaster {
     frames: Vec<(i16, i16)>,
     /// The FM chip (music), mixed into the output.
     pub fm: Fm,
+    /// The PC speaker's square wave (Hz), mixed in too, and its phase (0-1).
+    pub speaker: Option<u32>,
+    speaker_phase: f32,
     /// THESEUS_WAV=<path>: everything sent to the host, also to a WAV file (native only).
     #[cfg(not(target_family = "wasm"))]
     wav: Option<WavDump>,
@@ -225,6 +228,8 @@ impl SoundBlaster {
             scratch: Vec::new(),
             frames: Vec::new(),
             fm: Fm::new(),
+            speaker: None,
+            speaker_phase: 0.0,
             #[cfg(not(target_family = "wasm"))]
             wav: None,
         }
@@ -419,6 +424,7 @@ impl SoundBlaster {
         }
         let fm = (gain(self.mixer[0x34]), gain(self.mixer[0x35]));
         self.fm.mix(&mut self.frames, rate, ticks, fm);
+        self.mix_speaker(rate);
         self.scratch.clear();
         for &(l, r) in &self.frames {
             self.scratch.extend_from_slice(&l.to_le_bytes());
@@ -436,11 +442,28 @@ impl SoundBlaster {
         self.stream.as_ref().unwrap().0.put_data(&self.scratch);
     }
 
+    /// Add the PC speaker's square wave (at a quarter of full scale) to `frames` at `rate` Hz.
+    fn mix_speaker(&mut self, rate: u32) {
+        let Some(hz) = self.speaker else {
+            return;
+        };
+        let step = hz as f32 / rate as f32;
+        for f in &mut self.frames {
+            let v: i16 = if self.speaker_phase < 0.5 {
+                8192
+            } else {
+                -8192
+            };
+            *f = (f.0.saturating_add(v), f.1.saturating_add(v));
+            self.speaker_phase = (self.speaker_phase + step).fract();
+        }
+    }
+
     /// Feed the host. `ticks`: the program's time (PIT ticks delivered), for the FM music.
     pub fn pump(&mut self, memory: &Memory, ticks: u64) {
         let Some((fmt, block_len, auto)) = self.transfer else {
-            // No digital audio running: the music alone, in 10 ms blocks.
-            if self.fm.active {
+            // No digital audio running: the music (and the speaker) alone, in 10 ms blocks.
+            if self.fm.active || self.speaker.is_some() {
                 let rate = self.stream.as_ref().map_or(22050, |s| s.1);
                 while self.stream_wants(rate) {
                     self.frames.clear();

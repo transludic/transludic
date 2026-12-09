@@ -357,6 +357,17 @@ pub fn init(thread: u32, width: u32, height: u32) {
     }
 }
 
+/// Make the backend again after a lost device (mod.rs rebuild_backend): the old one's GL objects
+/// were the lost context's, and the page's WebGL (web/webgl.ts) forgot them when the context came
+/// back; the new one numbers its objects from the start and fills each from its guest copy when
+/// it makes it.
+pub fn recreate(thread: u32, width: u32, height: u32) {
+    if let Ok(mut b) = BACKEND.lock() {
+        b.take();
+    }
+    init(thread, width, height);
+}
+
 fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
     #[cfg(not(target_family = "wasm"))]
     let gl = crate::opengl32::egl::create()?;
@@ -490,6 +501,22 @@ fn with_cache<R>(ctx: &Context, f: impl FnOnce(&mut Backend) -> R) -> Option<R> 
         s.backend_ns += host::host().time_ns() - start;
     }
     Some(out)
+}
+
+/// A D3DFOGMODE (D3DRS_FOGTABLEMODE, D3DRS_FOGVERTEXMODE: NONE 0, EXP 1, EXP2 2, LINEAR 3) as the
+/// shaders' fog formula (glsl::FragCommon::fog, ffp::VsKey::fog: 1 linear, 2 exp, 3 exp2; 0 none,
+/// also for a value outside the enum). The two numberings differ: taking the D3D value as the
+/// formula made EXP fog linear on (start, end) = (0, 1) by default, i.e. everything past
+/// z = 0 fogged (the Thief II demo's fog option painted the whole view in its fog color).
+/// Wine: dlls/wined3d/utils.c wined3d_ffp_get_fs_settings (WINED3D_FOG_EXP ->
+/// WINED3D_FFP_PS_FOG_EXP ...), glsl_shader.c shader_glsl_generate_fog_code.
+pub(super) fn fog_formula(d3d_mode: u32) -> u8 {
+    match d3d_mode {
+        3 => 1, // D3DFOG_LINEAR
+        1 => 2, // D3DFOG_EXP
+        2 => 3, // D3DFOG_EXP2
+        _ => 0,
+    }
 }
 
 impl Backend {
@@ -1727,7 +1754,7 @@ impl Backend {
         let fog = if r[rs::FOGENABLE] == 0 {
             0
         } else if r[rs::FOGTABLEMODE] != 0 {
-            r[rs::FOGTABLEMODE].min(3) as u8
+            fog_formula(r[rs::FOGTABLEMODE])
         } else if vertex_fog_factor {
             4
         } else {
@@ -1874,7 +1901,7 @@ impl Backend {
             } else if k.rhw || r[rs::FOGVERTEXMODE] == 0 {
                 4
             } else {
-                r[rs::FOGVERTEXMODE].min(3) as u8
+                fog_formula(r[rs::FOGVERTEXMODE])
             };
             k.range_fog = r[rs::RANGEFOGENABLE] != 0;
         }
@@ -2957,6 +2984,12 @@ pub type Frame = Option<(Vec<u8>, u32, u32)>;
 pub fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame {
     let frame = with(ctx, |b| {
         b.count_frame();
+        // A program that changed resolution (Reset, then MoveWindow to the new size): frames
+        // are drawn at the window's new size, as the OpenGL path does (opengl32 front.rs
+        // follow_window_size). Halo at 1280x1024 natively showed its 640x480 frame in a corner.
+        if let Some((ww, wh)) = crate::user32::host_window_size() {
+            b.r.resize(ww, wh);
+        }
         let (fb, (w, h)) = b.framebuffer(ctx, st, [backbuffer, 0, 0, 0], 0)?;
         let frame_fbo = b.r.frame_fbo();
         let (fw_, fh) = (b.r.width * b.r.scale(), b.r.height * b.r.scale());
@@ -3039,6 +3072,58 @@ mod tests {
         let (e, stride) = fvf_elements(0x112 | 1 << 16);
         assert_eq!(stride, 12 + 12 + 12);
         assert_eq!(e[2].ty, 2);
+    }
+
+    /// D3DFOGMODE (NONE 0, EXP 1, EXP2 2, LINEAR 3) picks the matching formula, as in Wine's
+    /// wined3d_ffp_get_fs_settings / wined3d_ffp_get_vs_settings: table fog on the pixel side,
+    /// vertex fog (FOGVERTEXMODE) on the vertex side; pretransformed vertices take the specular
+    /// alpha.
+    #[test]
+    fn fog_modes_pick_their_formula() {
+        let mut st = State::default();
+        super::super::reset_states(&mut st, false, 640, 480);
+        st.render_states[rs::FOGENABLE] = 1;
+        for (mode, formula, text) in [
+            (3, 1, "(u_fogparam.y - gl_FragCoord.z) * u_fogparam.w"),
+            (1, 2, "exp(-u_fogparam.z * gl_FragCoord.z)"),
+            (2, 3, "exp(-(u_fogparam.z * gl_FragCoord.z)"),
+        ] {
+            st.render_states[rs::FOGTABLEMODE] = mode;
+            let f = Backend::frag_common(&st, false);
+            assert_eq!(f.fog, formula, "table mode {mode}");
+            let mut out = String::new();
+            glsl::frag_epilogue(&mut out, f, "c");
+            assert!(out.contains(text), "table mode {mode}: {out}");
+        }
+        // Vertex fog on untransformed vertices: the same numbering, on the vertex side.
+        st.render_states[rs::FOGTABLEMODE] = 0;
+        let xyz = [Element {
+            stream: 0,
+            offset: 0,
+            ty: 2,
+            usage: usage::POSITION,
+            index: 0,
+        }];
+        for (mode, formula) in [(3, 1), (1, 2), (2, 3)] {
+            st.render_states[rs::FOGVERTEXMODE] = mode;
+            assert_eq!(
+                Backend::ffp_vs_key(&st, &xyz).fog,
+                formula,
+                "vertex mode {mode}"
+            );
+        }
+        // Pretransformed: the specular alpha, whatever FOGVERTEXMODE says.
+        let rhw = [Element {
+            stream: 0,
+            offset: 0,
+            ty: 3,
+            usage: usage::POSITIONT,
+            index: 0,
+        }];
+        assert_eq!(Backend::ffp_vs_key(&st, &rhw).fog, 4);
+        // Not a D3DFOGMODE: no formula.
+        assert_eq!(fog_formula(4), 0);
+        assert_eq!(fog_formula(0), 0);
     }
 
     #[test]

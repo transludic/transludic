@@ -76,9 +76,10 @@ const STYLE = `
 .tmenu .status { min-height: 1.35em; margin-top: 8px; font-size: 13px; color: #bbb; white-space: pre-wrap; -webkit-user-select: text; user-select: text; }
 .tmenu-note { position: fixed; z-index: 5; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 16px); transform: translateX(-50%);
   width: min(420px, calc(100vw - 32px)); box-sizing: border-box; padding: 12px 40px 12px 14px; border-radius: 12px;
-  background: rgba(20,20,24,0.94); color: #eee; font: 14px/1.35 system-ui, -apple-system, sans-serif; box-shadow: 0 6px 30px rgba(0,0,0,0.6); }
+  background: rgba(20,20,24,0.94); color: #eee; font: 14px/1.35 system-ui, -apple-system, sans-serif; box-shadow: 0 6px 30px rgba(0,0,0,0.6);
+  pointer-events: none; }
 .tmenu-note .close { position: absolute; top: 6px; right: 6px; width: 28px; height: 28px; border: none; border-radius: 14px;
-  background: #3a3a40; color: #fff; font-size: 14px; padding: 0; }
+  background: #3a3a40; color: #fff; font-size: 14px; padding: 0; pointer-events: auto; }
 `;
 
 /** The menu for program `name` (its file worker's client `io`, none for a program without
@@ -172,7 +173,9 @@ export function setupMenu(name: string, io: IoClient | undefined, index: string 
     showNote: () => showNote(true),
   };
 
-  // The home screen note.
+  // The home screen note. It sits over the bottom of the game for up to 30 s, where games put
+  // buttons (Thief's Continue), so taps on it go through to the game (pointer-events: none);
+  // only its close button takes them. web/homenote_test.mjs.
   const showNote = (force = false) => {
     const key = "theseus-home-screen-note";
     try {

@@ -335,12 +335,14 @@ pub fn due_events() -> Vec<Message> {
                             y: at.1,
                             button: MouseButton::Left,
                             buttons: MouseButton::Left,
+                            time: None,
                         }));
                         out.push(Message::MouseUp(MouseMessage {
                             x: at.0,
                             y: at.1,
                             button: MouseButton::Left,
                             buttons: MouseButton::empty(),
+                            time: None,
                         }));
                     }
                 }
@@ -356,6 +358,7 @@ pub fn due_events() -> Vec<Message> {
             y,
             button,
             buttons,
+            time: None,
         };
         match step {
             Step::Wait(ms) => script.next_at = now + ms,
@@ -390,6 +393,7 @@ pub fn due_events() -> Vec<Message> {
                     vkey,
                     extended,
                     repeat: false,
+                    time: None,
                 };
                 if press != Press::Up {
                     out.push(Message::KeyDown(k()));

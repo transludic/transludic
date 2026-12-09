@@ -208,7 +208,12 @@ pub fn GetFileInformationByHandle(
     if lpFileInformation.addr < 0x1000 {
         return false;
     }
-    let info = &mut ctx.memory[lpFileInformation.addr..][..52];
+    // Wine: dlls/kernelbase/file.c GetFileInformationByHandle stores the structure (a bad
+    // pointer faults: guest::bad_pointer).
+    let Some(info) = crate::guest::bytes_mut(&mut ctx.memory, lpFileInformation.addr, 52) else {
+        crate::guest::bad_pointer("GetFileInformationByHandle", lpFileInformation.addr);
+        return false;
+    };
     info.fill(0);
     let mut put =
         |offset: usize, value: u32| info[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -265,12 +270,18 @@ pub fn FindFirstFileW(
 ) -> crate::HANDLE {
     let pattern = wstr(ctx, lpFileName);
     let entries = find_entries(&pattern);
-    if entries.is_empty() {
+    let Some(first) = entries.first() else {
+        return crate::HANDLE::invalid();
+    };
+    // Wine: dlls/kernelbase/file.c FindFirstFileExW stores *data (a bad pointer faults:
+    // guest::bad_pointer).
+    if lpFindFileData
+        .write(&mut ctx.memory, find_data_w(first))
+        .is_none()
+    {
+        crate::guest::bad_pointer("FindFirstFileW", lpFindFileData.addr);
         return crate::HANDLE::invalid();
     }
-    lpFindFileData
-        .write(&mut ctx.memory, find_data_w(&entries[0]))
-        .unwrap();
     lock()
         .objects
         .add(Object::FindHandle(FindHandle { entries, index: 1 }))
@@ -295,7 +306,11 @@ pub fn FindNextFileW(
     let data = find_data_w(entry);
     find.index += 1;
     drop(kernel32);
-    lpFindFileData.write(&mut ctx.memory, data).unwrap();
+    // Wine: dlls/kernelbase/file.c FindNextFileW stores *data (a bad pointer faults).
+    if lpFindFileData.write(&mut ctx.memory, data).is_none() {
+        crate::guest::bad_pointer("FindNextFileW", lpFindFileData.addr);
+        return false;
+    }
     true
 }
 
@@ -529,7 +544,7 @@ fn put_str(ctx: &mut Context, buf: Ptr<u8>, size: u32, s: &str) -> u32 {
 // The Windows directories, as on Windows 98. Nothing is there: programs ask for them to find
 // system files (Unreal's first-run setup looks for DirectX and 3D drivers in them).
 const WINDOWS_DIR: &str = "C:\\WINDOWS";
-const SYSTEM_DIR: &str = "C:\\WINDOWS\\SYSTEM";
+pub(crate) const SYSTEM_DIR: &str = "C:\\WINDOWS\\SYSTEM";
 
 #[win32_derive::dllexport]
 pub fn GetWindowsDirectoryA(ctx: &mut Context, lpBuffer: Ptr<u8>, uSize: u32) -> u32 {

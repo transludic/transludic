@@ -403,8 +403,12 @@ fn note_entry(ctx: &Context, pc: u32) {
     {
         return;
     }
-    let region = if ctx.find_func_raw(pc).is_some() {
-        "forced"
+    let region = if let Some(f) = ctx.find_func_raw(pc) {
+        if crate::cold::active() && crate::cold::is_cold(ctx.funcs, f) {
+            "cold"
+        } else {
+            "forced"
+        }
     } else if IMAGE_RANGES
         .lock()
         .unwrap()
@@ -538,6 +542,11 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     if ctx.depth >= crate::interrupt::max_depth() {
         return pc;
     }
+    if crate::cold::active()
+        && let Some(r) = cold_entry(ctx, pc)
+    {
+        return r;
+    }
     if !SEEN.with(|s| s.borrow().contains(&pc)) {
         note_entry(ctx, pc);
     }
@@ -572,6 +581,28 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     r
 }
 
+/// An entry at `pc` with cold code in the program (cold.rs): if `pc` is in a cold function whose
+/// translation is callable in this thread now, drop this thread's cached interpreter entries
+/// (dispatch's caches, the decode cache's "no translation here") and enter the translation
+/// instead: at the function's entry, or where the flags are dead (`exit_ok`; a translated
+/// mid-function entry may start from zeroed flags). Otherwise count the hit (cold::hits).
+#[cold]
+#[inline(never)]
+fn cold_entry(ctx: &mut Context, pc: u32) -> Option<u32> {
+    let f = ctx.find_func_raw(pc)?;
+    if !crate::cold::is_cold(ctx.funcs, f) {
+        return None;
+    }
+    if crate::cold::ready() && !df_set(ctx) && (crate::cold::is_entry(pc) || exit_ok(ctx, pc)) {
+        ctx.func_cache = Context::new_func_cache();
+        *ctx.cache.borrow_mut() = Default::default();
+        CACHE.with(|c| c.borrow_mut().iter_mut().for_each(|d| *d = None));
+        return Some(ctx.dispatch(pc));
+    }
+    crate::cold::hit(pc);
+    None
+}
+
 /// `pc` is handed to the trampoline to resume the interpreted code there later (after a call
 /// that came back elsewhere, an interrupt yield): not an entry point to report.
 fn note_resume(pc: u32) {
@@ -594,6 +625,30 @@ fn df_set(ctx: &Context) -> bool {
 /// translation there), or to a translation that doesn't read flags set before it.
 fn resumable(ctx: &mut Context, t: u32) -> bool {
     !df_set(ctx) && decode(ctx, t).1 != EXIT_FLAGS
+}
+
+/// How often an interpreted loop gives another thread the turn: every SPIN_EVERY backward jumps
+/// (a power of two), as tc's spin checks count a call-free loop's iterations (tc
+/// codegen/func.rs spin_heads). A loop that waits for another thread without calling winapi
+/// would otherwise keep the turn for good (turn mode): Halo under pe-interp after its first
+/// frame (deusex-web issue 367). `spin_wait` hands over only when a thread waits for the turn
+/// (gil::yield_now), an atomic load otherwise.
+const SPIN_EVERY: u32 = 4096;
+
+thread_local! {
+    static BACK_EDGES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A backward jump: every SPIN_EVERY-th one, a spin wait.
+#[inline]
+fn back_edge() {
+    BACK_EDGES.with(|c| {
+        let n = c.get().wrapping_add(1);
+        c.set(n);
+        if n & (SPIN_EVERY - 1) == 0 {
+            crate::interrupt::spin_wait();
+        }
+    });
 }
 
 fn body(ctx: &mut Context, mut pc: u32) -> u32 {
@@ -625,6 +680,9 @@ fn body(ctx: &mut Context, mut pc: u32) -> u32 {
                 // it and dispatches `t` again). Only where that dispatch may enter translated
                 // code (or the interpreter again): not onto a translation that reads flags set
                 // before it, or with DF set (see df_set). The interrupt waits for a later jump.
+                if t <= pc {
+                    back_edge();
+                }
                 if t <= pc && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
                     note_resume(t);
                     return t;

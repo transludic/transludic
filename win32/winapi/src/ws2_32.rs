@@ -11,9 +11,17 @@ const WSAHOST_NOT_FOUND: i32 = 11001;
 /// INVALID_SOCKET and SOCKET_ERROR: all ones (sign-extended to 64 bits for x64 code).
 const FAIL: i32 = -1;
 
+/// WSAStartup: WSASYSNOTREADY ("the network subsystem is unavailable"), always: there are no
+/// sockets in the browser. Wine fills the WSADATA and succeeds for any version with a nonzero
+/// major (WSAVERNOTSUPPORTED for major 0, WSAEFAULT for a NULL WSADATA); here every call is
+/// refused, registered as faked.
+// Wine: dlls/ws2_32/socket.c WSAStartup
 #[win32_derive::dllexport]
 pub fn WSAStartup(_ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> i32 {
-    log::warn!("WSAStartup: no network");
+    crate::faked::faked!(
+        "ws2_32",
+        "WSAStartup: WSASYSNOTREADY, no sockets in the browser (Wine succeeds)"
+    );
     WSASYSNOTREADY
 }
 #[win32_derive::dllexport]
@@ -369,6 +377,12 @@ pub fn inet_addr(ctx: &mut Context, cp: u32) -> u32 {
 pub fn ntohl(_ctx: &mut Context, netlong: u32) -> u32 {
     netlong.swap_bytes()
 }
+/// htonl: the long in network (big-endian) order.
+// Wine: dlls/ws2_32/protocol.c htonl
+#[win32_derive::dllexport]
+pub fn htonl(_ctx: &mut Context, hostlong: u32) -> u32 {
+    hostlong.swap_bytes()
+}
 /// inet_ntoa: the dotted address in one buffer per thread on Windows; one shared buffer here.
 #[win32_derive::dllexport]
 pub fn inet_ntoa(ctx: &mut Context, addr: u32) -> u32 {
@@ -425,8 +439,45 @@ pub fn ordinal113(_ctx: &mut Context) -> i32 {
 }
 
 /// __WSAFDIsSet (ordinal 151): whether socket `s` is in the fd_set (count, then sockets).
+// Wine: dlls/ws2_32/socket.c __WSAFDIsSet (fd_count read as is there; here at most FD_SETSIZE,
+// 64, entries)
 #[win32_derive::dllexport]
 pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> u32 {
     let n = ctx.memory.read::<u32>(set).min(64);
-    (0..n).any(|i| ctx.memory.read::<u32>(set + 4 + 4 * i) == s) as u32
+    (0..n)
+        .filter_map(|i| set.checked_add(4)?.checked_add(i.checked_mul(4)?))
+        .any(|a| ctx.memory.read::<u32>(a) == s) as u32
+}
+
+#[cfg(test)]
+mod edge_tests {
+    /// WSAStartup refuses whatever the version: no sockets in the browser.
+    #[test]
+    fn startup_refused() {
+        let mut ctx = crate::test_util::context();
+        assert_eq!(
+            super::WSAStartup(&mut ctx, 0x202, 0x2000),
+            super::WSASYSNOTREADY
+        );
+        assert_eq!(super::WSAStartup(&mut ctx, 0x101, 0), super::WSASYSNOTREADY);
+    }
+
+    /// htonl and ntohl swap a long's bytes (Wine: dlls/ws2_32/protocol.c).
+    #[test]
+    fn byte_order() {
+        let mut ctx = crate::test_util::context();
+        assert_eq!(super::htonl(&mut ctx, 0x1234_5678), 0x7856_3412);
+        assert_eq!(super::ntohl(&mut ctx, 0x7856_3412), 0x1234_5678);
+    }
+
+    /// __WSAFDIsSet of an fd_set at the top of the address space: the entries past 4 GB aren't
+    /// read (no overflow); one in the set is found.
+    #[test]
+    fn fd_isset_at_edges() {
+        let mut ctx = crate::test_util::context();
+        ctx.memory.write::<[u32; 3]>(0x2000, [2, 7, 9]);
+        assert_eq!(super::ordinal151(&mut ctx, 9, 0x2000), 1);
+        assert_eq!(super::ordinal151(&mut ctx, 8, 0x2000), 0);
+        let _ = super::ordinal151(&mut ctx, 9, u32::MAX - 3);
+    }
 }

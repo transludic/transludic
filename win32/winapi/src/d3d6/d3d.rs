@@ -974,6 +974,7 @@ pub mod IDirect3DDevice3 {
         DD_OK
     }
 
+    // Wine: dlls/ddraw/device.c d3d_device3_SetLightState
     /// HRESULT (D3DLIGHTSTATETYPE dwLightStateType; DWORD dwLightState)
     #[win32_derive::dllexport]
     pub fn SetLightState(
@@ -994,8 +995,12 @@ pub mod IDirect3DDevice3 {
             8 => Some(141),
             _ => None,
         };
-        if let Some(rs) = rs {
-            d3d9::lock().render_states[rs] = dwLightState;
+        // (The render-state table is filled when the device is set up; before that there is
+        // nothing to record into.)
+        if let Some(rs) = rs
+            && let Some(v) = d3d9::lock().render_states.get_mut(rs)
+        {
+            *v = dwLightState;
         }
         DD_OK
     }
@@ -1686,7 +1691,19 @@ pub mod IDirect3DTexture2 {
             let (Some(d), Some(s)) = (surf(dst), surf(src)) else {
                 break;
             };
-            if (d.width, d.height, d.format) == (s.width, s.height, s.format) {
+            // Levels of different sizes fail the load, as in Wine (dlls/ddraw/surface.c
+            // d3d_texture2_Load: "Error in surface sizes", D3DERR_TEXTURE_LOAD_FAILED).
+            if (d.width, d.height) != (s.width, s.height) {
+                log::warn!(
+                    "d3d6: Load {}x{} into {}x{}: D3DERR_TEXTURE_LOAD_FAILED",
+                    s.width,
+                    s.height,
+                    d.width,
+                    d.height
+                );
+                return D3DERR_TEXTURE_LOAD_FAILED;
+            }
+            if d.format == s.format {
                 if let (Some((sd, _)), Some((dd, _))) =
                     (d3d9::object_data(ctx, s.obj), d3d9::object_data(ctx, d.obj))
                 {
@@ -1696,14 +1713,12 @@ pub mod IDirect3DTexture2 {
                     mark_written(dst);
                 }
             } else {
-                log::warn!(
-                    "d3d6: Load {}x{} {:#x} into {}x{} {:#x}: not supported",
-                    s.width,
-                    s.height,
-                    s.format,
-                    d.width,
-                    d.height,
-                    d.format
+                // Wine copies the bytes whatever the two formats are ("Should also check for
+                // same pixel format"); a level in another format is left as it was here, and
+                // the load still succeeds: less than Wine, so it is reported.
+                crate::faked::faked!(
+                    "d3d6",
+                    "IDirect3DTexture2::Load between pixel formats: the level isn't copied"
                 );
             }
             let next = |x: &Surf| {
@@ -1725,6 +1740,9 @@ pub mod IDirect3DTexture2 {
         DD_OK
     }
 }
+
+/// MAKE_DDHRESULT(725) (Wine: include/d3d.h).
+const D3DERR_TEXTURE_LOAD_FAILED: u32 = 0x8876_02d5;
 
 /// IDirect3DVertexBuffer: 8 methods.
 pub mod IDirect3DVertexBuffer {

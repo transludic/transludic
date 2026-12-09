@@ -183,6 +183,11 @@ export class ProgramFiles {
   /** The server answered a Range request with the whole file, or with something else than the
    * bytes asked for (a compressed slice): whole files from now on. */
   private noRange = false;
+  /** Files whose Range answers' bodies failed twice (a compressed slice that can't be decoded,
+   * or a link that drops them): fetched whole (WHOLE_MAX at most), Range staying on for others. */
+  private rangeBroken = new Set<string>();
+  /** Per file, a whole answer to a Range request being read (see download). */
+  private wholeAnswers = new Map<string, Promise<Uint8Array | undefined>>();
 
   /** The working set: its sets' pieces still to fetch, whether each is fetched now (eager: the
    * first set from the start, a later one once the program reads from it), and how many of its
@@ -261,10 +266,23 @@ export class ProgramFiles {
     }
     const dir = await root.getDirectoryHandle(name, { create: true });
     // The index is what says a file changed: never an old copy of it.
-    const list: [string, number, string?][] = await (await fetch(index, { cache: "no-cache" })).json();
+    // A row's optional fourth element: where the file is, relative to the program's files (a file
+    // the site keeps once for every program, e.g. ../shared/fonts/<hash>/tahoma.ttf, which the
+    // program sees as C:\\windows\\Fonts\\tahoma.ttf: tools/web_index.py --shared).
+    const list: [string, number, string?, string?][] = await (await fetch(index, { cache: "no-cache" })).json();
+    const dirUrl = new URL(base.endsWith("/") ? base : `${base}/`, self.location.href);
     const files = new ProgramFiles(
       new Map<string, Entry>([
-        ...list.map(([path, size, hash]): [string, Entry] => [path, hash === undefined ? { size } : { size, hash }]),
+        ...list.map(([path, size, hash, at]): [string, Entry] => [
+          path,
+          at !== undefined
+            ? hash === undefined
+              ? { size, url: new URL(at, dirUrl).href }
+              : { size, hash, url: new URL(at, dirUrl).href }
+            : hash === undefined
+              ? { size }
+              : { size, hash },
+        ]),
         ...extra.map(([path, size, hash, url]): [string, Entry] => [path, { size, hash, url }]),
       ]),
       base,
@@ -411,6 +429,21 @@ export class ProgramFiles {
     return this.have.has(name) || this.mem.has(name);
   }
 
+  /** Whether the whole file at `path` is here (stored or in memory: written by the program, or
+   * every piece of the server's), so reading it fetches nothing. */
+  isHere(path: string): boolean {
+    if (this.written.has(path)) return true;
+    const entry = this.index.get(path);
+    if (!entry?.hash) return false;
+    return entry.size === 0 || this.here(entry, -1) || this.chunksHere(entry, 0, entry.size);
+  }
+
+  /** Whether the chunks of `entry` from `offset` to `end` are all here (stored or in memory). */
+  private chunksHere(entry: Entry, offset: number, end: number): boolean {
+    for (let n = Math.floor(offset / CHUNK); n <= Math.floor((end - 1) / CHUNK); n++) if (!this.here(entry, n)) return false;
+    return true;
+  }
+
   /** Take a working set (`<tree>-workset.json`): its first set is fetched now, in parallel with
    * the program's start; the others by the fill. */
   useWorkset(ws: Workset) {
@@ -425,9 +458,14 @@ export class ProgramFiles {
     const i = this.sets.length;
     const jobs: Job[] = [];
     const seen = new Set<string>();
+    // Where downloads can't be stored they're kept in memory (MEM_BYTES_NO_STORAGE, least
+    // recently read dropped first): a set fetched ahead past half of that would drop its own
+    // first pieces, the ones read first, before the program reads them. The rest comes as read.
+    let budget = this.canStore ? Infinity : MEM_BYTES_NO_STORAGE / 2;
     const add = (path: string, entry: Entry, n: number) => {
       const name = this.pieceName(entry, n);
       if (seen.has(name) || this.setOf.has(name)) return;
+      if ((budget -= this.pieceSize(entry, n)) < 0) return;
       seen.add(name);
       this.setOf.set(name, i);
       jobs.push({ path, entry, n, set: i });
@@ -490,7 +528,9 @@ export class ProgramFiles {
     this.stats.fill.started = true;
     this.fill.forced = true;
     for (const set of this.sets) set.eager = true;
-    if (!this.fill.planning && !this.fill.rest?.length) this.fill.rest = undefined; // plan (again: what failed)
+    // Planned again (unless a plan is on its way): what's missing now, so what failed before is
+    // tried again, also when the fill still had pieces to go (a piece queued twice is fetched once).
+    if (!this.fill.planning) this.fill.rest = undefined;
     this.fill.failed.clear();
     this.stats.fill.done = false;
     await this.countPresent();
@@ -507,9 +547,18 @@ export class ProgramFiles {
     return { have: this.presentBytes, total: this.totalBytes, failed };
   }
 
-  /** Count what's here (cache/, by file) for the fill's progress. */
-  private async countPresent() {
-    if (this.present) return;
+  /** Count what's here (cache/, by file) for the fill's progress: once (callers share it). */
+  private countPresent(): Promise<void> {
+    if (this.present) return Promise.resolve();
+    return (this.counting ??= this.scanPresent().finally(() => (this.counting = undefined)));
+  }
+  private counting: Promise<void> | undefined;
+  /** Pieces stored while the count scans (stored()), and the names it saw. */
+  private storedDuringCount: [string, Entry, number][] | undefined;
+
+  private async scanPresent() {
+    this.storedDuringCount = [];
+    const seen = new Set<string>();
     // (Files with the same contents share a download: the Deus Ex demo's Default.ini and DeusEx.ini.)
     const byHash = new Map<string, [string, Entry][]>();
     let total = 0;
@@ -522,6 +571,7 @@ export class ProgramFiles {
     const whole = new Set<string>();
     for await (const [name, handle] of entries(this.cache)) {
       if (handle.kind !== "file") continue;
+      seen.add(name);
       const m = /^([0-9a-f]+)(?:\.c(\d+))?$/.exec(name);
       const files = m && byHash.get(m[1]!);
       if (!files) continue;
@@ -539,6 +589,10 @@ export class ProgramFiles {
     this.present = present;
     this.presentBytes = [...present.values()].reduce((a, b) => a + b, 0);
     this.totalBytes = total;
+    // What was stored meanwhile and the scan didn't see (it went past, or not yet there).
+    const during = this.storedDuringCount;
+    this.storedDuringCount = undefined;
+    for (const [path, entry, n] of during) if (!seen.has(this.pieceName(entry, n))) this.stored(path, entry, n);
     this.updateFillStats();
   }
 
@@ -549,7 +603,10 @@ export class ProgramFiles {
 
   /** A piece of `path` was stored: count it (fill progress). */
   private stored(path: string, entry: Entry, n: number) {
-    if (!this.present) return;
+    if (!this.present) {
+      this.storedDuringCount?.push([path, entry, n]);
+      return;
+    }
     for (const [p] of this.sameHash?.get(entry.hash!) ?? [[path, entry]]) {
       if (this.written.has(p)) continue;
       const had = this.present.get(p) ?? 0;
@@ -579,7 +636,7 @@ export class ProgramFiles {
     for (const [path, entry] of this.index) {
       if (!entry.hash || this.written.has(path)) continue;
       if (here.get(entry.hash) === entry.size || this.mem.has(entry.hash)) continue;
-      if (entry.size < CHUNKED || this.noRange) {
+      if (entry.size < CHUNKED) {
         jobs.push({ path, entry, n: -1, set: -1 });
         continue;
       }
@@ -593,7 +650,9 @@ export class ProgramFiles {
         }
       }
       if (!missing.length) continue;
-      if (!this.chunksOnly.has(path) && missing.length > 1 && entry.size <= WHOLE_MAX && (this.wire.get(path) ?? entry.size) <= bytes) jobs.push({ path, entry, n: -1, set: -1 });
+      // (Without Range requests, its missing chunks come with the whole file.)
+      if (this.noRange) jobs.push({ path, entry, n: -1, set: -1 });
+      else if (!this.chunksOnly.has(path) && missing.length > 1 && entry.size <= WHOLE_MAX && (this.wire.get(path) ?? entry.size) <= bytes) jobs.push({ path, entry, n: -1, set: -1 });
       else for (const n of missing) jobs.push({ path, entry, n, set: -1 });
     }
     // Small files first: many games read a few of them when a level starts.
@@ -677,11 +736,14 @@ export class ProgramFiles {
   private run(job: Job, cls: Cls) {
     const busy = cls === "fill" ? "fillBusy" : "eagerBusy";
     this[busy]++;
+    // Queued again (dropped for the program's read): still its set's piece.
+    let requeued = false;
     const go = async () => {
       const { path, entry } = job;
       let n = job.n;
       // Its whole file for a piece of a file fetched whole (the working set says it's cheaper).
-      if (n >= 0 && (this.noRange || (this.wholeFirst.has(path) && !this.chunksOnly.has(path)))) n = -1;
+      // (Not for a chunk that's here: the whole file would be fetched for nothing, or fail offline.)
+      if (n >= 0 && !this.here(entry, n) && (this.noRange || (this.wholeFirst.has(path) && !this.chunksOnly.has(path)))) n = -1;
       if (this.here(entry, n) || this.storing.has(this.pieceName(entry, n))) {
         await this.storing.get(this.pieceName(entry, n));
         return;
@@ -715,6 +777,7 @@ export class ProgramFiles {
         }
         queue.unshift(job);
         if (job.set >= 0) this.sets[job.set]!.left++;
+        requeued = true;
         return;
       }
       this.fill.failed.add(path);
@@ -728,7 +791,7 @@ export class ProgramFiles {
         this[busy]--;
         if (job.set >= 0) {
           const set = this.sets[job.set]!;
-          this.setOf.delete(this.pieceName(job.entry, job.n));
+          if (!requeued) this.setOf.delete(this.pieceName(job.entry, job.n));
           if (--set.left === 0) {
             set.done?.();
             set.done = undefined;
@@ -788,7 +851,8 @@ export class ProgramFiles {
     else for (let n = Math.floor(offset / CHUNK); n <= Math.floor((end - 1) / CHUNK); n++) this.touch(path, n);
     // Whole: here, on its way, or to fetch (a small file, or one cheaper whole).
     if (await this.readLocal(entry.hash, entry.size, into, offset, wait)) return true;
-    if (!chunked || this.noRange || (this.wholeFirst.has(path) && !this.chunksOnly.has(path))) {
+    // (Not when the chunks read are all here: a file read in chunks before, offline now.)
+    if (!chunked || ((this.noRange || (this.wholeFirst.has(path) && !this.chunksOnly.has(path))) && !this.chunksHere(entry, offset, end))) {
       const queued = this.inSet(entry);
       if (queued) this.promote(queued);
       const pending = this.inflight.get(entry.hash);
@@ -857,9 +921,9 @@ export class ProgramFiles {
       if (RANK[cls] > RANK[pending.cls]) pending.cls = cls;
       return pending.data;
     }
-    if (n >= 0 && this.noRange) {
+    if (n >= 0 && (this.noRange || this.rangeBroken.has(path))) {
       const from = n * CHUNK;
-      return this.fetchPiece(path, entry, -1, cls).then((d) => d?.subarray(from, from + this.pieceSize(entry, n)));
+      return this.fetchPiece(path, entry, -1, cls).then((d) => d?.slice(from, from + this.pieceSize(entry, n)));
     }
     const size = this.pieceSize(entry, n);
     const flight: Flight = { data: undefined!, cls, abort: new AbortController(), got: 0, total: size, aborted: false, whole: n < 0 };
@@ -869,9 +933,10 @@ export class ProgramFiles {
       .then((d) => {
         if (!d) return undefined;
         if (d.length === entry.size && n >= 0) {
-          // The whole file (the server ignored the Range): store it whole, hand out the chunk.
-          if (!this.have.has(entry.hash!)) this.keepDownload(path, entry, -1, d);
-          return d.subarray(n * CHUNK, n * CHUNK + size);
+          // The whole file (the server ignored the Range): store it whole, hand out the chunk (a
+          // copy: a view would keep the whole file in memory with it).
+          this.keepWhole(path, entry, d);
+          return d.slice(n * CHUNK, n * CHUNK + size);
         }
         return d.length === size ? d : undefined;
       })
@@ -880,7 +945,7 @@ export class ProgramFiles {
       });
     this.inflight.set(name, flight);
     const stored: Promise<boolean> = flight.data
-      .then(async (d) => (d && !this.have.has(entry.hash!) ? this.keepDownload(path, entry, n, d, true) : false))
+      .then(async (d) => (d && !this.have.has(entry.hash!) && (n < 0 || !this.storing.has(entry.hash!)) ? this.keepDownload(path, entry, n, d, true) : false))
       .catch(() => false)
       .finally(() => {
         // (An aborted download's place may have been taken by a new one.)
@@ -889,6 +954,23 @@ export class ProgramFiles {
       });
     this.storing.set(name, stored);
     return flight.data;
+  }
+
+  /** A whole file that came for a chunk (a server ignoring Range): stored, and until then read
+   * from memory, as a download of it would be (inflight, storing), so it isn't fetched again
+   * meanwhile nor written twice. */
+  private keepWhole(path: string, entry: Entry, d: Uint8Array) {
+    const name = entry.hash!;
+    if (this.have.has(name) || this.storing.has(name)) return;
+    const flight: Flight = { data: Promise.resolve(d), cls: "fg", abort: new AbortController(), got: d.length, total: d.length, aborted: false, whole: true };
+    if (!this.inflight.has(name)) this.inflight.set(name, flight);
+    const stored: Promise<boolean> = this.keepDownload(path, entry, -1, d, true)
+      .catch(() => false)
+      .finally(() => {
+        if (this.inflight.get(name) === flight) this.inflight.delete(name);
+        if (this.storing.get(name) === stored) this.storing.delete(name);
+      });
+    this.storing.set(name, stored);
   }
 
   /** Store a download (piece `n` of `path`, -1: whole), or keep it in memory if it can't be.
@@ -994,6 +1076,12 @@ export class ProgramFiles {
     if (this.stats.requests === 0) diag("first file fetch", { path, range });
     this.stats.inflight++;
     try {
+      // The whole file, already coming as the answer to a Range request (a server ignoring Range).
+      const carrier = n < 0 ? this.wholeAnswers.get(path) : undefined;
+      if (carrier) {
+        const d = await carrier;
+        if (d) return d;
+      }
       for (let attempt = 1, failed = 0; ; attempt++) {
         if (flight?.aborted) return undefined;
         let status = 0;
@@ -1023,7 +1111,28 @@ export class ProgramFiles {
               return this.download(path, entry, -1, flight, cls);
             }
           }
-          const data = await this.body(response, flight, range && status === 200 ? entry.size : len, dog.progress);
+          if (range && status === 200) {
+            // The server ignores Range: the whole file comes. Requests for other chunks of it sent
+            // meanwhile (the working set's lanes) get it too: one body read, the others dropped.
+            this.giveUpRange(`${path}: HTTP 200 to a Range request`);
+            const carrier = this.wholeAnswers.get(path);
+            if (carrier) {
+              response.body?.cancel().catch(() => {});
+              const d = await carrier;
+              if (d) return d;
+              continue; // (That one was dropped: fetched again.)
+            }
+          }
+          const whole = range && status === 200;
+          const read = this.body(response, flight, whole ? entry.size : len, dog.progress);
+          if (whole) {
+            const carried = read.then((d) => (d?.length === entry.size ? d : undefined), () => undefined);
+            this.wholeAnswers.set(path, carried);
+            void carried.finally(() => {
+              if (this.wholeAnswers.get(path) === carried) this.wholeAnswers.delete(path);
+            });
+          }
+          const data = await read;
           if (!data) return undefined;
           this.stats.fetched += data.length;
           this.stats.requests++;
@@ -1050,9 +1159,13 @@ export class ProgramFiles {
           if (flight?.aborted) return undefined;
           if (!dog.stalled()) {
             failed++;
-            // A body that can't be decoded (a compressed slice) fails the same way every time.
-            if (range && failed >= 2) {
-              this.giveUpRange(`${path} (${range}): ${e}`);
+            // A body that can't be decoded (a compressed slice) fails the same way every time:
+            // this file whole, if that fits in memory. Not Range for good: a dropped connection
+            // fails a body too, and a server error (5xx) or a request that got no answer says
+            // nothing about Range; without it a large file would come whole into memory.
+            if (range && status >= 200 && status < 300 && failed >= 2 && entry.size <= WHOLE_MAX) {
+              if (!this.rangeBroken.has(path)) this.log(`${path}: Range answers fail (${e}): the whole file instead.\n`);
+              this.rangeBroken.add(path);
               return this.download(path, entry, -1, flight, cls);
             }
             if (failed === 5) throw e;
@@ -1112,12 +1225,15 @@ export class ProgramFiles {
         const dog = watchdog(undefined);
         try {
           const response = await fetch(this.url(path, entry), { headers: { Range: range }, cache: "no-store", signal: dog.signal });
+          dog.progress();
           if (response.status >= 500 && failed < 4) throw new Error(`HTTP ${response.status}`);
           if (!response.ok) {
             console.warn(`read ${path} (${range}): HTTP ${response.status}`);
             return undefined;
           }
-          const all = new Uint8Array(await response.arrayBuffer());
+          // As it comes, so a slow body that keeps coming isn't taken for a stall.
+          const all = await this.body(response, undefined, response.status === 200 ? entry.size : len, dog.progress);
+          if (!all) return undefined;
           this.stats.fetched += all.length;
           this.stats.requests++;
           // A server that ignores Range sends the whole file.

@@ -35,7 +35,6 @@ fn r(z: f32) -> f32 {
 /// Returns values in radians, in the range of 0 to pi.
 #[cfg_attr(assert_no_panic, no_panic::no_panic)]
 pub fn acosf(x: f32) -> f32 {
-    let x1p_120 = f32::from_bits(0x03800000); // 0x1p-120 === 2 ^ (-120)
 
     let z: f32;
     let w: f32;
@@ -47,7 +46,9 @@ pub fn acosf(x: f32) -> f32 {
     if ix >= 0x3f800000 {
         if ix == 0x3f800000 {
             if (hx >> 31) != 0 {
-                return 2. * PIO2_HI + x1p_120;
+                // theseus: FreeBSD's pi + 2*pio2_lo, the correctly rounded pi (0x40490fdb) as
+                // glibc and native d3dx9 give; musl's 2*pio2_hi + 0x1p-120 is 1 ulp low.
+                return 2. * PIO2_HI + 2. * PIO2_LO;
             }
             return 0.;
         }
@@ -57,7 +58,10 @@ pub fn acosf(x: f32) -> f32 {
     if ix < 0x3f000000 {
         if ix <= 0x32800000 {
             /* |x| < 2**-26 */
-            return PIO2_HI + x1p_120;
+            // theseus: FreeBSD's pio2_hi + pio2_lo, the correctly rounded pi/2 (0x3fc90fdb);
+            // musl's pio2_hi + 0x1p-120 is 1 ulp low (d3dx9 tests/math.c
+            // D3DXQuaternionToAxisAngle expects 2 acosf(0) == 0x40490fdb exactly).
+            return PIO2_HI + PIO2_LO;
         }
         return PIO2_HI - (x - (PIO2_LO - x * r(x * x)));
     }

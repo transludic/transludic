@@ -98,57 +98,6 @@ pub fn GetIconInfo(_ctx: &mut Context, _hIcon: u32, _piconinfo: u32) -> bool {
     false
 }
 
-/// DrawText returns the height of the text drawn (nothing is drawn).
-#[win32_derive::dllexport]
-pub fn DrawTextW(
-    _ctx: &mut Context,
-    _hdc: u32,
-    _lpchText: u32,
-    _cchText: i32,
-    _lprc: u32,
-    _format: u32,
-) -> i32 {
-    16
-}
-
-#[win32_derive::dllexport]
-pub fn DrawTextA(
-    _ctx: &mut Context,
-    _hdc: u32,
-    _lpchText: u32,
-    _cchText: i32,
-    _lprc: u32,
-    _format: u32,
-) -> i32 {
-    16
-}
-
-#[win32_derive::dllexport]
-pub fn DrawTextExW(
-    _ctx: &mut Context,
-    _hdc: u32,
-    _lpchText: u32,
-    _cchText: i32,
-    _lprc: u32,
-    _format: u32,
-    _lpdtp: u32,
-) -> i32 {
-    16
-}
-
-#[win32_derive::dllexport]
-pub fn DrawTextExA(
-    _ctx: &mut Context,
-    _hdc: u32,
-    _lpchText: u32,
-    _cchText: i32,
-    _lprc: u32,
-    _format: u32,
-    _lpdtp: u32,
-) -> i32 {
-    16
-}
-
 // ---- menus: none exist, so they're always empty.
 
 #[win32_derive::dllexport]

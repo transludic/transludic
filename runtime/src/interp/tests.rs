@@ -516,3 +516,126 @@ fn no_hand_over_with_df_set() {
     assert_eq!(ctx.cpu.regs.esi, DATA - 1, "copied backward");
     assert_eq!(&ctx.memory[DATA + 0x10..][..4], &[1, 2, 3, 4]);
 }
+
+/// Code the program copied out of a translated function and then patched (Galaxy's non-MMX
+/// mixer): a call into it interprets the bytes at the copy instead of running the original's
+/// translation, and doesn't fail. An unpatched copy still runs the translation.
+#[test]
+fn patched_code_copy() {
+    let _serial = serial();
+    // TAIL2 (`mov edx, 9; ret`, translated as tail2) copied twice; the second copy patched to
+    // `mov edx, 5`.
+    for (dst, patch, edx) in [(0x40000u32, None, 9), (0x40100, Some(5u32), 5)] {
+        // mov eax, dst; call eax; ret
+        let mut code = vec![0xb8];
+        code.extend_from_slice(&dst.to_le_bytes());
+        code.extend_from_slice(&[0xff, 0xd0, 0xc3]);
+        let mut ctx = context(&code);
+        ctx.memory[dst..][..TAIL2.len()].copy_from_slice(TAIL2);
+        crate::code_copy::record(dst, TAIL2.len() as u32, 0x20100);
+        if let Some(v) = patch {
+            ctx.memory.write::<u32>(dst + 1, v);
+        }
+        run_code(&mut ctx);
+        assert_eq!(ctx.cpu.regs.edx, edx, "{dst:#x}");
+    }
+}
+
+/// tzcnt: trailing zeros; the operand's width (CF set) for a 0 source; a 16-bit destination
+/// keeps the register's upper half.
+#[test]
+fn tzcnt() {
+    let _serial = serial();
+    let code: &[u8] = &[
+        0xb9, 0x00, 0x01, 0x00, 0x00, // mov ecx, 0x100
+        0xf3, 0x0f, 0xbc, 0xc1, // tzcnt eax, ecx
+        0x31, 0xd2, // xor edx, edx
+        0xf3, 0x0f, 0xbc, 0xda, // tzcnt ebx, edx
+        0xbf, 0xff, 0xff, 0xff, 0xff, // mov edi, -1
+        0x66, 0xbe, 0x00, 0x00, // mov si, 0
+        0x66, 0xf3, 0x0f, 0xbc, 0xfe, // tzcnt di, si
+        0xc3, // ret
+    ];
+    let mut ctx = context(code);
+    run_code(&mut ctx);
+    let r = &ctx.cpu.regs;
+    assert_eq!((r.eax, r.ebx, r.edi), (8, 32, 0xffff_0010));
+    assert!(ctx.cpu.flags.contains(crate::flags::Flags::CF));
+    assert!(!ctx.cpu.flags.contains(crate::flags::Flags::ZF));
+}
+
+/// Spin hook calls seen by `spin_turns` (the hook is process-wide: set once, counted here).
+static SPINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A call-free interpreted loop hands the turn over as translated code does: the spin hook
+/// (winapi: gil::yield_now) runs every SPIN_EVERY backward jumps, and at every pause. Without
+/// it a loop waiting for another thread kept the turn for good (deusex-web issue 367: Halo
+/// under pe-interp).
+#[test]
+fn spin_turns() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _serial = serial();
+    crate::interrupt::set_spin_hook(|| {
+        SPINS.fetch_add(1, Relaxed);
+    });
+    // mov ecx, 3*SPIN_EVERY; l: dec ecx; jnz l; ret
+    let n = 3 * SPIN_EVERY;
+    let mut code = vec![0xb9];
+    code.extend_from_slice(&n.to_le_bytes());
+    code.extend_from_slice(&[0x49, 0x75, 0xfd, 0xc3]);
+    let before = SPINS.load(Relaxed);
+    let mut ctx = context(&code);
+    run_code(&mut ctx);
+    assert_eq!(ctx.cpu.regs.ecx, 0);
+    let spins = SPINS.load(Relaxed) - before;
+    assert!(
+        (2..=4).contains(&spins),
+        "{spins} spin waits in {n} iterations"
+    );
+    // mov ecx, 5; l: pause; dec ecx; jnz l; ret
+    let before = SPINS.load(Relaxed);
+    let mut ctx = context(&[0xb9, 5, 0, 0, 0, 0xf3, 0x90, 0x49, 0x75, 0xfb, 0xc3]);
+    run_code(&mut ctx);
+    assert!(SPINS.load(Relaxed) - before >= 5);
+}
+
+/// Whether the tests' cold code (cold.rs) is callable: true but in cold_code_until_ready, so
+/// that the other tests, which run the same code map, see tail2 translated.
+static COLD_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn cold_ready() -> bool {
+    COLD_READY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Prune to profile (cold.rs): a cold function is interpreted from its x86 bytes, and counted,
+/// until its translation is callable in the thread; then dispatch enters the translation, also
+/// where an interpreter entry was cached for it.
+#[test]
+fn cold_code_until_ready() {
+    let _serial = serial();
+    crate::cold::set_cold(vec![0x20100], cold_ready);
+    let mut ctx = context(&[]);
+    // The guest bytes there say edx = 5, the translation (tail2) edx = 9.
+    ctx.memory[0x20100..][..6].copy_from_slice(&[0xba, 0x05, 0x00, 0x00, 0x00, 0xc3]);
+    let hits = |a| {
+        crate::cold::hits()
+            .iter()
+            .find(|h| h.0 == a)
+            .map_or(0, |h| h.1)
+    };
+    let before = hits(0x20100);
+    let mut call = |ctx: &mut Context| {
+        ctx.cpu.regs.edx = 0;
+        ctx.push32(DONE);
+        assert_eq!(ctx.dispatch(0x20100), DONE);
+        ctx.cpu.regs.edx
+    };
+    COLD_READY.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(call(&mut ctx), 5, "interpreted while not ready");
+    assert_eq!(call(&mut ctx), 5, "again (the cached entry)");
+    assert_eq!(hits(0x20100), before + 2);
+    COLD_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(call(&mut ctx), 9, "translated once ready");
+    assert_eq!(call(&mut ctx), 9, "and from then on");
+    assert_eq!(hits(0x20100), before + 2);
+}

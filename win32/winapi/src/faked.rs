@@ -16,6 +16,9 @@
 //! - "class", "class-unknown": CoCreateInstance refusing a class, known or not (ole32.rs);
 //! - "flag": a flag, state or mode the program asked for that winapi accepts and ignores;
 //! - "faked": any other faked behaviour (`faked!`);
+//! - "differs": a deliberate difference from Windows and Wine that does more, not less (the
+//!   input tap latches, user32/input.rs): reported so it is never silent, never fatal in strict
+//!   mode;
 //! - "stub": `stub!` (a path of a builtin that logs and returns a value without the work);
 //! - "unimplemented": `unimplemented_call!` (fails with ERROR_CALL_NOT_IMPLEMENTED);
 //! - "explicit-stub": a `#[dllexport(stub)]` builtin (returns success without the work);
@@ -69,12 +72,18 @@ static SITES: Mutex<Vec<&'static Site>> = Mutex::new(Vec::new());
 /// Sites made at run time (`hit_dyn`), by "kind\0area\0what".
 static DYNAMIC: Mutex<Option<HashMap<String, &'static Site>>> = Mutex::new(None);
 
-/// Sites that never fail in strict mode: the unknown IIDs and classes, builtins that ignore
+/// A registry lock: a panic elsewhere while it was held (strict mode's own, from `hit`, never
+/// holds one) leaves the table as it was, still usable.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sites that never fail in strict mode: deliberate differences ("differs"), the unknown IIDs and classes, builtins that ignore
 /// their arguments and return a failure code, and those that return success but aren't COM
 /// methods (hundreds of plain functions, most rightly: a heuristic).
 fn soft(site: &Site) -> bool {
     match site.kind {
-        "qi-unknown" | "class-unknown" | "ignores-fails" => true,
+        "qi-unknown" | "class-unknown" | "ignores-fails" | "differs" => true,
         "ignores" => !is_com_method(site.what),
         _ => false,
     }
@@ -86,8 +95,10 @@ fn is_com_method(path: &str) -> bool {
     let mut parts = path.rsplit("::");
     parts.next();
     parts.next().is_some_and(|i| {
-        let b = i.as_bytes();
-        b.len() > 2 && b[0] == b'I' && b[1].is_ascii_uppercase()
+        i.len() > 2
+            && i.strip_prefix('I')
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|c| c.is_ascii_uppercase())
     })
 }
 
@@ -139,9 +150,9 @@ fn parse_allow(text: &str) -> Vec<String> {
 /// A hit of `site`: counted, the first logged and (strict mode, a fatal kind) a failure.
 #[cold]
 pub fn hit(site: &'static Site) {
-    let n = site.n.fetch_add(1, Ordering::Relaxed) + 1;
+    let n = site.n.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     if n == 1 {
-        SITES.lock().unwrap().push(site);
+        lock(&SITES).push(site);
         log::warn!(target: "faked", "{} {}: {}", site.kind, site.area, site.what);
         if crate::bot::on() {
             crate::bot::note_stub(site.what);
@@ -177,7 +188,7 @@ fn strict_failure(site: &Site) -> Option<String> {
 #[cold]
 pub fn hit_dyn(kind: &'static str, area: &'static str, what: &str) {
     let site = {
-        let mut map = DYNAMIC.lock().unwrap();
+        let mut map = lock(&DYNAMIC);
         let map = map.get_or_insert_with(HashMap::new);
         let key = format!("{kind}\0{area}\0{what}");
         *map.entry(key).or_insert_with(|| {
@@ -257,7 +268,7 @@ pub fn builtin(site: &'static Site) {
 
 /// The table: `{"strict":..,"faked":[{"kind","area","what","n"},...]}`, in first-hit order.
 pub fn snapshot_json() -> String {
-    let sites = SITES.lock().unwrap();
+    let sites = lock(&SITES);
     let items: Vec<String> = sites.iter().map(|s| entry_json(s, s.count())).collect();
     format!(
         "{{\"strict\":{},\"faked\":[{}]}}",
@@ -268,9 +279,7 @@ pub fn snapshot_json() -> String {
 
 /// (kind, area, what, count) of every site hit so far.
 pub fn snapshot() -> Vec<(&'static str, &'static str, &'static str, u64)> {
-    SITES
-        .lock()
-        .unwrap()
+    lock(&SITES)
         .iter()
         .map(|s| (s.kind, s.area, s.what, s.count()))
         .collect()

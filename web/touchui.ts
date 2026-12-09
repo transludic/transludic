@@ -363,6 +363,11 @@ export const LAYOUTS: Record<string, TouchLayout> = {
   } } : {}),
 };
 
+/** A touch screen: the browser reports touch points. */
+export function hasTouch(): boolean {
+  return (globalThis.navigator?.maxTouchPoints ?? 0) > 0;
+}
+
 /** Look speed (a factor on the layout's `look`): ?looksens=, else the player's choice (⋯ menu),
  * else 1. */
 const LOOK_KEY = "theseus-look-speed";
@@ -720,7 +725,10 @@ export class TouchControls {
     const param = new URLSearchParams(window.location.search).get("touchui");
     if (param === "0") return;
     const show = () => this.show();
-    if (param === "1" || window.matchMedia("(pointer: coarse)").matches) show();
+    // At once on a touch screen; elsewhere at its first touch. Not on a coarse pointer alone: a desktop
+    // whose browser reports one (a tablet or pen driver) but no touch points would show the controls
+    // over a mouse (issue 307).
+    if (param === "1" || (window.matchMedia("(pointer: coarse)").matches && hasTouch())) show();
     else window.addEventListener("touchstart", show, { once: true, capture: true });
   }
 
@@ -1436,8 +1444,31 @@ export class TouchControls {
     if (k) this.typeKey(k[0], k[1]);
   }
 
+  /** Per action, a release still waiting (MIN_PRESS_MS, frames): what comes for that action
+   * meanwhile waits for it, in order. A re-press during the wait was let go of by the first
+   * release, up to 2 s early. */
+  private pendingAct = new Map<string, Promise<void>>();
+  /** Bumped when everything is let go (releaseAll): a press still queued then is dropped. */
+  private actGen = 0;
+
   private act(action: PadAction, down: boolean) {
     const id = "key" in action ? action.key : "mouse" in action ? `mouse${action.mouse}` : "";
+    const before = id ? this.pendingAct.get(id) : undefined;
+    const gen = this.actGen;
+    if (before) return this.chainAct(id, before.then(() => (down && gen !== this.actGen ? undefined : this.step(action, down, id))));
+    const later = this.step(action, down, id);
+    if (later) this.chainAct(id, later);
+  }
+
+  private chainAct(id: string, p: Promise<void>) {
+    this.pendingAct.set(id, p);
+    void p.then(() => {
+      if (this.pendingAct.get(id) === p) this.pendingAct.delete(id);
+    });
+  }
+
+  /** Press or release now, or (a release too soon) a promise of the release. */
+  private step(action: PadAction, down: boolean, id: string): Promise<void> | undefined {
     if (!down && id) {
       // At least MIN_PRESS_MS down, and two frames shown since the press, so the program sees
       // the press however slowly it draws (frames.ts).
@@ -1446,10 +1477,14 @@ export class TouchControls {
       const least = Math.max(MIN_PRESS_MS, this.layout.press ?? 0);
       const frame = this.pressedFrame.get(id) ?? 0;
       if (held < least || (framesShown() - frame < FRAMES && framesAwaited() && held < 2000)) {
-        void pressHeld(frame, at, least).then(() => this.act(action, false));
-        return;
+        return pressHeld(frame, at, least).then(() => this.apply(action, false, id));
       }
     }
+    this.apply(action, down, id);
+    return undefined;
+  }
+
+  private apply(action: PadAction, down: boolean, id: string) {
     if (down && id) {
       this.pressedAt.set(id, performance.now());
       this.pressedFrame.set(id, framesShown());
@@ -1484,6 +1519,8 @@ export class TouchControls {
   }
 
   private releaseAll() {
+    this.actGen++;
+    this.pendingAct.clear();
     for (const code of this.held.keys()) this.sink.key(code, false);
     this.held.clear();
     this.releaseStick();
@@ -1548,7 +1585,9 @@ function tapGame(at: [number, number], pointerId: number) {
 export function touchSettings(layout: TouchLayout | undefined, holdRight?: "now" | "lift", program = ""): HTMLElement | undefined {
   layout ??= { buttons: [] };
   const wrap = document.createElement("div");
-  if (layout.look) wrap.append(lookSlider());
+  // (Touch look speed only where there is touch: on a desktop it changes nothing, as a mouse never goes
+  // through it; the mouse has its own speed, mousespeed.ts.)
+  if (layout.look && hasTouch()) wrap.append(lookSlider());
   const changed = () => window.dispatchEvent(new Event(SETTINGS_EVENT));
   if (holdRight) {
     // Long-press orders' "On" says what a held finger does: it follows Hold to right-click (the

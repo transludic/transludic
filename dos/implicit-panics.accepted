@@ -1,0 +1,541 @@
+# Implicit panics in the dos crate, accepted (audit-implicit-panics.py): one key and its count
+# per line, '# why' after it. A finding not here (or more often) fails the gate.
+# Baseline of 2026-12-07 (dos16-fixes), when the audit was extended to this crate: the flat layer's
+# code from earlier lanes, reviewed by category. Fixed then: guest pointers past the end of memory
+# (int 21h 09h, 47h, 4Eh/4Fh's DTA, DPMI 0301h callbacks) and a real-mode program's memory now
+# covering every seg:ofs (REAL_MEMORY). Each high-weight key (clamp, div, sub-feeds, slice,
+# slice-api, str-slice, unwrap, explicit) says why it can't fire; 'baseline' keys (indexing and
+# overflow arithmetic of the emulated devices, opl3's port of ymfm) are tracked here so that new
+# ones fail the gate, not individually proven safe.
+dosapi.rs::get_vector::index::ivt(&mutctx.memory)[nasusize] 1  # baseline
+dosapi.rs::indos::arith::SDA.1+1 1  # baseline
+dosapi.rs::load_overlay::arith::at+image.len() 1  # baseline
+dosapi.rs::load_overlay::arith::at+rsegasusize*16+ofsasusize 1  # baseline
+dosapi.rs::load_overlay::arith::o+2 1  # baseline
+dosapi.rs::load_overlay::arith::params+2 1  # baseline
+dosapi.rs::load_overlay::arith::segasusize*16 1  # baseline
+dosapi.rs::load_overlay::index::word[0] 1  # baseline
+dosapi.rs::load_overlay::index::word[1] 1  # baseline
+dosapi.rs::load_overlay::slice-api::.copy_from_slice(&v.to_le_bytes()) 1  # mz() checked start <= end <= len; dest and word come from get_mut with the same lengths
+dosapi.rs::load_overlay::slice-api::.copy_from_slice(image) 1  # mz() checked start <= end <= len; dest and word come from get_mut with the same lengths
+dosapi.rs::load_overlay::slice::buf[m.image.0..m.image.1] 1  # mz() checked start <= end <= len; dest and word come from get_mut with the same lengths
+dosapi.rs::mz::arith::(pagesasusize).checked_sub(1)?*512+nasusize 1  # baseline
+dosapi.rs::mz::arith::hdrasusize*16 1  # baseline
+dosapi.rs::mz::arith::o+1 1  # baseline
+dosapi.rs::mz::arith::pagesasusize*512 1  # baseline
+dosapi.rs::mz::arith::relasusize+i*4 1  # baseline
+dosapi.rs::mz::arith::relasusize+i*4+2 1  # baseline
+dosapi.rs::set_vector::index::ivt(&mutctx.memory)[nasusize] 1  # baseline
+flat/bios.rs::Mouse::button::arith::(1+index*2+ifdown{0}else{1}) 1  # baseline
+flat/bios.rs::Mouse::button::index::self.presses[index] 1  # baseline
+flat/bios.rs::Mouse::button::index::self.releases[index] 1  # baseline
+flat/bios.rs::Mouse::cursor::arith::self.x/2-self.shape.hot.0asi32 1  # baseline
+flat/bios.rs::Mouse::cursor::arith::self.y-self.shape.hot.1asi32 1  # baseline
+flat/bios.rs::Mouse::motion_at::arith::(self.x+px) 1  # baseline
+flat/bios.rs::Mouse::motion_at::arith::(self.y+py) 1  # baseline
+flat/bios.rs::Mouse::motion_at::arith::self.mickeys.0+=dx 1  # baseline
+flat/bios.rs::Mouse::motion_at::arith::self.mickeys.1+=dy 1  # baseline
+flat/bios.rs::Mouse::motion_at::clamp::.clamp(self.range_x.0,self.range_x.1) 1  # set_range stores (min, max) of its bounds and the default range is ordered: lo <= hi always
+flat/bios.rs::Mouse::motion_at::clamp::.clamp(self.range_y.0,self.range_y.1) 1  # set_range stores (min, max) of its bounds and the default range is ordered: lo <= hi always
+flat/bios.rs::Mouse::motion_at::div::((dx.abs().max(dy.abs())asu64)*1000/dtasu64) 1  # dt is .max(1)
+flat/bios.rs::Mouse::set_range::clamp::.clamp(range.0,range.1) 2  # set_range stores (min, max) of its bounds and the default range is ordered: lo <= hi always
+flat/bios.rs::bcd::arith::(v/10) 1  # baseline
+flat/bios.rs::clock::arith::(t%1000.0) 1  # baseline
+flat/bios.rs::date::arith::(153*mp+2)/5 1  # baseline
+flat/bios.rs::date::arith::(5*doy+2)/153 1  # baseline
+flat/bios.rs::date::arith::(days+4) 1  # baseline
+flat/bios.rs::date::arith::(doe-doe/1460+doe/36524-doe/146096)/365 1  # baseline
+flat/bios.rs::date::arith::(secs/86400) 1  # baseline
+flat/bios.rs::date::arith::days+719468 1  # baseline
+flat/bios.rs::date::arith::doe-(365*yoe+yoe/4-yoe/100) 1  # baseline
+flat/bios.rs::date::arith::doe/1460 1  # baseline
+flat/bios.rs::date::arith::doe/146096 1  # baseline
+flat/bios.rs::date::arith::doe/36524 1  # baseline
+flat/bios.rs::date::arith::doy-(153*mp+2)/5+1 1  # baseline
+flat/bios.rs::date::arith::mp+3 1  # baseline
+flat/bios.rs::date::arith::mp-9 1  # baseline
+flat/bios.rs::date::arith::y+1 1  # baseline
+flat/bios.rs::date::arith::yoe+era*400 1  # baseline
+flat/bios.rs::date::arith::yoe/100 1  # baseline
+flat/bios.rs::date::arith::yoe/4 1  # baseline
+flat/bios.rs::date::arith::z-era*146097 1  # baseline
+flat/bios.rs::int10_real::arith::(firstasu32+i) 2  # baseline
+flat/bios.rs::int10_real::arith::at+i*3 1  # baseline
+flat/bios.rs::int10_real::arith::at+i*3+1 1  # baseline
+flat/bios.rs::int10_real::arith::at+i*3+2 1  # baseline
+flat/bios.rs::int10_real::arith::at+i*3+kasu32 1  # baseline
+flat/bios.rs::int1a::arith::(clock_ticks()asi64+adjust) 1  # baseline
+flat/bios.rs::int1a::arith::(y/100) 1  # baseline
+flat/bios.rs::int1a::arith::setasi64-clock_ticks()asi64 1  # baseline
+flat/bios.rs::int33::arith::(m.cursor_flag+1) 1  # baseline
+flat/bios.rs::int33::arith::16+iasu32 1  # baseline
+flat/bios.rs::int33::arith::at+i*2 1  # baseline
+flat/bios.rs::int33::arith::m.cursor_flag-=1 1  # baseline
+flat/bios.rs::int33::index::m.presses[b] 1  # baseline
+flat/bios.rs::int33::index::m.releases[b] 1  # baseline
+flat/bios.rs::time::arith::(ms/10) 1  # baseline
+flat/bios.rs::time::arith::(s/3600) 1  # baseline
+flat/bios.rs::time::arith::s/60 1  # baseline
+flat/bios.rs::vbe::arith::(first+i) 1  # baseline
+flat/bios.rs::vbe::arith::(y*v.width+x) 1  # baseline
+flat/bios.rs::vbe::arith::LFB_BASEasusize+0x10000 1  # baseline
+flat/bios.rs::vbe::arith::VRAM-v.width*v.height 1  # baseline
+flat/bios.rs::vbe::arith::at+k 1  # baseline
+flat/bios.rs::vbe::arith::at+kasu32 1  # baseline
+flat/bios.rs::vbe::arith::buf+0x0c 1  # baseline
+flat/bios.rs::vbe::arith::buf+0x10 1  # baseline
+flat/bios.rs::vbe::arith::buf+0x12 2  # baseline
+flat/bios.rs::vbe::arith::buf+0x14 2  # baseline
+flat/bios.rs::vbe::arith::buf+0x16 1  # baseline
+flat/bios.rs::vbe::arith::buf+0x17 1  # baseline
+flat/bios.rs::vbe::arith::buf+0x18 1  # baseline
+flat/bios.rs::vbe::arith::buf+0x19 1  # baseline
+flat/bios.rs::vbe::arith::buf+0x1a 1  # baseline
+flat/bios.rs::vbe::arith::buf+0x1b 1  # baseline
+flat/bios.rs::vbe::arith::buf+0x1d 1  # baseline
+flat/bios.rs::vbe::arith::buf+0x1e 1  # baseline
+flat/bios.rs::vbe::arith::buf+0x28 1  # baseline
+flat/bios.rs::vbe::arith::buf+0xa 1  # baseline
+flat/bios.rs::vbe::arith::buf+0xe 1  # baseline
+flat/bios.rs::vbe::arith::buf+2 1  # baseline
+flat/bios.rs::vbe::arith::buf+4 2  # baseline
+flat/bios.rs::vbe::arith::buf+6 2  # baseline
+flat/bios.rs::vbe::arith::buf+8 1  # baseline
+flat/bios.rs::vbe::arith::buf+i*4 1  # baseline
+flat/bios.rs::vbe::arith::list+VESA_MODES.len()asu32*2 1  # baseline
+flat/bios.rs::vbe::arith::list+iasu32*2 1  # baseline
+flat/bios.rs::vbe::arith::segasu32*16+ofsasu32 1  # baseline
+flat/bios.rs::vbe::div::(VRAM/(w*h)).min(64)asu8-1 1  # divisors are VESA_MODES widths/sizes (constants, nonzero); no VBE in a real-mode guest
+flat/bios.rs::vbe::div::(VRAM/v.width) 1  # divisors are VESA_MODES widths/sizes (constants, nonzero); no VBE in a real-mode guest
+flat/bios.rs::vbe::div::v.start%v.width 1  # divisors are VESA_MODES widths/sizes (constants, nonzero); no VBE in a real-mode guest
+flat/bios.rs::vbe::div::v.start/v.width 1  # divisors are VESA_MODES widths/sizes (constants, nonzero); no VBE in a real-mode guest
+flat/bios.rs::vbe::slice::m.bytes[VBE_ROMasusize..][..oem.len()] 1  # es:di is the guest's buffer (VBE info blocks): out of memory the CPU would fault too; flat programs only (no VBE in real mode)
+flat/bios.rs::vbe::slice::m.bytes[bufasusize..][..256] 1  # es:di is the guest's buffer (VBE info blocks): out of memory the CPU would fault too; flat programs only (no VBE in real mode)
+flat/bios.rs::vbe::slice::m.bytes[bufasusize..][..4] 2  # es:di is the guest's buffer (VBE info blocks): out of memory the CPU would fault too; flat programs only (no VBE in real mode)
+flat/bios.rs::vbe::slice::m.bytes[bufasusize..][..len] 1  # es:di is the guest's buffer (VBE info blocks): out of memory the CPU would fault too; flat programs only (no VBE in real mode)
+flat/dpmi.rs::Arena::alloc::arith::addr+self.guard 1  # baseline
+flat/dpmi.rs::Arena::gaps::arith::a+s 1  # baseline
+flat/dpmi.rs::Arena::gaps::arith::a-at 1  # baseline
+flat/dpmi.rs::Arena::gaps::arith::self.end-at 1  # baseline
+flat/dpmi.rs::Arena::largest_alloc::div::self.largest_free().saturating_sub(self.guard)/self.align*self.align 1  # align is a constant (16 or 4096)
+flat/dpmi.rs::Arena::max_in_place::arith::i+1 1  # baseline
+flat/dpmi.rs::Arena::max_in_place::div::(limit-addr-self.guard)/self.align 1  # align is a constant (16 or 4096)
+flat/dpmi.rs::Arena::resize::arith::i+1 1  # baseline
+flat/dpmi.rs::Arena::resize::arith::limit-addr 1  # baseline
+flat/dpmi.rs::Arena::resize::arith::size-self.guard 1  # baseline
+flat/dpmi.rs::Arena::resize::index::self.used[i] 1  # baseline
+flat/dpmi.rs::Arena::resize_in_place::arith::i+1 1  # baseline
+flat/dpmi.rs::Arena::resize_in_place::arith::limit-addr 1  # baseline
+flat/dpmi.rs::Arena::resize_in_place::index::self.used[i] 1  # baseline
+flat/dpmi.rs::Arena::size_of::arith::s-self.guard 1  # baseline
+flat/dpmi.rs::Arena::total::arith::self.end-self.start 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+16 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+20 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+24 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+28 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+32 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+34 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+36 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+38 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+4 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+40 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+42 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+44 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+46 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+48 1  # baseline
+flat/dpmi.rs::RmRegs::read::arith::at+8 1  # baseline
+flat/dpmi.rs::RmRegs::write::arith::at+16 1  # baseline
+flat/dpmi.rs::RmRegs::write::arith::at+20 1  # baseline
+flat/dpmi.rs::RmRegs::write::arith::at+24 1  # baseline
+flat/dpmi.rs::RmRegs::write::arith::at+28 1  # baseline
+flat/dpmi.rs::RmRegs::write::arith::at+32 1  # baseline
+flat/dpmi.rs::RmRegs::write::arith::at+34 1  # baseline
+flat/dpmi.rs::RmRegs::write::arith::at+36 1  # baseline
+flat/dpmi.rs::RmRegs::write::arith::at+4 1  # baseline
+flat/dpmi.rs::RmRegs::write::arith::at+8 1  # baseline
+flat/dpmi.rs::Selectors::alloc::arith::i+1-n 1  # baseline
+flat/dpmi.rs::Selectors::alloc::arith::run+=1 1  # baseline
+flat/dpmi.rs::Selectors::alloc::index::self.used[i] 1  # baseline
+flat/dpmi.rs::Selectors::alloc::slice::self.used[first..=i] 1  # first = i + 1 - n with run == n <= i: in range
+flat/dpmi.rs::Selectors::free::index::self.used[i] 2  # baseline
+flat/dpmi.rs::Selectors::new::index::used[(sel>>3)asusize] 1  # baseline
+flat/dpmi.rs::callback_address::arith::0xff00+iasu16*4 1  # baseline
+flat/dpmi.rs::clear::arith::(addr+size) 1  # baseline
+flat/dpmi.rs::clear::slice::ctx.memory.bytes[addrasusize..(addr+size)asusize] 1  # addr/lin and size come from the heap arena, which hands out ranges inside memory
+flat/dpmi.rs::dos_alloc::arith::addr+size 1  # baseline
+flat/dpmi.rs::dos_resize::arith::base+size 1  # baseline
+flat/dpmi.rs::dos_resize::arith::max/16 1  # baseline
+flat/dpmi.rs::int31::arith::(handle+old.min(size)) 1  # baseline
+flat/dpmi.rs::int31::arith::(max/16) 1  # baseline
+flat/dpmi.rs::int31::arith::(selasu32+i*8) 1  # baseline
+flat/dpmi.rs::int31::arith::addr+old 1  # baseline
+flat/dpmi.rs::int31::arith::addr+size 2  # baseline
+flat/dpmi.rs::int31::arith::at+0x10 1  # baseline
+flat/dpmi.rs::int31::arith::at+0x14 1  # baseline
+flat/dpmi.rs::int31::arith::at+0x18 1  # baseline
+flat/dpmi.rs::int31::arith::at+0x1c 1  # baseline
+flat/dpmi.rs::int31::arith::at+0x20 1  # baseline
+flat/dpmi.rs::int31::arith::at+0xc 1  # baseline
+flat/dpmi.rs::int31::arith::at+2 2  # baseline
+flat/dpmi.rs::int31::arith::at+4 3  # baseline
+flat/dpmi.rs::int31::arith::at+5 1  # baseline
+flat/dpmi.rs::int31::arith::at+6 1  # baseline
+flat/dpmi.rs::int31::arith::at+7 2  # baseline
+flat/dpmi.rs::int31::arith::at+8 1  # baseline
+flat/dpmi.rs::int31::arith::at+i*4 1  # baseline
+flat/dpmi.rs::int31::arith::ctx.cpu.regs.get_bx()asu32*16 1  # baseline
+flat/dpmi.rs::int31::arith::largest/4096 2  # baseline
+flat/dpmi.rs::int31::arith::n*4 2  # baseline
+flat/dpmi.rs::int31::arith::n*4+2 2  # baseline
+flat/dpmi.rs::int31::arith::paras*16 1  # baseline
+flat/dpmi.rs::int31::arith::phys-lfb.start+super::vga::LFB_BASE 1  # baseline
+flat/dpmi.rs::int31::arith::segasu32*16 1  # baseline
+flat/dpmi.rs::int31::arith::size-old 1  # baseline
+flat/dpmi.rs::int31::arith::st.dos_mem.largest_alloc()/16 1  # baseline
+flat/dpmi.rs::int31::arith::st.heap.total()/4096 1  # baseline
+flat/dpmi.rs::int31::arith::st.heap.total_free()/4096 1  # baseline
+flat/dpmi.rs::int31::index::st.callbacks[i] 3  # baseline
+flat/dpmi.rs::int31::index::state().pm_vectors[n] 2  # baseline
+flat/dpmi.rs::map_absent::arith::(lin+size) 1  # baseline
+flat/dpmi.rs::map_absent::arith::lin+(phys-p) 1  # baseline
+flat/dpmi.rs::map_absent::arith::lin+size 1  # baseline
+flat/dpmi.rs::map_absent::arith::pasu64+sasu64 1  # baseline
+flat/dpmi.rs::map_absent::arith::physasu64+sizeasu64 1  # baseline
+flat/dpmi.rs::map_absent::slice::ctx.memory.bytes[linasusize..(lin+size)asusize] 1  # addr/lin and size come from the heap arena, which hands out ranges inside memory
+flat/dpmi.rs::real_mode_call::arith::(rm.ip-vofs) 1  # baseline
+flat/dpmi.rs::real_mode_call::arith::at+28 1  # baseline
+flat/dpmi.rs::real_mode_call::arith::atasusize+0x32 2  # baseline
+flat/dpmi.rs::real_mode_call::arith::regsasusize+0x32 2  # baseline
+flat/dpmi.rs::real_mode_call::arith::vofs+0xff 1  # baseline
+flat/dpmi.rs::real_mode_call::index::state().callbacks[i] 1  # baseline
+flat/dpmi.rs::real_mode_call::slice-api::.copy_from_slice(&bytes) 2  # bounds checked just before (both call structures within memory)
+flat/dpmi.rs::real_mode_call::slice::ctx.memory.bytes[atasusize..atasusize+0x32] 2  # bounds checked just before (both call structures within memory)
+flat/dpmi.rs::real_mode_call::slice::ctx.memory.bytes[regsasusize..regsasusize+0x32] 2  # bounds checked just before (both call structures within memory)
+flat/dpmi.rs::simulate_rm_int::arith::rm.dsasu32*16 1  # baseline
+flat/dpmi.rs::simulate_rm_int::arith::rm.esasu32*16 1  # baseline
+flat/files.rs::Files::add::arith::i+5 1  # baseline
+flat/files.rs::Files::add::arith::self.handles.len()-1 1  # baseline
+flat/files.rs::Files::add::index::self.handles[i] 1  # baseline
+flat/files.rs::Handle::read::arith::total+=n 1  # baseline
+flat/files.rs::Handle::read::slice::buf[total..] 1  # total < buf.len() in the loop
+flat/files.rs::part::arith::i+=1 2  # baseline
+flat/files.rs::split_search::arith::i+1 1  # baseline
+flat/files.rs::split_search::slice-api::.split_at(i+1) 1  # i is a position in pattern: i + 1 <= len
+flat/fm.rs::-::arith::Opl3::RATEasusize/25 1  # baseline
+flat/fm.rs::-::arith::Opl3::RATEasusize/8 1  # baseline
+flat/fm.rs::Fm::catch_up::arith::self.fifo.len()-FIFO_KEEP 1  # baseline
+flat/fm.rs::Fm::catch_up::arith::ticks*Opl3::RATEasu64/PIT_HZ 1  # baseline
+flat/fm.rs::Fm::catch_up::slice-api::.drain(..drop) 1  # only when len > FIFO_MAX > FIFO_KEEP: drop < len
+flat/fm.rs::Fm::mix::arith::l+=aasi32 1  # baseline
+flat/fm.rs::Fm::mix::arith::r+=basi32 1  # baseline
+flat/fm.rs::Fm::mix::arith::self.frac+=Opl3::RATEasu64 1  # baseline
+flat/fm.rs::Fm::mix::div::self.frac%=rateasu64 1  # rate is the SB rate clamped to 4000..=48000 or the stream's
+flat/fm.rs::Fm::mix::div::self.frac/rateasu64 1  # rate is the SB rate clamped to 4000..=48000 or the stream's
+flat/fm.rs::Fm::mix::unwrap::self.fifo.pop_front().unwrap() 1  # push_sample() refills it just before when empty
+flat/fm.rs::Fm::now_us::arith::host::host().time_ns()asu64/1000 1  # baseline
+flat/fm.rs::Fm::now_us::arith::self.accesses+host::host().time_ns()asu64/1000 1  # baseline
+flat/fm.rs::Fm::push_sample::arith::self.rendered+=1 1  # baseline
+flat/fm.rs::Fm::read::arith::self.accesses+=1 1  # baseline
+flat/fm.rs::Fm::run_timers::arith::(256-self.timer[t]asu64)*unit 1  # baseline
+flat/fm.rs::Fm::run_timers::arith::now-start 1  # baseline
+flat/fm.rs::Fm::run_timers::index::self.masked[t] 1  # baseline
+flat/fm.rs::Fm::run_timers::index::self.started[t] 1  # baseline
+flat/fm.rs::Fm::run_timers::index::self.timer[t] 1  # baseline
+flat/fm.rs::Fm::write::arith::self.accesses+=1 1  # baseline
+flat/fm.rs::Fm::write::index::self.addr[bank] 2  # baseline
+flat/fm.rs::Fm::write::index::self.started[t] 3  # baseline
+flat/hw.rs::Hardware::speaker_tone::div::(PIT_HZ/self.pit.ch2_divisorasu64) 1  # PIT divisors are 1..=65536: Access::write maps 0 to 65536, the default is 65536
+flat/hw.rs::Pic::command::arith::base+(v&7) 1  # baseline
+flat/hw.rs::Pic::command::arith::base+isr.trailing_zeros()asu8 1  # baseline
+flat/hw.rs::Pic::command::arith::chipasu8*8 1  # baseline
+flat/hw.rs::Pic::command::index::self.icw[chip] 1  # baseline
+flat/hw.rs::Pic::command::index::self.mask[chip] 1  # baseline
+flat/hw.rs::Pic::command::index::self.read_isr[chip] 2  # baseline
+flat/hw.rs::Pic::data::arith::chip*8 1  # baseline
+flat/hw.rs::Pic::data::index::self.icw[chip] 4  # baseline
+flat/hw.rs::Pic::data::index::self.mask[chip] 1  # baseline
+flat/hw.rs::Pic::masked::arith::(irq-8) 1  # baseline
+flat/hw.rs::Pic::read::arith::(chip*8) 1  # baseline
+flat/hw.rs::Pic::read::index::self.read_isr[chip] 1  # baseline
+flat/hw.rs::Pit::guest_ms::arith::(self.delivered*1000/PIT_HZ) 1  # baseline
+flat/hw.rs::Pit::guest_ms::arith::self.delivered*1000 1  # baseline
+flat/hw.rs::Pit::next_due_ms::arith::((self.last+self.divisorasu64)*1000/PIT_HZ) 1  # baseline
+flat/hw.rs::Pit::next_due_ms::arith::(self.last+self.divisorasu64)*1000 1  # baseline
+flat/hw.rs::Pit::next_due_ns::arith::((self.last+self.divisorasu64)asu128*1_000_000_000/PIT_HZasu128) 1  # baseline
+flat/hw.rs::Pit::tick_due_at::arith::self.delivered+=d 1  # baseline
+flat/hw.rs::Pit::tick_due_at::arith::self.last+8*d 1  # baseline
+flat/hw.rs::Pit::tick_due_at::arith::self.last+=d 1  # baseline
+flat/hw.rs::Pit::tick_due_at::arith::self.last+d 1  # baseline
+flat/hw.rs::cmos::arith::(v/10) 1  # baseline
+flat/hw.rs::cmos::arith::(y/100) 1  # baseline
+flat/hw.rs::cmos::arith::wd+1 1  # baseline
+flat/hw.rs::ns_to_pit::arith::(nsasu128*PIT_HZasu128/1_000_000_000) 1  # baseline
+flat/hw.rs::ns_to_pit::arith::nsasu128*PIT_HZasu128 1  # baseline
+flat/hw.rs::poll_host::arith::x-lx 2  # baseline
+flat/hw.rs::poll_host::arith::y-ly 2  # baseline
+flat/hw.rs::port_in::index::st.vga.crtc[(st.vga.crtc_index&0x1f)asusize] 1  # baseline
+flat/hw.rs::port_in::index::st.vga.gc[(st.vga.gc_indexasusize).min(8)] 1  # baseline
+flat/hw.rs::port_in::index::st.vga.seq[(st.vga.seq_index&7)asusize] 1  # baseline
+flat/hw.rs::port_out::index::st.vga.crtc[i] 1  # baseline
+flat/hw.rs::port_out::index::st.vga.gc[i] 1  # baseline
+flat/hw.rs::port_out::index::st.vga.seq[i] 1  # baseline
+flat/hw.rs::trace_mem::unwrap::TRACE.lock().unwrap() 1  # a poisoned lock: a panic elsewhere already
+flat/hw.rs::trace_shot::div::first%step 1  # THESEUS_TRACE_MEM debugging option; step is .max(1)
+flat/hw.rs::vga_status::arith::(t+READS.fetch_add(1,Ordering::Relaxed)*PULSE_NS) 1  # baseline
+flat/hw.rs::vga_status::arith::now/FRAME_NS 1  # baseline
+flat/int21.rs::dump_on_open::slice::ctx.memory.bytes[..len] 1  # THESEUS_DUMP_ON_OPEN debugging option; len min'd with memory
+flat/int21.rs::services::arith::(dta+0x1e) 1  # baseline
+flat/int21.rs::services::arith::at+13 1  # baseline
+flat/int21.rs::services::arith::at+cwd.len() 1  # baseline
+flat/int21.rs::services::arith::at+nasusize 2  # baseline
+flat/int21.rs::services::arith::atasu32+n 1  # baseline
+flat/int21.rs::services::arith::dta+0x15 1  # baseline
+flat/int21.rs::services::arith::dta+0x16 1  # baseline
+flat/int21.rs::services::arith::dta+0x18 1  # baseline
+flat/int21.rs::services::arith::dta+0x1a 1  # baseline
+flat/int21.rs::services::arith::state().heap.largest_alloc()/16 1  # baseline
+flat/int21.rs::services::index::ctx.memory.bytes[at] 1  # baseline
+flat/int21.rs::services::index::state().pm_vectors[alasusize] 2  # baseline
+flat/int21.rs::services::slice-api::.copy_from_slice(&cwd) 1  # guarded: get/get_mut, n clamped to memory, the DTA checked; a real-mode program's memory holds every seg:ofs (REAL_MEMORY)
+flat/int21.rs::services::slice::ctx.memory.bytes[at..at+nasusize] 2  # guarded: get/get_mut, n clamped to memory, the DTA checked; a real-mode program's memory holds every seg:ofs (REAL_MEMORY)
+flat/int21.rs::services::slice::field[..name.len()] 1  # guarded: get/get_mut, n clamped to memory, the DTA checked; a real-mode program's memory holds every seg:ofs (REAL_MEMORY)
+flat/int21.rs::services::slice::name.as_bytes()[..name.len().min(12)] 1  # guarded: get/get_mut, n clamped to memory, the DTA checked; a real-mode program's memory holds every seg:ofs (REAL_MEMORY)
+flat/mod.rs::bios_vector::arith::0xfe00+nasu16 1  # baseline
+flat/mod.rs::deliver_pending::arith::0x70+irq-8 1  # baseline
+flat/mod.rs::deliver_pending::arith::8+irq 1  # baseline
+flat/mod.rs::deliver_pending::index::st.pm_vectors[vectorasusize] 1  # baseline
+flat/mod.rs::exit::explicit::panic!("programexitedwithcode{code}") 1  # deliberate: wasm ends the program by a panic after reporting the exit
+flat/mod.rs::heap_end::arith::runtime::guest_size()asu32-0x10_0000 1  # baseline
+flat/mod.rs::interrupt::index::state().pm_vectors[6] 1  # baseline
+flat/mod.rs::interrupt::index::state().pm_vectors[nasusize] 2  # baseline
+flat/mod.rs::lin::arith::((ctx.get_sreg(sreg)asu32)<<4)+(ofs&0xffff) 1  # baseline
+flat/mod.rs::run_titled::arith::m.addr+m.size 1  # baseline
+flat/mod.rs::setup_bios::arith::n*4 1  # baseline
+flat/mod.rs::setup_bios::arith::n*4+2 1  # baseline
+flat/mod.rs::setup_bios::arith::segasu32*16+ofsasu32 1  # baseline
+flat/mod.rs::setup_psp::arith::PSP+0x81+tail.len()asu32 1  # baseline
+flat/mod.rs::setup_psp::slice::memory.bytes[(PSP+0x81)asusize..][..tail.len()] 1  # the command tail is cut to 126 (0x7e) bytes first; fixed PSP/ENV addresses in low memory
+flat/mod.rs::setup_psp::slice::memory.bytes[ENVasusize..][..env.len()] 1  # the command tail is cut to 126 (0x7e) bytes first; fixed PSP/ENV addresses in low memory
+flat/mod.rs::setup_psp::slice::tail.as_bytes()[..tail.len().min(126)] 1  # the command tail is cut to 126 (0x7e) bytes first; fixed PSP/ENV addresses in low memory
+flat/mod.rs::stack_trail::arith::at+=4 1  # baseline
+flat/mod.rs::status_log::slice::ctx.memory.bytes[0xa0000..0xb0000] 1  # constant ranges below 1 MB
+flat/mod.rs::todo_once::unwrap::SEEN.lock().unwrap() 1  # a poisoned lock: a panic elsewhere already
+flat/opl3.rs::-::index::RAW[i] 1  # baseline
+flat/opl3.rs::-::index::out[i] 1  # baseline
+flat/opl3.rs::-::index::wf[0][(i*2)&(WAVEFORM_LENGTH-1)] 1  # baseline
+flat/opl3.rs::-::index::wf[0][(i*2)&0x1ff] 1  # baseline
+flat/opl3.rs::-::index::wf[0][i] 4  # baseline
+flat/opl3.rs::-::index::wf[1][i] 1  # baseline
+flat/opl3.rs::-::index::wf[2][i] 1  # baseline
+flat/opl3.rs::-::index::wf[3][i] 1  # baseline
+flat/opl3.rs::-::index::wf[4][i] 1  # baseline
+flat/opl3.rs::-::index::wf[5][i] 1  # baseline
+flat/opl3.rs::-::index::wf[6][i] 1  # baseline
+flat/opl3.rs::-::index::wf[7][i] 1  # baseline
+flat/opl3.rs::Operator::cache_operator_data::arith::((multiple&0xe)|bit(0xc2aa,multiple))*2 1  # baseline
+flat/opl3.rs::Operator::cache_operator_data::arith::(2*(regs.op_ksr(opoffs)^1)) 1  # baseline
+flat/opl3.rs::Operator::cache_operator_data::arith::(cache.eg_sustain+1) 1  # baseline
+flat/opl3.rs::Operator::cache_operator_data::arith::9-regs.note_select() 1  # baseline
+flat/opl3.rs::Operator::cache_operator_data::arith::cache.total_level+=opl_key_scale_atten(bitfield(block_freq,10,3),bitfield(block_freq,6,4))<<ksl 1  # baseline
+flat/opl3.rs::Operator::cache_operator_data::arith::regs.op_attack_rate(opoffs)*4 1  # baseline
+flat/opl3.rs::Operator::cache_operator_data::arith::regs.op_decay_rate(opoffs)*4 1  # baseline
+flat/opl3.rs::Operator::cache_operator_data::arith::regs.op_release_rate(opoffs)*4 1  # baseline
+flat/opl3.rs::Operator::cache_operator_data::index::cache.eg_rate[EG_ATTACKasusize] 1  # baseline
+flat/opl3.rs::Operator::cache_operator_data::index::cache.eg_rate[EG_DECAYasusize] 1  # baseline
+flat/opl3.rs::Operator::cache_operator_data::index::cache.eg_rate[EG_RELEASEasusize] 1  # baseline
+flat/opl3.rs::Operator::cache_operator_data::index::cache.eg_rate[EG_SUSTAINasusize] 1  # baseline
+flat/opl3.rs::Operator::clock_envelope::index::self.cache.eg_rate[self.env_stateasusize] 1  # baseline
+flat/opl3.rs::Operator::compute_volume::arith::(sin_attenuation&0x7fff)+env_attenuation 1  # baseline
+flat/opl3.rs::Operator::compute_volume::arith::-result 1  # baseline
+flat/opl3.rs::Operator::compute_volume::index::WAVEFORMS[self.cache.waveformasusize][(phaseasusize)&(WAVEFORM_LENGTH-1)] 1  # baseline
+flat/opl3.rs::Operator::envelope_attenuation::arith::result+=am_offset 1  # baseline
+flat/opl3.rs::Operator::envelope_attenuation::arith::result+=self.cache.total_level 1  # baseline
+flat/opl3.rs::Operator::start_attack::index::self.cache.eg_rate[EG_ATTACKasusize] 1  # baseline
+flat/opl3.rs::Opl3::add_to_output::arith::out[0]+=value 1  # baseline
+flat/opl3.rs::Opl3::add_to_output::arith::out[1]+=value 1  # baseline
+flat/opl3.rs::Opl3::assign_operators::index::self.channels[chnum] 2  # baseline
+flat/opl3.rs::Opl3::assign_operators::index::self.operators[opasusize] 1  # baseline
+flat/opl3.rs::Opl3::channel_keyonoff::index::self.channels[ch] 1  # baseline
+flat/opl3.rs::Opl3::channel_keyonoff::index::self.operators[opasusize] 1  # baseline
+flat/opl3.rs::Opl3::clock::arith::self.prepare_count+=1 1  # baseline
+flat/opl3.rs::Opl3::clock::index::self.channels[chnum] 1  # baseline
+flat/opl3.rs::Opl3::clock::index::self.operators[opasusize] 2  # baseline
+flat/opl3.rs::Opl3::new::arith::((chnum%9)+0x100*(chnum/9)) 1  # baseline
+flat/opl3.rs::Opl3::new::arith::(chnum/9) 1  # baseline
+flat/opl3.rs::Opl3::new::arith::(o+2*(o/6)+0x100*(opnum/18)) 1  # baseline
+flat/opl3.rs::Opl3::new::arith::(o/6) 1  # baseline
+flat/opl3.rs::Opl3::new::arith::(opnum/18) 1  # baseline
+flat/opl3.rs::Opl3::op1_with_feedback::arith::(10-feedback) 1  # baseline
+flat/opl3.rs::Opl3::op1_with_feedback::arith::(ch.feedback[0]asi32+ch.feedback[1]asi32) 1  # baseline
+flat/opl3.rs::Opl3::op1_with_feedback::index::self.channels[chnum] 2  # baseline
+flat/opl3.rs::Opl3::op1_with_feedback::index::self.operators[ch.ops[0]asusize] 1  # baseline
+flat/opl3.rs::Opl3::op_volume::index::self.operators[opasusize] 1  # baseline
+flat/opl3.rs::Opl3::output_2op::arith::op1value+self.op_volume(ch.ops[1],0,am_offset) 1  # baseline
+flat/opl3.rs::Opl3::output_2op::index::self.channels[chnum] 1  # baseline
+flat/opl3.rs::Opl3::output_4op::arith::result+opout[1]asi32 1  # baseline
+flat/opl3.rs::Opl3::output_4op::arith::result+opout[2]asi32 1  # baseline
+flat/opl3.rs::Opl3::output_4op::arith::result+opout[3]asi32 1  # baseline
+flat/opl3.rs::Opl3::output_4op::index::ALGORITHM_OPS[self.regs.ch_algorithm(ch.choffs)asusize] 1  # baseline
+flat/opl3.rs::Opl3::output_4op::index::opout[bitfield(algorithm_ops,0,1)asusize] 1  # baseline
+flat/opl3.rs::Opl3::output_4op::index::opout[bitfield(algorithm_ops,1,3)asusize] 1  # baseline
+flat/opl3.rs::Opl3::output_4op::index::opout[bitfield(algorithm_ops,4,3)asusize] 1  # baseline
+flat/opl3.rs::Opl3::output_4op::index::self.channels[chnum] 1  # baseline
+flat/opl3.rs::Opl3::output_channel::index::self.channels[chnum] 1  # baseline
+flat/opl3.rs::Opl3::output_rhythm_ch6::arith::result*2 1  # baseline
+flat/opl3.rs::Opl3::output_rhythm_ch7::arith::(2*(noise_state^phase_select)) 1  # baseline
+flat/opl3.rs::Opl3::output_rhythm_ch7::arith::result*2 1  # baseline
+flat/opl3.rs::Opl3::output_rhythm_ch7::arith::result+=op1.compute_volume(&self.regs,phase,am_offset) 1  # baseline
+flat/opl3.rs::Opl3::output_rhythm_ch7::index::self.operators[ch.ops[0]asusize] 1  # baseline
+flat/opl3.rs::Opl3::output_rhythm_ch7::index::self.operators[ch.ops[1]asusize] 1  # baseline
+flat/opl3.rs::Opl3::output_rhythm_ch8::arith::result*2 1  # baseline
+flat/opl3.rs::Opl3::output_rhythm_ch8::arith::result+=op1.compute_volume(&self.regs,phase,am_offset) 1  # baseline
+flat/opl3.rs::Opl3::output_rhythm_ch8::index::self.operators[ch.ops[0]asusize] 1  # baseline
+flat/opl3.rs::Opl3::output_rhythm_ch8::index::self.operators[ch.ops[1]asusize] 1  # baseline
+flat/opl3.rs::Regs::byte::arith::(offset+extra) 1  # baseline
+flat/opl3.rs::Regs::byte::index::self.data[(offset+extra)asusize] 1  # baseline
+flat/opl3.rs::Regs::ch_output_0::arith::0xc0+ch 1  # baseline
+flat/opl3.rs::Regs::ch_output_1::arith::0xc0+ch 1  # baseline
+flat/opl3.rs::Regs::ch_output_any::arith::0xc0+ch 1  # baseline
+flat/opl3.rs::Regs::clock_noise_and_lfo::arith::210*64+63-am_counter 1  # baseline
+flat/opl3.rs::Regs::clock_noise_and_lfo::arith::9-2*self.lfo_am_depth() 1  # baseline
+flat/opl3.rs::Regs::clock_noise_and_lfo::index::PM_SCALE[bitfield(pm_counter,10,3)asusize] 1  # baseline
+flat/opl3.rs::Regs::write::arith::channel+=9*bit(indexasu32,8) 1  # baseline
+flat/opl3.rs::Regs::write::index::self.data[index] 2  # baseline
+flat/opl3.rs::abs_sin_attenuation::index::SIN_TABLE[(input&0xff)asusize] 1  # baseline
+flat/opl3.rs::attenuation_increment::arith::4*index 1  # baseline
+flat/opl3.rs::attenuation_increment::index::INCREMENT_TABLE[rateasusize] 1  # baseline
+flat/opl3.rs::attenuation_to_volume::index::POWER_TABLE[(input&0xff)asusize] 1  # baseline
+flat/opl3.rs::bitfield::arith::((1<<length)-1) 1  # baseline
+flat/opl3.rs::clamp::clamp::.clamp(min,max) 1  # ymfm's clamp, called with constant bounds
+flat/opl3.rs::effective_rate::arith::(rawrate+ksr) 1  # baseline
+flat/opl3.rs::opl_key_scale_atten::index::FNUM_TO_ATTEN[fnum_4msbasusize] 1  # baseline
+flat/pace.rs::frames_done::arith::(waited/1000) 1  # baseline
+flat/pace.rs::frames_done::arith::DUE_NS.get()+interval_ns() 1  # baseline
+flat/pace.rs::frames_done::arith::start+MAX_WAIT_NS 1  # baseline
+flat/pace.rs::wait::arith::now+STEP_NS 1  # baseline
+flat/sb.rs::Dma::buffer::arith::(ch.base_countasu32+1)*2 1  # baseline
+flat/sb.rs::Dma::buffer::arith::ch.base_countasu32+1 1  # baseline
+flat/sb.rs::Dma::buffer::index::self.ch[c] 1  # baseline
+flat/sb.rs::Dma::in_::arith::((port-0xc0)/4) 1  # baseline
+flat/sb.rs::Dma::in_::arith::(port-0xc0) 1  # baseline
+flat/sb.rs::Dma::in_::arith::(port/2) 1  # baseline
+flat/sb.rs::Dma::in_::arith::4+((port-0xc0)/4)asusize 1  # baseline
+flat/sb.rs::Dma::in_::index::self.ch[c] 1  # baseline
+flat/sb.rs::Dma::in_::index::self.flip_flop[ff] 2  # baseline
+flat/sb.rs::Dma::out::arith::((port-0xc0)/4) 1  # baseline
+flat/sb.rs::Dma::out::arith::(port-0xc0) 1  # baseline
+flat/sb.rs::Dma::out::arith::(port/2) 1  # baseline
+flat/sb.rs::Dma::out::arith::4+((port-0xc0)/4)asusize 1  # baseline
+flat/sb.rs::Dma::out::arith::4+(data&3)asusize 2  # baseline
+flat/sb.rs::Dma::out::arith::base+i 1  # baseline
+flat/sb.rs::Dma::out::index::self.ch[(data&3)asusize] 2  # baseline
+flat/sb.rs::Dma::out::index::self.ch[4+(data&3)asusize] 2  # baseline
+flat/sb.rs::Dma::out::index::self.ch[base+i] 1  # baseline
+flat/sb.rs::Dma::out::index::self.ch[c] 4  # baseline
+flat/sb.rs::Dma::out::index::self.flip_flop[(port==0xda)asusize] 1  # baseline
+flat/sb.rs::SoundBlaster::command::arith::(loasu32|(hiasu32)<<8)+1 1  # baseline
+flat/sb.rs::SoundBlaster::command::arith::1+args 1  # baseline
+flat/sb.rs::SoundBlaster::command::div::1_000_000/(256-a[1]asu32) 1  # 256 - a u8 is at least 1
+flat/sb.rs::SoundBlaster::command::index::a[1] 8  # baseline
+flat/sb.rs::SoundBlaster::command::index::a[2] 4  # baseline
+flat/sb.rs::SoundBlaster::command::index::a[3] 1  # baseline
+flat/sb.rs::SoundBlaster::command::index::self.cmd[0] 1  # baseline
+flat/sb.rs::SoundBlaster::in_::index::self.mixer[self.mixer_indexasusize] 1  # baseline
+flat/sb.rs::SoundBlaster::out::index::self.mixer[self.mixer_indexasusize] 1  # baseline
+flat/sb.rs::SoundBlaster::pump::arith::(addr+pos%len.max(1)) 1  # baseline
+flat/sb.rs::SoundBlaster::pump::arith::(iffmt.bits16{2}else{1})*(iffmt.stereo{2}else{1}) 1  # baseline
+flat/sb.rs::SoundBlaster::pump::arith::block_len*unit 1  # baseline
+flat/sb.rs::SoundBlaster::pump::arith::ch.pos*unit 1  # baseline
+flat/sb.rs::SoundBlaster::pump::arith::i*2 1  # baseline
+flat/sb.rs::SoundBlaster::pump::arith::i*2+1 1  # baseline
+flat/sb.rs::SoundBlaster::pump::arith::pos+=1 1  # baseline
+flat/sb.rs::SoundBlaster::pump::arith::rateasusize/100 1  # baseline
+flat/sb.rs::SoundBlaster::pump::arith::vasi16-128 1  # baseline
+flat/sb.rs::SoundBlaster::pump::div::(pos%len.max(1))/unit 1  # unit is 1 or 2
+flat/sb.rs::SoundBlaster::pump::index::f[i*2+1] 1  # baseline
+flat/sb.rs::SoundBlaster::pump::index::f[i*2] 1  # baseline
+flat/sb.rs::SoundBlaster::pump::index::f[i] 1  # baseline
+flat/sb.rs::SoundBlaster::pump::index::memory.bytes[(addr+pos%len.max(1))asusize] 1  # baseline
+flat/sb.rs::SoundBlaster::pump::index::self.dma.ch[c] 4  # baseline
+flat/sb.rs::SoundBlaster::pump::slice-api::.chunks_exact(frame) 1  # frame is 2 or 4 bytes
+flat/sb.rs::SoundBlaster::send::unwrap::self.stream.as_ref().unwrap() 1  # the stream is created just before when missing
+flat/sb.rs::SoundBlaster::stream_wants::arith::rate*4*LEAD_MS/1000 1  # baseline
+flat/sb.rs::SoundBlaster::stream_wants::unwrap::self.stream.as_ref().unwrap() 1  # the stream is created just before when missing
+flat/sb.rs::WavDump::create::explicit::panic!("{path}:{e}") 1  # THESEUS_WAV debugging option: a path that can't be created stops the run
+flat/sb.rs::WavDump::flush::arith::(36+data) 1  # baseline
+flat/sb.rs::WavDump::flush::arith::(self.frames*4) 1  # baseline
+flat/sb.rs::WavDump::flush::arith::(self.rate*4) 1  # baseline
+flat/sb.rs::WavDump::flush::arith::self.buf.len()asu64/4 1  # baseline
+flat/sb.rs::WavDump::flush::arith::self.frames+=self.buf.len()asu64/4 1  # baseline
+flat/sb.rs::WavDump::put::arith::self.rateasusize*4 1  # baseline
+flat/sb.rs::gain::arith::(31-level) 1  # baseline
+flat/sb.rs::mixer_defaults::index::mixer[r] 1  # baseline
+flat/script.rs::due_events::arith::now+ms 1  # baseline
+flat/script.rs::due_events::unwrap::SCRIPT.lock().unwrap() 1  # THESEUS_SCRIPT (testing only); the guard is Some when reached
+flat/script.rs::due_events::unwrap::guard.as_mut().unwrap() 1  # THESEUS_SCRIPT (testing only); the guard is Some when reached
+flat/script.rs::key::arith::0x3a+n 1  # baseline
+flat/script.rs::key::arith::0x57+n-11 1  # baseline
+flat/script.rs::key::arith::base+iasu8 1  # baseline
+flat/script.rs::key::index::c.as_bytes()[0] 2  # baseline
+flat/script.rs::key::str-slice::f[1..] 1  # after starts_with('F') and len > 1: byte 1 is a char boundary (ASCII 'F')
+flat/stats.rs::add::index::COUNTS[sasusize] 1  # baseline
+flat/stats.rs::log::arith::now-last 1  # baseline
+flat/vga.rs::Vga::dac::index::self.dac[indexasusize] 1  # baseline
+flat/vga.rs::Vga::dac_in::arith::c+1 1  # baseline
+flat/vga.rs::Vga::dac_in::index::self.dac[iasusize][casusize] 1  # baseline
+flat/vga.rs::Vga::dac_out::arith::c+1 1  # baseline
+flat/vga.rs::Vga::dac_out::index::self.dac[iasusize][casusize] 1  # baseline
+flat/vga.rs::Vga::ensure_window::arith::height*scale 2  # baseline
+flat/vga.rs::Vga::ensure_window::arith::width*scale 2  # baseline
+flat/vga.rs::Vga::palette::arith::i*4+k 1  # baseline
+flat/vga.rs::Vga::palette::index::c[k] 2  # baseline
+flat/vga.rs::Vga::palette::index::p[i*4+k] 1  # baseline
+flat/vga.rs::Vga::ppm::arith::(((self.crtc[0x0c]asu32)<<8)|self.crtc[0x0d]asu32)*4 1  # baseline
+flat/vga.rs::Vga::ppm::arith::(LFB_BASE+v.start) 1  # baseline
+flat/vga.rs::Vga::ppm::arith::(v.width*v.height) 1  # baseline
+flat/vga.rs::Vga::ppm::arith::0xa0000+startasusize 1  # baseline
+flat/vga.rs::Vga::ppm::slice::memory.bytes[(LFB_BASE+v.start)asusize..] 1  # the LFB is used only when vesa_available(memory) said it fits; start is min'd to VRAM - size
+flat/vga.rs::Vga::ppm::slice::memory.bytes[0xa0000+startasusize..][..64000] 1  # constant ranges below 1 MB
+flat/vga.rs::Vga::ppm::slice::pixels[..(v.width*v.height)asusize] 1  # the LFB is used only when vesa_available(memory) said it fits; start is min'd to VRAM - size
+flat/vga.rs::Vga::present::arith::(((self.crtc[0x0c]asu32)<<8)|self.crtc[0x0d]asu32)*4 1  # baseline
+flat/vga.rs::Vga::present::arith::(LFB_BASE+start) 1  # baseline
+flat/vga.rs::Vga::present::arith::(width*height) 1  # baseline
+flat/vga.rs::Vga::present::arith::0xa0000+startasusize 1  # baseline
+flat/vga.rs::Vga::present::arith::1000/70 1  # baseline
+flat/vga.rs::Vga::present::arith::VRAM-size 1  # baseline
+flat/vga.rs::Vga::present::arith::self.frames+=1 1  # baseline
+flat/vga.rs::Vga::present::arith::v.width*v.height 1  # baseline
+flat/vga.rs::Vga::present::slice::memory.bytes[base..][..(width*height)asusize] 1  # the LFB is used only when vesa_available(memory) said it fits; start is min'd to VRAM - size
+flat/vga.rs::Vga::set_bank::arith::(LFB_BASE+bank*0x10000) 1  # baseline
+flat/vga.rs::Vga::set_bank::arith::VRAM/0x10000 1  # baseline
+flat/vga.rs::Vga::set_bank::arith::from+0x10000 1  # baseline
+flat/vga.rs::Vga::set_dac::index::self.dac[indexasusize] 1  # baseline
+flat/vga.rs::Vga::set_mode::slice::memory.bytes[0xa0000..0xb0000] 1  # constant ranges below 1 MB
+flat/vga.rs::Vga::set_vesa::arith::vesa.width*vesa.height/4 1  # baseline
+flat/vga.rs::Vga::set_vesa::slice::memory.bytes[LFB_BASEasusize..][..VRAMasusize] 1  # the LFB is used only when vesa_available(memory) said it fits; start is min'd to VRAM - size
+flat/vga.rs::Vga::sync_window::arith::(LFB_BASE+v.bank*0x10000) 1  # baseline
+flat/vga.rs::console_write::unwrap::CONSOLE.lock().unwrap() 1  # a poisoned lock: a panic elsewhere already
+flat/vga.rs::draw_cursor::arith::(yasu32*width+xasu32) 1  # baseline
+flat/vga.rs::draw_cursor::arith::at.0+col 1  # baseline
+flat/vga.rs::draw_cursor::arith::at.1+row 1  # baseline
+flat/vga.rs::draw_cursor::index::buf[(yasu32*width+xasu32)asusize] 1  # baseline
+flat/vga.rs::draw_cursor::index::shape.cursor[rowasusize] 1  # baseline
+flat/vga.rs::draw_cursor::index::shape.screen[rowasusize] 1  # baseline
+flat/vga.rs::dump_frame::arith::n%every.max(1) 1  # baseline
+flat/vga.rs::flush_log::unwrap::CONSOLE.lock().unwrap() 1  # a poisoned lock: a panic elsewhere already
+flat/vga.rs::ppm::arith::pasusize*4 1  # baseline
+flat/vga.rs::ppm::slice::palette[pasusize*4..][..3] 1  # p is a u8 index into a 256-entry RGBA palette
+flat/vga.rs::vesa_available::arith::(LFB_BASE+VRAM)asu64+0x10_0000 1  # baseline
+lib.rs::PSP::set_args::index::self.args[args.len()] 1  # baseline
+lib.rs::PSP::set_args::slice::args.as_bytes()[..args.len().min(0x7e)] 1  # the command tail is cut to 126 (0x7e) bytes first; fixed PSP/ENV addresses in low memory
+lib.rs::PSP::set_args::slice::self.args[..args.len()] 1  # the command tail is cut to 126 (0x7e) bytes first; fixed PSP/ENV addresses in low memory
+lib.rs::dump_com::arith::e+1 1  # baseline
+lib.rs::dump_com::slice::data[..end] 1  # end is a position in data + 1 (or 0)
+lib.rs::int::index::ivt(&mutctx.memory)[interruptasusize] 1  # baseline
+lib.rs::irq16::index::ivt(&mutctx.memory)[vectorasusize] 1  # baseline
+lib.rs::ivt::unwrap::<[SegOfs]>::mut_from_prefix_with_elems(&mutmem.bytes,0x400).unwrap() 1  # memory is at least 1 MB, the IVT 1 KB
+lib.rs::run_loop::arith::i+=1 1  # baseline
+lib.rs::with_bios::arith::segasu32*16+ofsasu32 1  # baseline
+services.rs::mem_name::arith::addr-0x400 1  # baseline
+services.rs::note::arith::*n+=1 1  # baseline
+services.rs::port_name::arith::port-SB_BASE 1  # baseline

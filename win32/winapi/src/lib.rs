@@ -8,6 +8,7 @@
 extern crate self as winapi;
 
 pub mod advapi32;
+pub mod avifil32;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod bot;
 /// The test bots run natively on x86-64 Linux only (bot.rs).
@@ -43,21 +44,28 @@ pub mod crash;
 pub mod crtdll;
 pub mod crypt32;
 pub mod d3d6;
+pub mod d3d8;
 pub mod d3d9;
+pub mod d3d9_validator;
 pub mod d3dx9_27;
 mod data_imports;
 pub mod ddraw;
 pub mod dinput;
 pub mod dinput8;
 mod dllexport;
+pub mod dplayx;
 pub mod dsound;
 pub mod dsound8;
+pub mod dsound_propset;
+pub mod dxdiagn;
 pub mod faked;
+pub mod faultrep;
 pub mod fxhash;
 pub mod gdi32;
-mod gil;
+pub mod gil;
 pub mod gl;
 pub mod glu32;
+pub mod guest;
 mod handle;
 mod heap;
 #[cfg(target_os = "linux")]
@@ -65,14 +73,20 @@ pub mod hookbench;
 pub mod host_texture;
 pub mod idle;
 pub mod iids;
+pub mod imagehlp;
 pub mod imm32;
 mod interp;
 pub mod iphlpapi;
 pub mod kernel32;
 mod locked_state;
 pub mod memstat;
+pub mod mpr;
 pub mod msacm32;
+pub mod msimg32;
 pub mod msvcrt;
+pub mod msvfw32;
+pub mod netapi32;
+pub mod ntdll;
 pub mod ole32;
 pub mod oleacc;
 pub mod oleaut32;
@@ -81,14 +95,17 @@ pub mod opengl32_core;
 pub mod opengl32_ext;
 pub mod pace;
 mod point;
+pub mod powrprof;
 pub mod program;
 pub mod psapi;
 mod ptr;
 mod rect;
 mod resample;
+pub mod rpcrt4;
 pub mod sdl2;
 pub mod setupapi;
 pub mod shell32;
+pub mod shfolder;
 pub mod shlwapi;
 pub mod starcraft;
 pub mod storm;
@@ -97,14 +114,71 @@ pub mod tapi32;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod tfork;
 pub mod trace;
+#[cfg(target_os = "linux")]
+pub mod ucdiff;
+pub mod urlmon;
 pub mod user32;
+pub mod uxtheme;
 pub mod version;
 pub mod webgpu;
 pub mod wininet;
 pub mod winmm;
 pub mod winspool;
+pub mod wintrust;
 pub mod ws2_32;
 pub mod wsock32;
+pub mod x3daudio1_1;
+pub mod xinput1_3;
+
+/// Import-table DLL names that another winapi module serves: (the DLL's stem, lowercase, as
+/// an import names it; the winapi module). tc binds such imports to the module
+/// (tc/src/layout.rs winapi_dll), and the deusex-web tools read this list for coverage
+/// (tools/catalog/ingest.py winapi_facts, tools/api_coverage.py WINAPI_ALIAS). A version
+/// alias is listed when Wine builds the two DLLs to behave alike for every export the module
+/// has; exports the module lacks stay missing under either name (an importer's gap is then
+/// reported against the module, e.g. d3dx9_27!D3DXCreateMesh for d3dx9_29).
+///
+/// - sdl264: SDL2's 64-bit Windows build is SDL264.dll.
+/// - d3dx9_29, d3dx9_30, d3dx9_31, d3dx9_41 -> d3dx9_27. Wine builds every d3dx9_NN from
+///   dlls/d3dx9_36 with -DD3DX_SDK_VERSION=NN. The code that reads it (wine-12.0-rc1) is:
+///   effect.c:4298/4601 (>= 26: DeleteParameterBlock), effect.c:4442/4605 and
+///   include/d3dx9effect.h:291/295 (>= 27: SetRawValue), include/d3dx9effect.h:200-206
+///   (IID_ID3DXEffect: <= 25, == 26, else), effect.c:6701 and shader.c:457 (<= 36:
+///   D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY when compiling HLSL), shader.c:197-199 and
+///   shader.c:460 (== 42, == 43, < 42: which compiler), include/d3dx9shader.h:119 (< 43:
+///   IID_ID3DXConstantTable) and main.c:31 D3DXCheckVersion (the DLL's own version; winapi
+///   has no D3DXCheckVersion, so no alias answers it wrongly). Every one of those gives 29,
+///   30 and 31 the same result as 27, as do the thresholds vkd3d applies to the version
+///   shader.c:465 passes its HLSL compiler (vkd3d_utils_main.c: > 43, >= 37, <= 39, < 42);
+///   d3dx9_27/sdk_version_tests.rs checks the table. 41 differs only where HLSL is compiled:
+///   no D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY (> 36), and vkd3d's >= 37 and <= 39
+///   rules. winapi compiles no HLSL yet, so nothing
+///   reads that today; when D3DXCompileShader (or effect source compilation) lands, it needs
+///   the importing DLL's version to pick the flag (tropico4demo imports D3DXCompileShader from
+///   d3dx9_41). Wine's spec files give the exports these DLLs share with d3dx9_27.spec the
+///   same signatures; the later ones only add exports (D3DXPreprocessShader*,
+///   D3DXGetShaderConstantTableEx, D3DXSHMultiply*, ...).
+/// - d3dx9_26 -> d3dx9_27 too, though not alike in everything: its IID_ID3DXEffect differs
+///   (d3dx9effect.h:202) and its ID3DXEffect vtable lacks SetRawValue, 27's last method. Every
+///   other row gives 26 what it gives 27, so the module serves it and picks 26's effect
+///   interface itself, from the program's import directories (d3dx9_27/sdk.rs). No builtin is
+///   added: other programs' numbering is unchanged.
+pub const DLL_ALIASES: &[(&str, &str)] = &[
+    ("sdl264", "sdl2"),
+    ("d3dx9_26", "d3dx9_27"),
+    ("d3dx9_29", "d3dx9_27"),
+    ("d3dx9_30", "d3dx9_27"),
+    ("d3dx9_31", "d3dx9_27"),
+    ("d3dx9_41", "d3dx9_27"),
+];
+
+/// The winapi module serving an import-table DLL stem (DLL_ALIASES, else the stem itself).
+pub fn winapi_dll(stem: &str) -> &str {
+    DLL_ALIASES
+        .iter()
+        .find(|(from, _)| *from == stem)
+        .map_or(stem, |(_, to)| *to)
+}
 
 /// Functions a program may resolve at runtime with LoadLibrary/GetProcAddress
 /// instead of importing statically. The translator reserves a callable address
@@ -199,11 +273,87 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("d3d6", d3d6::IDirect3DVertexBuffer::EXPORTS),
     ("d3d6", d3d6::IDirect3DMaterial3::EXPORTS),
     ("d3d6", d3d6::IDirect3DLight::EXPORTS),
+    // dsound's class objects (DllGetClassObject; dsound8.rs), under the opt-in "dsound8" and
+    // last, so no program's builtins renumber.
+    ("dsound8", dsound8::IClassFactory::EXPORTS),
+    // The DxDiag provider's interfaces (CoCreateInstance(CLSID_DxDiagProvider); Halo), for a
+    // layout that opts in with "dynamic dxdiagn".
+    ("dxdiagn", dxdiagn::IDxDiagProvider::EXPORTS),
+    ("dxdiagn", dxdiagn::IDxDiagContainer::EXPORTS),
+    // The stub shader validator (d3d9's Direct3DShaderValidatorCreate9), opt-in.
+    (
+        "d3d9_validator",
+        d3d9_validator::IDirect3DShaderValidator9::EXPORTS,
+    ),
+    // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
+    ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
+    // d3dx9_27's ID3DXConstantTable (D3DXGetShaderConstantTable). Its place in this list doesn't
+    // matter for numbering: tc numbers a program's builtins in sorted name order (layout.rs), so
+    // every d3dx9_27 importer gains these 27 and its later builtins shift. Only a separate DLL
+    // name (as opengl32_core or d3d9_validator below) leaves other programs' numbers alone.
+    ("d3dx9_27", d3dx9_27::ID3DXConstantTable::EXPORTS),
+    // d3dx9_27's ID3DXMesh, ID3DXFont, ID3DXLine, ID3DXRenderToSurface and ID3DXEffectPool (the
+    // objects of D3DXCreateMesh/Box/..., D3DXCreateFont*, D3DXCreateLine,
+    // D3DXCreateRenderToSurface, D3DXCreateEffectPool). As above, every d3dx9_27 importer gains
+    // these builtins.
+    ("d3dx9_27", d3dx9_27::ID3DXMesh::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXFont::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXLine::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXRenderToSurface::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXEffectPool::EXPORTS),
+    // DirectPlay's and DirectPlayLobby's COM methods and class objects (dplayx.rs), last, so no
+    // program's builtins renumber.
+    ("dplayx", dplayx::IDirectPlay::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay2A::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay2::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay3A::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay3::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay4A::EXPORTS),
+    ("dplayx", dplayx::IDirectPlay4::EXPORTS),
+    ("dplayx", dplayx::IDirectPlayLobby3::EXPORTS),
+    ("dplayx", dplayx::IDirectPlayLobby3A::EXPORTS),
+    ("dplayx", dplayx::IClassFactory::EXPORTS),
+    // Direct3D 8 on the Direct3D 9 device (d3d8/): its interfaces' methods and the factory, for
+    // programs that import d3d8 or load it by name (layouts opt in with "dynamic d3d8"). Last,
+    // so no other program's builtins renumber.
+    ("d3d8", d3d8::IDirect3D8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DDevice8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DSwapChain8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DSurface8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DVolume8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DVertexBuffer8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DIndexBuffer8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DTexture8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DCubeTexture8::EXPORTS),
+    ("d3d8", d3d8::IDirect3DVolumeTexture8::EXPORTS),
+    (
+        "d3d8",
+        &[
+            "Direct3DCreate8",
+            "DebugSetMute",
+            "ValidateVertexShader",
+            "ValidatePixelShader",
+            "D3D8GetSWInfo",
+        ],
+    ),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
 // the glue build.rs generates for this checkout's setting (empty without one).
 include!(concat!(env!("OUT_DIR"), "/extern_builtins.rs"));
+
+/// After every builtin (the dllexport wrapper's end): THESEUS_UCSNAP's sampling of real states
+/// for the differential test (ucdiff.rs); one relaxed load when off.
+#[inline(always)]
+pub fn ucsnap(ctx: &mut runtime::Context, return_addr: u32) {
+    kernel32::flush_last_error(ctx);
+    #[cfg(target_os = "linux")]
+    if ucdiff::SNAP_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        ucdiff::snap(ctx, return_addr);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ctx, return_addr);
+}
 
 /// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may
 /// repeat names of DYNAMIC_EXPORTS: an extern module standing in for a winapi DLL).
@@ -221,6 +371,11 @@ pub fn is_extern_export(dll: &str, func: &str) -> bool {
 
 // Every builtin with what its body is (`EXPORT_KINDS`), from build.rs.
 include!(concat!(env!("OUT_DIR"), "/export_kinds.rs"));
+// Every builtin with its entry (`BUILTIN_TABLE`), from build.rs: only for hosts that load
+// programs at run time (win32/pe-interp), so a translated program doesn't link all of them.
+// Unit tests have it too: the wtrace replay (wtrace_replay.rs) calls builtins by name.
+#[cfg(any(test, feature = "builtin-table"))]
+include!(concat!(env!("OUT_DIR"), "/builtin_table.rs"));
 
 /// What a builtin's body is (`EXPORT_KINDS`; the `<func>_STUB` constant `#[dllexport]` emits
 /// beside each function, see win32-derive's `stub_kind`).
@@ -239,9 +394,11 @@ pub mod stub_kind {
     pub const PARTIAL_STUB: u8 = 5;
     /// `panic!` on some path of an otherwise implemented body.
     pub const PARTIAL_PANIC: u8 = 6;
-    /// The body ignores all of its arguments (each named `_...`, `this` included) and returns a
-    /// constant, without a stub macro: accepts the call and does nothing (DirectSound 3D's
-    /// methods before they were implemented). A heuristic: counted (faked.rs), never fatal.
+    /// The body ignores all of its arguments (`this` included) and returns a constant, without a
+    /// stub macro: accepts the call and does nothing (DirectSound 3D's methods before they were
+    /// implemented). Logging, `if tracing() { .. }` blocks and forwarding branches
+    /// (`if gl::active() { ..; return; }`, counted only when the call falls through) are set
+    /// aside first (win32-derive ignores_args). A heuristic: counted (faked.rs).
     pub const IGNORES: u8 = 7;
     /// IGNORES returning a failure code (E_NOTIMPL...): the program sees the refusal.
     pub const IGNORES_FAILS: u8 = 8;
@@ -266,6 +423,78 @@ pub mod stub_kind {
     /// --strict-stubs treats as missing. A function with a stub on one path only isn't.
     pub fn is_whole_stub(kind: u8) -> bool {
         matches!(kind, TODO | FAILS | EXPLICIT)
+    }
+}
+
+#[cfg(test)]
+mod bad_input_tests;
+#[cfg(test)]
+mod wtrace_replay;
+#[cfg(test)]
+mod export_kinds_tests {
+    /// Every `#[win32_derive::dllexport]` function is in EXPORT_KINDS (and so in BUILTIN_TABLE
+    /// and GetProcAddress's view). Issue 171: a comment between the attribute and `pub fn` hid
+    /// glFogfv and IDirectInputDevice::Acquire from build.rs's scan. This scan is a different
+    /// one: line by line, the first line after the attribute that isn't another attribute, a
+    /// comment or blank names the function.
+    #[test]
+    fn every_dllexport_is_listed() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src.clone()];
+        let mut missing = vec![];
+        let mut seen = 0;
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                if p.extension().is_none_or(|x| x != "rs") {
+                    continue;
+                }
+                let rel = p.strip_prefix(&src).unwrap();
+                let top = rel
+                    .iter()
+                    .next()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace(".rs", "");
+                let text = std::fs::read_to_string(&p).unwrap();
+                let lines: Vec<&str> = text.lines().collect();
+                for (i, l) in lines.iter().enumerate() {
+                    if !l.trim_start().starts_with("#[win32_derive::dllexport") {
+                        continue;
+                    }
+                    let Some(def) = lines[i + 1..]
+                        .iter()
+                        .map(|l| l.trim())
+                        .find(|l| !l.is_empty() && !l.starts_with("#[") && !l.starts_with("//"))
+                    else {
+                        continue;
+                    };
+                    let Some(name) = def
+                        .split("fn ")
+                        .nth(1)
+                        .and_then(|r| r.split(|c: char| c == '(' || c == '<').next())
+                    else {
+                        continue;
+                    };
+                    seen += 1;
+                    let listed = super::EXPORT_KINDS.iter().any(|(k, _)| {
+                        k.starts_with(&format!("{top}::")) && k.ends_with(&format!("::{name}"))
+                    });
+                    if !listed {
+                        missing.push(format!("{}:{} {name}", rel.display(), i + 1));
+                    }
+                }
+            }
+        }
+        assert!(seen > 500, "scanned only {seen} builtins");
+        assert!(
+            missing.is_empty(),
+            "builtins missing from EXPORT_KINDS: {missing:#?}"
+        );
     }
 }
 
@@ -480,17 +709,43 @@ pub(crate) mod test_util {
         Cont(ret, 0)
     }
 
-    /// Guest callbacks for tests (`CALLBACK_A`, `CALLBACK_B`): stdcall functions of five
-    /// arguments (as LPTIMECALLBACK) that run the thread's ON_CALLBACK with their address and
-    /// arguments, then return.
+    /// Guest callbacks for tests: each runs the thread's ON_CALLBACK with its address and the
+    /// first five stack slots above the return address, then returns as its convention does.
+    /// The set is complete, so branches never add to it (issue 0761: the callbacks each branch
+    /// added here conflicted four times in one night): CALLBACK_0 ..= CALLBACK_8 are stdcall
+    /// callbacks of that many arguments (they pop them), CALLBACK_C is a cdecl one (it pops only
+    /// its return address), and CALLBACK_A and CALLBACK_B are two distinct stdcall callbacks of
+    /// five arguments (as LPTIMECALLBACK), for tests that tell two callbacks apart. Their
+    /// addresses come from callback_addr, below.
     pub const CALLBACK_A: u32 = 0x1100;
     pub const CALLBACK_B: u32 = 0x1200;
+    pub const CALLBACK_C: u32 = 0x1400;
+    pub const CALLBACK_0: u32 = callback_addr(0);
+    pub const CALLBACK_1: u32 = callback_addr(1);
+    pub const CALLBACK_2: u32 = callback_addr(2);
+    pub const CALLBACK_3: u32 = callback_addr(3);
+    pub const CALLBACK_4: u32 = callback_addr(4);
+    pub const CALLBACK_5: u32 = callback_addr(5);
+    pub const CALLBACK_6: u32 = callback_addr(6);
+    pub const CALLBACK_7: u32 = callback_addr(7);
+    pub const CALLBACK_8: u32 = callback_addr(8);
+    /// The address of the stdcall callback of `n` arguments. 4, 1 and 3 keep the addresses they
+    /// had before the set was made complete (0x1300, 0x1500, 0x1600); the rest are 0x2000 + n
+    /// pages of 0x100.
+    pub const fn callback_addr(n: u32) -> u32 {
+        match n {
+            4 => 0x1300,
+            1 => 0x1500,
+            3 => 0x1600,
+            _ => 0x2000 + n * 0x100,
+        }
+    }
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
             const { std::cell::RefCell::new(None) };
     }
-    fn callback(ctx: &mut Context, addr: u32) -> Cont {
+    fn callback_n(ctx: &mut Context, addr: u32, nargs: u32) -> Cont {
         let esp = ctx.cpu.regs.esp;
         let args = std::array::from_fn(|i| ctx.memory.read::<u32>(esp + 4 + 4 * i as u32));
         let mut f = ON_CALLBACK.with(|c| c.borrow_mut().take());
@@ -498,22 +753,71 @@ pub(crate) mod test_util {
             f(ctx, addr, args);
         }
         ON_CALLBACK.with(|c| *c.borrow_mut() = f);
-        ctx.cpu.regs.esp += 4 + 20; // the return address (to the host) and the arguments
+        ctx.cpu.regs.esp += 4 + 4 * nargs; // the return address (to the host) and the arguments
         Cont(ret, 0)
     }
-    fn callback_a(ctx: &mut Context) -> Cont {
-        callback(ctx, CALLBACK_A)
+    /// The callback at ADDR, popping NARGS arguments.
+    fn callback_at<const ADDR: u32, const NARGS: u32>(ctx: &mut Context) -> Cont {
+        callback_n(ctx, ADDR, NARGS)
     }
-    fn callback_b(ctx: &mut Context) -> Cont {
-        callback(ctx, CALLBACK_B)
+    fn return_from_x86(ctx: &mut Context) -> Cont {
+        ctx.return_from_x86()
     }
-    static BLOCKS: [(u32, ContFn); 3] = [
+    /// In address order, as the code map's binary-search fallback needs (issue 0767).
+    static BLOCKS: [(u32, ContFn); 14] = [
         (RET, ret),
-        (CALLBACK_A, callback_a),
-        (CALLBACK_B, callback_b),
+        (CALLBACK_A, callback_at::<CALLBACK_A, 5>),
+        (CALLBACK_B, callback_at::<CALLBACK_B, 5>),
+        (CALLBACK_4, callback_at::<CALLBACK_4, 4>),
+        (CALLBACK_C, callback_at::<CALLBACK_C, 0>),
+        (CALLBACK_1, callback_at::<CALLBACK_1, 1>),
+        (CALLBACK_3, callback_at::<CALLBACK_3, 3>),
+        (CALLBACK_0, callback_at::<CALLBACK_0, 0>),
+        (CALLBACK_2, callback_at::<CALLBACK_2, 2>),
+        (CALLBACK_5, callback_at::<CALLBACK_5, 5>),
+        (CALLBACK_6, callback_at::<CALLBACK_6, 6>),
+        (CALLBACK_7, callback_at::<CALLBACK_7, 7>),
+        (CALLBACK_8, callback_at::<CALLBACK_8, 8>),
+        // Where host::call_guest's calls return to (as a program's code map has it): function
+        // mode's enter_func looks the return address up.
+        (runtime::RETURN_FROM_X86_ADDR32, return_from_x86),
     ];
 
+    #[test]
+    fn callbacks_are_distinct_and_pop_their_arguments() {
+        let addrs: Vec<u32> = BLOCKS.iter().map(|b| b.0).collect();
+        // Strictly increasing: in address order (issue 0767) and no two at one address.
+        assert!(
+            addrs.windows(2).all(|w| w[0] < w[1]),
+            "BLOCKS not in strictly increasing address order: {addrs:x?}"
+        );
+        for n in 0..=8u32 {
+            let mut ctx = context();
+            push_call(&mut ctx, &[1, 2, 3, 4, 5, 6, 7, 8][..n as usize]);
+            let before = ctx.cpu.regs.esp;
+            let (_, f) = BLOCKS.iter().find(|b| b.0 == callback_addr(n)).unwrap();
+            f(&mut ctx);
+            assert_eq!(ctx.cpu.regs.esp, before + 4 + 4 * n, "CALLBACK_{n}");
+        }
+        let mut ctx = context();
+        push_call(&mut ctx, &[1, 2]);
+        let before = ctx.cpu.regs.esp;
+        let (_, f) = BLOCKS.iter().find(|b| b.0 == CALLBACK_C).unwrap();
+        f(&mut ctx);
+        assert_eq!(
+            ctx.cpu.regs.esp,
+            before + 4,
+            "CALLBACK_C pops only its return address"
+        );
+    }
+
     pub fn context() -> Context {
+        context_with(0x10000)
+    }
+
+    /// context() over `size` bytes of guest memory (tests whose builtins allocate more, such as
+    /// the wtrace replay's DirectDraw and Direct3D objects).
+    pub fn context_with(size: usize) -> Context {
         // Builtins may reach the host (winmm's timers read its clock): headless, with SDL's
         // dummy drivers, so a test never opens a window or audio device on the desktop.
         static HEADLESS: std::sync::Once = std::sync::Once::new();
@@ -523,7 +827,7 @@ pub(crate) mod test_util {
             std::env::set_var("SDL_AUDIODRIVER", "dummy");
         });
         crate::trace::init("");
-        let mut mem = Memory::leak_new(0x10000);
+        let mut mem = Memory::leak_new(size);
         mem.null_page = false;
         let mut ctx = Context::new(CPU::default(), 0, 1, mem, &BLOCKS, &[]);
         ctx.cpu.regs.esp = STACK;
@@ -536,11 +840,16 @@ pub(crate) mod test_util {
     /// host, which belongs to the first thread that used it (SDL is single-threaded), where the
     /// other tests' threads would interfere. Headless, as context().
     pub fn in_own_process(test: &str, f: impl FnOnce()) {
+        in_own_process_output(test, f);
+    }
+
+    /// in_own_process, returning the child's output (stdout then stderr; empty in the child).
+    pub fn in_own_process_output(test: &str, f: impl FnOnce()) -> String {
         const VAR: &str = "THESEUS_OWN_PROCESS_TEST";
         let test = test.strip_prefix("winapi::").unwrap_or(test);
         if std::env::var(VAR).as_deref() == Ok(test) {
             f();
-            return;
+            return String::new();
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([test, "--exact", "--test-threads=1", "--nocapture"])
@@ -559,6 +868,7 @@ pub(crate) mod test_util {
             out.status.success() && text.contains("1 passed"),
             "{test}, in its own process:\n{text}"
         );
+        text
     }
 
     /// Push a stdcall/cdecl call's arguments (in order) and the return address, as a caller
