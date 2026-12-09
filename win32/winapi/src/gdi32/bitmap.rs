@@ -78,6 +78,7 @@ pub fn StretchBlt(
         );
         return true;
     }
+    // provenance: wine-informed dlls/win32u/bitblt.c NtGdiStretchBlt
     // Wine: dlls/win32u/bitblt.c NtGdiStretchBlt: what is drawn where, as stretch_wine.rs's
     // port of Wine's visible rectangles, copy-or-stretch choice and stretch walk lays it out.
     let Some(plan) = plan(

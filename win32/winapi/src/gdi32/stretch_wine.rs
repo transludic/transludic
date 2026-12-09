@@ -175,6 +175,16 @@ pub(super) fn plan(
             let mut d = a.dst_vis.0;
             while d < a.dst_vis.1 {
                 let s = a.src_vis.0.saturating_add(d.saturating_sub(a.dst_vis.0));
+                if s >= a.src_vis.1 {
+                    // copy_rect's extent is the (widened) destination's, so Wine reads on past
+                    // the source's visible range: past the row's end into the next row's first
+                    // pixels (probe trim_copy_overread), or past the bitmap. Not read here.
+                    crate::faked::faked!(
+                        "gdi32",
+                        "StretchBlt trimmed to a copy: the pixels Wine reads past the source's visible range (the next row's) are left"
+                    );
+                    break;
+                }
                 if let (Ok(dst), Ok(src)) = (u32::try_from(d), u32::try_from(s))
                     && src < size
                 {

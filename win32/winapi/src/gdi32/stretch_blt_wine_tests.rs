@@ -219,8 +219,8 @@ fn stretch_blt_clipping_as_wine() {
                     .write::<u32>(sbits + i * 4, 0x0001_0000 * (i / 16 + 1) + i % 16 + 1);
             }
             let case = |ctx: &mut Context,
-                            name: &str,
-                            [xd, yd, wd, hd, xs, ys, ws, hs]: [i32; 8]| {
+                        name: &str,
+                        [xd, yd, wd, hd, xs, ys, ws, hs]: [i32; 8]| {
                 assert!(crate::guest::write_bytes(
                     &mut ctx.memory,
                     dbits,
@@ -252,6 +252,29 @@ fn stretch_blt_clipping_as_wine() {
             case(ctx, "one_from_left_of_bitmap", [0, 0, 1, 1, -1, 0, 2, 1]);
             case(ctx, "one_from_left_of_bitmap2", [3, 3, 1, 1, -1, 0, 3, 1]);
             case(ctx, "equal_from_left_of_bitmap", [0, 0, 2, 1, -1, 0, 2, 1]);
+            // Wine's copy reads past the source's visible range into the next row (its dst 1 is
+            // 00020001); ours leaves that pixel (faked: a read outside what the program named).
+            {
+                let want = probe("trim_copy_overread");
+                assert!(want.ends_with("px=0:00010010,1:00020001,"), "{want}");
+                assert!(crate::guest::write_bytes(
+                    &mut ctx.memory,
+                    dbits,
+                    &[0; 1024]
+                ));
+                let r = gdi32::StretchBlt(ctx, dst, 0, 0, 2, 1, src, 15, 0, 2, 2, 0x00cc_0020);
+                assert!(r);
+                assert_eq!(
+                    ctx.memory.read::<u32>(dbits),
+                    0x0001_0010,
+                    "trim_copy_overread dst 0"
+                );
+                assert_eq!(
+                    ctx.memory.read::<u32>(dbits + 4),
+                    0,
+                    "trim_copy_overread dst 1 (faked)"
+                );
+            }
 
             let r = gdi32::SetStretchBltMode(ctx, dst, gdi32::WHITEONBLACK);
             assert_eq!(format!("ret={r}"), probe("setmode_whiteonblack"));

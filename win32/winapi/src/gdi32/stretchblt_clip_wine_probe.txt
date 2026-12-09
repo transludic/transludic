@@ -1,5 +1,5 @@
 # wine: wine-12.0-rc1
-# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7B740000: builtin
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7B6C0000: builtin
 mirror_shrink_overhang ret=1 px=3:00010002,
 mirror_shrink_overhang_wide ret=1 px=1:00010000,2:0001000c,3:00010008,4:00010008,5:00010006,6:00010004,7:00010002,
 mirror_dst_off_bitmap ret=1 px=
@@ -9,6 +9,7 @@ mirror_dst_neg_overhang ret=1 px=3:00010000,
 one_from_left_of_bitmap ret=1 px=0:00010001,
 one_from_left_of_bitmap2 ret=1 px=51:00010001,
 equal_from_left_of_bitmap ret=1 px=1:00010001,
+trim_copy_overread ret=1 px=0:00010010,1:00020001,
 setmode_whiteonblack ret=1
 or_shrink ret=1 px=0:00010003,1:00010007,
 or_shrink_v ret=1 px=0:00030001,16:00070001,
