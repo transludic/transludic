@@ -1,5 +1,6 @@
 //! Interface for the host environment, for APIs like "create window" or "play sound".
 //! Implemented using SDL or web technologies.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![cfg_attr(
     all(target_family = "wasm", feature = "wasm_worker"),

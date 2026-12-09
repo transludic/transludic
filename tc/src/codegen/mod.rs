@@ -903,6 +903,7 @@ regs.esp = {stack_pointer:#x};
                         module.psp_segment
                     ));
 
+                    // provenance: other-GPL-2.0-or-later DOSBox (initial register values observed in DOSBox; no local copy) (GPL-2.0-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
                     self.line(
                         "
                         // arbitrary values, matching dosbox

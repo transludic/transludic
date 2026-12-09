@@ -214,6 +214,7 @@ pub fn free(ctx: &mut Context) {
     }
 }
 
+// provenance: other-GPL-2.0-or-later DOSBox INT 21h AH=4Ah behaviour (no local copy) (GPL-2.0-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Resize memory (RBIL INT 21/AH=4Ah): the block at ES to BX paragraphs, in place; 08h with
 /// BX = the most it can have if the memory after it is in use, 09h if ES isn't a block.
 pub fn resize(ctx: &mut Context) {
@@ -262,6 +263,7 @@ fn mz(buf: &[u8]) -> Option<Mz> {
     })
 }
 
+// provenance: other-GPL-2.0-or-later DOSBox INT 21h AX=4B03h behaviour (no local copy) (GPL-2.0-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Load overlay (RBIL INT 21/AX=4B03h): DS:DX the file, ES:BX the parameter block (WORD the
 /// segment to load at, WORD the relocation factor). An MZ file's load image goes there, its
 /// relocations adjusted by the factor; another file is loaded whole, as it is. A missing file
