@@ -126,6 +126,7 @@ fn parse_template(bytes: &[u8]) -> Option<Template> {
         r.skip(usize::from(extra))?;
         // #128 is BUTTON.
         if class.eq_ignore_ascii_case("#128") || class.eq_ignore_ascii_case("button") {
+            // provenance: wine-informed dlls/user32/dialog.c DIALOG_CreateControls32 (LGPL-2.1-or-later)
             // Each later default push button takes over from the one before (Wine:
             // dlls/user32/dialog.c:289-297 DIALOG_CreateControls32 sets the earlier back to
             // BS_PUSHBUTTON, and idResult to the new one's id).

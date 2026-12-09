@@ -1446,6 +1446,7 @@ mod dpl {
         if ansi {
             let session = ctx.memory.read::<u32>(conn.wrapping_add(8));
             if session == 0 || ctx.memory.read::<u32>(session) != SESSIONDESC2_SIZE {
+                // provenance: wine-informed dlls/dplayx/dplobby.c IDirectPlayLobby3AImpl_SetConnectionSettings (LGPL-2.1-or-later)
                 // Wine's retry has made the application lobbied already (dplobby.c:1062-1067,
                 // DPLAYX_CreateLobbyApplication), with no settings, before this check fails
                 // (dplayx_global.c:917-930).
@@ -1695,6 +1696,7 @@ mod dpl {
         })
     }
 
+    // provenance: wine-informed dlls/dplayx/dplayx_global.c DPLAYX_CopyConnStructA (LGPL-2.1-or-later)
     /// `N` bytes of guest memory at `at`, None where they aren't all there (Wine would fault).
     fn guest_array<const N: usize>(ctx: &Context, at: u32) -> Option<[u8; N]> {
         crate::guest::bytes(&ctx.memory, at, N).and_then(|b| <[u8; N]>::try_from(b).ok())

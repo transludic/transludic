@@ -189,6 +189,7 @@ pub mod IDirectInput8 {
     }
 
     /// ULONG ()
+    // provenance: wine-informed dlls/dinput/dinput.c dinput8_Release (LGPL-2.1-or-later)
     // Wine: dlls/dinput/dinput.c dinput8_Release (the object goes with its last reference)
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {

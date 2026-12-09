@@ -408,6 +408,7 @@ fn rebuild_backend(ctx: &mut Context, width: u32, height: u32) -> bool {
     true
 }
 
+// provenance: wine-informed dlls/d3d9/device.c reset_enum_callback (LGPL-2.1-or-later)
 /// The resources that would make Wine fail a Reset (D3DERR_INVALIDCALL): alive D3DPOOL_DEFAULT
 /// textures, program-made surfaces and buffers (not the device's own: back buffers, the automatic
 /// depth buffer; not a texture's levels, counted with their texture). Wine also refuses while
