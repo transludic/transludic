@@ -180,6 +180,7 @@ fn setup_sized(size: u32) -> Context {
         IDirectDrawClipper::VTABLE = 0x812c;
         IDirect3D::VTABLE = 0x8200;
         IDirect3D2::VTABLE = 0x8204;
+        IDirect3D3::VTABLE = 0x8230;
         IDirect3DDevice::VTABLE = 0x8208;
         IDirect3DDevice2::VTABLE = 0x820c;
         IDirect3DExecuteBuffer::VTABLE = 0x8210;
@@ -1646,6 +1647,46 @@ fn probe_device1(r: &mut Rec, ctx: &mut Context, dd: u32) {
     IDirect3D::Release(ctx, d3d1);
 }
 
+fn probe_d3d3(r: &mut Rec, ctx: &mut Context, dd: u32) {
+    r.n("d3d3.dd_ref_before", dd_ref(ctx, dd));
+    let iid = set_iid(ctx, "IID_IDirect3D3");
+    w32(ctx, OUT, 0);
+    r.p("d3d3.QI", IDirectDraw::QueryInterface(ctx, dd, iid, OUT) as u32);
+    let d3d3 = r32(ctx, OUT);
+    if d3d3 == 0 {
+        return;
+    }
+    r.n("d3d3.dd_ref_after", dd_ref(ctx, dd));
+    r.n("d3d3.AddRef", IDirect3D3::AddRef(ctx, d3d3));
+    r.n("d3d3.Release", IDirect3D3::Release(ctx, d3d3));
+    let iid = set_iid(ctx, "IID_IDirect3D");
+    w32(ctx, OUT, 0);
+    r.p("d3d3.QI.d3d1", IDirect3D3::QueryInterface(ctx, d3d3, iid, OUT));
+    let unk = r32(ctx, OUT);
+    if unk != 0 {
+        IDirect3D::Release(ctx, unk);
+    }
+    let iid = set_iid(ctx, "IID_IDirectDraw");
+    w32(ctx, OUT, 0);
+    r.p("d3d3.QI.dd", IDirect3D3::QueryInterface(ctx, d3d3, iid, OUT));
+    let unk = r32(ctx, OUT);
+    r.line("d3d3.QI.dd.same", ((unk == dd) as u32).to_string());
+    if unk != 0 {
+        IDirectDraw::Release(ctx, unk);
+    }
+    r.p("d3d3.CreateMaterial.outer", IDirect3D3::CreateMaterial(ctx, d3d3, OUT, d3d3));
+    r.p("d3d3.CreateMaterial", IDirect3D3::CreateMaterial(ctx, d3d3, OUT, 0));
+    let m3 = r32(ctx, OUT);
+    r.n("d3d3.m3.Release", IDirect3DMaterial3::Release(ctx, m3));
+    r.p("d3d3.CreateViewport", IDirect3D3::CreateViewport(ctx, d3d3, OUT, 0));
+    let vp = r32(ctx, OUT);
+    r.n("d3d3.vp.Release", IDirect3DViewport3::Release(ctx, vp));
+    r.p("d3d3.EnumDevices.null", IDirect3D3::EnumDevices(ctx, d3d3, 0, 0));
+    r.p("d3d3.EvictManagedTextures", IDirect3D3::EvictManagedTextures(ctx, d3d3));
+    r.n("d3d3.Release.final", IDirect3D3::Release(ctx, d3d3));
+    r.n("d3d3.dd_ref_end", dd_ref(ctx, dd));
+}
+
 /// The whole probe, in its order (its objects' handles and references carry from one part to
 /// the next, as in Wine).
 #[test]
@@ -1664,6 +1705,7 @@ fn d3dim_as_wine() {
         probe_device2(&mut r, ctx, dd);
         probe_device1(&mut r, ctx, dd);
         probe_render(&mut r, ctx, dd);
+        probe_d3d3(&mut r, ctx, dd);
         r.n("dd.Release.final", IDirectDraw::Release(ctx, dd));
         r.check();
     });

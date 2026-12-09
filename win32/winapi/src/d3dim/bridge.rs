@@ -404,6 +404,15 @@ pub fn present_from_gpu(ctx: &mut Context, this: u32) -> bool {
     if m.kind != Kind::RenderTarget {
         return false;
     }
+    // THESEUS_SHOT_DIR (headless runs' screenshots, taken from the guest copy as ddraw presents
+    // it): read GL's frame back and let ddraw present it, so the shots show the 3D frames. A
+    // debugging mode only: every frame is then a read-back, and the counters show it.
+    static SHOTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SHOTS.get_or_init(|| std::env::var_os("THESEUS_SHOT_DIR").is_some()) {
+        before_cpu_read(ctx, this);
+        FRAMES.fetch_add(1, Relaxed);
+        return false;
+    }
     // A guest copy written since (2D over the 3D frame) goes up first: one upload, and the
     // frame is shown by one presenter.
     let Some(m) = before_gpu_use(ctx, this, Kind::RenderTarget) else {
@@ -453,6 +462,7 @@ pub fn to_dd(hr: u32) -> crate::ddraw::types::DD {
         E_NOINTERFACE => DD::E_NOINTERFACE,
         DDERR_INVALIDPARAMS => DD::ERR_INVALIDPARAMS,
         DDERR_INVALIDCAPS => DD::ERR_INVALIDCAPS,
+        DDERR_INVALIDPIXELFORMAT => DD::ERR_INVALIDPIXELFORMAT,
         DDERR_OUTOFMEMORY => DD::ERR_OUTOFMEMORY,
         DDERR_NOPALETTEATTACHED => DD::ERR_NOPALETTEATTACHED,
         D3DERR_SURFACENOTINVIDMEM => DD::D3DERR_SURFACENOTINVIDMEM,
@@ -470,6 +480,7 @@ pub fn ddraw_qi(ctx: &mut Context, _this: u32, riid: u32, out: u32) -> Option<u3
     let version = match guid_name_at(ctx, riid)? {
         "IID_IDirect3D" => 1,
         "IID_IDirect3D2" => 2,
+        "IID_IDirect3D3" => 3,
         _ => return None,
     };
     Some(super::d3d::query(ctx, version, out))

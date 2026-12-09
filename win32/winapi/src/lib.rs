@@ -281,6 +281,7 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // so no other program's builtins renumber).
     ("d3dim", d3dim::IDirect3D::EXPORTS),
     ("d3dim", d3dim::IDirect3D2::EXPORTS),
+    ("d3dim", d3dim::IDirect3D3::EXPORTS),
     ("d3dim", d3dim::IDirect3DDevice::EXPORTS),
     ("d3dim", d3dim::IDirect3DDevice2::EXPORTS),
     ("d3dim", d3dim::IDirect3DExecuteBuffer::EXPORTS),

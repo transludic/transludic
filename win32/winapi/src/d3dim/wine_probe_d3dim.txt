@@ -1,5 +1,5 @@
 # wine: wine-12.0-rc1
-# ddraw: build_module Loaded L"C:\\windows\\system32\\ddraw.dll" at 7AC00000: builtin
+# ddraw: build_module Loaded L"C:\\windows\\system32\\ddraw.dll" at 7AC60000: builtin
 dd.SetCooperativeLevel 0
 dd.AddRef 2
 dd.Release 1
@@ -349,4 +349,21 @@ dp.v 0 0x8 0x200 0x8 0x200 0x200 0x8
 dp.begin.Begin 0
 dp.begin.End 0
 dp.begin 0 0xb904 0x200 0x200 0x200 0x200 0x4c45
+d3d3.dd_ref_before 1
+d3d3.QI 0
+d3d3.dd_ref_after 2
+d3d3.AddRef 3
+d3d3.Release 2
+d3d3.QI.d3d1 0
+d3d3.QI.dd 0
+d3d3.QI.dd.same 1
+d3d3.CreateMaterial.outer 0x80040110
+d3d3.CreateMaterial 0
+d3d3.m3.Release 0
+d3d3.CreateViewport 0
+d3d3.vp.Release 0
+d3d3.EnumDevices.null 0x80070057
+d3d3.EvictManagedTextures 0
+d3d3.Release.final 1
+d3d3.dd_ref_end 1
 dd.Release.final 0

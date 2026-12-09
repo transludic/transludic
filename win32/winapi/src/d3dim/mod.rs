@@ -60,7 +60,7 @@ mod texture;
 mod vertex;
 mod viewport;
 
-pub use d3d::{IDirect3D, IDirect3D2};
+pub use d3d::{IDirect3D, IDirect3D2, IDirect3D3};
 pub use device::{IDirect3DDevice, IDirect3DDevice2};
 pub use execbuf::IDirect3DExecuteBuffer;
 pub use light::IDirect3DLight;
@@ -358,6 +358,7 @@ pub struct State {
     /// IDirect3D and IDirect3D2 interface pointers of the DirectDraw object.
     pub d3d1: u32,
     pub d3d2: u32,
+    pub d3d3: u32,
     pub objs: HashMap<u32, Obj>,
     pub devices: HashMap<u32, Device>,
     pub viewports: HashMap<u32, Viewport>,
