@@ -2541,6 +2541,7 @@ pub mod IDirectSoundBuffer {
         let was_playing = buffer.playing;
         buffer.playing = false;
         buffer.trace.stops += 1;
+        // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_Stop
         // Wine: buffer.c IDirectSoundBufferImpl_Stop -> DSOUND_CheckEvent(This, 0, 0): a buffer
         // that was playing signals its DSBPN_OFFSETSTOP events.
         let stops: Vec<u32> = if was_playing {
@@ -3177,6 +3178,7 @@ mod tests {
     /// before the mixer comes back to the half the program refills once the cursor leaves it.
     /// The events a mix passes, by Wine's DSOUND_CheckEvent: offsets in [pos, pos + len),
     /// wrapping round the buffer; DSBPN_OFFSETSTOP ones never (Stop signals those).
+    // provenance: wine-informed dlls/dsound/mixer.c DSOUND_CheckEvent; dlls/dsound/tests/dsound.c test_notify
     // Wine: dlls/dsound/mixer.c DSOUND_CheckEvent; dlls/dsound/tests/dsound.c test_notify
     // (offsets 0 and half the buffer, both signalled as it plays round)
     #[test]
