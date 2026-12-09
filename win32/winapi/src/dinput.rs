@@ -6,6 +6,7 @@
 //!
 //! Device state comes from the shared input state in user32, which the host
 //! message pump keeps up to date; see user32::input.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::{collections::HashMap, sync::Mutex};
 

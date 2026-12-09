@@ -8,6 +8,7 @@
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! kernel32 functions of the newer (Vista/7-era) CRT and SDL2, and file mappings: what Warcraft
 //! II Remastered's statically linked MSVC 14.38 CRT, SDL 2.30.1 and Storm call.
@@ -48,6 +49,7 @@ pub fn InitializeSListHead(ctx: &mut Context, ListHead: u32) {
     ctx.memory.write::<u64>(ListHead, 0);
 }
 
+// provenance: wine-informed dlls/ntdll/sync.c RtlInterlockedPushEntrySList (lines 1076-1102, 32-bit branch) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Pushes `ListEntry` and returns the previous first entry. A 64-bit compare-and-swap of the
 /// whole header, as Windows does it, so it stays atomic against guest code doing its own
 /// cmpxchg8b on the header and against threads running in parallel; the depth and the sequence
@@ -68,6 +70,7 @@ pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u3
     }
 }
 
+// provenance: wine-data dlls/ntdll/unix/system.c init_shared_data_cpuinfo (lines 549-571) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IsProcessorFeaturePresent: what the program's own `cpuid` says, as Wine derives the
 /// features from CPUID: the runtime's cpuid (a Pentium II: FPU, TSC, MMX), or with the x64
 /// feature, which programs translated with tc --sse are built with, cpuid_sse2 (adds CX8, CMOV,
@@ -597,10 +600,10 @@ const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_SHARING_VIOLATION: u32 = 32;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
+// provenance-begin: wine-port dlls/kernelbase/file.c GetTempFileNameW (lines 2466-2520) (LGPL-2.1-or-later)
 /// The last number a name was made from (Wine's `static UINT last`).
 static LAST_TEMP: Mutex<u32> = Mutex::new(0);
 
-// provenance: wine-port dlls/kernelbase/file.c [GetTempFileNameW] (LGPL-2.1-or-later)
 /// GetTempFileName's name and number, or 0 with the last error set.
 // Wine: dlls/kernelbase/file.c GetTempFileNameW: the directory must exist (else
 // ERROR_DIRECTORY); a '\' is added if missing; at most 3 prefix characters; a nonzero unique
@@ -657,6 +660,7 @@ fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
         }
     }
 }
+// provenance-end
 
 // Wine: dlls/kernelbase/file.c GetTempFileNameA (GetTempFileNameW on the converted strings;
 // a NULL path or buffer is ERROR_INVALID_PARAMETER, a NULL prefix is none).
@@ -1145,6 +1149,7 @@ mod temp_tests {
         Ptr::new(at)
     }
 
+    // provenance: wine-data dlls/kernel32/tests/path.c test_GetTempFileNameA section (lines 355-386) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Wine's GetTempFileName contract (dlls/kernelbase/file.c; checks from Wine's
     /// dlls/kernel32/tests/path.c test_GetTempFileNameA and test_GetTempPathW): GetTempPath's
     /// directory exists; a nonzero unique only names "<dir>\<3 prefix chars><HEX>.tmp" and

@@ -11,6 +11,7 @@
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! D3DXLoadSurfaceFromMemory and D3DXSaveSurfaceToFileA, Wine's (dlls/d3dx9_36/surface.c,
 //! d3dx_helpers.c d3dx_save_pixels_to_memory, util.c) over pixel.rs.
@@ -144,6 +145,7 @@ pub(super) fn handle_load_filter(filter: u32) -> Result<u32, u32> {
     }
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c get_aligned_rect (lines 3390-3403) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c get_aligned_rect: out to whole blocks, not past the surface.
 pub(super) fn aligned_rect(r: [i32; 4], w: u32, h: u32, d: &Desc) -> [i32; 4] {
     let (bw, bh) = (d.bw as i32, d.bh as i32);
@@ -163,6 +165,7 @@ pub(super) fn aligned_rect(r: [i32; 4], w: u32, h: u32, d: &Desc) -> [i32; 4] {
     a
 }
 
+// provenance: wine-port dlls/d3dx9_36/surface.c d3dx_load_surface_from_memory dst_rect check (lines 293-295) and D3DXSaveSurfaceToFileInMemory (same expression) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine's rect check for a surface (LONG against UINT compares unsigned, as in C).
 pub(super) fn rect_invalid(r: [i32; 4], w: u32, h: u32) -> bool {
     r[0] > r[2] || r[2] as u32 > w || r[1] > r[3] || r[3] as u32 > h || r[0] < 0 || r[1] < 0
@@ -188,6 +191,7 @@ pub(super) enum Source<'a> {
     Host(&'a Px),
 }
 
+// provenance: wine-port dlls/d3dx9_36/surface.c d3dx_load_surface_from_memory (lines 266-326) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/surface.c d3dx_load_surface_from_memory (after the export's checks).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_surface_from_memory(
@@ -370,6 +374,7 @@ pub fn D3DXLoadSurfaceFromMemory(
     hr
 }
 
+// provenance-begin: wine-data/fact include/d3dx9tex.h; dlls/d3dx9_36/d3dx_helpers.c DDS defines
 // ---- saving ----
 
 const D3DXIFF_BMP: u32 = 0;
@@ -389,6 +394,7 @@ const DDS_PF_INDEXED: u32 = 0x20;
 const DDS_PF_RGB: u32 = 0x40;
 const DDS_PF_LUMINANCE: u32 = 0x20000;
 const DDS_PF_BUMPLUMINANCE: u32 = 0x40000;
+// provenance-end
 const DDS_PF_BUMPDUDV: u32 = 0x80000;
 
 const fn cc(s: &[u8; 4]) -> u32 {
@@ -456,6 +462,7 @@ pub(super) fn dds_pixel_format(id: Id) -> Option<[u32; 7]> {
     Some(pf)
 }
 
+// provenance-begin: wine-port dlls/d3dx9_36/d3dx_helpers.c d3dx_init_dds_header (lines 547-590) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_init_dds_header for a 2D texture of one level, with its 'DDS ' signature: 128
 /// bytes.
 pub(super) fn dds_header(id: Id, size: [u32; 3]) -> Vec<u8> {
@@ -507,7 +514,9 @@ pub(super) fn dds_header_ex(id: Id, size: [u32; 3], mips: u32, cube: bool) -> Ve
     words.extend([caps, caps2, 0, 0, 0]);
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
+// provenance-end
 
+// provenance-begin: wine-data dlls/d3dx9_36/d3dx_helpers.c tga/png/jpg/bmp_save_pixel_formats and unimplemented_bmp_save_pixel_formats (lines 752-800) (LGPL-2.1-or-later)
 const TGA_FORMATS: &[Id] = &[Id::B8G8R8, Id::B8G8R8A8];
 const PNG_FORMATS: &[Id] = &[Id::B8G8R8, Id::B8G8R8A8, Id::R16G16B16A16];
 const JPG_FORMATS: &[Id] = &[Id::B8G8R8];
@@ -540,6 +549,7 @@ const BMP_UNIMPLEMENTED: &[Id] = &[
     Id::B10G10R10A2,
     Id::R10G10B10A2,
 ];
+// provenance-end
 
 // provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [d3dx_get_closest_d3dx_pixel_format_id] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_get_closest_d3dx_pixel_format_id: the format itself if listed, else the best
@@ -605,6 +615,7 @@ fn closest(list: &[Id], id: Id) -> Option<Id> {
     best.map(|(_, id)| id)
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.h format_types_match (lines 372-384) (LGPL-2.1-or-later)
 /// format_types_match (pixel.rs keeps its own private).
 fn types_match_pub(src: &Desc, dst: &Desc) -> bool {
     use pixel::Ct;
@@ -638,6 +649,7 @@ fn rows(px: &Px, row_bytes: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
+// provenance: wine-informed dlls/windowscodecs/bmpencode.c BmpFrameEncode_Commit (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// windowscodecs/bmpencode.c BmpFrameEncode_Commit: BITMAPFILEHEADER, a BITMAPINFOHEADER (with
 /// the 3 masks for 565's BI_BITFIELDS), the palette (P8: 256 entries, alpha 0xff), bottom-up
 /// rows padded to 4 bytes. A8R8G8B8 is written as X8R8G8B8 (d3dx_pixels_save_wic, as native).
@@ -882,6 +894,7 @@ pub(super) fn save_pixels(src: &Px, sd: &Desc, file_format: u32) -> Result<Vec<u
     }
 }
 
+// provenance-begin: wine-port dlls/d3dx9_36/surface.c D3DXSaveSurfaceToFileInMemory (lines 795-876) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/d3dx9_36/surface.c D3DXSaveSurfaceToFileInMemory, the file's bytes: D3DERR_INVALIDCALL for a
 /// NULL surface, a format past D3DXIFF_PFM or an invalid rect; E_NOTIMPL for PPM, HDR and PFM
 /// (Wine's FIXME), an unknown surface format, or an index format without a palette.
@@ -961,6 +974,7 @@ fn save_surface_locked(
     }
     Ok(bytes)
 }
+// provenance-end
 
 /// HRESULT_FROM_WIN32.
 pub(super) fn hresult_from_win32(e: u32) -> u32 {

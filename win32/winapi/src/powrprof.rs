@@ -1,6 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// CANNED_MHZ, power_capabilities, levels restate Wine's test data (found by the provenance review,
+// issue 628 follow-up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/ntdll/unix/system.c:
+//   Copyright 1996-1998 Marcus Meissner
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! powrprof.dll: CallNtPowerInformation, which forwards to ntdll's NtPowerInformation. The
 //! answers are Wine's on a desktop without a battery whose CPU speed it can't read (a browser
 //! exposes neither): Wine's canned 1000 MHz processor and its XP-desktop power capabilities.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -19,11 +28,13 @@ const SIZEOF_POWER_CAPABILITIES: u32 = 76;
 const SIZEOF_BATTERY_STATE: u32 = 32;
 const SIZEOF_PROCESSOR_POWER_INFORMATION: u32 = 24;
 const ES_USER_PRESENT: u32 = 4;
+// provenance: wine-data dlls/ntdll/unix/system.c NtPowerInformation ProcessorInformation (line 4704, cannedMHz; case at 4702) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine's `cannedMHz`, when it can read no frequency.
 const CANNED_MHZ: u32 = 1000;
 /// The processors kernel32's GetSystemInfo reports.
 const CPU_COUNT: u32 = 1;
 
+// provenance: wine-data dlls/ntdll/unix/system.c NtPowerInformation SystemPowerCapabilities (lines 4645-4683) (LGPL-2.1-or-later)
 /// The bytes of SYSTEM_POWER_CAPABILITIES as Wine fills it (offsets per include/winnt.h; the
 /// spare fields, which Wine leaves as they were, zero).
 fn power_capabilities() -> [u8; SIZEOF_POWER_CAPABILITIES as usize] {
@@ -132,6 +143,7 @@ mod tests {
         CallNtPowerInformation(ctx, level, input, 0, out, size)
     }
 
+    // provenance: wine-data dlls/ntdll/unix/system.c NtPowerInformation (lines 4645-4760) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Each level's answer and size checks, as Wine's NtPowerInformation.
     #[test]
     fn levels() {

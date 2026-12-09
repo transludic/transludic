@@ -2,6 +2,7 @@
 //! (Prey's engine, whose id Tech 4 tools link MFC statically): local and global memory sizes
 //! and reallocation, global atoms, private profile strings (no .ini files: the defaults), the
 //! console the engine opens for its log, process quotas, and a few string helpers.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 

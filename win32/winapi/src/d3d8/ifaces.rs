@@ -2,6 +2,7 @@
 //! argument counts were generated from Wine's include/d3d8.h (deusex-web hitmanbm/gen_com.py);
 //! the bodies are written by hand. Most forward to the d3d9 method of the same object, and the
 //! ones that differ from d3d9 cite Wine's dlls/d3d8.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case, unused_variables, clippy::too_many_arguments)]
 

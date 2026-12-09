@@ -1,6 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// netbios follows Wine (found by the provenance review, issue 628 follow-up); the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/netapi32/netbios.c:
+//   Copyright (c) 2003 Juan Lang
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! netapi32.dll: Netbios, which games call to read a network adapter's MAC address (NCBENUM,
 //! NCBRESET, NCBASTAT) for a machine id. A browser page has no NetBIOS adapter: every answer is
 //! Wine's on a machine whose NetBT transport finds no network interface.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -30,6 +39,7 @@ pub fn Netbios(ctx: &mut Context, ncb: u32) -> u32 /* UCHAR, zero-extended */ {
     u32::from(netbios(ctx, ncb))
 }
 
+// provenance: wine-port dlls/netapi32/netbios.c Netbios (lines 785-860), nbEnum (lines 342-367) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 fn netbios(ctx: &mut Context, ncb: u32) -> u8 {
     if ncb == 0 {
         return NRC_INVADDRESS;

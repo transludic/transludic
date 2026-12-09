@@ -5,6 +5,7 @@
 //! all their translated code is reachable through one merged block/function table. Loading a
 //! module (implicitly as an import, or through LoadLibrary) runs its DllMain once, after the
 //! DllMains of the modules it imports.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::sync::Mutex;
 
