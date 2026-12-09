@@ -404,7 +404,8 @@ fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn, seq: &mut SeqState) -
         }
     }
     // Win32 functions' last error; the CRT's (errno is its error channel) isn't compared.
-    if !call.get("fn").str().starts_with("msvcrt!") {
+    // "x": not part of the function's contract (tools/wtrace protos.NOERR), not compared.
+    if !call.get("fn").str().starts_with("msvcrt!") && wine.get("err").str() != "x" {
         let err = crate::kernel32::GetLastError(ctx);
         let got = if err == SENTINEL { None } else { Some(err) };
         let want = wine.get("err").num().map(|n| n as u32);
@@ -422,17 +423,7 @@ fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn, seq: &mut SeqState) -
         for (k, v) in outs {
             let i: usize = k.parse().unwrap();
             let mut bytes = ctx.memory[l.base[i]..][..l.size[i] as usize].to_vec();
-            // Bytes that differ between runs (times, 8.3 names: protos.MASKS) are zeroed, as
-            // tools/wtrace summarise zeroed Wine's.
-            for m in call.get("bufs").arr()[i].get("mask").arr() {
-                let (off, n) = (
-                    m.arr()[0].num().unwrap_or(0.0) as usize,
-                    m.arr()[1].num().unwrap_or(0.0) as usize,
-                );
-                for b in bytes.iter_mut().skip(off).take(n) {
-                    *b = 0;
-                }
-            }
+            apply_mask(&mut bytes, call.get("bufs").arr()[i].get("mask").arr());
             let got = hex(&bytes);
             if got != v.str() {
                 diffs.push(format!("buffer {i}: {got}, Wine {}", v.str()));
@@ -1073,6 +1064,31 @@ fn seq_call_key(unit: &J, call: &J, i: usize) -> String {
     format!("seq:{}#{h:08x}.{i}", shape(call))
 }
 
+/// Zero the bytes that differ between runs or host filesystems, not implementations (times, 8.3
+/// names, a directory's size: tools/wtrace protos.MASKS), as tools/wtrace apply_mask zeroed Wine's.
+/// [off, n] always; [off, n, at, bits] only when the dword at `at` of this buffer has one of `bits`.
+fn apply_mask(bytes: &mut [u8], masks: &[J]) {
+    for m in masks {
+        let m: Vec<usize> = m
+            .arr()
+            .iter()
+            .map(|x| x.num().unwrap_or(0.0) as usize)
+            .collect();
+        let (off, n) = (m[0], m[1]);
+        if let [_, _, at, bits] = m[..] {
+            let word = bytes
+                .get(at..at + 4)
+                .map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+            if word & bits as u32 == 0 {
+                continue;
+            }
+        }
+        for b in bytes.iter_mut().skip(off).take(n) {
+            *b = 0;
+        }
+    }
+}
+
 /// A call's identity in known.txt: its shape (readable) and a hash of its exact function,
 /// buffers and slots (two calls with the same shorthand stay apart).
 fn call_key(call: &J) -> String {
@@ -1401,6 +1417,27 @@ mod known_tests {
     }
 
     #[test]
+    fn directory_size_is_masked_a_files_is_kept() {
+        let masks = parse_json("[[4, 24], [28, 8, 0, 16]]");
+        let find_data = |attrs: u32, size: u32| {
+            // dwFileAttributes at 0, nFileSizeLow at 32, the rest 0xcc.
+            let mut b = attrs.to_le_bytes().to_vec();
+            b.extend([0xccu8; 28]);
+            b.extend(size.to_le_bytes());
+            b.extend([0xccu8; 28]);
+            b
+        };
+        let mut dir = find_data(0x10, 0x1000);
+        apply_mask(&mut dir, masks.arr());
+        assert_eq!(&dir[28..36], &[0; 8]);
+        assert_eq!(&dir[4..28], &[0; 24]);
+        let mut file = find_data(0x20, 0x1234);
+        apply_mask(&mut file, masks.arr());
+        assert_eq!(u32::from_le_bytes(file[32..36].try_into().unwrap()), 0x1234);
+        assert_eq!(&file[28..32], &[0xcc; 4]);
+    }
+
+    #[test]
     fn call_key_tells_same_shorthand_apart() {
         let a = parse_json(
             r#"{"fn":"kernel32!F","bufs":[{"size":4,"init":"00000000"}],"slots":[["b",0,0]]}"#,
@@ -1432,4 +1469,13 @@ fn seq_advapi32() {
             include_str!("../tests/wtrace/seq_advapi32.json"),
         )
     });
+}
+
+#[test]
+fn winmm() {
+    replay_test(
+        concat!(module_path!(), "::winmm"),
+        "winmm",
+        include_str!("../tests/wtrace/winmm.json"),
+    );
 }
