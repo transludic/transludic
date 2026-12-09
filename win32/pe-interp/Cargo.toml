@@ -9,6 +9,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+envvar = { path = "../../envvar" }
 log = "0.4"
 runtime = { path = "../../runtime" }
 winapi = { path = "../winapi", features = ["builtin-table"] }

@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -34,9 +35,11 @@ pub fn timeGetTime(_ctx: &mut Context) -> u32 {
 
 const TIMERR_NOERROR: u32 = 0;
 const TIMERR_NOCANDO: u32 = 97;
+// provenance-begin: wine-data/fact dlls/winmm/time.c MMSYSTIME_MININTERVAL/MAXINTERVAL (lines 101-102), timers[16] (line 46) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/winmm/time.c MMSYSTIME_MININTERVAL, MMSYSTIME_MAXINTERVAL; timers[16].
 const MIN_DELAY: u32 = 1;
 const MAX_DELAY: u32 = 65535;
+// provenance-end
 const MAX_TIMERS: usize = 16;
 
 #[win32_derive::dllexport]

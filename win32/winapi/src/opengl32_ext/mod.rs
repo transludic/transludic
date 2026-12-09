@@ -3,6 +3,7 @@
 //! and ARB_fragment_program, texture compression, EXT_stencil_two_side, the WGL extension
 //! strings and swap control. Programs opt in with `dynamic opengl32_ext` in their layout.
 //! Generated from the GL headers' prototypes; the bodies are gl/exports.rs.
+// provenance-file: other-MIT Khronos GL headers (prototypes; factual) (MIT)
 
 #![allow(non_snake_case, unused_variables)]
 

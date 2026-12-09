@@ -1,3 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The font metric formulas after Wine's freetype.c and font.c. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/freetype.c:
+//   Copyright 2001 Huw D M Davies for CodeWeavers.
+//   Copyright 2006 Dmitry Timoshkov for CodeWeavers.
+// Wine 12.0-rc1 dlls/win32u/font.c:
+//   Copyright 1993 Alexandre Julliard
+//   Copyright 2002,2003 Shachar Shemesh
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+
 //! Fonts: the faces we provide, matching a LOGFONT to one, its text metrics and glyphs.
 //!
 //! Design: deusex-web plans/GDI_FONTS.md. Wine's win32u/font.c chooses faces and
@@ -38,6 +51,10 @@ pub struct Face {
     pub file: &'static str,
     pub weight: u16,
     pub italic: bool,
+    /// FreeType's FT_STYLE_FLAG_BOLD (OS/2 fsSelection's bold bit, else head's macStyle; a
+    /// bitmap face's weight over FW_NORMAL): what Wine's NTM_BOLD, matching and synthesised
+    /// bold go by, not usWeightClass. Wine: dlls/win32u/freetype.c get_ntm_flags.
+    pub bold: bool,
     /// Fixed pitch (every advance the same).
     pub fixed: bool,
     /// FF_* of its family.
@@ -63,6 +80,8 @@ const fn face(
         file,
         weight,
         italic,
+        // Every face in FACES: its style flag agrees with this (faces_table_matches_files).
+        bold: weight >= FW_BOLD,
         fixed,
         family_kind,
         symbol,
@@ -318,6 +337,7 @@ static TAHOMA: Face = face(
     true,
 );
 
+// provenance: wine-data loader/wine.inf.in FontSubstitutes; dlls/win32u/font.c default font replacement lists (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Face names that stand for another (Wine's FontSubstitutes, loader/wine.inf.in, for code page
 /// 1252, and its font replacements: the faces Windows has that we don't are Liberation's, as in
 /// win32u/font.c's default lists). Compared without case.
@@ -411,10 +431,12 @@ pub fn find_face(lf: &LogFont) -> (&'static Face, bool, bool) {
     // OUT_TT_ONLY_PRECIS: no bitmap faces (Wine: font.c font_SelectFont's can_use_bitmap and
     // can_select_face); the bitmap-only families then match as if unknown.
     let can_use_bitmap = lf.out_precision != OUT_TT_ONLY_PRECIS;
-    let family = move |name: &str| {
+    let faces = all_faces();
+    let family = |name: &str| {
         let name = name.to_string();
-        FACES
-            .iter()
+        faces
+            .clone()
+            .into_iter()
             .filter(move |f| eq_nocase(f.family, &name) && (can_use_bitmap || !is_bitmap(f)))
     };
     let named = family(name).next().is_some();
@@ -440,16 +462,386 @@ pub fn find_face(lf: &LogFont) -> (&'static Face, bool, bool) {
         // default sans face, Arial's stand-in.
         "Liberation Sans"
     };
-    // The face closest in boldness and slant; what it lacks is simulated.
+    // The face closest in boldness and slant by their style flags, ties going to the first in
+    // the family's style order (regular, bold, italic, bold italic); what it lacks is
+    // simulated. Wine: font.c find_best_matching_face (score (italic ^ it) + (bold ^ bd)),
+    // style_order, create_gdi_font (fake_bold: no NTM_BOLD and a weight under 550).
     let best = family(name)
         .min_by_key(|f| {
-            let bold = f.weight >= FW_SEMIBOLD;
-            ((bold != want_bold) as u32) << 1 | (f.italic != want_italic) as u32
+            let score =
+                ((f.bold != want_bold) as u32).saturating_add((f.italic != want_italic) as u32);
+            let order = (f.bold as u32) | ((f.italic as u32) << 1);
+            (score, order)
         })
         .unwrap_or(&TAHOMA);
-    let fake_bold = want_bold && best.weight < 550;
+    let fake_bold = want_bold && !best.bold && best.weight < 550;
     let fake_italic = want_italic && !best.italic;
     (best, fake_bold, fake_italic)
+}
+
+// --- faces a program adds (AddFontResource) -------------------------------------------------
+
+/// A face AddFontResource(Ex) or AddFontMemResourceEx added: the Face (leaked: a program adds
+/// a handful, and a font realised from one may outlive its removal), its metrics read from
+/// the file, the path it was added by (RemoveFontResource's key), whether it was added
+/// FR_PRIVATE (a removal must say the same), and how many times it was added. Every one is
+/// enumerated: Wine doesn't act on FR_NOT_ENUM.
+/// Wine: dlls/win32u/freetype.c freetype_add_font, AddFaceToList; font.c
+/// insert_face_in_family_list (the same file again: refcount + 1), remove_font (the flags'
+/// low word must match: ADDFONT_ADD_TO_CACHE is set without FR_PRIVATE).
+struct AddedFace {
+    face: &'static Face,
+    metrics: Metrics,
+    path: String,
+    private: bool,
+    refcount: u32,
+    /// A bitmap face's sizes (a .fon's FNT fonts), in height order; empty for an outline face.
+    strikes: &'static [Strike],
+}
+
+static ADDED: Mutex<Vec<AddedFace>> = Mutex::new(Vec::new());
+
+fn added() -> std::sync::MutexGuard<'static, Vec<AddedFace>> {
+    ADDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Every face fonts are matched against: ours, then those the program added.
+pub fn all_faces() -> Vec<&'static Face> {
+    FACES.iter().chain(added().iter().map(|a| a.face)).collect()
+}
+
+/// A name record's text (Windows platform, Unicode BMP), English (US) preferred. Wine:
+/// freetype.c get_face_name (the system language, then English).
+fn face_name(f: &ttf_parser::Face, id: u16) -> Option<String> {
+    let names: Vec<_> = f
+        .names()
+        .into_iter()
+        .filter(|n| n.name_id == id && n.is_unicode())
+        .collect();
+    names
+        .iter()
+        .find(|n| n.language_id == 0x409)
+        .or_else(|| names.first())
+        .and_then(|n| n.to_string())
+}
+
+/// A face's TrueType metrics, as FreeType reads them (head, hhea, OS/2), for faces outside
+/// METRICS. None without the tables.
+fn read_metrics(f: &ttf_parser::Face) -> Option<Metrics> {
+    let raw = f.raw_face();
+    let table = |t: &[u8; 4]| raw.table(ttf_parser::Tag::from_bytes(t));
+    let be = |t: &[u8], o: usize| -> Option<u16> {
+        let b = t.get(o..o.checked_add(2)?)?;
+        Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
+    };
+    let s = |t: &[u8], o: usize| be(t, o).map(|v| v as i16 as i64);
+    let (head, hhea, os2) = (table(b"head")?, table(b"hhea")?, table(b"OS/2")?);
+    Some(Metrics {
+        upem: be(head, 18)? as i64,
+        win_ascent: be(os2, 74)? as i64,
+        win_descent: s(os2, 76)?.saturating_abs(),
+        hhea_ascent: s(hhea, 4)?,
+        hhea_descent: s(hhea, 6)?,
+        line_gap: s(hhea, 8)?,
+        avg_width: s(os2, 2)?,
+        x_min: s(head, 36)?,
+        x_max: s(head, 40)?,
+        first_char: be(os2, 64)? as u32,
+        last_char: be(os2, 66)? as u32,
+    })
+}
+
+/// A face's FF_* from OS/2's PANOSE, and whether it's fixed pitch. Wine: freetype.c
+/// freetype_set_outline_text_metrics (tmPitchAndFamily: "Yes TPMF_FIXED_PITCH is correct").
+fn pitch_and_family(f: &ttf_parser::Face) -> (bool, u8) {
+    let os2 = f.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2"));
+    let panose = |i: usize| {
+        os2.and_then(|t| t.get(32usize.saturating_add(i)).copied())
+            .unwrap_or(0)
+    };
+    let version = os2
+        .and_then(|t| Some(u16::from_be_bytes([*t.first()?, *t.get(1)?])))
+        .unwrap_or(0xffff);
+    const PAN_PROP_MONOSPACED: u8 = 9;
+    let variable = !f.is_monospaced() && (version == 0xffff || panose(3) != PAN_PROP_MONOSPACED);
+    let kind = match panose(0) {
+        3 => FF_SCRIPT,     // PAN_FAMILY_SCRIPT
+        4 => FF_DECORATIVE, // PAN_FAMILY_DECORATIVE
+        _ if !variable || panose(3) == PAN_PROP_MONOSPACED => FF_MODERN,
+        _ => match panose(1) {
+            2..=10 => FF_ROMAN,  // the cove, square, thin, bone, exaggerated, triangle serifs
+            11..=15 => FF_SWISS, // the sans serifs, flared and rounded
+            _ => FF_DONTCARE,
+        },
+    };
+    (!variable, kind)
+}
+
+/// Add the faces of the font file `data`, read from `path`; the number added (0: not a font
+/// we can read). A collection's first face only. Wine: freetype.c freetype_add_font,
+/// AddFontToList (every face of a collection; a .fon's bitmap faces).
+pub fn add_font_file(path: &str, data: Vec<u8>, private: bool) -> u32 {
+    {
+        // The same file again: its faces' reference counts go up.
+        let mut list = added();
+        let mut n = 0u32;
+        for a in list
+            .iter_mut()
+            .filter(|a| a.path.eq_ignore_ascii_case(path))
+        {
+            a.refcount = a.refcount.saturating_add(1);
+            n = n.saturating_add(1);
+        }
+        if n != 0 {
+            return n;
+        }
+    }
+    let Ok(f) = ttf_parser::Face::parse(&data, 0) else {
+        return add_fon_file(path, &data, private);
+    };
+    if ttf_parser::fonts_in_collection(&data).is_some_and(|n| n > 1) {
+        crate::faked::faked!(
+            "gdi32",
+            "AddFontResource of a font collection: its first face only"
+        );
+    }
+    // Wine keeps a family's name in WCHAR[LF_FACESIZE] (font.c create_family: lstrcpynW).
+    let family = face_name(&f, 1).map(|n| n.chars().take(31).collect::<String>());
+    let (Some(family), Some(metrics)) = (family, read_metrics(&f)) else {
+        log::warn!("gdi32: AddFontResource {path}: no family name or metrics");
+        return 0;
+    };
+    let (fixed, family_kind) = pitch_and_family(&f);
+    let symbol = f.tables().cmap.is_some_and(|c| {
+        c.subtables
+            .into_iter()
+            .any(|s| s.platform_id == ttf_parser::PlatformId::Windows && s.encoding_id == 0)
+    });
+    let mut list = added();
+    let file: &'static str = Box::leak(format!("<added {}>{path}", list.len()).into_boxed_str());
+    let face: &'static Face = Box::leak(Box::new(Face {
+        family: Box::leak(family.into_boxed_str()),
+        file,
+        weight: f.weight().to_number(),
+        italic: f.is_italic(),
+        bold: style_bold(&f),
+        fixed,
+        family_kind,
+        symbol,
+        wine: false,
+    }));
+    FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(file, Some(Arc::new(data)));
+    list.push(AddedFace {
+        face,
+        metrics,
+        path: path.to_string(),
+        private,
+        refcount: 1,
+        strikes: &[],
+    });
+    1
+}
+
+/// Add a .fon's (or .fnt's) raster fonts: a face for each name, weight and slant, with its
+/// sizes as strikes. Wine (FreeType's winfnt) makes each FNT a face of its own, and matches
+/// a size among a family's bitmap faces as select_strike does among strikes. The number of
+/// FNT fonts added. Wine: freetype.c freetype_add_font, get_ntm_flags (a weight over
+/// FW_NORMAL is NTM_BOLD), freetype_set_bitmap_text_metrics.
+fn add_fon_file(path: &str, data: &[u8], private: bool) -> u32 {
+    let fonts = super::fon::parse(data);
+    if fonts.is_empty() {
+        crate::faked::faked!(
+            "gdi32",
+            "AddFontResource of a file that is neither a TrueType/OpenType font nor a raster .fon/.fnt: not added"
+        );
+        return 0;
+    }
+    let mut keys: Vec<(String, u16, u8)> = Vec::new();
+    for f in &fonts {
+        let k = (f.face.clone(), f.strike.weight, f.strike.italic);
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    let mut added_count = 0u32;
+    for (name, weight, italic) in keys {
+        let mut group: Vec<&super::fon::Fnt> = fonts
+            .iter()
+            .filter(|f| f.face == name && f.strike.weight == weight && f.strike.italic == italic)
+            .collect();
+        group.sort_by_key(|f| f.strike.height);
+        group.dedup_by_key(|f| f.strike.height);
+        if group.iter().any(|f| f.strike.charset != ANSI_CHARSET) {
+            crate::faked::faked!(
+                "gdi32",
+                "a .fon in a charset other than ANSI: its bytes mapped through code page 1252"
+            );
+        }
+        let ttf = super::fon::build_ttf(&group);
+        if ttf_parser::Face::parse(&ttf, 0).is_err() {
+            log::warn!("gdi32: AddFontResource {path}: {name}'s rebuilt strikes don't parse");
+            continue;
+        }
+        let strikes: &'static [Strike] = Box::leak(
+            group
+                .iter()
+                .map(|f| f.strike)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let first = group.first().map(|f| f.strike);
+        let pitch = first.map_or(0, |s| s.pitch_and_family);
+        let mut list = added();
+        let file: &'static str =
+            Box::leak(format!("<added {}>{path}", list.len()).into_boxed_str());
+        let face: &'static Face = Box::leak(Box::new(Face {
+            family: Box::leak(name.into_boxed_str()),
+            file,
+            weight,
+            italic: italic != 0,
+            bold: weight > FW_NORMAL,
+            fixed: pitch & 1 == 0,
+            family_kind: pitch & 0xf0,
+            symbol: first.is_some_and(|s| s.charset == SYMBOL_CHARSET),
+            wine: false,
+        }));
+        FILES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(file, Some(Arc::new(ttf)));
+        let height = first.map_or(1, |s| s.height as i64);
+        list.push(AddedFace {
+            face,
+            metrics: Metrics {
+                upem: height.max(1),
+                ..Default::default()
+            },
+            path: path.to_string(),
+            private,
+            refcount: 1,
+            strikes,
+        });
+        added_count = added_count.saturating_add(group.len() as u32);
+    }
+    added_count
+}
+
+/// NtGdiMakeFontDir's FONTDIR (251 bytes) for a TrueType file, CreateScalableFontResource's
+/// FONTDIR resource: the font realised at lfHeight 100, its TEXTMETRIC in the FNT header's
+/// fields, dfType 0x4003 (0x80 more when hidden), then the family, face and style names.
+/// None for a file that isn't a TrueType font (a .fon). Wine: dlls/win32u/font.c
+/// NtGdiMakeFontDir.
+pub fn font_dir(data: &[u8], hidden: bool) -> Option<Vec<u8>> {
+    let f = ttf_parser::Face::parse(data, 0).ok()?;
+    let m = read_metrics(&f)?;
+    let (fixed, family_kind) = pitch_and_family(&f);
+    // A face of its own (leaked, as added faces are; CreateScalableFontResource is rare) whose
+    // file is these bytes.
+    let file: &'static str = Box::leak(format!("<fontdir {:p}>", data.as_ptr()).into_boxed_str());
+    let face: &'static Face = Box::leak(Box::new(Face {
+        family: "",
+        file,
+        weight: f.weight().to_number(),
+        italic: f.is_italic(),
+        bold: style_bold(&f),
+        fixed,
+        family_kind,
+        symbol: false,
+        wine: false,
+    }));
+    FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(file, Some(Arc::new(data.to_vec())));
+    let lf = LogFont {
+        height: 100,
+        ..Default::default()
+    };
+    let tm = Realized::with_face(&lf, face, false, false, m).tm;
+    if let Some(files) = FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        files.remove(file);
+    }
+    let mut d = vec![0u8; 251];
+    let put = |d: &mut Vec<u8>, at: usize, v: &[u8]| {
+        for (o, b) in d.iter_mut().skip(at).zip(v) {
+            *o = *b;
+        }
+    };
+    let w16 = |v: i32| (v as u16).to_le_bytes();
+    put(&mut d, 0, &1u16.to_le_bytes()); // num_of_resources
+    put(&mut d, 4, &0x200u16.to_le_bytes()); // dfVersion
+    put(&mut d, 6, &149u32.to_le_bytes()); // dfSize: offsetof(szFaceName[LF_FACESIZE - 1])
+    put(&mut d, 10, b"Wine fontdir");
+    put(
+        &mut d,
+        70,
+        &(0x4003u16 | if hidden { 0x80 } else { 0 }).to_le_bytes(),
+    );
+    put(&mut d, 72, &w16(m.upem as i32)); // dfPoints: otmEMSquare
+    put(&mut d, 74, &72u16.to_le_bytes());
+    put(&mut d, 76, &72u16.to_le_bytes());
+    put(&mut d, 78, &w16(tm.ascent));
+    put(&mut d, 80, &w16(tm.internal_leading));
+    put(&mut d, 82, &w16(tm.external_leading));
+    put(&mut d, 84, &[tm.italic, tm.underlined, tm.struck_out]);
+    put(&mut d, 87, &w16(tm.weight));
+    put(&mut d, 89, &[tm.charset]);
+    put(&mut d, 92, &w16(tm.height));
+    put(&mut d, 94, &[tm.pitch_and_family]);
+    put(&mut d, 95, &w16(tm.ave_char_width));
+    put(&mut d, 97, &w16(tm.max_char_width));
+    put(
+        &mut d,
+        99,
+        &[
+            tm.first_char as u8,
+            tm.last_char as u8,
+            tm.default_char as u8,
+            tm.break_char as u8,
+        ],
+    );
+    put(&mut d, 109, &118u32.to_le_bytes()); // dfFace
+    let mut names = Vec::new();
+    for id in [1, 4, 2] {
+        let n = face_name(&f, id).unwrap_or_default();
+        names.extend(
+            n.chars()
+                .map(|c| ansi_byte(c as u32).unwrap_or(b'?' as u32) as u8)
+                .take(31),
+        );
+        names.push(0);
+    }
+    put(&mut d, 118, &names);
+    Some(d)
+}
+
+/// Release the faces added from `path` (compared without case) with the same FR_PRIVATE: each
+/// is gone when its count reaches 0. Whether there were any. Wine: font.c remove_font,
+/// release_face. Fonts already realised from them keep their file.
+pub fn remove_font_file(path: &str, private: bool) -> bool {
+    let mut list = added();
+    let mut matched = false;
+    for a in list
+        .iter_mut()
+        .filter(|a| a.path.eq_ignore_ascii_case(path) && a.private == private)
+    {
+        a.refcount = a.refcount.saturating_sub(1);
+        matched = true;
+    }
+    list.retain(|a| a.refcount != 0);
+    matched
 }
 
 // --- font files ------------------------------------------------------------------------------
@@ -472,7 +864,7 @@ fn shared_font_path(in_tree: std::path::PathBuf, file: &str) -> std::path::PathB
     if host::fs::exists(&in_tree) {
         return in_tree;
     }
-    match std::env::var_os(FONTS_ENV) {
+    match envvar::var_os(FONTS_ENV) {
         Some(dir) => std::path::Path::new(&dir).join(file),
         None => in_tree,
     }
@@ -585,6 +977,7 @@ pub struct Realized {
     pub tm: TextMetric,
 }
 
+// provenance-begin: wine-data/fact Wine fonts/ (tahoma.ttf etc., LGPL) and Liberation (OFL) font files (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The font-unit values TEXTMETRIC is made from, per face file (head, hhea and OS/2), so
 /// metrics, matching and enumeration read no font file: units per em, usWinAscent,
 /// |usWinDescent|, hhea ascender, descender and line gap, xAvgCharWidth, the bounding box's
@@ -969,12 +1362,20 @@ pub fn metrics(face: &Face) -> Metrics {
         .iter()
         .find(|(f, _)| *f == face.file)
         .map(|(_, m)| *m)
+        .or_else(|| {
+            added()
+                .iter()
+                .find(|a| a.face.file == face.file)
+                .map(|a| a.metrics)
+        })
         .unwrap_or(Metrics {
             upem: 2048,
             ..Default::default()
         })
 }
+// provenance-end
 
+// provenance-begin: wine-data fonts/Makefile.in sfnt2fon invocations; Wine's .fon strike headers (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// A bitmap-only face's size, as the FNT header Wine builds for it.
 ///
 /// Wine registers MS Sans Serif, System, Courier, Small Fonts and Fixedsys from .fon files.
@@ -1003,6 +1404,14 @@ pub struct Strike {
     /// dfPitchAndFamily: TMPF_FIXED_PITCH (variable pitch) and FF_*, without TMPF_VECTOR or
     /// TMPF_TRUETYPE.
     pub pitch_and_family: u8,
+    /// tmFirstChar, tmLastChar and tmBreakChar (the FNT's first, last, and first + break).
+    pub first_char: u8,
+    pub last_char: u8,
+    pub break_char: u8,
+    /// dfItalic, dfCharSet, and the horizontal and vertical resolutions (tmDigitizedAspectX/Y).
+    pub italic: u8,
+    pub charset: u8,
+    pub dpi: (i32, i32),
 }
 
 const fn strike(
@@ -1025,6 +1434,12 @@ const fn strike(
         weight,
         default_char,
         pitch_and_family,
+        first_char: 0x20,
+        last_char: 0xff,
+        break_char: 0x20,
+        italic: 0,
+        charset: ANSI_CHARSET,
+        dpi: (96, 96),
     }
 }
 
@@ -1050,13 +1465,21 @@ static STRIKES: &[(&str, &[Strike])] = &[
     // vgafix.fon: -d 128 15,1252,8 (sfnt2fon gives Fixedsys an internal leading of 3)
     ("fixedsys.ttf", &[strike(15, 12, 3, 8, 8, 400, 128, 0x30)]),
 ];
+// provenance-end
 
 /// A face's strikes: empty for a scalable (outline) face.
 pub fn strikes(face: &Face) -> &'static [Strike] {
     STRIKES
         .iter()
         .find(|(f, _)| *f == face.file)
-        .map_or(&[], |(_, s)| s)
+        .map(|(_, s)| *s)
+        .or_else(|| {
+            added()
+                .iter()
+                .find(|a| a.face.file == face.file)
+                .map(|a| a.strikes)
+        })
+        .unwrap_or(&[])
 }
 
 /// Whether a face is bitmap-only (Wine: !face->scalable).
@@ -1064,6 +1487,7 @@ pub fn is_bitmap(face: &Face) -> bool {
     !strikes(face).is_empty()
 }
 
+// provenance: wine-port dlls/win32u/font.c find_best_matching_face (bitmap size choice) and select_font 'Windows uses integer scaling factors for bitmap fonts' block (lines 4466-4501) (LGPL-2.1-or-later)
 /// The strike a LOGFONT height gets, and its integer scale.
 /// - The strike: Wine: dlls/win32u/font.c find_best_matching_face. A positive height is compared
 ///   with the strike's height, a negative one with its height less its internal leading. It
@@ -1121,6 +1545,7 @@ pub fn select_strike(strikes: &'static [Strike], lf_height: i32) -> Option<(&'st
     Some((s, scale.max(1)))
 }
 
+// provenance: wine-port dlls/win32u/freetype.c [calc_ppem_for_height] (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/freetype.c calc_ppem_for_height.
 fn calc_ppem_for_height(m: &Metrics, height: i32) -> i64 {
     const MAX_PPEM: i64 = (1 << 16) - 1;
@@ -1156,7 +1581,17 @@ impl Realized {
                 "synthesised bold or italic (a face the family lacks): drawn emboldened or slanted"
             );
         }
-        let m = metrics(face);
+        Self::with_face(lf, face, fake_bold, fake_italic, metrics(face))
+    }
+
+    /// `face` realised for `lf`, with its metrics `m`.
+    fn with_face(
+        lf: &LogFont,
+        face: &'static Face,
+        fake_bold: bool,
+        fake_italic: bool,
+        m: Metrics,
+    ) -> Self {
         let bitmap = select_strike(strikes(face), lf.height);
         let ppem = match bitmap {
             Some((s, _)) => s.height as i64,
@@ -1187,6 +1622,7 @@ impl Realized {
         r
     }
 
+    // provenance: wine-port dlls/win32u/freetype.c [scale_font_metrics] (LGPL-2.1-or-later)
     /// Wine: dlls/win32u/font.c scale_font_metrics, with select_font's aveWidth (lfWidth when
     /// lfHeight isn't 0; SelectFont takes its absolute value). The heights scale by the bitmap
     /// scale, the widths by lfWidth over the average width (else the bitmap scale); a
@@ -1237,6 +1673,7 @@ impl Realized {
         (tm, scale_x)
     }
 
+    // provenance: wine-port dlls/win32u/freetype.c freetype_set_bitmap_text_metrics (lines 3210-3270) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Wine: dlls/win32u/freetype.c freetype_set_bitmap_text_metrics, from the strike's FNT
     /// header (see Strike).
     fn bitmap_text_metrics(&self, s: &Strike) -> TextMetric {
@@ -1254,17 +1691,17 @@ impl Realized {
                 s.weight as i32
             },
             overhang: 0,
-            digitized_aspect_x: 96,
-            digitized_aspect_y: 96,
-            first_char: 0x20,
-            last_char: 0xff,
+            digitized_aspect_x: s.dpi.0,
+            digitized_aspect_y: s.dpi.1,
+            first_char: s.first_char as u16,
+            last_char: s.last_char as u16,
             default_char: s.default_char as u16,
-            break_char: 0x20,
-            italic: 0,
+            break_char: s.break_char as u16,
+            italic: s.italic,
             underlined: if self.lf.underline != 0 { 255 } else { 0 },
             struck_out: if self.lf.strike_out != 0 { 255 } else { 0 },
             pitch_and_family: s.pitch_and_family,
-            charset: ANSI_CHARSET,
+            charset: s.charset,
         }
     }
 
@@ -1282,6 +1719,7 @@ impl Realized {
         mul_fix(v, self.em_scale)
     }
 
+    // provenance: wine-port dlls/win32u/freetype.c [freetype_set_outline_text_metrics] (LGPL-2.1-or-later)
     /// Wine: dlls/win32u/freetype.c freetype_set_outline_text_metrics (the TEXTMETRIC part).
     fn text_metrics(&self, m: &Metrics) -> TextMetric {
         let (hhea_ascent, hhea_descent, line_gap) = (m.hhea_ascent, m.hhea_descent, m.line_gap);
@@ -1361,8 +1799,28 @@ impl Realized {
         tm
     }
 
-    /// The glyph for a character (0: .notdef, as a missing character draws).
+    /// A bitmap face's glyph for an ANSI byte. Wine's bitmap faces are .fon files (FreeType's
+    /// winfnt driver), whose glyphs are the bytes first_char..=last_char and whose glyph 0 is
+    /// the default character: a byte outside the range (or none) draws the default character.
+    /// Ours are the strike .ttf's glyphs for those bytes' characters.
+    fn bitmap_byte_glyph(&self, f: &ttf_parser::Face, b: Option<u32>) -> ttf_parser::GlyphId {
+        let tm = &self.tm;
+        let b = b
+            .filter(|&b| b >= tm.first_char as u32 && b <= tm.last_char as u32)
+            .unwrap_or(tm.default_char as u32);
+        let u = crate::kernel32::cp1252_to_unicode(b.min(0xff) as u8) as u32;
+        char::from_u32(u)
+            .and_then(|ch| f.glyph_index(ch))
+            .unwrap_or(ttf_parser::GlyphId(0))
+    }
+
+    /// The glyph for a character (0: .notdef, as a missing character draws). A bitmap face's
+    /// through the ANSI code page. Wine: dlls/win32u/font.c get_glyph_index (a face without
+    /// a Unicode charmap: wc_to_index into the font's code page, then the byte's glyph).
     pub fn glyph(&self, f: &ttf_parser::Face, c: u32) -> ttf_parser::GlyphId {
+        if self.bitmap.is_some() {
+            return self.bitmap_byte_glyph(f, ansi_byte(c));
+        }
         let ch = char::from_u32(c).unwrap_or('\u{fffd}');
         f.glyph_index(ch)
             .or_else(|| {
@@ -1377,28 +1835,51 @@ impl Realized {
             .unwrap_or(ttf_parser::GlyphId(0))
     }
 
+    /// The glyph for a GGO_GLYPH_INDEX / GetCharABCWidthsI index. A bitmap face's index is the
+    /// ANSI byte ("Small Fonts uses ANSI character code as glyph index. Treasure Adventure Game
+    /// depends on this"); an outline face's an index into its glyphs, None (FreeType's
+    /// FT_Load_Glyph failing: GDI_ERROR) past the last. Wine: dlls/win32u/font.c
+    /// get_glyph_outline, freetype.c freetype_get_glyph_outline.
+    pub fn glyph_for_index(&self, f: &ttf_parser::Face, index: u32) -> Option<ttf_parser::GlyphId> {
+        if self.bitmap.is_some() {
+            return Some(self.bitmap_byte_glyph(f, Some(index)));
+        }
+        u16::try_from(index)
+            .ok()
+            .filter(|&i| i < f.number_of_glyphs())
+            .map(ttf_parser::GlyphId)
+    }
+
+    /// GetGlyphIndices' indices for `text`. A bitmap face's are the characters' ANSI bytes; an
+    /// outline face's its cmap's glyphs. A character without one is 0xffff with
+    /// GGI_MARK_NONEXISTING_GLYPHS, else the default glyph: a bitmap face's default character,
+    /// an outline face's OS/2 usDefaultChar's glyph (0 when it names none). Wine:
+    /// dlls/win32u/font.c font_GetGlyphIndices, freetype.c freetype_get_default_glyph.
+    pub fn glyph_indices(&self, f: &ttf_parser::Face, text: &[u32], mark: bool) -> Vec<u16> {
+        let default = if mark {
+            0xffff
+        } else if self.bitmap.is_some() {
+            self.tm.default_char
+        } else {
+            os2_default_char(f)
+                .filter(|&c| c != 0)
+                .map_or(0, |c| self.glyph(f, c).0)
+        };
+        text.iter()
+            .map(|&c| {
+                let g = if self.bitmap.is_some() {
+                    ansi_byte(c).unwrap_or(0)
+                } else {
+                    self.glyph(f, c).0 as u32
+                };
+                if g == 0 { default } else { g as u16 }
+            })
+            .collect()
+    }
+
     /// A character's advance in pixels (rounded as GDI's integer widths are).
     pub fn advance(&self, f: &ttf_parser::Face, c: u32) -> i32 {
-        let g = self.glyph(f, c);
-        // A bitmap face: the strike's own advance (the FNT char table's width), scaled, rounded
-        // up, then a synthesised bold's pixel (Wine: freetype.c get_advance_metric, the scale
-        // matrix from get_transform_matrices).
-        if let Some((s, _)) = self.bitmap {
-            if let Some(adv) = strike_advance(f, s.height, g) {
-                let px = (adv as f64 * self.x_scale as f64).ceil() as i32;
-                return px.saturating_add(self.fake_bold as i32);
-            }
-        }
-        let adv = f.glyph_hor_advance(g).unwrap_or(0) as i64;
-        let px = (adv as f64 * self.ppem as f64 / self.units_per_em as f64) * self.x_scale as f64;
-        let px = px.round() as i32;
-        // A synthesised bold glyph is a pixel wider (Wine: freetype.c, fake bold's
-        // emboldening adds to the advance).
-        if self.fake_bold {
-            px.saturating_add(1)
-        } else {
-            px
-        }
+        self.glyph_advance(f, self.glyph(f, c))
     }
 
     /// The width and height of a string (GetTextExtentPoint32): the advances summed, the
@@ -1420,7 +1901,8 @@ impl Realized {
     /// top left of the cell (the baseline tm.ascent below it). Non-antialiased qualities give 0
     /// or 255 only, as GDI's default for TrueType text.
     pub fn rasterize(&self, text: &[u32]) -> (u32, u32, Vec<u8>) {
-        self.rasterize_dx(text, None)
+        let (_, w, h, out) = self.rasterize_dx(text, None, None);
+        (w, h, out)
     }
 
     /// The characters' advances in pixels.
@@ -1437,7 +1919,16 @@ impl Realized {
 
     /// rasterize, each character placed at the sum of the advances before it: `dx`'s
     /// (ExtTextOut's lpDx) where given, else the font's.
-    pub fn rasterize_dx(&self, text: &[u32], dx: Option<&[i32]>) -> (u32, u32, Vec<u8>) {
+    /// Only the columns `window` (from, to; the string's x, origin 0) are drawn, the box clipped to
+    /// them and to the string: (the box's left, its width, height, coverage). ExtTextOut passes
+    /// its clip, so a guest's lpDx can't size the box past the canvas (Wine's dibdrv_ExtTextOut
+    /// draws glyph by glyph, clipped).
+    pub fn rasterize_dx(
+        &self,
+        text: &[u32],
+        dx: Option<&[i32]>,
+        window: Option<(i32, i32)>,
+    ) -> (i32, u32, u32, Vec<u8>) {
         let own = self.advances(text);
         let advances: Vec<i32> = match dx {
             Some(dx) => (0..text.len())
@@ -1449,26 +1940,49 @@ impl Realized {
                 .collect(),
             None => own,
         };
-        let w = advances.iter().fold(0i32, |w, &a| w.saturating_add(a));
-        let h = self.tm.height;
-        let (w, h) = (w.max(0) as u32, h.max(0) as u32);
-        let mut out = vec![0u8; (w as usize).saturating_mul(h as usize)];
+        let total = advances
+            .iter()
+            .fold(0i32, |w, &a| w.saturating_add(a))
+            .max(0);
+        let (x0, x1) = window.unwrap_or((0, total));
+        let (x0, x1) = (x0.max(0).min(total), x1.max(0).min(total));
+        let w = x1.saturating_sub(x0).max(0) as u32;
+        let h = self.tm.height.max(0) as u32;
+        let n = (w as usize).saturating_mul(h as usize);
+        let mut out = Vec::new();
+        if out.try_reserve_exact(n).is_err() {
+            crate::faked::faked!("gdi32", "a text box too large to allocate: not drawn");
+            return (x0, 0, 0, out);
+        }
+        out.resize(n, 0u8);
         let Some(data) = self.data() else {
-            return (w, h, out);
+            return (x0, w, h, out);
         };
         let Ok(f) = ttf_parser::Face::parse(&data, 0) else {
-            return (w, h, out);
+            return (x0, w, h, out);
         };
         let scale = self.ppem as f32 / self.units_per_em as f32;
         let antialias = matches!(self.lf.quality, 4 | 5 | 6); // ANTIALIASED, CLEARTYPE, CLEARTYPE_NATURAL
         let slant = if self.fake_italic { 0.2 } else { 0.0 };
-        let mut pen_x = 0i32;
+        // Pen positions are relative to the box's left.
+        let mut pen_x = x0.saturating_neg();
         // An outline face's embedded bitmaps (EBDT, Tahoma's) where a strike is the font's size,
         // for 1-bit text with no transform, as FreeType loads them (Wine: freetype.c
         // get_glyph_outline, FT_LOAD_NO_BITMAP only for other formats or matrices).
         let strikes_ok = !antialias && self.x_scale == 1.0 && !self.fake_bold && !self.fake_italic;
         let ppem = self.ppem.clamp(1, u16::MAX as i64) as u16;
         for (&c, &adv) in text.iter().zip(&advances) {
+            // A glyph well outside the box isn't drawn: a margin of twice the widest of the em
+            // and the widest character covers any overhang (italic, bold, a scaled strike).
+            let margin = (self.ppem.clamp(0, i32::MAX as i64) as i32)
+                .max(self.tm.max_char_width)
+                .saturating_mul(2);
+            if pen_x.saturating_add(adv.max(0)).saturating_add(margin) < 0
+                || pen_x.saturating_sub(margin) > w as i32
+            {
+                pen_x = pen_x.saturating_add(adv);
+                continue;
+            }
             let g = self.glyph(&f, c);
             // A bitmap face always draws from its strike, whatever the quality: FreeType ignores
             // FT_LOAD_NO_BITMAP for a bitmap-only face (Wine: freetype.c
@@ -1565,7 +2079,499 @@ impl Realized {
             }
             pen_x = pen_x.saturating_add(adv);
         }
-        (w, h, out)
+        (x0, w, h, out)
+    }
+}
+
+/// A glyph's GLYPHMETRICS and ABC, and its box in 26.6 pixels (x right, y up from the baseline).
+/// Wine: dlls/win32u/freetype.c freetype_get_glyph_outline (the metrics clipped to the text
+/// metrics), get_transformed_bbox and compute_metrics, for the identity matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GlyphInfo {
+    pub black_box: (u32, u32),
+    pub origin: (i32, i32),
+    pub cell_inc: i32,
+    /// abcA, abcB, abcC.
+    pub abc: (i32, u32, i32),
+    /// xMin, yMin, xMax, yMax (26.6, on whole pixels).
+    pub bbox: (i64, i64, i64, i64),
+}
+
+/// GetGlyphOutline's bitmap formats.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GlyphFormat {
+    /// GGO_BITMAP: 1 bit a pixel, rows padded to 4 bytes.
+    Mono,
+    /// GGO_GRAY2/4/8_BITMAP: a byte a pixel, 0..=levels, rows padded to 4 bytes.
+    Gray(u8),
+}
+
+/// A glyph bitmap's width, height and row pitch in `format`. Wine: freetype.c
+/// get_mono_glyph_bitmap (pitch ((width + 31) >> 5) << 2), get_antialias_glyph_bitmap (pitch
+/// (width + 3) & ~3), each from the glyph's box.
+fn glyph_bitmap_dims(info: &GlyphInfo, format: GlyphFormat) -> (usize, usize, usize) {
+    let (x_min, y_min, x_max, y_max) = info.bbox;
+    let width = (x_max.saturating_sub(x_min) >> 6).max(0) as usize;
+    let height = (y_max.saturating_sub(y_min) >> 6).max(0) as usize;
+    let pitch = match format {
+        GlyphFormat::Mono => (width.saturating_add(31) >> 5) << 2,
+        GlyphFormat::Gray(_) => width.saturating_add(3) & !3,
+    };
+    (width, height, pitch)
+}
+
+/// The bytes GetGlyphOutline's bitmap of the glyph `info` describes needs (pitch x height),
+/// known without drawing it: Wine returns it (or fails a short buffer) before rasterising.
+pub fn glyph_bitmap_size(info: &GlyphInfo, format: GlyphFormat) -> usize {
+    let (_, height, pitch) = glyph_bitmap_dims(info, format);
+    pitch.saturating_mul(height)
+}
+
+impl Realized {
+    /// FreeType's glyph metrics (26.6) for glyph `g`: horiBearingX, horiBearingY, width, height,
+    /// on whole pixels as a hinted load gives them (FT_LOAD_DEFAULT: Wine loads glyphs hinted).
+    /// A bitmap face's are its strike's, scaled. Then synthesised bold's extra pixel of width
+    /// (freetype_get_glyph_outline: get_bold_glyph_outline), then the clip to the text metrics.
+    fn glyph_box(&self, f: &ttf_parser::Face, g: ttf_parser::GlyphId) -> (i64, i64, i64, i64) {
+        let (bx, by, w, h) = if let Some((s, scale_y)) = self.bitmap {
+            match f.glyph_raster_image(g, s.height.clamp(1, u16::MAX as i32) as u16) {
+                Some(img) if img.pixels_per_em as i32 == s.height => {
+                    let sx = self.x_scale as f64;
+                    let x0 = ((img.x as f64) * sx).floor() as i64;
+                    let x1 = (((img.x as i64).saturating_add(img.width as i64)) as f64 * sx).ceil()
+                        as i64;
+                    let sy = scale_y as i64;
+                    let top = (img.y as i64)
+                        .saturating_add(img.height as i64)
+                        .saturating_mul(sy);
+                    let h = (img.height as i64).saturating_mul(sy);
+                    (x0 << 6, top << 6, x1.saturating_sub(x0) << 6, h << 6)
+                }
+                _ => (0, 0, 0, 0),
+            }
+        } else {
+            match f.glyph_bounding_box(g) {
+                Some(b) => {
+                    let scale = self.ppem as f64 / self.units_per_em as f64;
+                    let sx = scale * self.x_scale as f64;
+                    let slant = if self.fake_italic { 0.2 } else { 0.0 };
+                    let (y0, y1) = (b.y_min as f64 * scale, b.y_max as f64 * scale);
+                    // A slanted glyph's box: its corners moved by y * slant.
+                    let xs = [
+                        b.x_min as f64 * sx + y0 * slant,
+                        b.x_min as f64 * sx + y1 * slant,
+                        b.x_max as f64 * sx + y0 * slant,
+                        b.x_max as f64 * sx + y1 * slant,
+                    ];
+                    let x0 = xs.iter().copied().fold(f64::INFINITY, f64::min).floor() as i64;
+                    let x1 = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max).ceil() as i64;
+                    let (top, bottom) = (y1.ceil() as i64, y0.floor() as i64);
+                    (
+                        x0 << 6,
+                        top << 6,
+                        x1.saturating_sub(x0) << 6,
+                        top.saturating_sub(bottom) << 6,
+                    )
+                }
+                None => (0, 0, 0, 0),
+            }
+        };
+        let w = if self.fake_bold && w != 0 {
+            w.saturating_add(64)
+        } else {
+            w
+        };
+        // Clip to the text metrics' ascent and descent.
+        let ascent = (self.tm.ascent as i64) << 6;
+        let descent = (self.tm.descent as i64) << 6;
+        let mut top = by.min(ascent);
+        let mut bottom = by.saturating_sub(h).max(descent.saturating_neg());
+        if top < bottom {
+            std::mem::swap(&mut top, &mut bottom);
+        }
+        (bx, top, w, top.saturating_sub(bottom))
+    }
+
+    /// GetGlyphOutline's GLYPHMETRICS and the ABC widths for glyph `g` (the identity matrix).
+    /// Wine: freetype.c get_transformed_bbox and compute_metrics (no matrices).
+    pub fn glyph_info(&self, f: &ttf_parser::Face, g: ttf_parser::GlyphId) -> GlyphInfo {
+        let (bx, by, w, h) = self.glyph_box(f, g);
+        let x_min = bx & -64;
+        let x_max = bx.saturating_add(w).saturating_add(63) & -64;
+        let y_max = by.saturating_add(63) & -64;
+        let y_min = by.saturating_sub(h) & -64;
+        let adv = self.glyph_advance(f, g);
+        let a = (x_min >> 6) as i32;
+        let b = ((w.saturating_add(63) >> 6) as u32).max(1);
+        let c = adv.saturating_sub(a).saturating_sub(b as i32);
+        GlyphInfo {
+            black_box: (
+                ((x_max.saturating_sub(x_min) >> 6) as u32).max(1),
+                ((y_max.saturating_sub(y_min) >> 6) as u32).max(1),
+            ),
+            origin: ((x_min >> 6) as i32, (y_max >> 6) as i32),
+            cell_inc: adv,
+            abc: (a, b, c),
+            bbox: (x_min, y_min, x_max, y_max),
+        }
+    }
+
+    /// A glyph's advance in pixels, GetGlyphOutline's gmCellIncX. Wine: freetype.c
+    /// get_advance_metric: a bitmap face's is the strike's own (its FNT width), scaled and
+    /// rounded up; an outline's scaled from hmtx; a synthesised bold glyph's a pixel more.
+    pub fn glyph_advance(&self, f: &ttf_parser::Face, g: ttf_parser::GlyphId) -> i32 {
+        if let Some((s, _)) = self.bitmap {
+            if let Some(adv) = strike_advance(f, s.height, g) {
+                let px = (adv as f64 * self.x_scale as f64).ceil() as i32;
+                return px.saturating_add(self.fake_bold as i32);
+            }
+        }
+        let adv = f.glyph_hor_advance(g).unwrap_or(0) as f64;
+        let px = (adv * self.ppem as f64 / self.units_per_em as f64 * self.x_scale as f64).round()
+            as i32;
+        px.saturating_add(self.fake_bold as i32)
+    }
+
+    /// GetGlyphOutline's bitmap of glyph `g` in `format`: the bytes (rows top-down, each padded
+    /// to 4 bytes), or none for an empty glyph. Wine: freetype.c get_mono_glyph_bitmap (the
+    /// pitch ((width + 31) >> 5) << 2) and get_antialias_glyph_bitmap (pitch (width + 3) & ~3,
+    /// each FreeType coverage value v as v * (levels + 1) / 256; a bitmap face's set pixels at
+    /// the top level).
+    pub fn glyph_bitmap(
+        &self,
+        f: &ttf_parser::Face,
+        g: ttf_parser::GlyphId,
+        format: GlyphFormat,
+    ) -> Vec<u8> {
+        let info = self.glyph_info(f, g);
+        let (x_min, _, _, y_max) = info.bbox;
+        let (width, height, pitch) = glyph_bitmap_dims(&info, format);
+        let mut out = vec![0u8; pitch.saturating_mul(height)];
+        if width == 0 || height == 0 {
+            return out;
+        }
+        let cov = self.glyph_coverage(
+            f,
+            g,
+            (x_min >> 6) as i32,
+            (y_max >> 6) as i32,
+            width,
+            height,
+        );
+        for y in 0..height {
+            for x in 0..width {
+                let v = cov
+                    .get(y.saturating_mul(width).saturating_add(x))
+                    .copied()
+                    .unwrap_or(0);
+                match format {
+                    GlyphFormat::Mono => {
+                        if v >= 128 {
+                            if let Some(b) =
+                                out.get_mut(y.saturating_mul(pitch).saturating_add(x >> 3))
+                            {
+                                *b |= 0x80u8 >> (x & 7);
+                            }
+                        }
+                    }
+                    GlyphFormat::Gray(levels) => {
+                        let level =
+                            (v as u32).saturating_mul((levels as u32).saturating_add(1)) >> 8;
+                        if let Some(b) = out.get_mut(y.saturating_mul(pitch).saturating_add(x)) {
+                            *b = level.min(levels as u32) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The 'kern' table's pairs (format 0 subtables), as (first, second, amount in pixels), the
+    /// glyphs named by the first (lowest) character the Unicode cmap maps to each. None for a
+    /// bitmap face (Wine's are .fon files, not sfnts: no kerning data). Wine: freetype.c
+    /// freetype_get_kerning_pairs, parse_format0_kern_subtable (its rounding: "appears to
+    /// better match what Windows does").
+    pub fn kerning_pairs(&self, f: &ttf_parser::Face, data: &[u8]) -> Vec<(u16, u16, i32)> {
+        if self.bitmap.is_some() {
+            return Vec::new();
+        }
+        let Some((start, len)) = sfnt_table(data, u32::from_le_bytes(*b"kern")) else {
+            return Vec::new();
+        };
+        let Some(kern) = data.get(start..start.saturating_add(len)) else {
+            return Vec::new();
+        };
+        let be16 = |at: usize| -> Option<u16> {
+            let b = kern.get(at..at.checked_add(2)?)?;
+            Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
+        };
+        // glyph -> character: the first character mapping to it, in code point order.
+        let mut glyph_to_char = std::collections::HashMap::new();
+        if let Some(sub) = f
+            .tables()
+            .cmap
+            .and_then(|c| c.subtables.into_iter().find(|s| s.is_unicode()))
+        {
+            let mut cps = Vec::new();
+            sub.codepoints(|cp| cps.push(cp));
+            cps.sort_unstable();
+            for cp in cps {
+                if let Some(g) = sub.glyph_index(cp) {
+                    glyph_to_char.entry(g.0).or_insert(cp as u16);
+                }
+            }
+        }
+        let (ppem, upem) = (self.ppem, self.units_per_em.max(1));
+        let mut pairs = Vec::new();
+        let mut at = 4usize;
+        for _ in 0..be16(2).unwrap_or(0) {
+            let (Some(length), Some(coverage)) =
+                (be16(at.saturating_add(2)), be16(at.saturating_add(4)))
+            else {
+                break;
+            };
+            if coverage >> 8 == 0 {
+                let base = at.saturating_add(6);
+                for i in 0..be16(base).unwrap_or(0) as usize {
+                    let p = base.saturating_add(8).saturating_add(i.saturating_mul(6));
+                    let (Some(l), Some(r), Some(v)) = (
+                        be16(p),
+                        be16(p.saturating_add(2)),
+                        be16(p.saturating_add(4)),
+                    ) else {
+                        break;
+                    };
+                    let mut amount = (v as i16 as i64).saturating_mul(ppem);
+                    let round = (upem >> 1).saturating_add(ppem);
+                    if amount < 0 {
+                        amount = amount.saturating_sub(round);
+                    } else if amount > 0 {
+                        amount = amount.saturating_add(round);
+                    }
+                    let amount = amount.checked_div(upem).unwrap_or(0) as i32;
+                    let ch = |g: u16| glyph_to_char.get(&g).copied().unwrap_or(0);
+                    pairs.push((ch(l), ch(r), amount));
+                }
+            }
+            at = at.saturating_add(length as usize);
+        }
+        pairs
+    }
+
+    /// The face's FONTSIGNATURE (fsUsb[4], fsCsb[2]): OS/2's Unicode and code page ranges
+    /// (version 0: Latin 1, or Symbol for a font starting at U+F000); a bitmap face's (Wine's
+    /// .fon: no OS/2) its charset's, Latin 1; with no ranges, Latin 1 for a Unicode cmap and
+    /// Symbol for a symbol one. Wine: dlls/win32u/freetype.c get_fontsig.
+    pub fn font_signature(&self, f: Option<&ttf_parser::Face>) -> [u32; 6] {
+        const FS_LATIN1: u32 = 1;
+        const FS_SYMBOL: u32 = 0x8000_0000;
+        let mut fs = [0u32; 6];
+        let os2 = f
+            .filter(|_| self.bitmap.is_none())
+            .and_then(|f| f.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")));
+        let be32 = |t: &[u8], at: usize| -> Option<u32> {
+            Some(u32::from_be_bytes(
+                t.get(at..at.checked_add(4)?)?.try_into().ok()?,
+            ))
+        };
+        let be16 = |t: &[u8], at: usize| -> Option<u16> {
+            let b = t.get(at..at.checked_add(2)?)?;
+            Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
+        };
+        if let Some(t) = os2 {
+            for (i, at) in [42usize, 46, 50, 54].into_iter().enumerate() {
+                if let Some(v) = fs.get_mut(i) {
+                    *v = be32(t, at).unwrap_or(0);
+                }
+            }
+            if be16(t, 0).unwrap_or(0) == 0 {
+                let first = be16(t, 64).unwrap_or(0);
+                fs[4] = if (0xf000..0xf100).contains(&first) {
+                    FS_SYMBOL
+                } else {
+                    FS_LATIN1
+                };
+            } else {
+                fs[4] = be32(t, 78).unwrap_or(0);
+                fs[5] = be32(t, 82).unwrap_or(0);
+            }
+        } else if self.bitmap.is_some() {
+            fs[4] = FS_LATIN1; // the .fon's ANSI_CHARSET
+        }
+        if fs[4] == 0 {
+            if let Some(cmap) = f.and_then(|f| f.tables().cmap) {
+                for sub in cmap.subtables {
+                    if sub.is_unicode() || sub.platform_id == ttf_parser::PlatformId::Macintosh {
+                        fs[4] |= FS_LATIN1;
+                    } else if sub.platform_id == ttf_parser::PlatformId::Windows
+                        && sub.encoding_id == 0
+                    {
+                        fs[4] |= FS_SYMBOL;
+                    }
+                }
+            }
+        }
+        fs
+    }
+
+    /// GetFontUnicodeRanges' ranges: (first character, count) over the characters the Unicode
+    /// cmap maps to a glyph; none for a bitmap face (its .fon has no Unicode charmap in
+    /// Wine). Wine: dlls/win32u/freetype.c freetype_get_unicode_ranges.
+    pub fn unicode_ranges(&self, f: &ttf_parser::Face) -> Vec<(u16, u16)> {
+        if self.bitmap.is_some() {
+            return Vec::new();
+        }
+        let Some(cmap) = f.tables().cmap else {
+            return Vec::new();
+        };
+        // FreeType's choice: the full-repertoire Windows table (3, 10), else the BMP one.
+        let subs: Vec<_> = cmap
+            .subtables
+            .into_iter()
+            .filter(|s| s.is_unicode())
+            .collect();
+        let Some(sub) = subs
+            .iter()
+            .find(|s| s.platform_id == ttf_parser::PlatformId::Windows && s.encoding_id == 10)
+            .or_else(|| {
+                subs.iter()
+                    .find(|s| s.platform_id == ttf_parser::PlatformId::Windows)
+            })
+            .or_else(|| subs.first())
+        else {
+            return Vec::new();
+        };
+        let mut cps = Vec::new();
+        sub.codepoints(|c| {
+            if sub.glyph_index(c).is_some_and(|g| g.0 != 0) {
+                cps.push(c);
+            }
+        });
+        cps.sort_unstable();
+        cps.dedup();
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for c in cps {
+            match ranges.last_mut() {
+                Some((low, n)) if low.saturating_add(*n) == c => *n = n.saturating_add(1),
+                _ => ranges.push((c, 1)),
+            }
+        }
+        ranges
+            .into_iter()
+            .map(|(l, n)| (l as u16, n as u16))
+            .collect()
+    }
+
+    /// GGO_NATIVE (or with `bezier`, GGO_BEZIER) records for glyph `g`; None for a bitmap
+    /// face, which has no outline (Wine: "loaded a bitmap", GDI_ERROR). Wine: freetype.c
+    /// freetype_get_glyph_outline. Its points are FreeType's hinted ones; ours are the outline
+    /// scaled to the pixel size, unhinted (GGO_UNHINTED's), so they can differ by a fraction
+    /// of a pixel.
+    pub fn glyph_outline(
+        &self,
+        f: &ttf_parser::Face,
+        g: ttf_parser::GlyphId,
+        bezier: bool,
+    ) -> Option<Vec<u8>> {
+        if self.bitmap.is_some() {
+            return None;
+        }
+        if self.fake_bold {
+            // Wine emboldens the outline (get_bold_glyph_outline: FT_Outline_EmboldenXY).
+            crate::faked::faked!(
+                "gdi32",
+                "GetGlyphOutline: synthesised bold outlines aren't emboldened"
+            );
+        }
+        let mut raw = RawContours::default();
+        f.outline_glyph(g, &mut raw);
+        let scale = self.ppem as f64 / self.units_per_em as f64;
+        let slant = if self.fake_italic { 0.2 } else { 0.0 };
+        let contours: Vec<Vec<(i64, i64, bool)>> = raw
+            .contours
+            .iter()
+            .map(|c| {
+                c.iter()
+                    .map(|&(x, y, on)| {
+                        let (sx, sy) = (x as f64 * scale * self.x_scale as f64, y as f64 * scale);
+                        (
+                            ((sx + sy * slant) * 64.0).round() as i64,
+                            (sy * 64.0).round() as i64,
+                            on,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        Some(if bezier {
+            bezier_outline(&contours)
+        } else {
+            native_outline(&contours)
+        })
+    }
+
+    /// Glyph `g`'s coverage (0..=255) in a `width` x `height` box whose top left is at (left,
+    /// top) in pixels from the origin (y up). Outlines antialiased; a strike's pixels 255.
+    fn glyph_coverage(
+        &self,
+        f: &ttf_parser::Face,
+        g: ttf_parser::GlyphId,
+        left: i32,
+        top: i32,
+        width: usize,
+        height: usize,
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; width.saturating_mul(height)];
+        if let Some((s, scale_y)) = self.bitmap {
+            if let Some(img) = f
+                .glyph_raster_image(g, s.height.clamp(1, u16::MAX as i32) as u16)
+                .filter(|i| i.pixels_per_em as i32 == s.height)
+            {
+                let img_top = (img.y as i32)
+                    .saturating_add(img.height as i32)
+                    .saturating_mul(scale_y);
+                let img_left = ((img.x as f64) * self.x_scale as f64).floor() as i32;
+                blit_strike_scaled(
+                    &img,
+                    &mut out,
+                    (width as u32, height as u32),
+                    (img_left.saturating_sub(left), top.saturating_sub(img_top)),
+                    (self.x_scale as f64, scale_y),
+                    self.fake_bold,
+                );
+            }
+            return out;
+        }
+        let scale = self.ppem as f32 / self.units_per_em as f32;
+        let mut r = ab_glyph_rasterizer::Rasterizer::new(width, height);
+        let mut b = Outline {
+            r: &mut r,
+            scale,
+            x_scale: self.x_scale,
+            slant: if self.fake_italic { 0.2 } else { 0.0 },
+            dx: left.saturating_neg() as f32,
+            baseline: top as f32,
+            last: ab_glyph_rasterizer::point(0.0, 0.0),
+            start: ab_glyph_rasterizer::point(0.0, 0.0),
+        };
+        f.outline_glyph(g, &mut b);
+        let bold = self.fake_bold;
+        r.for_each_pixel_2d(|x, y, v| {
+            let v = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            for dx in 0..=(bold as u32) {
+                let i = (y as usize)
+                    .saturating_mul(width)
+                    .saturating_add(x.saturating_add(dx) as usize);
+                if x.saturating_add(dx) as usize >= width {
+                    continue;
+                }
+                if let Some(o) = out.get_mut(i) {
+                    *o = (*o).max(v);
+                }
+            }
+        });
+        out
     }
 }
 
@@ -1662,6 +2668,294 @@ fn blit_strike_scaled(
             }
         }
     }
+}
+
+/// A character's byte in the ANSI code page (1252), None when it has none. The bytes 1252
+/// leaves undefined (0x81, 0x8d, 0x8f, 0x90, 0x9d) map to the same code points, as Wine's
+/// c_1252 table does. Wine: dlls/win32u/font.c wc_to_index (no default character).
+pub fn ansi_byte(c: u32) -> Option<u32> {
+    let u = u16::try_from(c).ok()?;
+    crate::kernel32::unicode_to_cp1252(u)
+        .or_else(|| {
+            (u < 0x100 && crate::kernel32::cp1252_to_unicode(u as u8) == u).then_some(u as u8)
+        })
+        .map(u32::from)
+}
+
+/// A glyph's contours as TrueType stores them: points (x, y, on-curve), implied on-curve
+/// midpoints and the closing point left out, as FreeType's FT_Outline has them. ttf_parser
+/// hands out segments; a quad whose end is the midpoint of its control and the next quad's
+/// was an implied point.
+#[derive(Default)]
+struct RawContours {
+    contours: Vec<Vec<(f32, f32, bool)>>,
+    last_ctrl: Option<(f32, f32)>,
+}
+
+impl RawContours {
+    fn push(&mut self, p: (f32, f32, bool)) {
+        if let Some(c) = self.contours.last_mut() {
+            c.push(p);
+        }
+    }
+}
+
+impl ttf_parser::OutlineBuilder for RawContours {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.contours.push(vec![(x, y, true)]);
+        self.last_ctrl = None;
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.push((x, y, true));
+        self.last_ctrl = None;
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        if let (Some((cx, cy)), Some(c)) = (self.last_ctrl, self.contours.last_mut()) {
+            let (mx, my) = ((cx + x1) / 2.0, (cy + y1) / 2.0);
+            if c.len() > 1
+                && c.last().is_some_and(|&(px, py, on)| {
+                    on && (px - mx).abs() < 1e-3 && (py - my).abs() < 1e-3
+                })
+            {
+                c.pop();
+            }
+        }
+        self.push((x1, y1, false));
+        self.push((x, y, true));
+        self.last_ctrl = Some((x1, y1));
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        // A CFF outline's cubic controls; FreeType tags them FT_CURVE_TAG_CUBIC, which Wine's
+        // outline code treats as off-curve too.
+        self.push((x1, y1, false));
+        self.push((x2, y2, false));
+        self.push((x, y, true));
+        self.last_ctrl = None;
+    }
+    fn close(&mut self) {
+        // ttf_parser closes each contour with a segment back to its first point.
+        if let Some(c) = self.contours.last_mut() {
+            if c.len() > 1 {
+                c.pop();
+            }
+        }
+        self.last_ctrl = None;
+    }
+}
+
+/// A 26.6 point as POINTFX (two FIXEDs: WORD fract, short value). Wine: freetype.c
+/// FTVectorToPOINTFX.
+fn pointfx(out: &mut Vec<u8>, (x, y): (i64, i64)) {
+    for v in [x, y] {
+        let value = (v >> 6) as i16;
+        let mut fract = ((v & 0x3f) << 10) as u16;
+        fract |= (fract >> 6) | (fract >> 12);
+        out.extend_from_slice(&fract.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+const TT_POLYGON_TYPE: u32 = 24;
+pub(crate) const TT_PRIM_LINE: u16 = 1;
+pub(crate) const TT_PRIM_QSPLINE: u16 = 2;
+pub(crate) const TT_PRIM_CSPLINE: u16 = 3;
+
+/// A TTPOLYGONHEADER (cb filled in by the caller) at the end of `out`; its offset.
+fn polygon_header(out: &mut Vec<u8>, start: (i64, i64)) -> usize {
+    let at = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&TT_POLYGON_TYPE.to_le_bytes());
+    pointfx(out, start);
+    at
+}
+
+fn put_u16(out: &mut [u8], at: usize, v: u16) {
+    put_bytes(out, at, &v.to_le_bytes());
+}
+
+fn put_u32(out: &mut [u8], at: usize, v: u32) {
+    put_bytes(out, at, &v.to_le_bytes());
+}
+
+fn put_bytes(out: &mut [u8], at: usize, v: &[u8]) {
+    for (o, b) in out.iter_mut().skip(at).zip(v) {
+        *o = *b;
+    }
+}
+
+/// GGO_NATIVE: TTPOLYGONHEADERs, each followed by TTPOLYCURVEs of lines and quadratic
+/// splines. Wine: freetype.c get_native_glyph_outline.
+fn native_outline(contours: &[Vec<(i64, i64, bool)>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for pts in contours {
+        // Contours of one point are left out.
+        let n = pts.len();
+        let Some(&(sx, sy, _)) = pts.first().filter(|_| n > 1) else {
+            continue;
+        };
+        let pt = |i: usize| pts.get(i).map_or((0, 0), |&(x, y, _)| (x, y));
+        let on = |i: usize| pts.get(i).is_some_and(|p| p.2);
+        let header = polygon_header(&mut out, (sx, sy));
+        let mut i = 1;
+        while i < n {
+            let kind = if on(i) { TT_PRIM_LINE } else { TT_PRIM_QSPLINE };
+            let curve = out.len();
+            out.extend_from_slice(&[0; 4]);
+            let mut cpfx: u16 = 0;
+            loop {
+                pointfx(&mut out, pt(i));
+                cpfx = cpfx.saturating_add(1);
+                i = i.saturating_add(1);
+                if !(i < n && on(i) == on(i.saturating_sub(1))) {
+                    break;
+                }
+            }
+            // At the end of a contour Windows adds the start point, but only for splines.
+            if i >= n && !on(i.saturating_sub(1)) {
+                pointfx(&mut out, pt(0));
+                cpfx = cpfx.saturating_add(1);
+            } else if i < n && on(i) {
+                // A spline's closing on-curve point.
+                pointfx(&mut out, pt(i));
+                cpfx = cpfx.saturating_add(1);
+                i = i.saturating_add(1);
+            }
+            put_u16(&mut out, curve, kind);
+            put_u16(&mut out, curve.saturating_add(2), cpfx);
+        }
+        let cb = out.len().saturating_sub(header) as u32;
+        put_u32(&mut out, header, cb);
+    }
+    out
+}
+
+/// GGO_BEZIER: as GGO_NATIVE with the quadratic splines as cubic ones (each three points).
+/// Wine: freetype.c get_bezier_glyph_outline.
+fn bezier_outline(contours: &[Vec<(i64, i64, bool)>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for pts in contours {
+        let n = pts.len();
+        let Some(&(sx, sy, _)) = pts.first() else {
+            continue;
+        };
+        let pt = |i: usize| pts.get(i).map_or((0, 0), |&(x, y, _)| (x, y));
+        let on = |i: usize| pts.get(i).is_some_and(|p| p.2);
+        let mid = |a: (i64, i64), b: (i64, i64)| {
+            (
+                a.0.saturating_add(b.0).saturating_add(1) >> 1,
+                a.1.saturating_add(b.1).saturating_add(1) >> 1,
+            )
+        };
+        let header = polygon_header(&mut out, (sx, sy));
+        let mut i = 1;
+        while i < n {
+            let line = on(i);
+            let curve = out.len();
+            out.extend_from_slice(&[0; 4]);
+            let mut cpfx: u16 = 0;
+            loop {
+                if line {
+                    pointfx(&mut out, pt(i));
+                    cpfx = cpfx.saturating_add(1);
+                } else {
+                    let p = pt(i);
+                    let prev = i.saturating_sub(1);
+                    let c0 = if on(prev) { pt(prev) } else { mid(pt(prev), p) };
+                    let next = i.saturating_add(1);
+                    let c3 = if next >= n {
+                        pt(0)
+                    } else if on(next) {
+                        pt(next)
+                    } else {
+                        mid(pt(next), p)
+                    };
+                    // r1 = 1/3 p0 + 2/3 p1, r2 = 1/3 p2 + 2/3 p1.
+                    let third = |v: i64| v.saturating_add(1).checked_div(3).unwrap_or(0);
+                    let two = (third(p.0.saturating_mul(2)), third(p.1.saturating_mul(2)));
+                    let c1 = (
+                        two.0.saturating_add(third(c0.0)),
+                        two.1.saturating_add(third(c0.1)),
+                    );
+                    let c2 = (
+                        two.0.saturating_add(third(c3.0)),
+                        two.1.saturating_add(third(c3.1)),
+                    );
+                    pointfx(&mut out, c1);
+                    pointfx(&mut out, c2);
+                    pointfx(&mut out, c3);
+                    cpfx = cpfx.saturating_add(3);
+                }
+                i = i.saturating_add(1);
+                if !(i < n && on(i) == on(i.saturating_sub(1))) {
+                    break;
+                }
+            }
+            // A spline's closing point is already its last.
+            if i < n && on(i) {
+                i = i.saturating_add(1);
+            }
+            put_u16(
+                &mut out,
+                curve,
+                if line { TT_PRIM_LINE } else { TT_PRIM_CSPLINE },
+            );
+            put_u16(&mut out, curve.saturating_add(2), cpfx);
+        }
+        let cb = out.len().saturating_sub(header) as u32;
+        put_u32(&mut out, header, cb);
+    }
+    out
+}
+
+/// An sfnt table's bytes in the file: (start, length) for the tag as GetFontData packs it (the
+/// four characters little-endian, 'name' = 0x656d616e); 0 is the whole file. None: no such
+/// table. Wine: freetype.c freetype_get_font_data (FT_Load_Sfnt_Table).
+pub fn sfnt_table(data: &[u8], tag: u32) -> Option<(usize, usize)> {
+    if tag == 0 {
+        return Some((0, data.len()));
+    }
+    let be16 = |at: usize| -> Option<usize> {
+        let b = data.get(at..at.checked_add(2)?)?;
+        Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]) as usize)
+    };
+    let be32 = |at: usize| -> Option<usize> {
+        let b = data.get(at..at.checked_add(4)?)?;
+        Some(u32::from_be_bytes(b.try_into().ok()?) as usize)
+    };
+    let want = tag.to_le_bytes();
+    (0..be16(4)?).find_map(|i| {
+        let rec = i.checked_mul(16)?.checked_add(12)?;
+        (data.get(rec..rec.checked_add(4)?)? == want)
+            .then(|| Some((be32(rec.checked_add(8)?)?, be32(rec.checked_add(12)?)?)))?
+    })
+}
+
+/// FreeType's FT_STYLE_FLAG_BOLD for an sfnt: OS/2 fsSelection bit 5 when there's an OS/2
+/// table, else head's macStyle bit 0. Wine: freetype.c get_ntm_flags reads it.
+pub fn style_bold(f: &ttf_parser::Face) -> bool {
+    let raw = f.raw_face();
+    let be16 = |t: &[u8], at: usize| -> Option<u16> {
+        let b = t.get(at..at.checked_add(2)?)?;
+        Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
+    };
+    match raw.table(ttf_parser::Tag::from_bytes(b"OS/2")) {
+        Some(os2) => be16(os2, 62).is_some_and(|fs| fs & 0x20 != 0),
+        None => raw
+            .table(ttf_parser::Tag::from_bytes(b"head"))
+            .and_then(|h| be16(h, 44))
+            .is_some_and(|m| m & 1 != 0),
+    }
+}
+
+/// OS/2's usDefaultChar (version 2 and later), None without one.
+fn os2_default_char(f: &ttf_parser::Face) -> Option<u32> {
+    let os2 = f.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2"))?;
+    let be16 = |at: usize| -> Option<u16> {
+        let b = os2.get(at..at.checked_add(2)?)?;
+        Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
+    };
+    (be16(0)? >= 2).then_some(())?;
+    be16(0x58).map(u32::from)
 }
 
 /// A glyph's advance in a strike (EBLC/EBDT; the same tables FreeType's sfnt driver reads for
@@ -1815,6 +3109,7 @@ mod tests {
         }
     }
 
+    // provenance: wine-data dlls/gdi32/tests/font.c test_height_selection (LGPL-2.1-or-later)
     /// Wine's gdi32 font.c test_height_selection: Tahoma's tmHeight, tmAscent, tmDescent,
     /// tmInternalLeading (within one where Windows' isn't exact) and tmExternalLeading.
     #[test]
@@ -1942,6 +3237,7 @@ mod tests {
             let weight = f.tables().os2.map_or(400, |o| o.weight().to_number());
             assert_eq!(weight, face.weight, "{}: weight", face.file);
             assert_eq!(f.is_italic(), face.italic, "{}: italic", face.file);
+            assert_eq!(style_bold(&f), face.bold, "{}: bold style flag", face.file);
             assert_eq!(file_metrics(&data), metrics(face), "{}: metrics", face.file);
             checked += 1;
         }
@@ -1991,6 +3287,7 @@ mod tests {
         }
     }
 
+    // provenance-begin: wine-data dlls/gdi32/tests/font.c test_bitmap_font_metrics, test_stock_fonts, test_fake_bold_font (LGPL-2.1-or-later)
     /// The strike a height gets and its scale (Wine: font.c find_best_matching_face and
     /// select_font): the largest at or below the request, else the smallest above; a negative
     /// height is the strike's height less its internal leading.
@@ -2140,6 +3437,7 @@ mod tests {
         assert_eq!((x2.tm.height, x2.tm.ascent, x2.tm.descent), (26, 22, 4));
         assert_eq!(x2.advances(&['A' as u32]), vec![16]);
     }
+    // provenance-end
 
     /// OUT_TT_ONLY_PRECIS takes no bitmap face (Wine: font_SelectFont's can_use_bitmap).
     #[test]
@@ -2151,6 +3449,7 @@ mod tests {
         assert_ne!(r.face.family, "MS Sans Serif");
     }
 
+    // provenance: wine-data/fact fonts/*.fon via sfnt2fon (Wine's FNT char tables) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// The strike rows against the .ttf files sfnt2fon builds the .fon files from: a strike of
     /// that size whose EBLC ascender is the row's, the widest advance over 0x20..=0xff (code
     /// page 1252) the row's maximum width, and MS Sans Serif's "A" as Wine's FNT tables have
@@ -2206,7 +3505,7 @@ mod tests {
                 let face = FACES.iter().find(|f| f.file == "tahoma.ttf").unwrap();
                 let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../../wine/wine-12.0-rc1/fonts");
-                unsafe { std::env::set_var(FONTS_ENV, &dir) };
+                unsafe { envvar::set_var(FONTS_ENV, &dir) };
                 assert!(font_file(face).is_some());
                 let other = FACES
                     .iter()

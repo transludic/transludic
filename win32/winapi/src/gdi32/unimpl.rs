@@ -1,6 +1,7 @@
 //! Functions winapi doesn't implement (generated from Wine's .spec argument lists for
 //! Warcraft II Remastered's imports): each reports the call and returns its failure
 //! value, or succeeds silently where doing nothing is right.
+// provenance-file: wine-data/fact wine-12.0-rc1 dlls/gdi32/gdi32.spec (export names and argument counts)
 
 #![allow(non_snake_case)]
 
@@ -12,23 +13,8 @@ pub fn CombineRgn(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32
 }
 
 #[win32_derive::dllexport]
-pub fn CreateDCW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("gdi32!CreateDCW", 0x0u32, a0, a1, a2, a3)
-}
-
-#[win32_derive::dllexport]
 pub fn CreateRectRgn(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
     crate::unimplemented_call!("gdi32!CreateRectRgn", 0x0u32, a0, a1, a2, a3)
-}
-
-#[win32_derive::dllexport]
-pub fn GdiFlush(_ctx: &mut Context) -> u32 {
-    0x1
-}
-
-#[win32_derive::dllexport]
-pub fn GetCharABCWidthsA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("gdi32!GetCharABCWidthsA", 0x0u32, a0, a1, a2, a3)
 }
 
 #[win32_derive::dllexport]

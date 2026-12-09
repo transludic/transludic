@@ -87,6 +87,7 @@ pub const PS_INPUTS: &str = "    let fc = vin.pos;
     let d3d_fog = vin.fog;
 ";
 
+// provenance-begin: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_fog_code, shader_glsl_texm3x2depth (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The tail of every pixel stage: fog and the alpha test on the color `c` (a var). The block at
 /// `pb` starts with (alpha reference, ...), the fog color and the fog parameters (start, end,
 /// density, 1 / (end - start)).
@@ -898,6 +899,7 @@ impl Gen<'_> {
         }
     }
 }
+// provenance-end
 
 fn cmp_op(c: u8) -> &'static str {
     match c {
@@ -1338,7 +1340,7 @@ mod tests {
 
     /// THESEUS_WGSL_OUT=<dir>: write the translations for checking with a WGSL validator.
     fn save(name: &str, s: &str) {
-        if let Ok(dir) = std::env::var("THESEUS_WGSL_OUT") {
+        if let Ok(dir) = envvar::var("THESEUS_WGSL_OUT") {
             std::fs::write(format!("{dir}/{name}.wgsl"), s).unwrap();
         }
     }
@@ -1349,7 +1351,7 @@ mod tests {
     #[test]
     fn corpus() {
         use crate::d3dx9_27::fx::{Effect, PT_PIXELSHADER, PT_VERTEXSHADER};
-        let Ok(dir) = std::env::var("THESEUS_FX_DIR") else {
+        let Ok(dir) = envvar::var("THESEUS_FX_DIR") else {
             return;
         };
         let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1371,7 +1373,7 @@ mod tests {
                 }
             }
         }
-        if let Ok(d) = std::env::var("THESEUS_D3D9_DUMP_DIR") {
+        if let Ok(d) = envvar::var("THESEUS_D3D9_DUMP_DIR") {
             for e in std::fs::read_dir(&d).unwrap().flatten() {
                 let path = e.path();
                 blobs.push((

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// The format engine is a port of FreeBSD libc (the notice below); the rest is Apache-2.0.
+// See NOTICE and doc/LICENSING.md.
+
 //! The printf family: one format engine for narrow and wide output, over variadic slots or a
 //! va_list.
 //!
@@ -171,6 +175,7 @@ impl Flags {
 
 const C: fn(u8) -> u16 = |c| c as u16;
 
+// provenance: other-BSD-3-Clause lib/libc/stdio/printfcommon.h [__ujtoa] (BSD-3-Clause)
 /// The digits of `v` in `base` (vfprintf.c's __ujtoa); `octzero`: a leading 0 for # octal.
 fn ujtoa(mut v: u64, base: u64, octzero: bool, upper: bool) -> Vec<u16> {
     let xdigs: &[u8] = if upper {
@@ -193,6 +198,7 @@ fn ujtoa(mut v: u64, base: u64, octzero: bool, upper: bool) -> Vec<u16> {
     cp
 }
 
+// provenance: other-BSD-3-Clause lib/libc/stdio/vfprintf.c [__vfprintf] (BSD-3-Clause)
 /// Format `fmt` (code units: bytes for the narrow API, UTF-16 for the wide one) into code
 /// units of the same width.
 pub fn format(
@@ -273,7 +279,10 @@ pub fn format(
         loop {
             match ch_at(i) {
                 b'h' => f.short = true,
-                b'l' if f.long => f.llong = true,
+                // Microsoft's runtimes before msvcr80 have no "ll": the second l is l again, and
+                // one 32-bit argument is read (issue 0729's probe, msvcrt_ms: Wine reads 64 bits).
+                // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 printf (observed)
+                b'l' if f.long && !super::ms::ms_crt() => f.llong = true,
                 b'l' => f.long = true,
                 b'j' => f.llong = true,
                 b'w' => f.wide = true,
@@ -432,6 +441,7 @@ pub fn format(
     Ok(out)
 }
 
+// provenance: other-BSD-3-Clause FreeBSD libc (freebsd-ltp/fbsd-src/lib/libc) stdio/vfprintf.c __vfprintf, the 'number:' label (within lines 302-1088) (BSD-3-Clause)
 /// An integer conversion's digits. ``... diouXx conversions ... if a precision is specified,
 /// the 0 flag will be ignored.'' ``The result of converting a zero value with an explicit
 /// precision of zero is no characters.'' Defect Report #151: "%#.0o" prints 0.
@@ -524,6 +534,7 @@ fn round_digits(mut digits: Vec<u8>, mut expt: i32, keep: i32) -> (Vec<u8>, i32)
     (digits, expt)
 }
 
+// provenance: other-BSD-3-Clause FreeBSD libc (freebsd-ltp/fbsd-src/lib/libc) stdio/vfprintf.c __vfprintf fp_begin/fp_common and the float output (e.g. 'Make %[gG] smell like %[fF]' at line 784) (BSD-3-Clause)
 /// %e %f %g %a of v (its sign is the caller's): vfprintf.c's "fp_begin"/"fp_common" and its
 /// digit layout, on msvcrt's digits.
 fn float(v: f64, ch: u8, prec: i32, alt: bool) -> Vec<u16> {
@@ -610,7 +621,7 @@ fn float(v: f64, ch: u8, prec: i32, alt: bool) -> Vec<u16> {
             if expt <= 0 {
                 out.push(C(b'0'));
                 if prec > 0 || alt {
-                    out.push(C(b'.'));
+                    out.push(C(super::locale::decimal_point()));
                 }
                 out.extend(std::iter::repeat_n(C(b'0'), (-expt) as usize));
                 // already handled initial 0's
@@ -619,7 +630,7 @@ fn float(v: f64, ch: u8, prec: i32, alt: bool) -> Vec<u16> {
                 print_and_pad(&mut out, 0, expt);
                 cp = expt;
                 if prec > 0 || alt {
-                    out.push(C(b'.'));
+                    out.push(C(super::locale::decimal_point()));
                 }
             }
             print_and_pad(&mut out, cp, prec);
@@ -628,7 +639,7 @@ fn float(v: f64, ch: u8, prec: i32, alt: bool) -> Vec<u16> {
             // %[eE] or sufficiently long %[gG]
             out.push(C(digits[0]));
             if prec > 1 || alt {
-                out.push(C(b'.'));
+                out.push(C(super::locale::decimal_point()));
                 print_and_pad(&mut out, 1, prec - 1);
             }
             exponent(&mut out, e, expt - 1);
@@ -697,7 +708,7 @@ fn hex_float(v: f64, prec: i32, alt: bool, upper: bool) -> Vec<u16> {
     let total = if prec < 0 { 14 } else { prec.saturating_add(1) };
     let mut out = vec![C(xdigs[lead])];
     if total > 1 || alt {
-        out.push(C(b'.'));
+        out.push(C(super::locale::decimal_point()));
         out.extend(nibbles.iter().map(|&n| C(xdigs[n as usize])));
         out.extend(std::iter::repeat_n(
             C(b'0'),
@@ -856,6 +867,35 @@ pub fn _vscprintf(ctx: &mut Context, fmt: u32, va: u32) -> i32 {
         Ok(units) => units.len() as i32,
         Err(Unrepresentable) => -1,
     }
+}
+
+/// _scprintf: the length printf would give, without writing it (-1 if a wide argument has no
+/// ANSI form).
+// Wine: dlls/msvcrt/wcs.c _scprintf (_vscprintf over its arguments)
+// (tools/wineprobe/msvcrt_batch7).
+#[win32_derive::dllexport(cdecl)]
+pub fn _scprintf(ctx: &mut Context) -> i32 {
+    let mut a = Args::stack(ctx, 0);
+    let fmt = a.ptr(ctx);
+    let fmt = read_fmt(ctx, fmt, false);
+    match format(ctx, &fmt, &mut a, false) {
+        Ok(units) => units.len() as i32,
+        Err(Unrepresentable) => -1,
+    }
+}
+
+/// vswprintf (msvcrt's, without a count): _vswprintf, as swprintf with a va_list.
+// Wine: dlls/msvcrt/wcs.c _vswprintf (msvcrt.spec: vswprintf is _vswprintf)
+// (tools/wineprobe/msvcrt_batch7).
+#[win32_derive::dllexport(cdecl)]
+pub fn vswprintf(ctx: &mut Context, buf: u32, fmt: u32, va: u32) -> i32 {
+    print_buffer(ctx, buf, None, fmt, Args::va_list(ctx, va), true)
+}
+
+// Wine: dlls/msvcrt/wcs.c _vswprintf (_vsnwprintf with no limit).
+#[win32_derive::dllexport(cdecl)]
+pub fn _vswprintf(ctx: &mut Context, buf: u32, fmt: u32, va: u32) -> i32 {
+    vswprintf(ctx, buf, fmt, va)
 }
 
 #[win32_derive::dllexport(cdecl)]

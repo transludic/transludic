@@ -72,33 +72,62 @@ pub fn _ftol(ctx: &mut Context) -> u32 {
     msvcrt::_ftol(ctx)
 }
 
-/// pow on the x87 stack: st(1) raised to st(0); both are popped and the result pushed.
+/// pow on the x87 stack: msvcrt's (CRTDLL's is the same function).
+// Wine: dlls/msvcrt/math.c CREATE_FPU_FUNC2(_CIpow)
 #[win32_derive::dllexport(cdecl)]
 pub fn _CIpow(ctx: &mut Context) {
-    let y = ctx.cpu.fpu.get(0);
-    let x = ctx.cpu.fpu.get(1);
-    ctx.cpu.fpu.pop();
-    ctx.cpu.fpu.set(0, x.powf(y));
+    msvcrt::_CIpow(ctx)
 }
 
-/// Upper-cases the string in place (the C locale) and returns it.
+// Wine: dlls/msvcrt/string.c _strupr
 #[win32_derive::dllexport(cdecl)]
 pub fn _strupr(ctx: &mut Context, s: u32) -> u32 {
-    let len = ctx.memory.read_cstr(s).len();
-    ctx.memory.bytes[s as usize..s as usize + len].make_ascii_uppercase();
-    s
+    msvcrt::_strupr(ctx, s)
 }
 
-/// A pure virtual function was called: the runtime reports it and ends the program.
+// Wine: dlls/msvcrt/exit.c _purecall
 #[win32_derive::dllexport(cdecl)]
-pub fn _purecall(_ctx: &mut Context) -> u32 {
-    panic!("crtdll: _purecall (a pure virtual function was called)");
+pub fn _purecall(ctx: &mut Context) {
+    msvcrt::_purecall(ctx)
 }
 
-/// The absolute path of `rel` into `buf` (`len` bytes; a null `buf` is not supported), or 0.
+#[cfg(test)]
+mod purecall_tests {
+    /// crtdll's _purecall (msvcrt's, with no handler set) under Wine 12 (tools/wineprobe/sc_pending.c):
+    /// the process ends with exit code 255 and "runtime error R6025"; nothing after the call runs.
+    #[test]
+    fn purecall_ends_the_process_as_wine() {
+        const VAR: &str = "THESEUS_PURECALL_CHILD";
+        if std::env::var(VAR).is_ok() {
+            let mut ctx = crate::test_util::context();
+            super::_purecall(&mut ctx);
+            println!("after _purecall");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "crtdll::purecall_tests::purecall_ends_the_process_as_wine",
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(VAR, "1")
+            .env("THESEUS_HEADLESS", "1")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(255), "{text}");
+        assert!(text.contains("runtime error R6025"), "{text}");
+        assert!(!text.contains("after _purecall"), "{text}");
+    }
+}
+
+// Wine: dlls/msvcrt/dir.c _fullpath
 #[win32_derive::dllexport(cdecl)]
 pub fn _fullpath(ctx: &mut Context, buf: u32, rel: u32, len: u32) -> u32 {
-    assert!(buf != 0, "crtdll: _fullpath without a buffer");
-    let n = crate::kernel32::GetFullPathNameA(ctx, crate::ptr::Ptr::new(rel), len, buf, 0);
-    if n == 0 || n >= len { 0 } else { buf }
+    msvcrt::_fullpath(ctx, buf, rel, len)
 }

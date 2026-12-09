@@ -17,6 +17,19 @@
 //! recorded so far and waits for the page to run it.
 
 use std::cell::{Cell, RefCell};
+
+/// A pixel transfer through a GL pixel buffer object (glow's BufferOffset), which the renderers
+/// never make (render.rs, d3d9 and webgpu pass slices) and the recorder has no command for:
+/// the call is dropped and reported, rather than a panic taking the page down.
+#[cold]
+fn no_pixel_buffer(call: &str) {
+    log::error!("opengl32 remote: {call} through a pixel buffer object isn't recorded; dropped");
+    crate::faked::hit_dyn(
+        "faked",
+        "opengl32",
+        &format!("{call} through a pixel buffer: dropped"),
+    );
+}
 use std::num::NonZeroU32;
 use std::sync::atomic::AtomicU32;
 
@@ -438,7 +451,8 @@ impl Gl {
         pixels: glow::PixelUnpackData,
     ) {
         let glow::PixelUnpackData::Slice(data) = pixels else {
-            unimplemented!("tex_image_2d from a buffer")
+            no_pixel_buffer("tex_image_2d");
+            return;
         };
         let args = [
             target,
@@ -466,7 +480,8 @@ impl Gl {
         pixels: glow::PixelUnpackData,
     ) {
         let glow::PixelUnpackData::Slice(data) = pixels else {
-            unimplemented!("tex_sub_image_2d from a buffer")
+            no_pixel_buffer("tex_sub_image_2d");
+            return;
         };
         let args = [
             target,
@@ -498,7 +513,8 @@ impl Gl {
         pixels: glow::CompressedPixelUnpackData,
     ) {
         let glow::CompressedPixelUnpackData::Slice(data) = pixels else {
-            unimplemented!("compressed_tex_sub_image_2d from a buffer")
+            no_pixel_buffer("compressed_tex_sub_image_2d");
+            return;
         };
         let args = [
             target,
@@ -540,7 +556,8 @@ impl Gl {
         pixels: glow::PixelPackData,
     ) {
         let glow::PixelPackData::Slice(Some(out)) = pixels else {
-            unimplemented!("read_pixels into a buffer")
+            no_pixel_buffer("read_pixels");
+            return;
         };
         let args = [
             x.word(),
@@ -726,7 +743,8 @@ impl Gl {
         pixels: glow::PixelUnpackData,
     ) {
         let glow::PixelUnpackData::Slice(data) = pixels else {
-            unimplemented!("tex_sub_image_3d from a buffer")
+            no_pixel_buffer("tex_sub_image_3d");
+            return;
         };
         let args = [
             target,

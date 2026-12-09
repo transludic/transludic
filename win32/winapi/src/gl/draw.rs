@@ -365,6 +365,7 @@ impl Front {
                 mode,
                 has_rgb: base.has_rgb(),
                 has_alpha: base.has_alpha(),
+                intensity: base == Base::Intensity,
                 rgb: (
                     func(env.combine_rgb),
                     std::array::from_fn(|i| (src(env.src_rgb[i]), opnd(env.op_rgb[i]))),

@@ -1,7 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// WinVerifyTrust follows Wine (found by the provenance review, issue 628 follow-up); the rest is
+// this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/wintrust/wintrust_main.c:
+//   Copyright 2001 Rein Klazes
+//   Copyright 2007 Juan Lang
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! wintrust.dll: WinVerifyTrust, the Authenticode check programs run on their own files. Which
 //! files are unsigned is answered as Wine does; a signature that is present isn't verified
 //! (winapi has no Authenticode verifier or root certificate store), so a signed file is
 //! trusted, reported through faked!.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -80,7 +90,8 @@ fn subject(path: &str) -> Subject {
     }
     let lfanew = u32::from_le_bytes([head[0x3c], head[0x3d], head[0x3e], head[0x3f]]);
     // Signature, file header (20), then the optional header's magic and data directories.
-    let mut nt = [0u8; 24 + 0x90];
+    // (PE32+'s security entry ends 176 bytes in: room for it.)
+    let mut nt = [0u8; 24 + 0xa0];
     if f.seek(SeekFrom::Start(u64::from(lfanew))).is_err() || f.read_exact(&mut nt).is_err() {
         return Subject::Unknown;
     }
@@ -141,6 +152,7 @@ fn verify_file(ctx: &Context, data: u32) -> u32 {
     }
 }
 
+// provenance: wine-port dlls/wintrust/wintrust_main.c WinVerifyTrust (lines 658-715) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// WinVerifyTrust: whether `ActionData`'s subject is trusted for `ActionID`; the error is also
 /// the thread's last error.
 // Wine: dlls/wintrust/wintrust_main.c WinVerifyTrust (the old-style actions to their own
@@ -216,6 +228,21 @@ mod tests {
         [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee],
     );
 
+    /// A minimal PE32+ file whose certificate table has `cert_size` bytes.
+    fn pe64(cert_size: u32) -> Vec<u8> {
+        let mut b = pe(0);
+        let mut put = |at: usize, src: &[u8]| {
+            for (d, s) in b.iter_mut().skip(at).zip(src) {
+                *d = *s;
+            }
+        };
+        put(0x58, &0x20bu16.to_le_bytes());
+        // The security directory entry at 0x58 + 112 + 32.
+        put(0xe8, &0x180u32.to_le_bytes());
+        put(0xec, &cert_size.to_le_bytes());
+        b
+    }
+
     /// A minimal PE32 file whose certificate table has `cert_size` bytes.
     fn pe(cert_size: u32) -> Vec<u8> {
         let mut b = vec![0u8; 0x200];
@@ -247,6 +274,8 @@ mod tests {
             std::fs::write(dir.join("text.exe"), b"not a program").unwrap();
             std::fs::write(dir.join("unsigned.exe"), pe(0)).unwrap();
             std::fs::write(dir.join("signed.exe"), pe(0x40)).unwrap();
+            std::fs::write(dir.join("unsigned64.exe"), pe64(0)).unwrap();
+            std::fs::write(dir.join("signed64.exe"), pe64(0x40)).unwrap();
             let mut ctx = crate::test_util::context();
             crate::guest::write_bytes(&mut ctx.memory, 0x1800, &GENERIC_VERIFY_V2);
             let (data, file, path) = (0x2000, 0x2100, 0x2200);
@@ -310,6 +339,20 @@ mod tests {
             check(
                 &mut ctx,
                 "C:\\signed.exe",
+                WTD_STATEACTION_VERIFY,
+                ERROR_SUCCESS,
+            );
+            // PE32+: the security entry 16 bytes further in (the review of main: it was read
+            // past the header buffer, so a signed PE32+ read as unsigned).
+            check(
+                &mut ctx,
+                "C:\\unsigned64.exe",
+                WTD_STATEACTION_VERIFY,
+                TRUST_E_NOSIGNATURE,
+            );
+            check(
+                &mut ctx,
+                "C:\\signed64.exe",
                 WTD_STATEACTION_VERIFY,
                 ERROR_SUCCESS,
             );

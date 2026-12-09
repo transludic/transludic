@@ -1,0 +1,13 @@
+# win32/winapi/src/d3dim/mod.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dim/mod.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/ddraw/main.c", "wine-12.0-rc1 dlls/ddraw/utils.c"]
+introduced_by = ["4b57e08d"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "HRESULT values are wine-data"
+pending = "d3dlegacy-fixes"

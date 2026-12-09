@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// civil, asctime follow Wine (found by the provenance review, issue 628 follow-up); the rest is
+// this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/msvcrt/time.c:
+//   Copyright 1996,1998 Marcus Meissner
+//   Copyright 1996 Jukka Iivonen
+//   Copyright 1997,2000 Uwe Bonnes
+//   Copyright 2000 Jon Griffiths
+//   Copyright 2004 Hans Leidekker
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Time: time_t values, struct tm (in the thread's block, as msvcrt returns it), asctime's
 //! text, clock(). Local time is UTC shifted by the host's current offset (no DST rules).
 
@@ -13,6 +25,7 @@ fn now() -> (i64, i64) {
     ((ms / 1000.0).floor() as i64, tz_minutes as i64 * 60)
 }
 
+// provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") civil_from_days (LicenseRef-PublicDomain)
 /// Days since 1970-01-01 -> (year, month 1-12, day 1-31) (Howard Hinnant's civil_from_days).
 fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -118,6 +131,8 @@ pub fn localtime(ctx: &mut Context, t: u32) -> u32 {
     to_tm(ctx, t + local_offset())
 }
 
+// provenance: wine-port dlls/msvcrt/time.c asctime_buf (lines 1610-1638) (LGPL-2.1-or-later)
+// Wine: dlls/msvcrt/time.c asctime, asctime_buf
 /// "Thu Jan 01 00:00:00 1970\n" in the thread's buffer.
 #[win32_derive::dllexport(cdecl)]
 pub fn asctime(ctx: &mut Context, tm: u32) -> u32 {
@@ -189,4 +204,25 @@ pub fn clock(_ctx: &mut Context) -> i32 {
     let now = host::host().time_ns();
     let start = *START.get_or_init(|| now);
     ((now - start) / 1_000_000) as i32
+}
+
+/// _wctime: ctime as UTF-16, in the thread's buffer (26 characters).
+// Wine: dlls/msvcrt/time.c _wctime32 (_wasctime(_localtime32(time)): asctime's text widened
+// into the thread's wasctime buffer; NULL when localtime fails).
+#[win32_derive::dllexport(cdecl)]
+pub fn _wctime(ctx: &mut Context, t: u32) -> u32 {
+    let text = ctime(ctx, t);
+    if text == 0 {
+        return 0;
+    }
+    let bytes = ctx.memory.read_cstr(text).to_vec();
+    let buf = tls(ctx).wrapping_add(Tls::WASCTIME);
+    let n = bytes.len().min(25);
+    for (i, &b) in bytes.iter().take(n).enumerate() {
+        ctx.memory
+            .write::<u16>(buf.wrapping_add((i as u32).wrapping_mul(2)), u16::from(b));
+    }
+    ctx.memory
+        .write::<u16>(buf.wrapping_add((n as u32).wrapping_mul(2)), 0);
+    buf
 }

@@ -133,6 +133,9 @@ pub struct Gpu {
     decls: HashMap<u32, Vec<Element>>,
     vs_dcls: HashMap<u32, Vec<(u8, u8, u8)>>,
     palette: [[u8; 4]; 256],
+    /// The screen's palette and the objects converted through it (Backend::set_screen_palette).
+    screen_palette: [[u8; 4]; 256],
+    screen: Vec<u32>,
     window: (u32, u32),
     /// The vertex stages' position fixup for the current viewport (apply_view, wgsl::FIXUP).
     posfix: [f32; 4],
@@ -318,6 +321,8 @@ impl Gpu {
             decls: HashMap::default(),
             vs_dcls: HashMap::default(),
             palette: [[255; 4]; 256],
+            screen_palette: [[255; 4]; 256],
+            screen: Vec::new(),
             window: (w, h),
             posfix: [1.0, 1.0, 0.0, 0.0],
             array_of: HashMap::default(),
@@ -531,7 +536,15 @@ impl Gpu {
         match upload {
             Upload::None => {}
             Upload::Raw if block => {
-                let src = &mem[po.data..][..slice as usize];
+                let Some(src) = crate::guest::bytes(mem, po.data, slice as usize) else {
+                    // (The level's own heap block, sized by its format: a range outside the guest
+                    // memory is a bug of ours; the level isn't uploaded.)
+                    log::error!(
+                        "d3d9: texture {owner:#x} part {i}: data {:#x} isn't guest memory",
+                        po.data
+                    );
+                    return;
+                };
                 let (bw, bh) = (w.div_ceil(4), hgt.div_ceil(4));
                 self.core.emit_bytes(
                     Op::WriteTexture,
@@ -541,7 +554,15 @@ impl Gpu {
                 self.core.count_write(src.len());
             }
             Upload::Raw => {
-                let src = &mem[po.data..][..(slice * depth) as usize];
+                let Some(src) = crate::guest::bytes(mem, po.data, (slice * depth) as usize) else {
+                    // (The level's own heap block, sized by its format: a range outside the guest
+                    // memory is a bug of ours; the level isn't uploaded.)
+                    log::error!(
+                        "d3d9: texture {owner:#x} part {i}: data {:#x} isn't guest memory",
+                        po.data
+                    );
+                    return;
+                };
                 self.core.emit_bytes(
                     Op::WriteTexture,
                     &[h, level, layer, 0, 0, w, hgt, depth, pitch, hgt],
@@ -552,8 +573,22 @@ impl Gpu {
             Upload::Convert(f) => {
                 let mut all = Vec::new();
                 for z in 0..depth {
-                    let src = &mem[po.data + z * slice..][..slice as usize];
-                    let px = format::convert(&f, src, pitch as usize, w, hgt, &self.palette);
+                    let Some(src) = crate::guest::bytes(mem, po.data + z * slice, slice as usize)
+                    else {
+                        // (The level's own heap block, sized by its format: a range outside the guest
+                        // memory is a bug of ours; the level isn't uploaded.)
+                        log::error!(
+                            "d3d9: texture {owner:#x} part {i}: data {:#x} isn't guest memory",
+                            po.data
+                        );
+                        return;
+                    };
+                    let palette = if self.screen.contains(&owner) {
+                        &self.screen_palette
+                    } else {
+                        &self.palette
+                    };
+                    let px = format::convert(&f, src, pitch as usize, w, hgt, palette);
                     if f.internal == format::GL_RGB8 {
                         for p in px.chunks_exact(3) {
                             all.extend_from_slice(&[p[0], p[1], p[2], 255]);
@@ -1136,7 +1171,13 @@ impl Gpu {
             if b4 <= a4 {
                 continue;
             }
-            let bytes = &ctx.memory[data + a4..][..(b4 - a4) as usize];
+            // (Inside the buffer's own heap block: a range outside the guest memory is a bug of
+            // ours, not written.)
+            let Some(bytes) = crate::guest::bytes(&ctx.memory, data + a4, (b4 - a4) as usize)
+            else {
+                log::error!("d3d9: buffer at {data:#x} range {a4:#x}..{b4:#x} isn't guest memory");
+                continue;
+            };
             self.core.emit_bytes(Op::WriteBuffer, &[h, a4], bytes);
             if let Some(s) = self.core.stats.as_mut() {
                 s.writes += 1;
@@ -1484,20 +1525,36 @@ impl Gpu {
             let iwide = ifmt == fmt::INDEX32;
             let isz = if iwide { 4 } else { 2 };
             let (start_index, min, mut num) = d.indexed.unwrap_or((0, 0, 0));
-            let idx: Option<Vec<u32>> = index_addr.map(|a| {
-                let n = if fan { d.count + 2 } else { verts };
-                let bytes = &ctx.memory[a + start_index * isz..][..(n * isz) as usize];
-                bytes
-                    .chunks_exact(isz as usize)
-                    .map(|c| {
-                        if iwide {
-                            u32::from_le_bytes(c.try_into().unwrap())
-                        } else {
-                            u16::from_le_bytes(c.try_into().unwrap()) as u32
-                        }
-                    })
-                    .collect()
-            });
+            let idx: Option<Vec<u32>> = match index_addr {
+                None => None,
+                Some(a) => {
+                    let n = if fan { d.count + 2 } else { verts };
+                    // Wine: dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive doesn't check
+                    // the index range (wined3d draws what is there), and the UP draw copies from
+                    // the program's pointer, faulting past the memory; a range past the guest
+                    // memory skips the draw instead of slicing past it.
+                    let Some(bytes) =
+                        crate::guest::bytes(&ctx.memory, a + start_index * isz, (n * isz) as usize)
+                    else {
+                        log::warn!(
+                            "d3d9: draw skipped: indices from {start_index} aren't guest memory"
+                        );
+                        return;
+                    };
+                    Some(
+                        bytes
+                            .chunks_exact(isz as usize)
+                            .map(|c| {
+                                if iwide {
+                                    u32::from_le_bytes(c.try_into().unwrap())
+                                } else {
+                                    u16::from_le_bytes(c.try_into().unwrap()) as u32
+                                }
+                            })
+                            .collect(),
+                    )
+                }
+            };
             // The vertex range: [first, first + num) of each stream.
             let first = match (&idx, d.up) {
                 (Some(_), _) => (d.start + min as i32).max(0) as u32,
@@ -1686,7 +1743,15 @@ impl Gpu {
             // This draw's indices, absolute (the guest may rewrite them before the run is drawn).
             let ib = &st.objects[&st.indices];
             let isz = if wide { 4 } else { 2 };
-            let src = &ctx.memory[ib.data + first_index * isz..][..(count * isz) as usize];
+            // (As the direct path's: indices past the guest memory skip the draw.)
+            let Some(src) = crate::guest::bytes(
+                &ctx.memory,
+                ib.data + first_index * isz,
+                (count * isz) as usize,
+            ) else {
+                log::warn!("d3d9: draw skipped: indices from {first_index} aren't guest memory");
+                return;
+            };
             let abs: Vec<u32> = src
                 .chunks_exact(isz as usize)
                 .map(|c| {
@@ -2342,6 +2407,13 @@ impl Backend for WebGpu {
 
     fn set_palette(entries: &[[u8; 4]; 256]) {
         with(|g| g.palette = *entries);
+    }
+
+    fn set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]) {
+        with(|g| {
+            g.screen_palette = *entries;
+            g.screen = screen.to_vec();
+        });
     }
 
     fn dump_surface(_ctx: &Context, _st: &mut State, _surface: u32, _label: &str) {}

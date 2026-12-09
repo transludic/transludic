@@ -137,8 +137,12 @@ fn find_entries_dots_and_order() {
     );
 }
 
-/// FindFirstFile's pattern rules (Wine's fixup_mask): a "." before "*" or "?" also matches a
-/// name's end, so "*.*" and "name.*" find names without an extension.
+/// FindFirstFile's pattern rules: the expected values are Wine's own, from its fixup_mask
+/// (dlls/kernelbase/file.c:1261-1280) and match_filename/match_filename_part
+/// (dlls/ntdll/unix/file.c:1135-1240) compiled from the 12.0-rc1 source and run on each case
+/// (a C harness; the case-insensitive default). "New001." finds "New001" (trailing dots go),
+/// "ab??" finds "ab", "*." finds only names without an extension, "a.b.*" finds "a.b".
+// provenance: clean dlls/ntdll/unix/file.c match_filename (expected values: Wine-run outputs, tools/wineprobe/match_filename.sh)
 #[test]
 fn dos_match_extension_wildcards() {
     for (pattern, name, want) in [
@@ -151,12 +155,35 @@ fn dos_match_extension_wildcards() {
         ("*.???", "README", true),
         ("a.*", "b", false),
         ("*.*", ".", true),
-        // A pattern ending in "." (no wildcard after it: no DOS_DOT), and empty ones.
-        ("New001.", "New001", false),
+        ("New001.", "New001", true),
         (".", "New001", false),
         ("", "New001", false),
         ("", "", true),
         (".*", "", true),
+        ("a.b.*", "a.b", true),
+        ("ab??", "ab", true),
+        ("*.", "abc", true),
+        ("*.", "a.txt", false),
+        ("*.txt", "a.txt", true),
+        ("*.txt", "a.txt.bak", false),
+        ("?", "ab", false),
+        ("a?c", "abc", true),
+        ("A?C", "abc", true),
+        ("*", "..", true),
+        (".", "..", false),
+        ("*.*", "..", true),
+        ("x.", "x.y", false),
+        ("ab?", "ab.c", false),
+        ("*.tx?", "a.tx", true),
+        ("*.", ".", true),
+        ("New001 ", "New001", true),
+        ("a*b", "aXXb", true),
+        ("a*b", "aXXc", false),
+        ("*.???", "a.b.c", true),
+        ("file.?", "file", true),
+        ("?.?", "a", true),
+        ("*.BAK", "save.bak", true),
+        ("S*.dat", "save1.DAT", true),
     ] {
         assert_eq!(dos_match(pattern, name), want, "{pattern} vs {name}");
     }

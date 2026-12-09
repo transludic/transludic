@@ -385,6 +385,70 @@ fn real_mode_port_io_sizes() {
     assert!(in8i.contains("dos::in_(ctx, 0x60"), "{in8i}");
 }
 
+/// gen_instr_caught's result for the 32-bit instruction in `bytes` (as gen32).
+fn caught32(bytes: &[u8]) -> Result<(), String> {
+    let state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut cg = CodeGen::new(&state, false, false, false);
+    let iced =
+        iced_x86::Decoder::with_ip(32, bytes, 0x1000, iced_x86::DecoderOptions::NONE).decode();
+    let instr = Instr {
+        ip: state.module.local_addr(0x1000),
+        iced,
+        hint: None,
+    };
+    let r = cg.gen_instr_caught(&instr);
+    assert_eq!(cg.gaps, r.is_err() as usize);
+    r
+}
+
+#[test]
+fn translation_gaps() {
+    // jmp fword ptr [eax]: a far indirect jump, which the generators don't handle. A gap
+    // naming the instruction and its operand, not a panic that stops the translation.
+    let e = caught32(&[0xff, 0x28]).unwrap_err();
+    assert!(e.contains("jmp") && e.contains("SegPtr32"), "{e}");
+    // 16-bit addressing in 32-bit code (data decoded as code): gen_instr's own error.
+    let e = caught32(&[0x67, 0x8b, 0x00]).unwrap_err();
+    assert!(e.contains("16-bit addressing"), "{e}");
+    // A supported instruction: no gap.
+    caught32(&[0x8b, 0x00]).unwrap();
+}
+
+/// The interrupt flag in real-mode code (issue 497): cli/sti set runtime::dos's IF, which
+/// hardware interrupt delivery reads (Intel SDM CLI/STI); pushf/pushfd push it as bit 9 and
+/// popf/popfd restore it, so `pushf; cli; ...; popf` sections hold off the program's own IRQ
+/// handlers as on the CPU.
+#[test]
+fn real_mode_interrupt_flag() {
+    let cli = gen16(&[0xfa]);
+    assert!(cli.contains("runtime::dos::set_if_at(false, "), "{cli}");
+    let sti = gen16(&[0xfb]);
+    assert!(sti.contains("runtime::dos::set_if(true)"), "{sti}");
+    let pushf = gen16(&[0x9c]);
+    assert!(
+        pushf.contains("push16") && pushf.contains("runtime::dos::if_bit()"),
+        "{pushf}"
+    );
+    let popf = gen16(&[0x9d]);
+    assert!(
+        popf.contains("pop16") && popf.contains("set_if_at(popped_flags & 0x200 != 0"),
+        "{popf}"
+    );
+    let pushfd = gen16(&[0x66, 0x9c]);
+    assert!(pushfd.contains("runtime::dos::if_bit()"), "{pushfd}");
+    let popfd = gen16(&[0x66, 0x9d]);
+    assert!(
+        popfd.contains("set_if_at(popped_flags & 0x200 != 0"),
+        "{popfd}"
+    );
+}
+
 /// Blocks of 32-bit code, one per (address, bytes), decoded at their addresses.
 fn blocks32(code: &[(u32, &[u8])]) -> std::collections::HashMap<u32, crate::Block> {
     code.iter()

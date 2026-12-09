@@ -32,6 +32,10 @@ export const EXE_BASE = base(import.meta.env.VITE_THESEUS_EXE);
 export const WASM_BASE = base(import.meta.env.VITE_THESEUS_WASM);
 /** The wasm modules' build (publish/build.py: a hash of the shipped modules), for telemetry. */
 export const BUILD = import.meta.env.VITE_THESEUS_BUILD ?? "";
+/** A hosted build's event beacon (publish/build.py --events-url; beacon.ts): the funnel's anonymous
+ * counts (page_view, play, first_frame, ready, leave, gog_click) to the Worker's /v1/event. Empty
+ * (the default, and every dev or local build without it): no beacon at all. */
+export const EVENTS_URL = HOSTED && import.meta.env.VITE_THESEUS_EVENTS_URL ? (base(import.meta.env.VITE_THESEUS_EVENTS_URL) ?? "") : "";
 
 /** A hosted build's telemetry endpoint (publish/build.py --telemetry-url; publish/cloudflare/):
  * crash and error reports from every visitor who hasn't opted out, frame statistics from a

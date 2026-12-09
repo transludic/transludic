@@ -1,0 +1,12 @@
+# win32/winapi/src/d3d9/ffp.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3d9/ffp.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["mcs", "vertex", "vertex (part)", "arg", "op", "fragment", "default_stage_zero", "rhw_vertex_with_colors", "lit_vertex"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/wined3d/glsl_shader.c"]
+introduced_by = ["3c1b6df7"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; judgement: PARTIAL: wined3d glsl_shader.c ffp lighting LGPL"

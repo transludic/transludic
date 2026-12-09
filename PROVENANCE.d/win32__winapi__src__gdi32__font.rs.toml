@@ -1,0 +1,12 @@
+# win32/winapi/src/gdi32/font.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/font.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["SUBSTITUTES", "m", "metrics", "strike", "select_strike", "calc_ppem_for_height", "scale_font_metrics", "bitmap_text_metrics", "text_metrics", "tahoma_heights_as_windows", "bitmap_strike_selection_as_wine", "bitmap_font_metrics_as_wine", "bitmap_fake_bold_and_scaling_as_wine"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/freetype.c", "wine-12.0-rc1 dlls/win32u/font.c", "wine-12.0-rc1 dlls/win32u/freetype.c, font.c (the fonts lane's ports)", "wine-12.0-rc1 dlls/gdi32/tests/font.c (ported tests)"]
+introduced_by = ["900888ce"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; judgement: Wine win32u/freetype.c font.c LGPL; conf2-fonts2 adds more; conf2-fonts2/-fonts3/-fonts-dc2: Wine ports and ported Wine tests, and tests reading Wine's .fon files; exact items owed by the fonts lane"
