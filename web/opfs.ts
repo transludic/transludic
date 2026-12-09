@@ -429,6 +429,15 @@ export class ProgramFiles {
     return this.have.has(name) || this.mem.has(name);
   }
 
+  /** Whether the whole file at `path` is here (stored or in memory: written by the program, or
+   * every piece of the server's), so reading it fetches nothing. */
+  isHere(path: string): boolean {
+    if (this.written.has(path)) return true;
+    const entry = this.index.get(path);
+    if (!entry?.hash) return false;
+    return entry.size === 0 || this.here(entry, -1) || this.chunksHere(entry, 0, entry.size);
+  }
+
   /** Whether the chunks of `entry` from `offset` to `end` are all here (stored or in memory). */
   private chunksHere(entry: Entry, offset: number, end: number): boolean {
     for (let n = Math.floor(offset / CHUNK); n <= Math.floor((end - 1) / CHUNK); n++) if (!this.here(entry, n)) return false;

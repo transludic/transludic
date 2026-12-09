@@ -373,7 +373,8 @@ pub fn is_extern_export(dll: &str, func: &str) -> bool {
 include!(concat!(env!("OUT_DIR"), "/export_kinds.rs"));
 // Every builtin with its entry (`BUILTIN_TABLE`), from build.rs: only for hosts that load
 // programs at run time (win32/pe-interp), so a translated program doesn't link all of them.
-#[cfg(feature = "builtin-table")]
+// Unit tests have it too: the wtrace replay (wtrace_replay.rs) calls builtins by name.
+#[cfg(any(test, feature = "builtin-table"))]
 include!(concat!(env!("OUT_DIR"), "/builtin_table.rs"));
 
 /// What a builtin's body is (`EXPORT_KINDS`; the `<func>_STUB` constant `#[dllexport]` emits
@@ -427,6 +428,8 @@ pub mod stub_kind {
 
 #[cfg(test)]
 mod bad_input_tests;
+#[cfg(test)]
+mod wtrace_replay;
 #[cfg(test)]
 mod export_kinds_tests {
     /// Every `#[win32_derive::dllexport]` function is in EXPORT_KINDS (and so in BUILTIN_TABLE
@@ -714,6 +717,9 @@ pub(crate) mod test_util {
     /// A stdcall callback of four arguments (LPDSENUMCALLBACK...): ON_CALLBACK gets them in the
     /// first four slots, the fifth is whatever is above them on the stack.
     pub const CALLBACK_4: u32 = 0x1300;
+    /// A cdecl callback (qsort's comparator...): ON_CALLBACK gets the first five stack slots;
+    /// it pops only its return address, as cdecl callees do.
+    pub const CALLBACK_C: u32 = 0x1400;
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
@@ -742,14 +748,24 @@ pub(crate) mod test_util {
     fn callback_4(ctx: &mut Context) -> Cont {
         callback_n(ctx, CALLBACK_4, 4)
     }
-    static BLOCKS: [(u32, ContFn); 4] = [
+    fn callback_c(ctx: &mut Context) -> Cont {
+        callback_n(ctx, CALLBACK_C, 0)
+    }
+    static BLOCKS: [(u32, ContFn); 5] = [
         (RET, ret),
         (CALLBACK_A, callback_a),
         (CALLBACK_B, callback_b),
         (CALLBACK_4, callback_4),
+        (CALLBACK_C, callback_c),
     ];
 
     pub fn context() -> Context {
+        context_with(0x10000)
+    }
+
+    /// context() over `size` bytes of guest memory (tests whose builtins allocate more, such as
+    /// the wtrace replay's DirectDraw and Direct3D objects).
+    pub fn context_with(size: usize) -> Context {
         // Builtins may reach the host (winmm's timers read its clock): headless, with SDL's
         // dummy drivers, so a test never opens a window or audio device on the desktop.
         static HEADLESS: std::sync::Once = std::sync::Once::new();
@@ -759,7 +775,7 @@ pub(crate) mod test_util {
             std::env::set_var("SDL_AUDIODRIVER", "dummy");
         });
         crate::trace::init("");
-        let mut mem = Memory::leak_new(0x10000);
+        let mut mem = Memory::leak_new(size);
         mem.null_page = false;
         let mut ctx = Context::new(CPU::default(), 0, 1, mem, &BLOCKS, &[]);
         ctx.cpu.regs.esp = STACK;
