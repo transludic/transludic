@@ -19,9 +19,6 @@ use std::collections::BTreeMap;
 
 /// Divergences from Wine already filed: (function, issue). One entry per issue.
 const KNOWN: &[(&str, &str)] = &[
-    ("kernel32!GetStringTypeA", "0506"),
-    ("kernel32!SetThreadExecutionState", "0507"),
-    ("kernel32!GetProfileIntA", "0508"),
     ("user32!GetWindowTextLengthA", "0555"),
     ("gdi32!SetSystemPaletteUse", "0556"),
     ("d3d9!IDirect3D9::RegisterSoftwareDevice", "0572"),
