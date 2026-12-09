@@ -197,6 +197,28 @@ pub fn CoCreateInstance(
     }
     let clsid = read_guid(ctx, rclsid);
     let obj = match clsid {
+        // provenance: wine-informed dlls/dsound/dsound_main.c DSCF_CreateInstance
+        // Wine: CoCreateInstanceEx -> dsound's DSCF_CreateInstance: an outer unknown
+        // CLASS_E_NOAGGREGATION; IUnknown, IDirectSound, (DirectSound8's class) IDirectSound8,
+        // else E_NOINTERFACE.
+        CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 if pUnkOuter != 0 => {
+            ctx.memory.write::<u32>(ppv, 0);
+            return 0x8004_0110; // CLASS_E_NOAGGREGATION
+        }
+        CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8
+            if !dsound_iid_ok(read_guid(ctx, riid), clsid == CLSID_DIRECTSOUND8) =>
+        {
+            ctx.memory.write::<u32>(ppv, 0);
+            return 0x8000_4002; // E_NOINTERFACE
+        }
+        // Wine: dlls/dsound/duplex.c DSOUND_FullDuplexCreate, through the same factory.
+        crate::dsound8::CLSID_DIRECTSOUNDFULLDUPLEX => {
+            if pUnkOuter != 0 {
+                ctx.memory.write::<u32>(ppv, 0);
+                return 0x8004_0110; // CLASS_E_NOAGGREGATION
+            }
+            return crate::dsound8::full_duplex_create(ctx, riid, ppv);
+        }
         // A layout without "dynamic dsound": refused, faked (com::try_new_object, issue 302).
         CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 => match crate::dsound::try_create(ctx) {
             Ok(obj) => obj,
@@ -261,6 +283,59 @@ pub fn CoCreateInstance(
     } else {
         0 /* S_OK */
     }
+}
+
+/// Whether dsound's class factory makes `iid`: IUnknown, IDirectSound, and IDirectSound8 from
+/// DirectSound8's class.
+fn dsound_iid_ok(iid: u128, ds8: bool) -> bool {
+    const IID_IUNKNOWN: u128 = 0x00000000_0000_0000_c000_000000000046;
+    const IID_IDIRECTSOUND: u128 = 0x279afa83_4981_11ce_a521_0020af0be560;
+    const IID_IDIRECTSOUND8: u128 = 0xc50a7e93_f395_4834_9ef6_7fa99de50966;
+    iid == IID_IUNKNOWN || iid == IID_IDIRECTSOUND || (ds8 && iid == IID_IDIRECTSOUND8)
+}
+
+// provenance: wine-informed dlls/combase/combase.c CoGetClassObject, com_get_class_object
+/// CoGetClassObject: the class object of an in-process class: dsound's classes from its
+/// DllGetClassObject (dsound8.rs); any other class isn't registered (REGDB_E_CLASSNOTREG, faked
+/// for one Windows has).
+// Wine: dlls/combase/combase.c CoGetClassObject -> com_get_class_object (NULL obj E_INVALIDARG,
+// *obj = NULL first; the server's DllGetClassObject; none registered REGDB_E_CLASSNOTREG)
+#[win32_derive::dllexport]
+pub fn CoGetClassObject(
+    ctx: &mut Context,
+    rclsid: u32,
+    _dwClsContext: u32,
+    _pServerInfo: u32,
+    riid: u32,
+    ppv: u32,
+) -> u32 {
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    const DSOUND_CLASSES: [u128; 5] = [
+        CLSID_DIRECTSOUND,
+        CLSID_DIRECTSOUND8,
+        crate::dsound8::CLSID_DIRECTSOUNDFULLDUPLEX,
+        0xb0210780_89cd_11d0_af08_00a0c925cd16, // CLSID_DirectSoundCapture
+        0xe4bcac13_7f99_4908_9a8e_74e3bf24b6e1, // CLSID_DirectSoundCapture8
+    ];
+    if ppv == 0 {
+        return E_INVALIDARG;
+    }
+    ctx.memory.write::<u32>(ppv, 0);
+    let clsid = read_guid(ctx, rclsid);
+    if DSOUND_CLASSES.contains(&clsid) {
+        return crate::dsound8::get_class_object(ctx, rclsid, riid, ppv);
+    }
+    let g: [u8; 16] = ctx.memory.read(rclsid);
+    let known = crate::faked::guid_name(&g).is_some();
+    crate::faked::hit_dyn(
+        if known { "class" } else { "class-unknown" },
+        "ole32",
+        &format!(
+            "CoGetClassObject({}) refused (REGDB_E_CLASSNOTREG)",
+            crate::faked::guid_text(&g)
+        ),
+    );
+    crate::com::REGDB_E_CLASSNOTREG
 }
 
 /// A GUID as the number its usual text form spells (Data1-Data2-Data3-Data4).

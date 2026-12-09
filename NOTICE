@@ -52,7 +52,7 @@ Copyright lines of the Wine files each one derives from are at its top.
     win32/winapi/src/kernel32/: dll.rs (Wine's test data)
     win32/winapi/src/msvcrt/: stdio.rs, time.rs (ports)
     win32/winapi/src/user32/: edge_tests.rs, input.rs (Wine's test data)
-    win32/winapi/src/winmm/: mmio.rs (port); wave.rs (Wine's data)
+    win32/winapi/src/winmm/: wave.rs (Wine's data)
   and more of the files above than first listed: gdi32/text.rs (ext_text_out,
   outline_fields, outline_metrics, textmetric_a, GetTextFaceA, stock_logfont,
   two font tests), dplayx.rs (write_conn, conn_size, CreateAddress,
@@ -86,8 +86,7 @@ Copyright lines of the Wine files each one derives from are at its top.
   each); win32/winapi/src/program.rs (LoadError::win32_error's two dlls/ntdll/error.c
   entries);
   kernel32/nls.rs and nls_casemap.bin, nls_ctype.bin (from Wine's nls/);
-  kernel32/console.rs (FillConsoleOutputCharacterA, the set_output_info
-  checks); d3d9/mod.rs out_blob and Query GetData; more of gdi32/font.rs
+  d3d9/mod.rs out_blob and Query GetData; more of gdi32/font.rs
   (the fonts lanes' ports and tests)
 
 bcdec (Sergii Kudlai) and stb_dxt (Sean Barrett), as Wine carries them:

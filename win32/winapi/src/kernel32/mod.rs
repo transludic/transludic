@@ -1,5 +1,6 @@
 mod apc;
 mod console;
+mod console_wine;
 mod dll;
 mod env;
 mod event;
