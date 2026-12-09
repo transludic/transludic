@@ -1,9 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// mmioDescend follows Wine (found by the provenance review, issue 628 follow-up); the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/winmm/mmio.c:
+//   Copyright 1998 Andrew Taylor
+//   Copyright 1998 Ove Kåven
+//   Copyright 2000,2002 Eric Pouech
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! mmio*: the multimedia file I/O API, used to walk RIFF files (.wav), plus MCI.
 //!
 //! Files are read into memory whole on open and served from there, which keeps
 //! seeking and the chunk walk trivial. Callers that read through MMIOINFO's
 //! direct buffer instead of calling mmioRead get a pointer into a guest-side
 //! copy of the same data.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::collections::HashMap;
 
@@ -134,9 +145,17 @@ fn ensure_buffer(ctx: &mut Context, hmmio: u32) -> Option<(u32, u32, u32)> {
         return Some((buffer, pos, len));
     }
 
-    let addr = mmio.heap().alloc(&mut ctx.memory, len.max(1));
+    // A buffer the heap can't give (it panicked), or (a heap bug) one outside the guest memory:
+    // no buffer, and the callers fail the call.
+    let Some(addr) = mmio.heap().try_alloc(&mut ctx.memory, len.max(1)) else {
+        log::warn!("mmio {hmmio:#x}: no {len:#x}-byte buffer for direct access");
+        return None;
+    };
     let file = mmio.files.get_mut(&hmmio)?;
-    ctx.memory[addr..][..file.data.len()].copy_from_slice(&file.data);
+    if !crate::guest::write_bytes(&mut ctx.memory, addr, &file.data) {
+        log::error!("mmio {hmmio:#x}: buffer {addr:#x} isn't guest memory");
+        return None;
+    }
     file.buffer = addr;
     file.owned = true;
     Some((addr, pos, len))
@@ -291,7 +310,17 @@ pub fn mmioOpenA(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, _dwOpenFla
         match info {
             Some(info) if info.fccIOProc == FOURCC_MEM && info.pchBuffer != 0 => {
                 buffer = info.pchBuffer;
-                ctx.memory[info.pchBuffer..][..info.cchBuffer as usize].to_vec()
+                // Wine: dlls/winmm/mmio.c MMIO_Open takes the caller's buffer as it is and
+                // reads it with memcpy, which faults on one outside the memory: here the open
+                // fails (guest::bad_pointer, a NULL HMMIO).
+                match crate::guest::user_bytes(&ctx.memory, info.pchBuffer, info.cchBuffer as usize)
+                {
+                    Some(data) => data.to_vec(),
+                    None => {
+                        crate::guest::bad_pointer("mmioOpenA", info.pchBuffer);
+                        return 0;
+                    }
+                }
             }
             _ => {
                 log::warn!("mmioOpenA: no filename, and not a memory file");
@@ -380,6 +409,7 @@ pub fn mmioSeek(_ctx: &mut Context, hmmio: u32, lOffset: i32, iOrigin: i32) -> i
     file.pos as i32
 }
 
+// provenance: wine-port dlls/winmm/mmio.c mmioDescend (lines 1183-1276) (LGPL-2.1-or-later)
 // Wine: dlls/winmm/mmio.c mmioDescend: a NULL chunk is MMSYSERR_INVALPARAM; with a parent, the
 // position must be inside the parent's data (the search itself isn't bounded by it). Each chunk
 // header (ckid, cksize and the next dword as fccType) is read into *lpck as it is examined; a

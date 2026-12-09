@@ -142,6 +142,7 @@ fn find_entries_dots_and_order() {
 /// (dlls/ntdll/unix/file.c:1135-1240) compiled from the 12.0-rc1 source and run on each case
 /// (a C harness; the case-insensitive default). "New001." finds "New001" (trailing dots go),
 /// "ab??" finds "ab", "*." finds only names without an extension, "a.b.*" finds "a.b".
+// provenance: clean dlls/ntdll/unix/file.c match_filename (expected values: Wine-run outputs, tools/wineprobe/match_filename.sh)
 #[test]
 fn dos_match_extension_wildcards() {
     for (pattern, name, want) in [

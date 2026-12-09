@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/console.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/console.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["FillConsoleOutputCharacterA", "set_output_info checks"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernelbase/console.c FillConsoleOutputCharacterA", "wine-12.0-rc1 programs/conhost set_output_info checks"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "review issue 0629; jksw3-fixes 70be7544 moves these into kernel32/console_wine.rs (own entry): drop this entry when jksw3 merges"

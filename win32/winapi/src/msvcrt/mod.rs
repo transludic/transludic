@@ -438,9 +438,12 @@ pub fn __doserrno(ctx: &mut Context) -> u32 {
     tls(ctx) + Tls::DOSERRNO
 }
 
+/// int _XcptFilter(NTSTATUS ex, EXCEPTION_POINTERS *ptrs): the C runtime's filter for the
+/// signal handlers (Wine: dlls/msvcrt/except.c _XcptFilter -> msvcrt_exception_filter).
+// provenance: wine-informed dlls/msvcrt/except.c _XcptFilter
 #[win32_derive::dllexport(cdecl)]
-pub fn _XcptFilter(_ctx: &mut Context) {
-    todo!()
+pub fn _XcptFilter(ctx: &mut Context, _ex: u32, ptrs: u32) -> i32 {
+    startup::exception_filter(ctx, ptrs)
 }
 
 /// _ftol: convert st(0) to a 64-bit integer in edx:eax, truncating, and pop it. Its argument

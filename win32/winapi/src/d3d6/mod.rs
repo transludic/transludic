@@ -29,6 +29,7 @@
 //!
 //! Semantics follow Wine's ddraw (LGPL; read, not linked). Interface layouts and argument
 //! counts are generated from Wine's include/ddraw.h and d3d.h (deusex-web hitmanbm/gen_com.py).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case)]
 
@@ -361,9 +362,20 @@ static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
 /// two agree (GetDisplayMode said 1024x768x32 while the primary was 640x480x16).
 pub const DEFAULT_MODE: (u32, u32, u32) = (640, 480, 16);
 
-/// The display mode: the program's (SetDisplayMode), else DEFAULT_MODE.
+/// The display mode: the program's (SetDisplayMode), else DEFAULT_MODE. Wine reports the
+/// output's real mode before SetDisplayMode (dlls/ddraw/ddraw.c ddraw7_GetDisplayMode ->
+/// wined3d_output_get_display_mode: the desktop's, 32 bits here as gdi32's BITSPIXEL); this
+/// keeps 640x480x16 so a primary made before SetDisplayMode stays the size and depth the era's
+/// games expect: a divergence, logged as faked (issue 500).
 pub fn display_mode() -> (u32, u32, u32) {
-    lock().mode.unwrap_or(DEFAULT_MODE)
+    let mode = lock().mode;
+    mode.unwrap_or_else(|| {
+        crate::faked::faked!(
+            "ddraw",
+            "d3d6: before SetDisplayMode the display mode is 640x480x16, not the desktop's (Wine reports the desktop mode)"
+        );
+        DEFAULT_MODE
+    })
 }
 
 pub fn lock() -> LockedState<State> {
@@ -825,6 +837,9 @@ fn free_surface(ctx: &mut Context, this: u32) {
             st.primary = 0;
             st.screen_palette = 0;
         }
+        // No screen: no screen palette (issue 503's slot is cleared, not left on stale objects).
+        d3d9::lock().screen_palette = None;
+        backend::set_screen_palette(&[[0; 4]; 256], &[]);
         crate::user32::clear_ddraw_primary();
     }
     let mut gone = vec![this];
@@ -859,6 +874,8 @@ fn free_surface(ctx: &mut Context, this: u32) {
     for a in release {
         surface_release(ctx, a);
     }
+    // A back buffer gone from the primary chain: the screen palette converts what is left.
+    refresh_screen_objects();
 }
 
 pub fn surf(this: u32) -> Option<Surf> {
@@ -1014,7 +1031,11 @@ pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u
     if rect != 0 {
         let [l, t, _, b]: [i32; 4] = ctx.memory.read(rect);
         let bpp = d3d9::format_block(s.format).1;
-        bits += t.max(0) as u32 * pitch + l.max(0) as u32 * bpp;
+        // A guest RECT: wrapping, never an overflow panic (an out-of-surface rect gives an
+        // address past the pixels, as Wine's lock of one would).
+        bits = bits
+            .wrapping_add((t.max(0) as u32).wrapping_mul(pitch))
+            .wrapping_add((l.max(0) as u32).wrapping_mul(bpp));
         let y0 = (t.max(0) as u32).min(s.height);
         let y1 = (b.max(0) as u32).min(s.height);
         rows = Some((y0, y1));
@@ -1194,6 +1215,41 @@ pub fn present(ctx: &mut Context, rt: u32) {
     d3d9::frame_done(ctx);
 }
 
+/// The primary chain's d3d9 objects, the ones the screen palette converts.
+fn screen_objects() -> Vec<u32> {
+    let primary = lock().primary;
+    surf(primary)
+        .map(|p| {
+            std::iter::once(primary)
+                .chain(p.attached)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(surf)
+        .map(|s| s.obj)
+        .collect()
+}
+
+// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_set_palette (LGPL-2.1-or-later)
+/// The primary chain changed (a back buffer attached): the screen palette converts the chain
+/// as it is now.
+pub fn refresh_screen_objects() {
+    let objs = screen_objects();
+    let entries = {
+        let mut st = d3d9::lock();
+        let Some((entries, old)) = st.screen_palette.as_mut() else {
+            return;
+        };
+        if *old == objs {
+            return;
+        }
+        old.clone_from(&objs);
+        *entries
+    };
+    backend::set_screen_palette(&entries, &objs);
+}
+
 /// The screen palette (the primary's, `entries`) changed or was attached: palettized surfaces
 /// are shown through it from now on, and the front buffer is shown again in its colors, as
 /// Wine's palette SetEntries and SetPalette do (ddraw_surface_update_frontbuffer). Here Flip
@@ -1206,8 +1262,6 @@ pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
     for e in opaque.iter_mut() {
         e[3] = 0xff;
     }
-    d3d9::lock().palettes.insert(0, opaque);
-    backend::set_palette(&opaque);
     let (primary, shown) = {
         let st = lock();
         (st.primary, st.shown)
@@ -1215,6 +1269,12 @@ pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
     let chain: Vec<u32> = surf(primary)
         .map(|p| std::iter::once(primary).chain(p.attached).collect())
         .unwrap_or_default();
+    // The screen's palette converts the primary chain only; a texture's palette stays its own
+    // (Wine: dlls/ddraw/surface.c ddraw_surface_set_palette sets the swapchain's palette for a
+    // primary, wined3d_swapchain_set_palette; issue 503).
+    let objs = screen_objects();
+    backend::set_screen_palette(&opaque, &objs);
+    d3d9::lock().screen_palette = Some((opaque, objs));
     for s in &chain {
         if surf(*s).is_some_and(|x| x.format == fmt::P8) {
             // Converted again at its next upload.

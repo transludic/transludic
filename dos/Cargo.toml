@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 bitflags = { workspace = true }
+envvar = { workspace = true }
 exe = { workspace = true }
 host = { workspace = true }
 log = { workspace = true }

@@ -1,0 +1,12 @@
+# win32/winapi/src/dsound8.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/dsound8.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["SetOrientation", "UNSERVED_CLASSES"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/dsound/sound3d.c IDirectSound3DListenerImpl_SetOrientation (lines 968-995), AngleBetweenVectorsDeg (lines 108-134)", "dlls/dsound/dsound_main.c DSOUND_CF (lines 702-710)"]
+introduced_by = ["7d3a876d"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

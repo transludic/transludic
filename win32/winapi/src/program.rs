@@ -5,6 +5,7 @@
 //! all their translated code is reachable through one merged block/function table. Loading a
 //! module (implicitly as an import, or through LoadLibrary) runs its DllMain once, after the
 //! DllMains of the modules it imports.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::sync::Mutex;
 
@@ -453,7 +454,7 @@ pub fn run(
         crate::ucdiff::install_snap();
         // THESEUS_EXIT_AFTER=<seconds>: exit normally after that long (atexit handlers run, e.g.
         // the one writing a PGO profile, which a timeout's signal would skip).
-        if let Some(secs) = std::env::var("THESEUS_EXIT_AFTER")
+        if let Some(secs) = envvar::var("THESEUS_EXIT_AFTER")
             .ok()
             .and_then(|s| s.parse::<f64>().ok())
         {

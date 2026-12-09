@@ -21,6 +21,7 @@ await ts("gpuloss");
 await ts("webgl");
 writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 await ts("gljournal");
+await ts("envname"); // webgl.ts: ?env. flags (envname.ts)
 const { GpuLoss, DEVICE_OK, DEVICE_LOST, DEVICE_NOT_RESET, POLL, watchWebGpu, verifyWebGL, verifyWebGpu, showGpuBlocked, REJECTED, watchRestore } = await import(join(dir, "gpuloss.js"));
 
 // ---- a fake environment: time moves by hand, intervals run when it does

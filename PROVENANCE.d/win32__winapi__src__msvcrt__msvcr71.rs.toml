@@ -1,0 +1,12 @@
+# win32/winapi/src/msvcrt/msvcr71.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/msvcrt/msvcr71.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/msvcrt/math.c _fpclass, _isnan", "wine-12.0-rc1 dlls/msvcrt/thread.c _beginthread, _endthread", "wine-12.0-rc1 dlls/msvcrt/locale.c _Getdays, _Getmonths, _Gettnames", "wine-12.0-rc1 dlls/msvcrt/except.c _set_security_error_handler, __security_error_handler"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""

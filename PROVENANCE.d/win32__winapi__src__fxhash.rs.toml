@@ -1,0 +1,12 @@
+# win32/winapi/src/fxhash.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/fxhash.rs"
+class = "other-Apache-2.0"
+scope = "file"
+functions = []
+licence = "MIT OR Apache-2.0 (used as Apache-2.0)"
+upstream = ["rustc-hash (FxHash)"]
+introduced_by = ["64828d31"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "judgement: lean b small (rustc-hash FxHasher algorithm+SEED, MIT OR Apache-2.0)"

@@ -1,6 +1,7 @@
 //! faultrep.dll: Windows Error Reporting's ReportFault, which crash handlers call before they
 //! exit. There is no error-reporting service to send to; Wine's answer, a FIXME that returns
 //! frrvOk, is the one given.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 

@@ -1,0 +1,12 @@
+# win32/winapi/src/ddraw/flip_chain.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/ddraw/flip_chain.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/ddraw/surface.c surface_attachable_for_flip, ddraw_surface_attach_surface, surface_update_backbuffer_count, ddraw_surface_delete_attached_surface, ddraw_surface4_AddAttachedSurface, ddraw_surface_cleanup"]
+introduced_by = ["9d2b167e", "52e34419"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "ddcov moved the flip-chain ports out of surface.rs and ddraw.rs into this file (whole, so it can be replaced as a unit)."

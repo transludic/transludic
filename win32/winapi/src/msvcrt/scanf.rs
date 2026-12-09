@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// The scanner is a port of FreeBSD libc (the notice below); the rest is Apache-2.0.
+// See NOTICE and doc/LICENSING.md.
+
 //! sscanf, swscanf and fscanf.
 //!
 //! Provenance: a Rust port of FreeBSD libc's lib/libc/stdio/vfscanf.c (`__svfscanf`, its
@@ -154,6 +158,7 @@ struct Flags {
     wide: bool,
 }
 
+// provenance-begin: other-BSD-3-Clause FreeBSD libc (freebsd-ltp/fbsd-src/lib/libc) stdio/vfscanf.c parseint_fsm (lines 304-412) and parseint (lines 421-451) (BSD-3-Clause)
 #[derive(PartialEq, Clone, Copy)]
 enum IntState {
     Begin,
@@ -248,6 +253,7 @@ fn parseint(
         .collect();
     (text, base.max(2))
 }
+// provenance-end
 
 /// The value of parseint's text, as strtoimax (`signed`) or strtoumax would give it:
 /// saturated on overflow, and for strtoumax a negative number is negated in u64.
@@ -286,6 +292,7 @@ fn int_value(text: &[u8], base: u32, signed: bool) -> u64 {
     }
 }
 
+// provenance: other-BSD-3-Clause lib/libc/stdio/vfscanf.c [__sccl] (BSD-3-Clause)
 /// The scanset after "%[" (vfscanf.c's __sccl): the table of accepted characters (every UTF-16
 /// unit) and where the format continues. The first character may be ']' (or '-') without being
 /// special, the last may be '-'.
@@ -354,6 +361,7 @@ fn ascii(c: u16) -> u8 {
     u8::try_from(c).ok().filter(u8::is_ascii).unwrap_or(0xff)
 }
 
+// provenance: wine-informed dlls/msvcrt/scanf.h (the w/l/h prefix and %c/%s/%[ width rules)
 /// Whether a conversion stores wide characters: w or l make it wide, then h narrow, else %c, %s
 /// and %[ have the scan's own width and %C, %S the other.
 // Wine: dlls/msvcrt/scanf.h (case 's', 'S', 'c', 'C', '[': w_prefix || l_prefix, then
@@ -381,6 +389,7 @@ fn literal(ctx: &mut Context, inp: &mut Input, c: u16) -> Result<(), bool> {
     }
 }
 
+// provenance: other-BSD-3-Clause lib/libc/stdio/vfscanf.c [__svfscanf] (BSD-3-Clause)
 /// Scan `inp` by `fmt`, storing through the pointers in `args` (vfscanf.c's __svfscanf).
 /// Returns the count of fields assigned, or EOF (-1) if the input ended before the first
 /// conversion. A stream gets back what was read past the end.

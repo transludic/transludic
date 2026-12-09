@@ -55,8 +55,11 @@ fn guest_str(ctx: &mut Context, s: &str) -> u32 {
     let p = crate::kernel32::lock()
         .process_heap
         .alloc(&mut ctx.memory, s.len() as u32 + 1);
-    ctx.memory[p..][..s.len()].copy_from_slice(s.as_bytes());
-    ctx.memory.write::<u8>(p + s.len() as u32, 0);
+    // (The heap's block is guest memory: one outside it is a heap bug; NULL then.)
+    if !crate::guest::write_cstr(&mut ctx.memory, p, s.as_bytes()) {
+        log::error!("gl: string block {p:#x} isn't guest memory");
+        return 0;
+    }
     v.push((s.to_string(), p));
     p
 }
@@ -1189,8 +1192,17 @@ pub fn glBindProgramARB(_ctx: &mut Context, target: u32, program: u32) {
         }
     })
 }
+// Mesa: src/mesa/main/arbprogram.c _mesa_ProgramStringARB (opengl32's glProgramStringARB goes
+// to the driver)
 pub fn glProgramStringARB(ctx: &mut Context, target: u32, _format: u32, len: u32, string: u32) {
-    let text = String::from_utf8_lossy(&ctx.memory[string..][..len as usize]).into_owned();
+    // Mesa (Wine's opengl32 forwards to it) copies `len` bytes of the string, which faults past
+    // the guest memory: here no program (guest::bad_pointer).
+    let Some(text) = crate::guest::user_bytes(&ctx.memory, string, len as usize)
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+    else {
+        crate::guest::bad_pointer("glProgramStringARB", string);
+        return;
+    };
     w(|f| f.program_string(target, &text))
 }
 fn env_param(f: &mut Front, target: u32, index: u32, v: [f32; 4]) {

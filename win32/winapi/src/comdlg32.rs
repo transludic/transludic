@@ -7,6 +7,7 @@ pub fn ChooseColorA(_ctx: &mut Context, _lpcc: u32) -> bool {
     false
 }
 
+// provenance-begin: wine-data/fact dlls/comdlg32/comdlg32.spec (export names, argument counts)
 // --- unimplemented (generated: Warcraft II Remastered's imports) ---
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
@@ -30,3 +31,4 @@ pub fn GetOpenFileNameA(_ctx: &mut Context, a0: u32) -> u32 {
 pub fn PrintDlgA(_ctx: &mut Context, a0: u32) -> u32 {
     crate::unimplemented_call!("comdlg32!PrintDlgA", 0x0u32, a0)
 }
+// provenance-end

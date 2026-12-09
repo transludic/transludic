@@ -1,0 +1,12 @@
+# win32/winapi/gen_iids.py: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/gen_iids.py"
+class = "wine-data/fact"
+scope = "file"
+functions = []
+licence = "none (interface facts)"
+upstream = ["wine-12.0-rc1 .spec files / include/"]
+introduced_by = ["279386dc"]
+found_by = "header"
+status = "tainted"
+replaced_by = {}
+note = "generator"

@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+// provenance: other-Apache-2.0 rustc-hash (Apache-2.0)
+// FxHash as rustc-hash writes it (MIT OR Apache-2.0, used under Apache-2.0).
+// See NOTICE and doc/LICENSING.md.
+// rustc-hash: github.com/rust-lang/rustc-hash, licensed MIT OR Apache-2.0.
+
 //! FxHash (rustc's hasher): a fast, non-cryptographic hash for the graphics layers' hot maps,
 //! which are looked up per draw or per call (programs by shader key, uniforms by name, COM call
 //! counts). std's default SipHash-1-3 over those keys was 11-15% of Hitman's and Halo's main
