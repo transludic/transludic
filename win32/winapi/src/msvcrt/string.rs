@@ -848,7 +848,7 @@ pub fn _memicmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
 // negative ones (bytes from 0x80) through LCMapStringA(LCMAP_LOWERCASE) in the ANSI code page
 // (1252) and returns the byte unsigned: tools/wineprobe/msvcrt_batch1 has 0xe9 equal to 0xc9 and
 // 0x80 - 0x01 = 127.
-fn lower_ansi(c: u8) -> u8 {
+pub(super) fn lower_ansi(c: u8) -> u8 {
     match c {
         b'A'..=b'Z' => c.wrapping_add(32),
         0xc0..=0xde if c != 0xd7 => c.wrapping_add(32),

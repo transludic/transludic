@@ -19,8 +19,11 @@ mod batch3_tests;
 mod batch4_tests;
 #[cfg(test)]
 mod batch5_tests;
+#[cfg(test)]
+mod batch6_tests;
 mod cxx;
 mod heap;
+mod locale;
 mod math;
 mod musl;
 mod musl_data;
@@ -40,6 +43,7 @@ mod wide;
 
 pub use cxx::*;
 pub use heap::*;
+pub use locale::*;
 pub use math::*;
 pub use path::*;
 pub use printf::*;
@@ -106,6 +110,8 @@ struct State {
     /// The new handler (_set_new_handler) and new mode (_set_new_mode).
     new_handler: u32,
     new_mode: i32,
+    /// _set_invalid_parameter_handler's handler.
+    invalid_parameter_handler: u32,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.
