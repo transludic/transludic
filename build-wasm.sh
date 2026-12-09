@@ -160,7 +160,12 @@ for package in $packages; do
                       while read -r m; do grep -qs "^name = \"$crate\"" "$m/Cargo.toml" && echo "$m"; done | head -1)
             fi
             img=$dir/data/split.img
-            [[ -f $img ]] || { echo "build-wasm.sh: $file: no $img (translate with this tc)" >&2; exit 1; }
+            # A translation from before split images (no data/split.img, or a crate without the
+            # feature: deusex-web translate_program.sh declares it) keeps the image in the binary.
+            if [[ ! -f $img ]] || ! grep -qs '^split_image = ' "$dir/Cargo.toml"; then
+                echo "$file: $crate's image stays in the program (no data/split.img or no split_image feature: retranslate)"
+                continue
+            fi
             images+=("$stem=$img"); image_features+=(-F "$crate/split_image")
         done
     fi
