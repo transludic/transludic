@@ -489,7 +489,9 @@ fn push_misc_follow_wine() {
         assert_eq!(OpenProcess(&mut ctx, 0x400, false, 0), 0);
         assert_eq!(last_error(), 87);
 
-        let me = GetCurrentThread(&mut ctx);
+        // The current thread's pseudo-handle, as Windows' GetCurrentThread returns (the test
+        // context has no thread object of its own).
+        let me = crate::HANDLE::from_raw(0xffff_fffe);
         let set = |ctx: &mut runtime::Context, h: crate::HANDLE, p: i32| {
             set_last_error(0xdeadbeef);
             (SetThreadPriority(ctx, h, p as u32), last_error())
@@ -702,6 +704,13 @@ fn push_get_process_heaps_follows_wine() {
         || {
             let mut ctx = crate::test_util::context_with(0x800_0000); // room for HeapCreate's heaps
             init_state(0x40_0000, 0..0);
+            // A program's low 64 KB is always mapped (the NULL page and its neighbours), so no
+            // heap lands at 0; the test context has no mappings of its own.
+            {
+                let mut m = super::mappings();
+                m.set_limit(0x800_0000);
+                assert!(m.reserve_at("null".into(), 0, 0x10000));
+            }
             let count = GetProcessHeaps(&mut ctx, 0, 0);
             assert!(count >= 1 && count <= 6);
             let heap = HeapCreate(&mut ctx, 0, 0, 0);
@@ -782,11 +791,7 @@ fn push_long_path_name_follows_wine() {
             put_w(&mut ctx, 0x2000, &wname);
             ctx.memory.write::<u16>(0x2000 + 2 * wname.len() as u32, 0);
             assert_eq!(GetLongPathNameW(&mut ctx, 0x2000, 0x3000, 260), 13);
-            assert_eq!(get_w(&ctx, 0x3000, 14), {
-                let mut v = w("Sub\\Short.TXT");
-                v.push(0);
-                v
-            });
+            assert_eq!(get_w(&ctx, 0x3000, 14), w("Sub\\Short.TXT")); // w() ends in the NUL
             std::fs::remove_dir_all(&dir).unwrap();
         },
     );
@@ -1074,7 +1079,7 @@ fn push_affinity_masks_follow_wine() {
         || {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
-            let me = GetCurrentThread(&mut ctx).to_raw();
+            let me = 0xffff_fffe; // GetCurrentThread's pseudo-handle, as on Windows
             assert!(GetProcessAffinityMask(&mut ctx, u32::MAX, 0x2000, 0x2004));
             let process_mask = ctx.memory.read::<u32>(0x2000);
             assert_eq!(

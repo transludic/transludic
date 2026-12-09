@@ -165,15 +165,8 @@ pub fn OpenProcess(
 // provenance: wine-informed dlls/kernelbase/thread.c GetThreadContext
 #[win32_derive::dllexport]
 pub fn GetThreadContext(ctx: &mut Context, hThread: HANDLE, lpContext: u32) -> bool {
-    let is_thread = hThread == ctx.thread_handle
-        || hThread == 0xffff_fffe
-        || matches!(
-            kernel32::lock()
-                .objects
-                .get(crate::HANDLE::from_raw(hThread)),
-            Some(Object::Thread(_))
-        );
-    if !is_thread {
+    // NULL, or anything but a thread, is ERROR_INVALID_HANDLE (thread_id_of).
+    if super::thread::thread_id_of(ctx, crate::HANDLE::from_raw(hThread)).is_none() {
         kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     }
