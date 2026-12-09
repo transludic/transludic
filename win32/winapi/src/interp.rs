@@ -108,7 +108,7 @@ pub(crate) fn cold_report() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static FRAMES: AtomicU64 = AtomicU64::new(0);
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let frame = FRAMES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     if frame % COLD_REPORT_FRAMES != 0 || !runtime::cold_active() {
         return;
     }
