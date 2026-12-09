@@ -778,10 +778,20 @@ pub fn cold_functions(
             }
         }
     }
+    // A thunk (a lone `jmp`: to an import, or an incremental-link one) is never cold: translated
+    // callers go through it straight to its target (resolve_call), so a coverage run never sees
+    // it run, but dispatch (a function pointer, a vtable) enters it, and it is a few bytes.
+    // Its target stays as cold as it was: a hot thunk to cold code dispatches there.
+    let thunk = |e: u32| {
+        blocks
+            .get(&e)
+            .and_then(instrs)
+            .is_some_and(|is| matches!(is, [only] if only.iced.mnemonic() == Mnemonic::Jmp))
+    };
     part.funcs
         .iter()
         .map(|f| f.entry)
-        .filter(|&e| !hot.contains(&group(e)))
+        .filter(|&e| !hot.contains(&group(e)) && !thunk(e))
         .collect()
 }
 

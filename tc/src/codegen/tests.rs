@@ -454,6 +454,25 @@ fn cold_functions_closure() {
         .into_iter()
         .collect();
     assert_eq!(c, vec![0x1020, 0x1040]);
+    // A thunk (a lone jmp) is never cold, its target as cold as before: 0x1050 jumps to 0x1020.
+    let blocks = blocks32(&[
+        (0x1000, &[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3]),
+        (0x1010, &[0xc3]),
+        (0x1020, &[0xc3]),
+        (0x1030, &[0xc3]),
+        (0x1040, &[0xc3]),
+        (0x1050, &[0xeb, 0xce]),
+    ]);
+    let mut part = part;
+    part.funcs.push(super::func::Func {
+        entry: 0x1050,
+        blocks: BTreeSet::from([0x1050]),
+    });
+    part.owner.insert(0x1050, 0x1050);
+    let c: Vec<u32> = super::func::cold_functions(&part, &blocks, &HashMap::new(), &keep, 0x1000)
+        .into_iter()
+        .collect();
+    assert_eq!(c, vec![0x1020, 0x1030, 0x1040]);
 }
 
 /// gen_init of a layout DLL whose image is one header page and one section at 0x10000.
