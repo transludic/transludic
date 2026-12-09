@@ -13,7 +13,7 @@
 //! fixture calls run. A known divergence is listed in KNOWN with its issue: it must still fail
 //! (a fixed one has to come off the list).
 
-use crate::test_util::{STACK, context, in_own_process, push_call};
+use crate::test_util::{STACK, context, context_with, in_own_process, push_call};
 use runtime::Context;
 use std::collections::BTreeMap;
 
@@ -24,6 +24,41 @@ const KNOWN: &[(&str, &str)] = &[
     ("kernel32!GetProfileIntA", "0508"),
     ("user32!GetWindowTextLengthA", "0555"),
     ("gdi32!SetSystemPaletteUse", "0556"),
+    ("d3d9!IDirect3D9::RegisterSoftwareDevice", "0572"),
+    ("d3d9!IDirect3DCubeTexture9::GetAutoGenFilterType", "0573"),
+    ("d3d9!IDirect3DVolumeTexture9::GetAutoGenFilterType", "0573"),
+    ("d3d9!IDirect3DVolumeTexture9::SetAutoGenFilterType", "0573"),
+    ("ddraw!IDirectDraw7::AddRef", "0568"),
+    ("ddraw!IDirectDraw7::Compact", "0567"),
+    ("ddraw!IDirectDraw7::EvaluateMode", "0567"),
+    ("ddraw!IDirectDraw7::GetMonitorFrequency", "0567"),
+    ("ddraw!IDirectDraw7::GetScanLine", "0567"),
+    ("ddraw!IDirectDraw7::StartModeTest", "0567"),
+    ("ddraw!IDirectDraw::AddRef", "0568"),
+    ("ddraw!IDirectDraw::Compact", "0567"),
+    ("ddraw!IDirectDraw::GetScanLine", "0567"),
+    ("ddraw!IDirectDrawPalette::AddRef", "0568"),
+    ("ddraw!IDirectDrawPalette::Initialize", "0571"),
+    ("ddraw!IDirectDrawSurface7::AddOverlayDirtyRect", "0567"),
+    ("ddraw!IDirectDrawSurface7::ChangeUniquenessValue", "0567"),
+    ("ddraw!IDirectDrawSurface7::GetBltStatus", "0567"),
+    ("ddraw!IDirectDrawSurface7::GetCaps", "0569"),
+    ("ddraw!IDirectDrawSurface7::GetFlipStatus", "0567"),
+    ("ddraw!IDirectDrawSurface7::GetLOD", "0567"),
+    ("ddraw!IDirectDrawSurface7::GetUniquenessValue", "0567"),
+    ("ddraw!IDirectDrawSurface7::Initialize", "0567"),
+    ("ddraw!IDirectDrawSurface7::PageLock", "0567"),
+    ("ddraw!IDirectDrawSurface7::PageUnlock", "0567"),
+    ("ddraw!IDirectDrawSurface7::SetLOD", "0567"),
+    ("ddraw!IDirectDrawSurface7::SetOverlayPosition", "0567"),
+    ("ddraw!IDirectDrawSurface7::UpdateOverlayDisplay", "0567"),
+    ("ddraw!IDirectDrawSurface7::UpdateOverlayZOrder", "0567"),
+    ("ddraw!IDirectDrawSurface::AddOverlayDirtyRect", "0567"),
+    ("ddraw!IDirectDrawSurface::GetCaps", "0569"),
+    ("ddraw!IDirectDrawSurface::Initialize", "0570"),
+    ("ddraw!IDirectDrawSurface::SetOverlayPosition", "0567"),
+    ("ddraw!IDirectDrawSurface::UpdateOverlayDisplay", "0567"),
+    ("ddraw!IDirectDrawSurface::UpdateOverlayZOrder", "0567"),
 ];
 
 /// Where the call's buffers go (below the stack at 0x8000; the process heap is 0x9000..0xf000).
@@ -195,12 +230,25 @@ fn hex(b: &[u8]) -> String {
 
 // ---------------------------------------------------------------- replay
 
+/// The builtin for "dll!Name" (or "dll!Interface::Method"). A COM method winapi keeps under
+/// another module (IDirectDraw4 lives in d3d6) is found by its "::Interface::Method" suffix.
 fn builtin(fn_key: &str) -> Option<runtime::ContFn> {
     let key = fn_key.replace('!', "::");
-    crate::BUILTIN_TABLE
-        .binary_search_by(|(k, _)| (*k).cmp(key.as_str()))
-        .ok()
-        .map(|i| crate::BUILTIN_TABLE[i].1)
+    if let Ok(i) = crate::BUILTIN_TABLE.binary_search_by(|(k, _)| (*k).cmp(key.as_str())) {
+        return Some(crate::BUILTIN_TABLE[i].1);
+    }
+    let method = fn_key.split_once('!')?.1;
+    if !method.contains("::") {
+        return None;
+    }
+    let suffix = format!("::{method}");
+    let mut hits = crate::BUILTIN_TABLE
+        .iter()
+        .filter(|(k, _)| k.ends_with(&suffix));
+    match (hits.next(), hits.next()) {
+        (Some((_, f)), None) => Some(*f),
+        _ => None,
+    }
 }
 
 struct Layout {
@@ -325,11 +373,8 @@ fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn) -> Vec<String> {
                 "heap" => crate::kernel32::lock().process_heap.addr,
                 "curproc" => 0xffff_ffff,
                 "curthread" => 0xffff_fffe,
-                kind => match make_object(ctx, kind) {
-                    Some(h) => {
-                        objs.push((kind.to_string(), h));
-                        h
-                    }
+                kind => match make_object(ctx, kind, &mut objs) {
+                    Some(h) => h,
                     None => return vec![format!("{SKIP}can't make a {kind} here")],
                 },
             },
@@ -394,7 +439,7 @@ fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn) -> Vec<String> {
             }
         }
     }
-    for (kind, h) in objs {
+    for (kind, h) in objs.into_iter().rev() {
         destroy_object(ctx, &kind, h);
     }
     diffs
@@ -415,32 +460,16 @@ fn call_builtin(ctx: &mut Context, key: &str, args: &[u32]) -> Option<u32> {
     Some(ctx.cpu.regs.eax)
 }
 
-/// The fresh objects the oracle driver makes for a symbolic handle (tools/wtrace/c/oracle.c):
-/// a hidden 320x240 STATIC window, the screen's DC, a menu of items 1-3, the black brush.
-fn make_object(ctx: &mut Context, kind: &str) -> Option<u32> {
+/// The fresh objects the oracle driver makes for a symbolic handle (tools/wtrace/c/oracle.c and
+/// comobj.h): a hidden 320x240 STATIC window, the screen's DC, a menu of items 1-3, the black
+/// brush, and COM objects ("obj:<Interface>") with their parents. Everything made goes on `made`,
+/// destroyed after the call in reverse order.
+fn make_object(ctx: &mut Context, kind: &str, made: &mut Vec<(String, u32)>) -> Option<u32> {
+    if let Some(iface) = kind.strip_prefix("obj:") {
+        return make_com(ctx, iface, made);
+    }
     let h = match kind {
-        "hwnd" => {
-            ctx.memory
-                .write::<[u8; 16]>(STR_AT, *b"STATIC\0wtrace\0\0\0");
-            call_builtin(
-                ctx,
-                "user32!CreateWindowExA",
-                &[
-                    0,
-                    STR_AT,
-                    STR_AT + 7,
-                    0x00CF_0000,
-                    0,
-                    0,
-                    320,
-                    240,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-            )?
-        }
+        "hwnd" => make_window(ctx)?,
         "hdc" => call_builtin(ctx, "user32!GetDC", &[0])?,
         "hmenu" => {
             let m = call_builtin(ctx, "user32!CreateMenu", &[])?;
@@ -450,10 +479,295 @@ fn make_object(ctx: &mut Context, kind: &str) -> Option<u32> {
             }
             m
         }
-        "hbrush" => call_builtin(ctx, "gdi32!GetStockObject", &[4])?,
+        "hbrush" => return call_builtin(ctx, "gdi32!GetStockObject", &[4]).filter(|&h| h != 0),
         _ => return None,
     };
-    (h != 0).then_some(h)
+    if h == 0 {
+        return None;
+    }
+    made.push((kind.to_string(), h));
+    Some(h)
+}
+
+fn make_window(ctx: &mut Context) -> Option<u32> {
+    ctx.memory
+        .write::<[u8; 16]>(STR_AT, *b"STATIC\0wtrace\0\0\0");
+    call_builtin(
+        ctx,
+        "user32!CreateWindowExA",
+        &[
+            0,
+            STR_AT,
+            STR_AT + 7,
+            0x00CF_0000,
+            0,
+            0,
+            320,
+            240,
+            0,
+            0,
+            0,
+            0,
+        ],
+    )
+}
+
+/// Scratch for the COM recipes: out pointers, IIDs and descriptors (past the call arena).
+const COM_AT: u32 = 0x7800;
+const IID_IDIRECTDRAW4: [u8; 16] =
+    *b"\x9a\x50\x59\x9c\xbd\x39\xd1\x11\x8c\x4a\x00\xc0\x4f\xd9\x30\xc5";
+const IID_IDIRECTDRAW7: [u8; 16] =
+    *b"\xc0\x5e\xe6\x15\x9c\x3b\xd2\x11\xb9\x2f\x00\x60\x97\x97\xea\x5b";
+
+/// Call a creator whose last useful argument is an out pointer at COM_AT; the object (HRESULT 0
+/// and a pointer written), pushed on `made` as `iface`.
+fn create(
+    ctx: &mut Context,
+    key: &str,
+    args: &[u32],
+    iface: &str,
+    made: &mut Vec<(String, u32)>,
+) -> Option<u32> {
+    ctx.memory.write::<u32>(COM_AT, 0);
+    let hr = call_builtin(ctx, key, args)?;
+    let o = ctx.memory.read::<u32>(COM_AT);
+    if hr != 0 || o == 0 {
+        return None;
+    }
+    made.push((format!("com:{iface}"), o));
+    Some(o)
+}
+
+fn method(iface: &str, m: &str) -> String {
+    let dll = if iface.contains("3D") && iface.ends_with('9') {
+        "d3d9"
+    } else {
+        "ddraw"
+    };
+    format!("{dll}!{iface}::{m}")
+}
+
+fn make_dd(ctx: &mut Context, ver: u32, made: &mut Vec<(String, u32)>) -> Option<u32> {
+    let hwnd = make_window(ctx).filter(|&h| h != 0)?;
+    made.push(("hwnd".into(), hwnd));
+    if ver == 7 {
+        ctx.memory
+            .write::<[u8; 16]>(COM_AT + 0x10, IID_IDIRECTDRAW7);
+        let dd = create(
+            ctx,
+            "ddraw!DirectDrawCreateEx",
+            &[0, COM_AT, COM_AT + 0x10, 0],
+            "IDirectDraw7",
+            made,
+        )?;
+        call_builtin(
+            ctx,
+            &method("IDirectDraw7", "SetCooperativeLevel"),
+            &[dd, hwnd, 8],
+        )?;
+        return Some(dd);
+    }
+    let dd = create(
+        ctx,
+        "ddraw!DirectDrawCreate",
+        &[0, COM_AT, 0],
+        "IDirectDraw",
+        made,
+    )?;
+    call_builtin(
+        ctx,
+        &method("IDirectDraw", "SetCooperativeLevel"),
+        &[dd, hwnd, 8],
+    )?;
+    if ver == 1 {
+        return Some(dd);
+    }
+    ctx.memory
+        .write::<[u8; 16]>(COM_AT + 0x10, IID_IDIRECTDRAW4);
+    create(
+        ctx,
+        &method("IDirectDraw", "QueryInterface"),
+        &[dd, COM_AT + 0x10, COM_AT],
+        "IDirectDraw4",
+        made,
+    )
+}
+
+fn make_surface(ctx: &mut Context, ver: u32, made: &mut Vec<(String, u32)>) -> Option<u32> {
+    let dd = make_dd(ctx, ver, made)?;
+    let (size, dd_iface, s_iface) = match ver {
+        1 => (108u32, "IDirectDraw", "IDirectDrawSurface"),
+        4 => (124, "IDirectDraw4", "IDirectDrawSurface4"),
+        _ => (124, "IDirectDraw7", "IDirectDrawSurface7"),
+    };
+    let desc = COM_AT + 0x40;
+    ctx.memory[desc..][..size as usize].fill(0);
+    // dwSize, DDSD_CAPS|DDSD_HEIGHT|DDSD_WIDTH, 64x64, OFFSCREENPLAIN|SYSTEMMEMORY at ddsCaps (104)
+    ctx.memory.write::<[u32; 4]>(desc, [size, 7, 64, 64]);
+    ctx.memory.write::<u32>(desc + 104, 0x40 | 0x800);
+    create(
+        ctx,
+        &method(dd_iface, "CreateSurface"),
+        &[dd, desc, COM_AT, 0],
+        s_iface,
+        made,
+    )
+}
+
+fn make_d3d9dev(ctx: &mut Context, made: &mut Vec<(String, u32)>) -> Option<u32> {
+    let hwnd = make_window(ctx).filter(|&h| h != 0)?;
+    made.push(("hwnd".into(), hwnd));
+    let d3d = call_builtin(ctx, "d3d9!Direct3DCreate9", &[32]).filter(|&o| o != 0)?;
+    made.push(("com:IDirect3D9".into(), d3d));
+    let pp = COM_AT + 0x40;
+    ctx.memory[pp..][..56].fill(0);
+    // 64x64, one back buffer, D3DSWAPEFFECT_DISCARD, the window, windowed
+    ctx.memory
+        .write::<[u32; 9]>(pp, [64, 64, 0, 1, 0, 0, 1, hwnd, 1]);
+    create(
+        ctx,
+        &method("IDirect3D9", "CreateDevice"),
+        &[d3d, 0, 1, hwnd, 0x20, pp, COM_AT],
+        "IDirect3DDevice9",
+        made,
+    )
+}
+
+const VS11: [u32; 8] = [
+    0xFFFE0101, 0x1F, 0x80000000, 0x900F0000, 1, 0xC00F0000, 0x90E40000, 0xFFFF,
+];
+const PS11: [u32; 5] = [0xFFFF0101, 1, 0x800F0000, 0x90E40000, 0xFFFF];
+
+/// The objects comobj.h makes, made the same way through our builtins.
+fn make_com(ctx: &mut Context, iface: &str, made: &mut Vec<(String, u32)>) -> Option<u32> {
+    match iface {
+        "IDirectDraw" => return make_dd(ctx, 1, made),
+        "IDirectDraw4" => return make_dd(ctx, 4, made),
+        "IDirectDraw7" => return make_dd(ctx, 7, made),
+        "IDirectDrawSurface" => return make_surface(ctx, 1, made),
+        "IDirectDrawSurface4" => return make_surface(ctx, 4, made),
+        "IDirectDrawSurface7" => return make_surface(ctx, 7, made),
+        "IDirectDrawClipper" => {
+            let dd = make_dd(ctx, 1, made)?;
+            return create(
+                ctx,
+                &method("IDirectDraw", "CreateClipper"),
+                &[dd, 0, COM_AT, 0],
+                iface,
+                made,
+            );
+        }
+        "IDirectDrawPalette" => {
+            let dd = make_dd(ctx, 1, made)?;
+            let entries = COM_AT + 0x100;
+            ctx.memory[entries..][..1024].fill(0);
+            return create(
+                ctx,
+                &method("IDirectDraw", "CreatePalette"),
+                &[dd, 4 | 0x40, entries, COM_AT, 0],
+                iface,
+                made,
+            );
+        }
+        "IDirect3D9" => {
+            let d3d = call_builtin(ctx, "d3d9!Direct3DCreate9", &[32]).filter(|&o| o != 0)?;
+            made.push(("com:IDirect3D9".into(), d3d));
+            return Some(d3d);
+        }
+        _ => {}
+    }
+    let dev = make_d3d9dev(ctx, made)?;
+    let dm = |m: &str| method("IDirect3DDevice9", m);
+    match iface {
+        "IDirect3DDevice9" => Some(dev),
+        "IDirect3DVertexBuffer9" => create(
+            ctx,
+            &dm("CreateVertexBuffer"),
+            &[dev, 64, 0, 0, 1, COM_AT, 0],
+            iface,
+            made,
+        ),
+        "IDirect3DIndexBuffer9" => create(
+            ctx,
+            &dm("CreateIndexBuffer"),
+            &[dev, 64, 0, 101, 1, COM_AT, 0],
+            iface,
+            made,
+        ),
+        "IDirect3DCubeTexture9" => create(
+            ctx,
+            &dm("CreateCubeTexture"),
+            &[dev, 16, 1, 0, 21, 1, COM_AT, 0],
+            iface,
+            made,
+        ),
+        "IDirect3DVolumeTexture9" | "IDirect3DVolume9" => {
+            let v = create(
+                ctx,
+                &dm("CreateVolumeTexture"),
+                &[dev, 8, 8, 8, 1, 0, 21, 1, COM_AT, 0],
+                "IDirect3DVolumeTexture9",
+                made,
+            )?;
+            if iface == "IDirect3DVolumeTexture9" {
+                return Some(v);
+            }
+            create(
+                ctx,
+                &method("IDirect3DVolumeTexture9", "GetVolumeLevel"),
+                &[v, 0, COM_AT],
+                iface,
+                made,
+            )
+        }
+        "IDirect3DSurface9" => {
+            let t = create(
+                ctx,
+                &dm("CreateTexture"),
+                &[dev, 16, 16, 1, 0, 21, 1, COM_AT, 0],
+                "IDirect3DTexture9",
+                made,
+            )?;
+            create(
+                ctx,
+                &method("IDirect3DTexture9", "GetSurfaceLevel"),
+                &[t, 0, COM_AT],
+                iface,
+                made,
+            )
+        }
+        "IDirect3DQuery9" => create(ctx, &dm("CreateQuery"), &[dev, 8, COM_AT], iface, made),
+        "IDirect3DStateBlock9" => {
+            create(ctx, &dm("CreateStateBlock"), &[dev, 1, COM_AT], iface, made)
+        }
+        "IDirect3DSwapChain9" => create(ctx, &dm("GetSwapChain"), &[dev, 0, COM_AT], iface, made),
+        "IDirect3DVertexDeclaration9" => {
+            let el = COM_AT + 0x100;
+            // {0, 0, FLOAT3, 0, POSITION, 0}, D3DDECL_END {0xff, 0, UNUSED(17), 0, 0, 0}
+            ctx.memory
+                .write::<[u8; 16]>(el, [0, 0, 0, 0, 2, 0, 0, 0, 0xff, 0, 0, 0, 17, 0, 0, 0]);
+            create(
+                ctx,
+                &dm("CreateVertexDeclaration"),
+                &[dev, el, COM_AT],
+                iface,
+                made,
+            )
+        }
+        "IDirect3DVertexShader9" | "IDirect3DPixelShader9" => {
+            let code = COM_AT + 0x100;
+            let (m, words): (&str, &[u32]) = if iface == "IDirect3DVertexShader9" {
+                ("CreateVertexShader", &VS11)
+            } else {
+                ("CreatePixelShader", &PS11)
+            };
+            for (i, w) in words.iter().enumerate() {
+                ctx.memory.write::<u32>(code + 4 * i as u32, *w);
+            }
+            create(ctx, &dm(m), &[dev, code, COM_AT], iface, made)
+        }
+        _ => None,
+    }
 }
 
 fn destroy_object(ctx: &mut Context, kind: &str, h: u32) {
@@ -461,7 +775,10 @@ fn destroy_object(ctx: &mut Context, kind: &str, h: u32) {
         "hwnd" => call_builtin(ctx, "user32!DestroyWindow", &[h]),
         "hdc" => call_builtin(ctx, "user32!ReleaseDC", &[0, h]),
         "hmenu" => call_builtin(ctx, "user32!DestroyMenu", &[h]),
-        _ => None,
+        k => match k.strip_prefix("com:") {
+            Some(iface) => call_builtin(ctx, &method(iface, "Release"), &[h]),
+            None => None,
+        },
     };
 }
 
@@ -492,9 +809,29 @@ fn shape(call: &J) -> String {
 
 fn run_fixture(dll: &str, text: &str) {
     let doc = parse_json(text);
-    let mut ctx = context();
+    // DirectDraw and Direct3D objects (surfaces, devices) need more guest memory and heap.
+    let com = matches!(dll, "ddraw" | "d3d9");
+    let mut ctx = if com {
+        context_with(0x40_0000)
+    } else {
+        context()
+    };
     crate::kernel32::init_state(0x40_0000, 0..0);
-    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+    crate::kernel32::lock().process_heap = if com {
+        crate::heap::Heap::new(0x10_0000, 0x30_0000)
+    } else {
+        crate::heap::Heap::new(0x9000, 0x6000)
+    };
+    if com {
+        // COM objects' vtables are built from the DLL's exports (com::new_object): give every
+        // builtin an address, as a program's layout does. The harness calls methods by name, so
+        // these addresses are never jumped to.
+        for (i, (key, _)) in crate::BUILTIN_TABLE.iter().enumerate() {
+            if let Some((module, name)) = key.split_once("::") {
+                crate::kernel32::register_export(module, name, 0xF000_0000 + 4 * i as u32);
+            }
+        }
+    }
     let mut failures: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut pending = std::collections::BTreeSet::new();
     let mut ran = 0;
@@ -505,7 +842,14 @@ fn run_fixture(dll: &str, text: &str) {
             continue;
         };
         ran += 1;
-        let d = replay(&mut ctx, call, f);
+        // A panic making the call's objects (a creator that is still todo!) is pending, not a
+        // test failure; one in the call itself is caught inside replay().
+        let d = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            replay(&mut ctx, call, f)
+        })) {
+            Ok(d) => d,
+            Err(_) => vec![format!("{SKIP}setting it up panicked")],
+        };
         if let Some(why) = d.first().and_then(|d| d.strip_prefix(SKIP)) {
             ran -= 1;
             pending.insert(format!("{name} ({why})"));
@@ -578,6 +922,20 @@ fn comctl32() {
 fn ole32() {
     in_own_process(concat!(module_path!(), "::ole32"), || {
         run_fixture("ole32", include_str!("../tests/wtrace/ole32.json"))
+    });
+}
+
+#[test]
+fn ddraw() {
+    in_own_process(concat!(module_path!(), "::ddraw"), || {
+        run_fixture("ddraw", include_str!("../tests/wtrace/ddraw.json"))
+    });
+}
+
+#[test]
+fn d3d9() {
+    in_own_process(concat!(module_path!(), "::d3d9"), || {
+        run_fixture("d3d9", include_str!("../tests/wtrace/d3d9.json"))
     });
 }
 

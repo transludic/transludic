@@ -740,6 +740,12 @@ pub(crate) mod test_util {
     ];
 
     pub fn context() -> Context {
+        context_with(0x10000)
+    }
+
+    /// context() over `size` bytes of guest memory (tests whose builtins allocate more, such as
+    /// the wtrace replay's DirectDraw and Direct3D objects).
+    pub fn context_with(size: usize) -> Context {
         // Builtins may reach the host (winmm's timers read its clock): headless, with SDL's
         // dummy drivers, so a test never opens a window or audio device on the desktop.
         static HEADLESS: std::sync::Once = std::sync::Once::new();
@@ -749,7 +755,7 @@ pub(crate) mod test_util {
             std::env::set_var("SDL_AUDIODRIVER", "dummy");
         });
         crate::trace::init("");
-        let mut mem = Memory::leak_new(0x10000);
+        let mut mem = Memory::leak_new(size);
         mem.null_page = false;
         let mut ctx = Context::new(CPU::default(), 0, 1, mem, &BLOCKS, &[]);
         ctx.cpu.regs.esp = STACK;
