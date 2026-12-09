@@ -72,7 +72,13 @@ Copyright lines of the Wine files each one derives from are at its top.
   glcov_tests.rs; ddraw/surface.rs, ddraw/ddraw.rs (release_surface's
   cleanup) and ddraw/wine_probe_tests.rs; gdi32/dc.rs (the ROP2 table),
   gdi32/palette.rs, stretch_wine.rs, stretch_blt_wine_tests.rs; wing32.rs,
-  wing32_tests.rs; dinput.rs (object tables); shell32.rs (a test)
+  wing32_tests.rs; dinput.rs (object tables, device_instance_bytes and a size
+  test); shell32.rs (a test); user32/wine_tests.rs; gdi32/misc.rs (the
+  GetDeviceCaps constants); ws2_32.rs and kernel32/heap.rs (a test each);
+  kernel32/nls.rs and nls_casemap.bin, nls_ctype.bin (from Wine's nls/);
+  kernel32/console.rs (FillConsoleOutputCharacterA, the set_output_info
+  checks); d3d9/mod.rs out_blob and Query GetData; more of gdi32/font.rs
+  (the fonts lanes' ports and tests)
 
 bcdec (Sergii Kudlai) and stb_dxt (Sean Barrett), as Wine carries them:
 MIT (LICENSES/MIT.txt), with Wine's tweak under the LGPL.

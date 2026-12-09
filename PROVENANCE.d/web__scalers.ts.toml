@@ -9,4 +9,4 @@ introduced_by = ["3281e3aa"]
 found_by = "header"
 status = "tainted"
 replaced_by = {}
-note = "also other-MIT code; libretro glsl-shaders etc MIT/PD"
+note = "also other-LicenseRef-public-domain code; libretro glsl-shaders etc MIT/PD"

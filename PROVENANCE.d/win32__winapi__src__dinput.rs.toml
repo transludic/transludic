@@ -2,12 +2,12 @@
 path = "win32/winapi/src/dinput.rs"
 class = "wine-data"
 scope = "partial"
-functions = ["objects", "input_guid", "object_table_like_wine"]
+functions = ["objects", "input_guid", "object_table_like_wine", "device_instance_bytes", "caps_and_info_sizes"]
 licence = "LGPL-2.1-or-later"
-upstream = ["wine-12.0-rc1 dlls/dinput/keyboard.c keyboard_enum_objects", "wine-12.0-rc1 dlls/dinput/mouse.c mouse_enum_objects", "wine-12.0-rc1 include/dinput.h (GUIDs, DIERR values, sizes)"]
+upstream = ["wine-12.0-rc1 dlls/dinput/keyboard.c keyboard_enum_objects", "wine-12.0-rc1 dlls/dinput/mouse.c mouse_enum_objects", "wine-12.0-rc1 include/dinput.h (GUIDs, DIERR values, sizes)", "wine-12.0-rc1 dlls/dinput (device_instance_bytes: near-port, the lane says)", "wine-12.0-rc1 dlls/dinput/tests (caps_and_info_sizes: wine-data)"]
 introduced_by = []
 found_by = "lane"
 status = "tainted"
 replaced_by = {}
-note = ""
+note = "the provenance review read both as wine-informed; the lane's more tainted class is kept, for the user"
 pending = "todo2-fixes"

@@ -1,12 +1,12 @@
 # dos/src/flat/bios.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
 path = "dos/src/flat/bios.rs"
-class = "other-LicenseRef-Hinnant-date-algorithms"
+class = "other-GPL-2.0-or-later"
 scope = "partial"
 functions = ["date (part)", "ARROW"]
-licence = "LicenseRef-Hinnant-date-algorithms"
+licence = "GPL-2.0-or-later"
 upstream = ["Howard Hinnant, 'chrono-Compatible Low-Level Date Algorithms' civil_from_days (no local copy)", "Unknown: possibly DOSBox src/ints/mouse.cpp default cursor masks or the Microsoft Mouse driver's default arrow (no local copy)"]
 introduced_by = ["7d0df291"]
 found_by = "review"
 status = "tainted"
 replaced_by = {}
-note = "borderline items: see the inventory; also other-GPL-2.0-or-later code; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"
+note = "borderline items: see the inventory; also other-LicenseRef-Hinnant-date-algorithms code; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"
