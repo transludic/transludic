@@ -1,0 +1,13 @@
+# dos/src/flat/hw.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "dos/src/flat/hw.rs"
+class = "dosbox-informed"
+scope = "partial"
+functions = ["Pit gate fields (220-224, 239-240)", "periodic_count (256-276)", "count0 (298-300, 338)", "count2, set_gate2 (342-361)", "port 61h (770)", "tests (1170, 1195-1249)", "port word wrap (663, 749; A3)"]
+licence = "none (no code copied); GPL-2.0-or-later source was read"
+upstream = ["DOSBox-X src/hardware/timer.cpp (read 2026-12-08T23:16:24Z)"]
+introduced_by = ["dc2ce793"]
+found_by = "dosclean audit"
+status = "being-replaced"
+replaced_by = {branch = "dosclean-fixes"}
+note = "A2, A3: written after reading DOSBox-X source. Issue 0698 (DOS clean-room redo); evidence deusex-web 404585d plans/cleanroom/dos/AFFECTED.md section 3; redo on dosclean-fixes (status -> replaced when it merges). Line ranges from git blame, the same on reviewfix-fixes@beac3970, jksw-fixes@d0764534, jksw2-fixes@650a7f31, jkrun-local@1d198e36. Not affected: lib.rs as_bios (421-436) and real.rs 997-1015 (written before the read)."
+pending = "reviewfix-fixes"

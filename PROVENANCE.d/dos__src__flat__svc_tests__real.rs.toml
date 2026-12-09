@@ -1,0 +1,13 @@
+# dos/src/flat/svc_tests/real.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "dos/src/flat/svc_tests/real.rs"
+class = "dosbox-informed"
+scope = "partial"
+functions = ["line 33", "real_int21_49_frees_the_environment, real_int21_48_damaged_arena, real_int21_4a_grows_to_the_most_it_can (1017-1091)"]
+licence = "none (no code copied); GPL-2.0-or-later source was read"
+upstream = ["DOSBox-X src/dos/dos_memory.cpp (read 2026-12-08T23:16:14Z)"]
+introduced_by = ["dc2ce793"]
+found_by = "dosclean audit"
+status = "being-replaced"
+replaced_by = {branch = "dosclean-fixes"}
+note = "A1: written after reading DOSBox-X source. Issue 0698 (DOS clean-room redo); evidence deusex-web 404585d plans/cleanroom/dos/AFFECTED.md section 3; redo on dosclean-fixes (status -> replaced when it merges). Line ranges from git blame, the same on reviewfix-fixes@beac3970, jksw-fixes@d0764534, jksw2-fixes@650a7f31, jkrun-local@1d198e36. Not affected: lib.rs as_bios (421-436) and real.rs 997-1015 (written before the read)."
+pending = "reviewfix-fixes"
