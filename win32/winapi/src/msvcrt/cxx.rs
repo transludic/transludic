@@ -30,6 +30,93 @@ pub const MANGLED_EXPORTS: &[(&str, &str)] = &[
         "?set_new_handler@@YAP6AXXZP6AXXZ@Z",
         "_set_new_handler__YAP6AXXZP6AXXZ_Z",
     ),
+    // msvcrt's classes and RTTI (rtti.rs) and the terminate handlers (cxx_eh.rs).
+    // provenance-begin: wine-data/fact dlls/msvcrt/msvcrt.spec (export names)
+    ("??1type_info@@UAE@XZ", "__1type_info__UAE_XZ"),
+    ("??8type_info@@QBEHABV0@@Z", "__8type_info__QBEHABV0__Z"),
+    ("??9type_info@@QBEHABV0@@Z", "__9type_info__QBEHABV0__Z"),
+    (
+        "?before@type_info@@QBEHABV1@@Z",
+        "_before_type_info__QBEHABV1__Z",
+    ),
+    ("?name@type_info@@QBEPBDXZ", "_name_type_info__QBEPBDXZ"),
+    (
+        "?raw_name@type_info@@QBEPBDXZ",
+        "_raw_name_type_info__QBEPBDXZ",
+    ),
+    ("??0exception@@QAE@ABQBD@Z", "__0exception__QAE_ABQBD_Z"),
+    ("??0exception@@QAE@ABQBDH@Z", "__0exception__QAE_ABQBDH_Z"),
+    ("??0exception@@QAE@ABV0@@Z", "__0exception__QAE_ABV0__Z"),
+    ("??0exception@@QAE@XZ", "__0exception__QAE_XZ"),
+    ("??1exception@@UAE@XZ", "__1exception__UAE_XZ"),
+    (
+        "??4exception@@QAEAAV0@ABV0@@Z",
+        "__4exception__QAEAAV0_ABV0__Z",
+    ),
+    ("??_Eexception@@UAEPAXI@Z", "___Eexception__UAEPAXI_Z"),
+    ("??_Gexception@@UAEPAXI@Z", "___Gexception__UAEPAXI_Z"),
+    ("?what@exception@@UBEPBDXZ", "_what_exception__UBEPBDXZ"),
+    ("??0bad_typeid@@QAE@ABV0@@Z", "__0bad_typeid__QAE_ABV0__Z"),
+    ("??0bad_typeid@@QAE@PBD@Z", "__0bad_typeid__QAE_PBD_Z"),
+    ("??1bad_typeid@@UAE@XZ", "__1bad_typeid__UAE_XZ"),
+    (
+        "??4bad_typeid@@QAEAAV0@ABV0@@Z",
+        "__4bad_typeid__QAEAAV0_ABV0__Z",
+    ),
+    ("??_Ebad_typeid@@UAEPAXI@Z", "___Ebad_typeid__UAEPAXI_Z"),
+    ("??_Fbad_typeid@@QAEXXZ", "___Fbad_typeid__QAEXXZ"),
+    ("??_Gbad_typeid@@UAEPAXI@Z", "___Gbad_typeid__UAEPAXI_Z"),
+    ("??0bad_cast@@AAE@PBQBD@Z", "__0bad_cast__AAE_PBQBD_Z"),
+    ("??0bad_cast@@QAE@ABQBD@Z", "__0bad_cast__QAE_ABQBD_Z"),
+    ("??0bad_cast@@QAE@ABV0@@Z", "__0bad_cast__QAE_ABV0__Z"),
+    ("??0bad_cast@@QAE@PBD@Z", "__0bad_cast__QAE_PBD_Z"),
+    ("??1bad_cast@@UAE@XZ", "__1bad_cast__UAE_XZ"),
+    (
+        "??4bad_cast@@QAEAAV0@ABV0@@Z",
+        "__4bad_cast__QAEAAV0_ABV0__Z",
+    ),
+    ("??_Ebad_cast@@UAEPAXI@Z", "___Ebad_cast__UAEPAXI_Z"),
+    ("??_Fbad_cast@@QAEXXZ", "___Fbad_cast__QAEXXZ"),
+    ("??_Gbad_cast@@UAEPAXI@Z", "___Gbad_cast__UAEPAXI_Z"),
+    (
+        "??0__non_rtti_object@@QAE@ABV0@@Z",
+        "__0__non_rtti_object__QAE_ABV0__Z",
+    ),
+    (
+        "??0__non_rtti_object@@QAE@PBD@Z",
+        "__0__non_rtti_object__QAE_PBD_Z",
+    ),
+    (
+        "??1__non_rtti_object@@UAE@XZ",
+        "__1__non_rtti_object__UAE_XZ",
+    ),
+    (
+        "??4__non_rtti_object@@QAEAAV0@ABV0@@Z",
+        "__4__non_rtti_object__QAEAAV0_ABV0__Z",
+    ),
+    (
+        "??_E__non_rtti_object@@UAEPAXI@Z",
+        "___E__non_rtti_object__UAEPAXI_Z",
+    ),
+    (
+        "??_G__non_rtti_object@@UAEPAXI@Z",
+        "___G__non_rtti_object__UAEPAXI_Z",
+    ),
+    (
+        "?set_terminate@@YAP6AXXZP6AXXZ@Z",
+        "_set_terminate__YAP6AXXZP6AXXZ_Z",
+    ),
+    (
+        "?set_unexpected@@YAP6AXXZP6AXXZ@Z",
+        "_set_unexpected__YAP6AXXZP6AXXZ_Z",
+    ),
+    ("?terminate@@YAXXZ", "_terminate__YAXXZ"),
+    ("?unexpected@@YAXXZ", "_unexpected__YAXXZ"),
+    (
+        "?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z",
+        "__set_se_translator__YAP6AXIPAU_EXCEPTION_POINTERS___ZP6AXI0_Z_Z",
+    ),
+    // provenance-end
 ];
 
 /// The Rust function name of msvcrt's export `name` when it is a C++-mangled one.
