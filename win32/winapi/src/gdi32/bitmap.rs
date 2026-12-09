@@ -42,7 +42,7 @@ pub const HALFTONE: i32 = 4;
 
 const SRCCOPY: u32 = 0x00cc_0020;
 
-use super::stretch_wine::{mirror_shift, span_coords, stretch_axis};
+use super::stretch_wine::{fold_pixel, plan, run_rows};
 
 #[win32_derive::dllexport]
 pub fn StretchBlt(
@@ -78,10 +78,18 @@ pub fn StretchBlt(
         );
         return true;
     }
-    // Wine: dlls/win32u/bitblt.c nulldrv_StretchBlt stretches (stretch_bitmapinfo) when the
-    // signed sizes differ: a mirror of the same size is a stretch too.
-    let stretched = wDest != wSrc || hDest != hSrc;
-    if mode == HALFTONE && stretched {
+    // Wine: dlls/win32u/bitblt.c NtGdiStretchBlt: what is drawn where, as stretch_wine.rs's
+    // port of Wine's visible rectangles, copy-or-stretch choice and stretch walk lays it out.
+    let Some(plan) = plan(
+        (xDest, yDest, wDest, hDest),
+        (xSrc, ySrc, wSrc, hSrc),
+        (bmp_dst.width, bmp_dst.height),
+        (bmp_src.width, bmp_src.height),
+        mode,
+    ) else {
+        return true;
+    };
+    if mode == HALFTONE && plan.stretch {
         // Wine: dibdrv/bitblt.c stretch_bitmapinfo hands HALFTONE to the dib's halftone
         // primitive (an averaging filter); here it samples as COLORONCOLOR.
         crate::faked::faked!(
@@ -89,33 +97,7 @@ pub fn StretchBlt(
             "StretchBlt in HALFTONE mode: sampled as COLORONCOLOR, not filtered"
         );
     }
-    // Wine: dlls/win32u/bitblt.c NtGdiStretchBlt -> dibdrv/bitblt.c stretch_bitmapinfo. The
-    // destination rectangle, clipped to the destination bitmap and to where the source bitmap
-    // reaches; each axis as calc_1d_stretch_params maps it (Span). Pixels are converted to the
-    // destination's format first (read_pixels), as Wine converts the source before stretching.
-    // intersect_vis_rectangles moves the destination of a mirrored stretch whose source sticks
-    // out of its bitmap (mirror_shift); dibdrv_StretchBlt then drops a source column (row) when
-    // the destination is 1 wide (high) (dlls/win32u/dibdrv/bitblt.c dibdrv_StretchBlt).
-    let (x_dst, y_dst) = if stretched {
-        (
-            mirror_shift(xDest, wDest, xSrc, wSrc, bmp_src.width),
-            mirror_shift(yDest, hDest, ySrc, hSrc, bmp_src.height),
-        )
-    } else {
-        (xDest, yDest)
-    };
-    let w_src = if wDest == 1 && wSrc > 1 {
-        wSrc.saturating_sub(1)
-    } else {
-        wSrc
-    };
-    let h_src = if hDest == 1 && hSrc > 1 {
-        hSrc.saturating_sub(1)
-    } else {
-        hSrc
-    };
-    let cols = stretch_axis(x_dst, wDest, bmp_dst.width, xSrc, w_src, bmp_src.width);
-    let rows = stretch_axis(y_dst, hDest, bmp_dst.height, ySrc, h_src, bmp_src.height);
+    let (cols, rows) = (&plan.cols, &plan.rows);
     if cols.is_empty() || rows.is_empty() {
         return true;
     }
@@ -161,49 +143,19 @@ pub fn StretchBlt(
     };
     let dst_stride = usize::try_from(bmp_dst.stride()).unwrap_or(0);
     let mut out = vec![0u8; cols.len().saturating_mul(4)];
-    for r in &rows {
-        // COLORONCOLOR (and a stretch in any mode): one source row, the first of a shrunk run
-        // (stretch_bitmapinfo draws a merged run's first row only). BLACKONWHITE/WHITEONBLACK
-        // shrinking: every row of the run ANDed/ORed together (shrink_row's rop codes, with
-        // keep_dst for the merged rows).
-        let combine = match mode {
-            _ if !stretched => None,
-            BLACKONWHITE => Some(true),
-            WHITEONBLACK => Some(false),
-            _ => None,
-        };
-        let src_rows: Vec<u32> = match combine {
-            Some(_) => span_coords(r).collect(),
-            None => vec![r.first],
-        };
-        for (n, &sy) in src_rows.iter().enumerate() {
+    for r in rows {
+        // The source rows of this destination row, each read and folded in (plan's rules).
+        for (n, sy) in run_rows(r, plan.combine).into_iter().enumerate() {
             read_row(sy, &mut row);
+            let px = |x: u32| {
+                let i = usize::try_from(x).unwrap_or(usize::MAX).saturating_mul(4);
+                row.get(i..i.saturating_add(4))
+                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                    .unwrap_or_default()
+            };
             for (c, o) in cols.iter().zip(out.chunks_exact_mut(4)) {
-                // A shrunk run of columns: COLORONCOLOR keeps the last pixel written
-                // (shrink_row's *dst_ptr = *src_ptr for each), AND/OR fold them all.
-                let px = |x: u32| {
-                    let i = usize::try_from(x).unwrap_or(usize::MAX).saturating_mul(4);
-                    row.get(i..i.saturating_add(4))
-                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-                        .unwrap_or_default()
-                };
-                let v = match combine {
-                    None => px(c.last),
-                    Some(and) => {
-                        let mut acc = if n == 0 {
-                            if and { [0xff; 4] } else { [0; 4] }
-                        } else {
-                            <[u8; 4]>::try_from(&o[..]).unwrap_or_default()
-                        };
-                        for x in span_coords(c) {
-                            let p = px(x);
-                            for (a, b) in acc.iter_mut().zip(p) {
-                                *a = if and { *a & b } else { *a | b };
-                            }
-                        }
-                        acc
-                    }
-                };
+                let prev = (n > 0).then(|| <[u8; 4]>::try_from(&o[..]).unwrap_or_default());
+                let v = fold_pixel(c, px, plan.combine, prev);
                 for (d, s) in o.iter_mut().zip(v) {
                     *d = s;
                 }

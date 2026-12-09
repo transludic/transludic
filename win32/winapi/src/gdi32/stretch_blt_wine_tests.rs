@@ -191,3 +191,81 @@ fn wine_test_stretch_blt() {
         }
     });
 }
+
+// provenance: clean tools/wineprobe/gdi32_stretchblt_clip.c (Wine 12 run outputs)
+/// StretchBlt's clipping as Wine 12 does it (deusex-web tools/wineprobe/gdi32_stretchblt_clip.c):
+/// a mirrored shrink whose source overhangs draws only inside the program's destination
+/// rectangle; a destination off the bitmap draws nothing; a destination that a 1-wide trim makes
+/// the source's size copies from the source's visible origin; the OR (WHITEONBLACK) shrink; and
+/// SetStretchBltMode's checks.
+#[test]
+fn stretch_blt_clipping_as_wine() {
+    const PROBE: &str = include_str!("stretchblt_clip_wine_probe.txt");
+    let probe = |name: &str| -> &'static str {
+        PROBE
+            .lines()
+            .find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(' ')))
+            .unwrap_or_else(|| panic!("no probe line {name}"))
+    };
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::stretch_blt_clipping_as_wine"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let (dst, dbits) = dib16(ctx);
+            let (src, sbits) = dib16(ctx);
+            for i in 0..256u32 {
+                ctx.memory
+                    .write::<u32>(sbits + i * 4, 0x0001_0000 * (i / 16 + 1) + i % 16 + 1);
+            }
+            let case = |ctx: &mut Context,
+                            name: &str,
+                            [xd, yd, wd, hd, xs, ys, ws, hs]: [i32; 8]| {
+                assert!(crate::guest::write_bytes(
+                    &mut ctx.memory,
+                    dbits,
+                    &[0; 1024]
+                ));
+                let r =
+                    gdi32::StretchBlt(ctx, dst, xd, yd, wd, hd, src, xs, ys, ws, hs, 0x00cc_0020);
+                let px: String = (0..256u32)
+                    .map(|i| (i, ctx.memory.read::<u32>(dbits + i * 4)))
+                    .filter(|&(_, v)| v != 0)
+                    .map(|(i, v)| format!("{i}:{v:08x},"))
+                    .collect();
+                assert_eq!(format!("ret={} px={px}", r as i32), probe(name), "{name}");
+            };
+            case(ctx, "mirror_shrink_overhang", [0, 0, 4, 1, 2, 0, -8, 1]);
+            case(
+                ctx,
+                "mirror_shrink_overhang_wide",
+                [0, 0, 8, 1, 15, 0, -17, 1],
+            );
+            case(ctx, "mirror_dst_off_bitmap", [-4, 0, 4, 1, 0, 0, -9, 1]);
+            case(
+                ctx,
+                "mirror_shrink_overhang_interior",
+                [4, 2, 4, 2, 2, 0, -8, 2],
+            );
+            case(ctx, "mirror_shrink_overhang_v", [0, 4, 1, 4, 0, 2, 1, -8]);
+            case(ctx, "mirror_dst_neg_overhang", [6, 0, -4, 1, 14, 0, 8, 1]);
+            case(ctx, "one_from_left_of_bitmap", [0, 0, 1, 1, -1, 0, 2, 1]);
+            case(ctx, "one_from_left_of_bitmap2", [3, 3, 1, 1, -1, 0, 3, 1]);
+            case(ctx, "equal_from_left_of_bitmap", [0, 0, 2, 1, -1, 0, 2, 1]);
+
+            let r = gdi32::SetStretchBltMode(ctx, dst, gdi32::WHITEONBLACK);
+            assert_eq!(format!("ret={r}"), probe("setmode_whiteonblack"));
+            case(ctx, "or_shrink", [0, 0, 2, 1, 0, 0, 4, 1]);
+            case(ctx, "or_shrink_v", [0, 0, 1, 2, 0, 0, 1, 4]);
+
+            for (name, mode) in [("setmode_0", 0), ("setmode_5", 5)] {
+                crate::kernel32::set_last_error(0xdead_beef);
+                let r = gdi32::SetStretchBltMode(ctx, dst, mode);
+                let err = crate::kernel32::GetLastError(ctx);
+                assert_eq!(format!("ret={r} err={err}"), probe(name), "{name}");
+            }
+            let r = gdi32::GetStretchBltMode(ctx, dst);
+            assert_eq!(format!("ret={r}"), probe("getmode_after"));
+        },
+    );
+}

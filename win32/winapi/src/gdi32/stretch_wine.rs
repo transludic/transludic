@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //! Wine's StretchBlt geometry, ported (contained here so it can be replaced as a unit):
-//! intersect_vis_rectangles' destination shift for a mirrored blit that overhangs its source
-//! (dlls/win32u/bitblt.c) and calc_1d_stretch_params' Bresenham walk of one axis
+//! the visible rectangles and the mirrored-overhang destination shift (dlls/win32u/bitblt.c
+//! get_vis_rectangles, intersect_vis_rectangles), the 1-wide trim and the copy-or-stretch choice
+//! (dibdrv_StretchBlt, dibdrv_PutImage) and calc_1d_stretch_params' Bresenham walk of one axis
 //! (dlls/win32u/dibdrv/bitblt.c, with shrink_row/stretch_row's choice of source pixels from
 //! dlls/win32u/dibdrv/primitives.c), and the DC's stretch mode that drives it (dlls/gdi32/dc.c
 //! SetStretchBltMode, GetStretchBltMode). Copyright the Wine project authors; LGPL-2.1-or-later.
-// provenance: wine-port dlls/win32u/bitblt.c intersect_vis_rectangles; dlls/win32u/dibdrv/bitblt.c calc_1d_stretch_params, stretch_bitmapinfo; dlls/win32u/dibdrv/primitives.c stretch_row_*, shrink_row_* (LGPL-2.1-or-later)
+// provenance-file: wine-port dlls/win32u/bitblt.c get_vis_rectangles, intersect_vis_rectangles, nulldrv_StretchBlt; dlls/win32u/dibdrv/bitblt.c dibdrv_StretchBlt, dibdrv_PutImage, calc_1d_stretch_params, stretch_bitmapinfo; dlls/win32u/dibdrv/primitives.c stretch_row_*, shrink_row_*; dlls/gdi32/dc.c SetStretchBltMode, GetStretchBltMode (LGPL-2.1-or-later)
 
 // provenance: wine-port dlls/gdi32/dc.c SetStretchBltMode, GetStretchBltMode (LGPL-2.1-or-later)
 /// SetStretchBltMode: the DC's previous mode. A mode outside BLACKONWHITE..=HALFTONE is 0 with
@@ -31,48 +32,220 @@ pub fn GetStretchBltMode(_ctx: &mut runtime::Context, hdc: super::HDC) -> i32 {
     super::lock().dcs.get(hdc).map_or(0, |dc| dc.stretch_mode)
 }
 
-// provenance: wine-port dlls/win32u/bitblt.c intersect_vis_rectangles (LGPL-2.1-or-later)
-/// The destination start of one axis after Wine's correction for a mirrored blit whose source
-/// rectangle sticks out of the source bitmap: there "the destination area isn't flipped", so
-/// the destination start moves (`dst_x += (dst_w - R) - L`, or `dst_x -= R - (dst_w - L)` the
-/// other way round), L..R being the visible source range mapped into destination units.
-/// Applies only to a stretching blit (the signed sizes differ on either axis), as Wine's does.
-// Wine: dlls/win32u/bitblt.c intersect_vis_rectangles (its "stretching" branch), the source's
-// visible rectangle from get_bounding_rect clipped by clip_device_rect to the bitmap
-pub(super) fn mirror_shift(dst_x: i32, dst_w: i32, src_x: i32, src_w: i32, src_size: u32) -> i32 {
-    let (dx, dw) = (i64::from(dst_x), i64::from(dst_w));
-    let (sx, sw) = (i64::from(src_x), i64::from(src_w));
-    // get_bounding_rect: a negative width covers x + w + 1 ..= x.
-    let (l, r) = if sw < 0 {
+// provenance: wine-port dlls/win32u/bitblt.c get_vis_rectangles, intersect_vis_rectangles (LGPL-2.1-or-later)
+/// One axis of a blit after Wine's visible-rectangle step: the destination start (moved for a
+/// mirrored stretch whose source sticks out of its bitmap: there "the destination area isn't
+/// flipped"), and the visible destination and source ranges [lo, hi) that the copy or the
+/// stretch is clipped to. None: nothing of the axis is visible (Wine draws nothing, TRUE).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Axis {
+    dst_x: i128,
+    dst_vis: (i128, i128),
+    src_vis: (i128, i128),
+}
+
+/// get_bounding_rect along one axis: a negative size covers x + size + 1 ..= x.
+fn bounding(x: i128, size: i128) -> (i128, i128) {
+    if size < 0 {
         (
-            sx.saturating_add(sw).saturating_add(1),
-            sx.saturating_add(1),
+            x.saturating_add(size).saturating_add(1),
+            x.saturating_add(1),
         )
     } else {
-        (sx, sx.saturating_add(sw))
-    };
-    let (l, r) = (l.max(0), r.min(i64::from(src_size)));
-    if l >= r {
-        return dst_x;
+        (x, x.saturating_add(size))
     }
-    // The visible source range in destination units (C's truncating division, as Wine's).
-    let off = sx.saturating_neg().saturating_sub(i64::from(sw < 0));
-    let scale = |v: i64| {
-        v.saturating_add(off)
-            .saturating_mul(dw)
-            .checked_div(sw)
-            .unwrap_or(0)
-    };
-    let (a, b) = (scale(l), scale(r));
-    let (ml, mr) = (a.min(b), a.max(b));
-    let shift = if sw < 0 && dw > 0 && (sx.saturating_add(sw).saturating_add(1) < l || sx > r) {
-        dw.saturating_sub(mr).saturating_sub(ml)
-    } else if sw > 0 && dw < 0 && (sx < l || sx.saturating_add(sw) > r) {
-        mr.saturating_sub(dw.saturating_sub(ml)).saturating_neg()
+}
+
+fn intersect(a: (i128, i128), b: (i128, i128)) -> Option<(i128, i128)> {
+    let r = (a.0.max(b.0), a.1.min(b.1));
+    (r.0 < r.1).then_some(r)
+}
+
+/// C's int division (truncating toward zero), 0 for a zero divisor.
+fn cdiv(a: i128, b: i128) -> i128 {
+    a.checked_div(b).unwrap_or(0)
+}
+
+// Wine: dlls/win32u/bitblt.c get_vis_rectangles (each rectangle from get_bounding_rect,
+// clipped to its device: clip_visrect, clip_device_rect) -> intersect_vis_rectangles (without
+// stretching: the source's visible part moved onto the destination's and intersected; with
+// stretching: the source's visible part mapped into destination units, the mirrored-overhang
+// shift of dst->x, widened by one each side, intersected with the destination's, then mapped
+// back the same way to clip the source's)
+fn vis_axis(
+    stretching: bool,
+    dx: i128,
+    dw: i128,
+    dsize: i128,
+    sx: i128,
+    sw: i128,
+    ssize: i128,
+) -> Option<Axis> {
+    let dvis = intersect(bounding(dx, dw), (0, dsize))?;
+    let svis = intersect(bounding(sx, sw), (0, ssize))?;
+    if !stretching {
+        let off = dx.saturating_sub(sx);
+        let d = intersect(
+            (svis.0.saturating_add(off), svis.1.saturating_add(off)),
+            dvis,
+        )?;
+        return Some(Axis {
+            dst_x: dx,
+            dst_vis: d,
+            src_vis: (d.0.saturating_sub(off), d.1.saturating_sub(off)),
+        });
+    }
+    // The source's visible part in destination units.
+    let off = sx.saturating_neg().saturating_sub(i128::from(sw < 0));
+    let a = cdiv(svis.0.saturating_add(off).saturating_mul(dw), sw);
+    let b = cdiv(svis.1.saturating_add(off).saturating_mul(dw), sw);
+    let (l, r) = (a.min(b), a.max(b));
+    let dx =
+        if sw < 0 && dw > 0 && (sx.saturating_add(sw).saturating_add(1) < svis.0 || sx > svis.1) {
+            dx.saturating_add(dw.saturating_sub(r)).saturating_sub(l)
+        } else if sw > 0 && dw < 0 && (sx < svis.0 || sx.saturating_add(sw) > svis.1) {
+            dx.saturating_sub(r.saturating_sub(dw.saturating_sub(l)))
+        } else {
+            dx
+        };
+    let widened = (
+        l.saturating_add(dx).saturating_sub(1),
+        r.saturating_add(dx).saturating_add(1),
+    );
+    let dvis = intersect(widened, dvis)?;
+    // Back to source units, to clip the source.
+    let off = dx.saturating_neg().saturating_sub(i128::from(dw < 0));
+    let a = sx.saturating_add(cdiv(dvis.0.saturating_add(off).saturating_mul(sw), dw));
+    let b = sx.saturating_add(cdiv(dvis.1.saturating_add(off).saturating_mul(sw), dw));
+    let widened = (a.min(b).saturating_sub(1), a.max(b).saturating_add(1));
+    let svis = intersect(widened, svis)?;
+    Some(Axis {
+        dst_x: dx,
+        dst_vis: dvis,
+        src_vis: svis,
+    })
+}
+
+/// How a StretchBlt draws: for each destination column and row the blit reaches, the source
+/// pixels that land on it (Span), and how a run of several is folded (`combine`: Some(true)
+/// ANDs, Some(false) ORs, None takes one pixel).
+pub(super) struct Plan {
+    pub cols: Vec<Span>,
+    pub rows: Vec<Span>,
+    pub combine: Option<bool>,
+    /// The stretch path (stretch_bitmapinfo), not a copy.
+    pub stretch: bool,
+}
+
+// provenance: wine-port dlls/win32u/bitblt.c NtGdiStretchBlt, nulldrv_StretchBlt; dlls/win32u/dibdrv/bitblt.c dibdrv_StretchBlt, dibdrv_PutImage, stretch_bitmapinfo (LGPL-2.1-or-later)
+/// The plan of a StretchBlt from (xs, ys, ws, hs) of a `src_w` x `src_h` bitmap to (xd, yd, wd,
+/// hd) of a `dst_w` x `dst_h` one, in stretch mode `mode`; None draws nothing.
+// Wine: dlls/win32u/bitblt.c NtGdiStretchBlt -> get_vis_rectangles (the signed sizes differing on
+// either axis is "stretching") -> dibdrv/bitblt.c dibdrv_StretchBlt (a 1-wide/high destination
+// drops a source column/row: `if (dst->width == 1 && src->width > 1) src->width--`) ->
+// nulldrv_StretchBlt -> dibdrv_PutImage: sizes now equal on both axes copy dst->visrect from
+// src->visrect's origin (copy_rect); otherwise stretch_bitmapinfo walks each axis
+// (calc_1d_stretch_params, clipped to both visible rectangles by clip_line), a shrunk run
+// folded by the mode (shrink_row: AND for BLACKONWHITE, OR for WHITEONBLACK, the last pixel for
+// COLORONCOLOR; rows of a run likewise, COLORONCOLOR keeping the first)
+pub(super) fn plan(
+    (xd, yd, wd, hd): (i32, i32, i32, i32),
+    (xs, ys, ws, hs): (i32, i32, i32, i32),
+    (dst_w, dst_h): (u32, u32),
+    (src_w, src_h): (u32, u32),
+    mode: i32,
+) -> Option<Plan> {
+    let (i, u) = (|v: i32| i128::from(v), |v: u32| i128::from(v));
+    let stretching = wd != ws || hd != hs;
+    let x = vis_axis(stretching, i(xd), i(wd), u(dst_w), i(xs), i(ws), u(src_w))?;
+    let y = vis_axis(stretching, i(yd), i(hd), u(dst_h), i(ys), i(hs), u(src_h))?;
+    let ws = if wd == 1 && ws > 1 {
+        ws.saturating_sub(1)
     } else {
-        0
+        ws
     };
-    i32::try_from(dx.saturating_add(shift)).unwrap_or(dst_x)
+    let hs = if hd == 1 && hs > 1 {
+        hs.saturating_sub(1)
+    } else {
+        hs
+    };
+    if ws == wd && hs == hd {
+        let copy = |a: &Axis, size: u32| -> Vec<Span> {
+            let mut out = Vec::new();
+            let mut d = a.dst_vis.0;
+            while d < a.dst_vis.1 {
+                let s = a.src_vis.0.saturating_add(d.saturating_sub(a.dst_vis.0));
+                if let (Ok(dst), Ok(src)) = (u32::try_from(d), u32::try_from(s))
+                    && src < size
+                {
+                    out.push(Span {
+                        dst,
+                        first: src,
+                        last: src,
+                    });
+                }
+                d = d.saturating_add(1);
+            }
+            out
+        };
+        return Some(Plan {
+            cols: copy(&x, src_w),
+            rows: copy(&y, src_h),
+            combine: None,
+            stretch: false,
+        });
+    }
+    let axis = |a: &Axis, dlen: i32, s0: i32, slen: i32| {
+        stretch_axis(
+            a.dst_x,
+            i128::from(dlen),
+            a.dst_vis,
+            i128::from(s0),
+            i128::from(slen),
+            a.src_vis,
+        )
+    };
+    Some(Plan {
+        cols: axis(&x, wd, xs, ws),
+        rows: axis(&y, hd, ys, hs),
+        combine: match mode {
+            super::BLACKONWHITE => Some(true),
+            super::WHITEONBLACK => Some(false),
+            _ => None,
+        },
+        stretch: true,
+    })
+}
+
+/// The source rows a destination row reads: every row of a shrunk run when they are folded,
+/// else the run's first.
+pub(super) fn run_rows(r: &Span, combine: Option<bool>) -> Vec<u32> {
+    match combine {
+        Some(_) => span_coords(r).collect(),
+        None => vec![r.first],
+    }
+}
+
+/// One destination pixel from the source row `px` (pixel at a column): `prev` is what the
+/// earlier rows of the run left there (None for the first row).
+pub(super) fn fold_pixel(
+    c: &Span,
+    px: impl Fn(u32) -> [u8; 4],
+    combine: Option<bool>,
+    prev: Option<[u8; 4]>,
+) -> [u8; 4] {
+    match combine {
+        None => px(c.last),
+        Some(and) => {
+            let mut acc = prev.unwrap_or(if and { [0xff; 4] } else { [0; 4] });
+            for x in span_coords(c) {
+                for (a, b) in acc.iter_mut().zip(px(x)) {
+                    *a = if and { *a & b } else { *a | b };
+                }
+            }
+            acc
+        }
+    }
 }
 
 /// One axis of a stretch: for each destination coordinate the blit reaches, the source
@@ -105,44 +278,48 @@ fn shrink_first(t: i128, dx: i128, dy: i128) -> i128 {
 
 /// Wine's 1-d stretch of a blit's axis (dlls/win32u/dibdrv/bitblt.c calc_1d_stretch_params, a
 /// Bresenham line from (src, dst) to (src + src_len, dst + dst_len) without its end point,
-/// clipped to both bitmaps by clip_line): `dst_start`/`dst_len` and `src_start`/`src_len` as
-/// the program passed them (a negative length mirrors), `dst_size`/`src_size` the bitmaps'.
+/// clipped by clip_line to the visible ranges): `d0`/`dst_len` and `s0`/`src_len` as Wine has
+/// them (a negative length mirrors), `[dlo, dhi)`/`[slo, shi)` the visible destination and source.
 /// The error terms (start 3 dy - 2 dx, then + 2 dy - 2 dx on a step, + 2 dy otherwise) give
 /// step k of a stretch the source step floor(((2k + 1) dx - 1) / (2 dy)): computed directly here
 /// for the visible coordinates only, so a guest's huge sizes cost nothing.
-pub(super) fn stretch_axis(
-    dst_start: i32,
-    dst_len: i32,
-    dst_size: u32,
-    src_start: i32,
-    src_len: i32,
-    src_size: u32,
+fn stretch_axis(
+    d0: i128,
+    dst_len: i128,
+    (dlo, dhi): (i128, i128),
+    s0: i128,
+    src_len: i128,
+    (slo, shi): (i128, i128),
 ) -> Vec<Span> {
-    let (d0, s0) = (i128::from(dst_start), i128::from(src_start));
-    let (dy, dx) = (i128::from(dst_len).abs(), i128::from(src_len).abs());
+    let (dy, dx) = (dst_len.abs(), src_len.abs());
     let dinc: i128 = if dst_len < 0 { -1 } else { 1 };
     let sinc: i128 = if src_len < 0 { -1 } else { 1 };
-    let (dsize, ssize) = (i128::from(dst_size), i128::from(src_size));
     let mut out = Vec::new();
     if dx == 0 || dy == 0 {
         return out;
     }
-    // The destination steps t (0..dy) whose coordinate d0 + t * dinc is inside the bitmap.
+    // The destination steps t (0..dy) whose coordinate d0 + t * dinc is inside [dlo, dhi).
     let (t_lo, t_hi) = if dinc > 0 {
-        (d0.saturating_neg().max(0), dsize.saturating_sub(d0).min(dy))
+        (
+            dlo.saturating_sub(d0).max(0),
+            dhi.saturating_sub(d0).min(dy),
+        )
     } else {
         (
-            d0.saturating_sub(dsize).saturating_add(1).max(0),
-            d0.saturating_add(1).min(dy),
+            d0.saturating_sub(dhi).saturating_add(1).max(0),
+            d0.saturating_sub(dlo).saturating_add(1).min(dy),
         )
     };
-    // The source steps j (0..dx) whose coordinate is inside the source bitmap.
+    // The source steps j (0..dx) whose coordinate is inside [slo, shi).
     let (j_lo, j_hi) = if sinc > 0 {
-        (s0.saturating_neg().max(0), ssize.saturating_sub(s0).min(dx))
+        (
+            slo.saturating_sub(s0).max(0),
+            shi.saturating_sub(s0).min(dx),
+        )
     } else {
         (
-            s0.saturating_sub(ssize).saturating_add(1).max(0),
-            s0.saturating_add(1).min(dx),
+            s0.saturating_sub(shi).saturating_add(1).max(0),
+            s0.saturating_sub(slo).saturating_add(1).min(dx),
         )
     };
     let mut t = t_lo;
@@ -181,7 +358,7 @@ pub(super) fn stretch_axis(
 }
 
 /// The source coordinates of a span, from its first to its last.
-pub(super) fn span_coords(s: &Span) -> impl Iterator<Item = u32> {
+fn span_coords(s: &Span) -> impl Iterator<Item = u32> {
     let (lo, hi) = if s.first <= s.last {
         (s.first, s.last)
     } else {
