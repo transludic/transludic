@@ -23,6 +23,7 @@ members = [
   "out/toy/toydll",
   "out/toy/toyexe",
   "dos",
+  "envvar",
   "exe",
   "host",
   "logger",
@@ -73,6 +74,7 @@ bitflags = "2.11.0"
 bitflags-derive = "0.0.4"
 console_error_panic_hook = "0.1.7"
 dos = { path = "dos" }
+envvar = { path = "envvar" }
 exe = { path = "exe" }
 host = { path = "host" }
 iced-x86 = "1.21.0"

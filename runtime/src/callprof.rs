@@ -32,7 +32,7 @@ mod imp {
 
     thread_local! {
         static PROF: RefCell<Prof> = RefCell::new(Prof {
-            out: std::env::var("THESEUS_CALL_PROFILE").ok().and_then(|v| {
+            out: envvar::var("THESEUS_CALL_PROFILE").ok().and_then(|v| {
                 let mut p = v.split(',');
                 let file = p.next()?.to_string();
                 Some((file, p.next()?.parse().ok()?, p.next()?.parse().ok()?))

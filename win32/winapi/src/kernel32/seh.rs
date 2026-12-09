@@ -145,7 +145,14 @@ fn call_handler(ctx: &mut Context, base: u32, frame: u32) -> u32 {
 /// Raise an exception: build its record and context below the stack and start calling the
 /// handlers. `ret` is where RaiseException would return to, `esp_after` the stack pointer
 /// after it returns.
-fn raise(ctx: &mut Context, code: u32, flags: u32, args: &[u32], ret: u32, esp_after: u32) -> u32 {
+pub(crate) fn raise(
+    ctx: &mut Context,
+    code: u32,
+    flags: u32,
+    args: &[u32],
+    ret: u32,
+    esp_after: u32,
+) -> u32 {
     let below = ctx.cpu.regs.esp.min(esp_after);
     let base = (below - 0x40 - RECORD_SIZE - CONTEXT_SIZE - STATE_SIZE) & !0xf;
     ctx.memory.write::<u32>(base, code);

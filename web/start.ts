@@ -221,11 +221,21 @@ export class StartScreen {
     this.spoken.textContent = SPOKEN[stage];
   }
 
+  /** Bytes received since the tap (the module and the game files the start waits for), and the
+   * bytes expected before the first frame (0: unknown): the event beacon's (beacon.ts). */
+  get received(): [number, number] {
+    return [this.wasm + this.files, this.total ?? 0];
+  }
+
+  /** Called once, when the screen goes (the game is under way). */
+  onDone: (() => void) | undefined;
+
   /** Out of the way (globalThis.startDone: the bytes fetched by then, for test harnesses). */
   done() {
     clearInterval(this.timer);
     if (!this.dom.isConnected) return;
     this.dom.remove();
+    this.onDone?.();
     (globalThis as any).startDone = { wasm: this.wasm, files: this.files, stats: (globalThis as any).fileStats };
   }
 

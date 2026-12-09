@@ -1,3 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The message formatter is Wine's (RtlFormatMessageEx, add_format, get_arg), ported; the
+// message lookup and the rest are this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/ntdll/rtlstr.c:
+//   Copyright (C) 1996-1998 Marcus Meissner
+//   Copyright (C) 2000 Alexandre Julliard
+//   Copyright (C) 2003 Thomas Mertes
+// Wine 12.0-rc1 dlls/kernelbase/locale.c:
+//   Copyright 1995 Martin von Loewis
+//   Copyright 1998 David Lee Lambert
+//   Copyright 2000 Julio César Gázquez
+//   Copyright 2003 Jon Griffiths
+//   Copyright 2005 Dmitry Timoshkov
+//   Copyright 2002, 2019 Alexandre Julliard
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! FormatMessageA/W: Wine's message formatter (RtlFormatMessageEx) and message lookup.
 //!
 //! Wine: dlls/kernelbase/locale.c FormatMessageA, FormatMessageW, get_message;
@@ -49,6 +68,7 @@ struct ArgSource {
     long_mode: bool,
 }
 
+// provenance: wine-port dlls/ntdll/rtlstr.c [get_arg] (LGPL-2.1-or-later)
 impl ArgSource {
     /// get_arg: argument `nr` (1-based; None: the one after the last), reading the va_list up
     /// to it.
@@ -103,6 +123,7 @@ const fn w(c: u8) -> u16 {
     c as u16
 }
 
+// provenance: wine-port dlls/ntdll/rtlstr.c [add_format] (LGPL-2.1-or-later)
 /// add_format: insert number `insert` at src[i..] (i just past its digits). Returns where
 /// the message continues.
 fn add_format(
@@ -255,6 +276,7 @@ fn format_message(
     (out.buf, r)
 }
 
+// provenance: wine-port dlls/ntdll/rtlstr.c [RtlFormatMessageEx] (LGPL-2.1-or-later)
 fn format_into(
     ctx: &mut Context,
     out: &mut Out,

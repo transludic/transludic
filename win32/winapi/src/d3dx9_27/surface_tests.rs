@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// Case tables taken from Wine's tests, row for row (test_color_key and others).
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/tests/surface.c:
+//   Copyright 2009 Tony Wasserka
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! D3DXLoadSurfaceFromMemory and D3DXSaveSurfaceToFileA against Wine's conformance checks
 //! (dlls/d3dx9_36/tests/surface.c: test_D3DXLoadSurface's argument and DXT checks,
 //! test_format_conversion, test_color_key, test_D3DXSaveSurfaceToFileInMemory,
@@ -337,6 +346,7 @@ fn colors_match(got: &[u8], want: &[u8], max_diff: u8) -> bool {
             .all(|(g, w)| g.abs_diff(*w) <= max_diff)
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_color_key] (LGPL-2.1-or-later)
 /// test_color_key: 4x4 sources keyed into A8R8G8B8 (the DXT4 cases Wine marks todo are left
 /// out: Wine itself fails them).
 #[test]

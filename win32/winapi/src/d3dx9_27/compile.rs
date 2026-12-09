@@ -72,11 +72,16 @@ fn with_guest_copy(
     bytes: &[u8],
     f: impl FnOnce(&mut Context, u32) -> u32,
 ) -> u32 {
-    let p = kernel32::lock()
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX).max(4);
+    let Some(p) = kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, (bytes.len() as u32).max(4));
-    if p == 0 || !crate::guest::write_bytes(&mut ctx.memory, p, bytes) {
-        return 0x8007_000e; // E_OUTOFMEMORY
+        .try_alloc(&mut ctx.memory, len)
+    else {
+        return 0x8007_000e; // E_OUTOFMEMORY (Heap::alloc would panic)
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, p, bytes) {
+        kernel32::lock().process_heap.free(&mut ctx.memory, p);
+        return 0x8007_000e;
     }
     let hr = f(ctx, p);
     kernel32::lock().process_heap.free(&mut ctx.memory, p);

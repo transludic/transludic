@@ -1052,7 +1052,7 @@ END
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn corpus() {
-        let Ok(dir) = std::env::var("THESEUS_GLPROGS") else {
+        let Ok(dir) = envvar::var("THESEUS_GLPROGS") else {
             return;
         };
         let (mut n, mut bad) = (0, Vec::new());

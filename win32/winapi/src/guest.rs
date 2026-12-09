@@ -71,10 +71,23 @@ pub fn write_bytes(mem: &mut Memory, addr: u32, src: &[u8]) -> bool {
     }
 }
 
+/// `write_bytes` to a pointer a program handed in: false (nothing written) in the null page too
+/// (user_bytes_mut).
+pub fn write_user(mem: &mut Memory, addr: u32, src: &[u8]) -> bool {
+    if addr < NULL_PAGE_END && !src.is_empty() {
+        return false;
+    }
+    write_bytes(mem, addr, src)
+}
+
 /// Copy `src` and a terminating nul to guest address `addr`; false (nothing written) if they
 /// don't fit.
 pub fn write_cstr(mem: &mut Memory, addr: u32, src: &[u8]) -> bool {
-    let Some(dst) = src.len().checked_add(1).and_then(|n| bytes_mut(mem, addr, n)) else {
+    let Some(dst) = src
+        .len()
+        .checked_add(1)
+        .and_then(|n| bytes_mut(mem, addr, n))
+    else {
         return false;
     };
     // (dst is one byte longer than src: the text, then the nul the chain's end leaves.)
@@ -82,6 +95,51 @@ pub fn write_cstr(mem: &mut Memory, addr: u32, src: &[u8]) -> bool {
         *d = *s;
     }
     true
+}
+
+/// `bytes` for a pointer a program handed in: None in the null page too (unless `len` is 0),
+/// where Windows faults (NULL, or a small integer passed as a pointer), as Ptr refuses it.
+pub fn user_bytes<'m>(mem: &'m Memory, addr: u32, len: usize) -> Option<&'m [u8]> {
+    if addr < NULL_PAGE_END && len != 0 {
+        return None;
+    }
+    bytes(mem, addr, len)
+}
+
+/// `bytes_mut` for a pointer a program handed in: None in the null page too (unless `len` is 0).
+pub fn user_bytes_mut<'m>(mem: &'m mut Memory, addr: u32, len: usize) -> Option<&'m mut [u8]> {
+    if addr < NULL_PAGE_END && len != 0 {
+        return None;
+    }
+    bytes_mut(mem, addr, len)
+}
+
+/// The end of the null page: no program pointer points below it.
+pub const NULL_PAGE_END: u32 = 0x1000;
+
+/// Set the `len` bytes at guest address `addr` to `byte`; false (nothing written) if they aren't
+/// all guest memory, or are in the null page (user_bytes_mut).
+pub fn fill(mem: &mut Memory, addr: u32, len: usize, byte: u8) -> bool {
+    match user_bytes_mut(mem, addr, len) {
+        Some(dst) => {
+            dst.fill(byte);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Copy `len` bytes from guest address `src` to guest address `dst` (memmove: the ranges may
+/// overlap); false (nothing written) if either range isn't all guest memory, or is in the null
+/// page (user_bytes).
+pub fn copy(mem: &mut Memory, dst: u32, src: u32, len: usize) -> bool {
+    if dst < NULL_PAGE_END && len != 0 {
+        return false;
+    }
+    match user_bytes(mem, src, len).map(|s| s.to_vec()) {
+        Some(data) => write_bytes(mem, dst, &data),
+        None => false,
+    }
 }
 
 /// Where `addr` is in the guest memory's bytes, if `len` bytes from it fold to one range.
@@ -111,5 +169,21 @@ mod tests {
         assert!(write_bytes(&mut ctx.memory, 0x2000, b"abc"));
         assert_eq!(ctx.memory.read::<[u8; 3]>(0x2000), *b"abc");
         assert!(!write_bytes(&mut ctx.memory, end - 2, b"abc"));
+        assert!(fill(&mut ctx.memory, 0x2000, 2, 7));
+        assert_eq!(ctx.memory.read::<[u8; 3]>(0x2000), [7, 7, b'c']);
+        assert!(!fill(&mut ctx.memory, end - 1, 2, 7));
+        assert!(copy(&mut ctx.memory, 0x2001, 0x2000, 2));
+        assert_eq!(ctx.memory.read::<[u8; 3]>(0x2000), [7, 7, 7]);
+        assert!(!copy(&mut ctx.memory, 0x2000, end - 1, 2));
+        assert!(!copy(&mut ctx.memory, end - 1, 0x2000, 2));
+        // The null page: refused for a nonempty range.
+        assert!(!fill(&mut ctx.memory, 0, 1, 7));
+        assert!(!copy(&mut ctx.memory, 0x10, 0x2000, 1));
+        assert!(!copy(&mut ctx.memory, 0x2000, 0xfff, 1));
+        assert!(user_bytes(&ctx.memory, 0, 0).is_some());
+        assert!(user_bytes(&ctx.memory, 0xfff, 1).is_none());
+        assert!(user_bytes_mut(&mut ctx.memory, 0x1000, 1).is_some());
+        assert!(!write_user(&mut ctx.memory, 0x800, b"a"));
+        assert!(write_user(&mut ctx.memory, 0x1000, b"a"));
     }
 }

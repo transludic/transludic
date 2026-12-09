@@ -49,15 +49,44 @@ pub fn CreateDIBitmap(
     ctx: &mut Context,
     _hdc: HDC,
     pbmih: u32,
-    _flInit: u32,
-    _pjBits: u32,
-    _pbmi: u32,
-    _iUsage: u32,
+    flInit: u32,
+    pjBits: u32,
+    pbmi: u32,
+    iUsage: u32,
 ) -> HBITMAP {
-    // BITMAPINFOHEADER: size, width, height (negative = top-down)
-    let w = ctx.memory.read::<i32>(pbmih + 4).unsigned_abs().max(1);
-    let h = ctx.memory.read::<i32>(pbmih + 8).unsigned_abs().max(1);
-    new_bitmap(ctx, w, h)
+    // Wine: dlls/gdi32/objects.c CreateDIBitmap: no header, or a header of neither size, or a
+    // JPEG/PNG one, is NULL; a 0 width or height is the default bitmap (the stock 1x1 one).
+    // Then dlls/win32u/dib.c NtGdiCreateDIBitmapInternal: a usage past DIB_PAL_INDICES or a
+    // negative width is NULL, and CBM_INIT sets the bits (set_di_bits).
+    const CBM_INIT: u32 = 4;
+    const BI_JPEG: u32 = 4;
+    const BI_PNG: u32 = 5;
+    let Some(header) = dib_header(&ctx.memory, pbmih) else {
+        return HBITMAP::null();
+    };
+    if header.compression == BI_JPEG || header.compression == BI_PNG {
+        return HBITMAP::null();
+    }
+    let (w, h) = (header.width, header.height);
+    if w == 0 || h == 0 {
+        return gdi32::default_bitmap();
+    }
+    if iUsage > DIB_PAL_INDICES || w < 0 {
+        return HBITMAP::null();
+    }
+    if flInit & CBM_INIT != 0 {
+        // (set_di_bits: an invalid BITMAPINFO is ERROR_INVALID_PARAMETER.)
+        let _ = pjBits;
+        if !dib_header(&ctx.memory, pbmi).is_some_and(|i| i.valid_format(true)) {
+            crate::kernel32::set_last_error(87);
+            return HBITMAP::null();
+        }
+        crate::faked::faked!(
+            "gdi32",
+            "CreateDIBitmap(CBM_INIT): the bits aren't copied in"
+        );
+    }
+    new_bitmap(ctx, w.unsigned_abs(), h.unsigned_abs())
 }
 
 /// A DIB the application draws into directly: its pixels live in guest memory and are
@@ -72,14 +101,34 @@ pub fn CreateDIBSection(
     _hSection: u32,
     _offset: u32,
 ) -> HBITMAP {
+    // Wine: dlls/win32u/dib.c NtGdiCreateDIBSection: *bits is NULL until the section is made.
+    if ppvBits.addr != 0 {
+        ctx.memory.write::<u32>(ppvBits.addr, 0);
+    }
+    // bitmapinfo_from_user_bitmapinfo (no compression), then the usage and planes checks.
+    let Some(info) = dib_header(&ctx.memory, pbmi.addr) else {
+        return HBITMAP::null();
+    };
+    if usage > DIB_PAL_INDICES
+        || !info.valid_format(false)
+        || (usage == DIB_PAL_INDICES && (info.bit_count != 1 || info.compression != BI_RGB))
+        || usage > DIB_PAL_COLORS
+        || (info.planes != 1
+            && u32::from(info.planes).saturating_mul(u32::from(info.bit_count)) > 16)
+    {
+        return HBITMAP::null();
+    }
+    if info.compression == BI_BITFIELDS {
+        // (The masks are at bmiColors, offset 40, whatever the header's size: Wine's
+        // bitmapinfo_from_user_bitmapinfo reads a V4/V5 header's masks from there too
+        // (dlls/win32u/dib.c). None may be 0, nor are palette colors allowed.)
+        let masks: [u32; 3] = ctx.memory.read(pbmi.addr.wrapping_add(40));
+        if usage == DIB_PAL_COLORS || masks.contains(&0) {
+            return HBITMAP::null();
+        }
+    }
     if usage != 0 {
         log::warn!("CreateDIBSection: palette usage {usage}");
-    }
-    // Wine: dlls/win32u/dib.c bitmapinfoheader_from_user_bitmapinfo: a header that is neither a
-    // BITMAPCOREHEADER nor at least a BITMAPINFOHEADER is refused (NULL).
-    let size = ctx.memory.read::<u32>(pbmi.addr);
-    if size != 12 && size < 40 {
-        return HBITMAP::null();
     }
     let Some((mut bitmap, _)) = ctx
         .memory
@@ -102,12 +151,20 @@ pub fn CreateDIBSection(
     let Some(size) = size else {
         return HBITMAP::null();
     };
-    let Some(pixels) = kernel32::lock()
-        .process_heap
-        .try_alloc(&mut ctx.memory, size.max(4))
-    else {
+    // NtAllocateVirtualMemory(MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE): the bits are a
+    // region of their own, page-aligned.
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    const PAGE_READWRITE: u32 = 4;
+    let pixels = kernel32::VirtualAlloc(
+        ctx,
+        Ptr::new(0),
+        size.max(4),
+        MEM_COMMIT_RESERVE,
+        PAGE_READWRITE,
+    );
+    if pixels == 0 {
         return HBITMAP::null();
-    };
+    }
     if let Some(bits) = ctx
         .memory
         .bytes
@@ -170,4 +227,302 @@ pub fn D3DKMTDestroyDCFromMemory(_ctx: &mut Context, desc: u32) -> u32 {
         );
     }
     STATUS_INVALID_PARAMETER
+}
+
+const BI_RGB: u32 = 0;
+const BI_RLE8: u32 = 1;
+const BI_RLE4: u32 = 2;
+const BI_BITFIELDS: u32 = 3;
+const DIB_PAL_COLORS: u32 = 1;
+const DIB_PAL_INDICES: u32 = 2;
+
+/// A BITMAPINFOHEADER's fields, from it or a BITMAPCOREHEADER (Wine: dlls/win32u/dib.c
+/// bitmapinfoheader_from_user_bitmapinfo).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DibHeader {
+    pub header_size: u32,
+    pub width: i32,
+    pub height: i32,
+    pub planes: u16,
+    pub bit_count: u16,
+    pub compression: u32,
+    pub size_image: u32,
+}
+
+/// The header at `addr`: None for a null pointer or a size that is neither a BITMAPCOREHEADER's
+/// (12) nor at least a BITMAPINFOHEADER's (40).
+pub(crate) fn dib_header(mem: &runtime::Memory, addr: u32) -> Option<DibHeader> {
+    if addr == 0 {
+        return None;
+    }
+    let size: u32 = mem.read(addr);
+    if size == 12 {
+        let [w, h, planes, bpp]: [u16; 4] = mem.read(addr.wrapping_add(4));
+        return Some(DibHeader {
+            header_size: 12,
+            width: i32::from(w),
+            height: i32::from(h),
+            planes,
+            bit_count: bpp,
+            compression: BI_RGB,
+            size_image: 0,
+        });
+    }
+    if size < 40 {
+        return None;
+    }
+    let [w, h]: [i32; 2] = mem.read(addr.wrapping_add(4));
+    let [planes, bpp]: [u16; 2] = mem.read(addr.wrapping_add(12));
+    let [compression, size_image]: [u32; 2] = mem.read(addr.wrapping_add(16));
+    Some(DibHeader {
+        header_size: size,
+        width: w,
+        height: h,
+        planes,
+        bit_count: bpp,
+        compression,
+        size_image,
+    })
+}
+
+impl DibHeader {
+    /// Wine: dlls/win32u/dib.c is_valid_dib_format.
+    pub(crate) fn valid_format(&self, allow_compression: bool) -> bool {
+        if self.width <= 0 || self.height == 0 {
+            return false;
+        }
+        if allow_compression && (self.compression == BI_RLE4 || self.compression == BI_RLE8) {
+            if self.height < 0 || self.size_image == 0 {
+                return false;
+            }
+            return u32::from(self.bit_count) == if self.compression == BI_RLE4 { 4 } else { 8 };
+        }
+        if self.planes == 0 || self.bit_count == 0 {
+            return false;
+        }
+        // (The size overflow checks: stride * |height| fits 32 bits.)
+        let image = u64::from(self.width.unsigned_abs())
+            .checked_mul(u64::from(self.bit_count))
+            .and_then(|bits| bits.checked_add(31))
+            .map(|bits| (bits >> 5) << 2)
+            .filter(|&stride| stride <= u64::from(u32::MAX))
+            .and_then(|stride| stride.checked_mul(u64::from(self.height.unsigned_abs())));
+        if !image.is_some_and(|n| n <= u64::from(u32::MAX)) {
+            return false;
+        }
+        match self.bit_count {
+            1 | 4 | 8 | 24 => self.compression == BI_RGB,
+            16 | 32 => self.compression == BI_BITFIELDS || self.compression == BI_RGB,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod dib_tests {
+    use super::*;
+
+    /// A BITMAPINFOHEADER for a 2x2 DIB at `at`, its colours (or masks) 0xaa, as Wine's
+    /// test_dib_formats builds it.
+    fn header(ctx: &mut Context, at: u32, planes: u16, bpp: u16, compr: u32) {
+        ctx.memory.write::<[u32; 3]>(at, [40, 2, 2]);
+        ctx.memory.write::<[u16; 2]>(at + 12, [planes, bpp]);
+        ctx.memory
+            .write::<[u32; 6]>(at + 16, [compr, 0, 0, 0, 0, 0]);
+        crate::guest::write_bytes(&mut ctx.memory, at + 40, &[0xaa; 1024]);
+    }
+
+    /// Wine's dlls/gdi32/tests/bitmap.c test_createdibitmap: no header is NULL, with CBM_INIT
+    /// or without; and test_dib_formats's CreateDIBitmap of a JPEG or PNG header (NULL), of
+    /// any other (a bitmap: "no sanity checks in CreateDIBitmap except compression").
+    #[test]
+    fn create_dib_bitmap_checks() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::create_dib_bitmap_checks"),
+            || {
+                let mut ctx = crate::test_util::context_of(0x4_0000);
+                let ctx = &mut ctx;
+                crate::kernel32::init_state(0, 0..0);
+                crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x2_0000, 0x2_0000);
+                assert!(CreateDIBitmap(ctx, HDC::null(), 0, 4, 0, 0, 0).is_null());
+                assert!(CreateDIBitmap(ctx, HDC::null(), 0, 0, 0, 0, 0).is_null());
+                // A 0 size: the stock default bitmap (objects.c CreateDIBitmap's
+                // GetStockObject(STOCK_LAST + 1)), the same each time, kept by DeleteObject.
+                let bi0 = 0x1_4000;
+                header(ctx, bi0, 1, 32, BI_RGB);
+                ctx.memory.write::<u32>(bi0 + 4, 0);
+                let a = CreateDIBitmap(ctx, HDC::null(), bi0, 0, 0, 0, 0);
+                assert!(!a.is_null());
+                assert_eq!(CreateDIBitmap(ctx, HDC::null(), bi0, 0, 0, 0, 0), a);
+                assert!(gdi32::DeleteObject(ctx, a));
+                assert_eq!(gdi32::GetObjectType(ctx, a), 7); // OBJ_BITMAP, still
+                let bi = 0x1_0000;
+                for compr in 0..8u32 {
+                    header(ctx, bi, 1, 7, compr);
+                    let h = CreateDIBitmap(ctx, HDC::null(), bi, 0, 0x1_8000, bi, 0);
+                    assert_eq!(h.is_null(), compr == 4 || compr == 5, "{compr}");
+                }
+            },
+        );
+    }
+
+    /// Wine's dlls/gdi32/tests/gdiobj.c test_gdi_objects (DeleteObject(NULL): FALSE, the last
+    /// error untouched) and NtGdiDeleteObjectApp's rules: a stock object stays (TRUE), a
+    /// deleted object is gone (GetObjectType 0, a second DeleteObject FALSE), one selected into
+    /// a DC is TRUE (its deletion deferred), a DC handle deletes the DC.
+    #[test]
+    fn delete_object_rules() {
+        crate::test_util::in_own_process(concat!(module_path!(), "::delete_object_rules"), || {
+            use crate::gdi32::{GetObjectType, GetStockObject, GetStockObjectArg, SelectObject};
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            let ctx = &mut ctx;
+            kernel32::mappings().set_limit(4 << 20);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x4_0000, 0x4_0000);
+            crate::kernel32::set_last_error(0);
+            assert!(!gdi32::DeleteObject(ctx, HGDIOBJ::null()));
+            assert_eq!(crate::kernel32::GetLastError(ctx), 0);
+
+            let stock = GetStockObject(ctx, Ok(GetStockObjectArg::BLACK_PEN));
+            assert!(gdi32::DeleteObject(ctx, stock));
+            assert_eq!(GetObjectType(ctx, stock), 1, "OBJ_PEN, still");
+
+            let brush = gdi32::CreateSolidBrush(ctx, COLORREF::from_rgb(1, 2, 3));
+            assert_eq!(GetObjectType(ctx, brush), 2); // OBJ_BRUSH
+            assert!(gdi32::DeleteObject(ctx, brush));
+            assert_eq!(GetObjectType(ctx, brush), 0);
+            assert!(!gdi32::DeleteObject(ctx, brush));
+
+            let bi = 0x1_0000;
+            header(ctx, bi, 1, 32, BI_RGB);
+            let dib = CreateDIBSection(ctx, HDC::null(), Ptr::new(bi), 0, Ptr::new(0x1_1000), 0, 0);
+            assert!(!dib.is_null());
+            let mem = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let old = SelectObject(ctx, mem, dib);
+            assert!(
+                gdi32::DeleteObject(ctx, dib),
+                "selected: deletion deferred, TRUE"
+            );
+            SelectObject(ctx, mem, old);
+            assert!(gdi32::DeleteObject(ctx, dib));
+            assert_eq!(GetObjectType(ctx, dib), 0);
+            assert!(gdi32::DeleteObject(ctx, mem), "a DC: deleted");
+            assert_eq!(GetObjectType(ctx, mem), 0);
+        });
+    }
+
+    /// Wine's dlls/gdi32/tests/bitmap.c test_dibsections color table checks: GetDIBColorTable of
+    /// a 1-bit DIB section selected into a DC gives its 2 colors as made (RGBQUADs); asked from
+    /// past the table, 0; SetDIBColorTable changes the entries it has, their count, and
+    /// GetDIBColorTable reads them back; a bitmap without a table (32-bit) has none.
+    #[test]
+    fn dib_color_table() {
+        crate::test_util::in_own_process(concat!(module_path!(), "::dib_color_table"), || {
+            use crate::gdi32::{GetDIBColorTable, SelectObject, SetDIBColorTable};
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            let ctx = &mut ctx;
+            kernel32::mappings().set_limit(4 << 20);
+            let (bi, out) = (0x1_0000u32, 0x1_2000u32);
+            header(ctx, bi, 1, 1, BI_RGB);
+            ctx.memory
+                .write::<[u32; 2]>(bi + 40, [0x00ff_0000, 0x0000_ff00]);
+            let dib = CreateDIBSection(ctx, HDC::null(), Ptr::new(bi), 0, Ptr::new(0), 0, 0);
+            assert!(!dib.is_null());
+            let mem = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            SelectObject(ctx, mem, dib);
+            assert_eq!(GetDIBColorTable(ctx, mem, 0, 256, out), 2);
+            assert_eq!(ctx.memory.read::<[u32; 2]>(out), [0x00ff_0000, 0x0000_ff00]);
+            assert_eq!(GetDIBColorTable(ctx, mem, 2, 1, out), 0);
+            ctx.memory.write::<u32>(out, 0x0012_3456);
+            assert_eq!(SetDIBColorTable(ctx, mem, 1, 5, out), 1);
+            assert_eq!(GetDIBColorTable(ctx, mem, 1, 1, out + 8), 1);
+            assert_eq!(ctx.memory.read::<u32>(out + 8), 0x0012_3456);
+
+            header(ctx, bi, 1, 32, BI_RGB);
+            let dib32 = CreateDIBSection(ctx, HDC::null(), Ptr::new(bi), 0, Ptr::new(0), 0, 0);
+            SelectObject(ctx, mem, dib32);
+            assert_eq!(GetDIBColorTable(ctx, mem, 0, 256, out), 0);
+            assert_eq!(GetDIBColorTable(ctx, HDC::from_raw(0x7777), 0, 1, out), 0);
+        });
+    }
+
+    /// Wine's dlls/gdi32/tests/bitmap.c test_dib_formats (its CreateDIBSection checks, over a
+    /// sample of its bpp/planes range: every compression and usage): a section is made only
+    /// for a valid format (1/4/8/24 bpp BI_RGB, 16/32 bpp BI_RGB or BI_BITFIELDS), with planes
+    /// 1 or planes * bpp <= 16, and not BI_BITFIELDS with DIB_PAL_COLORS; and test_dibsections'
+    /// NULL BITMAPINFO (NULL, *bits NULL) and compressed section (refused). A section's bits
+    /// are a page-aligned region of their own (NtAllocateVirtualMemory).
+    #[test]
+    fn create_dib_section_formats() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::create_dib_section_formats"),
+            || {
+                let mut ctx = crate::test_util::context_of(64 << 20);
+                let ctx = &mut ctx;
+                kernel32::mappings().set_limit(64 << 20);
+                let (bi, pbits) = (0x1_0000u32, 0x2_0000u32);
+                for bpp in [0u16, 1, 2, 4, 8, 15, 16, 24, 32, 33, 64] {
+                    for planes in [0u16, 1, 2, 4, 16, 64] {
+                        for compr in 0..8u32 {
+                            for format in 0..=1u32 {
+                                let mut expect_ok = match bpp {
+                                    1 | 4 | 8 | 24 => compr == BI_RGB,
+                                    16 | 32 => compr == BI_RGB || compr == BI_BITFIELDS,
+                                    _ => false,
+                                };
+                                if planes == 0 {
+                                    expect_ok = false;
+                                }
+                                let want = expect_ok
+                                    && (planes == 1 || u32::from(planes) * u32::from(bpp) <= 16)
+                                    && (compr != BI_BITFIELDS || format != DIB_PAL_COLORS);
+                                header(ctx, bi, planes, bpp, compr);
+                                ctx.memory.write::<u32>(pbits, 0xdead_beef);
+                                let h = CreateDIBSection(
+                                    ctx,
+                                    HDC::null(),
+                                    Ptr::new(bi),
+                                    format,
+                                    Ptr::new(pbits),
+                                    0,
+                                    0,
+                                );
+                                let bits = ctx.memory.read::<u32>(pbits);
+                                assert_eq!(!h.is_null(), want, "{bpp}/{planes}/{compr}/{format}");
+                                if want {
+                                    assert!(bits != 0 && bits & 0xfff == 0, "bits {bits:#x}");
+                                } else {
+                                    assert_eq!(bits, 0, "{bpp}/{planes}/{compr}/{format}");
+                                }
+                            }
+                        }
+                    }
+                }
+                // A BITMAPV5HEADER (124 bytes) with BI_BITFIELDS: its masks are at offset 40
+                // (dlls/win32u/dib.c bitmapinfo_from_user_bitmapinfo), and it is made.
+                header(ctx, bi, 1, 32, BI_BITFIELDS);
+                ctx.memory.write::<u32>(bi, 124);
+                ctx.memory
+                    .write::<[u32; 3]>(bi + 40, [0xff_0000, 0xff00, 0xff]);
+                crate::guest::write_bytes(&mut ctx.memory, bi + 52, &[0; 72]);
+                assert!(
+                    !CreateDIBSection(ctx, HDC::null(), Ptr::new(bi), 0, Ptr::new(pbits), 0, 0)
+                        .is_null()
+                );
+
+                // A NULL BITMAPINFO: NULL, and *bits NULL.
+                ctx.memory.write::<u32>(pbits, 0xdead_beef);
+                let h = CreateDIBSection(ctx, HDC::null(), Ptr::new(0), 0, Ptr::new(pbits), 0, 0);
+                assert!(h.is_null());
+                assert_eq!(ctx.memory.read::<u32>(pbits), 0);
+                // A compressed section: refused.
+                header(ctx, bi, 1, 8, BI_RLE8);
+                ctx.memory.write::<u32>(bi + 20, 100); // biSizeImage
+                assert!(
+                    CreateDIBSection(ctx, HDC::null(), Ptr::new(bi), 0, Ptr::new(pbits), 0, 0)
+                        .is_null()
+                );
+            },
+        );
+    }
 }
