@@ -485,6 +485,7 @@ pub fn RegQueryValueExA(
     if (lpData != 0 && lpcbData == 0) || _lpReserved != 0 {
         return 87; // ERROR_INVALID_PARAMETER
     }
+    // provenance: wine-informed dlls/kernelbase/registry.c get_special_root_hkey (RegQueryValueExA)
     // Wine: get_special_root_hkey(NULL) fails before anything is stored: ERROR_INVALID_HANDLE
     // with *type and *count untouched (a NULL key, as RegOpenKeyExA's failure leaves).
     if hKey == 0 {
@@ -496,6 +497,7 @@ pub fn RegQueryValueExA(
     if lpData == 0 && lpcbData != 0 {
         ctx.memory.write::<u32>(lpcbData, 0);
     }
+    // provenance: wine-informed dlls/kernelbase/registry.c RegQueryValueExA (NtQueryValueKey on an unopened key)
     // Wine: any other key that isn't open fails in NtQueryValueKey, after the stores above.
     if !registry::valid(hKey) {
         return 6; // ERROR_INVALID_HANDLE
