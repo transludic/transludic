@@ -1950,3 +1950,153 @@ fn system_palette_use() {
         ReleaseDC(ctx, HWND::null(), hdc);
     });
 }
+
+// provenance: wine-data dlls/user32/tests/win.c test_GetMessagePos (LGPL-2.1-or-later)
+/// Wine: dlls/user32/tests/win.c test_GetMessagePos (its posted-message checks): the position
+/// is the cursor's when the message taken was posted: unchanged by SetCursorPos or
+/// SendMessage, updated by GetMessage. GetMessageTime is that message's time (input.c:2541-2560:
+/// no later than GetTickCount, unchanged until a message is taken).
+#[test]
+fn get_message_pos() {
+    in_own_process(concat!(module_path!(), "::get_message_pos"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WineMsgPos", 0);
+        let hwnd = create(ctx, "WineMsgPos", WS_POPUP, [100, 100, 100, 100], 0, 0);
+        let h = HWND::from_raw(hwnd);
+        drain(ctx);
+        const WM_APP: u32 = 0x8000;
+        let makelong = |x: u32, y: u32| x | y << 16;
+        let get = |ctx: &mut Context| {
+            assert!(GetMessageA(ctx, Ptr::new(MSGP), h, 0, 0) > 0);
+            read_msg(ctx)[1]
+        };
+
+        assert!(SetCursorPos(ctx, 120, 140));
+        assert!(PostMessageA(ctx, h, WM_APP, 0, 0));
+        assert_eq!(get(ctx), WM_APP);
+        assert_eq!(GetMessagePos(ctx), makelong(120, 140));
+        assert!(SetCursorPos(ctx, 340, 320));
+        assert_eq!(GetMessagePos(ctx), makelong(120, 140));
+        SendMessageA(ctx, h, WM_APP, 0, 0);
+        assert_eq!(GetMessagePos(ctx), makelong(120, 140));
+
+        assert!(PostMessageA(ctx, h, WM_APP, 0, 0));
+        assert_eq!(get(ctx), WM_APP);
+        assert_eq!(GetMessagePos(ctx), makelong(340, 320));
+
+        assert!(PostMessageA(ctx, h, WM_APP, 0, 0));
+        assert!(SetCursorPos(ctx, 350, 330));
+        assert_eq!(get(ctx), WM_APP);
+        assert_eq!(GetMessagePos(ctx), makelong(340, 320));
+
+        assert!(PostMessageA(ctx, h, WM_APP, 0, 0));
+        assert!(SetCursorPos(ctx, 320, 340));
+        assert!(PostMessageA(ctx, h, WM_APP + 1, 0, 0));
+        assert_eq!(GetMessagePos(ctx), makelong(340, 320));
+        assert_eq!(get(ctx), WM_APP);
+        assert_eq!(GetMessagePos(ctx), makelong(350, 330));
+        let t1 = GetMessageTime(ctx);
+        assert!(t1 <= crate::kernel32::GetTickCount(ctx));
+        assert_eq!(get(ctx), WM_APP + 1);
+        assert_eq!(GetMessagePos(ctx), makelong(320, 340));
+        assert_eq!(read_msg_time(ctx), GetMessageTime(ctx));
+    });
+}
+
+fn read_msg_time(ctx: &Context) -> u32 {
+    let m: [u32; 7] = ctx.memory.read(MSGP);
+    m[4]
+}
+
+// provenance: wine-informed dlls/user32/uitools.c UnionRect (LGPL-2.1-or-later)
+/// UnionRect and CopyRect. Wine: dlls/user32/uitools.c UnionRect (no destination: FALSE; both
+/// empty: the destination emptied, FALSE; one empty: the other; else the bounding box) and
+/// CopyRect (FALSE for a NULL one).
+#[test]
+fn union_and_copy_rect() {
+    let mut ctx = context();
+    let ctx = &mut ctx;
+    let (d, a, b) = (STR, STR + 0x10, STR + 0x20);
+    ctx.memory.write::<[i32; 4]>(a, [0, 0, 10, 10]);
+    ctx.memory.write::<[i32; 4]>(b, [5, -5, 20, 8]);
+    assert!(UnionRect(ctx, Ptr::new(d), Ptr::new(a), Ptr::new(b)));
+    assert_eq!(ctx.memory.read::<[i32; 4]>(d), [0, -5, 20, 10]);
+    ctx.memory.write::<[i32; 4]>(b, [3, 3, 3, 9]); // empty
+    assert!(UnionRect(ctx, Ptr::new(d), Ptr::new(a), Ptr::new(b)));
+    assert_eq!(ctx.memory.read::<[i32; 4]>(d), [0, 0, 10, 10]);
+    assert!(UnionRect(ctx, Ptr::new(d), Ptr::new(0), Ptr::new(a)));
+    assert_eq!(ctx.memory.read::<[i32; 4]>(d), [0, 0, 10, 10]);
+    ctx.memory.write::<[i32; 4]>(d, [1, 2, 3, 4]);
+    assert!(!UnionRect(ctx, Ptr::new(d), Ptr::new(b), Ptr::new(0)));
+    assert_eq!(ctx.memory.read::<[i32; 4]>(d), [0; 4]);
+    assert!(!UnionRect(ctx, Ptr::new(0), Ptr::new(a), Ptr::new(b)));
+
+    assert!(CopyRect(ctx, Ptr::new(d), Ptr::new(a)));
+    assert_eq!(ctx.memory.read::<[i32; 4]>(d), [0, 0, 10, 10]);
+    assert!(!CopyRect(ctx, Ptr::new(d), Ptr::new(0)));
+    assert!(!CopyRect(ctx, Ptr::new(0), Ptr::new(a)));
+}
+
+// provenance: wine-informed dlls/user32/win.c IsZoomed (LGPL-2.1-or-later)
+/// IsZoomed is WS_MAXIMIZE in the style (Wine: dlls/user32/win.c IsZoomed); BringWindowToTop is
+/// SetWindowPos(HWND_TOP, SWP_NOMOVE | SWP_NOSIZE) (win.c): TRUE, the window unmoved; a handle
+/// that isn't a window: FALSE.
+#[test]
+fn is_zoomed_bring_to_top() {
+    in_own_process(concat!(module_path!(), "::is_zoomed_bring_to_top"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WineZoomed", 0);
+        let hwnd = create(ctx, "WineZoomed", WS_POPUP, [10, 20, 30, 40], 0, 0);
+        let h = HWND::from_raw(hwnd);
+        assert!(!IsZoomed(ctx, h));
+        let style = GetWindowLongA(ctx, h, -16);
+        SetWindowLongA(ctx, h, -16, style | 0x0100_0000);
+        assert!(IsZoomed(ctx, h));
+        assert!(!IsZoomed(ctx, HWND::from_raw(DEADBEEF)));
+
+        assert!(BringWindowToTop(ctx, h));
+        assert!(GetWindowRect(ctx, h, Ptr::new(PT)));
+        assert_eq!(ctx.memory.read::<[i32; 4]>(PT), [10, 20, 40, 60]);
+        assert!(!BringWindowToTop(ctx, HWND::from_raw(DEADBEEF)));
+    });
+}
+
+// provenance: wine-data dlls/win32u/sysparams.c system_colors (LGPL-2.1-or-later)
+/// GetSysColor and SetSysColors. Wine: dlls/win32u/sysparams.c get_sys_color (indices 0-30;
+/// COLOR_MENUBAR, 30, is RGB(212, 208, 200) and COLOR_HOTLIGHT, 26, RGB(0, 0, 200) by default;
+/// 31 and -1: 0) and NtUserSetSysColors (each index in range set, others skipped; an
+/// IS_INTRESOURCE array: FALSE; WM_SYSCOLORCHANGE to the top-level windows).
+#[test]
+fn sys_colors() {
+    in_own_process(concat!(module_path!(), "::sys_colors"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WineSysColor", 0);
+        let hwnd = create(ctx, "WineSysColor", WS_POPUP, [0, 0, 10, 10], 0, 0);
+        assert_eq!(GetSysColor(ctx, 30), 0x00c8_d0d4);
+        assert_eq!(GetSysColor(ctx, 26), 0x00c8_0000);
+        assert_eq!(GetSysColor(ctx, 31), 0);
+        assert_eq!(GetSysColor(ctx, -1), 0);
+
+        let (ix, rgb) = (STR, STR + 0x40);
+        ctx.memory.write::<[i32; 3]>(ix, [5, 40, 30]);
+        ctx.memory
+            .write::<[u32; 3]>(rgb, [0x123456, 0xabcdef, 0x010203]);
+        calls.borrow_mut().clear();
+        assert!(SetSysColors(ctx, 3, ix, rgb));
+        assert_eq!(GetSysColor(ctx, 5), 0x123456);
+        assert_eq!(GetSysColor(ctx, 30), 0x010203);
+        assert_eq!(GetSysColor(ctx, 40), 0);
+        assert!(calls.borrow().iter().any(|c| c[..2] == [hwnd, 0x0015]));
+        assert!(!SetSysColors(ctx, 1, 5, rgb));
+        assert_eq!(GetSysColor(ctx, 5), 0x123456);
+    });
+}

@@ -1,0 +1,12 @@
+# win32/winapi/src/user32/misc.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/misc.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["SYS_COLORS"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/sysparams.c system_colors (the default colors of COLOR_ALTERNATEBTNFACE..COLOR_MENUBAR, indices 25-30)"]
+introduced_by = ["9de550ba"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "six RGB values of SYS_COLORS; indices 0-24 are the Windows 98 standard scheme, not Wine's"

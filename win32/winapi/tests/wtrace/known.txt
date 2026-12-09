@@ -1,8 +1,6 @@
 # wtrace replay: differences from Wine already filed. One per line: <issue>\t<call>\t<difference>.
 # Written by hand from a failure message; deusex-web tools/wtrace/stale_known.py takes off lines that
 # no longer happen. See KNOWN in src/wtrace_replay.rs.
-0555	user32!GetWindowTextLengthA(hwnd)#6345cde1	result 0, Wine 6
-0556	gdi32!SetSystemPaletteUse(hdc, 0x1)#f3bfd8fd	result 1, Wine 0
 0567	ddraw!IDirectDraw7::Compact(obj:IDirectDraw7)#f063538e	panicked: not yet implemented
 0567	ddraw!IDirectDraw7::EvaluateMode(obj:IDirectDraw7, 0x, buf[4])#7a16b66f	panicked: not yet implemented
 0567	ddraw!IDirectDraw7::GetMonitorFrequency(obj:IDirectDraw7, buf[4])#9f2de9de	panicked: not yet implemented

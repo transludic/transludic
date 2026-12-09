@@ -411,7 +411,10 @@ pub fn SetRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
     true
 }
 
-/// There is no help viewer.
+// provenance: wine-informed dlls/user32/winhelp.c WinHelpA (LGPL-2.1-or-later)
+/// Wine: dlls/user32/winhelp.c WinHelpA starts winhlp32.exe and sends it the request; there
+/// is no help viewer here, so it fails as Wine's does when winhlp32 can't be started: FALSE
+/// (faked).
 #[win32_derive::dllexport]
 pub fn WinHelpA(
     _ctx: &mut Context,
@@ -420,16 +423,6 @@ pub fn WinHelpA(
     _uCommand: u32,
     _dwData: u32,
 ) -> bool {
+    crate::faked::faked!("user32", "WinHelp: no help viewer (winhlp32), FALSE");
     false
-}
-
-/// The system colors don't show anywhere (no window chrome): accepted.
-#[win32_derive::dllexport]
-pub fn SetSysColors(
-    _ctx: &mut Context,
-    _cElements: i32,
-    _lpaElements: u32,
-    _lpaRgbValues: u32,
-) -> bool {
-    true
 }
