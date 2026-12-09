@@ -617,7 +617,12 @@ fn cold_code_until_ready() {
     let mut ctx = context(&[]);
     // The guest bytes there say edx = 5, the translation (tail2) edx = 9.
     ctx.memory[0x20100..][..6].copy_from_slice(&[0xba, 0x05, 0x00, 0x00, 0x00, 0xc3]);
-    let hits = |a| crate::cold::hits().iter().find(|h| h.0 == a).map_or(0, |h| h.1);
+    let hits = |a| {
+        crate::cold::hits()
+            .iter()
+            .find(|h| h.0 == a)
+            .map_or(0, |h| h.1)
+    };
     let before = hits(0x20100);
     let mut call = |ctx: &mut Context| {
         ctx.cpu.regs.edx = 0;
