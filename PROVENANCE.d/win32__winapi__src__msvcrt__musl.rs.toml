@@ -1,0 +1,12 @@
+# win32/winapi/src/msvcrt/musl.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/msvcrt/musl.rs"
+class = "other-MIT"
+scope = "file"
+functions = []
+licence = "MIT"
+upstream = ["Arm optimized-routines via musl src/math/exp.c, log.c, pow.c (Wine libs/musl)"]
+introduced_by = ["b7cddf30"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "Arm optimized-routines via musl MIT"

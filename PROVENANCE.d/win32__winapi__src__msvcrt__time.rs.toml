@@ -1,0 +1,12 @@
+# win32/winapi/src/msvcrt/time.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/msvcrt/time.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["civil", "asctime"]
+licence = "LGPL-2.1-or-later"
+upstream = ["Howard Hinnant civil_from_days", "dlls/msvcrt/time.c asctime_buf (lines 1610-1638)"]
+introduced_by = ["b7cddf30"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; also other-LicenseRef-Hinnant-date-algorithms code; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

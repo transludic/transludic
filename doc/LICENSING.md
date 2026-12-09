@@ -118,6 +118,67 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | gdi32/text.rs | `enum_entry` (in part) | dlls/win32u/font.c |
 | win32/winapi/src/dplayx.rs | `create_compound` (in part) | dlls/dplayx/dplobby.c and the dplayx files named in it |
 
+| win32/winapi/src/bitmap_format.rs | `field` (port, in part; provenance review; has borderline items) | dlls/win32u/dibdrv/dc.c, dlls/win32u/dibdrv/primitives.c |
+| win32/winapi/src/d3d8/edge_tests.rs | `validate_shaders` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/d3d8/d3d8_main.c, dlls/d3d8/tests/device.c |
+| win32/winapi/src/d3d8/translate.rs | `register_usage`, `type_size`, `token_len`, `convert_declaration`, `stage_state`, `caps_8` (port, in part; provenance review; has borderline items) | dlls/d3d8/device.c, dlls/d3d8/shader.c, dlls/d3d8/vertexdeclaration.c |
+| win32/winapi/src/d3dx9_27/store_tests.rs | the store round-trip tests use Wine's CTAB_BASIC test data from shader_test_data.rs (Wine's test data, in part; provenance review; borderline) | dlls/d3dx9_36/tests/shader.c |
+| win32/winapi/src/d3d9/backend.rs | `ffp_ps_key` (port, in part; provenance review; has borderline items) | dlls/wined3d/utils.c |
+| win32/winapi/src/dsound8.rs | `SetOrientation`, `UNSERVED_CLASSES` (port, in part; provenance review; has borderline items) | dlls/dsound/dsound_main.c, dlls/dsound/sound3d.c |
+| win32/winapi/src/dsound_edge_tests.rs | `create_hardware_buffer_unsupported`, `device_caps_match_wine` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/dsound/dsound.c, dlls/dsound/tests/dsound.c |
+| win32/winapi/src/gdi32/object.rs | `default_palette`, `get_object_bitmaps_as_wine` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/gdi32/objects.c, dlls/gdi32/tests/bitmap.c |
+| win32/winapi/src/imagehlp.rs | `map_and_load_at`, `pe_bytes`, `image_load_unload` (port, in part; provenance review) | dlls/imagehlp/access.c, dlls/imagehlp/tests/image.c |
+| win32/winapi/src/kernel32/dll.rs | `loader_errors_as_wine`, `trim_tests` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/kernel32/tests/module.c |
+| win32/winapi/src/msvcrt/stdio.rs | `open` (port, in part; provenance review; has borderline items) | dlls/msvcrt/file.c |
+| win32/winapi/src/msvcrt/time.rs | `civil`, `asctime` (port, in part; provenance review; has borderline items) | dlls/msvcrt/time.c |
+| win32/winapi/src/netapi32.rs | `netbios` (port, in part; provenance review; has borderline items) | dlls/netapi32/netbios.c |
+| win32/winapi/src/powrprof.rs | `CANNED_MHZ`, `power_capabilities`, `levels` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/ntdll/unix/system.c |
+| win32/winapi/src/rpcrt4.rs | `hex2bin`, `parse_uuid` (port, in part; provenance review; has borderline items) | dlls/rpcrt4/rpcrt4_main.c |
+| win32/winapi/src/shlwapi.rs | `file_name_at`, `PathFindExtensionA` (port, in part; provenance review; has borderline items) | dlls/kernelbase/path.c |
+| win32/winapi/src/urlmon.rs | `CopyStgMedium` (port, in part; provenance review) | dlls/urlmon/urlmon_main.c |
+| win32/winapi/src/user32/edge_tests.rs | `is_window_unicode` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/user32/tests/win.c |
+| win32/winapi/src/user32/input.rs | `async_out_of_range_is_zero` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/user32/tests/input.c |
+| win32/winapi/src/winmm/mmio.rs | `mmioDescend` (port, in part; provenance review) | dlls/winmm/mmio.c |
+| win32/winapi/src/winmm/wave.rs | `waveOutGetDevCapsA` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/winmm/waveform.c |
+| win32/winapi/src/wintrust.rs | `WinVerifyTrust` (port, in part; provenance review; has borderline items) | dlls/wintrust/wintrust_main.c |
+| win32/winapi/src/d3dim/caps.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/ddraw.c, dlls/ddraw/device.c |
+| win32/winapi/src/d3dim/d3d.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/ddraw.c |
+| win32/winapi/src/d3dim/device.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/device.c |
+| win32/winapi/src/d3dim/execbuf.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/executebuffer.c |
+| win32/winapi/src/d3dim/light.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/light.c |
+| win32/winapi/src/d3dim/material.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/material.c |
+| win32/winapi/src/d3dim/mod.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/main.c, dlls/ddraw/utils.c |
+| win32/winapi/src/d3dim/texture.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/surface.c |
+| win32/winapi/src/d3dim/vertex.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/wined3d/device.c |
+| win32/winapi/src/d3dim/viewport.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/viewport.c |
+| win32/winapi/src/ddraw/ddraw.rs (when present) | `release_surface cleanup loop` (port; comes with ddcov-fixes) | dlls/ddraw/surface.c |
+| win32/winapi/src/ddraw/surface.rs (when present) | `add_attached_surface`, `attachable_for_flip`, `attach_for_flip`, `update_backbuffer_count`, `detach_from_flip` (port; comes with ddcov-fixes) | dlls/ddraw/surface.c |
+| win32/winapi/src/ddraw/wine_probe_tests.rs (when present) | `cube_map_faces_as_wine`, `explicit_flip_chain_as_wine`, `z_buffer_attaches_to_3d_device_surface` (data; comes with ddcov-fixes) | - |
+| win32/winapi/src/dinput.rs (when present) | `objects`, `input_guid`, `object_table_like_wine` (data; comes with todo2-fixes) | dlls/dinput/keyboard.c, dlls/dinput/mouse.c, include/dinput.h |
+| win32/winapi/src/gdi32/dc.rs (when present) | `rop2_pixel`, `line_tests::rop2_modes` (data; comes with todo2-fixes) | dlls/win32u/dibdrv/objects.c |
+| win32/winapi/src/gdi32/palette.rs (when present) | `TABLE_8`, `CreateHalftonePalette`, `AnimatePalette`, `GetNearestPaletteIndex` (port; comes with wing-fixes) | dlls/win32u/dib.c |
+| win32/winapi/src/gdi32/stretch_blt_wine_tests.rs (when present) | (data; comes with wing-fixes) | dlls/gdi32/tests/bitmap.c |
+| win32/winapi/src/gdi32/stretch_wine.rs (when present) | (port; comes with wing-fixes) | dlls/gdi32/dc.c, dlls/win32u/bitblt.c, dlls/win32u/dibdrv/bitblt.c, dlls/win32u/dibdrv/primitives.c |
+| win32/winapi/src/kernel32/file.rs (when present) | `fixup_mask`, `is_wildcard`, `match_filename_part`, `dos_match` (port; comes with reviewfix-fixes) | dlls/kernelbase/file.c, dlls/ntdll/unix/file.c |
+| win32/winapi/src/kernel32/nls_jamo.bin (when present) | (data; comes with k32cov2-fixes) | nls/sortdefault.nls |
+| win32/winapi/src/kernel32/nls_sortexp.bin (when present) | (data; comes with k32cov2-fixes) | nls/sortdefault.nls |
+| win32/winapi/src/kernel32/nls_sortkeys.bin (when present) | (data; comes with k32cov2-fixes) | nls/sortdefault.nls |
+| win32/winapi/src/kernel32/sort.rs (when present) | `compare_string`, `append_*_weights`, `compare_sortkeys` (port; comes with k32cov2-fixes) | dlls/kernelbase/locale.c |
+| win32/winapi/src/kernel32/wine_ported_tests.rs (when present) | (data; comes with k32cov2-fixes) | dlls/kernel32/tests/file.c, dlls/kernel32/tests/heap.c, dlls/kernel32/tests/locale.c |
+| win32/winapi/src/msvcrt/cxx_eh.rs (when present) | (port; comes with crtcxx-fixes) | dlls/msvcrt/cpp.c, dlls/msvcrt/cppexcept.h, dlls/msvcrt/except.c, dlls/msvcrt/except_i386.c |
+| win32/winapi/src/msvcrt/locale.rs (when present) | (data; comes with crtcov8-fixes) | dlls/msvcrt/locale.c |
+| win32/winapi/src/msvcrt/msvcr71.rs (when present) | (port; comes with crtcov7-fixes) | dlls/msvcrt/except.c, dlls/msvcrt/locale.c, dlls/msvcrt/math.c, dlls/msvcrt/thread.c |
+| win32/winapi/src/msvcrt/rtti.rs (when present) | (port; comes with crtcxx-fixes) | dlls/msvcrt/cpp.c, dlls/msvcrt/cppexcept.h, dlls/msvcrt/cxx.h, dlls/msvcrt/undname.c |
+| win32/winapi/src/msvcrt/startup.rs (when present) | `exception_filter` (port; comes with todo2-fixes) | dlls/msvcrt/except.c |
+| win32/winapi/src/msvcrt/strftime.rs (when present) | (port; comes with crtcov7-fixes) | dlls/msvcrt/time.c |
+| win32/winapi/src/msvcrt/undname.rs (when present) | (port; comes with crtcxx-fixes) | dlls/msvcrt/tests/cpp.c, dlls/msvcrt/undname.c |
+| win32/winapi/src/opengl32/glcov_tests.rs (when present) | (data; comes with glcov2-fixes) | dlls/opengl32/tests/opengl.c |
+| win32/winapi/src/opengl32/pixelformat.rs (when present) | `choose` (port; comes with glcov2-fixes) | dlls/opengl32/wgl.c |
+| win32/winapi/src/shell32.rs (when present) | `folder_tests::flag_create_makes_the_folder` (data; comes with mutants-fixes) | dlls/shell32/tests/shellpath.c |
+| win32/winapi/src/wing32.rs (when present) | (port; comes with wing-fixes) | dlls/wing32/wing32.c |
+| win32/winapi/src/wing32_tests.rs (when present) | `test_WinGGetDIBPointer port` (data; comes with wing-fixes) | dlls/wing32/tests/wing32.c |
+
+The provenance review (issue 628 follow-up) also found more in files listed above: gdi32/text.rs `ext_text_out`, `outline_fields`, `outline_metrics`, `textmetric_a`, `GetTextFaceA` (ports), `stock_logfont` and two font tests (Wine's data); dplayx.rs `write_conn`, `conn_size`, `dpl::CreateAddress`, `dpl::EnumAddress` (ports) and three tests; gdi32/text.rs `enum_fonts` (port); kernel32/format_msg.rs `FormatMessageA`/`FormatMessageW`; d3dx9_27/dxt.rs `encode` (Wine's d3dx_compress_block, LGPL); d3d9/ffp.rs and ffp_wgsl.rs the fragment stages (`arg`, `op`, `fragment`); d3d9/mod.rs `get_private_data`; d3d8/translate.rs `caps_8` (issue 0672). The markers in each file and PROVENANCE.d/ have the exact ranges.
+
 "Judgement": the header said only "Wine's …" or "reference". A side-by-side reading found Wine's internal
 names, scoring constants or copied comments, so the file is listed.
 
@@ -133,6 +194,9 @@ names, scoring constants or copied comments, so the file is listed.
 | web/public/coi-serviceworker.min.js | coi-serviceworker v0.1.7 (Guido Zuidhof), unmodified | MIT |
 | win32/winapi/src/fxhash.rs | rustc-hash's FxHash | MIT OR Apache-2.0 (used as Apache-2.0) |
 | win32/winapi/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (`inverse`) | SGI GLU's __gluInvertMatrixd (libutil/project.c; Wine carries it in dlls/glu32/project.c). Issue 628 | SGI-B-2.0 (LICENSES/SGI-B-2.0.txt) |
+| win32/winapi/src/opengl32/lighting.rs, texenv.rs (when present; glcov2-fixes) | Mesa | MIT (in part) |
+| dos/src/flat/bios.rs, win32/winapi/src/kernel32/time.rs, kernel32/extra.rs, kernel32/wide.rs, win32/winapi/src/msvcrt/time.rs | Howard Hinnant's civil-date algorithms (days_from_civil, civil_from_days) | believed public domain, unconfirmed (issue 0667; in part) |
+| dos/src/lib.rs, dos/src/dosapi.rs, dos/src/flat/bios.rs, tc/src/codegen/mod.rs | values matching DOSBox(-X) behaviour; no code known copied, no source compared | GPL-2.0-or-later upstream; for a decision (issue 0668) |
 | third_party/libm | the Rust port of musl's libm | MIT |
 
 ## Reference only, factual, or own

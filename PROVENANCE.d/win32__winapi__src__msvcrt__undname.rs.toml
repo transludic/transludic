@@ -1,0 +1,14 @@
+# win32/winapi/src/msvcrt/undname.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/msvcrt/undname.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/msvcrt/undname.c", "wine-12.0-rc1 dlls/msvcrt/tests/cpp.c (tests: wine-data)", "wine-12.0-rc1 dlls/ucrtbase/tests (tests: wine-data)"]
+introduced_by = []
+found_by = "lane"
+status = "being-replaced"
+replaced_by = {branch = "crtundname-fixes"}
+note = ""
+clean_source = "LLVM MicrosoftDemangle (Apache-2.0 WITH LLVM-exception)"
+pending = "crtcxx-fixes"

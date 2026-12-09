@@ -1,0 +1,13 @@
+# win32/winapi/src/dinput.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/dinput.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["objects", "input_guid", "object_table_like_wine"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/dinput/keyboard.c keyboard_enum_objects", "wine-12.0-rc1 dlls/dinput/mouse.c mouse_enum_objects", "wine-12.0-rc1 include/dinput.h (GUIDs, DIERR values, sizes)"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""
+pending = "todo2-fixes"

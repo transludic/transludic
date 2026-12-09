@@ -1,0 +1,13 @@
+# win32/winapi/src/gdi32/stretch_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/stretch_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/bitblt.c intersect_vis_rectangles", "wine-12.0-rc1 dlls/win32u/dibdrv/bitblt.c calc_1d_stretch_params, stretch_bitmapinfo", "wine-12.0-rc1 dlls/win32u/dibdrv/primitives.c stretch_row_*, shrink_row_*", "wine-12.0-rc1 dlls/gdi32/dc.c SetStretchBltMode, GetStretchBltMode"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""
+pending = "wing-fixes"

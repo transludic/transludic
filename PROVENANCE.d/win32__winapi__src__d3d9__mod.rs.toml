@@ -1,0 +1,12 @@
+# win32/winapi/src/d3d9/mod.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3d9/mod.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["vdecl_convert_fvf", "reset_states", "get_private_data"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/d3d9/vertexdeclaration.c"]
+introduced_by = ["7d3a876d"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; judgement: PARTIAL: vdecl_convert_fvf from d3d9/vertexdeclaration.c LGPL"

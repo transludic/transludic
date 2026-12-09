@@ -1,0 +1,12 @@
+# win32/winapi/src/msvcrt/qsort.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/msvcrt/qsort.rs"
+class = "other-BSD-3-Clause"
+scope = "partial"
+functions = ["swap", "med3", "sort", "qsort"]
+licence = "BSD-3-Clause"
+upstream = ["FreeBSD libc lib/libc/stdlib/qsort.c"]
+introduced_by = ["6570566f"]
+found_by = "header"
+status = "tainted"
+replaced_by = {}
+note = "FreeBSD libc BSD-3-Clause"

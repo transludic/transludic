@@ -1,0 +1,12 @@
+# web/scalers.ts: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "web/scalers.ts"
+class = "other-MIT"
+scope = "partial"
+functions = ["XBR", "SFX0", "SFX1", "SFX2", "SFX3", "SFX4", "MMPX", "CRT", "EASU", "RCAS", "SFX0-4", "RCAS shaders (SHARP and glue are own)"]
+licence = "MIT"
+upstream = ["libretro glsl-shaders a3506986: xbr-lv2, scalefx-pass0..4, crt-lottes, fsr-pass0/1 (AMD FidelityFX FSR1)", "MMPX (McGuire & Gagiu)"]
+introduced_by = ["3281e3aa"]
+found_by = "header"
+status = "tainted"
+replaced_by = {}
+note = "also other-MIT code; libretro glsl-shaders etc MIT/PD"

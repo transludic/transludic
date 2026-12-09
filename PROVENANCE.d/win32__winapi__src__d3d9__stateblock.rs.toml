@@ -1,0 +1,12 @@
+# win32/winapi/src/d3d9/stateblock.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3d9/stateblock.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/wined3d/stateblock.c", "wine-12.0-rc1 dlls/d3d9/stateblock.c"]
+introduced_by = ["4c74910f"]
+found_by = "header"
+status = "tainted"
+replaced_by = {}
+note = "Wine wined3d/stateblock.c d3d9/stateblock.c LGPL"

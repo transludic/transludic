@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/extra.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/extra.rs"
+class = "other-LicenseRef-Hinnant-date-algorithms"
+scope = "partial"
+functions = ["SystemTimeToFileTime (part)", "memory_status_dwords"]
+licence = "LicenseRef-Hinnant-date-algorithms"
+upstream = ["Howard Hinnant days_from_civil (no local copy)", "wine-12.0-rc1 dlls/kernel32/heap.c GlobalMemoryStatus"]
+introduced_by = ["3020d19d"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit; k32cov2-fixes adds memory_status_dwords"

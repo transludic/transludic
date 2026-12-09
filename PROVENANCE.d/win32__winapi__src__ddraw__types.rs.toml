@@ -1,0 +1,13 @@
+# win32/winapi/src/ddraw/types.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/ddraw/types.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["DD::D3DERR_SURFACENOTINVIDMEM"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 include/d3d.h"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "an HRESULT value; really an interface fact (wine-data/fact)"
+pending = "d3dlegacy-fixes"

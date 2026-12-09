@@ -1,0 +1,12 @@
+# dos/src/dosapi.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "dos/src/dosapi.rs"
+class = "other-GPL-2.0-or-later"
+scope = "partial"
+functions = ["resize", "load_overlay"]
+licence = "GPL-2.0-or-later"
+upstream = ["DOSBox INT 21h AH=4Ah behaviour (no local copy)", "DOSBox INT 21h AX=4B03h behaviour (no local copy)"]
+introduced_by = ["13055469"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"
