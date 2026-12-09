@@ -1111,6 +1111,9 @@ pub mod IDirectDrawSurface4 {
         attachment: u32,
     ) -> u32 {
         note("IDirectDrawSurface4::DeleteAttachedSurface");
+        // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_delete_attached_surface
+        // Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface (a Z buffer detached from
+        // the device's target stops being its depth buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
         let removed = {
             let mut st = lock();
