@@ -157,3 +157,30 @@ pub fn __set_new_mode__YAHH_Z(ctx: &mut Context, mode: i32) -> i32 {
     }
     std::mem::replace(&mut state().new_mode, mode)
 }
+
+/// _CxxThrowException(object, type): raise the C++ exception 0xE06D7363, noncontinuable, with
+/// { 0x19930520, object, type }, for the frames' __CxxFrameHandler to catch. A raw builtin: it
+/// redirects control to the first handler (kernel32's SEH dispatcher), as RaiseException does.
+// Wine: dlls/msvcrt/cpp.c _CxxThrowException (stdcall; CXX_FRAME_MAGIC_VC6, the object and its
+// type; WinRT types aren't modelled here).
+pub fn _CxxThrowException_stdcall(ctx: &mut Context) -> runtime::Cont {
+    const CXX_EXCEPTION: u32 = 0xe06d_7363;
+    const EXCEPTION_NONCONTINUABLE: u32 = 1;
+    const CXX_FRAME_MAGIC_VC6: u32 = 0x1993_0520;
+    let esp = ctx.cpu.regs.esp;
+    let ret = ctx.cpu.regs.eip_context;
+    let object = ctx.memory.read::<u32>(esp.wrapping_add(4));
+    let ty = ctx.memory.read::<u32>(esp.wrapping_add(8));
+    let args = [CXX_FRAME_MAGIC_VC6, object, ty];
+    // stdcall: on return the marker address and both arguments are gone.
+    let handler = crate::kernel32::raise(
+        ctx,
+        CXX_EXCEPTION,
+        EXCEPTION_NONCONTINUABLE,
+        &args,
+        ret,
+        esp.wrapping_add(12),
+    );
+    ctx.redirect = handler;
+    runtime::Cont(Context::return_from_x86, 0)
+}

@@ -1,5 +1,5 @@
 # wine: wine-12.0-rc1
-# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B5C0000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7A8D0000: builtin
 found 1 1 1 1 1 1 1 1 1 1
 new(16)!=NULL 1 aligned8 1 new[](0)!=NULL 1
 delete ok
@@ -14,3 +14,15 @@ _query_new_mode=0
 _set_new_mode(1)=0
 _set_new_mode(0)=1
 _set_new_mode(2)=-1 errno=22 mode=0
+_strtoui64(18446744073709551615,10)=18446744073709551615 errno=0 used=20
+_strtoui64(18446744073709551616,10)=18446744073709551615 errno=34 used=20
+_strtoui64(-1,10)=18446744073709551615 errno=0 used=2
+_strtoui64(  0x1F,0)=31 errno=0 used=6
+_strtoui64(077,0)=63 errno=0 used=3
+_strtoui64(zz,36)=1295 errno=0 used=2
+_strtoui64(,10)=0 errno=0 used=0
+_strtoui64(+12abc,10)=12 errno=0 used=3
+_strtoui64(9,8)=0 errno=0 used=0
+_strtoui64(12,1)=0 errno=22 used=-1
+_strtoui64(12,37)=0 errno=22 used=-1
+_CxxThrowException code=0xe06d7363 flags=1 nparams=3 magic=0x19930520 object==&object 1 type==&type 1

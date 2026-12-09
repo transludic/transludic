@@ -997,3 +997,59 @@ pub fn wctomb(ctx: &mut Context, dst: u32, wc: u32) -> i32 {
     ctx.memory.write::<u8>(dst, wc as u8);
     1
 }
+
+/// _strtoui64: an unsigned 64-bit number in `base` (0: by prefix); a minus sign negates it,
+/// overflow is UI64_MAX with ERANGE; *end after the digits, or at the start without any.
+// Wine: dlls/msvcrt/string.c _strtoui64_l (NULL string or a base of 1 or above 36: EINVAL, 0).
+#[win32_derive::dllexport(cdecl)]
+pub fn _strtoui64(ctx: &mut Context, s: u32, end: u32, base: i32) -> u64 {
+    if s == 0 || base == 1 || !(0..=36).contains(&base) {
+        set_errno(ctx, super::EINVAL);
+        return 0;
+    }
+    let text = cstr(ctx, s).to_vec();
+    let at = |i: usize| text.get(i).copied().unwrap_or(0);
+    let mut i = 0usize;
+    while is_space(at(i)) {
+        i = i.wrapping_add(1);
+    }
+    let neg = at(i) == b'-';
+    if neg || at(i) == b'+' {
+        i = i.wrapping_add(1);
+    }
+    let mut base = base as u64;
+    if (base == 0 || base == 16)
+        && at(i) == b'0'
+        && at(i.wrapping_add(1)).to_ascii_lowercase() == b'x'
+    {
+        base = 16;
+        i = i.wrapping_add(2);
+    }
+    if base == 0 {
+        base = if at(i) == b'0' { 8 } else { 10 };
+    }
+    let mut ret: u64 = 0;
+    let mut got = false;
+    while at(i) != 0 {
+        let c = at(i).to_ascii_lowercase();
+        let v = match c {
+            b'0'..=b'9' => u64::from(c.wrapping_sub(b'0')),
+            b'a'..=b'z' => u64::from(c.wrapping_sub(b'a')).wrapping_add(10),
+            _ => break,
+        };
+        if v >= base {
+            break;
+        }
+        got = true;
+        i = i.wrapping_add(1);
+        match ret.checked_mul(base).and_then(|r| r.checked_add(v)) {
+            Some(r) => ret = r,
+            None => {
+                ret = u64::MAX;
+                set_errno(ctx, super::ERANGE);
+            }
+        }
+    }
+    store_end(ctx, end, s, if got { i } else { 0 });
+    if neg { ret.wrapping_neg() } else { ret }
+}

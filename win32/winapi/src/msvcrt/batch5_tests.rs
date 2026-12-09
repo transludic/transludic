@@ -121,3 +121,75 @@ fn operator_new_and_new_handler() {
         },
     );
 }
+
+#[test]
+fn strtoui64_cases() {
+    in_own_process(concat!(module_path!(), "::strtoui64_cases"), || {
+        let mut ctx = ctx();
+        let cases: [(&str, i32); 11] = [
+            ("18446744073709551615", 10),
+            ("18446744073709551616", 10),
+            ("-1", 10),
+            ("  0x1F", 0),
+            ("077", 0),
+            ("zz", 36),
+            ("", 10),
+            ("+12abc", 10),
+            ("9", 8),
+            ("12", 1),
+            ("12", 37),
+        ];
+        let (s, end) = (super::tests::A, super::tests::B);
+        for (text, base) in cases {
+            super::tests::put(&mut ctx, s, text.as_bytes());
+            ctx.memory.write::<u32>(end, 0);
+            super::tests::set_errno0(&mut ctx);
+            let v = _strtoui64(&mut ctx, s, end, base);
+            let e = super::tests::errno(&mut ctx);
+            let p = ctx.memory.read::<u32>(end);
+            let used = if p == 0 { -1 } else { (p - s) as i32 };
+            wine(&format!(
+                "_strtoui64({text},{base})={v} errno={e} used={used}"
+            ));
+        }
+    });
+}
+
+/// _CxxThrowException raises 0xE06D7363 through the SEH chain: the first frame's handler gets
+/// the record (code, noncontinuable, { magic, object, type }).
+#[test]
+fn cxx_throw_exception_record() {
+    in_own_process(
+        concat!(module_path!(), "::cxx_throw_exception_record"),
+        || {
+            let mut ctx = ctx();
+            // An SEH chain of one frame { next = end, handler = 0x1234 } at fs:[0].
+            let (fs, frame) = (0x6000u32, 0x6100u32);
+            ctx.cpu.regs.fs_base = fs;
+            ctx.memory.write::<u32>(fs, frame);
+            ctx.memory.write::<u32>(frame, 0xffff_ffff);
+            ctx.memory.write::<u32>(frame + 4, 0x1234);
+            let (object, ty) = (0x5000u32, 0x5100u32);
+            let esp = 0x7000;
+            ctx.cpu.regs.esp = esp;
+            ctx.memory.write::<u32>(esp, crate::test_util::RET);
+            ctx.memory.write::<u32>(esp + 4, object);
+            ctx.memory.write::<u32>(esp + 8, ty);
+            ctx.cpu.regs.eip_context = 0x40_1000;
+            _CxxThrowException_stdcall(&mut ctx);
+            assert_eq!(ctx.redirect, 0x1234, "the first frame's handler runs next");
+            // The handler's cdecl call: [esp] return address, [esp + 4] the exception record.
+            let rec = ctx.memory.read::<u32>(ctx.cpu.regs.esp + 4);
+            let r = |o: u32| ctx.memory.read::<u32>(rec + o);
+            wine(&format!(
+                "_CxxThrowException code={:#x} flags={} nparams={} magic={:#x} object==&object {} type==&type {}",
+                r(0),
+                r(4),
+                r(16),
+                r(20),
+                (r(24) == object) as i32,
+                (r(28) == ty) as i32
+            ));
+        },
+    );
+}
