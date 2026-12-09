@@ -745,7 +745,7 @@ pub(crate) mod test_util {
         // dummy drivers, so a test never opens a window or audio device on the desktop.
         static HEADLESS: std::sync::Once = std::sync::Once::new();
         HEADLESS.call_once(|| unsafe {
-            std::env::set_var("THESEUS_HEADLESS", "1");
+            envvar::set_var("THESEUS_HEADLESS", "1");
             std::env::set_var("SDL_VIDEODRIVER", "dummy");
             std::env::set_var("SDL_AUDIODRIVER", "dummy");
         });
@@ -769,10 +769,17 @@ pub(crate) mod test_util {
             f();
             return;
         }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        // The child reads UTSUSHI_X before THESEUS_X (envvar): an exported UTSUSHI_X mustn't
+        // shadow what's set here.
+        for (k, v) in [(VAR, test), ("THESEUS_HEADLESS", "1")] {
+            for other in envvar::other_names(k) {
+                cmd.env_remove(other);
+            }
+            cmd.env(k, v);
+        }
+        let out = cmd
             .args([test, "--exact", "--test-threads=1", "--nocapture"])
-            .env(VAR, test)
-            .env("THESEUS_HEADLESS", "1")
             .env("SDL_VIDEODRIVER", "dummy")
             .env("SDL_AUDIODRIVER", "dummy")
             .output()

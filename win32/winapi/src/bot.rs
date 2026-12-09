@@ -940,8 +940,8 @@ mod tests {
         });
         let name = format!("theseus-bot-test-{}", std::process::id());
         unsafe {
-            std::env::set_var("THESEUS_VCLOCK", "1");
-            std::env::set_var("THESEUS_BOT", format!("@{name}"));
+            envvar::set_var("THESEUS_VCLOCK", "1");
+            envvar::set_var("THESEUS_BOT", format!("@{name}"));
         }
         use std::os::linux::net::SocketAddrExt;
         let addr = std::os::unix::net::SocketAddr::from_abstract_name(&name).unwrap();

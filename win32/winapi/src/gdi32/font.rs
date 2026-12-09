@@ -2206,7 +2206,7 @@ mod tests {
                 let face = FACES.iter().find(|f| f.file == "tahoma.ttf").unwrap();
                 let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../../wine/wine-12.0-rc1/fonts");
-                unsafe { std::env::set_var(FONTS_ENV, &dir) };
+                unsafe { envvar::set_var(FONTS_ENV, &dir) };
                 assert!(font_file(face).is_some());
                 let other = FACES
                     .iter()

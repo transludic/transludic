@@ -61,8 +61,44 @@ pub fn var_os(key: &str) -> Option<OsString> {
 }
 
 /// The names a build script should rerun on for `key` (`cargo:rerun-if-env-changed`).
-pub fn rerun_names(key: &str) -> impl Iterator<Item = String> {
+pub fn rerun_names(key: &str) -> impl Iterator<Item = String> + use<> {
     names(key).into_iter().flatten()
+}
+
+/// The spellings of `key` other than `key` itself ("THESEUS_X": ["UTSUSHI_X"]): what a test or a
+/// harness that sets `key` for itself or a child process removes, so that an `UTSUSHI_X` exported
+/// in the user's shell doesn't shadow the value it sets (`Command::env_remove`).
+pub fn other_names(key: &str) -> impl Iterator<Item = String> + use<> {
+    let key = key.to_string();
+    rerun_names(&key)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter(move |n| *n != key)
+}
+
+/// As `std::env::set_var(key, value)`, and the other spellings of `key` removed, so every read of
+/// it sees `value` (tests that set a variable for the code under test).
+///
+/// # Safety
+/// As `std::env::set_var`: no other thread may read or write the environment meanwhile.
+pub unsafe fn set_var(key: &str, value: impl AsRef<std::ffi::OsStr>) {
+    for other in other_names(key) {
+        // SAFETY: the caller's.
+        unsafe { std::env::remove_var(other) };
+    }
+    // SAFETY: the caller's.
+    unsafe { std::env::set_var(key, value) };
+}
+
+/// As `std::env::remove_var(key)`, for every spelling of `key`.
+///
+/// # Safety
+/// As `std::env::remove_var`.
+pub unsafe fn remove_var(key: &str) {
+    for name in rerun_names(key) {
+        // SAFETY: the caller's.
+        unsafe { std::env::remove_var(name) };
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +185,33 @@ mod tests {
     fn rerun_on_both() {
         let v: Vec<String> = rerun_names("THESEUS_EXTERN_BUILTINS").collect();
         assert_eq!(v, ["UTSUSHI_EXTERN_BUILTINS", "THESEUS_EXTERN_BUILTINS"]);
+    }
+
+    #[test]
+    fn other_spellings() {
+        let v: Vec<String> = other_names("THESEUS_X").collect();
+        assert_eq!(v, ["UTSUSHI_X"]);
+        let v: Vec<String> = other_names("UTSUSHI_X").collect();
+        assert_eq!(v, ["THESEUS_X"]);
+        assert_eq!(other_names("PATH").count(), 0);
+    }
+
+    /// A test's set_var wins over the other spelling already set (an UTSUSHI_X exported in the
+    /// shell, with the test setting THESEUS_X); remove_var removes both.
+    #[test]
+    fn set_and_remove_every_spelling() {
+        // SAFETY: only this test touches these names.
+        unsafe {
+            std::env::set_var("UTSUSHI_ENVVAR_SELFTEST_SET", "shell");
+            set_var("THESEUS_ENVVAR_SELFTEST_SET", "test");
+        }
+        assert_eq!(var("THESEUS_ENVVAR_SELFTEST_SET").as_deref(), Ok("test"));
+        assert_eq!(std::env::var_os("UTSUSHI_ENVVAR_SELFTEST_SET"), None);
+        unsafe {
+            std::env::set_var("UTSUSHI_ENVVAR_SELFTEST_SET", "shell");
+            remove_var("THESEUS_ENVVAR_SELFTEST_SET");
+        }
+        assert_eq!(var_os("THESEUS_ENVVAR_SELFTEST_SET"), None);
     }
 
     // The process environment: names no other test uses (tests run in parallel threads).

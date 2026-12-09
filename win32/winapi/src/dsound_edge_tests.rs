@@ -351,7 +351,7 @@ fn unlock_traced_garbage_regions() {
     in_own_process(
         concat!(module_path!(), "::unlock_traced_garbage_regions"),
         || {
-            unsafe { std::env::set_var("THESEUS_DSOUND_TRACE", "1") };
+            unsafe { envvar::set_var("THESEUS_DSOUND_TRACE", "1") };
             let mut ctx = context();
             init();
             let end = ctx.memory.bytes.len() as u32;
