@@ -106,7 +106,7 @@ fn with_thread<R>(ctx: &Context, f: impl FnOnce(&mut CxxThread) -> R) -> R {
 
 fn rd(ctx: &Context, addr: u32) -> u32 {
     match guest::bytes(&ctx.memory, addr, 4) {
-        Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        Some(b) => b.try_into().map(u32::from_le_bytes).unwrap_or(0),
         None => {
             guest::bad_pointer("msvcrt exception handling", addr);
             0
@@ -209,7 +209,13 @@ fn call_cdecl(ctx: &mut Context, f: u32, args: &[u32]) -> u32 {
 // real return address is eip_context).
 
 pub(crate) fn arg(ctx: &Context, i: u32) -> u32 {
-    rd(ctx, ctx.cpu.regs.esp.wrapping_add(4 + 4 * i))
+    rd(
+        ctx,
+        ctx.cpu
+            .regs
+            .esp
+            .wrapping_add(i.wrapping_mul(4).wrapping_add(4)),
+    )
 }
 
 /// Return `v` from a raw cdecl builtin.
@@ -258,7 +264,7 @@ fn rec_flags(ctx: &Context, rec: u32) -> u32 {
     rd(ctx, rec.wrapping_add(4))
 }
 fn rec_info(ctx: &Context, rec: u32, i: u32) -> u32 {
-    rd(ctx, rec.wrapping_add(20 + 4 * i))
+    rd(ctx, rec.wrapping_add(i.wrapping_mul(4).wrapping_add(20)))
 }
 
 // provenance: wine-port dlls/msvcrt/cppexcept.h is_cxx_exception (LGPL-2.1-or-later)
@@ -303,7 +309,7 @@ fn find_caught_type(ctx: &Context, exc_type: u32, catch_ti: u32, catch_flags: u3
     let count = rd(ctx, table);
     let exc_flags = rd(ctx, exc_type);
     for i in 0..count.min(4096) {
-        let ty = rd(ctx, table.wrapping_add(4 + 4 * i));
+        let ty = rd(ctx, table.wrapping_add(i.wrapping_mul(4).wrapping_add(4)));
         let ti = rd(ctx, ty.wrapping_add(4));
         if catch_ti == 0 {
             return ty; // catch(...) matches any type
@@ -374,7 +380,7 @@ fn find_catch_handler(
     let catchblocks = rd(ctx, tryblock.wrapping_add(16));
     for i in 0..count.min(4096) {
         // catchblock_info: flags, type_info, offset, handler.
-        let cb = catchblocks.wrapping_add(16 * i);
+        let cb = catchblocks.wrapping_add(i.wrapping_mul(16));
         let flags = rd(ctx, cb);
         let catch_ti = rd(ctx, cb.wrapping_add(4));
         let offset = rd(ctx, cb.wrapping_add(8));
@@ -411,7 +417,7 @@ fn cxx_local_unwind(ctx: &mut Context, frame: u32, descr: u32, last_level: i32) 
             terminate_now(ctx);
             return;
         }
-        let entry = table.wrapping_add(8 * trylevel as u32);
+        let entry = table.wrapping_add((trylevel as u32).wrapping_mul(8));
         let handler = rd(ctx, entry.wrapping_add(4));
         if handler != 0 {
             log::trace!(
@@ -468,10 +474,12 @@ fn call_catch_block(
     // The nested frame's place: below everything in use. Nested calls below (RtlUnwind, unwind
     // funclets, copy constructors) leave esp where it was, so it is known now.
     let nested = (ctx.cpu.regs.esp.wrapping_sub(0x40).wrapping_sub(NF_SIZE)) & !0xf;
-    with_thread(ctx, |t| t.processing_throw += 1);
+    with_thread(ctx, |t| {
+        t.processing_throw = t.processing_throw.saturating_add(1)
+    });
     for i in 0..tryblock_count.min(4096) {
         // tryblock_info: start_level, end_level, catch_level, catchblock_count, catchblock.
-        let tb = tryblocks.wrapping_add(20 * i);
+        let tb = tryblocks.wrapping_add(i.wrapping_mul(20));
         let start = rdi(ctx, tb);
         let end = rdi(ctx, tb.wrapping_add(4));
         // Only try blocks inside the current catch block.
@@ -496,7 +504,7 @@ fn call_catch_block(
             let prev = (t.exc_record, t.ctx_record);
             t.exc_record = rec;
             t.ctx_record = context;
-            t.processing_throw -= 1;
+            t.processing_throw = t.processing_throw.saturating_sub(1);
             prev
         });
         log::trace!(
@@ -524,7 +532,9 @@ fn call_catch_block(
         ctx.cpu.regs.ebp = frame.wrapping_add(12);
         return Some(handler);
     }
-    with_thread(ctx, |t| t.processing_throw -= 1);
+    with_thread(ctx, |t| {
+        t.processing_throw = t.processing_throw.saturating_sub(1)
+    });
     None
 }
 

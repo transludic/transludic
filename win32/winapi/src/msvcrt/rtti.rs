@@ -39,13 +39,17 @@ const EXCEPTION_SIZE: u32 = 12;
 /// type_info { vtable, name (undecorated, allocated lazily), mangled[] }.
 const TI_NAME: u32 = 4;
 const TI_MANGLED: u32 = 8;
+/// The mangled name past its leading ".", which Wine compares and undecorates.
+const TI_MANGLED_TEXT: u32 = 9;
 /// type_info's vector deleting destructor, the one entry of its vtable: msvcrt doesn't export
 /// it (Wine: cxx.h CREATE_TYPE_INFO_VTABLE type_info_vector_dtor), so it lives at a marker
 /// address as kernel32's SEH continuations do (program.rs).
 pub const TYPE_INFO_VECTOR_DTOR: u32 = 0xfafa_0005;
 
 fn rd(ctx: &Context, addr: u32) -> Option<u32> {
-    guest::bytes(&ctx.memory, addr, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    guest::bytes(&ctx.memory, addr, 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
 }
 
 fn wr(ctx: &mut Context, addr: u32, v: u32) {
@@ -74,7 +78,7 @@ fn thiscall<const N: usize>(
     let eax = f(ctx, this, args);
     ctx.cpu.regs.eax = eax;
     // The marker return address and the arguments.
-    ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(4 + 4 * N as u32);
+    ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(words(N.saturating_add(1)));
     Cont(Context::return_from_x86, 0)
 }
 
@@ -166,7 +170,56 @@ struct ClassData {
     exception_type: u32,
 }
 
-static CLASSES: std::sync::Mutex<Option<[ClassData; 5]>> = std::sync::Mutex::new(None);
+/// The five classes' data, by class (fields, so no indexing can panic).
+#[derive(Clone, Copy, Default)]
+struct Classes {
+    type_info: ClassData,
+    exception: ClassData,
+    bad_typeid: ClassData,
+    bad_cast: ClassData,
+    non_rtti_object: ClassData,
+}
+
+impl Classes {
+    fn of(&self, c: Class) -> ClassData {
+        match c {
+            Class::TypeInfo => self.type_info,
+            Class::Exception => self.exception,
+            Class::BadTypeid => self.bad_typeid,
+            Class::BadCast => self.bad_cast,
+            Class::NonRttiObject => self.non_rtti_object,
+        }
+    }
+
+    fn of_mut(&mut self, c: Class) -> &mut ClassData {
+        match c {
+            Class::TypeInfo => &mut self.type_info,
+            Class::Exception => &mut self.exception,
+            Class::BadTypeid => &mut self.bad_typeid,
+            Class::BadCast => &mut self.bad_cast,
+            Class::NonRttiObject => &mut self.non_rtti_object,
+        }
+    }
+}
+
+static CLASSES: std::sync::Mutex<Option<Classes>> = std::sync::Mutex::new(None);
+
+/// The size of `s` with its NUL, as a guest length.
+fn len_nul(s: &[u8]) -> u32 {
+    u32::try_from(s.len()).unwrap_or(u32::MAX).saturating_add(1)
+}
+
+/// Guest bytes for a block of `n` words.
+fn words(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(0).saturating_mul(4)
+}
+
+/// Write `fields` (offset, value) at `base`.
+fn fill(ctx: &mut Context, base: u32, fields: &[(u32, u32)]) {
+    for &(o, v) in fields {
+        wr(ctx, base.wrapping_add(o), v);
+    }
+}
 
 /// The address of msvcrt's export `name` (a builtin), 0 with a note if the program has none
 /// registered (a translated program whose layout doesn't export msvcrt's members).
@@ -193,122 +246,124 @@ fn export(name: &str) -> u32 {
 // hierarchy }), __ASM_VTABLE (the locator before the functions), DEFINE_CXX_TYPE
 // (cxx_type_info { 0, type_info, { 0, -1, 0 }, size, copy_ctor }, cxx_type_info_table { count,
 // info[] }, cxx_exception_type { 0, dtor, NULL, table }); cpp.c (the classes and their bases).
-fn classes(ctx: &mut Context) -> [ClassData; 5] {
+fn classes(ctx: &mut Context) -> Classes {
     if let Some(c) = *CLASSES.lock().unwrap_or_else(|e| e.into_inner()) {
         return c;
     }
     let std = super::version::msvcr_ver() >= 80;
-    let mut data = [ClassData::default(); 5];
+    let mut data = Classes::default();
     // Type descriptors and base descriptors first: the others refer to them.
-    for (i, class) in Class::ALL.iter().enumerate() {
+    for class in Class::ALL {
         let name = class.mangled(std).as_bytes();
-        let ti = super::galloc(ctx, TI_MANGLED + name.len() as u32 + 1);
-        guest::write_cstr(&mut ctx.memory, ti + TI_MANGLED, name);
-        data[i].type_info = ti;
+        let size = u32::try_from(name.len())
+            .unwrap_or(0)
+            .saturating_add(TI_MANGLED_TEXT);
+        let ti = super::galloc(ctx, size);
+        guest::write_cstr(&mut ctx.memory, ti.wrapping_add(TI_MANGLED), name);
         let bd = super::galloc(ctx, 24);
-        for (o, v) in [
-            (0, ti),
-            (4, class.bases().len() as u32),
-            (8, 0),
-            (12, 0xffff_ffff),
-            (16, 0),
-            (20, 64),
-        ] {
-            wr(ctx, bd + o, v);
+        let nbases = u32::try_from(class.bases().len()).unwrap_or(0);
+        fill(
+            ctx,
+            bd,
+            &[
+                (0, ti),
+                (4, nbases),
+                (8, 0),
+                (12, 0xffff_ffff),
+                (16, 0),
+                (20, 64),
+            ],
+        );
+        let d = data.of_mut(class);
+        d.type_info = ti;
+        d.base_descriptor = bd;
+    }
+    // type_info's vtable (its locator and vector deleting destructor) first: every type
+    // descriptor points at it.
+    let locator = rtti_locator(ctx, &data, Class::TypeInfo);
+    let vt = super::galloc(ctx, 8);
+    fill(ctx, vt, &[(0, locator), (4, TYPE_INFO_VECTOR_DTOR)]);
+    let type_info_vtable = vt.wrapping_add(4);
+    for class in Class::ALL {
+        let ti = data.of(class).type_info;
+        wr(ctx, ti, type_info_vtable);
+    }
+    data.type_info.vtable = type_info_vtable;
+    for class in Class::ALL {
+        if class == Class::TypeInfo {
+            continue;
         }
-        data[i].base_descriptor = bd;
-    }
-    let index = |c: Class| Class::ALL.iter().position(|x| *x == c).unwrap_or(0);
-    let type_info_vtable_at;
-    {
-        // type_info's vtable (its locator and vector deleting destructor) first: every type
-        // descriptor points at it.
-        let ti = &Class::TypeInfo;
-        let (locator, _) = rtti_locator(ctx, &data, *ti, index);
-        let vt = super::galloc(ctx, 8);
-        wr(ctx, vt, locator);
-        wr(ctx, vt + 4, TYPE_INFO_VECTOR_DTOR);
-        type_info_vtable_at = vt + 4;
-    }
-    for d in &data {
-        wr(ctx, d.type_info, type_info_vtable_at);
-    }
-    data[index(Class::TypeInfo)].vtable = type_info_vtable_at;
-    for class in &Class::ALL[1..] {
-        let i = index(*class);
-        let (locator, _) = rtti_locator(ctx, &data, *class, index);
+        let locator = rtti_locator(ctx, &data, class);
         let [vector_dtor, what, copy_ctor, _] = class.methods().map(export);
         let vt = super::galloc(ctx, 12);
-        wr(ctx, vt, locator);
-        wr(ctx, vt + 4, vector_dtor);
-        wr(ctx, vt + 8, what);
-        data[i].vtable = vt + 4;
+        fill(ctx, vt, &[(0, locator), (4, vector_dtor), (8, what)]);
         let ct = super::galloc(ctx, 28);
-        for (o, v) in [
-            (0, 0),
-            (4, data[i].type_info),
-            (8, 0),
-            (12, 0xffff_ffff),
-            (16, 0),
-            (20, EXCEPTION_SIZE),
-            (24, copy_ctor),
-        ] {
-            wr(ctx, ct + o, v);
-        }
-        data[i].cxx_type_info = ct;
+        let ti = data.of(class).type_info;
+        fill(
+            ctx,
+            ct,
+            &[
+                (0, 0),
+                (4, ti),
+                (8, 0),
+                (12, 0xffff_ffff),
+                (16, 0),
+                (20, EXCEPTION_SIZE),
+                (24, copy_ctor),
+            ],
+        );
+        let d = data.of_mut(class);
+        d.vtable = vt.wrapping_add(4);
+        d.cxx_type_info = ct;
     }
-    for class in &Class::ALL[1..] {
-        let i = index(*class);
+    for class in Class::ALL {
+        if class == Class::TypeInfo {
+            continue;
+        }
         let bases = class.bases();
-        let table = super::galloc(ctx, 4 + 4 * (1 + bases.len() as u32));
-        wr(ctx, table, 1 + bases.len() as u32);
-        wr(ctx, table + 4, data[i].cxx_type_info);
-        for (k, b) in bases.iter().enumerate() {
-            wr(ctx, table + 8 + 4 * k as u32, data[index(*b)].cxx_type_info);
+        let table = super::galloc(ctx, words(bases.len().saturating_add(2)));
+        let count = u32::try_from(bases.len()).unwrap_or(0).saturating_add(1);
+        fill(ctx, table, &[(0, count), (4, data.of(class).cxx_type_info)]);
+        let mut at = table.wrapping_add(8);
+        for b in bases {
+            wr(ctx, at, data.of(*b).cxx_type_info);
+            at = at.wrapping_add(4);
         }
-        let dtor = export(class.methods()[3]);
+        let [_, _, _, dtor_name] = class.methods();
+        let dtor = export(dtor_name);
         let et = super::galloc(ctx, 16);
-        for (o, v) in [(0, 0), (4, dtor), (8, 0), (12, table)] {
-            wr(ctx, et + o, v);
-        }
-        data[i].exception_type = et;
+        fill(ctx, et, &[(0, 0), (4, dtor), (8, 0), (12, table)]);
+        data.of_mut(class).exception_type = et;
     }
     let mut lock = CLASSES.lock().unwrap_or_else(|e| e.into_inner());
     *lock.get_or_insert(data)
 }
 
-/// A class's rtti_object_locator (and hierarchy).
-fn rtti_locator(
-    ctx: &mut Context,
-    data: &[ClassData; 5],
-    class: Class,
-    index: impl Fn(Class) -> usize,
-) -> (u32, u32) {
-    let me = data[index(class)];
+/// A class's rtti_object_locator (with its hierarchy and base class array).
+fn rtti_locator(ctx: &mut Context, data: &Classes, class: Class) -> u32 {
+    let me = data.of(class);
     let bases = class.bases();
-    let array = super::galloc(ctx, 4 * (1 + bases.len() as u32));
+    let array = super::galloc(ctx, words(bases.len().saturating_add(1)));
     wr(ctx, array, me.base_descriptor);
-    for (k, b) in bases.iter().enumerate() {
-        wr(
-            ctx,
-            array + 4 + 4 * k as u32,
-            data[index(*b)].base_descriptor,
-        );
+    let mut at = array.wrapping_add(4);
+    for b in bases {
+        wr(ctx, at, data.of(*b).base_descriptor);
+        at = at.wrapping_add(4);
     }
     let hierarchy = super::galloc(ctx, 16);
-    for (o, v) in [(0, 0), (4, 0), (8, 1 + bases.len() as u32), (12, array)] {
-        wr(ctx, hierarchy + o, v);
-    }
+    let len = u32::try_from(bases.len()).unwrap_or(0).saturating_add(1);
+    fill(ctx, hierarchy, &[(0, 0), (4, 0), (8, len), (12, array)]);
     let locator = super::galloc(ctx, 20);
-    for (o, v) in [(0, 0), (4, 0), (8, 0), (12, me.type_info), (16, hierarchy)] {
-        wr(ctx, locator + o, v);
-    }
-    (locator, hierarchy)
+    fill(
+        ctx,
+        locator,
+        &[(0, 0), (4, 0), (8, 0), (12, me.type_info), (16, hierarchy)],
+    );
+    locator
 }
 
 fn class(ctx: &mut Context, c: Class) -> ClassData {
-    let i = Class::ALL.iter().position(|x| *x == c).unwrap_or(0);
-    classes(ctx)[i]
+    classes(ctx).of(c)
 }
 
 // exception (Wine: cppexcept.h CREATE_EXCEPTION_OBJECT, cpp.c).
@@ -318,7 +373,7 @@ fn exception_init(ctx: &mut Context, this: u32, name: u32, vtable: u32) -> u32 {
     let copy = if name != 0 {
         match cstr(ctx, name) {
             Some(s) => {
-                let p = super::malloc(ctx, s.len() as u32 + 1);
+                let p = super::malloc(ctx, len_nul(&s));
                 if p != 0 {
                     guest::write_cstr(&mut ctx.memory, p, &s);
                 }
@@ -333,29 +388,29 @@ fn exception_init(ctx: &mut Context, this: u32, name: u32, vtable: u32) -> u32 {
         0
     };
     wr(ctx, this, vtable);
-    wr(ctx, this + 4, copy);
-    wr(ctx, this + 8, (name != 0) as u32);
+    wr(ctx, this.wrapping_add(4), copy);
+    wr(ctx, this.wrapping_add(8), (name != 0) as u32);
     this
 }
 
 /// __exception_copy_ctor: a copy of the name when the source owns its copy, else the pointer.
 fn exception_copy(ctx: &mut Context, this: u32, rhs: u32, vtable: u32) -> u32 {
-    if rd0(ctx, rhs + 8) != 0 {
-        let name = rd0(ctx, rhs + 4);
+    if rd0(ctx, rhs.wrapping_add(8)) != 0 {
+        let name = rd0(ctx, rhs.wrapping_add(4));
         exception_init(ctx, this, name, vtable)
     } else {
-        let name = rd0(ctx, rhs + 4);
-        let do_free = rd0(ctx, rhs + 8);
+        let name = rd0(ctx, rhs.wrapping_add(4));
+        let do_free = rd0(ctx, rhs.wrapping_add(8));
         wr(ctx, this, vtable);
-        wr(ctx, this + 4, name);
-        wr(ctx, this + 8, do_free);
+        wr(ctx, this.wrapping_add(4), name);
+        wr(ctx, this.wrapping_add(8), do_free);
         this
     }
 }
 
 fn exception_dtor(ctx: &mut Context, this: u32) {
-    if rd0(ctx, this + 8) != 0 {
-        let name = rd0(ctx, this + 4);
+    if rd0(ctx, this.wrapping_add(8)) != 0 {
+        let name = rd0(ctx, this.wrapping_add(4));
         super::free(ctx, name);
     }
 }
@@ -367,7 +422,7 @@ fn exception_vector_dtor(ctx: &mut Context, this: u32, flags: u32) -> u32 {
         let ptr = this.wrapping_sub(4);
         let n = rd0(ctx, ptr);
         for i in (0..n.min(1 << 20)).rev() {
-            exception_dtor(ctx, this + EXCEPTION_SIZE * i);
+            exception_dtor(ctx, this.wrapping_add(EXCEPTION_SIZE.wrapping_mul(i)));
         }
         super::free(ctx, ptr);
     } else {
@@ -417,8 +472,8 @@ pub fn __0exception__QAE_ABQBDH_Z_stdcall(ctx: &mut Context) -> Cont {
         let name = rd0(ctx, name);
         let vt = vtable_of(ctx, Class::Exception);
         wr(ctx, this, vt);
-        wr(ctx, this + 4, name);
-        wr(ctx, this + 8, 0);
+        wr(ctx, this.wrapping_add(4), name);
+        wr(ctx, this.wrapping_add(8), 0);
         this
     })
 }
@@ -479,7 +534,7 @@ pub fn ___Gexception__UAEPAXI_Z_stdcall(ctx: &mut Context) -> Cont {
 // Wine: dlls/msvcrt/cppexcept.h exception_what (?what@exception@@UBEPBDXZ)
 pub fn _what_exception__UBEPBDXZ_stdcall(ctx: &mut Context) -> Cont {
     thiscall(ctx, |ctx, this, []: [u32; 0]| {
-        let name = rd0(ctx, this + 4);
+        let name = rd0(ctx, this.wrapping_add(4));
         if name != 0 {
             name
         } else {
@@ -690,7 +745,7 @@ pub fn ___G__non_rtti_object__UAEPAXI_Z_stdcall(ctx: &mut Context) -> Cont {
 
 /// A string literal of msvcrt's in guest memory (allocated once).
 fn literal(ctx: &mut Context, s: &'static str) -> u32 {
-    super::block(ctx, s, s.len() as u32 + 1, |ctx, a| {
+    super::block(ctx, s, len_nul(s.as_bytes()), |ctx, a| {
         guest::write_cstr(&mut ctx.memory, a, s.as_bytes());
     })
 }
@@ -699,8 +754,8 @@ fn literal(ctx: &mut Context, s: &'static str) -> u32 {
 
 fn mangled_cmp(ctx: &Context, a: u32, b: u32) -> std::cmp::Ordering {
     // Wine compares from mangled + 1 (past the '.').
-    let x = cstr(ctx, a.wrapping_add(TI_MANGLED + 1)).unwrap_or_default();
-    let y = cstr(ctx, b.wrapping_add(TI_MANGLED + 1)).unwrap_or_default();
+    let x = cstr(ctx, a.wrapping_add(TI_MANGLED_TEXT)).unwrap_or_default();
+    let y = cstr(ctx, b.wrapping_add(TI_MANGLED_TEXT)).unwrap_or_default();
     x.cmp(&y)
 }
 
@@ -732,7 +787,7 @@ pub fn _before_type_info__QBEHABV1__Z_stdcall(ctx: &mut Context) -> Cont {
 // Wine: dlls/msvcrt/cpp.c type_info_dtor (??1type_info@@UAE@XZ: frees the undecorated name)
 pub fn __1type_info__UAE_XZ_stdcall(ctx: &mut Context) -> Cont {
     thiscall(ctx, |ctx, this, []: [u32; 0]| {
-        let name = rd0(ctx, this + TI_NAME);
+        let name = rd0(ctx, this.wrapping_add(TI_NAME));
         super::free(ctx, name);
         0
     })
@@ -750,12 +805,16 @@ pub fn type_info_vector_dtor(ctx: &mut Context) -> Cont {
         let ptr = this.wrapping_sub(4);
         let n = rd0(ctx, ptr);
         for i in (0..n.min(1 << 20)).rev() {
-            let name = rd0(ctx, this + 136 * i + TI_NAME);
+            let name = rd0(
+                ctx,
+                this.wrapping_add(136u32.wrapping_mul(i))
+                    .wrapping_add(TI_NAME),
+            );
             super::free(ctx, name);
         }
         super::free(ctx, ptr);
     } else {
-        let name = rd0(ctx, this + TI_NAME);
+        let name = rd0(ctx, this.wrapping_add(TI_NAME));
         super::free(ctx, name);
         if flags & 1 != 0 {
             super::free(ctx, this);
@@ -775,11 +834,11 @@ pub fn _name_type_info__QBEPBDXZ_stdcall(ctx: &mut Context) -> Cont {
 }
 
 pub(crate) fn type_info_name(ctx: &mut Context, this: u32) -> u32 {
-    let cached = rd0(ctx, this + TI_NAME);
+    let cached = rd0(ctx, this.wrapping_add(TI_NAME));
     if cached != 0 {
         return cached;
     }
-    let Some(mangled) = cstr(ctx, this.wrapping_add(TI_MANGLED + 1)) else {
+    let Some(mangled) = cstr(ctx, this.wrapping_add(TI_MANGLED_TEXT)) else {
         return 0;
     };
     let Some(mut name) = super::undname::undname(&mangled, 0x2000 | 0x0800) else {
@@ -788,12 +847,12 @@ pub(crate) fn type_info_name(ctx: &mut Context, this: u32) -> u32 {
     while name.last() == Some(&b' ') {
         name.pop();
     }
-    let p = super::malloc(ctx, name.len() as u32 + 1);
+    let p = super::malloc(ctx, len_nul(&name));
     if p == 0 {
         return 0;
     }
     guest::write_cstr(&mut ctx.memory, p, &name);
-    wr(ctx, this + TI_NAME, p);
+    wr(ctx, this.wrapping_add(TI_NAME), p);
     p
 }
 
@@ -864,7 +923,7 @@ pub fn __RTDynamicCast_stdcall(ctx: &mut Context) -> Cont {
         let count = rd(ctx, hierarchy.wrapping_add(8))? as i32;
         let array = rd(ctx, hierarchy.wrapping_add(12))?;
         for i in 0..count.clamp(0, 4096) as u32 {
-            let base = rd(ctx, array.wrapping_add(4 * i))?;
+            let base = rd(ctx, array.wrapping_add(i.wrapping_mul(4)))?;
             let ti = rd(ctx, base)?;
             if str_eq(
                 ctx,
@@ -946,13 +1005,13 @@ pub fn __unDNameEx(
         // lstrcpynA: the count is unsigned, so a negative one copies everything.
         let max = (buflen as u32 as usize).saturating_sub(1);
         let n = result.len().min(max);
-        if !guest::write_cstr(&mut ctx.memory, buffer, &result[..n]) {
+        if !guest::write_cstr(&mut ctx.memory, buffer, result.get(..n).unwrap_or_default()) {
             guest::bad_pointer("__unDNameEx", buffer);
             return 0;
         }
         buffer
     } else {
-        let p = super::call_cdecl(ctx, memget, &[result.len() as u32 + 1]) as u32;
+        let p = super::call_cdecl(ctx, memget, &[len_nul(&result)]) as u32;
         if p != 0 && !guest::write_cstr(&mut ctx.memory, p, &result) {
             guest::bad_pointer("__unDNameEx", p);
             return 0;
