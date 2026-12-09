@@ -8219,6 +8219,13 @@ mod tests {
                     "{n} element(s) from {first:#x}"
                 );
             }
+            // A NULL address is DPERR_BUFFERTOOSMALL whatever size is offered.
+            ctx.memory.write::<u32>(sz, 200);
+            assert_eq!(
+                IDirectPlayLobby3A::CreateCompoundAddress(ctx, a, ce, 1, 0, sz),
+                DPERR_BUFFERTOOSMALL
+            );
+            assert_eq!(ctx.memory.read::<u32>(sz), 46);
             ctx.memory.write::<u32>(sz, 46);
             assert_eq!(
                 IDirectPlayLobby3A::CreateCompoundAddress(ctx, a, ce, 1, out, sz),
