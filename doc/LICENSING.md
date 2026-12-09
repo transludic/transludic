@@ -250,8 +250,14 @@ names, scoring constants or copied comments, so the file is listed.
   "ported") that is checked against NOTICE.
 
 ## DOS values once suspected to follow DOSBox (issue 0668, closed)
-dos/src/lib.rs (the .COM load segment, the default environment and memory top), dos/src/dosapi.rs (INT 21h 4Ah and
-4B03h return registers), tc/src/codegen/mod.rs (a DOS EXE's initial ESI/EDI/EBP) and dos/src/flat/bios.rs (the
-default INT 33h arrow cursor) hold standard values of the PC, BIOS and DOS, cited to Ralf Brown's Interrupt List
-beside each one. The project didn't use DOSBox's source (the user, 2026-12-08); comments that say "from dosbox"
-record where a value was checked, not where it came from. These are facts, under Apache-2.0 with the rest.
+No DOSBox code is in the tree. The user said on 2026-12-08 that DOSBox wasn't used, and a structural check on the same day found no DOSBox identifiers, control flow, comments or quirks. The values themselves are under Apache-2.0 with the rest.
+
+| Value | Where | Origin |
+|---|---|---|
+| INT 21h 4Ah and 4B03h return registers | dos/src/dosapi.rs | Documented in Ralf Brown's Interrupt List, which the markers cite. |
+| Default INT 33h arrow cursor | dos/src/flat/bios.rs | Documented in Ralf Brown's Interrupt List, which the marker cites. |
+| .COM load segment 0813h | dos/src/lib.rs | Matches DOSBox's observed runtime values. |
+| Environment strings and segment 07CAh | dos/src/lib.rs | Matches DOSBox's observed runtime values. |
+| A DOS EXE's initial ESI/EDI/EBP | tc/src/codegen/mod.rs | Matches DOSBox's observed runtime values, taken from a DOSBox CPU log (dos/dosbox-log.sh). |
+
+The observed values were read from DOSBox at run time, not from its source. Each is a value, not code, and the markers say so.
