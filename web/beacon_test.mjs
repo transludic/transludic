@@ -186,6 +186,17 @@ try {
   hostedBeacon("/v1/event", "play", "duk_prog", new URLSearchParams("?exe=duk_prog"));
   assert.deepEqual(await sent(), []);
 
+  // A return visit: the game's downloads are in OPFS (<game>/cache, opfs.ts), not just its own
+  // writes (<game>/files); none, or no storage at all: not returning.
+  const { hasGameFiles } = await import(join(dir, "beacon.js"));
+  const dirOf = (entries) => ({ async getDirectoryHandle(n) { if (!(n in entries)) throw new DOMException("no", "NotFoundError"); return entries[n]; }, async *keys() { yield* Object.keys(entries); } });
+  nav.storage = { getDirectory: async () => dirOf({ duk_prog: dirOf({ cache: dirOf({ "DUKE3D.GRP": {} }), files: dirOf({}) }), sc_prog: dirOf({ cache: dirOf({}), files: dirOf({ "save.sav": {} }) }) }) };
+  assert.equal(await hasGameFiles("duk_prog"), true, "downloads kept: returning");
+  assert.equal(await hasGameFiles("sc_prog"), false, "only the game's writes: not returning");
+  assert.equal(await hasGameFiles("dxd_prog"), false, "nothing: not returning");
+  nav.storage = undefined;
+  assert.equal(await hasGameFiles("duk_prog"), false, "no storage API");
+
   // Only a hosted build with an events URL has a beacon: the default build and the dev server
   // none (config.ts EVENTS_URL; host.ts and landing.ts create one only with it).
   const config = readFileSync(join(web, "config.ts"), "utf8");

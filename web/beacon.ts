@@ -176,14 +176,15 @@ export function isTouch(): boolean {
   }
 }
 
-/** Whether `game`'s files are in this browser's storage already (opfs.ts keeps them under
- * <game>/files): a return visit. False if unknown; never waits more than 500 ms. */
+/** Whether `game`'s files are in this browser's storage already (opfs.ts keeps the downloads
+ * under <game>/cache; <game>/files holds what the game wrote): a return visit. False if unknown;
+ * never waits more than 500 ms. */
 export async function hasGameFiles(game: string): Promise<boolean> {
   const look = (async () => {
     try {
       const root = await navigator.storage.getDirectory();
-      const files = await (await root.getDirectoryHandle(game)).getDirectoryHandle("files");
-      for await (const _ of (files as any).keys()) return true;
+      const cache = await (await root.getDirectoryHandle(game)).getDirectoryHandle("cache");
+      for await (const _ of (cache as any).keys()) return true;
     } catch {}
     return false;
   })();
