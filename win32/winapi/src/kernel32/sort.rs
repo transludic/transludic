@@ -483,7 +483,7 @@ fn append_weights(flags: u32, src: &[u16], pos: usize, case_mask: u8, s: &mut St
         SCRIPT_PUNCTUATION if flags & SORT_STRINGSORT == 0 => {
             if flags & NORM_IGNORESYMBOLS == 0 {
                 let total = s.primary.buf.len().wrapping_add(s.primary_pos);
-                let len = ((total / 2) as i32).wrapping_neg().wrapping_sub(1) as i16;
+                let len = ((total >> 1) as i32).wrapping_neg().wrapping_sub(1) as i16;
                 if flags & LINGUISTIC_IGNORECASE != 0 {
                     w.case = 2;
                 }
