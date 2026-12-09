@@ -205,3 +205,24 @@ pub fn clock(_ctx: &mut Context) -> i32 {
     let start = *START.get_or_init(|| now);
     ((now - start) / 1_000_000) as i32
 }
+
+/// _wctime: ctime as UTF-16, in the thread's buffer (26 characters).
+// Wine: dlls/msvcrt/time.c _wctime32 (_wasctime(_localtime32(time)): asctime's text widened
+// into the thread's wasctime buffer; NULL when localtime fails).
+#[win32_derive::dllexport(cdecl)]
+pub fn _wctime(ctx: &mut Context, t: u32) -> u32 {
+    let text = ctime(ctx, t);
+    if text == 0 {
+        return 0;
+    }
+    let bytes = ctx.memory.read_cstr(text).to_vec();
+    let buf = tls(ctx).wrapping_add(Tls::WASCTIME);
+    let n = bytes.len().min(25);
+    for (i, &b) in bytes.iter().take(n).enumerate() {
+        ctx.memory
+            .write::<u16>(buf.wrapping_add((i as u32).wrapping_mul(2)), u16::from(b));
+    }
+    ctx.memory
+        .write::<u16>(buf.wrapping_add((n as u32).wrapping_mul(2)), 0);
+    buf
+}

@@ -250,7 +250,7 @@ pub fn HeapWalk(_ctx: &mut Context, _hHeap: u32, _lpEntry: u32) -> bool {
 // ---- paths and drives
 
 /// Absolute, normalized Windows path for `name` (relative to the current directory).
-fn full_path(name: &str) -> String {
+pub(crate) fn full_path(name: &str) -> String {
     let name = name.replace('/', "\\");
     let joined = if name.len() >= 2 && name.as_bytes()[1] == b':' {
         // "C:dir" (no backslash after the colon) is relative to the drive's current directory:

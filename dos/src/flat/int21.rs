@@ -612,25 +612,27 @@ fn services(ctx: &mut Context, ds: u32, es: u32, _pm: bool) {
             ));
             set_cf(ctx, true);
         }
-        // provenance-begin: gpl-informed FreeDOS kernel/inthndlr.c int21_service (read while writing 7c31228b; GPL-2.0-or-later; no code copied; being replaced clean-room, plans/PROVENANCE.md section 9)
-        // Functions no DOS we are has (RBIL: AH=EDh is OS/286-OS/386's "get segment or
-        // window descriptor" and NetWare's "clear file"; AH=F3h DoubleDOS's "add character to
-        // keyboard buffer", NetWare's "file server file copy"): answered as DOS answers a
-        // function it doesn't have, AL = 00h and nothing else changed, CF included (FreeDOS
-        // kernel/inthndlr.c int21_service: the switch's default sets lr.AL = 0). Logged.
-        0xed | 0xf3 => {
-            super::info_once(format!(
-                "int 21h {ah:02x}h: not a DOS function here (OS/386, NetWare, DoubleDOS): AL = 00h"
-            ));
-            ctx.cpu.regs.set_al(0);
-        }
-        // provenance-end
+        // Function numbers no DOS lists (RBIL's INT 21h index has EDh and F3h only under
+        // third-party software): answered as DOS's own null functions (RBIL INT 21/AH=18h,
+        // 1Dh, 1Eh, 20h: "Return: AL = 00h"), everything else, CF included, as it was
+        // (SPEC.md §4's choice). Logged once per function.
+        0xed | 0xf3 => unlisted_null(ctx, ah),
         _ => {
             todo_once(format!("int 21h {ah:02x}h (al={al:02x})"));
             err(ctx, 1);
         }
     }
     let _ = PSP;
+}
+
+/// Int 21h function `ah`, which no DOS lists, answered as a null function: AL = 00h, every
+/// other register and the flags unchanged; logged once (not a silent stub).
+// provenance: clean RBIL INT 21/AH=18h, 1Dh, 1Eh, 20h (null functions), RBIL's INT 21h index (EDh, F3h); SPEC.md §4
+fn unlisted_null(ctx: &mut Context, ah: u8) {
+    super::info_once(format!(
+        "int 21h {ah:02x}h: function not provided (no DOS lists it): AL = 00h, as DOS's null functions"
+    ));
+    ctx.cpu.regs.set_al(0);
 }
 
 /// THESEUS_DUMP_ON_OPEN=<name>:<dir> (native runs, debugging): when the program opens a file

@@ -568,8 +568,10 @@ fn empty_text(ctx: &mut Context, hdc: HDC, rect_addr: u32, flags: u32) -> i32 {
     lh
 }
 
+/// A NUL-terminated string's length (count -1), unbounded as Wine's strlenW: it ends at the NUL
+/// or where memory does.
 fn wstrlen(ctx: &Context, addr: u32) -> usize {
-    (0..0x10000u32)
+    (0..u32::MAX >> 1)
         .take_while(|&i| {
             guest::bytes(&ctx.memory, addr.wrapping_add(i.wrapping_mul(2)), 2)
                 .is_some_and(|b| b != [0, 0])
@@ -578,7 +580,7 @@ fn wstrlen(ctx: &Context, addr: u32) -> usize {
 }
 
 fn strlen(ctx: &Context, addr: u32) -> usize {
-    (0..0x10000u32)
+    (0..u32::MAX)
         .take_while(|&i| {
             guest::bytes(&ctx.memory, addr.wrapping_add(i), 1).is_some_and(|b| b != [0])
         })

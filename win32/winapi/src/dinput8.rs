@@ -190,10 +190,16 @@ pub mod IDirectInput8 {
     }
 
     /// ULONG ()
+    // Wine: dlls/dinput/dinput.c dinput8_Release (the object goes with its last reference)
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirectInput8::Release");
-        release(this)
+        let left = release(this);
+        if left == 0 {
+            // Gone: an object made later at this address is not DirectInputCreateA's.
+            dinput::lock().legacy.remove(&this);
+        }
+        left
     }
 
     /// HRESULT (REFGUID rguid; LPDIRECTINPUTDEVICE8A *lplpDirectInputDevice; LPUNKNOWN pUnkOuter)
@@ -747,6 +753,27 @@ mod tests {
         // An object made again at the same address starts over.
         made(this);
         assert_eq!(release(this), 0);
+    }
+
+    /// A DirectInputCreateA object (dinput::State::legacy) released to 0 is forgotten: a
+    /// DirectInput 8 object made later at its address reports DI8DEVTYPE_* (Wine: the device
+    /// types come from each object's own version, dinput.c/keyboard.c:181, mouse.c:81).
+    #[test]
+    fn legacy_forgotten_on_release() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::legacy_forgotten_on_release"),
+            || {
+                let mut ctx = crate::test_util::context();
+                let this = 0x7e58_0000;
+                made(this);
+                dinput::lock().legacy.insert(this);
+                assert_eq!(IDirectInput8::AddRef(&mut ctx, this), 2);
+                assert_eq!(IDirectInput8::Release(&mut ctx, this), 1);
+                assert!(dinput::lock().legacy.contains(&this), "still referenced");
+                assert_eq!(IDirectInput8::Release(&mut ctx, this), 0);
+                assert!(!dinput::lock().legacy.contains(&this));
+            },
+        );
     }
 
     /// QueryInterface of a device for IDirectInputDevice2A (the Dark Engine's joystick setup

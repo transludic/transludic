@@ -1,0 +1,49 @@
+# wtrace replay: differences from Wine already filed. One per line: <issue>\t<call>\t<difference>.
+# Written by hand from a failure message; deusex-web tools/wtrace/stale_known.py takes off lines that
+# no longer happen. See KNOWN in src/wtrace_replay.rs.
+0506	kernel32!GetStringTypeA(0x409, 0x1, "4162322000", 0xffffffff, buf[10])#a3125469	buffer 1: 81018201840048002000, Wine 81038203840248022002
+0506	kernel32!GetStringTypeA(0x409, 0x1, "6162", 0x2, buf[4])#43a2922a	buffer 1: 82018201, Wine 82038203
+0507	kernel32!SetThreadExecutionState(0x3)#0528b43d	result 2147483648, Wine 7
+0508	kernel32!GetProfileIntA("4162634465666768696a6b00", "416263644566676800", 0x1)#469ba53e	last error None, Wine Some(0)
+0508	kernel32!GetProfileIntA("4162634465666768696a6b00", "4162636465664768696a6b6c4d6e6f7000", 0x1)#48f85dfe	last error None, Wine Some(0)
+0508	kernel32!GetProfileIntA("4162636465666700", "416263646500", 0x)#13fa4872	last error None, Wine Some(0)
+0555	user32!GetWindowTextLengthA(hwnd)#6345cde1	result 0, Wine 6
+0556	gdi32!SetSystemPaletteUse(hdc, 0x1)#f3bfd8fd	result 1, Wine 0
+0567	ddraw!IDirectDraw7::Compact(obj:IDirectDraw7)#f063538e	panicked: not yet implemented
+0567	ddraw!IDirectDraw7::EvaluateMode(obj:IDirectDraw7, 0x, buf[4])#7a16b66f	panicked: not yet implemented
+0567	ddraw!IDirectDraw7::GetMonitorFrequency(obj:IDirectDraw7, buf[4])#9f2de9de	panicked: not yet implemented
+0567	ddraw!IDirectDraw7::GetScanLine(obj:IDirectDraw7, buf[4])#2dd56e19	panicked: not yet implemented
+0567	ddraw!IDirectDraw7::StartModeTest(obj:IDirectDraw7, 0x, 0x, 0x)#03b2d9e9	panicked: not yet implemented
+0567	ddraw!IDirectDraw::Compact(obj:IDirectDraw)#594931c8	panicked: not yet implemented
+0567	ddraw!IDirectDraw::GetScanLine(obj:IDirectDraw, buf[4])#8fd65a35	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::AddOverlayDirtyRect(obj:IDirectDrawSurface7, "00000000000000000000000000000000")#20c29244	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::ChangeUniquenessValue(obj:IDirectDrawSurface7)#2dbdf1c8	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::GetBltStatus(obj:IDirectDrawSurface7, 0x1)#e3607ca9	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::GetBltStatus(obj:IDirectDrawSurface7, 0x2)#ba71edee	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::GetFlipStatus(obj:IDirectDrawSurface7, 0x1)#cd4f15b4	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::GetFlipStatus(obj:IDirectDrawSurface7, 0x2)#57043c4b	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::GetLOD(obj:IDirectDrawSurface7, buf[4])#5dd7805d	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::GetUniquenessValue(obj:IDirectDrawSurface7, buf[4])#e5a3a787	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::Initialize(obj:IDirectDrawSurface7, 0x, 0x)#df2a1b93	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::PageLock(obj:IDirectDrawSurface7, 0x)#c5dc9094	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::PageUnlock(obj:IDirectDrawSurface7, 0x)#77da1153	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::SetLOD(obj:IDirectDrawSurface7, 0x)#68e4284f	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::SetOverlayPosition(obj:IDirectDrawSurface7, 0x, 0x)#05d9a392	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::UpdateOverlayDisplay(obj:IDirectDrawSurface7, 0x)#a22e27a7	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface7::UpdateOverlayZOrder(obj:IDirectDrawSurface7, 0x, 0x)#d02fc23c	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface::AddOverlayDirtyRect(obj:IDirectDrawSurface, "00000000000000000000000000000000")#41838890	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface::SetOverlayPosition(obj:IDirectDrawSurface, 0x, 0x)#f5651616	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface::UpdateOverlayDisplay(obj:IDirectDrawSurface, 0x)#d4acf26b	panicked: not yet implemented
+0567	ddraw!IDirectDrawSurface::UpdateOverlayZOrder(obj:IDirectDrawSurface, 0x, 0x)#75475aa2	panicked: not yet implemented
+0568	ddraw!IDirectDraw7::AddRef(obj:IDirectDraw7)#c3a2c427	result 1, Wine 2
+0568	ddraw!IDirectDraw::AddRef(obj:IDirectDraw)#d04cc479	result 1, Wine 2
+0568	ddraw!IDirectDrawPalette::AddRef(obj:IDirectDrawPalette)#50e8b5eb	result 1, Wine 2
+0569	ddraw!IDirectDrawSurface7::GetCaps(obj:IDirectDrawSurface7, buf[16])#71c8c091	buffer 0: 1c400000000000000000000000000000, Wine 40080000000000000000000000000000
+0569	ddraw!IDirectDrawSurface::GetCaps(obj:IDirectDrawSurface, buf[4])#20d73e88	buffer 0: 1c400000, Wine 40080000
+0570	ddraw!IDirectDrawSurface::Initialize(obj:IDirectDrawSurface, 0x, 0x)#2f3236dd	popped 16 bytes of arguments, Wine 12
+0570	ddraw!IDirectDrawSurface::Initialize(obj:IDirectDrawSurface, 0x, 0x)#2f3236dd	result 0, Wine 2289434629
+0571	ddraw!IDirectDrawPalette::Initialize(obj:IDirectDrawPalette, 0x, 0x, 0x)#80a575b8	result 0, Wine 2289434629
+0572	d3d9!IDirect3D9::RegisterSoftwareDevice(obj:IDirect3D9, 0x)#f6579102	result 2147500033, Wine 0
+0573	d3d9!IDirect3DCubeTexture9::GetAutoGenFilterType(obj:IDirect3DCubeTexture9)#7628b84e	result 2, Wine 0
+0573	d3d9!IDirect3DVolumeTexture9::GetAutoGenFilterType(obj:IDirect3DVolumeTexture9)#86096a60	result 2, Wine 0
+0573	d3d9!IDirect3DVolumeTexture9::SetAutoGenFilterType(obj:IDirect3DVolumeTexture9, 0x2)#7a5e54bf	result 0, Wine 2289436780

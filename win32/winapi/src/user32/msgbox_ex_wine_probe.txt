@@ -1,0 +1,6 @@
+# wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 7AFA0000: builtin
+msgbox_a ret=1 found=1
+msgbox_ex_0 ret=1 found=1
+msgbox_ex_409 ret=1 found=1
+msgbox_ex_407 ret=1 found=1

@@ -39,6 +39,12 @@ pub struct DC {
     pub bk_color: u32,
     pub bk_mode: i32,
     pub text_align: u32,
+    /// SetTextCharacterExtra's spacing, and SetTextJustification's extra pixels for each break
+    /// character with the remainder spread one by one over the first breaks. Wine: win32u/dc.c
+    /// set_initial_dc_state (all 0), font.c NtGdiSetTextJustification.
+    pub char_extra: i32,
+    pub break_extra: i32,
+    pub break_rem: i32,
     /// The window a window DC (GetDC, BeginPaint) draws into: drawing marks its pixels dirty.
     pub hwnd: u32,
 }
@@ -56,6 +62,9 @@ impl DC {
             bk_color: 0xffffff,
             bk_mode: super::text::OPAQUE,
             text_align: 0,
+            char_extra: 0,
+            break_extra: 0,
+            break_rem: 0,
             hwnd: 0,
         }
     }
