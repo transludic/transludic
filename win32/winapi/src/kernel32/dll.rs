@@ -324,6 +324,7 @@ fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
             return base;
         }
         // Wine: dlls/kernelbase/loader.c load_library: the loader's status as the last error.
+        // provenance: wine-informed dlls/kernelbase/loader.c load_library
         Some(Err(e)) => {
             log_lookup(lookup_line("LoadLibrary", None, filename, 0));
             super::set_last_error(e.win32_error());

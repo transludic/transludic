@@ -124,6 +124,7 @@ impl LoadError {
 
     /// The Win32 error LoadLibrary sets for it (Wine: dlls/ntdll/error.c maps the status:
     /// ERROR_MOD_NOT_FOUND, ERROR_DLL_INIT_FAILED).
+    // provenance: wine-data dlls/ntdll/error.c (the two status-to-error entries)
     pub fn win32_error(self) -> u32 {
         match self {
             LoadError::NotFound => 126,
@@ -274,6 +275,7 @@ fn ensure_init(
     };
     // Its imports attach first, in order; one that fails fails this load too (Wine:
     // process_attach, walk_node_dependencies), with no DllMain of this one run.
+    // provenance: wine-informed dlls/ntdll/loader.c process_attach walk_node_dependencies
     for dep in data.imports {
         if let Some(d) = find_by_name(dep) {
             if let Err(e) = ensure_init(ctx, d, at_start) {
