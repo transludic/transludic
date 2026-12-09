@@ -278,6 +278,9 @@ pub struct State {
     /// setting the device's state (Wine: device->recording, device->update_state).
     pub recording: Option<Box<StateBlock>>,
     pub palettes: HashMap<u32, [[u8; 4]; 256]>,
+    /// ddraw's screen palette (opaque) and the objects converted through it, as handed to the
+    /// backend (backend::set_screen_palette; issue 503).
+    pub screen_palette: Option<([[u8; 4]; 256], Vec<u32>)>,
     pub current_palette: u32,
     /// The last of SetFVF / SetVertexDeclaration was the declaration.
     pub use_decl: bool,

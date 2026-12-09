@@ -1221,8 +1221,6 @@ pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
     for e in opaque.iter_mut() {
         e[3] = 0xff;
     }
-    d3d9::lock().palettes.insert(0, opaque);
-    backend::set_palette(&opaque);
     let (primary, shown) = {
         let st = lock();
         (st.primary, st.shown)
@@ -1230,6 +1228,16 @@ pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
     let chain: Vec<u32> = surf(primary)
         .map(|p| std::iter::once(primary).chain(p.attached).collect())
         .unwrap_or_default();
+    // The screen's palette converts the primary chain only; a texture's palette stays its own
+    // (Wine: dlls/ddraw/surface.c ddraw_surface_set_palette sets the swapchain's palette for a
+    // primary, wined3d_swapchain_set_palette; issue 503).
+    let objs: Vec<u32> = chain
+        .iter()
+        .filter_map(|s| surf(*s))
+        .map(|s| s.obj)
+        .collect();
+    backend::set_screen_palette(&opaque, &objs);
+    d3d9::lock().screen_palette = Some((opaque, objs));
     for s in &chain {
         if surf(*s).is_some_and(|x| x.format == fmt::P8) {
             // Converted again at its next upload.

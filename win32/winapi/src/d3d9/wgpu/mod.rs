@@ -133,6 +133,9 @@ pub struct Gpu {
     decls: HashMap<u32, Vec<Element>>,
     vs_dcls: HashMap<u32, Vec<(u8, u8, u8)>>,
     palette: [[u8; 4]; 256],
+    /// The screen's palette and the objects converted through it (Backend::set_screen_palette).
+    screen_palette: [[u8; 4]; 256],
+    screen: Vec<u32>,
     window: (u32, u32),
     /// The vertex stages' position fixup for the current viewport (apply_view, wgsl::FIXUP).
     posfix: [f32; 4],
@@ -318,6 +321,8 @@ impl Gpu {
             decls: HashMap::default(),
             vs_dcls: HashMap::default(),
             palette: [[255; 4]; 256],
+            screen_palette: [[255; 4]; 256],
+            screen: Vec::new(),
             window: (w, h),
             posfix: [1.0, 1.0, 0.0, 0.0],
             array_of: HashMap::default(),
@@ -553,7 +558,12 @@ impl Gpu {
                 let mut all = Vec::new();
                 for z in 0..depth {
                     let src = &mem[po.data + z * slice..][..slice as usize];
-                    let px = format::convert(&f, src, pitch as usize, w, hgt, &self.palette);
+                    let palette = if self.screen.contains(&owner) {
+                        &self.screen_palette
+                    } else {
+                        &self.palette
+                    };
+                    let px = format::convert(&f, src, pitch as usize, w, hgt, palette);
                     if f.internal == format::GL_RGB8 {
                         for p in px.chunks_exact(3) {
                             all.extend_from_slice(&[p[0], p[1], p[2], 255]);
@@ -2342,6 +2352,13 @@ impl Backend for WebGpu {
 
     fn set_palette(entries: &[[u8; 4]; 256]) {
         with(|g| g.palette = *entries);
+    }
+
+    fn set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]) {
+        with(|g| {
+            g.screen_palette = *entries;
+            g.screen = screen.to_vec();
+        });
     }
 
     fn dump_surface(_ctx: &Context, _st: &mut State, _surface: u32, _label: &str) {}
