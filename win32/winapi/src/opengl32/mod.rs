@@ -1014,6 +1014,15 @@ pub fn wglGetProcAddress(ctx: &mut Context, name: u32) -> u32 {
         }
         return addr;
     }
+    // Wine: wgl.c wglGetProcAddress returns an entry point only when the current context
+    // supports it (its GL version and extension strings): the GL 1.x front's contexts are GL
+    // 1.1 with no GL extensions, so GL functions are NULL (1.1's own are opengl32 exports, never
+    // returned here); its WGL extensions (opengl32_core's WGL_EXTENSIONS, how a program reaches
+    // wglCreateContextAttribsARB) are given. A core context gets its GL 4.6 entry points.
+    if !crate::opengl32_core::active() && !name.starts_with("wgl") {
+        log::trace!("wglGetProcAddress({name}): not in a GL 1.1 context");
+        return 0;
+    }
     let addr = crate::opengl32_core::get_proc_address(&name);
     if addr == 0 {
         log::trace!("wglGetProcAddress({name}): not provided");

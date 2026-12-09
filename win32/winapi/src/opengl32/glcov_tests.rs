@@ -2057,3 +2057,23 @@ fn copy_context() {
     assert!(wglDeleteContext(ctx, c1));
     assert!(wglDeleteContext(ctx, c2));
 }
+
+/// Wine dlls/opengl32/wgl.c wglGetProcAddress: only what the current context supports. A GL
+/// 1.x front context is GL 1.1 without extensions: a GL 1.5 function (glIsBuffer, test_sharelists'
+/// OBJ_BUFFER probe), an unadvertised extension's and a GL 1.1 function (an opengl32 export)
+/// are all NULL.
+#[test]
+fn get_proc_address_in_a_gl11_context() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let name = SCRATCH + 0x100;
+    for n in [
+        "glIsBuffer",
+        "glActiveTextureARB",
+        "glBindBuffer",
+        "glClear",
+    ] {
+        put::<u8>(ctx, name, format!("{n}\0").as_bytes());
+        assert_eq!(wglGetProcAddress(ctx, name), 0, "{n}");
+    }
+}
