@@ -415,7 +415,7 @@ pub fn RegOpenKeyExA(
     hKey: HKEY,
     lpSubKey: u32, /* STR */
     _ulOptions: u32,
-    _samDesired: u32, /* REG_SAM_FLAGS */
+    samDesired: u32, /* REG_SAM_FLAGS */
     phkResult: HKEY,
 ) -> u32 /* WIN32_ERROR */ {
     let sub = if lpSubKey == 0 {
@@ -423,12 +423,28 @@ pub fn RegOpenKeyExA(
     } else {
         ctx.memory.read_str(lpSubKey)
     };
+    // provenance: wine-informed dlls/kernelbase/registry.c RegOpenKeyExW
+    // A root key with no subkey is itself; otherwise the open checks the access asked for:
+    // none at all (only the KEY_WOW64_* view bits) is ERROR_ACCESS_DENIED, as Wine 12's server
+    // answers (issue 0635, recorded by the wtrace oracle: access 0 -> 5, KEY_READ -> 0).
+    if sub.is_empty() && (0x8000_0000..=0x8000_0006).contains(&hKey) {
+        ctx.memory.write::<u32>(phkResult, hKey);
+        return 0;
+    }
+    const KEY_WOW64_MASK: u32 = 0x0300;
+    if samDesired & !KEY_WOW64_MASK == 0 {
+        ctx.memory.write::<u32>(phkResult, 0);
+        return 5; // ERROR_ACCESS_DENIED
+    }
     match registry::open(hKey, &sub) {
         Some(h) => {
             ctx.memory.write::<u32>(phkResult, h);
             0
         }
-        None => ERROR_FILE_NOT_FOUND,
+        None => {
+            ctx.memory.write::<u32>(phkResult, 0); // Wine: *retkey = NULL first
+            ERROR_FILE_NOT_FOUND
+        }
     }
 }
 
@@ -447,6 +463,19 @@ pub fn RegQueryValueExA(
     } else {
         ctx.memory.read_str(lpValueName)
     };
+    // provenance: wine-informed dlls/kernelbase/registry.c RegQueryValueExA
+    // Data without a count, or a reserved pointer, is ERROR_INVALID_PARAMETER; *type is
+    // REG_NONE and (without data) *count 0 before the lookup, so a missing value leaves
+    // them so (issue 0636).
+    if (lpData != 0 && lpcbData == 0) || _lpReserved != 0 {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    if lpType != 0 {
+        ctx.memory.write::<u32>(lpType, 0); // REG_NONE
+    }
+    if lpData == 0 && lpcbData != 0 {
+        ctx.memory.write::<u32>(lpcbData, 0);
+    }
     let Some((ty, data)) = registry::value(hKey, &name) else {
         return ERROR_FILE_NOT_FOUND;
     };

@@ -34,7 +34,7 @@ const INVALID_SET_FILE_POINTER: u32 = 0xFFFF_FFFF;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 
-const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
 /// The host directory that maps to the root of the C: drive: the process's
@@ -526,10 +526,10 @@ pub(super) fn create_file(
     let existed = opens_or_creates && host::fs::exists(&path);
     match opts.open(&path) {
         Ok(file) => {
-            if opens_or_creates {
-                // These succeed either way; the last error says whether the file was there.
-                super::set_last_error(if existed { 183 } else { 0 }); // ERROR_ALREADY_EXISTS
-            }
+            // provenance: wine-informed dlls/kernelbase/file.c CreateFileW
+            // Success sets the last error: ERROR_ALREADY_EXISTS when OPEN_ALWAYS or
+            // CREATE_ALWAYS found the file, else 0 (issue 0633).
+            super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
             let handle = lock().objects.add(Object::File(file));
             FILE_ACCESS
                 .lock()
@@ -884,10 +884,12 @@ fn find_data(entry: &FindEntry) -> WIN32_FIND_DATAA {
     let len = name.len().min(259);
     cFileName[..len].copy_from_slice(&name[..len]);
     WIN32_FIND_DATAA {
+        // provenance: wine-informed dlls/ntdll/unix/file.c get_file_info
+        // A regular file is FILE_ATTRIBUTE_ARCHIVE, as GetFileAttributes reports it (issue 0634).
         dwFileAttributes: if entry.is_dir {
             FILE_ATTRIBUTE_DIRECTORY
         } else {
-            FILE_ATTRIBUTE_NORMAL
+            FILE_ATTRIBUTE_ARCHIVE
         },
         ftCreationTime: [0; 2],
         ftLastAccessTime: [0; 2],
@@ -900,6 +902,30 @@ fn find_data(entry: &FindEntry) -> WIN32_FIND_DATAA {
         cAlternateFileName: [0; 14],
         _pad: [0; 2],
     }
+}
+
+// provenance: wine-informed dlls/kernelbase/file.c FindFirstFileExA
+/// Store a WIN32_FIND_DATAA as Wine's A functions do: the fixed fields, then cFileName and
+/// cAlternateFileName each converted with its terminator only (FILE_name_WtoA), so the
+/// caller's bytes after each NUL stay (issue 0634). False if the memory faults.
+fn write_find_data(ctx: &mut Context, addr: u32, data: &WIN32_FIND_DATAA) -> bool {
+    use zerocopy::IntoBytes;
+    let bytes = data.as_bytes();
+    let name_at = std::mem::offset_of!(WIN32_FIND_DATAA, cFileName);
+    let alt_at = std::mem::offset_of!(WIN32_FIND_DATAA, cAlternateFileName);
+    let upto_nul = |field: &[u8]| -> Vec<u8> {
+        let n = field
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(field.len().saturating_sub(1));
+        field.get(..=n).unwrap_or(field).to_vec()
+    };
+    let head = bytes.get(..name_at).unwrap_or(bytes);
+    let name = upto_nul(&data.cFileName);
+    let alt = upto_nul(&data.cAlternateFileName);
+    crate::guest::write_bytes(&mut ctx.memory, addr, head)
+        && crate::guest::write_bytes(&mut ctx.memory, addr.wrapping_add(name_at as u32), &name)
+        && crate::guest::write_bytes(&mut ctx.memory, addr.wrapping_add(alt_at as u32), &alt)
 }
 
 /// Match a DOS wildcard pattern (* and ?) against a name, ignoring case.
@@ -952,10 +978,7 @@ pub fn FindFirstFileA(
     };
     // Wine: dlls/kernelbase/file.c FindFirstFileExW stores *data (a bad pointer faults:
     // guest::bad_pointer).
-    if lpFindFileData
-        .write(&mut ctx.memory, find_data(first))
-        .is_none()
-    {
+    if !write_find_data(ctx, lpFindFileData.addr, &find_data(first)) {
         crate::guest::bad_pointer("FindFirstFileA", lpFindFileData.addr);
         return crate::HANDLE::invalid();
     }
@@ -1062,7 +1085,7 @@ pub fn FindNextFileA(
     find.index += 1;
     drop(kernel32);
     // Wine: dlls/kernelbase/file.c FindNextFileW stores *data (a bad pointer faults).
-    if lpFindFileData.write(&mut ctx.memory, data).is_none() {
+    if !write_find_data(ctx, lpFindFileData.addr, &data) {
         crate::guest::bad_pointer("FindNextFileA", lpFindFileData.addr);
         return false;
     }

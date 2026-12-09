@@ -2285,3 +2285,107 @@ fn global_memory_status_ex_covers_guest_memory() {
     assert!(ex(1) <= ex(0) && ex(3) <= ex(2));
     assert!(ex(2) >= ex(0), "the commit limit covers physical memory");
 }
+
+// provenance: clean (values recorded by running Wine 12: deusex-web
+// tools/wineprobe/kernel32_wtrace_0633_0636.c)
+/// Issues 0633-0636 (wtrace sequence replays), expected values recorded under Wine 12 by
+/// deusex-web tools/wineprobe/kernel32_wtrace_0633_0636.c (.wine.txt):
+/// - CreateFileA's success clears the last error, ERROR_ALREADY_EXISTS for OPEN_ALWAYS and
+///   CREATE_ALWAYS on an existing file;
+/// - FindFirstFileA reports a regular file as FILE_ATTRIBUTE_ARCHIVE and leaves the caller's
+///   bytes after cFileName's and cAlternateFileName's terminators;
+/// - RegOpenKeyExA with no access (or only KEY_WOW64_* bits) is ERROR_ACCESS_DENIED with a
+///   NULL key; a root with no subkey is the root itself;
+/// - RegQueryValueExA of a missing value sets *type REG_NONE (and *count 0 without data);
+///   data without a count is ERROR_INVALID_PARAMETER.
+#[test]
+fn wtrace_0633_0636() {
+    in_own_process(concat!(module_path!(), "::wtrace_0633_0636"), || {
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        let dir = own_dir("wtrace0633");
+        put_a(&mut ctx, 0x2000, b"a.txt\0");
+        let create = |ctx: &mut runtime::Context, access: u32, disp: CreationDisposition| {
+            set_last_error(0xdeadbeef);
+            let h = CreateFileA(
+                ctx,
+                Ptr::new(0x2000),
+                access,
+                0,
+                Ptr::new(0),
+                Ok(disp),
+                0,
+                0,
+            );
+            assert!(!h.is_invalid());
+            let err = last_error();
+            assert!(CloseHandle(ctx, h));
+            err
+        };
+        use CreationDisposition::*;
+        assert_eq!(create(&mut ctx, 0x4000_0000, CREATE_NEW), 0);
+        assert_eq!(create(&mut ctx, 0x8000_0000, OPEN_EXISTING), 0);
+        assert_eq!(create(&mut ctx, 0x4000_0000, TRUNCATE_EXISTING), 0);
+        assert_eq!(create(&mut ctx, 0x4000_0000, OPEN_ALWAYS), 183);
+        assert_eq!(create(&mut ctx, 0x4000_0000, CREATE_ALWAYS), 183);
+
+        put_a(&mut ctx, 0x2100, b"*.txt\0");
+        let fd = 0x3000u32;
+        put_a(&mut ctx, fd, &[0xcc; 320]);
+        let h = FindFirstFileA(&mut ctx, Ptr::new(0x2100), Ptr::new(fd));
+        assert!(!h.is_invalid());
+        assert_eq!(ctx.memory.read::<u32>(fd), 0x20); // FILE_ATTRIBUTE_ARCHIVE
+        let name = get_a(&ctx, fd + 44, 260);
+        assert_eq!(&name[..6], b"a.txt\0");
+        assert!(
+            name[6..].iter().all(|&b| b == 0xcc),
+            "bytes after the NUL kept"
+        );
+        assert_eq!(get_a(&ctx, fd + 44 + 260, 2), [0, 0xcc]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        use crate::advapi32::{RegOpenKeyExA, RegQueryValueExA};
+        put_a(&mut ctx, 0x2200, b"Software\0");
+        for sam in [0u32, 0x200, 0x100] {
+            ctx.memory.write::<u32>(0x2300, 0xdeadbeef);
+            assert_eq!(
+                RegOpenKeyExA(&mut ctx, 0x8000_0001, 0x2200, 0, sam, 0x2300),
+                5,
+                "{sam:#x}"
+            );
+            assert_eq!(ctx.memory.read::<u32>(0x2300), 0, "{sam:#x}: NULL key");
+        }
+        put_a(&mut ctx, 0x2400, b"\0");
+        for sub in [0x2400u32, 0] {
+            ctx.memory.write::<u32>(0x2300, 0xdeadbeef);
+            assert_eq!(RegOpenKeyExA(&mut ctx, 0x8000_0001, sub, 0, 0, 0x2300), 0);
+            assert_eq!(
+                ctx.memory.read::<u32>(0x2300),
+                0x8000_0001,
+                "the root itself"
+            );
+        }
+        // A missing value under an open key (HKCU itself: the registry file is empty here).
+        put_a(&mut ctx, 0x2500, b"NoSuchValue\0");
+        ctx.memory.write::<u32>(0x2600, 0xdeadbeef);
+        ctx.memory.write::<u32>(0x2604, 77);
+        assert_eq!(
+            RegQueryValueExA(&mut ctx, 0x8000_0001, 0x2500, 0, 0x2600, 0, 0x2604),
+            2
+        );
+        assert_eq!(ctx.memory.read::<u32>(0x2600), 0, "REG_NONE");
+        assert_eq!(ctx.memory.read::<u32>(0x2604), 0);
+        ctx.memory.write::<u32>(0x2600, 0xdeadbeef);
+        ctx.memory.write::<u32>(0x2604, 77);
+        assert_eq!(
+            RegQueryValueExA(&mut ctx, 0x8000_0001, 0x2500, 0, 0x2600, 0x2700, 0x2604),
+            2
+        );
+        assert_eq!(ctx.memory.read::<u32>(0x2600), 0, "REG_NONE");
+        assert_eq!(ctx.memory.read::<u32>(0x2604), 77);
+        assert_eq!(
+            RegQueryValueExA(&mut ctx, 0x8000_0001, 0x2500, 0, 0x2600, 0x2700, 0),
+            87
+        );
+    });
+}

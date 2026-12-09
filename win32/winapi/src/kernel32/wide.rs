@@ -296,10 +296,11 @@ pub(super) fn find_data_w(entry: &FindEntry) -> WIN32_FIND_DATAW {
         cFileName[i] = u;
     }
     WIN32_FIND_DATAW {
+        // A regular file is FILE_ATTRIBUTE_ARCHIVE, as GetFileAttributes reports it (issue 0634).
         dwFileAttributes: if entry.is_dir {
             FILE_ATTRIBUTE_DIRECTORY
         } else {
-            FILE_ATTRIBUTE_NORMAL
+            FILE_ATTRIBUTE_ARCHIVE
         },
         ftCreationTime: [0; 2],
         ftLastAccessTime: [0; 2],
