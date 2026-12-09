@@ -2,7 +2,7 @@
 
 ## Project layout
 
-- tc/: "theseus compiler", exe to Rust generator
+- tc/: the translator ("theseus compiler", from the project Utsushi began as), exe to Rust generator
 - out/: (mostly) generated exe code for a few test executables, the output of tc
 - runtime/: runtime x86 support for the generated programs
 - web/: web hosting implementation for running wasm output
@@ -13,7 +13,7 @@
 - dos/: (work in progress) DOS support
 - host/: the host environment (SDL or web), used by winapi and DOS
 
-The two halves of Theseus are:
+The two halves of Utsushi are:
 
 1. The `tc` compiler uses the PE loader to load a `.exe` file and generate
    source code under `out/`.

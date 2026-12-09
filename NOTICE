@@ -1,0 +1,20 @@
+Utsushi
+https://github.com/utsushiapp/utsushi
+
+Utsushi is a modified version of Theseus, by Evan Martin and the Theseus
+contributors (https://github.com/evmar/theseus), licensed under the Apache
+License, Version 2.0 (LICENSE).
+
+Utsushi began as a fork of Theseus, and its history before the fork is
+Theseus's history (the repository keeps it). Since the fork, files of
+Theseus in this repository have been modified, and files have been added;
+"git log" on a file shows what changed in it and when. The modified and the
+added files are distributed under the same licence, Apache License 2.0.
+
+Code from other projects keeps its own licence and notices:
+- third_party/libm: the Rust port of musl's libm (MIT; its LICENSE.txt).
+- dos/src/flat/opl3.rs: a Rust port of Aaron Giles's ymfm (BSD-3-Clause; the
+  notice is at the top of the file).
+- win32/winapi/src/msvcrt/printf.rs, qsort.rs, scanf.rs and parts of
+  string.rs: ports of FreeBSD libc (BSD-3-Clause; the notices are in the
+  files).
