@@ -81,6 +81,11 @@ pub struct ConstDesc {
     pub struct_members: u32,
     pub reserved: u16,
     pub members: Vec<ConstDesc>,
+    /// Where in the CTAB its name and default value are (D3DXCONSTANT_DESC Name and
+    /// DefaultValue point there), and D3DXCONSTANT_DESC Bytes: for ID3DXConstantTable.
+    pub name_offset: u32,
+    pub default_offset: Option<u32>,
+    pub bytes: u32,
 }
 
 fn rd(b: &[u8], off: usize) -> u32 {
@@ -125,7 +130,8 @@ fn bytes_of(w: &[u32]) -> Vec<u8> {
     w.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-/// Wine's parse_ctab_constant_type.
+/// Wine's parse_ctab_constant_type (dlls/d3dx9_36/shader.c): `offset` is the default value's
+/// offset in the CTAB, advanced past each leaf as Wine does.
 #[allow(clippy::too_many_arguments)]
 fn parse_ctab_type(
     ctab: &[u8],
@@ -133,18 +139,21 @@ fn parse_ctab_type(
     is_element: bool,
     index: u32,
     max_index: u32,
-    name: &str,
+    name_offset: u32,
     regset: u32,
+    offset: &mut Option<u32>,
 ) -> ConstDesc {
     let class = rd16(ctab, typeoff) as u32;
-    let ty = rd16(ctab, typeoff + 2) as u32;
-    let rows = rd16(ctab, typeoff + 4) as u32;
-    let columns = rd16(ctab, typeoff + 6) as u32;
-    let elements = rd16(ctab, typeoff + 8) as u32;
-    let struct_members = rd16(ctab, typeoff + 10) as u32;
-    let member_info = rd(ctab, typeoff + 12) as usize;
+    let ty = rd16(ctab, typeoff.wrapping_add(2)) as u32;
+    let rows = rd16(ctab, typeoff.wrapping_add(4)) as u32;
+    let columns = rd16(ctab, typeoff.wrapping_add(6)) as u32;
+    let elements = rd16(ctab, typeoff.wrapping_add(8)) as u32;
+    let struct_members = rd16(ctab, typeoff.wrapping_add(10)) as u32;
+    let member_info = rd(ctab, typeoff.wrapping_add(12)) as usize;
     let mut c = ConstDesc {
-        name: name.to_string(),
+        name: str_at(ctab, name_offset as usize),
+        name_offset,
+        default_offset: *offset,
         register_set: regset,
         register_index: index,
         class,
@@ -155,7 +164,8 @@ fn parse_ctab_type(
         struct_members,
         ..Default::default()
     };
-    let mut size: u32 = 0;
+    // Wine's WORD size: register counts wrap at 16 bits as Wine's do.
+    let mut size: u16 = 0;
     let count = if elements > 1 && !is_element {
         elements
     } else if class == PC_STRUCT && struct_members != 0 {
@@ -165,38 +175,68 @@ fn parse_ctab_type(
     };
     if count != 0 {
         for i in 0..count.min(4096) {
+            // Wine's WORD index.
+            let sub_index = index.wrapping_add(u32::from(size)) & 0xffff;
             let m = if class == PC_STRUCT && !(elements > 1 && !is_element) {
-                let mi = member_info + 8 * i as usize;
-                let mname = str_at(ctab, rd(ctab, mi) as usize);
+                let mi = member_info.wrapping_add(8usize.wrapping_mul(i as usize));
                 parse_ctab_type(
                     ctab,
-                    rd(ctab, mi + 4) as usize,
+                    rd(ctab, mi.wrapping_add(4)) as usize,
                     false,
-                    index + size,
+                    sub_index,
                     max_index,
-                    &mname,
+                    rd(ctab, mi),
                     regset,
+                    offset,
                 )
             } else {
-                parse_ctab_type(ctab, typeoff, true, index + size, max_index, name, regset)
+                parse_ctab_type(
+                    ctab,
+                    typeoff,
+                    true,
+                    sub_index,
+                    max_index,
+                    name_offset,
+                    regset,
+                    offset,
+                )
             };
-            size += m.register_count;
+            size = size.wrapping_add(m.register_count as u16);
             c.members.push(m);
         }
     } else {
-        size = columns * rows;
+        size = columns.wrapping_mul(rows) as u16;
+        let mut offsetdiff = columns.wrapping_mul(rows);
         match regset {
             RS_FLOAT4 | RS_INT4 => match class {
-                PC_VECTOR => size = 1,
-                PC_MATRIX_ROWS => size = rows,
-                PC_MATRIX_COLUMNS => size = columns,
+                PC_VECTOR => {
+                    size = 1;
+                    offsetdiff = rows.wrapping_mul(4);
+                }
+                PC_SCALAR => offsetdiff = rows.wrapping_mul(4),
+                PC_MATRIX_ROWS => {
+                    offsetdiff = rows.wrapping_mul(4);
+                    size = rows as u16;
+                }
+                PC_MATRIX_COLUMNS => {
+                    offsetdiff = columns.wrapping_mul(4);
+                    size = columns as u16;
+                }
                 _ => {}
             },
             RS_SAMPLER => size = 1,
             _ => {}
         }
+        // Wine's WORD offsetdiff, in bytes.
+        if let Some(o) = offset.as_mut() {
+            *o = o.wrapping_add(u32::from(offsetdiff as u16).wrapping_mul(4));
+        }
     }
-    c.register_count = max_index.saturating_sub(index).min(size);
+    c.register_count = max_index.saturating_sub(index).min(u32::from(size));
+    c.bytes = 4u32
+        .wrapping_mul(c.elements)
+        .wrapping_mul(rows)
+        .wrapping_mul(columns);
     c
 }
 
@@ -207,25 +247,33 @@ pub fn parse_ctab(words: &[u32]) -> Option<Vec<ConstDesc>> {
     if rd(&ctab, 0) != 28 {
         return None;
     }
-    let constants = rd(&ctab, 12);
-    let info = rd(&ctab, 16) as usize;
+    Some(parse_ctab_constants(&ctab))
+}
+
+/// The constants of a CTAB (its D3DXSHADER_CONSTANTTABLE header checked by the caller).
+/// Wine: dlls/d3dx9_36/shader.c D3DXGetShaderConstantTableEx (the constant loop).
+pub fn parse_ctab_constants(ctab: &[u8]) -> Vec<ConstDesc> {
+    let constants = rd(ctab, 12);
+    let info = rd(ctab, 16) as usize;
     let mut out = Vec::new();
     for i in 0..constants.min(4096) {
-        let ci = info + 20 * i as usize;
-        let name = str_at(&ctab, rd(&ctab, ci) as usize);
-        let regset = rd16(&ctab, ci + 4) as u32;
-        let regindex = rd16(&ctab, ci + 6) as u32;
-        let regcount = rd16(&ctab, ci + 8) as u32;
-        let reserved = rd16(&ctab, ci + 10);
-        let typeinfo = rd(&ctab, ci + 12) as usize;
+        let ci = info.wrapping_add(20usize.wrapping_mul(i as usize));
+        let regset = rd16(ctab, ci.wrapping_add(4)) as u32;
+        let regindex = rd16(ctab, ci.wrapping_add(6)) as u32;
+        let regcount = rd16(ctab, ci.wrapping_add(8)) as u32;
+        let reserved = rd16(ctab, ci.wrapping_add(10));
+        let typeinfo = rd(ctab, ci.wrapping_add(12)) as usize;
+        let mut offset = Some(rd(ctab, ci.wrapping_add(16))).filter(|o| *o != 0);
         let mut c = parse_ctab_type(
-            &ctab,
+            ctab,
             typeinfo,
             false,
             regindex,
-            regindex + regcount,
-            &name,
+            // Wine's WORD max_index.
+            regindex.wrapping_add(regcount) & 0xffff,
+            rd(ctab, ci),
             regset,
+            &mut offset,
         );
         if regset == RS_INT4 {
             c.register_count = regcount;
@@ -233,7 +281,7 @@ pub fn parse_ctab(words: &[u32]) -> Option<Vec<ConstDesc>> {
         c.reserved = reserved;
         out.push(c);
     }
-    Some(out)
+    out
 }
 
 #[derive(Clone, Debug)]

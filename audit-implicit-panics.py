@@ -401,10 +401,7 @@ def clippy_findings(paths, src_root, prefix="win32/winapi/src/"):
                 # Division by a constant can't panic (it only rounds): plain arithmetic.
                 if cat == "div" and all(safe_divisor(d) for d in divisors(text)):
                     cat = "arith"
-                # Guest memory at a guest pointer: out of range, Windows faults too (an access
-                # violation); ranked low, apart from computed lengths (sub-feeds, slice-api).
-                if cat in ("index", "slice") and re.match(r"(ctx\.)?(memory|mem)\s*\[", text):
-                    cat = "guest-mem"
+                cat = guest_cat(cat, text)
                 key = (rel, sp["line_start"], sp["column_start"])
                 prev = found.get(key)
                 if prev is None or WEIGHT[cat] > WEIGHT[prev[0]]:
@@ -413,6 +410,24 @@ def clippy_findings(paths, src_root, prefix="win32/winapi/src/"):
 
 
 # ---- ranking and the gate ---------------------------------------------------------------------
+
+
+# A length that can't be the guest's: a literal, a CONSTANT or a size_of.
+LITERAL_LEN = re.compile(r"^\s*\.\.=?\s*(\d+(usize|u32)?|[A-Z][A-Z0-9_]*|(std::mem::|mem::)?size_of::<[^>]+>\(\))\s*$")
+
+
+def guest_cat(cat, text):
+    """Guest memory at a guest pointer (memory[p], memory[p..]): out of range, Windows faults
+    too (an access violation), so "guest-mem", ranked low. A second range whose length isn't a
+    literal (memory[p..][..n]) is a slice by a computed or guest-returned length, which Windows
+    doesn't fault on the same way (issue 0462: d3dx9 open_include's ID3DXInclude::Open byte
+    count): "slice"."""
+    if cat not in ("index", "slice") or not re.match(r"(ctx\.)?(memory|mem)\s*\[", text):
+        return cat
+    m = re.search(r"\]\s*\[([^\[\]]*)\]\s*$", text)
+    if m and not LITERAL_LEN.match(m.group(1)):
+        return "slice"
+    return "guest-mem"
 
 
 def unwrap_weight(line):
