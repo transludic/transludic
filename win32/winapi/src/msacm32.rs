@@ -141,8 +141,14 @@ fn read_wfx(ctx: &Context, p: u32) -> Option<adpcm::Wfx> {
             a
         }
     };
-    let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
-    let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let u16_at = |i: usize| match b.get(i..) {
+        Some([x, y, ..]) => u16::from_le_bytes([*x, *y]),
+        _ => 0,
+    };
+    let u32_at = |i: usize| match b.get(i..) {
+        Some([w, x, y, z, ..]) => u32::from_le_bytes([*w, *x, *y, *z]),
+        _ => 0,
+    };
     let mut w = adpcm::Wfx {
         tag: u16_at(0),
         channels: u16_at(2),
@@ -283,10 +289,10 @@ pub fn acmStreamSize(
 /// structure, and that it was prepared.
 fn prepared_header(ctx: &Context, has: u32, pash: u32) -> Result<Stream, u32> {
     let st = stream(has).ok_or(MMSYSERR_INVALHANDLE)?;
-    if pash == 0 || ctx.memory.read::<u32>(pash + H_CBSTRUCT) < HEADER_SIZE {
+    if pash == 0 || ctx.memory.read::<u32>(pash.wrapping_add(H_CBSTRUCT)) < HEADER_SIZE {
         return Err(MMSYSERR_INVALPARAM);
     }
-    if ctx.memory.read::<u32>(pash + H_STATUS) & STATUSF_PREPARED == 0 {
+    if ctx.memory.read::<u32>(pash.wrapping_add(H_STATUS)) & STATUSF_PREPARED == 0 {
         return Err(ACMERR_UNPREPARED);
     }
     Ok(st)
@@ -294,7 +300,7 @@ fn prepared_header(ctx: &Context, has: u32, pash: u32) -> Result<Stream, u32> {
 
 /// ACM_ValidatePointers: the buffers are the prepared ones, no longer than prepared.
 fn pointers_unchanged(ctx: &Context, pash: u32) -> bool {
-    let r = |o: u32| ctx.memory.read::<u32>(pash + o);
+    let r = |o: u32| ctx.memory.read::<u32>(pash.wrapping_add(o));
     r(H_PREPSRC) == r(H_PBSRC)
         && r(H_PREPSRCLEN) >= r(H_CBSRC)
         && r(H_PREPDST) == r(H_PBDST)
@@ -311,13 +317,13 @@ pub fn acmStreamPrepareHeader(ctx: &mut Context, has: u32, pash: u32, fdwPrepare
     let Some(st) = stream(has) else {
         return MMSYSERR_INVALHANDLE;
     };
-    if pash == 0 || ctx.memory.read::<u32>(pash + H_CBSTRUCT) < HEADER_SIZE {
+    if pash == 0 || ctx.memory.read::<u32>(pash.wrapping_add(H_CBSTRUCT)) < HEADER_SIZE {
         return MMSYSERR_INVALPARAM;
     }
     if fdwPrepare != 0 {
         return MMSYSERR_INVALFLAG;
     }
-    let src_len = ctx.memory.read::<u32>(pash + H_CBSRC);
+    let src_len = ctx.memory.read::<u32>(pash.wrapping_add(H_CBSRC));
     if src_len < st.src.align as u32 {
         return if src_len != 0 {
             ACMERR_NOTPOSSIBLE
@@ -325,11 +331,12 @@ pub fn acmStreamPrepareHeader(ctx: &mut Context, has: u32, pash: u32, fdwPrepare
             MMSYSERR_INVALPARAM
         };
     }
-    let status = (ctx.memory.read::<u32>(pash + H_STATUS) & !STATUSF_INQUEUE) | STATUSF_PREPARED;
+    let status =
+        (ctx.memory.read::<u32>(pash.wrapping_add(H_STATUS)) & !STATUSF_INQUEUE) | STATUSF_PREPARED;
     let (pb_src, pb_dst, cb_dst) = (
-        ctx.memory.read::<u32>(pash + H_PBSRC),
-        ctx.memory.read::<u32>(pash + H_PBDST),
-        ctx.memory.read::<u32>(pash + H_CBDST),
+        ctx.memory.read::<u32>(pash.wrapping_add(H_PBSRC)),
+        ctx.memory.read::<u32>(pash.wrapping_add(H_PBDST)),
+        ctx.memory.read::<u32>(pash.wrapping_add(H_CBDST)),
     );
     for (o, v) in [
         (H_FDWCONVERT, fdwPrepare),
@@ -344,7 +351,7 @@ pub fn acmStreamPrepareHeader(ctx: &mut Context, has: u32, pash: u32, fdwPrepare
         (H_PREPDST, pb_dst),
         (H_PREPDSTLEN, cb_dst),
     ] {
-        ctx.memory.write::<u32>(pash + o, v);
+        ctx.memory.write::<u32>(pash.wrapping_add(o), v);
     }
     0
 }
@@ -359,13 +366,14 @@ pub fn acmStreamConvert(ctx: &mut Context, has: u32, pash: u32, fdwConvert: u32)
         Ok(st) => st,
         Err(e) => return e,
     };
-    ctx.memory.write::<u32>(pash + H_CBSRCUSED, 0);
-    ctx.memory.write::<u32>(pash + H_CBDSTUSED, 0);
+    ctx.memory.write::<u32>(pash.wrapping_add(H_CBSRCUSED), 0);
+    ctx.memory.write::<u32>(pash.wrapping_add(H_CBDSTUSED), 0);
     if !pointers_unchanged(ctx, pash) {
         return MMSYSERR_INVALPARAM;
     }
-    ctx.memory.write::<u32>(pash + H_FDWCONVERT, fdwConvert);
-    let r = |o: u32| ctx.memory.read::<u32>(pash + o);
+    ctx.memory
+        .write::<u32>(pash.wrapping_add(H_FDWCONVERT), fdwConvert);
+    let r = |o: u32| ctx.memory.read::<u32>(pash.wrapping_add(o));
     let (pb_src, cb_src, pb_dst, cb_dst) = (r(H_PBSRC), r(H_CBSRC), r(H_PBDST), r(H_CBDST));
     let Some(src) = crate::guest::bytes(&ctx.memory, pb_src, cb_src as usize).map(<[u8]>::to_vec)
     else {
@@ -376,7 +384,11 @@ pub fn acmStreamConvert(ctx: &mut Context, has: u32, pash: u32, fdwConvert: u32)
         Codec::Adpcm => adpcm::decode(&st.src, &st.dst, &src, cb_dst),
         Codec::Copy => {
             let align = (st.src.align as u32).max(1);
-            let n = (cb_src / align).min(cb_dst / align) * align;
+            let blocks = cb_src
+                .checked_div(align)
+                .unwrap_or(0)
+                .min(cb_dst.checked_div(align).unwrap_or(0));
+            let n = blocks.saturating_mul(align);
             let out = src.get(..n as usize).unwrap_or(&[]).to_vec();
             (n, n, out)
         }
@@ -385,10 +397,12 @@ pub fn acmStreamConvert(ctx: &mut Context, has: u32, pash: u32, fdwConvert: u32)
         crate::guest::bad_pointer("acmStreamConvert", pb_dst);
         return MMSYSERR_INVALPARAM;
     }
-    ctx.memory.write::<u32>(pash + H_CBSRCUSED, used_src);
-    ctx.memory.write::<u32>(pash + H_CBDSTUSED, used_dst);
-    let status = ctx.memory.read::<u32>(pash + H_STATUS) | STATUSF_DONE;
-    ctx.memory.write::<u32>(pash + H_STATUS, status);
+    ctx.memory
+        .write::<u32>(pash.wrapping_add(H_CBSRCUSED), used_src);
+    ctx.memory
+        .write::<u32>(pash.wrapping_add(H_CBDSTUSED), used_dst);
+    let status = ctx.memory.read::<u32>(pash.wrapping_add(H_STATUS)) | STATUSF_DONE;
+    ctx.memory.write::<u32>(pash.wrapping_add(H_STATUS), status);
     0
 }
 
@@ -404,9 +418,11 @@ pub fn acmStreamUnprepareHeader(ctx: &mut Context, has: u32, pash: u32, fdwUnpre
     if !pointers_unchanged(ctx, pash) {
         return MMSYSERR_INVALPARAM;
     }
-    ctx.memory.write::<u32>(pash + H_FDWCONVERT, fdwUnprepare);
-    let status = ctx.memory.read::<u32>(pash + H_STATUS) & !(STATUSF_INQUEUE | STATUSF_PREPARED);
-    ctx.memory.write::<u32>(pash + H_STATUS, status);
+    ctx.memory
+        .write::<u32>(pash.wrapping_add(H_FDWCONVERT), fdwUnprepare);
+    let status =
+        ctx.memory.read::<u32>(pash.wrapping_add(H_STATUS)) & !(STATUSF_INQUEUE | STATUSF_PREPARED);
+    ctx.memory.write::<u32>(pash.wrapping_add(H_STATUS), status);
     0
 }
 

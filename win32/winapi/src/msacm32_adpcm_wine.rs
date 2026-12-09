@@ -83,8 +83,11 @@ fn known(w: &Wfx) -> bool {
     match w.tag {
         WAVE_FORMAT_PCM => {
             ch_ok
-                && w.avg as u64 == 2 * w.rate as u64 * w.channels as u64
-                && w.align == 2 * w.channels
+                && w.avg as u64
+                    == (w.rate as u64)
+                        .wrapping_mul(2)
+                        .wrapping_mul(w.channels as u64)
+                && w.align == w.channels.wrapping_mul(2)
                 && w.bits == 16
         }
         _ => ch_ok && w.bits == 4 && w.cb_size == 32,
@@ -112,7 +115,12 @@ pub fn open(src: &Wfx, dst: &Wfx) -> Result<(), u32> {
 /// output length (rounding a partial block up), true an output length to the source length.
 pub fn stream_size(src: &Wfx, dst: &Wfx, destination: bool, len: u32) -> Result<u32, u32> {
     let ch = src.channels.max(1) as u32;
-    let spb = ((src.align as u32 * 2 / ch).wrapping_sub(12)) & 0xffff;
+    let spb = ((src.align as u32)
+        .wrapping_mul(2)
+        .checked_div(ch)
+        .unwrap_or(0)
+        .wrapping_sub(12))
+        & 0xffff;
     let src_align = src.align as u32;
     let dst_align = dst.align as u32;
     if destination {
@@ -127,8 +135,8 @@ pub fn stream_size(src: &Wfx, dst: &Wfx, destination: bool, len: u32) -> Result<
         if nblocks == 0 {
             return Err(ACMERR_NOTPOSSIBLE);
         }
-        if len % src_align != 0 {
-            nblocks += 1;
+        if len.checked_rem(src_align).unwrap_or(0) != 0 {
+            nblocks = nblocks.saturating_add(1);
         }
         Ok(nblocks.wrapping_mul(dst_align).wrapping_mul(spb))
     }
@@ -147,18 +155,19 @@ impl Channel {
     /// noise decode as Wine decodes them instead of panicking.
     fn nibble(&mut self, nibble: u8) -> i32 {
         let n = nibble as i32;
-        let signed = if n & 8 != 0 { n - 16 } else { n };
+        let signed = if n & 8 != 0 { n.wrapping_sub(16) } else { n };
         let predicted = self
             .sample1
             .wrapping_mul(self.coef.0)
             .wrapping_add(self.sample2.wrapping_mul(self.coef.1))
-            / 256;
+            .wrapping_div(256);
         let sample = predicted
             .wrapping_add(signed.wrapping_mul(self.idelta))
             .clamp(-32768, 32767);
         self.sample2 = self.sample1;
         self.sample1 = sample;
-        self.idelta = (MS_DELTA[(nibble & 15) as usize].wrapping_mul(self.idelta) / 256).max(16);
+        let delta = MS_DELTA.get((nibble & 15) as usize).copied().unwrap_or(230);
+        self.idelta = delta.wrapping_mul(self.idelta).wrapping_div(256).max(16);
         sample
     }
 }
@@ -166,7 +175,7 @@ impl Channel {
 fn r16(b: &[u8], at: usize) -> i32 {
     i16::from_le_bytes([
         b.get(at).copied().unwrap_or(0),
-        b.get(at + 1).copied().unwrap_or(0),
+        b.get(at.saturating_add(1)).copied().unwrap_or(0),
     ]) as i32
 }
 
@@ -205,7 +214,10 @@ pub fn decode(src_fmt: &Wfx, dst_fmt: &Wfx, src: &[u8], dst_len: u32) -> (u32, u
             log::warn!("msacm32: invalid ADPCM data (predictor > 6), stopping conversion");
             break;
         }
-        let coef = |i: usize| COEF[b.get(i).map_or(0, |&p| p as usize).min(6)];
+        let coef = |i: usize| {
+            let p = b.get(i).map_or(0, |&p| p as usize);
+            COEF.get(p).copied().unwrap_or((256, 0))
+        };
         if stereo {
             let mut l = Channel {
                 coef: coef(0),
@@ -229,7 +241,7 @@ pub fn decode(src_fmt: &Wfx, dst_fmt: &Wfx, src: &[u8], dst_len: u32) -> (u32, u
                 put(&mut out, s, bits);
                 let s = r.nibble(byte & 15);
                 put(&mut out, s, bits);
-                p += 1;
+                p = p.saturating_add(1);
             }
         } else {
             let mut c = Channel {
@@ -249,12 +261,12 @@ pub fn decode(src_fmt: &Wfx, dst_fmt: &Wfx, src: &[u8], dst_len: u32) -> (u32, u
                 put(&mut out, s, bits);
                 let s = c.nibble(byte & 15);
                 put(&mut out, s, bits);
-                p += 1;
-                n -= 2;
+                p = p.saturating_add(1);
+                n = n.saturating_sub(2);
             }
         }
-        at += align as usize;
-        nblock -= 1;
+        at = at.saturating_add(align as usize);
+        nblock = nblock.saturating_sub(1);
     }
     (nsrc, ndst, out)
 }

@@ -240,7 +240,10 @@ pub fn gethostname(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
         "ws2_32",
         "gethostname: \"localhost\", not the machine's name (Wine names the host)"
     );
-    ctx.memory[name..][..HOST.len()].copy_from_slice(HOST);
+    if !crate::guest::write_bytes(&mut ctx.memory, name, HOST) {
+        crate::guest::bad_pointer("gethostname", name);
+        return fail_with(WSAEFAULT);
+    }
     0
 }
 /// gethostbyname: NULL, WSANOTINITIALISED (no lookup before WSAStartup).
@@ -537,45 +540,47 @@ fn address_part(s: &[u8]) -> Option<(u32, &[u8])> {
         .iter()
         .take_while(|c| (**c as char).is_digit(radix))
         .count();
-    let v = digits[..n].iter().fold(0u32, |v, &c| {
+    let (number, rest) = digits.split_at_checked(n)?;
+    let v = number.iter().fold(0u32, |v, &c| {
         let d = (c as char).to_digit(radix).unwrap_or(0);
         v.checked_mul(radix)
             .and_then(|v| v.checked_add(d))
             .unwrap_or(u32::MAX)
     });
-    Some((v, &digits[n..]))
+    Some((v, rest))
 }
 
 fn parse_ipv4(mut s: &[u8]) -> Option<u32> {
     if s == b" " {
         return Some(0);
     }
-    let mut parts = [0u32; 4];
-    let mut n = 0;
+    let mut parts: Vec<u32> = Vec::with_capacity(4);
     loop {
         let (v, rest) = address_part(s)?;
-        parts[n] = v;
-        n += 1;
-        match rest.first() {
+        parts.push(v);
+        match rest.split_first() {
             None => break,
-            Some(c) if matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') => break,
-            Some(b'.') if n < 4 => s = &rest[1..],
+            Some((c, _)) if matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') => break,
+            Some((b'.', after)) if parts.len() < 4 => s = after,
             Some(_) => return None,
         }
     }
-    // The last part fills the bytes the missing parts leave.
-    let last = parts[n - 1];
-    let limit = [u32::MAX, 0xff_ffff, 0xffff, 0xff][n - 1];
-    if last > limit || parts[..n - 1].iter().any(|&p| p > 0xff) {
+    // The last part fills the bytes the missing parts leave: "a" 32 bits, "a.b" 24, "a.b.c"
+    // 16, "a.b.c.d" 8; the parts before it are a byte each.
+    let (&last, head) = parts.split_last()?;
+    let limit = u32::MAX
+        .checked_shr(8u32.saturating_mul(head.len() as u32))
+        .unwrap_or(0);
+    if last > limit || head.iter().any(|&p| p > 0xff) {
         return None;
     }
-    let mut bytes = [0u8; 4];
-    for (i, &p) in parts[..n - 1].iter().enumerate() {
-        bytes[i] = p as u8;
-    }
     let tail = last.to_be_bytes();
-    bytes[n - 1..].copy_from_slice(&tail[n - 1..]);
-    Some(u32::from_le_bytes(bytes))
+    let bytes: Vec<u8> = head
+        .iter()
+        .map(|&p| p as u8)
+        .chain(tail.iter().copied().skip(head.len()))
+        .collect();
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
 }
 
 #[win32_derive::dllexport]
