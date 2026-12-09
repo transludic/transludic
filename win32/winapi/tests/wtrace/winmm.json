@@ -1,0 +1,11 @@
+{
+  "oracle": "wine-12.0-rc1",
+  "driver": "null (headless)",
+  "date": "2026-12-08",
+  "generator": "deusex-web tools/wtrace/wtrace.py oracle",
+  "calls": [
+    {"fn":"winmm!auxGetNumDevs","bufs":[],"slots":[],"games":1,"conv":"stdcall","ret":"u32","wine":{"pop":0,"err":"x","ret":0}},
+    {"fn":"winmm!auxSetVolume","bufs":[],"slots":[["u","ffffffff"],["u","80008000"]],"games":1,"conv":"stdcall","ret":"u32","wine":{"pop":8,"err":"x","ret":5}},
+    {"fn":"winmm!auxSetVolume","bufs":[],"slots":[["u","ffffffff"],["u","00000000"]],"games":1,"conv":"stdcall","ret":"u32","wine":{"pop":8,"err":"x","ret":5}}
+  ]
+}
