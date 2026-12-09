@@ -388,6 +388,8 @@ pub fn export_min_version(func: &str) -> u32 {
         "_set_invalid_parameter_handler" | "_get_invalid_parameter_handler" => 80,
         "_set_security_error_handler" | "__security_error_handler" => 70,
         "__get_current_locale" | "__free_locale" => 80,
+        "_set_purecall_handler" => 71,
+        "_get_purecall_handler" => 80,
         _ => 0,
     }
 }

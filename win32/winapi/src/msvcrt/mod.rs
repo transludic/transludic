@@ -25,6 +25,8 @@ mod batch6_tests;
 mod batch7_tests;
 #[cfg(test)]
 mod batch8_tests;
+#[cfg(test)]
+mod batch9_tests;
 mod cxx;
 mod heap;
 mod locale;
@@ -125,6 +127,8 @@ struct State {
     security_error_handler: u32,
     /// The handles of threads _beginthread started, by thread id, for _endthread to close.
     beginthread_handles: HashMap<u32, u32>,
+    /// _set_purecall_handler's handler.
+    purecall_handler: u32,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.

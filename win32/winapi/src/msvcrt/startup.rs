@@ -251,14 +251,6 @@ pub fn __dllonexit(ctx: &mut Context, func: u32, start: u32, end: u32) -> u32 {
     func
 }
 
-/// A pure virtual function was called: runtime error R6025.
-// Wine: dlls/msvcrt/exit.c _purecall: the handler _set_purecall_handler installed (msvcr71 and
-// later; msvcrt.dll has none), then _amsg_exit(25).
-#[win32_derive::dllexport(cdecl)]
-pub fn _purecall(ctx: &mut Context) {
-    _amsg_exit(ctx, 25);
-}
-
 /// Run the atexit/_onexit functions, last registered first.
 fn run_onexit(ctx: &mut Context) {
     loop {
@@ -344,6 +336,39 @@ pub fn _amsg_exit(ctx: &mut Context, errnum: i32) {
     // Wine: dlls/msvcrt/exit.c _amsg_exit ends with _aexit_rtn(255), _exit: ExitProcess (which
     // reports the exit, as `exit` does).
     crate::kernel32::ExitProcess(ctx, 255);
+}
+
+/// _purecall: a call through a pure virtual function's slot. Calls the handler
+/// _set_purecall_handler installed, if any, then ends the process with _amsg_exit(25)
+/// ("runtime error R6025", exit code 255).
+// provenance: wine-informed dlls/msvcrt/exit.c _purecall
+// Wine: dlls/msvcrt/exit.c _purecall (purecall_handler() if set, then _amsg_exit(25))
+// (tools/wineprobe/msvcrt_purecall).
+#[win32_derive::dllexport(cdecl)]
+pub fn _purecall(ctx: &mut Context) {
+    let handler = state().purecall_handler;
+    if handler != 0 {
+        call_cdecl(ctx, handler, &[]);
+    }
+    _amsg_exit(ctx, 25);
+}
+
+/// _set_purecall_handler (msvcr71 and later): install _purecall's handler, returning the
+/// previous one.
+// provenance: wine-informed dlls/msvcrt/exit.c _set_purecall_handler
+// Wine: dlls/msvcrt/exit.c _set_purecall_handler (_MSVCR_VER >= 71; pe-interp exports it only
+// there: exported_in) (tools/wineprobe/msvcrt_purecall).
+#[win32_derive::dllexport(cdecl)]
+pub fn _set_purecall_handler(_ctx: &mut Context, handler: u32) -> u32 {
+    std::mem::replace(&mut state().purecall_handler, handler)
+}
+
+/// _get_purecall_handler (msvcr80 and later).
+// provenance: wine-informed dlls/msvcrt/exit.c _get_purecall_handler
+// Wine: dlls/msvcrt/exit.c _get_purecall_handler (_MSVCR_VER >= 80).
+#[win32_derive::dllexport(cdecl)]
+pub fn _get_purecall_handler(_ctx: &mut Context) -> u32 {
+    state().purecall_handler
 }
 
 /// x64 SEH language handler of `__try` scopes (named by .xdata unwind info). It is only reached
