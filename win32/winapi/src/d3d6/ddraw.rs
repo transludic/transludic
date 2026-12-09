@@ -990,6 +990,9 @@ pub mod IDirectDrawSurface4 {
     #[win32_derive::dllexport]
     pub fn AddAttachedSurface(_ctx: &mut Context, this: u32, attachment: u32) -> u32 {
         note("IDirectDrawSurface4::AddAttachedSurface");
+        // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface
+        // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface (a Z buffer on a device's target
+        // becomes its depth buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
         let added = {
             let mut st = lock();

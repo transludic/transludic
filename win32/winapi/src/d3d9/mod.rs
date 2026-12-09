@@ -1867,7 +1867,7 @@ fn out_bytecode(ctx: &mut Context, blob: &[u8], data: u32, size: u32) -> u32 {
 /// d3d9_vertex_declaration_GetDeclaration: *count is always written; the elements are copied
 /// when `elements` isn't NULL (no size check, as Wine's).
 fn out_elements(ctx: &mut Context, blob: &[u8], elements: u32, count: u32) -> u32 {
-    let n = (blob.len() / 8) as u32;
+    let n = (blob.len() >> 3) as u32; // 8-byte D3DVERTEXELEMENT9s
     if count == 0 || !crate::guest::write_bytes(&mut ctx.memory, count, &n.to_le_bytes()) {
         return D3DERR_INVALIDCALL;
     }
@@ -7056,6 +7056,8 @@ pub mod IDirect3DVertexDeclaration9 {
     #[win32_derive::dllexport]
     pub fn GetDeclaration(ctx: &mut Context, this: u32, a0: u32, pNumElements: u32) -> u32 {
         note("IDirect3DVertexDeclaration9::GetDeclaration");
+        // provenance: wine-informed dlls/d3d9/vertexdeclaration.c d3d9_vertex_declaration_GetDeclaration
+        // Wine: dlls/d3d9/vertexdeclaration.c d3d9_vertex_declaration_GetDeclaration
         let blob = lock()
             .objects
             .get(&this)
@@ -7124,6 +7126,8 @@ pub mod IDirect3DVertexShader9 {
     #[win32_derive::dllexport]
     pub fn GetFunction(ctx: &mut Context, this: u32, a0: u32, pSizeOfData: u32) -> u32 {
         note("IDirect3DVertexShader9::GetFunction");
+        // provenance: wine-informed dlls/d3d9/shader.c d3d9_vertexshader_GetFunction
+        // Wine: dlls/d3d9/shader.c d3d9_vertexshader_GetFunction (wined3d_shader_get_byte_code)
         let blob = lock()
             .objects
             .get(&this)
@@ -7192,6 +7196,8 @@ pub mod IDirect3DPixelShader9 {
     #[win32_derive::dllexport]
     pub fn GetFunction(ctx: &mut Context, this: u32, a0: u32, pSizeOfData: u32) -> u32 {
         note("IDirect3DPixelShader9::GetFunction");
+        // provenance: wine-informed dlls/d3d9/shader.c d3d9_pixelshader_GetFunction
+        // Wine: dlls/d3d9/shader.c d3d9_pixelshader_GetFunction (wined3d_shader_get_byte_code)
         let blob = lock()
             .objects
             .get(&this)
