@@ -383,7 +383,8 @@ fn push_lfile_searchpath_openfile_follow_wine() {
                 get_a(&ctx, ctx.memory.read::<u32>(part), 11),
                 b"push_l.tmp\0"
             );
-            assert_eq!(search(&mut ctx, 0, name, 0, 16), (n + 1, 0xdeadbeef));
+            // A buffer without room for the terminator: the size needed, nothing stored.
+            assert_eq!(search(&mut ctx, 0, name, 0, n), (n + 1, 0xdeadbeef));
             put_a(&mut ctx, 0x2500, b"push_l\0");
             put_a(&mut ctx, 0x2510, b".tmp\0");
             put_a(&mut ctx, 0x2520, b".xyz\0");
@@ -699,7 +700,7 @@ fn push_get_process_heaps_follows_wine() {
     in_own_process(
         concat!(module_path!(), "::push_get_process_heaps_follows_wine"),
         || {
-            let mut ctx = context();
+            let mut ctx = crate::test_util::context_with(0x800_0000); // room for HeapCreate's heaps
             init_state(0x40_0000, 0..0);
             let count = GetProcessHeaps(&mut ctx, 0, 0);
             assert!(count >= 1 && count <= 6);
@@ -774,8 +775,9 @@ fn push_long_path_name_follows_wine() {
             assert_eq!(get_a(&ctx, 0x3000, 16), b"Sub\\.\\Short.TXT\0");
             // 1168-1184 a "\\?\" path comes back as given (Wine's UNC branch).
             put_a(&mut ctx, 0x2000, b"\\\\?\\C:\\x\0");
-            assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0, 0), 10);
-            assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0x3000, 4), 10);
+            // 8 characters: Wine's explength = strlen + 1 = 9.
+            assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0, 0), 9);
+            assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0x3000, 4), 9);
             let wname = w("sub\\short.txt");
             put_w(&mut ctx, 0x2000, &wname);
             ctx.memory.write::<u16>(0x2000 + 2 * wname.len() as u32, 0);
@@ -1151,7 +1153,7 @@ fn push_anonymous_pipes_follow_wine() {
     in_own_process(
         concat!(module_path!(), "::push_anonymous_pipes_follow_wine"),
         || {
-            let mut ctx = context();
+            let mut ctx = crate::test_util::context_with(0x40000); // the 32 KB transfer at 0x10000-0x28000
             init_state(0x40_0000, 0..0);
             let (pr, pw, n) = (0x2000u32, 0x2004u32, 0x2008u32);
             let (src, dst) = (0x10000u32, 0x20000u32);
