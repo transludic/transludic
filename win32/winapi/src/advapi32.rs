@@ -43,10 +43,22 @@ mod registry {
             } else {
                 host::fs::read(&path)
             };
-            let text = String::from_utf8_lossy(
-                &data.unwrap_or_else(|e| panic!("THESEUS_REGISTRY {path}: {e}")),
-            )
-            .into_owned();
+            // An unreadable file is a configuration error, reported loudly but not a crash: the
+            // first registry read can be the CRT's first GetVersion (osversion.rs), before the
+            // program's own code (issue 0611). The run goes on with every key missing.
+            let data = match data {
+                Ok(d) => d,
+                Err(e) => {
+                    log::error!("THESEUS_REGISTRY {path}: {e}: every key reads as missing");
+                    crate::faked::faked!(
+                        kind: "refused",
+                        "advapi32",
+                        "THESEUS_REGISTRY can't be read: an empty registry"
+                    );
+                    return r;
+                }
+            };
+            let text = String::from_utf8_lossy(&data).into_owned();
             r.parse(&text);
             log::info!("registry: {} keys from {path}", r.keys.len());
         }
@@ -118,7 +130,7 @@ mod registry {
     }
 
     fn with<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
-        let mut guard = REGISTRY.lock().unwrap();
+        let mut guard = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         f(guard.get_or_insert_with(load))
     }
 
@@ -934,6 +946,28 @@ pub fn SystemFunction036(ctx: &mut Context, RandomBuffer: u32, RandomBufferLengt
 #[cfg(test)]
 mod random_tests {
     use super::*;
+
+    /// Issue 0611: an unreadable THESEUS_REGISTRY isn't a crash at the first registry read (the
+    /// CRT's first GetVersion): the program goes on with every key missing.
+    #[test]
+    fn unreadable_registry_file() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::unreadable_registry_file"),
+            || {
+                // Safety: this test runs alone in its own process; nothing else reads the
+                // environment concurrently.
+                unsafe { std::env::set_var("THESEUS_REGISTRY", "/nonexistent-dir/registry.txt") };
+                let mut ctx = crate::test_util::context();
+                let v = crate::kernel32::GetVersion(&mut ctx);
+                assert_eq!(v & 0xff, 6, "the default version, NT 6.0");
+                assert_eq!(
+                    registry_string(0x8000_0001, "Software\\Wine", "Version"),
+                    None
+                );
+                assert_eq!(registry::open(0x8000_0002, "Software"), None);
+            },
+        );
+    }
 
     /// Wine's GetUserNameA: the size with the NUL either way; too small or no buffer is
     /// ERROR_INSUFFICIENT_BUFFER.
