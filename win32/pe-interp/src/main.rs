@@ -742,6 +742,14 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
             if let Some(&i) = index.get(format!("{module}::{func}").as_str()) {
                 return Ok(BUILTIN_BASE + i as u32);
             }
+            // A C++-mangled export (msvcrt's operator new...): its builtin carries tc's
+            // rust_name of it, found through the exact table rather than the lossy mapping.
+            if module == "msvcrt"
+                && let Some(rust) = winapi::msvcrt::mangled_export(func)
+                && let Some(&i) = index.get(format!("msvcrt::{rust}").as_str())
+            {
+                return Ok(BUILTIN_BASE + i as u32);
+            }
         }
         let name = format!("{stem}!{func}");
         let k = match missing.iter().position(|m| *m == name) {
@@ -931,6 +939,24 @@ fn register() {
             continue;
         }
         winapi::kernel32::register_export(dll, func, BUILTIN_BASE + i as u32);
+    }
+    // msvcrt's C++ exports under their mangled names, for GetProcAddress (msvcp's heap
+    // initialisation looks up operator new/delete so), on msvcrt and the DLLs aliased to it.
+    let crt_names = std::iter::once("msvcrt").chain(
+        ALIASES
+            .get()
+            .into_iter()
+            .flatten()
+            .filter(|(_, m)| m == "msvcrt")
+            .map(|(d, _)| d.as_str()),
+    );
+    for dll in crt_names {
+        for (mangled, rust) in winapi::msvcrt::MANGLED_EXPORTS {
+            let key = format!("msvcrt::{rust}");
+            if let Some(i) = winapi::BUILTIN_TABLE.iter().position(|(n, _)| *n == key) {
+                winapi::kernel32::register_export(dll, mangled, BUILTIN_BASE + i as u32);
+            }
+        }
     }
     for dll in IMPORTED_DLLS.get().into_iter().flatten() {
         winapi::kernel32::register_module(dll);

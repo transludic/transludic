@@ -17,6 +17,9 @@ mod batch2_tests;
 mod batch3_tests;
 #[cfg(test)]
 mod batch4_tests;
+#[cfg(test)]
+mod batch5_tests;
+mod cxx;
 mod heap;
 mod math;
 mod musl;
@@ -35,6 +38,7 @@ mod time;
 pub mod version;
 mod wide;
 
+pub use cxx::*;
 pub use heap::*;
 pub use math::*;
 pub use path::*;
@@ -99,6 +103,9 @@ struct State {
     kernel32_env: HashMap<Vec<u8>, (Vec<u8>, u32)>,
     /// _wgetenv's guest copies (UTF-16) of values, by uppercase name: (value, address).
     wide_env: HashMap<Vec<u8>, (Vec<u16>, u32)>,
+    /// The new handler (_set_new_handler) and new mode (_set_new_mode).
+    new_handler: u32,
+    new_mode: i32,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.
