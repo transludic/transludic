@@ -8192,6 +8192,9 @@ mod tests {
                 DP_OK
             );
             assert_eq!(seen.borrow().len(), 1);
+            // An empty address with NULL callback and address: DP_OK, nothing called (Wine
+            // 12.0-rc1: deusex-web tools/wine_oracle/dplay_oracle.c; found by mutation).
+            assert_eq!(IDirectPlayLobby3::EnumAddress(ctx, w, 0, 0, 0, 0), DP_OK);
 
             // CreateAddress: provider and INet address; an ANSI string GUID through the Unicode
             // interface (and the reverse) is DPERR_INVALIDFLAGS.
