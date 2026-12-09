@@ -25,9 +25,12 @@ fn real_with(name: &str, files: &[(&str, &[u8])], blocks: &[(u32, runtime::ContF
     crate::flat::setup_bios(&mut mem);
     let mut c = Context::new(CPU::default(), 0, 1, mem, crate::with_bios(blocks), &[]);
     c.cpu.real_mode = true;
+    runtime::dos::set_if(true); // a program starts with interrupts on
+
     {
         let mut st = crate::state();
         st.psp_segment = PSP;
+        st.arena_first = 0;
         st.dta = (PSP, 0x80);
     }
     state().dta = PSP as u32 * 16 + 0x80;
@@ -904,5 +907,185 @@ fn real_supplied_files() {
         call(&mut c, 0x4b03);
         assert!(!cf(&c));
         assert_eq!(&c.memory.bytes[0x40000..0x40004], b"drv!");
+    });
+}
+
+/// The program's int 08h handler (1000:0400h): counts at 0000:0630h, records IF (runtime::dos,
+/// what hardware interrupt delivery reads) at 0000:0632h, acknowledges the PIC, irets.
+fn timer_handler(c: &mut Context) -> Cont {
+    let n = c.memory.read::<u8>(0x630);
+    c.memory.write::<u8>(0x630, n + 1);
+    c.memory
+        .write::<u8>(0x632, runtime::dos::interrupts_enabled() as u8);
+    crate::out(c, 0x20, 0x20);
+    c.iret16()
+}
+
+/// The program's int 21h hook (2000:0200h, as hook21) that records IF at 0000:0618h first.
+fn hook21_if(c: &mut Context) -> Cont {
+    c.memory
+        .write::<u8>(0x618, runtime::dos::interrupts_enabled() as u8);
+    hook21(c)
+}
+
+/// The interrupt flag in a real-mode program (issue 497; Intel SDM CLI/STI, INT n and IRET in
+/// real-address mode, and the 8259 delivering only while IF is set): with interrupts off (the
+/// translated `cli`) a due tick doesn't reach the program's int 08h handler, and does after
+/// `sti`; the handler runs with IF clear (the interrupt's entry cleared it) and its `iret`
+/// restores it. `int 21h` into the program's own hook enters it with IF clear, the frame
+/// carrying the caller's IF, and chaining to the BIOS's service comes back with IF set again.
+#[test]
+fn real_interrupt_flag() {
+    run(|| {
+        let mut c = real_with(
+            "iflag",
+            &[],
+            &[
+                (0x10400, timer_handler),
+                (0x20102, after_int),
+                (0x20200, hook21_if),
+            ],
+        );
+        crate::ivt(&mut c.memory)[8] = runtime::SegOfs::new(0x1000, 0x400);
+        crate::out(&mut c, 0x43, 0x34);
+        crate::out(&mut c, 0x40, 0x00);
+        crate::out(&mut c, 0x40, 0x01); // 256: ~4.7 kHz
+        crate::out(&mut c, 0x21, 0xfe); // IRQ0 only
+        runtime::dos::set_if_at(false, 0x100); // cli
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        super::super::deliver_pending(&mut c);
+        assert_eq!(
+            c.memory.read::<u8>(0x630),
+            0,
+            "a tick during cli isn't delivered"
+        );
+        runtime::dos::set_if(true); // sti
+        super::super::deliver_pending(&mut c);
+        assert!(c.memory.read::<u8>(0x630) >= 1, "delivered after sti");
+        assert_eq!(
+            c.memory.read::<u8>(0x632),
+            0,
+            "the handler runs with IF clear"
+        );
+        assert!(runtime::dos::interrupts_enabled(), "its iret restores IF");
+        assert_eq!(c.cpu.regs.esp, 0xf000);
+        crate::out(&mut c, 0x21, 0xff);
+
+        let old = crate::ivt(&mut c.memory)[0x21];
+        c.memory.write::<u16>(0x614, old.ofs);
+        c.memory.write::<u16>(0x616, old.seg);
+        crate::ivt(&mut c.memory)[0x21] = runtime::SegOfs::new(0x2000, 0x200);
+        c.memory.write::<u8>(0x610, 0);
+        c.memory.write::<u8>(0x618, 0xee);
+        c.cpu.regs.set_ax(0x1900);
+        let k = crate::int(&mut c, 0x102, 0x21);
+        assert_eq!(
+            c.memory.read::<u16>(0x9000 + 0xf000 - 2) & 0x200,
+            0x200,
+            "the frame's flags carry the caller's IF"
+        );
+        run_until_after(&mut c, k);
+        assert_eq!(c.memory.read::<u8>(0x618), 0, "the hook runs with IF clear");
+        assert!(
+            runtime::dos::interrupts_enabled(),
+            "back from the BIOS's service with IF set"
+        );
+        assert_eq!(c.cpu.regs.esp, 0xf000);
+    });
+}
+
+/// A BIOS or DOS service runs with interrupts on, as the BIOS's and DOS's `sti` on entry (a
+/// wait for a key must see the IRQs the program's handlers feed it, even after a `cli` or a hook
+/// entered with IF clear), and the caller's IF comes back after (their iret).
+#[test]
+fn real_service_runs_with_interrupts_on() {
+    run(|| {
+        let mut c = real("svcif", &[]);
+        runtime::dos::set_if(false);
+        let inside = crate::as_bios(&mut c, |_| runtime::dos::interrupts_enabled());
+        assert!(inside, "IF set inside the service");
+        assert!(!runtime::dos::interrupts_enabled(), "the caller's IF after");
+        int(&mut c, 0x21, 0x1900);
+        assert!(
+            !runtime::dos::interrupts_enabled(),
+            "a service leaves the caller's IF"
+        );
+        runtime::dos::set_if(true);
+    });
+}
+
+/// The environment is an arena block of its own before the program's, owned by its PSP (RBIL
+/// INT 21/AH=49h: programs free their environment with ES = PSP:[2Ch]; DOSBox DOS_NewPSP): 49h
+/// frees it, and 48h's first fit then hands it out again.
+#[test]
+fn real_int21_49_frees_the_environment() {
+    run(|| {
+        let mut c = real("envmcb", &[]);
+        let env = 0x0800;
+        let first = mcb::env_block(&mut c.memory, env, 200, PSP);
+        assert_eq!(first, Some(env - 1));
+        crate::state().arena_first = env - 1;
+        c.cpu.regs.es = env;
+        call(&mut c, 0x4900);
+        assert!(!cf(&c), "the environment is a block");
+        c.cpu.regs.set_bx(0x10);
+        call(&mut c, 0x4800);
+        assert!(!cf(&c));
+        assert_eq!(ax(&c), env, "first fit: the freed environment");
+        // The program's own block is still the next in the chain.
+        c.cpu.regs.es = PSP;
+        c.cpu.regs.set_bx(0x100);
+        call(&mut c, 0x4a00);
+        assert!(!cf(&c));
+        crate::state().arena_first = 0;
+    });
+}
+
+/// A damaged arena (sizes live in the program's memory): a chain that runs past the top of the
+/// address space is 07h, "memory control blocks destroyed" (RBIL INT 21/AH=48h), not an
+/// overflow or an endless walk.
+#[test]
+fn real_int21_48_damaged_arena() {
+    run(|| {
+        let mut c = real("mcbbad", &[]);
+        let m = (PSP - 1) as usize * 16;
+        c.memory.bytes[m] = b'M';
+        c.memory.bytes[m + 3..m + 5].copy_from_slice(&0xfff0u16.to_le_bytes());
+        c.cpu.regs.set_bx(0xfff8);
+        call(&mut c, 0x4800);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 7);
+    });
+}
+
+/// 4Ah growing into a free block too small for the request: the block is made as large as it
+/// can be, and the call fails with that size in BX (RBIL INT 21/AH=4Ah: DOS 2.1-6.0; DOSBox
+/// DOS_ResizeMemory sets the size to the maximum before DOSERR_INSUFFICIENT_MEMORY).
+#[test]
+fn real_int21_4a_grows_to_the_most_it_can() {
+    run(|| {
+        let mut c = real("mcbgrow", &[]);
+        c.cpu.regs.es = PSP;
+        c.cpu.regs.set_bx(0x1000);
+        call(&mut c, 0x4a00);
+        assert!(!cf(&c));
+        c.cpu.regs.set_bx(0x100);
+        call(&mut c, 0x4800);
+        let a = ax(&c);
+        assert_eq!(a, PSP + 0x1001);
+        c.cpu.regs.set_bx(0x200);
+        call(&mut c, 0x4800);
+        assert!(!cf(&c));
+        c.cpu.regs.es = a;
+        call(&mut c, 0x4900);
+        assert!(!cf(&c));
+        c.cpu.regs.es = PSP;
+        c.cpu.regs.set_bx(0x1200);
+        call(&mut c, 0x4a00);
+        assert!(cf(&c));
+        assert_eq!((ax(&c), c.cpu.regs.get_bx()), (8, 0x1101));
+        let m = (PSP - 1) as usize * 16;
+        let size = u16::from_le_bytes([c.memory.bytes[m + 3], c.memory.bytes[m + 4]]);
+        assert_eq!(size, 0x1101, "made as large as it can be");
     });
 }
