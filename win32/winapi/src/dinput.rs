@@ -682,13 +682,77 @@ pub mod IDirectInputDevice {
         hr
     }
 
+    // Wine: dlls/dinput/device.c dinput_device_Unacquire (a device that isn't acquired:
+    // DI_NOEFFECT; tests/device8.c test_sys_mouse checks it before the first Acquire)
     #[win32_derive::dllexport]
     pub fn Unacquire(_ctx: &mut Context, this: u32) -> u32 {
+        if !device(this).1 {
+            return DI_NOEFFECT;
+        }
         set_acquired(this, false);
         if device(this).0 == DeviceKind::Mouse {
             user32::state().input.borrow_mut().mouse.dinput = false;
         }
         DI_OK
+    }
+
+    #[cfg(test)]
+    mod acquire_tests {
+        //! IDirectInputDevice::Acquire and Unacquire as Jedi Knight (DirectInput 3) calls them, in the
+        //! order Wine's dlls/dinput/tests/device8.c test_sys_mouse checks them: Unacquire before any
+        //! Acquire is DI_NOEFFECT, Acquire DI_OK, a repeat Acquire DI_NOEFFECT, Unacquire DI_OK, and
+        //! GetDeviceState after it DIERR_NOTACQUIRED (dinput_device_GetDeviceState). Expected values:
+        //! those checks (Wine's device.c dinput_device_Acquire/Unacquire).
+        use super::*;
+
+        const DI_OK: u32 = 0;
+        const DI_NOEFFECT: u32 = 1;
+
+        #[test]
+        fn acquire_unacquire_as_wine() {
+            crate::test_util::in_own_process(
+                concat!(module_path!(), "::acquire_unacquire_as_wine"),
+                || {
+                    let mut ctx = crate::test_util::context();
+                    let ctx = &mut ctx;
+                    for (this, kind) in
+                        [(0x5000, DeviceKind::Keyboard), (0x5100, DeviceKind::Mouse)]
+                    {
+                        super::super::lock().devices.insert(
+                            this,
+                            super::super::Device {
+                                kind,
+                                acquired: false,
+                                legacy: true,
+                                latch: Default::default(),
+                                event: 0,
+                            },
+                        );
+                        assert_eq!(
+                            Unacquire(ctx, this),
+                            DI_NOEFFECT,
+                            "{kind:?}: not acquired yet"
+                        );
+                        assert_eq!(Acquire(ctx, this), DI_OK, "{kind:?}");
+                        assert!(device(this).1);
+                        assert_eq!(
+                            Acquire(ctx, this),
+                            DI_NOEFFECT,
+                            "{kind:?}: already acquired"
+                        );
+                        assert_eq!(Unacquire(ctx, this), DI_OK, "{kind:?}");
+                        assert!(!device(this).1);
+                        assert_eq!(Unacquire(ctx, this), DI_NOEFFECT, "{kind:?}: again");
+                        assert_eq!(
+                            GetDeviceState(ctx, this, 256, 0x2000),
+                            super::super::DIERR_NOTACQUIRED,
+                            "{kind:?}: read after Unacquire"
+                        );
+                        assert_eq!(Acquire(ctx, this), DI_OK, "{kind:?}: reacquired");
+                    }
+                },
+            );
+        }
     }
 
     /// Read immediate device state into the caller's buffer.

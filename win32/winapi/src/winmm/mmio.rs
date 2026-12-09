@@ -142,16 +142,54 @@ fn ensure_buffer(ctx: &mut Context, hmmio: u32) -> Option<(u32, u32, u32)> {
     Some((addr, pos, len))
 }
 
-#[win32_derive::dllexport(stub)]
+/// mciSendCommandA: no MCI device can be opened here (no CD audio, sequencer, AVI or wave
+/// drivers), so it answers as Wine does when the device's driver won't load: MCI_OPEN is
+/// MCIERR_CANNOT_LOAD_DRIVER (MCIERR_NULL_PARAMETER_BLOCK without parameters), a command to a
+/// device id MCIERR_INVALID_DEVICE_ID (none is ever open), MCI_CLOSE of MCI_ALL_DEVICE_ID 0
+/// (nothing to close), MCI_SYSINFO 0 with nothing written (as Wine 12 answered the probe's
+/// quantity of CD devices), any other command to MCI_ALL_DEVICE_ID MCIERR_CANNOT_USE_ALL.
+// Wine: dlls/winmm/mci.c mciSendCommandA -> MCI_SendCommand (MCI_Open: NULL parameters
+// MCIERR_NULL_PARAMETER_BLOCK; MCI_Close: no such device MCIERR_INVALID_DEVICE_ID; other
+// commands to MCI_ALL_DEVICE_ID MCIERR_CANNOT_USE_ALL, to a device MCI_SendCommandFrom32's
+// MCIERR_INVALID_DEVICE_ID); the answers recorded by deusex-web's tools/wineprobe/jksw_misc.c
+#[win32_derive::dllexport]
 pub fn mciSendCommandA(
     _ctx: &mut Context,
-    _mciId: u32,
-    _uMsg: u32,
+    mciId: u32,
+    uMsg: u32,
     _dwParam1: u32,
-    _dwParam2: u32,
+    dwParam2: u32,
 ) -> u32 {
-    // CD audio etc.; pretend success and play nothing.
-    crate::stub!(0)
+    const MCIERR_BASE: u32 = 256;
+    const MCIERR_INVALID_DEVICE_ID: u32 = MCIERR_BASE + 1;
+    const MCIERR_CANNOT_LOAD_DRIVER: u32 = MCIERR_BASE + 10;
+    const MCIERR_CANNOT_USE_ALL: u32 = MCIERR_BASE + 23;
+    const MCIERR_NULL_PARAMETER_BLOCK: u32 = MCIERR_BASE + 41;
+    const MCI_OPEN: u32 = 0x0803;
+    const MCI_CLOSE: u32 = 0x0804;
+    const MCI_SYSINFO: u32 = 0x0810;
+    const MCI_ALL_DEVICE_ID: u32 = 0xffff;
+    let all = mciId & 0xffff == MCI_ALL_DEVICE_ID;
+    match uMsg & 0xffff {
+        MCI_OPEN if dwParam2 == 0 => MCIERR_NULL_PARAMETER_BLOCK,
+        MCI_OPEN => {
+            crate::faked::faked!(
+                "winmm",
+                "mciSendCommand MCI_OPEN: no MCI drivers (CD audio, MIDI sequencer, AVI, wave): MCIERR_CANNOT_LOAD_DRIVER"
+            );
+            MCIERR_CANNOT_LOAD_DRIVER
+        }
+        MCI_CLOSE if all => 0,
+        MCI_SYSINFO => {
+            crate::faked::faked!(
+                "winmm",
+                "mciSendCommand MCI_SYSINFO: 0, nothing written (no MCI devices)"
+            );
+            0
+        }
+        _ if all => MCIERR_CANNOT_USE_ALL,
+        _ => MCIERR_INVALID_DEVICE_ID,
+    }
 }
 
 #[win32_derive::dllexport]
