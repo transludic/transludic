@@ -391,6 +391,17 @@ mod tests {
         let fence = heap_alloc(&heap, &mut mem, HEAP_FLAGS::empty(), 8);
         mem[a..][..100].fill(0x11);
 
+        // A plain shrink, with and without HEAP_ZERO_MEMORY, keeps the first bytes and the new
+        // size (Wine 12.0-rc1: deusex-web tools/wine_oracle/kernel32_oracle.c).
+        for zero in [HEAP_FLAGS::empty(), HEAP_FLAGS::ZERO_MEMORY] {
+            let p = heap_alloc(&heap, &mut mem, HEAP_FLAGS::empty(), 64);
+            mem[p..][..64].fill(0x33);
+            let q = heap_realloc(&heap, &mut mem, zero, p, 16);
+            assert_ne!(q, 0);
+            assert!(mem[q..][..16].iter().all(|&b| b == 0x33));
+            assert_eq!(heap.size(&mut mem, q), 16);
+            heap.free(&mut mem, q);
+        }
         // The same size keeps the block (Wine 12.0-rc1: deusex-web
         // tools/wine_oracle/kernel32_oracle.c; found by mutation: > -> >= survived).
         assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 100), a);
