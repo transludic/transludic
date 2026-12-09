@@ -973,11 +973,22 @@ pub fn SetThreadLocale(_ctx: &mut Context, Locale: u32) -> bool {
 /// win.ini.
 #[win32_derive::dllexport]
 pub fn GetProfileIntA(ctx: &mut Context, lpAppName: u32, lpKeyName: u32, nDefault: i32) -> i32 {
-    let (app, key) = (
-        ctx.memory.read_str(lpAppName),
-        ctx.memory.read_str(lpKeyName),
-    );
-    profile_int(profile_value("win.ini", &app, &key).as_deref(), nDefault)
+    private_profile_int(ctx, lpAppName, lpKeyName, nDefault, "win.ini")
+}
+
+/// GetPrivateProfileIntW of one value. A NULL section or key makes Wine's
+/// GetPrivateProfileStringW list the section names or a section's keys (profile.c 1370-1380)
+/// and parse the first; here that list isn't built: the default (faked).
+fn private_profile_int(ctx: &Context, app: u32, key: u32, default: i32, file: &str) -> i32 {
+    if app == 0 || key == 0 {
+        crate::faked::faked!(
+            "kernel32",
+            "GetPrivateProfileIntA/GetProfileIntA with a NULL section or key: the default, not Wine's parse of the first listed name"
+        );
+        return default;
+    }
+    let (app, key) = (ctx.memory.read_str(app), ctx.memory.read_str(key));
+    profile_int(profile_value(file, &app, &key).as_deref(), default)
 }
 
 /// An INI file's value: `[app]` sections and `key=value` lines, case-insensitive (a missing
@@ -986,9 +997,15 @@ pub fn GetProfileIntA(ctx: &mut Context, lpAppName: u32, lpKeyName: u32, nDefaul
 ///
 /// The last error is what Wine's PROFILE_Open leaves (dlls/kernel32/profile.c): its
 /// CreateFileW(OPEN_EXISTING) clears it when the file opens, and a missing file leaves
-/// ERROR_FILE_NOT_FOUND. Windows always has a win.ini; here a missing one reads as that
-/// file without the key (the error cleared), counted as faked.
+/// ERROR_FILE_NOT_FOUND, or ERROR_PATH_NOT_FOUND without its directory. Windows always has a
+/// win.ini; here a missing one reads as that file without the key (the error cleared), counted
+/// as faked. Wine first looks up HKLM\\...\\IniFileMapping, which can redirect a file's section to
+/// the registry; there are no such mappings here (faked).
 fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
+    crate::faked::faked!(
+        "kernel32",
+        "GetPrivateProfile*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
+    );
     let data = match host::fs::read(super::resolve_path(file)) {
         Ok(d) => {
             set_last_error(0);
@@ -1003,7 +1020,12 @@ fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
             return None;
         }
         Err(_) => {
-            set_last_error(2); // ERROR_FILE_NOT_FOUND
+            // CreateFileW's error: ERROR_PATH_NOT_FOUND when the directory is missing too.
+            let path = super::resolve_path(file);
+            let dir_ok = std::path::Path::new(&path)
+                .parent()
+                .is_none_or(|d| d.as_os_str().is_empty() || host::fs::is_dir(d));
+            set_last_error(if dir_ok { 2 } else { 3 });
             return None;
         }
     };
@@ -1023,12 +1045,37 @@ fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Wine: dlls/kernel32/profile.c PROFILE_CopyEntry: the value copied into a buffer of `len`
+/// units (at most len - 1 and a terminator), without a pair of matching surrounding quotes
+/// (' or "): the opening one is skipped, the closing one dropped when the copy kept it.
+pub(crate) fn profile_copy_entry(value: &str, len: usize) -> String {
+    let units: Vec<char> = value.chars().collect();
+    let mut v: &[char] = &units;
+    let mut quoted = false;
+    if let [q @ ('\'' | '"'), _, ..] = v
+        && v.last() == Some(q)
+    {
+        quoted = true;
+        v = v.get(1..).unwrap_or(&[]);
+    }
+    let n = v.len().min(len.saturating_sub(1));
+    let mut out: Vec<char> = v.get(..n).unwrap_or(v).to_vec();
+    if quoted && len >= v.len() {
+        out.pop();
+    }
+    out.into_iter().collect()
+}
+
 /// GetPrivateProfileIntW's number. Wine: dlls/kernel32/profile.c GetPrivateProfileIntW: no
 /// value or an empty one is the default; otherwise RtlUnicodeStringToInteger base 0
 /// (dlls/ntdll/rtlstr.c): leading characters up to ' ' skipped, one sign, a 0b/0o/0x prefix,
 /// then digits of the base until the first that isn't one (no digits: 0), wrapping in 32 bits.
 pub(crate) fn profile_int(value: Option<&str>, default: i32) -> i32 {
-    let Some(v) = value.filter(|v| !v.is_empty()) else {
+    // Wine reads the value into a WCHAR buffer[30] (PROFILE_CopyEntry).
+    let Some(v) = value
+        .map(|v| profile_copy_entry(v, 30))
+        .filter(|v| !v.is_empty())
+    else {
         return default;
     };
     let mut s = v.trim_start_matches(|c: char| c <= ' ');
@@ -1112,11 +1159,7 @@ pub fn GetPrivateProfileIntA(
     lpFileName: u32,
 ) -> i32 {
     let file = ctx.memory.read_str(lpFileName);
-    let (app, key) = (
-        ctx.memory.read_str(lpAppName),
-        ctx.memory.read_str(lpKeyName),
-    );
-    profile_int(profile_value(&file, &app, &key).as_deref(), nDefault)
+    private_profile_int(ctx, lpAppName, lpKeyName, nDefault, &file)
 }
 
 /// Other programs aren't run: a failure (ERROR_FILE_NOT_FOUND, below 32).

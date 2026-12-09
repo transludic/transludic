@@ -1793,13 +1793,20 @@ fn wtrace_0506_0508() {
         assert_eq!(GetProfileIntA(&mut ctx, 0x1100, 0x1200, 37), 37);
         assert_eq!(last_error(), 0);
 
-        put_a(&mut ctx, 0x1300, b"C:\\no such dir\\probe_int.ini\0");
-        set_last_error(0xdead_beef);
-        assert_eq!(
-            GetPrivateProfileIntA(&mut ctx, 0x1100, 0x1200, 5, 0x1300),
-            5
-        );
-        assert_eq!(last_error(), 2);
+        // A missing file in an existing directory: ERROR_FILE_NOT_FOUND; in a missing
+        // directory: ERROR_PATH_NOT_FOUND.
+        for (path, err) in [
+            (&b"no_such_probe_int.ini\0"[..], 2),
+            (&b"no_such_probe_dir\\probe_int.ini\0"[..], 3),
+        ] {
+            put_a(&mut ctx, 0x1300, path);
+            set_last_error(0xdead_beef);
+            assert_eq!(
+                GetPrivateProfileIntA(&mut ctx, 0x1100, 0x1200, 5, 0x1300),
+                5
+            );
+            assert_eq!(last_error(), err);
+        }
     });
     for (v, want) in [
         ("-1", u32::MAX),
@@ -1818,6 +1825,11 @@ fn wtrace_0506_0508() {
         ("", 9),
         ("abc", 0),
         ("0x", 0),
+        // PROFILE_CopyEntry: matching surrounding quotes go; a buffer of 30 keeps 29 units.
+        ("\"5\"", 5),
+        ("'0x10'", 16),
+        ("\"7", 0),
+        ("123456789012345678901234567891", 1849262357),
     ] {
         assert_eq!(profile_int(Some(v), 9) as u32, want, "{v:?}");
     }
