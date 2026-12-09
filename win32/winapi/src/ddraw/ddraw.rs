@@ -279,6 +279,10 @@ pub fn surface_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32
         _ => None,
     };
     let Some(want) = want else {
+        // IDirect3DTexture(2) and version 1 devices: d3dim's, through the bridge.
+        if let Some(hr) = crate::d3dim::bridge::surface_qi(ctx, this, riid, out) {
+            return crate::d3dim::bridge::to_dd(hr);
+        }
         if name != Some("IID_IDirectDrawColorControl") {
             crate::faked::qi_refused(&ctx.memory, "ddraw", iface.name(), riid);
         }
@@ -376,7 +380,10 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
             attached.primary = None;
             next = Some(attached.addr);
         }
+        let gone_addr = surface.addr;
         drop(surface);
+        // Its Direct3D side (GPU copy, texture interfaces, a version 1 device) goes too.
+        crate::d3dim::bridge::released(ctx, gone_addr);
         crate::ddraw::surface::drop_private_data(ctx, private);
         // A cube map's other faces (each with its mip chain) go with the root.
         for f in faces {
@@ -1395,6 +1402,8 @@ fn surface_bitmap(surface: &Surface, pixels: u32) -> gdi32::Bitmap {
 /// dlls/ddraw/surface.c ddraw_surface7_GetDC (NULL: DDERR_INVALIDPARAMS; a second one:
 /// DDERR_DCALREADYCREATED; the 8-bit palette applied to the DC).
 pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
+    // GDI reads and writes the pixels: GL's copy first if it is newer (d3dim bridge).
+    crate::d3dim::bridge::before_cpu_read(ctx, this);
     if lphdc == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
@@ -1442,7 +1451,10 @@ pub fn release_dc(ctx: &mut Context, this: u32, hdc: gdi32::HDC) -> DD {
         return DD::D3DERR_INVALIDCALL;
     }
     dcs.remove(at);
+    drop(dcs);
     gdi32::lock().release_dc(hdc);
+    // GDI wrote the pixels: GL's copy is stale (d3dim bridge).
+    crate::d3dim::bridge::after_cpu_write(this);
     let surfaces = state().surf.borrow_mut();
     if let Some(surface) = surfaces.get(&this) {
         surface.borrow_mut().unlock(&mut ctx.memory);
@@ -1856,6 +1868,10 @@ pub fn ddraw_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32) 
         _ => None,
     };
     let Some(want) = want else {
+        // Direct3D 3/5 (IID_IDirect3D, IID_IDirect3D2): d3dim's, through the bridge.
+        if let Some(hr) = crate::d3dim::bridge::ddraw_qi(ctx, this, riid, out) {
+            return crate::d3dim::bridge::to_dd(hr);
+        }
         crate::faked::qi_refused(&ctx.memory, "ddraw", "IDirectDraw", riid);
         clear(ctx);
         return DD::E_NOINTERFACE;

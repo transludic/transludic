@@ -245,10 +245,13 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     } else {
         None
     };
-    let mut sb = s.borrow_mut();
-    if sb.locked {
+    if s.borrow().locked {
         return DD::ERR_SURFACEBUSY;
     }
+    // The program reads (and writes) the pixels: GL's copy first if it is newer (d3dim bridge;
+    // Wine maps the texture's sysmem location).
+    crate::d3dim::bridge::before_cpu_read(ctx, this);
+    let mut sb = s.borrow_mut();
     sb.locked = true;
     let base = sb.lock(&mut ctx.memory);
     let offset = r.map_or(0, |r| {
@@ -282,8 +285,12 @@ pub fn unlock(ctx: &mut Context, this: u32) -> DD {
         return DD::ERR_NOTLOCKED;
     }
     s.locked = false;
+    drop(s);
+    // The guest copy is the newer one now (d3dim bridge).
+    crate::d3dim::bridge::after_cpu_write(this);
+    let (s, _) = surf!("Unlock", this);
     // unlock presents window-backed surfaces itself.
-    s.unlock(&mut ctx.memory);
+    s.borrow_mut().unlock(&mut ctx.memory);
     DD::OK
 }
 
@@ -1244,6 +1251,38 @@ pub fn blt(
         Ok(c) => c,
         Err(e) => return e,
     };
+    // Direct3D's GPU copies (d3dim bridge): a fill of a surface Direct3D uses is done in GL; a
+    // whole Direct3D-drawn surface blitted to the primary is shown from GL; otherwise the CPU
+    // blit reads the newer copy first and leaves the destination's guest copy the newer.
+    let filling = flags & (DDBLT_COLORFILL | DDBLT_DEPTHFILL) != 0;
+    if filling && clip.is_none() {
+        let r = [drect.left, drect.top, drect.right, drect.bottom];
+        if crate::d3dim::bridge::gpu_fill(ctx, this, Some(r), fill, flags & DDBLT_DEPTHFILL != 0) {
+            if !crate::d3dim::bridge::present_from_gpu(ctx, this) {
+                dst.borrow_mut().present(&mut ctx.memory);
+            }
+            return DD::OK;
+        }
+    }
+    if let (Some(s), Some(sr)) = (&src_s, &srect) {
+        let whole_src = *sr == RECT::from_size(s.borrow().width, s.borrow().height);
+        let to_primary = caps_has(&dst.borrow(), DDSCAPS::PRIMARYSURFACE);
+        if to_primary
+            && whole_src
+            && src_key.is_none()
+            && dst_key.is_none()
+            && ddfx == 0
+            && clip.is_none()
+        {
+            let src_addr = s.borrow().addr;
+            if crate::d3dim::bridge::present_from_gpu(ctx, src_addr) {
+                return DD::OK;
+            }
+        }
+        let src_addr = s.borrow().addr;
+        crate::d3dim::bridge::before_cpu_read(ctx, src_addr);
+    }
+    crate::d3dim::bridge::before_cpu_read(ctx, this);
     let pieces = clip.unwrap_or_else(|| vec![drect]);
     for piece in pieces {
         if flags & DDBLT_COLORFILL != 0 {
@@ -1276,9 +1315,11 @@ pub fn blt(
                 .saturating_sub((span(piece.bottom, drect.bottom) * sy) as i32),
         };
         if let Err(e) = stretch(ctx, s, sub, &dst, piece, src_key, dst_key, ddfx) {
+            crate::d3dim::bridge::after_cpu_write(this);
             return e;
         }
     }
+    crate::d3dim::bridge::after_cpu_write(this);
     dst.borrow_mut().present(&mut ctx.memory);
     DD::OK
 }
@@ -1347,7 +1388,13 @@ pub fn blt_fast(
     } else {
         None
     };
-    if let Err(e) = stretch(ctx, &s, sr, &dst, dr, src_key, dst_key, 0) {
+    // d3dim bridge: the newer copies first, the destination's guest copy the newer after.
+    let src_addr = s.borrow().addr;
+    crate::d3dim::bridge::before_cpu_read(ctx, src_addr);
+    crate::d3dim::bridge::before_cpu_read(ctx, this);
+    let r = stretch(ctx, &s, sr, &dst, dr, src_key, dst_key, 0);
+    crate::d3dim::bridge::after_cpu_write(this);
+    if let Err(e) = r {
         return e;
     }
     dst.borrow_mut().present(&mut ctx.memory);
@@ -1566,6 +1613,8 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
             let (a, b) = (front.borrow().pixels, other.borrow().pixels);
             front.borrow_mut().pixels = b;
             other.borrow_mut().pixels = a;
+            let addrs = [front.borrow().addr, other.borrow().addr];
+            crate::d3dim::bridge::flip_rotated(ctx, &addrs);
         }
     } else {
         // Rotate the pixels: front <- chain[1] <- ... <- chain[stop] <- old front (Wine's
@@ -1575,8 +1624,15 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
         for (c, p) in ring.iter().zip(pixels.iter().cycle().skip(1)) {
             c.borrow_mut().pixels = *p;
         }
+        // Direct3D's GPU copies rotate with the pixels (d3dim bridge).
+        let addrs: Vec<u32> = ring.iter().map(|c| c.borrow().addr).collect();
+        crate::d3dim::bridge::flip_rotated(ctx, &addrs);
     }
-    s.borrow_mut().present(&mut ctx.memory);
+    // A front buffer Direct3D drew is shown from GL, without reading it back (d3dim bridge).
+    let front = s.borrow().addr;
+    if !crate::d3dim::bridge::present_from_gpu(ctx, front) {
+        s.borrow_mut().present(&mut ctx.memory);
+    }
     // A frame flip is the one thing a game does every frame no matter what it's doing, so it's
     // where the audio mixer is fed.
     crate::dsound::pump(ctx);
@@ -1609,6 +1665,8 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
         if r == DD::OK {
             surface_addref(attach);
             a.borrow_mut().attached_by = Some(attach);
+            // A Direct3D device on either surface rebinds its targets (d3dim).
+            crate::d3dim::bridge::attached(ctx, this, attach);
         }
         return r;
     }
@@ -1624,7 +1682,8 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     a.borrow_mut().primary = Some(s.clone());
     a.borrow_mut().attached_by = Some(attach);
     s.borrow_mut().explicit.push(a.clone());
-    let _ = ctx;
+    // A Z-buffer on a Direct3D device's render target becomes its depth buffer (d3dim).
+    crate::d3dim::bridge::attached(ctx, this, attach);
     DD::OK
 }
 
@@ -1670,7 +1729,11 @@ pub fn delete_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD 
         return DD::ERR_CANNOTDETACHSURFACE;
     };
     if attachable_for_flip(&a.borrow()) {
-        return detach_from_flip(ctx, &s, &a);
+        let r = detach_from_flip(ctx, &s, &a);
+        if r == DD::OK {
+            crate::d3dim::bridge::detached(ctx, this, attach);
+        }
+        return r;
     }
     let pos = s.borrow().explicit.iter().position(|e| Rc::ptr_eq(e, &a));
     // Wine: `attachment->first_attached != surface`: DDERR_CANNOTDETACHSURFACE.
@@ -1684,6 +1747,7 @@ pub fn delete_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD 
     a.borrow_mut().primary = None;
     a.borrow_mut().attached_by = None;
     crate::ddraw::ddraw::release_surface(ctx, attach);
+    crate::d3dim::bridge::detached(ctx, this, attach);
     DD::OK
 }
 
