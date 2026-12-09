@@ -100,7 +100,7 @@ pub fn CreatePipe(
 
 /// ReadFile on a pipe end: Some(result) when `h` is one.
 // provenance: wine-informed dlls/ntdll/unix/file.c NtReadFile (pipes: server/named_pipe.c)
-pub(crate) fn read(ctx: &mut Context, h: HANDLE, buf: u32, n: u32, read: u32) -> Option<bool> {
+pub(crate) fn pipe_read(ctx: &mut Context, h: HANDLE, buf: u32, n: u32, read: u32) -> Option<bool> {
     let (pipe, write) = end(h)?;
     if write {
         super::set_last_error(ERROR_ACCESS_DENIED);
@@ -141,7 +141,13 @@ pub(crate) fn read(ctx: &mut Context, h: HANDLE, buf: u32, n: u32, read: u32) ->
 
 /// WriteFile on a pipe end: Some(result) when `h` is one.
 // provenance: wine-informed dlls/ntdll/unix/file.c NtWriteFile (pipes: server/named_pipe.c)
-pub(crate) fn write(ctx: &mut Context, h: HANDLE, buf: u32, n: u32, written: u32) -> Option<bool> {
+pub(crate) fn pipe_write(
+    ctx: &mut Context,
+    h: HANDLE,
+    buf: u32,
+    n: u32,
+    written: u32,
+) -> Option<bool> {
     let (pipe, write) = end(h)?;
     // Wine: WriteFile stores 0 in *written first.
     if written != 0 {

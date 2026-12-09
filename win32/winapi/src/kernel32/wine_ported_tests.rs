@@ -3056,19 +3056,18 @@ fn push_change_notifications_follow_wine() {
             assert_eq!(last_error(), 267);
 
             // A watch's state after `change`: (signaled, then FindClose succeeded).
-            let mut watch =
-                |ctx: &mut runtime::Context,
-                 path: u32,
-                 filter: u32,
-                 change: &mut dyn FnMut(&mut runtime::Context)| {
-                    let n = FindFirstChangeNotificationA(ctx, path, false, filter);
-                    assert_ne!(n, u32::MAX, "error {}", last_error());
-                    assert_eq!(WaitForSingleObject(ctx, h(n), 0), NOT_SIGNALED);
-                    change(ctx);
-                    let signaled = WaitForSingleObject(ctx, h(n), 0) == 0;
-                    assert!(FindCloseChangeNotification(ctx, n));
-                    signaled
-                };
+            let watch = |ctx: &mut runtime::Context,
+                         path: u32,
+                         filter: u32,
+                         change: &mut dyn FnMut(&mut runtime::Context)| {
+                let n = FindFirstChangeNotificationA(ctx, path, false, filter);
+                assert_ne!(n, u32::MAX, "error {}", last_error());
+                assert_eq!(WaitForSingleObject(ctx, h(n), 0), NOT_SIGNALED);
+                change(ctx);
+                let signaled = WaitForSingleObject(ctx, h(n), 0) == 0;
+                assert!(FindCloseChangeNotification(ctx, n));
+                signaled
+            };
             // 153-157 moving the watched directory itself: no notification
             assert!(CreateDirectoryA(&mut ctx, Ptr::new(0x2300), 0));
             assert!(!watch(&mut ctx, 0x2300, 2, &mut |ctx| assert!(MoveFileA(

@@ -772,7 +772,7 @@ pub fn ReadFile(
     if lpNumberOfBytesRead.addr != 0 {
         let _ = lpNumberOfBytesRead.write(&mut ctx.memory, 0);
     }
-    if let Some(r) = super::pipe::read(
+    if let Some(r) = super::pipe::pipe_read(
         ctx,
         hFile,
         lpBuffer.addr,
@@ -890,7 +890,7 @@ pub fn WriteFile(
         return written(ctx);
     }
 
-    if let Some(r) = super::pipe::write(
+    if let Some(r) = super::pipe::pipe_write(
         ctx,
         crate::HANDLE::from_raw(hFile),
         lpBuffer.addr,

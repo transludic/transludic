@@ -46,7 +46,7 @@ pub use legacy::*;
 pub use lfile::*;
 pub use misc::*;
 pub use nls::*;
-pub use pipe::{CreatePipe, PeekNamedPipe, PipeEnd};
+pub use pipe::*;
 pub use process::*;
 pub use resource::*;
 pub use seh::*;
