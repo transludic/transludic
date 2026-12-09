@@ -170,6 +170,7 @@ pub fn strcspn(ctx: &mut Context, s: u32, reject: u32) -> u32 {
 }
 
 // provenance: wine-port dlls/msvcrt/string.c strtok (lines 287-306) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// Wine: dlls/msvcrt/string.c strtok
 /// strtok keeps its position per thread, as msvcrt does.
 #[win32_derive::dllexport(cdecl)]
 pub fn strtok(ctx: &mut Context, s: u32, delim: u32) -> u32 {

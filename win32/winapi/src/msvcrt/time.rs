@@ -132,6 +132,7 @@ pub fn localtime(ctx: &mut Context, t: u32) -> u32 {
 }
 
 // provenance: wine-port dlls/msvcrt/time.c asctime_buf (lines 1610-1638) (LGPL-2.1-or-later)
+// Wine: dlls/msvcrt/time.c asctime, asctime_buf
 /// "Thu Jan 01 00:00:00 1970\n" in the thread's buffer.
 #[win32_derive::dllexport(cdecl)]
 pub fn asctime(ctx: &mut Context, tm: u32) -> u32 {
