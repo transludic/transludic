@@ -1,3 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The DDS, TGA and BMP readers, ported from Wine (the PNG and JPEG paths are this project's).
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/d3dx_helpers.c:
+//   Copyright 2025 Connor McAdams for CodeWeavers
+// Wine 12.0-rc1 dlls/d3dx9_36/util.c:
+//   Copyright (C) 2009 Tony Wasserka
+// Wine 12.0-rc1 dlls/windowscodecs/bmpdecode.c:
+//   Copyright 2009 Vincent Povirk for CodeWeavers
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Image files as D3DX reads them: Wine's d3dx_image (dlls/d3dx9_36/d3dx_helpers.c
 //! d3dx_image_init, d3dx_image_get_pixels; util.c d3dximage_info_from_d3dx_image).
 //!
@@ -175,6 +188,7 @@ const DDS_FORMATS: &[([u32; 7], Option<Id>)] = &[
     ([DDS_PF_BUMPLUMINANCE, 0, 32, 0x000000ff, 0x0000ff00, 0x00ff0000, 0], Some(Id::U8V8L8X8)),
 ];
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [dds pixel format lookup] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_pixel_format_id_from_dds_pixel_format, `pf` as
 /// (flags, fourcc, bpp, rmask, gmask, bmask, amask). None: unknown (or BC4/BC5).
 fn from_dds_pixel_format(pf: [u32; 7]) -> Option<Id> {
@@ -225,6 +239,7 @@ fn palette_at(data: &[u8], at: usize) -> Vec<[u8; 4]> {
         .collect()
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [d3dx_initialize_image_from_dds] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_initialize_image_from_dds (d3dx9: no DXT10 header).
 fn from_dds(data: &[u8], starting_mip: u32, info_only: bool) -> Result<Image, u32> {
     if data.len() < DDS_HEADER_SIZE || le32(data, 76) != 32 {
@@ -313,6 +328,7 @@ const TGA_IMAGE_RIGHTTOLEFT: u8 = 0x10;
 const TGA_IMAGE_TOPTOBOTTOM: u8 = 0x20;
 const TGA_HEADER_SIZE: usize = 18;
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [tga reader] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_get_tga_format_for_bpp.
 fn tga_format(bpp: u8) -> Option<Id> {
     match bpp {
@@ -324,6 +340,7 @@ fn tga_format(bpp: u8) -> Option<Id> {
     }
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [tga reader] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_image_tga_rle_decode_row: one row from `*pos`.
 fn tga_rle_row(
     data: &[u8],
@@ -373,6 +390,7 @@ fn tga_rle_row(
     Ok(())
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [d3dx_initialize_image_from_tga] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_initialize_image_from_tga and d3dx_image_tga_decode.
 fn from_tga(data: &[u8], info_only: bool) -> Result<Image, u32> {
     if data.len() < TGA_HEADER_SIZE {
@@ -527,6 +545,7 @@ struct Wic {
     palette: Vec<u32>,
 }
 
+// provenance: wine-port dlls/windowscodecs/bmpdecode.c [BmpDecoder] (LGPL-2.1-or-later)
 /// Wine: dlls/windowscodecs/bmpdecode.c BmpDecoder_ReadHeaders, CopyPalette and the
 /// BmpFrameDecode_Read* functions. `packed`: a DIB (no BITMAPFILEHEADER). Header errors are
 /// E_FAIL, as Wine's.

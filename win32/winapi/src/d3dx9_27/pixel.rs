@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c dlls/d3dx9_36/util.c (LGPL-2.1-or-later)
+// A port of Wine's pixel formats and loader. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/d3dx_helpers.c:
+//   Copyright 2025 Connor McAdams for CodeWeavers
+// Wine 12.0-rc1 dlls/d3dx9_36/util.c:
+//   Copyright (C) 2009 Tony Wasserka
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! D3DX's pixel formats and its pixel loader, ported from Wine (dlls/d3dx9_36/d3dx_helpers.c,
 //! util.c): the format table, d3dx_pixels_init, d3dx_load_pixels_from_pixels (copy, convert,
 //! point and box filters, colour keys, premultiplied alpha and sRGB flags, DXT decoding and

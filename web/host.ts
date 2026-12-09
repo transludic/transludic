@@ -30,6 +30,7 @@ import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
 import { setupFullscreen } from "./fullscreen.js";
+import { envKey, envParams, hasEnvParam } from "./envname.js";
 import { DEVICE_WORD, gpuLoss, setGpuTelemetry, showGpuBlocked, verifyWebGL, verifyWebGpu, watchRejections, watchWebGpu } from "./gpuloss.js";
 
 class MessageQueue implements PadSink {
@@ -812,9 +813,9 @@ const FPS = Number(new URLSearchParams(window.location.search).get("fps") ?? (AP
 /** The shortest interval between refreshes counted for a program that waits for them (see
  * refresh_counter), ms: a 90 Hz display's every one, a 120 Hz one's every other. */
 const REFRESH_MIN_MS = 10;
-/** ?env.THESEUS_GL_STATS: log the time the page spends running GL commands, as the worker logs
- * its side (opengl32's remote.rs). */
-const GL_STATS = new URLSearchParams(window.location.search).has("env.THESEUS_GL_STATS");
+/** ?env.THESEUS_GL_STATS (or UTSUSHI_GL_STATS): log the time the page spends running GL
+ * commands, as the worker logs its side (opengl32's remote.rs). */
+const GL_STATS = hasEnvParam(new URLSearchParams(window.location.search), "THESEUS_GL_STATS");
 const ONE_PIXEL = new Uint8Array(4);
 
 
@@ -2145,7 +2146,8 @@ async function main() {
     if (paused) touchControls?.release();
   };
 
-  const env = [...(program.env ?? [])];
+  // The program's variables, then the page's, in one spelling (envname.ts: UTSUSHI_X as THESEUS_X).
+  const env = (program.env ?? []).map(([k, v]): [string, string] => [envKey(k), v]);
   // Direct3D 9 programs render with WebGPU where the browser has it (?d3d9=gl: WebGL 2). The device
   // is made now: the worker records commands without asking the page. With it, the WebGL probe below
   // is skipped (no throwaway context; in headless Chrome a failed WebGL context restarted the GPU
@@ -2243,10 +2245,9 @@ async function main() {
   // a game's strict.accepted, comma-separated). Off otherwise until the pages carry the games'
   // baselines; every page reports what was faked (the "faked" reports, testrun.ts).
   if (!HOSTED && params.has("strict")) env.push(["THESEUS_STRICT", "1"]);
-  // ?env.NAME=value sets a variable (host::env_var), after the program's defaults.
-  for (const [param, value] of params) {
-    if (param.startsWith("env.")) env.push([param.slice(4), value]);
-  }
+  // ?env.NAME=value sets a variable (host::env_var), after the program's defaults; NAME may use
+  // the new prefix, ?env.UTSUSHI_X (envname.ts).
+  for (const [key, value] of envParams(params)) env.push([key, value]);
   // Code split out of the program's module (worker.ts SplitCode): each DLL's module is one of the
   // program's files (/theseus-split/<dll>.wasm, read when the program loads the DLL), so it's
   // kept in OPFS and downloaded for offline play with the game's files.

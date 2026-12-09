@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The font metric formulas after Wine's freetype.c and font.c. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/freetype.c:
+//   Copyright 2001 Huw D M Davies for CodeWeavers.
+//   Copyright 2006 Dmitry Timoshkov for CodeWeavers.
+// Wine 12.0-rc1 dlls/win32u/font.c:
+//   Copyright 1993 Alexandre Julliard
+//   Copyright 2002,2003 Shachar Shemesh
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Fonts: the faces we provide, matching a LOGFONT to one, its text metrics and glyphs.
 //!
 //! Design: deusex-web plans/GDI_FONTS.md. Wine's win32u/font.c chooses faces and
@@ -850,7 +862,7 @@ fn shared_font_path(in_tree: std::path::PathBuf, file: &str) -> std::path::PathB
     if host::fs::exists(&in_tree) {
         return in_tree;
     }
-    match std::env::var_os(FONTS_ENV) {
+    match envvar::var_os(FONTS_ENV) {
         Some(dir) => std::path::Path::new(&dir).join(file),
         None => in_tree,
     }
@@ -1526,6 +1538,7 @@ pub fn select_strike(strikes: &'static [Strike], lf_height: i32) -> Option<(&'st
     Some((s, scale.max(1)))
 }
 
+// provenance: wine-port dlls/win32u/freetype.c [calc_ppem_for_height] (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/freetype.c calc_ppem_for_height.
 fn calc_ppem_for_height(m: &Metrics, height: i32) -> i64 {
     const MAX_PPEM: i64 = (1 << 16) - 1;
@@ -1602,6 +1615,7 @@ impl Realized {
         r
     }
 
+    // provenance: wine-port dlls/win32u/freetype.c [scale_font_metrics] (LGPL-2.1-or-later)
     /// Wine: dlls/win32u/font.c scale_font_metrics, with select_font's aveWidth (lfWidth when
     /// lfHeight isn't 0; SelectFont takes its absolute value). The heights scale by the bitmap
     /// scale, the widths by lfWidth over the average width (else the bitmap scale); a
@@ -1697,6 +1711,7 @@ impl Realized {
         mul_fix(v, self.em_scale)
     }
 
+    // provenance: wine-port dlls/win32u/freetype.c [freetype_set_outline_text_metrics] (LGPL-2.1-or-later)
     /// Wine: dlls/win32u/freetype.c freetype_set_outline_text_metrics (the TEXTMETRIC part).
     fn text_metrics(&self, m: &Metrics) -> TextMetric {
         let (hhea_ascent, hhea_descent, line_gap) = (m.hhea_ascent, m.hhea_descent, m.line_gap);
@@ -3478,7 +3493,7 @@ mod tests {
                 let face = FACES.iter().find(|f| f.file == "tahoma.ttf").unwrap();
                 let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../../wine/wine-12.0-rc1/fonts");
-                unsafe { std::env::set_var(FONTS_ENV, &dir) };
+                unsafe { envvar::set_var(FONTS_ENV, &dir) };
                 assert!(font_file(face).is_some());
                 let other = FACES
                     .iter()

@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/d3dx9_36/effect.c (LGPL-2.1-or-later)
+// The COM side of the effect runtime ported in fx.rs and values.rs (listed with the port as
+// a precaution).
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/effect.c:
+//   Copyright 2010 Christian Costa
+//   Copyright 2011 Rico Schüller
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! ID3DXEffect: Wine's effect runtime (effect.c, ported in fx.rs, preshader.rs and values.rs)
 //! behind the COM interface, with guest memory, the device and the game's state manager.
 //!

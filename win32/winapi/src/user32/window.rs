@@ -232,8 +232,8 @@ pub(crate) fn dump_frame<'a>(
         }
         return;
     }
-    let dir = std::env::var("THESEUS_SHOT_DIR").ok();
-    let every = std::env::var("THESEUS_SHOT_EVERY")
+    let dir = envvar::var("THESEUS_SHOT_DIR").ok();
+    let every = envvar::var("THESEUS_SHOT_EVERY")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(250);
@@ -241,7 +241,7 @@ pub(crate) fn dump_frame<'a>(
     // THESEUS_FRAME_STATS=1: every frame's share of near-white and of black pixels, logged when
     // most of it is white (looking for flashes).
     static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let stats = *STATS.get_or_init(|| std::env::var_os("THESEUS_FRAME_STATS").is_some());
+    let stats = *STATS.get_or_init(|| envvar::var_os("THESEUS_FRAME_STATS").is_some());
     if !shot && probe.is_none() && !stats {
         return;
     }

@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/d3dx9_36/preshader.c dlls/d3dx9_36/shader.c (LGPL-2.1-or-later)
+// A port of Wine's preshader and constant table parser. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/preshader.c:
+//   Copyright 2016 Paul Gofman
+// Wine 12.0-rc1 dlls/d3dx9_36/shader.c:
+//   Copyright 2008 Luis Busquets
+//   Copyright 2009 Matteo Bruni
+//   Copyright 2011 Travis Athougies
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! D3DX effect parameter evaluation: shader constant tables (CTAB), the preshader (FXLC)
 //! evaluator, and the uploads of parameters to shader constants. Ported from Wine's
 //! dlls/d3dx9_36/preshader.c and the constant table parser in shader.c (LGPL; read and ported).

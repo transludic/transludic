@@ -40,7 +40,7 @@ fn setup() -> (Context, std::path::PathBuf) {
     let tmp = std::env::temp_dir();
     assert!(std::env::set_current_dir(&tmp).is_ok());
     let name = format!("theseus-store-{}", std::process::id());
-    unsafe { std::env::set_var("THESEUS_FX_STORE", &name) };
+    unsafe { envvar::set_var("THESEUS_FX_STORE", &name) };
     let dir = tmp.join(name);
     assert!(std::fs::create_dir_all(&dir).is_ok());
     (ctx, dir)
