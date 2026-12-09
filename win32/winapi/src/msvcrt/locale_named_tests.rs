@@ -34,7 +34,7 @@ const NOT_CARRIED: &[&str] = &[
 
 /// A context with room for several locales' threadlocinfos on the process heap.
 fn big_ctx() -> Context {
-    let ctx = crate::test_util::context_sized(0x80000);
+    let ctx = crate::test_util::context_with(0x80000);
     crate::kernel32::init_state(0x40_0000, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x70000);
     ctx

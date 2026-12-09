@@ -3552,7 +3552,7 @@ point.rs::POINT::mul::arith::self.x*o.x 1
 point.rs::POINT::mul::arith::self.y*o.y 1
 point.rs::POINT::sub::arith::self.x-delta.x 1
 point.rs::POINT::sub::arith::self.y-delta.y 1
-program.rs::ensure_init::unwrap::MODULES.lock().unwrap() 2
+program.rs::ensure_init::unwrap::MODULES.lock().unwrap() 1
 program.rs::find_by_base::unwrap::MODULES.lock().unwrap() 1
 program.rs::find_by_name::unwrap::MODULES.lock().unwrap() 1
 program.rs::hook_split_code::arith::m.base+m.size 1

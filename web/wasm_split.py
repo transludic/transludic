@@ -26,7 +26,17 @@ import from: pieces of different builds refuse to run instead of calling the wro
 and each module's file, size and hash (the first 16 hex digits of its SHA-256, as
 tools/web_index.py: the page's files are kept by it).
 
-Usage: python3 web/wasm_split.py <module.wasm> <pattern> [wasm-split binary]
+A DLL's image can be split out too (build-wasm.sh split_images: its crate's init then leaves the
+sections out, and winapi's loader places them at LoadLibrary): each `<name>=<path>` argument
+after the binary is such an image (tc's data/split.img), copied to `<name>.<name>.img` beside the
+module and listed under "images" (name, file, size, hash), which the page mounts as the file
+/theseus-split/<name>.img.
+
+Prune to profile (tc TC_KEEP_FUNCS): the module named "cold" holds the cold code, and the argument
+`cold=<list>` is the cold functions' entries, copied to `<name>.cold.funcs` and listed as "cold"
+(the page mounts it as /theseus-split/cold.funcs and sets THESEUS_COLD).
+
+Usage: python3 web/wasm_split.py <module.wasm> <pattern> [wasm-split binary] [<name>=<image>...]
 """
 
 import hashlib
@@ -87,9 +97,29 @@ def short_hash(data):
     return hashlib.sha256(data).hexdigest()[:16]
 
 
+def check_no_direct_calls(primary, tool):
+    """Fail if a function left in the program's module calls a moved one directly. Such a call
+    goes through its trampoline (`trampoline_<name>`), whose table slot is null until the module
+    is loaded: a trap if the call runs before (the code that stays must name moved code only
+    through the code map, which dispatch guards). It happens when wasm-opt merged a function that
+    stays with an identical one that moved and kept the moved one's name. The call graph is
+    Binaryen's (wasm-opt --print-call-graph, beside wasm-split; skipped if it isn't there)."""
+    opt = os.path.join(os.path.dirname(tool), "wasm-opt")
+    if not os.path.isfile(opt):
+        print(f"{primary}: no {opt}: direct calls into moved code not checked", file=sys.stderr)
+        return
+    graph = subprocess.run([opt, "--all-features", primary, "--print-call-graph", "-o", os.devnull],
+                           check=True, capture_output=True, text=True).stdout
+    bad = [line.strip() for line in graph.splitlines()
+           if '-> "trampoline_' in line and not line.lstrip().startswith('"trampoline_')]
+    if bad:
+        sys.exit(f"{primary}: {len(bad)} direct calls into moved code, e.g.\n  " + "\n  ".join(bad[:10]))
+
+
 def main():
     path, pattern = sys.argv[1], re.compile(sys.argv[2])
     tool = sys.argv[3] if len(sys.argv) > 3 else "wasm-split"
+    image_args = [a.split("=", 1) for a in sys.argv[4:]]
     out_dir = os.path.dirname(os.path.abspath(path))
     stem = os.path.basename(path).removesuffix("_bg.wasm")
     data = open(path, "rb").read()
@@ -97,10 +127,20 @@ def main():
     for _, n in function_names(data):
         m = pattern.match(n)
         if m:
-            groups.setdefault(m.group(1).lower(), []).append(n)
-    if not groups:
+            # The first group that matched names the module (a pattern may join alternatives).
+            mod = next(g for g in m.groups() if g is not None)
+            groups.setdefault(mod.lower(), []).append(n)
+    if not groups and not image_args:
         print(f"{path}: no function matches {pattern.pattern}; not split", file=sys.stderr)
         return
+    # An image needs no code module of its own (the loader places it when the program loads the
+    # DLL, code module or not: a profile-pruned build may leave a DLL no split code at all).
+    missing = [n for n, _ in image_args if n.lower() not in groups and n != "cold"]
+    if missing:
+        print(f"{path}: images split out without a code module of their own: {', '.join(missing)}",
+              file=sys.stderr)
+    if any(n == "cold" for n, _ in image_args) and "cold" not in groups:
+        sys.exit(f"{path}: a cold list but no cold code (pattern {pattern.pattern})")
     build = short_hash(data + pattern.pattern.encode())[:8]
     imports_ns = f"primary.{build}"
     with tempfile.TemporaryDirectory() as tmp:
@@ -109,13 +149,19 @@ def main():
             for mod, names in sorted(groups.items()):
                 f.write(mod + "\n" + "\n".join(names) + "\n\n")
         primary = os.path.join(tmp, "primary.wasm")
-        subprocess.run(
-            [tool, "--multi-split", "-g", "--manifest", manifest, "--out-prefix", os.path.join(tmp, "s_"),
-             "-o", primary, "--no-placeholders", "--import-namespace", imports_ns, "--enable-threads", "--enable-bulk-memory",
-             "--enable-mutable-globals", "--enable-nontrapping-float-to-int", "--enable-sign-ext",
-             "--enable-simd", "--enable-reference-types", "--enable-multivalue", path],
-            check=True,
-        )
+        if not groups:
+            # Images only: the module stays whole (it still gets the build's id).
+            with open(primary, "wb") as f:
+                f.write(data)
+        else:
+            subprocess.run(
+                [tool, "--multi-split", "-g", "--manifest", manifest, "--out-prefix", os.path.join(tmp, "s_"),
+                 "-o", primary, "--no-placeholders", "--import-namespace", imports_ns, "--enable-threads", "--enable-bulk-memory",
+                 "--enable-mutable-globals", "--enable-nontrapping-float-to-int", "--enable-sign-ext",
+                 "--enable-simd", "--enable-reference-types", "--enable-multivalue", path],
+                check=True,
+            )
+            check_no_direct_calls(primary, tool)
         # The build's id, for the page to check (a custom section: id 0, size, name, payload).
         pdata = open(primary, "rb").read()
         section = b"\x0dtheseus.split" + build.encode()
@@ -130,13 +176,33 @@ def main():
                             "functions": len(groups[mod])})
         with open(path, "wb") as f:
             f.write(pdata)
-    info = {"build": build, "imports": imports_ns, "modules": modules}
+    images = []
+    cold = None
+    for img_name, img_path in image_args:
+        if img_name == "cold":
+            # Prune to profile: the cold functions' entries (runtime cold.rs, THESEUS_COLD), which
+            # the page mounts as /theseus-split/cold.funcs.
+            cdata = open(img_path, "rb").read()
+            file = f"{stem}.cold.funcs"
+            with open(os.path.join(out_dir, file), "wb") as f:
+                f.write(cdata)
+            cold = {"name": "cold", "file": file, "size": len(cdata), "hash": short_hash(cdata)}
+            continue
+        idata = open(img_path, "rb").read()
+        file = f"{stem}.{img_name.lower()}.img"
+        with open(os.path.join(out_dir, file), "wb") as f:
+            f.write(idata)
+        images.append({"name": img_name.lower(), "file": file, "size": len(idata), "hash": short_hash(idata)})
+    info = {"build": build, "imports": imports_ns, "modules": modules, "images": images}
+    if cold:
+        info["cold"] = cold
     with open(os.path.join(out_dir, f"{stem}.split.json"), "w") as f:
         json.dump(info, f, indent=1)
     moved = sum(m["size"] for m in modules)
     print(f"{path}: {len(data) / 2**20:.1f} MB split into {len(pdata) / 2**20:.1f} MB and "
           f"{len(modules)} modules ({moved / 2**20:.1f} MB: "
-          + ", ".join(f"{m['name']} {m['size'] / 2**20:.1f}" for m in modules) + ")")
+          + ", ".join(f"{m['name']} {m['size'] / 2**20:.1f}" for m in modules) + ")"
+          + (f"; {len(images)} images ({sum(i['size'] for i in images) / 2**20:.2f} MB)" if images else ""))
 
 
 main()
