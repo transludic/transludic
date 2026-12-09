@@ -323,22 +323,7 @@ pub fn LCMapStringEx(
     kernel32::LCMapStringW(ctx, 0x400, dwMapFlags, lpSrcStr, cchSrc, lpDestStr, cchDest)
 }
 
-#[win32_derive::dllexport]
-pub fn GetLocaleInfoEx(
-    ctx: &mut Context,
-    lpLocaleName: u32,
-    LCType: u32,
-    lpLCData: u32,
-    cchData: u32,
-) -> u32 {
-    kernel32::GetLocaleInfoW(ctx, 0x400, LCType, lpLCData, cchData)
-}
-
-/// One locale (en-US): the callback isn't called, so the CRT keeps its default.
-#[win32_derive::dllexport]
-pub fn EnumSystemLocalesW(_ctx: &mut Context, lpLocaleEnumProc: u32, dwFlags: u32) -> bool {
-    true
-}
+// GetLocaleInfoEx and EnumSystemLocalesW: locale.rs.
 
 // --- modules ---------------------------------------------------------------------------------
 
