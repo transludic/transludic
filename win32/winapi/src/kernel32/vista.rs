@@ -979,6 +979,7 @@ fn create_file_mapping(
     h
 }
 
+// Wine: dlls/kernelbase/memory.c MapViewOfFile (MapViewOfFileEx, NtMapViewOfSection)
 #[win32_derive::dllexport]
 pub fn MapViewOfFile(
     ctx: &mut Context,

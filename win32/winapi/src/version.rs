@@ -120,20 +120,44 @@ fn version_resource(ctx: &Context, path: u32) -> Option<Vec<u8>> {
     module_version_resource(ctx, &name).or_else(|| builtin_version_resource(&name))
 }
 
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_BAD_PATHNAME: u32 = 161;
+const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812;
+
+/// Wine: dlls/kernelbase/version.c GetFileVersionInfoSizeExW: *handle = 0; a NULL name is
+/// ERROR_INVALID_PARAMETER, an empty one ERROR_BAD_PATHNAME; a 32-bit resource's size is
+/// `len * 2 + 4` (room for the A calls' conversions and the "FE2X" signature) with the last
+/// error cleared; no resource is ERROR_RESOURCE_DATA_NOT_FOUND. Wine reads any file on disk;
+/// here only the program's modules and the builtins in BUILTIN_VERSIONS have one (faked there).
 #[win32_derive::dllexport]
 pub fn GetFileVersionInfoSizeA(ctx: &mut Context, lptstrFilename: u32, lpdwHandle: u32) -> u32 {
-    if lpdwHandle != 0 {
-        ctx.memory.write::<u32>(lpdwHandle, 0);
+    if lpdwHandle != 0 && !crate::guest::write_bytes(&mut ctx.memory, lpdwHandle, &[0; 4]) {
+        crate::guest::bad_pointer("GetFileVersionInfoSizeA", lpdwHandle);
+        return 0;
+    }
+    if lptstrFilename == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if ctx.memory.read::<u8>(lptstrFilename) == 0 {
+        crate::kernel32::set_last_error(ERROR_BAD_PATHNAME);
+        return 0;
     }
     match version_resource(ctx, lptstrFilename) {
-        Some(r) => r.len() as u32,
+        Some(r) => {
+            crate::kernel32::set_last_error(0);
+            (r.len() as u32).wrapping_mul(2).wrapping_add(4)
+        }
         None => {
-            crate::kernel32::set_last_error(1813); // ERROR_RESOURCE_TYPE_NOT_FOUND
+            crate::kernel32::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
             0
         }
     }
 }
 
+/// Wine: dlls/kernelbase/version.c GetFileVersionInfoA (GetFileVersionInfoExW): copies
+/// min(resource size, datasize) bytes; when datasize reaches wLength + 4, "FE2X" goes right
+/// after the resource; the last error is cleared. No resource is ERROR_RESOURCE_DATA_NOT_FOUND.
 #[win32_derive::dllexport]
 pub fn GetFileVersionInfoA(
     ctx: &mut Context,
@@ -142,8 +166,13 @@ pub fn GetFileVersionInfoA(
     dwLen: u32,
     lpData: u32,
 ) -> bool {
-    let Some(r) = version_resource(ctx, lptstrFilename) else {
-        crate::kernel32::set_last_error(1813);
+    let res = if lptstrFilename == 0 {
+        None
+    } else {
+        version_resource(ctx, lptstrFilename)
+    };
+    let Some(r) = res else {
+        crate::kernel32::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
         return false;
     };
     let n = r.len().min(dwLen as usize);
@@ -151,6 +180,17 @@ pub fn GetFileVersionInfoA(
         crate::guest::bad_pointer("GetFileVersionInfoA", lpData);
         return false;
     }
+    let w_length = u16::from_le_bytes([
+        r.first().copied().unwrap_or(0),
+        r.get(1).copied().unwrap_or(0),
+    ]) as u32;
+    if dwLen >= w_length.wrapping_add(4)
+        && !crate::guest::write_bytes(&mut ctx.memory, lpData.wrapping_add(w_length), b"FE2X")
+    {
+        crate::guest::bad_pointer("GetFileVersionInfoA", lpData);
+        return false;
+    }
+    crate::kernel32::set_last_error(0);
     true
 }
 
@@ -233,8 +273,14 @@ mod tests {
                 p.as_bytes()
             ));
             ctx.memory.write::<u32>(handle, 0xdead);
+            crate::kernel32::set_last_error(5);
             let n = GetFileVersionInfoSizeA(&mut ctx, path, handle);
             assert!(n > 0, "{dll}: size");
+            assert_eq!(
+                crate::kernel32::last_error(),
+                0,
+                "{dll}: size clears the error"
+            );
             assert_eq!(ctx.memory.read::<u32>(handle), 0, "{dll}: handle");
             assert!(GetFileVersionInfoA(&mut ctx, path, 0, n, data), "{dll}");
             ctx.memory
@@ -251,6 +297,27 @@ mod tests {
                 [0xfeef04bd, 0x10000, v[0], v[1], v[2], v[3], 0x3f, 0, 0x40004, 2, 0, 0, 0],
                 "{dll}"
             );
+        }
+    }
+
+    /// Wine: dlls/version/tests/info.c test_info_size 77-108 (Wine's own answers): a NULL
+    /// name is ERROR_INVALID_PARAMETER and an empty one ERROR_BAD_PATHNAME, both returning 0
+    /// with *handle set to 0.
+    #[test]
+    fn info_size_bad_names() {
+        let mut ctx = context();
+        let (empty, hdl) = (0x1000u32, 0x1100u32);
+        ctx.memory.write::<u8>(empty, 0);
+        for (name, err) in [(0u32, ERROR_INVALID_PARAMETER), (empty, ERROR_BAD_PATHNAME)] {
+            for h in [0u32, hdl] {
+                ctx.memory.write::<u32>(hdl, 0x5555_5555);
+                crate::kernel32::set_last_error(0xdeadbeef);
+                assert_eq!(GetFileVersionInfoSizeA(&mut ctx, name, h), 0);
+                assert_eq!(crate::kernel32::last_error(), err);
+                if h != 0 {
+                    assert_eq!(ctx.memory.read::<u32>(hdl), 0);
+                }
+            }
         }
     }
 }
