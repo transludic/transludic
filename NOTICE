@@ -67,7 +67,7 @@ Copyright lines of the Wine files each one derives from are at its top.
   being replaced by a port of LLVM's MicrosoftDemangle); msvcrt/strftime.rs,
   msvcr71.rs, locale.rs and string.rs ERRLIST (dlls/msvcrt); msvcrt/startup.rs
   exception_filter; kernel32/sort.rs and the nls_*.bin sort tables (from
-  nls/sortdefault.nls); kernel32/extra.rs memory_status_dwords;
+  nls/sortdefault.nls); kernel32/memstatus_wine.rs (GlobalMemoryStatus's clamps);
   kernel32/wine_ported_tests.rs; opengl32/pixelformat.rs (choose) and
   glcov_tests.rs; ddraw/surface.rs, ddraw/ddraw.rs (release_surface's
   cleanup) and ddraw/wine_probe_tests.rs; gdi32/dc.rs (the ROP2 table),
