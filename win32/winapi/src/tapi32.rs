@@ -108,6 +108,7 @@ pub fn lineMakeCall(
     LINEERR_OPERATIONFAILED
 }
 
+// provenance-begin: wine-data/fact dlls/tapi32/tapi32.spec (export names, argument counts)
 // --- unimplemented (generated: Warcraft II Remastered's imports) ---
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
@@ -182,6 +183,7 @@ pub fn lineTranslateAddress(
         a6
     )
 }
+// provenance-end
 
 #[cfg(test)]
 mod wine_tests {

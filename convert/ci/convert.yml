@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+# The conversion tooling's checks for GitHub Actions: convert/check.sh (the repository-wide leak
+# check and the tooling's unit tests). No game files, no Rust build, no network beyond the checkout.
+# Not enabled: this file isn't under .github/workflows/ (see convert/ci/NOTE.md).
+name: convert
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      # actions/checkout v4.2.2, pinned by commit.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      # ubuntu-24.04's own Python 3.12: no setup action needed.
+      - name: Leak check and unit tests
+        run: convert/check.sh

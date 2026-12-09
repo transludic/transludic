@@ -1,4 +1,5 @@
 //! Display modes: the window is the display, so report a few modes and accept any change.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case, unused_variables)]
 
@@ -26,7 +27,7 @@ fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units:
         // The current mode follows THESEUS_SCREEN (user32::screen); SDL reads it as the desktop.
         ENUM_CURRENT_SETTINGS => {
             let current = crate::user32::screen();
-            if current != crate::user32::DESKTOP_SIZE {
+            if current != crate::user32::desktop_size() {
                 // As GetSystemMetrics: the current mode isn't the desktop window's size yet.
                 crate::faked::faked!(
                     "user32",
@@ -156,13 +157,10 @@ pub fn EnumDisplayDevicesW(
     lpDisplayDevice: u32,
     dwFlags: u32,
 ) -> bool {
-    if iDevNum != 0 {
+    // Wine: dlls/win32u/sysparams.c NtUserEnumDisplayDevices (display_device).
+    let device = (lpDevice != 0).then(|| ctx.memory.read_wstr(lpDevice).to_string_lossy());
+    let Some((name, desc, flags)) = display_device(device.as_deref(), iDevNum) else {
         return false;
-    }
-    let (name, desc) = if lpDevice == 0 {
-        ("\\\\.\\DISPLAY1", "Theseus display")
-    } else {
-        ("\\\\.\\DISPLAY1\\Monitor0", "Theseus monitor")
     };
     let put = |ctx: &mut Context, at: u32, s: &str| {
         for (i, c) in s.encode_utf16().chain([0]).enumerate() {
@@ -172,22 +170,116 @@ pub fn EnumDisplayDevicesW(
     ctx.memory[lpDisplayDevice + 4..][..836].fill(0);
     put(ctx, lpDisplayDevice + 4, name); // DeviceName[32]
     put(ctx, lpDisplayDevice + 68, desc); // DeviceString[128]
-    // StateFlags: DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE (adapter),
-    // DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_ATTACHED (monitor).
-    let flags = if lpDevice == 0 { 0x1 | 0x4 } else { 0x1 | 0x2 };
     ctx.memory.write::<u32>(lpDisplayDevice + 324, flags);
     true
 }
 
+/// The display device a name or index gives (Wine: dlls/win32u/sysparams.c
+/// NtUserEnumDisplayDevices): with no device, the adapters (\\.\DISPLAY1 only); with an
+/// adapter's name, its monitors (\\.\DISPLAY1\Monitor0 only). (DeviceName, DeviceString,
+/// StateFlags) or None.
+fn display_device(device: Option<&str>, index: u32) -> Option<(&'static str, &'static str, u32)> {
+    match device {
+        None | Some("") if index == 0 => Some((
+            "\\\\.\\DISPLAY1",
+            // The GPU's name: Wine's when no driver names one.
+            "Wine Adapter",
+            // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE
+            0x1 | 0x4,
+        )),
+        Some(d) if index == 0 && d.eq_ignore_ascii_case("\\\\.\\DISPLAY1") => Some((
+            "\\\\.\\DISPLAY1\\Monitor0",
+            "Generic Non-PnP Monitor",
+            // DISPLAY_DEVICE_ATTACHED | DISPLAY_DEVICE_ACTIVE
+            0x2 | 0x1,
+        )),
+        _ => None,
+    }
+}
+
+/// Wine: dlls/user32/sysparams.c EnumDisplayDevicesA (EnumDisplayDevicesW, then the names in
+/// the ANSI code page): DeviceName, DeviceString and StateFlags always, DeviceID and DeviceKey
+/// when cb has room for them (left empty here: no device registry, faked).
+#[win32_derive::dllexport]
+pub fn EnumDisplayDevicesA(
+    ctx: &mut Context,
+    lpDevice: u32,
+    iDevNum: u32,
+    lpDisplayDevice: u32,
+    _dwFlags: u32,
+) -> bool {
+    if lpDisplayDevice == 0 {
+        return false;
+    }
+    let device = (lpDevice != 0).then(|| ctx.memory.read_str(lpDevice).to_string());
+    let Some((name, string, flags)) = display_device(device.as_deref(), iDevNum) else {
+        return false;
+    };
+    let cb = ctx.memory.read::<u32>(lpDisplayDevice);
+    let put = |ctx: &mut Context, at: u32, len: usize, s: &str| {
+        let mut bytes = vec![0u8; len];
+        for (d, c) in bytes.iter_mut().zip(s.bytes().take(len.saturating_sub(1))) {
+            *d = c;
+        }
+        crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
+    };
+    put(ctx, lpDisplayDevice.wrapping_add(4), 32, name); // DeviceName[32]
+    put(ctx, lpDisplayDevice.wrapping_add(36), 128, string); // DeviceString[128]
+    ctx.memory
+        .write::<u32>(lpDisplayDevice.wrapping_add(164), flags);
+    if cb >= 168 + 128 {
+        crate::faked::faked!(
+            "user32",
+            "EnumDisplayDevices: DeviceID and DeviceKey are empty"
+        );
+    }
+    if cb >= 168 + 128 {
+        put(ctx, lpDisplayDevice.wrapping_add(168), 128, ""); // DeviceID[128]
+    }
+    if cb >= 296 + 128 {
+        put(ctx, lpDisplayDevice.wrapping_add(296), 128, ""); // DeviceKey[128]
+    }
+    true
+}
+
+/// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsExA (to ...ExW): the window is the
+/// display here, so a mode change changes nothing and succeeds (faked: Wine switches the mode).
+#[win32_derive::dllexport]
+pub fn ChangeDisplaySettingsExA(
+    _ctx: &mut Context,
+    _lpszDeviceName: u32,
+    lpDevMode: u32,
+    _hwnd: u32,
+    _dwflags: u32,
+    _lParam: u32,
+) -> i32 {
+    if lpDevMode != 0 {
+        crate::faked::faked!(
+            "user32",
+            "ChangeDisplaySettingsEx: the display mode isn't changed"
+        );
+    }
+    0 // DISP_CHANGE_SUCCESSFUL
+}
+
+/// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsExW (win32u
+/// NtUserChangeDisplaySettings): the window is the display here, so a mode change changes
+/// nothing and succeeds (faked: Wine switches the mode).
 #[win32_derive::dllexport]
 pub fn ChangeDisplaySettingsExW(
     _ctx: &mut Context,
-    lpszDeviceName: u32,
+    _lpszDeviceName: u32,
     lpDevMode: u32,
-    hwnd: u32,
-    dwflags: u32,
-    lParam: u32,
+    _hwnd: u32,
+    _dwflags: u32,
+    _lParam: u32,
 ) -> i32 {
+    if lpDevMode != 0 {
+        crate::faked::faked!(
+            "user32",
+            "ChangeDisplaySettingsEx: the display mode isn't changed"
+        );
+    }
     0 // DISP_CHANGE_SUCCESSFUL
 }
 
@@ -245,5 +337,36 @@ mod tests {
         );
         assert_eq!(registry, current);
         assert_eq!(current, crate::user32::screen());
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    /// Wine's dlls/user32/tests/monitor.c test_enumdisplaydevices (its shape: adapter 0 is
+    /// \\.\DISPLAY1, attached to the desktop and primary; its monitor 0 is
+    /// \\.\DISPLAY1\Monitor0, attached and active; no adapter 1) through EnumDisplayDevicesA, and
+    /// the names win32u gives (sysparams.c: "Wine Adapter" for a GPU no driver names, "Generic
+    /// Non-PnP Monitor").
+    #[test]
+    fn enum_display_devices_a() {
+        let mut ctx = crate::test_util::context();
+        let (dd, dev) = (0x3000, 0x2000);
+        ctx.memory.write::<u32>(dd, 424);
+        assert!(EnumDisplayDevicesA(&mut ctx, 0, 0, dd, 0));
+        assert_eq!(ctx.memory.read_str(dd + 4).to_string(), r"\\.\DISPLAY1");
+        assert_eq!(ctx.memory.read_str(dd + 36).to_string(), "Wine Adapter");
+        assert_eq!(ctx.memory.read::<u32>(dd + 164), 0x5);
+        assert!(!EnumDisplayDevicesA(&mut ctx, 0, 1, dd, 0));
+        crate::guest::write_bytes(&mut ctx.memory, dev, b"\\\\.\\DISPLAY1\0");
+        assert!(EnumDisplayDevicesA(&mut ctx, dev, 0, dd, 0));
+        assert_eq!(
+            ctx.memory.read_str(dd + 4).to_string(),
+            r"\\.\DISPLAY1\Monitor0"
+        );
+        assert_eq!(ctx.memory.read::<u32>(dd + 164), 0x3);
+        assert!(!EnumDisplayDevicesA(&mut ctx, dev, 1, dd, 0));
+        assert_eq!(ChangeDisplaySettingsExA(&mut ctx, 0, 0, 0, 0, 0), 0);
     }
 }

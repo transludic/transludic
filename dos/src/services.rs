@@ -92,7 +92,7 @@ static USED: Mutex<Option<Used>> = Mutex::new(None);
 fn enabled_path() -> Option<String> {
     #[cfg(not(target_family = "wasm"))]
     {
-        std::env::var("THESEUS_DOS_SERVICES")
+        envvar::var("THESEUS_DOS_SERVICES")
             .ok()
             .filter(|p| !p.is_empty())
     }

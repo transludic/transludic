@@ -1,0 +1,14 @@
+# win32/winapi/src/opengl32/lighting.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/opengl32/lighting.rs"
+class = "other-MIT"
+scope = "partial"
+functions = []
+licence = "MIT"
+upstream = ["Mesa (path per the file's markers)"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""
+clean_source = "Mesa (MIT) itself"
+pending = "glcov2-fixes"

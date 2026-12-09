@@ -1,0 +1,12 @@
+# win32/winapi/src/d3dx9_27/math.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dx9_27/math.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/d3dx9_36/math.c", "wine-12.0-rc1 dlls/d3dx9_36/mesh.c", "wine-12.0-rc1 include/d3dx9math.inl"]
+introduced_by = ["ba26d71e"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "Wine math.c mesh.c d3dx9math.inl LGPL"

@@ -4,6 +4,7 @@
 
 use runtime::Context;
 
+// provenance-begin: wine-data/fact dlls/setupapi/setupapi.spec (export names, argument counts)
 // --- unimplemented (generated: Warcraft II Remastered's imports) ---
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
@@ -110,3 +111,4 @@ pub fn SetupDiGetDeviceRegistryPropertyA(
         a6
     )
 }
+// provenance-end

@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/d3dx9_36/shader.c (LGPL-2.1-or-later)
+// A port of Wine's shader helpers and ID3DXConstantTable. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/shader.c:
+//   Copyright 2008 Luis Busquets
+//   Copyright 2009 Matteo Bruni
+//   Copyright 2011 Travis Athougies
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! D3DX's shader bytecode helpers and ID3DXConstantTable: Wine's dlls/d3dx9_36/shader.c
 //! (wine-12.0-rc1), ported. The CTAB parser is preshader.rs's (shared with effects), with the
 //! name and default-value offsets and Bytes Wine's parse_ctab_constant_type also records.
@@ -648,6 +658,13 @@ pub fn D3DXGetShaderConstantTableEx(
         // Not shader bytecode: D3D_OK and no table, as Wine.
         return S_OK;
     }
+    if flags & !D3DXCONSTTABLE_LARGEADDRESSAWARE != 0 {
+        // Wine: FIXME("Flags %#lx not handled.\n", flags), then on as if they weren't there.
+        crate::faked::faked!(
+            "d3dx9",
+            "D3DXGetShaderConstantTableEx: flags other than LARGEADDRESSAWARE ignored (Wine's FIXME)"
+        );
+    }
     let Ok(Some((data, size))) = find_comment(ctx, byte_code, CTAB) else {
         return D3DXERR_INVALIDDATA;
     };
@@ -662,18 +679,38 @@ pub fn D3DXGetShaderConstantTableEx(
         return D3DXERR_INVALIDDATA;
     }
     let mut nodes = Vec::new();
-    let top: Vec<usize> = parse_ctab_constants(&bytes)
-        .iter()
-        .map(|c| flatten(&mut nodes, c))
-        .collect();
-    let heap = |ctx: &mut Context, n: u32| {
-        kernel32::lock()
-            .process_heap
-            .alloc(&mut ctx.memory, n.max(4))
+    let Some(constants) = parse_ctab_constants(&bytes) else {
+        return D3DXERR_INVALIDDATA;
     };
-    let ctab = heap(ctx, size);
-    let handles = heap(ctx, (nodes.len() as u32).wrapping_mul(4));
-    if ctab == 0 || handles == 0 || !guest::write_bytes(&mut ctx.memory, ctab, &bytes) {
+    let top: Vec<usize> = constants.iter().map(|c| flatten(&mut nodes, c)).collect();
+    // Allocations that can fail (Heap::alloc panics when full): Wine's E_OUTOFMEMORY.
+    let heap = |ctx: &mut Context, n: Option<u32>| {
+        n.and_then(|n| {
+            kernel32::lock()
+                .process_heap
+                .try_alloc(&mut ctx.memory, n.max(4))
+        })
+    };
+    let free = |ctx: &mut Context, p: Option<u32>| {
+        if let Some(p) = p {
+            kernel32::lock().process_heap.free(&mut ctx.memory, p);
+        }
+    };
+    let ctab = heap(ctx, Some(size));
+    let handles = heap(
+        ctx,
+        u32::try_from(nodes.len())
+            .ok()
+            .and_then(|n| n.checked_mul(4)),
+    );
+    let (Some(ctab), Some(handles)) = (ctab, handles) else {
+        free(ctx, ctab);
+        free(ctx, handles);
+        return 0x8007_000e; // E_OUTOFMEMORY
+    };
+    if !guest::write_bytes(&mut ctx.memory, ctab, &bytes) {
+        free(ctx, Some(ctab));
+        free(ctx, Some(handles));
         return 0x8007_000e; // E_OUTOFMEMORY
     }
     let creator = rd(4);
@@ -1552,7 +1589,14 @@ pub mod ID3DXConstantTable {
                 (RS_INT4, false) => D::SetPixelShaderConstantI(ctx, device, reg, data, n),
                 (RS_FLOAT4, true) => D::SetVertexShaderConstantF(ctx, device, reg, data, n),
                 (RS_FLOAT4, false) => D::SetPixelShaderConstantF(ctx, device, reg, data, n),
-                _ => E_NOTIMPL,
+                _ => {
+                    // Wine's FIXME "Unhandled register set" (a sampler's default): E_NOTIMPL.
+                    crate::faked::faked!(
+                        "d3dx9",
+                        "ID3DXConstantTable::SetDefaults: a sampler register set's default not set (E_NOTIMPL, Wine's FIXME)"
+                    );
+                    E_NOTIMPL
+                }
             };
             if hr != S_OK {
                 return hr;

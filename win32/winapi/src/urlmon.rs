@@ -1,7 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// CopyStgMedium follows Wine (found by the provenance review, issue 628 follow-up); the rest is
+// this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/urlmon/urlmon_main.c:
+//   Copyright (c) 2000 Patrik Stridvall
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! URL Moniker (urlmon.dll): the exports catalog titles import. There is no network: a download
 //! fails as Wine's does on a machine without one, through the faked registry.
 //! - Supreme Commander's BugSplat.dll: URLDownloadToFileA (it uploads and fetches crash reports).
 //! - Machinarium: CopyStgMedium (a real copy, as Wine's).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -64,6 +73,7 @@ fn add_ref(ctx: &mut Context, obj: u32) {
     ctx.call_guest(f, &[obj]);
 }
 
+// provenance: wine-port dlls/urlmon/urlmon_main.c CopyStgMedium (lines 584-636) (LGPL-2.1-or-later)
 /// HRESULT CopyStgMedium(src, dst): STGMEDIUM { tymed, union (hGlobal, lpszFileName, pstm,
 /// pstg, ...), pUnkForRelease }.
 // Wine: dlls/urlmon/urlmon_main.c CopyStgMedium: E_POINTER for a NULL argument; *dst = *src;

@@ -14,6 +14,7 @@ pub fn ClosePrinter(_ctx: &mut Context, hPrinter: u32) -> bool {
     false
 }
 
+// provenance-begin: wine-data/fact dlls/winspool.drv/winspool.drv.spec (export names, argument counts) (borderline: see plans/PROVENANCE_INVENTORY.md)
 #[win32_derive::dllexport]
 pub fn DocumentPropertiesA(
     _ctx: &mut Context,
@@ -40,6 +41,7 @@ pub fn DocumentPropertiesA(
 pub fn OpenPrinterA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("winspool!OpenPrinterA", 0x0u32, a0, a1, a2)
 }
+// provenance-end
 
 #[cfg(test)]
 mod wine_tests {

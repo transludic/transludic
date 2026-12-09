@@ -68,6 +68,7 @@ pub fn ImmReleaseContext(_ctx: &mut Context, _hWnd: u32, _hIMC: u32) -> bool {
     true
 }
 
+// provenance-begin: wine-data/fact dlls/imm32/imm32.spec (export names, argument counts)
 // --- unimplemented (generated: Warcraft II Remastered's imports) ---
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
@@ -123,6 +124,7 @@ pub fn ImmSetCompositionStringW(
 pub fn ImmSetCompositionWindow(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("imm32!ImmSetCompositionWindow", 0x0u32, a0, a1)
 }
+// provenance-end
 
 #[cfg(test)]
 mod wine_tests {

@@ -240,9 +240,9 @@ pub fn gethostname(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
         "ws2_32",
         "gethostname: \"localhost\", not the machine's name (Wine names the host)"
     );
-    if !crate::guest::write_bytes(&mut ctx.memory, name, HOST) {
+    if !crate::guest::write_user(&mut ctx.memory, name, HOST) {
         crate::guest::bad_pointer("gethostname", name);
-        return fail_with(WSAEFAULT);
+        return FAIL;
     }
     0
 }
@@ -607,7 +607,12 @@ pub fn inet_ntoa(ctx: &mut Context, addr: u32) -> u32 {
     }
     let b = addr.to_le_bytes();
     let s = format!("{}.{}.{}.{}\0", b[0], b[1], b[2], b[3]);
-    ctx.memory[buf..][..s.len()].copy_from_slice(s.as_bytes());
+    // Wine: dlls/ws2_32/protocol.c inet_ntoa: sprintf into the per-thread buffer (16 bytes: the
+    // longest address and its nul fit). Ours is a heap block, so it is guest memory.
+    if !crate::guest::write_bytes(&mut ctx.memory, buf, s.as_bytes()) {
+        log::error!("inet_ntoa: buffer {buf:#x} isn't guest memory");
+        return 0;
+    }
     buf
 }
 

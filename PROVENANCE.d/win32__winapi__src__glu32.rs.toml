@@ -1,0 +1,12 @@
+# win32/winapi/src/glu32.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/glu32.rs"
+class = "wine-data/fact"
+scope = "partial"
+functions = ["unimplemented_call! stubs"]
+licence = "none (interface facts)"
+upstream = ["wine-12.0-rc1 dlls/glu32/glu32.spec"]
+introduced_by = ["6ed6ae82"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "stub list; 6ed6ae82 names no generator (borderline: likely from Wine's .spec)"

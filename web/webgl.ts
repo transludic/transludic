@@ -9,9 +9,10 @@
 import { setGameSize } from "./screen.js";
 import { GlJournal } from "./gljournal.js";
 import { gpuLoss, showGpuBlocked, verifyWebGL, watchRestore } from "./gpuloss.js";
+import { hasEnvParam } from "./envname.js";
 
-/** Time texture uploads (?env.THESEUS_GL_STATS): performance.now() around each. */
-const TEX_STATS = new URLSearchParams(location.search).has("env.THESEUS_GL_STATS");
+/** Time texture uploads (?env.THESEUS_GL_STATS, or UTSUSHI_GL_STATS): performance.now() around each. */
+const TEX_STATS = hasEnvParam(new URLSearchParams(location.search), "THESEUS_GL_STATS");
 /** ?glprof=<modes> (comma-separated), to find where a device's GPU time goes:
  * - `split`: wait for the GPU (a 1-pixel read) each time the program changes framebuffer, and
  *   add the wait to the pass that drew before it (by framebuffer and viewport size);

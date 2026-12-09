@@ -143,7 +143,7 @@ mod imp {
     /// input trace replays to the same files.
     fn overlay_on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("THESEUS_FS_OVERLAY").is_ok_and(|v| v == "1"))
+        *ON.get_or_init(|| envvar::var("THESEUS_FS_OVERLAY").is_ok_and(|v| v == "1"))
     }
 
     #[derive(Clone)]

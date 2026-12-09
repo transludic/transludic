@@ -2,6 +2,7 @@
 //! IID_ID3DXEffect per version through QueryInterface, and the vtable's shape (Wine:
 //! include/d3dx9effect.h:200-206 and 290-296, dlls/d3dx9_36/effect.c d3dx_effect_QueryInterface
 //! and the vtable at 4601-4606).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use super::ID3DXEffect as E;
 use super::image_tests::big_context;
@@ -33,6 +34,7 @@ fn guid(s: &str) -> [u8; 16] {
     <[u8; 16]>::try_from(v).unwrap_or_default()
 }
 
+// provenance: wine-data/fact include/d3dx9effect.h (lines 200-206)
 #[test]
 fn iids_are_wines() {
     // Wine: include/d3dx9effect.h:200-206.

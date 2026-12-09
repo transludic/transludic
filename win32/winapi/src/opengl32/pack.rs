@@ -4,7 +4,9 @@
 //!
 //! GL 1.1 spec 4.3.2 (Reading Pixels) and 3.6.4 (Table 3.5, the component conversions): the
 //! colour is converted to floats in [0, 1], luminance is R + G + B clamped to [0, 1], and
-//! integer types take c * (2^n - 1) (unsigned) or ((2^n - 1) c - 1) / 2 (signed). Mesa:
+//! integer types take c * (2^n - 1) (unsigned) or, as Mesa packs them, c * (2^(n-1) - 1)
+//! rounded (signed: main/format_utils.c _mesa_float_to_snorm, so 0.0 stays 0; GL 1.1's
+//! ((2^n - 1) c - 1) / 2 gives -1 for it once rounded). Mesa:
 //! src/mesa/main/pack.c _mesa_pack_rgba_span_float (luminance as the clamped sum) and
 //! src/mesa/main/readpix.c.
 
@@ -85,11 +87,11 @@ fn put(out: &mut [u8], ty: u32, c: f32) {
     let c = c.clamp(0.0, 1.0);
     let bytes: &[u8] = match ty {
         e::UNSIGNED_BYTE => &[(c * 255.0).round() as u8],
-        e::BYTE => &[((255.0 * c - 1.0) / 2.0).round() as i8 as u8],
+        e::BYTE => &[(c * 127.0).round() as i8 as u8],
         e::UNSIGNED_SHORT => &((c * 65535.0).round() as u16).to_le_bytes(),
-        e::SHORT => &(((65535.0 * c - 1.0) / 2.0).round() as i16).to_le_bytes(),
+        e::SHORT => &((c * 32767.0).round() as i16).to_le_bytes(),
         e::UNSIGNED_INT => &((f64::from(c) * 4294967295.0).round() as u32).to_le_bytes(),
-        e::INT => &(((f64::from(c) * 4294967295.0 - 1.0) / 2.0).round() as i32).to_le_bytes(),
+        e::INT => &((f64::from(c) * 2147483647.0).round() as i32).to_le_bytes(),
         _ => &c.to_le_bytes(), // FLOAT
     };
     for (d, b) in out.iter_mut().zip(bytes) {
@@ -131,9 +133,113 @@ pub fn pack(
     Some(out)
 }
 
+/// glReadPixels' rectangle clipped to the framebuffer (`fb`, its width and height): the
+/// pixels outside it are not read and the program's memory for them is left alone (Mesa:
+/// main/image.c _mesa_clip_readpixels, which skips them). The read then allocates no more
+/// than the framebuffer, whatever size the program asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clip {
+    /// The visible part, in framebuffer coordinates.
+    pub x: i64,
+    pub y: i64,
+    pub w: usize,
+    pub h: usize,
+    /// Its offset into the program's rectangle, in pixels.
+    pub dx: usize,
+    pub dy: usize,
+}
+
+pub fn clip(x: i64, y: i64, w: i64, h: i64, fb: (i64, i64)) -> Option<Clip> {
+    let (x0, y0) = (x.max(0), y.max(0));
+    let x1 = x.saturating_add(w).min(fb.0);
+    let y1 = y.saturating_add(h).min(fb.1);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(Clip {
+        x: x0,
+        y: y0,
+        w: usize::try_from(x1.saturating_sub(x0)).ok()?,
+        h: usize::try_from(y1.saturating_sub(y0)).ok()?,
+        dx: usize::try_from(x0.saturating_sub(x)).ok()?,
+        dy: usize::try_from(y0.saturating_sub(y)).ok()?,
+    })
+}
+
+/// `rgba` (the clipped part's RGBA8 pixels, c.w x c.h) packed and placed in the program's
+/// image of `width` pixels per row with `align`: each row's bytes and its offset from the
+/// image's start. None for an unsupported pair or an offset past u32.
+pub fn place(
+    rgba: &[u8],
+    c: Clip,
+    width: usize,
+    format: u32,
+    ty: u32,
+    align: usize,
+) -> Option<Vec<(u32, Vec<u8>)>> {
+    let packed = pack(rgba, c.w, c.h, format, ty, 1)?;
+    let row = row_bytes(c.w, format, ty, 1);
+    let stride = row_bytes(width, format, ty, align);
+    let pixel = row_bytes(1, format, ty, 1);
+    (0..c.h)
+        .map(|i| {
+            let start = i.checked_mul(row)?;
+            let r = packed.get(start..start.checked_add(row)?)?;
+            let at =
+                c.dy.checked_add(i)?
+                    .checked_mul(stride)?
+                    .checked_add(c.dx.checked_mul(pixel)?)?;
+            Some((u32::try_from(at).ok()?, r.to_vec()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mesa _mesa_float_to_snorm: round(c * (2^(n-1) - 1)); 0 packs as 0, 1 as the maximum.
+    #[test]
+    fn signed_types_as_mesa_packs_them() {
+        let px = [0u8, 255, 128, 0];
+        assert_eq!(
+            pack(&px, 1, 1, e::RGBA, e::BYTE, 1).unwrap(),
+            [0, 127, 64, 0]
+        );
+        let s = pack(&px, 1, 1, e::RGB, e::SHORT, 1).unwrap();
+        assert_eq!(s, [0, 0, 0xff, 0x7f, 0x40, 0x40]); // 0, 32767, round(128/255 * 32767) = 16448
+        let i = pack(&px, 1, 1, e::GREEN, e::INT, 1).unwrap();
+        assert_eq!(i, i32::MAX.to_le_bytes());
+    }
+
+    /// Mesa _mesa_clip_readpixels: the visible part only, placed at its offset in the
+    /// program's rectangle; nothing for a rectangle off the framebuffer.
+    #[test]
+    fn clipped_to_the_framebuffer() {
+        assert_eq!(clip(10, 10, 5, 5, (8, 8)), None);
+        assert_eq!(
+            clip(0, 0, 65536, 65536, (8, 8)).map(|c| (c.w, c.h)),
+            Some((8, 8))
+        );
+        let c = clip(-2, -1, 4, 3, (8, 8)).unwrap();
+        assert_eq!(
+            c,
+            Clip {
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 2,
+                dx: 2,
+                dy: 1
+            }
+        );
+        // 2 x 2 visible RGBA8 pixels into a 4-pixel-wide RGBA ubyte image: rows at 1 * 16 + 2 * 4.
+        let rows = place(&[1u8; 16], c, 4, e::RGBA, e::UNSIGNED_BYTE, 4).unwrap();
+        assert_eq!(
+            rows.iter().map(|(o, r)| (*o, r.len())).collect::<Vec<_>>(),
+            [(24, 8), (40, 8)]
+        );
+    }
 
     #[test]
     fn float_rgba_and_rgb() {

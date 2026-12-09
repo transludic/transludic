@@ -202,7 +202,10 @@ impl Context {
         let cs = self.pop16();
         self.cpu.regs.set_cs(cs);
         let flags = self.pop16();
-        self.cpu.flags = Flags::from_bits(flags as u32).unwrap();
+        // IRET restores IF with the rest of the flags (Intel SDM IRET); a real-mode DOS
+        // program's IF is crate::dos's, which hardware interrupt delivery reads (issue 497).
+        crate::dos::set_if(flags & 0x200 != 0);
+        self.cpu.flags = Flags::from_bits_retain(flags as u32);
         self.indirect16((cs, ip).into())
     }
 
