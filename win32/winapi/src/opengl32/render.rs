@@ -20,12 +20,18 @@ pub type Vertex = [f32; 10];
 pub struct Draw {
     pub mvp: [f32; 16],
     pub texture: Option<u32>,
+    /// The texture environment with the bound texture's base internal format, as the shader's
+    /// u_textured numbers them (FRAGMENT): the mode (1 GL_MODULATE, 2 GL_REPLACE, 3 GL_DECAL,
+    /// 4 GL_BLEND, 5 GL_ADD) or'd with 8 times the base (0 RGBA, 1 RGB, 2 ALPHA, 3 LUMINANCE,
+    /// 4 LUMINANCE_ALPHA, 5 INTENSITY).
+    pub env: i32,
     /// GL alpha test function (GL_LESS...), or 0 for no test.
     pub alpha_func: u32,
     pub alpha_ref: f32,
     /// Fog (GL 1.1 spec 3.9), packed for one uniform: column 0 the modelview's z row (eye z of
     /// a position), column 1 (mode: 0 off, 1 LINEAR, 2 EXP, 3 EXP2; end; 1 / (end - start);
-    /// density), column 2 the fog colour. A mat4, so the page (remote.rs) needs no new call.
+    /// density), column 2 the fog colour; column 3 is the texture environment color
+    /// (GL_TEXTURE_ENV_COLOR). A mat4, so the page (remote.rs) needs no new call.
     pub fog: [f32; 16],
 }
 
@@ -51,7 +57,8 @@ void main() {
 const FRAGMENT: &str = "#version 300 es
 precision highp float;
 uniform sampler2D u_tex;
-uniform bool u_textured;
+// 0: untextured; else Draw::env.
+uniform int u_textured;
 uniform int u_alpha_func;
 uniform float u_alpha_ref;
 uniform mat4 u_fog;
@@ -61,7 +68,29 @@ in float v_fogc;
 out vec4 o_color;
 void main() {
     vec4 c = v_color;
-    if (u_textured) c *= texture(u_tex, v_uv); // GL_MODULATE
+    if (u_textured != 0) {
+        // GL 1.1 spec 3.8.5, table 3.11 (GL_ADD: GL 1.3 table 3.23). GLES samples the
+        // texture as uploaded; first make it the base internal format's (Ct, At, Lt, It).
+        vec4 t = texture(u_tex, v_uv);
+        int mode = u_textured & 7, base = u_textured >> 3;
+        if (base == 1) t.a = 1.0;
+        else if (base == 3) t = vec4(t.rrr, 1.0);
+        else if (base == 4) t.rgb = t.rrr;
+        else if (base == 5) t = t.rrrr;
+        vec4 cc = u_fog[3], r = c;
+        if (mode == 1) r = c * t;
+        else if (mode == 2) { r.rgb = t.rgb; if (base != 1 && base != 3) r.a = t.a; }
+        else if (mode == 3) r.rgb = mix(c.rgb, t.rgb, t.a);
+        else if (mode == 4) {
+            r.rgb = mix(c.rgb, cc.rgb, t.rgb);
+            r.a = base == 5 ? mix(c.a, cc.a, t.a) : c.a * t.a;
+        } else if (mode == 5) {
+            r.rgb = c.rgb + t.rgb;
+            r.a = base == 5 ? c.a + t.a : c.a * t.a;
+        }
+        if (base == 2) r.rgb = c.rgb; // GL_ALPHA: Cv = Cf in every mode
+        c = clamp(r, 0.0, 1.0);
+    }
     // Fog blends the colour, not alpha, before the alpha test (GL 1.1 spec 3.9, 4.1).
     int fog_mode = int(u_fog[1].x);
     if (fog_mode != 0) {
@@ -109,7 +138,7 @@ pub struct Renderer {
     /// browser each GL call is a call out to JavaScript.
     last: Option<Draw>,
     /// The u_textured value last sent.
-    textured: Option<bool>,
+    textured: Option<i32>,
     /// The texture bound now.
     bound: Option<Texture>,
     /// The color and depth/stencil storage (format, buffer) of the offscreen framebuffer frames
@@ -276,9 +305,10 @@ impl Renderer {
             if last.is_none_or(|l| l.mvp != d.mvp) {
                 gl.uniform_matrix_4_f32_slice(self.u_mvp.as_ref(), false, &d.mvp);
             }
-            if self.textured != Some(tex.is_some()) {
-                gl.uniform_1_i32(self.u_textured.as_ref(), tex.is_some() as i32);
-                self.textured = Some(tex.is_some());
+            let textured = if tex.is_some() { d.env } else { 0 };
+            if self.textured != Some(textured) {
+                gl.uniform_1_i32(self.u_textured.as_ref(), textured);
+                self.textured = Some(textured);
             }
             if self.bound != tex || last.is_none() {
                 gl.bind_texture(glow::TEXTURE_2D, tex);
@@ -296,6 +326,7 @@ impl Renderer {
             self.last = Some(Draw {
                 mvp: d.mvp,
                 texture: d.texture,
+                env: d.env,
                 alpha_func: d.alpha_func,
                 alpha_ref: d.alpha_ref,
                 fog: d.fog,
