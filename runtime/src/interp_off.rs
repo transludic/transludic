@@ -37,3 +37,15 @@ pub type ReportFn = fn(u32, &'static str);
 pub fn set_report(_: ReportFn) {}
 pub type EntryHookFn = fn(&mut Context, u32) -> Option<u32>;
 pub fn set_entry_hook(_: EntryHookFn) {}
+
+/// tc's translation gap (see interp.rs): without the interpreter, a failure naming the
+/// instruction tc couldn't translate.
+#[cold]
+#[inline(never)]
+pub fn translation_gap(_: &mut Context, pc: u32, what: &'static str) -> u32 {
+    crate::note_failure("translation-gap", pc);
+    panic!(
+        "translation gap at {pc:#x}: {what} (tc couldn't translate it; built without the \
+         interpreter fallback, feature `interp`)"
+    );
+}

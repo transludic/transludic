@@ -15,6 +15,8 @@ mod heap;
 mod legacy;
 mod lfile;
 mod load_module;
+mod locale;
+mod locale_data;
 mod memstatus_wine;
 mod misc;
 mod nls;
@@ -48,6 +50,7 @@ pub use heap::*;
 pub use legacy::*;
 pub use lfile::*;
 pub use load_module::*;
+pub use locale::*;
 pub use misc::*;
 pub use nls::*;
 pub use pipe::*;
@@ -66,6 +69,8 @@ pub use wide::*;
 mod unimpl;
 pub use unimpl::*;
 
+#[cfg(test)]
+mod locale_tests;
 #[cfg(test)]
 mod tests_push25;
 #[cfg(test)]

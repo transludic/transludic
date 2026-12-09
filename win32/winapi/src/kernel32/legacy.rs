@@ -326,22 +326,30 @@ pub fn GetStringTypeExA(
 /// ConvertDefaultLocale. Wine: dlls/kernelbase/locale.c ConvertDefaultLocale
 /// (NlsValidateLocale): LOCALE_NEUTRAL, LOCALE_USER_DEFAULT, LOCALE_SYSTEM_DEFAULT,
 /// LOCALE_CUSTOM_DEFAULT and LOCALE_CUSTOM_UNSPECIFIED are the user's (system's) default
-/// locale, US English here, as is English with SUBLANG_NEUTRAL (locale.c 4342); other
-/// locales are returned as they are (Wine maps every neutral language to its default
-/// sublanguage from locale.nls, which winapi doesn't carry).
+/// locale, US English here, and a neutral language is its default sublanguage (locale.c 4342;
+/// recorded under Wine 12: 0x07 is de-DE's data). Only the carried locales' languages (German,
+/// English) are mapped (locale.rs); other locales are returned as they are.
+// provenance: wine-informed dlls/kernelbase/locale.c ConvertDefaultLocale
 #[win32_derive::dllexport]
 pub fn ConvertDefaultLocale(_ctx: &mut Context, Locale: u32) -> u32 {
     match Locale {
-        0 | 0x400 | 0x800 | 0xc00 | 0x1000 | 0x09 => 0x409,
-        l => {
-            if l & 0xfc00 == 0 {
-                crate::faked::faked!(
-                    "kernel32",
-                    "ConvertDefaultLocale: a neutral language other than English isn't mapped to its default sublanguage"
-                );
+        0 | 0x400 | 0x800 | 0xc00 | 0x1000 => super::locale::LCID_DEFAULT,
+        l if l & 0xfc00 == 0 && l != 0x7f => {
+            match super::locale::carried()
+                .iter()
+                .find(|c| c.lcid & 0x3ff == l)
+            {
+                Some(c) => c.lcid,
+                None => {
+                    crate::faked::faked!(
+                        "kernel32",
+                        "ConvertDefaultLocale: a neutral language other than English and German isn't mapped to its default sublanguage"
+                    );
+                    l
+                }
             }
-            l
         }
+        l => l,
     }
 }
 
@@ -403,6 +411,18 @@ mod edge_tests {
                 assert_eq!(GlobalDeleteAtom(&mut ctx, atom), atom);
             }
             assert_eq!(GlobalDeleteAtom(&mut ctx, 0xbfff), 0);
+            // provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/kernel32_oracle.c)
+            // A string atom added twice takes two deletes, each answering 0 (Wine 12.0-rc1:
+            // deusex-web tools/wine_oracle/kernel32_oracle.c). Found by: mutation.
+            put(&mut ctx, b"Twice\0");
+            let t = GlobalAddAtomA(&mut ctx, s);
+            assert_eq!(GlobalAddAtomA(&mut ctx, s), t);
+            assert_eq!(GlobalDeleteAtom(&mut ctx, t), 0);
+            assert_eq!(GlobalFindAtomA(&mut ctx, s), t);
+            assert_eq!(GlobalDeleteAtom(&mut ctx, t), 0);
+            assert_eq!(GlobalFindAtomA(&mut ctx, s), 0);
+            assert_eq!(GlobalDeleteAtom(&mut ctx, t), t);
+            assert_eq!(GlobalDeleteAtom(&mut ctx, 0x1234), 0);
             for (buf, size) in [(0x3000, 0), (0x3000, -5), (end - 2, 16), (u32::MAX, 16)] {
                 assert_eq!(
                     GlobalGetAtomNameA(&mut ctx, a, buf, size),

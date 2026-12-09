@@ -1060,3 +1060,15 @@ fn stateblock_not_faked() {
     assert_eq!(IDirect3DDevice9::SetClipPlane_STUB, NONE);
     assert_eq!(IDirect3DDevice9::SetStreamSourceFreq_STUB, NONE);
 }
+
+/// SetStreamSource past the 16 streams is D3DERR_INVALIDCALL whether or not a state block is
+/// being recorded. Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_stream_source
+/// (WINED3D_MAX_STREAMS); dlls/d3d9/tests/device.c test_set_stream_source's stream 16 check.
+#[test]
+fn set_stream_source_past_16_streams() {
+    let mut ctx = context();
+    assert_eq!(
+        IDirect3DDevice9::SetStreamSource(&mut ctx, DEV, STREAMS, VB0, 0, 32),
+        D3DERR_INVALIDCALL
+    );
+}

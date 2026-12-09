@@ -123,7 +123,10 @@ fn primary_present_due() {
 }
 
 /// Before SetDisplayMode, GetDisplayMode reports the mode a primary surface is made in
-/// (DEFAULT_MODE), not another one.
+/// (display_mode), not another one. The mode itself diverges from Wine's (the desktop's) on
+/// purpose and is logged as faked (issue 500), so no value is asserted here: only that the two
+/// agree, as Wine's primary and GetDisplayMode do (dlls/ddraw/surface.c ddraw_surface_create
+/// sizes a primary from wined3d_output_get_display_mode, as ddraw7_GetDisplayMode reports).
 #[test]
 fn display_mode_default_agrees() {
     in_own_process(
@@ -138,9 +141,15 @@ fn display_mode_default_agrees() {
                 ctx.memory.read::<u32>(desc + 12),
                 ctx.memory.read::<u32>(desc + 16),
             );
-            let (dw, dh, bpp) = DEFAULT_MODE;
+            let (dw, dh, bpp) = display_mode();
             assert_eq!((w, h, pitch), (dw, dh, dw * bpp / 8));
-            assert_eq!(display_mode(), DEFAULT_MODE);
+            // The default is ours, not Wine's: it must be in the faked-feature registry.
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|s| s.1 == "ddraw" && s.2.contains("before SetDisplayMode")),
+                "the default display mode is not logged as faked"
+            );
         },
     );
 }
@@ -205,6 +214,9 @@ fn palettized_primary_and_screen_palette() {
         concat!(module_path!(), "::palettized_primary_and_screen_palette"),
         || {
             let mut ctx = context();
+            // Releasing surfaces frees their memory: a process heap.
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
             let caps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX;
             assert_eq!(
                 surface_usage(caps, fmt::P8),
@@ -247,7 +259,12 @@ fn palettized_primary_and_screen_palette() {
                 DD_OK
             );
             assert_eq!(lock().screen_palette, pal);
-            assert_eq!(d3d9::lock().palettes[&0][7], [7, 0, 0, 0xff]);
+            let screen = d3d9::lock().screen_palette.clone().unwrap();
+            assert_eq!(screen.0[7], [7, 0, 0, 0xff]);
+            assert_eq!(screen.1, vec![primary, back]);
+            // The screen's palette isn't the texture palette (issue 503): a P8 texture's own
+            // palette doesn't change the screen's colors.
+            assert!(!d3d9::lock().palettes.contains_key(&0));
 
             for s in [primary, back] {
                 d3d9::lock().objects.get_mut(&s).unwrap().dirty = false;
@@ -266,7 +283,82 @@ fn palettized_primary_and_screen_palette() {
             for s in [primary, back] {
                 assert!(d3d9::lock().objects[&s].dirty, "{s:#x} not converted again");
             }
-            assert_eq!(d3d9::lock().palettes[&0][0], [1, 2, 3, 0xff]);
+            let screen = d3d9::lock().screen_palette.clone().unwrap();
+            assert_eq!(screen.0[0], [1, 2, 3, 0xff]);
+            // A texture's palette set after the screen's leaves the screen's colors (issue 503).
+            let tex = 0x3020;
+            put_object(tex, Kind::Surface, d3d9::surface(8, 8, fmt::P8, 0, 0, 0));
+            lock().surfaces.insert(
+                tex,
+                Surf {
+                    refs: 1,
+                    caps: DDSCAPS_TEXTURE,
+                    width: 8,
+                    height: 8,
+                    format: fmt::P8,
+                    obj: tex,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(IDirectDrawSurface4::SetPalette(&mut ctx, tex, other), DD_OK);
+            assert_eq!(d3d9::lock().screen_palette.clone().unwrap(), screen);
+            assert_eq!(
+                d3d9::lock().palettes[&0][0],
+                [1, 2, 3, 0],
+                "the texture palette, as set"
+            );
+            // A texture showing the screen's palette takes its new entries too (F5).
+            assert_eq!(IDirectDrawSurface4::SetPalette(&mut ctx, tex, pal), DD_OK);
+            ctx.memory.write::<[u8; 4]>(table, [9, 8, 7, 0]);
+            assert_eq!(
+                IDirectDrawPalette::SetEntries(&mut ctx, pal, 0, 0, 1, table),
+                DD_OK
+            );
+            assert_eq!(d3d9::lock().palettes[&0][0], [9, 8, 7, 0]);
+            assert_eq!(
+                d3d9::lock().screen_palette.clone().unwrap().0[0],
+                [9, 8, 7, 0xff]
+            );
+            // The screen's objects follow the primary chain (F4): a back buffer attached later
+            // is converted, one deleted isn't, and none are once the primary is gone.
+            let back2 = 0x3030;
+            put_object(
+                back2,
+                Kind::Surface,
+                d3d9::surface(64, 32, fmt::P8, 0, 0, 0),
+            );
+            lock().surfaces.insert(
+                back2,
+                Surf {
+                    refs: 1,
+                    caps: DDSCAPS_BACKBUFFER,
+                    width: 64,
+                    height: 32,
+                    format: fmt::P8,
+                    obj: back2,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                IDirectDrawSurface4::AddAttachedSurface(&mut ctx, primary, back2),
+                DD_OK
+            );
+            assert_eq!(
+                d3d9::lock().screen_palette.clone().unwrap().1,
+                vec![primary, back, back2]
+            );
+            assert_eq!(
+                IDirectDrawSurface4::DeleteAttachedSurface(&mut ctx, primary, 0, back2),
+                DD_OK
+            );
+            assert_eq!(
+                d3d9::lock().screen_palette.clone().unwrap().1,
+                vec![primary, back]
+            );
+            while lock().surfaces.contains_key(&primary) {
+                surface_release(&mut ctx, primary);
+            }
+            assert!(d3d9::lock().screen_palette.is_none());
         },
     );
 }

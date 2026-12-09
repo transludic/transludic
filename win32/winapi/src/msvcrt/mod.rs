@@ -27,9 +27,13 @@ mod batch7_tests;
 mod batch8_tests;
 #[cfg(test)]
 mod batch9_tests;
+#[cfg(test)]
+mod locale_named_tests;
 mod cxx;
 mod heap;
 mod locale;
+mod locale_cp1252;
+mod locale_wine;
 mod math;
 mod ms;
 #[cfg(test)]
@@ -421,9 +425,12 @@ pub fn __doserrno(ctx: &mut Context) -> u32 {
     tls(ctx) + Tls::DOSERRNO
 }
 
+/// int _XcptFilter(NTSTATUS ex, EXCEPTION_POINTERS *ptrs): the C runtime's filter for the
+/// signal handlers (Wine: dlls/msvcrt/except.c _XcptFilter -> msvcrt_exception_filter).
+// provenance: wine-informed dlls/msvcrt/except.c _XcptFilter
 #[win32_derive::dllexport(cdecl)]
-pub fn _XcptFilter(_ctx: &mut Context) {
-    todo!()
+pub fn _XcptFilter(ctx: &mut Context, _ex: u32, ptrs: u32) -> i32 {
+    startup::exception_filter(ctx, ptrs)
 }
 
 #[win32_derive::dllexport(cdecl)]

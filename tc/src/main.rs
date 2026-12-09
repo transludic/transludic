@@ -372,6 +372,10 @@ fn run() -> anyhow::Result<()> {
     tc::RUSTFMT.store(!args.no_rustfmt, std::sync::atomic::Ordering::Relaxed);
     tc::REPORT_INDIRECT.store(args.report_indirect, std::sync::atomic::Ordering::Relaxed);
     tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
+    if args.trace && !matches!(state.module, Module::DOS(_)) {
+        // The traces are DOSBox-format state dumps (Context::dump_dosbox).
+        anyhow::bail!("--trace is only supported for DOS modules");
+    }
     state.generate(args.trace, args.functions, args.abi_trust, &args.out)
 }
 

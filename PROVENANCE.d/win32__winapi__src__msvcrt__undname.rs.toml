@@ -5,10 +5,10 @@ scope = "file"
 functions = []
 licence = "LGPL-2.1-or-later"
 upstream = ["wine-12.0-rc1 dlls/msvcrt/undname.c", "wine-12.0-rc1 dlls/msvcrt/tests/cpp.c (tests: wine-data)", "wine-12.0-rc1 dlls/ucrtbase/tests (tests: wine-data)"]
-introduced_by = ["85e81d92"]
+introduced_by = ["e7e50295"]
 found_by = "lane"
 status = "being-replaced"
-replaced_by = {branch = "crtundname-fixes"}
+replaced_by = {branch = "crtundname-fixes", commit = "629e60b4", evidence = "deusex-web traces/cleanroom/crtundname/evidence.json, contact_note.txt (max similarity 0.056 vs Wine undname.c over 109 functions)", with = "LLVM MicrosoftDemangle port (other-Apache-2.0 WITH LLVM-exception) and a clean printer"}
 note = "tests module is wine-data (Wine's demangle tables)"
 clean_source = "LLVM MicrosoftDemangle (Apache-2.0 WITH LLVM-exception)"
 pending = "crtcxx-fixes"

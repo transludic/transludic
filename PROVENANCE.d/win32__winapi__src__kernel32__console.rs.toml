@@ -10,4 +10,3 @@ found_by = "lane"
 status = "tainted"
 replaced_by = {}
 note = "review issue 0629; jksw3-fixes 70be7544 moves these into kernel32/console_wine.rs (own entry): drop this entry when jksw3 merges"
-pending = "jksw-fixes"
