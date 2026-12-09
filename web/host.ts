@@ -13,7 +13,7 @@ import { MAGIC as WEBGPU_MAGIC, WebGPUPlayer, requestGpu } from "./webgpu.js";
 import { frameShown, framesShown, pressHeld } from "./frames.js";
 import { WakeLock } from "./wakelock.js";
 import { d3d9Backend, type D3d9Backend } from "./d3d9backend.js";
-import { Telemetry, telemetryAllowed, telemetryNotice } from "./telemetry.js";
+import { linkAllowed, Telemetry, telemetryAllowed, telemetryNotice, telemetrySampled } from "./telemetry.js";
 import { CoverageUpload, pickCoverage } from "./coverage.js";
 import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
@@ -1973,11 +1973,12 @@ async function main() {
   // Before anything can fail, so the failure is reported.
   // The dev server's ?telemetry; a hosted build's with a telemetry server (config.ts TELEMETRY_URL),
   // unless the visitor opted out: held until the start screen's tap, whose notice can turn it off.
-  // A fraction of hosted sessions (or ?telemetry) also send frame statistics and the log.
+  // A random fraction of hosted sessions also send frame statistics and the log (or ?telemetry, in
+  // a browser whose visitor allowed it with the notice's control: telemetrySampled).
   const telemetry = !HOSTED && params.has("telemetry")
     ? new Telemetry("./__telemetry")
     : HOSTED && TELEMETRY_URL && telemetryAllowed(params)
-      ? new Telemetry(TELEMETRY_URL, { hosted: true, sampled: params.has("telemetry") || Math.random() < TELEMETRY_FRAMES, start: { build: BUILD } })
+      ? new Telemetry(TELEMETRY_URL, { hosted: true, sampled: telemetrySampled(params, TELEMETRY_FRAMES), start: { build: BUILD } })
       : undefined;
 
   if (!HOSTED && !params.has("exe")) {
@@ -2025,11 +2026,11 @@ async function main() {
   }
   // The start screen's line about telemetry, with its opt-out link.
   let notice: HTMLElement | undefined;
-  if (HOSTED && TELEMETRY_URL) startScreenHooks.push((screen) => (notice = telemetryNotice(screen, telemetry)));
+  if (HOSTED && TELEMETRY_URL) startScreenHooks.push((screen) => (notice = telemetryNotice(screen, telemetry, TELEMETRY_FRAMES, COVERAGE_GAMES.includes(name) ? COVERAGE_PERCENT : 0)));
   const start = HOSTED && program ? await startScreen(program) : undefined;
   notice?.remove();
   // The coverage variant of the program, for some of the visitors who send telemetry (coverage.ts).
-  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT)) setVariant("cov");
+  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT, linkAllowed())) setVariant("cov");
   telemetry?.release(exeVariant() ? { variant: exeVariant(), covBuild: COVERAGE_BUILD } : {});
   load.started();
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)

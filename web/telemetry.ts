@@ -4,10 +4,12 @@
 //   on devices with no debugger to attach, such as an iPad. Nothing is sent without the
 //   parameter, and a server without the endpoint just ignores the posts.
 // - A hosted build with a telemetry endpoint (config.ts TELEMETRY_URL; publish/cloudflare/): every
-//   visitor who hasn't opted out (telemetryAllowed) sends crash and error reports; a fraction of
-//   sessions (`sampled`) also frame statistics, marks and the program's log. Nothing is posted
-//   before the start screen's tap (`release`), so the notice there (telemetryNotice) can turn it
-//   off first; input recordings are never sent.
+//   visitor who hasn't opted out (telemetryAllowed) sends crash and error reports; a random
+//   fraction of sessions (`sampled`, telemetrySampled) also frame statistics, marks and the
+//   program's log. Nothing is posted before the start screen's tap (`release`), so the notice there
+//   (telemetryNotice), which says so, can turn it off first; input recordings are never sent.
+//   ?telemetry samples a hosted session only in a browser whose visitor allowed it with the
+//   notice's control (stored): someone else's link turns nothing on.
 
 type Sample = Record<string, unknown>;
 
@@ -27,8 +29,9 @@ export interface TelemetryOptions {
 /** What an unsampled hosted session sends: its start, its failures (and the log before each),
  * stalls, which graphics backend it got, and the table of features winapi faked for the program
  * ("faked", testrun.ts: kind, area, what and a count each; no input, nothing the player typed),
- * which the catalog's scorecard reads for every session, not a sample (C5). */
-const CRASH_KINDS = new Set(["start", "fail", "error", "stall", "static", "interp-entry", "webgpu", "gpucheck", "d3d9", "webgl", "log", "faked"]);
+ * which the catalog's scorecard reads for every session, not a sample (C5); and the page's own
+ * failures gpuloss.ts reports (gpu-blocked: no usable GPU; unhandledrejection). */
+const CRASH_KINDS = new Set(["start", "fail", "error", "stall", "static", "interp-entry", "webgpu", "gpucheck", "d3d9", "webgl", "log", "faked", "gpu-blocked", "unhandledrejection"]);
 /** A hosted session's failure reports at most (a program failing in a loop). */
 const MAX_CRASHES = 50;
 /** The program's log sent with a hosted session's failure: its last this many characters. */
@@ -42,7 +45,7 @@ export class Telemetry {
   private queue: Sample[] = [];
   readonly session = Math.random().toString(36).slice(2, 10);
   private readonly hosted: boolean;
-  private readonly sampled: boolean;
+  private sampled: boolean;
   /** Hosted: no post until the start screen's tap (release); off: nothing at all (disable). */
   private held: boolean;
   private off = false;
@@ -122,6 +125,20 @@ export class Telemetry {
     const first = this.queue.find((s) => s["kind"] === "start");
     if (first) Object.assign(first, start);
     void this.post(false);
+  }
+
+  /** Whether this session sends everything (frame statistics, marks, the log). */
+  get sendsLog(): boolean {
+    return this.sampled && !this.off;
+  }
+
+  /** Hosted, before the tap: the visitor allowed the log for this session (the notice's control
+   * on a ?telemetry link). What was dropped before (marks) stays dropped; the log is all kept. */
+  sampleThis(): void {
+    if (!this.held) return;
+    this.sampled = true;
+    const first = this.queue.find((s) => s["kind"] === "start");
+    if (first) first["sampled"] = true;
   }
 
   /** The visitor turned telemetry off: nothing queued or later is sent. */
@@ -350,8 +367,10 @@ function hostedParams(): string {
   return q ? `?${q}` : "";
 }
 
-/** localStorage's key for a visitor's choice ("off": no telemetry from this browser). */
+/** localStorage's key for a visitor's choice: "off" (no telemetry from this browser) or LINK_LOGS. */
 const OPT_OUT_KEY = "theseus-telemetry";
+/** The visitor allowed ?telemetry links in this browser to send the log (the notice's "Allow"). */
+const LINK_LOGS = "logs";
 
 function storage(): Storage | undefined {
   try {
@@ -359,6 +378,67 @@ function storage(): Storage | undefined {
   } catch {
     return undefined;
   }
+}
+
+function choice(): string | null {
+  try {
+    return storage()?.getItem(OPT_OUT_KEY) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a hosted session also sends frame statistics, marks and the program's log: a random
+ * `fraction` of sessions (`random` below it), or one opened with ?telemetry in a browser whose
+ * visitor allowed that here before (allowLinkLogs, stored). The parameter alone does nothing, so a
+ * link someone else shares never turns on log upload. */
+export function telemetrySampled(params: URLSearchParams, fraction: number, random = Math.random()): boolean {
+  return (params.has("telemetry") && choice() === LINK_LOGS) || random < fraction;
+}
+
+/** Whether this browser's visitor allowed links that ask for more (?telemetry, ?cov=1): the
+ * notice's "Allow", stored until "Turn off". */
+export function linkAllowed(): boolean {
+  return choice() === LINK_LOGS;
+}
+
+/** What a link asks this browser to send beyond the usual ("?telemetry": the full log; "?cov=1":
+ * the coverage build's report of the code that ran), as the notice's sentence; "" if nothing. */
+export function linkAsk(params: URLSearchParams): string {
+  const asks: [string, string][] = [];
+  if (params.has("telemetry")) asks.push(["?telemetry", "the full log and performance statistics"]);
+  if (params.get("cov") === "1") asks.push(["?cov=1", "which parts of the game's code ran (a slower build that records it)"]);
+  if (!asks.length) return "";
+  return `This link (${asks.map((a) => a[0]).join(", ")}) asks to send ${asks.map((a) => a[1]).join(", and ")} from every session opened with it in this browser. `;
+}
+
+/** The notice's "Allow": links opened in this browser that ask for more (linkAsk) get it, until
+ * "Turn off". */
+export function allowLinkLogs(): void {
+  try {
+    storage()?.setItem(OPT_OUT_KEY, LINK_LOGS);
+  } catch {}
+}
+
+/** The start screen's sentence about telemetry: what is sent, from which sessions, and what the
+ * log holds. `on`: telemetry runs (off: by the visitor's choice); `sampled`: this session sends the
+ * log; `byLink`: because of an allowed ?telemetry link; `fraction`: of sessions sampled at random;
+ * `coverage`: the percentage of visitors who run this game's coverage variant (coverage.ts), 0 for
+ * a build or game without one. */
+export function noticeText(s: { on: boolean; sampled: boolean; byLink: boolean; fraction: number; coverage?: number }): string {
+  const coverage = s.coverage ?? 0;
+  if (!s.on) return coverage > 0 ? "Crash reports, logs and code coverage are off for this browser. " : "Crash reports and logs are off for this browser. ";
+  const pct = `${+(s.fraction * 100).toFixed(1)}%`;
+  const log = "the game's full log (the text the game and the emulator print: files it opens, settings, warnings and errors)";
+  const extra = s.byLink
+    ? `This session sends ${log} and performance statistics, because this browser allowed it for ?telemetry links. `
+    : s.sampled
+      ? `This session is one of a random ${pct} that also send ${log} and performance statistics. `
+      : s.fraction > 0
+        ? `A random ${pct} of sessions also send ${log} and performance statistics. `
+        : "";
+  const cov = coverage > 0 ? `A random ${+coverage.toFixed(1)}% of visitors also run a slower build of the game that uploads which parts of its code ran: no personal data and no log. ` : "";
+  return `This page sends crash reports, with the end of the game's log, to help fix bugs. ${extra}${cov}Never your keystrokes or saved games. `;
 }
 
 /** Whether a hosted page may send telemetry: not after ?notelemetry (which also turns it off for
@@ -379,17 +459,37 @@ export function telemetryAllowed(params: URLSearchParams): boolean {
   return !(nav.globalPrivacyControl === true || nav.doNotTrack === "1");
 }
 
-/** The start screen's one line about telemetry, with a link that turns it off (or, when off by
- * the visitor's choice, back on from the next start). Returns the line, to remove at the tap. */
-export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | undefined): HTMLElement {
+/** The start screen's lines about telemetry (noticeText), with a link that turns it off (or, when
+ * off by the visitor's choice, back on from the next start); on a ?telemetry or ?cov=1 link, a
+ * second that allows such links to send what they ask for from this browser (linkAsk). Returns the line, to remove at the tap.
+ * `fraction`: of sessions sampled at random (config.ts TELEMETRY_FRAMES); `coverage`: the
+ * percentage of visitors who run this game's coverage variant, or 0. */
+export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | undefined, fraction: number, coverage = 0): HTMLElement {
   const line = document.createElement("p");
   line.className = "small";
   line.id = "telemetry-notice";
   const link = document.createElement("a");
   link.href = "#";
+  const params = new URLSearchParams(location.search);
   const show = (on: boolean) => {
     link.textContent = on ? "Turn off" : "Turn on";
-    line.replaceChildren(on ? "This page sends crash reports and anonymous performance statistics to help fix bugs. " : "Crash reports are off for this browser. ", link);
+    const byLink = on && params.has("telemetry") && linkAllowed();
+    line.replaceChildren(noticeText({ on, sampled: on && !!telemetry?.sendsLog, byLink, fraction, coverage }), link);
+    // (The control a ?telemetry or ?cov=1 link needs: the parameter alone turns nothing on.)
+    const ask = linkAsk(params);
+    if (on && ask && !linkAllowed()) {
+      const allow = document.createElement("a");
+      allow.href = "#";
+      allow.id = "telemetry-allow";
+      allow.textContent = "Allow";
+      allow.onclick = (e) => {
+        e.preventDefault();
+        allowLinkLogs();
+        if (params.has("telemetry")) telemetry?.sampleThis();
+        show(true);
+      };
+      line.append(document.createElement("br"), ask, allow);
+    }
   };
   link.onclick = (e) => {
     e.preventDefault();
