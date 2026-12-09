@@ -36,6 +36,7 @@ void main() {
 export const COPY = `
 void main() { FragColor = vec4(texture(Source, vTex).rgb, 1.0); }`;
 
+// provenance: other-LicenseRef-PublicDomain libretro glsl-shaders interpolation/shaders/sharp-bilinear-simple.glsl (rsn8887, based on TheMaister; "License: Public domain") (LicenseRef-PublicDomain)
 /** Sharp bilinear: as if scaled nearest-neighbour to the largest whole multiple that fits, then
  * bilinearly for the rest; one bilinear sample at a position moved toward its texel's center.
  * After the idea of Themaister's sharp-bilinear (libretro, public domain). */

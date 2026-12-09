@@ -1,0 +1,12 @@
+# dos/src/flat/bios.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "dos/src/flat/bios.rs"
+class = "other-LicenseRef-PublicDomain"
+scope = "partial"
+functions = ["date (civil_from_days)"]
+licence = "LicenseRef-PublicDomain (Hinnant)"
+upstream = ["Howard Hinnant, chrono-Compatible Low-Level Date Algorithms"]
+introduced_by = ["7d0df291"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "the ARROW cursor is a standard bitmap (clean fact, issue 0668 closed)"

@@ -1,0 +1,12 @@
+# win32/winapi/src/d3d9/backend.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3d9/backend.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["ffp_ps_key"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/wined3d/utils.c is_invalid_op (lines 5496-5515) and wined3d_ffp_get_fs_settings (lines 6100-6180)"]
+introduced_by = ["3c1b6df7"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

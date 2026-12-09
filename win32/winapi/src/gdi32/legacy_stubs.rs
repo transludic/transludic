@@ -1,3 +1,4 @@
+// provenance-begin: wine-data/fact dlls/gdi32/gdi32.spec (export names, argument counts) (borderline: see plans/PROVENANCE_INVENTORY.md)
 //! gdi32 functions only statically linked MFC (printing, mapping modes, clipping) reaches:
 //! reported, and failed or succeeded without effect.
 
@@ -113,3 +114,4 @@ pub fn StretchDIBits(
         a12
     )
 }
+// provenance-end

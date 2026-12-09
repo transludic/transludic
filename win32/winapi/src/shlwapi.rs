@@ -1,4 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// file_name_at, PathFindExtensionA follow Wine (found by the provenance review, issue 628 follow-
+// up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernelbase/path.c:
+//   Copyright 2018 Nikolay Sivov
+//   Copyright 2018 Zhiyi Zhang
+//   Copyright 2021-2023 Zebediah Figura
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Shell path helpers (statically linked MFC calls them on module paths).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -8,6 +19,7 @@ fn at(pszPath: u32, n: usize) -> u32 {
     pszPath.saturating_add(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
+// provenance: wine-port dlls/kernelbase/path.c PathFindFileNameA (lines 1631-1646) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The file name's start: after the last '\\', '/' or ':' that a character other than a
 /// separator follows (a trailing separator doesn't start an empty name).
 fn file_name_at(s: &[u8]) -> usize {
@@ -31,6 +43,7 @@ pub fn PathFindFileNameA(ctx: &mut Context, pszPath: u32) -> u32 {
     at(pszPath, file_name_at(ctx.memory.read_cstr(pszPath)))
 }
 
+// provenance: wine-port dlls/kernelbase/path.c PathFindExtensionA (lines 1200-1219) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The extension's '.': the last '.' with no '\\' or ' ' after it, else the terminator.
 // Wine: dlls/kernelbase/path.c PathFindExtensionA (NULL for a NULL path; only '\\' and ' '
 // end an extension, not '/').

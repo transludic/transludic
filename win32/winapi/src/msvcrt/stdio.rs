@@ -1,3 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// open follows Wine (found by the provenance review, issue 628 follow-up); the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/msvcrt/file.c:
+//   Copyright 1996,1998 Marcus Meissner
+//   Copyright 1996 Jukka Iivonen
+//   Copyright 1997,2000 Uwe Bonnes
+//   Copyright 2000 Jon Griffiths
+//   Copyright 2004 Eric Pouech
+//   Copyright 2004 Juan Lang
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! stdio and low-level I/O. FILE structures live in guest memory (the _iob array for the
 //! first 20, as msvcrt has them) and carry the descriptor and EOF/error flags; descriptors map
 //! to kernel32 file handles, so paths resolve as CreateFile's do. Streams are unbuffered:
@@ -394,6 +407,7 @@ fn file_read(ctx: &mut Context, file: u32, dst: u32, count: u32) -> u32 {
 /// Everything is written through at once: nothing to flush.
 pub(super) fn flush_all(_ctx: &mut Context) {}
 
+// provenance: wine-port dlls/msvcrt/file.c msvcrt_get_flags (lines 1687-1760) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// msvcrt's fopen modes: r w a, +, b t (else _fmode's default).
 fn open(ctx: &mut Context, path: &str, mode: &str) -> Option<(i32, u32)> {
     let mode = mode.trim_start_matches(' ');
@@ -1009,6 +1023,7 @@ fn stat_path(path: &str) -> Option<(u64, bool)> {
     Some((f.seek(SeekFrom::End(0)).ok()?, false))
 }
 
+// provenance: wine-informed dlls/msvcrt/file.c _wstat64
 /// What _stat and _stat64 report: (size, st_mode, drive number), or None for ENOENT.
 // Wine: dlls/msvcrt/file.c _wstat64: trailing blanks are dropped; "X:" alone and (msvcrt before
 // msvcr140) a trailing '\' or '/' not after ':' are ENOENT; mode is read for all, write unless

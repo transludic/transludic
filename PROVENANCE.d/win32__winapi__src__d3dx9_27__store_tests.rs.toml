@@ -1,0 +1,12 @@
+# win32/winapi/src/d3dx9_27/store_tests.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dx9_27/store_tests.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["setup", "put", "cstr", "defines", "opt", "read", "buffer", "file", "golden_vectors", "round_trip", "miss", "from_file", "length_zero"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/d3dx9_36/tests/shader.c ctab_basic / ctab_basic_expected (via shader_test_data.rs)"]
+introduced_by = ["d936cb1e"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

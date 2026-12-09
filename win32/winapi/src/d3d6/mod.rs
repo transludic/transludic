@@ -29,6 +29,7 @@
 //!
 //! Semantics follow Wine's ddraw (LGPL; read, not linked). Interface layouts and argument
 //! counts are generated from Wine's include/ddraw.h and d3d.h (deusex-web hitmanbm/gen_com.py).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case)]
 

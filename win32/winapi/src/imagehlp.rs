@@ -1,4 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// map_and_load_at, pe_bytes, image_load_unload follow Wine (found by the provenance review, issue
+// 628 follow-up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/imagehlp/access.c:
+//   Copyright 1998	Patrik Stridvall
+// Wine 12.0-rc1 dlls/imagehlp/tests/image.c:
+//   Copyright 2008 Juan Lang
+//   Copyright 2010 Andrey Turkin
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! imagehlp.dll: the PE image helpers programs import, as Wine's dlls/imagehlp.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -132,6 +144,7 @@ fn map_and_load(ctx: &mut Context, name: &str, path: Option<&str>, image: u32) -
     ok
 }
 
+// provenance: wine-port dlls/imagehlp/access.c MapAndLoad (lines 132-208) (LGPL-2.1-or-later)
 fn map_and_load_at(
     ctx: &mut Context,
     name: &str,
@@ -314,6 +327,7 @@ pub fn ReBaseImage(
 mod tests {
     use super::*;
 
+    // provenance-begin: wine-data dlls/imagehlp/tests/image.c bin (lines ~100-140) and test_image_load (lines ~560-625) (LGPL-2.1-or-later)
     /// A 0x600-byte PE file as Wine's tests/image.c `bin`: 3 sections (.text, .bss, .idata),
     /// Characteristics 0x102.
     fn pe_bytes() -> Vec<u8> {
@@ -426,6 +440,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
+    // provenance-end
 
     /// Wine's answer: FALSE, ERROR_CALL_NOT_IMPLEMENTED, the out parameters untouched.
     #[test]

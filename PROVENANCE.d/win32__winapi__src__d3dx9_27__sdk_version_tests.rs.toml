@@ -1,0 +1,12 @@
+# win32/winapi/src/d3dx9_27/sdk_version_tests.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dx9_27/sdk_version_tests.rs"
+class = "wine-data/fact"
+scope = "partial"
+functions = ["differs", "aliases_behave_as_27", "alias_list"]
+licence = "none (interface facts)"
+upstream = ["dlls/d3dx9_36/effect.c, include/d3dx9effect.h (D3DX_SDK_VERSION conditionals)"]
+introduced_by = ["eb95c4f3"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"
