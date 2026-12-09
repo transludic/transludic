@@ -754,7 +754,7 @@ impl Gen<'_> {
                 out.push(format!("t{dn} = {e};"));
             }
             op::TEX if self.ver < 0x0200 => {
-                let s = i.src[0];
+                let s = *i.src.first()?;
                 let coord = if s.reg.ty == reg::TEXTURE {
                     tc(s.reg.num)
                 } else {
@@ -771,8 +771,8 @@ impl Gen<'_> {
                 out.push(self.assign(&d, &e)?);
             }
             op::TEX => {
-                let coord = self.src(&i.src[0]);
-                let sn = i.src[1].reg.num;
+                let coord = self.src(i.src.first()?);
+                let sn = i.src.get(1)?.reg.num;
                 let e = match i.control {
                     1 => self.sample(sn, &coord, true, None),
                     2 => {
@@ -781,12 +781,12 @@ impl Gen<'_> {
                     }
                     _ => self.sample(sn, &coord, false, None),
                 };
-                let e = format!("({e}){}", swz_str(i.src[1].swizzle));
+                let e = format!("({e}){}", swz_str(i.src.get(1)?.swizzle));
                 out.push(self.assign(&d, &e)?);
             }
             op::TEXLDL => {
-                let coord = self.src(&i.src[0]);
-                let sn = i.src[1].reg.num;
+                let coord = self.src(i.src.first()?);
+                let sn = i.src.get(1)?.reg.num;
                 self.samplers |= 1 << sn;
                 let ty = self.ps_key.tex_types[sn as usize & 15];
                 let c = if ty == 0 { "xy" } else { "xyz" };
@@ -801,16 +801,16 @@ impl Gen<'_> {
                 );
                 let e = fixup(self.ps_key.fixups[sn as usize & 15], &e);
                 // The sampler's swizzle applies to the result, as texld's.
-                let e = format!("({e}){}", swz_str(i.src[1].swizzle));
+                let e = format!("({e}){}", swz_str(i.src.get(1)?.swizzle));
                 out.push(self.assign(&d, &e)?);
             }
             op::TEXLDD => {
                 // texldd dst, coord, sampler, ddx, ddy: sampled with explicit gradients.
                 // Wine: dlls/wined3d/glsl_shader.c shader_glsl_texldd
-                let coord = self.src(&i.src[0]);
+                let coord = self.src(i.src.first()?);
                 // (A texldd without its two gradient operands isn't translated.)
                 let (dx, dy) = (self.src(i.src.get(2)?), self.src(i.src.get(3)?));
-                let sn = i.src[1].reg.num;
+                let sn = i.src.get(1)?.reg.num;
                 self.samplers |= 1 << sn;
                 let ty = self.ps_key.tex_types[sn as usize & 15];
                 let c = if ty == 0 { "xy" } else { "xyz" };
@@ -824,14 +824,14 @@ impl Gen<'_> {
                     "textureSampleGrad(T{slot}, S{slot}, ({coord}).{c}{arr}, ({dx}).{c}, ({dy}).{c})"
                 );
                 let e = fixup(self.ps_key.fixups[sn as usize & 15], &e);
-                let e = format!("({e}){}", swz_str(i.src[1].swizzle));
+                let e = format!("({e}){}", swz_str(i.src.get(1)?.swizzle));
                 out.push(self.assign(&d, &e)?);
             }
             op::TEXCOORD if self.ver < 0x0104 => {
                 out.push(format!("t{dn} = vec4f(saturate({}.xyz), 1.0);", tc(dn)));
             }
             op::TEXCOORD => {
-                let s = i.src[0];
+                let s = *i.src.first()?;
                 let mut e = tc(s.reg.num);
                 if s.modifier == srcmod::DZ {
                     e = format!("vec4f(({e}).xy / ({e}).z, 1.0, 1.0)");
@@ -860,7 +860,7 @@ impl Gen<'_> {
             }
             op::TEXBEM | op::TEXBEML => {
                 self.uses_bump = true;
-                let s = self.src(&i.src[0]);
+                let s = self.src(i.src.first()?);
                 let coord = format!(
                     "vec4f({}.xy + mat2x2f(D[kb + {dn}u].xy, D[kb + {dn}u].zw) * ({s}).xy, 0.0, 1.0)",
                     tc(dn)
@@ -876,7 +876,7 @@ impl Gen<'_> {
                 }
             }
             op::TEXREG2AR | op::TEXREG2GB | op::TEXREG2RGB => {
-                let s = self.src(&i.src[0]);
+                let s = self.src(i.src.first()?);
                 let c = match i.op {
                     op::TEXREG2AR => format!("vec4f(({s}).wx, 0.0, 1.0)"),
                     op::TEXREG2GB => format!("vec4f(({s}).yz, 0.0, 1.0)"),
@@ -886,7 +886,7 @@ impl Gen<'_> {
                 out.push(format!("t{dn} = {e};"));
             }
             op::TEXM3X2PAD | op::TEXM3X3PAD => {
-                let s = self.src(&i.src[0]);
+                let s = self.src(i.src.first()?);
                 let row = self.texm_row.min(2);
                 let c = XYZW[row];
                 out.push(format!("texm.{c} = dot({}.xyz, ({s}).xyz);", tc(dn)));
@@ -894,7 +894,7 @@ impl Gen<'_> {
                 self.texm_row += 1;
             }
             op::TEXM3X2TEX | op::TEXM3X2DEPTH => {
-                let s = self.src(&i.src[0]);
+                let s = self.src(i.src.first()?);
                 out.push(format!("texm.y = dot({}.xyz, ({s}).xyz);", tc(dn)));
                 self.texm_row = 0;
                 if i.op == op::TEXM3X2DEPTH {
@@ -908,7 +908,7 @@ impl Gen<'_> {
                 }
             }
             op::TEXM3X3TEX | op::TEXM3X3 | op::TEXM3X3SPEC | op::TEXM3X3VSPEC => {
-                let s = self.src(&i.src[0]);
+                let s = self.src(i.src.first()?);
                 out.push(format!("texm.z = dot({}.xyz, ({s}).xyz);", tc(dn)));
                 let rows = self.texm_regs;
                 self.texm_row = 0;
@@ -920,7 +920,7 @@ impl Gen<'_> {
                     }
                     _ => {
                         let eye = if i.op == op::TEXM3X3SPEC {
-                            format!("({}).xyz", self.src(&i.src[1]))
+                            format!("({}).xyz", self.src(i.src.get(1)?))
                         } else {
                             format!("vec3f({}.w, {}.w, {}.w)", tc(rows[0]), tc(rows[1]), tc(dn))
                         };
@@ -933,13 +933,13 @@ impl Gen<'_> {
                 }
             }
             op::TEXDP3TEX => {
-                let s = self.src(&i.src[0]);
+                let s = self.src(i.src.first()?);
                 let c = format!("vec4f(dot({}.xyz, ({s}).xyz), 0.0, 0.0, 1.0)", tc(dn));
                 let e = self.sample(dn, &c, false, None);
                 out.push(format!("t{dn} = {e};"));
             }
             op::TEXDP3 => {
-                let s = self.src(&i.src[0]);
+                let s = self.src(i.src.first()?);
                 out.push(format!("t{dn} = vec4f(dot({}.xyz, ({s}).xyz));", tc(dn)));
             }
             op::TEXDEPTH => {

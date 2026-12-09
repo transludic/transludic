@@ -1640,18 +1640,22 @@ fn surface_copy(
     }
     let (sp, _) = image_size(format, src.0, src.1);
     let (dp, _) = image_size(format, dst.0, dst.1);
-    let row = w.div_ceil(block) * bytes;
-    Some(
-        (0..h.div_ceil(block))
-            .map(|y| {
-                (
-                    (t / block + y) * sp + l / block * bytes,
-                    (dy / block + y) * dp + dx / block * bytes,
-                    row,
-                )
-            })
-            .collect(),
-    )
+    // Offsets in the surfaces' bytes, from guest sizes: computed checked (an overflow copies
+    // nothing).
+    let row = w.div_ceil(block).checked_mul(bytes)?;
+    let at = |row: u32, pitch: u32, x: u32| -> Option<u32> {
+        row.checked_mul(pitch)?
+            .checked_add(x.checked_div(block)?.checked_mul(bytes)?)
+    };
+    (0..h.div_ceil(block))
+        .map(|y| {
+            Some((
+                at(t.checked_div(block)?.checked_add(y)?, sp, l)?,
+                at(dy.checked_div(block)?.checked_add(y)?, dp, dx)?,
+                row,
+            ))
+        })
+        .collect()
 }
 
 /// D3DSTREAMSOURCE_INDEXEDDATA: the stream's frequency is the draw's instance count.

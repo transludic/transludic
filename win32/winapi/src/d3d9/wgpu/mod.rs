@@ -290,14 +290,26 @@ fn sub_rect(
     if l >= rr || t >= b || rr > size.0 || b > size.1 || (l, t, rr, b) == (0, 0, size.0, size.1) {
         return None;
     }
+    // (From guest sizes and a locked rect: computed checked, an overflow uploading the level whole.)
     let (bl, bt) = (l / block, t / block);
-    let (bw, bh) = (rr.div_ceil(block) - bl, b.div_ceil(block) - bt);
-    let offset = bt * pitch + bl * bytes;
-    let len = (bh - 1) * pitch + bw * bytes;
+    let (bw, bh) = (
+        rr.div_ceil(block).checked_sub(bl)?,
+        b.div_ceil(block).checked_sub(bt)?,
+    );
+    let offset = bt.checked_mul(pitch)?.checked_add(bl.checked_mul(bytes)?)?;
+    let len = bh
+        .checked_sub(1)?
+        .checked_mul(pitch)?
+        .checked_add(bw.checked_mul(bytes)?)?;
     let region = if blocks {
-        [bl * block, bt * block, bw * block, bh * block]
+        [
+            bl.checked_mul(block)?,
+            bt.checked_mul(block)?,
+            bw.checked_mul(block)?,
+            bh.checked_mul(block)?,
+        ]
     } else {
-        [l, t, rr - l, b - t]
+        [l, t, rr.checked_sub(l)?, b.checked_sub(t)?]
     };
     Some(SubRect {
         region,
@@ -961,7 +973,7 @@ impl Gpu {
                     };
                     self.core.emit_bytes(
                         Op::WriteTexture,
-                        &[h, level, layer, x, y, sw, sh, 1, sw * bpt, sh],
+                        &[h, level, layer, x, y, sw, sh, 1, sw.saturating_mul(bpt), sh],
                         &px,
                     );
                     self.core.count_write(px.len());
@@ -1689,7 +1701,7 @@ impl Gpu {
                         .get(s as usize)
                         .is_some_and(|f| f & super::STREAMSOURCE_INSTANCEDATA != 0)
             })
-            .filter_map(|s| st.streams.get(&s).map(|v| v.2.div_ceil(4) * 4))
+            .filter_map(|s| st.streams.get(&s).map(|v| v.2.saturating_add(3) & !3))
             .collect();
         let mut instances = if self.instancing { asked } else { 1 };
         let inst_room =
@@ -2031,7 +2043,8 @@ impl Gpu {
         // Streams whose stride isn't a multiple of 4 go through the scratch buffer re-strided
         // (`restride`); the pipeline reads them at the padded stride.
         let restrided = strides.iter().any(|s| s % 4 != 0);
-        let pad = |s: u32| s.div_ceil(4) * 4;
+        // (A guest stride: rounded up saturating, as one past u32 is no real stride.)
+        let pad = |s: u32| s.saturating_add(3) & !3;
         // The instance streams among the draw's (bit per slot).
         let mut steps = 0u8;
         if d.up.is_none() && indexed_draw(d) {
@@ -2096,8 +2109,9 @@ impl Gpu {
                     continue;
                 }
                 let (vb, off, stride) = st.streams[&s];
-                let start = off as u64 + lo * stride as u64;
-                let len = (num * stride as u64).min(u32::MAX as u64);
+                // (Guest values: saturating, past u32 being clamped below anyway.)
+                let start = (off as u64).saturating_add(lo.saturating_mul(stride as u64));
+                let len = num.saturating_mul(stride as u64).min(u32::MAX as u64);
                 let Some(h) = self.sync_buffer(
                     ctx,
                     st,
@@ -2206,6 +2220,10 @@ impl Gpu {
                 let Some(src) = ctx.memory.bytes.get(range..).and_then(|m| m.get(..len)) else {
                     return;
                 };
+                // (More than the scratch buffer holds can't be drawn from it.)
+                if src.len() > SCRATCH_BYTES as usize {
+                    return;
+                }
                 let bytes = restride(src, stride, pad(stride));
                 let Some(at) = self.core.scratch(&bytes, 4) else {
                     return;
@@ -2352,6 +2370,9 @@ impl Gpu {
                 return;
             };
             let ps = pad(stride);
+            if src.len() > SCRATCH_BYTES as usize {
+                return;
+            }
             let bytes = restride(src, stride, ps);
             let Some(Ok(back)) = (did as u64).checked_mul(ps as u64).map(usize::try_from) else {
                 return;
@@ -2359,8 +2380,11 @@ impl Gpu {
             let Some(at) = self.core.scratch_from(&bytes, back) else {
                 return;
             };
+            let Some(base) = u32::try_from(back).ok().and_then(|b| at.checked_sub(b)) else {
+                return;
+            };
             let sh = self.core.scratch_buf;
-            self.core.set_vb(slot, sh, at - back as u32);
+            self.core.set_vb(slot, sh, base);
         }
 
         if dump {
@@ -2488,7 +2512,9 @@ impl Gpu {
                         .take(super::MAX_CLIP_PLANES)
                         .enumerate()
                     {
-                        b[1 + n] = *p;
+                        if let Some(d) = b.get_mut(1 + n) {
+                            *d = *p;
+                        }
                     }
                 }
                 let n = (l.consts as usize).min(st.vs_const_f.len());
@@ -2559,7 +2585,9 @@ impl Gpu {
                         .take(super::MAX_CLIP_PLANES)
                         .enumerate()
                     {
-                        b[(vs::CLIP as usize) + n] = f4(transform4(&it, p.map(f32::from_bits)));
+                        if let Some(d) = b.get_mut((vs::CLIP as usize).saturating_add(n)) {
+                            *d = f4(transform4(&it, p.map(f32::from_bits)));
+                        }
                     }
                 }
                 b[vs::POINTSIZE as usize] = [

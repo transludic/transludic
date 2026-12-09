@@ -405,9 +405,6 @@ d3d9/backend.rs::Backend::texture::arith::self.tex_live.0+=1 1
 d3d9/backend.rs::Backend::texture::arith::self.tex_live.1+=bytes 1
 d3d9/backend.rs::Backend::texture::arith::self.tex_live.2+=bytes 1
 d3d9/backend.rs::Backend::texture::arith::y1-y0+1 1
-d3d9/backend.rs::Backend::texture::div::TEXTURE_CUBE_MAP_POSITIVE_X+iasu32/t.levels 1
-d3d9/backend.rs::Backend::texture::div::iasu32%t.levels 1
-d3d9/backend.rs::Backend::texture::div::iasu32/t.levels 1
 d3d9/backend.rs::Backend::texture::index::self.textures[&owner] 1
 d3d9/backend.rs::Backend::texture::unwrap::format::gl_format(format::fmt::A8R8G8B8).unwrap() 1
 d3d9/backend.rs::bytemuck_f32::arith::f.len()*4 1
@@ -753,7 +750,6 @@ d3d9/pipeline.rs::pipeline_key::index::r[rs::ALPHABLENDENABLE] 1
 d3d9/pipeline.rs::pipeline_key::index::r[rs::BLENDFACTOR] 1
 d3d9/pipeline.rs::pipeline_key::index::r[rs::BLENDOPALPHA] 1
 d3d9/pipeline.rs::pipeline_key::index::r[rs::BLENDOP] 2
-d3d9/pipeline.rs::pipeline_key::index::r[rs::COLORWRITEENABLE] 1
 d3d9/pipeline.rs::pipeline_key::index::r[rs::CULLMODE] 1
 d3d9/pipeline.rs::pipeline_key::index::r[rs::DEPTHBIAS] 1
 d3d9/pipeline.rs::pipeline_key::index::r[rs::DESTBLENDALPHA] 1
@@ -791,12 +787,9 @@ d3d9/wgpu/mod.rs::Gpu::attachment::arith::layer+t.base 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::(count*isz) 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::(d.start+minasi32) 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::(n*isz) 1
-d3d9/wgpu/mod.rs::Gpu::draw::arith::(num*stride) 1
-d3d9/wgpu/mod.rs::Gpu::draw::arith::(num*strideasu64) 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::2*slot 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::2*slot+1 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::a+start_index*isz 1
-d3d9/wgpu/mod.rs::Gpu::draw::arith::addrasusize+(first*stride)asusize 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::d.count*2 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::d.count*3 2
 d3d9/wgpu/mod.rs::Gpu::draw::arith::d.count+1 1
@@ -804,14 +797,12 @@ d3d9/wgpu/mod.rs::Gpu::draw::arith::d.count+2 3
 d3d9/wgpu/mod.rs::Gpu::draw::arith::ib.data+first_index*isz 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::ix.iter().copied().max().unwrap_or(0)+1-min.min(ix.iter().copied().max().unwrap_or(0)+1) 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::o.data+off 1
-d3d9/wgpu/mod.rs::Gpu::draw::arith::offasu64+(base+first)*strideasu64 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::s.bind_groups+=1 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::s.draws+=1 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::s.pipelines+=1 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::self.core.data.len()*16+16384 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::self.core.hd.len()*16+16 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::self.core.scratch.len()+(1<<20) 1
-d3d9/wgpu/mod.rs::Gpu::draw::arith::start+len 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::start_index*isz 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::t+1 2
 d3d9/wgpu/mod.rs::Gpu::draw::arith::t+2 2
@@ -834,7 +825,6 @@ d3d9/wgpu/mod.rs::Gpu::draw::index::st.stage_states[i] 1
 d3d9/wgpu/mod.rs::Gpu::draw::index::st.streams[&s] 1
 d3d9/wgpu/mod.rs::Gpu::draw::index::tex_types[n] 1
 d3d9/wgpu/mod.rs::Gpu::draw::slice-api::.chunks_exact(iszasusize) 2
-d3d9/wgpu/mod.rs::Gpu::draw::slice::ctx.memory.bytes[start..][..len] 1
 d3d9/wgpu/mod.rs::Gpu::draw::unwrap::b.try_into().unwrap() 1
 d3d9/wgpu/mod.rs::Gpu::draw::unwrap::c.try_into().unwrap() 4
 d3d9/wgpu/mod.rs::Gpu::draw::unwrap::d.up.unwrap() 1
@@ -844,7 +834,6 @@ d3d9/wgpu/mod.rs::Gpu::make_texture::arith::o.children.len()asu32/6 1
 d3d9/wgpu/mod.rs::Gpu::make_texture::index::["2d","cube","3d"][tyasusize] 1
 d3d9/wgpu/mod.rs::Gpu::make_texture::unwrap::format::gl_format(fmt::A8R8G8B8).unwrap() 1
 d3d9/wgpu/mod.rs::Gpu::module::index::k.stages[i] 1
-d3d9/wgpu/mod.rs::Gpu::module::index::tex_types[d.reg.numasusize&15] 1
 d3d9/wgpu/mod.rs::Gpu::module::index::tex_types[i] 1
 d3d9/wgpu/mod.rs::Gpu::new::index::dummies[i] 1
 d3d9/wgpu/mod.rs::Gpu::pipeline::arith::i+1 1
@@ -894,11 +883,9 @@ d3d9/wgpu/mod.rs::Gpu::upload_level::arith::bw*4 1
 d3d9/wgpu/mod.rs::Gpu::upload_level::arith::po.data+z*slice 1
 d3d9/wgpu/mod.rs::Gpu::upload_level::arith::s.hazard_submits+=1 1
 d3d9/wgpu/mod.rs::Gpu::upload_level::arith::w*bpt 1
-d3d9/wgpu/mod.rs::Gpu::upload_level::div::i%levels 1
-d3d9/wgpu/mod.rs::Gpu::upload_level::div::i/levels 1
-d3d9/wgpu/mod.rs::Gpu::upload_level::index::p[0] 2 # chunks_exact(3) of the RGB rows: each p has 3 bytes
-d3d9/wgpu/mod.rs::Gpu::upload_level::index::p[1] 2 # chunks_exact(3) of the RGB rows: each p has 3 bytes
-d3d9/wgpu/mod.rs::Gpu::upload_level::index::p[2] 2 # chunks_exact(3) of the RGB rows: each p has 3 bytes
+d3d9/wgpu/mod.rs::Gpu::upload_level::index::p[0] 2 # constant-bounded: chunks_exact(3): each p has 3 bytes
+d3d9/wgpu/mod.rs::Gpu::upload_level::index::p[1] 2 # constant-bounded: chunks_exact(3): each p has 3 bytes
+d3d9/wgpu/mod.rs::Gpu::upload_level::index::p[2] 2 # constant-bounded: chunks_exact(3): each p has 3 bytes
 d3d9/wgpu/mod.rs::Gpu::upload_level::index::self.textures[&owner] 2
 d3d9/wgpu/mod.rs::Gpu::vs_block::arith::(16+i) 1
 d3d9/wgpu/mod.rs::Gpu::vs_block::arith::(vs::L_AMBIENT+n) 1
@@ -1013,13 +1000,6 @@ d3d9/wgsl.rs::Gen::flow::index::i.src[0] 5
 d3d9/wgsl.rs::Gen::flow::index::i.src[1] 3
 d3d9/wgsl.rs::Gen::reg_name::arith::r.num+base 1
 d3d9/wgsl.rs::Gen::reg_name::index::["oPos","oFog","oPts"][n.min(2)asusize] 1
-d3d9/wgsl.rs::Gen::run::arith::(self.indentasi32+post) 1
-d3d9/wgsl.rs::Gen::run::arith::(self.indentasi32+pre) 1
-d3d9/wgsl.rs::Gen::run::arith::k+1 1
-d3d9/wgsl.rs::Gen::run::arith::k+=1 5
-d3d9/wgsl.rs::Gen::run::arith::k+=2 1
-d3d9/wgsl.rs::Gen::run::index::ins[k] 1
-d3d9/wgsl.rs::Gen::run::unwrap::pair.as_ref().unwrap().dst.unwrap() 1
 d3d9/wgsl.rs::Gen::sample::index::self.ps_key.fixups[nasusize&15] 2
 d3d9/wgsl.rs::Gen::sample::index::self.ps_key.tex_types[nasusize&15] 1
 d3d9/wgsl.rs::Gen::src_row::arith::s.reg.num+=add 1
@@ -1027,10 +1007,8 @@ d3d9/wgsl.rs::Gen::src_row::index::i.src[k] 1
 d3d9/wgsl.rs::Gen::tex::arith::dn+8 2
 d3d9/wgsl.rs::Gen::tex::arith::self.texm_row+=1 1
 d3d9/wgsl.rs::Gen::tex::index::XYZW[row] 1
-d3d9/wgsl.rs::Gen::tex::index::i.src[0] 12 # the parser gives texture ops their operands (as for the existing tex ops)
-d3d9/wgsl.rs::Gen::tex::index::i.src[1] 7 # the parser gives texture ops their operands (as for the existing tex ops)
-d3d9/wgsl.rs::Gen::tex::index::self.ps_key.fixups[snasusize&15] 4 # a sampler number masked to 15; the arrays have 16
-d3d9/wgsl.rs::Gen::tex::index::self.ps_key.tex_types[snasusize&15] 2 # a sampler number masked to 15; the arrays have 16
+d3d9/wgsl.rs::Gen::tex::index::self.ps_key.fixups[snasusize&15] 4 # constant-bounded: the sampler number & 15; the arrays have 16
+d3d9/wgsl.rs::Gen::tex::index::self.ps_key.tex_types[snasusize&15] 2 # constant-bounded: the sampler number & 15; the arrays have 16
 d3d9/wgsl.rs::Gen::tex::index::self.texm_regs[row] 1
 d3d9/wgsl.rs::layer::arith::nasu32/4 1
 d3d9/wgsl.rs::layer::arith::row+nasu32/4 1
@@ -1041,10 +1019,6 @@ d3d9/wgsl.rs::layout::arith::at-1 1
 d3d9/wgsl.rs::layout::arith::at-16 2
 d3d9/wgsl.rs::new_gen::index::g.ps_key.tex_types[d.reg.numasusize&15] 1
 d3d9/wgsl.rs::swz_str::index::XYZW[kasusize] 1
-d3d9/wgsl.rs::texture_decls::arith::2*n 1
-d3d9/wgsl.rs::texture_decls::arith::2*n+1 1
-d3d9/wgsl.rs::texture_decls::index::fixups[n] 1
-d3d9/wgsl.rs::texture_decls::index::tex_types[n] 1
 d3d9/wgsl.rs::vertex_conv::arith::1+k 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 d3d9/wgsl.rs::vertex_conv::arith::1+missing.len()asu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 d3d9/wgsl.rs::vertex_conv::index::key.kinds[nasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -3637,8 +3611,6 @@ webgpu/neutral.rs::Core::count_frame::arith::(words*4) 1 # OpenGL front end / We
 webgpu/neutral.rs::Core::count_frame::arith::s.frames+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/neutral.rs::Core::count_write::arith::s.write_bytes+=nasu64 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/neutral.rs::Core::count_write::arith::s.writes+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-webgpu/neutral.rs::Core::draw_now::arith::s.breaks[0]+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-webgpu/neutral.rs::Core::draw_now::arith::s.calls+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/neutral.rs::Core::flush_data::arith::s.data_bytes+=nasu64 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/neutral.rs::Core::flush_run::arith::header+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/neutral.rs::Core::flush_run::arith::r.indices.len()*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -3705,107 +3677,80 @@ wsock32.rs::localhost_hostent::arith::h+40 1
 wsock32.rs::localhost_hostent::arith::h+8 1
 wsock32.rs::localhost_hostent::arith::name+iasu32 1
 wsock32.rs::localhost_hostent::guest-mem::ctx.memory[h..][..64] 1
-d3d9/backend.rs::Backend::texture::arith::TEXTURE_CUBE_MAP_POSITIVE_X+face 1 # a cube's face (< 6) and its child count / 6: small numbers from the texture's own children
-d3d9/backend.rs::Backend::texture::arith::parts.len()asu32/6 1 # a cube's face (< 6) and its child count / 6: small numbers from the texture's own children
-d3d9/ffp_wgsl.rs::vertex::arith::vs::CLIP+n 1 # vs::CLIP + a plane number below 6: constants
-d3d9/mod.rs::lock_extent::div::l/block*block 1 # block is format_block's 1 or 4, never 0; l and t are clamped into the surface
-d3d9/mod.rs::lock_extent::div::t/block*block 1 # block is format_block's 1 or 4, never 0; l and t are clamped into the surface
-d3d9/mod.rs::surface_copy::arith::w.div_ceil(block)*bytes 1 # block is format_block's 1 or 4, never 0; the rect and point are checked to lie inside both surfaces (u32 sizes of at most 8192) before the offsets are computed
-d3d9/mod.rs::surface_copy::div::(dy/block+y)*dp+dx/block*bytes 1 # block is format_block's 1 or 4, never 0; the rect and point are checked to lie inside both surfaces (u32 sizes of at most 8192) before the offsets are computed
-d3d9/mod.rs::surface_copy::div::(t/block+y)*sp+l/block*bytes 1 # block is format_block's 1 or 4, never 0; the rect and point are checked to lie inside both surfaces (u32 sizes of at most 8192) before the offsets are computed
-d3d9/mod.rs::surface_copy::div::b%block 1 # block is format_block's 1 or 4, never 0; the rect and point are checked to lie inside both surfaces (u32 sizes of at most 8192) before the offsets are computed
-d3d9/mod.rs::surface_copy::div::dx/block 1 # block is format_block's 1 or 4, never 0; the rect and point are checked to lie inside both surfaces (u32 sizes of at most 8192) before the offsets are computed
-d3d9/mod.rs::surface_copy::div::dy/block 1 # block is format_block's 1 or 4, never 0; the rect and point are checked to lie inside both surfaces (u32 sizes of at most 8192) before the offsets are computed
-d3d9/mod.rs::surface_copy::div::l%block 1 # block is format_block's 1 or 4, never 0; the rect and point are checked to lie inside both surfaces (u32 sizes of at most 8192) before the offsets are computed
-d3d9/mod.rs::surface_copy::div::l/block 1 # block is format_block's 1 or 4, never 0; the rect and point are checked to lie inside both surfaces (u32 sizes of at most 8192) before the offsets are computed
-d3d9/mod.rs::surface_copy::div::r%block 1 # block is format_block's 1 or 4, never 0; the rect and point are checked to lie inside both surfaces (u32 sizes of at most 8192) before the offsets are computed
-d3d9/mod.rs::surface_copy::div::t%block 1 # block is format_block's 1 or 4, never 0; the rect and point are checked to lie inside both surfaces (u32 sizes of at most 8192) before the offsets are computed
-d3d9/mod.rs::surface_copy::div::t/block 1 # block is format_block's 1 or 4, never 0; the rect and point are checked to lie inside both surfaces (u32 sizes of at most 8192) before the offsets are computed
-d3d9/pipeline.rs::pipeline_key::arith::(4*i) 1 # i < 4 over the four COLORWRITEENABLE states: the shift is at most 12 and r (the render states, 256 long) is indexed by those constants
-d3d9/pipeline.rs::pipeline_key::index::r[k] 1 # i < 4 over the four COLORWRITEENABLE states: the shift is at most 12 and r (the render states, 256 long) is indexed by those constants
-d3d9/wgpu/mod.rs::Gpu::draw::arith::(addrasu64+firstasu64*strideasu64) 1 # u64 products and sums of u32 values: no overflow
-d3d9/wgpu/mod.rs::Gpu::draw::arith::(instancesasu64*strideasu64) 1 # u64 products and sums of u32 values: no overflow
-d3d9/wgpu/mod.rs::Gpu::draw::arith::(numasu64*strideasu64) 1 # u64 products and sums of u32 values: no overflow
-d3d9/wgpu/mod.rs::Gpu::draw::arith::(o.dataasu64+offasu64) 1 # u64 products and sums of u32 values: no overflow
-d3d9/wgpu/mod.rs::Gpu::draw::arith::at-backasu32 1 # scratch_from returns an offset of at least min_at = back
-d3d9/wgpu/mod.rs::Gpu::draw::arith::n-16 1 # under the guard n >= 16 (vertex samplers)
-d3d9/wgpu/mod.rs::Gpu::draw::arith::offasu64+lo*strideasu64 1 # u64 of u32 values: no overflow
-d3d9/wgpu/mod.rs::Gpu::draw::arith::s.div_ceil(4)*4 1 # a stream stride: a u16 from the guest stored in a u32
-d3d9/wgpu/mod.rs::Gpu::draw::arith::v.2.div_ceil(4)*4 1 # a stream stride: a u16 from the guest stored in a u32
-d3d9/wgpu/mod.rs::Gpu::draw::arith::vm.links.iter().filter(|&&c|c!=0).count()+wgsl::clip_vec4s(k.clip) 1 # two counts of at most 3
-d3d9/wgpu/mod.rs::Gpu::draw::arith::wgsl::VERTEX_SAMPLER_SLOTasusize+n 2 # 16 + a vertex sampler number below 4
-d3d9/wgpu/mod.rs::Gpu::draw::index::key.fixups[n] 1 # n < 4 over the vertex samplers; fixups is [u8; 4]
-d3d9/wgpu/mod.rs::Gpu::draw::index::owners[i] 2 # i < 4 over the color targets; owners is [u32; 5]
-d3d9/wgpu/mod.rs::Gpu::draw::index::st.render_states[rs::CLIPPING] 1 # a render state constant below 256; render_states is 256 long
-d3d9/wgpu/mod.rs::Gpu::draw::index::st.render_states[rs::CLIPPLANEENABLE] 1 # a render state constant below 256; render_states is 256 long
-d3d9/wgpu/mod.rs::Gpu::draw::index::vs_tex_types[n-16] 1 # n in 16..20 (the vertex samplers' slots): n - 16 < 4, vs_tex_types is [u8; 4]
-d3d9/wgpu/mod.rs::Gpu::gen_mips::arith::base+face 2 # levels (at most 14) and a face or array layer: small numbers; l >= 1 by construction
-d3d9/wgpu/mod.rs::Gpu::gen_mips::arith::l-1 1 # levels (at most 14) and a face or array layer: small numbers; l >= 1 by construction
-d3d9/wgpu/mod.rs::Gpu::gen_mips::arith::lasu32+1 1 # levels (at most 14) and a face or array layer: small numbers; l >= 1 by construction
-d3d9/wgpu/mod.rs::Gpu::sampler::index::s[f] 1 # f is one of the MAG/MIN/MIPFILTER constants below 14; s is a sampler's 14 states
-d3d9/wgpu/mod.rs::Gpu::texture::arith::parts.len()asu32/6 1 # the texture's own child count / 6
-d3d9/wgpu/mod.rs::Gpu::upload_level::arith::sw*bpt 1 # a level's width (at most 8192) times bytes per texel (at most 16)
-d3d9/wgpu/mod.rs::Gpu::vs_block::arith::(vs::CLIPasusize)+n 1 # a clip plane number below 6 plus the block's clip rows; the block is sized for them (vs::CLIP_SIZE, a shader's layout)
-d3d9/wgpu/mod.rs::Gpu::vs_block::arith::1+n 1 # a clip plane number below 6 plus the block's clip rows; the block is sized for them (vs::CLIP_SIZE, a shader's layout)
-d3d9/wgpu/mod.rs::Gpu::vs_block::index::b[(vs::CLIPasusize)+n] 1 # a clip plane number below 6 plus the block's clip rows; the block is sized for them (vs::CLIP_SIZE, a shader's layout)
-d3d9/wgpu/mod.rs::Gpu::vs_block::index::b[1+n] 1 # a clip plane number below 6 plus the block's clip rows; the block is sized for them (vs::CLIP_SIZE, a shader's layout)
-d3d9/wgpu/mod.rs::anisotropy::index::s[f] 1 # f is one of the MAG/MIN/MIPFILTER constants below 14; s is a sampler's 14 states
-d3d9/wgpu/mod.rs::child_place::div::i%n 1 # n is per_face.max(1), never 0
-d3d9/wgpu/mod.rs::child_place::div::i/n 1 # n is per_face.max(1), never 0
-d3d9/wgpu/mod.rs::depth_range::clamp::.clamp(minz,1.0) 1 # minz is clamped into [0, 1] and NaN is 0 first: the bounds are ordered
-d3d9/wgpu/mod.rs::first_vertex::arith::(startasi64+firstasi64) 1 # i64 sum of an i32 and a u32
-d3d9/wgpu/mod.rs::mip_chain::arith::l-1 2 # l runs from 1
-d3d9/wgpu/mod.rs::restride::arith::out.len()+(toasusize-v.len()) 1 # from != 0 (returned early) and to = from padded to 4 >= every chunk's length
-d3d9/wgpu/mod.rs::restride::div::bytes.len()/fromasusize*toasusize+toasusize 1 # from != 0 (returned early) and to = from padded to 4 >= every chunk's length
-d3d9/wgpu/mod.rs::restride::slice-api::.chunks(fromasusize) 1 # from != 0 (returned early) and to = from padded to 4 >= every chunk's length
-d3d9/wgpu/mod.rs::sampler_types::index::tex_types[d.reg.numasusize&15] 1 # the register number masked to 15; tex_types is [u8; 16]
-d3d9/wgpu/mod.rs::sub_rect::arith::(bh-1)*pitch+bw*bytes 1 # block is 1 or 4; l < rr <= width and t < b <= height are checked first, sizes at most 8192
-d3d9/wgpu/mod.rs::sub_rect::arith::b-t 1 # block is 1 or 4; l < rr <= width and t < b <= height are checked first, sizes at most 8192
-d3d9/wgpu/mod.rs::sub_rect::arith::b.div_ceil(block)-bt 1 # block is 1 or 4; l < rr <= width and t < b <= height are checked first, sizes at most 8192
-d3d9/wgpu/mod.rs::sub_rect::arith::bh*block 1 # block is 1 or 4; l < rr <= width and t < b <= height are checked first, sizes at most 8192
-d3d9/wgpu/mod.rs::sub_rect::arith::bl*block 1 # block is 1 or 4; l < rr <= width and t < b <= height are checked first, sizes at most 8192
-d3d9/wgpu/mod.rs::sub_rect::arith::bt*block 1 # block is 1 or 4; l < rr <= width and t < b <= height are checked first, sizes at most 8192
-d3d9/wgpu/mod.rs::sub_rect::arith::bt*pitch+bl*bytes 1 # block is 1 or 4; l < rr <= width and t < b <= height are checked first, sizes at most 8192
-d3d9/wgpu/mod.rs::sub_rect::arith::bw*block 1 # block is 1 or 4; l < rr <= width and t < b <= height are checked first, sizes at most 8192
-d3d9/wgpu/mod.rs::sub_rect::arith::rr-l 1 # block is 1 or 4; l < rr <= width and t < b <= height are checked first, sizes at most 8192
-d3d9/wgpu/mod.rs::sub_rect::arith::rr.div_ceil(block)-bl 1 # block is 1 or 4; l < rr <= width and t < b <= height are checked first, sizes at most 8192
-d3d9/wgpu/mod.rs::sub_rect::div::l/block 1 # block is 1 or 4; l < rr <= width and t < b <= height are checked first, sizes at most 8192
-d3d9/wgpu/mod.rs::sub_rect::div::t/block 1 # block is 1 or 4; l < rr <= width and t < b <= height are checked first, sizes at most 8192
-d3d9/wgpu/mod.rs::target_state::arith::(4*i) 1 # i < 4 over the color targets: a shift of at most 12
-d3d9/wgpu/mod.rs::transform4::arith::r*4+c 1 # 4x4 matrices as [f32; 16] and vectors as [f32; 4], r and c below 4
-d3d9/wgpu/mod.rs::transform4::index::m[r*4+c] 1 # 4x4 matrices as [f32; 16] and vectors as [f32; 4], r and c below 4
-d3d9/wgpu/mod.rs::transform4::index::v[r] 1 # 4x4 matrices as [f32; 16] and vectors as [f32; 4], r and c below 4
-d3d9/wgpu/mod.rs::transpose::arith::c*4+r 1 # 4x4 matrices as [f32; 16], r and c below 4
-d3d9/wgpu/mod.rs::transpose::arith::r*4+c 1 # 4x4 matrices as [f32; 16], r and c below 4
-d3d9/wgpu/mod.rs::transpose::index::m[r*4+c] 1 # 4x4 matrices as [f32; 16], r and c below 4
-d3d9/wgpu/mod.rs::transpose::index::t[c*4+r] 1 # 4x4 matrices as [f32; 16], r and c below 4
-d3d9/wgsl.rs::Gen::call::arith::depth+1 1 # the call depth is capped at 8
-d3d9/wgsl.rs::Gen::label_body::arith::at+1 2 # at is an index into ins: at + 1 <= ins.len()
-d3d9/wgsl.rs::Gen::label_body::arith::at+1+e 1 # at is an index into ins: at + 1 <= ins.len()
-d3d9/wgsl.rs::Gen::run_range::arith::(self.indentasi32+post) 1 # indexes and indents within a shader's instruction list (k < hi <= ins.len()); indent changes are paired
-d3d9/wgsl.rs::Gen::run_range::arith::(self.indentasi32+pre) 1 # indexes and indents within a shader's instruction list (k < hi <= ins.len()); indent changes are paired
-d3d9/wgsl.rs::Gen::run_range::arith::k+1 1 # indexes and indents within a shader's instruction list (k < hi <= ins.len()); indent changes are paired
-d3d9/wgsl.rs::Gen::run_range::arith::k+=1 6 # indexes and indents within a shader's instruction list (k < hi <= ins.len()); indent changes are paired
-d3d9/wgsl.rs::Gen::run_range::arith::k+=2 1 # indexes and indents within a shader's instruction list (k < hi <= ins.len()); indent changes are paired
-d3d9/wgsl.rs::Gen::run_range::arith::self.indent+=1 1 # indexes and indents within a shader's instruction list (k < hi <= ins.len()); indent changes are paired
-d3d9/wgsl.rs::Gen::run_range::arith::self.indent-=1 1 # indexes and indents within a shader's instruction list (k < hi <= ins.len()); indent changes are paired
-d3d9/wgsl.rs::Gen::run_range::index::ins[k] 1 # indexes and indents within a shader's instruction list (k < hi <= ins.len()); indent changes are paired
-d3d9/wgsl.rs::Gen::sample::arith::n+self.slot_base 1 # a sampler number below 16 plus the stage's base (0 or 16)
-d3d9/wgsl.rs::Gen::tex::arith::sn+self.slot_base 2 # a sampler number below 16 plus the stage's base (0 or 16)
-d3d9/wgsl.rs::clip_distances::arith::4*kasu32+c 1 # a plane number below 6
-d3d9/wgsl.rs::pred_cond::index::XYZW[p.swizzle[k]asusize] 1 # a swizzle component is 0..3 (2 bits) and k < 4; XYZW has 4
-d3d9/wgsl.rs::pred_cond::index::p.swizzle[k] 1 # a swizzle component is 0..3 (2 bits) and k < 4; XYZW has 4
-d3d9/wgsl.rs::sm3_links::index::links[k] 1 # k < LINKS (3), the links array's length, checked before
-d3d9/wgsl.rs::texture_decls_at::arith::2*slot 1 # n < 16 over the samplers (the arrays have 16), plus a base of 0 or 16
-d3d9/wgsl.rs::texture_decls_at::arith::2*slot+1 1 # n < 16 over the samplers (the arrays have 16), plus a base of 0 or 16
-d3d9/wgsl.rs::texture_decls_at::arith::base+n 1 # n < 16 over the samplers (the arrays have 16), plus a base of 0 or 16
-d3d9/wgsl.rs::texture_decls_at::index::fixups[n] 1 # n < 16 over the samplers (the arrays have 16), plus a base of 0 or 16
-d3d9/wgsl.rs::texture_decls_at::index::tex_types[n] 1 # n < 16 over the samplers (the arrays have 16), plus a base of 0 or 16
-d3d9/wgsl.rs::vertex_conv::arith::clip_row+clip_rows 1 # clip rows: at most 6 plus the block's base row
-d3d9/wgsl.rs::vertex_conv::arith::clip_row+n 1 # clip rows: at most 6 plus the block's base row
-d3d9/wgsl.rs::vout::arith::12+k 1 # link and clip counts of at most 3 (LINKS); the struct text ends with "};\n"
-d3d9/wgsl.rs::vout::arith::14-k 1 # link and clip counts of at most 3 (LINKS); the struct text ends with "};\n"
-d3d9/wgsl.rs::vout::arith::n+clip 1 # link and clip counts of at most 3 (LINKS); the struct text ends with "};\n"
-d3d9/wgsl.rs::vout::arith::s.len()-"};\n".len() 1 # link and clip counts of at most 3 (LINKS); the struct text ends with "};\n"
-webgpu/neutral.rs::Core::draw_instances::arith::s.breaks[0]+=1 1 # statistics counters (u64)
-webgpu/neutral.rs::Core::draw_instances::arith::s.calls+=1 1 # statistics counters (u64)
+d3d9/backend.rs::Backend::texture::arith::TEXTURE_CUBE_MAP_POSITIVE_X+face 1 # constant-bounded: face < 6 (TEXTURE_CUBE_MAP_POSITIVE_X + face), and a child count / 6 (division by the constant 6)
+d3d9/backend.rs::Backend::texture::arith::parts.len()asu32/6 1 # constant-bounded: face < 6 (TEXTURE_CUBE_MAP_POSITIVE_X + face), and a child count / 6 (division by the constant 6)
+d3d9/ffp_wgsl.rs::vertex::arith::vs::CLIP+n 1 # constant-bounded: vs::CLIP (109) + a plane number < 6
+d3d9/mod.rs::lock_extent::div::l/block*block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a division by it)
+d3d9/mod.rs::lock_extent::div::t/block*block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a division by it)
+d3d9/mod.rs::surface_copy::div::b%block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a remainder by it); the offsets are checked
+d3d9/mod.rs::surface_copy::div::l%block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a remainder by it); the offsets are checked
+d3d9/mod.rs::surface_copy::div::r%block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a remainder by it); the offsets are checked
+d3d9/mod.rs::surface_copy::div::t%block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a remainder by it); the offsets are checked
+d3d9/pipeline.rs::pipeline_key::arith::(4*i) 1 # constant-bounded: i < 4 (COLORWRITEENABLE..3): shift <= 12; r has 256 render states, indexed by those constants
+d3d9/pipeline.rs::pipeline_key::index::r[k] 1 # constant-bounded: i < 4 (COLORWRITEENABLE..3): shift <= 12; r has 256 render states, indexed by those constants
+d3d9/wgpu/mod.rs::Gpu::draw::arith::(addrasu64+firstasu64*strideasu64) 1 # u64 of guest u32 values: (2^32-1) + (2^32-1)^2 < 2^64
+d3d9/wgpu/mod.rs::Gpu::draw::arith::(numasu64*strideasu64) 1 # u64 of guest u32 values: (2^32-1)^2 < 2^64
+d3d9/wgpu/mod.rs::Gpu::draw::arith::n-16 1 # constant-bounded: under the guard n >= 16 (slots 16..20)
+d3d9/wgpu/mod.rs::Gpu::draw::arith::vm.links.iter().filter(|&&c|c!=0).count()+wgsl::clip_vec4s(k.clip) 1 # constant-bounded: two counts of at most 3 (LINKS)
+d3d9/wgpu/mod.rs::Gpu::draw::arith::wgsl::VERTEX_SAMPLER_SLOTasusize+n 2 # constant-bounded: 16 + a vertex sampler number < 4
+d3d9/wgpu/mod.rs::Gpu::draw::index::key.fixups[n] 1 # constant-bounded: n < 4 vertex samplers; fixups is [u8; 4]
+d3d9/wgpu/mod.rs::Gpu::draw::index::owners[i] 2 # constant-bounded: i < 4 color targets; owners is [u32; 5]
+d3d9/wgpu/mod.rs::Gpu::draw::index::st.render_states[rs::CLIPPING] 1 # constant-bounded: a render state constant < 256; render_states has 256
+d3d9/wgpu/mod.rs::Gpu::draw::index::st.render_states[rs::CLIPPLANEENABLE] 1 # constant-bounded: a render state constant < 256; render_states has 256
+d3d9/wgpu/mod.rs::Gpu::draw::index::vs_tex_types[n-16] 1 # constant-bounded: n in 16..20: n - 16 < 4; vs_tex_types is [u8; 4]
+d3d9/wgpu/mod.rs::Gpu::gen_mips::arith::base+face 2 # constant-bounded: l in 1..levels (<= 14, a mip chain of a size <= 8192 per side); base is 0 (AUTOGENMIPMAP textures are never array layers) + face < 6
+d3d9/wgpu/mod.rs::Gpu::gen_mips::arith::l-1 1 # constant-bounded: l in 1..levels (<= 14, a mip chain of a size <= 8192 per side); base is 0 (AUTOGENMIPMAP textures are never array layers) + face < 6
+d3d9/wgpu/mod.rs::Gpu::gen_mips::arith::lasu32+1 1 # constant-bounded: l in 1..levels (<= 14, a mip chain of a size <= 8192 per side); base is 0 (AUTOGENMIPMAP textures are never array layers) + face < 6
+d3d9/wgpu/mod.rs::Gpu::sampler::index::s[f] 1 # constant-bounded: f is a MAG/MIN/MIPFILTER constant (< 14); s has 14 sampler states
+d3d9/wgpu/mod.rs::Gpu::texture::arith::parts.len()asu32/6 1 # constant-bounded: a division by the constant 6
+d3d9/wgpu/mod.rs::Gpu::vs_block::arith::1+n 1 # constant-bounded: 1 + a plane number < 6
+d3d9/wgpu/mod.rs::anisotropy::index::s[f] 1 # constant-bounded: f is a MAG/MIN/MIPFILTER constant (< 14); s has 14 sampler states
+d3d9/wgpu/mod.rs::child_place::div::i%n 1 # constant-bounded: n = per_face.max(1) >= 1
+d3d9/wgpu/mod.rs::child_place::div::i/n 1 # constant-bounded: n = per_face.max(1) >= 1
+d3d9/wgpu/mod.rs::depth_range::clamp::.clamp(minz,1.0) 1 # bounded: minz is clamped into [0, 1] (NaN as 0) first, so clamp(minz, 1.0) has ordered bounds
+d3d9/wgpu/mod.rs::first_vertex::arith::(startasi64+firstasi64) 1 # i64 of an i32 and a u32: |sum| < 2^33
+d3d9/wgpu/mod.rs::mip_chain::arith::l-1 2 # constant-bounded: l runs from 1
+d3d9/wgpu/mod.rs::restride::arith::out.len()+(toasusize-v.len()) 1 # bounded: callers pass at most SCRATCH_BYTES (4 MB; they check) and from >= 1, to = from padded <= from + 3: capacity and length <= 4 * 4 MB + to, inside 32 bits; to >= each chunk's length
+d3d9/wgpu/mod.rs::restride::div::bytes.len()/fromasusize*toasusize+toasusize 1 # bounded: callers pass at most SCRATCH_BYTES (4 MB; they check) and from >= 1, to = from padded <= from + 3: capacity and length <= 4 * 4 MB + to, inside 32 bits; to >= each chunk's length
+d3d9/wgpu/mod.rs::restride::slice-api::.chunks(fromasusize) 1 # bounded: callers pass at most SCRATCH_BYTES (4 MB; they check) and from >= 1, to = from padded <= from + 3: capacity and length <= 4 * 4 MB + to, inside 32 bits; to >= each chunk's length
+d3d9/wgpu/mod.rs::sampler_types::index::tex_types[d.reg.numasusize&15] 1 # constant-bounded: the register number & 15; tex_types is [u8; 16]
+d3d9/wgpu/mod.rs::sub_rect::div::l/block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a division by it); the offsets are checked
+d3d9/wgpu/mod.rs::sub_rect::div::t/block 1 # constant-bounded: block is format_block's 1 or 4, never 0 (a division by it); the offsets are checked
+d3d9/wgpu/mod.rs::target_state::arith::(4*i) 1 # constant-bounded: i < 4 color targets: shift <= 12
+d3d9/wgpu/mod.rs::transform4::arith::r*4+c 1 # constant-bounded: [f32; 16] matrix and [f32; 4] vector, r and c < 4
+d3d9/wgpu/mod.rs::transform4::index::m[r*4+c] 1 # constant-bounded: [f32; 16] matrix and [f32; 4] vector, r and c < 4
+d3d9/wgpu/mod.rs::transform4::index::v[r] 1 # constant-bounded: [f32; 16] matrix and [f32; 4] vector, r and c < 4
+d3d9/wgpu/mod.rs::transpose::arith::c*4+r 1 # constant-bounded: 4x4 [f32; 16] matrices, r and c < 4
+d3d9/wgpu/mod.rs::transpose::arith::r*4+c 1 # constant-bounded: 4x4 [f32; 16] matrices, r and c < 4
+d3d9/wgpu/mod.rs::transpose::index::m[r*4+c] 1 # constant-bounded: 4x4 [f32; 16] matrices, r and c < 4
+d3d9/wgpu/mod.rs::transpose::index::t[c*4+r] 1 # constant-bounded: 4x4 [f32; 16] matrices, r and c < 4
+d3d9/wgsl.rs::Gen::call::arith::depth+1 1 # constant-bounded: the call depth is capped at 8
+d3d9/wgsl.rs::Gen::label_body::arith::at+1 2 # bounded: at < ins.len() (a Vec length, <= isize::MAX), so at + 1 + e <= ins.len()
+d3d9/wgsl.rs::Gen::label_body::arith::at+1+e 1 # bounded: at < ins.len() (a Vec length, <= isize::MAX), so at + 1 + e <= ins.len()
+d3d9/wgsl.rs::Gen::run_range::arith::(self.indentasi32+post) 1 # bounded: k < hi <= ins.len() (a Vec length, <= isize::MAX); the indent changes by at most one per instruction, and a shader's instructions (<= its 32-bit tokens, < 2^30 in guest memory) fit i32
+d3d9/wgsl.rs::Gen::run_range::arith::(self.indentasi32+pre) 1 # bounded: k < hi <= ins.len() (a Vec length, <= isize::MAX); the indent changes by at most one per instruction, and a shader's instructions (<= its 32-bit tokens, < 2^30 in guest memory) fit i32
+d3d9/wgsl.rs::Gen::run_range::arith::k+1 1 # bounded: k < hi <= ins.len() (a Vec length, <= isize::MAX); the indent changes by at most one per instruction, and a shader's instructions (<= its 32-bit tokens, < 2^30 in guest memory) fit i32
+d3d9/wgsl.rs::Gen::run_range::arith::k+=1 6 # bounded: k < hi <= ins.len() (a Vec length, <= isize::MAX); the indent changes by at most one per instruction, and a shader's instructions (<= its 32-bit tokens, < 2^30 in guest memory) fit i32
+d3d9/wgsl.rs::Gen::run_range::arith::k+=2 1 # bounded: k < hi <= ins.len() (a Vec length, <= isize::MAX); the indent changes by at most one per instruction, and a shader's instructions (<= its 32-bit tokens, < 2^30 in guest memory) fit i32
+d3d9/wgsl.rs::Gen::run_range::arith::self.indent+=1 1 # bounded: k < hi <= ins.len() (a Vec length, <= isize::MAX); the indent changes by at most one per instruction, and a shader's instructions (<= its 32-bit tokens, < 2^30 in guest memory) fit i32
+d3d9/wgsl.rs::Gen::run_range::arith::self.indent-=1 1 # bounded: k < hi <= ins.len() (a Vec length, <= isize::MAX); the indent changes by at most one per instruction, and a shader's instructions (<= its 32-bit tokens, < 2^30 in guest memory) fit i32
+d3d9/wgsl.rs::Gen::run_range::index::ins[k] 1 # bounded: k < hi <= ins.len() (a Vec length, <= isize::MAX); the indent changes by at most one per instruction, and a shader's instructions (<= its 32-bit tokens, < 2^30 in guest memory) fit i32
+d3d9/wgsl.rs::Gen::sample::arith::n+self.slot_base 1 # bounded: a register number (11 bits, <= 2047) + slot_base (0 or 16) in u16
+d3d9/wgsl.rs::Gen::tex::arith::sn+self.slot_base 2 # bounded: a register number (11 bits, <= 2047) + slot_base (0 or 16) in u16
+d3d9/wgsl.rs::clip_distances::arith::4*kasu32+c 1 # constant-bounded: 4 * k + c with k < 2, c < 4
+d3d9/wgsl.rs::pred_cond::index::XYZW[p.swizzle[k]asusize] 1 # constant-bounded: a swizzle component (2 bits) and k < 4; XYZW has 4
+d3d9/wgsl.rs::pred_cond::index::p.swizzle[k] 1 # constant-bounded: a swizzle component (2 bits) and k < 4; XYZW has 4
+d3d9/wgsl.rs::sm3_links::index::links[k] 1 # constant-bounded: k < LINKS (3), the links array's length
+d3d9/wgsl.rs::texture_decls_at::arith::2*slot 1 # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
+d3d9/wgsl.rs::texture_decls_at::arith::2*slot+1 1 # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
+d3d9/wgsl.rs::texture_decls_at::arith::base+n 1 # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
+d3d9/wgsl.rs::texture_decls_at::index::fixups[n] 1 # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
+d3d9/wgsl.rs::texture_decls_at::index::tex_types[n] 1 # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
+d3d9/wgsl.rs::vertex_conv::arith::clip_row+clip_rows 1 # constant-bounded: clip rows (<= 6) after the block's base row
+d3d9/wgsl.rs::vertex_conv::arith::clip_row+n 1 # constant-bounded: clip rows (<= 6) after the block's base row
+d3d9/wgsl.rs::vout::arith::12+k 1 # constant-bounded: link and clip counts <= 3 (LINKS): locations 12 + k <= 14, 14 - k >= 12; the struct text ends with "};\n" (VOUT)
+d3d9/wgsl.rs::vout::arith::14-k 1 # constant-bounded: link and clip counts <= 3 (LINKS): locations 12 + k <= 14, 14 - k >= 12; the struct text ends with "};\n" (VOUT)
+d3d9/wgsl.rs::vout::arith::n+clip 1 # constant-bounded: link and clip counts <= 3 (LINKS): locations 12 + k <= 14, 14 - k >= 12; the struct text ends with "};\n" (VOUT)
+d3d9/wgsl.rs::vout::arith::s.len()-"};\n".len() 1 # constant-bounded: link and clip counts <= 3 (LINKS): locations 12 + k <= 14, 14 - k >= 12; the struct text ends with "};\n" (VOUT)
+webgpu/neutral.rs::Core::draw_instances::arith::s.breaks[0]+=1 1 # statistics counters in u64, one per draw
+webgpu/neutral.rs::Core::draw_instances::arith::s.calls+=1 1 # statistics counters in u64, one per draw
