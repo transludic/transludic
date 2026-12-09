@@ -1,6 +1,6 @@
 # wine: wine-12.0-rc1
-# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B150000: builtin
-# msvcr71: build_module Loaded L"C:\\windows\\system32\\msvcr71.dll" at 7AF60000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B280000: builtin
+# msvcr71: build_module Loaded L"C:\\windows\\system32\\msvcr71.dll" at 7B090000: builtin
 _fpclass(0)=0x40 _isnan=0
 _fpclass(-0)=0x20 _isnan=0
 _fpclass(1)=0x100 _isnan=0
@@ -145,5 +145,6 @@ strftime NULL tm no conversion=2 [ab]
 _Strftime=34 [Tuesday March PM|03/09/04 15:07:05]
 _Strftime custom=46 [Mardi|le 9 March 2004|le 9 March 2004 15:07:05]
 _Strftime pattern=70 [09 Tue Mardi 03 Mar MMarch y 04 y04 y2004 3 03 15 15 7 07 5 05 P PM  q]
+_Strftime unused names unread=7 [Tuesday]
 msvcr71 1 _set_security_error_handler 1 __security_error_handler 1 msvcrt has 0
 _set_security_error_handler first=00000000 second==fn 1

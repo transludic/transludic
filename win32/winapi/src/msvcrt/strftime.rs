@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine's dlls/msvcrt (Copyright the Wine project authors); see the provenance markers.
 //! strftime and _Strftime: the narrow formatter that msvcrt.dll through msvcr90 use. It reads
 //! the names and the date and time patterns from an __lc_time_data block (the C locale's, or
 //! _Strftime's argument, such as a _Gettnames copy).
 // Wine: dlls/msvcrt/time.c strftime_impl, strftime_format, strftime_nstr and strftime_int,
 // with _MSVCR_VER <= 90 (STRFTIME_CHAR is char, MAX_SECONDS is 59)
 // (tools/wineprobe/msvcrt_batch7).
+
+// provenance: wine-port dlls/msvcrt/time.c strftime_impl strftime_format strftime_nstr strftime_int (LGPL-2.1-or-later)
 
 use runtime::Context;
 

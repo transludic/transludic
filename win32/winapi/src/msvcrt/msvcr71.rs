@@ -1,7 +1,11 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from Wine's dlls/msvcrt (Copyright the Wine project authors); see the provenance markers.
 //! Ports of Wine's msvcrt for msvcr71's importers (msvcp71 built from Wine's source,
 //! Civilization IV): floating-point classes (_fpclass, _isnan) and the C locale's day and month
 //! names (_Getdays, _Getmonths, _Gettnames) (tools/wineprobe/msvcrt_batch7). The Theseus-written
 //! ones (_getpid, _beginthread, the security error handler) are in startup.rs.
+
+// provenance: wine-port dlls/msvcrt/math.c _fpclass _isnan, locale.c _Getdays _Getmonths _Gettnames (LGPL-2.1-or-later)
 
 use runtime::Context;
 
