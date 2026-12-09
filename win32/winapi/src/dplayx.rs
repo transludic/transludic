@@ -8196,6 +8196,40 @@ mod tests {
             // 12.0-rc1: deusex-web tools/wine_oracle/dplay_oracle.c; found by mutation).
             assert_eq!(IDirectPlayLobby3::EnumAddress(ctx, w, 0, 0, 0, 0), DP_OK);
 
+            // CreateCompoundAddress with an INetPort and a ComPort element: the sizes and the
+            // INetPort address Wine 12.0-rc1 writes (deusex-web tools/wine_oracle/dplay_oracle.c;
+            // found by mutation: deleting either size arm survived).
+            let (ce, port, com, out) = (0x3600, 0x3680, 0x3690, 0x3700);
+            ctx.memory.write::<u16>(port, 47624);
+            ctx.memory.write::<[u32; 5]>(com, [1, 9600, 0, 0, 1]);
+            ctx.memory.write(ce, guid_bytes(DPAID_INETPORT));
+            ctx.memory.write::<[u32; 2]>(ce + 16, [2, port]);
+            ctx.memory.write(ce + 24, guid_bytes(DPAID_COMPORT));
+            ctx.memory
+                .write::<[u32; 2]>(ce + 40, [COMPORTADDRESS_SIZE, com]);
+            for (first, n, size) in [(ce, 1, 46), (ce + 24, 1, 64), (ce, 2, 86)] {
+                ctx.memory.write::<u32>(sz, 0);
+                assert_eq!(
+                    IDirectPlayLobby3A::CreateCompoundAddress(ctx, a, first, n, 0, sz),
+                    DPERR_BUFFERTOOSMALL
+                );
+                assert_eq!(
+                    ctx.memory.read::<u32>(sz),
+                    size,
+                    "{n} element(s) from {first:#x}"
+                );
+            }
+            ctx.memory.write::<u32>(sz, 46);
+            assert_eq!(
+                IDirectPlayLobby3A::CreateCompoundAddress(ctx, a, ce, 1, out, sz),
+                DP_OK
+            );
+            let wine = "60f518132c91d0119daa00a0c90a43cb040000002e000000414552e4a58ed1118a96006097b014110200000008ba";
+            let got: String = (0..46)
+                .map(|i| format!("{:02x}", ctx.memory.read::<u8>(out + i)))
+                .collect();
+            assert_eq!(got, wine);
+
             // CreateAddress: provider and INet address; an ANSI string GUID through the Unicode
             // interface (and the reverse) is DPERR_INVALIDFLAGS.
             let host = 0x3300;
