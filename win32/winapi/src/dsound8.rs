@@ -73,9 +73,9 @@ fn buffer_query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
         0x279a_fa86 | 0x279a_fa84 => {
             return dsound::IDirectSoundBuffer::QueryInterface(ctx, this, riid, ppv);
         }
+        // IDirectSoundNotify as dsound.rs's buffer QueryInterface answers it.
         0xb021_0783 => {
-            crate::faked::qi_stub_object("dsound", "IDirectSoundBuffer", "IID_IDirectSoundNotify");
-            IDirectSoundNotify::new(ctx)
+            return dsound::IDirectSoundBuffer::QueryInterface(ctx, this, riid, ppv);
         }
         _ => {
             log::warn!("dsound8: buffer QueryInterface for {iid:#010x}: none");
@@ -1389,7 +1389,7 @@ pub mod IDirectSound3DListener {
     }
 }
 
-/// IDirectSoundNotify: 4 methods.
+/// IDirectSoundNotify: a CTRLPOSITIONNOTIFY buffer's position events.
 pub mod IDirectSoundNotify {
     use super::*;
 
@@ -1405,7 +1405,28 @@ pub mod IDirectSoundNotify {
 
     pub static mut VTABLE: u32 = 0;
 
-    pub fn new(ctx: &mut Context) -> u32 {
+    /// Notify interface object -> its buffer and the interface's own reference count (Wine's
+    /// `refn`): the buffer lives on while it is above 0 (Wine's `numIfaces`).
+    static BUFFER_OF: Mutex<Option<HashMap<u32, (u32, u32)>>> = Mutex::new(None);
+
+    fn with_map<R>(f: impl FnOnce(&mut HashMap<u32, (u32, u32)>) -> R) -> R {
+        f(BUFFER_OF
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default))
+    }
+
+    /// Whether `buffer`'s notify interface still has references.
+    pub fn holds(buffer: u32) -> bool {
+        with_map(|m| m.values().any(|&(b, refs)| b == buffer && refs > 0))
+    }
+
+    /// `buffer` was destroyed: its notify interface goes with it.
+    pub fn forget(buffer: u32) {
+        with_map(|m| m.retain(|_, (b, _)| *b != buffer));
+    }
+
+    fn new(ctx: &mut Context) -> u32 {
         com::new_object(
             ctx,
             DLL,
@@ -1414,37 +1435,112 @@ pub mod IDirectSoundNotify {
         )
     }
 
+    // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface
+    /// The notify interface of `buffer`, with one more reference: one object per buffer.
+    // Wine: buffer.c:909-913 (the buffer's embedded IDirectSoundNotify_iface, AddRef'd)
+    pub fn of_buffer(ctx: &mut Context, buffer: u32) -> u32 {
+        let have = with_map(|m| {
+            m.iter_mut().find_map(|(o, (b, refs))| {
+                (*b == buffer).then(|| {
+                    *refs = refs.saturating_add(1);
+                    *o
+                })
+            })
+        });
+        if let Some(obj) = have {
+            return obj;
+        }
+        let obj = new(ctx);
+        with_map(|m| m.insert(obj, (buffer, 1)));
+        obj
+    }
+
+    fn buffer(this: u32) -> u32 {
+        with_map(|m| m.get(&this).map_or(0, |e| e.0))
+    }
+
     /// HRESULT (REFIID riid; void** ppvObject)
+    // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundNotifyImpl_QueryInterface
+    // Wine: dlls/dsound/buffer.c IDirectSoundNotifyImpl_QueryInterface (the buffer's)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(_ctx: &mut Context, _this: u32, _riid: u32, _ppvObject: u32) -> u32 {
-        note("IDirectSoundNotify::QueryInterface");
-        E_NOTIMPL
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        dsound::IDirectSoundBuffer::QueryInterface(ctx, buffer(this), riid, ppvObject)
     }
 
     /// ULONG ()
+    // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundNotifyImpl_AddRef
+    // Wine: dlls/dsound/buffer.c IDirectSoundNotifyImpl_AddRef (its own count, refn)
     #[win32_derive::dllexport]
-    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
-        note("IDirectSoundNotify::AddRef");
-        1
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
+        with_map(|m| {
+            m.get_mut(&this).map_or(0, |(_, refs)| {
+                *refs = refs.saturating_add(1);
+                *refs
+            })
+        })
     }
 
     /// ULONG ()
+    // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundNotifyImpl_Release
+    // Wine: dlls/dsound/buffer.c IDirectSoundNotifyImpl_Release (at 0 the buffer goes if its
+    // other interfaces are released too: numIfaces)
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
-        note("IDirectSoundNotify::Release");
-        0
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        let Some((buffer, refs)) = with_map(|m| {
+            m.get_mut(&this).map(|(b, refs)| {
+                *refs = refs.saturating_sub(1);
+                (*b, *refs)
+            })
+        }) else {
+            return 0;
+        };
+        if refs == 0 {
+            dsound::IDirectSoundBuffer::destroy_if_released(ctx, buffer);
+        }
+        refs
     }
 
     /// HRESULT (DWORD cPositionNotifies; LPCDSBPOSITIONNOTIFY lpcPositionNotifies)
+    // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundNotifyImpl_SetNotificationPositions
+    // Wine: dlls/dsound/buffer.c IDirectSoundNotifyImpl_SetNotificationPositions (positions but
+    // no array: DSERR_INVALIDPARAM; the array copied and sorted; none clears)
     #[win32_derive::dllexport]
     pub fn SetNotificationPositions(
-        _ctx: &mut Context,
-        _this: u32,
-        _cPositionNotifies: u32,
-        _lpcPositionNotifies: u32,
+        ctx: &mut Context,
+        this: u32,
+        cPositionNotifies: u32,
+        lpcPositionNotifies: u32,
     ) -> u32 {
-        note("IDirectSoundNotify::SetNotificationPositions");
-        S_OK
+        if cPositionNotifies > 0 && lpcPositionNotifies == 0 {
+            return DSERR_INVALIDPARAM;
+        }
+        let n = usize::try_from(cPositionNotifies).unwrap_or(usize::MAX);
+        let Some(bytes) =
+            crate::guest::bytes(&ctx.memory, lpcPositionNotifies, n.saturating_mul(8))
+        else {
+            // Windows would fault reading the array.
+            crate::guest::bad_pointer(
+                "IDirectSoundNotify::SetNotificationPositions",
+                lpcPositionNotifies,
+            );
+            return DSERR_INVALIDPARAM;
+        };
+        let positions = bytes
+            .chunks_exact(8)
+            .map(|c| {
+                let word = |i: usize| {
+                    c.get(i..i + 4)
+                        .and_then(|w| <[u8; 4]>::try_from(w).ok())
+                        .map_or(0, u32::from_le_bytes)
+                };
+                (word(0), word(4))
+            })
+            .collect();
+        if dsound::set_notifies(buffer(this), positions) {
+            S_OK
+        } else {
+            DSERR_INVALIDPARAM
+        }
     }
 }
 
@@ -1452,8 +1548,9 @@ pub mod IDirectSoundNotify {
 
 const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
 const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
+pub(crate) const CLSID_DIRECTSOUNDFULLDUPLEX: u128 = 0xfea4300c_7959_4147_b26a_2377b9e7a91d;
 /// The classes Wine's dsound also serves, which winapi has no objects for.
-const UNSERVED_CLASSES: [(u128, &str); 4] = [
+const UNSERVED_CLASSES: [(u128, &str); 3] = [
     (
         0xb0210780_89cd_11d0_af08_00a0c925cd16,
         "CLSID_DirectSoundCapture",
@@ -1461,10 +1558,6 @@ const UNSERVED_CLASSES: [(u128, &str); 4] = [
     (
         0xe4bcac13_7f99_4908_9a8e_74e3bf24b6e1,
         "CLSID_DirectSoundCapture8",
-    ),
-    (
-        0xfea4300c_7959_4147_b26a_2377b9e7a91d,
-        "CLSID_DirectSoundFullDuplex",
     ),
     (
         0x11ab3ec0_25ec_11d1_a4d8_00c04fc28aca,
@@ -1489,12 +1582,12 @@ fn guid(ctx: &Context, addr: u32) -> u128 {
     data1 << 96 | data2 << 80 | data3 << 64 | data4
 }
 
-/// The class objects, made on first use: (DirectSound's, DirectSound8's). Static, as Wine's
+/// The class objects, made on first use: (DirectSound's, DirectSound8's, DirectSoundFullDuplex's). Static, as Wine's
 /// DSOUND_CF array: AddRef and Release don't count.
-static FACTORIES: Mutex<(u32, u32)> = Mutex::new((0, 0));
+static FACTORIES: Mutex<(u32, u32, u32)> = Mutex::new((0, 0, 0));
 
 /// DllGetClassObject: the class object of DirectSound or DirectSound8, as IClassFactory or
-/// IUnknown. Capture, full duplex and the private property set have none here (Wine has):
+/// IUnknown, and full duplex's. Capture and the private property set have none here (Wine has):
 /// CLASS_E_CLASSNOTAVAILABLE, faked.
 // Wine: dlls/dsound/dsound_main.c DllGetClassObject
 pub fn get_class_object(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> u32 {
@@ -1507,9 +1600,10 @@ pub fn get_class_object(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> 
         return E_NOINTERFACE;
     }
     let clsid = guid(ctx, rclsid);
-    let ds8 = match clsid {
-        CLSID_DIRECTSOUND => false,
-        CLSID_DIRECTSOUND8 => true,
+    let slot = match clsid {
+        CLSID_DIRECTSOUND => 0,
+        CLSID_DIRECTSOUND8 => 1,
+        CLSID_DIRECTSOUNDFULLDUPLEX => 2,
         _ => {
             if let Some((_, name)) = UNSERVED_CLASSES.iter().find(|(c, _)| *c == clsid) {
                 crate::faked::hit_dyn(
@@ -1522,18 +1616,18 @@ pub fn get_class_object(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> 
         }
     };
     let made = *FACTORIES.lock().unwrap_or_else(|e| e.into_inner());
-    let obj = match (ds8, made) {
-        (false, (f, _)) | (true, (_, f)) if f != 0 => f,
-        _ => {
-            let f = IClassFactory::new(ctx);
-            let mut made = FACTORIES.lock().unwrap_or_else(|e| e.into_inner());
-            if ds8 {
-                made.1 = f;
-            } else {
-                made.0 = f;
-            }
-            f
+    let have = [made.0, made.1, made.2].get(slot).copied().unwrap_or(0);
+    let obj = if have != 0 {
+        have
+    } else {
+        let f = IClassFactory::new(ctx);
+        let mut made = FACTORIES.lock().unwrap_or_else(|e| e.into_inner());
+        match slot {
+            0 => made.0 = f,
+            1 => made.1 = f,
+            _ => made.2 = f,
         }
+        f
     };
     ctx.memory.write::<u32>(ppv, obj);
     S_OK
@@ -1614,7 +1708,11 @@ pub mod IClassFactory {
             return DSERR_INVALIDPARAM;
         }
         ctx.memory.write::<u32>(ppvObject, 0);
-        let ds8 = FACTORIES.lock().unwrap_or_else(|e| e.into_inner()).1 == this;
+        let made = *FACTORIES.lock().unwrap_or_else(|e| e.into_inner());
+        if made.2 == this {
+            return FullDuplex::create(ctx, riid, ppvObject);
+        }
+        let ds8 = made.1 == this;
         let iid = guid(ctx, riid);
         let ok =
             iid == IID_IUNKNOWN || iid == IID_IDIRECTSOUND || (ds8 && iid == IID_IDIRECTSOUND8);
@@ -1684,5 +1782,279 @@ mod class_object_tests {
             [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]
         );
         assert_eq!(guid(&ctx, iid), IID_IUNKNOWN);
+    }
+}
+
+// ---- DirectSoundFullDuplex (CLSID_DirectSoundFullDuplex): its IUnknown and
+// IDirectSoundFullDuplex, each with its own count, the object going when both are 0.
+
+const E_INVALIDARG: u32 = 0x8007_0057;
+const IID_IDIRECTSOUNDFULLDUPLEX: u128 = 0xedcb4c7a_daab_4216_a42e_6c50596ddc1d;
+const IID_IDIRECTSOUNDCAPTURE: u128 = 0xb0210781_89cd_11d0_af08_00a0c925cd16;
+const DSERR_ALREADYINITIALIZED: u32 = 0x8878_0082;
+
+/// A full-duplex object: its two interface objects and counts (Wine's ref, refdsfd, numIfaces),
+/// and the render device once Initialize has made one (Wine's ds8_unk; never here, as
+/// Initialize can't make the capture device).
+struct Duplex {
+    unk: u32,
+    dsfd: u32,
+    ref_unk: u32,
+    ref_dsfd: u32,
+    ifaces: u32,
+    ds8: u32,
+}
+
+static DUPLEX: Mutex<Vec<Duplex>> = Mutex::new(Vec::new());
+
+fn with_duplex<R>(obj: u32, f: impl FnOnce(&mut Duplex) -> R) -> Option<R> {
+    let mut all = DUPLEX.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter_mut()
+        .find(|d| d.unk == obj || d.dsfd == obj)
+        .map(f)
+}
+
+fn duplex_destroy(obj: u32) {
+    DUPLEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|d| d.unk != obj && d.dsfd != obj);
+}
+
+// provenance: wine-informed dlls/dsound/duplex.c IUnknownImpl_QueryInterface
+/// QueryInterface of either interface: IUnknown and IDirectSoundFullDuplex (AddRef'd); the
+/// render and capture interfaces once initialized (never here); else E_NOINTERFACE.
+// Wine: dlls/dsound/duplex.c IUnknownImpl_QueryInterface (NULL ppv E_INVALIDARG; ds8_unk and
+// dsc8_unk only after Initialize)
+fn duplex_query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+    if ppv == 0 {
+        return E_INVALIDARG;
+    }
+    let iid = guid(ctx, riid);
+    let Some((unk, dsfd)) = with_duplex(this, |d| (d.unk, d.dsfd)) else {
+        ctx.memory.write::<u32>(ppv, 0);
+        return E_NOINTERFACE;
+    };
+    let obj = if iid == IID_IUNKNOWN {
+        FullDuplexUnknown::AddRef(ctx, unk);
+        unk
+    } else if iid == IID_IDIRECTSOUNDFULLDUPLEX {
+        IDirectSoundFullDuplex::AddRef(ctx, dsfd);
+        dsfd
+    } else {
+        let _ = (IID_IDIRECTSOUND, IID_IDIRECTSOUND8, IID_IDIRECTSOUNDCAPTURE);
+        0
+    };
+    ctx.memory.write::<u32>(ppv, obj);
+    if obj == 0 { E_NOINTERFACE } else { S_OK }
+}
+
+/// Its IUnknown.
+pub mod FullDuplexUnknown {
+    use super::*;
+
+    com_methods!("FullDuplexUnknown", ["QueryInterface", "AddRef", "Release"]);
+
+    pub static mut VTABLE: u32 = 0;
+
+    pub fn new(ctx: &mut Context) -> u32 {
+        com::new_object(
+            ctx,
+            DLL,
+            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            EXPORTS,
+        )
+    }
+
+    // provenance: wine-informed dlls/dsound/duplex.c IUnknownImpl_QueryInterface
+    // Wine: dlls/dsound/duplex.c IUnknownImpl_QueryInterface
+    #[win32_derive::dllexport]
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        duplex_query(ctx, this, riid, ppvObject)
+    }
+
+    // provenance: wine-informed dlls/dsound/duplex.c IUnknownImpl_AddRef
+    // Wine: dlls/dsound/duplex.c IUnknownImpl_AddRef (ref; at 1, numIfaces + 1)
+    #[win32_derive::dllexport]
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
+        with_duplex(this, |d| {
+            d.ref_unk = d.ref_unk.saturating_add(1);
+            if d.ref_unk == 1 {
+                d.ifaces = d.ifaces.saturating_add(1);
+            }
+            d.ref_unk
+        })
+        .unwrap_or(0)
+    }
+
+    // provenance: wine-informed dlls/dsound/duplex.c IUnknownImpl_Release
+    // Wine: dlls/dsound/duplex.c IUnknownImpl_Release (at 0, numIfaces - 1; at 0 too, destroyed)
+    #[win32_derive::dllexport]
+    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
+        let Some((refs, gone)) = with_duplex(this, |d| {
+            d.ref_unk = d.ref_unk.saturating_sub(1);
+            let mut gone = false;
+            if d.ref_unk == 0 {
+                d.ifaces = d.ifaces.saturating_sub(1);
+                gone = d.ifaces == 0;
+            }
+            (d.ref_unk, gone)
+        }) else {
+            return 0;
+        };
+        if gone {
+            duplex_destroy(this);
+        }
+        refs
+    }
+}
+
+/// IDirectSoundFullDuplex.
+pub mod IDirectSoundFullDuplex {
+    use super::*;
+
+    com_methods!(
+        "IDirectSoundFullDuplex",
+        ["QueryInterface", "AddRef", "Release", "Initialize"]
+    );
+
+    pub static mut VTABLE: u32 = 0;
+
+    pub fn new(ctx: &mut Context) -> u32 {
+        com::new_object(
+            ctx,
+            DLL,
+            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            EXPORTS,
+        )
+    }
+
+    // provenance: wine-informed dlls/dsound/duplex.c IDirectSoundFullDuplexImpl_QueryInterface
+    // Wine: dlls/dsound/duplex.c IDirectSoundFullDuplexImpl_QueryInterface (the IUnknown's)
+    #[win32_derive::dllexport]
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        duplex_query(ctx, this, riid, ppvObject)
+    }
+
+    // provenance: wine-informed dlls/dsound/duplex.c IDirectSoundFullDuplexImpl_AddRef
+    // Wine: dlls/dsound/duplex.c IDirectSoundFullDuplexImpl_AddRef (refdsfd)
+    #[win32_derive::dllexport]
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
+        with_duplex(this, |d| {
+            d.ref_dsfd = d.ref_dsfd.saturating_add(1);
+            if d.ref_dsfd == 1 {
+                d.ifaces = d.ifaces.saturating_add(1);
+            }
+            d.ref_dsfd
+        })
+        .unwrap_or(0)
+    }
+
+    // provenance: wine-informed dlls/dsound/duplex.c IDirectSoundFullDuplexImpl_Release
+    // Wine: dlls/dsound/duplex.c IDirectSoundFullDuplexImpl_Release
+    #[win32_derive::dllexport]
+    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
+        let Some((refs, gone)) = with_duplex(this, |d| {
+            d.ref_dsfd = d.ref_dsfd.saturating_sub(1);
+            let mut gone = false;
+            if d.ref_dsfd == 0 {
+                d.ifaces = d.ifaces.saturating_sub(1);
+                gone = d.ifaces == 0;
+            }
+            (d.ref_dsfd, gone)
+        }) else {
+            return 0;
+        };
+        if gone {
+            duplex_destroy(this);
+        }
+        refs
+    }
+
+    // provenance: wine-informed dlls/dsound/duplex.c IDirectSoundFullDuplexImpl_Initialize
+    /// Initialize: no buffer out-pointers E_INVALIDARG (both NULLed first otherwise); already
+    /// initialized DSERR_ALREADYINITIALIZED; then the render device and buffer are made and the
+    /// capture device is opened, which fails here (no capture device: DSERR_NODRIVER for the
+    /// default device), so what was made is released and that error returned.
+    // Wine: dlls/dsound/duplex.c IDirectSoundFullDuplexImpl_Initialize (render first:
+    // IDirectSound8 Initialize, SetCooperativeLevel, CreateSoundBuffer; then capture Initialize;
+    // on any failure the made objects released, *dsb8 and *dscb8 NULL)
+    #[win32_derive::dllexport]
+    pub fn Initialize(
+        ctx: &mut Context,
+        this: u32,
+        pCaptureGuid: u32,
+        pRendererGuid: u32,
+        lpDscBufferDesc: u32,
+        lpDsBufferDesc: u32,
+        hWnd: u32,
+        dwLevel: u32,
+        lplpDirectSoundCaptureBuffer8: u32,
+        lplpDirectSoundBuffer8: u32,
+    ) -> u32 {
+        let _ = lpDscBufferDesc;
+        let (pdscb8, pdsb8) = (lplpDirectSoundCaptureBuffer8, lplpDirectSoundBuffer8);
+        if pdscb8 == 0 || pdsb8 == 0 {
+            return E_INVALIDARG;
+        }
+        ctx.memory.write::<u32>(pdscb8, 0);
+        ctx.memory.write::<u32>(pdsb8, 0);
+        if with_duplex(this, |d| d.ds8 != 0).unwrap_or(false) {
+            return DSERR_ALREADYINITIALIZED;
+        }
+        // The render side.
+        let ds8 = create(ctx);
+        let mut hr = dsound::IDirectSound::Initialize(ctx, ds8, pRendererGuid);
+        if hr == S_OK {
+            dsound::IDirectSound::SetCooperativeLevel(ctx, ds8, hWnd, dwLevel);
+            hr = dsound::IDirectSound::CreateSoundBuffer(ctx, ds8, lpDsBufferDesc, pdsb8, 0);
+        }
+        if hr == S_OK {
+            // The capture side: no capture device.
+            crate::faked::faked!(
+                "dsound",
+                "no capture device: IDirectSoundFullDuplex::Initialize fails"
+            );
+            hr = dsound::capture_device_error(ctx, pCaptureGuid);
+        }
+        let buffer = ctx.memory.read::<u32>(pdsb8);
+        if buffer != 0 {
+            dsound::IDirectSoundBuffer::Release(ctx, buffer);
+            ctx.memory.write::<u32>(pdsb8, 0);
+        }
+        dsound::IDirectSound::Release(ctx, ds8);
+        hr
+    }
+}
+
+// provenance: wine-informed dlls/dsound/duplex.c DSOUND_FullDuplexCreate
+/// A new full-duplex object asked for as `riid`: made with its IUnknown counted once, queried,
+/// then that count released (so a failed query leaves nothing).
+// Wine: dlls/dsound/duplex.c DSOUND_FullDuplexCreate (ref 1, refdsfd 0, numIfaces 1; QI; Release)
+pub(crate) fn full_duplex_create(ctx: &mut Context, riid: u32, ppv: u32) -> u32 {
+    let unk = FullDuplexUnknown::new(ctx);
+    let dsfd = IDirectSoundFullDuplex::new(ctx);
+    DUPLEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Duplex {
+            unk,
+            dsfd,
+            ref_unk: 1,
+            ref_dsfd: 0,
+            ifaces: 1,
+            ds8: 0,
+        });
+    let hr = duplex_query(ctx, unk, riid, ppv);
+    FullDuplexUnknown::Release(ctx, unk);
+    hr
+}
+
+pub mod FullDuplex {
+    use super::*;
+
+    /// The class factory's CreateInstance for CLSID_DirectSoundFullDuplex.
+    pub fn create(ctx: &mut Context, riid: u32, ppv: u32) -> u32 {
+        full_duplex_create(ctx, riid, ppv)
     }
 }
