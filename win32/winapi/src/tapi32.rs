@@ -137,6 +137,7 @@ pub fn lineGetCallStatus(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("tapi32!lineGetCallStatus", 0x80000048u32, a0, a1)
 }
 
+// Wine: dlls/tapi32/line.c lineNegotiateAPIVersion (Wine negotiates a version; unimplemented_call here, registered)
 #[win32_derive::dllexport]
 pub fn lineNegotiateAPIVersion(
     _ctx: &mut Context,
