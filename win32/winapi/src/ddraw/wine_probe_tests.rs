@@ -1162,7 +1162,54 @@ fn z_buffer_attaches_to_3d_device_surface() {
                 IDirectDrawSurface::AddAttachedSurface(ctx, plain, ds),
                 DD::ERR_CANNOTATTACHSURFACE
             );
+            // Not attached yet: Wine's `attachment->first_attached != surface` branch.
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, rt, 0, ds),
+                DD::ERR_CANNOTDETACHSURFACE
+            );
             assert_eq!(IDirectDrawSurface::AddAttachedSurface(ctx, rt, ds), DD::OK);
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, rt, 0, ds),
+                DD::OK
+            );
+        },
+    );
+}
+
+/// An 8-bit surface showing a palette of fewer than 256 entries (SetPalette takes a 2-bit
+/// palette on it, as Wine's ddraw_surface_set_palette does): an index past the palette's end
+/// is drawn black, not a panic.
+#[test]
+fn short_palette_on_8_bit_surface() {
+    in_own_process(
+        concat!(module_path!(), "::short_palette_on_8_bit_surface"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd1 = new_ddraw(ctx, None);
+            let d = DESC + 0x100;
+            fill(ctx, d, 108, 0);
+            wr(ctx, d, 108);
+            wr(ctx, d + 4, 0x1 | 0x2 | 0x4 | 0x1000);
+            wr(ctx, d + 8, 2);
+            wr(ctx, d + 12, 2);
+            wr(ctx, d + 72, 32);
+            wr(ctx, d + 76, 0x20 | 0x40); // DDPF_PALETTEINDEXED8 | DDPF_RGB
+            wr(ctx, d + 84, 8);
+            wr(ctx, d + 104, 0x40 | 0x800);
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd1, d, OUT, 0), DD::OK);
+            let s = rd(ctx, OUT);
+            fill(ctx, ENTRIES, 16, 0x7f);
+            let hr = IDirectDraw::CreatePalette(ctx, dd1, 0x200, ENTRIES, OUT, 0); // 2BIT
+            assert_eq!(hr, DD::OK);
+            let pal = rd(ctx, OUT);
+            assert_eq!(IDirectDrawSurface::SetPalette(ctx, s, pal), DD::OK);
+            let (surf, _) = crate::ddraw::ddraw::surface_of(s).unwrap();
+            let addr = surf.borrow_mut().lock(&mut ctx.memory);
+            let surf = surf.borrow();
+            crate::guest::write_bytes(&mut ctx.memory, addr, &[1, 200, 3, 255]);
+            let rgba = surf.to_rgba(&ctx.memory, &surf.palette).unwrap();
+            assert_eq!(&rgba[..8], &[0x7f, 0x7f, 0x7f, 0xff, 0, 0, 0, 0xff]);
         },
     );
 }

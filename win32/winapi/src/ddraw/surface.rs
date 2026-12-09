@@ -770,9 +770,12 @@ pub fn get_attached_surface(ctx: &mut Context, this: u32, caps: u32, out: u32) -
     };
     let candidates: Vec<SurfRc> = {
         let sb = s.borrow();
-        sb.attached
+        // Wine's complex_array order: a cube map's other faces, then the next level or buffer.
+        sb.faces
             .iter()
             .cloned()
+            .chain(sb.attached.iter().cloned())
+            .chain(sb.flip_next.as_ref().and_then(|w| w.upgrade()))
             .chain(sb.ring_root.as_ref().and_then(|r| r.upgrade()))
             .chain(sb.explicit.iter().cloned())
             .collect()
@@ -813,9 +816,12 @@ pub fn enum_attached_surfaces(ctx: &mut Context, this: u32, context: u32, callba
     }
     let list: Vec<SurfRc> = {
         let sb = s.borrow();
-        sb.attached
+        // Wine's complex_array order: a cube map's other faces, then the next level or buffer.
+        sb.faces
             .iter()
             .cloned()
+            .chain(sb.attached.iter().cloned())
+            .chain(sb.flip_next.as_ref().and_then(|w| w.upgrade()))
             .chain(sb.ring_root.as_ref().and_then(|r| r.upgrade()))
             .chain(sb.explicit.iter().cloned())
             .collect()
@@ -1576,11 +1582,12 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
 }
 
 /// IDirectDrawSurface*::AddAttachedSurface. Wine: dlls/ddraw/surface.c
-/// ddraw_surface7_AddAttachedSurface (IDirectDrawSurface7 attaches only Z buffers, of which this
-/// device has none: DDERR_CANNOTATTACHSURFACE), ddraw_surface4_AddAttachedSurface's rules (two
-/// primary or offscreen plain surfaces of the same size, or an IDirectDraw surface a flip chain
-/// can take) and ddraw_surface_attach_surface (itself is DDERR_CANNOTATTACHSURFACE, an attached
-/// one DDERR_SURFACEALREADYATTACHED). An attached surface is held by a reference.
+/// ddraw_surface7_AddAttachedSurface (IDirectDrawSurface7 attaches only Z buffers),
+/// ddraw_surface4_AddAttachedSurface's rules (two primary or offscreen plain surfaces of the
+/// same size, a Z buffer on a primary or 3D device surface, or an IDirectDraw surface a flip
+/// chain can take) and ddraw_surface_attach_surface (itself is DDERR_CANNOTATTACHSURFACE, an
+/// attached one DDERR_SURFACEALREADYATTACHED; a flip attachment joins the ring). An attached
+/// surface is held by a reference.
 pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     let (s, iface) = surf!("AddAttachedSurface", this);
     let Some((a, _)) = surface_of(attach) else {
@@ -1589,32 +1596,41 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     if iface == SurfIface::V7 && !caps_has(&a.borrow(), DDSCAPS::ZBUFFER) {
         return DD::ERR_CANNOTATTACHSURFACE;
     }
+    let pos = DDSCAPS::PRIMARYSURFACE | DDSCAPS::OFFSCREENPLAIN;
+    {
+        let (sb, ab) = (s.borrow(), a.borrow());
+        // Wine: ddraw_surface4_AddAttachedSurface (and 1-3, which call it) takes same-sized
+        // primary or offscreen-plain pairs, a Z buffer on a primary or 3D device surface, or a
+        // flip-chain attachment to a version-1 surface; ddraw_surface7_AddAttachedSurface any
+        // Z buffer (checked above).
+        if iface != SurfIface::V7 {
+            if caps_has(&sb, pos) && caps_has(&ab, pos) {
+                if (sb.width, sb.height) != (ab.width, ab.height) {
+                    return DD::ERR_CANNOTATTACHSURFACE;
+                }
+            } else if (!caps_has(&sb, DDSCAPS::PRIMARYSURFACE | DDSCAPS::_3DDEVICE)
+                || !caps_has(&ab, DDSCAPS::ZBUFFER))
+                && !(sb.dd_version == 1
+                    && !caps_has(&sb, DDSCAPS::ZBUFFER | DDSCAPS::TEXTURE | DDSCAPS::OVERLAY)
+                    && attachable_for_flip(&ab))
+            {
+                return DD::ERR_CANNOTATTACHSURFACE;
+            }
+        }
+    }
+    // Wine: ddraw_surface_attach_surface.
     if Rc::ptr_eq(&s, &a) {
         return DD::ERR_CANNOTATTACHSURFACE;
     }
-    let pos = DDSCAPS::PRIMARYSURFACE | DDSCAPS::OFFSCREENPLAIN;
-    let (sb, ab) = (s.borrow(), a.borrow());
-    let flip_ok = |x: &Surface| {
-        x.dd_version == 1
-            && x.primary.is_none()
-            && !caps_has(x, DDSCAPS::ZBUFFER | DDSCAPS::TEXTURE | DDSCAPS::OVERLAY)
-    };
-    // Wine: ddraw_surface7_AddAttachedSurface takes any Z buffer (checked above);
-    // ddraw_surface4_AddAttachedSurface (and 1-3, which call it) takes same-sized primary or
-    // offscreen-plain pairs, a Z buffer on a primary or 3D device surface, or a flip-chain
-    // attachment of version-1 surfaces.
-    if iface != SurfIface::V7 {
-        if caps_has(&sb, pos) && caps_has(&ab, pos) {
-            if (sb.width, sb.height) != (ab.width, ab.height) {
-                return DD::ERR_CANNOTATTACHSURFACE;
-            }
-        } else if (!caps_has(&sb, DDSCAPS::PRIMARYSURFACE | DDSCAPS::_3DDEVICE)
-            || !caps_has(&ab, DDSCAPS::ZBUFFER))
-            && !(flip_ok(&sb) && flip_ok(&ab))
-        {
-            return DD::ERR_CANNOTATTACHSURFACE;
+    if attachable_for_flip(&a.borrow()) {
+        let r = attach_for_flip(&s, &a);
+        if r == DD::OK {
+            surface_addref(attach);
+            a.borrow_mut().attached_by = Some(attach);
         }
+        return r;
     }
+    let (sb, ab) = (s.borrow(), a.borrow());
     if ab.primary.is_some()
         || sb.explicit.iter().any(|e| Rc::ptr_eq(e, &a))
         || sb.attached.as_ref().is_some_and(|e| Rc::ptr_eq(e, &a))
@@ -1630,20 +1646,184 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     DD::OK
 }
 
+/// Wine: dlls/ddraw/surface.c surface_attachable_for_flip: a surface made through IDirectDraw
+/// (version 1), not part of another's complex structure, and not a Z buffer, texture or overlay.
+fn attachable_for_flip(x: &Surface) -> bool {
+    x.dd_version == 1
+        && x.primary.is_none()
+        && !caps_has(x, DDSCAPS::ZBUFFER | DDSCAPS::TEXTURE | DDSCAPS::OVERLAY)
+}
+
+fn flip_next_of(x: &SurfRc) -> Option<SurfRc> {
+    x.borrow().flip_next.as_ref().and_then(|w| w.upgrade())
+}
+
+/// Wine: dlls/ddraw/surface.c ddraw_surface_attach_surface's flip branch: `a` joins `s`'s flip
+/// chain (a new two-surface ring when `s` has none): it gains DDSCAPS_FLIP, and the first
+/// attachment makes `s` the front buffer (unless it is a back buffer) and `a` the other.
+fn attach_for_flip(s: &SurfRc, a: &SurfRc) -> DD {
+    {
+        let (sb, ab) = (s.borrow(), a.borrow());
+        if caps_has(&sb, DDSCAPS::PRIMARYSURFACE) {
+            // Wine tests the cooperative level against the DDERR_NOEXCLUSIVEMODE value itself
+            // (`cooperative_level & DDERR_NOEXCLUSIVEMODE`), as here.
+            let coop = crate::ddraw::state()
+                .ddraw
+                .borrow()
+                .as_ref()
+                .map_or(0, |d| d.cooperative_level);
+            if coop & DD::ERR_NOEXCLUSIVEMODE as u32 == 0 {
+                return DD::ERR_NOEXCLUSIVEMODE;
+            }
+        }
+        if flip_next_of(s).is_some_and(|n| Rc::ptr_eq(&n, a)) {
+            return DD::ERR_SURFACEALREADYATTACHED;
+        }
+        let (pa, pb) = (&ab.desc.ddpfPixelFormat, &sb.desc.ddpfPixelFormat);
+        let same_format = (
+            pa.dwFlags,
+            pa.dwRGBBitCount,
+            pa.dwRBitMask,
+            pa.dwGBitMask,
+            pa.dwBBitMask,
+        ) == (
+            pb.dwFlags,
+            pb.dwRGBBitCount,
+            pb.dwRBitMask,
+            pb.dwGBitMask,
+            pb.dwBBitMask,
+        );
+        if ab.flip_next.is_some()
+            || (ab.desc.dwWidth, ab.desc.dwHeight) != (sb.desc.dwWidth, sb.desc.dwHeight)
+            || !same_format
+        {
+            return DD::ERR_CANNOTATTACHSURFACE;
+        }
+    }
+    {
+        let mut ab = a.borrow_mut();
+        ab.saved_caps = ab.desc.ddsCaps.dwCaps.difference(DDSCAPS::FRONTBUFFER);
+        ab.flip_chain_start = false;
+        ab.desc.ddsCaps.dwCaps.insert(DDSCAPS::FLIP);
+    }
+    match flip_next_of(s) {
+        None => {
+            let mut sb = s.borrow_mut();
+            let mut ab = a.borrow_mut();
+            sb.flip_chain_start = true;
+            sb.flip_next = Some(Rc::downgrade(a));
+            ab.flip_next = Some(Rc::downgrade(s));
+            sb.saved_caps = sb.desc.ddsCaps.dwCaps.difference(DDSCAPS::FRONTBUFFER);
+            sb.desc.ddsCaps.dwCaps.insert(DDSCAPS::FLIP);
+            if !caps_has(&sb, DDSCAPS::FRONTBUFFER | DDSCAPS::BACKBUFFER) {
+                sb.desc.ddsCaps.dwCaps.insert(DDSCAPS::FRONTBUFFER);
+            }
+            if caps_has(&sb, DDSCAPS::BACKBUFFER) {
+                ab.desc.ddsCaps.dwCaps.insert(DDSCAPS::FRONTBUFFER);
+            } else {
+                ab.desc.ddsCaps.dwCaps.insert(DDSCAPS::BACKBUFFER);
+            }
+        }
+        Some(next) => {
+            a.borrow_mut().flip_next = Some(Rc::downgrade(&next));
+            s.borrow_mut().flip_next = Some(Rc::downgrade(a));
+        }
+    }
+    update_backbuffer_count(s, true);
+    DD::OK
+}
+
+/// Wine: dlls/ddraw/surface.c surface_update_backbuffer_count: the first surface around the
+/// ring (from `s`) not implicit and with DDSD_BACKBUFFERCOUNT counts one more or one fewer.
+fn update_backbuffer_count(s: &SurfRc, inc: bool) {
+    let mut cur = s.clone();
+    loop {
+        {
+            let mut c = cur.borrow_mut();
+            if c.primary.is_none() && c.desc.dwFlags.contains(DDSD::BACKBUFFERCOUNT) {
+                c.desc.dwBackBufferCount_dwDepth = if inc {
+                    c.desc.dwBackBufferCount_dwDepth.wrapping_add(1)
+                } else {
+                    c.desc.dwBackBufferCount_dwDepth.wrapping_sub(1)
+                };
+                return;
+            }
+        }
+        match flip_next_of(&cur) {
+            Some(n) if !Rc::ptr_eq(&n, s) => cur = n,
+            _ => return,
+        }
+    }
+}
+
+/// Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface's flip branch.
+fn detach_from_flip(ctx: &mut Context, s: &SurfRc, a: &SurfRc) -> DD {
+    if s.borrow().dd_version != 1 || !flip_next_of(s).is_some_and(|n| Rc::ptr_eq(&n, a)) {
+        return DD::ERR_SURFACENOTATTACHED;
+    }
+    if a.borrow().flip_chain_start {
+        return DD::ERR_CANNOTDETACHSURFACE;
+    }
+    update_backbuffer_count(s, false);
+    let next = flip_next_of(a);
+    s.borrow_mut().flip_next = next.as_ref().map(Rc::downgrade);
+    match next {
+        Some(n) if Rc::ptr_eq(&n, s) => {
+            let mut sb = s.borrow_mut();
+            sb.flip_chain_start = false;
+            sb.flip_next = None;
+            sb.desc.ddsCaps.dwCaps = sb.saved_caps;
+        }
+        Some(n) => {
+            let a_front = caps_has(&a.borrow(), DDSCAPS::FRONTBUFFER);
+            let mut nb = n.borrow_mut();
+            nb.desc
+                .ddsCaps
+                .dwCaps
+                .remove(DDSCAPS::FRONTBUFFER | DDSCAPS::BACKBUFFER);
+            if a_front {
+                s.borrow_mut()
+                    .desc
+                    .ddsCaps
+                    .dwCaps
+                    .insert(DDSCAPS::BACKBUFFER);
+                nb.desc.ddsCaps.dwCaps.insert(DDSCAPS::FRONTBUFFER);
+            } else {
+                nb.desc.ddsCaps.dwCaps.insert(DDSCAPS::BACKBUFFER);
+            }
+        }
+        None => {}
+    }
+    let by = {
+        let mut ab = a.borrow_mut();
+        ab.desc.ddsCaps.dwCaps = ab.saved_caps;
+        ab.flip_next = None;
+        ab.attached_by.take()
+    };
+    if let Some(by) = by {
+        crate::ddraw::ddraw::release_surface(ctx, by);
+    }
+    DD::OK
+}
+
 /// IDirectDrawSurface*::DeleteAttachedSurface. Wine: dlls/ddraw/surface.c
-/// ddraw_surface_delete_attached_surface: NULL is DDERR_CANNOTDETACHSURFACE, a surface not
-/// attached to this one DDERR_SURFACENOTATTACHED (the probe under Wine 12); detached, it
-/// loses the reference the attachment held.
+/// ddraw_surface_delete_attached_surface: NULL is DDERR_CANNOTDETACHSURFACE; a surface a flip
+/// chain can take goes the flip branch (not this one's next: DDERR_SURFACENOTATTACHED, as the
+/// probe recorded under Wine 12); any other not attached to this one is
+/// DDERR_CANNOTDETACHSURFACE, one attached through another interface DDERR_SURFACENOTATTACHED.
+/// Detached, it loses the reference the attachment held.
 pub fn delete_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     let (s, _) = surf!("DeleteAttachedSurface", this);
     let Some((a, _)) = surface_of(attach) else {
         return DD::ERR_CANNOTDETACHSURFACE;
     };
+    if attachable_for_flip(&a.borrow()) {
+        return detach_from_flip(ctx, &s, &a);
+    }
     let pos = s.borrow().explicit.iter().position(|e| Rc::ptr_eq(e, &a));
-    // Wine: ddraw_surface_delete_attached_surface walks next_attached and answers
-    // DDERR_SURFACENOTATTACHED for a surface not in the list (CANNOTDETACH is for NULL).
+    // Wine: `attachment->first_attached != surface`: DDERR_CANNOTDETACHSURFACE.
     let Some(pos) = pos else {
-        return DD::ERR_SURFACENOTATTACHED;
+        return DD::ERR_CANNOTDETACHSURFACE;
     };
     if a.borrow().attached_by != Some(attach) {
         return DD::ERR_SURFACENOTATTACHED;

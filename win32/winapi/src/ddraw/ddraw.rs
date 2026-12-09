@@ -356,6 +356,7 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
         }
         let private: Vec<_> = surface.private.drain().map(|(_, v)| v).collect();
         let explicit: Vec<_> = surface.explicit.drain(..).collect();
+        let faces: Vec<_> = surface.faces.drain(..).collect();
         if let Some(holder) = surface.holder.take() {
             ddraw_release(holder);
         }
@@ -375,6 +376,15 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
         }
         drop(surface);
         crate::ddraw::surface::drop_private_data(ctx, private);
+        // A cube map's other faces (each with its mip chain) go with the root.
+        for f in faces {
+            let addr = {
+                let mut f = f.borrow_mut();
+                f.primary = None;
+                f.addr
+            };
+            release_surface(ctx, addr);
+        }
         // Explicitly attached surfaces lose the reference the attachment held.
         for e in explicit {
             let by = {
@@ -631,12 +641,6 @@ pub fn create_surface_chain(
         );
         return Err(DD::ERR_INVALIDPIXELFORMAT);
     }
-    if caps2(&desc) & DDSCAPS2_CUBEMAP != 0 {
-        crate::faked::faked!(
-            "ddraw",
-            "CreateSurface: cube map faces aren't made (the positive X face only)"
-        );
-    }
     let bytes_per_pixel = zbuffer_bytes(&desc.ddpfPixelFormat)
         .filter(|_| desc.ddpfPixelFormat.dwFlags & DDPF_ZBUFFER != 0)
         .unwrap_or(desc.ddpfPixelFormat.dwRGBBitCount.div_ceil(8));
@@ -738,50 +742,148 @@ pub fn create_surface_chain(
     // A mipmap's sublevels, each half the last (at least 1 pixel), chained from the top level.
     // Wine: dlls/ddraw/surface.c ddraw_texture_init (level j: the mip's size, dwMipMapCount
     // levels - j, DDSCAPS2_MIPMAPSUBLEVEL, its own pitch; prev_level->complex_array[0] = mip).
-    let levels = if has(&desc, DDSCAPS::MIPMAP) && caps2(&desc) & DDSCAPS2_CUBEMAP == 0 {
+    let levels = if has(&desc, DDSCAPS::MIPMAP) {
         desc.dwMipMapCount_dwRefreshRate_dwSrcVBHandle
     } else {
         1
     };
-    let mut prev = root.clone();
-    for j in 1..levels {
-        let (w, h) = ((desc.dwWidth >> j).max(1), (desc.dwHeight >> j).max(1));
-        let Some(addr) = new_surface_iface(ctx, iface) else {
-            let root_addr = root.borrow().addr;
-            release_surface(ctx, root_addr);
-            return Err(DD::ERR_GENERIC);
-        };
+    let level = LevelMaker {
+        this,
+        iface,
+        version,
+        params,
+        bytes_per_pixel,
+        window: window.clone(),
+    };
+    let fail = |ctx: &mut Context, e: DD| {
+        let root_addr = root.borrow().addr;
+        release_surface(ctx, root_addr);
+        e
+    };
+    // A cube map: the root is the positive X face; the other faces follow, each a full mip
+    // chain (Wine: dlls/ddraw/surface.c ddraw_texture_init, layer i's level 0 at the root's
+    // complex_array[layers - 1 - i], every level's dwCaps2 with its own face's bit only).
+    let cube = caps2(&desc) & DDSCAPS2_CUBEMAP != 0;
+    const FACES: [u32; 6] = [0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000];
+    if cube {
+        let mut r = root.borrow_mut();
+        r.desc.ddsCaps.dwCaps2 = (r.desc.ddsCaps.dwCaps2 & !DDSCAPS2_CUBEMAP_ALLFACES) | FACES[0];
+    }
+    if let Err(e) = level.mips(ctx, &root, &root, levels) {
+        return Err(fail(ctx, e));
+    }
+    if cube {
+        let mut faces = Vec::new();
+        for &bit in FACES.iter().skip(1) {
+            let face = match level.make(ctx, &root, desc.dwWidth, desc.dwHeight, 0, levels) {
+                Ok(f) => f,
+                Err(e) => return Err(fail(ctx, e)),
+            };
+            {
+                let mut f = face.borrow_mut();
+                f.desc.ddsCaps.dwCaps2 =
+                    (f.desc.ddsCaps.dwCaps2 & !DDSCAPS2_CUBEMAP_ALLFACES) | bit;
+                f.desc.ddsCaps.dwCaps2 &= !DDSCAPS2_MIPMAPSUBLEVEL;
+                f.primary = Some(root.clone());
+            }
+            faces.push(face.clone());
+            if let Err(e) = level.mips(ctx, &root, &face, levels) {
+                root.borrow_mut().faces = faces;
+                return Err(fail(ctx, e));
+            }
+        }
+        faces.reverse();
+        root.borrow_mut().faces = faces;
+    }
+    Ok(root)
+}
+
+/// What making one more level (a mip sublevel or a cube face) of a surface needs.
+struct LevelMaker {
+    this: u32,
+    iface: SurfIface,
+    version: u32,
+    params: SurfaceParams,
+    bytes_per_pixel: u32,
+    window: Option<Rc<RefCell<user32::Window>>>,
+}
+
+impl LevelMaker {
+    /// A surface of `w` x `h` with `root`'s description, as level `j` of `levels`. Wine:
+    /// dlls/ddraw/surface.c ddraw_texture_init (the level's size, dwMipMapCount levels - j,
+    /// DDSCAPS2_MIPMAPSUBLEVEL below the top, its own pitch, no lpSurface).
+    fn make(
+        &self,
+        ctx: &mut Context,
+        root: &Rc<RefCell<Surface>>,
+        w: u32,
+        h: u32,
+        j: u32,
+        levels: u32,
+    ) -> Result<Rc<RefCell<Surface>>, DD> {
+        let addr = new_surface_iface(ctx, self.iface).ok_or(DD::ERR_GENERIC)?;
         let level_params = SurfaceParams {
             is_primary: false,
             width: w,
             height: h,
-            ..params
+            ..self.params
         };
-        let Some(mut dd) = state().get_ddraw(this) else {
-            return Err(DD::ERR_INVALIDOBJECT);
-        };
-        let mip = dd.create_one_surface(addr, &level_params, window.clone());
+        let mut dd = state().get_ddraw(self.this).ok_or(DD::ERR_INVALIDOBJECT)?;
+        let level = dd.create_one_surface(addr, &level_params, self.window.clone());
         drop(dd);
         {
-            let mut m = mip.borrow_mut();
-            let mut d = desc.clone();
+            let r = root.borrow();
+            let mut m = level.borrow_mut();
+            let mut d = r.desc.clone();
             d.dwWidth = w;
             d.dwHeight = h;
-            d.lPitch_dwLinearSize = w.saturating_mul(bytes_per_pixel);
+            d.lPitch_dwLinearSize = w.saturating_mul(self.bytes_per_pixel);
             d.dwFlags.remove(DDSD::LPSURFACE);
             d.lpSurface = 0;
-            d.dwMipMapCount_dwRefreshRate_dwSrcVBHandle = levels.saturating_sub(j);
-            d.ddsCaps.dwCaps2 |= DDSCAPS2_MIPMAPSUBLEVEL;
+            if d.ddsCaps.dwCaps.contains(DDSCAPS::MIPMAP) {
+                d.dwMipMapCount_dwRefreshRate_dwSrcVBHandle = levels.saturating_sub(j);
+            }
+            if j > 0 {
+                d.ddsCaps.dwCaps2 |= DDSCAPS2_MIPMAPSUBLEVEL;
+            }
             m.desc = d;
-            m.dd_version = version;
-            m.primary = Some(prev.clone());
-            m.src_color_key = root.borrow().src_color_key;
-            m.dst_color_key = root.borrow().dst_color_key;
+            m.dd_version = self.version;
+            m.src_color_key = r.src_color_key;
+            m.dst_color_key = r.dst_color_key;
         }
-        prev.borrow_mut().attached = Some(mip.clone());
-        prev = mip;
+        Ok(level)
     }
-    Ok(root)
+
+    /// `top`'s sublevels 1..levels, each half the last (at least 1 pixel), chained from `top`
+    /// through `attached` (Wine: prev_level->complex_array[0] = mip), with `top`'s face bit.
+    fn mips(
+        &self,
+        ctx: &mut Context,
+        root: &Rc<RefCell<Surface>>,
+        top: &Rc<RefCell<Surface>>,
+        levels: u32,
+    ) -> Result<(), DD> {
+        let (w0, h0, caps2) = {
+            let t = top.borrow();
+            (t.desc.dwWidth, t.desc.dwHeight, t.desc.ddsCaps.dwCaps2)
+        };
+        let mut prev = top.clone();
+        for j in 1..levels {
+            let (w, h) = (
+                w0.checked_shr(j).unwrap_or(0).max(1),
+                h0.checked_shr(j).unwrap_or(0).max(1),
+            );
+            let mip = self.make(ctx, root, w, h, j, levels)?;
+            {
+                let mut m = mip.borrow_mut();
+                m.desc.ddsCaps.dwCaps2 = caps2 | DDSCAPS2_MIPMAPSUBLEVEL;
+                m.primary = Some(prev.clone());
+            }
+            prev.borrow_mut().attached = Some(mip.clone());
+            prev = mip;
+        }
+        Ok(())
+    }
 }
 
 /// The surface whose GetDC gave `hdc` (its creation interface's pointer).
@@ -852,6 +954,10 @@ impl DirectDraw {
             explicit: Vec::new(),
             attached_by: None,
             ring_root: None,
+            faces: Vec::new(),
+            flip_next: None,
+            saved_caps: DDSCAPS::empty(),
+            flip_chain_start: false,
             clipper: None,
             width: params.width,
             height: params.height,
@@ -944,6 +1050,15 @@ pub struct Surface {
     /// ddraw_surface_create sets the last surface's complex_array[0] to the root, closing the
     /// ring). Weak: the front buffer owns the chain.
     pub ring_root: Option<std::rc::Weak<RefCell<Surface>>>,
+    /// A cube map's root (its positive X face): the other five faces, in Wine's
+    /// complex_array order (negative Z first), each with its own mip chain in `attached`.
+    pub faces: Vec<Rc<RefCell<Surface>>>,
+    /// A flip chain built with AddAttachedSurface from IDirectDraw (version 1) surfaces: the
+    /// next surface in the ring (Wine: complex_array[0] of a surface not implicit), the caps it
+    /// had before (attach_saved_caps) and whether it began the chain (is_flip_chain_start).
+    pub flip_next: Option<std::rc::Weak<RefCell<Surface>>>,
+    pub saved_caps: DDSCAPS,
+    pub flip_chain_start: bool,
     pub width: u32,
     pub height: u32,
     pub bytes_per_pixel: u32,
@@ -1018,7 +1133,7 @@ impl Surface {
     /// `palette` for palettized formats. Borrows the pixels directly when they
     /// are already RGBA. Returns None when there is nothing to show, e.g. an
     /// 8-bit surface with no palette attached yet.
-    fn to_rgba<'a>(
+    pub(super) fn to_rgba<'a>(
         &self,
         mem: &'a Memory,
         palette: &Option<Rc<RefCell<Palette>>>,
@@ -1035,12 +1150,16 @@ impl Surface {
                 let entries = &palette.borrow().entries;
                 let mut buf = Vec::with_capacity(pixels.len() * 4);
                 for &p in pixels {
-                    let entry = &entries[p as usize];
+                    // A palette of fewer than 256 entries (DDPCAPS_1BIT..4BIT on an 8-bit
+                    // surface, which SetPalette takes as Wine's does): black past its end.
+                    let (r, g, b) = entries
+                        .get(p as usize)
+                        .map_or((0, 0, 0), |e| (e.peRed, e.peGreen, e.peBlue));
                     // ABGR8888 layout: R,G,B,A in byte order, opaque (a web page's canvas
                     // honors alpha).
-                    buf.push(entry.peRed);
-                    buf.push(entry.peGreen);
-                    buf.push(entry.peBlue);
+                    buf.push(r);
+                    buf.push(g);
+                    buf.push(b);
                     buf.push(0xff);
                 }
                 buf.into()
