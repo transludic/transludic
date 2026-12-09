@@ -67,6 +67,8 @@ fn overlapped_offset(ctx: &Context, overlapped: u32) -> u64 {
     (hi << 32) | lo
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c ReadFileEx
+// Wine: dlls/kernelbase/file.c ReadFileEx (NtReadFile: the handle must grant FILE_READ_DATA)
 #[win32_derive::dllexport]
 pub fn ReadFileEx(
     ctx: &mut Context,

@@ -793,6 +793,8 @@ pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     file.flush().is_ok()
 }
 
+// provenance: wine-informed dlls/kernelbase/process.c CloseHandle
+// Wine: dlls/kernelbase/process.c CloseHandle (NtClose)
 #[win32_derive::dllexport]
 pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     // Also called for handles we don't track (stdio etc.); succeed regardless.
