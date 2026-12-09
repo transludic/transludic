@@ -7,11 +7,14 @@ mod legacy;
 mod msgbox_ex;
 mod message;
 mod misc;
+pub(crate) mod paint;
 mod rect;
 mod text;
 mod resource;
 pub(crate) mod script;
 mod window;
+#[cfg(test)]
+mod wine_tests;
 mod wnd;
 
 use std::{

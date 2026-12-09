@@ -440,3 +440,60 @@ fn port_absent_devices() {
         assert_eq!(inp(&mut c, 0x3c1), 0);
     });
 }
+
+/// TESTS.md G8 (SPEC.md §2.5, §2.6): through the port path, channel 2 loaded in mode 2 with
+/// its gate low (61h bit 0 clear) doesn't count: two reads of 42h at least 1 ms apart both
+/// give the count, 0200h.
+#[test]
+fn port_42_61_g8_channel2_gate_low_holds() {
+    run(|| {
+        let mut c = ctx();
+        out(&mut c, 0x43, 0xb4);
+        out(&mut c, 0x42, 0x00);
+        out(&mut c, 0x42, 0x02);
+        out(&mut c, 0x61, 0x00);
+        let first = inp(&mut c, 0x42) as u16 | (inp(&mut c, 0x42) as u16) << 8;
+        std::thread::sleep(Duration::from_millis(2));
+        let second = inp(&mut c, 0x42) as u16 | (inp(&mut c, 0x42) as u16) << 8;
+        assert_eq!((first, second), (0x0200, 0x0200));
+    });
+}
+
+/// DMA channel 0's address register (port 0000h) set to 1234h, its flip-flop clear.
+fn dma0_at_1234(c: &mut Context) {
+    out(c, 0x0c, 0);
+    out(c, 0x00, 0x34);
+    out(c, 0x00, 0x12);
+    out(c, 0x0c, 0);
+}
+
+/// TESTS.md W1 (SPEC.md §3): a word read at port FFFFh takes its high byte from port 0000h
+/// (the port number wraps), without a fault: the same bytes two byte reads give.
+#[test]
+fn port_ffff_w1_word_in_wraps() {
+    run(|| {
+        let mut c = ctx();
+        dma0_at_1234(&mut c);
+        let word = port_in(&mut c, 0xffff, 16);
+        dma0_at_1234(&mut c);
+        let lo = inp(&mut c, 0xffff);
+        let hi = inp(&mut c, 0x0000);
+        assert_eq!(hi, 0x34, "port 0000h: DMA channel 0's address, low byte");
+        assert_eq!(word, lo as u32 | (hi as u32) << 8);
+    });
+}
+
+/// TESTS.md W2 (SPEC.md §3): a word write of 5A00h at port FFFFh writes 00h to FFFFh and 5Ah
+/// to port 0000h (DMA channel 0's address, low byte), without a fault.
+#[test]
+fn port_ffff_w2_word_out_wraps() {
+    run(|| {
+        let mut c = ctx();
+        dma0_at_1234(&mut c);
+        port_out(&mut c, 0xffff, 16, 0x5a00);
+        out(&mut c, 0x0c, 0);
+        let lo = inp(&mut c, 0x0000);
+        let hi = inp(&mut c, 0x0000);
+        assert_eq!((lo, hi), (0x5a, 0x12));
+    });
+}

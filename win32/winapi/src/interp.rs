@@ -131,7 +131,7 @@ pub(crate) fn cold_report() {
         ),
     );
     #[cfg(not(target_family = "wasm"))]
-    if let Ok(path) = std::env::var("THESEUS_COLD_HITS") {
+    if let Ok(path) = envvar::var("THESEUS_COLD_HITS") {
         let lines: String = hits.iter().map(|(a, n)| format!("{a:#x} {n}\n")).collect();
         let _ = std::fs::write(path, lines);
     }

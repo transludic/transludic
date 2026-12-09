@@ -112,20 +112,27 @@ pub fn GlobalAddAtomA(ctx: &mut Context, lpString: u32) -> u16 {
         return a;
     }
     let s = ctx.memory.read_str(lpString);
+    add_global_atom(&s).unwrap_or(0)
+}
+
+/// GlobalAddAtom of a string atom's name (a reference more on an atom already there), for
+/// callers holding the name as a string (user32's window properties). None (the error set) for
+/// an empty or too long name or a full table.
+pub(crate) fn add_global_atom(s: &str) -> Option<u16> {
     if s.is_empty() || s.len() > MAX_ATOM_LEN {
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
-        return 0;
+        return None;
     }
     let mut t = atoms();
     if let Some(i) = t
         .names
         .iter()
-        .position(|n| n.1 > 0 && n.0.eq_ignore_ascii_case(&s))
+        .position(|n| n.1 > 0 && n.0.eq_ignore_ascii_case(s))
     {
         if let Some(n) = t.names.get_mut(i) {
             n.1 = n.1.saturating_add(1);
         }
-        return atom_of(i).unwrap_or(0);
+        return atom_of(i);
     }
     let i = match t.names.iter().position(|n| n.1 == 0) {
         Some(i) => i,
@@ -134,13 +141,22 @@ pub fn GlobalAddAtomA(ctx: &mut Context, lpString: u32) -> u16 {
     let Some(atom) = atom_of(i) else {
         drop(t);
         super::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
-        return 0;
+        return None;
     };
     match t.names.get_mut(i) {
-        Some(n) => *n = (s, 1),
-        None => t.names.push((s, 1)),
+        Some(n) => *n = (s.to_string(), 1),
+        None => t.names.push((s.to_string(), 1)),
     }
-    atom
+    Some(atom)
+}
+
+/// GlobalFindAtom of a string atom's name, without setting an error: None if it isn't there.
+pub(crate) fn find_global_atom(s: &str) -> Option<u16> {
+    atoms()
+        .names
+        .iter()
+        .position(|n| n.1 > 0 && n.0.eq_ignore_ascii_case(s))
+        .and_then(atom_of)
 }
 
 // Wine: dlls/kernel32/atom.c GlobalFindAtomA (0, ERROR_FILE_NOT_FOUND, for a name not there).

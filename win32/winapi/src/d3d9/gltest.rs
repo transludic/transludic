@@ -191,7 +191,7 @@ fn compile_shader(gl: &glow::Context, bytes: &[u8]) -> Result<String, String> {
 
 #[test]
 fn dumped_shaders_compile() {
-    let Some(dir) = std::env::var_os("THESEUS_D3D9_SHADERS") else {
+    let Some(dir) = envvar::var_os("THESEUS_D3D9_SHADERS") else {
         return;
     };
     let Some(gl) = context() else { return };
@@ -212,7 +212,7 @@ fn effect_shaders_compile() {
     use crate::d3dx9_27::fx::{Effect, PT_PIXELSHADER, PT_VERTEXSHADER};
     let Some(gl) = context() else { return };
     let mut effects = vec![("tiny".to_string(), crate::d3dx9_27::tests::TINY.to_vec())];
-    if let Some(dir) = std::env::var_os("THESEUS_FX_TEST_DIR") {
+    if let Some(dir) = envvar::var_os("THESEUS_FX_TEST_DIR") {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
             if e.path().extension().is_some_and(|x| x == "fxo") {
                 effects.push((

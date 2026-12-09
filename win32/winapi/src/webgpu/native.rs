@@ -2095,7 +2095,7 @@ impl Player {
 thread_local! {
     /// The GL winding WebGPU's "cw" front faces have under the upper-left origin
     /// (THESEUS_WGPU_FRONT=ccw swaps it, for checking).
-    static FRONT_FACE: u32 = if std::env::var("THESEUS_WGPU_FRONT").as_deref() == Ok("ccw") {
+    static FRONT_FACE: u32 = if envvar::var("THESEUS_WGPU_FRONT").as_deref() == Ok("ccw") {
         glow::CCW
     } else {
         glow::CW

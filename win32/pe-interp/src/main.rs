@@ -136,7 +136,7 @@ fn soft_imports(missing: &[String]) -> Vec<Option<(u32, u32)>> {
 /// The text of the file an environment variable names (None when unset; empty, with a note,
 /// when unreadable).
 fn env_file(var: &str) -> Option<String> {
-    let path = std::env::var_os(var)?;
+    let path = envvar::var_os(var)?;
     Some(std::fs::read_to_string(&path).unwrap_or_else(|e| {
         eprintln!("pe-interp: {var} {}: {e}", path.to_string_lossy());
         String::new()
@@ -455,7 +455,7 @@ fn is_builtin_dll(dll: &str) -> bool {
     let stem = dll_name(dll);
     // THESEUS_PE_FROM_DISK=msvcrt,...: these load from the game's files even though winapi has
     // them (a layout that translates the game's own MSVCRT.dll, as Deus Ex's does).
-    if std::env::var("THESEUS_PE_FROM_DISK")
+    if envvar::var("THESEUS_PE_FROM_DISK")
         .is_ok_and(|l| l.split(',').any(|d| dll_name(d.trim()) == stem))
         || FROM_LAYOUT
             .lock()
@@ -481,14 +481,14 @@ fn alias(stem: &str) -> Option<&'static str> {
 /// THESEUS_PE_ALIAS (`dll=module,...`) and THESEUS_PE_LAYER's `module <dll> winapi::<module>`.
 fn read_aliases() -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if let Ok(list) = std::env::var("THESEUS_PE_ALIAS") {
+    if let Ok(list) = envvar::var("THESEUS_PE_ALIAS") {
         for pair in list.split(',') {
             if let Some((d, m)) = pair.split_once('=') {
                 out.push((dll_name(d.trim()), m.trim().to_string()));
             }
         }
     }
-    if let Ok(files) = std::env::var("THESEUS_PE_LAYER") {
+    if let Ok(files) = envvar::var("THESEUS_PE_LAYER") {
         for file in files.split(';').filter(|f| !f.is_empty()) {
             let text = std::fs::read_to_string(file).unwrap_or_else(|e| {
                 eprintln!("pe-interp: THESEUS_PE_LAYER {file}: {e}");
@@ -561,7 +561,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
     let have = |pes: &[Pe], name: &str| pes.iter().any(|p| file_key(&p.name) == file_key(name));
     // THESEUS_PE_LAYOUT=<file>: a tc layout's modules (`<host path> <Windows path>`, host paths
     // relative to the file; catalog/<game>/<game>.layout), with their Windows paths.
-    if let Ok(layout) = std::env::var("THESEUS_PE_LAYOUT") {
+    if let Ok(layout) = envvar::var("THESEUS_PE_LAYOUT") {
         let text = std::fs::read_to_string(&layout).map_err(|e| format!("{layout}: {e}"))?;
         let base_dir = std::path::Path::new(&layout)
             .parent()
@@ -608,7 +608,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
     let mut queue: Vec<String> = Vec::new();
     // Without a layout, every DLL beside the exe; a layout lists the program's modules itself
     // (as tc's program has them: Halo's handles its Keystone UI failing to load).
-    let scan = std::env::var_os("THESEUS_PE_LAYOUT").is_none();
+    let scan = envvar::var_os("THESEUS_PE_LAYOUT").is_none();
     if let Some(rd) = std::fs::read_dir(&exe_dir).ok().filter(|_| scan) {
         let mut names: Vec<String> = rd
             .flatten()
@@ -618,7 +618,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
         names.sort();
         queue.extend(names);
     }
-    if let Ok(list) = std::env::var("THESEUS_PE_PRELOAD") {
+    if let Ok(list) = envvar::var("THESEUS_PE_PRELOAD") {
         queue.extend(
             list.split(';')
                 .filter(|s| !s.is_empty())
@@ -1015,7 +1015,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if std::env::var_os("THESEUS_CMDLINE").is_none() {
+    if envvar::var_os("THESEUS_CMDLINE").is_none() {
         // SAFETY: before any other thread exists.
         unsafe { std::env::set_var("THESEUS_CMDLINE", program.modules[0].name) };
     }

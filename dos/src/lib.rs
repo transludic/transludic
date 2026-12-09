@@ -25,7 +25,7 @@ use host::SingleThreader;
 use runtime::{CPU, Cont, Context, EXEData, Mappings, Memory, Regs, SegOfs, segofs};
 use zerocopy::FromBytes;
 
-/// DOSBox-X loads com files into this segment.
+/// The segment a COM file was observed loaded at in a running DOS environment.
 pub const DOSBOX_SEG: u16 = 0x813;
 
 /// A real-mode program's memory: every address a segment:offset can form (FFFF:FFFFh is
@@ -74,28 +74,14 @@ impl PSP {
     }
 }
 
-use zerocopy::byteorder::little_endian::U16;
-
-/// Memory Control Block
-/// Note that owner/size are unaligned, so we use zerocopy's unaligned U16 not u16.
-#[repr(C)]
-#[derive(
-    Debug, zerocopy::FromBytes, zerocopy::KnownLayout, zerocopy::IntoBytes, zerocopy::Immutable,
-)]
-struct MCB {
-    /// 'M': more in chain, 'Z': last MCB
-    typ: u8,
-    /// PSP segment of block owner
-    owner: U16,
-    /// Size of block in paragraphs
-    size: U16,
-    reserved: [u8; 3],
-    owner_name: [u8; 8],
-}
-
 pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
     host::init();
+    load_image(exe, command_line)
+}
 
+/// `load` after the host's set-up: memory, the IVT and BIOS data, the arena, the environment
+/// and the PSP, the program's image and registers.
+pub(crate) fn load_image(exe: &EXEData, command_line: Option<&str>) -> Context {
     let mut memory = Memory::leak_new(REAL_MEMORY);
     // programs can write to memory address zero to overwrite the IVT
     memory.null_page = false;
@@ -110,13 +96,9 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
         state.psp_segment = psp;
         state.dta = (psp, 0x80);
     }
-    flat::state().dta = psp as u32 * 16 + 0x80;
+    flat::state().dta = (psp as u32).wrapping_mul(16).wrapping_add(0x80);
 
-    // The program's memory block: all of conventional memory, as DOS gives an EXE (it gives
-    // back what it doesn't need with int 21h 4Ah).
-    dosapi::mcb::init(&mut memory, psp - 1, psp);
-
-    // from dosbox; BLASTER as the emulated card (flat/sb.rs: base 220h, IRQ 5, DMA 1, high
+    // Values as observed in a running DOS environment; BLASTER as the emulated card (flat/sb.rs: base 220h, IRQ 5, DMA 1, high
     // DMA 5), the flat layer's.
     let environment = [
         b"COMSPEC=Z:\\COMMAND.COM".as_slice(),
@@ -126,17 +108,35 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
         b"",     // list terminator
         b"\x01", // count of following strings
         b"S:\\READ.EXE",
-        //b"UNT.COM\0",  // saw this in dosbox memory, but I think isn't needed
+        //b"UNT.COM\0",  // observed in a running DOS environment's memory, but likely not needed
     ]
     .join(b"\0".as_slice());
-    let environment_segment = 0x7ca; // from dosbox
-    memory[segofs(environment_segment, 0)..][..environment.len()].copy_from_slice(&environment);
-    // The environment is an arena block of its own, before the program's.
-    let first = dosapi::mcb::env_block(&mut memory, environment_segment, environment.len(), psp);
-    state().arena_first = first.unwrap_or(0);
+    let environment_segment = 0x7ca; // value as observed in a running DOS environment
+    // provenance: clean RBIL INT 21/AH=26h (PSP 2Ch: the environment's segment); SPEC.md §1.2
+    let env_at = segofs(environment_segment, 0) as usize;
+    match env_at
+        .checked_add(environment.len())
+        .and_then(|end| memory.bytes.get_mut(env_at..end))
+    {
+        Some(dst) => {
+            for (d, &b) in dst.iter_mut().zip(&environment) {
+                *d = b;
+            }
+        }
+        None => log::warn!("dos: no memory for the environment at {environment_segment:04x}h"),
+    }
+
+    // The arena (SPEC.md §1.2, issue 698): the program's memory block, all of conventional
+    // memory, as DOS gives an EXE (it gives back what it doesn't need with int 21h 4Ah); below
+    // it the environment's, which the chain starts at.
+    // Its bytes, and the NUL that ends the program's name.
+    // provenance: clean RBIL INT 21/AH=26h, Table 01628; SPEC.md §1.2 (the environment block, the chain's first MCB)
+    let env_len = environment.len().saturating_add(1);
+    let first = dosapi::mcb::setup(&mut memory, psp, environment_segment, env_len);
+    state().first_mcb = first;
 
     let mut psp = PSP::new();
-    psp.memory_top = 0x9fff; // from dosbox
+    psp.memory_top = 0x9fff; // value as observed in a running DOS environment
     psp.environment = environment_segment;
     psp.set_args(command_line.unwrap_or(""));
     memory.write(exe.image_base, psp);
@@ -264,8 +264,8 @@ pub struct State {
     // We wrap this in some threading goop so that we can check it on every iteration through the main trampoline.
     exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
     psp_segment: u16,
-    /// The first MCB of the arena (the environment's: dosapi::mcb::env_block); 0: the PSP's.
-    pub(crate) arena_first: u16,
+    /// The first memory control block of the DOS arena's chain (int 21h 48h-4Ah).
+    first_mcb: u16,
     /// The disk transfer area as the program set it (int 21h 1Ah, 2Fh): segment, offset.
     dta: (u16, u16),
 }
@@ -275,7 +275,7 @@ impl State {
         State {
             exited: Default::default(),
             psp_segment: 0,
-            arena_first: 0,
+            first_mcb: 0,
             dta: (0, 0x80),
         }
     }

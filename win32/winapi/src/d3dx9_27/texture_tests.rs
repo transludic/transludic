@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// FILTERS is Wine's test_filter_values data; the rest is this project's. See NOTICE and
+// doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/tests/texture.c:
+//   Copyright 2009 Tony Wasserka
+//   Copyright 2010 Owen Rudge for CodeWeavers
+//   Copyright 2010 Matteo Bruni for CodeWeavers
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! The texture exports against Wine's checks (dlls/d3dx9_36/tests/texture.c
 //! test_D3DXCheckTextureRequirements, test_D3DXFilterTexture, test_D3DXFillTexture,
 //! test_D3DXCreate*TextureFromFileInMemory*, test_D3DXSaveTextureToFileInMemory; volume.c
@@ -31,6 +42,7 @@ const SYSTEMMEM: u32 = 2;
 const D3DX_DEFAULT_NONPOW2: u32 = 0xffff_fffe;
 const D3DX_FROM_FILE: u32 = 0xffff_fffd;
 
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c [test_filter_values] (LGPL-2.1-or-later)
 /// test_filter_values: (filter, D3DXFilterTexture and the loads' answer).
 const FILTERS: [(u32, u32); 8] = [
     (D3DX_DEFAULT, S_OK),

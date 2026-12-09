@@ -15,6 +15,7 @@ interface ImportMetaEnv {
   readonly VITE_THESEUS_RELATIVE?: string;
   readonly VITE_THESEUS_BUILD?: string;
   readonly VITE_THESEUS_TELEMETRY_URL?: string;
+  readonly VITE_THESEUS_EVENTS_URL?: string;
   readonly VITE_THESEUS_TELEMETRY_FRAMES?: string;
   readonly VITE_THESEUS_COV_GAMES?: string;
   readonly VITE_THESEUS_COV_PERCENT?: string;

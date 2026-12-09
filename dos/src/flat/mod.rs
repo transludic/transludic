@@ -167,15 +167,24 @@ pub(crate) fn todo_once(what: String) {
     }
 }
 
+/// The lines `info_once` logged.
+static INFO_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Log a deliberate answer (a documented divergence, or a function that isn't there) once per
 /// message: never a silent stub.
 pub(crate) fn info_once(what: String) {
-    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = INFO_SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&what) {
         log::info!("dos: {what}");
         seen.push(what);
     }
+}
+
+/// How many lines `info_once` logged that contain `part` (each is logged at most once).
+#[cfg(test)]
+pub(crate) fn info_logged(part: &str) -> usize {
+    let seen = INFO_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.iter().filter(|s| s.contains(part)).count()
 }
 
 /// The linear address of a pointer in segment register `sreg` (es cs ss ds fs gs) with offset
@@ -312,7 +321,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     state().vga.title = window_title(host::env_var("THESEUS_TITLE"), title, exe_path);
     runtime::set_tsc_source(|| host::host().time_ns());
     #[cfg(not(target_family = "wasm"))]
-    if let Some(secs) = std::env::var("THESEUS_EXIT_AFTER")
+    if let Some(secs) = envvar::var("THESEUS_EXIT_AFTER")
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
     {
@@ -324,7 +333,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     }
     // THESEUS_DOS_STATUS: also a watchdog for hangs where no interrupt is delivered.
     #[cfg(not(target_family = "wasm"))]
-    if std::env::var("THESEUS_DOS_STATUS").is_ok() {
+    if envvar::var("THESEUS_DOS_STATUS").is_ok() {
         std::thread::spawn(|| {
             let mut last = 0;
             loop {

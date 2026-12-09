@@ -195,9 +195,21 @@ impl kernel32::State {
         for (i, t) in self.static_tls.iter().enumerate() {
             let len = t.end - t.start;
             let block = self.process_heap.alloc(&mut ctx.memory, len + t.zero_fill);
-            let data = ctx.memory[t.start..][..len as usize].to_vec();
-            ctx.memory[block..][..len as usize].copy_from_slice(&data);
-            ctx.memory[block + len..][..t.zero_fill as usize].fill(0);
+            // The template is in a loaded image and the block is the heap's: a range outside
+            // the guest memory is a loader or heap bug, logged (the copy left undone).
+            if !crate::guest::copy(&mut ctx.memory, block, t.start, len as usize)
+                || !crate::guest::fill(
+                    &mut ctx.memory,
+                    block.wrapping_add(len),
+                    t.zero_fill as usize,
+                    0,
+                )
+            {
+                log::error!(
+                    "static TLS {i}: template {:#x}+{len:#x} or block {block:#x} isn't guest memory",
+                    t.start
+                );
+            }
             if wide {
                 ctx.memory.write::<u64>(array + 8 * i as u32, block as u64);
             } else {
