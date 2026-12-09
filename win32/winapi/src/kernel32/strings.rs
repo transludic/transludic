@@ -180,6 +180,15 @@ pub fn CompareStringA(
         crate::guest::bad_pointer("CompareStringA", lpString2.addr);
         return 0;
     };
+    // Wine converts with the locale's ANSI code page (or CP_ACP for LOCALE_USE_CP_ACP); every
+    // locale's is Windows-1252 here (issue 0745).
+    // (The default locales are US English here, whose code page that is.)
+    if !matches!(Locale, 0 | 0x400 | 0x800) && Locale & 0x3ff != 0x09 {
+        crate::faked::faked!(
+            "kernel32",
+            "CompareStringA: strings converted from Windows-1252 whatever the locale's code page"
+        );
+    }
     let wide = |s: &[u8]| -> Vec<u16> { s.iter().map(|&c| super::cp1252_to_unicode(c)).collect() };
     sort_for_lcid(Locale);
     compare_string_ex(dwCmpFlags, Some(&wide(&a)), Some(&wide(&b)))
@@ -234,12 +243,14 @@ pub fn lstrcmpiA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i
     )
 }
 
+// provenance: wine-informed dlls/kernelbase/string.c lstrcmpA
 /// lstrcmpA. Wine: dlls/kernelbase/string.c lstrcmpA: as lstrcmpiA, with LOCALE_USE_CP_ACP.
 #[win32_derive::dllexport]
 pub fn lstrcmpA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i32 {
     lstrcmp_a(ctx, super::sort::LOCALE_USE_CP_ACP, lpString1, lpString2)
 }
 
+// provenance: wine-informed dlls/kernelbase/string.c lstrcmpW
 /// lstrcmpW. Wine: dlls/kernelbase/string.c lstrcmpW: CompareStringW(thread locale, 0) - 2,
 /// NULLs as lstrcmpA.
 #[win32_derive::dllexport]
@@ -247,6 +258,7 @@ pub fn lstrcmpW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> 
     lstrcmp_w(ctx, 0, lpString1, lpString2)
 }
 
+// provenance: wine-informed dlls/kernelbase/string.c lstrcmpiW
 /// lstrcmpiW. Wine: dlls/kernelbase/string.c lstrcmpiW: CompareStringW(thread locale,
 /// NORM_IGNORECASE) - 2, NULLs as lstrcmpA.
 #[win32_derive::dllexport]
@@ -268,7 +280,7 @@ fn lstrcmp_a(ctx: &mut Context, flags: u32, a: Ptr<u8>, b: Ptr<u8>) -> i32 {
         return r;
     }
     let lcid = super::GetThreadLocale(ctx);
-    CompareStringA(ctx, lcid, flags, a, -1, b, -1) - 2
+    CompareStringA(ctx, lcid, flags, a, -1, b, -1).wrapping_sub(2)
 }
 
 fn lstrcmp_w(ctx: &mut Context, flags: u32, a: Ptr<u16>, b: Ptr<u16>) -> i32 {
@@ -276,7 +288,7 @@ fn lstrcmp_w(ctx: &mut Context, flags: u32, a: Ptr<u16>, b: Ptr<u16>) -> i32 {
         return r;
     }
     let lcid = super::GetThreadLocale(ctx);
-    CompareStringW(ctx, lcid, flags, a, -1, b, -1) - 2
+    CompareStringW(ctx, lcid, flags, a, -1, b, -1).wrapping_sub(2)
 }
 
 #[cfg(test)]

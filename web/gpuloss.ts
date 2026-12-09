@@ -59,8 +59,12 @@ export class GpuLoss {
   static readonly RELOAD_WINDOW_MS = 5 * 60_000;
 
   private word: Uint32Array | undefined;
-  /** A loss being handled (another one meanwhile is the same loss). */
+  /** A loss being handled. */
   private handling = false;
+  /** A loss that came while one was being handled (the new device lost too, or the context lost
+   * again): handled as a new loss once the current one's handling ends, whatever its end. Without
+   * it the program's Reset would succeed onto a dead device and draw nothing (issue 502). */
+  private pending: [string, () => Promise<boolean>, Record<string, string> | undefined] | undefined;
   private reloading = false;
   /** How the last loss ended: "in-place", "reload" or "stopped" (globalThis.gpuRecovery). */
   outcome: string | undefined;
@@ -82,7 +86,15 @@ export class GpuLoss {
    * again; false (or a throw, or no answer in RECREATE_MS) when it can't. `fallback`: the URL
    * parameters the reload then sets (WebGPU: d3d9=gl). */
   async lost(what: string, recreate: () => Promise<boolean>, fallback?: Record<string, string>): Promise<void> {
-    if (this.handling || this.reloading) return;
+    if (this.reloading) return;
+    if (this.handling) {
+      // The program is told now (TestCooperativeLevel, Present: D3DERR_DEVICELOST; its buffers are
+      // dropped); the new recreate runs once this handling ends (`next`).
+      if (this.word) Atomics.store(this.word, 0, DEVICE_LOST);
+      this.env.log(`GPU recovery: the ${what} was lost again while the last loss was being handled`);
+      this.pending = [what, recreate, fallback];
+      return;
+    }
     this.handling = true;
     const env = this.env;
     const start = env.now();
@@ -111,6 +123,7 @@ export class GpuLoss {
       env.log(`GPU recovery: no new ${what} in ${Math.round(env.now() - start)} ms: reloading${fallback ? ` (${Object.entries(fallback).map(([k, v]) => `${k}=${v}`).join(", ")})` : ""}`);
       return this.reload(`The ${what} was lost and couldn't be made again. Reloading the game...`, fallback);
     }
+    if (this.pending) return this.next();
     Atomics.store(word, 0, DEVICE_NOT_RESET);
     env.log(`GPU recovery: a new ${what} after ${Math.round(env.now() - start)} ms: waiting for the program's Reset`);
     await new Promise<void>((done) => {
@@ -122,7 +135,13 @@ export class GpuLoss {
         last = now;
         const v = Atomics.load(word, 0);
         const state = v & 0xff, polls = v >>> 8;
-        if (state === DEVICE_OK) {
+        if (this.pending) {
+          // Lost again meanwhile: whatever the word says now (the program's Reset may have stored
+          // DEVICE_OK onto the dead device), the new loss is handled.
+          env.clearInterval(id);
+          done();
+          void this.next();
+        } else if (state === DEVICE_OK) {
           env.clearInterval(id);
           this.handling = false;
           this.outcome = "in-place";
@@ -141,6 +160,14 @@ export class GpuLoss {
         }
       }, 100);
     });
+  }
+
+  /** The end of a loss's handling with another loss pending: that one is handled now. */
+  private next(): Promise<void> {
+    this.handling = false;
+    const p = this.pending;
+    this.pending = undefined;
+    return p ? this.lost(...p) : Promise.resolve();
   }
 
   /** The last resort: reload, unless this tab already did so MAX_RELOADS times lately. */

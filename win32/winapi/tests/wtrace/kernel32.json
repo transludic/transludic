@@ -1,0 +1,19 @@
+{
+  "oracle": "wine-12.0-rc1",
+  "driver": "null (headless)",
+  "date": "2026-12-08",
+  "generator": "deusex-web tools/wtrace/wtrace.py oracle",
+  "calls": [
+    {"fn":"kernel32!GetProcessWorkingSetSize","bufs":[{"cmp":false,"fill":"cc","init":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","size":64},{"cmp":false,"fill":"cc","init":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","size":64}],"slots":[["h","curproc"],["b",0,0],["b",1,0]],"games":5,"conv":"stdcall","ret":"nz","wine":{"pop":12,"err":null,"ret":1}},
+    {"fn":"kernel32!GetProfileIntA","bufs":[{"cmp":false,"fill":"cc","init":"4162636465666700","size":8},{"cmp":false,"fill":"cc","init":"416263646500","size":6}],"slots":[["b",0,0],["b",1,0],["u","00000000"]],"games":4,"conv":"stdcall","ret":"u32","wine":{"pop":12,"err":0,"ret":0}},
+    {"fn":"kernel32!GetProfileIntA","bufs":[{"cmp":false,"fill":"cc","init":"4162634465666768696a6b00","size":12},{"cmp":false,"fill":"cc","init":"416263644566676800","size":9}],"slots":[["b",0,0],["b",1,0],["u","00000001"]],"games":1,"conv":"stdcall","ret":"u32","wine":{"pop":12,"err":0,"ret":1}},
+    {"fn":"kernel32!GetProfileIntA","bufs":[{"cmp":false,"fill":"cc","init":"4162634465666768696a6b00","size":12},{"cmp":false,"fill":"cc","init":"4162636465664768696a6b6c4d6e6f7000","size":17}],"slots":[["b",0,0],["b",1,0],["u","00000001"]],"games":1,"conv":"stdcall","ret":"u32","wine":{"pop":12,"err":0,"ret":1}},
+    {"fn":"kernel32!GetStringTypeA","bufs":[{"cmp":false,"fill":"cc","init":"4162322000","size":5},{"cmp":true,"fill":"cc","size":10}],"slots":[["u","00000409"],["u","00000001"],["b",0,0],["u","ffffffff"],["b",1,0]],"games":0,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1,"out":{"1":"81038203840248022002"}}},
+    {"fn":"kernel32!GetStringTypeA","bufs":[{"cmp":false,"fill":"cc","init":"6162","size":2},{"cmp":true,"fill":"cc","size":4}],"slots":[["u","00000409"],["u","00000001"],["b",0,0],["u","00000002"],["b",1,0]],"games":0,"conv":"stdcall","ret":"nz","wine":{"pop":20,"err":null,"ret":1,"out":{"1":"82038203"}}},
+    {"fn":"kernel32!InitializeCriticalSectionAndSpinCount","bufs":[{"cmp":false,"fill":"cc","init":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","size":64}],"slots":[["b",0,0],["u","00000fa0"]],"games":6,"conv":"stdcall","ret":"nz","wine":{"pop":8,"err":null,"ret":1}},
+    {"fn":"kernel32!SetHandleCount","bufs":[],"slots":[["u","00000020"]],"games":40,"conv":"stdcall","ret":"u32","wine":{"pop":4,"err":null,"ret":32}},
+    {"fn":"kernel32!SetHandleCount","bufs":[],"slots":[["u","00000014"]],"games":0,"conv":"stdcall","ret":"u32","wine":{"pop":4,"err":null,"ret":20}},
+    {"fn":"kernel32!SetProcessWorkingSetSize","bufs":[],"slots":[["h","curproc"],["u","0c000000"],["u","40000000"]],"games":1,"conv":"stdcall","ret":"nz","wine":{"pop":12,"err":null,"ret":1}},
+    {"fn":"kernel32!SetThreadExecutionState","bufs":[],"slots":[["u","00000003"]],"games":1,"conv":"stdcall","ret":"u32","wine":{"pop":4,"err":null,"ret":7}}
+  ]
+}

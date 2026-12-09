@@ -2189,80 +2189,68 @@ fn create_file_access_and_write() {
     );
 }
 
-// provenance: wine-data dlls/kernel32/heap.c GlobalMemoryStatus (LGPL-2.1-or-later)
-/// Wine's GlobalMemoryStatus derivation (dlls/kernel32/heap.c 445-484) driven through
-/// memory_status_dwords with figures the game runs never produce: each expected value is the
-/// result of Wine's statements on that input (cited per case), not winapi's output.
+// provenance: clean (expected values: Wine 12 runs of tools/wineprobe/kernel32_memstatus.c)
+/// GlobalMemoryStatus's DWORDs from GlobalMemoryStatusEx's figures, as Wine 12 derived them in
+/// the same run (issue 0745: these were hand-evaluated from heap.c before). The runs: the probe
+/// as built (version 10: clamped; not LARGE_ADDRESS_AWARE: physical at most MAXLONG; the free
+/// physical + free page file DWORD sum wraps below 2 GB: no cut), with LARGE_ADDRESS_AWARE set
+/// (the sum wraps to 2 GB or more: the free page file is cut to 0x80000000), and with OS and
+/// subsystem version 3.10 (an old binary: page file figures at most MAXLONG).
 #[test]
 fn global_memory_status_dwords_follow_wine() {
-    const G: u64 = 1 << 30;
-    let tv = 0x7ffe_0000u64;
-    // 453-461 clamp (version 5+), 466-471 not LARGE_ADDRESS_AWARE: MAXLONG physical; 475 the
-    // sum 0x7fffffff + 0xffffffff wraps to 0x7ffffffe, below 2 GB: no cut.
+    let dwords = |ex: [u64; 6], laa: bool, old: bool| {
+        super::memstatus_wine::memory_status_dwords(ex, true, laa, old)
+    };
     assert_eq!(
-        super::memstatus_wine::memory_status_dwords(
-            [8 * G, 6 * G, 16 * G, 12 * G, tv, 0x6000_0000],
-            true,
+        dwords(
+            [
+                0xf9c6dd000,
+                0xaa84e3000,
+                0x319c6dc000,
+                0x2377072000,
+                0x7ffe0000,
+                0x7f741000
+            ],
             false,
             false
         ),
         [
-            0x7fff_ffff,
-            0x7fff_ffff,
-            0xfff7_ffff,
-            0xffff_ffff,
-            0x7ffe_0000,
-            0x6000_0000
+            0x7fffffff, 0x7fffffff, 0xfff7ffff, 0xffffffff, 0x7ffe0000, 0x7f741000
         ]
     );
-    // The same, LARGE_ADDRESS_AWARE: 0xffffffff + 0xffffffff wraps to 0xfffffffe, 2 GB or
-    // more: free page file = 2 GB - 0xffffffff - 1 (DWORD arithmetic) = 0x80000000.
     assert_eq!(
-        super::memstatus_wine::memory_status_dwords(
-            [8 * G, 6 * G, 16 * G, 12 * G, tv, 0x6000_0000],
-            true,
+        dwords(
+            [
+                0xf9c6dd000,
+                0xaa6fe7000,
+                0x319c6dc000,
+                0x2375b7e000,
+                0xfffe0000,
+                0xff73b000
+            ],
             true,
             false
         ),
         [
-            0xffff_ffff,
-            0xffff_ffff,
-            0xfff7_ffff,
-            0x8000_0000,
-            0x7ffe_0000,
-            0x6000_0000
+            0xffffffff, 0xffffffff, 0xfff7ffff, 0x80000000, 0xfffe0000, 0xff73b000
         ]
     );
-    // 445-450 without the clamp (NT 4): the 64-bit figures truncated (5 GB -> 1 GB).
     assert_eq!(
-        super::memstatus_wine::memory_status_dwords(
-            [5 * G, 5 * G, 6 * G, G, tv, tv],
-            false,
-            true,
-            false
-        )[..3],
-        [0x4000_0000, 0x4000_0000, 0x8000_0000]
-    );
-    // 475-476: 1.5 GB free + 1 GB free page file reaches 2 GB: 2 GB - 1.5 GB - 1.
-    assert_eq!(
-        super::memstatus_wine::memory_status_dwords(
-            [2 * G, 3 * G / 2, 4 * G, G, tv, tv],
-            true,
-            false,
-            false
-        )[3],
-        0x1fff_ffff
-    );
-    // 475-483: 0.25 GB + 2 GB free cuts the free page file to 2 GB - 0.25 GB - 1; an old
-    // binary sees the page file figures at most MAXLONG.
-    assert_eq!(
-        super::memstatus_wine::memory_status_dwords(
-            [G, G / 4, 3 * G, 2 * G, tv, tv],
-            true,
+        dwords(
+            [
+                0xf9c6dd000,
+                0xaa7f9b000,
+                0x319c6dc000,
+                0x2376b4c000,
+                0x7ffe0000,
+                0x7f739000
+            ],
             false,
             true
-        )[2..4],
-        [0x7fff_ffff, 0x6fff_ffff]
+        ),
+        [
+            0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7ffe0000, 0x7f739000
+        ]
     );
 }
 
@@ -2344,8 +2332,13 @@ fn wtrace_0633_0636() {
         assert_eq!(get_a(&ctx, fd + 44 + 260, 2), [0, 0xcc]);
         std::fs::remove_dir_all(&dir).unwrap();
 
-        use crate::advapi32::{RegOpenKeyExA, RegQueryValueExA};
-        put_a(&mut ctx, 0x2200, b"Software\0");
+        use crate::advapi32::{RegCreateKeyA, RegOpenKeyExA, RegQueryValueExA, RegSetValueExA};
+        // An existing key (the probe's own; the registry file is empty here).
+        put_a(&mut ctx, 0x2200, b"Software\\k32covprobe\0");
+        assert_eq!(RegCreateKeyA(&mut ctx, 0x8000_0001, 0x2200, 0x2300), 0);
+        let made = ctx.memory.read::<u32>(0x2300);
+        put_a(&mut ctx, 0x2280, b"v\0x\0");
+        assert_eq!(RegSetValueExA(&mut ctx, made, 0x2280, 0, 1, 0x2282, 2), 0);
         for sam in [0u32, 0x200, 0x100] {
             ctx.memory.write::<u32>(0x2300, 0xdeadbeef);
             assert_eq!(
@@ -2655,6 +2648,152 @@ fn push_overlapped_io_follows_wine() {
             assert_eq!(result(&mut ctx, 0xc000_0011, 5), (false, 38, 5));
             assert_eq!(result(&mut ctx, 0x103, 5), (false, 996, 77));
             assert!(CloseHandle(&mut ctx, f));
+// provenance: clean (expected values: a Wine 12 run of tools/wineprobe/advapi32_regopen.c)
+/// Issues 0742/0743: RegOpenKeyA opens a subkey (MAXIMUM_ALLOWED, not access 0); its NULL key
+/// pointer is ERROR_INVALID_PARAMETER and an empty or NULL name the handle itself, bad or not.
+/// RegOpenKeyExA looks the key up before checking the access: a bad handle is
+/// ERROR_INVALID_HANDLE and a missing key ERROR_FILE_NOT_FOUND with access 0 too; an existing
+/// key (or an open key with an empty name) with access 0 is ERROR_ACCESS_DENIED; *key is NULL on
+/// every failure. On a Win9x version profile the access mask is ignored (Wine: !is_version_nt()
+/// -> MAXIMUM_ALLOWED), so access 0 opens.
+#[test]
+fn regopen_follows_wine() {
+    in_own_process(concat!(module_path!(), "::regopen_follows_wine"), || {
+        use crate::advapi32::{RegCreateKeyA, RegOpenKeyA, RegOpenKeyExA, RegSetValueExA};
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        const HKCU: u32 = 0x8000_0001;
+        let (key, made_at) = (0x2300u32, 0x2310u32);
+        put_a(&mut ctx, 0x2000, b"Software\\k32covprobe\0");
+        put_a(&mut ctx, 0x2040, b"Software\\k32covprobe_missing\0");
+        put_a(&mut ctx, 0x2080, b"Software\0");
+        put_a(&mut ctx, 0x20c0, b"\0");
+        put_a(&mut ctx, 0x20d0, b"v\0x\0");
+        assert_eq!(RegCreateKeyA(&mut ctx, HKCU, 0x2000, made_at), 0);
+        let made = ctx.memory.read::<u32>(made_at);
+        assert_eq!(RegSetValueExA(&mut ctx, made, 0x20d0, 0, 1, 0x20d2, 2), 0);
+
+        let open_a = |ctx: &mut runtime::Context, root: u32, name: u32| {
+            ctx.memory.write::<u32>(key, 0xdeadbeef);
+            let r = RegOpenKeyA(ctx, root, name, key);
+            (r, ctx.memory.read::<u32>(key))
+        };
+        let (r, k) = open_a(&mut ctx, HKCU, 0x2000);
+        assert_eq!(r, 0);
+        assert!(k != 0 && k != 0xdeadbeef);
+        assert_eq!(open_a(&mut ctx, HKCU, 0x2040), (2, 0));
+        assert_eq!(RegOpenKeyA(&mut ctx, HKCU, 0x2000, 0), 87);
+        assert_eq!(open_a(&mut ctx, HKCU, 0x20c0), (0, HKCU));
+        assert_eq!(open_a(&mut ctx, 0x1234, 0), (0, 0x1234));
+        assert_eq!(open_a(&mut ctx, 0x1234, 0x2080).0, 6);
+
+        let open_ex = |ctx: &mut runtime::Context, root: u32, name: u32, sam: u32| {
+            ctx.memory.write::<u32>(key, 0xdeadbeef);
+            let r = RegOpenKeyExA(ctx, root, name, 0, sam, key);
+            let k = ctx.memory.read::<u32>(key);
+            (
+                r,
+                if k == 0 {
+                    "NULL"
+                } else if k == 0xdeadbeef {
+                    "untouched"
+                } else {
+                    "set"
+                },
+            )
+        };
+        assert_eq!(open_ex(&mut ctx, HKCU, 0x2000, 0), (5, "NULL"));
+        assert_eq!(open_ex(&mut ctx, HKCU, 0x2000, 0x20019), (0, "set"));
+        assert_eq!(open_ex(&mut ctx, HKCU, 0x2000, 0x0200_0000), (0, "set"));
+        assert_eq!(open_ex(&mut ctx, HKCU, 0x2040, 0), (2, "NULL"));
+        assert_eq!(open_ex(&mut ctx, HKCU, 0x2040, 0x20019), (2, "NULL"));
+        assert_eq!(open_ex(&mut ctx, 0x1234, 0x2080, 0), (6, "NULL"));
+        assert_eq!(open_ex(&mut ctx, 0x1234, 0x2080, 0x20019), (6, "NULL"));
+        assert_eq!(open_ex(&mut ctx, made, 0x20c0, 0), (5, "NULL"));
+        assert_eq!(open_ex(&mut ctx, made, 0x20c0, 0x20019), (0, "set"));
+
+        // Win9x: the access mask is ignored (Wine's RegOpenKeyExA source; Wine 12 itself runs
+        // as NT here, so there is no recorded run of this case).
+        let v = crate::kernel32::osversion::by_name("win98").expect("win98 profile");
+        crate::kernel32::osversion::set_for_test(Some(v));
+        assert_eq!(open_ex(&mut ctx, HKCU, 0x2000, 0), (0, "set"));
+        crate::kernel32::osversion::set_for_test(None);
+    });
+}
+
+// provenance: clean (expected values: a Wine 12 run of tools/wineprobe/kernel32_access.c)
+/// Issue 0745: what each CreateFile access mask lets through (Wine 12): GENERIC_ALL reads and
+/// writes; GENERIC_READ and FILE_READ_DATA read; GENERIC_WRITE, FILE_WRITE_DATA and
+/// FILE_APPEND_DATA write; the rest is ERROR_ACCESS_DENIED, except that MAXIMUM_ALLOWED reads and
+/// its write is ERROR_INVALID_HANDLE. ReadFileEx checks as ReadFile does.
+#[test]
+fn file_access_masks_follow_wine() {
+    in_own_process(
+        concat!(module_path!(), "::file_access_masks_follow_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("access");
+            std::fs::write(dir.join("access.tmp"), b"abcd").unwrap();
+            put_a(&mut ctx, 0x2000, b"access.tmp\0");
+            put_a(&mut ctx, 0x2100, b"x");
+            let (n, buf, ov) = (0x2200u32, 0x2300u32, 0x2400u32);
+            // (access, write error, read error); 0 = succeeds.
+            let cases: &[(u32, u32, u32)] = &[
+                (0x1000_0000, 0, 0), // GENERIC_ALL
+                (0x0200_0000, 6, 0), // MAXIMUM_ALLOWED
+                (0x2, 0, 5),         // FILE_WRITE_DATA
+                (0x4, 0, 5),         // FILE_APPEND_DATA
+                (0x1, 5, 0),         // FILE_READ_DATA
+                (0x4000_0000, 0, 5), // GENERIC_WRITE
+                (0x8000_0000, 5, 0), // GENERIC_READ
+            ];
+            for &(access, werr, rerr) in cases {
+                let h = CreateFileA(
+                    &mut ctx,
+                    Ptr::new(0x2000),
+                    access,
+                    3,
+                    Ptr::new(0),
+                    Ok(CreationDisposition::OPEN_EXISTING),
+                    0,
+                    0,
+                );
+                assert!(!h.is_invalid(), "{access:#x}");
+                set_last_error(0xdeadbeef);
+                let w = WriteFile(
+                    &mut ctx,
+                    h.to_raw(),
+                    Ptr::new(0x2100),
+                    1,
+                    Ptr::new(n),
+                    Ptr::new(0),
+                );
+                assert_eq!(
+                    (w != 0, if w != 0 { 0 } else { last_error() }),
+                    (werr == 0, werr),
+                    "write {access:#x}"
+                );
+                SetFilePointer(&mut ctx, h, 0, Ptr::new(0), Ok(MoveMethod::FILE_BEGIN));
+                set_last_error(0xdeadbeef);
+                let r = ReadFile(&mut ctx, h, Ptr::new(buf), 1, Ptr::new(n), Ptr::new(0));
+                assert_eq!(
+                    (r, if r { 0 } else { last_error() }),
+                    (rerr == 0, rerr),
+                    "read {access:#x}"
+                );
+                for i in 0..5 {
+                    ctx.memory.write::<u32>(ov + 4 * i, 0);
+                }
+                set_last_error(0xdeadbeef);
+                let rx = ReadFileEx(&mut ctx, h, buf, 1, ov, 0);
+                assert_eq!(
+                    (rx, if rx { 0 } else { last_error() }),
+                    (rerr == 0, rerr),
+                    "readex {access:#x}"
+                );
+                assert!(CloseHandle(&mut ctx, h));
+            }
             std::fs::remove_dir_all(&dir).unwrap();
         },
     );
