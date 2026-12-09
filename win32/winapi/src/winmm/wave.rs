@@ -24,18 +24,25 @@ pub struct State {
     /// waveOutSetVolume's volume: left in the low word, right in the high (0xffff: full).
     volume: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// waveOutReset: resets asked for, and done by the mixer thread.
-    reset: std::sync::Arc<(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU32)>,
+    reset: Reset,
     /// waveOutClose: set before WOM_CLOSE, so the mixer thread reports no block after it.
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-// provenance: wine-informed dlls/winmm/waveform.c waveOutGetID, waveOutClose, waveOutReset/WINMM_Reset, waveOutSetVolume (LGPL-2.1-or-later)
+/// waveOutReset's handshake with the mixer thread: resets asked for, resets done, and the
+/// blocks a reset took off the queue (in order), for waveOutReset to report on its own thread.
+type Reset = std::sync::Arc<(
+    std::sync::atomic::AtomicU32,
+    std::sync::atomic::AtomicU32,
+    std::sync::Mutex<Vec<u32>>,
+)>;
+
 /// The one handle waveOutOpen gives.
 const HWO: u32 = 1;
 
 /// Whether `hwo` is the open device's handle (Wine: WINMM_GetDeviceFromHWAVE and
 /// WINMM_ValidateAndLock: else MMSYSERR_INVALHANDLE).
-// provenance: wine-informed dlls/winmm/waveform.c open_device
+// provenance: wine-informed dlls/winmm/waveform.c WINMM_GetDeviceFromHWAVE, WINMM_ValidateAndLock
 fn open_device(hwo: u32) -> bool {
     hwo == HWO && state().wave.is_some()
 }
@@ -183,7 +190,7 @@ impl Notify {
 ///
 /// Strategy: waveOutWrite pushes the pointer to the buffer to the queue,
 /// and we pull it out here and pass it to SDL.
-// provenance: wine-informed dlls/winmm/waveform.c thread_proc
+// provenance: wine-informed dlls/winmm/waveform.c WOD_PushData, WINMM_Reset
 fn thread_proc(
     ctx: &mut Context,
     stream: host::AudioStream,
@@ -225,9 +232,17 @@ fn thread_proc(
             while let Ok(addr) = receiver.try_recv() {
                 queued_blocks.push_back(QueuedBlock { addr, len: 0 });
             }
-            for block in std::mem::take(&mut queued_blocks) {
-                done(ctx, block.addr);
-            }
+            // The caller reports them (waveOutReset), as Wine's WINMM_Reset does on its thread.
+            shared
+                .reset
+                .2
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(
+                    std::mem::take(&mut queued_blocks)
+                        .into_iter()
+                        .map(|b| b.addr),
+                );
             total_pending = stream.queued_bytes() as u32;
             did.store(want, std::sync::atomic::Ordering::Release);
         }
@@ -418,11 +433,15 @@ pub fn waveOutOpen(
 // Wine: dlls/winmm/waveform.c waveOutReset -> WINMM_Reset
 // provenance: wine-informed dlls/winmm/waveform.c waveOutReset
 #[win32_derive::dllexport]
-pub fn waveOutReset(_ctx: &mut Context, hwo: u32) -> u32 {
+pub fn waveOutReset(ctx: &mut Context, hwo: u32) -> u32 {
     if !open_device(hwo) {
         return MMSYSERR_INVALHANDLE;
     }
-    let Some(reset) = state().wave.as_ref().map(|w| w.reset.clone()) else {
+    let Some((reset, notify, closed)) = state()
+        .wave
+        .as_ref()
+        .map(|w| (w.reset.clone(), w.notify, w.closed.clone()))
+    else {
         return MMSYSERR_INVALHANDLE;
     };
     let want = reset
@@ -433,6 +452,17 @@ pub fn waveOutReset(_ctx: &mut Context, hwo: u32) -> u32 {
     // handed over meanwhile (crate::gil::sleep), as Wine's call waits on its device thread.
     for _ in 0..100 {
         if reset.1.load(std::sync::atomic::Ordering::Acquire) == want {
+            // Each block the reset took: WHDR_DONE and WOM_DONE, in order, on this thread
+            // (Wine: WINMM_Reset notifies after leaving the device lock, in the caller).
+            let blocks = std::mem::take(
+                &mut *reset
+                    .2
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for addr in blocks {
+                block_done(ctx, &notify, &closed, addr);
+            }
             return MMSYSERR_NOERROR;
         }
         crate::gil::sleep(10);
@@ -515,7 +545,7 @@ pub fn waveOutGetID(ctx: &mut Context, hwo: u32, puDeviceID: u32) -> u32 {
 /// once the device is closed.
 // Wine: dlls/winmm/waveform.c WOD_PushData/WOD_Close (WINMM_CloseDevice stops the device: no
 // WOM_DONE follows waveOutClose's WOM_CLOSE)
-// provenance: wine-informed dlls/winmm/waveform.c block_done
+// provenance: wine-informed dlls/winmm/waveform.c WOD_PushData, WINMM_NotifyClient
 fn block_done(
     ctx: &mut Context,
     notify: &Notify,
@@ -538,7 +568,7 @@ fn block_done(
 struct Shared {
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     volume: std::sync::Arc<std::sync::atomic::AtomicU32>,
-    reset: std::sync::Arc<(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU32)>,
+    reset: Reset,
     channels: u16,
 }
 
@@ -786,24 +816,83 @@ mod handle_tests {
         });
     }
 
-    /// A block finishing after waveOutClose is not reported: its header stays as it was.
+    /// A block finishing after waveOutClose is not reported: its header stays as it was. The
+    /// flag the mixer thread checks is the one waveOutClose sets.
     #[test]
     fn no_block_done_after_close() {
-        let mut ctx = crate::test_util::context();
-        let ctx = &mut ctx;
-        let hdr = 0x2000u32;
-        let flags_at = hdr + 16; // WAVEHDR's dwFlags
-        ctx.memory.write::<u32>(flags_at, 0x12); // WHDR_PREPARED | WHDR_INQUEUE
-        let closed = std::sync::atomic::AtomicBool::new(true);
-        block_done(ctx, &Notify::None, &closed, hdr);
-        assert_eq!(ctx.memory.read::<u32>(flags_at), 0x12);
-        closed.store(false, std::sync::atomic::Ordering::Release);
-        block_done(ctx, &Notify::None, &closed, hdr);
-        assert_eq!(
-            ctx.memory.read::<u32>(flags_at),
-            0x03,
-            "WHDR_DONE, not INQUEUE"
+        in_own_process(
+            concat!(module_path!(), "::no_block_done_after_close"),
+            || {
+                let mut ctx = context();
+                let ctx = &mut ctx;
+                let hdr = 0x2000u32;
+                let flags_at = hdr + 16; // WAVEHDR's dwFlags
+                ctx.memory.write::<u32>(flags_at, 0x12); // WHDR_PREPARED | WHDR_INQUEUE
+                let (sender, _receiver) = std::sync::mpsc::channel::<u32>();
+                let closed: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+                state().wave = Some(State {
+                    sender,
+                    notify: Notify::None,
+                    device: 0,
+                    volume: std::sync::Arc::default(),
+                    reset: std::sync::Arc::default(),
+                    closed: closed.clone(),
+                });
+                assert_eq!(waveOutClose(ctx, HWO), MMSYSERR_NOERROR);
+                assert!(closed.load(std::sync::atomic::Ordering::Acquire));
+                block_done(ctx, &Notify::None, &closed, hdr);
+                assert_eq!(
+                    ctx.memory.read::<u32>(flags_at),
+                    0x12,
+                    "not reported after close"
+                );
+                let open = std::sync::atomic::AtomicBool::new(false);
+                block_done(ctx, &Notify::None, &open, hdr);
+                assert_eq!(
+                    ctx.memory.read::<u32>(flags_at),
+                    0x03,
+                    "WHDR_DONE, not INQUEUE"
+                );
+            },
         );
+    }
+
+    /// waveOutReset reports the blocks the mixer thread took off the queue on the caller's
+    /// thread, in order (Wine's WINMM_Reset notifies in the caller): marked done by the time it
+    /// returns.
+    #[test]
+    fn reset_reports_in_caller() {
+        in_own_process(concat!(module_path!(), "::reset_reports_in_caller"), || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let (a, b) = (0x2000u32, 0x2100u32);
+            for h in [a, b] {
+                ctx.memory.write::<u32>(h + 16, 0x12); // WHDR_PREPARED | WHDR_INQUEUE
+            }
+            let (sender, _receiver) = std::sync::mpsc::channel::<u32>();
+            let reset: Reset = std::sync::Arc::default();
+            // The mixer thread's side, done ahead: reset 1 answered, two blocks taken.
+            reset.1.store(1, std::sync::atomic::Ordering::Release);
+            reset.2.lock().unwrap().extend([a, b]);
+            state().wave = Some(State {
+                sender,
+                notify: Notify::None,
+                device: 0,
+                volume: std::sync::Arc::default(),
+                reset: reset.clone(),
+                closed: std::sync::Arc::default(),
+            });
+            assert_eq!(waveOutReset(ctx, HWO), MMSYSERR_NOERROR);
+            for h in [a, b] {
+                assert_eq!(
+                    ctx.memory.read::<u32>(h + 16),
+                    0x03,
+                    "WHDR_DONE, not INQUEUE"
+                );
+            }
+            assert!(reset.2.lock().unwrap().is_empty());
+            state().wave = None;
+        });
     }
 
     /// waveOutSetVolume's scaling: left by the low word, right by the high (stereo); mono by

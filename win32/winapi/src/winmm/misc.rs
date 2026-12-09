@@ -51,41 +51,6 @@ pub fn auxGetVolume(_ctx: &mut Context, _uDeviceID: u32, _lpdwVolume: u32) -> u3
     MMSYSERR_INVALHANDLE
 }
 
-#[win32_derive::dllexport]
-pub fn mixerGetNumDevs(_ctx: &mut Context) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn mixerGetDevCapsA(_ctx: &mut Context, _uMxId: u32, _pmxcaps: u32, _cbmxcaps: u32) -> u32 {
-    MMSYSERR_BADDEVICEID
-}
-
-#[win32_derive::dllexport]
-pub fn mixerGetLineInfoA(_ctx: &mut Context, _hmxobj: u32, _pmxl: u32, _fdwInfo: u32) -> u32 {
-    MMSYSERR_BADDEVICEID
-}
-
-#[win32_derive::dllexport]
-pub fn mixerGetControlDetailsA(
-    _ctx: &mut Context,
-    _hmxobj: u32,
-    _pmxcd: u32,
-    _fdwDetails: u32,
-) -> u32 {
-    MMSYSERR_BADDEVICEID
-}
-
-#[win32_derive::dllexport]
-pub fn mixerSetControlDetails(
-    _ctx: &mut Context,
-    _hmxobj: u32,
-    _pmxcd: u32,
-    _fdwDetails: u32,
-) -> u32 {
-    MMSYSERR_BADDEVICEID
-}
-
 /// PlaySoundA: system sounds aren't played (id Tech 4 plays none it needs); reported as played.
 #[win32_derive::dllexport]
 pub fn PlaySoundA(_ctx: &mut Context, _pszSound: u32, _hmod: HMODULE, _fdwSound: u32) -> bool {
@@ -124,6 +89,8 @@ mod aux_mci_tests {
         );
         assert_eq!(auxGetVolume(ctx, 0, 0), probe("auxgetvolume_null"));
         assert_eq!(auxGetVolume(ctx, 0xffff, v), probe("auxgetvolume_ff"));
+        assert_eq!(auxSetVolume(ctx, 0, 0x8000_8000), probe("auxsetvolume0"));
+        assert_eq!(auxSetVolume(ctx, 0xffff, 0), probe("auxsetvolume_ff"));
 
         let mci = super::super::mciSendCommandA;
         let parms = 0x3000;
@@ -177,6 +144,30 @@ mod aux_mci_tests {
                 parms
             ),
             probe("mci_open_elementid")
+        );
+        ctx.memory.write::<[u32; 5]>(parms, [0; 5]);
+        assert_eq!(mci(ctx, 0, MCI_OPEN, 0, parms), probe("mci_open_notype"));
+        assert!(crate::guest::write_cstr(
+            &mut ctx.memory,
+            name + 0x40,
+            b"cdaudio"
+        ));
+        ctx.memory
+            .write::<[u32; 5]>(parms, [0, 0, name + 0x40, 0, 0]);
+        assert_eq!(
+            mci(ctx, 0, MCI_OPEN, MCI_OPEN_TYPE | 0x400, parms),
+            probe("mci_open_nullalias")
+        );
+        assert!(crate::guest::write_cstr(
+            &mut ctx.memory,
+            name + 0x80,
+            b"x.zzq"
+        ));
+        ctx.memory
+            .write::<[u32; 5]>(parms, [0, 0, 0, name + 0x80, 0]);
+        assert_eq!(
+            mci(ctx, 0, MCI_OPEN, MCI_OPEN_ELEMENT, parms),
+            probe("mci_open_badext")
         );
         assert_eq!(mci(ctx, 1, MCI_PLAY, 0, 0), probe("mci_play_baddev"));
         assert_eq!(mci(ctx, 1, MCI_STOP, 0, 0), probe("mci_stop_baddev"));
@@ -240,5 +231,53 @@ mod aux_mci_tests {
             probe("mci_sysinfo_type_dv")
         );
         assert_eq!(ctx.memory.read::<u32>(n), 0, "mci_sysinfo_type_dv n=0");
+
+        // MCI_SYSINFO's name queries.
+        const MCI_SYSINFO_NAME: u32 = 0x400;
+        const MCI_SYSINFO_INSTALLNAME: u32 = 0x800;
+        let name = 0x3300;
+        ctx.memory.write::<[u32; 5]>(parms, [0, name, 64, 1, 0]);
+        assert!(
+            include_str!("../jksw_wine_probe.txt")
+                .contains("mci_sysinfo_name1 ret=0 name=MPEGVideo")
+        );
+        assert_eq!(
+            mci(ctx, 0xffff, MCI_SYSINFO, MCI_SYSINFO_NAME, parms),
+            probe("mci_sysinfo_name99"),
+            "no drivers here to name (Wine names its first, MPEGVideo)"
+        );
+        ctx.memory.write::<[u32; 5]>(parms, [0, name, 64, 99, 0]);
+        assert_eq!(
+            mci(ctx, 0xffff, MCI_SYSINFO, MCI_SYSINFO_NAME, parms),
+            probe("mci_sysinfo_name99")
+        );
+        ctx.memory.write::<[u32; 5]>(parms, [0, name, 64, 1, 0]);
+        assert_eq!(
+            mci(
+                ctx,
+                0xffff,
+                MCI_SYSINFO,
+                MCI_SYSINFO_NAME | MCI_SYSINFO_OPEN,
+                parms
+            ),
+            probe("mci_sysinfo_name_open")
+        );
+        assert_eq!(
+            mci(ctx, 0xffff, MCI_SYSINFO, MCI_SYSINFO_INSTALLNAME, parms),
+            probe("mci_sysinfo_installname_all")
+        );
+        assert_eq!(
+            mci(ctx, 1, MCI_SYSINFO, MCI_SYSINFO_INSTALLNAME, parms),
+            probe("mci_sysinfo_installname_dev")
+        );
+        ctx.memory.write::<[u32; 5]>(parms, [0, name, 64, 2, 516]);
+        assert_eq!(
+            mci(ctx, 0, MCI_SYSINFO, MCI_SYSINFO_NAME, parms),
+            probe("mci_sysinfo_name_type_cd2")
+        );
+        assert_eq!(
+            mci(ctx, 0xffff, MCI_SYSINFO, 0, parms),
+            probe("mci_sysinfo_noflag")
+        );
     }
 }
