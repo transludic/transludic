@@ -328,55 +328,75 @@ pub fn toupper(_ctx: &mut Context, c: i32) -> i32 {
     }
 }
 
-/// strerror's messages, msvcrt's _sys_errlist wording (as Microsoft documents the errno
-/// constants), and their count.
+/// strerror's messages, msvcrt's _sys_errlist, and their count.
+// Wine: dlls/msvcrt/errno.c MSVCRT__sys_errlist (str_success .. str_EILSEQ, str_generic_error
+// for the unused numbers) (tools/wineprobe/msvcrt_batch7).
 const ERRLIST: [&str; 44] = [
-    "No error",
+    "Success",
     "Operation not permitted",
     "No such file or directory",
     "No such process",
-    "Interrupted function call",
+    "Interrupted system call",
     "Input/output error",
     "No such device or address",
-    "Arg list too long",
+    "Argument list too long",
     "Exec format error",
     "Bad file descriptor",
     "No child processes",
     "Resource temporarily unavailable",
-    "Not enough space",
+    "Cannot allocate memory",
     "Permission denied",
     "Bad address",
     "Unknown error",
-    "Resource device",
+    "Device or resource busy",
     "File exists",
-    "Improper link",
+    "Invalid cross-device link",
     "No such device",
     "Not a directory",
     "Is a directory",
     "Invalid argument",
     "Too many open files in system",
     "Too many open files",
-    "Inappropriate I/O control operation",
+    "Inappropriate ioctl for device",
     "Unknown error",
     "File too large",
     "No space left on device",
-    "Invalid seek",
+    "Illegal seek",
     "Read-only file system",
     "Too many links",
     "Broken pipe",
-    "Domain error",
-    "Result too large",
+    "Numerical argument out of domain",
+    "Numerical result out of range",
     "Unknown error",
     "Resource deadlock avoided",
     "Unknown error",
-    "Filename too long",
+    "File name too long",
     "No locks available",
     "Function not implemented",
     "Directory not empty",
-    "Illegal byte sequence",
+    "Invalid or incomplete multibyte or wide character",
     "Unknown error",
 ];
 pub(super) const SYS_NERR: u32 = ERRLIST.len() as u32 - 1;
+
+/// The guest array of ERRLIST's messages (_sys_errlist), allocated once.
+pub(super) fn errlist_block(ctx: &mut Context) -> u32 {
+    let ps = super::ptr_size(ctx);
+    super::block(
+        ctx,
+        "_sys_errlist array",
+        ps * ERRLIST.len() as u32,
+        |ctx, a| {
+            for (i, msg) in ERRLIST.iter().enumerate() {
+                let text = super::galloc(ctx, msg.len() as u32 + 1);
+                ctx.memory[text..][..msg.len()].copy_from_slice(msg.as_bytes());
+                ctx.memory
+                    .write::<u8>(text.wrapping_add(msg.len() as u32), 0);
+                super::write_ptr(ctx, a.wrapping_add(ps * i as u32), text);
+            }
+        },
+    )
+}
 
 #[win32_derive::dllexport(cdecl)]
 pub fn strerror(ctx: &mut Context, err: i32) -> u32 {

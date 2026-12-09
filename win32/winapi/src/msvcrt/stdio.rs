@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use runtime::Context;
 
 use super::{
-    EBADF, EINVAL, ENOENT, block, errno_value, galloc, io_errno, ptr_size, set_errno, state,
+    EBADF, EILSEQ, EINVAL, ENOENT, block, errno_value, galloc, io_errno, ptr_size, set_errno, state,
 };
 use crate::kernel32::{self, Object};
 
@@ -364,6 +364,14 @@ fn file_write(ctx: &mut Context, file: u32, data: &[u8]) -> usize {
 fn file_read(ctx: &mut Context, file: u32, dst: u32, count: u32) -> u32 {
     let fd = file_fd(ctx, file);
     let mut total = 0;
+    // ungetc's bytes come first (Wine: they sit in the stream buffer ahead of _ptr).
+    while total < count {
+        let Some(c) = super::state().pushback.get_mut(&file).and_then(|v| v.pop()) else {
+            break;
+        };
+        ctx.memory.write::<u8>(dst.wrapping_add(total), c);
+        total += 1;
+    }
     while total < count {
         match fd_read(ctx, fd, dst + total, count - total) {
             Ok(0) => {
@@ -519,6 +527,7 @@ pub fn fclose(ctx: &mut Context, file: u32) -> i32 {
     }
     let fd = file_fd(ctx, file);
     let err = flags(ctx, file) & IOERR != 0;
+    super::state().pushback.remove(&file);
     set_flags(ctx, file, 0);
     let at = fd_at(ctx, file);
     ctx.memory.write::<i32>(at, -1);
@@ -648,6 +657,8 @@ fn seek_file(ctx: &mut Context, file: u32, pos: SeekFrom) -> i32 {
     let fd = file_fd(ctx, file);
     match fd_seek(fd, pos) {
         Ok(_) => {
+            // Wine: fseek discards the buffer, and with it what ungetc pushed back.
+            super::state().pushback.remove(&file);
             let f = flags(ctx, file) & !IOEOF;
             // A read/write stream can switch direction after a seek.
             let f = if f & IORW != 0 {
@@ -696,9 +707,148 @@ fn tell(ctx: &mut Context, file: u32) -> i64 {
     }
 }
 
+/// ftell: the descriptor's position less the bytes ungetc pushed back (Wine: less _cnt).
 #[win32_derive::dllexport(cdecl)]
 pub fn ftell(ctx: &mut Context, file: u32) -> i32 {
-    tell(ctx, file) as i32
+    let p = tell(ctx, file);
+    if p < 0 {
+        return -1;
+    }
+    let back = super::state()
+        .pushback
+        .get(&file)
+        .map_or(0, |v| v.len() as i64);
+    p.saturating_sub(back).max(0) as i32
+}
+
+/// ungetc: push `c` back for the next read. Streams here are unbuffered, so the pushback is a
+/// host-side stack rather than the bytes before _ptr; Wine accepts as many as were read from the
+/// current buffer, here there is no limit.
+// Wine: dlls/msvcrt/file.c _ungetc_nolock: EOF for c == EOF or a stream that isn't reading
+// (_IOREAD, or _IORW without _IOWRT); stores (char)c, clears _IOERR|_IOEOF, sets _IOREAD,
+// returns c (tools/wineprobe/msvcrt_batch7).
+#[win32_derive::dllexport(cdecl)]
+pub fn ungetc(ctx: &mut Context, c: i32, file: u32) -> i32 {
+    if file == 0 {
+        set_errno(ctx, EINVAL);
+        return -1;
+    }
+    let f = flags(ctx, file);
+    if c == -1 || !(f & IOREAD != 0 || (f & IORW != 0 && f & IOWRT == 0)) {
+        return -1;
+    }
+    super::state()
+        .pushback
+        .entry(file)
+        .or_default()
+        .push(c as u8);
+    set_flags(ctx, file, (f & !(IOERR | IOEOF)) | IOREAD);
+    c
+}
+
+/// Whether the stream's descriptor converts characters through the ANSI code page (text mode),
+/// as against reading and writing wchar_t's two bytes (binary).
+fn text_stream(ctx: &Context, file: u32) -> bool {
+    let fd = file_fd(ctx, file);
+    let st = super::state();
+    usize::try_from(fd)
+        .ok()
+        .and_then(|i| st.fds.get(i))
+        .and_then(|f| f.as_ref())
+        .is_some_and(|f| f.text)
+}
+
+/// fgetwc: in text mode one byte widened as the C locale's mbtowc does (Latin-1); in binary mode
+/// two bytes, little-endian. WEOF (0xffff) at the end.
+// Wine: dlls/msvcrt/file.c _fgetwc_nolock (mbtowc of one or, for a lead byte, two bytes in
+// text mode; else the two bytes of a wchar_t) (tools/wineprobe/msvcrt_batch7).
+#[win32_derive::dllexport(cdecl)]
+pub fn fgetwc(ctx: &mut Context, file: u32) -> u32 {
+    if text_stream(ctx, file) {
+        let c = fgetc(ctx, file);
+        if c < 0 {
+            return 0xffff;
+        }
+        return c as u32; // mbtowc in the C locale: the byte itself
+    }
+    let lo = fgetc(ctx, file);
+    if lo < 0 {
+        return 0xffff;
+    }
+    let hi = fgetc(ctx, file);
+    if hi < 0 {
+        return 0xffff;
+    }
+    (lo as u32) | ((hi as u32) << 8)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn getwc(ctx: &mut Context, file: u32) -> u32 {
+    fgetwc(ctx, file)
+}
+
+/// fputwc: in text mode the C locale's byte for the character (WEOF above U+00FF), in
+/// binary mode its two bytes.
+// Wine: dlls/msvcrt/file.c _fputwc_nolock (wctomb then fwrite in ANSI text mode, else the
+// wchar_t's bytes) (tools/wineprobe/msvcrt_batch7).
+#[win32_derive::dllexport(cdecl)]
+pub fn fputwc(ctx: &mut Context, wc: u32, file: u32) -> u32 {
+    let wc = wc & 0xffff;
+    let data = if text_stream(ctx, file) {
+        // wctomb in the C locale (lc_codepage 0): the low byte, EILSEQ above U+00FF.
+        match u8::try_from(wc) {
+            Ok(b) => vec![b],
+            Err(_) => {
+                set_errno(ctx, EILSEQ);
+                return 0xffff;
+            }
+        }
+    } else {
+        (wc as u16).to_le_bytes().to_vec()
+    };
+    if file_write(ctx, file, &data) == data.len() {
+        wc
+    } else {
+        0xffff
+    }
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn putwc(ctx: &mut Context, wc: u32, file: u32) -> u32 {
+    fputwc(ctx, wc, file)
+}
+
+/// ungetwc: the character's C-locale byte in text mode, its two bytes in binary mode.
+// Wine: dlls/msvcrt/file.c _ungetwc_nolock (WEOF for WEOF or an unmappable character; the bytes
+// are pushed back last first) (tools/wineprobe/msvcrt_batch7).
+#[win32_derive::dllexport(cdecl)]
+pub fn ungetwc(ctx: &mut Context, wc: u32, file: u32) -> u32 {
+    if file == 0 {
+        set_errno(ctx, EINVAL);
+        return 0xffff;
+    }
+    let wc = wc & 0xffff;
+    if wc == 0xffff {
+        return 0xffff;
+    }
+    let bytes = if text_stream(ctx, file) {
+        // wctomb in the C locale (lc_codepage 0): the low byte, EILSEQ above U+00FF.
+        match u8::try_from(wc) {
+            Ok(b) => vec![b],
+            Err(_) => {
+                set_errno(ctx, EILSEQ);
+                return 0xffff;
+            }
+        }
+    } else {
+        (wc as u16).to_le_bytes().to_vec()
+    };
+    for &b in bytes.iter().rev() {
+        if ungetc(ctx, i32::from(b), file) != i32::from(b) {
+            return 0xffff;
+        }
+    }
+    wc
 }
 
 #[win32_derive::dllexport(cdecl)]

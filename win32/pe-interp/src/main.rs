@@ -921,11 +921,13 @@ fn register() {
             if let Some((m, func)) = name.split_once("::")
                 && m == module
             {
-                // An msvcrt builtin from a later runtime (msvcr80's _set_invalid_parameter_handler)
-                // isn't an export of an older one.
+                // An msvcrt builtin from another runtime (msvcr80's _set_invalid_parameter_handler,
+                // msvcr70/71's __security_error_handler) isn't an export of this one.
                 if m == "msvcrt"
-                    && winapi::msvcrt::export_min_version(func)
-                        > winapi::msvcrt::version::msvcr_ver_of(dll)
+                    && !winapi::msvcrt::exported_in(
+                        func,
+                        winapi::msvcrt::version::msvcr_ver_of(dll),
+                    )
                 {
                     continue;
                 }
@@ -947,7 +949,7 @@ fn register() {
             continue;
         }
         // msvcrt.dll itself has none of the later runtimes' exports.
-        if dll == "msvcrt" && winapi::msvcrt::export_min_version(func) > 0 {
+        if dll == "msvcrt" && !winapi::msvcrt::exported_in(func, 0) {
             continue;
         }
         winapi::kernel32::register_export(dll, func, BUILTIN_BASE + i as u32);

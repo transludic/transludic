@@ -39,7 +39,7 @@ mod mb {
 }
 
 /// __lc_time_data (msvcrt.dll): str[43], lcid, unk, refcount, wstr[43].
-const TIME_SIZE: u32 = 43 * 4 + 12 + 43 * 4;
+pub(super) const TIME_SIZE: u32 = 43 * 4 + 12 + 43 * 4;
 const TIME_REFCOUNT: u32 = 43 * 4 + 8;
 
 /// The C locale's names (Wine: dlls/msvcrt/locale.c cloc_time_data).
@@ -118,6 +118,12 @@ fn wstr(ctx: &mut Context, s: &str) -> u32 {
 // Wine: dlls/msvcrt/locale.c create_locinfo for "C": lc_codepage 0, lc_collate_cp 0, handles 0,
 // categories 1-5 named "C" with a refcount (LC_ALL's name NULL), lc_clike 1, mb_cur_max 1,
 // cloc_lconv, ctype1 NULL with pctype the C table, cloc_clmap/cloc_cumap, cloc_time_data.
+/// The C locale's __lc_time_data (threadlocinfo's lc_time_curr).
+pub(super) fn c_time_data(ctx: &mut Context) -> u32 {
+    let l = locinfo(ctx);
+    ctx.memory.read::<u32>(l.wrapping_add(li::TIME))
+}
+
 fn locinfo(ctx: &mut Context) -> u32 {
     block(ctx, "c_locinfo", li::SIZE, |ctx, a| {
         ctx.memory.write::<i32>(a.wrapping_add(li::REFCOUNT), 1);
@@ -312,6 +318,19 @@ pub fn _get_invalid_parameter_handler(_ctx: &mut Context) -> u32 {
 pub fn export_min_version(func: &str) -> u32 {
     match func {
         "_set_invalid_parameter_handler" | "_get_invalid_parameter_handler" => 80,
+        "_set_security_error_handler" | "__security_error_handler" => 70,
         _ => 0,
     }
+}
+
+/// Whether the msvcrt builtin `func` is an export of runtime version `ver` (msvcrt.dll is 0):
+/// from export_min_version on, and up to the last version that has it.
+// Wine: msvcr70.spec and msvcr71.spec only have _set_security_error_handler and
+// __security_error_handler (except.c: _MSVCR_VER 70..=71).
+pub fn exported_in(func: &str, ver: u32) -> bool {
+    let max = match func {
+        "_set_security_error_handler" | "__security_error_handler" => 71,
+        _ => u32::MAX,
+    };
+    (export_min_version(func)..=max).contains(&ver)
 }

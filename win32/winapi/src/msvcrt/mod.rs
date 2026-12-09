@@ -21,10 +21,13 @@ mod batch4_tests;
 mod batch5_tests;
 #[cfg(test)]
 mod batch6_tests;
+#[cfg(test)]
+mod batch7_tests;
 mod cxx;
 mod heap;
 mod locale;
 mod math;
+mod msvcr71;
 mod musl;
 mod musl_data;
 mod path;
@@ -34,6 +37,7 @@ mod scanf;
 mod setjmp;
 mod startup;
 mod stdio;
+mod strftime;
 mod string;
 #[cfg(test)]
 mod tests;
@@ -45,6 +49,7 @@ pub use cxx::*;
 pub use heap::*;
 pub use locale::*;
 pub use math::*;
+pub use msvcr71::*;
 pub use path::*;
 pub use printf::*;
 pub use qsort::*;
@@ -52,6 +57,7 @@ pub use scanf::*;
 pub use setjmp::*;
 pub use startup::*;
 pub use stdio::*;
+pub use strftime::*;
 pub use string::*;
 pub use time::*;
 pub use wide::*;
@@ -75,6 +81,7 @@ pub const DATA_EXPORTS: &[&str] = &[
     "_fmode",
     "_commode",
     "_sys_nerr",
+    "_sys_errlist",
     "_iob",
     "_adjust_fdiv",
     "__mb_cur_max",
@@ -112,12 +119,16 @@ struct State {
     new_mode: i32,
     /// _set_invalid_parameter_handler's handler.
     invalid_parameter_handler: u32,
+    /// _set_security_error_handler's handler (msvcr70/71).
+    security_error_handler: u32,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.
     fds: Vec<Option<stdio::Fd>>,
     /// FILE structures in use beyond the _iob array (fopen'ed after its 20 are taken).
     extra_files: Vec<u32>,
+    /// ungetc's pushed-back bytes, by FILE address, the next one to read last.
+    pushback: HashMap<u32, Vec<u8>>,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -229,6 +240,7 @@ const EINVAL: i32 = 22;
 const EDOM: i32 = 33;
 const ERANGE: i32 = 34;
 const ENOTEMPTY: i32 = 41;
+const EILSEQ: i32 = 42;
 
 /// errno for a host I/O error.
 fn io_errno(err: &std::io::Error) -> i32 {
@@ -303,6 +315,9 @@ pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
         "_sys_nerr" => block(ctx, "_sys_nerr", 4, |ctx, a| {
             ctx.memory.write::<u32>(a, string::SYS_NERR)
         }),
+        // Wine: dlls/msvcrt/errno.c MSVCRT__sys_errlist: the array itself (char *[]) of the
+        // messages 0.._sys_nerr.
+        "_sys_errlist" => string::errlist_block(ctx),
         "_iob" => stdio::iob(ctx),
         // The C locale's character class table, indexed -1 (EOF)..255.
         // Wine: dlls/msvcrt/locale.c MSVCRT__pctype (the C locale's pctype: ctype.c MSVCRT__ctype + 1).
@@ -367,6 +382,12 @@ fn environ_array(ctx: &mut Context) -> u32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn __p__fmode(ctx: &mut Context) -> u32 {
     data_export(ctx, "_fmode").unwrap()
+}
+
+// Wine: dlls/msvcrt/data.c __p___argv: &__argv.
+#[win32_derive::dllexport(cdecl)]
+pub fn __p___argv(ctx: &mut Context) -> u32 {
+    data_export(ctx, "__argv").unwrap_or(0)
 }
 
 #[win32_derive::dllexport(cdecl)]

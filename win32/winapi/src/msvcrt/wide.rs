@@ -546,3 +546,43 @@ pub fn _wtoi(ctx: &mut Context, s: u32) -> i32 {
         }
     }
 }
+
+/// iswspace for scanning: U+3000 and the other Unicode blanks count.
+pub(super) fn is_wspace(c: u16) -> bool {
+    c != 0xffff && wctype(c) & SPACE != 0
+}
+
+/// wcstod: blanks (iswspace), then a decimal number as strtod reads it; `end` gets the string
+/// itself when there is none. errno is ERANGE on overflow or underflow, left alone otherwise; a
+/// NULL string is EINVAL (MSVCRT_CHECK_PMT).
+// Wine: dlls/msvcrt/wcs.c _wcstod_l (fpnum_parse over the wide string: msvcrt reads no inf, nan
+// or hexadecimal) (tools/wineprobe/msvcrt_batch7).
+#[win32_derive::dllexport(cdecl)]
+pub fn wcstod(ctx: &mut Context, s: u32, end: u32) -> f64 {
+    if s == 0 {
+        set_errno(ctx, EINVAL);
+        if end != 0 {
+            super::write_ptr(ctx, end, 0);
+        }
+        return 0.0;
+    }
+    let text = ctx.memory.read_wstr(s).into_vec();
+    let blanks = text.iter().take_while(|&&c| is_wspace(c)).count();
+    // The number's characters are ASCII: stop at the first that isn't.
+    let ascii: Vec<u8> = text[blanks..]
+        .iter()
+        .map_while(|&c| u8::try_from(c).ok().filter(u8::is_ascii))
+        .collect();
+    let (v, used, erange) = super::string::parse_float(&ascii);
+    store_end(ctx, end, s, Some(if used == 0 { 0 } else { blanks + used }));
+    if erange {
+        set_errno(ctx, ERANGE);
+    }
+    v
+}
+
+// Wine: dlls/msvcrt/wcs.c _wtof (_wcstod_l(str, NULL, NULL)).
+#[win32_derive::dllexport(cdecl)]
+pub fn _wtof(ctx: &mut Context, s: u32) -> f64 {
+    wcstod(ctx, s, 0)
+}
