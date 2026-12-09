@@ -146,12 +146,16 @@ mod aux_mci_tests {
             mci(ctx, 0xffff, MCI_CLOSE, MCI_WAIT, 0),
             probe("mci_close_all")
         );
+        // MCI_SYSINFO_QUANTITY into a DWORD (lpstrReturn, dwRetSize 4): Wine's answer, 0; its
+        // count (7, the drivers it installs) is where we differ (faked: no drivers here).
         let n = 0x3100;
         ctx.memory.write::<u32>(n, 0xdead);
+        ctx.memory.write::<[u32; 5]>(parms, [0, n, 4, 0, 516]);
         assert_eq!(
             mci(ctx, 0xffff, MCI_SYSINFO, 0x100, parms),
             probe("mci_sysinfo_cd")
         );
-        assert_eq!(ctx.memory.read::<u32>(n), 0xdead, "mci_sysinfo_cd n=57005");
+        assert!(include_str!("../jksw_wine_probe.txt").contains("mci_sysinfo_cd ret=0 n=7"));
+        assert_eq!(ctx.memory.read::<u32>(n), 0, "no MCI drivers here");
     }
 }

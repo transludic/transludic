@@ -146,18 +146,18 @@ fn ensure_buffer(ctx: &mut Context, hmmio: u32) -> Option<(u32, u32, u32)> {
 /// drivers), so it answers as Wine does when the device's driver won't load: MCI_OPEN is
 /// MCIERR_CANNOT_LOAD_DRIVER (MCIERR_NULL_PARAMETER_BLOCK without parameters), a command to a
 /// device id MCIERR_INVALID_DEVICE_ID (none is ever open), MCI_CLOSE of MCI_ALL_DEVICE_ID 0
-/// (nothing to close), MCI_SYSINFO 0 with nothing written (as Wine 12 answered the probe's
-/// quantity of CD devices), any other command to MCI_ALL_DEVICE_ID MCIERR_CANNOT_USE_ALL.
+/// (nothing to close), MCI_SYSINFO's quantity 0 (no drivers; Wine 12 counts the 7 it installs:
+/// faked), any other command to MCI_ALL_DEVICE_ID MCIERR_CANNOT_USE_ALL.
 // Wine: dlls/winmm/mci.c mciSendCommandA -> MCI_SendCommand (MCI_Open: NULL parameters
 // MCIERR_NULL_PARAMETER_BLOCK; MCI_Close: no such device MCIERR_INVALID_DEVICE_ID; other
 // commands to MCI_ALL_DEVICE_ID MCIERR_CANNOT_USE_ALL, to a device MCI_SendCommandFrom32's
 // MCIERR_INVALID_DEVICE_ID); the answers recorded by deusex-web's tools/wineprobe/jksw_misc.c
 #[win32_derive::dllexport]
 pub fn mciSendCommandA(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     mciId: u32,
     uMsg: u32,
-    _dwParam1: u32,
+    dwParam1: u32,
     dwParam2: u32,
 ) -> u32 {
     const MCIERR_BASE: u32 = 256;
@@ -181,10 +181,23 @@ pub fn mciSendCommandA(
         }
         MCI_CLOSE if all => 0,
         MCI_SYSINFO => {
+            // MCI_SYSINFO_QUANTITY: the count of drivers, as a DWORD at lpstrReturn
+            // (MCI_SYSINFO_PARMSA: dwCallback, lpstrReturn, dwRetSize, ...). Wine 12 counts the 7
+            // MCI drivers it installs; there are none here: 0.
+            const MCI_SYSINFO_QUANTITY: u32 = 0x100;
             crate::faked::faked!(
                 "winmm",
-                "mciSendCommand MCI_SYSINFO: 0, nothing written (no MCI devices)"
+                "mciSendCommand MCI_SYSINFO: no MCI drivers (a quantity of 0; Wine counts its 7)"
             );
+            if dwParam1 & MCI_SYSINFO_QUANTITY != 0 && dwParam2 != 0 {
+                let ret = crate::Ptr::<[u32; 3]>::new(dwParam2).read(&ctx.memory);
+                if let Some([_, out, size]) = ret
+                    && out != 0
+                    && size >= 4
+                {
+                    crate::guest::write_bytes(&mut ctx.memory, out, &0u32.to_le_bytes());
+                }
+            }
             0
         }
         _ if all => MCIERR_CANNOT_USE_ALL,

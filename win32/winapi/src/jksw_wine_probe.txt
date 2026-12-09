@@ -1,9 +1,9 @@
 # wine: wine-12.0-rc1
-# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B000000: builtin
-# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7ABD0000: builtin
-# winmm: build_module Loaded L"C:\\windows\\system32\\winmm.dll" at 7A1A0000: builtin
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B740000: builtin
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7B310000: builtin
+# winmm: build_module Loaded L"C:\\windows\\system32\\winmm.dll" at 7A8E0000: builtin
 loadmodule_null ret=2
-loadmodule_missing ret=2 err=3735928559
+loadmodule_missing ret=2 err=2
 animate ret=1
 animate_entries 0a141e00 04050600 07080901 0000ff00
 animate_past ret=0
@@ -50,7 +50,7 @@ mci_play_baddev ret=257
 mci_stop_baddev ret=257
 mci_close_baddev ret=257
 mci_close_all ret=0
-mci_sysinfo_cd ret=0 n=57005
+mci_sysinfo_cd ret=0 n=7
 auxnumdevs ret=0
 auxgetvolume0 ret=5 v=deadbeef
 auxgetvolume_null ret=5
