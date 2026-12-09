@@ -294,9 +294,15 @@ fn builtins_in(text: &str) -> Vec<(Option<String>, String, bool)> {
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
-        if let Some(func) = name.strip_suffix("_stdcall")
-            && text[start + name.len()..].starts_with(HAND)
-        {
+        if let Some(func) = name.strip_suffix("_stdcall") {
+            // A `pub fn *_stdcall` spelled any other way would be left out of the builtin
+            // table without a word (issue 0581: `-> runtime::Cont` kept _CxxThrowException
+            // unbound): refuse to build instead.
+            assert!(
+                text[start + name.len()..].starts_with(HAND),
+                "winapi build.rs: hand-written builtin `{name}` must be declared exactly \
+                 `pub fn {name}(ctx: &mut Context) -> Cont` to be listed (issue 0581)"
+            );
             found.push((None, func.to_string(), false));
         }
     }
