@@ -720,6 +720,10 @@ pub(crate) mod test_util {
     /// A cdecl callback (qsort's comparator...): ON_CALLBACK gets the first five stack slots;
     /// it pops only its return address, as cdecl callees do.
     pub const CALLBACK_C: u32 = 0x1400;
+    /// A stdcall callback of three arguments (a DllMain): ON_CALLBACK gets them in the first
+    /// three slots; what it leaves in eax is the return value. (0x1500 is locale-fixes'
+    /// CALLBACK_1.)
+    pub const CALLBACK_3: u32 = 0x1600;
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
@@ -751,12 +755,22 @@ pub(crate) mod test_util {
     fn callback_c(ctx: &mut Context) -> Cont {
         callback_n(ctx, CALLBACK_C, 0)
     }
-    static BLOCKS: [(u32, ContFn); 5] = [
+    fn callback_3(ctx: &mut Context) -> Cont {
+        callback_n(ctx, CALLBACK_3, 3)
+    }
+    fn return_from_x86(ctx: &mut Context) -> Cont {
+        ctx.return_from_x86()
+    }
+    static BLOCKS: [(u32, ContFn); 7] = [
         (RET, ret),
         (CALLBACK_A, callback_a),
         (CALLBACK_B, callback_b),
         (CALLBACK_4, callback_4),
         (CALLBACK_C, callback_c),
+        (CALLBACK_3, callback_3),
+        // Where host::call_guest's calls return to (as a program's code map has it): function
+        // mode's enter_func looks the return address up.
+        (runtime::RETURN_FROM_X86_ADDR32, return_from_x86),
     ];
 
     pub fn context() -> Context {
