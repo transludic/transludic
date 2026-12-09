@@ -791,7 +791,33 @@ impl<'a> CodeGen<'a> {
         Ok(())
     }
 
-    fn gen_init(&mut self) {
+    /// Whether this module's image may be placed when the program loads it (see gen_init):
+    /// a DLL of a program, without a TLS directory (winapi reads the TLS templates of every
+    /// module at startup, kernel32 init_static_tls).
+    fn split_image_ok(&self) -> bool {
+        let (Some(_), Module::Windows(m)) = (self.layout, self.module) else {
+            return false;
+        };
+        if !m.is_dll {
+            return false;
+        }
+        let base = m.image_base;
+        let read = |a: u32| u32::from_le_bytes(self.mem.slice(a, 4).try_into().unwrap_or([0; 4]));
+        let pe = base.wrapping_add(read(base + 0x3c));
+        // PE32 optional header: the data directories at +96, TLS the 10th (index 9).
+        read(pe) == 0x4550 && read(pe + 24 + 96 + 9 * 8) == 0
+    }
+
+    fn split_image_refusal(&self) -> &'static str {
+        match self.module {
+            Module::Windows(m) if !m.is_dll => "split_image: an exe's image is needed at startup",
+            _ => {
+                "split_image: this DLL has a TLS directory, read at startup (kernel32 init_static_tls)"
+            }
+        }
+    }
+
+    fn gen_init(&mut self, outdir: &str) -> Result<()> {
         // It would be cool if we could just link a wasm object file that contains data sections
         // like
         //   (data (i32.const 0x400000) "....")
@@ -804,6 +830,12 @@ impl<'a> CodeGen<'a> {
             self.line("cov_register();");
         }
 
+        // A DLL of a program may have its image placed only when the program loads it (cargo
+        // feature `split_image` of its crate, which build-wasm.sh turns on for the DLLs whose
+        // code it splits out): its sections' bytes are then data/split.img, not in the binary.
+        let split_ok = self.split_image_ok();
+        let mut split_sections = Vec::new();
+        let mut split_bytes = Vec::new();
         for map in self.mem.mappings.vec().iter() {
             let addr = map.addr;
             // In a program, only the exe reserves the null page.
@@ -825,12 +857,41 @@ impl<'a> CodeGen<'a> {
                 section = map.section,
             ));
             if !zeroed {
-                self.line(format!(
+                let copy = format!(
                     "let bytes = include_bytes!(\"../data/{addr:08x}.raw\").as_slice();
 let out = &mut memory.bytes[{addr:#x}..][..bytes.len()];
 out.copy_from_slice(bytes);",
-                ));
+                );
+                if split_ok {
+                    split_sections.push((addr, buf.len() as u32));
+                    split_bytes.extend_from_slice(buf);
+                    self.line(format!(
+                        "#[cfg(not(feature = \"split_image\"))]\n{{\n{copy}\n}}"
+                    ));
+                } else {
+                    self.line(copy);
+                }
             }
+        }
+        if let Some(Module::Windows(m)) = split_ok.then_some(self.module) {
+            let list: String = split_sections
+                .iter()
+                .map(|(a, n)| format!("({a:#x}, {n:#x}),"))
+                .collect();
+            self.line(format!(
+                "#[cfg(feature = \"split_image\")]\nruntime::split_image({:#x}, &[{list}]);",
+                m.image_base
+            ));
+            // The sections' bytes in that order: the file the loader reads (build-wasm.sh
+            // serves it as <prog>.<stem>.img).
+            std::fs::create_dir_all(format!("{outdir}/data"))?;
+            write_if_changed(&format!("{outdir}/data/split.img"), &split_bytes)?;
+        } else if self.layout.is_some() {
+            // A DLL whose image must be at startup (its TLS template is read then).
+            self.line(format!(
+                "#[cfg(feature = \"split_image\")]\ncompile_error!(\"{}\");",
+                self.split_image_refusal()
+            ));
         }
 
         match self.module {
@@ -917,6 +978,7 @@ regs.esp = {stack_pointer:#x};
 
         self.line("}");
         self.line("");
+        Ok(())
     }
 
     /// Emit the block functions, split across `generated/part_NN.rs` files
@@ -1280,7 +1342,7 @@ use runtime::Context;",
             }
         }
 
-        self.gen_init();
+        self.gen_init(outdir)?;
         if self.layout.is_none() {
             self.gen_stub_imports();
         }

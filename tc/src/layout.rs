@@ -678,17 +678,17 @@ mod tests {
         assert_eq!(split_module_line("a.exe"), None);
     }
 
-    /// Import names bind to the module winapi::DLL_ALIASES names (d3dx9_29/30/31/41 to d3dx9_27, SDL264
+    /// Import names bind to the module winapi::DLL_ALIASES names (d3dx9_26/29/30/31/41 to d3dx9_27, SDL264
     /// to sdl2); every other DLL, d3dx9_27 itself and versions not listed keep their own name.
     /// A layout file names a DLL as winapi does, so an alias there is refused.
     #[test]
     fn dll_aliases() {
-        for v in ["d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_41"] {
+        for v in ["d3dx9_26", "d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_41"] {
             assert_eq!(winapi_dll(v), "d3dx9_27");
         }
         assert_eq!(winapi_dll(&stem("D3DX9_30.dll")), "d3dx9_27");
         assert_eq!(winapi_dll("sdl264"), "sdl2");
-        for own in ["d3dx9_27", "d3dx9_26", "d3dx9_35", "kernel32", "sdl2", ""] {
+        for own in ["d3dx9_27", "d3dx9_35", "kernel32", "sdl2", ""] {
             assert_eq!(winapi_dll(own), own);
         }
         for (from, to) in winapi::DLL_ALIASES {
