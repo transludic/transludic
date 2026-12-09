@@ -758,6 +758,7 @@ pub fn GetOverlappedResult(
     status == 0 || status == STATUS_PENDING
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c ReadFile
 #[win32_derive::dllexport]
 pub fn ReadFile(
     ctx: &mut Context,
@@ -852,6 +853,7 @@ pub fn ReadFile(
     true
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c WriteFile
 #[win32_derive::dllexport]
 pub fn WriteFile(
     ctx: &mut Context,
@@ -947,6 +949,7 @@ pub fn WriteFile(
     }
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c SetFilePointer
 #[win32_derive::dllexport]
 pub fn SetFilePointer(
     ctx: &mut Context,
@@ -1003,6 +1006,7 @@ pub fn SetFilePointer(
     }
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c SetEndOfFile
 #[win32_derive::dllexport]
 pub fn SetEndOfFile(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     let mut kernel32 = lock();

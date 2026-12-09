@@ -342,6 +342,7 @@ mod tests {
     }
 }
 
+// provenance: wine-informed dlls/ntdll/time.c RtlTimeFieldsToTime
 /// A SYSTEMTIME's fields (year, month, day of week, day, hour, minute, second, ms) as the
 /// FILETIME they name, or None when one is out of range (Wine: RtlTimeFieldsToTime fails, so
 /// SystemTimeToFileTime is ERROR_INVALID_PARAMETER).

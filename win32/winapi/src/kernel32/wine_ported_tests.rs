@@ -3002,6 +3002,7 @@ fn push_misc_follow_wine() {
 
 // ---- change.c test_FindFirstChangeNotification (100-142, 153-249) and test_ffcn (253-358)
 
+// provenance: wine-data dlls/kernel32/tests/change.c test_FindFirstChangeNotification, test_ffcn (LGPL-2.1-or-later)
 #[test]
 fn push_change_notifications_follow_wine() {
     in_own_process(
@@ -3185,6 +3186,7 @@ fn push_change_notifications_follow_wine() {
 
 // ---- heap.c test_HeapCreate (204-225): GetProcessHeaps
 
+// provenance: wine-data dlls/kernel32/tests/heap.c test_HeapCreate (LGPL-2.1-or-later)
 #[test]
 fn push_get_process_heaps_follows_wine() {
     in_own_process(
@@ -3218,6 +3220,7 @@ fn push_get_process_heaps_follows_wine() {
 
 // ---- path.c test_GetLongPathNameA (1149-1188) and kernelbase GetLongPathNameW's errors
 
+// provenance: wine-data dlls/kernel32/tests/path.c test_GetLongPathNameA (LGPL-2.1-or-later)
 #[test]
 fn push_long_path_name_follows_wine() {
     in_own_process(
@@ -3282,6 +3285,7 @@ fn push_long_path_name_follows_wine() {
 
 // ---- environ.c test_ExpandEnvironmentStringsA (471-632)
 
+// provenance: wine-data dlls/kernel32/tests/environ.c test_ExpandEnvironmentStringsA (LGPL-2.1-or-later)
 #[test]
 fn push_expand_environment_strings_follow_wine() {
     in_own_process(
@@ -3414,6 +3418,7 @@ fn push_expand_environment_strings_follow_wine() {
 
 // ---- file.c test_SetFileTime (6379-6418), test_CopyFileA (808-813); kernelbase CompareFileTime
 
+// provenance: wine-data dlls/kernel32/tests/file.c test_SetFileTime, test_CopyFileA (LGPL-2.1-or-later)
 #[test]
 fn push_file_times_follow_wine() {
     in_own_process(
@@ -3530,6 +3535,7 @@ fn push_file_times_follow_wine() {
 
 // ---- virtual.c test_IsBadReadPtr (1744-1773), test_IsBadWritePtr (1775-1800)
 
+// provenance: wine-data dlls/kernel32/tests/virtual.c test_IsBadReadPtr, test_IsBadWritePtr (LGPL-2.1-or-later)
 #[test]
 fn push_is_bad_ptr_follows_wine() {
     in_own_process(
@@ -3551,6 +3557,7 @@ fn push_is_bad_ptr_follows_wine() {
 
 // ---- thread.c test_thread_processor (911-925); ntdll NtSetInformationProcess
 
+// provenance: wine-data dlls/kernel32/tests/thread.c test_thread_processor (LGPL-2.1-or-later)
 #[test]
 fn push_affinity_masks_follow_wine() {
     in_own_process(
@@ -3587,6 +3594,7 @@ fn push_affinity_masks_follow_wine() {
 
 // ---- mailslot.c test_mailslot (86-91), pipe.c (2692-2697): I/O on INVALID_HANDLE_VALUE
 
+// provenance: wine-data dlls/kernel32/tests/mailslot.c test_mailslot, dlls/kernel32/tests/pipe.c (LGPL-2.1-or-later)
 #[test]
 fn push_io_on_bad_handles_follows_wine() {
     in_own_process(
@@ -3630,6 +3638,7 @@ fn push_io_on_bad_handles_follows_wine() {
 
 // ---- pipe.c test_CreatePipe (1542-1612); PeekNamedPipe and the closed-end errors
 
+// provenance: wine-data dlls/kernel32/tests/pipe.c test_CreatePipe (LGPL-2.1-or-later)
 #[test]
 fn push_anonymous_pipes_follow_wine() {
     in_own_process(

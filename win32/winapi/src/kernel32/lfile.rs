@@ -188,6 +188,7 @@ fn exists(name: &str) -> bool {
     super::wide::file_attributes(name) != super::wide::INVALID_FILE_ATTRIBUTES
 }
 
+// provenance: wine-informed dlls/ntdll/loader.c RtlGetSearchPath
 /// The directories SearchPath looks in by default (Wine: RtlGetSearchPath): the program's
 /// directory, the current directory, the system and Windows directories, then PATH.
 fn default_search_path() -> Vec<String> {
@@ -515,6 +516,7 @@ fn put_path_result(
     len
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c GetLongPathNameA
 #[win32_derive::dllexport]
 pub fn GetLongPathNameA(
     ctx: &mut Context,

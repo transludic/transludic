@@ -27,6 +27,7 @@ fn is_file(handle: u32) -> bool {
     )
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c DeviceIoControl, dlls/ntdll/unix/serial.c
 /// An IOCTL_SERIAL_* request on `handle`: never a serial port, so ERROR_INVALID_HANDLE (Wine:
 /// the serial ioctls' tcgetattr/ioctl on a file fails, and a bad handle has no fd), except
 /// that the requests the server handles (the timeouts) are ERROR_NOT_SUPPORTED on a file.

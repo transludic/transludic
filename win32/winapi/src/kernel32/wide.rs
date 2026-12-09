@@ -612,6 +612,7 @@ pub fn GetSystemTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
     write_system_time(ctx, lpSystemTime, false);
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c copy_file
 /// CopyFile(A/W). Wine: dlls/kernelbase/file.c copy_file: the source must open (its error
 /// otherwise); without COPY_FILE_FAIL_IF_EXISTS a destination that is the source itself is
 /// ERROR_SHARING_VIOLATION; with it an existing destination is ERROR_FILE_EXISTS (CREATE_NEW);
