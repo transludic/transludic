@@ -1,0 +1,58 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B000000: builtin
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7ABD0000: builtin
+# winmm: build_module Loaded L"C:\\windows\\system32\\winmm.dll" at 7A1A0000: builtin
+loadmodule_null ret=2
+loadmodule_missing ret=2 err=3735928559
+animate ret=1
+animate_entries 0a141e00 04050600 07080901 0000ff00
+animate_past ret=0
+animate_clipped ret=1
+animate_clipped_entries 0a141e00 04050600 01020300 0000ff00
+animate_word_start ret=1
+animate_word_start_entries 0a141e00 04050600 01020300 0000ff00
+animate_default ret=1
+animate_notpal ret=0
+animate_null ret=0
+nearest_exact ret=0
+nearest_close ret=3
+nearest_tie ret=2
+nearest_flags ret=2
+nearest_null ret=0 err=deadbeef
+nearest_default ret=19
+joygetpos0 ret=165
+joygetpos_data x=3435973836 y=3435973836 z=3435973836 buttons=3435973836
+joygetpos1 ret=165
+joygetpos16 ret=165
+joygetpos_null ret=11
+joynumdevs ret=16
+joygetposex0 ret=165
+joygetposex16 ret=165
+joygetposex_small ret=165
+joygetposex_null ret=11
+joydevcaps0 ret=165
+joydevcaps_size ret=165
+joydevcaps16 ret=165
+joydevcaps_null ret=11
+joycaps_sizeof a=404
+waveoutgetid_nullptr ret=11
+waveoutgetid_bad ret=5 id=dead
+waveoutgetid_zero ret=5
+waveoutclose_bad ret=5
+waveoutclose_zero ret=5
+waveoutreset_bad ret=5
+waveoutsetvolume_bad ret=5
+waveoutsetvolume_zero ret=5
+waveoutnumdevs ret=0
+mci_open_cdaudio ret=266
+mci_open_cdaudio_id ret=266
+mci_play_baddev ret=257
+mci_stop_baddev ret=257
+mci_close_baddev ret=257
+mci_close_all ret=0
+mci_sysinfo_cd ret=0 n=57005
+auxnumdevs ret=0
+auxgetvolume0 ret=5 v=deadbeef
+auxgetvolume_null ret=5
+auxgetvolume_ff ret=5
+done

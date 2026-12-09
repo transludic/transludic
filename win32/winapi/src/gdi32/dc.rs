@@ -45,6 +45,9 @@ pub struct DC {
     pub display: bool,
     /// The miter limit (Wine: dlls/win32u/dc.c set_initial_dc_state, 10.0).
     pub miter_limit: f32,
+    /// SetStretchBltMode's mode, which StretchBlt shrinks by (Wine: dlls/win32u/dc.c
+    /// set_initial_dc_state, BLACKONWHITE).
+    pub stretch_mode: i32,
 }
 
 impl DC {
@@ -64,6 +67,7 @@ impl DC {
             mapping: super::Mapping::default(),
             display: false,
             miter_limit: 10.0,
+            stretch_mode: super::BLACKONWHITE,
         }
     }
 

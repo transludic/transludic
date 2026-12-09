@@ -81,3 +81,5 @@ mod legacy_stubs;
 pub use legacy_stubs::*;
 mod unimpl;
 pub use unimpl::*;
+mod palette;
+pub use palette::*;

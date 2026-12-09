@@ -124,6 +124,7 @@ pub mod webgpu;
 pub mod wininet;
 pub mod winmm;
 pub mod winspool;
+pub mod wing32;
 pub mod wintrust;
 pub mod ws2_32;
 pub mod wsock32;
@@ -283,6 +284,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ),
     // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
     ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
+    // WinG (wing32.rs), which programs load by name (Smacker's SMACKW32.DLL does), opt-in with
+    // "dynamic wing32": a separate DLL name, so no other program's builtins renumber.
+    ("wing32", wing32::EXPORTS),
     // d3dx9_27's ID3DXConstantTable (D3DXGetShaderConstantTable). Its place in this list doesn't
     // matter for numbering: tc numbers a program's builtins in sorted name order (layout.rs), so
     // every d3dx9_27 importer gains these 27 and its later builtins shift. Only a separate DLL
