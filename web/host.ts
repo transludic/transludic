@@ -25,6 +25,7 @@ import { StartScreen, startScreenHooks } from "./start.js";
 import { showEnded } from "./ended.js";
 import * as load from "./loading.js";
 import { diag, installDiag } from "./diag.js";
+import { splitEnv, splitFiles as splitFileList } from "./splitfiles.js";
 import { Pause } from "./lifecycle.js";
 import { IoClient, setupMenu } from "./menu.js";
 import { isolationProblem, registerServiceWorker } from "./offline.js";
@@ -2252,8 +2253,8 @@ async function main() {
   const split = program.split && program.files ? await splitInfo(name) : undefined;
   const splitFiles: [string, number, string, string][] = [];
   if (split) {
-    env.push(["THESEUS_SPLIT", split.modules.map((m) => m.name).join(",")]);
-    for (const m of split.modules) splitFiles.push([`theseus-split/${m.name}.wasm`, m.size, m.hash, exeUrl(name, m.file)]);
+    env.push(...splitEnv(split));
+    splitFiles.push(...splitFileList(split, (file) => exeUrl(name, file)));
     console.log(`${name}: ${split.modules.length} code modules loaded with their DLLs (${split.modules.map((m) => m.name).join(", ")})`);
   }
   // THESEUS_SCREEN=auto (from program.json or ?env.THESEUS_SCREEN=auto): resolve to the page's

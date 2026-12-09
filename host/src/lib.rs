@@ -592,6 +592,21 @@ pub fn load_code_module(index: usize) {
     let _ = index;
 }
 
+/// Whether split code module `index` is callable in this thread, making it so only if that
+/// needs no download: it is instantiated here already, or its file is all in the page's store
+/// (asked of the page at most once a second; it is then read, compiled and instantiated, which
+/// takes a while for a large module). For code fetched in the background (the cold module of a
+/// pruned build, runtime cold.rs). Natively there are no code modules: false.
+pub fn code_module_ready(index: usize) -> bool {
+    #[cfg(target_family = "wasm")]
+    return wasm::code_module_ready(index);
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let _ = index;
+        false
+    }
+}
+
 /// End the calling thread (not the first) from anywhere in its stack, without returning. Its
 /// Rust frames are abandoned, not unwound: the caller holds no locks. Natively the host thread
 /// parks for good; on the web the worker's stack is thrown away and the page ends the worker.

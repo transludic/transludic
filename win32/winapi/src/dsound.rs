@@ -1527,9 +1527,39 @@ pub mod IDirectSound {
         ]
     );
 
+    /// IUnknown and IDirectSound give the object itself, IDirectSound8 only on an object made by
+    /// DirectSoundCreate8 (its vtable is dsound8's); E_NOINTERFACE for IDirectSound8 on a
+    /// DirectSoundCreate object is Wine's answer, not a fake. Anything else is refused (logged).
+    // Wine: dlls/dsound/dsound.c:611-634 IUnknownImpl_QueryInterface (has_ds8)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, ppv: u32) -> u32 {
-        no_interface(ctx, "IDirectSound", riid, ppv)
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        const E_NOINTERFACE: u32 = 0x8000_4002;
+        if ppv == 0 {
+            return 0x8007_0057; // E_INVALIDARG
+        }
+        let Some(g) =
+            crate::guest::bytes(&ctx.memory, riid, 16).and_then(|b| <[u8; 16]>::try_from(b).ok())
+        else {
+            return no_interface(ctx, "IDirectSound", riid, ppv);
+        };
+        match crate::faked::guid_name(&g) {
+            Some("IID_IUnknown" | "IID_IDirectSound") => {}
+            Some("IID_IDirectSound8") => {
+                let ds8_vtable =
+                    unsafe { *std::ptr::addr_of!(crate::dsound8::IDirectSound8::VTABLE) };
+                let has_ds8 = ds8_vtable != 0
+                    && crate::guest::bytes(&ctx.memory, this, 4)
+                        .is_some_and(|b| b == ds8_vtable.to_le_bytes());
+                if !has_ds8 {
+                    ctx.memory.write::<u32>(ppv, 0);
+                    return E_NOINTERFACE;
+                }
+            }
+            _ => return no_interface(ctx, "IDirectSound", riid, ppv),
+        }
+        AddRef(ctx, this);
+        ctx.memory.write::<u32>(ppv, this);
+        DS_OK
     }
 
     #[win32_derive::dllexport]
@@ -1921,7 +1951,7 @@ pub mod IDirectSoundBuffer {
                         },
                         crate::dsound8::IDirectSound3DListener::EXPORTS,
                     ))
-                .then(|| crate::dsound8::IDirectSound3DListener::new(ctx))
+                .then(|| crate::dsound8::IDirectSound3DListener::new(ctx, this))
             }
             _ => None,
         };
@@ -1955,10 +1985,22 @@ pub mod IDirectSoundBuffer {
             // The primary buffer is the device's: released to 0 it stays, and an AddRef
             // after that counts from 0 again (Wine: dlls/dsound/primary.c
             // PrimaryBufferImpl_Release, which only drops the device's reference count).
-            if buffer.refs > 0 || buffer.primary {
+            // A buffer whose IDirectSound3DBuffer is still referenced lives on (Wine's
+            // numIfaces: buffer.c IDirectSoundBufferImpl_Release, sound3d.c:419-430).
+            if buffer.refs > 0
+                || buffer.primary
+                || crate::dsound8::IDirectSound3DBuffer::holds(this)
+            {
                 return buffer.refs;
             }
         }
+        destroy(ctx, &mut state, this);
+        0
+    }
+
+    /// The last of `this`'s interfaces is released: it goes, with its 3D interface.
+    fn destroy(ctx: &mut Context, state: &mut State, this: u32) {
+        crate::dsound8::IDirectSound3DBuffer::forget(this);
         if let Some(buffer) = state.buffers.remove(&this) {
             if crate::bot::on() {
                 let mut released = RELEASED
@@ -1992,7 +2034,19 @@ pub mod IDirectSoundBuffer {
                 state.heap().free(&mut ctx.memory, buffer.addr);
             }
         }
-        0
+    }
+
+    /// `this`'s IDirectSound3DBuffer was released to 0: the buffer goes too if its own count is
+    /// 0 already (sound3d.c:419-430).
+    pub(crate) fn destroy_if_released(ctx: &mut Context, this: u32) {
+        let mut state = lock();
+        if state
+            .buffers
+            .get(&this)
+            .is_some_and(|b| b.refs == 0 && !b.primary)
+        {
+            destroy(ctx, &mut state, this);
+        }
     }
 
     #[win32_derive::dllexport]

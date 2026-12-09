@@ -1461,10 +1461,18 @@ mod dpl {
         if ansi {
             let session = ctx.memory.read::<u32>(conn.wrapping_add(8));
             if session == 0 || ctx.memory.read::<u32>(session) != SESSIONDESC2_SIZE {
+                // Wine's retry has made the application lobbied already (dplobby.c:1062-1067,
+                // DPLAYX_CreateLobbyApplication), with no settings, before this check fails
+                // (dplayx_global.c:917-930).
+                state(|s| {
+                    s.apps.entry(target).or_default();
+                });
                 return DPERR_INVALIDPARAMS;
             }
         }
-        let c = read_conn(ctx, conn, ansi);
+        let Some(c) = read_conn(ctx, conn, ansi) else {
+            return DPERR_INVALIDPARAMS;
+        };
         state(|s| {
             s.apps.entry(target).or_default().conn = Some(c);
         });
@@ -1703,15 +1711,35 @@ mod dpl {
         })
     }
 
-    /// The connection settings at `conn`, as DPLAYX_CopyConnStructA/W copies them.
-    fn read_conn(ctx: &Context, conn: u32, ansi: bool) -> Conn {
-        let head: [u8; 40] = ctx.memory.read(conn);
+    /// `N` bytes of guest memory at `at`, None where they aren't all there (Wine would fault).
+    fn guest_array<const N: usize>(ctx: &Context, at: u32) -> Option<[u8; N]> {
+        crate::guest::bytes(&ctx.memory, at, N).and_then(|b| <[u8; N]>::try_from(b).ok())
+    }
+
+    /// The most address bytes taken: Wine copies the whole DPLCONNECTION into one 508-byte block
+    /// of its shared heap (dplayx_global.c:78-84, DPLAYX_PrivHeapAlloc:107-117 clamps the
+    /// request and the copy overruns it), so a real address is far smaller.
+    const MAX_ADDRESS: u32 = 1 << 16;
+
+    /// The connection settings at `conn`, as DPLAYX_CopyConnStructA/W copies them; None (logged
+    /// as a bad pointer) for a structure, session, name or address that isn't in guest memory, or
+    /// an address over MAX_ADDRESS, where Wine faults or overruns its block.
+    fn read_conn(ctx: &Context, conn: u32, ansi: bool) -> Option<Conn> {
+        let bad = |at: u32| {
+            crate::guest::bad_pointer("IDirectPlayLobby::SetConnectionSettings", at);
+            None
+        };
+        let Some(head) = guest_array::<40>(ctx, conn) else {
+            return bad(conn);
+        };
         // A DWORD of the structure at `at` (its pointers and sizes), read from guest memory.
         let word = |at: u32, off: u32| ctx.memory.read::<u32>(at.wrapping_add(off));
         let session = match word(conn, 8) {
             0 => None,
             p => {
-                let desc: [u8; 80] = ctx.memory.read(p);
+                let Some(desc) = guest_array::<80>(ctx, p) else {
+                    return bad(p);
+                };
                 Some((
                     desc,
                     read_text(ctx, word(p, 48), ansi),
@@ -1722,7 +1750,9 @@ mod dpl {
         let player = match word(conn, 12) {
             0 => None,
             p => {
-                let name: [u8; 16] = ctx.memory.read(p);
+                let Some(name) = guest_array::<16>(ctx, p) else {
+                    return bad(p);
+                };
                 Some((
                     name,
                     read_text(ctx, word(p, 8), ansi),
@@ -1733,19 +1763,26 @@ mod dpl {
         let address_size = word(conn, 36);
         let address = match word(conn, 32) {
             0 => None,
-            p => Some(
-                (0..address_size)
-                    .map(|i| ctx.memory.read::<u8>(p.wrapping_add(i)))
-                    .collect(),
-            ),
+            p => {
+                if address_size > MAX_ADDRESS {
+                    log::warn!(
+                        "dplayx: SetConnectionSettings: a {address_size}-byte address (Wine's whole block is 508 bytes): refused"
+                    );
+                    return bad(p);
+                }
+                match crate::guest::bytes(&ctx.memory, p, address_size as usize) {
+                    Some(b) => Some(b.to_vec()),
+                    None => return bad(p),
+                }
+            }
         };
-        Conn {
+        Some(Conn {
             head,
             session,
             player,
             address,
             address_size,
-        }
+        })
     }
 
     /// A stored string in the kind `ansi` asks for: as stored, or converted when the settings
@@ -8391,5 +8428,60 @@ mod tests {
             );
             assert_eq!(ctx.memory.read::<[u32; 4]>(out), [40, 0, 0, 0]);
         });
+    }
+
+    /// Settings Wine can't copy: a session description, name or address outside guest memory, or
+    /// an address far over Wine's 508-byte block (dplayx_global.c:78-117), are refused with
+    /// DPERR_INVALIDPARAMS and logged as bad pointers, never a host panic or a huge host copy.
+    /// And an ANSI call with a bad session description still leaves the application lobbied, as
+    /// Wine's retry does (dplobby.c:1062-1067 creates it before dplayx_global.c:917-930 fails the
+    /// check): WaitForConnectionSettings then answers DPERR_NOTLOBBIED (dplobby.c's FIXME).
+    #[test]
+    fn connection_settings_bad_pointers() {
+        in_own_process(
+            concat!(module_path!(), "::connection_settings_bad_pointers"),
+            || {
+                let (mut ctx, _m) = setup();
+                let ctx = &mut ctx;
+                let w = dplobby_create(ctx, IID_IDIRECTPLAYLOBBY3).unwrap();
+                let a = dplobby_create(ctx, IID_IDIRECTPLAYLOBBY3A).unwrap();
+                let (conn, desc) = (0x3000, 0x3040);
+                let other = process_id(ctx) + 9;
+                let top = 0xffff_ff00;
+                for (session, name, address, size) in [
+                    (top, 0, 0, 0),
+                    (0, top, 0, 0),
+                    (0, 0, top, 0x400),
+                    (0, 0, 0x3100, 0x7fff_0000),
+                ] {
+                    ctx.memory
+                        .write::<[u32; 4]>(conn, [DPLCONNECTION_SIZE, 0, session, name]);
+                    ctx.memory.write::<[u32; 2]>(conn + 32, [address, size]);
+                    assert_eq!(
+                        IDirectPlayLobby3::SetConnectionSettings(ctx, w, 0, other, conn),
+                        DPERR_INVALIDPARAMS,
+                        "{session:#x} {name:#x} {address:#x} {size:#x}"
+                    );
+                }
+                assert_eq!(
+                    IDirectPlayLobby3A::WaitForConnectionSettings(ctx, a, 0),
+                    DP_OK,
+                    "not lobbied yet"
+                );
+                ctx.memory
+                    .write::<[u32; 4]>(conn, [DPLCONNECTION_SIZE, 0, desc, 0]);
+                ctx.memory.write::<[u32; 2]>(conn + 32, [0, 0]);
+                ctx.memory.write::<u32>(desc, 0); // not a DPSESSIONDESC2's size
+                assert_eq!(
+                    IDirectPlayLobby3A::SetConnectionSettings(ctx, a, 0, 0, conn),
+                    DPERR_INVALIDPARAMS
+                );
+                assert_eq!(
+                    IDirectPlayLobby3A::WaitForConnectionSettings(ctx, a, 0),
+                    DPERR_NOTLOBBIED,
+                    "lobbied by the failed call, as Wine's"
+                );
+            },
+        );
     }
 }

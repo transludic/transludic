@@ -279,7 +279,10 @@ pub fn format(
         loop {
             match ch_at(i) {
                 b'h' => f.short = true,
-                b'l' if f.long => f.llong = true,
+                // Microsoft's runtimes before msvcr80 have no "ll": the second l is l again, and
+                // one 32-bit argument is read (issue 0729's probe, msvcrt_ms: Wine reads 64 bits).
+                // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 printf (observed)
+                b'l' if f.long && !super::ms::ms_crt() => f.llong = true,
                 b'l' => f.long = true,
                 b'j' => f.llong = true,
                 b'w' => f.wide = true,
@@ -862,6 +865,35 @@ pub fn _vscprintf(ctx: &mut Context, fmt: u32, va: u32) -> i32 {
         Ok(units) => units.len() as i32,
         Err(Unrepresentable) => -1,
     }
+}
+
+/// _scprintf: the length printf would give, without writing it (-1 if a wide argument has no
+/// ANSI form).
+// Wine: dlls/msvcrt/wcs.c _scprintf (_vscprintf over its arguments)
+// (tools/wineprobe/msvcrt_batch7).
+#[win32_derive::dllexport(cdecl)]
+pub fn _scprintf(ctx: &mut Context) -> i32 {
+    let mut a = Args::stack(ctx, 0);
+    let fmt = a.ptr(ctx);
+    let fmt = read_fmt(ctx, fmt, false);
+    match format(ctx, &fmt, &mut a, false) {
+        Ok(units) => units.len() as i32,
+        Err(Unrepresentable) => -1,
+    }
+}
+
+/// vswprintf (msvcrt's, without a count): _vswprintf, as swprintf with a va_list.
+// Wine: dlls/msvcrt/wcs.c _vswprintf (msvcrt.spec: vswprintf is _vswprintf)
+// (tools/wineprobe/msvcrt_batch7).
+#[win32_derive::dllexport(cdecl)]
+pub fn vswprintf(ctx: &mut Context, buf: u32, fmt: u32, va: u32) -> i32 {
+    print_buffer(ctx, buf, None, fmt, Args::va_list(ctx, va), true)
+}
+
+// Wine: dlls/msvcrt/wcs.c _vswprintf (_vsnwprintf with no limit).
+#[win32_derive::dllexport(cdecl)]
+pub fn _vswprintf(ctx: &mut Context, buf: u32, fmt: u32, va: u32) -> i32 {
+    vswprintf(ctx, buf, fmt, va)
 }
 
 #[win32_derive::dllexport(cdecl)]

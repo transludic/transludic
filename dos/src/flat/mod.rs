@@ -167,15 +167,24 @@ pub(crate) fn todo_once(what: String) {
     }
 }
 
+/// The lines `info_once` logged.
+static INFO_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Log a deliberate answer (a documented divergence, or a function that isn't there) once per
 /// message: never a silent stub.
 pub(crate) fn info_once(what: String) {
-    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = INFO_SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&what) {
         log::info!("dos: {what}");
         seen.push(what);
     }
+}
+
+/// How many lines `info_once` logged that contain `part` (each is logged at most once).
+#[cfg(test)]
+pub(crate) fn info_logged(part: &str) -> usize {
+    let seen = INFO_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.iter().filter(|s| s.contains(part)).count()
 }
 
 /// The linear address of a pointer in segment register `sreg` (es cs ss ds fs gs) with offset
@@ -553,14 +562,20 @@ fn interrupt(ctx: &mut Context, n: u8, next_ip: u32) {
 /// Call a protected-mode interrupt handler with an iretd frame, preserving the interrupted
 /// state (registers, flags, interrupt flag).
 pub fn call_handler(ctx: &mut Context, handler: u32, hw: bool) {
+    call_handler_with(ctx, handler, hw, (SEL_DATA, SEL_DATA));
+}
+
+/// `call_handler` with the procedure's DS and ES (a real-mode callback's: DPMI 0.9 0303h gives
+/// it DS:ESI and ES:EDI as selector:offset).
+pub fn call_handler_with(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u16)) {
     watch_check(ctx, "before handler");
     let outer = HANDLER_NOW.swap(handler, Ordering::Relaxed);
-    call_handler_inner(ctx, handler, hw);
+    call_handler_inner(ctx, handler, hw, ds_es);
     HANDLER_NOW.store(outer, Ordering::Relaxed);
     watch_check(ctx, "in handler");
 }
 
-fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool) {
+fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u16)) {
     let saved_regs = ctx.cpu.regs;
     let saved_flags = ctx.cpu.flags;
     let saved_if = runtime::dos::interrupts_enabled();
@@ -578,8 +593,7 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool) {
     if hw {
         runtime::dos::set_if(false);
     }
-    ctx.cpu.regs.ds = SEL_DATA;
-    ctx.cpu.regs.es = SEL_DATA;
+    (ctx.cpu.regs.ds, ctx.cpu.regs.es) = ds_es;
     ctx.cpu_loop(Cont(Context::enter_func, handler), esp);
     // Software interrupts return their results in the general registers and flags, but the
     // caller's segment registers are its own: `int` doesn't change them (the flat ds/es above
