@@ -519,6 +519,8 @@ pub fn UpdateWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     redraw(ctx, hWnd.to_raw(), None, 0, RDW_UPDATENOW | RDW_ALLCHILDREN)
 }
 
+/// Wine: dlls/user32/defwnd.c DefWindowProcA (win32u default_window_proc with ansi): the
+/// text messages in ANSI, the rest as DefWindowProcW.
 #[win32_derive::dllexport]
 pub fn DefWindowProcA(
     ctx: &mut Context,
