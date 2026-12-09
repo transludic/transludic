@@ -130,6 +130,7 @@ pub fn close(handle: HANDLE) -> bool {
             // Its name goes with it (a later object of that name is a new one).
             k.names.retain(|_, h| *h != handle);
             drop(k);
+            crate::kernel32::drop_file_locks(handle.to_raw());
             if let Some(addr) = shared {
                 crate::kernel32::shared_release(addr);
             }
@@ -146,6 +147,7 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_TOO_MANY_POSTS: u32 = 298;
 const ERROR_NOT_OWNER: u32 = 288;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// Whether `obj` is signalled for thread `tid`, and if `claim`, take it (reset an auto-reset
 /// event, own a mutex, take a semaphore count). None: not waitable.
@@ -399,15 +401,33 @@ pub fn WaitForMultipleObjectsEx(
 }
 
 /// A named object: the existing one (ERROR_ALREADY_EXISTS), or a new one, made by `make`.
-fn named(name: Option<String>, make: impl FnOnce() -> Object) -> HANDLE {
+/// Create a named object, or open the existing one of that name (case-sensitive), with
+/// ERROR_ALREADY_EXISTS. Wine: dlls/kernelbase/sync.c CreateEventExW/CreateMutexExW/
+/// CreateSemaphoreExW (NtCreate*: an object of that name of another type is
+/// STATUS_OBJECT_TYPE_MISMATCH, ERROR_INVALID_HANDLE and NULL).
+fn named(
+    name: Option<String>,
+    same_kind: fn(&Object) -> bool,
+    make: impl FnOnce() -> Object,
+) -> HANDLE {
     let mut k = lock();
     if let Some(name) = &name {
         if let Some(&h) = k.names.get(name) {
-            if let Some(refs) = k.objects.get_mut(h).and_then(Object::refs) {
-                *refs += 1;
-                drop(k);
-                set_last_error(ERROR_ALREADY_EXISTS);
-                return h;
+            match k.objects.get_mut(h) {
+                Some(obj) if !same_kind(obj) => {
+                    drop(k);
+                    set_last_error(ERROR_INVALID_HANDLE);
+                    return HANDLE::null();
+                }
+                Some(obj) => {
+                    if let Some(refs) = obj.refs() {
+                        *refs += 1;
+                        drop(k);
+                        set_last_error(ERROR_ALREADY_EXISTS);
+                        return h;
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -418,6 +438,19 @@ fn named(name: Option<String>, make: impl FnOnce() -> Object) -> HANDLE {
     drop(k);
     set_last_error(0);
     h
+}
+
+fn is_event(o: &Object) -> bool {
+    matches!(o, Object::Event(_))
+}
+fn is_mutex(o: &Object) -> bool {
+    matches!(o, Object::Mutex(_))
+}
+fn is_semaphore(o: &Object) -> bool {
+    matches!(o, Object::Semaphore(_))
+}
+fn is_timer(o: &Object) -> bool {
+    matches!(o, Object::Timer(_))
 }
 
 fn name_a(ctx: &Context, name: Ptr<u8>) -> Option<String> {
@@ -436,6 +469,7 @@ fn new_event(manual_reset: bool, signaled: bool) -> Object {
     })
 }
 
+// Wine: dlls/kernelbase/sync.c CreateEventA (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateEventA(
     ctx: &mut Context,
@@ -444,11 +478,12 @@ pub fn CreateEventA(
     bInitialState: bool,
     lpName: Ptr<u8>,
 ) -> HANDLE {
-    named(name_a(ctx, lpName), || {
+    named(name_a(ctx, lpName), is_event, || {
         new_event(bManualReset, bInitialState)
     })
 }
 
+// Wine: dlls/kernelbase/sync.c CreateEventW (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateEventW(
     ctx: &mut Context,
@@ -457,7 +492,7 @@ pub fn CreateEventW(
     bInitialState: bool,
     lpName: Ptr<u16>,
 ) -> HANDLE {
-    named(name_w(ctx, lpName), || {
+    named(name_w(ctx, lpName), is_event, || {
         new_event(bManualReset, bInitialState)
     })
 }
@@ -520,6 +555,7 @@ fn new_mutex(owner: u32) -> Object {
     })
 }
 
+// Wine: dlls/kernelbase/sync.c CreateMutexA (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateMutexA(
     ctx: &mut Context,
@@ -528,9 +564,10 @@ pub fn CreateMutexA(
     lpName: Ptr<u8>,
 ) -> HANDLE {
     let owner = if bInitialOwner { ctx.thread_id } else { 0 };
-    named(name_a(ctx, lpName), || new_mutex(owner))
+    named(name_a(ctx, lpName), is_mutex, || new_mutex(owner))
 }
 
+// Wine: dlls/kernelbase/sync.c CreateMutexW (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateMutexW(
     ctx: &mut Context,
@@ -539,27 +576,31 @@ pub fn CreateMutexW(
     lpName: Ptr<u16>,
 ) -> HANDLE {
     let owner = if bInitialOwner { ctx.thread_id } else { 0 };
-    named(name_w(ctx, lpName), || new_mutex(owner))
+    named(name_w(ctx, lpName), is_mutex, || new_mutex(owner))
 }
 
 #[win32_derive::dllexport]
 pub fn ReleaseMutex(ctx: &mut Context, hMutex: HANDLE) -> bool {
+    // Wine: dlls/kernelbase/sync.c ReleaseMutex (NtReleaseMutant): a mutex this thread
+    // doesn't own is STATUS_MUTANT_NOT_OWNED (ERROR_NOT_OWNER); a handle that isn't a mutex
+    // is ERROR_INVALID_HANDLE.
     let freed = match lock().objects.get_mut(hMutex) {
         Some(Object::Mutex(m)) if m.owner == ctx.thread_id && m.count > 0 => {
             m.count -= 1;
             if m.count == 0 {
                 m.owner = 0;
             }
-            Some(m.count == 0)
+            Ok(m.count == 0)
         }
-        _ => None,
+        Some(Object::Mutex(_)) => Err(ERROR_NOT_OWNER),
+        _ => Err(ERROR_INVALID_HANDLE),
     };
     match freed {
-        None => {
-            set_last_error(ERROR_NOT_OWNER);
+        Err(e) => {
+            set_last_error(e);
             false
         }
-        Some(freed) => {
+        Ok(freed) => {
             crate::kernel32::lock_left();
             if freed {
                 crate::gil::signal();
@@ -567,6 +608,13 @@ pub fn ReleaseMutex(ctx: &mut Context, hMutex: HANDLE) -> bool {
             true
         }
     }
+}
+
+/// Wine: dlls/ntdll/unix/sync.c NtCreateSemaphore: a maximum below 1, or an initial count
+/// below 0 or above the maximum, is STATUS_INVALID_PARAMETER (counts are LONGs).
+fn semaphore_counts_valid(initial: u32, max: u32) -> bool {
+    let (initial, max) = (initial as i32, max as i32);
+    max > 0 && initial >= 0 && initial <= max
 }
 
 fn new_semaphore(initial: u32, max: u32) -> Object {
@@ -577,6 +625,7 @@ fn new_semaphore(initial: u32, max: u32) -> Object {
     })
 }
 
+// Wine: dlls/kernel32/sync.c CreateSemaphoreA (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateSemaphoreA(
     ctx: &mut Context,
@@ -585,11 +634,16 @@ pub fn CreateSemaphoreA(
     lMaximumCount: u32,
     lpName: Ptr<u8>,
 ) -> HANDLE {
-    named(name_a(ctx, lpName), || {
+    if !semaphore_counts_valid(lInitialCount, lMaximumCount) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return HANDLE::null();
+    }
+    named(name_a(ctx, lpName), is_semaphore, || {
         new_semaphore(lInitialCount, lMaximumCount)
     })
 }
 
+// Wine: dlls/kernelbase/sync.c CreateSemaphoreW (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateSemaphoreW(
     ctx: &mut Context,
@@ -598,7 +652,11 @@ pub fn CreateSemaphoreW(
     lMaximumCount: u32,
     lpName: Ptr<u16>,
 ) -> HANDLE {
-    named(name_w(ctx, lpName), || {
+    if !semaphore_counts_valid(lInitialCount, lMaximumCount) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return HANDLE::null();
+    }
+    named(name_w(ctx, lpName), is_semaphore, || {
         new_semaphore(lInitialCount, lMaximumCount)
     })
 }
@@ -667,6 +725,7 @@ pub fn thread_ended(handle: HANDLE, tid: u32, code: u32) {
 
 // ---- Waitable timers
 
+// Wine: dlls/kernel32/sync.c CreateWaitableTimerA (named(): a named object, as NtCreate* opens it)
 #[win32_derive::dllexport]
 pub fn CreateWaitableTimerA(
     ctx: &mut Context,
@@ -675,7 +734,7 @@ pub fn CreateWaitableTimerA(
     lpTimerName: u32,
 ) -> HANDLE {
     let name = (lpTimerName != 0).then(|| ctx.memory.read_str(lpTimerName));
-    named(name, || {
+    named(name, is_timer, || {
         Object::Timer(Timer {
             manual_reset: bManualReset,
             signaled: false,
@@ -686,8 +745,8 @@ pub fn CreateWaitableTimerA(
     })
 }
 
-/// SetWaitableTimer: the due time is FILETIME units, negative for relative ones (absolute
-/// times count from now too: the guest's clock is the host's); `lPeriod` in ms. Completion
+/// SetWaitableTimer: the due time is FILETIME units, negative for relative ones, positive an
+/// absolute UTC time (against GetSystemTimeAsFileTime's clock); `lPeriod` in ms. Completion
 /// routines aren't supported (none was seen).
 // Wine: dlls/kernelbase/sync.c SetWaitableTimer (NtSetTimer; its completion routine, an APC,
 // isn't queued here: faked)
@@ -708,16 +767,19 @@ pub fn SetWaitableTimer(
             "SetWaitableTimer: the completion routine (an APC) isn't queued"
         );
     }
-    // A relative due time (negative, 100 ns units), in ms: at most i32::MAX (the timer's due
-    // is compared as a signed difference), so even i64::MIN doesn't overflow.
-    let ms = if due < 0 {
+    // Wine: dlls/kernelbase/sync.c SetWaitableTimer -> NtSetTimer: a negative due time is
+    // relative (100 ns units), a positive one an absolute FILETIME (UTC); one already past
+    // fires at once. In ms from now: at most i32::MAX (the timer's due is compared as a signed
+    // difference), so even i64::MIN doesn't overflow.
+    let ticks = if due < 0 {
         due.unsigned_abs()
-            .checked_div(10_000)
-            .unwrap_or(0)
-            .min(i32::MAX as u64) as u32
     } else {
-        0
+        // Now as a FILETIME (GetSystemTimeAsFileTime's clock: host wall clock).
+        let (ms_1970, _) = host::wall_clock();
+        let now = ((ms_1970 / 1000.0 + 11_644_473_600.0) * 1e7) as u64;
+        (due as u64).saturating_sub(now)
     };
+    let ms = ticks.checked_div(10_000).unwrap_or(0).min(i32::MAX as u64) as u32;
     let mut k = lock();
     match k.objects.get_mut(hTimer) {
         Some(Object::Timer(t)) => {

@@ -563,38 +563,16 @@ pub fn _putenv(ctx: &mut Context, string: u32) -> i32 {
     0
 }
 
-/// Only the "C" locale exists.
+/// setlocale: the C locale and the named locales kernel32 carries (en-US, de-DE: "English",
+/// "German_Germany.1252", "", per-category and "LC_COLLATE=...;..." forms); locale.rs keeps the
+/// current one and locale_wine.rs matches the names.
+// provenance: wine-informed dlls/msvcrt/locale.c setlocale
+// Wine: dlls/msvcrt/locale.c setlocale (tools/wineprobe/locale_named: "English" is
+// "English_United States.1252", "" the user's default (en-US here), "Klingon" NULL).
 #[win32_derive::dllexport(cdecl)]
 pub fn setlocale(ctx: &mut Context, category: i32, locale: u32) -> u32 {
-    // Wine: dlls/msvcrt/locale.c setlocale: a category outside LC_ALL..LC_TIME (0..=5) is NULL.
-    if !(0..=5).contains(&category) {
-        return 0;
-    }
-    if locale != 0 {
-        let name = ctx.memory.read_str(locale);
-        if name.is_empty() {
-            // Wine: "" selects the user-default locale (GetUserDefaultLocaleName), which is a
-            // named locale there; here it is C.
-            crate::faked::faked!(
-                kind: "differs",
-                "msvcrt",
-                "setlocale(\"\"): the user-default locale is C here (Wine: the system's named locale)"
-            );
-        }
-        if !(name == "C" || name.is_empty()) {
-            // Wine: dlls/msvcrt/locale.c setlocale/create_locinfo builds a named locale
-            // ("English", "German_Germany.1252") from kernel32's NLS data; only C exists here, so
-            // the call fails (NULL) where Wine's succeeds.
-            crate::faked::faked!(
-                kind: "refuses",
-                "msvcrt",
-                "setlocale: only the C locale exists; a named locale gives NULL (Wine builds it from NLS data)"
-            );
-            log::warn!("setlocale({name:?}): only the C locale is available");
-            return 0;
-        }
-    }
-    super::static_str(ctx, "C")
+    let name = (locale != 0).then(|| ctx.memory.read_cstr(locale).to_vec());
+    super::locale::set_locale(ctx, category, name.as_deref())
 }
 
 /// msvcrt's rand: a per-thread linear congruential generator, seeded with 1.

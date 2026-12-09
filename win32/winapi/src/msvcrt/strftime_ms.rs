@@ -416,7 +416,7 @@ fn strftime_ms(
     let td = if td != 0 {
         td
     } else {
-        super::locale::c_time_data(ctx)
+        super::locale::time_data(ctx)
     };
     let fmt = ctx.memory.read_cstr(format).to_vec();
     let mut f = [0i32; 9];
