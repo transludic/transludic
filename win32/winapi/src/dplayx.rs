@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The function create_compound follows Wine's DPL_CreateCompoundAddress; the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/dplayx/dplobby.c:
+//   Copyright 1998,1999,2000 - Peter Hunnisett
+// Wine 12.0-rc1 dlls/dplayx/dplay.c:
+//   Copyright 1998,1999,2000,2001 - Peter Hunnisett
+// Wine 12.0-rc1 dlls/dplayx/dpclassfactory.c:
+//   Copyright 1999, 2000 Peter Hunnisett
+// Wine 12.0-rc1 dlls/dplayx/dplayx_global.c:
+//   Copyright 1999,2000 - Peter Hunnisett
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! dplayx.dll: DirectPlay (IDirectPlay to IDirectPlay4A) and DirectPlayLobby as Wine implements
 //! them, on a machine with no DirectPlay service providers or lobby providers registered. That is
 //! the honest state in the browser: there is no network to play over. The games that need this

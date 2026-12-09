@@ -8,13 +8,71 @@ License, Version 2.0 (LICENSE).
 Utsushi began as a fork of Theseus, and its history before the fork is
 Theseus's history (the repository keeps it). Since the fork, files of
 Theseus in this repository have been modified, and files have been added;
-"git log" on a file shows what changed in it and when. The modified and the
-added files are distributed under the same licence, Apache License 2.0.
+"git log" on a file shows what changed in it and when.
 
-Code from other projects keeps its own licence and notices:
-- third_party/libm: the Rust port of musl's libm (MIT; its LICENSE.txt).
-- dos/src/flat/opl3.rs: a Rust port of Aaron Giles's ymfm (BSD-3-Clause; the
-  notice is at the top of the file).
-- win32/winapi/src/msvcrt/printf.rs, qsort.rs, scanf.rs and parts of
-  string.rs: ports of FreeBSD libc (BSD-3-Clause; the notices are in the
-  files).
+The project's own code, original and modified, is under the Apache License
+2.0. The files listed below contain code or data derived from other projects
+and keep those projects' licences: each such file starts with an
+SPDX-License-Identifier line and the upstream copyright lines, and the
+licence texts are in LICENSES/. Where a file says "Apache-2.0 AND <licence>",
+the part derived from the other project is under that licence and the rest is
+Apache-2.0. doc/LICENSING.md has the full list, how each file was classified,
+and the files that only follow another project's documented behaviour.
+
+Wine (https://www.winehq.org), version 12.0-rc1:
+GNU Lesser General Public License 2.1 or later (LICENSES/LGPL-2.1-or-later.txt).
+Copyright lines of the Wine files each one derives from are at its top.
+  win32/winapi/src/d3dx9_27/: fx.rs, values.rs, preshader.rs, shader.rs,
+    pixel.rs, math.rs (ports); image.rs, surface.rs, texture.rs, effect.rs
+    (in part); image_test_data.rs, surface_test_data.rs, shader_test_data.rs
+    (Wine's test data); image_tests.rs, surface_tests.rs (Wine's case tables)
+  win32/winapi/src/d3d9/: stateblock.rs, stateblock_tests.rs (ports); ffp.rs,
+    ffp_wgsl.rs, mod.rs (in part)
+  win32/winapi/src/user32/text.rs, win32/winapi/src/kernel32/format_msg.rs
+    (ports)
+  win32/winapi/src/gdi32/font.rs, gdi32/text.rs, win32/winapi/src/dplayx.rs
+    (in part)
+
+bcdec (Sergii Kudlai) and stb_dxt (Sean Barrett), as Wine carries them:
+MIT (LICENSES/MIT.txt), with Wine's tweak under the LGPL.
+  win32/winapi/src/d3dx9_27/dxt.rs
+    Copyright (c) 2022 Sergii Kudlai
+    Copyright (c) 2017 Sean Barrett
+
+ymfm (Aaron Giles): BSD-3-Clause, the notice in the file.
+  dos/src/flat/opl3.rs
+    Copyright (c) 2021, Aaron Giles
+
+FreeBSD libc: BSD-3-Clause, the notices in the files.
+  win32/winapi/src/msvcrt/printf.rs, scanf.rs, qsort.rs; string.rs (parse_int)
+    Copyright (c) 1990, 1993 The Regents of the University of California
+    Copyright (c) 1992, 1993 The Regents of the University of California
+    Copyright (c) 2011 The FreeBSD Foundation
+    Copyright (c) 2023 Dag-Erling Smørgrav
+
+Arm optimized-routines, as musl ships them: MIT, the notice in musl.rs.
+  win32/winapi/src/msvcrt/musl.rs, musl_data.rs
+    Copyright (c) 2018, Arm Limited.
+
+FAudio's F3DAudio: zlib (LICENSES/Zlib.txt, the notice in the file). This is
+an altered source version, marked as such in the file.
+  win32/winapi/src/x3daudio1_1.rs
+    Copyright (c) 2011-2024 Ethan Lee, Luigi Auriemma, and the MonoGame Team
+
+Shaders in web/scalers.ts, each with its notice beside it:
+  xBR (libretro glsl-shaders): MIT, Copyright (C) 2011-2016 Hyllian
+  ScaleFX (libretro glsl-shaders): MIT, Copyright (c) 2016 Sp00kyFox
+  MMPX: MIT, Copyright 2020 Morgan McGuire & Mara Gagiu
+  FSR 1 EASU/RCAS (via libretro glsl-shaders): MIT, Copyright (c) 2021
+    Advanced Micro Devices, Inc.
+  crt-lottes: public domain (Timothy Lottes)
+
+coi-serviceworker v0.1.7 (Guido Zuidhof and contributors): MIT
+(LICENSES/MIT.txt), unmodified and minified.
+  web/public/coi-serviceworker.min.js
+
+rustc-hash's FxHash (MIT OR Apache-2.0, used under Apache-2.0).
+  win32/winapi/src/fxhash.rs
+
+The Rust port of musl's libm: MIT (its LICENSE.txt).
+  third_party/libm

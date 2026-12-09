@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Zlib
+// An altered source version of FAudio's F3DAudio (the notice below).
+// See NOTICE and doc/LICENSING.md.
+
 /* FAudio - XAudio Reimplementation for FNA
  *
  * Copyright (c) 2011-2024 Ethan Lee, Luigi Auriemma, and the MonoGame Team

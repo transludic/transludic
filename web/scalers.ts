@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Ported shaders, each with its notice beside it (MIT; crt-lottes is public domain); SHARP and
+// the glue are Apache-2.0.
+// See NOTICE and doc/LICENSING.md.
+
 /** Fragment shaders for the presenter's scalers (present.ts): each is GLSL ES 3.00 after
  * PRELUDE, which declares the pass's input (`Source`, `SourceSize` in pixels), its output's size
  * (`OutputSize`) and `vTex`, the output position from 0 to 1 with v = 0 at the top row (every

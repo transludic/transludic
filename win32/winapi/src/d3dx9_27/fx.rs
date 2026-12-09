@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// A port of Wine's effect parser and runtime. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/effect.c:
+//   Copyright 2010 Christian Costa
+//   Copyright 2011 Rico Schüller
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! The D3DX 9 effect model: the fx_2_0 binary parser, parameters with their reflection and name
 //! lookup, techniques, passes and state assignments, and turning a pass's states into device
 //! operations. Ported from Wine's dlls/d3dx9_36/effect.c (LGPL; read and ported, not linked).

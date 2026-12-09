@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The function enum_entry follows Wine's get_face_enum_data; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/font.c:
+//   Copyright 1993 Alexandre Julliard
+//   Copyright 2002,2003 Shachar Shemesh
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Text: font objects (CreateFont*, the stock fonts), a DC's font and text state, metrics
 //! (GetTextMetrics, GetTextExtent*, GetCharWidth*, GetTextFace) and drawing (TextOut,
 //! ExtTextOut). The faces, matching and rasterising are font.rs's.

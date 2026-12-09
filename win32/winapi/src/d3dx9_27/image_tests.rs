@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// Case tables taken from Wine's tests, row for row. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/tests/surface.c:
+//   Copyright 2009 Tony Wasserka
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Image files through D3DXGetImageInfoFromFileInMemory and D3DXLoadSurfaceFromFileInMemory:
 //! Wine's checks (dlls/d3dx9_36/tests/surface.c test_D3DXGetImageInfo, test_dds_header_handling,
 //! test_tga_header_handling, test_load_surface_from_tga and test_D3DXLoadSurface's file

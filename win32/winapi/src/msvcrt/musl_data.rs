@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Arm's optimized-routines tables (the notice is in musl.rs). See NOTICE and doc/LICENSING.md.
+
 //! Tables of the exp, log and pow ports in musl.rs: Arm Limited's optimized-routines data as
 //! musl ships it (src/math/exp_data.c, log_data.c, pow_data.c), as bit patterns, generated
 //! from those files (MIT; the notice is in musl.rs). Do not edit.

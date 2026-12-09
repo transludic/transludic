@@ -1,3 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// Surface loading and saving after Wine's (format matching, the DDS and TGA writers).
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/surface.c:
+//   Copyright (C) 2009-2010 Tony Wasserka
+//   Copyright (C) 2012 Józef Kucia
+// Wine 12.0-rc1 dlls/d3dx9_36/d3dx_helpers.c:
+//   Copyright 2025 Connor McAdams for CodeWeavers
+// Wine 12.0-rc1 dlls/d3dx9_36/util.c:
+//   Copyright (C) 2009 Tony Wasserka
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! D3DXLoadSurfaceFromMemory and D3DXSaveSurfaceToFileA, Wine's (dlls/d3dx9_36/surface.c,
 //! d3dx_helpers.c d3dx_save_pixels_to_memory, util.c) over pixel.rs.
 //!

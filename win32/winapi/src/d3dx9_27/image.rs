@@ -1,3 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The DDS, TGA and BMP readers, ported from Wine (the PNG and JPEG paths are this project's).
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/d3dx_helpers.c:
+//   Copyright 2025 Connor McAdams for CodeWeavers
+// Wine 12.0-rc1 dlls/d3dx9_36/util.c:
+//   Copyright (C) 2009 Tony Wasserka
+// Wine 12.0-rc1 dlls/windowscodecs/bmpdecode.c:
+//   Copyright 2009 Vincent Povirk for CodeWeavers
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Image files as D3DX reads them: Wine's d3dx_image (dlls/d3dx9_36/d3dx_helpers.c
 //! d3dx_image_init, d3dx_image_get_pixels; util.c d3dximage_info_from_d3dx_image).
 //!

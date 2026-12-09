@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// A port of Wine's effect value methods. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/effect.c:
+//   Copyright 2010 Christian Costa
+//   Copyright 2011 Rico Schüller
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! The ID3DXEffect Set*/Get* value methods on parameters, as Wine's effect.c does them (type
 //! conversions, the int <-> color packing, matrices by rows, transposes). Values are dwords;
 //! guest memory is the caller's business.

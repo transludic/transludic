@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// A port of Wine's shader helpers and ID3DXConstantTable. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/shader.c:
+//   Copyright 2008 Luis Busquets
+//   Copyright 2009 Matteo Bruni
+//   Copyright 2011 Travis Athougies
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! D3DX's shader bytecode helpers and ID3DXConstantTable: Wine's dlls/d3dx9_36/shader.c
 //! (wine-12.0-rc1), ported. The CTAB parser is preshader.rs's (shared with effects), with the
 //! name and default-value offsets and Bytes Wine's parse_ctab_constant_type also records.

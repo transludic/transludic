@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// The scanner is a port of FreeBSD libc (the notice below); the rest is Apache-2.0.
+// See NOTICE and doc/LICENSING.md.
+
 //! sscanf over a string.
 //!
 //! Provenance: a Rust port of FreeBSD libc's lib/libc/stdio/vfscanf.c (`__svfscanf`, its

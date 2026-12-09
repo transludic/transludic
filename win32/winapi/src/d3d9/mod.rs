@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The function vdecl_convert_fvf is a port of Wine's FVF conversion; the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3d9/vertexdeclaration.c:
+//   Copyright 2002-2003 Raphael Junqueira
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Direct3D 9: the device front end. It keeps Direct3D's state and resources and hands
 //! drawing to the GL backend (backend.rs: GLES 3 natively, WebGL2 in the browser, on
 //! opengl32's renderer). Semantics follow Wine's d3d9/wined3d (LGPL; read, not linked).

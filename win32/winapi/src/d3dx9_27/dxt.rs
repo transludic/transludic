@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: MIT AND LGPL-2.1-or-later
+// The DXT coders of bcdec and stb_dxt as Wine carries them (MIT), with Wine's alpha-block
+// tweak (LGPL). See NOTICE and doc/LICENSING.md.
+// bcdec.h v0.96 (MIT; or the Unlicense):
+//   Copyright (c) 2022 Sergii Kudlai
+// stb_dxt.h v1.12 (MIT; or public domain):
+//   Copyright (c) 2017 Sean Barrett
+// Wine dlls/d3dx9_36/stb_dxt.h (the tweak).
+// The MIT permission notice: LICENSES/MIT.txt. The tweak derived from Wine is under the
+// GNU Lesser General Public License, version 2.1 or later (LICENSES/LGPL-2.1-or-later.txt).
+
 //! DXT (BC1-3) blocks for D3DXLoadSurfaceFromMemory and friends, as Wine codes them:
 //! decoding is bcdec's (Wine dlls/d3dx9_36/bcdec.h bcdec_bc1/bc2/bc3, MIT, by Sergii Kudlai),
 //! encoding stb_dxt's (Wine dlls/d3dx9_36/stb_dxt.h stb_compress_dxt_block, MIT/public domain,

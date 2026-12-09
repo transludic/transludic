@@ -1,3 +1,20 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Wine's message formatter (RtlFormatMessageEx, add_format, get_arg), ported.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/ntdll/rtlstr.c:
+//   Copyright (C) 1996-1998 Marcus Meissner
+//   Copyright (C) 2000 Alexandre Julliard
+//   Copyright (C) 2003 Thomas Mertes
+// Wine 12.0-rc1 dlls/kernelbase/locale.c:
+//   Copyright 1995 Martin von Loewis
+//   Copyright 1998 David Lee Lambert
+//   Copyright 2000 Julio César Gázquez
+//   Copyright 2003 Jon Griffiths
+//   Copyright 2005 Dmitry Timoshkov
+//   Copyright 2002, 2019 Alexandre Julliard
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! FormatMessageA/W: Wine's message formatter (RtlFormatMessageEx) and message lookup.
 //!
 //! Wine: dlls/kernelbase/locale.c FormatMessageA, FormatMessageW, get_message;

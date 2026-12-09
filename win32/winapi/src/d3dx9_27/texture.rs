@@ -1,3 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// Texture functions after Wine's (D3DXCheckTextureRequirements' format scoring and others).
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/texture.c:
+//   Copyright 2009 Tony Wasserka
+//   Copyright 2010 Christian Costa
+//   Copyright 2010 Owen Rudge for CodeWeavers
+//   Copyright 2010 Matteo Bruni for CodeWeavers
+// Wine 12.0-rc1 dlls/d3dx9_36/surface.c:
+//   Copyright (C) 2009-2010 Tony Wasserka
+//   Copyright (C) 2012 Józef Kucia
+// Wine 12.0-rc1 dlls/d3dx9_36/volume.c:
+//   Copyright 2010 Christian Costa
+// Wine 12.0-rc1 dlls/d3dx9_36/core.c:
+//   Copyright 2002 Raphael Junqueira
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! D3DX's texture and image-file exports, Wine's (dlls/d3dx9_36/texture.c, surface.c,
 //! volume.c, core.c D3DXCreateBuffer) over image.rs (files), pixel.rs (conversion and filters)
 //! and surface.rs (surface loading and saving).

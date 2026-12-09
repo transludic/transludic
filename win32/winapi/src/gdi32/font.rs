@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The font metric formulas after Wine's freetype.c and font.c. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/freetype.c:
+//   Copyright 2001 Huw D M Davies for CodeWeavers.
+//   Copyright 2006 Dmitry Timoshkov for CodeWeavers.
+// Wine 12.0-rc1 dlls/win32u/font.c:
+//   Copyright 1993 Alexandre Julliard
+//   Copyright 2002,2003 Shachar Shemesh
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Fonts: the faces we provide, matching a LOGFONT to one, its text metrics and glyphs.
 //!
 //! Design: deusex-web plans/GDI_FONTS.md. Wine's win32u/font.c chooses faces and

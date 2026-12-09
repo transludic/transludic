@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// A port of Wine's DrawText and tabbed text, function by function. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/text.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+//   Copyright 2002 Bill Medland
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! DrawText(Ex), TabbedTextOut and GetTabbedTextExtent, on gdi32's text (gdi32/text.rs).
 //!
 //! Wine: dlls/user32/text.c, ported function by function: DrawTextExW, TEXT_NextLineW,
