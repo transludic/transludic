@@ -49,6 +49,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONVERT = os.path.join(REPO, "convert")
 # The file that marks out/<id>/ as this script's (generated, safe to replace).
 MARKER = ".utsushi-convert"
+# out/<id>/<GATE_STAMP>: the gate inputs the translation was made under.
+GATE_STAMP = ".gate-inputs"
 STAGES = ["check", "extract", "stage", "tc", "gate", "translate", "wasm", "page", "package"]
 # The page's build needs Node 20.19+ or 22.12+ (vite 8).
 NODE_MIN = (22, 12)
@@ -102,7 +104,59 @@ def load_recipe(arg):
         die(f"{path}: id must be lowercase letters, digits and dashes")
     if r["platform"] not in ("dos", "win32"):
         die(f"{path}: platform is dos or win32")
+    validate(r, path)
     return r
+
+
+# tc settings and flags a recipe may give (anything else is refused: a recipe is data, and must not
+# reach the environment of the tools it runs, e.g. LD_PRELOAD or BASH_ENV, or tc's output paths).
+TC_ENV = {"TC_HOOK": r"0x[0-9a-fA-F]+(,0x[0-9a-fA-F]+)*", "TC_FOLD_LOW": r"[01]"}
+TC_FLAGS = {"--functions", "--scan-memory", "--scan-immediates", "--force-entries", "--sse", "--no-rustfmt"}
+
+
+def rel_parts(value, what, allow_empty=False):
+    """A recipe's relative path (C:\\ tree root, a file name) as its parts: no absolute path, drive,
+    "..", "." or empty part, and nothing but letters, digits and . _ - in each part."""
+    v = str(value).replace("\\", "/")
+    if v == "" and allow_empty:
+        return []
+    parts = v.split("/")
+    if (v.startswith("/") or re.match(r"^[A-Za-z]:", v)
+            or any(p in ("", ".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", p) for p in parts)):
+        die(f"recipe: {what} {value!r} isn't a safe relative path (letters, digits, . _ - and /)")
+    return parts
+
+
+def validate(r, path):
+    """Everything a recipe says that becomes a path, a name, a tool flag or an environment variable."""
+    rel_parts(r["tree"].get("root", ""), "tree.root", allow_empty=True)
+    for name in list(r["tree"].get("files", {})) + list(r["tree"].get("add", {})):
+        rel_parts(name, "tree file")
+    for rel in r["tree"].get("add", {}).values():
+        rel_parts(rel, "tree.add source")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", str(r["page"].get("tree", ""))):
+        die(f"{path}: page.tree must be a plain name (lowercase letters, digits, _ and -)")
+    if r["page"].get("ship") and not re.fullmatch(r"[A-Z0-9_]+", r["page"]["ship"]):
+        die(f"{path}: page.ship must be uppercase letters, digits and _")
+    t = r["translate"]
+    for k, v in t.get("env", {}).items():
+        if k not in TC_ENV or not re.fullmatch(TC_ENV[k], str(v)):
+            die(f"{path}: translate.env {k} isn't allowed (allowed: {', '.join(sorted(TC_ENV))}, in their formats)")
+    for f in t.get("flags", []):
+        if f not in TC_FLAGS:
+            die(f"{path}: translate.flags {f!r} isn't allowed (allowed: {' '.join(sorted(TC_FLAGS))})")
+    for key in ("exe", "entries", "layout", "accepted"):
+        if t.get(key):
+            rel_parts(t[key], f"translate.{key}")
+
+
+def tree_root(r, work):
+    """<work>/c/<tree.root>, validated."""
+    return os.path.join(work, "c", *rel_parts(r["tree"].get("root", ""), "tree.root", allow_empty=True))
+
+
+def page_tree(r):
+    return r["page"]["tree"]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -123,6 +177,20 @@ def lock_version(name):
         if p["name"] == name:
             return p["version"]
     return None
+
+
+# <work>/<WORK_MARKER>: marks a work directory (the game's files, its translation's output, the
+# site), wherever it is; convert/leak_check.py refuses any file under a directory holding it.
+WORK_MARKER = ".utsushi-work"
+
+
+def mark_work(work):
+    """Create the work directory, marked, and ignored by git wherever it sits (its own .gitignore)."""
+    os.makedirs(work, exist_ok=True)
+    for name, text in ((WORK_MARKER, "a convert/convert.py work directory: a game's files; never commit it\n"), (".gitignore", "*\n")):
+        p = os.path.join(work, name)
+        if not os.path.isfile(p):
+            write(p, text)
 
 
 def stage_check(r, work):
@@ -285,7 +353,7 @@ def stage_tree(r, work):
     c = os.path.join(work, "c")
     if os.path.exists(c):
         shutil.rmtree(c)
-    root = os.path.join(c, *tree["root"].replace("\\", "/").split("/"))
+    root = tree_root(r, work)
     for h, names in want.items():
         for name in names:
             dst = safe_join(root, name)
@@ -408,21 +476,27 @@ def fresh_out(repo, rid):
 
 def stage_translate(r, work):
     tc = tc_binary()
+    # Never translate without a passing gate for these inputs (running it here if needed).
+    if not gate_passed(r, work):
+        stage_gate(r, work)
     out_rel = os.path.join("out", r["id"])
     out = fresh_out(REPO, r["id"])
     prog = prog_name(r)
     prefix = prog[: -len("_prog")]
     t = r["translate"]
     # translate.env: tc's settings for this game (e.g. TC_HOOK, an entry hook at a guest address).
-    tc_env = dict(os.environ, **{k: str(v) for k, v in t.get("env", {}).items()})
-    root = os.path.join(work, "c", *r["tree"]["root"].replace("\\", "/").split("/"))
+    tc_env = dict(os.environ, **{k: str(v) for k, v in t.get("env", {}).items() if k in TC_ENV})
+    root = tree_root(r, work)
     if r["platform"] == "dos":
         exe = safe_join(root, t["exe"])
         if not exe or not os.path.isfile(exe):
             die(f"no {t['exe']} in the staged tree: run the stage stage")
         entries = []
         if t.get("entries"):
-            entries = ["--entry-points-file", safe_join(r["_dir"], t["entries"])]
+            ef = safe_join(r["_dir"], t["entries"])
+            if not ef or not os.path.isfile(ef):
+                die(f"recipe: translate.entries {t['entries']!r} is missing")
+            entries = ["--entry-points-file", ef]
         crate = f"{prefix}_exe"
         log = os.path.join(work, "tc.log")
         print(f"$ tc --exe {t['exe']} --out {out_rel}/exe {' '.join(t.get('flags', []))} (log: {log})", flush=True)
@@ -438,7 +512,7 @@ def stage_translate(r, work):
               f'[package]\nname = "{crate}"\nversion = "0.1.0"\nedition = "2024"\n\n[lib]\ncrate-type = ["rlib"]\n\n'
               "[dependencies]\nruntime = { workspace = true }\n")
         write(os.path.join(out, "exe", "src", "lib.rs"), "mod generated;\npub use generated::EXEDATA;\n")
-        cpath = "C:\\\\" + "\\\\".join(r["tree"]["root"].replace("\\", "/").split("/") + [t["exe"]])
+        cpath = "C:\\\\" + "\\\\".join(rel_parts(r["tree"].get("root", ""), "tree.root", allow_empty=True) + rel_parts(t["exe"], "translate.exe"))
         title = json.dumps(t.get("window_title", r.get("title", prefix)))
         write(os.path.join(out, "prog", "Cargo.toml"),
               f'[package]\nname = "{prog}"\nversion = "0.1.0"\nedition = "2024"\n\n'
@@ -459,6 +533,8 @@ def stage_translate(r, work):
         layout = layout_for(r, work)
         env = dict(tc_env, OWN_WORKSPACE="1", TC=tc, TC_LOGS=work, HAVE=os.path.join(work, "winapi_have.txt"))
         run(["bash", os.path.join(CONVERT, "translate_program.sh"), layout, r["id"], prefix] + t.get("flags", []), env=env)
+    # The gate verdict this translation was made under (wasm checks it).
+    write(os.path.join(out, GATE_STAMP), gate_inputs(r, work) + "\n")
     print(f"program crate: {out_rel}/prog ({prog})")
 
 
@@ -477,9 +553,11 @@ def layout_for(r, work):
         if f and f[0] not in ("dynamic", "exe_base", "layer", "crt", "module"):
             # "C:\\dir\\name.dll" (or "<anything> C:\\dir\\name.dll"): the module at that path.
             win = f[0] if len(f) == 1 else f[1]
-            host = safe_join(c, win[3:]) if win.upper().startswith("C:\\") else None
-            if not host:
+            if not win.upper().startswith("C:\\"):
                 die(f"layout line without a C:\\ path: {line.strip()}")
+            # The module's file, relative to the layout's directory (the work directory), as tc and
+            # translate_program.sh read it there. The layout is space-separated: rel_parts allows no spaces.
+            host = "/".join(["c"] + rel_parts(win[3:], "layout module path"))
             body = f"{host} {win} " + " ".join(f[2:])
         lines.append(body + ("#" + comment if comment else "\n"))
     path = os.path.join(work, f"{r['id']}.layout")
@@ -498,22 +576,66 @@ def layout_for(r, work):
 # ---------------------------------------------------------------------------------------------
 # gate
 
+def winapi_functions():
+    """winapi's function list (what the gate and the builtins table are made against)."""
+    r = subprocess.run([sys.executable, "-I", os.path.join(CONVERT, "winapi_have.py"), os.path.join(REPO, "win32", "winapi", "src")],
+                       capture_output=True, text=True, check=True)
+    return r.stdout
+
+
+def gate_inputs(r, work):
+    """A hash of everything the gate's verdict depends on: the layout, the accepted, pending and
+    observed keys, tc's flags and winapi's function list. A DOS program has no gate: "dos"."""
+    if r["platform"] == "dos":
+        return "dos"
+    h = hashlib.sha256()
+    layout = layout_for(r, work)
+    gate = os.path.join(work, "gate")
+    for p in (layout, *(os.path.join(gate, n) for n in ("imports.accepted", "imports.pending", "imports.observed"))):
+        h.update(p.encode() + b"\0")
+        if os.path.isfile(p):
+            h.update(open(p, "rb").read())
+        h.update(b"\0")
+    h.update(" ".join(r["translate"].get("flags", [])).encode() + b"\0" + winapi_functions().encode())
+    return h.hexdigest()
+
+
+def gate_passed(r, work):
+    """Whether the gate passed for these exact inputs (its stamp, written only when it passes)."""
+    stamp = os.path.join(work, "gate", "passed")
+    return os.path.isfile(stamp) and open(stamp).read().strip() == gate_inputs(r, work)
+
+
 def stage_gate(r, work):
+    """The import gate. It writes <work>/gate/passed (a hash of its inputs) only when it passes;
+    translate runs it again unless that stamp matches, and wasm refuses a translation made
+    against other inputs. So no stage order skips it: there is no bypass, silent or otherwise."""
     if r["platform"] == "dos":
         print("import gate: not applicable: a DOS program calls no Windows functions (its DOS services are the dos crate's)")
         return
     layout = layout_for(r, work)
-    # The recipe's accepted keys (and pending ones), copied into the work directory: a first build
-    # writes imports.pending beside the accepted list, and the recipe directory stays as it is.
+    # The recipe's accepted keys (and pending and observed ones), copied into the work directory:
+    # a first build writes imports.pending beside the accepted list, and the recipe stays as it is.
     gate = os.path.join(work, "gate")
     os.makedirs(gate, exist_ok=True)
+    stamp = os.path.join(gate, "passed")
+    if os.path.exists(stamp):
+        os.remove(stamp)
     accepted = os.path.join(gate, "imports.accepted")
-    for name, dst in ((r["translate"].get("accepted", "imports.accepted"), accepted), ("imports.pending", os.path.join(gate, "imports.pending"))):
+    for name, dst in ((r["translate"].get("accepted", "imports.accepted"), accepted),
+                      ("imports.pending", os.path.join(gate, "imports.pending")),
+                      ("imports.observed", os.path.join(gate, "imports.observed"))):
         src = safe_join(r["_dir"], name)
         if src and os.path.isfile(src):
             shutil.copyfile(src, dst)
-    env = dict(os.environ, TC=tc_binary(), GATE_OUT=work)
+    # GATE_FRESH=1: the translation is about to be made (again), so the gate doesn't judge the old
+    # one's staleness; wasm checks the new one against the stamp. IMPORT_GATE=accept (rewriting the
+    # accepted list) is never taken from the environment here: accepting keys is a reviewed edit
+    # of the recipe's imports.accepted.
+    env = {k: v for k, v in os.environ.items() if k != "IMPORT_GATE"}
+    env.update(TC=tc_binary(), GATE_OUT=work, GATE_FRESH="1")
     run(["bash", os.path.join(CONVERT, "import_gate.sh"), REPO, layout, accepted] + r["translate"].get("flags", []), env=env)
+    write(stamp, gate_inputs(r, work) + "\n")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -521,6 +643,12 @@ def stage_gate(r, work):
 
 def stage_wasm(r, work):
     prog = prog_name(r)
+    # The translation must have been made under a passing gate for the current inputs: winapi, the
+    # layout or the keys changing since then means translating again (which runs the gate).
+    made = os.path.join(REPO, "out", r["id"], GATE_STAMP)
+    now = gate_inputs(r, work)
+    if not os.path.isfile(made) or open(made).read().strip() != now or (r["platform"] != "dos" and not gate_passed(r, work)):
+        die("the translation wasn't made under a passing import gate for the current winapi, layout and keys: run from the translate stage (it runs the gate)")
     exe_dir = os.path.join(work, "exe")
     env = dict(os.environ, WASM_OUT=exe_dir, WASM_WORKSPACE=os.path.join("out", r["id"]))
     with Members():
@@ -558,7 +686,7 @@ def credits(r, site):
     """credits.html (the landing page links it): what made the build, under which licences, and
     the game's own licence files in its tree."""
     import html
-    tree = r["page"]["tree"]
+    tree = page_tree(r)
     docs = sorted(os.path.relpath(os.path.join(d, n), site).replace(os.sep, "/")
                   for d, _, ns in os.walk(os.path.join(site, tree)) for n in ns
                   if re.match(r"(licen[cs]e|eula|readme|copying)", n, re.I))
@@ -596,6 +724,13 @@ def stage_package(r, work):
     if os.path.exists(site):
         shutil.rmtree(site)
     shutil.copytree(page, site)
+    pending = os.path.join(work, "gate", "imports.pending")
+    if os.path.isfile(pending):
+        keys = [l.split("#")[0].strip() for l in open(pending) if l.split("#")[0].strip()]
+        if keys:
+            print(f"WARNING: {len(keys)} import-gate keys are still pending ({pending}): fine for trying it out on this "
+                  "machine; resolve each (implement it, or accept it in the recipe's imports.accepted with a why) before "
+                  "calling the recipe tested")
     # The landing page: only this game's card.
     index = open(os.path.join(site, "index.html")).read()
     index = re.sub(r'\s*<section class="game" data-prog="(?!%s")[^"]+">.*?</section>' % prog, "", index, flags=re.S)
@@ -613,7 +748,7 @@ def stage_package(r, work):
     if os.path.isfile(sw):
         shutil.copyfile(sw, os.path.join(site, "sw.js"))
     # The game's files, and the page's index of them.
-    tree = r["page"]["tree"]
+    tree = page_tree(r)
     shutil.copytree(os.path.join(work, "c"), os.path.join(site, tree))
     data = os.path.join(site, "data")
     os.makedirs(data, exist_ok=True)
@@ -647,7 +782,7 @@ def main():
     a = ap.parse_args()
     r = load_recipe(a.recipe)
     work = os.path.abspath(a.work or os.path.join(setting("WORK", "utsushi-work"), r["id"]))
-    os.makedirs(work, exist_ok=True)
+    mark_work(work)
     print(f"recipe {r['id']}: {r.get('title', '')} ({r.get('status', 'untested')}); work directory {work}")
     if r.get("status") != "tested":
         print("note: this recipe hasn't been tested end to end: expect to finish it by hand")

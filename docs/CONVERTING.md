@@ -70,7 +70,10 @@ The example is Duke Nukem 3D's shareware episode, whose licence lets it be passe
 
 To run only some stages, use `--from` and `--to`, e.g. `--from page` after changing the page. Each
 stage's output stays in the work directory: `./utsushi-work/<recipe id>/` by default, or `--work DIR`,
-or `UTSUSHI_WORK=DIR`. That directory holds the game's files, so it is git-ignored.
+or `UTSUSHI_WORK=DIR`. That directory holds the game's files and everything made from them, so
+convert.py marks it and writes a `.gitignore` into it (git ignores it wherever it is), and
+`convert/leak_check.py` refuses any file from it. The translated crates under `out/<recipe id>/`
+are marked and ignored the same way. Keep work directories out of anything you publish.
 
 The end of a successful run looks like this:
 

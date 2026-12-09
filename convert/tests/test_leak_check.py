@@ -44,6 +44,10 @@ PLANTS = [
     ("docs/CONVERTING.md", "see issue " + "412 for why", "wording"),
     ("recipes/g/notes.md", "from session" + "_0123456789abcdef", "wording"),
     ("convert/h.py", "write to someone" + "@" + "realmail.org", "email"),
+    # A translated program's wasm, deep in some directory (a work directory left in a subfolder).
+    ("tools/x/utsushi-work/game/site/wasm/g_prog_bg.wasm", b"\0asm\1\0\0\0" + b"\0" * 32, "game"),
+    # A game data file with a Build-engine extension.
+    ("assets/TILES000.ART", b"\1\0\0\0", "game"),
     # A build path inside a binary file.
     ("bin/data.raw", b"\0\1\2" + ("/home/" + "alice/build/x.o").encode() + b"\0", "path"),
     ("bin/data2.raw", b"\0\1\2" + FAKE_ID.encode() + b"\0", "identity"),
@@ -71,6 +75,21 @@ class LeakCheck(unittest.TestCase):
                 r = self.run_check(root, ["recipes/x/recipe.toml", rel])
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn(f": {kind}:", r.stdout)
+
+    def test_marked_directories_fail_at_any_depth(self):
+        """Anything under a directory convert.py marked (a work directory, out/<id>/), however deep,
+        including files with harmless names and contents."""
+        with tempfile.TemporaryDirectory() as root:
+            write(root, "recipes/x/recipe.toml", RECIPE)
+            write(root, "a/b/work/.utsushi-work", "marker\n")
+            write(root, "a/b/work/c/GAME/readme.txt", "hello\n")
+            write(root, "out/game/.utsushi-convert", "marker\n")
+            write(root, "out/game/exe/src/lib.rs", "mod generated;\n")
+            files = ["recipes/x/recipe.toml", "a/b/work/c/GAME/readme.txt", "out/game/exe/src/lib.rs"]
+            r = self.run_check(root, files)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("a/b/work/c/GAME/readme.txt: game: inside a convert.py work or translation directory (a/b/work)", r.stdout)
+            self.assertIn("out/game/exe/src/lib.rs: game: inside a convert.py work or translation directory (out/game)", r.stdout)
 
     def test_clean_tree_passes(self):
         with tempfile.TemporaryDirectory() as root:

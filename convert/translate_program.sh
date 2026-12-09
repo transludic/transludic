@@ -55,6 +55,8 @@ add_member() {
   [ "$WS" = "$T/Cargo.toml" ] || m=${m#out/$D/}
   grep -q "\"$m\"" "$WS" || sed -i "s|^members = \[|members = [\n  \"$m\",|" "$WS"
 }
+# tc's time and memory in its log, where GNU time is installed.
+TIME=(); [ -x /usr/bin/time ] && TIME=(/usr/bin/time -f "tc: %es %MKB")
 stems=(); deps=""; jobs_=(); x64=0
 # The stem names a crate: lowercase, and dots or dashes (ioquake3.x86_64.exe) become _.
 stem_of() { local s; s=$(basename "$1"); s=${s%.*}; echo "$s" | tr 'A-Z.-' 'a-z__'; }
@@ -93,7 +95,10 @@ EOT
   # address per line), e.g. targets of call tables it doesn't recognise.
   entries=(); [ -f "$LDIR/$stem.entries" ] && entries=(--entry-points-file "$LDIR/$stem.entries")
   # Modules translate in parallel.
-  (cd "$T" && /usr/bin/time -f "tc: %es %MKB" $TC --exe "$LDIR/$file" --layout "$LAYOUT" \
+  # A module's file: absolute, or relative to the layout's directory.
+  case $file in /*) src=$file ;; *) src=$LDIR/$file ;; esac
+  [ -f "$src" ] || { echo "translate_program.sh: no module file $src (layout line: $file $winpath)"; exit 1; }
+  (cd "$T" && "${TIME[@]}" $TC --exe "$src" --layout "$LAYOUT" \
       --out "out/$D/$stem" --scan-memory --functions $FMT "${entries[@]}" "$@" > "$LOGS/prog-$P-$stem.tc.log" 2>&1) &
   jobs_+=("$!")
   stems+=("$stem"); deps+="${P}_$stem = { path = \"../$stem\" }"$'\n'

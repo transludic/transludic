@@ -7,7 +7,7 @@ id = "duke3d-shareware"
 title = "Duke Nukem 3D (shareware 1.3D)"
 # tested: converted from a fresh clone with docs/CONVERTING.md and played into the first level.
 status = "tested"
-tested = "2026-12-08: fresh clone, convert/convert.sh, E1L1 reached in headless Chrome"
+tested = "2026-12-08: fresh clone, convert/convert.py, E1L1 reached in headless Chrome (also on a return visit and offline)"
 platform = "dos"
 
 [source]
