@@ -10,6 +10,7 @@
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! Image files as D3DX reads them: Wine's d3dx_image (dlls/d3dx9_36/d3dx_helpers.c
 //! d3dx_image_init, d3dx_image_get_pixels; util.c d3dximage_info_from_d3dx_image).
@@ -33,6 +34,7 @@
 use super::pixel::{self, Id, Px};
 use crate::faked::faked;
 
+// provenance-begin: wine-data/fact include/d3dx9tex.h D3DXIMAGE_FILEFORMAT, D3DRESOURCETYPE
 pub(super) const D3DXERR_INVALIDDATA: u32 = 0x8876_0b59;
 const E_NOTIMPL: u32 = 0x8000_4001;
 pub(super) const E_FAIL: u32 = 0x8000_4005;
@@ -57,7 +59,9 @@ pub(super) enum Rtype {
     Volume = 4,
     Cube = 5,
 }
+// provenance-end
 
+// provenance: wine-port dlls/d3dx9_36/d3dx9_private.h struct d3dx_image (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine's struct d3dx_image: the pixels from the first one D3DX reads, every mip level of each
 /// layer (cube face) in turn.
 pub(super) struct Image {
@@ -96,6 +100,7 @@ pub(super) fn next_mip(s: [u32; 3]) -> [u32; 3] {
     s.map(|v| (v >> 1).max(1))
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c d3dx_calculate_layer_pixels_size (lines 529-555) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_calculate_layer_pixels_size (uint32 arithmetic).
 pub(super) fn layer_size(id: Id, size: [u32; 3], mips: u32) -> u32 {
     let d = pixel::desc(id);
@@ -111,6 +116,7 @@ pub(super) fn layer_size(id: Id, size: [u32; 3], mips: u32) -> u32 {
 
 // ---- DDS ----
 
+// provenance-begin: wine-data/fact dlls/d3dx9_36/d3dx_helpers.c DDS defines
 const DDS_PF_ALPHA: u32 = 0x1;
 const DDS_PF_ALPHA_ONLY: u32 = 0x2;
 const DDS_PF_FOURCC: u32 = 0x4;
@@ -123,12 +129,14 @@ const DDS_DEPTH: u32 = 0x80_0000;
 const DDS_CAPS2_CUBEMAP: u32 = 0x200;
 const DDS_CAPS2_CUBEMAP_ALL_FACES: u32 = 0xfc00;
 const DDS_HEADER_SIZE: usize = 128;
+// provenance-end
 const DDS_PALETTE_SIZE: usize = 1024;
 
 const fn cc(s: &[u8; 4]) -> u32 {
     u32::from_le_bytes(*s)
 }
 
+// provenance: wine-data dlls/d3dx9_36/d3dx_helpers.c dds_pixel_formats[] (lines 240-307) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c dds_pixel_formats: (flags, fourcc, bpp, rmask, gmask,
 /// bmask, amask) and the format. The BC4/BC5 fourccs are d3dx10+ formats with no D3DFORMAT:
 /// Wine reads them and then fails d3dximage_info_from_d3dx_image (D3DXERR_INVALIDDATA), what
@@ -225,6 +233,7 @@ fn from_dds_pixel_format(pf: [u32; 7]) -> Option<Id> {
     None
 }
 
+// provenance-begin: wine-port dlls/d3dx9_36/d3dx_helpers.c d3dx_initialize_image_from_dds (lines 1173-1305) (LGPL-2.1-or-later)
 /// The PALETTEENTRY[256] at `at` (zeros past the end).
 fn palette_at(data: &[u8], at: usize) -> Vec<[u8; 4]> {
     (0..256usize)
@@ -316,9 +325,11 @@ fn from_dds(data: &[u8], starting_mip: u32, info_only: bool) -> Result<Image, u3
         palette,
     })
 }
+// provenance-end
 
 // ---- TGA ----
 
+// provenance-begin: wine-data/fact dlls/d3dx9_36/d3dx_helpers.c TGA defines
 const TGA_IMAGETYPE_COLORMAPPED: u8 = 1;
 const TGA_IMAGETYPE_TRUECOLOR: u8 = 2;
 const TGA_IMAGETYPE_GRAYSCALE: u8 = 3;
@@ -326,6 +337,7 @@ const TGA_IMAGETYPE_MASK: u8 = 7;
 const TGA_IMAGETYPE_RLE: u8 = 8;
 const TGA_IMAGE_RIGHTTOLEFT: u8 = 0x10;
 const TGA_IMAGE_TOPTOBOTTOM: u8 = 0x20;
+// provenance-end
 const TGA_HEADER_SIZE: usize = 18;
 
 // provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [tga reader] (LGPL-2.1-or-later)
@@ -653,6 +665,7 @@ fn bmp_decode(data: &[u8], packed: bool, decode: bool) -> Result<Wic, u32> {
             BI_BITFIELDS if size == 64 => (0, Read::Unsupported, None),
             BI_BITFIELDS => {
                 let m = [40, 44, 48, 52].map(|o| le32(&bih, o));
+                // provenance: wine-data dlls/windowscodecs/bmpdecode.c bitfields_formats[] (lines 779-787) (LGPL-2.1-or-later)
                 #[rustfmt::skip]
                 let table: [(u32, [u32; 4], Read, Id); 6] = [
                     (16, [0x7c00, 0x3e0, 0x1f, 0], Read::Plain, B5G5R5X1),
@@ -661,6 +674,7 @@ fn bmp_decode(data: &[u8], packed: bool, decode: bool) -> Result<Wic, u32> {
                     (32, [0xff0000, 0xff00, 0xff, 0xff000000], Read::Plain, B8G8R8A8),
                     (32, [0xff000000, 0xff0000, 0xff00, 0xff], Read::AbgrAsBgr, B8G8R8X8),
                     (32, [0xff, 0xff00, 0xff0000, 0], Read::Rgb8, B8G8R8X8),
+                // provenance-begin: wine-port dlls/windowscodecs/bmpdecode.c BmpDecoder_ReadHeaders (lines 803-1010), BmpFrameDecode_CopyPalette (204-~260), BmpFrameDecode_Read* (362-777) (LGPL-2.1-or-later)
                 ];
                 match table
                     .iter()
@@ -890,6 +904,7 @@ fn bmp_decode(data: &[u8], packed: bool, decode: bool) -> Result<Wic, u32> {
     Ok(wic)
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c convert_dib_to_bmp (lines 1307-1374) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c convert_dib_to_bmp: a BITMAPFILEHEADER in front of a
 /// DIB, or None when the data doesn't start with a known header size.
 fn dib_to_bmp(data: &[u8]) -> Option<Vec<u8>> {
@@ -937,6 +952,7 @@ fn dib_to_bmp(data: &[u8]) -> Option<Vec<u8>> {
 
 // ---- PNG (libpng.c over the png crate) ----
 
+// provenance: wine-informed dlls/windowscodecs/libpng.c png_decoder_initialize (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/windowscodecs/libpng.c png_decoder_initialize: the frame libpng gives with
 /// Wine's transformations. libpng decodes the whole image there, so a broken file is
 /// WINCODEC_ERR_UNKNOWNIMAGEFORMAT even for D3DXGetImageInfoFromFileInMemory.
@@ -1033,6 +1049,7 @@ fn png_decode(data: &[u8]) -> Result<Wic, u32> {
                     ),
                     ColorType::GrayscaleAlpha => {
                         let v = sample(row, x.wrapping_mul(2));
+                // provenance-end
                         (v, v, v, sample(row, x.wrapping_mul(2).wrapping_add(1)))
                     }
                     ColorType::Rgb => {
@@ -1212,6 +1229,7 @@ enum Sig {
     Wmp,
 }
 
+// provenance: wine-data dlls/d3dx9_36/d3dx_helpers.c file_format_signatures (lines 1071-1115) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c file_format_signatures.
 fn signature(data: &[u8]) -> Option<Sig> {
     const SIGS: &[(&[u8], Sig)] = &[
@@ -1236,6 +1254,7 @@ fn signature(data: &[u8]) -> Option<Sig> {
         .map(|(_, f)| *f)
 }
 
+// provenance: wine-informed dlls/d3dx9_36/d3dx_helpers.c d3dx_initialize_image_from_wic + image_is_argb (lines 1376-1606) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_initialize_image_from_wic and
 /// d3dx_image_wic_frame_decode (with image_is_argb for 32bpp BMPs).
 fn from_wic(data: &[u8], iff: Iff, info_only: bool) -> Result<Image, u32> {
@@ -1300,6 +1319,7 @@ fn from_wic(data: &[u8], iff: Iff, info_only: bool) -> Result<Image, u32> {
     Ok(img)
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c d3dx_image_init (lines 1845-1906) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_image_init (d3dx9's flags). `info_only`:
 /// D3DX_IMAGE_INFO_ONLY, the pixels aren't decoded.
 pub(super) fn init(data: &[u8], starting_mip: u32, info_only: bool) -> Result<Image, u32> {
@@ -1333,6 +1353,7 @@ pub(super) fn init(data: &[u8], starting_mip: u32, info_only: bool) -> Result<Im
 }
 
 impl Image {
+    // provenance: wine-port dlls/d3dx9_36/util.c d3dximage_info_from_d3dx_image (lines 204-243) (LGPL-2.1-or-later)
     /// Wine: dlls/d3dx9_36/util.c d3dximage_info_from_d3dx_image (None: Wine's FALSE).
     pub fn info(&self) -> Option<Info> {
         let format = match self.format {
@@ -1352,6 +1373,7 @@ impl Image {
         ])
     }
 
+    // provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c d3dx_image_get_pixels (lines 1914-1955) (LGPL-2.1-or-later)
     /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_image_get_pixels: `layer`'s level `mip`, as
     /// pixels spanning the whole level (E_FAIL past the image's levels or layers).
     pub fn pixels(&self, layer: u32, mip: u32) -> Result<Px, u32> {

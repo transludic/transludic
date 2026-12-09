@@ -1,0 +1,12 @@
+# win32/winapi/src/gdi32/text.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/text.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["stock_logfont", "textmetric_a", "GetTextFaceA", "ext_text_out", "outline_fields", "outline_metrics", "enum_entry", "bitmap_enum_entry", "enum_fonts", "selection_names_and_widths_as_wine", "outline_metrics_and_objects_as_wine", "put_field"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/font.c"]
+introduced_by = ["e84c6710"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; judgement: lean b PARTIAL (enum_entry = win32u/font.c get_face_enum_data)"

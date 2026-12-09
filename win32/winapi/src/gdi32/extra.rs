@@ -1,5 +1,6 @@
 //! gdi32 functions Unreal's Window.dll and WinDrv.dll use: object creation for their
 //! windows (brushes, bitmaps, fonts) and the DIB section SoftDrv renders into.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 

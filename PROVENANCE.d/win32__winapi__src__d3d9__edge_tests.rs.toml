@@ -1,0 +1,12 @@
+# win32/winapi/src/d3d9/edge_tests.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3d9/edge_tests.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["fvf_to_declaration", "set_fvf_declarations", "private_data", "validate_device", "resource_priority"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/d3d9/tests/device.c [fvf_to_decl_tests]", "dlls/d3d9/tests/device.c test_fvf_decl_management (lines 844-~905)", "dlls/d3d9/tests/device.c test_private_data (lines 8824-~8970)", "wine-12.0-rc1 dlls/d3d9/tests/device.c test_filter, test_resource_priority", "wine-12.0-rc1 dlls/d3d9/tests/visual.c"]
+introduced_by = ["936da2c0"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit; mutants-fixes adds validate_device, resource_priority"

@@ -1,3 +1,4 @@
+// provenance-begin: wine-data/fact dlls/d3dx9_36/effect.c, include/d3dx9effect.h (D3DX_SDK_VERSION conditionals) (borderline: see plans/PROVENANCE_INVENTORY.md)
 //! The D3DX_SDK_VERSION conditionals of Wine's d3dx9 (wine-12.0-rc1; every d3dx9_NN is built
 //! from dlls/d3dx9_36 with -DD3DX_SDK_VERSION=NN) as a table, to show which versions behave
 //! as d3dx9_27 (winapi::DLL_ALIASES).
@@ -138,3 +139,4 @@ fn alias_list() {
         assert_eq!(crate::winapi_dll(own), own);
     }
 }
+// provenance-end

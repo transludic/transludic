@@ -1,0 +1,12 @@
+# win32/winapi/src/comdlg32.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/comdlg32.rs"
+class = "wine-data/fact"
+scope = "partial"
+functions = ["unimplemented_call! stubs"]
+licence = "none (interface facts)"
+upstream = ["wine-12.0-rc1 dlls/comdlg32/comdlg32.spec"]
+introduced_by = ["54d61270"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "stubs generated from Wine's .spec argument lists (54d61270's message)"

@@ -1,6 +1,7 @@
 //! Wide-character (W) file, directory and environment functions, plus the attribute, move
 //! and time functions the A side was missing. Paths go through resolve_path like the A
 //! versions: the initial host cwd is C:\.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::io::{Seek, SeekFrom};
 
@@ -470,6 +471,7 @@ fn system_time(local: bool) -> [u16; 8] {
     let (secs, ms) = (ms.div_euclid(1000), ms.rem_euclid(1000) as u16);
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
+    // provenance-begin: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") civil_from_days (LicenseRef-PublicDomain)
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -479,6 +481,7 @@ fn system_time(local: bool) -> [u16; 8] {
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    // provenance-end
     let year = yoe + era * 400 + (month <= 2) as i64;
     let dow = (days + 4).rem_euclid(7); // 1970-01-01 was a Thursday
     [

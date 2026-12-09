@@ -1,0 +1,12 @@
+# win32/winapi/src/imagehlp.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/imagehlp.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["map_and_load_at", "pe_bytes", "image_load_unload"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/imagehlp/access.c MapAndLoad (lines 132-208)", "dlls/imagehlp/tests/image.c bin (lines ~100-140) and test_image_load (lines ~560-625)"]
+introduced_by = ["da2be217"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"
