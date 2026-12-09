@@ -3024,6 +3024,7 @@ pub fn show(ctx: &mut Context, frame: Frame) {
     }
 }
 
+// provenance: wine-informed dlls/wined3d/swapchain.c wined3d_swapchain_set_palette (LGPL-2.1-or-later)
 /// The screen's palette changed, or which objects are the screen (issue 503: P8 primaries and
 /// back buffers convert through it, textures through `set_palette`'s).
 pub fn set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]) {

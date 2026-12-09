@@ -1007,6 +1007,7 @@ pub mod IDirectDrawSurface4 {
         };
         if added {
             surface_addref(a);
+            refresh_screen_objects();
         }
         // A Z-buffer attached to the device's render target becomes its depth buffer.
         let (zcaps, aobj) = surf(a).map_or((0, 0), |x| (x.caps, x.obj));
@@ -1642,13 +1643,35 @@ pub mod IDirectDrawPalette {
         };
         // Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries (the primary's palette: the
         // front buffer is shown again in the new colors).
-        if this == lock().screen_palette {
+        // The screen's palette converts the primary chain; a texture showing this palette (the
+        // screen's too, possibly) takes the new colors as its texture palette (issue 503).
+        let (screen, textured) = {
+            let st = lock();
+            let screen = this == st.screen_palette;
+            let textured = st
+                .surfaces
+                .iter()
+                .any(|(&s, x)| x.palette == this && s != st.primary && !screen_chain(&st, s));
+            (screen, textured)
+        };
+        if screen {
             screen_palette_changed(ctx, &p);
-        } else {
+        }
+        if textured || !screen {
+            let mut st = d3d9::lock();
+            st.palettes.insert(0, p);
+            drop(st);
             backend::set_palette(&p);
         }
         DD_OK
     }
+}
+
+/// Whether `s` is the primary or one of its back buffers.
+fn screen_chain(st: &State, s: u32) -> bool {
+    st.surfaces
+        .get(&st.primary)
+        .is_some_and(|p| p.attached.contains(&s))
 }
 
 /// IDirectDrawClipper: 9 methods (windowed programs clip to their window; accepted and

@@ -836,6 +836,9 @@ fn free_surface(ctx: &mut Context, this: u32) {
             st.primary = 0;
             st.screen_palette = 0;
         }
+        // No screen: no screen palette (issue 503's slot is cleared, not left on stale objects).
+        d3d9::lock().screen_palette = None;
+        backend::set_screen_palette(&[[0; 4]; 256], &[]);
         crate::user32::clear_ddraw_primary();
     }
     let mut gone = vec![this];
@@ -1216,6 +1219,41 @@ pub fn present(ctx: &mut Context, rt: u32) {
 /// at its next Flip; a front buffer drawn into directly (the Dark Engine's menus) is shown
 /// again through `primary_written`, at most as often as its writes are. The screen has no
 /// alpha: peFlags are flags there (PC_NOCOLLAPSE...), so the entries are made opaque.
+/// The primary chain's d3d9 objects, the ones the screen palette converts.
+fn screen_objects() -> Vec<u32> {
+    let primary = lock().primary;
+    surf(primary)
+        .map(|p| {
+            std::iter::once(primary)
+                .chain(p.attached)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(surf)
+        .map(|s| s.obj)
+        .collect()
+}
+
+// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_set_palette (LGPL-2.1-or-later)
+/// The primary chain changed (a back buffer attached): the screen palette converts the chain
+/// as it is now.
+pub fn refresh_screen_objects() {
+    let objs = screen_objects();
+    let entries = {
+        let mut st = d3d9::lock();
+        let Some((entries, old)) = st.screen_palette.as_mut() else {
+            return;
+        };
+        if *old == objs {
+            return;
+        }
+        old.clone_from(&objs);
+        *entries
+    };
+    backend::set_screen_palette(&entries, &objs);
+}
+
 pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
     let mut opaque = *entries;
     for e in opaque.iter_mut() {
@@ -1231,11 +1269,7 @@ pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
     // The screen's palette converts the primary chain only; a texture's palette stays its own
     // (Wine: dlls/ddraw/surface.c ddraw_surface_set_palette sets the swapchain's palette for a
     // primary, wined3d_swapchain_set_palette; issue 503).
-    let objs: Vec<u32> = chain
-        .iter()
-        .filter_map(|s| surf(*s))
-        .map(|s| s.obj)
-        .collect();
+    let objs = screen_objects();
     backend::set_screen_palette(&opaque, &objs);
     d3d9::lock().screen_palette = Some((opaque, objs));
     for s in &chain {

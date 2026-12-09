@@ -299,7 +299,11 @@ fn palettized_primary_and_screen_palette() {
             );
             assert_eq!(IDirectDrawSurface4::SetPalette(&mut ctx, tex, other), DD_OK);
             assert_eq!(d3d9::lock().screen_palette.clone().unwrap(), screen);
-            assert_eq!(d3d9::lock().palettes[&0][0], [1, 2, 3, 0], "the texture palette, as set");
+            assert_eq!(
+                d3d9::lock().palettes[&0][0],
+                [1, 2, 3, 0],
+                "the texture palette, as set"
+            );
         },
     );
 }
