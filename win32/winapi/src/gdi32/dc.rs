@@ -37,6 +37,12 @@ pub struct DC {
     pub bk_color: u32,
     pub bk_mode: i32,
     pub text_align: u32,
+    /// SetTextCharacterExtra's spacing, and SetTextJustification's extra pixels for each break
+    /// character with the remainder spread one by one over the first breaks. Wine: win32u/dc.c
+    /// set_initial_dc_state (all 0), font.c NtGdiSetTextJustification.
+    pub char_extra: i32,
+    pub break_extra: i32,
+    pub break_rem: i32,
     /// The window a window DC (GetDC, BeginPaint) draws into: drawing marks its pixels dirty.
     pub hwnd: u32,
     /// The mapping mode and the window/viewport origins and extents (mapping.rs).
@@ -45,6 +51,9 @@ pub struct DC {
     pub display: bool,
     /// The miter limit (Wine: dlls/win32u/dc.c set_initial_dc_state, 10.0).
     pub miter_limit: f32,
+    /// SetStretchBltMode's mode, which StretchBlt shrinks by (Wine: dlls/win32u/dc.c
+    /// set_initial_dc_state, BLACKONWHITE).
+    pub stretch_mode: i32,
 }
 
 impl DC {
@@ -60,10 +69,14 @@ impl DC {
             bk_color: 0xffffff,
             bk_mode: super::text::OPAQUE,
             text_align: 0,
+            char_extra: 0,
+            break_extra: 0,
+            break_rem: 0,
             hwnd: 0,
             mapping: super::Mapping::default(),
             display: false,
             miter_limit: 10.0,
+            stretch_mode: super::BLACKONWHITE,
         }
     }
 

@@ -181,7 +181,7 @@ fn dinput_accelerated_moves_are_exact() {
         concat!(module_path!(), "::dinput_accelerated_moves_are_exact"),
         || {
             // SAFETY: this test's own process, before anything reads the environment.
-            unsafe { std::env::set_var("THESEUS_DINPUT_ACCEL", "0.05") };
+            unsafe { envvar::set_var("THESEUS_DINPUT_ACCEL", "0.05") };
             let _ctx = context();
             window(640, 480);
             crate::user32::state().input.borrow_mut().mouse.dinput = true;

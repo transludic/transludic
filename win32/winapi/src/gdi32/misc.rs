@@ -131,12 +131,6 @@ pub fn GetPixel(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32) -> u32 {
     stub!(0xffff_ffffu32)
 }
 
-/// SetStretchBltMode: the previous mode, BLACKONWHITE (1); blits don't use it.
-#[win32_derive::dllexport]
-pub fn SetStretchBltMode(_ctx: &mut Context, _hdc: HDC, _mode: i32) -> i32 {
-    1
-}
-
 /// The system palette's use, process-wide (Wine keeps one SystemPaletteUse): SYSPAL_STATIC
 /// (1) at first.
 static SYSTEM_PALETTE_USE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);

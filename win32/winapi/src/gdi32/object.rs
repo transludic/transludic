@@ -77,7 +77,11 @@ pub struct BITMAP {
 // Wine: dlls/win32u/bitmap.c BITMAP_GetObject (a DDB: bmBits NULL, rows 2-byte aligned) and
 // dlls/win32u/dib.c DIB_GetObject (a DIB section: its bits, rows 4-byte aligned, biHeight as
 // a positive number). A buffer smaller than a BITMAP gets nothing (0).
-fn bitmap_object(bitmap: &crate::bitmap_format::Bitmap, count: u32, out: u32) -> (u32, Vec<u8>) {
+pub(crate) fn bitmap_object(
+    bitmap: &crate::bitmap_format::Bitmap,
+    count: u32,
+    out: u32,
+) -> (u32, Vec<u8>) {
     const BITMAP_SIZE: u32 = 24;
     const DIBSECTION_SIZE: u32 = 84;
     if out == 0 {
@@ -342,7 +346,7 @@ pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
 static SELECTED_PALETTES: std::sync::Mutex<Vec<(HDC, HGDIOBJ)>> = std::sync::Mutex::new(Vec::new());
 
 /// DEFAULT_PALETTE: the 20 static colors.
-fn default_palette() -> HGDIOBJ {
+pub(crate) fn default_palette() -> HGDIOBJ {
     static DEFAULT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let raw = *DEFAULT.get_or_init(|| {
         const STATIC: [u32; 20] = [

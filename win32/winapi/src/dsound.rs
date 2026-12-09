@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// gains_3d follows Wine's DSOUND_Calc3DBuffer; the rest is this project's. See NOTICE and
+// doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/dsound/sound3d.c:
+//   Copyright 1998 Marcus Meissner
+//   Copyright 1998 Rob Riggs
+//   Copyright 2000-2001 TransGaming Technologies, Inc.
+//   Copyright 2002-2003 Rok Mandeljc <rok.mandeljc@gimb.org>
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! DirectSound, backed by a software mixer.
 //!
 //! Apps expect many independent sound buffers playing at once, each with its
@@ -35,7 +47,7 @@ use crate::{
 /// Set THESEUS_DSOUND_WAV to a path to dump the mixed output there, for
 /// checking what the mixer actually produced.
 fn wav_debug_path() -> Option<String> {
-    std::env::var("THESEUS_DSOUND_WAV").ok()
+    envvar::var("THESEUS_DSOUND_WAV").ok()
 }
 
 /// Host mix rate, in stereo i16.
@@ -192,6 +204,7 @@ fn angle(a: [f32; 3], b: [f32; 3]) -> f32 {
     (dot(a, b) / m).clamp(-1.0, 1.0).acos()
 }
 
+// provenance: wine-port dlls/dsound/sound3d.c [DSOUND_Calc3DBuffer] (LGPL-2.1-or-later)
 /// The left and right amplitude factors a 3D buffer's position gives it (on top of its own
 /// volume, its pan unused), or None with 3D processing disabled (its volume and pan as set).
 fn gains_3d(p: &Params3d, l: &Listener3d, mute_at_max: bool) -> Option<(f32, f32)> {
@@ -1514,9 +1527,40 @@ pub mod IDirectSound {
         ]
     );
 
+    /// IUnknown and IDirectSound give the object itself, IDirectSound8 only on an object made by
+    /// DirectSoundCreate8 (its vtable is dsound8's); E_NOINTERFACE for IDirectSound8 on a
+    /// DirectSoundCreate object is Wine's answer, not a fake. Anything else is refused (logged).
+    // provenance: wine-informed dlls/dsound/dsound.c IUnknownImpl_QueryInterface (LGPL-2.1-or-later)
+    // Wine: dlls/dsound/dsound.c:611-634 IUnknownImpl_QueryInterface (has_ds8)
     #[win32_derive::dllexport]
-    pub fn QueryInterface(ctx: &mut Context, _this: u32, riid: u32, ppv: u32) -> u32 {
-        no_interface(ctx, "IDirectSound", riid, ppv)
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        const E_NOINTERFACE: u32 = 0x8000_4002;
+        if ppv == 0 {
+            return 0x8007_0057; // E_INVALIDARG
+        }
+        let Some(g) =
+            crate::guest::bytes(&ctx.memory, riid, 16).and_then(|b| <[u8; 16]>::try_from(b).ok())
+        else {
+            return no_interface(ctx, "IDirectSound", riid, ppv);
+        };
+        match crate::faked::guid_name(&g) {
+            Some("IID_IUnknown" | "IID_IDirectSound") => {}
+            Some("IID_IDirectSound8") => {
+                let ds8_vtable =
+                    unsafe { *std::ptr::addr_of!(crate::dsound8::IDirectSound8::VTABLE) };
+                let has_ds8 = ds8_vtable != 0
+                    && crate::guest::bytes(&ctx.memory, this, 4)
+                        .is_some_and(|b| b == ds8_vtable.to_le_bytes());
+                if !has_ds8 {
+                    ctx.memory.write::<u32>(ppv, 0);
+                    return E_NOINTERFACE;
+                }
+            }
+            _ => return no_interface(ctx, "IDirectSound", riid, ppv),
+        }
+        AddRef(ctx, this);
+        ctx.memory.write::<u32>(ppv, this);
+        DS_OK
     }
 
     #[win32_derive::dllexport]
@@ -1908,7 +1952,7 @@ pub mod IDirectSoundBuffer {
                         },
                         crate::dsound8::IDirectSound3DListener::EXPORTS,
                     ))
-                .then(|| crate::dsound8::IDirectSound3DListener::new(ctx))
+                .then(|| crate::dsound8::IDirectSound3DListener::new(ctx, this))
             }
             _ => None,
         };
@@ -1942,10 +1986,23 @@ pub mod IDirectSoundBuffer {
             // The primary buffer is the device's: released to 0 it stays, and an AddRef
             // after that counts from 0 again (Wine: dlls/dsound/primary.c
             // PrimaryBufferImpl_Release, which only drops the device's reference count).
-            if buffer.refs > 0 || buffer.primary {
+            // A buffer whose IDirectSound3DBuffer is still referenced lives on (Wine's
+            // numIfaces: buffer.c IDirectSoundBufferImpl_Release, sound3d.c:419-430).
+            if buffer.refs > 0
+                || buffer.primary
+                || crate::dsound8::IDirectSound3DBuffer::holds(this)
+            {
                 return buffer.refs;
             }
         }
+        destroy(ctx, &mut state, this);
+        0
+    }
+
+    // provenance: wine-informed dlls/dsound/sound3d.c IDirectSound3DBufferImpl_Release (LGPL-2.1-or-later)
+    /// The last of `this`'s interfaces is released: it goes, with its 3D interface.
+    fn destroy(ctx: &mut Context, state: &mut State, this: u32) {
+        crate::dsound8::IDirectSound3DBuffer::forget(this);
         if let Some(buffer) = state.buffers.remove(&this) {
             if crate::bot::on() {
                 let mut released = RELEASED
@@ -1979,7 +2036,19 @@ pub mod IDirectSoundBuffer {
                 state.heap().free(&mut ctx.memory, buffer.addr);
             }
         }
-        0
+    }
+
+    /// `this`'s IDirectSound3DBuffer was released to 0: the buffer goes too if its own count is
+    /// 0 already (sound3d.c:419-430).
+    pub(crate) fn destroy_if_released(ctx: &mut Context, this: u32) {
+        let mut state = lock();
+        if state
+            .buffers
+            .get(&this)
+            .is_some_and(|b| b.refs == 0 && !b.primary)
+        {
+            destroy(ctx, &mut state, this);
+        }
     }
 
     #[win32_derive::dllexport]
