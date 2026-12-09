@@ -130,6 +130,7 @@ pub fn SetROP2(_ctx: &mut Context, hdc: HDC, rop2: R2) -> i32 {
 /// its truth table over pen bit P and destination bit D (bit 2P+D): Wine's table of the 16
 /// ROP2s (dlls/win32u/dibdrv/objects.c, the comment above rop2_and_array, and
 /// calc_and_xor_masks). The alpha byte stays opaque, as COLORREF::to_pixel's.
+// provenance: wine-data dlls/win32u/dibdrv/objects.c rop2_and_array, rop2_xor_array (the ROP2 truth table) (LGPL-2.1-or-later)
 fn rop2_pixel(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
     let t = (rop2 as u32).wrapping_sub(1) & 0xf;
     let bit = |p: u8, d: u8| -> u8 {
@@ -177,6 +178,7 @@ fn first_true(mut a: i128, mut b: i128, pred: impl Fn(i128) -> bool) -> i128 {
 /// points). Divergence: Wine breaks ties by its octant bias (objects.c get_bias); this rounds
 /// half down in every octant, so a line through an exact midpoint may take the other of its two
 /// pixels there.
+// provenance: wine-informed dlls/win32u/dibdrv/objects.c solid_pen_line, bres_line_with_bias, clip_line
 fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl FnMut(i64, i64)) {
     let (x0, y0) = (from.x as i128, from.y as i128);
     let (dx, dy) = (
@@ -267,6 +269,7 @@ fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl Fn
     }
 }
 
+// provenance: wine-informed dlls/gdi32/painting.c LineTo, dlls/win32u/dibdrv/objects.c solid_pen_line
 #[win32_derive::dllexport]
 pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     let mut state = gdi32::lock();
@@ -345,6 +348,7 @@ mod line_tests {
     /// The ROP2 modes as Wine's table of them (dlls/win32u/dibdrv/objects.c, above
     /// rop2_and_array): COPYPEN is P, XORPEN P ^ D, NOT ~D, BLACK 0, WHITE 1, NOP D,
     /// MASKPEN P & D, MERGEPEN P | D, NOTCOPYPEN ~P.
+    // provenance: wine-data dlls/win32u/dibdrv/objects.c (the ROP2 table's comment) (LGPL-2.1-or-later)
     #[test]
     fn rop2_modes() {
         let (p, d) = ([0xf0, 0x0f, 0xff, 0xff], [0xcc, 0xcc, 0x00, 0x12]);

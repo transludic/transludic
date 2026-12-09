@@ -534,6 +534,7 @@ pub mod IDirectInputDevice8 {
     /// HRESULT (LPDIDEVICEOBJECTINSTANCEA pdidoi; DWORD dwObj; DWORD dwHow)
     // Wine: dlls/dinput/ansi.c dinput_device_a_GetObjectInfo (-> device.c
     // dinput_device_GetObjectInfo), as IDirectInputDevice's
+    // provenance: wine-informed dlls/dinput/ansi.c dinput_device_a_GetObjectInfo
     #[win32_derive::dllexport]
     pub fn GetObjectInfo(ctx: &mut Context, this: u32, pdidoi: u32, dwObj: u32, dwHow: u32) -> u32 {
         note("IDirectInputDevice8::GetObjectInfo");

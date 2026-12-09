@@ -337,6 +337,7 @@ pub fn signal(ctx: &mut Context, sig: i32, handler: u32) -> u32 {
 /// gets the _FPE_ code too), and execution continues (EXCEPTION_CONTINUE_EXECUTION, -1);
 /// SIG_IGN continues without a call; otherwise EXCEPTION_CONTINUE_SEARCH (0). (Wine also points
 /// _pxcptinfoptrs at the exception for the handler's duration; not here.)
+// provenance: wine-port dlls/msvcrt/except.c msvcrt_exception_filter (LGPL-2.1-or-later)
 pub(super) fn exception_filter(ctx: &mut Context, ptrs: u32) -> i32 {
     const CONTINUE_SEARCH: i32 = 0;
     const CONTINUE_EXECUTION: i32 = -1;

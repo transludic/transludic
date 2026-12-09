@@ -5,6 +5,7 @@ use crate::user32::{HICON, HWND};
 /// Wine: dlls/shell32/shell32_main.c ShellAboutW shows an About dialog (DialogBoxParamW).
 /// There are no dialogs from shell32 here: FALSE, as when the dialog can't be created,
 /// reported.
+// provenance: wine-informed dlls/shell32/shell32_main.c ShellAboutW
 #[win32_derive::dllexport]
 pub fn ShellAboutW(
     _ctx: &mut Context,

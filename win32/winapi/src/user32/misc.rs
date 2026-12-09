@@ -70,6 +70,7 @@ pub fn SetCapture(_ctx: &mut Context, _hWnd: HWND) -> HWND {
     stub!(HWND::null())
 }
 
+// provenance: wine-informed dlls/user32/winhelp.c WinHelpA
 #[win32_derive::dllexport]
 pub fn WinHelpW(
     _ctx: &mut Context,
@@ -91,6 +92,7 @@ pub fn CheckMenuItem(_ctx: &mut Context, _hMenu: HMENU, _uIDCheckItem: u32, _uCh
 
 pub type LRESULT = i32;
 
+// provenance: wine-informed dlls/user32/menu.c GetMenuItemRect
 #[win32_derive::dllexport]
 pub fn GetMenuItemRect(
     _ctx: &mut Context,

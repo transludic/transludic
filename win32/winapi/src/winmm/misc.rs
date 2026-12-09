@@ -5,6 +5,7 @@ use crate::kernel32::HMODULE;
 /// Wine: dlls/winmm/playsound.c PlaySoundW plays a wave file, resource or alias (a NULL
 /// sound stops the current one). No sound is played here: stopping succeeds (nothing plays),
 /// anything else fails as Wine's does for a sound it can't open (FALSE), reported.
+// provenance: wine-informed dlls/winmm/playsound.c PlaySoundW
 #[win32_derive::dllexport]
 pub fn PlaySoundW(
     _ctx: &mut Context,
