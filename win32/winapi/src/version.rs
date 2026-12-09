@@ -194,7 +194,81 @@ pub fn GetFileVersionInfoA(
     true
 }
 
-/// The root block ("\\": the VS_FIXEDFILEINFO) only; any other path is not found.
+/// One node of a 32-bit version block, at `at` (an offset into `b`): wLength, wValueLength,
+/// wType, and where its value and its children start.
+struct Node {
+    at: usize,
+    length: usize,
+    value_len: usize,
+    text: bool,
+    key_end: usize,
+    value: usize,
+    children: usize,
+}
+
+fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
+}
+
+/// The node at `at`, its key read up to its terminator (VersionInfo32_Value/_Children's
+/// layout: the value DWORD-aligned after the key, the children DWORD-aligned after a value of
+/// wValueLength WCHARs, or bytes for a binary one).
+// provenance: wine-informed dlls/kernelbase/version.c VersionInfo32_Value VersionInfo32_Children
+// Wine: dlls/kernelbase/version.c VersionInfo32_Value, VersionInfo32_Children
+fn node(b: &[u8], at: usize) -> Option<Node> {
+    let length = u16_at(b, at)? as usize;
+    let value_len = u16_at(b, at + 2)? as usize;
+    let text = u16_at(b, at + 4)? != 0;
+    let mut key_end = at + 6;
+    while u16_at(b, key_end)? != 0 {
+        key_end += 2;
+    }
+    let align = |p: usize| at + ((p - at + 3) & !3);
+    let value = align(key_end + 2);
+    let children = value + ((value_len * if text { 2 } else { 1 } + 3) & !3);
+    Some(Node {
+        at,
+        length,
+        value_len,
+        text,
+        key_end,
+        value,
+        children,
+    })
+}
+
+/// The child of `parent` whose key is `key` (case-insensitive), as VersionInfo32_FindChild.
+// provenance: wine-informed dlls/kernelbase/version.c VersionInfo32_FindChild
+// Wine: dlls/kernelbase/version.c VersionInfo32_FindChild
+fn find_child(b: &[u8], parent: &Node, key: &[u16]) -> Option<Node> {
+    let mut at = parent.children;
+    while at < parent.at + parent.length {
+        let child = node(b, at)?;
+        let name = (child.at + 6..child.key_end)
+            .step_by(2)
+            .map(|i| u16_at(b, i).unwrap_or(0));
+        let lower = |c: u16| char::from_u32(c as u32).map_or(c, |c| c.to_ascii_lowercase() as u16);
+        if name.map(lower).eq(key.iter().copied().map(lower)) {
+            return Some(child);
+        }
+        if child.length == 0 {
+            return None;
+        }
+        at += (child.length + 3) & !3;
+    }
+    None
+}
+
+/// VerQueryValueA on a 32-bit (Unicode) version block, as GetFileVersionInfoA returns it: the
+/// path's components (backslashes between them, empty ones skipped; NULL or "" is the root)
+/// name nested children. The value's address and wValueLength come back; a text value is
+/// converted to the code page into the block's second half (pBlock + wLength + 4 + its
+/// offset), its length then the bytes written (0 for an empty one, which leaves
+/// ERROR_INVALID_PARAMETER, as WideCharToMultiByte of nothing). A missing component is FALSE,
+/// ERROR_RESOURCE_TYPE_NOT_FOUND, *puLen 0. A 16-bit (NE) block isn't supported (refused,
+/// registered as faked).
+// provenance: wine-informed dlls/kernelbase/version.c VerQueryValueA VersionInfo32_QueryValue
+// Wine: dlls/kernelbase/version.c VerQueryValueA, VersionInfo32_QueryValue
 #[win32_derive::dllexport]
 pub fn VerQueryValueA(
     ctx: &mut Context,
@@ -203,19 +277,84 @@ pub fn VerQueryValueA(
     lplpBuffer: u32,
     puLen: u32,
 ) -> bool {
-    let sub = ctx.memory.read_str(lpSubBlock);
-    if sub != "\\" {
-        log::warn!("VerQueryValueA({sub:?}): only the root block is supported");
+    if pBlock == 0 {
         return false;
     }
-    // VS_VERSIONINFO: wLength, wValueLength, wType, L"VS_VERSION_INFO\0" (32 bytes), padding to
-    // 4 bytes, then the value.
-    let value_len = ctx.memory.read::<u16>(pBlock + 2) as u32;
-    if value_len == 0 {
+    let Some(head) = crate::guest::bytes(&ctx.memory, pBlock, 6) else {
+        crate::guest::bad_pointer("VerQueryValueA", pBlock);
+        return false;
+    };
+    // VersionInfoIs16: a 16-bit block's key starts where a 32-bit one has its wType.
+    if head.get(4).is_some_and(|&c| c >= b' ') {
+        crate::faked::faked!(
+            "version",
+            "VerQueryValueA: 16-bit (NE) version blocks refused"
+        );
         return false;
     }
-    ctx.memory.write::<u32>(lplpBuffer, pBlock + 40);
-    ctx.memory.write::<u32>(puLen, value_len);
+    let total = u16_at(head, 0).unwrap_or(0) as usize;
+    let Some(b) = crate::guest::bytes(&ctx.memory, pBlock, total).map(<[u8]>::to_vec) else {
+        crate::guest::bad_pointer("VerQueryValueA", pBlock);
+        return false;
+    };
+    let path: Vec<u8> = if lpSubBlock == 0 {
+        Vec::new()
+    } else {
+        (lpSubBlock..)
+            .map_while(|a| crate::guest::bytes(&ctx.memory, a, 1).and_then(|c| c.first().copied()))
+            .take_while(|&c| c != 0)
+            .collect()
+    };
+    let Some(mut info) = node(&b, 0) else {
+        return false;
+    };
+    for component in path.split(|&c| c == b'\\').filter(|c| !c.is_empty()) {
+        let key: Vec<u16> = component
+            .iter()
+            .map(|&c| crate::kernel32::cp1252_to_unicode(c))
+            .collect();
+        match find_child(&b, &info, &key) {
+            Some(child) => info = child,
+            None => {
+                if puLen != 0 {
+                    ctx.memory.write::<u32>(puLen, 0);
+                }
+                crate::kernel32::set_last_error(1813); // ERROR_RESOURCE_TYPE_NOT_FOUND
+                return false;
+            }
+        }
+    }
+    // An empty value points at the key's terminator.
+    let value = if info.value >= info.at + info.length {
+        info.key_end
+    } else {
+        info.value
+    };
+    let mut ptr = pBlock + value as u32;
+    let mut len = info.value_len as u32;
+    if info.text {
+        // WideCharToMultiByte(CP_ACP, value_len chars) into the second half.
+        let units: Vec<u16> = (0..info.value_len)
+            .map(|i| u16_at(&b, value + 2 * i).unwrap_or(0))
+            .collect();
+        let out: Vec<u8> = units
+            .iter()
+            .map(|&u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+            .take(total.saturating_sub(value))
+            .collect();
+        ptr = pBlock + (total + 4 + value) as u32;
+        if out.is_empty() {
+            crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        } else if !crate::guest::write_bytes(&mut ctx.memory, ptr, &out) {
+            crate::guest::bad_pointer("VerQueryValueA", ptr);
+            return false;
+        }
+        len = out.len() as u32;
+    }
+    ctx.memory.write::<u32>(lplpBuffer, ptr);
+    if puLen != 0 {
+        ctx.memory.write::<u32>(puLen, len);
+    }
     true
 }
 
@@ -294,7 +433,9 @@ mod tests {
             let field = |i: u32| ctx.memory.read::<u32>(f + 4 * i);
             assert_eq!(
                 (0..13).map(field).collect::<Vec<_>>(),
-                [0xfeef04bd, 0x10000, v[0], v[1], v[2], v[3], 0x3f, 0, 0x40004, 2, 0, 0, 0],
+                [
+                    0xfeef04bd, 0x10000, v[0], v[1], v[2], v[3], 0x3f, 0, 0x40004, 2, 0, 0, 0
+                ],
                 "{dll}"
             );
         }
@@ -319,5 +460,174 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// VerQueryValueA over the block tools/wineprobe/version_query.c builds (its hex is the
+    /// probe's "block 352:" lines), laid out as GetFileVersionInfoA returns it: the block,
+    /// "FE2X", then the half the A call converts strings into (0xcc). Expected values: that
+    /// probe's "query ..." lines under Wine 12 (version_query.wine.txt).
+    // provenance: clean tools/wineprobe/version_query.c (Wine 12 run outputs)
+    #[test]
+    fn query_value_as_wine() {
+        const HEX: [&str; 11] = [
+            "600134000000560053005f00560045005200530049004f004e005f0049004e00",
+            "46004f0000000000bd04effe0000010002000100040003000200010004000300",
+            "3f000000000000000400040001000000000000000000000000000000c0000000",
+            "010053007400720069006e006700460069006c00650049006e0066006f000000",
+            "9c00000001003000340030003900300034006200300000003000080001004600",
+            "69006c006500560065007200730069006f006e000000000031002e0032002e00",
+            "33002e00340000003c000e000100500072006f0064007500630074004e006100",
+            "6d00650000000000500072006f00620065002000500072006f00640075006300",
+            "7400000018000000010043006f006d006d0065006e0074007300000044000000",
+            "0100560061007200460069006c00650049006e0066006f000000000024000400",
+            "00005400720061006e0073006c006100740069006f006e00000000000904b004",
+        ];
+        const BLOCK: u32 = 0x4000;
+        const OUT: u32 = 0x3000;
+        const LEN: u32 = 0x3004;
+        const PATH: u32 = 0x3100;
+        let bytes: Vec<u8> = HEX
+            .concat()
+            .as_bytes()
+            .chunks(2)
+            .map(|h| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap())
+            .collect();
+        assert_eq!(bytes.len(), 352);
+        let mut ctx = context();
+        // (path, ret, error, offset of the pointer, length, text at it)
+        let cases: &[(Option<&str>, bool, u32, i64, u32, &[u8])] = &[
+            (Some("\\"), true, 0xdeadbeef, 40, 52, b""),
+            (Some(""), true, 0xdeadbeef, 40, 52, b""),
+            (None, true, 0xdeadbeef, 40, 52, b""),
+            (
+                Some("\\VarFileInfo\\Translation"),
+                true,
+                0xdeadbeef,
+                348,
+                4,
+                b"",
+            ),
+            (
+                Some("\\StringFileInfo\\040904b0\\FileVersion"),
+                true,
+                0xdeadbeef,
+                540,
+                8,
+                b"1.2.3.4\0\xcc\xcc",
+            ),
+            (
+                Some("\\StringFileInfo\\040904B0\\fileversion"),
+                true,
+                0xdeadbeef,
+                540,
+                8,
+                b"1.2.3.4\0\xcc\xcc",
+            ),
+            (
+                Some("\\StringFileInfo\\040904b0\\ProductName"),
+                true,
+                0xdeadbeef,
+                588,
+                14,
+                b"Probe Product\0\xcc\xcc",
+            ),
+            (
+                Some("\\StringFileInfo\\040904b0\\Comments"),
+                true,
+                0x57,
+                638,
+                0,
+                b"\xcc\xcc",
+            ),
+            (
+                Some("\\StringFileInfo\\040904b0\\Missing"),
+                false,
+                0x715,
+                -1,
+                0,
+                b"",
+            ),
+            (
+                Some("\\\\StringFileInfo\\\\040904b0\\\\FileVersion"),
+                true,
+                0xdeadbeef,
+                540,
+                8,
+                b"1.2.3.4\0\xcc\xcc",
+            ),
+            (
+                Some("StringFileInfo\\040904b0\\FileVersion"),
+                true,
+                0xdeadbeef,
+                540,
+                8,
+                b"1.2.3.4\0\xcc\xcc",
+            ),
+            (Some("\\StringFileInfo"), true, 0x57, 484, 0, b"\xcc\xcc"),
+            (
+                Some("\\StringFileInfo\\040904b0"),
+                true,
+                0x57,
+                508,
+                0,
+                b"\xcc\xcc",
+            ),
+            (Some("\\VarFileInfo"), true, 0x57, 672, 0, b"\xcc\xcc"),
+            (Some("\\Nope"), false, 0x715, -1, 0, b""),
+            (
+                Some("\\StringFileInfo\\040904b0\\FileVersion\\"),
+                true,
+                0xdeadbeef,
+                540,
+                8,
+                b"1.2.3.4\0\xcc\xcc",
+            ),
+            (Some("\\StringFileInfo\\0409"), false, 0x715, -1, 0, b""),
+            (Some("\\VS_VERSION_INFO"), false, 0x715, -1, 0, b""),
+            (
+                Some("\\StringFileInfo\\040904b0\\FileVersio"),
+                false,
+                0x715,
+                -1,
+                0,
+                b"",
+            ),
+        ];
+        for &(path, ret, err, off, len, text) in cases {
+            ctx.memory[BLOCK..][..0x1000].fill(0xcc);
+            ctx.memory[BLOCK..][..352].copy_from_slice(&bytes);
+            ctx.memory[BLOCK + 352..][..4].copy_from_slice(b"FE2X");
+            let sub = match path {
+                Some(p) => {
+                    ctx.memory[PATH..][..p.len()].copy_from_slice(p.as_bytes());
+                    ctx.memory.write::<u8>(PATH + p.len() as u32, 0);
+                    PATH
+                }
+                None => 0,
+            };
+            ctx.memory.write::<u32>(OUT, 0x1111_1111);
+            ctx.memory.write::<u32>(LEN, 0x2222);
+            crate::kernel32::set_last_error(0xdeadbeef);
+            let r = VerQueryValueA(&mut ctx, BLOCK, sub, OUT, LEN);
+            let e = crate::kernel32::GetLastError(&mut ctx);
+            let p = ctx.memory.read::<u32>(OUT);
+            let got_off = if p == 0x1111_1111 {
+                -1
+            } else {
+                p as i64 - BLOCK as i64
+            };
+            let got_len = ctx.memory.read::<u32>(LEN);
+            assert_eq!((r, e, got_off, got_len), (ret, err, off, len), "{path:?}");
+            if !text.is_empty() {
+                assert_eq!(&ctx.memory[p..][..text.len()], text, "{path:?}");
+            }
+        }
+        // "query NULL len: ret 1 off 540", "query NULL block: ret 0".
+        ctx.memory[BLOCK..][..352].copy_from_slice(&bytes);
+        let p = b"\\StringFileInfo\\040904b0\\FileVersion\0";
+        ctx.memory[PATH..][..p.len()].copy_from_slice(p);
+        assert!(VerQueryValueA(&mut ctx, BLOCK, PATH, OUT, 0));
+        assert_eq!(ctx.memory.read::<u32>(OUT) - BLOCK, 540);
+        assert!(!VerQueryValueA(&mut ctx, 0, PATH, OUT, 0));
     }
 }
