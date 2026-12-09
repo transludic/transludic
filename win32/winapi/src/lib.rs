@@ -721,6 +721,13 @@ pub(crate) mod test_util {
     /// A stdcall callback of four arguments (LPDSENUMCALLBACK...): ON_CALLBACK gets them in the
     /// first four slots, the fifth is whatever is above them on the stack.
     pub const CALLBACK_4: u32 = 0x1300;
+    /// A cdecl callback (qsort's comparator...): ON_CALLBACK gets the first five stack slots;
+    /// it pops only its return address, as cdecl callees do.
+    pub const CALLBACK_C: u32 = 0x1400;
+    /// A stdcall callback of three arguments (a DllMain): ON_CALLBACK gets them in the first
+    /// three slots; what it leaves in eax is the return value. (0x1500 is locale-fixes'
+    /// CALLBACK_1.)
+    pub const CALLBACK_3: u32 = 0x1600;
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
@@ -749,11 +756,25 @@ pub(crate) mod test_util {
     fn callback_4(ctx: &mut Context) -> Cont {
         callback_n(ctx, CALLBACK_4, 4)
     }
-    static BLOCKS: [(u32, ContFn); 4] = [
+    fn callback_c(ctx: &mut Context) -> Cont {
+        callback_n(ctx, CALLBACK_C, 0)
+    }
+    fn callback_3(ctx: &mut Context) -> Cont {
+        callback_n(ctx, CALLBACK_3, 3)
+    }
+    fn return_from_x86(ctx: &mut Context) -> Cont {
+        ctx.return_from_x86()
+    }
+    static BLOCKS: [(u32, ContFn); 7] = [
         (RET, ret),
         (CALLBACK_A, callback_a),
         (CALLBACK_B, callback_b),
         (CALLBACK_4, callback_4),
+        (CALLBACK_C, callback_c),
+        (CALLBACK_3, callback_3),
+        // Where host::call_guest's calls return to (as a program's code map has it): function
+        // mode's enter_func looks the return address up.
+        (runtime::RETURN_FROM_X86_ADDR32, return_from_x86),
     ];
 
     pub fn context() -> Context {
@@ -792,11 +813,16 @@ pub(crate) mod test_util {
     /// host, which belongs to the first thread that used it (SDL is single-threaded), where the
     /// other tests' threads would interfere. Headless, as context().
     pub fn in_own_process(test: &str, f: impl FnOnce()) {
+        in_own_process_output(test, f);
+    }
+
+    /// in_own_process, returning the child's output (stdout then stderr; empty in the child).
+    pub fn in_own_process_output(test: &str, f: impl FnOnce()) -> String {
         const VAR: &str = "THESEUS_OWN_PROCESS_TEST";
         let test = test.strip_prefix("winapi::").unwrap_or(test);
         if std::env::var(VAR).as_deref() == Ok(test) {
             f();
-            return;
+            return String::new();
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([test, "--exact", "--test-threads=1", "--nocapture"])
@@ -815,6 +841,7 @@ pub(crate) mod test_util {
             out.status.success() && text.contains("1 passed"),
             "{test}, in its own process:\n{text}"
         );
+        text
     }
 
     /// Push a stdcall/cdecl call's arguments (in order) and the return address, as a caller

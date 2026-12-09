@@ -554,7 +554,7 @@ pub fn int31(ctx: &mut Context) {
         // addresses are handed out and freed, never entered (logged per procedure).
         0x0303 => {
             super::info_once(format!(
-                "DPMI 0303h: real-mode callback to {:04x}:{:08x} allocated; no real-mode code runs to call it",
+                "DPMI 0303h: real-mode callback to {:04x}:{:08x} allocated (0301h/0302h calls reach it)",
                 ctx.get_sreg(3),
                 ctx.cpu.regs.esi
             ));
@@ -775,10 +775,17 @@ fn real_mode_call(ctx: &mut Context, at: u32) {
         return;
     }
     if let Some(i) = (0..CALLBACKS).find(|&i| callback_address(i) == (rm.cs, rm.ip)) {
-        if let Some((sel, ofs, regs_sel, regs_ofs)) = state().callbacks[i] {
-            // The procedure sees ES:EDI = its call structure (a copy of the caller's) and
-            // DS:ESI = the real-mode stack; it returns with iret, the results in the structure.
-            // (call_handler gives it the flat selectors: EDI and ESI are linear.)
+        let entry = state().callbacks[i];
+        if let Some((sel, ofs, regs_sel, regs_ofs)) = entry {
+            // DPMI 0.9 (0303h) enters the procedure with "DS:(E)SI = selector:offset of real mode
+            // SS:SP, ES:(E)DI = selector:offset of real mode call structure"; it returns with
+            // iret, the results in the structure. Translated flat-DOS code takes DS (and SS, CS)
+            // as base 0 (tc codegen gen_addr: only es/fs/gs bases are applied), so a selector
+            // for SS with ESI = SP would have it read [esi] at linear SP (issue 540). It gets
+            // DS = the flat data selector and ESI = the linear SS:SP instead, the same address
+            // either way it is read; and ES:EDI as given when the structure's selector is flat
+            // (spec and linear agree), else the flat selector and EDI linear. Both differ from
+            // the spec only in the selector:offset split: logged.
             let regs = runtime::dos::seg_base_of(regs_sel).wrapping_add(regs_ofs);
             // Either call structure past the end of memory: a program error, refused (logged)
             // rather than a panic.
@@ -795,11 +802,26 @@ fn real_mode_call(ctx: &mut Context, at: u32) {
             }
             let bytes = ctx.memory.bytes[at as usize..at as usize + 0x32].to_vec();
             ctx.memory.bytes[regs as usize..regs as usize + 0x32].copy_from_slice(&bytes);
+            super::info_once(
+                "differs: DPMI 0303h callback: DS:ESI is the flat selector and the linear real-mode SS:SP (DPMI 0.9: a selector for SS and SP), for translated code's base-0 DS"
+                    .into(),
+            );
+            let (es, edi) = if runtime::dos::seg_base_of(regs_sel) == 0 {
+                (regs_sel, regs_ofs)
+            } else {
+                super::info_once(
+                    "differs: DPMI 0303h callback: ES:EDI is the flat selector and the structure's linear address (its selector isn't flat)"
+                        .into(),
+                );
+                (SEL_DATA, regs)
+            };
             let saved = (ctx.cpu.regs, ctx.cpu.flags);
-            ctx.cpu.regs.edi = regs;
-            ctx.cpu.regs.esi = rm.ss as u32 * 16 + rm.sp as u32;
+            ctx.cpu.regs.edi = edi;
+            ctx.cpu.regs.esi = u32::from(rm.ss)
+                .wrapping_mul(16)
+                .wrapping_add(u32::from(rm.sp));
             let _ = sel;
-            super::call_handler(ctx, ofs, false);
+            super::call_handler_with(ctx, ofs, false, (SEL_DATA, es));
             (ctx.cpu.regs, ctx.cpu.flags) = saved;
             let bytes = ctx.memory.bytes[regs as usize..regs as usize + 0x32].to_vec();
             ctx.memory.bytes[at as usize..at as usize + 0x32].copy_from_slice(&bytes);

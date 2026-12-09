@@ -18,6 +18,8 @@ struct Template {
     title: String,
     texts: Vec<String>,
     default_id: Option<u32>,
+    /// The default push button is WS_DISABLED (Enter then sends nothing in Windows' dialog loop).
+    default_disabled: bool,
 }
 
 /// Little-endian reads over a template, None past its end.
@@ -76,6 +78,7 @@ fn parse_template(bytes: &[u8]) -> Option<Template> {
     const DS_SETFONT: u32 = 0x40;
     const BS_TYPEMASK: u32 = 0xf;
     const BS_DEFPUSHBUTTON: u32 = 1;
+    const WS_DISABLED: u32 = 0x0800_0000;
     let mut r = Reader { bytes, at: 0 };
     let ex = {
         let (version, signature) = (r.u16()?, r.u16()?);
@@ -123,8 +126,12 @@ fn parse_template(bytes: &[u8]) -> Option<Template> {
         r.skip(usize::from(extra))?;
         // #128 is BUTTON.
         if class.eq_ignore_ascii_case("#128") || class.eq_ignore_ascii_case("button") {
-            if style & BS_TYPEMASK == BS_DEFPUSHBUTTON && t.default_id.is_none() {
+            // Each later default push button takes over from the one before (Wine:
+            // dlls/user32/dialog.c:289-297 DIALOG_CreateControls32 sets the earlier back to
+            // BS_PUSHBUTTON, and idResult to the new one's id).
+            if style & BS_TYPEMASK == BS_DEFPUSHBUTTON {
                 t.default_id = Some(id & 0xffff);
+                t.default_disabled = style & WS_DISABLED != 0;
             }
         }
         if !text.is_empty() && !text.starts_with('#') {
@@ -155,6 +162,15 @@ fn dialog_box(source: String, template: Option<&[u8]>) -> i32 {
         None => ("?", String::new(), IDOK),
     };
     crate::faked::hit_dyn("dialog", "user32", title);
+    if t.as_ref().is_some_and(|t| t.default_disabled) {
+        // Wine: dialog.c:1259-1263 IsDialogMessageW: Enter on a disabled default button sends
+        // nothing (the dialog stays up); answered with it all the same, logged.
+        crate::faked::hit_dyn(
+            "differs",
+            "user32",
+            &format!("dialog {title}: its default button is disabled, answered with it anyway"),
+        );
+    }
     log_once(format!(
         "dialog|{title}: not shown ({source}); texts: {texts:?}; answered {answer:#x} \
          (the default push button, as Enter{})",
@@ -480,6 +496,25 @@ mod tests {
         assert_eq!(p.default_id, Some(0x3ec));
         assert_eq!(p.texts.len(), 4);
         assert_eq!(dialog_box("test".into(), Some(&t)), 0x3ec);
+    }
+
+    /// Two DEFPUSHBUTTONs: the last one is the default (Wine: dialog.c:289-297, each resets the
+    /// one before it and takes idResult); a disabled one is noted (Enter sends nothing in Wine,
+    /// dialog.c:1259-1263).
+    #[test]
+    fn last_default_button_wins() {
+        let t = template_std(
+            "Two defaults",
+            &[(5, 0x5001_0001, "First"), (6, 0x5001_0001, "Second")],
+        );
+        assert_eq!(parse_template(&t).and_then(|p| p.default_id), Some(6));
+        assert_eq!(dialog_box("test".into(), Some(&t)), 6);
+        let d = template_std(
+            "Disabled default",
+            &[(5, 0x5001_0001, "On"), (6, 0x5801_0001, "Off")],
+        );
+        let p = parse_template(&d).unwrap_or_default();
+        assert_eq!((p.default_id, p.default_disabled), (Some(6), true));
     }
 
     /// A plain DLGTEMPLATE: its DEFPUSHBUTTON; none: IDOK, as Enter in Windows' dialog loop.

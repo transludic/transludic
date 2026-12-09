@@ -214,6 +214,7 @@ pub(crate) fn dump_frame<'a>(
 ) {
     use std::sync::atomic::Ordering;
     let n = super::script::FRAMES.fetch_add(1, Ordering::Relaxed);
+    crate::interp::cold_report();
     // A scripted step waiting for a pixel (THESEUS_INPUT until/tapuntil, or a bot step's
     // input) looks at every other frame.
     let probe = super::script::pixel_wanted().filter(|_| n % 2 == 0);
