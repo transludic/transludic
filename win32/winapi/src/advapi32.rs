@@ -485,11 +485,20 @@ pub fn RegQueryValueExA(
     if (lpData != 0 && lpcbData == 0) || _lpReserved != 0 {
         return 87; // ERROR_INVALID_PARAMETER
     }
+    // Wine: get_special_root_hkey(NULL) fails before anything is stored: ERROR_INVALID_HANDLE
+    // with *type and *count untouched (a NULL key, as RegOpenKeyExA's failure leaves).
+    if hKey == 0 {
+        return 6; // ERROR_INVALID_HANDLE
+    }
     if lpType != 0 {
         ctx.memory.write::<u32>(lpType, 0); // REG_NONE
     }
     if lpData == 0 && lpcbData != 0 {
         ctx.memory.write::<u32>(lpcbData, 0);
+    }
+    // Wine: any other key that isn't open fails in NtQueryValueKey, after the stores above.
+    if !registry::valid(hKey) {
+        return 6; // ERROR_INVALID_HANDLE
     }
     let Some((ty, data)) = registry::value(hKey, &name) else {
         return ERROR_FILE_NOT_FOUND;

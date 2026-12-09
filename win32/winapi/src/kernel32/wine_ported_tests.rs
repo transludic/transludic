@@ -2537,3 +2537,46 @@ fn file_access_masks_follow_wine() {
         },
     );
 }
+
+// provenance: clean (expected values: the Wine 12 wtrace sequences seq_kernel32/seq_advapi32 and
+// dlls/ntdll/unix/file.c fill_file_info's directory sizes)
+/// Issues 0803/0804: a directory's find data has size 0 (not the host's 4096), and
+/// RegQueryValueExA on a NULL key is ERROR_INVALID_HANDLE with *type untouched; on a key that
+/// isn't open, ERROR_INVALID_HANDLE after *type is set to REG_NONE.
+#[test]
+fn dir_size_and_null_key_follow_wine() {
+    in_own_process(
+        concat!(module_path!(), "::dir_size_and_null_key_follow_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("dirsize");
+            std::fs::create_dir(dir.join("sub.dir")).unwrap();
+            put_a(&mut ctx, 0x2000, b"sub.*\0");
+            let fd = 0x3000u32;
+            let h = FindFirstFileA(&mut ctx, Ptr::new(0x2000), Ptr::new(fd));
+            assert!(!h.is_invalid());
+            assert_eq!(ctx.memory.read::<u32>(fd) & 0x10, 0x10); // a directory
+            assert_eq!(
+                (
+                    ctx.memory.read::<u32>(fd + 28),
+                    ctx.memory.read::<u32>(fd + 32)
+                ),
+                (0, 0)
+            ); // nFileSizeHigh, nFileSizeLow
+            assert!(FindClose(&mut ctx, h));
+            std::fs::remove_dir_all(&dir).unwrap();
+
+            use crate::advapi32::RegQueryValueExA;
+            put_a(&mut ctx, 0x2100, b"Abcdefg\0");
+            ctx.memory.write::<u32>(0x2200, 0xcccc_cccc);
+            assert_eq!(RegQueryValueExA(&mut ctx, 0, 0x2100, 0, 0x2200, 0, 0), 6);
+            assert_eq!(ctx.memory.read::<u32>(0x2200), 0xcccc_cccc);
+            assert_eq!(
+                RegQueryValueExA(&mut ctx, 0x1234_5678, 0x2100, 0, 0x2200, 0, 0),
+                6
+            );
+            assert_eq!(ctx.memory.read::<u32>(0x2200), 0); // REG_NONE
+        },
+    );
+}
