@@ -82,8 +82,10 @@ pub fn GetCPInfo(ctx: &mut Context, CodePage: u32, lpCPInfo: Ptr<CPINFO>) -> boo
 //   of header, the uppercase table, then the lowercase table, l_intl.nls format);
 // - nls_ctype.bin: its ctypes section (bytes 1549304..1559120): CT_CTYPE1/2/3 of every UTF-16
 //   unit.
+// provenance-begin: wine-data nls/sortdefault.nls (the case map and ctype tables, nls_casemap.bin and nls_ctype.bin) (LGPL-2.1-or-later)
 static CASEMAP: &[u8] = include_bytes!("nls_casemap.bin");
 static CTYPE: &[u8] = include_bytes!("nls_ctype.bin");
+// provenance-end
 
 /// Word `i` of a table (0 past its end: the tables are complete, so never in practice).
 fn word(t: &[u8], i: usize) -> u16 {

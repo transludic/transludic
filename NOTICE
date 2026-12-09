@@ -62,17 +62,15 @@ Copyright lines of the Wine files each one derives from are at its top.
   d3d9/mod.rs (get_private_data).
   When present (they come with lane branches; PROVENANCE.d/ keys each one
   `pending`): win32/winapi/src/d3dim/ (Direct3D immediate mode from
-  dlls/ddraw and dlls/wined3d/device.c); msvcrt/cxx_eh.rs, rtti.rs,
-  undname.rs (dlls/msvcrt C++ exceptions, RTTI and undname; undname.rs is
-  being replaced by a port of LLVM's MicrosoftDemangle); msvcrt/strftime.rs,
+  dlls/ddraw and dlls/wined3d/device.c); msvcrt/cxx_eh.rs, rtti.rs
+  (dlls/msvcrt C++ exceptions and RTTI); msvcrt/strftime.rs,
   msvcr71.rs, locale.rs and string.rs ERRLIST (dlls/msvcrt); msvcrt/startup.rs
   exception_filter; kernel32/sort.rs and the nls_*.bin sort tables (from
   nls/sortdefault.nls); kernel32/memstatus_wine.rs (GlobalMemoryStatus's clamps);
   kernel32/heap_realloc_tests.rs (two HeapReAlloc checks);
   kernel32/wine_ported_tests.rs; opengl32/pixelformat.rs (choose) and
-  glcov_tests.rs; ddraw/flip_chain.rs (flip chains, dlls/ddraw/surface.c),
-  ddraw/surface.rs, ddraw/ddraw.rs (release_surface's
-  cleanup) and ddraw/wine_probe_tests.rs; gdi32/dc.rs (the ROP2 table),
+  glcov_tests.rs; ddraw/flip_chain.rs (flip chains and the cleanup's detach
+  loop, dlls/ddraw/surface.c) and ddraw/wine_probe_tests.rs; gdi32/dc.rs (the ROP2 table),
   gdi32/palette.rs, stretch_wine.rs, stretch_blt_wine_tests.rs; wing32.rs,
   wing32_tests.rs; dinput.rs (object tables, device_instance_bytes and a size
   test); msvcrt/locale_wine.rs (setlocale's name matching, dlls/msvcrt/locale.c);
@@ -83,7 +81,8 @@ Copyright lines of the Wine files each one derives from are at its top.
   its tests);
   msvcrt/string.rs strtok (dlls/msvcrt/string.c); shell32.rs (a test); user32/wine_tests.rs; user32/misc.rs (system colors
   25-30, dlls/win32u/sysparams.c); gdi32/misc.rs (the
-  GetDeviceCaps constants); win32/winapi/src/ws2_32.rs and kernel32/heap.rs (a test
+  GetDeviceCaps constants); win32/winapi/src/dinput.rs, win32/winapi/src/shell32.rs,
+  win32/winapi/src/wing32.rs, win32/winapi/src/wing32_tests.rs (as above); win32/winapi/src/ws2_32.rs and kernel32/heap.rs (a test
   each); win32/winapi/src/program.rs (LoadError::win32_error's two dlls/ntdll/error.c
   entries);
   kernel32/nls.rs and nls_casemap.bin, nls_ctype.bin (from Wine's nls/);
@@ -139,6 +138,11 @@ dlls/glu32/project.c: SGI Free Software License B, version 2.0
 
 OpenGL prototypes and enum values in win32/winapi/src/opengl32/compat.rs and
 opengl32_ext/mod.rs, generated from the Khronos GL headers: MIT (LICENSES/MIT.txt).
+
+win32/winapi/src/msvcrt/undname.rs: a port of LLVM's Microsoft demangler
+(llvm/lib/Demangle/MicrosoftDemangle.cpp, MicrosoftDemangleNodes.cpp), part of the LLVM
+Project, under the Apache License v2.0 with LLVM Exceptions (LICENSE, LICENSES/LLVM-exception.txt;
+https://llvm.org/LICENSE.txt). It replaced a port of Wine's undname.c.
 
 rustc-hash's FxHash (MIT OR Apache-2.0, used under Apache-2.0).
   win32/winapi/src/fxhash.rs
