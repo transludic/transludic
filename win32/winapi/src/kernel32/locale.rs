@@ -358,11 +358,15 @@ fn enum_system_locales(ctx: &mut Context, proc_: u32, flags: u32, wide: bool) ->
     true
 }
 
+// provenance: wine-informed dlls/kernelbase/locale.c EnumSystemLocalesA
+// Wine: dlls/kernelbase/locale.c EnumSystemLocalesA
 #[win32_derive::dllexport]
 pub fn EnumSystemLocalesA(ctx: &mut Context, lpLocaleEnumProc: u32, dwFlags: u32) -> bool {
     enum_system_locales(ctx, lpLocaleEnumProc, dwFlags, false)
 }
 
+// provenance: wine-informed dlls/kernelbase/locale.c EnumSystemLocalesW
+// Wine: dlls/kernelbase/locale.c EnumSystemLocalesW
 #[win32_derive::dllexport]
 pub fn EnumSystemLocalesW(ctx: &mut Context, lpLocaleEnumProc: u32, dwFlags: u32) -> bool {
     enum_system_locales(ctx, lpLocaleEnumProc, dwFlags, true)

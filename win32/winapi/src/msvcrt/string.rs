@@ -278,6 +278,8 @@ fn class(c: i32, f: fn(u8) -> bool) -> bool {
     (0..128).contains(&c) && f(c as u8)
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c isalnum _isctype_l
+// Wine: dlls/msvcrt/ctype.c isalnum _isctype_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn isalnum(_ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_class(c, 0x103 | 0x4) {
@@ -286,6 +288,8 @@ pub fn isalnum(_ctx: &mut Context, c: i32) -> i32 {
     class(c, |c| c.is_ascii_alphanumeric()) as i32
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c isalpha _isctype_l
+// Wine: dlls/msvcrt/ctype.c isalpha _isctype_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn isalpha(_ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_class(c, 0x103) {
@@ -294,6 +298,8 @@ pub fn isalpha(_ctx: &mut Context, c: i32) -> i32 {
     class(c, |c| c.is_ascii_alphabetic()) as i32
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c isdigit _isctype_l
+// Wine: dlls/msvcrt/ctype.c isdigit _isctype_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn isdigit(_ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_class(c, 0x4) {
@@ -302,6 +308,8 @@ pub fn isdigit(_ctx: &mut Context, c: i32) -> i32 {
     class(c, |c| c.is_ascii_digit()) as i32
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c isgraph _isctype_l
+// Wine: dlls/msvcrt/ctype.c isgraph _isctype_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn isgraph(_ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_class(c, 0x103 | 0x4 | 0x10) {
@@ -310,6 +318,8 @@ pub fn isgraph(_ctx: &mut Context, c: i32) -> i32 {
     class(c, |c| c.is_ascii_graphic()) as i32
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c islower _isctype_l
+// Wine: dlls/msvcrt/ctype.c islower _isctype_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn islower(_ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_class(c, 0x2) {
@@ -318,6 +328,8 @@ pub fn islower(_ctx: &mut Context, c: i32) -> i32 {
     class(c, |c| c.is_ascii_lowercase()) as i32
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c isupper _isctype_l
+// Wine: dlls/msvcrt/ctype.c isupper _isctype_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn isupper(_ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_class(c, 0x1) {
@@ -326,6 +338,8 @@ pub fn isupper(_ctx: &mut Context, c: i32) -> i32 {
     class(c, |c| c.is_ascii_uppercase()) as i32
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c isprint _isctype_l
+// Wine: dlls/msvcrt/ctype.c isprint _isctype_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn isprint(_ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_class(c, 0x103 | 0x4 | 0x40 | 0x10) {
@@ -334,6 +348,8 @@ pub fn isprint(_ctx: &mut Context, c: i32) -> i32 {
     class(c, |c| (0x20..0x7f).contains(&c)) as i32
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c ispunct _isctype_l
+// Wine: dlls/msvcrt/ctype.c ispunct _isctype_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn ispunct(_ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_class(c, 0x10) {
@@ -342,6 +358,8 @@ pub fn ispunct(_ctx: &mut Context, c: i32) -> i32 {
     class(c, |c| c.is_ascii_punctuation()) as i32
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c iscntrl _isctype_l
+// Wine: dlls/msvcrt/ctype.c iscntrl _isctype_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn iscntrl(_ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_class(c, 0x20) {
@@ -355,6 +373,8 @@ pub(super) fn is_space(c: u8) -> bool {
     c == b' ' || (9..=13).contains(&c)
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c isspace _isctype_l
+// Wine: dlls/msvcrt/ctype.c isspace _isctype_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn isspace(_ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_class(c, 0x8) {
@@ -363,6 +383,8 @@ pub fn isspace(_ctx: &mut Context, c: i32) -> i32 {
     class(c, is_space) as i32
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c isxdigit _isctype_l
+// Wine: dlls/msvcrt/ctype.c isxdigit _isctype_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn isxdigit(_ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_class(c, 0x80) {
@@ -371,6 +393,8 @@ pub fn isxdigit(_ctx: &mut Context, c: i32) -> i32 {
     class(c, |c| c.is_ascii_hexdigit()) as i32
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c tolower _tolower_l
+// Wine: dlls/msvcrt/ctype.c tolower _tolower_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn tolower(ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_case(ctx, c, false) {
@@ -383,6 +407,8 @@ pub fn tolower(ctx: &mut Context, c: i32) -> i32 {
     }
 }
 
+// provenance: wine-informed dlls/msvcrt/ctype.c toupper _toupper_l
+// Wine: dlls/msvcrt/ctype.c toupper _toupper_l (the C locale's classes, or a named LC_CTYPE's pctype)
 #[win32_derive::dllexport(cdecl)]
 pub fn toupper(ctx: &mut Context, c: i32) -> i32 {
     if let Some(r) = named_case(ctx, c, true) {
