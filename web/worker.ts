@@ -258,6 +258,8 @@ export interface SplitInfo {
   build: string;
   imports: string;
   modules: { name: string; file: string; size: number; hash: string }[];
+  /** DLL images split out (build-wasm.sh split_images), mounted as /theseus-split/<name>.img. */
+  images?: { name: string; file: string; size: number; hash: string }[];
 }
 
 /** Each thread worker's wasm shadow stack: the size the program's own instance gets (Rust's

@@ -75,6 +75,14 @@ pub fn find_by_name(name: &str) -> Option<&'static ModuleData> {
         })
 }
 
+/// Every translated module's image base (the exe and its DLLs; empty for a single-exe program).
+pub fn bases() -> Vec<u32> {
+    MODULES
+        .lock()
+        .map(|mods| mods.iter().map(|m| m.data.base).collect())
+        .unwrap_or_default()
+}
+
 /// The translated module whose image starts at `base` (an HMODULE).
 pub fn find_by_base(base: u32) -> Option<&'static ModuleData> {
     let mods = MODULES.lock().unwrap();
@@ -97,11 +105,56 @@ pub fn is_loaded(data: &'static ModuleData) -> bool {
 }
 
 /// LoadLibrary of a translated module: make sure it and its imports are initialized.
-/// Returns its HMODULE, or None if the program has no such module.
+/// Returns its HMODULE, or None if the program has no such module, or it couldn't be loaded
+/// (its image couldn't be read: place_image), which LoadLibrary answers as a DLL not found.
 pub fn load(ctx: &mut Context, name: &str) -> Option<u32> {
     let data = find_by_name(name)?;
-    ensure_init(ctx, data, false);
-    Some(data.base)
+    ensure_init(ctx, data, false).then_some(data.base)
+}
+
+/// Where a module's image is read from when it isn't in the program's binary (runtime
+/// split_image): on the web the page's file /theseus-split/<stem>.img (build-wasm.sh, listed
+/// with the program's files, so it's kept for offline play); natively THESEUS_SPLIT_DIR/<stem>.img.
+fn split_image_path(name: &str) -> String {
+    let file = format!("{}.img", stem(name));
+    if cfg!(target_family = "wasm") {
+        return format!("/theseus-split/{file}");
+    }
+    let dir = host::env_var("THESEUS_SPLIT_DIR").unwrap_or_else(|| ".".to_string());
+    format!("{dir}/{file}")
+}
+
+/// Place the image of a module whose init left it out (runtime split_image), once, before its
+/// code runs: false (with the failure logged and reported) if it can't be read.
+fn place_image(ctx: &mut Context, data: &'static ModuleData) -> bool {
+    if !runtime::split_image_pending(data.base) {
+        return true;
+    }
+    let path = split_image_path(data.name);
+    let begin = host::host().time_ns();
+    let placed = host::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| {
+            runtime::place_split_image(&mut ctx.memory, data.base, &bytes).map(|()| bytes.len())
+        });
+    match placed {
+        Ok(len) => {
+            log::info!(
+                "{}: image placed from {path} ({len} bytes, {:.0} ms)",
+                data.name,
+                host::host().time_ns().saturating_sub(begin) as f64 / 1e6
+            );
+            // Its code sections, now that its headers are there (at startup they weren't:
+            // register_modules skipped it).
+            crate::interp::register_modules(&ctx.memory, &[data]);
+            true
+        }
+        Err(err) => {
+            log::error!("{}: can't load its image ({path}): {err}", data.name);
+            runtime::note_failure("split-image", data.base);
+            false
+        }
+    }
 }
 
 /// Run `data`'s DllMain(PROCESS_ATTACH) once, after its imports'. `at_start`: it loads with the
@@ -116,7 +169,7 @@ pub fn load(ctx: &mut Context, name: &str) -> Option<u32> {
 /// with the winapi lock let go, so without the wait the second LoadLibrary returned a module that
 /// wasn't initialized yet (threads/dllrace). The thread running DllMain itself passes, as the
 /// loader lock is recursive (a DllMain loading a DLL, or imports that cycle).
-fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) {
+fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) -> bool {
     let me = ctx.thread_id;
     let state = || {
         let mods = MODULES
@@ -141,18 +194,44 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) {
         );
     }
     {
-        let mut mods = MODULES.lock().unwrap();
+        // A poisoned lock: a panic elsewhere held it; the list itself is still whole.
+        let mut mods = MODULES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m) = mods.iter_mut().find(|m| std::ptr::eq(m.data, data)) else {
-            return;
+            return true;
         };
         if m.state != InitState::NotLoaded {
-            return;
+            return true;
         }
         m.state = InitState::Initializing(me);
     }
+    // Not loaded after all: a later LoadLibrary tries again; a waiting thread looks again.
+    let fail = || {
+        let mut mods = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = mods.iter_mut().find(|m| std::ptr::eq(m.data, data)) {
+            m.state = InitState::NotLoaded;
+        }
+        drop(mods);
+        crate::gil::signal();
+        false
+    };
+    // Its image first, if the program's binary left it out, then its imports: Windows maps a
+    // DLL and what it imports before any of their DllMains run. Without the image the module
+    // isn't loaded, as Windows fails a DLL whose file can't be read (Wine: dlls/ntdll/loader.c
+    // load_dll, STATUS_DLL_NOT_FOUND); nor without one of its imports (Wine: fixup_imports,
+    // STATUS_DLL_NOT_FOUND), rather than run on top of an import that isn't there.
+    // provenance: wine-informed dlls/ntdll/loader.c load_dll fixup_imports
+    if !place_image(ctx, data) {
+        return fail();
+    }
     for dep in data.imports {
         match find_by_name(dep) {
-            Some(d) => ensure_init(ctx, d, at_start),
+            Some(d) => {
+                if !ensure_init(ctx, d, at_start) {
+                    log::error!("{}: its import {dep} didn't load; not loaded", data.name);
+                    runtime::note_failure("import", data.base);
+                    return fail();
+                }
+            }
             None => log::warn!(
                 "{}: imported module {dep} is not part of the program",
                 data.name
@@ -188,6 +267,7 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) {
     }
     // A thread waiting in ensure_init for this DllMain looks again.
     crate::gil::signal();
+    true
 }
 
 /// The modules whose translated code is split out of the program's (host::code_module_index):
@@ -373,7 +453,13 @@ pub fn run(
     // modules' code sections, executable allocations, and its configuration (interp.rs;
     // THESEUS_INTERP_HEAP=1 for code generated into heap memory, as StarCraft's Storm does).
     crate::interp::configure();
-    crate::interp::register_modules(&ctx.memory, &all);
+    // (A module whose image isn't placed yet registers when it is: program::place_image.)
+    let placed: Vec<&'static ModuleData> = all
+        .iter()
+        .copied()
+        .filter(|m| !runtime::split_image_pending(m.base))
+        .collect();
+    crate::interp::register_modules(&ctx.memory, &placed);
     // Storm's SCode programs in Rust (storm.rs), if the program has the known storm.dll.
     crate::storm::install(&ctx);
     // The StarCraft demo's view, moved by touch drags (starcraft.rs), if the exe is that one.
@@ -399,10 +485,21 @@ pub fn run(
         crate::ucdiff::run(&mut ctx);
     }
 
-    // The exe's own imports load before it runs, as the Windows loader would do.
+    // The exe's own imports load before it runs, as the Windows loader would do; one that
+    // doesn't ends the process (Wine: dlls/ntdll/loader.c LdrInitializeThunk, "Importing dlls
+    // for %s failed": NtTerminateProcess with STATUS_DLL_NOT_FOUND).
+    // provenance: wine-informed dlls/ntdll/loader.c LdrInitializeThunk
     for dep in exe.imports {
         match find_by_name(dep) {
-            Some(d) => ensure_init(&mut ctx, d, true),
+            Some(d) => {
+                if !ensure_init(&mut ctx, d, true) {
+                    const STATUS_DLL_NOT_FOUND: u32 = 0xc000_0135;
+                    log::error!("{}: importing {dep} failed; the process ends", exe.name);
+                    runtime::note_failure("import", exe.base);
+                    crate::crash::report_exit(STATUS_DLL_NOT_FOUND);
+                    std::process::exit(STATUS_DLL_NOT_FOUND as i32);
+                }
+            }
             None => log::warn!(
                 "{}: imported module {dep} is not part of the program",
                 exe.name
@@ -441,6 +538,149 @@ mod tests {
         assert_eq!(split_stem("C:\\Game\\System\\DEUSEX.EXE"), None);
         assert_eq!(split_stem("DeusEx.dll").as_deref(), Some("deusex"));
         assert_eq!(split_stem("System/Engine.dll").as_deref(), Some("engine"));
+    }
+
+    /// A DLL whose image isn't in the binary (runtime split_image): absent until it's loaded,
+    /// placed by LoadLibrary from its file before anything else; without the file LoadLibrary
+    /// fails and the module stays unloaded (and a later LoadLibrary tries again).
+    #[test]
+    fn split_image_placed_at_load() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::split_image_placed_at_load"),
+            || {
+                static SECTIONS: [(u32, u32); 2] = [(0xa000, 4), (0xb000, 2)];
+                static DLL: ModuleData = ModuleData {
+                    name: "Soft.dll",
+                    path: "C:\\Soft.dll",
+                    base: 0xa000,
+                    size: 0x2000,
+                    entry: 0,
+                    is_dll: true,
+                    exports: &[],
+                    ordinals: &[],
+                    imports: &[],
+                    resources: 0..0,
+                    blocks: &[],
+                    funcs: &[],
+                    init: |_, _, _| runtime::split_image(0xa000, &SECTIONS),
+                };
+                let dir =
+                    std::env::temp_dir().join(format!("theseus-split-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                unsafe { std::env::set_var("THESEUS_SPLIT_DIR", &dir) };
+                let mut ctx = crate::test_util::context();
+                let mut regs = runtime::Regs::default();
+                let mut mappings = runtime::Mappings::default();
+                (DLL.init)(&mut regs, &mut ctx.memory, &mut mappings);
+                *MODULES.lock().unwrap() = vec![Module {
+                    data: &DLL,
+                    state: InitState::NotLoaded,
+                }];
+                assert!(runtime::split_image_pending(0xa000));
+                assert_eq!(ctx.memory.read::<u32>(0xa000), 0);
+                // No file: not loaded.
+                assert_eq!(load(&mut ctx, "soft.dll"), None);
+                assert!(!is_loaded(&DLL));
+                // A file of the wrong length: not loaded, nothing written.
+                std::fs::write(dir.join("soft.img"), [1, 2, 3]).unwrap();
+                assert_eq!(load(&mut ctx, "soft.dll"), None);
+                assert_eq!(ctx.memory.read::<u32>(0xa000), 0);
+                // The image: placed, the module loaded.
+                std::fs::write(dir.join("soft.img"), [1, 2, 3, 4, 5, 6]).unwrap();
+                assert_eq!(load(&mut ctx, "soft.dll"), Some(0xa000));
+                assert!(is_loaded(&DLL));
+                assert_eq!(ctx.memory.read::<u32>(0xa000), 0x0403_0201);
+                assert_eq!(ctx.memory.read::<u16>(0xb000), 0x0605);
+                assert!(!runtime::split_image_pending(0xa000));
+                // Loaded again: not placed again (its .data may have changed since).
+                ctx.memory.write::<u32>(0xa000, 7);
+                assert_eq!(load(&mut ctx, "soft.dll"), Some(0xa000));
+                assert_eq!(ctx.memory.read::<u32>(0xa000), 7);
+                let _ = std::fs::remove_dir_all(&dir);
+            },
+        );
+    }
+
+    #[test]
+    fn failed_import_fails_the_load() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::failed_import_fails_the_load"),
+            || {
+                // Main.dll imports Dep.dll; Dep's image is split out, Main's too.
+                static DEP_SECTIONS: [(u32, u32); 1] = [(0xc000, 4)];
+                static MAIN_SECTIONS: [(u32, u32); 1] = [(0xa000, 2)];
+                static DEP: ModuleData = ModuleData {
+                    name: "Dep.dll",
+                    path: "C:\\Dep.dll",
+                    base: 0xc000,
+                    size: 0x1000,
+                    entry: 0,
+                    is_dll: true,
+                    exports: &[],
+                    ordinals: &[],
+                    imports: &[],
+                    resources: 0..0,
+                    blocks: &[],
+                    funcs: &[],
+                    init: |_, _, _| runtime::split_image(0xc000, &DEP_SECTIONS),
+                };
+                static MAIN: ModuleData = ModuleData {
+                    name: "Main.dll",
+                    path: "C:\\Main.dll",
+                    base: 0xa000,
+                    size: 0x1000,
+                    entry: 0,
+                    is_dll: true,
+                    exports: &[],
+                    ordinals: &[],
+                    imports: &["dep.dll"],
+                    resources: 0..0,
+                    blocks: &[],
+                    funcs: &[],
+                    init: |_, _, _| runtime::split_image(0xa000, &MAIN_SECTIONS),
+                };
+                let dir =
+                    std::env::temp_dir().join(format!("theseus-split-dep-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                unsafe { std::env::set_var("THESEUS_SPLIT_DIR", &dir) };
+                let mut ctx = crate::test_util::context();
+                let mut regs = runtime::Regs::default();
+                let mut mappings = runtime::Mappings::default();
+                (DEP.init)(&mut regs, &mut ctx.memory, &mut mappings);
+                (MAIN.init)(&mut regs, &mut ctx.memory, &mut mappings);
+                *MODULES.lock().unwrap() = vec![
+                    Module {
+                        data: &MAIN,
+                        state: InitState::NotLoaded,
+                    },
+                    Module {
+                        data: &DEP,
+                        state: InitState::NotLoaded,
+                    },
+                ];
+                // Main's own image missing: its import isn't touched (the image comes first).
+                std::fs::write(dir.join("dep.img"), [1, 2, 3, 4]).unwrap();
+                assert_eq!(load(&mut ctx, "main.dll"), None);
+                assert!(!is_loaded(&MAIN));
+                assert!(!is_loaded(&DEP));
+                assert!(runtime::split_image_pending(0xc000));
+                // Main's image there, Dep's missing: Main doesn't load either (it isn't left
+                // Ready on top of an import that isn't there).
+                std::fs::remove_file(dir.join("dep.img")).unwrap();
+                std::fs::write(dir.join("main.img"), [5, 6]).unwrap();
+                assert_eq!(load(&mut ctx, "main.dll"), None);
+                assert!(!is_loaded(&MAIN));
+                assert!(!is_loaded(&DEP));
+                assert_eq!(ctx.memory.read::<u16>(0xa000), 0x0605);
+                // Both there: both load; Main's image isn't placed twice.
+                std::fs::write(dir.join("dep.img"), [1, 2, 3, 4]).unwrap();
+                assert_eq!(load(&mut ctx, "main.dll"), Some(0xa000));
+                assert!(is_loaded(&MAIN));
+                assert!(is_loaded(&DEP));
+                assert_eq!(ctx.memory.read::<u32>(0xc000), 0x0403_0201);
+                let _ = std::fs::remove_dir_all(&dir);
+            },
+        );
     }
 
     #[test]
