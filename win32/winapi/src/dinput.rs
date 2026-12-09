@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// objects' key and mouse object tables, input_guid's GUIDs and constants, and the
+// object_table_like_wine test carry data from Wine (dlls/dinput/keyboard.c, mouse.c,
+// include/dinput.h; LGPL-2.1-or-later); the rest is Apache-2.0.
 //! DirectInput keyboard and mouse.
 //!
 //! Device state comes from the shared input state in user32, which the host

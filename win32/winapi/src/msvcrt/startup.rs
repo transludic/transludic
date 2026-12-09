@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// exception_filter is adapted from Wine (dlls/msvcrt/except.c msvcrt_exception_filter,
+// LGPL-2.1-or-later); the rest is Apache-2.0.
 //! Process start and exit, signals, floating-point control, environment, locale.
 
 use runtime::Context;

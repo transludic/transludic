@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// rop2_pixel's ROP2 table and the rop2_modes test carry data from Wine
+// (dlls/win32u/dibdrv/objects.c, LGPL-2.1-or-later); the rest is Apache-2.0.
 use std::sync::Arc;
 
 use runtime::Context;
