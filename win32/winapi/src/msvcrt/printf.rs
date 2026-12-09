@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// The format engine is a port of FreeBSD libc (the notice below); the rest is Apache-2.0.
+// See NOTICE and doc/LICENSING.md.
+
 //! The printf family: one format engine for narrow and wide output, over variadic slots or a
 //! va_list.
 //!
@@ -171,6 +175,7 @@ impl Flags {
 
 const C: fn(u8) -> u16 = |c| c as u16;
 
+// provenance: other-BSD-3-Clause lib/libc/stdio/printfcommon.h [__ujtoa] (BSD-3-Clause)
 /// The digits of `v` in `base` (vfprintf.c's __ujtoa); `octzero`: a leading 0 for # octal.
 fn ujtoa(mut v: u64, base: u64, octzero: bool, upper: bool) -> Vec<u16> {
     let xdigs: &[u8] = if upper {
@@ -193,6 +198,7 @@ fn ujtoa(mut v: u64, base: u64, octzero: bool, upper: bool) -> Vec<u16> {
     cp
 }
 
+// provenance: other-BSD-3-Clause lib/libc/stdio/vfprintf.c [__vfprintf] (BSD-3-Clause)
 /// Format `fmt` (code units: bytes for the narrow API, UTF-16 for the wide one) into code
 /// units of the same width.
 pub fn format(

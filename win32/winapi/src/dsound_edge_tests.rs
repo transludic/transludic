@@ -351,7 +351,7 @@ fn unlock_traced_garbage_regions() {
     in_own_process(
         concat!(module_path!(), "::unlock_traced_garbage_regions"),
         || {
-            unsafe { std::env::set_var("THESEUS_DSOUND_TRACE", "1") };
+            unsafe { envvar::set_var("THESEUS_DSOUND_TRACE", "1") };
             let mut ctx = context();
             init();
             let end = ctx.memory.bytes.len() as u32;
@@ -813,4 +813,156 @@ fn buffer_controls_as_wine_body() {
     assert_eq!(B::SetCurrentPosition(&mut ctx, ctrl, 4095), DS_OK);
     lock().buffers.remove(&plain);
     lock().buffers.remove(&ctrl);
+}
+
+/// IDirectSound::QueryInterface as Wine's (dsound/tests/dsound.c IDirectSound_test:90-102 and
+/// dsound8.c IDirectSound8_test:71-84): IUnknown and IDirectSound give the object on both kinds;
+/// IDirectSound8 is E_NOINTERFACE on a DirectSoundCreate object, S_OK on a DirectSoundCreate8 one;
+/// a NULL out pointer is E_INVALIDARG (dsound.c:617-620).
+// provenance: wine-data dlls/dsound/tests/dsound.c IDirectSound_test (LGPL-2.1-or-later)
+#[test]
+fn direct_sound_query_interface() {
+    in_own_process(
+        concat!(module_path!(), "::direct_sound_query_interface"),
+        || {
+            let mut ctx = context();
+            init();
+            let (riid, out, ds, ds8) = (0x2000, 0x2010, 0x2100, 0x2200);
+            let ds8_vtable = 0x5000;
+            unsafe { *std::ptr::addr_of_mut!(crate::dsound8::IDirectSound8::VTABLE) = ds8_vtable };
+            ctx.memory.write::<u32>(ds, 0x5100); // an IDirectSound vtable
+            ctx.memory.write::<u32>(ds8, ds8_vtable);
+            let iid = |ctx: &mut Context, name: &str| {
+                let g = crate::iids::KNOWN
+                    .iter()
+                    .find(|k| k.0 == name)
+                    .map(|k| k.1)
+                    .unwrap_or_default();
+                ctx.memory.write::<[u8; 16]>(riid, g);
+            };
+            for (name, on_ds, on_ds8) in [
+                ("IID_IUnknown", DS_OK, DS_OK),
+                ("IID_IDirectSound", DS_OK, DS_OK),
+                ("IID_IDirectSound8", 0x8000_4002, DS_OK),
+            ] {
+                iid(&mut ctx, name);
+                for (this, want) in [(ds, on_ds), (ds8, on_ds8)] {
+                    ctx.memory.write::<u32>(out, 0xdead);
+                    assert_eq!(
+                        IDirectSound::QueryInterface(&mut ctx, this, riid, out),
+                        want,
+                        "{name} on {this:#x}"
+                    );
+                    let got = ctx.memory.read::<u32>(out);
+                    assert_eq!(got, if want == DS_OK { this } else { 0 }, "{name}");
+                }
+            }
+            assert_eq!(
+                IDirectSound::QueryInterface(&mut ctx, ds, riid, 0),
+                0x8007_0057
+            );
+        },
+    );
+}
+
+/// IDirectSound3DBuffer has its own reference count, and its buffer lives until both counts are 0
+/// (Wine: dsound/tests/dsound.c:376-387 — QueryInterface then AddRef is 2, and the buffer's own
+/// AddRef is 2 too; ds3d.c:690 — the 3D interface released to 0; sound3d.c:406-430 numIfaces).
+/// IDirectSound3DListener: its own count, and QueryInterface is the primary buffer's
+/// (ds3d.c:1199-1229: IDirectSoundBuffer gives the primary, released back to 1; the listener
+/// released to 0; an unknown IID refused).
+// provenance: wine-data dlls/dsound/tests/ds3d.c test_secondary (LGPL-2.1-or-later)
+#[test]
+fn ds3d_reference_counts() {
+    in_own_process(concat!(module_path!(), "::ds3d_reference_counts"), || {
+        use crate::dsound8::{IDirectSound3DBuffer as B3, IDirectSound3DListener as L3};
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        init();
+        unsafe {
+            *std::ptr::addr_of_mut!(B3::VTABLE) = 0x5000;
+            *std::ptr::addr_of_mut!(L3::VTABLE) = 0x5100;
+        }
+        let (this, primary, riid, out) = (0x7000_0021, 0x7000_0031, 0x2000, 0x2010);
+        let mut b = buffer(64, 1, 16);
+        b.caps_flags = DSBCAPS_FLAGS::CTRL3D;
+        b.ds3d = Some(Default::default());
+        lock().buffers.insert(this, b);
+        let mut p = buffer(64, 2, 16);
+        p.primary = true;
+        lock().buffers.insert(primary, p);
+        let iid = |ctx: &mut Context, name: &str| {
+            let g = crate::iids::KNOWN
+                .iter()
+                .find(|k| k.0 == name)
+                .map(|k| k.1)
+                .unwrap_or_default();
+            ctx.memory.write::<[u8; 16]>(riid, g);
+        };
+
+        iid(&mut ctx, "IID_IDirectSound3DBuffer");
+        assert_eq!(
+            IDirectSoundBuffer::QueryInterface(&mut ctx, this, riid, out),
+            DS_OK
+        );
+        let b3 = ctx.memory.read::<u32>(out);
+        assert_ne!(b3, 0);
+        assert_eq!(B3::AddRef(&mut ctx, b3), 2, "dsound.c:381");
+        assert_eq!(
+            IDirectSoundBuffer::AddRef(&mut ctx, this),
+            2,
+            "dsound.c:385"
+        );
+        // The buffer's own interfaces released: it stays while its 3D interface is held.
+        assert_eq!(IDirectSoundBuffer::Release(&mut ctx, this), 1);
+        assert_eq!(IDirectSoundBuffer::Release(&mut ctx, this), 0);
+        assert!(
+            lock().buffers.contains_key(&this),
+            "kept by its 3D interface"
+        );
+        assert_eq!(B3::Release(&mut ctx, b3), 1);
+        assert_eq!(B3::Release(&mut ctx, b3), 0, "ds3d.c:690");
+        assert!(
+            !lock().buffers.contains_key(&this),
+            "both counts 0: destroyed"
+        );
+        assert_eq!(
+            B3::AddRef(&mut ctx, b3),
+            0,
+            "the 3D object went with its buffer"
+        );
+
+        iid(&mut ctx, "IID_IDirectSound3DListener");
+        assert_eq!(
+            IDirectSoundBuffer::QueryInterface(&mut ctx, primary, riid, out),
+            DS_OK
+        );
+        let l3 = ctx.memory.read::<u32>(out);
+        assert_ne!(l3, 0);
+        iid(&mut ctx, "IID_IDirectSoundBuffer");
+        assert_eq!(L3::QueryInterface(&mut ctx, l3, riid, out), DS_OK);
+        assert_eq!(ctx.memory.read::<u32>(out), primary, "ds3d.c:1205");
+        assert_eq!(
+            IDirectSoundBuffer::Release(&mut ctx, primary),
+            1,
+            "ds3d.c:1210"
+        );
+        iid(&mut ctx, "IID_IDirectSoundNotify");
+        assert_eq!(L3::QueryInterface(&mut ctx, l3, riid, out), 0x8000_4002);
+        assert_eq!(ctx.memory.read::<u32>(out), 0);
+        assert_eq!(L3::Release(&mut ctx, l3), 0, "ds3d.c:1227");
+        // A secondary buffer (through IDirectSoundBuffer8) has no listener (Wine buffer.c:930),
+        // and asking doesn't make it the listener's buffer.
+        let second = 0x7000_0041;
+        lock().buffers.insert(second, buffer(64, 1, 16));
+        iid(&mut ctx, "IID_IDirectSound3DListener");
+        assert_eq!(
+            crate::dsound8::IDirectSoundBuffer8::QueryInterface(&mut ctx, second, riid, out),
+            0x8000_4002
+        );
+        iid(&mut ctx, "IID_IDirectSoundBuffer");
+        assert_eq!(L3::QueryInterface(&mut ctx, l3, riid, out), DS_OK);
+        assert_eq!(ctx.memory.read::<u32>(out), primary, "still the primary's");
+    });
 }

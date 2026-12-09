@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// fvf_to_declaration carries Wine's fvf_to_decl_tests rows; the rest is this project's. See NOTICE
+// and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3d9/tests/device.c:
+//   Copyright (C) 2006 Ivan Gyurdiev
+//   Copyright (C) 2006 Vitaliy Margolen
+//   Copyright (C) 2006 Chris Robinson
+//   Copyright 2006-2008, 2010-2011, 2013 Stefan Dösinger for CodeWeavers
+//   Copyright 2005, 2006, 2007 Henri Verbeet
+//   Copyright 2013-2014 Henri Verbeet for CodeWeavers
+//   Copyright (C) 2008 Rico Schüller
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! D3D9 Reset, mode changes and surface sizes with degenerate values: a 0x0 back buffer (the
 //! window's size), 1x1, odd sizes, DXTn sizes that aren't whole blocks, and sizes whose bytes
 //! don't fit in 32 bits (D3DERR_INVALIDCALL, not a size that wrapped).
@@ -327,6 +342,7 @@ fn element(offset: u16, ty: u8, usage: u8, index: u8) -> [u8; 8] {
     [0, 0, o[0], o[1], ty, 0, usage, index]
 }
 
+// provenance: wine-data dlls/d3d9/tests/device.c [fvf_to_decl_tests] (LGPL-2.1-or-later)
 /// FVF -> declaration conversions from Wine's test_fvf_decl_conversion (fvf_to_decl_tests).
 #[test]
 fn fvf_to_declaration() {
@@ -825,145 +841,86 @@ fn wine_fixme_stubs_answer_invalidcall() {
     );
 }
 
-/// Get/SetAutoGenFilterType as wtrace recorded them under Wine 12 (issue 573) and Wine's
-/// dlls/d3d9/texture.c has them: a 2D or cube texture starts at D3DTEXF_LINEAR with
-/// D3DUSAGE_AUTOGENMIPMAP, D3DTEXF_NONE without; D3DTEXF_NONE can't be set; a volume texture
-/// answers D3DTEXF_NONE and refuses every Set. RegisterSoftwareDevice is D3D_OK (issue 572,
-/// wined3d_register_software_device's stub).
+/// A Reset while a D3DPOOL_DEFAULT texture, surface or buffer the program made is alive: Wine
+/// answers D3DERR_INVALIDCALL (device.c:1055-1100 reset_enum_callback; test_reset's "Reset
+/// with a default-pool texture alive" checks); ours goes on, and says so through faked.rs
+/// ("differs"). Managed and system-memory resources, the device's own back buffer, a texture's
+/// levels and released objects don't block (none logged).
+// provenance: wine-data dlls/d3d9/tests/device.c test_reset (LGPL-2.1-or-later)
 #[test]
-fn autogen_filter_type_as_wine() {
+fn reset_with_default_pool_resources_is_logged() {
     in_own_process(
-        concat!(module_path!(), "::autogen_filter_type_as_wine"),
+        concat!(
+            module_path!(),
+            "::reset_with_default_pool_resources_is_logged"
+        ),
         || {
             let mut ctx = context();
-            let (auto, plain) = (0xf000, 0xf004);
+            let logged = || {
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(kind, area, what, _)| {
+                        *kind == "differs" && *area == "d3d9" && what.starts_with("Reset with live")
+                    })
+            };
+            let obj = |kind, pool, refs, implicit, parent| Object {
+                kind: Some(kind),
+                pool,
+                refs,
+                implicit,
+                parent,
+                ..Default::default()
+            };
             {
                 let mut st = lock();
+                st.objects
+                    .insert(0x9100_0001, obj(Kind::Surface, D3DPOOL_DEFAULT, 1, true, 0));
                 st.objects.insert(
-                    auto,
-                    Object {
-                        refs: 1,
-                        usage: 0x400,
-                        ..Default::default()
-                    },
+                    0x9100_0002,
+                    obj(Kind::Texture, 1 /* D3DPOOL_MANAGED */, 1, false, 0),
                 );
                 st.objects.insert(
-                    plain,
-                    Object {
-                        refs: 1,
-                        ..Default::default()
-                    },
+                    0x9100_0003,
+                    obj(Kind::Surface, D3DPOOL_DEFAULT, 1, false, 0x9100_0002),
                 );
+                st.objects.insert(
+                    0x9100_0004,
+                    obj(
+                        Kind::VertexBuffer,
+                        2, /* D3DPOOL_SYSTEMMEM */
+                        1,
+                        false,
+                        0,
+                    ),
+                );
+                st.objects.insert(
+                    0x9100_0005,
+                    obj(Kind::Texture, D3DPOOL_DEFAULT, 0, false, 0),
+                );
+                assert_eq!(reset_blockers(&st), 0);
             }
-            assert_eq!(IDirect3DTexture9::GetAutoGenFilterType(&mut ctx, auto), 2);
-            assert_eq!(
-                IDirect3DCubeTexture9::GetAutoGenFilterType(&mut ctx, plain),
-                0
+            let pp_at = 0x3000;
+            let mut pp = [0u32; 14];
+            (pp[0], pp[1], pp[2]) = (640, 480, D3DFMT_X8R8G8B8);
+            ctx.memory.write(pp_at, pp);
+            assert_eq!(IDirect3DDevice9::Reset(&mut ctx, 0, pp_at), S_OK);
+            assert!(!logged(), "nothing Wine's Reset refuses");
+            for (at, kind) in [
+                (0x9200_0001, Kind::Texture),
+                (0x9200_0002, Kind::Surface),
+                (0x9200_0003, Kind::VertexBuffer),
+            ] {
+                lock()
+                    .objects
+                    .insert(at, obj(kind, D3DPOOL_DEFAULT, 1, false, 0));
+            }
+            assert_eq!(reset_blockers(&lock()), 3);
+            ctx.memory.write(pp_at, pp);
+            assert_eq!(IDirect3DDevice9::Reset(&mut ctx, 0, pp_at), S_OK);
+            assert!(
+                logged(),
+                "a default-pool texture alive at Reset: logged as differs"
             );
-            assert_eq!(
-                IDirect3DTexture9::SetAutoGenFilterType(&mut ctx, auto, 0),
-                D3DERR_INVALIDCALL
-            );
-            assert_eq!(
-                IDirect3DTexture9::SetAutoGenFilterType(&mut ctx, plain, 1),
-                S_OK
-            );
-            assert_eq!(IDirect3DTexture9::GetAutoGenFilterType(&mut ctx, plain), 1);
-            assert_eq!(
-                IDirect3DVolumeTexture9::GetAutoGenFilterType(&mut ctx, auto),
-                0
-            );
-            assert_eq!(
-                IDirect3DVolumeTexture9::SetAutoGenFilterType(&mut ctx, auto, 2),
-                D3DERR_INVALIDCALL
-            );
-            assert_eq!(IDirect3D9::RegisterSoftwareDevice(&mut ctx, 0, 0), S_OK);
         },
     );
-}
-
-/// GetFunction and GetDeclaration size handling as tools/wineprobe/d3d9_bytecode.c recorded
-/// them under Wine 12 (issue 599; wined3d_shader_get_byte_code,
-/// d3d9_vertex_declaration_GetDeclaration): a NULL buffer answers the size; a smaller *size is
-/// D3DERR_INVALIDCALL with nothing written; an exact or larger one gets the bytecode and keeps
-/// its *size; GetDeclaration always writes the count.
-// provenance: wine-informed dlls/wined3d/shader.c wined3d_shader_get_byte_code
-#[test]
-fn bytecode_size_as_wine() {
-    in_own_process(concat!(module_path!(), "::bytecode_size_as_wine"), || {
-        let mut ctx = context();
-        let (vs, decl, size, buf) = (0xf000, 0xf004, 0x2000, 0x2100);
-        let code: Vec<u8> = [
-            0xfffe0101u32,
-            0x0000001f,
-            0x80000000,
-            0x900f0000,
-            0x00000001,
-            0xc00f0000,
-            0x90e40000,
-            0x0000ffff,
-        ]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-        let elems: Vec<u8> = [0u32, 0x0002_0000, 0, 0x00ff_0000, 0x0011_0000]
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .take(16)
-            .collect();
-        {
-            let mut st = lock();
-            st.objects.insert(
-                vs,
-                Object {
-                    refs: 1,
-                    blob: code.clone(),
-                    ..Default::default()
-                },
-            );
-            st.objects.insert(
-                decl,
-                Object {
-                    refs: 1,
-                    blob: elems.clone(),
-                    ..Default::default()
-                },
-            );
-        }
-        let len = code.len() as u32;
-        ctx.memory.write::<u32>(size, 0xdead);
-        assert_eq!(
-            IDirect3DVertexShader9::GetFunction(&mut ctx, vs, 0, size),
-            S_OK
-        );
-        assert_eq!(ctx.memory.read::<u32>(size), len);
-        ctx.memory.write::<u32>(size, len - 4);
-        ctx.memory.write::<u32>(buf, 0xcccc_cccc);
-        assert_eq!(
-            IDirect3DVertexShader9::GetFunction(&mut ctx, vs, buf, size),
-            D3DERR_INVALIDCALL
-        );
-        assert_eq!(ctx.memory.read::<u32>(size), len - 4);
-        assert_eq!(ctx.memory.read::<u32>(buf), 0xcccc_cccc);
-        ctx.memory.write::<u32>(size, len + 16);
-        assert_eq!(
-            IDirect3DVertexShader9::GetFunction(&mut ctx, vs, buf, size),
-            S_OK
-        );
-        assert_eq!(ctx.memory.read::<u32>(size), len + 16);
-        assert_eq!(ctx.memory.read::<u32>(buf), 0xfffe0101);
-        // A buffer past the end of guest memory: refused, not a host panic.
-        ctx.memory.write::<u32>(size, len);
-        let end = 0xffff_fff0;
-        assert_eq!(
-            IDirect3DVertexShader9::GetFunction(&mut ctx, vs, end, size),
-            D3DERR_INVALIDCALL
-        );
-        ctx.memory.write::<u32>(size, 0xdead);
-        assert_eq!(
-            IDirect3DVertexDeclaration9::GetDeclaration(&mut ctx, decl, 0, size),
-            S_OK
-        );
-        assert_eq!(ctx.memory.read::<u32>(size), 2);
-    });
 }

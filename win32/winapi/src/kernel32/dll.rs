@@ -318,9 +318,19 @@ fn log_lookup(line: String) {
 
 fn load_library(ctx: &mut Context, filename: &str) -> HMODULE {
     // A translated module of the program: run its DllMain (with no lock held).
-    if let Some(base) = crate::program::load(ctx, filename) {
-        log_lookup(lookup_line("LoadLibrary", None, filename, base));
-        return base;
+    match crate::program::load(ctx, filename) {
+        Some(Ok(base)) => {
+            log_lookup(lookup_line("LoadLibrary", None, filename, base));
+            return base;
+        }
+        // Wine: dlls/kernelbase/loader.c load_library: the loader's status as the last error.
+        // provenance: wine-informed dlls/kernelbase/loader.c load_library
+        Some(Err(e)) => {
+            log_lookup(lookup_line("LoadLibrary", None, filename, 0));
+            super::set_last_error(e.win32_error());
+            return 0;
+        }
+        None => {}
     }
     let addr = lock().dlls.load_library(filename);
     log_lookup(lookup_line("LoadLibrary", None, filename, addr));

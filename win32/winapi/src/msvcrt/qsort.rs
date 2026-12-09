@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// The sort is a port of FreeBSD libc (the notice below); the rest is Apache-2.0.
+// See NOTICE and doc/LICENSING.md.
+
 //! qsort over guest memory, with the program's comparator.
 //!
 //! Provenance: a Rust port of FreeBSD libc's lib/libc/stdlib/qsort.c (Bentley & McIlroy's
@@ -176,6 +180,7 @@ impl Sorter<'_> {
     }
 }
 
+// provenance: other-BSD-3-Clause lib/libc/stdlib/qsort.c [qsort] (BSD-3-Clause)
 #[win32_derive::dllexport(cdecl)]
 pub fn qsort(ctx: &mut Context, base: u32, nmemb: u32, size: u32, compar: u32) {
     if size == 0 {

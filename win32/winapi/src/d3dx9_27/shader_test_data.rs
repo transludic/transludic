@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-data dlls/d3dx9_36/tests/shader.c (LGPL-2.1-or-later)
+// Wine's test data, generated from its test. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/tests/shader.c:
+//   Copyright 2008 Luis Busquets
+//   Copyright 2011 Travis Athougies
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! Test data from Wine dlls/d3dx9_36/tests/shader.c (wine-12.0-rc1; LGPL 2.1+, as Wine),
 //! generated from it: the shader blobs and the expected tables, in Rust syntax.
 #![allow(clippy::unreadable_literal)]
