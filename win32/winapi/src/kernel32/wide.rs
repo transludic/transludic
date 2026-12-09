@@ -17,7 +17,7 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
-const INVALID_FILE_ATTRIBUTES: u32 = 0xffff_ffff;
+pub(super) const INVALID_FILE_ATTRIBUTES: u32 = 0xffff_ffff;
 const ERROR_INVALID_HANDLE: u32 = 6;
 
 pub(super) fn wstr(ctx: &Context, p: Ptr<u16>) -> String {
@@ -62,7 +62,7 @@ pub fn GetCurrentDirectoryW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 pub fn SetCurrentDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
     ok_or_error(
-        host::fs::set_current_dir(&resolve_real(&name)),
+        super::file::change_dir(&resolve_real(&name)),
         "SetCurrentDirectoryW",
         &name,
     )
@@ -75,9 +75,13 @@ pub(super) fn file_attributes(name: &str) -> u32 {
     // ERROR_PATH_NOT_FOUND (both recorded under Wine: tools/wineprobe/kernel32_k32cov.c).
     let path = resolve_path(name);
     if !host::fs::exists(&path) {
+        // A directory only THESEUS_OVERLAY has (resolve_path shadows files only).
+        if super::file::is_merged_dir(&path) {
+            return FILE_ATTRIBUTE_DIRECTORY;
+        }
         let parent_missing = path
             .parent()
-            .is_some_and(|p| !p.as_os_str().is_empty() && !host::fs::is_dir(p));
+            .is_some_and(|p| !p.as_os_str().is_empty() && !super::file::is_merged_dir(p));
         set_last_error(if parent_missing { 3 } else { 2 });
         return INVALID_FILE_ATTRIBUTES;
     }
@@ -619,7 +623,7 @@ fn put_str(ctx: &mut Context, buf: Ptr<u8>, size: u32, s: &str) -> u32 {
 
 // The Windows directories, as on Windows 98. Nothing is there: programs ask for them to find
 // system files (Unreal's first-run setup looks for DirectX and 3D drivers in them).
-const WINDOWS_DIR: &str = "C:\\WINDOWS";
+pub(crate) const WINDOWS_DIR: &str = "C:\\WINDOWS";
 pub(crate) const SYSTEM_DIR: &str = "C:\\WINDOWS\\SYSTEM";
 
 #[win32_derive::dllexport]

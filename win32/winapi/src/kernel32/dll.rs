@@ -132,7 +132,7 @@ pub fn lookup_export(dll: &str, func: &str) -> Option<u32> {
 /// DLL), its file in the system directory, where Windows keeps its own DLLs.
 // Wine: dlls/kernelbase/loader.c GetModuleFileNameW (the loader's path of the module; builtins
 // are in system32)
-fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, str>> {
+pub(super) fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, str>> {
     let base = if hModule == 0 {
         lock().image_base
     } else {

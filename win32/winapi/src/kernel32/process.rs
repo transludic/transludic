@@ -3,7 +3,7 @@ use zerocopy::FromBytes;
 
 use crate::{
     heap::Heap,
-    kernel32::{self, HANDLE, lock, teb},
+    kernel32::{self, HANDLE, Object, lock, teb},
 };
 
 #[win32_derive::dllexport]
@@ -137,6 +137,126 @@ pub const CURRENT_PROCESS_HANDLE: HANDLE = -1i32 as u32;
 #[win32_derive::dllexport]
 pub fn GetCurrentProcess(_ctx: &mut Context) -> HANDLE {
     CURRENT_PROCESS_HANDLE
+}
+
+/// OpenProcess: the only process is the program (GetCurrentProcessId), opened as the
+/// current-process pseudo handle (CloseHandle accepts it; other processes aren't run here).
+/// Another id is ERROR_INVALID_PARAMETER, as Wine's NtOpenProcess of an unknown id
+/// (STATUS_INVALID_CID; tools/wineprobe/kernel32_push_missing.c).
+// provenance: wine-informed dlls/kernelbase/process.c OpenProcess
+#[win32_derive::dllexport]
+pub fn OpenProcess(
+    ctx: &mut Context,
+    dwDesiredAccess: u32,
+    bInheritHandle: bool,
+    dwProcessId: u32,
+) -> u32 {
+    let _ = (dwDesiredAccess, bInheritHandle);
+    if dwProcessId != kernel32::GetCurrentProcessId(ctx) {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    CURRENT_PROCESS_HANDLE
+}
+
+/// GetThreadContext: a handle that isn't a thread is ERROR_INVALID_HANDLE (Wine); another
+/// thread's registers aren't kept where this could read them.
+// provenance: wine-informed dlls/kernelbase/thread.c GetThreadContext
+#[win32_derive::dllexport]
+pub fn GetThreadContext(ctx: &mut Context, hThread: HANDLE, lpContext: u32) -> bool {
+    let is_thread = hThread == ctx.thread_handle
+        || hThread == 0xffff_fffe
+        || matches!(
+            kernel32::lock()
+                .objects
+                .get(crate::HANDLE::from_raw(hThread)),
+            Some(Object::Thread(_))
+        );
+    if !is_thread {
+        kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    crate::unimplemented_call!("kernel32!GetThreadContext", 0u32, hThread, lpContext) != 0
+}
+
+/// LoadModule: the program is looked up as Wine does (SearchPath with ".exe", then as given),
+/// whose failure is the return value; a found program would be started with CreateProcess,
+/// which doesn't run other programs here.
+// provenance: wine-informed dlls/kernel32/process.c LoadModule
+#[win32_derive::dllexport]
+pub fn LoadModule(ctx: &mut Context, lpModuleName: u32, lpParameterBlock: u32) -> u32 {
+    if lpModuleName == 0 {
+        return 2; // ERROR_FILE_NOT_FOUND
+    }
+    let name = ctx.memory.read_str(lpModuleName).to_string();
+    if super::lfile::search_path(None, &name, Some(".exe"))
+        .or_else(|| super::lfile::search_path(None, &name, None))
+        .is_none()
+    {
+        return 2; // ERROR_FILE_NOT_FOUND (SearchPath's)
+    }
+    crate::unimplemented_call!("kernel32!LoadModule", 2u32, lpModuleName, lpParameterBlock)
+}
+
+/// UTRegister/UTUnRegister and ThunkConnect32: Win95's 32-to-16-bit thunks, through Wine's
+/// krnl386.exe16. There's no 16-bit code here, so the 16-bit DLL never loads: UTRegister fails
+/// with LoadLibrary16's ERROR_FILE_NOT_FOUND (Wine 12, a missing DLL), UTUnRegister has
+/// nothing to undo, and ThunkConnect32 reports failure (0).
+// provenance: wine-informed dlls/krnl386.exe16/utthunk.c UTRegister
+#[win32_derive::dllexport]
+pub fn UTRegister(
+    ctx: &mut Context,
+    hModule: u32,
+    lpsz16BITDLL: u32,
+    lpszInitName: u32,
+    lpszProcName: u32,
+    ppfn32Thunk: u32,
+    pfnUT32CallBack: u32,
+    lpBuff: u32,
+) -> bool {
+    let _ = (
+        hModule,
+        lpszInitName,
+        lpszProcName,
+        ppfn32Thunk,
+        pfnUT32CallBack,
+        lpBuff,
+    );
+    let dll = if lpsz16BITDLL != 0 {
+        ctx.memory.read_str(lpsz16BITDLL).to_string()
+    } else {
+        String::new()
+    };
+    log::warn!("UTRegister({dll:?}): no 16-bit DLLs");
+    kernel32::set_last_error(2); // ERROR_FILE_NOT_FOUND
+    false
+}
+
+// provenance: wine-informed dlls/krnl386.exe16/utthunk.c UTUnRegister
+#[win32_derive::dllexport]
+pub fn UTUnRegister(_ctx: &mut Context, _hModule: u32) {}
+
+// provenance: wine-informed dlls/krnl386.exe16/thunk.c ThunkConnect32
+#[win32_derive::dllexport]
+pub fn ThunkConnect32(
+    _ctx: &mut Context,
+    TD: u32,
+    thunkfun16: u32,
+    module16: u32,
+    module32: u32,
+    hmod32: u32,
+    dwReason: u32,
+) -> u32 {
+    crate::unimplemented_call!(
+        "kernel32!ThunkConnect32",
+        0u32,
+        TD,
+        thunkfun16,
+        module16,
+        module32,
+        hmod32,
+        dwReason
+    )
 }
 
 /// A duplicate is the same handle, counted once more: threads, events, mutexes and semaphores

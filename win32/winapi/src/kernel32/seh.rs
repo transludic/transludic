@@ -179,8 +179,15 @@ pub fn RaiseException_stdcall(ctx: &mut Context) -> Cont {
     let ret = ctx.cpu.regs.eip_context;
     let code = ctx.memory.read::<u32>(esp + 4);
     let flags = ctx.memory.read::<u32>(esp + 8);
-    let nargs = ctx.memory.read::<u32>(esp + 12).min(15);
+    // provenance: wine-informed dlls/kernelbase/debug.c RaiseException
+    // Wine: the parameters are copied only when there are some and a pointer to them
+    // (`if (count && args)`), at most EXCEPTION_MAXIMUM_PARAMETERS; NULL args is 0 parameters.
     let pargs = ctx.memory.read::<u32>(esp + 16);
+    let nargs = if pargs == 0 {
+        0
+    } else {
+        ctx.memory.read::<u32>(esp + 12).min(15)
+    };
     let args: Vec<u32> = (0..nargs)
         .map(|i| {
             if pargs != 0 {
@@ -253,7 +260,7 @@ pub fn RtlUnwind(
     TargetFrame: u32,
     _TargetIp: u32,
     ExceptionRecord: u32,
-    _ReturnValue: u32,
+    ReturnValue: u32,
 ) {
     // The callers (_global_unwind2, __CxxFrameHandler) continue right after the call, which is
     // where TargetIp points.
@@ -294,7 +301,10 @@ pub fn RtlUnwind(
         set_chain_head(ctx, next);
         frame = next;
     }
+    // provenance: wine-informed dlls/ntdll/signal_i386.c RtlUnwind
+    // Wine's RtlUnwind resumes the caller with the registers it was called with, except
+    // eax = ReturnValue (`context->Eax = retval`, then NtContinue).
     let mut regs = saved;
-    regs.eax = ctx.cpu.regs.eax;
+    regs.eax = ReturnValue;
     ctx.cpu.regs = regs;
 }

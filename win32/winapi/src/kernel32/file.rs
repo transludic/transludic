@@ -44,6 +44,30 @@ fn initial_cwd() -> &'static std::path::Path {
     CWD.get_or_init(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
 }
 
+/// The current directory as the program named it (resolve_real's path, under the C: root), set
+/// by `change_dir`. The host's own current directory is the same directory with symlinks
+/// resolved, which can leave the C: root: Jedi Knight's tree has c/jedidemo -> .., so
+/// C:\jedidemo's host cwd was the directory above c/, relative paths lost the overlay
+/// (resolve_path compares them with the C: root) and GetCurrentDirectory said C:\.
+static CURRENT_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// The current directory under the C: root (see CURRENT_DIR).
+fn current_dir() -> std::path::PathBuf {
+    let cur = CURRENT_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    cur.unwrap_or_else(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
+}
+
+/// Make `path` (a path resolve_real gave) the current directory, on the host too.
+pub(super) fn change_dir(path: &std::path::Path) -> std::io::Result<()> {
+    initial_cwd();
+    host::fs::set_current_dir(path)?;
+    *CURRENT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
+    Ok(())
+}
+
 /// THESEUS_CWD=<Windows path>: the program's current directory at start (a launcher's working
 /// directory, e.g. C:\WC2R\x86), instead of C:\ (the host's cwd).
 pub fn set_startup_dir() {
@@ -51,7 +75,7 @@ pub fn set_startup_dir() {
         return;
     };
     initial_cwd();
-    if let Err(err) = host::fs::set_current_dir(&resolve_real(&dir)) {
+    if let Err(err) = change_dir(&resolve_real(&dir)) {
         log::warn!("THESEUS_CWD={dir}: {err}");
     }
 }
@@ -161,7 +185,7 @@ pub fn resolve_real(path: &str) -> std::path::PathBuf {
         initial_cwd().to_path_buf()
     } else {
         // Absolute base so that ".." components resolve properly.
-        host::fs::current_dir().unwrap_or_else(|_| ".".into())
+        current_dir()
     };
     'component: for comp in path.split('/') {
         if comp.is_empty() || comp == "." {
@@ -227,10 +251,7 @@ fn list_dir(
     overlay: Option<(&std::path::Path, &std::path::Path)>,
 ) -> Vec<host::fs::DirEntry> {
     let mut entries = host::fs::read_dir(dir).unwrap_or_default();
-    let ov_dir = overlay.and_then(|(ov, root)| {
-        let path = in_overlay(ov, dir.strip_prefix(root).ok()?)?;
-        host::fs::is_dir(&path).then_some(path)
-    });
+    let ov_dir = overlay.and_then(|(ov, root)| overlay_dir(ov, root, dir));
     for o in ov_dir
         .and_then(|d| host::fs::read_dir(&d).ok())
         .unwrap_or_default()
@@ -257,11 +278,40 @@ fn overlay() -> Option<&'static std::path::Path> {
     static OVERLAY: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     OVERLAY
         .get_or_init(|| {
-            host::env_var("THESEUS_OVERLAY")
-                .map(std::path::PathBuf::from)
-                .filter(|p| host::fs::exists(p))
+            let ov = overlay_from(host::env_var("THESEUS_OVERLAY"), initial_cwd());
+            if let (None, Some(var)) = (&ov, host::env_var("THESEUS_OVERLAY")) {
+                log::warn!("THESEUS_OVERLAY={var}: no such directory; overlay disabled");
+            }
+            ov
         })
         .as_deref()
+}
+
+/// THESEUS_OVERLAY's directory: a relative path is relative to the directory the program was
+/// started in (the C: root), not to wherever THESEUS_CWD or SetCurrentDirectory moved the
+/// host's current directory before the overlay was first used (Jedi Knight's run: a relative
+/// overlay vanished after THESEUS_CWD, so its Resource\*.gob weren't found).
+fn overlay_from(var: Option<String>, launch: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path = launch.join(var?);
+    host::fs::is_dir(&path).then_some(path)
+}
+
+/// The overlay's directory at the same place as `real` (a path under the C: root `root`), if it
+/// has one there: a directory that may exist only in the overlay.
+fn overlay_dir(
+    ov: &std::path::Path,
+    root: &std::path::Path,
+    real: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let path = in_overlay(ov, real.strip_prefix(root).ok()?)?;
+    host::fs::is_dir(&path).then_some(path)
+}
+
+/// Whether `real` (a path resolve_real gave) is a directory in the merged view: in the real
+/// tree, or only in THESEUS_OVERLAY.
+pub(super) fn is_merged_dir(real: &std::path::Path) -> bool {
+    host::fs::is_dir(real)
+        || overlay().is_some_and(|ov| overlay_dir(ov, initial_cwd(), real).is_some())
 }
 
 /// The process's standard handles (Wine: the PEB's ProcessParameters hStdInput/Output/Error),
@@ -565,6 +615,64 @@ pub(super) fn create_file(
     }
 }
 
+const STATUS_END_OF_FILE: u32 = 0xc000_0011;
+const STATUS_PENDING: u32 = 0x103;
+
+/// The file offset an OVERLAPPED (at `ov`, if not 0) names: Offset | OffsetHigh << 32.
+fn overlapped_offset(ctx: &Context, ov: u32) -> Option<u64> {
+    (ov != 0).then(|| {
+        ctx.memory.read::<u32>(ov + 8) as u64 | (ctx.memory.read::<u32>(ov + 12) as u64) << 32
+    })
+}
+
+/// Complete an overlapped operation: its IO_STATUS_BLOCK (Internal = status, InternalHigh =
+/// bytes) and its hEvent signaled, at the end of the file too (Wine 12: NtReadFile/NtWriteFile
+/// complete synchronous I/O in the call and set the event; kernel32_push_missing.c).
+fn overlapped_done(ctx: &mut Context, ov: u32, status: u32, bytes: u32) {
+    ctx.memory.write::<u32>(ov, status);
+    ctx.memory.write::<u32>(ov + 4, bytes);
+    let event = ctx.memory.read::<u32>(ov + 16);
+    if event != 0 {
+        super::event::signal_event(crate::HANDLE::from_raw(event & !1));
+    }
+}
+
+/// GetOverlappedResult. Handles here are synchronous, so an operation is complete when this is
+/// called, unless the program left Internal at STATUS_PENDING itself.
+// provenance: wine-informed dlls/kernelbase/file.c GetOverlappedResult
+#[win32_derive::dllexport]
+pub fn GetOverlappedResult(
+    ctx: &mut Context,
+    hFile: u32,
+    lpOverlapped: u32,
+    lpNumberOfBytesTransferred: u32,
+    bWait: bool,
+) -> bool {
+    let _ = hFile;
+    let status = ctx.memory.read::<u32>(lpOverlapped);
+    if status == STATUS_PENDING {
+        if !bWait {
+            super::set_last_error(996); // ERROR_IO_INCOMPLETE
+            return false;
+        }
+        // Nothing here completes later: waiting would never end.
+        log::warn!("GetOverlappedResult: waiting on an operation left pending");
+        crate::faked::faked!(
+            "kernel32",
+            "GetOverlappedResult(bWait) on a STATUS_PENDING OVERLAPPED: returns at once"
+        );
+    }
+    let bytes = ctx.memory.read::<u32>(lpOverlapped + 4);
+    ctx.memory.write::<u32>(lpNumberOfBytesTransferred, bytes);
+    let error = match status {
+        0 | STATUS_PENDING => 0,
+        STATUS_END_OF_FILE => 38, // ERROR_HANDLE_EOF
+        _ => 31,                  // ERROR_GEN_FAILURE
+    };
+    super::set_last_error(error);
+    status == 0 || status == STATUS_PENDING
+}
+
 #[win32_derive::dllexport]
 pub fn ReadFile(
     ctx: &mut Context,
@@ -574,12 +682,25 @@ pub fn ReadFile(
     lpNumberOfBytesRead: Ptr<u32>,
     lpOverlapped: Ptr<()>,
 ) -> bool {
-    assert_eq!(lpOverlapped.addr, 0);
+    // provenance: wine-informed dlls/kernelbase/file.c ReadFile
+    // Wine: *result is 0 first; with an OVERLAPPED the read is at its Offset/OffsetHigh and its
+    // Internal/InternalHigh are the IO_STATUS_BLOCK (handles here are synchronous, so the read
+    // completes in the call: see overlapped_done).
+    if lpNumberOfBytesRead.addr != 0 {
+        let _ = lpNumberOfBytesRead.write(&mut ctx.memory, 0);
+    }
+    let offset = overlapped_offset(ctx, lpOverlapped.addr);
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("ReadFile({hFile:?}): unknown handle");
         return false;
     };
+    if let Some(offset) = offset
+        && let Err(err) = file.seek(SeekFrom::Start(offset))
+    {
+        log::warn!("ReadFile({hFile:?}) at {offset}: {err}");
+        return false;
+    }
     if !file_access_allows(hFile.to_raw(), false) {
         drop(kernel32);
         super::set_last_error(5); // ERROR_ACCESS_DENIED
@@ -609,6 +730,21 @@ pub fn ReadFile(
     }
     drop(kernel32);
     crate::idle::progress(crate::idle::Progress::Read);
+    if lpOverlapped.addr != 0 {
+        // Wine: reading nothing at the end of the file is STATUS_END_OF_FILE, which an
+        // overlapped read reports (ERROR_HANDLE_EOF) and a plain one doesn't.
+        let eof = total == 0 && nNumberOfBytesToRead != 0;
+        overlapped_done(
+            ctx,
+            lpOverlapped.addr,
+            if eof { STATUS_END_OF_FILE } else { 0 },
+            total as u32,
+        );
+        if eof {
+            super::set_last_error(38); // ERROR_HANDLE_EOF
+            return false;
+        }
+    }
     // Wine: ReadFile stores *result when result isn't NULL (a bad one faults: guest::bad_pointer).
     if lpNumberOfBytesRead.addr != 0
         && lpNumberOfBytesRead
@@ -630,7 +766,10 @@ pub fn WriteFile(
     lpNumberOfBytesWritten: Ptr<u32>,
     lpOverlapped: Ptr<()>,
 ) -> u32 {
-    assert_eq!(lpOverlapped.addr, 0);
+    // provenance: wine-informed dlls/kernelbase/file.c WriteFile
+    // Wine: with an OVERLAPPED the write is at its Offset/OffsetHigh, and Internal/InternalHigh
+    // receive the status and the count (see ReadFile).
+    let offset = overlapped_offset(ctx, lpOverlapped.addr);
     // Wine: dlls/kernelbase/file.c WriteFile -> NtWriteFile: a buffer the process can't read
     // fails the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS); *result is stored when
     // result isn't NULL (a bad one faults: guest::bad_pointer).
@@ -675,9 +814,18 @@ pub fn WriteFile(
     if ECHO.lock().unwrap().contains(&hFile) {
         host::host().console_write(buf);
     }
+    if let Some(offset) = offset
+        && let Err(err) = file.seek(SeekFrom::Start(offset))
+    {
+        log::warn!("WriteFile({hFile:x}) at {offset}: {err}");
+        return 0;
+    }
     match file.write_all(buf) {
         Ok(()) => {
             drop(kernel32);
+            if lpOverlapped.addr != 0 {
+                overlapped_done(ctx, lpOverlapped.addr, 0, nNumberOfBytesToWrite);
+            }
             written(ctx)
         }
         Err(err) => {
@@ -824,7 +972,7 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 
 /// The current directory as a Windows path (the initial host cwd is C:\).
 pub(crate) fn current_dir_win() -> String {
-    let cur = host::fs::current_dir().unwrap_or_default();
+    let cur = current_dir();
     let rel = cur
         .strip_prefix(initial_cwd())
         .unwrap_or(std::path::Path::new(""))
@@ -841,8 +989,11 @@ pub(crate) fn current_dir_win() -> String {
 pub fn SetCurrentDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
     let path = resolve_real(&name);
-    match host::fs::set_current_dir(&path) {
-        Ok(()) => true,
+    match change_dir(&path) {
+        Ok(()) => {
+            log::debug!("SetCurrentDirectoryA({name:?} => {path:?})");
+            true
+        }
         Err(err) => {
             log::warn!("SetCurrentDirectoryA({name:?} => {path:?}): {err}");
             false
@@ -1041,7 +1192,8 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     entries.sort_by(|a, b| {
         (a.name.to_ascii_uppercase(), &a.name).cmp(&(b.name.to_ascii_uppercase(), &b.name))
     });
-    if !root && host::fs::is_dir(&dir) {
+    // (A directory only THESEUS_OVERLAY has lists them too: the merged view.)
+    if !root && is_merged_dir(&dir) {
         for d in ["..", "."] {
             if dos_match(file_pattern, d) {
                 entries.insert(
@@ -1109,7 +1261,9 @@ pub fn FindClose(_ctx: &mut Context, hFindFile: crate::HANDLE) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_path_redirect, list_dir, redirect, shadow, wildcard_match};
+    use super::{
+        add_path_redirect, list_dir, overlay_dir, overlay_from, redirect, shadow, wildcard_match,
+    };
     use std::path::{Path, PathBuf};
 
     /// Redirects are asked in registration order, the first answer wins, and a path none of
@@ -1188,6 +1342,69 @@ mod tests {
         );
         // Without an overlay, only the real entries.
         assert_eq!(list_dir(&root.join("Data"), None).len(), 3);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A directory only THESEUS_OVERLAY has (Jedi Knight's jedidemo\resource, holding its
+    /// .gob files) is part of the merged view: it lists its entries, is a directory to
+    /// is_merged_dir, and doesn't shadow a real directory of the same name. A relative overlay
+    /// path is relative to the launch directory, whatever the current directory is later.
+    #[test]
+    fn overlay_only_directories() {
+        let base = std::env::temp_dir().join(format!("theseus-ovdir-{}", std::process::id()));
+        let (root, ov) = (base.join("c"), base.join("ov"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(root.join("jedidemo")).unwrap();
+        std::fs::create_dir_all(ov.join("jedidemo/resource")).unwrap();
+        std::fs::write(root.join("jedidemo/jk.exe"), b"x").unwrap();
+        std::fs::write(ov.join("jedidemo/resource/Res1demo.gob"), b"gob").unwrap();
+
+        // The real tree's spelling of a missing directory finds the overlay's, ignoring case.
+        let dir = root.join("jedidemo/Resource");
+        assert_eq!(
+            overlay_dir(&ov, &root, &dir),
+            Some(ov.join("jedidemo/resource"))
+        );
+        let names: Vec<_> = list_dir(&dir, Some((&ov, &root)))
+            .into_iter()
+            .map(|e| (e.name, e.is_dir, e.len))
+            .collect();
+        assert_eq!(names, vec![("Res1demo.gob".to_string(), false, 3)]);
+        // The parent lists the overlay-only directory beside the real file.
+        let mut names: Vec<_> = list_dir(&root.join("jedidemo"), Some((&ov, &root)))
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                ("jk.exe".to_string(), false),
+                ("resource".to_string(), true)
+            ]
+        );
+        // Not a directory: a file, or a path neither tree has.
+        assert_eq!(
+            overlay_dir(&ov, &root, &root.join("jedidemo/resource/Res1demo.gob")),
+            None
+        );
+        assert_eq!(
+            overlay_dir(&ov, &root, &root.join("jedidemo/episode")),
+            None
+        );
+        assert_eq!(overlay_dir(&ov, &root, &base.join("elsewhere")), None);
+
+        // THESEUS_OVERLAY: absolute, relative to the launch directory, missing, unset.
+        assert_eq!(
+            overlay_from(Some(ov.to_str().unwrap().into()), &root.join("jedidemo")),
+            Some(ov.clone())
+        );
+        assert_eq!(
+            overlay_from(Some("../ov".into()), &root),
+            Some(root.join("../ov"))
+        );
+        assert_eq!(overlay_from(Some("ov".into()), &root), None);
+        assert_eq!(overlay_from(None, &root), None);
         std::fs::remove_dir_all(&base).unwrap();
     }
 

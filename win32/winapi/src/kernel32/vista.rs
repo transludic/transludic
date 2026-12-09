@@ -180,9 +180,54 @@ pub fn GetProcessTimes(
     true
 }
 
+/// GetProcessId: the program's own id (GetCurrentProcessId) for its process handle; another
+/// handle isn't a process (ERROR_INVALID_HANDLE, 0). Wine: GetProcessId(GetCurrentProcess())
+/// is GetCurrentProcessId() (it was 1 here, another id than GetCurrentProcessId's).
+// provenance: wine-informed dlls/kernelbase/process.c GetProcessId
 #[win32_derive::dllexport]
-pub fn GetProcessId(_ctx: &mut Context, Process: u32) -> u32 {
-    1
+pub fn GetProcessId(ctx: &mut Context, Process: u32) -> u32 {
+    if Process != super::process::CURRENT_PROCESS_HANDLE {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    super::GetCurrentProcessId(ctx)
+}
+
+/// GetThreadTimes: as GetProcessTimes, for a thread handle (a bad one is ERROR_INVALID_HANDLE).
+/// Per-thread CPU times aren't measured: kernel time 0, user time the time since start
+/// (counted as faked).
+// provenance: wine-informed dlls/kernelbase/thread.c GetThreadTimes
+#[win32_derive::dllexport]
+pub fn GetThreadTimes(
+    ctx: &mut Context,
+    hThread: u32,
+    lpCreationTime: u32,
+    lpExitTime: u32,
+    lpKernelTime: u32,
+    lpUserTime: u32,
+) -> bool {
+    let is_thread = hThread == ctx.thread_handle
+        || hThread == 0xffff_fffe
+        || matches!(
+            super::lock().objects.get(crate::HANDLE::from_raw(hThread)),
+            Some(super::Object::Thread(_))
+        );
+    if !is_thread {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    crate::faked::faked!(
+        "kernel32",
+        "GetThreadTimes: no per-thread CPU times (the process's)"
+    );
+    GetProcessTimes(
+        ctx,
+        super::process::CURRENT_PROCESS_HANDLE,
+        lpCreationTime,
+        lpExitTime,
+        lpKernelTime,
+        lpUserTime,
+    )
 }
 
 /// The memory figures GlobalMemoryStatusEx reports: (dwMemoryLoad, TotalPhys, AvailPhys,

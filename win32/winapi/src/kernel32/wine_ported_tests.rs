@@ -2389,3 +2389,465 @@ fn wtrace_0633_0636() {
         );
     });
 }
+
+// ---- push25: functions winapi lacked or stubbed, against Wine 12
+// (tools/wineprobe/kernel32_push_missing.c, recorded under wine-12.0-rc1)
+
+// provenance: clean (expected values: a Wine 12 run of tools/wineprobe/kernel32_push_missing.c)
+/// Serial ports and console input on a file, NULL and INVALID_HANDLE_VALUE: Wine 12 fails
+/// every Comm call with ERROR_INVALID_HANDLE, except a NULL DCB or timeouts pointer and an
+/// EscapeCommFunction function out of 1..=9 (ERROR_INVALID_PARAMETER first) and
+/// SetCommTimeouts on a file (ERROR_NOT_SUPPORTED); the console input calls are
+/// ERROR_INVALID_HANDLE with the count 0 (Peek/Read) or untouched.
+#[test]
+fn push_comm_and_console_follow_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_comm_and_console_follow_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("pushcomm");
+            put_a(&mut ctx, 0x2000, b"push_missing.tmp\0");
+            let file = CreateFileA(
+                &mut ctx,
+                Ptr::new(0x2000),
+                0xc000_0000,
+                0,
+                Ptr::new(0),
+                Ok(CreationDisposition::CREATE_ALWAYS),
+                0,
+                0,
+            );
+            assert!(!file.is_invalid());
+            let (dcb, buf, count) = (0x3000u32, 0x3100u32, 0x3200u32);
+            let r = |ctx: &mut runtime::Context, f: &dyn Fn(&mut runtime::Context) -> bool| {
+                set_last_error(0xdeadbeef);
+                let ok = f(ctx);
+                (ok, last_error())
+            };
+            for (h, name) in [(file.to_raw(), "file"), (0, "NULL"), (u32::MAX, "INVALID")] {
+                let timeouts_error = if name == "file" { 50 } else { 6 };
+                assert_eq!(
+                    r(&mut ctx, &|c| GetCommState(c, h, dcb)),
+                    (false, 6),
+                    "{name}"
+                );
+                assert_eq!(
+                    r(&mut ctx, &|c| GetCommState(c, h, 0)),
+                    (false, 87),
+                    "{name}"
+                );
+                assert_eq!(
+                    r(&mut ctx, &|c| SetCommState(c, h, dcb)),
+                    (false, 6),
+                    "{name}"
+                );
+                assert_eq!(
+                    r(&mut ctx, &|c| SetCommState(c, h, 0)),
+                    (false, 87),
+                    "{name}"
+                );
+                assert_eq!(
+                    r(&mut ctx, &|c| SetCommTimeouts(c, h, dcb)),
+                    (false, timeouts_error),
+                    "{name}"
+                );
+                assert_eq!(
+                    r(&mut ctx, &|c| ClearCommError(c, h, buf, dcb)),
+                    (false, 6),
+                    "{name}"
+                );
+                assert_eq!(
+                    r(&mut ctx, &|c| EscapeCommFunction(c, h, 5)),
+                    (false, 6),
+                    "{name}"
+                );
+                assert_eq!(
+                    r(&mut ctx, &|c| EscapeCommFunction(c, h, 0)),
+                    (false, 87),
+                    "{name}"
+                );
+                assert_eq!(
+                    r(&mut ctx, &|c| EscapeCommFunction(c, h, 10)),
+                    (false, 87),
+                    "{name}"
+                );
+                assert_eq!(
+                    r(&mut ctx, &|c| GetCommModemStatus(c, h, buf)),
+                    (false, 6),
+                    "{name}"
+                );
+                assert_eq!(r(&mut ctx, &|c| PurgeComm(c, h, 0xc)), (false, 6), "{name}");
+                assert_eq!(
+                    r(&mut ctx, &|c| SetupComm(c, h, 1024, 1024)),
+                    (false, 6),
+                    "{name}"
+                );
+                ctx.memory.write::<u32>(count, 77);
+                assert_eq!(
+                    r(&mut ctx, &|c| GetNumberOfConsoleInputEvents(c, h, count)),
+                    (false, 6)
+                );
+                assert_eq!(ctx.memory.read::<u32>(count), 77);
+                ctx.memory.write::<u32>(count, 77);
+                assert_eq!(
+                    r(&mut ctx, &|c| PeekConsoleInputA(c, h, buf, 2, count)),
+                    (false, 6)
+                );
+                assert_eq!(ctx.memory.read::<u32>(count), 0);
+                ctx.memory.write::<u32>(count, 77);
+                assert_eq!(
+                    r(&mut ctx, &|c| ReadConsoleA(c, h, buf, 64, count, 0)),
+                    (false, 6)
+                );
+                assert_eq!(ctx.memory.read::<u32>(count), 0);
+                ctx.memory.write::<u32>(count, 77);
+                assert_eq!(
+                    r(&mut ctx, &|c| ReadConsoleInputA(c, h, buf, 2, count)),
+                    (false, 6)
+                );
+                assert_eq!(ctx.memory.read::<u32>(count), 0);
+                ctx.memory.write::<u32>(count, 77);
+                assert_eq!(r(&mut ctx, &|c| GetConsoleMode(c, h, count)), (false, 6));
+                assert_eq!(ctx.memory.read::<u32>(count), 77);
+                assert_eq!(r(&mut ctx, &|c| SetConsoleMode(c, h, 1)), (false, 6));
+            }
+            // Beep: TRUE, with Wine's console ioctl error left behind.
+            assert_eq!(r(&mut ctx, &|c| Beep(c, 440, 1)), (true, 12));
+            assert!(CloseHandle(&mut ctx, file));
+            std::fs::remove_dir_all(&dir).unwrap();
+        },
+    );
+}
+
+// provenance: clean (expected values: a Wine 12 run of tools/wineprobe/kernel32_push_missing.c)
+/// OVERLAPPED I/O on a synchronous handle (Wine 12): the write and read happen at Offset, the
+/// file pointer ends after them, Internal/InternalHigh are the status and count, and the
+/// event is signaled; reading past the end is FALSE with ERROR_HANDLE_EOF, Internal
+/// STATUS_END_OF_FILE, *count 0, the event still signaled, where a plain read is TRUE with 0.
+/// GetOverlappedResult reports Internal: 0 -> TRUE with InternalHigh, STATUS_END_OF_FILE ->
+/// ERROR_HANDLE_EOF, STATUS_PENDING without waiting -> ERROR_IO_INCOMPLETE (count untouched).
+#[test]
+fn push_overlapped_io_follows_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_overlapped_io_follows_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("pushov");
+            put_a(&mut ctx, 0x2000, b"push_ov.tmp\0");
+            let f = CreateFileA(
+                &mut ctx,
+                Ptr::new(0x2000),
+                0xc000_0000,
+                0,
+                Ptr::new(0),
+                Ok(CreationDisposition::CREATE_ALWAYS),
+                0,
+                0,
+            );
+            let ev = CreateEventA(&mut ctx, Ptr::new(0), true, false, Ptr::new(0));
+            let (ov, n, data, rd) = (0x3000u32, 0x3100u32, 0x3200u32, 0x3300u32);
+            put_a(&mut ctx, data, b"abcdef");
+            let set_ov = |ctx: &mut runtime::Context, offset: u32| {
+                for i in 0..5 {
+                    ctx.memory.write::<u32>(ov + 4 * i, 0);
+                }
+                ctx.memory.write::<u32>(ov + 8, offset);
+                ctx.memory.write::<u32>(ov + 16, ev.to_raw());
+            };
+            let signaled = |ctx: &mut runtime::Context| {
+                let s = WaitForSingleObject(ctx, ev, 0) == 0;
+                ResetEvent(ctx, ev);
+                s
+            };
+            set_ov(&mut ctx, 4);
+            ctx.memory.write::<u32>(n, 77);
+            assert_eq!(
+                WriteFile(
+                    &mut ctx,
+                    f.to_raw(),
+                    Ptr::new(data),
+                    6,
+                    Ptr::new(n),
+                    Ptr::new(ov)
+                ),
+                1
+            );
+            assert_eq!(
+                (
+                    ctx.memory.read::<u32>(n),
+                    ctx.memory.read::<u32>(ov),
+                    ctx.memory.read::<u32>(ov + 4)
+                ),
+                (6, 0, 6)
+            );
+            assert!(signaled(&mut ctx));
+            assert_eq!(GetFileSize(&mut ctx, f, Ptr::new(0)), 10);
+
+            set_ov(&mut ctx, 6);
+            ctx.memory.write::<u32>(n, 77);
+            assert!(ReadFile(
+                &mut ctx,
+                f,
+                Ptr::new(rd),
+                3,
+                Ptr::new(n),
+                Ptr::new(ov)
+            ));
+            assert_eq!(get_a(&ctx, rd, 3), b"cde");
+            assert_eq!(
+                (
+                    ctx.memory.read::<u32>(n),
+                    ctx.memory.read::<u32>(ov),
+                    ctx.memory.read::<u32>(ov + 4)
+                ),
+                (3, 0, 3)
+            );
+            assert!(signaled(&mut ctx));
+            assert_eq!(
+                SetFilePointer(&mut ctx, f, 0, Ptr::new(0), Ok(MoveMethod::FILE_CURRENT)),
+                9
+            );
+
+            set_ov(&mut ctx, 100);
+            ctx.memory.write::<u32>(n, 77);
+            set_last_error(0xdeadbeef);
+            assert!(!ReadFile(
+                &mut ctx,
+                f,
+                Ptr::new(rd),
+                3,
+                Ptr::new(n),
+                Ptr::new(ov)
+            ));
+            assert_eq!(last_error(), 38);
+            assert_eq!(
+                (
+                    ctx.memory.read::<u32>(n),
+                    ctx.memory.read::<u32>(ov),
+                    ctx.memory.read::<u32>(ov + 4)
+                ),
+                (0, 0xc000_0011, 0)
+            );
+            assert!(signaled(&mut ctx));
+            SetFilePointer(&mut ctx, f, 100, Ptr::new(0), Ok(MoveMethod::FILE_BEGIN));
+            ctx.memory.write::<u32>(n, 77);
+            assert!(ReadFile(
+                &mut ctx,
+                f,
+                Ptr::new(rd),
+                3,
+                Ptr::new(n),
+                Ptr::new(0)
+            ));
+            assert_eq!(ctx.memory.read::<u32>(n), 0);
+
+            let result = |ctx: &mut runtime::Context, internal: u32, high: u32| {
+                ctx.memory.write::<u32>(ov, internal);
+                ctx.memory.write::<u32>(ov + 4, high);
+                ctx.memory.write::<u32>(n, 77);
+                set_last_error(0xdeadbeef);
+                let ok = GetOverlappedResult(ctx, f.to_raw(), ov, n, false);
+                (ok, last_error(), ctx.memory.read::<u32>(n))
+            };
+            assert_eq!(result(&mut ctx, 0, 1234), (true, 0, 1234));
+            assert_eq!(result(&mut ctx, 0xc000_0011, 5), (false, 38, 5));
+            assert_eq!(result(&mut ctx, 0x103, 5), (false, 996, 77));
+            assert!(CloseHandle(&mut ctx, f));
+            std::fs::remove_dir_all(&dir).unwrap();
+        },
+    );
+}
+
+// provenance: clean (expected values: a Wine 12 run of tools/wineprobe/kernel32_push_missing.c)
+/// _lcreat/_lwrite/_llseek/_hwrite/_lread/_hread/_lclose/_lopen, SearchPathA and OpenFile
+/// as Wine 12 runs them.
+#[test]
+fn push_lfile_searchpath_openfile_follow_wine() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::push_lfile_searchpath_openfile_follow_wine"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("pushlfile");
+            let (name, text, rd) = (0x2000u32, 0x2100u32, 0x2200u32);
+            put_a(&mut ctx, name, b"push_l.tmp\0");
+            put_a(&mut ctx, text, b"hello world");
+            let hf = _lcreat(&mut ctx, name, 0);
+            assert_ne!(hf, u32::MAX);
+            assert_eq!(_lwrite(&mut ctx, hf, text, 11), 11);
+            assert_eq!(_llseek(&mut ctx, hf, 0, 2), 11);
+            assert_eq!(_llseek(&mut ctx, hf, 6, 0), 6);
+            assert_eq!(_hwrite(&mut ctx, hf, text, 0), 0);
+            assert_eq!(
+                GetFileSize(&mut ctx, crate::HANDLE::from_raw(hf), Ptr::new(0)),
+                6
+            );
+            assert_eq!(_llseek(&mut ctx, hf, 0, 0), 0);
+            put_a(&mut ctx, rd, &[0; 16]);
+            assert_eq!(_lread(&mut ctx, hf, rd, 16), 6);
+            assert_eq!(get_a(&ctx, rd, 7), b"hello \0");
+            assert_eq!(_hread(&mut ctx, hf, rd, 16), 0);
+            set_last_error(0xdeadbeef);
+            assert_eq!(_llseek(&mut ctx, hf, -1, 0), u32::MAX);
+            assert_eq!(last_error(), 131);
+            assert_eq!(_llseek(&mut ctx, hf, 0, 3), u32::MAX);
+            assert_eq!(last_error(), 87);
+            assert_eq!(_lclose(&mut ctx, hf), 0);
+            let hf2 = _lopen(&mut ctx, name, 0); // OF_READ
+            assert_ne!(hf2, u32::MAX);
+            set_last_error(0xdeadbeef);
+            assert_eq!(_lwrite(&mut ctx, hf2, text, 2), u32::MAX);
+            assert_eq!(last_error(), 5);
+            _lclose(&mut ctx, hf2);
+            put_a(&mut ctx, 0x2300, b"no_such_l.tmp\0");
+            set_last_error(0xdeadbeef);
+            assert_eq!(_lopen(&mut ctx, 0x2300, 0), u32::MAX);
+            assert_eq!(last_error(), 2);
+
+            // SearchPathA: a buffer too small gives the size needed (with the NUL); the part is the
+            // name; an extension is added only to a name without one; a path "." searches the
+            // current directory, as ".\name" does; a missing file is ERROR_FILE_NOT_FOUND, a blank
+            // name ERROR_INVALID_PARAMETER.
+            let (full, part) = (0x4000u32, 0x2400u32);
+            let search = |ctx: &mut runtime::Context, path: u32, name: u32, ext: u32, size: u32| {
+                set_last_error(0xdeadbeef);
+                let n = SearchPathA(ctx, path, name, ext, size, full, part);
+                (n, last_error())
+            };
+            let (n, _) = search(&mut ctx, 0, name, 0, 0x200);
+            assert!(n > 0);
+            let found = String::from_utf8(get_a(&ctx, full, n as usize)).unwrap();
+            assert!(found.ends_with("\\push_l.tmp"), "{found}");
+            assert_eq!(ctx.memory.read::<u8>(full + n), 0);
+            assert_eq!(
+                get_a(&ctx, ctx.memory.read::<u32>(part), 11),
+                b"push_l.tmp\0"
+            );
+            assert_eq!(search(&mut ctx, 0, name, 0, 16), (n + 1, 0xdeadbeef));
+            put_a(&mut ctx, 0x2500, b"push_l\0");
+            put_a(&mut ctx, 0x2510, b".tmp\0");
+            put_a(&mut ctx, 0x2520, b".xyz\0");
+            put_a(&mut ctx, 0x2530, b".\0");
+            put_a(&mut ctx, 0x2540, b".\\push_l.tmp\0");
+            put_a(&mut ctx, 0x2560, b"no_such_search.tmp\0");
+            put_a(&mut ctx, 0x2580, b"  \0");
+            assert!(search(&mut ctx, 0, 0x2500, 0x2510, 0x200).0 > 0);
+            assert!(search(&mut ctx, 0, name, 0x2520, 0x200).0 > 0);
+            assert!(search(&mut ctx, 0x2530, name, 0, 0x200).0 > 0);
+            assert!(search(&mut ctx, 0, 0x2540, 0, 0x200).0 > 0);
+            assert_eq!(search(&mut ctx, 0, 0x2560, 0, 0x200), (0, 2));
+            assert_eq!(search(&mut ctx, 0, 0x2580, 0, 0x200), (0, 87));
+
+            // OpenFile: OF_EXIST is TRUE with cBytes 136, nErrCode 0 and the full path; OF_PARSE
+            // returns 0 with fFixedDisk 1; a missing file is HFILE_ERROR with nErrCode 2; OF_READ
+            // opens; OF_DELETE deletes and returns TRUE.
+            let ofs = 0x5000u32;
+            put_a(&mut ctx, ofs, &[0; 136]);
+            assert_eq!(OpenFile(&mut ctx, name, ofs, 0x4000), 1);
+            assert_eq!(
+                (ctx.memory.read::<u8>(ofs), ctx.memory.read::<u16>(ofs + 2)),
+                (136, 0)
+            );
+            assert!(ctx.memory.read_str(ofs + 8).ends_with("\\push_l.tmp"));
+            put_a(&mut ctx, ofs, &[0; 136]);
+            assert_eq!(OpenFile(&mut ctx, name, ofs, 0x100), 0);
+            assert_eq!(ctx.memory.read::<u8>(ofs + 1), 1);
+            assert!(ctx.memory.read_str(ofs + 8).ends_with("\\push_l.tmp"));
+            put_a(&mut ctx, ofs, &[0; 136]);
+            set_last_error(0xdeadbeef);
+            assert_eq!(OpenFile(&mut ctx, 0x2300, ofs, 0), u32::MAX);
+            assert_eq!((last_error(), ctx.memory.read::<u16>(ofs + 2)), (2, 2));
+            let h = OpenFile(&mut ctx, name, ofs, 0);
+            assert_ne!(h, u32::MAX);
+            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(h)));
+            assert_eq!(OpenFile(&mut ctx, name, ofs, 0x200), 1);
+            assert!(!dir.join("push_l.tmp").exists());
+            std::fs::remove_dir_all(&dir).unwrap();
+        },
+    );
+}
+
+// provenance: clean (expected values: a Wine 12 run of tools/wineprobe/kernel32_push_missing.c)
+/// LoadModule, GetProfileStringA, SetLocalTime, UTRegister/UTUnRegister, OpenProcess,
+/// SetThreadPriority/GetThreadPriority and GetThreadContext as Wine 12 runs them.
+#[test]
+fn push_misc_follow_wine() {
+    in_own_process(concat!(module_path!(), "::push_misc_follow_wine"), || {
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        let _dir = own_dir("pushmisc");
+        put_a(&mut ctx, 0x2000, b"no_such_program_xyz.exe\0");
+        assert_eq!(LoadModule(&mut ctx, 0x2000, 0), 2);
+        assert_eq!(LoadModule(&mut ctx, 0, 0), 2);
+
+        put_a(&mut ctx, 0x2100, b"NoSuchSectionXyz\0");
+        put_a(&mut ctx, 0x2120, b"NoKey\0");
+        put_a(&mut ctx, 0x2130, b"dflt\0");
+        put_a(&mut ctx, 0x2200, &[b'x'; 64]);
+        assert_eq!(
+            GetProfileStringA(&mut ctx, 0x2100, 0x2120, 0x2130, 0x2200, 64),
+            4
+        );
+        assert_eq!(get_a(&ctx, 0x2200, 5), b"dflt\0");
+        put_a(&mut ctx, 0x2200, &[b'x'; 64]);
+        assert_eq!(
+            GetProfileStringA(&mut ctx, 0x2100, 0x2120, 0x2130, 0x2200, 3),
+            2
+        );
+        assert_eq!(get_a(&ctx, 0x2200, 3), b"df\0");
+
+        let st = 0x2300u32;
+        GetLocalTime(&mut ctx, Ptr::new(st));
+        set_last_error(0xdeadbeef);
+        assert!(SetLocalTime(&mut ctx, st));
+        assert_eq!(last_error(), 0xdeadbeef);
+        let year = ctx.memory.read::<u16>(st);
+        ctx.memory.write::<u16>(st, year + 1);
+        assert!(!SetLocalTime(&mut ctx, st));
+        assert_eq!(last_error(), 1314);
+        ctx.memory.write::<u16>(st + 2, 13);
+        assert!(!SetLocalTime(&mut ctx, st));
+        assert_eq!(last_error(), 87);
+
+        put_a(&mut ctx, 0x2400, b"nosuch16.dll\0");
+        put_a(&mut ctx, 0x2420, b"UTProc\0");
+        ctx.memory.write::<u32>(0x2440, 0x1234);
+        set_last_error(0xdeadbeef);
+        assert!(!UTRegister(
+            &mut ctx, 0x40_0000, 0x2400, 0, 0x2420, 0x2440, 0, 0
+        ));
+        assert_eq!((last_error(), ctx.memory.read::<u32>(0x2440)), (2, 0x1234));
+        UTUnRegister(&mut ctx, 0x40_0000);
+
+        let pid = GetCurrentProcessId(&mut ctx);
+        set_last_error(0xdeadbeef);
+        assert_ne!(OpenProcess(&mut ctx, 0x400, false, pid), 0);
+        assert_eq!(last_error(), 0xdeadbeef);
+        assert_eq!(OpenProcess(&mut ctx, 0x400, false, 0xffff_fff0), 0);
+        assert_eq!(last_error(), 87);
+        assert_eq!(OpenProcess(&mut ctx, 0x400, false, 0), 0);
+        assert_eq!(last_error(), 87);
+
+        let me = GetCurrentThread(&mut ctx);
+        let set = |ctx: &mut runtime::Context, h: crate::HANDLE, p: i32| {
+            set_last_error(0xdeadbeef);
+            (SetThreadPriority(ctx, h, p as u32), last_error())
+        };
+        assert_eq!(set(&mut ctx, me, 1), (true, 0xdeadbeef));
+        assert_eq!(GetThreadPriority(&mut ctx, me), 1);
+        assert_eq!(set(&mut ctx, me, 15), (true, 0xdeadbeef));
+        assert_eq!(GetThreadPriority(&mut ctx, me), 15);
+        assert_eq!(set(&mut ctx, me, 7), (false, 87));
+        assert_eq!(set(&mut ctx, me, 0), (true, 0xdeadbeef));
+        assert_eq!(set(&mut ctx, crate::HANDLE::from_raw(0), 0), (false, 6));
+
+        set_last_error(0xdeadbeef);
+        assert!(!GetThreadContext(&mut ctx, 0, 0x2500));
+        assert_eq!(last_error(), 6);
+    });
+}

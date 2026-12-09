@@ -58,11 +58,6 @@ pub fn DeviceIoControl(
 }
 
 #[win32_derive::dllexport]
-pub fn GetCommState(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!GetCommState", 0x0u32, a0, a1)
-}
-
-#[win32_derive::dllexport]
 pub fn GetDateFormatA(
     _ctx: &mut Context,
     a0: u32,
@@ -73,16 +68,6 @@ pub fn GetDateFormatA(
     a5: u32,
 ) -> u32 {
     crate::unimplemented_call!("kernel32!GetDateFormatA", 0x0u32, a0, a1, a2, a3, a4, a5)
-}
-
-#[win32_derive::dllexport]
-pub fn GetOverlappedResult(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!GetOverlappedResult", 0x0u32, a0, a1, a2, a3)
-}
-
-#[win32_derive::dllexport]
-pub fn GetThreadContext(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!GetThreadContext", 0x0u32, a0, a1)
 }
 
 #[win32_derive::dllexport]
@@ -119,11 +104,6 @@ pub fn Module32NextW(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn OpenProcess(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!OpenProcess", 0x0u32, a0, a1, a2)
-}
-
-#[win32_derive::dllexport]
 pub fn OpenThread(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("kernel32!OpenThread", 0x0u32, a0, a1, a2)
 }
@@ -141,16 +121,6 @@ pub fn Process32Next(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn ReadConsoleW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
     crate::unimplemented_call!("kernel32!ReadConsoleW", 0x0u32, a0, a1, a2, a3, a4)
-}
-
-#[win32_derive::dllexport]
-pub fn SetCommState(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!SetCommState", 0x0u32, a0, a1)
-}
-
-#[win32_derive::dllexport]
-pub fn SetCommTimeouts(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!SetCommTimeouts", 0x0u32, a0, a1)
 }
 
 #[win32_derive::dllexport]

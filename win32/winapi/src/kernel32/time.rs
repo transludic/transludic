@@ -338,3 +338,73 @@ mod tests {
         assert_eq!(shift_filetime(shift_filetime(ft, -330), 330), ft);
     }
 }
+
+/// A SYSTEMTIME's fields (year, month, day of week, day, hour, minute, second, ms) as the
+/// FILETIME they name, or None when one is out of range (Wine: RtlTimeFieldsToTime fails, so
+/// SystemTimeToFileTime is ERROR_INVALID_PARAMETER).
+fn checked_filetime(f: [u16; 8]) -> Option<u64> {
+    let [y, m, _, d, hh, mm, ss, ms] = f.map(i64::from);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in_month = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1601..=30827).contains(&y)
+        || !(1..=days_in_month).contains(&d)
+        || hh > 23
+        || mm > 59
+        || ss > 59
+        || ms > 999
+    {
+        return None;
+    }
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let ms_total = (days * 86400 + hh * 3600 + mm * 60 + ss) * 1000 + ms;
+    Some((ms_total * 10_000 + 116_444_736_000_000_000) as u64)
+}
+
+/// Set the clock to `ft` (UTC): the host's clock isn't the program's to change, so as Wine's
+/// NtSetSystemTime does, only a time within half a second of now is accepted (a no-op);
+/// any other is ERROR_PRIVILEGE_NOT_HELD.
+// provenance: wine-informed dlls/ntdll/unix/sync.c NtSetSystemTime
+fn set_system_time(ft: u64) -> bool {
+    let (ms, _) = host::wall_clock();
+    let now = ((ms / 1000.0 + 11_644_473_600.0) * 1e7) as i64;
+    let diff = ft as i64 - now;
+    if diff.abs() < 5_000_000 {
+        return true;
+    }
+    super::set_last_error(1314); // ERROR_PRIVILEGE_NOT_HELD
+    false
+}
+
+fn read_system_time(ctx: &Context, at: u32) -> [u16; 8] {
+    std::array::from_fn(|i| ctx.memory.read::<u16>(at + 2 * i as u32))
+}
+
+// provenance: wine-informed dlls/kernelbase/time.c SetLocalTime
+#[win32_derive::dllexport]
+pub fn SetLocalTime(ctx: &mut Context, lpSystemTime: u32) -> bool {
+    let Some(local) = checked_filetime(read_system_time(ctx, lpSystemTime)) else {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    };
+    set_system_time(shift_filetime(local, -host::wall_clock().1))
+}
+
+// provenance: wine-informed dlls/kernelbase/time.c SetSystemTime
+#[win32_derive::dllexport]
+pub fn SetSystemTime(ctx: &mut Context, lpSystemTime: u32) -> bool {
+    let Some(ft) = checked_filetime(read_system_time(ctx, lpSystemTime)) else {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    };
+    set_system_time(ft)
+}

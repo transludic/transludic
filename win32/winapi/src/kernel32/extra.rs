@@ -110,13 +110,18 @@ pub fn SetConsoleCtrlHandler(_ctx: &mut Context, _HandlerRoutine: u32, _Add: boo
     true
 }
 
+/// GetConsoleMode/SetConsoleMode: there is no console, so no handle is one (Wine 12, no console:
+/// ERROR_INVALID_HANDLE, *mode untouched; tools/wineprobe/kernel32_push_missing.c).
+// provenance: wine-informed dlls/kernelbase/console.c GetConsoleMode
 #[win32_derive::dllexport]
 pub fn GetConsoleMode(_ctx: &mut Context, _hConsoleHandle: u32, _lpMode: u32) -> bool {
-    false // not a console
+    super::set_last_error(6); // ERROR_INVALID_HANDLE
+    false
 }
 
 #[win32_derive::dllexport]
 pub fn SetConsoleMode(_ctx: &mut Context, _hConsoleHandle: u32, _dwMode: u32) -> bool {
+    super::set_last_error(6); // ERROR_INVALID_HANDLE
     false
 }
 
@@ -286,7 +291,7 @@ pub fn HeapWalk(_ctx: &mut Context, _hHeap: u32, _lpEntry: u32) -> bool {
 // ---- paths and drives
 
 /// Absolute, normalized Windows path for `name` (relative to the current directory).
-fn full_path(name: &str) -> String {
+pub(super) fn full_path(name: &str) -> String {
     let name = name.replace('/', "\\");
     let joined = if name.len() >= 2 && name.as_bytes()[1] == b':' {
         // "C:dir" (no backslash after the colon) is relative to the drive's current directory:
@@ -1088,10 +1093,54 @@ pub fn GetPrivateProfileStringA(
     nSize: u32,
     lpFileName: u32,
 ) -> u32 {
+    let file = ctx.memory.read_str(lpFileName);
+    private_profile_string(
+        ctx,
+        lpAppName,
+        lpKeyName,
+        lpDefault,
+        lpReturnedString,
+        nSize,
+        &file,
+    )
+}
+
+/// GetProfileStringA. Wine: dlls/kernel32/profile.c GetProfileStringA: GetPrivateProfileStringA
+/// of win.ini.
+// provenance: wine-informed dlls/kernel32/profile.c GetProfileStringA
+#[win32_derive::dllexport]
+pub fn GetProfileStringA(
+    ctx: &mut Context,
+    lpAppName: u32,
+    lpKeyName: u32,
+    lpDefault: u32,
+    lpReturnedString: u32,
+    nSize: u32,
+) -> u32 {
+    private_profile_string(
+        ctx,
+        lpAppName,
+        lpKeyName,
+        lpDefault,
+        lpReturnedString,
+        nSize,
+        "win.ini",
+    )
+}
+
+fn private_profile_string(
+    ctx: &mut Context,
+    lpAppName: u32,
+    lpKeyName: u32,
+    lpDefault: u32,
+    lpReturnedString: u32,
+    nSize: u32,
+    file: &str,
+) -> u32 {
     if nSize == 0 {
         return 0;
     }
-    let file = ctx.memory.read_str(lpFileName);
+    let file = file.to_string();
     let value = if lpAppName != 0 && lpKeyName != 0 {
         let (app, key) = (
             ctx.memory.read_str(lpAppName),
@@ -1162,6 +1211,7 @@ pub fn ReadConsoleInputA(
     if lpNumberOfEventsRead != 0 {
         ctx.memory.write::<u32>(lpNumberOfEventsRead, 0);
     }
+    super::set_last_error(6); // ERROR_INVALID_HANDLE (Wine 12, no console)
     false
 }
 

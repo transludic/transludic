@@ -340,11 +340,6 @@ pub fn EnumResourceLanguagesA(
     )
 }
 
-#[win32_derive::dllexport]
-pub fn OpenFile(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!OpenFile", 0xffffffffu32, a0, a1, a2)
-}
-
 #[cfg(test)]
 mod edge_tests {
     use super::*;
