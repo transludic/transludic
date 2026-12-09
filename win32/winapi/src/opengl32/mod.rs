@@ -3,6 +3,7 @@
 //! is in front.rs (GL 1.x state) and render.rs (GLES3/WebGL2, which in the browser the page
 //! runs, see remote.rs). Entry points OpenGlDrv
 //! resolves but never calls are no-ops; names nothing provides are stubs that stop.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case, non_upper_case_globals, unused_variables)]
 

@@ -14,6 +14,7 @@
 //! fresh buffer, the old one kept for them. Objects destroyed go after the pending commands ran.
 //!
 //! Native runs only (a frame is read back at Present and shown through user32, like opengl32's).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use super::rec::MAGIC;
 use glow::HasContext;

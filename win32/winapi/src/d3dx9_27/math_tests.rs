@@ -27,6 +27,7 @@ const D: u32 = 0x2400;
 const E: u32 = 0x2500;
 const D3DX_PI: f32 = std::f32::consts::PI; // d3dx9math.h: 3.141592654f, the same f32
 
+// provenance: wine-data dlls/d3dx9_36/tests/math.c compare_float (line 35) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine's compare_float: the floats' distance in ulps (sign-magnitude to two's complement).
 fn ulps(f: f32, g: f32) -> u32 {
     let key = |x: f32| {
@@ -79,6 +80,7 @@ fn got4(ctx: &Context) -> [f32; 4] {
     ctx.memory.read(OUT)
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/math.c D3DXMatrixTest (line 372) mat (LGPL-2.1-or-later)
 /// D3DXMatrixTest's `mat` (with m[3][3] as given).
 fn wine_mat(m33: f32) -> [f32; 16] {
     [
@@ -86,6 +88,7 @@ fn wine_mat(m33: f32) -> [f32; 16] {
     ]
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/math.c D3DXMatrixTest (lines 372-1430) (LGPL-2.1-or-later)
 #[test]
 fn matrix_rotations() {
     let mut ctx = context();
@@ -151,6 +154,7 @@ fn matrix_rotations() {
     );
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/math.c D3DXMatrixTest (lines 372-1430) (LGPL-2.1-or-later)
 #[test]
 fn matrix_projections() {
     let mut ctx = context();
@@ -259,6 +263,7 @@ fn matrix_projections() {
     );
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/math.c D3DXPlaneTest (lines 1431-1533) (LGPL-2.1-or-later)
 #[test]
 fn planes() {
     let mut ctx = context();
@@ -307,6 +312,7 @@ fn planes() {
     expect([49.0, -98.0, 55.0, -165.0], got4(&ctx), 0);
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/math.c D3DXQuaternionTest (lines 1534-1922) (LGPL-2.1-or-later)
 #[test]
 fn quaternions() {
     let mut ctx = context();
@@ -433,6 +439,7 @@ fn quaternions() {
     expect([D3DX_PI], [ctx.memory.read::<f32>(E)], 0);
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/math.c D3DXVector3Test (lines 2095-~2400) (LGPL-2.1-or-later)
 /// D3DXVector3Test's view and world matrices and viewport.
 fn project_fixture(ctx: &mut Context) -> (u32, u32, u32, u32) {
     let (vp, proj, view, world) = (0x3000, 0x3100, 0x3200, 0x3300);
@@ -451,6 +458,7 @@ fn project_fixture(ctx: &mut Context) -> (u32, u32, u32, u32) {
     (vp, proj, view, world)
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/math.c D3DXVector2Test/D3DXVector3Test (lines 1923-2400) (LGPL-2.1-or-later)
 #[test]
 fn vectors() {
     let mut ctx = context();
@@ -488,6 +496,7 @@ fn vectors() {
     expect([57.0, 74.0, 91.0], got3(&ctx), 0);
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/math.c D3DXVector3Test (lines 2095-~2400) (LGPL-2.1-or-later)
 #[test]
 fn project_unproject() {
     let mut ctx = context();
@@ -537,6 +546,7 @@ fn project_unproject() {
     expect([-11.018_396, 3.218_991, 1.380_329], got3(&ctx), 8);
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/math.c test_D3DXVec_Array (lines 3105-3255) (LGPL-2.1-or-later)
 /// test_D3DXVec_Array's D3DXVec3TransformCoordArray: 5 D3DXVECTOR4-strided inputs into the
 /// 2nd..6th of 7 outputs; the 1st and 7th stay zero.
 #[test]
@@ -576,6 +586,7 @@ fn transform_coord_array() {
     }
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/math.c test_D3DXFloat_Array (lines 3256-~3330) (LGPL-2.1-or-later)
 /// test_D3DXFloat_Array: each input's half is Wine's half_ver1 or half_ver2 (native's two
 /// rounding behaviours); n = 0 writes nothing and returns pout.
 #[test]
@@ -624,6 +635,7 @@ fn float32_to_16() {
     assert_eq!(ctx.memory.read::<[u16; 3]>(OUT), [0x3c00, 0xc000, 0x3800]);
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/mesh.c D3DXGetFVFVertexSizeTest (lines 1007-~1090) (LGPL-2.1-or-later)
 #[test]
 fn fvf_vertex_size() {
     let mut ctx = context();
@@ -658,6 +670,7 @@ fn fvf_vertex_size() {
     }
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/mesh.c D3DXComputeBoundingBoxTest/D3DXComputeBoundingSphereTest (lines 472-~600) (LGPL-2.1-or-later)
 #[test]
 fn bounding_box_and_sphere() {
     let mut ctx = context();

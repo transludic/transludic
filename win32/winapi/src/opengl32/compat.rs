@@ -1,6 +1,7 @@
 //! opengl32 entry points the GL 1.1 front end (UE1) never needed and id Tech 4 imports:
 //! the compatibility front end's (gl/exports.rs) where it has them, else reported no-ops.
 //! Generated from the GL headers' prototypes (stdcall: the argument sizes must be exact).
+// provenance-file: other-MIT Khronos GL headers (prototypes; factual) (MIT)
 
 #![allow(non_snake_case, unused_variables)]
 

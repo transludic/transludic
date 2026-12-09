@@ -19,6 +19,7 @@
 //!   D3DXINC_LOCAL) when it passes one, else through the game's file layer (CreateFileA,
 //!   ReadFile); D3DXCreateEffectCompilerFromFileA always maps the file (map_view_of_file), so
 //!   an empty one fails there.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use super::*;
 use crate::faked::faked;

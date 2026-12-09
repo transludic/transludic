@@ -5,6 +5,7 @@
 // SGI GLU libutil/project.c:
 //   Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
 // The permission notice: LICENSES/SGI-B-2.0.txt (http://oss.sgi.com/projects/FreeB/).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! D3DX 9 (d3dx9_27.dll, the April 2006 SDK): the exports a game imports, written here rather
 //! than taken from Microsoft's DLL.

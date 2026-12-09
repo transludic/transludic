@@ -638,6 +638,7 @@ pub mod ID3DXEffect {
     const IID_IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
     const E_NOINTERFACE: u32 = 0x8000_4002;
 
+    // provenance-begin: wine-informed dlls/d3dx9_36/effect.c d3dx_effect_* methods (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// The program's ID3DXEffect: d3dx9_26's for a program that imports it, else 27's.
     pub fn new(ctx: &mut Context) -> u32 {
         let (vtable, methods) = if super::super::sdk::version(&ctx.memory) == 26 {
@@ -2086,4 +2087,5 @@ pub mod ID3DXEffect {
             fx.set_raw_value(p, &src, byte_offset)
         }))
     }
+    // provenance-end
 }
