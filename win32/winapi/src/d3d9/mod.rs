@@ -6945,8 +6945,31 @@ mod format_check_tests {
     /// sRGB and bump maps as our backends do them.
     #[test]
     fn usage_and_type() {
-        // Common probes that must stay yes (a guess at what Halo and Blood Money ask; to be
-        // replaced by their logged CheckDeviceFormat lines once game builds resume).
+        // The probes the games make (their logged CheckDeviceFormat lines, native WebGPU runs
+        // of halo_prog and hbm_prog, 2026-12-07): all must stay yes.
+        // Halo Trial: an A8R8G8B8 render target surface.
+        assert_eq!(check(RENDERTARGET, SURFACE, A8R8G8B8), S_OK);
+        // Blood Money: textures of these formats, R16F/R32F render target textures, a D24S8
+        // depth surface.
+        for f in [
+            A8R8G8B8,
+            A1R5G5B5,
+            A4R4G4B4,
+            P8,
+            X8L8V8U8,
+            D3DFMT_DXT1,
+            DXT2,
+            D3DFMT_DXT3,
+            DXT4,
+            D3DFMT_DXT5,
+        ] {
+            assert_eq!(check(0, TEXTURE, f), S_OK, "{f:#x}");
+        }
+        for f in [R16F, R32F] {
+            assert_eq!(check(RENDERTARGET, TEXTURE, f), S_OK, "{f:#x}");
+        }
+        assert_eq!(check(DEPTHSTENCIL, SURFACE, D24S8), S_OK);
+        // Other common ones.
         for f in [A8R8G8B8, X8R8G8B8, R5G6B5, A16B16G16R16F] {
             assert_eq!(check(RENDERTARGET, TEXTURE, f), S_OK, "{f}");
             assert_eq!(check(RENDERTARGET, SURFACE, f), S_OK, "{f}");
