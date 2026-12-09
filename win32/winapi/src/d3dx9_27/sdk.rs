@@ -53,7 +53,11 @@ pub fn version_of(names: &[String]) -> u32 {
     if has26 {
         // Windows would load both DLLs, each with its own interface; here one module serves both
         // and can't tell the callers apart.
-        log::warn!("d3dx: the program imports d3dx9_26 and another d3dx9: effects are 27's");
+        crate::faked::faked!(
+            kind: "differs",
+            "d3dx9",
+            "the program imports d3dx9_26 and another d3dx9: one module serves both, with d3dx9_27's effect interface for every caller (Windows loads each DLL with its own)"
+        );
     }
     27
 }

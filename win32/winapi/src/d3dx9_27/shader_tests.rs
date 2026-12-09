@@ -14,8 +14,9 @@
 //! test_shader_semantics, with Wine's blobs (shader_test_data.rs, generated from shader.c).
 //! The profile choice and the assembler refusal are checked here too.
 
+use super::ctab::ID3DXConstantTable as T;
 use super::image_tests::big_context;
-use super::shader::{ID3DXConstantTable as T, pixel_profile, vertex_profile};
+use super::shader::{pixel_profile, vertex_profile};
 use super::shader_test_data::*;
 use super::*;
 use crate::d3d9::{self, IDirect3DDevice9 as D};
