@@ -19,6 +19,8 @@ pub enum Object {
     File(host::fs::File),
     FindHandle(crate::kernel32::FindHandle),
     FileMapping(crate::kernel32::FileMapping),
+    /// An anonymous pipe's end (pipe.rs).
+    Pipe(crate::kernel32::PipeEnd),
 }
 
 impl Object {
@@ -32,6 +34,7 @@ impl Object {
             Object::Semaphore(s) => Some(&mut s.refs),
             Object::Timer(t) => Some(&mut t.refs),
             Object::FileMapping(m) => Some(&mut m.refs),
+            Object::Pipe(p) => Some(&mut p.refs),
             _ => None,
         }
     }

@@ -434,35 +434,8 @@ pub fn GetExitCodeProcess(_ctx: &mut Context, _hProcess: u32, _lpExitCode: u32) 
 }
 
 /// Pipes connect to other programs' standard streams (CreateProcess): not supported.
-#[win32_derive::dllexport]
-pub fn CreatePipe(
-    _ctx: &mut Context,
-    _hReadPipe: u32,
-    _hWritePipe: u32,
-    _lpPipeAttributes: u32,
-    _nSize: u32,
-) -> bool {
-    kernel32::set_last_error(ERROR_NOT_SUPPORTED);
-    false
-}
-
-#[win32_derive::dllexport]
-pub fn PeekNamedPipe(
-    _ctx: &mut Context,
-    _hNamedPipe: u32,
-    _lpBuffer: u32,
-    _nBufferSize: u32,
-    _lpBytesRead: u32,
-    _lpTotalBytesAvail: u32,
-    _lpBytesLeftThisMessage: u32,
-) -> bool {
-    kernel32::set_last_error(ERROR_INVALID_HANDLE);
-    false
-}
-
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_NOT_SUPPORTED: u32 = 50;
 
 #[cfg(test)]
 mod wow64_tests {

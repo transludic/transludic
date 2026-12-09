@@ -752,7 +752,7 @@ pub fn SetThreadAffinityMask(ctx: &mut Context, hThread: u32, dwThreadAffinityMa
     // One processor (GetProcessAffinityMask: mask 1), so every thread's mask is 1 and that is
     // the previous mask returned. Wine (server set_thread_info): all ones means all the
     // process's processors; 0, or a processor outside the process's mask, is
-    // ERROR_INVALID_PARAMETER (kernel32 tests thread.c 912-925). A handle that isn't a thread is
+    // ERROR_INVALID_PARAMETER (kernel32 tests thread.c test_thread_processor 911-925). A handle that isn't a thread is
     // ERROR_INVALID_HANDLE.
     if super::thread::thread_id_of(ctx, crate::HANDLE::from_raw(hThread)).is_none() {
         super::set_last_error(6); // ERROR_INVALID_HANDLE

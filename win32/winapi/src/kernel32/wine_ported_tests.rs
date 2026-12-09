@@ -2996,7 +2996,7 @@ fn push_misc_follow_wine() {
     });
 }
 
-// ---- change.c test_FindFirstChangeNotification (99-139, 150-247) and test_ffcn (253-358)
+// ---- change.c test_FindFirstChangeNotification (100-142, 153-249) and test_ffcn (253-358)
 
 #[test]
 fn push_change_notifications_follow_wine() {
@@ -3008,7 +3008,7 @@ fn push_change_notifications_follow_wine() {
             let dir = own_dir("pushchange");
             const NOT_SIGNALED: u32 = 0x102; // WAIT_TIMEOUT
             let h = crate::HANDLE::from_raw;
-            // 99-103 a missing path: ERROR_FILE_NOT_FOUND
+            // 100-103 a missing path: ERROR_FILE_NOT_FOUND
             put_a(&mut ctx, 0x2000, b"not-a-file\0");
             assert_eq!(
                 FindFirstChangeNotificationA(&mut ctx, 0x2000, false, 1),
@@ -3048,7 +3048,7 @@ fn push_change_notifications_follow_wine() {
             let f = create(&mut ctx, 0x2200, 0xc000_0000);
             assert!(!f.is_invalid());
             assert!(CloseHandle(&mut ctx, f));
-            // 136-139 a file: ERROR_DIRECTORY
+            // 138-142 a file: ERROR_DIRECTORY
             assert_eq!(
                 FindFirstChangeNotificationA(&mut ctx, 0x2200, false, 1),
                 u32::MAX
@@ -3069,7 +3069,7 @@ fn push_change_notifications_follow_wine() {
                     assert!(FindCloseChangeNotification(ctx, n));
                     signaled
                 };
-            // 151-155 moving the watched directory itself: no notification
+            // 153-157 moving the watched directory itself: no notification
             assert!(CreateDirectoryA(&mut ctx, Ptr::new(0x2300), 0));
             assert!(!watch(&mut ctx, 0x2300, 2, &mut |ctx| assert!(MoveFileA(
                 ctx,
@@ -3077,7 +3077,7 @@ fn push_change_notifications_follow_wine() {
                 Ptr::new(0x2400)
             ))));
             assert!(RemoveDirectoryA(&mut ctx, Ptr::new(0x2400)));
-            // 166-170 create, 172-176 rename, 178-182 delete a directory
+            // 168-172 create, 174-178 rename, 180-184 delete a directory
             assert!(watch(&mut ctx, 0x2100, 2, &mut |ctx| assert!(
                 CreateDirectoryA(ctx, Ptr::new(0x2300), 0)
             )));
@@ -3095,7 +3095,7 @@ fn push_change_notifications_follow_wine() {
                 assert!(CloseHandle(ctx, f));
                 assert!(DeleteFileA(ctx, Ptr::new(0x2500)));
             }));
-            // 187-191 rename, 193-197 delete, 199-206 create a file
+            // 189-193 rename, 195-199 delete, 201-208 create a file
             assert!(watch(&mut ctx, 0x2100, 1, &mut |ctx| assert!(MoveFileA(
                 ctx,
                 Ptr::new(0x2200),
@@ -3110,11 +3110,11 @@ fn push_change_notifications_follow_wine() {
                 assert!(!f.is_invalid());
                 assert!(CloseHandle(ctx, f));
             }));
-            // 212-216 attributes
+            // 214-218 attributes
             assert!(watch(&mut ctx, 0x2100, 4, &mut |ctx| assert!(
                 SetFileAttributesA(ctx, Ptr::new(0x2500), 0)
             )));
-            // 218-229 last write, by writing 2048 bytes
+            // 220-230 last write, by writing 2048 bytes
             put_a(&mut ctx, 0x4000, &[0; 2048]);
             assert!(watch(&mut ctx, 0x2100, 0x10, &mut |ctx| {
                 let f = create(ctx, 0x2500, 0x4000_0000);
@@ -3131,7 +3131,7 @@ fn push_change_notifications_follow_wine() {
                 );
                 assert!(CloseHandle(ctx, f));
             }));
-            // 231-241 size, by truncating and writing half
+            // 232-241 size, by truncating and writing half
             assert!(watch(&mut ctx, 0x2100, 8, &mut |ctx| {
                 let f = create(ctx, 0x2500, 0x4000_0000);
                 assert_ne!(
@@ -3149,7 +3149,7 @@ fn push_change_notifications_follow_wine() {
             }));
             assert!(DeleteFileA(&mut ctx, Ptr::new(0x2500)));
 
-            // test_ffcn 281-345: a subtree watch of file and directory names; FindNext waits
+            // test_ffcn 281-353: a subtree watch of file and directory names; FindNext waits
             // for the next change.
             put_a(&mut ctx, 0x2600, b"work\\zoo\0");
             put_a(&mut ctx, 0x2700, b"work\\hoo\0");
@@ -3180,7 +3180,7 @@ fn push_change_notifications_follow_wine() {
     );
 }
 
-// ---- heap.c test_HeapCreate (204-221): GetProcessHeaps
+// ---- heap.c test_HeapCreate (204-225): GetProcessHeaps
 
 #[test]
 fn push_get_process_heaps_follows_wine() {
@@ -3242,7 +3242,7 @@ fn push_long_path_name_follows_wine() {
             std::fs::create_dir(dir.join("Sub")).unwrap();
             std::fs::write(dir.join("Sub").join("longfilename.longext"), b"").unwrap();
             std::fs::write(dir.join("Sub").join("Short.TXT"), b"").unwrap();
-            // 1158-1163 a buffer too small: the length needed with the terminator, untouched
+            // 1160-1165 a buffer too small: the length needed with the terminator, untouched
             let name = b"Sub\\longfilename.longext\0";
             put_a(&mut ctx, 0x2000, name);
             put_a(&mut ctx, 0x3000, &[0; 8]);
@@ -3259,7 +3259,7 @@ fn push_long_path_name_follows_wine() {
             put_a(&mut ctx, 0x2000, b"sub\\.\\short.txt\0");
             assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0x3000, 260), 15);
             assert_eq!(get_a(&ctx, 0x3000, 16), b"Sub\\.\\Short.TXT\0");
-            // 1174-1186 a "\\?\" path comes back as given (Wine's UNC branch).
+            // 1168-1184 a "\\?\" path comes back as given (Wine's UNC branch).
             put_a(&mut ctx, 0x2000, b"\\\\?\\C:\\x\0");
             assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0, 0), 10);
             assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0x3000, 4), 10);
@@ -3302,17 +3302,17 @@ fn push_expand_environment_strings_follow_wine() {
                 ));
             };
             set(&mut ctx, b"EnvVar\0", Some(b"Long long value\0"));
-            // 543-545 a NULL source: 1 (Wine's answer among the accepted ones)
+            // 541-543 a NULL source: 1 (Wine's answer among the accepted ones)
             assert_eq!(ExpandEnvironmentStringsA(&mut ctx, 0, out, 256), 1);
-            // 548-554, 557-562, 565-570 the size needed: strlen + 2 (win2k-and-later's; Wine)
+            // 546-570 the size needed: strlen + 2 (win2k-and-later's; Wine)
             put_a(&mut ctx, buf, b"%EnvVar%\0");
             assert_eq!(ExpandEnvironmentStringsA(&mut ctx, buf, 0, 0), 17);
             assert_eq!(ExpandEnvironmentStringsA(&mut ctx, buf, out, 0), 17);
             assert_eq!(ExpandEnvironmentStringsA(&mut ctx, buf, out, 12), 17);
-            // 574-579 a buffer of that size
+            // 572-578 a buffer of that size
             assert_eq!(ExpandEnvironmentStringsA(&mut ctx, buf, out, 17), 16);
             assert_eq!(get_a(&ctx, out, 16), b"Long long value\0");
-            // 581-586 an unset variable stays as written
+            // 580-586 an unset variable stays as written
             put_a(&mut ctx, buf, b"%NotAnEnvVar%\0");
             assert_eq!(ExpandEnvironmentStringsA(&mut ctx, buf, out, 256), 14);
             assert_eq!(get_a(&ctx, out, 14), b"%NotAnEnvVar%\0");
@@ -3320,7 +3320,7 @@ fn push_expand_environment_strings_follow_wine() {
             put_a(&mut ctx, buf, b"12345\0");
             assert_eq!(ExpandEnvironmentStringsA(&mut ctx, buf, out, 0x8000), 6);
             assert_eq!(get_a(&ctx, out, 6), b"12345\0");
-            // 601-611 a value referencing another isn't expanded again
+            // 602-611 a value referencing another isn't expanded again
             set(&mut ctx, b"IndirectVar\0", Some(b"Foo%EnvVar%Bar\0"));
             put_a(&mut ctx, buf, b"Indirect-%IndirectVar%-Indirect\0");
             let want = b"Indirect-Foo%EnvVar%Bar-Indirect\0";
@@ -3333,13 +3333,13 @@ fn push_expand_environment_strings_follow_wine() {
             set(&mut ctx, b"EnvVar\0", None);
 
             set(&mut ctx, b"TVAR\0", Some(b"WINE\0"));
-            // 617-620
+            // 617-621
             put_w(&mut ctx, buf, &w("Long long value"));
             ctx.memory.write::<u16>(buf + 30, 0);
             set_last_error(0xdeadbeef);
             assert_eq!(ExpandEnvironmentStringsW(&mut ctx, buf, 0, 0), 16);
             assert_eq!(last_error(), 0xdeadbeef);
-            // 486-534 the table, 622-631 its loop
+            // 488-536 the table, 623-632 its loop
             let tests: &[(&str, &str, u32, u32)] = &[
                 ("Long long value", "", 0, 17),
                 ("Long long value", "", 1, 17),
@@ -3546,7 +3546,7 @@ fn push_is_bad_ptr_follows_wine() {
     );
 }
 
-// ---- thread.c test_SetThreadAffinityMask part (911-925); ntdll NtSetInformationProcess
+// ---- thread.c test_thread_processor (911-925); ntdll NtSetInformationProcess
 
 #[test]
 fn push_affinity_masks_follow_wine() {
@@ -3620,6 +3620,112 @@ fn push_io_on_bad_handles_follows_wine() {
             assert_eq!(last_error(), ERROR_INVALID_HANDLE);
             set_last_error(0xdeadbeef);
             assert!(!SetEndOfFile(&mut ctx, bad));
+            assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+        },
+    );
+}
+
+// ---- pipe.c test_CreatePipe (1542-1612); PeekNamedPipe and the closed-end errors
+
+#[test]
+fn push_anonymous_pipes_follow_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_anonymous_pipes_follow_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let (pr, pw, n) = (0x2000u32, 0x2004u32, 0x2008u32);
+            let (src, dst) = (0x10000u32, 0x20000u32);
+            let h =
+                |ctx: &runtime::Context, p: u32| crate::HANDLE::from_raw(ctx.memory.read::<u32>(p));
+            let name = b"\\\\.\\pipe\\TestPipe\0";
+            put_a(&mut ctx, src, name);
+            let write = |ctx: &mut runtime::Context, w: crate::HANDLE, len: u32| {
+                WriteFile(
+                    ctx,
+                    w.to_raw(),
+                    Ptr::new(src),
+                    len,
+                    Ptr::new(n),
+                    Ptr::new(0),
+                ) != 0
+            };
+            let read = |ctx: &mut runtime::Context, r: crate::HANDLE, len: u32| {
+                ReadFile(ctx, r, Ptr::new(dst), len, Ptr::new(n), Ptr::new(0))
+            };
+            // write then read
+            assert!(CreatePipe(&mut ctx, pr, pw, 0, 0));
+            let (r, w) = (h(&ctx, pr), h(&ctx, pw));
+            assert_eq!(GetFileType(&mut ctx, r.to_raw()), 3); // FILE_TYPE_PIPE
+            assert!(write(&mut ctx, w, name.len() as u32));
+            assert_eq!(ctx.memory.read::<u32>(n), name.len() as u32);
+            // PeekNamedPipe sees the data without taking it.
+            assert!(PeekNamedPipe(
+                &mut ctx,
+                r.to_raw(),
+                0x3000,
+                4,
+                0x2010,
+                0x2014,
+                0x2018
+            ));
+            assert_eq!(
+                (
+                    ctx.memory.read::<u32>(0x2010),
+                    ctx.memory.read::<u32>(0x2014),
+                    ctx.memory.read::<u32>(0x2018)
+                ),
+                (4, name.len() as u32, 0)
+            );
+            assert_eq!(get_a(&ctx, 0x3000, 4), b"\\\\.\\");
+            assert!(read(&mut ctx, r, 32));
+            assert_eq!(ctx.memory.read::<u32>(n), name.len() as u32);
+            assert_eq!(get_a(&ctx, dst, name.len()), name);
+            assert!(CloseHandle(&mut ctx, w));
+            assert!(CloseHandle(&mut ctx, r));
+            // data written before the write end closed still reads; then the pipe is
+            // broken
+            assert!(CreatePipe(&mut ctx, pr, pw, 0, 0));
+            let (r, w) = (h(&ctx, pr), h(&ctx, pw));
+            assert!(write(&mut ctx, w, name.len() as u32));
+            assert!(CloseHandle(&mut ctx, w));
+            assert!(read(&mut ctx, r, 32));
+            assert_eq!(ctx.memory.read::<u32>(n), name.len() as u32);
+            set_last_error(0xdeadbeef);
+            assert!(!read(&mut ctx, r, 32));
+            assert_eq!(last_error(), 109); // ERROR_BROKEN_PIPE
+            assert!(!PeekNamedPipe(&mut ctx, r.to_raw(), 0, 0, 0, 0, 0));
+            assert_eq!(last_error(), 109);
+            assert!(CloseHandle(&mut ctx, r));
+            // 32768 bytes in one write, one read
+            let size = 32768u32;
+            let pattern: Vec<u8> = (0..size).map(|i| i as u8).collect();
+            put_a(&mut ctx, src, &pattern);
+            assert!(CreatePipe(&mut ctx, pr, pw, 0, size + 24));
+            let (r, w) = (h(&ctx, pr), h(&ctx, pw));
+            assert!(write(&mut ctx, w, size));
+            assert_eq!(ctx.memory.read::<u32>(n), size);
+            assert!(CloseHandle(&mut ctx, w));
+            assert!(read(&mut ctx, r, size));
+            assert_eq!(ctx.memory.read::<u32>(n), size);
+            assert_eq!(get_a(&ctx, dst, size as usize), pattern);
+            assert!(!read(&mut ctx, r, 32));
+            assert!(CloseHandle(&mut ctx, r));
+            // A write with the read end closed: ERROR_NO_DATA; each end refuses the other's
+            // direction: ERROR_ACCESS_DENIED.
+            assert!(CreatePipe(&mut ctx, pr, pw, 0, 1));
+            let (r, w) = (h(&ctx, pr), h(&ctx, pw));
+            set_last_error(0xdeadbeef);
+            assert!(!read(&mut ctx, w, 1));
+            assert_eq!(last_error(), 5);
+            assert!(!write(&mut ctx, r, 1));
+            assert_eq!(last_error(), 5);
+            assert!(CloseHandle(&mut ctx, r));
+            assert!(!write(&mut ctx, w, 1));
+            assert_eq!(last_error(), 232);
+            assert!(CloseHandle(&mut ctx, w));
+            // Not a pipe: ERROR_INVALID_HANDLE
+            assert!(!PeekNamedPipe(&mut ctx, 0x1234, 0, 0, 0, 0, 0));
             assert_eq!(last_error(), ERROR_INVALID_HANDLE);
         },
     );

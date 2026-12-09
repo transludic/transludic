@@ -772,6 +772,15 @@ pub fn ReadFile(
     if lpNumberOfBytesRead.addr != 0 {
         let _ = lpNumberOfBytesRead.write(&mut ctx.memory, 0);
     }
+    if let Some(r) = super::pipe::read(
+        ctx,
+        hFile,
+        lpBuffer.addr,
+        nNumberOfBytesToRead,
+        lpNumberOfBytesRead.addr,
+    ) {
+        return r;
+    }
     let offset = overlapped_offset(ctx, lpOverlapped.addr);
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
@@ -881,6 +890,15 @@ pub fn WriteFile(
         return written(ctx);
     }
 
+    if let Some(r) = super::pipe::write(
+        ctx,
+        crate::HANDLE::from_raw(hFile),
+        lpBuffer.addr,
+        nNumberOfBytesToWrite,
+        lpNumberOfBytesWritten.addr,
+    ) {
+        return r as u32;
+    }
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(crate::HANDLE::from_raw(hFile)) else {
         log::warn!("WriteFile({hFile:x}): unknown handle");
@@ -1067,6 +1085,9 @@ pub fn GetFileType(_ctx: &mut Context, hFile: u32) -> u32 /* FILE_TYPE */ {
     }
     if let Some(Object::File(_)) = lock().objects.get(crate::HANDLE::from_raw(hFile)) {
         return FILE_TYPE_DISK;
+    }
+    if super::pipe::is_pipe(crate::HANDLE::from_raw(hFile)) {
+        return 0x3; // FILE_TYPE_PIPE
     }
 
     log::error!("GetFileType({hFile:?}) unknown handle");
