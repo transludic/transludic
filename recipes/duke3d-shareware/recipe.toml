@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: Apache-2.0
+# Duke Nukem 3D, shareware 1.3D (3D Realms, 1996): Episode One, "L.A. Meltdown".
+# A recipe is data: which files the game is, by hash, and how to translate and run it.
+# convert/convert.py reads it (docs/CONVERTING.md); recipes/README.md describes every field.
+
+id = "duke3d-shareware"
+title = "Duke Nukem 3D (shareware 1.3D)"
+# tested: converted from a fresh clone with docs/CONVERTING.md and played into the first level.
+status = "tested"
+tested = "2026-12-08: fresh clone, convert/convert.sh, E1L1 reached in headless Chrome"
+platform = "dos"
+
+[source]
+# The shareware archive as 3D Realms released it. Its LICENSE.TXT (the shareware licence, inside
+# the zip) lets anyone pass the shareware on unmodified and free of charge. 3D Realms' own FTP
+# site, where it was published, is gone; the sources below are copies of it.
+file = "3dduke13.zip"
+size = 5924374
+sha256 = "c67efd179022bc6d9bde54f404c707cbcbdc15423c20be72e277bc2bdddf3d0e"
+# The zip holds DN3DSW13.SHR, itself a plain zip with the game's 17 files (what INSTALL.EXE
+# would copy). Extraction opens nested zips; the files below are then found by their hashes.
+format = "zip"
+
+[[source.urls]]
+# A long-running mirror of 3D Realms' ftp.3drealms.com (the publisher's own FTP site).
+url = "https://www.gamers.org/pub/mirrors/ftp.3drealms.com/share/3dduke13.zip"
+kind = "mirror"
+
+[[source.urls]]
+url = "https://archive.org/details/3dduke13"
+kind = "archive"
+
+[tree]
+# The game's directory under C:\, and every file it needs there, by sha256.
+root = "DUKE3D"
+[tree.files]
+"COMMIT.EXE" = "63c12997aaed8048cff56944603d17b7202d096812b05ab2b53cc4d407c6d8c4"
+"DEFS.CON" = "20d415b974191ac53ca1d453ced487408462a6c627f8dff409b20e05d5a6d839"
+"DEMO1.DMO" = "28e05772cdf1e6b4d8c11649f96fbd3a76bf73e335ba7fe255dc8f6ab4a938a3"
+"DEMO2.DMO" = "5c6021b85a8a23ba235819c6498a8c4b0a4015d64bff24d1a8d48d2ed4dbb780"
+"DEMO3.DMO" = "c86efbdef20dbdefbb1aa2480bc02e096225e9ef7f9f01fb5d970c382196ba6d"
+"DN3DHELP.EXE" = "5dccdf4da37aff04cca4a64af129587ebeead7c39a3986acf4afba5f4f26d177"
+"DUKE.RTS" = "3fbc1d9b221f2a6952825a511ed63756f8eac4f98001eb094a81f17cb0fd05e5"
+"DUKE3D.EXE" = "6e6f5159f21e795302221622df8be89325ede968c099126d5421dbec589ab3be"
+"DUKE3D.GRP" = "f943d0c2e2a0803a644a2107c81ea897dec87596d9dd1a6a432131ad6f5818d6"
+"GAME.CON" = "b3095352dc2303b5616d6180bffbe24ddd1a853d2105b384dab0e8535814e0e4"
+"LICENSE.TXT" = "38cd7edf73ba672db785a2c30ae0f2cceded7f94a6297397548ee8ce5312547d"
+"MODEM.PCK" = "8a4a11b45eb361f7f5bc8dd0369ec4604f90bbcd2d301b46d2e600bd414e42fa"
+"README.DOC" = "bba1b4050f8f6d9d80d125dd911fa229c6883a1d6314a8d31a488a6c7b5f719e"
+"SETMAIN.EXE" = "09012d6a5ea099e1fcfaa92f28dbb4ff34526c8e50943732d5ab69e07cf2c735"
+"SETUP.EXE" = "79154ab8d112fcf534c4f61392896e15bf40575bba9a0f97a429cf61be84ba92"
+"ULTRAMID.INI" = "2df529ccb0188fa861e40326a03b88bdda5b858c6dd0b26c095a4adbdb4e6cfe"
+"USER.CON" = "1e872508f1abaa9f5e0504292e275de73a86bc57b29bce35f210c61d29b7255f"
+
+[tree.add]
+# Files of this recipe copied into the game's directory: the settings SETUP.EXE would write
+# (CRLF): 320x200 (mode 13h), a Sound Blaster 16 at 220h/IRQ 5/DMA 1, 22050 Hz 16-bit stereo,
+# FM music, the default keys.
+"DUKE3D.CFG" = "DUKE3D.CFG"
+
+[translate]
+# DUKE3D.EXE is an LE image behind DOS/4GW (Watcom): tc translates it whole, and the dos crate's
+# flat DOS extender runs it.
+exe = "DUKE3D.EXE"
+flags = ["--functions", "--scan-memory", "--scan-immediates"]
+# Code tc's discovery misses: Watcom's int386 `int N; ret` stubs and A.ASM's computed jump table.
+entries = "duke3d.entries"
+# The program crate's name. The page has a built-in entry for duk_prog (web/host.ts PROGRAMS),
+# and build-wasm.sh gives it a 64 MB guest (its heap ends near 14 MB).
+prog = "duk_prog"
+# The window's title.
+window_title = "Duke Nukem 3D"
+
+[run]
+# The program's working directory under C:\ (THESEUS_CWD).
+cwd = "DUKE3D"
+
+[page]
+# The page's name for the game's file tree (<tree>-index.json, <tree>/...), and its build flag
+# (VITE_THESEUS_SHIP_<ship>).
+tree = "duke"
+ship = "DUKE"
+
+[smoke]
+# Scripted keys from the title screen to E1L1 (New Game, episode, skill), for a headless check:
+# the page's ?env.THESEUS_INPUT. Times are the program's own seconds.
+input = "wait:20 key:Escape wait:3 key:Return wait:3 key:Return wait:3 key:Return wait:20"
