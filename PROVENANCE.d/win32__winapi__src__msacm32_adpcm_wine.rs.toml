@@ -1,0 +1,13 @@
+# win32/winapi/src/msacm32_adpcm_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/msacm32_adpcm_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["ADPCM_GetFormatIndex", "ADPCM_StreamOpen", "ADPCM_StreamSize", "cvtMMms16K", "cvtSSms16K", "process_nibble", "MS_Delta and coefficient tables"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/msadp32.acm/msadp32.c"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "MS ADPCM decoder; msacm32.rs stream API calls it (wine-informed). Wine-oracle tests in msacm32_tests.rs (hash-compared to Wine 12 output) make a clean-room rewrite checkable."
+pending = "misccov-fixes"
