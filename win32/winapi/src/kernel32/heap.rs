@@ -42,10 +42,7 @@ fn alloc_failed(api: &str, heap: &Heap, flags: HEAP_FLAGS, bytes: u32) {
     log::error!("{msg}");
     // A request larger than the whole address space can't be met anywhere (Wine's tests ask for
     // ~4 GB to see NULL): not an out-of-memory condition worth reporting as a failure.
-    if bytes >= 0x8000_0000 {
-        return;
-    }
-    if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if bytes < 0x8000_0000 && !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         crate::crash::report_failure(
             "oom",
             &format!(",\"msg\":{}", crate::crash::json_str(&msg, 300)),

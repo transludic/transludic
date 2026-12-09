@@ -67,4 +67,6 @@ mod unimpl;
 pub use unimpl::*;
 
 #[cfg(test)]
+mod tests_push25;
+#[cfg(test)]
 mod wine_ported_tests;
