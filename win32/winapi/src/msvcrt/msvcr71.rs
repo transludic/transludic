@@ -73,9 +73,9 @@ pub fn _isnan(_ctx: &mut Context, num: f64) -> i32 {
     i32::from(num.to_bits() & !(1u64 << 63) > 0x7ff0_0000_0000_0000)
 }
 
-/// The C locale's __lc_time_data block.
+/// The current locale's __lc_time_data block.
 fn time_data(ctx: &mut Context) -> u32 {
-    super::locale::c_time_data(ctx)
+    super::locale::time_data(ctx)
 }
 
 /// The strings str[i] of the time data at `td`.

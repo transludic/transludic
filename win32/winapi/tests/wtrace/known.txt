@@ -1,14 +1,6 @@
 # wtrace replay: differences from Wine already filed. One per line: <issue>\t<call>\t<difference>.
 # Written by hand from a failure message; deusex-web tools/wtrace/stale_known.py takes off lines that
 # no longer happen. See KNOWN in src/wtrace_replay.rs.
-0506	kernel32!GetStringTypeA(0x409, 0x1, "4162322000", 0xffffffff, buf[10])#a3125469	buffer 1: 81018201840048002000, Wine 81038203840248022002
-0506	kernel32!GetStringTypeA(0x409, 0x1, "6162", 0x2, buf[4])#43a2922a	buffer 1: 82018201, Wine 82038203
-0507	kernel32!SetThreadExecutionState(0x3)#0528b43d	result 2147483648, Wine 7
-0508	kernel32!GetProfileIntA("4162634465666768696a6b00", "416263644566676800", 0x1)#469ba53e	last error None, Wine Some(0)
-0508	kernel32!GetProfileIntA("4162634465666768696a6b00", "4162636465664768696a6b6c4d6e6f7000", 0x1)#48f85dfe	last error None, Wine Some(0)
-0508	kernel32!GetProfileIntA("4162636465666700", "416263646500", 0x)#13fa4872	last error None, Wine Some(0)
-0555	user32!GetWindowTextLengthA(hwnd)#6345cde1	result 0, Wine 6
-0556	gdi32!SetSystemPaletteUse(hdc, 0x1)#f3bfd8fd	result 1, Wine 0
 0567	ddraw!IDirectDraw7::Compact(obj:IDirectDraw7)#f063538e	panicked: not yet implemented
 0567	ddraw!IDirectDraw7::EvaluateMode(obj:IDirectDraw7, 0x, buf[4])#7a16b66f	panicked: not yet implemented
 0567	ddraw!IDirectDraw7::GetMonitorFrequency(obj:IDirectDraw7, buf[4])#9f2de9de	panicked: not yet implemented

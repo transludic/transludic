@@ -167,15 +167,54 @@ fn key_msg(hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG {
 /// Post a message to the application's queue (e.g. synthetic activation
 /// messages from ShowWindow).
 pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
+    let (time, pt) = message_stamp();
     let mut queue = state().message_queue.borrow_mut();
     queue.messages.push_back(MSG {
         hwnd,
         message,
         wParam,
         lParam,
-        time: 0,
-        pt: POINT::default(),
+        time,
+        pt,
     });
+}
+
+// provenance: wine-informed dlls/win32u/message.c peek_message (LGPL-2.1-or-later)
+/// A message's time and cursor position as it is posted: GetTickCount's clock and the cursor
+/// where it is now (Wine: the server stamps a posted message with both; win32u's peek_message
+/// hands them to the thread as its message time and position when the message is taken).
+pub(crate) fn message_stamp() -> (u32, POINT) {
+    let time = crate::idle::clock_ns().checked_div(1_000_000).unwrap_or(0) as u32;
+    let pt = match state().input.try_borrow() {
+        Ok(input) => POINT {
+            x: input.mouse.x,
+            y: input.mouse.y,
+        },
+        Err(_) => POINT::default(), // (mid-update: not reachable from the posting paths)
+    };
+    (time, pt)
+}
+
+thread_local! {
+    /// GetMessagePos/GetMessageTime: the last message taken's position and time (the thread's,
+    /// win32u's thread_info message_pos and message_time).
+    static LAST_MESSAGE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+// provenance: wine-informed dlls/user32/message.c GetMessagePos (LGPL-2.1-or-later)
+/// Wine: dlls/user32/message.c GetMessagePos (NtUserGetThreadState(UserThreadStateMessagePos)):
+/// MAKELONG(x, y) of the cursor when the last message taken was posted (user32 tests win.c
+/// test_GetMessagePos).
+#[win32_derive::dllexport]
+pub fn GetMessagePos(_ctx: &mut Context) -> u32 {
+    LAST_MESSAGE.with(|m| m.get().0)
+}
+
+// provenance: wine-informed dlls/user32/message.c GetMessageTime (LGPL-2.1-or-later)
+/// Wine: dlls/user32/message.c GetMessageTime: the last message taken's time.
+#[win32_derive::dllexport]
+pub fn GetMessageTime(_ctx: &mut Context) -> u32 {
+    LAST_MESSAGE.with(|m| m.get().1)
 }
 
 /// The next queued window message as (message, wParam, lParam), after reading pending host
@@ -210,13 +249,14 @@ impl MessageQueue {
         // Wine: server/queue.c get_message's paint step, server/window.c
         // find_window_to_repaint (paint.rs).
         let hwnd = super::paint::window_to_repaint()?;
+        let (time, pt) = message_stamp();
         Some(MSG {
             hwnd: HWND::from_raw(hwnd),
             message: WM::PAINT as u32,
             wParam: 0,
             lParam: 0,
-            time: 0,
-            pt: POINT::default(),
+            time,
+            pt,
         })
     }
 
@@ -1351,6 +1391,10 @@ mod edge_tests;
 /// A mouse message the program takes from its queue: where it saw the cursor, for test
 /// harnesses (host::note_cursor; GetCursorPos reports the same).
 fn note_consumed(msg: &MSG) {
+    // The thread's message position and time (Wine: win32u/message.c peek_message:
+    // thread_info->message_pos/message_time from the message taken).
+    let pos = (msg.pt.x as u16 as u32) | ((msg.pt.y as u16 as u32) << 16);
+    LAST_MESSAGE.with(|m| m.set((pos, msg.time)));
     if (WM::MOUSEMOVE as u32..=WM::MOUSEWHEEL as u32).contains(&msg.message)
         && msg.message != WM::MOUSEWHEEL as u32
     {
