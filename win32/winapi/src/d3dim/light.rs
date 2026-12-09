@@ -205,6 +205,7 @@ pub mod IDirect3DLight {
         E_NOINTERFACE
     }
 
+    /// Wine: dlls/ddraw/light.c d3d_light_AddRef.
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DLight::AddRef");

@@ -367,12 +367,14 @@ pub mod IDirect3DViewport3 {
         }
     }
 
+    /// Wine: dlls/ddraw/viewport.c d3d_viewport_AddRef.
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DViewport::AddRef");
         addref(this)
     }
 
+    /// Wine: dlls/ddraw/viewport.c d3d_viewport_Release.
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DViewport::Release");
@@ -388,12 +390,14 @@ pub mod IDirect3DViewport3 {
         DDERR_ALREADYINITIALIZED
     }
 
+    /// Wine: dlls/ddraw/viewport.c d3d_viewport_GetViewport.
     #[win32_derive::dllexport]
     pub fn GetViewport(ctx: &mut Context, this: u32, data: u32) -> u32 {
         note("IDirect3DViewport::GetViewport");
         get(ctx, this, data, 1)
     }
 
+    /// Wine: dlls/ddraw/viewport.c d3d_viewport_SetViewport.
     #[win32_derive::dllexport]
     pub fn SetViewport(ctx: &mut Context, this: u32, data: u32) -> u32 {
         note("IDirect3DViewport::SetViewport");
@@ -604,12 +608,14 @@ pub mod IDirect3DViewport3 {
         }
     }
 
+    /// Wine: dlls/ddraw/viewport.c d3d_viewport_GetViewport2.
     #[win32_derive::dllexport]
     pub fn GetViewport2(ctx: &mut Context, this: u32, data: u32) -> u32 {
         note("IDirect3DViewport::GetViewport2");
         get(ctx, this, data, 2)
     }
 
+    /// Wine: dlls/ddraw/viewport.c d3d_viewport_SetViewport2.
     #[win32_derive::dllexport]
     pub fn SetViewport2(ctx: &mut Context, this: u32, data: u32) -> u32 {
         note("IDirect3DViewport::SetViewport2");

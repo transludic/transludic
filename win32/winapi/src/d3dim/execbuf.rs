@@ -484,6 +484,7 @@ pub mod IDirect3DExecuteBuffer {
         }
     }
 
+    /// Wine: dlls/ddraw/executebuffer.c d3d_execute_buffer_AddRef.
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DExecuteBuffer::AddRef");

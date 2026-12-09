@@ -203,6 +203,7 @@ pub mod IDirect3D {
     }
 
     /// HRESULT (IDirect3DLight **light; IUnknown *outer)
+    /// Wine: dlls/ddraw/ddraw.c d3d1_CreateLight.
     #[win32_derive::dllexport]
     pub fn CreateLight(ctx: &mut Context, _this: u32, light: u32, outer: u32) -> u32 {
         note("IDirect3D::CreateLight");
@@ -210,6 +211,7 @@ pub mod IDirect3D {
     }
 
     /// HRESULT (IDirect3DMaterial **material; IUnknown *outer)
+    /// Wine: dlls/ddraw/ddraw.c d3d1_CreateMaterial.
     #[win32_derive::dllexport]
     pub fn CreateMaterial(ctx: &mut Context, _this: u32, material: u32, _outer: u32) -> u32 {
         note("IDirect3D::CreateMaterial");
@@ -217,6 +219,7 @@ pub mod IDirect3D {
     }
 
     /// HRESULT (IDirect3DViewport **viewport; IUnknown *outer)
+    /// Wine: dlls/ddraw/ddraw.c d3d1_CreateViewport.
     #[win32_derive::dllexport]
     pub fn CreateViewport(ctx: &mut Context, _this: u32, viewport: u32, outer: u32) -> u32 {
         note("IDirect3D::CreateViewport");
@@ -296,6 +299,7 @@ pub mod IDirect3D2 {
     }
 
     /// HRESULT (IDirect3DLight **light; IUnknown *outer)
+    /// Wine: dlls/ddraw/ddraw.c d3d2_CreateLight.
     #[win32_derive::dllexport]
     pub fn CreateLight(ctx: &mut Context, _this: u32, light: u32, outer: u32) -> u32 {
         note("IDirect3D2::CreateLight");
@@ -303,6 +307,7 @@ pub mod IDirect3D2 {
     }
 
     /// HRESULT (IDirect3DMaterial2 **material; IUnknown *outer)
+    /// Wine: dlls/ddraw/ddraw.c d3d2_CreateMaterial.
     #[win32_derive::dllexport]
     pub fn CreateMaterial(ctx: &mut Context, _this: u32, material: u32, _outer: u32) -> u32 {
         note("IDirect3D2::CreateMaterial");
@@ -310,6 +315,7 @@ pub mod IDirect3D2 {
     }
 
     /// HRESULT (IDirect3DViewport2 **viewport; IUnknown *outer)
+    /// Wine: dlls/ddraw/ddraw.c d3d2_CreateViewport.
     #[win32_derive::dllexport]
     pub fn CreateViewport(ctx: &mut Context, _this: u32, viewport: u32, outer: u32) -> u32 {
         note("IDirect3D2::CreateViewport");
@@ -409,6 +415,7 @@ pub mod IDirect3D3 {
     }
 
     /// HRESULT (IDirect3DLight **light; IUnknown *outer)
+    /// Wine: dlls/ddraw/ddraw.c d3d3_CreateLight.
     #[win32_derive::dllexport]
     pub fn CreateLight(ctx: &mut Context, _this: u32, light: u32, outer: u32) -> u32 {
         note("IDirect3D3::CreateLight");
@@ -426,6 +433,7 @@ pub mod IDirect3D3 {
     }
 
     /// HRESULT (IDirect3DViewport3 **viewport; IUnknown *outer)
+    /// Wine: dlls/ddraw/ddraw.c d3d3_CreateViewport.
     #[win32_derive::dllexport]
     pub fn CreateViewport(ctx: &mut Context, _this: u32, viewport: u32, outer: u32) -> u32 {
         note("IDirect3D3::CreateViewport");

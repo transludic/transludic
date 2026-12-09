@@ -1253,54 +1253,63 @@ pub mod IDirect3DDevice2 {
         dev_of(this).unwrap_or(0)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_QueryInterface.
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DDevice2::QueryInterface");
         qi(ctx, this, riid, ppvObject)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_AddRef.
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice2::AddRef");
         addref(this)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_Release.
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice2::Release");
         release(ctx, this)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetCaps.
     #[win32_derive::dllexport]
     pub fn GetCaps(ctx: &mut Context, _this: u32, hw: u32, hel: u32) -> u32 {
         note("IDirect3DDevice2::GetCaps");
         get_caps(ctx, hw, hel)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_SwapTextureHandles.
     #[win32_derive::dllexport]
     pub fn SwapTextureHandles(ctx: &mut Context, this: u32, t1: u32, t2: u32) -> u32 {
         note("IDirect3DDevice2::SwapTextureHandles");
         swap_texture_handles(ctx, id(this), t1, t2)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetStats.
     #[win32_derive::dllexport]
     pub fn GetStats(ctx: &mut Context, _this: u32, stats: u32) -> u32 {
         note("IDirect3DDevice2::GetStats");
         get_stats(ctx, stats)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_AddViewport.
     #[win32_derive::dllexport]
     pub fn AddViewport(_ctx: &mut Context, this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice2::AddViewport");
         add_viewport(id(this), viewport)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_DeleteViewport.
     #[win32_derive::dllexport]
     pub fn DeleteViewport(ctx: &mut Context, this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice2::DeleteViewport");
         delete_viewport(ctx, id(this), viewport)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_NextViewport.
     #[win32_derive::dllexport]
     pub fn NextViewport(ctx: &mut Context, this: u32, viewport: u32, next: u32, flags: u32) -> u32 {
         note("IDirect3DDevice2::NextViewport");
@@ -1315,48 +1324,56 @@ pub mod IDirect3DDevice2 {
         super::caps::enum_texture_formats(ctx, cb, context)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_BeginScene.
     #[win32_derive::dllexport]
     pub fn BeginScene(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice2::BeginScene");
         begin_scene(id(this))
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_EndScene.
     #[win32_derive::dllexport]
     pub fn EndScene(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice2::EndScene");
         end_scene(id(this))
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetDirect3D.
     #[win32_derive::dllexport]
     pub fn GetDirect3D(ctx: &mut Context, _this: u32, d3d: u32) -> u32 {
         note("IDirect3DDevice2::GetDirect3D");
         get_direct3d(ctx, d3d, 2)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_SetCurrentViewport.
     #[win32_derive::dllexport]
     pub fn SetCurrentViewport(ctx: &mut Context, this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice2::SetCurrentViewport");
         set_current_viewport(ctx, id(this), viewport)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetCurrentViewport.
     #[win32_derive::dllexport]
     pub fn GetCurrentViewport(ctx: &mut Context, this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice2::GetCurrentViewport");
         get_current_viewport(ctx, id(this), viewport)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_SetRenderTarget.
     #[win32_derive::dllexport]
     pub fn SetRenderTarget(ctx: &mut Context, this: u32, surface: u32, _flags: u32) -> u32 {
         note("IDirect3DDevice2::SetRenderTarget");
         set_render_target(ctx, id(this), surface)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetRenderTarget.
     #[win32_derive::dllexport]
     pub fn GetRenderTarget(ctx: &mut Context, this: u32, surface: u32) -> u32 {
         note("IDirect3DDevice2::GetRenderTarget");
         get_render_target(ctx, id(this), surface)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_Begin.
     #[win32_derive::dllexport]
     pub fn Begin(_ctx: &mut Context, this: u32, prim: u32, vertex_type: u32, flags: u32) -> u32 {
         note("IDirect3DDevice2::Begin");
@@ -1388,6 +1405,7 @@ pub mod IDirect3DDevice2 {
         D3D_OK
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_Vertex.
     #[win32_derive::dllexport]
     pub fn Vertex(ctx: &mut Context, this: u32, vertex: u32) -> u32 {
         note("IDirect3DDevice2::Vertex");
@@ -1407,6 +1425,7 @@ pub mod IDirect3DDevice2 {
         D3D_OK
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_End.
     #[win32_derive::dllexport]
     pub fn End(ctx: &mut Context, this: u32, _flags: u32) -> u32 {
         note("IDirect3DDevice2::End");
@@ -1426,36 +1445,42 @@ pub mod IDirect3DDevice2 {
         D3D_OK
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_SetRenderState.
     #[win32_derive::dllexport]
     pub fn SetRenderState(ctx: &mut Context, this: u32, state: u32, value: u32) -> u32 {
         note("IDirect3DDevice2::SetRenderState");
         set_render_state(ctx, id(this), state, value)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetLightState.
     #[win32_derive::dllexport]
     pub fn GetLightState(ctx: &mut Context, this: u32, state: u32, value: u32) -> u32 {
         note("IDirect3DDevice2::GetLightState");
         get_light_state(ctx, id(this), state, value)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_SetLightState.
     #[win32_derive::dllexport]
     pub fn SetLightState(ctx: &mut Context, this: u32, state: u32, value: u32) -> u32 {
         note("IDirect3DDevice2::SetLightState");
         set_light_state(ctx, id(this), state, value)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_SetTransform.
     #[win32_derive::dllexport]
     pub fn SetTransform(ctx: &mut Context, this: u32, state: u32, matrix: u32) -> u32 {
         note("IDirect3DDevice2::SetTransform");
         set_transform(ctx, id(this), state, matrix)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetTransform.
     #[win32_derive::dllexport]
     pub fn GetTransform(ctx: &mut Context, this: u32, state: u32, matrix: u32) -> u32 {
         note("IDirect3DDevice2::GetTransform");
         get_transform(ctx, id(this), state, matrix)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_MultiplyTransform.
     #[win32_derive::dllexport]
     pub fn MultiplyTransform(ctx: &mut Context, this: u32, state: u32, matrix: u32) -> u32 {
         note("IDirect3DDevice2::MultiplyTransform");
@@ -1527,6 +1552,7 @@ pub mod IDirect3DDevice2 {
         D3D_OK
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetClipStatus.
     #[win32_derive::dllexport]
     pub fn GetClipStatus(ctx: &mut Context, _this: u32, status: u32) -> u32 {
         note("IDirect3DDevice2::GetClipStatus");
@@ -1572,18 +1598,21 @@ pub mod IDirect3DDevice {
         dev_of(this).unwrap_or(0)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device1_QueryInterface.
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DDevice::QueryInterface");
         qi(ctx, this, riid, ppvObject)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device1_AddRef.
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice::AddRef");
         addref(this)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device1_Release.
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice::Release");
@@ -1599,12 +1628,14 @@ pub mod IDirect3DDevice {
         D3D_OK
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device1_GetCaps.
     #[win32_derive::dllexport]
     pub fn GetCaps(ctx: &mut Context, _this: u32, hw: u32, hel: u32) -> u32 {
         note("IDirect3DDevice::GetCaps");
         get_caps(ctx, hw, hel)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device1_SwapTextureHandles.
     #[win32_derive::dllexport]
     pub fn SwapTextureHandles(ctx: &mut Context, this: u32, t1: u32, t2: u32) -> u32 {
         note("IDirect3DDevice::SwapTextureHandles");
@@ -1634,6 +1665,7 @@ pub mod IDirect3DDevice {
         }
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device1_GetStats.
     #[win32_derive::dllexport]
     pub fn GetStats(ctx: &mut Context, _this: u32, stats: u32) -> u32 {
         note("IDirect3DDevice::GetStats");
@@ -1655,18 +1687,21 @@ pub mod IDirect3DDevice {
         super::execbuf::execute(ctx, buffer, id(this))
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device1_AddViewport.
     #[win32_derive::dllexport]
     pub fn AddViewport(_ctx: &mut Context, this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice::AddViewport");
         add_viewport(id(this), viewport)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device1_DeleteViewport.
     #[win32_derive::dllexport]
     pub fn DeleteViewport(ctx: &mut Context, this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice::DeleteViewport");
         delete_viewport(ctx, id(this), viewport)
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device1_NextViewport.
     #[win32_derive::dllexport]
     pub fn NextViewport(ctx: &mut Context, this: u32, viewport: u32, next: u32, flags: u32) -> u32 {
         note("IDirect3DDevice::NextViewport");
@@ -1802,18 +1837,21 @@ pub mod IDirect3DDevice {
         }
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device1_BeginScene.
     #[win32_derive::dllexport]
     pub fn BeginScene(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice::BeginScene");
         begin_scene(id(this))
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device1_EndScene.
     #[win32_derive::dllexport]
     pub fn EndScene(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice::EndScene");
         end_scene(id(this))
     }
 
+    /// Wine: dlls/ddraw/device.c d3d_device1_GetDirect3D.
     #[win32_derive::dllexport]
     pub fn GetDirect3D(ctx: &mut Context, _this: u32, d3d: u32) -> u32 {
         note("IDirect3DDevice::GetDirect3D");

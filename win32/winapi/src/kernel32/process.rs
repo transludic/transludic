@@ -7,6 +7,9 @@ use crate::{
     stub,
 };
 
+// provenance: wine-informed dlls/kernel32/process.c ExitProcess (LGPL-2.1-or-later)
+/// Wine: dlls/kernel32/process.c ExitProcess (the process ends with `uExitCode`; the logging
+/// before it is ours).
 #[win32_derive::dllexport]
 pub fn ExitProcess(_ctx: &mut Context, uExitCode: u32) -> u32 {
     // Not a crash (the web build traps here): reported, so a run that ends is told apart.

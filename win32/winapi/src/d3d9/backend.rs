@@ -1889,6 +1889,7 @@ impl Backend {
                 _ => {}
             }
         }
+        // provenance: wine-informed dlls/wined3d/glsl_shader.c get_projection_matrix (LGPL-2.1-or-later)
         // Wine: dlls/wined3d/glsl_shader.c get_projection_matrix: pretransformed z is kept only
         // when there's a depth test (a depth buffer and ZENABLE).
         k.rhw_flat_z = k.rhw && (st.depth_stencil == 0 || r[rs::ZENABLE] == 0);

@@ -329,18 +329,21 @@ pub mod IDirect3DTexture {
 
     pub static mut VTABLE: u32 = 0;
 
+    /// Wine: dlls/ddraw/surface.c d3d_texture1_QueryInterface.
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DTexture::QueryInterface");
         qi(ctx, this, riid, ppvObject)
     }
 
+    /// Wine: dlls/ddraw/surface.c d3d_texture1_AddRef.
     #[win32_derive::dllexport]
     pub fn AddRef(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture::AddRef");
         addref(ctx, this)
     }
 
+    /// Wine: dlls/ddraw/surface.c d3d_texture1_Release.
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture::Release");
@@ -356,6 +359,7 @@ pub mod IDirect3DTexture {
         DDERR_UNSUPPORTED
     }
 
+    /// Wine: dlls/ddraw/surface.c d3d_texture1_GetHandle.
     #[win32_derive::dllexport]
     pub fn GetHandle(ctx: &mut Context, this: u32, _device: u32, handle: u32) -> u32 {
         note("IDirect3DTexture::GetHandle");
@@ -375,6 +379,7 @@ pub mod IDirect3DTexture {
         D3D_OK
     }
 
+    /// Wine: dlls/ddraw/surface.c d3d_texture1_Load.
     #[win32_derive::dllexport]
     pub fn Load(ctx: &mut Context, this: u32, src: u32) -> u32 {
         note("IDirect3DTexture::Load");
@@ -409,24 +414,28 @@ pub mod IDirect3DTexture2 {
 
     pub static mut VTABLE: u32 = 0;
 
+    /// Wine: dlls/ddraw/surface.c d3d_texture2_QueryInterface.
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DTexture2::QueryInterface");
         qi(ctx, this, riid, ppvObject)
     }
 
+    /// Wine: dlls/ddraw/surface.c d3d_texture2_AddRef.
     #[win32_derive::dllexport]
     pub fn AddRef(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture2::AddRef");
         addref(ctx, this)
     }
 
+    /// Wine: dlls/ddraw/surface.c d3d_texture2_Release.
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture2::Release");
         release(ctx, this)
     }
 
+    /// Wine: dlls/ddraw/surface.c d3d_texture2_GetHandle.
     #[win32_derive::dllexport]
     pub fn GetHandle(ctx: &mut Context, this: u32, _device: u32, handle: u32) -> u32 {
         note("IDirect3DTexture2::GetHandle");
@@ -445,6 +454,7 @@ pub mod IDirect3DTexture2 {
         D3D_OK
     }
 
+    /// Wine: dlls/ddraw/surface.c d3d_texture2_Load.
     #[win32_derive::dllexport]
     pub fn Load(ctx: &mut Context, this: u32, src: u32) -> u32 {
         note("IDirect3DTexture2::Load");

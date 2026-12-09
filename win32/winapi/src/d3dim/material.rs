@@ -262,18 +262,21 @@ pub mod IDirect3DMaterial {
 
     pub static mut VTABLE: u32 = 0;
 
+    /// Wine: dlls/ddraw/material.c d3d_material1_QueryInterface.
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DMaterial::QueryInterface");
         qi(ctx, this, riid, ppvObject)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material1_AddRef.
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DMaterial::AddRef");
         addref(this)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material1_Release.
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DMaterial::Release");
@@ -291,18 +294,21 @@ pub mod IDirect3DMaterial {
         D3D_OK
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material1_SetMaterial.
     #[win32_derive::dllexport]
     pub fn SetMaterial(ctx: &mut Context, this: u32, mat: u32) -> u32 {
         note("IDirect3DMaterial::SetMaterial");
         set_material(ctx, this, mat)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material1_GetMaterial.
     #[win32_derive::dllexport]
     pub fn GetMaterial(ctx: &mut Context, this: u32, mat: u32) -> u32 {
         note("IDirect3DMaterial::GetMaterial");
         get_material(ctx, this, mat)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material1_GetHandle.
     #[win32_derive::dllexport]
     pub fn GetHandle(ctx: &mut Context, this: u32, _device: u32, handle: u32) -> u32 {
         note("IDirect3DMaterial::GetHandle");
@@ -346,36 +352,42 @@ pub mod IDirect3DMaterial2 {
 
     pub static mut VTABLE: u32 = 0;
 
+    /// Wine: dlls/ddraw/material.c d3d_material2_QueryInterface.
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DMaterial2::QueryInterface");
         qi(ctx, this, riid, ppvObject)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material2_AddRef.
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DMaterial2::AddRef");
         addref(this)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material2_Release.
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DMaterial2::Release");
         release(ctx, this)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material2_SetMaterial.
     #[win32_derive::dllexport]
     pub fn SetMaterial(ctx: &mut Context, this: u32, mat: u32) -> u32 {
         note("IDirect3DMaterial2::SetMaterial");
         set_material(ctx, this, mat)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material2_GetMaterial.
     #[win32_derive::dllexport]
     pub fn GetMaterial(ctx: &mut Context, this: u32, mat: u32) -> u32 {
         note("IDirect3DMaterial2::GetMaterial");
         get_material(ctx, this, mat)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material2_GetHandle.
     #[win32_derive::dllexport]
     pub fn GetHandle(ctx: &mut Context, this: u32, _device: u32, handle: u32) -> u32 {
         note("IDirect3DMaterial2::GetHandle");
@@ -401,36 +413,42 @@ pub mod IDirect3DMaterial3 {
 
     pub static mut VTABLE: u32 = 0;
 
+    /// Wine: dlls/ddraw/material.c d3d_material3_QueryInterface.
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DMaterial3::QueryInterface");
         qi(ctx, this, riid, ppvObject)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material3_AddRef.
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DMaterial3::AddRef");
         addref(this)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material3_Release.
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DMaterial3::Release");
         release(ctx, this)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material3_SetMaterial.
     #[win32_derive::dllexport]
     pub fn SetMaterial(ctx: &mut Context, this: u32, mat: u32) -> u32 {
         note("IDirect3DMaterial3::SetMaterial");
         set_material(ctx, this, mat)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material3_GetMaterial.
     #[win32_derive::dllexport]
     pub fn GetMaterial(ctx: &mut Context, this: u32, mat: u32) -> u32 {
         note("IDirect3DMaterial3::GetMaterial");
         get_material(ctx, this, mat)
     }
 
+    /// Wine: dlls/ddraw/material.c d3d_material3_GetHandle.
     #[win32_derive::dllexport]
     pub fn GetHandle(ctx: &mut Context, this: u32, _device: u32, handle: u32) -> u32 {
         note("IDirect3DMaterial3::GetHandle");
