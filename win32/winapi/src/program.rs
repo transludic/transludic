@@ -105,11 +105,56 @@ pub fn is_loaded(data: &'static ModuleData) -> bool {
 }
 
 /// LoadLibrary of a translated module: make sure it and its imports are initialized.
-/// Returns its HMODULE, or None if the program has no such module.
+/// Returns its HMODULE, or None if the program has no such module, or it couldn't be loaded
+/// (its image couldn't be read: place_image), which LoadLibrary answers as a DLL not found.
 pub fn load(ctx: &mut Context, name: &str) -> Option<u32> {
     let data = find_by_name(name)?;
-    ensure_init(ctx, data, false);
-    Some(data.base)
+    ensure_init(ctx, data, false).then_some(data.base)
+}
+
+/// Where a module's image is read from when it isn't in the program's binary (runtime
+/// split_image): on the web the page's file /theseus-split/<stem>.img (build-wasm.sh, listed
+/// with the program's files, so it's kept for offline play); natively THESEUS_SPLIT_DIR/<stem>.img.
+fn split_image_path(name: &str) -> String {
+    let file = format!("{}.img", stem(name));
+    if cfg!(target_family = "wasm") {
+        return format!("/theseus-split/{file}");
+    }
+    let dir = host::env_var("THESEUS_SPLIT_DIR").unwrap_or_else(|| ".".to_string());
+    format!("{dir}/{file}")
+}
+
+/// Place the image of a module whose init left it out (runtime split_image), once, before its
+/// code runs: false (with the failure logged and reported) if it can't be read.
+fn place_image(ctx: &mut Context, data: &'static ModuleData) -> bool {
+    if !runtime::split_image_pending(data.base) {
+        return true;
+    }
+    let path = split_image_path(data.name);
+    let begin = host::host().time_ns();
+    let placed = host::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| {
+            runtime::place_split_image(&mut ctx.memory, data.base, &bytes).map(|()| bytes.len())
+        });
+    match placed {
+        Ok(len) => {
+            log::info!(
+                "{}: image placed from {path} ({len} bytes, {:.0} ms)",
+                data.name,
+                (host::host().time_ns() - begin) as f64 / 1e6
+            );
+            // Its code sections, now that its headers are there (at startup they weren't:
+            // register_modules skipped it).
+            crate::interp::register_modules(&ctx.memory, &[data]);
+            true
+        }
+        Err(err) => {
+            log::error!("{}: can't load its image ({path}): {err}", data.name);
+            runtime::note_failure("split-image", data.base);
+            false
+        }
+    }
 }
 
 /// Run `data`'s DllMain(PROCESS_ATTACH) once, after its imports'. `at_start`: it loads with the
@@ -124,7 +169,7 @@ pub fn load(ctx: &mut Context, name: &str) -> Option<u32> {
 /// with the winapi lock let go, so without the wait the second LoadLibrary returned a module that
 /// wasn't initialized yet (threads/dllrace). The thread running DllMain itself passes, as the
 /// loader lock is recursive (a DllMain loading a DLL, or imports that cycle).
-fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) {
+fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) -> bool {
     let me = ctx.thread_id;
     let state = || {
         let mods = MODULES
@@ -151,21 +196,35 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) {
     {
         let mut mods = MODULES.lock().unwrap();
         let Some(m) = mods.iter_mut().find(|m| std::ptr::eq(m.data, data)) else {
-            return;
+            return true;
         };
         if m.state != InitState::NotLoaded {
-            return;
+            return true;
         }
         m.state = InitState::Initializing(me);
     }
     for dep in data.imports {
         match find_by_name(dep) {
-            Some(d) => ensure_init(ctx, d, at_start),
+            Some(d) => {
+                ensure_init(ctx, d, at_start);
+            }
             None => log::warn!(
                 "{}: imported module {dep} is not part of the program",
                 data.name
             ),
         }
+    }
+    // Its image, if the program's binary left it out: before any of its code runs. Without it
+    // the module isn't loaded (and a later LoadLibrary tries again), as Windows fails a DLL
+    // whose file can't be read (Wine: dlls/ntdll/loader.c load_dll, STATUS_DLL_NOT_FOUND).
+    if !place_image(ctx, data) {
+        let mut mods = MODULES.lock().unwrap();
+        if let Some(m) = mods.iter_mut().find(|m| std::ptr::eq(m.data, data)) {
+            m.state = InitState::NotLoaded;
+        }
+        drop(mods);
+        crate::gil::signal();
+        return false;
     }
     // On the web its code may be a wasm module of its own: loaded now, in this thread (others
     // load it when they first call into it: split_code). THESEUS_SPLIT_EAGER=0 leaves that to
@@ -196,6 +255,7 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) {
     }
     // A thread waiting in ensure_init for this DllMain looks again.
     crate::gil::signal();
+    true
 }
 
 /// The modules whose translated code is split out of the program's (host::code_module_index):
@@ -381,7 +441,13 @@ pub fn run(
     // modules' code sections, executable allocations, and its configuration (interp.rs;
     // THESEUS_INTERP_HEAP=1 for code generated into heap memory, as StarCraft's Storm does).
     crate::interp::configure();
-    crate::interp::register_modules(&ctx.memory, &all);
+    // (A module whose image isn't placed yet registers when it is: program::place_image.)
+    let placed: Vec<&'static ModuleData> = all
+        .iter()
+        .copied()
+        .filter(|m| !runtime::split_image_pending(m.base))
+        .collect();
+    crate::interp::register_modules(&ctx.memory, &placed);
     // Storm's SCode programs in Rust (storm.rs), if the program has the known storm.dll.
     crate::storm::install(&ctx);
     // The StarCraft demo's view, moved by touch drags (starcraft.rs), if the exe is that one.
@@ -410,7 +476,9 @@ pub fn run(
     // The exe's own imports load before it runs, as the Windows loader would do.
     for dep in exe.imports {
         match find_by_name(dep) {
-            Some(d) => ensure_init(&mut ctx, d, true),
+            Some(d) => {
+                ensure_init(&mut ctx, d, true);
+            }
             None => log::warn!(
                 "{}: imported module {dep} is not part of the program",
                 exe.name
