@@ -115,16 +115,26 @@ fn aliases_behave_as_27() {
     let d41 = differs(41, 27);
     assert!(!d41.is_empty());
     assert!(d41.iter().all(|(_, hlsl)| *hlsl), "{d41:?}");
-    // 26: the effect interface differs (IID, no SetRawValue): not an alias.
-    assert!(differs(26, 27).iter().any(|(_, hlsl)| !*hlsl));
+    // 26: only the effect interface rows (IID, no SetRawValue), which d3dx9_27/sdk.rs selects
+    // per program.
+    let d26: Vec<&str> = differs(26, 27).iter().map(|(site, _)| *site).collect();
+    assert_eq!(
+        d26,
+        [
+            "dlls/d3dx9_36/effect.c:4442 SetRawValue (>= 27)",
+            "dlls/d3dx9_36/effect.c:4605 vtable SetRawValue (>= 27)",
+            "include/d3dx9effect.h:295 SetRawValue (>= 27)",
+            "include/d3dx9effect.h:200-206 IID_ID3DXEffect (<= 25, == 26, else)",
+        ]
+    );
 }
 
 #[test]
 fn alias_list() {
-    for v in ["d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_41"] {
+    for v in ["d3dx9_26", "d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_41"] {
         assert_eq!(crate::winapi_dll(v), "d3dx9_27", "{v}");
     }
-    for own in ["d3dx9_26", "d3dx9_27", "d3dx9_35", "d3dx9_36"] {
+    for own in ["d3dx9_27", "d3dx9_35", "d3dx9_36"] {
         assert_eq!(crate::winapi_dll(own), own);
     }
 }

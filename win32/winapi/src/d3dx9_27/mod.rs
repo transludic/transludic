@@ -24,6 +24,9 @@ mod math;
 mod math_tests;
 mod pixel;
 pub mod preshader;
+pub mod sdk;
+#[cfg(test)]
+mod sdk_tests;
 #[cfg(test)]
 mod sdk_version_tests;
 pub mod shader;
