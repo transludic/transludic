@@ -2699,6 +2699,8 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DFORMAT AdapterFormat; DWORD Usage; D3DRESOURCETYPE RType; D3DFORMAT CheckFormat)
+    // provenance: wine-informed dlls/d3d9/directx.c d3d9_CheckDeviceFormat
+    // Wine: dlls/d3d9/directx.c d3d9_CheckDeviceFormat
     #[win32_derive::dllexport]
     pub fn CheckDeviceFormat(
         _ctx: &mut Context,
@@ -3568,6 +3570,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT Width; UINT Height; UINT Levels; DWORD Usage; D3DFORMAT Format; D3DPOOL Pool; IDirect3DTexture9** ppTexture; HANDLE* pSharedHandle)
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init
+    // Wine: dlls/d3d9/texture.c d3d9_texture_init (AUTOGENMIPMAP checks)
     #[win32_derive::dllexport]
     pub fn CreateTexture(
         ctx: &mut Context,
@@ -3622,6 +3626,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT Width; UINT Height; UINT Depth; UINT Levels; DWORD Usage; D3DFORMAT Format; D3DPOOL Pool; IDirect3DVolumeTexture9** ppVolumeTexture; HANDLE* pSharedHandle)
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init
+    // Wine: dlls/d3d9/texture.c d3d9_texture_init (no AUTOGENMIPMAP volumes)
     #[win32_derive::dllexport]
     pub fn CreateVolumeTexture(
         ctx: &mut Context,
@@ -3675,6 +3681,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT EdgeLength; UINT Levels; DWORD Usage; D3DFORMAT Format; D3DPOOL Pool; IDirect3DCubeTexture9** ppCubeTexture; HANDLE* pSharedHandle)
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init
+    // Wine: dlls/d3d9/texture.c d3d9_texture_init (AUTOGENMIPMAP checks)
     #[win32_derive::dllexport]
     pub fn CreateCubeTexture(
         ctx: &mut Context,
@@ -3946,7 +3954,10 @@ pub mod IDirect3DDevice9 {
         // (Rows within the surfaces' own heap blocks: a range outside the guest memory is a bug
         // of ours, failed as Wine fails a copy it can't make.)
         for (src_off, dst_off, len) in copy {
-            if !crate::guest::copy(&mut ctx.memory, d + dst_off, s + src_off, len as usize) {
+            let (Some(to), Some(from)) = (d.checked_add(dst_off), s.checked_add(src_off)) else {
+                return D3DERR_INVALIDCALL;
+            };
+            if !crate::guest::copy(&mut ctx.memory, to, from, len as usize) {
                 log::error!("d3d9: UpdateSurface: {s:#x} or {d:#x} rows aren't guest memory");
                 return D3DERR_INVALIDCALL;
             }
@@ -4046,6 +4057,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DSurface9 *src_surface; const RECT *src_rect; IDirect3DSurface9 *dst_surface; const RECT *dst_rect; D3DTEXTUREFILTERTYPE filter)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_StretchRect
+    // Wine: dlls/d3d9/device.c d3d9_device_StretchRect (d3d9_texture_flag_auto_gen_mipmap)
     #[win32_derive::dllexport]
     pub fn StretchRect(
         ctx: &mut Context,
@@ -4072,6 +4085,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DSurface9 *surface; const RECT *rect; D3DCOLOR color)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_ColorFill
+    // Wine: dlls/d3d9/device.c d3d9_device_ColorFill (d3d9_texture_flag_auto_gen_mipmap)
     #[win32_derive::dllexport]
     pub fn ColorFill(ctx: &mut Context, _this: u32, surface: u32, rect: u32, color: u32) -> u32 {
         note("IDirect3DDevice9::ColorFill");
@@ -4262,6 +4277,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD rect_count; const D3DRECT *rects; DWORD flags; D3DCOLOR color; float z; DWORD stencil)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_Clear
+    // Wine: dlls/d3d9/device.c d3d9_device_Clear (d3d9_rts_flag_auto_gen_mipmap)
     #[win32_derive::dllexport]
     pub fn Clear(
         ctx: &mut Context,
@@ -4409,7 +4426,7 @@ pub mod IDirect3DDevice9 {
         ctx.memory.write(pMaterial, m);
         S_OK
     }
-// provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_light (lines 2090-2125) (borderline: see plans/PROVENANCE_INVENTORY.md)
+    // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_light (lines 2090-2125) (borderline: see plans/PROVENANCE_INVENTORY.md)
 
     /// HRESULT (DWORD index; const D3DLIGHT9 *light)
     #[win32_derive::dllexport]
@@ -4987,6 +5004,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DPRIMITIVETYPE PrimitiveType; UINT StartVertex; UINT PrimitiveCount)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawPrimitive
+    // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitive (d3d9_generate_auto_mipmaps)
     #[win32_derive::dllexport]
     pub fn DrawPrimitive(
         ctx: &mut Context,
@@ -5018,6 +5037,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DPRIMITIVETYPE; INT BaseVertexIndex; UINT MinVertexIndex; UINT NumVertices; UINT startIndex; UINT primCount)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive
+    // Wine: dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive (d3d9_generate_auto_mipmaps)
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitive(
         ctx: &mut Context,
@@ -5049,6 +5070,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DPRIMITIVETYPE primitive_type; UINT primitive_count; const void *data; UINT stride)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawPrimitiveUP
+    // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitiveUP (d3d9_generate_auto_mipmaps)
     #[win32_derive::dllexport]
     pub fn DrawPrimitiveUP(
         ctx: &mut Context,
@@ -5082,6 +5105,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DPRIMITIVETYPE primitive_type; UINT min_vertex_idx; UINT vertex_count; UINT primitive_count; const void *index_data; D3DFORMAT index_format; const void *data; UINT stride)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitiveUP
+    // Wine: dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitiveUP (d3d9_generate_auto_mipmaps)
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitiveUP(
         ctx: &mut Context,
@@ -5573,7 +5598,9 @@ pub mod IDirect3DDevice9 {
             );
             return S_OK;
         }
-        st.stream_freq[StreamNumber as usize] = v;
+        if let Some(f) = st.stream_freq.get_mut(StreamNumber as usize) {
+            *f = v;
+        }
         S_OK
     }
 
@@ -7015,6 +7042,8 @@ pub mod IDirect3DTexture9 {
     }
 
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType
+    // Wine: dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType
     #[win32_derive::dllexport]
     pub fn SetAutoGenFilterType(_ctx: &mut Context, this: u32, FilterType: u32) -> u32 {
         note("IDirect3DTexture9::SetAutoGenFilterType");
@@ -7272,6 +7301,8 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_cube_SetAutoGenFilterType
+    // Wine: dlls/d3d9/texture.c d3d9_texture_cube_SetAutoGenFilterType
     #[win32_derive::dllexport]
     pub fn SetAutoGenFilterType(_ctx: &mut Context, this: u32, FilterType: u32) -> u32 {
         note("IDirect3DCubeTexture9::SetAutoGenFilterType");

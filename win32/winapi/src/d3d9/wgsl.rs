@@ -808,7 +808,8 @@ impl Gen<'_> {
                 // texldd dst, coord, sampler, ddx, ddy: sampled with explicit gradients.
                 // Wine: dlls/wined3d/glsl_shader.c shader_glsl_texldd
                 let coord = self.src(&i.src[0]);
-                let (dx, dy) = (self.src(&i.src[2]), self.src(&i.src[3]));
+                // (A texldd without its two gradient operands isn't translated.)
+                let (dx, dy) = (self.src(i.src.get(2)?), self.src(i.src.get(3)?));
                 let sn = i.src[1].reg.num;
                 self.samplers |= 1 << sn;
                 let ty = self.ps_key.tex_types[sn as usize & 15];
@@ -1041,7 +1042,9 @@ impl Gen<'_> {
         let at = ins
             .iter()
             .position(|i| i.op == op::LABEL && i.src.first().is_some_and(|s| s.reg.num == n))?;
-        let end = ins[at + 1..]
+        let end = ins
+            .get(at + 1..)
+            .unwrap_or_default()
             .iter()
             .position(|i| matches!(i.op, op::RET | op::LABEL))
             .map_or(ins.len(), |e| at + 1 + e);
@@ -1132,8 +1135,9 @@ impl Gen<'_> {
             let pair = ins.get(k + 1).filter(|n| n.coissue).cloned();
             match (self.arith(i), i.dst) {
                 (Some(e), Some(d)) => {
-                    if let Some(e2) = pair.as_ref().and_then(|n| self.arith(n)) {
-                        let d2 = pair.as_ref().unwrap().dst.unwrap();
+                    if let Some((e2, d2)) =
+                        pair.as_ref().and_then(|n| Some((self.arith(n)?, n.dst?)))
+                    {
                         self.line(&format!("{{ let ci0 = {e}; let ci1 = {e2};"));
                         if let Some(s) = self.assign(&d, "ci0") {
                             self.line(&s);

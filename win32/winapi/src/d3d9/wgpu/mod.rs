@@ -901,7 +901,14 @@ impl Gpu {
         if let Some(r) = rect.filter(|_| depth == 1 && upload != Upload::None)
             && let Some(sub) = sub_rect(po.format, (w, hgt), pitch, r, block)
         {
-            let src = &mem[po.data + sub.offset..][..sub.len as usize];
+            // (Within the level's guest bytes, sub_rect's; else nothing is uploaded.)
+            let Some(src) = po
+                .data
+                .checked_add(sub.offset)
+                .and_then(|a| mem.bytes.get(a as usize..)?.get(..sub.len as usize))
+            else {
+                return;
+            };
             let [x, y, sw, sh] = sub.region;
             match upload {
                 Upload::Raw => {
@@ -1640,7 +1647,11 @@ impl Gpu {
         // The instance streams bound (padded strides): what the instances' copies may take.
         let inst_strides: Vec<u32> = (1..16u32)
             .filter(|&s| {
-                d.up.is_none() && st.stream_freq[s as usize] & super::STREAMSOURCE_INSTANCEDATA != 0
+                d.up.is_none()
+                    && st
+                        .stream_freq
+                        .get(s as usize)
+                        .is_some_and(|f| f & super::STREAMSOURCE_INSTANCEDATA != 0)
             })
             .filter_map(|s| st.streams.get(&s).map(|v| v.2.div_ceil(4) * 4))
             .collect();
@@ -2158,13 +2169,13 @@ impl Gpu {
                         (o.data + off, stride)
                     }
                 };
-                let start = addr as usize + (first * stride) as usize;
-                let mem_len = ctx.memory.bytes.len();
-                let len = (num * stride) as usize;
-                if start + len > mem_len {
+                // The guest's vertices, or nothing drawn if they aren't all in its memory.
+                let range = (addr as u64 + first as u64 * stride as u64) as usize;
+                let len = (num as u64 * stride as u64) as usize;
+                let Some(src) = ctx.memory.bytes.get(range..).and_then(|m| m.get(..len)) else {
                     return;
-                }
-                let bytes = restride(&ctx.memory.bytes[start..][..len], stride, pad(stride));
+                };
+                let bytes = restride(src, stride, pad(stride));
                 let Some(at) = self.core.scratch(&bytes, 4) else {
                     return;
                 };
@@ -2298,12 +2309,13 @@ impl Gpu {
             let Some(o) = st.objects.get(&vb).filter(|o| o.data != 0) else {
                 return;
             };
-            let (start, len) = ((o.data + off) as usize, (instances * stride) as usize);
-            if start + len > ctx.memory.bytes.len() {
+            let start = (o.data as u64 + off as u64) as usize;
+            let len = (instances as u64 * stride as u64) as usize;
+            let Some(src) = ctx.memory.bytes.get(start..).and_then(|m| m.get(..len)) else {
                 return;
-            }
+            };
             let ps = pad(stride);
-            let bytes = restride(&ctx.memory.bytes[start..][..len], stride, ps);
+            let bytes = restride(src, stride, ps);
             let back = did as usize * ps as usize;
             let Some(at) = self.core.scratch_from(&bytes, back) else {
                 return;
