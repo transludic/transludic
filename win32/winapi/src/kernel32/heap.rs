@@ -335,6 +335,10 @@ pub fn GlobalHandle(_ctx: &mut Context, pMem: u32) -> u32 {
 }
 
 #[cfg(test)]
+#[path = "heap_realloc_tests.rs"]
+mod heap_realloc_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
