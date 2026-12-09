@@ -1,0 +1,13 @@
+# win32/winapi/src/winmm/errtext_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/winmm/errtext_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["the MMSYSERR/WAVERR/MIDIERR text table (wine-data)", "the error-number range check (wine-port)"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/winmm/winmm.rc STRINGTABLE (English)", "wine-12.0-rc1 dlls/winmm/waveform.c waveOutGetErrorTextW", "wine-12.0-rc1 dlls/winmm/winmm.c midiOutGetErrorTextW"]
+introduced_by = ["70be7544"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "file marker wine-data (the texts); the range check is a wine-port item. nodev.rs (Apache, wine-informed) uses it"
+pending = "jksw3-fixes"

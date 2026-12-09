@@ -74,6 +74,8 @@ Copyright lines of the Wine files each one derives from are at its top.
   gdi32/palette.rs, stretch_wine.rs, stretch_blt_wine_tests.rs; wing32.rs,
   wing32_tests.rs; dinput.rs (object tables, device_instance_bytes and a size
   test); msvcrt/locale_wine.rs (setlocale's name matching, dlls/msvcrt/locale.c);
+  kernel32/console_wine.rs and winmm/errtext_wine.rs (conhost, kernelbase console,
+  winmm.rc error texts);
   msvcrt/string.rs strtok (dlls/msvcrt/string.c); shell32.rs (a test); user32/wine_tests.rs; gdi32/misc.rs (the
   GetDeviceCaps constants); ws2_32.rs and kernel32/heap.rs (a test each);
   kernel32/nls.rs and nls_casemap.bin, nls_ctype.bin (from Wine's nls/);

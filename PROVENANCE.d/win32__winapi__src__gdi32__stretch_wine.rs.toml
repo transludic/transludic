@@ -2,12 +2,12 @@
 path = "win32/winapi/src/gdi32/stretch_wine.rs"
 class = "wine-port"
 scope = "file"
-functions = []
+functions = ["plan", "run_rows", "fold_pixel"]
 licence = "LGPL-2.1-or-later"
-upstream = ["wine-12.0-rc1 dlls/win32u/bitblt.c intersect_vis_rectangles", "wine-12.0-rc1 dlls/win32u/dibdrv/bitblt.c calc_1d_stretch_params, stretch_bitmapinfo", "wine-12.0-rc1 dlls/win32u/dibdrv/primitives.c stretch_row_*, shrink_row_*", "wine-12.0-rc1 dlls/gdi32/dc.c SetStretchBltMode, GetStretchBltMode"]
-introduced_by = []
+upstream = ["wine-12.0-rc1 dlls/win32u/bitblt.c get_vis_rectangles, intersect_vis_rectangles, nulldrv_StretchBlt", "wine-12.0-rc1 dlls/win32u/dibdrv/bitblt.c dibdrv_StretchBlt, dibdrv_PutImage (copy path), calc_1d_stretch_params, stretch_bitmapinfo", "wine-12.0-rc1 dlls/win32u/dibdrv/primitives.c stretch_row_*, shrink_row_*", "wine-12.0-rc1 dlls/gdi32/dc.c SetStretchBltMode, GetStretchBltMode"]
+introduced_by = ["c705c0db"]
 found_by = "lane"
 status = "tainted"
 replaced_by = {}
-note = ""
+note = "contained; bitmap.rs (Apache, pixel I/O only) calls plan, run_rows and fold_pixel"
 pending = "wing-fixes"
