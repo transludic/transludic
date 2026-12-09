@@ -59,6 +59,8 @@ mod string;
 mod tests;
 mod time;
 mod undname;
+#[cfg(test)]
+mod undname_tests;
 pub mod version;
 mod wide;
 

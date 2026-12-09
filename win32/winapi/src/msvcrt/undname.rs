@@ -1,2076 +1,2583 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
-// A port of Wine's C++ name demangler (__unDNameEx) from Wine 12.0-rc1. See NOTICE and doc/LICENSING.md.
-// Wine 12.0-rc1 dlls/msvcrt/undname.c:
-//   Copyright 2000 Jon Griffiths
-// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
-// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
-// provenance-file: wine-port dlls/msvcrt/undname.c (LGPL-2.1-or-later)
-//! MSVC C++ name demangler: a pure-Rust port of Wine's `__unDNameEx`.
-//!
-//! Wine: dlls/msvcrt/undname.c (wine-12.0-rc1). The port follows Wine function by function
-//! (`symbol_demangle`, `handle_method`, `handle_data`, `demangle_datatype`,
-//! `get_qualified_type`, `get_class`, `get_args`, ...); each Rust function cites its Wine
-//! counterpart. Wine's pool allocator (`und_alloc`/`und_free_all`) and `str_printf` are replaced
-//! by ordinary `String`s; a C `NULL` string becomes `None`, and `%s` of `NULL` prints nothing,
-//! exactly as Wine's `str_printf` does.
-//!
-//! This module works on host bytes only (no guest memory, no `Context`, nothing from winapi).
-//!
-//! # Return value
-//! [`undname`] returns what Wine's `__unDNameEx` returns, without the trailing NUL. Wine falls
-//! back to a copy of the *mangled* input when demangling fails, and returns `NULL` only when the
-//! caller's `memget` allocator fails; so this function always returns `Some`. The caller maps an
-//! allocation failure of its guest `memget` to `NULL` itself.
-//!
-//! # Buffer truncation (done by the caller)
-//! Wine: `__unDNameEx` with `buffer != NULL && buflen != 0` does
-//! `lstrcpynA(buffer, result, buflen)` and returns `buffer`. Wine's lstrcpynA
-//! (dlls/kernelbase/string.c) treats `buflen` as *unsigned* (`UINT count = n`), copies while
-//! `count > 1 && *s` (so at most `count - 1` bytes), then writes a NUL if `count != 0`. A negative
-//! `buflen` therefore copies the whole string (no truncation). If `buffer == NULL` *or*
-//! `buflen == 0`, Wine ignores `buffer`, allocates `strlen(result) + 1` with `memget`, copies the
-//! full string and returns that (or `NULL` when `memget` fails).
-//!
-//! # Flags
-//! Wine's `flags` parameter is `unsigned short`, so only the low 16 bits are used. With
-//! `UNDNAME_NAME_ONLY`, `__unDNameEx` adds `UNDNAME_NO_FUNCTION_RETURNS |
-//! UNDNAME_NO_ACCESS_SPECIFIERS | UNDNAME_NO_MEMBER_TYPE | UNDNAME_NO_ALLOCATION_LANGUAGE |
-//! UNDNAME_NO_COMPLEX_TYPE`. `UNDNAME_32_BIT_DECODE` is accepted and, as in Wine, has no effect
-//! of its own (type_info::name passes it together with `UNDNAME_NO_ARGUMENTS`).
-//!
-//! # The `unknown` (get_parameter callback) argument
-//! Wine's `__unDNameEx` takes a sixth `void *unknown` argument (the undocumented
-//! get-parameter callback) and never uses it, so there is no `undname_ex`: callers simply ignore
-//! that argument.
-//!
-//! # msvcrt vs ucrtbase
-//! Wine compiles undname.c with `_UCRT` defined for ucrtbase only; that enables the `G`/`H`
-//! (`&`/`&&` ref-qualifier) extended qualifiers. [`undname`] is the msvcrt/msvcrXX build,
-//! [`undname_ucrt`] the ucrtbase build.
-//!
-//! # Deliberate differences from Wine (all on malformed input where Wine has undefined
-//! behaviour, hangs or crashes; well-formed names are demangled exactly as Wine does)
-//! - Input is treated as a C string: it ends at the first NUL. Wine sometimes advances past the
-//!   terminating NUL and keeps reading (undefined behaviour); here every read past the end yields
-//!   NUL.
-//! - `?A` (anonymous namespace) scanning for '@' that reaches the end of the string fails here;
-//!   Wine keeps scanning past the NUL.
-//! - Multi-dimensional array dimension counts (`Y<n>`) that are negative or larger than
-//!   [`MAX_ARRAY_DIMS`] fail here; Wine loops ~2^32 times (negative) or builds a huge string.
-//! - A pointer whose pointee is a function pointer while the outer qualifier produced no text
-//!   (`ct->left++` on a NULL pointer in Wine's get_qualified_type) fails here; Wine crashes.
-//! - An unknown `??_R<x>` RTTI code makes Wine push a NULL name (assertion/crash); it fails here.
-//! - Recursion deeper than [`MAX_DEPTH`] fails here instead of overflowing the stack.
-//! - `get_args` on an empty last argument: Wine reads `last[-1]` (one byte before the string);
-//!   here that byte is taken as not '>'.
-//! - `get_class_string` over an empty range returns "" (what 32-bit Wine does, where
-//!   `und_alloc(len - 1)` wraps to a 3-byte allocation).
-//!
-//! Every "fails here" case sets a sticky abort flag, so the mangled input is returned even
-//! where Wine's own structure would swallow an inner failure (e.g. `demangle_datatype` succeeds
-//! whenever `ct->left` was already set). This std-only module can't log through faked.rs: a
-//! caller that wants these limits logged must do it.
+//===- undname.rs: msvcrt's C++ name undecorator (__unDName) -----------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// provenance-file: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp MicrosoftDemangleNodes.cpp
+//
+// The parser is a Rust port of LLVM's Microsoft demangler: llvm/lib/Demangle/MicrosoftDemangle.cpp,
+// llvm/lib/Demangle/MicrosoftDemangleNodes.cpp, llvm/include/llvm/Demangle/MicrosoftDemangle.h and
+// MicrosoftDemangleNodes.h, LLVM 19.1.7 (the copy vendored in FreeBSD's contrib/llvm-project).
+// It keeps LLVM's structure; nodes live in an arena (a Vec indexed by id) instead of LLVM's bump
+// allocator, every failure is an Option (malformed input never panics), and recursion is bounded.
+// The printer is written for this file: msvcrt's output format, as Wine 12's msvcrt prints it.
 
-// Wine: include/dbghelp.h UNDNAME_* constants.
-#[allow(dead_code)] // no effect in Wine's demangler
-pub const UNDNAME_COMPLETE: u32 = 0x0000;
+//! msvcrt's `__unDName`/`__unDNameEx` C++ name undecorator.
+//!
+//! [`undname`] is `__unDNameEx(NULL, mangled, 0, malloc, free, NULL, flags)`'s result without its
+//! NUL. Expected values are Wine 12's msvcrt (deusex-web's tools/wineprobe/msvcrt_undname.c,
+//! recorded into probes/msvcrt_undname.wine.txt; undname_tests.rs checks every line).
+//!
+//! # Deliberate differences from LLVM's MicrosoftDemangle
+//!
+//! The printer is msvcrt's, not LLVM's (MicrosoftDemangleNodes.cpp's output functions aren't
+//! ported):
+//! - lists (function parameters, template arguments, RTTI descriptor numbers, `{...}` template
+//!   member pointers) are separated by `,` with no space;
+//! - a template argument list ending in `>` closes with ` >`;
+//! - pointers and references print with a space before them and before their qualifiers:
+//!   `int * const`, `char const * &`, `int * __restrict`; `__unaligned` goes before the `*`;
+//! - function and array pointers: `void (__cdecl*)(int)`, `int (__thiscall C::*)(int)`,
+//!   `int (*)[10]`; their own cv-qualifiers follow the `*` with no space (`(__thiscall C::*const)`);
+//!   a function returning one has no space before its calling convention:
+//!   `int (__cdecl*__cdecl f(int))(char)`;
+//! - a variable's name always follows its type after a space: `int * x`, `int (* x)[16]`;
+//! - member-function qualifiers follow the `)` with no space and each is followed by one:
+//!   `f(int)const `, `f(void)const volatile `; `__ptr64` ends the list (`(void) __ptr64`);
+//! - 64-bit pointers print `__ptr64` (`class C * __ptr64`); UNDNAME_32_BIT_DECODE doesn't drop it;
+//! - a pointer variable's storage qualifiers qualify the pointer (`int const * const x`), where
+//!   LLVM moves them to the pointee;
+//! - an array as a template argument is `int [3]`;
+//! - special member names: `` `scalar deleting destructor' ``, `` `vector deleting destructor' ``,
+//!   `` `default constructor closure' ``, `` `copy constructor closure' ``, `` `vbase destructor' ``,
+//!   `` `vector constructor iterator' `` and so on (constructor/destructor spelled out), and
+//!   `` `typeof' `` for `?_A`;
+//! - string literals (`??_C@_...`) print `` `string' ``, their contents not decoded;
+//! - thunks: `[thunk]:public: virtual ... ` with no space after the colon, the adjustor followed by
+//!   a space (`` `adjustor{8}' (unsigned int) ``), vtordisp offsets as unsigned 32-bit numbers;
+//!   vcall thunks print `` [thunk]: __thiscall B::`vcall'{4,{flat}}' }' `` (msvcrt's text);
+//! - conversion operators print no return type, and a pointer target type is followed by a space
+//!   (`operator char const * (void)`);
+//! - `` `RTTI Type Descriptor' `` follows its type after a space, no `::`;
+//! - template integer arguments print as 32-bit numbers;
+//! - the literal operator prints `operator "" _km`;
+//! - names in a local scope render the enclosing function with the caller's flags;
+//! - the UNDNAME_* flags (LLVM has its own, different ones) are msvcrt's, as observed under
+//!   Wine 12:
+//!   - NO_LEADING_UNDERSCORES (0x0001) drops the leading `__` of calling conventions and
+//!     `__ptr64`;
+//!   - NO_MS_KEYWORDS (0x0002) drops calling conventions, `__ptr64`, `__restrict` and
+//!     `__unaligned`;
+//!   - NO_FUNCTION_RETURNS (0x0004) drops a function's return type;
+//!   - NO_ALLOCATION_LANGUAGE (0x0010) drops calling conventions;
+//!   - NO_MS_THISTYPE and NO_CV_THISTYPE (0x0020, 0x0040) drop all of a member function's
+//!     qualifiers;
+//!   - NO_ACCESS_SPECIFIERS (0x0080) drops `public:` and the like, and `[thunk]:` with them;
+//!   - NO_MEMBER_TYPE (0x0200) drops `static` and `virtual`;
+//!   - NAME_ONLY (0x1000) prints the qualified name alone, without tag keywords in it (but a thunk
+//!     keeps its adjustor, and an RTTI type descriptor its type);
+//!   - NO_ARGUMENTS (0x2000) parses the whole input as a type (what type_info::name passes) and
+//!     prints it alone; a top-level pointer's cv-qualifiers are dropped;
+//!   - the others (0x0008, 0x0100, 0x0400, 0x0800, 0x4000, 0x8000) change nothing.
+//!
+//! The parser rejects what msvcrt doesn't undecorate (the name is then returned as it is):
+//! - `.`-prefixed type descriptor names, and MD5 names (`??@`);
+//! - local static guards (`?_B`, `?__J`), dynamic initializers and atexit destructors (`?__E`,
+//!   `?__F`), `?_P`/`?_Q`, and every `?__x` operator but the literal operator (`?__K`);
+//! - a calling convention msvcrt doesn't name (`Q` vectorcall, clang's `S`/`W`, an unknown
+//!   letter, or none at the end of a vcall thunk) where it would print;
+//! - ref-qualified member functions (`G`/`H`), `$$J0` extern "C" functions, custom types (`?x@`);
+//! - arrays other than a pointer's pointee or a `$$B` template argument;
+//! - template arguments that are symbols (`$1?..`, `$H`, `$I`, `$J`, `$E`), `$S`, `$M` (auto),
+//!   `$$Y` (alias);
+//! - an `?_R1` base class descriptor without its closing `8`, and a variable whose storage
+//!   qualifier is a member one (`Q`..`T`) when its type isn't a pointer.
+//!
+//! The parser also accepts what msvcrt accepts and LLVM doesn't: `?$name@args@` alone (the template
+//! name prints), and a function whose return type is `@` but isn't a constructor or destructor
+//! (`void`).
+//!
+//! Known differences from Wine's output, allowlisted in undname_tests.rs: names whose odd parse
+//! msvcrt doesn't fail but prints something partial (`?$TSS0@...` prints `TSS0`; template
+//! arguments `$$Z`, `$$$V`; `$M`; a corrupted operator; a lambda type descriptor), and `??_R`, on
+//! which Wine's msvcrt aborts.
+
+use std::cell::Cell;
+use std::fmt::Write as _;
+
+/// Drop the leading underscores of Microsoft keywords (`__cdecl` and so on).
 pub const UNDNAME_NO_LEADING_UNDERSCORES: u32 = 0x0001;
+/// No Microsoft keywords (calling conventions, `__ptr64`, ...).
 pub const UNDNAME_NO_MS_KEYWORDS: u32 = 0x0002;
+/// No return type on the primary declaration.
 pub const UNDNAME_NO_FUNCTION_RETURNS: u32 = 0x0004;
-#[allow(dead_code)] // no effect in Wine's demangler
-pub const UNDNAME_NO_ALLOCATION_MODEL: u32 = 0x0008;
+/// No calling convention.
 pub const UNDNAME_NO_ALLOCATION_LANGUAGE: u32 = 0x0010;
-#[allow(dead_code)] // no effect in Wine's demangler
+/// No `this` qualifiers from Microsoft keywords.
 pub const UNDNAME_NO_MS_THISTYPE: u32 = 0x0020;
-#[allow(dead_code)] // no effect in Wine's demangler
+/// No cv-qualifiers on `this`.
 pub const UNDNAME_NO_CV_THISTYPE: u32 = 0x0040;
-pub const UNDNAME_NO_THISTYPE: u32 = 0x0060;
+/// No qualifiers on `this` at all.
+pub const UNDNAME_NO_THISTYPE: u32 = UNDNAME_NO_MS_THISTYPE | UNDNAME_NO_CV_THISTYPE;
+/// No `public:`/`protected:`/`private:`.
 pub const UNDNAME_NO_ACCESS_SPECIFIERS: u32 = 0x0080;
-#[allow(dead_code)] // no effect in Wine's demangler
-pub const UNDNAME_NO_THROW_SIGNATURES: u32 = 0x0100;
+/// No `static`/`virtual` on members.
 pub const UNDNAME_NO_MEMBER_TYPE: u32 = 0x0200;
-#[allow(dead_code)] // no effect in Wine's demangler
-pub const UNDNAME_NO_RETURN_UDT_MODEL: u32 = 0x0400;
-#[allow(dead_code)] // no effect in Wine's demangler
+/// Decode 32-bit names (no effect in msvcrt: `__ptr64` still prints).
+#[allow(dead_code)] // msvcrt's flag, kept with the others; nothing here acts on it
 pub const UNDNAME_32_BIT_DECODE: u32 = 0x0800;
+/// The name alone.
 pub const UNDNAME_NAME_ONLY: u32 = 0x1000;
+/// The input is a type (as in a type descriptor's name), printed alone.
 pub const UNDNAME_NO_ARGUMENTS: u32 = 0x2000;
-#[allow(dead_code)] // no effect in Wine's demangler
-pub const UNDNAME_NO_SPECIAL_SYMS: u32 = 0x4000;
-// provenance: wine-port dlls/msvcrt/undname.c UNDNAME_NO_COMPLEX_TYPE (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c UNDNAME_NO_COMPLEX_TYPE (private to Wine).
+/// No `class`/`struct`/`union`/`enum` keywords.
 pub const UNDNAME_NO_COMPLEX_TYPE: u32 = 0x8000;
 
-/// Recursion limit (deliberate difference: Wine has none and would overflow the stack).
-pub const MAX_DEPTH: u32 = 128;
-/// Limit on a `Y<n>` multi-dimensional array dimension count (deliberate difference, see the
-/// module doc).
-pub const MAX_ARRAY_DIMS: i64 = 4096;
+/// The deepest nesting of types, scopes and nested symbols the parser follows.
+const MAX_DEPTH: u32 = 64;
+/// The deepest nesting the printer follows (backreferences can nest deeper than the parser).
+const MAX_PRINT_DEPTH: u32 = 512;
+/// The longest output this produces; longer is a failure.
+const MAX_OUTPUT: usize = 1 << 16;
 
-// Wine: enum datatype_e
-const DT_NO_LEADING_WS: u32 = 0x01;
-const DT_NO_LRSEP_WS: u32 = 0x02;
-// Wine: enum datatype_flags
-const IN_ARGS: u32 = 0x01;
-const WS_AFTER_QUAL_IF: u32 = 0x02;
-
-/// Demangle `mangled` as Wine's msvcrt `__unDNameEx(NULL, mangled, 0, malloc, free, NULL, flags)`
-/// does, returning the result without its NUL. Always `Some` (see the module doc).
-// provenance: wine-port dlls/msvcrt/undname.c __unDNameEx (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c __unDNameEx
+/// `__unDNameEx(NULL, mangled, 0, malloc, free, NULL, flags)` without the NUL: the undecorated
+/// name, or `mangled` itself when it doesn't undecorate. msvcrt returns NULL only when its
+/// allocator fails, so this is always `Some`.
 pub fn undname(mangled: &[u8], flags: u32) -> Option<Vec<u8>> {
-    undname_impl(mangled, flags, false)
+    let flags = flags & 0xffff;
+    Some(demangle(mangled, flags).unwrap_or_else(|| mangled.to_vec()))
 }
 
-/// As [`undname`], for Wine's ucrtbase build (undname.c compiled with `_UCRT`).
-// provenance: wine-port dlls/msvcrt/undname.c __unDNameEx (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c __unDNameEx (#ifdef _UCRT)
-#[allow(dead_code)] // ucrtbase's build of the demangler: winapi has no ucrtbase yet.
-pub fn undname_ucrt(mangled: &[u8], flags: u32) -> Option<Vec<u8>> {
-    undname_impl(mangled, flags, true)
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c __unDNameEx (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c __unDNameEx
-fn undname_impl(mangled: &[u8], flags: u32, ucrt: bool) -> Option<Vec<u8>> {
-    // C string: stop at the first NUL.
-    let end = mangled
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(mangled.len());
-    let mangled = mangled.get(..end).unwrap_or(&[]);
-    // `unsigned short int flags`
-    let mut flags = flags & 0xffff;
-    if flags & UNDNAME_NAME_ONLY != 0 {
-        flags |= UNDNAME_NO_FUNCTION_RETURNS
-            | UNDNAME_NO_ACCESS_SPECIFIERS
-            | UNDNAME_NO_MEMBER_TYPE
-            | UNDNAME_NO_ALLOCATION_LANGUAGE
-            | UNDNAME_NO_COMPLEX_TYPE;
+fn demangle(mangled: &[u8], flags: u32) -> Option<Vec<u8>> {
+    let mut d = Demangler::new(mangled);
+    if flags & UNDNAME_NO_ARGUMENTS != 0 {
+        let ty = d.demangle_type(Qmm::Result)?;
+        if let Some(n) = d.node_mut(ty) {
+            if matches!(n.k, K::Pointer { .. }) {
+                n.quals &= !(Q_CONST | Q_VOLATILE);
+            }
+        }
+        let p = Printer::new(&d, flags);
+        let t = p.ty(ty);
+        return p.finish(t.map(|t| t.standalone()));
     }
-    let mut sym = Sym {
-        flags,
-        input: mangled,
-        cur: 0,
-        result: None,
-        names: StrArray::default(),
-        args: StrArray::default(),
-        stack: StrArray::default(),
-        depth: 0,
-        aborted: false,
-        ucrt,
-    };
-    let ok = symbol_demangle(&mut sym);
-    // A deliberate-difference bail-out anywhere (even one Wine's structure would swallow) gives
-    // the mangled input back.
-    Some(match (ok && !sym.aborted, sym.result) {
-        (true, Some(r)) => r.into_bytes(),
-        _ => mangled.to_vec(),
-    })
+    let sym = d.parse()?;
+    let p = Printer::new(&d, flags);
+    let s = p.symbol(sym);
+    p.finish(s)
 }
 
-/// `%s` of a possibly-NULL string.
-// provenance: wine-port dlls/msvcrt/undname.c str_printf (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c str_printf (`%s` of NULL prints nothing)
-fn o(s: &Option<String>) -> &str {
-    s.as_deref().unwrap_or("")
+type Id = usize;
+
+const Q_NONE: u8 = 0;
+const Q_CONST: u8 = 1 << 0;
+const Q_VOLATILE: u8 = 1 << 1;
+const Q_UNALIGNED: u8 = 1 << 4;
+const Q_RESTRICT: u8 = 1 << 5;
+const Q_POINTER64: u8 = 1 << 6;
+
+const FC_PUBLIC: u16 = 1 << 0;
+const FC_PROTECTED: u16 = 1 << 1;
+const FC_PRIVATE: u16 = 1 << 2;
+const FC_GLOBAL: u16 = 1 << 3;
+const FC_STATIC: u16 = 1 << 4;
+const FC_VIRTUAL: u16 = 1 << 5;
+const FC_FAR: u16 = 1 << 6;
+const FC_EXTERN_C: u16 = 1 << 7;
+const FC_NO_PARAMETER_LIST: u16 = 1 << 8;
+const FC_VIRTUAL_THIS_ADJUST: u16 = 1 << 9;
+const FC_VIRTUAL_THIS_ADJUST_EX: u16 = 1 << 10;
+const FC_STATIC_THIS_ADJUST: u16 = 1 << 11;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Prim {
+    Void,
+    Bool,
+    Char,
+    Schar,
+    Uchar,
+    Char8,
+    Char16,
+    Char32,
+    Short,
+    Ushort,
+    Int,
+    Uint,
+    Long,
+    Ulong,
+    Int64,
+    Uint64,
+    Wchar,
+    Float,
+    Double,
+    Ldouble,
+    Nullptr,
 }
 
-/// `cond ? str : NULL` as printed by `%s`.
-// provenance: wine-port dlls/msvcrt/undname.c str_printf (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c str_printf
-fn when(cond: bool, s: &str) -> &str {
-    if cond { s } else { "" }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Affinity {
+    Pointer,
+    Reference,
+    RValueReference,
 }
 
-/// Wine's `atoi` on a get_number() result (always `-?[0-9]+`).
-// provenance: wine-port dlls/msvcrt/undname.c get_qualified_type (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_qualified_type / demangle_datatype (atoi(n1))
-fn atoi(s: &str) -> i64 {
-    s.parse::<i64>().unwrap_or(0)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CallConv {
+    Cdecl,
+    Pascal,
+    Thiscall,
+    Stdcall,
+    Fastcall,
+    Clrcall,
+    Eabi,
+    /// Vectorcall, or a missing one (a truncated vcall thunk): msvcrt undecorates the name only
+    /// when the calling convention doesn't print.
+    Unknown,
 }
 
-// provenance: wine-port dlls/msvcrt/undname.c handle_method (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c handle_method (access_id arithmetic)
-/// C `(a - b) / d` on chars promoted to int (truncating division, as checked_div).
-fn sub_div(a: u8, b: u8, d: i32) -> i32 {
-    i32::from(a)
-        .wrapping_sub(i32::from(b))
-        .checked_div(d)
-        .unwrap_or(0)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StorageClass {
+    None,
+    PrivateStatic,
+    ProtectedStatic,
+    PublicStatic,
+    Global,
+    FunctionLocalStatic,
 }
 
-// provenance: wine-port dlls/msvcrt/undname.c struct (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c struct array (+ str_array_init)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TagKind {
+    Class,
+    Struct,
+    Union,
+    Enum,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ifk {
+    None,
+    New,
+    Delete,
+    Assign,
+    RightShift,
+    LeftShift,
+    LogicalNot,
+    Equals,
+    NotEquals,
+    ArraySubscript,
+    Pointer,
+    Dereference,
+    Increment,
+    Decrement,
+    Minus,
+    Plus,
+    BitwiseAnd,
+    MemberPointer,
+    Divide,
+    Modulus,
+    LessThan,
+    LessThanEqual,
+    GreaterThan,
+    GreaterThanEqual,
+    Comma,
+    Parens,
+    BitwiseNot,
+    BitwiseXor,
+    BitwiseOr,
+    LogicalAnd,
+    LogicalOr,
+    TimesEqual,
+    PlusEqual,
+    MinusEqual,
+    DivEqual,
+    ModEqual,
+    RshEqual,
+    LshEqual,
+    BitwiseAndEqual,
+    BitwiseOrEqual,
+    BitwiseXorEqual,
+    VbaseDtor,
+    VecDelDtor,
+    DefaultCtorClosure,
+    ScalarDelDtor,
+    VecCtorIter,
+    VecDtorIter,
+    VecVbaseCtorIter,
+    VdispMap,
+    EHVecCtorIter,
+    EHVecDtorIter,
+    EHVecVbaseCtorIter,
+    CopyCtorClosure,
+    LocalVftableCtorClosure,
+    ArrayNew,
+    ArrayDelete,
+    Typeof,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SpecialIntrinsicKind {
+    None,
+    Unsupported,
+    Vftable,
+    Vbtable,
+    VcallThunk,
+    StringLiteralSymbol,
+    RttiTypeDescriptor,
+    RttiBaseClassDescriptor,
+    RttiBaseClassArray,
+    RttiClassHierarchyDescriptor,
+    RttiCompleteObjLocator,
+    LocalVftable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CodeGroup {
+    Basic,
+    Under,
+    DoubleUnder,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct ThisAdjust {
+    static_offset: u32,
+    vbptr_offset: i32,
+    vboffset_offset: i32,
+    vtordisp_offset: i32,
+}
+
+/// FunctionSignatureNode; a ThunkSignatureNode when `thunk` is set.
+#[derive(Clone, Debug)]
+struct Sig {
+    cc: CallConv,
+    fc: u16,
+    ret: Option<Id>,
+    /// The return type was `@` (a constructor's or destructor's).
+    at_ret: bool,
+    variadic: bool,
+    params: Option<Vec<Id>>,
+    thunk: Option<ThisAdjust>,
+}
+
+impl Default for Sig {
+    fn default() -> Self {
+        Sig {
+            cc: CallConv::Cdecl,
+            fc: FC_GLOBAL,
+            ret: None,
+            at_ret: false,
+            variadic: false,
+            params: None,
+            thunk: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Ident {
+    Named(Vec<u8>),
+    VcallThunk(u64),
+    Intrinsic(Ifk),
+    LiteralOperator(Vec<u8>),
+    ConversionOperator {
+        target: Option<Id>,
+    },
+    Structor {
+        class: Option<Id>,
+        is_destructor: bool,
+    },
+    RttiBaseClassDescriptor {
+        nv_offset: u32,
+        vbptr_offset: i32,
+        vbtable_offset: u32,
+        flags: u32,
+    },
+    /// A name in a function's local scope: `` `<scope>'::`<number>' ``.
+    LocalScope {
+        scope: Id,
+        number: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum Sym {
+    SpecialTable {
+        target: Option<Id>,
+        quals: u8,
+    },
+    StringLiteral,
+    Variable {
+        sc: StorageClass,
+        ty: Option<Id>,
+        /// A pointer variable's own storage qualifiers.
+        storage: u8,
+        /// Printed with its type even under UNDNAME_NAME_ONLY (an RTTI type descriptor).
+        always_typed: bool,
+    },
+    Function {
+        sig: Id,
+    },
+    /// `?$name@args@` alone.
+    TemplateName,
+}
+
+#[derive(Clone, Debug)]
+enum K {
+    Primitive(Prim),
+    Signature(Sig),
+    Pointer {
+        affinity: Affinity,
+        class_parent: Option<Id>,
+        pointee: Id,
+    },
+    Tag {
+        tag: TagKind,
+        name: Id,
+    },
+    Array {
+        dims: Vec<u64>,
+        elem: Id,
+    },
+    QualifiedName(Vec<Id>),
+    TemplateParameterReference {
+        offsets: Vec<i64>,
+    },
+    IntegerLiteral {
+        value: u64,
+        negative: bool,
+    },
+    Identifier {
+        tparams: Option<Vec<Id>>,
+        id: Ident,
+    },
+    Symbol {
+        name: Option<Id>,
+        sym: Sym,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Node {
+    quals: u8,
+    k: K,
+}
+
 #[derive(Default)]
-struct StrArray {
-    start: usize,
-    num: usize,
-    max: usize,
-    elts: Vec<String>,
+struct Backrefs {
+    function_params: Vec<Id>,
+    /// The name back-reference table: each name's text (for the duplicate check) and its node.
+    names: Vec<(Vec<u8>, Id)>,
 }
 
-impl StrArray {
-    // provenance: wine-port dlls/msvcrt/undname.c str_array_push (LGPL-2.1-or-later)
-    // Wine: dlls/msvcrt/undname.c str_array_push
-    fn push(&mut self, s: String) {
-        if let Some(slot) = self.elts.get_mut(self.num) {
-            *slot = s;
+const BACKREF_MAX: usize = 10;
+
+struct Demangler<'a> {
+    rest: &'a [u8],
+    nodes: Vec<Node>,
+    backrefs: Backrefs,
+    depth: u32,
+}
+
+fn is_digit(c: Option<u8>) -> bool {
+    matches!(c, Some(b'0'..=b'9'))
+}
+
+// provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp isMemberPointer
+fn is_member_pointer(s: &[u8]) -> Option<bool> {
+    let (&f, mut s) = s.split_first()?;
+    match f {
+        b'$' | b'A' => return Some(false),
+        b'P' | b'Q' | b'R' | b'S' => {}
+        _ => return None,
+    }
+    if is_digit(s.first().copied()) {
+        return match s.first() {
+            Some(b'6') => Some(false),
+            Some(b'8') => Some(true),
+            _ => None,
+        };
+    }
+    for q in [b'E', b'I', b'F'] {
+        if let Some(r) = s.strip_prefix(&[q]) {
+            s = r;
+        }
+    }
+    match s.first()? {
+        b'A' | b'B' | b'C' | b'D' => Some(false),
+        b'Q' | b'R' | b'S' | b'T' => Some(true),
+        _ => None,
+    }
+}
+
+// provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp startsWithLocalScopePattern
+fn starts_with_local_scope_pattern(s: &[u8]) -> bool {
+    let Some(s) = s.strip_prefix(b"?") else {
+        return false;
+    };
+    let Some(end) = s.iter().position(|&c| c == b'?') else {
+        return false;
+    };
+    let Some(cand) = s.get(..end) else {
+        return false;
+    };
+    match cand {
+        [] => false,
+        [c] => *c == b'@' || c.is_ascii_digit(),
+        [first, mid @ .., b'@'] => {
+            (b'B'..=b'P').contains(first) && mid.iter().all(|c| (b'A'..=b'P').contains(c))
+        }
+        _ => false,
+    }
+}
+
+// provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp isTagType
+fn is_tag_type(s: &[u8]) -> bool {
+    matches!(s.first(), Some(b'T' | b'U' | b'V' | b'W'))
+}
+
+// provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp isPointerType
+fn is_pointer_type(s: &[u8]) -> bool {
+    s.starts_with(b"$$Q") || matches!(s.first(), Some(b'A' | b'P' | b'Q' | b'R' | b'S'))
+}
+
+// provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp isFunctionType
+fn is_function_type(s: &[u8]) -> bool {
+    s.starts_with(b"$$A8@@") || s.starts_with(b"$$A6")
+}
+
+// provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp translateIntrinsicFunctionCode
+fn translate_intrinsic(ch: u8, group: CodeGroup) -> Option<Ifk> {
+    use Ifk::*;
+    const BASIC: [Ifk; 36] = [
+        None,
+        None,
+        New,
+        Delete,
+        Assign,
+        RightShift,
+        LeftShift,
+        LogicalNot,
+        Equals,
+        NotEquals,
+        ArraySubscript,
+        None,
+        Pointer,
+        Dereference,
+        Increment,
+        Decrement,
+        Minus,
+        Plus,
+        BitwiseAnd,
+        MemberPointer,
+        Divide,
+        Modulus,
+        LessThan,
+        LessThanEqual,
+        GreaterThan,
+        GreaterThanEqual,
+        Comma,
+        Parens,
+        BitwiseNot,
+        BitwiseXor,
+        BitwiseOr,
+        LogicalAnd,
+        LogicalOr,
+        TimesEqual,
+        PlusEqual,
+        MinusEqual,
+    ];
+    // msvcrt: ?_A is `typeof'.
+    const UNDER: [Ifk; 36] = [
+        DivEqual,
+        ModEqual,
+        RshEqual,
+        LshEqual,
+        BitwiseAndEqual,
+        BitwiseOrEqual,
+        BitwiseXorEqual,
+        None,
+        None,
+        None,
+        Typeof,
+        None,
+        None,
+        VbaseDtor,
+        VecDelDtor,
+        DefaultCtorClosure,
+        ScalarDelDtor,
+        VecCtorIter,
+        VecDtorIter,
+        VecVbaseCtorIter,
+        VdispMap,
+        EHVecCtorIter,
+        EHVecDtorIter,
+        EHVecVbaseCtorIter,
+        CopyCtorClosure,
+        None,
+        None,
+        None,
+        None,
+        LocalVftableCtorClosure,
+        ArrayNew,
+        ArrayDelete,
+        None,
+        None,
+        None,
+        None,
+    ];
+    let index = match ch {
+        b'0'..=b'9' => usize::from(ch.wrapping_sub(b'0')),
+        b'A'..=b'Z' => usize::from(ch.wrapping_sub(b'A')).wrapping_add(10),
+        _ => return Option::None,
+    };
+    let op = match group {
+        CodeGroup::Basic => *BASIC.get(index)?,
+        CodeGroup::Under => *UNDER.get(index)?,
+        // msvcrt: none of the ?__x operators but ?__K (the literal operator).
+        CodeGroup::DoubleUnder => None,
+    };
+    if op == None {
+        return Option::None;
+    }
+    Some(op)
+}
+
+impl<'a> Demangler<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Demangler {
+            rest: input,
+            nodes: Vec::new(),
+            backrefs: Backrefs::default(),
+            depth: 0,
+        }
+    }
+
+    // ---- cursor helpers ----
+
+    fn front(&self) -> Option<u8> {
+        self.rest.first().copied()
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        let (&c, r) = self.rest.split_first()?;
+        self.rest = r;
+        Some(c)
+    }
+
+    fn consume(&mut self, c: u8) -> bool {
+        if let Some(r) = self.rest.strip_prefix(&[c]) {
+            self.rest = r;
+            true
         } else {
-            self.elts.push(s);
-        }
-        self.num = self.num.saturating_add(1);
-        if self.num >= self.max {
-            self.max = self.num;
+            false
         }
     }
 
-    // provenance: wine-port dlls/msvcrt/undname.c str_array_get_ref (LGPL-2.1-or-later)
-    // Wine: dlls/msvcrt/undname.c str_array_get_ref (bounded by `max`, not `num`, as in Wine)
-    fn get_ref(&self, idx: usize) -> Option<String> {
-        let i = self.start.checked_add(idx)?;
-        self.get_abs(i)
+    fn consume_str(&mut self, p: &[u8]) -> bool {
+        if let Some(r) = self.rest.strip_prefix(p) {
+            self.rest = r;
+            true
+        } else {
+            false
+        }
     }
 
-    // provenance: wine-port dlls/msvcrt/undname.c str_array_get_ref (LGPL-2.1-or-later)
-    // Wine: dlls/msvcrt/undname.c str_array_get_ref (absolute index)
-    fn get_abs(&self, i: usize) -> Option<String> {
-        if i >= self.max {
+    fn starts(&self, p: &[u8]) -> bool {
+        self.rest.starts_with(p)
+    }
+
+    fn enter(&mut self) -> Option<()> {
+        if self.depth >= MAX_DEPTH {
             return None;
         }
-        self.elts.get(i).cloned()
-    }
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c struct (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c struct datatype_t
-#[derive(Default, Clone)]
-struct DataType {
-    left: Option<String>,
-    right: Option<String>,
-    flags: u32,
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c struct (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c struct parsed_symbol
-struct Sym<'a> {
-    flags: u32,
-    input: &'a [u8],
-    cur: usize,
-    result: Option<String>,
-    names: StrArray,
-    args: StrArray,
-    stack: StrArray,
-    depth: u32,
-    /// Set by every deliberate-difference bail-out (see the module doc); sticky.
-    aborted: bool,
-    ucrt: bool,
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c parsed_symbol (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c parsed_symbol `current` accesses
-impl Sym<'_> {
-    /// `sym->current[off]`; NUL at and past the end of the C string.
-    fn peek(&self, off: usize) -> u8 {
-        self.cur
-            .checked_add(off)
-            .and_then(|i| self.input.get(i))
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// `*sym->current++`
-    fn next(&mut self) -> u8 {
-        let c = self.peek(0);
-        self.adv(1);
-        c
-    }
-
-    fn adv(&mut self, n: usize) {
-        self.cur = self.cur.saturating_add(n);
-    }
-
-    fn back(&mut self) {
-        self.cur = self.cur.saturating_sub(1);
-    }
-
-    fn enter(&mut self) -> bool {
-        if self.depth >= MAX_DEPTH {
-            self.aborted = true;
-            return false;
-        }
         self.depth = self.depth.saturating_add(1);
-        true
+        Some(())
     }
 
     fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
     }
-}
 
-// provenance: wine-port dlls/msvcrt/undname.c get_number (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_number
-fn get_number(sym: &mut Sym) -> Option<String> {
-    let mut sgn = false;
-    if sym.peek(0) == b'?' {
-        sgn = true;
-        sym.adv(1);
-    }
-    let neg = when(sgn, "-");
-    let c = sym.peek(0);
-    if (b'0'..=b'8').contains(&c) {
-        sym.adv(1);
-        Some(format!("{neg}{}", char::from(c.saturating_add(1))))
-    } else if c == b'9' {
-        sym.adv(1);
-        Some(format!("{neg}10"))
-    } else if (b'A'..=b'P').contains(&c) {
-        let mut ret: i32 = 0;
-        while (b'A'..=b'P').contains(&sym.peek(0)) {
-            let d = i32::from(sym.next().saturating_sub(b'A'));
-            ret = ret.wrapping_mul(16).wrapping_add(d);
-        }
-        if sym.peek(0) != b'@' {
-            return None;
-        }
-        sym.adv(1);
-        Some(format!("{neg}{}", ret as u32))
-    } else {
-        None
-    }
-}
+    // ---- arena ----
 
-// provenance: wine-port dlls/msvcrt/undname.c get_args (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_args
-fn get_args(sym: &mut Sym, z_term: bool, open: char, close: char) -> Option<String> {
-    if z_term && sym.peek(0) == b'X' && sym.peek(1) == b'Z' {
-        sym.adv(2);
-        return Some(format!("{open}void{close}"));
+    fn alloc(&mut self, k: K) -> Id {
+        self.nodes.push(Node { quals: Q_NONE, k });
+        self.nodes.len().wrapping_sub(1)
     }
 
-    let mut arg_collect: Vec<String> = Vec::new();
-    while sym.peek(0) != 0 {
-        let p = sym.cur;
-        if sym.peek(0) == b'@' {
-            sym.adv(1);
-            break;
-        }
-        if z_term && sym.peek(0) == b'Z' {
-            sym.adv(1);
-            arg_collect.push("...".to_string());
-            break;
-        }
-        // Handle empty list in variadic template
-        if !z_term && sym.peek(0) == b'$' && sym.peek(1) == b'$' && sym.peek(2) == b'V' {
-            sym.adv(3);
-            continue;
-        }
-        let mut ct = DataType::default();
-        if !demangle_datatype(sym, &mut ct, IN_ARGS) {
-            return None;
-        }
-        arg_collect.push([o(&ct.left), o(&ct.right)].concat());
-        if z_term && sym.cur.saturating_sub(p) > 1 && sym.args.num < 20 {
-            sym.args.push(o(&ct.left).to_string());
-            sym.args.push(o(&ct.right).to_string());
-        }
-    }
-    // Functions are always terminated by 'Z'.
-    if z_term && sym.next() != b'Z' {
-        return None;
+    fn node(&self, id: Id) -> Option<&Node> {
+        self.nodes.get(id)
     }
 
-    let Some(first) = arg_collect.first() else {
-        return Some(format!("{open}{close}"));
-    };
-    let mut args_str: Option<String> = None;
-    for e in arg_collect.iter().skip(1) {
-        args_str = Some(format!("{},{}", o(&args_str), e));
+    fn node_mut(&mut self, id: Id) -> Option<&mut Node> {
+        self.nodes.get_mut(id)
     }
-    let last = args_str.as_deref().unwrap_or(first);
-    // C reads last[strlen(last) - 1]; for an empty string that is out of bounds: treat as not '>'.
-    if close == '>' && last.ends_with('>') {
-        Some(format!("{open}{first}{} {close}", o(&args_str)))
-    } else {
-        Some(format!("{open}{first}{}{close}", o(&args_str)))
-    }
-}
 
-// provenance: wine-port dlls/msvcrt/undname.c append_extended_qualifier (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c append_extended_qualifier
-fn append_extended_qualifier(sym: &Sym, place: &mut Option<String>, s: &str, is_ms_keyword: bool) {
-    if !is_ms_keyword || sym.flags & UNDNAME_NO_MS_KEYWORDS == 0 {
-        let s = if is_ms_keyword && sym.flags & UNDNAME_NO_LEADING_UNDERSCORES != 0 {
-            s.get(2..).unwrap_or("")
-        } else {
-            s
-        };
-        *place = Some(match place {
-            Some(w) => [
-                w.as_str(),
-                when(is_ms_keyword, " "),
-                s,
-                when(!is_ms_keyword, " "),
-            ]
-            .concat(),
-            None => [s, when(!is_ms_keyword, " ")].concat(),
-        });
+    fn add_quals(&mut self, id: Id, q: u8) -> Option<()> {
+        let n = self.node_mut(id)?;
+        n.quals |= q;
+        Some(())
     }
-}
 
-// provenance: wine-port dlls/msvcrt/undname.c get_extended_qualifier (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_extended_qualifier
-fn get_extended_qualifier(sym: &mut Sym) -> DataType {
-    let mut xdt = DataType::default();
-    let mut fl = 0u32;
-    loop {
-        match sym.peek(0) {
-            b'E' => {
-                append_extended_qualifier(sym, &mut xdt.right, "__ptr64", true);
-                fl |= 2;
-            }
-            b'F' => {
-                append_extended_qualifier(sym, &mut xdt.left, "__unaligned", true);
-                fl |= 2;
-            }
-            b'G' if sym.ucrt => {
-                append_extended_qualifier(sym, &mut xdt.right, "&", false);
-                fl |= 1;
-            }
-            b'H' if sym.ucrt => {
-                append_extended_qualifier(sym, &mut xdt.right, "&&", false);
-                fl |= 1;
-            }
-            b'I' => {
-                append_extended_qualifier(sym, &mut xdt.right, "__restrict", true);
-                fl |= 2;
-            }
-            _ => {
-                if fl == 1 || (fl == 3 && sym.flags & UNDNAME_NO_MS_KEYWORDS != 0) {
-                    xdt.flags = DT_NO_LRSEP_WS;
-                }
-                return xdt;
-            }
+    fn named(&mut self, name: &[u8]) -> Id {
+        self.ident(Ident::Named(name.to_vec()))
+    }
+
+    fn ident(&mut self, id: Ident) -> Id {
+        self.alloc(K::Identifier { tparams: None, id })
+    }
+
+    fn ident_of(&self, id: Id) -> Option<&Ident> {
+        match &self.node(id)?.k {
+            K::Identifier { id, .. } => Some(id),
+            _ => None,
         }
-        sym.adv(1);
     }
-}
 
-// provenance: wine-port dlls/msvcrt/undname.c get_qualifier (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_qualifier
-// `pclass` is Wine's `const char** pclass` (None == NULL).
-fn get_qualifier(sym: &mut Sym, xdt: &mut DataType, pclass: Option<&mut Option<String>>) -> bool {
-    *xdt = get_extended_qualifier(sym);
-    let ch = sym.next();
-    let qualif = match ch {
-        b'A' | b'Q' => None,
-        b'B' | b'R' => Some("const"),
-        b'C' | b'S' => Some("volatile"),
-        b'D' | b'T' => Some("const volatile"),
-        _ => return false,
-    };
-    if let Some(q) = qualif {
-        xdt.flags &= !DT_NO_LRSEP_WS;
-        xdt.left = Some(match &xdt.left {
-            Some(l) => format!("{q} {l}"),
-            None => q.to_string(),
-        });
-    }
-    if (b'Q'..=b'T').contains(&ch) {
-        // pointer to member, fetch class
-        let Some(class) = get_class_name(sym) else {
-            return false;
-        };
-        match pclass {
-            // Wine: FIXME("Got pointer to class %s member without storage")
-            None => return false,
-            Some(p) => *p = Some(class),
+    fn ident_mut(&mut self, id: Id) -> Option<&mut Ident> {
+        match &mut self.node_mut(id)?.k {
+            K::Identifier { id, .. } => Some(id),
+            _ => None,
         }
-    } else if let Some(p) = pclass {
-        *p = None;
     }
-    true
-}
 
-// provenance: wine-port dlls/msvcrt/undname.c get_function_qualifier (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_function_qualifier
-fn get_function_qualifier(sym: &mut Sym) -> Option<Option<String>> {
-    let mut xdt = DataType::default();
-    if !get_qualifier(sym, &mut xdt, None) {
-        return None;
+    fn symbol(&mut self, name: Option<Id>, sym: Sym) -> Id {
+        self.alloc(K::Symbol { name, sym })
     }
-    Some(if xdt.left.is_some() || xdt.right.is_some() {
-        Some(
-            [
-                o(&xdt.left),
-                when(xdt.flags & DT_NO_LRSEP_WS == 0, " "),
-                o(&xdt.right),
-            ]
-            .concat(),
+
+    fn variable(&mut self, name: Option<Id>, ty: Option<Id>) -> Id {
+        self.symbol(
+            name,
+            Sym::Variable {
+                sc: StorageClass::None,
+                ty,
+                storage: Q_NONE,
+                always_typed: false,
+            },
         )
-    } else {
-        None
-    })
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c get_qualified_type (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_qualified_type
-fn get_qualified_type(ct: &mut DataType, sym: &mut Sym, qualif: u8, flags: u32) -> bool {
-    let xdt1 = get_extended_qualifier(sym);
-
-    let (mut r#ref, str_qualif): (Option<&str>, Option<&str>) = match qualif {
-        b'A' => (Some(" &"), None),
-        b'B' => (Some(" &"), Some(" volatile")),
-        b'P' => (Some(" *"), None),
-        b'Q' => (Some(" *"), Some(" const")),
-        b'R' => (Some(" *"), Some(" volatile")),
-        b'S' => (Some(" *"), Some(" const volatile")),
-        b'?' => (None, None),
-        b'$' => (Some(" &&"), None),
-        _ => return false,
-    };
-    ct.right = None;
-    ct.flags = 0;
-
-    // parse managed handle information
-    if sym.peek(0) == b'$' && sym.peek(1) == b'A' {
-        sym.adv(2);
-        r#ref = match qualif {
-            b'A' | b'B' => Some(" %"),
-            b'P' | b'Q' | b'R' | b'S' => Some(" ^"),
-            _ => return false,
-        };
     }
 
-    let any =
-        r#ref.is_some() || str_qualif.is_some() || xdt1.left.is_some() || xdt1.right.is_some();
-    // "%s%s%s%s%s%s", xdt1.left ? " " : NULL, xdt1.left, ref, xdt1.right ? " " : NULL, xdt1.right, str_qualif
-    let plain = |xdt1: &DataType| -> String {
-        [
-            when(xdt1.left.is_some(), " "),
-            o(&xdt1.left),
-            r#ref.unwrap_or(""),
-            when(xdt1.right.is_some(), " "),
-            o(&xdt1.right),
-            str_qualif.unwrap_or(""),
-        ]
-        .concat()
-    };
-
-    let mut xdt2 = DataType::default();
-    let mut class: Option<String> = None;
-    if get_qualifier(sym, &mut xdt2, Some(&mut class)) {
-        let mark = sym.stack.num;
-        let mut sub_ct = DataType::default();
-
-        if any {
-            if let Some(class) = &class {
-                // Wine's format "%s%s%s%s::%s%s%s" has seven %s for eight arguments: str_qualif
-                // (the eighth) is never printed for pointers to members.
-                ct.left = Some(
-                    [
-                        when(xdt1.left.is_some(), " "),
-                        o(&xdt1.left),
-                        " ",
-                        class.as_str(),
-                        "::",
-                        r#ref.and_then(|r| r.get(1..)).unwrap_or(""),
-                        when(xdt1.right.is_some(), " "),
-                        o(&xdt1.right),
-                    ]
-                    .concat(),
-                );
-            } else {
-                ct.left = Some(plain(&xdt1));
-            }
-        } else {
-            ct.left = None;
-        }
-        // multidimensional arrays
-        if sym.peek(0) == b'Y' {
-            sym.adv(1);
-            let Some(n1) = get_number(sym) else {
-                return false;
-            };
-            let num = atoi(&n1);
-            if !(0..=MAX_ARRAY_DIMS).contains(&num) {
-                // Deliberate difference: Wine loops (num--) ~forever on these.
-                sym.aborted = true;
-                return false;
-            }
-            let inner = match (&ct.left, &xdt2.left) {
-                (Some(l), None) => l.get(1..).unwrap_or(""),
-                (l, _) => o(l),
-            };
-            ct.left = Some(format!(" ({}{}", o(&xdt2.left), inner));
-            let mut right = String::from(")");
-            xdt2.left = None;
-            for _ in 0..num {
-                let n = get_number(sym);
-                right.push('[');
-                right.push_str(o(&n));
-                right.push(']');
-            }
-            ct.right = Some(right);
-        }
-
-        // Recurse to get the referred-to type
-        if !demangle_datatype(sym, &mut sub_ct, 0) {
-            return false;
-        }
-        if sub_ct.flags & DT_NO_LEADING_WS != 0 {
-            // Wine: ct->left++
-            match &ct.left {
-                // Deliberate difference: Wine increments a NULL pointer and crashes.
-                None => {
-                    sym.aborted = true;
-                    return false;
-                }
-                Some(l) => ct.left = Some(l.get(1..).unwrap_or("").to_string()),
-            }
-        }
-        ct.left = Some(
-            [
-                o(&sub_ct.left),
-                when(xdt2.left.is_some(), " "),
-                o(&xdt2.left),
-                o(&ct.left),
-                when(
-                    (xdt2.left.is_some() || str_qualif.is_some()) && flags & WS_AFTER_QUAL_IF != 0,
-                    " ",
-                ),
-            ]
-            .concat(),
-        );
-        if let Some(r) = &sub_ct.right {
-            ct.right = Some([o(&ct.right), r.as_str()].concat());
-        }
-        sym.stack.num = mark;
-    } else if any {
-        ct.left = Some(plain(&xdt1));
-    } else {
-        ct.left = None;
-    }
-    true
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c get_literal_string (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_literal_string
-fn get_literal_string(sym: &mut Sym) -> Option<String> {
-    let start = sym.cur;
-    loop {
-        let c = sym.peek(0);
-        if !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'<' | b'>')) {
-            return None;
-        }
-        sym.adv(1);
-        if sym.peek(0) == b'@' {
-            break;
+    fn sig(&self, id: Id) -> Option<&Sig> {
+        match &self.node(id)?.k {
+            K::Signature(s) => Some(s),
+            _ => None,
         }
     }
-    sym.adv(1);
-    let lit: String = sym
-        .input
-        .get(start..sym.cur.saturating_sub(1))
-        .unwrap_or(&[])
-        .iter()
-        .map(|&b| char::from(b))
-        .collect();
-    sym.names.push(lit);
-    // str_array_get_ref(&names, names.num - names.start - 1) == elts[names.num - 1] (unsigned
-    // arithmetic, so this holds even when names.start > names.num).
-    let idx = sym.names.num.checked_sub(1)?;
-    sym.names.get_abs(idx)
-}
 
-// provenance: wine-port dlls/msvcrt/undname.c get_template_name (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_template_name
-fn get_template_name(sym: &mut Sym) -> Option<String> {
-    let num_mark = sym.names.num;
-    let start_mark = sym.names.start;
-    let stack_mark = sym.stack.num;
-    let args_mark = sym.args.num;
-
-    sym.names.start = sym.names.num;
-    let Some(mut name) = get_literal_string(sym) else {
-        sym.names.start = start_mark;
-        return None;
-    };
-    if let Some(args) = get_args(sym, false, '<', '>') {
-        name.push_str(&args);
+    fn sig_mut(&mut self, id: Id) -> Option<&mut Sig> {
+        match &mut self.node_mut(id)?.k {
+            K::Signature(s) => Some(s),
+            _ => None,
+        }
     }
-    sym.names.num = num_mark;
-    sym.names.start = start_mark;
-    sym.stack.num = stack_mark;
-    sym.args.num = args_mark;
-    Some(name)
-}
 
-// provenance: wine-port dlls/msvcrt/undname.c get_class (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_class
-fn get_class(sym: &mut Sym) -> bool {
-    // As in Wine, `name` keeps its value across iterations.
-    let mut name: Option<String> = None;
+    /// The last component of a qualified name.
+    fn unqualified(&self, qn: Id) -> Option<Id> {
+        match &self.node(qn)?.k {
+            K::QualifiedName(c) => c.last().copied(),
+            _ => None,
+        }
+    }
 
-    while sym.peek(0) != b'@' {
-        match sym.peek(0) {
-            0 => return false,
-            c @ b'0'..=b'9' => {
-                sym.adv(1);
-                name = sym.names.get_ref(usize::from(c.saturating_sub(b'0')));
+    fn set_symbol_name(&mut self, sym: Id, qn: Id) -> Option<()> {
+        match &mut self.node_mut(sym)?.k {
+            K::Symbol { name, .. } => {
+                *name = Some(qn);
+                Some(())
             }
-            b'?' => {
-                sym.adv(1);
-                match sym.peek(0) {
-                    b'$' => {
-                        sym.adv(1);
-                        name = get_template_name(sym);
-                        if let Some(n) = &name {
-                            sym.names.push(n.clone());
-                        }
-                    }
-                    b'A' => {
-                        while sym.peek(0) != b'@' {
-                            if sym.peek(0) == 0 {
-                                // Deliberate difference: Wine scans on past the NUL.
-                                sym.aborted = true;
-                                return false;
-                            }
-                            sym.adv(1);
-                        }
-                        name = Some("`anonymous namespace'".to_string());
-                        sym.adv(1);
-                    }
-                    b'?' => {
-                        let stack = std::mem::take(&mut sym.stack);
-                        let start = sym.names.start;
-                        let num = sym.names.num;
-                        if symbol_demangle(sym) {
-                            name = Some(format!("`{}'", o(&sym.result)));
-                        }
-                        sym.names.start = start;
-                        sym.names.num = num;
-                        sym.stack = stack;
-                    }
-                    _ => {
-                        let Some(n) = get_number(sym) else {
-                            return false;
-                        };
-                        name = Some(format!("`{n}'"));
-                    }
-                }
+            _ => None,
+        }
+    }
+
+    // ---- parser ----
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp consumeSpecialIntrinsicKind
+    fn consume_special_intrinsic_kind(&mut self) -> SpecialIntrinsicKind {
+        use SpecialIntrinsicKind as S;
+        // msvcrt: ?_A (typeof) is an operator name; local static guards, dynamic initializers and
+        // atexit destructors and ?_P don't undecorate.
+        const TABLE: [(&[u8], SpecialIntrinsicKind); 15] = [
+            (b"?_7", S::Vftable),
+            (b"?_8", S::Vbtable),
+            (b"?_9", S::VcallThunk),
+            (b"?_B", S::Unsupported),
+            (b"?_C", S::StringLiteralSymbol),
+            (b"?_P", S::Unsupported),
+            (b"?_R0", S::RttiTypeDescriptor),
+            (b"?_R1", S::RttiBaseClassDescriptor),
+            (b"?_R2", S::RttiBaseClassArray),
+            (b"?_R3", S::RttiClassHierarchyDescriptor),
+            (b"?_R4", S::RttiCompleteObjLocator),
+            (b"?_S", S::LocalVftable),
+            (b"?__E", S::Unsupported),
+            (b"?__F", S::Unsupported),
+            (b"?__J", S::Unsupported),
+        ];
+        for (p, k) in TABLE {
+            if self.consume_str(p) {
+                return k;
             }
-            _ => name = get_literal_string(sym),
         }
-        match &name {
-            None => return false,
-            Some(n) => sym.stack.push(n.clone()),
-        }
+        S::None
     }
-    sym.adv(1);
-    true
-}
 
-// provenance: wine-port dlls/msvcrt/undname.c get_class_string (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_class_string
-fn get_class_string(sym: &Sym, start: usize) -> Option<String> {
-    let a = &sym.stack;
-    let mut ret = String::new();
-    // Empty range: Wine's und_alloc(len - 1) wraps; 32-bit Wine yields "" (see module doc).
-    let mut i = a.num;
-    while i > start {
-        i = i.saturating_sub(1);
-        ret.push_str(a.elts.get(i)?);
-        if i > start {
-            ret.push_str("::");
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demanglePointerCVQualifiers
+    fn demangle_pointer_cv_qualifiers(&mut self) -> Option<(u8, Affinity)> {
+        if self.consume_str(b"$$Q") {
+            return Some((Q_NONE, Affinity::RValueReference));
         }
+        Some(match self.pop()? {
+            b'A' => (Q_NONE, Affinity::Reference),
+            b'P' => (Q_NONE, Affinity::Pointer),
+            b'Q' => (Q_CONST, Affinity::Pointer),
+            b'R' => (Q_VOLATILE, Affinity::Pointer),
+            b'S' => (Q_CONST | Q_VOLATILE, Affinity::Pointer),
+            _ => return None,
+        })
     }
-    Some(ret)
-}
 
-// provenance: wine-port dlls/msvcrt/undname.c get_class_name (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_class_name
-fn get_class_name(sym: &mut Sym) -> Option<String> {
-    let mark = sym.stack.num;
-    let s = if get_class(sym) {
-        get_class_string(sym, mark)
-    } else {
-        None
-    };
-    sym.stack.num = mark;
-    s
-}
-
-type CallConv = (Option<&'static str>, Option<&'static str>);
-
-// provenance: wine-port dlls/msvcrt/undname.c get_calling_convention (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_calling_convention
-// Returns (call_conv, exported), or None where Wine returns FALSE.
-fn get_calling_convention(ch: u8, flags: u32) -> Option<CallConv> {
-    let mut call_conv = None;
-    let mut exported = None;
-    if flags & (UNDNAME_NO_MS_KEYWORDS | UNDNAME_NO_ALLOCATION_LANGUAGE) == 0 {
-        // C: ((ch - 'A') % 2) == 1, with truncating signed modulo (same as checked_rem).
-        let odd = i32::from(ch).wrapping_sub(i32::from(b'A')).checked_rem(2) == Some(1);
-        let plain = flags & UNDNAME_NO_LEADING_UNDERSCORES != 0;
-        if odd {
-            exported = Some(if plain {
-                "dll_export "
-            } else {
-                "__dll_export "
-            });
-        }
-        call_conv = match ch {
-            b'A' | b'B' => Some(if plain { "cdecl" } else { "__cdecl" }),
-            b'C' | b'D' => Some(if plain { "pascal" } else { "__pascal" }),
-            b'E' | b'F' => Some(if plain { "thiscall" } else { "__thiscall" }),
-            b'G' | b'H' => Some(if plain { "stdcall" } else { "__stdcall" }),
-            b'I' | b'J' => Some(if plain { "fastcall" } else { "__fastcall" }),
-            b'K' | b'L' => None,
-            b'M' => Some(if plain { "clrcall" } else { "__clrcall" }),
-            // Wine: ERR("Unknown calling convention %c")
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleSpecialTableSymbolNode
+    fn demangle_special_table_symbol_node(&mut self, k: SpecialIntrinsicKind) -> Option<Id> {
+        let name: &[u8] = match k {
+            SpecialIntrinsicKind::Vftable => b"`vftable'",
+            SpecialIntrinsicKind::Vbtable => b"`vbtable'",
+            SpecialIntrinsicKind::LocalVftable => b"`local vftable'",
+            SpecialIntrinsicKind::RttiCompleteObjLocator => b"`RTTI Complete Object Locator'",
             _ => return None,
         };
-    }
-    Some((call_conv, exported))
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c get_simple_type (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_simple_type
-fn get_simple_type(c: u8) -> Option<&'static str> {
-    Some(match c {
-        b'C' => "signed char",
-        b'D' => "char",
-        b'E' => "unsigned char",
-        b'F' => "short",
-        b'G' => "unsigned short",
-        b'H' => "int",
-        b'I' => "unsigned int",
-        b'J' => "long",
-        b'K' => "unsigned long",
-        b'M' => "float",
-        b'N' => "double",
-        b'O' => "long double",
-        b'X' => "void",
-        // 'Z' (...) is handled in get_args()
-        _ => return None,
-    })
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c get_extended_type (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_extended_type
-fn get_extended_type(c: u8) -> Option<&'static str> {
-    Some(match c {
-        b'D' => "__int8",
-        b'E' => "unsigned __int8",
-        b'F' => "__int16",
-        b'G' => "unsigned __int16",
-        b'H' => "__int32",
-        b'I' => "unsigned __int32",
-        b'J' => "__int64",
-        b'K' => "unsigned __int64",
-        b'L' => "__int128",
-        b'M' => "unsigned __int128",
-        b'N' => "bool",
-        b'Q' => "char8_t",
-        b'S' => "char16_t",
-        b'U' => "char32_t",
-        b'W' => "wchar_t",
-        _ => return None,
-    })
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c struct (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c struct function_signature
-struct FunctionSignature {
-    call_conv: Option<&'static str>,
-    return_ct: DataType,
-    arguments: String,
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c get_function_signature (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c get_function_signature
-fn get_function_signature(sym: &mut Sym) -> Option<FunctionSignature> {
-    let mark = sym.stack.num;
-    let ch = sym.next();
-    let (call_conv, _exported) =
-        get_calling_convention(ch, sym.flags & !UNDNAME_NO_ALLOCATION_LANGUAGE)?;
-    let mut return_ct = DataType::default();
-    if !demangle_datatype(sym, &mut return_ct, 0) {
-        return None;
-    }
-    let arguments = get_args(sym, true, '(', ')')?;
-    sym.stack.num = mark;
-    Some(FunctionSignature {
-        call_conv,
-        return_ct,
-        arguments,
-    })
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c demangle_datatype (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c demangle_datatype
-fn demangle_datatype(sym: &mut Sym, ct: &mut DataType, flags: u32) -> bool {
-    if !sym.enter() {
-        return false;
-    }
-    demangle_datatype_inner(sym, ct, flags);
-    sym.leave();
-    // Wine: done: return ct->left != NULL;
-    ct.left.is_some()
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c demangle_datatype (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c demangle_datatype (body; every `goto done` is a `return`)
-fn demangle_datatype_inner(sym: &mut Sym, ct: &mut DataType, flags: u32) {
-    ct.left = None;
-    ct.right = None;
-    ct.flags = 0;
-
-    let mut dt = sym.next();
-    match dt {
-        b'_' => {
-            // MS type: __int8,__int16 etc
-            ct.left = get_extended_type(sym.next()).map(str::to_string);
+        let ni = self.named(name);
+        let qn = self.demangle_name_scope_chain(ni)?;
+        let front = self.pop()?;
+        if front != b'6' && front != b'7' {
+            return None;
         }
-        b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'I' | b'J' | b'K' | b'M' | b'N' | b'O'
-        | b'X' | b'Z' => {
-            ct.left = get_simple_type(dt).map(str::to_string);
-        }
-        b'T' | b'U' | b'V' | b'Y' => {
-            // Class/struct/union/cointerface
-            let Some(struct_name) = get_class_name(sym) else {
-                return;
-            };
-            let mut type_name = "";
-            if sym.flags & UNDNAME_NO_COMPLEX_TYPE == 0 {
-                type_name = match dt {
-                    b'T' => "union ",
-                    b'U' => "struct ",
-                    b'V' => "class ",
-                    _ => "cointerface ",
-                };
-            }
-            ct.left = Some([type_name, struct_name.as_str()].concat());
-        }
-        b'?' => {
-            // not all the time is seems
-            if flags & IN_ARGS != 0 {
-                let Some(ptr) = get_number(sym) else {
-                    return;
-                };
-                ct.left = Some(format!("`template-parameter-{ptr}'"));
-            } else {
-                // `goto done` on failure: done follows anyway.
-                let _ = get_qualified_type(ct, sym, b'?', flags);
-            }
-        }
-        b'A' | b'B' => {
-            // reference / volatile reference
-            // `goto done` on failure: done follows anyway.
-            let _ = get_qualified_type(ct, sym, dt, flags);
-        }
-        b'P' | b'Q' | b'R' | b'S' => {
-            if flags & IN_ARGS == 0 {
-                dt = b'P';
-            }
-            if sym.peek(0).is_ascii_digit() {
-                let ptr_qualif = match dt {
-                    b'Q' => "const",
-                    b'R' => "volatile",
-                    b'S' => "const volatile",
-                    _ => "",
-                };
-                // FIXME (Wine): P6 = Function pointer, P8 = Member function pointer, others who knows..
-                if sym.peek(0) == b'8' {
-                    sym.adv(1);
-                    let Some(class) = get_class_name(sym) else {
-                        return;
-                    };
-                    let Some(function_qualifier) = get_function_qualifier(sym) else {
-                        return;
-                    };
-                    let Some(fs) = get_function_signature(sym) else {
-                        return;
-                    };
-                    ct.left = Some(format!(
-                        "{}{} ({} {}::*{}",
-                        o(&fs.return_ct.left),
-                        o(&fs.return_ct.right),
-                        fs.call_conv.unwrap_or(""),
-                        class,
-                        ptr_qualif
-                    ));
-                    ct.right = Some(format!("){}{}", fs.arguments, o(&function_qualifier)));
-                } else if sym.peek(0) == b'6' {
-                    sym.adv(1);
-                    let Some(fs) = get_function_signature(sym) else {
-                        return;
-                    };
-                    ct.left = Some(format!(
-                        "{}{} ({}*{}",
-                        o(&fs.return_ct.left),
-                        o(&fs.return_ct.right),
-                        fs.call_conv.unwrap_or(""),
-                        ptr_qualif
-                    ));
-                    ct.flags = DT_NO_LEADING_WS;
-                    ct.right = Some(format!("){}", fs.arguments));
-                }
-            } else {
-                // `goto done` on failure: done follows anyway.
-                let _ = get_qualified_type(ct, sym, dt, flags);
-            }
-        }
-        b'W' => {
-            if sym.peek(0) == b'4' {
-                sym.adv(1);
-                let Some(enum_name) = get_class_name(sym) else {
-                    return;
-                };
-                if sym.flags & UNDNAME_NO_COMPLEX_TYPE != 0 {
-                    ct.left = Some(enum_name);
-                } else {
-                    ct.left = Some(format!("enum {enum_name}"));
-                }
-            }
-        }
-        b'0'..=b'9' => {
-            // Referring back to previously parsed type; left and right are pushed as two
-            // separate strings.
-            let i = usize::from(dt.saturating_sub(b'0')).saturating_mul(2);
-            ct.left = sym.args.get_ref(i);
-            ct.right = sym.args.get_ref(i.saturating_add(1));
-        }
-        b'$' => match sym.next() {
-            b'0' => {
-                ct.left = get_number(sym);
-            }
-            b'D' => {
-                let Some(ptr) = get_number(sym) else {
-                    return;
-                };
-                ct.left = Some(format!("`template-parameter{ptr}'"));
-            }
-            b'F' => {
-                let Some(p1) = get_number(sym) else {
-                    return;
-                };
-                let Some(p2) = get_number(sym) else {
-                    return;
-                };
-                ct.left = Some(format!("{{{p1},{p2}}}"));
-            }
-            b'G' => {
-                let Some(p1) = get_number(sym) else {
-                    return;
-                };
-                let Some(p2) = get_number(sym) else {
-                    return;
-                };
-                let Some(p3) = get_number(sym) else {
-                    return;
-                };
-                ct.left = Some(format!("{{{p1},{p2},{p3}}}"));
-            }
-            b'Q' => {
-                let Some(ptr) = get_number(sym) else {
-                    return;
-                };
-                ct.left = Some(format!("`non-type-template-parameter{ptr}'"));
-            }
-            b'$' => match sym.peek(0) {
-                b'A' => {
-                    sym.adv(1);
-                    if sym.peek(0) == b'6' {
-                        sym.adv(1);
-                        let Some(fs) = get_function_signature(sym) else {
-                            return;
-                        };
-                        ct.left = Some(format!(
-                            "{}{} {}{}",
-                            o(&fs.return_ct.left),
-                            o(&fs.return_ct.right),
-                            fs.call_conv.unwrap_or(""),
-                            fs.arguments
-                        ));
-                    }
-                }
-                b'B' => {
-                    let mark = sym.stack.num;
-                    let mut sub_ct = DataType::default();
-                    let mut arr: Option<String> = None;
-                    sym.adv(1);
-
-                    // multidimensional arrays
-                    if sym.peek(0) == b'Y' {
-                        sym.adv(1);
-                        let Some(n1) = get_number(sym) else {
-                            return;
-                        };
-                        let num = atoi(&n1);
-                        if !(0..=MAX_ARRAY_DIMS).contains(&num) {
-                            // Deliberate difference: Wine loops (num--) ~forever on these.
-                            sym.aborted = true;
-                            return;
-                        }
-                        for _ in 0..num {
-                            let n = get_number(sym);
-                            let a = arr.get_or_insert_with(String::new);
-                            a.push('[');
-                            a.push_str(o(&n));
-                            a.push(']');
-                        }
-                    }
-
-                    if !demangle_datatype(sym, &mut sub_ct, 0) {
-                        return;
-                    }
-                    ct.left = match &arr {
-                        Some(arr) => Some(format!("{} {arr}", o(&sub_ct.left))),
-                        None => sub_ct.left,
-                    };
-                    ct.right = sub_ct.right;
-                    sym.stack.num = mark;
-                }
-                b'C' => {
-                    sym.adv(1);
-                    let mut xdt = DataType::default();
-                    if !get_qualifier(sym, &mut xdt, None) {
-                        return;
-                    }
-                    if !demangle_datatype(sym, ct, flags) {
-                        return;
-                    }
-                    ct.left = Some(format!("{} {}", o(&ct.left), o(&xdt.left)));
-                }
-                b'Q' => {
-                    sym.adv(1);
-                    // `goto done` on failure: done follows anyway.
-                    let _ = get_qualified_type(ct, sym, b'$', flags);
-                }
-                b'T' => {
-                    sym.adv(1);
-                    ct.left = Some("std::nullptr_t".to_string());
-                }
-                _ => {}
-            },
-            _ => {}
-        },
-        // Wine: ERR("Unknown type %c")
-        _ => {}
-    }
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c handle_data (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c handle_data
-fn handle_data(sym: &mut Sym) -> bool {
-    let mut access: Option<&str> = None;
-    let mut member_type: Option<&str> = None;
-    let mut xdt = DataType::default();
-    let mut ct = DataType::default();
-
-    // 0 private static, 1 protected static, 2 public static, 3 private non-static,
-    // 4 protected non-static, 5 public non-static, 6 ?? static, 7 ?? static
-    if sym.flags & UNDNAME_NO_ACCESS_SPECIFIERS == 0 {
-        // we only print the access for static members
-        access = match sym.peek(0) {
-            b'0' => Some("private: "),
-            b'1' => Some("protected: "),
-            b'2' => Some("public: "),
-            _ => None,
+        let (quals, _) = self.demangle_qualifiers()?;
+        let target = if self.consume(b'@') {
+            None
+        } else {
+            Some(self.demangle_fully_qualified_type_name()?)
         };
+        Some(self.symbol(Some(qn), Sym::SpecialTable { target, quals }))
     }
 
-    if sym.flags & UNDNAME_NO_MEMBER_TYPE == 0 && (b'0'..=b'2').contains(&sym.peek(0)) {
-        member_type = Some("static ");
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp synthesizeQualifiedName
+    fn synthesize_qualified_name(&mut self, ident: Id) -> Id {
+        self.alloc(K::QualifiedName(vec![ident]))
     }
 
-    let name = get_class_string(sym, 0);
-
-    match sym.next() {
-        b'0'..=b'5' => {
-            let mark = sym.stack.num;
-            let mut class: Option<String> = None;
-            if !demangle_datatype(sym, &mut ct, 0) {
-                return false;
-            }
-            // class doesn't seem to be displayed
-            if !get_qualifier(sym, &mut xdt, Some(&mut class)) {
-                return false;
-            }
-            if let (Some(l), Some(r)) = (&xdt.left, &xdt.right) {
-                xdt.left = Some(format!("{l} {r}"));
-            } else if xdt.left.is_none() {
-                xdt.left = xdt.right.clone();
-            }
-            sym.stack.num = mark;
-        }
-        b'6' | b'7' => {
-            // compiler generated static
-            ct.left = None;
-            ct.right = None;
-            if !get_qualifier(sym, &mut xdt, None) {
-                return false;
-            }
-            if sym.peek(0) != b'@' {
-                let Some(cls) = get_class_name(sym) else {
-                    return false;
-                };
-                ct.right = Some(format!("{{for `{cls}'}}"));
-            }
-        }
-        b'8' | b'9' => {
-            xdt.left = None;
-            ct.left = None;
-            ct.right = None;
-        }
-        _ => return false,
-    }
-    if sym.flags & UNDNAME_NAME_ONLY != 0 {
-        ct.left = None;
-        ct.right = None;
-        xdt.left = None;
-    }
-
-    sym.result = Some(
-        [
-            access.unwrap_or(""),
-            member_type.unwrap_or(""),
-            o(&ct.left),
-            when(xdt.left.is_some() && ct.left.is_some(), " "),
-            o(&xdt.left),
-            when(xdt.left.is_some() || ct.left.is_some(), " "),
-            o(&name),
-            o(&ct.right),
-        ]
-        .concat(),
-    );
-    true
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c handle_method (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c handle_method
-fn handle_method(sym: &mut Sym, cast_op: bool) -> bool {
-    let mut access_id: i32 = -1;
-    let mut member_type: Option<&str> = None;
-    let mut function_qualifier: Option<String> = None;
-    let mut args_str: Option<String> = None;
-    let mut has_args = true;
-    let mut has_ret = true;
-
-    let accmem = sym.next();
-    if accmem == b'$' {
-        let c = sym.peek(0);
-        if (b'0'..=b'5').contains(&c) {
-            access_id = sub_div(c, b'0', 2);
-        } else if c == b'R' {
-            access_id = sub_div(sym.peek(1), b'0', 2);
-        } else if c != b'B' {
-            return false;
-        }
-    } else if accmem.is_ascii_uppercase() {
-        access_id = sub_div(accmem, b'A', 8);
-    } else {
-        return false;
-    }
-
-    let mut access: Option<String> = match access_id {
-        0 => Some("private: ".to_string()),
-        1 => Some("protected: ".to_string()),
-        2 => Some("public: ".to_string()),
-        _ => None,
-    };
-    // C: (accmem - 'A') % 8 with truncating signed modulo.
-    let am8 = i32::from(accmem)
-        .wrapping_sub(i32::from(b'A'))
-        .checked_rem(8)
-        .unwrap_or(0);
-    if accmem == b'$' || am8 == 6 || am8 == 7 {
-        access = Some(format!("[thunk]:{}", access.as_deref().unwrap_or(" ")));
-    }
-
-    if accmem == b'$' && sym.peek(0) != b'B' {
-        member_type = Some("virtual ");
-    } else if accmem <= b'X' {
-        member_type = match am8 {
-            2 | 3 => Some("static "),
-            4..=7 => Some("virtual "),
-            _ => None,
-        };
-    }
-
-    if sym.flags & UNDNAME_NO_ACCESS_SPECIFIERS != 0 {
-        access = None;
-    }
-    if sym.flags & UNDNAME_NO_MEMBER_TYPE != 0 {
-        member_type = None;
-    }
-
-    let mut name = get_class_string(sym, 0);
-
-    if accmem == b'$' && sym.peek(0) == b'B' {
-        // vcall thunk
-        sym.adv(1);
-        let Some(n) = get_number(sym) else {
-            return false;
-        };
-        if sym.next() != b'A' {
-            return false;
-        }
-        name = Some(format!("{}{{{n},{{flat}}}}' }}'", o(&name)));
-        has_args = false;
-        has_ret = false;
-    } else if accmem == b'$' && sym.peek(0) == b'R' {
-        // vtordispex thunk
-        sym.adv(2);
-        let n1 = get_number(sym);
-        let n2 = get_number(sym);
-        let n3 = get_number(sym);
-        let n4 = get_number(sym);
-        let (Some(n1), Some(n2), Some(n3), Some(n4)) = (n1, n2, n3, n4) else {
-            return false;
-        };
-        name = Some(format!("{}`vtordispex{{{n1},{n2},{n3},{n4}}}' ", o(&name)));
-    } else if accmem == b'$' {
-        // vtordisp thunk
-        sym.adv(1);
-        let n1 = get_number(sym);
-        let n2 = get_number(sym);
-        let (Some(n1), Some(n2)) = (n1, n2) else {
-            return false;
-        };
-        name = Some(format!("{}`vtordisp{{{n1},{n2}}}' ", o(&name)));
-    } else if am8 == 6 || am8 == 7 {
-        // a thunk
-        let n = get_number(sym);
-        name = Some(format!("{}`adjustor{{{}}}' ", o(&name), o(&n)));
-    }
-
-    if has_args && (accmem == b'$' || (accmem <= b'X' && am8 != 2 && am8 != 3)) {
-        // Implicit 'this' pointer
-        let Some(q) = get_function_qualifier(sym) else {
-            return false;
-        };
-        function_qualifier = q;
-    }
-
-    let ch = sym.next();
-    let Some((call_conv, exported)) = get_calling_convention(ch, sym.flags) else {
-        return false;
-    };
-
-    // Return type, or @ if 'void'
-    let mut ct_ret = DataType::default();
-    if has_ret && sym.peek(0) == b'@' {
-        ct_ret.left = Some("void".to_string());
-        ct_ret.right = None;
-        sym.adv(1);
-    } else if has_ret
-        && !demangle_datatype(sym, &mut ct_ret, if cast_op { WS_AFTER_QUAL_IF } else { 0 })
-    {
-        return false;
-    }
-    if !has_ret || sym.flags & UNDNAME_NO_FUNCTION_RETURNS != 0 {
-        ct_ret.left = None;
-        ct_ret.right = None;
-    }
-    if cast_op {
-        name = Some(format!(
-            "{} {}{}",
-            o(&name),
-            o(&ct_ret.left),
-            o(&ct_ret.right)
-        ));
-        ct_ret.left = None;
-        ct_ret.right = None;
-    }
-
-    let mark = sym.stack.num;
-    if has_args {
-        args_str = get_args(sym, true, '(', ')');
-        if args_str.is_none() {
-            return false;
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleUntypedVariable
+    fn demangle_untyped_variable(&mut self, name: &[u8]) -> Option<Id> {
+        let ni = self.named(name);
+        let qn = self.demangle_name_scope_chain(ni)?;
+        let vsn = self.variable(Some(qn), None);
+        if self.consume(b'8') {
+            Some(vsn)
+        } else {
+            None
         }
     }
-    if sym.flags & UNDNAME_NAME_ONLY != 0 {
-        args_str = None;
-        function_qualifier = None;
-    }
-    if sym.flags & UNDNAME_NO_THISTYPE != 0 {
-        function_qualifier = None;
-    }
-    sym.stack.num = mark;
 
-    // Note (Wine): '()' after 'Z' means 'throws', but we don't care here. Yet!!! FIXME
-    sym.result = Some(
-        [
-            o(&access),
-            member_type.unwrap_or(""),
-            o(&ct_ret.left),
-            when(ct_ret.left.is_some() && ct_ret.right.is_none(), " "),
-            call_conv.unwrap_or(""),
-            when(call_conv.is_some(), " "),
-            exported.unwrap_or(""),
-            o(&name),
-            o(&args_str),
-            o(&function_qualifier),
-            o(&ct_ret.right),
-        ]
-        .concat(),
-    );
-    true
-}
-
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum PostProcess {
-    None,
-    Constructor,
-    Destructor,
-    CastOperator,
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c symbol_demangle (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c symbol_demangle
-fn symbol_demangle(sym: &mut Sym) -> bool {
-    if !sym.enter() {
-        return false;
-    }
-    let ret = symbol_demangle_inner(sym);
-    sym.leave();
-    ret
-}
-
-// provenance: wine-port dlls/msvcrt/undname.c symbol_demangle (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c symbol_demangle (body)
-fn symbol_demangle_inner(sym: &mut Sym) -> bool {
-    let mut post_process = PostProcess::None;
-
-    // FIXME (Wine): seems wrong as name, as it demangles a simple data type
-    if sym.flags & UNDNAME_NO_ARGUMENTS != 0 {
-        let mut ct = DataType::default();
-        if demangle_datatype(sym, &mut ct, 0) {
-            sym.result = Some([o(&ct.left), o(&ct.right)].concat());
-            return true;
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleRttiBaseClassDescriptorNode
+    fn demangle_rtti_base_class_descriptor_node(&mut self) -> Option<Id> {
+        let nv_offset = self.demangle_unsigned()? as u32;
+        let vbptr_offset = self.demangle_signed()? as i32;
+        let vbtable_offset = self.demangle_unsigned()? as u32;
+        let flags = self.demangle_unsigned()? as u32;
+        let rbcdn = self.ident(Ident::RttiBaseClassDescriptor {
+            nv_offset,
+            vbptr_offset,
+            vbtable_offset,
+            flags,
+        });
+        let qn = self.demangle_name_scope_chain(rbcdn)?;
+        let vsn = self.variable(Some(qn), None);
+        // msvcrt: the closing 8 is required.
+        if !self.consume(b'8') {
+            return None;
         }
-        return false;
+        Some(vsn)
     }
 
-    // MS mangled names always begin with '?'
-    if sym.peek(0) != b'?' {
-        return false;
-    }
-    sym.adv(1);
-
-    // Then function name or operator code
-    if sym.peek(0) == b'?' {
-        let mut in_template = false;
-
-        if sym.peek(1) == b'$' && sym.peek(2) == b'?' {
-            in_template = true;
-            sym.adv(2);
-        }
-
-        // C++ operator code (one character, or two if the first is '_')
-        sym.adv(1);
-        let function_name: Option<String> = match sym.peek(0) {
-            b'0' => {
-                post_process = PostProcess::Constructor;
-                Some(String::new())
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleSpecialIntrinsic
+    /// `Ok(None)`: not a special intrinsic; `Err(())`: a malformed one.
+    fn demangle_special_intrinsic(&mut self) -> Result<Option<Id>, ()> {
+        use SpecialIntrinsicKind as S;
+        let sik = self.consume_special_intrinsic_kind();
+        let r = match sik {
+            S::None => return Ok(None),
+            S::Unsupported => None,
+            S::StringLiteralSymbol => self.demangle_string_literal(),
+            S::Vftable | S::Vbtable | S::LocalVftable | S::RttiCompleteObjLocator => {
+                self.demangle_special_table_symbol_node(sik)
             }
-            b'1' => {
-                post_process = PostProcess::Destructor;
-                Some(String::new())
-            }
-            b'B' => {
-                post_process = PostProcess::CastOperator;
-                Some("operator".to_string())
-            }
-            b'_' => {
-                sym.adv(1);
-                match sym.peek(0) {
-                    b'C' => {
-                        // string literal: followed by string encoding (native never undecode it)
-                        // FIXME (Wine): should unmangle the whole string for error reporting
-                        sym.result = Some("`string'".to_string());
-                        let rest = sym.input.get(sym.cur..).unwrap_or(&[]);
-                        return rest.last() == Some(&b'@');
-                    }
-                    b'R' => {
-                        sym.flags |= UNDNAME_NO_FUNCTION_RETURNS;
-                        sym.adv(1);
-                        match sym.peek(0) {
-                            b'0' => {
-                                sym.adv(1);
-                                let mut ct = DataType::default();
-                                if !demangle_datatype(sym, &mut ct, 0) {
-                                    return false;
-                                }
-                                sym.back();
-                                Some(format!(
-                                    "{}{} `RTTI Type Descriptor'",
-                                    o(&ct.left),
-                                    o(&ct.right)
-                                ))
-                            }
-                            b'1' => {
-                                sym.adv(1);
-                                let n1 = get_number(sym);
-                                let n2 = get_number(sym);
-                                let n3 = get_number(sym);
-                                let n4 = get_number(sym);
-                                sym.back();
-                                Some(format!(
-                                    "`RTTI Base Class Descriptor at ({},{},{},{})'",
-                                    o(&n1),
-                                    o(&n2),
-                                    o(&n3),
-                                    o(&n4)
-                                ))
-                            }
-                            b'2' => Some("`RTTI Base Class Array'".to_string()),
-                            b'3' => Some("`RTTI Class Hierarchy Descriptor'".to_string()),
-                            b'4' => Some("`RTTI Complete Object Locator'".to_string()),
-                            // Wine: ERR("Unknown RTTI operator"), function_name stays NULL
-                            _ => None,
-                        }
-                    }
-                    b'_' => {
-                        sym.adv(1);
-                        match sym.peek(0) {
-                            b'K' => {
-                                sym.adv(1);
-                                let lit = get_literal_string(sym);
-                                sym.back();
-                                Some(format!("operator \"\" {}", o(&lit)))
-                            }
-                            // Wine: FIXME("Unknown operator: __%c")
-                            _ => return false,
-                        }
-                    }
-                    c => match underscore_operator(c) {
-                        Some(n) => Some(n.to_string()),
-                        // Wine: ERR("Unknown operator: _%c")
-                        None => return false,
+            S::VcallThunk => self.demangle_vcall_thunk_node(),
+            S::RttiTypeDescriptor => (|| {
+                let t = self.demangle_type(Qmm::Result)?;
+                if !self.consume_str(b"@8") {
+                    return None;
+                }
+                let ni = self.named(b"`RTTI Type Descriptor'");
+                let qn = self.synthesize_qualified_name(ni);
+                Some(self.symbol(
+                    Some(qn),
+                    Sym::Variable {
+                        sc: StorageClass::None,
+                        ty: Some(t),
+                        storage: Q_NONE,
+                        always_typed: true,
                     },
+                ))
+            })(),
+            S::RttiBaseClassArray => self.demangle_untyped_variable(b"`RTTI Base Class Array'"),
+            S::RttiClassHierarchyDescriptor => {
+                self.demangle_untyped_variable(b"`RTTI Class Hierarchy Descriptor'")
+            }
+            S::RttiBaseClassDescriptor => self.demangle_rtti_base_class_descriptor_node(),
+        };
+        r.map(Some).ok_or(())
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleFunctionIdentifierCode
+    fn demangle_function_identifier_code(&mut self) -> Option<Id> {
+        if !self.consume(b'?') || self.rest.is_empty() {
+            return None;
+        }
+        if self.consume_str(b"__") {
+            return self.demangle_function_identifier_code_group(CodeGroup::DoubleUnder);
+        }
+        if self.consume(b'_') {
+            return self.demangle_function_identifier_code_group(CodeGroup::Under);
+        }
+        self.demangle_function_identifier_code_group(CodeGroup::Basic)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleFunctionIdentifierCode
+    fn demangle_function_identifier_code_group(&mut self, group: CodeGroup) -> Option<Id> {
+        let ch = self.pop()?;
+        match (group, ch) {
+            (CodeGroup::Basic, b'0' | b'1') => Some(self.ident(Ident::Structor {
+                class: None,
+                is_destructor: ch == b'1',
+            })),
+            (CodeGroup::Basic, b'B') => {
+                Some(self.ident(Ident::ConversionOperator { target: None }))
+            }
+            (CodeGroup::DoubleUnder, b'K') => {
+                let name = self.demangle_simple_string(false)?;
+                Some(self.ident(Ident::LiteralOperator(name)))
+            }
+            _ => {
+                let op = translate_intrinsic(ch, group)?;
+                Some(self.ident(Ident::Intrinsic(op)))
+            }
+        }
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleEncodedSymbol
+    fn demangle_encoded_symbol(&mut self, name: Id) -> Option<Id> {
+        if let b'0'..=b'4' = self.front()? {
+            let sc = self.demangle_variable_storage_class()?;
+            return self.demangle_variable_encoding(sc);
+        }
+        let fsn = self.demangle_function_encoding()?;
+        let uqn = self.unqualified(name)?;
+        let sig = match &self.node(fsn)?.k {
+            K::Symbol {
+                sym: Sym::Function { sig },
+                ..
+            } => *sig,
+            _ => return None,
+        };
+        let is_structor = matches!(self.ident_of(uqn), Some(Ident::Structor { .. }));
+        // msvcrt: a `@` return type is void but on a constructor or destructor.
+        if !is_structor && self.sig(sig).is_some_and(|s| s.at_ret) {
+            let void = self.alloc(K::Primitive(Prim::Void));
+            self.sig_mut(sig)?.ret = Some(void);
+        }
+        let ret = self.sig(sig).and_then(|s| s.ret);
+        if let Some(Ident::ConversionOperator { target }) = self.ident_mut(uqn) {
+            *target = ret;
+        }
+        Some(fsn)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleDeclarator
+    fn demangle_declarator(&mut self) -> Option<Id> {
+        let qn = self.demangle_fully_qualified_symbol_name()?;
+        let symbol = self.demangle_encoded_symbol(qn)?;
+        self.set_symbol_name(symbol, qn)?;
+        let uqn = self.unqualified(qn)?;
+        if let Some(Ident::ConversionOperator { target }) = self.ident_of(uqn) {
+            target.as_ref()?;
+        }
+        Some(symbol)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp Demangler::parse
+    fn parse(&mut self) -> Option<Id> {
+        self.enter()?;
+        let r = self.parse_inner();
+        self.leave();
+        r
+    }
+
+    fn parse_inner(&mut self) -> Option<Id> {
+        // msvcrt: no `.` type descriptor names and no MD5 names (`??@`); `?$name@args@` alone is
+        // the template's name.
+        if self.starts(b"?$") {
+            let start = self.rest;
+            let ident = match self.demangle_template_instantiation_name(NBB_NONE) {
+                Some(i) => i,
+                None => {
+                    // msvcrt: when the arguments don't parse, the template's name alone.
+                    self.rest = start.get(2..)?;
+                    self.backrefs = Backrefs::default();
+                    self.demangle_simple_name(false)?
+                }
+            };
+            let qn = self.synthesize_qualified_name(ident);
+            return Some(self.symbol(Some(qn), Sym::TemplateName));
+        }
+        if !self.consume(b'?') || self.starts(b"?@") {
+            return None;
+        }
+        match self.demangle_special_intrinsic() {
+            Ok(Some(si)) => return Some(si),
+            Ok(None) => {}
+            Err(()) => return None,
+        }
+        self.demangle_declarator()
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleVariableEncoding
+    fn demangle_variable_encoding(&mut self, sc: StorageClass) -> Option<Id> {
+        let ty = self.demangle_type(Qmm::Drop)?;
+        let class_parent = match &self.node(ty)?.k {
+            K::Pointer { class_parent, .. } => Some(class_parent.is_some()),
+            _ => None,
+        };
+        let mut storage = Q_NONE;
+        match class_parent {
+            Some(has_class_parent) => {
+                // msvcrt: the storage qualifiers qualify the pointer variable itself.
+                storage = self.demangle_pointer_ext_qualifiers();
+                let (cv, _) = self.demangle_qualifiers()?;
+                storage |= cv;
+                if has_class_parent {
+                    self.demangle_fully_qualified_type_name()?;
                 }
             }
-            b'$' => {
-                sym.adv(1);
-                let Some(n) = get_template_name(sym) else {
-                    return false;
-                };
-                sym.back();
-                Some(n)
-            }
-            c => match simple_operator(c) {
-                Some(n) => Some(n.to_string()),
-                // Wine: FIXME: Other operators
-                None => return false,
-            },
-        };
-        sym.adv(1);
-        let mut function_name = function_name;
-        if in_template {
-            let args_mark = sym.args.num;
-            if let Some(args) = get_args(sym, false, '<', '>') {
-                function_name = Some(match function_name {
-                    Some(f) => [f.as_str(), args.as_str()].concat(),
-                    None => args,
-                });
-            }
-            sym.args.num = args_mark;
-            sym.names.num = 0;
-        }
-        match function_name {
-            Some(f) => sym.stack.push(f),
-            // Deliberate difference: Wine pushes NULL (assert/crash).
             None => {
-                sym.aborted = true;
-                return false;
+                let (q, is_member) = self.demangle_qualifiers()?;
+                // msvcrt: no member qualifiers on a variable that isn't a pointer.
+                if is_member {
+                    return None;
+                }
+                self.node_mut(ty)?.quals = q;
             }
         }
-    } else if sym.peek(0) == b'$' {
-        // Strange construct, it's a name with a template argument list and that's all.
-        sym.adv(1);
-        sym.result = get_template_name(sym);
-        return sym.result.is_some();
+        Some(self.symbol(
+            None,
+            Sym::Variable {
+                sc,
+                ty: Some(ty),
+                storage,
+                always_typed: false,
+            },
+        ))
     }
 
-    // Either a class name, or '@' if the symbol is not a class member
-    match sym.peek(0) {
-        b'@' => sym.adv(1),
-        b'$' => {}
-        // Class the function is associated with, terminated by '@@'
-        _ => {
-            if !get_class(sym) {
-                return false;
-            }
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleNumber
+    fn demangle_number(&mut self) -> Option<(u64, bool)> {
+        let negative = self.consume(b'?');
+        if let Some(c @ b'0'..=b'9') = self.front() {
+            self.pop();
+            return Some((u64::from(c.wrapping_sub(b'0')).wrapping_add(1), negative));
         }
+        let mut ret: u64 = 0;
+        for (i, &c) in self.rest.iter().enumerate() {
+            if c == b'@' {
+                self.rest = self.rest.get(i.checked_add(1)?..)?;
+                return Some((ret, negative));
+            }
+            if (b'A'..=b'P').contains(&c) {
+                ret = ret.wrapping_shl(4) | u64::from(c.wrapping_sub(b'A'));
+                continue;
+            }
+            break;
+        }
+        None
     }
 
-    match post_process {
-        PostProcess::None => {}
-        PostProcess::Constructor | PostProcess::Destructor => {
-            // it's time to set the member name for ctor & dtor
-            if sym.stack.num <= 1 {
-                return false;
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleUnsigned
+    fn demangle_unsigned(&mut self) -> Option<u64> {
+        let (n, negative) = self.demangle_number()?;
+        if negative {
+            return None;
+        }
+        Some(n)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleSigned
+    fn demangle_signed(&mut self) -> Option<i64> {
+        let (n, negative) = self.demangle_number()?;
+        let i = i64::try_from(n).ok()?;
+        Some(if negative { i.wrapping_neg() } else { i })
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp memorizeString
+    fn memorize_name(&mut self, key: Vec<u8>, node: Id) {
+        if self.backrefs.names.len() >= BACKREF_MAX {
+            return;
+        }
+        if self.backrefs.names.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        self.backrefs.names.push((key, node));
+    }
+
+    fn memorize_string(&mut self, s: &[u8]) {
+        if self.backrefs.names.len() >= BACKREF_MAX {
+            return;
+        }
+        let n = self.named(s);
+        self.memorize_name(s.to_vec(), n);
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleBackRefName
+    fn demangle_back_ref_name(&mut self) -> Option<Id> {
+        let c = self.front()?;
+        let i = usize::from(c.wrapping_sub(b'0'));
+        let id = self.backrefs.names.get(i)?.1;
+        self.pop();
+        Some(id)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp memorizeIdentifier
+    fn memorize_identifier(&mut self, ident: Id) -> Option<()> {
+        // The text is only the duplicate check's key; the node itself is what a back-reference
+        // prints, with the caller's flags.
+        let key = {
+            let p = Printer::new(self, 0);
+            let s = p.ident(ident);
+            p.finish(s)?
+        };
+        self.memorize_name(key, ident);
+        Some(())
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleTemplateInstantiationName
+    fn demangle_template_instantiation_name(&mut self, nbb: u8) -> Option<Id> {
+        if !self.consume_str(b"?$") {
+            return None;
+        }
+        self.enter()?;
+        let outer = std::mem::take(&mut self.backrefs);
+        let r = (|| {
+            let ident = self.demangle_unqualified_symbol_name(NBB_SIMPLE)?;
+            let tparams = self.demangle_template_parameter_list()?;
+            if let K::Identifier { tparams: t, .. } = &mut self.node_mut(ident)?.k {
+                *t = Some(tparams);
             }
-            let (Some(e0), Some(e1)) = (sym.stack.elts.first(), sym.stack.elts.get(1)) else {
-                return false;
+            Some(ident)
+        })();
+        self.backrefs = outer;
+        self.leave();
+        let ident = r?;
+        if nbb & NBB_TEMPLATE != 0 {
+            if matches!(
+                self.ident_of(ident),
+                Some(Ident::ConversionOperator { .. } | Ident::Structor { .. })
+            ) {
+                return None;
+            }
+            self.memorize_identifier(ident)?;
+        }
+        Some(ident)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleSimpleName
+    fn demangle_simple_name(&mut self, memorize: bool) -> Option<Id> {
+        let s = self.demangle_simple_string(memorize)?;
+        Some(self.named(&s))
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleVcallThunkNode
+    fn demangle_vcall_thunk_node(&mut self) -> Option<Id> {
+        let vtin = self.ident(Ident::VcallThunk(0));
+        let qn = self.demangle_name_scope_chain(vtin)?;
+        if !self.consume_str(b"$B") {
+            return None;
+        }
+        let offset = self.demangle_unsigned()?;
+        if let Some(Ident::VcallThunk(o)) = self.ident_mut(vtin) {
+            *o = offset;
+        }
+        if !self.consume(b'A') {
+            return None;
+        }
+        // msvcrt: a missing calling convention fails only where it would print.
+        let cc = if self.rest.is_empty() {
+            CallConv::Unknown
+        } else {
+            self.demangle_calling_convention()?
+        };
+        let sig = self.alloc(K::Signature(Sig {
+            cc,
+            fc: FC_NO_PARAMETER_LIST,
+            thunk: Some(ThisAdjust::default()),
+            ..Sig::default()
+        }));
+        Some(self.symbol(Some(qn), Sym::Function { sig }))
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleStringLiteral
+    fn demangle_string_literal(&mut self) -> Option<Id> {
+        if !self.consume_str(b"@_") {
+            return None;
+        }
+        if !matches!(self.pop()?, b'0' | b'1') {
+            return None;
+        }
+        let (_, negative) = self.demangle_number()?;
+        if negative {
+            return None;
+        }
+        let crc_end = self.rest.iter().position(|&c| c == b'@')?;
+        self.rest = self.rest.get(crc_end.checked_add(1)?..)?;
+        // msvcrt: the contents aren't decoded (the literal prints `string'); they end at the
+        // next '@', if there are any.
+        if !self.rest.is_empty() {
+            let end = self.rest.iter().position(|&c| c == b'@')?;
+            self.rest = self.rest.get(end.checked_add(1)?..)?;
+        }
+        Some(self.symbol(None, Sym::StringLiteral))
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleSimpleString
+    fn demangle_simple_string(&mut self, memorize: bool) -> Option<Vec<u8>> {
+        let i = self.rest.iter().position(|&c| c == b'@')?;
+        if i == 0 {
+            return None;
+        }
+        let s = self.rest.get(..i)?.to_vec();
+        // msvcrt: only identifier characters (and the <>- of compiler-made names like
+        // `<lambda_0>`).
+        if !s.iter().all(|&c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'<' | b'>' | b'-') || c >= 0x80
+        }) {
+            return None;
+        }
+        self.rest = self.rest.get(i.checked_add(1)?..)?;
+        if memorize {
+            self.memorize_string(&s);
+        }
+        Some(s)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleAnonymousNamespaceName
+    fn demangle_anonymous_namespace_name(&mut self) -> Option<Id> {
+        if !self.consume_str(b"?A") {
+            return None;
+        }
+        let node = self.named(b"`anonymous namespace'");
+        let end = self.rest.iter().position(|&c| c == b'@')?;
+        let key = self.rest.get(..end)?.to_vec();
+        self.memorize_string(&key);
+        self.rest = self.rest.get(end.checked_add(1)?..)?;
+        Some(node)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleLocallyScopedNamePiece
+    fn demangle_locally_scoped_name_piece(&mut self) -> Option<Id> {
+        self.consume(b'?');
+        let (number, _) = self.demangle_number()?;
+        self.consume(b'?');
+        let scope = self.parse()?;
+        // msvcrt: the enclosing function prints with the caller's flags, when the name prints.
+        Some(self.ident(Ident::LocalScope { scope, number }))
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleFullyQualifiedTypeName
+    fn demangle_fully_qualified_type_name(&mut self) -> Option<Id> {
+        let ident = self.demangle_unqualified_type_name(true)?;
+        self.demangle_name_scope_chain(ident)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleFullyQualifiedSymbolName
+    fn demangle_fully_qualified_symbol_name(&mut self) -> Option<Id> {
+        let ident = self.demangle_unqualified_symbol_name(NBB_SIMPLE)?;
+        let qn = self.demangle_name_scope_chain(ident)?;
+        if matches!(self.ident_of(ident), Some(Ident::Structor { .. })) {
+            let class = match &self.node(qn)?.k {
+                K::QualifiedName(c) if c.len() >= 2 => *c.get(c.len().wrapping_sub(2))?,
+                _ => return None,
             };
-            let s = [
-                when(post_process == PostProcess::Destructor, "~"),
-                e1.as_str(),
-                e0.as_str(),
-            ]
-            .concat();
-            if let Some(slot) = sym.stack.elts.get_mut(0) {
-                *slot = s;
+            if let Some(Ident::Structor { class: c, .. }) = self.ident_mut(ident) {
+                *c = Some(class);
             }
-            // ctors and dtors don't have return type
-            sym.flags |= UNDNAME_NO_FUNCTION_RETURNS;
         }
-        PostProcess::CastOperator => {
-            sym.flags &= !UNDNAME_NO_FUNCTION_RETURNS;
-        }
+        Some(qn)
     }
 
-    // Function/Data type and access level
-    let c = sym.peek(0);
-    if c.is_ascii_digit() {
-        handle_data(sym)
-    } else if c.is_ascii_uppercase() || c == b'$' {
-        handle_method(sym, post_process == PostProcess::CastOperator)
-    } else {
-        false
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleUnqualifiedTypeName
+    fn demangle_unqualified_type_name(&mut self, memorize: bool) -> Option<Id> {
+        if is_digit(self.front()) {
+            return self.demangle_back_ref_name();
+        }
+        if self.starts(b"?$") {
+            return self.demangle_template_instantiation_name(NBB_TEMPLATE);
+        }
+        self.demangle_simple_name(memorize)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleUnqualifiedSymbolName
+    fn demangle_unqualified_symbol_name(&mut self, nbb: u8) -> Option<Id> {
+        if is_digit(self.front()) {
+            return self.demangle_back_ref_name();
+        }
+        if self.starts(b"?$") {
+            return self.demangle_template_instantiation_name(nbb);
+        }
+        if self.starts(b"?") {
+            return self.demangle_function_identifier_code();
+        }
+        self.demangle_simple_name(nbb & NBB_SIMPLE != 0)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleNameScopePiece
+    fn demangle_name_scope_piece(&mut self) -> Option<Id> {
+        if is_digit(self.front()) {
+            return self.demangle_back_ref_name();
+        }
+        if self.starts(b"?$") {
+            return self.demangle_template_instantiation_name(NBB_TEMPLATE);
+        }
+        if self.starts(b"?A") {
+            return self.demangle_anonymous_namespace_name();
+        }
+        if starts_with_local_scope_pattern(self.rest) {
+            return self.demangle_locally_scoped_name_piece();
+        }
+        self.demangle_simple_name(true)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleNameScopeChain
+    fn demangle_name_scope_chain(&mut self, unqualified: Id) -> Option<Id> {
+        let mut parts = vec![unqualified];
+        while !self.consume(b'@') {
+            if self.rest.is_empty() {
+                return None;
+            }
+            let elem = self.demangle_name_scope_piece()?;
+            parts.push(elem);
+        }
+        parts.reverse();
+        Some(self.alloc(K::QualifiedName(parts)))
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleFunctionClass
+    fn demangle_function_class(&mut self) -> Option<u16> {
+        Some(match self.pop()? {
+            b'9' => FC_EXTERN_C | FC_NO_PARAMETER_LIST,
+            b'A' => FC_PRIVATE,
+            b'B' => FC_PRIVATE | FC_FAR,
+            b'C' => FC_PRIVATE | FC_STATIC,
+            b'D' => FC_PRIVATE | FC_STATIC | FC_FAR,
+            b'E' => FC_PRIVATE | FC_VIRTUAL,
+            b'F' => FC_PRIVATE | FC_VIRTUAL | FC_FAR,
+            b'G' => FC_PRIVATE | FC_STATIC_THIS_ADJUST,
+            b'H' => FC_PRIVATE | FC_STATIC_THIS_ADJUST | FC_FAR,
+            b'I' => FC_PROTECTED,
+            b'J' => FC_PROTECTED | FC_FAR,
+            b'K' => FC_PROTECTED | FC_STATIC,
+            b'L' => FC_PROTECTED | FC_STATIC | FC_FAR,
+            b'M' => FC_PROTECTED | FC_VIRTUAL,
+            b'N' => FC_PROTECTED | FC_VIRTUAL | FC_FAR,
+            b'O' => FC_PROTECTED | FC_VIRTUAL | FC_STATIC_THIS_ADJUST,
+            b'P' => FC_PROTECTED | FC_VIRTUAL | FC_STATIC_THIS_ADJUST | FC_FAR,
+            b'Q' => FC_PUBLIC,
+            b'R' => FC_PUBLIC | FC_FAR,
+            b'S' => FC_PUBLIC | FC_STATIC,
+            b'T' => FC_PUBLIC | FC_STATIC | FC_FAR,
+            b'U' => FC_PUBLIC | FC_VIRTUAL,
+            b'V' => FC_PUBLIC | FC_VIRTUAL | FC_FAR,
+            b'W' => FC_PUBLIC | FC_VIRTUAL | FC_STATIC_THIS_ADJUST,
+            b'X' => FC_PUBLIC | FC_VIRTUAL | FC_STATIC_THIS_ADJUST | FC_FAR,
+            b'Y' => FC_GLOBAL,
+            b'Z' => FC_GLOBAL | FC_FAR,
+            b'$' => {
+                let mut vflag = FC_VIRTUAL_THIS_ADJUST;
+                if self.consume(b'R') {
+                    vflag |= FC_VIRTUAL_THIS_ADJUST_EX;
+                }
+                match self.pop()? {
+                    b'0' => FC_PRIVATE | FC_VIRTUAL | vflag,
+                    b'1' => FC_PRIVATE | FC_VIRTUAL | vflag | FC_FAR,
+                    b'2' => FC_PROTECTED | FC_VIRTUAL | vflag,
+                    b'3' => FC_PROTECTED | FC_VIRTUAL | vflag | FC_FAR,
+                    b'4' => FC_PUBLIC | FC_VIRTUAL | vflag,
+                    b'5' => FC_PUBLIC | FC_VIRTUAL | vflag | FC_FAR,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleCallingConvention
+    fn demangle_calling_convention(&mut self) -> Option<CallConv> {
+        // msvcrt: vectorcall (Q), clang's swift conventions (S, W) and unknown letters
+        // undecorate only where the calling convention doesn't print.
+        Some(match self.pop()? {
+            b'A' | b'B' => CallConv::Cdecl,
+            b'C' | b'D' => CallConv::Pascal,
+            b'E' | b'F' => CallConv::Thiscall,
+            b'G' | b'H' => CallConv::Stdcall,
+            b'I' | b'J' => CallConv::Fastcall,
+            b'M' | b'N' => CallConv::Clrcall,
+            b'O' | b'P' => CallConv::Eabi,
+            _ => CallConv::Unknown,
+        })
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleVariableStorageClass
+    fn demangle_variable_storage_class(&mut self) -> Option<StorageClass> {
+        Some(match self.pop()? {
+            b'0' => StorageClass::PrivateStatic,
+            b'1' => StorageClass::ProtectedStatic,
+            b'2' => StorageClass::PublicStatic,
+            b'3' => StorageClass::Global,
+            b'4' => StorageClass::FunctionLocalStatic,
+            _ => return None,
+        })
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleQualifiers
+    fn demangle_qualifiers(&mut self) -> Option<(u8, bool)> {
+        Some(match self.pop()? {
+            b'Q' => (Q_NONE, true),
+            b'R' => (Q_CONST, true),
+            b'S' => (Q_VOLATILE, true),
+            b'T' => (Q_CONST | Q_VOLATILE, true),
+            b'A' => (Q_NONE, false),
+            b'B' => (Q_CONST, false),
+            b'C' => (Q_VOLATILE, false),
+            b'D' => (Q_CONST | Q_VOLATILE, false),
+            _ => return None,
+        })
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleType
+    fn demangle_type(&mut self, qmm: Qmm) -> Option<Id> {
+        self.demangle_type_ex(qmm, false)
+    }
+
+    /// `allow_array`: msvcrt takes an array only as a pointer's pointee or a `$$B` argument.
+    fn demangle_type_ex(&mut self, qmm: Qmm, allow_array: bool) -> Option<Id> {
+        self.enter()?;
+        let r = self.demangle_type_inner(qmm, allow_array);
+        self.leave();
+        r
+    }
+
+    fn demangle_type_inner(&mut self, qmm: Qmm, allow_array: bool) -> Option<Id> {
+        let mut quals = Q_NONE;
+        match qmm {
+            Qmm::Mangle => quals = self.demangle_qualifiers()?.0,
+            Qmm::Result => {
+                if self.consume(b'?') {
+                    quals = self.demangle_qualifiers()?.0;
+                }
+            }
+            Qmm::Drop => {}
+        }
+        if self.rest.is_empty() {
+            return None;
+        }
+        let ty = if is_tag_type(self.rest) {
+            self.demangle_class_type()?
+        } else if is_pointer_type(self.rest) {
+            if is_member_pointer(self.rest)? {
+                self.demangle_member_pointer_type()?
+            } else {
+                self.demangle_pointer_type()?
+            }
+        } else if self.starts(b"Y") {
+            if !allow_array {
+                return None;
+            }
+            self.demangle_array_type()?
+        } else if is_function_type(self.rest) {
+            if self.consume_str(b"$$A8@@") {
+                self.demangle_function_type(true)?
+            } else {
+                self.consume_str(b"$$A6");
+                self.demangle_function_type(false)?
+            }
+        } else if self.starts(b"?") {
+            // msvcrt: no custom types.
+            return None;
+        } else {
+            self.demangle_primitive_type()?
+        };
+        self.add_quals(ty, quals)?;
+        Some(ty)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleThrowSpecification
+    fn demangle_throw_specification(&mut self) -> Option<()> {
+        // msvcrt: no noexcept (`_E`).
+        if self.consume(b'Z') {
+            return Some(());
+        }
+        None
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleFunctionType
+    fn demangle_function_type(&mut self, has_this_quals: bool) -> Option<Id> {
+        let mut sig = Sig::default();
+        let mut quals = Q_NONE;
+        if has_this_quals {
+            quals = self.demangle_pointer_ext_qualifiers();
+            // msvcrt: no ref-qualified member functions (G, H).
+            if self.starts(b"G") || self.starts(b"H") {
+                return None;
+            }
+            quals |= self.demangle_qualifiers()?.0;
+        }
+        sig.cc = self.demangle_calling_convention()?;
+        if self.consume(b'@') {
+            sig.at_ret = true;
+        } else {
+            sig.ret = Some(self.demangle_type(Qmm::Result)?);
+        }
+        let (params, variadic) = self.demangle_function_parameter_list()?;
+        sig.params = params;
+        sig.variadic = variadic;
+        self.demangle_throw_specification()?;
+        let id = self.alloc(K::Signature(sig));
+        self.node_mut(id)?.quals = quals;
+        Some(id)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleFunctionEncoding
+    fn demangle_function_encoding(&mut self) -> Option<Id> {
+        // msvcrt: no $$J0 (extern "C").
+        let fc = self.demangle_function_class()?;
+        let mut thunk = None;
+        if fc & FC_STATIC_THIS_ADJUST != 0 {
+            thunk = Some(ThisAdjust {
+                static_offset: self.demangle_signed()? as u32,
+                ..ThisAdjust::default()
+            });
+        } else if fc & FC_VIRTUAL_THIS_ADJUST != 0 {
+            let mut t = ThisAdjust::default();
+            if fc & FC_VIRTUAL_THIS_ADJUST_EX != 0 {
+                t.vbptr_offset = self.demangle_signed()? as i32;
+                t.vboffset_offset = self.demangle_signed()? as i32;
+            }
+            t.vtordisp_offset = self.demangle_signed()? as i32;
+            t.static_offset = self.demangle_signed()? as u32;
+            thunk = Some(t);
+        }
+        let sig = if fc & FC_NO_PARAMETER_LIST != 0 {
+            self.alloc(K::Signature(Sig::default()))
+        } else {
+            let has_this_quals = fc & (FC_GLOBAL | FC_STATIC) == 0;
+            self.demangle_function_type(has_this_quals)?
+        };
+        let s = self.sig_mut(sig)?;
+        s.thunk = thunk;
+        s.fc = fc;
+        Some(self.symbol(None, Sym::Function { sig }))
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demanglePrimitiveType
+    fn demangle_primitive_type(&mut self) -> Option<Id> {
+        if self.consume_str(b"$$T") {
+            return Some(self.alloc(K::Primitive(Prim::Nullptr)));
+        }
+        let p = match self.pop()? {
+            b'X' => Prim::Void,
+            b'D' => Prim::Char,
+            b'C' => Prim::Schar,
+            b'E' => Prim::Uchar,
+            b'F' => Prim::Short,
+            b'G' => Prim::Ushort,
+            b'H' => Prim::Int,
+            b'I' => Prim::Uint,
+            b'J' => Prim::Long,
+            b'K' => Prim::Ulong,
+            b'M' => Prim::Float,
+            b'N' => Prim::Double,
+            b'O' => Prim::Ldouble,
+            b'_' => match self.pop()? {
+                b'N' => Prim::Bool,
+                b'J' => Prim::Int64,
+                b'K' => Prim::Uint64,
+                b'W' => Prim::Wchar,
+                b'Q' => Prim::Char8,
+                b'S' => Prim::Char16,
+                b'U' => Prim::Char32,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(self.alloc(K::Primitive(p)))
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleClassType
+    fn demangle_class_type(&mut self) -> Option<Id> {
+        let tag = match self.pop()? {
+            b'T' => TagKind::Union,
+            b'U' => TagKind::Struct,
+            b'V' => TagKind::Class,
+            b'W' => {
+                if !self.consume(b'4') {
+                    return None;
+                }
+                TagKind::Enum
+            }
+            _ => return None,
+        };
+        let name = self.demangle_fully_qualified_type_name()?;
+        Some(self.alloc(K::Tag { tag, name }))
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demanglePointerType
+    fn demangle_pointer_type(&mut self) -> Option<Id> {
+        let (mut quals, affinity) = self.demangle_pointer_cv_qualifiers()?;
+        let pointee = if self.consume(b'6') {
+            self.demangle_function_type(false)?
+        } else {
+            quals |= self.demangle_pointer_ext_qualifiers();
+            self.demangle_type_ex(Qmm::Mangle, true)?
+        };
+        let id = self.alloc(K::Pointer {
+            affinity,
+            class_parent: None,
+            pointee,
+        });
+        self.node_mut(id)?.quals = quals;
+        Some(id)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleMemberPointerType
+    fn demangle_member_pointer_type(&mut self) -> Option<Id> {
+        let (mut quals, affinity) = self.demangle_pointer_cv_qualifiers()?;
+        quals |= self.demangle_pointer_ext_qualifiers();
+        let (class_parent, pointee) = if self.consume(b'8') {
+            let cp = self.demangle_fully_qualified_type_name()?;
+            (cp, self.demangle_function_type(true)?)
+        } else {
+            let (pointee_quals, _) = self.demangle_qualifiers()?;
+            let cp = self.demangle_fully_qualified_type_name()?;
+            let p = self.demangle_type(Qmm::Drop)?;
+            self.node_mut(p)?.quals = pointee_quals;
+            (cp, p)
+        };
+        let id = self.alloc(K::Pointer {
+            affinity,
+            class_parent: Some(class_parent),
+            pointee,
+        });
+        self.node_mut(id)?.quals = quals;
+        Some(id)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demanglePointerExtQualifiers
+    fn demangle_pointer_ext_qualifiers(&mut self) -> u8 {
+        let mut q = Q_NONE;
+        if self.consume(b'E') {
+            q |= Q_POINTER64;
+        }
+        if self.consume(b'I') {
+            q |= Q_RESTRICT;
+        }
+        if self.consume(b'F') {
+            q |= Q_UNALIGNED;
+        }
+        q
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleArrayType
+    fn demangle_array_type(&mut self) -> Option<Id> {
+        if !self.consume(b'Y') {
+            return None;
+        }
+        let (rank, negative) = self.demangle_number()?;
+        if negative || rank == 0 {
+            return None;
+        }
+        let mut dims = Vec::new();
+        for _ in 0..rank {
+            let (d, negative) = self.demangle_number()?;
+            if negative {
+                return None;
+            }
+            dims.push(d);
+        }
+        let mut quals = Q_NONE;
+        if self.consume_str(b"$$C") {
+            let (q, is_member) = self.demangle_qualifiers()?;
+            if is_member {
+                return None;
+            }
+            quals = q;
+        }
+        let elem = self.demangle_type(Qmm::Drop)?;
+        let id = self.alloc(K::Array { dims, elem });
+        self.node_mut(id)?.quals = quals;
+        Some(id)
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleFunctionParameterList
+    fn demangle_function_parameter_list(&mut self) -> Option<(Option<Vec<Id>>, bool)> {
+        if self.consume(b'X') {
+            return Some((None, false));
+        }
+        let mut params = Vec::new();
+        while !self.starts(b"@") && !self.starts(b"Z") {
+            if let Some(c @ b'0'..=b'9') = self.front() {
+                let n = usize::from(c.wrapping_sub(b'0'));
+                let p = *self.backrefs.function_params.get(n)?;
+                self.pop();
+                params.push(p);
+                continue;
+            }
+            if self.rest.is_empty() {
+                return None;
+            }
+            let old = self.rest.len();
+            let tn = self.demangle_type(Qmm::Drop)?;
+            params.push(tn);
+            let consumed = old.saturating_sub(self.rest.len());
+            if self.backrefs.function_params.len() < BACKREF_MAX && consumed > 1 {
+                self.backrefs.function_params.push(tn);
+            }
+        }
+        if self.consume(b'@') {
+            return Some((Some(params), false));
+        }
+        if self.consume(b'Z') {
+            return Some((Some(params), true));
+        }
+        None
+    }
+
+    // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleTemplateParameterList
+    fn demangle_template_parameter_list(&mut self) -> Option<Vec<Id>> {
+        let mut params = Vec::new();
+        while !self.starts(b"@") {
+            if self.rest.is_empty() {
+                return None;
+            }
+            // msvcrt: `$$V` (an empty pack) but not `$S`; `$$Z` and `$$$V` are skipped as LLVM
+            // does (msvcrt prints something odd for them: a known difference).
+            if self.consume_str(b"$$V") || self.consume_str(b"$$$V") || self.consume_str(b"$$Z") {
+                continue;
+            }
+            // msvcrt: no `$M` (auto), `$$Y` (alias), `$S`, or symbols as arguments (`$1`, `$H`,
+            // `$I`, `$J`, `$E`).
+            const UNSUPPORTED: [&[u8]; 8] =
+                [b"$M", b"$$Y", b"$S", b"$1", b"$H", b"$I", b"$J", b"$E"];
+            if UNSUPPORTED.iter().any(|p| self.starts(p)) {
+                return None;
+            }
+            let n = if self.consume_str(b"$$B") {
+                self.demangle_type_ex(Qmm::Drop, true)?
+            } else if self.consume_str(b"$$C") {
+                self.demangle_type(Qmm::Mangle)?
+            } else if self.starts(b"$F") || self.starts(b"$G") {
+                self.consume(b'$');
+                let spec = self.pop()?;
+                let count = if spec == b'G' { 3 } else { 2 };
+                let mut offsets = Vec::new();
+                for _ in 0..count {
+                    offsets.push(self.demangle_signed()?);
+                }
+                self.alloc(K::TemplateParameterReference { offsets })
+            } else if self.consume_str(b"$0") {
+                let (value, negative) = self.demangle_number()?;
+                self.alloc(K::IntegerLiteral { value, negative })
+            } else {
+                self.demangle_type(Qmm::Drop)?
+            };
+            params.push(n);
+        }
+        self.consume(b'@');
+        Some(params)
     }
 }
 
-// provenance: wine-port dlls/msvcrt/undname.c symbol_demangle (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c symbol_demangle (one-character operator codes)
-fn simple_operator(c: u8) -> Option<&'static str> {
-    Some(match c {
-        b'2' => "operator new",
-        b'3' => "operator delete",
-        b'4' => "operator=",
-        b'5' => "operator>>",
-        b'6' => "operator<<",
-        b'7' => "operator!",
-        b'8' => "operator==",
-        b'9' => "operator!=",
-        b'A' => "operator[]",
-        b'C' => "operator->",
-        b'D' => "operator*",
-        b'E' => "operator++",
-        b'F' => "operator--",
-        b'G' => "operator-",
-        b'H' => "operator+",
-        b'I' => "operator&",
-        b'J' => "operator->*",
-        b'K' => "operator/",
-        b'L' => "operator%",
-        b'M' => "operator<",
-        b'N' => "operator<=",
-        b'O' => "operator>",
-        b'P' => "operator>=",
-        b'Q' => "operator,",
-        b'R' => "operator()",
-        b'S' => "operator~",
-        b'T' => "operator^",
-        b'U' => "operator|",
-        b'V' => "operator&&",
-        b'W' => "operator||",
-        b'X' => "operator*=",
-        b'Y' => "operator+=",
-        b'Z' => "operator-=",
-        _ => return None,
-    })
+const NBB_NONE: u8 = 0;
+const NBB_TEMPLATE: u8 = 1 << 0;
+const NBB_SIMPLE: u8 = 1 << 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Qmm {
+    Drop,
+    Mangle,
+    Result,
 }
 
-// provenance: wine-port dlls/msvcrt/undname.c symbol_demangle (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/undname.c symbol_demangle ('_' + one-character operator codes)
-fn underscore_operator(c: u8) -> Option<&'static str> {
-    Some(match c {
-        b'0' => "operator/=",
-        b'1' => "operator%=",
-        b'2' => "operator>>=",
-        b'3' => "operator<<=",
-        b'4' => "operator&=",
-        b'5' => "operator|=",
-        b'6' => "operator^=",
-        b'7' => "`vftable'",
-        b'8' => "`vbtable'",
-        b'9' => "`vcall'",
-        b'A' => "`typeof'",
-        b'B' => "`local static guard'",
-        b'D' => "`vbase destructor'",
-        b'E' => "`vector deleting destructor'",
-        b'F' => "`default constructor closure'",
-        b'G' => "`scalar deleting destructor'",
-        b'H' => "`vector constructor iterator'",
-        b'I' => "`vector destructor iterator'",
-        b'J' => "`vector vbase constructor iterator'",
-        b'K' => "`virtual displacement map'",
-        b'L' => "`eh vector constructor iterator'",
-        b'M' => "`eh vector destructor iterator'",
-        b'N' => "`eh vector vbase constructor iterator'",
-        b'O' => "`copy constructor closure'",
-        b'S' => "`local vftable'",
-        b'T' => "`local vftable constructor closure'",
-        b'U' => "operator new[]",
-        b'V' => "operator delete[]",
-        b'X' => "`placement delete closure'",
-        b'Y' => "`placement delete[] closure'",
-        _ => return None,
-    })
+// ---- printer: msvcrt's format (written for this file from Wine 12's output; not LLVM's) ----
+
+/// A type's text around the declarator: `left` <name> `right`, as `int (*` x `)[4]`. `open`: the
+/// left part ends inside the parentheses of a function or array pointer.
+#[derive(Default)]
+struct T {
+    left: Vec<u8>,
+    right: Vec<u8>,
+    open: bool,
 }
 
-// provenance: wine-data dlls/msvcrt/tests/cpp.c test_demangle test_demangle_datatype test_type_info, dlls/ucrtbase/tests test___unDName (LGPL-2.1-or-later)
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl T {
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    /// The type with no declarator: `int (*)[10]`, `int [3]`.
+    fn standalone(self) -> Vec<u8> {
+        let mut s = self.left;
+        if self.right.first() == Some(&b'[') {
+            s.push(b' ');
+        }
+        s.extend_from_slice(&self.right);
+        s
+    }
+}
 
-    fn und(m: &str, flags: u32) -> String {
-        String::from_utf8_lossy(&undname(m.as_bytes(), flags).unwrap_or_default()).into_owned()
+struct Printer<'d, 'a> {
+    d: &'d Demangler<'a>,
+    f: u32,
+    depth: Cell<u32>,
+    overflow: Cell<bool>,
+}
+
+impl<'d, 'a> Printer<'d, 'a> {
+    fn new(d: &'d Demangler<'a>, f: u32) -> Self {
+        Printer {
+            d,
+            f,
+            depth: Cell::new(0),
+            overflow: Cell::new(false),
+        }
     }
 
-    // provenance: wine-port dlls/msvcrt/tests/cpp.c test_demangle (LGPL-2.1-or-later)
-    // Wine: dlls/msvcrt/tests/cpp.c test_demangle. (in, out, broken-on-native, flags).
-    // `broken` is only accepted on native Windows (broken() is FALSE under Wine), so the
-    // expected value is always `out`. Wine's table has no entry 134.
-    #[rustfmt::skip]
-    const DEMANGLE: &[(&str, &str, Option<&str>, u32)] = &[
-            /* 0 */ ("??0bad_alloc@std@@QAE@ABV01@@Z", "public: __thiscall std::bad_alloc::bad_alloc(class std::bad_alloc const &)", Some("public: __thiscall std::bad_alloc::bad_alloc(class bad_alloc::bad_alloc const &)"), 0x0),
-            /* 1 */ ("??0bad_alloc@std@@QAE@PBD@Z", "public: __thiscall std::bad_alloc::bad_alloc(char const *)", None, 0x0),
-            /* 2 */ ("??0bad_cast@@AAE@PBQBD@Z", "private: __thiscall bad_cast::bad_cast(char const * const *)", None, 0x0),
-            /* 3 */ ("??0bad_cast@@QAE@ABQBD@Z", "public: __thiscall bad_cast::bad_cast(char const * const &)", None, 0x0),
-            /* 4 */ ("??0bad_cast@@QAE@ABV0@@Z", "public: __thiscall bad_cast::bad_cast(class bad_cast const &)", None, 0x0),
-            /* 5 */ ("??0bad_exception@std@@QAE@ABV01@@Z", "public: __thiscall std::bad_exception::bad_exception(class std::bad_exception const &)", Some("public: __thiscall std::bad_exception::bad_exception(class bad_exception::bad_exception const &)"), 0x0),
-            /* 6 */ ("??0bad_exception@std@@QAE@PBD@Z", "public: __thiscall std::bad_exception::bad_exception(char const *)", None, 0x0),
-            /* 7 */ ("??0?$basic_filebuf@DU?$char_traits@D@std@@@std@@QAE@ABV01@@Z", "public: __thiscall std::basic_filebuf<char,struct std::char_traits<char> >::basic_filebuf<char,struct std::char_traits<char> >(class std::basic_filebuf<char,struct std::char_traits<char> > const &)", Some("public: __thiscall std::basic_filebuf<char,struct std::char_traits<char> >::basic_filebuf<char,struct std::char_traits<char> >(class basic_filebuf<char,struct std::char_traits<char> >::basic_filebuf<char,struct std::char_traits<char> > const &)"), 0x0),
-            /* 8 */ ("??0?$basic_filebuf@DU?$char_traits@D@std@@@std@@QAE@PAU_iobuf@@@Z", "public: __thiscall std::basic_filebuf<char,struct std::char_traits<char> >::basic_filebuf<char,struct std::char_traits<char> >(struct _iobuf *)", None, 0x0),
-            /* 9 */ ("??0?$basic_filebuf@DU?$char_traits@D@std@@@std@@QAE@W4_Uninitialized@1@@Z", "public: __thiscall std::basic_filebuf<char,struct std::char_traits<char> >::basic_filebuf<char,struct std::char_traits<char> >(enum std::_Uninitialized)", Some("public: __thiscall std::basic_filebuf<char,struct std::char_traits<char> >::basic_filebuf<char,struct std::char_traits<char> >(enum basic_filebuf<char,struct std::char_traits<char> >::_Uninitialized)"), 0x0),
-            /* 10 */ ("??0?$basic_filebuf@GU?$char_traits@G@std@@@std@@QAE@ABV01@@Z", "public: __thiscall std::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >(class std::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> > const &)", Some("public: __thiscall std::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >(class basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> > const &)"), 0x0),
-            /* 11 */ ("??0?$basic_filebuf@GU?$char_traits@G@std@@@std@@QAE@PAU_iobuf@@@Z", "public: __thiscall std::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >(struct _iobuf *)", None, 0x0),
-            /* 12 */ ("??0?$basic_filebuf@GU?$char_traits@G@std@@@std@@QAE@W4_Uninitialized@1@@Z", "public: __thiscall std::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >(enum std::_Uninitialized)", Some("public: __thiscall std::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >(enum basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >::_Uninitialized)"), 0x0),
-            /* 13 */ ("??0?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@ABV01@@Z", "public: __thiscall std::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >(class std::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> > const &)", Some("public: __thiscall std::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >(class basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> > const &)"), 0x0),
-            /* 14 */ ("??0?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@ABV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@1@H@Z", "public: __thiscall std::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >(class std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> > const &,int)", Some("public: __thiscall std::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >(class basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >::basic_string<char,struct std::char_traits<char>,class std::allocator<char> > const &,int)"), 0x0),
-            /* 15 */ ("??0?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@H@Z", "public: __thiscall std::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >(int)", None, 0x0),
-            /* 16 */ ("??0?$basic_stringstream@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QAE@ABV01@@Z", "public: __thiscall std::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >(class std::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &)", Some("public: __thiscall std::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >(class basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &)"), 0x0),
-            /* 17 */ ("??0?$basic_stringstream@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QAE@ABV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@1@H@Z", "public: __thiscall std::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >(class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &,int)", Some("public: __thiscall std::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >(class basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &,int)"), 0x0),
-            /* 18 */ ("??0?$basic_stringstream@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QAE@H@Z", "public: __thiscall std::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >(int)", None, 0x0),
-            /* 19 */ ("??0?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QAE@ABV_Locinfo@1@I@Z", "public: __thiscall std::num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >::num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >(class std::_Locinfo const &,unsigned int)", Some("public: __thiscall std::num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >::num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >(class num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >::_Locinfo const &,unsigned int)"), 0x0),
-            /* 20 */ ("??0?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QAE@I@Z", "public: __thiscall std::num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >::num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >(unsigned int)", None, 0x0),
-            /* 21 */ ("??0?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QAE@ABV_Locinfo@1@I@Z", "public: __thiscall std::num_get<unsigned short,class std::istreambuf_iterator<unsigned short,struct std::char_traits<unsigned short> > >::num_get<unsigned short,class std::istreambuf_iterator<unsigned short,struct std::char_traits<unsigned short> > >(class std::_Locinfo const &,unsigned int)", Some("public: __thiscall std::num_get<unsigned short,class std::istreambuf_iterator<unsigned short,struct std::char_traits<unsigned short> > >::num_get<unsigned short,class std::istreambuf_iterator<unsigned short,struct std::char_traits<unsigned short> > >(class num_get<unsigned short,class std::istreambuf_iterator<unsigned short,struct std::char_traits<unsigned short> > >::_Locinfo const &,unsigned int)"), 0x0),
-            /* 22 */ ("??0?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QAE@I@Z", "public: __thiscall std::num_get<unsigned short,class std::istreambuf_iterator<unsigned short,struct std::char_traits<unsigned short> > >::num_get<unsigned short,class std::istreambuf_iterator<unsigned short,struct std::char_traits<unsigned short> > >(unsigned int)", None, 0x0),
-            /* 23 */ ("??0streambuf@@QAE@ABV0@@Z", "public: __thiscall streambuf::streambuf(class streambuf const &)", None, 0x0),
-            /* 24 */ ("??0strstreambuf@@QAE@ABV0@@Z", "public: __thiscall strstreambuf::strstreambuf(class strstreambuf const &)", None, 0x0),
-            /* 25 */ ("??0strstreambuf@@QAE@H@Z", "public: __thiscall strstreambuf::strstreambuf(int)", None, 0x0),
-            /* 26 */ ("??0strstreambuf@@QAE@Q6APAXJ@ZS6AXPAX@Z@Z", "public: __thiscall strstreambuf::strstreambuf(void * (__cdecl*const)(long),void (__cdecl*const volatile)(void *))", None, 0x0),
-            /* 27 */ ("??0strstreambuf@@QAE@PADH0@Z", "public: __thiscall strstreambuf::strstreambuf(char *,int,char *)", None, 0x0),
-            /* 28 */ ("??0strstreambuf@@QAE@PAEH0@Z", "public: __thiscall strstreambuf::strstreambuf(unsigned char *,int,unsigned char *)", None, 0x0),
-            /* 29 */ ("??0strstreambuf@@QAE@XZ", "public: __thiscall strstreambuf::strstreambuf(void)", None, 0x0),
-            /* 30 */ ("??1__non_rtti_object@std@@UAE@XZ", "public: virtual __thiscall std::__non_rtti_object::~__non_rtti_object(void)", None, 0x0),
-            /* 31 */ ("??1__non_rtti_object@@UAE@XZ", "public: virtual __thiscall __non_rtti_object::~__non_rtti_object(void)", None, 0x0),
-            /* 32 */ ("??1?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@UAE@XZ", "public: virtual __thiscall std::num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >::~num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >(void)", None, 0x0),
-            /* 33 */ ("??1?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@UAE@XZ", "public: virtual __thiscall std::num_get<unsigned short,class std::istreambuf_iterator<unsigned short,struct std::char_traits<unsigned short> > >::~num_get<unsigned short,class std::istreambuf_iterator<unsigned short,struct std::char_traits<unsigned short> > >(void)", None, 0x0),
-            /* 34 */ ("??4istream_withassign@@QAEAAV0@ABV0@@Z", "public: class istream_withassign & __thiscall istream_withassign::operator=(class istream_withassign const &)", None, 0x0),
-            /* 35 */ ("??4istream_withassign@@QAEAAVistream@@ABV1@@Z", "public: class istream & __thiscall istream_withassign::operator=(class istream const &)", None, 0x0),
-            /* 36 */ ("??4istream_withassign@@QAEAAVistream@@PAVstreambuf@@@Z", "public: class istream & __thiscall istream_withassign::operator=(class streambuf *)", None, 0x0),
-            /* 37 */ ("??5std@@YAAAV?$basic_istream@DU?$char_traits@D@std@@@0@AAV10@AAC@Z", "class std::basic_istream<char,struct std::char_traits<char> > & __cdecl std::operator>>(class std::basic_istream<char,struct std::char_traits<char> > &,signed char &)", None, 0x0),
-            /* 38 */ ("??5std@@YAAAV?$basic_istream@DU?$char_traits@D@std@@@0@AAV10@AAD@Z", "class std::basic_istream<char,struct std::char_traits<char> > & __cdecl std::operator>>(class std::basic_istream<char,struct std::char_traits<char> > &,char &)", None, 0x0),
-            /* 39 */ ("??5std@@YAAAV?$basic_istream@DU?$char_traits@D@std@@@0@AAV10@AAE@Z", "class std::basic_istream<char,struct std::char_traits<char> > & __cdecl std::operator>>(class std::basic_istream<char,struct std::char_traits<char> > &,unsigned char &)", None, 0x0),
-            /* 40 */ ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QAEAAV01@P6AAAVios_base@1@AAV21@@Z@Z", "public: class std::basic_ostream<unsigned short,struct std::char_traits<unsigned short> > & __thiscall std::basic_ostream<unsigned short,struct std::char_traits<unsigned short> >::operator<<(class std::ios_base & (__cdecl*)(class std::ios_base &))", None, 0x0),
-            /* 41 */ ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QAEAAV01@PAV?$basic_streambuf@GU?$char_traits@G@std@@@1@@Z", "public: class std::basic_ostream<unsigned short,struct std::char_traits<unsigned short> > & __thiscall std::basic_ostream<unsigned short,struct std::char_traits<unsigned short> >::operator<<(class std::basic_streambuf<unsigned short,struct std::char_traits<unsigned short> > *)", None, 0x0),
-            /* 42 */ ("??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QAEAAV01@PBX@Z", "public: class std::basic_ostream<unsigned short,struct std::char_traits<unsigned short> > & __thiscall std::basic_ostream<unsigned short,struct std::char_traits<unsigned short> >::operator<<(void const *)", None, 0x0),
-            /* 43 */ ("??_8?$basic_fstream@DU?$char_traits@D@std@@@std@@7B?$basic_ostream@DU?$char_traits@D@std@@@1@@", "const std::basic_fstream<char,struct std::char_traits<char> >::`vbtable'{for `std::basic_ostream<char,struct std::char_traits<char> >'}", None, 0x0),
-            /* 44 */ ("??_8?$basic_fstream@GU?$char_traits@G@std@@@std@@7B?$basic_istream@GU?$char_traits@G@std@@@1@@", "const std::basic_fstream<unsigned short,struct std::char_traits<unsigned short> >::`vbtable'{for `std::basic_istream<unsigned short,struct std::char_traits<unsigned short> >'}", None, 0x0),
-            /* 45 */ ("??_8?$basic_fstream@GU?$char_traits@G@std@@@std@@7B?$basic_ostream@GU?$char_traits@G@std@@@1@@", "const std::basic_fstream<unsigned short,struct std::char_traits<unsigned short> >::`vbtable'{for `std::basic_ostream<unsigned short,struct std::char_traits<unsigned short> >'}", None, 0x0),
-            /* 46 */ ("??9std@@YA_NPBDABV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@0@@Z", "bool __cdecl std::operator!=(char const *,class std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> > const &)", None, 0x0),
-            /* 47 */ ("??9std@@YA_NPBGABV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@0@@Z", "bool __cdecl std::operator!=(unsigned short const *,class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &)", None, 0x0),
-            /* 48 */ ("??A?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAEAADI@Z", "public: char & __thiscall std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> >::operator[](unsigned int)", None, 0x0),
-            /* 49 */ ("??A?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QBEABDI@Z", "public: char const & __thiscall std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> >::operator[](unsigned int)const ", None, 0x0),
-            /* 50 */ ("??A?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QAEAAGI@Z", "public: unsigned short & __thiscall std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::operator[](unsigned int)", None, 0x0),
-            /* 51 */ ("??A?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QBEABGI@Z", "public: unsigned short const & __thiscall std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::operator[](unsigned int)const ", None, 0x0),
-            /* 52 */ ("?abs@std@@YAMABV?$complex@M@1@@Z", "float __cdecl std::abs(class std::complex<float> const &)", None, 0x0),
-            /* 53 */ ("?abs@std@@YANABV?$complex@N@1@@Z", "double __cdecl std::abs(class std::complex<double> const &)", None, 0x0),
-            /* 54 */ ("?abs@std@@YAOABV?$complex@O@1@@Z", "long double __cdecl std::abs(class std::complex<long double> const &)", None, 0x0),
-            /* 55 */ ("?cin@std@@3V?$basic_istream@DU?$char_traits@D@std@@@1@A", "class std::basic_istream<char,struct std::char_traits<char> > std::cin", None, 0x0),
-            /* 56 */ ("?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MBE?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AAVios_base@2@AAHAAG@Z", "protected: virtual class std::istreambuf_iterator<char,struct std::char_traits<char> > __thiscall std::num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >::do_get(class std::istreambuf_iterator<char,struct std::char_traits<char> >,class std::istreambuf_iterator<char,struct std::char_traits<char> >,class std::ios_base &,int &,unsigned short &)const ", None, 0x0),
-            /* 57 */ ("?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MBE?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AAVios_base@2@AAHAAI@Z", "protected: virtual class std::istreambuf_iterator<char,struct std::char_traits<char> > __thiscall std::num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >::do_get(class std::istreambuf_iterator<char,struct std::char_traits<char> >,class std::istreambuf_iterator<char,struct std::char_traits<char> >,class std::ios_base &,int &,unsigned int &)const ", None, 0x0),
-            /* 58 */ ("?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MBE?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AAVios_base@2@AAHAAJ@Z", "protected: virtual class std::istreambuf_iterator<char,struct std::char_traits<char> > __thiscall std::num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >::do_get(class std::istreambuf_iterator<char,struct std::char_traits<char> >,class std::istreambuf_iterator<char,struct std::char_traits<char> >,class std::ios_base &,int &,long &)const ", None, 0x0),
-            /* 59 */ ("?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MBE?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AAVios_base@2@AAHAAK@Z", "protected: virtual class std::istreambuf_iterator<char,struct std::char_traits<char> > __thiscall std::num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >::do_get(class std::istreambuf_iterator<char,struct std::char_traits<char> >,class std::istreambuf_iterator<char,struct std::char_traits<char> >,class std::ios_base &,int &,unsigned long &)const ", None, 0x0),
-            /* 60 */ ("?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MBE?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AAVios_base@2@AAHAAM@Z", "protected: virtual class std::istreambuf_iterator<char,struct std::char_traits<char> > __thiscall std::num_get<char,class std::istreambuf_iterator<char,struct std::char_traits<char> > >::do_get(class std::istreambuf_iterator<char,struct std::char_traits<char> >,class std::istreambuf_iterator<char,struct std::char_traits<char> >,class std::ios_base &,int &,float &)const ", None, 0x0),
-            /* 61 */ ("?_query_new_handler@@YAR6AHI@ZXZ", "int (__cdecl*__cdecl _query_new_handler(void))(unsigned int)", None, 0x0),
-            /* 62 */ ("?register_callback@ios_base@std@@QAEXP6AXW4event@12@AAV12@H@ZH@Z", "public: void __thiscall std::ios_base::register_callback(void (__cdecl*)(enum std::ios_base::event,class std::ios_base &,int),int)", None, 0x0),
-            /* 63 */ ("?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV12@JW4seekdir@ios_base@2@@Z", "public: class std::basic_istream<char,struct std::char_traits<char> > & __thiscall std::basic_istream<char,struct std::char_traits<char> >::seekg(long,enum std::ios_base::seekdir)", None, 0x0),
-            /* 64 */ ("?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV12@V?$fpos@H@2@@Z", "public: class std::basic_istream<char,struct std::char_traits<char> > & __thiscall std::basic_istream<char,struct std::char_traits<char> >::seekg(class std::fpos<int>)", None, 0x0),
-            /* 65 */ ("?seekg@?$basic_istream@GU?$char_traits@G@std@@@std@@QAEAAV12@JW4seekdir@ios_base@2@@Z", "public: class std::basic_istream<unsigned short,struct std::char_traits<unsigned short> > & __thiscall std::basic_istream<unsigned short,struct std::char_traits<unsigned short> >::seekg(long,enum std::ios_base::seekdir)", None, 0x0),
-            /* 66 */ ("?seekg@?$basic_istream@GU?$char_traits@G@std@@@std@@QAEAAV12@V?$fpos@H@2@@Z", "public: class std::basic_istream<unsigned short,struct std::char_traits<unsigned short> > & __thiscall std::basic_istream<unsigned short,struct std::char_traits<unsigned short> >::seekg(class std::fpos<int>)", None, 0x0),
-            /* 67 */ ("?seekoff@?$basic_filebuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@H@2@JW4seekdir@ios_base@2@H@Z", "protected: virtual class std::fpos<int> __thiscall std::basic_filebuf<char,struct std::char_traits<char> >::seekoff(long,enum std::ios_base::seekdir,int)", None, 0x0),
-            /* 68 */ ("?seekoff@?$basic_filebuf@GU?$char_traits@G@std@@@std@@MAE?AV?$fpos@H@2@JW4seekdir@ios_base@2@H@Z", "protected: virtual class std::fpos<int> __thiscall std::basic_filebuf<unsigned short,struct std::char_traits<unsigned short> >::seekoff(long,enum std::ios_base::seekdir,int)", None, 0x0),
-            /* 69 */ ("?set_new_handler@@YAP6AXXZP6AXXZ@Z", "void (__cdecl*__cdecl set_new_handler(void (__cdecl*)(void)))(void)", None, 0x0),
-            /* 70 */ ("?str@?$basic_istringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAEXABV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@@Z", "public: void __thiscall std::basic_istringstream<char,struct std::char_traits<char>,class std::allocator<char> >::str(class std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> > const &)", None, 0x0),
-            /* 71 */ ("?str@?$basic_istringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QBE?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@XZ", "public: class std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> > __thiscall std::basic_istringstream<char,struct std::char_traits<char>,class std::allocator<char> >::str(void)const ", None, 0x0),
-            /* 72 */ ("?str@?$basic_istringstream@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QAEXABV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@2@@Z", "public: void __thiscall std::basic_istringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::str(class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &)", None, 0x0),
-            /* 73 */ ("?str@?$basic_istringstream@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QBE?AV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@2@XZ", "public: class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > __thiscall std::basic_istringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::str(void)const ", None, 0x0),
-            /* 74 */ ("?str@?$basic_ostringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAEXABV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@@Z", "public: void __thiscall std::basic_ostringstream<char,struct std::char_traits<char>,class std::allocator<char> >::str(class std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> > const &)", None, 0x0),
-            /* 75 */ ("?str@?$basic_ostringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QBE?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@XZ", "public: class std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> > __thiscall std::basic_ostringstream<char,struct std::char_traits<char>,class std::allocator<char> >::str(void)const ", None, 0x0),
-            /* 76 */ ("?str@?$basic_ostringstream@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QAEXABV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@2@@Z", "public: void __thiscall std::basic_ostringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::str(class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &)", None, 0x0),
-            /* 77 */ ("?str@?$basic_ostringstream@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QBE?AV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@2@XZ", "public: class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > __thiscall std::basic_ostringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::str(void)const ", None, 0x0),
-            /* 78 */ ("?str@?$basic_stringbuf@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAEXABV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@@Z", "public: void __thiscall std::basic_stringbuf<char,struct std::char_traits<char>,class std::allocator<char> >::str(class std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> > const &)", None, 0x0),
-            /* 79 */ ("?str@?$basic_stringbuf@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QBE?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@XZ", "public: class std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> > __thiscall std::basic_stringbuf<char,struct std::char_traits<char>,class std::allocator<char> >::str(void)const ", None, 0x0),
-            /* 80 */ ("?str@?$basic_stringbuf@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QAEXABV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@2@@Z", "public: void __thiscall std::basic_stringbuf<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::str(class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &)", None, 0x0),
-            /* 81 */ ("?str@?$basic_stringbuf@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QBE?AV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@2@XZ", "public: class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > __thiscall std::basic_stringbuf<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::str(void)const ", None, 0x0),
-            /* 82 */ ("?str@?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAEXABV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@@Z", "public: void __thiscall std::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >::str(class std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> > const &)", None, 0x0),
-            /* 83 */ ("?str@?$basic_stringstream@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QBE?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@XZ", "public: class std::basic_string<char,struct std::char_traits<char>,class std::allocator<char> > __thiscall std::basic_stringstream<char,struct std::char_traits<char>,class std::allocator<char> >::str(void)const ", None, 0x0),
-            /* 84 */ ("?str@?$basic_stringstream@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QAEXABV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@2@@Z", "public: void __thiscall std::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::str(class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > const &)", None, 0x0),
-            /* 85 */ ("?str@?$basic_stringstream@GU?$char_traits@G@std@@V?$allocator@G@2@@std@@QBE?AV?$basic_string@GU?$char_traits@G@std@@V?$allocator@G@2@@2@XZ", "public: class std::basic_string<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> > __thiscall std::basic_stringstream<unsigned short,struct std::char_traits<unsigned short>,class std::allocator<unsigned short> >::str(void)const ", None, 0x0),
-            /* 86 */ ("?_Sync@ios_base@std@@0_NA", "private: static bool std::ios_base::_Sync", None, 0x0),
-            /* 87 */ ("??_U@YAPAXI@Z", "void * __cdecl operator new[](unsigned int)", None, 0x0),
-            /* 88 */ ("??_V@YAXPAX@Z", "void __cdecl operator delete[](void *)", None, 0x0),
-            /* 89 */ ("??X?$_Complex_base@M@std@@QAEAAV01@ABM@Z", "public: class std::_Complex_base<float> & __thiscall std::_Complex_base<float>::operator*=(float const &)", None, 0x0),
-            /* 90 */ ("??Xstd@@YAAAV?$complex@M@0@AAV10@ABV10@@Z", "class std::complex<float> & __cdecl std::operator*=(class std::complex<float> &,class std::complex<float> const &)", None, 0x0),
-            /* 91 */ ("?aaa@@YAHAAUbbb@@@Z", "int __cdecl aaa(struct bbb &)", None, 0x0),
-            /* 92 */ ("?aaa@@YAHBAUbbb@@@Z", "int __cdecl aaa(struct bbb & volatile)", None, 0x0),
-            /* 93 */ ("?aaa@@YAHPAUbbb@@@Z", "int __cdecl aaa(struct bbb *)", None, 0x0),
-            /* 94 */ ("?aaa@@YAHQAUbbb@@@Z", "int __cdecl aaa(struct bbb * const)", None, 0x0),
-            /* 95 */ ("?aaa@@YAHRAUbbb@@@Z", "int __cdecl aaa(struct bbb * volatile)", None, 0x0),
-            /* 96 */ ("?aaa@@YAHSAUbbb@@@Z", "int __cdecl aaa(struct bbb * const volatile)", None, 0x0),
-            /* 97 */ ("??0aa.a@@QAE@XZ", "??0aa.a@@QAE@XZ", None, 0x0),
-            /* 98 */ ("??0aa$_3a@@QAE@XZ", "public: __thiscall aa$_3a::aa$_3a(void)", None, 0x0),
-            /* 99 */ ("??2?$aaa@AAUbbb@@AAUccc@@AAU2@@ddd@1eee@2@QAEHXZ", "public: int __thiscall eee::eee::ddd::ddd::aaa<struct bbb &,struct ccc &,struct ccc &>::operator new(void)", None, 0x0),
-            /* 100 */ ("?pSW@@3P6GHKPAX0PAU_tagSTACKFRAME@@0P6GH0K0KPAK@ZP6GPAX0K@ZP6GK0K@ZP6GK00PAU_tagADDRESS@@@Z@ZA", "int (__stdcall* pSW)(unsigned long,void *,void *,struct _tagSTACKFRAME *,void *,int (__stdcall*)(void *,unsigned long,void *,unsigned long,unsigned long *),void * (__stdcall*)(void *,unsigned long),unsigned long (__stdcall*)(void *,unsigned long),unsigned long (__stdcall*)(void *,void *,struct _tagADDRESS *))", None, 0x0),
-            /* 101 */ ("?$_aaa@Vbbb@@", "_aaa<class bbb>", None, 0x0),
-            /* 102 */ ("?$aaa@Vbbb@ccc@@Vddd@2@", "aaa<class ccc::bbb,class ccc::ddd>", None, 0x0),
-            /* 103 */ ("??0?$Foo@P6GHPAX0@Z@@QAE@PAD@Z", "public: __thiscall Foo<int (__stdcall*)(void *,void *)>::Foo<int (__stdcall*)(void *,void *)>(char *)", None, 0x0),
-            /* 104 */ ("??0?$Foo@P6GHPAX0@Z@@QAE@PAD@Z", "__thiscall Foo<int (__stdcall*)(void *,void *)>::Foo<int (__stdcall*)(void *,void *)>(char *)", None, 0x880),
-            /* 105 */ ("?Qux@Bar@@0PAP6AHPAV1@AAH1PAH@ZA", "private: static int (__cdecl** Bar::Qux)(class Bar *,int &,int &,int *)", None, 0x0),
-            /* 106 */ ("?Qux@Bar@@0PAP6AHPAV1@AAH1PAH@ZA", "Bar::Qux", None, 0x1800),
-            /* 107 */ ("?$AAA@$DBAB@", "AAA<`template-parameter257'>", None, 0x0),
-            /* 108 */ ("?$AAA@?C@", "AAA<`template-parameter-2'>", None, 0x0),
-            /* 109 */ ("?$AAA@PAUBBB@@", "AAA<struct BBB *>", None, 0x0),
-            /* 110 */ ("??$ccccc@PAVaaa@@@bar@bb@foo@@DGPAV0@PAV0@PAVee@@IPAPAVaaa@@1@Z", "private: static class bar * __stdcall foo::bb::bar::ccccc<class aaa *>(class bar *,class ee *,unsigned int,class aaa * *,class ee *)", Some("??$ccccc@PAVaaa@@@bar@bb@foo@@DGPAV0@PAV0@PAVee@@IPAPAVaaa@@1@Z"), 0x0),
-            /* 111 */ ("?f@T@@QAEHQCY1BE@BO@D@Z", "public: int __thiscall T::f(char (volatile * const)[20][30])", None, 0x0),
-            /* 112 */ ("?f@T@@QAEHQAY2BE@BO@CI@D@Z", "public: int __thiscall T::f(char (* const)[20][30][40])", None, 0x0),
-            /* 113 */ ("?f@T@@QAEHQAY1BE@BO@$$CBD@Z", "public: int __thiscall T::f(char const (* const)[20][30])", None, 0x0),
-            /* 114 */ ("??0?$Foo@U?$vector_c@H$00$01$0?1$0A@$0A@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@$0HPPPPPPP@@mpl@boost@@@@QAE@XZ", "public: __thiscall Foo<struct boost::mpl::vector_c<int,1,2,-2,0,0,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647> >::Foo<struct boost::mpl::vector_c<int,1,2,-2,0,0,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647,2147483647> >(void)", None, 0x0),
-            /* 115 */ ("?swprintf@@YAHPAGIPBGZZ", "int __cdecl swprintf(unsigned short *,unsigned int,unsigned short const *,...)", None, 0x0),
-            /* 116 */ ("?vswprintf@@YAHPAGIPBGPAD@Z", "int __cdecl vswprintf(unsigned short *,unsigned int,unsigned short const *,char *)", None, 0x0),
-            /* 117 */ ("?vswprintf@@YAHPA_WIPB_WPAD@Z", "int __cdecl vswprintf(wchar_t *,unsigned int,wchar_t const *,char *)", None, 0x0),
-            /* 118 */ ("?swprintf@@YAHPA_WIPB_WZZ", "int __cdecl swprintf(wchar_t *,unsigned int,wchar_t const *,...)", None, 0x0),
-            /* 119 */ ("??Xstd@@YAAEAV?$complex@M@0@AEAV10@AEBV10@@Z", "class std::complex<float> & __ptr64 __cdecl std::operator*=(class std::complex<float> & __ptr64,class std::complex<float> const & __ptr64)", None, 0x0),
-            /* 120 */ ("?_Doraise@bad_cast@std@@MEBAXXZ", "protected: virtual void __cdecl std::bad_cast::_Doraise(void)const __ptr64", None, 0x0),
-            /* 121 */ ("??$?DM@std@@YA?AV?$complex@M@0@ABMABV10@@Z", "class std::complex<float> __cdecl std::operator*<float>(float const &,class std::complex<float> const &)", Some("??$?DM@std@@YA?AV?$complex@M@0@ABMABV10@@Z"), 0x0),
-            /* 122 */ ("?_R2@?BN@???$_Fabs@N@std@@YANAEBV?$complex@N@1@PEAH@Z@4NB", "double const `double __cdecl std::_Fabs<double>(class std::complex<double> const & __ptr64,int * __ptr64)'::`29'::_R2", Some("?_R2@?BN@???$_Fabs@N@std@@YANAEBV?$complex@N@1@PEAH@Z@4NB"), 0x0),
-            /* 123 */ ("?vtordisp_thunk@std@@$4PPPPPPPM@3EAA_NXZ", "[thunk]:public: virtual bool __cdecl std::vtordisp_thunk`vtordisp{4294967292,4}' (void) __ptr64", Some("[thunk]:public: virtual bool __cdecl std::vtordisp_thunk`vtordisp{-4,4}' (void) __ptr64"), 0x0),
-            /* 124 */ ("??_9CView@@$BBII@AE", "[thunk]: __thiscall CView::`vcall'{392,{flat}}' }'", Some("[thunk]: __thiscall CView::`vcall'{392,{flat}}' "), 0x0),
-            /* 125 */ ("?_dispatch@_impl_Engine@SalomeApp@@$R4CE@BA@PPPPPPPM@7AE_NAAVomniCallHandle@@@Z", "[thunk]:public: virtual bool __thiscall SalomeApp::_impl_Engine::_dispatch`vtordispex{36,16,4294967292,8}' (class omniCallHandle &)", Some("?_dispatch@_impl_Engine@SalomeApp@@$R4CE@BA@PPPPPPPM@7AE_NAAVomniCallHandle@@@Z"), 0x0),
-            /* 126 */ ("?_Doraise@bad_cast@std@@MEBAXXZ", "protected: virtual void __cdecl std::bad_cast::_Doraise(void)", None, 0x60),
-            /* 127 */ ("??Xstd@@YAAEAV?$complex@M@0@AEAV10@AEBV10@@Z", "class std::complex<float> & ptr64 cdecl std::operator*=(class std::complex<float> & ptr64,class std::complex<float> const & ptr64)", None, 0x1),
-            /* 128 */ ("??Xstd@@YAAEAV?$complex@M@0@AEAV10@AEBV10@@Z", "class std::complex<float> & std::operator*=(class std::complex<float> &,class std::complex<float> const &)", Some("??Xstd@@YAAEAV?$complex@M@0@AEAV10@AEBV10@@Z"), 0x2),
-            /* 129 */ ("??$run@XVTask_Render_Preview@@@QtConcurrent@@YA?AV?$QFuture@X@@PEAVTask_Render_Preview@@P82@EAAXXZ@Z", "class QFuture<void> __cdecl QtConcurrent::run<void,class Task_Render_Preview>(class Task_Render_Preview * __ptr64,void (__cdecl Task_Render_Preview::*)(void) __ptr64)", Some("??$run@XVTask_Render_Preview@@@QtConcurrent@@YA?AV?$QFuture@X@@PEAVTask_Render_Preview@@P82@EAAXXZ@Z"), 0x0),
-            /* 130 */ ("??_E?$TStrArray@$$BY0BAA@D$0BA@@@UAEPAXI@Z", "public: virtual void * __thiscall TStrArray<char [256],16>::`vector deleting destructor'(unsigned int)", None, 0x0),
-            /* 131 */ ("??_R0?AVCC@DD@@@8", "class DD::CC `RTTI Type Descriptor'", None, 0x0),
-            /* 132 */ ("??$meth@FD@DD@CC@@QAE_NK@Z", "public: bool __thiscall CC::DD::meth<short,char>(unsigned long)", None, 0x0),
-            /* 133 */ ("?func@@YAXPIFAH@Z", "void __cdecl func(int __unaligned * __restrict)", None, 0x0),
-            /* 135 */ ("?x@@3PAY02HA", "int (* x)[3]", None, 0x0),
-            /* 136 */ ("?Qux@Bar@@0PAPAP6AHPAV1@AAH1PAH@ZA", "private: static int (__cdecl** * Bar::Qux)(class Bar *,int &,int &,int *)", None, 0x0),
-            /* 137 */ ("?x@@3PAW4myenum@@A", "enum myenum * x", None, 0x0),
-            /* 138 */ ("?pfunc@@3PAY0E@P6AXF@ZA", "void (__cdecl*(* pfunc)[4])(short)", None, 0x0),
-            /* 139 */ ("??$?0AEAVzzz@BB4@AA@@AEAV012@$0A@@?$pair@Vzzz@BB4@AA@@V123@@std@@QEAA@AEAVzzz@BB4@AA@@0@Z", "public: __cdecl std::pair<class AA::BB4::zzz,class AA::BB4::zzz>::pair<class AA::BB4::zzz,class AA::BB4::zzz><class AA::BB4::zzz & __ptr64,class AA::BB4::zzz & __ptr64,0>(class AA::BB4::zzz & __ptr64,class AA::BB4::zzz & __ptr64) __ptr64", None, 0x0),
-            /* 140 */ ("??$?BH@?$foo@N@@QEAAHXZ", "public: __cdecl foo<double>::operator<int> int(void) __ptr64", None, 0x0),
-            /* 141 */ ("??Bcastop@@QAEHXZ", "public: __thiscall castop::operator int(void)", None, 0x0),
-            /* 142 */ ("??Bcastop@@QAE?BHXZ", "public: __thiscall castop::operator int const (void)", None, 0x0),
-            /* 143 */ ("?pfield@@3PTAA@@DT1@", "char const volatile AA::* const volatile pfield", None, 0x0),
-            /* 144 */ ("?ptititi1@@3PEQtititi@@IEQ1@", "unsigned int tititi::* __ptr64 __ptr64 ptititi1", None, 0x0),
-            /* 145 */ ("?ptititi2@@3PERtititi@@IER1@", "unsigned int const tititi::* __ptr64 const __ptr64 ptititi2", None, 0x0),
-            /* 146 */ ("?ptititi3@@3PEStititi@@IES1@", "unsigned int volatile tititi::* __ptr64 volatile __ptr64 ptititi3", None, 0x0),
-            /* 147 */ ("?ptititi4@@3PETtititi@@IET1@", "unsigned int const volatile tititi::* __ptr64 const volatile __ptr64 ptititi4", None, 0x0),
-            /* 148 */ ("?ptititi4v@@3RETtititi@@IET1@", "unsigned int const volatile tititi::* __ptr64 const volatile __ptr64 ptititi4v", None, 0x0),
-            /* 149 */ ("?meth@AAA@@QFCEXXZ", "public: void __thiscall AAA::meth(void)volatile __unaligned ", None, 0x0),
-            /* 150 */ ("?RegisterModuleUninitializer@<CrtImplementationDetails>@@YAXP$AAVEventHandler@System@@@Z", "void __cdecl <CrtImplementationDetails>::RegisterModuleUninitializer(class System::EventHandler ^)", None, 0x0),
-            /* 151 */ ("?RegisterModuleUninitializer@<CrtImplementationDetails>@@YAXBE$AAVEventHandler@System@@@Z", "void __cdecl <CrtImplementationDetails>::RegisterModuleUninitializer(class System::EventHandler % __ptr64 volatile)", None, 0x0),
-            /* 152 */ ("??$forward@AEAUFFIValue@?1??call@FFIFunctionBinder@@CAHPEAUlua_State@@@Z@@std@@YAAEAUFFIValue@?1??call@FFIFunctionBinder@@CAHPEAUxlua_State@@@Z@AEAU1?1??23@CAH0@Z@@Z", "struct `private: static int __cdecl FFIFunctionBinder::call(struct xlua_State * __ptr64)'::`2'::FFIValue & __ptr64 __cdecl std::forward<struct `private: static int __cdecl FFIFunctionBinder::call(struct lua_State * __ptr64)'::`2'::FFIValue & __ptr64>(struct `private: static int __cdecl FFIFunctionBinder::call(struct xlua_State * __ptr64)'::`2'::FFIValue & __ptr64)", None, 0x0),
-            /* 153 */ ("?$AAA@XX", "AAA<void,void>", None, 0x0),
-            /* 154 */ ("?$AAA@", "AAA<>", None, 0x0),
-    ];
+    fn finish(&self, s: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        let s = s?;
+        if self.overflow.get() || s.len() > MAX_OUTPUT {
+            return None;
+        }
+        Some(s)
+    }
 
-    #[test]
-    fn wine_test_demangle() {
-        let mut failures = Vec::new();
-        for (i, &(inp, out, _broken, flags)) in DEMANGLE.iter().enumerate() {
-            let got = und(inp, flags);
-            if got != out {
-                failures.push(format!(
-                    "#{i} {inp:?} flags {flags:#x}\n  got  {got:?}\n  want {out:?}"
-                ));
+    fn has(&self, flag: u32) -> bool {
+        self.f & flag != 0
+    }
+
+    /// Guards one level of recursion; None past the depth or output limit.
+    fn enter(&self) -> Option<DepthGuard<'_>> {
+        let d = self.depth.get();
+        if d >= MAX_PRINT_DEPTH || self.overflow.get() {
+            self.overflow.set(true);
+            return None;
+        }
+        self.depth.set(d.saturating_add(1));
+        Some(DepthGuard(&self.depth))
+    }
+
+    fn check(&self, v: &[u8]) -> Option<()> {
+        if v.len() > MAX_OUTPUT {
+            self.overflow.set(true);
+            return None;
+        }
+        Some(())
+    }
+
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    /// A Microsoft keyword, without its leading underscores under NO_LEADING_UNDERSCORES.
+    fn kw(&self, s: &'static str) -> &'static str {
+        if self.has(UNDNAME_NO_LEADING_UNDERSCORES) {
+            s.trim_start_matches('_')
+        } else {
+            s
+        }
+    }
+
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    /// A calling convention: `Ok(None)` when it doesn't print (NO_ALLOCATION_LANGUAGE drops only
+    /// the undecorated function's own), `Err` when it would print and can't.
+    fn calling_convention(&self, cc: CallConv, top: bool) -> Result<Option<&'static str>, ()> {
+        let hide = if top {
+            UNDNAME_NO_MS_KEYWORDS | UNDNAME_NO_ALLOCATION_LANGUAGE
+        } else {
+            UNDNAME_NO_MS_KEYWORDS
+        };
+        if self.has(hide) {
+            return Ok(None);
+        }
+        Ok(Some(self.kw(match cc {
+            CallConv::Cdecl => "__cdecl",
+            CallConv::Pascal => "__pascal",
+            CallConv::Thiscall => "__thiscall",
+            CallConv::Stdcall => "__stdcall",
+            CallConv::Fastcall => "__fastcall",
+            CallConv::Clrcall => "__clrcall",
+            CallConv::Eabi => "__eabi",
+            CallConv::Unknown => return Err(()),
+        })))
+    }
+
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    /// The extended (Microsoft keyword) qualifiers: `__ptr64`, `__restrict`.
+    fn ext_words(&self, q: u8) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.has(UNDNAME_NO_MS_KEYWORDS) {
+            return v;
+        }
+        if q & Q_POINTER64 != 0 {
+            v.push(self.kw("__ptr64"));
+        }
+        if q & Q_RESTRICT != 0 {
+            v.push(self.kw("__restrict"));
+        }
+        if q & Q_UNALIGNED != 0 {
+            v.push(self.kw("__unaligned"));
+        }
+        v
+    }
+
+    fn cv_words(q: u8) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if q & Q_CONST != 0 {
+            v.push("const");
+        }
+        if q & Q_VOLATILE != 0 {
+            v.push("volatile");
+        }
+        v
+    }
+
+    /// ` const volatile __ptr64`: each qualifier after a space.
+    fn flat_quals(&self, out: &mut Vec<u8>, q: u8) {
+        for w in Self::cv_words(q).into_iter().chain(self.ext_words(q)) {
+            out.push(b' ');
+            out.extend_from_slice(w.as_bytes());
+        }
+    }
+
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    /// A member function's own qualifiers after its `)`: `const `, `const volatile `, ` __ptr64`.
+    fn this_quals(&self, out: &mut Vec<u8>, q: u8, top: bool) {
+        if top && self.has(UNDNAME_NO_THISTYPE) {
+            return;
+        }
+        let mut s: Vec<u8> = Vec::new();
+        for w in Self::cv_words(q) {
+            s.extend_from_slice(w.as_bytes());
+            s.push(b' ');
+        }
+        for w in self.ext_words(q) {
+            if s.is_empty() {
+                s.push(b' ');
+            }
+            s.extend_from_slice(w.as_bytes());
+        }
+        out.extend_from_slice(&s);
+    }
+
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    fn ty(&self, id: Id) -> Option<T> {
+        let _g = self.enter()?;
+        let n = self.d.node(id)?;
+        let q = n.quals;
+        let mut t = T::default();
+        match &n.k {
+            K::Primitive(p) => {
+                t.left.extend_from_slice(primitive_name(*p).as_bytes());
+                self.flat_quals(&mut t.left, q & (Q_CONST | Q_VOLATILE));
+            }
+            K::Tag { tag, name } => {
+                if !self.has(UNDNAME_NAME_ONLY | UNDNAME_NO_COMPLEX_TYPE) {
+                    t.left.extend_from_slice(match tag {
+                        TagKind::Class => b"class ",
+                        TagKind::Struct => b"struct ",
+                        TagKind::Union => b"union ",
+                        TagKind::Enum => b"enum ",
+                    });
+                }
+                t.left.extend(self.name(*name)?);
+                self.flat_quals(&mut t.left, q & (Q_CONST | Q_VOLATILE));
+            }
+            K::Array { dims, elem } => {
+                let e = self.ty(*elem)?;
+                t.left = e.left;
+                self.flat_quals(&mut t.left, q & (Q_CONST | Q_VOLATILE));
+                self.dims(&mut t.right, dims);
+                t.right.extend(e.right);
+            }
+            K::Signature(sig) => {
+                let r = match sig.ret {
+                    Some(r) => self.ty(r)?,
+                    None => T::default(),
+                };
+                // `void __cdecl(int)`, and `void (int)` without the calling convention.
+                t.left = r.left;
+                t.left.push(b' ');
+                if let Some(cc) = self.calling_convention(sig.cc, false).ok()? {
+                    t.left.extend_from_slice(cc.as_bytes());
+                }
+                self.args(&mut t.right, sig)?;
+                self.this_quals(&mut t.right, q, false);
+                t.right.extend(r.right);
+            }
+            K::Pointer {
+                affinity,
+                class_parent,
+                pointee,
+            } => t = self.pointer(*affinity, *class_parent, *pointee, q)?,
+            _ => return None,
+        }
+        self.check(&t.left)?;
+        self.check(&t.right)?;
+        Some(t)
+    }
+
+    fn dims(&self, out: &mut Vec<u8>, dims: &[u64]) {
+        for d in dims {
+            out.push(b'[');
+            if *d != 0 {
+                let _ = write!(Str(out), "{d}");
+            }
+            out.push(b']');
+        }
+    }
+
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    fn pointer(&self, affinity: Affinity, class: Option<Id>, pointee: Id, q: u8) -> Option<T> {
+        let sym: &[u8] = match affinity {
+            Affinity::Pointer => b"*",
+            Affinity::Reference => b"&",
+            Affinity::RValueReference => b"&&",
+        };
+        let class = match class {
+            Some(c) => {
+                let mut v = self.name(c)?;
+                v.extend_from_slice(b"::");
+                Some(v)
+            }
+            None => None,
+        };
+        let pn = self.d.node(pointee)?;
+        let mut t = T::default();
+        // Inside the parentheses of a function or array pointer: `*const __ptr64`.
+        let paren_quals = |out: &mut Vec<u8>| {
+            for (i, w) in Self::cv_words(q).into_iter().enumerate() {
+                if i > 0 {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(w.as_bytes());
+            }
+            for w in self.ext_words(q) {
+                out.push(b' ');
+                out.extend_from_slice(w.as_bytes());
+            }
+        };
+        match &pn.k {
+            K::Signature(sig) => {
+                let r = match sig.ret {
+                    Some(r) => self.ty(r)?,
+                    None => T::default(),
+                };
+                t.left = r.left;
+                t.left.extend_from_slice(b" (");
+                if let Some(cc) = self.calling_convention(sig.cc, false).ok()? {
+                    t.left.extend_from_slice(cc.as_bytes());
+                }
+                if let Some(c) = class {
+                    t.left.push(b' ');
+                    t.left.extend(c);
+                }
+                t.left.extend_from_slice(sym);
+                paren_quals(&mut t.left);
+                t.right.push(b')');
+                self.args(&mut t.right, sig)?;
+                self.this_quals(&mut t.right, pn.quals, false);
+                t.right.extend(r.right);
+                t.open = true;
+            }
+            K::Array { dims, elem } => {
+                let e = self.ty(*elem)?;
+                t.left = e.left;
+                self.flat_quals(&mut t.left, pn.quals & (Q_CONST | Q_VOLATILE));
+                t.left.extend_from_slice(b" (");
+                if let Some(c) = class {
+                    t.left.extend(c);
+                }
+                t.left.extend_from_slice(sym);
+                paren_quals(&mut t.left);
+                t.right.push(b')');
+                self.dims(&mut t.right, dims);
+                t.right.extend(e.right);
+                t.open = true;
+            }
+            _ => {
+                let p = self.ty(pointee)?;
+                t.left = p.left;
+                if q & Q_UNALIGNED != 0 && !self.has(UNDNAME_NO_MS_KEYWORDS) {
+                    t.left.push(b' ');
+                    t.left.extend_from_slice(self.kw("__unaligned").as_bytes());
+                }
+                t.left.push(b' ');
+                if let Some(c) = class {
+                    t.left.extend(c);
+                }
+                t.left.extend_from_slice(sym);
+                self.flat_quals(&mut t.left, q & !Q_UNALIGNED);
+                t.right = p.right;
+                t.open = p.open;
             }
         }
-        assert!(
-            failures.is_empty(),
-            "{} of {} failed:\n{}",
-            failures.len(),
-            DEMANGLE.len(),
-            failures.join("\n")
-        );
+        Some(t)
     }
 
-    // provenance: wine-port dlls/msvcrt/tests/cpp.c test_demangle_datatype (LGPL-2.1-or-later)
-    // Wine: dlls/msvcrt/tests/cpp.c test_demangle_datatype, flags 0x2800
-    // (UNDNAME_NO_ARGUMENTS | UNDNAME_32_BIT_DECODE). (mangled, result, test_in_wine).
-    #[rustfmt::skip]
-    const DATATYPE: &[(&str, &str, bool)] = &[
-            ("BlaBla", " ?? ::Bla", false),
-            ("ABVVec4@ref2@dice@@", "class dice::ref2::Vec4 const &", true),
-            ("?AV?$CDB_GEN_BIG_ENUM_FLAG@W4CDB_WYSIWYG_BITS_ENUM@@$0H@@@", "class CDB_GEN_BIG_ENUM_FLAG<enum CDB_WYSIWYG_BITS_ENUM,7>", true),
-            ("?AV?$CDB_GEN_BIG_ENUM_FLAG@W4CDB_WYSIWYG_BITS_ENUM@@$0HO@@@", "class CDB_GEN_BIG_ENUM_FLAG<enum CDB_WYSIWYG_BITS_ENUM,126>", true),
-            ("?AV?$CDB_GEN_BIG_ENUM_FLAG@W4CDB_WYSIWYG_BITS_ENUM@@$0HOA@@@", "class CDB_GEN_BIG_ENUM_FLAG<enum CDB_WYSIWYG_BITS_ENUM,2016>", true),
-            ("?AV?$CDB_GEN_BIG_ENUM_FLAG@W4CDB_WYSIWYG_BITS_ENUM@@$0HOAA@@@", "class CDB_GEN_BIG_ENUM_FLAG<enum CDB_WYSIWYG_BITS_ENUM,32256>", true),
-            ("?AV?$CDB_GEN_BIG_ENUM_FLAG@W4CDB_WYSIWYG_BITS_ENUM@@$01@@@", "?AV?$CDB_GEN_BIG_ENUM_FLAG@W4CDB_WYSIWYG_BITS_ENUM@@$01@@@", false),
-            ("P8test@@AACXZ", "signed char (__cdecl test::*)(void)", true),
-            ("P8test@@BACXZ", "signed char (__cdecl test::*)(void)const ", true),
-    ];
-
-    #[test]
-    fn wine_test_demangle_datatype() {
-        let mut failures = Vec::new();
-        for &(m, want, in_wine) in DATATYPE {
-            let got = und(m, 0x2800);
-            if in_wine && got != want {
-                failures.push(format!("{m:?}: got {got:?} want {want:?}"));
-            }
-            // todo_wine_if(!test_in_wine): Wine fails these, i.e. differs from native.
-            if !in_wine && got == want {
-                failures.push(format!(
-                    "{m:?}: todo_wine entry unexpectedly matches native {want:?}"
-                ));
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    /// `(int,char)`, `(void)`, `(int,...)`, `(...)`.
+    fn args(&self, out: &mut Vec<u8>, sig: &Sig) -> Option<()> {
+        out.push(b'(');
+        match &sig.params {
+            None => out.extend_from_slice(b"void"),
+            Some(p) => {
+                for (i, &id) in p.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    out.extend(self.ty(id)?.standalone());
+                }
+                if sig.variadic {
+                    if !p.is_empty() {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(b"...");
+                }
             }
         }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        out.push(b')');
+        self.check(out)
     }
 
-    // provenance: wine-port dlls/ucrtbase/tests/cpp.c test___unDName (LGPL-2.1-or-later)
-    // Wine: dlls/ucrtbase/tests/cpp.c test___unDName (ucrtbase build, _UCRT defined).
-    #[rustfmt::skip]
-    const UCRT: &[(&str, &str, Option<&str>, u32)] = &[
-            /* 0 */ ("??4QDnsDomainNameRecord@@QAEAAV0@$$QAV0@@Z", "public: class QDnsDomainNameRecord & __thiscall QDnsDomainNameRecord::operator=(class QDnsDomainNameRecord &&)", None, 0x0),
-            /* 1 */ ("??4QDnsDomainNameRecord@@QAEAAV0@$$QEAV0@@Z", "public: class QDnsDomainNameRecord & __thiscall QDnsDomainNameRecord::operator=(class QDnsDomainNameRecord && __ptr64)", None, 0x0),
-            /* 2 */ ("??__K_l@@YA?AUCC@@I@Z", "struct CC __cdecl operator \"\" _l(unsigned int)", Some("??__K_l@@YA?AUCC@@I@Z"), 0x0),
-            /* 3 */ ("?meth@Q@@QEGBA?AV1@XZ", "public: class Q __cdecl Q::meth(void)const __ptr64& ", Some("public: ?? :: ?? ::XZ::V1"), 0x0),
-            /* 4 */ ("?meth@Q@@QEHAA?AV1@XZ", "public: class Q __cdecl Q::meth(void) __ptr64&& ", Some("public: ?? :: ?? ::XZ::V1"), 0x0),
-            /* 5 */ ("?meth@Q@@QEGBA?AV1@XZ", "public: class Q Q::meth(void)const & ", Some("public: ?? :: ?? ::XZ::V1"), 0x2),
-            /* 6 */ ("?meth@Q@@QEHAA?AV1@XZ", "public: class Q Q::meth(void)&& ", Some("public: ?? :: ?? ::XZ::V1"), 0x2),
-            /* 7 */ ("?AU?$my_iter@H$0A@$$V@@", "struct my_iter<int,0>", None, 0x2000),
-            /* 8 */ ("??$foo@J_W$$T@bar@@YAJQB_W$$THQAUgod@@@Z", "long __cdecl bar::foo<long,wchar_t,std::nullptr_t>(wchar_t const * const,std::nullptr_t,int,struct god * const)", None, 0x0),
-            /* 9 */ ("?AU?$DeprecatedRAIIContextManager@UEnablePythonDispatcher@?A0x1272d024@@$$V@impl@torch@@", "struct torch::impl::DeprecatedRAIIContextManager<struct `anonymous namespace'::EnablePythonDispatcher>", None, 0x2000),
-    ];
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    /// A qualified name: `ns::C::f`.
+    fn name(&self, qn: Id) -> Option<Vec<u8>> {
+        let _g = self.enter()?;
+        let K::QualifiedName(parts) = &self.d.node(qn)?.k else {
+            return None;
+        };
+        let mut out = Vec::new();
+        for (i, &p) in parts.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(b"::");
+            }
+            out.extend(self.ident(p)?);
+            self.check(&out)?;
+        }
+        Some(out)
+    }
 
-    #[test]
-    fn wine_ucrtbase_test_undname() {
-        let mut failures = Vec::new();
-        for (i, &(inp, out, _broken, flags)) in UCRT.iter().enumerate() {
-            let got =
-                String::from_utf8_lossy(&undname_ucrt(inp.as_bytes(), flags).unwrap_or_default())
-                    .into_owned();
-            if got != out {
-                failures.push(format!(
-                    "#{i} {inp:?} flags {flags:#x}\n  got  {got:?}\n  want {out:?}"
-                ));
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    fn template_args(&self, out: &mut Vec<u8>, tparams: &Option<Vec<Id>>) -> Option<()> {
+        let Some(tp) = tparams else {
+            return Some(());
+        };
+        out.push(b'<');
+        for (i, &id) in tp.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            let n = self.d.node(id)?;
+            match &n.k {
+                K::IntegerLiteral { value, negative } => {
+                    // msvcrt prints template integers as 32-bit numbers.
+                    let v = *value as u32;
+                    let _ = if *negative {
+                        write!(Str(out), "-{v}")
+                    } else {
+                        write!(Str(out), "{v}")
+                    };
+                }
+                K::TemplateParameterReference { offsets } => {
+                    out.push(b'{');
+                    for (j, o) in offsets.iter().enumerate() {
+                        if j > 0 {
+                            out.push(b',');
+                        }
+                        let _ = write!(Str(out), "{o}");
+                    }
+                    out.push(b'}');
+                }
+                _ => out.extend(self.ty(id)?.standalone()),
             }
         }
-        assert!(
-            failures.is_empty(),
-            "{} of {} failed:\n{}",
-            failures.len(),
-            UCRT.len(),
-            failures.join("\n")
-        );
+        if out.last() == Some(&b'>') {
+            out.push(b' ');
+        }
+        out.push(b'>');
+        self.check(out)
     }
 
-    // provenance: wine-port dlls/msvcrt/tests/cpp.c test_type_info (LGPL-2.1-or-later)
-    // Wine: dlls/msvcrt/tests/cpp.c test_type_info: type_info::name of ".?AVtest1@@" is
-    // "class test1". Wine's type_info_name (dlls/msvcrt/cpp.c) calls __unDName on mangled+1
-    // with UNDNAME_NO_ARGUMENTS | UNDNAME_32_BIT_DECODE and trims trailing blanks.
-    #[test]
-    fn wine_test_type_info_name() {
-        let mangled = ".?AVtest1@@";
-        let got = und(
-            mangled.strip_prefix('.').unwrap_or(mangled),
-            UNDNAME_NO_ARGUMENTS | UNDNAME_32_BIT_DECODE,
-        );
-        assert_eq!(got.trim_end_matches(' '), "class test1");
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    fn ident(&self, id: Id) -> Option<Vec<u8>> {
+        let _g = self.enter()?;
+        let K::Identifier { tparams, id } = &self.d.node(id)?.k else {
+            return None;
+        };
+        let mut out = Vec::new();
+        match id {
+            Ident::Named(name) => {
+                out.extend_from_slice(name);
+                self.template_args(&mut out, tparams)?;
+            }
+            Ident::VcallThunk(offset) => {
+                let _ = write!(Str(&mut out), "`vcall'{{{offset},{{flat}}}}' }}'");
+            }
+            Ident::Intrinsic(op) => {
+                out.extend_from_slice(intrinsic_name(*op).as_bytes());
+                self.template_args(&mut out, tparams)?;
+            }
+            Ident::LiteralOperator(name) => {
+                out.extend_from_slice(b"operator \"\" ");
+                out.extend_from_slice(name);
+                self.template_args(&mut out, tparams)?;
+            }
+            Ident::ConversionOperator { target } => {
+                out.extend_from_slice(b"operator");
+                self.template_args(&mut out, tparams)?;
+                out.push(b' ');
+                if let Some(t) = target {
+                    out.extend(self.ty(*t)?.standalone());
+                    if matches!(out.last(), Some(b'*' | b'&')) {
+                        out.push(b' ');
+                    }
+                }
+            }
+            Ident::Structor {
+                class,
+                is_destructor,
+            } => {
+                if *is_destructor {
+                    out.push(b'~');
+                }
+                if let Some(c) = class {
+                    out.extend(self.ident(*c)?);
+                }
+                self.template_args(&mut out, tparams)?;
+            }
+            Ident::RttiBaseClassDescriptor {
+                nv_offset,
+                vbptr_offset,
+                vbtable_offset,
+                flags,
+            } => {
+                let _ = write!(
+                    Str(&mut out),
+                    "`RTTI Base Class Descriptor at ({nv_offset},{vbptr_offset},{vbtable_offset},{flags})'"
+                );
+            }
+            Ident::LocalScope { scope, number } => {
+                out.push(b'`');
+                out.extend(self.symbol(*scope)?);
+                let _ = write!(Str(&mut out), "'::`{number}'");
+            }
+        }
+        self.check(&out)?;
+        Some(out)
     }
 
-    // Wine: __unDNameEx returns the mangled input when demangling fails.
-    #[test]
-    fn failure_returns_mangled_input() {
-        assert_eq!(und("not-mangled", 0), "not-mangled");
-        assert_eq!(und("", 0), "");
-        // C string: stops at the first NUL.
-        assert_eq!(undname(b"abc\0def", 0), Some(b"abc".to_vec()));
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    fn symbol(&self, id: Id) -> Option<Vec<u8>> {
+        let _g = self.enter()?;
+        let K::Symbol { name, sym } = &self.d.node(id)?.k else {
+            return None;
+        };
+        if let (Sym::Function { sig }, Some(qn)) = (sym, name) {
+            let mut out = Vec::new();
+            self.function(&mut out, *qn, *sig)?;
+            self.check(&out)?;
+            return Some(out);
+        }
+        let name = match name {
+            Some(n) => Some(self.name(*n)?),
+            None => None,
+        };
+        let name_only = self.has(UNDNAME_NAME_ONLY);
+        let mut out = Vec::new();
+        match sym {
+            Sym::StringLiteral => out.extend_from_slice(b"`string'"),
+            Sym::TemplateName => out.extend(name?),
+            Sym::SpecialTable { target, quals } => {
+                if !name_only {
+                    for w in Self::cv_words(*quals) {
+                        out.extend_from_slice(w.as_bytes());
+                        out.push(b' ');
+                    }
+                }
+                out.extend(name?);
+                if let (Some(t), false) = (target, name_only) {
+                    out.extend_from_slice(b"{for `");
+                    out.extend(self.name(*t)?);
+                    out.extend_from_slice(b"'}");
+                }
+            }
+            Sym::Variable {
+                sc,
+                ty,
+                storage,
+                always_typed,
+            } => {
+                if name_only && !always_typed {
+                    return name;
+                }
+                let access: Option<&[u8]> = match sc {
+                    StorageClass::PrivateStatic => Some(b"private: "),
+                    StorageClass::ProtectedStatic => Some(b"protected: "),
+                    StorageClass::PublicStatic => Some(b"public: "),
+                    _ => None,
+                };
+                if let Some(a) = access {
+                    if !self.has(UNDNAME_NO_ACCESS_SPECIFIERS) {
+                        out.extend_from_slice(a);
+                    }
+                    if !self.has(UNDNAME_NO_MEMBER_TYPE) {
+                        out.extend_from_slice(b"static ");
+                    }
+                }
+                match ty {
+                    Some(ty) => {
+                        let mut t = self.ty(*ty)?;
+                        self.flat_quals(&mut t.left, *storage);
+                        out.extend(t.left);
+                        out.push(b' ');
+                        out.extend(name?);
+                        out.extend(t.right);
+                    }
+                    None => out.extend(name?),
+                }
+            }
+            Sym::Function { .. } => return None,
+        }
+        self.check(&out)?;
+        Some(out)
     }
 
-    // Deliberate differences (module doc): the mangled input comes back, even from inside a
-    // context Wine would otherwise accept a partial result from.
-    #[test]
-    fn deliberate_differences_return_input() {
-        let mut deep = b"?x@@3".to_vec();
-        deep.extend(std::iter::repeat_n(b"PA".iter().copied(), 1000).flatten());
-        deep.extend_from_slice(b"HA");
-        let mut deep_tmpl = b"?$f@".to_vec();
-        deep_tmpl.extend(std::iter::repeat_n(b"PA".iter().copied(), 1000).flatten());
-        deep_tmpl.extend_from_slice(b"H@");
-        let cases: Vec<Vec<u8>> = vec![
-            b"?f@@YAXPAY?0H@Z".to_vec(),     // negative array dimension count
-            b"?x@@3PAYPPPPPPPP@HA".to_vec(), // huge dimension count (atoi -> negative)
-            b"?x@@3PAYBAAAA@HA".to_vec(),    // 65536 dimensions > MAX_ARRAY_DIMS
-            b"?x@@3?6AXXZA".to_vec(),        // ct->left++ on NULL
-            b"?x@?Aabc".to_vec(),            // `?A` scan reaches the end
-            b"??_R9x@@3HA".to_vec(),         // unknown RTTI code: NULL function_name
-            deep,
-            deep_tmpl,
-        ];
-        for c in &cases {
-            for flags in [0, 0x2800] {
-                assert_eq!(
-                    undname(c, flags).as_deref(),
-                    Some(c.as_slice()),
-                    "{:?} flags {flags:#x}",
-                    String::from_utf8_lossy(c)
+    // provenance: clean (msvcrt's format, observed under Wine 12)
+    fn function(&self, out: &mut Vec<u8>, qn: Id, sig_id: Id) -> Option<()> {
+        let name = self.name(qn)?;
+        let sn = self.d.node(sig_id)?;
+        let K::Signature(sig) = &sn.k else {
+            return None;
+        };
+        let show_access = !self.has(UNDNAME_NO_ACCESS_SPECIFIERS);
+        let conversion = self
+            .d
+            .unqualified(qn)
+            .and_then(|u| self.d.ident_of(u))
+            .is_some_and(|i| matches!(i, Ident::ConversionOperator { .. }));
+        let mut adjustor = Vec::new();
+        if let Some(t) = sig.thunk {
+            if sig.fc & FC_STATIC_THIS_ADJUST != 0 {
+                let _ = write!(Str(&mut adjustor), "`adjustor{{{}}}' ", t.static_offset);
+            } else if sig.fc & FC_VIRTUAL_THIS_ADJUST_EX != 0 {
+                let _ = write!(
+                    Str(&mut adjustor),
+                    "`vtordispex{{{},{},{},{}}}' ",
+                    t.vbptr_offset as u32,
+                    t.vboffset_offset as u32,
+                    t.vtordisp_offset as u32,
+                    t.static_offset
+                );
+            } else if sig.fc & FC_VIRTUAL_THIS_ADJUST != 0 {
+                let _ = write!(
+                    Str(&mut adjustor),
+                    "`vtordisp{{{},{}}}' ",
+                    t.vtordisp_offset as u32,
+                    t.static_offset
                 );
             }
         }
+        if self.has(UNDNAME_NAME_ONLY) {
+            out.extend(name);
+            out.extend(adjustor);
+            return Some(());
+        }
+        let cc = self.calling_convention(sig.cc, true).ok()?;
+        // A vcall thunk: `[thunk]: __thiscall B::`vcall'{4,{flat}}' }'`.
+        if sig.fc & FC_NO_PARAMETER_LIST != 0 && sig.thunk.is_some() {
+            if show_access {
+                out.extend_from_slice(b"[thunk]: ");
+            }
+            if let Some(cc) = cc {
+                out.extend_from_slice(cc.as_bytes());
+                out.push(b' ');
+            }
+            out.extend(name);
+            return Some(());
+        }
+        if show_access {
+            if sig.thunk.is_some() {
+                out.extend_from_slice(b"[thunk]:");
+            }
+            if sig.fc & FC_PUBLIC != 0 {
+                out.extend_from_slice(b"public: ");
+            }
+            if sig.fc & FC_PROTECTED != 0 {
+                out.extend_from_slice(b"protected: ");
+            }
+            if sig.fc & FC_PRIVATE != 0 {
+                out.extend_from_slice(b"private: ");
+            }
+        }
+        if !self.has(UNDNAME_NO_MEMBER_TYPE) {
+            if sig.fc & FC_GLOBAL == 0 && sig.fc & FC_STATIC != 0 {
+                out.extend_from_slice(b"static ");
+            }
+            if sig.fc & FC_VIRTUAL != 0 {
+                out.extend_from_slice(b"virtual ");
+            }
+            if sig.fc & FC_EXTERN_C != 0 {
+                out.extend_from_slice(b"extern \"C\" ");
+            }
+        }
+        // A conversion operator's return type is its name's.
+        let rt = match sig.ret {
+            Some(r) if !self.has(UNDNAME_NO_FUNCTION_RETURNS) && !conversion => Some(self.ty(r)?),
+            _ => None,
+        };
+        let mut need_space = false;
+        let mut right = Vec::new();
+        if let Some(rt) = rt {
+            need_space = !rt.open;
+            out.extend(rt.left);
+            right = rt.right;
+        }
+        if let Some(cc) = cc {
+            if need_space {
+                out.push(b' ');
+            }
+            out.extend_from_slice(cc.as_bytes());
+            need_space = true;
+        }
+        if need_space {
+            out.push(b' ');
+        }
+        out.extend(name);
+        out.extend(adjustor);
+        if sig.fc & FC_NO_PARAMETER_LIST == 0 {
+            self.args(out, sig)?;
+        }
+        self.this_quals(out, sn.quals, true);
+        out.extend(right);
+        Some(())
     }
+}
 
-    // Panic audit: malformed input must never panic or overflow the stack.
-    #[test]
-    fn malformed_input_never_panics() {
-        let mut inputs: Vec<Vec<u8>> = Vec::new();
-        for &(inp, _, _, _) in DEMANGLE.iter().chain(UCRT.iter()) {
-            let b = inp.as_bytes();
-            for cut in 0..=b.len() {
-                inputs.push(b.get(..cut).unwrap_or(&[]).to_vec());
-            }
-        }
-        inputs.push(b"?x@@3PAY0?0HA".to_vec());
-        inputs.push(b"?x@@3PAYPPPPPPPP@HA".to_vec());
-        inputs.push(b"?x@@3?6AXXZA".to_vec());
-        inputs.push(b"??_R9x@@".to_vec());
-        inputs.push(b"?x@?Aabc".to_vec());
-        let mut deep = b"?x@@3".to_vec();
-        deep.extend(std::iter::repeat_n(b"PA".iter().copied(), 5000).flatten());
-        deep.extend_from_slice(b"HA");
-        inputs.push(deep);
-        let mut deep2 = b"?x@@3".to_vec();
-        deep2.extend(std::iter::repeat_n(b"V??$".iter().copied(), 3000).flatten());
-        inputs.push(deep2);
-        for inp in &inputs {
-            for flags in [0, 0x2800, 0x1000, 0x2, 0x1] {
-                let _ = undname(inp, flags);
-                let _ = undname_ucrt(inp, flags);
-            }
-        }
+/// Lowers the printer's depth when a level of recursion ends.
+struct DepthGuard<'p>(&'p Cell<u32>);
+
+impl Drop for DepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+/// `write!` into a byte vector.
+struct Str<'v>(&'v mut Vec<u8>);
+
+impl std::fmt::Write for Str<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+// provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangleNodes.cpp PrimitiveTypeNode::outputPre
+fn primitive_name(p: Prim) -> &'static str {
+    match p {
+        Prim::Void => "void",
+        Prim::Bool => "bool",
+        Prim::Char => "char",
+        Prim::Schar => "signed char",
+        Prim::Uchar => "unsigned char",
+        Prim::Char8 => "char8_t",
+        Prim::Char16 => "char16_t",
+        Prim::Char32 => "char32_t",
+        Prim::Short => "short",
+        Prim::Ushort => "unsigned short",
+        Prim::Int => "int",
+        Prim::Uint => "unsigned int",
+        Prim::Long => "long",
+        Prim::Ulong => "unsigned long",
+        Prim::Int64 => "__int64",
+        Prim::Uint64 => "unsigned __int64",
+        Prim::Wchar => "wchar_t",
+        Prim::Float => "float",
+        Prim::Double => "double",
+        Prim::Ldouble => "long double",
+        Prim::Nullptr => "std::nullptr_t",
+    }
+}
+
+// provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangleNodes.cpp IntrinsicFunctionIdentifierNode::output
+/// The operator names; the special members as msvcrt spells them (not LLVM's `dtor`/`ctor`).
+fn intrinsic_name(op: Ifk) -> &'static str {
+    use Ifk::*;
+    match op {
+        New => "operator new",
+        Delete => "operator delete",
+        Assign => "operator=",
+        RightShift => "operator>>",
+        LeftShift => "operator<<",
+        LogicalNot => "operator!",
+        Equals => "operator==",
+        NotEquals => "operator!=",
+        ArraySubscript => "operator[]",
+        Pointer => "operator->",
+        Increment => "operator++",
+        Decrement => "operator--",
+        Minus => "operator-",
+        Plus => "operator+",
+        Dereference => "operator*",
+        BitwiseAnd => "operator&",
+        MemberPointer => "operator->*",
+        Divide => "operator/",
+        Modulus => "operator%",
+        LessThan => "operator<",
+        LessThanEqual => "operator<=",
+        GreaterThan => "operator>",
+        GreaterThanEqual => "operator>=",
+        Comma => "operator,",
+        Parens => "operator()",
+        BitwiseNot => "operator~",
+        BitwiseXor => "operator^",
+        BitwiseOr => "operator|",
+        LogicalAnd => "operator&&",
+        LogicalOr => "operator||",
+        TimesEqual => "operator*=",
+        PlusEqual => "operator+=",
+        MinusEqual => "operator-=",
+        DivEqual => "operator/=",
+        ModEqual => "operator%=",
+        RshEqual => "operator>>=",
+        LshEqual => "operator<<=",
+        BitwiseAndEqual => "operator&=",
+        BitwiseOrEqual => "operator|=",
+        BitwiseXorEqual => "operator^=",
+        VbaseDtor => "`vbase destructor'",
+        VecDelDtor => "`vector deleting destructor'",
+        DefaultCtorClosure => "`default constructor closure'",
+        ScalarDelDtor => "`scalar deleting destructor'",
+        VecCtorIter => "`vector constructor iterator'",
+        VecDtorIter => "`vector destructor iterator'",
+        VecVbaseCtorIter => "`vector vbase constructor iterator'",
+        VdispMap => "`virtual displacement map'",
+        EHVecCtorIter => "`eh vector constructor iterator'",
+        EHVecDtorIter => "`eh vector destructor iterator'",
+        EHVecVbaseCtorIter => "`eh vector vbase constructor iterator'",
+        CopyCtorClosure => "`copy constructor closure'",
+        LocalVftableCtorClosure => "`local vftable constructor closure'",
+        ArrayNew => "operator new[]",
+        ArrayDelete => "operator delete[]",
+        Typeof => "`typeof'",
+        None => "",
     }
 }
