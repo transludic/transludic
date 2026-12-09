@@ -226,6 +226,9 @@ fn module_handle(name: Option<String>) -> HMODULE {
     }
 }
 
+// Wine: dlls/kernelbase/loader.c GetModuleHandleW (GetModuleHandleExW: LdrGetDllHandle, which waits on
+// the loader lock: program::loaded_handle).
+// provenance: wine-informed dlls/kernelbase/loader.c GetModuleHandleW
 #[win32_derive::dllexport]
 pub fn GetModuleHandleW(ctx: &mut Context, lpModuleName: Ptr<u16>) -> HMODULE {
     let name =
@@ -236,6 +239,9 @@ pub fn GetModuleHandleW(ctx: &mut Context, lpModuleName: Ptr<u16>) -> HMODULE {
     module_handle(name)
 }
 
+// Wine: dlls/kernelbase/loader.c GetModuleHandleA (GetModuleHandleExW: LdrGetDllHandle, which waits on
+// the loader lock: program::loaded_handle).
+// provenance: wine-informed dlls/kernelbase/loader.c GetModuleHandleA
 #[win32_derive::dllexport]
 pub fn GetModuleHandleA(ctx: &mut Context, lpModuleName: Ptr<u8>) -> HMODULE {
     if lpModuleName.addr != 0 {
