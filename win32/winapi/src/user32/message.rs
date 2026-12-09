@@ -793,6 +793,10 @@ pub fn PeekMessageA(
         let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
         return true;
     }
+    if !filter_window_ok(hWnd) {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return false;
+    }
     let peek = |ctx: &mut Context| peek_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax, remove);
     // THESEUS_PACE_2D: a frame shown since the last look waits for the display's refresh.
     crate::pace::before_peek(ctx);
@@ -905,17 +909,18 @@ fn get_main_message() -> MSG {
     }
 }
 
-/// GetMessage with a window or range filter: the first matching message, waiting for one; a
-/// WM_QUIT is taken whatever the window, when its value is in the range (win32u peek_message
-/// checks the quit flag before the queue's messages).
+/// A message filter's window: none, the thread's messages (-1), or a window that exists.
+/// Wine: server/queue.c get_message (get_user_full_handle of a gone window:
+/// STATUS_INVALID_HANDLE, ERROR_INVALID_WINDOW_HANDLE).
+fn filter_window_ok(hwnd: HWND) -> bool {
+    let h = hwnd.to_raw();
+    h == 0 || hwnd.is_invalid() || h == super::DESKTOP_HWND || super::wnd::is_window(h)
+}
+
+/// GetMessage with a window or range filter: the first message peek_message's filter takes
+/// (posted, then WM_QUIT, then WM_PAINT: server/queue.c get_message's order), waiting for one.
 fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> MSG {
-    let quit_in_range = (min == 0 && max == 0) || (min..=max).contains(&(WM::QUIT as u32));
     loop {
-        if quit_in_range {
-            if let Some(quit) = state().message_queue.borrow_mut().quit.take() {
-                return quit;
-            }
-        }
         if let Some(msg) = peek_message(ctx, hWnd, min, max, true) {
             return msg;
         }
@@ -955,7 +960,14 @@ fn peek_message(
     // Games use them, e.g. UE1 collects WM_MOUSEMOVE separately before reading keys.
     let unfiltered = wMsgFilterMin == 0 && wMsgFilterMax == 0;
     let in_range = |m: u32| unfiltered || (wMsgFilterMin..=wMsgFilterMax).contains(&m);
-    let for_hwnd = |h: HWND| hWnd.is_null() || h == hWnd || (hWnd.is_invalid() && h.is_null());
+    // Wine: server/queue.c match_window: a window's messages are its own and its children's.
+    let for_hwnd = |h: HWND| {
+        hWnd.is_null()
+            || (hWnd.is_invalid() && h.is_null())
+            || (!hWnd.is_invalid()
+                && !h.is_null()
+                && super::paint::is_self_or_descendant(hWnd.to_raw(), h.to_raw()))
+    };
     let found = queue
         .messages
         .iter()
@@ -978,7 +990,34 @@ fn peek_message(
                 queue.peek()
             }
         }
-        None => None,
+        // Wine: server/queue.c get_message: after the posted messages, a pending WM_QUIT
+        // whatever the filter (get_quit_message), then a WM_PAINT when it is in the range, for
+        // the window or one of its children (find_window_to_repaint with the window as
+        // parent); the thread's messages only (-1) have no paint. (Wine's 1 is the thread's too;
+        // here 1 is the legacy host window's handle, so it stays a window.)
+        None => {
+            if queue.quit.is_some() {
+                return if remove {
+                    queue.quit.take()
+                } else {
+                    queue.quit
+                };
+            }
+            drop(queue);
+            if !in_range(WM::PAINT as u32) || hWnd.is_invalid() {
+                return None;
+            }
+            let parent = (!hWnd.is_null()).then(|| hWnd.to_raw());
+            let hwnd = super::paint::window_to_repaint_in(parent)?;
+            Some(MSG {
+                hwnd: HWND::from_raw(hwnd),
+                message: WM::PAINT as u32,
+                wParam: 0,
+                lParam: 0,
+                time: 0,
+                pt: POINT::default(),
+            })
+        }
     }
 }
 
@@ -1034,6 +1073,10 @@ pub fn GetMessageW(
     crate::idle::main_heartbeat(); // (the page's stall check: the message loop goes round)
     // Wine: dlls/win32u/message.c peek_message: only a message for the window (null: any; -1:
     // thread messages) and in the range (0, 0: all) is taken; the rest wait.
+    if !filter_window_ok(hWnd) {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return -1;
+    }
     let msg = if hWnd.is_null() && wMsgFilterMin == 0 && wMsgFilterMax == 0 {
         get_main_message()
     } else {

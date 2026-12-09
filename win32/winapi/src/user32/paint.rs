@@ -495,6 +495,29 @@ fn update_now(ctx: &mut Context, hwnd: u32, flags: u32) {
 /// searching the top-level windows topmost first and, under one that doesn't need it, its
 /// children; its internal-paint flag is cleared.
 pub fn window_to_repaint() -> Option<u32> {
+    window_to_repaint_in(None)
+}
+
+/// Whether `h` is `ancestor` or a child window under it (server/window.c is_child_window,
+/// following the parents of child windows).
+pub fn is_self_or_descendant(ancestor: u32, h: u32) -> bool {
+    let ws = state().windows.borrow();
+    let mut p = h;
+    for _ in 0..64 {
+        if p == ancestor {
+            return true;
+        }
+        match ws.windows.get(&p) {
+            Some(w) if w.style & WS_CHILD != 0 => p = w.parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// window_to_repaint, and with a parent only a window that is it or one of its descendants
+/// (find_window_to_repaint: otherwise none, a child isn't repainted before its parent).
+pub fn window_to_repaint_in(parent: Option<u32>) -> Option<u32> {
     fn find(h: u32) -> Option<u32> {
         if !is_visible(h) {
             return None;
@@ -511,6 +534,9 @@ pub fn window_to_repaint() -> Option<u32> {
         return None;
     }
     let h = top_levels().into_iter().find_map(find)?;
+    if parent.is_some_and(|parent| !is_self_or_descendant(parent, h)) {
+        return None;
+    }
     let mut u = update_of(h);
     u.internal = false;
     set_update(h, u);

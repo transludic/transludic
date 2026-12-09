@@ -261,15 +261,24 @@ pub fn ChangeDisplaySettingsExA(
     0 // DISP_CHANGE_SUCCESSFUL
 }
 
+/// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsExW (win32u
+/// NtUserChangeDisplaySettings): the window is the display here, so a mode change changes
+/// nothing and succeeds (faked: Wine switches the mode).
 #[win32_derive::dllexport]
 pub fn ChangeDisplaySettingsExW(
     _ctx: &mut Context,
-    lpszDeviceName: u32,
+    _lpszDeviceName: u32,
     lpDevMode: u32,
-    hwnd: u32,
-    dwflags: u32,
-    lParam: u32,
+    _hwnd: u32,
+    _dwflags: u32,
+    _lParam: u32,
 ) -> i32 {
+    if lpDevMode != 0 {
+        crate::faked::faked!(
+            "user32",
+            "ChangeDisplaySettingsEx: the display mode isn't changed"
+        );
+    }
     0 // DISP_CHANGE_SUCCESSFUL
 }
 

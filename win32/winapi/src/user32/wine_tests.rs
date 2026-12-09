@@ -1500,3 +1500,300 @@ fn paint_begin_end() {
         let _ = RDW_ERASE;
     });
 }
+
+/// Wine: dlls/user32/tests/msg.c test_invalid_window: GetMessage with a handle that isn't a
+/// window is -1, PeekMessage FALSE, both ERROR_INVALID_WINDOW_HANDLE (server/queue.c
+/// get_message's get_user_full_handle check).
+#[test]
+fn invalid_window() {
+    in_own_process(concat!(module_path!(), "::invalid_window"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        set_last_error(DEADBEEF);
+        assert_eq!(
+            GetMessageA(ctx, Ptr::new(MSGP), HWND::from_raw(DEADBEEF), 0, 0),
+            -1
+        );
+        assert_eq!(last_error(), ERROR_INVALID_WINDOW_HANDLE);
+        set_last_error(DEADBEEF);
+        assert!(!peek(ctx, DEADBEEF, 0, 0, PM_REMOVE));
+        assert_eq!(last_error(), ERROR_INVALID_WINDOW_HANDLE);
+    });
+}
+
+/// A window-filtered GetMessage(hwnd, 0, 0), the common message loop. Expected values from
+/// Wine's server/queue.c get_message (its test, msg.c test_quit_message, runs unfiltered):
+/// posted messages first (get_posted_message, match_window: the window's and its children's);
+/// then a pending WM_QUIT whatever the window and range (get_quit_message takes no filter);
+/// then WM_PAINT when it is in the range, for the window or a child under it
+/// (find_window_to_repaint(parent)); another window's paint isn't returned.
+#[test]
+fn filtered_get_message_order() {
+    in_own_process(
+        concat!(module_path!(), "::filtered_get_message_order"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            register(ctx, "WineFilterClass", 0);
+            let parent = create(
+                ctx,
+                "WineFilterClass",
+                WS_POPUP | WS_VISIBLE,
+                [0, 0, 100, 100],
+                0,
+                0,
+            );
+            let child = create(
+                ctx,
+                "WineFilterClass",
+                WS_CHILD | WS_VISIBLE,
+                [10, 10, 20, 20],
+                parent,
+                1,
+            );
+            let other = create(
+                ctx,
+                "WineFilterClass",
+                WS_POPUP | WS_VISIBLE,
+                [200, 0, 50, 50],
+                0,
+                0,
+            );
+            for h in [parent, child, other] {
+                assert!(ValidateRect(ctx, HWND::from_raw(h), Ptr::new(0)));
+            }
+            drain(ctx);
+            let (p, c, o) = (
+                HWND::from_raw(parent),
+                HWND::from_raw(child),
+                HWND::from_raw(other),
+            );
+            let get = |ctx: &mut Context, h: HWND| GetMessageA(ctx, Ptr::new(MSGP), h, 0, 0);
+
+            // Paint pending (the child), a quit, then posted messages to the child and the window.
+            assert!(InvalidateRect(ctx, c, Ptr::new(0), false));
+            PostQuitMessage(ctx, 7);
+            assert!(PostMessageA(ctx, c, WM_USER + 2, 0, 0));
+            assert!(PostMessageA(ctx, p, WM_USER, 0, 0));
+            assert!(get(ctx, p) > 0);
+            assert_eq!(read_msg(ctx)[..2], [child, WM_USER + 2]);
+            assert!(get(ctx, p) > 0);
+            assert_eq!(read_msg(ctx)[..2], [parent, WM_USER]);
+            assert_eq!(get(ctx, p), 0);
+            let m = read_msg(ctx);
+            assert_eq!((m[1], m[2]), (WM_QUIT, 7));
+            assert!(get(ctx, p) > 0);
+            assert_eq!(read_msg(ctx)[..2], [child, WM_PAINT]);
+            // Out of range: no paint.
+            assert!(!peek(ctx, parent, WM_USER, WM_USER, PM_NOREMOVE));
+            assert!(ValidateRect(ctx, c, Ptr::new(0)));
+
+            // A quit outside the range is still taken.
+            PostQuitMessage(ctx, 8);
+            assert!(peek(ctx, parent, WM_USER, WM_USER, PM_REMOVE));
+            let m = read_msg(ctx);
+            assert_eq!((m[1], m[2]), (WM_QUIT, 8));
+
+            // Another window's paint isn't this window's; its own filter gets it.
+            assert!(InvalidateRect(ctx, o, Ptr::new(0), false));
+            assert!(!peek(ctx, parent, 0, 0, PM_NOREMOVE));
+            assert!(!peek(ctx, child, 0, 0, PM_NOREMOVE));
+            assert!(peek(ctx, other, 0, 0, PM_NOREMOVE));
+            assert_eq!(read_msg(ctx)[..2], [other, WM_PAINT]);
+            assert!(get(ctx, o) > 0);
+            assert_eq!(read_msg(ctx)[..2], [other, WM_PAINT]);
+            // The thread's messages only (-1): no window's paint.
+            assert!(!peek(ctx, u32::MAX, 0, 0, PM_NOREMOVE));
+            assert!(ValidateRect(ctx, o, Ptr::new(0)));
+        },
+    );
+}
+
+/// GetMessage with a window or range filter and a timer of the thread's (no window) due: only
+/// matching messages come back (issue 490 asserted on the timer's hwnd). Wine: server/queue.c
+/// get_message → get_posted_message/match_window and check_msg_filter; a thread timer's
+/// WM_TIMER has no window, so a window filter doesn't take it (the -1 filter does).
+#[test]
+fn filtered_get_message_timer() {
+    in_own_process(
+        concat!(module_path!(), "::filtered_get_message_timer"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            register(ctx, "WineTimerFilter", 0);
+            let hwnd = create(ctx, "WineTimerFilter", WS_POPUP, [0, 0, 10, 10], 0, 0);
+            let h = HWND::from_raw(hwnd);
+            drain(ctx);
+            let id = SetTimer(ctx, HWND::null(), 0, 1, Ptr::new(0));
+            assert_ne!(id, 0);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(PostMessageA(ctx, h, WM_USER + 5, 0, 0));
+            assert!(PostMessageA(ctx, h, WM_USER + 6, 0, 0));
+            assert!(GetMessageA(ctx, Ptr::new(MSGP), h, WM_USER + 6, WM_USER + 6) > 0);
+            assert_eq!(read_msg(ctx)[..2], [hwnd, WM_USER + 6]);
+            assert!(GetMessageA(ctx, Ptr::new(MSGP), h, 0, 0) > 0);
+            assert_eq!(read_msg(ctx)[..2], [hwnd, WM_USER + 5]);
+            assert!(!peek(ctx, hwnd, 0, 0, PM_NOREMOVE));
+            assert!(GetMessageA(ctx, Ptr::new(MSGP), HWND::from_raw(u32::MAX), 0, 0) > 0);
+            assert_eq!(read_msg(ctx)[..3], [0, WM_TIMER, id]);
+            assert!(KillTimer(ctx, HWND::null(), id));
+        },
+    );
+}
+
+/// DispatchMessage of a WM_TIMER whose lParam isn't code (issue 473 panicked): 0. Wine:
+/// dlls/user32/message.c DispatchMessageW calls the lParam inside __TRY and its __EXCEPT_ALL
+/// returns 0; the window procedure isn't called.
+#[test]
+fn dispatch_timer_not_code() {
+    in_own_process(concat!(module_path!(), "::dispatch_timer_not_code"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WineTimerJunk", 0);
+        let hwnd = create(ctx, "WineTimerJunk", WS_POPUP, [0, 0, 10, 10], 0, 0);
+        drain(ctx);
+        calls.borrow_mut().clear();
+        let m: [u32; 7] = [hwnd, WM_TIMER, 1, 0x1234_5678, 0, 0, 0];
+        ctx.memory.write(MSGP, m);
+        assert_eq!(DispatchMessageA(ctx, Ptr::new(MSGP)), 0);
+        assert!(calls.borrow().is_empty());
+    });
+}
+
+/// MapWindowPoints from the desktop window to the screen (issue 486 panicked before any window
+/// existed): the desktop's client origin is the screen's, so the points are unchanged and the
+/// result is MAKELONG(0, 0). Wine: dlls/win32u/window.c map_window_points (the desktop's offset
+/// is 0); dlls/user32/tests/win.c:1063 maps from a top-level's parent, the desktop, this way.
+#[test]
+fn map_window_points_desktop() {
+    in_own_process(
+        concat!(module_path!(), "::map_window_points_desktop"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            ctx.memory.write::<[i32; 4]>(PT, [3, 4, 5, 6]);
+            let desktop = GetDesktopWindow(ctx);
+            assert!(IsWindow(ctx, desktop)); // (win32u is_window: the desktop is a window)
+            assert_eq!(
+                MapWindowPoints(ctx, desktop, HWND::null(), Ptr::new(PT), 2),
+                0
+            );
+            assert_eq!(ctx.memory.read::<[i32; 4]>(PT), [3, 4, 5, 6]);
+            assert_eq!(
+                MapWindowPoints(ctx, HWND::null(), desktop, Ptr::new(PT), 2),
+                0
+            );
+            assert_eq!(ctx.memory.read::<[i32; 4]>(PT), [3, 4, 5, 6]);
+        },
+    );
+}
+
+/// The desktop window's rect is the screen's (issue 487: it stayed DESKTOP_SIZE while
+/// GetSystemMetrics followed THESEUS_SCREEN). Wine: dlls/user32/tests/sysparams.c:3585-3597
+/// (GetWindowRect(GetDesktopWindow()) == (0, 0, SM_CXSCREEN, SM_CYSCREEN)).
+#[test]
+fn desktop_rect_is_screen() {
+    in_own_process(concat!(module_path!(), "::desktop_rect_is_screen"), || {
+        // SAFETY: the test's own process, before any thread of it reads the environment.
+        unsafe { std::env::set_var("THESEUS_SCREEN", "800x600") };
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let desktop = GetDesktopWindow(ctx);
+        let (cx, cy) = (GetSystemMetrics(ctx, 0), GetSystemMetrics(ctx, 1));
+        assert_eq!((cx, cy), (800, 600));
+        assert!(GetWindowRect(ctx, desktop, Ptr::new(PT)));
+        assert_eq!(ctx.memory.read::<[i32; 4]>(PT), [0, 0, cx, cy]);
+        assert!(GetClientRect(ctx, desktop, Ptr::new(PT)));
+        assert_eq!(ctx.memory.read::<[i32; 4]>(PT), [0, 0, cx, cy]);
+    });
+}
+
+/// MoveWindow(bRepaint) of a window of the program's (not only the host window): resized, a
+/// class with CS_HREDRAW | CS_VREDRAW has its whole client area invalid; without bRepaint
+/// (SWP_NOREDRAW) none. Wine: dlls/win32u/window.c NtUserMoveWindow → NtUserSetWindowPos
+/// (SWP_NOREDRAW unless bRepaint); winpos.c get_valid_rects: CS_HREDRAW/CS_VREDRAW and a size
+/// change leave nothing valid.
+#[test]
+fn move_window_repaint() {
+    in_own_process(concat!(module_path!(), "::move_window_repaint"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WineMoveRepaint", 0); // (style 0x3: CS_VREDRAW | CS_HREDRAW)
+        let hwnd = create(
+            ctx,
+            "WineMoveRepaint",
+            WS_POPUP | WS_VISIBLE,
+            [0, 0, 40, 30],
+            0,
+            0,
+        );
+        let h = HWND::from_raw(hwnd);
+        assert!(ValidateRect(ctx, h, Ptr::new(0)));
+        drain(ctx);
+        assert!(MoveWindow(ctx, h, 5, 5, 50, 40, false));
+        assert_eq!(update_rect(ctx, hwnd), (false, [0, 0, 0, 0]));
+        assert!(MoveWindow(ctx, h, 5, 5, 60, 50, true));
+        assert_eq!(update_rect(ctx, hwnd), (true, [0, 0, 60, 50]));
+        assert!(ValidateRect(ctx, h, Ptr::new(0)));
+    });
+}
+
+/// Wine: dlls/user32/tests/resource.c test_LoadStringW (a NULL buffer: 0, with a length of 0
+/// or 128) and test_LoadStringA (MAKELONG(1, 0x8000) and MAKELONG(1, 0xffff) load string 1:
+/// the id's low word; a 0-length buffer: -1), with a string table of one block built here.
+#[test]
+fn load_string() {
+    in_own_process(concat!(module_path!(), "::load_string"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        // A resource section at R: type RT_STRING (6) → block 1 (ids 0..15) → language 0x409 →
+        // data entry → the block: string 0 empty, string 1 "abc", the rest empty.
+        const R: u32 = 0x1_8000;
+        let dir = |n: u32| [0u32, 0, 0, n << 16]; // (16 bytes; n id entries)
+        let mut s: Vec<u32> = Vec::new();
+        s.extend(dir(1));
+        s.extend([6, 0x8000_0000 | 24]);
+        s.extend(dir(1));
+        s.extend([1, 0x8000_0000 | 48]);
+        s.extend(dir(1));
+        s.extend([0x409, 72]);
+        let block: Vec<u16> = [0u16, 3, b'a' as u16, b'b' as u16, b'c' as u16]
+            .into_iter()
+            .chain([0u16; 14])
+            .collect();
+        s.extend([R + 88, block.len() as u32 * 2, 0, 0]);
+        for (i, v) in s.iter().enumerate() {
+            ctx.memory.write::<u32>(R + i as u32 * 4, *v);
+        }
+        for (i, v) in block.iter().enumerate() {
+            ctx.memory.write::<u16>(R + 88 + i as u32 * 2, *v);
+        }
+        crate::kernel32::init_state(0, R..R + 88 + block.len() as u32 * 2);
+
+        assert_eq!(LoadStringW(ctx, 0, 1, Ptr::new(0), 0), 0);
+        assert_eq!(LoadStringW(ctx, 0, 1, Ptr::new(0), 128), 0);
+        let buf = STR + 0x600;
+        assert_eq!(LoadStringA(ctx, 0, 1, buf, 16), 3);
+        assert_eq!(ctx.memory.read::<[u8; 4]>(buf), *b"abc\0");
+        for id in [0x8000_0001, 0xffff_0001] {
+            ctx.memory.write::<u32>(buf, 0);
+            assert_eq!(LoadStringA(ctx, 0, id, buf, 16), 3, "{id:#x}");
+            assert_eq!(ctx.memory.read::<[u8; 4]>(buf), *b"abc\0");
+        }
+        assert_eq!(LoadStringA(ctx, 0, 0, buf, 0), -1);
+        let wbuf = STR + 0x700;
+        assert_eq!(LoadStringW(ctx, 0, 0xffff_0001, Ptr::new(wbuf), 16), 3);
+        assert_eq!(
+            ctx.memory.read::<[u16; 4]>(wbuf),
+            [b'a' as u16, b'b' as u16, b'c' as u16, 0]
+        );
+    });
+}

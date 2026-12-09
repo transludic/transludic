@@ -468,6 +468,14 @@ pub fn MoveWindow(
     bRepaint: bool,
 ) -> bool {
     let (X, Y, nWidth, nHeight) = window_pos(X, Y, nWidth, nHeight);
+    // bRepaint: the window is redrawn where it now is (Wine: dlls/win32u/window.c
+    // NtUserMoveWindow, SetWindowPos without SWP_NOREDRAW: its area invalidated and erased),
+    // any window of the program's.
+    let repaint = |hwnd: HWND| {
+        if bRepaint {
+            super::paint::invalidate_all(hwnd.to_raw());
+        }
+    };
     let state = state();
     let window = state.window.borrow();
     super::set_rect(
@@ -480,6 +488,8 @@ pub fn MoveWindow(
         },
     );
     let Some(window) = window.as_ref().filter(|w| w.borrow().hwnd == _hWnd) else {
+        drop(window);
+        repaint(_hWnd);
         return true;
     };
     let mut window = window.borrow_mut();
@@ -487,11 +497,7 @@ pub fn MoveWindow(
     window.y = Y;
     host_size(ctx, &mut window, nWidth as u32, nHeight as u32);
     drop(window);
-    // bRepaint: the window is redrawn where it now is (Wine: dlls/win32u/window.c
-    // NtUserMoveWindow, SetWindowPos without SWP_NOREDRAW: its area invalidated and erased).
-    if bRepaint {
-        super::paint::invalidate_all(_hWnd.to_raw());
-    }
+    repaint(_hWnd);
     true
 }
 
@@ -965,7 +971,8 @@ pub fn SetWindowPos(
         (X, Y)
     };
     let (w, h) = if uFlags & SWP_NOSIZE != 0 {
-        (window.width, window.height)
+        // (The program's size: a 0x0 it gave stays 0x0.)
+        window.guest_size.unwrap_or((window.width, window.height))
     } else {
         (cx as u32, cy as u32)
     };

@@ -240,6 +240,10 @@ impl Context {
             || self.find_func(addr).is_some()
             || self.copied_code(addr).is_some()
             || crate::interp::accepts(self, addr);
+        if !known {
+            // (Still recorded for tc's --entry-points-file: it may be code tc didn't find.)
+            crate::log_missing_addr(addr);
+        }
         known.then(|| self.indirect32(addr))
     }
 
