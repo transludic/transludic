@@ -152,7 +152,7 @@ fn write_wide(ctx: &mut Context, buf: u32, units: &[u16]) {
 // Wine: dlls/kernelbase/locale.c locale_return_data/locale_return_number: LOCALE_RETURN_NUMBER on
 // a string is ERROR_INVALID_FLAGS; a number takes 2 WCHARs; len 0 asks for the size (with the
 // terminator); a short buffer is ERROR_INSUFFICIENT_BUFFER with nothing written.
-fn answer_w(ctx: &mut Context, loc: &'static Locale, lctype: u32, buf: u32, len: u32) -> u32 {
+fn answer_w(ctx: &mut Context, loc: &'static Locale, lctype: u32, buf: u32, len: i32) -> u32 {
     if lctype & LOCALE_RETURN_NUMBER != 0 {
         let val = match info_number(loc, lctype) {
             Ok(v) => v,
@@ -165,6 +165,7 @@ fn answer_w(ctx: &mut Context, loc: &'static Locale, lctype: u32, buf: u32, len:
             return 2;
         }
         if len < 2 {
+            // (A negative length too: only 0 is a size query.)
             set_last_error(ERROR_INSUFFICIENT_BUFFER);
             return 0;
         }
@@ -184,7 +185,10 @@ fn answer_w(ctx: &mut Context, loc: &'static Locale, lctype: u32, buf: u32, len:
     if len == 0 {
         return n;
     }
-    if n > len {
+    // A negative length is too short, as Wine's int comparison makes it (issue 0746; recorded:
+    // tools/wineprobe/locale_neglen, ERROR_INSUFFICIENT_BUFFER from GetLocaleInfoEx,
+    // LCIDToLocaleName and GetUserDefaultLocaleName).
+    if i64::from(n) > i64::from(len) {
         set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
@@ -211,7 +215,7 @@ pub fn GetLocaleInfoW(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    answer_w(ctx, loc, LCType, lpLCData, cchData as u32) as i32
+    answer_w(ctx, loc, LCType, lpLCData, cchData) as i32
 }
 
 /// GetLocaleInfoA. The A text is Wine 12's own conversion (the locale's ANSI code page with its
@@ -245,7 +249,7 @@ pub fn GetLocaleInfoA(
     };
     let len = cchData as u32;
     if LCType & 0xffff == LOCALE_FONTSIGNATURE || LCType & LOCALE_RETURN_NUMBER != 0 {
-        return (answer_w(ctx, loc, LCType, lpLCData, len >> 1) as i32).wrapping_mul(2);
+        return (answer_w(ctx, loc, LCType, lpLCData, (len >> 1) as i32) as i32).wrapping_mul(2);
     }
     let bytes = match row(loc, LCType) {
         Ok(Info { a: Some(a), .. }) => *a,
@@ -299,7 +303,7 @@ pub fn GetLocaleInfoEx(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    answer_w(ctx, loc, LCType, lpLCData, cchData.max(0) as u32) as i32
+    answer_w(ctx, loc, LCType, lpLCData, cchData) as i32
 }
 
 /// Call a stdcall enumeration callback with `args`, the first being a string placed on the
@@ -465,7 +469,7 @@ pub fn LCIDToLocaleName(
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    answer_w(ctx, loc, LOCALE_SNAME, lpName, cchName.max(0) as u32) as i32
+    answer_w(ctx, loc, LOCALE_SNAME, lpName, cchName) as i32
 }
 
 /// IsValidLocale. Recorded: 409, 407, 7 (neutral German) valid; 400 (and the other defaults) and
@@ -501,13 +505,7 @@ pub fn GetUserDefaultLocaleName(ctx: &mut Context, lpLocaleName: u32, cchLocaleN
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    answer_w(
-        ctx,
-        loc,
-        LOCALE_SNAME,
-        lpLocaleName,
-        cchLocaleName.max(0) as u32,
-    ) as i32
+    answer_w(ctx, loc, LOCALE_SNAME, lpLocaleName, cchLocaleName) as i32
 }
 
 // provenance: wine-informed dlls/kernelbase/locale.c GetSystemDefaultLCID

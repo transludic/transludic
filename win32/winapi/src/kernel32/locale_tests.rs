@@ -322,3 +322,62 @@ fn enum_system_locales() {
     assert_eq!(names.borrow().len(), 1);
     ON_CALLBACK.with(|c| *c.borrow_mut() = None);
 }
+
+/// A negative length (issue 0746): GetLocaleInfoEx, LCIDToLocaleName and GetUserDefaultLocaleName
+/// take it as a buffer too short (ERROR_INSUFFICIENT_BUFFER, nothing written), only 0 asks for the
+/// size; GetLocaleInfoW refuses it (ERROR_INVALID_PARAMETER). Expected values:
+/// tools/wineprobe/locale_neglen.c under Wine 12 (testdata/locale_neglen.wine.txt).
+#[test]
+fn negative_lengths() {
+    const NEGLEN: &str = include_str!("testdata/locale_neglen.wine.txt");
+    let check = |line: String| {
+        assert!(
+            NEGLEN.lines().any(|l| l == line),
+            "we print\n  {line}\nnot in locale_neglen.wine.txt"
+        );
+    };
+    let mut ctx = context();
+    put_w(&mut ctx, 0x2800, "en-US");
+    let en_us = || Ptr::<u16>::new(0x2800);
+    for len in [-1, -100, 0, 1, 6] {
+        let buf0 = |ctx: &Context| ctx.memory.read::<u16>(W);
+        ctx.memory.write::<u16>(W, u16::from(b'x'));
+        set_last_error(0xdead);
+        let r = GetLocaleInfoEx(&mut ctx, en_us(), 0x5c, W, len);
+        let e = GetLastError(&mut ctx);
+        check(format!(
+            "GetLocaleInfoEx(en-US, SNAME, len {len})={r} err={e} buf0={}",
+            buf0(&ctx)
+        ));
+        set_last_error(0xdead);
+        let r = GetLocaleInfoEx(&mut ctx, en_us(), 0x5 | 0x2000_0000, W, len);
+        let e = GetLastError(&mut ctx);
+        check(format!(
+            "GetLocaleInfoEx(en-US, ICOUNTRY|NUMBER, len {len})={r} err={e}"
+        ));
+        ctx.memory.write::<u16>(W, u16::from(b'x'));
+        set_last_error(0xdead);
+        let r = LCIDToLocaleName(&mut ctx, 0x407, W, len, 0);
+        let e = GetLastError(&mut ctx);
+        check(format!(
+            "LCIDToLocaleName(407, len {len})={r} err={e} buf0={}",
+            buf0(&ctx)
+        ));
+        ctx.memory.write::<u16>(W, u16::from(b'x'));
+        set_last_error(0xdead);
+        let r = GetUserDefaultLocaleName(&mut ctx, W, len);
+        let e = GetLastError(&mut ctx);
+        check(format!(
+            "GetUserDefaultLocaleName(len {len})={r} err={e} buf0={}",
+            buf0(&ctx)
+        ));
+        set_last_error(0xdead);
+        let r = GetLocaleInfoW(&mut ctx, 0x409, 0x5c, W, len);
+        let e = GetLastError(&mut ctx);
+        check(format!("GetLocaleInfoW(409, SNAME, len {len})={r} err={e}"));
+    }
+    set_last_error(0xdead);
+    let r = GetLocaleInfoEx(&mut ctx, Ptr::new(0), 0x5c, W, 85);
+    let e = GetLastError(&mut ctx);
+    check(format!("GetLocaleInfoEx(NULL, SNAME)={r} err={e}"));
+}
