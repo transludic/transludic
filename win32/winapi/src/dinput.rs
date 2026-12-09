@@ -323,7 +323,6 @@ pub fn DirectInputCreateA(
     DI_OK
 }
 
-const E_POINTER: u32 = 0x80004003;
 /// DIERR_NOTFOUND (HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)).
 const DIERR_NOTFOUND: u32 = make_dierror(0x02);
 const HRESULT_FILE_NOT_FOUND: u32 = make_dierror(0x02);
