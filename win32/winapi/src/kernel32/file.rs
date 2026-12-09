@@ -880,7 +880,7 @@ fn fixup_mask(pattern: &str) -> Vec<char> {
         m.pop();
     }
     for i in 0..m.len() {
-        let next = m.get(i + 1).copied();
+        let next = m.get(i.wrapping_add(1)).copied();
         match m.get_mut(i) {
             Some(c @ '.') if matches!(next, Some('*' | '?')) => *c = '"',
             Some(c @ '?') => *c = '>',
@@ -908,9 +908,9 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
     while let (Some(&nc), Some(&mc)) = (name.get(n), mask.get(m)) {
         match mc {
             '*' => {
-                m += 1;
+                m = m.saturating_add(1);
                 while mask.get(m) == Some(&'*') {
-                    m += 1;
+                    m = m.saturating_add(1);
                 }
                 let Some(&next) = mask.get(m) else {
                     return true; // the rest of the mask is all '*'
@@ -919,7 +919,7 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
                 while n < name.len() {
                     if !is_wildcard(c) {
                         while name.get(n).is_some_and(|&x| upper(x) != upper(c)) {
-                            n += 1;
+                            n = n.saturating_add(1);
                         }
                     }
                     if match_filename_part(
@@ -928,23 +928,23 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
                     ) {
                         return true;
                     }
-                    n += 1;
+                    n = n.saturating_add(1);
                 }
             }
             '<' => {
-                m += 1;
+                m = m.saturating_add(1);
                 let mut had_dot = false;
                 while n < name.len() {
                     let mut next_dot = n;
                     while name.get(next_dot).is_some_and(|&x| x != '.') {
-                        next_dot += 1;
+                        next_dot = next_dot.saturating_add(1);
                     }
                     if next_dot == name.len() && had_dot {
                         break;
                     }
                     if next_dot < name.len() {
                         had_dot = true;
-                        next_dot += 1;
+                        next_dot = next_dot.saturating_add(1);
                     }
                     if let Some(&next) = mask.get(m) {
                         let c = if next == '"' { '.' } else { next };
@@ -953,7 +953,7 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
                                 while n < next_dot
                                     && name.get(n).is_some_and(|&x| upper(x) != upper(c))
                                 {
-                                    n += 1;
+                                    n = n.saturating_add(1);
                                 }
                             }
                             if match_filename_part(
@@ -962,7 +962,7 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
                             ) {
                                 return true;
                             }
-                            n += 1;
+                            n = n.saturating_add(1);
                         }
                     }
                     n = next_dot;
@@ -970,20 +970,20 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
                 break;
             }
             '?' => {
-                m += 1;
-                n += 1;
+                m = m.saturating_add(1);
+                n = n.saturating_add(1);
             }
             '>' => {
-                m += 1;
+                m = m.saturating_add(1);
                 if nc == '.' {
                     while mask.get(m) == Some(&'>') {
-                        m += 1;
+                        m = m.saturating_add(1);
                     }
                     if m == mask.len() {
-                        n += 1;
+                        n = n.saturating_add(1);
                     }
                 } else {
-                    n += 1;
+                    n = n.saturating_add(1);
                 }
             }
             _ => {
@@ -991,13 +991,13 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
                 if upper(c) != upper(nc) {
                     return false;
                 }
-                m += 1;
-                n += 1;
+                m = m.saturating_add(1);
+                n = n.saturating_add(1);
             }
         }
     }
     while matches!(mask.get(m), Some('*' | '<' | '"' | '>')) {
-        m += 1;
+        m = m.saturating_add(1);
     }
     n == name.len() && m == mask.len()
 }

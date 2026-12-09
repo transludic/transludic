@@ -189,6 +189,7 @@ pub mod IDirectInput8 {
     }
 
     /// ULONG ()
+    // Wine: dlls/dinput/dinput.c dinput8_Release (the object goes with its last reference)
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirectInput8::Release");
