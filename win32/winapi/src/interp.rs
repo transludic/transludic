@@ -94,7 +94,10 @@ fn configure_cold() {
 /// Whether the cold code is callable in this thread: its module is instantiated here, or it is
 /// fully downloaded and can be now (host code_module_ready; never waits on the network).
 fn cold_ready() -> bool {
-    host::code_module_index("cold").is_some_and(host::code_module_ready)
+    static INDEX: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    INDEX
+        .get_or_init(|| host::code_module_index("cold"))
+        .is_some_and(host::code_module_ready)
 }
 
 const COLD_REPORT_FRAMES: u64 = 600;
