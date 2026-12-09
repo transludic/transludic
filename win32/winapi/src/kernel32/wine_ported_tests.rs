@@ -106,6 +106,7 @@ fn types_w(ctx: &mut runtime::Context, ty: u32, s: &[u16]) -> Vec<u16> {
     get_w(ctx, BUF, s.len())
 }
 
+// provenance: wine-data dlls/kernel32/tests/locale.c test_GetStringTypeW (LGPL-2.1-or-later)
 #[test]
 fn get_string_type_w() {
     let mut ctx = context();
