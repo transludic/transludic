@@ -705,6 +705,9 @@ pub(crate) mod test_util {
     /// A stdcall callback of four arguments (LPDSENUMCALLBACK...): ON_CALLBACK gets them in the
     /// first four slots, the fifth is whatever is above them on the stack.
     pub const CALLBACK_4: u32 = 0x1300;
+    /// A stdcall callback of three arguments (a DllMain): ON_CALLBACK gets them in the first
+    /// three slots; what it leaves in eax is the return value.
+    pub const CALLBACK_3: u32 = 0x1400;
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
@@ -733,11 +736,21 @@ pub(crate) mod test_util {
     fn callback_4(ctx: &mut Context) -> Cont {
         callback_n(ctx, CALLBACK_4, 4)
     }
-    static BLOCKS: [(u32, ContFn); 4] = [
+    fn callback_3(ctx: &mut Context) -> Cont {
+        callback_n(ctx, CALLBACK_3, 3)
+    }
+    fn return_from_x86(ctx: &mut Context) -> Cont {
+        ctx.return_from_x86()
+    }
+    static BLOCKS: [(u32, ContFn); 6] = [
         (RET, ret),
         (CALLBACK_A, callback_a),
         (CALLBACK_B, callback_b),
         (CALLBACK_4, callback_4),
+        (CALLBACK_3, callback_3),
+        // Where host::call_guest's calls return to (as a program's code map has it): function
+        // mode's enter_func looks the return address up.
+        (runtime::RETURN_FROM_X86_ADDR32, return_from_x86),
     ];
 
     pub fn context() -> Context {
