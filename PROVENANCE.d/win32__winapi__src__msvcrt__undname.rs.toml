@@ -5,10 +5,10 @@ scope = "file"
 functions = []
 licence = "LGPL-2.1-or-later"
 upstream = ["wine-12.0-rc1 dlls/msvcrt/undname.c", "wine-12.0-rc1 dlls/msvcrt/tests/cpp.c (tests: wine-data)", "wine-12.0-rc1 dlls/ucrtbase/tests (tests: wine-data)"]
-introduced_by = []
+introduced_by = ["85e81d92"]
 found_by = "lane"
 status = "being-replaced"
 replaced_by = {branch = "crtundname-fixes"}
-note = ""
+note = "tests module is wine-data (Wine's demangle tables)"
 clean_source = "LLVM MicrosoftDemangle (Apache-2.0 WITH LLVM-exception)"
 pending = "crtcxx-fixes"
