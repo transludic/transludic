@@ -1131,6 +1131,12 @@ pub fn SetWindowPos(
     // SetRes); z-order, activation and frame changes don't apply to the single window.
     const SWP_NOSIZE: u32 = 0x1;
     const SWP_NOMOVE: u32 = 0x2;
+    // A handle that isn't a window: FALSE, ERROR_INVALID_WINDOW_HANDLE (NtUserSetWindowPos's
+    // get_full_window_handle/is_window check).
+    if !super::wnd::is_window(hWnd.to_raw()) {
+        crate::kernel32::set_last_error(1400);
+        return false;
+    }
     if uFlags & (SWP_NOSIZE | SWP_NOMOVE) == SWP_NOSIZE | SWP_NOMOVE {
         return true;
     }

@@ -422,14 +422,3 @@ pub fn WinHelpA(
 ) -> bool {
     false
 }
-
-/// The system colors don't show anywhere (no window chrome): accepted.
-#[win32_derive::dllexport]
-pub fn SetSysColors(
-    _ctx: &mut Context,
-    _cElements: i32,
-    _lpaElements: u32,
-    _lpaRgbValues: u32,
-) -> bool {
-    true
-}
