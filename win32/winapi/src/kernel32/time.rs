@@ -145,7 +145,7 @@ pub fn QueryPerformanceFrequency(ctx: &mut Context, lpFrequency: crate::Ptr<u64>
 /// FILETIME units (100 ns) from 1601-01-01 to 1970-01-01.
 const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
 
-// provenance-begin: other-LicenseRef-Hinnant-date-algorithms Howard Hinnant, chrono-Compatible Low-Level Date Algorithms (civil_from_days, days_from_civil) (LicenseRef-Hinnant-public-domain) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance-begin: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") civil_from_days, days_from_civil (LicenseRef-PublicDomain)
 /// (year, month, day) for days since 1970-01-01 (Howard Hinnant's civil_from_days).
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;

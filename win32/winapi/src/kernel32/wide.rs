@@ -471,7 +471,7 @@ fn system_time(local: bool) -> [u16; 8] {
     let (secs, ms) = (ms.div_euclid(1000), ms.rem_euclid(1000) as u16);
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
-    // provenance-begin: other-LicenseRef-Hinnant-date-algorithms Howard Hinnant civil_from_days (no local copy) (LicenseRef-Hinnant-date-algorithms) (borderline: see plans/PROVENANCE_INVENTORY.md)
+    // provenance-begin: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") civil_from_days (LicenseRef-PublicDomain)
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);

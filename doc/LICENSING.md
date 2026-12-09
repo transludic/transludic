@@ -190,13 +190,12 @@ names, scoring constants or copied comments, so the file is listed.
 | win32/winapi/src/msvcrt/printf.rs, scanf.rs, qsort.rs; string.rs (`parse_int`) | FreeBSD libc vfprintf.c, vfscanf.c, qsort.c, strtoll.c | BSD-3-Clause (in part) |
 | win32/winapi/src/msvcrt/musl.rs, musl_data.rs | Arm optimized-routines as musl ships them (read from Wine's libs/musl) | MIT |
 | win32/winapi/src/x3daudio1_1.rs | FAudio F3DAudio (altered source version) | Zlib |
-| web/scalers.ts | xBR (Hyllian), ScaleFX (Sp00kyFox), MMPX (McGuire & Gagiu), FSR 1 (AMD, via libretro), crt-lottes | MIT; crt-lottes public domain |
+| web/scalers.ts | xBR (Hyllian), ScaleFX (Sp00kyFox), MMPX (McGuire & Gagiu), FSR 1 (AMD, via libretro), crt-lottes, sharp bilinear (libretro sharp-bilinear-simple, rsn8887 after TheMaister) | MIT; crt-lottes and sharp bilinear public domain |
 | web/public/coi-serviceworker.min.js | coi-serviceworker v0.1.7 (Guido Zuidhof), unmodified | MIT |
 | win32/winapi/src/fxhash.rs | rustc-hash's FxHash | MIT OR Apache-2.0 (used as Apache-2.0) |
 | win32/winapi/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (`inverse`) | SGI GLU's __gluInvertMatrixd (libutil/project.c; Wine carries it in dlls/glu32/project.c). Issue 628 | SGI-B-2.0 (LICENSES/SGI-B-2.0.txt) |
 | win32/winapi/src/opengl32/lighting.rs, texenv.rs (when present; glcov2-fixes) | Mesa | MIT (in part) |
-| dos/src/flat/bios.rs, win32/winapi/src/kernel32/time.rs, kernel32/extra.rs, kernel32/wide.rs, win32/winapi/src/msvcrt/time.rs | Howard Hinnant's civil-date algorithms (days_from_civil, civil_from_days) | believed public domain, unconfirmed (issue 0667; in part) |
-| dos/src/lib.rs, dos/src/dosapi.rs, dos/src/flat/bios.rs, tc/src/codegen/mod.rs | values matching DOSBox(-X) behaviour; no code known copied, no source compared | GPL-2.0-or-later upstream; for a decision (issue 0668) |
+| dos/src/flat/bios.rs, win32/winapi/src/kernel32/time.rs, kernel32/extra.rs, kernel32/wide.rs, win32/winapi/src/msvcrt/time.rs | Howard Hinnant's civil-date algorithms (days_from_civil, civil_from_days), "chrono-Compatible Low-Level Date Algorithms" | public domain ("Consider these donated to the public domain."; in part) |
 | third_party/libm | the Rust port of musl's libm | MIT |
 
 ## Reference only, factual, or own
@@ -249,3 +248,10 @@ names, scoring constants or copied comments, so the file is listed.
 - Code that only follows Wine's behaviour keeps citing it (`// Wine: …`). It doesn't need a header.
 - Issue 600 notes a planned gate: a grep for licence and port wording ("Copyright", "LGPL", "port of",
   "ported") that is checked against NOTICE.
+
+## DOS values once suspected to follow DOSBox (issue 0668, closed)
+dos/src/lib.rs (the .COM load segment, the default environment and memory top), dos/src/dosapi.rs (INT 21h 4Ah and
+4B03h return registers), tc/src/codegen/mod.rs (a DOS EXE's initial ESI/EDI/EBP) and dos/src/flat/bios.rs (the
+default INT 33h arrow cursor) hold standard values of the PC, BIOS and DOS, cited to Ralf Brown's Interrupt List
+beside each one. The project didn't use DOSBox's source (the user, 2026-12-08); comments that say "from dosbox"
+record where a value was checked, not where it came from. These are facts, under Apache-2.0 with the rest.

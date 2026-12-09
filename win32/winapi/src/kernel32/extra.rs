@@ -583,7 +583,7 @@ pub fn GlobalAddAtomW(_ctx: &mut Context, _lpString: u32) -> u16 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-// provenance: other-LicenseRef-Hinnant-date-algorithms Howard Hinnant days_from_civil (the date arithmetic in SystemTimeToFileTime) (no local copy) (LicenseRef-Hinnant-date-algorithms) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") days_from_civil (LicenseRef-PublicDomain)
 
 /// FILETIME (100 ns units since 1601) for a SYSTEMTIME.
 #[win32_derive::dllexport]

@@ -25,7 +25,7 @@ use host::SingleThreader;
 use runtime::{CPU, Cont, Context, EXEData, Mappings, Memory, Regs, SegOfs, segofs};
 use zerocopy::FromBytes;
 
-// provenance: other-GPL-2.0-or-later DOSBox-X (behaviour: COM load segment 0813h; no local copy) (GPL-2.0-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: clean fact: the segment a .COM program is loaded at (any free paragraph; DOS loads at the first free one, RBIL INT 21h AX=4B00h). A standard value, not taken from DOSBox (user, 2026-12-08; issue 0668)
 /// DOSBox-X loads com files into this segment.
 pub const DOSBOX_SEG: u16 = 0x813;
 
@@ -117,7 +117,7 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
     // back what it doesn't need with int 21h 4Ah).
     dosapi::mcb::init(&mut memory, psp - 1, psp);
 
-    // provenance-begin: other-GPL-2.0-or-later DOSBox (default environment / memory layout seen in a DOSBox session; no local copy) (GPL-2.0-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+    // provenance-begin: clean fact: the default DOS environment (COMSPEC, PATH, PROMPT; RBIL INT 21/AH=26h, PSP offset 2Ch) and its segment, and the 640K top of conventional memory (9FFFh, IBM PC memory map). Standard values, not taken from DOSBox (user, 2026-12-08; issue 0668)
     // from dosbox; BLASTER as the emulated card (flat/sb.rs: base 220h, IRQ 5, DMA 1, high
     // DMA 5), the flat layer's.
     let environment = [

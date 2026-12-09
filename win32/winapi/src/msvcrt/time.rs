@@ -25,7 +25,7 @@ fn now() -> (i64, i64) {
     ((ms / 1000.0).floor() as i64, tz_minutes as i64 * 60)
 }
 
-// provenance: other-LicenseRef-Hinnant-date-algorithms Howard Hinnant civil_from_days (LicenseRef-Hinnant-public-domain) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") civil_from_days (LicenseRef-PublicDomain)
 /// Days since 1970-01-01 -> (year, month 1-12, day 1-31) (Howard Hinnant's civil_from_days).
 fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;

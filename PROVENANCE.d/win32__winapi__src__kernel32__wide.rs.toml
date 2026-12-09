@@ -1,9 +1,9 @@
 # win32/winapi/src/kernel32/wide.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
 path = "win32/winapi/src/kernel32/wide.rs"
-class = "other-LicenseRef-Hinnant-date-algorithms"
+class = "other-LicenseRef-PublicDomain"
 scope = "partial"
 functions = ["system_time (part)"]
-licence = "LicenseRef-Hinnant-date-algorithms"
+licence = "LicenseRef-PublicDomain (Hinnant: \"Consider these donated to the public domain.\")"
 upstream = ["Howard Hinnant civil_from_days (no local copy)"]
 introduced_by = ["3020d19d"]
 found_by = "review"

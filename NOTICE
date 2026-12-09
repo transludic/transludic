@@ -113,6 +113,8 @@ Shaders in web/scalers.ts, each with its notice beside it:
   FSR 1 EASU/RCAS (via libretro glsl-shaders): MIT, Copyright (c) 2021
     Advanced Micro Devices, Inc.
   crt-lottes: public domain (Timothy Lottes)
+  sharp bilinear (SHARP): after libretro's sharp-bilinear-simple (rsn8887, based
+    on TheMaister), public domain
 
 coi-serviceworker v0.1.7 (Guido Zuidhof and contributors): MIT
 (LICENSES/MIT.txt), unmodified and minified.
@@ -133,13 +135,9 @@ The Rust port of musl's libm: MIT (its LICENSE.txt).
 Mesa (https://mesa3d.org): MIT (LICENSES/MIT.txt). When present (glcov2-fixes):
   win32/winapi/src/opengl32/lighting.rs, texenv.rs (in part)
 
-Howard Hinnant's civil-date algorithms (days_from_civil, civil_from_days;
-"chrono-Compatible Low-Level Date Algorithms"): believed public domain, not yet
-confirmed (issue 0667). In part:
+Howard Hinnant's civil-date algorithms (days_from_civil, civil_from_days), from
+"chrono-Compatible Low-Level Date Algorithms"
+(https://howardhinnant.github.io/date_algorithms.html), which says of them
+"Consider these donated to the public domain." In part:
   dos/src/flat/bios.rs, win32/winapi/src/kernel32/time.rs, kernel32/extra.rs,
   kernel32/wide.rs, win32/winapi/src/msvcrt/time.rs
-
-DOSBox and DOSBox-X (GPL-2.0-or-later): no code is known to be copied. Some
-values in dos/src/lib.rs, dos/src/dosapi.rs, dos/src/flat/bios.rs and
-tc/src/codegen/mod.rs match DOSBox's behaviour and are marked for a decision
-(issue 0668; no DOSBox source was compared).

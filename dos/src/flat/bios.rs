@@ -501,7 +501,7 @@ pub fn int15(ctx: &mut Context) {
 pub fn date() -> (u16, u8, u8, u8) {
     let (secs, _) = clock();
     let days = (secs / 86400) as i64;
-    // provenance-begin: other-LicenseRef-Hinnant-date-algorithms Howard Hinnant, 'chrono-Compatible Low-Level Date Algorithms' civil_from_days (no local copy) (LicenseRef-Hinnant-date-algorithms) (borderline: see plans/PROVENANCE_INVENTORY.md)
+    // provenance-begin: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") civil_from_days (LicenseRef-PublicDomain)
     // Civil from days (Howard Hinnant's algorithm).
     let z = days + 719468;
     let era = z.div_euclid(146097);
@@ -591,7 +591,7 @@ fn bcd(v: u8) -> u8 {
     ((v / 10) << 4) | (v % 10)
 }
 
-// provenance-begin: other-GPL-2.0-or-later Unknown: possibly DOSBox src/ints/mouse.cpp default cursor masks or the Microsoft Mouse driver's default arrow (no local copy) (GPL-2.0-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: clean fact: the default INT 33h graphics cursor, the standard arrow (RBIL INT 33/AX=0009h, define graphics cursor): a standard bitmap, not taken from DOSBox (user, 2026-12-08; issue 0668)
 /// The default graphics cursor: an arrow, its screen mask (ANDed) and cursor mask (XORed),
 /// a row per word, bit 15 the leftmost pixel; the hot spot at its tip (0, 0).
 const ARROW: ([u16; 16], [u16; 16]) = (
@@ -612,7 +612,6 @@ pub struct CursorShape {
     pub cursor: [u16; 16],
     pub hot: (i16, i16),
 }
-// provenance-end
 
 /// The mouse driver's state. References: RBIL INT 33 (the Microsoft Mouse driver's
 /// functions).
