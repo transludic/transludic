@@ -339,7 +339,14 @@ pub fn enum_devices(ctx: &mut Context, cb: u32, context: u32, version: u32, desc
         wr_words(ctx, descs.wrapping_add(DESC_V3), l);
         let r = ctx.call_guest(
             runtime::Cont(Context::enter_func, cb),
-            &[guid_at, desc, name, descs, descs + DESC_V3, context],
+            &[
+                guid_at,
+                desc,
+                name,
+                descs,
+                descs.wrapping_add(DESC_V3),
+                context,
+            ],
         );
         if r != 1 {
             // D3DENUMRET_CANCEL

@@ -3008,7 +3008,11 @@ pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
     // not 63 >> 2; wine_probe_d3dim.txt's render lines).
     use format::fmt;
     fn q(v: u8, max: u16) -> u16 {
-        (u32::from(v).wrapping_mul(u32::from(max)).wrapping_add(127) / 255) as u16
+        u32::from(v)
+            .wrapping_mul(u32::from(max))
+            .wrapping_add(127)
+            .checked_div(255)
+            .unwrap_or(0) as u16
     }
     let pack16: Option<fn(&[u8]) -> u16> = match dst.format {
         fmt::R5G6B5 => Some(|s| q(s[0], 31) << 11 | q(s[1], 63) << 5 | q(s[2], 31)),
