@@ -1251,7 +1251,7 @@ use runtime::Context;",
                 Some(&end) => end,
                 None => blocks_text.len(),
             };
-            parts.push(format!("{prefix}_{:02}", parts.len()));
+            parts.push(format!("part_{:02}", parts.len()));
             ranges.push(start..end);
             start = end;
         }
@@ -1342,7 +1342,7 @@ use runtime::Context;",
             }
         }
 
-        self.gen_init();
+        self.gen_init(outdir)?;
         if self.layout.is_none() {
             self.gen_stub_imports();
         }

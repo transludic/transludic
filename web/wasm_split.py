@@ -30,8 +30,11 @@ A DLL's image can be split out too (build-wasm.sh split_images: its crate's init
 sections out, and winapi's loader places them at LoadLibrary): each `<name>=<path>` argument
 after the binary is such an image (tc's data/split.img), copied to `<name>.<name>.img` beside the
 module and listed under "images" (name, file, size, hash), which the page mounts as the file
-/theseus-split/<name>.img. Every image must belong to a split code module: a DLL whose code
-stayed in the program's module would be loaded with its image missing.
+/theseus-split/<name>.img.
+
+Prune to profile (tc TC_KEEP_FUNCS): the module named "cold" holds the cold code, and the argument
+`cold=<list>` is the cold functions' entries, copied to `<name>.cold.funcs` and listed as "cold"
+(the page mounts it as /theseus-split/cold.funcs and sets THESEUS_COLD).
 
 Usage: python3 web/wasm_split.py <module.wasm> <pattern> [wasm-split binary] [<name>=<image>...]
 """
@@ -124,17 +127,20 @@ def main():
     for _, n in function_names(data):
         m = pattern.match(n)
         if m:
-            groups.setdefault(m.group(1).lower(), []).append(n)
-    if not groups:
-        if image_args:
-            sys.exit(f"{path}: no function matches {pattern.pattern}, but images are split out: "
-                     + ", ".join(n for n, _ in image_args))
+            # The first group that matched names the module (a pattern may join alternatives).
+            mod = next(g for g in m.groups() if g is not None)
+            groups.setdefault(mod.lower(), []).append(n)
+    if not groups and not image_args:
         print(f"{path}: no function matches {pattern.pattern}; not split", file=sys.stderr)
         return
-    missing = [n for n, _ in image_args if n.lower() not in groups]
+    # An image needs no code module of its own (the loader places it when the program loads the
+    # DLL, code module or not: a profile-pruned build may leave a DLL no split code at all).
+    missing = [n for n, _ in image_args if n.lower() not in groups and n != "cold"]
     if missing:
-        sys.exit(f"{path}: images split out without their code module: {', '.join(missing)} "
-                 f"(code modules: {', '.join(sorted(groups))})")
+        print(f"{path}: images split out without a code module of their own: {', '.join(missing)}",
+              file=sys.stderr)
+    if any(n == "cold" for n, _ in image_args) and "cold" not in groups:
+        sys.exit(f"{path}: a cold list but no cold code (pattern {pattern.pattern})")
     build = short_hash(data + pattern.pattern.encode())[:8]
     imports_ns = f"primary.{build}"
     with tempfile.TemporaryDirectory() as tmp:
@@ -143,14 +149,19 @@ def main():
             for mod, names in sorted(groups.items()):
                 f.write(mod + "\n" + "\n".join(names) + "\n\n")
         primary = os.path.join(tmp, "primary.wasm")
-        subprocess.run(
-            [tool, "--multi-split", "-g", "--manifest", manifest, "--out-prefix", os.path.join(tmp, "s_"),
-             "-o", primary, "--no-placeholders", "--import-namespace", imports_ns, "--enable-threads", "--enable-bulk-memory",
-             "--enable-mutable-globals", "--enable-nontrapping-float-to-int", "--enable-sign-ext",
-             "--enable-simd", "--enable-reference-types", "--enable-multivalue", path],
-            check=True,
-        )
-        check_no_direct_calls(primary, tool)
+        if not groups:
+            # Images only: the module stays whole (it still gets the build's id).
+            with open(primary, "wb") as f:
+                f.write(data)
+        else:
+            subprocess.run(
+                [tool, "--multi-split", "-g", "--manifest", manifest, "--out-prefix", os.path.join(tmp, "s_"),
+                 "-o", primary, "--no-placeholders", "--import-namespace", imports_ns, "--enable-threads", "--enable-bulk-memory",
+                 "--enable-mutable-globals", "--enable-nontrapping-float-to-int", "--enable-sign-ext",
+                 "--enable-simd", "--enable-reference-types", "--enable-multivalue", path],
+                check=True,
+            )
+            check_no_direct_calls(primary, tool)
         # The build's id, for the page to check (a custom section: id 0, size, name, payload).
         pdata = open(primary, "rb").read()
         section = b"\x0dtheseus.split" + build.encode()
@@ -166,13 +177,25 @@ def main():
         with open(path, "wb") as f:
             f.write(pdata)
     images = []
+    cold = None
     for img_name, img_path in image_args:
+        if img_name == "cold":
+            # Prune to profile: the cold functions' entries (runtime cold.rs, THESEUS_COLD), which
+            # the page mounts as /theseus-split/cold.funcs.
+            cdata = open(img_path, "rb").read()
+            file = f"{stem}.cold.funcs"
+            with open(os.path.join(out_dir, file), "wb") as f:
+                f.write(cdata)
+            cold = {"name": "cold", "file": file, "size": len(cdata), "hash": short_hash(cdata)}
+            continue
         idata = open(img_path, "rb").read()
         file = f"{stem}.{img_name.lower()}.img"
         with open(os.path.join(out_dir, file), "wb") as f:
             f.write(idata)
         images.append({"name": img_name.lower(), "file": file, "size": len(idata), "hash": short_hash(idata)})
     info = {"build": build, "imports": imports_ns, "modules": modules, "images": images}
+    if cold:
+        info["cold"] = cold
     with open(os.path.join(out_dir, f"{stem}.split.json"), "w") as f:
         json.dump(info, f, indent=1)
     moved = sum(m["size"] for m in modules)
