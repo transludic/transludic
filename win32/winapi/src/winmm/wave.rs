@@ -129,11 +129,15 @@ fn wave_out_caps(ctx: &mut Context, id: u32, caps: u32, size: u32, wide: bool) -
     MMSYSERR_NOERROR
 }
 
+// Wine: dlls/winmm/waveform.c waveOutGetDevCapsA (as waveOutGetDevCapsW, the name narrowed)
+// provenance: wine-informed dlls/winmm/waveform.c waveOutGetDevCapsA
 #[win32_derive::dllexport]
 pub fn waveOutGetDevCapsA(ctx: &mut Context, uDeviceID: u32, pwoc: u32, cbwoc: u32) -> u32 {
     wave_out_caps(ctx, uDeviceID, pwoc, cbwoc, false)
 }
 
+// Wine: dlls/winmm/waveform.c waveOutGetDevCapsW
+// provenance: wine-informed dlls/winmm/waveform.c waveOutGetDevCapsW
 #[win32_derive::dllexport]
 pub fn waveOutGetDevCapsW(ctx: &mut Context, uDeviceID: u32, pwoc: u32, cbwoc: u32) -> u32 {
     wave_out_caps(ctx, uDeviceID, pwoc, cbwoc, true)
@@ -381,7 +385,7 @@ fn thread_proc(
                 partial = if out_len == len {
                     consumed
                 } else {
-                    consumed / 2
+                    consumed >> 1
                 };
                 break;
             }
@@ -862,7 +866,7 @@ pub fn waveOutGetPosition(ctx: &mut Context, hwo: u32, pmmt: u32, cbmmt: u32) ->
     let (kind, value) = if kind == TIME_SAMPLES {
         (TIME_SAMPLES, frames)
     } else {
-        let cb = u64::from(frames) * u64::from(pos.bytes_per_sec);
+        let cb = u64::from(frames).saturating_mul(u64::from(pos.bytes_per_sec));
         let cb = cb.checked_div(u64::from(pos.sample_rate)).unwrap_or(0) as u32;
         (TIME_BYTES, cb)
     };

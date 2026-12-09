@@ -173,7 +173,7 @@ fn iget(h: u32, field: u32) -> u32 {
         s.files
             .iter()
             .find(|f| f.handle == h)
-            .and_then(|f| f.info.get((field / 4) as usize).copied())
+            .and_then(|f| f.info.get((field >> 2) as usize).copied())
             .unwrap_or(0)
     })
 }
@@ -184,7 +184,7 @@ fn iset(h: u32, field: u32, v: u32) {
             .files
             .iter_mut()
             .find(|f| f.handle == h)
-            .and_then(|f| f.info.get_mut((field / 4) as usize))
+            .and_then(|f| f.info.get_mut((field >> 2) as usize))
         {
             *d = v;
         }
@@ -756,7 +756,7 @@ fn open(ctx: &mut Context, name: u32, refinfo: u32, flags: u32) -> u32 {
         return fail_open(ctx, h, proc_, mi);
     }
     for (i, v) in ref_adw.iter().enumerate() {
-        iset(mi, info::ADW_INFO + 4 * i as u32, *v);
+        iset(mi, info::ADW_INFO.wrapping_add((i as u32) << 2), *v);
     }
 
     // The procedure opens the file.
@@ -1275,12 +1275,14 @@ pub fn mmioCreateChunk(ctx: &mut Context, hmmio: u32, lpck: u32, wFlags: u32) ->
     } else if wFlags == MMIO_CREATERIFF {
         wr(ctx, lpck, FOURCC_RIFF);
     }
-    let mut size = 8u32;
-    wr(ctx, lpck.wrapping_add(12), old.wrapping_add(size));
+    wr(ctx, lpck.wrapping_add(12), old.wrapping_add(8));
     let id = rd(ctx, lpck);
-    if id == FOURCC_RIFF || id == FOURCC_LIST {
-        size += 4;
-    }
+    // The header: id and size, and the type for RIFF and LIST.
+    let size: u32 = if id == FOURCC_RIFF || id == FOURCC_LIST {
+        12
+    } else {
+        8
+    };
     wr(ctx, lpck.wrapping_add(16), MMIO_DIRTY);
     let ix = mmioWrite(ctx, hmmio, lpck, size);
     if ix != size as i32 {

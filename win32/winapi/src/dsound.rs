@@ -444,7 +444,7 @@ pub(crate) const DSBPN_OFFSETSTOP: u32 = u32::MAX;
 // end, those below (playpos + len) % buflen too), called by DSOUND_MixInBuffer with the mix
 // position before and after
 fn notify_crossed(notifies: &[(u32, u32)], pos: u32, len: u32, buflen: u32) -> Vec<u32> {
-    let end = u64::from(pos) + u64::from(len);
+    let end = u64::from(pos).saturating_add(u64::from(len));
     let wrapped = end.saturating_sub(u64::from(buflen));
     notifies
         .iter()

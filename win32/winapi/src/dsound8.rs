@@ -1546,12 +1546,10 @@ pub mod IDirectSoundNotify {
         let positions = bytes
             .chunks_exact(8)
             .map(|c| {
-                let word = |i: usize| {
-                    c.get(i..i + 4)
-                        .and_then(|w| <[u8; 4]>::try_from(w).ok())
-                        .map_or(0, u32::from_le_bytes)
-                };
-                (word(0), word(4))
+                let mut words = c
+                    .chunks_exact(4)
+                    .map(|w| <[u8; 4]>::try_from(w).map_or(0, u32::from_le_bytes));
+                (words.next().unwrap_or(0), words.next().unwrap_or(0))
             })
             .collect();
         if dsound::set_notifies(buffer(this), positions) {
