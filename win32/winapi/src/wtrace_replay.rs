@@ -22,8 +22,6 @@ const KNOWN: &[(&str, &str)] = &[
     ("kernel32!GetStringTypeA", "0506"),
     ("kernel32!SetThreadExecutionState", "0507"),
     ("kernel32!GetProfileIntA", "0508"),
-    ("user32!GetWindowTextLengthA", "0555"),
-    ("gdi32!SetSystemPaletteUse", "0556"),
     ("d3d9!IDirect3D9::RegisterSoftwareDevice", "0572"),
     ("d3d9!IDirect3DCubeTexture9::GetAutoGenFilterType", "0573"),
     ("d3d9!IDirect3DVolumeTexture9::GetAutoGenFilterType", "0573"),
