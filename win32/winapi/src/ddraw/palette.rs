@@ -68,14 +68,31 @@ impl Palette {
                     peFlags: f,
                 };
             }
-            if self.flags & DDPCAPS_ALLOW256 == 0 && self.entries.len() == 256 {
+            // wined3d keeps a 256-entry table whatever the palette's size: entry 0 is black and
+            // entry 255 white for any size (255 past a smaller palette's end: `white_255`).
+            if self.flags & DDPCAPS_ALLOW256 == 0 {
                 if let Some(e) = self.entries.first_mut() {
                     (e.peRed, e.peGreen, e.peBlue) = (0, 0, 0);
                 }
-                if let Some(e) = self.entries.last_mut() {
+                if self.entries.len() == 256
+                    && let Some(e) = self.entries.last_mut()
+                {
                     (e.peRed, e.peGreen, e.peBlue) = (255, 255, 255);
                 }
             }
+        }
+    }
+
+    // provenance: wine-informed dlls/wined3d/palette.c wined3d_palette_set_entries (LGPL-2.1-or-later)
+    /// The color index `i` shows: the entry, or past a smaller palette's end wined3d's table
+    /// (zeroed: black; entry 255 white without DDPCAPS_ALLOW256, wined3d_palette_set_entries).
+    pub fn color(&self, i: usize) -> (u8, u8, u8) {
+        match self.entries.get(i) {
+            Some(e) => (e.peRed, e.peGreen, e.peBlue),
+            None if i == 255 && self.flags & (DDPCAPS_ALLOW256 | DDPCAPS_8BITENTRIES) == 0 => {
+                (255, 255, 255)
+            }
+            None => (0, 0, 0),
         }
     }
 

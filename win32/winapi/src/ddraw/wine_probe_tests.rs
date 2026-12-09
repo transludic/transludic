@@ -362,7 +362,7 @@ fn ddraw_interfaces_as_wine() {
             let mut r = Rec(vec![]);
             let dd1 = new_ddraw(ctx, Some(&mut r));
             let surf = make_surface(ctx, dd1);
-            let mut qi = |ctx: &mut Context, r: &mut Rec, label: &str, iid: &str| {
+            let qi = |ctx: &mut Context, r: &mut Rec, label: &str, iid: &str| {
                 guid(ctx, IID, iid);
                 let hr = IDirectDraw::QueryInterface(ctx, dd1, IID, OUT);
                 r.p(label, hr);
@@ -1129,6 +1129,7 @@ fn failed_set_clip_list_leaves_none() {
     );
 }
 
+// provenance: wine-data dlls/ddraw/tests/ddraw2.c create_device (LGPL-2.1-or-later)
 /// A Z buffer attaches to a 3D device surface through IDirectDrawSurface (ported from Wine's
 /// dlls/ddraw/tests/ddraw2.c create_device: "Failed to attach depth buffer"), as
 /// ddraw_surface4_AddAttachedSurface's PRIMARYSURFACE|3DDEVICE + ZBUFFER arm allows; an
@@ -1178,7 +1179,7 @@ fn z_buffer_attaches_to_3d_device_surface() {
 
 /// An 8-bit surface showing a palette of fewer than 256 entries (SetPalette takes a 2-bit
 /// palette on it, as Wine's ddraw_surface_set_palette does): an index past the palette's end
-/// is drawn black, not a panic.
+/// shows wined3d's 256-entry table (black, 255 white), not a panic.
 #[test]
 fn short_palette_on_8_bit_surface() {
     in_own_process(
@@ -1209,7 +1210,147 @@ fn short_palette_on_8_bit_surface() {
             let surf = surf.borrow();
             crate::guest::write_bytes(&mut ctx.memory, addr, &[1, 200, 3, 255]);
             let rgba = surf.to_rgba(&ctx.memory, &surf.palette).unwrap();
-            assert_eq!(&rgba[..8], &[0x7f, 0x7f, 0x7f, 0xff, 0, 0, 0, 0xff]);
+            // Entry 1; 200 past the end (wined3d's zeroed table); entry 3; 255, white without
+            // DDPCAPS_ALLOW256 whatever the palette's size (wined3d_palette_set_entries).
+            assert_eq!(
+                &rgba[..16],
+                &[
+                    0x7f, 0x7f, 0x7f, 0xff, 0, 0, 0, 0xff, 0x7f, 0x7f, 0x7f, 0xff, 255, 255, 255,
+                    0xff
+                ]
+            );
+        },
+    );
+}
+
+// provenance: wine-data dlls/ddraw/tests/ddraw7.c test_getdc (LGPL-2.1-or-later)
+/// A cube map's faces as Wine's ddraw_texture_init makes them, and as ddraw7.c test_getdc
+/// walks them (GetAttachedSurface with {COMPLEX, CUBEMAP_NEGATIVEZ} from the root, then from
+/// that face): the root is the positive X face (CUBEMAP | POSITIVEX, ALLFACES cleared), each
+/// other face has its own bit, and a face's next level is a MIPMAPSUBLEVEL with the face's bit.
+#[test]
+fn cube_map_faces_as_wine() {
+    in_own_process(concat!(module_path!(), "::cube_map_faces_as_wine"), || {
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        let dd1 = new_ddraw(ctx, None);
+        guid(ctx, IID, "IID_IDirectDraw7");
+        assert_eq!(IDirectDraw::QueryInterface(ctx, dd1, IID, OUT), DD::OK);
+        let dd7 = rd(ctx, OUT);
+        fill(ctx, DESC, 124, 0);
+        wr(ctx, DESC, 124);
+        wr(ctx, DESC + 4, 0x1 | 0x2 | 0x4 | 0x1000); // CAPS | HEIGHT | WIDTH | PIXELFORMAT
+        wr(ctx, DESC + 8, 4);
+        wr(ctx, DESC + 12, 4);
+        let pf = DESC + 72;
+        wr(ctx, pf, 32);
+        wr(ctx, pf + 4, 0x40); // DDPF_RGB
+        wr(ctx, pf + 12, 32);
+        wr(ctx, pf + 16, 0xff0000);
+        wr(ctx, pf + 20, 0xff00);
+        wr(ctx, pf + 24, 0xff);
+        wr(ctx, DESC + 104, 0x1000 | 0x8 | 0x400000 | 0x800); // TEXTURE|COMPLEX|MIPMAP|SYSMEM
+        wr(ctx, DESC + 108, 0x200 | 0xfc00); // CUBEMAP | ALLFACES
+        assert_eq!(IDirectDraw7::CreateSurface(ctx, dd7, DESC, OUT, 0), DD::OK);
+        let root = rd(ctx, OUT);
+        let caps2 = |ctx: &mut Context, s: u32| {
+            fill(ctx, DESC, 124, 0);
+            wr(ctx, DESC, 124);
+            assert_eq!(IDirectDrawSurface7::GetSurfaceDesc(ctx, s, DESC), DD::OK);
+            rd(ctx, DESC + 108)
+        };
+        assert_eq!(caps2(ctx, root), 0x200 | 0x400);
+        let get = |ctx: &mut Context, s: u32| {
+            fill(ctx, CAPS, 16, 0);
+            wr(ctx, CAPS, 0x8); // DDSCAPS_COMPLEX
+            wr(ctx, CAPS + 4, 0x8000); // DDSCAPS2_CUBEMAP_NEGATIVEZ
+            let hr = IDirectDrawSurface7::GetAttachedSurface(ctx, s, CAPS, OUT);
+            (hr, rd(ctx, OUT))
+        };
+        let (hr, negz) = get(ctx, root);
+        assert_eq!(hr, DD::OK);
+        assert_eq!(caps2(ctx, negz), 0x200 | 0x8000);
+        let (hr, level1) = get(ctx, negz);
+        assert_eq!(hr, DD::OK);
+        assert_eq!(caps2(ctx, level1), 0x200 | 0x8000 | 0x10000);
+        let (hr, level2) = get(ctx, level1);
+        assert_eq!(hr, DD::OK);
+        assert_eq!(caps2(ctx, level2), 0x200 | 0x8000 | 0x10000);
+        let (hr, _) = get(ctx, level2);
+        assert_eq!(hr, DD::ERR_NOTFOUND, "4x4: three levels");
+    });
+}
+
+// provenance: wine-data dlls/ddraw/tests/ddraw1.c test_surface_attachment (LGPL-2.1-or-later)
+/// A flip chain built with AddAttachedSurface from IDirectDraw surfaces, step by step as Wine's
+/// dlls/ddraw/surface.c ddraw_surface_attach_surface, ddraw_surface_delete_attached_surface and
+/// ddraw_surface_cleanup do it (ddraw1.c test_surface_attachment checks the same caps): the
+/// first attachment makes a front buffer and a back buffer; a second goes in right after the
+/// surface it is attached to (Wine's else arm); deleting it leaves the front buffer's caps and
+/// makes the next surface the back buffer; the start's last Release detaches the rest.
+#[test]
+fn explicit_flip_chain_as_wine() {
+    in_own_process(
+        concat!(module_path!(), "::explicit_flip_chain_as_wine"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd1 = new_ddraw(ctx, None);
+            let (a, b, c) = (
+                make_surface(ctx, dd1),
+                make_surface(ctx, dd1),
+                make_surface(ctx, dd1),
+            );
+            const FLIP: u32 = 0x10;
+            const FRONT: u32 = 0x20;
+            const BACK: u32 = 0x4;
+            let caps = |ctx: &mut Context, s: u32| {
+                wr(ctx, CAPS, 0);
+                assert_eq!(IDirectDrawSurface::GetCaps(ctx, s, CAPS), DD::OK);
+                rd(ctx, CAPS) & (FLIP | FRONT | BACK)
+            };
+            let next = |ctx: &mut Context, s: u32| {
+                wr(ctx, CAPS, FLIP);
+                assert_eq!(
+                    IDirectDrawSurface::GetAttachedSurface(ctx, s, CAPS, OUT),
+                    DD::OK
+                );
+                let n = rd(ctx, OUT);
+                IDirectDrawSurface::Release(ctx, n);
+                n
+            };
+            assert_eq!(IDirectDrawSurface::AddAttachedSurface(ctx, a, b), DD::OK);
+            assert_eq!((caps(ctx, a), caps(ctx, b)), (FLIP | FRONT, FLIP | BACK));
+            assert_eq!((next(ctx, a), next(ctx, b)), (b, a));
+            assert_eq!(
+                IDirectDrawSurface::AddAttachedSurface(ctx, a, b),
+                DD::ERR_SURFACEALREADYATTACHED
+            );
+            assert_eq!(IDirectDrawSurface::AddAttachedSurface(ctx, a, c), DD::OK);
+            assert_eq!(caps(ctx, c), FLIP);
+            assert_eq!((next(ctx, a), next(ctx, c)), (c, b));
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, b, 0, c),
+                DD::ERR_SURFACENOTATTACHED
+            );
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, a, 0, c),
+                DD::OK
+            );
+            assert_eq!(
+                (caps(ctx, a), caps(ctx, b), caps(ctx, c)),
+                (FLIP | FRONT, FLIP | BACK, 0)
+            );
+            assert_eq!(next(ctx, a), b);
+            // b holds the attachment's reference: 2, then 1 once a is gone.
+            assert_eq!(IDirectDrawSurface::AddRef(ctx, b), 3);
+            assert_eq!(IDirectDrawSurface::Release(ctx, b), 2);
+            assert_eq!(IDirectDrawSurface::Release(ctx, a), 0);
+            assert_eq!(caps(ctx, b), 0);
+            assert_eq!(IDirectDrawSurface::AddRef(ctx, b), 2);
+            assert_eq!(IDirectDrawSurface::Release(ctx, b), 1);
+            // Free to join another chain.
+            assert_eq!(IDirectDrawSurface::AddAttachedSurface(ctx, c, b), DD::OK);
         },
     );
 }

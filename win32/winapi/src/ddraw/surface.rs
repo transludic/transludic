@@ -769,14 +769,14 @@ pub fn get_attached_surface(ctx: &mut Context, this: u32, caps: u32, out: u32) -
         }
     };
     let candidates: Vec<SurfRc> = {
+        // Wine's complex_array order: a cube map's other faces, then the next level or buffer
+        // (complex_array[0]), then the surfaces attached with AddAttachedSurface.
+        let next = complex_next(&s);
         let sb = s.borrow();
-        // Wine's complex_array order: a cube map's other faces, then the next level or buffer.
         sb.faces
             .iter()
             .cloned()
-            .chain(sb.attached.iter().cloned())
-            .chain(sb.flip_next.as_ref().and_then(|w| w.upgrade()))
-            .chain(sb.ring_root.as_ref().and_then(|r| r.upgrade()))
+            .chain(next)
             .chain(sb.explicit.iter().cloned())
             .collect()
     };
@@ -815,14 +815,14 @@ pub fn enum_attached_surfaces(ctx: &mut Context, this: u32, context: u32, callba
         return DD::ERR_INVALIDPARAMS;
     }
     let list: Vec<SurfRc> = {
+        // Wine's complex_array order: a cube map's other faces, then the next level or buffer
+        // (complex_array[0]), then the surfaces attached with AddAttachedSurface.
+        let next = complex_next(&s);
         let sb = s.borrow();
-        // Wine's complex_array order: a cube map's other faces, then the next level or buffer.
         sb.faces
             .iter()
             .cloned()
-            .chain(sb.attached.iter().cloned())
-            .chain(sb.flip_next.as_ref().and_then(|w| w.upgrade()))
-            .chain(sb.ring_root.as_ref().and_then(|r| r.upgrade()))
+            .chain(next)
             .chain(sb.explicit.iter().cloned())
             .collect()
     };
@@ -1534,10 +1534,11 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
             }
         }
     }
-    // The chain: front, back, ... (each surface's `attached` is its next).
+    // The chain: front, back, ... (each surface's complex next, made by CreateSurface or by
+    // AddAttachedSurface).
     let mut chain = vec![s.clone()];
     loop {
-        let next = chain.last().and_then(|c| c.borrow().attached.clone());
+        let next = chain.last().and_then(complex_next);
         match next {
             Some(n) if !chain.iter().any(|c| Rc::ptr_eq(c, &n)) => chain.push(n),
             _ => break,
@@ -1581,6 +1582,7 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
     DD::OK
 }
 
+// provenance: wine-port dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface (LGPL-2.1-or-later)
 /// IDirectDrawSurface*::AddAttachedSurface. Wine: dlls/ddraw/surface.c
 /// ddraw_surface7_AddAttachedSurface (IDirectDrawSurface7 attaches only Z buffers),
 /// ddraw_surface4_AddAttachedSurface's rules (two primary or offscreen plain surfaces of the
@@ -1646,6 +1648,7 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     DD::OK
 }
 
+// provenance: wine-port dlls/ddraw/surface.c surface_attachable_for_flip (LGPL-2.1-or-later)
 /// Wine: dlls/ddraw/surface.c surface_attachable_for_flip: a surface made through IDirectDraw
 /// (version 1), not part of another's complex structure, and not a Z buffer, texture or overlay.
 fn attachable_for_flip(x: &Surface) -> bool {
@@ -1654,10 +1657,37 @@ fn attachable_for_flip(x: &Surface) -> bool {
         && !caps_has(x, DDSCAPS::ZBUFFER | DDSCAPS::TEXTURE | DDSCAPS::OVERLAY)
 }
 
-fn flip_next_of(x: &SurfRc) -> Option<SurfRc> {
-    x.borrow().flip_next.as_ref().and_then(|w| w.upgrade())
+// provenance: wine-informed dlls/ddraw/surface.c complex_array[0] (LGPL-2.1-or-later)
+/// The surface after `x` in its flip ring: Wine's complex_array[0], one link whether the chain
+/// was made by CreateSurface (`attached`, the last back buffer's `ring_root`) or by
+/// AddAttachedSurface (`flip_next`, which takes precedence where it was spliced in).
+pub(crate) fn complex_next(x: &SurfRc) -> Option<SurfRc> {
+    let b = x.borrow();
+    b.flip_next
+        .as_ref()
+        .and_then(|w| w.upgrade())
+        .or_else(|| b.attached.clone())
+        .or_else(|| b.ring_root.as_ref().and_then(|w| w.upgrade()))
 }
 
+// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_attach_surface (LGPL-2.1-or-later)
+/// Make `next` the surface after `s`: through `flip_next` unless that is what `s`'s own
+/// CreateSurface link already gives.
+fn set_complex_next(s: &SurfRc, next: Option<&SurfRc>) {
+    let own = {
+        let b = s.borrow();
+        b.attached
+            .clone()
+            .or_else(|| b.ring_root.as_ref().and_then(|w| w.upgrade()))
+    };
+    let link = match (next, own) {
+        (Some(n), Some(o)) if Rc::ptr_eq(n, &o) => None,
+        (n, _) => n.map(Rc::downgrade),
+    };
+    s.borrow_mut().flip_next = link;
+}
+
+// provenance: wine-port dlls/ddraw/surface.c ddraw_surface_attach_surface (LGPL-2.1-or-later)
 /// Wine: dlls/ddraw/surface.c ddraw_surface_attach_surface's flip branch: `a` joins `s`'s flip
 /// chain (a new two-surface ring when `s` has none): it gains DDSCAPS_FLIP, and the first
 /// attachment makes `s` the front buffer (unless it is a back buffer) and `a` the other.
@@ -1676,9 +1706,11 @@ fn attach_for_flip(s: &SurfRc, a: &SurfRc) -> DD {
                 return DD::ERR_NOEXCLUSIVEMODE;
             }
         }
-        if flip_next_of(s).is_some_and(|n| Rc::ptr_eq(&n, a)) {
+        drop((sb, ab));
+        if complex_next(s).is_some_and(|n| Rc::ptr_eq(&n, a)) {
             return DD::ERR_SURFACEALREADYATTACHED;
         }
+        let (sb, ab) = (s.borrow(), a.borrow());
         let (pa, pb) = (&ab.desc.ddpfPixelFormat, &sb.desc.ddpfPixelFormat);
         let same_format = (
             pa.dwFlags,
@@ -1693,7 +1725,8 @@ fn attach_for_flip(s: &SurfRc, a: &SurfRc) -> DD {
             pb.dwGBitMask,
             pb.dwBBitMask,
         );
-        if ab.flip_next.is_some()
+        let a_linked = ab.flip_next.is_some() || ab.attached.is_some() || ab.ring_root.is_some();
+        if a_linked
             || (ab.desc.dwWidth, ab.desc.dwHeight) != (sb.desc.dwWidth, sb.desc.dwHeight)
             || !same_format
         {
@@ -1706,7 +1739,7 @@ fn attach_for_flip(s: &SurfRc, a: &SurfRc) -> DD {
         ab.flip_chain_start = false;
         ab.desc.ddsCaps.dwCaps.insert(DDSCAPS::FLIP);
     }
-    match flip_next_of(s) {
+    match complex_next(s) {
         None => {
             let mut sb = s.borrow_mut();
             let mut ab = a.borrow_mut();
@@ -1724,15 +1757,17 @@ fn attach_for_flip(s: &SurfRc, a: &SurfRc) -> DD {
                 ab.desc.ddsCaps.dwCaps.insert(DDSCAPS::BACKBUFFER);
             }
         }
+        // Wine's else arm: `a` goes in right after `s`, in whichever chain `s` is.
         Some(next) => {
             a.borrow_mut().flip_next = Some(Rc::downgrade(&next));
-            s.borrow_mut().flip_next = Some(Rc::downgrade(a));
+            set_complex_next(s, Some(a));
         }
     }
     update_backbuffer_count(s, true);
     DD::OK
 }
 
+// provenance: wine-port dlls/ddraw/surface.c surface_update_backbuffer_count (LGPL-2.1-or-later)
 /// Wine: dlls/ddraw/surface.c surface_update_backbuffer_count: the first surface around the
 /// ring (from `s`) not implicit and with DDSD_BACKBUFFERCOUNT counts one more or one fewer.
 fn update_backbuffer_count(s: &SurfRc, inc: bool) {
@@ -1749,24 +1784,24 @@ fn update_backbuffer_count(s: &SurfRc, inc: bool) {
                 return;
             }
         }
-        match flip_next_of(&cur) {
+        match complex_next(&cur) {
             Some(n) if !Rc::ptr_eq(&n, s) => cur = n,
             _ => return,
         }
     }
 }
 
+// provenance: wine-port dlls/ddraw/surface.c ddraw_surface_delete_attached_surface (LGPL-2.1-or-later)
 /// Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface's flip branch.
-fn detach_from_flip(ctx: &mut Context, s: &SurfRc, a: &SurfRc) -> DD {
-    if s.borrow().dd_version != 1 || !flip_next_of(s).is_some_and(|n| Rc::ptr_eq(&n, a)) {
+pub(crate) fn detach_from_flip(ctx: &mut Context, s: &SurfRc, a: &SurfRc) -> DD {
+    if s.borrow().dd_version != 1 || !complex_next(s).is_some_and(|n| Rc::ptr_eq(&n, a)) {
         return DD::ERR_SURFACENOTATTACHED;
     }
-    if a.borrow().flip_chain_start {
+    if a.borrow().flip_chain_start || a.borrow().primary.is_some() {
         return DD::ERR_CANNOTDETACHSURFACE;
     }
     update_backbuffer_count(s, false);
-    let next = flip_next_of(a);
-    s.borrow_mut().flip_next = next.as_ref().map(Rc::downgrade);
+    let next = complex_next(a);
     match next {
         Some(n) if Rc::ptr_eq(&n, s) => {
             let mut sb = s.borrow_mut();
@@ -1775,6 +1810,7 @@ fn detach_from_flip(ctx: &mut Context, s: &SurfRc, a: &SurfRc) -> DD {
             sb.desc.ddsCaps.dwCaps = sb.saved_caps;
         }
         Some(n) => {
+            set_complex_next(s, Some(&n));
             let a_front = caps_has(&a.borrow(), DDSCAPS::FRONTBUFFER);
             let mut nb = n.borrow_mut();
             nb.desc
@@ -1792,7 +1828,7 @@ fn detach_from_flip(ctx: &mut Context, s: &SurfRc, a: &SurfRc) -> DD {
                 nb.desc.ddsCaps.dwCaps.insert(DDSCAPS::BACKBUFFER);
             }
         }
-        None => {}
+        None => set_complex_next(s, None),
     }
     let by = {
         let mut ab = a.borrow_mut();

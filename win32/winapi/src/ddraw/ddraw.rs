@@ -21,6 +21,7 @@ pub enum DdIface {
     V7 = 3,
 }
 
+// provenance: clean (no Wine source: a typed per-interface array)
 /// One word per interface (COM pointers, reference counts), indexed by the interface: the
 /// index is a match on the enum, never a computed slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,6 +326,19 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
         let Some(surface) = state().surf.borrow_mut().remove(&addr) else {
             break;
         };
+        // provenance: wine-port dlls/ddraw/surface.c ddraw_surface_cleanup (LGPL-2.1-or-later)
+        // Wine: dlls/ddraw/surface.c ddraw_surface_cleanup: every surface after this one in its
+        // flip ring that AddAttachedSurface put there (not implicit, not a chain's start) is
+        // detached first, losing the reference its attachment held.
+        while let Some(n) = crate::ddraw::surface::complex_next(&surface) {
+            let detachable = {
+                let b = n.borrow();
+                b.primary.is_none() && !b.flip_chain_start && !Rc::ptr_eq(&n, &surface)
+            };
+            if !detachable || crate::ddraw::surface::detach_from_flip(ctx, &surface, &n) != DD::OK {
+                break;
+            }
+        }
         let mut surface = surface.borrow_mut();
         for a in surface.ifaces.0 {
             if a != 0 {
@@ -539,6 +553,16 @@ pub fn create_surface_chain(
     }
     if caps2(&desc) & DDSCAPS2_CUBEMAP != 0 && caps2(&desc) & DDSCAPS2_CUBEMAP_ALLFACES == 0 {
         return Err(DD::ERR_INVALIDPARAMS);
+    }
+    if caps2(&desc) & DDSCAPS2_CUBEMAP != 0
+        && caps2(&desc) & DDSCAPS2_CUBEMAP_ALLFACES != DDSCAPS2_CUBEMAP_ALLFACES
+    {
+        // Wine: ddraw_surface_create's FIXME("Partial cube maps not implemented."): all six
+        // faces are made, as there.
+        crate::faked::faked!(
+            "ddraw",
+            "CreateSurface: a partial cube map (not DDSCAPS2_CUBEMAP_ALLFACES) gets all six faces, as Wine's"
+        );
     }
     let managed = DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE;
     if caps2(&desc) & managed != 0 && (!has(&desc, DDSCAPS::TEXTURE) || caps(&desc) & vs != 0) {
@@ -760,6 +784,7 @@ pub fn create_surface_chain(
         release_surface(ctx, root_addr);
         e
     };
+    // provenance: wine-informed dlls/ddraw/surface.c ddraw_texture_init (LGPL-2.1-or-later)
     // A cube map: the root is the positive X face; the other faces follow, each a full mip
     // chain (Wine: dlls/ddraw/surface.c ddraw_texture_init, layer i's level 0 at the root's
     // complex_array[layers - 1 - i], every level's dwCaps2 with its own face's bit only).
@@ -777,7 +802,11 @@ pub fn create_surface_chain(
         for &bit in FACES.iter().skip(1) {
             let face = match level.make(ctx, &root, desc.dwWidth, desc.dwHeight, 0, levels) {
                 Ok(f) => f,
-                Err(e) => return Err(fail(ctx, e)),
+                Err(e) => {
+                    // The faces made so far go with the root.
+                    root.borrow_mut().faces = faces;
+                    return Err(fail(ctx, e));
+                }
             };
             {
                 let mut f = face.borrow_mut();
@@ -798,6 +827,7 @@ pub fn create_surface_chain(
     Ok(root)
 }
 
+// provenance: wine-informed dlls/ddraw/surface.c ddraw_texture_init (LGPL-2.1-or-later)
 /// What making one more level (a mip sublevel or a cube face) of a surface needs.
 struct LevelMaker {
     this: u32,
@@ -1147,14 +1177,13 @@ impl Surface {
         Some(match self.bytes_per_pixel {
             1 => {
                 let palette = palette.as_ref()?;
-                let entries = &palette.borrow().entries;
+                let palette = palette.borrow();
                 let mut buf = Vec::with_capacity(pixels.len() * 4);
                 for &p in pixels {
                     // A palette of fewer than 256 entries (DDPCAPS_1BIT..4BIT on an 8-bit
-                    // surface, which SetPalette takes as Wine's does): black past its end.
-                    let (r, g, b) = entries
-                        .get(p as usize)
-                        .map_or((0, 0, 0), |e| (e.peRed, e.peGreen, e.peBlue));
+                    // surface, which SetPalette takes as Wine's does): wined3d's table past its
+                    // end (Palette::color).
+                    let (r, g, b) = palette.color(p as usize);
                     // ABGR8888 layout: R,G,B,A in byte order, opaque (a web page's canvas
                     // honors alpha).
                     buf.push(r);
@@ -1239,12 +1268,14 @@ impl Surface {
         }
         let addr = self.pixels?;
         let mut colors = [0u8; 1024];
-        for (c, e) in colors
-            .chunks_exact_mut(4)
-            .zip(&palette.as_ref()?.borrow().entries)
-        {
-            c.copy_from_slice(&[e.peRed, e.peGreen, e.peBlue, 0xff]);
+        let palette = palette.as_ref()?.borrow();
+        for (i, c) in colors.chunks_exact_mut(4).enumerate() {
+            let (r, g, b) = palette.color(i);
+            for (d, v) in c.iter_mut().zip([r, g, b, 0xff]) {
+                *d = v;
+            }
         }
+        drop(palette);
         let pixels =
             crate::guest::bytes(mem, addr, self.width.saturating_mul(self.height) as usize)?;
         Some(Frame::Indexed(pixels, colors))
@@ -1991,12 +2022,18 @@ mod tests {
                 // and alive (issue 545: it used to free the DC it was given).
                 assert_eq!(get_dc(&mut ctx, 0x3100, 0x2000) as u32, DD::OK as u32);
                 let hdc = gdi32::HDC::from_raw(ctx.memory.read::<u32>(0x2000));
-                let other = gdi32::HDC::from_raw(hdc.to_raw().wrapping_add(1));
+                // A real DC of something else (another surface's, as the interfaces probe has it
+                // under Wine 12: ReleaseDC.foreign).
+                let other = gdi32::lock().new_memory_dc(gdi32::Bitmap::new_simple(1, 1, 0x2800));
                 assert_eq!(
                     release_dc(&mut ctx, 0x3100, other) as u32,
                     DD::D3DERR_INVALIDCALL as u32
                 );
                 assert!(gdi32::lock().dcs.get(hdc).is_some());
+                assert!(
+                    gdi32::lock().dcs.get(other).is_some(),
+                    "the other DC isn't freed"
+                );
                 // A DC still out when the surface's last reference goes is freed with it.
                 surf.borrow_mut().pixels = None; // not from the heap here
                 while surf.borrow().refs > 1 {
