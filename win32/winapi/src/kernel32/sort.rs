@@ -359,33 +359,33 @@ fn append_hangul(key: &mut Key, src: &[u16]) -> usize {
     let mut pos = 0usize;
     match at(pos) {
         Some(c @ 0x1100..=0x115f) => {
-            leading_idx = (c - 0x1100) as usize;
+            leading_idx = c.wrapping_sub(0x1100) as usize;
             pos = 1;
         }
         Some(c @ 0xa960..=0xa97c) => {
-            leading_idx = (c - (0xa960 - 0x100)) as usize;
+            leading_idx = c.wrapping_sub(0xa960 - 0x100) as usize;
             pos = 1;
         }
         _ => {}
     }
     match at(pos) {
         Some(c @ 0x1160..=0x11a7) => {
-            vowel_idx = (c - 0x1100) as usize;
+            vowel_idx = c.wrapping_sub(0x1100) as usize;
             pos = pos.wrapping_add(1);
         }
         Some(c @ 0xd7b0..=0xd7c6) => {
-            vowel_idx = (c - (0xd7b0 - 0x11d)) as usize;
+            vowel_idx = c.wrapping_sub(0xd7b0 - 0x11d) as usize;
             pos = pos.wrapping_add(1);
         }
         _ => {}
     }
     match at(pos) {
         Some(c @ 0x11a8..=0x11ff) => {
-            trailing_idx = Some((c - 0x1100) as usize);
+            trailing_idx = Some(c.wrapping_sub(0x1100) as usize);
             pos = pos.wrapping_add(1);
         }
         Some(c @ 0xd7cb..=0xd7fb) => {
-            trailing_idx = Some((c - (0xd7cb - 0x134)) as usize);
+            trailing_idx = Some(c.wrapping_sub(0xd7cb - 0x134) as usize);
             pos = pos.wrapping_add(1);
         }
         _ => {}
@@ -483,7 +483,7 @@ fn append_weights(flags: u32, src: &[u16], pos: usize, case_mask: u8, s: &mut St
         SCRIPT_PUNCTUATION if flags & SORT_STRINGSORT == 0 => {
             if flags & NORM_IGNORESYMBOLS == 0 {
                 let total = s.primary.buf.len().wrapping_add(s.primary_pos);
-                let len = (-((total / 2) as i32) - 1) as i16;
+                let len = ((total / 2) as i32).wrapping_neg().wrapping_sub(1) as i16;
                 if flags & LINGUISTIC_IGNORECASE != 0 {
                     w.case = 2;
                 }
@@ -553,8 +553,19 @@ pub fn compare(flags: u32, a: &[u16], b: &[u16]) -> std::cmp::Ordering {
         if ord.is_ne() {
             return ord;
         }
-        s1.primary.buf.drain(..len);
-        s2.primary.buf.drain(..len);
+        // (len is at most either buffer's length.)
+        s1.primary.buf = s1
+            .primary
+            .buf
+            .get(len..)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+        s2.primary.buf = s2
+            .primary
+            .buf
+            .get(len..)
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
         s1.primary_pos = s1.primary_pos.wrapping_add(len);
         s2.primary_pos = s2.primary_pos.wrapping_add(len);
     }
@@ -573,8 +584,8 @@ pub fn compare(flags: u32, a: &[u16], b: &[u16]) -> std::cmp::Ordering {
         return ord;
     }
     if extra1 && extra2 {
-        for i in 0..4 {
-            let ord = compare_keys(&s1.extra[i], &s2.extra[i], i != 1);
+        for (i, (k1, k2)) in s1.extra.iter().zip(&s2.extra).enumerate() {
+            let ord = compare_keys(k1, k2, i != 1);
             if ord.is_ne() {
                 return ord;
             }
