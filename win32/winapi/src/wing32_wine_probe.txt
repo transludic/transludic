@@ -1,6 +1,6 @@
 # wine: wine-12.0-rc1
-# wing32: build_module Loaded L"C:\\windows\\system32\\wing32.dll" at 7A3C0000: builtin
-# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7ADA0000: builtin
+# wing32: build_module Loaded L"C:\\windows\\system32\\wing32.dll" at 7A640000: builtin
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7B020000: builtin
 recommend_null ret=0
 recommend ret=1 size=40 w=320 h=1 planes=1 bpp=8 comp=0 sizeimage=0 xppm=0 yppm=0 clrused=0 clrimportant=0 color0=cccccccc
 createdc nonnull=1 type=10
@@ -10,7 +10,7 @@ getcolors_nodib ret=0
 createbitmap nonnull=1 bits_nonnull=1 first=00000000
 createbitmap_object n=84 w=4 h=2 widthbytes=4 bpp=8 bits_same=1 bih_h=2 clrused=256 sizeimage=8
 createbitmap_nullbits nonnull=1
-createbitmap_badheader null=1 bits=untouched
+createbitmap_badheader null=1 bits=null
 getdibpointer_null null=1
 getdibpointer_nobmi same=1
 getdibpointer same=1 size=40 w=4 h=2 bpp=8 comp=0 sizeimage=8 clrused=256 color0=cccccccc

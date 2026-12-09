@@ -191,13 +191,15 @@ fn dc_bitmap_and_color_table() {
             // A NULL bits pointer: made all the same.
             let b = WinGCreateBitmap(ctx, src, BI, 0);
             assert_eq!(!b.is_null() as i64, num("createbitmap_nullbits", "nonnull"));
-            // biSize 0: NULL. (Wine's bits pointer: see the probe's createbitmap_badheader;
-            // winapi's gdi32 clears it first, as win32u's NtGdiCreateDIBSection reads.)
+            // biSize 0: NULL, and the bits pointer NULL too (win32u's NtGdiCreateDIBSection
+            // clears it first).
             fill(ctx, SCRATCH, 40, 0);
             assert_eq!(
                 WinGCreateBitmap(ctx, src, SCRATCH, BITS_OUT).is_null() as i64,
                 num("createbitmap_badheader", "null")
             );
+            assert_eq!(field("createbitmap_badheader", "bits"), "null");
+            assert_eq!(ctx.memory.read::<u32>(BITS_OUT), 0);
 
             // WinGGetDIBPointer.
             assert_eq!(
