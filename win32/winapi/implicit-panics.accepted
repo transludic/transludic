@@ -300,7 +300,6 @@ d3d9/backend.rs::Backend::draw::arith::d.count+2 2
 d3d9/backend.rs::Backend::draw::arith::hi+1-min 1
 d3d9/backend.rs::Backend::draw::arith::index_addr+start_index*isz 1
 d3d9/backend.rs::Backend::draw::arith::s.buffer_draws+=1 1
-d3d9/backend.rs::Backend::draw::slice::ctx.memory[index_addr+start_index*isz..][..(verts*isz)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/backend.rs::Backend::draw::index::key.fixups[i] 1
 d3d9/backend.rs::Backend::draw::index::key.tex_types[i] 1
 d3d9/backend.rs::Backend::draw::index::self.programs[&key] 1
@@ -378,7 +377,6 @@ d3d9/backend.rs::Backend::setup_vertices::arith::(count*stride.max(1)) 1
 d3d9/backend.rs::Backend::setup_vertices::arith::addr+first*stride 1
 d3d9/backend.rs::Backend::setup_vertices::arith::o.data+offset 1
 d3d9/backend.rs::Backend::setup_vertices::arith::uploaded_bytes+=len 1
-d3d9/backend.rs::Backend::setup_vertices::slice::ctx.memory[start..][..len] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/backend.rs::Backend::setup_vertices::index::self.vbufs[e.streamasusize&15] 2
 d3d9/backend.rs::Backend::sync_buffer::arith::(b-a) 1
 d3d9/backend.rs::Backend::sync_buffer::arith::(offset+len) 1
@@ -387,8 +385,6 @@ d3d9/backend.rs::Backend::sync_buffer::arith::o.data+a 1
 d3d9/backend.rs::Backend::sync_buffer::arith::offset+len 1
 d3d9/backend.rs::Backend::sync_buffer::arith::offset+len-b 1
 d3d9/backend.rs::Backend::sync_buffer::arith::uploaded+=(b-a)asusize 1
-d3d9/backend.rs::Backend::sync_buffer::slice::ctx.memory[o.data+a..][..(b-a)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d9/backend.rs::Backend::sync_buffer::slice::ctx.memory[o.data..][..o.sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/backend.rs::Backend::texture::arith::(0..levels).map(|l|{format::level_bytes(&gl_fmt,o.width>>l,o.height>>l)*(o.depth.max(1)>>l).max(1)asu64}).sum::<u64>()*f 1
 d3d9/backend.rs::Backend::texture::arith::(n*pitch) 1
 d3d9/backend.rs::Backend::texture::arith::e.0+1 2
@@ -415,9 +411,6 @@ d3d9/backend.rs::Backend::texture::arith::y1-y0+1 1
 d3d9/backend.rs::Backend::texture::div::TEXTURE_CUBE_MAP_POSITIVE_X+iasu32/t.levels 1
 d3d9/backend.rs::Backend::texture::div::iasu32%t.levels 1
 d3d9/backend.rs::Backend::texture::div::iasu32/t.levels 1
-d3d9/backend.rs::Backend::texture::slice::ctx.memory[po.data+y0*pitch..][..(n*pitch)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d9/backend.rs::Backend::texture::slice::ctx.memory[po.data+z*slice..][..sliceasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d9/backend.rs::Backend::texture::slice::ctx.memory[po.data..][..sliceasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/backend.rs::Backend::texture::index::self.textures[&owner] 1
 d3d9/backend.rs::Backend::texture::unwrap::format::gl_format(format::fmt::A8R8G8B8).unwrap() 1
 d3d9/backend.rs::bytemuck_f32::arith::f.len()*4 1
@@ -438,7 +431,6 @@ d3d9/backend.rs::dump_surface::unwrap::PENDING.lock().unwrap() 1
 d3d9/backend.rs::dump_texture::arith::w*h 1
 d3d9/backend.rs::dump_texture::arith::w*h*4 1
 d3d9/backend.rs::dump_texture::slice::p[..3] 1
-d3d9/backend.rs::dump_unlocked::slice::ctx.memory[o.data..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/backend.rs::ffp_location::arith::ffp::attr::TEXCOORD0+iasu32 1
 d3d9/backend.rs::forget::arith::b.tex_live.0-=1 1
 d3d9/backend.rs::forget::arith::b.tex_live.1-=t.bytes 1
@@ -697,26 +689,11 @@ d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantF::index::st.vs_const_f[(r
 d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantI::arith::(reg_idx+i) 1
 d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantI::arith::data+16*i 1
 d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantI::index::st.vs_const_i[(reg_idx+i)asusize] 1
-d3d9/mod.rs::IDirect3DDevice9::UpdateSurface::slice::ctx.memory[d..][..n] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d9/mod.rs::IDirect3DDevice9::UpdateSurface::slice::ctx.memory[s..][..n] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d9/mod.rs::IDirect3DDevice9::UpdateSurface::slice-api::.copy_from_slice(&v) 1
-d3d9/mod.rs::IDirect3DDevice9::UpdateTexture::slice::ctx.memory[da..][..n] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d9/mod.rs::IDirect3DDevice9::UpdateTexture::slice::ctx.memory[sa..][..n] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d9/mod.rs::IDirect3DDevice9::UpdateTexture::slice-api::.copy_from_slice(&v) 1
 d3d9/mod.rs::IDirect3DIndexBuffer9::Lock::arith::data+OffsetToLock 1
-d3d9/mod.rs::IDirect3DQuery9::GetData::slice::ctx.memory[pData..][..dwSizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/mod.rs::IDirect3DSwapChain9::GetPresentParameters::arith::4*i 1
 d3d9/mod.rs::IDirect3DSwapChain9::GetPresentParameters::arith::4*i+4 1
 d3d9/mod.rs::IDirect3DSwapChain9::GetPresentParameters::slice::o.blob[4*i..4*i+4] 1
 d3d9/mod.rs::IDirect3DVertexBuffer9::Lock::arith::data+OffsetToLock 1
-d3d9/mod.rs::adapter_identifier::arith::id+1024 1
-d3d9/mod.rs::adapter_identifier::arith::id+1056 1
-d3d9/mod.rs::adapter_identifier::arith::id+1064 1
-d3d9/mod.rs::adapter_identifier::arith::id+1080 1
-d3d9/mod.rs::adapter_identifier::arith::id+1096 1
-d3d9/mod.rs::adapter_identifier::arith::id+512 1
-d3d9/mod.rs::adapter_identifier::slice::ctx.memory[at..][..s.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d9/mod.rs::adapter_identifier::guest-mem::ctx.memory[id..][..1100] 1
 d3d9/mod.rs::addref::arith::o.refs+=1 1
 d3d9/mod.rs::create_implicit::unwrap::state.objects.get_mut(&this).unwrap() 1
 d3d9/mod.rs::create_texture::arith::o.size*=d 1
@@ -727,7 +704,6 @@ d3d9/mod.rs::drop_copies::arith::f+COPY_FRAMES 1
 d3d9/mod.rs::drop_copies::arith::st.copies_dropped.0+=1 2
 d3d9/mod.rs::drop_copies::arith::st.copies_dropped.1+=size 1
 d3d9/mod.rs::drop_copies::arith::st.copies_restored+=1 1
-d3d9/mod.rs::drop_copies::slice::ctx.memory[o.data..][..o.sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/mod.rs::drop_copies::index::st.uploaded[0] 1
 d3d9/mod.rs::drop_copies::slice-api::.drain(..ready) 1
 d3d9/mod.rs::frame_done::arith::state.frames+=1 1
@@ -752,10 +728,8 @@ d3d9/mod.rs::memstat::arith::total.0+=1 1
 d3d9/mod.rs::memstat::arith::total.1+=o.sizeasu64 1
 d3d9/mod.rs::note_locked::arith::(last.0+last.1).max(off+len)-last.0 1
 d3d9/mod.rs::note_locked::arith::last.0+last.1 1
-d3d9/mod.rs::object_data::slice::ctx.memory[data..][..o.sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/mod.rs::object_data::unwrap::st.objects.get_mut(&this).unwrap() 1
 d3d9/mod.rs::out_blob::div::blob.len()asu32/unit 1
-d3d9/mod.rs::out_blob::slice::ctx.memory[data..][..blob.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/mod.rs::read_decl::arith::addr+8*i 1
 d3d9/mod.rs::read_level::arith::(o.width*o.height) 1
 d3d9/mod.rs::read_level::arith::n*4 2
@@ -769,11 +743,8 @@ d3d9/mod.rs::read_level::slice-api::.copy_from_slice(&px[..n*4]) 1
 d3d9/mod.rs::read_level::slice::out[..n*4] 1
 d3d9/mod.rs::read_level::slice::px[..n*4] 1
 d3d9/mod.rs::read_shader::arith::4*nasusize 1
-d3d9/mod.rs::read_shader::arith::addr+4*i 1
-d3d9/mod.rs::read_shader::slice::ctx.memory[addr..][..4*nasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/mod.rs::reset_states::index::r[k] 1
 d3d9/mod.rs::restore_copy::arith::st.copies_restored+=1 1
-d3d9/mod.rs::restore_copy::slice::ctx.memory[data..][..bytes.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/mod.rs::sampler_index::arith::(s-241) 1
 d3d9/mod.rs::shader_words::arith::i+=(t>>16)&0x7fff 1
 d3d9/mod.rs::shader_words::arith::i+=(t>>24)&0xf 1
@@ -849,8 +820,6 @@ d3d9/wgpu/mod.rs::Gpu::draw::arith::start_index*isz 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::t+1 2
 d3d9/wgpu/mod.rs::Gpu::draw::arith::t+2 2
 d3d9/wgpu/mod.rs::Gpu::draw::arith::verts*isz 1
-d3d9/wgpu/mod.rs::Gpu::draw::slice::ctx.memory[a+start_index*isz..][..(n*isz)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d9/wgpu/mod.rs::Gpu::draw::slice::ctx.memory[ib.data+first_index*isz..][..(count*isz)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/wgpu/mod.rs::Gpu::draw::index::inp.kinds[lasusize] 1
 d3d9/wgpu/mod.rs::Gpu::draw::index::ix[0] 1
 d3d9/wgpu/mod.rs::Gpu::draw::index::ix[t+1] 1
@@ -919,7 +888,6 @@ d3d9/wgpu/mod.rs::Gpu::sync_buffer::arith::offset+len-b 1
 d3d9/wgpu/mod.rs::Gpu::sync_buffer::arith::s.hazard_submits+=1 1
 d3d9/wgpu/mod.rs::Gpu::sync_buffer::arith::s.write_bytes+=bytes.len()asu64 1
 d3d9/wgpu/mod.rs::Gpu::sync_buffer::arith::s.writes+=1 1
-d3d9/wgpu/mod.rs::Gpu::sync_buffer::slice::ctx.memory[data+a4..][..(b4-a4)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/wgpu/mod.rs::Gpu::targets::index::formats[i] 1
 d3d9/wgpu/mod.rs::Gpu::targets::index::key.colors[i] 1
 d3d9/wgpu/mod.rs::Gpu::targets::index::owners[i] 1
@@ -932,9 +900,6 @@ d3d9/wgpu/mod.rs::Gpu::upload_level::arith::s.hazard_submits+=1 1
 d3d9/wgpu/mod.rs::Gpu::upload_level::arith::w*bpt 1
 d3d9/wgpu/mod.rs::Gpu::upload_level::div::i%levels 1
 d3d9/wgpu/mod.rs::Gpu::upload_level::div::i/levels 1
-d3d9/wgpu/mod.rs::Gpu::upload_level::slice::mem[po.data+z*slice..][..sliceasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d9/wgpu/mod.rs::Gpu::upload_level::slice::mem[po.data..][..(slice*depth)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d9/wgpu/mod.rs::Gpu::upload_level::slice::mem[po.data..][..sliceasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/wgpu/mod.rs::Gpu::upload_level::index::p[0] 1
 d3d9/wgpu/mod.rs::Gpu::upload_level::index::p[1] 1
 d3d9/wgpu/mod.rs::Gpu::upload_level::index::p[2] 1
@@ -1106,15 +1071,11 @@ d3dx9_27/effect.rs::ID3DXEffect::GetParameterElement::index::o.fx.params[p] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetParameterElement::index::q.members[index] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetPass::index::e.fx.techniques[t] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetPassByName::index::e.fx.techniques[t] 1
-d3dx9_27/effect.rs::ID3DXEffect::GetPassDesc::slice::ctx.memory[a..][..b.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3dx9_27/effect.rs::ID3DXEffect::GetPassDesc::index::o.fx.objects[id] 2
 d3dx9_27/effect.rs::ID3DXEffect::GetPassDesc::index::o.fx.techniques[t].passes[p] 1
-d3dx9_27/effect.rs::ID3DXEffect::GetValue::slice::ctx.memory[data..][..v.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3dx9_27/effect.rs::ID3DXEffect::GetValue::index::fx.params[p] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetValue::unwrap::c.try_into().unwrap() 1
 d3dx9_27/effect.rs::ID3DXEffect::GetVectorArray::arith::vector+16*iasu32 1
-d3dx9_27/effect.rs::ID3DXEffect::SetRawValue::slice::ctx.memory[data..][..bytesasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3dx9_27/effect.rs::ID3DXEffect::SetValue::slice::ctx.memory[data..][..bytesasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3dx9_27/effect.rs::ID3DXEffect::SetValue::index::o.fx.params[p] 1
 d3dx9_27/effect.rs::ID3DXEffect::SetValue::slice-api::.copy_from_slice(&copy.to_le_bytes()) 1
 d3dx9_27/effect.rs::ID3DXEffect::SetValue::unwrap::c.try_into().unwrap() 1
@@ -1139,9 +1100,7 @@ d3dx9_27/effect.rs::create::index::s.slots[slot] 1
 d3dx9_27/effect.rs::desc_string::unwrap::STRINGS.lock().unwrap() 1
 d3dx9_27/effect.rs::desc_string::unwrap::STRINGS.lock().unwrap().as_mut().unwrap() 1
 d3dx9_27/effect.rs::guest_method::arith::vtable+4*slot 1
-d3dx9_27/effect.rs::guest_str::arith::a+s.len()asu32 1
 d3dx9_27/effect.rs::guest_str::arith::s.len()asu32+1 1
-d3dx9_27/effect.rs::guest_str::slice::ctx.memory[a..][..s.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3dx9_27/effect.rs::read_words::arith::addr+4*i 1
 d3dx9_27/effect.rs::resolve::arith::(h-HANDLE_BASE) 1
 d3dx9_27/effect.rs::run_ops::arith::4*b.len()asu32 1
@@ -1265,7 +1224,6 @@ d3dx9_27/mod.rs::mul::arith::k*4+j 1
 d3dx9_27/mod.rs::mul::index::a[i*4+k] 1
 d3dx9_27/mod.rs::mul::index::b[k*4+j] 1
 d3dx9_27/mod.rs::mul::index::out[i*4+j] 1
-d3dx9_27/mod.rs::new_buffer::slice::ctx.memory[mem..][..data.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3dx9_27/mod.rs::read_defines::arith::p+=8 1
 d3dx9_27/mod.rs::transform4::arith::k*4+j 1
 d3dx9_27/mod.rs::transform4::index::m[k*4+j] 1
@@ -1361,7 +1319,6 @@ d3dx9_27/preshader.rs::Effect::upload_info::div::len/stride 1
 d3dx9_27/preshader.rs::Effect::upload_info::index::self.params[set.param.unwrap()] 1
 d3dx9_27/preshader.rs::Effect::upload_info::unwrap::set.param.unwrap() 1
 d3dx9_27/preshader.rs::RegStore::alloc::index::self.sizes[t] 1
-d3dx9_27/preshader.rs::RegStore::alloc::index::self.tables[t] 1
 d3dx9_27/preshader.rs::RegStore::alloc_missing::index::self.sizes[t] 2
 d3dx9_27/preshader.rs::RegStore::alloc_missing::index::self.tables[t] 2
 d3dx9_27/preshader.rs::RegStore::get::index::self.tables[t] 1
@@ -1640,30 +1597,10 @@ dinput.rs::IDirectInputDevice::CreateEffect::explicit::todo!() 1
 dinput.rs::IDirectInputDevice::EnumCreatedEffectObjects::explicit::todo!() 1
 dinput.rs::IDirectInputDevice::EnumEffects::explicit::todo!() 1
 dinput.rs::IDirectInputDevice::Escape::explicit::todo!() 1
-dinput.rs::IDirectInputDevice::GetCapabilities::arith::lpCaps+4 1
-dinput.rs::IDirectInputDevice::GetCapabilities::arith::lpCaps+off 1
-dinput.rs::IDirectInputDevice::GetCapabilities::arith::off+4 1
-dinput.rs::IDirectInputDevice::GetCapabilities::arith::sizeasusize-4 1
-dinput.rs::IDirectInputDevice::GetCapabilities::slice::ctx.memory[lpCaps+4..][..sizeasusize-4] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 dinput.rs::IDirectInputDevice::GetDeviceData::arith::rgdod+iasu32*cbObjectData 1
-dinput.rs::IDirectInputDevice::GetDeviceInfo::arith::at+4 1
-dinput.rs::IDirectInputDevice::GetDeviceInfo::arith::at+6 1
-dinput.rs::IDirectInputDevice::GetDeviceInfo::arith::at+8 1
-dinput.rs::IDirectInputDevice::GetDeviceInfo::arith::pdidi+20 1
-dinput.rs::IDirectInputDevice::GetDeviceInfo::arith::pdidi+300 1
-dinput.rs::IDirectInputDevice::GetDeviceInfo::arith::pdidi+36 1
-dinput.rs::IDirectInputDevice::GetDeviceInfo::arith::pdidi+4 2
-dinput.rs::IDirectInputDevice::GetDeviceInfo::arith::pdidi+40 1
-dinput.rs::IDirectInputDevice::GetDeviceInfo::arith::sizeasusize-4 1
-dinput.rs::IDirectInputDevice::GetDeviceInfo::guest-mem::ctx.memory[at+8..][..8] 1
-dinput.rs::IDirectInputDevice::GetDeviceInfo::slice::ctx.memory[pdidi+300..][..name.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-dinput.rs::IDirectInputDevice::GetDeviceInfo::slice::ctx.memory[pdidi+4..][..sizeasusize-4] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-dinput.rs::IDirectInputDevice::GetDeviceInfo::slice::ctx.memory[pdidi+40..][..name.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 dinput.rs::IDirectInputDevice::GetDeviceState::arith::12+index 2
 dinput.rs::IDirectInputDevice::GetDeviceState::arith::ofs+4 2
-dinput.rs::IDirectInputDevice::GetDeviceState::slice::ctx.memory[lpvData..][..len] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 dinput.rs::IDirectInputDevice::GetDeviceState::index::buf[12+index] 1
-dinput.rs::IDirectInputDevice::GetDeviceState::slice-api::.copy_from_slice(&buf) 1
 dinput.rs::IDirectInputDevice::GetDeviceState::slice-api::.copy_from_slice(&value.to_le_bytes()) 1
 dinput.rs::IDirectInputDevice::GetDeviceState::slice::buf[ofs..ofs+4] 1
 dinput.rs::IDirectInputDevice::GetEffectInfo::explicit::todo!() 1
@@ -1684,22 +1621,6 @@ dinput8.rs::IDirectInputDevice8::GetCapabilities::arith::lpDIDevCaps+4*iasu32 1
 dinput8.rs::IDirectInputDevice8::GetCapabilities::arith::sizeasusize/4 1
 dinput8.rs::IDirectInputDevice8::GetCapabilities::slice-api::.copy_from_slice(&caps) 1
 dinput8.rs::add_ref::arith::*n+=1 1
-dinput8.rs::device_instance::arith::300+name.len() 1
-dinput8.rs::device_instance::arith::40+name.len() 1
-dinput8.rs::device_instance::slice::ctx.memory[at..][..size] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-dinput8.rs::device_instance::slice-api::.copy_from_slice(&buf[..size]) 1
-dinput8.rs::device_instance::slice-api::.copy_from_slice(&devtype.to_le_bytes()) 1
-dinput8.rs::device_instance::slice-api::.copy_from_slice(&guid_bytes(guid)) 2
-dinput8.rs::device_instance::slice-api::.copy_from_slice(&usage.to_le_bytes()) 1
-dinput8.rs::device_instance::slice-api::.copy_from_slice(name) 2
-dinput8.rs::device_instance::slice::buf[..4] 2
-dinput8.rs::device_instance::slice::buf[..size] 1
-dinput8.rs::device_instance::slice::buf[20..36] 1
-dinput8.rs::device_instance::slice::buf[300..300+name.len()] 1
-dinput8.rs::device_instance::slice::buf[36..40] 1
-dinput8.rs::device_instance::slice::buf[4..20] 1
-dinput8.rs::device_instance::slice::buf[40..40+name.len()] 1
-dinput8.rs::device_instance::slice::buf[576..580] 1
 dinput8.rs::guid_bytes::slice-api::.copy_from_slice(&b.to_le_bytes()) 1
 dinput8.rs::guid_bytes::slice-api::.copy_from_slice(&c.to_le_bytes()) 1
 dinput8.rs::guid_bytes::slice-api::.copy_from_slice(&d) 1
@@ -2022,7 +1943,6 @@ gl/exports.rs::glMultiTexCoord3fARB::index::f.st.units[unit_of(target)] 1 # Open
 gl/exports.rs::glMultiTexCoord3fvARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glMultiTexCoord4fARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glMultiTexCoord4fvARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glProgramStringARB::slice::ctx.memory[string..][..lenasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glPushMatrix::unwrap::s.last().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glStencilFunc::index::f.st.stencil[f.st.stencil_face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glStencilMask::index::f.st.stencil[f.st.stencil_face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -2038,10 +1958,7 @@ gl/exports.rs::glTexGeniv::arith::params+4*iasu32 1 # OpenGL front end / WebGPU 
 gl/exports.rs::glVertexAttrib4fARB::index::f.st.attribs[indexasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glVertexAttrib4fvARB::index::f.st.attribs[indexasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glVertexAttribPointerARB::index::f.st.generic[i] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::guest_str::arith::p+s.len()asu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::guest_str::arith::s.len()asu32+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::guest_str::slice::ctx.memory[p..][..s.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::guest_str::slice-api::.copy_from_slice(s.as_bytes()) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::guest_str::unwrap::STRS.lock().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::imm_vertex::arith::12+4*u 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::imm_vertex::arith::16+4*u 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -2098,13 +2015,8 @@ gl/ffp.rs::vertex::index::k.texgen[u][c] 1 # OpenGL front end / WebGPU layer (Pr
 gl/mod.rs::Front::bind_texture::index::self.st.units[self.st.active].bound[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::bound_name::arith::(t-e::CUBE_POSITIVE_X) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::bound_name::index::self.st.units[self.st.active].bound[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::buffer_data::slice::mem[data..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::buffer_data::slice-api::.copy_from_slice(&mem[data..][..sizeasusize]) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::buffer_sub_data::arith::(offset+size) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::buffer_sub_data::arith::offset+size 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::buffer_sub_data::slice::mem[data..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::buffer_sub_data::slice-api::.copy_from_slice(&mem[data..][..sizeasusize]) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::buffer_sub_data::slice::b.data[offsetasusize..end] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::clear::arith::(x+w) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::clear::arith::(y+h) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::clear::arith::x1-x0 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -2114,7 +2026,6 @@ gl/mod.rs::Front::clear::clamp::.clamp(0,self.wasi32) 1 # OpenGL front end / Web
 gl/mod.rs::Front::clear::clamp::.clamp(x0asi32,self.wasi32) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::clear::clamp::.clamp(y0asi32,self.hasi32) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::compressed_tex_image::arith::(w.div_ceil(4)*block) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::compressed_tex_image::slice::mem[data..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::compressed_tex_image::index::p[3] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::copy_tex::index::t.defined[face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::define_level::arith::32-t.w.max(t.h).max(t.d).leading_zeros() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -2126,7 +2037,6 @@ gl/mod.rs::Front::define_level::unwrap::self.textures.get_mut(&name).unwrap() 1 
 gl/mod.rs::Front::define_level::unwrap::t.gpu.unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::gen_names::arith::self.next_name+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::get_buffer_sub_data::arith::(offset+size) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::get_buffer_sub_data::slice::mem[out..][..src.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::get_buffer_sub_data::slice::b.data[(offsetasusize).min(end)..end] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::gpu_buffer::arith::(b.data.len()asu32).div_ceil(4)*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::gpu_buffer::arith::(z.div_ceil(4)*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -2138,7 +2048,6 @@ gl/mod.rs::Front::gpu_buffer::unwrap::b.gpu.unwrap() 1 # OpenGL front end / WebG
 gl/mod.rs::Front::gpu_buffer::unwrap::self.buffers.get_mut(&name).unwrap() 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::level_parameter::arith::(w*h*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::level_parameter::arith::(w.div_ceil(4)*h.div_ceil(4)*ifk==1{8}else{16}) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::map_buffer::slice::ctx.memory[p..][..b.data.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::new::index::dummies[i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::program_string::arith::self.prog_versions+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::read_back::arith::(self.w*self.h*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -2148,8 +2057,6 @@ gl/mod.rs::Front::tex_image::arith::h*d 1 # OpenGL front end / WebGPU layer (Pre
 gl/mod.rs::Front::tex_sub_image::arith::w*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::tex_sub_image::arith::xasu64+wasu64 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::tex_sub_image::arith::yasu64+hasu64 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::unmap_buffer::slice::ctx.memory[p..][..n] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::unmap_buffer::slice-api::.copy_from_slice(&ctx.memory[p..][..n]) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::unpack_rgba::arith::((y*w)asusize+x)*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::unpack_rgba::arith::(row_px*px_bytes).div_ceil(align.max(1)asu32)*align.max(1)asu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::unpack_rgba::arith::(w*h*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -2160,7 +2067,6 @@ gl/mod.rs::Front::unpack_rgba::arith::k*4+4 1 # OpenGL front end / WebGPU layer 
 gl/mod.rs::Front::unpack_rgba::arith::ptr+skip_rowsasu32*stride+skip_pxasu32*px_bytes 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::unpack_rgba::arith::start+y*stride 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::unpack_rgba::arith::x*px_bytesasusize 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::unpack_rgba::slice::mem[start+y*stride..][..(w*px_bytes)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::unpack_rgba::index::p[k] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::unpack_rgba::slice::out[((y*w)asusize+x)*4..][..4] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::unpack_rgba::slice::p[k*4..k*4+4] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -2242,7 +2148,6 @@ heap.rs::pool_give::unwrap::POOL.lock().unwrap() 1
 heap.rs::pool_stats::arith::r.end-r.start 1
 heap.rs::pool_stats::unwrap::POOL.lock().unwrap() 1
 heap.rs::pool_take::arith::r.end-r.start 2
-heap.rs::pool_take::slice::mem[addr..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 heap.rs::pool_take::index::pool[i] 3
 heap.rs::pool_take::unwrap::POOL.lock().unwrap() 1
 hookbench.rs::bench::arith::((k+1)*CHUNK) 1
@@ -2369,7 +2274,6 @@ interp.rs::register_exe::arith::pe+0x50 1
 kernel32/apc.rs::ReadFileEx::arith::lpOverlapped+4 1
 kernel32/apc.rs::ReadFileEx::arith::n+1 1
 kernel32/apc.rs::ReadFileEx::arith::total+=n 1
-kernel32/apc.rs::ReadFileEx::slice::ctx.memory[lpBuffer..][..nNumberOfBytesToReadasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 kernel32/apc.rs::ReadFileEx::slice::buf[total..] 1
 kernel32/apc.rs::overlapped_offset::arith::overlapped+12 1
 kernel32/apc.rs::overlapped_offset::arith::overlapped+8 1
@@ -2480,12 +2384,7 @@ kernel32/file.rs::resolve_real::str-slice::path[2..] 2
 kernel32/file.rs::wildcard_match::arith::n+=1 2
 kernel32/file.rs::wildcard_match::arith::p+=1 3
 kernel32/file.rs::wildcard_match::arith::star_n+1 1
-kernel32/heap.rs::GlobalAlloc::slice::ctx.memory[ptr..][..dwBytesasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-kernel32/heap.rs::heap_alloc::slice::mem[addr..][..bytesasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-kernel32/heap.rs::heap_realloc::arith::(bytes-old_size) 1
 kernel32/heap.rs::heap_realloc::arith::addrasusize+n 1
-kernel32/heap.rs::heap_realloc::arith::new_addr+old_size 1
-kernel32/heap.rs::heap_realloc::slice::mem[new_addr+old_size..][..(bytes-old_size)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 kernel32/misc.rs::GetComputerNameA::arith::name.len()+1 1
 kernel32/misc.rs::find_aligned::arith::(a+GRANULARITY-1) 1
 kernel32/misc.rs::find_aligned::arith::m.addr+m.size 1
@@ -2611,7 +2510,6 @@ kernel32/sync.rs::srw_try::arith::v+2 1
 kernel32/system.rs::ExpandEnvironmentStringsA::arith::s.len()asu32+1 1
 kernel32/system.rs::VerSetConditionMask::arith::(3*bit) 1
 kernel32/system.rs::VirtualQuery::arith::lpBuffer+off 1
-kernel32/system.rs::VirtualQuery::slice::ctx.memory[lpBuffer..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 kernel32/thread.rs::SuspendThread::arith::t.suspend+=1 1
 kernel32/thread.rs::TlsFree::index::Ptr::<TEB>::new(teb_addr).aligned_mut(&mutctx.memory).TlsSlots[dwTlsIndexasusize] 1
 kernel32/thread.rs::TlsGetValue::index::teb(ctx).TlsSlots[dwTlsIndexasusize] 1
@@ -2628,14 +2526,9 @@ kernel32/thread.rs::init_static_tls::arith::pe+24 1
 kernel32/thread.rs::init_static_tls::arith::pe+24+ifwide{112}else{96}+9*8 1
 kernel32/thread.rs::kernel32::alloc_static_tls::arith::array+4*iasu32 1
 kernel32/thread.rs::kernel32::alloc_static_tls::arith::array+8*iasu32 1
-kernel32/thread.rs::kernel32::alloc_static_tls::arith::block+len 1
 kernel32/thread.rs::kernel32::alloc_static_tls::arith::len+t.zero_fill 1
 kernel32/thread.rs::kernel32::alloc_static_tls::arith::ptr*n 1
 kernel32/thread.rs::kernel32::alloc_static_tls::arith::t.end-t.start 1
-kernel32/thread.rs::kernel32::alloc_static_tls::slice::ctx.memory[block+len..][..t.zero_fillasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-kernel32/thread.rs::kernel32::alloc_static_tls::slice::ctx.memory[block..][..lenasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-kernel32/thread.rs::kernel32::alloc_static_tls::slice::ctx.memory[t.start..][..lenasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-kernel32/thread.rs::kernel32::alloc_static_tls::slice-api::.copy_from_slice(&data) 1
 kernel32/thread.rs::kernel32::create_thread::arith::self.next_thread_id+=1 1
 kernel32/thread.rs::kernel32::create_thread::unwrap::UNSTARTED.lock().unwrap() 1
 kernel32/thread.rs::kernel32::init_thread::arith::stack_addr+stack_size 1
@@ -2783,12 +2676,9 @@ memstat.rs::report::guest-mem::mem[prev..a] 1
 memstat.rs::report::guest-mem::mem[r.startasusize..(r.endasusize).min(mem.len())] 1
 memstat.rs::tick::arith::now+secs*1_000_000_000 2
 msvcrt/heap.rs::_strdup::arith::bytes.len()asu32+1 1
-msvcrt/heap.rs::_strdup::arith::p+bytes.len()asu32 1
-msvcrt/heap.rs::_strdup::slice::ctx.memory[p..][..bytes.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/heap.rs::alloc::arith::(raw+8+15) 1
 msvcrt/heap.rs::alloc::arith::p-4 1
 msvcrt/heap.rs::alloc::arith::p-8 1
-msvcrt/heap.rs::calloc::slice::ctx.memory[p..][..totalasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/heap.rs::realloc::arith::pasusize+n 1
 msvcrt/heap.rs::release::arith::p-8 1
 msvcrt/heap.rs::size_of::arith::p-4 1
@@ -3305,8 +3195,6 @@ opengl32_core/mod.rs::blit::arith::s[0]*ks 1
 opengl32_core/mod.rs::blit::arith::s[1]*ks 1
 opengl32_core/mod.rs::blit::arith::s[2]*ks 1
 opengl32_core/mod.rs::blit::arith::s[3]*ks 1
-opengl32_core/mod.rs::buffer_data::slice::ctx.memory[data..][..size.max(0)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-opengl32_core/mod.rs::buffer_sub_data::slice::ctx.memory[data..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 opengl32_core/mod.rs::create_context::unwrap::g.as_ref().unwrap() 1
 opengl32_core/mod.rs::glGetActiveUniformBlockiv::arith::b.0.len()asi32+1 1
 opengl32_core/mod.rs::glGetProgramiv::arith::b.0.len()asi32+1 1
@@ -3318,18 +3206,13 @@ opengl32_core/mod.rs::glGetShaderiv::arith::s.source.len()asi32+1 1
 opengl32_core/mod.rs::glGetUniformLocation::arith::l+i 1
 opengl32_core/mod.rs::glShaderSource::arith::lengths+4*i 1
 opengl32_core/mod.rs::glShaderSource::arith::strings+4*i 1
-opengl32_core/mod.rs::glShaderSource::slice::ctx.memory[p..][..lenasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 opengl32_core/mod.rs::glVertexAttribDivisor::index::v.attribs[iasusize] 1
 opengl32_core/mod.rs::glVertexAttribDivisor::index::v.bindings[iasusize] 1
-opengl32_core/mod.rs::guest_string::arith::addr+text.len()asu32 1
 opengl32_core/mod.rs::guest_string::arith::text.len()asu32+1 1
-opengl32_core/mod.rs::guest_string::slice::ctx.memory[addr..][..text.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-opengl32_core/mod.rs::guest_string::slice-api::.copy_from_slice(text.as_bytes()) 1
 opengl32_core/mod.rs::kind_words::arith::(kind%4+1) 1
 opengl32_core/mod.rs::map::arith::with(|c,_|c.buffers.get(&name).map_or(0,|b|b.data.len()asi32))-offset 1
 opengl32_core/mod.rs::read_u32s::arith::ptr+4*i 1
 opengl32_core/mod.rs::shared::get::arith::(TEXTURE0+c.active_unit) 1
-opengl32_core/mod.rs::shared::read_pixels::slice::ctx.memory[out..][..buf.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 opengl32_core/mod.rs::shared::tex_sub_image::arith::((2<<20)/stride.max(1)) 1
 opengl32_core/mod.rs::shared::tex_sub_image::arith::(STRIP_BYTES/stride.max(1)) 1
 opengl32_core/mod.rs::shared::tex_sub_image::arith::(host::host().time_ns()-start)/1_000_000 2
@@ -3364,15 +3247,8 @@ opengl32_core/mod.rs::wglCreateContextAttribsARB::arith::p+4 1
 opengl32_core/mod.rs::wglCreateContextAttribsARB::arith::p+=8 1
 opengl32_core/mod.rs::wglGetPixelFormatAttribivARB::arith::attribs+4*i 1
 opengl32_core/mod.rs::wglGetPixelFormatAttribivARB::arith::values+4*i 1
-opengl32_core/mod.rs::wgl_extensions::arith::a+s.len()asu32 1
 opengl32_core/mod.rs::wgl_extensions::arith::s.len()asu32+1 1
-opengl32_core/mod.rs::wgl_extensions::slice::ctx.memory[a..][..s.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-opengl32_core/mod.rs::wgl_extensions::slice-api::.copy_from_slice(s.as_bytes()) 1
 opengl32_core/mod.rs::write_str::arith::(size.max(1)-1) 1
-opengl32_core/mod.rs::write_str::arith::out+nasu32 1
-opengl32_core/mod.rs::write_str::slice::ctx.memory[out..][..n] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-opengl32_core/mod.rs::write_str::slice-api::.copy_from_slice(&s.as_bytes()[..n]) 1
-opengl32_core/mod.rs::write_str::slice::s.as_bytes()[..n] 1
 opengl32_core/mod.rs::write_u32s::arith::ptr+4*iasu32 1
 opengl32_core/state.rs::Core::before_present::index::self.buffers[&name] 1
 opengl32_core/state.rs::Core::buffer_sub_data::arith::offset+data.len() 1
@@ -3403,9 +3279,6 @@ opengl32_core/state.rs::Core::link::unwrap::vs.translated.as_ref().unwrap() 1
 opengl32_core/state.rs::Core::link::unwrap::vs.unwrap() 1
 opengl32_core/state.rs::Core::map::arith::b.map_mem+offset 1
 opengl32_core/state.rs::Core::map::arith::offsetasusize+lenasusize 1
-opengl32_core/state.rs::Core::map::slice::ctx.memory[addr..][..lenasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-opengl32_core/state.rs::Core::map::slice-api::.copy_from_slice(&b.data[offsetasusize..][..lenasusize]) 1
-opengl32_core/state.rs::Core::map::slice::b.data[offsetasusize..][..lenasusize] 1
 opengl32_core/state.rs::Core::materialize::arith::32-(w.max(h)asu32).leading_zeros()asi32 1
 opengl32_core/state.rs::Core::materialize::arith::self.deferred-=1 1
 opengl32_core/state.rs::Core::name::arith::self.next+=1 1
@@ -3432,7 +3305,6 @@ opengl32_core/state.rs::Core::take_mapped::arith::hi-lo 1
 opengl32_core/state.rs::Core::take_mapped::arith::o+hi 1
 opengl32_core/state.rs::Core::take_mapped::arith::o+lo 2
 opengl32_core/state.rs::Core::take_mapped::arith::o+n 2
-opengl32_core/state.rs::Core::take_mapped::slice::ctx.memory[b.map_mem+offset..][..n] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 opengl32_core/state.rs::Core::take_mapped::slice-api::.copy_from_slice(&src[lo..hi]) 1
 opengl32_core/state.rs::Core::take_mapped::slice::b.data[o+lo..o+hi] 1
 opengl32_core/state.rs::Core::take_mapped::slice::b.data[o..o+n] 1
@@ -3545,17 +3417,10 @@ sdl2.rs::SDL_PeepEvents::slice-api::.copy_from_slice(&ctx.memory[events+i*EVENT_
 sdl2.rs::SDL_PeepEvents::unwrap::st.events.remove(i).unwrap() 1
 sdl2.rs::SDL_PollEvent::guest-mem::ctx.memory[event..][..EVENT_SIZE] 1
 sdl2.rs::SDL_iconv_string::arith::bytes.len()asu32+4 1
-sdl2.rs::SDL_iconv_string::slice::ctx.memory[inbuf..][..inbytesleftasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-sdl2.rs::SDL_iconv_string::slice::ctx.memory[out..][..bytes.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 sdl2.rs::SDL_iconv_string::index::c[0] 1
 sdl2.rs::SDL_iconv_string::index::c[1] 1
-sdl2.rs::SDL_memset::slice::ctx.memory[dst..][..lenasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 sdl2.rs::SDL_wcslen::arith::s+2*i 1
 sdl2.rs::SDL_wcslen::unwrap::(0..).find(|&i|ctx.memory.read::<u16>(s+2*i)==0).unwrap() 1
-sdl2.rs::alloc::slice::ctx.memory[addr..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-sdl2.rs::copy::slice::ctx.memory[dst..][..lenasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-sdl2.rs::copy::slice::ctx.memory[src..][..lenasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-sdl2.rs::copy::slice-api::.copy_from_slice(&data) 1
 sdl2.rs::event_type::unwrap::e[0..4].try_into().unwrap() 1
 sdl2.rs::key_name::arith::sc-57 1
 sdl2.rs::key_name::arith::sc-88 1
@@ -3571,8 +3436,6 @@ sdl2.rs::sdl_scancode::arith::4+(vkey-0x41) 1
 sdl2.rs::sdl_scancode::arith::58+(vkey-0x70) 1
 sdl2.rs::sdl_scancode::arith::89+(vkey-0x61) 1
 sdl2.rs::static_str::arith::s.len()asu32+1 1
-sdl2.rs::static_str::slice::ctx.memory[addr..][..s.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-sdl2.rs::static_str::slice-api::.copy_from_slice(s.as_bytes()) 1
 sdl2.rs::translate::arith::(wparam>>16)asu16asi16asi32/120 1
 sdl2.rs::translate::arith::(x-lx) 1
 sdl2.rs::translate::arith::(y-ly) 1
@@ -3591,11 +3454,7 @@ shell32.rs::CommandLineToArgvW::arith::n+=1 1
 shell32.rs::CommandLineToArgvW::arith::n/2 1
 shell32.rs::CommandLineToArgvW::arith::s+=2 1
 shell32.rs::CommandLineToArgvW::arith::table+2*chars 1
-shell32.rs::CommandLineToArgvW::slice::ctx.memory[block..][..tableasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 shell32.rs::CommandLineToArgvW::index::line[i] 5
-shell32.rs::SHGetFolderPathA::arith::pszPath+path.len()asu32 1
-shell32.rs::SHGetFolderPathA::slice::ctx.memory[pszPath..][..path.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-shell32.rs::SHGetFolderPathA::slice-api::.copy_from_slice(path.as_bytes()) 1
 shell32.rs::SHGetKnownFolderPath::arith::2*units.len()asu32 1
 shell32.rs::SHGetKnownFolderPath::arith::buf+2*iasu32 1
 shell32.rs::SHGetKnownFolderPath::unwrap::ctx.memory[rfid..][..16].try_into().unwrap() 1
@@ -4041,22 +3900,17 @@ webgpu/rec.rs::json_str::arith::s.len()+2 1 # OpenGL front end / WebGPU layer (P
 winmm/misc.rs::PlaySoundW::explicit::todo!() 1
 winmm/mmio.rs::File::read_u32::arith::at+4 1
 winmm/mmio.rs::File::read_u32::unwrap::bytes.try_into().unwrap() 1
-winmm/mmio.rs::ensure_buffer::slice::ctx.memory[addr..][..file.data.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 winmm/mmio.rs::mmioAdvance::arith::buffer+len 1
 winmm/mmio.rs::mmioAdvance::arith::buffer+pos 1
 winmm/mmio.rs::mmioAscend::arith::end+=end%2 1
 winmm/mmio.rs::mmioGetInfo::arith::buffer+len 2
 winmm/mmio.rs::mmioGetInfo::arith::buffer+pos 1
 winmm/mmio.rs::mmioOpenA::arith::mmio.next_handle+=1 1
-winmm/mmio.rs::mmioOpenA::slice::ctx.memory[info.pchBuffer..][..info.cchBufferasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 winmm/mmio.rs::mmioSeek::arith::base+lOffsetasi64 1
 winmm/mod.rs::state::unwrap::STATE.lock().unwrap() 1
 winmm/time.rs::timeGetDevCaps::arith::ptc+4 1
 winmm/time.rs::timeGetTime::arith::(crate::idle::clock_ns()/1_000_000) 1
 winmm/time.rs::timeSetEvent::arith::state.next_timer_id+=1 1
-ws2_32.rs::gethostname::slice::ctx.memory[name..][..host.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-ws2_32.rs::inet_ntoa::slice::ctx.memory[buf..][..s.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-ws2_32.rs::inet_ntoa::slice-api::.copy_from_slice(s.as_bytes()) 1
 wsock32.rs::WSAStartup::arith::lpWSAData+2 1
 wsock32.rs::WSAStartup::arith::lpWSAData+390 1
 wsock32.rs::WSAStartup::arith::lpWSAData+392 1
