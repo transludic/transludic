@@ -358,7 +358,9 @@ mod tests {
                 }
             ))
         );
-        assert_eq!(t.jamo.len(), 395);
+        // "JAMOSORT 395": the keyword counts the rows (395); they come under 256 lead lines.
+        assert_eq!(t.jamo.len(), 256);
+        assert_eq!(t.jamo.iter().map(|j| j.rows.len()).sum::<usize>(), 395);
         // "0x1100 2" with "0x1100 0x00 0x00 0x00 0x00 0x03 0x01" first.
         let j = t.jamo.first().expect("jamo");
         assert_eq!((j.lead, j.args.clone()), (0x1100, vec![2]));
