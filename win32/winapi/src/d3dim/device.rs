@@ -181,10 +181,20 @@ fn bind_targets(ctx: &mut Context, id: u32) -> Option<(u32, u32)> {
 /// Wine: d3d_device_sync_surfaces) before a draw.
 fn bind_textures(ctx: &mut Context, d: &Device) {
     for (stage, &addr) in d.textures.iter().enumerate() {
-        if addr == 0 {
+        // No texture, or (on a hardware device) a surface made without DDSCAPS_TEXTURE: the
+        // stage samples nothing (Wine: such a surface's wined3d texture has no shader-resource
+        // binding; ddraw2.c test_texture_wrong_caps draws the diffuse colour).
+        let usable = addr != 0
+            && (!d.hardware
+                || surface_of(addr).is_some_and(|(s, _)| {
+                    s.borrow().desc.ddsCaps.dwCaps.bits() & DDSCAPS_TEXTURE != 0
+                }));
+        if !usable {
+            crate::d3d6::set_texture(stage as u32, 0);
             continue;
         }
         let Some(m) = bridge::before_gpu_use(ctx, addr, Kind::Texture) else {
+            crate::d3d6::set_texture(stage as u32, 0);
             continue;
         };
         if m.format == crate::d3d9::fmt::P8 {
@@ -361,6 +371,11 @@ fn create(
         || *guid == super::guid("IID_IDirect3DHALDevice");
     if hardware && caps & DDSCAPS_VIDEOMEMORY == 0 {
         return Err(D3DERR_SURFACENOTINVIDMEM);
+    }
+    // A palettized target (with its palette) can't be drawn to: wined3d makes no render
+    // target view of P8, and d3d_device_init passes the failure on (ddraw2.c test_rt_caps).
+    if palettized {
+        return Err(DDERR_INVALIDPIXELFORMAT);
     }
     // The interfaces: the id is IDirect3DDevice's.
     let iface1 = unsafe {
@@ -850,7 +865,7 @@ fn set_render_target(ctx: &mut Context, id: u32, target: u32) -> u32 {
             x.target = 0;
             x.target_ds = 0;
         }
-        return 0x8876_0091; // DDERR_INVALIDPIXELFORMAT
+        return DDERR_INVALIDPIXELFORMAT;
     }
     if d.hardware && caps & DDSCAPS_VIDEOMEMORY == 0 {
         swap_rt(ctx, 0, 0);

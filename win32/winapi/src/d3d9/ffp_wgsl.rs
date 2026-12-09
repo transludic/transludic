@@ -172,9 +172,13 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
             "    var ec_pos = vec4f(a_pos.xyz, 1.0);
     let w = select(1.0 / a_pos.w, 1.0, a_pos.w == 0.0);
     let scr = {sc};
-    let clip = vec4f((a_pos.x - scr.x) * scr.z - 1.0, (a_pos.y - scr.y) * scr.w + 1.0, a_pos.z, 1.0) * w;
-    o.pos = d3d_fixup(clip, {pf});"
+    var clip = vec4f((a_pos.x - scr.x) * scr.z - 1.0, (a_pos.y - scr.y) * scr.w + 1.0, a_pos.z, 1.0) * w;"
         );
+        // Without a depth test, z is flattened (ffp.rs VsKey::rhw_flat_z).
+        if k.rhw_flat_z {
+            s.push_str("    clip.z = 0.0;\n");
+        }
+        let _ = writeln!(s, "    o.pos = d3d_fixup(clip, {pf});");
     } else {
         let _ = writeln!(
             s,

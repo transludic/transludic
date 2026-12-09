@@ -80,6 +80,7 @@ pub const DLL: &str = "d3dim";
 pub const D3D_OK: u32 = 0;
 pub const DDERR_INVALIDPARAMS: u32 = 0x8007_0057;
 pub const DDERR_INVALIDCAPS: u32 = 0x8876_0064;
+pub const DDERR_INVALIDPIXELFORMAT: u32 = 0x8876_0091;
 pub const DDERR_UNSUPPORTED: u32 = 0x8000_4001;
 pub const DDERR_OUTOFMEMORY: u32 = 0x8007_000e;
 pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;

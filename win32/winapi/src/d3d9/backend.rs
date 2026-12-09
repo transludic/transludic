@@ -709,7 +709,18 @@ pub(super) fn normal_matrix(m: &[f32; 16]) -> [f32; 9] {
     let det = a(0, 0) * (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1))
         - a(0, 1) * (a(1, 0) * a(2, 2) - a(1, 2) * a(2, 0))
         + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0));
-    let inv = if det.abs() < 1e-20 { 0.0 } else { 1.0 / det };
+    // provenance: wine-informed dlls/wined3d/utils.c compute_normal_matrix
+    // Wine: dlls/wined3d/utils.c compute_normal_matrix: a singular modelview is used unchanged
+    // (transposed as an inverse would be), as Direct3D 3 and older did and Wine does for every
+    // version (ddraw2.c test_lighting "Lit quad with singular world matrix").
+    if det.abs() < 1e-20 {
+        let mut out = [0f32; 9];
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = a(k % 3, k / 3);
+        }
+        return out;
+    }
+    let inv = 1.0 / det;
     // Cofactor matrix / det = (M^-1)^T; uploaded column-major, GL sees its transpose, M^-1,
     // and GL's M^-1 * n (column vector) equals n * (M^-1)^T as a row vector.
     let cof = [
@@ -1878,6 +1889,9 @@ impl Backend {
                 _ => {}
             }
         }
+        // Wine: dlls/wined3d/glsl_shader.c get_projection_matrix: pretransformed z is kept only
+        // when there's a depth test (a depth buffer and ZENABLE).
+        k.rhw_flat_z = k.rhw && (st.depth_stencil == 0 || r[rs::ZENABLE] == 0);
         k.lighting = r[rs::LIGHTING] != 0 && !k.rhw;
         if k.lighting {
             let mut n = 0;
