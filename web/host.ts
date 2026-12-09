@@ -13,7 +13,7 @@ import { MAGIC as WEBGPU_MAGIC, WebGPUPlayer, requestGpu } from "./webgpu.js";
 import { frameShown, framesShown, pressHeld } from "./frames.js";
 import { WakeLock } from "./wakelock.js";
 import { d3d9Backend, type D3d9Backend } from "./d3d9backend.js";
-import { Telemetry, telemetryAllowed, telemetryNotice, telemetrySampled } from "./telemetry.js";
+import { linkAllowed, Telemetry, telemetryAllowed, telemetryNotice, telemetrySampled } from "./telemetry.js";
 import { CoverageUpload, pickCoverage } from "./coverage.js";
 import { TestRun } from "./testrun.js";
 import { Remote, type Shot } from "./remote.js";
@@ -2029,7 +2029,7 @@ async function main() {
   const start = HOSTED && program ? await startScreen(program) : undefined;
   notice?.remove();
   // The coverage variant of the program, for some of the visitors who send telemetry (coverage.ts).
-  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT)) setVariant("cov");
+  if (telemetry?.enabled && COVERAGE_GAMES.includes(name) && pickCoverage(params, COVERAGE_PERCENT, linkAllowed())) setVariant("cov");
   telemetry?.release(exeVariant() ? { variant: exeVariant(), covBuild: COVERAGE_BUILD } : {});
   load.started();
   // In wasm pages of 64 KB. JavaScriptCore counts a memory's size (initial, then as it grows)

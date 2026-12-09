@@ -396,7 +396,24 @@ export function telemetrySampled(params: URLSearchParams, fraction: number, rand
   return (params.has("telemetry") && choice() === LINK_LOGS) || random < fraction;
 }
 
-/** The notice's "Allow": ?telemetry links opened in this browser send the log, until "Turn off". */
+/** Whether this browser's visitor allowed links that ask for more (?telemetry, ?cov=1): the
+ * notice's "Allow", stored until "Turn off". */
+export function linkAllowed(): boolean {
+  return choice() === LINK_LOGS;
+}
+
+/** What a link asks this browser to send beyond the usual ("?telemetry": the full log; "?cov=1":
+ * the coverage build's report of the code that ran), as the notice's sentence; "" if nothing. */
+export function linkAsk(params: URLSearchParams): string {
+  const asks: [string, string][] = [];
+  if (params.has("telemetry")) asks.push(["?telemetry", "the full log and performance statistics"]);
+  if (params.get("cov") === "1") asks.push(["?cov=1", "which parts of the game's code ran (a slower build that records it)"]);
+  if (!asks.length) return "";
+  return `This link (${asks.map((a) => a[0]).join(", ")}) asks to send ${asks.map((a) => a[1]).join(", and ")} from every session opened with it in this browser. `;
+}
+
+/** The notice's "Allow": links opened in this browser that ask for more (linkAsk) get it, until
+ * "Turn off". */
 export function allowLinkLogs(): void {
   try {
     storage()?.setItem(OPT_OUT_KEY, LINK_LOGS);
@@ -439,8 +456,8 @@ export function telemetryAllowed(params: URLSearchParams): boolean {
 }
 
 /** The start screen's lines about telemetry (noticeText), with a link that turns it off (or, when
- * off by the visitor's choice, back on from the next start); on a ?telemetry link, a second that
- * allows such links to send the log from this browser. Returns the line, to remove at the tap.
+ * off by the visitor's choice, back on from the next start); on a ?telemetry or ?cov=1 link, a
+ * second that allows such links to send what they ask for from this browser (linkAsk). Returns the line, to remove at the tap.
  * `fraction`: of sessions sampled at random (config.ts TELEMETRY_FRAMES). */
 export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | undefined, fraction: number): HTMLElement {
   const line = document.createElement("p");
@@ -451,10 +468,11 @@ export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | unde
   const params = new URLSearchParams(location.search);
   const show = (on: boolean) => {
     link.textContent = on ? "Turn off" : "Turn on";
-    const byLink = on && params.has("telemetry") && choice() === LINK_LOGS;
+    const byLink = on && params.has("telemetry") && linkAllowed();
     line.replaceChildren(noticeText({ on, sampled: on && !!telemetry?.sendsLog, byLink, fraction }), link);
-    // (The control a ?telemetry link needs: the parameter alone samples nothing.)
-    if (on && params.has("telemetry") && !byLink) {
+    // (The control a ?telemetry or ?cov=1 link needs: the parameter alone turns nothing on.)
+    const ask = linkAsk(params);
+    if (on && ask && !linkAllowed()) {
       const allow = document.createElement("a");
       allow.href = "#";
       allow.id = "telemetry-allow";
@@ -462,10 +480,10 @@ export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | unde
       allow.onclick = (e) => {
         e.preventDefault();
         allowLinkLogs();
-        telemetry?.sampleThis();
+        if (params.has("telemetry")) telemetry?.sampleThis();
         show(true);
       };
-      line.append(document.createElement("br"), "This link (?telemetry) asks to send the full log from every session opened with it in this browser. ", allow);
+      line.append(document.createElement("br"), ask, allow);
     }
   };
   link.onclick = (e) => {

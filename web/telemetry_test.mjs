@@ -29,7 +29,7 @@ Object.assign(globalThis, {
 Object.defineProperty(globalThis, "navigator", { value: { userAgent: "test", hardwareConcurrency: 4, sendBeacon() {} }, configurable: true });
 const store = new Map();
 globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
-const { Telemetry, telemetrySampled, noticeText, allowLinkLogs } = await import("./telemetry.ts");
+const { Telemetry, telemetrySampled, noticeText, allowLinkLogs, linkAllowed, linkAsk } = await import("./telemetry.ts");
 
 const kinds = () => posts.flatMap((p) => p.samples.map((s) => s.kind));
 const t = new Telemetry("https://example.test/api/telemetry", { hosted: true, sampled: false });
@@ -86,4 +86,13 @@ assert.match(picked, /random 10%/);
 assert.match(noticeText({ on: true, sampled: true, byLink: true, fraction: 0.1 }), /This session sends the game's full log/);
 assert.doesNotMatch(noticeText({ on: true, sampled: false, byLink: false, fraction: 0 }), /%/, "no sampling: no sentence about it");
 assert.match(noticeText({ on: false, sampled: false, byLink: false, fraction: 0.1 }), /off for this browser/);
+// A ?cov=1 link asks too (coverage.ts takes linkAllowed): the notice names what each link asks for.
+assert.equal(linkAsk(new URLSearchParams("?exe=sc_prog")), "");
+assert.match(linkAsk(new URLSearchParams("?cov=1")), /^This link \(\?cov=1\) asks to send which parts of the game's code ran/);
+assert.match(linkAsk(new URLSearchParams("?telemetry&cov=1")), /\(\?telemetry, \?cov=1\).*full log.*code ran/);
+assert.equal(linkAsk(new URLSearchParams("?cov=0")), "");
+assert.equal(linkAllowed(), false);
+allowLinkLogs();
+assert.equal(linkAllowed(), true);
+store.clear();
 console.log("telemetry: ok");
