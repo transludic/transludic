@@ -385,14 +385,14 @@ pub(super) fn errlist_block(ctx: &mut Context) -> u32 {
     super::block(
         ctx,
         "_sys_errlist array",
-        ps * ERRLIST.len() as u32,
+        ps.wrapping_mul(ERRLIST.len() as u32),
         |ctx, a| {
             for (i, msg) in ERRLIST.iter().enumerate() {
-                let text = super::galloc(ctx, msg.len() as u32 + 1);
-                ctx.memory[text..][..msg.len()].copy_from_slice(msg.as_bytes());
+                let text = super::galloc(ctx, (msg.len() as u32).wrapping_add(1));
+                crate::guest::write_bytes(&mut ctx.memory, text, msg.as_bytes());
                 ctx.memory
                     .write::<u8>(text.wrapping_add(msg.len() as u32), 0);
-                super::write_ptr(ctx, a.wrapping_add(ps * i as u32), text);
+                super::write_ptr(ctx, a.wrapping_add(ps.wrapping_mul(i as u32)), text);
             }
         },
     )

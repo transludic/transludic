@@ -569,12 +569,23 @@ pub fn wcstod(ctx: &mut Context, s: u32, end: u32) -> f64 {
     let text = ctx.memory.read_wstr(s).into_vec();
     let blanks = text.iter().take_while(|&&c| is_wspace(c)).count();
     // The number's characters are ASCII: stop at the first that isn't.
-    let ascii: Vec<u8> = text[blanks..]
+    let ascii: Vec<u8> = text
+        .get(blanks..)
+        .unwrap_or(&[])
         .iter()
         .map_while(|&c| u8::try_from(c).ok().filter(u8::is_ascii))
         .collect();
     let (v, used, erange) = super::string::parse_float(&ascii);
-    store_end(ctx, end, s, Some(if used == 0 { 0 } else { blanks + used }));
+    store_end(
+        ctx,
+        end,
+        s,
+        Some(if used == 0 {
+            0
+        } else {
+            blanks.wrapping_add(used)
+        }),
+    );
     if erange {
         set_errno(ctx, ERANGE);
     }

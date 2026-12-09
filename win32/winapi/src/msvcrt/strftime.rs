@@ -54,14 +54,14 @@ impl Out<'_> {
         let p = self
             .ctx
             .memory
-            .read::<u32>(self.td.wrapping_add(4 * i as u32));
+            .read::<u32>(self.td.wrapping_add((i as u32).wrapping_mul(4)));
         self.ctx.memory.read_cstr(p).to_vec()
     }
 
     fn put(&mut self, c: u8) {
         let at = self.str.wrapping_add(self.pos as u32);
         self.ctx.memory.write::<u8>(at, c);
-        self.pos += 1;
+        self.pos = self.pos.wrapping_add(1);
     }
 
     /// Clear the result: `*str = 0`.
@@ -102,7 +102,7 @@ impl Out<'_> {
     fn int(&mut self, src: i32, prec: usize, l: i32, h: i32) -> Result<(), Stop> {
         self.check((l..=h).contains(&src))?;
         let text = format!("{src:0prec$}");
-        if text.len() > self.max - self.pos {
+        if text.len() > self.max.saturating_sub(self.pos) {
             self.clear();
             set_errno(self.ctx, ERANGE);
             return Err(Stop);
@@ -122,11 +122,11 @@ impl Out<'_> {
             match c {
                 b'\'' => {
                     if count % 2 != 0 {
-                        f = &f[count..];
+                        f = f.get(count..).unwrap_or(&[]);
                         count = f.iter().take_while(|&&x| x != b'\'').count();
                         self.nstr(f, count)?;
                         if f.get(count) == Some(&b'\'') {
-                            count += 1;
+                            count = count.wrapping_add(1);
                         }
                     }
                 }
@@ -136,10 +136,10 @@ impl Out<'_> {
                     }
                     match count {
                         1 | 2 => self.int(tm.mday, if count == 1 { 0 } else { 2 }, 1, 31)?,
-                        3 => self.str(&self.name(SHORT_WDAY + tm.wday as usize))?,
+                        3 => self.str(&self.name(SHORT_WDAY.wrapping_add(tm.wday as usize)))?,
                         _ => {
-                            self.nstr(f, count - 4)?;
-                            self.str(&self.name(WDAY + tm.wday as usize))?;
+                            self.nstr(f, count.saturating_sub(4))?;
+                            self.str(&self.name(WDAY.wrapping_add(tm.wday as usize)))?;
                         }
                     }
                 }
@@ -154,10 +154,10 @@ impl Out<'_> {
                             1,
                             12,
                         )?,
-                        3 => self.str(&self.name(SHORT_MON + tm.mon as usize))?,
+                        3 => self.str(&self.name(SHORT_MON.wrapping_add(tm.mon as usize)))?,
                         _ => {
-                            self.nstr(f, count - 4)?;
-                            self.str(&self.name(MON + tm.mon as usize))?;
+                            self.nstr(f, count.saturating_sub(4))?;
+                            self.str(&self.name(MON.wrapping_add(tm.mon as usize)))?;
                         }
                     }
                 }
@@ -168,11 +168,11 @@ impl Out<'_> {
                     match count {
                         1 => self.nstr(f, 1)?,
                         2 | 3 => {
-                            self.nstr(f, count - 2)?;
-                            self.int(tm.year.wrapping_add(1900) % 100, 2, 0, 99)?;
+                            self.nstr(f, count.saturating_sub(2))?;
+                            self.int(tm.year.wrapping_add(1900).wrapping_rem(100), 2, 0, 99)?;
                         }
                         _ => {
-                            self.nstr(f, count - 4)?;
+                            self.nstr(f, count.saturating_sub(4))?;
                             self.int(tm.year.wrapping_add(1900), 4, 0, 9999)?;
                         }
                     }
@@ -180,10 +180,10 @@ impl Out<'_> {
                 b'h' => {
                     self.check((0..=23).contains(&tm.hour))?;
                     if count > 2 {
-                        self.nstr(f, count - 2)?;
+                        self.nstr(f, count.saturating_sub(2))?;
                     }
                     self.int(
-                        (tm.hour + 11) % 12 + 1,
+                        tm.hour.wrapping_add(11).wrapping_rem(12).wrapping_add(1),
                         if count == 1 { 0 } else { 2 },
                         1,
                         12,
@@ -191,7 +191,7 @@ impl Out<'_> {
                 }
                 b'H' | b'm' | b's' => {
                     if count > 2 {
-                        self.nstr(f, count - 2)?;
+                        self.nstr(f, count.saturating_sub(2))?;
                     }
                     let (v, h) = match c {
                         b'H' => (tm.hour, 23),
@@ -244,20 +244,20 @@ fn tzname(ctx: &mut Context, dst: bool) -> Vec<u8> {
         // Past the name (3 characters), a sign, then strtol's digits and ":mm[:ss]".
         let mut i = 3.min(tz.len());
         if matches!(tz.get(i), Some(b'-' | b'+')) {
-            i += 1;
+            i = i.wrapping_add(1);
         }
         let digits = |i: &mut usize| {
             // strtol: blanks, a sign, digits; with no digit the end is where it started.
             let mut j = *i;
             while tz.get(j).is_some_and(|&c| super::string::is_space(c)) {
-                j += 1;
+                j = j.wrapping_add(1);
             }
             if matches!(tz.get(j), Some(b'-' | b'+')) {
-                j += 1;
+                j = j.wrapping_add(1);
             }
             let first = j;
             while tz.get(j).is_some_and(u8::is_ascii_digit) {
-                j += 1;
+                j = j.wrapping_add(1);
             }
             if j > first {
                 *i = j;
@@ -265,10 +265,10 @@ fn tzname(ctx: &mut Context, dst: bool) -> Vec<u8> {
         };
         digits(&mut i);
         if tz.get(i) == Some(&b':') {
-            i += 1;
+            i = i.wrapping_add(1);
             digits(&mut i);
             if tz.get(i) == Some(&b':') {
-                i += 1;
+                i = i.wrapping_add(1);
                 digits(&mut i);
             }
         }
@@ -279,7 +279,7 @@ fn tzname(ctx: &mut Context, dst: bool) -> Vec<u8> {
     let at = tzi.wrapping_add(if dst { 88 } else { 4 });
     let mut out = Vec::new();
     for i in 0..32u32 {
-        let u = ctx.memory.read::<u16>(at.wrapping_add(2 * i));
+        let u = ctx.memory.read::<u16>(at.wrapping_add(i.wrapping_mul(2)));
         if u == 0 {
             break;
         }
@@ -308,7 +308,7 @@ fn strftime_impl(ctx: &mut Context, str: u32, max: u32, format: u32, tm: u32, td
     };
     let fmt = ctx.memory.read_cstr(format).to_vec();
     let tm = (tm != 0).then(|| {
-        let f = |i: u32| ctx.memory.read::<i32>(tm.wrapping_add(4 * i));
+        let f = |i: u32| ctx.memory.read::<i32>(tm.wrapping_add(i.wrapping_mul(4)));
         Tm {
             sec: f(0),
             min: f(1),
@@ -351,7 +351,7 @@ fn conversions(out: &mut Out, fmt: &[u8], tm: Option<&Tm>, year: i32) -> Result<
     let mut i = 0;
     while out.pos < out.max {
         let Some(&c) = fmt.get(i) else { break };
-        i += 1;
+        i = i.wrapping_add(1);
         if c != b'%' {
             // The C locale has no lead bytes.
             out.put(c);
@@ -360,10 +360,10 @@ fn conversions(out: &mut Out, fmt: &[u8], tm: Option<&Tm>, year: i32) -> Result<
         let mut conv = fmt.get(i).copied().unwrap_or(0);
         let alternate = conv == b'#';
         if alternate {
-            i += 1;
+            i = i.wrapping_add(1);
             conv = fmt.get(i).copied().unwrap_or(0);
         }
-        i += 1;
+        i = i.wrapping_add(1);
         out.check(tm.is_some())?;
         let Some(tm) = tm else { return Err(Stop) };
         let p2 = if alternate { 0 } else { 2 };
@@ -381,18 +381,23 @@ fn conversions(out: &mut Out, fmt: &[u8], tm: Option<&Tm>, year: i32) -> Result<
             b'a' | b'A' => {
                 out.check((0..=6).contains(&tm.wday))?;
                 let base = if conv == b'a' { SHORT_WDAY } else { WDAY };
-                out.str(&out.name(base + tm.wday as usize))?;
+                out.str(&out.name(base.wrapping_add(tm.wday as usize)))?;
             }
             b'b' | b'B' => {
                 out.check((0..=11).contains(&tm.mon))?;
                 let base = if conv == b'b' { SHORT_MON } else { MON };
-                out.str(&out.name(base + tm.mon as usize))?;
+                out.str(&out.name(base.wrapping_add(tm.mon as usize)))?;
             }
             b'd' => out.int(tm.mday, p2, 1, 31)?,
             b'H' => out.int(tm.hour, p2, 0, 23)?,
             b'I' => {
                 out.check((0..=23).contains(&tm.hour))?;
-                out.int((tm.hour + 11) % 12 + 1, p2, 1, 12)?;
+                out.int(
+                    tm.hour.wrapping_add(11).wrapping_rem(12).wrapping_add(1),
+                    p2,
+                    1,
+                    12,
+                )?;
             }
             b'j' => out.int(
                 tm.yday.wrapping_add(1),
@@ -411,14 +416,14 @@ fn conversions(out: &mut Out, fmt: &[u8], tm: Option<&Tm>, year: i32) -> Result<
             b'w' => out.int(tm.wday, 0, 0, 6)?,
             b'y' => {
                 out.check(year >= 1900)?;
-                out.int(year % 100, p2, 0, 99)?;
+                out.int(year.wrapping_rem(100), p2, 0, 99)?;
             }
             b'Y' => out.int(year, if alternate { 0 } else { 4 }, 0, 9999)?,
             // Before msvcr140, %z is %Z.
             b'z' | b'Z' => {
                 let name = tzname(out.ctx, tm.isdst != 0);
                 // _get_tzname: ERANGE (no errno) when the name and its terminator don't fit.
-                if name.len() + 1 > out.max - out.pos {
+                if name.len().wrapping_add(1) > out.max.saturating_sub(out.pos) {
                     let at = out.str.wrapping_add(out.pos as u32);
                     out.ctx.memory.write::<u8>(at, 0);
                     return Err(Stop);
@@ -435,9 +440,12 @@ fn conversions(out: &mut Out, fmt: &[u8], tm: Option<&Tm>, year: i32) -> Result<
                 } else if tm.wday == 0 {
                     6
                 } else {
-                    tm.wday - 1
+                    tm.wday.wrapping_sub(1)
                 };
-                let week = tm.yday / 7 + i32::from(first <= tm.yday % 7);
+                let week = tm
+                    .yday
+                    .wrapping_div(7)
+                    .wrapping_add(i32::from(first <= tm.yday.wrapping_rem(7)));
                 out.int(week, p2, 0, 53)?;
             }
             b'%' => out.put(b'%'),

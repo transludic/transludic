@@ -370,7 +370,7 @@ fn file_read(ctx: &mut Context, file: u32, dst: u32, count: u32) -> u32 {
             break;
         };
         ctx.memory.write::<u8>(dst.wrapping_add(total), c);
-        total += 1;
+        total = total.wrapping_add(1);
     }
     while total < count {
         match fd_read(ctx, fd, dst + total, count - total) {

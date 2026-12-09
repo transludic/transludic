@@ -107,7 +107,7 @@ impl Input {
 
     fn skip_space(&mut self, ctx: &mut Context) {
         while self.peek(ctx).is_some_and(|c| self.space(c)) {
-            self.pos += 1;
+            self.pos = self.pos.wrapping_add(1);
         }
     }
 
@@ -214,8 +214,8 @@ fn parseint(
         if !parseint_fsm(u8::try_from(c).unwrap_or(0), &mut state, &mut base, prefix) {
             break;
         }
-        inp.pos += 1;
-        n += 1;
+        inp.pos = inp.pos.wrapping_add(1);
+        n = n.wrapping_add(1);
     }
     // A string gets the sign or the x back; Wine's stream scanning consumes them (it gives back
     // only its one character of lookahead) (tools/wineprobe/msvcrt_batch7: " -x" leaves "x").
@@ -281,11 +281,11 @@ fn scanset(fmt: &[u16], mut p: usize) -> (Vec<bool>, usize) {
     const CLOSE: u16 = b']' as u16;
     const DASH: u16 = b'-' as u16;
     let mut c = f(p);
-    p += 1;
+    p = p.wrapping_add(1);
     let negate = c == u16::from(b'^');
     if negate {
         c = f(p);
-        p += 1;
+        p = p.wrapping_add(1);
     }
     let mut tab = vec![negate; 0x10000];
     if c == 0 {
@@ -297,14 +297,14 @@ fn scanset(fmt: &[u16], mut p: usize) -> (Vec<bool>, usize) {
         let mut from = Some(c); // what a following '-' makes a range from
         loop {
             let n = f(p);
-            p += 1;
+            p = p.wrapping_add(1);
             match n {
                 0 => return (tab, p - 1), // format ended too soon
                 CLOSE => return (tab, p), // end of scanset
                 DASH => match from {
                     Some(lo) if f(p) != CLOSE && f(p) != 0 => {
                         let hi = f(p);
-                        p += 1;
+                        p = p.wrapping_add(1);
                         for x in lo.min(hi)..=lo.max(hi) {
                             tab[x as usize] = v;
                         }
@@ -362,7 +362,7 @@ fn literal(ctx: &mut Context, inp: &mut Input, c: u16) -> Result<(), bool> {
         None => Err(true),
         Some(x) if x != c => Err(false),
         Some(_) => {
-            inp.pos += 1;
+            inp.pos = inp.pos.wrapping_add(1);
             Ok(())
         }
     }
@@ -391,12 +391,12 @@ fn scan(ctx: &mut Context, mut inp: Input, fmt: &[u16], args: &mut Args) -> i32 
 fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) -> i32 {
     let ptr64 = ctx.cpu.long_mode();
     let f = |i: usize| fmt.get(i).copied().unwrap_or(0);
-    let (mut nassigned, mut nconversions) = (0, 0);
+    let (mut nassigned, mut nconversions) = (0i32, 0i32);
     let mut p = 0;
     // `Err(true)`: input failure; `Err(false)`: match failure.
     let result: Result<(), bool> = loop {
         let c = f(p);
-        p += 1;
+        p = p.wrapping_add(1);
         if c == 0 {
             break Ok(());
         }
@@ -414,24 +414,30 @@ fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) 
         let mut width: usize = 0;
         let (conv, conv_unit) = loop {
             let c = f(p);
-            p += 1;
+            p = p.wrapping_add(1);
             let a = if c == 0 { 0 } else { ascii(c) };
             match a {
                 b'*' => fl.suppress = true,
-                b'h' => fl.h += 1,
+                b'h' => fl.h = fl.h.wrapping_add(1),
                 b'l' if fl.long => fl.llong = true,
                 b'l' => fl.long = true,
                 b'L' => fl.ldouble = true,
                 b'j' => fl.llong = true,
                 b'z' | b't' => fl.native = true,
                 b'w' => fl.wide = true,
-                b'I' if f(p) == u16::from(b'6') && f(p + 1) == u16::from(b'4') => {
+                b'I' if f(p) == u16::from(b'6') && f(p.wrapping_add(1)) == u16::from(b'4') => {
                     fl.llong = true;
-                    p += 2;
+                    p = p.wrapping_add(2);
                 }
-                b'I' if f(p) == u16::from(b'3') && f(p + 1) == u16::from(b'2') => p += 2,
+                b'I' if f(p) == u16::from(b'3') && f(p.wrapping_add(1)) == u16::from(b'2') => {
+                    p = p.wrapping_add(2)
+                }
                 b'I' => fl.native = true,
-                b'0'..=b'9' => width = width.saturating_mul(10).saturating_add((a - b'0') as usize),
+                b'0'..=b'9' => {
+                    width = width
+                        .saturating_mul(10)
+                        .saturating_add(usize::from(a.wrapping_sub(b'0')))
+                }
                 _ => break (a, c),
             }
         };
@@ -484,8 +490,8 @@ fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) 
                     if !fl.suppress {
                         dst = store_char(ctx, dst, c, wide);
                     }
-                    inp.pos += 1;
-                    n += 1;
+                    inp.pos = inp.pos.wrapping_add(1);
+                    n = n.wrapping_add(1);
                 }
             }
             b'[' => {
@@ -495,14 +501,17 @@ fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) 
                 let mut dst = if fl.suppress { 0 } else { args.ptr(ctx) };
                 let mut n = 0;
                 while n < width_or(usize::MAX) {
-                    let Some(c) = inp.peek(ctx).filter(|&c| tab[c as usize]) else {
+                    let Some(c) = inp
+                        .peek(ctx)
+                        .filter(|&c| tab.get(usize::from(c)).copied().unwrap_or(false))
+                    else {
                         break;
                     };
                     if !fl.suppress {
                         dst = store_char(ctx, dst, c, wide);
                     }
-                    inp.pos += 1;
-                    n += 1;
+                    inp.pos = inp.pos.wrapping_add(1);
+                    n = n.wrapping_add(1);
                 }
                 if n == 0 {
                     break Err(false);
@@ -522,8 +531,8 @@ fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) 
                     if !fl.suppress {
                         dst = store_char(ctx, dst, c, wide);
                     }
-                    inp.pos += 1;
-                    n += 1;
+                    inp.pos = inp.pos.wrapping_add(1);
+                    n = n.wrapping_add(1);
                 }
                 if !fl.suppress {
                     store_char(ctx, dst, 0, wide);
@@ -535,7 +544,7 @@ fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) 
                 let limit = width_or(usize::MAX);
                 let mut text = Vec::new();
                 while text.len() < limit {
-                    let Some(c) = inp.at(ctx, inp.pos + text.len()) else {
+                    let Some(c) = inp.at(ctx, inp.pos.wrapping_add(text.len())) else {
                         break;
                     };
                     let a = ascii(c);
@@ -548,7 +557,7 @@ fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) 
                 if used == 0 {
                     break Err(false);
                 }
-                inp.pos += used;
+                inp.pos = inp.pos.wrapping_add(used);
                 if !fl.suppress {
                     let dst = args.ptr(ctx);
                     if fl.long || fl.llong || fl.ldouble {
@@ -585,9 +594,9 @@ fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) 
             }
         }
         if !fl.suppress {
-            nassigned += 1;
+            nassigned = nassigned.wrapping_add(1);
         }
-        nconversions += 1;
+        nconversions = nconversions.wrapping_add(1);
     };
     match result {
         Err(true) if nconversions == 0 => -1, // input failure

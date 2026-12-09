@@ -130,15 +130,15 @@ fn time_data(ctx: &mut Context) -> u32 {
 
 /// The strings str[i] of the time data at `td`.
 fn time_str(ctx: &Context, td: u32, i: u32) -> Vec<u8> {
-    let p = ctx.memory.read::<u32>(td.wrapping_add(4 * i));
+    let p = ctx.memory.read::<u32>(td.wrapping_add(i.wrapping_mul(4)));
     ctx.memory.read_cstr(p).to_vec()
 }
 
 /// A malloc'ed copy of `s` with its terminator, or 0.
 fn malloc_str(ctx: &mut Context, s: &[u8]) -> u32 {
-    let out = super::malloc(ctx, s.len() as u32 + 1);
+    let out = super::malloc(ctx, (s.len() as u32).wrapping_add(1));
     if out != 0 {
-        ctx.memory[out..][..s.len()].copy_from_slice(s);
+        crate::guest::write_bytes(&mut ctx.memory, out, s);
         ctx.memory.write::<u8>(out.wrapping_add(s.len() as u32), 0);
     }
     out
@@ -151,9 +151,9 @@ fn names(ctx: &mut Context, short_at: u32, long_at: u32, n: u32) -> u32 {
     let mut out = Vec::new();
     for i in 0..n {
         out.push(b':');
-        out.extend(time_str(ctx, td, short_at + i));
+        out.extend(time_str(ctx, td, short_at.wrapping_add(i)));
         out.push(b':');
-        out.extend(time_str(ctx, td, long_at + i));
+        out.extend(time_str(ctx, td, long_at.wrapping_add(i)));
     }
     malloc_str(ctx, &out)
 }
@@ -186,20 +186,25 @@ pub fn _Gettnames(ctx: &mut Context) -> u32 {
         43 * 4 + 12
     };
     let strs: Vec<Vec<u8>> = (0..43).map(|i| time_str(ctx, td, i)).collect();
-    let total = strs.iter().map(|s| s.len() as u32 + 1).sum::<u32>();
+    let total = strs
+        .iter()
+        .fold(0u32, |n, s| n.wrapping_add(s.len() as u32).wrapping_add(1));
     // sizeof(__lc_time_data) rounds data[1] up to the struct's alignment.
-    let ret = super::malloc(ctx, size + 4 + total);
+    let ret = super::malloc(ctx, size.wrapping_add(4).wrapping_add(total));
     if ret == 0 {
         return 0;
     }
-    let head = ctx.memory[td..][..size as usize].to_vec();
-    ctx.memory[ret..][..size as usize].copy_from_slice(&head);
+    let head = crate::guest::bytes(&ctx.memory, td, size as usize)
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
+    crate::guest::write_bytes(&mut ctx.memory, ret, &head);
     let mut at = ret.wrapping_add(size);
     for (i, s) in strs.iter().enumerate() {
-        ctx.memory[at..][..s.len()].copy_from_slice(s);
+        crate::guest::write_bytes(&mut ctx.memory, at, s);
         ctx.memory.write::<u8>(at.wrapping_add(s.len() as u32), 0);
-        ctx.memory.write::<u32>(ret.wrapping_add(4 * i as u32), at);
-        at = at.wrapping_add(s.len() as u32 + 1);
+        ctx.memory
+            .write::<u32>(ret.wrapping_add((i as u32).wrapping_mul(4)), at);
+        at = at.wrapping_add(s.len() as u32).wrapping_add(1);
     }
     ret
 }
