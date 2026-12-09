@@ -1,16 +1,19 @@
-//! Winsock 1.1 (wsock32.dll) without a network: as on a Windows machine with no TCP/IP installed.
-//! WSAStartup fails with WSASYSNOTREADY, so programs that check it (Unreal's IpDrv) report "no
-//! network" and carry on; socket calls made anyway fail with WSAENETDOWN. Byte-order and address
-//! helpers work, since they need no network.
+//! Winsock 1.1 (wsock32.dll). Wine's wsock32 forwards nearly everything to ws2_32, and so does
+//! this one: without a network (the default) each call is ws2_32's, where WSAStartup is refused
+//! and later calls meet Winsock as it is before WSAStartup (ws2_32.rs).
 //!
 //! `THESEUS_NET=null`: a network nobody else is on, for a game server that has to listen (UT's
 //! `ucc server`, the headless benchmark). WSAStartup succeeds, sockets are created, bound and
 //! configured, sends go nowhere, and receives find nothing (WSAEWOULDBLOCK, select: none
-//! ready). The host is "localhost" at 127.0.0.1. Nothing touches the host's network.
+//! ready). The host is "localhost" at 127.0.0.1. Nothing touches the host's network. This mode
+//! does less than Wine (no traffic at all) and is registered as faked when it starts.
 //!
 //! The functions are imported by ordinal (wsock32's export ordinals), so each is exported under
 //! both names.
 
+#![allow(non_snake_case)]
+
+use crate::ws2_32;
 use runtime::Context;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -24,8 +27,7 @@ fn null() -> bool {
     *NULL
 }
 
-/// The null network: the last error, the next socket handle, the last bound port (network order).
-static LAST_ERROR: AtomicU32 = AtomicU32::new(0);
+/// The null network: the next socket handle, the last bound port (network order).
 static NEXT_SOCKET: AtomicU32 = AtomicU32::new(0x100);
 static PORT: AtomicU32 = AtomicU32::new(0);
 
@@ -37,25 +39,20 @@ fn ok(name: &str) -> i32 {
 
 /// A null-network receive: nothing has arrived.
 fn would_block() -> i32 {
-    LAST_ERROR.store(WSAEWOULDBLOCK, Ordering::Relaxed);
+    crate::kernel32::set_last_error(WSAEWOULDBLOCK);
     SOCKET_ERROR
 }
 
-const WSASYSNOTREADY: u32 = 10091;
-const WSAENETDOWN: u32 = 10050;
 const INVALID_SOCKET: u32 = !0;
 const SOCKET_ERROR: i32 = -1;
-const INADDR_NONE: u32 = !0;
-
-/// The error WSAGetLastError reports: every call that can fail fails with "network down".
-fn fail(name: &str) -> i32 {
-    log::warn!("wsock32: {name}: no network");
-    SOCKET_ERROR
-}
 
 #[win32_derive::dllexport]
 pub fn WSAStartup(ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> u32 {
     if null() {
+        crate::faked::faked!(
+            "wsock32",
+            "THESEUS_NET=null: sockets that send nowhere and receive nothing"
+        );
         // WSADATA: wVersion, wHighVersion, szDescription[257], szSystemStatus[129],
         // iMaxSockets, iMaxUdpDg, lpVendorInfo (400 bytes).
         if lpWSAData != 0 {
@@ -71,8 +68,7 @@ pub fn WSAStartup(ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> 
         log::info!("wsock32: WSAStartup({wVersionRequested:#x}): null network (THESEUS_NET=null)");
         return 0;
     }
-    log::warn!("wsock32: WSAStartup({wVersionRequested:#x}): no network (WSASYSNOTREADY)");
-    WSASYSNOTREADY
+    ws2_32::WSAStartup(ctx, wVersionRequested, lpWSAData) as u32
 }
 
 #[win32_derive::dllexport]
@@ -81,21 +77,21 @@ pub fn ordinal115(ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> 
 }
 
 #[win32_derive::dllexport]
-pub fn WSACleanup(_ctx: &mut Context) -> i32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn ordinal116(_ctx: &mut Context) -> i32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn WSAGetLastError(_ctx: &mut Context) -> u32 {
+pub fn WSACleanup(ctx: &mut Context) -> i32 {
     if null() {
-        return LAST_ERROR.load(Ordering::Relaxed);
+        return ok("WSACleanup");
     }
-    WSAENETDOWN
+    ws2_32::WSACleanup(ctx)
+}
+
+#[win32_derive::dllexport]
+pub fn ordinal116(ctx: &mut Context) -> i32 {
+    WSACleanup(ctx)
+}
+
+#[win32_derive::dllexport]
+pub fn WSAGetLastError(ctx: &mut Context) -> u32 {
+    ws2_32::WSAGetLastError(ctx) as u32
 }
 
 #[win32_derive::dllexport]
@@ -104,12 +100,11 @@ pub fn ordinal111(ctx: &mut Context) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn socket(_ctx: &mut Context, _af: i32, _type: i32, _protocol: i32) -> u32 {
+pub fn socket(ctx: &mut Context, af: i32, type_: i32, protocol: i32) -> u32 {
     if null() {
         return NEXT_SOCKET.fetch_add(4, Ordering::Relaxed);
     }
-    fail("socket");
-    INVALID_SOCKET
+    ws2_32::socket(ctx, af, type_, protocol) as u32
 }
 
 #[win32_derive::dllexport]
@@ -118,13 +113,12 @@ pub fn ordinal23(ctx: &mut Context, af: i32, type_: i32, protocol: i32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn accept(_ctx: &mut Context, _s: u32, _addr: u32, _addrlen: u32) -> u32 {
+pub fn accept(ctx: &mut Context, s: u32, addr: u32, addrlen: u32) -> u32 {
     if null() {
         would_block();
         return INVALID_SOCKET;
     }
-    fail("accept");
-    INVALID_SOCKET
+    ws2_32::accept(ctx, s, addr, addrlen) as u32
 }
 
 #[win32_derive::dllexport]
@@ -132,11 +126,8 @@ pub fn ordinal1(ctx: &mut Context, s: u32, addr: u32, addrlen: u32) -> u32 {
     accept(ctx, s, addr, addrlen)
 }
 
-// The calls that report failure with SOCKET_ERROR. No socket was ever created, so any socket a
-// program passes is invalid. (Written out one by one: tools/winapi_have.py reads the source.)
-
 #[win32_derive::dllexport]
-pub fn bind(ctx: &mut Context, _s: u32, name: u32, _namelen: u32) -> i32 {
+pub fn bind(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     if null() {
         // sockaddr_in: family, port (network order), address.
         let mut port = ctx.memory.read::<u16>(name + 2) as u32;
@@ -146,7 +137,7 @@ pub fn bind(ctx: &mut Context, _s: u32, name: u32, _namelen: u32) -> i32 {
         PORT.store(port, Ordering::Relaxed);
         return ok("bind");
     }
-    fail("bind")
+    ws2_32::bind(ctx, s, name, namelen as i32)
 }
 
 #[win32_derive::dllexport]
@@ -155,39 +146,51 @@ pub fn ordinal2(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
 }
 
 #[win32_derive::dllexport]
-pub fn closesocket(_ctx: &mut Context, _s: u32) -> i32 {
+pub fn closesocket(ctx: &mut Context, s: u32) -> i32 {
     if null() {
         return ok("closesocket");
     }
-    fail("closesocket")
+    ws2_32::closesocket(ctx, s)
 }
 
 #[win32_derive::dllexport]
-pub fn ordinal3(_ctx: &mut Context, _s: u32) -> i32 {
-    if null() {
-        return ok("closesocket");
-    }
-    fail("closesocket")
+pub fn ordinal3(ctx: &mut Context, s: u32) -> i32 {
+    closesocket(ctx, s)
 }
 
 #[win32_derive::dllexport]
-pub fn connect(_ctx: &mut Context, _s: u32, _name: u32, _namelen: u32) -> i32 {
+pub fn connect(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     if null() {
         return ok("connect");
     }
-    fail("connect")
+    ws2_32::connect(ctx, s, name, namelen as i32)
 }
 
 #[win32_derive::dllexport]
-pub fn ordinal4(_ctx: &mut Context, _s: u32, _name: u32, _namelen: u32) -> i32 {
+pub fn ordinal4(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
+    connect(ctx, s, name, namelen)
+}
+
+/// getpeername: in the null network no socket is ever connected, so WSAENOTCONN, as for an
+/// unconnected socket.
+// provenance: wine-informed dlls/ws2_32/tests/sock.c test_getpeername
+// Wine: dlls/ws2_32/tests/sock.c test_getpeername (unconnected: WSAENOTCONN)
+#[win32_derive::dllexport]
+pub fn getpeername(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     if null() {
-        return ok("connect");
+        crate::kernel32::set_last_error(10057);
+        return SOCKET_ERROR;
     }
-    fail("connect")
+    ws2_32::getpeername(ctx, s, name, namelen)
 }
 
 #[win32_derive::dllexport]
-pub fn getsockname(ctx: &mut Context, _s: u32, name: u32, namelen: u32) -> i32 {
+pub fn ordinal5(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
+    getpeername(ctx, s, name, namelen)
+}
+
+#[win32_derive::dllexport]
+pub fn getsockname(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     if null() {
         ctx.memory[name..][..16].fill(0);
         ctx.memory.write::<u16>(name, 2); // AF_INET
@@ -200,7 +203,7 @@ pub fn getsockname(ctx: &mut Context, _s: u32, name: u32, namelen: u32) -> i32 {
         }
         return 0;
     }
-    fail("getsockname")
+    ws2_32::getsockname(ctx, s, name, namelen)
 }
 
 #[win32_derive::dllexport]
@@ -208,247 +211,224 @@ pub fn ordinal6(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     getsockname(ctx, s, name, namelen)
 }
 
+/// getsockopt: Wine's wsock32 has its own (WS1_getsockopt: Winsock 1 option numbers mapped to
+/// Winsock 2's), which ends in ws2_32's getsockopt; for a socket that isn't one that is
+/// WSAENOTSOCK (Wine 12: tools/wineprobe/ws2_32_nostartup.wine.txt).
+// provenance: wine-informed dlls/wsock32/socket.c WS1_getsockopt
+// Wine: dlls/wsock32/socket.c WS1_getsockopt
 #[win32_derive::dllexport]
 pub fn getsockopt(
-    _ctx: &mut Context,
-    _s: u32,
-    _level: u32,
-    _optname: u32,
-    _optval: u32,
-    _optlen: u32,
+    ctx: &mut Context,
+    s: u32,
+    level: u32,
+    optname: u32,
+    optval: u32,
+    optlen: u32,
 ) -> i32 {
     if null() {
         return ok("getsockopt");
     }
-    fail("getsockopt")
+    ws2_32::getsockopt(ctx, s, level as i32, optname as i32, optval, optlen)
 }
 
 #[win32_derive::dllexport]
 pub fn ordinal7(
-    _ctx: &mut Context,
-    _s: u32,
-    _level: u32,
-    _optname: u32,
-    _optval: u32,
-    _optlen: u32,
+    ctx: &mut Context,
+    s: u32,
+    level: u32,
+    optname: u32,
+    optval: u32,
+    optlen: u32,
 ) -> i32 {
-    if null() {
-        return ok("getsockopt");
-    }
-    fail("getsockopt")
+    getsockopt(ctx, s, level, optname, optval, optlen)
 }
 
 #[win32_derive::dllexport]
-pub fn ioctlsocket(_ctx: &mut Context, _s: u32, _cmd: u32, _argp: u32) -> i32 {
+pub fn ioctlsocket(ctx: &mut Context, s: u32, cmd: u32, argp: u32) -> i32 {
     if null() {
         return ok("ioctlsocket");
     }
-    fail("ioctlsocket")
+    ws2_32::ioctlsocket(ctx, s, cmd as i32, argp)
 }
 
 #[win32_derive::dllexport]
-pub fn ordinal12(_ctx: &mut Context, _s: u32, _cmd: u32, _argp: u32) -> i32 {
-    if null() {
-        return ok("ioctlsocket");
-    }
-    fail("ioctlsocket")
+pub fn ordinal12(ctx: &mut Context, s: u32, cmd: u32, argp: u32) -> i32 {
+    ioctlsocket(ctx, s, cmd, argp)
 }
 
 #[win32_derive::dllexport]
-pub fn listen(_ctx: &mut Context, _s: u32, _backlog: u32) -> i32 {
+pub fn listen(ctx: &mut Context, s: u32, backlog: u32) -> i32 {
     if null() {
         return ok("listen");
     }
-    fail("listen")
+    ws2_32::listen(ctx, s, backlog as i32)
 }
 
 #[win32_derive::dllexport]
-pub fn ordinal13(_ctx: &mut Context, _s: u32, _backlog: u32) -> i32 {
-    if null() {
-        return ok("listen");
-    }
-    fail("listen")
+pub fn ordinal13(ctx: &mut Context, s: u32, backlog: u32) -> i32 {
+    listen(ctx, s, backlog)
 }
 
 #[win32_derive::dllexport]
-pub fn recv(_ctx: &mut Context, _s: u32, _buf: u32, _len: u32, _flags: u32) -> i32 {
+pub fn recv(ctx: &mut Context, s: u32, buf: u32, len: u32, flags: u32) -> i32 {
     if null() {
         return would_block();
     }
-    fail("recv")
+    ws2_32::recv(ctx, s, buf, len as i32, flags as i32)
 }
 
 #[win32_derive::dllexport]
-pub fn ordinal16(_ctx: &mut Context, _s: u32, _buf: u32, _len: u32, _flags: u32) -> i32 {
-    if null() {
-        return would_block();
-    }
-    fail("recv")
+pub fn ordinal16(ctx: &mut Context, s: u32, buf: u32, len: u32, flags: u32) -> i32 {
+    recv(ctx, s, buf, len, flags)
 }
 
 #[win32_derive::dllexport]
 pub fn recvfrom(
-    _ctx: &mut Context,
-    _s: u32,
-    _buf: u32,
-    _len: u32,
-    _flags: u32,
-    _from: u32,
-    _fromlen: u32,
+    ctx: &mut Context,
+    s: u32,
+    buf: u32,
+    len: u32,
+    flags: u32,
+    from: u32,
+    fromlen: u32,
 ) -> i32 {
     if null() {
         return would_block();
     }
-    fail("recvfrom")
+    ws2_32::recvfrom(ctx, s, buf, len as i32, flags as i32, from, fromlen)
 }
 
 #[win32_derive::dllexport]
 pub fn ordinal17(
-    _ctx: &mut Context,
-    _s: u32,
-    _buf: u32,
-    _len: u32,
-    _flags: u32,
-    _from: u32,
-    _fromlen: u32,
+    ctx: &mut Context,
+    s: u32,
+    buf: u32,
+    len: u32,
+    flags: u32,
+    from: u32,
+    fromlen: u32,
 ) -> i32 {
-    if null() {
-        return would_block();
-    }
-    fail("recvfrom")
+    recvfrom(ctx, s, buf, len, flags, from, fromlen)
 }
 
 #[win32_derive::dllexport]
 pub fn select(
-    _ctx: &mut Context,
-    _nfds: u32,
-    _readfds: u32,
-    _writefds: u32,
-    _exceptfds: u32,
-    _timeout: u32,
+    ctx: &mut Context,
+    nfds: u32,
+    readfds: u32,
+    writefds: u32,
+    exceptfds: u32,
+    timeout: u32,
 ) -> i32 {
     if null() {
         return 0; // nothing ready
     }
-    fail("select")
+    ws2_32::select(ctx, nfds as i32, readfds, writefds, exceptfds, timeout)
 }
 
 #[win32_derive::dllexport]
 pub fn ordinal18(
-    _ctx: &mut Context,
-    _nfds: u32,
-    _readfds: u32,
-    _writefds: u32,
-    _exceptfds: u32,
-    _timeout: u32,
+    ctx: &mut Context,
+    nfds: u32,
+    readfds: u32,
+    writefds: u32,
+    exceptfds: u32,
+    timeout: u32,
 ) -> i32 {
-    if null() {
-        return 0; // nothing ready
-    }
-    fail("select")
+    select(ctx, nfds, readfds, writefds, exceptfds, timeout)
 }
 
 #[win32_derive::dllexport]
-pub fn send(_ctx: &mut Context, _s: u32, _buf: u32, _len: u32, _flags: u32) -> i32 {
+pub fn send(ctx: &mut Context, s: u32, buf: u32, len: u32, flags: u32) -> i32 {
     if null() {
-        return _len as i32;
+        return len as i32;
     }
-    fail("send")
+    ws2_32::send(ctx, s, buf, len as i32, flags as i32)
 }
 
 #[win32_derive::dllexport]
-pub fn ordinal19(_ctx: &mut Context, _s: u32, _buf: u32, _len: u32, _flags: u32) -> i32 {
-    if null() {
-        return _len as i32;
-    }
-    fail("send")
+pub fn ordinal19(ctx: &mut Context, s: u32, buf: u32, len: u32, flags: u32) -> i32 {
+    send(ctx, s, buf, len, flags)
 }
 
 #[win32_derive::dllexport]
 pub fn sendto(
-    _ctx: &mut Context,
-    _s: u32,
-    _buf: u32,
-    _len: u32,
-    _flags: u32,
-    _to: u32,
-    _tolen: u32,
+    ctx: &mut Context,
+    s: u32,
+    buf: u32,
+    len: u32,
+    flags: u32,
+    to: u32,
+    tolen: u32,
 ) -> i32 {
     if null() {
-        return _len as i32;
+        return len as i32;
     }
-    fail("sendto")
+    ws2_32::sendto(ctx, s, buf, len as i32, flags as i32, to, tolen as i32)
 }
 
 #[win32_derive::dllexport]
 pub fn ordinal20(
-    _ctx: &mut Context,
-    _s: u32,
-    _buf: u32,
-    _len: u32,
-    _flags: u32,
-    _to: u32,
-    _tolen: u32,
+    ctx: &mut Context,
+    s: u32,
+    buf: u32,
+    len: u32,
+    flags: u32,
+    to: u32,
+    tolen: u32,
 ) -> i32 {
-    if null() {
-        return _len as i32;
-    }
-    fail("sendto")
+    sendto(ctx, s, buf, len, flags, to, tolen)
 }
 
+/// setsockopt: Wine's WS1_setsockopt (option numbers mapped), then ws2_32's: WSAENOTSOCK.
+// provenance: wine-informed dlls/wsock32/socket.c WS1_setsockopt
+// Wine: dlls/wsock32/socket.c WS1_setsockopt
 #[win32_derive::dllexport]
 pub fn setsockopt(
-    _ctx: &mut Context,
-    _s: u32,
-    _level: u32,
-    _optname: u32,
-    _optval: u32,
-    _optlen: u32,
+    ctx: &mut Context,
+    s: u32,
+    level: u32,
+    optname: u32,
+    optval: u32,
+    optlen: u32,
 ) -> i32 {
     if null() {
         return ok("setsockopt");
     }
-    fail("setsockopt")
+    ws2_32::setsockopt(ctx, s, level as i32, optname as i32, optval, optlen as i32)
 }
 
 #[win32_derive::dllexport]
 pub fn ordinal21(
-    _ctx: &mut Context,
-    _s: u32,
-    _level: u32,
-    _optname: u32,
-    _optval: u32,
-    _optlen: u32,
+    ctx: &mut Context,
+    s: u32,
+    level: u32,
+    optname: u32,
+    optval: u32,
+    optlen: u32,
 ) -> i32 {
-    if null() {
-        return ok("setsockopt");
-    }
-    fail("setsockopt")
+    setsockopt(ctx, s, level, optname, optval, optlen)
 }
 
 #[win32_derive::dllexport]
-pub fn shutdown(_ctx: &mut Context, _s: u32, _how: u32) -> i32 {
+pub fn shutdown(ctx: &mut Context, s: u32, how: u32) -> i32 {
     if null() {
         return ok("shutdown");
     }
-    fail("shutdown")
+    ws2_32::shutdown(ctx, s, how as i32)
 }
 
 #[win32_derive::dllexport]
-pub fn ordinal22(_ctx: &mut Context, _s: u32, _how: u32) -> i32 {
-    if null() {
-        return ok("shutdown");
-    }
-    fail("shutdown")
+pub fn ordinal22(ctx: &mut Context, s: u32, how: u32) -> i32 {
+    shutdown(ctx, s, how)
 }
 
 #[win32_derive::dllexport]
-pub fn gethostbyname(ctx: &mut Context, _name: u32) -> u32 {
+pub fn gethostbyname(ctx: &mut Context, name: u32) -> u32 {
     if null() {
         return localhost_hostent(ctx);
     }
-    fail("gethostbyname");
-    0
+    ws2_32::gethostbyname(ctx, name)
 }
 
 #[win32_derive::dllexport]
@@ -458,14 +438,7 @@ pub fn ordinal52(ctx: &mut Context, name: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn gethostname(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
-    const HOST: &[u8] = b"localhost\0";
-    if name == 0 || (namelen as usize) < HOST.len() {
-        return fail("gethostname");
-    }
-    for (i, &b) in HOST.iter().enumerate() {
-        ctx.memory.write::<u8>(name + i as u32, b);
-    }
-    0
+    ws2_32::gethostname(ctx, name, namelen)
 }
 
 #[win32_derive::dllexport]
@@ -474,62 +447,111 @@ pub fn ordinal57(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
 }
 
 #[win32_derive::dllexport]
-pub fn htonl(_ctx: &mut Context, hostlong: u32) -> u32 {
-    hostlong.swap_bytes()
+pub fn htonl(ctx: &mut Context, hostlong: u32) -> u32 {
+    ws2_32::htonl(ctx, hostlong)
 }
 
 #[win32_derive::dllexport]
-pub fn ordinal8(_ctx: &mut Context, hostlong: u32) -> u32 {
-    hostlong.swap_bytes()
+pub fn ordinal8(ctx: &mut Context, hostlong: u32) -> u32 {
+    htonl(ctx, hostlong)
 }
 
 #[win32_derive::dllexport]
-pub fn ntohl(_ctx: &mut Context, netlong: u32) -> u32 {
-    netlong.swap_bytes()
+pub fn ntohl(ctx: &mut Context, netlong: u32) -> u32 {
+    ws2_32::ntohl(ctx, netlong)
 }
 
 #[win32_derive::dllexport]
-pub fn ordinal14(_ctx: &mut Context, netlong: u32) -> u32 {
-    netlong.swap_bytes()
+pub fn ordinal14(ctx: &mut Context, netlong: u32) -> u32 {
+    ntohl(ctx, netlong)
 }
 
 #[win32_derive::dllexport]
-pub fn htons(_ctx: &mut Context, hostshort: u32) -> u32 {
-    (hostshort as u16).swap_bytes() as u32
+pub fn htons(ctx: &mut Context, hostshort: u32) -> u32 {
+    ws2_32::htons(ctx, hostshort)
 }
 
 #[win32_derive::dllexport]
-pub fn ordinal9(_ctx: &mut Context, hostshort: u32) -> u32 {
-    (hostshort as u16).swap_bytes() as u32
+pub fn ordinal9(ctx: &mut Context, hostshort: u32) -> u32 {
+    htons(ctx, hostshort)
 }
 
 #[win32_derive::dllexport]
-pub fn ntohs(_ctx: &mut Context, netshort: u32) -> u32 {
-    (netshort as u16).swap_bytes() as u32
+pub fn ntohs(ctx: &mut Context, netshort: u32) -> u32 {
+    ws2_32::ntohs(ctx, netshort)
 }
 
 #[win32_derive::dllexport]
-pub fn ordinal15(_ctx: &mut Context, netshort: u32) -> u32 {
-    (netshort as u16).swap_bytes() as u32
+pub fn ordinal15(ctx: &mut Context, netshort: u32) -> u32 {
+    ntohs(ctx, netshort)
 }
 
-/// "a.b.c.d" to an address in network byte order, INADDR_NONE if it isn't one.
 #[win32_derive::dllexport]
 pub fn inet_addr(ctx: &mut Context, cp: u32) -> u32 {
-    if cp == 0 {
-        return INADDR_NONE;
-    }
-    let s = ctx.memory.read_str(cp);
-    let parts: Vec<Option<u8>> = s.trim().split('.').map(|p| p.parse().ok()).collect();
-    match parts[..] {
-        [Some(a), Some(b), Some(c), Some(d)] => u32::from_le_bytes([a, b, c, d]),
-        _ => INADDR_NONE,
-    }
+    ws2_32::inet_addr(ctx, cp)
 }
 
 #[win32_derive::dllexport]
 pub fn ordinal10(ctx: &mut Context, cp: u32) -> u32 {
     inet_addr(ctx, cp)
+}
+
+#[win32_derive::dllexport]
+pub fn inet_ntoa(ctx: &mut Context, addr: u32) -> u32 {
+    ws2_32::inet_ntoa(ctx, addr)
+}
+
+#[win32_derive::dllexport]
+pub fn ordinal11(ctx: &mut Context, addr: u32) -> u32 {
+    inet_ntoa(ctx, addr)
+}
+
+#[win32_derive::dllexport]
+pub fn WSAAsyncSelect(ctx: &mut Context, s: u32, hWnd: u32, wMsg: u32, lEvent: i32) -> i32 {
+    if null() {
+        // Nothing ever becomes ready, so no notification is ever posted.
+        return ok("WSAAsyncSelect");
+    }
+    ws2_32::WSAAsyncSelect(ctx, s, hWnd, wMsg, lEvent)
+}
+
+#[win32_derive::dllexport]
+pub fn ordinal101(ctx: &mut Context, s: u32, hWnd: u32, wMsg: u32, lEvent: i32) -> i32 {
+    WSAAsyncSelect(ctx, s, hWnd, wMsg, lEvent)
+}
+
+#[win32_derive::dllexport]
+pub fn WSAAsyncGetHostByName(
+    ctx: &mut Context,
+    hWnd: u32,
+    wMsg: u32,
+    name: u32,
+    buf: u32,
+    buflen: i32,
+) -> u32 {
+    ws2_32::WSAAsyncGetHostByName(ctx, hWnd, wMsg, name, buf, buflen)
+}
+
+#[win32_derive::dllexport]
+pub fn ordinal103(
+    ctx: &mut Context,
+    hWnd: u32,
+    wMsg: u32,
+    name: u32,
+    buf: u32,
+    buflen: i32,
+) -> u32 {
+    WSAAsyncGetHostByName(ctx, hWnd, wMsg, name, buf, buflen)
+}
+
+#[win32_derive::dllexport]
+pub fn WSACancelAsyncRequest(ctx: &mut Context, hAsyncTaskHandle: u32) -> i32 {
+    ws2_32::WSACancelAsyncRequest(ctx, hAsyncTaskHandle)
+}
+
+#[win32_derive::dllexport]
+pub fn ordinal108(ctx: &mut Context, hAsyncTaskHandle: u32) -> i32 {
+    WSACancelAsyncRequest(ctx, hAsyncTaskHandle)
 }
 
 /// The null network's hostent for any name: "localhost", 127.0.0.1. Allocated once.
@@ -561,8 +583,13 @@ fn localhost_hostent(ctx: &mut Context) -> u32 {
     h
 }
 
+#[win32_derive::dllexport]
+pub fn __WSAFDIsSet(ctx: &mut Context, fd: u32, set: u32) -> i32 {
+    ws2_32::__WSAFDIsSet(ctx, fd, set)
+}
+
 /// __WSAFDIsSet by ordinal (151; Halo): ws2_32's.
 #[win32_derive::dllexport]
 pub fn ordinal151(ctx: &mut Context, fd: u32, set: u32) -> i32 {
-    crate::ws2_32::__WSAFDIsSet(ctx, fd, set)
+    __WSAFDIsSet(ctx, fd, set)
 }

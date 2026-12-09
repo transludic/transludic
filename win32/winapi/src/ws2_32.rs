@@ -1,20 +1,43 @@
-//! ws2_32.dll (Winsock 2): no network. WSAStartup fails, so programs run without networking
-//! (a game then plays locally); anything that gets further fails as a network that is down.
+//! ws2_32.dll (Winsock 2): no network. WSAStartup is refused (there are no sockets in the
+//! browser), so everything after it meets Winsock as Wine leaves it when WSAStartup never
+//! succeeded: no socket can be created (WSANOTINITIALISED), every socket a program passes is
+//! not one (WSAENOTSOCK), name lookups aren't started (WSANOTINITIALISED). Each of those results
+//! was recorded under Wine 12 by deusex-web tools/wineprobe/ws2_32_nostartup.c (its .wine.txt);
+//! the edge tests below check them. Address and byte-order helpers need no network and work.
+//! The error a call sets is the thread's last error, as Wine's WSAGetLastError reads it.
 
 #![allow(non_snake_case, unused_variables)]
 
 use runtime::Context;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 const WSASYSNOTREADY: i32 = 10091;
-const WSAENETDOWN: i32 = 10050;
+const WSAEFAULT: u32 = 10014;
+const WSAEINVAL: u32 = 10022;
+const WSAENOTSOCK: u32 = 10038;
+const WSANOTINITIALISED: u32 = 10093;
 const WSAHOST_NOT_FOUND: i32 = 11001;
 /// INVALID_SOCKET and SOCKET_ERROR: all ones (sign-extended to 64 bits for x64 code).
 const FAIL: i32 = -1;
+const INADDR_NONE: u32 = !0;
+
+/// A call that fails with `err` as its last error (SOCKET_ERROR or INVALID_SOCKET).
+fn fail_with(err: u32) -> i32 {
+    crate::kernel32::set_last_error(err);
+    FAIL
+}
+
+/// A call on a socket: none exists, so whatever the program passes is not a socket.
+// provenance: clean tools/wineprobe/ws2_32_nostartup.c (Wine 12 run outputs)
+fn not_a_socket() -> i32 {
+    fail_with(WSAENOTSOCK)
+}
 
 /// WSAStartup: WSASYSNOTREADY ("the network subsystem is unavailable"), always: there are no
 /// sockets in the browser. Wine fills the WSADATA and succeeds for any version with a nonzero
 /// major (WSAVERNOTSUPPORTED for major 0, WSAEFAULT for a NULL WSADATA); here every call is
 /// refused, registered as faked.
+// provenance: wine-informed dlls/ws2_32/socket.c WSAStartup
 // Wine: dlls/ws2_32/socket.c WSAStartup
 #[win32_derive::dllexport]
 pub fn WSAStartup(_ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> i32 {
@@ -24,16 +47,32 @@ pub fn WSAStartup(_ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) ->
     );
     WSASYSNOTREADY
 }
+
+/// WSACleanup with no successful WSAStartup: SOCKET_ERROR, WSANOTINITIALISED.
+// provenance: wine-informed dlls/ws2_32/socket.c WSACleanup
+// Wine: dlls/ws2_32/socket.c WSACleanup (num_startup 0)
 #[win32_derive::dllexport]
 pub fn WSACleanup(_ctx: &mut Context) -> i32 {
-    0
+    fail_with(WSANOTINITIALISED)
 }
+
+/// The thread's last error.
+// provenance: wine-informed dlls/ws2_32/socket.c WSAGetLastError
+// Wine: dlls/ws2_32/socket.c WSAGetLastError (GetLastError)
 #[win32_derive::dllexport]
-pub fn WSAGetLastError(_ctx: &mut Context) -> i32 {
-    WSAENETDOWN
+pub fn WSAGetLastError(ctx: &mut Context) -> i32 {
+    crate::kernel32::GetLastError(ctx) as i32
 }
+
+// provenance: wine-informed dlls/ws2_32/socket.c WSASetLastError
+// Wine: dlls/ws2_32/socket.c WSASetLastError (SetLastError)
 #[win32_derive::dllexport]
-pub fn WSASetLastError(_ctx: &mut Context, iError: i32) {}
+pub fn WSASetLastError(_ctx: &mut Context, iError: i32) {
+    crate::kernel32::set_last_error(iError as u32);
+}
+
+/// WSAIoctl, ioctlsocket and the other calls on a socket: WSAENOTSOCK, their out-parameters
+/// untouched (Wine 12, never started: tools/wineprobe/ws2_32_nostartup.wine.txt).
 #[win32_derive::dllexport]
 pub fn WSAIoctl(
     _ctx: &mut Context,
@@ -47,39 +86,45 @@ pub fn WSAIoctl(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
-    FAIL
+    not_a_socket()
 }
+/// socket: INVALID_SOCKET, WSANOTINITIALISED, whatever the family, type and protocol.
+// provenance: wine-informed dlls/ws2_32/socket.c WSASocketW
+// Wine: dlls/ws2_32/socket.c WSASocketW (num_startup 0)
 #[win32_derive::dllexport]
 pub fn socket(_ctx: &mut Context, af: i32, ty: i32, protocol: i32) -> i32 {
-    FAIL
+    fail_with(WSANOTINITIALISED)
 }
+/// closesocket: WSANOTINITIALISED (checked before the socket).
+// provenance: wine-informed dlls/ws2_32/socket.c closesocket
+// Wine: dlls/ws2_32/socket.c closesocket (num_startup 0)
 #[win32_derive::dllexport]
 pub fn closesocket(_ctx: &mut Context, s: u32) -> i32 {
-    FAIL
+    fail_with(WSANOTINITIALISED)
 }
 #[win32_derive::dllexport]
 pub fn bind(_ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
-    FAIL
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn connect(_ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
-    FAIL
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn listen(_ctx: &mut Context, s: u32, backlog: i32) -> i32 {
-    FAIL
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn accept(_ctx: &mut Context, s: u32, addr: u32, addrlen: u32) -> i32 {
-    FAIL
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn send(_ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
-    FAIL
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn recv(_ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
-    FAIL
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn sendto(
@@ -91,7 +136,7 @@ pub fn sendto(
     to: u32,
     tolen: i32,
 ) -> i32 {
-    FAIL
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn recvfrom(
@@ -103,26 +148,40 @@ pub fn recvfrom(
     from: u32,
     fromlen: u32,
 ) -> i32 {
-    FAIL
+    not_a_socket()
 }
+/// select: WSAEINVAL when the sets hold no socket at all (NULL or empty), else WSAENOTSOCK for
+/// the sockets they hold. The sets are left as they were.
+// provenance: wine-informed dlls/ws2_32/socket.c select
+// Wine: dlls/ws2_32/socket.c select (poll_count 0: WSAEINVAL)
 #[win32_derive::dllexport]
 pub fn select(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     nfds: i32,
     readfds: u32,
     writefds: u32,
     exceptfds: u32,
     timeout: u32,
 ) -> i32 {
-    FAIL
+    let held = [readfds, writefds, exceptfds]
+        .into_iter()
+        .any(|set| set != 0 && ctx.memory.read::<u32>(set) != 0);
+    fail_with(if held { WSAENOTSOCK } else { WSAEINVAL })
 }
+/// __WSAFDIsSet: whether socket `s` is among the fd_set's first fd_count entries (here at
+/// most FD_SETSIZE, 64; Wine reads fd_count as is).
+// provenance: wine-informed dlls/ws2_32/socket.c __WSAFDIsSet
+// Wine: dlls/ws2_32/socket.c __WSAFDIsSet
 #[win32_derive::dllexport]
-pub fn __WSAFDIsSet(_ctx: &mut Context, fd: u32, set: u32) -> i32 {
-    0
+pub fn __WSAFDIsSet(ctx: &mut Context, fd: u32, set: u32) -> i32 {
+    let n = ctx.memory.read::<u32>(set).min(64);
+    (0..n)
+        .filter_map(|i| set.checked_add(4)?.checked_add(i.checked_mul(4)?))
+        .any(|a| ctx.memory.read::<u32>(a) == fd) as i32
 }
 #[win32_derive::dllexport]
 pub fn ioctlsocket(_ctx: &mut Context, s: u32, cmd: i32, argp: u32) -> i32 {
-    FAIL
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn setsockopt(
@@ -133,7 +192,7 @@ pub fn setsockopt(
     optval: u32,
     optlen: i32,
 ) -> i32 {
-    FAIL
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn getsockopt(
@@ -144,15 +203,19 @@ pub fn getsockopt(
     optval: u32,
     optlen: u32,
 ) -> i32 {
-    FAIL
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn getsockname(_ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
-    FAIL
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn getpeername(_ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
-    FAIL
+    not_a_socket()
+}
+#[win32_derive::dllexport]
+pub fn shutdown(_ctx: &mut Context, s: u32, how: i32) -> i32 {
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn htons(_ctx: &mut Context, hostshort: u32) -> u32 {
@@ -162,17 +225,30 @@ pub fn htons(_ctx: &mut Context, hostshort: u32) -> u32 {
 pub fn ntohs(_ctx: &mut Context, netshort: u32) -> u32 {
     (netshort as u16).swap_bytes() as u32
 }
+/// gethostname: "localhost". Wine names the host's machine; the browser has no name to give
+/// (registered as faked). A NULL buffer, or one too short for the name and its terminator, is
+/// WSAEFAULT with the buffer untouched.
+// provenance: wine-informed dlls/ws2_32/protocol.c gethostname
+// Wine: dlls/ws2_32/protocol.c gethostname
 #[win32_derive::dllexport]
 pub fn gethostname(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
-    let host = b"localhost\0";
-    if (namelen as usize) < host.len() {
-        return FAIL;
+    const HOST: &[u8] = b"localhost\0";
+    if name == 0 || namelen < HOST.len() as i32 {
+        return fail_with(WSAEFAULT);
     }
-    ctx.memory[name..][..host.len()].copy_from_slice(host);
+    crate::faked::faked!(
+        "ws2_32",
+        "gethostname: \"localhost\", not the machine's name (Wine names the host)"
+    );
+    ctx.memory[name..][..HOST.len()].copy_from_slice(HOST);
     0
 }
+/// gethostbyname: NULL, WSANOTINITIALISED (no lookup before WSAStartup).
+// provenance: wine-informed dlls/ws2_32/protocol.c gethostbyname
+// Wine: dlls/ws2_32/protocol.c gethostbyname (num_startup 0)
 #[win32_derive::dllexport]
 pub fn gethostbyname(_ctx: &mut Context, name: u32) -> u32 {
+    crate::kernel32::set_last_error(WSANOTINITIALISED);
     0
 }
 #[win32_derive::dllexport]
@@ -199,6 +275,61 @@ pub fn getnameinfo(
     Flags: i32,
 ) -> i32 {
     WSAHOST_NOT_FOUND
+}
+
+// The WSAAsync* calls (wsock32 exports them too). Wine answers each request by posting the
+// window a message from its thread pool; with nothing to look up here, the reply is posted at
+// once (before the call returns, which Wine's comment on run_query allows: PostMessage never
+// runs the window procedure).
+
+/// The next async request handle: Wine's per-process counter from 0xdead, low word, never 0.
+// provenance: wine-informed dlls/ws2_32/async.c run_query
+// Wine: dlls/ws2_32/async.c run_query
+fn next_async_handle() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0xdead);
+    loop {
+        let h = NEXT.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & 0xffff;
+        if h != 0 {
+            return h;
+        }
+    }
+}
+
+/// WSAAsyncGetHostByName: a request handle, then the reply (wParam the handle, lParam
+/// WSAMAKEASYNCREPLY(0, WSANOTINITIALISED): gethostbyname before WSAStartup); the buffer is
+/// untouched.
+// provenance: wine-informed dlls/ws2_32/async.c WSAAsyncGetHostByName async_gethostbyname copy_he
+// Wine: dlls/ws2_32/async.c WSAAsyncGetHostByName
+#[win32_derive::dllexport]
+pub fn WSAAsyncGetHostByName(
+    ctx: &mut Context,
+    hWnd: u32,
+    wMsg: u32,
+    name: u32,
+    buf: u32,
+    buflen: i32,
+) -> u32 {
+    let h = next_async_handle();
+    let reply = WSANOTINITIALISED << 16; // MAKELPARAM(0, error)
+    crate::user32::post_message(crate::HANDLE::from_raw(hWnd), wMsg, h, reply);
+    h
+}
+
+/// WSACancelAsyncRequest: 0, as Wine's (a FIXME stub there too: it cancels nothing). Here
+/// every reply has been posted already, so there is nothing to cancel.
+// provenance: wine-informed dlls/ws2_32/async.c WSACancelAsyncRequest
+// Wine: dlls/ws2_32/async.c WSACancelAsyncRequest
+#[win32_derive::dllexport]
+pub fn WSACancelAsyncRequest(_ctx: &mut Context, hAsyncTaskHandle: u32) -> i32 {
+    0
+}
+
+/// WSAAsyncSelect: the socket isn't one, WSAENOTSOCK.
+// provenance: wine-informed dlls/ws2_32/socket.c WSAAsyncSelect
+// Wine: dlls/ws2_32/socket.c WSAAsyncSelect
+#[win32_derive::dllexport]
+pub fn WSAAsyncSelect(_ctx: &mut Context, s: u32, hWnd: u32, wMsg: u32, lEvent: i32) -> i32 {
+    not_a_socket()
 }
 
 // Imported by ordinal (Warcraft II Remastered): ws2_32's export ordinals.
@@ -369,15 +500,90 @@ pub fn WSASendTo(
 ) -> i32 {
     FAIL
 }
+
+/// inet_addr: an IPv4 address in dotted form ("a.b.c.d", or "a.b.c" with c a 16-bit part,
+/// "a.b" with b 24 bits, "a" 32 bits; each part decimal, octal with a leading 0, or hex with
+/// 0x) in network byte order. The text ends at its terminator or at whitespace, which may be
+/// followed by anything; anything else, a part out of range or more than four parts is
+/// INADDR_NONE. A lone " " is 0. NULL is INADDR_NONE with WSAEFAULT; otherwise the last error
+/// is left alone.
+// provenance: wine-informed dlls/ws2_32/protocol.c inet_addr
+// Wine: dlls/ws2_32/protocol.c inet_addr
 #[win32_derive::dllexport]
 pub fn inet_addr(ctx: &mut Context, cp: u32) -> u32 {
-    crate::wsock32::inet_addr(ctx, cp)
+    if cp == 0 {
+        crate::kernel32::set_last_error(WSAEFAULT);
+        return INADDR_NONE;
+    }
+    let s = ctx.memory.read_str(cp);
+    parse_ipv4(s.as_bytes()).unwrap_or(INADDR_NONE)
 }
+
+/// One number of an address (strtoul's base 0 without its sign or leading whitespace, which
+/// inet_addr refuses): its value (saturated at u32::MAX, as strtoul's ULONG_MAX) and the bytes
+/// after it; None when no digit starts it.
+fn address_part(s: &[u8]) -> Option<(u32, &[u8])> {
+    if !s.first()?.is_ascii_digit() {
+        return None;
+    }
+    let (radix, digits) = match s {
+        [b'0', b'x' | b'X', rest @ ..] if rest.first().is_some_and(u8::is_ascii_hexdigit) => {
+            (16, rest)
+        }
+        [b'0', ..] => (8, s),
+        _ => (10, s),
+    };
+    let n = digits
+        .iter()
+        .take_while(|c| (**c as char).is_digit(radix))
+        .count();
+    let v = digits[..n].iter().fold(0u32, |v, &c| {
+        let d = (c as char).to_digit(radix).unwrap_or(0);
+        v.checked_mul(radix)
+            .and_then(|v| v.checked_add(d))
+            .unwrap_or(u32::MAX)
+    });
+    Some((v, &digits[n..]))
+}
+
+fn parse_ipv4(mut s: &[u8]) -> Option<u32> {
+    if s == b" " {
+        return Some(0);
+    }
+    let mut parts = [0u32; 4];
+    let mut n = 0;
+    loop {
+        let (v, rest) = address_part(s)?;
+        parts[n] = v;
+        n += 1;
+        match rest.first() {
+            None => break,
+            Some(c) if matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') => break,
+            Some(b'.') if n < 4 => s = &rest[1..],
+            Some(_) => return None,
+        }
+    }
+    // The last part fills the bytes the missing parts leave.
+    let last = parts[n - 1];
+    let limit = [u32::MAX, 0xff_ffff, 0xffff, 0xff][n - 1];
+    if last > limit || parts[..n - 1].iter().any(|&p| p > 0xff) {
+        return None;
+    }
+    let mut bytes = [0u8; 4];
+    for (i, &p) in parts[..n - 1].iter().enumerate() {
+        bytes[i] = p as u8;
+    }
+    let tail = last.to_be_bytes();
+    bytes[n - 1..].copy_from_slice(&tail[n - 1..]);
+    Some(u32::from_le_bytes(bytes))
+}
+
 #[win32_derive::dllexport]
 pub fn ntohl(_ctx: &mut Context, netlong: u32) -> u32 {
     netlong.swap_bytes()
 }
 /// htonl: the long in network (big-endian) order.
+// provenance: wine-informed dlls/ws2_32/protocol.c htonl
 // Wine: dlls/ws2_32/protocol.c htonl
 #[win32_derive::dllexport]
 pub fn htonl(_ctx: &mut Context, hostlong: u32) -> u32 {
@@ -386,13 +592,13 @@ pub fn htonl(_ctx: &mut Context, hostlong: u32) -> u32 {
 /// inet_ntoa: the dotted address in one buffer per thread on Windows; one shared buffer here.
 #[win32_derive::dllexport]
 pub fn inet_ntoa(ctx: &mut Context, addr: u32) -> u32 {
-    static BUF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let mut buf = BUF.load(std::sync::atomic::Ordering::Relaxed);
+    static BUF: AtomicU32 = AtomicU32::new(0);
+    let mut buf = BUF.load(Ordering::Relaxed);
     if buf == 0 {
         buf = crate::kernel32::lock()
             .process_heap
             .alloc(&mut ctx.memory, 16);
-        BUF.store(buf, std::sync::atomic::Ordering::Relaxed);
+        BUF.store(buf, Ordering::Relaxed);
     }
     let b = addr.to_le_bytes();
     let s = format!("{}.{}.{}.{}\0", b[0], b[1], b[2], b[3]);
@@ -400,18 +606,18 @@ pub fn inet_ntoa(ctx: &mut Context, addr: u32) -> u32 {
     buf
 }
 
-// Multiplayer-only entry points of id Tech 4 (Prey): listening and accepting aren't supported.
+// Multiplayer-only entry points of id Tech 4 (Prey), by ordinal.
 
-/// accept (ordinal 1): INVALID_SOCKET.
+/// accept (ordinal 1).
 #[win32_derive::dllexport]
-pub fn ordinal1(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("ws2_32!accept", 0xffff_ffffu32, a0, a1, a2)
+pub fn ordinal1(ctx: &mut Context, s: u32, addr: u32, addrlen: u32) -> i32 {
+    accept(ctx, s, addr, addrlen)
 }
 
-/// listen (ordinal 13): SOCKET_ERROR.
+/// listen (ordinal 13).
 #[win32_derive::dllexport]
-pub fn ordinal13(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("ws2_32!listen", 0xffff_ffffu32, a0, a1)
+pub fn ordinal13(ctx: &mut Context, s: u32, backlog: i32) -> i32 {
+    listen(ctx, s, backlog)
 }
 
 /// ntohs (ordinal 15).
@@ -438,46 +644,12 @@ pub fn ordinal113(_ctx: &mut Context) -> i32 {
     0
 }
 
-/// __WSAFDIsSet (ordinal 151): whether socket `s` is in the fd_set (count, then sockets).
-// Wine: dlls/ws2_32/socket.c __WSAFDIsSet (fd_count read as is there; here at most FD_SETSIZE,
-// 64, entries)
+/// __WSAFDIsSet (ordinal 151).
 #[win32_derive::dllexport]
-pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> u32 {
-    let n = ctx.memory.read::<u32>(set).min(64);
-    (0..n)
-        .filter_map(|i| set.checked_add(4)?.checked_add(i.checked_mul(4)?))
-        .any(|a| ctx.memory.read::<u32>(a) == s) as u32
+pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> i32 {
+    __WSAFDIsSet(ctx, s, set)
 }
 
 #[cfg(test)]
-mod edge_tests {
-    /// WSAStartup refuses whatever the version: no sockets in the browser.
-    #[test]
-    fn startup_refused() {
-        let mut ctx = crate::test_util::context();
-        assert_eq!(
-            super::WSAStartup(&mut ctx, 0x202, 0x2000),
-            super::WSASYSNOTREADY
-        );
-        assert_eq!(super::WSAStartup(&mut ctx, 0x101, 0), super::WSASYSNOTREADY);
-    }
-
-    /// htonl and ntohl swap a long's bytes (Wine: dlls/ws2_32/protocol.c).
-    #[test]
-    fn byte_order() {
-        let mut ctx = crate::test_util::context();
-        assert_eq!(super::htonl(&mut ctx, 0x1234_5678), 0x7856_3412);
-        assert_eq!(super::ntohl(&mut ctx, 0x7856_3412), 0x1234_5678);
-    }
-
-    /// __WSAFDIsSet of an fd_set at the top of the address space: the entries past 4 GB aren't
-    /// read (no overflow); one in the set is found.
-    #[test]
-    fn fd_isset_at_edges() {
-        let mut ctx = crate::test_util::context();
-        ctx.memory.write::<[u32; 3]>(0x2000, [2, 7, 9]);
-        assert_eq!(super::ordinal151(&mut ctx, 9, 0x2000), 1);
-        assert_eq!(super::ordinal151(&mut ctx, 8, 0x2000), 0);
-        let _ = super::ordinal151(&mut ctx, 9, u32::MAX - 3);
-    }
-}
+#[path = "ws2_32_tests.rs"]
+mod wine_tests;
