@@ -7,6 +7,6 @@ licence = "none (no code copied); GPL-2.0-or-later source was read"
 upstream = ["FreeDOS kernel/inthndlr.c int21_service"]
 introduced_by = ["7c31228b"]
 found_by = "dosclean audit"
-status = "being-replaced"
-replaced_by = {branch = "dosclean-fixes", commit = "25491af6"}
-note = "A4: the author quoted FreeDOS kernel/inthndlr.c (read 2026-12-08T03:48:05Z) while writing it. Issue 0698 (DOS clean-room redo); evidence deusex-web 404585d plans/cleanroom/dos/AFFECTED.md section 3; redo on dosclean-fixes (status -> replaced when it merges)."
+status = "replaced"
+replaced_by = {branch = "cleandos-fixes", commits = "25491af6 95ef3a5b b9affca6 65ef9ffd", merge = "80689ee0 (cleandos-merge-fixes f3aee149, Theseus main 3c5f6c8c)", review = "traces/review-verdicts/cleandos-fixes (65ef9ffd cleared) and cleandos-merge-fixes (f3aee149 cleared by name and identity: dosapi.rs, flat/hw.rs, flat/int21.rs, svc_tests/int21.rs identical to 65ef9ffd)"}
+note = "A4: the author quoted FreeDOS kernel/inthndlr.c (read 2026-12-08T03:48:05Z) while writing it. Issue 0698 (DOS clean-room redo); evidence deusex-web 404585d plans/cleanroom/dos/AFFECTED.md section 3; redo on dosclean-fixes (status -> replaced when it merges). REPLACED 2026-12-09 by the clean-room redo (issue 0698 closed); checked by file and function name only."
