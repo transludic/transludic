@@ -6,6 +6,10 @@
 //! The tables are sortdefault.nls's (wine-12.0-rc1/nls, sha256 962e6c8f1ce4bcb4...):
 //! nls_sortkeys.bin is the sortkey table's first 0x10000 entries (the default sort indexes it
 //! by character), nls_sortexp.bin the 730 expansions, nls_jamo.bin the 357 jamo entries.
+//!
+//! provenance: wine-port dlls/kernelbase/locale.c compare_string and helpers (LGPL-2.1-or-later);
+//! the .bin tables are wine-data (nls/sortdefault.nls). Replaceable as a unit: this file and
+//! the three tables.
 
 /// A character's weights (Wine: union char_weights).
 #[derive(Clone, Copy)]
@@ -16,6 +20,7 @@ struct Weights {
     case: u8,
 }
 
+// provenance: wine-data nls/sortdefault.nls sortkeys, expansions, jamo tables (LGPL-2.1-or-later)
 static KEYS: &[u8] = include_bytes!("nls_sortkeys.bin");
 static EXPANSIONS: &[u8] = include_bytes!("nls_sortexp.bin");
 static JAMO: &[u8] = include_bytes!("nls_jamo.bin");
@@ -54,6 +59,7 @@ pub const NORM_IGNOREWIDTH: u32 = 0x20000;
 pub const NORM_LINGUISTIC_CASING: u32 = 0x0800_0000;
 pub const LOCALE_USE_CP_ACP: u32 = 0x4000_0000;
 
+// provenance: wine-port dlls/kernelbase/locale.c supported_flags (LGPL-2.1-or-later)
 /// Wine: CompareStringEx's supported_flags (0x10000000: Arabic/Japanese/Hebrew diacritics).
 pub const SUPPORTED_FLAGS: u32 = NORM_IGNORECASE
     | NORM_IGNORENONSPACE
@@ -76,6 +82,7 @@ fn u32_at(table: &[u8], i: usize) -> u32 {
     }
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c get_char_weights (LGPL-2.1-or-later)
 /// Wine: get_char_weights (the default sort: no exception table).
 fn weights_val(c: u16) -> u32 {
     u32_at(KEYS, c as usize)
@@ -106,6 +113,7 @@ fn jamo(idx: usize) -> [u8; 5] {
     }
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c sortkey (LGPL-2.1-or-later)
 /// Wine: struct sortkey: appends past `max` are dropped.
 #[derive(Default)]
 struct Key {
@@ -121,6 +129,7 @@ impl Key {
     }
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c compare_sortkeys (LGPL-2.1-or-later)
 /// Wine: compare_sortkeys.
 fn compare_keys(a: &Key, b: &Key, shorter_wins: bool) -> std::cmp::Ordering {
     let n = a.buf.len().min(b.buf.len());
@@ -135,6 +144,7 @@ fn compare_keys(a: &Key, b: &Key, shorter_wins: bool) -> std::cmp::Ordering {
     }
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c sortkey_state (LGPL-2.1-or-later)
 /// Wine: struct sortkey_state.
 #[derive(Default)]
 struct State {
@@ -191,6 +201,7 @@ impl State {
     }
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c append_normal_weights (LGPL-2.1-or-later)
 /// Wine: append_normal_weights (the default sort has no FLAG_HAS_3_BYTE_WEIGHTS).
 fn append_normal(s: &mut State, mut w: Weights, flags: u32) {
     s.primary.push(w.script);
@@ -212,6 +223,7 @@ fn append_normal(s: &mut State, mut w: Weights, flags: u32) {
     s.case.push(w.case);
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c append_nonspace_weights (LGPL-2.1-or-later)
 /// Wine: append_nonspace_weights: a mark adds its weight to the previous diacritic.
 fn append_nonspace(key: &mut Key, mut w: Weights, flags: u32) {
     if flags & LINGUISTIC_IGNOREDIACRITIC != 0 {
@@ -223,6 +235,7 @@ fn append_nonspace(key: &mut Key, mut w: Weights, flags: u32) {
     }
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c append_expansion_weights (LGPL-2.1-or-later)
 /// Wine: append_expansion_weights, comparison side (is_compare TRUE).
 fn append_expansion(s: &mut State, w: Weights, flags: u32) {
     if w.script == SCRIPT_UNSORTABLE {
@@ -235,6 +248,7 @@ fn append_expansion(s: &mut State, w: Weights, flags: u32) {
     append_normal(s, w, flags);
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c get_digit_zero_char (LGPL-2.1-or-later)
 /// Wine: get_digit_zero_char.
 fn digit_zero(ch: u16) -> Option<u16> {
     const ZEROES: [u16; 28] = [
@@ -248,6 +262,7 @@ fn digit_zero(ch: u16) -> Option<u16> {
         .find(|&z| z <= ch && ch <= z.wrapping_add(9))
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c append_digit_weights (LGPL-2.1-or-later)
 /// Wine: append_digit_weights: the extra characters taken, or None (not a digit run).
 fn append_digits(key: &mut Key, src: &[u16]) -> Option<usize> {
     let first = *src.first()?;
@@ -277,6 +292,7 @@ fn append_digits(key: &mut Key, src: &[u16]) -> Option<usize> {
     Some(len.wrapping_sub(1))
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c append_extra_kana_weights (LGPL-2.1-or-later)
 /// Wine: append_extra_kana_weights.
 fn append_extra_kana(
     keys: &mut [Key; 4],
@@ -330,6 +346,7 @@ fn append_extra_kana(
     true
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c append_hangul_weights (LGPL-2.1-or-later)
 /// Wine: append_hangul_weights: the extra characters taken.
 fn append_hangul(key: &mut Key, src: &[u16]) -> usize {
     const HANGUL_SBASE: u16 = 0xac00;
@@ -413,6 +430,7 @@ fn append_hangul(key: &mut Key, src: &[u16]) -> usize {
     pos.wrapping_sub(1)
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c append_weights (LGPL-2.1-or-later)
 /// Wine: append_weights (is_compare TRUE): the characters taken.
 fn append_weights(flags: u32, src: &[u16], pos: usize, case_mask: u8, s: &mut State) -> usize {
     let Some(&c) = src.get(pos) else { return 1 };
@@ -499,6 +517,7 @@ fn append_weights(flags: u32, src: &[u16], pos: usize, case_mask: u8, s: &mut St
     ret
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c compare_string (LGPL-2.1-or-later)
 /// Wine: compare_string with the default sort: <0, 0 or >0 as an Ordering.
 pub fn compare(flags: u32, a: &[u16], b: &[u16]) -> std::cmp::Ordering {
     use std::cmp::Ordering;

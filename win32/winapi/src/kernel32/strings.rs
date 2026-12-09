@@ -77,6 +77,7 @@ fn read_counted_a(ctx: &Context, addr: u32, count: i32) -> Option<Vec<u8>> {
     }
 }
 
+// provenance: wine-informed dlls/kernelbase/locale.c get_sort_locale_name (LGPL-2.1-or-later)
 /// The sort an LCID compares with. Wine: dlls/kernelbase/locale.c get_sort_locale_name, then
 /// get_language_sort: the neutral and default LCIDs, US English and the invariant locale all
 /// use the default sort (Wine's Sorting\Ids has no entry for them). Other locales have sorts
@@ -132,6 +133,7 @@ fn cstr_result(ord: std::cmp::Ordering) -> i32 {
     }
 }
 
+// provenance: wine-informed dlls/kernelbase/locale.c CompareStringEx (LGPL-2.1-or-later)
 /// CompareStringEx's work, from its flag check on. Wine: dlls/kernelbase/locale.c
 /// CompareStringEx: unsupported flags are ERROR_INVALID_FLAGS, then NULL strings
 /// ERROR_INVALID_PARAMETER; the strings compare with compare_string (sort.rs).
@@ -147,6 +149,7 @@ fn compare_string_ex(flags: u32, a: Option<&[u16]>, b: Option<&[u16]>) -> i32 {
     cstr_result(super::sort::compare(flags, a, b))
 }
 
+// provenance: wine-informed dlls/kernelbase/locale.c CompareStringA (LGPL-2.1-or-later)
 /// Wine: dlls/kernelbase/locale.c CompareStringA: NULL strings are ERROR_INVALID_PARAMETER,
 /// SORT_DIGITSASNUMBERS ERROR_INVALID_FLAGS; a negative length is strlen; the strings are
 /// converted from the locale's code page (Windows-1252 here) and compared by CompareStringW.
@@ -182,6 +185,7 @@ pub fn CompareStringA(
     compare_string_ex(dwCmpFlags, Some(&wide(&a)), Some(&wide(&b)))
 }
 
+// provenance: wine-informed dlls/kernelbase/locale.c CompareStringW (LGPL-2.1-or-later)
 /// Wine: dlls/kernelbase/locale.c CompareStringW: the LCID's sort (sort_for_lcid), then
 /// CompareStringEx (compare_string_ex); a negative length is lstrlenW.
 #[win32_derive::dllexport]
@@ -216,6 +220,7 @@ pub fn CompareStringW(
     compare_string_ex(dwCmpFlags, a.as_deref(), b.as_deref())
 }
 
+// provenance: wine-informed dlls/kernelbase/string.c lstrcmpA, lstrcmpiA, lstrcmpW, lstrcmpiW (LGPL-2.1-or-later)
 /// lstrcmpiA. Wine: dlls/kernelbase/string.c lstrcmpiA: NULL against NULL is 0, a NULL one
 /// sorts first; otherwise CompareStringA(thread locale, NORM_IGNORECASE | LOCALE_USE_CP_ACP)
 /// - 2.
