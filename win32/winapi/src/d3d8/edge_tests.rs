@@ -1,7 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// validate_shaders restates Wine's test data (found by the provenance review, issue 628 follow-
+// up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3d8/tests/device.c:
+//   Copyright (C) 2006 Vitaliy Margolen
+//   Copyright (C) 2006 Chris Robinson
+//   Copyright (C) 2006 Louis Lenders
+//   Copyright 2006-2007 Henri Verbeet
+//   Copyright 2006-2007, 2011-2013 Stefan Dösinger for CodeWeavers
+//   Copyright 2013 Henri Verbeet for CodeWeavers
+// Wine 12.0-rc1 dlls/d3d8/d3d8_main.c:
+//   Copyright 2005 Oliver Stieber
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! d3d8 on the d3d9 device, method by method: what d3d8 does differently from d3d9 (Wine's
 //! dlls/d3d8/device.c, checked by its tests/device.c and tests/stateblock.c), through the
 //! IDirect3D8/IDirect3DDevice8 methods themselves. Each test runs in a process of its own
 //! (d3d9's device is global state).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use super::translate::caps;
 use super::*;
@@ -1052,8 +1068,10 @@ fn surfaces() {
 }
 
 /// CopyRects between system-memory surfaces: rects to points, rects to the origin, the whole
-/// surface; Wine's refusals (formats differ, depth stencil) and rectangles outside either.
-/// Wine: device.c d3d8_device_CopyRects; tests/device.c test_copy_rects... (surface_copy).
+/// surface; Wine's refusals (formats differ, depth stencil), and rectangles outside either
+/// surface, which copy nothing and still answer D3D_OK. Wine: dlls/d3d8/device.c
+/// d3d8_device_CopyRects (no Wine test calls it with rects outside a surface: the expected
+/// values are that function's: D3DERR_INVALIDCALL for the refusals, D3D_OK otherwise).
 #[test]
 fn copy_rects_between_surfaces() {
     in_own_process(
@@ -1121,14 +1139,26 @@ fn copy_rects_between_surfaces() {
                 bad
             );
             ctx.memory.write::<[i32; 2]>(A + 16, [7, 7]);
+            let before = px(&ctx, db, 7, 7);
             assert_eq!(
                 IDirect3DDevice8::CopyRects(&mut ctx, dev, src, A, 1, dst, A + 16),
-                bad
+                S_OK
+            );
+            assert_eq!(
+                px(&ctx, db, 7, 7),
+                before,
+                "outside the destination: nothing copied"
             );
             ctx.memory.write::<[i32; 4]>(A, [4, 4, 9, 5]);
+            let before = px(&ctx, db, 0, 0);
             assert_eq!(
                 IDirect3DDevice8::CopyRects(&mut ctx, dev, src, A, 1, dst, 0),
-                bad
+                S_OK
+            );
+            assert_eq!(
+                px(&ctx, db, 0, 0),
+                before,
+                "outside the source: nothing copied"
             );
             assert_eq!(
                 IDirect3DDevice8::GetDepthStencilSurface(&mut ctx, dev, OUT),
@@ -1293,6 +1323,7 @@ fn refusals_are_flagged() {
         assert!(faked("GetFrontBuffer"));
     });
 }
+// provenance: wine-data dlls/d3d8/tests/device.c test_validate_vs/test_validate_ps (from line 5037); dlls/d3d8/d3d8_main.c message strings (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 
 /// ValidateVertexShader/ValidatePixelShader: the version against d3d8's and the caps'; the
 /// message only when asked. Wine: d3d8_main.c; tests/device.c test_validate_vs, test_validate_ps.
@@ -1863,4 +1894,59 @@ fn resource_methods() {
         IDirect3DVolume8::Release(&mut ctx, vol);
         assert_eq!(IDirect3DVolumeTexture8::Release(&mut ctx, v), 0);
     });
+}
+
+/// A second D3DLOCK_DISCARD of a buffer before it is drawn is turned into D3DLOCK_NOOVERWRITE,
+/// so the first lock's writes stay; a draw makes the bound buffers discardable again. Wine:
+/// dlls/d3d8/buffer.c d3d8_vertexbuffer_Lock ("Filtering out redundant discard"),
+/// dlls/d3d8/device.c d3d8_device_DrawPrimitive (vb->discarded = false).
+#[test]
+fn second_discard_before_a_draw_is_nooverwrite() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::second_discard_before_a_draw_is_nooverwrite"
+        ),
+        || {
+            let mut ctx = setup();
+            let (_, dev) = device(&mut ctx);
+            assert_eq!(
+                IDirect3DDevice8::CreateVertexBuffer(&mut ctx, dev, 64, 0, 0, 1, OUT),
+                S_OK
+            );
+            let vb = out(&ctx);
+            assert_eq!(
+                IDirect3DDevice8::SetStreamSource(&mut ctx, dev, 0, vb, 16),
+                S_OK
+            );
+            const DISCARD: u32 = 0x2000;
+            const NOOVERWRITE: u32 = 0x1000;
+            assert_eq!(super::filter_discard(vb, DISCARD), DISCARD);
+            assert_eq!(super::filter_discard(vb, DISCARD), NOOVERWRITE);
+            IDirect3DDevice8::DrawPrimitive(&mut ctx, dev, 4, 0, 1);
+            assert_eq!(super::filter_discard(vb, DISCARD), DISCARD);
+            // The buffer's last Release takes its mark with it (a new buffer at the same
+            // address is a new object, as Wine's).
+            IDirect3DDevice8::SetStreamSource(&mut ctx, dev, 0, 0, 0);
+            assert_eq!(IDirect3DVertexBuffer8::Release(&mut ctx, vb), 0);
+            assert_eq!(super::filter_discard(vb, DISCARD), DISCARD);
+        },
+    );
+}
+
+/// The device's handle table goes with the device: after its last Release a new device starts
+/// with none of the old one's handles. Wine: dlls/d3d8/device.c d3d8_device_Release frees
+/// device->handle_table.
+#[test]
+fn released_device_takes_its_handle_table() {
+    in_own_process(
+        concat!(module_path!(), "::released_device_takes_its_handle_table"),
+        || {
+            let mut ctx = setup();
+            let (_, dev) = device(&mut ctx);
+            assert_eq!(super::with_handles(|h| h.device), dev);
+            assert_eq!(IDirect3DDevice8::Release(&mut ctx, dev), 0);
+            assert_eq!(super::with_handles(|h| (h.device, h.entries.len())), (0, 0));
+        },
+    );
 }

@@ -118,7 +118,7 @@ mod stats {
 
     pub fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("THESEUS_INTERP_STATS").is_some())
+        *ON.get_or_init(|| envvar::var_os("THESEUS_INTERP_STATS").is_some())
     }
 
     thread_local! {
@@ -403,8 +403,12 @@ fn note_entry(ctx: &Context, pc: u32) {
     {
         return;
     }
-    let region = if ctx.find_func_raw(pc).is_some() {
-        "forced"
+    let region = if let Some(f) = ctx.find_func_raw(pc) {
+        if crate::cold::active() && crate::cold::is_cold(ctx.funcs, f) {
+            "cold"
+        } else {
+            "forced"
+        }
     } else if IMAGE_RANGES
         .lock()
         .unwrap()
@@ -427,6 +431,44 @@ fn note_entry(ctx: &Context, pc: u32) {
         let f: ReportFn = unsafe { std::mem::transmute(p) };
         f(pc, region);
     }
+}
+
+// ---- Translation gaps.
+
+/// Where tc met an instruction it couldn't translate (an operand form or instruction the code
+/// generators don't handle, typically in data decoded as code), its translation calls this
+/// with the instruction's address and tc's description instead of panicking: the interpreter
+/// runs from `pc` with a translated function's contract (`run`), so the caller returns what
+/// this returns. Reported once per address: a warning, and the `interp` report with region
+/// "gap" (telemetry, the bots). Where the interpreter can't take `pc` (THESEUS_INTERP=0,
+/// 64-bit or DOS code), it is a failure: `note_failure("translation-gap")` and a panic naming
+/// the instruction, which crash.rs reports.
+#[cold]
+#[inline(never)]
+pub fn translation_gap(ctx: &mut Context, pc: u32, what: &'static str) -> u32 {
+    let first = ENTERED
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashSet::new)
+        .insert(pc);
+    // run's own entry report would call it "image": this one is the gap's.
+    SEEN.with(|s| s.borrow_mut().insert(pc));
+    if first {
+        log::warn!("translation gap at {pc:#x} ({what}): interpreting");
+        let p = REPORT.load(Ordering::Relaxed);
+        if !p.is_null() {
+            let f: ReportFn = unsafe { std::mem::transmute(p) };
+            f(pc, "gap");
+        }
+    }
+    if accepts(ctx, pc) {
+        return run(ctx, pc);
+    }
+    crate::note_failure("translation-gap", pc);
+    panic!(
+        "translation gap at {pc:#x}: {what} (tc couldn't translate it, and the interpreter \
+         fallback can't run it here)"
+    );
 }
 
 // ---- Decoding.
@@ -538,6 +580,11 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     if ctx.depth >= crate::interrupt::max_depth() {
         return pc;
     }
+    if crate::cold::active()
+        && let Some(r) = cold_entry(ctx, pc)
+    {
+        return r;
+    }
     if !SEEN.with(|s| s.borrow().contains(&pc)) {
         note_entry(ctx, pc);
     }
@@ -570,6 +617,28 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
         eprintln!("interp: leave to {r:#x}");
     }
     r
+}
+
+/// An entry at `pc` with cold code in the program (cold.rs): if `pc` is in a cold function whose
+/// translation is callable in this thread now, drop this thread's cached interpreter entries
+/// (dispatch's caches, the decode cache's "no translation here") and enter the translation
+/// instead: at the function's entry, or where the flags are dead (`exit_ok`; a translated
+/// mid-function entry may start from zeroed flags). Otherwise count the hit (cold::hits).
+#[cold]
+#[inline(never)]
+fn cold_entry(ctx: &mut Context, pc: u32) -> Option<u32> {
+    let f = ctx.find_func_raw(pc)?;
+    if !crate::cold::is_cold(ctx.funcs, f) {
+        return None;
+    }
+    if crate::cold::ready() && !df_set(ctx) && (crate::cold::is_entry(pc) || exit_ok(ctx, pc)) {
+        ctx.func_cache = Context::new_func_cache();
+        *ctx.cache.borrow_mut() = Default::default();
+        CACHE.with(|c| c.borrow_mut().iter_mut().for_each(|d| *d = None));
+        return Some(ctx.dispatch(pc));
+    }
+    crate::cold::hit(pc);
+    None
 }
 
 /// `pc` is handed to the trampoline to resume the interpreted code there later (after a call

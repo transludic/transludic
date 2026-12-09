@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use runtime::Context;
@@ -446,22 +447,55 @@ static ECHO: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 static FILE_ACCESS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> =
     std::sync::Mutex::new(None);
 
-/// Whether a file handle may read (or write) data: GENERIC_READ / FILE_READ_DATA
-/// (GENERIC_WRITE / FILE_WRITE_DATA / FILE_APPEND_DATA), GENERIC_ALL or MAXIMUM_ALLOWED.
-/// Handles CreateFile didn't make (none recorded) may.
+/// Whether a file handle may read (or write) data (see file_access_error, which also sets the
+/// last error for a refusal). Handles CreateFile didn't make (none recorded) may. (A refusal
+/// is logged.) DuplicateHandle hands back the same handle value, so a duplicate has
+/// the original's access, as DUPLICATE_SAME_ACCESS gives it.
 pub(super) fn file_access_allows(handle: u32, write: bool) -> bool {
+    match file_access_error(handle, write) {
+        None => true,
+        Some(error) => {
+            super::set_last_error(error);
+            false
+        }
+    }
+}
+
+/// The error a read (or write) through `handle` fails with, if its access refuses it. Wine 12
+/// (tools/wineprobe/kernel32_access.c): GENERIC_ALL reads and writes; GENERIC_READ and
+/// FILE_READ_DATA read; GENERIC_WRITE, FILE_WRITE_DATA and FILE_APPEND_DATA write; the others are
+/// ERROR_ACCESS_DENIED, except that a MAXIMUM_ALLOWED handle reads and its write is
+/// ERROR_INVALID_HANDLE.
+fn file_access_error(handle: u32, write: bool) -> Option<u32> {
     let guard = FILE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(access) = guard.as_ref().and_then(|m| m.get(&handle)).copied() else {
-        return true;
+    let access = guard.as_ref().and_then(|m| m.get(&handle)).copied()?;
+    drop(guard);
+    if access_grants(access, write) {
+        return None;
+    }
+    let error = if write && access & MAXIMUM_ALLOWED != 0 {
+        6
+    } else {
+        5
     };
-    const GENERIC_ALL: u32 = 0x1000_0000;
-    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    log::warn!(
+        "{} on file handle {handle:#x} opened with access {access:#x}: error {error}",
+        if write { "write" } else { "read" }
+    );
+    Some(error)
+}
+
+const GENERIC_ALL: u32 = 0x1000_0000;
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+
+/// Whether an access mask grants reading (or writing) file data (see file_access_error).
+fn access_grants(access: u32, write: bool) -> bool {
     let rights = if write {
         GENERIC_WRITE | 0x2 | 0x4 // FILE_WRITE_DATA, FILE_APPEND_DATA
     } else {
-        GENERIC_READ | 0x1 // FILE_READ_DATA
+        GENERIC_READ | 0x1 | MAXIMUM_ALLOWED // FILE_READ_DATA
     };
-    access & (rights | GENERIC_ALL | MAXIMUM_ALLOWED) != 0
+    access & (rights | GENERIC_ALL) != 0
 }
 
 pub(super) fn create_file(
@@ -475,7 +509,9 @@ pub(super) fn create_file(
         super::set_last_error(3); // ERROR_PATH_NOT_FOUND
         return crate::HANDLE::invalid();
     }
-    let write = dwDesiredAccess & GENERIC_WRITE != 0;
+    // The host file is opened for what the access mask grants (issue 0745: GENERIC_ALL and
+    // FILE_WRITE_DATA/FILE_APPEND_DATA write too).
+    let write = access_grants(dwDesiredAccess, true);
     // A read of a file known to be missing fails at once (see `missing`).
     let plain_open = !write && matches!(dwCreationDisposition, CreationDisposition::OPEN_EXISTING);
     if plain_open && let Some(code) = missing(name, None) {
@@ -486,7 +522,7 @@ pub(super) fn create_file(
     // this generation (see `missing`).
     let generation = host::fs::generation();
     let path = resolve_path(name);
-    let read = dwDesiredAccess & GENERIC_READ != 0;
+    let read = access_grants(dwDesiredAccess, false);
     let mut opts = host::fs::OpenOptions::new();
     opts.read(read || !write);
     if write {
@@ -581,9 +617,7 @@ pub fn ReadFile(
         return false;
     };
     if !file_access_allows(hFile.to_raw(), false) {
-        drop(kernel32);
-        super::set_last_error(5); // ERROR_ACCESS_DENIED
-        return false;
+        return false; // (its error set)
     }
     // Wine: dlls/kernelbase/file.c ReadFile -> NtReadFile, whose check of the user buffer fails
     // the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS) for memory the process can't write.
@@ -664,9 +698,7 @@ pub fn WriteFile(
         return 0;
     };
     if !file_access_allows(hFile, true) {
-        drop(kernel32);
-        super::set_last_error(5); // ERROR_ACCESS_DENIED
-        return 0;
+        return 0; // (its error set)
     }
     let Some(buf) = crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
     else {
@@ -762,11 +794,22 @@ pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     file.flush().is_ok()
 }
 
+// provenance: wine-informed dlls/kernelbase/process.c CloseHandle
+// Wine: dlls/kernelbase/process.c CloseHandle (NtClose)
 #[win32_derive::dllexport]
 pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     // Also called for handles we don't track (stdio etc.); succeed regardless.
     super::close(hObject);
     ECHO.lock().unwrap().retain(|&h| h != hObject.to_raw());
+    // The handle's access goes with its object (a duplicate keeps the object open).
+    if lock().objects.get(hObject).is_none()
+        && let Some(m) = FILE_ACCESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+    {
+        m.remove(&hObject.to_raw());
+    }
     true
 }
 
@@ -987,28 +1030,157 @@ pub fn FindFirstFileA(
         .add(Object::FindHandle(FindHandle { entries, index: 1 }))
 }
 
-/// A name against a FindFirstFile pattern, as Windows matches it: a "." followed by "*" or "?"
-/// also matches the end of a name without one (Wine: dlls/kernelbase/file.c fixup_mask makes it
-/// DOS_DOT), so "*.*" is every name and "name.*" is "name" too. Halo lists its profiles with
-/// "savegames\*.*": the profile directory "New001" has no dot, and it found no profile.
-fn dos_match(pattern: &str, name: &str) -> bool {
-    if wildcard_match(pattern.as_bytes(), name.as_bytes()) {
-        return true;
+// provenance: wine-informed dlls/kernelbase/file.c fixup_mask (lines 1261-1280)
+/// A FindFirstFile pattern made into NtQueryDirectoryFile's mask, as Wine does: trailing dots
+/// and spaces are dropped; a "." before "*" or "?" becomes DOS_DOT ('"'), every other "?"
+/// DOS_QM ('>'); a pattern that ended in "." with a last "*" makes it DOS_STAR ('<').
+// provenance: wine-port dlls/kernelbase/file.c fixup_mask (LGPL-2.1-or-later)
+// Wine: dlls/kernelbase/file.c:1261-1280 fixup_mask
+fn fixup_mask(pattern: &str) -> Vec<char> {
+    let mut m: Vec<char> = pattern.chars().collect();
+    let no_ext = m.last() == Some(&'.');
+    while matches!(m.last(), Some('.' | ' ')) {
+        m.pop();
     }
-    let p = pattern.as_bytes();
-    // The DOS_DOT: a "." whose rest is only wildcards can match the name's end instead.
-    (0..p.len()).any(|i| {
-        let Some((head, rest)) = p.split_at_checked(i) else {
-            return false;
-        };
-        let Some((&b'.', wild)) = rest.split_first() else {
-            return false;
-        };
-        matches!(wild.first(), Some(b'*' | b'?'))
-            && wild.iter().all(|&c| c == b'*' || c == b'?')
-            && !name.contains('.')
-            && wildcard_match(head, name.as_bytes())
-    })
+    for i in 0..m.len() {
+        let next = m.get(i.wrapping_add(1)).copied();
+        match m.get_mut(i) {
+            Some(c @ '.') if matches!(next, Some('*' | '?')) => *c = '"',
+            Some(c @ '?') => *c = '>',
+            _ => {}
+        }
+    }
+    if no_ext && let Some(c @ '*') = m.last_mut() {
+        *c = '<';
+    }
+    m
+}
+
+// provenance: wine-port dlls/ntdll/unix/file.c is_wildcard (LGPL-2.1-or-later)
+fn is_wildcard(c: char) -> bool {
+    matches!(c, '*' | '?' | '>' | '<' | '"')
+}
+
+fn upper(c: char) -> char {
+    c.to_uppercase().next().unwrap_or(c)
+}
+
+/// A name part against a fixed-up mask, case-insensitively (Windows' default).
+// provenance: wine-port dlls/ntdll/unix/file.c match_filename_part (LGPL-2.1-or-later)
+// Wine: dlls/ntdll/unix/file.c:1135-1225 match_filename_part, line by line.
+fn match_filename_part(name: &[char], mask: &[char]) -> bool {
+    let (mut n, mut m) = (0, 0);
+    while let (Some(&nc), Some(&mc)) = (name.get(n), mask.get(m)) {
+        match mc {
+            '*' => {
+                m = m.saturating_add(1);
+                while mask.get(m) == Some(&'*') {
+                    m = m.saturating_add(1);
+                }
+                let Some(&next) = mask.get(m) else {
+                    return true; // the rest of the mask is all '*'
+                };
+                let c = if next == '"' { '.' } else { next };
+                while n < name.len() {
+                    if !is_wildcard(c) {
+                        while name.get(n).is_some_and(|&x| upper(x) != upper(c)) {
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    if match_filename_part(
+                        name.get(n..).unwrap_or(&[]),
+                        mask.get(m..).unwrap_or(&[]),
+                    ) {
+                        return true;
+                    }
+                    n = n.saturating_add(1);
+                }
+            }
+            '<' => {
+                m = m.saturating_add(1);
+                let mut had_dot = false;
+                while n < name.len() {
+                    let mut next_dot = n;
+                    while name.get(next_dot).is_some_and(|&x| x != '.') {
+                        next_dot = next_dot.saturating_add(1);
+                    }
+                    if next_dot == name.len() && had_dot {
+                        break;
+                    }
+                    if next_dot < name.len() {
+                        had_dot = true;
+                        next_dot = next_dot.saturating_add(1);
+                    }
+                    if let Some(&next) = mask.get(m) {
+                        let c = if next == '"' { '.' } else { next };
+                        while n < next_dot {
+                            if !is_wildcard(c) {
+                                while n < next_dot
+                                    && name.get(n).is_some_and(|&x| upper(x) != upper(c))
+                                {
+                                    n = n.saturating_add(1);
+                                }
+                            }
+                            if match_filename_part(
+                                name.get(n..).unwrap_or(&[]),
+                                mask.get(m..).unwrap_or(&[]),
+                            ) {
+                                return true;
+                            }
+                            n = n.saturating_add(1);
+                        }
+                    }
+                    n = next_dot;
+                }
+                break;
+            }
+            '?' => {
+                m = m.saturating_add(1);
+                n = n.saturating_add(1);
+            }
+            '>' => {
+                m = m.saturating_add(1);
+                if nc == '.' {
+                    while mask.get(m) == Some(&'>') {
+                        m = m.saturating_add(1);
+                    }
+                    if m == mask.len() {
+                        n = n.saturating_add(1);
+                    }
+                } else {
+                    n = n.saturating_add(1);
+                }
+            }
+            _ => {
+                let c = if mc == '"' { '.' } else { mc };
+                if upper(c) != upper(nc) {
+                    return false;
+                }
+                m = m.saturating_add(1);
+                n = n.saturating_add(1);
+            }
+        }
+    }
+    while matches!(mask.get(m), Some('*' | '<' | '"' | '>')) {
+        m = m.saturating_add(1);
+    }
+    n == name.len() && m == mask.len()
+}
+
+/// A name against a FindFirstFile pattern, as Windows matches it (Wine's fixup_mask, then
+/// NtQueryDirectoryFile's match_filename): "*.*" and "name.*" find names without an extension
+/// (Halo lists its profiles with "savegames\*.*": the profile directory "New001" has no dot),
+/// "*." finds only those, "ab??" finds "ab", and a trailing dot is dropped ("New001." finds
+/// "New001").
+// provenance: wine-port dlls/ntdll/unix/file.c match_filename (LGPL-2.1-or-later)
+// Wine: dlls/ntdll/unix/file.c:1233-1240 match_filename (".." is matched as ".")
+fn dos_match(pattern: &str, name: &str) -> bool {
+    let mask = fixup_mask(pattern);
+    let mut name: Vec<char> = name.chars().collect();
+    if name == ['.', '.'] {
+        name.truncate(1);
+    }
+    match_filename_part(&name, &mask)
 }
 
 /// The directory entries a FindFirstFile pattern matches, sorted by name.
@@ -1030,9 +1202,12 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         if !dos_match(file_pattern, &entry.name) {
             continue;
         }
+        // provenance: wine-informed dlls/ntdll/unix/file.c fill_file_info
+        // A directory's size is 0 (Wine: dlls/ntdll/unix/file.c fill_file_info sets
+        // EndOfFile/AllocationSize to 0 for directories); the host's (4096 on Linux) isn't.
         entries.push(FindEntry {
             name: entry.name,
-            size: entry.len,
+            size: if entry.is_dir { 0 } else { entry.len },
             is_dir: entry.is_dir,
         });
     }

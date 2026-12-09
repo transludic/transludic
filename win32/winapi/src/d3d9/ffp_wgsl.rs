@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The vertex lighting and texgen of ffp.rs (after wined3d's generator), in WGSL.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/wined3d/glsl_shader.c:
+//   Copyright 2006 Jason Green
+//   Copyright 2006-2007 Henri Verbeet
+//   Copyright 2007-2009, 2013 Stefan Dösinger for CodeWeavers
+//   Copyright 2009-2011 Henri Verbeet for CodeWeavers
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Direct3D 9's fixed-function pipeline as generated WGSL, for the WebGPU backend: a port of
 //! ffp.rs (same keys, same math), with the conventions of wgsl.rs (constants from the frame's
 //! storage buffer at the draw's bases, textures in group 1, no y flip).
@@ -57,6 +69,7 @@ pub struct Inputs {
     pub kinds: [u8; 16],
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_mcs (lines 9001-9015) (LGPL-2.1-or-later)
 fn mcs(src: u8, material: &str) -> String {
     match src {
         1 => "diffuse_in".to_string(),
@@ -80,12 +93,14 @@ fn mat4(n: u32) -> String {
     )
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c [shader_glsl_ffp_vertex_lighting, via ffp.rs] (LGPL-2.1-or-later)
 /// The fixed-function vertex shader for a key, and its block size.
 pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     let mut s = String::new();
     s.push_str(wgsl::BINDINGS);
     s.push_str(wgsl::VOUT);
     s.push_str(wgsl::FIXUP);
+    // provenance: wine-port dlls/wined3d/glsl_shader.c (lines 9268-9271) (LGPL-2.1-or-later)
     s.push_str("fn ffp_normalize(n: vec3f) -> vec3f { let l = dot(n, n); return select(n * inverseSqrt(l), n, l == 0.0); }\n");
     s.push_str(wgsl::DID);
     s.push_str(
@@ -185,6 +200,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
             s.push_str("    normal = ffp_normalize(normal);\n");
         }
     }
+    // provenance-begin: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_vertex_lighting + _footer (lines 9017-9162) (LGPL-2.1-or-later)
     if k.lighting && !k.rhw {
         let (dm, sm, am, em) = (
             mcs(k.mcs[0], &c(vs::MAT_DIFFUSE)),
@@ -282,8 +298,10 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         s.push_str("    let color0 = diffuse_in;\n    let color1 = specular_in;\n");
     }
     s.push_str("    o.c0 = saturate(color0);\n    o.c1 = saturate(color1);\n");
+    // provenance: wine-port dlls/wined3d/glsl_shader.c texgen switch (lines 9367-9411) (LGPL-2.1-or-later)
     for i in 0..8 {
         let tg = k.texgen[i];
+    // provenance-end
         let set = (tg & 15) as usize;
         let coord = match tg >> 4 {
             1 => "vec4f(normal, 1.0)".to_string(),
@@ -320,6 +338,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
             let _ = writeln!(s, "    o.t{i} = {coord};");
         }
     }
+    // provenance-begin: wine-informed dlls/wined3d/glsl_shader.c fog switch (lines 9413-9450) (borderline: see plans/PROVENANCE_INVENTORY.md)
     let fog = c(vs::FOG);
     let depth = if k.range_fog {
         "length(ec_pos.xyz)"
@@ -345,6 +364,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         }
         _ => s.push_str("    o.fog = 1.0;\n"),
     }
+    // provenance-end
     s.push_str("    return o;\n}\n");
     let size = if k.lighting && !k.rhw {
         vs::LIT_SIZE
@@ -358,6 +378,7 @@ fn p(n: u32) -> String {
     format!("D[pb + {n}u]")
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_get_ffp_fragment_op_arg (lines 9464-9555) (LGPL-2.1-or-later)
 fn arg(a: u8, stage: usize, out: &mut String, n: usize) -> String {
     let mut v = match a & ta::SELECTMASK {
         ta::DIFFUSE => "d3d_c0".to_string(),
@@ -380,6 +401,7 @@ fn arg(a: u8, stage: usize, out: &mut String, n: usize) -> String {
     v
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_fragment_op (lines 9557-9701) (LGPL-2.1-or-later)
 /// One stage's color (`mask` ".xyz") or alpha (".w") or both (""): writes `ret` or `temp_reg`.
 fn op(out: &mut String, stage: usize, mask: &str, temp: bool, o: u8, args: [u8; 3]) {
     let d = if temp { "temp_reg" } else { "ret" };
@@ -464,6 +486,7 @@ pub fn samplers(k: &PsKey) -> u16 {
     m
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_fragment_shader (lines 9704-10069) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The fixed-function fragment shader for a key.
 pub fn fragment(k: &PsKey) -> String {
     let mut s = String::from("diagnostic(off, derivative_uniformity);\n");
@@ -553,7 +576,7 @@ mod tests {
     use super::*;
 
     fn save(name: &str, s: &str) {
-        if let Ok(dir) = std::env::var("THESEUS_WGSL_OUT") {
+        if let Ok(dir) = envvar::var("THESEUS_WGSL_OUT") {
             std::fs::write(format!("{dir}/{name}.wgsl"), s).unwrap();
         }
     }

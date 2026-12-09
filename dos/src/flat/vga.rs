@@ -419,10 +419,10 @@ pub fn draw_cursor(
 fn dump_frame(n: u64, width: u32, height: u32, pixels: &[u8], palette: &[u8; 1024]) {
     #[cfg(not(target_family = "wasm"))]
     {
-        let Ok(dir) = std::env::var("THESEUS_SHOT_DIR") else {
+        let Ok(dir) = envvar::var("THESEUS_SHOT_DIR") else {
             return;
         };
-        let every = std::env::var("THESEUS_SHOT_EVERY")
+        let every = envvar::var("THESEUS_SHOT_EVERY")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(70u64);

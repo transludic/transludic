@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// temp_file_name is a port of Wine's GetTempFileNameW; the rest is this project's. See NOTICE and
+// doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernelbase/file.c:
+//   Copyright 1993 John Burton
+//   Copyright 1996, 2004 Alexandre Julliard
+//   Copyright 2008 Jeff Zaroyko
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+
 //! kernel32 functions of the newer (Vista/7-era) CRT and SDL2, and file mappings: what Warcraft
 //! II Remastered's statically linked MSVC 14.38 CRT, SDL 2.30.1 and Storm call.
 
@@ -37,6 +49,7 @@ pub fn InitializeSListHead(ctx: &mut Context, ListHead: u32) {
     ctx.memory.write::<u64>(ListHead, 0);
 }
 
+// provenance: wine-informed dlls/ntdll/sync.c RtlInterlockedPushEntrySList (lines 1076-1102, 32-bit branch) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Pushes `ListEntry` and returns the previous first entry. A 64-bit compare-and-swap of the
 /// whole header, as Windows does it, so it stays atomic against guest code doing its own
 /// cmpxchg8b on the header and against threads running in parallel; the depth and the sequence
@@ -57,6 +70,7 @@ pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u3
     }
 }
 
+// provenance: wine-data dlls/ntdll/unix/system.c init_shared_data_cpuinfo (lines 549-571) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IsProcessorFeaturePresent: what the program's own `cpuid` says, as Wine derives the
 /// features from CPUID: the runtime's cpuid (a Pentium II: FPU, TSC, MMX), or with the x64
 /// feature, which programs translated with tc --sse are built with, cpuid_sse2 (adds CX8, CMOV,
@@ -68,6 +82,12 @@ pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u3
 #[win32_derive::dllexport]
 pub fn IsProcessorFeaturePresent(ctx: &mut Context, ProcessorFeature: u32) -> bool {
     let (ecx, edx) = cpuid_leaf1(ctx);
+    feature_from_cpuid(ecx, edx, ProcessorFeature)
+}
+
+/// A PF_* feature from CPUID leaf 1's ecx and edx, by Wine's mapping.
+// provenance: wine-informed dlls/ntdll/unix/system.c get_cpuinfo
+fn feature_from_cpuid(ecx: u32, edx: u32, ProcessorFeature: u32) -> bool {
     let bit = |r: u32, n: u32| r & (1 << n) != 0;
     match ProcessorFeature {
         0 => false,                        // PF_FLOATING_POINT_PRECISION_ERRATA
@@ -303,22 +323,7 @@ pub fn LCMapStringEx(
     kernel32::LCMapStringW(ctx, 0x400, dwMapFlags, lpSrcStr, cchSrc, lpDestStr, cchDest)
 }
 
-#[win32_derive::dllexport]
-pub fn GetLocaleInfoEx(
-    ctx: &mut Context,
-    lpLocaleName: u32,
-    LCType: u32,
-    lpLCData: u32,
-    cchData: u32,
-) -> u32 {
-    kernel32::GetLocaleInfoW(ctx, 0x400, LCType, lpLCData, cchData)
-}
-
-/// One locale (en-US): the callback isn't called, so the CRT keeps its default.
-#[win32_derive::dllexport]
-pub fn EnumSystemLocalesW(_ctx: &mut Context, lpLocaleEnumProc: u32, dwFlags: u32) -> bool {
-    true
-}
+// GetLocaleInfoEx and EnumSystemLocalesW: locale.rs.
 
 // --- modules ---------------------------------------------------------------------------------
 
@@ -457,8 +462,11 @@ pub fn SizeofResource(_ctx: &mut Context, hModule: u32, hResInfo: u32) -> u32 {
         .unwrap_or(0)
 }
 
+// Wine: dlls/kernelbase/loader.c FreeResource (FALSE: nothing to free)
+// provenance: wine-informed dlls/kernelbase/loader.c FreeResource
 #[win32_derive::dllexport]
 pub fn FreeResource(_ctx: &mut Context, hResData: u32) -> bool {
+    crate::wine_noop!("dlls/kernelbase/loader.c FreeResource");
     false // "the function succeeded" (obsolete)
 }
 
@@ -634,6 +642,7 @@ const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_SHARING_VIOLATION: u32 = 32;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
+// provenance-begin: wine-port dlls/kernelbase/file.c GetTempFileNameW (lines 2466-2520) (LGPL-2.1-or-later)
 /// The last number a name was made from (Wine's `static UINT last`).
 static LAST_TEMP: Mutex<u32> = Mutex::new(0);
 
@@ -693,6 +702,7 @@ fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
         }
     }
 }
+// provenance-end
 
 // Wine: dlls/kernelbase/file.c GetTempFileNameA (GetTempFileNameW on the converted strings;
 // a NULL path or buffer is ERROR_INVALID_PARAMETER, a NULL prefix is none).
@@ -1233,6 +1243,54 @@ mod feature_tests {
 
     /// The features follow the program's cpuid (Wine derives them from CPUID too):
     /// MMX and RDTSC always, SSE and SSE2 exactly when cpuid reports them, nothing past SSE2.
+    /// Each feature follows its CPUID bit as Wine's get_cpuinfo maps them (dlls/ntdll/unix/
+    /// system.c: edx 4 RDTSC, 6 PAE, 23 MMX, 24+25 FXSR+SSE, 26 SSE2; ecx 0 SSE3, 9 SSSE3, 13
+    /// CMPXCHG16B, 19 SSE4.1, 20 SSE4.2, 27 XSAVE, 28 AVX); here also edx 8 for
+    /// PF_COMPARE_EXCHANGE_DOUBLE (Wine: always TRUE, a documented divergence above). Each bit
+    /// alone sets its feature and no other; no bits set none. Found by: mutation (the program's
+    /// own cpuid has most bits clear, so a wrong arm went unnoticed).
+    // provenance: wine-data dlls/ntdll/unix/system.c get_cpuinfo (LGPL-2.1-or-later)
+    #[test]
+    fn features_follow_their_cpuid_bits() {
+        // (feature, ecx, edx)
+        let cases: [(u32, u32, u32); 13] = [
+            (2, 0, 1 << 8),
+            (3, 0, 1 << 23),
+            (6, 0, (1 << 24) | (1 << 25)),
+            (8, 0, 1 << 4),
+            (9, 0, 1 << 6),
+            (10, 0, 1 << 26),
+            (13, 1 << 0, 0),
+            (14, 1 << 13, 0),
+            (17, 1 << 27, 0),
+            (36, 1 << 9, 0),
+            (37, 1 << 19, 0),
+            (38, 1 << 20, 0),
+            (39, 1 << 28, 0),
+        ];
+        let fpu = 1; // edx bit 0: an FPU, so PF_FLOATING_POINT_EMULATED is FALSE
+        for (feature, ecx, edx) in cases {
+            for (other, _, _) in cases {
+                assert_eq!(
+                    feature_from_cpuid(ecx, edx | fpu, other),
+                    other == feature,
+                    "bits for {feature}, asked {other}"
+                );
+            }
+            assert!(
+                !feature_from_cpuid(0, fpu, feature),
+                "{feature} with no bits"
+            );
+        }
+        // SSE needs FXSR and SSE both.
+        assert!(!feature_from_cpuid(0, fpu | (1 << 25), 6));
+        assert!(!feature_from_cpuid(0, fpu | (1 << 24), 6));
+        // No FPU bit: emulated; never the precision errata.
+        assert!(feature_from_cpuid(0, 0, 1));
+        assert!(!feature_from_cpuid(0, fpu, 1));
+        assert!(!feature_from_cpuid(u32::MAX, u32::MAX, 0));
+    }
+
     #[test]
     fn processor_features_match_cpuid() {
         let mut ctx = crate::test_util::context();
@@ -1276,6 +1334,7 @@ mod temp_tests {
         Ptr::new(at)
     }
 
+    // provenance: wine-data dlls/kernel32/tests/path.c test_GetTempFileNameA section (lines 355-386) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Wine's GetTempFileName contract (dlls/kernelbase/file.c; checks from Wine's
     /// dlls/kernel32/tests/path.c test_GetTempFileNameA and test_GetTempPathW): GetTempPath's
     /// directory exists; a nonzero unique only names "<dir>\<3 prefix chars><HEX>.tmp" and

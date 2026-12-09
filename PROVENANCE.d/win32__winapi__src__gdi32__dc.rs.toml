@@ -1,0 +1,13 @@
+# win32/winapi/src/gdi32/dc.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/dc.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["rop2_pixel", "line_tests::rop2_modes"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/dibdrv/objects.c rop2_and_array/rop2_xor_array"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""
+pending = "todo2-fixes"

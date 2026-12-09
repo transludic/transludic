@@ -1,0 +1,28 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7AD10000: builtin
+GetLocaleInfoEx(en-US, SNAME, len -1)=0 err=122 buf0=120
+GetLocaleInfoEx(en-US, ICOUNTRY|NUMBER, len -1)=0 err=122
+LCIDToLocaleName(407, len -1)=0 err=122 buf0=120
+GetUserDefaultLocaleName(len -1)=0 err=122 buf0=120
+GetLocaleInfoW(409, SNAME, len -1)=0 err=87
+GetLocaleInfoEx(en-US, SNAME, len -100)=0 err=122 buf0=120
+GetLocaleInfoEx(en-US, ICOUNTRY|NUMBER, len -100)=0 err=122
+LCIDToLocaleName(407, len -100)=0 err=122 buf0=120
+GetUserDefaultLocaleName(len -100)=0 err=122 buf0=120
+GetLocaleInfoW(409, SNAME, len -100)=0 err=87
+GetLocaleInfoEx(en-US, SNAME, len 0)=6 err=57005 buf0=120
+GetLocaleInfoEx(en-US, ICOUNTRY|NUMBER, len 0)=2 err=57005
+LCIDToLocaleName(407, len 0)=6 err=57005 buf0=120
+GetUserDefaultLocaleName(len 0)=6 err=57005 buf0=120
+GetLocaleInfoW(409, SNAME, len 0)=6 err=57005
+GetLocaleInfoEx(en-US, SNAME, len 1)=0 err=122 buf0=120
+GetLocaleInfoEx(en-US, ICOUNTRY|NUMBER, len 1)=0 err=122
+LCIDToLocaleName(407, len 1)=0 err=122 buf0=120
+GetUserDefaultLocaleName(len 1)=0 err=122 buf0=120
+GetLocaleInfoW(409, SNAME, len 1)=0 err=122
+GetLocaleInfoEx(en-US, SNAME, len 6)=6 err=57005 buf0=101
+GetLocaleInfoEx(en-US, ICOUNTRY|NUMBER, len 6)=2 err=57005
+LCIDToLocaleName(407, len 6)=6 err=57005 buf0=100
+GetUserDefaultLocaleName(len 6)=6 err=57005 buf0=101
+GetLocaleInfoW(409, SNAME, len 6)=6 err=57005
+GetLocaleInfoEx(NULL, SNAME)=6 err=57005

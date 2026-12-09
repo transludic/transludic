@@ -1,3 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The message formatter is Wine's (RtlFormatMessageEx, add_format, get_arg), ported; the
+// message lookup and the rest are this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/ntdll/rtlstr.c:
+//   Copyright (C) 1996-1998 Marcus Meissner
+//   Copyright (C) 2000 Alexandre Julliard
+//   Copyright (C) 2003 Thomas Mertes
+// Wine 12.0-rc1 dlls/kernelbase/locale.c:
+//   Copyright 1995 Martin von Loewis
+//   Copyright 1998 David Lee Lambert
+//   Copyright 2000 Julio César Gázquez
+//   Copyright 2003 Jon Griffiths
+//   Copyright 2005 Dmitry Timoshkov
+//   Copyright 2002, 2019 Alexandre Julliard
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+
 //! FormatMessageA/W: Wine's message formatter (RtlFormatMessageEx) and message lookup.
 //!
 //! Wine: dlls/kernelbase/locale.c FormatMessageA, FormatMessageW, get_message;
@@ -36,6 +56,7 @@ enum Fail {
     Invalid,
 }
 
+// provenance-begin: wine-port dlls/ntdll/rtlstr.c get_arg (lines 1726-1733) (LGPL-2.1-or-later)
 /// Where the inserts' arguments come from (format_message_args).
 struct ArgSource {
     /// FORMAT_MESSAGE_ARGUMENT_ARRAY: an array of pointer-sized values.
@@ -49,6 +70,7 @@ struct ArgSource {
     long_mode: bool,
 }
 
+// provenance: wine-port dlls/ntdll/rtlstr.c [get_arg] (LGPL-2.1-or-later)
 impl ArgSource {
     /// get_arg: argument `nr` (1-based; None: the one after the last), reading the va_list up
     /// to it.
@@ -82,6 +104,7 @@ impl ArgSource {
         }
     }
 }
+// provenance-end
 
 /// The formatter's output: a buffer of at most `cap` UTF-16 units.
 struct Out {
@@ -103,6 +126,7 @@ const fn w(c: u8) -> u16 {
     c as u16
 }
 
+// provenance: wine-port dlls/ntdll/rtlstr.c [add_format] (LGPL-2.1-or-later)
 /// add_format: insert number `insert` at src[i..] (i just past its digits). Returns where
 /// the message continues.
 fn add_format(
@@ -223,6 +247,7 @@ fn add_format(
     Ok(next)
 }
 
+// provenance-begin: wine-port dlls/ntdll/rtlstr.c RtlFormatMessageEx (lines 1823-1946) (LGPL-2.1-or-later)
 /// RtlFormatMessageEx: format `src` (UTF-16, nul-terminated or not) into at most `cap` units,
 /// the nul included. On overflow the output so far comes back with the error.
 fn format_message(
@@ -255,6 +280,7 @@ fn format_message(
     (out.buf, r)
 }
 
+// provenance: wine-port dlls/ntdll/rtlstr.c [RtlFormatMessageEx] (LGPL-2.1-or-later)
 fn format_into(
     ctx: &mut Context,
     out: &mut Out,
@@ -379,6 +405,7 @@ fn format_into(
     }
     out.add(&[0])
 }
+// provenance-end
 
 /// ANSI (Windows-1252) bytes as UTF-16, and back ('?' for what it can't hold).
 fn from_ansi(b: &[u8]) -> Vec<u16> {
@@ -452,6 +479,7 @@ fn find_message(ctx: &Context, module: u32, id: u32) -> Result<Vec<u16>, u32> {
     Err(ERROR_MR_MID_NOT_FOUND)
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c get_message (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// get_message: the message's text (UTF-16, without a nul). Err is the error code.
 fn get_message(
     ctx: &Context,
@@ -536,6 +564,7 @@ fn write_units(ctx: &mut Context, at: u32, units: &[u16]) -> bool {
     crate::guest::write_bytes(&mut ctx.memory, at, &bytes)
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c FormatMessageA (lines 5427-5505) (LGPL-2.1-or-later)
 // Wine: dlls/kernelbase/locale.c FormatMessageA
 #[win32_derive::dllexport]
 pub fn FormatMessageA(
@@ -611,6 +640,7 @@ pub fn FormatMessageA(
     len.saturating_sub(1)
 }
 
+// provenance: wine-port dlls/kernelbase/locale.c FormatMessageW (lines 5510-5575) (LGPL-2.1-or-later)
 // Wine: dlls/kernelbase/locale.c FormatMessageW
 #[win32_derive::dllexport]
 pub fn FormatMessageW(

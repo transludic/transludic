@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/user32/text.c (LGPL-2.1-or-later)
+// A port of Wine's DrawText and tabbed text, function by function. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/text.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+//   Copyright 2002 Bill Medland
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! DrawText(Ex), TabbedTextOut and GetTabbedTextExtent, on gdi32's text (gdi32/text.rs).
 //!
 //! Wine: dlls/user32/text.c, ported function by function: DrawTextExW, TEXT_NextLineW,
@@ -559,8 +568,10 @@ fn empty_text(ctx: &mut Context, hdc: HDC, rect_addr: u32, flags: u32) -> i32 {
     lh
 }
 
+/// A NUL-terminated string's length (count -1), unbounded as Wine's strlenW: it ends at the NUL
+/// or where memory does.
 fn wstrlen(ctx: &Context, addr: u32) -> usize {
-    (0..0x10000u32)
+    (0..u32::MAX >> 1)
         .take_while(|&i| {
             guest::bytes(&ctx.memory, addr.wrapping_add(i.wrapping_mul(2)), 2)
                 .is_some_and(|b| b != [0, 0])
@@ -569,7 +580,7 @@ fn wstrlen(ctx: &Context, addr: u32) -> usize {
 }
 
 fn strlen(ctx: &Context, addr: u32) -> usize {
-    (0..0x10000u32)
+    (0..u32::MAX)
         .take_while(|&i| {
             guest::bytes(&ctx.memory, addr.wrapping_add(i), 1).is_some_and(|b| b != [0])
         })

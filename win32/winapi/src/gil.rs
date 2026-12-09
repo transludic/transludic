@@ -18,6 +18,7 @@
 //! holding the turn.
 //!
 //! The program's first thread holds the turn from the start.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -877,7 +878,7 @@ mod tests {
     #[test]
     fn preemption_is_not_an_idle_turn() {
         in_own_process("gil::tests::preemption_is_not_an_idle_turn", || {
-            unsafe { std::env::set_var("THESEUS_VCLOCK", "1") };
+            unsafe { envvar::set_var("THESEUS_VCLOCK", "1") };
             assert!(host::vclock::on());
             watchdog(20);
             crate::tfork::enable();
@@ -971,7 +972,7 @@ mod tests {
     #[test]
     fn time_slice_zero_turns_preemption_off() {
         in_own_process("gil::tests::time_slice_zero_turns_preemption_off", || {
-            unsafe { std::env::set_var("THESEUS_TIMESLICE_MS", "0") };
+            unsafe { envvar::set_var("THESEUS_TIMESLICE_MS", "0") };
             assert!(!waiter_runs_during_busy_thread(300));
         });
     }

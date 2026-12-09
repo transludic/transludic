@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 use crate::{
@@ -54,8 +55,13 @@ fn heap_alloc(heap: &Heap, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: 
         alloc_failed("HeapAlloc", heap, flags, bytes);
         return 0;
     };
-    if flags.contains(HEAP_FLAGS::ZERO_MEMORY) {
-        mem[addr..][..bytes as usize].fill(0);
+    // (The heap's block is guest memory: a range outside it is a heap bug, failed as a full heap.)
+    if flags.contains(HEAP_FLAGS::ZERO_MEMORY) && !crate::guest::fill(mem, addr, bytes as usize, 0)
+    {
+        log::error!("HeapAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
+        heap.free(mem, addr);
+        alloc_failed("HeapAlloc", heap, flags, bytes);
+        return 0;
     }
     addr
 }
@@ -162,6 +168,15 @@ fn heap_realloc(
         // The block must not move (msvcrt's _expand): a shrink keeps it where it is, with its
         // new size (HeapSize, _msize); a growth fails.
         if bytes > old_size {
+            // provenance: wine-informed dlls/ntdll/heap.c RtlReAllocateHeap
+            // Wine (RtlReAllocateHeap) grows a block in place when the space after it is free
+            // (dlls/kernel32/tests/heap.c: HEAP_REALLOC_IN_PLACE_ONLY to 3/2 the size succeeds);
+            // this heap doesn't, so the growth fails where Wine's may succeed. Reported.
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "HeapReAlloc(HEAP_REALLOC_IN_PLACE_ONLY) growth: refused where Wine grows into free space after the block"
+            );
             kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return 0;
         }
@@ -175,8 +190,21 @@ fn heap_realloc(
     let n = old_size.min(bytes) as usize;
     mem.bytes
         .copy_within(addr as usize..addr as usize + n, new_addr as usize);
-    if flags.contains(HEAP_FLAGS::ZERO_MEMORY) && bytes > old_size {
-        mem[new_addr + old_size..][..(bytes - old_size) as usize].fill(0);
+    if flags.contains(HEAP_FLAGS::ZERO_MEMORY)
+        && bytes > old_size
+        && !crate::guest::fill(
+            mem,
+            new_addr.wrapping_add(old_size),
+            bytes.saturating_sub(old_size) as usize,
+            0,
+        )
+    {
+        // (The new block is guest memory: a range outside it is a heap bug, failed as a full
+        // heap, the old block left as it was.)
+        log::error!("HeapReAlloc: block {new_addr:#x}+{bytes:#x} isn't guest memory");
+        heap.free(mem, new_addr);
+        alloc_failed("HeapReAlloc", heap, flags, bytes);
+        return 0;
     }
     heap.free(mem, addr);
     new_addr
@@ -231,14 +259,25 @@ win32flags! {
     }
 }
 
+// Wine: dlls/kernelbase/memory.c GlobalAlloc, LocalAlloc: a fixed block is HeapAlloc on the
+// process heap (GMEM_ZEROINIT: HEAP_ZERO_MEMORY), and a fixed 0-byte GlobalAlloc is 1 byte. A
+// size the heap can't give: NULL with ERROR_NOT_ENOUGH_MEMORY (kernel32/tests/heap.c), as
+// heap_alloc fails (it panicked on the full heap, then sliced past the memory).
 #[win32_derive::dllexport]
 pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, dwBytes: u32) -> u32 {
     // Movable memory is fixed here: GlobalLock returns the handle, which is the pointer.
-    let ptr = lock().process_heap.alloc(&mut ctx.memory, dwBytes);
-    if uFlags.contains(GMEM::ZEROINIT) {
-        ctx.memory[ptr..][..dwBytes as usize].fill(0);
-    }
-    ptr
+    let flags = if uFlags.contains(GMEM::ZEROINIT) {
+        HEAP_FLAGS::ZERO_MEMORY
+    } else {
+        HEAP_FLAGS::empty()
+    };
+    let bytes = if !uFlags.contains(GMEM::MOVEABLE) && dwBytes == 0 {
+        1
+    } else {
+        dwBytes
+    };
+    let state = lock();
+    heap_alloc(&state.process_heap, &mut ctx.memory, flags, bytes)
 }
 
 #[win32_derive::dllexport]
@@ -321,6 +360,40 @@ mod tests {
         m
     }
 
+    // provenance: wine-data dlls/kernel32/tests/heap.c (LGPL-2.1-or-later)
+    /// GlobalAlloc as Wine's kernelbase/memory.c: HeapAlloc on the process heap, so a size it
+    /// can't give is NULL with ERROR_NOT_ENOUGH_MEMORY (kernel32/tests/heap.c checks that error
+    /// for HeapAlloc's and GlobalAlloc's failures; it panicked); a fixed 0-byte block is 1
+    /// byte; GMEM_ZEROINIT zeroes the block. (A growing heap's big blocks near 4 GB: heap.rs
+    /// grows_by_segments.)
+    #[test]
+    fn global_alloc_full_heap_is_null() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::global_alloc_full_heap_is_null"),
+            || {
+                let mut ctx = crate::test_util::context();
+                kernel32::init_state(0, 0..0);
+                kernel32::lock().process_heap = Heap::new(0x9000, 0x2000);
+                for size in [0x4000, 0xffff_f000, u32::MAX] {
+                    kernel32::set_last_error(0);
+                    assert_eq!(GlobalAlloc(&mut ctx, GMEM::ZEROINIT, size), 0, "{size:#x}");
+                    assert_eq!(kernel32::last_error(), 8, "{size:#x}");
+                }
+                let z = GlobalAlloc(&mut ctx, GMEM::empty(), 0);
+                assert_ne!(z, 0);
+                assert_eq!(kernel32::lock().process_heap.size(&mut ctx.memory, z), 1);
+                let a = GlobalAlloc(&mut ctx, GMEM::empty(), 0x40);
+                assert!(crate::guest::fill(&mut ctx.memory, a, 0x40, 0x5a));
+                GlobalFree(&mut ctx, crate::Ptr::new(a));
+                let b = GlobalAlloc(&mut ctx, GMEM::ZEROINIT, 0x40);
+                assert!(
+                    crate::guest::bytes(&ctx.memory, b, 0x40)
+                        .is_some_and(|x| x.iter().all(|&v| v == 0))
+                );
+            },
+        );
+    }
+
     /// GlobalReAlloc, Wine's kernel32/tests/heap.c test_GlobalAlloc 1727-1757 for a fixed
     /// block: GMEM_MODIFY returns the same handle (1735); GMEM_MODIFY | GMEM_MOVEABLE leaves
     /// the size as it was (1754; Wine's new moveable handle, 1741, isn't modelled: faked);
@@ -356,6 +429,20 @@ mod tests {
                 let b = GlobalReAlloc(&mut ctx, a, 0x40, GMEM::MOVEABLE);
                 assert_ne!(b, 0);
                 assert!(ctx.memory[b..][..0x20].iter().all(|&x| x == 0x5a));
+
+                // provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/kernel32_oracle.c)
+                // GMEM_ZEROINIT: the grown part is zero, the old bytes kept (Wine 12.0-rc1:
+                // 16 -> 64 bytes kept the 0x5a bytes and zeroed the other 48; deusex-web
+                // tools/wine_oracle/kernel32_oracle.c). Found by: mutation.
+                ctx.memory[b..][..0x40].fill(0x5a);
+                // Freed memory holding 0x77 for the grown block to land on.
+                let d = GlobalAlloc(&mut ctx, GMEM::empty(), 0x100);
+                ctx.memory[d..][..0x100].fill(0x77);
+                assert_eq!(GlobalFree(&mut ctx, crate::Ptr::new(d)), 0);
+                let c = GlobalReAlloc(&mut ctx, b, 0x80, GMEM::MOVEABLE | GMEM::ZEROINIT);
+                assert_ne!(c, 0);
+                assert!(ctx.memory[c..][..0x40].iter().all(|&x| x == 0x5a));
+                assert!(ctx.memory[c + 0x40..][..0x40].iter().all(|&x| x == 0));
             },
         );
     }
@@ -380,9 +467,10 @@ mod tests {
         assert!(mem[a..][..0x40].iter().all(|&b| b == 0x5a));
     }
 
-    /// HEAP_REALLOC_IN_PLACE_ONLY (_expand): a shrink keeps the block and HeapSize reports the
-    /// new size, whether it stays within the block's 8-byte units or frees some of them; a
-    /// growth fails. The freed tail is usable again.
+    /// HEAP_REALLOC_IN_PLACE_ONLY (_expand): the same size or a shrink keeps the block and
+    /// HeapSize reports the new size, whether it stays within the block's 8-byte units or frees
+    /// some of them; a growth fails (a reported divergence: Wine may grow in place). The freed
+    /// tail is usable again.
     #[test]
     fn realloc_in_place_shrink_updates_size() {
         let mut mem = memory();
@@ -392,6 +480,22 @@ mod tests {
         let fence = heap_alloc(&heap, &mut mem, HEAP_FLAGS::empty(), 8);
         mem[a..][..100].fill(0x11);
 
+        // provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/kernel32_oracle.c)
+        // A plain shrink, with and without HEAP_ZERO_MEMORY, keeps the first bytes and the new
+        // size (Wine 12.0-rc1: deusex-web tools/wine_oracle/kernel32_oracle.c).
+        for zero in [HEAP_FLAGS::empty(), HEAP_FLAGS::ZERO_MEMORY] {
+            let p = heap_alloc(&heap, &mut mem, HEAP_FLAGS::empty(), 64);
+            mem[p..][..64].fill(0x33);
+            let q = heap_realloc(&heap, &mut mem, zero, p, 16);
+            assert_ne!(q, 0);
+            assert!(mem[q..][..16].iter().all(|&b| b == 0x33));
+            assert_eq!(heap.size(&mut mem, q), 16);
+            heap.free(&mut mem, q);
+        }
+        // The same size keeps the block (Wine 12.0-rc1: deusex-web
+        // tools/wine_oracle/kernel32_oracle.c; found by mutation: > -> >= survived).
+        assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 100), a);
+        assert_eq!(heap.size(&mut mem, a), 100);
         assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 98), a);
         assert_eq!(heap.size(&mut mem, a), 98);
         assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 10), a);

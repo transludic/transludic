@@ -1,7 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// WinVerifyTrust follows Wine (found by the provenance review, issue 628 follow-up); the rest is
+// this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/wintrust/wintrust_main.c:
+//   Copyright 2001 Rein Klazes
+//   Copyright 2007 Juan Lang
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! wintrust.dll: WinVerifyTrust, the Authenticode check programs run on their own files. Which
 //! files are unsigned is answered as Wine does; a signature that is present isn't verified
 //! (winapi has no Authenticode verifier or root certificate store), so a signed file is
 //! trusted, reported through faked!.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -142,6 +152,7 @@ fn verify_file(ctx: &Context, data: u32) -> u32 {
     }
 }
 
+// provenance: wine-port dlls/wintrust/wintrust_main.c WinVerifyTrust (lines 658-715) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// WinVerifyTrust: whether `ActionData`'s subject is trusted for `ActionID`; the error is also
 /// the thread's last error.
 // Wine: dlls/wintrust/wintrust_main.c WinVerifyTrust (the old-style actions to their own

@@ -268,7 +268,7 @@ pub fn install() {
     #[cfg(not(target_family = "wasm"))]
     {
         let blocks: usize = modules.iter().map(|m| m.len).sum();
-        let Some(path) = std::env::var_os("THESEUS_COVERAGE") else {
+        let Some(path) = envvar::var_os("THESEUS_COVERAGE") else {
             log::info!(
                 "coverage build: {} modules, {blocks} blocks; THESEUS_COVERAGE=<file> writes what ran",
                 modules.len()
@@ -284,7 +284,7 @@ pub fn install() {
             dump_coverage();
         }
         unsafe { libc::atexit(at_exit) };
-        let every: f64 = std::env::var("THESEUS_COVERAGE_EVERY")
+        let every: f64 = envvar::var("THESEUS_COVERAGE_EVERY")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(30.0);
@@ -361,7 +361,7 @@ fn base64(data: &[u8]) -> String {
 #[cfg(not(target_family = "wasm"))]
 pub fn dump_coverage() {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let Some(path) = std::env::var_os("THESEUS_COVERAGE") else {
+    let Some(path) = envvar::var_os("THESEUS_COVERAGE") else {
         return;
     };
     if runtime::coverage_modules().is_empty() {

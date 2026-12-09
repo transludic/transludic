@@ -1,0 +1,13 @@
+# win32/winapi/src/msvcrt/locale_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/msvcrt/locale_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/msvcrt/locale.c locale_to_sname, find_best_locale_proc, compare_info, remap_synonym (_country_synonyms table, msvcr<110), create_locinfo (name parsing and category merge), update_threadlocinfo_category (category name), construct_lc_all, the grouping conversion"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "setlocale's locale-name matching and LC_* string handling; pure host logic over kernel32's carried locales (en-US, de-DE); the guest threadlocinfo layout stays in msvcrt/locale.rs (Apache, wine-informed)"
+pending = "locale-fixes"

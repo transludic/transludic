@@ -1,6 +1,7 @@
 //! Guest-reachable panics found by the implicit-panic audit's tier A (panicburn): each class of
 //! site fed the bad input that used to panic, answered as Wine answers it (or, where Wine
 //! faults on a bad pointer, failing with ERROR_NOACCESS: guest::bad_pointer).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use crate::Ptr;
 use crate::test_util::{context, in_own_process};
@@ -329,6 +330,8 @@ fn ddraw_bad_objects_and_pointers() {
                 IDirectDrawSurface::Lock(&mut ctx, dead, 0, PAST, 0, 0),
                 DD::ERR_INVALIDPARAMS
             );
+            // (A DDSURFACEDESC's dwSize, so it is the dead surface that fails.)
+            ctx.memory.write::<u32>(0x2000, 108);
             assert_eq!(
                 IDirectDrawSurface::GetSurfaceDesc(&mut ctx, dead, 0x2000),
                 DD::ERR_INVALIDOBJECT
@@ -363,20 +366,29 @@ fn ddraw_bad_objects_and_pointers() {
                 IDirectDrawPalette::SetEntries(&mut ctx, dead, 0, 0, 4, 0),
                 DD::ERR_INVALIDPARAMS
             );
-            let flags = crate::ddraw::types::DDPCAPS::_8BIT;
+            let flags = crate::ddraw::types::DDPCAPS::_8BIT.bits();
+            // A DirectDraw object with a cooperative level (CreatePalette needs one); its
+            // vtable made up: no layout here.
+            unsafe { IDirectDraw::VTABLE = 0x8100 };
             assert_eq!(
-                IDirectDraw::CreatePalette(&mut ctx, 0, flags, PAST, 0x2100, 0),
+                crate::ddraw::DirectDrawCreate(&mut ctx, 0, 0x2300, 0),
+                DD::OK
+            );
+            let dd = ctx.memory.read::<u32>(0x2300);
+            assert_eq!(IDirectDraw::SetCooperativeLevel(&mut ctx, dd, 0, 8), DD::OK);
+            assert_eq!(
+                IDirectDraw::CreatePalette(&mut ctx, dd, flags, PAST, 0x2100, 0),
                 DD::ERR_INVALIDPARAMS
             );
             assert_eq!(
-                IDirectDraw::CreatePalette(&mut ctx, 0, flags, TAIL, 0x2100, 0),
+                IDirectDraw::CreatePalette(&mut ctx, dd, flags, TAIL, 0x2100, 0),
                 DD::ERR_INVALIDPARAMS
             );
             // A good palette (its vtable made up: no layout here), its entries set with a count
             // past its 256 and a bad pointer.
             unsafe { IDirectDrawPalette::VTABLE = 0x8000 };
             assert_eq!(
-                IDirectDraw::CreatePalette(&mut ctx, 0, flags, 0x3000, 0x2100, 0),
+                IDirectDraw::CreatePalette(&mut ctx, dd, flags, 0x3000, 0x2100, 0),
                 DD::OK
             );
             let pal = ctx.memory.read::<u32>(0x2100);
@@ -389,11 +401,11 @@ fn ddraw_bad_objects_and_pointers() {
                 DD::ERR_INVALIDPARAMS
             );
             assert_eq!(
-                IDirectDraw::CreateSurface(&mut ctx, 0, 0, 0x2200, 0),
+                IDirectDraw::CreateSurface(&mut ctx, dd, 0, 0x2200, 0),
                 DD::ERR_INVALIDPARAMS
             );
             assert_eq!(
-                IDirectDraw::CreateSurface(&mut ctx, 0, PAST, 0x2200, 0),
+                IDirectDraw::CreateSurface(&mut ctx, dd, PAST, 0x2200, 0),
                 DD::ERR_INVALIDPARAMS
             );
         },
@@ -593,4 +605,20 @@ fn registry_and_light_state() {
             );
         },
     );
+}
+
+/// The GL fronts' client pointers (issue 0462): Mesa memcpys them, faulting on a bad one; here a
+/// range running past the guest memory is guest::bad_pointer (ERROR_NOACCESS) and the call does
+/// nothing, before any GL state is touched (they sliced the memory and panicked).
+#[test]
+fn gl_client_ranges_past_memory() {
+    let mut ctx = context();
+    for (len, at) in [(100, TAIL), (4, PAST)] {
+        crate::kernel32::set_last_error(0);
+        crate::gl::exports::glProgramStringARB(&mut ctx, 0x8620, 0x8875, len, at);
+        assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+        crate::kernel32::set_last_error(0);
+        crate::opengl32_core::glNamedBufferData(&mut ctx, 1, len as i32, at, 0x88e4);
+        assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+    }
 }

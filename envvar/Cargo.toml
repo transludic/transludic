@@ -1,0 +1,8 @@
+[package]
+name = "envvar"
+version = "0.1.0"
+edition = "2024"
+
+# Configuration variables under the project's new name, UTSUSHI_*, with the old THESEUS_* names
+# still read (src/lib.rs). No dependencies: runtime, host and winapi's build script all use it.
+[dependencies]
