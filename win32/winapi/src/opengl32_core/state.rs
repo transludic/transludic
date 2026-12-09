@@ -727,8 +727,17 @@ impl Core {
         let addr = b.map_mem + offset;
         const INVALIDATE: u32 = 0x4 | 0x8;
         if access & INVALIDATE == 0 || access & 1 != 0 {
-            ctx.memory[addr..][..len as usize]
-                .copy_from_slice(&b.data[offset as usize..][..len as usize]);
+            // (offset..offset + len was checked against the buffer above, and the copy is the
+            // heap's block of the buffer's size: a range outside either is a bug of ours, and
+            // the map fails.)
+            let src = b
+                .data
+                .get(offset as usize..)
+                .and_then(|d| d.get(..len as usize));
+            if !src.is_some_and(|src| crate::guest::write_bytes(&mut ctx.memory, addr, src)) {
+                log::error!("buffer {name}: map copy {addr:#x}+{len:#x} isn't guest memory");
+                return 0;
+            }
         }
         b.map = Some(Mapping {
             offset,
@@ -750,7 +759,15 @@ impl Core {
         if o + n > b.data.len() || b.map_mem == 0 {
             return;
         }
-        let src = &ctx.memory[b.map_mem + offset..][..n];
+        // (The heap's copy, as big as the buffer: a range outside the guest memory is a bug of
+        // ours, and nothing is taken.)
+        let Some(src) = crate::guest::bytes(&ctx.memory, b.map_mem + offset, n) else {
+            log::error!(
+                "buffer {name}: mapped copy {:#x} isn't guest memory",
+                b.map_mem
+            );
+            return;
+        };
         let Some((lo, hi)) = changed_range(&b.data[o..o + n], src) else {
             return;
         };

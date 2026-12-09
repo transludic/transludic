@@ -2,12 +2,14 @@
 //! queries (the runtime pseudo-relocator), version checks, the system time, and the x64
 //! unwinding entry points (registered function tables and unwinding go unused while nothing
 //! raises).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(unused_variables)]
 
 use runtime::Context;
 
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+const ERROR_BAD_LENGTH: u32 = 24;
 
 /// VirtualQuery: every address is in a committed read/write/execute page of its own.
 /// MEMORY_BASIC_INFORMATION is 28 bytes in 32-bit code and 48 in 64-bit code.
@@ -43,10 +45,18 @@ pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: 
             ],
         )
     };
+    // Wine: dlls/kernelbase/memory.c VirtualQueryEx (0 and the NTSTATUS's error), ntdll/unix/
+    // virtual.c get_basic_memory_info: a short buffer is STATUS_INFO_LENGTH_MISMATCH
+    // (ERROR_BAD_LENGTH); the structure is then stored straight into the buffer, so one outside
+    // the guest memory faults (guest::bad_pointer: 0, ERROR_NOACCESS).
     if dwLength < size {
+        crate::kernel32::set_last_error(ERROR_BAD_LENGTH);
         return 0;
     }
-    ctx.memory[lpBuffer..][..size as usize].fill(0);
+    if !crate::guest::fill(&mut ctx.memory, lpBuffer, size as usize, 0) {
+        crate::guest::bad_pointer("VirtualQuery", lpBuffer);
+        return 0;
+    }
     for &(off, v) in fields {
         ctx.memory.write::<u32>(lpBuffer + off, v);
     }
@@ -77,6 +87,7 @@ pub fn GetSystemTimeAsFileTime(ctx: &mut Context, lpSystemTimeAsFileTime: u32) {
     ctx.memory.write::<u64>(lpSystemTimeAsFileTime, t);
 }
 
+// Wine: dlls/kernelbase/sync.c SleepEx
 #[win32_derive::dllexport]
 pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, bAlertable: bool) -> u32 {
     // Completion routines are queued when the I/O is issued (apc.rs), so an alertable sleep
@@ -85,6 +96,12 @@ pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, bAlertable: bool) -> u32 
     if !bAlertable {
         super::Sleep(ctx, dwMilliseconds);
         return 0;
+    }
+    // As Sleep: the next rdtsc reads the clock, and the main thread sleeping is a sign of
+    // life for the page's stall check (an alertable sleep is no less one).
+    runtime::tsc_resync();
+    if ctx.thread_id == 1 {
+        crate::idle::main_heartbeat();
     }
     match super::wait_handles_ex(ctx, &[], false, dwMilliseconds, true) {
         super::WAIT_IO_COMPLETION => super::WAIT_IO_COMPLETION,
@@ -230,5 +247,22 @@ mod tests {
         super::VerifyVersionInfoA_stdcall(&mut ctx);
         assert_eq!(ctx.cpu.regs.esp, STACK);
         assert_eq!(ctx.cpu.regs.eax, 1);
+    }
+
+    /// VirtualQuery as Wine's ntdll/unix/virtual.c get_basic_memory_info: a buffer shorter than
+    /// MEMORY_BASIC_INFORMATION (28 bytes in 32-bit code) is 0 with ERROR_BAD_LENGTH
+    /// (STATUS_INFO_LENGTH_MISMATCH, ntdll/error.h); one running past the guest memory fails
+    /// with ERROR_NOACCESS instead of slicing past it; a whole one gets the 28 bytes.
+    #[test]
+    fn virtual_query_lengths() {
+        let mut ctx = context();
+        crate::kernel32::set_last_error(0);
+        assert_eq!(super::VirtualQuery(&mut ctx, 0x40_1234, 0x2000, 27), 0);
+        assert_eq!(crate::kernel32::last_error(), 24);
+        let end = ctx.memory.bytes.len() as u32;
+        assert_eq!(super::VirtualQuery(&mut ctx, 0x40_1234, end - 8, 28), 0);
+        assert_eq!(crate::kernel32::last_error(), 998);
+        assert_eq!(super::VirtualQuery(&mut ctx, 0x40_1234, 0x2000, 28), 28);
+        assert_eq!(ctx.memory.read::<u32>(0x2000), 0x40_1000); // BaseAddress
     }
 }

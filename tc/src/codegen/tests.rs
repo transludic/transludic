@@ -385,6 +385,41 @@ fn real_mode_port_io_sizes() {
     assert!(in8i.contains("dos::in_(ctx, 0x60"), "{in8i}");
 }
 
+/// gen_instr_caught's result for the 32-bit instruction in `bytes` (as gen32).
+fn caught32(bytes: &[u8]) -> Result<(), String> {
+    let state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut cg = CodeGen::new(&state, false, false, false);
+    let iced =
+        iced_x86::Decoder::with_ip(32, bytes, 0x1000, iced_x86::DecoderOptions::NONE).decode();
+    let instr = Instr {
+        ip: state.module.local_addr(0x1000),
+        iced,
+        hint: None,
+    };
+    let r = cg.gen_instr_caught(&instr);
+    assert_eq!(cg.gaps, r.is_err() as usize);
+    r
+}
+
+#[test]
+fn translation_gaps() {
+    // jmp fword ptr [eax]: a far indirect jump, which the generators don't handle. A gap
+    // naming the instruction and its operand, not a panic that stops the translation.
+    let e = caught32(&[0xff, 0x28]).unwrap_err();
+    assert!(e.contains("jmp") && e.contains("SegPtr32"), "{e}");
+    // 16-bit addressing in 32-bit code (data decoded as code): gen_instr's own error.
+    let e = caught32(&[0x67, 0x8b, 0x00]).unwrap_err();
+    assert!(e.contains("16-bit addressing"), "{e}");
+    // A supported instruction: no gap.
+    caught32(&[0x8b, 0x00]).unwrap();
+}
+
 /// The interrupt flag in real-mode code (issue 497): cli/sti set runtime::dos's IF, which
 /// hardware interrupt delivery reads (Intel SDM CLI/STI); pushf/pushfd push it as bit 9 and
 /// popf/popfd restore it, so `pushf; cli; ...; popf` sections hold off the program's own IRQ
@@ -483,6 +518,25 @@ fn cold_functions_closure() {
         .into_iter()
         .collect();
     assert_eq!(c, vec![0x1020, 0x1040]);
+    // A thunk (a lone jmp) is never cold, its target as cold as before: 0x1050 jumps to 0x1020.
+    let blocks = blocks32(&[
+        (0x1000, &[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3]),
+        (0x1010, &[0xc3]),
+        (0x1020, &[0xc3]),
+        (0x1030, &[0xc3]),
+        (0x1040, &[0xc3]),
+        (0x1050, &[0xeb, 0xce]),
+    ]);
+    let mut part = part;
+    part.funcs.push(super::func::Func {
+        entry: 0x1050,
+        blocks: BTreeSet::from([0x1050]),
+    });
+    part.owner.insert(0x1050, 0x1050);
+    let c: Vec<u32> = super::func::cold_functions(&part, &blocks, &HashMap::new(), &keep, 0x1000)
+        .into_iter()
+        .collect();
+    assert_eq!(c, vec![0x1020, 0x1030, 0x1040]);
 }
 
 /// gen_init of a layout DLL whose image is one header page and one section at 0x10000.

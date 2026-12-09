@@ -65,7 +65,7 @@ pub(crate) fn take_snap(mem: &[u8]) {
         return;
     }
     TAKEN.store(want, Ordering::Relaxed);
-    if let Ok(dir) = std::env::var("THESEUS_SNAP_DIR") {
+    if let Ok(dir) = envvar::var("THESEUS_SNAP_DIR") {
         let _ = std::fs::write(format!("{dir}/snap-{want}.bin"), &mem[0x400000..0x700000]);
         log::warn!(
             "snapshot {want} at frame {}",

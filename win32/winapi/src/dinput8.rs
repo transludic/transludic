@@ -3,6 +3,7 @@
 //! two versions share (state, buffered data, properties, acquisition). Interface layouts are
 //! generated from Wine's include/dinput.h (deusex-web hitmanbm/gen_com.py); action maps and force
 //! feedback are not implemented.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -23,7 +24,7 @@ const E_NOTIMPL: u32 = 0x8000_4001;
 const DEVTYPE_KEYBOARD: u32 = 0x13 | (4 << 8);
 const DEVTYPE_MOUSE: u32 = 0x12 | (2 << 8);
 
-fn guid_bytes(g: &GUID) -> [u8; 16] {
+pub(crate) fn guid_bytes(g: &GUID) -> [u8; 16] {
     let (a, b, c, d) = g.0;
     let mut out = [0u8; 16];
     out[..4].copy_from_slice(&a.to_le_bytes());
@@ -89,8 +90,8 @@ fn device_kind(this: u32) -> DeviceKind {
     dinput::IDirectInputDevice::device(this).0
 }
 
-/// DIDEVICEINSTANCEA (580 bytes): dwSize, guidInstance, guidProduct, dwDevType,
-/// tszInstanceName[260], tszProductName[260], guidFFDriver, wUsagePage, wUsage.
+/// The DIDEVICEINSTANCE at `at`, of the size its dwSize gives (dinput::device_instance_bytes:
+/// A's 580 or 560, W's 1100 or 1080).
 fn device_instance(ctx: &mut Context, at: u32, kind: DeviceKind, legacy: bool) {
     let (guid, devtype, name, usage): (&GUID, u32, &[u8], u32) = match kind {
         DeviceKind::Keyboard => (
@@ -101,18 +102,16 @@ fn device_instance(ctx: &mut Context, at: u32, kind: DeviceKind, legacy: bool) {
         ),
         DeviceKind::Mouse => (&GUID_SysMouse, devtype(kind, legacy), b"Mouse", 0x0002_0001),
     };
-    let size = ctx.memory.read::<u32>(at).clamp(1, 580) as usize;
-    let mut buf = vec![0u8; 580];
-    buf[..4].copy_from_slice(&580u32.to_le_bytes());
-    buf[4..20].copy_from_slice(&guid_bytes(guid));
-    buf[20..36].copy_from_slice(&guid_bytes(guid));
-    buf[36..40].copy_from_slice(&devtype.to_le_bytes());
-    buf[40..40 + name.len()].copy_from_slice(name);
-    buf[300..300 + name.len()].copy_from_slice(name);
-    buf[576..580].copy_from_slice(&usage.to_le_bytes());
-    // Keep the caller's dwSize (DIDEVICEINSTANCE_DX3A is shorter).
-    buf[..4].copy_from_slice(&(size as u32).to_le_bytes());
-    ctx.memory[at..][..size].copy_from_slice(&buf[..size]);
+    let size = crate::Ptr::<u32>::new(at).read(&ctx.memory).unwrap_or(0);
+    // (`at` is EnumDevices' heap block of 580, or GetDeviceInfo's checked structure: a size or
+    // range that isn't one is logged, nothing written.)
+    let Some(buf) = dinput::device_instance_bytes(size, guid, devtype, name, usage) else {
+        log::error!("DIDEVICEINSTANCE at {at:#x}: dwSize {size}");
+        return;
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, at, &buf) {
+        log::error!("DIDEVICEINSTANCE at {at:#x}: not guest memory");
+    }
 }
 
 #[win32_derive::dllexport]
@@ -539,24 +538,35 @@ pub mod IDirectInputDevice8 {
     }
 
     /// HRESULT (LPDIDEVICEOBJECTINSTANCEA pdidoi; DWORD dwObj; DWORD dwHow)
+    // Wine: dlls/dinput/ansi.c dinput_device_a_GetObjectInfo (-> device.c
+    // dinput_device_GetObjectInfo), as IDirectInputDevice's
+    // provenance: wine-informed dlls/dinput/ansi.c dinput_device_a_GetObjectInfo
     #[win32_derive::dllexport]
-    pub fn GetObjectInfo(
-        _ctx: &mut Context,
-        _this: u32,
-        _pdidoi: u32,
-        _dwObj: u32,
-        _dwHow: u32,
-    ) -> u32 {
+    pub fn GetObjectInfo(ctx: &mut Context, this: u32, pdidoi: u32, dwObj: u32, dwHow: u32) -> u32 {
         note("IDirectInputDevice8::GetObjectInfo");
-        E_NOTIMPL
+        dinput::IDirectInputDevice::GetObjectInfo(ctx, this, pdidoi, dwObj, dwHow)
     }
 
     /// HRESULT (LPDIDEVICEINSTANCEA pdidi)
     // Wine: dlls/dinput/device.c dinput_device_GetDeviceInfo (keyboard.c and mouse.c fill
-    // dwDevType by version)
+    // dwDevType by version; W: 1100 or DX3's 1080) and ansi.c dinput_device_a_GetDeviceInfo (A:
+    // 580 or DX3's 560): NULL is E_POINTER, any other dwSize DIERR_INVALIDPARAM
+    // (tests/joystick8.c); a bad pointer faults (guest::bad_pointer, E_POINTER).
     #[win32_derive::dllexport]
     pub fn GetDeviceInfo(ctx: &mut Context, this: u32, pdidi: u32) -> u32 {
         note("IDirectInputDevice8::GetDeviceInfo");
+        if pdidi == 0 {
+            return 0x80004003; // E_POINTER
+        }
+        let size = match crate::Ptr::<u32>::new(pdidi).read(&ctx.memory) {
+            Some(size @ (580 | 560 | 1100 | 1080)) => size,
+            Some(_) => return 0x80070057, // DIERR_INVALIDPARAM
+            None => 0,
+        };
+        if crate::guest::user_bytes(&ctx.memory, pdidi, size as usize).is_none() || size == 0 {
+            crate::guest::bad_pointer("IDirectInputDevice8::GetDeviceInfo", pdidi);
+            return 0x80004003; // E_POINTER
+        }
         let kind = device_kind(this);
         device_instance(ctx, pdidi, kind, dinput::is_legacy(this));
         S_OK

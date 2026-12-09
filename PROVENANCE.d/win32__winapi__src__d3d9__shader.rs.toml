@@ -1,0 +1,12 @@
+# win32/winapi/src/d3d9/shader.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3d9/shader.rs"
+class = "wine-data/fact"
+scope = "partial"
+functions = ["sm1_operands"]
+licence = "none (interface facts)"
+upstream = ["dlls/wined3d/shader_sm1.c vs_opcode_table/ps_opcode_table (224-380, compared)"]
+introduced_by = ["3c1b6df7"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

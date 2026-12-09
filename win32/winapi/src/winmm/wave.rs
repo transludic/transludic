@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// waveOutGetDevCaps's field values (out_caps) restate Wine's (found by the provenance review, issue 628
+// follow-up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/winmm/waveform.c:
+//   Copyright 1993      Martin Ayotte
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::collections::VecDeque;
 
 use runtime::Context;
@@ -63,6 +72,7 @@ pub fn waveOutGetNumDevs(_ctx: &mut Context) -> u32 {
     1
 }
 
+// provenance: wine-data dlls/winmm/waveform.c waveOutGetDevCapsW mapper_caps, WINMM_InitMMDevice out_caps (the field values) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// A WAVEOUTCAPS (A: a 32-byte name; W: 32 UTF-16 units): wMid/wPid 0xff, driver 1.1, the
 /// formats, channels and support flags, as Wine fills them.
 fn out_caps(name: &str, formats: u32, wide: bool) -> Vec<u8> {

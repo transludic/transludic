@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 AND SGI-B-2.0
+// `inverse` is SGI GLU's __gluInvertMatrixd (libutil/project.c, as Wine carries it in
+// dlls/glu32/project.c), under the SGI Free Software License B, version 2.0; the rest is
+// Apache-2.0. See NOTICE and doc/LICENSING.md.
+// SGI GLU libutil/project.c:
+//   Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
+// The permission notice: LICENSES/SGI-B-2.0.txt (http://oss.sgi.com/projects/FreeB/).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+
 //! D3DX 9 (d3dx9_27.dll, the April 2006 SDK): the exports a game imports, written here rather
 //! than taken from Microsoft's DLL.
 //! - The math helpers are real (single precision, row vectors as in D3DX: v * M).
@@ -29,6 +38,8 @@ mod math_tests;
 pub mod mesh;
 #[cfg(test)]
 mod mesh_tests;
+#[cfg(test)]
+mod oom_tests;
 mod pixel;
 pub mod pool;
 pub mod preshader;
@@ -239,7 +250,10 @@ pub(super) fn new_buffer(ctx: &mut Context, data: &[u8]) -> u32 {
     let mem = kernel32::lock()
         .process_heap
         .alloc(&mut ctx.memory, data.len().max(4) as u32);
-    ctx.memory[mem..][..data.len()].copy_from_slice(data);
+    // (The heap's block is guest memory: one outside it is a heap bug, logged.)
+    if !crate::guest::write_bytes(&mut ctx.memory, mem, data) {
+        log::error!("d3dx: buffer block {mem:#x} isn't guest memory");
+    }
     let buf = ID3DXBuffer::new(ctx);
     lock().buffers.insert(buf, (1, mem, data.len() as u32));
     buf
@@ -253,7 +267,7 @@ fn is_fx(data: &[u8]) -> bool {
 /// THESEUS_FX_DUMP=<dir> (native only): save effect sources and blobs, named by hash.
 fn dump(bytes: &[u8]) {
     #[cfg(not(target_family = "wasm"))]
-    if let Ok(dir) = std::env::var("THESEUS_FX_DUMP") {
+    if let Ok(dir) = envvar::var("THESEUS_FX_DUMP") {
         let ext = if is_fx(bytes) { "fxo" } else { "fx" };
         let hash = store::fnv64(bytes, store::FNV_SEED);
         let _ = std::fs::write(format!("{dir}/{hash:016x}.{ext}"), bytes);
@@ -307,6 +321,7 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+// provenance: other-SGI-B-2.0 SGI GLU libutil/project.c, as in Wine dlls/glu32/project.c [__gluInvertMatrixd] (SGI-B-2.0)
 /// The inverse of `m` and its determinant (cofactor expansion), or None if singular.
 fn inverse(m: &[f32; 16]) -> Option<([f32; 16], f32)> {
     let mut inv = [0f32; 16];

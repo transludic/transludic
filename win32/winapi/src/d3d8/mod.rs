@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// ValidateVertexShader and ValidatePixelShader follow Wine's, with its message strings; the rest
+// is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3d8/d3d8_main.c:
+//   Copyright 2005 Oliver Stieber
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+
 //! Direct3D 8 (IDirect3D8, IDirect3DDevice8 and their resources) as a front end on the Direct3D 9
 //! device (d3d9/): one object model and one renderer for both, as Wine shares wined3d between its
 //! d3d8 and d3d9. Semantics follow Wine's d3d8 (dlls/d3d8, LGPL; read, not linked), cited at
@@ -302,6 +312,7 @@ pub fn D3D8GetSWInfo(_ctx: &mut Context) -> u32 {
     0
 }
 
+// provenance: wine-port dlls/d3d8/d3d8_main.c ValidateVertexShader/ValidatePixelShader done: label (lines 92-99, 137-144) (LGPL-2.1-or-later)
 /// The error text ValidateVertexShader/ValidatePixelShader hand back: a process heap string
 /// (empty unless the caller asked for errors), as Wine's HeapAlloc.
 fn validation_message(ctx: &mut Context, return_error: u32, errors: u32, message: &str) {
@@ -317,6 +328,7 @@ fn validation_message(ctx: &mut Context, return_error: u32, errors: u32, message
     ctx.memory.write::<u32>(errors, addr);
 }
 
+// provenance: wine-port dlls/d3d8/d3d8_main.c [ValidateVertexShader] (LGPL-2.1-or-later)
 /// ValidateVertexShader: the version only (vs 1.0 or 1.1, not past the caps'), as Wine's.
 /// Wine: dlls/d3d8/d3d8_main.c ValidateVertexShader (a FIXME: no validation beyond it).
 #[win32_derive::dllexport]
@@ -349,6 +361,7 @@ pub fn ValidateVertexShader(
     hr
 }
 
+// provenance: wine-port dlls/d3d8/d3d8_main.c [ValidatePixelShader] (LGPL-2.1-or-later)
 /// ValidatePixelShader: the version only (ps 1.0 to 1.4, not past the caps'), as Wine's.
 /// Wine: dlls/d3d8/d3d8_main.c ValidatePixelShader.
 #[win32_derive::dllexport]
@@ -460,9 +473,11 @@ fn release_device(ctx: &mut Context, this: u32) -> u32 {
     if n != 0 || d3d9::lock().objects.contains_key(&this) {
         return n;
     }
+    // The device is gone: so is its handle table (Wine: dlls/d3d8/device.c d3d8_device_Release
+    // frees device->handle_table with the device; a new device starts with an empty one).
     let parent = with_handles(|h| {
         if h.device == this {
-            std::mem::take(&mut h.parent)
+            std::mem::take(h).parent
         } else {
             0
         }
@@ -636,11 +651,13 @@ fn in_gl(usage: u32) -> bool {
     usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0
 }
 
+// provenance: wine-informed dlls/d3d8/device.c d3d8_device_CopyRects (lines 1395-1480) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IDirect3DDevice8::CopyRects: rectangles of one surface copied to points of another of the
 /// same format, without stretching. Wine: dlls/d3d8/device.c d3d8_device_CopyRects (no depth
 /// stencil surfaces; the formats must match; no rects and no points copy the whole source; rects
 /// without points go to the destination's origin). A rectangle outside either surface is
-/// D3DERR_INVALIDCALL (Wine's blits fail on it; Wine still answers D3D_OK).
+/// skipped: Wine's wined3d_device_context_blt fails on it, its result is ignored, and CopyRects
+/// answers D3D_OK.
 fn copy_rects(
     ctx: &mut Context,
     src: u32,
@@ -672,18 +689,16 @@ fn copy_rects(
             };
             let ok = r[0] >= 0 && r[1] >= 0 && r[0] < r[2] && r[1] < r[3] && p[0] >= 0 && p[1] >= 0;
             if !ok {
-                return D3DERR_INVALIDCALL;
+                continue;
             }
             let r = r.map(|v| v as u32);
             copies.push((r, [p[0] as u32, p[1] as u32]));
         }
     }
-    for &(r, p) in &copies {
+    copies.retain(|&(r, p)| {
         let (w, h) = (r[2].saturating_sub(r[0]), r[3].saturating_sub(r[1]));
-        if r[2] > sw || r[3] > sh || p[0].saturating_add(w) > dw || p[1].saturating_add(h) > dh {
-            return D3DERR_INVALIDCALL;
-        }
-    }
+        r[2] <= sw && r[3] <= sh && p[0].saturating_add(w) <= dw && p[1].saturating_add(h) <= dh
+    });
     if in_gl(du) {
         // GL holds the destination: d3d9's StretchRect copies on the GPU (a guest source is
         // uploaded first), point filtered at the same size.
@@ -935,6 +950,7 @@ fn make_object(
     if hr == S_OK { Ok(obj) } else { Err(hr) }
 }
 
+// provenance: wine-informed dlls/d3d8/shader.c d3d8_vertex_shader_init; dlls/d3d8/device.c d3d8_device_CreateVertexShader (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: d3d8_device_CreateVertexShader, d3d8_vertex_shader_init: the declaration converted (a
 /// d3d9 declaration), the byte code given its inputs' dcls (a d3d9 shader); a handle above
 /// VS_HIGHESTFIXEDFXF. Failures write a zero handle.
@@ -1220,4 +1236,57 @@ fn set_indices(ctx: &mut Context, this: u32, ib: u32, base: u32) -> u32 {
         }
     }
     d3d9::IDirect3DDevice9::SetIndices(ctx, this, ib)
+}
+
+/// Buffers locked with D3DLOCK_DISCARD since the last draw (Wine: d3d8_vertexbuffer->discarded,
+/// d3d8_indexbuffer->discarded).
+static DISCARDED: Mutex<std::collections::BTreeSet<u32>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// A d3d8 buffer Lock's flags: a second D3DLOCK_DISCARD before the buffer is drawn becomes
+/// D3DLOCK_NOOVERWRITE, so what the first lock wrote stays. Wine: dlls/d3d8/buffer.c
+/// d3d8_vertexbuffer_Lock and d3d8_indexbuffer_Lock ("Filtering out redundant discard").
+fn filter_discard(buffer: u32, flags: u32) -> u32 {
+    const D3DLOCK_DISCARD: u32 = 0x2000;
+    const D3DLOCK_NOOVERWRITE: u32 = 0x1000;
+    let mut discarded = DISCARDED.lock().unwrap_or_else(|e| e.into_inner());
+    let flags = if discarded.contains(&buffer) {
+        (flags & !D3DLOCK_DISCARD) | D3DLOCK_NOOVERWRITE
+    } else {
+        flags
+    };
+    if flags & D3DLOCK_DISCARD != 0 {
+        discarded.insert(buffer);
+    }
+    flags
+}
+
+/// A vertex or index buffer's Release: on the last one it is gone, and so is its "discarded"
+/// mark (a buffer made later at the same address starts without it, as Wine's new object).
+pub fn release_buffer(ctx: &mut Context, this: u32) -> u32 {
+    let n = crate::d3d9::release(ctx, this);
+    if n == 0 {
+        DISCARDED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&this);
+    }
+    n
+}
+
+/// After DrawPrimitive (and DrawIndexedPrimitive, `indexed`): the bound streams' vertex buffers
+/// (and the index buffer) may be discarded again. Wine: dlls/d3d8/device.c
+/// d3d8_device_DrawPrimitive, d3d8_device_DrawIndexedPrimitive.
+fn draw_done(indexed: bool) {
+    let (streams, indices): (Vec<u32>, u32) = {
+        let st = crate::d3d9::lock();
+        (st.streams.values().map(|s| s.0).collect(), st.indices)
+    };
+    let mut discarded = DISCARDED.lock().unwrap_or_else(|e| e.into_inner());
+    for b in streams {
+        discarded.remove(&b);
+    }
+    if indexed {
+        discarded.remove(&indices);
+    }
 }

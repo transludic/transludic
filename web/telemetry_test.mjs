@@ -27,7 +27,9 @@ Object.assign(globalThis, {
   fetch: (url, init) => { posts.push(JSON.parse(init.body)); return Promise.resolve(); },
 });
 Object.defineProperty(globalThis, "navigator", { value: { userAgent: "test", hardwareConcurrency: 4, sendBeacon() {} }, configurable: true });
-const { Telemetry } = await import("./telemetry.ts");
+const store = new Map();
+globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
+const { Telemetry, telemetrySampled, noticeText, telemetryNotice, allowLinkLogs, linkAllowed, linkAsk } = await import("./telemetry.ts");
 
 const kinds = () => posts.flatMap((p) => p.samples.map((s) => s.kind));
 const t = new Telemetry("https://example.test/api/telemetry", { hosted: true, sampled: false });
@@ -50,4 +52,86 @@ s.sample({ kind: "mark", name: "level" });
 s.release();
 await s.flush();
 assert.deepEqual(kinds(), ["start", "mark"]);
+
+// The page's own failures (gpuloss.ts) are crash reports too: sent by an unsampled session.
+posts.length = 0;
+const u = new Telemetry("https://example.test/api/telemetry", { hosted: true, sampled: false });
+u.sample({ kind: "gpu-blocked", why: "webgl" });
+u.sample({ kind: "unhandledrejection", signature: "x", name: "TypeError", message: "m", at: "a.js:1" });
+u.release();
+await u.flush();
+assert.deepEqual(kinds(), ["start", "gpu-blocked", "unhandledrejection"], "unsampled: gpu-blocked and unhandledrejection go");
+
+// Who sends the full log: a random fraction of sessions; a ?telemetry link only in a browser whose
+// visitor allowed it here before (stored). Someone else's link turns nothing on.
+const link = new URLSearchParams("?exe=sc_prog&telemetry");
+assert.equal(telemetrySampled(new URLSearchParams("?exe=sc_prog"), 0.1, 0.05), true, "the random draw");
+assert.equal(telemetrySampled(new URLSearchParams("?exe=sc_prog"), 0.1, 0.5), false);
+assert.equal(telemetrySampled(link, 0.1, 0.5), false, "a ?telemetry link alone samples nothing");
+allowLinkLogs();
+assert.equal(store.get("theseus-telemetry"), "logs");
+assert.equal(telemetrySampled(link, 0.1, 0.5), true, "the link, in a browser that allowed it");
+assert.equal(telemetrySampled(new URLSearchParams("?exe=sc_prog"), 0.1, 0.5), false, "the opt-in alone: the random draw as usual");
+assert.equal(telemetrySampled(link, 0, 0.5), true);
+store.clear();
+
+// The notice says that logs go, from how many sessions, what is in them, and how to turn it off.
+const unsampled = noticeText({ on: true, sampled: false, byLink: false, fraction: 0.1 });
+assert.match(unsampled, /random 10% of sessions/);
+assert.match(unsampled, /log/);
+assert.match(unsampled, /files|settings|errors/);
+const picked = noticeText({ on: true, sampled: true, byLink: false, fraction: 0.1 });
+assert.match(picked, /This session/);
+assert.match(picked, /random 10%/);
+assert.match(noticeText({ on: true, sampled: true, byLink: true, fraction: 0.1 }), /This session sends the game's full log/);
+assert.doesNotMatch(noticeText({ on: true, sampled: false, byLink: false, fraction: 0 }), /%/, "no sampling: no sentence about it");
+assert.match(noticeText({ on: false, sampled: false, byLink: false, fraction: 0.1 }), /off for this browser/);
+// A build with the coverage variant for this game: one sentence on it, with its share.
+const cov = noticeText({ on: true, sampled: false, byLink: false, fraction: 0.1, coverage: 5 });
+assert.match(cov, /A random 5% of visitors also run a slower build of the game that uploads which parts of its code ran: no personal data and no log\./);
+assert.doesNotMatch(unsampled, /code ran/, "no coverage build: no sentence about it");
+assert.doesNotMatch(noticeText({ on: false, sampled: false, byLink: false, fraction: 0.1, coverage: 5 }), /code ran/);
+// A build with the event beacon (beacon.ts): one plain sentence on what it counts, with no
+// identifier; the same "Turn off" stops it, and the off line names it. A build with the beacon
+// but no telemetry server: the sentence alone.
+const ev = noticeText({ on: true, sampled: false, byLink: false, fraction: 0.1, events: true });
+assert.match(ev, /It also counts how far each visit gets \(page opened, game started, loaded or left, with the bytes downloaded, the country, the browser and whether it has a touch screen\), with no identifier and no IP address kept\. Never your keystrokes/);
+assert.doesNotMatch(unsampled, /counts how far/, "no beacon: no sentence about it");
+assert.equal(noticeText({ on: false, sampled: false, byLink: false, fraction: 0.1, events: true }), "Crash reports, logs and anonymous counts are off for this browser. ");
+assert.equal(noticeText({ on: false, sampled: false, byLink: false, fraction: 0.1, coverage: 5, events: true }), "Crash reports, logs, code coverage and anonymous counts are off for this browser. ");
+assert.equal(noticeText({ on: false, sampled: false, byLink: false, fraction: 0.1 }), "Crash reports and logs are off for this browser. ");
+assert.match(noticeText({ on: true, sampled: false, byLink: false, fraction: 0.1, events: true, telemetry: false }), /^This page counts how far each visit gets .*no IP address kept\. $/);
+assert.equal(noticeText({ on: false, sampled: false, byLink: false, fraction: 0.1, events: true, telemetry: false }), "Anonymous counts are off for this browser. ");
+// The notice on the start screen of a build with the beacon and no telemetry server: shown with
+// the beacon's sentence while it runs; "Turn off" stores the shared opt-out; nothing under GPC/DNT
+// (the beacon is off by the browser's setting: "off" without a stored choice).
+{
+  const el = () => ({ children: [], text: "", set textContent(t) { this.text = t; this.children = []; }, get textContent() { return this.text || this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join(""); },
+    replaceChildren(...c) { this.children = c; this.text = ""; }, append(...c) { this.children.push(...c); }, remove() { this.removed = true; } });
+  globalThis.document.createElement = el;
+  const screen = { kids: [], appendChild(c) { this.kids.push(c); } };
+  const line = telemetryNotice(screen, undefined, 0.1, 0, "on", false);
+  assert.equal(screen.kids.length, 1);
+  assert.match(line.textContent, /^This page counts how far each visit gets .*Turn off$/);
+  const off = line.children.find((c) => typeof c !== "string");
+  off.onclick({ preventDefault() {} });
+  assert.equal(store.get("theseus-telemetry"), "off");
+  assert.match(line.textContent, /^Anonymous counts are off for this browser\. Turn on$/);
+  store.clear();
+  const screen2 = { kids: [], appendChild(c) { this.kids.push(c); } };
+  telemetryNotice(screen2, undefined, 0.1, 0, "off", false);
+  assert.equal(screen2.kids.length, 0, "off by the browser's setting: no notice");
+  // A build with neither (the line isn't even asked for by host.ts) and telemetry off by GPC: none.
+  telemetryNotice(screen2, undefined, 0.1, 0, "", true);
+  assert.equal(screen2.kids.length, 0);
+}
+// A ?cov=1 link asks too (coverage.ts takes linkAllowed): the notice names what each link asks for.
+assert.equal(linkAsk(new URLSearchParams("?exe=sc_prog")), "");
+assert.match(linkAsk(new URLSearchParams("?cov=1")), /^This link \(\?cov=1\) asks to send which parts of the game's code ran/);
+assert.match(linkAsk(new URLSearchParams("?telemetry&cov=1")), /\(\?telemetry, \?cov=1\).*full log.*code ran/);
+assert.equal(linkAsk(new URLSearchParams("?cov=0")), "");
+assert.equal(linkAllowed(), false);
+allowLinkLogs();
+assert.equal(linkAllowed(), true);
+store.clear();
 console.log("telemetry: ok");

@@ -4,8 +4,10 @@
 //
 // - The pick is per browser and sticky: a number from 0 to 99 drawn once and kept in
 //   localStorage, below COVERAGE_PERCENT runs the variant (the same visitor keeps one wasm in the
-//   cache rather than downloading both). ?cov=1 or ?cov=0 overrides it for a page load. Never
-//   for a visitor with telemetry off.
+//   cache rather than downloading both). ?cov=0 turns it off for a page load; ?cov=1 turns it on
+//   only in a browser whose visitor allowed such links (the telemetry notice's "Allow",
+//   telemetry.ts linkAllowed), so someone else's link alone forces nothing. Never for a visitor
+//   with telemetry off (Turn off, GPC, DNT: host.ts asks only while telemetry is on).
 // - The upload: TestRun.coverage()'s dump (the same JSON a native run writes and
 //   tools/coverage_report.py reads), gzipped with CompressionStream, every UPLOAD_MS, when the
 //   page is hidden (the last chance a page reliably has: pagehide can't wait for the compression)
@@ -22,9 +24,9 @@ const BUCKET_KEY = "theseus-cov-bucket";
 const UPLOAD_MS = 3 * 60 * 1000;
 
 /** Whether this visitor runs the coverage variant of a program that has one. */
-export function pickCoverage(params: URLSearchParams, percent: number): boolean {
+export function pickCoverage(params: URLSearchParams, percent: number, allowed: boolean): boolean {
   const forced = params.get("cov");
-  if (forced === "1") return true;
+  if (forced === "1" && allowed) return true;
   if (forced === "0") return false;
   let bucket = NaN;
   try {

@@ -84,7 +84,7 @@ thread_local! {
 }
 
 pub fn active() -> bool {
-    std::env::var_os("THESEUS_UCDIFF").is_some()
+    envvar::var_os("THESEUS_UCDIFF").is_some()
 }
 
 /// Stub `n`: builtin number n of the program, called directly (call_builtin_at pushed a marker
@@ -785,7 +785,7 @@ fn load_env(dir: &str, ctx: &Context, stub_heap: u32) -> Env {
 
 /// Run the harness (see the module comment) and exit.
 pub fn run(ctx: &mut Context) -> ! {
-    let dir = std::env::var("THESEUS_UCDIFF").unwrap_or_else(|_| ".".into());
+    let dir = envvar::var("THESEUS_UCDIFF").unwrap_or_else(|_| ".".into());
     let create = |name: &str| -> std::fs::File {
         match std::fs::File::create(format!("{dir}/{name}")) {
             Ok(f) => f,
@@ -882,7 +882,7 @@ struct SnapCfg {
 static SNAP_CFG: std::sync::OnceLock<SnapCfg> = std::sync::OnceLock::new();
 
 pub fn install_snap() {
-    let Ok(v) = std::env::var("THESEUS_UCSNAP") else {
+    let Ok(v) = envvar::var("THESEUS_UCSNAP") else {
         return;
     };
     let mut it = v.split(',');

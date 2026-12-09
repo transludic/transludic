@@ -346,6 +346,12 @@ fn strftime_cases(rt: &Rt, ctx: &mut Context) {
         }
     }
 
+    // msvcr71 writes the byte before the buffer when nothing fit ("%Y" in 4): recorded.
+    let before_buffer = crate::faked::snapshot()
+        .iter()
+        .any(|(_, _, what, _)| what.contains("the byte before the buffer"));
+    assert_eq!(before_buffer, rt.ver == 71);
+
     for (f, field, value) in [
         ("%m", 4, 12),
         ("%m", 4, -1),

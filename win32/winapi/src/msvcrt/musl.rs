@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// provenance: other-MIT optimized-routines src/math/exp.c log.c pow.c (MIT)
+// Ports of Arm's optimized-routines (the notice below). See NOTICE and doc/LICENSING.md.
+
 //! exp, log and pow: Rust ports of Arm Limited's optimized-routines (MIT, notice below) as
 //! musl ships them (src/math/exp.c, log.c, pow.c; read from the copy in Wine's libs/musl),
 //! the variants without fused multiply-add, as an x86-64 build has them. They give what

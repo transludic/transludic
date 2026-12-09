@@ -1,0 +1,14 @@
+# win32/winapi/src/kernel32/nls_sortkeys.bin: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/nls_sortkeys.bin"
+class = "wine-data"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 nls/sortdefault.nls"]
+introduced_by = []
+found_by = "lane"
+status = "being-replaced"
+replaced_by = {branch = "k32cov (regeneration)"}
+note = ""
+vendored = true
+clean_source = "Microsoft's published sort weight tables (pending a download OK)"

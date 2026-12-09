@@ -1,0 +1,12 @@
+# win32/winapi/src/d3dx9_27/shader_tests.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dx9_27/shader_tests.rs"
+class = "wine-data"
+scope = "file"
+functions = ["size_version_comment", "constant_table_ex", "constant_tables", "constant_variables", "clear", "compare", "compare_all", "apply", "registerset", "registerset_defaults", "semantics"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/d3dx9_36/tests/shader.c", "dlls/d3dx9_36/tests/shader.c test_get_shader_size/test_get_shader_version/test_find_shader_comment (lines 462-600)", "dlls/d3dx9_36/tests/shader.c test_get_shader_constant_table_ex (lines 601-867)", "dlls/d3dx9_36/tests/shader.c test_constant_tables/test_get_sampler_index (lines 868-2048)", "dlls/d3dx9_36/tests/shader.c test_get_shader_constant_variables (lines 2049-~2200)", "dlls/d3dx9_36/tests/shader.c registerset_clear/registerset_compare/registerset_compare_all/registerset_apply (lines 6083-6233)", "dlls/d3dx9_36/tests/shader.c test_registerset (lines 6234-6538)", "dlls/d3dx9_36/tests/shader.c test_registerset_defaults (lines 6539-6633)"]
+introduced_by = ["de6a74ae"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

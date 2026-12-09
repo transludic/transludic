@@ -46,7 +46,11 @@ pub trait Backend {
     fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame;
     /// Show what `present` returned (no lock held).
     fn show(ctx: &mut Context, frame: Frame);
+    /// The screen's palette (a P8 primary's, ddraw SetPalette on the primary) and the objects
+    /// it converts: the primary and its back buffers. Wine keeps it apart from texture palettes
+    /// (wined3d_swapchain_set_palette vs. a texture's own; issue 503).
     fn set_palette(entries: &[[u8; 4]; 256]);
+    fn set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]);
     fn dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str);
     fn dump_unlocked(ctx: &Context, st: &State, surface: u32);
 }
@@ -115,6 +119,9 @@ impl Backend for Gl {
     fn set_palette(entries: &[[u8; 4]; 256]) {
         gl::set_palette(entries)
     }
+    fn set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]) {
+        gl::set_screen_palette(entries, screen)
+    }
     fn dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str) {
         gl::dump_surface(ctx, st, surface, label)
     }
@@ -160,6 +167,7 @@ dispatch! {
     present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame;
     show(ctx: &mut Context, frame: Frame);
     set_palette(entries: &[[u8; 4]; 256]);
+    set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]);
     dump_surface(ctx: &Context, st: &mut State, surface: u32, label: &str);
     dump_unlocked(ctx: &Context, st: &State, surface: u32);
 }

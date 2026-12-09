@@ -1,0 +1,42 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B3E0000: builtin
+[C] printf 1.500000|1.23e+003|0.25|1e+010|3.|0x1.8000000000000p+0
+[C] strtod(1,5)=1 used=1 atof=1
+[C] sscanf(1,5)=1 1
+[C] strtod(1.5)=1.5 used=3 atof=1.5
+[C] sscanf(1.5)=1 1.5
+[C] strtod(1,234.5)=1 used=1 atof=1
+[C] sscanf(1,234.5)=1 1
+[C] strtod(1.234,5)=1.234 used=5 atof=1.234
+[C] sscanf(1.234,5)=1 1.23399997
+[C] strtod(-0,25e2)=-0 used=2 atof=-0
+[C] sscanf(-0,25e2)=1 -0
+[C] strtod(,5)=0 used=0 atof=0
+[C] sscanf(,5)=0 0
+[English] printf 1.500000|1.23e+003|0.25|1e+010|3.|0x1.8000000000000p+0
+[English] strtod(1,5)=1 used=1 atof=1
+[English] sscanf(1,5)=1 1
+[English] strtod(1.5)=1.5 used=3 atof=1.5
+[English] sscanf(1.5)=1 1.5
+[English] strtod(1,234.5)=1 used=1 atof=1
+[English] sscanf(1,234.5)=1 1
+[English] strtod(1.234,5)=1.234 used=5 atof=1.234
+[English] sscanf(1.234,5)=1 1.23399997
+[English] strtod(-0,25e2)=-0 used=2 atof=-0
+[English] sscanf(-0,25e2)=1 -0
+[English] strtod(,5)=0 used=0 atof=0
+[English] sscanf(,5)=0 0
+[German] printf 1,500000|1,23e+003|0,25|1e+010|3,|0x1,8000000000000p+0
+[German] strtod(1,5)=1,5 used=3 atof=1,5
+[German] sscanf(1,5)=1 1,5
+[German] strtod(1.5)=1 used=1 atof=1
+[German] sscanf(1.5)=1 1
+[German] strtod(1,234.5)=1,234 used=5 atof=1,234
+[German] sscanf(1,234.5)=1 1,23399997
+[German] strtod(1.234,5)=1 used=1 atof=1
+[German] sscanf(1.234,5)=1 1
+[German] strtod(-0,25e2)=-25 used=7 atof=-25
+[German] sscanf(-0,25e2)=1 -25
+[German] strtod(,5)=0,5 used=2 atof=0,5
+[German] sscanf(,5)=1 0,5
+[C+numeric German] printf 2,500000 strtod(2,5)=2,5

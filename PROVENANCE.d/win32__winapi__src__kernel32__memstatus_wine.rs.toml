@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/memstatus_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/memstatus_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["memory_status_dwords"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernel32/heap.c GlobalMemoryStatus"]
+introduced_by = ["8d36b6ee"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "GlobalMemoryStatus's DWORD clamps, contained; extra.rs GlobalMemoryStatus only calls it (issue 0744)"

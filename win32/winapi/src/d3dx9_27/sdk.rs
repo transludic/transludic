@@ -7,6 +7,7 @@
 //!
 //! tc's builtin names are after the alias (d3dx9_27), so the version is read where Windows' loader
 //! reads it: the import directories of the program's mapped images.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::sync::atomic::{AtomicU32, Ordering};
 

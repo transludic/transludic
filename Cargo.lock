@@ -287,6 +287,7 @@ name = "dos"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.11.0",
+ "envvar",
  "exe",
  "host",
  "log",
@@ -295,295 +296,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "dx_consys"
-version = "0.1.0"
-dependencies = [
- "host",
- "runtime",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dx_core"
-version = "0.1.0"
-dependencies = [
- "host",
- "runtime",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dx_deusex"
-version = "0.1.0"
-dependencies = [
- "host",
- "runtime",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dx_deusextext"
-version = "0.1.0"
-dependencies = [
- "host",
- "runtime",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dx_engine"
-version = "0.1.0"
-dependencies = [
- "host",
- "runtime",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dx_extension"
-version = "0.1.0"
-dependencies = [
- "host",
- "runtime",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dx_fire"
-version = "0.1.0"
-dependencies = [
- "host",
- "runtime",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dx_msvcrt"
-version = "0.1.0"
-dependencies = [
- "host",
- "runtime",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dx_render"
-version = "0.1.0"
-dependencies = [
- "host",
- "runtime",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dx_softdrv"
-version = "0.1.0"
-dependencies = [
- "host",
- "runtime",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dx_window"
-version = "0.1.0"
-dependencies = [
- "host",
- "runtime",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dx_windrv"
-version = "0.1.0"
-dependencies = [
- "host",
- "runtime",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dxp_consys"
-version = "0.1.0"
-dependencies = [
- "dxp_core",
- "dxp_engine",
- "dxp_msvcrt",
- "runtime",
-]
-
-[[package]]
-name = "dxp_core"
-version = "0.1.0"
-dependencies = [
- "dxp_msvcrt",
- "runtime",
-]
-
-[[package]]
-name = "dxp_deusex"
-version = "0.1.0"
-dependencies = [
- "dxp_consys",
- "dxp_core",
- "dxp_engine",
- "dxp_extension",
- "runtime",
-]
-
-[[package]]
-name = "dxp_deusextext"
-version = "0.1.0"
-dependencies = [
- "dxp_core",
- "dxp_extension",
- "dxp_msvcrt",
- "runtime",
-]
-
-[[package]]
-name = "dxp_dxlaunch"
-version = "0.1.0"
-dependencies = [
- "runtime",
-]
-
-[[package]]
-name = "dxp_engine"
-version = "0.1.0"
-dependencies = [
- "dxp_core",
- "dxp_msvcrt",
- "runtime",
-]
-
-[[package]]
-name = "dxp_extension"
-version = "0.1.0"
-dependencies = [
- "dxp_core",
- "dxp_engine",
- "dxp_msvcrt",
- "runtime",
-]
-
-[[package]]
-name = "dxp_fire"
-version = "0.1.0"
-dependencies = [
- "dxp_core",
- "dxp_engine",
- "dxp_msvcrt",
- "runtime",
-]
-
-[[package]]
-name = "dxp_galaxy"
-version = "0.1.0"
-dependencies = [
- "dxp_core",
- "dxp_engine",
- "dxp_msvcrt",
- "runtime",
-]
-
-[[package]]
-name = "dxp_ipdrv"
-version = "0.1.0"
-dependencies = [
- "dxp_core",
- "dxp_engine",
- "dxp_msvcrt",
- "runtime",
-]
-
-[[package]]
-name = "dxp_msvcrt"
-version = "0.1.0"
-dependencies = [
- "runtime",
-]
-
-[[package]]
-name = "dxp_opengldrv"
-version = "0.1.0"
-dependencies = [
- "dxp_core",
- "dxp_engine",
- "dxp_msvcrt",
- "runtime",
-]
-
-[[package]]
-name = "dxp_prog"
-version = "0.1.0"
-dependencies = [
- "dxp_consys",
- "dxp_core",
- "dxp_deusex",
- "dxp_deusextext",
- "dxp_dxlaunch",
- "dxp_engine",
- "dxp_extension",
- "dxp_fire",
- "dxp_galaxy",
- "dxp_ipdrv",
- "dxp_msvcrt",
- "dxp_opengldrv",
- "dxp_render",
- "dxp_softdrv",
- "dxp_window",
- "dxp_windrv",
- "host",
- "runtime",
- "wasm-bindgen",
- "winapi 0.1.0",
-]
-
-[[package]]
-name = "dxp_render"
-version = "0.1.0"
-dependencies = [
- "dxp_core",
- "dxp_engine",
- "dxp_msvcrt",
- "runtime",
-]
-
-[[package]]
-name = "dxp_softdrv"
-version = "0.1.0"
-dependencies = [
- "dxp_core",
- "dxp_msvcrt",
- "runtime",
-]
-
-[[package]]
-name = "dxp_window"
-version = "0.1.0"
-dependencies = [
- "dxp_core",
- "dxp_msvcrt",
- "runtime",
-]
-
-[[package]]
-name = "dxp_windrv"
-version = "0.1.0"
-dependencies = [
- "dxp_core",
- "dxp_engine",
- "dxp_msvcrt",
- "dxp_window",
- "runtime",
-]
-
-[[package]]
 name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
+
+[[package]]
+name = "envvar"
+version = "0.1.0"
 
 [[package]]
 name = "equivalent"
@@ -724,6 +444,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags 2.11.0",
  "console_error_panic_hook",
+ "envvar",
  "js-sys",
  "log",
  "logger",
@@ -1082,6 +803,7 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.11.0",
+ "envvar",
  "iced-x86",
  "log",
  "num-traits",
@@ -1585,6 +1307,7 @@ dependencies = [
  "ab_glyph_rasterizer",
  "bitflags 2.11.0",
  "bitflags-derive",
+ "envvar",
  "exe",
  "glow",
  "host",

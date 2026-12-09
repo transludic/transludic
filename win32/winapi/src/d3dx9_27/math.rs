@@ -1,3 +1,26 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/d3dx9_36/math.c dlls/d3dx9_36/mesh.c include/d3dx9math.inl (LGPL-2.1-or-later)
+// Wine's D3DX math, with the same operations in the same order. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/math.c:
+//   Copyright (C) 2008 David Adam
+//   Copyright (C) 2008 Luis Busquets
+//   Copyright (C) 2008 Jérôme Gardou
+//   Copyright (C) 2008 Philip Nilsson
+//   Copyright (C) 2008 Henri Verbeet
+// Wine 12.0-rc1 dlls/d3dx9_36/mesh.c:
+//   Copyright (C) 2005 Henri Verbeet
+//   Copyright (C) 2006 Ivan Gyurdiev
+//   Copyright (C) 2009 David Adam
+//   Copyright (C) 2010 Tony Wasserka
+//   Copyright (C) 2011 Dylan Smith
+//   Copyright (C) 2011 Michael Mc Donnell
+//   Copyright (C) 2013 Christian Costa
+// Wine 12.0-rc1 include/d3dx9math.inl:
+//   Copyright (C) 2007 David Adam
+//   Copyright (C) 2007 Tony Wasserka
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! D3DX's math exports beyond the few in mod.rs: matrices, planes, quaternions, vectors, half
 //! floats, FVF sizes and bounding volumes.
 //!

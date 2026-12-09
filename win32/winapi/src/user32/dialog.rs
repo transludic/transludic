@@ -1,7 +1,8 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 use crate::{
-    Ptr, stub,
+    Ptr,
     user32::{HINSTANCE, HWND},
 };
 
@@ -336,13 +337,6 @@ pub fn SendDlgItemMessageA(
 #[win32_derive::dllexport]
 pub fn IsDlgButtonChecked(_ctx: &mut Context, _hDlg: HWND, _nIDButton: i32) -> u32 {
     0 // BST_UNCHECKED: no such control
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn GetDlgItem(_ctx: &mut Context, _hDlg: HWND, _nIDDlgItem: i32) -> HWND {
-    // Dialog boxes are stubbed out (see DialogBoxParamA), so there are no
-    // controls to find.
-    stub!(HWND::null())
 }
 
 #[win32_derive::dllexport]
