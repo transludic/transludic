@@ -10,6 +10,7 @@ mod heap;
 mod legacy;
 mod memstatus_wine;
 mod misc;
+pub(crate) mod ms_sort_table;
 mod nls;
 pub mod osversion;
 mod process;
