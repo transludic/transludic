@@ -326,19 +326,7 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
         let Some(surface) = state().surf.borrow_mut().remove(&addr) else {
             break;
         };
-        // provenance: wine-port dlls/ddraw/surface.c ddraw_surface_cleanup (LGPL-2.1-or-later)
-        // Wine: dlls/ddraw/surface.c ddraw_surface_cleanup: every surface after this one in its
-        // flip ring that AddAttachedSurface put there (not implicit, not a chain's start) is
-        // detached first, losing the reference its attachment held.
-        while let Some(n) = crate::ddraw::surface::complex_next(&surface) {
-            let detachable = {
-                let b = n.borrow();
-                b.primary.is_none() && !b.flip_chain_start && !Rc::ptr_eq(&n, &surface)
-            };
-            if !detachable || crate::ddraw::surface::detach_from_flip(ctx, &surface, &n) != DD::OK {
-                break;
-            }
-        }
+        crate::ddraw::flip_chain::detach_flip_members(ctx, &surface);
         let mut surface = surface.borrow_mut();
         for a in surface.ifaces.0 {
             if a != 0 {

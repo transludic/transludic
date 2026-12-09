@@ -9,6 +9,7 @@ pub mod ddraw;
 mod ddraw1;
 mod ddraw2;
 mod ddraw7;
+mod flip_chain;
 pub mod methods;
 pub mod palette;
 pub mod surface;

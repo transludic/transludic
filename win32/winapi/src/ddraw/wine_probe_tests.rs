@@ -1354,3 +1354,130 @@ fn explicit_flip_chain_as_wine() {
         },
     );
 }
+
+// provenance: wine-data dlls/ddraw/tests/ddraw1.c test_surface_attachment (LGPL-2.1-or-later)
+/// Wine's ddraw1.c test_surface_attachment, the flip-chain part (lines 6365-6495): explicit
+/// back buffers added to and deleted from a COMPLEX|FLIP primary's chain, with the caps and
+/// back buffer counts Wine expects (issue 617).
+#[test]
+fn primary_flip_chain_attachment_as_wine() {
+    in_own_process(
+        concat!(module_path!(), "::primary_flip_chain_attachment_as_wine"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let _ = DirectDrawCreate(ctx, 0, OUT, 0);
+            let dd = rd(ctx, OUT);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, HWND, 0x11),
+                DD::OK
+            );
+            const BACK: u32 = 0x4;
+            const COMPLEX: u32 = 0x8;
+            const FLIP: u32 = 0x10;
+            const FRONT: u32 = 0x20;
+            const PRIMARY: u32 = 0x200;
+            const DEV3D: u32 = 0x2000;
+            const VISIBLE: u32 = 0x8000;
+            let shown = BACK | COMPLEX | FLIP | FRONT | PRIMARY | DEV3D | VISIBLE;
+            fill(ctx, DESC, 108, 0);
+            wr(ctx, DESC, 108);
+            wr(ctx, DESC + 4, 0x1 | 0x20); // CAPS | BACKBUFFERCOUNT
+            wr(ctx, DESC + 20, 2);
+            wr(ctx, DESC + 104, PRIMARY | COMPLEX | FLIP);
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            let s1 = rd(ctx, OUT);
+            let caps = |ctx: &mut Context, s: u32| {
+                fill(ctx, DESC, 108, 0);
+                wr(ctx, DESC, 108);
+                assert_eq!(IDirectDrawSurface::GetSurfaceDesc(ctx, s, DESC), DD::OK);
+                (rd(ctx, DESC + 104) & shown, rd(ctx, DESC + 20))
+            };
+            let get = |ctx: &mut Context, s: u32, c: u32| {
+                wr(ctx, CAPS, c);
+                let hr = IDirectDrawSurface::GetAttachedSurface(ctx, s, CAPS, OUT);
+                (hr, if hr == DD::OK { rd(ctx, OUT) } else { 0 })
+            };
+            let (hr, bb1) = get(ctx, s1, FLIP);
+            assert_eq!(hr, DD::OK);
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, s1, 0, s1),
+                DD::ERR_SURFACENOTATTACHED
+            );
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, s1, 0, bb1),
+                DD::ERR_CANNOTDETACHSURFACE
+            );
+            // A 3D-device surface of the primary's size and format.
+            fill(ctx, DESC, 108, 0);
+            wr(ctx, DESC, 108);
+            assert_eq!(IDirectDrawSurface::GetSurfaceDesc(ctx, s1, DESC), DD::OK);
+            wr(ctx, DESC + 4, 0x1 | 0x2 | 0x4);
+            wr(ctx, DESC + 104, DEV3D);
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            let bb2 = rd(ctx, OUT);
+
+            let (hr, s3) = get(ctx, bb1, FLIP);
+            assert_eq!(hr, DD::OK);
+            assert_eq!(get(ctx, bb1, COMPLEX), (DD::OK, s3));
+            IDirectDrawSurface::Release(ctx, s3);
+            IDirectDrawSurface::Release(ctx, s3);
+
+            assert_eq!(IDirectDrawSurface::AddAttachedSurface(ctx, s1, bb2), DD::OK);
+            assert_eq!(
+                caps(ctx, s1),
+                (PRIMARY | COMPLEX | VISIBLE | FRONT | FLIP, 3)
+            );
+            let (hr, t) = get(ctx, bb2, FLIP);
+            assert_eq!((hr, t), (DD::OK, bb1), "6458");
+            IDirectDrawSurface::Release(ctx, t);
+            assert_eq!(get(ctx, bb2, PRIMARY).0, DD::ERR_NOTFOUND);
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, bb2, 0, bb1),
+                DD::ERR_CANNOTDETACHSURFACE
+            );
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, bb1, 0, bb2),
+                DD::ERR_SURFACENOTATTACHED
+            );
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, s1, 0, bb2),
+                DD::OK
+            );
+            assert_eq!(
+                caps(ctx, s1),
+                (PRIMARY | COMPLEX | VISIBLE | FRONT | FLIP, 2)
+            );
+            assert_eq!(caps(ctx, bb1), (FLIP | BACK | COMPLEX, 0));
+            assert_eq!(caps(ctx, bb2), (DEV3D, 0));
+            assert_eq!(
+                IDirectDrawSurface::AddAttachedSurface(ctx, bb1, bb2),
+                DD::OK
+            );
+            assert_eq!(caps(ctx, bb1), (BACK | FLIP | COMPLEX, 0));
+            assert_eq!(caps(ctx, bb2), (DEV3D | FLIP, 0));
+            assert_eq!(
+                caps(ctx, s1),
+                (PRIMARY | COMPLEX | VISIBLE | FRONT | FLIP, 3)
+            );
+            for (x, y) in [(s1, bb2), (bb2, s1), (bb2, bb1)] {
+                assert_eq!(
+                    IDirectDrawSurface::AddAttachedSurface(ctx, x, y),
+                    DD::ERR_CANNOTATTACHSURFACE
+                );
+            }
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, bb1, 0, bb2),
+                DD::OK
+            );
+            assert_eq!(
+                caps(ctx, s1),
+                (PRIMARY | COMPLEX | VISIBLE | FRONT | FLIP, 2)
+            );
+            assert_eq!(caps(ctx, bb1), (BACK | FLIP | COMPLEX, 0));
+            assert_eq!(caps(ctx, bb2), (DEV3D, 0));
+            // Flip works on the chain throughout.
+            assert_eq!(IDirectDrawSurface::Flip(ctx, s1, 0, 1), DD::OK);
+        },
+    );
+}
