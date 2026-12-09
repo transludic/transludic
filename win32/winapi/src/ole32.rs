@@ -129,6 +129,7 @@ pub const CLASSES: &[&str] = &[
     "CLSID_DirectDraw",
     "CLSID_DirectDraw7",
     "CLSID_DirectDrawClipper",
+    "CLSID_ShellLink",
 ];
 
 const CLSID_DIRECTDRAW: u128 = 0xd7b70ee0_4340_11cf_b063_0020afc2cd35;
@@ -159,6 +160,11 @@ pub const CLASS_DLLS: &[(&str, u128, &str)] = &[
     ("CLSID_DirectDraw", CLSID_DIRECTDRAW, "ddraw"),
     ("CLSID_DirectDraw7", CLSID_DIRECTDRAW7, "ddraw"),
     ("CLSID_DirectDrawClipper", CLSID_DIRECTDRAWCLIPPER, "ddraw"),
+    (
+        "CLSID_ShellLink",
+        crate::shelllink::CLSID_SHELLLINK,
+        "shelllink",
+    ),
 ];
 
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
@@ -221,6 +227,15 @@ pub fn CoCreateInstance(
             }
             return hr;
         }
+        // Wine: dlls/shell32/shellole.c InterfaceTable (DllGetClassObject) -> IShellLink_Constructor
+        // provenance: wine-informed dlls/shell32/shelllink.c IShellLink_Constructor
+        crate::shelllink::CLSID_SHELLLINK => match crate::shelllink::create(ctx, pUnkOuter, riid) {
+            Ok(obj) => obj,
+            Err(hr) => {
+                ctx.memory.write::<u32>(ppv, 0);
+                return hr;
+            }
+        },
         _ => {
             log::info!("CoCreateInstance: class {clsid:032x} not available");
             // A class Windows has (iids.rs) is a faked feature; others (A3D, EAX drivers
@@ -374,6 +389,11 @@ mod tests {
                             crate::ddraw::IDirectDraw4::EXPORTS,
                             crate::ddraw::IDirectDraw7::EXPORTS,
                             crate::ddraw::IDirectDrawClipper::EXPORTS,
+                        ],
+                        "shelllink" => &[
+                            crate::shelllink::IShellLinkA::EXPORTS,
+                            crate::shelllink::IShellLinkW::EXPORTS,
+                            crate::shelllink::IPersistFile::EXPORTS,
                         ],
                         _ => panic!("{dll}: add its interfaces to this test"),
                     }
