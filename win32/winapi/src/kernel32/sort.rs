@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance-file: wine-port dlls/kernelbase/locale.c compare_string (LGPL-2.1-or-later)
 //! Wine's string comparison (CompareStringEx's compare_string), with the default sort of
 //! Wine's sortdefault.nls: the sort every locale here uses (en-US's, Wine's sort GUID
 //! {00000001-57ee-1e5c-00b4-d0000bb1e11e}: no exception table, no compressions, flags 0).
@@ -7,9 +9,9 @@
 //! nls_sortkeys.bin is the sortkey table's first 0x10000 entries (the default sort indexes it
 //! by character), nls_sortexp.bin the 730 expansions, nls_jamo.bin the 357 jamo entries.
 //!
-//! provenance: wine-port dlls/kernelbase/locale.c compare_string and helpers (LGPL-2.1-or-later);
-//! the .bin tables are wine-data (nls/sortdefault.nls). Replaceable as a unit: this file and
-//! the three tables.
+//! Replaceable as a unit: this file and the three tables (PROVENANCE.toml).
+
+// provenance: wine-port dlls/kernelbase/locale.c compare_string (LGPL-2.1-or-later)
 
 /// A character's weights (Wine: union char_weights).
 #[derive(Clone, Copy)]

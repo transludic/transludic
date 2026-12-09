@@ -437,7 +437,7 @@ fn first_failure(path: &std::path::Path) -> bool {
 /// Handles of files whose writes are echoed (see echoed).
 static ECHO: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
-// provenance: wine-informed dlls/kernelbase/file.c ReadFile, WriteFile (NtReadFile/NtWriteFile access check) (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/kernelbase/file.c ReadFile, WriteFile (NtReadFile/NtWriteFile access check)
 /// The access each CreateFile handle was granted (its dwDesiredAccess), by raw handle (handle
 /// values aren't reused). The host file can be open for more than that: CREATE_NEW and a
 /// creating OPEN_ALWAYS open it writable even for GENERIC_READ (the host needs write access to

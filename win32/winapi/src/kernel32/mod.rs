@@ -8,6 +8,7 @@ mod fls;
 mod format_msg;
 mod heap;
 mod legacy;
+mod memstatus_wine;
 mod misc;
 mod nls;
 pub mod osversion;

@@ -2188,3 +2188,100 @@ fn create_file_access_and_write() {
         },
     );
 }
+
+// provenance: wine-data dlls/kernel32/heap.c GlobalMemoryStatus (LGPL-2.1-or-later)
+/// Wine's GlobalMemoryStatus derivation (dlls/kernel32/heap.c 445-484) driven through
+/// memory_status_dwords with figures the game runs never produce: each expected value is the
+/// result of Wine's statements on that input (cited per case), not winapi's output.
+#[test]
+fn global_memory_status_dwords_follow_wine() {
+    const G: u64 = 1 << 30;
+    let tv = 0x7ffe_0000u64;
+    // 453-461 clamp (version 5+), 466-471 not LARGE_ADDRESS_AWARE: MAXLONG physical; 475 the
+    // sum 0x7fffffff + 0xffffffff wraps to 0x7ffffffe, below 2 GB: no cut.
+    assert_eq!(
+        super::memstatus_wine::memory_status_dwords(
+            [8 * G, 6 * G, 16 * G, 12 * G, tv, 0x6000_0000],
+            true,
+            false,
+            false
+        ),
+        [
+            0x7fff_ffff,
+            0x7fff_ffff,
+            0xfff7_ffff,
+            0xffff_ffff,
+            0x7ffe_0000,
+            0x6000_0000
+        ]
+    );
+    // The same, LARGE_ADDRESS_AWARE: 0xffffffff + 0xffffffff wraps to 0xfffffffe, 2 GB or
+    // more: free page file = 2 GB - 0xffffffff - 1 (DWORD arithmetic) = 0x80000000.
+    assert_eq!(
+        super::memstatus_wine::memory_status_dwords(
+            [8 * G, 6 * G, 16 * G, 12 * G, tv, 0x6000_0000],
+            true,
+            true,
+            false
+        ),
+        [
+            0xffff_ffff,
+            0xffff_ffff,
+            0xfff7_ffff,
+            0x8000_0000,
+            0x7ffe_0000,
+            0x6000_0000
+        ]
+    );
+    // 445-450 without the clamp (NT 4): the 64-bit figures truncated (5 GB -> 1 GB).
+    assert_eq!(
+        super::memstatus_wine::memory_status_dwords(
+            [5 * G, 5 * G, 6 * G, G, tv, tv],
+            false,
+            true,
+            false
+        )[..3],
+        [0x4000_0000, 0x4000_0000, 0x8000_0000]
+    );
+    // 475-476: 1.5 GB free + 1 GB free page file reaches 2 GB: 2 GB - 1.5 GB - 1.
+    assert_eq!(
+        super::memstatus_wine::memory_status_dwords(
+            [2 * G, 3 * G / 2, 4 * G, G, tv, tv],
+            true,
+            false,
+            false
+        )[3],
+        0x1fff_ffff
+    );
+    // 475-483: 0.25 GB + 2 GB free cuts the free page file to 2 GB - 0.25 GB - 1; an old
+    // binary sees the page file figures at most MAXLONG.
+    assert_eq!(
+        super::memstatus_wine::memory_status_dwords(
+            [G, G / 4, 3 * G, 2 * G, tv, tv],
+            true,
+            false,
+            true
+        )[2..4],
+        [0x7fff_ffff, 0x6fff_ffff]
+    );
+}
+
+/// GlobalMemoryStatusEx reports at least the guest's memory as physical memory (issue 457,
+/// addccde1): programs size their caches from ullTotalPhys/ullAvailPhys, and a figure below
+/// what they can allocate made them over- or under-commit. This is winapi's model, not a Wine
+/// value: Wine reports the host's memory, which is always at least the process's.
+#[test]
+fn global_memory_status_ex_covers_guest_memory() {
+    let mut ctx = context();
+    ctx.memory.write::<u32>(BUF, 64);
+    assert!(GlobalMemoryStatusEx(&mut ctx, BUF));
+    let ex = |i: u32| ctx.memory.read::<u64>(BUF + 8 + 8 * i);
+    let guest = runtime::guest_size() as u64;
+    assert!(
+        ex(0) >= guest,
+        "ullTotalPhys {} below the guest's {guest}",
+        ex(0)
+    );
+    assert!(ex(1) <= ex(0) && ex(3) <= ex(2));
+    assert!(ex(2) >= ex(0), "the commit limit covers physical memory");
+}

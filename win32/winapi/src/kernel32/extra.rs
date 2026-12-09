@@ -570,25 +570,6 @@ pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
     // 64-bit figures truncated (osversion.rs: the per-title version decides it).
     let os = super::osversion::reported(super::osversion::pe_os_version(ctx));
     let clamp = os.major >= 5 || os.platform == 1;
-    let dw = |v: u64| {
-        if clamp {
-            v.min(u32::MAX as u64) as u32
-        } else {
-            v as u32
-        }
-    };
-    let (mut tp, mut ap, mut tpf, mut apf, mut tv, mut av) = (
-        dw(tp),
-        dw(ap),
-        if clamp {
-            tpf.min(0xfff7_ffff) as u32
-        } else {
-            tpf as u32
-        },
-        dw(apf),
-        dw(tv),
-        dw(av),
-    );
     // The program's PE header (RtlImageNtHeader(GetModuleHandleW(0))).
     let base = super::lock().image_base;
     let rd16 = |ctx: &Context, a: u32| Ptr::<u16>::new(a).read(&ctx.memory);
@@ -599,21 +580,14 @@ pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
     let os_major = nt.and_then(|nt| rd16(ctx, nt.wrapping_add(0x18 + 0x28)));
     let subsys_major = nt.and_then(|nt| rd16(ctx, nt.wrapping_add(0x18 + 0x30)));
     const LARGE_ADDRESS_AWARE: u16 = 0x20;
-    const MAXLONG: u32 = 0x7fff_ffff;
-    if characteristics.is_none_or(|c| c & LARGE_ADDRESS_AWARE == 0) {
-        tp = tp.min(MAXLONG);
-        ap = ap.min(MAXLONG);
-        tv = tv.min(MAXLONG);
-        av = av.min(MAXLONG);
-    }
-    // (Wine adds the two DWORDs: the sum wraps, and a wrapped sum below 2 GB cuts nothing.)
-    if ap.wrapping_add(apf) >= 0x8000_0000 {
-        apf = (2u32 << 30).wrapping_sub(ap).wrapping_sub(1);
-    }
-    if subsys_major.is_some_and(|v| v < 4) || os_major.is_some_and(|v| v < 4) {
-        tpf = tpf.min(MAXLONG);
-        apf = apf.min(MAXLONG);
-    }
+    let laa = characteristics.is_some_and(|c| c & LARGE_ADDRESS_AWARE != 0);
+    let old_binary = subsys_major.is_some_and(|v| v < 4) || os_major.is_some_and(|v| v < 4);
+    let [tp, ap, tpf, apf, tv, av] = super::memstatus_wine::memory_status_dwords(
+        [tp, ap, tpf, apf, tv, av],
+        clamp,
+        laa,
+        old_binary,
+    );
     let vals = [32u32, load, tp, ap, tpf, apf, tv, av];
     let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &bytes) {
