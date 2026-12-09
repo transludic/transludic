@@ -542,7 +542,7 @@ lib.rs::irq16::index::ivt(&mutctx.memory)[vectorasusize] 1  # baseline
 lib.rs::ivt::unwrap::<[SegOfs]>::mut_from_prefix_with_elems(&mutmem.bytes,0x400).unwrap() 1  # memory is at least 1 MB, the IVT 1 KB
 lib.rs::load::arith::psp-1 1  # baseline
 lib.rs::load::arith::pspasu32*16+0x80 1  # baseline
-lib.rs::load::guest-mem::memory[segofs(environment_segment,0)..][..environment.len()] 1  # baseline
+lib.rs::load::slice::memory[segofs(environment_segment,0)..][..environment.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: baseline
 lib.rs::run_loop::arith::i+=1 1  # baseline
 lib.rs::with_bios::arith::segasu32*16+ofsasu32 1  # baseline
 services.rs::mem_name::arith::addr-0x400 1  # baseline

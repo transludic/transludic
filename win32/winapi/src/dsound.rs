@@ -1484,7 +1484,6 @@ fn enumerate(ctx: &mut Context, lpCallback: u32, lpContext: u32, wide: bool) -> 
     let empty = string(ctx, "");
     let name = string(ctx, DEVICE_NAME);
     let module = string(ctx, DEVICE_MODULE);
-    drop(string);
     let guid = put(ctx, &PLAYBACK_DEVICE);
     ctx.cpu.regs.esp = top.wrapping_sub(16);
     let callback = ctx.indirect32(lpCallback);

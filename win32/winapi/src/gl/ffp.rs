@@ -326,6 +326,7 @@ pub fn fragment(k: &PsKey) -> String {
                 },
                 "prev.a".into(),
             ),
+            #[allow(clippy::if_same_then_else)] // glcov fixing: GL_BLEND intensity alpha
             ENV_BLEND => (
                 if u.has_rgb {
                     format!("mix(prev.rgb, {env}.rgb, {t}.rgb)")

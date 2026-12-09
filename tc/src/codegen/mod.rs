@@ -774,17 +774,18 @@ impl<'a> CodeGen<'a> {
                 return Ok(());
             }
         }
-        if self.codegen_control_flow(instr) {
-        } else if sse() && self.codegen_sse(&instr.iced) {
+        // The first generator that handles the instruction emits it (in this order).
+        let handled = self.codegen_control_flow(instr)
             // SSE in 32-bit code stays untranslated unless tc --sse: its xmm registers live in
             // Context::cpu64, which only the x64 runtime has (other 32-bit programs keep the
             // data layout of a build without 64-bit support).
-        } else if self.codegen_math(&instr.iced) {
-        } else if self.codegen_string(&instr.iced) {
-        } else if self.codegen_misc(&instr.iced) {
-        } else if self.codegen_fpu(&instr.iced) {
-        } else if self.codegen_mmx(&instr.iced) {
-        } else {
+            || (sse() && self.codegen_sse(&instr.iced))
+            || self.codegen_math(&instr.iced)
+            || self.codegen_string(&instr.iced)
+            || self.codegen_misc(&instr.iced)
+            || self.codegen_fpu(&instr.iced)
+            || self.codegen_mmx(&instr.iced);
+        if !handled {
             anyhow::bail!("{:?} not implemented", instr.iced.mnemonic());
         }
         Ok(())

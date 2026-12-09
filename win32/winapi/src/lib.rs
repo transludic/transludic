@@ -158,10 +158,14 @@ pub mod xinput1_3;
 ///   d3dx9_41). Wine's spec files give the exports these DLLs share with d3dx9_27.spec the
 ///   same signatures; the later ones only add exports (D3DXPreprocessShader*,
 ///   D3DXGetShaderConstantTableEx, D3DXSHMultiply*, ...).
-/// - d3dx9_26 is not an alias: its IID_ID3DXEffect differs (d3dx9effect.h:202) and its
-///   ID3DXEffect vtable lacks SetRawValue.
+/// - d3dx9_26 -> d3dx9_27 too, though not alike in everything: its IID_ID3DXEffect differs
+///   (d3dx9effect.h:202) and its ID3DXEffect vtable lacks SetRawValue, 27's last method. Every
+///   other row gives 26 what it gives 27, so the module serves it and picks 26's effect
+///   interface itself, from the program's import directories (d3dx9_27/sdk.rs). No builtin is
+///   added: other programs' numbering is unchanged.
 pub const DLL_ALIASES: &[(&str, &str)] = &[
     ("sdl264", "sdl2"),
+    ("d3dx9_26", "d3dx9_27"),
     ("d3dx9_29", "d3dx9_27"),
     ("d3dx9_30", "d3dx9_27"),
     ("d3dx9_31", "d3dx9_27"),
@@ -288,6 +292,15 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // every d3dx9_27 importer gains these 27 and its later builtins shift. Only a separate DLL
     // name (as opengl32_core or d3d9_validator below) leaves other programs' numbers alone.
     ("d3dx9_27", d3dx9_27::ID3DXConstantTable::EXPORTS),
+    // d3dx9_27's ID3DXMesh, ID3DXFont, ID3DXLine, ID3DXRenderToSurface and ID3DXEffectPool (the
+    // objects of D3DXCreateMesh/Box/..., D3DXCreateFont*, D3DXCreateLine,
+    // D3DXCreateRenderToSurface, D3DXCreateEffectPool). As above, every d3dx9_27 importer gains
+    // these builtins.
+    ("d3dx9_27", d3dx9_27::ID3DXMesh::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXFont::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXLine::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXRenderToSurface::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXEffectPool::EXPORTS),
     // DirectPlay's and DirectPlayLobby's COM methods and class objects (dplayx.rs), last, so no
     // program's builtins renumber.
     ("dplayx", dplayx::IDirectPlay::EXPORTS),
