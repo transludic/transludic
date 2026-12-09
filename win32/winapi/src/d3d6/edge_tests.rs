@@ -214,6 +214,9 @@ fn palettized_primary_and_screen_palette() {
         concat!(module_path!(), "::palettized_primary_and_screen_palette"),
         || {
             let mut ctx = context();
+            // Releasing surfaces frees their memory: a process heap.
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
             let caps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX;
             assert_eq!(
                 surface_usage(caps, fmt::P8),
@@ -304,6 +307,58 @@ fn palettized_primary_and_screen_palette() {
                 [1, 2, 3, 0],
                 "the texture palette, as set"
             );
+            // A texture showing the screen's palette takes its new entries too (F5).
+            assert_eq!(IDirectDrawSurface4::SetPalette(&mut ctx, tex, pal), DD_OK);
+            ctx.memory.write::<[u8; 4]>(table, [9, 8, 7, 0]);
+            assert_eq!(
+                IDirectDrawPalette::SetEntries(&mut ctx, pal, 0, 0, 1, table),
+                DD_OK
+            );
+            assert_eq!(d3d9::lock().palettes[&0][0], [9, 8, 7, 0]);
+            assert_eq!(
+                d3d9::lock().screen_palette.clone().unwrap().0[0],
+                [9, 8, 7, 0xff]
+            );
+            // The screen's objects follow the primary chain (F4): a back buffer attached later
+            // is converted, one deleted isn't, and none are once the primary is gone.
+            let back2 = 0x3030;
+            put_object(
+                back2,
+                Kind::Surface,
+                d3d9::surface(64, 32, fmt::P8, 0, 0, 0),
+            );
+            lock().surfaces.insert(
+                back2,
+                Surf {
+                    refs: 1,
+                    caps: DDSCAPS_BACKBUFFER,
+                    width: 64,
+                    height: 32,
+                    format: fmt::P8,
+                    obj: back2,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                IDirectDrawSurface4::AddAttachedSurface(&mut ctx, primary, back2),
+                DD_OK
+            );
+            assert_eq!(
+                d3d9::lock().screen_palette.clone().unwrap().1,
+                vec![primary, back, back2]
+            );
+            assert_eq!(
+                IDirectDrawSurface4::DeleteAttachedSurface(&mut ctx, primary, 0, back2),
+                DD_OK
+            );
+            assert_eq!(
+                d3d9::lock().screen_palette.clone().unwrap().1,
+                vec![primary, back]
+            );
+            while lock().surfaces.contains_key(&primary) {
+                surface_release(&mut ctx, primary);
+            }
+            assert!(d3d9::lock().screen_palette.is_none());
         },
     );
 }

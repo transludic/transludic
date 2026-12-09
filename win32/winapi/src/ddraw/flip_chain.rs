@@ -2,6 +2,7 @@
 //! Flip chains made with AddAttachedSurface on IDirectDraw (version 1) surfaces: ported from
 //! Wine's dlls/ddraw/surface.c (ddraw_surface_attach_surface's flip branch,
 //! ddraw_surface_delete_attached_surface's flip branch, surface_update_backbuffer_count,
+//! ddraw_surface4_AddAttachedSurface's pairing rules,
 //! surface_attachable_for_flip and ddraw_surface_cleanup's detach loop). Kept whole in this file
 //! so it can be replaced as a unit; the Apache code calls it.
 //!
@@ -184,6 +185,25 @@ pub(super) fn detach_from_flip(ctx: &mut Context, s: &SurfRc, a: &SurfRc) -> DD 
     DD::OK
 }
 
+// provenance: wine-port dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface (LGPL-2.1-or-later)
+/// Wine: dlls/ddraw/surface.c ddraw_surface7_AddAttachedSurface (IDirectDrawSurface7 attaches
+/// only Z buffers) and ddraw_surface4_AddAttachedSurface (and 1-3, which call it): same-sized
+/// primary or offscreen-plain pairs, a Z buffer on a primary or 3D device surface, or a
+/// flip-chain attachment to a version-1 surface.
+pub(super) fn attach_allowed(sb: &Surface, ab: &Surface, v7: bool) -> bool {
+    if v7 {
+        return caps_has(ab, DDSCAPS::ZBUFFER);
+    }
+    let pos = DDSCAPS::PRIMARYSURFACE | DDSCAPS::OFFSCREENPLAIN;
+    if caps_has(sb, pos) && caps_has(ab, pos) {
+        return (sb.width, sb.height) == (ab.width, ab.height);
+    }
+    (caps_has(sb, DDSCAPS::PRIMARYSURFACE | DDSCAPS::_3DDEVICE) && caps_has(ab, DDSCAPS::ZBUFFER))
+        || (sb.dd_version == 1
+            && !caps_has(sb, DDSCAPS::ZBUFFER | DDSCAPS::TEXTURE | DDSCAPS::OVERLAY)
+            && attachable_for_flip(ab))
+}
+
 // provenance: wine-port dlls/ddraw/surface.c ddraw_surface_cleanup (LGPL-2.1-or-later)
 /// Wine: dlls/ddraw/surface.c ddraw_surface_cleanup: every surface after `surface` in its flip
 /// ring that AddAttachedSurface put there (not implicit, not a chain's start) is detached when
@@ -195,6 +215,10 @@ pub(crate) fn detach_flip_members(ctx: &mut Context, surface: &SurfRc) {
             b.primary.is_none() && !b.flip_chain_start && !Rc::ptr_eq(&n, surface)
         };
         if !detachable || detach_from_flip(ctx, surface, &n) != DD::OK {
+            break;
+        }
+        // A link detaching didn't change ends the walk (no endless loop, issue 689).
+        if complex_next(surface).is_some_and(|m| Rc::ptr_eq(&m, &n)) {
             break;
         }
     }

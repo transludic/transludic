@@ -1133,6 +1133,7 @@ pub mod IDirectDrawSurface4 {
             }
         }
         surface_release(ctx, a);
+        refresh_screen_objects();
         DD_OK
     }
 

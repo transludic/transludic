@@ -1828,8 +1828,6 @@ mod read_shader_tests {
 }
 
 // provenance: wine-informed dlls/wined3d/shader.c wined3d_shader_get_byte_code (LGPL-2.1-or-later)
-/// Copy `blob` to guest memory at `data` with its size in `*size` (GetFunction,
-/// GetDeclaration): null `data` asks for the size only.
 /// A shader's bytecode out (GetFunction). Wine: dlls/wined3d/shader.c
 /// wined3d_shader_get_byte_code: NULL `data` answers the size in *size; a *size smaller than
 /// the bytecode is D3DERR_INVALIDCALL with nothing written (not D3DERR_MOREDATA, despite MSDN);

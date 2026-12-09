@@ -14,7 +14,7 @@ use crate::{
     ddraw::{
         DD, Surface,
         ddraw::{SurfIface, surface_addref, surface_iface, surface_of},
-        flip_chain::{attach_for_flip, attachable_for_flip, detach_from_flip},
+        flip_chain::{attach_allowed, attach_for_flip, attachable_for_flip, detach_from_flip},
         methods::{get_u32, put_u32, read_desc_any},
         state,
         types::*,
@@ -1583,7 +1583,7 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
     DD::OK
 }
 
-// provenance: wine-port dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_attach_surface
 /// IDirectDrawSurface*::AddAttachedSurface. Wine: dlls/ddraw/surface.c
 /// ddraw_surface7_AddAttachedSurface (IDirectDrawSurface7 attaches only Z buffers),
 /// ddraw_surface4_AddAttachedSurface's rules (two primary or offscreen plain surfaces of the
@@ -1596,30 +1596,9 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     let Some((a, _)) = surface_of(attach) else {
         return DD::ERR_INVALIDPARAMS;
     };
-    if iface == SurfIface::V7 && !caps_has(&a.borrow(), DDSCAPS::ZBUFFER) {
+    // Which pairs the interface takes (Wine's ported checks, flip_chain.rs).
+    if !attach_allowed(&s.borrow(), &a.borrow(), iface == SurfIface::V7) {
         return DD::ERR_CANNOTATTACHSURFACE;
-    }
-    let pos = DDSCAPS::PRIMARYSURFACE | DDSCAPS::OFFSCREENPLAIN;
-    {
-        let (sb, ab) = (s.borrow(), a.borrow());
-        // Wine: ddraw_surface4_AddAttachedSurface (and 1-3, which call it) takes same-sized
-        // primary or offscreen-plain pairs, a Z buffer on a primary or 3D device surface, or a
-        // flip-chain attachment to a version-1 surface; ddraw_surface7_AddAttachedSurface any
-        // Z buffer (checked above).
-        if iface != SurfIface::V7 {
-            if caps_has(&sb, pos) && caps_has(&ab, pos) {
-                if (sb.width, sb.height) != (ab.width, ab.height) {
-                    return DD::ERR_CANNOTATTACHSURFACE;
-                }
-            } else if (!caps_has(&sb, DDSCAPS::PRIMARYSURFACE | DDSCAPS::_3DDEVICE)
-                || !caps_has(&ab, DDSCAPS::ZBUFFER))
-                && !(sb.dd_version == 1
-                    && !caps_has(&sb, DDSCAPS::ZBUFFER | DDSCAPS::TEXTURE | DDSCAPS::OVERLAY)
-                    && attachable_for_flip(&ab))
-            {
-                return DD::ERR_CANNOTATTACHSURFACE;
-            }
-        }
     }
     // Wine: ddraw_surface_attach_surface.
     if Rc::ptr_eq(&s, &a) {

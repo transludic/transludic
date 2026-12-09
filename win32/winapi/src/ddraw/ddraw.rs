@@ -711,6 +711,11 @@ pub fn create_surface_chain(
             });
         }
     }
+    // Wine: dlls/ddraw/surface.c ddraw_surface_create: the front of a flip chain is its start
+    // (is_flip_chain_start), which DeleteAttachedSurface refuses to detach (issue 689).
+    if desc.dwFlags.contains(DDSD::BACKBUFFERCOUNT) {
+        root.borrow_mut().flip_chain_start = true;
+    }
     let mut last = root.clone();
     for i in 0..back_count {
         let Some(addr) = new_surface_iface(ctx, iface) else {

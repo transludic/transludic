@@ -1180,6 +1180,8 @@ fn z_buffer_attaches_to_3d_device_surface() {
 /// An 8-bit surface showing a palette of fewer than 256 entries (SetPalette takes a 2-bit
 /// palette on it, as Wine's ddraw_surface_set_palette does): an index past the palette's end
 /// shows wined3d's 256-entry table (black, 255 white), not a panic.
+// provenance: wine-informed dlls/wined3d/palette.c wined3d_palette_set_entries (the 200 and 255
+// values are read from Wine's source: its 256-entry table, not recorded from a Wine run)
 #[test]
 fn short_palette_on_8_bit_surface() {
     in_own_process(
@@ -1223,7 +1225,9 @@ fn short_palette_on_8_bit_surface() {
     );
 }
 
-// provenance: wine-data dlls/ddraw/tests/ddraw7.c test_getdc (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/ddraw/tests/ddraw7.c test_getdc, dlls/ddraw/surface.c ddraw_texture_init
+// (the walk is test_getdc's; the caps2 values and the NOTFOUND after three levels are read from
+// Wine's source, not recorded from a Wine run)
 /// A cube map's faces as Wine's ddraw_texture_init makes them, and as ddraw7.c test_getdc
 /// walks them (GetAttachedSurface with {COMPLEX, CUBEMAP_NEGATIVEZ} from the root, then from
 /// that face): the root is the positive X face (CUBEMAP | POSITIVEX, ALLFACES cleared), each
@@ -1478,6 +1482,63 @@ fn primary_flip_chain_attachment_as_wine() {
             assert_eq!(caps(ctx, bb2), (DEV3D, 0));
             // Flip works on the chain throughout.
             assert_eq!(IDirectDrawSurface::Flip(ctx, s1, 0, 1), DD::OK);
+        },
+    );
+}
+
+// provenance: wine-data tools/wineprobe/ddraw_flip.c (values recorded under Wine 12)
+/// A CreateSurface flip chain's front is its start (Wine's is_flip_chain_start, issue 689):
+/// DeleteAttachedSurface of the front from the last back buffer is refused and changes
+/// nothing; over-releasing the last back buffer ends (no endless detach loop).
+#[test]
+fn created_chain_front_is_its_start() {
+    in_own_process(
+        concat!(module_path!(), "::created_chain_front_is_its_start"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let _ = DirectDrawCreate(ctx, 0, OUT, 0);
+            let dd = rd(ctx, OUT);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, HWND, 0x11),
+                DD::OK
+            );
+            fill(ctx, DESC, 108, 0);
+            wr(ctx, DESC, 108);
+            wr(ctx, DESC + 4, 0x1 | 0x20);
+            wr(ctx, DESC + 20, 2);
+            wr(ctx, DESC + 104, 0x200 | 0x8 | 0x10);
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            let front = rd(ctx, OUT);
+            let next = |ctx: &mut Context, s: u32| {
+                wr(ctx, CAPS, 0x10);
+                assert_eq!(
+                    IDirectDrawSurface::GetAttachedSurface(ctx, s, CAPS, OUT),
+                    DD::OK
+                );
+                rd(ctx, OUT)
+            };
+            let bb1 = next(ctx, front);
+            let bb2 = next(ctx, bb1);
+            let caps = |ctx: &mut Context, s: u32| {
+                fill(ctx, DESC, 108, 0);
+                wr(ctx, DESC, 108);
+                assert_eq!(IDirectDrawSurface::GetSurfaceDesc(ctx, s, DESC), DD::OK);
+                (rd(ctx, DESC + 104) & 0x823c, rd(ctx, DESC + 20))
+            };
+            let before = (caps(ctx, front), caps(ctx, bb2));
+            assert_eq!(
+                IDirectDrawSurface::DeleteAttachedSurface(ctx, bb2, 0, front),
+                DD::ERR_CANNOTDETACHSURFACE
+            );
+            assert_eq!((caps(ctx, front), caps(ctx, bb2)), before);
+            assert_eq!(before.0, (0x200 | 0x8 | 0x10 | 0x20 | 0x8000, 2));
+            assert_eq!(IDirectDrawSurface::Flip(ctx, front, 0, 1), DD::OK);
+            // Over-releasing the last back buffer returns.
+            for _ in 0..4 {
+                IDirectDrawSurface::Release(ctx, bb2);
+            }
+            IDirectDrawSurface::Release(ctx, bb1);
         },
     );
 }

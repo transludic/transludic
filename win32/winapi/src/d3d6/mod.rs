@@ -873,6 +873,8 @@ fn free_surface(ctx: &mut Context, this: u32) {
     for a in release {
         surface_release(ctx, a);
     }
+    // A back buffer gone from the primary chain: the screen palette converts what is left.
+    refresh_screen_objects();
 }
 
 pub fn surf(this: u32) -> Option<Surf> {
@@ -1212,13 +1214,6 @@ pub fn present(ctx: &mut Context, rt: u32) {
     d3d9::frame_done(ctx);
 }
 
-/// The screen palette (the primary's, `entries`) changed or was attached: palettized surfaces
-/// are shown through it from now on, and the front buffer is shown again in its colors, as
-/// Wine's palette SetEntries and SetPalette do (ddraw_surface_update_frontbuffer). Here Flip
-/// shows the back buffer rather than swapping (`present`): a flipping chain's new colors show
-/// at its next Flip; a front buffer drawn into directly (the Dark Engine's menus) is shown
-/// again through `primary_written`, at most as often as its writes are. The screen has no
-/// alpha: peFlags are flags there (PC_NOCOLLAPSE...), so the entries are made opaque.
 /// The primary chain's d3d9 objects, the ones the screen palette converts.
 fn screen_objects() -> Vec<u32> {
     let primary = lock().primary;
@@ -1254,6 +1249,13 @@ pub fn refresh_screen_objects() {
     backend::set_screen_palette(&entries, &objs);
 }
 
+/// The screen palette (the primary's, `entries`) changed or was attached: palettized surfaces
+/// are shown through it from now on, and the front buffer is shown again in its colors, as
+/// Wine's palette SetEntries and SetPalette do (ddraw_surface_update_frontbuffer). Here Flip
+/// shows the back buffer rather than swapping (`present`): a flipping chain's new colors show
+/// at its next Flip; a front buffer drawn into directly (the Dark Engine's menus) is shown
+/// again through `primary_written`, at most as often as its writes are. The screen has no
+/// alpha: peFlags are flags there (PC_NOCOLLAPSE...), so the entries are made opaque.
 pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
     let mut opaque = *entries;
     for e in opaque.iter_mut() {
