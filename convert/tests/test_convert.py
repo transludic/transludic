@@ -297,7 +297,7 @@ class Gate(unittest.TestCase):
     """The gate's stamp: written only on a pass, tied to its inputs; wasm refuses a translation
     made under other inputs."""
 
-    def test_wasm_refuses_without_a_matching_stamp(self):
+    def test_wasm_refuses_without_a_matching_stamp(self):  # (a DOS recipe: no gate, but the stamp still binds)
         with tempfile.TemporaryDirectory() as root:
             repo, work = os.path.join(root, "repo"), os.path.join(root, "work")
             os.makedirs(os.path.join(repo, "out", "t"))
@@ -315,31 +315,197 @@ class Gate(unittest.TestCase):
             finally:
                 convert.REPO = real
 
-    def test_stamp_follows_the_inputs(self):
+    def gate_fixture(self, root):
+        rdir = os.path.join(root, "recipe")
+        os.makedirs(rdir)
+        with open(os.path.join(rdir, "g.layout"), "w") as f:
+            f.write("C:\\G.EXE\n")
+        r = plain_recipe(**{"platform": "win32", "_dir": rdir, "translate.layout": "g.layout", "tree.root": ""})
+        work = os.path.join(root, "work")
+        os.makedirs(os.path.join(work, "gate"))
+        os.makedirs(os.path.join(work, "c"))
+        with open(os.path.join(work, "c", "G.EXE"), "wb") as f:
+            f.write(b"MZ one")
+        tc = os.path.join(root, "tc")
+        with open(tc, "wb") as f:
+            f.write(b"tc v1")
+        return r, rdir, work, tc
+
+    def test_stamp_follows_the_real_inputs(self):
+        """Each source the verdict depends on, changed after a pass, makes the stamp stale: the
+        recipe's keys (not the work copies stage_gate refreshes), its .entries and .layer files,
+        translate.env, the staged modules, the tc binary and winapi."""
         with tempfile.TemporaryDirectory() as root:
-            rdir = os.path.join(root, "recipe")
-            os.makedirs(rdir)
-            with open(os.path.join(rdir, "g.layout"), "w") as f:
-                f.write("C:\\G.EXE\n")
-            r = plain_recipe(**{"platform": "win32", "_dir": rdir, "translate.layout": "g.layout", "tree.root": ""})
-            work = os.path.join(root, "work")
-            os.makedirs(os.path.join(work, "gate"))
-            real = convert.winapi_functions
+            r, rdir, work, tc = self.gate_fixture(root)
+            real = (convert.winapi_functions, convert.tc_binary)
             try:
                 convert.winapi_functions = lambda: "kernel32::A\n"
-                a = convert.gate_inputs(r, work)
+                convert.tc_binary = lambda: tc
+
+                def passed_now():
+                    with open(os.path.join(work, "gate", "passed"), "w") as f:
+                        f.write(convert.gate_inputs(r, work) + "\n")
+                    self.assertTrue(convert.gate_passed(r, work))
+
+                def changes(fn, what):
+                    passed_now()
+                    fn()
+                    self.assertFalse(convert.gate_passed(r, work), what)
+
+                def put(path, data):
+                    with open(path, "wb") as f:
+                        f.write(data)
+
                 self.assertFalse(convert.gate_passed(r, work))
-                with open(os.path.join(work, "gate", "passed"), "w") as f:
-                    f.write(a + "\n")
+                changes(lambda: put(os.path.join(rdir, "imports.accepted"), b"gpa:X  # why\n"), "the recipe's accepted keys")
+                changes(lambda: put(os.path.join(rdir, "imports.observed"), b"gpa:Y\n"), "the recipe's observed keys")
+                changes(lambda: put(os.path.join(rdir, "g.entries"), b"401000\n"), "an entries file")
+                os.makedirs(os.path.join(rdir, "keys"))
+                r["translate"]["accepted"] = "keys/accepted.txt"
+                changes(lambda: put(os.path.join(rdir, "keys", "accepted.txt"), b"gpa:Z  # why\n"), "accepted keys in a subdirectory")
+                changes(lambda: put(os.path.join(rdir, "x.layer"), b"module k winapi::k\n"), "a layer file")
+                changes(lambda: r["translate"].__setitem__("env", {"TC_HOOK": "0x401000"}), "translate.env")
+                changes(lambda: put(os.path.join(work, "c", "G.EXE"), b"MZ two"), "a staged module")
+                changes(lambda: put(tc, b"tc v2"), "the tc binary")
+                changes(lambda: setattr(convert, "winapi_functions", lambda: "kernel32::A\nkernel32::B\n"), "winapi")
+                # The work copies alone don't count: changing one leaves the stamp as it was.
+                passed_now()
+                put(os.path.join(work, "gate", "imports.accepted"), b"stale copy\n")
                 self.assertTrue(convert.gate_passed(r, work))
-                convert.winapi_functions = lambda: "kernel32::A\nkernel32::B\n"  # winapi changed
-                self.assertFalse(convert.gate_passed(r, work))
-                convert.winapi_functions = lambda: "kernel32::A\n"
-                with open(os.path.join(work, "gate", "imports.accepted"), "w") as f:
-                    f.write("gpa:X  # why\n")  # the keys changed
-                self.assertFalse(convert.gate_passed(r, work))
             finally:
-                convert.winapi_functions = real
+                convert.winapi_functions, convert.tc_binary = real
+
+    def test_stage_gate_drops_work_copies_the_recipe_no_longer_has(self):
+        with tempfile.TemporaryDirectory() as root:
+            r, rdir, work, tc = self.gate_fixture(root)
+            with open(os.path.join(rdir, "imports.accepted"), "w") as f:
+                f.write("gpa:X  # why\n")
+            for n in ("imports.observed", "imports.pending"):
+                with open(os.path.join(work, "gate", n), "w") as f:
+                    f.write("stale\n")
+            calls = []
+            real = (convert.winapi_functions, convert.tc_binary, convert.run)
+            try:
+                convert.winapi_functions = lambda: "kernel32::A\n"
+                convert.tc_binary = lambda: tc
+                convert.run = lambda cmd, env=None, **kw: calls.append(env)
+                os.environ["IMPORT_GATE"] = "accept"
+                convert.stage_gate(r, work)
+            finally:
+                convert.winapi_functions, convert.tc_binary, convert.run = real
+                os.environ.pop("IMPORT_GATE", None)
+            self.assertFalse(os.path.exists(os.path.join(work, "gate", "imports.observed")))
+            self.assertFalse(os.path.exists(os.path.join(work, "gate", "imports.pending")))
+            self.assertEqual(open(os.path.join(work, "gate", "imports.accepted")).read(), "gpa:X  # why\n")
+            self.assertNotIn("IMPORT_GATE", calls[0])
+            self.assertEqual(calls[0]["GATE_FRESH"], "1")
+
+
+class Package(unittest.TestCase):
+    def test_pending_keys_refuse_packaging_unless_allowed(self):
+        with tempfile.TemporaryDirectory() as root:
+            work = os.path.join(root, "work")
+            for d in ("page", "exe/t_prog", "gate", "c/GAME"):
+                os.makedirs(os.path.join(work, d))
+            with open(os.path.join(work, "page", "index.html"), "w") as f:
+                f.write("<html></html>")
+            for n in ("t_prog_bg.wasm", "t_prog.js"):
+                with open(os.path.join(work, "exe", "t_prog", n), "wb") as f:
+                    f.write(b"x")
+            with open(os.path.join(work, "gate", "imports.pending"), "w") as f:
+                f.write("# header\nkernel32!Foo\n")
+            r = plain_recipe()
+            with self.assertRaises(SystemExit):
+                convert.stage_package(r, work)
+            convert.stage_package(r, work, allow_pending=True)
+            self.assertTrue(os.path.isfile(os.path.join(work, "site", "data", "t-index.json")))
+
+
+class RecipeFiles(unittest.TestCase):
+    """Layout keyword lines and the recipe's own files: no links, nothing outside the recipe."""
+
+    def recipe(self, root, layout):
+        rdir = os.path.join(root, "recipe")
+        os.makedirs(rdir, exist_ok=True)
+        with open(os.path.join(rdir, "g.layout"), "w") as f:
+            f.write(layout)
+        with open(os.path.join(rdir, "recipe.toml"), "w") as f:
+            f.write('id = "t"\nplatform = "win32"\n[source]\nfile = "s.zip"\nsha256 = "' + "0" * 64 + '"\n'
+                    '[tree]\nroot = ""\n[tree.files]\n"G.EXE" = "' + "0" * 64 + '"\n'
+                    '[translate]\nlayout = "g.layout"\nprog = "t_prog"\n[page]\ntree = "t"\n')
+        return rdir
+
+    def test_layout_keyword_lines(self):
+        with tempfile.TemporaryDirectory() as root:
+            work = os.path.join(root, "work")
+            os.makedirs(work)
+            ok = "exe_base 0x400000\ndynamic ddraw\ncrt msvcr71.dll\nlayer g.layer\nC:\\G.EXE\n"
+            rdir = self.recipe(root, ok)
+            with open(os.path.join(rdir, "g.layer"), "w") as f:
+                f.write("module k winapi::k\n")
+            convert.layout_for(convert.load_recipe(rdir), work)
+            for bad in ("layer /etc/passwd\n", "layer ../x.layer\n", "layer missing.layer\n", "crt ../../x.dll\n",
+                        "dynamic /tmp/x\n", "exe_base nowhere\n", "layer a.layer b.layer\n", "C:\\G.EXE extra words\n"):
+                with self.subTest(line=bad):
+                    with open(os.path.join(rdir, "g.layout"), "w") as f:
+                        f.write(bad + "C:\\G.EXE\n")
+                    with self.assertRaises(SystemExit):
+                        convert.layout_for(convert.load_recipe(rdir), work)
+
+    def test_links_in_recipes_are_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            rdir = self.recipe(root, "C:\\G.EXE\n")
+            os.remove(os.path.join(rdir, "g.layout"))
+            os.symlink("/etc/hostname", os.path.join(rdir, "g.layout"))
+            with self.assertRaises(SystemExit):
+                convert.load_recipe(rdir)
+        with tempfile.TemporaryDirectory() as root:
+            rdir = self.recipe(root, "C:\\G.EXE\n")
+            os.symlink(rdir, os.path.join(root, "linked"))
+            with self.assertRaises(SystemExit):
+                convert.load_recipe(os.path.join(root, "linked"))
+
+    def test_recipe_under_a_linked_parent(self):
+        """Links above the recipe's directory are the machine's (FreeBSD's /home, macOS's /tmp)."""
+        with tempfile.TemporaryDirectory() as root:
+            real = os.path.join(root, "real")
+            os.makedirs(real)
+            rdir = self.recipe(real, "exe_base 0x400000\nlayer g.layer\nC:\\G.EXE\n")
+            with open(os.path.join(rdir, "g.layer"), "w") as f:
+                f.write("module k winapi::k\n")
+            os.symlink(real, os.path.join(root, "home"))
+            r = convert.load_recipe(os.path.join(root, "home", "recipe"))
+            work = os.path.join(root, "home", "work")
+            os.makedirs(work)
+            convert.layout_for(r, work)
+            self.assertTrue(convert.recipe_file(r, "g.layer", "layer"))
+
+    def test_under_a_linked_tmpdir(self):
+        """The file-handling tests again, with TMPDIR itself behind a symbolic link."""
+        if os.environ.get("CONVERT_TEST_LINKED_TMP"):
+            self.skipTest("already the linked run")
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "real"))
+            os.symlink(os.path.join(root, "real"), os.path.join(root, "tmp"))
+            env = dict(os.environ, TMPDIR=os.path.join(root, "tmp"), CONVERT_TEST_LINKED_TMP="1")
+            r = subprocess.run([sys.executable, "-m", "unittest", "test_convert.Stages", "test_convert.RecipeFiles",
+                                "test_convert.Win32Translate", "test_convert.Gate"],
+                               cwd=HERE, env=env, capture_output=True, text=True, timeout=300)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+
+    def test_work_directory_must_be_new_or_ours(self):
+        with tempfile.TemporaryDirectory() as root:
+            mine = os.path.join(root, "mine")
+            os.makedirs(mine)
+            with open(os.path.join(mine, "notes.txt"), "w") as f:
+                f.write("the user's own file\n")
+            with self.assertRaises(SystemExit):
+                convert.mark_work(mine)
+            self.assertFalse(os.path.exists(os.path.join(mine, ".gitignore")))
+            fresh = os.path.join(root, "fresh")
+            convert.mark_work(fresh)
+            convert.mark_work(fresh)  # its own work directory again: fine
+            self.assertTrue(os.path.isfile(os.path.join(fresh, convert.WORK_MARKER)))
 
 
 class Serve(unittest.TestCase):

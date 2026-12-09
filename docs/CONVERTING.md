@@ -71,9 +71,32 @@ The example is Duke Nukem 3D's shareware episode, whose licence lets it be passe
 To run only some stages, use `--from` and `--to`, e.g. `--from page` after changing the page. Each
 stage's output stays in the work directory: `./utsushi-work/<recipe id>/` by default, or `--work DIR`,
 or `UTSUSHI_WORK=DIR`. That directory holds the game's files and everything made from them, so
-convert.py marks it and writes a `.gitignore` into it (git ignores it wherever it is), and
-`convert/leak_check.py` refuses any file from it. The translated crates under `out/<recipe id>/`
-are marked and ignored the same way. Keep work directories out of anything you publish.
+convert.py writes a `.gitignore` into it, so git ignores it wherever it is, and the translated
+crates under `out/<recipe id>/` get one too. That only keeps them out of `git add`: a forced add, a
+copy, or an archive of the folder still carries the game. `convert/leak_check.py` refuses what it
+can recognise:
+- anything in a directory named `utsushi-work`, and anything under an `out/` directory that isn't
+  one of the project's own programs (`convert/leak_allow.sha256` lists them);
+- files a recipe in this repository lists by hash, also inside zip, tar, gzip, bzip2 and xz
+  files nested up to 4 deep, and when embedded in source files as byte arrays, `\x` escapes,
+  base64 (also wrapped over lines) or hex (also `0x`-prefixed);
+- WebAssembly modules and executables (but the project's own, pinned by path and hash), files with
+  common game-data extensions, and symbolic links.
+
+### Limits of the leak check
+
+It is a safety net, not a guarantee. It does not catch:
+- a work directory given another name with `--work` and placed inside the repository;
+- a game's file that no recipe in this repository lists by hash, unless its form gives it away
+  (an executable, a wasm module, a game-data extension);
+- a file changed in any way, or cut into pieces, since it matches whole files by hash;
+- 7z, zstd, lzma-alone and RAR archives, encrypted zip members, and nesting deeper than 4;
+- data embedded in forms other than those above (e.g. base64 split across string fragments of
+  different lengths, or other encodings);
+- Git LFS pointers, whose content is stored outside the repository.
+
+Give a work directory of another name a place outside the repository, and keep every work
+directory out of anything you publish.
 
 The end of a successful run looks like this:
 
@@ -113,7 +136,8 @@ licence note above before putting it anywhere other people can reach.
 | `convert/import_gate.sh`, `convert/import_gate.py`, `convert/winapi_have.py` | the import gate (Windows programs) |
 | `convert/translate_program.sh` | translates a Windows program's exe and DLLs (a tc layout) into crates |
 | `convert/web_index.py` | the page's index of the game's files |
-| `convert/leak_check.py`, `convert/check.sh` | the repository's leak check and the tooling's tests (CI) |
+| `convert/leak_check.py`, `convert/leak_allow.sha256`, `convert/check.sh` | the repository's leak check, the project's own executables it allows (by hash), and the tooling's tests |
+| `convert/ci/` | a GitHub Actions workflow for `convert/check.sh`, not enabled (`convert/ci/NOTE.md`) |
 | `recipes/<id>/` | one game's recipe: data only |
 
 Settings are read as `UTSUSHI_<NAME>`, with `THESEUS_<NAME>`, the project's earlier name, as a
@@ -133,6 +157,15 @@ recipe, and it does not belong in the shared engine crates. A recipe names a hoo
 proposal is a crate per game under `games/<id>/`, linked by the program crate when the recipe asks
 for it. Every game must still run without its hooks, perhaps slower or rougher.
 
+## Recipes you run are trusted
+
+A recipe is data, but it decides which files are copied where, which addresses tc hooks, and
+which settings the game gets. convert.py checks what it can: recipe paths must be plain relative
+paths inside the recipe and the work directory, recipes may not contain symbolic links, and tc's
+settings and flags come from a short allow-list. It still runs the translator and the compiler on
+what the recipe describes, so only run recipes from this repository or from people you trust,
+and read a recipe before running it.
+
 ## When it fails
 
 - **`check` lists something missing:** install it. wasm-bindgen must be exactly the version in
@@ -144,6 +177,11 @@ for it. Every game must still run without its hooks, perhaps slower or rougher.
   lists them with the call chain that reaches each. Either implement them (in `win32/winapi`, checked
   against Wine's behaviour), or, after reading the call path, accept each in the recipe's
   `imports.accepted` with a `# why`.
+- **`package` refuses: import-gate keys are still pending.** A Windows program's first conversion
+  may let through functions that are reached only in theory (through a function pointer) as
+  *pending*. They must be resolved like any other key before the result counts. To try the game on
+  your own machine anyway, add `--allow-pending`: the site is built with a warning, and the game
+  may stop when it reaches one of them.
 - **The game stops in the browser:** the page's console shows `THESEUS_FAIL` lines with the reason.
 
 To check the tooling itself, run `convert/check.sh`. It needs no game files.

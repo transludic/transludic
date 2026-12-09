@@ -89,11 +89,45 @@ def run(cmd, cwd=REPO, env=None, check=True):
     return r.returncode
 
 
+def no_symlinks(path, top, what):
+    """Refuse a path with a symbolic link among its components below top (the recipe's directory:
+    a link there could point anywhere on the machine). Links above top are the machine's own
+    layout (FreeBSD's /home, macOS's /tmp and /var) and are fine."""
+    p, top = os.path.abspath(path), os.path.abspath(top)
+    while p != top:
+        if os.path.islink(p):
+            die(f"{what}: {p} is a symbolic link: recipes may not contain links")
+        parent = os.path.dirname(p)
+        if parent == p:
+            die(f"{what}: {path} isn't inside the recipe's directory {top}")
+        p = parent
+
+
+def recipe_file(r, rel, what):
+    """A file of the recipe, by its plain relative path: inside the recipe's directory, with no
+    symbolic link on the way. None if it doesn't exist."""
+    p = os.path.join(r["_dir"], *rel_parts(rel, what))
+    if not os.path.lexists(p):
+        return None
+    no_symlinks(p, r["_dir"], what)
+    if os.path.commonpath([os.path.realpath(p), os.path.realpath(r["_dir"])]) != os.path.realpath(r["_dir"]):
+        die(f"{what}: {rel!r} is outside the recipe's directory")
+    return p if os.path.isfile(p) else None
+
+
 def load_recipe(arg):
     d = arg if os.path.isdir(arg) else os.path.join(REPO, "recipes", arg)
     path = os.path.join(d, "recipe.toml")
     if not os.path.isfile(path):
         die(f"no recipe at {path}")
+    # The recipe's own directory, and everything in it, must be real files: no links (below, the
+    # repository's own path may contain links; the recipe directory itself may not be one).
+    for dp, dns, fns in os.walk(d):
+        for n in dns + fns:
+            if os.path.islink(os.path.join(dp, n)):
+                die(f"recipe: {os.path.join(dp, n)} is a symbolic link: recipes may not contain links")
+    if os.path.islink(d.rstrip("/")):
+        die(f"recipe: {d} is a symbolic link")
     with open(path, "rb") as f:
         r = tomllib.load(f)
     r["_dir"] = os.path.abspath(d)
@@ -185,7 +219,11 @@ WORK_MARKER = ".utsushi-work"
 
 
 def mark_work(work):
-    """Create the work directory, marked, and ignored by git wherever it sits (its own .gitignore)."""
+    """Create the work directory, marked, and ignored by git wherever it sits (its own .gitignore).
+    An existing directory that isn't one (no marker) and holds anything is refused: its own files
+    would end up ignored by git, and the stages replace what they write there."""
+    if os.path.isdir(work) and os.listdir(work) and not os.path.isfile(os.path.join(work, WORK_MARKER)):
+        die(f"{work} isn't empty and isn't a convert.py work directory: give --work a new or empty directory")
     os.makedirs(work, exist_ok=True)
     for name, text in ((WORK_MARKER, "a convert/convert.py work directory: a game's files; never commit it\n"), (".gitignore", "*\n")):
         p = os.path.join(work, name)
@@ -362,9 +400,9 @@ def stage_tree(r, work):
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copyfile(found[h], dst)
     for name, rel in tree.get("add", {}).items():
-        src = safe_join(r["_dir"], rel)
+        src = recipe_file(r, rel, "tree.add")
         dst = safe_join(root, name)
-        if not src or not os.path.isfile(src) or not dst:
+        if not src or not dst:
             die(f"recipe file {rel!r} for {name!r} is missing")
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copyfile(src, dst)
@@ -493,8 +531,8 @@ def stage_translate(r, work):
             die(f"no {t['exe']} in the staged tree: run the stage stage")
         entries = []
         if t.get("entries"):
-            ef = safe_join(r["_dir"], t["entries"])
-            if not ef or not os.path.isfile(ef):
+            ef = recipe_file(r, t["entries"], "translate.entries")
+            if not ef:
                 die(f"recipe: translate.entries {t['entries']!r} is missing")
             entries = ["--entry-points-file", ef]
         crate = f"{prefix}_exe"
@@ -538,20 +576,37 @@ def stage_translate(r, work):
     print(f"program crate: {out_rel}/prog ({prog})")
 
 
+# The layout's keyword lines a recipe may use, with their argument's form.
+LAYOUT_WORDS = {"dynamic": r"[A-Za-z0-9_]+(\.dll)?", "crt": r"[A-Za-z0-9_]+(\.dll)?", "exe_base": r"0x[0-9a-fA-F]{1,8}",
+                "layer": r"[A-Za-z0-9_-]+\.layer"}
+LAYOUT_HELP = {"dynamic": "a DLL name", "crt": "a DLL name", "exe_base": "a hex address", "layer": "a .layer file of the recipe, by name"}
+
+
 def layout_for(r, work):
     """A Windows program's layout (tc --layout): the recipe's, with its paths (relative to C:\\)
     resolved into the staged tree, written to <work>/<id>.layout."""
     t = r["translate"]
-    src = safe_join(r["_dir"], t.get("layout", ""))
-    if not src or not os.path.isfile(src):
+    if not t.get("layout"):
         die("a win32 recipe needs translate.layout")
+    src = recipe_file(r, t["layout"], "translate.layout")
+    if not src:
+        die(f"recipe: translate.layout {t['layout']!r} is missing")
     c = os.path.join(work, "c")
     lines = []
     for line in open(src):
         body, _, comment = line.partition("#")
         f = body.split()
-        if f and f[0] not in ("dynamic", "exe_base", "layer", "crt", "module"):
+        if f and f[0] in LAYOUT_WORDS:
+            # A keyword line: its argument is checked (tc reads "layer <file>" from the layout's
+            # directory, and an absolute path from anywhere; the others are names or numbers).
+            if len(f) != 2 or not re.fullmatch(LAYOUT_WORDS[f[0]], f[1]):
+                die(f"recipe layout: {f[0]} line not allowed: {line.strip()} ({f[0]} takes {LAYOUT_HELP[f[0]]})")
+            if f[0] == "layer" and not recipe_file(r, f[1], "layout layer"):
+                die(f"recipe layout: layer file {f[1]!r} isn't in the recipe")
+        elif f:
             # "C:\\dir\\name.dll" (or "<anything> C:\\dir\\name.dll"): the module at that path.
+            if len(f) > 3 or (len(f) == 3 and f[2] != "smc"):
+                die(f"recipe layout: module line not allowed: {line.strip()}")
             win = f[0] if len(f) == 1 else f[1]
             if not win.upper().startswith("C:\\"):
                 die(f"layout line without a C:\\ path: {line.strip()}")
@@ -567,9 +622,9 @@ def layout_for(r, work):
         write(path, text)
     # The recipe's <stem>.entries and .layer files go beside the layout, where tc and
     # translate_program.sh look for them.
-    for n in os.listdir(r["_dir"]):
+    for n in sorted(os.listdir(r["_dir"])):
         if n.endswith((".entries", ".layer")):
-            shutil.copyfile(os.path.join(r["_dir"], n), os.path.join(work, n))
+            shutil.copyfile(recipe_file(r, n, "recipe file"), os.path.join(work, n))
     return path
 
 
@@ -584,19 +639,43 @@ def winapi_functions():
 
 
 def gate_inputs(r, work):
-    """A hash of everything the gate's verdict depends on: the layout, the accepted, pending and
-    observed keys, tc's flags and winapi's function list. A DOS program has no gate: "dos"."""
+    """A hash of everything the gate's verdict depends on, read from the sources (never from the
+    copies stage_gate makes): the recipe's layout, its .layer and .entries files, its accepted,
+    pending and observed keys, translate.flags and translate.env; the staged module files the
+    layout names; the first build's own imports.pending (the gate's record, when the recipe has
+    none); the tc binary; and winapi's function list. A DOS program has no gate: "dos"."""
     if r["platform"] == "dos":
         return "dos"
     h = hashlib.sha256()
+
+    def add(label, data):
+        h.update(label.encode() + b"\0" + (data if data is not None else b"<none>") + b"\0")
+
+    def read(path):
+        if path is None or not os.path.isfile(path):
+            return None
+        with open(path, "rb") as f:
+            return f.read()
+
+    t = r["translate"]
     layout = layout_for(r, work)
-    gate = os.path.join(work, "gate")
-    for p in (layout, *(os.path.join(gate, n) for n in ("imports.accepted", "imports.pending", "imports.observed"))):
-        h.update(p.encode() + b"\0")
-        if os.path.isfile(p):
-            h.update(open(p, "rb").read())
-        h.update(b"\0")
-    h.update(" ".join(r["translate"].get("flags", [])).encode() + b"\0" + winapi_functions().encode())
+    add("layout", read(layout))
+    for n in sorted(os.listdir(r["_dir"])):
+        if n.endswith((".layer", ".entries")):
+            add("recipe:" + n, read(recipe_file(r, n, "recipe file")))
+    # The keys, by their recipe-relative paths (translate.accepted may name a subdirectory).
+    for rel in (t.get("accepted", "imports.accepted"), "imports.pending", "imports.observed"):
+        add("keys:" + rel, read(recipe_file(r, rel, "gate keys")))
+    if not recipe_file(r, "imports.pending", "gate keys"):
+        add("work:imports.pending", read(os.path.join(work, "gate", "imports.pending")))
+    for line in open(layout):
+        f = line.partition("#")[0].split()
+        if f and f[0] not in LAYOUT_WORDS:
+            add("module:" + f[1], read(os.path.join(work, f[0])))
+    add("flags", " ".join(t.get("flags", [])).encode())
+    add("env", json.dumps(sorted(t.get("env", {}).items())).encode())
+    add("tc", read(tc_binary()))
+    add("winapi", winapi_functions().encode())
     return h.hexdigest()
 
 
@@ -622,12 +701,18 @@ def stage_gate(r, work):
     if os.path.exists(stamp):
         os.remove(stamp)
     accepted = os.path.join(gate, "imports.accepted")
+    has_accepted = recipe_file(r, r["translate"].get("accepted", "imports.accepted"), "gate keys") is not None
     for name, dst in ((r["translate"].get("accepted", "imports.accepted"), accepted),
                       ("imports.pending", os.path.join(gate, "imports.pending")),
                       ("imports.observed", os.path.join(gate, "imports.observed"))):
-        src = safe_join(r["_dir"], name)
-        if src and os.path.isfile(src):
+        src = recipe_file(r, name, "gate keys")
+        if src:
             shutil.copyfile(src, dst)
+        elif os.path.exists(dst) and not (name == "imports.pending" and not has_accepted):
+            # A work copy the recipe no longer has goes: stale keys must not keep passing. (A
+            # first build's own imports.pending stays while there's no accepted list: the gate
+            # wrote it, and only ever prunes it.)
+            os.remove(dst)
     # GATE_FRESH=1: the translation is about to be made (again), so the gate doesn't judge the old
     # one's staleness; wasm checks the new one against the stamp. IMPORT_GATE=accept (rewriting the
     # accepted list) is never taken from the environment here: accepting keys is a reviewed edit
@@ -713,7 +798,7 @@ personal use of the person who owns the game.</p>
         f.write(page)
 
 
-def stage_package(r, work):
+def stage_package(r, work, allow_pending=False):
     prog = prog_name(r)
     page, site = os.path.join(work, "page"), os.path.join(work, "site")
     if not os.path.isfile(os.path.join(page, "index.html")):
@@ -727,10 +812,12 @@ def stage_package(r, work):
     pending = os.path.join(work, "gate", "imports.pending")
     if os.path.isfile(pending):
         keys = [l.split("#")[0].strip() for l in open(pending) if l.split("#")[0].strip()]
+        if keys and not allow_pending:
+            die(f"{len(keys)} import-gate keys are still pending ({pending}): resolve each (implement it, or accept it in "
+                "the recipe's imports.accepted with a why), or package anyway for a try on this machine with --allow-pending")
         if keys:
-            print(f"WARNING: {len(keys)} import-gate keys are still pending ({pending}): fine for trying it out on this "
-                  "machine; resolve each (implement it, or accept it in the recipe's imports.accepted with a why) before "
-                  "calling the recipe tested")
+            print(f"WARNING: --allow-pending: {len(keys)} import-gate keys are still pending ({pending}); the game may stop "
+                  "at a function that isn't implemented. Don't call the recipe tested until none are left.")
     # The landing page: only this game's card.
     index = open(os.path.join(site, "index.html")).read()
     index = re.sub(r'\s*<section class="game" data-prog="(?!%s")[^"]+">.*?</section>' % prog, "", index, flags=re.S)
@@ -777,6 +864,8 @@ def main():
     ap.add_argument("--work", help="the work directory (default: $UTSUSHI_WORK/<recipe id>, UTSUSHI_WORK default ./utsushi-work)")
     ap.add_argument("--from", dest="start", choices=STAGES, default=STAGES[0])
     ap.add_argument("--to", dest="end", choices=STAGES, default=STAGES[-1])
+    ap.add_argument("--allow-pending", action="store_true",
+                    help="package even with import-gate keys still pending (a warning, not an error; for a try on this machine)")
     ap.add_argument("--fetch", action="store_true",
                     help="download the installer from the recipe's official source (instead of giving its path)")
     a = ap.parse_args()
@@ -794,7 +883,7 @@ def main():
              "stage": lambda: stage_tree(r, work), "tc": lambda: stage_tc(r, work),
              "translate": lambda: stage_translate(r, work), "gate": lambda: stage_gate(r, work),
              "wasm": lambda: stage_wasm(r, work), "page": lambda: stage_page(r, work),
-             "package": lambda: stage_package(r, work)}
+             "package": lambda: stage_package(r, work, a.allow_pending)}
     for s in STAGES[STAGES.index(a.start): STAGES.index(a.end) + 1]:
         say(s)
         steps[s]()

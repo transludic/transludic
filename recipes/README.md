@@ -81,6 +81,14 @@ or a mirror of the publisher's own site (or that the user bought DRM-free, e.g. 
 whose licence doesn't forbid converting your own copy for personal use. A title whose terms are
 unclear waits until they are checked. Recipes never point at abandonware sites.
 
+## Trust
+
+A recipe is code-adjacent: it chooses what is copied into the game's tree, where translated code
+hooks in, and what the translator is told. convert.py refuses paths that leave the recipe or the
+work directory, symbolic links inside a recipe, and tc settings or flags outside its allow-list.
+It can't judge a recipe's intent, so run only recipes you trust, and review a recipe change like
+a code change.
+
 ## Adding a recipe
 
 1. Unpack the installer and note the files the game reads (its install script lists them).
