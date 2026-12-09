@@ -19,6 +19,7 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 /// INTERNET_PROXY_INFO { INTERNET_OPEN_TYPE_DIRECT, no proxy, no bypass list }: what Wine
 /// reports with no proxy configured. Halo asks this when it lists internet games (0x571d37) and
 /// uses a proxy only if one is named. Other options and handles: FALSE.
+// provenance: wine-informed dlls/wininet/internet.c InternetQueryOptionA (LGPL-2.1-or-later)
 // Wine: dlls/wininet/internet.c:3276-3295 InternetQueryOptionA (a handle it doesn't know:
 // ERROR_INVALID_HANDLE, checked first), query_global_option:2920 (PROXY: no proxy).
 #[win32_derive::dllexport]
