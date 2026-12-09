@@ -155,9 +155,14 @@ fn set_iid(ctx: &mut Context, name: &str) -> u32 {
 /// A context with 4MB of memory, a heap, a host window, and every ddraw and d3dim vtable made
 /// up (the calls below go to the Rust methods directly).
 fn setup() -> Context {
-    let ctx = context_with(0x40_0000);
+    setup_sized(0x40_0000)
+}
+
+/// As `setup`, with `size` bytes of guest memory (the heap all of it above 64K).
+fn setup_sized(size: u32) -> Context {
+    let ctx = context_with(size as usize);
     crate::kernel32::init_state(0, 0..0);
-    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x1_0000, 0x3f_0000);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x1_0000, size - 0x1_0000);
     crate::user32::create_host_window("t", 640, 480);
     use crate::ddraw::*;
     unsafe {
@@ -2283,6 +2288,90 @@ fn read_back_only_when_gpu_is_newer() {
                 up + 1,
                 "nothing new to upload"
             );
+        },
+    );
+}
+
+/// Flip rotates the GPU copies exactly as it rotates the pixels, on a mixed chain: a primary's
+/// COMPLEX|FLIP chain with an explicitly attached member spliced in (ddraw's complex_next walk).
+/// After the Flip, each surface's GPU copy is the one that went with the pixels it now has.
+#[test]
+fn flip_rotates_gpu_copies_with_the_pixels() {
+    in_own_process(
+        concat!(module_path!(), "::flip_rotates_gpu_copies_with_the_pixels"),
+        || {
+            let mut ctx = setup_sized(0x200_0000); // three 640x480 primary-sized surfaces
+            let ctx = &mut ctx;
+            DirectDrawCreate(ctx, 0, OUT, 0);
+            let dd = r32(ctx, OUT);
+            assert_eq!(IDirectDraw::SetCooperativeLevel(ctx, dd, 1, 0x11) as u32, 0);
+            fill(ctx, DESC, 108, 0);
+            w32(ctx, DESC, 108);
+            w32(ctx, DESC + 4, 0x1 | 0x20); // CAPS | BACKBUFFERCOUNT
+            w32(ctx, DESC + 20, 1);
+            w32(ctx, DESC + 104, 0x200 | 0x8 | 0x10 | DEVICE3D); // PRIMARY | COMPLEX | FLIP | 3DDEVICE
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0) as u32, 0);
+            let s1 = r32(ctx, OUT);
+            // A 3D-device surface of the primary's size and format, attached explicitly.
+            fill(ctx, DESC, 108, 0);
+            w32(ctx, DESC, 108);
+            assert_eq!(IDirectDrawSurface::GetSurfaceDesc(ctx, s1, DESC) as u32, 0);
+            w32(ctx, DESC + 4, 0x1 | 0x2 | 0x4);
+            w32(ctx, DESC + 104, DEVICE3D);
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0) as u32, 0);
+            let bb2 = r32(ctx, OUT);
+            assert_eq!(
+                IDirectDrawSurface::AddAttachedSurface(ctx, s1, bb2) as u32,
+                0
+            );
+            w32(ctx, MISC, 0x10); // DDSCAPS_FLIP
+            assert_eq!(
+                IDirectDrawSurface::GetAttachedSurface(ctx, s1, MISC, OUT) as u32,
+                0
+            );
+            let next = r32(ctx, OUT);
+            w32(ctx, MISC, 0x10);
+            assert_eq!(
+                IDirectDrawSurface::GetAttachedSurface(ctx, next, MISC, OUT) as u32,
+                0
+            );
+            let next2 = r32(ctx, OUT);
+            let chain = [s1, next, next2];
+            let mut seen = chain.to_vec();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), 3, "a chain of three: {chain:x?}");
+            for s in chain {
+                // Give each its guest pixels (made at the first Lock), which Flip rotates.
+                fill(ctx, DESC, 108, 0);
+                w32(ctx, DESC, 108);
+                assert_eq!(IDirectDrawSurface::Lock(ctx, s, 0, DESC, 1, 0) as u32, 0);
+                IDirectDrawSurface::Unlock(ctx, s, 0);
+                assert!(bridge::ensure_mirror(ctx, s, bridge::Kind::RenderTarget).is_some());
+            }
+            let state = |s: u32| {
+                let (surf, _) = crate::ddraw::ddraw::surface_of(s).expect("surface");
+                let addr = surf.borrow().addr;
+                (surf.borrow().pixels, bridge::mirror(addr).map(|m| m.key))
+            };
+            let before: Vec<_> = chain.iter().map(|&s| state(s)).collect();
+            assert_eq!(IDirectDrawSurface::Flip(ctx, s1, 0, 1) as u32, 0);
+            let after: Vec<_> = chain.iter().map(|&s| state(s)).collect();
+            assert!(
+                before.iter().all(|(p, k)| p.is_some() && k.is_some()),
+                "{before:x?}"
+            );
+            assert_ne!(before, after, "Flip changed nothing");
+            for (i, (pixels, key)) in after.iter().enumerate() {
+                let from = before
+                    .iter()
+                    .find(|(p, _)| p == pixels)
+                    .expect("pixels from the chain");
+                assert_eq!(
+                    *key, from.1,
+                    "surface {i}: GPU copy didn't follow its pixels"
+                );
+            }
         },
     );
 }
