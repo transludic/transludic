@@ -54,6 +54,9 @@ const calls: Record<string, (...args: any[]) => Promise<boolean>> = {
     await files.remove(path.replace(/^\//, ""));
     return true;
   },
+  // Whether reading the file needs no download (host code_module_ready: a code module fetched in
+  // the background is taken only once it's all here).
+  file_here: async (path: string) => files.isHere(path.replace(/^\//, "")),
 };
 
 async function answer(call: Call) {
