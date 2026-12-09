@@ -77,6 +77,22 @@ mod tests {
             len
         ));
         assert_eq!(ctx.memory.read::<u32>(len), 12);
+        // The boundary (Wine 12.0-rc1: deusex-web tools/wine_oracle/wininet_oracle.c): exactly
+        // 12 bytes is TRUE; 11, or no buffer, FALSE with ERROR_INSUFFICIENT_BUFFER and 12.
+        // Found by: mutation (have < 12 -> <= survived).
+        for (have, buffer, ok) in [(12, buf, true), (11, buf, false), (0, 0, false)] {
+            ctx.memory.write::<u32>(len, have);
+            crate::kernel32::set_last_error(0xdead_beef);
+            assert_eq!(
+                InternetQueryOptionA(&mut ctx, 0, INTERNET_OPTION_PROXY, buffer, len),
+                ok,
+                "{have} bytes"
+            );
+            assert_eq!(ctx.memory.read::<u32>(len), 12);
+            if !ok {
+                assert_eq!(crate::kernel32::last_error(), ERROR_INSUFFICIENT_BUFFER);
+            }
+        }
         // Another option or a handle: FALSE.
         ctx.memory.write::<u32>(len, 0x3ff);
         assert!(!InternetQueryOptionA(&mut ctx, 0, 50, buf, len));
