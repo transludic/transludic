@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
 //! Palette functions beyond creation and selection (object.rs): the halftone palette, palette
 //! animation and the nearest-colour lookup, as Wine's win32u palette.c.
 
@@ -352,7 +353,9 @@ pub fn GetNearestPaletteIndex(_ctx: &mut Context, hpal: HGDIOBJ, crColor: COLORR
         let [er, eg, eb, _] = e.to_le_bytes().map(i32::from);
         // (Each difference is within +-255: no overflow.)
         let sq = |a: i32, b: i32| a.saturating_sub(b).saturating_pow(2);
-        let d = sq(er, r).saturating_add(sq(eg, g)).saturating_add(sq(eb, b));
+        let d = sq(er, r)
+            .saturating_add(sq(eg, g))
+            .saturating_add(sq(eb, b));
         if d < best.1 {
             best = (u32::try_from(i).unwrap_or(u32::MAX), d);
         }
@@ -360,7 +363,7 @@ pub fn GetNearestPaletteIndex(_ctx: &mut Context, hpal: HGDIOBJ, crColor: COLORR
     best.0
 }
 
-// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs) (LGPL-2.1-or-later)
+// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs)
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
 //! wing32's tests. Every expected value is Wine 12's: deusex-web's tools/wine_probe.py ran
 //! tools/wineprobe/wing32.c under Wine 12.0-rc1 (its builtin wing32 and gdi32) and recorded
 //! wing32_wine_probe.txt, which these tests read: a line per case, `<name> <key>=<value>...` or
@@ -8,7 +9,7 @@
 use super::*;
 use crate::gdi32::{GetDIBColorTable, GetObjectType, SelectObject};
 
-// provenance: clean tools/wineprobe/wing32.c (Wine 12 run outputs) (LGPL-2.1-or-later)
+// provenance: clean tools/wineprobe/wing32.c (Wine 12 run outputs)
 const PROBE: &str = include_str!("wing32_wine_probe.txt");
 
 /// The probe's line for case `name`, after the name.

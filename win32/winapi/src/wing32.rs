@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //! wing32.dll: WinG, the 1994 fast-blit library that Smacker (SMACKW32.DLL) and the games of
 //! 1995-98 draw through: an 8-bit DIB section with a colour table, blitted 1:1 or stretched to a
 //! window. As in Wine, every export is a thin forward to gdi32 (DIB sections, the DIB colour

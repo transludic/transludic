@@ -131,30 +131,6 @@ pub fn GetPixel(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32) -> u32 {
     stub!(0xffff_ffffu32)
 }
 
-// provenance: wine-informed dlls/gdi32/dc.c SetStretchBltMode, GetStretchBltMode (LGPL-2.1-or-later)
-/// SetStretchBltMode: the DC's previous mode. A mode outside BLACKONWHITE..=HALFTONE is 0 with
-/// ERROR_INVALID_PARAMETER, an unknown DC 0. StretchBlt shrinks by it (bitmap.rs).
-// Wine: dlls/gdi32/dc.c SetStretchBltMode (mode <= 0 || mode > MAXSTRETCHBLTMODE:
-// ERROR_INVALID_PARAMETER, 0; no DC attributes: 0; else the old dc_attr->stretch_blt_mode)
-#[win32_derive::dllexport]
-pub fn SetStretchBltMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
-    if !(super::BLACKONWHITE..=super::HALFTONE).contains(&mode) {
-        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
-        return 0;
-    }
-    match super::lock().dcs.get_mut(hdc) {
-        Some(dc) => std::mem::replace(&mut dc.stretch_mode, mode),
-        None => 0,
-    }
-}
-
-/// GetStretchBltMode: the DC's mode (BLACKONWHITE until set), 0 for an unknown DC.
-// Wine: dlls/gdi32/dc.c GetStretchBltMode (dc_attr->stretch_blt_mode, 0 without a DC)
-#[win32_derive::dllexport]
-pub fn GetStretchBltMode(_ctx: &mut Context, hdc: HDC) -> i32 {
-    super::lock().dcs.get(hdc).map_or(0, |dc| dc.stretch_mode)
-}
-
 /// The system palette's use, process-wide (Wine keeps one SystemPaletteUse): SYSPAL_STATIC
 /// (1) at first.
 static SYSTEM_PALETTE_USE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
