@@ -55,6 +55,19 @@ pub(super) fn civil(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + (m <= 2) as i64, m, d)
 }
 
+// provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") days_from_civil (LicenseRef-PublicDomain)
+/// Days from 1970-01-01 to `year`-`month`-`day` (month 1-12; any day, counted on; Howard
+/// Hinnant's days_from_civil).
+pub(super) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 fn is_leap(y: i64) -> bool {
     y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
 }
@@ -66,7 +79,7 @@ type Tm = [i32; 9];
 fn fields(t: i64, isdst: bool) -> Tm {
     let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
     let (y, m, d) = civil(days);
-    let yday = days - tz::days_from_civil(y, 1, 1);
+    let yday = days - days_from_civil(y, 1, 1);
     [
         (secs % 60) as i32,
         (secs / 60 % 60) as i32,
@@ -351,7 +364,7 @@ fn tm_seconds(tm: &Tm) -> (i64, i64) {
     let [sec, min, hour, mday, mon, year, ..] = tm.map(i64::from);
     let year = year + mon.div_euclid(12);
     let mon = mon.rem_euclid(12);
-    let days = tz::days_from_civil(year + 1900, mon + 1, 1) + mday - 1;
+    let days = days_from_civil(year + 1900, mon + 1, 1) + mday - 1;
     (days * 86_400 + hour * 3600 + min * 60 + sec, year)
 }
 
@@ -401,7 +414,7 @@ fn mktime_wine(ctx: &mut Context, at: u32, local: bool) -> i64 {
         return -1;
     }
     let [sec, min, hour, mday, mon, ..] = tm.map(i64::from);
-    let wall = (tz::days_from_civil(year + 1900, mon + 1, 1) + mday - 1) * 86_400
+    let wall = (days_from_civil(year + 1900, mon + 1, 1) + mday - 1) * 86_400
         + hour * 3600
         + min * 60
         + sec;

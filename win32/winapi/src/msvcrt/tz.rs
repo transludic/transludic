@@ -240,26 +240,13 @@ pub(super) fn parse_tz(tz: &[u8], ms: bool) -> ParsedTz {
     }
 }
 
-// provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") days_from_civil (LicenseRef-PublicDomain)
-/// Days from 1970-01-01 to `year`-`month`-`day` (month 1-12; any day, counted on; Howard
-/// Hinnant's days_from_civil).
-pub(super) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 /// Day of the month of the `n`th (1-based; 5 = the last) Sunday of `month` in `year`.
 fn nth_sunday(year: i64, month: i64, n: i64) -> i64 {
-    let first = days_from_civil(year, month, 1);
+    let first = super::time::days_from_civil(year, month, 1);
     // 1970-01-01 was a Thursday (4).
     let wday = (first + 4).rem_euclid(7);
     let first_sunday = 1 + (7 - wday) % 7;
-    let len = days_from_civil(if month == 12 { year + 1 } else { year }, month % 12 + 1, 1) - first;
+    let len = super::time::days_from_civil(if month == 12 { year + 1 } else { year }, month % 12 + 1, 1) - first;
     let mut day = first_sunday + 7 * (n - 1);
     while day > len {
         day -= 7;
@@ -283,10 +270,10 @@ pub(super) fn in_dst(zone: Zone, local_std: i64, ms: bool) -> bool {
     } else {
         ((4, 1), (10, 5))
     };
-    let start = (days_from_civil(year, start_month, nth_sunday(year, start_month, start_n)))
+    let start = (super::time::days_from_civil(year, start_month, nth_sunday(year, start_month, start_n)))
         .saturating_mul(86_400)
         .saturating_add(7200);
-    let end = (days_from_civil(year, end_month, nth_sunday(year, end_month, end_n)))
+    let end = (super::time::days_from_civil(year, end_month, nth_sunday(year, end_month, end_n)))
         .saturating_mul(86_400)
         .saturating_add(7200)
         .saturating_add(i64::from(zone.dstbias));
