@@ -208,7 +208,12 @@ pub fn LoadStringW(
     lpBuffer: Ptr<u16>, /* WSTR */
     cchBufferMax: i32,
 ) -> i32 {
-    let Some(bytes) = find_string(ctx, hInstance, uID) else {
+    // Wine: dlls/user32/resource.c LoadStringW: a NULL buffer is 0; the string is found by the
+    // id's low word.
+    if lpBuffer.addr == 0 {
+        return 0;
+    }
+    let Some(bytes) = find_string(ctx, hInstance, uID & 0xffff) else {
         // No such string: 0, and an empty string in the buffer (as LoadStringA).
         if cchBufferMax > 0 {
             ctx.memory.write::<u16>(lpBuffer.addr, 0);
@@ -242,7 +247,12 @@ pub fn LoadStringA(
     lpBuffer: u32,
     cchBufferMax: i32,
 ) -> i32 {
-    let Some(bytes) = find_string(ctx, hInstance, uID) else {
+    // Wine: dlls/user32/resource.c LoadStringA: a 0-length buffer is -1; the string is found by
+    // the id's low word.
+    if cchBufferMax == 0 {
+        return -1;
+    }
+    let Some(bytes) = find_string(ctx, hInstance, uID & 0xffff) else {
         // (An empty string in the buffer too: StarCraft prints it as it is.)
         if cchBufferMax > 0 {
             ctx.memory.write::<u8>(lpBuffer, 0);

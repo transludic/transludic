@@ -60,10 +60,21 @@ pub fn CommandLineToArgvW(ctx: &mut Context, lpCmdLine: u32, pNumArgs: u32) -> u
     let ptr = if ctx.cpu.long_mode() { 8 } else { 4 };
     let table = (args.len() as u32 + 1) * ptr;
     let chars: u32 = args.iter().map(|a| a.len() as u32 + 1).sum();
-    let block = crate::kernel32::lock()
+    // Wine: dlls/shcore/main.c CommandLineToArgvW: the table and the strings in one LocalAlloc;
+    // NULL when it fails (LocalAlloc's ERROR_NOT_ENOUGH_MEMORY; it panicked here).
+    let Some(block) = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, table + 2 * chars);
-    ctx.memory[block..][..table as usize].fill(0);
+        .try_alloc(&mut ctx.memory, table + 2 * chars)
+    else {
+        crate::kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    };
+    // (The heap's block is guest memory: a range outside it is a heap bug.)
+    if !crate::guest::fill(&mut ctx.memory, block, table as usize, 0) {
+        log::error!("CommandLineToArgvW: block {block:#x} isn't guest memory");
+        crate::kernel32::set_last_error(8);
+        return 0;
+    }
     let mut s = block + table;
     for (k, arg) in args.iter().enumerate() {
         ctx.memory.write::<u32>(block + k as u32 * ptr, s);
@@ -162,10 +173,17 @@ pub fn SHGetFolderPathA(
     _dwFlags: u32,
     pszPath: u32,
 ) -> u32 /* HRESULT */ {
+    // Wine: SHGetFolderPathAndSubDirA converts the path into the buffer only when there is one
+    // ("if (SUCCEEDED(hr) && pszPath)"): NULL is S_OK. WideCharToMultiByte's store into a buffer
+    // outside the memory faults (guest::bad_pointer, and HRESULT_FROM_WIN32(ERROR_NOACCESS)).
     match folder_path(csidl) {
         Ok(path) => {
-            ctx.memory[pszPath..][..path.len()].copy_from_slice(path.as_bytes());
-            ctx.memory.write::<u8>(pszPath + path.len() as u32, 0);
+            let mut text = path.into_bytes();
+            text.push(0);
+            if pszPath != 0 && !crate::guest::write_user(&mut ctx.memory, pszPath, &text) {
+                crate::guest::bad_pointer("SHGetFolderPathA", pszPath);
+                return 0x8007_03E6; // HRESULT_FROM_WIN32(ERROR_NOACCESS)
+            }
             0 // S_OK
         }
         Err(hr) => hr,
@@ -353,5 +371,23 @@ mod folder_tests {
         assert_eq!(SHGetFolderPathW(&mut ctx, 0, 0x1c, 0, 0, 0), 0);
         assert!(!Shell_NotifyIconW(&mut ctx, 0, 0x3000));
         assert_eq!(crate::kernel32::last_error(), 0x8000_4005);
+    }
+
+    /// SHGetFolderPathA: Wine's SHGetFolderPathAndSubDirA converts into the buffer only when
+    /// there is one (NULL: S_OK); a buffer past the guest memory, or one the path runs past the
+    /// end of, fails (Windows faults: guest::bad_pointer) instead of slicing past the memory.
+    #[test]
+    fn folder_path_a_buffers() {
+        let mut ctx = crate::test_util::context();
+        assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1a, 0, 0, 0), 0);
+        let end = ctx.memory.bytes.len() as u32;
+        for bad in [end - 8, 0x10] {
+            crate::kernel32::set_last_error(0);
+            assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1a, 0, 0, bad), 0x8007_03E6);
+            assert_eq!(crate::kernel32::last_error(), 998);
+        }
+        assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1a, 0, 0, 0x2000), 0);
+        let want = b"C:\\Users\\Player\\AppData\\Roaming\0";
+        assert_eq!(ctx.memory.read::<[u8; 32]>(0x2000), *want);
     }
 }

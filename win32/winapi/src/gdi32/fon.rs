@@ -657,60 +657,80 @@ mod tests {
     /// rebuilds as a TrueType file ttf_parser opens, with each strike's glyphs.
     #[test]
     fn every_wine_fon_rebuilds() {
-        if !std::path::Path::new("/usr/share/wine/fonts").is_dir() {
-            eprintln!("skipped: no /usr/share/wine/fonts");
-            return;
-        }
-        for name in [
-            "sserife.fon",
-            "vgasys.fon",
-            "coure.fon",
-            "smalle.fon",
-            "vgafix.fon",
-        ] {
-            let data = std::fs::read(format!("/usr/share/wine/fonts/{name}")).unwrap();
-            let fonts = parse(&data);
-            assert!(!fonts.is_empty(), "{name}");
-            let refs: Vec<&Fnt> = fonts.iter().collect();
-            let ttf = build_ttf(&refs);
-            let f = ttf_parser::Face::parse(&ttf, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
-            for fnt in &fonts {
-                let g = f.glyph_index('A').unwrap();
-                let img = f.glyph_raster_image(g, fnt.strike.height as u16).unwrap();
-                assert_eq!(img.pixels_per_em as i32, fnt.strike.height, "{name}");
-            }
-            assert_eq!(
-                font::add_font_file(&format!("/test/{name}"), data, false),
-                fonts.len() as u32
-            );
-            assert!(font::remove_font_file(&format!("/test/{name}"), false));
-        }
+        // In a process of its own (issue 0790): adding and removing fonts changes the face list
+        // every other font test in this process reads.
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::every_wine_fon_rebuilds"),
+            || {
+                if !std::path::Path::new("/usr/share/wine/fonts").is_dir() {
+                    eprintln!("skipped: no /usr/share/wine/fonts");
+                    return;
+                }
+                for name in [
+                    "sserife.fon",
+                    "vgasys.fon",
+                    "coure.fon",
+                    "smalle.fon",
+                    "vgafix.fon",
+                ] {
+                    let data = std::fs::read(format!("/usr/share/wine/fonts/{name}")).unwrap();
+                    let fonts = parse(&data);
+                    assert!(!fonts.is_empty(), "{name}");
+                    let refs: Vec<&Fnt> = fonts.iter().collect();
+                    let ttf = build_ttf(&refs);
+                    let f =
+                        ttf_parser::Face::parse(&ttf, 0).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    for fnt in &fonts {
+                        let g = f.glyph_index('A').unwrap();
+                        let img = f.glyph_raster_image(g, fnt.strike.height as u16).unwrap();
+                        assert_eq!(img.pixels_per_em as i32, fnt.strike.height, "{name}");
+                    }
+                    assert_eq!(
+                        font::add_font_file(&format!("/test/{name}"), data, false),
+                        fonts.len() as u32
+                    );
+                    assert!(font::remove_font_file(&format!("/test/{name}"), false));
+                }
+            },
+        );
     }
 
     /// AddFontResource of a .fon adds each FNT font (Wine: freetype_add_font returns the faces
     /// it added); RemoveFontResource takes them out again.
+    /// (Its own path: the test above adds and removes /test/vgasys.fon on another thread, which
+    /// took this test's font out from under it; issue 0781.)
     #[test]
     fn fon_added_as_wine() {
-        let Ok(data) = std::fs::read("/usr/share/wine/fonts/vgasys.fon") else {
-            eprintln!("skipped: no Wine vgasys.fon");
-            return;
-        };
-        assert_eq!(font::add_font_file("/test/vgasys.fon", data, false), 1);
-        assert!(
-            font::all_faces()
-                .iter()
-                .any(|f| f.family == "System" && f.file.starts_with("<added"))
-        );
-        let added = font::all_faces()
-            .into_iter()
-            .find(|f| f.file.starts_with("<added") && f.family == "System")
-            .unwrap();
-        assert!(font::is_bitmap(added));
-        assert!(added.bold, "System is FW_BOLD: NTM_BOLD (get_ntm_flags)");
-        assert!(font::remove_font_file("/test/vgasys.fon", false));
-        assert_eq!(
-            font::add_font_file("/test/junk.fon", b"MZ not a font".to_vec(), false),
-            0
-        );
+        // In a process of its own (issue 0790): adding and removing fonts changes the face list
+        // every other font test in this process reads.
+        crate::test_util::in_own_process(concat!(module_path!(), "::fon_added_as_wine"), || {
+            let Ok(data) = std::fs::read("/usr/share/wine/fonts/vgasys.fon") else {
+                eprintln!("skipped: no Wine vgasys.fon");
+                return;
+            };
+            assert_eq!(
+                font::add_font_file("/test/fon_added_as_wine/vgasys.fon", data, false),
+                1
+            );
+            assert!(
+                font::all_faces()
+                    .iter()
+                    .any(|f| f.family == "System" && f.file.starts_with("<added"))
+            );
+            let added = font::all_faces()
+                .into_iter()
+                .find(|f| f.file.starts_with("<added") && f.family == "System")
+                .unwrap();
+            assert!(font::is_bitmap(added));
+            assert!(added.bold, "System is FW_BOLD: NTM_BOLD (get_ntm_flags)");
+            assert!(font::remove_font_file(
+                "/test/fon_added_as_wine/vgasys.fon",
+                false
+            ));
+            assert_eq!(
+                font::add_font_file("/test/junk.fon", b"MZ not a font".to_vec(), false),
+                0
+            );
+        });
     }
 }

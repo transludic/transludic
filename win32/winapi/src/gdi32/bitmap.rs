@@ -34,6 +34,17 @@ pub fn BitBlt(
     StretchBlt(ctx, hdc, x, y, cx, cy, hdcSrc, x1, y1, cx, cy, rop)
 }
 
+/// SetStretchBltMode's modes (wingdi.h): STRETCH_ANDSCANS, STRETCH_ORSCANS,
+/// STRETCH_DELETESCANS (COLORONCOLOR), STRETCH_HALFTONE.
+pub const BLACKONWHITE: i32 = 1;
+pub const WHITEONBLACK: i32 = 2;
+pub const COLORONCOLOR: i32 = 3;
+pub const HALFTONE: i32 = 4;
+
+const SRCCOPY: u32 = 0x00cc_0020;
+
+use super::stretch_wine::{fold_pixel, plan, run_rows};
+
 #[win32_derive::dllexport]
 pub fn StretchBlt(
     ctx: &mut Context,
@@ -55,70 +66,134 @@ pub fn StretchBlt(
     let (Some(dc_src), Some(dc_dst)) = (state.dcs.get(hdcSrc), state.dcs.get(hdcDest)) else {
         return false;
     };
-    let bmp_src = &dc_src.bitmap.1;
-    let bmp_dst = &dc_dst.bitmap.1;
-    // What is drawn: SRCCOPY, unstretched, into a 32-bit top-down bitmap, both rectangles
-    // inside their bitmaps. Anything else draws nothing (faked): Wine does it all.
-    let inside = |x: i32, y: i32, w: i32, h: i32, bmp: &Bitmap| {
-        x >= 0
-            && y >= 0
-            && w >= 0
-            && h >= 0
-            && (x as i64).saturating_add(w as i64) <= bmp.width as i64
-            && (y as i64).saturating_add(h as i64) <= bmp.height as i64
-    };
-    if rop != 0xcc0020
-        || wDest != wSrc
-        || hDest != hSrc
-        || !bmp_dst.is_simple()
-        || !inside(xDest, yDest, wDest, hDest, bmp_dst)
-        || !inside(xSrc, ySrc, wSrc, hSrc, bmp_src)
-    {
+    let bmp_src = dc_src.bitmap.1.clone();
+    let bmp_dst = dc_dst.bitmap.1.clone();
+    let mode = dc_dst.stretch_mode;
+    drop(state);
+    // What is drawn: SRCCOPY into a 32-bit bitmap, from any source depth read_pixels converts.
+    // Anything else draws nothing (faked): Wine does it all.
+    if rop != SRCCOPY || bmp_dst.bit_count != 32 || !bmp_dst.palette.is_empty() {
         crate::faked::faked!(
             "gdi32",
-            "StretchBlt/BitBlt other than an unstretched SRCCOPY inside 32-bit top-down bitmaps: nothing drawn"
+            "StretchBlt/BitBlt other than SRCCOPY into a 32-bit bitmap: nothing drawn"
         );
         return true;
     }
-
+    // provenance: wine-informed dlls/win32u/bitblt.c NtGdiStretchBlt
+    // Wine: dlls/win32u/bitblt.c NtGdiStretchBlt: what is drawn where, as stretch_wine.rs's
+    // port of Wine's visible rectangles, copy-or-stretch choice and stretch walk lays it out.
+    let Some(plan) = plan(
+        (xDest, yDest, wDest, hDest),
+        (xSrc, ySrc, wSrc, hSrc),
+        (bmp_dst.width, bmp_dst.height),
+        (bmp_src.width, bmp_src.height),
+        mode,
+    ) else {
+        return true;
+    };
+    if mode == HALFTONE && plan.stretch {
+        // Wine: dibdrv/bitblt.c stretch_bitmapinfo hands HALFTONE to the dib's halftone
+        // primitive (an averaging filter); here it samples as COLORONCOLOR.
+        crate::faked::faked!(
+            "gdi32",
+            "StretchBlt in HALFTONE mode: sampled as COLORONCOLOR, not filtered"
+        );
+    }
+    let (cols, rows) = (&plan.cols, &plan.rows);
+    if cols.is_empty() || rows.is_empty() {
+        return true;
+    }
     // The source is copied first: it may be the destination bitmap itself (a blit within one
     // DC, or two DCs holding the same bitmap).
-    let pixels_src = ctx
-        .memory
-        .bytes
-        .get(bmp_src.pixels_range())
-        .unwrap_or_default()
-        .to_vec();
-    let (bmp_src, bmp_dst) = (bmp_src.clone(), bmp_dst.clone());
-    drop(state);
-    let Some(pixels_dst) = ctx.memory.bytes.get_mut(bmp_dst.pixels_range()) else {
-        return false;
-    };
-    // The rectangles are inside both bitmaps (checked above), so these don't wrap.
-    let (x_src, y_src, x_dst, y_dst) = (xSrc as u32, ySrc as u32, xDest as u32, yDest as u32);
-    let (w, h) = (wSrc as u32, hSrc as u32);
-    let stride = bmp_dst.stride() as usize;
-    for y in 0..h {
-        let at = (y_dst.saturating_add(y) as usize)
-            .saturating_mul(stride)
-            .saturating_add((x_dst as usize).saturating_mul(4));
-        let Some(dst) = pixels_dst
-            .get_mut(at..)
-            .and_then(|d| d.get_mut(..(w as usize).saturating_mul(4)))
-        else {
-            break;
-        };
-        let row = y_src.saturating_add(y);
-        // A bottom-up source stores its last row first: its row index counts from the bitmap's
-        // height (it counted from the rectangle's).
-        let row = if bmp_src.is_bottom_up {
-            bmp_src.height.saturating_sub(row).saturating_sub(1)
+    let src_pixels = crate::guest::bytes(&ctx.memory, bmp_src.pixels, bmp_src.pixels_len())
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
+    let src_w = usize::try_from(bmp_src.width).unwrap_or(0);
+    let mut row = vec![0u8; src_w.saturating_mul(4)];
+    let stored = |bmp: &Bitmap, y: u32| {
+        if bmp.is_bottom_up {
+            bmp.height.saturating_sub(y).saturating_sub(1)
         } else {
-            row
+            y
+        }
+    };
+    // A 32-bit DIB source keeps its fourth byte: Wine copies whole 32-bit pixels between
+    // 32-bit DIBs (convert_to_8888 of a same-format source is a copy), where any other source
+    // depth converts with that byte 0.
+    let raw32 = bmp_src.bit_count == 32 && bmp_src.bgrx && bmp_src.palette.is_empty();
+    let src_stride = usize::try_from(bmp_src.stride()).unwrap_or(0);
+    // A source row as RGBA (cached: a stretch reads one row for several destination rows);
+    // with raw32, the A slot holds the source's X byte.
+    let mut cached: Option<u32> = None;
+    let mut read_row = |y: u32, row: &mut Vec<u8>| {
+        if cached != Some(y) {
+            let at = stored(&bmp_src, y);
+            bmp_src.read_pixels(&src_pixels, at, 0, bmp_src.width, row);
+            if raw32 {
+                let start = usize::try_from(at)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(src_stride);
+                let src_row = src_pixels.get(start..).unwrap_or_default();
+                for (d, s) in row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                    if let (Some(a), Some(x)) = (d.get_mut(3), s.get(3)) {
+                        *a = *x;
+                    }
+                }
+            }
+            cached = Some(y);
+        }
+    };
+    let dst_stride = usize::try_from(bmp_dst.stride()).unwrap_or(0);
+    let mut out = vec![0u8; cols.len().saturating_mul(4)];
+    for r in rows {
+        // The source rows of this destination row, each read and folded in (plan's rules).
+        for (n, sy) in run_rows(r, plan.combine).into_iter().enumerate() {
+            read_row(sy, &mut row);
+            let px = |x: u32| {
+                let i = usize::try_from(x).unwrap_or(usize::MAX).saturating_mul(4);
+                row.get(i..i.saturating_add(4))
+                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                    .unwrap_or_default()
+            };
+            for (c, o) in cols.iter().zip(out.chunks_exact_mut(4)) {
+                let prev = (n > 0).then(|| <[u8; 4]>::try_from(&o[..]).unwrap_or_default());
+                let v = fold_pixel(c, px, plan.combine, prev);
+                for (d, s) in o.iter_mut().zip(v) {
+                    *d = s;
+                }
+            }
+        }
+        // Into the destination row, in its byte order (B, G, R, X for a DIB the program
+        // describes; R, G, B, A for our own surfaces).
+        let at = usize::try_from(stored(&bmp_dst, r.dst))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(dst_stride);
+        let Some(dst_row) = u32::try_from(at)
+            .ok()
+            .and_then(|at| bmp_dst.pixels.checked_add(at))
+            .and_then(|addr| crate::guest::bytes_mut(&mut ctx.memory, addr, dst_stride))
+        else {
+            continue;
         };
-        bmp_src.read_pixels(&pixels_src, row, x_src, x_src.saturating_add(w), dst);
+        for (c, v) in cols.iter().zip(out.chunks_exact(4)) {
+            let i = usize::try_from(c.dst)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(4);
+            let Ok([r, g, b, a]) = <[u8; 4]>::try_from(v) else {
+                continue;
+            };
+            let px = if bmp_dst.bgrx {
+                [b, g, r, if raw32 { a } else { 0 }]
+            } else {
+                [r, g, b, 0xff]
+            };
+            if let Some(d) = dst_row.get_mut(i..i.saturating_add(4)) {
+                for (d, s) in d.iter_mut().zip(px) {
+                    *d = s;
+                }
+            }
+        }
     }
-
     true
 }
 
@@ -223,3 +298,7 @@ pub fn SetDIBitsToDevice(
     }
     cLines
 }
+
+#[cfg(test)]
+#[path = "stretch_blt_wine_tests.rs"]
+mod stretch_blt_wine_tests;

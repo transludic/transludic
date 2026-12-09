@@ -214,8 +214,10 @@ fn heap_free(ctx: &mut Context, addr: u32) {
 /// A NUL-terminated guest copy of `s`.
 fn guest_str(ctx: &mut Context, s: &[u8]) -> u32 {
     let a = heap_alloc(ctx, s.len() as u32 + 1);
-    ctx.memory[a..][..s.len()].copy_from_slice(s);
-    ctx.memory.write::<u8>(a + s.len() as u32, 0);
+    // (The heap's block is guest memory: one outside it is a heap bug, logged.)
+    if !crate::guest::write_cstr(&mut ctx.memory, a, s) {
+        log::error!("d3dx: string block {a:#x} isn't guest memory");
+    }
     a
 }
 
@@ -835,6 +837,7 @@ pub mod ID3DXEffect {
     }
 
     /// HRESULT (D3DXHANDLE pass; D3DXPASS_DESC* desc)
+    // Wine: dlls/d3dx9_36/effect.c d3dx_effect_GetPassDesc
     #[win32_derive::dllexport]
     pub fn GetPassDesc(ctx: &mut Context, this: u32, pass: u32, desc: u32) -> u32 {
         note("ID3DXEffect::GetPassDesc");
@@ -867,7 +870,11 @@ pub mod ID3DXEffect {
         let mut put = |b: Option<Vec<u8>>| {
             b.map_or(0, |b| {
                 let a = heap_alloc(ctx, b.len() as u32);
-                ctx.memory[a..][..b.len()].copy_from_slice(&b);
+                // (The heap's block is guest memory: one outside it is a heap bug; no code.)
+                if !crate::guest::write_bytes(&mut ctx.memory, a, &b) {
+                    log::error!("d3dx: shader block {a:#x} isn't guest memory");
+                    return 0;
+                }
                 a
             })
         };
@@ -1125,11 +1132,25 @@ pub mod ID3DXEffect {
         if data == 0 {
             return D3DERR_INVALIDCALL;
         }
-        let mut src = ctx.memory[data..][..bytes as usize].to_vec();
+        // Wine: dlls/d3dx9_36/effect.c d3dx_effect_SetValue, set_value: `bytes` at least the
+        // parameter's size, of which only the parameter's size is read (bytes = min(bytes,
+        // param->bytes)): a larger count reaching past the guest memory is fine (it sliced
+        // `bytes` and panicked). Reading past the memory faults (guest::bad_pointer).
+        let (is_string, size) = resolve_param(ctx, this, parameter)
+            .and_then(|(e, p)| {
+                with(e, |o| {
+                    let q = &o.fx.params[p];
+                    (q.ty == fx::PT_STRING, q.bytes)
+                })
+            })
+            .unwrap_or((false, 0));
+        let Some(mut src) = crate::guest::user_bytes(&ctx.memory, data, bytes.min(size) as usize)
+            .map(|b| b.to_vec())
+        else {
+            crate::guest::bad_pointer("ID3DXEffect::SetValue", data);
+            return D3DERR_INVALIDCALL;
+        };
         // Strings: copy each into guest memory the effect owns.
-        let is_string = resolve_param(ctx, this, parameter)
-            .and_then(|(e, p)| with(e, |o| o.fx.params[p].ty == fx::PT_STRING))
-            .unwrap_or(false);
         if is_string {
             for c in src.chunks_exact_mut(4) {
                 let ptr = u32::from_le_bytes(c.try_into().unwrap());
@@ -1177,7 +1198,12 @@ pub mod ID3DXEffect {
                         }
                     }
                 }
-                ctx.memory[data..][..v.len()].copy_from_slice(&v);
+                // Wine: d3dx_effect_GetValue copies the parameter's bytes into `data`, which
+                // faults past the guest memory (guest::bad_pointer, D3DERR_INVALIDCALL).
+                if !crate::guest::write_user(&mut ctx.memory, data, &v) {
+                    crate::guest::bad_pointer("ID3DXEffect::GetValue", data);
+                    return D3DERR_INVALIDCALL;
+                }
                 S_OK
             }
             Err(e) => hr(Err(e)),
@@ -2110,7 +2136,26 @@ pub mod ID3DXEffect {
         if data == 0 {
             return D3DERR_INVALIDCALL;
         }
-        let src = ctx.memory[data..][..bytes as usize].to_vec();
+        // Wine: d3dx_effect_SetRawValue checks byte_offset + bytes against the parameter before
+        // reading `bytes` of data (set_raw_value's D3DERR_INVALIDCALL here, before the read;
+        // it read first, and panicked past the memory); data past the guest memory faults
+        // (guest::bad_pointer).
+        let fits = resolve_param(ctx, this, parameter)
+            .and_then(|(e, p)| with(e, |o| o.fx.params.get(p).map(|q| q.bytes)).flatten())
+            .is_some_and(|size| {
+                byte_offset
+                    .checked_add(bytes)
+                    .is_some_and(|end| end <= size)
+            });
+        if !fits {
+            return D3DERR_INVALIDCALL;
+        }
+        let Some(src) =
+            crate::guest::user_bytes(&ctx.memory, data, bytes as usize).map(|b| b.to_vec())
+        else {
+            crate::guest::bad_pointer("ID3DXEffect::SetRawValue", data);
+            return D3DERR_INVALIDCALL;
+        };
         hr(on_param(ctx, this, parameter, |fx, p| {
             fx.set_raw_value(p, &src, byte_offset)
         }))

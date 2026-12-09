@@ -418,6 +418,7 @@ fn rebuild_backend(ctx: &mut Context, width: u32, height: u32) -> bool {
     true
 }
 
+// provenance: wine-informed dlls/d3d9/device.c reset_enum_callback (LGPL-2.1-or-later)
 /// The resources that would make Wine fail a Reset (D3DERR_INVALIDCALL): alive D3DPOOL_DEFAULT
 /// textures, program-made surfaces and buffers (not the device's own: back buffers, the automatic
 /// depth buffer; not a texture's levels, counted with their texture). Wine also refuses while
@@ -1233,7 +1234,15 @@ pub(crate) fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)>
         return Some((o.data, o));
     }
     let data = heap_alloc(ctx, o.size);
-    ctx.memory[data..][..o.size as usize].fill(0);
+    // (The heap's block is guest memory: a range outside it is a heap bug; no data then.)
+    if !crate::guest::fill(&mut ctx.memory, data, o.size as usize, 0) {
+        log::error!(
+            "d3d9: object {this:#x}'s data {data:#x}+{:#x} isn't guest memory",
+            o.size
+        );
+        heap_free(ctx, data);
+        return None;
+    }
     let mut st = lock();
     if o.dropped {
         restore_copy(ctx, &mut st, this, &o, data);
@@ -1299,8 +1308,9 @@ fn drop_copies(ctx: &mut Context) {
             }
             if copies_mode() == Some("verify") {
                 let o = o.clone();
-                let ok = read_level(ctx, &mut st, surface, &o)
-                    .is_some_and(|b| b[..] == ctx.memory[o.data..][..o.size as usize]);
+                let ok = read_level(ctx, &mut st, surface, &o).is_some_and(|b| {
+                    crate::guest::bytes(&ctx.memory, o.data, o.size as usize) == Some(&b[..])
+                });
                 st.copies_dropped.0 += 1;
                 if !ok {
                     st.copies_restored += 1;
@@ -1334,8 +1344,8 @@ fn restore_copy(ctx: &mut Context, st: &mut State, surface: u32, o: &Object, dat
         so.keep = true;
     }
     match read_level(ctx, st, surface, o) {
-        Some(bytes) => ctx.memory[data..][..bytes.len()].copy_from_slice(&bytes),
-        None => log::error!("d3d9: couldn't read back texture level {surface:#x}"),
+        Some(bytes) if crate::guest::write_bytes(&mut ctx.memory, data, &bytes) => {}
+        _ => log::error!("d3d9: couldn't read back texture level {surface:#x}"),
     }
 }
 
@@ -1800,12 +1810,18 @@ pub fn create_shader(ctx: &mut Context, vertex: bool, blob: Vec<u8>) -> u32 {
     s
 }
 
-fn read_shader(ctx: &Context, addr: u32) -> Vec<u8> {
+/// The shader's byte code at `addr`; None if it isn't all guest memory (Windows faults reading
+/// it: the callers fail with guest::bad_pointer).
+fn read_shader(ctx: &Context, addr: u32) -> Option<Vec<u8>> {
     // Comments (CTAB and others) and, from shader model 2, instructions carry their lengths:
     // skip over them, so that a 0x0000ffff inside one doesn't end the shader. (Shader model 1
     // operand tokens have bit 31 set, so they can't be the end token.)
-    let n = shader_words(|i| ctx.memory.read::<u32>(addr + 4 * i));
-    ctx.memory[addr..][..4 * n as usize].to_vec()
+    let n = shader_words(|i| {
+        crate::Ptr::<u32>::new(addr.wrapping_add(i.wrapping_mul(4)))
+            .read(&ctx.memory)
+            .unwrap_or(0x0000_ffff)
+    });
+    crate::guest::user_bytes(&ctx.memory, addr, 4 * n as usize).map(|b| b.to_vec())
 }
 
 /// A shader's length in dwords, end token included; `read(i)` is dword i.
@@ -1848,12 +1864,29 @@ mod read_shader_tests {
 
 /// Copy `blob` to guest memory at `data` with its size in `*size` (GetFunction,
 /// GetDeclaration): null `data` asks for the size only.
+// Wine: dlls/wined3d/shader.c wined3d_shader_get_byte_code (GetFunction, `unit` 1): NULL data
+// stores the size; otherwise a *size smaller than the byte code is D3DERR_INVALIDCALL (MSDN's
+// D3DERR_MOREDATA "is not actually true"), and *size is left as it was. d3d9/
+// vertexdeclaration.c d3d9_vertex_declaration_GetDeclaration (`unit` 8): *count always, then the
+// elements if there's an array. A bad pointer faults (guest::bad_pointer, D3DERR_INVALIDCALL).
 fn out_blob(ctx: &mut Context, blob: &[u8], data: u32, size: u32, unit: u32) -> u32 {
-    if data != 0 {
-        ctx.memory[data..][..blob.len()].copy_from_slice(blob);
+    let count = crate::Ptr::<u32>::new(size);
+    let n = blob.len() as u32 / unit;
+    if unit == 1 && data != 0 {
+        let Some(have) = count.read(&ctx.memory) else {
+            crate::guest::bad_pointer("GetFunction", size);
+            return D3DERR_INVALIDCALL;
+        };
+        if have < n {
+            return D3DERR_INVALIDCALL;
+        }
+    } else if count.write(&mut ctx.memory, n).is_none() {
+        crate::guest::bad_pointer("GetFunction/GetDeclaration", size);
+        return D3DERR_INVALIDCALL;
     }
-    if size != 0 {
-        ctx.memory.write::<u32>(size, blob.len() as u32 / unit);
+    if data != 0 && !crate::guest::write_user(&mut ctx.memory, data, blob) {
+        crate::guest::bad_pointer("GetFunction/GetDeclaration", data);
+        return D3DERR_INVALIDCALL;
     }
     S_OK
 }
@@ -1938,21 +1971,35 @@ fn device_caps(ctx: &mut Context, caps: u32) {
 
 /// D3DADAPTER_IDENTIFIER9 (1100 bytes): Driver[512], Description[512], DeviceName[32],
 /// DriverVersion (8), VendorId, DeviceId, SubSysId, Revision, DeviceIdentifier (GUID), WHQLLevel.
-fn adapter_identifier(ctx: &mut Context, id: u32) {
-    ctx.memory[id..][..1100].fill(0);
-    let put = |ctx: &mut Context, at: u32, s: &[u8]| ctx.memory[at..][..s.len()].copy_from_slice(s);
-    put(ctx, id, b"theseus_d3d9.dll");
-    put(ctx, id + 512, b"Theseus Direct3D 9");
-    put(ctx, id + 1024, b"\\\\.\\DISPLAY1");
+fn adapter_identifier(ctx: &mut Context, id: u32) -> bool {
+    let mut b = [0u8; 1100];
+    let mut put = |at: usize, s: &[u8]| {
+        for (d, s) in b.iter_mut().skip(at).zip(s) {
+            *d = *s;
+        }
+    };
+    put(0, b"theseus_d3d9.dll");
+    put(512, b"Theseus Direct3D 9");
+    put(1024, b"\\\\.\\DISPLAY1");
     // DriverVersion 6.14.10.6000 (low dword 10.6000, high 6.14).
-    ctx.memory
-        .write::<[u32; 2]>(id + 1056, [(10 << 16) | 6000, (6 << 16) | 14]);
     // VendorId, DeviceId: an NVIDIA GeForce 7800 GTX, a card of the game's era.
-    ctx.memory
-        .write::<[u32; 4]>(id + 1064, [0x10de, 0x0091, 0, 0]);
-    ctx.memory
-        .write::<[u32; 4]>(id + 1080, [0x5448_4553, 0x5553, 0xd3d9, 0x1]);
-    ctx.memory.write::<u32>(id + 1096, 1);
+    let words: [(usize, u32); 11] = [
+        (1056, (10 << 16) | 6000),
+        (1060, (6 << 16) | 14),
+        (1064, 0x10de),
+        (1068, 0x0091),
+        (1072, 0),
+        (1076, 0),
+        (1080, 0x5448_4553),
+        (1084, 0x5553),
+        (1088, 0xd3d9),
+        (1092, 0x1),
+        (1096, 1),
+    ];
+    for (at, v) in words {
+        put(at, &v.to_le_bytes());
+    }
+    crate::guest::write_user(&mut ctx.memory, id, &b)
 }
 
 #[win32_derive::dllexport]
@@ -2113,7 +2160,12 @@ pub mod IDirect3D9 {
         if Adapter != 0 {
             return D3DERR_INVALIDCALL;
         }
-        adapter_identifier(ctx, pIdentifier);
+        // Wine: dlls/d3d9/directx.c d3d9_GetAdapterIdentifier stores into the caller's
+        // structure, which faults outside the memory (guest::bad_pointer, D3DERR_INVALIDCALL).
+        if !adapter_identifier(ctx, pIdentifier) {
+            crate::guest::bad_pointer("IDirect3D9::GetAdapterIdentifier", pIdentifier);
+            return D3DERR_INVALIDCALL;
+        }
         S_OK
     }
 
@@ -3407,8 +3459,12 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         };
         let n = so.size.min(dobj.size) as usize;
-        let v = ctx.memory[s..][..n].to_vec();
-        ctx.memory[d..][..n].copy_from_slice(&v);
+        // (Both are the surfaces' own heap blocks, at least n bytes: a range outside the guest
+        // memory is a bug of ours, failed as Wine fails a copy it can't make.)
+        if !crate::guest::copy(&mut ctx.memory, d, s, n) {
+            log::error!("d3d9: UpdateSurface: {s:#x} or {d:#x} (+{n:#x}) isn't guest memory");
+            return D3DERR_INVALIDCALL;
+        }
         if let Some(o) = lock().objects.get_mut(&dst_surface) {
             o.dirty = true;
         }
@@ -3416,6 +3472,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DBaseTexture9* pSourceTexture; IDirect3DBaseTexture9* pDestinationTexture)
+    // Wine: dlls/d3d9/device.c d3d9_device_UpdateTexture (wined3d/device.c
+    // wined3d_device_update_texture: source levels larger than the destination are skipped)
     #[win32_derive::dllexport]
     pub fn UpdateTexture(
         ctx: &mut Context,
@@ -3442,8 +3500,11 @@ pub mod IDirect3DDevice9 {
                 continue;
             };
             let n = so.size.min(dobj.size) as usize;
-            let v = ctx.memory[sa..][..n].to_vec();
-            ctx.memory[da..][..n].copy_from_slice(&v);
+            // (The levels' own heap blocks: a range outside the guest memory is a bug of ours.)
+            if !crate::guest::copy(&mut ctx.memory, da, sa, n) {
+                log::error!("d3d9: UpdateTexture: {sa:#x} or {da:#x} (+{n:#x}) isn't guest memory");
+                return D3DERR_INVALIDCALL;
+            }
             if let Some(o) = lock().objects.get_mut(d) {
                 o.dirty = true;
             }
@@ -4676,7 +4737,12 @@ pub mod IDirect3DDevice9 {
                 shader
             );
         }
-        let blob = read_shader(ctx, byte_code);
+        // Wine: d3d9 reads the byte code (wined3d_shader_create_*): one outside the memory
+        // faults (guest::bad_pointer, D3DERR_INVALIDCALL).
+        let Some(blob) = read_shader(ctx, byte_code) else {
+            crate::guest::bad_pointer("IDirect3DDevice9::CreateVertexShader", byte_code);
+            return D3DERR_INVALIDCALL;
+        };
         log::debug!(
             "d3d9: CreateVertexShader: {} bytes, version {:#x}",
             blob.len(),
@@ -5052,7 +5118,12 @@ pub mod IDirect3DDevice9 {
                 shader
             );
         }
-        let blob = read_shader(ctx, byte_code);
+        // Wine: d3d9 reads the byte code (wined3d_shader_create_*): one outside the memory
+        // faults (guest::bad_pointer, D3DERR_INVALIDCALL).
+        let Some(blob) = read_shader(ctx, byte_code) else {
+            crate::guest::bad_pointer("IDirect3DDevice9::CreatePixelShader", byte_code);
+            return D3DERR_INVALIDCALL;
+        };
         log::debug!(
             "d3d9: CreatePixelShader: {} bytes, version {:#x}",
             blob.len(),
@@ -7390,13 +7461,24 @@ pub mod IDirect3DQuery9 {
         note("IDirect3DQuery9::GetData");
         // Every query is done at once: an event has happened (TRUE), an occlusion query saw a
         // full screen of pixels, a timestamp is the frame count.
+        // Wine: dlls/wined3d/query.c wined3d_query_get_data copies min(size, the query's data
+        // size) bytes, nothing past them (it zeroed all dwSize bytes and stored 4 whatever
+        // dwSize was); the memcpy into a buffer outside the memory faults (guest::bad_pointer,
+        // D3DERR_INVALIDCALL).
         if pData != 0 && dwSize != 0 {
-            ctx.memory[pData..][..dwSize as usize].fill(0);
             let value = match lock().objects.get(&this).map_or(0, |o| o.format) {
                 9 => 1280 * 720,
                 _ => 1,
             };
-            ctx.memory.write::<u32>(pData, value);
+            let mut out = [0u8; 24];
+            for (d, s) in out.iter_mut().zip(u32::to_le_bytes(value)) {
+                *d = s;
+            }
+            let n = (dwSize as usize).min(GetDataSize(ctx, this) as usize);
+            if !crate::guest::write_user(&mut ctx.memory, pData, out.get(..n).unwrap_or(&[])) {
+                crate::guest::bad_pointer("IDirect3DQuery9::GetData", pData);
+                return D3DERR_INVALIDCALL;
+            }
         }
         S_OK
     }
@@ -7406,3 +7488,105 @@ pub mod IDirect3DQuery9 {
 mod edge_tests;
 #[cfg(test)]
 mod stateblock_tests;
+
+#[cfg(test)]
+mod guest_range_tests {
+    use super::*;
+
+    /// IDirect3DQuery9::GetData copies min(dwSize, the query's data size) bytes and nothing past
+    /// them (Wine: wined3d/query.c wined3d_query_get_data): a dwSize far past the guest memory
+    /// with the 4 bytes of an occlusion query at its end is S_OK (it sliced dwSize bytes and
+    /// panicked); a buffer outside the memory fails.
+    #[test]
+    fn query_get_data_copies_its_size() {
+        let mut ctx = crate::test_util::context();
+        let q = 0x7e_0001;
+        lock().objects.insert(
+            q,
+            Object {
+                format: 9,
+                ..Default::default()
+            },
+        ); // OCCLUSION
+        let end = ctx.memory.bytes.len() as u32;
+        use IDirect3DQuery9::GetData;
+        assert_eq!(GetData(&mut ctx, q, end - 4, 0x7fff_ffff, 0), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(end - 4), 1280 * 720);
+        ctx.memory.write::<u32>(0x2000, 0xdddd_dddd);
+        assert_eq!(GetData(&mut ctx, q, 0x2000, 2, 0), S_OK);
+        assert_eq!(
+            ctx.memory.read::<u32>(0x2000),
+            0xdddd_0000 | (1280 * 720 & 0xffff)
+        );
+        assert_eq!(GetData(&mut ctx, q, end - 2, 4, 0), D3DERR_INVALIDCALL);
+        lock().objects.remove(&q);
+    }
+
+    /// GetFunction (Wine: wined3d/shader.c wined3d_shader_get_byte_code): NULL data stores the
+    /// size; a *size smaller than the byte code is D3DERR_INVALIDCALL with *size left as it was
+    /// (not D3DERR_MOREDATA); a big enough one copies the code and leaves *size. GetDeclaration
+    /// (d3d9/vertexdeclaration.c) stores the count either way. A destination past the guest
+    /// memory fails instead of slicing past it.
+    #[test]
+    fn get_function_and_declaration() {
+        let mut ctx = crate::test_util::context();
+        let s = 0x7e_0002;
+        let code = vec![0xab; 12];
+        lock().objects.insert(
+            s,
+            Object {
+                blob: code.clone(),
+                ..Default::default()
+            },
+        );
+        use IDirect3DVertexShader9::GetFunction;
+        let (size, data) = (0x2000, 0x2100);
+        ctx.memory.write::<u32>(size, 0);
+        assert_eq!(GetFunction(&mut ctx, s, 0, size), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(size), 12);
+        ctx.memory.write::<u32>(size, 11);
+        assert_eq!(GetFunction(&mut ctx, s, data, size), D3DERR_INVALIDCALL);
+        assert_eq!(ctx.memory.read::<u32>(size), 11);
+        ctx.memory.write::<u32>(size, 64);
+        assert_eq!(GetFunction(&mut ctx, s, data, size), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(size), 64);
+        assert_eq!(ctx.memory.read::<[u8; 12]>(data), [0xab; 12]);
+        let end = ctx.memory.bytes.len() as u32;
+        assert_eq!(GetFunction(&mut ctx, s, end - 4, size), D3DERR_INVALIDCALL);
+
+        use IDirect3DVertexDeclaration9::GetDeclaration;
+        let decl = 0x7e_0003;
+        lock().objects.insert(
+            decl,
+            Object {
+                blob: vec![0; 16],
+                ..Default::default()
+            },
+        );
+        assert_eq!(GetDeclaration(&mut ctx, decl, 0, size), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(size), 2);
+        assert_eq!(
+            GetDeclaration(&mut ctx, decl, end - 8, size),
+            D3DERR_INVALIDCALL
+        );
+        for k in [s, decl] {
+            lock().objects.remove(&k);
+        }
+    }
+
+    /// GetAdapterIdentifier: Wine's d3d9_GetAdapterIdentifier stores into the caller's
+    /// structure; one running past the guest memory fails instead of slicing past it.
+    #[test]
+    fn adapter_identifier_buffer() {
+        let mut ctx = crate::test_util::context();
+        let end = ctx.memory.bytes.len() as u32;
+        use IDirect3D9::GetAdapterIdentifier;
+        assert_eq!(
+            GetAdapterIdentifier(&mut ctx, 0, 0, 0, end - 1000),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(GetAdapterIdentifier(&mut ctx, 0, 0, 0, 0x2000), S_OK);
+        assert_eq!(ctx.memory.read::<[u8; 16]>(0x2000), *b"theseus_d3d9.dll");
+        assert_eq!(ctx.memory.read::<u32>(0x2000 + 1064), 0x10de);
+    }
+}

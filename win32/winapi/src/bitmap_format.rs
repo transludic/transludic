@@ -295,9 +295,20 @@ impl Bitmap {
         };
 
         let (palette, buf) = <[[u8; 4]]>::ref_from_prefix_with_elems(buf, palette_len).ok()?; // RGBQUAD
+        // provenance: wine-informed dlls/win32u/dib.c bitmapinfo_from_user_bitmapinfo (LGPL-2.1-or-later)
+        // The table is 1 << biBitCount entries, those past biClrUsed black (Wine:
+        // bitmapinfo_from_user_bitmapinfo's memset of the rest up to max_colors; a DIB section
+        // of 4 colours has 256, which SetDIBColorTable can set).
+        let max_colors = if header.biBitCount <= 8 {
+            1usize << header.biBitCount
+        } else {
+            0
+        };
         let palette = palette
             .into_iter()
             .map(|&[b, g, r, _]| COLORREF::from_rgb(r, g, b))
+            .chain(std::iter::repeat(COLORREF::default()))
+            .take(max_colors)
             .collect::<Vec<_>>()
             .into_boxed_slice();
 

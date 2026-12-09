@@ -38,6 +38,8 @@ mod math_tests;
 pub mod mesh;
 #[cfg(test)]
 mod mesh_tests;
+#[cfg(test)]
+mod oom_tests;
 mod pixel;
 pub mod pool;
 pub mod preshader;
@@ -248,7 +250,10 @@ pub(super) fn new_buffer(ctx: &mut Context, data: &[u8]) -> u32 {
     let mem = kernel32::lock()
         .process_heap
         .alloc(&mut ctx.memory, data.len().max(4) as u32);
-    ctx.memory[mem..][..data.len()].copy_from_slice(data);
+    // (The heap's block is guest memory: one outside it is a heap bug, logged.)
+    if !crate::guest::write_bytes(&mut ctx.memory, mem, data) {
+        log::error!("d3dx: buffer block {mem:#x} isn't guest memory");
+    }
     let buf = ID3DXBuffer::new(ctx);
     lock().buffers.insert(buf, (1, mem, data.len() as u32));
     buf

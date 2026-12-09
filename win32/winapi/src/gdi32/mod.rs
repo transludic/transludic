@@ -74,7 +74,15 @@ impl COLORREF {
     }
 }
 
+mod mapping;
+pub use mapping::*;
+mod dcobj;
+pub use dcobj::*;
 mod legacy_stubs;
 pub use legacy_stubs::*;
 mod unimpl;
 pub use unimpl::*;
+mod palette;
+pub use palette::*;
+mod stretch_wine;
+pub use stretch_wine::*;

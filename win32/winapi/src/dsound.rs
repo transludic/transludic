@@ -1537,6 +1537,7 @@ pub mod IDirectSound {
     /// IUnknown and IDirectSound give the object itself, IDirectSound8 only on an object made by
     /// DirectSoundCreate8 (its vtable is dsound8's); E_NOINTERFACE for IDirectSound8 on a
     /// DirectSoundCreate object is Wine's answer, not a fake. Anything else is refused (logged).
+    // provenance: wine-informed dlls/dsound/dsound.c IUnknownImpl_QueryInterface (LGPL-2.1-or-later)
     // Wine: dlls/dsound/dsound.c:611-634 IUnknownImpl_QueryInterface (has_ds8)
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
@@ -2006,6 +2007,7 @@ pub mod IDirectSoundBuffer {
         0
     }
 
+    // provenance: wine-informed dlls/dsound/sound3d.c IDirectSound3DBufferImpl_Release (LGPL-2.1-or-later)
     /// The last of `this`'s interfaces is released: it goes, with its 3D interface.
     fn destroy(ctx: &mut Context, state: &mut State, this: u32) {
         crate::dsound8::IDirectSound3DBuffer::forget(this);

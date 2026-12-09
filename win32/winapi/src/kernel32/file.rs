@@ -874,6 +874,7 @@ pub fn FindFirstFileA(
 /// A FindFirstFile pattern made into NtQueryDirectoryFile's mask, as Wine does: trailing dots
 /// and spaces are dropped; a "." before "*" or "?" becomes DOS_DOT ('"'), every other "?"
 /// DOS_QM ('>'); a pattern that ended in "." with a last "*" makes it DOS_STAR ('<').
+// provenance: wine-port dlls/kernelbase/file.c fixup_mask (LGPL-2.1-or-later)
 // Wine: dlls/kernelbase/file.c:1261-1280 fixup_mask
 fn fixup_mask(pattern: &str) -> Vec<char> {
     let mut m: Vec<char> = pattern.chars().collect();
@@ -895,6 +896,7 @@ fn fixup_mask(pattern: &str) -> Vec<char> {
     m
 }
 
+// provenance: wine-port dlls/ntdll/unix/file.c is_wildcard (LGPL-2.1-or-later)
 fn is_wildcard(c: char) -> bool {
     matches!(c, '*' | '?' | '>' | '<' | '"')
 }
@@ -904,6 +906,7 @@ fn upper(c: char) -> char {
 }
 
 /// A name part against a fixed-up mask, case-insensitively (Windows' default).
+// provenance: wine-port dlls/ntdll/unix/file.c match_filename_part (LGPL-2.1-or-later)
 // Wine: dlls/ntdll/unix/file.c:1135-1225 match_filename_part, line by line.
 fn match_filename_part(name: &[char], mask: &[char]) -> bool {
     let (mut n, mut m) = (0, 0);
@@ -1009,6 +1012,7 @@ fn match_filename_part(name: &[char], mask: &[char]) -> bool {
 /// (Halo lists its profiles with "savegames\*.*": the profile directory "New001" has no dot),
 /// "*." finds only those, "ab??" finds "ab", and a trailing dot is dropped ("New001." finds
 /// "New001").
+// provenance: wine-port dlls/ntdll/unix/file.c match_filename (LGPL-2.1-or-later)
 // Wine: dlls/ntdll/unix/file.c:1233-1240 match_filename (".." is matched as ".")
 fn dos_match(pattern: &str, name: &str) -> bool {
     let mask = fixup_mask(pattern);

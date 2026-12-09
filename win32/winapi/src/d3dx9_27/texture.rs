@@ -1208,9 +1208,15 @@ pub(super) fn read_file_ex(ctx: &mut Context, name: u32, empty_ok: bool) -> Resu
     } else if size == 0 {
         Ok(Vec::new())
     } else {
-        let buf = kernel32::lock()
-            .process_heap
-            .alloc(&mut ctx.memory, size.wrapping_add(4));
+        // The file and the count ReadFile writes after it; an allocation that can fail (Wine
+        // maps the file, which fails on a file too big for the address space: E_OUTOFMEMORY).
+        let alloc = size
+            .checked_add(4)
+            .and_then(|n| kernel32::lock().process_heap.try_alloc(&mut ctx.memory, n));
+        let Some(buf) = alloc else {
+            kernel32::CloseHandle(ctx, h);
+            return Err(0x8007_000e); // E_OUTOFMEMORY
+        };
         let read = buf.wrapping_add(size);
         let ok = kernel32::ReadFile(
             ctx,
@@ -1220,7 +1226,9 @@ pub(super) fn read_file_ex(ctx: &mut Context, name: u32, empty_ok: bool) -> Resu
             crate::Ptr::new(read),
             crate::Ptr::new(0),
         );
-        let got: u32 = ctx.memory.read(read);
+        let got = guest::bytes(&ctx.memory, read, 4)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_le_bytes);
         let r = if !ok {
             Err(surface::hresult_from_win32(kernel32::GetLastError(ctx)))
         } else {
@@ -2324,7 +2332,25 @@ pub fn D3DXCreateBuffer(ctx: &mut Context, NumBytes: u32, ppBuffer: u32) -> u32 
     if ppBuffer == 0 {
         return D3DERR_INVALIDCALL;
     }
-    let buf = super::new_buffer(ctx, &vec![0u8; NumBytes as usize]);
-    ctx.memory.write::<u32>(ppBuffer, buf);
+    // Zeroed in guest memory directly (Wine's calloc of `size`), with an allocation that can
+    // fail: a guest-chosen size the heap can't hold is E_OUTOFMEMORY, as in Wine, not a host
+    // vector of that size and a panic.
+    let Some(mem) = kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, NumBytes.max(4))
+    else {
+        return 0x8007_000e; // E_OUTOFMEMORY
+    };
+    if let Some(b) = guest::bytes_mut(&mut ctx.memory, mem, NumBytes as usize) {
+        b.fill(0);
+    }
+    let buf = super::ID3DXBuffer::new(ctx);
+    super::lock().buffers.insert(buf, (1, mem, NumBytes));
+    if !guest::write_bytes(&mut ctx.memory, ppBuffer, &buf.to_le_bytes()) {
+        // Wine's store through the pointer would fault: the buffer is released, not leaked.
+        guest::bad_pointer("D3DXCreateBuffer", ppBuffer);
+        super::ID3DXBuffer::Release(ctx, buf);
+        return D3DERR_INVALIDCALL;
+    }
     S_OK
 }

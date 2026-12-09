@@ -227,8 +227,9 @@ fn dinput_accelerated_moves_are_exact() {
     );
 }
 
-/// MoveWindow to a size of 0 or less keeps the window's size (as SetWindowPos does); any other
-/// size, 1x1 or huge, is taken.
+/// MoveWindow's size as Wine's SetWindowPos takes it (dlls/win32u/window.c: 0..=32767): the
+/// program's window is that size (GetClientRect, 0x0 included), while the host window, which
+/// can't show 0 pixels, keeps its size for a 0 width or height.
 #[test]
 fn move_window_degenerate_sizes() {
     in_own_process(
@@ -237,14 +238,25 @@ fn move_window_degenerate_sizes() {
             let mut ctx = context();
             window(640, 480);
             let hwnd = HWND::from_raw(1);
-            for (w, h, want) in [
-                (0, 0, (640, 480)),
-                (-1, 300, (640, 480)),
-                (300, 0, (640, 480)),
-                (1, 1, (1, 1)),
-                (1 << 20, 1 << 20, (1 << 20, 1 << 20)),
+            for (w, h, want, client) in [
+                (0, 0, (640, 480), (0, 0)),
+                (-1, 300, (640, 480), (0, 300)),
+                (300, 0, (640, 480), (300, 0)),
+                (1, 1, (1, 1), (1, 1)),
+                (1 << 20, 1 << 20, (32767, 32767), (32767, 32767)),
             ] {
                 crate::user32::MoveWindow(&mut ctx, hwnd, 0, 0, w, h, false);
+                assert!(crate::user32::GetClientRect(
+                    &mut ctx,
+                    hwnd,
+                    crate::Ptr::new(0x3000)
+                ));
+                let r = ctx.memory.read::<crate::RECT>(0x3000);
+                assert_eq!(
+                    (r.right, r.bottom),
+                    client,
+                    "client after MoveWindow to {w}x{h}"
+                );
                 let win = crate::user32::state()
                     .window
                     .borrow()
@@ -369,7 +381,7 @@ fn screen_desktop_split_is_faked() {
             let mut ctx = context();
             crate::user32::GetSystemMetrics(&mut ctx, 0);
             let snap = crate::faked::snapshot_json();
-            if crate::user32::screen() != crate::user32::DESKTOP_SIZE {
+            if crate::user32::screen() != crate::user32::desktop_size() {
                 assert!(snap.contains("SM_CXSCREEN"), "{snap}");
             }
         },

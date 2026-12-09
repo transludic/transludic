@@ -79,35 +79,164 @@ pub fn CharNextA(ctx: &mut Context, lpsz: u32) -> u32 {
     }
 }
 
-/// Hooks are accepted and never called (id Tech 4's win_notaskkeys low-level keyboard hook).
-// Wine: dlls/user32/hook.c SetWindowsHookExA (hooks are installed and called there; here never
-// called: faked)
-#[win32_derive::dllexport]
-pub fn SetWindowsHookExA(
-    _ctx: &mut Context,
-    idHook: i32,
-    _lpfn: u32,
-    _hmod: u32,
-    _dwThreadId: u32,
-) -> u32 {
-    log::info!("SetWindowsHookExA({idHook}): accepted, not called");
-    crate::faked::faked!(
-        "user32",
-        "SetWindowsHookExA: the hook is accepted and never called"
-    );
-    // A handle per hook type (WH_MIN is -1): never 0, which would be a failure.
-    0x4802u32.wrapping_add(idHook as u32).max(1)
+/// The installed hooks' handles (SetWindowsHookEx; UnhookWindowsHookEx removes them).
+static HOOKS: std::sync::Mutex<(u32, std::collections::BTreeSet<u32>)> =
+    std::sync::Mutex::new((0, std::collections::BTreeSet::new()));
+
+fn hooks() -> std::sync::MutexGuard<'static, (u32, std::collections::BTreeSet<u32>)> {
+    HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Wine: dlls/win32u/hook.c NtUserSetWindowsHookEx and server/hook.c set_hook: the checks a
+/// hook must pass. Hooks are then accepted and never called (id Tech 4's win_notaskkeys
+/// low-level keyboard hook): faked.
+fn set_windows_hook(id: i32, proc_: u32, hmod: u32, tid: u32, cur: u32, func: &str) -> u32 {
+    const WH_MINHOOK: i32 = -1;
+    const WH_JOURNALRECORD: i32 = 0;
+    const WH_JOURNALPLAYBACK: i32 = 1;
+    const WH_SYSMSGFILTER: i32 = 6;
+    const WH_KEYBOARD_LL: i32 = 13;
+    const WH_MOUSE_LL: i32 = 14;
+    const WH_WINEVENT: i32 = 15;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_INVALID_FILTER_PROC: u32 = 1427;
+    const ERROR_HOOK_NEEDS_HMOD: u32 = 1428;
+    const ERROR_GLOBAL_ONLY_HOOK: u32 = 1429;
+    let fail = |e: u32| {
+        crate::kernel32::set_last_error(e);
+        0
+    };
+    if proc_ == 0 {
+        return fail(ERROR_INVALID_FILTER_PROC);
+    }
+    let journal = id == WH_JOURNALRECORD || id == WH_JOURNALPLAYBACK;
+    if tid != 0 {
+        if journal || matches!(id, WH_KEYBOARD_LL | WH_MOUSE_LL | WH_SYSMSGFILTER) {
+            return fail(ERROR_GLOBAL_ONLY_HOOK);
+        }
+    } else {
+        if journal {
+            return fail(ERROR_ACCESS_DENIED);
+        }
+        if hmod == 0 && !matches!(id, WH_KEYBOARD_LL | WH_MOUSE_LL) {
+            return fail(ERROR_HOOK_NEEDS_HMOD);
+        }
+    }
+    if !(WH_MINHOOK..=WH_WINEVENT).contains(&id) {
+        // (server: STATUS_INVALID_PARAMETER)
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    if tid != 0 && tid != cur {
+        // (The server's get_thread_from_id refuses a thread that doesn't exist; any is taken
+        // here, faked.)
+        crate::faked::faked!("user32", "SetWindowsHookEx: the thread id isn't checked");
+    }
+    log::info!("{func}({id}): accepted, not called");
+    crate::faked::faked!(
+        "user32",
+        "SetWindowsHookEx: the hook is accepted and never called"
+    );
+    let mut h = hooks();
+    // A handle no installed hook has (64K of them at most at once).
+    let mut handle = 0;
+    for _ in 0..=0x1_0000u32 {
+        h.0 = h.0.wrapping_add(1);
+        let candidate = 0x4800_0000 | (h.0 & 0xffff);
+        if !h.1.contains(&candidate) {
+            handle = candidate;
+            break;
+        }
+    }
+    if handle == 0 {
+        drop(h);
+        crate::kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    }
+    h.1.insert(handle);
+    handle
+}
+
+// Wine: dlls/user32/hook.c SetWindowsHookExA
+#[win32_derive::dllexport]
+pub fn SetWindowsHookExA(
+    ctx: &mut Context,
+    idHook: i32,
+    lpfn: u32,
+    hmod: u32,
+    dwThreadId: u32,
+) -> u32 {
+    set_windows_hook(
+        idHook,
+        lpfn,
+        hmod,
+        dwThreadId,
+        ctx.thread_id,
+        "SetWindowsHookExA",
+    )
+}
+
+// Wine: dlls/user32/hook.c SetWindowsHookExW
+#[win32_derive::dllexport]
+pub fn SetWindowsHookExW(
+    ctx: &mut Context,
+    idHook: i32,
+    lpfn: u32,
+    hmod: u32,
+    dwThreadId: u32,
+) -> u32 {
+    set_windows_hook(
+        idHook,
+        lpfn,
+        hmod,
+        dwThreadId,
+        ctx.thread_id,
+        "SetWindowsHookExW",
+    )
+}
+
+/// Wine: dlls/win32u/hook.c NtUserUnhookWindowsHookEx: an unknown hook is FALSE with
+/// ERROR_INVALID_HOOK_HANDLE.
+#[win32_derive::dllexport]
+pub fn UnhookWindowsHookEx(_ctx: &mut Context, hhk: u32) -> bool {
+    if hooks().1.remove(&hhk) {
+        return true;
+    }
+    crate::kernel32::set_last_error(1404); // ERROR_INVALID_HOOK_HANDLE
+    false
+}
+
+/// Wine: dlls/user32/hook.c CallNextHookEx (win32u call_next_hook): the next hook's result, 0
+/// when there is none. Hooks are never called here (faked at SetWindowsHookEx), so there is
+/// never a next one.
+#[win32_derive::dllexport]
+pub fn CallNextHookEx(
+    _ctx: &mut Context,
+    _hhk: u32,
+    _nCode: i32,
+    _wParam: u32,
+    _lParam: u32,
+) -> u32 {
+    0
+}
+
+/// Wine: dlls/win32u/dce.c NtUserRedrawWindow (paint.rs redraw).
 #[win32_derive::dllexport]
 pub fn RedrawWindow(
-    _ctx: &mut Context,
-    _hWnd: HWND,
-    _lprcUpdate: u32,
-    _hrgnUpdate: u32,
-    _flags: u32,
+    ctx: &mut Context,
+    hWnd: HWND,
+    lprcUpdate: u32,
+    hrgnUpdate: u32,
+    flags: u32,
 ) -> bool {
-    true
+    let rect = if lprcUpdate == 0 {
+        None
+    } else {
+        Ptr::<RECT>::new(lprcUpdate).read(&ctx.memory)
+    };
+    super::paint::redraw(ctx, hWnd.to_raw(), rect, hrgnUpdate, flags)
 }
 
 #[win32_derive::dllexport]
@@ -118,11 +247,6 @@ pub fn BringWindowToTop(_ctx: &mut Context, _hWnd: HWND) -> bool {
 #[win32_derive::dllexport]
 pub fn LockWindowUpdate(_ctx: &mut Context, _hWndLock: HWND) -> bool {
     true
-}
-
-#[win32_derive::dllexport]
-pub fn IsChild(_ctx: &mut Context, _hWndParent: HWND, _hWnd: HWND) -> bool {
-    false
 }
 
 #[win32_derive::dllexport]
@@ -143,10 +267,19 @@ pub fn GetSysColorBrush(ctx: &mut Context, nIndex: i32) -> u32 {
     crate::gdi32::CreateSolidBrush(ctx, rgb).to_raw()
 }
 
-/// RegisterClipboardFormatA: a format number per name (MFC registers its own at start-up).
+/// RegisterClipboardFormatA: a format number per name (MFC registers its own at start-up), an
+/// atom of the user atom table, as RegisterWindowMessage's (not the global atom table's: user32
+/// tests clipboard.c test_RegisterClipboardFormatA). Wine: dlls/user32/clipboard.c
+/// RegisterClipboardFormatA -> RegisterClipboardFormatW (NtAddAtom).
 #[win32_derive::dllexport]
 pub fn RegisterClipboardFormatA(ctx: &mut Context, lpszFormat: u32) -> u32 {
-    crate::kernel32::GlobalAddAtomA(ctx, lpszFormat) as u32
+    // (NULL converts to an empty string: ERROR_INVALID_NAME, as "".)
+    let name = if lpszFormat == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lpszFormat).to_string()
+    };
+    super::user_atom(&name).map_or(0, u32::from)
 }
 
 #[cfg(test)]
@@ -178,8 +311,14 @@ mod edge_tests {
         ctx.memory.write::<u8>(u32::MAX, b'z');
         assert_eq!(CharUpperA(&mut ctx, u32::MAX), u32::MAX);
         assert_eq!(ctx.memory.read::<u8>(u32::MAX), b'Z');
-        for id in [i32::MIN, -0x4802, -1, 0, 14, i32::MAX] {
-            assert_ne!(SetWindowsHookExA(&mut ctx, id, 0, 0, 0), 0, "{id}");
+        // Wine's validation (dlls/user32/tests/msg.c test_set_hook): a hook type outside
+        // WH_MINHOOK..WH_WINEVENT is refused, never a crash.
+        for id in [i32::MIN, -0x4802, 16, i32::MAX] {
+            assert_eq!(
+                SetWindowsHookExA(&mut ctx, id, 0x40_1000, 0x40_0000, 0),
+                0,
+                "{id}"
+            );
         }
     }
 }
