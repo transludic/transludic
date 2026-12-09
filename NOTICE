@@ -32,6 +32,9 @@ Copyright lines of the Wine files each one derives from are at its top.
     ffp_wgsl.rs, mod.rs, edge_tests.rs (in part)
   win32/winapi/src/d3d8/mod.rs, d3d6/d3d.rs, dsound.rs, kernel32/vista.rs
     (in part)
+  win32/winapi/src/kernel32/file.rs (when present): the FindFirstFile
+    pattern-matching functions fixup_mask and match_filename_part, adapted
+    from Wine's dlls/kernelbase/file.c and dlls/ntdll/unix/file.c
   win32/winapi/src/user32/text.rs (port)
   win32/winapi/src/kernel32/format_msg.rs, gdi32/font.rs, gdi32/text.rs,
     win32/winapi/src/dplayx.rs (in part)
