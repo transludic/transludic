@@ -394,13 +394,15 @@ fn transform_uv(m: &[f32; 16], [s, t]: [f32; 2]) -> [f32; 2] {
 
 /// The bytes of a `w` x `h` upload with `bpp` bytes per pixel and rows padded to `align`: the
 /// last row isn't padded.
-fn upload_len(w: i32, h: i32, bpp: u32, align: u32) -> usize {
+/// None when that doesn't fit in memory (the caller's GL_INVALID_VALUE).
+fn upload_len(w: i32, h: i32, bpp: u32, align: u32) -> Option<usize> {
     if w <= 0 || h <= 0 {
-        return 0;
+        return Some(0);
     }
     let (w, h) = (w as usize, h as usize);
-    let row = (w * bpp as usize).next_multiple_of(align.max(1) as usize);
-    row * (h - 1) + w * bpp as usize
+    let line = w.checked_mul(bpp as usize)?;
+    let row = line.checked_next_multiple_of(align.max(1) as usize)?;
+    row.checked_mul(h.saturating_sub(1))?.checked_add(line)
 }
 
 /// One context's state (wglCreateContext): everything the front keeps but the renderer and
@@ -476,6 +478,7 @@ impl Default for CtxState {
 
 /// A share group's objects (wglShareLists, Wine: dlls/opengl32/wgl.c struct display_lists):
 /// texture names and images and their GL textures. The display lists are list.rs's.
+// provenance: wine-informed dlls/opengl32/wgl.c struct display_lists
 #[derive(Default)]
 pub struct Group {
     names: std::collections::HashSet<u32>,
@@ -2280,7 +2283,10 @@ fn upload(
         return;
     };
     let align = alignment(false);
-    let len = upload_len(w, h, bpp, align);
+    let Some(len) = upload_len(w, h, bpp, align) else {
+        // Larger than any memory holds: GL_INVALID_VALUE (GL 1.1 spec 3.8.1's maximum size).
+        return list::error(list::GL_INVALID_VALUE);
+    };
     // The program's pixels; past the end of its memory (Windows: an access violation in the
     // driver) nothing is uploaded rather than a short image.
     let data = match pixels {
@@ -3192,13 +3198,14 @@ mod tests {
     #[test]
     fn upload_bytes_leave_the_last_row_unpadded() {
         // RGB, 3 pixels wide: rows of 9 bytes padded to 12.
-        assert_eq!(upload_len(3, 4, 3, 4), 12 * 3 + 9);
-        assert_eq!(upload_len(3, 1, 3, 4), 9);
-        assert_eq!(upload_len(4, 4, 4, 4), 64);
-        assert_eq!(upload_len(5, 2, 1, 8), 8 + 5);
-        assert_eq!(upload_len(0, 4, 4, 4), 0);
-        assert_eq!(upload_len(4, 0, 4, 4), 0);
-        assert_eq!(upload_len(-1, 4, 4, 4), 0);
+        assert_eq!(upload_len(3, 4, 3, 4), Some(12 * 3 + 9));
+        assert_eq!(upload_len(3, 1, 3, 4), Some(9));
+        assert_eq!(upload_len(4, 4, 4, 4), Some(64));
+        assert_eq!(upload_len(5, 2, 1, 8), Some(8 + 5));
+        assert_eq!(upload_len(0, 4, 4, 4), Some(0));
+        assert_eq!(upload_len(4, 0, 4, 4), Some(0));
+        assert_eq!(upload_len(-1, 4, 4, 4), Some(0));
+        assert_eq!(upload_len(i32::MAX, i32::MAX, 16, 4), None);
     }
 }
 

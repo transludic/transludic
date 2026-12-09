@@ -3,6 +3,7 @@
 //! back exactly; drawing doesn't light (glEnable(GL_LIGHTING) is a registered gap, front.rs
 //! set_cap). Mesa: main/light.c (_mesa_Lightfv, _mesa_LightModelfv, _mesa_GetLightfv,
 //! _mesa_GetMaterialfv, _mesa_ColorMaterial) and vbo/vbo_exec_api.c (vbo_Materialfv).
+// provenance: other-MIT src/mesa/main/light.c (the functions marked below; the rest from the GL 1.1 spec 2.13, tables 6.9/6.10)
 
 use super::front;
 use super::list;
@@ -116,11 +117,13 @@ impl Default for Lighting {
 }
 
 /// Table 2.6, GLint: (2c + 1) / (2^32 - 1) (Mesa: main/macros.h INT_TO_FLOAT).
+// provenance: other-MIT src/mesa/main/macros.h INT_TO_FLOAT
 fn int_to_float(c: i32) -> f32 {
     ((2. * c as f64 + 1.) / 4294967294.) as f32
 }
 
 /// 6.1.2: a color component as an integer (Mesa: main/macros.h FLOAT_TO_INT).
+// provenance: other-MIT src/mesa/main/macros.h FLOAT_TO_INT
 fn float_to_int(x: f32) -> i32 {
     (2147483647.0 * x as f64) as i32
 }
@@ -147,6 +150,7 @@ fn light_count(pname: u32) -> Option<u32> {
 }
 
 /// Mesa _mesa_Lightfv: the checks and the transformation into eye coordinates.
+// provenance: other-MIT src/mesa/main/light.c _mesa_Lightfv
 fn light(light: u32, pname: u32, p: [f32; 4]) {
     let Some(i) = light_index(light) else {
         return;
@@ -194,6 +198,7 @@ fn light(light: u32, pname: u32, p: [f32; 4]) {
 }
 
 /// Mesa _mesa_LightModelfv.
+// provenance: other-MIT src/mesa/main/light.c _mesa_LightModelfv
 fn light_model(pname: u32, p: [f32; 4]) {
     let [x, ..] = p;
     match pname {
@@ -245,6 +250,7 @@ fn material_count(pname: u32) -> Option<u32> {
 }
 
 /// Mesa vbo_Materialfv: allowed between glBegin and glEnd.
+// provenance: other-MIT src/mesa/vbo/vbo_exec_api.c vbo_Materialfv
 fn material(face: u32, pname: u32, p: [f32; 4]) {
     let Some(fs) = faces(face) else {
         return;
@@ -307,6 +313,7 @@ fn set_tracked(m: &mut Material, mode: u32, c: [f32; 4]) {
 }
 
 /// Mesa _mesa_ColorMaterial.
+// provenance: other-MIT src/mesa/main/light.c _mesa_ColorMaterial
 fn color_material(face: u32, mode: u32) {
     if faces(face).is_none() {
         return;
@@ -339,6 +346,7 @@ pub(crate) fn query(pname: u32) -> Option<Vec<f64>> {
 }
 
 /// glGetLight*'s values for a light and pname, None after recording the error.
+// provenance: other-MIT src/mesa/main/light.c _mesa_GetLightfv
 fn light_value(light: u32, pname: u32) -> Option<Vec<f32>> {
     if !list::outside_begin_end() {
         return None;
@@ -371,6 +379,7 @@ fn light_value(light: u32, pname: u32) -> Option<Vec<f32>> {
 }
 
 /// glGetMaterial*'s values: GL_FRONT or GL_BACK only (Mesa _mesa_GetMaterialfv).
+// provenance: other-MIT src/mesa/main/light.c _mesa_GetMaterialfv
 fn material_value(face: u32, pname: u32) -> Option<Vec<f32>> {
     if !list::outside_begin_end() {
         return None;

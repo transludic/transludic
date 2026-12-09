@@ -1,5 +1,6 @@
 //! Pixel formats and SwapBuffers, which OpenGlDrv looks up by name: one double-buffered
 //! 32-bit RGBA format with a 24-bit depth buffer.
+// provenance: wine-informed dlls/gdi32/opengl.c (pixel-format calls forwarded to opengl32)
 
 #![allow(non_snake_case, unused_variables)]
 
@@ -9,30 +10,35 @@ use crate::Context;
 // its wgl* functions): opengl32/pixelformat.rs.
 
 // Wine: dlls/gdi32/opengl.c ChoosePixelFormat (wglChoosePixelFormat)
+// provenance: wine-informed dlls/gdi32/opengl.c ChoosePixelFormat
 #[win32_derive::dllexport]
 pub fn ChoosePixelFormat(ctx: &mut Context, hdc: u32, ppfd: u32) -> i32 {
     crate::opengl32::pixelformat::choose(ctx, hdc, ppfd)
 }
 
 // Wine: dlls/gdi32/opengl.c SetPixelFormat (wglSetPixelFormat)
+// provenance: wine-informed dlls/gdi32/opengl.c SetPixelFormat
 #[win32_derive::dllexport]
 pub fn SetPixelFormat(_ctx: &mut Context, hdc: u32, format: i32, ppfd: u32) -> bool {
     crate::opengl32::pixelformat::set(hdc, format)
 }
 
 // Wine: dlls/gdi32/opengl.c GetPixelFormat (wglGetPixelFormat)
+// provenance: wine-informed dlls/gdi32/opengl.c GetPixelFormat
 #[win32_derive::dllexport]
 pub fn GetPixelFormat(_ctx: &mut Context, hdc: u32) -> i32 {
     crate::opengl32::pixelformat::get(hdc)
 }
 
 // Wine: dlls/gdi32/opengl.c DescribePixelFormat (wglDescribePixelFormat)
+// provenance: wine-informed dlls/gdi32/opengl.c DescribePixelFormat
 #[win32_derive::dllexport]
 pub fn DescribePixelFormat(ctx: &mut Context, hdc: u32, format: i32, size: u32, ppfd: u32) -> i32 {
     crate::opengl32::pixelformat::describe(ctx, hdc, format, size, ppfd)
 }
 
 // Wine: dlls/gdi32/opengl.c SwapBuffers (wglSwapBuffers)
+// provenance: wine-informed dlls/gdi32/opengl.c SwapBuffers
 #[win32_derive::dllexport]
 pub fn SwapBuffers(ctx: &mut Context, hdc: u32) -> bool {
     crate::opengl32::wglSwapBuffers(ctx, hdc)

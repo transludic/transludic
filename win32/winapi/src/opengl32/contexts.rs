@@ -11,6 +11,7 @@
 //!
 //! Calls with no context current go to the last one loaded (Windows' opengl32 makes them
 //! no-ops): a registered divergence (faked.rs) when it happens.
+// provenance: wine-informed dlls/opengl32/wgl.c wglCreateContext wglDeleteContext wglMakeCurrent wglShareLists
 
 use super::front::{CtxState, GL, Group};
 use super::list;
@@ -26,6 +27,7 @@ struct Ctx {
     saved: Option<Box<(CtxState, list::ListContext)>>,
 }
 
+// provenance: wine-informed dlls/opengl32/wgl.c struct display_lists
 struct Grp {
     /// The contexts in the group.
     refs: u32,
@@ -55,6 +57,7 @@ fn with<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
 }
 
 /// A new context with its own share group (wglCreateContext); 0 when handles run out.
+// provenance: wine-informed dlls/opengl32/wgl.c wglCreateContext
 pub fn create() -> u32 {
     with(|r| {
         let Some(mut h) = FIRST.checked_add(r.next) else {
@@ -103,6 +106,7 @@ pub fn any() -> bool {
 }
 
 /// wglMakeCurrent(hdc, h) for a context `h` of this registry: load its state.
+// provenance: wine-informed dlls/opengl32/wgl.c wglMakeContextCurrentARB
 pub fn make_current(h: u32) -> bool {
     if !is_context(h) {
         return false;
@@ -114,6 +118,7 @@ pub fn make_current(h: u32) -> bool {
 
 /// wglMakeCurrent(hdc, NULL): no context is current; false when none was (Wine:
 /// wglMakeCurrent's ERROR_INVALID_HANDLE case, which the caller reports).
+// provenance: wine-informed dlls/opengl32/wgl.c wglMakeCurrent
 pub fn release() -> bool {
     with(|r| r.current.take().is_some())
 }
@@ -240,6 +245,7 @@ fn unref(id: u32) {
 
 /// wglDeleteContext: false for a handle that isn't a context. The current one is released
 /// first (Wine: wglDeleteContext calls wglMakeCurrent(NULL, NULL)).
+// provenance: wine-informed dlls/opengl32/wgl.c wglDeleteContext
 pub fn delete(h: u32) -> bool {
     let Some(group) = with(|r| {
         let c = r.ctxs.remove(&h)?;
@@ -262,6 +268,7 @@ pub fn delete(h: u32) -> bool {
 /// glPushAttrib/glPopAttrib carry them (Wine: wgl.c wglCopyContext copies the groups it
 /// tracks the same way, through a dummy window with dst current). False for a handle that
 /// isn't a context. The context loaded before stays loaded.
+// provenance: wine-informed dlls/opengl32/wgl.c wglCopyContext
 pub fn copy(src: u32, dst: u32, mask: u32) -> bool {
     if !is_context(src) || !is_context(dst) {
         return false;
@@ -285,6 +292,7 @@ pub fn copy(src: u32, dst: u32, mask: u32) -> bool {
 /// wglShareLists(src, dst): dst takes src's share group. False for a handle that isn't a
 /// context, and when dst's group has had objects made or deleted (Wine: wglShareLists'
 /// display_lists.modified check).
+// provenance: wine-informed dlls/opengl32/wgl.c wglShareLists
 pub fn share(src: u32, dst: u32) -> bool {
     let Some((sg, dg)) = with(|r| {
         let sg = r.ctxs.get(&src)?.group;
@@ -293,11 +301,13 @@ pub fn share(src: u32, dst: u32) -> bool {
     }) else {
         return false;
     };
-    if sg == dg {
-        return true;
-    }
+    // Wine: wgl.c wglShareLists: a destination whose lists were modified is refused first,
+    // even when it already shares the source's.
     if with(|r| r.groups.get(&dg).is_none_or(|g| g.modified)) {
         return false;
+    }
+    if sg == dg {
+        return true;
     }
     let dst_loaded = with(|r| {
         if let Some(c) = r.ctxs.get_mut(&dst) {

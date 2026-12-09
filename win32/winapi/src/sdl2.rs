@@ -606,7 +606,7 @@ pub fn SDL_GL_GetAttribute(ctx: &mut Context, attr: u32, value: u32) -> i32 {
 #[win32_derive::dllexport]
 pub fn SDL_GL_CreateContext(ctx: &mut Context, window: u32) -> u32 {
     let [major, minor, ..] = *GL_CONTEXT_ATTRS.lock().unwrap();
-    let hglrc = crate::opengl32_core::create_context(ctx, 0, major as u32, minor as u32);
+    let hglrc = crate::opengl32_core::create_context(ctx, None, major as u32, minor as u32);
     // SDL makes the new context current.
     crate::opengl32_core::make_current(hglrc);
     hglrc

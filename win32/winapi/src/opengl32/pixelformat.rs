@@ -10,6 +10,7 @@
 //!
 //! The formats: double-buffered RGBA8 for windows, with a 24-bit depth and 8-bit stencil
 //! buffer (what render.rs draws into) and without them (asked for by PFD_DEPTH_DONTCARE).
+// provenance: wine-informed dlls/opengl32/wgl.c wglDescribePixelFormat wglGetPixelFormat wglSwapBuffers; choose() is wine-port (marked there)
 
 use crate::Context;
 use std::collections::HashMap;
@@ -62,11 +63,9 @@ const FORMATS: [Pfd; 2] = [format(24, 8), format(0, 0)];
 static SET: Mutex<Option<HashMap<(bool, u32), i32>>> = Mutex::new(None);
 
 /// The DC's window (0 for a memory DC), None when it isn't a usable DC.
+// provenance: wine-informed dlls/win32u/dce.c NtUserWindowFromDC
 pub fn dc_window(hdc: u32) -> Option<u32> {
-    let hwnd = crate::gdi32::lock()
-        .dcs
-        .get(crate::gdi32::HDC::from_raw(hdc))
-        .map(|dc| dc.hwnd)?;
+    let hwnd = crate::gdi32::lock().dc_hwnd(crate::gdi32::HDC::from_raw(hdc))?;
     if hwnd != 0 && !crate::user32::window_exists(hwnd) {
         return None;
     }
@@ -103,6 +102,7 @@ fn read(ctx: &Context, p: u32) -> Pfd {
 /// Wine: wgl.c wglDescribePixelFormat: the number of formats, 0 for an invalid DC
 /// (ERROR_INVALID_HANDLE), a too small size or an index out of range; a NULL descriptor
 /// only counts.
+// provenance: wine-informed dlls/opengl32/wgl.c wglDescribePixelFormat
 pub fn describe(ctx: &mut Context, hdc: u32, index: i32, size: u32, ppfd: u32) -> i32 {
     if dc_window(hdc).is_none() {
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
@@ -154,8 +154,9 @@ pub fn describe(ctx: &mut Context, hdc: u32, index: i32, size: u32, ppfd: u32) -
     count()
 }
 
-/// Wine: wgl.c wglChoosePixelFormat, its comparisons as they are (BYTE fields, "best"
-/// starting at -1, i.e. 255).
+/// ChoosePixelFormat: an invalid DC is ERROR_INVALID_HANDLE, a NULL descriptor 0; the format
+/// is best_format's.
+// provenance: wine-informed dlls/opengl32/wgl.c wglChoosePixelFormat
 pub fn choose(ctx: &mut Context, hdc: u32, ppfd: u32) -> i32 {
     if dc_window(hdc).is_none() {
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
@@ -165,6 +166,26 @@ pub fn choose(ctx: &mut Context, hdc: u32, ppfd: u32) -> i32 {
         return 0;
     }
     let want = read(ctx, ppfd);
+    if want.flags & PFD_DRAW_TO_BITMAP != 0 {
+        // Wine offers bitmap formats for memory DCs (win32u/opengl.c, osmesa / the DIB
+        // driver); we draw only to the window, so none of ours has PFD_DRAW_TO_BITMAP.
+        crate::faked::faked!(
+            "opengl32",
+            "ChoosePixelFormat with PFD_DRAW_TO_BITMAP: no bitmap pixel formats (Wine has them for memory DCs)"
+        );
+    }
+    best_format(&want, &FORMATS)
+}
+
+// ---- Ported from Wine (LGPL-2.1-or-later): replaceable as a unit.
+
+/// Wine: wgl.c wglChoosePixelFormat, its comparisons as they are (BYTE fields, "best"
+/// starting at -1, i.e. 255): the 1-based index of the best of `formats` for `want`, 0 for
+/// none.
+// SPDX-License-Identifier: LGPL-2.1-or-later (this function only: ported from Wine)
+// provenance: wine-port dlls/opengl32/wgl.c wglChoosePixelFormat (LGPL-2.1-or-later)
+fn best_format(want: &Pfd, formats: &[Pfd]) -> i32 {
+    let want = *want;
     let mut best = Pfd {
         flags: 0,
         pixel_type: 0,
@@ -176,7 +197,7 @@ pub fn choose(ctx: &mut Context, hdc: u32, ppfd: u32) -> i32 {
         aux: 255,
     };
     let (mut best_format, mut best_db, mut best_stereo) = (0i32, -1i64, -1i64);
-    for (i, f) in (1i32..).zip(FORMATS.iter()) {
+    for (i, f) in (1i32..).zip(formats.iter()) {
         if (want.pixel_type == PFD_TYPE_COLORINDEX) != (f.pixel_type == PFD_TYPE_COLORINDEX) {
             continue;
         }
@@ -260,8 +281,11 @@ pub fn choose(ctx: &mut Context, hdc: u32, ppfd: u32) -> i32 {
     best_format
 }
 
+// ---- End of the Wine port.
+
 /// Wine: win32u opengl.c win32u_wglGetPixelFormat (0 when none is set); an invalid DC is 0
 /// with ERROR_INVALID_PIXEL_FORMAT (opengl32 wglGetPixelFormat).
+// provenance: wine-informed dlls/win32u/opengl.c win32u_wglGetPixelFormat
 pub fn get(hdc: u32) -> i32 {
     let Some(hwnd) = dc_window(hdc) else {
         crate::kernel32::set_last_error(ERROR_INVALID_PIXEL_FORMAT);
@@ -276,6 +300,7 @@ pub fn get(hdc: u32) -> i32 {
 
 /// Wine: win32u opengl.c win32u_wglSetPixelFormat: an index out of range fails; a format
 /// already set stays, setting it again succeeds and another fails.
+// provenance: wine-informed dlls/win32u/opengl.c win32u_wglSetPixelFormat
 pub fn set(hdc: u32, index: i32) -> bool {
     let Some(hwnd) = dc_window(hdc) else {
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
@@ -290,12 +315,14 @@ pub fn set(hdc: u32, index: i32) -> bool {
 }
 
 // Wine: dlls/opengl32/wgl.c wglChoosePixelFormat
+// provenance: wine-informed dlls/opengl32/wgl.c wglChoosePixelFormat
 #[win32_derive::dllexport]
 pub fn wglChoosePixelFormat(ctx: &mut Context, hdc: u32, ppfd: u32) -> i32 {
     choose(ctx, hdc, ppfd)
 }
 
 // Wine: dlls/opengl32/wgl.c wglDescribePixelFormat
+// provenance: wine-informed dlls/opengl32/wgl.c wglDescribePixelFormat
 #[win32_derive::dllexport]
 pub fn wglDescribePixelFormat(
     ctx: &mut Context,
@@ -308,18 +335,21 @@ pub fn wglDescribePixelFormat(
 }
 
 // Wine: dlls/opengl32/wgl.c wglGetPixelFormat
+// provenance: wine-informed dlls/opengl32/wgl.c wglGetPixelFormat
 #[win32_derive::dllexport]
 pub fn wglGetPixelFormat(_ctx: &mut Context, hdc: u32) -> i32 {
     get(hdc)
 }
 
 // Wine: dlls/opengl32/thunks.c wglSetPixelFormat (win32u_wglSetPixelFormat)
+// provenance: wine-informed dlls/opengl32/wgl.c wglSetPixelFormat
 #[win32_derive::dllexport]
 pub fn wglSetPixelFormat(_ctx: &mut Context, hdc: u32, index: i32, _ppfd: u32) -> bool {
     set(hdc, index)
 }
 
 // Wine: dlls/opengl32/wgl.c wglSwapBuffers: an invalid DC fails with ERROR_INVALID_HANDLE.
+// provenance: wine-informed dlls/opengl32/wgl.c wglSwapBuffers
 #[win32_derive::dllexport]
 pub fn wglSwapBuffers(ctx: &mut Context, hdc: u32) -> bool {
     if dc_window(hdc).is_none() {

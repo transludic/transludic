@@ -10,6 +10,9 @@ use crate::{
 
 pub type HDC = HANDLE;
 
+/// How many released window DCs keep naming their window (Wine's DCE cache holds a few too).
+const RELEASED_KEPT: usize = 64;
+
 impl State {
     pub fn new_memory_dc(&mut self, bitmap: Bitmap) -> HDC {
         let (hbitmap, bitmap) = self.new_bitmap_handle(bitmap);
@@ -17,8 +20,34 @@ impl State {
         self.dcs.add(dc)
     }
 
+    // provenance: wine-informed dlls/win32u/dce.c release_dc
     pub fn release_dc(&mut self, hdc: HDC) {
+        let hwnd = self.dcs.get(hdc).map_or(0, |dc| dc.hwnd);
         self.dcs.remove(hdc);
+        let raw = hdc.to_raw();
+        self.released.retain(|&(h, _)| h != raw);
+        if hwnd != 0 {
+            if self.released.len() >= RELEASED_KEPT {
+                self.released.pop_front();
+            }
+            self.released.push_back((raw, hwnd));
+        }
+    }
+
+    /// The window a DC draws to: 0 for a memory DC, the window of a window DC (also after
+    /// ReleaseDC, as Wine's), None for a handle that isn't a DC.
+    // Wine: dlls/win32u/dce.c NtUserWindowFromDC (a released DCE keeps its hwnd)
+    // provenance: wine-informed dlls/win32u/dce.c NtUserWindowFromDC
+    pub fn dc_hwnd(&self, hdc: HDC) -> Option<u32> {
+        if let Some(dc) = self.dcs.get(hdc) {
+            return Some(dc.hwnd);
+        }
+        let raw = hdc.to_raw();
+        self.released
+            .iter()
+            .rev()
+            .find(|&&(h, _)| h == raw)
+            .map(|&(_, w)| w)
     }
 }
 

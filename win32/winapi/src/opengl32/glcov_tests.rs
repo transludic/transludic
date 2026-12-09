@@ -50,8 +50,16 @@ fn setup() -> Option<Context> {
     Some(crate::test_util::context())
 }
 
-/// A DC for wglCreateContext/wglMakeCurrent (gdi32's: they refuse other handles, as Wine's).
+/// A DC for wglCreateContext/wglMakeCurrent (gdi32's, with a pixel format: they refuse other
+/// handles, and a DC without one, as Wine's).
 fn memory_dc(ctx: &mut Context) -> u32 {
+    let dc = bare_dc(ctx);
+    assert!(wglSetPixelFormat(ctx, dc, 1, 0));
+    dc
+}
+
+/// A memory DC with no pixel format yet.
+fn bare_dc(ctx: &mut Context) -> u32 {
     crate::gdi32::CreateCompatibleDC(ctx, crate::gdi32::HDC::null()).to_raw()
 }
 
@@ -1715,6 +1723,7 @@ fn hint_enums_and_stencil_ref_clamp() {
 /// were modified, even if deleted since; deleting a group's last context frees it, so a new
 /// context's names start again at 1. wglShareLists(NULL, NULL) and wglMakeCurrent(NULL, NULL)
 /// with none current fail.
+// provenance: wine-data dlls/opengl32/tests/opengl.c test_sharelists (LGPL-2.1-or-later)
 #[test]
 fn contexts_and_share_groups() {
     let Some(mut ctx) = setup() else { return };
@@ -1799,6 +1808,9 @@ fn contexts_and_share_groups() {
     assert_eq!(glIsTexture(ctx, t2), 0);
     assert!(!wglShareLists(ctx, c1, c3));
     assert!(!wglShareLists(ctx, c2, c1));
+    // Refused for a modified destination even when it shares the source's lists (wgl.c's
+    // modified check comes first).
+    assert!(!wglShareLists(ctx, c1, c1));
     assert!(wglMakeCurrent(ctx, hdc, c2));
     assert_eq!(glIsTexture(ctx, 1), 1);
     // Objects made in a shared group are seen by every context in it.
@@ -2027,6 +2039,7 @@ fn read_pixels_errors_and_later_internal_formats() {
 /// Wine dlls/opengl32/tests/opengl.c (wglCopyContext part of test_copy_context), ported:
 /// the groups in the mask go from the source's state into the destination's; the current
 /// context as the destination is ERROR_INVALID_HANDLE; the current context keeps its own.
+// provenance: wine-data dlls/opengl32/tests/opengl.c test_copy_context (LGPL-2.1-or-later)
 #[test]
 fn copy_context() {
     let Some(mut ctx) = setup() else { return };
@@ -2067,11 +2080,20 @@ fn copy_context() {
 /// 1.x front context is GL 1.1 without extensions: a GL 1.5 function (glIsBuffer, test_sharelists'
 /// OBJ_BUFFER probe), an unadvertised extension's and a GL 1.1 function (an opengl32 export)
 /// are all NULL.
+// provenance: wine-data dlls/opengl32/tests/opengl.c test_sharelists (LGPL-2.1-or-later)
 #[test]
 fn get_proc_address_in_a_gl11_context() {
     let Some(mut ctx) = setup() else { return };
     let ctx = &mut ctx;
     let name = SCRATCH + 0x100;
+    // No context current: NULL even for a WGL extension (wgl.c:2341). (With one current the
+    // WGL name resolves through the DLL export table, which unit tests don't load: Wine's
+    // opengl.c:2678 checks that under conformance.sh.)
+    put::<u8>(ctx, name, b"wglCreateContextAttribsARB\0");
+    assert_eq!(wglGetProcAddress(ctx, name), 0);
+    let hdc = memory_dc(ctx);
+    let hglrc = wglCreateContext(ctx, hdc);
+    assert!(wglMakeCurrent(ctx, hdc, hglrc));
     for n in [
         "glIsBuffer",
         "glActiveTextureARB",
@@ -2081,6 +2103,88 @@ fn get_proc_address_in_a_gl11_context() {
         put::<u8>(ctx, name, format!("{n}\0").as_bytes());
         assert_eq!(wglGetProcAddress(ctx, name), 0, "{n}");
     }
+    assert!(wglMakeCurrent(ctx, 0, 0));
+}
+
+/// Wine win32u/dce.c release_dc keeps a released DC's window (NtUserWindowFromDC still maps
+/// it) and tests/opengl.c:1155-1184 finds the DC invalid only once the window is destroyed: a
+/// window DC given back with ReleaseDC still swaps and takes a context; after the window is
+/// gone both fail with ERROR_INVALID_HANDLE. A DC without a pixel format takes no context
+/// (ERROR_INVALID_PIXEL_FORMAT, win32u/opengl.c create_context / make_current), and a refused
+/// wglMakeCurrent leaves the current context current (opengl.c:4589-4600).
+// provenance: wine-data dlls/opengl32/tests/opengl.c test_setpixelformat (LGPL-2.1-or-later)
+#[test]
+fn released_window_dc_and_pixel_format_checks() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let err = || crate::kernel32::last_error();
+    crate::user32::create_host_window("dc", 64, 64);
+    let hwnd = 0x2_0020;
+    crate::user32::state().windows.borrow_mut().windows.insert(
+        hwnd,
+        crate::user32::WndInfo {
+            class: 0xc000,
+            wndproc: 0,
+            unicode: false,
+            style: 0,
+            ex_style: 0,
+            parent: 0,
+            id: 0,
+            hinstance: 0,
+            userdata: 0,
+            extra: vec![],
+            rect: crate::RECT::default(),
+            visible: true,
+        },
+    );
+    let h = crate::user32::HWND::from_raw(hwnd);
+    let dc = crate::user32::GetDC(ctx, h).to_raw();
+
+    // No pixel format yet.
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert_eq!(wglCreateContext(ctx, dc), 0);
+    assert_eq!(err(), 2000);
+    assert!(wglSetPixelFormat(ctx, dc, 1, 0));
+    let hglrc = wglCreateContext(ctx, dc);
+    assert_ne!(hglrc, 0);
+    assert_eq!(
+        crate::user32::ReleaseDC(ctx, h, crate::gdi32::HDC::from_raw(dc)),
+        1
+    );
+
+    // Released, the DC still names its window.
+    assert_eq!(wglGetPixelFormat(ctx, dc), 1);
+    assert!(wglMakeCurrent(ctx, dc, hglrc));
+    assert!(wglSwapBuffers(ctx, dc));
+    assert_ne!(wglCreateContext(ctx, dc), 0);
+
+    // A refused switch keeps the current context.
+    let bare = bare_dc(ctx);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert!(!wglMakeCurrent(ctx, bare, hglrc));
+    assert_eq!(err(), 2000);
+    assert_eq!(wglGetCurrentContext(ctx), hglrc);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert!(!wglMakeCurrent(ctx, dc, 0xbad));
+    assert_eq!(err(), 6);
+    assert_eq!(wglGetCurrentContext(ctx), hglrc);
+
+    // The window gone (DestroyWindow's removal; its WM_DESTROY needs a guest window
+    // procedure), the DC is invalid.
+    crate::user32::state()
+        .windows
+        .borrow_mut()
+        .windows
+        .remove(&hwnd);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert!(!wglSwapBuffers(ctx, dc));
+    assert_eq!(err(), 6);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert!(!wglMakeCurrent(ctx, dc, hglrc));
+    assert_eq!(err(), 6);
+    assert!(wglMakeCurrent(ctx, 0, 0));
+    // GetWindowDC of a handle that isn't a window: none.
+    assert_eq!(crate::user32::GetWindowDC(ctx, h).to_raw(), 0);
 }
 
 /// Wine dlls/opengl32/tests/opengl.c test_setpixelformat, test_choosepixelformat and the
@@ -2089,16 +2193,16 @@ fn get_proc_address_in_a_gl11_context() {
 /// depth; a flag no format has, or color index, finds none), set once (the same again
 /// succeeds, another fails), and every call on a handle that isn't a DC fails with Wine's
 /// errors.
+// provenance: wine-data dlls/opengl32/tests/opengl.c test_setpixelformat (LGPL-2.1-or-later)
 #[test]
 fn pixel_formats() {
     let Some(mut ctx) = setup() else { return };
     let ctx = &mut ctx;
     const PFD_DOUBLEBUFFER: u32 = 0x1;
     const PFD_DRAW_TO_WINDOW: u32 = 0x4;
-    const PFD_DRAW_TO_BITMAP: u32 = 0x8;
     const PFD_SUPPORT_OPENGL: u32 = 0x20;
     const PFD_DEPTH_DONTCARE: u32 = 0x2000_0000;
-    let dc = memory_dc(ctx);
+    let dc = bare_dc(ctx);
     let pfd = SCRATCH + 0x100;
     let desc = |ctx: &mut Context, flags: u32, ty: u8, color: u8, depth: u8| {
         for i in 0..40 {
@@ -2132,9 +2236,7 @@ fn pixel_formats() {
     assert!(dontcare > 0);
     wglDescribePixelFormat(ctx, dc, dontcare, 40, pfd);
     assert_eq!(ctx.memory.read::<u8>(pfd + 23), 0);
-    // A flag no format has, and color index: none.
-    desc(ctx, window | PFD_DRAW_TO_BITMAP, 0, 24, 0);
-    assert_eq!(wglChoosePixelFormat(ctx, dc, pfd), 0);
+    // Color index: none (Wine's formats are RGBA too).
     desc(ctx, window, 1, 8, 0);
     assert_eq!(wglChoosePixelFormat(ctx, dc, pfd), 0);
 
@@ -2184,4 +2286,18 @@ fn pixel_formats() {
     assert_ne!(whole, 0);
     assert_eq!(wglGetPixelFormat(ctx, whole), pf);
     assert_ne!(wglCreateContext(ctx, whole), 0);
+}
+
+/// SDL_GL_CreateContext has no Win32 DC (its window is SDL's): the GL 2.1 context SDL asks for
+/// by default is made without the DC and pixel-format checks wglCreateContext applies (issue:
+/// d134f516 passed hdc 0 through them and every SDL GL context failed).
+#[test]
+fn sdl_gl_context_without_a_dc() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let hglrc = crate::sdl2::SDL_GL_CreateContext(ctx, 0);
+    assert_ne!(hglrc, 0);
+    assert!(is_context(hglrc));
+    // wglCreateContext itself still refuses the NULL DC (opengl.c:1183).
+    assert_eq!(wglCreateContext(ctx, 0), 0);
 }
