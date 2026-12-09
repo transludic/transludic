@@ -283,12 +283,17 @@ pub mod IDirect3DLight {
         } else {
             color
         };
+        // type, diffuse, specular, ambient (0), then position, direction, range .. phi.
         let mut l7 = [0u32; 26];
-        l7[0] = ty;
-        l7[1..5].copy_from_slice(&color);
-        l7[5..9].copy_from_slice(&specular);
-        // ambient 9..13 stays 0; position, direction, range .. phi.
-        l7[13..26].copy_from_slice(&d[6..19]);
+        for (o, v) in l7.iter_mut().zip(
+            std::iter::once(ty)
+                .chain(color)
+                .chain(specular)
+                .chain(zero)
+                .chain(d.iter().skip(6).take(13).copied()),
+        ) {
+            *o = v;
+        }
         let mut light = [0u32; 20];
         light[..19].copy_from_slice(&d);
         let mut st = lock();

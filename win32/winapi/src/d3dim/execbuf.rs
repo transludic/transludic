@@ -76,8 +76,8 @@ pub fn is_buffer(this: u32) -> bool {
 pub fn create(ctx: &mut Context, device: u32, desc: u32) -> Result<u32, u32> {
     let size = rd(ctx, desc).ok_or(DDERR_INVALIDPARAMS)?;
     let mut d = [0u32; 5];
-    for (i, w) in d.iter_mut().enumerate().take((size / 4).min(5) as usize) {
-        *w = rd(ctx, desc.wrapping_add(4 * i as u32)).unwrap_or(0);
+    for (i, w) in d.iter_mut().enumerate().take((size >> 2).min(5) as usize) {
+        *w = rd(ctx, desc.wrapping_add((i as u32).wrapping_mul(4))).unwrap_or(0);
     }
     if d[1] & D3DDEB_LPDATA == 0 {
         d[4] = 0;
@@ -171,11 +171,14 @@ pub fn execute(ctx: &mut Context, this: u32, device: u32) -> u32 {
     // D3DVERTEX-sized records from dwVertexOffset to the end of the buffer.
     let vertex_offset = b.data[1];
     let src: Vec<u8> = if vertex_offset < buf_size {
-        let n = (buf_size - vertex_offset) / VSIZE;
+        let n = buf_size
+            .wrapping_sub(vertex_offset)
+            .checked_div(VSIZE)
+            .unwrap_or(0);
         crate::guest::bytes(
             &ctx.memory,
             base.wrapping_add(vertex_offset),
-            (n * VSIZE) as usize,
+            n.wrapping_mul(VSIZE) as usize,
         )
         .map(|x| x.to_vec())
         .unwrap_or_default()
@@ -195,8 +198,8 @@ pub fn execute(ctx: &mut Context, this: u32, device: u32) -> u32 {
         let current = instr;
         let (Some(op), Some(size), Some(count)) = (
             u8_at(ctx, instr),
-            u8_at(ctx, instr + 1),
-            u16_at(ctx, instr + 2),
+            u8_at(ctx, instr.wrapping_add(1)),
+            u16_at(ctx, instr.wrapping_add(2)),
         ) else {
             break;
         };
@@ -207,8 +210,9 @@ pub fn execute(ctx: &mut Context, this: u32, device: u32) -> u32 {
                 // D3DPOINT { wCount, wFirst }: draws of the processed vertices.
                 let dst = buffer(this).map_or(0, |x| x.dst);
                 for i in 0..count {
-                    let p = instr.wrapping_add(4 * i);
-                    let (Some(n), Some(first)) = (u16_at(ctx, p), u16_at(ctx, p + 2)) else {
+                    let p = instr.wrapping_add(i.wrapping_mul(4));
+                    let (Some(n), Some(first)) = (u16_at(ctx, p), u16_at(ctx, p.wrapping_add(2)))
+                    else {
                         break;
                     };
                     if dst != 0 && n != 0 {
@@ -222,11 +226,12 @@ pub fn execute(ctx: &mut Context, this: u32, device: u32) -> u32 {
                 if count == 0 {
                     continue;
                 }
-                let mut indices = Vec::with_capacity((count * per) as usize);
+                let mut indices = Vec::with_capacity(count.wrapping_mul(per) as usize);
                 for _ in 0..count {
                     // D3DLINE { v1, v2 }, D3DTRIANGLE { v1, v2, v3, wFlags }.
                     for k in 0..per {
-                        indices.push(u16_at(ctx, instr + 2 * k).unwrap_or(0));
+                        indices
+                            .push(u16_at(ctx, instr.wrapping_add(k.wrapping_mul(2))).unwrap_or(0));
                     }
                     instr = instr.wrapping_add(size);
                 }
@@ -310,9 +315,9 @@ pub fn execute(ctx: &mut Context, this: u32, device: u32) -> u32 {
                 for _ in 0..count {
                     // D3DPROCESSVERTICES { dwFlags, wStart, wDest, dwCount, dwReserved }.
                     let flags = rd(ctx, instr).unwrap_or(0);
-                    let start = u16_at(ctx, instr + 4).unwrap_or(0) as u32;
-                    let dest = u16_at(ctx, instr + 6).unwrap_or(0) as u32;
-                    let n = rd(ctx, instr + 8).unwrap_or(0);
+                    let start = u16_at(ctx, instr.wrapping_add(4)).unwrap_or(0) as u32;
+                    let dest = u16_at(ctx, instr.wrapping_add(6)).unwrap_or(0) as u32;
+                    let n = rd(ctx, instr.wrapping_add(8)).unwrap_or(0);
                     if flags & PV_UPDATEEXTENTS != 0 {
                         crate::faked::faked!(
                             "d3dim",
@@ -382,7 +387,9 @@ pub fn execute(ctx: &mut Context, this: u32, device: u32) -> u32 {
                     instr = instr.wrapping_add(size);
                 }
                 if let Some(x) = lock().exec_buffers.get_mut(&this) {
-                    x.data[6..12].copy_from_slice(&status);
+                    for (o, v) in x.data.iter_mut().skip(6).zip(status) {
+                        *o = v;
+                    }
                 }
             }
             other => {

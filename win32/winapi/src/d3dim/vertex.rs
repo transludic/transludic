@@ -74,7 +74,7 @@ fn normalise(v: [f32; 3]) -> [f32; 3] {
 }
 
 fn mat(m: &[f32; 16], r: usize, c: usize) -> f32 {
-    m.get(r * 4 + c).copied().unwrap_or(0.0)
+    m.get(super::ix(r, c)).copied().unwrap_or(0.0)
 }
 
 fn vec4_transform(v: [f32; 4], m: &[f32; 16]) -> [f32; 4] {
@@ -96,7 +96,7 @@ fn vec3_transform(v: [f32; 3], m: &[f32; 16]) -> [f32; 3] {
 // provenance: wine-port dlls/wined3d/device.c invert_matrix_3d (LGPL-2.1-or-later)
 /// wined3d: invert_matrix_3d (the upper-left 3x3; a singular matrix is kept as it is).
 fn invert_3d(m: &[f32; 16]) -> [f32; 16] {
-    let g = |r: usize, c: usize| mat(m, r - 1, c - 1);
+    let g = |r: usize, c: usize| mat(m, r.wrapping_sub(1), c.wrapping_sub(1));
     let terms = [
         g(1, 1) * g(2, 2) * g(3, 3),
         g(2, 1) * g(3, 2) * g(1, 3),
@@ -120,7 +120,7 @@ fn invert_3d(m: &[f32; 16]) -> [f32; 16] {
     let det = 1.0 / det;
     let mut o = *m;
     let mut set = |r: usize, c: usize, v: f32| {
-        if let Some(x) = o.get_mut((r - 1) * 4 + (c - 1)) {
+        if let Some(x) = o.get_mut(super::ix(r.wrapping_sub(1), c.wrapping_sub(1))) {
             *x = v;
         }
     };
@@ -143,7 +143,7 @@ fn normal_matrix(modelview: &[f32; 16]) -> [f32; 16] {
     let mut n = [0f32; 16];
     for r in 0..3 {
         for c in 0..3 {
-            if let Some(x) = n.get_mut(r * 4 + c) {
+            if let Some(x) = n.get_mut(super::ix(r, c)) {
                 *x = mat(&mv, c, r);
             }
         }
@@ -435,7 +435,7 @@ pub(super) fn process_vertices(
         let b = src.get(off..off.checked_add(VSIZE as usize)?)?;
         let mut w = [0u32; 8];
         for (o, c) in w.iter_mut().zip(b.chunks_exact(4)) {
-            *o = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            *o = u32::from_le_bytes(c.try_into().unwrap_or_default());
         }
         Some(w)
     };

@@ -138,7 +138,7 @@ pub(crate) fn rd_words<const N: usize>(ctx: &Context, addr: u32) -> Option<[u32;
     let b = crate::guest::bytes(&ctx.memory, addr, N.checked_mul(4)?)?;
     let mut out = [0u32; N];
     for (o, c) in out.iter_mut().zip(b.chunks_exact(4)) {
-        *o = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        *o = u32::from_le_bytes(c.try_into().unwrap_or_default());
     }
     Some(out)
 }
@@ -447,18 +447,23 @@ pub(crate) const IDENTITY: [f32; 16] = [
 
 // provenance: wine-port dlls/ddraw/utils.c multiply_matrix (LGPL-2.1-or-later)
 /// Wine: multiply_matrix (dlls/ddraw/utils.c), with its argument order: dst._ij = sum_k
+/// Row `r`, column `c` of a 4x4 matrix (0-based) as an index of its 16 floats.
+pub(crate) fn ix(r: usize, c: usize) -> usize {
+    r.wrapping_mul(4).wrapping_add(c)
+}
+
 /// src1._kj * src2._ik, i.e. src2 x src1 in D3D's row-vector terms (so
 /// multiply_matrix(view, world) is world x view).
 pub(crate) fn multiply_matrix(src1: &[f32; 16], src2: &[f32; 16]) -> [f32; 16] {
     let mut out = [0f32; 16];
-    let at = |m: &[f32; 16], r: usize, c: usize| m.get(r * 4 + c).copied().unwrap_or(0.0);
+    let at = |m: &[f32; 16], r: usize, c: usize| m.get(ix(r, c)).copied().unwrap_or(0.0);
     for i in 0..4 {
         for j in 0..4 {
             let mut s = 0f32;
             for k in 0..4 {
                 s += at(src2, i, k) * at(src1, k, j);
             }
-            if let Some(o) = out.get_mut(i * 4 + j) {
+            if let Some(o) = out.get_mut(ix(i, j)) {
                 *o = s;
             }
         }

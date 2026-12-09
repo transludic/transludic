@@ -461,7 +461,14 @@ pub mod IDirect3D3 {
     /// Wine: d3d3_CreateDevice makes an IDirect3DDevice3 on the surface. Not here: refused
     /// (faked), the out pointer NULL.
     #[win32_derive::dllexport]
-    pub fn CreateDevice(ctx: &mut Context, _this: u32, _rclsid: u32, _surface: u32, device: u32, outer: u32) -> u32 {
+    pub fn CreateDevice(
+        ctx: &mut Context,
+        _this: u32,
+        _rclsid: u32,
+        _surface: u32,
+        device: u32,
+        outer: u32,
+    ) -> u32 {
         note("IDirect3D3::CreateDevice");
         if outer != 0 {
             return CLASS_E_NOAGGREGATION;
@@ -476,7 +483,14 @@ pub mod IDirect3D3 {
 
     /// Wine: d3d3_CreateVertexBuffer. Not here: refused (faked).
     #[win32_derive::dllexport]
-    pub fn CreateVertexBuffer(ctx: &mut Context, _this: u32, _desc: u32, buffer: u32, _flags: u32, _outer: u32) -> u32 {
+    pub fn CreateVertexBuffer(
+        ctx: &mut Context,
+        _this: u32,
+        _desc: u32,
+        buffer: u32,
+        _flags: u32,
+        _outer: u32,
+    ) -> u32 {
         note("IDirect3D3::CreateVertexBuffer");
         crate::faked::faked!(
             "d3dim",
@@ -488,7 +502,13 @@ pub mod IDirect3D3 {
 
     /// Wine: d3d3_EnumZBufferFormats. Not here: refused (faked), nothing enumerated.
     #[win32_derive::dllexport]
-    pub fn EnumZBufferFormats(_ctx: &mut Context, _this: u32, _device_iid: u32, _cb: u32, _context: u32) -> u32 {
+    pub fn EnumZBufferFormats(
+        _ctx: &mut Context,
+        _this: u32,
+        _device_iid: u32,
+        _cb: u32,
+        _context: u32,
+    ) -> u32 {
         note("IDirect3D3::EnumZBufferFormats");
         crate::faked::faked!(
             "d3dim",

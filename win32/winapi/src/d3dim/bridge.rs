@@ -208,7 +208,6 @@ fn copy_rows(ctx: &mut Context, s: &Surface, data: u32, to_mirror: bool) -> u64 
     let (pitch, _) = crate::d3d9::image_size(m.format, m.width, m.height);
     let stride = s.stride();
     let mut moved = 0u64;
-    let mut buf = vec![0u8; row];
     for y in 0..m.height.min(s.height) {
         let (src, dst) = if to_mirror {
             (
@@ -224,7 +223,7 @@ fn copy_rows(ctx: &mut Context, s: &Surface, data: u32, to_mirror: bool) -> u64 
         let Some(b) = crate::guest::bytes(&ctx.memory, src, row) else {
             break;
         };
-        buf.copy_from_slice(b);
+        let buf = b.to_vec();
         if !crate::guest::write_bytes(&mut ctx.memory, dst, &buf) {
             break;
         }

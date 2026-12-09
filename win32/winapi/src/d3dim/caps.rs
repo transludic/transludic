@@ -189,8 +189,8 @@ pub fn device_desc(ctx: &mut Context) -> Desc {
     set(9, 1);
     set(10, g(C9_MAXLIGHTS));
     for (i, v) in prim.iter().enumerate() {
-        set(11 + i, *v);
-        set(25 + i, *v);
+        set(i.wrapping_add(11), *v);
+        set(i.wrapping_add(25), *v);
     }
     set(39, 0x400 | 0x200 | 0x100); // DDBD_16 | DDBD_24 | DDBD_32
     set(40, 0x400 | 0x200); // DDBD_16 | DDBD_24
@@ -207,8 +207,8 @@ pub fn device_desc(ctx: &mut Context) -> Desc {
     set(51, g(C9_MAXREPEAT));
     set(52, g(C9_MAXASPECT));
     set(53, g(C9_MAXANISO));
-    for i in 0..4 {
-        set(54 + i, g(C9_GUARD + i));
+    for i in 0..4usize {
+        set(i.wrapping_add(54), g(C9_GUARD.wrapping_add(i)));
     }
     set(58, g(C9_EXTENTS));
     set(59, g(C9_STENCIL) & 0xff);
@@ -321,7 +321,8 @@ pub fn enum_devices(ctx: &mut Context, cb: u32, context: u32, version: u32, desc
     // Strings live in guest memory for the callback (Tomb Raider 3 writes into the
     // description, Motoracer 2 into the name: room is left, as Wine's arrays).
     let strings = heap_alloc(ctx, 64 + 64 + 50);
-    let (ref_desc, wine_desc, name) = (strings, strings + 64, strings + 128);
+    let (ref_desc, wine_desc, name) =
+        (strings, strings.wrapping_add(64), strings.wrapping_add(128));
     crate::guest::write_cstr(&mut ctx.memory, ref_desc, b"RGB Direct3D emulation");
     crate::guest::write_cstr(
         &mut ctx.memory,
@@ -335,7 +336,7 @@ pub fn enum_devices(ctx: &mut Context, cb: u32, context: u32, version: u32, desc
         crate::guest::write_cstr(&mut ctx.memory, name, dev_name);
         crate::guest::write_bytes(&mut ctx.memory, guid_at, &guid(g));
         wr_words(ctx, descs, h);
-        wr_words(ctx, descs + DESC_V3, l);
+        wr_words(ctx, descs.wrapping_add(DESC_V3), l);
         let r = ctx.call_guest(
             runtime::Cont(Context::enter_func, cb),
             &[guid_at, desc, name, descs, descs + DESC_V3, context],
@@ -361,7 +362,7 @@ pub fn find_device(ctx: &mut Context, fds: u32, fdr: u32, guids: &[&str], desc_s
     // D3DFINDDEVICESEARCH { dwSize, dwFlags, bHardware, dcmColorModel, guid, dwCaps, dpcPrimCaps }
     // is 4 * 4 + 16 + 4 + 56 = 92 bytes.
     let (Some(fds_size), Some(fds_flags), Some(fdr_size)) =
-        (rd(ctx, fds), rd(ctx, fds + 4), rd(ctx, fdr))
+        (rd(ctx, fds), rd(ctx, fds.wrapping_add(4)), rd(ctx, fdr))
     else {
         return DDERR_INVALIDPARAMS;
     };
@@ -379,7 +380,7 @@ pub fn find_device(ctx: &mut Context, fds: u32, fdr: u32, guids: &[&str], desc_s
     }
     if fds_flags & 2 != 0 {
         // D3DFDS_GUID
-        let Some(g) = guid_at(ctx, fds + 16) else {
+        let Some(g) = guid_at(ctx, fds.wrapping_add(16)) else {
             return DDERR_INVALIDPARAMS;
         };
         let known = g == IID_D3DDEVICE_WINED3D || guids.iter().any(|n| guid(n) == g);
@@ -389,12 +390,13 @@ pub fn find_device(ctx: &mut Context, fds: u32, fdr: u32, guids: &[&str], desc_s
     }
     let mut d = device_desc(ctx);
     d[0] = desc_size;
-    crate::guest::write_bytes(&mut ctx.memory, fdr + 4, &IID_D3DDEVICE_WINED3D);
-    let each = (fdr_size - 20) / 2;
-    let words = each as usize / 4;
+    crate::guest::write_bytes(&mut ctx.memory, fdr.wrapping_add(4), &IID_D3DDEVICE_WINED3D);
+    // fdr_size is one of v1, v2, v3 (checked above), each above 20.
+    let each = fdr_size.saturating_sub(20) >> 1;
+    let words = each as usize >> 2;
     let part = d.get(..words).unwrap_or(&d);
-    wr_words(ctx, fdr + 20, part);
-    wr_words(ctx, fdr + 20 + each, part);
+    wr_words(ctx, fdr.wrapping_add(20), part);
+    wr_words(ctx, fdr.wrapping_add(20).wrapping_add(each), part);
     D3D_OK
 }
 
@@ -427,9 +429,9 @@ pub fn enum_texture_formats(ctx: &mut Context, cb: u32, context: u32) -> u32 {
             b.fill(0);
         }
         wr(ctx, sd, 108);
-        wr(ctx, sd + 4, 0x1000 | 0x1); // DDSD_PIXELFORMAT | DDSD_CAPS
-        wr_words(ctx, sd + 72, &crate::d3d6::pf_of_format(f));
-        wr(ctx, sd + 104, DDSCAPS_TEXTURE);
+        wr(ctx, sd.wrapping_add(4), 0x1000 | 0x1); // DDSD_PIXELFORMAT | DDSD_CAPS
+        wr_words(ctx, sd.wrapping_add(72), &crate::d3d6::pf_of_format(f));
+        wr(ctx, sd.wrapping_add(104), DDSCAPS_TEXTURE);
         let r = ctx.call_guest(runtime::Cont(Context::enter_func, cb), &[sd, context]);
         if r != 1 {
             break;

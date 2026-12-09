@@ -71,7 +71,7 @@ fn device(id: u32) -> Option<Device> {
 fn transform_state(s: u32) -> u32 {
     match s {
         1 => TS_WORLD,
-        4..=6 => TS_WORLD + (s - 3),
+        4..=6 => TS_WORLD.wrapping_add(s.wrapping_sub(3)),
         s => s,
     }
 }
@@ -290,7 +290,7 @@ pub fn draw_host(
     flags: u32,
 ) -> u32 {
     let vlen = verts.len() as u32;
-    let ilen = indices.map_or(0, |i| i.len() as u32 * 2);
+    let ilen = indices.map_or(0, |i| (i.len() as u32).wrapping_mul(2));
     let at = heap_alloc(ctx, vlen.saturating_add(ilen).max(4));
     crate::guest::write_bytes(&mut ctx.memory, at, verts);
     let idx = indices.map(|i| {
@@ -1199,7 +1199,7 @@ fn end(ctx: &mut Context, id: u32) -> u32 {
     let count = if b.stride == 0 {
         0
     } else {
-        b.vertices.len() as u32 / b.stride
+        (b.vertices.len() as u32).checked_div(b.stride).unwrap_or(0)
     };
     draw_host(ctx, id, b.prim, b.fvf, &b.vertices, count, None, b.flags)
 }

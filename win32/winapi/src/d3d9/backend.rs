@@ -714,11 +714,17 @@ pub(super) fn normal_matrix(m: &[f32; 16]) -> [f32; 9] {
     // (transposed as an inverse would be), as Direct3D 3 and older did and Wine does for every
     // version (ddraw2.c test_lighting "Lit quad with singular world matrix").
     if det.abs() < 1e-20 {
-        let mut out = [0f32; 9];
-        for (k, o) in out.iter_mut().enumerate() {
-            *o = a(k % 3, k / 3);
-        }
-        return out;
+        return [
+            a(0, 0),
+            a(1, 0),
+            a(2, 0),
+            a(0, 1),
+            a(1, 1),
+            a(2, 1),
+            a(0, 2),
+            a(1, 2),
+            a(2, 2),
+        ];
     }
     let inv = 1.0 / det;
     // Cofactor matrix / det = (M^-1)^T; uploaded column-major, GL sees its transpose, M^-1,
@@ -1892,7 +1898,8 @@ impl Backend {
         // provenance: wine-informed dlls/wined3d/glsl_shader.c get_projection_matrix (LGPL-2.1-or-later)
         // Wine: dlls/wined3d/glsl_shader.c get_projection_matrix: pretransformed z is kept only
         // when there's a depth test (a depth buffer and ZENABLE).
-        k.rhw_flat_z = k.rhw && (st.depth_stencil == 0 || r[rs::ZENABLE] == 0);
+        k.rhw_flat_z =
+            k.rhw && (st.depth_stencil == 0 || r.get(rs::ZENABLE).is_none_or(|&z| z == 0));
         k.lighting = r[rs::LIGHTING] != 0 && !k.rhw;
         if k.lighting {
             let mut n = 0;
@@ -3001,7 +3008,7 @@ pub fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32) {
     // not 63 >> 2; wine_probe_d3dim.txt's render lines).
     use format::fmt;
     fn q(v: u8, max: u16) -> u16 {
-        ((u32::from(v) * u32::from(max) + 127) / 255) as u16
+        (u32::from(v).wrapping_mul(u32::from(max)).wrapping_add(127) / 255) as u16
     }
     let pack16: Option<fn(&[u8]) -> u16> = match dst.format {
         fmt::R5G6B5 => Some(|s| q(s[0], 31) << 11 | q(s[1], 63) << 5 | q(s[2], 31)),

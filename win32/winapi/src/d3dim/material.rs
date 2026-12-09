@@ -168,10 +168,10 @@ fn set_material(ctx: &mut Context, this: u32, mat: u32) -> u32 {
         return DDERR_INVALIDPARAMS;
     };
     // Wine copies dwSize bytes whatever it is: more than a D3DMATERIAL is read no further here.
-    let n = (size / 4).min(20) as usize;
+    let n = (size >> 2).min(20) as usize;
     let mut m = [0u32; 20];
     for (i, w) in m.iter_mut().enumerate().take(n) {
-        *w = rd(ctx, mat.wrapping_add(4 * i as u32)).unwrap_or(0);
+        *w = rd(ctx, mat.wrapping_add((i as u32).wrapping_mul(4))).unwrap_or(0);
     }
     if let Some(x) = lock().materials.get_mut(&id) {
         x.mat = m;

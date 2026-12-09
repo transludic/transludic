@@ -151,7 +151,7 @@ pub fn deactivate(st: &mut State, vp: u32) {
 // provenance: wine-port dlls/ddraw/viewport.c wined3d_bound_range (LGPL-2.1-or-later)
 /// Wine: wined3d_bound_range.
 fn bound(start: u32, count: u32, limit: u32) -> bool {
-    start <= limit && count <= limit - start
+    limit.checked_sub(start).is_some_and(|room| count <= room)
 }
 
 /// The render target size of the device the viewport is bound to, for version 2+ devices
@@ -728,7 +728,11 @@ fn transform_vertices(
         multiply_matrix(&t(3), &m)
     };
     // world x view x projection, as Wine's two multiply_matrix calls.
-    let m = |r: usize, c: usize| mat.get((r - 1) * 4 + (c - 1)).copied().unwrap_or(0.0);
+    let m = |r: usize, c: usize| {
+        mat.get(super::ix(r.wrapping_sub(1), c.wrapping_sub(1)))
+            .copied()
+            .unwrap_or(0.0)
+    };
     let clipped = flags & 1 != 0;
     let mut off = if clipped { !0u32 } else { 0 };
     let cs = |i: usize| clipspace.get(i).copied().unwrap_or(0.0);
