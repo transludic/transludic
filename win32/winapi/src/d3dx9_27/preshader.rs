@@ -142,10 +142,23 @@ fn bytes_of(w: &[u32]) -> Vec<u8> {
     w.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
+/// How much of a CTAB's type tree parse_ctab_type may walk: a struct member may point back at
+/// its own type (or members nest 4096 wide, level after level), which Wine would recurse into
+/// until its stack ran out. Past either bound the table is D3DXERR_INVALIDDATA instead.
+struct Budget {
+    nodes: u32,
+    depth: u32,
+    exceeded: bool,
+}
+
+const MAX_CTAB_NODES: u32 = 65536;
+const MAX_CTAB_DEPTH: u32 = 64;
+
 /// Wine's parse_ctab_constant_type (dlls/d3dx9_36/shader.c): `offset` is the default value's
 /// offset in the CTAB, advanced past each leaf as Wine does.
 #[allow(clippy::too_many_arguments)]
 fn parse_ctab_type(
+    budget: &mut Budget,
     ctab: &[u8],
     typeoff: usize,
     is_element: bool,
@@ -162,6 +175,10 @@ fn parse_ctab_type(
     let elements = rd16(ctab, typeoff.wrapping_add(8)) as u32;
     let struct_members = rd16(ctab, typeoff.wrapping_add(10)) as u32;
     let member_info = rd(ctab, typeoff.wrapping_add(12)) as usize;
+    budget.nodes = budget.nodes.saturating_add(1);
+    if budget.nodes > MAX_CTAB_NODES || budget.depth > MAX_CTAB_DEPTH {
+        budget.exceeded = true;
+    }
     let mut c = ConstDesc {
         name: str_at(ctab, name_offset as usize),
         name_offset,
@@ -185,13 +202,18 @@ fn parse_ctab_type(
     } else {
         0
     };
-    if count != 0 {
+    if count != 0 && !budget.exceeded {
+        budget.depth = budget.depth.saturating_add(1);
         for i in 0..count.min(4096) {
+            if budget.exceeded {
+                break;
+            }
             // Wine's WORD index.
             let sub_index = index.wrapping_add(u32::from(size)) & 0xffff;
             let m = if class == PC_STRUCT && !(elements > 1 && !is_element) {
                 let mi = member_info.wrapping_add(8usize.wrapping_mul(i as usize));
                 parse_ctab_type(
+                    budget,
                     ctab,
                     rd(ctab, mi.wrapping_add(4)) as usize,
                     false,
@@ -203,6 +225,7 @@ fn parse_ctab_type(
                 )
             } else {
                 parse_ctab_type(
+                    budget,
                     ctab,
                     typeoff,
                     true,
@@ -216,6 +239,7 @@ fn parse_ctab_type(
             size = size.wrapping_add(m.register_count as u16);
             c.members.push(m);
         }
+        budget.depth = budget.depth.saturating_sub(1);
     } else {
         size = columns.wrapping_mul(rows) as u16;
         let mut offsetdiff = columns.wrapping_mul(rows);
@@ -259,12 +283,18 @@ pub fn parse_ctab(words: &[u32]) -> Option<Vec<ConstDesc>> {
     if rd(&ctab, 0) != 28 {
         return None;
     }
-    Some(parse_ctab_constants(&ctab))
+    parse_ctab_constants(&ctab)
 }
 
-/// The constants of a CTAB (its D3DXSHADER_CONSTANTTABLE header checked by the caller).
+/// The constants of a CTAB (its D3DXSHADER_CONSTANTTABLE header checked by the caller); None
+/// when its type tree is past the Budget (D3DXERR_INVALIDDATA for the caller).
 /// Wine: dlls/d3dx9_36/shader.c D3DXGetShaderConstantTableEx (the constant loop).
-pub fn parse_ctab_constants(ctab: &[u8]) -> Vec<ConstDesc> {
+pub fn parse_ctab_constants(ctab: &[u8]) -> Option<Vec<ConstDesc>> {
+    let mut budget = Budget {
+        nodes: 0,
+        depth: 0,
+        exceeded: false,
+    };
     let constants = rd(ctab, 12);
     let info = rd(ctab, 16) as usize;
     let mut out = Vec::new();
@@ -277,6 +307,7 @@ pub fn parse_ctab_constants(ctab: &[u8]) -> Vec<ConstDesc> {
         let typeinfo = rd(ctab, ci.wrapping_add(12)) as usize;
         let mut offset = Some(rd(ctab, ci.wrapping_add(16))).filter(|o| *o != 0);
         let mut c = parse_ctab_type(
+            &mut budget,
             ctab,
             typeinfo,
             false,
@@ -292,8 +323,17 @@ pub fn parse_ctab_constants(ctab: &[u8]) -> Vec<ConstDesc> {
         }
         c.reserved = reserved;
         out.push(c);
+        if budget.exceeded {
+            // Wine would recurse until its stack ran out (a crash); refused instead.
+            crate::faked::faked!(
+                kind: "differs",
+                "d3dx9",
+                "a constant table's type tree past 65536 nodes or 64 levels (a self-referential struct): D3DXERR_INVALIDDATA where Wine's recursion overflows its stack"
+            );
+            return None;
+        }
     }
-    out
+    Some(out)
 }
 
 #[derive(Clone, Debug)]
@@ -475,13 +515,30 @@ pub struct RegStore {
 }
 
 impl RegStore {
-    fn alloc(&mut self, t: usize) {
-        let n = off_of(t, self.sizes[t]) as usize;
-        if t == T_IMMED {
-            self.immed = vec![0.0; n];
-        } else {
-            self.tables[t] = vec![0; n];
+    /// A table sized by the bytecode's register numbers: Wine's calloc of
+    /// get_offset_reg(table, size) * component_size fails with E_OUTOFMEMORY, and so does this,
+    /// past a 32-bit malloc's bound or when the host can't provide it (no panic).
+    // Wine: dlls/d3dx9_36/preshader.c regstore_alloc_table
+    fn alloc(&mut self, t: usize) -> Result<(), Error> {
+        let n = off_of(t, self.sizes[t]);
+        let size = if t == T_IMMED { 8u64 } else { 4 };
+        let oom = || Error("out of memory for a preshader register table (E_OUTOFMEMORY)".into());
+        if u64::from(n).saturating_mul(size) > super::pixel::MAX_ALLOC {
+            return Err(oom());
         }
+        let n = n as usize;
+        if t == T_IMMED {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).map_err(|_| oom())?;
+            v.resize(n, 0.0);
+            self.immed = v;
+        } else if let Some(slot) = self.tables.get_mut(t) {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).map_err(|_| oom())?;
+            v.resize(n, 0);
+            *slot = v;
+        }
+        Ok(())
     }
 
     fn get(&self, t: usize, off: u32) -> f64 {
@@ -940,7 +997,7 @@ impl Effect {
             let s = &mut pres.regs.sizes[o.table];
             *s = (*s).max(reg_of(o.table, o.offset) + 1);
         }
-        pres.regs.alloc(T_IMMED);
+        pres.regs.alloc(T_IMMED)?;
         pres.regs.immed[..const_count].copy_from_slice(&dconst);
         Ok(pres)
     }
@@ -974,7 +1031,7 @@ impl Effect {
             eval.pres.regs.sizes = sizes;
         }
         for t in T_INPUT..T_COUNT {
-            eval.pres.regs.alloc(t);
+            eval.pres.regs.alloc(t)?;
         }
         eval.pres.regs.alloc_missing();
         Ok(Some(Box::new(eval)))
