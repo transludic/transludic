@@ -112,3 +112,31 @@ fn locale_exports_by_version() {
         wine(&line);
     }
 }
+
+/// setlocale's refusal of a named locale (Wine accepts "English") is in the faked registry,
+/// not silent.
+#[test]
+fn setlocale_refusal_is_recorded() {
+    in_own_process(
+        concat!(module_path!(), "::setlocale_refusal_is_recorded"),
+        || {
+            let mut ctx = ctx();
+            let name = super::tests::put(&mut ctx, super::tests::A, b"English");
+            assert_eq!(setlocale(&mut ctx, 0, name), 0);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|&(kind, area, what, n)| {
+                        kind == "refuses"
+                            && area == "msvcrt"
+                            && what.starts_with("setlocale:")
+                            && n >= 1
+                    })
+            );
+            // "C" and "" are the C locale, with no mark.
+            let c = super::tests::put(&mut ctx, super::tests::A, b"C");
+            let r = setlocale(&mut ctx, 0, c);
+            assert_eq!(ctx.memory.read_cstr(r), b"C");
+        },
+    );
+}

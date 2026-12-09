@@ -494,6 +494,14 @@ pub fn setlocale(ctx: &mut Context, _category: i32, locale: u32) -> u32 {
     if locale != 0 {
         let name = ctx.memory.read_str(locale);
         if !(name == "C" || name.is_empty()) {
+            // Wine: dlls/msvcrt/locale.c setlocale/create_locinfo builds a named locale
+            // ("English", "German_Germany.1252") from kernel32's NLS data; only C exists here, so
+            // the call fails (NULL) where Wine's succeeds.
+            crate::faked::faked!(
+                kind: "refuses",
+                "msvcrt",
+                "setlocale: only the C locale exists; a named locale gives NULL (Wine builds it from NLS data)"
+            );
             log::warn!("setlocale({name:?}): only the C locale is available");
             return 0;
         }
