@@ -204,7 +204,7 @@ pub fn capture(
     flags: u32,
     include: u32,
 ) {
-    let Ok(dir) = std::env::var("THESEUS_FX_CAPTURE") else {
+    let Ok(dir) = envvar::var("THESEUS_FX_CAPTURE") else {
         return;
     };
     let _ = std::fs::create_dir_all(format!("{dir}/inc"));

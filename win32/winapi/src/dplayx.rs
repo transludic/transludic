@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The function create_compound follows Wine's DPL_CreateCompoundAddress; the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/dplayx/dplobby.c:
+//   Copyright 1998,1999,2000 - Peter Hunnisett
+// Wine 12.0-rc1 dlls/dplayx/dplay.c:
+//   Copyright 1998,1999,2000,2001 - Peter Hunnisett
+// Wine 12.0-rc1 dlls/dplayx/dpclassfactory.c:
+//   Copyright 1999, 2000 Peter Hunnisett
+// Wine 12.0-rc1 dlls/dplayx/dplayx_global.c:
+//   Copyright 1999,2000 - Peter Hunnisett
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! dplayx.dll: DirectPlay (IDirectPlay to IDirectPlay4A) and DirectPlayLobby as Wine implements
 //! them, on a machine with no DirectPlay service providers or lobby providers registered. That is
 //! the honest state in the browser: there is no network to play over. The games that need this
@@ -1446,6 +1461,7 @@ mod dpl {
         if ansi {
             let session = ctx.memory.read::<u32>(conn.wrapping_add(8));
             if session == 0 || ctx.memory.read::<u32>(session) != SESSIONDESC2_SIZE {
+                // provenance: wine-informed dlls/dplayx/dplobby.c IDirectPlayLobby3AImpl_SetConnectionSettings (LGPL-2.1-or-later)
                 // Wine's retry has made the application lobbied already (dplobby.c:1062-1067,
                 // DPLAYX_CreateLobbyApplication), with no settings, before this check fails
                 // (dplayx_global.c:917-930).
@@ -1548,6 +1564,7 @@ mod dpl {
         if lobbied { DPERR_NOTLOBBIED } else { DP_OK }
     }
 
+    // provenance: wine-port dlls/dplayx/dplobby.c [DPL_CreateCompoundAddress] (LGPL-2.1-or-later)
     /// The size of an address of `elements` and, with room, the address: a DPAID_TotalSize chunk,
     /// then a chunk per element Wine knows (provider GUIDs, phone/modem/INet strings of the
     /// interface's kind, a port, a COM port); others are skipped. A string GUID of the other
@@ -1695,6 +1712,7 @@ mod dpl {
         })
     }
 
+    // provenance: wine-informed dlls/dplayx/dplayx_global.c DPLAYX_CopyConnStructA (LGPL-2.1-or-later)
     /// `N` bytes of guest memory at `at`, None where they aren't all there (Wine would fault).
     fn guest_array<const N: usize>(ctx: &Context, at: u32) -> Option<[u8; N]> {
         crate::guest::bytes(&ctx.memory, at, N).and_then(|b| <[u8; N]>::try_from(b).ok())

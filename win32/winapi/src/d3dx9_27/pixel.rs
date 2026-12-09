@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c dlls/d3dx9_36/util.c (LGPL-2.1-or-later)
+// A port of Wine's pixel formats and loader. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/d3dx_helpers.c:
+//   Copyright 2025 Connor McAdams for CodeWeavers
+// Wine 12.0-rc1 dlls/d3dx9_36/util.c:
+//   Copyright (C) 2009 Tony Wasserka
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! D3DX's pixel formats and its pixel loader, ported from Wine (dlls/d3dx9_36/d3dx_helpers.c,
 //! util.c): the format table, d3dx_pixels_init, d3dx_load_pixels_from_pixels (copy, convert,
 //! point and box filters, colour keys, premultiplied alpha and sRGB flags, DXT decoding and
@@ -14,6 +24,25 @@ use super::dxt;
 use super::math::float_32_to_16;
 
 pub(super) const E_NOTIMPL: u32 = 0x8000_4001;
+pub(super) const E_OUTOFMEMORY: u32 = 0x8007_000e;
+
+/// The largest block a 32-bit process's malloc could return (Wine runs the program's d3dx9 in
+/// one): an image buffer past it fails with E_OUTOFMEMORY there, and so here, before the host
+/// is asked for it.
+pub(super) const MAX_ALLOC: u64 = 0x7fff_0000;
+
+/// A zeroed host buffer of `len` bytes for an image Wine would malloc/calloc: E_OUTOFMEMORY
+/// past MAX_ALLOC or when the host can't provide it (no panic, no abort).
+pub(super) fn zeroed(len: u64) -> Result<Vec<u8>, u32> {
+    if len > MAX_ALLOC {
+        return Err(E_OUTOFMEMORY);
+    }
+    let n = usize::try_from(len).map_err(|_| E_OUTOFMEMORY)?;
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| E_OUTOFMEMORY)?;
+    v.resize(n, 0);
+    Ok(v)
+}
 
 pub(super) const D3DX_FILTER_NONE: u32 = 1;
 pub(super) const D3DX_FILTER_POINT: u32 = 2;
@@ -1198,14 +1227,13 @@ fn intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_pixels_decompress for DXT1-5: R8G8B8A8 pixels of the source's unaligned rect
 /// (`is_dst`: of the destination's aligned blocks, decoding only the blocks the rect covers in
 /// part, which the load overwrites in part).
-fn decompress(px: &Px, d: &Desc, is_dst: bool) -> (Px, Desc) {
+fn decompress(px: &Px, d: &Desc, is_dst: bool) -> Result<(Px, Desc), u32> {
     let ud = desc(Id::R8G8B8A8);
     let [w, h, depth] = px.size;
     let row = w.wrapping_mul(ud.bpp);
     let slice = row.wrapping_mul(h);
-    let total = (slice as usize).saturating_mul(depth as usize);
     let mut out = Px {
-        buf: vec![0u8; total],
+        buf: zeroed(u64::from(slice).saturating_mul(u64::from(depth)))?,
         off: 0,
         row_pitch: row,
         slice_pitch: slice,
@@ -1216,7 +1244,7 @@ fn decompress(px: &Px, d: &Desc, is_dst: bool) -> (Px, Desc) {
     let aligned = if is_dst {
         let full = [0, 0, w as i32, h as i32];
         if full == px.rect {
-            return (out, ud);
+            return Ok((out, ud));
         }
         full
     } else {
@@ -1295,17 +1323,17 @@ fn decompress(px: &Px, d: &Desc, is_dst: bool) -> (Px, Desc) {
             y = y.wrapping_add(bh);
         }
     }
-    (out, ud)
+    Ok((out, ud))
 }
 
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_pixels_unpack_index: P1/P2/P4 indices (most
 /// significant bits first) as P8, one byte a pixel, with the source's palette.
-fn unpack_index(px: &Px, d: &Desc) -> (Px, Desc) {
+fn unpack_index(px: &Px, d: &Desc) -> Result<(Px, Desc), u32> {
     let ud = desc(Id::P8);
     let [w, h, depth] = px.size;
     let row = w;
     let slice = row.wrapping_mul(h);
-    let mut buf = vec![0u8; (slice as usize).saturating_mul(depth as usize)];
+    let mut buf = zeroed(u64::from(slice).saturating_mul(u64::from(depth)))?;
     let shift = div(8, d.bw);
     let mask = ((1u32 << (shift & 31)).wrapping_sub(1)) as u8;
     for z in 0..depth {
@@ -1341,7 +1369,7 @@ fn unpack_index(px: &Px, d: &Desc) -> (Px, Desc) {
         size: px.size,
         rect: [0, 0, w as i32, h as i32],
     };
-    (out, ud)
+    Ok((out, ud))
 }
 
 /// The bytes of one pixel of `f` holding the colour `v` (r, g, b, a) in full range: Wine's
@@ -1470,12 +1498,12 @@ pub(super) fn load(
     }
 
     if sd.index() && sd.bw > 1 {
-        let (unpacked, ud) = unpack_index(src, sd);
+        let (unpacked, ud) = unpack_index(src, sd)?;
         return load(dst, dd, &unpacked, &ud, filter, color_key);
     }
 
     if sd.compressed() {
-        let (mut unc, ud) = decompress(src, sd, false);
+        let (mut unc, ud) = decompress(src, sd, false)?;
         unc.size = src.size;
         // Wine's 32-bit d3dx9 drops the colour key for a compressed source (sizeof(void *) == 4).
         if !cfg!(feature = "x64") {
@@ -1485,7 +1513,7 @@ pub(super) fn load(
     }
 
     if dd.compressed() {
-        let (unc, ud) = decompress(dst, dd, true);
+        let (unc, ud) = decompress(dst, dd, true)?;
         let [l, t, r, b] = dst.rect;
         let (off, mut sub) = pixels_init(
             &ud,

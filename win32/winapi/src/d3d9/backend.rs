@@ -1080,7 +1080,7 @@ impl Backend {
         } else {
             o.children.clone()
         };
-        for (i, part) in parts.iter().enumerate() {
+        'parts: for (i, part) in parts.iter().enumerate() {
             let Some(po) = st.objects.get_mut(part) else {
                 continue;
             };
@@ -1117,7 +1117,12 @@ impl Backend {
             let start = self.stats.as_ref().map(|_| host::host().time_ns());
             if t.gl.convert == format::Convert::Blocks {
                 // Direct3D's level is GL's: rows of blocks, tightly packed (image_size).
-                let src = &ctx.memory[po.data..][..slice as usize];
+                let Some(src) = crate::guest::bytes(&ctx.memory, po.data, slice as usize) else {
+                    // (The level's own heap block, sized by its format: a range outside the guest
+                    // memory is a bug of ours; the level isn't uploaded.)
+                    log::error!("d3d9: texture level {part:#x}: its blocks isn't guest memory");
+                    continue 'parts;
+                };
                 unsafe {
                     gl.compressed_tex_sub_image_2d(
                         target,
@@ -1151,7 +1156,16 @@ impl Backend {
                 && y0 <= y1
             {
                 let n = y1 - y0 + 1;
-                let src = &ctx.memory[po.data + y0 * pitch..][..(n * pitch) as usize];
+                let Some(src) =
+                    crate::guest::bytes(&ctx.memory, po.data + y0 * pitch, (n * pitch) as usize)
+                else {
+                    // (The level's own heap block, sized by its format: a range outside the guest
+                    // memory is a bug of ours; the level isn't uploaded.)
+                    log::error!(
+                        "d3d9: texture level {part:#x}: the rows written isn't guest memory"
+                    );
+                    continue 'parts;
+                };
                 let part_rows = format::convert(&t.gl, src, pitch as usize, po.width, n, palette);
                 unsafe {
                     gl.tex_sub_image_2d(
@@ -1175,7 +1189,14 @@ impl Backend {
             }
             let mut all = Vec::new();
             for z in 0..depth {
-                let src = &ctx.memory[po.data + z * slice..][..slice as usize];
+                let Some(src) =
+                    crate::guest::bytes(&ctx.memory, po.data + z * slice, slice as usize)
+                else {
+                    // (The level's own heap block, sized by its format: a range outside the guest
+                    // memory is a bug of ours; the level isn't uploaded.)
+                    log::error!("d3d9: texture level {part:#x}: a slice isn't guest memory");
+                    continue 'parts;
+                };
                 all.extend(format::convert(
                     &t.gl,
                     src,
@@ -1939,18 +1960,34 @@ impl Backend {
                 }
                 (o.data + offset, stride)
             };
-            let entry = *uploaded.entry(e.stream).or_insert_with(|| {
-                // The bytes of vertices first..first+count of this stream.
-                let start = addr + first * stride;
-                let len = (count * stride.max(1)) as usize;
-                let bytes = &ctx.memory[start..][..len];
-                unsafe {
-                    gl.bind_buffer(ARRAY_BUFFER, Some(self.vbufs[e.stream as usize & 15]));
-                    gl.buffer_data_u8_slice(ARRAY_BUFFER, bytes, STREAM_DRAW);
+            let entry = match uploaded.get(&e.stream) {
+                Some(&entry) => entry,
+                None => {
+                    // The bytes of vertices first..first+count of this stream.
+                    let start = addr + first * stride;
+                    let len = (count * stride.max(1)) as usize;
+                    // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitive doesn't check the
+                    // vertex range against the buffer (wined3d draws what is there); the UP
+                    // draws copy from the program's pointer, which faults past the memory. A
+                    // range past the guest memory (a StartVertex or count of the program's)
+                    // skips the draw instead of slicing past the memory.
+                    let Some(bytes) = crate::guest::bytes(&ctx.memory, start, len) else {
+                        log::warn!(
+                            "d3d9: draw skipped: stream {} vertices {start:#x}+{len:#x} aren't guest memory",
+                            e.stream
+                        );
+                        self.enabled |= want;
+                        return false;
+                    };
+                    unsafe {
+                        gl.bind_buffer(ARRAY_BUFFER, Some(self.vbufs[e.stream as usize & 15]));
+                        gl.buffer_data_u8_slice(ARRAY_BUFFER, bytes, STREAM_DRAW);
+                    }
+                    uploaded_bytes += len;
+                    uploaded.insert(e.stream, (start, stride));
+                    (start, stride)
                 }
-                uploaded_bytes += len;
-                (start, stride)
-            });
+            };
             let (size, ty, norm, _) = decl_type(e.ty);
             unsafe {
                 gl.bind_buffer(ARRAY_BUFFER, Some(self.vbufs[e.stream as usize & 15]));
@@ -2009,7 +2046,17 @@ impl Backend {
                         rest.push((offset, len));
                         continue;
                     }
-                    let bytes = &ctx.memory[o.data + a..][..(b - a) as usize];
+                    // (a..b is inside the buffer's own heap block: a range outside the guest
+                    // memory is a bug of ours, left for a later sync.)
+                    let Some(bytes) =
+                        crate::guest::bytes(&ctx.memory, o.data + a, (b - a) as usize)
+                    else {
+                        log::error!(
+                            "d3d9: buffer {obj:#x} range {a:#x}..{b:#x} isn't guest memory"
+                        );
+                        rest.push((offset, len));
+                        continue;
+                    };
                     unsafe { gl.buffer_sub_data_u8_slice(target, a as i32, bytes) };
                     uploaded += (b - a) as usize;
                     if offset < a {
@@ -2030,7 +2077,13 @@ impl Backend {
                 } else {
                     STATIC_DRAW
                 };
-                let bytes = &ctx.memory[o.data..][..o.size as usize];
+                // (The buffer's own heap block: one outside the guest memory is a bug of ours;
+                // no GL buffer then.)
+                let Some(bytes) = crate::guest::bytes(&ctx.memory, o.data, o.size as usize) else {
+                    log::error!("d3d9: buffer {obj:#x} at {:#x} isn't guest memory", o.data);
+                    unsafe { gl.delete_buffer(buf) };
+                    return None;
+                };
                 unsafe {
                     gl.bind_buffer(target, Some(buf));
                     gl.buffer_data_u8_slice(target, bytes, usage);
@@ -2381,8 +2434,19 @@ impl Backend {
                 let (start_index, min, num) = d.indexed.unwrap_or((0, 0, 0));
                 let wide = fmt == format::fmt::INDEX32;
                 let isz = if wide { 4 } else { 2 };
-                let ibytes =
-                    &ctx.memory[index_addr + start_index * isz..][..(verts * isz) as usize];
+                // Wine: d3d9_device_DrawIndexedPrimitive doesn't check the index range against
+                // the buffer (wined3d draws what is there); a range past the guest memory (a
+                // StartIndex of the program's) skips the draw instead of slicing past it.
+                let Some(ibytes) = crate::guest::bytes(
+                    &ctx.memory,
+                    index_addr + start_index * isz,
+                    (verts * isz) as usize,
+                ) else {
+                    log::warn!(
+                        "d3d9: draw skipped: indices from {start_index} aren't guest memory"
+                    );
+                    return;
+                };
                 let first = (d.start + min as i32).max(0) as u32;
                 let num = if num == 0 {
                     // Find the range from the indices.
@@ -2684,9 +2748,12 @@ pub fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
         return;
     }
     let (pitch, size) = super::image_size(o.format, o.width, o.height);
+    let Some(level) = crate::guest::bytes(&ctx.memory, o.data, size as usize) else {
+        return;
+    };
     let rgba = format::convert(
         &f,
-        &ctx.memory[o.data..][..size as usize],
+        level,
         pitch as usize,
         o.width,
         o.height,

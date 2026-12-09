@@ -11,11 +11,6 @@ use crate::{
 };
 
 #[win32_derive::dllexport]
-pub fn ScreenToClient(_ctx: &mut Context, _hWnd: HWND, _lpPoint: u32) -> bool {
-    true // the host window's client area starts at the screen origin
-}
-
-#[win32_derive::dllexport]
 pub fn SetParent(_ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWND {
     let old = state()
         .windows
@@ -38,44 +33,17 @@ pub fn EnumChildWindows(
 }
 
 #[win32_derive::dllexport]
-pub fn GetClassLongW(_ctx: &mut Context, _hWnd: HWND, _nIndex: i32) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn GetClassLongA(_ctx: &mut Context, _hWnd: HWND, _nIndex: i32) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn SetClassLongW(_ctx: &mut Context, _hWnd: HWND, _nIndex: i32, _dwNewLong: u32) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn SetClassLongA(_ctx: &mut Context, _hWnd: HWND, _nIndex: i32, _dwNewLong: u32) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn GetUpdateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, _bErase: bool) -> bool {
-    // Report the pending repaint region so the app's WM_PAINT handler enters its paint block and
-    // validates. WC2's handler reads GetUpdateRect and, on false, skips BeginPaint/ValidateRect
-    // entirely (`je` past them) — so a blanket false leaves the window dirty and WM_PAINT is
-    // re-issued forever. Return the window rect while dirty, false once painted/validated.
-    // Only the host window (wnd.rs: the one shown, whose `dirty` this is) has an update region;
-    // other windows (and the host window once validated) report false and an empty rect.
-    let dirty = state()
-        .window
-        .borrow()
-        .as_ref()
-        .map(|w| w.borrow())
-        .filter(|w| hWnd.is_null() || w.hwnd == hWnd)
-        .and_then(|w| w.dirty.then(|| w.rect()));
+pub fn GetUpdateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, bErase: bool) -> bool {
+    // Wine: dlls/win32u/dce.c NtUserGetUpdateRect (paint.rs get_update_rect): the update box,
+    // empty with none, TRUE while there is one. (WC2's WM_PAINT handler reads it and skips its
+    // paint block, and the ValidateRect in it, on FALSE.)
+    let Some((rect, pending)) = super::paint::get_update_rect(ctx, hWnd.to_raw(), bErase) else {
+        return false;
+    };
     if lpRect.addr != 0 {
-        lpRect.write(&mut ctx.memory, dirty.unwrap_or_default());
+        lpRect.write(&mut ctx.memory, rect);
     }
-    dirty.is_some()
+    pending
 }
 
 #[win32_derive::dllexport]
@@ -196,46 +164,225 @@ pub fn LoadMenuA(_ctx: &mut Context, _hInstance: u32, _lpMenuName: u32) -> u32 {
     0
 }
 
-// ---- clipboard (empty) and hotkeys
+// ---- clipboard and hotkeys
 
-#[win32_derive::dllexport]
-pub fn OpenClipboard(_ctx: &mut Context, _hWndNewOwner: HWND) -> bool {
-    false
+/// The clipboard, within the program (the host's isn't reached): who has it open, who owns it,
+/// and the data handles by format.
+struct Clipboard {
+    /// Open: by this thread, with this window (0: none).
+    open: Option<(u32, u32)>,
+    owner: u32,
+    formats: Vec<(u32, u32)>,
 }
 
+static CLIPBOARD: std::sync::Mutex<Clipboard> = std::sync::Mutex::new(Clipboard {
+    open: None,
+    owner: 0,
+    formats: Vec::new(),
+});
+
+fn with_clipboard<R>(f: impl FnOnce(&mut Clipboard) -> R) -> R {
+    f(&mut CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl Clipboard {
+    /// Open by the calling thread (server/clipboard.c: clipboard->open_thread == current).
+    fn open_here(&self, thread: u32) -> Option<u32> {
+        self.open.filter(|&(t, _)| t == thread).map(|(_, w)| w)
+    }
+}
+
+const ERROR_CLIPBOARD_NOT_OPEN: u32 = 1418;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+
+/// A window handle a clipboard or hotkey call may name: a window of the program or the desktop
+/// window (user32 tests clipboard.c test_ClipboardOwner: "any window will do").
+fn valid_window(ctx: &mut Context, hwnd: HWND) -> bool {
+    hwnd.to_raw() == super::DESKTOP_HWND
+        || super::IsWindow(ctx, hwnd)
+        || state()
+            .window
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.borrow().hwnd == hwnd)
+}
+
+/// Wine: server/clipboard.c open_clipboard: an invalid window fails
+/// (ERROR_INVALID_WINDOW_HANDLE); open with another window fails (STATUS_INVALID_LOCK_SEQUENCE:
+/// ERROR_ACCESS_DENIED); opening it again with the same window succeeds, and the calling thread
+/// then has it open.
 #[win32_derive::dllexport]
-pub fn CloseClipboard(_ctx: &mut Context) -> bool {
+pub fn OpenClipboard(ctx: &mut Context, hWndNewOwner: HWND) -> bool {
+    let win = hWndNewOwner.to_raw();
+    if win != 0 && !valid_window(ctx, hWndNewOwner) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    let thread = ctx.thread_id;
+    with_clipboard(|c| match c.open {
+        Some((_, open)) if open != win => {
+            crate::kernel32::set_last_error(ERROR_ACCESS_DENIED);
+            false
+        }
+        _ => {
+            c.open = Some((thread, win));
+            true
+        }
+    })
+}
+
+/// Wine: server/clipboard.c close_clipboard: not open is FALSE with ERROR_CLIPBOARD_NOT_OPEN.
+#[win32_derive::dllexport]
+pub fn CloseClipboard(ctx: &mut Context) -> bool {
+    with_clipboard(|c| {
+        if c.open_here(ctx.thread_id).is_none() {
+            crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
+            return false;
+        }
+        c.open = None;
+        true
+    })
+}
+
+/// Wine: server/clipboard.c empty_clipboard: not open is FALSE with ERROR_CLIPBOARD_NOT_OPEN;
+/// else the formats go and the window it was opened with owns it.
+#[win32_derive::dllexport]
+pub fn EmptyClipboard(ctx: &mut Context) -> bool {
+    with_clipboard(|c| {
+        let Some(open) = c.open_here(ctx.thread_id) else {
+            crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
+            return false;
+        };
+        c.formats.clear();
+        c.owner = open;
+        true
+    })
+}
+
+/// Wine: server/clipboard.c get_clipboard_data: not open is 0 with ERROR_CLIPBOARD_NOT_OPEN; a
+/// format it doesn't have is 0. Wine also synthesizes formats (CF_TEXT from CF_UNICODETEXT...)
+/// and renders delayed ones (WM_RENDERFORMAT); neither is done here.
+#[win32_derive::dllexport]
+pub fn GetClipboardData(ctx: &mut Context, uFormat: u32) -> u32 {
+    with_clipboard(|c| {
+        if c.open_here(ctx.thread_id).is_none() {
+            crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
+            return 0;
+        }
+        match c.formats.iter().find(|(f, _)| *f == uFormat) {
+            Some(&(_, 0)) => {
+                crate::faked::faked!(
+                    "user32",
+                    "GetClipboardData: a delayed-rendering format isn't rendered (no WM_RENDERFORMAT)"
+                );
+                0
+            }
+            Some(&(_, h)) => h,
+            None => {
+                if matches!(uFormat, 1 | 7 | 13) && !c.formats.is_empty() {
+                    crate::faked::faked!(
+                        "user32",
+                        "GetClipboardData: text formats aren't synthesized from each other"
+                    );
+                }
+                0
+            }
+        }
+    })
+}
+
+/// Wine: server/clipboard.c set_clipboard_data: format 0, or the clipboard not open (by any
+/// thread), is 0 with
+/// ERROR_CLIPBOARD_NOT_OPEN; else the format's data is replaced. The handle is returned (Wine:
+/// dlls/user32/clipboard.c SetClipboardData, NtUserSetClipboardData's data handle).
+#[win32_derive::dllexport]
+pub fn SetClipboardData(_ctx: &mut Context, uFormat: u32, hMem: u32) -> u32 {
+    with_clipboard(|c| {
+        if uFormat == 0 || c.open.is_none() {
+            crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
+            return 0;
+        }
+        match c.formats.iter_mut().find(|(f, _)| *f == uFormat) {
+            Some(slot) => slot.1 = hMem,
+            None => c.formats.push((uFormat, hMem)),
+        }
+        // (A null handle is a delayed-rendering promise: SetClipboardData returns it, 0.)
+        hMem
+    })
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserIsClipboardFormatAvailable: format 0 is FALSE; else
+/// whether the clipboard has it (open or not).
+#[win32_derive::dllexport]
+pub fn IsClipboardFormatAvailable(_ctx: &mut Context, format: u32) -> bool {
+    format != 0 && with_clipboard(|c| c.formats.iter().any(|(f, _)| *f == format))
+}
+
+/// Wine: dlls/win32u/clipboard.c NtUserGetClipboardOwner (server get_clipboard_info).
+#[win32_derive::dllexport]
+pub fn GetClipboardOwner(_ctx: &mut Context) -> HWND {
+    HWND::from_raw(with_clipboard(|c| c.owner))
+}
+
+/// A registered hotkey: (window, id, modifiers, virtual key).
+static HOTKEYS: std::sync::Mutex<Vec<(u32, i32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+const MOD_MASK: u32 = 0x1 | 0x2 | 0x4 | 0x8; // MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN
+
+/// Wine: server/queue.c register_hotkey: an invalid window fails (ERROR_INVALID_WINDOW_HANDLE);
+/// a key and modifier combination already registered (by any window or id) fails with
+/// ERROR_HOTKEY_ALREADY_REGISTERED; the same window and id again replaces its key. Faked: the
+/// hotkey is kept, but no WM_HOTKEY is posted when it's pressed.
+#[win32_derive::dllexport]
+pub fn RegisterHotKey(ctx: &mut Context, hWnd: HWND, id: i32, fsModifiers: u32, vk: u32) -> bool {
+    const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
+    let win = hWnd.to_raw();
+    if win != 0 && !valid_window(ctx, hWnd) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    // Wine: server/queue.c register_hotkey: a window of another thread (the desktop's is) is
+    // ERROR_WINDOW_OF_OTHER_THREAD.
+    if win == super::DESKTOP_HWND {
+        crate::kernel32::set_last_error(1408); // ERROR_WINDOW_OF_OTHER_THREAD
+        return false;
+    }
+    let mut keys = HOTKEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if keys
+        .iter()
+        .any(|&(_, _, m, k)| k == vk && m & MOD_MASK == fsModifiers & MOD_MASK)
+    {
+        crate::kernel32::set_last_error(ERROR_HOTKEY_ALREADY_REGISTERED);
+        return false;
+    }
+    crate::faked::faked!(
+        "user32",
+        "RegisterHotKey: the hotkey is registered, but pressing it posts no WM_HOTKEY"
+    );
+    match keys.iter_mut().find(|(w, i, ..)| *w == win && *i == id) {
+        Some(k) => *k = (win, id, fsModifiers, vk),
+        None => keys.push((win, id, fsModifiers, vk)),
+    }
     true
 }
 
+/// Wine: server/queue.c unregister_hotkey: an invalid window fails
+/// (ERROR_INVALID_WINDOW_HANDLE); a (window, id) not registered fails with
+/// ERROR_HOTKEY_NOT_REGISTERED.
 #[win32_derive::dllexport]
-pub fn EmptyClipboard(_ctx: &mut Context) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn GetClipboardData(_ctx: &mut Context, _uFormat: u32) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn SetClipboardData(_ctx: &mut Context, _uFormat: u32, _hMem: u32) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn RegisterHotKey(
-    _ctx: &mut Context,
-    _hWnd: HWND,
-    _id: i32,
-    _fsModifiers: u32,
-    _vk: u32,
-) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn UnregisterHotKey(_ctx: &mut Context, _hWnd: HWND, _id: i32) -> bool {
+pub fn UnregisterHotKey(ctx: &mut Context, hWnd: HWND, id: i32) -> bool {
+    const ERROR_HOTKEY_NOT_REGISTERED: u32 = 1419;
+    let win = hWnd.to_raw();
+    if win != 0 && !valid_window(ctx, hWnd) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    let mut keys = HOTKEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = keys.iter().position(|&(w, i, ..)| w == win && i == id) else {
+        crate::kernel32::set_last_error(ERROR_HOTKEY_NOT_REGISTERED);
+        return false;
+    };
+    keys.remove(i);
     true
 }
 

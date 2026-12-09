@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// The function parse_int is a port of FreeBSD libc's strtoll (its notice is at it); the rest
+// is Apache-2.0. See NOTICE and doc/LICENSING.md.
+
 //! Strings, memory, character classes (the C locale) and number parsing.
 
 use runtime::Context;
@@ -365,6 +369,7 @@ pub fn strerror(ctx: &mut Context, err: i32) -> u32 {
     buf
 }
 
+// provenance: other-BSD-3-Clause lib/libc/stdlib/strtoll.c [strtoll] (BSD-3-Clause)
 /// strtol's parsing, in 64 bits (_strtoi64): a port of FreeBSD libc's
 /// lib/libc/stdlib/strtoll.c (Copyright (c) 1992, 1993 The Regents of the University of
 /// California; Copyright (c) 2011 The FreeBSD Foundation, portions by David Chisnall; under

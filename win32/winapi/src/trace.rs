@@ -227,7 +227,7 @@ mod tests {
             concat!(module_path!(), "::calls_noted_when_env_set"),
             || {
                 // SAFETY: in its own process, before any thread reads the environment.
-                unsafe { std::env::set_var("THESEUS_LAST_CALLS", "1") };
+                unsafe { envvar::set_var("THESEUS_LAST_CALLS", "1") };
                 note_call(5, "Sleep", 0x401000);
                 note_call(5, "Sleep", 0x401000);
                 let s = LAST_CALLS
@@ -248,7 +248,7 @@ mod tests {
             concat!(module_path!(), "::calls_not_noted_without_env"),
             || {
                 // SAFETY: in its own process, before any thread reads the environment.
-                unsafe { std::env::remove_var("THESEUS_LAST_CALLS") };
+                unsafe { envvar::remove_var("THESEUS_LAST_CALLS") };
                 note_call(6, "Sleep", 0);
                 assert!(
                     LAST_CALLS

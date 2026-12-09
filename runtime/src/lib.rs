@@ -89,7 +89,7 @@ pub const RETURN_FROM_X86_ADDR16: SegOfs = SegOfs::new(0xffff, 0xfffe);
 /// into tc via --entry-points-file. Set THESEUS_MISSING_ADDRS to a file path.
 pub fn log_missing_addr(addr: u32) {
     #[cfg(not(target_family = "wasm"))]
-    if let Ok(path) = std::env::var("THESEUS_MISSING_ADDRS") {
+    if let Ok(path) = envvar::var("THESEUS_MISSING_ADDRS") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)

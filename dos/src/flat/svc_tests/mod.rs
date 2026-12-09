@@ -37,7 +37,7 @@ static WORKER: LazyLock<Mutex<mpsc::Sender<(Job, Done)>>> = LazyLock::new(|| {
     // Services reach the host (its clock, a window for a video mode): headless, with SDL's
     // dummy drivers, as winapi's tests (winapi lib.rs test_util::context).
     unsafe {
-        std::env::set_var("THESEUS_HEADLESS", "1");
+        envvar::set_var("THESEUS_HEADLESS", "1");
         std::env::set_var("SDL_VIDEODRIVER", "dummy");
         std::env::set_var("SDL_AUDIODRIVER", "dummy");
     }
