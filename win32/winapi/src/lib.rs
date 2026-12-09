@@ -763,16 +763,17 @@ pub(crate) mod test_util {
     fn return_from_x86(ctx: &mut Context) -> Cont {
         ctx.return_from_x86()
     }
+    /// In address order, as the code map's binary-search fallback needs (issue 0767).
     static BLOCKS: [(u32, ContFn); 14] = [
         (RET, ret),
         (CALLBACK_A, callback_at::<CALLBACK_A, 5>),
         (CALLBACK_B, callback_at::<CALLBACK_B, 5>),
-        (CALLBACK_C, callback_at::<CALLBACK_C, 0>),
-        (CALLBACK_0, callback_at::<CALLBACK_0, 0>),
-        (CALLBACK_1, callback_at::<CALLBACK_1, 1>),
-        (CALLBACK_2, callback_at::<CALLBACK_2, 2>),
-        (CALLBACK_3, callback_at::<CALLBACK_3, 3>),
         (CALLBACK_4, callback_at::<CALLBACK_4, 4>),
+        (CALLBACK_C, callback_at::<CALLBACK_C, 0>),
+        (CALLBACK_1, callback_at::<CALLBACK_1, 1>),
+        (CALLBACK_3, callback_at::<CALLBACK_3, 3>),
+        (CALLBACK_0, callback_at::<CALLBACK_0, 0>),
+        (CALLBACK_2, callback_at::<CALLBACK_2, 2>),
         (CALLBACK_5, callback_at::<CALLBACK_5, 5>),
         (CALLBACK_6, callback_at::<CALLBACK_6, 6>),
         (CALLBACK_7, callback_at::<CALLBACK_7, 7>),
@@ -784,10 +785,12 @@ pub(crate) mod test_util {
 
     #[test]
     fn callbacks_are_distinct_and_pop_their_arguments() {
-        let mut seen: Vec<u32> = BLOCKS.iter().map(|b| b.0).collect();
-        seen.sort();
-        seen.dedup();
-        assert_eq!(seen.len(), BLOCKS.len(), "two callbacks share an address");
+        let addrs: Vec<u32> = BLOCKS.iter().map(|b| b.0).collect();
+        // Strictly increasing: in address order (issue 0767) and no two at one address.
+        assert!(
+            addrs.windows(2).all(|w| w[0] < w[1]),
+            "BLOCKS not in strictly increasing address order: {addrs:x?}"
+        );
         for n in 0..=8u32 {
             let mut ctx = context();
             push_call(&mut ctx, &[1, 2, 3, 4, 5, 6, 7, 8][..n as usize]);
