@@ -47,7 +47,11 @@ mod qsort;
 mod scanf;
 mod setjmp;
 mod startup;
+#[cfg(test)]
+mod startup_mutant_tests;
 mod stdio;
+#[cfg(test)]
+mod stdio_mutant_tests;
 mod strftime;
 mod strftime_ms;
 mod string;
