@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The vertex lighting and texgen of ffp.rs (after wined3d's generator), in WGSL.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/wined3d/glsl_shader.c:
+//   Copyright 2006 Jason Green
+//   Copyright 2006-2007 Henri Verbeet
+//   Copyright 2007-2009, 2013 Stefan Dösinger for CodeWeavers
+//   Copyright 2009-2011 Henri Verbeet for CodeWeavers
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Direct3D 9's fixed-function pipeline as generated WGSL, for the WebGPU backend: a port of
 //! ffp.rs (same keys, same math), with the conventions of wgsl.rs (constants from the frame's
 //! storage buffer at the draw's bases, textures in group 1, no y flip).
@@ -83,6 +95,7 @@ fn mat4(n: u32) -> String {
     )
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c [shader_glsl_ffp_vertex_lighting, via ffp.rs] (LGPL-2.1-or-later)
 /// The fixed-function vertex shader for a key, and its block size.
 pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     let mut s = String::new();
@@ -566,7 +579,7 @@ mod tests {
     use super::*;
 
     fn save(name: &str, s: &str) {
-        if let Ok(dir) = std::env::var("THESEUS_WGSL_OUT") {
+        if let Ok(dir) = envvar::var("THESEUS_WGSL_OUT") {
             std::fs::write(format!("{dir}/{name}.wgsl"), s).unwrap();
         }
     }

@@ -685,7 +685,15 @@ impl Front {
         let mut out = vec![0u8; (w * h * 4) as usize];
         let base = Base::of(internal);
         for y in 0..h {
-            let row = &mem[start + y * stride..][..(w * px_bytes) as usize];
+            // Mesa (Wine's opengl32 forwards to it) reads the client's pixels with memcpy, which
+            // faults past the guest memory: here no pixels (guest::bad_pointer; the level is
+            // defined without them).
+            let Some(row) =
+                crate::guest::user_bytes(mem, start + y * stride, (w * px_bytes) as usize)
+            else {
+                crate::guest::bad_pointer("glTexImage", start);
+                return None;
+            };
             for x in 0..w as usize {
                 let p = &row[x * px_bytes as usize..];
                 let ch = |k: usize| -> u8 {
@@ -839,7 +847,12 @@ impl Front {
         if w == 0 || h == 0 {
             return;
         }
-        let src = mem[data..][..size as usize].to_vec();
+        // (As unpack_rgba: client data past the guest memory faults in Mesa; nothing defined.)
+        let Some(src) = crate::guest::user_bytes(mem, data, size as usize).map(|b| b.to_vec())
+        else {
+            crate::guest::bad_pointer("glCompressedTexImage2D", data);
+            return;
+        };
         let block = if kind == 1 { 8 } else { 16 };
         let pitch = (w.div_ceil(4) * block) as usize;
         // BC needs level 0 in whole blocks; small levels of a block texture stay BC.
@@ -957,6 +970,18 @@ impl Front {
         if name == 0 {
             return;
         }
+        // Mesa copies the client's data with memcpy, which faults past the guest memory: here
+        // the buffer is left as it was (guest::bad_pointer).
+        let src = match data {
+            0 => None,
+            _ => match crate::guest::user_bytes(mem, data, size as usize) {
+                Some(src) => Some(src),
+                None => {
+                    crate::guest::bad_pointer("glBufferData", data);
+                    return;
+                }
+            },
+        };
         let b = self.buffers.entry(name).or_insert_with(|| Buffer {
             data: Vec::new(),
             gpu: None,
@@ -965,9 +990,9 @@ impl Front {
             mapped: None,
         });
         b.data.clear();
-        b.data.resize(size as usize, 0);
-        if data != 0 {
-            b.data.copy_from_slice(&mem[data..][..size as usize]);
+        match src {
+            Some(src) => b.data.extend_from_slice(src),
+            None => b.data.resize(size as usize, 0),
         }
         b.dirty = Some((0, size));
     }
@@ -988,7 +1013,18 @@ impl Front {
         if end > b.data.len() || data == 0 {
             return;
         }
-        b.data[offset as usize..end].copy_from_slice(&mem[data..][..size as usize]);
+        // (As glBufferData: client data past the guest memory, nothing written.)
+        let Some(src) = crate::guest::user_bytes(mem, data, size as usize) else {
+            crate::guest::bad_pointer("glBufferSubData", data);
+            return;
+        };
+        // (offset..end is inside the buffer, checked above; equal lengths, so the loop is a
+        // memcpy.)
+        if let Some(dst) = b.data.get_mut(offset as usize..end) {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = *s;
+            }
+        }
         b.dirty = Some(match b.dirty {
             Some((a, z)) => (a.min(offset), z.max(offset + size)),
             None => (offset, offset + size),
@@ -1020,10 +1056,24 @@ impl Front {
             return p;
         }
         let n = b.data.len().max(4) as u32;
-        let p = crate::kernel32::lock()
+        // A copy the heap can't give (it panicked): NULL with GL_OUT_OF_MEMORY, as a GL that
+        // can't map the buffer.
+        let Some(p) = crate::kernel32::lock()
             .process_heap
-            .alloc(&mut ctx.memory, n);
-        ctx.memory[p..][..b.data.len()].copy_from_slice(&b.data);
+            .try_alloc(&mut ctx.memory, n)
+        else {
+            self.set_error(0x0505); // OUT_OF_MEMORY
+            return 0;
+        };
+        // (The heap's block is guest memory: one outside it is a heap bug.)
+        if !crate::guest::write_bytes(&mut ctx.memory, p, &b.data) {
+            log::error!("glMapBuffer: copy {p:#x} isn't guest memory");
+            crate::kernel32::lock()
+                .process_heap
+                .free(&mut ctx.memory, p);
+            self.set_error(0x0505);
+            return 0;
+        }
         b.mapped = Some(p);
         p
     }
@@ -1037,7 +1087,16 @@ impl Front {
             return false;
         };
         let n = b.data.len();
-        b.data.copy_from_slice(&ctx.memory[p..][..n]);
+        // (The mapped copy is map_buffer's heap block: one outside the guest memory is a heap
+        // bug, and the buffer keeps its data.)
+        match crate::guest::bytes(&ctx.memory, p, n) {
+            Some(src) => {
+                for (d, s) in b.data.iter_mut().zip(src) {
+                    *d = *s;
+                }
+            }
+            None => log::error!("glUnmapBuffer: copy {p:#x} isn't guest memory"),
+        }
         b.dirty = Some((0, n as u32));
         crate::kernel32::lock()
             .process_heap
@@ -1057,7 +1116,11 @@ impl Front {
         if let Some(b) = self.buffers.get(&name) {
             let end = ((offset + size) as usize).min(b.data.len());
             let src = &b.data[(offset as usize).min(end)..end];
-            mem[out..][..src.len()].copy_from_slice(src);
+            // Mesa copies into the client's memory with memcpy, which faults past the guest
+            // memory: here nothing is written (guest::bad_pointer).
+            if !crate::guest::write_user(mem, out, src) {
+                crate::guest::bad_pointer("glGetBufferSubData", out);
+            }
         }
     }
 

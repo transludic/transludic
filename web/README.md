@@ -1,11 +1,11 @@
-# Theseus web support
+# Utsushi web support
 
 This directory contains the hosting implementation for running wasm output.
 
 ## Design notes
 
-See <https://neugierig.org/software/blog/2026/05/theseus-wasm.html> for some
-design notes particularly around how threading works.
+See <https://neugierig.org/software/blog/2026/05/theseus-wasm.html> (Evan Martin, on Theseus,
+which Utsushi began as) for some design notes particularly around how threading works.
 
 ## Developing
 

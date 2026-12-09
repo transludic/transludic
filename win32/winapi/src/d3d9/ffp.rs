@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The vertex lighting and texgen GLSL, after wined3d's fixed-function generator.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/wined3d/glsl_shader.c:
+//   Copyright 2006 Jason Green
+//   Copyright 2006-2007 Henri Verbeet
+//   Copyright 2007-2009, 2013 Stefan Dösinger for CodeWeavers
+//   Copyright 2009-2011 Henri Verbeet for CodeWeavers
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Direct3D 9's fixed-function pipeline as generated GLSL ES 3.00, one program per state
 //! combination (`VsKey`, `PsKey`). The reference is wined3d's ffp GLSL generator
 //! (glsl_shader.c, shader_glsl_generate_ffp_vertex_shader / fragment shader; read, not linked).
@@ -139,6 +151,7 @@ fn mcs(src: u8, material: &str) -> String {
     }
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c [shader_glsl_ffp_vertex_lighting, ffp_normalize] (LGPL-2.1-or-later)
 /// The fixed-function vertex shader for a key.
 pub fn vertex(k: &VsKey) -> String {
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");

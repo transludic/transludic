@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The function enum_entry follows Wine's get_face_enum_data; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/font.c:
+//   Copyright 1993 Alexandre Julliard
+//   Copyright 2002,2003 Shachar Shemesh
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Text: font objects (CreateFont*, the stock fonts), a DC's font and text state, metrics
 //! (GetTextMetrics, GetTextExtent*, GetCharWidth*, GetTextFace) and drawing (TextOut,
 //! ExtTextOut). The faces, matching and rasterising are font.rs's.
@@ -1825,7 +1835,7 @@ fn font_resource_paths(name: &str) -> Vec<std::path::PathBuf> {
         paths.push(crate::kernel32::resolve_path(&format!(
             "C:\\windows\\Fonts\\{name}"
         )));
-        if let Some(dir) = std::env::var_os(font::FONTS_ENV) {
+        if let Some(dir) = envvar::var_os(font::FONTS_ENV) {
             paths.push(std::path::Path::new(&dir).join(name));
         }
         paths.push(crate::kernel32::resolve_path(&format!(
@@ -2878,7 +2888,12 @@ pub fn GetCurrentObject(_ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
 pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
     let state = gdi32::lock();
     if let Some(dc) = state.dcs.get(h) {
-        return if dc.hwnd == 0 { OBJ_MEMDC } else { OBJ_DC };
+        // (A display DC, CreateDC("DISPLAY") or GetDC(NULL), is OBJ_DC too: dcobj.rs.)
+        return if dc.hwnd == 0 && !dc.display {
+            OBJ_MEMDC
+        } else {
+            OBJ_DC
+        };
     }
     match state.objects.get(h) {
         Some(Object::Pen(_)) => OBJ_PEN,
@@ -2978,6 +2993,7 @@ fn muldiv(a: i32, b: i32, c: i32) -> i32 {
     }
 }
 
+// provenance: wine-port dlls/win32u/font.c [get_face_enum_data] (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/font.c get_face_enum_data (the metrics at the em square, the
 /// NEWTEXTMETRIC ones scaled to a 32-pixel em) and enum_face_charsets.
 fn enum_entry(

@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// Case tables taken from Wine's tests, row for row. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/tests/surface.c:
+//   Copyright 2009 Tony Wasserka
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Image files through D3DXGetImageInfoFromFileInMemory and D3DXLoadSurfaceFromFileInMemory:
 //! Wine's checks (dlls/d3dx9_36/tests/surface.c test_D3DXGetImageInfo, test_dds_header_handling,
 //! test_tga_header_handling, test_load_surface_from_tga and test_D3DXLoadSurface's file
@@ -182,6 +190,7 @@ fn check_pf(ctx: &mut Context, pf: [u32; 7], want: Result<u32, u32>) {
     }
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_dds_header_handling, pixel formats] (LGPL-2.1-or-later)
 /// test_D3DXGetImageInfo's check_dds_pixel_format list (the L6V5U5 one Wine fails is left
 /// out) and ATI1/ATI2, which d3dx9 refuses.
 #[test]
@@ -250,6 +259,7 @@ fn dds_pixel_formats() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_dds_header_handling] (LGPL-2.1-or-later)
 /// test_dds_header_handling: the file sizes DDS headers need (pitch and linear size ignored,
 /// mip levels counted, uint32 overflow as Wine), and the resource type rules.
 #[test]
@@ -436,6 +446,7 @@ fn tga(
     v
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_tga_header_handling] (LGPL-2.1-or-later)
 /// test_tga_header_handling: the header kinds, and what sizes and fields are validated.
 #[test]
 fn tga_header_handling() {

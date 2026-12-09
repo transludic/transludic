@@ -289,9 +289,16 @@ fn delete(ctx: &Context, n: i32, ptr: u32, mut f: impl FnMut(&mut Core, &mut Ren
 /// A string written into a buffer of `size` bytes (with its terminator), and its length.
 fn write_str(ctx: &mut Context, s: &str, size: i32, length: u32, out: u32) {
     let n = s.len().min((size.max(1) - 1) as usize);
+    // Mesa (Wine's opengl32 forwards to it) copies into the client's buffer, which faults past
+    // the guest memory: here nothing is written (guest::bad_pointer).
     if out != 0 && size > 0 {
-        ctx.memory[out..][..n].copy_from_slice(&s.as_bytes()[..n]);
-        ctx.memory.write::<u8>(out + n as u32, 0);
+        let text = s.as_bytes().get(..n).unwrap_or_default();
+        if out < crate::guest::NULL_PAGE_END
+            || !crate::guest::write_cstr(&mut ctx.memory, out, text)
+        {
+            crate::guest::bad_pointer("glGet*InfoLog/Source", out);
+            return;
+        }
     }
     if length != 0 {
         ctx.memory.write::<i32>(length, n as i32);
@@ -306,8 +313,11 @@ fn guest_string(ctx: &mut Context, key: (u32, u32), text: &str) -> u32 {
     let addr = crate::kernel32::lock()
         .process_heap
         .alloc(&mut ctx.memory, text.len() as u32 + 1);
-    ctx.memory[addr..][..text.len()].copy_from_slice(text.as_bytes());
-    ctx.memory.write::<u8>(addr + text.len() as u32, 0);
+    // (The heap's block is guest memory: one outside it is a heap bug; NULL then.)
+    if !crate::guest::write_cstr(&mut ctx.memory, addr, text.as_bytes()) {
+        log::error!("opengl32: string block {addr:#x} isn't guest memory");
+        return 0;
+    }
     with(|c, _| c.strings.insert(key, addr));
     addr
 }
@@ -401,8 +411,11 @@ fn wgl_extensions(ctx: &mut Context) -> u32 {
         let a = crate::kernel32::lock()
             .process_heap
             .alloc(&mut ctx.memory, s.len() as u32 + 1);
-        ctx.memory[a..][..s.len()].copy_from_slice(s.as_bytes());
-        ctx.memory.write::<u8>(a + s.len() as u32, 0);
+        // (The heap's block is guest memory: one outside it is a heap bug; NULL then.)
+        if !crate::guest::write_cstr(&mut ctx.memory, a, s.as_bytes()) {
+            log::error!("opengl32: extensions block {a:#x} isn't guest memory");
+            return 0;
+        }
         ADDR.set(a);
     }
     ADDR.get()
@@ -1119,7 +1132,11 @@ pub mod shared {
             return warn_once(format!("glReadPixels {format:#x}/{ty:#x}"));
         }
         if let Some(buf) = with(|c, r| c.read_pixels(r, x, y, w, h, out)) {
-            ctx.memory[out..][..buf.len()].copy_from_slice(&buf);
+            // Mesa writes into the client's memory, which faults past the guest memory: here
+            // nothing is written (guest::bad_pointer).
+            if !crate::guest::write_user(&mut ctx.memory, out, &buf) {
+                crate::guest::bad_pointer("glReadPixels", out);
+            }
         }
     }
 
@@ -1339,10 +1356,18 @@ fn bound_buffer(target: u32) -> u32 {
 }
 
 fn buffer_data(ctx: &Context, name: u32, size: i32, data: u32, usage: u32) {
+    // Mesa (Wine's opengl32 forwards to it) copies `size` bytes of the client's data, which
+    // faults past the guest memory: here the buffer is left as it was (guest::bad_pointer).
     let bytes = if data == 0 {
         vec![0; size.max(0) as usize]
     } else {
-        ctx.memory[data..][..size.max(0) as usize].to_vec()
+        match crate::guest::user_bytes(&ctx.memory, data, size.max(0) as usize) {
+            Some(b) => b.to_vec(),
+            None => {
+                crate::guest::bad_pointer("glBufferData", data);
+                return;
+            }
+        }
     };
     with(|c, r| c.buffer_data(&r.gl, name, bytes, usage));
 }
@@ -1371,7 +1396,11 @@ fn buffer_sub_data(ctx: &Context, name: u32, offset: i32, size: i32, data: u32) 
     if data == 0 || size <= 0 {
         return;
     }
-    let bytes = &ctx.memory[data..][..size as usize];
+    // (As buffer_data: client data past the guest memory, nothing written.)
+    let Some(bytes) = crate::guest::user_bytes(&ctx.memory, data, size as usize) else {
+        crate::guest::bad_pointer("glBufferSubData", data);
+        return;
+    };
     with(|c, r| c.buffer_sub_data(&r.gl, name, offset as usize, bytes));
 }
 
@@ -2392,6 +2421,8 @@ pub fn glCreateShader(_ctx: &mut Context, kind: u32) -> u32 {
     with(|c, _| c.new_shader(kind))
 }
 
+// Mesa: src/mesa/main/shaderapi.c _mesa_ShaderSource (opengl32's glShaderSource goes to the
+// driver)
 #[win32_derive::dllexport]
 pub fn glShaderSource(ctx: &mut Context, shader: u32, count: i32, strings: u32, lengths: u32) {
     let mut src = String::new();
@@ -2405,7 +2436,13 @@ pub fn glShaderSource(ctx: &mut Context, shader: u32, count: i32, strings: u32, 
         if len < 0 {
             src.push_str(&ctx.memory.read_str(p));
         } else {
-            src.push_str(&String::from_utf8_lossy(&ctx.memory[p..][..len as usize]));
+            // Mesa copies `len` bytes of each string, which faults past the guest memory: here
+            // the shader keeps its source (guest::bad_pointer).
+            let Some(text) = crate::guest::user_bytes(&ctx.memory, p, len as usize) else {
+                crate::guest::bad_pointer("glShaderSource", p);
+                return;
+            };
+            src.push_str(&String::from_utf8_lossy(text));
         }
     }
     with(|c, _| {
