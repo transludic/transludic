@@ -118,11 +118,6 @@ pub fn _controlfp(ctx: &mut Context, new: u32, mask: u32) -> u32 {
     st.control_word
 }
 
-#[win32_derive::dllexport(cdecl)]
-pub fn __lconv_init(_ctx: &mut Context) -> i32 {
-    0
-}
-
 /// The CRT's internal locks (stdio streams, the heap, the environment, exit...): mtdll.h's
 /// _TOTAL_LOCKS = _STREAM_LOCKS (28) + _IOB_ENTRIES (20).
 const TOTAL_LOCKS: i32 = 48;
@@ -504,20 +499,6 @@ pub fn setlocale(ctx: &mut Context, _category: i32, locale: u32) -> u32 {
         }
     }
     super::static_str(ctx, "C")
-}
-
-/// struct lconv of the C locale: ten strings, then eight chars, 0xff (unset) as msvcrt has them.
-#[win32_derive::dllexport(cdecl)]
-pub fn localeconv(ctx: &mut Context) -> u32 {
-    let ps = ptr_size(ctx);
-    let dot = super::static_str(ctx, ".");
-    let empty = super::static_str(ctx, "");
-    block(ctx, "lconv", 10 * ps + 8, |ctx, a| {
-        for i in 0..10 {
-            write_ptr(ctx, a + ps * i, if i == 0 { dot } else { empty });
-        }
-        ctx.memory[a + 10 * ps..][..8].fill(0xff);
-    })
 }
 
 /// msvcrt's rand: a per-thread linear congruential generator, seeded with 1.

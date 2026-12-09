@@ -23,6 +23,8 @@ mod batch5_tests;
 mod batch6_tests;
 #[cfg(test)]
 mod batch7_tests;
+#[cfg(test)]
+mod batch8_tests;
 mod cxx;
 mod heap;
 mod locale;

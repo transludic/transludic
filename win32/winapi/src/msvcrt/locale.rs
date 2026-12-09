@@ -126,6 +126,13 @@ pub(super) fn c_time_data(ctx: &mut Context) -> u32 {
 
 fn locinfo(ctx: &mut Context) -> u32 {
     block(ctx, "c_locinfo", li::SIZE, |ctx, a| {
+        if super::version::msvcr_ver() >= 100 {
+            crate::faked::faked!(
+                kind: "differs",
+                "msvcrt",
+                "threadlocinfo: msvcr100+'s layout (lc_name, wide lconv, time data) isn't modelled; msvcrt/msvcr90's is used"
+            );
+        }
         ctx.memory.write::<i32>(a.wrapping_add(li::REFCOUNT), 1);
         let c = super::static_str(ctx, "C");
         for cat in 1..6u32 {
@@ -224,12 +231,27 @@ fn add(ctx: &mut Context, at: u32, d: i32) {
     ctx.memory.write::<i32>(at, v.wrapping_add(d));
 }
 
-/// Take or drop a reference on the C locale's locinfo (its time data too) and mbcinfo.
+/// Take or drop a reference on the C locale's locinfo (its categories and time data too) and
+/// mbcinfo. Wine's are Interlocked; guest code runs one thread at a time here (crate::gil), so
+/// plain updates are atomic for it.
 // Wine: dlls/msvcrt/locale.c grab_locinfo/free_locinfo, mbcs.c free_mbcinfo (the C locale is
-// never freed: the process holds a reference).
+// never freed: the process holds a reference) (tools/wineprobe/msvcrt_batch8).
 fn reference(ctx: &mut Context, d: i32) -> (u32, u32) {
     let (l, m) = (locinfo(ctx), mbcinfo(ctx));
     add(ctx, l.wrapping_add(li::REFCOUNT), d);
+    // The categories' references (lc_category[1..=5].refcount, and wrefcount where there is one:
+    // none for C). The lconv and ctype1 refcounts are NULL for C, as Wine has them.
+    for cat in 1..6u32 {
+        let at = l
+            .wrapping_add(li::CATEGORY)
+            .wrapping_add(cat.wrapping_mul(16));
+        for field in [8u32, 12] {
+            let p = ctx.memory.read::<u32>(at.wrapping_add(field));
+            if p != 0 {
+                add(ctx, p, d);
+            }
+        }
+    }
     let time = ctx.memory.read::<u32>(l.wrapping_add(li::TIME));
     add(ctx, time.wrapping_add(TIME_REFCOUNT), d);
     add(ctx, m.wrapping_add(mb::REFCOUNT), d);
@@ -260,6 +282,39 @@ pub fn _free_locale(ctx: &mut Context, loc: u32) {
     }
     reference(ctx, -1);
     super::free(ctx, loc);
+}
+
+// Wine: msvcr80.spec and later: __get_current_locale is _get_current_locale.
+#[win32_derive::dllexport(cdecl)]
+pub fn __get_current_locale(ctx: &mut Context) -> u32 {
+    _get_current_locale(ctx)
+}
+
+// Wine: msvcr80.spec and later: __free_locale is _free_locale.
+#[win32_derive::dllexport(cdecl)]
+pub fn __free_locale(ctx: &mut Context, loc: u32) {
+    _free_locale(ctx, loc)
+}
+
+/// localeconv: the locale's own struct lconv (ten strings, then eight chars CHAR_MAX until
+/// __lconv_init).
+// Wine: dlls/msvcrt/locale.c localeconv (get_locinfo()->lconv) (tools/wineprobe/msvcrt_batch8).
+#[win32_derive::dllexport(cdecl)]
+pub fn localeconv(ctx: &mut Context) -> u32 {
+    let l = locinfo(ctx);
+    ctx.memory.read::<u32>(l.wrapping_add(li::LCONV))
+}
+
+/// __lconv_init: make the C locale's lconv chars UCHAR_MAX (for code built with /J); returns 0.
+// Wine: dlls/msvcrt/locale.c __lconv_init (cloc_lconv's eight chars = (char)UCHAR_MAX)
+// (tools/wineprobe/msvcrt_batch8).
+#[win32_derive::dllexport(cdecl)]
+pub fn __lconv_init(ctx: &mut Context) -> i32 {
+    let lconv = localeconv(ctx);
+    for i in 40..48u32 {
+        ctx.memory.write::<u8>(lconv.wrapping_add(i), 0xff);
+    }
+    0
 }
 
 // Wine: dlls/msvcrt/locale.c ___lc_codepage_func (the locale's lc_codepage: 0 for C)
@@ -319,18 +374,20 @@ pub fn export_min_version(func: &str) -> u32 {
     match func {
         "_set_invalid_parameter_handler" | "_get_invalid_parameter_handler" => 80,
         "_set_security_error_handler" | "__security_error_handler" => 70,
+        "__get_current_locale" | "__free_locale" => 80,
         _ => 0,
     }
 }
 
-/// Whether the msvcrt builtin `func` is an export of runtime version `ver` (msvcrt.dll is 0):
-/// from export_min_version on, and up to the last version that has it.
-// Wine: msvcr70.spec and msvcr71.spec only have _set_security_error_handler and
-// __security_error_handler (except.c: _MSVCR_VER 70..=71).
+/// Whether the msvcrt builtin `func` is an export of runtime version `ver` (msvcrt.dll is 0).
+// Wine: the msvcr*.spec files: msvcr70/71 alone have the security error handler; msvcr70/71
+// lack _get_current_locale/_free_locale, which msvcr80+ also export as __get_current_locale/
+// __free_locale; ___lc_handle_func ends at msvcr100 (tools/wineprobe/msvcrt_batch7-8).
 pub fn exported_in(func: &str, ver: u32) -> bool {
-    let max = match func {
-        "_set_security_error_handler" | "__security_error_handler" => 71,
-        _ => u32::MAX,
-    };
-    (export_min_version(func)..=max).contains(&ver)
+    match func {
+        "_set_security_error_handler" | "__security_error_handler" => (70..=71).contains(&ver),
+        "_get_current_locale" | "_free_locale" => ver == 0 || ver >= 80,
+        "___lc_handle_func" => ver <= 100,
+        _ => ver >= export_min_version(func),
+    }
 }
