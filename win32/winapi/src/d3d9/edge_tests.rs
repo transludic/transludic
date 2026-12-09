@@ -824,3 +824,60 @@ fn wine_fixme_stubs_answer_invalidcall() {
         D3DERR_INVALIDCALL
     );
 }
+
+/// Get/SetAutoGenFilterType as wtrace recorded them under Wine 12 (issue 573) and Wine's
+/// dlls/d3d9/texture.c has them: a 2D or cube texture starts at D3DTEXF_LINEAR with
+/// D3DUSAGE_AUTOGENMIPMAP, D3DTEXF_NONE without; D3DTEXF_NONE can't be set; a volume texture
+/// answers D3DTEXF_NONE and refuses every Set. RegisterSoftwareDevice is D3D_OK (issue 572,
+/// wined3d_register_software_device's stub).
+#[test]
+fn autogen_filter_type_as_wine() {
+    in_own_process(
+        concat!(module_path!(), "::autogen_filter_type_as_wine"),
+        || {
+            let mut ctx = context();
+            let (auto, plain) = (0xf000, 0xf004);
+            {
+                let mut st = lock();
+                st.objects.insert(
+                    auto,
+                    Object {
+                        refs: 1,
+                        usage: 0x400,
+                        ..Default::default()
+                    },
+                );
+                st.objects.insert(
+                    plain,
+                    Object {
+                        refs: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(IDirect3DTexture9::GetAutoGenFilterType(&mut ctx, auto), 2);
+            assert_eq!(
+                IDirect3DCubeTexture9::GetAutoGenFilterType(&mut ctx, plain),
+                0
+            );
+            assert_eq!(
+                IDirect3DTexture9::SetAutoGenFilterType(&mut ctx, auto, 0),
+                D3DERR_INVALIDCALL
+            );
+            assert_eq!(
+                IDirect3DTexture9::SetAutoGenFilterType(&mut ctx, plain, 1),
+                S_OK
+            );
+            assert_eq!(IDirect3DTexture9::GetAutoGenFilterType(&mut ctx, plain), 1);
+            assert_eq!(
+                IDirect3DVolumeTexture9::GetAutoGenFilterType(&mut ctx, auto),
+                0
+            );
+            assert_eq!(
+                IDirect3DVolumeTexture9::SetAutoGenFilterType(&mut ctx, auto, 2),
+                D3DERR_INVALIDCALL
+            );
+            assert_eq!(IDirect3D9::RegisterSoftwareDevice(&mut ctx, 0, 0), S_OK);
+        },
+    );
+}
