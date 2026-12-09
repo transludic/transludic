@@ -1,3 +1,4 @@
+// provenance-file: wine-informed dlls/kernelbase/console.c; programs/conhost/conhost.c (the ported rules are in console_wine.rs)
 //! The console a GUI program opens for itself (AllocConsole): Jedi Knight's debug console, and
 //! the like. A browser has no console window, so this one lives in memory: a screen buffer of
 //! Wine's size, its cursor, attributes and title, which the calls below read and change as
@@ -130,6 +131,7 @@ fn coord(c: u32) -> (i16, i16) {
     (i16::from_le_bytes([x0, x1]), i16::from_le_bytes([y0, y1]))
 }
 
+// provenance: wine-informed dlls/kernelbase/console.c AllocConsole, alloc_console
 /// AllocConsole: a new console (in memory here); FALSE with ERROR_ACCESS_DENIED if the process
 /// has one already.
 // Wine: dlls/kernelbase/console.c AllocConsole -> alloc_console (a console already open:
@@ -162,6 +164,7 @@ pub fn AllocConsole(_ctx: &mut Context) -> bool {
     true
 }
 
+// provenance: wine-informed dlls/kernelbase/console.c FreeConsole
 /// FreeConsole: the process's console is gone (TRUE, with or without one).
 // Wine: dlls/kernelbase/console.c FreeConsole
 #[win32_derive::dllexport]
@@ -172,6 +175,7 @@ pub fn FreeConsole(_ctx: &mut Context) -> bool {
     true
 }
 
+// provenance: wine-informed dlls/kernelbase/console.c GetConsoleScreenBufferInfo
 /// GetConsoleScreenBufferInfo: the screen buffer's size, cursor, attributes, window and largest
 /// window into the CONSOLE_SCREEN_BUFFER_INFO at `lpInfo`.
 // Wine: dlls/kernelbase/console.c GetConsoleScreenBufferInfo (IOCTL_CONDRV_GET_OUTPUT_INFO;
@@ -258,6 +262,7 @@ pub fn SetConsoleCursorPosition(
     .is_some()
 }
 
+// provenance: wine-informed dlls/kernelbase/console.c SetConsoleTextAttribute
 /// SetConsoleTextAttribute: the attributes later text is written with (any WORD).
 // Wine: dlls/kernelbase/console.c SetConsoleTextAttribute -> conhost.c set_output_info
 // (SET_CONSOLE_OUTPUT_INFO_ATTR, unchecked)
@@ -320,6 +325,7 @@ pub fn FillConsoleOutputCharacterA(
     true
 }
 
+// provenance: wine-informed dlls/kernelbase/console.c FlushConsoleInputBuffer
 /// FlushConsoleInputBuffer: the console's pending input dropped (there is never any here).
 // Wine: dlls/kernelbase/console.c FlushConsoleInputBuffer (IOCTL_CONDRV_FLUSH on an input
 // handle; an output handle is refused)
@@ -328,6 +334,7 @@ pub fn FlushConsoleInputBuffer(ctx: &mut Context, hConsoleInput: u32) -> bool {
     with_console(ctx, hConsoleInput, Kind::Input, |_| Ok(())).is_some()
 }
 
+// provenance: wine-informed dlls/kernelbase/console.c SetConsoleTitleA, SetConsoleTitleW
 /// SetConsoleTitleA: the console's title (logged); FALSE with ERROR_INVALID_HANDLE without a
 /// console.
 // Wine: dlls/kernelbase/console.c SetConsoleTitleA -> SetConsoleTitleW (IOCTL_CONDRV_SET_TITLE

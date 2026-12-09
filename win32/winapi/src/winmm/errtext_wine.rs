@@ -2,7 +2,7 @@
 //! winmm's error texts (the English string table of Wine's winmm.rc, Copyright 1999 Eric Pouech;
 //! LGPL-2.1-or-later), kept in their own file so they can be replaced as a unit, and the lookup
 //! waveOutGetErrorTextW/midiOutGetErrorTextW make in it.
-// provenance-file: wine-data dlls/winmm/winmm.rc STRINGTABLE (MMSYSERR, WAVERR, MIDIERR texts) (LGPL-2.1-or-later)
+// provenance-file: wine-port dlls/winmm/winmm.rc STRINGTABLE (MMSYSERR, WAVERR, MIDIERR texts, IDS_MAPPER_NAME); dlls/winmm/waveform.c waveOutGetErrorTextW; dlls/winmm/winmm.c midiOutGetErrorTextW (LGPL-2.1-or-later)
 
 // provenance: wine-data dlls/winmm/winmm.rc STRINGTABLE (LGPL-2.1-or-later)
 /// (code, text) for each code the table has; codes in range but absent have no text.
@@ -75,6 +75,10 @@ const TEXTS: &[(u32, &str)] = &[
         "The current MIDI setup is damaged. Copy the original MIDIMAP.CFG file to the Windows SYSTEM directory, and then try again.",
     ),
 ];
+
+// provenance: wine-data dlls/winmm/winmm.rc IDS_MAPPER_NAME (LGPL-2.1-or-later)
+/// The wave mapper's name (winmm.rc IDS_MAPPER_NAME), as waveInGetDevCaps gives it.
+pub(super) const MAPPER_NAME: &str = "Wine Sound Mapper";
 
 // provenance: wine-port dlls/winmm/waveform.c waveOutGetErrorTextW; dlls/winmm/winmm.c midiOutGetErrorTextW (LGPL-2.1-or-later)
 /// The text of `code` when it is in the family's range (MMSYSERR_BASE..=MMSYSERR_LASTERROR, or

@@ -86,25 +86,23 @@ pub fn waveInGetNumDevs(_ctx: &mut Context) -> u32 {
 /// The wave mapper's input caps (WAVEINCAPS): wMid/wPid 0xff, driver 1.1, every format, two
 /// channels, Wine's mapper name; `wide` for the W layout.
 // provenance: wine-informed dlls/winmm/waveform.c waveInGetDevCapsW
-// Wine: dlls/winmm/waveform.c waveInGetDevCapsW (mapper_caps; the name is IDS_MAPPER_NAME,
-// "Wine Sound Mapper" in winmm.rc)
+// Wine: dlls/winmm/waveform.c waveInGetDevCapsW (mapper_caps; the name is IDS_MAPPER_NAME in
+// winmm.rc: errtext_wine::MAPPER_NAME)
 fn mapper_in_caps(wide: bool) -> Vec<u8> {
-    const NAME: &str = "Wine Sound Mapper";
+    let name = errtext_wine::MAPPER_NAME;
     let mut v = Vec::new();
     v.extend_from_slice(&0xffu16.to_le_bytes());
     v.extend_from_slice(&0xffu16.to_le_bytes());
     v.extend_from_slice(&0x0001_0001u32.to_le_bytes());
-    let mut name = [0u8; 64];
     if wide {
-        for (c, u) in name.chunks_exact_mut(2).zip(NAME.encode_utf16()) {
-            c.copy_from_slice(&u.to_le_bytes());
-        }
-        v.extend_from_slice(&name);
+        v.extend(
+            name.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .chain(std::iter::repeat(0))
+                .take(64),
+        );
     } else {
-        for (c, b) in name.iter_mut().zip(NAME.bytes()) {
-            *c = b;
-        }
-        v.extend_from_slice(&name[..32]);
+        v.extend(name.bytes().chain(std::iter::repeat(0)).take(32));
     }
     v.extend_from_slice(&u32::MAX.to_le_bytes());
     v.extend_from_slice(&2u16.to_le_bytes());
@@ -288,6 +286,7 @@ pub fn waveInMessage(ctx: &mut Context, _hwi: u32, uMsg: u32, dw1: u32, dw2: u32
     }
 }
 
+// provenance: wine-informed dlls/winmm/waveform.c waveOutGetErrorTextA; dlls/winmm/winmm.c midiOutGetErrorTextA
 /// The A error-text calls: NULL text MMSYSERR_INVALPARAM, no room 0, a code without a text
 /// MMSYSERR_BADERRNUM; else the text, cut to `size` - 1 characters and terminated.
 // Wine: dlls/winmm/waveform.c waveOutGetErrorTextA (-> W: LoadStringW into uSize WCHARs, then
