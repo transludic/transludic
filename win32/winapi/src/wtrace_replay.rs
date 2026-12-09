@@ -1420,9 +1420,11 @@ mod known_tests {
     fn directory_size_is_masked_a_files_is_kept() {
         let masks = parse_json("[[4, 24], [28, 8, 0, 16]]");
         let find_data = |attrs: u32, size: u32| {
-            let mut b = vec![0xccu8; 64];
-            b[0..4].copy_from_slice(&attrs.to_le_bytes());
-            b[32..36].copy_from_slice(&size.to_le_bytes());
+            // dwFileAttributes at 0, nFileSizeLow at 32, the rest 0xcc.
+            let mut b = attrs.to_le_bytes().to_vec();
+            b.extend([0xccu8; 28]);
+            b.extend(size.to_le_bytes());
+            b.extend([0xccu8; 28]);
             b
         };
         let mut dir = find_data(0x10, 0x1000);
