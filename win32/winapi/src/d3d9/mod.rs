@@ -3276,6 +3276,11 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateRenderTarget");
+        // Wine: dlls/wined3d/texture.c wined3d_texture_init: no surface of D3DFMT_UNKNOWN
+        // (D3DERR_INVALIDCALL from d3d9_device_create_surface).
+        if Format == 0 {
+            return D3DERR_INVALIDCALL;
+        }
         if !image_fits(Format, Width, Height, 1) {
             log::warn!("d3d9: CreateRenderTarget: a size beyond memory");
             return D3DERR_INVALIDCALL;
@@ -3324,6 +3329,11 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateDepthStencilSurface");
+        // Wine: dlls/wined3d/texture.c wined3d_texture_init: no surface of D3DFMT_UNKNOWN
+        // (D3DERR_INVALIDCALL from d3d9_device_create_surface).
+        if Format == 0 {
+            return D3DERR_INVALIDCALL;
+        }
         if !image_fits(Format, Width, Height, 1) {
             log::warn!("d3d9: CreateDepthStencilSurface: a size beyond memory");
             return D3DERR_INVALIDCALL;
@@ -3541,6 +3551,11 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateOffscreenPlainSurface");
+        // Wine: dlls/wined3d/texture.c wined3d_texture_init: no surface of D3DFMT_UNKNOWN
+        // (D3DERR_INVALIDCALL from d3d9_device_create_surface).
+        if Format == 0 {
+            return D3DERR_INVALIDCALL;
+        }
         if !image_fits(Format, Width, Height, 1) {
             log::warn!("d3d9: CreateOffscreenPlainSurface: a size beyond memory");
             return D3DERR_INVALIDCALL;

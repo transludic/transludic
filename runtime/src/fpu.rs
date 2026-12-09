@@ -775,7 +775,7 @@ mod f80_tests {
             1e300,
             -1e-300,
             5e-324,
-            3.141592653589793,
+            std::f64::consts::PI,
             f64::INFINITY,
         ] {
             assert_eq!(f80_to_f64(f64_to_f80(v)).to_bits(), v.to_bits(), "{v}");

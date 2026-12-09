@@ -75,6 +75,14 @@ pub fn find_by_name(name: &str) -> Option<&'static ModuleData> {
         })
 }
 
+/// Every translated module's image base (the exe and its DLLs; empty for a single-exe program).
+pub fn bases() -> Vec<u32> {
+    MODULES
+        .lock()
+        .map(|mods| mods.iter().map(|m| m.data.base).collect())
+        .unwrap_or_default()
+}
+
 /// The translated module whose image starts at `base` (an HMODULE).
 pub fn find_by_base(base: u32) -> Option<&'static ModuleData> {
     let mods = MODULES.lock().unwrap();
