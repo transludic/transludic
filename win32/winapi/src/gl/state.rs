@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND SGI-B-2.0
+// `inverse` is SGI GLU's __gluInvertMatrixd (libutil/project.c, as Wine carries it in
+// dlls/glu32/project.c), under the SGI Free Software License B, version 2.0; the rest is
+// Apache-2.0. See NOTICE and doc/LICENSING.md.
+// SGI GLU libutil/project.c:
+//   Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
+// The permission notice: LICENSES/SGI-B-2.0.txt (http://oss.sgi.com/projects/FreeB/).
+
 //! GL 1.x-with-extensions state as a compatibility context keeps it: matrices and their
 //! stacks, enables, blend/depth/stencil/raster state, texture units (bindings, environment,
 //! texgen, current coordinates), client arrays and generic attributes, buffer bindings,
@@ -34,6 +42,7 @@ pub fn row(m: &M4, r: usize) -> [f32; 4] {
     [m[r], m[4 + r], m[8 + r], m[12 + r]]
 }
 
+// provenance: other-SGI-B-2.0 SGI GLU libutil/project.c, as in Wine dlls/glu32/project.c [__gluInvertMatrixd] (SGI-B-2.0)
 pub fn inverse(m: &M4) -> M4 {
     let mut inv = [0.0f32; 16];
     inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]

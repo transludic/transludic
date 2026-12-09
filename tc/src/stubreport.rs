@@ -1872,7 +1872,7 @@ mod tests {
             winapi::export_kind("advapi32::RegCreateKeyExW"),
             Some(EXPLICIT)
         );
-        // A todo!() COM method, and an implemented function.
+        // An implemented function.
         assert_eq!(winapi::export_kind("kernel32::GetLastError"), Some(NONE));
         assert!(winapi::stub_exports().count() > 50);
         let mut have: HashSet<String> = winapi::EXPORT_KINDS

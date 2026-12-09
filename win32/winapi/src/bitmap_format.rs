@@ -1,4 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// field follows Wine (found by the provenance review, issue 628 follow-up); the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/dibdrv/primitives.c:
+//   Copyright 2011 Huw Davies
+// Wine 12.0-rc1 dlls/win32u/dibdrv/dc.c:
+//   Copyright 2011 Huw Davies
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! The bitmap file/memory format and pixel buffers.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use zerocopy::FromBytes;
 
@@ -99,6 +110,7 @@ pub struct Bitmap {
 /// BI_RGB's 16-bit layout. Wine: dlls/win32u/dibdrv/dc.c bit_fields_555
 pub const MASKS_555: [u32; 3] = [0x7c00, 0x03e0, 0x001f];
 
+// provenance: wine-port dlls/win32u/dibdrv/primitives.c get_field (lines 2069-2079), dlls/win32u/dibdrv/dc.c calc_shift_and_len (lines 39-63) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// One colour field of a pixel scaled to 8 bits, its top bits repeated into the low ones
 /// (0x1f -> 0xff). Wine: dlls/win32u/dibdrv/primitives.c get_field, with
 /// dibdrv/dc.c calc_shift_and_len's shift and length.
@@ -283,9 +295,20 @@ impl Bitmap {
         };
 
         let (palette, buf) = <[[u8; 4]]>::ref_from_prefix_with_elems(buf, palette_len).ok()?; // RGBQUAD
+        // provenance: wine-informed dlls/win32u/dib.c bitmapinfo_from_user_bitmapinfo (LGPL-2.1-or-later)
+        // The table is 1 << biBitCount entries, those past biClrUsed black (Wine:
+        // bitmapinfo_from_user_bitmapinfo's memset of the rest up to max_colors; a DIB section
+        // of 4 colours has 256, which SetDIBColorTable can set).
+        let max_colors = if header.biBitCount <= 8 {
+            1usize << header.biBitCount
+        } else {
+            0
+        };
         let palette = palette
             .into_iter()
             .map(|&[b, g, r, _]| COLORREF::from_rgb(r, g, b))
+            .chain(std::iter::repeat(COLORREF::default()))
+            .take(max_colors)
             .collect::<Vec<_>>()
             .into_boxed_slice();
 

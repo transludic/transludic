@@ -1,0 +1,12 @@
+# win32/winapi/src/gdi32/palette.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/palette.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["TABLE_8", "CreateHalftonePalette", "AnimatePalette", "GetNearestPaletteIndex"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/dib.c get_default_color_table (TABLE_8, wine-data)", "wine-12.0-rc1 CreateHalftonePalette, AnimatePalette, GetNearestPaletteIndex (wine-port per function)"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""

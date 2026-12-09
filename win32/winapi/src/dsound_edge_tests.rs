@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// create_hardware_buffer_unsupported, device_caps_match_wine restate Wine's test data (found by
+// the provenance review, issue 628 follow-up); the rest is this project's. See NOTICE and
+// doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/dsound/tests/dsound.c:
+//   Copyright (c) 2002-2004 Francois Gouget
+//   Copyright (c) 2007 Maarten Lankhorst
+// Wine 12.0-rc1 dlls/dsound/dsound.c:
+//   Copyright 1998 Marcus Meissner
+//   Copyright 1998 Rob Riggs
+//   Copyright 2000-2002 TransGaming Technologies, Inc.
+//   Copyright 2004 Robert Reif
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! DirectSound buffers of degenerate sizes: 0 to 3 bytes (no whole frame), 1 frame, and Lock,
 //! Unlock, Play and the cursors on them, with offsets and lengths past the end.
 
@@ -150,6 +165,7 @@ fn lock_tiny_buffers_past_the_end() {
     );
 }
 
+// provenance: wine-informed dlls/dsound/sound3d.c IDirectSound3D*Impl_* setters/getters (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The DS3D interfaces check what Wine's sound3d.c checks and never panic: null out-pointers and
 /// a DS3DBUFFER or DS3DLISTENER of the wrong dwSize get DSERR_INVALIDPARAM, as does a listener
 /// orientation with front and top parallel, and an unknown object; values Wine stores unchecked
@@ -351,7 +367,7 @@ fn unlock_traced_garbage_regions() {
     in_own_process(
         concat!(module_path!(), "::unlock_traced_garbage_regions"),
         || {
-            unsafe { std::env::set_var("THESEUS_DSOUND_TRACE", "1") };
+            unsafe { envvar::set_var("THESEUS_DSOUND_TRACE", "1") };
             let mut ctx = context();
             init();
             let end = ctx.memory.bytes.len() as u32;
@@ -386,6 +402,7 @@ fn ds3d_buffer_is_not_faked() {
     );
 }
 
+// provenance: wine-data dlls/dsound/tests/dsound.c test_hw_buffers (lines 2110-2140); dsound8.c (lines 1030-1046) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The game's hardware 3D voice probe (Blood Money: flags 0x300b4, 32 bytes of 22050 Hz mono
 /// 16-bit): a secondary DSBCAPS_LOCHARDWARE buffer is refused with DSERR_UNSUPPORTED (E_NOTIMPL),
 /// the out pointer set to NULL and no buffer made, as Wine does. Wine: dlls/dsound/tests/dsound.c
@@ -441,6 +458,7 @@ fn create_hardware_buffer_unsupported() {
     );
 }
 
+// provenance: wine-data dlls/dsound/dsound.c DirectSoundDevice_Create (lines 294-313); tests/dsound.c test_hw_buffers (line 2066) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IDirectSound::GetCaps reports Wine's device: a software mixer (flags 0xf5f, as Wine's trace
 /// of Blood Money shows), one primary buffer, one hardware mixing buffer at most and none free,
 /// no hardware 3D buffers; and refuses a DSCAPS smaller than its 96 bytes.
@@ -508,6 +526,7 @@ fn device_caps_match_wine() {
     assert_eq!(IDirectSound::GetCaps(&mut ctx, 0, 0), DSERR_INVALIDPARAM);
 }
 
+// provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCaps/_GetStatus; dsound.c DirectSoundDevice_DuplicateSoundBuffer (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// A buffer's GetCaps says it's in software (Wine ORs in DSBCAPS_LOCSOFTWARE), its GetStatus
 /// says so for a LOCDEFER buffer, and the primary buffer can't be duplicated (DSERR_INVALIDCALL,
 /// NULL out). Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCaps and _GetStatus,
@@ -585,6 +604,7 @@ fn position_pumps_once_a_ms() {
     );
 }
 
+// provenance: wine-informed dlls/dsound/tests/ds3d.c test_primary_3d; buffer.c IDirectSoundBufferImpl_QueryInterface, IKsPropertySetImpl_* (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IDirectSoundBuffer::QueryInterface as Wine's (dsound/tests/ds3d.c test_primary_3d's checks):
 /// IUnknown and IDirectSoundBuffer give the buffer itself with one more reference;
 /// IKsPropertySet gives an object whose Get/Set/QuerySupport are E_PROP_ID_UNSUPPORTED (refused
@@ -768,6 +788,7 @@ fn buffer_initialize_restore_stop_body() {
     lock().buffers.remove(&this);
 }
 
+// provenance-begin: wine-informed dlls/dsound/tests/dsound.c (lines 949-966), ds3d8.c (lines 715-725); buffer.c Set/GetVolume/Pan/Frequency/SetCurrentPosition (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Volume, pan and frequency need their DSBCAPS_CTRL* flag (DSERR_CONTROLUNAVAIL), values out
 /// of range are DSERR_INVALIDPARAM, and a position at or past the end is E_INVALIDARG, as
 /// Wine's buffer.c (dsound.c 949-966 and ds3d8.c 722-725 check them).
@@ -813,4 +834,157 @@ fn buffer_controls_as_wine_body() {
     assert_eq!(B::SetCurrentPosition(&mut ctx, ctrl, 4095), DS_OK);
     lock().buffers.remove(&plain);
     lock().buffers.remove(&ctrl);
+}
+// provenance-end
+
+/// IDirectSound::QueryInterface as Wine's (dsound/tests/dsound.c IDirectSound_test:90-102 and
+/// dsound8.c IDirectSound8_test:71-84): IUnknown and IDirectSound give the object on both kinds;
+/// IDirectSound8 is E_NOINTERFACE on a DirectSoundCreate object, S_OK on a DirectSoundCreate8 one;
+/// a NULL out pointer is E_INVALIDARG (dsound.c:617-620).
+// provenance: wine-data dlls/dsound/tests/dsound.c IDirectSound_test (LGPL-2.1-or-later)
+#[test]
+fn direct_sound_query_interface() {
+    in_own_process(
+        concat!(module_path!(), "::direct_sound_query_interface"),
+        || {
+            let mut ctx = context();
+            init();
+            let (riid, out, ds, ds8) = (0x2000, 0x2010, 0x2100, 0x2200);
+            let ds8_vtable = 0x5000;
+            unsafe { *std::ptr::addr_of_mut!(crate::dsound8::IDirectSound8::VTABLE) = ds8_vtable };
+            ctx.memory.write::<u32>(ds, 0x5100); // an IDirectSound vtable
+            ctx.memory.write::<u32>(ds8, ds8_vtable);
+            let iid = |ctx: &mut Context, name: &str| {
+                let g = crate::iids::KNOWN
+                    .iter()
+                    .find(|k| k.0 == name)
+                    .map(|k| k.1)
+                    .unwrap_or_default();
+                ctx.memory.write::<[u8; 16]>(riid, g);
+            };
+            for (name, on_ds, on_ds8) in [
+                ("IID_IUnknown", DS_OK, DS_OK),
+                ("IID_IDirectSound", DS_OK, DS_OK),
+                ("IID_IDirectSound8", 0x8000_4002, DS_OK),
+            ] {
+                iid(&mut ctx, name);
+                for (this, want) in [(ds, on_ds), (ds8, on_ds8)] {
+                    ctx.memory.write::<u32>(out, 0xdead);
+                    assert_eq!(
+                        IDirectSound::QueryInterface(&mut ctx, this, riid, out),
+                        want,
+                        "{name} on {this:#x}"
+                    );
+                    let got = ctx.memory.read::<u32>(out);
+                    assert_eq!(got, if want == DS_OK { this } else { 0 }, "{name}");
+                }
+            }
+            assert_eq!(
+                IDirectSound::QueryInterface(&mut ctx, ds, riid, 0),
+                0x8007_0057
+            );
+        },
+    );
+}
+
+/// IDirectSound3DBuffer has its own reference count, and its buffer lives until both counts are 0
+/// (Wine: dsound/tests/dsound.c:376-387 — QueryInterface then AddRef is 2, and the buffer's own
+/// AddRef is 2 too; ds3d.c:690 — the 3D interface released to 0; sound3d.c:406-430 numIfaces).
+/// IDirectSound3DListener: its own count, and QueryInterface is the primary buffer's
+/// (ds3d.c:1199-1229: IDirectSoundBuffer gives the primary, released back to 1; the listener
+/// released to 0; an unknown IID refused).
+// provenance: wine-data dlls/dsound/tests/ds3d.c test_secondary (LGPL-2.1-or-later)
+#[test]
+fn ds3d_reference_counts() {
+    in_own_process(concat!(module_path!(), "::ds3d_reference_counts"), || {
+        use crate::dsound8::{IDirectSound3DBuffer as B3, IDirectSound3DListener as L3};
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        init();
+        unsafe {
+            *std::ptr::addr_of_mut!(B3::VTABLE) = 0x5000;
+            *std::ptr::addr_of_mut!(L3::VTABLE) = 0x5100;
+        }
+        let (this, primary, riid, out) = (0x7000_0021, 0x7000_0031, 0x2000, 0x2010);
+        let mut b = buffer(64, 1, 16);
+        b.caps_flags = DSBCAPS_FLAGS::CTRL3D;
+        b.ds3d = Some(Default::default());
+        lock().buffers.insert(this, b);
+        let mut p = buffer(64, 2, 16);
+        p.primary = true;
+        lock().buffers.insert(primary, p);
+        let iid = |ctx: &mut Context, name: &str| {
+            let g = crate::iids::KNOWN
+                .iter()
+                .find(|k| k.0 == name)
+                .map(|k| k.1)
+                .unwrap_or_default();
+            ctx.memory.write::<[u8; 16]>(riid, g);
+        };
+
+        iid(&mut ctx, "IID_IDirectSound3DBuffer");
+        assert_eq!(
+            IDirectSoundBuffer::QueryInterface(&mut ctx, this, riid, out),
+            DS_OK
+        );
+        let b3 = ctx.memory.read::<u32>(out);
+        assert_ne!(b3, 0);
+        assert_eq!(B3::AddRef(&mut ctx, b3), 2, "dsound.c:381");
+        assert_eq!(
+            IDirectSoundBuffer::AddRef(&mut ctx, this),
+            2,
+            "dsound.c:385"
+        );
+        // The buffer's own interfaces released: it stays while its 3D interface is held.
+        assert_eq!(IDirectSoundBuffer::Release(&mut ctx, this), 1);
+        assert_eq!(IDirectSoundBuffer::Release(&mut ctx, this), 0);
+        assert!(
+            lock().buffers.contains_key(&this),
+            "kept by its 3D interface"
+        );
+        assert_eq!(B3::Release(&mut ctx, b3), 1);
+        assert_eq!(B3::Release(&mut ctx, b3), 0, "ds3d.c:690");
+        assert!(
+            !lock().buffers.contains_key(&this),
+            "both counts 0: destroyed"
+        );
+        assert_eq!(
+            B3::AddRef(&mut ctx, b3),
+            0,
+            "the 3D object went with its buffer"
+        );
+
+        iid(&mut ctx, "IID_IDirectSound3DListener");
+        assert_eq!(
+            IDirectSoundBuffer::QueryInterface(&mut ctx, primary, riid, out),
+            DS_OK
+        );
+        let l3 = ctx.memory.read::<u32>(out);
+        assert_ne!(l3, 0);
+        iid(&mut ctx, "IID_IDirectSoundBuffer");
+        assert_eq!(L3::QueryInterface(&mut ctx, l3, riid, out), DS_OK);
+        assert_eq!(ctx.memory.read::<u32>(out), primary, "ds3d.c:1205");
+        assert_eq!(
+            IDirectSoundBuffer::Release(&mut ctx, primary),
+            1,
+            "ds3d.c:1210"
+        );
+        iid(&mut ctx, "IID_IDirectSoundNotify");
+        assert_eq!(L3::QueryInterface(&mut ctx, l3, riid, out), 0x8000_4002);
+        assert_eq!(ctx.memory.read::<u32>(out), 0);
+        assert_eq!(L3::Release(&mut ctx, l3), 0, "ds3d.c:1227");
+        // A secondary buffer (through IDirectSoundBuffer8) has no listener (Wine buffer.c:930),
+        // and asking doesn't make it the listener's buffer.
+        let second = 0x7000_0041;
+        lock().buffers.insert(second, buffer(64, 1, 16));
+        iid(&mut ctx, "IID_IDirectSound3DListener");
+        assert_eq!(
+            crate::dsound8::IDirectSoundBuffer8::QueryInterface(&mut ctx, second, riid, out),
+            0x8000_4002
+        );
+        iid(&mut ctx, "IID_IDirectSoundBuffer");
+        assert_eq!(L3::QueryInterface(&mut ctx, l3, riid, out), DS_OK);
+        assert_eq!(ctx.memory.read::<u32>(out), primary, "still the primary's");
+    });
 }

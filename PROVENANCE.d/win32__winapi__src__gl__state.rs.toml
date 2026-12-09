@@ -1,0 +1,12 @@
+# win32/winapi/src/gl/state.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gl/state.rs"
+class = "other-SGI-B-2.0"
+scope = "partial"
+functions = ["inverse"]
+licence = "SGI-B-2.0"
+upstream = ["SGI GLU libutil/project.c, as in Wine dlls/glu32/project.c [__gluInvertMatrixd]"]
+introduced_by = ["62c2cb2c"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

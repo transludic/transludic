@@ -20,6 +20,7 @@
 //! THESEUS_FX_TEST_DIR=<dir of .fxo files> (e.g. an ingest's store) also loads every effect
 //! there and applies every pass.
 //!
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use super::fx::{Effect, Op, PT_FLOAT, STATE_TABLE, StateClass};
 
@@ -348,7 +349,7 @@ fn c_of(e: &Effect) -> usize {
 /// fixed function) and applies.
 #[test]
 fn load_dir() {
-    let Ok(dir) = std::env::var("THESEUS_FX_TEST_DIR") else {
+    let Ok(dir) = envvar::var("THESEUS_FX_TEST_DIR") else {
         return;
     };
     let mut n = 0;

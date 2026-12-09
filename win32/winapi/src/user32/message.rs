@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::LazyLock};
 
 use runtime::{Cont, Context};
@@ -166,15 +167,54 @@ fn key_msg(hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG {
 /// Post a message to the application's queue (e.g. synthetic activation
 /// messages from ShowWindow).
 pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
+    let (time, pt) = message_stamp();
     let mut queue = state().message_queue.borrow_mut();
     queue.messages.push_back(MSG {
         hwnd,
         message,
         wParam,
         lParam,
-        time: 0,
-        pt: POINT::default(),
+        time,
+        pt,
     });
+}
+
+// provenance: wine-informed dlls/win32u/message.c peek_message (LGPL-2.1-or-later)
+/// A message's time and cursor position as it is posted: GetTickCount's clock and the cursor
+/// where it is now (Wine: the server stamps a posted message with both; win32u's peek_message
+/// hands them to the thread as its message time and position when the message is taken).
+pub(crate) fn message_stamp() -> (u32, POINT) {
+    let time = crate::idle::clock_ns().checked_div(1_000_000).unwrap_or(0) as u32;
+    let pt = match state().input.try_borrow() {
+        Ok(input) => POINT {
+            x: input.mouse.x,
+            y: input.mouse.y,
+        },
+        Err(_) => POINT::default(), // (mid-update: not reachable from the posting paths)
+    };
+    (time, pt)
+}
+
+thread_local! {
+    /// GetMessagePos/GetMessageTime: the last message taken's position and time (the thread's,
+    /// win32u's thread_info message_pos and message_time).
+    static LAST_MESSAGE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+// provenance: wine-informed dlls/user32/message.c GetMessagePos (LGPL-2.1-or-later)
+/// Wine: dlls/user32/message.c GetMessagePos (NtUserGetThreadState(UserThreadStateMessagePos)):
+/// MAKELONG(x, y) of the cursor when the last message taken was posted (user32 tests win.c
+/// test_GetMessagePos).
+#[win32_derive::dllexport]
+pub fn GetMessagePos(_ctx: &mut Context) -> u32 {
+    LAST_MESSAGE.with(|m| m.get().0)
+}
+
+// provenance: wine-informed dlls/user32/message.c GetMessageTime (LGPL-2.1-or-later)
+/// Wine: dlls/user32/message.c GetMessageTime: the last message taken's time.
+#[win32_derive::dllexport]
+pub fn GetMessageTime(_ctx: &mut Context) -> u32 {
+    LAST_MESSAGE.with(|m| m.get().1)
 }
 
 /// The next queued window message as (message, wParam, lParam), after reading pending host
@@ -206,18 +246,17 @@ pub fn WaitMessage(_ctx: &mut Context) -> bool {
 
 impl MessageQueue {
     fn paint_msg(&self) -> Option<MSG> {
-        let window = self.window.as_ref()?.borrow();
-        if !window.dirty {
-            return None;
-        }
-
+        // Wine: server/queue.c get_message's paint step, server/window.c
+        // find_window_to_repaint (paint.rs).
+        let hwnd = super::paint::window_to_repaint()?;
+        let (time, pt) = message_stamp();
         Some(MSG {
-            hwnd: window.hwnd,
+            hwnd: HWND::from_raw(hwnd),
             message: WM::PAINT as u32,
             wParam: 0,
             lParam: 0,
-            time: 0,
-            pt: POINT::default(),
+            time,
+            pt,
         })
     }
 
@@ -360,8 +399,12 @@ impl MessageQueue {
         };
         #[cfg(not(target_family = "wasm"))]
         if matches!(msg, host::Message::Paint) {
+            // An expose: the host window is invalidated and erased (Wine: the driver's expose
+            // handling, NtUserRedrawWindow with RDW_INVALIDATE | RDW_ERASE | RDW_FRAME |
+            // RDW_ALLCHILDREN).
             if let Some(window) = &self.window {
-                window.borrow_mut().dirty = true;
+                let hwnd = window.borrow().hwnd.to_raw();
+                super::paint::invalidate_all(hwnd);
             }
             return;
         }
@@ -655,16 +698,22 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
         return 0;
     };
     let hwnd = msg.hwnd.to_raw();
-    // A SetTimer callback: TIMERPROC(hwnd, WM_TIMER, id, time) instead of the window procedure.
-    if msg.message == WM::TIMER as u32
-        && msg.lParam != 0
-        && super::misc::timer_proc(hwnd, msg.wParam) == Some(msg.lParam)
-    {
-        ctx.call_guest(
-            Cont(Context::enter_func, msg.lParam),
-            &[hwnd, msg.message, msg.wParam, msg.time],
-        );
-        return 0;
+    // A WM_TIMER with an lParam: TIMERPROC(hwnd, WM_TIMER, id, GetTickCount()) instead of the
+    // window procedure, its result DispatchMessage's (any lParam, not only SetTimer's). Wine:
+    // dlls/user32/message.c DispatchMessageA/W (CallWindowProc(msg->lParam, ..., GetTickCount())).
+    // Wine calls it inside __TRY/__EXCEPT and returns 0 when it faults: an lParam that isn't
+    // code here (PostMessage(WM_TIMER) with any data) is 0, not a crash (faked: no exception
+    // is raised).
+    if msg.message == WM::TIMER as u32 && msg.lParam != 0 {
+        let now = crate::kernel32::GetTickCount(ctx);
+        let Some(f) = ctx.try_indirect32(msg.lParam) else {
+            crate::faked::faked!(
+                "user32",
+                "DispatchMessage(WM_TIMER): an lParam that isn't code is 0, as Wine's __EXCEPT"
+            );
+            return 0;
+        };
+        return ctx.call_guest(f, &[hwnd, msg.message, msg.wParam, now]);
     }
     // A thread message (no window) has no procedure to go to: 0 (the yield below still runs).
     // Wine: dlls/user32/message.c dispatch_message → win32u init_window_call_params (fails for
@@ -679,13 +728,12 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     } else if state().windows.borrow().windows.contains_key(&hwnd) {
         super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
     } else if let Some(wndproc) = wndclass {
-        // (An unknown window goes to the registered class's procedure, as it did before.)
-        // WNDPROC
+        // (An unknown window goes to the registered class's procedure, as it did before: the
+        // single-window path's window isn't in the table.) Its result is DispatchMessage's.
         ctx.call_guest(
             wndproc,
             &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
-        );
-        0
+        )
     } else {
         log::warn!("DispatchMessage to {hwnd:#x}: no window and no window class: dropped");
         0
@@ -698,22 +746,33 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     ret
 }
 
+// Wine: dlls/win32u/message.c NtUserTranslateMessage: FALSE outside WM_KEYFIRST..WM_KEYLAST,
+// TRUE for every key message in it (WM_KEYUP and WM_SYSKEYUP too); WM_KEYDOWN posts WM_CHAR and
+// WM_SYSKEYDOWN WM_SYSCHAR for the key's character, if it has one, TRUE either way.
 #[win32_derive::dllexport]
 pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
+    const WM_KEYFIRST: u32 = 0x100;
+    const WM_KEYLAST: u32 = 0x109;
+    const WM_SYSCHAR: u32 = 0x106;
     let Some(msg) = lpMsg.read(&ctx.memory) else {
         return false;
     };
-    if msg.message != WM::KEYDOWN as u32 {
+    if !(WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) {
         return false;
     }
+    let message = match msg.message {
+        m if m == WM::KEYDOWN as u32 => WM::CHAR as u32,
+        m if m == WM::SYSKEYDOWN as u32 => WM_SYSCHAR,
+        _ => return true,
+    };
     let Some(ch) = char_for_key(msg.wParam as u8) else {
-        return false;
+        return true;
     };
     // The character is the next message the app gets: Windows retrieves posted messages
     // before pending input, so it arrives ahead of any keys pressed after this one.
     state().message_queue.borrow_mut().messages.push_front(MSG {
         hwnd: msg.hwnd,
-        message: WM::CHAR as u32,
+        message,
         wParam: ch as u32,
         lParam: msg.lParam,
         time: 0,
@@ -733,10 +792,31 @@ pub fn PeekMessageA(
     wRemoveMsg: u32, /* PEEK_MESSAGE_REMOVE_TYPE */
 ) -> bool {
     let remove = wRemoveMsg & 1 != 0; // PM_REMOVE; PM_NOYIELD doesn't matter here
+    // PM_QS_* (the high word: QS_* bits) limits what is looked at. Sent messages aren't queued
+    // here (SendMessage calls the procedure at once), so a mask with none of the posted, input,
+    // paint, timer or hotkey kinds (PM_QS_SENDMESSAGE alone) finds nothing. Wine:
+    // dlls/win32u/message.c peek_message (the server's get_message: only the kinds in the
+    // mask); user32 tests msg.c test_quit_message (WM_QUIT isn't seen with PM_QS_SENDMESSAGE).
+    const QS_QUEUED: u32 =
+        0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x0080 | 0x0100 | 0x0400;
+    let qs = wRemoveMsg >> 16;
+    let only_sent = qs != 0 && qs & QS_QUEUED == 0;
+    if qs != 0 && !only_sent && qs & QS_QUEUED != QS_QUEUED {
+        // Some kinds only (PM_QS_INPUT, PM_QS_PAINT, PM_QS_POSTMESSAGE...): Wine's server
+        // looks at those alone (server/queue.c get_message); here every kind is (faked).
+        crate::faked::faked!(
+            "user32",
+            "PeekMessage: a PM_QS_* mask of some message kinds is taken as all of them"
+        );
+    }
     // Wine: dlls/user32/message.c PeekMessageW stores *msg (a bad pointer faults:
     // guest::bad_pointer). Checked before a message is taken, so none is lost.
     if !lpMsg.valid(&ctx.memory) {
         crate::guest::bad_pointer("PeekMessage", lpMsg.addr);
+        return false;
+    }
+    if only_sent {
+        crate::gil::yield_now();
         return false;
     }
     if ctx.thread_id != MAIN_THREAD_ID {
@@ -753,6 +833,10 @@ pub fn PeekMessageA(
         note_consumed(&msg);
         let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
         return true;
+    }
+    if !filter_window_ok(hWnd) {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return false;
     }
     let peek = |ctx: &mut Context| peek_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax, remove);
     // THESEUS_PACE_2D: a frame shown since the last look waits for the display's refresh.
@@ -866,6 +950,27 @@ fn get_main_message() -> MSG {
     }
 }
 
+/// A message filter's window: none, the thread's messages (-1), or a window that exists.
+/// Wine: server/queue.c get_message (get_user_full_handle of a gone window:
+/// STATUS_INVALID_HANDLE, ERROR_INVALID_WINDOW_HANDLE).
+fn filter_window_ok(hwnd: HWND) -> bool {
+    let h = hwnd.to_raw();
+    h == 0 || hwnd.is_invalid() || h == super::DESKTOP_HWND || super::wnd::is_window(h)
+}
+
+/// GetMessage with a window or range filter: the first message peek_message's filter takes
+/// (posted, then WM_QUIT, then WM_PAINT: server/queue.c get_message's order), waiting for one.
+fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> MSG {
+    loop {
+        if let Some(msg) = peek_message(ctx, hWnd, min, max, true) {
+            return msg;
+        }
+        // Input is looked for again at least every 10 ms meanwhile; other threads run.
+        let ms = super::misc::next_timer_in().unwrap_or(10).clamp(1, 10);
+        crate::gil::sleep(ms);
+    }
+}
+
 fn peek_message(
     ctx: &mut Context,
     hWnd: HWND,
@@ -896,7 +1001,14 @@ fn peek_message(
     // Games use them, e.g. UE1 collects WM_MOUSEMOVE separately before reading keys.
     let unfiltered = wMsgFilterMin == 0 && wMsgFilterMax == 0;
     let in_range = |m: u32| unfiltered || (wMsgFilterMin..=wMsgFilterMax).contains(&m);
-    let for_hwnd = |h: HWND| hWnd.is_null() || h == hWnd || (hWnd.is_invalid() && h.is_null());
+    // Wine: server/queue.c match_window: a window's messages are its own and its children's.
+    let for_hwnd = |h: HWND| {
+        hWnd.is_null()
+            || (hWnd.is_invalid() && h.is_null())
+            || (!hWnd.is_invalid()
+                && !h.is_null()
+                && super::paint::is_self_or_descendant(hWnd.to_raw(), h.to_raw()))
+    };
     let found = queue
         .messages
         .iter()
@@ -919,7 +1031,34 @@ fn peek_message(
                 queue.peek()
             }
         }
-        None => None,
+        // Wine: server/queue.c get_message: after the posted messages, a pending WM_QUIT
+        // whatever the filter (get_quit_message), then a WM_PAINT when it is in the range, for
+        // the window or one of its children (find_window_to_repaint with the window as
+        // parent); the thread's messages only (-1) have no paint. (Wine's 1 is the thread's too;
+        // here 1 is the legacy host window's handle, so it stays a window.)
+        None => {
+            if queue.quit.is_some() {
+                return if remove {
+                    queue.quit.take()
+                } else {
+                    queue.quit
+                };
+            }
+            drop(queue);
+            if !in_range(WM::PAINT as u32) || hWnd.is_invalid() {
+                return None;
+            }
+            let parent = (!hWnd.is_null()).then(|| hWnd.to_raw());
+            let hwnd = super::paint::window_to_repaint_in(parent)?;
+            Some(MSG {
+                hwnd: HWND::from_raw(hwnd),
+                message: WM::PAINT as u32,
+                wParam: 0,
+                lParam: 0,
+                time: 0,
+                pt: POINT::default(),
+            })
+        }
     }
 }
 
@@ -954,8 +1093,8 @@ pub fn GetMessageW(
     ctx: &mut Context,
     lpMsg: Ptr<MSG>,
     hWnd: HWND,
-    _wMsgFilterMin: u32,
-    _wMsgFilterMax: u32,
+    wMsgFilterMin: u32,
+    wMsgFilterMax: u32,
 ) -> i32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     crate::crash::poll(ctx);
@@ -973,20 +1112,25 @@ pub fn GetMessageW(
     }
     crate::winmm::run_timers(ctx);
     crate::idle::main_heartbeat(); // (the page's stall check: the message loop goes round)
-    let msg = get_main_message();
+    // Wine: dlls/win32u/message.c peek_message: only a message for the window (null: any; -1:
+    // thread messages) and in the range (0, 0: all) is taken; the rest wait.
+    if !filter_window_ok(hWnd) {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return -1;
+    }
+    let msg = if hWnd.is_null() && wMsgFilterMin == 0 && wMsgFilterMax == 0 {
+        get_main_message()
+    } else {
+        get_filtered_message(ctx, hWnd, wMsgFilterMin, wMsgFilterMax)
+    };
     crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {
+        // Wine: dlls/win32u/message.c NtUserGetMessage stores the WM_QUIT message too (its
+        // wParam is the exit code), then returns FALSE. User32 tests msg.c test_quit_message.
+        let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
         return 0;
     }
 
-    if hWnd.is_null() {
-    } else if hWnd.is_invalid() {
-        // TODO: only null hwnd messages
-        assert!(msg.hwnd.is_null());
-    } else {
-        // TODO: only matching messages
-        assert_eq!(msg.hwnd, hWnd);
-    }
     note_consumed(&msg);
     let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
 
@@ -994,7 +1138,7 @@ pub fn GetMessageW(
 }
 
 /// The thread the program starts on, which owns the windows and their message queue.
-const MAIN_THREAD_ID: u32 = 1;
+pub(crate) const MAIN_THREAD_ID: u32 = 1;
 
 /// Messages posted to the program's other threads (PostThreadMessage), which they read with
 /// GetMessage.
@@ -1150,28 +1294,64 @@ pub fn PostQuitMessage(_ctx: &mut Context, nExitCode: i32) {
     });
 }
 
-#[win32_derive::dllexport]
-pub fn PostMessageW(
-    _ctx: &mut Context,
-    hWnd: HWND,
-    Msg: u32,
-    wParam: WPARAM,
-    lParam: LPARAM,
-) -> bool {
-    post_message(hWnd, Msg, wParam, lParam);
+/// Wine: dlls/win32u/message.c NtUserPostMessage: a null window posts to the thread
+/// (NtUserPostThreadMessage); HWND_BROADCAST (0xffff) posts to every top-level window; a
+/// handle that isn't a window is FALSE with ERROR_INVALID_WINDOW_HANDLE (get_window_thread).
+/// The desktop window takes messages too (it belongs to another thread there; nobody reads
+/// them here).
+fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
+    const HWND_BROADCAST: u32 = 0xffff;
+    let hwnd = hWnd.to_raw();
+    if hwnd == 0 {
+        return PostThreadMessageA(ctx, ctx.thread_id, msg, w, l);
+    }
+    if hwnd == HWND_BROADCAST {
+        let tops: Vec<u32> = state()
+            .windows
+            .borrow()
+            .windows
+            .iter()
+            .filter(|(_, wi)| wi.style & 0x4000_0000 == 0) // not WS_CHILD
+            .map(|(&h, _)| h)
+            .collect();
+        for h in tops {
+            post_message(HWND::from_raw(h), msg, w, l);
+        }
+        return true;
+    }
+    if hwnd == super::DESKTOP_HWND {
+        return true;
+    }
+    if !super::wnd::is_window(hwnd) {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return false;
+    }
+    post_message(hWnd, msg, w, l);
     true
 }
 
+// Wine: dlls/win32u/message.c NtUserPostMessage (post_window_message)
 #[win32_derive::dllexport]
-pub fn PostMessageA(
-    _ctx: &mut Context,
+pub fn PostMessageW(
+    ctx: &mut Context,
     hWnd: HWND,
     Msg: u32,
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> bool {
-    post_message(hWnd, Msg, wParam, lParam);
-    true
+    post_window_message(ctx, hWnd, Msg, wParam, lParam)
+}
+
+// Wine: dlls/win32u/message.c NtUserPostMessage (post_window_message)
+#[win32_derive::dllexport]
+pub fn PostMessageA(
+    ctx: &mut Context,
+    hWnd: HWND,
+    Msg: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+) -> bool {
+    post_window_message(ctx, hWnd, Msg, wParam, lParam)
 }
 
 #[win32_derive::dllexport]
@@ -1211,6 +1391,10 @@ mod edge_tests;
 /// A mouse message the program takes from its queue: where it saw the cursor, for test
 /// harnesses (host::note_cursor; GetCursorPos reports the same).
 fn note_consumed(msg: &MSG) {
+    // The thread's message position and time (Wine: win32u/message.c peek_message:
+    // thread_info->message_pos/message_time from the message taken).
+    let pos = (msg.pt.x as u16 as u32) | ((msg.pt.y as u16 as u32) << 16);
+    LAST_MESSAGE.with(|m| m.set((pos, msg.time)));
     if (WM::MOUSEMOVE as u32..=WM::MOUSEWHEEL as u32).contains(&msg.message)
         && msg.message != WM::MOUSEWHEEL as u32
     {

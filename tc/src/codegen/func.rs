@@ -683,6 +683,118 @@ pub enum CallTarget<'b> {
     Code(u32),
 }
 
+/// TC_KEEP_FUNCS=<file>: prune to profile (deusex-web plans/MODULE_USAGE.md, option 3b). The
+/// file lists, in hex (whitespace-separated, `#` comments), the program's code a profile reached:
+/// function entries or block addresses, of any module. A function of this module is kept ("hot")
+/// if its entry or one of its blocks is listed, it is the module's entry or hooked (TC_HOOK), or
+/// hot code here names it directly (a call, a tail jump, a guarded call: the closure, so that no
+/// direct call has to leave the hot code). The rest is "cold": generated into
+/// `generated/cold_NN.rs` (build-wasm.sh moves it into a wasm module of its own) and listed in
+/// `<out>/cold.funcs`, which the runtime reads (THESEUS_COLD, runtime cold.rs) to run it in the
+/// interpreter until that module is there. Unset: nothing is cold, and the output is as without.
+pub fn keep_list() -> Option<&'static std::collections::HashSet<u32>> {
+    static KEEP: std::sync::OnceLock<Option<std::collections::HashSet<u32>>> =
+        std::sync::OnceLock::new();
+    KEEP.get_or_init(|| {
+        let path = std::env::var("TC_KEEP_FUNCS").ok()?;
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("TC_KEEP_FUNCS: can't read {path}: {e}"));
+        Some(
+            text.lines()
+                .map(|l| l.split('#').next().unwrap_or(""))
+                .flat_map(str::split_whitespace)
+                .map(|w| {
+                    u32::from_str_radix(w.trim_start_matches("0x"), 16)
+                        .unwrap_or_else(|_| panic!("TC_KEEP_FUNCS: bad address {w:?} in {path}"))
+                })
+                .collect(),
+        )
+    })
+    .as_ref()
+}
+
+/// The cold functions (entries, chunks included) of a partition under `keep` (see keep_list):
+/// everything but the closure of the kept functions over direct references. `guards`: guarded
+/// call sites and their targets (guards.rs). A split function's chunks are hot or cold together.
+pub fn cold_functions(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    guards: &HashMap<u32, Vec<u32>>,
+    keep: &std::collections::HashSet<u32>,
+    module_entry: u32,
+) -> BTreeSet<u32> {
+    let group = |e: u32| part.split.get(&e).copied().unwrap_or(e);
+    let mut by_group: HashMap<u32, Vec<&Func>> = HashMap::new();
+    for f in &part.funcs {
+        by_group.entry(group(f.entry)).or_default().push(f);
+    }
+    let mut hot: BTreeSet<u32> = BTreeSet::new();
+    let mut work: Vec<u32> = Vec::new();
+    for f in &part.funcs {
+        let g = group(f.entry);
+        if keep.contains(&f.entry)
+            || keep.contains(&g)
+            || f.blocks.iter().any(|b| keep.contains(b))
+            || f.entry == module_entry
+            || f.blocks.contains(&module_entry)
+            || is_hooked(f.entry)
+        {
+            work.push(g);
+        }
+    }
+    // Code a hot function names directly: the function dispatch would use for it.
+    let owner_of = |t: u32| -> Option<u32> {
+        match resolve_call(blocks, t) {
+            CallTarget::Code(c) => part.owner.get(&c).copied(),
+            _ => None,
+        }
+    };
+    while let Some(g) = work.pop() {
+        if !hot.insert(g) {
+            continue;
+        }
+        for f in by_group.get(&g).into_iter().flatten() {
+            for &b in &f.blocks {
+                let Some(is) = blocks.get(&b).and_then(instrs) else {
+                    continue;
+                };
+                let (succ, calls) = edges(is, &part.jump_targets);
+                let mut named: Vec<u32> = succ
+                    .iter()
+                    .filter_map(|t| part.owner.get(t).copied())
+                    .chain(calls.iter().filter_map(|&t| owner_of(t)))
+                    .collect();
+                for i in is {
+                    if let Some(ts) = guards.get(&i.ip.to_addr()) {
+                        named.extend(ts.iter().filter_map(|&t| owner_of(t)));
+                    }
+                }
+                for o in named {
+                    let og = group(o);
+                    if !hot.contains(&og) {
+                        work.push(og);
+                    }
+                }
+            }
+        }
+    }
+    // A thunk (a lone `jmp`: to an import, or an incremental-link one) is never cold: translated
+    // callers go through it straight to its target (resolve_call), so a coverage run never sees
+    // it run, but dispatch (a function pointer, a vtable) enters it, and it is a few bytes.
+    // Its target stays as cold as it was: a hot thunk to cold code dispatches there.
+    let thunk = |e: u32| {
+        blocks
+            .get(&e)
+            .and_then(instrs)
+            .is_some_and(|is| matches!(is, [only] if only.iced.mnemonic() == Mnemonic::Jmp))
+    };
+    part.funcs
+        .iter()
+        .map(|f| f.entry)
+        .filter(|&e| !hot.contains(&group(e)) && !thunk(e))
+        .collect()
+}
+
 /// TC_HOOK=<hex address>[,...]: the functions that get an entry hook (gen_hook).
 pub fn is_hooked(addr: u32) -> bool {
     static HOOKED: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
@@ -1260,6 +1372,27 @@ impl<'a> CodeGen<'a> {
         )
     }
 
+    /// A translation gap at `addr` (an instruction tc couldn't translate, `what` naming it):
+    /// all of the function's state to ctx (registers, flags, MMX, the statically mapped x87
+    /// stack and compare result; stack frame slots are written through to memory), then return
+    /// what the interpreter returns, run from `addr` with this function's contract
+    /// (runtime::translation_gap, which reports the gap once). A `return` expression, of type
+    /// `!`, usable as a statement or in a condition's place.
+    fn gap_exit(&self, mode: &FnMode, addr: u32, what: &str) -> String {
+        let mut s = String::new();
+        if let Some(d) = self.fpu_depth.get() {
+            s.push_str(&Self::fpu_to_ctx(d));
+            s.push(' ');
+        }
+        if mode.fpu.is_some() {
+            s.push_str("ctx.cpu.fpu.cc = fcc; ");
+        }
+        format!(
+            "return {{ {s}{} ctx.cpu.flags = flags.to_flags(); translation_gap(ctx, {addr:#x}, {what:?}) }}",
+            self.spill_full(mode)
+        )
+    }
+
     /// Full spill, for exits that aren't a call or `ret` (tail jumps, dispatch of a computed
     /// target): the target may be any code, so even under --abi-trust it gets every register.
     fn spill_full(&self, mode: &FnMode) -> String {
@@ -1295,6 +1428,10 @@ impl<'a> CodeGen<'a> {
             // instead of calling the chunk (a loop across chunks would grow the Rust stack).
             Some(&o) if group(f.entry).is_some() && group(f.entry) == group(o) => {
                 format!("{spill} ctx.cpu.flags = flags.to_flags(); return {t:#x};")
+            }
+            // Hot code never names cold code (TC_KEEP_FUNCS): dispatch takes it.
+            Some(&o) if self.cold_target(o) => {
+                format!("{spill} ctx.cpu.flags = flags.to_flags(); return ctx.dispatch({t:#x});")
             }
             Some(&o) => format!(
                 "{spill} ctx.cpu.flags = flags.to_flags(); return {}(ctx, {t:#x});",
@@ -1363,24 +1500,15 @@ impl<'a> CodeGen<'a> {
             }
         }
         let start = self.buf.len();
-        // A codegen gap (todo!/unimplemented! deep in the generators) becomes a runtime panic
-        // in the output instead of aborting the whole translation.
-        CATCHING.with(|c| c.set(true));
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.gen_instr(instr)));
-        CATCHING.with(|c| c.set(false));
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => self.line(format!("panic!({:?});", e.to_string())),
-            Err(payload) => {
-                self.buf.truncate(start);
-                let msg = payload
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
-                    .unwrap_or_default();
-                self.line(format!("// {} {}", instr.ip, instr.iced));
-                self.line(format!("panic!({:?});", format!("tc: {msg}")));
-            }
+        // A codegen gap (an instruction or operand form the generators don't handle) becomes a
+        // translation gap: the function hands its state and the instruction to the interpreter
+        // (gap_exit) instead of aborting the whole translation.
+        if let Err(what) = self.gen_instr_caught(instr) {
+            self.buf.truncate(start);
+            self.line(format!("// {} {}", instr.ip, instr.iced));
+            let exit = self.gap_exit(mode, instr.ip.to_addr(), &what);
+            self.line(format!("{exit};"));
+            return;
         }
         let text = self.buf.split_off(start);
         self.buf
@@ -1458,6 +1586,9 @@ impl<'a> CodeGen<'a> {
             return None;
         };
         let o = *part.owner.get(&c)?;
+        if self.cold_target(o) {
+            return None;
+        }
         let w = if part.split.contains_key(&o) || c != o {
             0xff
         } else {
@@ -1476,7 +1607,9 @@ impl<'a> CodeGen<'a> {
                 format!("({} as u32)", get_reg(instr.iced.op0_register()))
             }
             OpKind::Register => get_reg(instr.iced.op0_register()),
-            k => format!("todo!(\"indirect target {k:?}\")"),
+            // Invariant: iced decodes every indirect call or jump with a register or memory
+            // operand (far branches with immediate operands are FarBranch flow, not here).
+            k => panic!("indirect branch {} with operand kind {k:?}", instr.iced),
         };
         expr.replace("ctx.cpu64.regs", "regs")
             .replace("ctx.cpu.regs", "regs")
@@ -1492,11 +1625,11 @@ impl<'a> CodeGen<'a> {
     ) {
         let start = self.buf.len();
         self.gen_func_block_code(f, part, mode, blocks, addr);
-        // TC_COVERAGE: a block whose code panics (codegen gap, unsupported instruction) is
-        // tagged in coverage.map.
+        // TC_COVERAGE: a block whose code panics or has a translation gap (an unsupported
+        // instruction, gap_exit) is tagged in coverage.map.
         if let Some(cov) = &mut self.coverage {
             let text = &self.buf[start..];
-            if text.contains("panic!(") || text.contains("todo!(") {
+            if text.contains("panic!(") || text.contains("translation_gap(") {
                 cov.gaps.insert(addr);
             }
         }
@@ -1615,7 +1748,13 @@ impl<'a> CodeGen<'a> {
         let spill_df = self.spill_flags();
         match flow {
             FlowControl::ConditionalBranch => {
-                let cond = cond.unwrap_or_else(|| format!("todo!(\"{m:?}\")"));
+                // No condition for this jcc: a translation gap, as a diverging block in the
+                // condition's place (type `!`), so the control flow around it stays as is.
+                let cond = cond.unwrap_or_else(|| {
+                    let what = format!("{} {}: no condition for {m:?}", last.ip, last.iced);
+                    log::warn!("translation gap: {what}");
+                    format!("{{ {} }}", self.gap_exit(mode, last.ip.to_addr(), &what))
+                });
                 let target = near_target(&last.iced).unwrap();
                 if self_loop {
                     self.line(format!("if {cond} {{ continue; }}"));
@@ -1719,6 +1858,7 @@ impl<'a> CodeGen<'a> {
                     near_target(&last.iced).map(|t| resolve_call(blocks, t)),
                 ) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
+                        Some(&o) if self.cold_target(o) => (format!("ctx.dispatch({t:#x})"), 0xff),
                         Some(&o) => {
                             if call_profile_on() {
                                 self.line(format!(
@@ -1881,10 +2021,13 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("{pop} {spill} {spill_df} return ret;"));
             }
             _ => {
-                self.line(format!(
-                    "panic!(\"unsupported terminator in function mode: {}\");",
-                    last.iced
-                ));
+                let what = format!(
+                    "{} {}: unsupported terminator in function mode",
+                    last.ip, last.iced
+                );
+                log::warn!("translation gap: {what}");
+                let exit = self.gap_exit(mode, last.ip.to_addr(), &what);
+                self.line(format!("{exit};"));
             }
         }
         self.line(close);

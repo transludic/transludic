@@ -11,30 +11,78 @@
 //! read and written at the program's pointer size (`ptr_size`); variadic functions read their
 //! arguments through `Args`.
 
+#[cfg(test)]
+mod batch2_tests;
+#[cfg(test)]
+mod batch3_tests;
+#[cfg(test)]
+mod batch4_tests;
+#[cfg(test)]
+mod batch5_tests;
+#[cfg(test)]
+mod batch6_tests;
+#[cfg(test)]
+mod batch7_tests;
+#[cfg(test)]
+mod batch8_tests;
+#[cfg(test)]
+mod batch9_tests;
+#[cfg(test)]
+mod locale_named_tests;
+mod cxx;
+mod cxx_eh;
+#[cfg(test)]
+mod cxx_eh_tests;
 mod heap;
+mod locale;
+mod locale_cp1252;
+mod locale_wine;
 mod math;
+mod ms;
+#[cfg(test)]
+mod ms_tests;
+mod msvcr71;
 mod musl;
 mod musl_data;
+mod path;
 pub(crate) mod printf;
 mod qsort;
+mod rtti;
 mod scanf;
 mod setjmp;
 mod startup;
 mod stdio;
+mod strftime;
+mod strftime_ms;
 mod string;
+#[cfg(test)]
+mod tests;
 mod time;
+mod undname;
+#[cfg(test)]
+mod undname_tests;
 pub mod version;
+mod wide;
 
+pub use cxx::*;
+pub use cxx_eh::*;
 pub use heap::*;
+pub use locale::*;
 pub use math::*;
+pub use ms::*;
+pub use msvcr71::*;
+pub use path::*;
 pub use printf::*;
 pub use qsort::*;
+pub use rtti::*;
 pub use scanf::*;
 pub use setjmp::*;
 pub use startup::*;
 pub use stdio::*;
+pub use strftime_ms::*;
 pub use string::*;
 pub use time::*;
+pub use wide::*;
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -46,6 +94,13 @@ use crate::kernel32;
 /// msvcrt's variables (data exports): their import slots hold the variable's address (see
 /// crate::data_imports).
 pub const DATA_EXPORTS: &[&str] = &[
+    // msvcrt's classes' vtables (rtti.rs).
+    // provenance-begin: wine-data/fact dlls/msvcrt/msvcrt.spec (export names)
+    "??_7exception@@6B@",
+    "??_7bad_typeid@@6B@",
+    "??_7bad_cast@@6B@",
+    "??_7__non_rtti_object@@6B@",
+    // provenance-end
     "_acmdln",
     "_wcmdln",
     "__initenv",
@@ -55,9 +110,15 @@ pub const DATA_EXPORTS: &[&str] = &[
     "_fmode",
     "_commode",
     "_sys_nerr",
+    "_sys_errlist",
     "_iob",
     "_adjust_fdiv",
     "__mb_cur_max",
+    "_pctype",
+    "_osver",
+    "_winmajor",
+    "_winminor",
+    "_winver",
 ];
 
 /// Host-side C runtime state, for the whole process.
@@ -80,12 +141,30 @@ struct State {
     /// getenv's guest copies of kernel32's variables (not set through _putenv), by uppercase
     /// name: (value, address of the value).
     kernel32_env: HashMap<Vec<u8>, (Vec<u8>, u32)>,
+    /// _wgetenv's guest copies (UTF-16) of values, by uppercase name: (value, address).
+    wide_env: HashMap<Vec<u8>, (Vec<u16>, u32)>,
+    /// The new handler (_set_new_handler) and new mode (_set_new_mode).
+    new_handler: u32,
+    new_mode: i32,
+    /// _set_invalid_parameter_handler's handler.
+    invalid_parameter_handler: u32,
+    /// _set_security_error_handler's handler (msvcr70/71).
+    security_error_handler: u32,
+    /// The handles of threads _beginthread started, by thread id, for _endthread to close.
+    beginthread_handles: HashMap<u32, u32>,
+    /// _set_purecall_handler's handler.
+    purecall_handler: u32,
+    /// The time zone names strftime's %Z gives in Microsoft's runtimes: read from TZ once, at the
+    /// first use (strftime_ms; issue 0736).
+    ms_tzname: Option<[Vec<u8>; 2]>,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.
     fds: Vec<Option<stdio::Fd>>,
     /// FILE structures in use beyond the _iob array (fopen'ed after its 20 are taken).
     extra_files: Vec<u32>,
+    /// ungetc's pushed-back bytes, by FILE address, the next one to read last.
+    pushback: HashMap<u32, Vec<u8>>,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -163,7 +242,9 @@ impl Tls {
     const ASCTIME: u32 = 48;
     /// strerror's message.
     const STRERROR: u32 = 80;
-    const SIZE: u32 = 192;
+    /// _wasctime/_wctime's 26 wide characters.
+    const WASCTIME: u32 = 192;
+    const SIZE: u32 = 244;
 }
 
 fn tls(ctx: &mut Context) -> u32 {
@@ -181,6 +262,11 @@ fn set_errno(ctx: &mut Context, err: i32) {
     ctx.memory.write::<i32>(at, err);
 }
 
+fn errno_value(ctx: &mut Context) -> i32 {
+    let at = tls(ctx).wrapping_add(Tls::ERRNO);
+    ctx.memory.read::<i32>(at)
+}
+
 const ENOENT: i32 = 2;
 const EBADF: i32 = 9;
 const EACCES: i32 = 13;
@@ -190,6 +276,7 @@ const EINVAL: i32 = 22;
 const EDOM: i32 = 33;
 const ERANGE: i32 = 34;
 const ENOTEMPTY: i32 = 41;
+const EILSEQ: i32 = 42;
 
 /// errno for a host I/O error.
 fn io_errno(err: &std::io::Error) -> i32 {
@@ -227,6 +314,9 @@ fn call_cdecl(ctx: &mut Context, f: u32, args: &[u32]) -> i32 {
 /// it. None if msvcrt has no such variable.
 pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
     let ps = ptr_size(ctx);
+    if let Some(vt) = rtti::vtable_export(ctx, name) {
+        return Some(vt);
+    }
     Some(match name {
         "_acmdln" => {
             let cmd = kernel32::lock().command_line.command_line_8;
@@ -264,9 +354,49 @@ pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
         "_sys_nerr" => block(ctx, "_sys_nerr", 4, |ctx, a| {
             ctx.memory.write::<u32>(a, string::SYS_NERR)
         }),
+        // Wine: dlls/msvcrt/errno.c MSVCRT__sys_errlist: the array itself (char *[]) of the
+        // messages 0.._sys_nerr.
+        "_sys_errlist" => string::errlist_block(ctx),
         "_iob" => stdio::iob(ctx),
+        // The C locale's character class table, indexed -1 (EOF)..255.
+        // Wine: dlls/msvcrt/locale.c MSVCRT__pctype (the C locale's pctype: ctype.c MSVCRT__ctype + 1).
+        "_pctype" => {
+            let table = string::pctype_table(ctx);
+            block(ctx, "_pctype", ps, |ctx, a| write_ptr(ctx, a, table))
+        }
+        // Wine: dlls/msvcrt/data.c msvcrt_init_args: from GetVersionExW, _winver =
+        // major << 8 | minor, _winmajor, _winminor, _osver = the build number.
+        "_osver" | "_winmajor" | "_winminor" | "_winver" => {
+            let key = match name {
+                "_osver" => "_osver",
+                "_winmajor" => "_winmajor",
+                "_winminor" => "_winminor",
+                _ => "_winver",
+            };
+            block(ctx, key, 4, |ctx, a| {
+                let (major, minor, build) = os_version(ctx);
+                let value = match key {
+                    "_osver" => build,
+                    "_winmajor" => major,
+                    "_winminor" => minor,
+                    _ => (major << 8) | minor,
+                };
+                ctx.memory.write::<u32>(a, value)
+            })
+        }
         _ => return None,
     })
+}
+
+/// (major, minor, build) as kernel32's GetVersionExA reports them.
+fn os_version(ctx: &mut Context) -> (u32, u32, u32) {
+    let info = galloc(ctx, 148);
+    ctx.memory.write::<u32>(info, 148);
+    kernel32::GetVersionExA(ctx, crate::Ptr::new(info));
+    let at = |ctx: &Context, o: u32| ctx.memory.read::<u32>(info.wrapping_add(o));
+    let version = (at(ctx, 4), at(ctx, 8), at(ctx, 12));
+    kernel32::lock().process_heap.free(&mut ctx.memory, info);
+    version
 }
 
 /// The environment as a guest char*[] (NULL-terminated), rebuilt after each _putenv.
@@ -293,6 +423,12 @@ pub fn __p__fmode(ctx: &mut Context) -> u32 {
     data_export(ctx, "_fmode").unwrap()
 }
 
+// Wine: dlls/msvcrt/data.c __p___argv: &__argv.
+#[win32_derive::dllexport(cdecl)]
+pub fn __p___argv(ctx: &mut Context) -> u32 {
+    data_export(ctx, "__argv").unwrap_or(0)
+}
+
 #[win32_derive::dllexport(cdecl)]
 pub fn __p__commode(ctx: &mut Context) -> u32 {
     data_export(ctx, "_commode").unwrap()
@@ -308,14 +444,12 @@ pub fn __doserrno(ctx: &mut Context) -> u32 {
     tls(ctx) + Tls::DOSERRNO
 }
 
+/// int _XcptFilter(NTSTATUS ex, EXCEPTION_POINTERS *ptrs): the C runtime's filter for the
+/// signal handlers (Wine: dlls/msvcrt/except.c _XcptFilter -> msvcrt_exception_filter).
+// provenance: wine-informed dlls/msvcrt/except.c _XcptFilter
 #[win32_derive::dllexport(cdecl)]
-pub fn _XcptFilter(_ctx: &mut Context) {
-    todo!()
-}
-
-#[win32_derive::dllexport(cdecl)]
-pub fn _except_handler3(_ctx: &mut Context) {
-    todo!()
+pub fn _XcptFilter(ctx: &mut Context, _ex: u32, ptrs: u32) -> i32 {
+    startup::exception_filter(ctx, ptrs)
 }
 
 /// _ftol: convert st(0) to a 64-bit integer in edx:eax, truncating, and pop it. Its argument

@@ -1,7 +1,12 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 use crate::user32::{HICON, HWND};
 
+/// Wine: dlls/shell32/shell32_main.c ShellAboutW shows an About dialog (DialogBoxParamW).
+/// There are no dialogs from shell32 here: FALSE, as when the dialog can't be created,
+/// reported.
+// provenance: wine-informed dlls/shell32/shell32_main.c ShellAboutW
 #[win32_derive::dllexport]
 pub fn ShellAboutW(
     _ctx: &mut Context,
@@ -10,7 +15,8 @@ pub fn ShellAboutW(
     _szOtherStuff: u32, /* WSTR */
     _hIcon: HICON,
 ) -> i32 {
-    todo!()
+    crate::faked::faked!("shell32", "ShellAboutW: no About dialog (FALSE)");
+    0
 }
 
 /// CommandLineToArgvW: split a command line the way the Microsoft C runtime does (quotes
@@ -59,10 +65,21 @@ pub fn CommandLineToArgvW(ctx: &mut Context, lpCmdLine: u32, pNumArgs: u32) -> u
     let ptr = if ctx.cpu.long_mode() { 8 } else { 4 };
     let table = (args.len() as u32 + 1) * ptr;
     let chars: u32 = args.iter().map(|a| a.len() as u32 + 1).sum();
-    let block = crate::kernel32::lock()
+    // Wine: dlls/shcore/main.c CommandLineToArgvW: the table and the strings in one LocalAlloc;
+    // NULL when it fails (LocalAlloc's ERROR_NOT_ENOUGH_MEMORY; it panicked here).
+    let Some(block) = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, table + 2 * chars);
-    ctx.memory[block..][..table as usize].fill(0);
+        .try_alloc(&mut ctx.memory, table + 2 * chars)
+    else {
+        crate::kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    };
+    // (The heap's block is guest memory: a range outside it is a heap bug.)
+    if !crate::guest::fill(&mut ctx.memory, block, table as usize, 0) {
+        log::error!("CommandLineToArgvW: block {block:#x} isn't guest memory");
+        crate::kernel32::set_last_error(8);
+        return 0;
+    }
     let mut s = block + table;
     for (k, arg) in args.iter().enumerate() {
         ctx.memory.write::<u32>(block + k as u32 * ptr, s);
@@ -161,10 +178,17 @@ pub fn SHGetFolderPathA(
     _dwFlags: u32,
     pszPath: u32,
 ) -> u32 /* HRESULT */ {
+    // Wine: SHGetFolderPathAndSubDirA converts the path into the buffer only when there is one
+    // ("if (SUCCEEDED(hr) && pszPath)"): NULL is S_OK. WideCharToMultiByte's store into a buffer
+    // outside the memory faults (guest::bad_pointer, and HRESULT_FROM_WIN32(ERROR_NOACCESS)).
     match folder_path(csidl) {
         Ok(path) => {
-            ctx.memory[pszPath..][..path.len()].copy_from_slice(path.as_bytes());
-            ctx.memory.write::<u8>(pszPath + path.len() as u32, 0);
+            let mut text = path.into_bytes();
+            text.push(0);
+            if pszPath != 0 && !crate::guest::write_user(&mut ctx.memory, pszPath, &text) {
+                crate::guest::bad_pointer("SHGetFolderPathA", pszPath);
+                return 0x8007_03E6; // HRESULT_FROM_WIN32(ERROR_NOACCESS)
+            }
             0 // S_OK
         }
         Err(hr) => hr,
@@ -214,6 +238,17 @@ fn folder_path(csidl: u32) -> Result<String, u32> {
     let path = format!("C:\\Users\\Player\\{dir}");
     if csidl & 0x8000 != 0 {
         create_dirs(&path); // CSIDL_FLAG_CREATE
+    } else if csidl & 0x4000 == 0 && !host::fs::exists(&crate::kernel32::resolve_path(&path)) {
+        // provenance: wine-informed dlls/shell32/shellpath.c SHGetFolderPathAndSubDirW
+        // Wine (SHGetFolderPathAndSubDirW): a missing folder without CSIDL_FLAG_CREATE (or
+        // CSIDL_FLAG_DONT_VERIFY) is HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND), the path still
+        // written. On Windows and in a Wine prefix these folders always exist; a game's tree may
+        // lack them, so the path is answered with S_OK, reported (issue: mutation run 2026-12-08).
+        crate::faked::faked!(
+            kind: "differs",
+            "shell32",
+            "SHGetFolderPath: the folder is missing and CSIDL_FLAG_CREATE isn't given: S_OK where Wine answers ERROR_PATH_NOT_FOUND"
+        );
     }
     Ok(path)
 }
@@ -352,5 +387,64 @@ mod folder_tests {
         assert_eq!(SHGetFolderPathW(&mut ctx, 0, 0x1c, 0, 0, 0), 0);
         assert!(!Shell_NotifyIconW(&mut ctx, 0, 0x3000));
         assert_eq!(crate::kernel32::last_error(), 0x8000_4005);
+    }
+
+    /// CSIDL_FLAG_CREATE makes the folder: afterwards CreateDirectoryA on the path fails with
+    /// ERROR_ALREADY_EXISTS (Wine's dlls/shell32/tests/shellpath.c, CSIDL_FAVORITES |
+    /// CSIDL_FLAG_CREATE). Found by: mutation (create_dirs could be dropped unnoticed).
+    // provenance: wine-data dlls/shell32/tests/shellpath.c (CSIDL_FLAG_CREATE check) (LGPL-2.1-or-later)
+    #[test]
+    fn flag_create_makes_the_folder() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::flag_create_makes_the_folder"),
+            || {
+                let root =
+                    std::env::temp_dir().join(format!("winapi-shfolder-{}", std::process::id()));
+                std::fs::create_dir_all(&root).unwrap();
+                // The initial cwd is the root of C: (kernel32 resolve_real).
+                std::env::set_current_dir(&root).unwrap();
+                let mut ctx = crate::test_util::context();
+                let out = 0x2000;
+                for i in 0..0x100 {
+                    ctx.memory.write::<u8>(out + i, 0xaa);
+                }
+                // CSIDL_APPDATA | CSIDL_FLAG_CREATE
+                assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1a | 0x8000, 0, 0, out), 0);
+                let path = ctx.memory.read_str(out);
+                // A C string: terminated right after the folder's name.
+                assert!(path.ends_with("\\AppData\\Roaming"), "{path}");
+                assert!(
+                    !crate::kernel32::CreateDirectoryA(&mut ctx, crate::Ptr::new(out), 0),
+                    "{path} exists"
+                );
+                assert_eq!(crate::kernel32::last_error(), 183); // ERROR_ALREADY_EXISTS
+                // Without CSIDL_FLAG_CREATE nothing is made (Wine creates only with the flag).
+                assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1c, 0, 0, out), 0); // CSIDL_LOCAL_APPDATA
+                let local = ctx.memory.read_str(out);
+                assert!(
+                    !host::fs::exists(&crate::kernel32::resolve_path(&local)),
+                    "{local} was created without CSIDL_FLAG_CREATE"
+                );
+                let _ = std::fs::remove_dir_all(&root);
+            },
+        );
+    }
+
+    /// SHGetFolderPathA: Wine's SHGetFolderPathAndSubDirA converts into the buffer only when
+    /// there is one (NULL: S_OK); a buffer past the guest memory, or one the path runs past the
+    /// end of, fails (Windows faults: guest::bad_pointer) instead of slicing past the memory.
+    #[test]
+    fn folder_path_a_buffers() {
+        let mut ctx = crate::test_util::context();
+        assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1a, 0, 0, 0), 0);
+        let end = ctx.memory.bytes.len() as u32;
+        for bad in [end - 8, 0x10] {
+            crate::kernel32::set_last_error(0);
+            assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1a, 0, 0, bad), 0x8007_03E6);
+            assert_eq!(crate::kernel32::last_error(), 998);
+        }
+        assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1a, 0, 0, 0x2000), 0);
+        let want = b"C:\\Users\\Player\\AppData\\Roaming\0";
+        assert_eq!(ctx.memory.read::<[u8; 32]>(0x2000), *want);
     }
 }

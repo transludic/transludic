@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 const S_OK: u32 = 0;
@@ -29,6 +30,7 @@ struct Apartments {
 }
 
 impl Apartments {
+    // provenance: wine-informed dlls/combase/combase.c CoGetApartmentType; apartment.c enter_apartment/leave_apartment, static main_sta (borderline: see plans/PROVENANCE_INVENTORY.md)
     // Wine: dlls/combase/combase.c CoInitializeEx, apartment.c enter_apartment
     fn enter(&mut self, thread: u32, model: u32) -> u32 {
         let mta = model & COINIT_APARTMENTTHREADED == 0;
@@ -124,8 +126,14 @@ pub const CLASSES: &[&str] = &[
     "CLSID_DxDiagProvider",
     "CLSID_DirectPlay",
     "CLSID_DirectPlayLobby",
+    "CLSID_DirectDraw",
+    "CLSID_DirectDraw7",
+    "CLSID_DirectDrawClipper",
 ];
 
+const CLSID_DIRECTDRAW: u128 = 0xd7b70ee0_4340_11cf_b063_0020afc2cd35;
+const CLSID_DIRECTDRAW7: u128 = 0x3c305196_50db_11d3_9cfe_00c04fd930c5;
+const CLSID_DIRECTDRAWCLIPPER: u128 = 0x593817a0_7db3_11cf_a2de_00aa00b93356;
 const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
 const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
 const CLSID_DXDIAGPROVIDER: u128 = 0xa65b8071_3bfe_4213_9a5b_491da4461ca7;
@@ -148,12 +156,17 @@ pub const CLASS_DLLS: &[(&str, u128, &str)] = &[
         crate::dplayx::CLSID_DIRECTPLAYLOBBY,
         "dplayx",
     ),
+    ("CLSID_DirectDraw", CLSID_DIRECTDRAW, "ddraw"),
+    ("CLSID_DirectDraw7", CLSID_DIRECTDRAW7, "ddraw"),
+    ("CLSID_DirectDrawClipper", CLSID_DIRECTDRAWCLIPPER, "ddraw"),
 ];
 
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
-/// starts the same), the DxDiag provider (dxdiagn.rs) and DirectPlay and its lobby (dplayx.rs).
+/// starts the same), the DxDiag provider (dxdiagn.rs), DirectPlay and its lobby (dplayx.rs),
+/// and DirectDraw and its clipper (ddraw/).
 /// Others, such as the A3D and EAX drivers that audio libraries probe for, are reported as not
 /// registered.
+// provenance: wine-informed dlls/combase/combase.c CoCreateInstance
 // Wine: dlls/combase/combase.c CoCreateInstance (CoCreateInstanceEx: REGDB_E_CLASSNOTREG for a class
 // without a registered server)
 #[win32_derive::dllexport]
@@ -166,6 +179,22 @@ pub fn CoCreateInstance(
     ppv: u32,
 ) -> u32 /* HRESULT */ {
     const REGDB_E_CLASSNOTREG: u32 = crate::com::REGDB_E_CLASSNOTREG;
+    const E_POINTER: u32 = 0x8000_4003;
+    // Wine: dlls/combase/combase.c CoCreateInstance (no out-pointer: E_POINTER, checked first)
+    if ppv == 0 {
+        return E_POINTER;
+    }
+    // Wine refuses a thread outside any apartment (CO_E_NOTINITIALIZED, unless an MTA gives it
+    // the implicit one: tools/wineprobe/ole32_misccov.wine.txt "CoCreateInstance uninitialised:
+    // 0x800401f0"); winapi makes the object anyway, so programs that never called CoInitialize
+    // keep working. Reported: we do more than Wine.
+    if apartments(|a| a.query(ctx.thread_id).0) != S_OK {
+        crate::faked::faked!(
+            kind: "differs",
+            "ole32",
+            "CoCreateInstance outside an apartment: Wine fails CO_E_NOTINITIALIZED, winapi creates"
+        );
+    }
     let clsid = read_guid(ctx, rclsid);
     let obj = match clsid {
         // A layout without "dynamic dsound": refused, faked (com::try_new_object, issue 302).
@@ -195,6 +224,19 @@ pub fn CoCreateInstance(
                     return hr;
                 }
             }
+        }
+        // Wine: dlls/ddraw/main.c CF_CreateDirectDraw, CF_CreateDirectDrawClipper. A layout
+        // without "dynamic ddraw" can't make the object: refused, faked (com::try_new_object).
+        CLSID_DIRECTDRAW | CLSID_DIRECTDRAW7 | CLSID_DIRECTDRAWCLIPPER => {
+            let hr = if clsid == CLSID_DIRECTDRAWCLIPPER {
+                crate::ddraw::class_create_clipper(ctx, pUnkOuter, riid, ppv)
+            } else {
+                crate::ddraw::class_create_ddraw(ctx, pUnkOuter, riid, ppv)
+            };
+            if hr != 0 {
+                ctx.memory.write::<u32>(ppv, 0);
+            }
+            return hr;
         }
         _ => {
             log::info!("CoCreateInstance: class {clsid:032x} not available");
@@ -262,9 +304,44 @@ pub fn CoInitializeEx(ctx: &mut Context, _pvReserved: u32, dwCoInit: u32) -> u32
     apartments(|a| a.enter(ctx.thread_id, dwCoInit))
 }
 
+// The task allocator: the process heap, as Wine's IMalloc (no IMallocSpy here).
+
+/// CoTaskMemAlloc: a block of the process heap.
+// provenance: wine-informed dlls/combase/malloc.c allocator_Alloc
+// Wine: dlls/combase/malloc.c allocator_Alloc (HeapAlloc(GetProcessHeap()))
 #[win32_derive::dllexport]
-pub fn CoTaskMemFree(_ctx: &mut Context, _a0: u32) -> u32 {
-    0x0
+pub fn CoTaskMemAlloc(ctx: &mut Context, cb: u32) -> u32 {
+    let heap = crate::kernel32::GetProcessHeap(ctx);
+    crate::kernel32::HeapAlloc(ctx, heap, crate::kernel32::HEAP_FLAGS::empty(), cb)
+}
+
+/// CoTaskMemRealloc: NULL allocates, a size of 0 frees (NULL), else HeapReAlloc.
+// provenance: wine-informed dlls/combase/malloc.c allocator_Realloc
+// Wine: dlls/combase/malloc.c allocator_Realloc
+#[win32_derive::dllexport]
+pub fn CoTaskMemRealloc(ctx: &mut Context, pv: u32, cb: u32) -> u32 {
+    let heap = crate::kernel32::GetProcessHeap(ctx);
+    let none = crate::kernel32::HEAP_FLAGS::empty();
+    if pv == 0 {
+        return crate::kernel32::HeapAlloc(ctx, heap, none, cb);
+    }
+    if cb == 0 {
+        crate::kernel32::HeapFree(ctx, heap, 0, crate::Ptr::new(pv));
+        return 0;
+    }
+    crate::kernel32::HeapReAlloc(ctx, heap, none, crate::Ptr::new(pv), cb)
+}
+
+/// CoTaskMemFree: back to the process heap; NULL does nothing.
+// provenance: wine-informed dlls/combase/malloc.c allocator_Free
+// Wine: dlls/combase/malloc.c allocator_Free
+#[win32_derive::dllexport]
+pub fn CoTaskMemFree(ctx: &mut Context, pv: u32) {
+    if pv == 0 {
+        return;
+    }
+    let heap = crate::kernel32::GetProcessHeap(ctx);
+    crate::kernel32::HeapFree(ctx, heap, 0, crate::Ptr::new(pv));
 }
 
 #[win32_derive::dllexport]
@@ -313,6 +390,94 @@ pub fn CoSetProxyBlanket(
 mod tests {
     use super::*;
 
+    /// The task allocator over the process heap and CoCreateInstance's out-pointer check, as
+    /// Wine 12: deusex-web tools/wineprobe/ole32_misccov.wine.txt ("CoTaskMemAlloc(10): nonnull
+    /// 1 HeapSize 10", "CoTaskMemRealloc(100): ... HeapSize 100", "CoTaskMemFree: err
+    /// 0xdeadbeef", "CoTaskMemAlloc(0): nonnull 1 HeapSize 0", "CoTaskMemRealloc(NULL, 8):
+    /// nonnull 1 HeapSize 8", "CoTaskMemRealloc(p, 0): 00000000", "CoCreateInstance
+    /// unregistered: 0x80040154 obj 00000000", "CoCreateInstance NULL ppv: 0x80004003").
+    // provenance: clean tools/wineprobe/ole32_misccov.c (Wine 12 run outputs)
+    #[test]
+    fn task_allocator_as_wine() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::task_allocator_as_wine"),
+            || {
+                use crate::kernel32::{GetLastError, GetProcessHeap, HeapSize, set_last_error};
+                let mut ctx = crate::test_util::context();
+                crate::kernel32::init_state(0, 0..0);
+                crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+                let heap = GetProcessHeap(&mut ctx);
+                let size = |ctx: &mut Context, p: u32| HeapSize(ctx, heap, 0, crate::Ptr::new(p));
+                let p = CoTaskMemAlloc(&mut ctx, 10);
+                assert_ne!(p, 0);
+                assert_eq!(size(&mut ctx, p), 10);
+                ctx.memory[p..][..10].copy_from_slice(b"0123456789");
+                let q = CoTaskMemRealloc(&mut ctx, p, 100);
+                assert_ne!(q, 0);
+                assert_eq!(size(&mut ctx, q), 100);
+                assert_eq!(&ctx.memory[q..][..10], b"0123456789");
+                set_last_error(0xdeadbeef);
+                CoTaskMemFree(&mut ctx, q);
+                CoTaskMemFree(&mut ctx, 0);
+                assert_eq!(GetLastError(&mut ctx), 0xdeadbeef);
+                let p = CoTaskMemAlloc(&mut ctx, 0);
+                assert_ne!(p, 0);
+                assert_eq!(size(&mut ctx, p), 0);
+                let q = CoTaskMemRealloc(&mut ctx, 0, 8);
+                assert_ne!(q, 0);
+                assert_eq!(size(&mut ctx, q), 8);
+                assert_eq!(CoTaskMemRealloc(&mut ctx, q, 0), 0);
+
+                // CoCreateInstance: a class nobody registered, inside an apartment.
+                const CLSID: u32 = 0x2000;
+                const IID: u32 = 0x2010;
+                const OUT: u32 = 0x2020;
+                ctx.memory.write::<[u8; 16]>(
+                    CLSID,
+                    [
+                        0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 0x78, 0x56, 1, 2, 3, 4, 5, 6, 7, 8,
+                    ],
+                );
+                ctx.memory
+                    .write::<[u8; 16]>(IID, [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+                assert_eq!(CoInitialize(&mut ctx, 0), 0);
+                ctx.memory.write::<u32>(OUT, 0xdeadbeef);
+                assert_eq!(
+                    CoCreateInstance(&mut ctx, CLSID, 0, 1, IID, OUT),
+                    0x8004_0154
+                );
+                assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+                assert_eq!(CoCreateInstance(&mut ctx, CLSID, 0, 1, IID, 0), 0x8000_4003);
+                CoUninitialize(&mut ctx);
+            },
+        );
+    }
+
+    /// CoInitialize/CoInitializeEx/CoUninitialize counts and modes, as Wine 12 (same probe):
+    /// "CoInitialize: 0", "again: 0x1", "CoInitializeEx MTA on STA: 0x80010106", "STA on STA:
+    /// 0x1", three CoUninitialize end it ("CoInitialize after three uninits: 0"), an extra one
+    /// is harmless ("CoInitializeEx MTA after: 0"), "CoInitialize on MTA: 0x80010106".
+    // provenance: clean tools/wineprobe/ole32_misccov.c (Wine 12 run outputs)
+    #[test]
+    fn apartments_as_wine() {
+        crate::test_util::in_own_process(concat!(module_path!(), "::apartments_as_wine"), || {
+            let mut ctx = crate::test_util::context();
+            assert_eq!(CoInitialize(&mut ctx, 0), 0);
+            assert_eq!(CoInitialize(&mut ctx, 0), 1);
+            assert_eq!(CoInitializeEx(&mut ctx, 0, 0), 0x8001_0106);
+            assert_eq!(CoInitializeEx(&mut ctx, 0, 2), 1);
+            for _ in 0..3 {
+                CoUninitialize(&mut ctx);
+            }
+            assert_eq!(CoInitialize(&mut ctx, 0), 0);
+            CoUninitialize(&mut ctx);
+            CoUninitialize(&mut ctx);
+            assert_eq!(CoInitializeEx(&mut ctx, 0, 0), 0);
+            assert_eq!(CoInitialize(&mut ctx, 0), 0x8001_0106);
+            CoUninitialize(&mut ctx);
+        });
+    }
+
     /// Every class CoCreateInstance makes (CLASSES), in a program whose layout didn't opt in to
     /// the class's DLL: REGDB_E_CLASSNOTREG and a null object, not a panic (issue 302: Halo's
     /// CLSID_DxDiagProvider without "dynamic dxdiagn"); with the methods registered, S_OK.
@@ -342,6 +507,13 @@ mod tests {
                             crate::dplayx::IDirectPlay4::EXPORTS,
                             crate::dplayx::IDirectPlayLobby3::EXPORTS,
                             crate::dplayx::IDirectPlayLobby3A::EXPORTS,
+                        ],
+                        "ddraw" => &[
+                            crate::ddraw::IDirectDraw::EXPORTS,
+                            crate::ddraw::IDirectDraw2::EXPORTS,
+                            crate::ddraw::IDirectDraw4::EXPORTS,
+                            crate::ddraw::IDirectDraw7::EXPORTS,
+                            crate::ddraw::IDirectDrawClipper::EXPORTS,
                         ],
                         _ => panic!("{dll}: add its interfaces to this test"),
                     }

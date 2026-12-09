@@ -1,6 +1,6 @@
 use std::sync::{
     Mutex,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 use web_sys::wasm_bindgen::prelude::*;
@@ -322,6 +322,11 @@ impl Host {
         self.chan.lock().unwrap().read_file(path, offset, buf)
     }
 
+    /// Whether the page has the whole file without downloading anything (code_module_ready).
+    pub fn file_here(&self, path: &str) -> bool {
+        self.chan.lock().unwrap().file_here(path)
+    }
+
     /// The guest memory in use (runtime GUEST_TOP): the page reads it for its telemetry.
     pub fn guest_top(&self, top: &'static AtomicU32) {
         let args = js_sys::Array::of1(&JsValue::from(top.as_ptr() as u32));
@@ -452,6 +457,34 @@ pub(crate) fn now_ms() -> f64 {
     PERF.with(|p| p.now())
 }
 
+/// A wait for the page's answer outside worker mode (`wasm_worker`, which every build-wasm.sh
+/// build has): the page can only answer once this thread returns to its event loop, which a
+/// synchronous call never does, so the call can't complete. A build without the feature is a
+/// configuration error (only `cargo check` makes one), not something a program can cause.
+#[cfg(not(feature = "wasm_worker"))]
+#[cold]
+fn no_worker(call: &str) -> ! {
+    panic!("host: {call} waits for the page, which needs worker mode (build with -F wasm_worker)")
+}
+
+/// A page message kind this module doesn't know: logged, and reported once per kind.
+#[cold]
+fn unknown_message(kind: i32) {
+    static SEEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&kind) {
+        return;
+    }
+    seen.push(kind);
+    log::warn!("host: unknown page message kind {kind}: skipped");
+    crate::report(
+        "faked",
+        &format!(
+            "{{\"kind\":\"faked\",\"area\":\"host\",\"what\":\"page message kind {kind} unknown: skipped\",\"n\":1}}"
+        ),
+    );
+}
+
 /// How many input events the page has queued for the program (see poll_message), in shared
 /// memory: the page adds to it and notifies waiters (wait_input) as input arrives.
 static PENDING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -468,8 +501,10 @@ pub(crate) fn wait_input(ms: f64) {
     unsafe {
         std::arch::wasm32::memory_atomic_wait32(PENDING.as_ptr(), 0, (ms * 1e6) as i64);
     }
+    // Without worker mode (a check build; every build-wasm.sh build has it) the main thread
+    // can't block: returning early is within this wait's contract (an upper bound).
     #[cfg(not(feature = "wasm_worker"))]
-    unimplemented!("synchronous blocking requires worker mode");
+    let _ = ms;
 }
 
 /// The display's refreshes, counted by the page in shared memory (0 until it has its address,
@@ -501,8 +536,9 @@ pub(crate) fn wait_refresh(seen: u32, ms: f64) {
     unsafe {
         std::arch::wasm32::memory_atomic_wait32(REFRESHES.as_ptr(), seen as i32, (ms * 1e6) as i64);
     }
+    // Without worker mode, as wait_input: an early return.
     #[cfg(not(feature = "wasm_worker"))]
-    unimplemented!("synchronous blocking requires worker mode");
+    let _ = (seen, ms);
 }
 
 thread_local! {
@@ -574,7 +610,7 @@ impl Host {
                 );
             }
             #[cfg(not(feature = "wasm_worker"))]
-            unimplemented!("synchronous blocking requires worker mode");
+            no_worker("wait_gl");
         }
         note_wait(now_ms() - start);
     }
@@ -685,6 +721,39 @@ pub(crate) fn load_code_module(i: usize) {
         read - begin,
         now_ms() - read
     );
+}
+
+/// Split modules whose file the page said it has whole (code_module_ready), bit i: module i.
+static SPLIT_HERE_FILE: AtomicU64 = AtomicU64::new(0);
+/// When code_module_ready last asked the page (ms, now_ms), for any module.
+static SPLIT_ASKED: Mutex<f64> = Mutex::new(f64::NEG_INFINITY);
+
+pub(crate) fn code_module_ready(i: usize) -> bool {
+    if i >= SPLIT_MAX {
+        return false;
+    }
+    if SPLIT_HERE.get() & (1 << i) != 0 {
+        return true;
+    }
+    if SPLIT_HERE_FILE.load(Ordering::Acquire) & (1 << i) == 0 {
+        {
+            let now = now_ms();
+            let mut asked = SPLIT_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+            if now - *asked < 1000.0 {
+                return false;
+            }
+            *asked = now;
+        }
+        let Some(name) = split_names().into_iter().nth(i) else {
+            return false;
+        };
+        if !crate::host().file_here(&format!("/theseus-split/{name}.wasm")) {
+            return false;
+        }
+        SPLIT_HERE_FILE.fetch_or(1 << i, Ordering::AcqRel);
+    }
+    load_code_module(i);
+    SPLIT_HERE.get() & (1 << i) != 0
 }
 
 /// Where SPLIT_BYTES is (web/worker.ts reads it once, after instantiating).
@@ -869,6 +938,15 @@ impl WebHostSendChannel {
         self.send_sync("read_file", args) == 1
     }
 
+    /// Whether the page has the whole file in its store (or memory): reading it needs no
+    /// download. Never waits on the network (io.ts file_here).
+    pub fn file_here(&mut self, path: &str) -> bool {
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from(path));
+        // 1: here; 2 (or FAILED): not, or no such file.
+        self.send_sync("file_here", args) == 1
+    }
+
     /// 1: stored; 2 (or FAILED): not (no file tree, or the browser couldn't write it).
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> bool {
         let args = js_sys::Array::new();
@@ -963,7 +1041,12 @@ impl WebHostSendChannel {
             9 => host::Message::MouseWheel(buf[1]),
             10 => host::Message::ViewScroll(buf[1], buf[2]),
             11 => host::Message::Activate,
-            msg => todo!("host message {msg}"),
+            msg => {
+                // A page newer than this module (or a corrupt message): skipped, and reported
+                // once per kind, rather than ending the program.
+                unknown_message(msg);
+                return None;
+            }
         })
     }
 
@@ -1041,7 +1124,7 @@ impl WebHostSendChannel {
         note_wait(now_ms() - start);
 
         #[cfg(not(feature = "wasm_worker"))]
-        unimplemented!("synchronous blocking requires worker mode");
+        no_worker(msg);
     }
 
     fn send_async(&mut self, msg: &str, args: js_sys::Array) {

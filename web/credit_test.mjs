@@ -32,7 +32,11 @@ assert.ok(/a development branch of Utsushi\./.test(index), "the development bran
 assert.ok(/<title>Utsushi game demos<\/title>/.test(index), "the landing page's title");
 assert.ok(/WebAssembly by Utsushi,/.test(index), "the description meta");
 const footer = /<footer>([\s\S]*?)<\/footer>/.exec(index)?.[1] ?? "";
-assert.ok(/Utsushi, built on Theseus, is open source under the Apache License 2\.0/.test(text(footer)), `the footer's licence line: ${text(footer)}`);
+// The licence line: Apache-2.0 with the components under their own licences (NOTICE), not Apache-2.0 alone
+// (some winapi files derive from Wine and are LGPL-2.1+; issue 600).
+assert.ok(/Utsushi, built on Theseus, is open source: Apache License 2\.0, with some components under their own licences \(LGPL-2\.1 or later from Wine, MIT, BSD, zlib, SGI-B\); see NOTICE\./.test(text(footer)), `the footer's licence line: ${text(footer)}`);
+assert.ok(/<a href="https:\/\/github\.com\/utsushiapp\/utsushi\/blob\/main\/NOTICE">NOTICE<\/a>/.test(footer), "the footer links NOTICE");
+assert.ok(!/open source under the Apache License 2\.0\./.test(text(footer)), "the footer claims Apache-2.0 for everything");
 // What remains of "Theseus" in its text is the acknowledgement only.
 for (const m of text(index).matchAll(/.{0,40}Theseus.{0,20}/g)) assert.ok(/built on (Evan Martin's )?Theseus/.test(m[0]), `Theseus named other than as what Utsushi is built on: "${m[0]}"`);
 

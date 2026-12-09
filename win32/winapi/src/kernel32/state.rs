@@ -41,6 +41,11 @@ pub fn mappings() -> std::sync::MutexGuard<'static, Mappings> {
     MAPPINGS.lock().unwrap()
 }
 
+/// The program's image base, or `None` before init_state (unit tests without a process).
+pub fn image_base() -> Option<u32> {
+    STATE.lock().ok()?.as_ref().map(|s| s.image_base)
+}
+
 pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
     let mut state = STATE.lock().unwrap();
     *state = Some(State {

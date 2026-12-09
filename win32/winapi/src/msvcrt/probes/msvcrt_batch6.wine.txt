@@ -1,0 +1,76 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B330000: builtin
+found 1 1 1 1 1 1
+same locinfo 1 same mbcinfo 1 refcount+1 1 mbc refcount+1 1
+free_locale refcount-1 1 mbc 1
+lc_codepage=0 lc_collate_cp=0 lc_clike=1 mb_cur_max=1
+lc_handle[0]=0 lc_id[0]=0,0,0 refs 0 0
+lc_category[0].locale=(null)
+lc_handle[1]=0 lc_id[1]=0,0,0 refs 1 0
+lc_category[1].locale=C
+lc_handle[2]=0 lc_id[2]=0,0,0 refs 1 0
+lc_category[2].locale=C
+lc_handle[3]=0 lc_id[3]=0,0,0 refs 1 0
+lc_category[3].locale=C
+lc_handle[4]=0 lc_id[4]=0,0,0 refs 1 0
+lc_category[4].locale=C
+lc_handle[5]=0 lc_id[5]=0,0,0 refs 1 0
+lc_category[5].locale=C
+lconv 1 decimal_point=. thousands_sep=[] grouping=[] int_frac_digits=127 n_sign_posn=127
+lconv refcounts 0 0 0 ctype1_refcount 0
+ctype1 0 pctype==ctype1+1 0 ctype1[0]=0 pctype['A']=0x81 pctype[' ']=0x48 pctype[0xe9]=0
+pclmap['A']=97 pclmap[0xc0]=192 pcumap['a']=65 pcumap[0xe0]=224
+time lcid=0x9 unk=1 refcount=2
+time str[0]=Sun
+time str[1]=Mon
+time str[2]=Tue
+time str[3]=Wed
+time str[4]=Thu
+time str[5]=Fri
+time str[6]=Sat
+time str[7]=Sunday
+time str[8]=Monday
+time str[9]=Tuesday
+time str[10]=Wednesday
+time str[11]=Thursday
+time str[12]=Friday
+time str[13]=Saturday
+time str[14]=Jan
+time str[15]=Feb
+time str[16]=Mar
+time str[17]=Apr
+time str[18]=May
+time str[19]=Jun
+time str[20]=Jul
+time str[21]=Aug
+time str[22]=Sep
+time str[23]=Oct
+time str[24]=Nov
+time str[25]=Dec
+time str[26]=January
+time str[27]=February
+time str[28]=March
+time str[29]=April
+time str[30]=May
+time str[31]=June
+time str[32]=July
+time str[33]=August
+time str[34]=September
+time str[35]=October
+time str[36]=November
+time str[37]=December
+time str[38]=AM
+time str[39]=PM
+time str[40]=MM/dd/yy
+time str[41]=dddd, MMMM dd, yyyy
+time str[42]=HH:mm:ss
+time wstr[7][0..2]=0053 0075 006e
+mbcinfo mbcodepage=1252 ismbcodepage=0 mblcid=1033 mbulinfo0=0 mbctype[0x82]=0 mbcasemap['a']=65
+mbctype: 66=10 67=10 68=10 69=10 70=10 71=10 72=10 73=10 74=10 75=10 76=10 77=10 78=10 79=10 80=10 81=10 82=10 83=10 84=10 85=10 86=10 87=10 88=10 89=10 90=10 91=10 98=20 99=20 100=20 101=20 102=20 103=20 104=20 105=20 106=20 107=20 108=20 109=20 110=20 111=20 112=20 113=20 114=20 115=20 116=20 117=20 118=20 119=20 120=20 121=20 122=20 123=20 132=20 139=10 141=10 143=10 155=20 157=20 159=20 160=10 171=20 182=20 187=20 193=10 194=10 195=10 196=10 197=10 198=10 199=10 200=10 201=10 202=10 203=10 204=10 205=10 206=10 207=10 208=10 209=10 210=10 211=10 212=10 213=10 214=10 215=10 217=10 218=10 219=10 220=10 221=10 222=10 223=10 224=20 225=20 226=20 227=20 228=20 229=20 230=20 231=20 232=20 233=20 234=20 235=20 236=20 237=20 238=20 239=20 240=20 241=20 242=20 243=20 244=20 245=20 246=20 247=20 249=20 250=20 251=20 252=20 253=20 254=20 255=20 256=20
+mbcasemap: 65=97 66=98 67=99 68=100 69=101 70=102 71=103 72=104 73=105 74=106 75=107 76=108 77=109 78=110 79=111 80=112 81=113 82=114 83=115 84=116 85=117 86=118 87=119 88=120 89=121 90=122 97=65 98=66 99=67 100=68 101=69 102=70 103=71 104=72 105=73 106=74 107=75 108=76 109=77 110=78 111=79 112=80 113=81 114=82 115=83 116=84 117=85 118=86 119=87 120=88 121=89 122=90 131=131 138=154 140=156 142=158 154=138 156=140 158=142 159=255 170=170 181=181 186=186 192=224 193=225 194=226 195=227 196=228 197=229 198=230 199=231 200=232 201=233 202=234 203=235 204=236 205=237 206=238 207=239 208=240 209=241 210=242 211=243 212=244 213=245 214=246 216=248 217=249 218=250 219=251 220=252 221=253 222=254 223=223 224=192 225=193 226=194 227=195 228=196 229=197 230=198 231=199 232=200 233=201 234=202 235=203 236=204 237=205 238=206 239=207 240=208 241=209 242=210 243=211 244=212 245=213 246=214 248=216 249=217 250=218 251=219 252=220 253=221 254=222 255=159
+___lc_codepage_func=0 ___lc_collate_cp_func=0
+___lc_handle_func==lc_handle 1 __pctype_func==pctype 1
+msvcrt _set_invalid_parameter_handler 0
+msvcr90 1 set 1 get 1
+_set_invalid_parameter_handler first=00000000 again==iph 1 get==iph 1
+_set_invalid_parameter_handler(NULL) prev==iph 1 get=00000000

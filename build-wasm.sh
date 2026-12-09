@@ -78,6 +78,21 @@ split_pattern() {
         # Only the translated functions (generated::part_N::f_<addr>): the crate's init, which
         # copies the DLL's image into the guest at startup, stays.
         hbm_prog) echo 'hbm_(m\d\d|hideout)\[[0-9a-f]+\]::generated::part_\d+::' ;;
+        # The Deus Ex demo's software renderer and network driver: never loaded with the page's
+        # ini (OpenGlDrv, no network play), 2 MB of code (deusex-web plans/MODULE_USAGE.md).
+        dxd_prog) echo 'dxd_(softdrv|ipdrv)\[[0-9a-f]+\]::generated::part_\d+::' ;;
+    esac
+}
+
+# The split DLLs whose image (the sections their crate's init copies into the guest) is left out
+# of the program's binary too: their crates' feature `split_image` (tc gen_init), each image a file
+# of its own (<prog>.<stem>.img, beside the split modules in <prog>.split.json), which winapi's
+# loader places when the program loads the DLL (program.rs place_image). The module stems (the
+# crates are <prefix>_<stem>).
+split_images() {
+    case $1 in
+        hbm_prog) echo m00 m01 m02 m03 m04 m05 m06 m08 m09 m10 m11 m12 m13 hideout ;;
+        dxd_prog) echo softdrv ipdrv ;;
     esac
 }
 
@@ -131,24 +146,87 @@ for package in $packages; do
         echo "build-wasm.sh: no $package in WASM_WORKSPACE=$WASM_WORKSPACE" >&2
         exit 1
     fi
-    RUSTFLAGS="$RUSTFLAGS $remap" CARGO_TARGET_DIR=$(realpath -m "$target_dir") \
-    cargo +nightly build "${manifest[@]}" -F wasm_worker $(guest_feature $package) --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
+    # The DLLs whose image is split out (split_images): their crates' data/split.img (tc writes
+    # it), beside the program's crate in its own workspace, else the root workspace's member of
+    # that name; WASM_SPLIT=0 keeps them in.
+    images=(); image_features=()
+    if [[ "${WASM_SPLIT:-}" != 0 ]]; then
+        for stem in $(split_images $file); do
+            crate=${file%_prog}_$stem
+            if (( ${#found[@]} == 1 )); then
+                dir=${found[0]%/Cargo.toml}/$stem
+            else
+                dir=$(sed -n '/^members = \[/,/^\]/s/^ *"\([^"]*\)",*$/\1/p' Cargo.toml |
+                      while read -r m; do grep -qs "^name = \"$crate\"" "$m/Cargo.toml" && echo "$m"; done | head -1)
+            fi
+            img=$dir/data/split.img
+            # A translation from before split images (no data/split.img, or a crate without the
+            # feature: deusex-web translate_program.sh declares it) keeps the image in the binary.
+            if [[ ! -f $img ]] || ! grep -qs '^split_image = ' "$dir/Cargo.toml"; then
+                echo "$file: $crate's image stays in the program (no data/split.img or no split_image feature: retranslate)"
+                continue
+            fi
+            images+=("$stem=$img"); image_features+=(-F "$crate/split_image")
+        done
+    fi
+    # Prune to profile (tc TC_KEEP_FUNCS): the program's crates' cold code (generated::cold_NN)
+    # goes into a module of its own, "cold", fetched in the background (runtime cold.rs), with the
+    # list of the cold functions (their crates' cold.funcs), which the runtime reads first.
+    cold_list=
+    if (( ${#found[@]} == 1 )); then
+        cold_dirs=$(ls -d "${found[0]%/Cargo.toml}"/*/ 2>/dev/null)
+    else
+        cold_dirs=$(sed -n '/^members = \[/,/^\]/s/^ *"\([^"]*\)",*$/\1/p' Cargo.toml)
+    fi
+    for d in $cold_dirs; do
+        if [[ -f $d/cold.funcs ]] && grep -qs "^name = \"${file%_prog}_" "$d/Cargo.toml"; then
+            cold_list=$(realpath -m "$target_dir")/$file.cold.funcs
+            break
+        fi
+    done
+    if [[ -n $cold_list && "${WASM_SPLIT:-}" != 0 ]]; then
+        for d in $cold_dirs; do
+            # (if, not &&: a crate of another program would end the loop, and set -e the script)
+            if grep -qs "^name = \"${file%_prog}_" "$d/Cargo.toml"; then cat "$d/cold.funcs" 2>/dev/null || true; fi
+        done > "$cold_list"
+        images+=("cold=$cold_list")
+        echo "$file: $(wc -l < "$cold_list") cold functions (prune to profile)"
+    else
+        cold_list=
+    fi
+    # A pruned build: no function merging either (rustc's MergeFunctions folds identical
+    # functions of a crate, a hot one into a cold one: the same "null function" as wasm-opt's
+    # duplicate-function-elimination; issue 0763). Only builds with a cold list change.
+    RUSTFLAGS="$RUSTFLAGS $remap ${cold_list:+-Zmerge-functions=disabled}" CARGO_TARGET_DIR=$(realpath -m "$target_dir") \
+    cargo +nightly build "${manifest[@]}" -F wasm_worker "${image_features[@]}" $(guest_feature $package) --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
     wasm-bindgen --out-dir $out_dir/${file} --typescript --target web --reference-types \
         $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 
     if [[ $build_mode == "--release" ]]; then
         path=$out_dir/${file}/${file}_bg.wasm
-        if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
+        # A pruned build (cold code split out): no duplicate-function-elimination, which merges a
+        # hot function into an identical cold one, whose module isn't there yet: the hot code-map
+        # entry then leads to an empty table slot ("null function"), and the runtime takes the hot
+        # function for cold (it compares translations by pointer).
+        skip=${cold_list:+--skip-pass=duplicate-function-elimination}
+        if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g $skip -o "$path" "$path"; fi
     fi
     # No zero-fill of .bss (the guest memory) at startup: the page's memory is always new, so
     # already zero, and the fill made every guest page resident (web/wasm_bss.py).
     python3 -I web/wasm_bss.py $out_dir/${file}/${file}_bg.wasm
-    rm -f $out_dir/${file}/${file}.*.wasm $out_dir/${file}/${file}.split.json
+    rm -f $out_dir/${file}/${file}.*.wasm $out_dir/${file}/${file}.*.img $out_dir/${file}/${file}.split.json
     pattern=$(split_pattern $file)
+    if [[ -n $cold_list ]]; then
+        cold="${file%_prog}_\w+\[[0-9a-f]+\]::generated::(cold)_\d+::"
+        pattern="${pattern:+(?:$pattern)|}(?:$cold)"
+    fi
     wasm_split=${WASM_SPLIT:-$(dirname "$(command -v "$wasm_opt" || echo .)")/wasm-split}
     if [[ -n "$pattern" && "$wasm_split" != 0 ]]; then
         if [[ -x "$wasm_split" ]]; then
-            python3 -I web/wasm_split.py $out_dir/${file}/${file}_bg.wasm "$pattern" "$wasm_split"
+            python3 -I web/wasm_split.py $out_dir/${file}/${file}_bg.wasm "$pattern" "$wasm_split" "${images[@]}"
+        elif (( ${#images[@]} )); then
+            echo "build-wasm.sh: $file: no wasm-split (WASM_SPLIT=<path>), and its DLLs' images are split out" >&2
+            exit 1
         else
             echo "$file: no wasm-split (WASM_SPLIT=<path>): one module"
         fi

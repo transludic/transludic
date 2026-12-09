@@ -1,0 +1,12 @@
+# win32/winapi/src/msvcrt/cxx.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/msvcrt/cxx.rs"
+class = "wine-data/fact"
+scope = "partial"
+functions = ["MANGLED_EXPORTS"]
+licence = "none (interface facts)"
+upstream = ["wine-12.0-rc1 dlls/msvcrt/msvcrt.spec"]
+introduced_by = ["e7e50295"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "the appended MANGLED_EXPORTS entries (msvcrt.spec export names)"

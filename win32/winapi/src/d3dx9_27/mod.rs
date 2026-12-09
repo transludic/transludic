@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 AND SGI-B-2.0
+// `inverse` is SGI GLU's __gluInvertMatrixd (libutil/project.c, as Wine carries it in
+// dlls/glu32/project.c), under the SGI Free Software License B, version 2.0; the rest is
+// Apache-2.0. See NOTICE and doc/LICENSING.md.
+// SGI GLU libutil/project.c:
+//   Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
+// The permission notice: LICENSES/SGI-B-2.0.txt (http://oss.sgi.com/projects/FreeB/).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+
 //! D3DX 9 (d3dx9_27.dll, the April 2006 SDK): the exports a game imports, written here rather
 //! than taken from Microsoft's DLL.
 //! - The math helpers are real (single precision, row vectors as in D3DX: v * M).
@@ -13,17 +22,30 @@
 pub mod compile;
 mod dxt;
 mod effect;
+pub mod font;
 pub mod fx;
 mod image;
 #[cfg(test)]
 mod image_test_data;
 #[cfg(test)]
 mod image_tests;
+pub mod line;
+#[cfg(test)]
+mod line_tests;
 mod math;
 #[cfg(test)]
 mod math_tests;
+pub mod mesh;
+#[cfg(test)]
+mod mesh_tests;
+#[cfg(test)]
+mod oom_tests;
 mod pixel;
+pub mod pool;
 pub mod preshader;
+pub mod render;
+#[cfg(test)]
+mod render_tests;
 pub mod sdk;
 #[cfg(test)]
 mod sdk_tests;
@@ -53,7 +75,12 @@ mod values;
 
 pub use compile::*;
 pub use effect::ID3DXEffect;
+pub use font::*;
+pub use line::*;
 pub use math::*;
+pub use mesh::*;
+pub use pool::*;
+pub use render::*;
 pub use shader::*;
 pub use surface::*;
 pub use texture::*;
@@ -73,6 +100,7 @@ const DLL: &str = "d3dx9_27";
 const S_OK: u32 = 0;
 const E_FAIL: u32 = 0x8000_4005;
 const E_NOTIMPL: u32 = 0x8000_4001;
+const E_POINTER: u32 = 0x8000_4003;
 const D3DERR_INVALIDCALL: u32 = 0x8876_086C;
 /// D3DXERR_INVALIDDATA.
 const D3DXERR_INVALIDDATA: u32 = 0x8876_0b59;
@@ -136,12 +164,96 @@ fn read_defines(ctx: &Context, mut p: u32) -> Vec<(String, String)> {
     v
 }
 
+/// HRESULT (ID3DXEffect *effect; BOOL enable_color_code; ID3DXBuffer **disassembly)
+// Wine: dlls/d3dx9_36/effect.c D3DXDisassembleEffect is a stub: D3DXERR_INVALIDDATA, the
+// output untouched.
+#[win32_derive::dllexport]
+pub fn D3DXDisassembleEffect(
+    _ctx: &mut Context,
+    _effect: u32,
+    _enable_color_code: u32,
+    _disassembly: u32,
+) -> u32 {
+    note("D3DXDisassembleEffect");
+    crate::faked::faked!(
+        "d3dx9",
+        "D3DXDisassembleEffect: Wine's stub (effect.c): D3DXERR_INVALIDDATA, no disassembly"
+    );
+    D3DXERR_INVALIDDATA
+}
+
+/// A GUID's bytes in memory, from DEFINE_GUID's arguments.
+pub(super) const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
+    let a = d1.to_le_bytes();
+    let b = d2.to_le_bytes();
+    let c = d3.to_le_bytes();
+    [
+        a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d4[0], d4[1], d4[2], d4[3], d4[4], d4[5],
+        d4[6], d4[7],
+    ]
+}
+
+const IID_IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+
+/// QueryInterface as Wine's d3dx9 objects answer it: IUnknown and `iids` give the object
+/// (AddRef'd); anything else is E_NOINTERFACE with `*out` NULL.
+pub(super) fn query(
+    ctx: &mut Context,
+    this: u32,
+    riid: u32,
+    out: u32,
+    iids: &[[u8; 16]],
+    addref: fn(&mut Context, u32) -> u32,
+) -> u32 {
+    let iid = crate::guest::bytes(&ctx.memory, riid, 16).map(<[u8]>::to_vec);
+    let known = iid
+        .as_deref()
+        .is_some_and(|g| g == IID_IUNKNOWN || iids.iter().any(|i| g == i));
+    if out == 0 {
+        return E_POINTER;
+    }
+    if known {
+        addref(ctx, this);
+        ctx.memory.write::<u32>(out, this);
+        return S_OK;
+    }
+    if let Some(r) = crate::guest::bytes(&ctx.memory, riid, 16) {
+        log::warn!(
+            "d3dx: QueryInterface {}: E_NOINTERFACE",
+            crate::faked::guid_text(&<[u8; 16]>::try_from(r).unwrap_or_default())
+        );
+    }
+    ctx.memory.write::<u32>(out, 0);
+    0x8000_4002 // E_NOINTERFACE
+}
+
+/// A guest block of `size` bytes (for out parameters of the calls `f` makes), freed after it;
+/// None if the heap has no room.
+pub(super) fn with_scratch<R>(
+    ctx: &mut Context,
+    size: u32,
+    f: impl FnOnce(&mut Context, u32) -> R,
+) -> Option<R> {
+    let p = kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, size.max(4))?;
+    if let Some(b) = crate::guest::bytes_mut(&mut ctx.memory, p, size as usize) {
+        b.fill(0);
+    }
+    let r = f(ctx, p);
+    kernel32::lock().process_heap.free(&mut ctx.memory, p);
+    Some(r)
+}
+
 /// A new ID3DXBuffer holding `data`.
 pub(super) fn new_buffer(ctx: &mut Context, data: &[u8]) -> u32 {
     let mem = kernel32::lock()
         .process_heap
         .alloc(&mut ctx.memory, data.len().max(4) as u32);
-    ctx.memory[mem..][..data.len()].copy_from_slice(data);
+    // (The heap's block is guest memory: one outside it is a heap bug, logged.)
+    if !crate::guest::write_bytes(&mut ctx.memory, mem, data) {
+        log::error!("d3dx: buffer block {mem:#x} isn't guest memory");
+    }
     let buf = ID3DXBuffer::new(ctx);
     lock().buffers.insert(buf, (1, mem, data.len() as u32));
     buf
@@ -155,7 +267,7 @@ fn is_fx(data: &[u8]) -> bool {
 /// THESEUS_FX_DUMP=<dir> (native only): save effect sources and blobs, named by hash.
 fn dump(bytes: &[u8]) {
     #[cfg(not(target_family = "wasm"))]
-    if let Ok(dir) = std::env::var("THESEUS_FX_DUMP") {
+    if let Ok(dir) = envvar::var("THESEUS_FX_DUMP") {
         let ext = if is_fx(bytes) { "fxo" } else { "fx" };
         let hash = store::fnv64(bytes, store::FNV_SEED);
         let _ = std::fs::write(format!("{dir}/{hash:016x}.{ext}"), bytes);
@@ -209,6 +321,7 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+// provenance: other-SGI-B-2.0 SGI GLU libutil/project.c, as in Wine dlls/glu32/project.c [__gluInvertMatrixd] (SGI-B-2.0)
 /// The inverse of `m` and its determinant (cofactor expansion), or None if singular.
 fn inverse(m: &[f32; 16]) -> Option<([f32; 16], f32)> {
     let mut inv = [0f32; 16];
@@ -510,8 +623,9 @@ pub fn D3DXCreateEffect(
     if ppEffect == 0 {
         return S_OK;
     }
-    if pPool != 0 {
-        log::warn!("d3dx: D3DXCreateEffect: effect pools aren't supported; ignored");
+    // Wine: D3DXCreateEffectEx takes an ID3DXEffectPool it made (it asserts the vtable).
+    if pPool != 0 && !pool::is_pool(pPool) {
+        return D3DERR_INVALIDCALL;
     }
     let src = source_bytes(ctx, pSrcData, SrcDataLen);
     dump(&src);
@@ -564,6 +678,7 @@ pub fn D3DXCreateEffect(
                 "d3dx: D3DXCreateEffect(flags {Flags:#x}): effect {e:#x}, {} bytes",
                 blob.len()
             );
+            effect::set_pool(ctx, e, pPool);
             ctx.memory.write::<u32>(ppEffect, e);
             S_OK
         }

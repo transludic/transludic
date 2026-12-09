@@ -1,0 +1,12 @@
+# win32/winapi/src/msvcrt/rtti.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/msvcrt/rtti.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/msvcrt/cpp.c", "wine-12.0-rc1 dlls/msvcrt/cxx.h", "wine-12.0-rc1 dlls/msvcrt/cppexcept.h", "wine-12.0-rc1 dlls/msvcrt/undname.c"]
+introduced_by = ["e7e50295"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""
