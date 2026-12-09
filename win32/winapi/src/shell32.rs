@@ -214,6 +214,16 @@ fn folder_path(csidl: u32) -> Result<String, u32> {
     let path = format!("C:\\Users\\Player\\{dir}");
     if csidl & 0x8000 != 0 {
         create_dirs(&path); // CSIDL_FLAG_CREATE
+    } else if csidl & 0x4000 == 0 && !host::fs::exists(&crate::kernel32::resolve_path(&path)) {
+        // Wine (SHGetFolderPathAndSubDirW): a missing folder without CSIDL_FLAG_CREATE (or
+        // CSIDL_FLAG_DONT_VERIFY) is HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND), the path still
+        // written. On Windows and in a Wine prefix these folders always exist; a game's tree may
+        // lack them, so the path is answered with S_OK, reported (issue: mutation run 2026-12-08).
+        crate::faked::faked!(
+            kind: "differs",
+            "shell32",
+            "SHGetFolderPath: the folder is missing and CSIDL_FLAG_CREATE isn't given: S_OK where Wine answers ERROR_PATH_NOT_FOUND"
+        );
     }
     Ok(path)
 }
@@ -382,6 +392,13 @@ mod folder_tests {
                     "{path} exists"
                 );
                 assert_eq!(crate::kernel32::last_error(), 183); // ERROR_ALREADY_EXISTS
+                // Without CSIDL_FLAG_CREATE nothing is made (Wine creates only with the flag).
+                assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1c, 0, 0, out), 0); // CSIDL_LOCAL_APPDATA
+                let local = ctx.memory.read_str(out);
+                assert!(
+                    !host::fs::exists(&crate::kernel32::resolve_path(&local)),
+                    "{local} was created without CSIDL_FLAG_CREATE"
+                );
                 let _ = std::fs::remove_dir_all(&root);
             },
         );
