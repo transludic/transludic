@@ -689,13 +689,15 @@ mod tests {
 
     /// AddFontResource of a .fon adds each FNT font (Wine: freetype_add_font returns the faces
     /// it added); RemoveFontResource takes them out again.
+    /// (Its own path: the test above adds and removes /test/vgasys.fon on another thread, which
+    /// took this test's font out from under it; issue 0781.)
     #[test]
     fn fon_added_as_wine() {
         let Ok(data) = std::fs::read("/usr/share/wine/fonts/vgasys.fon") else {
             eprintln!("skipped: no Wine vgasys.fon");
             return;
         };
-        assert_eq!(font::add_font_file("/test/vgasys.fon", data, false), 1);
+        assert_eq!(font::add_font_file("/test/fon_added_as_wine/vgasys.fon", data, false), 1);
         assert!(
             font::all_faces()
                 .iter()
@@ -707,7 +709,7 @@ mod tests {
             .unwrap();
         assert!(font::is_bitmap(added));
         assert!(added.bold, "System is FW_BOLD: NTM_BOLD (get_ntm_flags)");
-        assert!(font::remove_font_file("/test/vgasys.fon", false));
+        assert!(font::remove_font_file("/test/fon_added_as_wine/vgasys.fon", false));
         assert_eq!(
             font::add_font_file("/test/junk.fon", b"MZ not a font".to_vec(), false),
             0
