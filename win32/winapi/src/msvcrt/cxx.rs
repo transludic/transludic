@@ -142,7 +142,12 @@ pub fn __query_new_mode__YAHXZ(_ctx: &mut Context) -> i32 {
 // Wine: dlls/msvcrt/heap.c _set_new_mode (MSVCRT_new_mode; msvcrt_heap_alloc calls _callnewh
 // on failure when it is set).
 #[win32_derive::dllexport(cdecl)]
-pub fn __set_new_mode__YAHH_Z(_ctx: &mut Context, mode: i32) -> i32 {
+pub fn __set_new_mode__YAHH_Z(ctx: &mut Context, mode: i32) -> i32 {
+    // Wine: MSVCRT_CHECK_PMT(mode == 0 || mode == 1), else EINVAL and -1.
+    if mode != 0 && mode != 1 {
+        super::set_errno(ctx, super::EINVAL);
+        return -1;
+    }
     if mode != 0 {
         crate::faked::faked!(
             kind: "flag",

@@ -1,5 +1,5 @@
 # wine: wine-12.0-rc1
-# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B570000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B5C0000: builtin
 found 1 1 1 1 1 1 1 1 1 1
 new(16)!=NULL 1 aligned8 1 new[](0)!=NULL 1
 delete ok
@@ -13,3 +13,4 @@ set_new_handler=00000000 handler after=00000000
 _query_new_mode=0
 _set_new_mode(1)=0
 _set_new_mode(0)=1
+_set_new_mode(2)=-1 errno=22 mode=0

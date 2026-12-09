@@ -113,6 +113,11 @@ fn operator_new_and_new_handler() {
                 "_set_new_mode(0)={}",
                 __set_new_mode__YAHH_Z(&mut ctx, 0)
             ));
+            super::tests::set_errno0(&mut ctx);
+            let r = __set_new_mode__YAHH_Z(&mut ctx, 2);
+            let e = super::tests::errno(&mut ctx);
+            let m = __query_new_mode__YAHXZ(&mut ctx);
+            wine(&format!("_set_new_mode(2)={r} errno={e} mode={m}"));
         },
     );
 }
