@@ -69,7 +69,8 @@ Copyright lines of the Wine files each one derives from are at its top.
   exception_filter; kernel32/sort.rs and the nls_*.bin sort tables (from
   nls/sortdefault.nls); kernel32/memstatus_wine.rs (GlobalMemoryStatus's clamps);
   kernel32/wine_ported_tests.rs; opengl32/pixelformat.rs (choose) and
-  glcov_tests.rs; ddraw/surface.rs, ddraw/ddraw.rs (release_surface's
+  glcov_tests.rs; ddraw/flip_chain.rs (flip chains, dlls/ddraw/surface.c),
+  ddraw/surface.rs, ddraw/ddraw.rs (release_surface's
   cleanup) and ddraw/wine_probe_tests.rs; gdi32/dc.rs (the ROP2 table),
   gdi32/palette.rs, stretch_wine.rs, stretch_blt_wine_tests.rs; wing32.rs,
   wing32_tests.rs; dinput.rs (object tables, device_instance_bytes and a size
