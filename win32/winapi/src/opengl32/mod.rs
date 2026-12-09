@@ -739,7 +739,7 @@ pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
         let ok = if hglrc == 0 {
             contexts::release() || hdc != 0
         } else {
-            contexts::make_current(hglrc)
+            dc_usable(hdc) && contexts::make_current(hglrc)
         };
         if !ok {
             crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
@@ -754,6 +754,24 @@ pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
 /// contexts.rs's. The compatibility front (gl::wanted) and core contexts keep one handle.
 fn gl1() -> bool {
     GL.with_borrow(|g| g.is_some())
+}
+
+/// Whether a DC can take a context: not one whose window was destroyed (Wine: win32u's
+/// wglMakeContextCurrentARB fails for it, ERROR_INVALID_HANDLE). A handle that isn't one of
+/// gdi32's DCs is let through (callers that pass a window's DC get it from GetDC).
+fn dc_usable(hdc: u32) -> bool {
+    let hwnd = crate::gdi32::lock()
+        .dcs
+        .get(crate::gdi32::HDC::from_raw(hdc))
+        .map(|dc| dc.hwnd);
+    match hwnd {
+        Some(w) if w != 0 => crate::user32::state()
+            .windows
+            .borrow()
+            .windows
+            .contains_key(&w),
+        _ => true,
+    }
 }
 
 /// glGenTextures' next name, which belongs to the current share group (contexts.rs).
@@ -818,20 +836,29 @@ pub fn wglShareLists(_ctx: &mut Context, a: u32, b: u32) -> bool {
 /// a handle that isn't a context; otherwise the mask's attribute groups are copied).
 #[win32_derive::dllexport]
 pub fn wglCopyContext(_ctx: &mut Context, src: u32, dst: u32, mask: u32) -> bool {
-    // Wine refuses the current context as the destination; with one context (made current by
-    // wglMakeCurrent with a DC), every destination is it.
-    let current = STATE.lock().unwrap_or_else(|e| e.into_inner()).dc != 0;
-    if (current && dst == wglGetCurrentContext(_ctx)) || !is_context(src) || !is_context(dst) {
+    // Wine: wgl.c wglCopyContext: the current context as the destination is
+    // ERROR_INVALID_HANDLE; a handle that isn't a context fails.
+    if dst != 0 && dst == wglGetCurrentContext(_ctx) {
         crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     }
-    if mask == 0 {
+    if !gl1() {
+        if !is_context(src) || !is_context(dst) {
+            crate::kernel32::set_last_error(6);
+            return false;
+        }
+        if mask != 0 {
+            crate::faked::faked!(
+                "opengl32",
+                "one GL context on the compatibility/core fronts: wglCopyContext copies nothing"
+            );
+        }
         return true;
     }
-    crate::faked::faked!(
-        "opengl32",
-        "one GL context: wglCopyContext copies nothing (every HGLRC is the same context)"
-    );
+    if !contexts::copy(src, dst, mask) {
+        crate::kernel32::set_last_error(6);
+        return false;
+    }
     true
 }
 

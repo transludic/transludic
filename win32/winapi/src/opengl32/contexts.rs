@@ -258,6 +258,30 @@ pub fn delete(h: u32) -> bool {
     true
 }
 
+/// wglCopyContext(src, dst, mask): the attribute groups in `mask` of src's state into dst's, as
+/// glPushAttrib/glPopAttrib carry them (Wine: wgl.c wglCopyContext copies the groups it
+/// tracks the same way, through a dummy window with dst current). False for a handle that
+/// isn't a context. The context loaded before stays loaded.
+pub fn copy(src: u32, dst: u32, mask: u32) -> bool {
+    if !is_context(src) || !is_context(dst) {
+        return false;
+    }
+    if mask == 0 {
+        return true;
+    }
+    let before = with(|r| r.loaded);
+    load(src);
+    let Some(snap) = super::front::snapshot() else {
+        return false;
+    };
+    load(dst);
+    super::front::apply_snapshot(mask, snap);
+    if let Some(b) = before.filter(|&b| is_context(b)) {
+        load(b);
+    }
+    true
+}
+
 /// wglShareLists(src, dst): dst takes src's share group. False for a handle that isn't a
 /// context, and when dst's group has had objects made or deleted (Wine: wglShareLists'
 /// display_lists.modified check).

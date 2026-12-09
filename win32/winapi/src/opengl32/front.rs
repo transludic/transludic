@@ -2125,6 +2125,19 @@ pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
 }
 
 /// glIsTexture: whether a name was made a texture by glBindTexture and not deleted since.
+/// The current context's glPushAttrib groups, to put into another context (wglCopyContext,
+/// contexts.rs).
+pub struct Snapshot(Box<Saved>);
+
+pub fn snapshot() -> Option<Snapshot> {
+    GL.with_borrow_mut(|g| g.as_mut().map(|g| Snapshot(Box::new(g.save()))))
+}
+
+/// Put the groups in `mask` of `s` into the current context, as glPopAttrib would.
+pub fn apply_snapshot(mask: u32, s: Snapshot) {
+    change(|g| g.restore(mask, *s.0));
+}
+
 /// The current context's lighting state (lighting.rs).
 pub fn lighting<R: Default>(f: impl FnOnce(&mut super::lighting::Lighting) -> R) -> R {
     with(|g| f(&mut g.shadow.lighting))

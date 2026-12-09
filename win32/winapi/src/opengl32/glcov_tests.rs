@@ -2018,3 +2018,42 @@ fn read_pixels_errors_and_later_internal_formats() {
         assert_eq!(ctx.memory.read::<i32>(SCRATCH + 0x100), internal);
     }
 }
+
+/// Wine dlls/opengl32/tests/opengl.c (wglCopyContext part of test_copy_context), ported:
+/// the groups in the mask go from the source's state into the destination's; the current
+/// context as the destination is ERROR_INVALID_HANDLE; the current context keeps its own.
+#[test]
+fn copy_context() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_DEPTH_TEST: u32 = 0x0b71;
+    const GL_DEPTH_FUNC: u32 = 0x0b74;
+    const GL_LESS: i32 = 0x0201;
+    const GL_LEQUAL: u32 = 0x0203;
+    const GL_GREATER: u32 = 0x0204;
+    const GL_ENABLE_BIT: u32 = 0x2000;
+    const GL_ALL_ATTRIB_BITS: u32 = 0xffff_ffff;
+    let hdc = 0x1234;
+    let c1 = wglCreateContext(ctx, hdc);
+    assert!(wglMakeCurrent(ctx, hdc, c1));
+    glEnable(ctx, GL_DEPTH_TEST);
+    glDepthFunc(ctx, GL_GREATER);
+    let c2 = wglCreateContext(ctx, hdc);
+    assert!(wglCopyContext(ctx, c1, c2, GL_ENABLE_BIT));
+    // The current context is unchanged.
+    assert_eq!(glIsEnabled(ctx, GL_DEPTH_TEST), 1);
+    assert_eq!(ints(ctx, GL_DEPTH_FUNC, 1), [GL_GREATER as i32]);
+    assert!(wglMakeCurrent(ctx, hdc, c2));
+    assert_eq!(glIsEnabled(ctx, GL_DEPTH_TEST), 1); // the enable group came
+    assert_eq!(ints(ctx, GL_DEPTH_FUNC, 1), [GL_LESS]); // the depth group didn't
+    glDepthFunc(ctx, GL_LEQUAL);
+    assert!(!wglCopyContext(ctx, c1, c2, GL_ALL_ATTRIB_BITS));
+    assert!(wglMakeCurrent(ctx, hdc, c1));
+    assert!(wglCopyContext(ctx, c1, c2, GL_ALL_ATTRIB_BITS));
+    assert!(wglMakeCurrent(ctx, hdc, c2));
+    assert_eq!(glIsEnabled(ctx, GL_DEPTH_TEST), 1);
+    assert_eq!(ints(ctx, GL_DEPTH_FUNC, 1), [GL_GREATER as i32]);
+    assert!(wglMakeCurrent(ctx, 0, 0));
+    assert!(wglDeleteContext(ctx, c1));
+    assert!(wglDeleteContext(ctx, c2));
+}
