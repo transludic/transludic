@@ -209,7 +209,7 @@ for package in $packages; do
     pattern=$(split_pattern $file)
     if [[ -n $cold_list ]]; then
         cold="${file%_prog}_\w+\[[0-9a-f]+\]::generated::(cold)_\d+::"
-        pattern=${pattern:+(?:$pattern)|}(?:$cold)
+        pattern="${pattern:+(?:$pattern)|}(?:$cold)"
     fi
     wasm_split=${WASM_SPLIT:-$(dirname "$(command -v "$wasm_opt" || echo .)")/wasm-split}
     if [[ -n "$pattern" && "$wasm_split" != 0 ]]; then
