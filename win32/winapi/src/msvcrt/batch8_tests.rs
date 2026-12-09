@@ -140,3 +140,35 @@ fn setlocale_refusal_is_recorded() {
         },
     );
 }
+
+/// setlocale: a category outside LC_ALL..LC_TIME is NULL; "" (Wine: the user's named default
+/// locale) is C here, and says so in the faked registry.
+#[test]
+fn setlocale_categories_and_default() {
+    in_own_process(
+        concat!(module_path!(), "::setlocale_categories_and_default"),
+        || {
+            let mut ctx = ctx();
+            let c = super::tests::put(&mut ctx, super::tests::A, b"C");
+            let name = |r: u32| if r == 0 { "NULL" } else { "non-NULL" };
+            let r6 = setlocale(&mut ctx, 6, c);
+            let rm1 = setlocale(&mut ctx, -1, c);
+            let cur = setlocale(&mut ctx, 0, 0);
+            let cur = String::from_utf8_lossy(ctx.memory.read_cstr(cur)).into_owned();
+            wine(&format!(
+                "setlocale(6)={} setlocale(-1)={} setlocale(LC_ALL, NULL)={cur}",
+                name(r6),
+                name(rm1)
+            ));
+            let empty = super::tests::put(&mut ctx, super::tests::A, b"");
+            assert_ne!(setlocale(&mut ctx, 0, empty), 0);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|&(kind, area, what, _)| {
+                        kind == "differs" && area == "msvcrt" && what.starts_with("setlocale(\"\")")
+                    })
+            );
+        },
+    );
+}

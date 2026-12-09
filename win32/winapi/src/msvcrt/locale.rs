@@ -149,16 +149,19 @@ fn locinfo(ctx: &mut Context) -> u32 {
         }
         ctx.memory.write::<i32>(a.wrapping_add(li::CLIKE), 1);
         ctx.memory.write::<i32>(a.wrapping_add(li::MB_CUR_MAX), 1);
-        // struct lconv: ten strings, then eight CHAR_MAX chars.
-        let lconv = galloc(ctx, 48);
+        // struct lconv: ten strings, then eight CHAR_MAX chars (pointer-sized strides).
+        let ps = super::ptr_size(ctx);
+        let chars = lconv_chars(ctx);
+        let lconv = galloc(ctx, chars.wrapping_add(8));
         let dot = super::static_str(ctx, ".");
         let empty = super::static_str(ctx, "");
         write_ptr(ctx, lconv, dot);
         for i in 1..10u32 {
-            write_ptr(ctx, lconv.wrapping_add(i.wrapping_mul(4)), empty);
+            write_ptr(ctx, lconv.wrapping_add(i.wrapping_mul(ps)), empty);
         }
-        for i in 40..48u32 {
-            ctx.memory.write::<u8>(lconv.wrapping_add(i), 127);
+        for i in 0..8u32 {
+            ctx.memory
+                .write::<u8>(lconv.wrapping_add(chars).wrapping_add(i), 127);
         }
         write_ptr(ctx, a.wrapping_add(li::LCONV), lconv);
         let pctype = super::string::pctype_table(ctx);
@@ -299,6 +302,11 @@ pub fn __free_locale(ctx: &mut Context, loc: u32) {
     _free_locale(ctx, loc)
 }
 
+/// Where struct lconv's chars (int_frac_digits ..) start: after its ten string pointers.
+fn lconv_chars(ctx: &Context) -> u32 {
+    super::ptr_size(ctx).wrapping_mul(10)
+}
+
 /// localeconv: the locale's own struct lconv (ten strings, then eight chars CHAR_MAX until
 /// __lconv_init).
 // Wine: dlls/msvcrt/locale.c localeconv (get_locinfo()->lconv) (tools/wineprobe/msvcrt_batch8).
@@ -314,8 +322,10 @@ pub fn localeconv(ctx: &mut Context) -> u32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn __lconv_init(ctx: &mut Context) -> i32 {
     let lconv = localeconv(ctx);
-    for i in 40..48u32 {
-        ctx.memory.write::<u8>(lconv.wrapping_add(i), 0xff);
+    let chars = lconv_chars(ctx);
+    for i in 0..8u32 {
+        ctx.memory
+            .write::<u8>(lconv.wrapping_add(chars).wrapping_add(i), 0xff);
     }
     0
 }

@@ -490,9 +490,22 @@ pub fn _putenv(ctx: &mut Context, string: u32) -> i32 {
 
 /// Only the "C" locale exists.
 #[win32_derive::dllexport(cdecl)]
-pub fn setlocale(ctx: &mut Context, _category: i32, locale: u32) -> u32 {
+pub fn setlocale(ctx: &mut Context, category: i32, locale: u32) -> u32 {
+    // Wine: dlls/msvcrt/locale.c setlocale: a category outside LC_ALL..LC_TIME (0..=5) is NULL.
+    if !(0..=5).contains(&category) {
+        return 0;
+    }
     if locale != 0 {
         let name = ctx.memory.read_str(locale);
+        if name.is_empty() {
+            // Wine: "" selects the user-default locale (GetUserDefaultLocaleName), which is a
+            // named locale there; here it is C.
+            crate::faked::faked!(
+                kind: "differs",
+                "msvcrt",
+                "setlocale(\"\"): the user-default locale is C here (Wine: the system's named locale)"
+            );
+        }
         if !(name == "C" || name.is_empty()) {
             // Wine: dlls/msvcrt/locale.c setlocale/create_locinfo builds a named locale
             // ("English", "German_Germany.1252") from kernel32's NLS data; only C exists here, so

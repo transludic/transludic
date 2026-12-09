@@ -3028,10 +3028,6 @@ msvcrt/startup.rs::getenv::arith::i+=1 1
 msvcrt/startup.rs::getenv::arith::var+name.len()asu32+1 1
 msvcrt/startup.rs::getenv::index::s[name.len()] 1
 msvcrt/startup.rs::getenv::slice::s[..name.len()] 1
-msvcrt/startup.rs::localeconv::arith::10*ps+8 1
-msvcrt/startup.rs::localeconv::arith::a+10*ps 1
-msvcrt/startup.rs::localeconv::arith::a+ps*i 1
-msvcrt/startup.rs::localeconv::guest-mem::ctx.memory[a+10*ps..][..8] 1
 msvcrt/startup.rs::tests::getenv_and_putenv_share_kernel32_env::slice-api::.copy_from_slice(text.as_bytes()) 1
 msvcrt/stdio.rs::_findnext64::arith::find.index+=1 1
 msvcrt/stdio.rs::_getcwd::arith::(bytes.len()asi32+1) 1
