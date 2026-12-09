@@ -432,6 +432,32 @@ pub(super) fn child_place(i: u32, per_face: u32) -> (u32, u32) {
     (i % n, i / n)
 }
 
+/// Whether an instanced draw of `n` instances fits the frame part's buffers: its `n` headers
+/// after the `hd_len` there are, and its instance streams (padded `strides`) copied to scratch at
+/// an offset of at least (the header index) × (the largest stride), after the `scratch_len` bytes
+/// there are, with 1 MB to spare. `n` is the guest's instance count (up to 2^23) and a stride up
+/// to 2^16, so the sizes are computed checked: one that overflows has no room.
+fn inst_room(hd_len: usize, scratch_len: usize, n: u32, strides: &[u32]) -> bool {
+    let fits = || -> Option<bool> {
+        let hd = u64::try_from(hd_len).ok()?.checked_add(n as u64)?;
+        let max = strides.iter().copied().max().unwrap_or(0) as u64;
+        let sum = strides
+            .iter()
+            .try_fold(0u64, |a, &s| a.checked_add(s as u64))?;
+        let back = hd.checked_mul(max)?;
+        let copies = (n as u64).checked_mul(sum)?;
+        let need = u64::try_from(scratch_len)
+            .ok()?
+            .max(back)
+            .checked_add(copies)?
+            .checked_add(1 << 20)?;
+        Some(
+            hd.checked_mul(16)?.checked_add(16)? <= HD_BYTES as u64 && need <= SCRATCH_BYTES as u64,
+        )
+    };
+    fits().unwrap_or(false)
+}
+
 /// The blits that generate a `levels`-level chain of a `w`x`h` texture: per level from 1, the
 /// level above's size and its own.
 fn mip_chain(w: u32, h: u32, levels: u32) -> Vec<(u32, u32, u32, u32)> {
@@ -1656,13 +1682,8 @@ impl Gpu {
             .filter_map(|s| st.streams.get(&s).map(|v| v.2.div_ceil(4) * 4))
             .collect();
         let mut instances = if self.instancing { asked } else { 1 };
-        let inst_room = |core: &Core, n: u32| {
-            let hd = core.hd.len() + n as usize;
-            let back = hd * inst_strides.iter().copied().max().unwrap_or(0) as usize;
-            let copies = n as usize * inst_strides.iter().sum::<u32>() as usize;
-            hd * 16 + 16 <= HD_BYTES as usize
-                && core.scratch.len().max(back) + copies + (1 << 20) <= SCRATCH_BYTES as usize
-        };
+        let inst_room =
+            |core: &Core, n: u32| inst_room(core.hd.len(), core.scratch.len(), n, &inst_strides);
         // Room for this draw's blocks, headers and scratch, or submit first (before anything of
         // the draw is recorded: a submit forgets what the frame part's draws use).
         if self.core.data.len() * 16 + 16384 > DATA_BYTES as usize
@@ -2309,14 +2330,22 @@ impl Gpu {
             let Some(o) = st.objects.get(&vb).filter(|o| o.data != 0) else {
                 return;
             };
-            let start = (o.data as u64 + off as u64) as usize;
-            let len = (instances as u64 * stride as u64) as usize;
+            // (inst_room made room for these: a range that doesn't fit usize draws nothing.)
+            let start = (o.data as u64).checked_add(off as u64).map(usize::try_from);
+            let len = (instances as u64)
+                .checked_mul(stride as u64)
+                .map(usize::try_from);
+            let (Some(Ok(start)), Some(Ok(len))) = (start, len) else {
+                return;
+            };
             let Some(src) = ctx.memory.bytes.get(start..).and_then(|m| m.get(..len)) else {
                 return;
             };
             let ps = pad(stride);
             let bytes = restride(src, stride, ps);
-            let back = did as usize * ps as usize;
+            let Some(Ok(back)) = (did as u64).checked_mul(ps as u64).map(usize::try_from) else {
+                return;
+            };
             let Some(at) = self.core.scratch_from(&bytes, back) else {
                 return;
             };
@@ -3215,6 +3244,22 @@ mod tests {
         assert_eq!(child_place(5, 1), (0, 5));
         assert_eq!(child_place(4, 3), (1, 1));
         assert_eq!(child_place(2, 3), (2, 0));
+    }
+
+    /// The instancing room check with the guest's largest instance count (0x7fffff) and stride
+    /// (65536): no room, whatever the word size (it overflowed 32 bits on wasm32, issue 0807);
+    /// small draws fit; a frame part near its header or scratch limit doesn't.
+    #[test]
+    fn inst_room_largest() {
+        assert!(!inst_room(0, 0, 0x7f_ffff, &[65536]));
+        assert!(!inst_room(0, 0, 0x7f_ffff, &[65536; 15]));
+        assert!(!inst_room(usize::MAX, 0, 1, &[16]));
+        assert!(!inst_room(0, usize::MAX, 1, &[16]));
+        assert!(inst_room(0, 0, 1000, &[64]));
+        assert!(inst_room(10, 1 << 16, 2, &[16, 32]));
+        let headers = HD_BYTES as usize / 16;
+        assert!(!inst_room(headers - 1, 0, 2, &[16]));
+        assert!(!inst_room(0, SCRATCH_BYTES as usize - (1 << 20), 1, &[16]));
     }
 
     /// The generated chain's blits: each level from the one above, halved down to 1x1.

@@ -628,8 +628,9 @@ impl Core {
     /// instance stream there is bound `min_at` earlier, so that the draw's firstInstance (its
     /// header) lands on its first instance (d3d9 instancing).
     pub(crate) fn scratch_from(&mut self, bytes: &[u8], min_at: usize) -> Option<u32> {
-        let at = self.scratch.len().max(min_at).div_ceil(4) * 4;
-        if at + bytes.len() > SCRATCH_BYTES as usize {
+        // (min_at is a header index times a stride: checked, as it may be large.)
+        let at = self.scratch.len().max(min_at).checked_next_multiple_of(4)?;
+        if at.checked_add(bytes.len())? > SCRATCH_BYTES as usize {
             return None;
         }
         self.scratch.resize(at, 0);

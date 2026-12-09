@@ -3954,13 +3954,7 @@ d3d9/wgpu/mod.rs::Gpu::draw::arith::(instancesasu64*strideasu64) 1 # u64 product
 d3d9/wgpu/mod.rs::Gpu::draw::arith::(numasu64*strideasu64) 1 # u64 products and sums of u32 values: no overflow
 d3d9/wgpu/mod.rs::Gpu::draw::arith::(o.dataasu64+offasu64) 1 # u64 products and sums of u32 values: no overflow
 d3d9/wgpu/mod.rs::Gpu::draw::arith::at-backasu32 1 # scratch_from returns an offset of at least min_at = back
-d3d9/wgpu/mod.rs::Gpu::draw::arith::core.hd.len()+nasusize 1 # header and scratch counts below their buffers' sizes (a few MB) plus an instance count of at most 2^23 times strides under 2^16: well inside usize
-d3d9/wgpu/mod.rs::Gpu::draw::arith::core.scratch.len().max(back)+copies+(1<<20) 1 # header and scratch counts below their buffers' sizes (a few MB) plus an instance count of at most 2^23 times strides under 2^16: well inside usize
-d3d9/wgpu/mod.rs::Gpu::draw::arith::didasusize*psasusize 1 # the header index (< 2^16) times a padded stride (< 2^16)
-d3d9/wgpu/mod.rs::Gpu::draw::arith::hd*16+16 1 # header and scratch counts below their buffers' sizes plus an instance count of at most 2^23 times strides under 2^16: well inside usize
-d3d9/wgpu/mod.rs::Gpu::draw::arith::hd*inst_strides.iter().copied().max().unwrap_or(0)asusize 1 # header and scratch counts below their buffers' sizes plus an instance count of at most 2^23 times strides under 2^16: well inside usize
 d3d9/wgpu/mod.rs::Gpu::draw::arith::n-16 1 # under the guard n >= 16 (vertex samplers)
-d3d9/wgpu/mod.rs::Gpu::draw::arith::nasusize*inst_strides.iter().sum::<u32>()asusize 1 # instance count (at most 2^23) times the sum of at most 15 strides under 2^16
 d3d9/wgpu/mod.rs::Gpu::draw::arith::offasu64+lo*strideasu64 1 # u64 of u32 values: no overflow
 d3d9/wgpu/mod.rs::Gpu::draw::arith::s.div_ceil(4)*4 1 # a stream stride: a u16 from the guest stored in a u32
 d3d9/wgpu/mod.rs::Gpu::draw::arith::v.2.div_ceil(4)*4 1 # a stream stride: a u16 from the guest stored in a u32
@@ -4041,5 +4035,3 @@ d3d9/wgsl.rs::vout::arith::n+clip 1 # link and clip counts of at most 3 (LINKS);
 d3d9/wgsl.rs::vout::arith::s.len()-"};\n".len() 1 # link and clip counts of at most 3 (LINKS); the struct text ends with "};\n"
 webgpu/neutral.rs::Core::draw_instances::arith::s.breaks[0]+=1 1 # statistics counters (u64)
 webgpu/neutral.rs::Core::draw_instances::arith::s.calls+=1 1 # statistics counters (u64)
-webgpu/neutral.rs::Core::scratch_from::arith::at+bytes.len() 1 # the scratch length and min_at are below SCRATCH_BYTES plus a header index times a stride: well inside usize
-webgpu/neutral.rs::Core::scratch_from::arith::self.scratch.len().max(min_at).div_ceil(4)*4 1 # the scratch length and min_at are below SCRATCH_BYTES plus a header index times a stride: well inside usize
