@@ -1,0 +1,12 @@
+# win32/winapi/src/wsock32.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/wsock32.rs"
+class = "wine-data/fact"
+scope = "partial"
+functions = ["wsock32 exports forwarded to ws2_32 (marked per item)"]
+licence = "none (interface facts)"
+upstream = ["wine-12.0-rc1 dlls/wsock32/wsock32.spec"]
+introduced_by = ["c9d128fd"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "which wsock32 exports forward to which ws2_32 functions, and the export ordinals, from Wine's wsock32.spec; behaviour tests are clean (tools/wineprobe/ws2_32_nostartup.wine.txt)"

@@ -82,6 +82,7 @@ mod locked_state;
 pub mod memstat;
 pub mod mpr;
 pub mod msacm32;
+pub mod msacm32_adpcm_wine;
 pub mod msimg32;
 pub mod msvcrt;
 pub mod msvfw32;
