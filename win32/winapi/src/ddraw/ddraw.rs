@@ -21,13 +21,71 @@ pub enum DdIface {
     V7 = 3,
 }
 
+/// One word per interface (COM pointers, reference counts), indexed by the interface: the
+/// index is a match on the enum, never a computed slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PerIface<const N: usize>(pub [u32; N]);
+
+impl<const N: usize> Default for PerIface<N> {
+    fn default() -> Self {
+        PerIface([0; N])
+    }
+}
+
+impl<const N: usize> std::ops::Deref for PerIface<N> {
+    type Target = [u32; N];
+    fn deref(&self) -> &[u32; N] {
+        &self.0
+    }
+}
+
+impl PerIface<4> {
+    pub fn at_mut(&mut self, i: DdIface) -> &mut u32 {
+        let [v1, v2, v4, v7] = &mut self.0;
+        match i {
+            DdIface::V1 => v1,
+            DdIface::V2 => v2,
+            DdIface::V4 => v4,
+            DdIface::V7 => v7,
+        }
+    }
+    pub fn at(&self, i: DdIface) -> u32 {
+        let mut c = *self;
+        *c.at_mut(i)
+    }
+    pub fn set(&mut self, i: DdIface, v: u32) {
+        *self.at_mut(i) = v;
+    }
+}
+
+impl PerIface<6> {
+    pub fn at_mut(&mut self, i: SurfIface) -> &mut u32 {
+        let [v1, v2, v3, v4, v7, gamma] = &mut self.0;
+        match i {
+            SurfIface::V1 => v1,
+            SurfIface::V2 => v2,
+            SurfIface::V3 => v3,
+            SurfIface::V4 => v4,
+            SurfIface::V7 => v7,
+            SurfIface::Gamma => gamma,
+        }
+    }
+    pub fn at(&self, i: SurfIface) -> u32 {
+        let mut c = *self;
+        *c.at_mut(i)
+    }
+    pub fn set(&mut self, i: SurfIface, v: u32) {
+        *self.at_mut(i) = v;
+    }
+}
+
 #[derive(Default)]
 pub struct DirectDraw {
     /// Each interface's COM pointer, 0 until it is first handed out (QueryInterface makes it).
-    pub ifaces: [u32; 4],
+    pub ifaces: PerIface<4>,
     /// Each interface's reference count. Wine: ddraw1_AddRef .. ddraw7_AddRef count per
     /// interface (ref1, ref2, ref4, ref7); the object dies when all are 0 (numIfaces).
-    pub refs: [u32; 4],
+    pub refs: PerIface<4>,
     /// SetCooperativeLevel's flags (0: never set; Wine: ddraw->cooperative_level).
     pub cooperative_level: u32,
     /// DDSCL_SETFOCUSWINDOW's window, and the window SetCooperativeLevel was last given.
@@ -119,7 +177,8 @@ pub fn surface_of(this: u32) -> Option<(Rc<RefCell<Surface>>, SurfIface)> {
     let surfaces = state().surf.borrow();
     let surface = surfaces.get(&this)?.clone();
     let i = surface.borrow().ifaces.iter().position(|&a| a == this)?;
-    Some((surface, SurfIface::ALL[i]))
+    let iface = SurfIface::ALL.get(i).copied();
+    Some((surface, iface?))
 }
 
 /// A new COM object for one interface of a surface (its methods' vtable), or None (logged as
@@ -164,12 +223,12 @@ pub fn surface_iface(
     surface: &Rc<RefCell<Surface>>,
     iface: SurfIface,
 ) -> Option<u32> {
-    let have = surface.borrow().ifaces[iface as usize];
+    let have = surface.borrow().ifaces.at(iface);
     if have != 0 {
         return Some(have);
     }
     let addr = new_surface_iface(ctx, iface)?;
-    surface.borrow_mut().ifaces[iface as usize] = addr;
+    surface.borrow_mut().ifaces.set(iface, addr);
     state().surf.borrow_mut().insert(addr, surface.clone());
     Some(addr)
 }
@@ -183,8 +242,8 @@ pub fn surface_addref(this: u32) -> u32 {
     };
     let mut surface = surface.borrow_mut();
     surface.refs = surface.refs.saturating_add(1);
-    let r = surface.iface_refs[iface as usize].saturating_add(1);
-    surface.iface_refs[iface as usize] = r;
+    let r = surface.iface_refs.at(iface).saturating_add(1);
+    surface.iface_refs.set(iface, r);
     r
 }
 
@@ -255,8 +314,8 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
             };
             let mut surface = surface.borrow_mut();
             surface.refs = surface.refs.saturating_sub(1);
-            let r = surface.iface_refs[iface as usize].saturating_sub(1);
-            surface.iface_refs[iface as usize] = r;
+            let r = surface.iface_refs.at(iface).saturating_sub(1);
+            surface.iface_refs.set(iface, r);
             (surface.refs, r)
         };
         result.get_or_insert(iface_left);
@@ -267,7 +326,7 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
             break;
         };
         let mut surface = surface.borrow_mut();
-        for a in surface.ifaces {
+        for a in surface.ifaces.0 {
             if a != 0 {
                 state().surf.borrow_mut().remove(&a);
             }
@@ -481,7 +540,7 @@ pub fn create_surface_chain(
     let (mode_w, mode_h, mode_bpp) = mode;
     if !desc.dwFlags.contains(DDSD::PIXELFORMAT) {
         desc.dwFlags.insert(DDSD::PIXELFORMAT);
-        desc.ddpfPixelFormat = crate::ddraw::pixel_format(mode_bpp * 8);
+        desc.ddpfPixelFormat = crate::ddraw::pixel_format(mode_bpp.saturating_mul(8));
     }
     if !desc.dwFlags.contains(DDSD::WIDTH) || !desc.dwFlags.contains(DDSD::HEIGHT) {
         if !has(&desc, DDSCAPS::PRIMARYSURFACE) {
@@ -512,7 +571,8 @@ pub fn create_surface_chain(
                 } else {
                     desc.dwWidth.min(desc.dwHeight)
                 };
-                desc.dwMipMapCount_dwRefreshRate_dwSrcVBHandle = side.ilog2() + 1;
+                desc.dwMipMapCount_dwRefreshRate_dwSrcVBHandle =
+                    side.checked_ilog2().map_or(1, |l| l.saturating_add(1));
             }
         } else {
             desc.dwMipMapCount_dwRefreshRate_dwSrcVBHandle = 1;
@@ -710,7 +770,7 @@ pub fn create_surface_chain(
             d.lPitch_dwLinearSize = w.saturating_mul(bytes_per_pixel);
             d.dwFlags.remove(DDSD::LPSURFACE);
             d.lpSurface = 0;
-            d.dwMipMapCount_dwRefreshRate_dwSrcVBHandle = levels - j;
+            d.dwMipMapCount_dwRefreshRate_dwSrcVBHandle = levels.saturating_sub(j);
             d.ddsCaps.dwCaps2 |= DDSCAPS2_MIPMAPSUBLEVEL;
             m.desc = d;
             m.dd_version = version;
@@ -757,10 +817,10 @@ impl DirectDraw {
             // live in guest memory with nothing to show them on.
             None => Target::None,
         };
-        let mut ifaces = [0; 6];
-        ifaces[params.iface as usize] = addr;
-        let mut iface_refs = [0; 6];
-        iface_refs[params.iface as usize] = 1;
+        let mut ifaces = PerIface::<6>::default();
+        ifaces.set(params.iface, addr);
+        let mut iface_refs = PerIface::<6>::default();
+        iface_refs.set(params.iface, 1);
         static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let surf = Rc::new(RefCell::new(Surface {
             addr,
@@ -776,8 +836,10 @@ impl DirectDraw {
                 dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PIXELFORMAT | DDSD::CAPS | DDSD::PITCH,
                 dwWidth: params.width,
                 dwHeight: params.height,
-                lPitch_dwLinearSize: params.width * params.bytes_per_pixel,
-                ddpfPixelFormat: crate::ddraw::pixel_format(params.bytes_per_pixel * 8),
+                lPitch_dwLinearSize: params.width.saturating_mul(params.bytes_per_pixel),
+                ddpfPixelFormat: crate::ddraw::pixel_format(
+                    params.bytes_per_pixel.saturating_mul(8),
+                ),
                 ..Default::default()
             },
             holder: None,
@@ -844,9 +906,9 @@ pub struct Surface {
     pub refs: u32,
     /// Each interface's COM pointer (SurfIface order), 0 until handed out; `addr` is the one
     /// the surface was created as.
-    pub ifaces: [u32; 6],
+    pub ifaces: PerIface<6>,
     /// Each interface's own reference count (Wine: ref1 .. ref7); `refs` is their sum.
-    pub iface_refs: [u32; 6],
+    pub iface_refs: PerIface<6>,
     /// SetGammaRamp's ramp (768 words: red, green, blue), None for the identity.
     pub gamma: Option<Vec<u16>>,
     /// The interface the surface was created as (Wine: surface->version).
@@ -996,23 +1058,41 @@ impl Surface {
                     let bits = (mask >> shift).count_ones();
                     let x = (v & mask) >> shift;
                     if bits >= 8 {
-                        (x >> (bits - 8)) as u8
+                        (x >> bits.saturating_sub(8)) as u8
                     } else {
                         // Replicate the high bits into the low ones so full scale stays full.
-                        let mut out = x << (8 - bits);
+                        let mut out = x << 8u32.saturating_sub(bits);
                         let mut have = bits;
                         while have < 8 {
                             out |= out >> have;
-                            have *= 2;
+                            have = have.saturating_mul(2);
                         }
                         out as u8
                     }
                 };
-                let mut buf = Vec::with_capacity(pixels.len() / bpp * 4);
-                for p in pixels.chunks_exact(bpp) {
-                    let mut b = [0u8; 4];
-                    b[..bpp].copy_from_slice(p);
-                    let v = u32::from_le_bytes(b);
+                // bpp is 2, 3 or 4 here (1 is the palette's arm above).
+                let values: Vec<u32> = match bpp {
+                    2 => pixels
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&[a, b]| u32::from_le_bytes([a, b, 0, 0]))
+                        .collect(),
+                    3 => pixels
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .map(|&[a, b, c]| u32::from_le_bytes([a, b, c, 0]))
+                        .collect(),
+                    _ => pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&p| u32::from_le_bytes(p))
+                        .collect(),
+                };
+                let mut buf = Vec::with_capacity(values.len().saturating_mul(4));
+                for v in values {
                     buf.push(chan(pf.dwRBitMask, v));
                     buf.push(chan(pf.dwGBitMask, v));
                     buf.push(chan(pf.dwBBitMask, v));
@@ -1215,7 +1295,7 @@ pub fn release_dc(ctx: &mut Context, this: u32, hdc: gdi32::HDC) -> DD {
     let Some(at) = dcs.iter().position(|&(s, _)| s == key) else {
         return DD::ERR_NODC;
     };
-    if dcs[at].1 != hdc {
+    if dcs.get(at).is_some_and(|&(_, d)| d != hdc) {
         return DD::D3DERR_INVALIDCALL;
     }
     dcs.remove(at);
@@ -1420,8 +1500,8 @@ fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: 
         initialized: true,
         ..Default::default()
     };
-    dd.ifaces[iface as usize] = addr;
-    dd.refs[iface as usize] = 1;
+    dd.ifaces.set(iface, addr);
+    dd.refs.set(iface, 1);
     *ddraw = Some(dd);
 
     ctx.memory.write(lplpDD, addr);
@@ -1457,12 +1537,12 @@ fn new_ddraw_iface(ctx: &mut Context, iface: DdIface) -> Option<u32> {
 
 /// The live DirectDraw object's interface `iface`, made on first use.
 pub fn ddraw_iface(ctx: &mut Context, iface: DdIface) -> Option<u32> {
-    let have = state().ddraw.borrow().as_ref()?.ifaces[iface as usize];
+    let have = state().ddraw.borrow().as_ref()?.ifaces.at(iface);
     if have != 0 {
         return Some(have);
     }
     let addr = new_ddraw_iface(ctx, iface)?;
-    state().ddraw.borrow_mut().as_mut()?.ifaces[iface as usize] = addr;
+    state().ddraw.borrow_mut().as_mut()?.ifaces.set(iface, addr);
     Some(addr)
 }
 
@@ -1474,7 +1554,9 @@ pub fn ddraw_iface_of(this: u32) -> Option<DdIface> {
         .ifaces
         .iter()
         .position(|&a| a != 0 && a == this)?;
-    Some([DdIface::V1, DdIface::V2, DdIface::V4, DdIface::V7][i])
+    [DdIface::V1, DdIface::V2, DdIface::V4, DdIface::V7]
+        .get(i)
+        .copied()
 }
 
 /// IDirectDraw*::AddRef. Wine: dlls/ddraw/ddraw.c ddraw1_AddRef .. ddraw7_AddRef: the
@@ -1486,7 +1568,7 @@ pub fn ddraw_addref(this: u32) -> u32 {
     };
     let mut dd = state().ddraw.borrow_mut();
     let Some(dd) = dd.as_mut() else { return 0 };
-    let r = &mut dd.refs[iface as usize];
+    let r = dd.refs.at_mut(iface);
     *r = r.saturating_add(1);
     *r
 }
@@ -1502,7 +1584,7 @@ pub fn ddraw_release(this: u32) -> u32 {
     };
     let mut slot = state().ddraw.borrow_mut();
     let Some(dd) = slot.as_mut() else { return 0 };
-    let r = &mut dd.refs[iface as usize];
+    let r = dd.refs.at_mut(iface);
     *r = r.saturating_sub(1);
     let left = *r;
     if dd.refs.iter().all(|&r| r == 0) {
@@ -1644,7 +1726,7 @@ pub fn ddraw_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32) 
         .ddraw
         .borrow()
         .as_ref()
-        .map_or(0, |dd| dd.ifaces[want as usize]);
+        .map_or(0, |dd| dd.ifaces.at(want));
     let addr = if have != 0 {
         have
     } else {
@@ -1653,7 +1735,7 @@ pub fn ddraw_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32) 
             return DD::E_NOINTERFACE;
         };
         if let Some(dd) = state().ddraw.borrow_mut().as_mut() {
-            dd.ifaces[want as usize] = addr;
+            dd.ifaces.set(want, addr);
         }
         addr
     };

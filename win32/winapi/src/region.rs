@@ -55,8 +55,7 @@ fn combine_spans(a: &[(i32, i32)], b: &[(i32, i32)], op: RgnOp) -> Vec<(i32, i32
     xs.dedup();
     let inside = |s: &[(i32, i32)], x: i32| s.iter().any(|&(l, r)| l <= x && x < r);
     let mut out = Vec::new();
-    for w in xs.windows(2) {
-        let (x0, x1) = (w[0], w[1]);
+    for (&x0, &x1) in xs.iter().zip(xs.iter().skip(1)) {
         let (ia, ib) = (inside(a, x0), inside(b, x0));
         let keep = match op {
             RgnOp::And => ia && ib,
@@ -110,8 +109,7 @@ impl Region {
         ys.sort();
         ys.dedup();
         let mut bands: Vec<(i32, i32, Vec<(i32, i32)>)> = Vec::new();
-        for w in ys.windows(2) {
-            let (y0, y1) = (w[0], w[1]);
+        for (&y0, &y1) in ys.iter().zip(ys.iter().skip(1)) {
             let spans = combine_spans(&spans_at(&a, y0, y1), &spans_at(&b, y0, y1), op);
             if spans.is_empty() {
                 continue;
@@ -182,7 +180,7 @@ impl Region {
     /// nRgnSize, rcBound) and the rectangles. Wine: dlls/win32u/region.c NtGdiGetRegionData
     /// (nRgnSize is the rectangles' bytes).
     pub fn rgndata(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32 + 16 * self.rects.len());
+        let mut out = Vec::with_capacity(self.rects.len().saturating_mul(16).saturating_add(32));
         let n = self.rects.len() as u32;
         out.extend_from_slice(&32u32.to_le_bytes());
         out.extend_from_slice(&1u32.to_le_bytes()); // RDH_RECTANGLES
@@ -206,8 +204,9 @@ impl Region {
     /// type"; nCount rectangles follow at Buffer, offset 32).
     pub fn from_rgndata(bytes: &[u8]) -> Option<Region> {
         let word = |i: usize| -> Option<u32> {
+            let at = i.checked_mul(4)?;
             Some(u32::from_le_bytes(
-                bytes.get(i * 4..i * 4 + 4)?.try_into().ok()?,
+                bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
             ))
         };
         if word(0)? < 32 {
@@ -219,12 +218,13 @@ impl Region {
         let n = word(2)? as usize;
         let mut rects = Vec::with_capacity(n.min(4096));
         for k in 0..n {
-            let at = 8 + k * 4;
+            let at = k.checked_mul(4)?.checked_add(8)?;
+            let w = |i: usize| word(at.checked_add(i)?);
             rects.push(RECT {
-                left: word(at)? as i32,
-                top: word(at + 1)? as i32,
-                right: word(at + 2)? as i32,
-                bottom: word(at + 3)? as i32,
+                left: w(0)? as i32,
+                top: w(1)? as i32,
+                right: w(2)? as i32,
+                bottom: w(3)? as i32,
             });
         }
         Some(Region::from_rects(&rects))

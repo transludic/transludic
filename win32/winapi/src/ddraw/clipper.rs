@@ -199,7 +199,7 @@ pub mod IDirectDrawClipper {
         let data = region.rgndata();
         let Some(have) = crate::guest::bytes(&ctx.memory, lpdwSize, 4)
             .filter(|_| lpdwSize != 0)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .map(crate::ddraw::methods::le32)
         else {
             crate::guest::bad_pointer("IDirectDrawClipper::GetClipList", lpdwSize);
             return DD::ERR_INVALIDPARAMS;
@@ -278,7 +278,7 @@ pub mod IDirectDrawClipper {
             None
         } else {
             let count = crate::guest::bytes(&ctx.memory, lpClipList.wrapping_add(8), 4)
-                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+                .map(|b| crate::ddraw::methods::le32(b) as usize);
             let data = count.and_then(|n| {
                 crate::guest::bytes(
                     &ctx.memory,

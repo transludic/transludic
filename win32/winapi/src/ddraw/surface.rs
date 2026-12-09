@@ -136,9 +136,9 @@ pub fn get_pixel_format(ctx: &mut Context, this: u32, out: u32) -> DD {
 /// zero the rest of the caller's to_size, and keep its dwSize.
 fn copy_by_size(ctx: &mut Context, to: u32, to_size: u32, from: &[u8]) {
     let n = (to_size as usize).min(from.len());
-    let mut buf = from[..n].to_vec();
-    if buf.len() >= 4 {
-        buf[..4].copy_from_slice(&to_size.to_le_bytes());
+    let mut buf = from.get(..n).unwrap_or(from).to_vec();
+    for (d, s) in buf.iter_mut().zip(to_size.to_le_bytes()) {
+        *d = s;
     }
     crate::guest::write_bytes(&mut ctx.memory, to, &buf);
 }
@@ -250,7 +250,11 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     }
     sb.locked = true;
     let base = sb.lock(&mut ctx.memory);
-    let offset = r.map_or(0, |r| r.top as u32 * pitch + r.left as u32 * bpp);
+    let offset = r.map_or(0, |r| {
+        (r.top as u32)
+            .wrapping_mul(pitch)
+            .wrapping_add((r.left as u32).wrapping_mul(bpp))
+    });
     let mut desc = sb.desc.clone();
     drop(sb);
     desc.lpSurface = base.wrapping_add(offset);
@@ -674,11 +678,7 @@ pub fn set_private_data(
     }
     let old = s.borrow_mut().private.insert(tag, (unk, bytes));
     if let Some((true, old)) = old {
-        com_call(
-            ctx,
-            u32::from_le_bytes([old[0], old[1], old[2], old[3]]),
-            true,
-        );
+        com_call(ctx, crate::ddraw::methods::le32(&old), true);
     }
     DD::OK
 }
@@ -728,11 +728,7 @@ pub fn free_private_data(ctx: &mut Context, this: u32, tag: u32) -> DD {
         return DD::ERR_NOTFOUND;
     };
     if unk {
-        com_call(
-            ctx,
-            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            true,
-        );
+        com_call(ctx, crate::ddraw::methods::le32(&bytes), true);
     }
     DD::OK
 }
@@ -741,11 +737,7 @@ pub fn free_private_data(ctx: &mut Context, this: u32, tag: u32) -> DD {
 pub fn drop_private_data(ctx: &mut Context, entries: Vec<(bool, Vec<u8>)>) {
     for (unk, bytes) in entries {
         if unk && bytes.len() >= 4 {
-            com_call(
-                ctx,
-                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-                true,
-            );
+            com_call(ctx, crate::ddraw::methods::le32(&bytes), true);
         }
     }
 }
@@ -910,8 +902,8 @@ pub fn set_overlay_position(this: u32, x: i32, y: i32) -> DD {
     }
     let mut o = s.overlay.take().unwrap_or_default();
     let (w, h) = (
-        o.dst_rect.right - o.dst_rect.left,
-        o.dst_rect.bottom - o.dst_rect.top,
+        o.dst_rect.right.wrapping_sub(o.dst_rect.left),
+        o.dst_rect.bottom.wrapping_sub(o.dst_rect.top),
     );
     o.dst_rect = RECT {
         left: x,
@@ -1109,7 +1101,7 @@ pub fn blt(
     // ddckDestColorkey (84), ddckSrcColorkey (92).
     let fx_word = |ctx: &Context, off: u32| {
         if fx != 0 {
-            get_u32(ctx, fx + off)
+            get_u32(ctx, fx.wrapping_add(off))
         } else {
             None
         }
@@ -1259,13 +1251,22 @@ pub fn blt(
         };
         // The source part this piece of the destination shows (Wine scales by the rectangles'
         // ratio, truncating).
-        let sx = (sr.right - sr.left) as f32 / (drect.right - drect.left) as f32;
-        let sy = (sr.bottom - sr.top) as f32 / (drect.bottom - drect.top) as f32;
+        let span = |a: i32, b: i32| b.wrapping_sub(a) as f32;
+        let sx = span(sr.left, sr.right) / span(drect.left, drect.right);
+        let sy = span(sr.top, sr.bottom) / span(drect.top, drect.bottom);
         let sub = RECT {
-            left: sr.left + ((piece.left - drect.left) as f32 * sx) as i32,
-            top: sr.top + ((piece.top - drect.top) as f32 * sy) as i32,
-            right: sr.right - ((drect.right - piece.right) as f32 * sx) as i32,
-            bottom: sr.bottom - ((drect.bottom - piece.bottom) as f32 * sy) as i32,
+            left: sr
+                .left
+                .saturating_add((span(drect.left, piece.left) * sx) as i32),
+            top: sr
+                .top
+                .saturating_add((span(drect.top, piece.top) * sy) as i32),
+            right: sr
+                .right
+                .saturating_sub((span(piece.right, drect.right) * sx) as i32),
+            bottom: sr
+                .bottom
+                .saturating_sub((span(piece.bottom, drect.bottom) * sy) as i32),
         };
         if let Err(e) = stretch(ctx, s, sub, &dst, piece, src_key, dst_key, ddfx) {
             return e;
@@ -1305,7 +1306,7 @@ pub fn blt_fast(
         sr.right.wrapping_sub(sr.left) as u32,
         sr.bottom.wrapping_sub(sr.top) as u32,
     );
-    if sw > dw || x > dw - sw || sh > dh || y > dh - sh {
+    if sw > dw || x > dw.saturating_sub(sw) || sh > dh || y > dh.saturating_sub(sh) {
         return DD::ERR_INVALIDRECT;
     }
     if dst.borrow().clipper.is_some() {
@@ -1314,8 +1315,8 @@ pub fn blt_fast(
     let dr = RECT {
         left: x as i32,
         top: y as i32,
-        right: (x + sw) as i32,
-        bottom: (y + sh) as i32,
+        right: x.saturating_add(sw) as i32,
+        bottom: y.saturating_add(sh) as i32,
     };
     if sr.left < 0
         || sr.top < 0
@@ -1349,7 +1350,11 @@ pub fn blt_fast(
 /// Read pixel `i` (bpp bytes) of a row.
 fn px(row: &[u8], i: usize, bpp: usize) -> u32 {
     let mut b = [0u8; 4];
-    b[..bpp].copy_from_slice(&row[i * bpp..i * bpp + bpp]);
+    let at = i.saturating_mul(bpp);
+    let pixel = row.get(at..at.saturating_add(bpp)).unwrap_or_default();
+    for (d, s) in b.iter_mut().zip(pixel) {
+        *d = *s;
+    }
     u32::from_le_bytes(b)
 }
 
@@ -1364,15 +1369,18 @@ fn fill_rect(ctx: &mut Context, dst: &SurfRc, rect: RECT, color: u32) {
     }
     let base = d.lock(&mut ctx.memory);
     let stride = d.stride() as usize;
-    let bytes = &color.to_le_bytes()[..bpp];
-    let row: Vec<u8> = bytes
+    let color = color.to_le_bytes();
+    let row: Vec<u8> = color
         .iter()
+        .take(bpp)
         .copied()
         .cycle()
-        .take((r.right - r.left) as usize * bpp)
+        .take((r.right.wrapping_sub(r.left) as usize).saturating_mul(bpp))
         .collect();
     for y in r.top..r.bottom {
-        let at = base as usize + y as usize * stride + r.left as usize * bpp;
+        let at = (base as usize)
+            .wrapping_add((y as usize).wrapping_mul(stride))
+            .wrapping_add((r.left as usize).wrapping_mul(bpp));
         if !crate::guest::write_bytes(&mut ctx.memory, at as u32, &row) {
             return;
         }
@@ -1398,20 +1406,32 @@ fn stretch(
 ) -> Result<(), DD> {
     const DDBLTFX_MIRRORLEFTRIGHT: u32 = 0x2;
     const DDBLTFX_MIRRORUPDOWN: u32 = 0x4;
-    let (sw, sh) = (sr.right - sr.left, sr.bottom - sr.top);
-    let (dw, dh) = (dr.right - dr.left, dr.bottom - dr.top);
+    let (sw, sh) = (
+        sr.right.wrapping_sub(sr.left),
+        sr.bottom.wrapping_sub(sr.top),
+    );
+    let (dw, dh) = (
+        dr.right.wrapping_sub(dr.left),
+        dr.bottom.wrapping_sub(dr.top),
+    );
     if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
         return Ok(());
     }
+    // All four are positive from here: as usize, and every offset below wraps or saturates (a
+    // bad one fails the guest memory lookup instead).
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
     let (src_bytes, bpp, src_fmt) = {
         let mut s = src.borrow_mut();
         let bpp = s.bytes_per_pixel as usize;
         let base = s.lock(&mut ctx.memory);
         let stride = s.stride() as usize;
-        let mut rows = Vec::with_capacity(sw as usize * sh as usize * bpp);
+        let mut rows = Vec::with_capacity(sw.saturating_mul(sh).saturating_mul(bpp));
         for y in sr.top..sr.bottom {
-            let at = base as usize + y as usize * stride + sr.left as usize * bpp;
-            let Some(b) = crate::guest::bytes(&ctx.memory, at as u32, sw as usize * bpp) else {
+            let at = (base as usize)
+                .wrapping_add((y as usize).wrapping_mul(stride))
+                .wrapping_add((sr.left as usize).wrapping_mul(bpp));
+            let Some(b) = crate::guest::bytes(&ctx.memory, at as u32, sw.saturating_mul(bpp))
+            else {
                 return Ok(());
             };
             rows.extend_from_slice(b);
@@ -1437,22 +1457,28 @@ fn stretch(
     }
     let base = d.lock(&mut ctx.memory) as usize;
     let stride = d.stride() as usize;
-    let src_row_bytes = sw as usize * bpp;
+    let src_row_bytes = sw.saturating_mul(bpp);
     for y in 0..dh {
-        let mut sy = (y as i64 * sh as i64 / dh as i64) as usize;
+        let mut sy = y.saturating_mul(sh).checked_div(dh).unwrap_or(0);
         if ddfx & DDBLTFX_MIRRORUPDOWN != 0 {
-            sy = sh as usize - 1 - sy;
+            sy = sh.saturating_sub(1).saturating_sub(sy);
         }
-        let srow = &src_bytes[sy * src_row_bytes..][..src_row_bytes];
-        let at = base + (dr.top + y) as usize * stride + dr.left as usize * bpp;
-        let Some(drow) = crate::guest::bytes_mut(&mut ctx.memory, at as u32, dw as usize * bpp)
+        let row_at = sy.saturating_mul(src_row_bytes);
+        let Some(srow) = src_bytes.get(row_at..row_at.saturating_add(src_row_bytes)) else {
+            continue;
+        };
+        let at = base
+            .wrapping_add((dr.top as usize).wrapping_add(y).wrapping_mul(stride))
+            .wrapping_add((dr.left as usize).wrapping_mul(bpp));
+        let Some(drow) =
+            crate::guest::bytes_mut(&mut ctx.memory, at as u32, dw.saturating_mul(bpp))
         else {
             continue;
         };
-        for x in 0..dw as usize {
-            let mut sx = x * sw as usize / dw as usize;
+        for x in 0..dw {
+            let mut sx = x.saturating_mul(sw).checked_div(dw).unwrap_or(0);
             if ddfx & DDBLTFX_MIRRORLEFTRIGHT != 0 {
-                sx = sw as usize - 1 - sx;
+                sx = sw.saturating_sub(1).saturating_sub(sx);
             }
             let v = px(srow, sx, bpp);
             if src_key.is_some_and(|k| k.matches(v)) {
@@ -1463,7 +1489,12 @@ fn stretch(
                     continue;
                 }
             }
-            drow[x * bpp..x * bpp + bpp].copy_from_slice(&v.to_le_bytes()[..bpp]);
+            let at = x.saturating_mul(bpp);
+            if let Some(to) = drow.get_mut(at..at.saturating_add(bpp)) {
+                for (d, s) in to.iter_mut().zip(v.to_le_bytes()) {
+                    *d = s;
+                }
+            }
         }
     }
     Ok(())
@@ -1518,20 +1549,23 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
             None => return DD::ERR_NOTFLIPPABLE,
         }
     } else {
-        chain.len() - 1
+        chain.len().saturating_sub(1)
     };
     if target != 0 {
         // An override swaps the front buffer's pixels with that surface's only (Wine: the
         // src_impl branch, one ddraw_texture_rename_to each way).
-        let (front, other) = (chain[0].borrow().pixels, chain[stop].borrow().pixels);
-        chain[0].borrow_mut().pixels = other;
-        chain[stop].borrow_mut().pixels = front;
+        if let (Some(front), Some(other)) = (chain.first(), chain.get(stop)) {
+            let (a, b) = (front.borrow().pixels, other.borrow().pixels);
+            front.borrow_mut().pixels = b;
+            other.borrow_mut().pixels = a;
+        }
     } else {
         // Rotate the pixels: front <- chain[1] <- ... <- chain[stop] <- old front (Wine's
         // ddraw_texture_rename_to walk around the ring).
-        let pixels: Vec<Option<u32>> = chain[..=stop].iter().map(|c| c.borrow().pixels).collect();
-        for (i, c) in chain[..=stop].iter().enumerate() {
-            c.borrow_mut().pixels = pixels[(i + 1) % (stop + 1)];
+        let ring = chain.get(..=stop).unwrap_or(&chain);
+        let pixels: Vec<Option<u32>> = ring.iter().map(|c| c.borrow().pixels).collect();
+        for (c, p) in ring.iter().zip(pixels.iter().cycle().skip(1)) {
+            c.borrow_mut().pixels = *p;
         }
     }
     s.borrow_mut().present(&mut ctx.memory);
@@ -1626,7 +1660,9 @@ pub fn get_gamma_ramp(ctx: &mut Context, this: u32, ramp: u32) -> DD {
     }
     let words: Vec<u16> = match &s.gamma {
         Some(g) => g.clone(),
-        None => (0..768u32).map(|i| ((i % 256) * 257) as u16).collect(),
+        None => (0..3)
+            .flat_map(|_| (0..=255u8).map(|v| u16::from_le_bytes([v, v])))
+            .collect(),
     };
     if !crate::guest::write_bytes(&mut ctx.memory, ramp, words.as_bytes()) {
         crate::guest::bad_pointer("IDirectDrawGammaControl::GetGammaRamp", ramp);
@@ -1653,7 +1689,7 @@ pub fn set_gamma_ramp(ctx: &mut Context, this: u32, ramp: u32) -> DD {
     };
     let words = bytes
         .chunks_exact(2)
-        .map(|w| u16::from_le_bytes([w[0], w[1]]))
+        .map(|w| w.try_into().map_or(0, u16::from_le_bytes))
         .collect();
     crate::faked::faked!(
         "ddraw",

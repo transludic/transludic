@@ -54,23 +54,27 @@ impl Palette {
     /// flags stay).
     fn set(&mut self, start: usize, count: usize, src: &[u8]) {
         if self.flags & DDPCAPS_8BITENTRIES != 0 {
-            for (i, &b) in src.iter().take(count).enumerate() {
-                self.entries[start + i].peRed = b;
+            let to = self.entries.iter_mut().skip(start).take(count);
+            for (e, &b) in to.zip(src) {
+                e.peRed = b;
             }
         } else {
-            for (i, e) in src.chunks_exact(4).take(count).enumerate() {
-                self.entries[start + i] = PALETTEENTRY {
-                    peRed: e[0],
-                    peGreen: e[1],
-                    peBlue: e[2],
-                    peFlags: e[3],
+            let to = self.entries.iter_mut().skip(start).take(count);
+            for (e, &[r, g, b, f]) in to.zip(src.as_chunks::<4>().0) {
+                *e = PALETTEENTRY {
+                    peRed: r,
+                    peGreen: g,
+                    peBlue: b,
+                    peFlags: f,
                 };
             }
             if self.flags & DDPCAPS_ALLOW256 == 0 && self.entries.len() == 256 {
-                let e = &mut self.entries[0];
-                (e.peRed, e.peGreen, e.peBlue) = (0, 0, 0);
-                let e = &mut self.entries[255];
-                (e.peRed, e.peGreen, e.peBlue) = (255, 255, 255);
+                if let Some(e) = self.entries.first_mut() {
+                    (e.peRed, e.peGreen, e.peBlue) = (0, 0, 0);
+                }
+                if let Some(e) = self.entries.last_mut() {
+                    (e.peRed, e.peGreen, e.peBlue) = (255, 255, 255);
+                }
             }
         }
     }
@@ -285,12 +289,18 @@ pub mod IDirectDrawPalette {
             return DD::D3DERR_INVALIDCALL;
         }
         let bytes: Vec<u8> = if p.flags & DDPCAPS_8BITENTRIES != 0 {
-            p.entries[start..start + count]
+            p.entries
                 .iter()
+                .skip(start)
+                .take(count)
                 .map(|e| e.peRed)
                 .collect()
         } else {
-            p.entries[start..start + count].as_bytes().to_vec()
+            p.entries
+                .get(start..start.saturating_add(count))
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec()
         };
         if !crate::guest::write_bytes(&mut ctx.memory, lpEntries, &bytes) {
             crate::guest::bad_pointer("IDirectDrawPalette::GetEntries", lpEntries);
@@ -336,7 +346,7 @@ pub mod IDirectDrawPalette {
         };
         let size = palette.borrow().entries.len();
         let start = (dwStartingEntry as usize).min(size);
-        let count = (dwCount as usize).min(size - start);
+        let count = (dwCount as usize).min(size.saturating_sub(start));
         let len = palette.borrow().entry_bytes(count);
         let Some(src) = crate::guest::bytes(&ctx.memory, lpEntries, len)
             .filter(|_| lpEntries >= 0x1000)

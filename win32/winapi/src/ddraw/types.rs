@@ -539,7 +539,7 @@ impl DDSURFACEDESC2 {
         let f = i.dwFlags;
         let mut o = DDSURFACEDESC2 {
             dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
-            dwFlags: f - DDSD::ZBUFFERBITDEPTH,
+            dwFlags: f.difference(DDSD::ZBUFFERBITDEPTH),
             ..Default::default()
         };
         if f.contains(DDSD::WIDTH) {
@@ -562,7 +562,7 @@ impl DDSURFACEDESC2 {
                 dwGBitMask: if depth == 0 || depth >= 32 {
                     !0
                 } else {
-                    !0u32 >> (32 - depth)
+                    !0u32 >> 32u32.wrapping_sub(depth)
                 },
                 ..Default::default()
             };

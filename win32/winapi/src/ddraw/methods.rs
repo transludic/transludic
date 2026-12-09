@@ -41,7 +41,23 @@ pub fn put_u32(ctx: &mut Context, call: &str, addr: u32, v: u32) -> bool {
 
 pub fn get_u32(ctx: &Context, addr: u32) -> Option<u32> {
     let b = crate::guest::bytes(&ctx.memory, addr, 4).filter(|_| addr != 0)?;
-    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    Some(le32(b))
+}
+
+/// Write `v` little-endian at `off` in `buf` (nothing past its end).
+pub fn put_le(buf: &mut [u8], off: usize, v: &[u8]) {
+    if let Some(to) = buf.get_mut(off..off.saturating_add(v.len())) {
+        for (d, s) in to.iter_mut().zip(v) {
+            *d = *s;
+        }
+    }
+}
+
+/// The little-endian u32 at the start of `b` (0 when it is shorter than 4 bytes).
+pub fn le32(b: &[u8]) -> u32 {
+    b.get(..4)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
 }
 
 /// The caller's surface description as a DDSURFACEDESC2: read as one for IDirectDraw4/7,
@@ -115,9 +131,14 @@ pub fn initialize(this: u32) -> DD {
 /// by the performance counter; (scan line, in vertical blank).
 fn raster_status(height: u32) -> (u32, bool) {
     let ns = crate::idle::clock_ns();
-    let frame_ns = 1_000_000_000u64 / 60;
-    let line_ns = (frame_ns / (height as u64 + 20)).max(1);
-    let line = ((ns % frame_ns) / line_ns) as u32;
+    const FRAME_NS: u64 = 16_666_666; // 1e9 / 60
+    let line_ns = FRAME_NS
+        .checked_div((height as u64).saturating_add(20))
+        .unwrap_or(1)
+        .max(1);
+    let line = (ns.checked_rem(FRAME_NS).unwrap_or(0))
+        .checked_div(line_ns)
+        .unwrap_or(0) as u32;
     if line < height {
         (line, false)
     } else {
@@ -350,7 +371,7 @@ pub fn get_caps(ctx: &mut Context, this: u32, driver: u32, hel: u32) -> DD {
     // dwAlignBoundaryDest, dwAlignSizeDest, dwAlignStrideAlign (offset 0x60), dwRops[8],
     // ddsOldCaps (0x84) ...; ddsCaps (DDSCAPS2) is at 0x16c in the DX7 layout.
     let mut caps = [0u8; 380];
-    let mut put = |off: usize, v: u32| caps[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    let mut put = |off: usize, v: u32| put_le(&mut caps, off, &v.to_le_bytes());
     put(0, 380);
     put(
         4,
@@ -392,8 +413,8 @@ pub fn get_caps(ctx: &mut Context, this: u32, driver: u32, hel: u32) -> DD {
         // Wine: ddraw_private.h DD_STRUCT_COPY_BYSIZE: copies min(sizes) and keeps the
         // caller's dwSize.
         let n = (size as usize).min(caps.len());
-        if n > 4 {
-            crate::guest::write_bytes(&mut ctx.memory, p + 4, &caps[4..n]);
+        if let Some(rest) = caps.get(4..n) {
+            crate::guest::write_bytes(&mut ctx.memory, p.wrapping_add(4), rest);
         }
     }
     DD::OK
@@ -411,8 +432,8 @@ pub fn get_device_identifier(ctx: &mut Context, this: u32, id: u32, _flags: u32)
         return DD::ERR_INVALIDOBJECT;
     };
     let mut buf = [0u8; 1068];
-    buf[..16].copy_from_slice(b"theseus_d3d9.dll");
-    buf[512..512 + 18].copy_from_slice(b"Theseus Direct3D 9");
+    put_le(&mut buf, 0, b"theseus_d3d9.dll");
+    put_le(&mut buf, 512, b"Theseus Direct3D 9");
     // liDriverVersion 6.14.10.6000; VendorId, DeviceId (GeForce 7800 GTX), SubSysId, Revision;
     // the device GUID; WHQL level 1.
     let words: [(usize, u32); 11] = [
@@ -429,10 +450,10 @@ pub fn get_device_identifier(ctx: &mut Context, this: u32, id: u32, _flags: u32)
         (1064, 1),
     ];
     for (off, v) in words {
-        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        put_le(&mut buf, off, &v.to_le_bytes());
     }
     let len = if iface == DdIface::V4 { 1064 } else { 1068 };
-    if !crate::guest::write_bytes(&mut ctx.memory, id, &buf[..len]) {
+    if !crate::guest::write_bytes(&mut ctx.memory, id, buf.get(..len).unwrap_or(&buf)) {
         crate::guest::bad_pointer("IDirectDraw::GetDeviceIdentifier", id);
         return DD::ERR_INVALIDPARAMS;
     }
@@ -536,7 +557,7 @@ pub fn enum_display_modes(
                     | DDSD::REFRESHRATE,
                 dwWidth: width,
                 dwHeight: height,
-                lPitch_dwLinearSize: ((bpp / 8) * width + 3) & !3,
+                lPitch_dwLinearSize: ((bpp >> 3).saturating_mul(width).saturating_add(3)) & !3,
                 dwMipMapCount_dwRefreshRate_dwSrcVBHandle: if flags & DDEDM_REFRESHRATES != 0 {
                     refresh
                 } else {
@@ -649,7 +670,9 @@ fn match_surface_desc(want: &DDSURFACEDESC2, have: &DDSURFACEDESC2) -> bool {
         (0x4, 12, 4),       // WIDTH
     ];
     for &(flag, off, size) in FIELDS {
-        if wf & flag != 0 && wb[off..off + size] != hb[off..off + size] {
+        if wf & flag != 0
+            && wb.get(off..off.saturating_add(size)) != hb.get(off..off.saturating_add(size))
+        {
             return false;
         }
     }
@@ -947,7 +970,7 @@ pub fn get_display_mode(ctx: &mut Context, this: u32, out: u32) -> DD {
     let Some((w, h, bpp)) = state().get_ddraw(this).map(|dd| dd.display_mode()) else {
         return DD::ERR_INVALIDOBJECT;
     };
-    let pf = crate::ddraw::pixel_format(bpp * 8);
+    let pf = crate::ddraw::pixel_format(bpp.saturating_mul(8));
     let desc = DDSURFACEDESC2 {
         dwSize: if iface == DdIface::V1 || iface == DdIface::V2 {
             d1
@@ -957,12 +980,13 @@ pub fn get_display_mode(ctx: &mut Context, this: u32, out: u32) -> DD {
         dwFlags: DDSD::HEIGHT | DDSD::WIDTH | DDSD::PIXELFORMAT | DDSD::PITCH | DDSD::REFRESHRATE,
         dwWidth: w,
         dwHeight: h,
-        lPitch_dwLinearSize: w * pf.dwRGBBitCount / 8,
+        lPitch_dwLinearSize: w.saturating_mul(pf.dwRGBBitCount) >> 3,
         dwMipMapCount_dwRefreshRate_dwSrcVBHandle: 60,
         ddpfPixelFormat: pf,
         ..Default::default()
     };
-    let bytes = &desc.as_bytes()[..size as usize];
+    let bytes = desc.as_bytes();
+    let bytes = bytes.get(..size as usize).unwrap_or(bytes);
     if !crate::guest::write_bytes(&mut ctx.memory, out, bytes) {
         crate::guest::bad_pointer("IDirectDraw::GetDisplayMode", out);
         return DD::ERR_INVALIDPARAMS;
@@ -999,7 +1023,7 @@ pub fn set_display_mode(
     if let Some(window) = dd.window.clone() {
         window.borrow_mut().resize(ctx, width, height);
     }
-    dd.bytes_per_pixel = bpp / 8;
+    dd.bytes_per_pixel = bpp >> 3;
     dd.restore_mode = true;
     DD::OK
 }
