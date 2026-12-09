@@ -465,11 +465,15 @@ pub fn glMapGrid2f(_ctx: &mut Context, a0: u32, a1: f32, a2: f32, a3: u32, a4: f
     );
 }
 
+// Unimplemented (reported when called; a whole stub, so NULL from wglGetProcAddress); the
+// reference to implement it from is Mesa: mesa/main/feedback.c _mesa_PassThrough
 #[win32_derive::dllexport]
 pub fn glPassThrough(_ctx: &mut Context, a0: f32) {
     crate::unimplemented_call!("opengl32!glPassThrough", 0u32, a0.to_bits() as u32);
 }
 
+// Unimplemented (reported when called; a whole stub, so NULL from wglGetProcAddress); the
+// reference to implement it from is Mesa: mesa/main/pixel.c _mesa_PixelMapfv
 #[win32_derive::dllexport]
 pub fn glPixelMapfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     crate::unimplemented_call!(
@@ -481,6 +485,8 @@ pub fn glPixelMapfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     );
 }
 
+// Unimplemented (reported when called; a whole stub, so NULL from wglGetProcAddress); the
+// reference to implement it from is Mesa: mesa/main/pixel.c _mesa_PixelMapuiv
 #[win32_derive::dllexport]
 pub fn glPixelMapuiv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     crate::unimplemented_call!(
