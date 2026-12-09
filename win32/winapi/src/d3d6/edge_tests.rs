@@ -143,6 +143,13 @@ fn display_mode_default_agrees() {
             );
             let (dw, dh, bpp) = display_mode();
             assert_eq!((w, h, pitch), (dw, dh, dw * bpp / 8));
+            // The default is ours, not Wine's: it must be in the faked-feature registry.
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|s| s.1 == "ddraw" && s.2.contains("before SetDisplayMode")),
+                "the default display mode is not logged as faked"
+            );
         },
     );
 }

@@ -625,6 +625,22 @@ mod tests {
         TOKEN_CONSTMEM << 29 | count << 25 | addr
     }
 
+    /// Wine's convert_to_wined3d_declaration stops reading at 127 elements ("More than 127
+    /// elements?"): the declaration is the tokens up to that element, and it is accepted. A
+    /// type-7 token that isn't D3DVSD_END itself is skipped: only D3DVSD_END() ends the loop.
+    #[test]
+    fn declaration_limits_as_wine() {
+        let mut toks = vec![stream(0)];
+        toks.extend(std::iter::repeat_n(reg_tok(0, 2), 130));
+        toks.push(D3DVSD_END);
+        let d = convert_declaration(&toks, false).unwrap();
+        assert_eq!(d.elements.len(), 127);
+        assert_eq!(d.tokens.len(), 128, "the stream token and 127 elements");
+        let toks = [stream(0), 7 << 29 | 1, reg_tok(0, 2), D3DVSD_END];
+        let d = convert_declaration(&toks, false).unwrap();
+        assert_eq!(d.elements.len(), 1);
+    }
+
     /// A declaration of position, normal, diffuse on stream 0 and two texture coordinates on
     /// stream 1 with a skipped DWORD: offsets and semantics as Wine's
     /// convert_to_wined3d_declaration computes them.

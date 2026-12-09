@@ -244,6 +244,27 @@ mod tests {
         }
     }
 
+    /// NtGdiExtCreateRegion (dlls/win32u/region.c) takes a header of at least
+    /// sizeof(RGNDATAHEADER), the rectangles after those 32 bytes, and an iType other than
+    /// RDH_RECTANGLES ("XP doesn't care about the type"); a smaller dwSize is refused.
+    #[test]
+    fn rgndata_header_as_wine() {
+        let data = |size: u32, ty: u32| {
+            let mut b = vec![];
+            for w in [size, ty, 1, 16, 0, 0, 8, 8, 0, 0, 8, 8] {
+                b.extend_from_slice(&w.to_le_bytes());
+            }
+            b
+        };
+        assert!(Region::from_rgndata(&data(32, 1)).is_some());
+        assert!(
+            Region::from_rgndata(&data(40, 1)).is_some(),
+            "a larger header"
+        );
+        assert!(Region::from_rgndata(&data(32, 2)).is_some(), "another type");
+        assert!(Region::from_rgndata(&data(31, 1)).is_none());
+    }
+
     /// Wine's dlls/ddraw/tests/ddraw1.c test_clipper_blt: (0,0)-(320,240) OR
     /// (320,240)-(640,480) is two rectangles in two bands, bounded by (0,0)-(640,480).
     #[test]
