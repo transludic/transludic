@@ -176,6 +176,10 @@ fn cxx_throw_exception_record() {
             ctx.memory.write::<u32>(esp + 4, object);
             ctx.memory.write::<u32>(esp + 8, ty);
             ctx.cpu.regs.eip_context = 0x40_1000;
+            // pe-interp binds imports through winapi's builtin table (issue 0581): the raw
+            // builtin must be listed there, as RaiseException is.
+            assert!(crate::export_kind("msvcrt::_CxxThrowException").is_some());
+            assert!(crate::export_kind("kernel32::RaiseException").is_some());
             _CxxThrowException_stdcall(&mut ctx);
             assert_eq!(ctx.redirect, 0x1234, "the first frame's handler runs next");
             // The handler's cdecl call: [esp] return address, [esp + 4] the exception record.

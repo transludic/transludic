@@ -3,7 +3,7 @@
 //! character that isn't alphanumeric, '_' or ':' as '_'), and MANGLED_EXPORTS maps one to the
 //! other for loaders that bind by name (pe-interp, GetProcAddress).
 
-use runtime::Context;
+use runtime::{Cont, Context};
 
 use super::{call_cdecl, state};
 
@@ -162,8 +162,9 @@ pub fn __set_new_mode__YAHH_Z(ctx: &mut Context, mode: i32) -> i32 {
 /// { 0x19930520, object, type }, for the frames' __CxxFrameHandler to catch. A raw builtin: it
 /// redirects control to the first handler (kernel32's SEH dispatcher), as RaiseException does.
 // Wine: dlls/msvcrt/cpp.c _CxxThrowException (stdcall; CXX_FRAME_MAGIC_VC6, the object and its
-// type; WinRT types aren't modelled here).
-pub fn _CxxThrowException_stdcall(ctx: &mut Context) -> runtime::Cont {
+// type; WinRT types aren't modelled here). The signature must read exactly
+// `(ctx: &mut Context) -> Cont` for winapi's build.rs to list it as a builtin (issue 0581).
+pub fn _CxxThrowException_stdcall(ctx: &mut Context) -> Cont {
     const CXX_EXCEPTION: u32 = 0xe06d_7363;
     const EXCEPTION_NONCONTINUABLE: u32 = 1;
     const CXX_FRAME_MAGIC_VC6: u32 = 0x1993_0520;
@@ -182,5 +183,5 @@ pub fn _CxxThrowException_stdcall(ctx: &mut Context) -> runtime::Cont {
         esp.wrapping_add(12),
     );
     ctx.redirect = handler;
-    runtime::Cont(Context::return_from_x86, 0)
+    Cont(Context::return_from_x86, 0)
 }
