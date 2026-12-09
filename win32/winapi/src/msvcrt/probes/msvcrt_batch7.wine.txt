@@ -1,5 +1,6 @@
 # wine: wine-12.0-rc1
-# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7A950000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B150000: builtin
+# msvcr71: build_module Loaded L"C:\\windows\\system32\\msvcr71.dll" at 7AF60000: builtin
 _fpclass(0)=0x40 _isnan=0
 _fpclass(-0)=0x20 _isnan=0
 _fpclass(1)=0x100 _isnan=0
@@ -106,6 +107,10 @@ fscanf %c last byte=1 ch=b feof=1
 fscanf whitespace at EOF=-1
 fscanf literal at EOF=-1
 fscanf empty format at EOF=0
+text CRLF fscanf=1 ftell=2
+text CRLF fseek(0,SEEK_CUR)=0 getc=10
+fscanf literal last byte=1 a=5 feof=1
+freopen drops pushback getc=a
 sscanf whitespace on empty=-1
 sscanf empty format on empty=0
 fscanf(NULL)=-1 errno=22
@@ -117,6 +122,7 @@ msvcr71 _Gettnames str[0] at +184 str[0]=Sun lcid=0x9
 msvcrt _Gettnames str[0] at +356
 _beginthread(NULL)=-1 errno=22
 _beginthread!=-1 1 ran=42
+wait on running _beginthread handle=0 ran=7
 _Getdays=:Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday
 _Getmonths=:Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December
 _Gettnames str[0]=Sun str[13]=Saturday str[42]=HH:mm:ss lcid=0x9 unk=1

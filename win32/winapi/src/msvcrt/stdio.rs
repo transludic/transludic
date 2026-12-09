@@ -728,10 +728,14 @@ fn logical_tell(ctx: &mut Context, file: u32) -> i64 {
     if p < 0 {
         return -1;
     }
-    let back = super::state()
-        .pushback
-        .get(&file)
-        .map_or(0, |v| v.len() as i64);
+    // Wine: dlls/msvcrt/file.c _ftelli64_nolock: in text mode each '\n' still buffered stood
+    // for "\r\n" on disk, so it counts twice (issue 0597).
+    let text = text_stream(ctx, file);
+    let back = super::state().pushback.get(&file).map_or(0i64, |v| {
+        v.iter().fold(0i64, |n, &b| {
+            n.saturating_add(if text && b == b'\n' { 2 } else { 1 })
+        })
+    });
     p.saturating_sub(back).max(0)
 }
 

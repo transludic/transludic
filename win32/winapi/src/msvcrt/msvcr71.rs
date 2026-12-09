@@ -1,12 +1,9 @@
-//! The plain-C functions msvcr71's importers (msvcp71 built from Wine's source, Civilization IV)
-//! need beyond the rest of msvcrt: floating-point classes, _getpid, _beginthread, the C
-//! locale's day and month names (_Getdays, _Getmonths, _Gettnames) and msvcr70/71's security
-//! error handler (tools/wineprobe/msvcrt_batch7).
+//! Ports of Wine's msvcrt for msvcr71's importers (msvcp71 built from Wine's source,
+//! Civilization IV): floating-point classes (_fpclass, _isnan) and the C locale's day and month
+//! names (_Getdays, _Getmonths, _Gettnames) (tools/wineprobe/msvcrt_batch7). The Theseus-written
+//! ones (_getpid, _beginthread, the security error handler) are in startup.rs.
 
 use runtime::Context;
-
-use super::{EINVAL, call_cdecl, set_errno, state};
-use crate::kernel32;
 
 /// _fpclass's classes.
 const FPCLASS_SNAN: i32 = 0x1;
@@ -70,57 +67,6 @@ pub fn _fpclass(_ctx: &mut Context, num: f64) -> i32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn _isnan(_ctx: &mut Context, num: f64) -> i32 {
     i32::from(num.to_bits() & !(1u64 << 63) > 0x7ff0_0000_0000_0000)
-}
-
-// Wine: dlls/msvcrt/process.c _getpid (GetCurrentProcessId).
-#[win32_derive::dllexport(cdecl)]
-pub fn _getpid(ctx: &mut Context) -> i32 {
-    kernel32::GetCurrentProcessId(ctx) as i32
-}
-
-/// _beginthread: run the cdecl `start(arg)` on a new thread, which ends with _endthread when it
-/// returns. Returns the thread's handle, or -1 with EINVAL for no routine. The thread's handle is
-/// closed when it ends (the caller's copy may be stale by then), as Wine does.
-// Wine: dlls/msvcrt/thread.c _beginthread (MSVCRT_CHECK_PMT(start_address): -1; the trampoline
-// stores the handle in the thread data, calls the routine, then _endthread)
-// (tools/wineprobe/msvcrt_batch7).
-#[win32_derive::dllexport(cdecl)]
-pub fn _beginthread(ctx: &mut Context, start: u32, _stack_size: u32, arg: u32) -> u32 {
-    if start == 0 {
-        set_errno(ctx, EINVAL);
-        return u32::MAX;
-    }
-    let mut lock = kernel32::lock();
-    let name = format!("thread {}@{:x}", lock.next_thread_id, start);
-    let (handle, _) = lock.create_thread(ctx, name, false, move |ctx| {
-        kernel32::run_tls_callbacks(ctx, 2); // DLL_THREAD_ATTACH
-        state()
-            .beginthread_handles
-            .insert(ctx.thread_id, ctx.thread_handle);
-        call_cdecl(ctx, start, &[arg]);
-        // _endthread, returning instead of ExitThread: the exit code is 0.
-        close_beginthread_handle(ctx);
-        ctx.cpu.regs.eax = 0;
-    });
-    drop(lock);
-    handle.to_raw()
-}
-
-/// Close the calling thread's _beginthread handle, if it has one.
-fn close_beginthread_handle(ctx: &mut Context) {
-    let handle = state().beginthread_handles.remove(&ctx.thread_id);
-    if let Some(h) = handle {
-        kernel32::CloseHandle(ctx, crate::HANDLE::from_raw(h));
-    }
-}
-
-/// _endthread: end the calling thread with exit code 0, closing the handle _beginthread gave it.
-// Wine: dlls/msvcrt/thread.c _endthread (CloseHandle(tls->handle) unless INVALID_HANDLE_VALUE,
-// then _endthreadex(0)).
-#[win32_derive::dllexport(cdecl)]
-pub fn _endthread(ctx: &mut Context) {
-    close_beginthread_handle(ctx);
-    super::_endthreadex(ctx, 0);
 }
 
 /// The C locale's __lc_time_data block.
@@ -207,33 +153,4 @@ pub fn _Gettnames(ctx: &mut Context) -> u32 {
         at = at.wrapping_add(s.len() as u32).wrapping_add(1);
     }
     ret
-}
-
-/// _set_security_error_handler (msvcr70 and msvcr71 only): install the handler that
-/// __security_error_handler calls, returning the previous one.
-// Wine: dlls/msvcrt/except.c _set_security_error_handler (_MSVCR_VER 70..=71; pe-interp exports
-// it only there: exported_in).
-#[win32_derive::dllexport(cdecl)]
-pub fn _set_security_error_handler(_ctx: &mut Context, handler: u32) -> u32 {
-    std::mem::replace(&mut state().security_error_handler, handler)
-}
-
-/// __security_error_handler (msvcr70/71): /GS's buffer overrun report. Calls the installed
-/// handler, then ends the process with _exit(3).
-// Wine: dlls/msvcrt/except.c __security_error_handler (the handler if set, else a FIXME; then
-// _exit(3)). Microsoft's msvcr71 shows a "Buffer overrun detected!" message box when there is
-// no handler: not shown here (faked, as Wine).
-#[win32_derive::dllexport(cdecl)]
-pub fn __security_error_handler(ctx: &mut Context, code: i32, data: u32) {
-    let handler = state().security_error_handler;
-    if handler != 0 {
-        call_cdecl(ctx, handler, &[code as u32, data]);
-    } else {
-        crate::faked::faked!(
-            kind: "differs",
-            "msvcrt",
-            "__security_error_handler: no 'Buffer overrun detected!' message box (Wine: FIXME)"
-        );
-    }
-    super::_exit(ctx, 3);
 }

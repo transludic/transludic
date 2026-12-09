@@ -202,7 +202,39 @@ pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -
 /// wait_handles, and if `alertable`, also until an APC is queued for this thread (by itself
 /// before, or by another thread during the wait): its APCs then run and the wait returns
 /// WAIT_IO_COMPLETION (SleepEx, WaitFor*ObjectsEx, MsgWaitForMultipleObjectsEx).
+// provenance: wine-informed server/thread.c wait_on
 pub fn wait_handles_ex(
+    ctx: &mut Context,
+    handles: &[HANDLE],
+    all: bool,
+    ms: u32,
+    alertable: bool,
+) -> u32 {
+    // Wine: server/thread.c wait_on grab_object()s each object for the wait, so a CloseHandle of
+    // the waited handle meanwhile (msvcrt's _endthread closes _beginthread's) doesn't end the
+    // object under the waiter (issue 0670).
+    let held: Vec<HANDLE> = {
+        let mut k = lock();
+        handles
+            .iter()
+            .copied()
+            .filter(|&h| match k.objects.get_mut(h).and_then(Object::refs) {
+                Some(refs) => {
+                    *refs = refs.saturating_add(1);
+                    true
+                }
+                None => false,
+            })
+            .collect()
+    };
+    let r = wait_handles_held(ctx, handles, all, ms, alertable);
+    for h in held {
+        close(h);
+    }
+    r
+}
+
+fn wait_handles_held(
     ctx: &mut Context,
     handles: &[HANDLE],
     all: bool,
@@ -714,6 +746,36 @@ mod edge_tests {
                         "{due}"
                     );
                 }
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod wait_ref_tests {
+    use super::*;
+    use crate::test_util::context;
+
+    /// A wait holds a reference on each object it waits on and gives it back (issue 0670): the
+    /// object outlives a CloseHandle made during the wait and is gone after the last one.
+    #[test]
+    fn wait_holds_and_returns_a_reference() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::wait_holds_and_returns_a_reference"),
+            || {
+                let mut ctx = context();
+                crate::kernel32::init_state(0x40_0000, 0..0);
+                let h = CreateEventA(&mut ctx, crate::Ptr::new(0), true, true, crate::Ptr::new(0));
+                let refs = |h| lock().objects.get_mut(h).and_then(Object::refs).copied();
+                let before = refs(h);
+                assert_eq!(WaitForSingleObject(&mut ctx, h, 0), WAIT_OBJECT_0);
+                assert_eq!(refs(h), before);
+                // During a wait the waiter's reference keeps the object through a close.
+                add_ref(h); // as wait_handles_ex does
+                close(h);
+                assert!(lock().objects.get(h).is_some());
+                close(h);
+                assert!(lock().objects.get(h).is_none());
             },
         );
     }

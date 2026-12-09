@@ -614,3 +614,109 @@ fn review_positions_eof_tz_layout() {
         },
     );
 }
+
+/// Second review (issues 0597, 0670, 0671): text-mode '\n' counts twice in ftell, feof after a
+/// literal takes the last byte, freopen drops pushback, the ungetc depth mark, _Strftime reads
+/// only the names it uses, _endthread's handle close, and a wait holding its object.
+#[test]
+fn review2_text_ftell_literal_freopen_lazy() {
+    in_own_process(
+        concat!(module_path!(), "::review2_text_ftell_literal_freopen_lazy"),
+        || {
+            in_temp_dir("batch7-review2");
+            let mut ctx = ctx();
+            let pa = 0x5000u32;
+            let name = put(&mut ctx, C, b"probe7.txt");
+            let r_mode = put(&mut ctx, D, b"r");
+
+            std::fs::write("probe7.txt", b"12\r\nab").unwrap();
+            let f = fopen(&mut ctx, name, r_mode);
+            let fmt = put(&mut ctx, B, b"%d");
+            frame(&mut ctx, &[f, fmt, pa]);
+            let r = fscanf(&mut ctx);
+            let t = ftell(&mut ctx, f);
+            wine(&format!("text CRLF fscanf={r} ftell={t}"));
+            let i = fseek(&mut ctx, f, 0, 1);
+            let g = getc(&mut ctx, f);
+            wine(&format!("text CRLF fseek(0,SEEK_CUR)={i} getc={g}"));
+            fclose(&mut ctx, f);
+
+            std::fs::write("probe7.txt", b"5x").unwrap();
+            let f = fopen(&mut ctx, name, r_mode);
+            let fmt = put(&mut ctx, B, b"%dx");
+            frame(&mut ctx, &[f, fmt, pa]);
+            let r = fscanf(&mut ctx);
+            let eof = (feof(&mut ctx, f) != 0) as i32;
+            wine(&format!(
+                "fscanf literal last byte={r} a={} feof={eof}",
+                ctx.memory.read::<i32>(pa)
+            ));
+            fclose(&mut ctx, f);
+
+            std::fs::write("probe7.txt", b"abc").unwrap();
+            let f = fopen(&mut ctx, name, r_mode);
+            getc(&mut ctx, f);
+            ungetc(&mut ctx, 'Z' as i32, f);
+            let f = freopen(&mut ctx, name, r_mode, f);
+            let g = getc(&mut ctx, f) as u8 as char;
+            wine(&format!("freopen drops pushback getc={g}"));
+            ungetc(&mut ctx, '1' as i32, f);
+            ungetc(&mut ctx, '2' as i32, f);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|&(kind, area, what, _)| {
+                        kind == "differs"
+                            && area == "msvcrt"
+                            && what.starts_with("ungetc: pushback depth")
+                    })
+            );
+            fclose(&mut ctx, f);
+
+            // _Strftime reads only the names a conversion uses: the others may point anywhere.
+            let td = _Gettnames(&mut ctx);
+            for i in 0..43u32 {
+                if i != 7 + 2 {
+                    ctx.memory.write::<u32>(td + 4 * i, 0xffff_fff0);
+                }
+            }
+            let tm = 0x5100u32;
+            for (i, v) in [5, 7, 15, 9, 2, 104, 2, 68, 0].iter().enumerate() {
+                ctx.memory.write::<i32>(tm + 4 * i as u32, *v);
+            }
+            let fmt = put(&mut ctx, B, b"%A");
+            let buf = 0x5200u32;
+            let n = _Strftime(&mut ctx, buf, 64, fmt, tm, td);
+            assert_eq!(ctx.memory.read_cstr(buf), b"Tuesday");
+            assert_eq!(n, 7);
+        },
+    );
+}
+
+/// _endthread closes the handle _beginthread gave the thread, and only that one.
+#[test]
+fn endthread_closes_beginthread_handle() {
+    in_own_process(
+        concat!(module_path!(), "::endthread_closes_beginthread_handle"),
+        || {
+            let mut ctx = ctx();
+            let h = crate::kernel32::CreateEventA(
+                &mut ctx,
+                crate::Ptr::new(0),
+                true,
+                false,
+                crate::Ptr::new(0),
+            );
+            let live = |h: crate::HANDLE| crate::kernel32::lock().objects.get(h).is_some();
+            assert!(live(h));
+            // A thread _beginthread didn't start has no handle to close.
+            super::startup::close_beginthread_handle(&mut ctx);
+            assert!(live(h));
+            super::state()
+                .beginthread_handles
+                .insert(ctx.thread_id, h.to_raw());
+            super::startup::close_beginthread_handle(&mut ctx);
+            assert!(!live(h));
+        },
+    );
+}

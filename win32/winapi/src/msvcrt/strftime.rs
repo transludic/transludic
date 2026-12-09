@@ -237,42 +237,7 @@ fn tzname(ctx: &mut Context, dst: bool) -> Vec<u8> {
         ctx.memory.read_cstr(tz).to_vec()
     };
     if !tz.is_empty() {
-        let two = |s: &[u8]| s.iter().take(2).copied().collect::<Vec<u8>>();
-        if !dst {
-            return two(&tz);
-        }
-        // Past the name (3 characters), a sign, then strtol's digits and ":mm[:ss]".
-        let mut i = 3.min(tz.len());
-        if matches!(tz.get(i), Some(b'-' | b'+')) {
-            i = i.wrapping_add(1);
-        }
-        let digits = |i: &mut usize| {
-            // strtol: blanks, a sign, digits; with no digit the end is where it started.
-            let mut j = *i;
-            while tz.get(j).is_some_and(|&c| super::string::is_space(c)) {
-                j = j.wrapping_add(1);
-            }
-            if matches!(tz.get(j), Some(b'-' | b'+')) {
-                j = j.wrapping_add(1);
-            }
-            let first = j;
-            while tz.get(j).is_some_and(u8::is_ascii_digit) {
-                j = j.wrapping_add(1);
-            }
-            if j > first {
-                *i = j;
-            }
-        };
-        digits(&mut i);
-        if tz.get(i) == Some(&b':') {
-            i = i.wrapping_add(1);
-            digits(&mut i);
-            if tz.get(i) == Some(&b':') {
-                i = i.wrapping_add(1);
-                digits(&mut i);
-            }
-        }
-        return two(tz.get(i..).unwrap_or(&[]));
+        return tz_env_name(&tz, dst);
     }
     let tzi = super::block(ctx, "strftime tzi", 172, |_, _| {});
     crate::kernel32::GetTimeZoneInformation(ctx, crate::Ptr::new(tzi));
@@ -289,6 +254,49 @@ fn tzname(ctx: &mut Context, dst: bool) -> Vec<u8> {
         }
     }
     out
+}
+
+/// The standard (`dst` false) or daylight time name in a TZ value "tzn[+|-]hh[:mm[:ss]][dzn]".
+// provenance: wine-port dlls/msvcrt/time.c _tzset (LGPL-2.1-or-later)
+// Wine: dlls/msvcrt/time.c _tzset: lstrcpynA(tzname[0], tz, 3) (two characters), then past the
+// name, a sign and strtol's offset fields, lstrcpynA(tzname[1], tz, 3).
+fn tz_env_name(tz: &[u8], dst: bool) -> Vec<u8> {
+    let two = |s: &[u8]| s.iter().take(2).copied().collect::<Vec<u8>>();
+    if !dst {
+        return two(tz);
+    }
+    // Past the name (3 characters), a sign, then strtol's digits and ":mm[:ss]".
+    let mut i = 3.min(tz.len());
+    if matches!(tz.get(i), Some(b'-' | b'+')) {
+        i = i.wrapping_add(1);
+    }
+    let digits = |i: &mut usize| {
+        // strtol: blanks, a sign, digits; with no digit the end is where it started.
+        let mut j = *i;
+        while tz.get(j).is_some_and(|&c| super::string::is_space(c)) {
+            j = j.wrapping_add(1);
+        }
+        if matches!(tz.get(j), Some(b'-' | b'+')) {
+            j = j.wrapping_add(1);
+        }
+        let first = j;
+        while tz.get(j).is_some_and(u8::is_ascii_digit) {
+            j = j.wrapping_add(1);
+        }
+        if j > first {
+            *i = j;
+        }
+    };
+    digits(&mut i);
+    if tz.get(i) == Some(&b':') {
+        i = i.wrapping_add(1);
+        digits(&mut i);
+        if tz.get(i) == Some(&b':') {
+            i = i.wrapping_add(1);
+            digits(&mut i);
+        }
+    }
+    two(tz.get(i..).unwrap_or(&[]))
 }
 
 /// strftime_impl: returns the length written, or 0 (with str[0] = 0) on overflow (ERANGE) or a
