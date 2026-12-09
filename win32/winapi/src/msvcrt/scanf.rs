@@ -549,7 +549,8 @@ fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) 
                         break;
                     };
                     let a = ascii(c);
-                    if !(a.is_ascii_alphanumeric() || matches!(a, b'+' | b'-' | b'.')) {
+                    let dp = super::locale::decimal_point();
+                    if !(a.is_ascii_alphanumeric() || matches!(a, b'+' | b'-') || a == dp) {
                         break;
                     }
                     text.push(a);

@@ -635,7 +635,7 @@ pub fn _atoi64(ctx: &mut Context, s: u32) -> i64 {
 }
 
 /// msvcrt's strtod syntax (decimal only: no inf, nan or hexadecimal, unlike C99):
-/// [sign] digits [. digits] [e|E|d|D [sign] digits]. Returns the correctly rounded value, the
+/// [sign] digits [. digits] [e|E|d|D [sign] digits], '.' being LC_NUMERIC's decimal point. Returns the correctly rounded value, the
 /// bytes taken (0 if there is no number) and whether it over- or underflowed (ERANGE).
 pub(super) fn parse_float(s: &[u8]) -> (f64, usize, bool) {
     let at = |i: usize| s.get(i).copied().unwrap_or(0);
@@ -650,7 +650,8 @@ pub(super) fn parse_float(s: &[u8]) -> (f64, usize, bool) {
     }
     let int = &s[int_start..i];
     let mut frac: &[u8] = &[];
-    if at(i) == b'.' {
+    // The locale's decimal point (',' under German), as Wine's strtod_helper reads it.
+    if at(i) == super::locale::decimal_point() {
         let start = i + 1;
         let mut j = start;
         while at(j).is_ascii_digit() {

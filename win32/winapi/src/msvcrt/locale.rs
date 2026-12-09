@@ -436,6 +436,18 @@ pub(super) fn ctype_named() -> bool {
     CTYPE_NAMED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// LC_NUMERIC's decimal point (its lconv's decimal_point[0]): '.' in C and English, ',' in German.
+static DECIMAL_POINT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(b'.');
+
+/// The decimal point printf's floats and strtod/atof/scanf use.
+// provenance: wine-informed dlls/msvcrt/printf.h dlls/msvcrt/string.c
+// Wine: printf.h pf_output_fp / string.c strtod_helper read locinfo->lconv->decimal_point[0]
+// (tools/wineprobe/locale_numeric: under German, printf("%f", 1.5) is "1,500000" and
+// strtod("1,5") is 1.5 with 3 bytes used).
+pub(super) fn decimal_point() -> u8 {
+    DECIMAL_POINT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A named locale's character classes of `c` (-1..=255), as _isctype_l reads pctype.
 pub(super) fn named_class(c: i32) -> u16 {
     match u8::try_from(c) {
@@ -708,7 +720,7 @@ pub(super) fn set_locale(ctx: &mut Context, category: i32, locale: Option<&[u8]>
             crate::faked::faked!(
                 kind: "differs",
                 "msvcrt",
-                "setlocale: under a named locale, printf/scanf/strtod/atof keep the '.' decimal point, mbtowc/mbstowcs/wcstombs/wctomb keep the C locale's byte = character, strcoll/_stricoll/_stricmp/_strlwr/_strupr and the mbcinfo stay C (Wine follows the locale)"
+                "setlocale: under a named locale, mbtowc/mbstowcs/wcstombs/wctomb keep the C locale's byte = character, strcoll/_stricoll/_stricmp/_strlwr/_strupr and the mbcinfo stay C (Wine follows the locale)"
             );
             if spec.iter().skip(1).any(|c| c.lcid != 0 && c.cp != 1252) {
                 crate::faked::faked!(
@@ -722,6 +734,12 @@ pub(super) fn set_locale(ctx: &mut Context, category: i32, locale: Option<&[u8]>
             spec[lw::LC_CTYPE].lcid != 0,
             std::sync::atomic::Ordering::Relaxed,
         );
+        let dp = spec[lw::LC_NUMERIC]
+            .locale()
+            .and_then(|loc| crate::kernel32::info_a(loc, 0x0e).ok())
+            .and_then(|a| a.first().copied())
+            .unwrap_or(b'.');
+        DECIMAL_POINT.store(dp, std::sync::atomic::Ordering::Relaxed);
         with_current(|c| {
             c.spec = (spec != lw::c_spec()).then_some(spec);
             c.locinfo = l;

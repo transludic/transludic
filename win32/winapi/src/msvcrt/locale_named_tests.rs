@@ -346,3 +346,80 @@ fn setlocale_as_microsoft_msvcr71() {
         },
     );
 }
+
+/// What LC_NUMERIC's decimal point changes (issue 0705): printf's %f/%e/%g/%#.0f/%a and
+/// strtod/atof/sscanf, as deusex-web's tools/wineprobe/locale_numeric.c printed them under Wine 12
+/// (probes/locale_numeric.wine.txt). (The probe prints its own doubles with %g/%.17g, so under
+/// German its lines show ',' too; we print ours the same way through our printf.)
+#[test]
+fn decimal_point_follows_lc_numeric() {
+    const NUMERIC: &str = include_str!("probes/locale_numeric.wine.txt");
+    in_own_process(
+        concat!(module_path!(), "::decimal_point_follows_lc_numeric"),
+        || {
+            let mut ctx = big_ctx();
+            const BUF: u32 = 0x5000;
+            const VA: u32 = 0x5400;
+            const FMT: u32 = 0x5800;
+            // Our own vsprintf of one format over doubles and ints (8 bytes each double).
+            let pf = |ctx: &mut Context, fmt: &str, args: &[f64]| -> String {
+                super::tests::put(ctx, FMT, fmt.as_bytes());
+                for (i, a) in args.iter().enumerate() {
+                    ctx.memory.write::<u64>(VA + 8 * i as u32, a.to_bits());
+                }
+                vsprintf(ctx, BUF, FMT, VA);
+                String::from_utf8_lossy(ctx.memory.read_cstr(BUF)).into_owned()
+            };
+            for loc in ["C", "English", "German"] {
+                set(&mut ctx, 0, loc);
+                let p = pf(
+                    &mut ctx,
+                    "%f|%.2e|%g|%.3g|%#.0f|%a",
+                    &[1.5, 1234.5, 0.25, 1e10, 3.0, 1.5],
+                );
+                super::tests::wine_in(NUMERIC, &format!("[{loc}] printf {p}"));
+                for input in ["1,5", "1.5", "1,234.5", "1.234,5", "-0,25e2", ",5"] {
+                    let s = super::tests::put(&mut ctx, S, input.as_bytes());
+                    let end = 0x5f00;
+                    let d = strtod(&mut ctx, s, end);
+                    let used = u32_at(&ctx, end) - s;
+                    let a = atof(&mut ctx, s);
+                    let dt = pf(&mut ctx, "%.17g", &[d]);
+                    let at = pf(&mut ctx, "%.17g", &[a]);
+                    super::tests::wine_in(
+                        NUMERIC,
+                        &format!("[{loc}] strtod({input})={dt} used={used} atof={at}"),
+                    );
+                    // sscanf(input, "%f", &f): a cdecl frame (return, input, format, &f).
+                    let fmt = super::tests::put(&mut ctx, 0x5a00, b"%f");
+                    let out = 0x5b00;
+                    ctx.memory.write::<u32>(out, 0);
+                    let saved = ctx.cpu.regs.esp;
+                    let frame = 0x6800;
+                    ctx.cpu.regs.esp = frame;
+                    ctx.memory.write::<u32>(frame, crate::test_util::RET);
+                    ctx.memory.write::<u32>(frame + 4, s);
+                    ctx.memory.write::<u32>(frame + 8, fmt);
+                    ctx.memory.write::<u32>(frame + 12, out);
+                    let n = sscanf(&mut ctx);
+                    ctx.cpu.regs.esp = saved;
+                    let f = f32::from_bits(ctx.memory.read::<u32>(out));
+                    let ft = pf(&mut ctx, "%.9g", &[f64::from(f)]);
+                    super::tests::wine_in(NUMERIC, &format!("[{loc}] sscanf({input})={n} {ft}"));
+                }
+            }
+            set(&mut ctx, 0, "C");
+            set(&mut ctx, 4, "German");
+            let p = pf(&mut ctx, "%f", &[2.5]);
+            let s = super::tests::put(&mut ctx, S, b"2,5");
+            let d = strtod(&mut ctx, s, 0);
+            let g = pf(&mut ctx, "%g", &[d]);
+            super::tests::wine_in(
+                NUMERIC,
+                &format!("[C+numeric German] printf {p} strtod(2,5)={g}"),
+            );
+            set(&mut ctx, 0, "C");
+            assert_eq!(pf(&mut ctx, "%.1f", &[0.5]), "0.5");
+        },
+    );
+}
