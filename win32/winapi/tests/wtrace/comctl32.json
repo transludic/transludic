@@ -1,0 +1,9 @@
+{
+  "oracle": "wine-12.0-rc1",
+  "driver": "winex11 on Xvfb 1024x768x24",
+  "date": "2026-12-08",
+  "generator": "deusex-web tools/wtrace/wtrace.py oracle",
+  "calls": [
+    {"fn":"comctl32!InitCommonControls","bufs":[],"slots":[],"games":5,"conv":"stdcall","ret":"void","wine":{"pop":0,"err":null}}
+  ]
+}
