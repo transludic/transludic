@@ -2,6 +2,7 @@
 //! Threads take turns (crate::gil): an object's state only changes on the thread holding the
 //! turn, and a wait that can't be satisfied hands the turn over until something is signalled
 //! (gil::wait_until).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -207,12 +208,61 @@ pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -
 /// wait_handles, and if `alertable`, also until an APC is queued for this thread (by itself
 /// before, or by another thread during the wait): its APCs then run and the wait returns
 /// WAIT_IO_COMPLETION (SleepEx, WaitFor*ObjectsEx, MsgWaitForMultipleObjectsEx).
+// provenance: wine-informed server/thread.c wait_on
 pub fn wait_handles_ex(
     ctx: &mut Context,
     handles: &[HANDLE],
     all: bool,
     ms: u32,
     alertable: bool,
+) -> u32 {
+    // Wine: server/thread.c wait_on grab_object()s each object for the wait, so a CloseHandle of
+    // the waited handle meanwhile (msvcrt's _endthread closes _beginthread's) doesn't end the
+    // object under the waiter (issue 0670); end_wait releases them before user APCs run.
+    let held = WaitRefs::take(handles);
+    wait_handles_held(ctx, handles, all, ms, alertable, held)
+}
+
+/// The references a wait holds on its objects, released when the wait ends (before its APCs
+/// run) or when dropped. Handles here are the objects' keys with a count, not slots: a second,
+/// stale CloseHandle of an already closed handle during a wait takes the waiter's reference,
+/// where Wine's handle table would refuse it (dlls/../server/handle.c close_handle) (issue 0697).
+struct WaitRefs(Vec<HANDLE>);
+
+impl WaitRefs {
+    fn take(handles: &[HANDLE]) -> Self {
+        let mut k = lock();
+        WaitRefs(
+            handles
+                .iter()
+                .copied()
+                .filter(|&h| match k.objects.get_mut(h).and_then(Object::refs) {
+                    Some(refs) => {
+                        *refs = refs.saturating_add(1);
+                        true
+                    }
+                    None => false,
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Drop for WaitRefs {
+    fn drop(&mut self) {
+        for h in std::mem::take(&mut self.0) {
+            close(h);
+        }
+    }
+}
+
+fn wait_handles_held(
+    ctx: &mut Context,
+    handles: &[HANDLE],
+    all: bool,
+    ms: u32,
+    alertable: bool,
+    held: WaitRefs,
 ) -> u32 {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let tid = ctx.thread_id;
@@ -276,6 +326,8 @@ pub fn wait_handles_ex(
             }
         },
     );
+    // The wait is over: give back its references before any APC runs (one may never return).
+    drop(held);
     if !handles.is_empty() {
         crate::idle::note_wait(tid, r.is_none());
     }
@@ -779,6 +831,66 @@ mod edge_tests {
                         "{due}"
                     );
                 }
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod wait_ref_tests {
+    use super::*;
+    use crate::test_util::context;
+
+    /// A wait holds a reference on each object it waits on and gives it back (issue 0670): the
+    /// object outlives a CloseHandle made during the wait and is gone after the last one.
+    #[test]
+    fn wait_holds_and_returns_a_reference() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::wait_holds_and_returns_a_reference"),
+            || {
+                let mut ctx = context();
+                crate::kernel32::init_state(0x40_0000, 0..0);
+                let h = CreateEventA(&mut ctx, crate::Ptr::new(0), true, true, crate::Ptr::new(0));
+                let refs = |h| lock().objects.get_mut(h).and_then(Object::refs).copied();
+                let before = refs(h);
+                assert_eq!(WaitForSingleObject(&mut ctx, h, 0), WAIT_OBJECT_0);
+                assert_eq!(refs(h), before);
+                // During a wait the waiter's reference keeps the object through a close.
+                add_ref(h); // as wait_handles_ex does
+                close(h);
+                assert!(lock().objects.get(h).is_some());
+                close(h);
+                assert!(lock().objects.get(h).is_none());
+            },
+        );
+    }
+
+    /// Issue 0670 as msvcrt's _beginthread meets it: another thread closes the waited handle
+    /// (as _endthread does) and then signals the object, all during a wait. The waiter's own
+    /// reference keeps the object, so the wait sees the signal (WAIT_OBJECT_0); without it the
+    /// object would be gone and the wait would fail (Wine 12: msvcrt_batch7's "wait on running
+    /// _beginthread handle=0").
+    #[test]
+    fn close_during_a_wait_keeps_the_object() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::close_during_a_wait_keeps_the_object"),
+            || {
+                let mut ctx = context();
+                crate::kernel32::init_state(0x40_0000, 0..0);
+                let h = CreateEventA(
+                    &mut ctx,
+                    crate::Ptr::new(0),
+                    true,
+                    false,
+                    crate::Ptr::new(0),
+                );
+                let (_t, _) = lock().create_thread(&mut ctx, "closer".into(), false, move |ctx| {
+                    assert!(crate::kernel32::CloseHandle(ctx, h));
+                    assert!(SetEvent(ctx, h), "the waiter's reference keeps the event");
+                });
+                assert_eq!(WaitForSingleObject(&mut ctx, h, 5000), WAIT_OBJECT_0);
+                // The waiter's reference was the last: the event is gone now.
+                assert!(lock().objects.get(h).is_none());
             },
         );
     }

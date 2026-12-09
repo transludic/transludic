@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/time.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/time.rs"
+class = "other-LicenseRef-PublicDomain"
+scope = "partial"
+functions = ["civil_from_days", "days_from_civil"]
+licence = "LicenseRef-PublicDomain (Hinnant: \"Consider these donated to the public domain.\")"
+upstream = ["Howard Hinnant, chrono-Compatible Low-Level Date Algorithms (civil_from_days, days_from_civil)"]
+introduced_by = ["f950edc2"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

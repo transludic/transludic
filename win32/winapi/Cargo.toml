@@ -8,6 +8,7 @@ edition = "2024"
 libm = { path = "../../third_party/libm" }
 bitflags = { workspace = true }
 bitflags-derive = { workspace = true }
+envvar = { workspace = true }
 exe = { workspace = true }
 glow = "0.18.0"
 # gdi32 fonts (plans/GDI_FONTS.md in deusex-web): TrueType tables and glyph outlines, and
@@ -32,6 +33,10 @@ khronos-egl = { version = "6.0.0", features = ["dynamic"] }
 libc = "0.2"
 # webgpu/native.rs: the WebGPU front ends' WGSL as GLSL for the native player.
 naga = { version = "30.0.2", features = ["wgsl-in", "glsl-out"] }
+
+[build-dependencies]
+# build.rs: THESEUS_EXTERN_BUILTINS, also as UTSUSHI_EXTERN_BUILTINS.
+envvar = { workspace = true }
 
 [features]
 # Interpret code the translation doesn't cover instead of panicking (runtime interp.rs, winapi

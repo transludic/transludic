@@ -1,0 +1,13 @@
+# win32/winapi/src/msvcrt/locale.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/msvcrt/locale.rs"
+class = "wine-data"
+scope = "partial"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/msvcrt/locale.c cloc_lconv, cloc_time_data, create_locinfo layout", "wine-12.0-rc1 dlls/msvcrt/msvcr*.spec export lists"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""
+pending = "crtcov8-fixes"

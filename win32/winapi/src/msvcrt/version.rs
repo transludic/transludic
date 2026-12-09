@@ -5,6 +5,7 @@
 //! 0 (msvcrt.dll) until the loader maps a versioned runtime (msvcr71, msvcr80) onto it.
 // Wine: tools/makedep.c get_crt_define (-D_MSVCR_VER=<n> from the module name "msvcr<n>",
 // 0 for msvcrt.dll)
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::sync::atomic::{AtomicU32, Ordering};
 

@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 bitflags = { workspace = true }
+envvar = { workspace = true }
 log = { workspace = true }
 num-traits = { version = "0.2.19", default-features = false }
 widestring = { workspace = true }

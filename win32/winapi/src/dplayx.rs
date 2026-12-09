@@ -1,3 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The function create_compound follows Wine's DPL_CreateCompoundAddress; the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/dplayx/dplobby.c:
+//   Copyright 1998,1999,2000 - Peter Hunnisett
+// Wine 12.0-rc1 dlls/dplayx/dplay.c:
+//   Copyright 1998,1999,2000,2001 - Peter Hunnisett
+// Wine 12.0-rc1 dlls/dplayx/dpclassfactory.c:
+//   Copyright 1999, 2000 Peter Hunnisett
+// Wine 12.0-rc1 dlls/dplayx/dplayx_global.c:
+//   Copyright 1999,2000 - Peter Hunnisett
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+
 //! dplayx.dll: DirectPlay (IDirectPlay to IDirectPlay4A) and DirectPlayLobby as Wine implements
 //! them, on a machine with no DirectPlay service providers or lobby providers registered. That is
 //! the honest state in the browser: there is no network to play over. The games that need this
@@ -104,6 +120,7 @@ fn guid_bytes(v: u128) -> [u8; 16] {
     ]
 }
 
+// provenance-begin: wine-data/fact include/dplay.h, include/dplobby.h
 const IID_IUNKNOWN: u128 = 0x00000000_0000_0000_c000_000000000046;
 const IID_ICLASSFACTORY: u128 = 0x00000001_0000_0000_c000_000000000046;
 const IID_IDIRECTPLAY: u128 = 0x5454e9a0_db65_11ce_921c_00aa006c4972;
@@ -133,6 +150,7 @@ const DPAID_MODEMW: u128 = 0x01fd92e0_a2ff_11d0_9c4f_00a0c905425e;
 const DPAID_INET: u128 = 0xc4a54da0_e0af_11cf_9c4e_00a0c905425e;
 const DPAID_INETW: u128 = 0xe63232a0_9dbf_11d0_9cc1_00a0c905425e;
 const DPAID_INETPORT: u128 = 0xe4524541_8ea5_11d1_8a96_006097b01411;
+// provenance-end
 const DPAID_COMPORT: u128 = 0xf2f0ce00_e0af_11cf_9c4e_00a0c905425e;
 
 /// A fake whose reason is that there's no network: `no_sp!("what")`.
@@ -1144,6 +1162,7 @@ mod dpl {
         connect(ctx, this, flags, iid, lplpDP, unk)
     }
 
+    // provenance: wine-informed dlls/dplayx/dplobby.c DPL_ConnectEx (lines 189-270) (borderline: see plans/PROVENANCE_INVENTORY.md)
     // Wine: dlls/dplayx/dplobby.c DPL_ConnectEx
     fn connect(
         ctx: &mut Context,
@@ -1189,6 +1208,7 @@ mod dpl {
         }
     }
 
+    // provenance: wine-port dlls/dplayx/dplobby.c DPL_CreateAddress (lines 307-334) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// A two-element compound address: the service provider, then the data of `guidDataType`.
     // Wine: dlls/dplayx/dplobby.c DPL_CreateAddress
     pub fn CreateAddress(
@@ -1221,6 +1241,7 @@ mod dpl {
         create_compound(ctx, &elements, address, address_size, ansi)
     }
 
+    // provenance: wine-port dlls/dplayx/dplobby.c DPL_EnumAddress (lines 368-395) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Each chunk of the address (DPADDRESS and its data) to the callback, until it returns
     /// FALSE or the size is used up. DP_OK.
     // Wine: dlls/dplayx/dplobby.c IDirectPlayLobby3Impl_EnumAddress, DPL_EnumAddress
@@ -1412,6 +1433,7 @@ mod dpl {
         DPERR_OUTOFMEMORY
     }
 
+    // provenance: wine-informed dlls/dplayx/dplobby.c IDirectPlayLobby3Impl/3AImpl_SetConnectionSettings (1015-1072); dplayx_global.c DPLAYX_SetConnectionSettingsA/W (895-1003) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Store the connection settings of application `appid`. Flags must be 0 and the
     /// DPLCONNECTION of its size (and, ANSI, with a DPSESSIONDESC2 of its size). An application
     /// that isn't lobbied is made so first: the Unicode interface takes `appid` (0: this
@@ -1446,10 +1468,19 @@ mod dpl {
         if ansi {
             let session = ctx.memory.read::<u32>(conn.wrapping_add(8));
             if session == 0 || ctx.memory.read::<u32>(session) != SESSIONDESC2_SIZE {
+                // provenance: wine-informed dlls/dplayx/dplobby.c IDirectPlayLobby3AImpl_SetConnectionSettings (LGPL-2.1-or-later)
+                // Wine's retry has made the application lobbied already (dplobby.c:1062-1067,
+                // DPLAYX_CreateLobbyApplication), with no settings, before this check fails
+                // (dplayx_global.c:917-930).
+                state(|s| {
+                    s.apps.entry(target).or_default();
+                });
                 return DPERR_INVALIDPARAMS;
             }
         }
-        let c = read_conn(ctx, conn, ansi);
+        let Some(c) = read_conn(ctx, conn, ansi) else {
+            return DPERR_INVALIDPARAMS;
+        };
         state(|s| {
             s.apps.entry(target).or_default().conn = Some(c);
         });
@@ -1539,7 +1570,9 @@ mod dpl {
         });
         if lobbied { DPERR_NOTLOBBIED } else { DP_OK }
     }
+// provenance: wine-port dlls/dplayx/dplobby.c DPL_CreateCompoundAddress (lines 1108-1275) (LGPL-2.1-or-later)
 
+    // provenance: wine-port dlls/dplayx/dplobby.c [DPL_CreateCompoundAddress] (LGPL-2.1-or-later)
     /// The size of an address of `elements` and, with room, the address: a DPAID_TotalSize chunk,
     /// then a chunk per element Wine knows (provider GUIDs, phone/modem/INet strings of the
     /// interface's kind, a port, a COM port); others are skipped. A string GUID of the other
@@ -1687,15 +1720,36 @@ mod dpl {
         })
     }
 
-    /// The connection settings at `conn`, as DPLAYX_CopyConnStructA/W copies them.
-    fn read_conn(ctx: &Context, conn: u32, ansi: bool) -> Conn {
-        let head: [u8; 40] = ctx.memory.read(conn);
+    // provenance: wine-informed dlls/dplayx/dplayx_global.c DPLAYX_CopyConnStructA (LGPL-2.1-or-later)
+    /// `N` bytes of guest memory at `at`, None where they aren't all there (Wine would fault).
+    fn guest_array<const N: usize>(ctx: &Context, at: u32) -> Option<[u8; N]> {
+        crate::guest::bytes(&ctx.memory, at, N).and_then(|b| <[u8; N]>::try_from(b).ok())
+    }
+
+    /// The most address bytes taken: Wine copies the whole DPLCONNECTION into one 508-byte block
+    /// of its shared heap (dplayx_global.c:78-84, DPLAYX_PrivHeapAlloc:107-117 clamps the
+    /// request and the copy overruns it), so a real address is far smaller.
+    const MAX_ADDRESS: u32 = 1 << 16;
+
+    /// The connection settings at `conn`, as DPLAYX_CopyConnStructA/W copies them; None (logged
+    /// as a bad pointer) for a structure, session, name or address that isn't in guest memory, or
+    /// an address over MAX_ADDRESS, where Wine faults or overruns its block.
+    fn read_conn(ctx: &Context, conn: u32, ansi: bool) -> Option<Conn> {
+        let bad = |at: u32| {
+            crate::guest::bad_pointer("IDirectPlayLobby::SetConnectionSettings", at);
+            None
+        };
+        let Some(head) = guest_array::<40>(ctx, conn) else {
+            return bad(conn);
+        };
         // A DWORD of the structure at `at` (its pointers and sizes), read from guest memory.
         let word = |at: u32, off: u32| ctx.memory.read::<u32>(at.wrapping_add(off));
         let session = match word(conn, 8) {
             0 => None,
             p => {
-                let desc: [u8; 80] = ctx.memory.read(p);
+                let Some(desc) = guest_array::<80>(ctx, p) else {
+                    return bad(p);
+                };
                 Some((
                     desc,
                     read_text(ctx, word(p, 48), ansi),
@@ -1706,7 +1760,9 @@ mod dpl {
         let player = match word(conn, 12) {
             0 => None,
             p => {
-                let name: [u8; 16] = ctx.memory.read(p);
+                let Some(name) = guest_array::<16>(ctx, p) else {
+                    return bad(p);
+                };
                 Some((
                     name,
                     read_text(ctx, word(p, 8), ansi),
@@ -1717,19 +1773,26 @@ mod dpl {
         let address_size = word(conn, 36);
         let address = match word(conn, 32) {
             0 => None,
-            p => Some(
-                (0..address_size)
-                    .map(|i| ctx.memory.read::<u8>(p.wrapping_add(i)))
-                    .collect(),
-            ),
+            p => {
+                if address_size > MAX_ADDRESS {
+                    log::warn!(
+                        "dplayx: SetConnectionSettings: a {address_size}-byte address (Wine's whole block is 508 bytes): refused"
+                    );
+                    return bad(p);
+                }
+                match crate::guest::bytes(&ctx.memory, p, address_size as usize) {
+                    Some(b) => Some(b.to_vec()),
+                    None => return bad(p),
+                }
+            }
         };
-        Conn {
+        Some(Conn {
             head,
             session,
             player,
             address,
             address_size,
-        }
+        })
     }
 
     /// A stored string in the kind `ansi` asks for: as stored, or converted when the settings
@@ -1761,6 +1824,7 @@ mod dpl {
         })
     }
 
+    // provenance: wine-port dlls/dplayx/dplayx_global.c DPLAYX_SizeOfLobbyDataA (683-728), DPLAYX_SizeOfLobbyDataW (730-) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     // Wine: dlls/dplayx/dplayx_global.c DPLAYX_SizeOfLobbyDataA/W
     fn conn_size(c: &Conn, ansi: bool) -> u32 {
         let mut n = DPLCONNECTION_SIZE;
@@ -1797,6 +1861,7 @@ mod dpl {
         start
     }
 
+    // provenance: wine-port dlls/dplayx/dplayx_global.c DPLAYX_CopyConnStructA (547-613), DPLAYX_CopyConnStructW (615-681) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     // Wine: dlls/dplayx/dplayx_global.c DPLAYX_CopyConnStructA/W
     fn write_conn(ctx: &mut Context, dest: u32, c: &Conn, ansi: bool) {
         ctx.memory.write(dest, c.head);
@@ -2086,6 +2151,7 @@ pub fn create_instance(ctx: &mut Context, lobby: bool, outer: u32, riid: u32) ->
     }
 }
 
+// provenance-begin: wine-data/fact dlls/dplayx/dplay.c dp_vt/dp2_vt/dp3_vt/dp4_vt and IDirectPlay*Impl_* signatures; dlls/dplayx/dplobby.c dpl3_vt; dpclassfactory.c (borderline: see plans/PROVENANCE_INVENTORY.md)
 pub mod IClassFactory {
     use super::*;
 
@@ -5821,6 +5887,7 @@ pub mod IDirectPlayLobby3A {
         dpl::WaitForConnectionSettings(ctx, this, flags)
     }
 }
+// provenance-end
 
 #[cfg(test)]
 mod tests {
@@ -5902,6 +5969,7 @@ mod tests {
         state(|s| s.lobby_of.get(&p).map(|o| o.1))
     }
 
+    // provenance: wine-data dlls/dplayx/tests/dplayx.c test_COM (10395-10456), test_COM_dplobby (10458-10515), test_DirectPlayCreate (2358-2386) (LGPL-2.1-or-later)
     /// Wine's test_COM, test_COM_dplobby and test_DirectPlayCreate (dlls/dplayx/tests/dplayx.c),
     /// and the class objects: CoCreateInstance refuses aggregation and an interface of the
     /// other class; every DirectPlay interface shares one count, so releasing what
@@ -6119,6 +6187,7 @@ mod tests {
         });
     }
 
+    // provenance-begin: wine-informed dlls/dplayx/dplay.c IDirectPlay4Impl_* prologues (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Every method of every DirectPlay interface: IDirectPlay's are Wine's E_NOTIMPL stubs, the
     /// others answer as Wine's do with no provider (check_dplay_methods). Each interface's
     /// QueryInterface, AddRef and Release work on the one shared count.
@@ -6252,6 +6321,7 @@ mod tests {
         );
     }
 
+    // provenance: wine-data dlls/dplayx/tests/dplayx.c test_EnumConnections (2572-2673), test_EnumerateProviders (2424-) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Wine's test_EnumerateProviders and test_EnumConnections with no provider registered:
     /// DP_OK and no callback (setup's callback fails the test if called); a NULL callback
     /// DPERR_INVALIDPARAMS; flags naming neither kind of connection DPERR_INVALIDFLAGS.
@@ -7943,6 +8013,7 @@ mod tests {
             }
         }
     }
+    // provenance-end
 
     /// Record the callbacks' arguments (instead of failing the test) and answer `ret`.
     fn record_callbacks(ret: u32) -> std::rc::Rc<std::cell::RefCell<Vec<[u32; 4]>>> {
@@ -8139,6 +8210,7 @@ mod tests {
                 DP_OK
             );
 
+            // provenance-begin: wine-data dlls/dplayx/tests/dplayx.c test_EnumAddresses (2773-2823) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
             // test_EnumAddresses: TCP/IP's provider and an unknown GUID.
             let els = 0x3000;
             ctx.memory.write(els, guid_bytes(DPAID_SERVICEPROVIDER));
@@ -8182,6 +8254,7 @@ mod tests {
             );
             // A callback answering FALSE stops it.
             let seen = record_callbacks(0);
+            // provenance-end
             assert_eq!(
                 IDirectPlayLobby3::EnumAddress(ctx, w, CALLBACK_4, addr, 60, 0),
                 DP_OK
@@ -8375,5 +8448,60 @@ mod tests {
             );
             assert_eq!(ctx.memory.read::<[u32; 4]>(out), [40, 0, 0, 0]);
         });
+    }
+
+    /// Settings Wine can't copy: a session description, name or address outside guest memory, or
+    /// an address far over Wine's 508-byte block (dplayx_global.c:78-117), are refused with
+    /// DPERR_INVALIDPARAMS and logged as bad pointers, never a host panic or a huge host copy.
+    /// And an ANSI call with a bad session description still leaves the application lobbied, as
+    /// Wine's retry does (dplobby.c:1062-1067 creates it before dplayx_global.c:917-930 fails the
+    /// check): WaitForConnectionSettings then answers DPERR_NOTLOBBIED (dplobby.c's FIXME).
+    #[test]
+    fn connection_settings_bad_pointers() {
+        in_own_process(
+            concat!(module_path!(), "::connection_settings_bad_pointers"),
+            || {
+                let (mut ctx, _m) = setup();
+                let ctx = &mut ctx;
+                let w = dplobby_create(ctx, IID_IDIRECTPLAYLOBBY3).unwrap();
+                let a = dplobby_create(ctx, IID_IDIRECTPLAYLOBBY3A).unwrap();
+                let (conn, desc) = (0x3000, 0x3040);
+                let other = process_id(ctx) + 9;
+                let top = 0xffff_ff00;
+                for (session, name, address, size) in [
+                    (top, 0, 0, 0),
+                    (0, top, 0, 0),
+                    (0, 0, top, 0x400),
+                    (0, 0, 0x3100, 0x7fff_0000),
+                ] {
+                    ctx.memory
+                        .write::<[u32; 4]>(conn, [DPLCONNECTION_SIZE, 0, session, name]);
+                    ctx.memory.write::<[u32; 2]>(conn + 32, [address, size]);
+                    assert_eq!(
+                        IDirectPlayLobby3::SetConnectionSettings(ctx, w, 0, other, conn),
+                        DPERR_INVALIDPARAMS,
+                        "{session:#x} {name:#x} {address:#x} {size:#x}"
+                    );
+                }
+                assert_eq!(
+                    IDirectPlayLobby3A::WaitForConnectionSettings(ctx, a, 0),
+                    DP_OK,
+                    "not lobbied yet"
+                );
+                ctx.memory
+                    .write::<[u32; 4]>(conn, [DPLCONNECTION_SIZE, 0, desc, 0]);
+                ctx.memory.write::<[u32; 2]>(conn + 32, [0, 0]);
+                ctx.memory.write::<u32>(desc, 0); // not a DPSESSIONDESC2's size
+                assert_eq!(
+                    IDirectPlayLobby3A::SetConnectionSettings(ctx, a, 0, 0, conn),
+                    DPERR_INVALIDPARAMS
+                );
+                assert_eq!(
+                    IDirectPlayLobby3A::WaitForConnectionSettings(ctx, a, 0),
+                    DPERR_NOTLOBBIED,
+                    "lobbied by the failed call, as Wine's"
+                );
+            },
+        );
     }
 }

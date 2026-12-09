@@ -1,0 +1,12 @@
+# win32/winapi/src/user32/text.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/text.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/user32/text.c"]
+introduced_by = ["eaab1909"]
+found_by = "header"
+status = "tainted"
+replaced_by = {}
+note = "Wine user32/text.c LGPL"

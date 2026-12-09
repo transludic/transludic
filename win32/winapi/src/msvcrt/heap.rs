@@ -40,6 +40,8 @@ pub fn malloc(ctx: &mut Context, size: u32) -> u32 {
     alloc(ctx, size)
 }
 
+// Wine: dlls/msvcrt/heap.c calloc: count * size overflowing is NULL with ENOMEM; otherwise a
+// HEAP_ZERO_MEMORY block, NULL when the heap can't give one.
 #[win32_derive::dllexport(cdecl)]
 pub fn calloc(ctx: &mut Context, count: u32, size: u32) -> u32 {
     let Some(total) = count.checked_mul(size) else {
@@ -47,8 +49,13 @@ pub fn calloc(ctx: &mut Context, count: u32, size: u32) -> u32 {
         return 0;
     };
     let p = alloc(ctx, total);
-    if p != 0 {
-        ctx.memory[p..][..total as usize].fill(0);
+    // (alloc's block is the heap's, guest memory: a range outside it is a heap bug, failed as
+    // a full heap.)
+    if p != 0 && !crate::guest::fill(&mut ctx.memory, p, total as usize, 0) {
+        log::error!("calloc: block {p:#x}+{total:#x} isn't guest memory");
+        release(ctx, p);
+        super::set_errno(ctx, super::ENOMEM);
+        return 0;
     }
     p
 }
@@ -92,7 +99,57 @@ pub fn _strdup(ctx: &mut Context, s: u32) -> u32 {
     }
     let bytes = ctx.memory.read_cstr(s).to_vec();
     let p = alloc(ctx, bytes.len() as u32 + 1);
-    ctx.memory[p..][..bytes.len()].copy_from_slice(&bytes);
-    ctx.memory.write::<u8>(p + bytes.len() as u32, 0);
+    // Wine: dlls/msvcrt/string.c _strdup copies only when malloc succeeded: NULL (errno ENOMEM,
+    // set by alloc) otherwise. (It wrote the copy at address 0 then.)
+    if p == 0 {
+        return 0;
+    }
+    if !crate::guest::write_cstr(&mut ctx.memory, p, &bytes) {
+        log::error!("_strdup: block {p:#x} isn't guest memory");
+        release(ctx, p);
+        super::set_errno(ctx, super::ENOMEM);
+        return 0;
+    }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A full heap: Wine's _strdup copies only when malloc succeeded (string.c), returning NULL
+    /// (it wrote the copy at address 0); calloc is NULL (heap.c: msvcrt_heap_alloc's NULL), and
+    /// a block it does give is zeroed.
+    #[test]
+    fn full_heap_is_null() {
+        crate::test_util::in_own_process(concat!(module_path!(), "::full_heap_is_null"), || {
+            let mut ctx = crate::test_util::context();
+            kernel32::init_state(0x40_0000, 0..0);
+            kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x1000);
+            let long = vec![b'a'; 0x1800];
+            assert!(crate::guest::write_cstr(&mut ctx.memory, 0x2000, &long));
+            assert_eq!(_strdup(&mut ctx, 0x2000), 0);
+            assert!(
+                ctx.memory
+                    .bytes
+                    .get(..16)
+                    .is_some_and(|b| b.iter().all(|&x| x == 0))
+            );
+            assert_eq!(calloc(&mut ctx, 0x800, 2), 0);
+            assert_eq!(calloc(&mut ctx, 0x1_0000, 0x1_0000), 0);
+            let m = malloc(&mut ctx, 0x20);
+            assert!(crate::guest::fill(&mut ctx.memory, m, 0x20, 0x5a));
+            free(&mut ctx, m);
+            let p = calloc(&mut ctx, 0x10, 2);
+            assert_ne!(p, 0);
+            assert!(
+                crate::guest::bytes(&ctx.memory, p, 0x20)
+                    .is_some_and(|b| b.iter().all(|&x| x == 0))
+            );
+            assert!(crate::guest::write_cstr(&mut ctx.memory, 0x2000, b"abc"));
+            let q = _strdup(&mut ctx, 0x2000);
+            assert_ne!(q, 0);
+            assert_eq!(ctx.memory.read::<[u8; 4]>(q), *b"abc\0");
+        });
+    }
 }

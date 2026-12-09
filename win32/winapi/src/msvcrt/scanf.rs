@@ -1,4 +1,8 @@
-//! sscanf over a string.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// The scanner is a port of FreeBSD libc (the notice below); the rest is Apache-2.0.
+// See NOTICE and doc/LICENSING.md.
+
+//! sscanf, swscanf and fscanf.
 //!
 //! Provenance: a Rust port of FreeBSD libc's lib/libc/stdio/vfscanf.c (`__svfscanf`, its
 //! integer recognizer `parseint_fsm`/`parseint` and the scanset parser `__sccl`),
@@ -48,20 +52,91 @@ use runtime::Context;
 use super::printf::Args;
 use super::string::{is_space, parse_float};
 
-/// The input string, up to its terminator.
-struct Input<'a> {
-    s: &'a [u8],
+// provenance: wine-informed dlls/msvcrt/scanf.h (streams, wide scanning, EOF and lookahead rules) (LGPL-2.1-or-later)
+/// The input: a string up to its terminator, or a stream read one character at a time (Wine's
+/// _GETC_: fgetc, or fgetwc for wide scanning), what was read but not consumed being given back
+/// at the end (_UNGETC_). Characters are UTF-16 units; narrow input's are bytes.
+struct Input {
+    s: Vec<u16>,
     pos: usize,
+    stream: Option<u32>,
+    /// Wide scanning (swscanf): blanks are iswspace's, a stream is read with fgetwc.
+    wide: bool,
+    eof: bool,
 }
 
-impl Input<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.s.get(self.pos).copied().filter(|&c| c != 0)
+impl Input {
+    fn string(s: Vec<u16>, wide: bool) -> Self {
+        Input {
+            s,
+            pos: 0,
+            stream: None,
+            wide,
+            eof: true,
+        }
     }
 
-    fn skip_space(&mut self) {
-        while self.peek().is_some_and(is_space) {
-            self.pos += 1;
+    /// The character at `i`, reading the stream up to it.
+    fn at(&mut self, ctx: &mut Context, i: usize) -> Option<u16> {
+        while self.s.len() <= i && !self.eof {
+            let Some(file) = self.stream else { break };
+            let c = if self.wide {
+                let c = super::stdio::fgetwc(ctx, file);
+                (c != 0xffff).then_some(c as u16)
+            } else {
+                let c = super::stdio::fgetc(ctx, file);
+                (c >= 0).then_some(c as u16)
+            };
+            match c {
+                Some(c) => self.s.push(c),
+                None => self.eof = true,
+            }
+        }
+        self.s
+            .get(i)
+            .copied()
+            .filter(|&c| c != 0 || self.stream.is_some())
+    }
+
+    fn peek(&mut self, ctx: &mut Context) -> Option<u16> {
+        self.at(ctx, self.pos)
+    }
+
+    fn space(&self, c: u16) -> bool {
+        if self.wide {
+            super::wide::is_wspace(c)
+        } else {
+            u8::try_from(c).is_ok_and(is_space)
+        }
+    }
+
+    /// Whether `c` ends a %s field. Microsoft's wide scanning ends one only at the C locale's
+    /// blanks (0x09-0x0d, 0x20): U+3000, U+00A0 and U+2028 are part of the field, though they
+    /// are skipped before it (issue 0734); Wine ends it at any iswspace character.
+    // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 swscanf %ls (observed)
+    fn ends_field(&self, c: u16) -> bool {
+        if self.wide && super::ms::ms_crt() {
+            u8::try_from(c).is_ok_and(is_space)
+        } else {
+            self.space(c)
+        }
+    }
+
+    fn skip_space(&mut self, ctx: &mut Context) {
+        while self.peek(ctx).is_some_and(|c| self.space(c)) {
+            self.pos = self.pos.wrapping_add(1);
+        }
+    }
+
+    /// Give a stream back what was read past the scan's end.
+    fn give_back(&mut self, ctx: &mut Context) {
+        let Some(file) = self.stream else { return };
+        for &c in self.s.get(self.pos..).unwrap_or(&[]).iter().rev() {
+            if self.wide {
+                super::stdio::ungetwc(ctx, u32::from(c), file);
+            } else {
+                super::stdio::ungetc(ctx, i32::from(c), file);
+            }
         }
     }
 }
@@ -83,6 +158,7 @@ struct Flags {
     wide: bool,
 }
 
+// provenance-begin: other-BSD-3-Clause FreeBSD libc (freebsd-ltp/fbsd-src/lib/libc) stdio/vfscanf.c parseint_fsm (lines 304-412) and parseint (lines 421-451) (BSD-3-Clause)
 #[derive(PartialEq, Clone, Copy)]
 enum IntState {
     Begin,
@@ -138,25 +214,46 @@ fn parseint_fsm(c: u8, state: &mut IntState, base: &mut u32, prefix: bool) -> bo
 }
 
 /// Read an integer of at most `width` characters (vfscanf.c's parseint): returns its text
-/// and the base it turned out to be in. A lone sign is given back, and so is the x of a lone
-/// "0x" prefix (it reads as 0).
-fn parseint<'a>(inp: &mut Input<'a>, width: usize, mut base: u32, prefix: bool) -> (&'a [u8], u32) {
+/// and the base it turned out to be in. From a string a lone sign is given back, and so is the
+/// x of a lone "0x" prefix (it reads as 0); from a stream both are consumed and no number is
+/// read (Wine's !seendigit).
+fn parseint(
+    ctx: &mut Context,
+    inp: &mut Input,
+    width: usize,
+    mut base: u32,
+    prefix: bool,
+) -> (Vec<u8>, u32) {
     let start = inp.pos;
     let mut state = IntState::Begin;
     let mut n = 0;
     while n < width {
-        let Some(c) = inp.peek() else { break };
-        if !parseint_fsm(c, &mut state, &mut base, prefix) {
+        let Some(c) = inp.peek(ctx) else { break };
+        if !parseint_fsm(u8::try_from(c).unwrap_or(0), &mut state, &mut base, prefix) {
             break;
         }
-        inp.pos += 1;
-        n += 1;
+        inp.pos = inp.pos.wrapping_add(1);
+        n = n.wrapping_add(1);
     }
+    // A string gets the sign or the x back; Wine's stream scanning consumes them (it gives back
+    // only its one character of lookahead) (tools/wineprobe/msvcrt_batch7: " -x" leaves "x").
+    // A stream's lone sign or "0x" is no number (Wine: !seendigit).
     if state == IntState::HaveSign || state == IntState::HavePrefix {
+        if inp.stream.is_some() {
+            return (Vec::new(), base.max(2));
+        }
         inp.pos -= 1;
     }
-    (&inp.s[start..inp.pos], base.max(2))
+    let text = inp
+        .s
+        .get(start..inp.pos)
+        .unwrap_or(&[])
+        .iter()
+        .map(|&c| c as u8)
+        .collect();
+    (text, base.max(2))
 }
+// provenance-end
 
 /// The value of parseint's text, as strtoimax (`signed`) or strtoumax would give it:
 /// saturated on overflow, and for strtoumax a negative number is negated in u64.
@@ -195,19 +292,22 @@ fn int_value(text: &[u8], base: u32, signed: bool) -> u64 {
     }
 }
 
-/// The scanset after "%[" (vfscanf.c's __sccl): the table of accepted characters and where
-/// the format continues. The first character may be ']' (or '-') without being special, the
-/// last may be '-'.
-fn scanset(fmt: &[u8], mut p: usize) -> ([bool; 256], usize) {
+// provenance: other-BSD-3-Clause lib/libc/stdio/vfscanf.c [__sccl] (BSD-3-Clause)
+/// The scanset after "%[" (vfscanf.c's __sccl): the table of accepted characters (every UTF-16
+/// unit) and where the format continues. The first character may be ']' (or '-') without being
+/// special, the last may be '-'.
+fn scanset(fmt: &[u16], mut p: usize) -> (Vec<bool>, usize) {
     let f = |i: usize| fmt.get(i).copied().unwrap_or(0);
+    const CLOSE: u16 = b']' as u16;
+    const DASH: u16 = b'-' as u16;
     let mut c = f(p);
-    p += 1;
-    let negate = c == b'^';
+    p = p.wrapping_add(1);
+    let negate = c == u16::from(b'^');
     if negate {
         c = f(p);
-        p += 1;
+        p = p.wrapping_add(1);
     }
-    let mut tab = [negate; 256];
+    let mut tab = vec![negate; 0x10000];
     if c == 0 {
         return (tab, p - 1); // format ended before closing ]
     }
@@ -217,21 +317,21 @@ fn scanset(fmt: &[u8], mut p: usize) -> ([bool; 256], usize) {
         let mut from = Some(c); // what a following '-' makes a range from
         loop {
             let n = f(p);
-            p += 1;
+            p = p.wrapping_add(1);
             match n {
                 0 => return (tab, p - 1), // format ended too soon
-                b']' => return (tab, p),  // end of scanset
-                b'-' => match from {
-                    Some(lo) if f(p) != b']' && f(p) != 0 => {
+                CLOSE => return (tab, p), // end of scanset
+                DASH => match from {
+                    Some(lo) if f(p) != CLOSE && f(p) != 0 => {
                         let hi = f(p);
-                        p += 1;
+                        p = p.wrapping_add(1);
                         for x in lo.min(hi)..=lo.max(hi) {
                             tab[x as usize] = v;
                         }
                         from = None;
                     }
                     _ => {
-                        c = b'-';
+                        c = DASH;
                         break;
                     }
                 },
@@ -244,74 +344,135 @@ fn scanset(fmt: &[u8], mut p: usize) -> ([bool; 256], usize) {
     }
 }
 
-fn store_char(ctx: &mut Context, at: u32, c: u8, wide: bool) -> u32 {
+/// Store a character: a narrow destination gets the unit's low byte (Wine's _WIDE2SUPPORTED_ and
+/// _CHAR2SUPPORTED_ don't convert).
+fn store_char(ctx: &mut Context, at: u32, c: u16, wide: bool) -> u32 {
     if wide {
-        ctx.memory.write::<u16>(at, c as u16);
-        at + 2
+        ctx.memory.write::<u16>(at, c);
+        at.wrapping_add(2)
     } else {
-        ctx.memory.write::<u8>(at, c);
-        at + 1
+        ctx.memory.write::<u8>(at, c as u8);
+        at.wrapping_add(1)
     }
 }
 
-/// Scan `input` by `fmt`, storing through the pointers in `args` (vfscanf.c's __svfscanf).
+/// A format character as ASCII for matching conversions and flags (0xff for any other).
+fn ascii(c: u16) -> u8 {
+    u8::try_from(c).ok().filter(u8::is_ascii).unwrap_or(0xff)
+}
+
+// provenance: wine-informed dlls/msvcrt/scanf.h (the w/l/h prefix and %c/%s/%[ width rules)
+/// Whether a conversion stores wide characters: w or l make it wide, then h narrow, else %c, %s
+/// and %[ have the scan's own width and %C, %S the other.
+// Wine: dlls/msvcrt/scanf.h (case 's', 'S', 'c', 'C', '[': w_prefix || l_prefix, then
+// h_prefix, then WIDE_SCANF).
+fn wide_conv(fl: &Flags, conv: u8, wide_scan: bool) -> bool {
+    if fl.wide || fl.long {
+        true
+    } else if fl.h > 0 {
+        false
+    } else if matches!(conv, b'C' | b'S') {
+        !wide_scan
+    } else {
+        wide_scan
+    }
+}
+
+fn literal(ctx: &mut Context, inp: &mut Input, c: u16) -> Result<(), bool> {
+    match inp.peek(ctx) {
+        None => Err(true),
+        Some(x) if x != c => Err(false),
+        Some(_) => {
+            inp.pos = inp.pos.wrapping_add(1);
+            Ok(())
+        }
+    }
+}
+
+// provenance: other-BSD-3-Clause lib/libc/stdio/vfscanf.c [__svfscanf] (BSD-3-Clause)
+/// Scan `inp` by `fmt`, storing through the pointers in `args` (vfscanf.c's __svfscanf).
 /// Returns the count of fields assigned, or EOF (-1) if the input ended before the first
-/// conversion.
-fn scan(ctx: &mut Context, input: &[u8], fmt: &[u8], args: &mut Args) -> i32 {
+/// conversion. A stream gets back what was read past the end.
+// Wine: dlls/msvcrt/scanf.h: an empty format reads nothing (0); otherwise the first character
+// is read at once and an empty input is EOF (-1) whatever the format; the scan always holds one
+// character of lookahead, so reaching a stream's end sets its EOF flag even when the last
+// conversion took the last character (issue 0598).
+//
+// Microsoft's runtimes (msvcrt.dll 6.00, msvcr71 7.10; issue 0733, tools/wineprobe/msvcrt_ms)
+// read only what a conversion needs: nothing past the last character a %c, %[n]c or literal took,
+// so the stream's EOF flag stays clear; input failure before the first conversion is EOF, so
+// sscanf("  ", "%d") is -1 (Wine gives 0); wide scanning never returns EOF (swscanf(L"", L"%d") is
+// 0); and in msvcr71 a blank directive at the end isn't EOF (sscanf("", " ") is 0), where
+// msvcrt.dll 6.00 still makes an empty narrow input EOF as Wine does.
+fn scan(ctx: &mut Context, mut inp: Input, fmt: &[u16], args: &mut Args) -> i32 {
+    if fmt.is_empty() {
+        return 0;
+    }
+    // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 scanf end of input (observed)
+    let ms = super::ms::ms_crt();
+    let empty_is_eof = !ms || !(inp.wide || super::ms::ms71());
+    if empty_is_eof && inp.peek(ctx).is_none() {
+        return if ms && inp.wide { 0 } else { -1 };
+    }
+    let r = scan_input(ctx, &mut inp, fmt, args);
+    if !ms {
+        inp.peek(ctx);
+    }
+    inp.give_back(ctx);
+    if ms && inp.wide && r == -1 { 0 } else { r }
+}
+
+fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) -> i32 {
     let ptr64 = ctx.cpu.long_mode();
     let f = |i: usize| fmt.get(i).copied().unwrap_or(0);
-    let mut inp = Input { s: input, pos: 0 };
-    let (mut nassigned, mut nconversions) = (0, 0);
+    let (mut nassigned, mut nconversions) = (0i32, 0i32);
     let mut p = 0;
     // `Err(true)`: input failure; `Err(false)`: match failure.
     let result: Result<(), bool> = loop {
         let c = f(p);
-        p += 1;
+        p = p.wrapping_add(1);
         if c == 0 {
             break Ok(());
         }
-        if is_space(c) {
-            inp.skip_space();
+        if inp.space(c) {
+            inp.skip_space(ctx);
             continue;
         }
-        let literal = |inp: &mut Input, c: u8| -> Result<(), bool> {
-            match inp.peek() {
-                None => Err(true),
-                Some(x) if x != c => Err(false),
-                Some(_) => {
-                    inp.pos += 1;
-                    Ok(())
-                }
-            }
-        };
-        if c != b'%' {
-            if let Err(e) = literal(&mut inp, c) {
+        if c != u16::from(b'%') {
+            if let Err(e) = literal(ctx, inp, c) {
                 break Err(e);
             }
             continue;
         }
         let mut fl = Flags::default();
         let mut width: usize = 0;
-        let conv = loop {
+        let (conv, conv_unit) = loop {
             let c = f(p);
-            p += 1;
-            match c {
+            p = p.wrapping_add(1);
+            let a = if c == 0 { 0 } else { ascii(c) };
+            match a {
                 b'*' => fl.suppress = true,
-                b'h' => fl.h += 1,
+                b'h' => fl.h = fl.h.wrapping_add(1),
                 b'l' if fl.long => fl.llong = true,
                 b'l' => fl.long = true,
                 b'L' => fl.ldouble = true,
                 b'j' => fl.llong = true,
                 b'z' | b't' => fl.native = true,
                 b'w' => fl.wide = true,
-                b'I' if f(p) == b'6' && f(p + 1) == b'4' => {
+                b'I' if f(p) == u16::from(b'6') && f(p.wrapping_add(1)) == u16::from(b'4') => {
                     fl.llong = true;
-                    p += 2;
+                    p = p.wrapping_add(2);
                 }
-                b'I' if f(p) == b'3' && f(p + 1) == b'2' => p += 2,
+                b'I' if f(p) == u16::from(b'3') && f(p.wrapping_add(1)) == u16::from(b'2') => {
+                    p = p.wrapping_add(2)
+                }
                 b'I' => fl.native = true,
-                b'0'..=b'9' => width = width.saturating_mul(10).saturating_add((c - b'0') as usize),
-                _ => break c,
+                b'0'..=b'9' => {
+                    width = width
+                        .saturating_mul(10)
+                        .saturating_add(usize::from(a.wrapping_sub(b'0')))
+                }
+                _ => break (a, c),
             }
         };
         let width_or = |default: usize| if width == 0 { default } else { width };
@@ -335,53 +496,56 @@ fn scan(ctx: &mut Context, input: &[u8], fmt: &[u8], args: &mut Args) -> i32 {
             b'd' | b'i' | b'o' | b'u' | b'x' | b'X' | b'p' | b'P' | b'e' | b'E' | b'f' | b'g'
             | b'G' | b's' | b'S' | b'c' | b'C' | b'[' => {}
             // %% and (msvcrt) any other character: match it.
-            c => {
-                if let Err(e) = literal(&mut inp, c) {
+            _ => {
+                if let Err(e) = literal(ctx, inp, conv_unit) {
                     break Err(e);
                 }
                 continue;
             }
         }
         // We have a conversion that requires input.
-        if inp.peek().is_none() {
+        if inp.peek(ctx).is_none() {
             break Err(true);
         }
         // Consume leading white space, except for formats that suppress this.
         if !matches!(conv, b'c' | b'C' | b'[') {
-            inp.skip_space();
-            if inp.peek().is_none() {
+            inp.skip_space(ctx);
+            if inp.peek(ctx).is_none() {
                 break Err(true);
             }
         }
         match conv {
             b'c' | b'C' => {
-                let wide = fl.wide || fl.long || (conv == b'C' && fl.h == 0);
+                let wide = wide_conv(&fl, conv, inp.wide);
                 let mut dst = if fl.suppress { 0 } else { args.ptr(ctx) };
                 let mut n = 0;
                 while n < width_or(1) {
-                    let Some(c) = inp.peek() else { break };
+                    let Some(c) = inp.peek(ctx) else { break };
                     if !fl.suppress {
                         dst = store_char(ctx, dst, c, wide);
                     }
-                    inp.pos += 1;
-                    n += 1;
+                    inp.pos = inp.pos.wrapping_add(1);
+                    n = n.wrapping_add(1);
                 }
             }
             b'[' => {
                 let (tab, next) = scanset(fmt, p);
                 p = next;
-                let wide = fl.wide || fl.long;
+                let wide = wide_conv(&fl, conv, inp.wide);
                 let mut dst = if fl.suppress { 0 } else { args.ptr(ctx) };
                 let mut n = 0;
                 while n < width_or(usize::MAX) {
-                    let Some(c) = inp.peek().filter(|&c| tab[c as usize]) else {
+                    let Some(c) = inp
+                        .peek(ctx)
+                        .filter(|&c| tab.get(usize::from(c)).copied().unwrap_or(false))
+                    else {
                         break;
                     };
                     if !fl.suppress {
                         dst = store_char(ctx, dst, c, wide);
                     }
-                    inp.pos += 1;
-                    n += 1;
+                    inp.pos = inp.pos.wrapping_add(1);
+                    n = n.wrapping_add(1);
                 }
                 if n == 0 {
                     break Err(false);
@@ -391,33 +555,43 @@ fn scan(ctx: &mut Context, input: &[u8], fmt: &[u8], args: &mut Args) -> i32 {
                 }
             }
             b's' | b'S' => {
-                let wide = fl.wide || fl.long || (conv == b'S' && fl.h == 0);
+                let wide = wide_conv(&fl, conv, inp.wide);
                 let mut dst = if fl.suppress { 0 } else { args.ptr(ctx) };
                 let mut n = 0;
                 while n < width_or(usize::MAX) {
-                    let Some(c) = inp.peek().filter(|&c| !is_space(c)) else {
+                    let Some(c) = inp.peek(ctx).filter(|&c| !inp.ends_field(c)) else {
                         break;
                     };
                     if !fl.suppress {
                         dst = store_char(ctx, dst, c, wide);
                     }
-                    inp.pos += 1;
-                    n += 1;
+                    inp.pos = inp.pos.wrapping_add(1);
+                    n = n.wrapping_add(1);
                 }
                 if !fl.suppress {
                     store_char(ctx, dst, 0, wide);
                 }
             }
             b'e' | b'E' | b'f' | b'g' | b'G' => {
-                let end = inp
-                    .s
-                    .len()
-                    .min(inp.pos.saturating_add(width_or(usize::MAX)));
-                let (v, used, _) = parse_float(&inp.s[inp.pos..end]);
+                // The characters a number can be made of, up to the width (a stream is read
+                // that far; what parse_float leaves stays for what follows).
+                let limit = width_or(usize::MAX);
+                let mut text = Vec::new();
+                while text.len() < limit {
+                    let Some(c) = inp.at(ctx, inp.pos.wrapping_add(text.len())) else {
+                        break;
+                    };
+                    let a = ascii(c);
+                    if !(a.is_ascii_alphanumeric() || matches!(a, b'+' | b'-' | b'.')) {
+                        break;
+                    }
+                    text.push(a);
+                }
+                let (v, used, _) = parse_float(&text);
                 if used == 0 {
                     break Err(false);
                 }
-                inp.pos += used;
+                inp.pos = inp.pos.wrapping_add(used);
                 if !fl.suppress {
                     let dst = args.ptr(ctx);
                     if fl.long || fl.llong || fl.ldouble {
@@ -436,12 +610,12 @@ fn scan(ctx: &mut Context, input: &[u8], fmt: &[u8], args: &mut Args) -> i32 {
                     b'x' | b'X' => (16, false, false),
                     _ => (16, false, true), // p, P
                 };
-                let (text, base) = parseint(&mut inp, width_or(usize::MAX), base, !pointer);
+                let (text, base) = parseint(ctx, inp, width_or(usize::MAX), base, !pointer);
                 if text.is_empty() {
                     break Err(false);
                 }
                 if !fl.suppress {
-                    let res = int_value(text, base, signed);
+                    let res = int_value(&text, base, signed);
                     let dst = args.ptr(ctx);
                     if (pointer || fl.native) && ptr64 || fl.llong {
                         ctx.memory.write::<u64>(dst, res);
@@ -454,9 +628,9 @@ fn scan(ctx: &mut Context, input: &[u8], fmt: &[u8], args: &mut Args) -> i32 {
             }
         }
         if !fl.suppress {
-            nassigned += 1;
+            nassigned = nassigned.wrapping_add(1);
         }
-        nconversions += 1;
+        nconversions = nconversions.wrapping_add(1);
     };
     match result {
         Err(true) if nconversions == 0 => -1, // input failure
@@ -464,11 +638,61 @@ fn scan(ctx: &mut Context, input: &[u8], fmt: &[u8], args: &mut Args) -> i32 {
     }
 }
 
+fn narrow(ctx: &Context, s: u32) -> Vec<u16> {
+    ctx.memory
+        .read_cstr(s)
+        .iter()
+        .map(|&b| u16::from(b))
+        .collect()
+}
+
+fn wide(ctx: &Context, s: u32) -> Vec<u16> {
+    ctx.memory.read_wstr(s).into_vec()
+}
+
+// Wine: dlls/msvcrt/scanf.c sscanf (scanf.h with STRING) (tools/wineprobe/msvcrt_batch2, _batch7).
 #[win32_derive::dllexport(cdecl)]
 pub fn sscanf(ctx: &mut Context) -> i32 {
     let mut a = Args::stack(ctx, 0);
     let (input, fmt) = (a.ptr(ctx), a.ptr(ctx));
-    let input = ctx.memory.read_cstr(input).to_vec();
-    let fmt = ctx.memory.read_cstr(fmt).to_vec();
-    scan(ctx, &input, &fmt, &mut a)
+    let input = Input::string(narrow(ctx, input), false);
+    let fmt = narrow(ctx, fmt);
+    scan(ctx, input, &fmt, &mut a)
+}
+
+/// swscanf: wide input and format; %s, %c and %[ store wide characters unless h is given.
+// Wine: dlls/msvcrt/scanf.c swscanf (scanf.h with WIDE_SCANF and STRING)
+// (tools/wineprobe/msvcrt_batch7).
+#[win32_derive::dllexport(cdecl)]
+pub fn swscanf(ctx: &mut Context) -> i32 {
+    let mut a = Args::stack(ctx, 0);
+    let (input, fmt) = (a.ptr(ctx), a.ptr(ctx));
+    let input = Input::string(wide(ctx, input), true);
+    let fmt = wide(ctx, fmt);
+    scan(ctx, input, &fmt, &mut a)
+}
+
+/// fscanf: the stream is read a character at a time; the characters read past the scan's end
+/// are pushed back (ungetc).
+// Wine: dlls/msvcrt/scanf.c fscanf (scanf.h with _GETC_ fgetc and _UNGETC_ ungetc; Wine gives
+// back only its one character of lookahead, here a rejected sign or "0x" is given back too)
+// (tools/wineprobe/msvcrt_batch7).
+#[win32_derive::dllexport(cdecl)]
+pub fn fscanf(ctx: &mut Context) -> i32 {
+    let mut a = Args::stack(ctx, 0);
+    let (file, fmt) = (a.ptr(ctx), a.ptr(ctx));
+    // Wine: an empty format is 0 before MSVCRT_CHECK_PMT(file) (EINVAL, EOF).
+    if file == 0 && ctx.memory.read::<u8>(fmt) != 0 {
+        super::set_errno(ctx, super::EINVAL);
+        return -1;
+    }
+    let input = Input {
+        s: Vec::new(),
+        pos: 0,
+        stream: Some(file),
+        wide: false,
+        eof: file == 0,
+    };
+    let fmt = narrow(ctx, fmt);
+    scan(ctx, input, &fmt, &mut a)
 }

@@ -25,7 +25,8 @@ try {
     cwd: web,
     stdio: ["ignore", "ignore", "inherit"],
     env: {
-      ...process.env,
+      // Without the new spellings of what's set here, which vite.host.config.js would read first.
+      ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("UTSUSHI_SITE_"))),
       THESEUS_SITE_OUT: out,
       VITE_THESEUS_HOSTED: "1",
       VITE_THESEUS_DATA: "./",

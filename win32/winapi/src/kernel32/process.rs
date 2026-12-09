@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 use zerocopy::FromBytes;
 
@@ -177,25 +178,6 @@ pub fn GetThreadContext(ctx: &mut Context, hThread: HANDLE, lpContext: u32) -> b
         return false;
     }
     crate::unimplemented_call!("kernel32!GetThreadContext", 0u32, hThread, lpContext) != 0
-}
-
-/// LoadModule: the program is looked up as Wine does (SearchPath with ".exe", then as given),
-/// whose failure is the return value; a found program would be started with CreateProcess,
-/// which doesn't run other programs here.
-// provenance: wine-informed dlls/kernel32/process.c LoadModule
-#[win32_derive::dllexport]
-pub fn LoadModule(ctx: &mut Context, lpModuleName: u32, lpParameterBlock: u32) -> u32 {
-    if lpModuleName == 0 {
-        return 2; // ERROR_FILE_NOT_FOUND
-    }
-    let name = ctx.memory.read_str(lpModuleName).to_string();
-    if super::lfile::search_path(None, &name, Some(".exe"))
-        .or_else(|| super::lfile::search_path(None, &name, None))
-        .is_none()
-    {
-        return 2; // ERROR_FILE_NOT_FOUND (SearchPath's)
-    }
-    crate::unimplemented_call!("kernel32!LoadModule", 2u32, lpModuleName, lpParameterBlock)
 }
 
 /// UTRegister/UTUnRegister and ThunkConnect32: Win95's 32-to-16-bit thunks, through Wine's

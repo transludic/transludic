@@ -12,6 +12,7 @@
 //! here is SDL's, no bus device.
 // Wine: dlls/dxdiagn/provider.c (IDxDiagProviderImpl_*, build_information_tree,
 // build_directsound_tree, dsound_enum), dlls/dxdiagn/container.c (IDxDiagContainerImpl_*)
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case)]
 
@@ -70,6 +71,7 @@ struct Node {
     children: Vec<usize>,
 }
 
+// provenance: wine-data/fact dlls/dxdiagn/provider.c build_information_tree, build_directsound_tree, dsound_enum (lines 1260-1350); dlls/winepulse.drv/pulse.c get_device_path (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The information tree (node 0 the root), as build_information_tree makes it, DirectSound only.
 fn build_tree() -> Vec<Node> {
     let node = |name: &str, props, children| Node {

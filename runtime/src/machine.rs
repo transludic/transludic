@@ -226,6 +226,27 @@ impl Context {
         self.indirect(addr, || format!("{addr:x}"))
     }
 
+    /// `indirect32` for an address that may not be code: None instead of the panic (a callback
+    /// address the program passed as data, which Windows would call inside an exception
+    /// handler).
+    pub fn try_indirect32(&self, addr: u32) -> Option<Cont> {
+        if addr == 0 {
+            return None;
+        }
+        if let Some(cont) = self.cache.borrow_mut().get(addr) {
+            return Some(cont);
+        }
+        let known = self.find_block(addr).is_some()
+            || self.find_func(addr).is_some()
+            || self.copied_code(addr).is_some()
+            || crate::interp::accepts(self, addr);
+        if !known {
+            // (Still recorded for tc's --entry-points-file: it may be code tc didn't find.)
+            crate::log_missing_addr(addr);
+        }
+        known.then(|| self.indirect32(addr))
+    }
+
     /// Given an address (jump target), look up the Cont registered for it.
     fn indirect(&self, addr: u32, addr_str: impl FnOnce() -> String) -> Cont {
         if addr == 0 {
@@ -270,10 +291,15 @@ impl Context {
     }
 
     /// Function mode: the translated function containing block `addr` (codemap.rs), unless it
-    /// is dropped from the code map for the interpreter (THESEUS_INTERP_FORCE).
+    /// is dropped from the code map for the interpreter (THESEUS_INTERP_FORCE) or is cold code
+    /// not callable in this thread yet (cold.rs).
     pub fn find_func(&self, addr: u32) -> Option<FuncFn> {
         let f = self.find_func_raw(addr)?;
         if crate::interp::force_active() && crate::interp::forced(self.funcs, addr, f) {
+            return None;
+        }
+        // A cold function not callable in this thread yet (cold.rs): the interpreter runs it.
+        if crate::cold::active() && crate::cold::unready(self.funcs, f) {
             return None;
         }
         Some(f)

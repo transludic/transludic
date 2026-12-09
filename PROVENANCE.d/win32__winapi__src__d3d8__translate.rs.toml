@@ -1,0 +1,12 @@
+# win32/winapi/src/d3d8/translate.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3d8/translate.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["register_usage", "type_size", "token_len", "convert_declaration", "stage_state", "caps_8", "caps_conversion"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/d3d8/vertexdeclaration.c wined3d_usage_lookup[] (lines 214-235)", "dlls/d3d8/vertexdeclaration.c wined3d_type_sizes[] (lines 172-191, first 8 rows)", "dlls/d3d8/vertexdeclaration.c parse_token (lines 74-126, tokenlen computation)", "dlls/d3d8/vertexdeclaration.c convert_to_wined3d_declaration (lines 238-286) + load_local_constants (128-155); dlls/d3d8/shader.c d3d8_vertex_shader_init normal", "dlls/d3d8/device.c tss_lookup[] (lines 2334-2365)", "dlls/d3d8/device.c d3dcaps_from_wined3dcaps (lines 322-447)", "dlls/d3d8/device.c d3dcaps_from_wined3dcaps masks (lines 377-446)"]
+introduced_by = ["a43d34d4"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

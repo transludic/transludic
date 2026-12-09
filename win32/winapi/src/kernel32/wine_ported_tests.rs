@@ -106,6 +106,7 @@ fn types_w(ctx: &mut runtime::Context, ty: u32, s: &[u16]) -> Vec<u16> {
     get_w(ctx, BUF, s.len())
 }
 
+// provenance: wine-data dlls/kernel32/tests/locale.c test_GetStringTypeW (LGPL-2.1-or-later)
 #[test]
 fn get_string_type_w() {
     let mut ctx = context();
@@ -2653,14 +2654,14 @@ fn push_overlapped_io_follows_wine() {
     );
 }
 
-// provenance: clean (expected values: a Wine 12 run of tools/wineprobe/advapi32_regopen.c)
+// provenance: clean (expected values: Wine 12 runs of tools/wineprobe/advapi32_regopen.c, as NT and as win98)
 /// Issues 0742/0743: RegOpenKeyA opens a subkey (MAXIMUM_ALLOWED, not access 0); its NULL key
 /// pointer is ERROR_INVALID_PARAMETER and an empty or NULL name the handle itself, bad or not.
 /// RegOpenKeyExA looks the key up before checking the access: a bad handle is
 /// ERROR_INVALID_HANDLE and a missing key ERROR_FILE_NOT_FOUND with access 0 too; an existing
 /// key (or an open key with an empty name) with access 0 is ERROR_ACCESS_DENIED; *key is NULL on
-/// every failure. On a Win9x version profile the access mask is ignored (Wine: !is_version_nt()
-/// -> MAXIMUM_ALLOWED), so access 0 opens.
+/// every failure. On a Win9x version profile the access mask is ignored (recorded with Wine 12
+/// set to win98), so access 0 opens.
 #[test]
 fn regopen_follows_wine() {
     in_own_process(concat!(module_path!(), "::regopen_follows_wine"), || {
@@ -2717,11 +2718,14 @@ fn regopen_follows_wine() {
         assert_eq!(open_ex(&mut ctx, made, 0x20c0, 0), (5, "NULL"));
         assert_eq!(open_ex(&mut ctx, made, 0x20c0, 0x20019), (0, "set"));
 
-        // Win9x: the access mask is ignored (Wine's RegOpenKeyExA source; Wine 12 itself runs
-        // as NT here, so there is no recorded run of this case).
+        // Win9x (the probe's second run, Wine 12 with Version=win98): the access mask is
+        // ignored, so access 0 opens; the rest is as on NT.
         let v = crate::kernel32::osversion::by_name("win98").expect("win98 profile");
         crate::kernel32::osversion::set_for_test(Some(v));
         assert_eq!(open_ex(&mut ctx, HKCU, 0x2000, 0), (0, "set"));
+        assert_eq!(open_ex(&mut ctx, made, 0x20c0, 0), (0, "set"));
+        assert_eq!(open_ex(&mut ctx, HKCU, 0x2040, 0), (2, "NULL"));
+        assert_eq!(open_ex(&mut ctx, 0x1234, 0x2080, 0), (6, "NULL"));
         crate::kernel32::osversion::set_for_test(None);
     });
 }

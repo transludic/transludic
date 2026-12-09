@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Result, anyhow, bail};
 mod control_flow;
@@ -601,6 +601,12 @@ pub struct CodeGen<'a> {
     /// The function whose spin-check loop heads `spin_heads` holds (func::spin_heads), and those
     /// blocks: true where the loop has `pause`.
     spin_heads: std::cell::RefCell<(u32, std::collections::HashMap<u32, bool>)>,
+    /// Function mode, TC_KEEP_FUNCS: the cold functions (func::cold_functions), whether the
+    /// function being generated is one, and the direct references from hot code to cold code
+    /// turned into dispatches (none if the closure is complete).
+    cold: BTreeSet<u32>,
+    cur_cold: std::cell::Cell<bool>,
+    cold_edges: std::cell::Cell<usize>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -676,7 +682,21 @@ impl<'a> CodeGen<'a> {
             buf: Default::default(),
             loop_heads: Default::default(),
             spin_heads: Default::default(),
+            cold: Default::default(),
+            cur_cold: Default::default(),
+            cold_edges: Default::default(),
         }
+    }
+
+    /// Whether a direct reference to function `o` from the code being generated must go through
+    /// dispatch instead: hot code never names cold code (TC_KEEP_FUNCS), whose wasm module may
+    /// not be there yet. Counted (the closure should leave none).
+    fn cold_target(&self, o: u32) -> bool {
+        let cold = !self.cur_cold.get() && self.cold.contains(&o);
+        if cold {
+            self.cold_edges.set(self.cold_edges.get() + 1);
+        }
+        cold
     }
 
     fn line(&mut self, s: impl AsRef<str>) {
@@ -964,6 +984,7 @@ regs.esp = {stack_pointer:#x};
                         module.psp_segment
                     ));
 
+                    // provenance: clean fact: initial ESI/EDI/EBP (which DOS leaves undefined) match DOSBox's observed runtime values (from a DOSBox CPU log, dos/dosbox-log.sh; values, not code). The user: DOSBox's source wasn't used (issue 0668)
                     self.line(
                         "
                         // arbitrary values, matching dosbox
@@ -1013,7 +1034,7 @@ regs.esp = {stack_pointer:#x};
             boundaries.push(self.buf.len());
         }
         let blocks_text = std::mem::replace(&mut self.buf, module_buf);
-        let parts = self.write_parts(outdir, blocks_text, &boundaries)?;
+        let parts = self.write_parts(outdir, blocks_text, &boundaries, "part", false)?;
         self.gen_blocks_table(&addrs);
         Ok(parts)
     }
@@ -1072,8 +1093,25 @@ regs.esp = {stack_pointer:#x};
                 self.blocks,
             ));
         }
+        // Prune to profile (TC_KEEP_FUNCS): the functions outside the profile's closure.
+        if let (Some(keep), Some(_)) = (func::keep_list(), self.layout) {
+            self.cold = func::cold_functions(
+                &part,
+                blocks,
+                &self.call_guards,
+                keep,
+                self.module.entry_point().to_addr(),
+            );
+            log::info!(
+                "keep: {} of {} functions cold",
+                self.cold.len(),
+                part.funcs.len()
+            );
+        }
         let module_buf = std::mem::take(&mut self.buf);
         let mut boundaries = vec![0usize];
+        let mut cold_text = String::new();
+        let mut cold_boundaries = vec![0usize];
         let mut static_fpu = 0;
         // Codegen gaps are caught per instruction (see gen_func_instr); keep those panics' messages
         // out of the log, and report any other panic as usual.
@@ -1084,9 +1122,23 @@ regs.esp = {stack_pointer:#x};
             }
         }));
         for f in &part.funcs {
+            let start = self.buf.len();
+            self.cur_cold.set(self.cold.contains(&f.entry));
             static_fpu += self.gen_function(f, &part, blocks, &ret_depths) as usize;
             *self.struct_stats.entry(self.struct_last).or_default() += 1;
-            boundaries.push(self.buf.len());
+            if self.cur_cold.get() {
+                cold_text.push_str(&self.buf.split_off(start));
+                cold_boundaries.push(cold_text.len());
+            } else {
+                boundaries.push(self.buf.len());
+            }
+        }
+        self.cur_cold.set(false);
+        if !self.cold.is_empty() {
+            log::info!(
+                "keep: {} direct references from hot to cold code dispatched",
+                self.cold_edges.get()
+            );
         }
         log::info!("control flow: {:?}", self.struct_stats);
         log::info!(
@@ -1101,7 +1153,17 @@ regs.esp = {stack_pointer:#x};
             regflow::stats(&part, blocks);
         }
         let text = std::mem::replace(&mut self.buf, module_buf);
-        let parts = self.write_parts(outdir, text, &boundaries)?;
+        let mut parts = self.write_parts(outdir, text, &boundaries, "part", false)?;
+        if !cold_text.is_empty() {
+            parts.extend(self.write_parts(outdir, cold_text, &cold_boundaries, "cold", true)?);
+        }
+        // The cold functions' entries (THESEUS_COLD; build-wasm.sh joins the modules' lists).
+        if self.cold.is_empty() {
+            let _ = std::fs::remove_file(format!("{outdir}/cold.funcs"));
+        } else {
+            let list: String = self.cold.iter().map(|e| format!("{e:x}\n")).collect();
+            write_if_changed(&format!("{outdir}/cold.funcs"), list.as_bytes())?;
+        }
 
         // Builtins stay ContFns in BLOCKS; translated code is reached through FUNCS.
         let mut builtins: Vec<(u32, String)> = blocks
@@ -1214,7 +1276,9 @@ use runtime::Context;",
         );
         for a in addrs {
             let body = match func::resolve_call(blocks, a) {
-                func::CallTarget::Code(c) if part.owner.contains_key(&c) => {
+                func::CallTarget::Code(c)
+                    if part.owner.contains_key(&c) && !self.cold.contains(&part.owner[&c]) =>
+                {
                     format!("{}(ctx, {c:#x})", Self::func_name(part.owner[&c]))
                 }
                 _ => format!("ctx.dispatch({a:#x})"),
@@ -1228,14 +1292,18 @@ use runtime::Context;",
 
     /// Write generated functions to the module buffer, or split them across
     /// `generated/part_NN.rs` at the given boundaries once they get large.
+    /// `prefix`: the parts' names (`part`, or `cold` for cold code, which always goes to parts
+    /// of its own: `force`).
     fn write_parts(
         &mut self,
         outdir: &str,
         blocks_text: String,
         boundaries: &[usize],
+        prefix: &str,
+        force: bool,
     ) -> Result<Vec<String>> {
         const MAX_PART_BYTES: usize = 512 << 10;
-        if blocks_text.len() <= MAX_PART_BYTES {
+        if blocks_text.len() <= MAX_PART_BYTES && !force {
             self.buf.push_str(&blocks_text);
             return Ok(Vec::new());
         }
@@ -1251,7 +1319,7 @@ use runtime::Context;",
                 Some(&end) => end,
                 None => blocks_text.len(),
             };
-            parts.push(format!("part_{:02}", parts.len()));
+            parts.push(format!("{prefix}_{:02}", parts.len()));
             ranges.push(start..end);
             start = end;
         }
@@ -1463,7 +1531,9 @@ use runtime::Context;",
                 let Some(stem) = name.strip_suffix(".rs") else {
                     continue;
                 };
-                if stem.starts_with("part_") && !parts.iter().any(|part| part == stem) {
+                if (stem.starts_with("part_") || stem.starts_with("cold_"))
+                    && !parts.iter().any(|part| part == stem)
+                {
                     std::fs::remove_file(entry.path())?;
                 }
             }

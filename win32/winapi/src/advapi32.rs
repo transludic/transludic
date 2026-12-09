@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 use crate::stub;
@@ -741,6 +742,7 @@ pub fn RegSetValueExA(
 /// subkey); no key pointer is ERROR_INVALID_PARAMETER, and no name is the key itself (any
 /// handle, unchecked).
 // provenance: wine-informed dlls/advapi32/registry.c RegOpenKeyA
+// Wine: dlls/advapi32/registry.c RegOpenKeyA
 #[win32_derive::dllexport]
 pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY) -> u32 {
     if phkResult == 0 {

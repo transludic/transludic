@@ -1,0 +1,13 @@
+# win32/winapi/src/wtrace_replay.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/wtrace_replay.rs"
+class = "wine-data/fact"
+scope = "partial"
+functions = ["IID_IDIRECTDRAW4", "IID_IDIRECTDRAW7"]
+licence = "none (interface facts)"
+upstream = ["wine-12.0-rc1 include/ddraw.h, d3d.h, d3d9.h (IID_IDIRECTDRAW4/7)"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""
+pending = "wtrace2-fixes"

@@ -1,9 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// async_out_of_range_is_zero restates Wine's test data (found by the provenance review, issue 628
+// follow-up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/tests/input.c:
+//   Copyright 2003 Rein Klazes
+//   Copyright 2019 Remi Bernon for CodeWeavers
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Global input state.
 //!
 //! There is one source of input events — the host message pump in message.rs —
 //! and several consumers: window messages (WM_KEYDOWN etc), the polling APIs
 //! (GetKeyState/GetAsyncKeyState), and DirectInput. They all read the state
 //! maintained here, so they can never disagree about which keys are down.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::collections::VecDeque;
 
@@ -1074,6 +1084,7 @@ fn scan_vkey(scan: u8, extended: bool) -> u8 {
     }
 }
 
+// provenance: wine-informed server/queue.c queue_keyboard_message (lines 2341-2364); dlls/win32u/input.c map_scan_to_kbd_vkey (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// One KEYBDINPUT as the queue's key message.
 // Wine: dlls/win32u/message.c send_hardware_message (KEYEVENTF_SCANCODE: the vkey from the
 // scan code, which keeps its low byte; the scan code's 0xe0 prefix is KEYEVENTF_EXTENDEDKEY) and
@@ -1142,6 +1153,7 @@ const MOUSEEVENTF_WHEEL: u32 = 0x800;
 const MOUSEEVENTF_XDOWN: u32 = 0x80;
 const MOUSEEVENTF_XUP: u32 = 0x100;
 const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+// provenance: wine-informed server/queue.c queue_mouse_message (messages[] table and loop, lines ~2186-2280); dlls/win32u/input.c update_mouse_coords (641-677) (borderline: see plans/PROVENANCE_INVENTORY.md)
 
 /// One MOUSEINPUT as the queue's mouse messages: motion first, then the buttons in
 /// MOUSEEVENTF_* order, then the wheel (the order of the flag bits, which is the order
@@ -1546,6 +1558,7 @@ mod tests {
         assert_eq!(latch.read(&input, late)[0x1e], 0);
     }
 
+    // provenance: wine-data dlls/user32/tests/input.c test_get_async_key_state (lines 3603-3604) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Wine's user32 test_get_async_key_state: a key outside 0..255 (1000000, -1000000) is 0.
     #[test]
     fn async_out_of_range_is_zero() {

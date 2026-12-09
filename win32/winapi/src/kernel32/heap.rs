@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 use crate::{
@@ -59,8 +60,13 @@ fn heap_alloc(heap: &Heap, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: 
         alloc_failed("HeapAlloc", heap, flags, bytes);
         return 0;
     };
-    if flags.contains(HEAP_FLAGS::ZERO_MEMORY) {
-        mem[addr..][..bytes as usize].fill(0);
+    // (The heap's block is guest memory: a range outside it is a heap bug, failed as a full heap.)
+    if flags.contains(HEAP_FLAGS::ZERO_MEMORY) && !crate::guest::fill(mem, addr, bytes as usize, 0)
+    {
+        log::error!("HeapAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
+        heap.free(mem, addr);
+        alloc_failed("HeapAlloc", heap, flags, bytes);
+        return 0;
     }
     addr
 }
@@ -204,8 +210,21 @@ fn heap_realloc(
     let n = old_size.min(bytes) as usize;
     mem.bytes
         .copy_within(addr as usize..addr as usize + n, new_addr as usize);
-    if flags.contains(HEAP_FLAGS::ZERO_MEMORY) && bytes > old_size {
-        mem[new_addr + old_size..][..(bytes - old_size) as usize].fill(0);
+    if flags.contains(HEAP_FLAGS::ZERO_MEMORY)
+        && bytes > old_size
+        && !crate::guest::fill(
+            mem,
+            new_addr.wrapping_add(old_size),
+            bytes.saturating_sub(old_size) as usize,
+            0,
+        )
+    {
+        // (The new block is guest memory: a range outside it is a heap bug, failed as a full
+        // heap, the old block left as it was.)
+        log::error!("HeapReAlloc: block {new_addr:#x}+{bytes:#x} isn't guest memory");
+        heap.free(mem, new_addr);
+        alloc_failed("HeapReAlloc", heap, flags, bytes);
+        return 0;
     }
     heap.free(mem, addr);
     new_addr
@@ -260,14 +279,25 @@ win32flags! {
     }
 }
 
+// Wine: dlls/kernelbase/memory.c GlobalAlloc, LocalAlloc: a fixed block is HeapAlloc on the
+// process heap (GMEM_ZEROINIT: HEAP_ZERO_MEMORY), and a fixed 0-byte GlobalAlloc is 1 byte. A
+// size the heap can't give: NULL with ERROR_NOT_ENOUGH_MEMORY (kernel32/tests/heap.c), as
+// heap_alloc fails (it panicked on the full heap, then sliced past the memory).
 #[win32_derive::dllexport]
 pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, dwBytes: u32) -> u32 {
     // Movable memory is fixed here: GlobalLock returns the handle, which is the pointer.
-    let ptr = lock().process_heap.alloc(&mut ctx.memory, dwBytes);
-    if uFlags.contains(GMEM::ZEROINIT) {
-        ctx.memory[ptr..][..dwBytes as usize].fill(0);
-    }
-    ptr
+    let flags = if uFlags.contains(GMEM::ZEROINIT) {
+        HEAP_FLAGS::ZERO_MEMORY
+    } else {
+        HEAP_FLAGS::empty()
+    };
+    let bytes = if !uFlags.contains(GMEM::MOVEABLE) && dwBytes == 0 {
+        1
+    } else {
+        dwBytes
+    };
+    let state = lock();
+    heap_alloc(&state.process_heap, &mut ctx.memory, flags, bytes)
 }
 
 #[win32_derive::dllexport]
@@ -348,6 +378,39 @@ mod tests {
         let mut m = runtime::Memory::leak_new(0x2000);
         m.null_page = false;
         m
+    }
+
+    /// GlobalAlloc as Wine's kernelbase/memory.c: HeapAlloc on the process heap, so a size it
+    /// can't give is NULL with ERROR_NOT_ENOUGH_MEMORY (kernel32/tests/heap.c checks that error
+    /// for HeapAlloc's and GlobalAlloc's failures; it panicked); a fixed 0-byte block is 1
+    /// byte; GMEM_ZEROINIT zeroes the block. (A growing heap's big blocks near 4 GB: heap.rs
+    /// grows_by_segments.)
+    #[test]
+    fn global_alloc_full_heap_is_null() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::global_alloc_full_heap_is_null"),
+            || {
+                let mut ctx = crate::test_util::context();
+                kernel32::init_state(0, 0..0);
+                kernel32::lock().process_heap = Heap::new(0x9000, 0x2000);
+                for size in [0x4000, 0xffff_f000, u32::MAX] {
+                    kernel32::set_last_error(0);
+                    assert_eq!(GlobalAlloc(&mut ctx, GMEM::ZEROINIT, size), 0, "{size:#x}");
+                    assert_eq!(kernel32::last_error(), 8, "{size:#x}");
+                }
+                let z = GlobalAlloc(&mut ctx, GMEM::empty(), 0);
+                assert_ne!(z, 0);
+                assert_eq!(kernel32::lock().process_heap.size(&mut ctx.memory, z), 1);
+                let a = GlobalAlloc(&mut ctx, GMEM::empty(), 0x40);
+                assert!(crate::guest::fill(&mut ctx.memory, a, 0x40, 0x5a));
+                GlobalFree(&mut ctx, crate::Ptr::new(a));
+                let b = GlobalAlloc(&mut ctx, GMEM::ZEROINIT, 0x40);
+                assert!(
+                    crate::guest::bytes(&ctx.memory, b, 0x40)
+                        .is_some_and(|x| x.iter().all(|&v| v == 0))
+                );
+            },
+        );
     }
 
     /// GlobalReAlloc, Wine's kernel32/tests/heap.c test_GlobalAlloc 1727-1757 for a fixed
