@@ -194,7 +194,10 @@ for package in $packages; do
     else
         cold_list=
     fi
-    RUSTFLAGS="$RUSTFLAGS $remap" CARGO_TARGET_DIR=$(realpath -m "$target_dir") \
+    # A pruned build: no function merging either (rustc's MergeFunctions folds identical
+    # functions of a crate, a hot one into a cold one: the same "null function" as wasm-opt's
+    # duplicate-function-elimination; issue 0763). Only builds with a cold list change.
+    RUSTFLAGS="$RUSTFLAGS $remap ${cold_list:+-Zmerge-functions=disabled}" CARGO_TARGET_DIR=$(realpath -m "$target_dir") \
     cargo +nightly build "${manifest[@]}" -F wasm_worker "${image_features[@]}" $(guest_feature $package) --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
     wasm-bindgen --out-dir $out_dir/${file} --typescript --target web --reference-types \
         $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
