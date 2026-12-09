@@ -168,6 +168,15 @@ fn heap_realloc(
         // The block must not move (msvcrt's _expand): a shrink keeps it where it is, with its
         // new size (HeapSize, _msize); a growth fails.
         if bytes > old_size {
+            // provenance: wine-informed dlls/ntdll/heap.c RtlReAllocateHeap
+            // Wine (RtlReAllocateHeap) grows a block in place when the space after it is free
+            // (dlls/kernel32/tests/heap.c: HEAP_REALLOC_IN_PLACE_ONLY to 3/2 the size succeeds);
+            // this heap doesn't, so the growth fails where Wine's may succeed. Reported.
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "HeapReAlloc(HEAP_REALLOC_IN_PLACE_ONLY) growth: refused where Wine grows into free space after the block"
+            );
             kernel32::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return 0;
         }
@@ -396,6 +405,20 @@ mod tests {
                 let b = GlobalReAlloc(&mut ctx, a, 0x40, GMEM::MOVEABLE);
                 assert_ne!(b, 0);
                 assert!(ctx.memory[b..][..0x20].iter().all(|&x| x == 0x5a));
+
+                // provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/kernel32_oracle.c)
+                // GMEM_ZEROINIT: the grown part is zero, the old bytes kept (Wine 12.0-rc1:
+                // 16 -> 64 bytes kept the 0x5a bytes and zeroed the other 48; deusex-web
+                // tools/wine_oracle/kernel32_oracle.c). Found by: mutation.
+                ctx.memory[b..][..0x40].fill(0x5a);
+                // Freed memory holding 0x77 for the grown block to land on.
+                let d = GlobalAlloc(&mut ctx, GMEM::empty(), 0x100);
+                ctx.memory[d..][..0x100].fill(0x77);
+                assert_eq!(GlobalFree(&mut ctx, crate::Ptr::new(d)), 0);
+                let c = GlobalReAlloc(&mut ctx, b, 0x80, GMEM::MOVEABLE | GMEM::ZEROINIT);
+                assert_ne!(c, 0);
+                assert!(ctx.memory[c..][..0x40].iter().all(|&x| x == 0x5a));
+                assert!(ctx.memory[c + 0x40..][..0x40].iter().all(|&x| x == 0));
             },
         );
     }
@@ -420,9 +443,10 @@ mod tests {
         assert!(mem[a..][..0x40].iter().all(|&b| b == 0x5a));
     }
 
-    /// HEAP_REALLOC_IN_PLACE_ONLY (_expand): a shrink keeps the block and HeapSize reports the
-    /// new size, whether it stays within the block's 8-byte units or frees some of them; a
-    /// growth fails. The freed tail is usable again.
+    /// HEAP_REALLOC_IN_PLACE_ONLY (_expand): the same size or a shrink keeps the block and
+    /// HeapSize reports the new size, whether it stays within the block's 8-byte units or frees
+    /// some of them; a growth fails (a reported divergence: Wine may grow in place). The freed
+    /// tail is usable again.
     #[test]
     fn realloc_in_place_shrink_updates_size() {
         let mut mem = memory();
@@ -432,6 +456,22 @@ mod tests {
         let fence = heap_alloc(&heap, &mut mem, HEAP_FLAGS::empty(), 8);
         mem[a..][..100].fill(0x11);
 
+        // provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/kernel32_oracle.c)
+        // A plain shrink, with and without HEAP_ZERO_MEMORY, keeps the first bytes and the new
+        // size (Wine 12.0-rc1: deusex-web tools/wine_oracle/kernel32_oracle.c).
+        for zero in [HEAP_FLAGS::empty(), HEAP_FLAGS::ZERO_MEMORY] {
+            let p = heap_alloc(&heap, &mut mem, HEAP_FLAGS::empty(), 64);
+            mem[p..][..64].fill(0x33);
+            let q = heap_realloc(&heap, &mut mem, zero, p, 16);
+            assert_ne!(q, 0);
+            assert!(mem[q..][..16].iter().all(|&b| b == 0x33));
+            assert_eq!(heap.size(&mut mem, q), 16);
+            heap.free(&mut mem, q);
+        }
+        // The same size keeps the block (Wine 12.0-rc1: deusex-web
+        // tools/wine_oracle/kernel32_oracle.c; found by mutation: > -> >= survived).
+        assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 100), a);
+        assert_eq!(heap.size(&mut mem, a), 100);
         assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 98), a);
         assert_eq!(heap.size(&mut mem, a), 98);
         assert_eq!(heap_realloc(&heap, &mut mem, flags, a, 10), a);

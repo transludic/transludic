@@ -233,6 +233,17 @@ fn folder_path(csidl: u32) -> Result<String, u32> {
     let path = format!("C:\\Users\\Player\\{dir}");
     if csidl & 0x8000 != 0 {
         create_dirs(&path); // CSIDL_FLAG_CREATE
+    } else if csidl & 0x4000 == 0 && !host::fs::exists(&crate::kernel32::resolve_path(&path)) {
+        // provenance: wine-informed dlls/shell32/shellpath.c SHGetFolderPathAndSubDirW
+        // Wine (SHGetFolderPathAndSubDirW): a missing folder without CSIDL_FLAG_CREATE (or
+        // CSIDL_FLAG_DONT_VERIFY) is HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND), the path still
+        // written. On Windows and in a Wine prefix these folders always exist; a game's tree may
+        // lack them, so the path is answered with S_OK, reported (issue: mutation run 2026-12-08).
+        crate::faked::faked!(
+            kind: "differs",
+            "shell32",
+            "SHGetFolderPath: the folder is missing and CSIDL_FLAG_CREATE isn't given: S_OK where Wine answers ERROR_PATH_NOT_FOUND"
+        );
     }
     Ok(path)
 }
@@ -371,6 +382,47 @@ mod folder_tests {
         assert_eq!(SHGetFolderPathW(&mut ctx, 0, 0x1c, 0, 0, 0), 0);
         assert!(!Shell_NotifyIconW(&mut ctx, 0, 0x3000));
         assert_eq!(crate::kernel32::last_error(), 0x8000_4005);
+    }
+
+    /// CSIDL_FLAG_CREATE makes the folder: afterwards CreateDirectoryA on the path fails with
+    /// ERROR_ALREADY_EXISTS (Wine's dlls/shell32/tests/shellpath.c, CSIDL_FAVORITES |
+    /// CSIDL_FLAG_CREATE). Found by: mutation (create_dirs could be dropped unnoticed).
+    // provenance: wine-data dlls/shell32/tests/shellpath.c (CSIDL_FLAG_CREATE check) (LGPL-2.1-or-later)
+    #[test]
+    fn flag_create_makes_the_folder() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::flag_create_makes_the_folder"),
+            || {
+                let root =
+                    std::env::temp_dir().join(format!("winapi-shfolder-{}", std::process::id()));
+                std::fs::create_dir_all(&root).unwrap();
+                // The initial cwd is the root of C: (kernel32 resolve_real).
+                std::env::set_current_dir(&root).unwrap();
+                let mut ctx = crate::test_util::context();
+                let out = 0x2000;
+                for i in 0..0x100 {
+                    ctx.memory.write::<u8>(out + i, 0xaa);
+                }
+                // CSIDL_APPDATA | CSIDL_FLAG_CREATE
+                assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1a | 0x8000, 0, 0, out), 0);
+                let path = ctx.memory.read_str(out);
+                // A C string: terminated right after the folder's name.
+                assert!(path.ends_with("\\AppData\\Roaming"), "{path}");
+                assert!(
+                    !crate::kernel32::CreateDirectoryA(&mut ctx, crate::Ptr::new(out), 0),
+                    "{path} exists"
+                );
+                assert_eq!(crate::kernel32::last_error(), 183); // ERROR_ALREADY_EXISTS
+                // Without CSIDL_FLAG_CREATE nothing is made (Wine creates only with the flag).
+                assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1c, 0, 0, out), 0); // CSIDL_LOCAL_APPDATA
+                let local = ctx.memory.read_str(out);
+                assert!(
+                    !host::fs::exists(&crate::kernel32::resolve_path(&local)),
+                    "{local} was created without CSIDL_FLAG_CREATE"
+                );
+                let _ = std::fs::remove_dir_all(&root);
+            },
+        );
     }
 
     /// SHGetFolderPathA: Wine's SHGetFolderPathAndSubDirA converts into the buffer only when
