@@ -38,7 +38,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
   - `LGPL-2.1-or-later`: the file as a whole is derived;
   - `Apache-2.0 AND LGPL-2.1-or-later` (or `AND SGI-B-2.0`, and so on): part of it is. The header says
     which part, the `provenance:` markers show where, and the rest is Apache-2.0.
-- **Reference only (no licence obligation):** the code matches another project's *documented or observed
+- **`wine-informed` and `wine-data/fact` (no licence obligation):** the code matches another project's *documented or observed
   behaviour* and cites it. That covers:
   - `// Wine: dlls/x/y.c Function` comments;
   - "semantics follow …, read, not linked";
@@ -64,10 +64,10 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 ## Limits of this sweep
 - **What the sweeps miss:** a function-level port with renamed identifiers and no copied comments, strings or
   tables.
-- **Files only swept mechanically:** about 148 Wine-citing files were checked by the mechanical sweeps only, not
-  read one by one against Wine.
+- **Files only swept mechanically:** about 148 Wine-citing files were checked by the mechanical sweeps only at
+  first; they are being read function by function (deusex-web plans/PROVENANCE_UNREAD.txt lists what's left).
 - **Not compared against upstream source:**
-  - dos/ against DOSBox;
+  - dos/ against DOSBox (not needed: DOSBox's source wasn't used; see the last section);
   - sdl2.rs and setupapi.rs against SDL.
 - **Copyright lines not checked upstream:**
   - The Wine copyright lines in the headers were checked against the Wine 12.0-rc1 files (102 lines).
@@ -176,6 +176,16 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/shell32.rs (when present) | `folder_tests::flag_create_makes_the_folder` (data; comes with mutants-fixes) | dlls/shell32/tests/shellpath.c |
 | win32/winapi/src/wing32.rs (when present) | (port; comes with wing-fixes) | dlls/wing32/wing32.c |
 | win32/winapi/src/wing32_tests.rs (when present) | `test_WinGGetDIBPointer port` (data; comes with wing-fixes) | dlls/wing32/tests/wing32.c |
+| win32/winapi/src/msvcrt/string.rs | `strtok` (port; `ERRLIST` data comes with crtcov7-fixes) | dlls/msvcrt/string.c, dlls/msvcrt/errno.c |
+| win32/winapi/src/ddraw/types.rs (when present) | `D3DERR_SURFACENOTINVIDMEM` (data; comes with d3dlegacy-fixes) | include/d3d.h |
+| win32/winapi/src/gdi32/misc.rs (when present) | `GetDeviceCaps` constants (data; comes with uicov-fixes) | dlls/win32u/driver.c |
+| win32/winapi/src/kernel32/console.rs (when present) | `FillConsoleOutputCharacterA`, the `set_output_info` checks (port; comes with jksw-fixes) | dlls/kernelbase/console.c, programs/conhost |
+| win32/winapi/src/kernel32/heap.rs (when present) | `global_alloc_full_heap_is_null` (data; comes with panicburn-fixes) | dlls/kernel32/tests/heap.c |
+| win32/winapi/src/kernel32/nls.rs (when present) | (data; comes with k32cov-fixes) | nls/*.nls |
+| win32/winapi/src/kernel32/nls_casemap.bin (when present) | (data; comes with k32cov-fixes) | nls/l_intl.nls |
+| win32/winapi/src/kernel32/nls_ctype.bin (when present) | (data; comes with k32cov-fixes) | nls/*.nls |
+| win32/winapi/src/user32/wine_tests.rs (when present) | (data; comes with uicov-fixes) | dlls/user32/tests |
+| win32/winapi/src/ws2_32.rs (when present) | `gethostname_bad_buffers` (data; comes with panicburn-fixes) | dlls/ws2_32/tests |
 
 The provenance review (issue 628 follow-up) also found more in files listed above: gdi32/text.rs `ext_text_out`, `outline_fields`, `outline_metrics`, `textmetric_a`, `GetTextFaceA` (ports), `stock_logfont` and two font tests (Wine's data); dplayx.rs `write_conn`, `conn_size`, `dpl::CreateAddress`, `dpl::EnumAddress` (ports) and three tests; gdi32/text.rs `enum_fonts` (port); kernel32/format_msg.rs `FormatMessageA`/`FormatMessageW`; d3dx9_27/dxt.rs `encode` (Wine's d3dx_compress_block, LGPL); d3d9/ffp.rs and ffp_wgsl.rs the fragment stages (`arg`, `op`, `fragment`); d3d9/mod.rs `get_private_data`; d3d8/translate.rs `caps_8` (issue 0672). The markers in each file and PROVENANCE.d/ have the exact ranges.
 
@@ -198,8 +208,10 @@ names, scoring constants or copied comments, so the file is listed.
 | dos/src/flat/bios.rs, win32/winapi/src/kernel32/time.rs, kernel32/extra.rs, kernel32/wide.rs, win32/winapi/src/msvcrt/time.rs | Howard Hinnant's civil-date algorithms (days_from_civil, civil_from_days), "chrono-Compatible Low-Level Date Algorithms" | public domain ("Consider these donated to the public domain."; in part) |
 | third_party/libm | the Rust port of musl's libm | MIT |
 
-## Reference only, factual, or own
-- **Reference only (Wine-cited behaviour):**
+## Behaviour only (wine-informed), factual, or own
+Per-function classes are in the code's `provenance:` markers and in PROVENANCE.d/; this section is the
+file-level summary.
+- **`wine-informed` (Wine-cited behaviour, this project's own code):**
   - **Graphics:** d3d6/, d3d8/, ddraw/, d3d9's backend, format, gfx, glsl, wgsl, shader, pipeline and
     wgpu files, and d3dx9_27's compile, mod, sdk and store.
   - **Input and sound:** dinput, dinput8, dsound, dsound8, dsound_propset, xinput1_3, winmm/.
@@ -214,14 +226,13 @@ names, scoring constants or copied comments, so the file is listed.
     - d3dx9_27's sdk, sdk_version and store tests.
 
     They are read with the mechanically swept files, as part of the provenance work.
-  - **Plausible, not confirmed (issue 628):** d3d8/translate.rs convert_declaration and caps_8 (the sweep read
-    them as this project's structure), rpcrt4.rs hex2bin (a hex-digit conversion named after Wine's table:
-    `wine-informed` at most).
+  - d3d8/translate.rs convert_declaration and caps_8 and rpcrt4.rs hex2bin, once "plausible, not confirmed"
+    (issue 628), are `wine-informed`: this project's structure, following Wine's behaviour.
 - **Mesa, the GL specification, piglit:** gl/, opengl32/, opengl32_core/ and webgpu/ cite Mesa functions
   and GL rules. Only GL names are shared. Piglit appears only as test names.
-- **DOS:** dos/ cites DOSBox and DOSBox-X (GPL) and Ralf Brown's Interrupt List for behaviour. Its code was
-  **not compared** with DOSBox's source, since no copy is local; see the limits below. dos/src/flat/sb.rs
-  returns Creative's DSP copyright string, which is hardware-interface data a program checks.
+- **DOS:** dos/ follows Ralf Brown's Interrupt List and the hardware references. DOSBox's source wasn't used
+  (the user, 2026-12-08); a few values match DOSBox's observed runtime state (the last section).
+  dos/src/flat/sb.rs returns Creative's DSP copyright string, which is hardware-interface data a program checks.
 - **Factual or generated:**
   - iids.rs (from Wine's include/: Microsoft-defined GUIDs);
   - the unimpl.rs and legacy_stubs.rs export lists (from Wine's .spec files);
@@ -246,8 +257,9 @@ names, scoring constants or copied comments, so the file is listed.
 - A new port or copy gets the SPDX header and the upstream copyright lines when it's written, and a line
   here and in NOTICE.
 - Code that only follows Wine's behaviour keeps citing it (`// Wine: …`). It doesn't need a header.
-- Issue 600 notes a planned gate: a grep for licence and port wording ("Copyright", "LGPL", "port of",
-  "ported") that is checked against NOTICE.
+- Every derived file has an entry in PROVENANCE.d/ (one TOML per file). The merge gate (deusex-web
+  provmarkgate) refuses a new unmarked Wine cite, port wording without a registry entry, and a NOTICE or
+  LICENSING.md name that isn't registered.
 
 ## DOS values once suspected to follow DOSBox (issue 0668, closed)
 No DOSBox code is in the tree. The user said on 2026-12-08 that DOSBox wasn't used, and a structural check on the same day found no DOSBox identifiers, control flow, comments or quirks. The values themselves are under Apache-2.0 with the rest.

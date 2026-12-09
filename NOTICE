@@ -73,7 +73,8 @@ Copyright lines of the Wine files each one derives from are at its top.
   cleanup) and ddraw/wine_probe_tests.rs; gdi32/dc.rs (the ROP2 table),
   gdi32/palette.rs, stretch_wine.rs, stretch_blt_wine_tests.rs; wing32.rs,
   wing32_tests.rs; dinput.rs (object tables, device_instance_bytes and a size
-  test); shell32.rs (a test); user32/wine_tests.rs; gdi32/misc.rs (the
+  test); msvcrt/string.rs strtok (dlls/msvcrt/string.c); ddraw/types.rs (D3DERR_SURFACENOTINVIDMEM, from include/d3d.h);
+  shell32.rs (a test); user32/wine_tests.rs; gdi32/misc.rs (the
   GetDeviceCaps constants); ws2_32.rs and kernel32/heap.rs (a test each);
   kernel32/nls.rs and nls_casemap.bin, nls_ctype.bin (from Wine's nls/);
   kernel32/console.rs (FillConsoleOutputCharacterA, the set_output_info
@@ -125,6 +126,9 @@ dlls/glu32/project.c: SGI Free Software License B, version 2.0
 (LICENSES/SGI-B-2.0.txt; http://oss.sgi.com/projects/FreeB/).
   win32/winapi/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (inverse)
     Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
+
+OpenGL prototypes and enum values in win32/winapi/src/opengl32/compat.rs and
+opengl32_ext/mod.rs, generated from the Khronos GL headers: MIT (LICENSES/MIT.txt).
 
 rustc-hash's FxHash (MIT OR Apache-2.0, used under Apache-2.0).
   win32/winapi/src/fxhash.rs

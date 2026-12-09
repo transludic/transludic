@@ -1,6 +1,8 @@
-// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
-// The function parse_int is a port of FreeBSD libc's strtoll (its notice is at it); the rest
-// is Apache-2.0. See NOTICE and doc/LICENSING.md.
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause AND LGPL-2.1-or-later
+// The function parse_int is a port of FreeBSD libc's strtoll (its notice is at it); strtok is
+// a port of Wine's dlls/msvcrt/string.c strtok (LGPL-2.1-or-later; Copyright 1996 Marcus
+// Meissner, 2000 Alexandre Julliard and others); the rest is Apache-2.0. See NOTICE and
+// doc/LICENSING.md.
 
 //! Strings, memory, character classes (the C locale) and number parsing.
 

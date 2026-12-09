@@ -364,6 +364,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         }
         _ => s.push_str("    o.fog = 1.0;\n"),
     }
+    // provenance-end
     s.push_str("    return o;\n}\n");
     let size = if k.lighting && !k.rhw {
         vs::LIT_SIZE
@@ -391,7 +392,6 @@ fn arg(a: u8, stage: usize, out: &mut String, n: usize) -> String {
     };
     if a & ta::COMPLEMENT != 0 {
         let _ = writeln!(out, "    arg{n} = vec4f(1.0) - {v};");
-    // provenance-end
         v = format!("arg{n}");
     }
     if a & ta::ALPHAREPLICATE != 0 {

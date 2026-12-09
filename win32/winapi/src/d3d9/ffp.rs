@@ -360,6 +360,7 @@ void main() {
         }
         _ => s.push_str("    d3d_fog = 1.0;\n"),
     }
+    // provenance-end
     if k.point_size {
         s.push_str("    gl_PointSize = clamp(a_psize, u_pointsize.y, u_pointsize.z);\n");
     } else {
@@ -400,7 +401,6 @@ fn arg(a: u8, stage: usize, out: &mut String, n: usize) -> String {
     };
     if a & ta::COMPLEMENT != 0 {
         let _ = writeln!(out, "    arg{n} = vec4(1.0) - {v};");
-    // provenance-end
         v = format!("arg{n}");
     }
     if a & ta::ALPHAREPLICATE != 0 {

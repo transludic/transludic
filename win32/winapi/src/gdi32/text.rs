@@ -905,7 +905,7 @@ fn nearest_index(palette: &[gdi32::COLORREF], [r, g, b]: [u8; 3]) -> u32 {
         .map_or(0, |(i, _)| i as u32)
 }
 
-// provenance: wine-informed dlls/win32u/dibdrv/primitives.c put_field (lines 2081-2090) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-port dlls/win32u/dibdrv/primitives.c put_field (lines 2081-2090), the twin of bitmap_format.rs field (LGPL-2.1-or-later)
 /// One 8-bit channel into a 16-bit mask's field. Wine: dibdrv/primitives.c put_field.
 fn put_field(v: u8, mask: u32) -> u32 {
     if mask == 0 {
