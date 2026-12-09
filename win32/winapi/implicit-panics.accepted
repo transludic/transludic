@@ -2479,7 +2479,6 @@ msvcrt/math.rs::math_error::arith::e+ps 1
 msvcrt/mod.rs::__doserrno::arith::tls(ctx)+Tls::DOSERRNO 1
 msvcrt/mod.rs::__p__commode::unwrap::data_export(ctx,"_commode").unwrap() 1
 msvcrt/mod.rs::__p__fmode::unwrap::data_export(ctx,"_fmode").unwrap() 1
-msvcrt/mod.rs::_except_handler3::explicit::todo!() 1
 msvcrt/mod.rs::environ_array::arith::arr+ps*iasu32 1
 msvcrt/mod.rs::environ_array::arith::ps*(env.len()asu32+1) 1
 msvcrt/mod.rs::galloc::slice::ctx.memory[addr..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
