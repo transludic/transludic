@@ -2019,6 +2019,7 @@ fn lstrcmp_a() {
 /// under Wine 12.0-rc1 by tools/wine_probe.py (testdata/comparestring.wine: its provenance
 /// lines, then '<' '=' '>' per pair).
 #[test]
+#[ignore = "superseded by ms_sort_tests::wine_matrix: Microsoft's NT table decides; each Wine difference is listed with its reason there (issue 0834)"]
 fn compare_string_wine_matrix() {
     let mut ctx = context();
     let units: Vec<Vec<u16>> = include_str!("testdata/comparestring.units")
