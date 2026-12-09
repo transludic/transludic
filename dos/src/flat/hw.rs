@@ -541,7 +541,7 @@ impl Hardware {
     /// and 3 OUT itself (high while the gate is low, 82C54 Figure 15); in the others while its
     /// gate is on, as before.
     pub fn read_61_at(&self, now_ns: u64) -> u8 {
-        let refresh = ((now_ns / 15_000) & 1) as u8;
+        let refresh = (now_ns.checked_div(15_000).unwrap_or(0) & 1) as u8;
         let gated = self.port61 & 1 != 0 || matches!(self.pit.ch2.mode, 2 | 3);
         let out2 = gated && self.pit.out2(ns_to_pit(now_ns));
         self.port61 & 0x0f | refresh << 4 | (out2 as u8) << 5

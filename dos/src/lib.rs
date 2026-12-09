@@ -96,7 +96,7 @@ pub(crate) fn load_image(exe: &EXEData, command_line: Option<&str>) -> Context {
         state.psp_segment = psp;
         state.dta = (psp, 0x80);
     }
-    flat::state().dta = psp as u32 * 16 + 0x80;
+    flat::state().dta = (psp as u32).wrapping_mul(16).wrapping_add(0x80);
 
     // from dosbox; BLASTER as the emulated card (flat/sb.rs: base 220h, IRQ 5, DMA 1, high
     // DMA 5), the flat layer's.
@@ -112,12 +112,25 @@ pub(crate) fn load_image(exe: &EXEData, command_line: Option<&str>) -> Context {
     ]
     .join(b"\0".as_slice());
     let environment_segment = 0x7ca; // from dosbox
-    memory[segofs(environment_segment, 0)..][..environment.len()].copy_from_slice(&environment);
+    let env_at = segofs(environment_segment, 0) as usize;
+    match env_at
+        .checked_add(environment.len())
+        .and_then(|end| memory.bytes.get_mut(env_at..end))
+    {
+        Some(dst) => {
+            for (d, &b) in dst.iter_mut().zip(&environment) {
+                *d = b;
+            }
+        }
+        None => log::warn!("dos: no memory for the environment at {environment_segment:04x}h"),
+    }
 
     // The arena (SPEC.md §1.2, issue 698): the program's memory block, all of conventional
     // memory, as DOS gives an EXE (it gives back what it doesn't need with int 21h 4Ah); below
     // it the environment's, which the chain starts at.
-    let first = dosapi::mcb::setup(&mut memory, psp, environment_segment, environment.len() + 1);
+    // Its bytes, and the NUL that ends the program's name.
+    let env_len = environment.len().saturating_add(1);
+    let first = dosapi::mcb::setup(&mut memory, psp, environment_segment, env_len);
     state().first_mcb = first;
 
     let mut psp = PSP::new();
