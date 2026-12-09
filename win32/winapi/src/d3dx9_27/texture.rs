@@ -1153,6 +1153,13 @@ pub fn D3DXCreateVolumeTextureFromFileInMemory(
 /// a mapping); Err(HRESULT_FROM_WIN32(GetLastError())) on failure. An empty file can't be
 /// mapped (CreateFileMapping fails), as in Wine.
 fn read_file(ctx: &mut Context, name: u32) -> Result<Vec<u8>, u32> {
+    read_file_ex(ctx, name, false)
+}
+
+/// read_file, with `empty_ok`: an empty file is its (empty) bytes, as Wine's
+/// d3dx_include_from_file_open (CreateFile, GetFileSize, ReadFile; dlls/d3dx9_36/shader.c)
+/// reads it.
+pub(super) fn read_file_ex(ctx: &mut Context, name: u32, empty_ok: bool) -> Result<Vec<u8>, u32> {
     let h = kernel32::CreateFileA(
         ctx,
         crate::Ptr::new(name),
@@ -1167,8 +1174,10 @@ fn read_file(ctx: &mut Context, name: u32) -> Result<Vec<u8>, u32> {
         return Err(surface::hresult_from_win32(kernel32::GetLastError(ctx)));
     }
     let size = kernel32::GetFileSize(ctx, h.clone(), crate::Ptr::new(0));
-    let r = if size == 0 || size == u32::MAX {
+    let r = if size == u32::MAX || (size == 0 && !empty_ok) {
         Err(surface::hresult_from_win32(1006)) // ERROR_FILE_INVALID
+    } else if size == 0 {
+        Ok(Vec::new())
     } else {
         let buf = kernel32::lock()
             .process_heap

@@ -704,6 +704,9 @@ pub(crate) mod test_util {
     /// A cdecl callback (qsort's comparator...): ON_CALLBACK gets the first five stack slots;
     /// it pops only its return address, as cdecl callees do.
     pub const CALLBACK_C: u32 = 0x1400;
+    /// A stdcall callback of one argument (PFLS_CALLBACK_FUNCTION, LOCALE_ENUMPROCA...): ON_CALLBACK
+    /// gets it in the first slot.
+    pub const CALLBACK_1: u32 = 0x1500;
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
@@ -735,12 +738,16 @@ pub(crate) mod test_util {
     fn callback_c(ctx: &mut Context) -> Cont {
         callback_n(ctx, CALLBACK_C, 0)
     }
-    static BLOCKS: [(u32, ContFn); 5] = [
+    fn callback_1(ctx: &mut Context) -> Cont {
+        callback_n(ctx, CALLBACK_1, 1)
+    }
+    static BLOCKS: [(u32, ContFn); 6] = [
         (RET, ret),
         (CALLBACK_A, callback_a),
         (CALLBACK_B, callback_b),
         (CALLBACK_4, callback_4),
         (CALLBACK_C, callback_c),
+        (CALLBACK_1, callback_1),
     ];
 
     pub fn context() -> Context {
