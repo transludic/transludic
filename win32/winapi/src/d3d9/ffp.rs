@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The vertex lighting and texgen GLSL, after wined3d's fixed-function generator.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/wined3d/glsl_shader.c:
+//   Copyright 2006 Jason Green
+//   Copyright 2006-2007 Henri Verbeet
+//   Copyright 2007-2009, 2013 Stefan Dösinger for CodeWeavers
+//   Copyright 2009-2011 Henri Verbeet for CodeWeavers
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Direct3D 9's fixed-function pipeline as generated GLSL ES 3.00, one program per state
 //! combination (`VsKey`, `PsKey`). The reference is wined3d's ffp GLSL generator
 //! (glsl_shader.c, shader_glsl_generate_ffp_vertex_shader / fragment shader; read, not linked).
@@ -126,6 +138,7 @@ pub struct PsKey {
     pub common: FragCommon,
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_mcs (lines 9001-9015) (LGPL-2.1-or-later)
 fn mcs(src: u8, material: &str) -> String {
     match src {
         1 => "diffuse_in".to_string(),
@@ -134,6 +147,7 @@ fn mcs(src: u8, material: &str) -> String {
     }
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c [shader_glsl_ffp_vertex_lighting, ffp_normalize] (LGPL-2.1-or-later)
 /// The fixed-function vertex shader for a key.
 pub fn vertex(k: &VsKey) -> String {
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
@@ -145,6 +159,7 @@ pub fn vertex(k: &VsKey) -> String {
     for i in 0..k.tex_sets.min(8) {
         let _ = writeln!(s, "in vec4 a_tex{i};");
     }
+    // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (lines 9268-9271) (LGPL-2.1-or-later)
     s.push_str(
         "uniform mat4 u_wv;\nuniform mat4 u_proj;\nuniform mat3 u_normalmat;\nuniform mat4 u_texmat[8];
 uniform vec4 u_screen;
@@ -195,6 +210,7 @@ void main() {
             s.push_str("    normal = ffp_normalize(normal);\n");
         }
     }
+    // provenance-begin: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_vertex_lighting + shader_glsl_ffp_vertex_lighting_footer (lines 9017-9162) and the clamp of the varyings (9351-9352) (LGPL-2.1-or-later)
     if k.lighting && !k.rhw {
         let (dm, sm, am, em) = (
             mcs(k.mcs[0], "u_mat_diffuse"),
@@ -280,8 +296,10 @@ void main() {
         s.push_str("    vec4 color0 = diffuse_in;\n    vec4 color1 = specular_in;\n");
     }
     s.push_str("    d3d_c0 = clamp(color0, 0.0, 1.0);\n    d3d_c1 = clamp(color1, 0.0, 1.0);\n");
+    // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader texgen switch (lines 9367-9411) (LGPL-2.1-or-later)
     for i in 0..8 {
         let tg = k.texgen[i];
+    // provenance-end
         let set = (tg & 15) as usize;
         let coord = match tg >> 4 {
             1 => "vec4(normal, 1.0)".to_string(),
@@ -316,6 +334,7 @@ void main() {
             let _ = writeln!(s, "    d3d_t{i} = {coord};");
         }
     }
+    // provenance-begin: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader fog switch (lines 9413-9450) (borderline: see plans/PROVENANCE_INVENTORY.md)
     // Fog. u_fogparam: start, end, density, 1 / (end - start).
     let depth = if k.range_fog {
         "length(ec_pos.xyz)"
@@ -341,6 +360,7 @@ void main() {
         }
         _ => s.push_str("    d3d_fog = 1.0;\n"),
     }
+    // provenance-end
     if k.point_size {
         s.push_str("    gl_PointSize = clamp(a_psize, u_pointsize.y, u_pointsize.z);\n");
     } else {
@@ -367,6 +387,7 @@ pub const ATTRIB_NAMES: [(&str, u32); 13] = [
     ("a_tex7", attr::TEXCOORD0 + 7),
 ];
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_get_ffp_fragment_op_arg (lines 9464-9555) (LGPL-2.1-or-later)
 fn arg(a: u8, stage: usize, out: &mut String, n: usize) -> String {
     let mut v = match a & ta::SELECTMASK {
         ta::DIFFUSE => "d3d_c0".to_string(),
@@ -389,6 +410,7 @@ fn arg(a: u8, stage: usize, out: &mut String, n: usize) -> String {
     v
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_fragment_op (lines 9557-9701) (LGPL-2.1-or-later)
 fn op(out: &mut String, stage: usize, mask: &str, temp: bool, o: u8, args: [u8; 3]) {
     let d = if temp { "temp_reg" } else { "ret" };
     // args: [arg0, arg1, arg2] as D3D numbers them (ARG0 for MULTIPLYADD / LERP).
@@ -450,6 +472,7 @@ fn uses_texture(st: &Stage) -> bool {
         || matches!(st.aop, top::BLENDTEXTUREALPHA | top::BLENDTEXTUREALPHAPM)
 }
 
+// provenance-begin: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_fragment_shader (lines 9704-10069) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The fixed-function fragment shader for a key. Samplers are `s<stage>`.
 pub fn fragment(k: &PsKey) -> String {
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");
@@ -594,3 +617,4 @@ mod tests {
         );
     }
 }
+// provenance-end

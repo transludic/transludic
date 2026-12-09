@@ -1,6 +1,6 @@
 use std::sync::{
     Mutex,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 use web_sys::wasm_bindgen::prelude::*;
@@ -320,6 +320,11 @@ impl Host {
     /// which may be the guest's own buffer (ReadFile). False if the page couldn't.
     pub fn read_file(&self, path: &str, offset: Option<u64>, buf: &mut [u8]) -> bool {
         self.chan.lock().unwrap().read_file(path, offset, buf)
+    }
+
+    /// Whether the page has the whole file without downloading anything (code_module_ready).
+    pub fn file_here(&self, path: &str) -> bool {
+        self.chan.lock().unwrap().file_here(path)
     }
 
     /// The guest memory in use (runtime GUEST_TOP): the page reads it for its telemetry.
@@ -687,6 +692,39 @@ pub(crate) fn load_code_module(i: usize) {
     );
 }
 
+/// Split modules whose file the page said it has whole (code_module_ready), bit i: module i.
+static SPLIT_HERE_FILE: AtomicU64 = AtomicU64::new(0);
+/// When code_module_ready last asked the page (ms, now_ms), for any module.
+static SPLIT_ASKED: Mutex<f64> = Mutex::new(f64::NEG_INFINITY);
+
+pub(crate) fn code_module_ready(i: usize) -> bool {
+    if i >= SPLIT_MAX {
+        return false;
+    }
+    if SPLIT_HERE.get() & (1 << i) != 0 {
+        return true;
+    }
+    if SPLIT_HERE_FILE.load(Ordering::Acquire) & (1 << i) == 0 {
+        {
+            let now = now_ms();
+            let mut asked = SPLIT_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+            if now - *asked < 1000.0 {
+                return false;
+            }
+            *asked = now;
+        }
+        let Some(name) = split_names().into_iter().nth(i) else {
+            return false;
+        };
+        if !crate::host().file_here(&format!("/theseus-split/{name}.wasm")) {
+            return false;
+        }
+        SPLIT_HERE_FILE.fetch_or(1 << i, Ordering::AcqRel);
+    }
+    load_code_module(i);
+    SPLIT_HERE.get() & (1 << i) != 0
+}
+
 /// Where SPLIT_BYTES is (web/worker.ts reads it once, after instantiating).
 #[wasm_bindgen]
 pub fn split_registry() -> u32 {
@@ -867,6 +905,15 @@ impl WebHostSendChannel {
         }
         // 1: filled in; 2 (or FAILED): the page couldn't get it.
         self.send_sync("read_file", args) == 1
+    }
+
+    /// Whether the page has the whole file in its store (or memory): reading it needs no
+    /// download. Never waits on the network (io.ts file_here).
+    pub fn file_here(&mut self, path: &str) -> bool {
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from(path));
+        // 1: here; 2 (or FAILED): not, or no such file.
+        self.send_sync("file_here", args) == 1
     }
 
     /// 1: stored; 2 (or FAILED): not (no file tree, or the browser couldn't write it).

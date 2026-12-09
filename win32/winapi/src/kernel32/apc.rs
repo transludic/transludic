@@ -7,6 +7,7 @@
 //! completion routine is queued at once; on Windows it would be queued once the read finished.
 //! Either way it only runs in a later alertable wait, which is what programs rely on (Halo reads
 //! its maps with ReadFileEx and waits with SleepEx(…, TRUE)).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use crate::{HANDLE, kernel32::set_last_error};
 use runtime::Context;
@@ -77,6 +78,11 @@ pub fn ReadFileEx(
     lpCompletionRoutine: u32,
 ) -> bool {
     use std::io::{Read, Seek, SeekFrom};
+    // Wine: dlls/kernelbase/file.c ReadFileEx: no OVERLAPPED is ERROR_INVALID_PARAMETER.
+    if lpOverlapped == 0 {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
     let offset = overlapped_offset(ctx, lpOverlapped);
     let mut kernel32 = super::lock();
     let Some(super::Object::File(file)) = kernel32.objects.get_mut(hFile) else {
@@ -92,7 +98,15 @@ pub fn ReadFileEx(
         log::warn!("ReadFileEx({hFile:?}): seek to {offset:#x}: {err}");
         return false;
     }
-    let buf = &mut ctx.memory[lpBuffer..][..nNumberOfBytesToRead as usize];
+    // Wine: ReadFileEx -> NtReadFile, whose check of the user buffer fails the call with
+    // STATUS_ACCESS_VIOLATION (FALSE, ERROR_NOACCESS: guest::bad_pointer), as ReadFile's.
+    let Some(buf) =
+        crate::guest::user_bytes_mut(&mut ctx.memory, lpBuffer, nNumberOfBytesToRead as usize)
+    else {
+        drop(kernel32);
+        crate::guest::bad_pointer("ReadFileEx", lpBuffer);
+        return false;
+    };
     let mut total = 0;
     let mut error = 0;
     while total < buf.len() {
@@ -195,5 +209,22 @@ mod tests {
                 assert!(!apc_pending(me));
             },
         );
+    }
+
+    /// ReadFileEx as Wine's kernelbase/file.c: no OVERLAPPED is FALSE with
+    /// ERROR_INVALID_PARAMETER, before the handle is looked at (it read the offset at address 8).
+    #[test]
+    fn read_file_ex_needs_an_overlapped() {
+        let mut ctx = context();
+        crate::kernel32::set_last_error(0);
+        assert!(!ReadFileEx(
+            &mut ctx,
+            HANDLE::from_raw(0x1234),
+            0x2000,
+            16,
+            0,
+            0
+        ));
+        assert_eq!(crate::kernel32::last_error(), 87);
     }
 }

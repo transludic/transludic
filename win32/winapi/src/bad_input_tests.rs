@@ -1,6 +1,7 @@
 //! Guest-reachable panics found by the implicit-panic audit's tier A (panicburn): each class of
 //! site fed the bad input that used to panic, answered as Wine answers it (or, where Wine
 //! faults on a bad pointer, failing with ERROR_NOACCESS: guest::bad_pointer).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use crate::Ptr;
 use crate::test_util::{context, in_own_process};
@@ -593,4 +594,20 @@ fn registry_and_light_state() {
             );
         },
     );
+}
+
+/// The GL fronts' client pointers (issue 0462): Mesa memcpys them, faulting on a bad one; here a
+/// range running past the guest memory is guest::bad_pointer (ERROR_NOACCESS) and the call does
+/// nothing, before any GL state is touched (they sliced the memory and panicked).
+#[test]
+fn gl_client_ranges_past_memory() {
+    let mut ctx = context();
+    for (len, at) in [(100, TAIL), (4, PAST)] {
+        crate::kernel32::set_last_error(0);
+        crate::gl::exports::glProgramStringARB(&mut ctx, 0x8620, 0x8875, len, at);
+        assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+        crate::kernel32::set_last_error(0);
+        crate::opengl32_core::glNamedBufferData(&mut ctx, 1, len as i32, at, 0x88e4);
+        assert_eq!(last_error(&mut ctx), ERROR_NOACCESS);
+    }
 }

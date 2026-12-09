@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// provenance: other-BSD-3-Clause ymfm src/ymfm_fm.ipp src/ymfm_opl.cpp (BSD-3-Clause)
+// A port of ymfm (the notice below). See NOTICE and doc/LICENSING.md.
+
 // BSD 3-Clause License
 //
 // Copyright (c) 2021, Aaron Giles

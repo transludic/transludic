@@ -501,6 +501,7 @@ pub fn int15(ctx: &mut Context) {
 pub fn date() -> (u16, u8, u8, u8) {
     let (secs, _) = clock();
     let days = (secs / 86400) as i64;
+    // provenance-begin: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") civil_from_days (LicenseRef-PublicDomain)
     // Civil from days (Howard Hinnant's algorithm).
     let z = days + 719468;
     let era = z.div_euclid(146097);
@@ -511,6 +512,7 @@ pub fn date() -> (u16, u8, u8, u8) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    // provenance-end
     let y = if m <= 2 { y + 1 } else { y };
     let wd = (days + 4).rem_euclid(7);
     (y as u16, m as u8, d as u8, wd as u8)
@@ -589,6 +591,7 @@ fn bcd(v: u8) -> u8 {
     ((v / 10) << 4) | (v % 10)
 }
 
+// provenance: clean fact: the default INT 33h graphics cursor, the standard arrow (RBIL INT 33/AX=0009h, define graphics cursor): a standard bitmap, not taken from DOSBox (user, 2026-12-08; issue 0668)
 /// The default graphics cursor: an arrow, its screen mask (ANDed) and cursor mask (XORed),
 /// a row per word, bit 15 the leftmost pixel; the hot spot at its tip (0, 0).
 const ARROW: ([u16; 16], [u16; 16]) = (

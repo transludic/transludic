@@ -205,9 +205,43 @@ pub fn rust_name(func: &str) -> std::borrow::Cow<'_, str> {
 
 /// The winapi module that provides an import-table DLL name (a stem, e.g. "kernel32"): its
 /// own, except for DLLs another winapi module serves (winapi::DLL_ALIASES: SDL2's 64-bit
-/// Windows build SDL264.dll, D3DX 9 versions bound to d3dx9_27).
+/// Windows build SDL264.dll, D3DX 9 versions bound to d3dx9_27) and the versioned C runtimes
+/// the program's layout opts into with `crt <dll>` (see `crt_runtimes`), served by msvcrt.
 pub fn winapi_dll(stem: &str) -> String {
+    if crt_runtimes().iter().any(|c| c == stem) {
+        return "msvcrt".to_string();
+    }
     winapi::winapi_dll(stem).to_string()
+}
+
+/// The versioned Microsoft C runtimes (msvcr71, msvcr80, ...) this program's imports of are
+/// bound to winapi's msvcrt: its layout's `crt <dll>` lines, one per title that opts in (the
+/// rest translate the copy they ship, or don't run). Wine builds those DLLs from msvcrt's
+/// sources with their own _MSVCR_VER; the program's register() tells winapi the version
+/// (winapi::msvcrt::version::set_msvcr_ver) and registers the DLL's name as loaded, with the
+/// msvcrt builtins it imports as its exports. Process-wide, as a tc run translates one program.
+// Wine: dlls/msvcr71/Makefile.in (PARENTSRC = ../msvcrt), tools/makedep.c get_crt_define
+static CRT_RUNTIMES: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+pub fn crt_runtimes() -> Vec<String> {
+    CRT_RUNTIMES
+        .read()
+        .map(|v| v.clone())
+        .unwrap_or_else(|e| e.into_inner().clone())
+}
+
+fn set_crt_runtimes(v: Vec<String>) {
+    match CRT_RUNTIMES.write() {
+        Ok(mut g) => *g = v,
+        Err(e) => *e.into_inner() = v,
+    }
+}
+
+/// "msvcr71" -> 71: a versioned msvcrt name, as makedep reads it (None for msvcrt itself and
+/// anything else).
+fn crt_version(stem: &str) -> Option<u32> {
+    let v = winapi::msvcrt::version::msvcr_ver_of(stem);
+    (v != 0).then_some(v)
 }
 
 /// A module line's host file and Windows path. Either may hold spaces (a catalog game installed
@@ -289,9 +323,33 @@ impl Layout {
         let mut bits = 32;
         let mut exe_base: Option<u32> = None;
         let mut layer = Layer::default();
+        let mut crt: Vec<String> = Vec::new();
+        set_crt_runtimes(Vec::new());
         for line in text.lines() {
             let line = line.split('#').next().unwrap().trim();
             if line.is_empty() {
+                continue;
+            }
+            // "crt <dll>": imports of the versioned C runtime <dll> bind to winapi's msvcrt
+            // (see crt_runtimes). Before the modules, whose imports it changes.
+            if let Some(dll) = line.strip_prefix("crt ") {
+                let dll = stem(dll.trim());
+                anyhow::ensure!(
+                    crt_version(&dll).is_some(),
+                    "{path}: crt {dll}: not a versioned C runtime (msvcr<N>)"
+                );
+                anyhow::ensure!(
+                    modules.is_empty(),
+                    "{path}: crt {dll} after the modules (it changes how their imports bind)"
+                );
+                anyhow::ensure!(
+                    crt.is_empty() || crt.contains(&dll),
+                    "{path}: crt {dll}: a second versioned C runtime (msvcrt serves one version)"
+                );
+                if !crt.contains(&dll) {
+                    crt.push(dll);
+                }
+                set_crt_runtimes(crt.clone());
                 continue;
             }
             // "dynamic <dll>": the program loads <dll> by name (LoadLibrary), so include
@@ -400,6 +458,13 @@ impl Layout {
         }
         if modules.is_empty() {
             anyhow::bail!("{path}: no modules");
+        }
+        for dll in &crt {
+            anyhow::ensure!(
+                !modules.iter().any(|m| &m.stem == dll),
+                "{path}: crt {dll}: the program has its own {dll} (a module line); it is \
+                 translated, not served by msvcrt"
+            );
         }
         // An exe and a DLL may share a name (the Deus Ex demo's DeusEx.exe and DeusEx.dll). Import
         // tables name DLLs, so the DLL keeps the stem and the exe becomes <stem>_exe (also its
@@ -595,6 +660,27 @@ impl Layout {
         for dll in modules {
             register.push_str(&format!("winapi::kernel32::register_module({dll:?});\n"));
         }
+        // The versioned C runtimes msvcrt serves (`crt <dll>`): their _MSVCR_VER, their name
+        // loaded, and the msvcrt builtins the program imports as their exports (GetProcAddress
+        // on GetModuleHandle("msvcr71.dll") finds them, as the CRT's own startup does).
+        for crt in crt_runtimes() {
+            let Some(ver) = crt_version(&crt) else {
+                continue;
+            };
+            register.push_str(&format!(
+                "winapi::msvcrt::version::set_msvcr_ver({ver});\n\
+                 winapi::kernel32::register_module({crt:?});\n"
+            ));
+            for ((dll, func), addr) in &v {
+                let implemented = self.layer.provides(dll, func)
+                    || available.contains(&format!("{dll}::{}", rust_name(func)));
+                if dll == "msvcrt" && implemented {
+                    register.push_str(&format!(
+                        "winapi::kernel32::register_export({crt:?}, {func:?}, {addr:#x});\n"
+                    ));
+                }
+            }
+        }
         log::info!("builtins: {} total, {missing} stubbed", v.len());
         format!(
             "//! generated by tc --emit-builtins: the program's system imports
@@ -678,17 +764,17 @@ mod tests {
         assert_eq!(split_module_line("a.exe"), None);
     }
 
-    /// Import names bind to the module winapi::DLL_ALIASES names (d3dx9_29/30/31/41 to d3dx9_27, SDL264
+    /// Import names bind to the module winapi::DLL_ALIASES names (d3dx9_26/29/30/31/41 to d3dx9_27, SDL264
     /// to sdl2); every other DLL, d3dx9_27 itself and versions not listed keep their own name.
     /// A layout file names a DLL as winapi does, so an alias there is refused.
     #[test]
     fn dll_aliases() {
-        for v in ["d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_41"] {
+        for v in ["d3dx9_26", "d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_41"] {
             assert_eq!(winapi_dll(v), "d3dx9_27");
         }
         assert_eq!(winapi_dll(&stem("D3DX9_30.dll")), "d3dx9_27");
         assert_eq!(winapi_dll("sdl264"), "sdl2");
-        for own in ["d3dx9_27", "d3dx9_26", "d3dx9_35", "kernel32", "sdl2", ""] {
+        for own in ["d3dx9_27", "d3dx9_35", "kernel32", "sdl2", ""] {
             assert_eq!(winapi_dll(own), own);
         }
         for (from, to) in winapi::DLL_ALIASES {
@@ -781,6 +867,36 @@ mod tests {
         )));
         // Not in winapi: a stub whose name is an identifier.
         assert!(out.contains("stubs::x3daudio1_1___Other_4"));
+    }
+
+    /// `crt msvcr71`: msvcr71's imports bind to msvcrt; the program's register() sets
+    /// _MSVCR_VER 71, registers msvcr71 as loaded and the msvcrt builtins it imports (the
+    /// implemented ones) as msvcr71's exports. Another versioned runtime keeps its name.
+    #[test]
+    fn crt_runtime_served_by_msvcrt() {
+        assert_eq!(crt_version("msvcr71"), Some(71));
+        assert_eq!(crt_version("msvcr80"), Some(80));
+        assert_eq!(crt_version("msvcrt"), None);
+        assert_eq!(crt_version("msvcp71"), None);
+        set_crt_runtimes(vec!["msvcr71".to_string()]);
+        assert_eq!(winapi_dll("msvcr71"), "msvcrt");
+        assert_eq!(winapi_dll(&stem("MSVCR71.dll")), "msvcrt");
+        assert_eq!(winapi_dll("msvcr80"), "msvcr80");
+        let out = layout(
+            Layer::default(),
+            &[("msvcrt", "malloc"), ("msvcrt", "_TheseusNone")],
+        )
+        .emit_builtins(&["msvcrt::malloc".to_string()].into());
+        set_crt_runtimes(Vec::new());
+        let register = &out[out.find("pub fn register()").unwrap()..];
+        assert!(register.contains("winapi::msvcrt::version::set_msvcr_ver(71);"));
+        assert!(register.contains("register_module(\"msvcr71\")"));
+        assert!(register.contains(&format!(
+            "register_export(\"msvcr71\", \"malloc\", {:#x})",
+            BUILTIN_BASE + 1 // numbered by sorted name: _TheseusNone first
+        )));
+        assert!(!register.contains("register_export(\"msvcr71\", \"_TheseusNone\""));
+        assert_eq!(winapi_dll("msvcr71"), "msvcr71");
     }
 
     const LAYER: &str = "\

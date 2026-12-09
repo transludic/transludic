@@ -1,0 +1,13 @@
+# win32/winapi/src/opengl32/pixelformat.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/opengl32/pixelformat.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["choose"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/opengl32/wgl.c wglChoosePixelFormat"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""
+pending = "glcov2-fixes"

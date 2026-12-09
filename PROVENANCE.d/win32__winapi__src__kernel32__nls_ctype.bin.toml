@@ -1,0 +1,14 @@
+# win32/winapi/src/kernel32/nls_ctype.bin: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/nls_ctype.bin"
+class = "wine-data"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 nls/l_intl.nls (ctype)"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""
+vendored = true
+pending = "k32cov-fixes"

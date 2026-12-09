@@ -37,10 +37,12 @@ pub fn DescribePixelFormat(ctx: &mut Context, hdc: u32, format: i32, size: u32, 
     crate::opengl32::pixelformat::describe(ctx, hdc, format, size, ppfd)
 }
 
-// Wine: dlls/gdi32/opengl.c SwapBuffers (wglSwapBuffers)
+// Wine: dlls/gdi32/opengl.c SwapBuffers (it forwards to opengl32's wglSwapBuffers); the
+// cold-code report is ours, once per frame.
 // provenance: wine-informed dlls/gdi32/opengl.c SwapBuffers
 #[win32_derive::dllexport]
 pub fn SwapBuffers(ctx: &mut Context, hdc: u32) -> bool {
+    crate::interp::cold_report();
     crate::opengl32::wglSwapBuffers(ctx, hdc)
 }
 

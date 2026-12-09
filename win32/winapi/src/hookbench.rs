@@ -66,10 +66,10 @@ fn config() -> &'static Config {
     C.get_or_init(|| Config {
         bench: bench_config(),
         diff: difftest_config(),
-        only: std::env::var("THESEUS_HOOKFN")
+        only: envvar::var("THESEUS_HOOKFN")
             .ok()
             .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
-        count: std::env::var("THESEUS_HOOKCOUNT")
+        count: envvar::var("THESEUS_HOOKCOUNT")
             .ok()
             .and_then(|v| v.parse().ok())
             .map(std::time::Duration::from_secs_f64),
@@ -83,7 +83,7 @@ enum When {
 }
 
 fn bench_config() -> Option<(When, u32, bool)> {
-    let v = std::env::var("THESEUS_HOOKBENCH").ok()?;
+    let v = envvar::var("THESEUS_HOOKBENCH").ok()?;
     let mut it = v.split(',');
     let n = it.next()?;
     let when = match n.strip_prefix('t') {
@@ -104,10 +104,10 @@ struct DiffConfig {
 }
 
 fn difftest_config() -> Option<DiffConfig> {
-    let interp = std::env::var("THESEUS_INTERP_DIFF").ok();
+    let interp = envvar::var("THESEUS_INTERP_DIFF").ok();
     let v = interp
         .clone()
-        .or_else(|| std::env::var("THESEUS_DIFFTEST").ok())?;
+        .or_else(|| envvar::var("THESEUS_DIFFTEST").ok())?;
     let mut it = v.split(',');
     let samples = it.next()?.parse().ok()?;
     let every = it.next().map_or(Some(1), |s| s.parse().ok())?;
@@ -119,7 +119,7 @@ fn difftest_config() -> Option<DiffConfig> {
         samples,
         every: every.max(1),
         after: std::time::Duration::from_secs_f64(after),
-        both_translated: std::env::var("THESEUS_DIFFTEST_SELF").is_ok_and(|v| v == "1"),
+        both_translated: envvar::var("THESEUS_DIFFTEST_SELF").is_ok_and(|v| v == "1"),
         interp: interp.is_some(),
     })
 }

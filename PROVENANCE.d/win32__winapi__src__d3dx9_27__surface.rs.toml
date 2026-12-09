@@ -1,0 +1,12 @@
+# win32/winapi/src/d3dx9_27/surface.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dx9_27/surface.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["aligned_rect", "rect_invalid", "load_surface_from_memory", "D3DXIFF_BMP", "dds_pixel_format", "dds_header_ex", "dds_header", "TGA_FORMATS", "closest", "types_match_pub", "save_pixels", "save_surface", "save_surface_locked"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/d3dx9_36/surface.c", "wine-12.0-rc1 dlls/d3dx9_36/d3dx_helpers.c", "wine-12.0-rc1 dlls/d3dx9_36/util.c"]
+introduced_by = ["f98d524f"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; judgement: Wine surface.c d3dx_helpers.c util.c LGPL"

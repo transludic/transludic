@@ -5,6 +5,7 @@ use crate::{ABIReturn, FromABIParam, HANDLE, handle::Handles, locked_state::Lock
 mod bitmap;
 pub use bitmap::*;
 mod dc;
+mod fon;
 pub mod font;
 mod text;
 pub use dc::*;
@@ -79,7 +80,15 @@ impl COLORREF {
     }
 }
 
+mod mapping;
+pub use mapping::*;
+mod dcobj;
+pub use dcobj::*;
 mod legacy_stubs;
 pub use legacy_stubs::*;
 mod unimpl;
 pub use unimpl::*;
+mod palette;
+pub use palette::*;
+mod stretch_wine;
+pub use stretch_wine::*;
