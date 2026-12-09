@@ -27,6 +27,60 @@ mod stub_kind {
     pub const IGNORES_FAILS: u8 = 8;
 }
 
+/// The citation of a `wine_noop!("...")` in `tokens` (a builtin that does nothing because
+/// Wine does nothing there either), if it has one: Some(Ok(cite)), or Some(Err) when the
+/// invocation doesn't carry a string literal naming a Wine source file and function
+/// ("dlls/<dll>/<file>.c <function>").
+fn wine_noop_cite(tokens: proc_macro2::TokenStream) -> Option<std::result::Result<String, Error>> {
+    let toks: Vec<proc_macro2::TokenTree> = tokens.into_iter().collect();
+    for (i, t) in toks.iter().enumerate() {
+        if let proc_macro2::TokenTree::Group(g) = t
+            && let Some(found) = wine_noop_cite(g.stream())
+        {
+            return Some(found);
+        }
+        let proc_macro2::TokenTree::Ident(id) = t else {
+            continue;
+        };
+        if id != "wine_noop" {
+            continue;
+        }
+        let bang =
+            matches!(toks.get(i + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!');
+        if !bang {
+            continue;
+        }
+        let bad = |span| {
+            Some(Err(Error::new(
+                span,
+                "wine_noop! needs Wine's source: wine_noop!(\"dlls/<dll>/<file>.c <function>\")",
+            )))
+        };
+        let Some(proc_macro2::TokenTree::Group(args)) = toks.get(i + 2) else {
+            return bad(id.span());
+        };
+        let Ok(lit) = syn::parse2::<LitStr>(args.stream()) else {
+            return bad(args.span());
+        };
+        let cite = lit.value();
+        let ok = cite.strip_prefix("dlls/").is_some_and(|rest| {
+            let mut parts = rest.split_whitespace();
+            parts
+                .next()
+                .is_some_and(|file| file.contains('/') && file.ends_with(".c"))
+                && parts
+                    .next()
+                    .is_some_and(|f| f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        });
+        return Some(if ok {
+            Ok(cite)
+        } else {
+            bad(lit.span()).unwrap()
+        });
+    }
+    None
+}
+
 /// The argument names of a builtin (the context excluded; `this` included).
 fn arg_names(sig: &Signature) -> Vec<String> {
     sig.inputs
@@ -226,7 +280,7 @@ fn returns_failure(block: &Block) -> bool {
     }
 }
 
-/// The name of a macro invocation statement or expression (`todo` for `todo!()`), if `stmt`
+/// The name of a macro invocation statement or expression (`todo` for a `todo!` call), if `stmt`
 /// is one.
 fn stmt_macro(stmt: &Stmt) -> Option<String> {
     let mac = match stmt {
@@ -292,6 +346,9 @@ fn classify(sig: &Signature, block: &Block, explicit: bool) -> u8 {
         stub_kind::PARTIAL_STUB
     } else if has("panic") {
         stub_kind::PARTIAL_PANIC
+    } else if has("wine_noop") {
+        // Does nothing as Wine does nothing (cited; checked in dllexport): not a gap.
+        stub_kind::NONE
     } else if ignores_args(sig, block).is_some() {
         if returns_failure(block) {
             stub_kind::IGNORES_FAILS
@@ -316,12 +373,22 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             "" => {}
             "cdecl" => cdecl = true,
             "stub" => explicit_stub = true,
-            other => panic!("dllexport: unknown option {other:?}"),
+            other => {
+                return syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    format!("dllexport: unknown option {other:?} (cdecl, stub)"),
+                )
+                .to_compile_error()
+                .into();
+            }
         }
     }
     let input = tokens.clone();
 
     let func: ItemFn = syn::parse_macro_input!(input);
+    if let Some(Err(e)) = wine_noop_cite(func.block.to_token_stream()) {
+        return e.to_compile_error().into();
+    }
     let stub_kind = classify(&func.sig, &func.block, explicit_stub);
     // A silent body behind forwarding branches (`if gl::active() { ..; return; }`) is counted
     // where it falls through, not on every call: the forwarded calls do the work. The hit goes
@@ -356,11 +423,20 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     let u32_ty = syn::parse::<syn::Type>(quote!(u32).into()).unwrap();
     args.push((&return_addr, &u32_ty));
     for arg in func.sig.inputs.iter().skip(1) {
+        // A builtin's arguments are plain `name: Type` (no `self`, no patterns): a compile
+        // error naming the argument otherwise.
         let FnArg::Typed(arg) = arg else {
-            unimplemented!()
+            return syn::Error::new_spanned(arg, "dllexport: a builtin takes no `self`")
+                .to_compile_error()
+                .into();
         };
         let Pat::Ident(name) = arg.pat.as_ref() else {
-            unimplemented!()
+            return syn::Error::new_spanned(
+                &arg.pat,
+                "dllexport: each argument must be a plain name (`name: Type`)",
+            )
+            .to_compile_error()
+            .into();
         };
         args.push((&name.ident, &*arg.ty));
     }
@@ -733,6 +809,32 @@ mod tests {
             .0,
             stub_kind::IGNORES_FAILS
         );
+        // Wine does nothing too, cited: not a gap.
+        let noop = "fn Compact(_ctx: &mut Context, this: u32) -> u32 {
+            crate::wine_noop!(\"dlls/ddraw/ddraw.c ddraw7_Compact\");
+            log::trace!(\"{this:#x}\");
+            DD_OK
+        }";
+        assert_eq!(kind(noop).0, stub_kind::NONE);
+        let f = |src: &str| {
+            let f: ItemFn = syn::parse_str(src).unwrap();
+            wine_noop_cite(f.block.to_token_stream())
+        };
+        assert_eq!(
+            f(noop).unwrap().unwrap(),
+            "dlls/ddraw/ddraw.c ddraw7_Compact"
+        );
+        // Without a Wine file and function: an error.
+        for bad in [
+            "wine_noop!(\"Wine does nothing\")",
+            "wine_noop!(\"dlls/ddraw\")",
+            "wine_noop!()",
+            "wine_noop!(x)",
+        ] {
+            let src = format!("fn F(_ctx: &mut Context, a: u32) -> u32 {{ {bad}; 0 }}");
+            assert!(f(&src).unwrap().is_err(), "{bad} was accepted");
+        }
+        assert!(f("fn F(_ctx: &mut Context, a: u32) -> u32 { 0 }").is_none());
         // No arguments: nothing to ignore.
         assert_eq!(
             kind("fn F(_ctx: &mut Context) -> u32 { 0 }").0,
@@ -850,5 +952,23 @@ mod tests {
             }
         }
         println!("newly silent: {n}");
+        let mut noops = 0;
+        // (Marked wine_noop!: cited no-ops, not counted.)
+        let mut dirs = vec![std::path::PathBuf::from(root)];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if let Ok(t) = std::fs::read_to_string(&p) {
+                    noops += t
+                        .lines()
+                        .filter(|l| !l.trim_start().starts_with("//"))
+                        .filter(|l| l.contains("wine_noop!(\"dlls/"))
+                        .count();
+                }
+            }
+        }
+        println!("wine_noop-marked: {noops}");
     }
 }

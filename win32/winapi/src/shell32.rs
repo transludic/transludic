@@ -3,6 +3,10 @@ use runtime::Context;
 
 use crate::user32::{HICON, HWND};
 
+/// Wine: dlls/shell32/shell32_main.c ShellAboutW shows an About dialog (DialogBoxParamW).
+/// There are no dialogs from shell32 here: FALSE, as when the dialog can't be created,
+/// reported.
+// provenance: wine-informed dlls/shell32/shell32_main.c ShellAboutW
 #[win32_derive::dllexport]
 pub fn ShellAboutW(
     _ctx: &mut Context,
@@ -11,7 +15,8 @@ pub fn ShellAboutW(
     _szOtherStuff: u32, /* WSTR */
     _hIcon: HICON,
 ) -> i32 {
-    todo!()
+    crate::faked::faked!("shell32", "ShellAboutW: no About dialog (FALSE)");
+    0
 }
 
 /// CommandLineToArgvW: split a command line the way the Microsoft C runtime does (quotes

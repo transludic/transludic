@@ -559,6 +559,16 @@ macro_rules! __win64 {
     ($($item:tt)*) => {};
 }
 
+/// A builtin that does nothing because Wine does nothing there either (a conformant no-op, not
+/// a gap): `crate::wine_noop!("dlls/ddraw/ddraw.c ddraw7_Compact")`, the Wine source file and
+/// function it matches. win32-derive refuses it without one, and its silent-stub check
+/// (IGNORES) doesn't count the body. Never for a body that does less than Wine: that's
+/// faked!.
+#[macro_export]
+macro_rules! wine_noop {
+    ($cite:literal) => {};
+}
+
 macro_rules! stub {
     ($arg:expr) => {{
         log::warn!("stub: using {:?}", $arg);

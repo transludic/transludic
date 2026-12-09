@@ -1372,6 +1372,27 @@ impl<'a> CodeGen<'a> {
         )
     }
 
+    /// A translation gap at `addr` (an instruction tc couldn't translate, `what` naming it):
+    /// all of the function's state to ctx (registers, flags, MMX, the statically mapped x87
+    /// stack and compare result; stack frame slots are written through to memory), then return
+    /// what the interpreter returns, run from `addr` with this function's contract
+    /// (runtime::translation_gap, which reports the gap once). A `return` expression, of type
+    /// `!`, usable as a statement or in a condition's place.
+    fn gap_exit(&self, mode: &FnMode, addr: u32, what: &str) -> String {
+        let mut s = String::new();
+        if let Some(d) = self.fpu_depth.get() {
+            s.push_str(&Self::fpu_to_ctx(d));
+            s.push(' ');
+        }
+        if mode.fpu.is_some() {
+            s.push_str("ctx.cpu.fpu.cc = fcc; ");
+        }
+        format!(
+            "return {{ {s}{} ctx.cpu.flags = flags.to_flags(); translation_gap(ctx, {addr:#x}, {what:?}) }}",
+            self.spill_full(mode)
+        )
+    }
+
     /// Full spill, for exits that aren't a call or `ret` (tail jumps, dispatch of a computed
     /// target): the target may be any code, so even under --abi-trust it gets every register.
     fn spill_full(&self, mode: &FnMode) -> String {
@@ -1479,24 +1500,15 @@ impl<'a> CodeGen<'a> {
             }
         }
         let start = self.buf.len();
-        // A codegen gap (todo!/unimplemented! deep in the generators) becomes a runtime panic
-        // in the output instead of aborting the whole translation.
-        CATCHING.with(|c| c.set(true));
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.gen_instr(instr)));
-        CATCHING.with(|c| c.set(false));
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => self.line(format!("panic!({:?});", e.to_string())),
-            Err(payload) => {
-                self.buf.truncate(start);
-                let msg = payload
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
-                    .unwrap_or_default();
-                self.line(format!("// {} {}", instr.ip, instr.iced));
-                self.line(format!("panic!({:?});", format!("tc: {msg}")));
-            }
+        // A codegen gap (an instruction or operand form the generators don't handle) becomes a
+        // translation gap: the function hands its state and the instruction to the interpreter
+        // (gap_exit) instead of aborting the whole translation.
+        if let Err(what) = self.gen_instr_caught(instr) {
+            self.buf.truncate(start);
+            self.line(format!("// {} {}", instr.ip, instr.iced));
+            let exit = self.gap_exit(mode, instr.ip.to_addr(), &what);
+            self.line(format!("{exit};"));
+            return;
         }
         let text = self.buf.split_off(start);
         self.buf
@@ -1595,7 +1607,9 @@ impl<'a> CodeGen<'a> {
                 format!("({} as u32)", get_reg(instr.iced.op0_register()))
             }
             OpKind::Register => get_reg(instr.iced.op0_register()),
-            k => format!("todo!(\"indirect target {k:?}\")"),
+            // Invariant: iced decodes every indirect call or jump with a register or memory
+            // operand (far branches with immediate operands are FarBranch flow, not here).
+            k => panic!("indirect branch {} with operand kind {k:?}", instr.iced),
         };
         expr.replace("ctx.cpu64.regs", "regs")
             .replace("ctx.cpu.regs", "regs")
@@ -1611,11 +1625,11 @@ impl<'a> CodeGen<'a> {
     ) {
         let start = self.buf.len();
         self.gen_func_block_code(f, part, mode, blocks, addr);
-        // TC_COVERAGE: a block whose code panics (codegen gap, unsupported instruction) is
-        // tagged in coverage.map.
+        // TC_COVERAGE: a block whose code panics or has a translation gap (an unsupported
+        // instruction, gap_exit) is tagged in coverage.map.
         if let Some(cov) = &mut self.coverage {
             let text = &self.buf[start..];
-            if text.contains("panic!(") || text.contains("todo!(") {
+            if text.contains("panic!(") || text.contains("translation_gap(") {
                 cov.gaps.insert(addr);
             }
         }
@@ -1734,7 +1748,13 @@ impl<'a> CodeGen<'a> {
         let spill_df = self.spill_flags();
         match flow {
             FlowControl::ConditionalBranch => {
-                let cond = cond.unwrap_or_else(|| format!("todo!(\"{m:?}\")"));
+                // No condition for this jcc: a translation gap, as a diverging block in the
+                // condition's place (type `!`), so the control flow around it stays as is.
+                let cond = cond.unwrap_or_else(|| {
+                    let what = format!("{} {}: no condition for {m:?}", last.ip, last.iced);
+                    log::warn!("translation gap: {what}");
+                    format!("{{ {} }}", self.gap_exit(mode, last.ip.to_addr(), &what))
+                });
                 let target = near_target(&last.iced).unwrap();
                 if self_loop {
                     self.line(format!("if {cond} {{ continue; }}"));
@@ -2001,10 +2021,13 @@ impl<'a> CodeGen<'a> {
                 self.line(format!("{pop} {spill} {spill_df} return ret;"));
             }
             _ => {
-                self.line(format!(
-                    "panic!(\"unsupported terminator in function mode: {}\");",
-                    last.iced
-                ));
+                let what = format!(
+                    "{} {}: unsupported terminator in function mode",
+                    last.ip, last.iced
+                );
+                log::warn!("translation gap: {what}");
+                let exit = self.gap_exit(mode, last.ip.to_addr(), &what);
+                self.line(format!("{exit};"));
             }
         }
         self.line(close);

@@ -40,7 +40,7 @@ pub mod interp_api {
     };
 }
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};
-pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code};
+pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
 pub mod dos;
 pub mod interrupt;
 pub use interrupt::max_depth;
@@ -202,6 +202,21 @@ impl Context {
         let depth = self.depth;
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
         let ret = self.dispatch(pc);
+        self.depth = depth;
+        self.indirect32(ret)
+    }
+
+    /// A translation gap in dispatcher-form code (tc's gen_block): run the instruction at `pc`
+    /// that tc couldn't translate, and what follows it, in the interpreter (`translation_gap`),
+    /// then continue where that code returned to. Like `enter_func`, it runs below the depth
+    /// bound, so the interpreter never refuses it and hands `pc` back to dispatch (which would
+    /// enter the same gap again).
+    #[cold]
+    #[inline(never)]
+    pub fn translation_gap_cont(&mut self, pc: u32, what: &'static str) -> Cont {
+        let depth = self.depth;
+        self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
+        let ret = translation_gap(self, pc, what);
         self.depth = depth;
         self.indirect32(ret)
     }

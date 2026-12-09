@@ -1,6 +1,6 @@
 use crate::{
     Instr,
-    codegen::{CodeGen, get_reg, instr_name},
+    codegen::{CodeGen, get_reg, instr_name, unsupported},
     gather::IP,
 };
 
@@ -52,7 +52,7 @@ impl<'a> CodeGen<'a> {
                         extra = Some(format!("let addr = ctx.memory.read::<u32>({addr});"));
                         cont = "ctx.indirect32(addr)".into();
                     }
-                    s => cont = format!("todo!(\"{:?}\")", s),
+                    s => unsupported(format_args!("indirect branch through {s:?} memory")),
                 }
             }
             iced_x86::OpKind::Register => {
@@ -68,7 +68,7 @@ impl<'a> CodeGen<'a> {
                     );
                 }
             }
-            k => todo!("{:?}", k),
+            k => unsupported(format_args!("branch operand kind {k:?}")),
         }
         (extra, seg, cont)
     }
@@ -118,7 +118,7 @@ impl<'a> CodeGen<'a> {
                         assert!(instr.iced.op0_kind() == iced_x86::OpKind::Immediate16);
                         instr.iced.immediate16()
                     }
-                    _ => todo!(),
+                    n => unsupported(format_args!("{n} operands to ret")),
                 };
                 self.line(format!(
                     "ctx.{name}{bitness}({n})",
