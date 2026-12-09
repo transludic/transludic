@@ -15,8 +15,10 @@ before it is committed), or the --files given. Fails (exit 1), anywhere in the t
   secret    a credentials file (*_token.txt, .env, rclone.conf, wrangler.toml, *.pem, id_rsa...)
             or a secret's shape in a file (private keys, GitHub, AWS and Slack tokens)
   game      a file whose sha256 is one a recipe lists (a game's file), a file with a game data
-            extension, or an executable image (MZ/PE/LE) outside the upstream test programs'
-            images (out/*/data/*.raw) and the project's own test programs (win32/tests/*/*.exe)
+            extension, an executable image (MZ/PE/LE) outside the upstream test programs'
+            images (out/*/data/*.raw) and the project's own test programs (win32/tests/*/*.exe),
+            any WebAssembly module (a translated program), and any file in or under a directory
+            convert.py marked as a work directory or a translation (out/<id>/), at any depth
   host      a private network address or a dev server address with a port (127.0.0.1:<port>,
             localhost:<port>, 192.168.x.x, 10.x.x.x) in the strict paths, where docs should say
             localhost:8080 or similar; localhost:8080 and :8000 are allowed
@@ -88,7 +90,10 @@ SECRET_NAMES = ["*_token.txt", "*token*.txt", ".env", ".env.*", "rclone.conf", "
                 "id_ed25519*", ".netrc", "credentials.json", ".dev.vars"]
 SECRET_RE = re.compile(r"-----BEGIN (RSA |EC |OPENSSH |DSA |)PRIVATE KEY-----|\bghp_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{40,}"
                        r"|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}")
-GAME_EXT = re.compile(r"\.(grp|mpq|pk3|pk4|wad|gob|rez|u|utx|unr|uax|umx|dmo|rts|bik|smk|iso|bin|cue|mdf|nrg|cab|hdr)$", re.I)
+GAME_EXT = re.compile(r"\.(grp|mpq|pk3|pk4|wad|gob|rez|u|utx|unr|uax|umx|dmo|rts|bik|smk|iso|bin|cue|mdf|nrg|cab|hdr|art|con|voc|kvx)$", re.I)
+# Markers convert/convert.py leaves: a work directory (the game's files, its build, the site) and a
+# translated program's crates under out/<id>/. Every file below either is the game's or made from it.
+MARKERS = (".utsushi-work", ".utsushi-convert")
 GAME_EXT_OK = re.compile(r"^(web/public/icons/|out/[^/]+/(data|[^/]+/data)/)")
 # The upstream project's translated test programs keep their images here.
 EXE_OK = re.compile(r"^(out/([^/]+/)+data/[0-9a-f]{8}\.raw|win32/tests/[^/]+/[^/]+\.exe)$")
@@ -127,9 +132,23 @@ def strict(rel, prefixes):
     return any(rel == p or (p.endswith("/") and rel.startswith(p)) for p in prefixes)
 
 
+def marked_dir(root, rel, cache):
+    """The nearest directory above rel (within root) holding a convert.py marker, or None."""
+    d = os.path.dirname(rel)
+    while True:
+        if d not in cache:
+            cache[d] = any(os.path.isfile(os.path.join(root, d, m)) for m in MARKERS)
+        if cache[d]:
+            return d or "."
+        if not d:
+            return None
+        d = os.path.dirname(d)
+
+
 def check(root, files, prefixes, deny, report=False, private=PRIVATE_SHA256):
     findings, baseline = [], {}
     games = recipe_hashes(root)
+    marks = {}
     for rel in files:
         path = os.path.join(root, rel)
         if not os.path.isfile(path) or os.path.islink(path):
@@ -146,6 +165,14 @@ def check(root, files, prefixes, deny, report=False, private=PRIVATE_SHA256):
             findings.append((rel, "game", "a game data file extension"))
         if body[:2] == b"MZ" and not EXE_OK.search(rel):
             findings.append((rel, "game", "an executable image (MZ header)"))
+        # A translated program, wherever it is: every wasm module here is a build of one.
+        if body[:4] == b"\0asm":
+            findings.append((rel, "game", "a WebAssembly module (a translated program)"))
+        if name in MARKERS:
+            findings.append((rel, "game", "a convert.py work or translation marker"))
+        m = marked_dir(root, rel, marks)
+        if m:
+            findings.append((rel, "game", f"inside a convert.py work or translation directory ({m})"))
         binary = b"\0" in body[:8192]
         # Words: hashed and compared with both lists (binary files too, for the identity list).
         for w in set(WORD_RE.findall(body)):
