@@ -201,7 +201,12 @@ for package in $packages; do
 
     if [[ $build_mode == "--release" ]]; then
         path=$out_dir/${file}/${file}_bg.wasm
-        if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
+        # A pruned build (cold code split out): no duplicate-function-elimination, which merges a
+        # hot function into an identical cold one, whose module isn't there yet: the hot code-map
+        # entry then leads to an empty table slot ("null function"), and the runtime takes the hot
+        # function for cold (it compares translations by pointer).
+        skip=${cold_list:+--skip-pass=duplicate-function-elimination}
+        if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g $skip -o "$path" "$path"; fi
     fi
     # No zero-fill of .bss (the guest memory) at startup: the page's memory is always new, so
     # already zero, and the fill made every guest page resident (web/wasm_bss.py).
