@@ -442,6 +442,7 @@ pub fn RegOpenKeyExA(
             0
         }
         None => {
+            // provenance: wine-informed dlls/kernelbase/registry.c RegOpenKeyExW
             ctx.memory.write::<u32>(phkResult, 0); // Wine: *retkey = NULL first
             ERROR_FILE_NOT_FOUND
         }
