@@ -447,11 +447,23 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         }
         return addr;
     }
-    let (addr, dll) = {
+    let (mut addr, dll, crt_malloc) = {
         let mut k = lock();
         let addr = k.dlls.get_proc_address(hModule, &name);
-        (addr, k.dlls.module_name(hModule))
+        let crt_malloc = k.dlls.get_proc_address(hModule, "malloc");
+        (addr, k.dlls.module_name(hModule), crt_malloc)
     };
+    // A variable msvcrt exports (_iob, the classes' vtables...): its storage. The C runtime is
+    // msvcrt or a DLL aliased to it, whose malloc is msvcrt's.
+    // provenance: wine-informed dlls/kernelbase/loader.c GetProcAddress (LGPL-2.1-or-later)
+    // Wine: dlls/kernelbase/loader.c GetProcAddress (data exports resolve like functions).
+    if addr == 0
+        && crt_malloc != 0
+        && lookup_export("msvcrt", "malloc") == Some(crt_malloc)
+        && crate::is_data_export("msvcrt", &name)
+    {
+        addr = crate::msvcrt::data_export(ctx, &name).unwrap_or(0);
+    }
     log_lookup(lookup_line(
         "GetProcAddress",
         Some((hModule, dll.as_deref().unwrap_or("?"))),
