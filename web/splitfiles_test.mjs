@@ -10,7 +10,7 @@ if (!process.features.typescript) {
   process.exit(r.status ?? 1);
 }
 
-const { splitFiles } = await import("./splitfiles.ts");
+const { splitEnv, splitFiles } = await import("./splitfiles.ts");
 const url = (f) => `https://x/exe/dxd_prog/${f}`;
 
 // Code modules and images: each a file under /theseus-split, with its size and hash (the page
@@ -31,4 +31,14 @@ assert.deepEqual(
   splitFiles({ modules: [{ name: "m00", file: "hbm_prog.m00.wasm", size: 1, hash: "cc" }] }, url),
   [["theseus-split/m00.wasm", 1, "cc", "https://x/exe/dxd_prog/hbm_prog.m00.wasm"]],
 );
+// A profile-pruned build: its cold list is a file too, and THESEUS_COLD names it.
+{
+  const split = {
+    modules: [{ name: "cold", file: "dxd_prog.cold.wasm", size: 5, hash: "dd" }],
+    cold: { name: "cold", file: "dxd_prog.cold.funcs", size: 3, hash: "ee" },
+  };
+  assert.deepEqual(splitFiles(split, url).at(-1), ["theseus-split/cold.funcs", 3, "ee", "https://x/exe/dxd_prog/dxd_prog.cold.funcs"]);
+  assert.deepEqual(splitEnv(split), [["THESEUS_SPLIT", "cold"], ["THESEUS_COLD", "/theseus-split/cold.funcs"]]);
+  assert.deepEqual(splitEnv({ modules: [{ name: "m00" }, { name: "m01" }] }), [["THESEUS_SPLIT", "m00,m01"]]);
+}
 console.log("splitfiles_test: ok");

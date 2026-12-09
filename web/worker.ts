@@ -7,7 +7,7 @@ installDiag("program worker");
 
 /** The program's file worker (io.ts), which answers its file calls; the page answers the rest. */
 let io: MessagePort | undefined;
-const FILE_CALLS = new Set(["read_file", "write_file", "delete_file"]);
+const FILE_CALLS = new Set(["read_file", "write_file", "delete_file", "file_here"]);
 
 (self as any).send_to_host = (func: string, args: any[], retAddr: number) => {
   // A failure the program reported itself (winapi crash.rs) ends the run, unless it is only its
@@ -260,6 +260,8 @@ export interface SplitInfo {
   modules: { name: string; file: string; size: number; hash: string }[];
   /** DLL images split out (build-wasm.sh split_images), mounted as /theseus-split/<name>.img. */
   images?: { name: string; file: string; size: number; hash: string }[];
+  /** Prune to profile: the cold functions' list (splitfiles.ts). */
+  cold?: { name: string; file: string; size: number; hash: string };
 }
 
 /** Each thread worker's wasm shadow stack: the size the program's own instance gets (Rust's

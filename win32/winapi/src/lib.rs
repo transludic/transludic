@@ -709,27 +709,41 @@ pub(crate) mod test_util {
         Cont(ret, 0)
     }
 
-    /// Guest callbacks for tests (`CALLBACK_A`, `CALLBACK_B`): stdcall functions of five
-    /// arguments (as LPTIMECALLBACK) that run the thread's ON_CALLBACK with their address and
-    /// arguments, then return.
+    /// Guest callbacks for tests: each runs the thread's ON_CALLBACK with its address and the
+    /// first five stack slots above the return address, then returns as its convention does.
+    /// The set is complete, so branches never add to it (issue 0761: the callbacks each branch
+    /// added here conflicted four times in one night): CALLBACK_0 ..= CALLBACK_8 are stdcall
+    /// callbacks of that many arguments (they pop them), CALLBACK_C is a cdecl one (it pops only
+    /// its return address), and CALLBACK_A and CALLBACK_B are two distinct stdcall callbacks of
+    /// five arguments (as LPTIMECALLBACK), for tests that tell two callbacks apart. Their
+    /// addresses come from callback_addr, below.
     pub const CALLBACK_A: u32 = 0x1100;
     pub const CALLBACK_B: u32 = 0x1200;
-    /// A stdcall callback of four arguments (LPDSENUMCALLBACK...): ON_CALLBACK gets them in the
-    /// first four slots, the fifth is whatever is above them on the stack.
-    pub const CALLBACK_4: u32 = 0x1300;
-    /// A cdecl callback (qsort's comparator...): ON_CALLBACK gets the first five stack slots;
-    /// it pops only its return address, as cdecl callees do.
     pub const CALLBACK_C: u32 = 0x1400;
-    /// A stdcall callback of one argument (PFLS_CALLBACK_FUNCTION, LOCALE_ENUMPROCA...): ON_CALLBACK
-    /// gets it in the first slot.
-    pub const CALLBACK_1: u32 = 0x1500;
+    pub const CALLBACK_0: u32 = callback_addr(0);
+    pub const CALLBACK_1: u32 = callback_addr(1);
+    pub const CALLBACK_2: u32 = callback_addr(2);
+    pub const CALLBACK_3: u32 = callback_addr(3);
+    pub const CALLBACK_4: u32 = callback_addr(4);
+    pub const CALLBACK_5: u32 = callback_addr(5);
+    pub const CALLBACK_6: u32 = callback_addr(6);
+    pub const CALLBACK_7: u32 = callback_addr(7);
+    pub const CALLBACK_8: u32 = callback_addr(8);
+    /// The address of the stdcall callback of `n` arguments. 4, 1 and 3 keep the addresses they
+    /// had before the set was made complete (0x1300, 0x1500, 0x1600); the rest are 0x2000 + n
+    /// pages of 0x100.
+    pub const fn callback_addr(n: u32) -> u32 {
+        match n {
+            4 => 0x1300,
+            1 => 0x1500,
+            3 => 0x1600,
+            _ => 0x2000 + n * 0x100,
+        }
+    }
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
             const { std::cell::RefCell::new(None) };
-    }
-    fn callback(ctx: &mut Context, addr: u32) -> Cont {
-        callback_n(ctx, addr, 5)
     }
     fn callback_n(ctx: &mut Context, addr: u32, nargs: u32) -> Cont {
         let esp = ctx.cpu.regs.esp;
@@ -742,29 +756,60 @@ pub(crate) mod test_util {
         ctx.cpu.regs.esp += 4 + 4 * nargs; // the return address (to the host) and the arguments
         Cont(ret, 0)
     }
-    fn callback_a(ctx: &mut Context) -> Cont {
-        callback(ctx, CALLBACK_A)
+    /// The callback at ADDR, popping NARGS arguments.
+    fn callback_at<const ADDR: u32, const NARGS: u32>(ctx: &mut Context) -> Cont {
+        callback_n(ctx, ADDR, NARGS)
     }
-    fn callback_b(ctx: &mut Context) -> Cont {
-        callback(ctx, CALLBACK_B)
+    fn return_from_x86(ctx: &mut Context) -> Cont {
+        ctx.return_from_x86()
     }
-    fn callback_4(ctx: &mut Context) -> Cont {
-        callback_n(ctx, CALLBACK_4, 4)
-    }
-    fn callback_c(ctx: &mut Context) -> Cont {
-        callback_n(ctx, CALLBACK_C, 0)
-    }
-    fn callback_1(ctx: &mut Context) -> Cont {
-        callback_n(ctx, CALLBACK_1, 1)
-    }
-    static BLOCKS: [(u32, ContFn); 6] = [
+    /// In address order, as the code map's binary-search fallback needs (issue 0767).
+    static BLOCKS: [(u32, ContFn); 14] = [
         (RET, ret),
-        (CALLBACK_A, callback_a),
-        (CALLBACK_B, callback_b),
-        (CALLBACK_4, callback_4),
-        (CALLBACK_C, callback_c),
-        (CALLBACK_1, callback_1),
+        (CALLBACK_A, callback_at::<CALLBACK_A, 5>),
+        (CALLBACK_B, callback_at::<CALLBACK_B, 5>),
+        (CALLBACK_4, callback_at::<CALLBACK_4, 4>),
+        (CALLBACK_C, callback_at::<CALLBACK_C, 0>),
+        (CALLBACK_1, callback_at::<CALLBACK_1, 1>),
+        (CALLBACK_3, callback_at::<CALLBACK_3, 3>),
+        (CALLBACK_0, callback_at::<CALLBACK_0, 0>),
+        (CALLBACK_2, callback_at::<CALLBACK_2, 2>),
+        (CALLBACK_5, callback_at::<CALLBACK_5, 5>),
+        (CALLBACK_6, callback_at::<CALLBACK_6, 6>),
+        (CALLBACK_7, callback_at::<CALLBACK_7, 7>),
+        (CALLBACK_8, callback_at::<CALLBACK_8, 8>),
+        // Where host::call_guest's calls return to (as a program's code map has it): function
+        // mode's enter_func looks the return address up.
+        (runtime::RETURN_FROM_X86_ADDR32, return_from_x86),
     ];
+
+    #[test]
+    fn callbacks_are_distinct_and_pop_their_arguments() {
+        let addrs: Vec<u32> = BLOCKS.iter().map(|b| b.0).collect();
+        // Strictly increasing: in address order (issue 0767) and no two at one address.
+        assert!(
+            addrs.windows(2).all(|w| w[0] < w[1]),
+            "BLOCKS not in strictly increasing address order: {addrs:x?}"
+        );
+        for n in 0..=8u32 {
+            let mut ctx = context();
+            push_call(&mut ctx, &[1, 2, 3, 4, 5, 6, 7, 8][..n as usize]);
+            let before = ctx.cpu.regs.esp;
+            let (_, f) = BLOCKS.iter().find(|b| b.0 == callback_addr(n)).unwrap();
+            f(&mut ctx);
+            assert_eq!(ctx.cpu.regs.esp, before + 4 + 4 * n, "CALLBACK_{n}");
+        }
+        let mut ctx = context();
+        push_call(&mut ctx, &[1, 2]);
+        let before = ctx.cpu.regs.esp;
+        let (_, f) = BLOCKS.iter().find(|b| b.0 == CALLBACK_C).unwrap();
+        f(&mut ctx);
+        assert_eq!(
+            ctx.cpu.regs.esp,
+            before + 4,
+            "CALLBACK_C pops only its return address"
+        );
+    }
 
     pub fn context() -> Context {
         context_with(0x10000)
@@ -795,11 +840,16 @@ pub(crate) mod test_util {
     /// host, which belongs to the first thread that used it (SDL is single-threaded), where the
     /// other tests' threads would interfere. Headless, as context().
     pub fn in_own_process(test: &str, f: impl FnOnce()) {
+        in_own_process_output(test, f);
+    }
+
+    /// in_own_process, returning the child's output (stdout then stderr; empty in the child).
+    pub fn in_own_process_output(test: &str, f: impl FnOnce()) -> String {
         const VAR: &str = "THESEUS_OWN_PROCESS_TEST";
         let test = test.strip_prefix("winapi::").unwrap_or(test);
         if std::env::var(VAR).as_deref() == Ok(test) {
             f();
-            return;
+            return String::new();
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([test, "--exact", "--test-threads=1", "--nocapture"])
@@ -818,6 +868,7 @@ pub(crate) mod test_util {
             out.status.success() && text.contains("1 passed"),
             "{test}, in its own process:\n{text}"
         );
+        text
     }
 
     /// Push a stdcall/cdecl call's arguments (in order) and the return address, as a caller
