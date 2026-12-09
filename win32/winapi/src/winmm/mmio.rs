@@ -134,24 +134,157 @@ fn ensure_buffer(ctx: &mut Context, hmmio: u32) -> Option<(u32, u32, u32)> {
         return Some((buffer, pos, len));
     }
 
-    let addr = mmio.heap().alloc(&mut ctx.memory, len.max(1));
+    // A buffer the heap can't give (it panicked), or (a heap bug) one outside the guest memory:
+    // no buffer, and the callers fail the call.
+    let Some(addr) = mmio.heap().try_alloc(&mut ctx.memory, len.max(1)) else {
+        log::warn!("mmio {hmmio:#x}: no {len:#x}-byte buffer for direct access");
+        return None;
+    };
     let file = mmio.files.get_mut(&hmmio)?;
-    ctx.memory[addr..][..file.data.len()].copy_from_slice(&file.data);
+    if !crate::guest::write_bytes(&mut ctx.memory, addr, &file.data) {
+        log::error!("mmio {hmmio:#x}: buffer {addr:#x} isn't guest memory");
+        return None;
+    }
     file.buffer = addr;
     file.owned = true;
     Some((addr, pos, len))
 }
 
-#[win32_derive::dllexport(stub)]
+const MCIERR_BASE: u32 = 256;
+const MCIERR_NULL_PARAMETER_BLOCK: u32 = MCIERR_BASE + 41;
+const MCI_ALL_DEVICE_ID: u32 = 0xffff;
+
+// provenance: wine-informed dlls/winmm/mci.c MCI_Open (LGPL-2.1-or-later)
+/// MCI_OPEN: the parameter checks Wine makes before it looks for the device's driver, then
+/// MCIERR_CANNOT_LOAD_DRIVER: no MCI driver exists here (faked).
+// Wine: dlls/winmm/mci.c MCI_Open (NULL parameters, a NULL type name or element name:
+// MCIERR_NULL_PARAMETER_BLOCK; MCI_OPEN_TYPE_ID outside MCI_DEVTYPE_FIRST..=LAST:
+// MCIERR_BAD_INTEGER; MCI_OPEN_ELEMENT_ID: MCIERR_UNRECOGNIZED_KEYWORD)
+fn mci_open(ctx: &mut Context, flags: u32, parms: u32) -> u32 {
+    const MCIERR_UNRECOGNIZED_KEYWORD: u32 = MCIERR_BASE + 3;
+    const MCIERR_CANNOT_LOAD_DRIVER: u32 = MCIERR_BASE + 10;
+    const MCIERR_BAD_INTEGER: u32 = MCIERR_BASE + 14;
+    const MCI_OPEN_ELEMENT: u32 = 0x200;
+    const MCI_OPEN_ELEMENT_ID: u32 = 0x800;
+    const MCI_OPEN_TYPE_ID: u32 = 0x1000;
+    const MCI_OPEN_TYPE: u32 = 0x2000;
+    const MCI_DEVTYPE_FIRST: u32 = 513;
+    const MCI_DEVTYPE_LAST: u32 = 523;
+    // MCI_OPEN_PARMSA: dwCallback, wDeviceID, lpstrDeviceType, lpstrElementName, lpstrAlias.
+    if parms == 0 {
+        return MCIERR_NULL_PARAMETER_BLOCK;
+    }
+    let Some([_, _, dev_type, element]) = crate::Ptr::<[u32; 4]>::new(parms).read(&ctx.memory)
+    else {
+        crate::guest::bad_pointer("mciSendCommandA MCI_OPEN", parms);
+        return MCIERR_NULL_PARAMETER_BLOCK;
+    };
+    if flags & MCI_OPEN_TYPE != 0 {
+        if flags & MCI_OPEN_TYPE_ID != 0 {
+            if !(MCI_DEVTYPE_FIRST..=MCI_DEVTYPE_LAST).contains(&(dev_type & 0xffff)) {
+                return MCIERR_BAD_INTEGER;
+            }
+        } else if dev_type == 0 {
+            return MCIERR_NULL_PARAMETER_BLOCK;
+        }
+    }
+    if flags & MCI_OPEN_ELEMENT != 0 {
+        if flags & MCI_OPEN_ELEMENT_ID != 0 {
+            return MCIERR_UNRECOGNIZED_KEYWORD;
+        }
+        if element == 0 {
+            return MCIERR_NULL_PARAMETER_BLOCK;
+        }
+    }
+    crate::faked::faked!(
+        "winmm",
+        "mciSendCommand MCI_OPEN: no MCI drivers (CD audio, MIDI sequencer, AVI, wave): MCIERR_CANNOT_LOAD_DRIVER"
+    );
+    MCIERR_CANNOT_LOAD_DRIVER
+}
+
+// provenance: wine-informed dlls/winmm/mci.c MCI_SysInfo (LGPL-2.1-or-later)
+/// MCI_SYSINFO: Wine's checks; MCI_SYSINFO_QUANTITY counts no drivers, installed or open (Wine
+/// counts the 7 it installs, and 1 of a CD audio, wave or sequencer type: faked). The other
+/// queries name a device, and none is open: MCIERR_INVALID_DEVICE_ID (faked).
+// Wine: dlls/winmm/mci.c MCI_SysInfo (NULL parameters MCIERR_NULL_PARAMETER_BLOCK, a NULL
+// lpstrReturn or a dwRetSize below a DWORD MCIERR_PARAM_OVERFLOW; the quantity written to
+// lpstrReturn, the call's own answer MCI_INTEGER_RETURNED, which mciSendCommandA gives as 0)
+fn mci_sysinfo(ctx: &mut Context, flags: u32, parms: u32) -> u32 {
+    const MCIERR_INVALID_DEVICE_ID: u32 = MCIERR_BASE + 1;
+    const MCIERR_PARAM_OVERFLOW: u32 = MCIERR_BASE + 12;
+    const MCI_SYSINFO_QUANTITY: u32 = 0x100;
+    const MCI_SYSINFO_OPEN: u32 = 0x200;
+    const MCI_NOTIFY: u32 = 1;
+    const MCI_WAIT: u32 = 2;
+    // MCI_SYSINFO_PARMSA: dwCallback, lpstrReturn, dwRetSize, dwNumber, wDeviceType.
+    if parms == 0 {
+        return MCIERR_NULL_PARAMETER_BLOCK;
+    }
+    let Some([_, out, size]) = crate::Ptr::<[u32; 3]>::new(parms).read(&ctx.memory) else {
+        crate::guest::bad_pointer("mciSendCommandA MCI_SYSINFO", parms);
+        return MCIERR_NULL_PARAMETER_BLOCK;
+    };
+    if out == 0 {
+        return MCIERR_PARAM_OVERFLOW;
+    }
+    if flags & !(MCI_SYSINFO_OPEN | MCI_NOTIFY | MCI_WAIT) != MCI_SYSINFO_QUANTITY {
+        crate::faked::faked!(
+            "winmm",
+            "mciSendCommand MCI_SYSINFO other than QUANTITY: no MCI device (MCIERR_INVALID_DEVICE_ID)"
+        );
+        return MCIERR_INVALID_DEVICE_ID;
+    }
+    if size < 4 {
+        return MCIERR_PARAM_OVERFLOW;
+    }
+    if flags & MCI_SYSINFO_OPEN == 0 {
+        crate::faked::faked!(
+            "winmm",
+            "mciSendCommand MCI_SYSINFO_QUANTITY: no MCI drivers installed (Wine counts its 7, or 1 of a CD/wave/sequencer type)"
+        );
+    }
+    // Installed or open, of all types or of one: none.
+    if !crate::guest::write_bytes(&mut ctx.memory, out, &0u32.to_le_bytes()) {
+        crate::guest::bad_pointer("mciSendCommandA MCI_SYSINFO", out);
+        return MCIERR_PARAM_OVERFLOW;
+    }
+    0
+}
+
+// provenance: wine-informed dlls/winmm/mci.c mciSendCommandA, MCI_SendCommand (LGPL-2.1-or-later)
+/// mciSendCommandA: no MCI device can be opened here (no CD audio, sequencer, AVI or wave
+/// drivers), so it answers as Wine does when the device's driver won't load: MCI_OPEN is
+/// MCIERR_CANNOT_LOAD_DRIVER (MCIERR_NULL_PARAMETER_BLOCK without parameters), a command to a
+/// device id MCIERR_INVALID_DEVICE_ID (none is ever open), MCI_CLOSE of MCI_ALL_DEVICE_ID 0
+/// (nothing to close), MCI_SYSINFO as mci_sysinfo, any other command to MCI_ALL_DEVICE_ID
+/// MCIERR_CANNOT_USE_ALL.
+// Wine: dlls/winmm/mci.c mciSendCommandA -> MCI_SendCommand (MCI_Open: NULL parameters
+// MCIERR_NULL_PARAMETER_BLOCK; MCI_Close: no such device MCIERR_INVALID_DEVICE_ID; other
+// commands to MCI_ALL_DEVICE_ID MCIERR_CANNOT_USE_ALL, to a device MCI_SendCommandFrom32's
+// MCIERR_INVALID_DEVICE_ID); the answers recorded by deusex-web's tools/wineprobe/jksw_misc.c
+#[win32_derive::dllexport]
 pub fn mciSendCommandA(
-    _ctx: &mut Context,
-    _mciId: u32,
-    _uMsg: u32,
-    _dwParam1: u32,
-    _dwParam2: u32,
+    ctx: &mut Context,
+    mciId: u32,
+    uMsg: u32,
+    dwParam1: u32,
+    dwParam2: u32,
 ) -> u32 {
-    // CD audio etc.; pretend success and play nothing.
-    crate::stub!(0)
+    const MCIERR_BASE: u32 = 256;
+    const MCIERR_INVALID_DEVICE_ID: u32 = MCIERR_BASE + 1;
+    const MCIERR_CANNOT_USE_ALL: u32 = MCIERR_BASE + 23;
+    const MCI_OPEN: u32 = 0x0803;
+    const MCI_CLOSE: u32 = 0x0804;
+    const MCI_SYSINFO: u32 = 0x0810;
+    let all = mciId & 0xffff == MCI_ALL_DEVICE_ID;
+    match uMsg & 0xffff {
+        MCI_OPEN => mci_open(ctx, dwParam1, dwParam2),
+        MCI_CLOSE if all => 0,
+        MCI_SYSINFO => mci_sysinfo(ctx, dwParam1, dwParam2),
+        _ if all => MCIERR_CANNOT_USE_ALL,
+        _ => MCIERR_INVALID_DEVICE_ID,
+    }
 }
 
 #[win32_derive::dllexport]
@@ -166,7 +299,17 @@ pub fn mmioOpenA(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, _dwOpenFla
         match info {
             Some(info) if info.fccIOProc == FOURCC_MEM && info.pchBuffer != 0 => {
                 buffer = info.pchBuffer;
-                ctx.memory[info.pchBuffer..][..info.cchBuffer as usize].to_vec()
+                // Wine: dlls/winmm/mmio.c MMIO_Open takes the caller's buffer as it is and
+                // reads it with memcpy, which faults on one outside the memory: here the open
+                // fails (guest::bad_pointer, a NULL HMMIO).
+                match crate::guest::user_bytes(&ctx.memory, info.pchBuffer, info.cchBuffer as usize)
+                {
+                    Some(data) => data.to_vec(),
+                    None => {
+                        crate::guest::bad_pointer("mmioOpenA", info.pchBuffer);
+                        return 0;
+                    }
+                }
             }
             _ => {
                 log::warn!("mmioOpenA: no filename, and not a memory file");

@@ -1,0 +1,10 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B330000: builtin
+# msvcr71: build_module Loaded L"C:\\windows\\system32\\msvcr71.dll" at 7AF40000: builtin
+# msvcr80: build_module Loaded L"C:\\windows\\system32\\msvcr80.dll" at 7B130000: builtin
+msvcrt.dll _purecall=1 _set_purecall_handler=0 _get_purecall_handler=0
+msvcr71.dll _purecall=1 _set_purecall_handler=1 _get_purecall_handler=0
+msvcr80.dll _purecall=1 _set_purecall_handler=1 _get_purecall_handler=1
+_set_purecall_handler first=00000000 get==handler 1
+_set_purecall_handler again==handler 1
+purecall handler ran

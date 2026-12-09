@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+// The function parse_int is a port of FreeBSD libc's strtoll (its notice is at it); the rest
+// is Apache-2.0. See NOTICE and doc/LICENSING.md.
+
 //! Strings, memory, character classes (the C locale) and number parsing.
 
 use runtime::Context;
@@ -76,9 +80,20 @@ pub fn strcmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
 
 #[win32_derive::dllexport(cdecl)]
 pub fn strncmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+    // Wine: dlls/msvcrt/string.c strncmp: msvcrt.dll (_MSVCR_VER 0) returns the difference of the
+    // first differing bytes, unsigned (tools/wineprobe/msvcrt_batch2: "abc" against "ABD" is 32);
+    // msvcr70/71 and msvcr110 on return -1/0/1.
     let (a, b) = (cstr(ctx, a), cstr(ctx, b));
-    let n = n as usize;
-    sign(a[..a.len().min(n)].cmp(&b[..b.len().min(n)]))
+    for i in 0..n as usize {
+        let (c1, c2) = (
+            a.get(i).copied().unwrap_or(0),
+            b.get(i).copied().unwrap_or(0),
+        );
+        if c1 != c2 || c1 == 0 {
+            return i32::from(c1).wrapping_sub(i32::from(c2));
+        }
+    }
+    0
 }
 
 /// The difference of the first differing characters, lowercased.
@@ -317,55 +332,28 @@ pub fn toupper(_ctx: &mut Context, c: i32) -> i32 {
     }
 }
 
-/// strerror's messages, msvcrt's _sys_errlist wording (as Microsoft documents the errno
-/// constants), and their count.
-const ERRLIST: [&str; 44] = [
-    "No error",
-    "Operation not permitted",
-    "No such file or directory",
-    "No such process",
-    "Interrupted function call",
-    "Input/output error",
-    "No such device or address",
-    "Arg list too long",
-    "Exec format error",
-    "Bad file descriptor",
-    "No child processes",
-    "Resource temporarily unavailable",
-    "Not enough space",
-    "Permission denied",
-    "Bad address",
-    "Unknown error",
-    "Resource device",
-    "File exists",
-    "Improper link",
-    "No such device",
-    "Not a directory",
-    "Is a directory",
-    "Invalid argument",
-    "Too many open files in system",
-    "Too many open files",
-    "Inappropriate I/O control operation",
-    "Unknown error",
-    "File too large",
-    "No space left on device",
-    "Invalid seek",
-    "Read-only file system",
-    "Too many links",
-    "Broken pipe",
-    "Domain error",
-    "Result too large",
-    "Unknown error",
-    "Resource deadlock avoided",
-    "Unknown error",
-    "Filename too long",
-    "No locks available",
-    "Function not implemented",
-    "Directory not empty",
-    "Illegal byte sequence",
-    "Unknown error",
-];
+use super::ms::ERRLIST;
+
 pub(super) const SYS_NERR: u32 = ERRLIST.len() as u32 - 1;
+
+/// The guest array of ERRLIST's messages (_sys_errlist), allocated once.
+pub(super) fn errlist_block(ctx: &mut Context) -> u32 {
+    let ps = super::ptr_size(ctx);
+    super::block(
+        ctx,
+        "_sys_errlist array",
+        ps.wrapping_mul(ERRLIST.len() as u32),
+        |ctx, a| {
+            for (i, msg) in ERRLIST.iter().enumerate() {
+                let text = super::galloc(ctx, (msg.len() as u32).wrapping_add(1));
+                crate::guest::write_bytes(&mut ctx.memory, text, msg.as_bytes());
+                ctx.memory
+                    .write::<u8>(text.wrapping_add(msg.len() as u32), 0);
+                super::write_ptr(ctx, a.wrapping_add(ps.wrapping_mul(i as u32)), text);
+            }
+        },
+    )
+}
 
 #[win32_derive::dllexport(cdecl)]
 pub fn strerror(ctx: &mut Context, err: i32) -> u32 {
@@ -381,6 +369,7 @@ pub fn strerror(ctx: &mut Context, err: i32) -> u32 {
     buf
 }
 
+// provenance: other-BSD-3-Clause lib/libc/stdlib/strtoll.c [strtoll] (BSD-3-Clause)
 /// strtol's parsing, in 64 bits (_strtoi64): a port of FreeBSD libc's
 /// lib/libc/stdlib/strtoll.c (Copyright (c) 1992, 1993 The Regents of the University of
 /// California; Copyright (c) 2011 The FreeBSD Foundation, portions by David Chisnall; under
@@ -665,4 +654,380 @@ pub fn wcstombs(ctx: &mut Context, dst: u32, src: u32, n: u32) -> u32 {
         ctx.memory.write::<u8>(dst + count, 0);
     }
     count
+}
+
+/// `addr + i`, wrapping as guest pointer arithmetic does.
+pub(super) fn at(addr: u32, i: usize) -> u32 {
+    addr.wrapping_add(i as u32)
+}
+
+/// Write `s` and a NUL at `dst`.
+pub(super) fn put_cstr(ctx: &mut Context, dst: u32, s: &[u8]) {
+    for (i, &c) in s.iter().chain(std::iter::once(&0)).enumerate() {
+        ctx.memory.write::<u8>(at(dst, i), c);
+    }
+}
+
+/// The digits of `v` in `radix` (lowercase letters above 9), most significant first.
+fn digits(mut v: u32, radix: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let d = v.checked_rem(radix).unwrap_or(0) as u8;
+        v = v.checked_div(radix).unwrap_or(0);
+        out.push(if d < 10 {
+            b'0'.wrapping_add(d)
+        } else {
+            b'a'.wrapping_add(d).wrapping_sub(10)
+        });
+        if v == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// A radix outside 2..36: Wine's _itoa/_ltoa/_ultoa don't check it (0 divides by zero, 1
+/// never ends, above 36 writes characters past 'z'); here the result is an empty string, as
+/// _itoa_s leaves the buffer for one.
+fn bad_radix(ctx: &mut Context, s: u32) -> u32 {
+    crate::faked::faked!(
+        kind: "differs",
+        "msvcrt",
+        "_itoa/_ltoa/_ultoa radix outside 2..36: an empty string (Wine and Windows don't check it)"
+    );
+    ctx.memory.write::<u8>(s, 0);
+    s
+}
+
+/// _itoa/_ltoa: a minus sign only in base 10; other bases print the 32-bit two's complement.
+// Wine: dlls/msvcrt/string.c _itoa/_ltoa (ltoa_helper).
+fn ltoa(ctx: &mut Context, value: i32, s: u32, radix: i32) -> u32 {
+    if !(2..=36).contains(&radix) {
+        return bad_radix(ctx, s);
+    }
+    let neg = value < 0 && radix == 10;
+    let mag = if neg {
+        value.unsigned_abs()
+    } else {
+        value as u32
+    };
+    let mut text = if neg { vec![b'-'] } else { Vec::new() };
+    text.extend(digits(mag, radix as u32));
+    put_cstr(ctx, s, &text);
+    s
+}
+
+// Wine: dlls/msvcrt/string.c _itoa
+#[win32_derive::dllexport(cdecl)]
+pub fn _itoa(ctx: &mut Context, value: i32, s: u32, radix: i32) -> u32 {
+    ltoa(ctx, value, s, radix)
+}
+
+// Wine: dlls/msvcrt/string.c _ltoa
+#[win32_derive::dllexport(cdecl)]
+pub fn _ltoa(ctx: &mut Context, value: i32, s: u32, radix: i32) -> u32 {
+    ltoa(ctx, value, s, radix)
+}
+
+// Wine: dlls/msvcrt/string.c _ultoa (no sign; the radix: see bad_radix).
+#[win32_derive::dllexport(cdecl)]
+pub fn _ultoa(ctx: &mut Context, value: u32, s: u32, radix: i32) -> u32 {
+    if !(2..=36).contains(&radix) {
+        return bad_radix(ctx, s);
+    }
+    let text = digits(value, radix as u32);
+    put_cstr(ctx, s, &text);
+    s
+}
+
+/// Map each byte of the string at `s` in place.
+fn map_in_place(ctx: &mut Context, s: u32, f: fn(&mut u8)) -> u32 {
+    let mut i = 0;
+    loop {
+        let mut c = ctx.memory.read::<u8>(at(s, i));
+        if c == 0 {
+            return s;
+        }
+        f(&mut c);
+        ctx.memory.write::<u8>(at(s, i), c);
+        i = i.wrapping_add(1);
+    }
+}
+
+/// Lower-cases the string in place (the C locale: A-Z only) and returns it.
+// Wine: dlls/msvcrt/string.c _strlwr (_strlwr_s_l with the C locale's tolower).
+#[win32_derive::dllexport(cdecl)]
+pub fn _strlwr(ctx: &mut Context, s: u32) -> u32 {
+    if s == 0 {
+        set_errno(ctx, super::EINVAL);
+        return 0;
+    }
+    map_in_place(ctx, s, u8::make_ascii_lowercase)
+}
+
+/// Upper-cases the string in place (the C locale) and returns it.
+// Wine: dlls/msvcrt/string.c _strupr.
+#[win32_derive::dllexport(cdecl)]
+pub fn _strupr(ctx: &mut Context, s: u32) -> u32 {
+    if s == 0 {
+        set_errno(ctx, super::EINVAL);
+        return 0;
+    }
+    map_in_place(ctx, s, u8::make_ascii_uppercase)
+}
+
+/// Reverses the string in place.
+// Wine: dlls/msvcrt/string.c _strrev.
+#[win32_derive::dllexport(cdecl)]
+pub fn _strrev(ctx: &mut Context, s: u32) -> u32 {
+    if s == 0 {
+        return 0;
+    }
+    let mut text = cstr(ctx, s).to_vec();
+    text.reverse();
+    put_cstr(ctx, s, &text);
+    s
+}
+
+/// Compares `n` bytes, case-insensitively (the C locale): the difference of the first
+/// differing lowercased bytes.
+// Wine: dlls/msvcrt/string.c _memicmp (_memicmp_l): NULL with n != 0 is _NLSCMPERROR, EINVAL.
+#[win32_derive::dllexport(cdecl)]
+pub fn _memicmp(ctx: &mut Context, a: u32, b: u32, n: u32) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    if a == 0 || b == 0 {
+        set_errno(ctx, super::EINVAL);
+        return NLSCMPERROR;
+    }
+    for i in 0..n as usize {
+        let (b1, b2) = (
+            ctx.memory.read::<u8>(at(a, i)),
+            ctx.memory.read::<u8>(at(b, i)),
+        );
+        // A byte from 0x80 reaches _tolower_l as a negative int, which isn't a lead byte in
+        // the code page: EILSEQ (Wine: ctype.c _tolower_l).
+        if b1 >= 0x80 || b2 >= 0x80 {
+            set_errno(ctx, 42); // EILSEQ
+        }
+        let c1 = i32::from(lower_ansi(b1));
+        let c2 = i32::from(lower_ansi(b2));
+        if c1 != c2 {
+            return c1.wrapping_sub(c2);
+        }
+    }
+    0
+}
+
+/// tolower as _memicmp sees it: A-Z, and above 0x7f code page 1252's lower case.
+// Wine: dlls/msvcrt/string.c _memicmp_l passes each signed char to _tolower_l, which sends the
+// negative ones (bytes from 0x80) through LCMapStringA(LCMAP_LOWERCASE) in the ANSI code page
+// (1252) and returns the byte unsigned: tools/wineprobe/msvcrt_batch1 has 0xe9 equal to 0xc9 and
+// 0x80 - 0x01 = 127.
+pub(super) fn lower_ansi(c: u8) -> u8 {
+    match c {
+        b'A'..=b'Z' => c.wrapping_add(32),
+        0xc0..=0xde if c != 0xd7 => c.wrapping_add(32),
+        0x8a | 0x8c | 0x8e => c.wrapping_add(0x10),
+        0x9f => 0xff,
+        _ => c,
+    }
+}
+
+/// _NLSCMPERROR: what the comparison functions return for a NULL argument.
+pub(super) const NLSCMPERROR: i32 = 0x7fff_ffff;
+
+/// The C locale's character classes (msvcrt's _ctype table without its leading EOF entry):
+/// _UPPER 1, _LOWER 2, _DIGIT 4, _SPACE 8, _PUNCT 0x10, _CONTROL 0x20, _BLANK 0x40, _HEX 0x80.
+// Wine: dlls/msvcrt/ctype.c MSVCRT__ctype (the same classes, written out as a table).
+pub(super) fn ctype(c: u8) -> u16 {
+    let mut t = 0u16;
+    if c.is_ascii_uppercase() {
+        t |= 0x1;
+    }
+    if c.is_ascii_lowercase() {
+        t |= 0x2;
+    }
+    if c.is_ascii_digit() {
+        t |= 0x4;
+    }
+    if is_space(c) {
+        t |= 0x8;
+    }
+    if c.is_ascii_punctuation() {
+        t |= 0x10;
+    }
+    if c < 0x20 || c == 0x7f {
+        t |= 0x20;
+    }
+    if c == b' ' {
+        t |= 0x40;
+    }
+    if c.is_ascii_hexdigit() {
+        t |= 0x80;
+    }
+    t
+}
+
+/// The 257-entry table _pctype points into (at its second entry: index -1 is EOF).
+pub(super) fn pctype_table(ctx: &mut Context) -> u32 {
+    let base = super::block(ctx, "_ctype", 2 * 257, |ctx, a| {
+        for c in 0..=255u8 {
+            ctx.memory.write::<u16>(
+                a.wrapping_add(2).wrapping_add(u32::from(c).wrapping_mul(2)),
+                ctype(c),
+            );
+        }
+    });
+    base.wrapping_add(2)
+}
+
+/// Whether `c` has any of the classes in `mask` (the C locale; EOF and others outside -1..255
+/// have none).
+// Wine: dlls/msvcrt/ctype.c _isctype_l: pctype[c] & type for -1..255; a multibyte code page's
+// two-byte characters go to GetStringTypeExA, which the C locale (mb_cur_max 1) never reaches.
+#[win32_derive::dllexport(cdecl)]
+pub fn _isctype(_ctx: &mut Context, c: i32, mask: i32) -> i32 {
+    match u8::try_from(c) {
+        Ok(c) => (ctype(c) as i32) & mask,
+        Err(_) => 0,
+    }
+}
+
+/// The C locale has no lead bytes.
+// Wine: dlls/msvcrt/ctype.c isleadbyte (_isctype(c, _LEADBYTE)); _LEADBYTE (0x8000) is never
+// set in the C locale's table.
+#[win32_derive::dllexport(cdecl)]
+pub fn isleadbyte(_ctx: &mut Context, _c: i32) -> i32 {
+    0
+}
+
+/// The C locale (code page 0 to _setmbcp) has no lead bytes.
+// Wine: dlls/msvcrt/mbcs.c _ismbblead (_ismbblead_l): mbctype[c + 1] & _M1, which only a
+// multibyte code page (_setmbcp(932) and the like) sets.
+#[win32_derive::dllexport(cdecl)]
+pub fn _ismbblead(_ctx: &mut Context, _c: u32) -> i32 {
+    0
+}
+
+/// strcmp, as _mbscmp is in a single-byte code page.
+// Wine: dlls/msvcrt/mbcs.c _mbscmp (_mbscmp_l): NULL is _NLSCMPERROR with EINVAL; without a
+// multibyte code page it is strcmp.
+#[win32_derive::dllexport(cdecl)]
+pub fn _mbscmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
+    if a == 0 || b == 0 {
+        set_errno(ctx, super::EINVAL);
+        return NLSCMPERROR;
+    }
+    strcmp(ctx, a, b)
+}
+
+/// _stricmp, as _mbsicmp is in a single-byte code page.
+// Wine: dlls/msvcrt/mbcs.c _mbsicmp (_mbsicmp_l): _stricmp without a multibyte code page.
+#[win32_derive::dllexport(cdecl)]
+pub fn _mbsicmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
+    if a == 0 || b == 0 {
+        set_errno(ctx, super::EINVAL);
+        return NLSCMPERROR;
+    }
+    _stricmp(ctx, a, b)
+}
+
+/// One C-locale multibyte character (a byte) to a wide character: 1, or 0 for the NUL, a NULL
+/// string or an empty buffer.
+// Wine: dlls/msvcrt/mbcs.c mbtowc (_mbtowc_l): n 0 or NULL str is 0; the NUL stores 0 and is 0;
+// the C locale's character is the byte, zero-extended (lc_codepage 0).
+#[win32_derive::dllexport(cdecl)]
+pub fn mbtowc(ctx: &mut Context, dst: u32, s: u32, n: u32) -> i32 {
+    if s == 0 || n == 0 {
+        return 0;
+    }
+    let c = ctx.memory.read::<u8>(s);
+    if dst != 0 {
+        ctx.memory.write::<u16>(dst, c as u16);
+    }
+    (c != 0) as i32
+}
+
+/// A wide character to its C-locale multibyte character (a byte): 1, or -1 above U+00FF
+/// (EILSEQ) or for a NULL buffer (ERANGE).
+// Wine: dlls/msvcrt/wcs.c wctomb (_wctomb_l -> _wctomb_s_l with size MB_LEN_MAX, 0 for NULL):
+// the C locale refuses wch > 0xff with EILSEQ, then a zero size with ERANGE; len stays -1.
+#[win32_derive::dllexport(cdecl)]
+pub fn wctomb(ctx: &mut Context, dst: u32, wc: u32) -> i32 {
+    let wc = wc as u16;
+    if wc > 0xff {
+        // (Wine clears the MB_LEN_MAX (5) bytes of a buffer it refuses.)
+        if dst != 0 {
+            for i in 0..5 {
+                ctx.memory.write::<u8>(at(dst, i), 0);
+            }
+        }
+        set_errno(ctx, 42); // EILSEQ
+        return -1;
+    }
+    if dst == 0 {
+        set_errno(ctx, ERANGE);
+        return -1;
+    }
+    ctx.memory.write::<u8>(dst, wc as u8);
+    1
+}
+
+/// _strtoui64: an unsigned 64-bit number in `base` (0: by prefix); a minus sign negates it,
+/// overflow is UI64_MAX with ERANGE; *end after the digits, or at the start without any.
+// Wine: dlls/msvcrt/string.c _strtoui64_l (NULL string or a base of 1 or above 36: EINVAL, 0).
+#[win32_derive::dllexport(cdecl)]
+pub fn _strtoui64(ctx: &mut Context, s: u32, end: u32, base: i32) -> u64 {
+    if s == 0 || base == 1 || !(0..=36).contains(&base) {
+        set_errno(ctx, super::EINVAL);
+        return 0;
+    }
+    let text = cstr(ctx, s).to_vec();
+    let at = |i: usize| text.get(i).copied().unwrap_or(0);
+    let mut i = 0usize;
+    while is_space(at(i)) {
+        i = i.wrapping_add(1);
+    }
+    let neg = at(i) == b'-';
+    if neg || at(i) == b'+' {
+        i = i.wrapping_add(1);
+    }
+    let mut base = base as u64;
+    if (base == 0 || base == 16)
+        && at(i) == b'0'
+        && at(i.wrapping_add(1)).to_ascii_lowercase() == b'x'
+    {
+        base = 16;
+        i = i.wrapping_add(2);
+    }
+    if base == 0 {
+        base = if at(i) == b'0' { 8 } else { 10 };
+    }
+    let mut ret: u64 = 0;
+    let mut got = false;
+    while at(i) != 0 {
+        let c = at(i).to_ascii_lowercase();
+        let v = match c {
+            b'0'..=b'9' => u64::from(c.wrapping_sub(b'0')),
+            b'a'..=b'z' => u64::from(c.wrapping_sub(b'a')).wrapping_add(10),
+            _ => break,
+        };
+        if v >= base {
+            break;
+        }
+        got = true;
+        i = i.wrapping_add(1);
+        match ret.checked_mul(base).and_then(|r| r.checked_add(v)) {
+            Some(r) => ret = r,
+            None => {
+                ret = u64::MAX;
+                set_errno(ctx, super::ERANGE);
+            }
+        }
+    }
+    store_end(ctx, end, s, if got { i } else { 0 });
+    if neg { ret.wrapping_neg() } else { ret }
 }

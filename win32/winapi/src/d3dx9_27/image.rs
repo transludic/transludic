@@ -1,3 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The DDS, TGA and BMP readers, ported from Wine (the PNG and JPEG paths are this project's).
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/d3dx_helpers.c:
+//   Copyright 2025 Connor McAdams for CodeWeavers
+// Wine 12.0-rc1 dlls/d3dx9_36/util.c:
+//   Copyright (C) 2009 Tony Wasserka
+// Wine 12.0-rc1 dlls/windowscodecs/bmpdecode.c:
+//   Copyright 2009 Vincent Povirk for CodeWeavers
+// The parts derived from Wine are under the GNU Lesser General Public License,
+// version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Image files as D3DX reads them: Wine's d3dx_image (dlls/d3dx9_36/d3dx_helpers.c
 //! d3dx_image_init, d3dx_image_get_pixels; util.c d3dximage_info_from_d3dx_image).
 //!
@@ -22,9 +35,9 @@ use crate::faked::faked;
 
 pub(super) const D3DXERR_INVALIDDATA: u32 = 0x8876_0b59;
 const E_NOTIMPL: u32 = 0x8000_4001;
-const E_FAIL: u32 = 0x8000_4005;
+pub(super) const E_FAIL: u32 = 0x8000_4005;
 /// What Wine's PNG decoder answers for a file libpng refuses.
-const WINCODEC_ERR_UNKNOWNIMAGEFORMAT: u32 = 0x8898_2f07;
+pub(super) const WINCODEC_ERR_UNKNOWNIMAGEFORMAT: u32 = 0x8898_2f07;
 
 /// D3DXIMAGE_FILEFORMAT.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -175,6 +188,7 @@ const DDS_FORMATS: &[([u32; 7], Option<Id>)] = &[
     ([DDS_PF_BUMPLUMINANCE, 0, 32, 0x000000ff, 0x0000ff00, 0x00ff0000, 0], Some(Id::U8V8L8X8)),
 ];
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [dds pixel format lookup] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_pixel_format_id_from_dds_pixel_format, `pf` as
 /// (flags, fourcc, bpp, rmask, gmask, bmask, amask). None: unknown (or BC4/BC5).
 fn from_dds_pixel_format(pf: [u32; 7]) -> Option<Id> {
@@ -225,6 +239,7 @@ fn palette_at(data: &[u8], at: usize) -> Vec<[u8; 4]> {
         .collect()
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [d3dx_initialize_image_from_dds] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_initialize_image_from_dds (d3dx9: no DXT10 header).
 fn from_dds(data: &[u8], starting_mip: u32, info_only: bool) -> Result<Image, u32> {
     if data.len() < DDS_HEADER_SIZE || le32(data, 76) != 32 {
@@ -313,6 +328,7 @@ const TGA_IMAGE_RIGHTTOLEFT: u8 = 0x10;
 const TGA_IMAGE_TOPTOBOTTOM: u8 = 0x20;
 const TGA_HEADER_SIZE: usize = 18;
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [tga reader] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_get_tga_format_for_bpp.
 fn tga_format(bpp: u8) -> Option<Id> {
     match bpp {
@@ -324,6 +340,7 @@ fn tga_format(bpp: u8) -> Option<Id> {
     }
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [tga reader] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_image_tga_rle_decode_row: one row from `*pos`.
 fn tga_rle_row(
     data: &[u8],
@@ -373,6 +390,7 @@ fn tga_rle_row(
     Ok(())
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [d3dx_initialize_image_from_tga] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_initialize_image_from_tga and d3dx_image_tga_decode.
 fn from_tga(data: &[u8], info_only: bool) -> Result<Image, u32> {
     if data.len() < TGA_HEADER_SIZE {
@@ -464,9 +482,22 @@ fn from_tga(data: &[u8], info_only: bool) -> Result<Image, u32> {
                 .collect(),
         );
     }
-    let mut out = vec![0u8; slice_pitch as usize];
+    // Wine mallocs the image (E_OUTOFMEMORY past what a 32-bit process gets) and, for RLE, a
+    // row; a file whose packets can't cover the image (each byte yields at most 64 pixels: a
+    // 2-byte run packet of 128) then fails to decode with D3DXERR_INVALIDDATA, which is
+    // answered before allocating.
+    if u64::from(slice_pitch) > pixel::MAX_ALLOC {
+        return Err(pixel::E_OUTOFMEMORY);
+    }
+    if rle
+        && u64::from(width).saturating_mul(u64::from(height))
+            > (data.len().saturating_sub(header_size) as u64).saturating_mul(64)
+    {
+        return Err(D3DXERR_INVALIDDATA);
+    }
+    let mut out = pixel::zeroed(u64::from(slice_pitch))?;
     let mut pos = header_size;
-    let mut rle_row = vec![0u8; row_pitch as usize];
+    let mut rle_row = pixel::zeroed(u64::from(row_pitch))?;
     for i in 0..height {
         let dst_row = if bottom_to_top {
             height.wrapping_sub(i).wrapping_sub(1)
@@ -527,6 +558,7 @@ struct Wic {
     palette: Vec<u32>,
 }
 
+// provenance: wine-port dlls/windowscodecs/bmpdecode.c [BmpDecoder] (LGPL-2.1-or-later)
 /// Wine: dlls/windowscodecs/bmpdecode.c BmpDecoder_ReadHeaders, CopyPalette and the
 /// BmpFrameDecode_Read* functions. `packed`: a DIB (no BITMAPFILEHEADER). Header errors are
 /// E_FAIL, as Wine's.
@@ -744,10 +776,19 @@ fn bmp_decode(data: &[u8], packed: bool, decode: bool) -> Result<Wic, u32> {
                 .map(|i| le32(data, palette_offset.wrapping_add(i.wrapping_mul(4))))
                 .collect();
             let color = |i: u8| pal.get(usize::from(i)).copied().unwrap_or(0);
-            let n = (width as usize)
-                .checked_mul(height as usize)
+            // Wine: UIntMult(width, 4) and UIntMult(bytesperrow, height) (E_FAIL on overflow),
+            // then malloc (E_OUTOFMEMORY).
+            let datasize = width
+                .checked_mul(4)
+                .and_then(|r| r.checked_mul(height))
                 .ok_or(E_FAIL)?;
-            let mut bgr = vec![0u32; n];
+            let n = datasize.wrapping_div(4) as usize;
+            if u64::from(datasize) > pixel::MAX_ALLOC {
+                return Err(pixel::E_OUTOFMEMORY);
+            }
+            let mut bgr: Vec<u32> = Vec::new();
+            bgr.try_reserve_exact(n).map_err(|_| pixel::E_OUTOFMEMORY)?;
+            bgr.resize(n, 0);
             let mut put = |x: &mut u32, y: u32, c: u32| {
                 let i = (y as usize)
                     .wrapping_mul(width as usize)
@@ -902,17 +943,34 @@ fn dib_to_bmp(data: &[u8]) -> Option<Vec<u8>> {
 fn png_decode(data: &[u8]) -> Result<Wic, u32> {
     use png::{ColorType, Transformations};
     let err = |_| WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
-    let mut dec = png::Decoder::new(data);
+    // Wine's libpng refuses an IHDR wider or taller than 1,000,000 (PNG_USER_WIDTH_MAX and
+    // PNG_USER_HEIGHT_MAX, checked below before any row buffer exists); past that, the png
+    // crate's own 64 MiB default would refuse images libpng decodes, so its limit is a 32-bit
+    // malloc's bound, with the output buffer sized by checked math below.
+    let mut dec = png::Decoder::new_with_limits(
+        data,
+        png::Limits {
+            bytes: usize::try_from(pixel::MAX_ALLOC).unwrap_or(usize::MAX),
+        },
+    );
     dec.set_transformations(Transformations::IDENTITY);
     dec.ignore_checksums(true);
     let mut reader = dec.read_info().map_err(err)?;
     let info = reader.info();
     let (width, height) = (info.width, info.height);
+    // Wine: libpng png_check_IHDR (pnglibconf.h PNG_USER_WIDTH_MAX / PNG_USER_HEIGHT_MAX
+    // 1000000) -> windowscodecs/libpng.c: WINCODEC_ERR_UNKNOWNIMAGEFORMAT. Before next_frame,
+    // whose scratch row buffer is sized by the width.
+    const PNG_USER_DIM_MAX: u32 = 1_000_000;
+    if width > PNG_USER_DIM_MAX || height > PNG_USER_DIM_MAX {
+        return Err(WINCODEC_ERR_UNKNOWNIMAGEFORMAT);
+    }
     let color = info.color_type;
     let depth = info.bit_depth as u32;
     let trns = info.trns.as_ref().map(|t| t.to_vec());
     let plte = info.palette.as_ref().map(|p| p.to_vec());
-    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let line = reader.output_line_size(width) as u64;
+    let mut raw = pixel::zeroed(line.saturating_mul(u64::from(height)))?;
     reader.next_frame(&mut raw).map_err(err)?;
     let raw_row = raw.len().checked_div(height as usize).unwrap_or(0);
 

@@ -287,6 +287,7 @@ name = "dos"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.11.0",
+ "envvar",
  "exe",
  "host",
  "log",
@@ -586,6 +587,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "envvar"
+version = "0.1.0"
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -724,6 +729,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags 2.11.0",
  "console_error_panic_hook",
+ "envvar",
  "js-sys",
  "log",
  "logger",
@@ -1082,6 +1088,7 @@ name = "runtime"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.11.0",
+ "envvar",
  "iced-x86",
  "log",
  "num-traits",
@@ -1585,6 +1592,7 @@ dependencies = [
  "ab_glyph_rasterizer",
  "bitflags 2.11.0",
  "bitflags-derive",
+ "envvar",
  "exe",
  "glow",
  "host",

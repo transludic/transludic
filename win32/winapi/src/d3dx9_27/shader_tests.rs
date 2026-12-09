@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-data dlls/d3dx9_36/tests/shader.c (LGPL-2.1-or-later)
+// Wine's shader test case tables, in this project's tests. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/tests/shader.c:
+//   Copyright 2008 Luis Busquets
+//   Copyright 2011 Travis Athougies
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! shader.rs against Wine's dlls/d3dx9_36/tests/shader.c (wine-12.0-rc1): test_get_shader_size,
 //! test_get_shader_version, test_find_shader_comment, test_get_shader_constant_table_ex,
 //! test_constant_tables, test_get_sampler_index, test_get_shader_constant_variables,

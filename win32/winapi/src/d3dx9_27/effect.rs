@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/d3dx9_36/effect.c (LGPL-2.1-or-later)
+// The COM side of the effect runtime ported in fx.rs and values.rs (listed with the port as
+// a precaution).
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/effect.c:
+//   Copyright 2010 Christian Costa
+//   Copyright 2011 Rico Schüller
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! ID3DXEffect: Wine's effect runtime (effect.c, ported in fx.rs, preshader.rs and values.rs)
 //! behind the COM interface, with guest memory, the device and the game's state manager.
 //!
@@ -47,6 +58,8 @@ pub struct EffectObj {
     pub pass_base: Vec<usize>,
     /// The source, for CloneEffect (not kept with D3DXFX_NOT_CLONEABLE).
     pub source: Vec<u8>,
+    /// The ID3DXEffectPool it was created with (a reference held), or 0.
+    pub pool: u32,
 }
 
 #[derive(Default)]
@@ -201,8 +214,10 @@ fn heap_free(ctx: &mut Context, addr: u32) {
 /// A NUL-terminated guest copy of `s`.
 fn guest_str(ctx: &mut Context, s: &[u8]) -> u32 {
     let a = heap_alloc(ctx, s.len() as u32 + 1);
-    ctx.memory[a..][..s.len()].copy_from_slice(s);
-    ctx.memory.write::<u8>(a + s.len() as u32, 0);
+    // (The heap's block is guest memory: one outside it is a heap bug, logged.)
+    if !crate::guest::write_cstr(&mut ctx.memory, a, s) {
+        log::error!("d3dx: string block {a:#x} isn't guest memory");
+    }
     a
 }
 
@@ -407,6 +422,20 @@ fn capture_device(ops: &[Op]) -> Vec<Op> {
     out
 }
 
+/// Give `effect` its pool: a reference held until the effect goes (Wine: d3dx9_effect_init
+/// AddRefs it, d3dx_effect_cleanup releases it).
+pub fn set_pool(ctx: &mut Context, effect: u32, pool: u32) {
+    if pool == 0 {
+        return;
+    }
+    super::pool::ID3DXEffectPool::AddRef(ctx, pool);
+    crate::faked::faked!(
+        "d3dx9",
+        "D3DXCreateEffect with an ID3DXEffectPool: parameters marked shared keep per-effect values (Wine shares them across the pool's effects)"
+    );
+    with(effect, |e| e.pool = pool);
+}
+
 /// Create an effect object from a compiled effect: parse it, create its shaders and strings.
 pub fn create(ctx: &mut Context, device: u32, blob: &[u8], flags: u32) -> Result<u32, String> {
     let mut fx = Effect::parse(blob).map_err(|e| e.0)?;
@@ -484,6 +513,7 @@ pub fn create(ctx: &mut Context, device: u32, blob: &[u8], flags: u32) -> Result
                 begin_flags: 0,
                 pass_base,
                 source,
+                pool: 0,
             },
         );
     });
@@ -602,26 +632,60 @@ pub mod ID3DXEffect {
 
     pub static mut VTABLE: u32 = 0;
 
+    /// d3dx9_26's ID3DXEffect (sdk.rs): 27's methods without the last, SetRawValue.
+    // Wine: include/d3dx9effect.h:290-296, dlls/d3dx9_36/effect.c:4601-4606 (the vtable:
+    // DeleteParameterBlock from 26, then CloneEffect, then SetRawValue from 27)
+    pub const EXPORTS_26: &[&str] = match EXPORTS.split_last() {
+        Some((_, rest)) => rest,
+        None => EXPORTS,
+    };
+    pub static mut VTABLE_26: u32 = 0;
+
+    /// IID_ID3DXEffect by SDK version. Wine: include/d3dx9effect.h:200-206.
+    pub const IID_ID3DXEFFECT_25: [u8; 16] = [
+        0xb1, 0xcc, 0x65, 0xd1, 0xb0, 0x62, 0x33, 0x4a, 0xb3, 0xfa, 0xa9, 0x23, 0x00, 0x30, 0x5a,
+        0x11,
+    ];
+    pub const IID_ID3DXEFFECT_26: [u8; 16] = [
+        0x51, 0x76, 0xb1, 0xc7, 0x20, 0x54, 0x0e, 0x49, 0x8a, 0x7f, 0x92, 0x36, 0x75, 0xa2, 0xd6,
+        0x87,
+    ];
+    pub const IID_ID3DXEFFECT_27: [u8; 16] = [
+        0xb3, 0xb4, 0xce, 0xf6, 0x4c, 0x4e, 0xdd, 0x40, 0xb8, 0x83, 0x8d, 0x8d, 0xe5, 0xea, 0x0c,
+        0xd5,
+    ];
+    const IID_IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+    const E_NOINTERFACE: u32 = 0x8000_4002;
+
+    /// The program's ID3DXEffect: d3dx9_26's for a program that imports it, else 27's.
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            super::super::DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        let (vtable, methods) = if super::super::sdk::version(&ctx.memory) == 26 {
+            (std::ptr::addr_of_mut!(VTABLE_26), EXPORTS_26)
+        } else {
+            (std::ptr::addr_of_mut!(VTABLE), EXPORTS)
+        };
+        com::new_object(ctx, super::super::DLL, unsafe { &mut *vtable }, methods)
     }
 
     /// HRESULT (REFIID riid; void **out)
+    // Wine: dlls/d3dx9_36/effect.c d3dx_effect_QueryInterface: IUnknown and the build's own
+    // IID_ID3DXEffect (AddRef, *out = this, S_OK); anything else E_NOINTERFACE with *out left
+    // as it is. The other versions' IID_ID3DXEffect are refused too. (Other IIDs used to be
+    // answered with the effect, a "qi" fake; no Blood Money run ever queried its effects.)
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
-        crate::faked::qi_any(
-            &ctx.memory,
-            "d3dx9",
-            "ID3DXEffect",
-            riid,
-            &["ID3DXBaseEffect"],
-        );
         note("ID3DXEffect::QueryInterface");
+        let own = if super::super::sdk::version(&ctx.memory) == 26 {
+            IID_ID3DXEFFECT_26
+        } else {
+            IID_ID3DXEFFECT_27
+        };
+        let ok = crate::guest::bytes(&ctx.memory, riid, 16)
+            .is_some_and(|g| g == own.as_slice() || g == IID_IUNKNOWN.as_slice());
+        if !ok {
+            log::warn!("ID3DXEffect::QueryInterface({riid:#x}): E_NOINTERFACE");
+            return E_NOINTERFACE;
+        }
         ID3DXEffect::AddRef(ctx, this);
         ctx.memory.write::<u32>(out, this);
         S_OK
@@ -639,6 +703,7 @@ pub mod ID3DXEffect {
     }
 
     /// ULONG ()
+    // Wine: dlls/d3dx9_36/effect.c d3dx_effect_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("ID3DXEffect::Release");
@@ -656,6 +721,9 @@ pub mod ID3DXEffect {
         });
         let Some((refs, gone)) = gone else { return 0 };
         if let Some(e) = gone {
+            if e.pool != 0 {
+                super::super::pool::ID3DXEffectPool::Release(ctx, e.pool);
+            }
             // Release what the effect holds: textures, shaders, the device, the manager.
             for p in &e.fx.params {
                 if p.bytes == 4 && p.element_count == 0 && p.class == fx::PC_OBJECT {
@@ -768,6 +836,7 @@ pub mod ID3DXEffect {
     }
 
     /// HRESULT (D3DXHANDLE pass; D3DXPASS_DESC* desc)
+    // Wine: dlls/d3dx9_36/effect.c d3dx_effect_GetPassDesc
     #[win32_derive::dllexport]
     pub fn GetPassDesc(ctx: &mut Context, this: u32, pass: u32, desc: u32) -> u32 {
         note("ID3DXEffect::GetPassDesc");
@@ -800,7 +869,11 @@ pub mod ID3DXEffect {
         let mut put = |b: Option<Vec<u8>>| {
             b.map_or(0, |b| {
                 let a = heap_alloc(ctx, b.len() as u32);
-                ctx.memory[a..][..b.len()].copy_from_slice(&b);
+                // (The heap's block is guest memory: one outside it is a heap bug; no code.)
+                if !crate::guest::write_bytes(&mut ctx.memory, a, &b) {
+                    log::error!("d3dx: shader block {a:#x} isn't guest memory");
+                    return 0;
+                }
                 a
             })
         };
@@ -1058,11 +1131,25 @@ pub mod ID3DXEffect {
         if data == 0 {
             return D3DERR_INVALIDCALL;
         }
-        let mut src = ctx.memory[data..][..bytes as usize].to_vec();
+        // Wine: dlls/d3dx9_36/effect.c d3dx_effect_SetValue, set_value: `bytes` at least the
+        // parameter's size, of which only the parameter's size is read (bytes = min(bytes,
+        // param->bytes)): a larger count reaching past the guest memory is fine (it sliced
+        // `bytes` and panicked). Reading past the memory faults (guest::bad_pointer).
+        let (is_string, size) = resolve_param(ctx, this, parameter)
+            .and_then(|(e, p)| {
+                with(e, |o| {
+                    let q = &o.fx.params[p];
+                    (q.ty == fx::PT_STRING, q.bytes)
+                })
+            })
+            .unwrap_or((false, 0));
+        let Some(mut src) = crate::guest::user_bytes(&ctx.memory, data, bytes.min(size) as usize)
+            .map(|b| b.to_vec())
+        else {
+            crate::guest::bad_pointer("ID3DXEffect::SetValue", data);
+            return D3DERR_INVALIDCALL;
+        };
         // Strings: copy each into guest memory the effect owns.
-        let is_string = resolve_param(ctx, this, parameter)
-            .and_then(|(e, p)| with(e, |o| o.fx.params[p].ty == fx::PT_STRING))
-            .unwrap_or(false);
         if is_string {
             for c in src.chunks_exact_mut(4) {
                 let ptr = u32::from_le_bytes(c.try_into().unwrap());
@@ -1110,7 +1197,12 @@ pub mod ID3DXEffect {
                         }
                     }
                 }
-                ctx.memory[data..][..v.len()].copy_from_slice(&v);
+                // Wine: d3dx_effect_GetValue copies the parameter's bytes into `data`, which
+                // faults past the guest memory (guest::bad_pointer, D3DERR_INVALIDCALL).
+                if !crate::guest::write_user(&mut ctx.memory, data, &v) {
+                    crate::guest::bad_pointer("ID3DXEffect::GetValue", data);
+                    return D3DERR_INVALIDCALL;
+                }
                 S_OK
             }
             Err(e) => hr(Err(e)),
@@ -1674,13 +1766,17 @@ pub mod ID3DXEffect {
 
     /// HRESULT (ID3DXEffectPool **pool)
     #[win32_derive::dllexport]
-    pub fn GetPool(ctx: &mut Context, _this: u32, pool: u32) -> u32 {
+    pub fn GetPool(ctx: &mut Context, this: u32, pool: u32) -> u32 {
         note("ID3DXEffect::GetPool");
         if pool == 0 {
             return D3DERR_INVALIDCALL;
         }
-        // Effects are created without pools here.
-        ctx.memory.write::<u32>(pool, 0);
+        // Wine: d3dx_effect_GetPool: the pool AddRef'd, or NULL.
+        let p = with(this, |e| e.pool).unwrap_or(0);
+        ctx.memory.write::<u32>(pool, p);
+        if p != 0 {
+            super::super::pool::ID3DXEffectPool::AddRef(ctx, p);
+        }
         S_OK
     }
 
@@ -2006,15 +2102,18 @@ pub mod ID3DXEffect {
         if effect == 0 || device == 0 {
             return D3DERR_INVALIDCALL;
         }
-        let Some((source, flags)) = with(this, |e| (e.source.clone(), e.flags)) else {
+        let Some((source, flags, pool)) = with(this, |e| (e.source.clone(), e.flags, e.pool))
+        else {
             return D3DERR_INVALIDCALL;
         };
         if flags & D3DXFX_NOT_CLONEABLE != 0 || source.is_empty() {
             return E_FAIL;
         }
         // A fresh effect from the same data (parameter values aren't copied yet).
+        // Wine: d3dx_effect_CloneEffect creates the clone in the same pool.
         match create(ctx, device, &source, flags) {
             Ok(e) => {
+                super::set_pool(ctx, e, pool);
                 ctx.memory.write::<u32>(effect, e);
                 S_OK
             }
@@ -2036,7 +2135,26 @@ pub mod ID3DXEffect {
         if data == 0 {
             return D3DERR_INVALIDCALL;
         }
-        let src = ctx.memory[data..][..bytes as usize].to_vec();
+        // Wine: d3dx_effect_SetRawValue checks byte_offset + bytes against the parameter before
+        // reading `bytes` of data (set_raw_value's D3DERR_INVALIDCALL here, before the read;
+        // it read first, and panicked past the memory); data past the guest memory faults
+        // (guest::bad_pointer).
+        let fits = resolve_param(ctx, this, parameter)
+            .and_then(|(e, p)| with(e, |o| o.fx.params.get(p).map(|q| q.bytes)).flatten())
+            .is_some_and(|size| {
+                byte_offset
+                    .checked_add(bytes)
+                    .is_some_and(|end| end <= size)
+            });
+        if !fits {
+            return D3DERR_INVALIDCALL;
+        }
+        let Some(src) =
+            crate::guest::user_bytes(&ctx.memory, data, bytes as usize).map(|b| b.to_vec())
+        else {
+            crate::guest::bad_pointer("ID3DXEffect::SetRawValue", data);
+            return D3DERR_INVALIDCALL;
+        };
         hr(on_param(ctx, this, parameter, |fx, p| {
             fx.set_raw_value(p, &src, byte_offset)
         }))

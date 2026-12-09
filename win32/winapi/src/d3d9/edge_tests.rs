@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// fvf_to_declaration carries Wine's fvf_to_decl_tests rows; the rest is this project's. See NOTICE
+// and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3d9/tests/device.c:
+//   Copyright (C) 2006 Ivan Gyurdiev
+//   Copyright (C) 2006 Vitaliy Margolen
+//   Copyright (C) 2006 Chris Robinson
+//   Copyright 2006-2008, 2010-2011, 2013 Stefan Dösinger for CodeWeavers
+//   Copyright 2005, 2006, 2007 Henri Verbeet
+//   Copyright 2013-2014 Henri Verbeet for CodeWeavers
+//   Copyright (C) 2008 Rico Schüller
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! D3D9 Reset, mode changes and surface sizes with degenerate values: a 0x0 back buffer (the
 //! window's size), 1x1, odd sizes, DXTn sizes that aren't whole blocks, and sizes whose bytes
 //! don't fit in 32 bits (D3DERR_INVALIDCALL, not a size that wrapped).
@@ -327,6 +342,7 @@ fn element(offset: u16, ty: u8, usage: u8, index: u8) -> [u8; 8] {
     [0, 0, o[0], o[1], ty, 0, usage, index]
 }
 
+// provenance: wine-data dlls/d3d9/tests/device.c [fvf_to_decl_tests] (LGPL-2.1-or-later)
 /// FVF -> declaration conversions from Wine's test_fvf_decl_conversion (fvf_to_decl_tests).
 #[test]
 fn fvf_to_declaration() {
@@ -1115,4 +1131,88 @@ fn resource_priority() {
             assert_eq!(IDirect3DSurface9::GetPriority(&mut ctx, surf), 0);
         }
     });
+}
+
+/// A Reset while a D3DPOOL_DEFAULT texture, surface or buffer the program made is alive: Wine
+/// answers D3DERR_INVALIDCALL (device.c:1055-1100 reset_enum_callback; test_reset's "Reset
+/// with a default-pool texture alive" checks); ours goes on, and says so through faked.rs
+/// ("differs"). Managed and system-memory resources, the device's own back buffer, a texture's
+/// levels and released objects don't block (none logged).
+// provenance: wine-data dlls/d3d9/tests/device.c test_reset (LGPL-2.1-or-later)
+#[test]
+fn reset_with_default_pool_resources_is_logged() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::reset_with_default_pool_resources_is_logged"
+        ),
+        || {
+            let mut ctx = context();
+            let logged = || {
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(kind, area, what, _)| {
+                        *kind == "differs" && *area == "d3d9" && what.starts_with("Reset with live")
+                    })
+            };
+            let obj = |kind, pool, refs, implicit, parent| Object {
+                kind: Some(kind),
+                pool,
+                refs,
+                implicit,
+                parent,
+                ..Default::default()
+            };
+            {
+                let mut st = lock();
+                st.objects
+                    .insert(0x9100_0001, obj(Kind::Surface, D3DPOOL_DEFAULT, 1, true, 0));
+                st.objects.insert(
+                    0x9100_0002,
+                    obj(Kind::Texture, 1 /* D3DPOOL_MANAGED */, 1, false, 0),
+                );
+                st.objects.insert(
+                    0x9100_0003,
+                    obj(Kind::Surface, D3DPOOL_DEFAULT, 1, false, 0x9100_0002),
+                );
+                st.objects.insert(
+                    0x9100_0004,
+                    obj(
+                        Kind::VertexBuffer,
+                        2, /* D3DPOOL_SYSTEMMEM */
+                        1,
+                        false,
+                        0,
+                    ),
+                );
+                st.objects.insert(
+                    0x9100_0005,
+                    obj(Kind::Texture, D3DPOOL_DEFAULT, 0, false, 0),
+                );
+                assert_eq!(reset_blockers(&st), 0);
+            }
+            let pp_at = 0x3000;
+            let mut pp = [0u32; 14];
+            (pp[0], pp[1], pp[2]) = (640, 480, D3DFMT_X8R8G8B8);
+            ctx.memory.write(pp_at, pp);
+            assert_eq!(IDirect3DDevice9::Reset(&mut ctx, 0, pp_at), S_OK);
+            assert!(!logged(), "nothing Wine's Reset refuses");
+            for (at, kind) in [
+                (0x9200_0001, Kind::Texture),
+                (0x9200_0002, Kind::Surface),
+                (0x9200_0003, Kind::VertexBuffer),
+            ] {
+                lock()
+                    .objects
+                    .insert(at, obj(kind, D3DPOOL_DEFAULT, 1, false, 0));
+            }
+            assert_eq!(reset_blockers(&lock()), 3);
+            ctx.memory.write(pp_at, pp);
+            assert_eq!(IDirect3DDevice9::Reset(&mut ctx, 0, pp_at), S_OK);
+            assert!(
+                logged(),
+                "a default-pool texture alive at Reset: logged as differs"
+            );
+        },
+    );
 }

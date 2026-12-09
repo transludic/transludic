@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Result, anyhow, bail};
 mod control_flow;
@@ -601,6 +601,12 @@ pub struct CodeGen<'a> {
     /// The function whose spin-check loop heads `spin_heads` holds (func::spin_heads), and those
     /// blocks: true where the loop has `pause`.
     spin_heads: std::cell::RefCell<(u32, std::collections::HashMap<u32, bool>)>,
+    /// Function mode, TC_KEEP_FUNCS: the cold functions (func::cold_functions), whether the
+    /// function being generated is one, and the direct references from hot code to cold code
+    /// turned into dispatches (none if the closure is complete).
+    cold: BTreeSet<u32>,
+    cur_cold: std::cell::Cell<bool>,
+    cold_edges: std::cell::Cell<usize>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -676,7 +682,21 @@ impl<'a> CodeGen<'a> {
             buf: Default::default(),
             loop_heads: Default::default(),
             spin_heads: Default::default(),
+            cold: Default::default(),
+            cur_cold: Default::default(),
+            cold_edges: Default::default(),
         }
+    }
+
+    /// Whether a direct reference to function `o` from the code being generated must go through
+    /// dispatch instead: hot code never names cold code (TC_KEEP_FUNCS), whose wasm module may
+    /// not be there yet. Counted (the closure should leave none).
+    fn cold_target(&self, o: u32) -> bool {
+        let cold = !self.cur_cold.get() && self.cold.contains(&o);
+        if cold {
+            self.cold_edges.set(self.cold_edges.get() + 1);
+        }
+        cold
     }
 
     fn line(&mut self, s: impl AsRef<str>) {
@@ -791,7 +811,33 @@ impl<'a> CodeGen<'a> {
         Ok(())
     }
 
-    fn gen_init(&mut self) {
+    /// Whether this module's image may be placed when the program loads it (see gen_init):
+    /// a DLL of a program, without a TLS directory (winapi reads the TLS templates of every
+    /// module at startup, kernel32 init_static_tls).
+    fn split_image_ok(&self) -> bool {
+        let (Some(_), Module::Windows(m)) = (self.layout, self.module) else {
+            return false;
+        };
+        if !m.is_dll {
+            return false;
+        }
+        let base = m.image_base;
+        let read = |a: u32| u32::from_le_bytes(self.mem.slice(a, 4).try_into().unwrap_or([0; 4]));
+        let pe = base.wrapping_add(read(base + 0x3c));
+        // PE32 optional header: the data directories at +96, TLS the 10th (index 9).
+        read(pe) == 0x4550 && read(pe + 24 + 96 + 9 * 8) == 0
+    }
+
+    fn split_image_refusal(&self) -> &'static str {
+        match self.module {
+            Module::Windows(m) if !m.is_dll => "split_image: an exe's image is needed at startup",
+            _ => {
+                "split_image: this DLL has a TLS directory, read at startup (kernel32 init_static_tls)"
+            }
+        }
+    }
+
+    fn gen_init(&mut self, outdir: &str) -> Result<()> {
         // It would be cool if we could just link a wasm object file that contains data sections
         // like
         //   (data (i32.const 0x400000) "....")
@@ -804,6 +850,12 @@ impl<'a> CodeGen<'a> {
             self.line("cov_register();");
         }
 
+        // A DLL of a program may have its image placed only when the program loads it (cargo
+        // feature `split_image` of its crate, which build-wasm.sh turns on for the DLLs whose
+        // code it splits out): its sections' bytes are then data/split.img, not in the binary.
+        let split_ok = self.split_image_ok();
+        let mut split_sections = Vec::new();
+        let mut split_bytes = Vec::new();
         for map in self.mem.mappings.vec().iter() {
             let addr = map.addr;
             // In a program, only the exe reserves the null page.
@@ -825,12 +877,41 @@ impl<'a> CodeGen<'a> {
                 section = map.section,
             ));
             if !zeroed {
-                self.line(format!(
+                let copy = format!(
                     "let bytes = include_bytes!(\"../data/{addr:08x}.raw\").as_slice();
 let out = &mut memory.bytes[{addr:#x}..][..bytes.len()];
 out.copy_from_slice(bytes);",
-                ));
+                );
+                if split_ok {
+                    split_sections.push((addr, buf.len() as u32));
+                    split_bytes.extend_from_slice(buf);
+                    self.line(format!(
+                        "#[cfg(not(feature = \"split_image\"))]\n{{\n{copy}\n}}"
+                    ));
+                } else {
+                    self.line(copy);
+                }
             }
+        }
+        if let Some(Module::Windows(m)) = split_ok.then_some(self.module) {
+            let list: String = split_sections
+                .iter()
+                .map(|(a, n)| format!("({a:#x}, {n:#x}),"))
+                .collect();
+            self.line(format!(
+                "#[cfg(feature = \"split_image\")]\nruntime::split_image({:#x}, &[{list}]);",
+                m.image_base
+            ));
+            // The sections' bytes in that order: the file the loader reads (build-wasm.sh
+            // serves it as <prog>.<stem>.img).
+            std::fs::create_dir_all(format!("{outdir}/data"))?;
+            write_if_changed(&format!("{outdir}/data/split.img"), &split_bytes)?;
+        } else if self.layout.is_some() {
+            // A DLL whose image must be at startup (its TLS template is read then).
+            self.line(format!(
+                "#[cfg(feature = \"split_image\")]\ncompile_error!(\"{}\");",
+                self.split_image_refusal()
+            ));
         }
 
         match self.module {
@@ -917,6 +998,7 @@ regs.esp = {stack_pointer:#x};
 
         self.line("}");
         self.line("");
+        Ok(())
     }
 
     /// Emit the block functions, split across `generated/part_NN.rs` files
@@ -951,7 +1033,7 @@ regs.esp = {stack_pointer:#x};
             boundaries.push(self.buf.len());
         }
         let blocks_text = std::mem::replace(&mut self.buf, module_buf);
-        let parts = self.write_parts(outdir, blocks_text, &boundaries)?;
+        let parts = self.write_parts(outdir, blocks_text, &boundaries, "part", false)?;
         self.gen_blocks_table(&addrs);
         Ok(parts)
     }
@@ -1010,8 +1092,25 @@ regs.esp = {stack_pointer:#x};
                 self.blocks,
             ));
         }
+        // Prune to profile (TC_KEEP_FUNCS): the functions outside the profile's closure.
+        if let (Some(keep), Some(_)) = (func::keep_list(), self.layout) {
+            self.cold = func::cold_functions(
+                &part,
+                blocks,
+                &self.call_guards,
+                keep,
+                self.module.entry_point().to_addr(),
+            );
+            log::info!(
+                "keep: {} of {} functions cold",
+                self.cold.len(),
+                part.funcs.len()
+            );
+        }
         let module_buf = std::mem::take(&mut self.buf);
         let mut boundaries = vec![0usize];
+        let mut cold_text = String::new();
+        let mut cold_boundaries = vec![0usize];
         let mut static_fpu = 0;
         // Codegen gaps are caught per instruction (see gen_func_instr); keep those panics' messages
         // out of the log, and report any other panic as usual.
@@ -1022,9 +1121,23 @@ regs.esp = {stack_pointer:#x};
             }
         }));
         for f in &part.funcs {
+            let start = self.buf.len();
+            self.cur_cold.set(self.cold.contains(&f.entry));
             static_fpu += self.gen_function(f, &part, blocks, &ret_depths) as usize;
             *self.struct_stats.entry(self.struct_last).or_default() += 1;
-            boundaries.push(self.buf.len());
+            if self.cur_cold.get() {
+                cold_text.push_str(&self.buf.split_off(start));
+                cold_boundaries.push(cold_text.len());
+            } else {
+                boundaries.push(self.buf.len());
+            }
+        }
+        self.cur_cold.set(false);
+        if !self.cold.is_empty() {
+            log::info!(
+                "keep: {} direct references from hot to cold code dispatched",
+                self.cold_edges.get()
+            );
         }
         log::info!("control flow: {:?}", self.struct_stats);
         log::info!(
@@ -1039,7 +1152,17 @@ regs.esp = {stack_pointer:#x};
             regflow::stats(&part, blocks);
         }
         let text = std::mem::replace(&mut self.buf, module_buf);
-        let parts = self.write_parts(outdir, text, &boundaries)?;
+        let mut parts = self.write_parts(outdir, text, &boundaries, "part", false)?;
+        if !cold_text.is_empty() {
+            parts.extend(self.write_parts(outdir, cold_text, &cold_boundaries, "cold", true)?);
+        }
+        // The cold functions' entries (THESEUS_COLD; build-wasm.sh joins the modules' lists).
+        if self.cold.is_empty() {
+            let _ = std::fs::remove_file(format!("{outdir}/cold.funcs"));
+        } else {
+            let list: String = self.cold.iter().map(|e| format!("{e:x}\n")).collect();
+            write_if_changed(&format!("{outdir}/cold.funcs"), list.as_bytes())?;
+        }
 
         // Builtins stay ContFns in BLOCKS; translated code is reached through FUNCS.
         let mut builtins: Vec<(u32, String)> = blocks
@@ -1152,7 +1275,9 @@ use runtime::Context;",
         );
         for a in addrs {
             let body = match func::resolve_call(blocks, a) {
-                func::CallTarget::Code(c) if part.owner.contains_key(&c) => {
+                func::CallTarget::Code(c)
+                    if part.owner.contains_key(&c) && !self.cold.contains(&part.owner[&c]) =>
+                {
                     format!("{}(ctx, {c:#x})", Self::func_name(part.owner[&c]))
                 }
                 _ => format!("ctx.dispatch({a:#x})"),
@@ -1166,14 +1291,18 @@ use runtime::Context;",
 
     /// Write generated functions to the module buffer, or split them across
     /// `generated/part_NN.rs` at the given boundaries once they get large.
+    /// `prefix`: the parts' names (`part`, or `cold` for cold code, which always goes to parts
+    /// of its own: `force`).
     fn write_parts(
         &mut self,
         outdir: &str,
         blocks_text: String,
         boundaries: &[usize],
+        prefix: &str,
+        force: bool,
     ) -> Result<Vec<String>> {
         const MAX_PART_BYTES: usize = 512 << 10;
-        if blocks_text.len() <= MAX_PART_BYTES {
+        if blocks_text.len() <= MAX_PART_BYTES && !force {
             self.buf.push_str(&blocks_text);
             return Ok(Vec::new());
         }
@@ -1189,7 +1318,7 @@ use runtime::Context;",
                 Some(&end) => end,
                 None => blocks_text.len(),
             };
-            parts.push(format!("part_{:02}", parts.len()));
+            parts.push(format!("{prefix}_{:02}", parts.len()));
             ranges.push(start..end);
             start = end;
         }
@@ -1280,7 +1409,7 @@ use runtime::Context;",
             }
         }
 
-        self.gen_init();
+        self.gen_init(outdir)?;
         if self.layout.is_none() {
             self.gen_stub_imports();
         }
@@ -1401,7 +1530,9 @@ use runtime::Context;",
                 let Some(stem) = name.strip_suffix(".rs") else {
                     continue;
                 };
-                if stem.starts_with("part_") && !parts.iter().any(|part| part == stem) {
+                if (stem.starts_with("part_") || stem.starts_with("cold_"))
+                    && !parts.iter().any(|part| part == stem)
+                {
                     std::fs::remove_file(entry.path())?;
                 }
             }
