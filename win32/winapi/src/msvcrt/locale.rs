@@ -830,6 +830,7 @@ pub fn export_min_version(func: &str) -> u32 {
 }
 
 /// Whether the msvcrt builtin `func` is an export of runtime version `ver` (msvcrt.dll is 0).
+// provenance: wine-data dlls/msvcr*/msvcr*.spec
 // Wine: the msvcr*.spec files: msvcr70/71 alone have the security error handler; msvcr70/71
 // lack _get_current_locale/_free_locale, which msvcr80+ also export as __get_current_locale/
 // __free_locale; ___lc_handle_func ends at msvcr100 (tools/wineprobe/msvcrt_batch7-8).
@@ -838,6 +839,19 @@ pub fn exported_in(func: &str, ver: u32) -> bool {
         "_set_security_error_handler" | "__security_error_handler" => (70..=71).contains(&ver),
         "_get_current_locale" | "_free_locale" => ver == 0 || ver >= 80,
         "___lc_handle_func" => ver <= 100,
+        // Wine: the msvcr*.spec files (issues 0773, 0774): msvcrt.dll alone has _get_environ,
+        // _get_wenviron and _mkgmtime; mktime ends at msvcr71 (msvcr80 has _mktime32/64);
+        // msvcrt.dll and msvcr80+ have the _s forms, _mkgmtime32/64, __daylight, __dstbias
+        // and _get_tzname, which msvcr70/71 lack (Microsoft's msvcr71 too:
+        // tools/wineprobe/msvcrt_environ, msvcrt_time). Microsoft's msvcr71 has none of the
+        // *32 names either (Wine's msvcr71.spec lists _gmtime32 and others).
+        "_get_environ" | "_get_wenviron" | "_mkgmtime" => ver == 0,
+        "mktime" => ver <= 71,
+        "_putenv_s" | "_wputenv_s" | "getenv_s" | "_wgetenv_s" | "_ctime32_s" | "_ctime64_s"
+        | "_gmtime32_s" | "_gmtime64_s" | "_localtime32_s" | "_localtime64_s" | "_strtime_s"
+        | "_strdate_s" | "_wstrtime_s" | "_wstrdate_s" | "_mkgmtime32" | "_mkgmtime64"
+        | "__daylight" | "__dstbias" | "_get_tzname" | "_gmtime32" | "_localtime32"
+        | "_mktime32" | "_ctime32" => ver == 0 || ver >= 80,
         _ => ver >= export_min_version(func),
     }
 }

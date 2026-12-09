@@ -7,8 +7,7 @@
 use runtime::Context;
 
 use super::{
-    EINVAL, block, call_cdecl, environ_array, galloc, gstr, ptr_size, read_ptr, set_errno, state,
-    write_ptr,
+    EINVAL, block, call_cdecl, galloc, gstr, ptr_size, read_ptr, set_errno, state, write_ptr,
 };
 use crate::kernel32;
 
@@ -80,6 +79,7 @@ pub(super) fn args(ctx: &mut Context) -> (u32, u32) {
 }
 
 /// MinGW's and MSVC's startup code: argc, argv and the environment for main().
+// provenance: wine-informed dlls/msvcrt/data.c __getmainargs
 #[win32_derive::dllexport(cdecl)]
 pub fn __getmainargs(
     ctx: &mut Context,
@@ -92,9 +92,59 @@ pub fn __getmainargs(
     let (n, arr) = args(ctx);
     ctx.memory.write::<u32>(argc, n);
     write_ptr(ctx, argv, arr);
-    let env = super::data_export(ctx, "__initenv").unwrap();
-    let env = read_ptr(ctx, env);
+    // Wine: dlls/msvcrt/data.c __getmainargs: *envp = _environ (as it is now, not __initenv).
+    let env = super::environ::environ_now(ctx);
     write_ptr(ctx, envp, env);
+    0
+}
+
+/// __wgetmainargs: __getmainargs's wide form. The arguments are the narrow ones widened
+/// through the ANSI code page (the command line is kept narrow here); the environment is
+/// _wenviron, made now if need be.
+// provenance: wine-informed dlls/msvcrt/data.c __wgetmainargs
+// Wine: dlls/msvcrt/data.c __wgetmainargs (*wargv = __wargv from the wide command line;
+// env_init(TRUE, FALSE); *wenvp = _wenviron).
+#[win32_derive::dllexport(cdecl)]
+pub fn __wgetmainargs(
+    ctx: &mut Context,
+    argc: u32,
+    wargv: u32,
+    wenvp: u32,
+    _expand_wildcards: i32,
+    _startupinfo: u32,
+) -> i32 {
+    let (n, arr) = args(ctx);
+    ctx.memory.write::<u32>(argc, n);
+    let ps = ptr_size(ctx);
+    let wide = block(
+        ctx,
+        "__wargv",
+        ps.wrapping_mul(n.saturating_add(1)),
+        |ctx, list| {
+            for i in 0..n {
+                let a = read_ptr(ctx, arr.wrapping_add(ps.wrapping_mul(i)));
+                let units: Vec<u16> = ctx
+                    .memory
+                    .read_cstr(a)
+                    .iter()
+                    .map(|&b| kernel32::cp1252_to_unicode(b))
+                    .chain(std::iter::once(0))
+                    .collect();
+                let w = galloc(
+                    ctx,
+                    u32::try_from(units.len()).unwrap_or(0).saturating_mul(2),
+                );
+                for (k, &u) in units.iter().enumerate() {
+                    ctx.memory
+                        .write::<u16>(w.wrapping_add((k as u32).wrapping_mul(2)), u);
+                }
+                write_ptr(ctx, list.wrapping_add(ps.wrapping_mul(i)), w);
+            }
+        },
+    );
+    write_ptr(ctx, wargv, wide);
+    let env = super::environ::wenviron_now(ctx);
+    write_ptr(ctx, wenvp, env);
     0
 }
 
@@ -503,85 +553,6 @@ pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
     0
 }
 
-// Wine: dlls/msvcrt/environ.c getenv (the first _environ entry whose name matches, case
-// ignored, then the process environment).
-#[win32_derive::dllexport(cdecl)]
-pub fn getenv(ctx: &mut Context, name: u32) -> u32 {
-    let name = ctx.memory.read_cstr(name).to_vec();
-    getenv_bytes(ctx, &name)
-}
-
-/// getenv of a name given from Rust: the value's address in _environ, or 0.
-pub(super) fn getenv_bytes(ctx: &mut Context, name: &[u8]) -> u32 {
-    let ps = ptr_size(ctx);
-    let mut at = environ_array(ctx);
-    loop {
-        let var = read_ptr(ctx, at);
-        if var == 0 {
-            return kernel32_getenv(ctx, name);
-        }
-        let s = ctx.memory.read_cstr(var);
-        if s.get(name.len()) == Some(&b'=')
-            && s.get(..name.len())
-                .is_some_and(|key| key.eq_ignore_ascii_case(name))
-        {
-            return var.wrapping_add(name.len() as u32).wrapping_add(1);
-        }
-        at = at.wrapping_add(ps);
-    }
-}
-
-/// A variable of kernel32's environment that _putenv didn't set (THESEUS_ENV_<name>, or one
-/// the program set with SetEnvironmentVariable): the C runtime starts from the process
-/// environment, which kernel32 can't list, so getenv looks there by name. Its guest copy is
-/// kept while the value stays the same.
-fn kernel32_getenv(ctx: &mut Context, name: &[u8]) -> u32 {
-    let Some(value) = crate::kernel32::env_get(&String::from_utf8_lossy(name)) else {
-        return 0;
-    };
-    let key = name.to_ascii_uppercase();
-    // Wine: dlls/msvcrt/data.c builds _environ from the wide process environment with
-    // WideCharToMultiByte(CP_ACP): characters the code page (1252) lacks become '?'.
-    let value: Vec<u8> = value
-        .encode_utf16()
-        .map(|u| kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
-        .collect();
-    if let Some((v, addr)) = state().kernel32_env.get(&key) {
-        if *v == value {
-            return *addr;
-        }
-    }
-    let addr = gstr(ctx, &value);
-    state().kernel32_env.insert(key, (value, addr));
-    addr
-}
-
-/// "NAME=value" sets a variable, "NAME=" removes it, in the C runtime's environment and in
-/// the process's (kernel32's, as msvcrt's _putenv calls SetEnvironmentVariable).
-#[win32_derive::dllexport(cdecl)]
-pub fn _putenv(ctx: &mut Context, string: u32) -> i32 {
-    let s = ctx.memory.read_cstr(string).to_vec();
-    let Some(eq) = s.iter().position(|&c| c == b'=') else {
-        return -1;
-    };
-    if eq == 0 {
-        return -1;
-    }
-    let mut st = state();
-    st.env
-        .retain(|v| !(v.len() > eq && v[eq] == b'=' && v[..eq].eq_ignore_ascii_case(&s[..eq])));
-    let name = String::from_utf8_lossy(&s[..eq]).into_owned();
-    let value = (eq + 1 < s.len()).then(|| String::from_utf8_lossy(&s[eq + 1..]).into_owned());
-    if value.is_some() {
-        st.env.push(s);
-    }
-    st.blocks.remove("environ");
-    drop(st);
-    crate::kernel32::env_set(&name, value);
-    environ_array(ctx);
-    0
-}
-
 /// setlocale: the C locale and the named locales kernel32 carries (en-US, de-DE: "English",
 /// "German_Germany.1252", "", per-category and "LC_COLLATE=...;..." forms); locale.rs keeps the
 /// current one and locale_wine.rs matches the names.
@@ -695,7 +666,7 @@ pub fn __security_error_handler(ctx: &mut Context, code: i32, data: u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{_putenv, getenv};
+    use crate::msvcrt::{_putenv, getenv};
     use crate::test_util::context;
 
     fn cstr(ctx: &runtime::Context, addr: u32) -> Option<String> {
@@ -774,62 +745,6 @@ mod lock_tests {
         _lock(&mut ctx, TOTAL_LOCKS);
         _unlock(&mut ctx, -1);
     }
-}
-
-/// _wgetenv: getenv's value as UTF-16, in a guest copy kept while the value stays the same.
-// Wine: dlls/msvcrt/environ.c _wgetenv (NULL name: EINVAL and NULL; otherwise the value in
-// _wenviron, or NULL).
-#[win32_derive::dllexport(cdecl)]
-pub fn _wgetenv(ctx: &mut Context, name: u32) -> u32 {
-    if name == 0 {
-        super::set_errno(ctx, EINVAL);
-        return 0;
-    }
-    // Wine reads _wenviron: the process's wide environment, with _putenv's variables converted
-    // by MultiByteToWideChar(CP_ACP). So a variable _putenv set widens through code page 1252,
-    // and a process variable is its own UTF-16 text. A name character 1252 lacks becomes '?'.
-    let wname: Vec<u8> = ctx
-        .memory
-        .read_wstr(name)
-        .into_vec()
-        .into_iter()
-        .map(|c| kernel32::unicode_to_cp1252(c).unwrap_or(b'?'))
-        .collect();
-    let set_by_putenv = state()
-        .env
-        .iter()
-        .find(|v| {
-            v.len() > wname.len()
-                && v.get(wname.len()) == Some(&b'=')
-                && v.get(..wname.len())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&wname))
-        })
-        .and_then(|v| v.get(wname.len().wrapping_add(1)..).map(<[u8]>::to_vec));
-    let text: Vec<u16> = if let Some(v) = set_by_putenv {
-        v.iter().map(|&b| kernel32::cp1252_to_unicode(b)).collect()
-    } else {
-        match kernel32::env_get(&String::from_utf8_lossy(&wname)) {
-            Some(v) => v.encode_utf16().collect(),
-            None => return 0,
-        }
-    };
-    let key = wname.to_ascii_uppercase();
-    if let Some((v, addr)) = state().wide_env.get(&key) {
-        if *v == text {
-            return *addr;
-        }
-    }
-    let bytes = u32::try_from(text.len())
-        .unwrap_or(u32::MAX)
-        .saturating_add(1)
-        .saturating_mul(2);
-    let addr = galloc(ctx, bytes);
-    for (i, &c) in text.iter().enumerate() {
-        ctx.memory
-            .write::<u16>(addr.wrapping_add((i as u32).wrapping_mul(2)), c);
-    }
-    state().wide_env.insert(key, (text, addr));
-    addr
 }
 
 /// system: system(NULL) is 1 (a command interpreter is named), as Wine's; running a command
