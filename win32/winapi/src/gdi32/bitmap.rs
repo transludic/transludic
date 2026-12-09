@@ -56,10 +56,18 @@ struct Span {
 /// destination step is t, d_j = floor(((2j + 1) dy - 1) / (2 dx)); jf(t) is the first j with
 /// d_j >= t.
 fn shrink_first(t: i128, dx: i128, dy: i128) -> i128 {
-    // ceil((2 dx t + 1 - dy) / (2 dy)), at least 0.
-    let a = 2 * dx * t + 1 - dy;
-    let b = 2 * dy;
-    (-((-a).div_euclid(b))).max(0)
+    // ceil((2 dx t + 1 - dy) / (2 dy)), at least 0. (dx, dy, t: below 2^33, so nothing here
+    // comes near i128's range; saturating all the same.)
+    let a = dx
+        .saturating_mul(2)
+        .saturating_mul(t)
+        .saturating_add(1)
+        .saturating_sub(dy);
+    let b = dy.saturating_mul(2);
+    a.saturating_neg()
+        .checked_div_euclid(b)
+        .map_or(0, i128::saturating_neg)
+        .max(0)
 }
 
 /// Wine's 1-d stretch of a blit's axis (dlls/win32u/dibdrv/bitblt.c calc_1d_stretch_params, a
@@ -88,36 +96,54 @@ fn stretch_axis(
     }
     // The destination steps t (0..dy) whose coordinate d0 + t * dinc is inside the bitmap.
     let (t_lo, t_hi) = if dinc > 0 {
-        ((-d0).max(0), (dsize - d0).min(dy))
+        (d0.saturating_neg().max(0), dsize.saturating_sub(d0).min(dy))
     } else {
-        ((d0 - dsize + 1).max(0), (d0 + 1).min(dy))
+        (
+            d0.saturating_sub(dsize).saturating_add(1).max(0),
+            d0.saturating_add(1).min(dy),
+        )
     };
     // The source steps j (0..dx) whose coordinate is inside the source bitmap.
     let (j_lo, j_hi) = if sinc > 0 {
-        ((-s0).max(0), (ssize - s0).min(dx))
+        (s0.saturating_neg().max(0), ssize.saturating_sub(s0).min(dx))
     } else {
-        ((s0 - ssize + 1).max(0), (s0 + 1).min(dx))
+        (
+            s0.saturating_sub(ssize).saturating_add(1).max(0),
+            s0.saturating_add(1).min(dx),
+        )
     };
     let mut t = t_lo;
     while t < t_hi {
         let (first, last) = if dx <= dy {
             // Stretch (or 1:1): one source step per destination step.
-            let j = ((2 * t + 1) * dx - 1).div_euclid(2 * dy);
+            let j = t
+                .saturating_mul(2)
+                .saturating_add(1)
+                .saturating_mul(dx)
+                .saturating_sub(1)
+                .checked_div_euclid(dy.saturating_mul(2))
+                .unwrap_or(0);
             (j, j)
         } else {
             // Shrink: the run of source steps that land on this one.
-            (shrink_first(t, dx, dy), shrink_first(t + 1, dx, dy) - 1)
+            (
+                shrink_first(t, dx, dy),
+                shrink_first(t.saturating_add(1), dx, dy).saturating_sub(1),
+            )
         };
-        let (first, last) = (first.max(j_lo), last.min(j_hi - 1));
+        let (first, last) = (first.max(j_lo), last.min(j_hi.saturating_sub(1)));
         if first <= last {
-            let at = |j: i128| u32::try_from(s0 + j * sinc).ok();
-            if let (Ok(dst), Some(first), Some(last)) =
-                (u32::try_from(d0 + t * dinc), at(first), at(last))
+            let at = |j: i128| u32::try_from(s0.saturating_add(j.saturating_mul(sinc))).ok();
+            if let (Ok(dst), Some(first), Some(last)) = (
+                u32::try_from(d0.saturating_add(t.saturating_mul(dinc))),
+                at(first),
+                at(last),
+            )
             {
                 out.push(Span { dst, first, last });
             }
         }
-        t += 1;
+        t = t.saturating_add(1);
     }
     out
 }
@@ -252,7 +278,9 @@ pub fn StretchBlt(
                         acc
                     }
                 };
-                o.copy_from_slice(&v);
+                for (d, s) in o.iter_mut().zip(v) {
+                    *d = s;
+                }
             }
         }
         // Into the destination row, in its byte order (B, G, R, X for a DIB the program
@@ -271,11 +299,17 @@ pub fn StretchBlt(
             let i = usize::try_from(c.dst)
                 .unwrap_or(usize::MAX)
                 .saturating_mul(4);
+            let Ok([r, g, b, _]) = <[u8; 4]>::try_from(v) else {
+                continue;
+            };
+            let px = if bmp_dst.bgrx {
+                [b, g, r, 0]
+            } else {
+                [r, g, b, 0xff]
+            };
             if let Some(d) = dst_row.get_mut(i..i.saturating_add(4)) {
-                if bmp_dst.bgrx {
-                    d.copy_from_slice(&[v[2], v[1], v[0], 0]);
-                } else {
-                    d.copy_from_slice(&[v[0], v[1], v[2], 0xff]);
+                for (d, s) in d.iter_mut().zip(px) {
+                    *d = s;
                 }
             }
         }

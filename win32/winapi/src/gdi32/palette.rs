@@ -346,7 +346,9 @@ pub fn GetNearestPaletteIndex(_ctx: &mut Context, hpal: HGDIOBJ, crColor: COLORR
             break;
         }
         let [er, eg, eb, _] = e.to_le_bytes().map(i32::from);
-        let d = (er - r).pow(2) + (eg - g).pow(2) + (eb - b).pow(2);
+        // (Each difference is within +-255: no overflow.)
+        let sq = |a: i32, b: i32| a.saturating_sub(b).saturating_pow(2);
+        let d = sq(er, r).saturating_add(sq(eg, g)).saturating_add(sq(eb, b));
         if d < best.1 {
             best = (u32::try_from(i).unwrap_or(u32::MAX), d);
         }
