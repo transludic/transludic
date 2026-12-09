@@ -683,6 +683,108 @@ pub enum CallTarget<'b> {
     Code(u32),
 }
 
+/// TC_KEEP_FUNCS=<file>: prune to profile (deusex-web plans/MODULE_USAGE.md, option 3b). The
+/// file lists, in hex (whitespace-separated, `#` comments), the program's code a profile reached:
+/// function entries or block addresses, of any module. A function of this module is kept ("hot")
+/// if its entry or one of its blocks is listed, it is the module's entry or hooked (TC_HOOK), or
+/// hot code here names it directly (a call, a tail jump, a guarded call: the closure, so that no
+/// direct call has to leave the hot code). The rest is "cold": generated into
+/// `generated/cold_NN.rs` (build-wasm.sh moves it into a wasm module of its own) and listed in
+/// `<out>/cold.funcs`, which the runtime reads (THESEUS_COLD, runtime cold.rs) to run it in the
+/// interpreter until that module is there. Unset: nothing is cold, and the output is as without.
+pub fn keep_list() -> Option<&'static std::collections::HashSet<u32>> {
+    static KEEP: std::sync::OnceLock<Option<std::collections::HashSet<u32>>> =
+        std::sync::OnceLock::new();
+    KEEP.get_or_init(|| {
+        let path = std::env::var("TC_KEEP_FUNCS").ok()?;
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("TC_KEEP_FUNCS: can't read {path}: {e}"));
+        Some(
+            text.lines()
+                .map(|l| l.split('#').next().unwrap_or(""))
+                .flat_map(str::split_whitespace)
+                .map(|w| {
+                    u32::from_str_radix(w.trim_start_matches("0x"), 16)
+                        .unwrap_or_else(|_| panic!("TC_KEEP_FUNCS: bad address {w:?} in {path}"))
+                })
+                .collect(),
+        )
+    })
+    .as_ref()
+}
+
+/// The cold functions (entries, chunks included) of a partition under `keep` (see keep_list):
+/// everything but the closure of the kept functions over direct references. `guards`: guarded
+/// call sites and their targets (guards.rs). A split function's chunks are hot or cold together.
+pub fn cold_functions(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    guards: &HashMap<u32, Vec<u32>>,
+    keep: &std::collections::HashSet<u32>,
+    module_entry: u32,
+) -> BTreeSet<u32> {
+    let group = |e: u32| part.split.get(&e).copied().unwrap_or(e);
+    let mut by_group: HashMap<u32, Vec<&Func>> = HashMap::new();
+    for f in &part.funcs {
+        by_group.entry(group(f.entry)).or_default().push(f);
+    }
+    let mut hot: BTreeSet<u32> = BTreeSet::new();
+    let mut work: Vec<u32> = Vec::new();
+    for f in &part.funcs {
+        let g = group(f.entry);
+        if keep.contains(&f.entry)
+            || keep.contains(&g)
+            || f.blocks.iter().any(|b| keep.contains(b))
+            || f.entry == module_entry
+            || f.blocks.contains(&module_entry)
+            || is_hooked(f.entry)
+        {
+            work.push(g);
+        }
+    }
+    // Code a hot function names directly: the function dispatch would use for it.
+    let owner_of = |t: u32| -> Option<u32> {
+        match resolve_call(blocks, t) {
+            CallTarget::Code(c) => part.owner.get(&c).copied(),
+            _ => None,
+        }
+    };
+    while let Some(g) = work.pop() {
+        if !hot.insert(g) {
+            continue;
+        }
+        for f in by_group.get(&g).into_iter().flatten() {
+            for &b in &f.blocks {
+                let Some(is) = blocks.get(&b).and_then(instrs) else {
+                    continue;
+                };
+                let (succ, calls) = edges(is, &part.jump_targets);
+                let mut named: Vec<u32> = succ
+                    .iter()
+                    .filter_map(|t| part.owner.get(t).copied())
+                    .chain(calls.iter().filter_map(|&t| owner_of(t)))
+                    .collect();
+                for i in is {
+                    if let Some(ts) = guards.get(&i.ip.to_addr()) {
+                        named.extend(ts.iter().filter_map(|&t| owner_of(t)));
+                    }
+                }
+                for o in named {
+                    let og = group(o);
+                    if !hot.contains(&og) {
+                        work.push(og);
+                    }
+                }
+            }
+        }
+    }
+    part.funcs
+        .iter()
+        .map(|f| f.entry)
+        .filter(|&e| !hot.contains(&group(e)))
+        .collect()
+}
+
 /// TC_HOOK=<hex address>[,...]: the functions that get an entry hook (gen_hook).
 pub fn is_hooked(addr: u32) -> bool {
     static HOOKED: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
@@ -1296,6 +1398,10 @@ impl<'a> CodeGen<'a> {
             Some(&o) if group(f.entry).is_some() && group(f.entry) == group(o) => {
                 format!("{spill} ctx.cpu.flags = flags.to_flags(); return {t:#x};")
             }
+            // Hot code never names cold code (TC_KEEP_FUNCS): dispatch takes it.
+            Some(&o) if self.cold_target(o) => {
+                format!("{spill} ctx.cpu.flags = flags.to_flags(); return ctx.dispatch({t:#x});")
+            }
             Some(&o) => format!(
                 "{spill} ctx.cpu.flags = flags.to_flags(); return {}(ctx, {t:#x});",
                 Self::func_name(o)
@@ -1458,6 +1564,9 @@ impl<'a> CodeGen<'a> {
             return None;
         };
         let o = *part.owner.get(&c)?;
+        if self.cold_target(o) {
+            return None;
+        }
         let w = if part.split.contains_key(&o) || c != o {
             0xff
         } else {
@@ -1719,6 +1828,7 @@ impl<'a> CodeGen<'a> {
                     near_target(&last.iced).map(|t| resolve_call(blocks, t)),
                 ) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
+                        Some(&o) if self.cold_target(o) => (format!("ctx.dispatch({t:#x})"), 0xff),
                         Some(&o) => {
                             if call_profile_on() {
                                 self.line(format!(

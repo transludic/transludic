@@ -182,6 +182,24 @@ await test("a file read in chunks reads offline, also when it's to be fetched wh
   assert(await read(files, "big.u", CHUNK + 5, CHUNK), "offline read (no Range)");
 });
 
+await test("isHere: a file is here only once all of it is (a code module fetched in the background)", async () => {
+  reset();
+  game({ "cold.wasm": 3 << 20, "small.bin": 1000 });
+  const files = await open();
+  assert(!files.isHere("cold.wasm") && !files.isHere("small.bin"), "nothing here at first");
+  assert(!files.isHere("nosuch"), "no such file");
+  assert(await read(files, "cold.wasm", 100, 1000), "a chunk");
+  await settle(files);
+  assert(!files.isHere("cold.wasm"), "one chunk isn't the file");
+  assert(await read(files, "cold.wasm", 0, 3 << 20), "all of it");
+  await settle(files);
+  assert(files.isHere("cold.wasm"), "every chunk");
+  // Offline, the next visit: still here, without asking the server.
+  server.offline = true;
+  const again = await open();
+  assert(again.isHere("cold.wasm") && !again.isHere("small.bin"), "next visit");
+});
+
 await test("transient failures and server errors on Range requests don't give Range up", async () => {
   reset();
   game({ "big.u": 40 << 20 });
