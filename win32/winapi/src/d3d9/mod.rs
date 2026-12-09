@@ -6376,6 +6376,7 @@ pub mod IDirect3DTexture9 {
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
     #[win32_derive::dllexport]
     pub fn SetAutoGenFilterType(_ctx: &mut Context, this: u32, FilterType: u32) -> u32 {
+        // Wine: dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType
         note("IDirect3DTexture9::SetAutoGenFilterType");
         super::set_autogen_filter(this, FilterType)
     }
@@ -6383,6 +6384,7 @@ pub mod IDirect3DTexture9 {
     /// D3DTEXTUREFILTERTYPE ()
     #[win32_derive::dllexport]
     pub fn GetAutoGenFilterType(_ctx: &mut Context, this: u32) -> u32 {
+        // Wine: dlls/d3d9/texture.c d3d9_texture_2d_GetAutoGenFilterType
         note("IDirect3DTexture9::GetAutoGenFilterType");
         super::autogen_filter(this)
     }
@@ -6628,6 +6630,7 @@ pub mod IDirect3DCubeTexture9 {
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
     #[win32_derive::dllexport]
     pub fn SetAutoGenFilterType(_ctx: &mut Context, this: u32, FilterType: u32) -> u32 {
+        // Wine: dlls/d3d9/texture.c d3d9_texture_cube_SetAutoGenFilterType
         note("IDirect3DCubeTexture9::SetAutoGenFilterType");
         super::set_autogen_filter(this, FilterType)
     }
@@ -6635,6 +6638,7 @@ pub mod IDirect3DCubeTexture9 {
     /// D3DTEXTUREFILTERTYPE ()
     #[win32_derive::dllexport]
     pub fn GetAutoGenFilterType(_ctx: &mut Context, this: u32) -> u32 {
+        // Wine: dlls/d3d9/texture.c d3d9_texture_cube_GetAutoGenFilterType
         note("IDirect3DCubeTexture9::GetAutoGenFilterType");
         super::autogen_filter(this)
     }
