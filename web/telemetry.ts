@@ -425,9 +425,17 @@ export function allowLinkLogs(): void {
  * log; `byLink`: because of an allowed ?telemetry link; `fraction`: of sessions sampled at random;
  * `coverage`: the percentage of visitors who run this game's coverage variant (coverage.ts), 0 for
  * a build or game without one. */
-export function noticeText(s: { on: boolean; sampled: boolean; byLink: boolean; fraction: number; coverage?: number }): string {
+export function noticeText(s: { on: boolean; sampled: boolean; byLink: boolean; fraction: number; coverage?: number; events?: boolean; telemetry?: boolean }): string {
   const coverage = s.coverage ?? 0;
-  if (!s.on) return coverage > 0 ? "Crash reports, logs and code coverage are off for this browser. " : "Crash reports and logs are off for this browser. ";
+  // `events`: the build's event beacon (beacon.ts) counts this visit; `telemetry` false: a build
+  // with the beacon but no telemetry server, whose notice is the beacon's sentence alone.
+  const telemetry = s.telemetry ?? true;
+  if (!s.on) {
+    if (!telemetry) return "Anonymous counts are off for this browser. ";
+    const what = ["Crash reports", "logs", ...(coverage > 0 ? ["code coverage"] : []), ...(s.events ? ["anonymous counts"] : [])];
+    return `${what.slice(0, -1).join(", ")} and ${what[what.length - 1]} are off for this browser. `;
+  }
+  if (!telemetry) return s.events ? `This page ${EVENTS_SENTENCE}` : "";
   const pct = `${+(s.fraction * 100).toFixed(1)}%`;
   const log = "the game's full log (the text the game and the emulator print: files it opens, settings, warnings and errors)";
   const extra = s.byLink
@@ -438,8 +446,12 @@ export function noticeText(s: { on: boolean; sampled: boolean; byLink: boolean; 
         ? `A random ${pct} of sessions also send ${log} and performance statistics. `
         : "";
   const cov = coverage > 0 ? `A random ${+coverage.toFixed(1)}% of visitors also run a slower build of the game that uploads which parts of its code ran: no personal data and no log. ` : "";
-  return `This page sends crash reports, with the end of the game's log, to help fix bugs. ${extra}${cov}Never your keystrokes or saved games. `;
+  const events = s.events ? `It also ${EVENTS_SENTENCE}` : "";
+  return `This page sends crash reports, with the end of the game's log, to help fix bugs. ${extra}${cov}${events}Never your keystrokes or saved games. `;
 }
+
+/** The event beacon's sentence (beacon.ts), after "This page " or "It also ". */
+const EVENTS_SENTENCE = "counts how far each visit gets (page opened, game started, loaded or left, with the bytes downloaded, the country, the browser and whether it has a touch screen), with no identifier and no IP address kept. ";
 
 /** Whether a hosted page may send telemetry: not after ?notelemetry (which also turns it off for
  * the next visits), the start screen's "Turn off" (both stored in localStorage), or a browser
@@ -464,17 +476,21 @@ export function telemetryAllowed(params: URLSearchParams): boolean {
  * second that allows such links to send what they ask for from this browser (linkAsk). Returns the line, to remove at the tap.
  * `fraction`: of sessions sampled at random (config.ts TELEMETRY_FRAMES); `coverage`: the
  * percentage of visitors who run this game's coverage variant, or 0. */
-export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | undefined, fraction: number, coverage = 0): HTMLElement {
+export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | undefined, fraction: number, coverage = 0, events: "on" | "off" | "" = "", hasTelemetry = true): HTMLElement {
   const line = document.createElement("p");
   line.className = "small";
   line.id = "telemetry-notice";
   const link = document.createElement("a");
   link.href = "#";
   const params = new URLSearchParams(location.search);
+  // `events`: the build's event beacon (beacon.ts) runs ("on"), is off for this browser ("off"), or
+  // the build has none (""). "Turn off" stores the same choice, which the beacon reads before every
+  // post. `hasTelemetry` false: a build with the beacon but no telemetry server, whose notice is
+  // about the beacon only.
   const show = (on: boolean) => {
     link.textContent = on ? "Turn off" : "Turn on";
     const byLink = on && params.has("telemetry") && linkAllowed();
-    line.replaceChildren(noticeText({ on, sampled: on && !!telemetry?.sendsLog, byLink, fraction, coverage }), link);
+    line.replaceChildren(noticeText({ on, sampled: on && !!telemetry?.sendsLog, byLink, fraction, coverage, events: events !== "", telemetry: hasTelemetry }), link);
     // (The control a ?telemetry or ?cov=1 link needs: the parameter alone turns nothing on.)
     const ask = linkAsk(params);
     if (on && ask && !linkAllowed()) {
@@ -505,7 +521,7 @@ export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | unde
         store?.removeItem(OPT_OUT_KEY);
       } catch {}
       link.remove();
-      line.textContent = "Crash reports are on from the next start.";
+      line.textContent = hasTelemetry ? "Crash reports are on from the next start." : "Anonymous counts are on from the next start.";
     }
   };
   // (Off by the browser's privacy setting rather than a choice made here: nothing to turn on.)
@@ -516,8 +532,9 @@ export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | unde
       return false;
     }
   })();
-  if (telemetry || choseOff) {
-    show(!!telemetry);
+  const on = hasTelemetry ? !!telemetry : events === "on";
+  if (on || choseOff) {
+    show(on);
     screen.appendChild(line);
   }
   return line;
