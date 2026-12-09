@@ -1,0 +1,102 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7AEF0000: builtin
+x
+putchar=120
+_open(creat excl)>2=1
+_open(excl again)=-1 errno=17
+_write=11
+_tell=11
+_lseeki64(0,SET)=0
+_lseeki64(-4,END)=7
+_lseeki64(bad origin)=-1 errno=22
+_lseeki64(99)=-1 errno=9
+_chsize(5)=0
+_tell after _chsize=7
+_chsize(8)=0
+size=8
+_chsize(-1)=-1 errno=22
+_chsize(99)=0 errno=0
+_tell(99)=-1 errno=9
+_isatty(file)=0
+_isatty(99)=0
+_close=0
+_open(missing)=-1 errno=2 doserrno=2
+_sopen>2=1
+_eof(start)=0
+_read=5 [hello]
+_eof(5)=0
+_read(rest)=3 bytes=0,0,0
+_eof(end)=1
+_eof(99)=-1 errno=0
+_get_osfhandle(file)!=-1 1
+_get_osfhandle(99)=-1 errno=9
+_open_osfhandle>2=1
+_read(osf)=3 [hel]
+_get_osfhandle(osf)==h 1
+_open_osfhandle(invalid)=-1 errno=9
+_wopen>2=1 _read=2 [he]
+_wsopen>2=1 append _write=1 size=9
+_open(trunc) size=0
+_fsopen!=NULL 1
+_filbuf=97
+fgetc after _filbuf=98
+_wfsopen!=NULL 1 _flsbuf=81
+contents=8 [abc
+defQ]
+_flsbuf(read-only)=-1
+_stat=0 mode=0x81b6 nlink=1 size=8 dev=25 rdev=25 ino=0 uid=0 gid=0
+_stat(dir)=0 mode=0x41ff size=0
+_stat(missing)=-1 errno=2
+sizeof(_stat)=36 sizeof(_finddata_t)=280
+_findfirst!=-1 1 attrib=0x20 size=8 name=probe3.txt
+_findnext=-1 errno=2
+_findclose=0
+_findfirst(dir) attrib=0x10 name=probe3_dir
+_findfirst(none)=-1 errno=2
+_chmod=0
+_chmod(missing)=-1 errno=2
+_open_osfhandle(stdout)>2=1
+_eof(stdout fd)=1
+_open_osfhandle(bogus)=-1 errno=9 doserrno=6
+_sopen(bad shflag)=-1 errno=0
+_open(RDONLY|TRUNC)>2=1 errno=0 doserrno=0 size=0
+_write(RDONLY|TRUNC)=-1 errno=9
+_open(mode 3)>2=1 _read=-1 errno=9
+_write(mode 3)=-1 errno=9
+_stat(dir\)=-1 errno=2
+_stat(dir/)=-1 errno=2
+_stat(dir blanks)=0
+_stat(exe)=0 mode=0x81ff
+_stat(Bat)=0 mode=0x81ff
+_stat(C:)=-1 errno=2
+_stat(C:\)=0 mode=0x41ff
+_memicmp(e9,c9)=0 errno=42
+_memicmp(ascii)=-1 errno=0
+bsearch(7)=3 calls: 7
+bsearch(1)=0 calls: 7 3 1
+bsearch(13)=6 calls: 7 11 13
+bsearch(4)=-1 calls: 7 3 5
+bsearch(0)=-1 calls: 7 3 1
+bsearch(14)=-1 calls: 7 11 13
+bsearch(n=0)=-1 calls:
+bsearch(size=0)=00000000 errno=22
+_wgetenv=0068 00e9 006c len=5
+_wgetenv(lower)!=NULL 1
+_wgetenv(missing)=00000000
+_wctime==ctime 1 len=25
+_wctime(-1)=00000000 errno=22
+_winmajor==major 1 _winminor==minor 1 _winver==major<<8|minor 1 _osver==build 1
+_beginthreadex(NULL)=0 errno=22
+_beginthreadex!=0 1 id!=0 1 exit=42
+system(NULL)=1
+_chkesp eax=1234
+_lseek(2,SET)=2 _filelength=8
+_filelength(99)=-1 errno=9
+_fdopen!=NULL 1 fgetc=99
+_wfopen!=NULL 1 fgetc=97
+_wfopen(missing)=00000000 errno=2
+*__p__fmode=0x4000 *__p__commode=0
+_controlfp(0,0)=0x9001f
+isspace: 9 10 11 12 13 32
+isdigit: 48 49 50 51 52 53 54 55 56 57
+isalnum: 48 49 50 51 52 53 54 55 56 57 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122

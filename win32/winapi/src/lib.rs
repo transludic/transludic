@@ -292,6 +292,15 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // every d3dx9_27 importer gains these 27 and its later builtins shift. Only a separate DLL
     // name (as opengl32_core or d3d9_validator below) leaves other programs' numbers alone.
     ("d3dx9_27", d3dx9_27::ID3DXConstantTable::EXPORTS),
+    // d3dx9_27's ID3DXMesh, ID3DXFont, ID3DXLine, ID3DXRenderToSurface and ID3DXEffectPool (the
+    // objects of D3DXCreateMesh/Box/..., D3DXCreateFont*, D3DXCreateLine,
+    // D3DXCreateRenderToSurface, D3DXCreateEffectPool). As above, every d3dx9_27 importer gains
+    // these builtins.
+    ("d3dx9_27", d3dx9_27::ID3DXMesh::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXFont::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXLine::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXRenderToSurface::EXPORTS),
+    ("d3dx9_27", d3dx9_27::ID3DXEffectPool::EXPORTS),
     // DirectPlay's and DirectPlayLobby's COM methods and class objects (dplayx.rs), last, so no
     // program's builtins renumber.
     ("dplayx", dplayx::IDirectPlay::EXPORTS),
@@ -364,7 +373,8 @@ pub fn is_extern_export(dll: &str, func: &str) -> bool {
 include!(concat!(env!("OUT_DIR"), "/export_kinds.rs"));
 // Every builtin with its entry (`BUILTIN_TABLE`), from build.rs: only for hosts that load
 // programs at run time (win32/pe-interp), so a translated program doesn't link all of them.
-#[cfg(feature = "builtin-table")]
+// Unit tests have it too: the wtrace replay (wtrace_replay.rs) calls builtins by name.
+#[cfg(any(test, feature = "builtin-table"))]
 include!(concat!(env!("OUT_DIR"), "/builtin_table.rs"));
 
 /// What a builtin's body is (`EXPORT_KINDS`; the `<func>_STUB` constant `#[dllexport]` emits
@@ -418,6 +428,8 @@ pub mod stub_kind {
 
 #[cfg(test)]
 mod bad_input_tests;
+#[cfg(test)]
+mod wtrace_replay;
 #[cfg(test)]
 mod export_kinds_tests {
     /// Every `#[win32_derive::dllexport]` function is in EXPORT_KINDS (and so in BUILTIN_TABLE
@@ -705,9 +717,13 @@ pub(crate) mod test_util {
     /// A stdcall callback of four arguments (LPDSENUMCALLBACK...): ON_CALLBACK gets them in the
     /// first four slots, the fifth is whatever is above them on the stack.
     pub const CALLBACK_4: u32 = 0x1300;
+    /// A cdecl callback (qsort's comparator...): ON_CALLBACK gets the first five stack slots;
+    /// it pops only its return address, as cdecl callees do.
+    pub const CALLBACK_C: u32 = 0x1400;
     /// A stdcall callback of three arguments (a DllMain): ON_CALLBACK gets them in the first
-    /// three slots; what it leaves in eax is the return value.
-    pub const CALLBACK_3: u32 = 0x1400;
+    /// three slots; what it leaves in eax is the return value. (0x1500 is locale-fixes'
+    /// CALLBACK_1.)
+    pub const CALLBACK_3: u32 = 0x1600;
     pub type OnCallback = Box<dyn FnMut(&mut Context, u32, [u32; 5])>;
     thread_local! {
         pub static ON_CALLBACK: std::cell::RefCell<Option<OnCallback>> =
@@ -736,17 +752,21 @@ pub(crate) mod test_util {
     fn callback_4(ctx: &mut Context) -> Cont {
         callback_n(ctx, CALLBACK_4, 4)
     }
+    fn callback_c(ctx: &mut Context) -> Cont {
+        callback_n(ctx, CALLBACK_C, 0)
+    }
     fn callback_3(ctx: &mut Context) -> Cont {
         callback_n(ctx, CALLBACK_3, 3)
     }
     fn return_from_x86(ctx: &mut Context) -> Cont {
         ctx.return_from_x86()
     }
-    static BLOCKS: [(u32, ContFn); 6] = [
+    static BLOCKS: [(u32, ContFn); 7] = [
         (RET, ret),
         (CALLBACK_A, callback_a),
         (CALLBACK_B, callback_b),
         (CALLBACK_4, callback_4),
+        (CALLBACK_C, callback_c),
         (CALLBACK_3, callback_3),
         // Where host::call_guest's calls return to (as a program's code map has it): function
         // mode's enter_func looks the return address up.
@@ -754,6 +774,12 @@ pub(crate) mod test_util {
     ];
 
     pub fn context() -> Context {
+        context_with(0x10000)
+    }
+
+    /// context() over `size` bytes of guest memory (tests whose builtins allocate more, such as
+    /// the wtrace replay's DirectDraw and Direct3D objects).
+    pub fn context_with(size: usize) -> Context {
         // Builtins may reach the host (winmm's timers read its clock): headless, with SDL's
         // dummy drivers, so a test never opens a window or audio device on the desktop.
         static HEADLESS: std::sync::Once = std::sync::Once::new();
@@ -763,7 +789,7 @@ pub(crate) mod test_util {
             std::env::set_var("SDL_AUDIODRIVER", "dummy");
         });
         crate::trace::init("");
-        let mut mem = Memory::leak_new(0x10000);
+        let mut mem = Memory::leak_new(size);
         mem.null_page = false;
         let mut ctx = Context::new(CPU::default(), 0, 1, mem, &BLOCKS, &[]);
         ctx.cpu.regs.esp = STACK;
