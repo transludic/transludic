@@ -162,6 +162,7 @@ fn heap_realloc(
         // The block must not move (msvcrt's _expand): a shrink keeps it where it is, with its
         // new size (HeapSize, _msize); a growth fails.
         if bytes > old_size {
+            // provenance: wine-informed dlls/ntdll/heap.c RtlReAllocateHeap (LGPL-2.1-or-later)
             // Wine (RtlReAllocateHeap) grows a block in place when the space after it is free
             // (dlls/kernel32/tests/heap.c: HEAP_REALLOC_IN_PLACE_ONLY to 3/2 the size succeeds);
             // this heap doesn't, so the growth fails where Wine's may succeed. Reported.
@@ -342,6 +343,7 @@ mod tests {
                 assert_ne!(b, 0);
                 assert!(ctx.memory[b..][..0x20].iter().all(|&x| x == 0x5a));
 
+                // provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/kernel32_oracle.c)
                 // GMEM_ZEROINIT: the grown part is zero, the old bytes kept (Wine 12.0-rc1:
                 // 16 -> 64 bytes kept the 0x5a bytes and zeroed the other 48; deusex-web
                 // tools/wine_oracle/kernel32_oracle.c). Found by: mutation.
@@ -391,6 +393,7 @@ mod tests {
         let fence = heap_alloc(&heap, &mut mem, HEAP_FLAGS::empty(), 8);
         mem[a..][..100].fill(0x11);
 
+        // provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/kernel32_oracle.c)
         // A plain shrink, with and without HEAP_ZERO_MEMORY, keeps the first bytes and the new
         // size (Wine 12.0-rc1: deusex-web tools/wine_oracle/kernel32_oracle.c).
         for zero in [HEAP_FLAGS::empty(), HEAP_FLAGS::ZERO_MEMORY] {

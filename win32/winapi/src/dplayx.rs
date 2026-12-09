@@ -8192,6 +8192,7 @@ mod tests {
                 DP_OK
             );
             assert_eq!(seen.borrow().len(), 1);
+            // provenance: clean (Wine 12.0-rc1 runs, deusex-web tools/wine_oracle/dplay_oracle.c), to the end of the CreateCompoundAddress checks
             // An empty address with NULL callback and address: DP_OK, nothing called (Wine
             // 12.0-rc1: deusex-web tools/wine_oracle/dplay_oracle.c; found by mutation).
             assert_eq!(IDirectPlayLobby3::EnumAddress(ctx, w, 0, 0, 0, 0), DP_OK);

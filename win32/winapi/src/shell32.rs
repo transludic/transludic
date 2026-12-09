@@ -215,6 +215,7 @@ fn folder_path(csidl: u32) -> Result<String, u32> {
     if csidl & 0x8000 != 0 {
         create_dirs(&path); // CSIDL_FLAG_CREATE
     } else if csidl & 0x4000 == 0 && !host::fs::exists(&crate::kernel32::resolve_path(&path)) {
+        // provenance: wine-informed dlls/shell32/shellpath.c SHGetFolderPathAndSubDirW (LGPL-2.1-or-later)
         // Wine (SHGetFolderPathAndSubDirW): a missing folder without CSIDL_FLAG_CREATE (or
         // CSIDL_FLAG_DONT_VERIFY) is HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND), the path still
         // written. On Windows and in a Wine prefix these folders always exist; a game's tree may
@@ -367,6 +368,7 @@ mod folder_tests {
     /// CSIDL_FLAG_CREATE makes the folder: afterwards CreateDirectoryA on the path fails with
     /// ERROR_ALREADY_EXISTS (Wine's dlls/shell32/tests/shellpath.c, CSIDL_FAVORITES |
     /// CSIDL_FLAG_CREATE). Found by: mutation (create_dirs could be dropped unnoticed).
+    // provenance: wine-data dlls/shell32/tests/shellpath.c (CSIDL_FLAG_CREATE check) (LGPL-2.1-or-later)
     #[test]
     fn flag_create_makes_the_folder() {
         crate::test_util::in_own_process(

@@ -77,6 +77,7 @@ mod tests {
             len
         ));
         assert_eq!(ctx.memory.read::<u32>(len), 12);
+        // provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/wininet_oracle.c)
         // The boundary (Wine 12.0-rc1: deusex-web tools/wine_oracle/wininet_oracle.c): exactly
         // 12 bytes is TRUE; 11, or no buffer, FALSE with ERROR_INSUFFICIENT_BUFFER and 12.
         // Found by: mutation (have < 12 -> <= survived).

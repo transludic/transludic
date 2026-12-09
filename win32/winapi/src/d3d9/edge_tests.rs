@@ -833,6 +833,7 @@ fn wine_fixme_stubs_answer_invalidcall() {
 /// (depth on with a 32x32 depth-stencil and a 64x64 render target: D3DERR_CONFLICTINGRENDERSTATE
 /// is one of the answers Wine's test accepts, and the one wined3d gives).
 /// Found by: mutation (tools/mutation_check.py; ValidateDevice's tests checked neither).
+// provenance: wine-data dlls/d3d9/tests/device.c test_filter, visual.c (LGPL-2.1-or-later); depth sizes: clean (Wine 12.0-rc1 run)
 #[test]
 fn validate_device() {
     in_own_process(concat!(module_path!(), "::validate_device"), || {
@@ -928,6 +929,7 @@ fn validate_device() {
 /// GetPixelShaderConstantB(14, 4) D3D_OK, (16, 1) D3DERR_INVALIDCALL), as
 /// dlls/wined3d/stateblock.c wined3d_stateblock_{set,get}_{vs,ps}_consts_{i,b} clamp.
 /// Found by: mutation (tools/mutation_check.py; no test reached the end of the range).
+// provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/d3d9_oracle.c)
 #[test]
 fn shader_constants_ib_clamp() {
     in_own_process(
@@ -996,6 +998,7 @@ fn shader_constants_ib_clamp() {
 /// (tools/wine_oracle/d3d9_oracle.c through tools/wine12.sh: SetPrivateData(NULL, 0) = D3D_OK,
 /// GetPrivateData(NULL, &size) = D3D_OK with size 0), as wined3d_private_store_set_private_data
 /// copies zero bytes. Found by: mutation (tools/mutation_check.py).
+// provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/d3d9_oracle.c)
 #[test]
 fn private_data_null_empty() {
     in_own_process(concat!(module_path!(), "::private_data_null_empty"), || {
@@ -1041,6 +1044,7 @@ fn private_data_null_empty() {
 /// managed texture or buffer keeps its priority (SetPriority answers the previous one), other
 /// pools answer 0 and keep nothing, surfaces always answer 0.
 /// Found by: mutation (tools/mutation_check.py: SetPriority's result was never checked).
+// provenance: wine-data dlls/d3d9/tests/device.c test_resource_priority (LGPL-2.1-or-later)
 #[test]
 fn resource_priority() {
     in_own_process(concat!(module_path!(), "::resource_priority"), || {

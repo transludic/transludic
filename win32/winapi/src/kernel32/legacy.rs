@@ -379,6 +379,7 @@ mod edge_tests {
                 assert_eq!(GlobalDeleteAtom(&mut ctx, atom), atom);
             }
             assert_eq!(GlobalDeleteAtom(&mut ctx, 0xbfff), 0);
+            // provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/kernel32_oracle.c)
             // A string atom added twice takes two deletes, each answering 0 (Wine 12.0-rc1:
             // deusex-web tools/wine_oracle/kernel32_oracle.c). Found by: mutation.
             put(&mut ctx, b"Twice\0");
