@@ -1908,6 +1908,11 @@ fn second_discard_before_a_draw_is_nooverwrite() {
             assert_eq!(super::filter_discard(vb, DISCARD), NOOVERWRITE);
             IDirect3DDevice8::DrawPrimitive(&mut ctx, dev, 4, 0, 1);
             assert_eq!(super::filter_discard(vb, DISCARD), DISCARD);
+            // The buffer's last Release takes its mark with it (a new buffer at the same
+            // address is a new object, as Wine's).
+            IDirect3DDevice8::SetStreamSource(&mut ctx, dev, 0, 0, 0);
+            assert_eq!(IDirect3DVertexBuffer8::Release(&mut ctx, vb), 0);
+            assert_eq!(super::filter_discard(vb, DISCARD), DISCARD);
         },
     );
 }

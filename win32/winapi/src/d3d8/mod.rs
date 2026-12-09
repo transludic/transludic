@@ -1249,6 +1249,19 @@ fn filter_discard(buffer: u32, flags: u32) -> u32 {
 /// After DrawPrimitive (and DrawIndexedPrimitive, `indexed`): the bound streams' vertex buffers
 /// (and the index buffer) may be discarded again. Wine: dlls/d3d8/device.c
 /// d3d8_device_DrawPrimitive, d3d8_device_DrawIndexedPrimitive.
+/// A vertex or index buffer's Release: on the last one it is gone, and so is its "discarded"
+/// mark (a buffer made later at the same address starts without it, as Wine's new object).
+pub fn release_buffer(ctx: &mut Context, this: u32) -> u32 {
+    let n = crate::d3d9::release(ctx, this);
+    if n == 0 {
+        DISCARDED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&this);
+    }
+    n
+}
+
 fn draw_done(indexed: bool) {
     let (streams, indices): (Vec<u32>, u32) = {
         let st = crate::d3d9::lock();

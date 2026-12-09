@@ -2258,7 +2258,7 @@ pub mod IDirect3DVertexBuffer8 {
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexBuffer8::Release");
-        d3d9::release(ctx, this)
+        super::release_buffer(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice8 ** ppDevice)
@@ -2435,7 +2435,7 @@ pub mod IDirect3DIndexBuffer8 {
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DIndexBuffer8::Release");
-        d3d9::release(ctx, this)
+        super::release_buffer(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice8 ** ppDevice)
