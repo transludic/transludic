@@ -14,6 +14,7 @@ pub mod osversion;
 mod process;
 mod resource;
 mod seh;
+mod sort;
 mod state;
 mod strings;
 mod sync;

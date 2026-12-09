@@ -1834,3 +1834,257 @@ fn wtrace_0506_0508() {
         assert_eq!(profile_int(Some(v), 9) as u32, want, "{v:?}");
     }
 }
+
+// ---- CompareString (Wine: dlls/kernel32/tests/locale.c, and a Wine 12 probe)
+
+const CSTR_LESS: i32 = 1;
+const CSTR_EQ: i32 = 2;
+const CSTR_GREATER: i32 = 3;
+const LOCALE_SYSTEM_DEFAULT: u32 = 0x800;
+
+/// CompareStringA of two byte strings with explicit lengths (-1: nul-terminated).
+fn cmp_a(
+    ctx: &mut runtime::Context,
+    lcid: u32,
+    flags: u32,
+    a: &[u8],
+    la: i32,
+    b: &[u8],
+    lb: i32,
+) -> i32 {
+    let (pa, pb) = (0x4000u32, 0x4800u32);
+    put_a(ctx, pa, &[a, &[0]].concat());
+    put_a(ctx, pb, &[b, &[0]].concat());
+    CompareStringA(ctx, lcid, flags, Ptr::new(pa), la, Ptr::new(pb), lb)
+}
+
+/// locale.c comparestringa_data (1831-1885) through test_CompareStringA's loop (1902-1911):
+/// the result, and the last error (0xdeadbeef untouched on success).
+#[test]
+fn compare_string_a_data() {
+    let mut ctx = context();
+    const SORT_STRINGSORT: u32 = 0x1000;
+    const NORM_IGNORESYMBOLS: u32 = 4;
+    let d = LOCALE_SYSTEM_DEFAULT;
+    #[rustfmt::skip]
+    let rows: &[(u32, &[u8], i32, &[u8], i32, i32, u32)] = &[
+        (0, b"EndDialog", -1, b"_Property", -1, CSTR_GREATER, 0),
+        (0, b"osp_vba.sreg0070", -1, b"_IEWWBrowserComp", -1, CSTR_GREATER, 0),
+        (0, b"r", -1, b"\\", -1, CSTR_GREATER, 0),
+        (0, b"osp_vba.sreg0031", -1, b"OriginalDatabase", -1, CSTR_GREATER, 0),
+        (0, b"AAA", -1, b"aaa", -1, CSTR_GREATER, 0),
+        (0, b"AAA", -1, b"aab", -1, CSTR_LESS, 0),
+        (0, b"AAA", -1, b"Aab", -1, CSTR_LESS, 0),
+        (0, b".AAA", -1, b"Aab", -1, CSTR_LESS, 0),
+        (0, b".AAA", -1, b"A.ab", -1, CSTR_LESS, 0),
+        (0, b"aa", -1, b"AB", -1, CSTR_LESS, 0),
+        (0, b"aa", -1, b"Aab", -1, CSTR_LESS, 0),
+        (0, b"aB", -1, b"Aab", -1, CSTR_GREATER, 0),
+        (0, b"Ba", -1, b"bab", -1, CSTR_LESS, 0),
+        (0, b"{100}{83}{71}{71}{71}", -1, b"Global_DataAccess_JRO", -1, CSTR_LESS, 0),
+        (0, b"a", -1, b"{", -1, CSTR_GREATER, 0),
+        (0, b"A", -1, b"{", -1, CSTR_GREATER, 0),
+        (0, b"3.5", 0, b"4.0", -1, CSTR_LESS, 0),
+        (0, b"3.5", -1, b"4.0", -1, CSTR_LESS, 0),
+        (0, b"3.520.4403.2", -1, b"4.0.2927.10", -1, CSTR_LESS, 0),
+        (0, b"-o", -1, b"/m", -1, CSTR_GREATER, 0),
+        (0, b"/m", -1, b"-o", -1, CSTR_LESS, 0),
+        (SORT_STRINGSORT, b"-o", -1, b"/m", -1, CSTR_LESS, 0),
+        (SORT_STRINGSORT, b"/m", -1, b"-o", -1, CSTR_GREATER, 0),
+        (0, b"'o", -1, b"/m", -1, CSTR_GREATER, 0),
+        (0, b"/m", -1, b"'o", -1, CSTR_LESS, 0),
+        (SORT_STRINGSORT, b"'o", -1, b"/m", -1, CSTR_LESS, 0),
+        (SORT_STRINGSORT, b"/m", -1, b"'o", -1, CSTR_GREATER, 0),
+        (0, b"aLuZkUtZ", 8, b"aLuZkUtZ\0", 9, CSTR_EQ, 0),
+        (0, b"aLuZkUtZ", 7, b"aLuZkUtZ\0A", 10, CSTR_LESS, 0),
+        (0, b"a-\0", 3, b"a\0\0", 3, CSTR_GREATER, 0),
+        (0, b"a'\0", 3, b"a\0\0", 3, CSTR_GREATER, 0),
+        (SORT_STRINGSORT, b"a-\0", 3, b"a\0\0", 3, CSTR_GREATER, 0),
+        (SORT_STRINGSORT, b"a'\0", 3, b"a\0\0", 3, CSTR_GREATER, 0),
+        (NORM_IGNORESYMBOLS, b"a.\0", 3, b"a\0\0", 3, CSTR_EQ, 0),
+        (NORM_IGNORESYMBOLS, b"a \0", 3, b"a\0\0", 3, CSTR_EQ, 0),
+        (0, b"a", 1, b"a\0\0\0", 4, CSTR_EQ, 0),
+        (0, b"a\0", 2, b"a\0\0\0", 4, CSTR_EQ, 0),
+        (0, b"a\0\0\0", 4, b"a", 1, CSTR_EQ, 0),
+        (0, b"a\0\0\0", 4, b"a\0", 2, CSTR_EQ, 0),
+        (0, b"a", 1, b"a\0x\0", 4, CSTR_LESS, 0),
+        (0, b"a\0", 2, b"a\0x\0", 4, CSTR_LESS, 0),
+        (0, b"a\0x\0", 4, b"a", 1, CSTR_GREATER, 0),
+        (0, b"a\0x\0", 4, b"a\0", 2, CSTR_GREATER, 0),
+        (0x4000_0000, b"NULL", -1, b"NULL", -1, CSTR_EQ, 0), // LOCALE_USE_CP_ACP
+        (0x10, b"NULL", -1, b"NULL", -1, CSTR_EQ, 0),        // LINGUISTIC_IGNORECASE
+        (0x20, b"NULL", -1, b"NULL", -1, CSTR_EQ, 0),        // LINGUISTIC_IGNOREDIACRITIC
+        (0x10000, b"NULL", -1, b"NULL", -1, CSTR_EQ, 0),     // NORM_IGNOREKANATYPE
+        (2, b"NULL", -1, b"NULL", -1, CSTR_EQ, 0),           // NORM_IGNORENONSPACE
+        (0x20000, b"NULL", -1, b"NULL", -1, CSTR_EQ, 0),     // NORM_IGNOREWIDTH
+        (0x0800_0000, b"NULL", -1, b"NULL", -1, CSTR_EQ, 0), // NORM_LINGUISTIC_CASING
+        (8, b"NULL", -1, b"NULL", -1, 0, ERROR_INVALID_FLAGS), // SORT_DIGITSASNUMBERS
+    ];
+    for (i, &(flags, a, la, b, lb, want, le)) in rows.iter().enumerate() {
+        set_last_error(0xdeadbeef);
+        let got = cmp_a(&mut ctx, d, flags, a, la, b, lb);
+        assert_eq!(got, want, "row {i}");
+        assert_eq!(
+            last_error(),
+            if got != 0 { 0xdeadbeef } else { le },
+            "row {i}"
+        );
+    }
+}
+
+/// locale.c test_CompareStringA 1913-2034, the en-US and default-locale checks (the French
+/// rows run with fr-FR's LCID, which Wine sorts with the default sort as well; the Polish
+/// rows need code page 1250, which winapi doesn't model: left out).
+#[test]
+fn compare_string_a() {
+    let mut ctx = context();
+    let fr = 0x40c;
+    let us = 0x409;
+    let sd = LOCALE_SYSTEM_DEFAULT;
+    let ud = LOCALE_USER_DEFAULT;
+    const IC: u32 = 1; // NORM_IGNORECASE
+    const SS: u32 = 0x1000; // SORT_STRINGSORT
+    #[rustfmt::skip]
+    let rows: &[(u32, u32, &[u8], i32, &[u8], i32, i32)] = &[
+        (fr, IC, b"Salut", -1, b"Salute", -1, CSTR_LESS),
+        (fr, IC, b"Salut", -1, b"SaLuT", -1, CSTR_EQ),
+        (fr, IC, b"Salut", -1, b"hola", -1, CSTR_GREATER),
+        (fr, IC, b"haha", -1, b"hoho", -1, CSTR_LESS),
+        (us, IC, b"haha", -1, b"hoho", -1, CSTR_LESS),
+        (us, IC, b"haha", -1, b"hoho", 0, CSTR_GREATER),
+        (us, IC, b"Salut", 5, b"saLuT", -1, CSTR_EQ),
+        (sd, 0, b"'o", -1, b"-o", -1, CSTR_LESS),
+        (sd, SS, b"'o", -1, b"-o", -1, CSTR_LESS),
+        (sd, 0, b"'", -1, b"-", -1, CSTR_LESS),
+        (sd, SS, b"'", -1, b"-", -1, CSTR_LESS),
+        (sd, 0, b"`o", -1, b"/m", -1, CSTR_GREATER),
+        (sd, 0, b"/m", -1, b"`o", -1, CSTR_LESS),
+        (sd, SS, b"`o", -1, b"/m", -1, CSTR_GREATER),
+        (sd, SS, b"/m", -1, b"`o", -1, CSTR_LESS),
+        (sd, 0, b"`o", -1, b"-m", -1, CSTR_LESS),
+        (sd, 0, b"-m", -1, b"`o", -1, CSTR_GREATER),
+        (sd, SS, b"`o", -1, b"-m", -1, CSTR_GREATER),
+        (sd, SS, b"-m", -1, b"`o", -1, CSTR_LESS),
+        (us, 0, b"a\0b", -1, b"a", -1, CSTR_EQ),
+        (us, IC | 0x4000_0000, b"#", -1, b".", -1, CSTR_LESS),
+        (us, IC, b"_", -1, b".", -1, CSTR_GREATER),
+        // ABC_EE / ABC_FF (code page 1252, not UTF-8)
+        (ud, 0, b"ABC\0\xee", 3, b"ABC\0\xff", 3, CSTR_EQ),
+        (ud, 0, b"ABC\0\xee", 5, b"ABC\0\xff", 3, CSTR_GREATER),
+        (ud, 0, b"ABC\0\xee", 3, b"ABC\0\xff", 5, CSTR_LESS),
+        (ud, 0, b"ABC\0\xee", 5, b"ABC\0\xff", 5, CSTR_LESS),
+        (ud, 0, b"ABC\0\xff", 5, b"ABC\0\xee", 5, CSTR_GREATER),
+    ];
+    for (i, &(lcid, flags, a, la, b, lb, want)) in rows.iter().enumerate() {
+        assert_eq!(cmp_a(&mut ctx, lcid, flags, a, la, b, lb), want, "row {i}");
+    }
+    // "WinXP handles embedded NULLs differently": LESS_THAN or EQUAL.
+    let r = cmp_a(&mut ctx, ud, 0, b"aLuZkUtZ", 8, b"aLuZkUtZ\0A", 10);
+    assert!(r == CSTR_LESS || r == CSTR_EQ);
+    let r = cmp_a(&mut ctx, ud, 0, b"aLu\0ZkUtZ", 8, b"aLu\0ZkUtZ\0A", 10);
+    assert!(r == CSTR_LESS || r == CSTR_EQ);
+    // "a\0b" (4) vs "a" (2): EQUAL, or GREATER_THAN (win2k).
+    let r = cmp_a(&mut ctx, us, 0, b"a\0b", 4, b"a", 2);
+    assert!(r == CSTR_EQ || r == CSTR_GREATER);
+    assert_ne!(cmp_a(&mut ctx, us, 0, b"\x02", 2, b"\x01", 2), CSTR_EQ);
+    // 256 'a's against themselves: EQUAL, the last error untouched.
+    let a = [b'a'; 256];
+    set_last_error(0xdeadbeef);
+    assert_eq!(cmp_a(&mut ctx, us, 0, &a, 256, &a, 256), CSTR_EQ);
+    assert_eq!(last_error(), 0xdeadbeef);
+}
+
+/// locale.c test_CompareStringA 1960-1970 and 1991-1992: lstrcmpA/lstrcmpiA.
+#[test]
+fn lstrcmp_a() {
+    let mut ctx = context();
+    put_a(&mut ctx, 0x4000, b"\0");
+    put_a(&mut ctx, 0x4100, b"\0");
+    let p = Ptr::<u8>::new;
+    assert_eq!(lstrcmpA(&mut ctx, p(0x4000), p(0x4100)), 0);
+    assert_eq!(lstrcmpA(&mut ctx, p(0), p(0)), 0);
+    assert_eq!(lstrcmpA(&mut ctx, p(0x4000), p(0)), 1);
+    assert_eq!(lstrcmpA(&mut ctx, p(0), p(0x4000)), -1);
+    put_a(&mut ctx, 0x4200, b"#\0");
+    put_a(&mut ctx, 0x4300, b".\0");
+    assert_eq!(lstrcmpiA(&mut ctx, p(0x4200), p(0x4300)), -1);
+}
+
+/// tools/wineprobe/kernel32_comparestring.c (deusex-web): CompareStringW over every pair of
+/// 92 strings (testdata/comparestring.units: punctuation, case, accents and combining marks,
+/// ligatures and their expansions, digits, kana, hangul jamo, CJK, PUA, other scripts) for 10
+/// flag sets, and CompareStringA over every pair of single bytes 0x20-0xff for 2, recorded
+/// under Wine 12.0-rc1 by tools/wine_probe.py (testdata/comparestring.wine: its provenance
+/// lines, then '<' '=' '>' per pair).
+#[test]
+fn compare_string_wine_matrix() {
+    let mut ctx = context();
+    let units: Vec<Vec<u16>> = include_str!("testdata/comparestring.units")
+        .lines()
+        .map(|l| {
+            l.split_whitespace()
+                .map(|h| u16::from_str_radix(h, 16).unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(units.len(), 92);
+    let (pa, pb) = (0x4000u32, 0x4800u32);
+    let mut checked = 0;
+    let data = include_str!("testdata/comparestring.wine");
+    // Provenance (deusex-web tools/wine_probe.py's header): Wine 12.0-rc1, with its builtin
+    // kernelbase.dll (where CompareStringW lives) loaded.
+    let mut head = data.lines().take_while(|l| l.starts_with('#'));
+    assert_eq!(head.next(), Some("# wine: wine-12.0-rc1"));
+    assert!(
+        head.any(|l| l.starts_with("# kernelbase: ")
+            && l.contains("system32\\\\kernelbase.dll")
+            && l.ends_with(": builtin")),
+        "kernelbase.dll loaded as Wine 12's builtin"
+    );
+    for line in data.lines().filter(|l| !l.starts_with('#')) {
+        let mut f = line.splitn(3, ' ');
+        let (kind, flags, res) = (f.next().unwrap(), f.next().unwrap(), f.next().unwrap());
+        let flags = u32::from_str_radix(flags, 16).unwrap();
+        let mut res = res.bytes();
+        let want = |c: u8| match c {
+            b'<' => CSTR_LESS,
+            b'=' => CSTR_EQ,
+            b'>' => CSTR_GREATER,
+            _ => panic!("bad result {c}"),
+        };
+        if kind == "W" {
+            for a in &units {
+                for b in &units {
+                    let w = want(res.next().unwrap());
+                    put_w(&mut ctx, pa, a);
+                    put_w(&mut ctx, pb, b);
+                    let got = CompareStringW(
+                        &mut ctx,
+                        0x409,
+                        flags,
+                        Ptr::new(pa),
+                        a.len() as i32,
+                        Ptr::new(pb),
+                        b.len() as i32,
+                    );
+                    assert_eq!(got, w, "W flags {flags:x}: {a:04x?} vs {b:04x?}");
+                    checked += 1;
+                }
+            }
+        } else {
+            for i in 0x20u8..=0xff {
+                for j in 0x20u8..=0xff {
+                    let w = want(res.next().unwrap());
+                    put_a(&mut ctx, pa, &[i]);
+                    put_a(&mut ctx, pb, &[j]);
+                    let got =
+                        CompareStringA(&mut ctx, 0x409, flags, Ptr::new(pa), 1, Ptr::new(pb), 1);
+                    assert_eq!(got, w, "A flags {flags:x}: {i:02x} vs {j:02x}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(res.next().is_none());
+    }
+    assert_eq!(checked, 10 * 92 * 92 + 2 * 224 * 224);
+}

@@ -286,33 +286,6 @@ pub fn SetProcessAffinityMask(
 
 // ---- Strings and locales.
 
-/// lstrcmpA: case-sensitive, as -1, 0 or 1 (byte order; the word sort of CompareString is not
-/// modelled).
-#[win32_derive::dllexport]
-pub fn lstrcmpA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i32 {
-    let a = ctx.memory.read_cstr(lpString1.addr);
-    let b = ctx.memory.read_cstr(lpString2.addr);
-    a.cmp(&b) as i32
-}
-
-// Wine: dlls/kernelbase/string.c lstrcmpW (CompareStringW in the thread's locale; here an
-// ordinal compare: faked)
-#[win32_derive::dllexport]
-pub fn lstrcmpW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> i32 {
-    crate::faked::faked!(
-        "kernel32",
-        "lstrcmpW: an ordinal compare, not CompareStringW's word sort"
-    );
-    let read = |p: u32| {
-        (0..0x8000_0000u32)
-            .map_while(|i| p.checked_add(i.wrapping_mul(2)))
-            .map(|a| ctx.memory.read::<u16>(a))
-            .take_while(|&c| c != 0)
-            .collect::<Vec<u16>>()
-    };
-    read(lpString1.addr).cmp(&read(lpString2.addr)) as i32
-}
-
 #[win32_derive::dllexport]
 pub fn GetStringTypeExA(
     ctx: &mut Context,
@@ -472,6 +445,6 @@ mod edge_tests {
         assert!(!WriteConsoleA(&mut ctx, 0, end - 4, 100, 0, 0));
         assert!(WriteConsoleA(&mut ctx, 0, 0x2000, 4, 0, 0));
         ctx.memory.write::<u16>(0x2000, 0);
-        let _ = lstrcmpW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2000));
+        let _ = crate::kernel32::lstrcmpW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2000));
     }
 }
