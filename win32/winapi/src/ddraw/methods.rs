@@ -225,6 +225,10 @@ pub fn get_fourcc_codes(ctx: &mut Context, this: u32, count: u32, _codes: u32) -
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
+    crate::faked::faked!(
+        "ddraw",
+        "IDirectDraw::GetFourCCCodes lists no FourCC formats (Wine lists those wined3d can make textures of)"
+    );
     if count != 0 && !put_u32(ctx, "IDirectDraw::GetFourCCCodes", count, 0) {
         return DD::ERR_INVALIDPARAMS;
     }
