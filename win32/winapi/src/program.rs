@@ -142,7 +142,7 @@ fn place_image(ctx: &mut Context, data: &'static ModuleData) -> bool {
             log::info!(
                 "{}: image placed from {path} ({len} bytes, {:.0} ms)",
                 data.name,
-                (host::host().time_ns() - begin) as f64 / 1e6
+                host::host().time_ns().saturating_sub(begin) as f64 / 1e6
             );
             // Its code sections, now that its headers are there (at startup they weren't:
             // register_modules skipped it).
@@ -194,7 +194,8 @@ fn ensure_init(ctx: &mut Context, data: &'static ModuleData, at_start: bool) -> 
         );
     }
     {
-        let mut mods = MODULES.lock().unwrap();
+        // A poisoned lock: a panic elsewhere held it; the list itself is still whole.
+        let mut mods = MODULES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m) = mods.iter_mut().find(|m| std::ptr::eq(m.data, data)) else {
             return true;
         };
