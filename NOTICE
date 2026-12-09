@@ -24,7 +24,7 @@ Wine (https://www.winehq.org), version 12.0-rc1:
 GNU Lesser General Public License 2.1 or later (LICENSES/LGPL-2.1-or-later.txt).
 Copyright lines of the Wine files each one derives from are at its top.
   win32/winapi/src/d3dx9_27/: fx.rs, values.rs, preshader.rs, shader.rs,
-    pixel.rs, math.rs, effect.rs (ports); image.rs, surface.rs, texture.rs
+    ctab.rs, pixel.rs, math.rs, effect.rs (ports); image.rs, surface.rs, texture.rs
     (in part); image_test_data.rs, surface_test_data.rs, shader_test_data.rs,
     math_tests.rs, shader_tests.rs (Wine's test data); image_tests.rs,
     surface_tests.rs, texture_tests.rs (Wine's case tables, in part)

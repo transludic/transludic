@@ -303,7 +303,7 @@ pub mod ID3DXFont {
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
         note("ID3DXFont::QueryInterface");
-        query(ctx, this, riid, out, &[IID_ID3DXFONT], AddRef)
+        query(ctx, this, riid, out, &[IID_ID3DXFONT], AddRef, true)
     }
 
     /// ULONG ()
