@@ -224,6 +224,7 @@ fn module_handle(name: Option<String>) -> HMODULE {
         return kernel32.image_base;
     };
     if let Some(data) = crate::program::find_by_name(&name) {
+        // (GetModuleHandleA/W asked program::loaded_handle first, waiting on the loader lock.)
         return if crate::program::is_loaded(data) {
             data.base
         } else {
@@ -239,19 +240,28 @@ fn module_handle(name: Option<String>) -> HMODULE {
     }
 }
 
+// Wine: dlls/kernelbase/loader.c GetModuleHandleW (GetModuleHandleExW: LdrGetDllHandle, which waits on
+// the loader lock: program::loaded_handle).
+// provenance: wine-informed dlls/kernelbase/loader.c GetModuleHandleW
 #[win32_derive::dllexport]
 pub fn GetModuleHandleW(ctx: &mut Context, lpModuleName: Ptr<u16>) -> HMODULE {
     let name =
         (lpModuleName.addr != 0).then(|| ctx.memory.read_wstr(lpModuleName.addr).to_string_lossy());
+    if let Some(data) = name.as_deref().and_then(crate::program::find_by_name) {
+        return crate::program::loaded_handle(ctx, data).unwrap_or(0);
+    }
     module_handle(name)
 }
 
+// Wine: dlls/kernelbase/loader.c GetModuleHandleA (GetModuleHandleExW: LdrGetDllHandle, which waits on
+// the loader lock: program::loaded_handle).
+// provenance: wine-informed dlls/kernelbase/loader.c GetModuleHandleA
 #[win32_derive::dllexport]
 pub fn GetModuleHandleA(ctx: &mut Context, lpModuleName: Ptr<u8>) -> HMODULE {
     if lpModuleName.addr != 0 {
         let name = ctx.memory.read_str(lpModuleName.addr);
-        if crate::program::find_by_name(&name).is_some() {
-            return module_handle(Some(name));
+        if let Some(data) = crate::program::find_by_name(&name) {
+            return crate::program::loaded_handle(ctx, data).unwrap_or(0);
         }
     }
     let kernel32 = lock();

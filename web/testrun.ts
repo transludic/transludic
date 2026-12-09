@@ -74,6 +74,9 @@ const FAKED_MS = 30000;
 export class TestRun {
   readonly failures: Failure[] = [];
   readonly interpEntries: Record<string, unknown>[] = [];
+  /** DLLs of the program that didn't load (load_failure reports). */
+  readonly loadFailures: Record<string, unknown>[] = [];
+  private readonly loadFailureKeys = new Set<string>();
   private regions: Region[] | undefined;
   private readonly faked = new Map<string, Faked>();
   private fakedChanged = false;
@@ -88,6 +91,7 @@ export class TestRun {
     const g = globalThis as any;
     g.theseusFailures = this.failures;
     g.theseusInterpEntries = this.interpEntries;
+    g.theseusLoadFailures = this.loadFailures;
     g.theseusMemoryMB = () => this.checkMemory();
     g.theseusCoverage = () => this.coverage();
     g.theseusFinish = () => this.finish();
@@ -110,6 +114,20 @@ export class TestRun {
     else if (kind === "fail") this.fail(data);
     else if (kind === "interp") this.interp(data);
     else if (kind === "faked") this.fakedReport(data);
+    else if (kind === "load_failure") this.loadFailure(data);
+  }
+
+  /** A DLL of the program that didn't load (winapi program.rs report_failure): its image
+   * missing, an import failed, or its DllMain said FALSE. Logged, and sent to telemetry. */
+  private loadFailure(data: any): void {
+    // Once per module and reason: a game retrying a missing DLL every frame repeats it.
+    const key = `${data.module}\u0000${data.why}`;
+    if (this.loadFailureKeys.has(key)) return;
+    this.loadFailureKeys.add(key);
+    const entry = { ...data, kind: "load-failure", exe: this.exe, t: Math.round(performance.now()) };
+    this.loadFailures.push(entry);
+    console.warn(`THESEUS_LOAD_FAILURE ${JSON.stringify(entry)}`);
+    this.telemetry?.sample(entry, true);
   }
 
   /** A faked feature's count (sent at its 1st, 2nd, 4th... hit): see the top of the file. */
