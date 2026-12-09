@@ -519,6 +519,67 @@ mod tests {
         assert_eq!(split_stem("System/Engine.dll").as_deref(), Some("engine"));
     }
 
+    /// A DLL whose image isn't in the binary (runtime split_image): absent until it's loaded,
+    /// placed by LoadLibrary from its file before anything else; without the file LoadLibrary
+    /// fails and the module stays unloaded (and a later LoadLibrary tries again).
+    #[test]
+    fn split_image_placed_at_load() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::split_image_placed_at_load"),
+            || {
+                static SECTIONS: [(u32, u32); 2] = [(0xa000, 4), (0xb000, 2)];
+                static DLL: ModuleData = ModuleData {
+                    name: "Soft.dll",
+                    path: "C:\\Soft.dll",
+                    base: 0xa000,
+                    size: 0x2000,
+                    entry: 0,
+                    is_dll: true,
+                    exports: &[],
+                    ordinals: &[],
+                    imports: &[],
+                    resources: 0..0,
+                    blocks: &[],
+                    funcs: &[],
+                    init: |_, _, _| runtime::split_image(0xa000, &SECTIONS),
+                };
+                let dir =
+                    std::env::temp_dir().join(format!("theseus-split-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                unsafe { std::env::set_var("THESEUS_SPLIT_DIR", &dir) };
+                let mut ctx = crate::test_util::context();
+                let mut regs = runtime::Regs::default();
+                let mut mappings = runtime::Mappings::default();
+                (DLL.init)(&mut regs, &mut ctx.memory, &mut mappings);
+                *MODULES.lock().unwrap() = vec![Module {
+                    data: &DLL,
+                    state: InitState::NotLoaded,
+                }];
+                assert!(runtime::split_image_pending(0xa000));
+                assert_eq!(ctx.memory.read::<u32>(0xa000), 0);
+                // No file: not loaded.
+                assert_eq!(load(&mut ctx, "soft.dll"), None);
+                assert!(!is_loaded(&DLL));
+                // A file of the wrong length: not loaded, nothing written.
+                std::fs::write(dir.join("soft.img"), [1, 2, 3]).unwrap();
+                assert_eq!(load(&mut ctx, "soft.dll"), None);
+                assert_eq!(ctx.memory.read::<u32>(0xa000), 0);
+                // The image: placed, the module loaded.
+                std::fs::write(dir.join("soft.img"), [1, 2, 3, 4, 5, 6]).unwrap();
+                assert_eq!(load(&mut ctx, "soft.dll"), Some(0xa000));
+                assert!(is_loaded(&DLL));
+                assert_eq!(ctx.memory.read::<u32>(0xa000), 0x0403_0201);
+                assert_eq!(ctx.memory.read::<u16>(0xb000), 0x0605);
+                assert!(!runtime::split_image_pending(0xa000));
+                // Loaded again: not placed again (its .data may have changed since).
+                ctx.memory.write::<u32>(0xa000, 7);
+                assert_eq!(load(&mut ctx, "soft.dll"), Some(0xa000));
+                assert_eq!(ctx.memory.read::<u32>(0xa000), 7);
+                let _ = std::fs::remove_dir_all(&dir);
+            },
+        );
+    }
+
     #[test]
     fn names() {
         assert_eq!(normalize("C:\\System\\DeusEx.dll"), "deusex.dll");

@@ -146,14 +146,22 @@ for package in $packages; do
         echo "build-wasm.sh: no $package in WASM_WORKSPACE=$WASM_WORKSPACE" >&2
         exit 1
     fi
-    # The DLLs whose image is split out (split_images): only with the program's own workspace,
-    # where their data/split.img is (tc writes it); WASM_SPLIT=0 keeps them in.
+    # The DLLs whose image is split out (split_images): their crates' data/split.img (tc writes
+    # it), beside the program's crate in its own workspace, else the root workspace's member of
+    # that name; WASM_SPLIT=0 keeps them in.
     images=(); image_features=()
-    if (( ${#found[@]} == 1 )) && [[ "${WASM_SPLIT:-}" != 0 ]]; then
+    if [[ "${WASM_SPLIT:-}" != 0 ]]; then
         for stem in $(split_images $file); do
-            img=${found[0]%/Cargo.toml}/$stem/data/split.img
+            crate=${file%_prog}_$stem
+            if (( ${#found[@]} == 1 )); then
+                dir=${found[0]%/Cargo.toml}/$stem
+            else
+                dir=$(sed -n '/^members = \[/,/^\]/s/^ *"\([^"]*\)",*$/\1/p' Cargo.toml |
+                      while read -r m; do grep -qs "^name = \"$crate\"" "$m/Cargo.toml" && echo "$m"; done | head -1)
+            fi
+            img=$dir/data/split.img
             [[ -f $img ]] || { echo "build-wasm.sh: $file: no $img (translate with this tc)" >&2; exit 1; }
-            images+=("$stem=$img"); image_features+=(-F "${file%_prog}_$stem/split_image")
+            images+=("$stem=$img"); image_features+=(-F "$crate/split_image")
         done
     fi
     RUSTFLAGS="$RUSTFLAGS $remap" CARGO_TARGET_DIR=$(realpath -m "$target_dir") \
