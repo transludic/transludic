@@ -1,4 +1,5 @@
 //! Display modes: the window is the display, so report a few modes and accept any change.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case, unused_variables)]
 

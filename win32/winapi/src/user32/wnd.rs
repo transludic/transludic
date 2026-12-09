@@ -5,6 +5,7 @@
 //! Only one window is shown on the host: the first top-level window created gets the host
 //! window (see window.rs; GetDC, painting and input all go to it). The others exist for the
 //! application's bookkeeping.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::collections::BTreeMap;
 

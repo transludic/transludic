@@ -1,5 +1,6 @@
 //! msimg32.dll: TransparentBlt (Wine forwards it to gdi32's GdiTransparentBlt), on winapi's
 //! GDI: memory DCs over bitmaps in guest memory.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
