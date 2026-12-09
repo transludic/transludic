@@ -6,6 +6,7 @@
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! Direct3D 9: the device front end. It keeps Direct3D's state and resources and hands
 //! drawing to the GL backend (backend.rs: GLES 3 natively, WebGL2 in the browser, on
@@ -750,6 +751,7 @@ fn flag_render_state(state: u32, value: u32) {
     }
 }
 
+// provenance: wine-data/fact dlls/wined3d/stateblock.c init_default_render_states (2178-2316), init_default_texture_state (2318-2337), init_default_sampler_states (2339-2365) (borderline: see plans/PROVENANCE_INVENTORY.md)
 pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
     let f = |v: f32| v.to_bits();
     let mut r = vec![0u32; 256];
@@ -1656,6 +1658,7 @@ fn com_release(ctx: &mut Context, obj: u32) {
     com_call(ctx, obj, true);
 }
 
+// provenance: wine-informed include/wine/wined3d.h wined3d_private_store_set_private_data (lines 2710-2740) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// SetPrivateData of any resource: `data_size` bytes from `data` under the GUID, or with
 /// D3DSPD_IUNKNOWN the pointer `data` itself, holding a reference to it. A failing call leaves
 /// what was there.
@@ -1698,6 +1701,7 @@ fn set_private_data(
     S_OK
 }
 
+// provenance: wine-port dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data (lines 307-343) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// GetPrivateData: the entry's size through `size`; its bytes too when `data` isn't null and
 /// they fit (D3DERR_MOREDATA if not), an IUnknown with one more reference.
 // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
@@ -3910,6 +3914,7 @@ pub mod IDirect3DDevice9 {
         ctx.memory.write(pMaterial, m);
         S_OK
     }
+// provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_light (lines 2090-2125) (borderline: see plans/PROVENANCE_INVENTORY.md)
 
     /// HRESULT (DWORD index; const D3DLIGHT9 *light)
     #[win32_derive::dllexport]

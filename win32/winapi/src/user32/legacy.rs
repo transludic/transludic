@@ -1,6 +1,7 @@
 //! user32 functions statically linked MFC and Win32 start-up code reach (Prey's engine, whose
 //! id Tech 4 tools link MFC): rectangle helpers, hooks (accepted, never called), redraws and
 //! window queries answered for the one window there is.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 

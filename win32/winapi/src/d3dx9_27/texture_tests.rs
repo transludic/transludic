@@ -96,6 +96,7 @@ fn words(b: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/core.c test_ID3DXBuffer (line 76) (LGPL-2.1-or-later)
 /// D3DXCreateBuffer (core.c test_ID3DXBuffer).
 #[test]
 fn create_buffer() {
@@ -113,6 +114,7 @@ fn create_buffer() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXCheckTextureRequirements (lines 327-~520) (LGPL-2.1-or-later)
 /// test_D3DXCheckTextureRequirements (no POW2 cap, as winapi's d3d9).
 #[test]
 fn texture_requirements() {
@@ -231,6 +233,7 @@ fn texture_requirements() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXFilterTexture (lines 1075-1400) (LGPL-2.1-or-later)
 /// test_D3DXFilterTexture: the arguments, pools, cube and volume textures, filter values.
 #[test]
 fn filter_texture() {
@@ -319,6 +322,7 @@ fn filter_texture() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXFillTexture/fillfunc (lines 1401-1650) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// test_D3DXFillTexture through the export: a stdcall LPD3DXFILL2D (test_util's CALLBACK_4)
 /// gets each texel's centre and size, and its colour lands in the level's format.
 #[test]
@@ -377,6 +381,7 @@ fn create_from(c: &mut Context, data: &[u8], len: usize) -> u32 {
     D3DXCreateTextureFromFileInMemory(c, DEV, FILE, len as u32, OUT)
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXCreateTextureFromFileInMemory/Ex (lines 1971-2696) (LGPL-2.1-or-later)
 /// test_D3DXCreateTextureFromFileInMemory and Ex: DDS (all levels), a cube map's first face, the
 /// size and format defaults, the colour-key alpha format, D3DX_DEFAULT's power of two.
 #[test]
@@ -545,6 +550,7 @@ fn texture_from_file() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXCreateCubeTextureFromFileInMemory (lines 2697-2989) (LGPL-2.1-or-later)
 /// test_D3DXCreateCubeTextureFromFileInMemory(Ex), and a bfme2/supcom-style DXT1 cube map with
 /// a full mip chain: each face's levels are the file's.
 #[test]
@@ -674,6 +680,7 @@ fn cube_texture_from_file() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXCreateVolumeTextureFromFileInMemory (lines 2990-~3100) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// test_D3DXCreateVolumeTextureFromFileInMemory and D3DXCreateVolumeTexture; a 24-bit 4x4x4
 /// volume DDS's pixels.
 #[test]
@@ -782,6 +789,7 @@ fn volume_texture_from_file() {
     );
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/volume.c test_D3DXLoadVolumeFromFileInMemory (lines 213-~300) (LGPL-2.1-or-later)
 /// test_D3DXLoadVolumeFromFileInMemory: the arguments and source boxes; a 2D DDS into a
 /// volume with each filter value.
 #[test]
@@ -935,6 +943,7 @@ fn load_surface_from_surface() {
     );
 }
 
+// provenance: wine-informed dlls/d3dx9_36/tests/texture.c test_D3DXSaveTextureToFileInMemory (lines 3483-...) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// test_D3DXSaveTextureToFileInMemory's DDS checks: a texture's levels, a cube map's faces and
 /// a volume, each read back by D3DXGetImageInfoFromFileInMemory and reloaded byte for byte;
 /// D3DXSaveSurfaceToFileInMemory into an ID3DXBuffer; D3DXSaveTextureToFileA and

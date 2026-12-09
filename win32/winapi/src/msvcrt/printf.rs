@@ -441,6 +441,7 @@ pub fn format(
     Ok(out)
 }
 
+// provenance: other-BSD-3-Clause FreeBSD libc (freebsd-ltp/fbsd-src/lib/libc) stdio/vfprintf.c __vfprintf, the 'number:' label (within lines 302-1088) (BSD-3-Clause)
 /// An integer conversion's digits. ``... diouXx conversions ... if a precision is specified,
 /// the 0 flag will be ignored.'' ``The result of converting a zero value with an explicit
 /// precision of zero is no characters.'' Defect Report #151: "%#.0o" prints 0.
@@ -533,6 +534,7 @@ fn round_digits(mut digits: Vec<u8>, mut expt: i32, keep: i32) -> (Vec<u8>, i32)
     (digits, expt)
 }
 
+// provenance: other-BSD-3-Clause FreeBSD libc (freebsd-ltp/fbsd-src/lib/libc) stdio/vfprintf.c __vfprintf fp_begin/fp_common and the float output (e.g. 'Make %[gG] smell like %[fF]' at line 784) (BSD-3-Clause)
 /// %e %f %g %a of v (its sign is the caller's): vfprintf.c's "fp_begin"/"fp_common" and its
 /// digit layout, on msvcrt's digits.
 fn float(v: f64, ch: u8, prec: i32, alt: bool) -> Vec<u16> {

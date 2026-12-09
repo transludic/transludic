@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/format_msg.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/format_msg.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["ArgSource", "get", "array_at", "add_format", "format_into", "format_message", "get_message", "FormatMessageA", "FormatMessageW"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/ntdll/rtlstr.c", "wine-12.0-rc1 dlls/kernelbase/locale.c"]
+introduced_by = ["7f1d4835"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; judgement: Wine ntdll/rtlstr.c kernelbase/locale.c LGPL"

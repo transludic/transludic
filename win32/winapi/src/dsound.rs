@@ -9,6 +9,7 @@
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! DirectSound, backed by a software mixer.
 //!
@@ -131,6 +132,7 @@ pub(crate) const DS3DMODE_HEADRELATIVE: u32 = 1;
 #[allow(dead_code)] // (tests)
 pub(crate) const DS3DMODE_DISABLE: u32 = 2;
 
+// provenance-begin: wine-data/fact dlls/dsound/sound3d.c / include/dsound.h DS3D_DEFAULT* constants (borderline: see plans/PROVENANCE_INVENTORY.md)
 impl Default for Params3d {
     fn default() -> Self {
         Params3d {
@@ -171,6 +173,7 @@ impl Default for Listener3d {
         }
     }
 }
+// provenance-end
 
 /// A 3D buffer's parameters: in effect, and set with DS3D_DEFERRED for the listener's
 /// CommitDeferredSettings.
@@ -180,6 +183,7 @@ struct Buffer3d {
     pending: Option<Params3d>,
 }
 
+// provenance-begin: wine-port dlls/dsound/sound3d.c VectorBetweenTwoPoints, ScalarProduct, VectorProduct (lines 62-97, 137-153) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -195,7 +199,9 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
         a[0] * b[1] - a[1] * b[0],
     ]
 }
+// provenance-end
 
+// provenance: wine-port dlls/dsound/sound3d.c AngleBetweenVectorsRad (lines 108-129) (LGPL-2.1-or-later)
 fn angle(a: [f32; 3], b: [f32; 3]) -> f32 {
     let m = (dot(a, a) * dot(b, b)).sqrt();
     if m == 0.0 {
@@ -1216,6 +1222,7 @@ pub fn DirectSoundCreate(ctx: &mut Context, lpGuid: u32, ppDS: u32, pUnkOuter: u
     DS_OK
 }
 
+// provenance: wine-data include/dsound.h DSDEVID_WinePlayback (line 123) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The one playback device's GUID (what GetDeviceID gives for DSDEVID_DefaultPlayback, and
 /// DirectSoundEnumerate reports), and the capture device's (last byte 0xff).
 pub(crate) const PLAYBACK_DEVICE: [u8; 16] = [
@@ -1717,6 +1724,7 @@ pub mod IDirectSound {
         DS_OK
     }
 
+    // provenance: wine-data dlls/dsound/dsound.c DirectSoundDevice_Create (lines 294-313), IDirectSound8Impl_GetCaps (lines 730-760) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     // Wine: dlls/dsound/dsound.c IDirectSound8Impl_GetCaps, with the caps DirectSoundDevice_Create
     // sets: a software mixer (every format, continuous rate, "certified"), one primary buffer,
     // one hardware mixing buffer at most and none free, no hardware 3D buffers or memory.

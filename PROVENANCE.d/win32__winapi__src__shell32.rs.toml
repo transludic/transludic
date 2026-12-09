@@ -1,0 +1,13 @@
+# win32/winapi/src/shell32.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/shell32.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["folder_tests::flag_create_makes_the_folder"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/shell32/tests/shellpath.c (CSIDL_FLAG_CREATE check)"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""
+pending = "mutants-fixes"

@@ -1,0 +1,12 @@
+# win32/winapi/src/d3dx9_27/dxt.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dx9_27/dxt.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "MIT AND LGPL-2.1-or-later"
+upstream = ["bcdec.h v0.96", "stb_dxt.h v1.12 (wine-12.0-rc1 dlls/d3dx9_36/, with Wine tweak)"]
+introduced_by = ["f98d524f"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; also other-MIT code; bcdec MIT/Unlicense, stb_dxt MIT/PD, via Wine"

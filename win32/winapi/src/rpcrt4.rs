@@ -1,6 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// hex2bin, parse_uuid follow Wine (found by the provenance review, issue 628 follow-up); the rest
+// is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/rpcrt4/rpcrt4_main.c:
+//   Copyright 2000 Huw D M Davies for CodeWeavers
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! rpcrt4.dll: the UUID helpers games import (UuidCreate for session ids, the string forms for
 //! saving them), each as Wine's rpcrt4_main.c. No RPC transport: the binding and NDR functions
 //! aren't here (no catalog title imports one).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -32,6 +41,7 @@ fn uuid_text(u: &[u8; 16]) -> String {
     s
 }
 
+// provenance: wine-port dlls/rpcrt4/rpcrt4_main.c hex2bin[] (lines 582-591) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine's hex2bin table: a digit's value, 0 for anything else (so '0' and a non-digit look
 /// the same, which the callers tell apart by comparing with '0').
 fn hex2bin(c: u32) -> u8 {
@@ -48,6 +58,7 @@ fn hex2bin(c: u32) -> u8 {
 /// memory order (little-endian fields, then Data4 as is).
 const TEXT_TO_UUID: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
 
+// provenance: wine-port dlls/rpcrt4/rpcrt4_main.c UuidFromStringA (lines 596-630) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// UuidFromString's parse of 36 characters (A or W), as Wine: dashes at 8, 13, 18, 23, every
 /// other character a hex digit (`s[i] > 'f' || (!hex2bin[s[i]] && s[i] != '0')` rejects).
 fn parse_uuid(s: &[u32]) -> Option<[u8; 16]> {
