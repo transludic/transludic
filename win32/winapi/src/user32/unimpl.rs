@@ -124,16 +124,6 @@ pub fn GetUpdateRgn(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn GetWindowTextLengthA(_ctx: &mut Context, _a0: u32) -> u32 {
-    0x0
-}
-
-#[win32_derive::dllexport]
-pub fn GetWindowTextLengthW(_ctx: &mut Context, _a0: u32) -> u32 {
-    0x0
-}
-
-#[win32_derive::dllexport]
 pub fn IsDialogMessageA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("user32!IsDialogMessageA", 0x0u32, a0, a1)
 }
@@ -167,11 +157,6 @@ pub fn SetLayeredWindowAttributes(
 #[win32_derive::dllexport]
 pub fn SetWindowRgn(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("user32!SetWindowRgn", 0x0u32, a0, a1, a2)
-}
-
-#[win32_derive::dllexport]
-pub fn SetWindowTextW(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("user32!SetWindowTextW", 0x0u32, a0, a1)
 }
 
 #[win32_derive::dllexport]

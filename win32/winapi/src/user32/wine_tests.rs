@@ -287,7 +287,7 @@ fn dispatch_and_post() {
     });
 }
 
-/// DefWindowProc: WM_NCCREATE is TRUE, a message it doesn't handle 0 (Wine: dlls/win32u/defwnd.c
+/// DefWindowProc: WM_NCCREATE is TRUE (with a CREATESTRUCT), a message it doesn't handle 0 (Wine: dlls/win32u/defwnd.c
 /// default_window_proc), WM_PAINT validates the window: its WM_PAINT is no longer pending
 /// (BeginPaint/EndPaint; user32 tests msg.c test_paint_messages: no WM_PAINT after the window is
 /// validated).
@@ -308,7 +308,11 @@ fn def_window_proc() {
             0,
         );
         let h = HWND::from_raw(hwnd);
-        assert_eq!(DefWindowProcA(ctx, h, Err(WM_NCCREATE), 0, 0), 1);
+        // (defwnd.c:2415-2429: TRUE with a CREATESTRUCT, 0 without one.)
+        let cs = STR + 0x300;
+        ctx.memory.write::<[u32; 12]>(cs, [0; 12]);
+        assert_eq!(DefWindowProcA(ctx, h, Err(WM_NCCREATE), 0, cs), 1);
+        assert_eq!(DefWindowProcA(ctx, h, Err(WM_NCCREATE), 0, 0), 0);
         assert_eq!(DefWindowProcA(ctx, h, Err(WM_USER), 1, 2), 0);
         drain_but_paint(ctx);
         assert!(peek(ctx, 0, 0, 0, PM_NOREMOVE));
@@ -1795,5 +1799,113 @@ fn load_string() {
             ctx.memory.read::<[u16; 4]>(wbuf),
             [b'a' as u16, b'b' as u16, b'c' as u16, 0]
         );
+    });
+}
+
+/// Wine: dlls/user32/tests/win.c test_gettext (its first checks; a STATIC window's procedure is
+/// DefWindowProc's, as the test's MainWindowClass passes them on): CreateWindowEx's name is
+/// the text (WM_NCCREATE); GetWindowTextA sends one WM_GETTEXT; the desktop's text is empty
+/// (0, buffer emptied), and a count of 0 leaves the buffer alone. WM_GETTEXT copies at most
+/// count - 1 characters (dlls/win32u/defwnd.c); WM_SETTEXT changes it; GetWindowTextLength is
+/// WM_GETTEXTLENGTH (dlls/user32/win.c; wtrace: a STATIC titled "wtrace" is 6, issue 555).
+#[test]
+fn window_text() {
+    in_own_process(concat!(module_path!(), "::window_text"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        let mk = |ctx: &mut Context, class: &str, name: &str| {
+            let class = cstr(ctx, STR + 0x500, class);
+            let name = cstr(ctx, STR + 0x580, name);
+            CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(class),
+                Ptr::new(name),
+                WS_POPUP,
+                0,
+                0,
+                CW::from_abi(0),
+                CW::from_abi(0),
+                HWND::null(),
+                0,
+                0x40_0000,
+                Ptr::new(0),
+            )
+        };
+        let h = mk(ctx, "static", "caption");
+        assert!(!h.is_null());
+        let buf = STR + 0x600;
+        ctx.memory.write::<[u8; 32]>(buf, [0; 32]);
+        assert_eq!(GetWindowTextA(ctx, h, buf, 32), 7);
+        assert_eq!(ctx.memory.read::<[u8; 8]>(buf), *b"caption\0");
+        assert_eq!(GetWindowTextLengthA(ctx, h), 7);
+        assert_eq!(GetWindowTextLengthW(ctx, h), 7);
+
+        let desktop = GetDesktopWindow(ctx);
+        cstr(ctx, buf, "a");
+        assert_eq!(GetWindowTextA(ctx, desktop, buf, 32), 0);
+        assert_eq!(ctx.memory.read::<u8>(buf), 0);
+        cstr(ctx, buf, "blah");
+        assert_eq!(GetWindowTextA(ctx, desktop, buf, 0), 0);
+        assert_eq!(ctx.memory.read::<[u8; 5]>(buf), *b"blah\0");
+        ctx.memory.write::<u16>(buf, 0xcc);
+        assert_eq!(GetWindowTextW(ctx, desktop, buf, 0), 0);
+        assert_eq!(ctx.memory.read::<u16>(buf), 0xcc);
+
+        // count - 1 characters and a NUL.
+        ctx.memory.write::<[u8; 8]>(buf, [0xcc; 8]);
+        assert_eq!(GetWindowTextA(ctx, h, buf, 4), 3);
+        assert_eq!(ctx.memory.read::<[u8; 5]>(buf), *b"cap\0\xcc");
+
+        let w = STR + 0x680;
+        for (i, c) in "wtrace\0".encode_utf16().enumerate() {
+            ctx.memory.write::<u16>(w + i as u32 * 2, c);
+        }
+        assert!(SetWindowTextW(ctx, h, Ptr::new(w)));
+        assert_eq!(GetWindowTextLengthA(ctx, h), 6);
+        let wbuf = STR + 0x700;
+        assert_eq!(GetWindowTextW(ctx, h, wbuf, 16), 6);
+        assert_eq!(
+            ctx.memory.read::<[u16; 7]>(wbuf),
+            [0x77, 0x74, 0x72, 0x61, 0x63, 0x65, 0]
+        );
+
+        // A program procedure (A, as the A function's) gets the WM_GETTEXT, once.
+        register(ctx, "WineGetText", 0);
+        let mine = mk(ctx, "WineGetText", "caption");
+        calls.borrow_mut().clear();
+        GetWindowTextA(ctx, mine, buf, 32);
+        let gets: Vec<_> = calls
+            .borrow()
+            .iter()
+            .filter(|c| c[1] == 0x000d)
+            .copied()
+            .collect();
+        assert_eq!(gets, [[mine.to_raw(), 0x000d, 32, buf]]);
+
+        // Not a window: 0, ERROR_INVALID_WINDOW_HANDLE.
+        set_last_error(DEADBEEF);
+        assert_eq!(GetWindowTextLengthA(ctx, HWND::from_raw(DEADBEEF)), 0);
+        assert_eq!(last_error(), ERROR_INVALID_WINDOW_HANDLE);
+    });
+}
+
+/// Wine: dlls/win32u/palette.c NtGdiSetSystemPaletteUse: a DC without RC_PALETTE (the
+/// true-color screen's: dlls/win32u/driver.c nulldrv RASTERCAPS) is SYSPAL_ERROR (0) and the use
+/// is unchanged (issue 556; wtrace: Wine on winex11 returned 0); NtGdiGetSystemPaletteUse is the
+/// stored use, SYSPAL_STATIC.
+#[test]
+fn system_palette_use() {
+    in_own_process(concat!(module_path!(), "::system_palette_use"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let hdc = GetDC(ctx, HWND::null());
+        assert!(!hdc.is_null());
+        assert_eq!(crate::gdi32::SetSystemPaletteUse(ctx, hdc, 1), 0);
+        assert_eq!(crate::gdi32::SetSystemPaletteUse(ctx, hdc, 2), 0);
+        assert_eq!(crate::gdi32::GetSystemPaletteUse(ctx, hdc), 1);
+        ReleaseDC(ctx, HWND::null(), hdc);
     });
 }

@@ -137,17 +137,32 @@ pub fn SetStretchBltMode(_ctx: &mut Context, _hdc: HDC, _mode: i32) -> i32 {
     1
 }
 
-/// SYSPAL_STATIC: the system palette keeps its 20 static colors (Smacker asks before it sets
-/// a palette).
+/// The system palette's use, process-wide (Wine keeps one SystemPaletteUse): SYSPAL_STATIC
+/// (1) at first.
+static SYSTEM_PALETTE_USE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Wine: dlls/win32u/palette.c NtGdiGetSystemPaletteUse: the stored use, whatever the DC
+/// (Smacker asks before it sets a palette).
 #[win32_derive::dllexport]
 pub fn GetSystemPaletteUse(_ctx: &mut Context, _hdc: HDC) -> u32 {
-    1
+    SYSTEM_PALETTE_USE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The display has no system palette (it is true color): the previous use, SYSPAL_STATIC.
+/// Wine: dlls/win32u/palette.c NtGdiSetSystemPaletteUse: SYSPAL_ERROR (0) for a DC without
+/// RC_PALETTE in its RASTERCAPS (the true-color display's) or an unknown use; else the
+/// previous use, and the new one is stored.
 #[win32_derive::dllexport]
-pub fn SetSystemPaletteUse(_ctx: &mut Context, _hdc: HDC, _use: u32) -> u32 {
-    1
+pub fn SetSystemPaletteUse(ctx: &mut Context, hdc: HDC, use_: u32) -> u32 {
+    const RC_PALETTE: i32 = 0x100;
+    let caps = GetDeviceCaps(ctx, hdc, Ok(GetDeviceCapsArg::RASTERCAPS));
+    if caps & RC_PALETTE == 0 {
+        return 0; // SYSPAL_ERROR
+    }
+    match use_ {
+        // SYSPAL_STATIC, SYSPAL_NOSTATIC, SYSPAL_NOSTATIC256
+        1 | 2 | 3 => SYSTEM_PALETTE_USE.swap(use_, std::sync::atomic::Ordering::Relaxed),
+        _ => 0,
+    }
 }
 
 /// The color table of the DIB section selected into a DC: its entries (biClrUsed: a DIB of 8

@@ -312,6 +312,12 @@ impl State {
         let (sw, sh) = screen();
         let (w, h) = (args.width.unwrap_or(sw), args.height.unwrap_or(sh));
         self.create_host_window(hwnd, &args.name, args.x, args.y, w, h);
+        // Its text: what DefWindowProc's WM_NCCREATE sets (Wine: dlls/win32u/defwnd.c); this
+        // path sends no WM_NCCREATE.
+        self.windows
+            .borrow_mut()
+            .texts
+            .insert(hwnd.to_raw(), args.name.encode_utf16().collect());
         stub!(hwnd)
     }
 
@@ -521,7 +527,188 @@ pub fn DefWindowProcA(
     wParam: u32,
     lParam: u32,
 ) -> u32 {
+    // (The text messages aren't WM variants: they come as Err.)
+    if let Err(raw) = msg {
+        if let Some(r) = default_text_message(ctx, hWnd.to_raw(), raw, wParam, lParam, true) {
+            return r;
+        }
+    }
     DefWindowProcW(ctx, hWnd, msg, wParam, lParam)
+}
+
+/// A string argument of a text message: ANSI (cp1252) or UTF-16, up to its NUL; None when
+/// it isn't readable guest memory (Wine's __TRY: nothing done).
+fn guest_text(ctx: &Context, addr: u32, ansi: bool) -> Option<Vec<u16>> {
+    let mut out = Vec::new();
+    let unit = if ansi { 1 } else { 2 };
+    for i in 0..0x8000u32 {
+        let at = addr.wrapping_add(i.wrapping_mul(unit));
+        let b = crate::guest::bytes(&ctx.memory, at, unit as usize)?;
+        let c = match b {
+            [a] => crate::kernel32::cp1252_to_unicode(*a),
+            [a, b] => u16::from_le_bytes([*a, *b]),
+            _ => return None,
+        };
+        if c == 0 {
+            return Some(out);
+        }
+        out.push(c);
+    }
+    Some(out)
+}
+
+fn to_ansi(text: &[u16]) -> Vec<u8> {
+    text.iter()
+        .map(|&c| crate::kernel32::unicode_to_cp1252(c).unwrap_or(b'?'))
+        .collect()
+}
+
+/// DefWindowProc's window text messages. Wine: dlls/win32u/defwnd.c default_window_proc:
+/// WM_NCCREATE sets the text from the CREATESTRUCT's lpszName (TRUE; FALSE without a
+/// CREATESTRUCT), WM_SETTEXT sets it (TRUE), WM_GETTEXTLENGTH is its length (in ANSI bytes for
+/// an A procedure: win32u_wctomb_size), WM_GETTEXT copies at most wParam - 1 characters and a
+/// NUL, its result the characters copied. None: not one of them.
+fn default_text_message(
+    ctx: &mut Context,
+    hwnd: u32,
+    msg: u32,
+    w: u32,
+    l: u32,
+    ansi: bool,
+) -> Option<u32> {
+    const WM_SETTEXT: u32 = 0x000c;
+    const WM_GETTEXT: u32 = 0x000d;
+    const WM_GETTEXTLENGTH: u32 = 0x000e;
+    const WM_NCCREATE: u32 = 0x0081;
+    let windows = &state().windows;
+    match msg {
+        WM_NCCREATE => {
+            if l == 0 {
+                return Some(0);
+            }
+            // The name CreateWindowEx decoded for this window, else the CREATESTRUCT's (a
+            // procedure passing on another window's WM_NCCREATE).
+            let pending = {
+                let mut ws = windows.borrow_mut();
+                match ws.creating_title.take() {
+                    Some((h, t)) if h == hwnd => Some(t),
+                    other => {
+                        ws.creating_title = other;
+                        None
+                    }
+                }
+            };
+            let text = pending.or_else(|| {
+                let name = ctx.memory.read::<u32>(l.wrapping_add(36));
+                if name == 0 {
+                    return None;
+                }
+                guest_text(ctx, name, ansi)
+            });
+            if let Some(text) = text {
+                windows.borrow_mut().texts.insert(hwnd, text);
+            }
+            Some(1)
+        }
+        WM_SETTEXT => {
+            let text = if l == 0 {
+                Vec::new()
+            } else {
+                match guest_text(ctx, l, ansi) {
+                    Some(t) => t,
+                    None => {
+                        crate::guest::bad_pointer("WM_SETTEXT", l);
+                        return Some(0);
+                    }
+                }
+            };
+            windows.borrow_mut().texts.insert(hwnd, text);
+            Some(1)
+        }
+        WM_GETTEXTLENGTH => {
+            let ws = windows.borrow();
+            let text = ws.texts.get(&hwnd).map(|t| t.as_slice()).unwrap_or(&[]);
+            // (cp1252: one byte a character.)
+            Some(text.len() as u32)
+        }
+        WM_GETTEXT => {
+            if w == 0 {
+                return Some(0);
+            }
+            let text = windows
+                .borrow()
+                .texts
+                .get(&hwnd)
+                .cloned()
+                .unwrap_or_default();
+            let n = text.len().min(w.saturating_sub(1) as usize);
+            let head = text.get(..n).unwrap_or(&[]);
+            let ok = if ansi {
+                let mut bytes = to_ansi(head);
+                bytes.push(0);
+                crate::guest::write_bytes(&mut ctx.memory, l, &bytes)
+            } else {
+                let mut bytes: Vec<u8> = head.iter().flat_map(|c| c.to_le_bytes()).collect();
+                bytes.extend([0, 0]);
+                crate::guest::write_bytes(&mut ctx.memory, l, &bytes)
+            };
+            if !ok {
+                crate::guest::bad_pointer("WM_GETTEXT", l);
+                return Some(0);
+            }
+            Some(n as u32)
+        }
+        _ => None,
+    }
+}
+
+/// A window text message (WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT) from user32's A or W
+/// text functions: sent to the window's procedure (Wine: dlls/user32/win.c GetWindowTextA/W,
+/// GetWindowTextLengthA/W, SetWindowTextA/W send it within the process). A procedure that is
+/// DefWindowProc (a predefined control's) answers in the caller's A/W; so does a program
+/// procedure of the caller's kind. Another one would need Wine's A/W message conversion
+/// (dlls/user32/winproc.c), not done here: DefWindowProc's answer instead (faked). Not a
+/// window: 0, ERROR_INVALID_WINDOW_HANDLE (SendMessage's).
+fn text_message(ctx: &mut Context, hwnd: HWND, msg: u32, w: u32, l: u32, ansi: bool) -> u32 {
+    let h = hwnd.to_raw();
+    if h == DESKTOP_HWND {
+        // Another process's window (Wine: NtUserInternalGetWindowText, no message): no text.
+        return 0;
+    }
+    if !super::wnd::is_window(h) {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return 0;
+    }
+    let proc_ = {
+        let ws = state().windows.borrow();
+        ws.windows.get(&h).map(|w| (w.wndproc, w.unicode))
+    };
+    let proc_ = proc_.map(|(p, unicode)| {
+        let def = p == 0
+            || ctx.try_proc_addr(super::DefWindowProcW_stdcall) == Some(p)
+            || ctx.try_proc_addr(super::DefWindowProcA_stdcall) == Some(p);
+        (def, unicode)
+    });
+    match proc_ {
+        // (A program procedure of the caller's kind: unicode for W, not for A.)
+        Some((false, unicode)) if unicode != ansi => super::wnd::send_message(ctx, h, msg, w, l),
+        Some((false, _)) => {
+            crate::faked::faked!(
+                "user32",
+                "window text message to a procedure of the other A/W kind: answered by DefWindowProc (no A/W conversion)"
+            );
+            default_text_message(ctx, h, msg, w, l, ansi).unwrap_or(0)
+        }
+        Some(_) => default_text_message(ctx, h, msg, w, l, ansi).unwrap_or(0),
+        None => {
+            // window.rs's legacy host window: its class procedure isn't called for these.
+            crate::faked::faked!(
+                "user32",
+                "window text of window.rs's host window: DefWindowProc's, its procedure not called"
+            );
+            default_text_message(ctx, h, msg, w, l, ansi).unwrap_or(0)
+        }
+    }
 }
 
 #[win32_derive::dllexport]
@@ -532,16 +719,19 @@ pub fn DefWindowProcW(
     _wParam: u32,
     _lParam: u32,
 ) -> u32 {
+    if let Err(raw) = msg {
+        if let Some(r) = default_text_message(_ctx, _hWnd.to_raw(), raw, _wParam, _lParam, false) {
+            return r;
+        }
+    }
     let msg = match msg {
         Ok(msg) => msg,
-        // WM_NCCREATE: TRUE lets creation proceed.
-        Err(0x81) => return 1,
         // WM_ERASEBKGND: Wine: dlls/win32u/defwnd.c default_window_proc fills the clip box with
         // the class background brush, TRUE if there is one.
         Err(0x14) => return erase_background(_ctx, _hWnd) as u32,
-        // Predefined controls' messages (WM_SETREDRAW, WM_GETTEXT, WM_GETTEXTLENGTH, the edit
-        // control's EM_*: Unreal's log window appends to one): the controls are empty here.
-        Err(0x0b | 0x0d | 0x0e | 0xb0..=0xda) => return 0,
+        // Predefined controls' messages (WM_SETREDRAW, the edit control's EM_*: Unreal's log
+        // window appends to one): the controls are empty here.
+        Err(0x0b | 0xb0..=0xda) => return 0,
         Err(n) => {
             log::warn!("DefWindowProc: unhandled message type {:x}", n);
             return 0;
@@ -1024,13 +1214,19 @@ fn host_size(ctx: &mut Context, window: &mut Window, w: u32, h: u32) {
 /// Not kept; logged (a program's own error and log windows say what went wrong this way).
 #[win32_derive::dllexport]
 pub fn SetWindowTextA(ctx: &mut Context, hWnd: HWND, lpString: Ptr<u8>) -> bool {
-    if lpString.addr != 0 {
-        let text = ctx.memory.read_str(lpString.addr);
+    // Wine: dlls/user32/win.c SetWindowTextA: WM_SETTEXT (a broadcast handle: FALSE,
+    // ERROR_INVALID_PARAMETER).
+    if hWnd.to_raw() == 0xffff {
+        crate::kernel32::set_last_error(87);
+        return false;
+    }
+    if let Some(text) = guest_text(ctx, lpString.addr, true).filter(|_| lpString.addr != 0) {
+        let text = String::from_utf16_lossy(&text);
         if !text.trim().is_empty() {
             log::info!("SetWindowText({:#x}): {}", hWnd.to_raw(), text.trim_end());
         }
     }
-    true
+    text_message(ctx, hWnd, 0x000c, 0, lpString.addr, true) != 0
 }
 
 /// The cursor SetCursor last set (nothing is drawn: the host shows its own).
@@ -1130,21 +1326,52 @@ pub fn ValidateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
     redraw(ctx, hWnd.to_raw(), rect, 0, RDW_VALIDATE)
 }
 
-/// Window text isn't kept: every window's is empty.
+/// Wine: dlls/user32/win.c GetWindowTextA: no buffer or a count <= 0: 0; else the buffer
+/// emptied, then WM_GETTEXT(nMaxCount, buffer).
 #[win32_derive::dllexport]
-pub fn GetWindowTextA(ctx: &mut Context, _hWnd: u32, lpString: u32, nMaxCount: i32) -> i32 {
-    if nMaxCount > 0 {
-        ctx.memory.write::<u8>(lpString, 0);
+pub fn GetWindowTextA(ctx: &mut Context, hWnd: HWND, lpString: u32, nMaxCount: i32) -> i32 {
+    if lpString == 0 || nMaxCount <= 0 {
+        return 0;
     }
-    0
+    if !crate::guest::write_bytes(&mut ctx.memory, lpString, &[0]) {
+        return 0; // (__EXCEPT_PAGE_FAULT)
+    }
+    text_message(ctx, hWnd, 0x000d, nMaxCount as u32, lpString, true) as i32
 }
 
+/// Wine: dlls/user32/win.c GetWindowTextW, as GetWindowTextA.
 #[win32_derive::dllexport]
-pub fn GetWindowTextW(ctx: &mut Context, _hWnd: u32, lpString: u32, nMaxCount: i32) -> i32 {
-    if nMaxCount > 0 {
-        ctx.memory.write::<u16>(lpString, 0);
+pub fn GetWindowTextW(ctx: &mut Context, hWnd: HWND, lpString: u32, nMaxCount: i32) -> i32 {
+    if lpString == 0 || nMaxCount <= 0 {
+        return 0;
     }
-    0
+    if !crate::guest::write_bytes(&mut ctx.memory, lpString, &[0, 0]) {
+        return 0;
+    }
+    text_message(ctx, hWnd, 0x000d, nMaxCount as u32, lpString, false) as i32
+}
+
+/// Wine: dlls/user32/win.c GetWindowTextLengthA: WM_GETTEXTLENGTH.
+#[win32_derive::dllexport]
+pub fn GetWindowTextLengthA(ctx: &mut Context, hWnd: HWND) -> i32 {
+    text_message(ctx, hWnd, 0x000e, 0, 0, true) as i32
+}
+
+/// Wine: dlls/user32/win.c GetWindowTextLengthW: WM_GETTEXTLENGTH.
+#[win32_derive::dllexport]
+pub fn GetWindowTextLengthW(ctx: &mut Context, hWnd: HWND) -> i32 {
+    text_message(ctx, hWnd, 0x000e, 0, 0, false) as i32
+}
+
+/// Wine: dlls/user32/win.c SetWindowTextW: WM_SETTEXT (a broadcast handle: FALSE,
+/// ERROR_INVALID_PARAMETER).
+#[win32_derive::dllexport]
+pub fn SetWindowTextW(ctx: &mut Context, hWnd: HWND, lpString: Ptr<u16>) -> bool {
+    if hWnd.to_raw() == 0xffff {
+        crate::kernel32::set_last_error(87);
+        return false;
+    }
+    text_message(ctx, hWnd, 0x000c, 0, lpString.addr, false) != 0
 }
 
 /// MsgWaitForMultipleObjects with MWMO_* flags: MWMO_WAITALL (1) waits for all the handles,

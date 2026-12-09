@@ -72,6 +72,12 @@ pub struct Windows {
     pub props: BTreeMap<(u32, u16), u32>,
     /// Each window's update region and paint flags (paint.rs).
     pub updates: super::paint::Updates,
+    /// Each window's text (Wine's WND text, UTF-16): set by DefWindowProc's WM_NCCREATE and
+    /// WM_SETTEXT, read by its WM_GETTEXT/WM_GETTEXTLENGTH.
+    pub texts: BTreeMap<u32, Vec<u16>>,
+    /// The window CreateWindowEx is creating and its name, decoded as the call gave it (A or
+    /// W): DefWindowProc's WM_NCCREATE takes it, whichever of A/W the procedure is.
+    pub creating_title: Option<(u32, Vec<u16>)>,
 }
 
 const WS_CHILD: u32 = 0x4000_0000;
@@ -485,6 +491,9 @@ pub fn create_window_ex(
     }
 
     // CREATESTRUCT on the guest stack, for WM_NCCREATE and WM_CREATE.
+    if name != 0 {
+        state().windows.borrow_mut().creating_title = Some((hwnd, title.encode_utf16().collect()));
+    }
     let saved_esp = ctx.cpu.regs.esp;
     let cs = (saved_esp - 0x40) & !0xf;
     ctx.cpu.regs.esp = cs;
@@ -497,8 +506,9 @@ pub fn create_window_ex(
     {
         ctx.memory.write::<u32>(cs + 4 * i as u32, *v);
     }
-    let ok = send_message(ctx, hwnd, WM_NCCREATE, 0, cs) != 0
-        && send_message(ctx, hwnd, WM_CREATE, 0, cs) != u32::MAX;
+    let ok = send_message(ctx, hwnd, WM_NCCREATE, 0, cs) != 0;
+    state().windows.borrow_mut().creating_title = None;
+    let ok = ok && send_message(ctx, hwnd, WM_CREATE, 0, cs) != u32::MAX;
     ctx.cpu.regs.esp = saved_esp;
     if !ok {
         log::warn!("CreateWindowEx: creation refused by the window procedure");
@@ -548,6 +558,7 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
         ws.focus = None;
     }
     ws.last_active.remove(&hwnd);
+    ws.texts.remove(&hwnd);
     drop(ws);
     super::paint::forget(hwnd);
     true
