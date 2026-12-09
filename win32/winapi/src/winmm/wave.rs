@@ -27,6 +27,7 @@ pub struct State {
     reset: std::sync::Arc<(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU32)>,
 }
 
+// provenance: wine-informed dlls/winmm/waveform.c waveOutGetID, waveOutClose, waveOutReset/WINMM_Reset, waveOutSetVolume (LGPL-2.1-or-later)
 /// The one handle waveOutOpen gives.
 const HWO: u32 = 1;
 
@@ -679,6 +680,7 @@ mod tests {
 }
 
 #[cfg(test)]
+// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs) (LGPL-2.1-or-later)
 mod handle_tests {
     use super::*;
     use crate::test_util::{context, in_own_process};

@@ -142,6 +142,7 @@ fn ensure_buffer(ctx: &mut Context, hmmio: u32) -> Option<(u32, u32, u32)> {
     Some((addr, pos, len))
 }
 
+// provenance: wine-informed dlls/winmm/mci.c mciSendCommandA, MCI_SendCommand (LGPL-2.1-or-later)
 /// mciSendCommandA: no MCI device can be opened here (no CD audio, sequencer, AVI or wave
 /// drivers), so it answers as Wine does when the device's driver won't load: MCI_OPEN is
 /// MCIERR_CANNOT_LOAD_DRIVER (MCIERR_NULL_PARAMETER_BLOCK without parameters), a command to a

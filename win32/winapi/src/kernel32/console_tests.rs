@@ -5,6 +5,7 @@
 
 use super::*;
 
+// provenance: clean tools/wineprobe/kernel32_console.c (Wine 12 run outputs) (LGPL-2.1-or-later)
 const PROBE: &str = include_str!("console_wine_probe.txt");
 
 fn probe(name: &str) -> &'static str {

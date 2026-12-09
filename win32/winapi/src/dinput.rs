@@ -682,6 +682,7 @@ pub mod IDirectInputDevice {
         hr
     }
 
+    // provenance: wine-informed dlls/dinput/device.c dinput_device_Unacquire (LGPL-2.1-or-later)
     // Wine: dlls/dinput/device.c dinput_device_Unacquire (a device that isn't acquired:
     // DI_NOEFFECT; tests/device8.c test_sys_mouse checks it before the first Acquire)
     #[win32_derive::dllexport]
@@ -697,6 +698,7 @@ pub mod IDirectInputDevice {
     }
 
     #[cfg(test)]
+    // provenance: wine-data dlls/dinput/tests/device8.c test_sys_mouse (its Acquire/Unacquire checks) (LGPL-2.1-or-later)
     mod acquire_tests {
         //! IDirectInputDevice::Acquire and Unacquire as Jedi Knight (DirectInput 3) calls them, in the
         //! order Wine's dlls/dinput/tests/device8.c test_sys_mouse checks them: Unacquire before any

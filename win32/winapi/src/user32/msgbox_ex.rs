@@ -4,6 +4,7 @@ use runtime::Context;
 
 use crate::{Ptr, user32::HWND};
 
+// provenance: wine-informed dlls/user32/msgbox.c MessageBoxExA (LGPL-2.1-or-later)
 /// MessageBoxExA: as MessageBoxA (the text surfaced in the log and the crash report, IDOK); the
 /// language id only picks the buttons' captions, and no box is drawn here.
 // Wine: dlls/user32/msgbox.c MessageBoxExA (MessageBoxIndirectA with dwLanguageId; MessageBoxA

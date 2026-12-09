@@ -4,6 +4,7 @@ use runtime::Context;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 
+// provenance: wine-informed dlls/kernel32/process.c LoadModule (LGPL-2.1-or-later)
 /// LoadModule: starts the program `lpModuleName` (searched for, ".exe" added) with the command
 /// line in the LOADPARMS32 at `lpParameterBlock`; 33 when it started, else an error code below 32.
 /// There are no other programs here (CreateProcessA refuses every one with

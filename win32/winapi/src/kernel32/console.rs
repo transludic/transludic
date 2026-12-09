@@ -3,6 +3,7 @@
 //! Wine's size, its cursor, attributes and title, which the calls below read and change as
 //! Wine's conhost does, its title and fills logged. Nothing is ever shown.
 //!
+// provenance: wine-informed dlls/kernelbase/console.c, programs/conhost/conhost.c fill_output, set_output_info (LGPL-2.1-or-later)
 //! Wine: dlls/kernelbase/console.c (the API: each call an ioctl on a console handle) and
 //! programs/conhost/conhost.c (the screen buffer that answers it). The expected values of the
 //! tests (console_tests below) come from deusex-web's tools/wineprobe/kernel32_console.c, run under

@@ -3,6 +3,7 @@
 
 use runtime::Context;
 
+// provenance: wine-informed dlls/winmm/joystick.c joyGetNumDevs, joyGetDevCapsA, joyGetPosEx, joyGetPos (LGPL-2.1-or-later)
 const MMSYSERR_INVALPARAM: u32 = 11;
 const JOYERR_PARMS: u32 = 165;
 /// Wine's `joysticks` array: the slots joyGetNumDevs reports.
@@ -70,6 +71,7 @@ pub fn joyGetPos(_ctx: &mut Context, _uJoyID: u32, pji: u32) -> u32 {
     JOYERR_PARMS
 }
 
+// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs) (LGPL-2.1-or-later)
 #[cfg(test)]
 mod tests {
     use super::*;

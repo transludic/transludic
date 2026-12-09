@@ -21,6 +21,7 @@ pub fn auxGetNumDevs(_ctx: &mut Context) -> u32 {
     0
 }
 
+// provenance: wine-informed dlls/winmm/winmm.c auxGetDevCapsA, auxSetVolume, auxGetVolume (LGPL-2.1-or-later)
 const MMSYSERR_INVALHANDLE: u32 = 5;
 const MMSYSERR_INVALPARAM: u32 = 11;
 
@@ -89,6 +90,7 @@ pub fn PlaySoundA(_ctx: &mut Context, _pszSound: u32, _hmod: HMODULE, _fdwSound:
 }
 
 #[cfg(test)]
+// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs) (LGPL-2.1-or-later)
 mod aux_mci_tests {
     use super::*;
 
