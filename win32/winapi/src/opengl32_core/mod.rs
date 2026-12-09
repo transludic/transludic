@@ -337,6 +337,9 @@ pub fn make_current(hglrc: u32) {
     ACTIVE.set(core);
 }
 
+// Wine: dlls/opengl32/wgl.c wglCreateContextAttribsARB (win32u/opengl.c create_context: the
+// DC is checked as wglCreateContext's)
+// provenance: wine-informed dlls/opengl32/wgl.c wglCreateContextAttribsARB
 #[win32_derive::dllexport]
 pub fn wglCreateContextAttribsARB(ctx: &mut Context, hdc: u32, share: u32, attribs: u32) -> u32 {
     let (mut major, mut minor, mut profile, mut flags) = (1, 0, 1, 0);

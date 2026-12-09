@@ -617,6 +617,9 @@ pub fn SDL_GL_GetAttribute(ctx: &mut Context, attr: u32, value: u32) -> i32 {
     0
 }
 
+// Wine: none (SDL2 isn't a Wine DLL). SDL_GL_CreateContext as SDL2's documentation gives it:
+// a context for the window, made current; no Win32 DC is involved.
+// provenance: clean (SDL2 API documentation, SDL_GL_CreateContext)
 #[win32_derive::dllexport]
 pub fn SDL_GL_CreateContext(ctx: &mut Context, window: u32) -> u32 {
     let [major, minor, ..] = *GL_CONTEXT_ATTRS.lock().unwrap();
