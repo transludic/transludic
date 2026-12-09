@@ -20,6 +20,7 @@ mod imm;
 mod lighting;
 pub(crate) mod list;
 pub(crate) mod pack;
+pub(crate) mod pixelformat;
 #[cfg(target_family = "wasm")]
 pub(crate) mod remote;
 pub(crate) mod render;
@@ -28,6 +29,7 @@ pub use compat::*;
 pub use front::*;
 pub use imm::*;
 pub use lighting::*;
+pub use pixelformat::*;
 use render::Renderer;
 pub use texenv::*;
 
@@ -692,7 +694,14 @@ pub fn wglCreateContext(_ctx: &mut Context, hdc: u32) -> u32 {
     });
     // Each context its own state and share group (contexts.rs; Wine: wgl.c
     // wglCreateContextAttribsARB, alloc_client_context).
-    if made { contexts::create() } else { 0 }
+    if !made {
+        return 0;
+    }
+    if !dc_usable(hdc) {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    contexts::create()
 }
 
 fn create_renderer() -> Result<Renderer, String> {
@@ -756,22 +765,11 @@ fn gl1() -> bool {
     GL.with_borrow(|g| g.is_some())
 }
 
-/// Whether a DC can take a context: not one whose window was destroyed (Wine: win32u's
-/// wglMakeContextCurrentARB fails for it, ERROR_INVALID_HANDLE). A handle that isn't one of
-/// gdi32's DCs is let through (callers that pass a window's DC get it from GetDC).
+/// Whether a DC can take a context: one of gdi32's DCs whose window (if any) still exists
+/// (Wine: win32u's wglMakeContextCurrentARB and create_context fail otherwise,
+/// ERROR_INVALID_HANDLE).
 fn dc_usable(hdc: u32) -> bool {
-    let hwnd = crate::gdi32::lock()
-        .dcs
-        .get(crate::gdi32::HDC::from_raw(hdc))
-        .map(|dc| dc.hwnd);
-    match hwnd {
-        Some(w) if w != 0 => crate::user32::state()
-            .windows
-            .borrow()
-            .windows
-            .contains_key(&w),
-        _ => true,
-    }
+    pixelformat::dc_window(hdc).is_some()
 }
 
 /// glGenTextures' next name, which belongs to the current share group (contexts.rs).

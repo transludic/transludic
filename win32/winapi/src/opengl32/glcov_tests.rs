@@ -50,6 +50,11 @@ fn setup() -> Option<Context> {
     Some(crate::test_util::context())
 }
 
+/// A DC for wglCreateContext/wglMakeCurrent (gdi32's: they refuse other handles, as Wine's).
+fn memory_dc(ctx: &mut Context) -> u32 {
+    crate::gdi32::CreateCompatibleDC(ctx, crate::gdi32::HDC::null()).to_raw()
+}
+
 fn floats(ctx: &mut Context, pname: u32, n: u32) -> Vec<f32> {
     glGetFloatv(ctx, pname, SCRATCH);
     (0..n)
@@ -1720,7 +1725,7 @@ fn contexts_and_share_groups() {
     const GL_COLOR_CLEAR_VALUE: u32 = 0x0c22;
     const GL_LESS: u32 = 0x0201;
     const GL_GREATER: u32 = 0x0204;
-    let hdc = 0x1234;
+    let hdc = memory_dc(ctx);
     assert!(!wglShareLists(ctx, 0, 0));
     assert!(!wglMakeCurrent(ctx, 0, 0));
     let (source, dest) = (wglCreateContext(ctx, hdc), wglCreateContext(ctx, hdc));
@@ -2033,7 +2038,7 @@ fn copy_context() {
     const GL_GREATER: u32 = 0x0204;
     const GL_ENABLE_BIT: u32 = 0x2000;
     const GL_ALL_ATTRIB_BITS: u32 = 0xffff_ffff;
-    let hdc = 0x1234;
+    let hdc = memory_dc(ctx);
     let c1 = wglCreateContext(ctx, hdc);
     assert!(wglMakeCurrent(ctx, hdc, c1));
     glEnable(ctx, GL_DEPTH_TEST);
@@ -2076,4 +2081,94 @@ fn get_proc_address_in_a_gl11_context() {
         put::<u8>(ctx, name, format!("{n}\0").as_bytes());
         assert_eq!(wglGetProcAddress(ctx, name), 0, "{n}");
     }
+}
+
+/// Wine dlls/opengl32/tests/opengl.c test_setpixelformat, test_choosepixelformat and the
+/// invalid-DC checks (opengl.c:1161-1184), ported to a memory DC: the formats are counted and
+/// described, chosen by Wine's wglChoosePixelFormat rules (PFD_DEPTH_DONTCARE takes the least
+/// depth; a flag no format has, or color index, finds none), set once (the same again
+/// succeeds, another fails), and every call on a handle that isn't a DC fails with Wine's
+/// errors.
+#[test]
+fn pixel_formats() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const PFD_DOUBLEBUFFER: u32 = 0x1;
+    const PFD_DRAW_TO_WINDOW: u32 = 0x4;
+    const PFD_DRAW_TO_BITMAP: u32 = 0x8;
+    const PFD_SUPPORT_OPENGL: u32 = 0x20;
+    const PFD_DEPTH_DONTCARE: u32 = 0x2000_0000;
+    let dc = memory_dc(ctx);
+    let pfd = SCRATCH + 0x100;
+    let desc = |ctx: &mut Context, flags: u32, ty: u8, color: u8, depth: u8| {
+        for i in 0..40 {
+            ctx.memory.write::<u8>(pfd + i, 0);
+        }
+        ctx.memory.write::<u16>(pfd, 40);
+        ctx.memory.write::<u16>(pfd + 2, 1);
+        ctx.memory.write::<u32>(pfd + 4, flags);
+        ctx.memory.write::<u8>(pfd + 8, ty);
+        ctx.memory.write::<u8>(pfd + 9, color);
+        ctx.memory.write::<u8>(pfd + 23, depth);
+    };
+    let n = wglDescribePixelFormat(ctx, dc, 0, 0, 0);
+    assert!(n >= 1);
+    assert_eq!(wglDescribePixelFormat(ctx, dc, 1, 39, pfd), 0);
+    assert_eq!(wglDescribePixelFormat(ctx, dc, n + 1, 40, pfd), 0);
+    assert_eq!(wglDescribePixelFormat(ctx, dc, 0, 40, pfd), 0);
+    assert_eq!(wglDescribePixelFormat(ctx, dc, 1, 40, pfd), n);
+    assert_eq!(ctx.memory.read::<u16>(pfd), 40);
+
+    let window = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    desc(ctx, window, 0, 24, 32);
+    let pf = wglChoosePixelFormat(ctx, dc, pfd);
+    assert!(pf > 0);
+    assert_eq!(wglDescribePixelFormat(ctx, dc, pf, 40, pfd), n);
+    let flags = ctx.memory.read::<u32>(pfd + 4);
+    assert_eq!(flags & window, window);
+    // PFD_DEPTH_DONTCARE: the least depth any format has (opengl.c:962 expects 0 if one has).
+    desc(ctx, window | PFD_DEPTH_DONTCARE, 0, 0, 24);
+    let dontcare = wglChoosePixelFormat(ctx, dc, pfd);
+    assert!(dontcare > 0);
+    wglDescribePixelFormat(ctx, dc, dontcare, 40, pfd);
+    assert_eq!(ctx.memory.read::<u8>(pfd + 23), 0);
+    // A flag no format has, and color index: none.
+    desc(ctx, window | PFD_DRAW_TO_BITMAP, 0, 24, 0);
+    assert_eq!(wglChoosePixelFormat(ctx, dc, pfd), 0);
+    desc(ctx, window, 1, 8, 0);
+    assert_eq!(wglChoosePixelFormat(ctx, dc, pfd), 0);
+
+    // Set once.
+    assert_eq!(wglGetPixelFormat(ctx, dc), 0);
+    assert!(!wglSetPixelFormat(ctx, dc, n + 1, 0));
+    assert!(!wglSetPixelFormat(ctx, dc, 0, 0));
+    assert!(wglSetPixelFormat(ctx, dc, pf, 0));
+    assert!(wglSetPixelFormat(ctx, dc, pf, 0));
+    for i in (1..=n).filter(|&i| i != pf) {
+        assert!(!wglSetPixelFormat(ctx, dc, i, 0));
+    }
+    assert_eq!(wglGetPixelFormat(ctx, dc), pf);
+
+    // A handle that isn't a DC.
+    let bad = 0xdead;
+    let err = || crate::kernel32::last_error();
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert_eq!(wglGetPixelFormat(ctx, bad), 0);
+    assert_eq!(err(), 2000); // ERROR_INVALID_PIXEL_FORMAT
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert!(!wglSetPixelFormat(ctx, bad, pf, 0));
+    assert_eq!(err(), 6); // ERROR_INVALID_HANDLE
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert_eq!(wglDescribePixelFormat(ctx, bad, 0, 0, 0), 0);
+    assert_eq!(err(), 6);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    desc(ctx, window, 0, 24, 32);
+    assert_eq!(wglChoosePixelFormat(ctx, bad, pfd), 0);
+    assert_eq!(err(), 6);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert!(!wglSwapBuffers(ctx, bad));
+    assert_eq!(err(), 6);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert_eq!(wglCreateContext(ctx, bad), 0);
+    assert_eq!(err(), 6);
 }
