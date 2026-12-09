@@ -524,8 +524,10 @@ fn scale(samples: &mut [u8], volume: u32, channels: u16) {
             continue;
         };
         let x = i32::from(i16::from_le_bytes(b));
-        let y = (x.saturating_mul(v as i32) / 0xffff) as i16;
-        s.copy_from_slice(&y.to_le_bytes());
+        let y = x.saturating_mul(v as i32).checked_div(0xffff).unwrap_or(0) as i16;
+        for (d, b) in s.iter_mut().zip(y.to_le_bytes()) {
+            *d = b;
+        }
     }
 }
 
