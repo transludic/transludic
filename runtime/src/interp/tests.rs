@@ -598,3 +598,39 @@ fn spin_turns() {
     run_code(&mut ctx);
     assert!(SPINS.load(Relaxed) - before >= 5);
 }
+
+/// Whether the tests' cold code (cold.rs) is callable: true but in cold_code_until_ready, so
+/// that the other tests, which run the same code map, see tail2 translated.
+static COLD_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn cold_ready() -> bool {
+    COLD_READY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Prune to profile (cold.rs): a cold function is interpreted from its x86 bytes, and counted,
+/// until its translation is callable in the thread; then dispatch enters the translation, also
+/// where an interpreter entry was cached for it.
+#[test]
+fn cold_code_until_ready() {
+    let _serial = serial();
+    crate::cold::set_cold(vec![0x20100], cold_ready);
+    let mut ctx = context(&[]);
+    // The guest bytes there say edx = 5, the translation (tail2) edx = 9.
+    ctx.memory[0x20100..][..6].copy_from_slice(&[0xba, 0x05, 0x00, 0x00, 0x00, 0xc3]);
+    let hits = |a| crate::cold::hits().iter().find(|h| h.0 == a).map_or(0, |h| h.1);
+    let before = hits(0x20100);
+    let mut call = |ctx: &mut Context| {
+        ctx.cpu.regs.edx = 0;
+        ctx.push32(DONE);
+        assert_eq!(ctx.dispatch(0x20100), DONE);
+        ctx.cpu.regs.edx
+    };
+    COLD_READY.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(call(&mut ctx), 5, "interpreted while not ready");
+    assert_eq!(call(&mut ctx), 5, "again (the cached entry)");
+    assert_eq!(hits(0x20100), before + 2);
+    COLD_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(call(&mut ctx), 9, "translated once ready");
+    assert_eq!(call(&mut ctx), 9, "and from then on");
+    assert_eq!(hits(0x20100), before + 2);
+}

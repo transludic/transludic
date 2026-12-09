@@ -7,7 +7,7 @@ installDiag("program worker");
 
 /** The program's file worker (io.ts), which answers its file calls; the page answers the rest. */
 let io: MessagePort | undefined;
-const FILE_CALLS = new Set(["read_file", "write_file", "delete_file"]);
+const FILE_CALLS = new Set(["read_file", "write_file", "delete_file", "file_here"]);
 
 (self as any).send_to_host = (func: string, args: any[], retAddr: number) => {
   // A failure the program reported itself (winapi crash.rs) ends the run, unless it is only its
