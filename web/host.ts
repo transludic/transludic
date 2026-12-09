@@ -2025,7 +2025,7 @@ async function main() {
   }
   // The start screen's line about telemetry, with its opt-out link.
   let notice: HTMLElement | undefined;
-  if (HOSTED && TELEMETRY_URL) startScreenHooks.push((screen) => (notice = telemetryNotice(screen, telemetry, TELEMETRY_FRAMES)));
+  if (HOSTED && TELEMETRY_URL) startScreenHooks.push((screen) => (notice = telemetryNotice(screen, telemetry, TELEMETRY_FRAMES, COVERAGE_GAMES.includes(name) ? COVERAGE_PERCENT : 0)));
   const start = HOSTED && program ? await startScreen(program) : undefined;
   notice?.remove();
   // The coverage variant of the program, for some of the visitors who send telemetry (coverage.ts).

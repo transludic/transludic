@@ -86,6 +86,11 @@ assert.match(picked, /random 10%/);
 assert.match(noticeText({ on: true, sampled: true, byLink: true, fraction: 0.1 }), /This session sends the game's full log/);
 assert.doesNotMatch(noticeText({ on: true, sampled: false, byLink: false, fraction: 0 }), /%/, "no sampling: no sentence about it");
 assert.match(noticeText({ on: false, sampled: false, byLink: false, fraction: 0.1 }), /off for this browser/);
+// A build with the coverage variant for this game: one sentence on it, with its share.
+const cov = noticeText({ on: true, sampled: false, byLink: false, fraction: 0.1, coverage: 5 });
+assert.match(cov, /A random 5% of visitors also run a slower build of the game that uploads which parts of its code ran: no personal data and no log\./);
+assert.doesNotMatch(unsampled, /code ran/, "no coverage build: no sentence about it");
+assert.doesNotMatch(noticeText({ on: false, sampled: false, byLink: false, fraction: 0.1, coverage: 5 }), /code ran/);
 // A ?cov=1 link asks too (coverage.ts takes linkAllowed): the notice names what each link asks for.
 assert.equal(linkAsk(new URLSearchParams("?exe=sc_prog")), "");
 assert.match(linkAsk(new URLSearchParams("?cov=1")), /^This link \(\?cov=1\) asks to send which parts of the game's code ran/);

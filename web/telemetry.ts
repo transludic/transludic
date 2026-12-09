@@ -422,9 +422,12 @@ export function allowLinkLogs(): void {
 
 /** The start screen's sentence about telemetry: what is sent, from which sessions, and what the
  * log holds. `on`: telemetry runs (off: by the visitor's choice); `sampled`: this session sends the
- * log; `byLink`: because of an allowed ?telemetry link; `fraction`: of sessions sampled at random. */
-export function noticeText(s: { on: boolean; sampled: boolean; byLink: boolean; fraction: number }): string {
-  if (!s.on) return "Crash reports and logs are off for this browser. ";
+ * log; `byLink`: because of an allowed ?telemetry link; `fraction`: of sessions sampled at random;
+ * `coverage`: the percentage of visitors who run this game's coverage variant (coverage.ts), 0 for
+ * a build or game without one. */
+export function noticeText(s: { on: boolean; sampled: boolean; byLink: boolean; fraction: number; coverage?: number }): string {
+  const coverage = s.coverage ?? 0;
+  if (!s.on) return coverage > 0 ? "Crash reports, logs and code coverage are off for this browser. " : "Crash reports and logs are off for this browser. ";
   const pct = `${+(s.fraction * 100).toFixed(1)}%`;
   const log = "the game's full log (the text the game and the emulator print: files it opens, settings, warnings and errors)";
   const extra = s.byLink
@@ -434,7 +437,8 @@ export function noticeText(s: { on: boolean; sampled: boolean; byLink: boolean; 
       : s.fraction > 0
         ? `A random ${pct} of sessions also send ${log} and performance statistics. `
         : "";
-  return `This page sends crash reports, with the end of the game's log, to help fix bugs. ${extra}Never your keystrokes or saved games. `;
+  const cov = coverage > 0 ? `A random ${+coverage.toFixed(1)}% of visitors also run a slower build of the game that uploads which parts of its code ran: no personal data and no log. ` : "";
+  return `This page sends crash reports, with the end of the game's log, to help fix bugs. ${extra}${cov}Never your keystrokes or saved games. `;
 }
 
 /** Whether a hosted page may send telemetry: not after ?notelemetry (which also turns it off for
@@ -458,8 +462,9 @@ export function telemetryAllowed(params: URLSearchParams): boolean {
 /** The start screen's lines about telemetry (noticeText), with a link that turns it off (or, when
  * off by the visitor's choice, back on from the next start); on a ?telemetry or ?cov=1 link, a
  * second that allows such links to send what they ask for from this browser (linkAsk). Returns the line, to remove at the tap.
- * `fraction`: of sessions sampled at random (config.ts TELEMETRY_FRAMES). */
-export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | undefined, fraction: number): HTMLElement {
+ * `fraction`: of sessions sampled at random (config.ts TELEMETRY_FRAMES); `coverage`: the
+ * percentage of visitors who run this game's coverage variant, or 0. */
+export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | undefined, fraction: number, coverage = 0): HTMLElement {
   const line = document.createElement("p");
   line.className = "small";
   line.id = "telemetry-notice";
@@ -469,7 +474,7 @@ export function telemetryNotice(screen: HTMLElement, telemetry: Telemetry | unde
   const show = (on: boolean) => {
     link.textContent = on ? "Turn off" : "Turn on";
     const byLink = on && params.has("telemetry") && linkAllowed();
-    line.replaceChildren(noticeText({ on, sampled: on && !!telemetry?.sendsLog, byLink, fraction }), link);
+    line.replaceChildren(noticeText({ on, sampled: on && !!telemetry?.sendsLog, byLink, fraction, coverage }), link);
     // (The control a ?telemetry or ?cov=1 link needs: the parameter alone turns nothing on.)
     const ask = linkAsk(params);
     if (on && ask && !linkAllowed()) {
