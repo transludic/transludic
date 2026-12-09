@@ -55,7 +55,7 @@ impl<'a> CodeGen<'a> {
                 }
                 format!("m64({})", codegen::get_mem("u64".into(), addr))
             }
-            k => todo!("{k:?}"),
+            k => codegen::unsupported(format_args!("MMX/SSE operand kind {k:?} in {instr}")),
         }
     }
 

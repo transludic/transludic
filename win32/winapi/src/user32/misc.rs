@@ -60,6 +60,7 @@ pub fn CreateCursor(
     stub!(0)
 }
 
+// provenance: wine-informed dlls/user32/winhelp.c WinHelpA
 #[win32_derive::dllexport]
 pub fn WinHelpW(
     _ctx: &mut Context,
@@ -68,7 +69,10 @@ pub fn WinHelpW(
     _uCommand: u32,
     _dwData: u32,
 ) -> bool {
-    todo!()
+    // Wine: dlls/user32/winhelp.c WinHelpA starts winhlp32.exe and fails (FALSE) when it can't.
+    // There is no help viewer here, reported.
+    crate::faked::faked!("user32", "WinHelpW: no help viewer (FALSE)");
+    false
 }
 
 #[win32_derive::dllexport(stub)]
@@ -78,6 +82,7 @@ pub fn CheckMenuItem(_ctx: &mut Context, _hMenu: HMENU, _uIDCheckItem: u32, _uCh
 
 pub type LRESULT = i32;
 
+// provenance: wine-informed dlls/user32/menu.c GetMenuItemRect
 #[win32_derive::dllexport]
 pub fn GetMenuItemRect(
     _ctx: &mut Context,
@@ -86,7 +91,11 @@ pub fn GetMenuItemRect(
     _uItem: u32,
     _lprcItem: Ptr<RECT>,
 ) -> bool {
-    todo!()
+    // Wine: dlls/user32/menu.c GetMenuItemRect (win32u NtUserGetMenuItemRect): the item's
+    // rectangle in screen coordinates, FALSE for a menu or item it doesn't find. Menus aren't
+    // laid out here, so no item is found: FALSE, reported.
+    crate::faked::faked!("user32", "GetMenuItemRect: menus have no layout (FALSE)");
+    false
 }
 
 /// A SetTimer timer: WM_TIMER for (hwnd, id) every `elapse` ms, or `proc` called at dispatch.
@@ -711,15 +720,87 @@ pub fn GetForegroundWindow(ctx: &mut Context) -> HWND {
     GetActiveWindow(ctx)
 }
 
-/// The Windows 98 "Windows Standard" scheme.
+/// The system colors, COLOR_SCROLLBAR (0) to COLOR_MENUBAR (30): SetSysColors changes them.
+static SYS_COLORS: std::sync::Mutex<[u32; 31]> = std::sync::Mutex::new([
+    // 0-24: the Windows 98 "Windows Standard" scheme (faked: Wine's defaults are its own,
+    // win32u/sysparams.c system_colors; the games were made on this one).
+    0xc0c0c0, 0x808000, 0x800000, 0x808080, 0xc0c0c0, 0xffffff, 0x000000, 0x000000, 0x000000,
+    0xffffff, 0xc0c0c0, 0xc0c0c0, 0x808080, 0x800000, 0xffffff, 0xc0c0c0, 0x808080, 0x808080,
+    0x000000, 0xc0c0c0, 0xffffff, 0x000000, 0xdfdfdf, 0x000000, 0xe1ffff,
+    // provenance: wine-data dlls/win32u/sysparams.c system_colors (LGPL-2.1-or-later)
+    // 25-30 (Windows 2000's, which 98 lacks): COLOR_ALTERNATEBTNFACE, COLOR_HOTLIGHT,
+    // COLOR_GRADIENTACTIVECAPTION, COLOR_GRADIENTINACTIVECAPTION, COLOR_MENUHILIGHT,
+    // COLOR_MENUBAR, Wine's.
+    0xb5b5b5, 0xc80000, 0xf0caa6, 0xc0c0c0, 0x6a240a, 0xc8d0d4,
+]);
+
+// provenance: wine-informed dlls/win32u/sysparams.c get_sys_color (LGPL-2.1-or-later)
+/// Wine: dlls/win32u/sysparams.c get_sys_color: the color of an index 0-30 (COLOR_MENUBAR),
+/// else 0.
 #[win32_derive::dllexport]
 pub fn GetSysColor(_ctx: &mut Context, nIndex: i32) -> u32 {
-    const COLORS: [u32; 25] = [
-        0xc0c0c0, 0x808000, 0x800000, 0x808080, 0xc0c0c0, 0xffffff, 0x000000, 0x000000, 0x000000,
-        0xffffff, 0xc0c0c0, 0xc0c0c0, 0x808080, 0x800000, 0xffffff, 0xc0c0c0, 0x808080, 0x808080,
-        0x000000, 0xc0c0c0, 0xffffff, 0x000000, 0xdfdfdf, 0x000000, 0xe1ffff,
-    ];
-    COLORS.get(nIndex as usize).copied().unwrap_or(0)
+    if (0..25).contains(&nIndex) {
+        crate::faked::faked!(
+            "user32",
+            "GetSysColor: the Windows 98 standard scheme, not Wine's default colors"
+        );
+    }
+    let colors = SYS_COLORS.lock().unwrap_or_else(|e| e.into_inner());
+    usize::try_from(nIndex)
+        .ok()
+        .and_then(|i| colors.get(i))
+        .copied()
+        .unwrap_or(0)
+}
+
+// provenance: wine-informed dlls/win32u/sysparams.c NtUserSetSysColors (LGPL-2.1-or-later)
+/// Wine: dlls/win32u/sysparams.c NtUserSetSysColors: an IS_INTRESOURCE array is FALSE; each
+/// index in range takes its color (the others are skipped); WM_SYSCOLORCHANGE goes to every
+/// top-level window, and every window is redrawn. TRUE.
+#[win32_derive::dllexport]
+pub fn SetSysColors(
+    ctx: &mut Context,
+    cElements: i32,
+    lpaElements: u32,
+    lpaRgbValues: u32,
+) -> bool {
+    const WM_SYSCOLORCHANGE: u32 = 0x0015;
+    if lpaElements < 0x1_0000 {
+        return false;
+    }
+    for i in 0..u32::try_from(cElements).unwrap_or(0) {
+        let off = i.wrapping_mul(4);
+        let word = |at: u32| {
+            crate::guest::bytes(&ctx.memory, at, 4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map(u32::from_le_bytes)
+        };
+        let (Some(ix), Some(rgb)) = (
+            word(lpaElements.wrapping_add(off)),
+            word(lpaRgbValues.wrapping_add(off)),
+        ) else {
+            crate::guest::bad_pointer("SetSysColors", lpaElements);
+            return false;
+        };
+        let ix = ix as i32;
+        let mut colors = SYS_COLORS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = usize::try_from(ix).ok().and_then(|i| colors.get_mut(i)) {
+            *c = rgb;
+        }
+    }
+    let tops: Vec<u32> = state()
+        .windows
+        .borrow()
+        .windows
+        .iter()
+        .filter(|(_, w)| w.style & 0x4000_0000 == 0)
+        .map(|(&h, _)| h)
+        .collect();
+    for h in tops {
+        super::wnd::send_message(ctx, h, WM_SYSCOLORCHANGE, 0, 0);
+        super::paint::invalidate_all(h);
+    }
+    true
 }
 
 /// Window chrome isn't drawn here.

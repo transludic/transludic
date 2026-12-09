@@ -305,6 +305,9 @@ pub struct Backend {
     /// GL objects of freed Direct3D objects, deleted on the context's thread.
     trash: Vec<Trash>,
     palette: [[u8; 4]; 256],
+    /// The screen's palette and the objects converted through it (set_screen_palette).
+    screen_palette: [[u8; 4]; 256],
+    screen: Vec<u32>,
     /// THESEUS_D3D9_STATS: per-frame counters, logged every STATS_FRAMES frames.
     stats: Option<Stats>,
     /// THESEUS_D3D9_CACHE (default on): the caches below and in GlState.
@@ -446,6 +449,8 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             frame: Vec::new(),
             trash: Vec::new(),
             palette: [[255; 4]; 256],
+            screen_palette: [[255; 4]; 256],
+            screen: Vec::new(),
             stats: host::env_var("THESEUS_D3D9_STATS").map(|_| Stats {
                 since: host::host().time_ns(),
                 ..Default::default()
@@ -1117,7 +1122,11 @@ impl Backend {
                 continue;
             }
             let (pitch, slice) = super::image_size(po.format, po.width, po.height);
-            let palette = &self.palette;
+            let palette = if self.screen.contains(&owner) {
+                &self.screen_palette
+            } else {
+                &self.palette
+            };
             let gl = &self.r.gl;
             // A cube's children: each face's levels in turn, as many as the program sees (one
             // for an AUTOGENMIPMAP cube, whose texture has the generated chain).
@@ -3126,6 +3135,19 @@ pub fn show(ctx: &mut Context, frame: Frame) {
         if let Some(b) = g.as_mut() {
             b.frame = frame;
         }
+    }
+}
+
+// provenance: wine-informed dlls/wined3d/swapchain.c wined3d_swapchain_set_palette (LGPL-2.1-or-later)
+/// The screen's palette changed, or which objects are the screen (issue 503: P8 primaries and
+/// back buffers convert through it, textures through `set_palette`'s).
+pub fn set_screen_palette(entries: &[[u8; 4]; 256], screen: &[u32]) {
+    let mut g = BACKEND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(b) = g.as_mut() {
+        b.screen_palette = *entries;
+        b.screen = screen.to_vec();
     }
 }
 

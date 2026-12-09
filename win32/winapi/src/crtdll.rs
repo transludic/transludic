@@ -91,6 +91,41 @@ pub fn _purecall(ctx: &mut Context) {
     msvcrt::_purecall(ctx)
 }
 
+#[cfg(test)]
+mod purecall_tests {
+    /// crtdll's _purecall (msvcrt's, with no handler set) under Wine 12 (tools/wineprobe/sc_pending.c):
+    /// the process ends with exit code 255 and "runtime error R6025"; nothing after the call runs.
+    #[test]
+    fn purecall_ends_the_process_as_wine() {
+        const VAR: &str = "THESEUS_PURECALL_CHILD";
+        if std::env::var(VAR).is_ok() {
+            let mut ctx = crate::test_util::context();
+            super::_purecall(&mut ctx);
+            println!("after _purecall");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "crtdll::purecall_tests::purecall_ends_the_process_as_wine",
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(VAR, "1")
+            .env("THESEUS_HEADLESS", "1")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(255), "{text}");
+        assert!(text.contains("runtime error R6025"), "{text}");
+        assert!(!text.contains("after _purecall"), "{text}");
+    }
+}
+
 // Wine: dlls/msvcrt/dir.c _fullpath
 #[win32_derive::dllexport(cdecl)]
 pub fn _fullpath(ctx: &mut Context, buf: u32, rel: u32, len: u32) -> u32 {

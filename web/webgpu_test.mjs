@@ -114,7 +114,7 @@ writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 // (and its gpuloss.ts import: settle, for the device's promises)
 writeFileSync(join(dir, "gpuloss.js"), (await transformWithOxc(readFileSync(new URL("./gpuloss.ts", import.meta.url), "utf8"), "gpuloss.ts", { lang: "ts" })).code);
 writeFileSync(join(dir, "webgpu.mjs"), code.replace(/"\.\/screen\.js"/, '"./screen.js"'));
-const { WebGPUPlayer, MAGIC } = await import(join(dir, "webgpu.mjs"));
+const { WebGPUPlayer, MAGIC, requestGpu } = await import(join(dir, "webgpu.mjs"));
 
 // ---- a command buffer (rec.rs's form)
 const Op = { Create: 1, Destroy: 2, WriteBuffer: 20, Discard: 22, Targets: 30, Clear: 31, SetPipeline: 32, SetBindGroup: 33, Draw: 36, Blit: 50, Present: 60, Submit: 62 };
@@ -247,6 +247,99 @@ await test("a destroyed buffer's spare storage (Discard) is destroyed with it", 
   assert(bufs.length >= 2, `spares made (${bufs.length})`);
   assert(bufs.every((b) => b.destroyed), `${bufs.filter((b) => !b.destroyed).length} of ${bufs.length} left`);
   assert(player.pool.size === 0, "pool empty");
+});
+
+await test("a vertex buffer with \"step\":\"instance\" steps per instance; others per vertex", () => {
+  const { memory, dev, player } = setup();
+  const r = scene(new Rec(), 1);
+  r.create(4, 4, {
+    layout: 2, vs: 1, fs: 1, topology: "triangle-list", cull: "none", depth: null, targets: [{ format: "bgra8unorm", blend: null, mask: 15 }],
+    buffers: [{ stride: 12, attrs: [[0, "float32x3", 0]] }, { stride: 64, attrs: [[4, "float32x4", 0]], step: "instance" }],
+  });
+  play(player, memory, r);
+  const b = dev.pipelines.at(-1).d.vertex.buffers;
+  assert(b[0].stepMode === "vertex" && b[1].stepMode === "instance", JSON.stringify(b.map((x) => x.stepMode)));
+});
+
+await test("the device's features name the player's instancing (theseus-instancing), not asked of WebGPU", async () => {
+  let asked;
+  const dev = device();
+  navigator.gpu.requestAdapter = async () => ({ features: new Set(["texture-compression-bc"]), info: {}, requestDevice: async (d) => { asked = d.requiredFeatures; return dev; } });
+  const gpu = await requestGpu(() => {});
+  delete navigator.gpu.requestAdapter;
+  assert(gpu.features.includes("theseus-instancing") && gpu.features.includes("texture-compression-bc"), gpu.features.join());
+  assert(!asked.includes("theseus-instancing"), "not a WebGPU feature");
+});
+
+await test("a sampler's \"aniso\" is its maxAnisotropy; 1 without", () => {
+  const { memory, dev, player } = setup();
+  const made = [];
+  dev.createSampler = (d) => (made.push(d), { d });
+  const base = { mag: "linear", min: "linear", mip: "linear", u: "repeat", v: "repeat", w: "repeat", lodMin: 0, lodMax: 32 };
+  const r = new Rec();
+  r.create(30, 7, { ...base, aniso: 8 });
+  r.create(31, 7, base);
+  play(player, memory, r);
+  assert(made.at(-2).maxAnisotropy === 8 && made.at(-1).maxAnisotropy === 1, JSON.stringify(made.map((d) => d.maxAnisotropy)));
+});
+
+await test("a present with more than the cap of frames in flight waits for the oldest, or a timeout", async () => {
+  const { memory, dev, player } = setup();
+  const pending = [];
+  dev.queue.onSubmittedWorkDone = () => new Promise((ok) => pending.push(ok));
+  const frame = () => {
+    const r = targets(new Rec(), [11]).op(Op.SetPipeline, 3).op(Op.Draw, 3, 1, 0, 0).op(Op.Present, 11, 0, 0);
+    return play(player, memory, r);
+  };
+  play(player, memory, scene(new Rec(), 1));
+  assert(frame() === undefined && frame() === undefined, "two frames go");
+  const w = frame();
+  assert(w instanceof Promise, "the third waits");
+  let resolved = false;
+  w.then(() => (resolved = true));
+  await new Promise((ok) => setTimeout(ok, 0));
+  assert(!resolved, "until the first is done");
+  pending[0]();
+  await w;
+  // The GPU never answering (a hidden tab): a timeout, not a stall.
+  const t0 = Date.now();
+  await frame();
+  assert(Date.now() - t0 < 2000, "timed out");
+  player.inflightCap = 0;
+  assert(frame() === undefined, "no cap");
+});
+
+await test("?asyncpipe: a depth-tested pipeline's big draws wait for it; small draws and untested pipelines don't", async () => {
+  const { memory, dev, player } = setup();
+  player.asyncPipelines = true;
+  let finish;
+  dev.createRenderPipelineAsync = (d) => new Promise((ok) => { finish = () => ok(dev.createRenderPipeline(d)); });
+  const depth = { format: "depth24plus", write: true, compare: "less", bias: 0, slope: 0 };
+  const r = scene(new Rec(), 1);
+  r.create(4, 4, { layout: 2, vs: 1, fs: 1, buffers: [], topology: "triangle-list", cull: "none", depth, targets: [{ format: "bgra8unorm", blend: null, mask: 15 }] });
+  r.create(5, 4, { layout: 2, vs: 1, fs: 1, buffers: [], topology: "triangle-list", cull: "back", depth: null, targets: [{ format: "bgra8unorm", blend: null, mask: 15 }] });
+  play(player, memory, r);
+  const made = dev.pipelines.length;
+  assert(player.objs[4].__pending && !player.objs[5].__pending, "only the depth-tested one later");
+  const draws = () => dev.passes.flatMap((p) => p.calls).filter((c) => c[0] === "draw").length;
+  play(player, memory, targets(new Rec(), [11]).op(Op.SetPipeline, 4).op(Op.Draw, 300, 1, 0, 0).op(Op.SetPipeline, 5).op(Op.Draw, 300, 1, 0, 0).op(Op.Submit));
+  assert(draws() === 1, `the big draw skipped (${draws()})`);
+  assert(player.pipeStats.asyncSkipped === 1, "counted");
+  finish();
+  await new Promise((ok) => setTimeout(ok, 0));
+  assert(player.objs[4].__pending === undefined, "the handle's pipeline is the made one");
+  play(player, memory, targets(new Rec(), [11]).op(Op.SetPipeline, 4).op(Op.Draw, 300, 1, 0, 0).op(Op.Submit));
+  assert(draws() === 2, "drawn once ready");
+  // Another, still being made: a quad's draw makes it now.
+  const q = new Rec();
+  q.create(6, 4, { layout: 2, vs: 1, fs: 1, buffers: [], topology: "triangle-strip", cull: "none", depth, targets: [{ format: "bgra8unorm", blend: null, mask: 15 }] });
+  targets(q, [11]).op(Op.SetPipeline, 6).op(Op.Draw, 4, 1, 0, 0).op(Op.Submit);
+  play(player, memory, q);
+  assert(draws() === 3, "the quad drawn");
+  const setp = dev.passes.at(-1).calls.filter((c) => c[0] === "setPipeline");
+  assert(setp.length === 1 && !setp[0][1].__pending, "set with the made pipeline");
+  assert(dev.pipelines.length >= made + 2, "made");
+  player.asyncPipelines = false;
 });
 
 if (failed) {

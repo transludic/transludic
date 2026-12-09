@@ -10,4 +10,3 @@ found_by = "lane"
 status = "tainted"
 replaced_by = {}
 note = "the lane says wine-data; the provenance review read GetDeviceCaps as clean (its RASTERCAPS differs from Wine's): the more tainted class is kept, for the user"
-pending = "uicov-fixes"

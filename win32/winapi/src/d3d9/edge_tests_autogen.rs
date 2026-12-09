@@ -70,7 +70,7 @@ fn autogen_mipmaps() {
                     usage: AUTOGEN,
                     pool: 1,
                     gen_levels: 7,
-                    autogen_filter: 2,
+                    autogen_filter: Some(2),
                     children: vec![level0],
                     ..Default::default()
                 },

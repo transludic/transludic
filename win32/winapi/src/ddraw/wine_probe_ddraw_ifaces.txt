@@ -1,0 +1,562 @@
+# wine: wine-12.0-rc1
+# ddraw: build_module Loaded L"C:\\windows\\system32\\ddraw.dll" at 7B2D0000: builtin
+DirectDrawCreate 0
+dd1.SetCooperativeLevel 0
+dd1.QI.dd2 0
+dd1.QI.dd4 0
+dd1.QI.dd7 0
+dd1.AddRef 2
+dd1.Release 1
+dd1.Compact 0
+dd1.CreateClipper 0
+dd1.CreateClipper.release 0
+dd1.CreateClipper.outer 0x80040110
+dd1.CreatePalette 0
+dd1.CreatePalette.release 0
+dd1.CreatePalette.noflags 0x80070057
+dd1.CreatePalette.outer 0x80040110
+dd1.DuplicateSurface 0
+dd1.DuplicateSurface.release 0
+dd1.FlipToGDISurface 0x887600ff
+dd1.GetCaps 0
+dd1.GetCaps.nulls 0x80070057
+dd1.GetCaps.badsize 0
+dd1.GetGDISurface 0x887600ff
+dd1.GetMonitorFrequency 0 1
+dd1.GetVerticalBlankStatus.null 0x80070057
+dd1.GetVerticalBlankStatus 0 1
+dd1.Initialize 0x88760005
+dd1.RestoreDisplayMode 0
+dd1.WaitForVerticalBlank.begin 0
+dd1.WaitForVerticalBlank.event 0x80004001
+dd2.AddRef 2
+dd2.Release 1
+dd2.Compact 0
+dd2.CreateClipper 0
+dd2.CreateClipper.release 0
+dd2.CreateClipper.outer 0x80040110
+dd2.CreatePalette 0
+dd2.CreatePalette.release 0
+dd2.CreatePalette.noflags 0x80070057
+dd2.CreatePalette.outer 0x80040110
+dd2.DuplicateSurface 0
+dd2.DuplicateSurface.release 0
+dd2.FlipToGDISurface 0x887600ff
+dd2.GetCaps 0
+dd2.GetCaps.nulls 0x80070057
+dd2.GetCaps.badsize 0
+dd2.GetGDISurface 0x887600ff
+dd2.GetMonitorFrequency 0 1
+dd2.GetVerticalBlankStatus.null 0x80070057
+dd2.GetVerticalBlankStatus 0 1
+dd2.Initialize 0x88760005
+dd2.RestoreDisplayMode 0
+dd2.WaitForVerticalBlank.begin 0
+dd2.WaitForVerticalBlank.event 0x80004001
+dd2.GetAvailableVidMem 0 1
+dd2.GetAvailableVidMem.nullout 0x80070057
+dd4.AddRef 2
+dd4.Release 1
+dd4.Compact 0
+dd4.CreateClipper 0
+dd4.CreateClipper.release 0
+dd4.CreateClipper.outer 0x80040110
+dd4.CreatePalette 0
+dd4.CreatePalette.release 0
+dd4.CreatePalette.noflags 0x80070057
+dd4.CreatePalette.outer 0x80040110
+dd4.DuplicateSurface 0
+dd4.DuplicateSurface.release 0
+dd4.FlipToGDISurface 0x887600ff
+dd4.GetCaps 0
+dd4.GetCaps.nulls 0x80070057
+dd4.GetCaps.badsize 0
+dd4.GetGDISurface 0x887600ff
+dd4.GetMonitorFrequency 0 1
+dd4.GetVerticalBlankStatus.null 0x80070057
+dd4.GetVerticalBlankStatus 0 1
+dd4.Initialize 0x88760005
+dd4.RestoreDisplayMode 0
+dd4.WaitForVerticalBlank.begin 0
+dd4.WaitForVerticalBlank.event 0x80004001
+dd4.GetAvailableVidMem 0 1
+dd4.GetAvailableVidMem.nullout 0x80070057
+dd4.GetSurfaceFromDC.null 0x887600ff
+dd4.GetSurfaceFromDC 0 0
+dd4.GetSurfaceFromDC.gdi 0x887600ff 1
+dd4.RestoreAllSurfaces 0
+dd4.TestCooperativeLevel 0
+dd4.GetDeviceIdentifier 0
+dd7.AddRef 2
+dd7.Release 1
+dd7.Compact 0
+dd7.CreateClipper 0
+dd7.CreateClipper.release 0
+dd7.CreateClipper.outer 0x80040110
+dd7.CreatePalette 0
+dd7.CreatePalette.release 0
+dd7.CreatePalette.noflags 0x80070057
+dd7.CreatePalette.outer 0x80040110
+dd7.DuplicateSurface 0
+dd7.DuplicateSurface.release 0
+dd7.FlipToGDISurface 0x887600ff
+dd7.GetCaps 0
+dd7.GetCaps.nulls 0x80070057
+dd7.GetCaps.badsize 0
+dd7.GetGDISurface 0x887600ff
+dd7.GetMonitorFrequency 0 1
+dd7.GetVerticalBlankStatus.null 0x80070057
+dd7.GetVerticalBlankStatus 0 1
+dd7.Initialize 0x88760005
+dd7.RestoreDisplayMode 0
+dd7.WaitForVerticalBlank.begin 0
+dd7.WaitForVerticalBlank.event 0x80004001
+dd7.GetAvailableVidMem 0 1
+dd7.GetAvailableVidMem.nullout 0x80070057
+dd7.GetSurfaceFromDC.null 0x887600ff
+dd7.GetSurfaceFromDC 0 1
+dd7.GetSurfaceFromDC.gdi 0x887600ff 1
+dd7.RestoreAllSurfaces 0
+dd7.TestCooperativeLevel 0
+dd7.GetDeviceIdentifier 0
+dd7.StartModeTest 0
+dd7.StartModeTest.null 0x80070057
+dd7.EvaluateMode 0
+dd2.SetCooperativeLevel 0
+dd4.SetCooperativeLevel 0
+dd7.SetCooperativeLevel 0
+dd7.SetCooperativeLevel.bad 0x80070057
+dd7.Release.last 0
+dd4.Release.last 0
+dd2.Release.last 0
+dd1.Release.last 0
+s1.QI 0
+s1.AddRef 2
+s1.Release 1
+s1.QI.unknown 0x80070057
+s1.AddOverlayDirtyRect 0x80004001
+s1.Blt 0
+s1.Blt.badrect 0x88760096
+s1.Blt.fill 0
+s1.Blt.fill.badfx 0
+s1.BltBatch 0x80004001
+s1.BltFast 0
+s1.BltFast.badrect 0x88760096
+s1.BltFast.offedge 0x88760096
+s1.GetColorKey.none 0x887600d7
+s1.SetColorKey 0
+s1.GetColorKey 0 0x1f 0x1f
+s1.GetColorKey.null 0x80070057
+s1.SetColorKey.clear 0
+s1.GetColorKey.cleared 0x887600d7
+s1.GetBltStatus.canblt 0
+s1.GetBltStatus.done 0
+s1.GetBltStatus.bad 0x80070057
+s1.GetFlipStatus.canflip 0
+s1.GetFlipStatus.done 0
+s1.GetFlipStatus.bad 0x80070057
+s1.GetCaps 0 0x840
+s1.GetClipper.none 0x88760238
+s1.SetClipper 0
+s1.GetClipper 0 1
+s1.SetClipper.null 0
+s1.clipper.release 0
+s1.GetPalette.none 0x8876023c
+s1.SetPalette.16bit 0x88760091
+s1.SetPalette.null 0x88760091
+s1.GetPixelFormat.nosize 0
+s1.GetPixelFormat 0 0x40 16 0xf800 0x7e0 0x1f
+s1.GetPixelFormat.null 0x80070057
+s1.GetSurfaceDesc 0 0x100f 16 16 32
+s1.GetSurfaceDesc.badsize 0x80070057
+s1.GetSurfaceDesc.othersize 0x80070057
+s1.GetSurfaceDesc.null 0x80070057
+s1.Lock 0
+s1.Lock.busy 0x887601ae
+s1.Unlock 0
+s1.Unlock.notlocked 0x88760248
+s1.Lock.badrect 0x80070057
+s1.GetDC 0
+s1.GetDC.again 0x8876026c
+s1.ReleaseDC 0
+s1.ReleaseDC.again 0x8876024a
+s1.GetDC.mine 0
+s1.GetDC.other 0
+s1.ReleaseDC.foreign 0x8876086c
+s1.ReleaseDC.other 0
+s1.ReleaseDC.mine 0
+s1.IsLost 0
+s1.Restore 0
+s1.Initialize 0x88760005
+s1.GetOverlayPosition 0x88760244 57005 57005
+s1.SetOverlayPosition 0x88760244
+s1.UpdateOverlay 0x88760244
+s1.UpdateOverlayDisplay 0x80004001
+s1.UpdateOverlayZOrder 0x88760244
+s1.GetAttachedSurface.none 0x887600ff
+s1.AddAttachedSurface.offscreen 0
+s1.DeleteAttachedSurface.notattached 0
+s1.Flip.notflippable 0x88760246
+s1.src.release 0
+s1.Release.last 0
+s2.QI 0
+s2.AddRef 2
+s2.Release 1
+s2.QI.unknown 0x80070057
+s2.AddOverlayDirtyRect 0x80004001
+s2.Blt 0
+s2.Blt.badrect 0x88760096
+s2.Blt.fill 0
+s2.Blt.fill.badfx 0
+s2.BltBatch 0x80004001
+s2.BltFast 0
+s2.BltFast.badrect 0x88760096
+s2.BltFast.offedge 0x88760096
+s2.GetColorKey.none 0x887600d7
+s2.SetColorKey 0
+s2.GetColorKey 0 0x1f 0x1f
+s2.GetColorKey.null 0x80070057
+s2.SetColorKey.clear 0
+s2.GetColorKey.cleared 0x887600d7
+s2.GetBltStatus.canblt 0
+s2.GetBltStatus.done 0
+s2.GetBltStatus.bad 0x80070057
+s2.GetFlipStatus.canflip 0
+s2.GetFlipStatus.done 0
+s2.GetFlipStatus.bad 0x80070057
+s2.GetCaps 0 0x840
+s2.GetClipper.none 0x88760238
+s2.SetClipper 0
+s2.GetClipper 0 1
+s2.SetClipper.null 0
+s2.clipper.release 0
+s2.GetPalette.none 0x8876023c
+s2.SetPalette.16bit 0x88760091
+s2.SetPalette.null 0x88760091
+s2.GetPixelFormat.nosize 0
+s2.GetPixelFormat 0 0x40 16 0xf800 0x7e0 0x1f
+s2.GetPixelFormat.null 0x80070057
+s2.GetSurfaceDesc 0 0x100f 16 16 32
+s2.GetSurfaceDesc.badsize 0x80070057
+s2.GetSurfaceDesc.othersize 0x80070057
+s2.GetSurfaceDesc.null 0x80070057
+s2.Lock 0
+s2.Lock.busy 0x887601ae
+s2.Unlock 0
+s2.Unlock.notlocked 0x88760248
+s2.Lock.badrect 0x80070057
+s2.GetDC 0
+s2.GetDC.again 0x8876026c
+s2.ReleaseDC 0
+s2.ReleaseDC.again 0x8876024a
+s2.GetDC.mine 0
+s2.GetDC.other 0
+s2.ReleaseDC.foreign 0x8876086c
+s2.ReleaseDC.other 0
+s2.ReleaseDC.mine 0
+s2.IsLost 0
+s2.Restore 0
+s2.Initialize 0x88760005
+s2.GetOverlayPosition 0x88760244 57005 57005
+s2.SetOverlayPosition 0x88760244
+s2.UpdateOverlay 0x88760244
+s2.UpdateOverlayDisplay 0x80004001
+s2.UpdateOverlayZOrder 0x88760244
+s2.GetAttachedSurface.none 0x887600ff
+s2.AddAttachedSurface.offscreen 0
+s2.DeleteAttachedSurface.notattached 0
+s2.Flip.notflippable 0x88760246
+s2.GetDDInterface 0 1
+s2.GetDDInterface.null 0x80070057
+s2.PageLock 0
+s2.PageUnlock 0
+s2.src.release 0
+s2.Release.last 0
+s3.QI 0
+s3.AddRef 2
+s3.Release 1
+s3.QI.unknown 0x80070057
+s3.AddOverlayDirtyRect 0x80004001
+s3.Blt 0
+s3.Blt.badrect 0x88760096
+s3.Blt.fill 0
+s3.Blt.fill.badfx 0
+s3.BltBatch 0x80004001
+s3.BltFast 0
+s3.BltFast.badrect 0x88760096
+s3.BltFast.offedge 0x88760096
+s3.GetColorKey.none 0x887600d7
+s3.SetColorKey 0
+s3.GetColorKey 0 0x1f 0x1f
+s3.GetColorKey.null 0x80070057
+s3.SetColorKey.clear 0
+s3.GetColorKey.cleared 0x887600d7
+s3.GetBltStatus.canblt 0
+s3.GetBltStatus.done 0
+s3.GetBltStatus.bad 0x80070057
+s3.GetFlipStatus.canflip 0
+s3.GetFlipStatus.done 0
+s3.GetFlipStatus.bad 0x80070057
+s3.GetCaps 0 0x840
+s3.GetClipper.none 0x88760238
+s3.SetClipper 0
+s3.GetClipper 0 1
+s3.SetClipper.null 0
+s3.clipper.release 0
+s3.GetPalette.none 0x8876023c
+s3.SetPalette.16bit 0x88760091
+s3.SetPalette.null 0x88760091
+s3.GetPixelFormat.nosize 0
+s3.GetPixelFormat 0 0x40 16 0xf800 0x7e0 0x1f
+s3.GetPixelFormat.null 0x80070057
+s3.GetSurfaceDesc 0 0x100f 16 16 32
+s3.GetSurfaceDesc.badsize 0x80070057
+s3.GetSurfaceDesc.othersize 0x80070057
+s3.GetSurfaceDesc.null 0x80070057
+s3.Lock 0
+s3.Lock.busy 0x887601ae
+s3.Unlock 0
+s3.Unlock.notlocked 0x88760248
+s3.Lock.badrect 0x80070057
+s3.GetDC 0
+s3.GetDC.again 0x8876026c
+s3.ReleaseDC 0
+s3.ReleaseDC.again 0x8876024a
+s3.GetDC.mine 0
+s3.GetDC.other 0
+s3.ReleaseDC.foreign 0x8876086c
+s3.ReleaseDC.other 0
+s3.ReleaseDC.mine 0
+s3.IsLost 0
+s3.Restore 0
+s3.Initialize 0x88760005
+s3.GetOverlayPosition 0x88760244 57005 57005
+s3.SetOverlayPosition 0x88760244
+s3.UpdateOverlay 0x88760244
+s3.UpdateOverlayDisplay 0x80004001
+s3.UpdateOverlayZOrder 0x88760244
+s3.GetAttachedSurface.none 0x887600ff
+s3.AddAttachedSurface.offscreen 0
+s3.DeleteAttachedSurface.notattached 0
+s3.Flip.notflippable 0x88760246
+s3.GetDDInterface 0 1
+s3.GetDDInterface.null 0x80070057
+s3.PageLock 0
+s3.PageUnlock 0
+s3.SetSurfaceDesc.noflags 0x80070057
+s3.SetSurfaceDesc.null 0x80070057
+s3.SetSurfaceDesc.flags 0x80070057
+s3.src.release 0
+s3.Release.last 0
+s4.QI 0
+s4.AddRef 2
+s4.Release 1
+s4.QI.unknown 0x80070057
+s4.AddOverlayDirtyRect 0x80004001
+s4.Blt 0
+s4.Blt.badrect 0x88760096
+s4.Blt.fill 0
+s4.Blt.fill.badfx 0
+s4.BltBatch 0x80004001
+s4.BltFast 0
+s4.BltFast.badrect 0x88760096
+s4.BltFast.offedge 0x88760096
+s4.GetColorKey.none 0x887600d7
+s4.SetColorKey 0
+s4.GetColorKey 0 0x1f 0x1f
+s4.GetColorKey.null 0x80070057
+s4.SetColorKey.clear 0
+s4.GetColorKey.cleared 0x887600d7
+s4.GetBltStatus.canblt 0
+s4.GetBltStatus.done 0
+s4.GetBltStatus.bad 0x80070057
+s4.GetFlipStatus.canflip 0
+s4.GetFlipStatus.done 0
+s4.GetFlipStatus.bad 0x80070057
+s4.GetCaps 0 0x840
+s4.GetClipper.none 0x88760238
+s4.SetClipper 0
+s4.GetClipper 0 1
+s4.SetClipper.null 0
+s4.clipper.release 0
+s4.GetPalette.none 0x8876023c
+s4.SetPalette.16bit 0x88760091
+s4.SetPalette.null 0x88760091
+s4.GetPixelFormat.nosize 0
+s4.GetPixelFormat 0 0x40 16 0xf800 0x7e0 0x1f
+s4.GetPixelFormat.null 0x80070057
+s4.GetSurfaceDesc 0 0x100f 16 16 32
+s4.GetSurfaceDesc.badsize 0x80070057
+s4.GetSurfaceDesc.othersize 0x80070057
+s4.GetSurfaceDesc.null 0x80070057
+s4.Lock 0
+s4.Lock.busy 0x887601ae
+s4.Unlock 0
+s4.Unlock.notlocked 0x88760248
+s4.Lock.badrect 0x80070057
+s4.GetDC 0
+s4.GetDC.again 0x8876026c
+s4.ReleaseDC 0
+s4.ReleaseDC.again 0x8876024a
+s4.GetDC.mine 0
+s4.GetDC.other 0
+s4.ReleaseDC.foreign 0x8876086c
+s4.ReleaseDC.other 0
+s4.ReleaseDC.mine 0
+s4.IsLost 0
+s4.Restore 0
+s4.Initialize 0x88760005
+s4.GetOverlayPosition 0x88760244 57005 57005
+s4.SetOverlayPosition 0x88760244
+s4.UpdateOverlay 0x88760244
+s4.UpdateOverlayDisplay 0x80004001
+s4.UpdateOverlayZOrder 0x88760244
+s4.GetAttachedSurface.none 0x887600ff
+s4.AddAttachedSurface.offscreen 0
+s4.DeleteAttachedSurface.notattached 0
+s4.Flip.notflippable 0x88760246
+s4.GetDDInterface 0 1
+s4.GetDDInterface.null 0x80070057
+s4.PageLock 0
+s4.PageUnlock 0
+s4.SetSurfaceDesc.noflags 0x80070057
+s4.SetSurfaceDesc.null 0x80070057
+s4.SetSurfaceDesc.flags 0x80070057
+s4.SetPrivateData 0
+s4.GetPrivateData 0 0x12345678 4
+s4.FreePrivateData 0
+s4.FreePrivateData.again 0x887600ff
+s4.ChangeUniquenessValue 0
+s4.GetUniquenessValue 0 0
+s4.src.release 0
+s4.Release.last 0
+s7.QI 0
+s7.AddRef 2
+s7.Release 1
+s7.QI.unknown 0x80070057
+s7.AddOverlayDirtyRect 0x80004001
+s7.Blt 0
+s7.Blt.badrect 0x88760096
+s7.Blt.fill 0
+s7.Blt.fill.badfx 0
+s7.BltBatch 0x80004001
+s7.BltFast 0
+s7.BltFast.badrect 0x88760096
+s7.BltFast.offedge 0x88760096
+s7.GetColorKey.none 0x887600d7
+s7.SetColorKey 0
+s7.GetColorKey 0 0x1f 0x1f
+s7.GetColorKey.null 0x80070057
+s7.SetColorKey.clear 0
+s7.GetColorKey.cleared 0x887600d7
+s7.GetBltStatus.canblt 0
+s7.GetBltStatus.done 0
+s7.GetBltStatus.bad 0x80070057
+s7.GetFlipStatus.canflip 0
+s7.GetFlipStatus.done 0
+s7.GetFlipStatus.bad 0x80070057
+s7.GetCaps 0 0x840
+s7.GetClipper.none 0x88760238
+s7.SetClipper 0
+s7.GetClipper 0 1
+s7.SetClipper.null 0
+s7.clipper.release 0
+s7.GetPalette.none 0x8876023c
+s7.SetPalette.16bit 0x88760091
+s7.SetPalette.null 0x88760091
+s7.GetPixelFormat.nosize 0
+s7.GetPixelFormat 0 0x40 16 0xf800 0x7e0 0x1f
+s7.GetPixelFormat.null 0x80070057
+s7.GetSurfaceDesc 0 0x100f 16 16 32
+s7.GetSurfaceDesc.badsize 0x80070057
+s7.GetSurfaceDesc.othersize 0x80070057
+s7.GetSurfaceDesc.null 0x80070057
+s7.Lock 0
+s7.Lock.busy 0x887601ae
+s7.Unlock 0
+s7.Unlock.notlocked 0x88760248
+s7.Lock.badrect 0x80070057
+s7.GetDC 0
+s7.GetDC.again 0x8876026c
+s7.ReleaseDC 0
+s7.ReleaseDC.again 0x8876024a
+s7.GetDC.mine 0
+s7.GetDC.other 0
+s7.ReleaseDC.foreign 0x8876086c
+s7.ReleaseDC.other 0
+s7.ReleaseDC.mine 0
+s7.IsLost 0
+s7.Restore 0
+s7.Initialize 0x88760005
+s7.GetOverlayPosition 0x88760244 57005 57005
+s7.SetOverlayPosition 0x88760244
+s7.UpdateOverlay 0x88760244
+s7.UpdateOverlayDisplay 0x80004001
+s7.UpdateOverlayZOrder 0x88760244
+s7.GetAttachedSurface.none 0x887600ff
+s7.AddAttachedSurface.offscreen 0x8876000a
+s7.DeleteAttachedSurface.notattached 0x887601cc
+s7.Flip.notflippable 0x88760246
+s7.GetDDInterface 0 1
+s7.GetDDInterface.null 0x80070057
+s7.PageLock 0
+s7.PageUnlock 0
+s7.SetSurfaceDesc.noflags 0x80070057
+s7.SetSurfaceDesc.null 0x80070057
+s7.SetSurfaceDesc.flags 0x80070057
+s7.SetPrivateData 0
+s7.GetPrivateData 0 0x12345678 4
+s7.FreePrivateData 0
+s7.FreePrivateData.again 0x887600ff
+s7.ChangeUniquenessValue 0
+s7.GetUniquenessValue 0 0
+s7.SetPriority 0x80070057
+s7.GetPriority 0x88760082 0xdead
+s7.SetLOD 0x88760082
+s7.GetLOD 0x88760082 0xdead
+s7.src.release 0
+s7.Release.last 0
+surfdd.Release 0
+clipper.AddRef 2
+clipper.Release 1
+clipper.QI.unknown 0
+clipper.QI.unknown.release 1
+clipper.QI.palette 0x80004002
+clipper.Initialize 0
+clipper.GetClipList.empty 0x887600cd
+clipper.GetHWnd.none 0 1
+clipper.IsClipListChanged 0 0
+clipper.SetClipList 0
+clipper.GetClipList.size 0 48
+clipper.SetHWnd.withlist 0
+clipper.SetClipList.withhwnd 0x88760237
+clipper.GetHWnd 0 1
+clipper.SetHWnd.bad 0
+clipper.SetHWnd.null 0
+clipper.Release.last 0
+palette.AddRef 2
+palette.Release 1
+palette.QI.unknown 0
+palette.QI.unknown.release 1
+palette.QI.clipper 0x80004002
+palette.Initialize 0x88760005
+palette.GetCaps 0 0x1
+palette.SetEntries 0
+palette.GetEntries 0 00000000 11111111 11111111
+palette.GetEntries.past 0x8876086c
+palette.GetEntries.flags 0x8876086c
+palette.SetEntries.past 0
+palette.Release.last 0
+primary.create 0
+gamma.QI 0
+gamma.AddRef 2
+gamma.Release 1
+gamma.QI.surface 0
+gamma.QI.surface.release 1
+gamma.GetGammaRamp 0 0xcccc 0xcccc 0xcccc
+gamma.GetGammaRamp.null 0x80070057
+gamma.SetGammaRamp.null 0x80070057
+gamma.SetGammaRamp 0
+gamma.Release.last 0
+primary.Release 0
+dd.Release 0

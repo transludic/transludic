@@ -113,15 +113,16 @@ fn locale_exports_by_version() {
     }
 }
 
-/// setlocale's refusal of a named locale (Wine accepts "English") is in the faked registry,
-/// not silent.
+/// setlocale refuses a name no carried locale matches ("Klingon": NULL in Wine too), and says so
+/// in the faked registry (Wine may match a locale kernel32 doesn't carry); "C" is C, with no mark.
+/// (Named locales: locale_named_tests.)
 #[test]
 fn setlocale_refusal_is_recorded() {
     in_own_process(
         concat!(module_path!(), "::setlocale_refusal_is_recorded"),
         || {
             let mut ctx = ctx();
-            let name = super::tests::put(&mut ctx, super::tests::A, b"English");
+            let name = super::tests::put(&mut ctx, super::tests::A, b"Klingon");
             assert_eq!(setlocale(&mut ctx, 0, name), 0);
             assert!(
                 crate::faked::snapshot()
@@ -133,7 +134,6 @@ fn setlocale_refusal_is_recorded() {
                             && n >= 1
                     })
             );
-            // "C" and "" are the C locale, with no mark.
             let c = super::tests::put(&mut ctx, super::tests::A, b"C");
             let r = setlocale(&mut ctx, 0, c);
             assert_eq!(ctx.memory.read_cstr(r), b"C");
@@ -141,8 +141,7 @@ fn setlocale_refusal_is_recorded() {
     );
 }
 
-/// setlocale: a category outside LC_ALL..LC_TIME is NULL; "" (Wine: the user's named default
-/// locale) is C here, and says so in the faked registry.
+/// setlocale: a category outside LC_ALL..LC_TIME is NULL; "" is the user's named default locale.
 #[test]
 fn setlocale_categories_and_default() {
     in_own_process(
@@ -160,15 +159,14 @@ fn setlocale_categories_and_default() {
                 name(r6),
                 name(rm1)
             ));
+            // "" is the user's default locale, a named one (en-US here, as in the probe's prefix).
             let empty = super::tests::put(&mut ctx, super::tests::A, b"");
-            assert_ne!(setlocale(&mut ctx, 0, empty), 0);
-            assert!(
-                crate::faked::snapshot()
-                    .iter()
-                    .any(|&(kind, area, what, _)| {
-                        kind == "differs" && area == "msvcrt" && what.starts_with("setlocale(\"\")")
-                    })
-            );
+            let r = setlocale(&mut ctx, 0, empty);
+            assert_ne!(r, 0);
+            let is_c = (ctx.memory.read_cstr(r) == b"C") as i32;
+            wine(&format!("setlocale(LC_ALL, \"\") is C {is_c}"));
+            let c = super::tests::put(&mut ctx, super::tests::A, b"C");
+            setlocale(&mut ctx, 0, c);
         },
     );
 }
