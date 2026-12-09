@@ -2878,7 +2878,12 @@ pub fn GetCurrentObject(_ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
 pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
     let state = gdi32::lock();
     if let Some(dc) = state.dcs.get(h) {
-        return if dc.hwnd == 0 { OBJ_MEMDC } else { OBJ_DC };
+        // (A display DC, CreateDC("DISPLAY") or GetDC(NULL), is OBJ_DC too: dcobj.rs.)
+        return if dc.hwnd == 0 && !dc.display {
+            OBJ_MEMDC
+        } else {
+            OBJ_DC
+        };
     }
     match state.objects.get(h) {
         Some(Object::Pen(_)) => OBJ_PEN,
