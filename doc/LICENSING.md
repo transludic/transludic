@@ -189,6 +189,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/kernel32/nls.rs (when present) | (data; comes with k32cov-fixes) | nls/*.nls |
 | win32/winapi/src/kernel32/nls_casemap.bin (when present) | (data; comes with k32cov-fixes) | nls/l_intl.nls |
 | win32/winapi/src/kernel32/nls_ctype.bin (when present) | (data; comes with k32cov-fixes) | nls/*.nls |
+| win32/winapi/src/user32/misc.rs | `SYS_COLORS` entries 25-30, the default system colors (data) | dlls/win32u/sysparams.c |
 | win32/winapi/src/user32/wine_tests.rs (when present) | (data; comes with uicov-fixes) | dlls/user32/tests |
 | win32/winapi/src/ws2_32.rs (when present) | `gethostname_bad_buffers` (data; comes with panicburn-fixes) | dlls/ws2_32/tests |
 
