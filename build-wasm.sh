@@ -169,6 +169,30 @@ for package in $packages; do
             images+=("$stem=$img"); image_features+=(-F "$crate/split_image")
         done
     fi
+    # Prune to profile (tc TC_KEEP_FUNCS): the program's crates' cold code (generated::cold_NN)
+    # goes into a module of its own, "cold", fetched in the background (runtime cold.rs), with the
+    # list of the cold functions (their crates' cold.funcs), which the runtime reads first.
+    cold_list=
+    if (( ${#found[@]} == 1 )); then
+        cold_dirs=$(ls -d "${found[0]%/Cargo.toml}"/*/ 2>/dev/null)
+    else
+        cold_dirs=$(sed -n '/^members = \[/,/^\]/s/^ *"\([^"]*\)",*$/\1/p' Cargo.toml)
+    fi
+    for d in $cold_dirs; do
+        if [[ -f $d/cold.funcs ]] && grep -qs "^name = \"${file%_prog}_" "$d/Cargo.toml"; then
+            cold_list=$(realpath -m "$target_dir")/$file.cold.funcs
+            break
+        fi
+    done
+    if [[ -n $cold_list && "${WASM_SPLIT:-}" != 0 ]]; then
+        for d in $cold_dirs; do
+            grep -qs "^name = \"${file%_prog}_" "$d/Cargo.toml" && cat "$d/cold.funcs" 2>/dev/null
+        done > "$cold_list"
+        images+=("cold=$cold_list")
+        echo "$file: $(wc -l < "$cold_list") cold functions (prune to profile)"
+    else
+        cold_list=
+    fi
     RUSTFLAGS="$RUSTFLAGS $remap" CARGO_TARGET_DIR=$(realpath -m "$target_dir") \
     cargo +nightly build "${manifest[@]}" -F wasm_worker "${image_features[@]}" $(guest_feature $package) --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
     wasm-bindgen --out-dir $out_dir/${file} --typescript --target web --reference-types \
@@ -183,6 +207,10 @@ for package in $packages; do
     python3 -I web/wasm_bss.py $out_dir/${file}/${file}_bg.wasm
     rm -f $out_dir/${file}/${file}.*.wasm $out_dir/${file}/${file}.*.img $out_dir/${file}/${file}.split.json
     pattern=$(split_pattern $file)
+    if [[ -n $cold_list ]]; then
+        cold="${file%_prog}_\w+\[[0-9a-f]+\]::generated::(cold)_\d+::"
+        pattern=${pattern:+(?:$pattern)|}(?:$cold)
+    fi
     wasm_split=${WASM_SPLIT:-$(dirname "$(command -v "$wasm_opt" || echo .)")/wasm-split}
     if [[ -n "$pattern" && "$wasm_split" != 0 ]]; then
         if [[ -x "$wasm_split" ]]; then
