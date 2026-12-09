@@ -76,6 +76,8 @@ pub fn ordinal115(ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> 
     WSAStartup(ctx, wVersionRequested, lpWSAData)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec WSACleanup
+// Wine: dlls/wsock32/wsock32.spec WSACleanup (forwarded to ws2_32.WSACleanup; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn WSACleanup(ctx: &mut Context) -> i32 {
     if null() {
@@ -84,11 +86,15 @@ pub fn WSACleanup(ctx: &mut Context) -> i32 {
     ws2_32::WSACleanup(ctx)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec WSACleanup
+// Wine: dlls/wsock32/wsock32.spec WSACleanup (forwarded to ws2_32.WSACleanup; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal116(ctx: &mut Context) -> i32 {
     WSACleanup(ctx)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec WSAGetLastError
+// Wine: dlls/wsock32/wsock32.spec WSAGetLastError (forwarded to ws2_32.WSAGetLastError; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn WSAGetLastError(ctx: &mut Context) -> u32 {
     ws2_32::WSAGetLastError(ctx) as u32
@@ -99,6 +105,8 @@ pub fn ordinal111(ctx: &mut Context) -> u32 {
     WSAGetLastError(ctx)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec socket
+// Wine: dlls/wsock32/wsock32.spec socket (forwarded to ws2_32.socket; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn socket(ctx: &mut Context, af: i32, type_: i32, protocol: i32) -> u32 {
     if null() {
@@ -112,6 +120,8 @@ pub fn ordinal23(ctx: &mut Context, af: i32, type_: i32, protocol: i32) -> u32 {
     socket(ctx, af, type_, protocol)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec accept
+// Wine: dlls/wsock32/wsock32.spec accept (forwarded to ws2_32.accept; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn accept(ctx: &mut Context, s: u32, addr: u32, addrlen: u32) -> u32 {
     if null() {
@@ -126,6 +136,8 @@ pub fn ordinal1(ctx: &mut Context, s: u32, addr: u32, addrlen: u32) -> u32 {
     accept(ctx, s, addr, addrlen)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec bind
+// Wine: dlls/wsock32/wsock32.spec bind (forwarded to ws2_32.bind; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn bind(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     if null() {
@@ -145,6 +157,8 @@ pub fn ordinal2(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     bind(ctx, s, name, namelen)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec closesocket
+// Wine: dlls/wsock32/wsock32.spec closesocket (forwarded to ws2_32.closesocket; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn closesocket(ctx: &mut Context, s: u32) -> i32 {
     if null() {
@@ -153,11 +167,15 @@ pub fn closesocket(ctx: &mut Context, s: u32) -> i32 {
     ws2_32::closesocket(ctx, s)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec closesocket
+// Wine: dlls/wsock32/wsock32.spec closesocket (forwarded to ws2_32.closesocket; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal3(ctx: &mut Context, s: u32) -> i32 {
     closesocket(ctx, s)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec connect
+// Wine: dlls/wsock32/wsock32.spec connect (forwarded to ws2_32.connect; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn connect(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     if null() {
@@ -166,6 +184,8 @@ pub fn connect(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     ws2_32::connect(ctx, s, name, namelen as i32)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec connect
+// Wine: dlls/wsock32/wsock32.spec connect (forwarded to ws2_32.connect; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal4(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     connect(ctx, s, name, namelen)
@@ -184,11 +204,15 @@ pub fn getpeername(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     ws2_32::getpeername(ctx, s, name, namelen)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec getpeername
+// Wine: dlls/wsock32/wsock32.spec getpeername (forwarded to ws2_32.getpeername; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal5(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     getpeername(ctx, s, name, namelen)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec getsockname
+// Wine: dlls/wsock32/wsock32.spec getsockname (forwarded to ws2_32.getsockname; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn getsockname(ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     if null() {
@@ -231,6 +255,8 @@ pub fn getsockopt(
     ws2_32::getsockopt(ctx, s, level as i32, optname as i32, optval, optlen)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec getsockopt
+// Wine: dlls/wsock32/wsock32.spec getsockopt (forwarded to ws2_32.getsockopt; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal7(
     ctx: &mut Context,
@@ -243,6 +269,8 @@ pub fn ordinal7(
     getsockopt(ctx, s, level, optname, optval, optlen)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec ioctlsocket
+// Wine: dlls/wsock32/wsock32.spec ioctlsocket (forwarded to ws2_32.ioctlsocket; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ioctlsocket(ctx: &mut Context, s: u32, cmd: u32, argp: u32) -> i32 {
     if null() {
@@ -251,11 +279,15 @@ pub fn ioctlsocket(ctx: &mut Context, s: u32, cmd: u32, argp: u32) -> i32 {
     ws2_32::ioctlsocket(ctx, s, cmd as i32, argp)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec ioctlsocket
+// Wine: dlls/wsock32/wsock32.spec ioctlsocket (forwarded to ws2_32.ioctlsocket; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal12(ctx: &mut Context, s: u32, cmd: u32, argp: u32) -> i32 {
     ioctlsocket(ctx, s, cmd, argp)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec listen
+// Wine: dlls/wsock32/wsock32.spec listen (forwarded to ws2_32.listen; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn listen(ctx: &mut Context, s: u32, backlog: u32) -> i32 {
     if null() {
@@ -264,11 +296,15 @@ pub fn listen(ctx: &mut Context, s: u32, backlog: u32) -> i32 {
     ws2_32::listen(ctx, s, backlog as i32)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec listen
+// Wine: dlls/wsock32/wsock32.spec listen (forwarded to ws2_32.listen; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal13(ctx: &mut Context, s: u32, backlog: u32) -> i32 {
     listen(ctx, s, backlog)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec recv
+// Wine: dlls/wsock32/wsock32.spec recv (forwarded to ws2_32.recv; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn recv(ctx: &mut Context, s: u32, buf: u32, len: u32, flags: u32) -> i32 {
     if null() {
@@ -277,11 +313,15 @@ pub fn recv(ctx: &mut Context, s: u32, buf: u32, len: u32, flags: u32) -> i32 {
     ws2_32::recv(ctx, s, buf, len as i32, flags as i32)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec recv
+// Wine: dlls/wsock32/wsock32.spec recv (forwarded to ws2_32.recv; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal16(ctx: &mut Context, s: u32, buf: u32, len: u32, flags: u32) -> i32 {
     recv(ctx, s, buf, len, flags)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec recvfrom
+// Wine: dlls/wsock32/wsock32.spec recvfrom (forwarded to ws2_32.recvfrom; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn recvfrom(
     ctx: &mut Context,
@@ -298,6 +338,8 @@ pub fn recvfrom(
     ws2_32::recvfrom(ctx, s, buf, len as i32, flags as i32, from, fromlen)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec recvfrom
+// Wine: dlls/wsock32/wsock32.spec recvfrom (forwarded to ws2_32.recvfrom; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal17(
     ctx: &mut Context,
@@ -311,6 +353,8 @@ pub fn ordinal17(
     recvfrom(ctx, s, buf, len, flags, from, fromlen)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec select
+// Wine: dlls/wsock32/wsock32.spec select (forwarded to ws2_32.select; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn select(
     ctx: &mut Context,
@@ -326,6 +370,8 @@ pub fn select(
     ws2_32::select(ctx, nfds as i32, readfds, writefds, exceptfds, timeout)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec select
+// Wine: dlls/wsock32/wsock32.spec select (forwarded to ws2_32.select; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal18(
     ctx: &mut Context,
@@ -338,6 +384,8 @@ pub fn ordinal18(
     select(ctx, nfds, readfds, writefds, exceptfds, timeout)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec send
+// Wine: dlls/wsock32/wsock32.spec send (forwarded to ws2_32.send; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn send(ctx: &mut Context, s: u32, buf: u32, len: u32, flags: u32) -> i32 {
     if null() {
@@ -346,11 +394,15 @@ pub fn send(ctx: &mut Context, s: u32, buf: u32, len: u32, flags: u32) -> i32 {
     ws2_32::send(ctx, s, buf, len as i32, flags as i32)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec send
+// Wine: dlls/wsock32/wsock32.spec send (forwarded to ws2_32.send; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal19(ctx: &mut Context, s: u32, buf: u32, len: u32, flags: u32) -> i32 {
     send(ctx, s, buf, len, flags)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec sendto
+// Wine: dlls/wsock32/wsock32.spec sendto (forwarded to ws2_32.sendto; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn sendto(
     ctx: &mut Context,
@@ -367,6 +419,8 @@ pub fn sendto(
     ws2_32::sendto(ctx, s, buf, len as i32, flags as i32, to, tolen as i32)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec sendto
+// Wine: dlls/wsock32/wsock32.spec sendto (forwarded to ws2_32.sendto; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal20(
     ctx: &mut Context,
@@ -398,6 +452,8 @@ pub fn setsockopt(
     ws2_32::setsockopt(ctx, s, level as i32, optname as i32, optval, optlen as i32)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec setsockopt
+// Wine: dlls/wsock32/wsock32.spec setsockopt (forwarded to ws2_32.setsockopt; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal21(
     ctx: &mut Context,
@@ -410,6 +466,8 @@ pub fn ordinal21(
     setsockopt(ctx, s, level, optname, optval, optlen)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec shutdown
+// Wine: dlls/wsock32/wsock32.spec shutdown (forwarded to ws2_32.shutdown; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn shutdown(ctx: &mut Context, s: u32, how: u32) -> i32 {
     if null() {
@@ -418,11 +476,15 @@ pub fn shutdown(ctx: &mut Context, s: u32, how: u32) -> i32 {
     ws2_32::shutdown(ctx, s, how as i32)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec shutdown
+// Wine: dlls/wsock32/wsock32.spec shutdown (forwarded to ws2_32.shutdown; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal22(ctx: &mut Context, s: u32, how: u32) -> i32 {
     shutdown(ctx, s, how)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec gethostbyname
+// Wine: dlls/wsock32/wsock32.spec gethostbyname (forwarded to ws2_32.gethostbyname; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn gethostbyname(ctx: &mut Context, name: u32) -> u32 {
     if null() {
@@ -436,6 +498,8 @@ pub fn ordinal52(ctx: &mut Context, name: u32) -> u32 {
     gethostbyname(ctx, name)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec gethostname
+// Wine: dlls/wsock32/wsock32.spec gethostname (forwarded to ws2_32.gethostname; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn gethostname(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
     ws2_32::gethostname(ctx, name, namelen)
@@ -446,46 +510,64 @@ pub fn ordinal57(ctx: &mut Context, name: u32, namelen: i32) -> i32 {
     gethostname(ctx, name, namelen)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec htonl
+// Wine: dlls/wsock32/wsock32.spec htonl (forwarded to ws2_32.htonl; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn htonl(ctx: &mut Context, hostlong: u32) -> u32 {
     ws2_32::htonl(ctx, hostlong)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec htonl
+// Wine: dlls/wsock32/wsock32.spec htonl (forwarded to ws2_32.htonl; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal8(ctx: &mut Context, hostlong: u32) -> u32 {
     htonl(ctx, hostlong)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec ntohl
+// Wine: dlls/wsock32/wsock32.spec ntohl (forwarded to ws2_32.ntohl; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ntohl(ctx: &mut Context, netlong: u32) -> u32 {
     ws2_32::ntohl(ctx, netlong)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec ntohl
+// Wine: dlls/wsock32/wsock32.spec ntohl (forwarded to ws2_32.ntohl; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal14(ctx: &mut Context, netlong: u32) -> u32 {
     ntohl(ctx, netlong)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec htons
+// Wine: dlls/wsock32/wsock32.spec htons (forwarded to ws2_32.htons; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn htons(ctx: &mut Context, hostshort: u32) -> u32 {
     ws2_32::htons(ctx, hostshort)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec htons
+// Wine: dlls/wsock32/wsock32.spec htons (forwarded to ws2_32.htons; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal9(ctx: &mut Context, hostshort: u32) -> u32 {
     htons(ctx, hostshort)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec ntohs
+// Wine: dlls/wsock32/wsock32.spec ntohs (forwarded to ws2_32.ntohs; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ntohs(ctx: &mut Context, netshort: u32) -> u32 {
     ws2_32::ntohs(ctx, netshort)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec ntohs
+// Wine: dlls/wsock32/wsock32.spec ntohs (forwarded to ws2_32.ntohs; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal15(ctx: &mut Context, netshort: u32) -> u32 {
     ntohs(ctx, netshort)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec inet_addr
+// Wine: dlls/wsock32/wsock32.spec inet_addr (forwarded to ws2_32.inet_addr; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn inet_addr(ctx: &mut Context, cp: u32) -> u32 {
     ws2_32::inet_addr(ctx, cp)
@@ -496,16 +578,22 @@ pub fn ordinal10(ctx: &mut Context, cp: u32) -> u32 {
     inet_addr(ctx, cp)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec inet_ntoa
+// Wine: dlls/wsock32/wsock32.spec inet_ntoa (forwarded to ws2_32.inet_ntoa; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn inet_ntoa(ctx: &mut Context, addr: u32) -> u32 {
     ws2_32::inet_ntoa(ctx, addr)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec inet_ntoa
+// Wine: dlls/wsock32/wsock32.spec inet_ntoa (forwarded to ws2_32.inet_ntoa; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal11(ctx: &mut Context, addr: u32) -> u32 {
     inet_ntoa(ctx, addr)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec WSAAsyncSelect
+// Wine: dlls/wsock32/wsock32.spec WSAAsyncSelect (forwarded to ws2_32.WSAAsyncSelect; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn WSAAsyncSelect(ctx: &mut Context, s: u32, hWnd: u32, wMsg: u32, lEvent: i32) -> i32 {
     if null() {
@@ -515,11 +603,15 @@ pub fn WSAAsyncSelect(ctx: &mut Context, s: u32, hWnd: u32, wMsg: u32, lEvent: i
     ws2_32::WSAAsyncSelect(ctx, s, hWnd, wMsg, lEvent)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec WSAAsyncSelect
+// Wine: dlls/wsock32/wsock32.spec WSAAsyncSelect (forwarded to ws2_32.WSAAsyncSelect; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal101(ctx: &mut Context, s: u32, hWnd: u32, wMsg: u32, lEvent: i32) -> i32 {
     WSAAsyncSelect(ctx, s, hWnd, wMsg, lEvent)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec WSAAsyncGetHostByName
+// Wine: dlls/wsock32/wsock32.spec WSAAsyncGetHostByName (forwarded to ws2_32.WSAAsyncGetHostByName; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn WSAAsyncGetHostByName(
     ctx: &mut Context,
@@ -532,6 +624,8 @@ pub fn WSAAsyncGetHostByName(
     ws2_32::WSAAsyncGetHostByName(ctx, hWnd, wMsg, name, buf, buflen)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec WSAAsyncGetHostByName
+// Wine: dlls/wsock32/wsock32.spec WSAAsyncGetHostByName (forwarded to ws2_32.WSAAsyncGetHostByName; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal103(
     ctx: &mut Context,
@@ -544,11 +638,15 @@ pub fn ordinal103(
     WSAAsyncGetHostByName(ctx, hWnd, wMsg, name, buf, buflen)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec WSACancelAsyncRequest
+// Wine: dlls/wsock32/wsock32.spec WSACancelAsyncRequest (forwarded to ws2_32.WSACancelAsyncRequest; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn WSACancelAsyncRequest(ctx: &mut Context, hAsyncTaskHandle: u32) -> i32 {
     ws2_32::WSACancelAsyncRequest(ctx, hAsyncTaskHandle)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec WSACancelAsyncRequest
+// Wine: dlls/wsock32/wsock32.spec WSACancelAsyncRequest (forwarded to ws2_32.WSACancelAsyncRequest; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ordinal108(ctx: &mut Context, hAsyncTaskHandle: u32) -> i32 {
     WSACancelAsyncRequest(ctx, hAsyncTaskHandle)
@@ -583,11 +681,15 @@ fn localhost_hostent(ctx: &mut Context) -> u32 {
     h
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec __WSAFDIsSet
+// Wine: dlls/wsock32/wsock32.spec __WSAFDIsSet (forwarded to ws2_32.__WSAFDIsSet; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn __WSAFDIsSet(ctx: &mut Context, fd: u32, set: u32) -> i32 {
     ws2_32::__WSAFDIsSet(ctx, fd, set)
 }
 
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec __WSAFDIsSet
+// Wine: dlls/wsock32/wsock32.spec __WSAFDIsSet (forwarded to ws2_32.__WSAFDIsSet; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 /// __WSAFDIsSet by ordinal (151; Halo): ws2_32's.
 #[win32_derive::dllexport]
 pub fn ordinal151(ctx: &mut Context, fd: u32, set: u32) -> i32 {

@@ -113,21 +113,25 @@ pub fn lineMakeCall(
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
+// Wine: dlls/tapi32/line.c lineAnswer (a FIXME stub there; unimplemented_call here, registered)
 #[win32_derive::dllexport]
 pub fn lineAnswer(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("tapi32!lineAnswer", 0x80000048u32, a0, a1, a2)
 }
 
+// Wine: dlls/tapi32/line.c lineDeallocateCall (a FIXME stub there; unimplemented_call here, registered)
 #[win32_derive::dllexport]
 pub fn lineDeallocateCall(_ctx: &mut Context, a0: u32) -> u32 {
     crate::unimplemented_call!("tapi32!lineDeallocateCall", 0x80000048u32, a0)
 }
 
+// Wine: dlls/tapi32/line.c lineDrop (a FIXME stub there; unimplemented_call here, registered)
 #[win32_derive::dllexport]
 pub fn lineDrop(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("tapi32!lineDrop", 0x80000048u32, a0, a1, a2)
 }
 
+// Wine: dlls/tapi32/line.c lineGetCallStatus (a FIXME stub there; unimplemented_call here, registered)
 #[win32_derive::dllexport]
 pub fn lineGetCallStatus(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("tapi32!lineGetCallStatus", 0x80000048u32, a0, a1)

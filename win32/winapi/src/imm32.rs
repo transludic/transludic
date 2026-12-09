@@ -1,12 +1,12 @@
 //! The input method manager. There are no input methods, but every window has an input
-//! context, as under Wine: the thread's default one, until ImmAssociateContext gives it another
-//! (or none). Recorded under Wine 12 by deusex-web tools/wineprobe/misccov_small.c.
+//! context, as under Wine (the thread's default one, until ImmAssociateContext gives it another
+//! or none). Recorded under Wine 12 by deusex-web tools/wineprobe/misccov_small.c.
 
 use runtime::Context;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// The default input context every window starts with (Wine: one per thread, made by win32u;
+/// The default input context every window starts with (Wine makes one per thread, in win32u;
 /// the program's windows share it here). Its value is opaque to programs.
 const DEFAULT_HIMC: u32 = 0x0001_0101;
 const ERROR_INVALID_HANDLE: u32 = 6;

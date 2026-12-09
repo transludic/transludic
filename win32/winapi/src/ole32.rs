@@ -156,6 +156,7 @@ pub const CLASS_DLLS: &[(&str, u128, &str)] = &[
 /// starts the same), the DxDiag provider (dxdiagn.rs) and DirectPlay and its lobby (dplayx.rs).
 /// Others, such as the A3D and EAX drivers that audio libraries probe for, are reported as not
 /// registered.
+// provenance: wine-informed dlls/combase/combase.c CoCreateInstance
 // Wine: dlls/combase/combase.c CoCreateInstance (CoCreateInstanceEx: REGDB_E_CLASSNOTREG for a class
 // without a registered server)
 #[win32_derive::dllexport]

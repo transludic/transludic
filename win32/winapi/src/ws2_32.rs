@@ -71,6 +71,8 @@ pub fn WSASetLastError(_ctx: &mut Context, iError: i32) {
     crate::kernel32::set_last_error(iError as u32);
 }
 
+// provenance: wine-informed dlls/ws2_32/socket.c WSAIoctl
+// Wine: dlls/ws2_32/socket.c WSAIoctl (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 /// WSAIoctl, ioctlsocket and the other calls on a socket: WSAENOTSOCK, their out-parameters
 /// untouched (Wine 12, never started: tools/wineprobe/ws2_32_nostartup.wine.txt).
 #[win32_derive::dllexport]
@@ -102,30 +104,44 @@ pub fn socket(_ctx: &mut Context, af: i32, ty: i32, protocol: i32) -> i32 {
 pub fn closesocket(_ctx: &mut Context, s: u32) -> i32 {
     fail_with(WSANOTINITIALISED)
 }
+// provenance: wine-informed dlls/ws2_32/socket.c bind
+// Wine: dlls/ws2_32/socket.c bind (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn bind(_ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
     not_a_socket()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c connect
+// Wine: dlls/ws2_32/socket.c connect (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn connect(_ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
     not_a_socket()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c listen
+// Wine: dlls/ws2_32/socket.c listen (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn listen(_ctx: &mut Context, s: u32, backlog: i32) -> i32 {
     not_a_socket()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c accept
+// Wine: dlls/ws2_32/socket.c accept (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn accept(_ctx: &mut Context, s: u32, addr: u32, addrlen: u32) -> i32 {
     not_a_socket()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c send
+// Wine: dlls/ws2_32/socket.c send (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn send(_ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
     not_a_socket()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c recv
+// Wine: dlls/ws2_32/socket.c recv (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn recv(_ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
     not_a_socket()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c sendto
+// Wine: dlls/ws2_32/socket.c sendto (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn sendto(
     _ctx: &mut Context,
@@ -138,6 +154,8 @@ pub fn sendto(
 ) -> i32 {
     not_a_socket()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c recvfrom
+// Wine: dlls/ws2_32/socket.c recvfrom (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn recvfrom(
     _ctx: &mut Context,
@@ -179,10 +197,14 @@ pub fn __WSAFDIsSet(ctx: &mut Context, fd: u32, set: u32) -> i32 {
         .filter_map(|i| set.checked_add(4)?.checked_add(i.checked_mul(4)?))
         .any(|a| ctx.memory.read::<u32>(a) == fd) as i32
 }
+// provenance: wine-informed dlls/ws2_32/socket.c ioctlsocket
+// Wine: dlls/ws2_32/socket.c ioctlsocket (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ioctlsocket(_ctx: &mut Context, s: u32, cmd: i32, argp: u32) -> i32 {
     not_a_socket()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c setsockopt
+// Wine: dlls/ws2_32/socket.c setsockopt (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn setsockopt(
     _ctx: &mut Context,
@@ -194,6 +216,8 @@ pub fn setsockopt(
 ) -> i32 {
     not_a_socket()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c getsockopt
+// Wine: dlls/ws2_32/socket.c getsockopt (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn getsockopt(
     _ctx: &mut Context,
@@ -205,14 +229,20 @@ pub fn getsockopt(
 ) -> i32 {
     not_a_socket()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c getsockname
+// Wine: dlls/ws2_32/socket.c getsockname (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn getsockname(_ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     not_a_socket()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c getpeername
+// Wine: dlls/ws2_32/socket.c getpeername (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn getpeername(_ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
     not_a_socket()
 }
+// provenance: wine-informed dlls/ws2_32/socket.c shutdown
+// Wine: dlls/ws2_32/socket.c shutdown (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn shutdown(_ctx: &mut Context, s: u32, how: i32) -> i32 {
     not_a_socket()
@@ -595,6 +625,7 @@ pub fn htonl(_ctx: &mut Context, hostlong: u32) -> u32 {
     hostlong.swap_bytes()
 }
 /// inet_ntoa: the dotted address in one buffer per thread on Windows; one shared buffer here.
+// provenance: wine-informed dlls/ws2_32/protocol.c inet_ntoa
 #[win32_derive::dllexport]
 pub fn inet_ntoa(ctx: &mut Context, addr: u32) -> u32 {
     static BUF: AtomicU32 = AtomicU32::new(0);
@@ -618,12 +649,16 @@ pub fn inet_ntoa(ctx: &mut Context, addr: u32) -> u32 {
 
 // Multiplayer-only entry points of id Tech 4 (Prey), by ordinal.
 
+// provenance: wine-informed dlls/ws2_32/socket.c accept
+// Wine: dlls/ws2_32/socket.c accept (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 /// accept (ordinal 1).
 #[win32_derive::dllexport]
 pub fn ordinal1(ctx: &mut Context, s: u32, addr: u32, addrlen: u32) -> i32 {
     accept(ctx, s, addr, addrlen)
 }
 
+// provenance: wine-informed dlls/ws2_32/socket.c listen
+// Wine: dlls/ws2_32/socket.c listen (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 /// listen (ordinal 13).
 #[win32_derive::dllexport]
 pub fn ordinal13(ctx: &mut Context, s: u32, backlog: i32) -> i32 {
@@ -654,6 +689,8 @@ pub fn ordinal113(_ctx: &mut Context) -> i32 {
     0
 }
 
+// provenance: wine-informed dlls/ws2_32/socket.c __WSAFDIsSet
+// Wine: dlls/ws2_32/socket.c __WSAFDIsSet
 /// __WSAFDIsSet (ordinal 151).
 #[win32_derive::dllexport]
 pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> i32 {
