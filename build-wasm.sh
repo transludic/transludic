@@ -186,7 +186,8 @@ for package in $packages; do
     done
     if [[ -n $cold_list && "${WASM_SPLIT:-}" != 0 ]]; then
         for d in $cold_dirs; do
-            grep -qs "^name = \"${file%_prog}_" "$d/Cargo.toml" && cat "$d/cold.funcs" 2>/dev/null
+            # (if, not &&: a crate of another program would end the loop, and set -e the script)
+            if grep -qs "^name = \"${file%_prog}_" "$d/Cargo.toml"; then cat "$d/cold.funcs" 2>/dev/null || true; fi
         done > "$cold_list"
         images+=("cold=$cold_list")
         echo "$file: $(wc -l < "$cold_list") cold functions (prune to profile)"
