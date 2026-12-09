@@ -482,6 +482,7 @@ fn reopen(ctx: &mut Context, path: String, mode: String, file: u32) -> u32 {
     if fd > 2 {
         fd_close(fd);
     }
+    super::state().pushback.remove(&file);
     set_flags(ctx, file, 0);
     match open(ctx, &path, &mode) {
         Some((fd, stream)) => file_from(ctx, file, fd, stream),
@@ -687,7 +688,18 @@ fn whence(offset: i64, origin: i32) -> Option<SeekFrom> {
 
 #[win32_derive::dllexport(cdecl)]
 pub fn fseek(ctx: &mut Context, file: u32, offset: i32, origin: i32) -> i32 {
-    match whence(offset as i64, origin) {
+    // Wine: dlls/msvcrt/file.c _fseeki64_nolock turns SEEK_CUR into SEEK_SET from _ftelli64, so
+    // the position ungetc's bytes stand for counts (issue 0597).
+    let (offset, origin) = if origin == 1 {
+        let p = logical_tell(ctx, file);
+        if p < 0 {
+            return -1;
+        }
+        (p.saturating_add(offset as i64), 0)
+    } else {
+        (offset as i64, origin)
+    };
+    match whence(offset, origin) {
         Some(pos) => seek_file(ctx, file, pos),
         None => {
             set_errno(ctx, EINVAL);
@@ -707,9 +719,9 @@ fn tell(ctx: &mut Context, file: u32) -> i64 {
     }
 }
 
-/// ftell: the descriptor's position less the bytes ungetc pushed back (Wine: less _cnt).
-#[win32_derive::dllexport(cdecl)]
-pub fn ftell(ctx: &mut Context, file: u32) -> i32 {
+/// The stream's position: the descriptor's less the bytes ungetc pushed back (Wine's _ftelli64:
+/// less _cnt), -1 on error.
+fn logical_tell(ctx: &mut Context, file: u32) -> i64 {
     let p = tell(ctx, file);
     if p < 0 {
         return -1;
@@ -718,7 +730,12 @@ pub fn ftell(ctx: &mut Context, file: u32) -> i32 {
         .pushback
         .get(&file)
         .map_or(0, |v| v.len() as i64);
-    p.saturating_sub(back).max(0) as i32
+    p.saturating_sub(back).max(0)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn ftell(ctx: &mut Context, file: u32) -> i32 {
+    logical_tell(ctx, file) as i32
 }
 
 /// ungetc: push `c` back for the next read. Streams here are unbuffered, so the pushback is a
@@ -737,11 +754,19 @@ pub fn ungetc(ctx: &mut Context, c: i32, file: u32) -> i32 {
     if c == -1 || !(f & IOREAD != 0 || (f & IORW != 0 && f & IOWRT == 0)) {
         return -1;
     }
-    super::state()
-        .pushback
-        .entry(file)
-        .or_default()
-        .push(c as u8);
+    let depth = {
+        let mut st = super::state();
+        let v = st.pushback.entry(file).or_default();
+        v.push(c as u8);
+        v.len()
+    };
+    if depth > 1 {
+        crate::faked::faked!(
+            kind: "differs",
+            "msvcrt",
+            "ungetc: pushback depth has no limit (Wine: as many bytes as were read from the stream buffer)"
+        );
+    }
     set_flags(ctx, file, (f & !(IOERR | IOEOF)) | IOREAD);
     c
 }
@@ -857,9 +882,10 @@ pub fn rewind(ctx: &mut Context, file: u32) {
     clearerr(ctx, file);
 }
 
+// Wine: dlls/msvcrt/file.c fgetpos (*pos = _ftelli64(file)) (issue 0597).
 #[win32_derive::dllexport(cdecl)]
 pub fn fgetpos(ctx: &mut Context, file: u32, pos: u32) -> i32 {
-    let p = tell(ctx, file);
+    let p = logical_tell(ctx, file);
     if p < 0 {
         return -1;
     }

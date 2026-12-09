@@ -1,5 +1,5 @@
 # wine: wine-12.0-rc1
-# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7A850000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7A950000: builtin
 _fpclass(0)=0x40 _isnan=0
 _fpclass(-0)=0x20 _isnan=0
 _fpclass(1)=0x100 _isnan=0
@@ -100,6 +100,21 @@ fscanf=3 a=42 s=word d=2.5 ftell=14 next=z
 fscanf sign=0 ftell=17 next=x
 fscanf last=1 a=9 feof=1
 fscanf at eof=-1
+fscanf then fseek(0,SEEK_CUR)=0 ftell=2 getc= 
+fgetpos with pushback=1 getc Q   after fsetpos ftell=1 getc=2
+fscanf %c last byte=1 ch=b feof=1
+fscanf whitespace at EOF=-1
+fscanf literal at EOF=-1
+fscanf empty format at EOF=0
+sscanf whitespace on empty=-1
+sscanf empty format on empty=0
+fscanf(NULL)=-1 errno=22
+strftime TZ std=4 [AB] dst=4 [DE]
+strftime TZ hms dst=4 [QR]
+strftime TZ short dst=2 []
+strftime TZ short std=4 [AB]
+msvcr71 _Gettnames str[0] at +184 str[0]=Sun lcid=0x9
+msvcrt _Gettnames str[0] at +356
 _beginthread(NULL)=-1 errno=22
 _beginthread!=-1 1 ran=42
 _Getdays=:Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday

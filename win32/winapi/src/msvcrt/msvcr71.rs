@@ -78,10 +78,12 @@ pub fn _getpid(ctx: &mut Context) -> i32 {
     kernel32::GetCurrentProcessId(ctx) as i32
 }
 
-/// _beginthread: run the cdecl `start(arg)` on a new thread, which ends (_endthread) when it
-/// returns. Returns the thread's handle, or -1 with EINVAL for no routine.
-// Wine: dlls/msvcrt/thread.c _beginthread (MSVCRT_CHECK_PMT(start_address): -1; a trampoline
-// calls the routine, then _endthread) (tools/wineprobe/msvcrt_batch7).
+/// _beginthread: run the cdecl `start(arg)` on a new thread, which ends with _endthread when it
+/// returns. Returns the thread's handle, or -1 with EINVAL for no routine. The thread's handle is
+/// closed when it ends (the caller's copy may be stale by then), as Wine does.
+// Wine: dlls/msvcrt/thread.c _beginthread (MSVCRT_CHECK_PMT(start_address): -1; the trampoline
+// stores the handle in the thread data, calls the routine, then _endthread)
+// (tools/wineprobe/msvcrt_batch7).
 #[win32_derive::dllexport(cdecl)]
 pub fn _beginthread(ctx: &mut Context, start: u32, _stack_size: u32, arg: u32) -> u32 {
     if start == 0 {
@@ -92,12 +94,33 @@ pub fn _beginthread(ctx: &mut Context, start: u32, _stack_size: u32, arg: u32) -
     let name = format!("thread {}@{:x}", lock.next_thread_id, start);
     let (handle, _) = lock.create_thread(ctx, name, false, move |ctx| {
         kernel32::run_tls_callbacks(ctx, 2); // DLL_THREAD_ATTACH
+        state()
+            .beginthread_handles
+            .insert(ctx.thread_id, ctx.thread_handle);
         call_cdecl(ctx, start, &[arg]);
-        // _endthread: the thread's exit code is 0.
+        // _endthread, returning instead of ExitThread: the exit code is 0.
+        close_beginthread_handle(ctx);
         ctx.cpu.regs.eax = 0;
     });
     drop(lock);
     handle.to_raw()
+}
+
+/// Close the calling thread's _beginthread handle, if it has one.
+fn close_beginthread_handle(ctx: &mut Context) {
+    let handle = state().beginthread_handles.remove(&ctx.thread_id);
+    if let Some(h) = handle {
+        kernel32::CloseHandle(ctx, crate::HANDLE::from_raw(h));
+    }
+}
+
+/// _endthread: end the calling thread with exit code 0, closing the handle _beginthread gave it.
+// Wine: dlls/msvcrt/thread.c _endthread (CloseHandle(tls->handle) unless INVALID_HANDLE_VALUE,
+// then _endthreadex(0)).
+#[win32_derive::dllexport(cdecl)]
+pub fn _endthread(ctx: &mut Context) {
+    close_beginthread_handle(ctx);
+    super::_endthreadex(ctx, 0);
 }
 
 /// The C locale's __lc_time_data block.
@@ -154,7 +177,14 @@ pub fn _Getmonths(ctx: &mut Context) -> u32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn _Gettnames(ctx: &mut Context) -> u32 {
     let td = time_data(ctx);
-    let size = super::locale::TIME_SIZE;
+    // msvcrt.dll's (and msvcr100's) struct has the wide pointers after the refcount; msvcr70-90's
+    // ends at the refcount (msvcrt.h: wstr only for _MSVCR_VER == 0 || _MSVCR_VER >= 100).
+    let ver = super::version::msvcr_ver();
+    let size = if ver == 0 || ver >= 100 {
+        super::locale::TIME_SIZE
+    } else {
+        43 * 4 + 12
+    };
     let strs: Vec<Vec<u8>> = (0..43).map(|i| time_str(ctx, td, i)).collect();
     let total = strs.iter().map(|s| s.len() as u32 + 1).sum::<u32>();
     // sizeof(__lc_time_data) rounds data[1] up to the struct's alignment.
@@ -177,7 +207,7 @@ pub fn _Gettnames(ctx: &mut Context) -> u32 {
 /// _set_security_error_handler (msvcr70 and msvcr71 only): install the handler that
 /// __security_error_handler calls, returning the previous one.
 // Wine: dlls/msvcrt/except.c _set_security_error_handler (_MSVCR_VER 70..=71; pe-interp exports
-// it only there: export_versions).
+// it only there: exported_in).
 #[win32_derive::dllexport(cdecl)]
 pub fn _set_security_error_handler(_ctx: &mut Context, handler: u32) -> u32 {
     std::mem::replace(&mut state().security_error_handler, handler)

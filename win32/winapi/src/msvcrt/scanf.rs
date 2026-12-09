@@ -196,8 +196,9 @@ fn parseint_fsm(c: u8, state: &mut IntState, base: &mut u32, prefix: bool) -> bo
 }
 
 /// Read an integer of at most `width` characters (vfscanf.c's parseint): returns its text
-/// and the base it turned out to be in. A lone sign is given back, and so is the x of a lone
-/// "0x" prefix (it reads as 0).
+/// and the base it turned out to be in. From a string a lone sign is given back, and so is the
+/// x of a lone "0x" prefix (it reads as 0); from a stream both are consumed and no number is
+/// read (Wine's !seendigit).
 fn parseint(
     ctx: &mut Context,
     inp: &mut Input,
@@ -370,8 +371,19 @@ fn literal(ctx: &mut Context, inp: &mut Input, c: u16) -> Result<(), bool> {
 /// Scan `inp` by `fmt`, storing through the pointers in `args` (vfscanf.c's __svfscanf).
 /// Returns the count of fields assigned, or EOF (-1) if the input ended before the first
 /// conversion. A stream gets back what was read past the end.
+// Wine: dlls/msvcrt/scanf.h: an empty format reads nothing (0); otherwise the first character
+// is read at once and an empty input is EOF (-1) whatever the format; the scan always holds one
+// character of lookahead, so reaching a stream's end sets its EOF flag even when the last
+// conversion took the last character (issue 0598).
 fn scan(ctx: &mut Context, mut inp: Input, fmt: &[u16], args: &mut Args) -> i32 {
+    if fmt.is_empty() {
+        return 0;
+    }
+    if inp.peek(ctx).is_none() {
+        return -1;
+    }
     let r = scan_input(ctx, &mut inp, fmt, args);
+    inp.peek(ctx);
     inp.give_back(ctx);
     r
 }
@@ -625,6 +637,11 @@ pub fn swscanf(ctx: &mut Context) -> i32 {
 pub fn fscanf(ctx: &mut Context) -> i32 {
     let mut a = Args::stack(ctx, 0);
     let (file, fmt) = (a.ptr(ctx), a.ptr(ctx));
+    // Wine: an empty format is 0 before MSVCRT_CHECK_PMT(file) (EINVAL, EOF).
+    if file == 0 && ctx.memory.read::<u8>(fmt) != 0 {
+        super::set_errno(ctx, super::EINVAL);
+        return -1;
+    }
     let input = Input {
         s: Vec::new(),
         pos: 0,

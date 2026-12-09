@@ -121,6 +121,8 @@ struct State {
     invalid_parameter_handler: u32,
     /// _set_security_error_handler's handler (msvcr70/71).
     security_error_handler: u32,
+    /// The handles of threads _beginthread started, by thread id, for _endthread to close.
+    beginthread_handles: HashMap<u32, u32>,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.

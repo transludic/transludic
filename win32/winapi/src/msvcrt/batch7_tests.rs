@@ -385,7 +385,9 @@ fn threads_and_time_names() {
         free(&mut ctx, t);
 
         wine(&format!(
-            "msvcr71 1 _set_security_error_handler {} __security_error_handler {} msvcrt has {}",
+            "msvcr71 {} _set_security_error_handler {} __security_error_handler {} msvcrt has {}",
+            // msvcr71.dll loads: it is an alias of this runtime with version 71.
+            (version::msvcr_ver_of("msvcr71") == 71) as i32,
             exported_in("_set_security_error_handler", 71) as i32,
             exported_in("__security_error_handler", 71) as i32,
             exported_in("__security_error_handler", 0) as i32,
@@ -493,4 +495,122 @@ fn strftime_c_locale() {
         wine(&format!("_Strftime pattern={n} [{}]", text(&ctx)));
         free(&mut ctx, td);
     });
+}
+
+/// The review's cases (issues 0597, 0598): positions with ungetc's pushback, the scan's
+/// lookahead and EOF, fscanf(NULL), %Z from TZ, _Gettnames' layout by runtime.
+#[test]
+fn review_positions_eof_tz_layout() {
+    in_own_process(
+        concat!(module_path!(), "::review_positions_eof_tz_layout"),
+        || {
+            in_temp_dir("batch7-review");
+            let mut ctx = ctx();
+            let pa = 0x5000u32;
+            let pos = 0x5010u32;
+            std::fs::write("probe7.txt", b"12 ab").unwrap();
+            let name = put(&mut ctx, C, b"probe7.txt");
+            let r_mode = put(&mut ctx, D, b"r");
+            let f = fopen(&mut ctx, name, r_mode);
+            let fmt = put(&mut ctx, B, b"%d");
+            frame(&mut ctx, &[f, fmt, pa]);
+            fscanf(&mut ctx);
+            let i = fseek(&mut ctx, f, 0, 1);
+            let t = ftell(&mut ctx, f);
+            let g = getc(&mut ctx, f) as u8 as char;
+            wine(&format!(
+                "fscanf then fseek(0,SEEK_CUR)={i} ftell={t} getc={g}"
+            ));
+            rewind(&mut ctx, f);
+            getc(&mut ctx, f);
+            getc(&mut ctx, f);
+            ungetc(&mut ctx, 'Q' as i32, f);
+            fgetpos(&mut ctx, f, pos);
+            let (r, i) = (
+                getc(&mut ctx, f) as u8 as char,
+                getc(&mut ctx, f) as u8 as char,
+            );
+            fsetpos(&mut ctx, f, pos);
+            let t = ftell(&mut ctx, f);
+            let g = getc(&mut ctx, f) as u8 as char;
+            wine(&format!(
+                "fgetpos with pushback={} getc {r} {i} after fsetpos ftell={t} getc={g}",
+                ctx.memory.read::<i64>(pos)
+            ));
+            fseek(&mut ctx, f, -1, 2);
+            let ch = 0x5020u32;
+            let fmt = put(&mut ctx, B, b"%c");
+            frame(&mut ctx, &[f, fmt, ch]);
+            let r = fscanf(&mut ctx);
+            let eof = (feof(&mut ctx, f) != 0) as i32;
+            wine(&format!(
+                "fscanf %c last byte={r} ch={} feof={eof}",
+                ctx.memory.read::<u8>(ch) as char
+            ));
+            for (tag, f_text) in [("whitespace", " "), ("literal", "x"), ("empty format", "")] {
+                let fmt = put(&mut ctx, B, f_text.as_bytes());
+                frame(&mut ctx, &[f, fmt]);
+                wine(&format!("fscanf {tag} at EOF={}", fscanf(&mut ctx)));
+            }
+            fclose(&mut ctx, f);
+            for (tag, f_text) in [("whitespace", " "), ("empty format", "")] {
+                let input = put(&mut ctx, A, b"");
+                let fmt = put(&mut ctx, B, f_text.as_bytes());
+                frame(&mut ctx, &[input, fmt]);
+                wine(&format!("sscanf {tag} on empty={}", sscanf(&mut ctx)));
+            }
+            set_errno0(&mut ctx);
+            let fmt = put(&mut ctx, B, b"%d");
+            frame(&mut ctx, &[0, fmt, pa]);
+            let r = fscanf(&mut ctx);
+            wine(&format!("fscanf(NULL)={r} errno={}", errno(&mut ctx)));
+
+            // %Z from TZ.
+            let tm = 0x5100u32;
+            for i in 0..9 {
+                ctx.memory.write::<i32>(tm + 4 * i, 0);
+            }
+            ctx.memory.write::<i32>(tm + 12, 1);
+            ctx.memory.write::<i32>(tm + 20, 100);
+            let buf = 0x5200u32;
+            let zfmt = put(&mut ctx, B, b"[%Z]");
+            let mut z = |ctx: &mut Context, env: &[u8], dst: i32| {
+                if !env.is_empty() {
+                    let e = put(ctx, A, env);
+                    _putenv(ctx, e);
+                }
+                ctx.memory.write::<i32>(tm + 32, dst);
+                let n = strftime(ctx, buf, 64, zfmt, tm);
+                (
+                    n,
+                    String::from_utf8_lossy(ctx.memory.read_cstr(buf)).into_owned(),
+                )
+            };
+            let (n1, s1) = z(&mut ctx, b"TZ=ABC+05DEF", 0);
+            let (n2, s2) = z(&mut ctx, b"", 1);
+            wine(&format!("strftime TZ std={n1} {s1} dst={n2} {s2}"));
+            let (n, s) = z(&mut ctx, b"TZ=XY-1:30:15QRS", 1);
+            wine(&format!("strftime TZ hms dst={n} {s}"));
+            let (n, s) = z(&mut ctx, b"TZ=AB", 1);
+            wine(&format!("strftime TZ short dst={n} {s}"));
+            let (n, s) = z(&mut ctx, b"", 0);
+            wine(&format!("strftime TZ short std={n} {s}"));
+
+            let t = _Gettnames(&mut ctx);
+            let at = ctx.memory.read::<u32>(t) - t;
+            wine(&format!("msvcrt _Gettnames str[0] at +{at}"));
+            free(&mut ctx, t);
+            version::set_msvcr_ver(71);
+            let t = _Gettnames(&mut ctx);
+            let p0 = ctx.memory.read::<u32>(t);
+            wine(&format!(
+                "msvcr71 _Gettnames str[0] at +{} str[0]={} lcid={}",
+                p0 - t,
+                String::from_utf8_lossy(ctx.memory.read_cstr(p0)),
+                alt_hex(ctx.memory.read::<u32>(t + 43 * 4))
+            ));
+            free(&mut ctx, t);
+            version::set_msvcr_ver(0);
+        },
+    );
 }

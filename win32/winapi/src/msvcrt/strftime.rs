@@ -40,12 +40,24 @@ struct Stop;
 /// The output buffer: `str` with room for `max` characters.
 struct Out<'a> {
     ctx: &'a mut Context,
+    /// The __lc_time_data whose names and patterns are used.
+    td: u32,
     str: u32,
     max: usize,
     pos: usize,
 }
 
 impl Out<'_> {
+    /// str[i] of the time data, read when a conversion needs it (as Wine does: _Strftime's
+    /// unused entries are never touched).
+    fn name(&self, i: usize) -> Vec<u8> {
+        let p = self
+            .ctx
+            .memory
+            .read::<u32>(self.td.wrapping_add(4 * i as u32));
+        self.ctx.memory.read_cstr(p).to_vec()
+    }
+
     fn put(&mut self, c: u8) {
         let at = self.str.wrapping_add(self.pos as u32);
         self.ctx.memory.write::<u8>(at, c);
@@ -103,7 +115,7 @@ impl Out<'_> {
 
     /// strftime_format: a locale pattern such as "dddd, MMMM dd, yyyy", runs of one letter
     /// choosing the field and its form; 'quoted' text is copied.
-    fn format(&mut self, tm: &Tm, names: &[Vec<u8>], fmt: &[u8]) -> Result<(), Stop> {
+    fn format(&mut self, tm: &Tm, fmt: &[u8]) -> Result<(), Stop> {
         let mut f = fmt;
         while let Some(&c) = f.first() {
             let mut count = f.iter().take_while(|&&x| x == c).count();
@@ -124,10 +136,10 @@ impl Out<'_> {
                     }
                     match count {
                         1 | 2 => self.int(tm.mday, if count == 1 { 0 } else { 2 }, 1, 31)?,
-                        3 => self.str(name(names, SHORT_WDAY + tm.wday as usize))?,
+                        3 => self.str(&self.name(SHORT_WDAY + tm.wday as usize))?,
                         _ => {
                             self.nstr(f, count - 4)?;
-                            self.str(name(names, WDAY + tm.wday as usize))?;
+                            self.str(&self.name(WDAY + tm.wday as usize))?;
                         }
                     }
                 }
@@ -142,10 +154,10 @@ impl Out<'_> {
                             1,
                             12,
                         )?,
-                        3 => self.str(name(names, SHORT_MON + tm.mon as usize))?,
+                        3 => self.str(&self.name(SHORT_MON + tm.mon as usize))?,
                         _ => {
                             self.nstr(f, count - 4)?;
-                            self.str(name(names, MON + tm.mon as usize))?;
+                            self.str(&self.name(MON + tm.mon as usize))?;
                         }
                     }
                 }
@@ -191,16 +203,16 @@ impl Out<'_> {
                 b'a' | b'A' | b't' => {
                     self.check((0..=23).contains(&tm.hour))?;
                     let ampm = if tm.hour < 12 {
-                        name(names, AM)
+                        self.name(AM)
                     } else {
-                        name(names, PM)
+                        self.name(PM)
                     };
                     let len = if c == b't' && count == 1 {
                         1
                     } else {
                         usize::MAX
                     };
-                    self.nstr(ampm, len)?;
+                    self.nstr(&ampm, len)?;
                 }
                 _ => self.nstr(f, count)?,
             }
@@ -210,25 +222,58 @@ impl Out<'_> {
     }
 }
 
-/// names[i] (empty past the end: `names` always has 43).
-fn name(names: &[Vec<u8>], i: usize) -> &[u8] {
-    names.get(i).map_or(&[], |n| n.as_slice())
-}
-
-/// The 43 strings of the __lc_time_data at `td`.
-fn time_names(ctx: &Context, td: u32) -> Vec<Vec<u8>> {
-    (0..43u32)
-        .map(|i| {
-            let p = ctx.memory.read::<u32>(td.wrapping_add(4 * i));
-            ctx.memory.read_cstr(p).to_vec()
-        })
-        .collect()
-}
-
-/// _tzset's name for standard (0) or daylight (1) time: GetTimeZoneInformation's
-/// StandardName or DaylightName in the ANSI code page, empty if a character has no byte there.
-// Wine: dlls/msvcrt/time.c _tzset (WideCharToMultiByte of tzi.StandardName/DaylightName).
+/// _tzset's name for standard (0) or daylight (1) time. With TZ set ("tzn[+|-]hh[:mm[:ss]][dzn]")
+/// it is from TZ; otherwise GetTimeZoneInformation's StandardName or DaylightName in the ANSI code
+/// page, empty if a character has no byte there.
+// Wine: dlls/msvcrt/time.c _tzset (TZ: lstrcpynA(tzname[0], tz, 3), so at most two characters,
+// then after the offset lstrcpynA(tzname[1], tz, 3); else WideCharToMultiByte of
+// tzi.StandardName/DaylightName) (tools/wineprobe/msvcrt_batch7).
 fn tzname(ctx: &mut Context, dst: bool) -> Vec<u8> {
+    let tz_name = super::static_str(ctx, "TZ");
+    let tz = super::getenv(ctx, tz_name);
+    let tz = if tz == 0 {
+        Vec::new()
+    } else {
+        ctx.memory.read_cstr(tz).to_vec()
+    };
+    if !tz.is_empty() {
+        let two = |s: &[u8]| s.iter().take(2).copied().collect::<Vec<u8>>();
+        if !dst {
+            return two(&tz);
+        }
+        // Past the name (3 characters), a sign, then strtol's digits and ":mm[:ss]".
+        let mut i = 3.min(tz.len());
+        if matches!(tz.get(i), Some(b'-' | b'+')) {
+            i += 1;
+        }
+        let digits = |i: &mut usize| {
+            // strtol: blanks, a sign, digits; with no digit the end is where it started.
+            let mut j = *i;
+            while tz.get(j).is_some_and(|&c| super::string::is_space(c)) {
+                j += 1;
+            }
+            if matches!(tz.get(j), Some(b'-' | b'+')) {
+                j += 1;
+            }
+            let first = j;
+            while tz.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+            if j > first {
+                *i = j;
+            }
+        };
+        digits(&mut i);
+        if tz.get(i) == Some(&b':') {
+            i += 1;
+            digits(&mut i);
+            if tz.get(i) == Some(&b':') {
+                i += 1;
+                digits(&mut i);
+            }
+        }
+        return two(tz.get(i..).unwrap_or(&[]));
+    }
     let tzi = super::block(ctx, "strftime tzi", 172, |_, _| {});
     crate::kernel32::GetTimeZoneInformation(ctx, crate::Ptr::new(tzi));
     let at = tzi.wrapping_add(if dst { 88 } else { 4 });
@@ -261,7 +306,6 @@ fn strftime_impl(ctx: &mut Context, str: u32, max: u32, format: u32, tm: u32, td
     } else {
         super::locale::c_time_data(ctx)
     };
-    let names = time_names(ctx, td);
     let fmt = ctx.memory.read_cstr(format).to_vec();
     let tm = (tm != 0).then(|| {
         let f = |i: u32| ctx.memory.read::<i32>(tm.wrapping_add(4 * i));
@@ -280,11 +324,12 @@ fn strftime_impl(ctx: &mut Context, str: u32, max: u32, format: u32, tm: u32, td
     let year = tm.map_or(-1, |t| t.year.wrapping_add(1900));
     let mut out = Out {
         ctx,
+        td,
         str,
         max: max as usize,
         pos: 0,
     };
-    match conversions(&mut out, &fmt, tm.as_ref(), &names, year) {
+    match conversions(&mut out, &fmt, tm.as_ref(), year) {
         Ok(()) => {}
         Err(Stop) => return 0,
     }
@@ -302,13 +347,7 @@ fn strftime_impl(ctx: &mut Context, str: u32, max: u32, format: u32, tm: u32, td
 
 /// strftime_impl's loop: literal characters, and the conversions after '%' ('#' for the
 /// alternate form).
-fn conversions(
-    out: &mut Out,
-    fmt: &[u8],
-    tm: Option<&Tm>,
-    names: &[Vec<u8>],
-    year: i32,
-) -> Result<(), Stop> {
+fn conversions(out: &mut Out, fmt: &[u8], tm: Option<&Tm>, year: i32) -> Result<(), Stop> {
     let mut i = 0;
     while out.pos < out.max {
         let Some(&c) = fmt.get(i) else { break };
@@ -331,27 +370,23 @@ fn conversions(
         match conv {
             b'c' => {
                 let date = if alternate { DATE } else { SHORT_DATE };
-                out.format(tm, names, name(names, date))?;
+                out.format(tm, &out.name(date))?;
                 if out.pos < out.max {
                     out.put(b' ');
                 }
-                out.format(tm, names, name(names, TIME))?;
+                out.format(tm, &out.name(TIME))?;
             }
-            b'x' => out.format(
-                tm,
-                names,
-                name(names, if alternate { DATE } else { SHORT_DATE }),
-            )?,
-            b'X' => out.format(tm, names, name(names, TIME))?,
+            b'x' => out.format(tm, &out.name(if alternate { DATE } else { SHORT_DATE }))?,
+            b'X' => out.format(tm, &out.name(TIME))?,
             b'a' | b'A' => {
                 out.check((0..=6).contains(&tm.wday))?;
                 let base = if conv == b'a' { SHORT_WDAY } else { WDAY };
-                out.str(name(names, base + tm.wday as usize))?;
+                out.str(&out.name(base + tm.wday as usize))?;
             }
             b'b' | b'B' => {
                 out.check((0..=11).contains(&tm.mon))?;
                 let base = if conv == b'b' { SHORT_MON } else { MON };
-                out.str(name(names, base + tm.mon as usize))?;
+                out.str(&out.name(base + tm.mon as usize))?;
             }
             b'd' => out.int(tm.mday, p2, 1, 31)?,
             b'H' => out.int(tm.hour, p2, 0, 23)?,
@@ -369,11 +404,8 @@ fn conversions(
             b'M' => out.int(tm.min, p2, 0, 59)?,
             b'p' => {
                 out.check((0..=23).contains(&tm.hour))?;
-                out.str(if tm.hour < 12 {
-                    name(names, AM)
-                } else {
-                    name(names, PM)
-                })?;
+                let ampm = out.name(if tm.hour < 12 { AM } else { PM });
+                out.str(&ampm)?;
             }
             b'S' => out.int(tm.sec, p2, 0, 59)?,
             b'w' => out.int(tm.wday, 0, 0, 6)?,
