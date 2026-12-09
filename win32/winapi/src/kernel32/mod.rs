@@ -8,6 +8,8 @@ mod fls;
 mod format_msg;
 mod heap;
 mod legacy;
+mod locale;
+mod locale_data;
 mod memstatus_wine;
 mod misc;
 mod nls;
@@ -35,6 +37,7 @@ pub use fls::*;
 pub use format_msg::*;
 pub use heap::*;
 pub use legacy::*;
+pub use locale::*;
 pub use misc::*;
 pub use nls::*;
 pub use process::*;
@@ -52,5 +55,7 @@ pub use wide::*;
 mod unimpl;
 pub use unimpl::*;
 
+#[cfg(test)]
+mod locale_tests;
 #[cfg(test)]
 mod wine_ported_tests;

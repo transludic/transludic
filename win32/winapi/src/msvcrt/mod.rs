@@ -25,9 +25,13 @@ mod batch6_tests;
 mod batch7_tests;
 #[cfg(test)]
 mod batch8_tests;
+#[cfg(test)]
+mod locale_named_tests;
 mod cxx;
 mod heap;
 mod locale;
+mod locale_cp1252;
+mod locale_wine;
 mod math;
 mod msvcr71;
 mod musl;

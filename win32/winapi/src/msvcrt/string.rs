@@ -245,6 +245,34 @@ pub fn memchr(ctx: &mut Context, s: u32, c: i32, n: u32) -> u32 {
         .map_or(0, |i| s + i as u32)
 }
 
+/// Under a named LC_CTYPE (setlocale "English", "German"...): the locale's pctype[c] & mask, as
+/// Wine's is*() return it; None in the C locale.
+// provenance: wine-informed dlls/msvcrt/ctype.c _isctype_l isalnum isalpha iscntrl isdigit isgraph islower isprint ispunct isspace isupper isxdigit
+// Wine: dlls/msvcrt/ctype.c _isctype_l (pctype[c] & type for -1..255, 0 beyond with mb_cur_max
+// 1); the masks of isalnum (_ALPHA|_DIGIT), isalpha (_ALPHA = 0x103), iscntrl, isdigit, isgraph
+// (_ALPHA|_DIGIT|_PUNCT), islower, isprint (_ALPHA|_DIGIT|_BLANK|_PUNCT), ispunct, isspace,
+// isupper, isxdigit (tools/wineprobe/locale_named: isalpha(0xe4) is true under English).
+fn named_class(c: i32, mask: u16) -> Option<i32> {
+    super::locale::ctype_named().then(|| i32::from(super::locale::named_class(c) & mask))
+}
+
+/// Under a named LC_CTYPE: tolower/toupper through the locale's case maps; a value outside
+/// 0..=255 maps its low byte, with errno EILSEQ (it isn't a lead byte: 1252 has none).
+// provenance: wine-informed dlls/msvcrt/ctype.c _tolower_l _toupper_l tolower toupper
+// Wine: dlls/msvcrt/ctype.c _tolower_l/_toupper_l: pclmap[c] for an _UPPER c (pcumap for _LOWER)
+// below 256, otherwise EILSEQ and LCMapStringA of the byte (tools/wineprobe/locale_named:
+// toupper(0xe4) is 0xc4 and tolower(0xc4) 0xe4 under English).
+fn named_case(ctx: &mut Context, c: i32, upper: bool) -> Option<i32> {
+    if !super::locale::ctype_named() {
+        return None;
+    }
+    if let Ok(b) = u8::try_from(c) {
+        return Some(i32::from(super::locale::named_case(b, upper)));
+    }
+    set_errno(ctx, 42); // EILSEQ
+    Some(i32::from(super::locale::named_case(c as u8, upper)))
+}
+
 /// Character classes of the C locale: ASCII only, nothing above 127 or for EOF.
 fn class(c: i32, f: fn(u8) -> bool) -> bool {
     (0..128).contains(&c) && f(c as u8)
@@ -252,46 +280,73 @@ fn class(c: i32, f: fn(u8) -> bool) -> bool {
 
 #[win32_derive::dllexport(cdecl)]
 pub fn isalnum(_ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_class(c, 0x103 | 0x4) {
+        return r;
+    }
     class(c, |c| c.is_ascii_alphanumeric()) as i32
 }
 
 #[win32_derive::dllexport(cdecl)]
 pub fn isalpha(_ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_class(c, 0x103) {
+        return r;
+    }
     class(c, |c| c.is_ascii_alphabetic()) as i32
 }
 
 #[win32_derive::dllexport(cdecl)]
 pub fn isdigit(_ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_class(c, 0x4) {
+        return r;
+    }
     class(c, |c| c.is_ascii_digit()) as i32
 }
 
 #[win32_derive::dllexport(cdecl)]
 pub fn isgraph(_ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_class(c, 0x103 | 0x4 | 0x10) {
+        return r;
+    }
     class(c, |c| c.is_ascii_graphic()) as i32
 }
 
 #[win32_derive::dllexport(cdecl)]
 pub fn islower(_ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_class(c, 0x2) {
+        return r;
+    }
     class(c, |c| c.is_ascii_lowercase()) as i32
 }
 
 #[win32_derive::dllexport(cdecl)]
 pub fn isupper(_ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_class(c, 0x1) {
+        return r;
+    }
     class(c, |c| c.is_ascii_uppercase()) as i32
 }
 
 #[win32_derive::dllexport(cdecl)]
 pub fn isprint(_ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_class(c, 0x103 | 0x4 | 0x40 | 0x10) {
+        return r;
+    }
     class(c, |c| (0x20..0x7f).contains(&c)) as i32
 }
 
 #[win32_derive::dllexport(cdecl)]
 pub fn ispunct(_ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_class(c, 0x10) {
+        return r;
+    }
     class(c, |c| c.is_ascii_punctuation()) as i32
 }
 
 #[win32_derive::dllexport(cdecl)]
 pub fn iscntrl(_ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_class(c, 0x20) {
+        return r;
+    }
     class(c, |c| c.is_ascii_control()) as i32
 }
 
@@ -302,16 +357,25 @@ pub(super) fn is_space(c: u8) -> bool {
 
 #[win32_derive::dllexport(cdecl)]
 pub fn isspace(_ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_class(c, 0x8) {
+        return r;
+    }
     class(c, is_space) as i32
 }
 
 #[win32_derive::dllexport(cdecl)]
 pub fn isxdigit(_ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_class(c, 0x80) {
+        return r;
+    }
     class(c, |c| c.is_ascii_hexdigit()) as i32
 }
 
 #[win32_derive::dllexport(cdecl)]
-pub fn tolower(_ctx: &mut Context, c: i32) -> i32 {
+pub fn tolower(ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_case(ctx, c, false) {
+        return r;
+    }
     if (b'A' as i32..=b'Z' as i32).contains(&c) {
         c + 32
     } else {
@@ -320,7 +384,10 @@ pub fn tolower(_ctx: &mut Context, c: i32) -> i32 {
 }
 
 #[win32_derive::dllexport(cdecl)]
-pub fn toupper(_ctx: &mut Context, c: i32) -> i32 {
+pub fn toupper(ctx: &mut Context, c: i32) -> i32 {
+    if let Some(r) = named_case(ctx, c, true) {
+        return r;
+    }
     if (b'a' as i32..=b'z' as i32).contains(&c) {
         c - 32
     } else {
@@ -933,6 +1000,9 @@ pub(super) fn pctype_table(ctx: &mut Context) -> u32 {
 // two-byte characters go to GetStringTypeExA, which the C locale (mb_cur_max 1) never reaches.
 #[win32_derive::dllexport(cdecl)]
 pub fn _isctype(_ctx: &mut Context, c: i32, mask: i32) -> i32 {
+    if let Some(r) = named_class(c, mask as u16) {
+        return r;
+    }
     match u8::try_from(c) {
         Ok(c) => (ctype(c) as i32) & mask,
         Err(_) => 0,

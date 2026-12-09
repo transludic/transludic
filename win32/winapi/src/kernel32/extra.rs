@@ -120,9 +120,9 @@ pub fn SetConsoleMode(_ctx: &mut Context, _hConsoleHandle: u32, _dwMode: u32) ->
     false
 }
 
-// ---- locale: US English, code page 1252
+// ---- locale: US English (the default locale, locale.rs), code page 1252
 
-const LCID_EN_US: u32 = 0x409;
+const LCID_EN_US: u32 = super::locale::LCID_DEFAULT;
 
 #[win32_derive::dllexport]
 pub fn IsValidCodePage(_ctx: &mut Context, CodePage: u32) -> bool {
@@ -142,125 +142,6 @@ pub fn GetSystemDefaultLangID(_ctx: &mut Context) -> u16 {
 #[win32_derive::dllexport]
 pub fn GetUserDefaultLangID(_ctx: &mut Context) -> u16 {
     LCID_EN_US as u16
-}
-
-/// IsValidLocale. Wine: dlls/kernelbase/locale.c IsValidLocale: valid when locale.nls has
-/// it (LOCALE_NEUTRAL, LOCALE_USER_DEFAULT and LOCALE_SYSTEM_DEFAULT aren't: locale.c
-/// 3188-3227). winapi carries US English only (locale_info): any other locale is reported
-/// invalid, counted as faked.
-#[win32_derive::dllexport]
-pub fn IsValidLocale(_ctx: &mut Context, Locale: u32, _dwFlags: u32) -> bool {
-    if Locale == LCID_EN_US {
-        return true;
-    }
-    if !matches!(Locale, 0 | 0x400 | 0x800) {
-        crate::faked::faked!(
-            "kernel32",
-            "IsValidLocale: a locale other than en-US (0x409) is reported invalid (only en-US's data is carried)"
-        );
-    }
-    false
-}
-
-/// EnumSystemLocalesA. Wine: dlls/kernelbase/locale.c EnumSystemLocalesA: each locale's LCID
-/// as "%08x" to the callback (stdcall, one argument) until it returns FALSE; flags 0 is
-/// LCID_SUPPORTED; default sorts for LCID_INSTALLED/LCID_SUPPORTED (1, 2), alternate sorts
-/// for LCID_ALTERNATE_SORTS (4); TRUE. winapi has one locale, en-US (default sort), so it is
-/// the only one enumerated (counted as faked: Wine lists every locale of locale.nls).
-#[win32_derive::dllexport]
-pub fn EnumSystemLocalesA(ctx: &mut Context, lpLocaleEnumProc: u32, dwFlags: u32) -> bool {
-    let flags = if dwFlags == 0 { 2 } else { dwFlags };
-    if flags & 3 == 0 {
-        return true; // only alternate sorts asked for: en-US has none
-    }
-    crate::faked::faked!(
-        "kernel32",
-        "EnumSystemLocalesA: only en-US (00000409) is enumerated"
-    );
-    // The name lives on the guest's stack, as Wine's `char name[10]`.
-    let esp = ctx.cpu.regs.esp;
-    let name = esp.wrapping_sub(16) & !3;
-    if !crate::guest::write_cstr(&mut ctx.memory, name, b"00000409") {
-        return true;
-    }
-    let f = ctx.indirect32(lpLocaleEnumProc);
-    let saved = ctx.cpu.regs.esp;
-    ctx.cpu.regs.esp = name.wrapping_sub(16);
-    ctx.call_guest(f, &[name]);
-    ctx.cpu.regs.esp = saved;
-    true
-}
-
-fn locale_info(lctype: u32) -> Option<&'static str> {
-    Some(match lctype & 0x0fff_ffff {
-        0x01 => "0409",                    // LOCALE_ILANGUAGE
-        0x02 => "English (United States)", // LOCALE_SLANGUAGE
-        0x03 => "ENU",                     // LOCALE_SABBREVLANGNAME
-        0x05 => "1",                       // LOCALE_ICOUNTRY
-        0x06 => "United States",           // LOCALE_SCOUNTRY
-        0x07 => "USA",                     // LOCALE_SABBREVCTRYNAME
-        0x09 => "0409",                    // LOCALE_IDEFAULTLANGUAGE
-        0x0a => "1",                       // LOCALE_IDEFAULTCOUNTRY
-        0x0b => "437",                     // LOCALE_IDEFAULTCODEPAGE (OEM)
-        0x0c => ",",                       // LOCALE_SLIST
-        0x0e => ".",                       // LOCALE_SDECIMAL
-        0x0f => ",",                       // LOCALE_STHOUSAND
-        0x10 => "3;0",                     // LOCALE_SGROUPING
-        0x11 => "2",                       // LOCALE_IDIGITS
-        0x14 => "$",                       // LOCALE_SCURRENCY
-        0x15 => "USD",                     // LOCALE_SINTLSYMBOL
-        0x16 => ".",                       // LOCALE_SMONDECIMALSEP
-        0x17 => ",",                       // LOCALE_SMONTHOUSANDSEP
-        0x18 => "3;0",                     // LOCALE_SMONGROUPING
-        0x19 => "2",                       // LOCALE_ICURRDIGITS
-        0x1b => "0",                       // LOCALE_ICURRENCY
-        0x1c => "0",                       // LOCALE_INEGCURR
-        0x1d => "/",                       // LOCALE_SDATE
-        0x1e => ":",                       // LOCALE_STIME
-        0x1f => "M/d/yyyy",                // LOCALE_SSHORTDATE
-        0x20 => "dddd, MMMM dd, yyyy",     // LOCALE_SLONGDATE
-        0x28 => "AM",                      // LOCALE_S1159
-        0x29 => "PM",                      // LOCALE_S2359
-        0x50 => "",                        // LOCALE_SPOSITIVESIGN
-        0x51 => "-",                       // LOCALE_SNEGATIVESIGN
-        0x1001 => "English",               // LOCALE_SENGLANGUAGE
-        0x1002 => "United States",         // LOCALE_SENGCOUNTRY
-        0x1004 => "1252",                  // LOCALE_IDEFAULTANSICODEPAGE
-        _ => return None,
-    })
-}
-
-fn get_locale_info(ctx: &mut Context, lctype: u32, buf: u32, size: u32, wide: bool) -> u32 {
-    match locale_info(lctype) {
-        Some(s) => put_str(ctx, buf, size, s, wide),
-        None => {
-            log::warn!("GetLocaleInfo({lctype:#x}): unknown");
-            set_last_error(87); // ERROR_INVALID_PARAMETER
-            0
-        }
-    }
-}
-
-#[win32_derive::dllexport]
-pub fn GetLocaleInfoA(
-    ctx: &mut Context,
-    _Locale: u32,
-    LCType: u32,
-    lpLCData: u32,
-    cchData: u32,
-) -> u32 {
-    get_locale_info(ctx, LCType, lpLCData, cchData, false)
-}
-
-#[win32_derive::dllexport]
-pub fn GetLocaleInfoW(
-    ctx: &mut Context,
-    _Locale: u32,
-    LCType: u32,
-    lpLCData: u32,
-    cchData: u32,
-) -> u32 {
-    get_locale_info(ctx, LCType, lpLCData, cchData, true)
 }
 
 // ---- heap extras
