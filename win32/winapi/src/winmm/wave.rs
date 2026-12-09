@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// waveOutGetDevCapsA restates Wine's test data (found by the provenance review, issue 628 follow-
+// up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/winmm/waveform.c:
+//   Copyright 1993      Martin Ayotte
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::collections::VecDeque;
 
 use runtime::Context;
@@ -42,6 +51,7 @@ enum WAVE_FORMAT {
     _4M16 = 0x0000_0400,
 }
 
+// provenance: wine-data dlls/winmm/waveform.c waveOutGetDevCapsW (lines 2456-2498) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 // Wine: dlls/winmm/waveform.c waveOutGetDevCapsA/W: a NULL caps pointer is MMSYSERR_INVALPARAM,
 // WAVE_MAPPER (-1) the mapper's caps, a device past the last MMSYSERR_BADDEVICEID; the caps are
 // copied up to the caller's size (shorter is allowed: min(uSize, sizeof)).

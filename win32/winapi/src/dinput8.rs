@@ -3,6 +3,7 @@
 //! two versions share (state, buffered data, properties, acquisition). Interface layouts are
 //! generated from Wine's include/dinput.h (deusex-web hitmanbm/gen_com.py); action maps and force
 //! feedback are not implemented.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 

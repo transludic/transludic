@@ -2,6 +2,7 @@
 //! A browser page has no Video for Windows codecs installed (no drivers32 entries) and winapi
 //! has no MCI AVI player, so ICOpen finds no codec, as Wine on a machine without one, and
 //! MCIWndCreate makes no window (reported).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 

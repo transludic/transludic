@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SetOrientation, UNSERVED_CLASSES follow Wine (found by the provenance review, issue 628 follow-
+// up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/dsound/sound3d.c:
+//   Copyright 1998 Marcus Meissner
+//   Copyright 1998 Rob Riggs
+//   Copyright 2000-2001 TransGaming Technologies, Inc.
+//   Copyright 2002-2003 Rok Mandeljc <rok.mandeljc@gimb.org>
+// Wine 12.0-rc1 dlls/dsound/dsound_main.c:
+//   Copyright 1998 Marcus Meissner
+//   Copyright 1998 Rob Riggs
+//   Copyright 2000-2002 TransGaming Technologies, Inc.
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! DirectSound 8 (DirectSoundCreate8, dsound ordinal 11): IDirectSound8 and IDirectSoundBuffer8
 //! over dsound.rs's objects. An object is made by dsound.rs and gets the version-8 vtable; its
 //! methods go to dsound.rs's with the same `this`. The 3D buffer and listener interfaces a buffer
@@ -7,6 +22,7 @@
 //! A separate DLL name ("dsound8") for the new interfaces' dynamic exports keeps the builtin
 //! numbering of programs that use dsound.rs (Deus Ex, UT) as it was; a layout that needs these
 //! says "dynamic dsound8".
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -1252,6 +1268,7 @@ pub mod IDirectSound3DListener {
         })
     }
 
+    // provenance: wine-port dlls/dsound/sound3d.c IDirectSound3DListenerImpl_SetOrientation (lines 968-995), AngleBetweenVectorsDeg (lines 108-134) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// HRESULT (D3DVALUE xFront; D3DVALUE yFront; D3DVALUE zFront; D3DVALUE xTop; D3DVALUE yTop; D3DVALUE zTop; DWORD dwApply)
     // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_SetOrientation
     #[win32_derive::dllexport]
@@ -1402,6 +1419,7 @@ pub mod IDirectSoundNotify {
 
 const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
 const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
+// provenance: wine-data/fact dlls/dsound/dsound_main.c DSOUND_CF (lines 702-710)
 /// The classes Wine's dsound also serves, which winapi has no objects for.
 const UNSERVED_CLASSES: [(u128, &str); 4] = [
     (
@@ -1443,6 +1461,7 @@ fn guid(ctx: &Context, addr: u32) -> u128 {
 /// DSOUND_CF array: AddRef and Release don't count.
 static FACTORIES: Mutex<(u32, u32)> = Mutex::new((0, 0));
 
+// provenance: wine-informed dlls/dsound/dsound_main.c DllGetClassObject (lines 729-759), DSOUND_CF (lines 702-710) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// DllGetClassObject: the class object of DirectSound or DirectSound8, as IClassFactory or
 /// IUnknown. Capture, full duplex and the private property set have none here (Wine has):
 /// CLASS_E_CLASSNOTAVAILABLE, faked.
