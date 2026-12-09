@@ -1746,3 +1746,79 @@ fn file_attributes_and_information() {
         },
     );
 }
+
+/// Issues 0506-0508 (wtrace replay divergences), expected values recorded under Wine 12 by
+/// deusex-web tools/wineprobe/kernel32_wtrace_0506_0508.c (.wine.txt):
+/// - GetStringTypeA(CT_CTYPE1) of "Aa0 !\t\x80\xe9\xff" (cp1252) carries C1_DEFINED (0x200);
+/// - SetThreadExecutionState starts at 7 and returns the previous state; a state with
+///   ES_CONTINUOUS is kept against a call without it (Wine: ntdll/unix/system.c);
+/// - GetProfileIntA of a missing key is the default with the last error cleared; a missing
+///   private file leaves ERROR_FILE_NOT_FOUND; values parse as RtlUnicodeStringToInteger base 0.
+#[test]
+fn wtrace_0506_0508() {
+    in_own_process(concat!(module_path!(), "::wtrace_0506_0508"), || {
+        let mut ctx = context();
+        put_a(&mut ctx, 0x1000, b"Aa0 !\t\x80\xe9\xff");
+        set_last_error(0xdead_beef);
+        assert!(GetStringTypeA(
+            &mut ctx,
+            0x409,
+            1,
+            Ptr::new(0x1000),
+            9,
+            Ptr::new(BUF)
+        ));
+        assert_eq!(last_error(), 0xdead_beef);
+        assert_eq!(
+            get_w(&ctx, BUF, 9),
+            [
+                0x381, 0x382, 0x284, 0x248, 0x210, 0x268, 0x200, 0x302, 0x302
+            ]
+        );
+
+        for (flags, prev) in [
+            (0x8000_0001u32, 7u32),
+            (0x0000_0002, 0x8000_0001),
+            (0x8000_0000, 0x8000_0001),
+            (0x0000_0001, 0x8000_0000),
+            (0x0000_0040, 0x8000_0000),
+            (0x8000_0003, 0x8000_0000),
+        ] {
+            assert_eq!(SetThreadExecutionState(&mut ctx, flags), prev, "{flags:#x}");
+        }
+
+        put_a(&mut ctx, 0x1100, b"NoSuchSection\0");
+        put_a(&mut ctx, 0x1200, b"NoSuchKey\0");
+        set_last_error(0xdead_beef);
+        assert_eq!(GetProfileIntA(&mut ctx, 0x1100, 0x1200, 37), 37);
+        assert_eq!(last_error(), 0);
+
+        put_a(&mut ctx, 0x1300, b"C:\\no such dir\\probe_int.ini\0");
+        set_last_error(0xdead_beef);
+        assert_eq!(
+            GetPrivateProfileIntA(&mut ctx, 0x1100, 0x1200, 5, 0x1300),
+            5
+        );
+        assert_eq!(last_error(), 2);
+    });
+    for (v, want) in [
+        ("-1", u32::MAX),
+        ("1", 1),
+        ("+1", 1),
+        ("4294967296", 0),
+        ("4294967297", 1),
+        ("-4294967297", u32::MAX),
+        ("42A94967297", 42),
+        ("B4294967297", 0),
+        ("0x1F", 31),
+        ("0b101", 5),
+        ("0o17", 15),
+        ("  12", 12),
+        ("\t7", 7),
+        ("", 9),
+        ("abc", 0),
+        ("0x", 0),
+    ] {
+        assert_eq!(profile_int(Some(v), 9) as u32, want, "{v:?}");
+    }
+}

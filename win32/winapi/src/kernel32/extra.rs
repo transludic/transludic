@@ -969,17 +969,44 @@ pub fn SetThreadLocale(_ctx: &mut Context, Locale: u32) -> bool {
     true
 }
 
-/// There is no win.ini: every value is the default (Smacker reads its settings with this).
+/// GetProfileIntA. Wine: dlls/kernel32/profile.c GetProfileIntA: GetPrivateProfileIntA of
+/// win.ini.
 #[win32_derive::dllexport]
-pub fn GetProfileIntA(_ctx: &mut Context, _lpAppName: u32, _lpKeyName: u32, nDefault: i32) -> i32 {
-    nDefault
+pub fn GetProfileIntA(ctx: &mut Context, lpAppName: u32, lpKeyName: u32, nDefault: i32) -> i32 {
+    let (app, key) = (
+        ctx.memory.read_str(lpAppName),
+        ctx.memory.read_str(lpKeyName),
+    );
+    profile_int(profile_value("win.ini", &app, &key).as_deref(), nDefault)
 }
 
 /// An INI file's value: `[app]` sections and `key=value` lines, case-insensitive (a missing
 /// file or key: None). The file name is a guest path (a bare name means the Windows directory
 /// on Windows; here, the current directory).
+///
+/// The last error is what Wine's PROFILE_Open leaves (dlls/kernel32/profile.c): its
+/// CreateFileW(OPEN_EXISTING) clears it when the file opens, and a missing file leaves
+/// ERROR_FILE_NOT_FOUND. Windows always has a win.ini; here a missing one reads as that
+/// file without the key (the error cleared), counted as faked.
 fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
-    let data = host::fs::read(super::resolve_path(file)).ok()?;
+    let data = match host::fs::read(super::resolve_path(file)) {
+        Ok(d) => {
+            set_last_error(0);
+            d
+        }
+        Err(_) if file.eq_ignore_ascii_case("win.ini") => {
+            crate::faked::faked!(
+                "kernel32",
+                "GetProfile*/GetPrivateProfile*(win.ini): there is no win.ini, read as one without the key"
+            );
+            set_last_error(0);
+            return None;
+        }
+        Err(_) => {
+            set_last_error(2); // ERROR_FILE_NOT_FOUND
+            return None;
+        }
+    };
     let text = String::from_utf8_lossy(&data);
     let mut in_app = false;
     for line in text.lines() {
@@ -994,6 +1021,38 @@ fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// GetPrivateProfileIntW's number. Wine: dlls/kernel32/profile.c GetPrivateProfileIntW: no
+/// value or an empty one is the default; otherwise RtlUnicodeStringToInteger base 0
+/// (dlls/ntdll/rtlstr.c): leading characters up to ' ' skipped, one sign, a 0b/0o/0x prefix,
+/// then digits of the base until the first that isn't one (no digits: 0), wrapping in 32 bits.
+pub(crate) fn profile_int(value: Option<&str>, default: i32) -> i32 {
+    let Some(v) = value.filter(|v| !v.is_empty()) else {
+        return default;
+    };
+    let mut s = v.trim_start_matches(|c: char| c <= ' ');
+    let minus = s.starts_with('-');
+    s = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('+'))
+        .unwrap_or(s);
+    let mut base = 10;
+    for (p, b) in [("0b", 2), ("0o", 8), ("0x", 16)] {
+        if let Some(rest) = s.strip_prefix(p) {
+            s = rest;
+            base = b;
+            break;
+        }
+    }
+    let mut total: u32 = 0;
+    for c in s.chars() {
+        match c.to_digit(36).filter(|&d| d < base) {
+            Some(d) => total = total.wrapping_mul(base).wrapping_add(d),
+            None => break,
+        }
+    }
+    (if minus { total.wrapping_neg() } else { total }) as i32
 }
 
 /// GetPrivateProfileStringA for one value (enumerating sections or keys with a null name gives
@@ -1042,6 +1101,8 @@ pub fn GetPrivateProfileStringA(
     n as u32
 }
 
+/// GetPrivateProfileIntA. Wine: dlls/kernel32/profile.c GetPrivateProfileIntA
+/// (GetPrivateProfileIntW): the value read as `profile_int` reads it.
 #[win32_derive::dllexport]
 pub fn GetPrivateProfileIntA(
     ctx: &mut Context,
@@ -1055,15 +1116,7 @@ pub fn GetPrivateProfileIntA(
         ctx.memory.read_str(lpAppName),
         ctx.memory.read_str(lpKeyName),
     );
-    profile_value(&file, &app, &key)
-        .and_then(|v| {
-            let digits: String = v
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '-')
-                .collect();
-            digits.parse().ok()
-        })
-        .unwrap_or(nDefault)
+    profile_int(profile_value(&file, &app, &key).as_deref(), nDefault)
 }
 
 /// Other programs aren't run: a failure (ERROR_FILE_NOT_FOUND, below 32).

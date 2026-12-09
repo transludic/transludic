@@ -139,11 +139,23 @@ pub fn AreFileApisANSI(_ctx: &mut Context) -> bool {
     true
 }
 
-/// ES_CONTINUOUS etc.: nothing sleeps here. Returns the previous state.
+/// SetThreadExecutionState. Wine: dlls/kernel32/powermgnt.c SetThreadExecutionState and
+/// dlls/ntdll/unix/system.c NtSetThreadExecutionState: one process-wide state, at first
+/// ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED | ES_USER_PRESENT (7); the call returns the previous
+/// state and replaces it unless the current one is ES_CONTINUOUS and the new one isn't. Nothing
+/// sleeps here either way (Wine's is a stub too).
 #[win32_derive::dllexport]
 pub fn SetThreadExecutionState(_ctx: &mut Context, esFlags: u32) -> u32 {
-    0x8000_0000 // ES_CONTINUOUS
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    let mut cur = EXECUTION_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let old = *cur;
+    if old & ES_CONTINUOUS == 0 || esFlags & ES_CONTINUOUS != 0 {
+        *cur = esFlags;
+    }
+    old
 }
+
+static EXECUTION_STATE: std::sync::Mutex<u32> = std::sync::Mutex::new(7);
 
 #[win32_derive::dllexport]
 pub fn GetProcessTimes(
