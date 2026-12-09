@@ -226,3 +226,33 @@ fn wide_printf() {
         wine(&format!("wprintf={}", wprintf(&mut ctx)));
     });
 }
+
+/// A process variable with characters inside and outside code page 1252: getenv gives its ANSI
+/// bytes ('?' for what 1252 lacks), _wgetenv its own UTF-16 text.
+#[test]
+fn process_environment_code_page() {
+    in_own_process(
+        concat!(module_path!(), "::process_environment_code_page"),
+        || {
+            let mut ctx = ctx();
+            crate::kernel32::env_set("CRTCOV_U", Some("h\u{e9}\u{4e2d}\u{20ac}".into()));
+            let name = super::tests::put(&mut ctx, A, b"CRTCOV_U");
+            let v = getenv(&mut ctx, name);
+            let bytes: String = ctx
+                .memory
+                .read_cstr(v)
+                .iter()
+                .map(|b| format!("{b:02x}."))
+                .collect();
+            wine(&format!("getenv(CRTCOV_U)={bytes}"));
+            let wname = putw(&mut ctx, B, &w("CRTCOV_U"));
+            let wv = _wgetenv(&mut ctx, wname);
+            let units: String = (0..)
+                .map(|i| ctx.memory.read::<u16>(wv + 2 * i))
+                .take_while(|&u| u != 0)
+                .map(|u| format!("{u:04x}."))
+                .collect();
+            wine(&format!("_wgetenv(CRTCOV_U)={units}"));
+        },
+    );
+}

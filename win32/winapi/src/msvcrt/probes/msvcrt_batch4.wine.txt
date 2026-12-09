@@ -1,5 +1,5 @@
 # wine: wine-12.0-rc1
-# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B740000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\syswow64\\msvcrt.dll" at 7A250000: builtin
 _initterm: a b c
 _initterm(empty):|
 matherr type=1 name=log arg1=-1 retval=-1.#IND
@@ -20,5 +20,7 @@ _vsnwprintf=16 [002d.0031.0032.007c.0020.0020.0020.0061.0062.007c.007a.0020.0020
 _vsnwprintf(trunc)=-1 [0061.0062.0063.0064.cccc.]
 _vsnwprintf(exact)=6 [0061.0062.0063.0064.0065.0066.cccc.]
 _vsnwprintf(hs ls S)=11 [006e.0061.0072.0020.0077.0069.0064.0020.0062.0069.0067.0000.]
+getenv(CRTCOV_U)=68.e9.3f.80.
+_wgetenv(CRTCOV_U)=0068.00e9.4e2d.20ac.
 w7
 wprintf=3

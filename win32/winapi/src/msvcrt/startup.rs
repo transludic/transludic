@@ -450,17 +450,12 @@ fn kernel32_getenv(ctx: &mut Context, name: &[u8]) -> u32 {
         return 0;
     };
     let key = name.to_ascii_uppercase();
-    if !value.is_ascii() {
-        // Wine converts the process's wide environment to _environ through the ANSI code page
-        // (and _wgetenv reads it wide); the value is kept here as its UTF-8 bytes, so getenv's
-        // bytes and _wgetenv's characters (through cp1252) differ for non-ASCII text.
-        crate::faked::faked!(
-            kind: "differs",
-            "msvcrt",
-            "getenv/_wgetenv: a non-ASCII process variable is UTF-8 bytes, not the ANSI code page"
-        );
-    }
-    let value = value.into_bytes();
+    // Wine: dlls/msvcrt/data.c builds _environ from the wide process environment with
+    // WideCharToMultiByte(CP_ACP): characters the code page (1252) lacks become '?'.
+    let value: Vec<u8> = value
+        .encode_utf16()
+        .map(|u| kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .collect();
     if let Some((v, addr)) = state().kernel32_env.get(&key) {
         if *v == value {
             return *addr;
@@ -630,11 +625,9 @@ pub fn _wgetenv(ctx: &mut Context, name: u32) -> u32 {
         super::set_errno(ctx, EINVAL);
         return 0;
     }
-    // Wine reads _wenviron, built from the process's wide environment and kept in step with
-    // _environ through MultiByteToWideChar(CP_ACP) on _putenv. Here the environment is kept
-    // narrow, so values convert through the ANSI code page (1252, GetACP's): the same for any
-    // value _putenv set; a process variable with characters outside 1252 would differ. An
-    // unmappable name character becomes '?'.
+    // Wine reads _wenviron: the process's wide environment, with _putenv's variables converted
+    // by MultiByteToWideChar(CP_ACP). So a variable _putenv set widens through code page 1252,
+    // and a process variable is its own UTF-16 text. A name character 1252 lacks becomes '?'.
     let wname: Vec<u8> = ctx
         .memory
         .read_wstr(name)
@@ -642,18 +635,24 @@ pub fn _wgetenv(ctx: &mut Context, name: u32) -> u32 {
         .into_iter()
         .map(|c| kernel32::unicode_to_cp1252(c).unwrap_or(b'?'))
         .collect();
-    let narrow = gstr(ctx, &wname);
-    let value = getenv(ctx, narrow);
-    kernel32::lock().process_heap.free(&mut ctx.memory, narrow);
-    if value == 0 {
-        return 0;
-    }
-    let text: Vec<u16> = ctx
-        .memory
-        .read_cstr(value)
+    let set_by_putenv = state()
+        .env
         .iter()
-        .map(|&b| kernel32::cp1252_to_unicode(b))
-        .collect();
+        .find(|v| {
+            v.len() > wname.len()
+                && v.get(wname.len()) == Some(&b'=')
+                && v.get(..wname.len())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&wname))
+        })
+        .and_then(|v| v.get(wname.len().wrapping_add(1)..).map(<[u8]>::to_vec));
+    let text: Vec<u16> = if let Some(v) = set_by_putenv {
+        v.iter().map(|&b| kernel32::cp1252_to_unicode(b)).collect()
+    } else {
+        match kernel32::env_get(&String::from_utf8_lossy(&wname)) {
+            Some(v) => v.encode_utf16().collect(),
+            None => return 0,
+        }
+    };
     let key = wname.to_ascii_uppercase();
     if let Some((v, addr)) = state().wide_env.get(&key) {
         if *v == text {

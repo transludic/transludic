@@ -30,7 +30,7 @@ const X: [f64; 18] = [
     1e300,
     710.0,
     -745.5,
-    3.141592653589793,
+    std::f64::consts::PI, // the probe's 3.141592653589793
     1.5e10,
     f64::INFINITY,
     f64::NEG_INFINITY,
@@ -382,6 +382,7 @@ fn units(ctx: &Context, at: u32, n: usize) -> String {
 }
 
 #[test]
+#[allow(clippy::approx_constant)] // 3.14159 is the probe's printf argument, not an approximation of pi
 fn printf_family() {
     in_own_process(concat!(module_path!(), "::printf_family"), || {
         use Arg::*;
