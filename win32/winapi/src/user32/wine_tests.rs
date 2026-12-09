@@ -1889,6 +1889,47 @@ fn window_text() {
         set_last_error(DEADBEEF);
         assert_eq!(GetWindowTextLengthA(ctx, HWND::from_raw(DEADBEEF)), 0);
         assert_eq!(last_error(), ERROR_INVALID_WINDOW_HANDLE);
+
+        // is_broadcast (win.c:96-100): HWND_BROADCAST and HWND_TOPMOST (-1) are FALSE,
+        // ERROR_INVALID_PARAMETER; the desktop's WM_SETTEXT is sent: TRUE (win.c:1122-1135).
+        let t = cstr(ctx, STR + 0x780, "x");
+        for bad in [0xffff, u32::MAX] {
+            set_last_error(DEADBEEF);
+            assert!(!SetWindowTextA(ctx, HWND::from_raw(bad), Ptr::new(t)));
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        }
+        assert!(SetWindowTextA(ctx, desktop, Ptr::new(t)));
+
+        // An IS_INTRESOURCE text: WM_SETTEXT FALSE, the text unchanged (defwnd.c:296).
+        assert_eq!(SendMessageA(ctx, h, 0x000c, 0, 0x7f00), 0);
+        assert_eq!(GetWindowTextLengthA(ctx, h), 6);
+
+        // An A name is cp1252, as towstr: 0x80 is U+20AC, in the CreateWindowExA title too.
+        // (cstr writes UTF-8: the byte itself here.)
+        let name = STR + 0x7c0;
+        ctx.memory.write::<[u8; 2]>(name, [0x80, 0]);
+        let class = cstr(ctx, STR + 0x500, "static");
+        let euro = CreateWindowExA(
+            ctx,
+            0,
+            Ptr::new(class),
+            Ptr::new(name),
+            WS_POPUP,
+            0,
+            0,
+            CW::from_abi(0),
+            CW::from_abi(0),
+            HWND::null(),
+            0,
+            0x40_0000,
+            Ptr::new(0),
+        );
+        assert_eq!(GetWindowTextW(ctx, euro, wbuf, 16), 1);
+        assert_eq!(ctx.memory.read::<[u16; 2]>(wbuf), [0x20ac, 0]);
+        assert!(SetWindowTextA(ctx, euro, Ptr::new(t)));
+        assert!(SetWindowTextA(ctx, euro, Ptr::new(name)));
+        assert_eq!(GetWindowTextW(ctx, euro, wbuf, 16), 1);
+        assert_eq!(ctx.memory.read::<[u16; 2]>(wbuf), [0x20ac, 0]);
     });
 }
 

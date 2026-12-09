@@ -491,8 +491,12 @@ pub fn create_window_ex(
     }
 
     // CREATESTRUCT on the guest stack, for WM_NCCREATE and WM_CREATE.
-    if name != 0 {
-        state().windows.borrow_mut().creating_title = Some((hwnd, title.encode_utf16().collect()));
+    // (Decoded as WM_SETTEXT does: cp1252 for A, Wine's towstr. An IS_INTRESOURCE name, a
+    // static control's icon id, sets no text: defwnd.c set_window_text.)
+    if name >= 0x1_0000 {
+        if let Some(t) = super::guest_text(ctx, name, !wide) {
+            state().windows.borrow_mut().creating_title = Some((hwnd, t));
+        }
     }
     let saved_esp = ctx.cpu.regs.esp;
     let cs = (saved_esp - 0x40) & !0xf;

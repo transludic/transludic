@@ -538,10 +538,11 @@ pub fn DefWindowProcA(
 
 /// A string argument of a text message: ANSI (cp1252) or UTF-16, up to its NUL; None when
 /// it isn't readable guest memory (Wine's __TRY: nothing done).
-fn guest_text(ctx: &Context, addr: u32, ansi: bool) -> Option<Vec<u16>> {
+pub(crate) fn guest_text(ctx: &Context, addr: u32, ansi: bool) -> Option<Vec<u16>> {
     let mut out = Vec::new();
     let unit = if ansi { 1 } else { 2 };
-    for i in 0..0x8000u32 {
+    // (No length limit, as Wine's: it ends at the NUL, or None past the guest's memory.)
+    for i in 0..u32::MAX.checked_div(unit).unwrap_or(0) {
         let at = addr.wrapping_add(i.wrapping_mul(unit));
         let b = crate::guest::bytes(&ctx.memory, at, unit as usize)?;
         let c = match b {
@@ -600,8 +601,8 @@ fn default_text_message(
             };
             let text = pending.or_else(|| {
                 let name = ctx.memory.read::<u32>(l.wrapping_add(36));
-                if name == 0 {
-                    return None;
+                if name < 0x1_0000 {
+                    return None; // (none, or IS_INTRESOURCE: set_window_text FALSE)
                 }
                 guest_text(ctx, name, ansi)
             });
@@ -611,6 +612,9 @@ fn default_text_message(
             Some(1)
         }
         WM_SETTEXT => {
+            if l != 0 && l < 0x1_0000 {
+                return Some(0); // IS_INTRESOURCE: defwnd.c set_window_text FALSE, unchanged
+            }
             let text = if l == 0 {
                 Vec::new()
             } else {
@@ -672,8 +676,10 @@ fn default_text_message(
 fn text_message(ctx: &mut Context, hwnd: HWND, msg: u32, w: u32, l: u32, ansi: bool) -> u32 {
     let h = hwnd.to_raw();
     if h == DESKTOP_HWND {
-        // Another process's window (Wine: NtUserInternalGetWindowText, no message): no text.
-        return 0;
+        // Another process's window: no text to read (Wine: NtUserInternalGetWindowText, no
+        // message); WM_SETTEXT is still sent, and its DefWindowProc takes it: TRUE (its text
+        // isn't kept here).
+        return (msg == 0x000c) as u32;
     }
     if !super::wnd::is_window(h) {
         crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
@@ -1216,7 +1222,8 @@ fn host_size(ctx: &mut Context, window: &mut Window, w: u32, h: u32) {
 pub fn SetWindowTextA(ctx: &mut Context, hWnd: HWND, lpString: Ptr<u8>) -> bool {
     // Wine: dlls/user32/win.c SetWindowTextA: WM_SETTEXT (a broadcast handle: FALSE,
     // ERROR_INVALID_PARAMETER).
-    if hWnd.to_raw() == 0xffff {
+    // is_broadcast: HWND_BROADCAST or HWND_TOPMOST (-1)
+    if matches!(hWnd.to_raw(), 0xffff | 0xffff_ffff) {
         crate::kernel32::set_last_error(87);
         return false;
     }
@@ -1367,7 +1374,8 @@ pub fn GetWindowTextLengthW(ctx: &mut Context, hWnd: HWND) -> i32 {
 /// ERROR_INVALID_PARAMETER).
 #[win32_derive::dllexport]
 pub fn SetWindowTextW(ctx: &mut Context, hWnd: HWND, lpString: Ptr<u16>) -> bool {
-    if hWnd.to_raw() == 0xffff {
+    // is_broadcast: HWND_BROADCAST or HWND_TOPMOST (-1)
+    if matches!(hWnd.to_raw(), 0xffff | 0xffff_ffff) {
         crate::kernel32::set_last_error(87);
         return false;
     }
