@@ -3691,7 +3691,6 @@ wsock32.rs::WSAStartup::arith::lpWSAData+392 1
 wsock32.rs::WSAStartup::arith::lpWSAData+4+iasu32 1
 wsock32.rs::WSAStartup::guest-mem::ctx.memory[lpWSAData..][..400] 1
 wsock32.rs::bind::arith::name+2 1
-wsock32.rs::gethostname::arith::name+iasu32 1
 wsock32.rs::getsockname::arith::name+2 1
 wsock32.rs::getsockname::arith::name+4 1
 wsock32.rs::getsockname::guest-mem::ctx.memory[name..][..16] 1
