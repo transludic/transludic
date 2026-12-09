@@ -1,0 +1,151 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"Z:\\home\\mattmacy\\.cache\\dxw-wine-probe-native\\msvcrt_batch7.msvcr71\\msvcr71.dll" at 7C340000: native (Microsoft 7.10.3052.4, sha256 8094af5ee310714caebccaeee7769ffb08048503ba478b879edfef5f1a24fefe)
+_fpclass(0)=0x40 _isnan=0
+_fpclass(-0)=0x20 _isnan=0
+_fpclass(1)=0x100 _isnan=0
+_fpclass(-1)=0x8 _isnan=0
+_fpclass(denorm)=0x80 _isnan=0
+_fpclass(-denorm)=0x10 _isnan=0
+_fpclass(inf)=0x200 _isnan=0
+_fpclass(-inf)=0x4 _isnan=0
+_fpclass(qnan)=0x2 _isnan=1
+_fpclass(snan)=0x2 _isnan=1
+_fpclass(-qnan)=0x2 _isnan=1
+_getpid==GetCurrentProcessId 1
+*__p___argv==__argv 1
+_sys_nerr=43
+_sys_errlist[0]=No error
+_sys_errlist[1]=Operation not permitted
+_sys_errlist[2]=No such file or directory
+_sys_errlist[3]=No such process
+_sys_errlist[4]=Interrupted function call
+_sys_errlist[5]=Input/output error
+_sys_errlist[6]=No such device or address
+_sys_errlist[7]=Arg list too long
+_sys_errlist[8]=Exec format error
+_sys_errlist[9]=Bad file descriptor
+_sys_errlist[10]=No child processes
+_sys_errlist[11]=Resource temporarily unavailable
+_sys_errlist[12]=Not enough space
+_sys_errlist[13]=Permission denied
+_sys_errlist[14]=Bad address
+_sys_errlist[15]=Unknown error
+_sys_errlist[16]=Resource device
+_sys_errlist[17]=File exists
+_sys_errlist[18]=Improper link
+_sys_errlist[19]=No such device
+_sys_errlist[20]=Not a directory
+_sys_errlist[21]=Is a directory
+_sys_errlist[22]=Invalid argument
+_sys_errlist[23]=Too many open files in system
+_sys_errlist[24]=Too many open files
+_sys_errlist[25]=Inappropriate I/O control operation
+_sys_errlist[26]=Unknown error
+_sys_errlist[27]=File too large
+_sys_errlist[28]=No space left on device
+_sys_errlist[29]=Invalid seek
+_sys_errlist[30]=Read-only file system
+_sys_errlist[31]=Too many links
+_sys_errlist[32]=Broken pipe
+_sys_errlist[33]=Domain error
+_sys_errlist[34]=Result too large
+_sys_errlist[35]=Unknown error
+_sys_errlist[36]=Resource deadlock avoided
+_sys_errlist[37]=Unknown error
+_sys_errlist[38]=Filename too long
+_sys_errlist[39]=No locks available
+_sys_errlist[40]=Function not implemented
+_sys_errlist[41]=Directory not empty
+_sys_errlist[42]=Illegal byte sequence
+_sys_errlist[43]=Unknown error
+_scprintf=5
+vswprintf=7 [002d.0037.0020.0078.0079.007c.0071.0000.]
+_wtof=1500
+wcstod(-2.25abc)=-2.25 used=7 errno=0
+wcstod[0]=7ff0000000000000 used=5 errno=34
+wcstod[1]=0000000000000000 used=0 errno=0
+wcstod[2]=0000000000000000 used=1 errno=0
+wcstod[3]=0000000000000000 used=0 errno=0
+wcstod[4]=4014000000000000 used=2 errno=0
+wcstod[5]=3fe0000000000000 used=2 errno=0
+wcstod[6]=0000000000000000 used=6 errno=34
+getc=97
+ungetc(Z)=90 ftell=0
+getc after ungetc=90
+getc next=98
+ungetc(EOF)=-1
+ungetc(0x141)=65
+getc after 0x141=65
+ungetc twice second=50
+getc getc=50 49
+feof=1
+ungetc at EOF=69 feof=0 getc=69
+getc after fseek drops pushback=97
+ungetc(write-only)=-1
+fgetwc text=0x68 0xe9
+ungetwc text=0xe9 getc=0xe9
+ungetwc text unmappable=0xffff
+fgetwc binary=0xe968
+ungetwc binary=0x4241 fgetwc=0x4241
+fgetwc binary rest=0x4241 eof=0xffff
+fputwc text=0xe9 unmappable=0xffff
+fputwc text wrote=1 first=0xe9
+fputwc binary=0x4e2d wrote=2 bytes=2d 4e
+swscanf=3 a=12 ws=0061.0062.3000 ns=33.2e n=-1 d=0
+swscanf partial=1
+swscanf empty=0
+swscanf set=1 4e2d.4e2e.0000
+swscanf %c=1 0071
+fscanf=3 a=42 s=word d=2.5 ftell=14 next=z
+fscanf sign=0 ftell=17 next=x
+fscanf last=1 a=9 feof=1
+fscanf at eof=-1
+fscanf then fseek(0,SEEK_CUR)=0 ftell=2 getc= 
+fgetpos with pushback=1 getc Q   after fsetpos ftell=1 getc=2
+fscanf %c last byte=1 ch=b feof=0
+fscanf whitespace at EOF=0
+fscanf literal at EOF=-1
+fscanf empty format at EOF=0
+text CRLF fscanf=1 ftell=2
+text CRLF fseek(0,SEEK_CUR)=0 getc=10
+fscanf literal last byte=1 a=5 feof=0
+freopen drops pushback getc=a
+sscanf whitespace on empty=0
+sscanf empty format on empty=0
+fscanf(NULL) crashed
+strftime TZ std=5 [ABC] dst=5 [DEF]
+strftime TZ hms dst=5 [DEF]
+strftime TZ short dst=5 [DEF]
+strftime TZ short std=5 [ABC]
+msvcr71 _Gettnames str[0] at +184 str[0]=Sun lcid=0x409
+msvcrt _Gettnames str[0] at +184
+_beginthread(NULL)=-1 errno=22
+_beginthread!=-1 1 ran=42
+wait on running _beginthread handle=0 ran=7
+_Getdays=:Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday
+_Getmonths=:Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December
+_Gettnames str[0]=Sun str[13]=Saturday str[42]=HH:mm:ss lcid=0x409 unk=1
+_Gettnames str inside block 1
+strftime[0]=64 errno=0 [Tue Tuesday Mar March 09 15 03 069 03 07 PM 05 10 2 10 04 2004 %]
+strftime[1]=92 errno=0 [03/09/04 15:07:05|Tuesday, March 09, 2004 15:07:05|03/09/04|Tuesday, March 09, 2004|15:07:05]
+strftime[2]=19 errno=0 [9|69|15|3|4|2004|10]
+strftime[3]=5 errno=0 [plain]
+strftime[4]=0 errno=0 []
+strftime[5]=28 errno=0 [strftime[09]=09 errno=09 []
+]
+strftime[6]=28 errno=0 [strftime[09]=09 errno=09 []
+]
+strftime small=0 errno=0 buf0=50
+strftime exact=0 errno=0 buf0=120
+strftime literal full=0 errno=0 buf0=97
+strftime bad mon=8 errno=0 buf0=120
+strftime bad %m=2 errno=0 buf0=49
+strftime %y 1899=2 errno=0
+strftime NULL tm crashed
+strftime NULL tm no conversion=2 [ab]
+_Strftime=34 [Tuesday March PM|03/09/04 15:07:05]
+_Strftime custom=46 [Mardi|le 9 March 2004|le 9 March 2004 15:07:05]
+_Strftime pattern=70 [09 Tue Mardi 03 Mar MMarch y 04 y04 y2004 3 03 15 15 7 07 5 05 P PM  q]
+_Strftime unused names unread=7 [Tuesday]
+msvcr71 1 _set_security_error_handler 1 __security_error_handler 1 msvcrt has 1
+_set_security_error_handler first=00000000 second==fn 1

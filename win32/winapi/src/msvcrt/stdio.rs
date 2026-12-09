@@ -777,7 +777,10 @@ pub fn ungetc(ctx: &mut Context, c: i32, file: u32) -> i32 {
         );
     }
     set_flags(ctx, file, (f & !(IOERR | IOEOF)) | IOREAD);
-    c
+    // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 ungetc (observed)
+    // Microsoft's runtimes return the byte pushed back ((unsigned char)c: ungetc(0x141) is 65,
+    // ungetc(-2) 254); Wine returns c (issue 0732, tools/wineprobe/msvcrt_ms).
+    if super::ms::ms_crt() { c & 0xff } else { c }
 }
 
 /// Whether the stream's descriptor converts characters through the ANSI code page (text mode),

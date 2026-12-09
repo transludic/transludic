@@ -106,6 +106,18 @@ impl Input {
         }
     }
 
+    /// Whether `c` ends a %s field. Microsoft's wide scanning ends one only at the C locale's
+    /// blanks (0x09-0x0d, 0x20): U+3000, U+00A0 and U+2028 are part of the field, though they
+    /// are skipped before it (issue 0734); Wine ends it at any iswspace character.
+    // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 swscanf %ls (observed)
+    fn ends_field(&self, c: u16) -> bool {
+        if self.wide && super::ms::ms_crt() {
+            u8::try_from(c).is_ok_and(is_space)
+        } else {
+            self.space(c)
+        }
+    }
+
     fn skip_space(&mut self, ctx: &mut Context) {
         while self.peek(ctx).is_some_and(|c| self.space(c)) {
             self.pos = self.pos.wrapping_add(1);
@@ -376,17 +388,29 @@ fn literal(ctx: &mut Context, inp: &mut Input, c: u16) -> Result<(), bool> {
 // is read at once and an empty input is EOF (-1) whatever the format; the scan always holds one
 // character of lookahead, so reaching a stream's end sets its EOF flag even when the last
 // conversion took the last character (issue 0598).
+//
+// Microsoft's runtimes (msvcrt.dll 6.00, msvcr71 7.10; issue 0733, tools/wineprobe/msvcrt_ms)
+// read only what a conversion needs: nothing past the last character a %c, %[n]c or literal took,
+// so the stream's EOF flag stays clear; input failure before the first conversion is EOF, so
+// sscanf("  ", "%d") is -1 (Wine gives 0); wide scanning never returns EOF (swscanf(L"", L"%d") is
+// 0); and in msvcr71 a blank directive at the end isn't EOF (sscanf("", " ") is 0), where
+// msvcrt.dll 6.00 still makes an empty narrow input EOF as Wine does.
 fn scan(ctx: &mut Context, mut inp: Input, fmt: &[u16], args: &mut Args) -> i32 {
     if fmt.is_empty() {
         return 0;
     }
-    if inp.peek(ctx).is_none() {
-        return -1;
+    // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 scanf end of input (observed)
+    let ms = super::ms::ms_crt();
+    let empty_is_eof = !ms || !(inp.wide || super::ms::ms71());
+    if empty_is_eof && inp.peek(ctx).is_none() {
+        return if ms && inp.wide { 0 } else { -1 };
     }
     let r = scan_input(ctx, &mut inp, fmt, args);
-    inp.peek(ctx);
+    if !ms {
+        inp.peek(ctx);
+    }
     inp.give_back(ctx);
-    r
+    if ms && inp.wide && r == -1 { 0 } else { r }
 }
 
 fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) -> i32 {
@@ -526,7 +550,7 @@ fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) 
                 let mut dst = if fl.suppress { 0 } else { args.ptr(ctx) };
                 let mut n = 0;
                 while n < width_or(usize::MAX) {
-                    let Some(c) = inp.peek(ctx).filter(|&c| !inp.space(c)) else {
+                    let Some(c) = inp.peek(ctx).filter(|&c| !inp.ends_field(c)) else {
                         break;
                     };
                     if !fl.suppress {

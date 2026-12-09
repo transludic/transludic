@@ -273,7 +273,10 @@ pub fn format(
         loop {
             match ch_at(i) {
                 b'h' => f.short = true,
-                b'l' if f.long => f.llong = true,
+                // Microsoft's runtimes before msvcr80 have no "ll": the second l is l again, and
+                // one 32-bit argument is read (issue 0729's probe, msvcrt_ms: Wine reads 64 bits).
+                // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 printf (observed)
+                b'l' if f.long && !super::ms::ms_crt() => f.llong = true,
                 b'l' => f.long = true,
                 b'j' => f.llong = true,
                 b'w' => f.wide = true,

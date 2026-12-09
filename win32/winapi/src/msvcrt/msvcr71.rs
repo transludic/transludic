@@ -10,8 +10,8 @@
 use runtime::Context;
 
 /// _fpclass's classes.
-const FPCLASS_SNAN: i32 = 0x1;
-const FPCLASS_QNAN: i32 = 0x2;
+pub(super) const FPCLASS_SNAN: i32 = 0x1;
+pub(super) const FPCLASS_QNAN: i32 = 0x2;
 const FPCLASS_NINF: i32 = 0x4;
 const FPCLASS_NN: i32 = 0x8;
 const FPCLASS_ND: i32 = 0x10;
@@ -21,10 +21,10 @@ const FPCLASS_PD: i32 = 0x80;
 const FPCLASS_PN: i32 = 0x100;
 const FPCLASS_PINF: i32 = 0x200;
 
+/// _fpclass as Wine's: the export (super::ms::_fpclass) adjusts it for Microsoft's runtimes.
 // Wine: dlls/msvcrt/math.c _fpclass (by the exponent and the mantissa's bits; a NaN is quiet
 // when the mantissa's top bit is set).
-#[win32_derive::dllexport(cdecl)]
-pub fn _fpclass(_ctx: &mut Context, num: f64) -> i32 {
+pub(super) fn fpclass_wine(num: f64) -> i32 {
     let u = num.to_bits();
     let e = (u >> 52) & 0x7ff;
     let s = u >> 63 != 0;

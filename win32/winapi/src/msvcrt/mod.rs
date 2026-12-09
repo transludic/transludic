@@ -26,6 +26,8 @@ mod batch7_tests;
 #[cfg(test)]
 mod batch8_tests;
 #[cfg(test)]
+mod batch9_tests;
+#[cfg(test)]
 mod locale_named_tests;
 mod cxx;
 mod heap;
@@ -33,6 +35,9 @@ mod locale;
 mod locale_cp1252;
 mod locale_wine;
 mod math;
+mod ms;
+#[cfg(test)]
+mod ms_tests;
 mod msvcr71;
 mod musl;
 mod musl_data;
@@ -44,6 +49,7 @@ mod setjmp;
 mod startup;
 mod stdio;
 mod strftime;
+mod strftime_ms;
 mod string;
 #[cfg(test)]
 mod tests;
@@ -55,6 +61,7 @@ pub use cxx::*;
 pub use heap::*;
 pub use locale::*;
 pub use math::*;
+pub use ms::*;
 pub use msvcr71::*;
 pub use path::*;
 pub use printf::*;
@@ -63,7 +70,7 @@ pub use scanf::*;
 pub use setjmp::*;
 pub use startup::*;
 pub use stdio::*;
-pub use strftime::*;
+pub use strftime_ms::*;
 pub use string::*;
 pub use time::*;
 pub use wide::*;
@@ -129,6 +136,11 @@ struct State {
     security_error_handler: u32,
     /// The handles of threads _beginthread started, by thread id, for _endthread to close.
     beginthread_handles: HashMap<u32, u32>,
+    /// _set_purecall_handler's handler.
+    purecall_handler: u32,
+    /// The time zone names strftime's %Z gives in Microsoft's runtimes: read from TZ once, at the
+    /// first use (strftime_ms; issue 0736).
+    ms_tzname: Option<[Vec<u8>; 2]>,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.

@@ -421,56 +421,8 @@ pub fn toupper(ctx: &mut Context, c: i32) -> i32 {
     }
 }
 
-// provenance: wine-data dlls/msvcrt/errno.c MSVCRT__sys_errlist (LGPL-2.1-or-later)
-/// strerror's messages, msvcrt's _sys_errlist, and their count.
-// Wine: dlls/msvcrt/errno.c MSVCRT__sys_errlist (str_success .. str_EILSEQ, str_generic_error
-// for the unused numbers) (tools/wineprobe/msvcrt_batch7).
-const ERRLIST: [&str; 44] = [
-    "Success",
-    "Operation not permitted",
-    "No such file or directory",
-    "No such process",
-    "Interrupted system call",
-    "Input/output error",
-    "No such device or address",
-    "Argument list too long",
-    "Exec format error",
-    "Bad file descriptor",
-    "No child processes",
-    "Resource temporarily unavailable",
-    "Cannot allocate memory",
-    "Permission denied",
-    "Bad address",
-    "Unknown error",
-    "Device or resource busy",
-    "File exists",
-    "Invalid cross-device link",
-    "No such device",
-    "Not a directory",
-    "Is a directory",
-    "Invalid argument",
-    "Too many open files in system",
-    "Too many open files",
-    "Inappropriate ioctl for device",
-    "Unknown error",
-    "File too large",
-    "No space left on device",
-    "Illegal seek",
-    "Read-only file system",
-    "Too many links",
-    "Broken pipe",
-    "Numerical argument out of domain",
-    "Numerical result out of range",
-    "Unknown error",
-    "Resource deadlock avoided",
-    "Unknown error",
-    "File name too long",
-    "No locks available",
-    "Function not implemented",
-    "Directory not empty",
-    "Invalid or incomplete multibyte or wide character",
-    "Unknown error",
-];
+use super::ms::ERRLIST;
+
 pub(super) const SYS_NERR: u32 = ERRLIST.len() as u32 - 1;
 
 /// The guest array of ERRLIST's messages (_sys_errlist), allocated once.
