@@ -519,7 +519,7 @@ static THREAD_PRIORITIES: std::sync::Mutex<std::collections::BTreeMap<u32, i32>>
 
 /// The id of the thread a handle names: the calling thread's own handle (GetCurrentThread)
 /// or a thread object.
-fn thread_id_of(ctx: &Context, h: HANDLE) -> Option<u32> {
+pub(super) fn thread_id_of(ctx: &Context, h: HANDLE) -> Option<u32> {
     if h.to_raw() == ctx.thread_handle || h.to_raw() == 0xffff_fffe {
         return Some(ctx.thread_id);
     }

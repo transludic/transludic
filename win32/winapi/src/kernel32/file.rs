@@ -496,6 +496,32 @@ static ECHO: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 static FILE_ACCESS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> =
     std::sync::Mutex::new(None);
 
+/// The host path of each CreateFile handle, for the change notifications of writes through it
+/// (change.rs).
+static FILE_PATHS: std::sync::Mutex<Option<std::collections::HashMap<u32, std::path::PathBuf>>> =
+    std::sync::Mutex::new(None);
+
+/// The host path a CreateFile handle was opened on.
+pub(super) fn handle_path(handle: u32) -> Option<std::path::PathBuf> {
+    FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&handle).cloned())
+}
+
+/// Tell change notifications that the file behind `handle` changed (`kind`).
+fn notify_handle(handle: u32, kind: u32) {
+    let path = FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&handle).cloned());
+    if let Some(path) = path {
+        super::change::notify(&path, kind);
+    }
+}
+
 /// Whether a file handle may read (or write) data (see file_access_error, which also sets the
 /// last error for a refusal). Handles CreateFile didn't make (none recorded) may. (A refusal
 /// is logged.) DuplicateHandle hands back the same handle value, so a duplicate has
@@ -616,6 +642,28 @@ pub(super) fn create_file(
             // CREATE_ALWAYS found the file, else 0 (issue 0633).
             super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
             let handle = lock().objects.add(Object::File(file));
+            {
+                use super::change::*;
+                let truncated = matches!(
+                    dwCreationDisposition,
+                    CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING
+                );
+                if !existed && opens_or_creates
+                    || matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
+                {
+                    notify(&path, FILE_NOTIFY_CHANGE_FILE_NAME);
+                } else if truncated {
+                    notify(
+                        &path,
+                        FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                    );
+                }
+            }
+            FILE_PATHS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .insert(handle.to_raw(), path.clone());
             FILE_ACCESS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -728,6 +776,9 @@ pub fn ReadFile(
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("ReadFile({hFile:?}): unknown handle");
+        drop(kernel32);
+        // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
     if let Some(offset) = offset
@@ -833,6 +884,9 @@ pub fn WriteFile(
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(crate::HANDLE::from_raw(hFile)) else {
         log::warn!("WriteFile({hFile:x}): unknown handle");
+        drop(kernel32);
+        // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
         return 0;
     };
     if !file_access_allows(hFile, true) {
@@ -854,6 +908,13 @@ pub fn WriteFile(
     match file.write_all(buf) {
         Ok(()) => {
             drop(kernel32);
+            if nNumberOfBytesToWrite != 0 {
+                use super::change::*;
+                notify_handle(
+                    hFile,
+                    FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                );
+            }
             if lpOverlapped.addr != 0 {
                 overlapped_done(ctx, lpOverlapped.addr, 0, nNumberOfBytesToWrite);
             }
@@ -897,6 +958,9 @@ pub fn SetFilePointer(
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("SetFilePointer({hFile:?}): unknown handle");
+        drop(kernel32);
+        // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
         return INVALID_SET_FILE_POINTER;
     };
     match file.seek(from) {
@@ -924,12 +988,20 @@ pub fn SetEndOfFile(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("SetEndOfFile({hFile:?}): unknown handle");
+        drop(kernel32);
+        // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
     let Ok(pos) = file.stream_position() else {
         return false;
     };
-    file.set_len(pos).is_ok()
+    let ok = file.set_len(pos).is_ok();
+    drop(kernel32);
+    if ok {
+        notify_handle(hFile.to_raw(), super::change::FILE_NOTIFY_CHANGE_SIZE);
+    }
+    ok
 }
 
 #[win32_derive::dllexport]
@@ -955,6 +1027,14 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     {
         m.remove(&hObject.to_raw());
     }
+    if lock().objects.get(hObject).is_none()
+        && let Some(m) = FILE_PATHS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+    {
+        m.remove(&hObject.to_raw());
+    }
     true
 }
 
@@ -963,8 +1043,12 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
 #[win32_derive::dllexport]
 pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpFileName.addr);
-    match host::fs::remove_file(&resolve_path(&name)) {
-        Ok(()) => true,
+    let path = resolve_path(&name);
+    match host::fs::remove_file(&path) {
+        Ok(()) => {
+            super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+            true
+        }
         Err(err) => {
             super::set_last_error(super::io_error_code(&err));
             false

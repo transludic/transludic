@@ -746,8 +746,27 @@ pub fn GetDiskFreeSpaceExW(
 }
 
 /// One processor: every thread runs on it.
+// provenance: wine-informed dlls/kernelbase/thread.c SetThreadAffinityMask, server/thread.c
 #[win32_derive::dllexport]
-pub fn SetThreadAffinityMask(_ctx: &mut Context, _hThread: u32, _dwThreadAffinityMask: u32) -> u32 {
+pub fn SetThreadAffinityMask(ctx: &mut Context, hThread: u32, dwThreadAffinityMask: u32) -> u32 {
+    // One processor (GetProcessAffinityMask: mask 1), so every thread's mask is 1 and that is
+    // the previous mask returned. Wine (server set_thread_info): all ones means all the
+    // process's processors; 0, or a processor outside the process's mask, is
+    // ERROR_INVALID_PARAMETER (kernel32 tests thread.c 912-925). A handle that isn't a thread is
+    // ERROR_INVALID_HANDLE.
+    if super::thread::thread_id_of(ctx, crate::HANDLE::from_raw(hThread)).is_none() {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    let mask = if dwThreadAffinityMask == u32::MAX {
+        1
+    } else {
+        dwThreadAffinityMask
+    };
+    if mask == 0 || mask & !1 != 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
     1
 }
 

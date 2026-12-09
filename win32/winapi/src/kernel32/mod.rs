@@ -1,11 +1,14 @@
 mod apc;
+mod change;
 mod comm;
 mod dll;
 mod env;
 mod event;
+mod expand_env_wine;
 mod extra;
 mod file;
 mod fls;
+mod ftime;
 mod format_msg;
 mod heap;
 mod legacy;
@@ -28,6 +31,7 @@ mod vista;
 mod wide;
 
 pub use apc::*;
+pub use change::*;
 pub use comm::*;
 pub use dll::*;
 pub use env::*;

@@ -112,6 +112,10 @@ fn set_file_attributes(name: &str, attrs: u32) -> bool {
     if file_attributes(name) == INVALID_FILE_ATTRIBUTES {
         return false;
     }
+    super::change::notify(
+        &resolve_path(name),
+        super::change::FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    );
     let path = resolve_path(name);
     let mut ro = READ_ONLY.lock().unwrap_or_else(|e| e.into_inner());
     ro.retain(|p| *p != path);
@@ -200,7 +204,8 @@ fn is_file(h: crate::HANDLE) -> bool {
     matches!(lock().objects.get(h), Some(Object::File(_)))
 }
 
-/// File times aren't kept: zero, as file searches report them.
+/// GetFileTime: the times winapi keeps for the file (ftime.rs), each stored where asked.
+// provenance: wine-informed dlls/kernelbase/file.c GetFileTime
 #[win32_derive::dllexport]
 pub fn GetFileTime(
     ctx: &mut Context,
@@ -213,26 +218,42 @@ pub fn GetFileTime(
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
     }
-    for p in [lpCreationTime, lpLastAccessTime, lpLastWriteTime] {
+    let times = super::file::handle_path(hFile.to_raw())
+        .map(|p| super::ftime::get(&p))
+        .unwrap_or([0; 3]);
+    for (p, t) in [lpCreationTime, lpLastAccessTime, lpLastWriteTime]
+        .into_iter()
+        .zip(times)
+    {
         if p.addr != 0 {
-            p.write(&mut ctx.memory, 0);
+            p.write(&mut ctx.memory, t);
         }
     }
     true
 }
 
-/// File times aren't kept (GetFileTime): accepted and dropped.
+/// SetFileTime: the given times replace the file's (ftime.rs).
+// provenance: wine-informed dlls/kernelbase/file.c SetFileTime
 #[win32_derive::dllexport]
 pub fn SetFileTime(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     hFile: crate::HANDLE,
-    _lpCreationTime: u32,
-    _lpLastAccessTime: u32,
-    _lpLastWriteTime: u32,
+    lpCreationTime: u32,
+    lpLastAccessTime: u32,
+    lpLastWriteTime: u32,
 ) -> bool {
     if !is_file(hFile) {
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
+    }
+    let read = |p: u32| (p != 0).then(|| ctx.memory.read::<u64>(p));
+    let new = [
+        read(lpCreationTime),
+        read(lpLastAccessTime),
+        read(lpLastWriteTime),
+    ];
+    if let Some(path) = super::file::handle_path(hFile.to_raw()) {
+        super::ftime::set(&path, new);
     }
     true
 }
@@ -403,11 +424,12 @@ pub fn CreateDirectoryA(
     _lpSecurityAttributes: u32,
 ) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    ok_or_error(
-        host::fs::create_dir(&resolve_path(&name)),
-        "CreateDirectoryA",
-        &name,
-    )
+    let path = resolve_path(&name);
+    let ok = ok_or_error(host::fs::create_dir(&path), "CreateDirectoryA", &name);
+    if ok {
+        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
+    }
+    ok
 }
 
 #[win32_derive::dllexport]
@@ -417,41 +439,45 @@ pub fn CreateDirectoryW(
     _lpSecurityAttributes: u32,
 ) -> bool {
     let name = wstr(ctx, lpPathName);
-    ok_or_error(
-        host::fs::create_dir(&resolve_path(&name)),
-        "CreateDirectoryW",
-        &name,
-    )
+    let path = resolve_path(&name);
+    let ok = ok_or_error(host::fs::create_dir(&path), "CreateDirectoryW", &name);
+    if ok {
+        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
+    }
+    ok
 }
 
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    ok_or_error(
-        host::fs::remove_dir(&resolve_path(&name)),
-        "RemoveDirectoryA",
-        &name,
-    )
+    let path = resolve_path(&name);
+    let ok = ok_or_error(host::fs::remove_dir(&path), "RemoveDirectoryA", &name);
+    if ok {
+        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
+    }
+    ok
 }
 
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
-    ok_or_error(
-        host::fs::remove_dir(&resolve_path(&name)),
-        "RemoveDirectoryW",
-        &name,
-    )
+    let path = resolve_path(&name);
+    let ok = ok_or_error(host::fs::remove_dir(&path), "RemoveDirectoryW", &name);
+    if ok {
+        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
+    }
+    ok
 }
 
 #[win32_derive::dllexport]
 pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpFileName);
-    ok_or_error(
-        host::fs::remove_file(&resolve_path(&name)),
-        "DeleteFileW",
-        &name,
-    )
+    let path = resolve_path(&name);
+    let ok = ok_or_error(host::fs::remove_file(&path), "DeleteFileW", &name);
+    if ok {
+        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+    }
+    ok
 }
 
 /// MoveFile/MoveFileEx: rename, replacing an existing target only when asked to.
@@ -464,7 +490,18 @@ fn move_file(from: &str, to: &str, replace: bool) -> bool {
         }
         let _ = host::fs::remove_file(&dst);
     }
-    ok_or_error(host::fs::rename(&src, &dst), "MoveFile", from)
+    let kind = if host::fs::is_dir(&src) {
+        super::change::FILE_NOTIFY_CHANGE_DIR_NAME
+    } else {
+        super::change::FILE_NOTIFY_CHANGE_FILE_NAME
+    };
+    let ok = ok_or_error(host::fs::rename(&src, &dst), "MoveFile", from);
+    if ok {
+        super::ftime::renamed(&src, &dst);
+        super::change::notify(&src, kind);
+        super::change::notify(&dst, kind);
+    }
+    ok
 }
 
 #[win32_derive::dllexport]
@@ -592,6 +629,10 @@ fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
     }
     let ok = ok_or_error(host::fs::copy(&src, &dst), what, from);
     if ok {
+        // Wine: copy_file gives the destination the source's FileBasicInformation (its times).
+        let t = super::ftime::get(&src);
+        super::ftime::set(&dst, t.map(Some));
+        super::change::notify(&dst, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
         set_last_error(0);
     }
     ok
@@ -682,8 +723,13 @@ pub fn GetFileAttributesExA(
     true
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c CompareFileTime
 #[win32_derive::dllexport]
 pub fn CompareFileTime(ctx: &mut Context, lpFileTime1: u32, lpFileTime2: u32) -> i32 {
+    // Wine: dlls/kernelbase/file.c CompareFileTime: either pointer NULL is -1.
+    if lpFileTime1 == 0 || lpFileTime2 == 0 {
+        return -1;
+    }
     let a = ctx.memory.read::<u64>(lpFileTime1);
     let b = ctx.memory.read::<u64>(lpFileTime2);
     a.cmp(&b) as i32

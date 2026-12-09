@@ -39,6 +39,11 @@ fn alloc_failed(api: &str, heap: &Heap, flags: HEAP_FLAGS, bytes: u32) {
         }
     );
     log::error!("{msg}");
+    // A request larger than the whole address space can't be met anywhere (Wine's tests ask for
+    // ~4 GB to see NULL): not an out-of-memory condition worth reporting as a failure.
+    if bytes >= 0x8000_0000 {
+        return;
+    }
     if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         crate::crash::report_failure(
             "oom",
@@ -87,6 +92,30 @@ pub fn HeapCreate(
     let addr = heap.addr;
     kernel32::lock().heaps.insert(addr, heap);
     addr
+}
+
+/// GetProcessHeaps: the number of heaps (the process heap, then HeapCreate's, oldest first; here
+/// by address, which grows with creation), stored when that many fit in `NumberOfHeaps`.
+// provenance: wine-informed dlls/ntdll/heap.c RtlGetProcessHeaps
+// Wine: dlls/kernelbase/memory.c GetProcessHeaps (RtlGetProcessHeaps)
+#[win32_derive::dllexport]
+pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32) -> u32 {
+    let list: Vec<u32> = {
+        let state = kernel32::lock();
+        let mut others: Vec<u32> = state.heaps.keys().copied().collect();
+        others.sort_unstable();
+        std::iter::once(state.process_heap.addr)
+            .chain(others)
+            .collect()
+    };
+    let total = list.len() as u32;
+    if total <= NumberOfHeaps {
+        for (i, h) in list.iter().enumerate() {
+            ctx.memory
+                .write::<u32>(ProcessHeaps.wrapping_add(4 * i as u32), *h);
+        }
+    }
+    total
 }
 
 /// The heap's handle stops working; its memory isn't given back (a mapping stays reserved).

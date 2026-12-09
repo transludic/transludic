@@ -2648,6 +2648,11 @@ fn push_overlapped_io_follows_wine() {
             assert_eq!(result(&mut ctx, 0xc000_0011, 5), (false, 38, 5));
             assert_eq!(result(&mut ctx, 0x103, 5), (false, 996, 77));
             assert!(CloseHandle(&mut ctx, f));
+            std::fs::remove_dir_all(&dir).unwrap();
+        },
+    );
+}
+
 // provenance: clean (expected values: a Wine 12 run of tools/wineprobe/advapi32_regopen.c)
 /// Issues 0742/0743: RegOpenKeyA opens a subkey (MAXIMUM_ALLOWED, not access 0); its NULL key
 /// pointer is ERROR_INVALID_PARAMETER and an empty or NULL name the handle itself, bad or not.
@@ -2989,4 +2994,633 @@ fn push_misc_follow_wine() {
         assert!(!GetThreadContext(&mut ctx, 0, 0x2500));
         assert_eq!(last_error(), 6);
     });
+}
+
+// ---- change.c test_FindFirstChangeNotification (99-139, 150-247) and test_ffcn (253-358)
+
+#[test]
+fn push_change_notifications_follow_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_change_notifications_follow_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("pushchange");
+            const NOT_SIGNALED: u32 = 0x102; // WAIT_TIMEOUT
+            let h = crate::HANDLE::from_raw;
+            // 99-103 a missing path: ERROR_FILE_NOT_FOUND
+            put_a(&mut ctx, 0x2000, b"not-a-file\0");
+            assert_eq!(
+                FindFirstChangeNotificationA(&mut ctx, 0x2000, false, 1),
+                u32::MAX
+            );
+            assert_eq!(last_error(), 2);
+            // 105-109 NULL: ERROR_PATH_NOT_FOUND
+            assert_eq!(
+                FindFirstChangeNotificationA(&mut ctx, 0, false, 1),
+                u32::MAX
+            );
+            assert_eq!(last_error(), 3);
+            // 111-117 NULL handles: ERROR_INVALID_HANDLE
+            assert!(!FindNextChangeNotification(&mut ctx, 0));
+            assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+            assert!(!FindCloseChangeNotification(&mut ctx, 0));
+            assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+
+            put_a(&mut ctx, 0x2100, b"work\0");
+            put_a(&mut ctx, 0x2200, b"work\\FCN1.tmp\0");
+            put_a(&mut ctx, 0x2300, b"work\\FCN1.tmpdir\0");
+            put_a(&mut ctx, 0x2400, b"work\\FCN1.tmpdirnew\0");
+            put_a(&mut ctx, 0x2500, b"work\\FCN1.tmpnew\0");
+            assert!(CreateDirectoryA(&mut ctx, Ptr::new(0x2100), 0));
+            let create = |ctx: &mut runtime::Context, name: u32, access: u32| {
+                CreateFileA(
+                    ctx,
+                    Ptr::new(name),
+                    access,
+                    0,
+                    Ptr::new(0),
+                    Ok(CreationDisposition::CREATE_ALWAYS),
+                    0x80,
+                    0,
+                )
+            };
+            let f = create(&mut ctx, 0x2200, 0xc000_0000);
+            assert!(!f.is_invalid());
+            assert!(CloseHandle(&mut ctx, f));
+            // 136-139 a file: ERROR_DIRECTORY
+            assert_eq!(
+                FindFirstChangeNotificationA(&mut ctx, 0x2200, false, 1),
+                u32::MAX
+            );
+            assert_eq!(last_error(), 267);
+
+            // A watch's state after `change`: (signaled, then FindClose succeeded).
+            let mut watch =
+                |ctx: &mut runtime::Context,
+                 path: u32,
+                 filter: u32,
+                 change: &mut dyn FnMut(&mut runtime::Context)| {
+                    let n = FindFirstChangeNotificationA(ctx, path, false, filter);
+                    assert_ne!(n, u32::MAX, "error {}", last_error());
+                    assert_eq!(WaitForSingleObject(ctx, h(n), 0), NOT_SIGNALED);
+                    change(ctx);
+                    let signaled = WaitForSingleObject(ctx, h(n), 0) == 0;
+                    assert!(FindCloseChangeNotification(ctx, n));
+                    signaled
+                };
+            // 151-155 moving the watched directory itself: no notification
+            assert!(CreateDirectoryA(&mut ctx, Ptr::new(0x2300), 0));
+            assert!(!watch(&mut ctx, 0x2300, 2, &mut |ctx| assert!(MoveFileA(
+                ctx,
+                Ptr::new(0x2300),
+                Ptr::new(0x2400)
+            ))));
+            assert!(RemoveDirectoryA(&mut ctx, Ptr::new(0x2400)));
+            // 166-170 create, 172-176 rename, 178-182 delete a directory
+            assert!(watch(&mut ctx, 0x2100, 2, &mut |ctx| assert!(
+                CreateDirectoryA(ctx, Ptr::new(0x2300), 0)
+            )));
+            assert!(watch(&mut ctx, 0x2100, 2, &mut |ctx| assert!(MoveFileA(
+                ctx,
+                Ptr::new(0x2300),
+                Ptr::new(0x2400)
+            ))));
+            assert!(watch(&mut ctx, 0x2100, 2, &mut |ctx| assert!(
+                RemoveDirectoryA(ctx, Ptr::new(0x2400))
+            )));
+            // A directory filter doesn't see file changes.
+            assert!(!watch(&mut ctx, 0x2100, 2, &mut |ctx| {
+                let f = create(ctx, 0x2500, 0x4000_0000);
+                assert!(CloseHandle(ctx, f));
+                assert!(DeleteFileA(ctx, Ptr::new(0x2500)));
+            }));
+            // 187-191 rename, 193-197 delete, 199-206 create a file
+            assert!(watch(&mut ctx, 0x2100, 1, &mut |ctx| assert!(MoveFileA(
+                ctx,
+                Ptr::new(0x2200),
+                Ptr::new(0x2500)
+            ))));
+            assert!(watch(&mut ctx, 0x2100, 1, &mut |ctx| assert!(DeleteFileA(
+                ctx,
+                Ptr::new(0x2500)
+            ))));
+            assert!(watch(&mut ctx, 0x2100, 1, &mut |ctx| {
+                let f = create(ctx, 0x2500, 0xc000_0000);
+                assert!(!f.is_invalid());
+                assert!(CloseHandle(ctx, f));
+            }));
+            // 212-216 attributes
+            assert!(watch(&mut ctx, 0x2100, 4, &mut |ctx| assert!(
+                SetFileAttributesA(ctx, Ptr::new(0x2500), 0)
+            )));
+            // 218-229 last write, by writing 2048 bytes
+            put_a(&mut ctx, 0x4000, &[0; 2048]);
+            assert!(watch(&mut ctx, 0x2100, 0x10, &mut |ctx| {
+                let f = create(ctx, 0x2500, 0x4000_0000);
+                assert_ne!(
+                    WriteFile(
+                        ctx,
+                        f.to_raw(),
+                        Ptr::new(0x4000),
+                        2048,
+                        Ptr::new(0x3800),
+                        Ptr::new(0)
+                    ),
+                    0
+                );
+                assert!(CloseHandle(ctx, f));
+            }));
+            // 231-241 size, by truncating and writing half
+            assert!(watch(&mut ctx, 0x2100, 8, &mut |ctx| {
+                let f = create(ctx, 0x2500, 0x4000_0000);
+                assert_ne!(
+                    WriteFile(
+                        ctx,
+                        f.to_raw(),
+                        Ptr::new(0x4000),
+                        1024,
+                        Ptr::new(0x3800),
+                        Ptr::new(0)
+                    ),
+                    0
+                );
+                assert!(CloseHandle(ctx, f));
+            }));
+            assert!(DeleteFileA(&mut ctx, Ptr::new(0x2500)));
+
+            // test_ffcn 281-345: a subtree watch of file and directory names; FindNext waits
+            // for the next change.
+            put_a(&mut ctx, 0x2600, b"work\\zoo\0");
+            put_a(&mut ctx, 0x2700, b"work\\hoo\0");
+            let n = FindFirstChangeNotificationA(&mut ctx, 0x2100, true, 3);
+            assert_ne!(n, u32::MAX);
+            assert_eq!(WaitForSingleObject(&mut ctx, h(n), 0), NOT_SIGNALED);
+            let f = create(&mut ctx, 0x2600, 0xc000_0000);
+            assert!(CloseHandle(&mut ctx, f));
+            let step = |ctx: &mut runtime::Context| {
+                assert_eq!(WaitForSingleObject(ctx, h(n), 0), 0);
+                assert_eq!(WaitForSingleObject(ctx, h(n), 0), 0);
+                assert!(FindNextChangeNotification(ctx, n));
+                assert_eq!(WaitForSingleObject(ctx, h(n), 0), NOT_SIGNALED);
+            };
+            step(&mut ctx);
+            assert!(DeleteFileA(&mut ctx, Ptr::new(0x2600)));
+            step(&mut ctx);
+            assert!(CreateDirectoryA(&mut ctx, Ptr::new(0x2700), 0));
+            step(&mut ctx);
+            assert!(RemoveDirectoryA(&mut ctx, Ptr::new(0x2700)));
+            assert_eq!(WaitForSingleObject(&mut ctx, h(n), 0), 0);
+            assert!(FindNextChangeNotification(&mut ctx, n));
+            assert!(FindNextChangeNotification(&mut ctx, n));
+            assert!(FindCloseChangeNotification(&mut ctx, n));
+            assert!(RemoveDirectoryA(&mut ctx, Ptr::new(0x2100)));
+            std::fs::remove_dir_all(&dir).unwrap();
+        },
+    );
+}
+
+// ---- heap.c test_HeapCreate (204-221): GetProcessHeaps
+
+#[test]
+fn push_get_process_heaps_follows_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_get_process_heaps_follows_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let count = GetProcessHeaps(&mut ctx, 0, 0);
+            assert!(count >= 1 && count <= 6);
+            let heap = HeapCreate(&mut ctx, 0, 0, 0);
+            assert_ne!(heap, 0);
+            assert_eq!(heap & 0xffff, 0, "wrong heap alignment");
+            assert_eq!(GetProcessHeaps(&mut ctx, 0, 0), count + 1);
+            let heap1 = HeapCreate(&mut ctx, 0, 0, 0);
+            assert_eq!(heap1 & 0xffff, 0, "wrong heap alignment");
+            assert_eq!(GetProcessHeaps(&mut ctx, 0, 0), count + 2);
+            assert_eq!(GetProcessHeaps(&mut ctx, 64, 0x2000), count + 2);
+            assert_eq!(ctx.memory.read::<u32>(0x2000), GetProcessHeap(&mut ctx));
+            assert_eq!(ctx.memory.read::<u32>(0x2000 + 4 * count), heap);
+            // A list too small isn't written.
+            ctx.memory.write::<u32>(0x3000, 0x1234);
+            assert_eq!(GetProcessHeaps(&mut ctx, 1, 0x3000), count + 2);
+            assert_eq!(ctx.memory.read::<u32>(0x3000), 0x1234);
+            assert!(HeapDestroy(&mut ctx, heap1));
+            assert_eq!(GetProcessHeaps(&mut ctx, 0, 0), count + 1);
+            assert!(HeapDestroy(&mut ctx, heap));
+            assert_eq!(GetProcessHeaps(&mut ctx, 0, 0), count);
+        },
+    );
+}
+
+// ---- path.c test_GetLongPathNameA (1149-1188) and kernelbase GetLongPathNameW's errors
+
+#[test]
+fn push_long_path_name_follows_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_long_path_name_follows_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("pushlongpath");
+            // 1149-1153 a wildcard: ERROR_INVALID_NAME
+            put_a(&mut ctx, 0x2000, b"sub\\*\0");
+            set_last_error(0xdeadbeef);
+            assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0x3000, 260), 0);
+            assert_eq!(last_error(), 123);
+            // NULL: ERROR_INVALID_PARAMETER; empty: ERROR_PATH_NOT_FOUND (GetLongPathNameW)
+            assert_eq!(GetLongPathNameA(&mut ctx, 0, 0x3000, 260), 0);
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+            put_a(&mut ctx, 0x2000, b"\0");
+            assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0x3000, 260), 0);
+            assert_eq!(last_error(), 3);
+            // A missing component: ERROR_FILE_NOT_FOUND
+            put_a(&mut ctx, 0x2000, b"nosuchdir\\longfilename.longext\0");
+            assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0x3000, 260), 0);
+            assert_eq!(last_error(), 2);
+
+            std::fs::create_dir(dir.join("Sub")).unwrap();
+            std::fs::write(dir.join("Sub").join("longfilename.longext"), b"").unwrap();
+            std::fs::write(dir.join("Sub").join("Short.TXT"), b"").unwrap();
+            // 1158-1163 a buffer too small: the length needed with the terminator, untouched
+            let name = b"Sub\\longfilename.longext\0";
+            put_a(&mut ctx, 0x2000, name);
+            put_a(&mut ctx, 0x3000, &[0; 8]);
+            assert_eq!(
+                GetLongPathNameA(&mut ctx, 0x2000, 0x3000, 4),
+                name.len() as u32
+            );
+            assert_eq!(ctx.memory.read::<u8>(0x3000), 0);
+            // Fitting: the length without it. A long name stays as written; an 8.3 one takes
+            // the spelling on disk (RtlIsNameLegalDOS8Dot3, then FindFirstFile's cFileName).
+            put_a(&mut ctx, 0x2000, b"sub\\longfilename.longext\0");
+            assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0x3000, 260), 24);
+            assert_eq!(get_a(&ctx, 0x3000, 25), b"Sub\\longfilename.longext\0");
+            put_a(&mut ctx, 0x2000, b"sub\\.\\short.txt\0");
+            assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0x3000, 260), 15);
+            assert_eq!(get_a(&ctx, 0x3000, 16), b"Sub\\.\\Short.TXT\0");
+            // 1174-1186 a "\\?\" path comes back as given (Wine's UNC branch).
+            put_a(&mut ctx, 0x2000, b"\\\\?\\C:\\x\0");
+            assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0, 0), 10);
+            assert_eq!(GetLongPathNameA(&mut ctx, 0x2000, 0x3000, 4), 10);
+            let wname = w("sub\\short.txt");
+            put_w(&mut ctx, 0x2000, &wname);
+            ctx.memory.write::<u16>(0x2000 + 2 * wname.len() as u32, 0);
+            assert_eq!(GetLongPathNameW(&mut ctx, 0x2000, 0x3000, 260), 13);
+            assert_eq!(get_w(&ctx, 0x3000, 14), {
+                let mut v = w("Sub\\Short.TXT");
+                v.push(0);
+                v
+            });
+            std::fs::remove_dir_all(&dir).unwrap();
+        },
+    );
+}
+
+// ---- environ.c test_ExpandEnvironmentStringsA (471-632)
+
+#[test]
+fn push_expand_environment_strings_follow_wine() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::push_expand_environment_strings_follow_wine"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let (buf, out) = (0x2000u32, 0x3000u32);
+            let set = |ctx: &mut runtime::Context, n: &[u8], v: Option<&[u8]>| {
+                put_a(ctx, 0x5000, n);
+                if let Some(v) = v {
+                    put_a(ctx, 0x5100, v);
+                }
+                assert!(SetEnvironmentVariableA(
+                    ctx,
+                    Ptr::new(0x5000),
+                    Ptr::new(if v.is_some() { 0x5100 } else { 0 })
+                ));
+            };
+            set(&mut ctx, b"EnvVar\0", Some(b"Long long value\0"));
+            // 543-545 a NULL source: 1 (Wine's answer among the accepted ones)
+            assert_eq!(ExpandEnvironmentStringsA(&mut ctx, 0, out, 256), 1);
+            // 548-554, 557-562, 565-570 the size needed: strlen + 2 (win2k-and-later's; Wine)
+            put_a(&mut ctx, buf, b"%EnvVar%\0");
+            assert_eq!(ExpandEnvironmentStringsA(&mut ctx, buf, 0, 0), 17);
+            assert_eq!(ExpandEnvironmentStringsA(&mut ctx, buf, out, 0), 17);
+            assert_eq!(ExpandEnvironmentStringsA(&mut ctx, buf, out, 12), 17);
+            // 574-579 a buffer of that size
+            assert_eq!(ExpandEnvironmentStringsA(&mut ctx, buf, out, 17), 16);
+            assert_eq!(get_a(&ctx, out, 16), b"Long long value\0");
+            // 581-586 an unset variable stays as written
+            put_a(&mut ctx, buf, b"%NotAnEnvVar%\0");
+            assert_eq!(ExpandEnvironmentStringsA(&mut ctx, buf, out, 256), 14);
+            assert_eq!(get_a(&ctx, out, 14), b"%NotAnEnvVar%\0");
+            // 588-591 a large buffer
+            put_a(&mut ctx, buf, b"12345\0");
+            assert_eq!(ExpandEnvironmentStringsA(&mut ctx, buf, out, 0x8000), 6);
+            assert_eq!(get_a(&ctx, out, 6), b"12345\0");
+            // 601-611 a value referencing another isn't expanded again
+            set(&mut ctx, b"IndirectVar\0", Some(b"Foo%EnvVar%Bar\0"));
+            put_a(&mut ctx, buf, b"Indirect-%IndirectVar%-Indirect\0");
+            let want = b"Indirect-Foo%EnvVar%Bar-Indirect\0";
+            assert_eq!(
+                ExpandEnvironmentStringsA(&mut ctx, buf, out, 256),
+                want.len() as u32
+            );
+            assert_eq!(get_a(&ctx, out, want.len()), want);
+            set(&mut ctx, b"IndirectVar\0", None);
+            set(&mut ctx, b"EnvVar\0", None);
+
+            set(&mut ctx, b"TVAR\0", Some(b"WINE\0"));
+            // 617-620
+            put_w(&mut ctx, buf, &w("Long long value"));
+            ctx.memory.write::<u16>(buf + 30, 0);
+            set_last_error(0xdeadbeef);
+            assert_eq!(ExpandEnvironmentStringsW(&mut ctx, buf, 0, 0), 16);
+            assert_eq!(last_error(), 0xdeadbeef);
+            // 486-534 the table, 622-631 its loop
+            let tests: &[(&str, &str, u32, u32)] = &[
+                ("Long long value", "", 0, 17),
+                ("Long long value", "", 1, 17),
+                ("Long long value", "", 2, 17),
+                ("Long long value", "", 3, 17),
+                ("Long long value", "", 15, 17),
+                ("Long long value", "", 16, 17),
+                ("Long long value", "Long long value", 17, 16),
+                ("%TVAR% long long", "", 0, 16),
+                ("%TVAR% long long", "", 1, 16),
+                ("%TVAR% long long", "", 2, 16),
+                ("%TVAR% long long", "", 4, 16),
+                ("%TVAR% long long", "", 5, 16),
+                ("%TVAR% long long", "", 6, 16),
+                ("%TVAR% long long", "", 7, 16),
+                ("%TVAR% long long", "", 15, 16),
+                ("%TVAR% long long", "WINE long long", 16, 15),
+                ("%TVAR%%TVAR% long", "", 4, 15),
+                ("%TVAR%%TVAR% long", "", 5, 15),
+                ("%TVAR%%TVAR% long", "", 6, 15),
+                ("%TVAR%%TVAR% long", "", 8, 15),
+                ("%TVAR%%TVAR% long", "", 9, 15),
+                ("%TVAR%%TVAR% long", "", 10, 15),
+                ("%TVAR%%TVAR% long", "", 14, 15),
+                ("%TVAR%%TVAR% long", "WINEWINE long", 15, 14),
+                ("%TVAR% %TVAR% long", "", 5, 16),
+                ("%TVAR% %TVAR% long", "", 6, 16),
+                ("%TVAR% %TVAR% long", "", 8, 16),
+                ("%TVAR% %TVAR% long", "", 9, 16),
+                ("%TVAR% %TVAR% long", "", 10, 16),
+                ("%TVAR% %TVAR% long", "", 11, 16),
+                ("%TVAR% %TVAR% long", "", 12, 16),
+                ("%TVAR% %TVAR% long", "", 14, 16),
+                ("%TVAR% %TVAR% long", "", 15, 16),
+                ("%TVAR% %TVAR% long", "WINE WINE long", 16, 15),
+                ("%TVAR2% long long", "", 1, 19),
+                ("%TVAR2% long long", "", 2, 19),
+                ("%TVAR2% long long", "", 4, 19),
+                ("%TVAR2% long long", "", 7, 19),
+                ("%TVAR2% long long", "", 8, 19),
+                ("%TVAR2% long long", "", 9, 19),
+                ("%TVAR2% long long", "", 10, 19),
+                ("%TVAR2% long long", "", 18, 19),
+                ("%TVAR2% long long", "%TVAR2% long long", 19, 18),
+                ("%TVAR long long", "", 1, 17),
+                ("%TVAR long long", "", 2, 17),
+                ("%TVAR long long", "", 3, 17),
+                ("%TVAR long long", "", 15, 17),
+                ("%TVAR long long", "", 16, 17),
+                ("%TVAR long long", "%TVAR long long", 17, 16),
+            ];
+            for (i, &(input, expected, count_in, count_out)) in tests.iter().enumerate() {
+                let mut z = input.as_bytes().to_vec();
+                z.push(0);
+                put_a(&mut ctx, buf, &z);
+                put_a(&mut ctx, out, b"abcdefghijklmnopqrstuv\0");
+                set_last_error(0xdeadbeef);
+                let ret = ExpandEnvironmentStringsA(&mut ctx, buf, out, count_in);
+                assert_eq!(ret, count_out, "test {i}");
+                assert_eq!(last_error(), 0xdeadbeef, "test {i}");
+                let mut want = expected.as_bytes().to_vec();
+                want.push(0);
+                assert_eq!(get_a(&ctx, out, want.len()), want, "test {i}");
+            }
+            set(&mut ctx, b"TVAR\0", None);
+        },
+    );
+}
+
+// ---- file.c test_SetFileTime (6379-6418), test_CopyFileA (808-813); kernelbase CompareFileTime
+
+#[test]
+fn push_file_times_follow_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_file_times_follow_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("pushftime");
+            let (name, copy, data) = (0x2000u32, 0x2100u32, 0x2200u32);
+            put_a(&mut ctx, name, b"pfx.tmp\0");
+            put_a(&mut ctx, copy, b"pfx2.tmp\0");
+            put_a(&mut ctx, data, b"pfx\0\0\0");
+            let (ft1, ft2, n) = (0x2400u32, 0x2408u32, 0x2410u32);
+            let f = CreateFileA(
+                &mut ctx,
+                Ptr::new(name),
+                0x4000_0000,
+                0,
+                Ptr::new(0),
+                Ok(CreationDisposition::CREATE_ALWAYS),
+                0,
+                0,
+            );
+            assert!(!f.is_invalid());
+            assert_ne!(
+                WriteFile(
+                    &mut ctx,
+                    f.to_raw(),
+                    Ptr::new(data),
+                    8,
+                    Ptr::new(n),
+                    Ptr::new(0)
+                ),
+                0
+            );
+            // 6400-6408 a write time 60 s earlier reads back changed
+            assert!(GetFileTime(
+                &mut ctx,
+                f,
+                Ptr::new(0),
+                Ptr::new(0),
+                Ptr::new(ft1)
+            ));
+            let t1 = ctx.memory.read::<u64>(ft1);
+            assert_ne!(t1, 0);
+            ctx.memory.write::<u64>(ft2, t1 - 600_000_000);
+            assert!(SetFileTime(&mut ctx, f, 0, 0, ft2));
+            ctx.memory.write::<u64>(ft2, 0);
+            assert!(GetFileTime(
+                &mut ctx,
+                f,
+                Ptr::new(0),
+                Ptr::new(0),
+                Ptr::new(ft2)
+            ));
+            let t2 = ctx.memory.read::<u64>(ft2);
+            assert_ne!(t1, t2);
+            assert_eq!(t2, t1 - 600_000_000);
+            // 6410-6417 all ones leaves it
+            ctx.memory.write::<u64>(ft1, u64::MAX);
+            assert!(SetFileTime(&mut ctx, f, 0, 0, ft1));
+            ctx.memory.write::<u64>(ft1, 0);
+            assert!(GetFileTime(
+                &mut ctx,
+                f,
+                Ptr::new(0),
+                Ptr::new(0),
+                Ptr::new(ft1)
+            ));
+            assert_eq!(ctx.memory.read::<u64>(ft1), t2);
+            assert!(CloseHandle(&mut ctx, f));
+            // 808-813 a copy has the source's write time (CompareFileTime 0)
+            assert!(CopyFileA(&mut ctx, Ptr::new(name), Ptr::new(copy), false));
+            let g = CreateFileA(
+                &mut ctx,
+                Ptr::new(copy),
+                0x8000_0000,
+                1,
+                Ptr::new(0),
+                Ok(CreationDisposition::OPEN_EXISTING),
+                0,
+                0,
+            );
+            assert!(!g.is_invalid());
+            assert!(GetFileTime(
+                &mut ctx,
+                g,
+                Ptr::new(0),
+                Ptr::new(0),
+                Ptr::new(ft1)
+            ));
+            assert_eq!(CompareFileTime(&mut ctx, ft1, ft2), 0);
+            assert!(CloseHandle(&mut ctx, g));
+            // kernelbase CompareFileTime: high dword, then low; a NULL pointer is -1
+            ctx.memory.write::<u64>(ft1, 0x1_0000_0000);
+            ctx.memory.write::<u64>(ft2, 0x0_ffff_ffff);
+            assert_eq!(CompareFileTime(&mut ctx, ft1, ft2), 1);
+            assert_eq!(CompareFileTime(&mut ctx, ft2, ft1), -1);
+            assert_eq!(CompareFileTime(&mut ctx, 0, ft1), -1);
+            assert_eq!(CompareFileTime(&mut ctx, ft1, 0), -1);
+            // A handle that isn't a file: ERROR_INVALID_HANDLE
+            assert!(!GetFileTime(
+                &mut ctx,
+                crate::HANDLE::from_raw(0x1234),
+                Ptr::new(0),
+                Ptr::new(0),
+                Ptr::new(ft1)
+            ));
+            assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+            std::fs::remove_dir_all(&dir).unwrap();
+        },
+    );
+}
+
+// ---- virtual.c test_IsBadReadPtr (1744-1773), test_IsBadWritePtr (1775-1800)
+
+#[test]
+fn push_is_bad_ptr_follows_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_is_bad_ptr_follows_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            for f in [IsBadReadPtr, IsBadWritePtr] {
+                assert!(!f(&mut ctx, 0, 0));
+                assert!(f(&mut ctx, 0, 1));
+                assert!(!f(&mut ctx, 0xdead_beef, 0));
+                assert!(f(&mut ctx, 0xdead_beef, 1));
+                assert!(!f(&mut ctx, 0x2000, 0));
+                assert!(!f(&mut ctx, 0x2000, 1));
+            }
+        },
+    );
+}
+
+// ---- thread.c test_SetThreadAffinityMask part (911-925); ntdll NtSetInformationProcess
+
+#[test]
+fn push_affinity_masks_follow_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_affinity_masks_follow_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let me = GetCurrentThread(&mut ctx).to_raw();
+            assert!(GetProcessAffinityMask(&mut ctx, u32::MAX, 0x2000, 0x2004));
+            let process_mask = ctx.memory.read::<u32>(0x2000);
+            assert_eq!(
+                SetThreadAffinityMask(&mut ctx, me, process_mask),
+                process_mask
+            );
+            assert_eq!(SetThreadAffinityMask(&mut ctx, me, process_mask + 1), 0);
+            assert_eq!(SetThreadAffinityMask(&mut ctx, me, u32::MAX), process_mask);
+            set_last_error(0xdeadbeef);
+            assert_eq!(SetThreadAffinityMask(&mut ctx, me, 0), 0);
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+            let system_mask = ctx.memory.read::<u32>(0x2004);
+            assert!(SetProcessAffinityMask(&mut ctx, u32::MAX, system_mask));
+            set_last_error(0xdeadbeef);
+            assert!(!SetProcessAffinityMask(&mut ctx, u32::MAX, 0));
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+            assert!(!SetProcessAffinityMask(
+                &mut ctx,
+                u32::MAX,
+                system_mask << 1
+            ));
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        },
+    );
+}
+
+// ---- mailslot.c test_mailslot (86-91), pipe.c (2692-2697): I/O on INVALID_HANDLE_VALUE
+
+#[test]
+fn push_io_on_bad_handles_follows_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_io_on_bad_handles_follows_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let bad = crate::HANDLE::from_raw(u32::MAX);
+            ctx.memory.write::<u32>(0x2100, 0xdead_beef);
+            set_last_error(0xdeadbeef);
+            assert!(!ReadFile(
+                &mut ctx,
+                bad,
+                Ptr::new(0x2000),
+                0,
+                Ptr::new(0x2100),
+                Ptr::new(0)
+            ));
+            assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+            assert_eq!(ctx.memory.read::<u32>(0x2100), 0);
+            // The same NtWriteFile/NtSetInformationFile failure for the others.
+            set_last_error(0xdeadbeef);
+            assert_eq!(
+                WriteFile(
+                    &mut ctx,
+                    0x1234,
+                    Ptr::new(0x2000),
+                    1,
+                    Ptr::new(0x2100),
+                    Ptr::new(0)
+                ),
+                0
+            );
+            assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+            set_last_error(0xdeadbeef);
+            assert!(!SetEndOfFile(&mut ctx, bad));
+            assert_eq!(last_error(), ERROR_INVALID_HANDLE);
+        },
+    );
 }

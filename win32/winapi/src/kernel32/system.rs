@@ -110,22 +110,81 @@ pub fn LocalFree(ctx: &mut Context, hMem: u32) -> u32 {
     0
 }
 
+/// A %NAME% lookup for expand_env_wine: Wine's ENV_FindVariable never matches an empty name or
+/// one with '=' after its first character.
+// provenance: wine-informed dlls/ntdll/env.c ENV_FindVariable
+fn expand_lookup(name: &[u16]) -> Option<Vec<u16>> {
+    if name.is_empty() || name[1..].contains(&u16::from(b'=')) {
+        return None;
+    }
+    super::env_get(&String::from_utf16_lossy(name)).map(|v| v.encode_utf16().collect())
+}
+
+/// ExpandEnvironmentStringsW's expansion of `src` into a buffer of `len` units (0: none):
+/// (the units to store, the total size needed with the terminator).
+// provenance: wine-informed dlls/kernelbase/process.c ExpandEnvironmentStringsW
+fn expand_w(src: &[u16], len: u32) -> (Vec<u16>, u32) {
+    // Wine: the buffer is capped at UNICODE_STRING_MAX_CHARS (32767); the total is returned
+    // whether or not it fit.
+    let len = len.min(32767) as usize;
+    let (out, total, _) = super::expand_env_wine::expand(src, len, &expand_lookup);
+    (out, total as u32)
+}
+
+/// ExpandEnvironmentStringsA: the expansion in the ANSI code page. It's stored only when it
+/// fits with room to spare, else the buffer gets an empty string; the count includes the
+/// terminator, plus one more when it didn't fit (native over-reports by one, per Wine).
+// provenance: wine-informed dlls/kernelbase/process.c ExpandEnvironmentStringsA
 #[win32_derive::dllexport]
 pub fn ExpandEnvironmentStringsA(ctx: &mut Context, lpSrc: u32, lpDst: u32, nSize: u32) -> u32 {
-    // No %VARIABLE% references are expanded.
-    let s = ctx.memory.read_str(lpSrc);
-    let n = s.len() as u32 + 1;
-    if lpDst != 0 && nSize >= n {
-        // Wine: dlls/kernelbase/process.c ExpandEnvironmentStringsA stores the result (a bad
-        // pointer faults: guest::bad_pointer, 0 as its failure).
-        let mut z = s.as_bytes().to_vec();
-        z.push(0);
-        if !crate::guest::write_bytes(&mut ctx.memory, lpDst, &z) {
-            crate::guest::bad_pointer("ExpandEnvironmentStringsA", lpDst);
-            return 0;
-        }
+    // Wine: a NULL source converts to an empty string.
+    let src: Vec<u16> = if lpSrc == 0 {
+        Vec::new()
+    } else {
+        ctx.memory
+            .read_str(lpSrc)
+            .to_string()
+            .encode_utf16()
+            .collect()
+    };
+    let (_, total) = expand_w(&src, 0);
+    let (full, _) = expand_w(&src, total);
+    let bytes: Vec<u8> = full
+        .iter()
+        .take(total as usize)
+        .map(|&u| super::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .collect();
+    let needed = bytes.len() as u32; // with the terminator
+    let stored = if nSize > needed {
+        lpDst != 0 && crate::guest::write_bytes(&mut ctx.memory, lpDst, &bytes)
+    } else {
+        lpDst != 0 && crate::guest::write_bytes(&mut ctx.memory, lpDst, &[0])
+    };
+    if lpDst != 0 && !stored {
+        crate::guest::bad_pointer("ExpandEnvironmentStringsA", lpDst);
+        return 0;
     }
-    n
+    if needed >= nSize { needed + 1 } else { needed }
+}
+
+/// ExpandEnvironmentStringsW: the total size needed with the terminator, whatever fit
+/// (expand_env_wine has what a short buffer gets).
+// provenance: wine-informed dlls/kernelbase/process.c ExpandEnvironmentStringsW
+#[win32_derive::dllexport]
+pub fn ExpandEnvironmentStringsW(ctx: &mut Context, lpSrc: u32, lpDst: u32, nSize: u32) -> u32 {
+    let src: Vec<u16> = if lpSrc == 0 {
+        Vec::new()
+    } else {
+        ctx.memory.read_wstr(lpSrc).as_slice().to_vec()
+    };
+    let (out, total) = expand_w(&src, if lpDst == 0 { 0 } else { nSize });
+    let bytes: Vec<u8> = out.iter().flat_map(|u| u.to_le_bytes()).collect();
+    if lpDst != 0 && !bytes.is_empty() && !crate::guest::write_bytes(&mut ctx.memory, lpDst, &bytes)
+    {
+        crate::guest::bad_pointer("ExpandEnvironmentStringsW", lpDst);
+        return 0;
+    }
+    total
 }
 
 /// No named shared memory (SDL looks for another instance's, for example).

@@ -414,3 +414,179 @@ pub fn LocalLock(ctx: &mut Context, hMem: u32) -> u32 {
 pub fn LocalUnlock(ctx: &mut Context, hMem: u32) -> bool {
     super::GlobalUnlock(ctx, hMem)
 }
+
+/// Whether a name component is a legal DOS 8.3 name (RtlIsNameLegalDOS8Dot3's rule, as far
+/// as names here go): at most 8 characters, optionally a dot and at most 3 more, no spaces and
+/// none of the characters 8.3 names forbid.
+fn is_8dot3(name: &str) -> bool {
+    let bad = |c: char| !c.is_ascii() || c.is_ascii_control() || " \"*+,/:;<=>?[\\]|".contains(c);
+    let (base, ext) = match name.split_once('.') {
+        Some((b, e)) => (b, Some(e)),
+        None => (name, None),
+    };
+    !base.is_empty()
+        && base.len() <= 8
+        && ext.is_none_or(|e| e.len() <= 3 && !e.contains('.'))
+        && !name.chars().any(bad)
+}
+
+/// GetLongPathName's walk: each component checked to exist (FindFirstFile), an 8.3-legal one
+/// replaced by the name on disk; the separators and "." / ".." kept as given. `short` keeps
+/// every component as given (GetShortPathName: no 8.3 names are generated here, as on a volume
+/// with them disabled, which returns the long names). Err is the error code.
+// provenance: wine-informed dlls/kernelbase/file.c GetLongPathNameW
+fn long_path(name: &str, short: bool) -> Result<String, u32> {
+    if name.is_empty() {
+        return Err(3); // ERROR_PATH_NOT_FOUND
+    }
+    if name.starts_with("\\\\") {
+        return Ok(name.to_string()); // UNC: as given (Wine's FIXME path)
+    }
+    let b = name.as_bytes();
+    let mut out = String::new();
+    let mut rest = name;
+    if b.len() >= 2 && b[0] != b'/' && b[1] == b':' {
+        out.push_str(&name[..2]);
+        rest = &name[2..];
+    }
+    if rest.contains(['*', '?']) {
+        return Err(123); // ERROR_INVALID_NAME
+    }
+    let mut i = 0;
+    let rb = rest.as_bytes();
+    while i < rb.len() {
+        if rb[i] == b'\\' || rb[i] == b'/' {
+            out.push(rb[i] as char);
+            i += 1;
+            continue;
+        }
+        let end = rest[i..].find(['\\', '/']).map_or(rest.len(), |j| i + j);
+        let comp = &rest[i..end];
+        if comp == "." || comp == ".." {
+            out.push_str(comp);
+            i = end;
+            continue;
+        }
+        let probe = format!("{out}{comp}");
+        let entries = super::file::find_entries(&probe);
+        let Some(found) = entries.first() else {
+            return Err(2); // ERROR_FILE_NOT_FOUND
+        };
+        if !short && is_8dot3(comp) {
+            out.push_str(&found.name);
+        } else {
+            out.push_str(comp);
+        }
+        i = end;
+    }
+    Ok(out)
+}
+
+fn put_path_result(
+    ctx: &mut Context,
+    r: Result<String, u32>,
+    buf: u32,
+    size: u32,
+    wide: bool,
+) -> u32 {
+    let path = match r {
+        Ok(p) => p,
+        Err(e) => {
+            super::set_last_error(e);
+            return 0;
+        }
+    };
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let len = units.len() as u32;
+    if len.wrapping_add(1) > size {
+        return len.wrapping_add(1);
+    }
+    for (i, &u) in units.iter().chain(std::iter::once(&0)).enumerate() {
+        if wide {
+            ctx.memory.write::<u16>(buf.wrapping_add(2 * i as u32), u);
+        } else {
+            ctx.memory.write::<u8>(buf.wrapping_add(i as u32), u as u8);
+        }
+    }
+    len
+}
+
+#[win32_derive::dllexport]
+pub fn GetLongPathNameA(
+    ctx: &mut Context,
+    lpszShortPath: u32,
+    lpszLongPath: u32,
+    cchBuffer: u32,
+) -> u32 {
+    if lpszShortPath == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let name = ctx.memory.read_str(lpszShortPath).to_string();
+    // Wine: the A form works in a MAX_PATH buffer: a longer result is ERROR_FILENAME_EXCED_RANGE.
+    let r = long_path(&name, false).and_then(|p| {
+        if p.encode_utf16().count() + 1 > 260 {
+            Err(206)
+        } else {
+            Ok(p)
+        }
+    });
+    put_path_result(ctx, r, lpszLongPath, cchBuffer, false)
+}
+
+#[win32_derive::dllexport]
+pub fn GetLongPathNameW(
+    ctx: &mut Context,
+    lpszShortPath: u32,
+    lpszLongPath: u32,
+    cchBuffer: u32,
+) -> u32 {
+    if lpszShortPath == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let name = ctx.memory.read_wstr(lpszShortPath).to_string_lossy();
+    put_path_result(ctx, long_path(&name, false), lpszLongPath, cchBuffer, true)
+}
+
+/// GetShortPathName: the path checked as GetLongPathName checks it, its components as given:
+/// no 8.3 names exist here (Windows on a volume with 8.3 names disabled answers the same; Wine
+/// generates mangled ones), counted as faked.
+// provenance: wine-informed dlls/kernelbase/file.c GetShortPathNameW
+#[win32_derive::dllexport]
+pub fn GetShortPathNameA(
+    ctx: &mut Context,
+    lpszLongPath: u32,
+    lpszShortPath: u32,
+    cchBuffer: u32,
+) -> u32 {
+    if lpszLongPath == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    crate::faked::faked!(
+        "kernel32",
+        "GetShortPathName: no 8.3 names, the long ones are returned"
+    );
+    let name = ctx.memory.read_str(lpszLongPath).to_string();
+    put_path_result(ctx, long_path(&name, true), lpszShortPath, cchBuffer, false)
+}
+
+#[win32_derive::dllexport]
+pub fn GetShortPathNameW(
+    ctx: &mut Context,
+    lpszLongPath: u32,
+    lpszShortPath: u32,
+    cchBuffer: u32,
+) -> u32 {
+    if lpszLongPath == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    crate::faked::faked!(
+        "kernel32",
+        "GetShortPathName: no 8.3 names, the long ones are returned"
+    );
+    let name = ctx.memory.read_wstr(lpszLongPath).to_string_lossy();
+    put_path_result(ctx, long_path(&name, true), lpszShortPath, cchBuffer, true)
+}
