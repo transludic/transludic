@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// create_hardware_buffer_unsupported, device_caps_match_wine restate Wine's test data (found by
+// the provenance review, issue 628 follow-up); the rest is this project's. See NOTICE and
+// doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/dsound/tests/dsound.c:
+//   Copyright (c) 2002-2004 Francois Gouget
+//   Copyright (c) 2007 Maarten Lankhorst
+// Wine 12.0-rc1 dlls/dsound/dsound.c:
+//   Copyright 1998 Marcus Meissner
+//   Copyright 1998 Rob Riggs
+//   Copyright 2000-2002 TransGaming Technologies, Inc.
+//   Copyright 2004 Robert Reif
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! DirectSound buffers of degenerate sizes: 0 to 3 bytes (no whole frame), 1 frame, and Lock,
 //! Unlock, Play and the cursors on them, with offsets and lengths past the end.
 
@@ -150,6 +165,7 @@ fn lock_tiny_buffers_past_the_end() {
     );
 }
 
+// provenance: wine-informed dlls/dsound/sound3d.c IDirectSound3D*Impl_* setters/getters (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The DS3D interfaces check what Wine's sound3d.c checks and never panic: null out-pointers and
 /// a DS3DBUFFER or DS3DLISTENER of the wrong dwSize get DSERR_INVALIDPARAM, as does a listener
 /// orientation with front and top parallel, and an unknown object; values Wine stores unchecked
@@ -386,6 +402,7 @@ fn ds3d_buffer_is_not_faked() {
     );
 }
 
+// provenance: wine-data dlls/dsound/tests/dsound.c test_hw_buffers (lines 2110-2140); dsound8.c (lines 1030-1046) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The game's hardware 3D voice probe (Blood Money: flags 0x300b4, 32 bytes of 22050 Hz mono
 /// 16-bit): a secondary DSBCAPS_LOCHARDWARE buffer is refused with DSERR_UNSUPPORTED (E_NOTIMPL),
 /// the out pointer set to NULL and no buffer made, as Wine does. Wine: dlls/dsound/tests/dsound.c
@@ -441,6 +458,7 @@ fn create_hardware_buffer_unsupported() {
     );
 }
 
+// provenance: wine-data dlls/dsound/dsound.c DirectSoundDevice_Create (lines 294-313); tests/dsound.c test_hw_buffers (line 2066) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IDirectSound::GetCaps reports Wine's device: a software mixer (flags 0xf5f, as Wine's trace
 /// of Blood Money shows), one primary buffer, one hardware mixing buffer at most and none free,
 /// no hardware 3D buffers; and refuses a DSCAPS smaller than its 96 bytes.
@@ -508,6 +526,7 @@ fn device_caps_match_wine() {
     assert_eq!(IDirectSound::GetCaps(&mut ctx, 0, 0), DSERR_INVALIDPARAM);
 }
 
+// provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCaps/_GetStatus; dsound.c DirectSoundDevice_DuplicateSoundBuffer (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// A buffer's GetCaps says it's in software (Wine ORs in DSBCAPS_LOCSOFTWARE), its GetStatus
 /// says so for a LOCDEFER buffer, and the primary buffer can't be duplicated (DSERR_INVALIDCALL,
 /// NULL out). Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCaps and _GetStatus,
@@ -585,6 +604,7 @@ fn position_pumps_once_a_ms() {
     );
 }
 
+// provenance: wine-informed dlls/dsound/tests/ds3d.c test_primary_3d; buffer.c IDirectSoundBufferImpl_QueryInterface, IKsPropertySetImpl_* (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IDirectSoundBuffer::QueryInterface as Wine's (dsound/tests/ds3d.c test_primary_3d's checks):
 /// IUnknown and IDirectSoundBuffer give the buffer itself with one more reference;
 /// IKsPropertySet gives an object whose Get/Set/QuerySupport are E_PROP_ID_UNSUPPORTED (refused
@@ -768,6 +788,7 @@ fn buffer_initialize_restore_stop_body() {
     lock().buffers.remove(&this);
 }
 
+// provenance-begin: wine-informed dlls/dsound/tests/dsound.c (lines 949-966), ds3d8.c (lines 715-725); buffer.c Set/GetVolume/Pan/Frequency/SetCurrentPosition (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Volume, pan and frequency need their DSBCAPS_CTRL* flag (DSERR_CONTROLUNAVAIL), values out
 /// of range are DSERR_INVALIDPARAM, and a position at or past the end is E_INVALIDARG, as
 /// Wine's buffer.c (dsound.c 949-966 and ds3d8.c 722-725 check them).
@@ -814,6 +835,7 @@ fn buffer_controls_as_wine_body() {
     lock().buffers.remove(&plain);
     lock().buffers.remove(&ctrl);
 }
+// provenance-end
 
 /// IDirectSound::QueryInterface as Wine's (dsound/tests/dsound.c IDirectSound_test:90-102 and
 /// dsound8.c IDirectSound8_test:71-84): IUnknown and IDirectSound give the object on both kinds;

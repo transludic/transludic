@@ -4,6 +4,7 @@
 //! dsound's importers keep their builtin numbering; a program translated whole opts in with
 //! "dynamic dsound_propset", and without it the interface is refused as before (logged).
 // Wine: dlls/dsound/buffer.c IKsPropertySetImpl_*
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case)]
 

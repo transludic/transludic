@@ -1,6 +1,7 @@
 //! Guest-reachable panics found by the implicit-panic audit's tier A (panicburn): each class of
 //! site fed the bad input that used to panic, answered as Wine answers it (or, where Wine
 //! faults on a bad pointer, failing with ERROR_NOACCESS: guest::bad_pointer).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use crate::Ptr;
 use crate::test_util::{context, in_own_process};

@@ -10,6 +10,7 @@ use crate::com::{self, com_methods};
 
 pub const DLL: &str = "d3d9_validator";
 
+// provenance: wine-informed dlls/d3d9/d3d9_main.c shader_validator_* (lines 149-220) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The stub validator's interface (Direct3DShaderValidatorCreate9), under the pseudo-DLL
 /// "d3d9_validator" so d3d9's importers keep their builtin numbering.
 pub mod IDirect3DShaderValidator9 {

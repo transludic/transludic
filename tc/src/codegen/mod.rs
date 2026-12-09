@@ -984,6 +984,7 @@ regs.esp = {stack_pointer:#x};
                         module.psp_segment
                     ));
 
+                    // provenance: clean fact: initial ESI/EDI/EBP (which DOS leaves undefined) match DOSBox's observed runtime values (from a DOSBox CPU log, dos/dosbox-log.sh; values, not code). The user: DOSBox's source wasn't used (issue 0668)
                     self.line(
                         "
                         // arbitrary values, matching dosbox

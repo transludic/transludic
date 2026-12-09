@@ -1,3 +1,4 @@
+// provenance-begin: wine-data/fact dlls/winspool.drv/winspool.drv.spec (export names, argument counts) (borderline: see plans/PROVENANCE_INVENTORY.md)
 //! Printing: no printers (statically linked MFC's print support imports these).
 
 use runtime::Context;
@@ -33,3 +34,4 @@ pub fn DocumentPropertiesA(
 pub fn OpenPrinterA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("winspool!OpenPrinterA", 0x0u32, a0, a1, a2)
 }
+// provenance-end

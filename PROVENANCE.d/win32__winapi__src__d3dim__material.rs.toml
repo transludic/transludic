@@ -1,0 +1,13 @@
+# win32/winapi/src/d3dim/material.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dim/material.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/ddraw/material.c"]
+introduced_by = ["4b57e08d"]
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""
+pending = "d3dlegacy-fixes"

@@ -1,0 +1,12 @@
+# win32/winapi/src/netapi32.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/netapi32.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["netbios"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/netapi32/netbios.c Netbios (lines 785-860), nbEnum (lines 342-367)"]
+introduced_by = ["da2be217"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

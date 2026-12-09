@@ -1,0 +1,12 @@
+# win32/winapi/src/d3dx9_27/image.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dx9_27/image.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["D3DXERR_INVALIDDATA", "Image", "layer_size", "DDS_PF_ALPHA", "DDS_FORMATS", "from_dds_pixel_format", "from_dds", "palette_at", "TGA_IMAGETYPE_COLORMAPPED", "tga_format", "tga_rle_row", "from_tga", "bmp_decode", "bmp_decode (part)", "dib_to_bmp", "png_decode", "signature", "init", "info", "pixels"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/d3dx9_36/d3dx_helpers.c", "wine-12.0-rc1 dlls/d3dx9_36/util.c", "wine-12.0-rc1 dlls/windowscodecs/bmpdecode.c"]
+introduced_by = ["a6412a67"]
+found_by = "header"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; Wine d3dx_helpers.c util.c windowscodecs/bmpdecode.c LGPL"

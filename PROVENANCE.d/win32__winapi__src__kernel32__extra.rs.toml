@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/extra.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/extra.rs"
+class = "other-LicenseRef-PublicDomain"
+scope = "partial"
+functions = ["SystemTimeToFileTime"]
+licence = "LicenseRef-PublicDomain (Hinnant: \"Consider these donated to the public domain.\")"
+upstream = ["Howard Hinnant days_from_civil (the date arithmetic in SystemTimeToFileTime) (no local copy)"]
+introduced_by = ["3020d19d"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit. memory_status_dwords moved to kernel32/memstatus_wine.rs (k32cov2-fixes 8d36b6ee, its own entry)"
