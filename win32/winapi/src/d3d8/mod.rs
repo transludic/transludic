@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// ValidateVertexShader and ValidatePixelShader follow Wine's, with its message strings; the rest
+// is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3d8/d3d8_main.c:
+//   Copyright 2005 Oliver Stieber
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! Direct3D 8 (IDirect3D8, IDirect3DDevice8 and their resources) as a front end on the Direct3D 9
 //! device (d3d9/): one object model and one renderer for both, as Wine shares wined3d between its
 //! d3d8 and d3d9. Semantics follow Wine's d3d8 (dlls/d3d8, LGPL; read, not linked), cited at
@@ -317,6 +326,7 @@ fn validation_message(ctx: &mut Context, return_error: u32, errors: u32, message
     ctx.memory.write::<u32>(errors, addr);
 }
 
+// provenance: wine-port dlls/d3d8/d3d8_main.c [ValidateVertexShader] (LGPL-2.1-or-later)
 /// ValidateVertexShader: the version only (vs 1.0 or 1.1, not past the caps'), as Wine's.
 /// Wine: dlls/d3d8/d3d8_main.c ValidateVertexShader (a FIXME: no validation beyond it).
 #[win32_derive::dllexport]
@@ -349,6 +359,7 @@ pub fn ValidateVertexShader(
     hr
 }
 
+// provenance: wine-port dlls/d3d8/d3d8_main.c [ValidatePixelShader] (LGPL-2.1-or-later)
 /// ValidatePixelShader: the version only (ps 1.0 to 1.4, not past the caps'), as Wine's.
 /// Wine: dlls/d3d8/d3d8_main.c ValidatePixelShader.
 #[win32_derive::dllexport]

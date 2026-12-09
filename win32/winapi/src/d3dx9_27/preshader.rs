@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/d3dx9_36/preshader.c dlls/d3dx9_36/shader.c (LGPL-2.1-or-later)
 // A port of Wine's preshader and constant table parser. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/d3dx9_36/preshader.c:
 //   Copyright 2016 Paul Gofman

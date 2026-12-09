@@ -68,6 +68,7 @@ struct ArgSource {
     long_mode: bool,
 }
 
+// provenance: wine-port dlls/ntdll/rtlstr.c [get_arg] (LGPL-2.1-or-later)
 impl ArgSource {
     /// get_arg: argument `nr` (1-based; None: the one after the last), reading the va_list up
     /// to it.
@@ -122,6 +123,7 @@ const fn w(c: u8) -> u16 {
     c as u16
 }
 
+// provenance: wine-port dlls/ntdll/rtlstr.c [add_format] (LGPL-2.1-or-later)
 /// add_format: insert number `insert` at src[i..] (i just past its digits). Returns where
 /// the message continues.
 fn add_format(
@@ -274,6 +276,7 @@ fn format_message(
     (out.buf, r)
 }
 
+// provenance: wine-port dlls/ntdll/rtlstr.c [RtlFormatMessageEx] (LGPL-2.1-or-later)
 fn format_into(
     ctx: &mut Context,
     out: &mut Out,

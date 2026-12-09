@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// provenance: other-Apache-2.0 rustc-hash (Apache-2.0)
 // FxHash as rustc-hash writes it (MIT OR Apache-2.0, used under Apache-2.0).
 // See NOTICE and doc/LICENSING.md.
 // rustc-hash: github.com/rust-lang/rustc-hash, licensed MIT OR Apache-2.0.

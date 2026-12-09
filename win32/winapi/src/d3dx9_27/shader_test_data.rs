@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-data dlls/d3dx9_36/tests/shader.c (LGPL-2.1-or-later)
 // Wine's test data, generated from its test. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/d3dx9_36/tests/shader.c:
 //   Copyright 2008 Luis Busquets

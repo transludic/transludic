@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// provenance: other-MIT optimized-routines src/math/exp_data.c log_data.c pow_data.c (MIT)
 // Arm's optimized-routines tables (the notice is in musl.rs). See NOTICE and doc/LICENSING.md.
 
 //! Tables of the exp, log and pow ports in musl.rs: Arm Limited's optimized-routines data as

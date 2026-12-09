@@ -1555,6 +1555,7 @@ mod dpl {
         if lobbied { DPERR_NOTLOBBIED } else { DP_OK }
     }
 
+    // provenance: wine-port dlls/dplayx/dplobby.c [DPL_CreateCompoundAddress] (LGPL-2.1-or-later)
     /// The size of an address of `elements` and, with room, the address: a DPAID_TotalSize chunk,
     /// then a chunk per element Wine knows (provider GUIDs, phone/modem/INet strings of the
     /// interface's kind, a port, a COM port); others are skipped. A string GUID of the other

@@ -1587,6 +1587,7 @@ fn families() -> Vec<(String, Vec<&'static font::Face>)> {
         .collect()
 }
 
+// provenance: wine-port dlls/win32u/font.c [get_face_enum_data] (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/font.c get_face_enum_data (the metrics at the em square, the
 /// NEWTEXTMETRIC ones scaled to a 32-pixel em) and enum_face_charsets.
 fn enum_entry(

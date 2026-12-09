@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND SGI-B-2.0
+// `inverse` is SGI GLU's __gluInvertMatrixd (libutil/project.c, as Wine carries it in
+// dlls/glu32/project.c), under the SGI Free Software License B, version 2.0; the rest is
+// Apache-2.0. See NOTICE and doc/LICENSING.md.
+// SGI GLU libutil/project.c:
+//   Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
+// The permission notice: LICENSES/SGI-B-2.0.txt (http://oss.sgi.com/projects/FreeB/).
+
 //! D3DX 9 (d3dx9_27.dll, the April 2006 SDK): the exports a game imports, written here rather
 //! than taken from Microsoft's DLL.
 //! - The math helpers are real (single precision, row vectors as in D3DX: v * M).
@@ -209,6 +217,7 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+// provenance: other-SGI-B-2.0 SGI GLU libutil/project.c, as in Wine dlls/glu32/project.c [__gluInvertMatrixd] (SGI-B-2.0)
 /// The inverse of `m` and its determinant (cofactor expansion), or None if singular.
 fn inverse(m: &[f32; 16]) -> Option<([f32; 16], f32)> {
     let mut inv = [0f32; 16];

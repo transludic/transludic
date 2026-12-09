@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// provenance: other-MIT optimized-routines src/math/exp.c log.c pow.c (MIT)
 // Ports of Arm's optimized-routines (the notice below). See NOTICE and doc/LICENSING.md.
 
 //! exp, log and pow: Rust ports of Arm Limited's optimized-routines (MIT, notice below) as

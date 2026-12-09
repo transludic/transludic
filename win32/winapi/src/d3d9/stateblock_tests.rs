@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/d3d9/tests/stateblock.c dlls/d3d9/tests/device.c (LGPL-2.1-or-later)
 // A port of Wine's state block tests. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/d3d9/tests/stateblock.c:
 //   Copyright (C) 2005 Henri Verbeet

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/d3dx9_36/math.c dlls/d3dx9_36/mesh.c include/d3dx9math.inl (LGPL-2.1-or-later)
 // Wine's D3DX math, with the same operations in the same order. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/d3dx9_36/math.c:
 //   Copyright (C) 2008 David Adam

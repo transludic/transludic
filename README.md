@@ -84,6 +84,6 @@ support crates it links against are licensed under `LICENSE` (Apache-2.0),
 except for the files listed in [NOTICE](NOTICE) and
 [doc/LICENSING.md](doc/LICENSING.md). Those keep their own licences: some of
 winapi's files are derived from Wine and are under the LGPL 2.1 or later, and
-others are under MIT, BSD-3-Clause or zlib terms. A translated program links
-them too, so their terms apply to its distribution as well. Utsushi is a
-modified version of Theseus; see [NOTICE](NOTICE).
+others are under MIT, BSD-3-Clause, zlib or SGI Free Software License B terms.
+A translated program links them too, so their terms apply to its distribution
+as well. Utsushi is a modified version of Theseus; see [NOTICE](NOTICE).

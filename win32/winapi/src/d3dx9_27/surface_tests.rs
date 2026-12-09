@@ -346,6 +346,7 @@ fn colors_match(got: &[u8], want: &[u8], max_diff: u8) -> bool {
             .all(|(g, w)| g.abs_diff(*w) <= max_diff)
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_color_key] (LGPL-2.1-or-later)
 /// test_color_key: 4x4 sources keyed into A8R8G8B8 (the DXT4 cases Wine marks todo are left
 /// out: Wine itself fails them).
 #[test]

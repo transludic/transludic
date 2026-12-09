@@ -160,6 +160,7 @@ fn alpha_replacement_format(format: u32) -> u32 {
     }
 }
 
+// provenance: wine-port dlls/d3dx9_36/texture.c [D3DXCheckTextureRequirements] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/texture.c check_texture_requirements. The arguments are the
 /// pointers' values (None: NULL), updated in place as Wine writes them back.
 #[allow(clippy::too_many_arguments)]

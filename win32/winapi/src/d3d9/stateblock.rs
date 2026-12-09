@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/wined3d/stateblock.c dlls/d3d9/stateblock.c (LGPL-2.1-or-later)
 // A port of Wine's state blocks. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/wined3d/stateblock.c:
 //   Copyright 2002 Raphael Junqueira

@@ -180,6 +180,7 @@ impl Sorter<'_> {
     }
 }
 
+// provenance: other-BSD-3-Clause lib/libc/stdlib/qsort.c [qsort] (BSD-3-Clause)
 #[win32_derive::dllexport(cdecl)]
 pub fn qsort(ctx: &mut Context, base: u32, nmemb: u32, size: u32, compar: u32) {
     if size == 0 {

@@ -146,6 +146,7 @@ fn mcs(src: u8, material: &str) -> String {
     }
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c [shader_glsl_ffp_vertex_lighting, ffp_normalize] (LGPL-2.1-or-later)
 /// The fixed-function vertex shader for a key.
 pub fn vertex(k: &VsKey) -> String {
     let mut s = String::from("#version 300 es\nprecision highp float;\nprecision highp int;\n");

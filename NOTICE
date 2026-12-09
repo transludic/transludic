@@ -16,18 +16,22 @@ and keep those projects' licences: each such file starts with an
 SPDX-License-Identifier line and the upstream copyright lines, and the
 licence texts are in LICENSES/. Where a file says "Apache-2.0 AND <licence>",
 the part derived from the other project is under that licence and the rest is
-Apache-2.0. doc/LICENSING.md has the full list, how each file was classified,
+Apache-2.0; a "// provenance:" marker beside each derived function or table
+says where. doc/LICENSING.md has the full list, how each file was classified,
 and the files that only follow another project's documented behaviour.
 
 Wine (https://www.winehq.org), version 12.0-rc1:
 GNU Lesser General Public License 2.1 or later (LICENSES/LGPL-2.1-or-later.txt).
 Copyright lines of the Wine files each one derives from are at its top.
   win32/winapi/src/d3dx9_27/: fx.rs, values.rs, preshader.rs, shader.rs,
-    pixel.rs, math.rs (ports); image.rs, surface.rs, texture.rs, effect.rs
-    (in part); image_test_data.rs, surface_test_data.rs, shader_test_data.rs
-    (Wine's test data); image_tests.rs, surface_tests.rs (Wine's case tables)
+    pixel.rs, math.rs, effect.rs (ports); image.rs, surface.rs, texture.rs
+    (in part); image_test_data.rs, surface_test_data.rs, shader_test_data.rs,
+    math_tests.rs, shader_tests.rs (Wine's test data); image_tests.rs,
+    surface_tests.rs, texture_tests.rs (Wine's case tables, in part)
   win32/winapi/src/d3d9/: stateblock.rs, stateblock_tests.rs (ports); ffp.rs,
-    ffp_wgsl.rs, mod.rs (in part)
+    ffp_wgsl.rs, mod.rs, edge_tests.rs (in part)
+  win32/winapi/src/d3d8/mod.rs, d3d6/d3d.rs, dsound.rs, kernel32/vista.rs
+    (in part)
   win32/winapi/src/user32/text.rs (port)
   win32/winapi/src/kernel32/format_msg.rs, gdi32/font.rs, gdi32/text.rs,
     win32/winapi/src/dplayx.rs (in part)
@@ -69,6 +73,12 @@ Shaders in web/scalers.ts, each with its notice beside it:
 coi-serviceworker v0.1.7 (Guido Zuidhof and contributors): MIT
 (LICENSES/MIT.txt), unmodified and minified.
   web/public/coi-serviceworker.min.js
+
+SGI GLU's matrix inverse (__gluInvertMatrixd), as Wine carries it in
+dlls/glu32/project.c: SGI Free Software License B, version 2.0
+(LICENSES/SGI-B-2.0.txt; http://oss.sgi.com/projects/FreeB/).
+  win32/winapi/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (inverse)
+    Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
 
 rustc-hash's FxHash (MIT OR Apache-2.0, used under Apache-2.0).
   win32/winapi/src/fxhash.rs

@@ -199,6 +199,7 @@ fn int_value(text: &[u8], base: u32, signed: bool) -> u64 {
     }
 }
 
+// provenance: other-BSD-3-Clause lib/libc/stdio/vfscanf.c [__sccl] (BSD-3-Clause)
 /// The scanset after "%[" (vfscanf.c's __sccl): the table of accepted characters and where
 /// the format continues. The first character may be ']' (or '-') without being special, the
 /// last may be '-'.
@@ -258,6 +259,7 @@ fn store_char(ctx: &mut Context, at: u32, c: u8, wide: bool) -> u32 {
     }
 }
 
+// provenance: other-BSD-3-Clause lib/libc/stdio/vfscanf.c [__svfscanf] (BSD-3-Clause)
 /// Scan `input` by `fmt`, storing through the pointers in `args` (vfscanf.c's __svfscanf).
 /// Returns the count of fields assigned, or EOF (-1) if the input ended before the first
 /// conversion.

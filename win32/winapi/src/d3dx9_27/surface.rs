@@ -395,6 +395,7 @@ const fn cc(s: &[u8; 4]) -> u32 {
     u32::from_le_bytes(*s)
 }
 
+// provenance: wine-data dlls/d3dx9_36/d3dx_helpers.c [dds_pixel_formats] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c dds_pixel_formats (the first entry for a format), as
 /// (flags, fourcc, bpp, rmask, gmask, bmask, amask).
 pub(super) fn dds_pixel_format(id: Id) -> Option<[u32; 7]> {
@@ -461,6 +462,7 @@ pub(super) fn dds_header(id: Id, size: [u32; 3]) -> Vec<u8> {
     dds_header_ex(id, size, 1, false)
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [dds header writer] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_init_dds_header: `mips` levels, a cube map when
 /// `cube`.
 pub(super) fn dds_header_ex(id: Id, size: [u32; 3], mips: u32, cube: bool) -> Vec<u8> {
@@ -539,6 +541,7 @@ const BMP_UNIMPLEMENTED: &[Id] = &[
     Id::R10G10B10A2,
 ];
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [d3dx_get_closest_d3dx_pixel_format_id] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_get_closest_d3dx_pixel_format_id: the format itself if listed, else the best
 /// scored (channel types, channel counts, bit differences), None if none can be converted to.
 fn closest(list: &[Id], id: Id) -> Option<Id> {
@@ -772,6 +775,7 @@ fn encode_png(px: &Px, id: Id) -> Vec<u8> {
     out
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c [d3dx_save_pixels_to_memory] (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_save_pixels_to_memory (d3dx9's file formats).
 pub(super) fn save_pixels(src: &Px, sd: &Desc, file_format: u32) -> Result<Vec<u8>, u32> {
     let dst_id = match file_format {

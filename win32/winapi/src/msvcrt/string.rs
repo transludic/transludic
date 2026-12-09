@@ -385,6 +385,7 @@ pub fn strerror(ctx: &mut Context, err: i32) -> u32 {
     buf
 }
 
+// provenance: other-BSD-3-Clause lib/libc/stdlib/strtoll.c [strtoll] (BSD-3-Clause)
 /// strtol's parsing, in 64 bits (_strtoi64): a port of FreeBSD libc's
 /// lib/libc/stdlib/strtoll.c (Copyright (c) 1992, 1993 The Regents of the University of
 /// California; Copyright (c) 2011 The FreeBSD Foundation, portions by David Chisnall; under

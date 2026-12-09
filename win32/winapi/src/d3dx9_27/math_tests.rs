@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-data dlls/d3dx9_36/tests/math.c (LGPL-2.1-or-later)
+// Wine's D3DX math test vectors (most of the expected values), in this project's tests. See NOTICE
+// and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3dx9_36/tests/math.c:
+//   Copyright 2008 David Adam
+//   Copyright 2008 Luis Busquets
+//   Copyright 2008 Philip Nilsson
+//   Copyright 2008 Henri Verbeet
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
 //! The math exports against Wine's conformance checks (dlls/d3dx9_36/tests/math.c
 //! D3DXMatrixTest, D3DXPlaneTest, D3DXQuaternionTest, D3DXVector2Test, D3DXVector3Test,
 //! test_D3DXVec_Array, test_D3DXFloat_Array; tests/mesh.c D3DXComputeBoundingBoxTest,

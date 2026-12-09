@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Zlib
+// provenance: other-Zlib FAudio src/F3DAudio.c include/F3DAudio.h (Zlib)
 // An altered source version of FAudio's F3DAudio (the notice below).
 // See NOTICE and doc/LICENSING.md.
 

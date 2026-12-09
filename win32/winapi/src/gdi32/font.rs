@@ -1133,6 +1133,7 @@ pub fn select_strike(strikes: &'static [Strike], lf_height: i32) -> Option<(&'st
     Some((s, scale.max(1)))
 }
 
+// provenance: wine-port dlls/win32u/freetype.c [calc_ppem_for_height] (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/freetype.c calc_ppem_for_height.
 fn calc_ppem_for_height(m: &Metrics, height: i32) -> i64 {
     const MAX_PPEM: i64 = (1 << 16) - 1;
@@ -1199,6 +1200,7 @@ impl Realized {
         r
     }
 
+    // provenance: wine-port dlls/win32u/freetype.c [scale_font_metrics] (LGPL-2.1-or-later)
     /// Wine: dlls/win32u/font.c scale_font_metrics, with select_font's aveWidth (lfWidth when
     /// lfHeight isn't 0; SelectFont takes its absolute value). The heights scale by the bitmap
     /// scale, the widths by lfWidth over the average width (else the bitmap scale); a
@@ -1294,6 +1296,7 @@ impl Realized {
         mul_fix(v, self.em_scale)
     }
 
+    // provenance: wine-port dlls/win32u/freetype.c [freetype_set_outline_text_metrics] (LGPL-2.1-or-later)
     /// Wine: dlls/win32u/freetype.c freetype_set_outline_text_metrics (the TEXTMETRIC part).
     fn text_metrics(&self, m: &Metrics) -> TextMetric {
         let (hhea_ascent, hhea_descent, line_gap) = (m.hhea_ascent, m.hhea_descent, m.line_gap);

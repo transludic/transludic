@@ -492,6 +492,7 @@ fn fvf_of_decl(st: &State, decl: u32) -> Option<u32> {
         .find_map(|(&fvf, &d)| (d == decl).then_some(fvf))
 }
 
+// provenance: wine-port dlls/d3d9/vertexdeclaration.c [vdecl_convert_fvf] (LGPL-2.1-or-later)
 /// D3DVERTEXELEMENT9s (8 bytes each, through D3DDECL_END) for an FVF.
 // Wine: dlls/d3d9/vertexdeclaration.c vdecl_convert_fvf
 fn vdecl_convert_fvf(fvf: u32) -> Vec<u8> {

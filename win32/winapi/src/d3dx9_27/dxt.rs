@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT AND LGPL-2.1-or-later
+// provenance: other-MIT bcdec.h stb_dxt.h (MIT)
 // The DXT coders of bcdec and stb_dxt as Wine carries them (MIT), with Wine's alpha-block
 // tweak (LGPL). See NOTICE and doc/LICENSING.md.
 // bcdec.h v0.96 (MIT; or the Unlicense):
@@ -532,6 +533,7 @@ fn compress_color_block(block: &Block) -> [u8; 8] {
     [a, b, c, d, e, f, g, h]
 }
 
+// provenance: wine-port dlls/d3dx9_36/stb_dxt.h [the Wine specific tweak in stb__CompressAlphaBlock] (LGPL-2.1-or-later)
 /// stb__CompressAlphaBlock with Wine's tweak (equal endpoints: all indices 0).
 pub(super) fn compress_alpha_block(src: [u8; 16]) -> [u8; 8] {
     let v = |i: usize| i32::from(at(&src, i));

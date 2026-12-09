@@ -1,3 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// fvf_to_declaration carries Wine's fvf_to_decl_tests rows; the rest is this project's. See NOTICE
+// and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3d9/tests/device.c:
+//   Copyright (C) 2006 Ivan Gyurdiev
+//   Copyright (C) 2006 Vitaliy Margolen
+//   Copyright (C) 2006 Chris Robinson
+//   Copyright 2006-2008, 2010-2011, 2013 Stefan Dösinger for CodeWeavers
+//   Copyright 2005, 2006, 2007 Henri Verbeet
+//   Copyright 2013-2014 Henri Verbeet for CodeWeavers
+//   Copyright (C) 2008 Rico Schüller
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+
 //! D3D9 Reset, mode changes and surface sizes with degenerate values: a 0x0 back buffer (the
 //! window's size), 1x1, odd sizes, DXTn sizes that aren't whole blocks, and sizes whose bytes
 //! don't fit in 32 bits (D3DERR_INVALIDCALL, not a size that wrapped).
@@ -327,6 +342,7 @@ fn element(offset: u16, ty: u8, usage: u8, index: u8) -> [u8; 8] {
     [0, 0, o[0], o[1], ty, 0, usage, index]
 }
 
+// provenance: wine-data dlls/d3d9/tests/device.c [fvf_to_decl_tests] (LGPL-2.1-or-later)
 /// FVF -> declaration conversions from Wine's test_fvf_decl_conversion (fvf_to_decl_tests).
 #[test]
 fn fvf_to_declaration() {

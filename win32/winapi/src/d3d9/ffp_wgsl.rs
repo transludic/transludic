@@ -92,6 +92,7 @@ fn mat4(n: u32) -> String {
     )
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c [shader_glsl_ffp_vertex_lighting, via ffp.rs] (LGPL-2.1-or-later)
 /// The fixed-function vertex shader for a key, and its block size.
 pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     let mut s = String::new();

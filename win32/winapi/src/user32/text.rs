@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance: wine-port dlls/user32/text.c (LGPL-2.1-or-later)
 // A port of Wine's DrawText and tabbed text, function by function. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/user32/text.c:
 //   Copyright 1993, 1994 Alexandre Julliard
