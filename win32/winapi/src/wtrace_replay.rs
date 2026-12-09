@@ -13,53 +13,19 @@
 //! fixture calls run. A known divergence is listed in KNOWN with its issue: it must still fail
 //! (a fixed one has to come off the list).
 
-use crate::test_util::{STACK, context, context_with, in_own_process, push_call};
+use crate::test_util::{STACK, context, context_with, push_call};
 use runtime::Context;
 use std::collections::BTreeMap;
 
-/// Divergences from Wine already filed: (function, issue). One entry per issue.
-const KNOWN: &[(&str, &str)] = &[
-    ("kernel32!GetStringTypeA", "0506"),
-    ("kernel32!SetThreadExecutionState", "0507"),
-    ("kernel32!GetProfileIntA", "0508"),
-    ("user32!GetWindowTextLengthA", "0555"),
-    ("gdi32!SetSystemPaletteUse", "0556"),
-    ("d3d9!IDirect3D9::RegisterSoftwareDevice", "0572"),
-    ("d3d9!IDirect3DCubeTexture9::GetAutoGenFilterType", "0573"),
-    ("d3d9!IDirect3DVolumeTexture9::GetAutoGenFilterType", "0573"),
-    ("d3d9!IDirect3DVolumeTexture9::SetAutoGenFilterType", "0573"),
-    ("ddraw!IDirectDraw7::AddRef", "0568"),
-    ("ddraw!IDirectDraw7::Compact", "0567"),
-    ("ddraw!IDirectDraw7::EvaluateMode", "0567"),
-    ("ddraw!IDirectDraw7::GetMonitorFrequency", "0567"),
-    ("ddraw!IDirectDraw7::GetScanLine", "0567"),
-    ("ddraw!IDirectDraw7::StartModeTest", "0567"),
-    ("ddraw!IDirectDraw::AddRef", "0568"),
-    ("ddraw!IDirectDraw::Compact", "0567"),
-    ("ddraw!IDirectDraw::GetScanLine", "0567"),
-    ("ddraw!IDirectDrawPalette::AddRef", "0568"),
-    ("ddraw!IDirectDrawPalette::Initialize", "0571"),
-    ("ddraw!IDirectDrawSurface7::AddOverlayDirtyRect", "0567"),
-    ("ddraw!IDirectDrawSurface7::ChangeUniquenessValue", "0567"),
-    ("ddraw!IDirectDrawSurface7::GetBltStatus", "0567"),
-    ("ddraw!IDirectDrawSurface7::GetCaps", "0569"),
-    ("ddraw!IDirectDrawSurface7::GetFlipStatus", "0567"),
-    ("ddraw!IDirectDrawSurface7::GetLOD", "0567"),
-    ("ddraw!IDirectDrawSurface7::GetUniquenessValue", "0567"),
-    ("ddraw!IDirectDrawSurface7::Initialize", "0567"),
-    ("ddraw!IDirectDrawSurface7::PageLock", "0567"),
-    ("ddraw!IDirectDrawSurface7::PageUnlock", "0567"),
-    ("ddraw!IDirectDrawSurface7::SetLOD", "0567"),
-    ("ddraw!IDirectDrawSurface7::SetOverlayPosition", "0567"),
-    ("ddraw!IDirectDrawSurface7::UpdateOverlayDisplay", "0567"),
-    ("ddraw!IDirectDrawSurface7::UpdateOverlayZOrder", "0567"),
-    ("ddraw!IDirectDrawSurface::AddOverlayDirtyRect", "0567"),
-    ("ddraw!IDirectDrawSurface::GetCaps", "0569"),
-    ("ddraw!IDirectDrawSurface::Initialize", "0570"),
-    ("ddraw!IDirectDrawSurface::SetOverlayPosition", "0567"),
-    ("ddraw!IDirectDrawSurface::UpdateOverlayDisplay", "0567"),
-    ("ddraw!IDirectDrawSurface::UpdateOverlayZOrder", "0567"),
-];
+/// Divergences from Wine already filed (tests/wtrace/known.txt): one line per difference,
+/// "<issue>\t<call>\t<difference>", where <call> is the call's shape and a hash of its exact
+/// buffers and slots (call_key) and <difference> is the replay's exact message (expected and
+/// actual values both). Only that exact difference on that exact call is excused: a call that
+/// now differs in another way fails. An entry that no longer happens (fixed, or its call is gone
+/// from the fixtures) doesn't fail the test: it is reported as stale ("wtrace stale KNOWN" lines,
+/// and appended to $WTRACE_STALE_OUT when set), and deusex-web's tools/wtrace/stale_known.py takes
+/// it off. So a lane that fixes a divergence never has to edit this list.
+const KNOWN: &str = include_str!("../tests/wtrace/known.txt");
 
 /// Where the call's buffers go (below the stack at 0x8000; the process heap is 0x9000..0xf000).
 const ARENA: u32 = 0x2000;
@@ -832,11 +798,14 @@ fn run_fixture(dll: &str, text: &str) {
             }
         }
     }
-    let mut failures: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut ran_calls: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut all_calls = std::collections::BTreeSet::new();
     let mut pending = std::collections::BTreeSet::new();
     let mut ran = 0;
     for call in doc.get("calls").arr() {
         let name = call.get("fn").str();
+        let key = call_key(call);
+        all_calls.insert(key.clone());
         let Some(f) = builtin(name) else {
             pending.insert(name.to_string());
             continue;
@@ -855,93 +824,370 @@ fn run_fixture(dll: &str, text: &str) {
             pending.insert(format!("{name} ({why})"));
             continue;
         }
-        if !d.is_empty() {
-            failures.entry(name.to_string()).or_default().push(format!(
-                "{}: {}",
-                shape(call),
-                d.join("; ")
-            ));
-        }
+        ran_calls
+            .entry(key)
+            .or_default()
+            .extend(d.iter().map(|d| compared(d).to_string()));
     }
+    let v = judge(KNOWN, dll, &ran_calls, &all_calls);
     println!(
-        "wtrace {dll}: {ran} calls replayed, {} functions failing, pending (not implemented): {:?}",
-        failures.len(),
-        pending
+        "wtrace {dll}: {ran} calls replayed, {} differences from Wine ({} known), pending (not implemented): {:?}",
+        v.differences, v.known, pending
     );
+    report_stale(&v.stale);
     let mut msg = String::new();
-    for (name, d) in &failures {
-        if KNOWN.iter().any(|(k, _)| k == name) {
-            continue;
-        }
+    for (key, d) in &v.unexpected {
         msg += &format!(
-            "{name} differs from Wine ({}):\n  {}\n",
-            doc.get("oracle").str(),
-            d.join("\n  ")
+            "{key} differs from Wine ({}): {d}\n  (once filed, known.txt line: <issue>\t{key}\t{d})\n",
+            doc.get("oracle").str()
         );
-    }
-    for (name, issue) in KNOWN {
-        if name.split('!').next() == Some(dll)
-            && builtin(name).is_some()
-            && !failures.contains_key(*name)
-        {
-            msg += &format!("{name} now matches Wine: take it off KNOWN (issue {issue})\n");
-        }
     }
     assert!(msg.is_empty(), "{msg}");
 }
 
+/// A difference as known.txt keeps it: the compared values only. A result's raw eax (shown
+/// after it for diagnosis) can be an address that moves when unrelated code changes.
+fn compared(d: &str) -> &str {
+    d.split_once(" (eax ").map_or(d, |(head, _)| head)
+}
+
+/// A call's identity in known.txt: its shape (readable) and a hash of its exact function,
+/// buffers and slots (two calls with the same shorthand stay apart).
+fn call_key(call: &J) -> String {
+    let mut s = String::new();
+    canon(call.get("fn"), &mut s);
+    canon(call.get("bufs"), &mut s);
+    canon(call.get("slots"), &mut s);
+    // FNV-1a, 32 bits
+    let h = s.bytes().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ b as u32).wrapping_mul(0x0100_0193)
+    });
+    format!("{}#{h:08x}", shape(call))
+}
+
+fn canon(j: &J, out: &mut String) {
+    match j {
+        J::Null => out.push_str("null"),
+        J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        J::Num(n) => out.push_str(&format!("{n}")),
+        J::Str(s) => {
+            out.push('"');
+            out.push_str(s);
+            out.push('"');
+        }
+        J::Arr(v) => {
+            out.push('[');
+            for x in v {
+                canon(x, out);
+                out.push(',');
+            }
+            out.push(']');
+        }
+        J::Obj(m) => {
+            out.push('{');
+            for (k, x) in m {
+                out.push_str(k);
+                out.push(':');
+                canon(x, out);
+                out.push(',');
+            }
+            out.push('}');
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Verdict {
+    /// Differences known.txt doesn't excuse: (call key, difference). These fail the test.
+    unexpected: Vec<(String, String)>,
+    /// known.txt lines (as written) for this DLL that didn't happen: the call ran and no longer
+    /// differs that way, or the call is gone from the fixture. Reported, not failing.
+    stale: Vec<String>,
+    differences: usize,
+    known: usize,
+}
+
+/// Compare one fixture's differences (call key -> its differences from Wine, for each call that
+/// ran) against the known list. A call that didn't run (not implemented, can't be set up) can't
+/// say whether its known differences still happen: they are kept.
+fn judge(
+    known: &str,
+    dll: &str,
+    ran: &BTreeMap<String, Vec<String>>,
+    all: &std::collections::BTreeSet<String>,
+) -> Verdict {
+    let mut v = Verdict::default();
+    let mut excused = std::collections::BTreeSet::new();
+    for line in known.lines() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut f = line.splitn(3, '\t');
+        let (Some(_issue), Some(key), Some(diff)) = (f.next(), f.next(), f.next()) else {
+            panic!("known.txt: not \"<issue>\\t<call>\\t<difference>\": {line:?}");
+        };
+        if key.split('!').next() != Some(dll) {
+            continue;
+        }
+        match ran.get(key) {
+            Some(d) if d.iter().any(|x| x == diff) => {
+                excused.insert((key.to_string(), diff.to_string()));
+            }
+            Some(_) => v.stale.push(line.to_string()),
+            None if !all.contains(key) => v.stale.push(line.to_string()),
+            None => {}
+        }
+    }
+    for (key, ds) in ran {
+        for d in ds {
+            v.differences += 1;
+            if excused.contains(&(key.clone(), d.clone())) {
+                v.known += 1;
+            } else {
+                v.unexpected.push((key.clone(), d.clone()));
+            }
+        }
+    }
+    v
+}
+
+fn report_stale(stale: &[String]) {
+    for line in stale {
+        println!("wtrace stale KNOWN: {line}");
+    }
+    if let (Ok(path), false) = (std::env::var("WTRACE_STALE_OUT"), stale.is_empty()) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("WTRACE_STALE_OUT");
+        for line in stale {
+            writeln!(f, "{line}").expect("WTRACE_STALE_OUT");
+        }
+    }
+}
+
+/// Run a fixture's replay in its own process (the builtins' global state stays per fixture) and
+/// pass its stale-KNOWN report on (the child's output is otherwise dropped when it passes).
+fn replay_test(test: &str, dll: &str, text: &str) {
+    replay_test_with(test, || run_fixture(dll, text));
+}
+
+fn replay_test_with(test: &str, f: impl FnOnce()) {
+    let out = crate::test_util::in_own_process_output(test, f);
+    // Straight to stderr: libtest captures println!/eprintln! of a passing test.
+    use std::io::Write;
+    for line in out
+        .lines()
+        .filter(|l| l.starts_with("wtrace stale KNOWN: "))
+    {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+}
+
 #[test]
 fn msvcrt() {
-    in_own_process(concat!(module_path!(), "::msvcrt"), || {
-        run_fixture("msvcrt", include_str!("../tests/wtrace/msvcrt.json"))
-    });
+    replay_test(
+        concat!(module_path!(), "::msvcrt"),
+        "msvcrt",
+        include_str!("../tests/wtrace/msvcrt.json"),
+    );
 }
 
 #[test]
 fn kernel32() {
-    in_own_process(concat!(module_path!(), "::kernel32"), || {
-        run_fixture("kernel32", include_str!("../tests/wtrace/kernel32.json"))
-    });
+    replay_test(
+        concat!(module_path!(), "::kernel32"),
+        "kernel32",
+        include_str!("../tests/wtrace/kernel32.json"),
+    );
 }
 
 #[test]
 fn gdi32() {
-    in_own_process(concat!(module_path!(), "::gdi32"), || {
-        run_fixture("gdi32", include_str!("../tests/wtrace/gdi32.json"))
-    });
+    replay_test(
+        concat!(module_path!(), "::gdi32"),
+        "gdi32",
+        include_str!("../tests/wtrace/gdi32.json"),
+    );
 }
 
 #[test]
 fn comctl32() {
-    in_own_process(concat!(module_path!(), "::comctl32"), || {
-        run_fixture("comctl32", include_str!("../tests/wtrace/comctl32.json"))
-    });
+    replay_test(
+        concat!(module_path!(), "::comctl32"),
+        "comctl32",
+        include_str!("../tests/wtrace/comctl32.json"),
+    );
 }
 
 #[test]
 fn ole32() {
-    in_own_process(concat!(module_path!(), "::ole32"), || {
-        run_fixture("ole32", include_str!("../tests/wtrace/ole32.json"))
-    });
+    replay_test(
+        concat!(module_path!(), "::ole32"),
+        "ole32",
+        include_str!("../tests/wtrace/ole32.json"),
+    );
 }
 
 #[test]
 fn ddraw() {
-    in_own_process(concat!(module_path!(), "::ddraw"), || {
-        run_fixture("ddraw", include_str!("../tests/wtrace/ddraw.json"))
-    });
+    replay_test(
+        concat!(module_path!(), "::ddraw"),
+        "ddraw",
+        include_str!("../tests/wtrace/ddraw.json"),
+    );
 }
 
 #[test]
 fn d3d9() {
-    in_own_process(concat!(module_path!(), "::d3d9"), || {
-        run_fixture("d3d9", include_str!("../tests/wtrace/d3d9.json"))
-    });
+    replay_test(
+        concat!(module_path!(), "::d3d9"),
+        "d3d9",
+        include_str!("../tests/wtrace/d3d9.json"),
+    );
 }
 
 #[test]
 fn user32() {
-    in_own_process(concat!(module_path!(), "::user32"), || {
-        run_fixture("user32", include_str!("../tests/wtrace/user32.json"))
-    });
+    replay_test(
+        concat!(module_path!(), "::user32"),
+        "user32",
+        include_str!("../tests/wtrace/user32.json"),
+    );
+}
+
+#[cfg(test)]
+mod known_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    const CALL: &str = "kernel32!F(0x1)#00000001";
+    const OTHER: &str = "kernel32!G(0x2)#00000002";
+
+    fn ran(entries: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        entries
+            .iter()
+            .map(|(k, d)| (k.to_string(), d.iter().map(|s| s.to_string()).collect()))
+            .collect()
+    }
+
+    fn all(keys: &[&str]) -> BTreeSet<String> {
+        keys.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn known_difference_is_excused() {
+        let known = format!("0500\t{CALL}\tresult 0, Wine 1\n");
+        let v = judge(
+            &known,
+            "kernel32",
+            &ran(&[(CALL, &["result 0, Wine 1"])]),
+            &all(&[CALL]),
+        );
+        assert!(v.unexpected.is_empty() && v.stale.is_empty(), "{v:?}");
+        assert_eq!((v.differences, v.known), (1, 1));
+    }
+
+    #[test]
+    fn fixed_difference_is_stale_not_failing() {
+        let line = format!("0500\t{CALL}\tresult 0, Wine 1");
+        let known = format!("# comment\n{line}\n");
+        // The fix lane made the call match Wine: no differences left.
+        let v = judge(&known, "kernel32", &ran(&[(CALL, &[])]), &all(&[CALL]));
+        assert!(v.unexpected.is_empty(), "{v:?}");
+        assert_eq!(v.stale, vec![line]);
+    }
+
+    #[test]
+    fn gone_call_is_stale() {
+        let line = format!("0500\t{OTHER}\tresult 0, Wine 1");
+        let v = judge(&line, "kernel32", &ran(&[(CALL, &[])]), &all(&[CALL]));
+        assert_eq!(v.stale, vec![line]);
+    }
+
+    #[test]
+    fn call_that_did_not_run_keeps_its_entry() {
+        let line = format!("0500\t{CALL}\tresult 0, Wine 1");
+        let v = judge(&line, "kernel32", &ran(&[]), &all(&[CALL]));
+        assert!(v.stale.is_empty() && v.unexpected.is_empty(), "{v:?}");
+    }
+
+    #[test]
+    fn other_dlls_entries_are_ignored() {
+        let line = "0500\tuser32!H(0x1)#00000003\tresult 0, Wine 1";
+        let v = judge(line, "kernel32", &ran(&[(CALL, &[])]), &all(&[CALL]));
+        assert!(v.stale.is_empty() && v.unexpected.is_empty(), "{v:?}");
+    }
+
+    #[test]
+    fn new_divergence_on_a_known_call_fails() {
+        // Known: result 0 where Wine gives 1. A change makes it 2: another actual value, a new
+        // divergence; the known entry must not hide it (and it is stale: that pair is gone).
+        let line = format!("0500\t{CALL}\tresult 0, Wine 1");
+        let v = judge(
+            &line,
+            "kernel32",
+            &ran(&[(CALL, &["result 2, Wine 1"])]),
+            &all(&[CALL]),
+        );
+        assert_eq!(
+            v.unexpected,
+            vec![(CALL.to_string(), "result 2, Wine 1".to_string())]
+        );
+        assert_eq!(v.stale, vec![line]);
+    }
+
+    #[test]
+    fn known_pair_excuses_only_itself() {
+        // Two differences on one call, one known: the other fails.
+        let known = format!("0500\t{CALL}\tresult 0, Wine 1");
+        let v = judge(
+            &known,
+            "kernel32",
+            &ran(&[(CALL, &["result 0, Wine 1", "last error Some(5), Wine None"])]),
+            &all(&[CALL]),
+        );
+        assert_eq!(
+            v.unexpected,
+            vec![(
+                CALL.to_string(),
+                "last error Some(5), Wine None".to_string()
+            )]
+        );
+        // The same difference on another call isn't excused either.
+        let v = judge(
+            &known,
+            "kernel32",
+            &ran(&[(OTHER, &["result 0, Wine 1"])]),
+            &all(&[CALL, OTHER]),
+        );
+        assert_eq!(v.unexpected.len(), 1);
+    }
+
+    #[test]
+    fn compared_drops_the_raw_eax() {
+        assert_eq!(
+            compared("result 0, Wine 1 (eax 0x1234)"),
+            "result 0, Wine 1"
+        );
+        assert_eq!(
+            compared("last error Some(5), Wine None"),
+            "last error Some(5), Wine None"
+        );
+    }
+
+    #[test]
+    fn call_key_tells_same_shorthand_apart() {
+        let a = parse_json(
+            r#"{"fn":"kernel32!F","bufs":[{"size":4,"init":"00000000"}],"slots":[["b",0,0]]}"#,
+        );
+        let b = parse_json(
+            r#"{"fn":"kernel32!F","bufs":[{"size":4,"init":"00000001"}],"slots":[["b",0,0]]}"#,
+        );
+        assert_ne!(call_key(&a), call_key(&b));
+        assert_eq!(call_key(&a), call_key(&a.clone()));
+        assert!(call_key(&a).starts_with("kernel32!F("));
+    }
 }
