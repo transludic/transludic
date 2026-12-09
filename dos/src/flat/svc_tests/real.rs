@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::dosapi::{SDA, SDA_SIZE, mcb};
-use runtime::Cont;
+use runtime::{Cont, EXEData};
 
 /// The program's PSP segment in these tests, its MCB at PSP - 1.
 const PSP: u16 = 0x1000;
@@ -28,6 +28,7 @@ fn real_with(name: &str, files: &[(&str, &[u8])], blocks: &[(u32, runtime::ContF
     {
         let mut st = crate::state();
         st.psp_segment = PSP;
+        st.first_mcb = PSP - 1;
         st.dta = (PSP, 0x80);
     }
     state().dta = PSP as u32 * 16 + 0x80;
@@ -904,5 +905,509 @@ fn real_supplied_files() {
         call(&mut c, 0x4b03);
         assert!(!cf(&c));
         assert_eq!(&c.memory.bytes[0x40000..0x40004], b"drv!");
+    });
+}
+
+// The DOS memory arena (clean-room redo, issue 698): TESTS.md T1-T4, from SPEC.md §1 (RBIL INT
+// 21/AH=48h, 49h, 4Ah, 52h's Table 01628).
+
+/// The PSP of the arena cases (TESTS.md).
+const APSP: u16 = 0x2100;
+
+/// One memory control block: its segment, type byte, owner and size.
+type Mcb = (u16, u8, u16, u16);
+
+/// TESTS.md's "Arena A": its first MCB is 3000h.
+const ARENA_A: [Mcb; 6] = [
+    (0x3000, b'M', 0x2100, 0x0020),
+    (0x3021, b'M', 0x0000, 0x0008),
+    (0x302a, b'M', 0x0000, 0x0005),
+    (0x3030, b'M', 0x2100, 0x0040),
+    (0x3071, b'M', 0x0000, 0x0100),
+    (0x3172, b'Z', 0x2100, 0x0010),
+];
+
+fn put_mcb(c: &mut Context, (seg, typ, owner, size): Mcb) {
+    let a = seg as usize * 16;
+    c.memory.bytes[a] = typ;
+    c.memory.bytes[a + 1..a + 3].copy_from_slice(&owner.to_le_bytes());
+    c.memory.bytes[a + 3..a + 5].copy_from_slice(&size.to_le_bytes());
+}
+
+/// MCB(seg) = (type, owner, size).
+fn get_mcb(c: &Context, seg: u16) -> (u8, u16, u16) {
+    let a = seg as usize * 16;
+    let m = &c.memory.bytes[a..a + 5];
+    (
+        m[0],
+        u16::from_le_bytes([m[1], m[2]]),
+        u16::from_le_bytes([m[3], m[4]]),
+    )
+}
+
+/// A real-mode machine whose current PSP is 2100h and whose chain is `mcbs`, written straight
+/// into memory, starting at the first one's segment.
+fn arena(name: &str, mcbs: &[Mcb]) -> Context {
+    let mut c = real(&format!("arena-{name}"), &[]);
+    {
+        let mut st = crate::state();
+        st.psp_segment = APSP;
+        st.first_mcb = mcbs[0].0;
+    }
+    for &m in mcbs {
+        put_mcb(&mut c, m);
+    }
+    c
+}
+
+fn arena_a(name: &str) -> Context {
+    arena(name, &ARENA_A)
+}
+
+/// Every MCB of Arena A except those at `except` is as it was.
+fn arena_a_kept(c: &Context, except: &[u16]) {
+    for &(seg, typ, owner, size) in &ARENA_A {
+        if !except.contains(&seg) {
+            assert_eq!(get_mcb(c, seg), (typ, owner, size), "MCB({seg:04x})");
+        }
+    }
+}
+
+/// No MCB in `c`'s Arena A memory is owned by the PSP besides Arena A's own.
+fn no_new_psp_block(c: &Context) {
+    let mut seg = 0x3000u16;
+    loop {
+        let (typ, owner, size) = get_mcb(c, seg);
+        let orig = ARENA_A.iter().find(|m| m.0 == seg);
+        if owner == APSP {
+            assert!(
+                orig.is_some_and(|m| m.2 == APSP),
+                "a new PSP block at {seg:04x}"
+            );
+        }
+        if typ == b'Z' {
+            break;
+        }
+        seg = seg + size + 1;
+    }
+}
+
+/// 48h with BX = `bx`.
+fn alloc48(c: &mut Context, bx: u16) {
+    c.cpu.regs.set_bx(bx);
+    call(c, 0x4800);
+}
+
+fn free49(c: &mut Context, es: u16) {
+    c.cpu.regs.es = es;
+    call(c, 0x4900);
+}
+
+fn resize4a(c: &mut Context, es: u16, bx: u16) {
+    c.cpu.regs.es = es;
+    c.cpu.regs.set_bx(bx);
+    call(c, 0x4a00);
+}
+
+fn bx(c: &Context) -> u16 {
+    c.cpu.regs.get_bx()
+}
+
+fn dummy_entry(_: &mut Context) -> Cont {
+    Cont(dummy_entry, 0)
+}
+
+/// TESTS.md T1.1, T1.2, T1.3: the loader (`load`'s body) makes the environment an 'M' block
+/// owned by the PSP that reaches the program's 'Z' block, and starts the chain at it; 49h frees
+/// it with ES = PSP:2Ch, and 48h then reuses it first.
+#[test]
+fn real_arena_t1_1_to_t1_3_load_environment_block() {
+    run(|| {
+        let exe = EXEData {
+            image_base: (APSP as u32) << 4,
+            resources: 0..0,
+            blocks: &[],
+            funcs: &[],
+            init: |_, _, _| {},
+            entry_point: Cont(dummy_entry, 0),
+        };
+        let mut c = crate::load_image(&exe, None);
+        let p = crate::state().psp_segment;
+        assert_eq!(p, APSP);
+        let e = c.memory.read::<u16>((p as u32) * 16 + 0x2c);
+        let size = (p - 1) - e;
+        // T1.1.
+        assert_eq!(get_mcb(&c, e - 1), (b'M', p, size));
+        let prog = get_mcb(&c, p - 1);
+        assert_eq!((prog.0, prog.1), (b'Z', p));
+        assert_eq!(crate::state().first_mcb, e - 1);
+        // The environment's bytes (up to the program name's NUL) fit in the block.
+        let env = &c.memory.bytes[e as usize * 16..];
+        let len = env.windows(2).position(|w| w == [0, 0]).unwrap() + 2;
+        assert!(size as usize * 16 >= len);
+        // T1.2.
+        c.cpu.regs.ss = 0x0900;
+        c.cpu.regs.esp = 0xf000;
+        free49(&mut c, e);
+        assert!(!cf(&c));
+        assert_eq!(get_mcb(&c, e - 1).1, 0);
+        assert_eq!(get_mcb(&c, p - 1), prog);
+        // T1.3.
+        assert!(size > 0x11);
+        alloc48(&mut c, 0x10);
+        assert!(!cf(&c));
+        assert_eq!(ax(&c), e);
+        assert_eq!(get_mcb(&c, e - 1), (b'M', p, 0x10));
+        assert_eq!(get_mcb(&c, e + 0x10), (b'M', 0, size - 0x11));
+    });
+}
+
+/// TESTS.md T1.4: with PSP:2Ch = 0 there is no environment block: the chain starts at the
+/// program's MCB, and 49h with ES = 0 is 09h.
+#[test]
+fn real_arena_t1_4_no_environment_block() {
+    run(|| {
+        let mut c = real("arena-t1-4", &[]);
+        c.memory.write::<u16>((APSP as u32) * 16 + 0x2c, 0);
+        let first = crate::dosapi::mcb::setup(&mut c.memory, APSP, 0, 0x80);
+        assert_eq!(first, APSP - 1);
+        {
+            let mut st = crate::state();
+            st.psp_segment = APSP;
+            st.first_mcb = first;
+        }
+        free49(&mut c, 0);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 9);
+        // An environment larger than the room below the PSP: no block either.
+        let first = crate::dosapi::mcb::setup(&mut c.memory, APSP, APSP - 2, 0x40);
+        assert_eq!(first, APSP - 1);
+    });
+}
+
+/// TESTS.md T2.1: the two free blocks at 3021h/302Ah are joined and taken whole.
+#[test]
+fn real_arena_t2_1_alloc_joined_whole() {
+    run(|| {
+        let mut c = arena_a("t2-1");
+        alloc48(&mut c, 0x0e);
+        assert!(!cf(&c));
+        assert_eq!(ax(&c), 0x3022);
+        assert_eq!(get_mcb(&c, 0x3021), (b'M', APSP, 0x0e));
+        arena_a_kept(&c, &[0x3021, 0x302a]);
+    });
+}
+
+/// TESTS.md T2.2: first fit past a block too small (joined during the scan), then a split.
+#[test]
+fn real_arena_t2_2_alloc_first_fit_split() {
+    run(|| {
+        let mut c = arena_a("t2-2");
+        alloc48(&mut c, 0x0f);
+        assert!(!cf(&c));
+        assert_eq!(ax(&c), 0x3072);
+        assert_eq!(get_mcb(&c, 0x3021), (b'M', 0, 0x0e));
+        assert_eq!(get_mcb(&c, 0x3071), (b'M', APSP, 0x0f));
+        assert_eq!(get_mcb(&c, 0x3081), (b'M', 0, 0xf0));
+    });
+}
+
+/// TESTS.md T2.3: nothing large enough: 08h, BX = the largest free block.
+#[test]
+fn real_arena_t2_3_alloc_too_large() {
+    run(|| {
+        let mut c = arena_a("t2-3");
+        alloc48(&mut c, 0x101);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 8);
+        assert_eq!(bx(&c), 0x100);
+        no_new_psp_block(&c);
+    });
+}
+
+/// TESTS.md T2.4: one paragraph left over becomes a free MCB of size 0.
+#[test]
+fn real_arena_t2_4_alloc_one_paragraph_left() {
+    run(|| {
+        let mut c = arena_a("t2-4");
+        alloc48(&mut c, 0x0d);
+        assert!(!cf(&c));
+        assert_eq!(ax(&c), 0x3022);
+        assert_eq!(get_mcb(&c, 0x3021), (b'M', APSP, 0x0d));
+        assert_eq!(get_mcb(&c, 0x302f), (b'M', 0, 0));
+        arena_a_kept(&c, &[0x3021, 0x302a]);
+    });
+}
+
+/// TESTS.md T2.5: BX = 0 gives a block of size 0.
+#[test]
+fn real_arena_t2_5_alloc_zero() {
+    run(|| {
+        let mut c = arena_a("t2-5");
+        alloc48(&mut c, 0);
+        assert!(!cf(&c));
+        assert_eq!(ax(&c), 0x3022);
+        assert_eq!(get_mcb(&c, 0x3021), (b'M', APSP, 0));
+        assert_eq!(get_mcb(&c, 0x3022), (b'M', 0, 0x0d));
+    });
+}
+
+/// TESTS.md T2.6: a damaged MCB on the way: 07h.
+#[test]
+fn real_arena_t2_6_alloc_damaged() {
+    run(|| {
+        let mut c = arena_a("t2-6");
+        c.memory.bytes[0x30300] = 0;
+        alloc48(&mut c, 0x50);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 7);
+    });
+}
+
+/// TESTS.md T2.7: a successor past FFFFh is damage (07h), without a fault.
+#[test]
+fn real_arena_t2_7_alloc_successor_past_ffff() {
+    run(|| {
+        let mut c = arena("t2-7", &[(0xf000, b'M', APSP, 0x0fff)]);
+        alloc48(&mut c, 1);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 7);
+    });
+}
+
+/// TESTS.md T2.8: splitting the last block: the rest is the new 'Z'.
+#[test]
+fn real_arena_t2_8_alloc_split_last() {
+    run(|| {
+        let mut c = arena("t2-8", &[(0x4000, b'Z', 0, 0x80)]);
+        alloc48(&mut c, 0x20);
+        assert!(!cf(&c));
+        assert_eq!(ax(&c), 0x4001);
+        assert_eq!(get_mcb(&c, 0x4000), (b'M', APSP, 0x20));
+        assert_eq!(get_mcb(&c, 0x4021), (b'Z', 0, 0x5f));
+    });
+}
+
+/// TESTS.md T2.9: nothing free: 08h, BX = 0.
+#[test]
+fn real_arena_t2_9_alloc_nothing_free() {
+    run(|| {
+        let mut c = arena("t2-9", &[(0x4000, b'Z', APSP, 0x80)]);
+        alloc48(&mut c, 1);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 8);
+        assert_eq!(bx(&c), 0);
+        assert_eq!(get_mcb(&c, 0x4000), (b'Z', APSP, 0x80));
+    });
+}
+
+/// TESTS.md T3.1: 49h frees without joining the free block after it.
+#[test]
+fn real_arena_t3_1_free_no_join() {
+    run(|| {
+        let mut c = arena_a("t3-1");
+        free49(&mut c, 0x3031);
+        assert!(!cf(&c));
+        assert_eq!(get_mcb(&c, 0x3030), (b'M', 0, 0x40));
+        assert_eq!(get_mcb(&c, 0x3071), (b'M', 0, 0x100));
+        arena_a_kept(&c, &[0x3030]);
+    });
+}
+
+/// TESTS.md T3.2: no MCB at ES - 1: 09h.
+#[test]
+fn real_arena_t3_2_free_not_a_block() {
+    run(|| {
+        let mut c = arena_a("t3-2");
+        free49(&mut c, 0x3025);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 9);
+        arena_a_kept(&c, &[]);
+    });
+}
+
+/// TESTS.md T3.3: a block already free: 09h, left as it is.
+#[test]
+fn real_arena_t3_3_free_already_free() {
+    run(|| {
+        let mut c = arena_a("t3-3");
+        free49(&mut c, 0x3022);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 9);
+        arena_a_kept(&c, &[]);
+    });
+}
+
+/// TESTS.md T3.4: 49h checks only its own MCB: damage elsewhere isn't 07h.
+#[test]
+fn real_arena_t3_4_free_ignores_damage_elsewhere() {
+    run(|| {
+        let mut c = arena_a("t3-4");
+        c.memory.bytes[0x31720] = 0;
+        free49(&mut c, 0x3031);
+        assert!(!cf(&c));
+        assert_eq!(get_mcb(&c, 0x3030).1, 0);
+    });
+}
+
+/// TESTS.md T4.1: shrinking: the remainder joins the free block after it.
+#[test]
+fn real_arena_t4_1_shrink_joins_remainder() {
+    run(|| {
+        let mut c = arena_a("t4-1");
+        resize4a(&mut c, 0x3031, 0x10);
+        assert!(!cf(&c));
+        assert_eq!(get_mcb(&c, 0x3030), (b'M', APSP, 0x10));
+        assert_eq!(get_mcb(&c, 0x3041), (b'M', 0, 0x130));
+        assert_eq!(get_mcb(&c, 0x3172), (b'Z', APSP, 0x10));
+    });
+}
+
+/// TESTS.md T4.2: growing into the free neighbour; its rest stays free.
+#[test]
+fn real_arena_t4_2_grow_into_neighbour() {
+    run(|| {
+        let mut c = arena_a("t4-2");
+        resize4a(&mut c, 0x3031, 0x80);
+        assert!(!cf(&c));
+        assert_eq!(get_mcb(&c, 0x3030), (b'M', APSP, 0x80));
+        assert_eq!(get_mcb(&c, 0x30b1), (b'M', 0, 0xc0));
+    });
+}
+
+/// TESTS.md T4.3: too large: 08h, BX = the most, and the block already that size.
+#[test]
+fn real_arena_t4_3_grow_too_large_takes_most() {
+    run(|| {
+        let mut c = arena_a("t4-3");
+        resize4a(&mut c, 0x3031, 0x150);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 8);
+        assert_eq!(bx(&c), 0x141);
+        assert_eq!(get_mcb(&c, 0x3030), (b'M', APSP, 0x141));
+        assert_eq!(0x3030 + 0x141 + 1, 0x3172);
+        assert_eq!(get_mcb(&c, 0x3172), (b'Z', APSP, 0x10));
+    });
+}
+
+/// TESTS.md T4.4: growing into two free blocks joined, taking them whole.
+#[test]
+fn real_arena_t4_4_grow_into_joined_neighbours() {
+    run(|| {
+        let mut c = arena_a("t4-4");
+        resize4a(&mut c, 0x3001, 0x2f);
+        assert!(!cf(&c));
+        assert_eq!(get_mcb(&c, 0x3000), (b'M', APSP, 0x2f));
+        assert_eq!(get_mcb(&c, 0x3030), (b'M', APSP, 0x40));
+    });
+}
+
+/// TESTS.md T4.5: the last block has no neighbour: 08h, BX = its size, unchanged.
+#[test]
+fn real_arena_t4_5_grow_last_block() {
+    run(|| {
+        let mut c = arena_a("t4-5");
+        resize4a(&mut c, 0x3173, 0x11);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 8);
+        assert_eq!(bx(&c), 0x10);
+        arena_a_kept(&c, &[]);
+    });
+}
+
+/// TESTS.md T4.6: a used neighbour: 08h, BX = its own size, unchanged.
+#[test]
+fn real_arena_t4_6_grow_into_used() {
+    run(|| {
+        let mut c = arena_a("t4-6");
+        put_mcb(&mut c, (0x3021, b'M', 0x2200, 0x0008));
+        resize4a(&mut c, 0x3001, 0x21);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 8);
+        assert_eq!(bx(&c), 0x20);
+        assert_eq!(get_mcb(&c, 0x3000), (b'M', APSP, 0x20));
+        assert_eq!(get_mcb(&c, 0x3021), (b'M', 0x2200, 0x08));
+        arena_a_kept(&c, &[0x3021]);
+    });
+}
+
+/// TESTS.md T4.7: no MCB at ES - 1: 09h.
+#[test]
+fn real_arena_t4_7_resize_not_a_block() {
+    run(|| {
+        let mut c = arena_a("t4-7");
+        resize4a(&mut c, 0x3025, 0x10);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 9);
+        arena_a_kept(&c, &[]);
+    });
+}
+
+/// TESTS.md T4.8: too large, the neighbour the last block: the block takes it whole and
+/// becomes 'Z'.
+#[test]
+fn real_arena_t4_8_grow_takes_last_neighbour() {
+    run(|| {
+        let mut c = arena(
+            "t4-8",
+            &[(0x5000, b'M', APSP, 0x10), (0x5011, b'Z', 0, 0x20)],
+        );
+        resize4a(&mut c, 0x5001, 0x40);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 8);
+        assert_eq!(bx(&c), 0x31);
+        assert_eq!(get_mcb(&c, 0x5000), (b'Z', APSP, 0x31));
+    });
+}
+
+/// TESTS.md T4.9: a damaged neighbour: 07h, the block unchanged.
+#[test]
+fn real_arena_t4_9_resize_damaged_neighbour() {
+    run(|| {
+        let mut c = arena("t4-9", &[(0x5000, b'M', APSP, 0x10)]);
+        c.memory.bytes[0x50110] = 0;
+        resize4a(&mut c, 0x5001, 0x11);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 7);
+        assert_eq!(get_mcb(&c, 0x5000), (b'M', APSP, 0x10));
+    });
+}
+
+/// TESTS.md T4.10: a neighbour past FFFFh: 07h, without a fault.
+#[test]
+fn real_arena_t4_10_resize_neighbour_past_ffff() {
+    run(|| {
+        let mut c = arena("t4-10", &[(0x6000, b'M', APSP, 0xfff0)]);
+        resize4a(&mut c, 0x6001, 0xfff1);
+        assert!(cf(&c));
+        assert_eq!(ax(&c), 7);
+        assert_eq!(get_mcb(&c, 0x6000), (b'M', APSP, 0xfff0));
+    });
+}
+
+/// TESTS.md T4.11: the same size: nothing changes.
+#[test]
+fn real_arena_t4_11_resize_same_size() {
+    run(|| {
+        let mut c = arena_a("t4-11");
+        resize4a(&mut c, 0x3031, 0x40);
+        assert!(!cf(&c));
+        arena_a_kept(&c, &[]);
+    });
+}
+
+/// TESTS.md T4.12: shrink, then grow back over the joined free block, to the last block.
+#[test]
+fn real_arena_t4_12_shrink_then_grow() {
+    run(|| {
+        let mut c = arena_a("t4-12");
+        resize4a(&mut c, 0x3031, 0x10);
+        assert!(!cf(&c));
+        assert_eq!(get_mcb(&c, 0x3030), (b'M', APSP, 0x10));
+        assert_eq!(get_mcb(&c, 0x3041), (b'M', 0, 0x130));
+        resize4a(&mut c, 0x3031, 0x141);
+        assert!(!cf(&c));
+        assert_eq!(get_mcb(&c, 0x3030), (b'M', APSP, 0x141));
+        assert_eq!(get_mcb(&c, 0x3172), (b'Z', APSP, 0x10));
     });
 }

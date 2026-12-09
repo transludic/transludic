@@ -671,3 +671,63 @@ fn int21_4b_4d_51_62_59_process() {
         assert_eq!(c.cpu.regs.get_ax(), 0);
     });
 }
+
+/// TESTS.md E1 (SPEC.md §4): AH = EDh and F3h, which no DOS lists, answer as DOS's null
+/// functions do: AL = 00h, every other register and CF as on entry; through the flat entry
+/// and the real-mode one.
+#[test]
+fn int21_ed_f3_e1_null_answer() {
+    run(|| {
+        for real in [false, true] {
+            for ah in [0xedu8, 0xf3] {
+                for al in [0x00u8, 0x3c, 0xff] {
+                    for carry in [false, true] {
+                        let mut c = ctx();
+                        c.cpu.real_mode = real;
+                        let r = &mut c.cpu.regs;
+                        r.eax = 0x5555_0000 | (ah as u32) << 8 | al as u32;
+                        r.ebx = 0x2468;
+                        r.ecx = 0x1357;
+                        r.edx = 0x9abc;
+                        r.esi = 0x0f0f;
+                        r.edi = 0xf0f0;
+                        r.ebp = 0x7777;
+                        r.ds = 0x1111;
+                        r.es = 0x2222;
+                        c.cpu.flags.set(runtime::Flags::CF, carry);
+                        let before = c.cpu.regs;
+                        let flags = c.cpu.flags;
+                        if real {
+                            assert!(crate::service(&mut c, 0x21).is_none());
+                        } else {
+                            int21(&mut c);
+                        }
+                        let r = &c.cpu.regs;
+                        let case = format!("real={real} ah={ah:02x} al={al:02x} cf={carry}");
+                        assert_eq!(r.eax, before.eax & !0xff, "{case}: AL = 0, the rest kept");
+                        assert_eq!(
+                            (r.ebx, r.ecx, r.edx, r.esi, r.edi, r.ebp, r.ds, r.es),
+                            (
+                                0x2468, 0x1357, 0x9abc, 0x0f0f, 0xf0f0, 0x7777, 0x1111, 0x2222
+                            ),
+                            "{case}"
+                        );
+                        assert_eq!(c.cpu.flags, flags, "{case}: flags, CF included");
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// TESTS.md E2 (the no-silent-stubs rule): AH = EDh twice logs its "not provided" line once.
+#[test]
+fn int21_ed_e2_logged_once() {
+    run(|| {
+        let mut c = ctx();
+        for _ in 0..2 {
+            call(&mut c, 0xed00);
+        }
+        assert_eq!(crate::flat::info_logged("int 21h edh"), 1);
+    });
+}
