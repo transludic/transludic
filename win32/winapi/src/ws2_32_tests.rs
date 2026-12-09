@@ -579,23 +579,3 @@ fn async_gethostbyname_never_started() {
         },
     );
 }
-
-/// gethostname past the end of guest memory fails instead of slicing past it (bad_pointer's
-/// ERROR_NOACCESS, 998); a negative length is WSAEFAULT, buffer untouched. (From main's
-/// edge test, kept beside the Wine-probe checks.)
-#[test]
-fn gethostname_bad_buffers() {
-    let mut ctx = context();
-    ctx.memory.write::<[u8; 9]>(0x2000, *b"deadbeef\0");
-    for (name, len) in [(0, 64), (0x2000, 9), (0x2000, -1), (0x2000, i32::MIN)] {
-        crate::kernel32::set_last_error(0);
-        assert_eq!(ws2::gethostname(&mut ctx, name, len), -1, "{name:#x} {len}");
-        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 10014);
-    }
-    assert_eq!(ctx.memory.read::<[u8; 9]>(0x2000), *b"deadbeef\0");
-    let end = ctx.memory.bytes.len() as u32;
-    assert_eq!(ws2::gethostname(&mut ctx, end - 4, 64), -1);
-    assert_eq!(crate::kernel32::GetLastError(&mut ctx), 998);
-    assert_eq!(ws2::gethostname(&mut ctx, 0x2000, 10), 0);
-    assert_eq!(ctx.memory.read::<[u8; 10]>(0x2000), *b"localhost\0");
-}

@@ -154,6 +154,11 @@ fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, str>> {
     Some(format!("{}\\{name}.dll", super::wide::SYSTEM_DIR).into())
 }
 
+/// Whether `hModule` (not NULL) is a loaded module: the program, one of its DLLs or a builtin.
+pub(crate) fn module_known(hModule: HMODULE) -> bool {
+    hModule != 0 && module_path(hModule).is_some()
+}
+
 /// Copy `units` (without terminator) into a buffer of `size` units, as GetModuleFileName does:
 /// truncated output still gets a terminator and returns `size`.
 fn copy_module_path<T: Copy + Default>(units: &[T], size: u32) -> (Vec<T>, u32) {

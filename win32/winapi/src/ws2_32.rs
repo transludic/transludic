@@ -700,3 +700,32 @@ pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> i32 {
 #[cfg(test)]
 #[path = "ws2_32_tests.rs"]
 mod wine_tests;
+
+#[cfg(test)]
+mod edge_tests {
+    // provenance: wine-data dlls/ws2_32/tests (test_gethostname) (LGPL-2.1-or-later)
+    /// gethostname: Wine's protocol.c refuses a NULL buffer, a short one and a negative length
+    /// with SOCKET_ERROR and WSAEFAULT, leaving the buffer as it was (tests/protocol.c
+    /// test_gethostname: NULL, and a length of strlen(name), are WSAEFAULT; strlen + 1 succeeds);
+    /// a buffer past the memory fails instead of slicing past it.
+    #[test]
+    fn gethostname_bad_buffers() {
+        let mut ctx = crate::test_util::context();
+        ctx.memory.write::<[u8; 9]>(0x2000, *b"deadbeef\0");
+        for (name, len) in [(0, 64), (0x2000, 9), (0x2000, -1), (0x2000, i32::MIN)] {
+            crate::kernel32::set_last_error(0);
+            assert_eq!(
+                super::gethostname(&mut ctx, name, len),
+                -1,
+                "{name:#x} {len}"
+            );
+            assert_eq!(crate::kernel32::GetLastError(&mut ctx), 10014);
+        }
+        assert_eq!(ctx.memory.read::<[u8; 9]>(0x2000), *b"deadbeef\0");
+        let end = ctx.memory.bytes.len() as u32;
+        assert_eq!(super::gethostname(&mut ctx, end - 4, 64), -1);
+        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 998);
+        assert_eq!(super::gethostname(&mut ctx, 0x2000, 10), 0);
+        assert_eq!(ctx.memory.read::<[u8; 10]>(0x2000), *b"localhost\0");
+    }
+}
