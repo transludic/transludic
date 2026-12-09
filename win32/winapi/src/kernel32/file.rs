@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use runtime::Context;
@@ -1029,6 +1030,7 @@ pub fn FindFirstFileA(
         .add(Object::FindHandle(FindHandle { entries, index: 1 }))
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c fixup_mask (lines 1261-1280)
 /// A FindFirstFile pattern made into NtQueryDirectoryFile's mask, as Wine does: trailing dots
 /// and spaces are dropped; a "." before "*" or "?" becomes DOS_DOT ('"'), every other "?"
 /// DOS_QM ('>'); a pattern that ended in "." with a last "*" makes it DOS_STAR ('<').

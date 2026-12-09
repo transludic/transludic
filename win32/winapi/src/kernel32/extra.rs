@@ -2,6 +2,7 @@
 //! while starting up: critical sections, interlocked operations, locale queries, path and
 //! drive queries, and system information. (Critical sections and interlocked operations are in
 //! sync.rs.)
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -665,6 +666,8 @@ pub fn GlobalAddAtomW(_ctx: &mut Context, _lpString: u32) -> u16 {
     static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0xc000);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
+
+// provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") days_from_civil (LicenseRef-PublicDomain)
 
 /// FILETIME (100 ns units since 1601) for a SYSTEMTIME.
 #[win32_derive::dllexport]

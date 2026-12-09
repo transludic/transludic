@@ -1,0 +1,12 @@
+# win32/winapi/src/opengl32_ext/mod.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/opengl32_ext/mod.rs"
+class = "other-MIT"
+scope = "file"
+functions = []
+licence = "MIT"
+upstream = ["Khronos GL headers (glext.h / gl.h prototypes)"]
+introduced_by = ["62c2cb2c"]
+found_by = "header"
+status = "tainted"
+replaced_by = {}
+note = "GL header prototypes"

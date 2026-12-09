@@ -10,6 +10,7 @@
 //! - THESEUS_FX_CAPTURE=<host dir> (native only) saves what an ingest needs for each compile:
 //!   `<key>.fx` (the source), `<key>.txt` (defines and flags) and the files it includes, under
 //!   `inc/` by lower-cased name, read through the game's ID3DXInclude.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 

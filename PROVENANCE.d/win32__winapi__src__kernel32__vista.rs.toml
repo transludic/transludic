@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/vista.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/vista.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["IsProcessorFeaturePresent", "temp_file_name", "temp_file_names", "feature_tests::features_follow_their_cpuid_bits"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/ntdll/unix/system.c get_cpuinfo (lines 554-571)", "dlls/kernelbase/file.c [GetTempFileNameW]", "dlls/kernelbase/file.c GetTempFileNameW (lines 2466-2520)", "dlls/kernel32/tests/path.c test_GetTempFileNameA section (lines 355-386)", "wine-12.0-rc1 dlls/ntdll/unix/system.c get_cpuinfo (bit mapping table)"]
+introduced_by = ["54d61270"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit; mutants-fixes adds feature_tests::features_follow_their_cpuid_bits"

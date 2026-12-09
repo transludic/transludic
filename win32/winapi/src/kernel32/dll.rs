@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// loader_errors_as_wine, trim_tests restate Wine's test data (found by the provenance review,
+// issue 628 follow-up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernel32/tests/module.c:
+//   Copyright (c) 2004 Eric Pouech
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 use crate::{Ptr, kernel32::lock, stub};
@@ -360,6 +369,7 @@ pub fn LoadLibraryW(ctx: &mut Context, lpLibFileName: Ptr<u16>) -> HMODULE {
     load_library(ctx, trim_trailing_spaces(&filename))
 }
 
+// provenance: wine-informed dlls/kernelbase/loader.c LoadLibraryExW (lines 573-583) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// A library name without its trailing spaces (all but the first character's).
 // Wine: dlls/kernelbase/loader.c LoadLibraryExW ("library name has trailing spaces")
 fn trim_trailing_spaces(name: &str) -> &str {
@@ -462,6 +472,7 @@ const ERROR_PROC_NOT_FOUND: u32 = 127;
 mod lookup_tests {
     use super::*;
 
+    // provenance: wine-data dlls/kernel32/tests/module.c testGetProcAddress_Wrong (lines 343-356), testLoadLibraryA (LGPL-2.1-or-later)
     /// Wine's dlls/kernel32/tests/module.c testLoadLibraryA and testGetProcAddress_Wrong: a
     /// loaded DLL and its export leave the last error alone; GetProcAddress(NULL, missing) is
     /// ERROR_PROC_NOT_FOUND, of a handle that isn't a module ERROR_MOD_NOT_FOUND; a DLL that
@@ -672,6 +683,7 @@ pub fn K32GetModuleInformation(
     crate::guest::write_bytes(&mut ctx.memory, lpmodinfo, &out)
 }
 
+// provenance: wine-data dlls/kernel32/tests/module.c (line 270) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 #[cfg(test)]
 mod trim_tests {
     /// Wine's module.c: LoadLibraryA("kernel32   ") loads kernel32.

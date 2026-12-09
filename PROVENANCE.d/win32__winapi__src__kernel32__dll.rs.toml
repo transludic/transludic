@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/dll.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/dll.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["loader_errors_as_wine", "trim_tests"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/kernel32/tests/module.c testGetProcAddress_Wrong (lines 343-356), testLoadLibraryA", "dlls/kernel32/tests/module.c (line 270)"]
+introduced_by = ["443cfe82"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

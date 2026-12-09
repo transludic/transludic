@@ -1,0 +1,12 @@
+# win32/winapi/src/winmm/time.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/winmm/time.rs"
+class = "wine-data/fact"
+scope = "partial"
+functions = ["MIN_DELAY"]
+licence = "none (interface facts)"
+upstream = ["dlls/winmm/time.c MMSYSTIME_MININTERVAL/MAXINTERVAL (lines 101-102), timers[16] (line 46)"]
+introduced_by = ["4bd35aae"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

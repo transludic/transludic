@@ -1,6 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// is_window_unicode restates Wine's test data (found by the provenance review, issue 628 follow-
+// up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/tests/win.c:
+//   Copyright 2002 Bill Medland
+//   Copyright 2002 Alexandre Julliard
+//   Copyright 2003 Dmitry Timoshkov
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! The window, cursor and mouse with degenerate host values: a window 0x0, 1x1, 0 on one side or
 //! huge, as a video mode change passes through (Halo moved its window to 0x0 while changing its
 //! resolution, and the next mouse event panicked: min > max in Mouse::at's clamp).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use crate::test_util::{context, in_own_process};
 use crate::user32::HWND;
@@ -389,6 +400,7 @@ fn char_next_a() {
     assert_eq!(crate::user32::CharNextA(&mut ctx, p + 2), p + 2);
 }
 
+// provenance: wine-data dlls/user32/tests/win.c test_IsWindowUnicode (lines ~6580-6625) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IsWindowUnicode (Wine: dlls/user32/tests/win.c test_IsWindowUnicode): a window is Unicode as
 /// its class was registered (W or A), SetWindowLongW/A(GWL_WNDPROC) makes it W or A, and a handle
 /// that isn't a window is FALSE.

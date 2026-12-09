@@ -7,6 +7,7 @@
 //! completion routine is queued at once; on Windows it would be queued once the read finished.
 //! Either way it only runs in a later alertable wait, which is what programs rely on (Halo reads
 //! its maps with ReadFileEx and waits with SleepEx(…, TRUE)).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use crate::{HANDLE, kernel32::set_last_error};
 use runtime::Context;

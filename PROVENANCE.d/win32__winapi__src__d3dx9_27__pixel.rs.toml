@@ -1,0 +1,12 @@
+# win32/winapi/src/d3dx9_27/pixel.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dx9_27/pixel.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/d3dx9_36/d3dx_helpers.c", "wine-12.0-rc1 dlls/d3dx9_36/util.c", "wine-12.0-rc1 dlls/d3dx9_36/surface.c"]
+introduced_by = ["f98d524f"]
+found_by = "header"
+status = "tainted"
+replaced_by = {}
+note = "Wine d3dx_helpers.c util.c LGPL"

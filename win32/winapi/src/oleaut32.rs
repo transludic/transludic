@@ -1,4 +1,5 @@
 //! OLE automation: SysFreeString (ordinal 6) on strings nothing allocates.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case)]
 

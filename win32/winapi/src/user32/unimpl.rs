@@ -1,6 +1,7 @@
 //! Functions winapi doesn't implement (generated from Wine's .spec argument lists for
 //! Warcraft II Remastered's imports): each reports the call and returns its failure
 //! value, or succeeds silently where doing nothing is right.
+// provenance-file: wine-data/fact wine-12.0-rc1 dlls/user32/user32.spec (export names and argument counts)
 
 #![allow(non_snake_case)]
 

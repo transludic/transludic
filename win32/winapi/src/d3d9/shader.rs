@@ -252,6 +252,7 @@ pub struct Shader {
     pub ins: Vec<Ins>,
 }
 
+// provenance: wine-data/fact dlls/wined3d/shader_sm1.c vs_opcode_table/ps_opcode_table (224-380, compared) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Operand counts of shader model 1 instructions: (destination, sources), for the version.
 fn sm1_operands(op: u16, v: Version) -> Option<(usize, usize)> {
     use op::*;

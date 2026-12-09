@@ -1,0 +1,12 @@
+# win32/winapi/src/x3daudio1_1.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/x3daudio1_1.rs"
+class = "other-Zlib"
+scope = "file"
+functions = []
+licence = "Zlib"
+upstream = ["FAudio src/F3DAudio.c, include/F3DAudio.h (wine-12.0-rc1 libs/faudio)"]
+introduced_by = ["5ca76e02"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "FAudio F3DAudio Zlib"
