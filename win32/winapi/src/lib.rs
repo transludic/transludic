@@ -765,7 +765,7 @@ pub(crate) mod test_util {
     pub fn in_own_process(test: &str, f: impl FnOnce()) {
         const VAR: &str = "THESEUS_OWN_PROCESS_TEST";
         let test = test.strip_prefix("winapi::").unwrap_or(test);
-        if std::env::var(VAR).as_deref() == Ok(test) {
+        if envvar::var(VAR).as_deref() == Ok(test) {
             f();
             return;
         }

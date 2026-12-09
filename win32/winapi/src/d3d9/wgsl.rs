@@ -1338,7 +1338,7 @@ mod tests {
 
     /// THESEUS_WGSL_OUT=<dir>: write the translations for checking with a WGSL validator.
     fn save(name: &str, s: &str) {
-        if let Ok(dir) = std::env::var("THESEUS_WGSL_OUT") {
+        if let Ok(dir) = envvar::var("THESEUS_WGSL_OUT") {
             std::fs::write(format!("{dir}/{name}.wgsl"), s).unwrap();
         }
     }
@@ -1349,7 +1349,7 @@ mod tests {
     #[test]
     fn corpus() {
         use crate::d3dx9_27::fx::{Effect, PT_PIXELSHADER, PT_VERTEXSHADER};
-        let Ok(dir) = std::env::var("THESEUS_FX_DIR") else {
+        let Ok(dir) = envvar::var("THESEUS_FX_DIR") else {
             return;
         };
         let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1371,7 +1371,7 @@ mod tests {
                 }
             }
         }
-        if let Ok(d) = std::env::var("THESEUS_D3D9_DUMP_DIR") {
+        if let Ok(d) = envvar::var("THESEUS_D3D9_DUMP_DIR") {
             for e in std::fs::read_dir(&d).unwrap().flatten() {
                 let path = e.path();
                 blobs.push((

@@ -351,7 +351,7 @@ fn depth_bound() {
 fn scan_translated() {
     use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
     use std::collections::{BTreeMap, HashMap};
-    let Ok(dirs) = std::env::var("THESEUS_INTERP_SCAN") else {
+    let Ok(dirs) = envvar::var("THESEUS_INTERP_SCAN") else {
         return;
     };
     let mut ctx = Context::new(

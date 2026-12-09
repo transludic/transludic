@@ -472,7 +472,7 @@ fn shared_font_path(in_tree: std::path::PathBuf, file: &str) -> std::path::PathB
     if host::fs::exists(&in_tree) {
         return in_tree;
     }
-    match std::env::var_os(FONTS_ENV) {
+    match envvar::var_os(FONTS_ENV) {
         Some(dir) => std::path::Path::new(&dir).join(file),
         None => in_tree,
     }

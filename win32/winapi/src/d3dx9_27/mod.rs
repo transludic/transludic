@@ -155,7 +155,7 @@ fn is_fx(data: &[u8]) -> bool {
 /// THESEUS_FX_DUMP=<dir> (native only): save effect sources and blobs, named by hash.
 fn dump(bytes: &[u8]) {
     #[cfg(not(target_family = "wasm"))]
-    if let Ok(dir) = std::env::var("THESEUS_FX_DUMP") {
+    if let Ok(dir) = envvar::var("THESEUS_FX_DUMP") {
         let ext = if is_fx(bytes) { "fxo" } else { "fx" };
         let hash = store::fnv64(bytes, store::FNV_SEED);
         let _ = std::fs::write(format!("{dir}/{hash:016x}.{ext}"), bytes);

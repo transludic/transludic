@@ -553,7 +553,7 @@ mod tests {
     use super::*;
 
     fn save(name: &str, s: &str) {
-        if let Ok(dir) = std::env::var("THESEUS_WGSL_OUT") {
+        if let Ok(dir) = envvar::var("THESEUS_WGSL_OUT") {
             std::fs::write(format!("{dir}/{name}.wgsl"), s).unwrap();
         }
     }

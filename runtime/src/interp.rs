@@ -118,7 +118,7 @@ mod stats {
 
     pub fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("THESEUS_INTERP_STATS").is_some())
+        *ON.get_or_init(|| envvar::var_os("THESEUS_INTERP_STATS").is_some())
     }
 
     thread_local! {

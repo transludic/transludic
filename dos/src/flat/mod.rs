@@ -312,7 +312,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     state().vga.title = window_title(host::env_var("THESEUS_TITLE"), title, exe_path);
     runtime::set_tsc_source(|| host::host().time_ns());
     #[cfg(not(target_family = "wasm"))]
-    if let Some(secs) = std::env::var("THESEUS_EXIT_AFTER")
+    if let Some(secs) = envvar::var("THESEUS_EXIT_AFTER")
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
     {
@@ -324,7 +324,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     }
     // THESEUS_DOS_STATUS: also a watchdog for hangs where no interrupt is delivered.
     #[cfg(not(target_family = "wasm"))]
-    if std::env::var("THESEUS_DOS_STATUS").is_ok() {
+    if envvar::var("THESEUS_DOS_STATUS").is_ok() {
         std::thread::spawn(|| {
             let mut last = 0;
             loop {

@@ -35,7 +35,7 @@ use crate::{
 /// Set THESEUS_DSOUND_WAV to a path to dump the mixed output there, for
 /// checking what the mixer actually produced.
 fn wav_debug_path() -> Option<String> {
-    std::env::var("THESEUS_DSOUND_WAV").ok()
+    envvar::var("THESEUS_DSOUND_WAV").ok()
 }
 
 /// Host mix rate, in stereo i16.
