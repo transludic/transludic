@@ -881,6 +881,7 @@ pub fn vswprintf(ctx: &mut Context, buf: u32, fmt: u32, va: u32) -> i32 {
     print_buffer(ctx, buf, None, fmt, Args::va_list(ctx, va), true)
 }
 
+// Wine: dlls/msvcrt/wcs.c _vswprintf (_vsnwprintf with no limit).
 #[win32_derive::dllexport(cdecl)]
 pub fn _vswprintf(ctx: &mut Context, buf: u32, fmt: u32, va: u32) -> i32 {
     vswprintf(ctx, buf, fmt, va)

@@ -520,6 +520,8 @@ pub fn _fdopen(ctx: &mut Context, fd: i32, mode: u32) -> u32 {
     file_from(ctx, file, fd, stream)
 }
 
+// Wine: dlls/msvcrt/file.c fclose (_fclose_nolock: the stream buffer, and with it ungetc's
+// bytes, is released; EOF and EINVAL for a closed stream).
 #[win32_derive::dllexport(cdecl)]
 pub fn fclose(ctx: &mut Context, file: u32) -> i32 {
     if file == 0 || flags(ctx, file) == 0 {
@@ -733,6 +735,8 @@ fn logical_tell(ctx: &mut Context, file: u32) -> i64 {
     p.saturating_sub(back).max(0)
 }
 
+// Wine: dlls/msvcrt/file.c ftell (_ftelli64: the descriptor's position less what the stream
+// buffer still holds, here ungetc's bytes) (tools/wineprobe/msvcrt_batch7).
 #[win32_derive::dllexport(cdecl)]
 pub fn ftell(ctx: &mut Context, file: u32) -> i32 {
     logical_tell(ctx, file) as i32
@@ -807,6 +811,7 @@ pub fn fgetwc(ctx: &mut Context, file: u32) -> u32 {
     (lo as u32) | ((hi as u32) << 8)
 }
 
+// Wine: dlls/msvcrt/file.c getwc (fgetwc).
 #[win32_derive::dllexport(cdecl)]
 pub fn getwc(ctx: &mut Context, file: u32) -> u32 {
     fgetwc(ctx, file)
@@ -838,6 +843,7 @@ pub fn fputwc(ctx: &mut Context, wc: u32, file: u32) -> u32 {
     }
 }
 
+// Wine: dlls/msvcrt/file.c fputwc (msvcrt.spec: putwc is fputwc).
 #[win32_derive::dllexport(cdecl)]
 pub fn putwc(ctx: &mut Context, wc: u32, file: u32) -> u32 {
     fputwc(ctx, wc, file)

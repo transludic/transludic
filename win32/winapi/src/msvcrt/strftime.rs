@@ -459,6 +459,8 @@ fn conversions(out: &mut Out, fmt: &[u8], tm: Option<&Tm>, year: i32) -> Result<
 }
 
 /// strftime: format `tm` by `format` in the C locale.
+// Wine: dlls/msvcrt/time.c strftime (strftime_helper with no time data: the locale's)
+// (tools/wineprobe/msvcrt_batch7).
 #[win32_derive::dllexport(cdecl)]
 pub fn strftime(ctx: &mut Context, str: u32, max: u32, format: u32, tm: u32) -> u32 {
     strftime_impl(ctx, str, max, format, tm, 0)

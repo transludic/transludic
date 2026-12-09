@@ -616,6 +616,7 @@ fn wide(ctx: &Context, s: u32) -> Vec<u16> {
     ctx.memory.read_wstr(s).into_vec()
 }
 
+// Wine: dlls/msvcrt/scanf.c sscanf (scanf.h with STRING) (tools/wineprobe/msvcrt_batch2, _batch7).
 #[win32_derive::dllexport(cdecl)]
 pub fn sscanf(ctx: &mut Context) -> i32 {
     let mut a = Args::stack(ctx, 0);
