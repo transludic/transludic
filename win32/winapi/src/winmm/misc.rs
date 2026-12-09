@@ -27,6 +27,7 @@ const MMSYSERR_INVALPARAM: u32 = 11;
 
 // Wine: dlls/winmm/winmm.c auxGetDevCapsA (no caps: MMSYSERR_INVALPARAM) -> auxGetDevCapsW (no
 // such device: MMSYSERR_BADDEVICEID)
+// provenance: wine-informed dlls/winmm/winmm.c auxGetDevCapsA
 #[win32_derive::dllexport]
 pub fn auxGetDevCapsA(_ctx: &mut Context, _uDeviceID: u32, pac: u32, _cbac: u32) -> u32 {
     if pac == 0 {
@@ -36,6 +37,7 @@ pub fn auxGetDevCapsA(_ctx: &mut Context, _uDeviceID: u32, pac: u32, _cbac: u32)
 }
 
 // Wine: dlls/winmm/winmm.c auxSetVolume (no such device: MMSYSERR_INVALHANDLE)
+// provenance: wine-informed dlls/winmm/winmm.c auxSetVolume
 #[win32_derive::dllexport]
 pub fn auxSetVolume(_ctx: &mut Context, _uDeviceID: u32, _dwVolume: u32) -> u32 {
     MMSYSERR_INVALHANDLE
@@ -43,6 +45,7 @@ pub fn auxSetVolume(_ctx: &mut Context, _uDeviceID: u32, _dwVolume: u32) -> u32 
 
 /// auxGetVolume: no auxiliary device, so MMSYSERR_INVALHANDLE for any id (the volume is left).
 // Wine: dlls/winmm/winmm.c auxGetVolume (MMDRV_Get finds no device: MMSYSERR_INVALHANDLE)
+// provenance: wine-informed dlls/winmm/winmm.c auxGetVolume
 #[win32_derive::dllexport]
 pub fn auxGetVolume(_ctx: &mut Context, _uDeviceID: u32, _lpdwVolume: u32) -> u32 {
     MMSYSERR_INVALHANDLE

@@ -15,6 +15,7 @@ const SIZEOF_JOYINFOEX: u32 = 52;
 
 /// joyGetNumDevs: the slots the driver has, not the joysticks attached: 16.
 // Wine: dlls/winmm/joystick.c joyGetNumDevs (ARRAY_SIZE(joysticks))
+// provenance: wine-informed dlls/winmm/joystick.c joyGetNumDevs
 #[win32_derive::dllexport]
 pub fn joyGetNumDevs(_ctx: &mut Context) -> u32 {
     SLOTS
@@ -24,6 +25,7 @@ pub fn joyGetNumDevs(_ctx: &mut Context) -> u32 {
 /// JOYCAPS2A's JOYERR_PARMS, then (no joystick in any slot) JOYERR_PARMS.
 // Wine: dlls/winmm/joystick.c joyGetDevCapsA -> joyGetDevCapsW (id ~0: JOYERR_NOERROR, the
 // driver's caps; past the slots or no device there: JOYERR_PARMS)
+// provenance: wine-informed dlls/winmm/joystick.c joyGetDevCapsA
 #[win32_derive::dllexport]
 pub fn joyGetDevCapsA(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u32 {
     if pjc == 0 {
@@ -52,6 +54,7 @@ pub fn joyGetDevCapsA(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u3
 /// joyGetPosEx: no info MMSYSERR_INVALPARAM; else JOYERR_PARMS (a slot past the 16, a short
 /// JOYINFOEX, or no joystick in the slot).
 // Wine: dlls/winmm/joystick.c joyGetPosEx
+// provenance: wine-informed dlls/winmm/joystick.c joyGetPosEx
 #[win32_derive::dllexport]
 pub fn joyGetPosEx(ctx: &mut Context, _uJoyID: u32, pji: u32) -> u32 {
     if pji == 0 {
@@ -69,6 +72,7 @@ pub fn joyGetPosEx(ctx: &mut Context, _uJoyID: u32, pji: u32) -> u32 {
 /// joyGetPos: joyGetPosEx's answer for X, Y, Z and the buttons; the JOYINFO is left alone on
 /// failure (always, with no joystick).
 // Wine: dlls/winmm/joystick.c joyGetPos (no info: MMSYSERR_INVALPARAM; joyGetPosEx's error)
+// provenance: wine-informed dlls/winmm/joystick.c joyGetPos
 #[win32_derive::dllexport]
 pub fn joyGetPos(_ctx: &mut Context, _uJoyID: u32, pji: u32) -> u32 {
     if pji == 0 {

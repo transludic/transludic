@@ -35,6 +35,7 @@ const HWO: u32 = 1;
 
 /// Whether `hwo` is the open device's handle (Wine: WINMM_GetDeviceFromHWAVE and
 /// WINMM_ValidateAndLock: else MMSYSERR_INVALHANDLE).
+// provenance: wine-informed dlls/winmm/waveform.c open_device
 fn open_device(hwo: u32) -> bool {
     hwo == HWO && state().wave.is_some()
 }
@@ -182,6 +183,7 @@ impl Notify {
 ///
 /// Strategy: waveOutWrite pushes the pointer to the buffer to the queue,
 /// and we pull it out here and pass it to SDL.
+// provenance: wine-informed dlls/winmm/waveform.c thread_proc
 fn thread_proc(
     ctx: &mut Context,
     stream: host::AudioStream,
@@ -414,6 +416,7 @@ pub fn waveOutOpen(
 /// waveOutReset: playback stops; every block written is marked done (WHDR_DONE, WOM_DONE) in
 /// order before this returns. MMSYSERR_INVALHANDLE unless `hwo` is the open device.
 // Wine: dlls/winmm/waveform.c waveOutReset -> WINMM_Reset
+// provenance: wine-informed dlls/winmm/waveform.c waveOutReset
 #[win32_derive::dllexport]
 pub fn waveOutReset(_ctx: &mut Context, hwo: u32) -> u32 {
     if !open_device(hwo) {
@@ -451,6 +454,7 @@ pub fn waveOutRestart(_ctx: &mut Context, _hwo: u32) -> u32 {
 /// waveOutSetVolume: the device's left (low word) and right (high word) volume, applied to
 /// what is written from now on; MMSYSERR_INVALHANDLE unless `hwo` is the open device.
 // Wine: dlls/winmm/waveform.c waveOutSetVolume (the stream's channel volumes, each word / 0xffff)
+// provenance: wine-informed dlls/winmm/waveform.c waveOutSetVolume
 #[win32_derive::dllexport]
 pub fn waveOutSetVolume(_ctx: &mut Context, hwo: u32, dwVolume: u32) -> u32 {
     if !open_device(hwo) {
@@ -467,6 +471,7 @@ pub fn waveOutSetVolume(_ctx: &mut Context, hwo: u32, dwVolume: u32) -> u32 {
 /// MMSYSERR_INVALHANDLE unless `hwo` is the open device.
 // Wine: dlls/winmm/waveform.c waveOutClose (WINMM_ValidateAndLock, WODM_CLOSE, then
 // WINMM_NotifyClient(WOM_CLOSE); blocks still queued don't stop it)
+// provenance: wine-informed dlls/winmm/waveform.c waveOutClose
 #[win32_derive::dllexport]
 pub fn waveOutClose(ctx: &mut Context, hwo: u32) -> u32 {
     if !open_device(hwo) {
@@ -487,6 +492,7 @@ pub fn waveOutClose(ctx: &mut Context, hwo: u32) -> u32 {
 /// waveOutGetID: the device the handle was opened on (0, or WAVE_MAPPER) into `puDeviceID`.
 // Wine: dlls/winmm/waveform.c waveOutGetID (NULL: MMSYSERR_INVALPARAM, before the handle is
 // checked; not an open device: MMSYSERR_INVALHANDLE; the mapper's index is WAVE_MAPPER)
+// provenance: wine-informed dlls/winmm/waveform.c waveOutGetID
 #[win32_derive::dllexport]
 pub fn waveOutGetID(ctx: &mut Context, hwo: u32, puDeviceID: u32) -> u32 {
     if puDeviceID == 0 {
@@ -509,6 +515,7 @@ pub fn waveOutGetID(ctx: &mut Context, hwo: u32, puDeviceID: u32) -> u32 {
 /// once the device is closed.
 // Wine: dlls/winmm/waveform.c WOD_PushData/WOD_Close (WINMM_CloseDevice stops the device: no
 // WOM_DONE follows waveOutClose's WOM_CLOSE)
+// provenance: wine-informed dlls/winmm/waveform.c block_done
 fn block_done(
     ctx: &mut Context,
     notify: &Notify,
