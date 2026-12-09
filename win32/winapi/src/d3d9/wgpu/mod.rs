@@ -187,6 +187,7 @@ fn no_alpha_target(format: u32) -> bool {
     )
 }
 
+// provenance: wine-informed dlls/wined3d/context_vk.c vk_blend_factor_from_wined3d
 /// A blend factor (D3DBLEND) as it is against a target whose alpha is 1: DESTALPHA is ONE,
 /// INVDESTALPHA ZERO, SRCALPHASAT (min(As, 1 - Ad)) ZERO.
 // Wine: dlls/wined3d/context_vk.c vk_blend_factor_from_wined3d (dst_format->alpha_size)
@@ -198,6 +199,7 @@ fn opaque_dst_factor(b: u32) -> u32 {
     }
 }
 
+// provenance: wine-informed dlls/wined3d/stateblock.c wined3d_device_apply_stateblock
 /// Target `i`'s blend (None: off) and write mask in a pipeline: Direct3D 9 has one blend state
 /// for every target, a write mask per target (COLORWRITEENABLE1-3); a target the pixel stage
 /// doesn't write gets mask 0 (WebGPU wants that), a 32-bit float target no blending (it needs a
@@ -228,6 +230,7 @@ fn target_state(
     (blend, mask)
 }
 
+// provenance: wine-informed dlls/wined3d/stateblock.c wined3d_sampler_desc_from_sampler_states
 /// A sampler's maximum anisotropy (1: none): D3DSAMP_MAXANISOTROPY (up to 16, MaxAnisotropy) when
 /// a filter is D3DTEXF_ANISOTROPIC, on a filterable texture with linear mipmaps (WebGPU
 /// requires every filter linear for anisotropy).
@@ -244,6 +247,7 @@ fn anisotropy(s: &[u32; 14], levels: u32, filterable: bool) -> u32 {
     }
 }
 
+// provenance: wine-informed dlls/wined3d/wined3d_private.h wined3d_viewport_get_z_range
 /// A viewport's depth range (MinZ, MaxZ as float bits) as WebGPU takes it: inside [0, 1], and
 /// MaxZ at least MinZ + 0.001 as in wined3d (from tests of Windows): WebGPU refuses a MinZ
 /// above MaxZ, and a refused setViewport loses the frame.
@@ -439,6 +443,7 @@ fn mip_chain(w: u32, h: u32, levels: u32) -> Vec<(u32, u32, u32, u32)> {
         .collect()
 }
 
+// provenance: wine-informed dlls/wined3d/ffp_gl.c state_depthbias
 /// A pipeline's depthBias and depthBiasSlopeScale from D3DRS_DEPTHBIAS and
 /// D3DRS_SLOPESCALEDEPTHBIAS (`bias`, float bits): Direct3D's bias is in depth units of [0, 1],
 /// WebGPU's in the depth format's steps; triangles only (WebGPU refuses it for points and lines).
@@ -1032,6 +1037,7 @@ impl Gpu {
         v
     }
 
+    // provenance: wine-informed dlls/wined3d/texture.c wined3d_texture_generate_mipmaps
     /// Generate an AUTOGENMIPMAP texture's levels 1.. from level 0: each level drawn from the
     /// one above through the linear blit (a 2x2 box filter at half size, as wined3d's
     /// D3DTEXF_LINEAR generation).
@@ -1620,6 +1626,7 @@ impl Gpu {
 
     // ---- Draws.
 
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive
     fn draw(&mut self, ctx: &Context, st: &mut State, d: &Draw) {
         // Hardware instancing (SetStreamSourceFreq): an indexed draw draws stream 0's frequency
         // of instances, INSTANCEDATA streams stepping once per instance.
@@ -2413,6 +2420,7 @@ impl Gpu {
         gl::texture_format(o).map_or(0, |f| f.fixup.code())
     }
 
+    // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_device_apply_stateblock
     fn vs_block(&self, st: &State, key: ModKey, size: u32, l: &wgsl::Layout) -> Vec<[u32; 4]> {
         let mut b = vec![[0u32; 4]; size as usize];
         let [vx, vy, vw, vh, _, _] = st.viewport;

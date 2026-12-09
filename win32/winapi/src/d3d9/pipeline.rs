@@ -73,6 +73,7 @@ pub struct ViewKey {
     pub scissor: Option<[i32; 4]>,
 }
 
+// provenance: wine-informed dlls/wined3d/stateblock.c wined3d_device_apply_stateblock
 pub fn pipeline_key(st: &State) -> PipelineKey {
     let r = &st.render_states;
     let has_depth = st.depth_stencil != 0;

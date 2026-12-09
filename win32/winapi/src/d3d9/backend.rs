@@ -2836,6 +2836,7 @@ pub fn color_fill(
     .unwrap_or(false)
 }
 
+// provenance: wine-informed dlls/wined3d/texture.c wined3d_texture_gl_generate_mipmaps
 /// An AUTOGENMIPMAP texture's levels below 0, generated from it (glGenerateMipmap: a box
 /// filter, as wined3d's GL path).
 // Wine: dlls/wined3d/texture.c wined3d_texture_gl_generate_mipmaps (glGenerateMipmap)

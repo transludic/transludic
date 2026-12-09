@@ -61,6 +61,7 @@ pub const VOUT: &str = "struct VOut {
 };
 ";
 
+// provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_setup_sm3_rasterizer_input
 /// Shader model 3 links its stages by semantic (usage, index). The ones VOUT has a place for
 /// (COLOR0-1, TEXCOORD0-7, FOG) go there; up to LINKS others a vs_3_0 writes (NORMAL,
 /// TANGENT, TEXCOORD8-9, COLOR2...) go to extra interpolators `g0..` at locations 12 on, in
@@ -133,6 +134,7 @@ pub fn clip_vec4s(mask: u8) -> usize {
     }
 }
 
+// provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue
 /// The vertex stage's clip distance writes: `o.cd<k>` from `pos` (a vec4f) and the planes at
 /// `plane(n)` (a vec4f expression); a disabled plane's distance is 1 (never clipped).
 // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_vs_epilogue (gl_ClipDistance[i] =
@@ -738,6 +740,7 @@ impl Gen<'_> {
         })
     }
 
+    // provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_texldd
     fn tex(&mut self, i: &Ins) -> Option<Vec<String>> {
         let d = i.dst?;
         let dn = d.reg.num;
@@ -948,6 +951,7 @@ impl Gen<'_> {
         Some(out)
     }
 
+    // provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_if
     fn flow(&mut self, i: &Ins) -> Option<(String, i32, i32)> {
         Some(match i.op {
             op::IF => {
@@ -1043,6 +1047,7 @@ impl Gen<'_> {
         Some((at + 1, end))
     }
 
+    // provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_label
     /// A `call` or `callnz` of subroutine `l#n`: its body inlined here (Direct3D 9 nests calls
     /// at most 4 deep and has no recursion; the registers are the caller's, as in Direct3D).
     // Wine: dlls/wined3d/glsl_shader.c shader_glsl_label, shader_glsl_call, shader_glsl_callnz
@@ -1385,6 +1390,7 @@ pub fn vertex_gl(sh: &Shader, key: VsKey) -> Result<Translated, String> {
     vertex_conv(sh, key, true)
 }
 
+// provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_texldl
 fn vertex_conv(sh: &Shader, key: VsKey, gl: bool) -> Result<Translated, String> {
     // Vertex texture fetch: the samplers' types from their dcls (new_gen), fixups from the key.
     // Wine: dlls/wined3d/glsl_shader.c shader_glsl_texldl (vertex samplers after the
@@ -1578,6 +1584,7 @@ pub fn pixel_gl(sh: &Shader, key: PsKey) -> Result<Translated, String> {
     pixel_conv(sh, key, true)
 }
 
+// provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_ps_epilogue
 fn pixel_conv(sh: &Shader, key: PsKey, gl: bool) -> Result<Translated, String> {
     let mut g = new_gen(sh, key, gl);
     g.run();
