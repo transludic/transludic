@@ -47,7 +47,7 @@ const BUILTIN_VERSIONS: &[(&str, [u32; 4])] = &[
     ),
     (
         "kernel32",
-        [0x000a_0000, 0x4a63_05ba, 0x000a_0000, 0x4a63_05ba],
+        [0x000a_0000, 0x4a65_16a4, 0x000a_0000, 0x4a65_16a4],
     ),
     (
         "user32",
@@ -55,14 +55,14 @@ const BUILTIN_VERSIONS: &[(&str, [u32; 4])] = &[
     ),
     (
         "msvcrt",
-        [0x0007_0000, 0x0a28_0884, 0x0001_0000, 0x0000_0000],
+        [0x0007_0000, 0x0a28_0884, 0x0007_0000, 0x0a28_0884],
     ),
 ];
 
 /// A builtin DLL's version resource, for a path in the system directory: a VS_VERSIONINFO
 /// holding Wine's VS_FIXEDFILEINFO (signature 0xfeef04bd, structure version 1.0, flags mask
-/// 0x3f, flags 0, OS 0, VFT_DLL). Wine's resource also has StringFileInfo and VarFileInfo
-/// blocks; these have the root block only (VerQueryValueA answers only "\\" anyway).
+/// 0x3f, flags 0, VOS_NT_WINDOWS32, VFT_DLL). Wine's resource also has StringFileInfo and
+/// VarFileInfo blocks; these have the root block only (VerQueryValueA answers only "\\" anyway).
 fn builtin_version_resource(name: &str) -> Option<Vec<u8>> {
     let lower = name.to_ascii_lowercase();
     let dir = format!("{}\\", crate::kernel32::SYSTEM_DIR).to_ascii_lowercase();
@@ -101,8 +101,8 @@ fn builtin_version_resource(name: &str) -> Option<Vec<u8>> {
         v[3],
         0x3f,
         0,
-        0,
-        2, // VFT_DLL
+        0x0004_0004, // VOS_NT_WINDOWS32
+        2,           // VFT_DLL
         0,
         0,
         0,
@@ -211,7 +211,7 @@ mod tests {
             ),
             (
                 "kernel32.dll",
-                [0x000a0000, 0x4a6305ba, 0x000a0000, 0x4a6305ba],
+                [0x000a0000, 0x4a6516a4, 0x000a0000, 0x4a6516a4],
             ),
             (
                 "user32.dll",
@@ -219,7 +219,7 @@ mod tests {
             ),
             (
                 "msvcrt.dll",
-                [0x00070000, 0x0a280884, 0x00010000, 0x00000000],
+                [0x00070000, 0x0a280884, 0x00070000, 0x0a280884],
             ),
         ];
         let mut ctx = context();
@@ -248,9 +248,7 @@ mod tests {
             let field = |i: u32| ctx.memory.read::<u32>(f + 4 * i);
             assert_eq!(
                 (0..13).map(field).collect::<Vec<_>>(),
-                [
-                    0xfeef04bd, 0x10000, v[0], v[1], v[2], v[3], 0x3f, 0, 0, 2, 0, 0, 0
-                ],
+                [0xfeef04bd, 0x10000, v[0], v[1], v[2], v[3], 0x3f, 0, 0x40004, 2, 0, 0, 0],
                 "{dll}"
             );
         }
