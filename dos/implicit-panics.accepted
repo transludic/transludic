@@ -19,9 +19,6 @@ dosapi.rs::load_overlay::index::word[1] 1  # baseline
 dosapi.rs::load_overlay::slice-api::.copy_from_slice(&v.to_le_bytes()) 1  # mz() checked start <= end <= len; dest and word come from get_mut with the same lengths
 dosapi.rs::load_overlay::slice-api::.copy_from_slice(image) 1  # mz() checked start <= end <= len; dest and word come from get_mut with the same lengths
 dosapi.rs::load_overlay::slice::buf[m.image.0..m.image.1] 1  # mz() checked start <= end <= len; dest and word come from get_mut with the same lengths
-dosapi.rs::mcb::at::arith::segasusize*16 1  # seg*16+16 <= 0x100000 <= REAL_MEMORY for any u16 seg; 16 bytes always form an MCB
-dosapi.rs::mcb::at::slice::mem.bytes[segasusize*16..][..16] 1  # seg*16+16 <= 0x100000 <= REAL_MEMORY for any u16 seg; 16 bytes always form an MCB
-dosapi.rs::mcb::at::unwrap::MCB::mut_from_bytes(&mutmem.bytes[segasusize*16..][..16]).unwrap() 1  # seg*16+16 <= 0x100000 <= REAL_MEMORY for any u16 seg; 16 bytes always form an MCB
 dosapi.rs::mz::arith::(pagesasusize).checked_sub(1)?*512+nasusize 1  # baseline
 dosapi.rs::mz::arith::hdrasusize*16 1  # baseline
 dosapi.rs::mz::arith::o+1 1  # baseline
@@ -265,8 +262,6 @@ flat/hw.rs::Pit::guest_ms::arith::self.delivered*1000 1  # baseline
 flat/hw.rs::Pit::next_due_ms::arith::((self.last+self.divisorasu64)*1000/PIT_HZ) 1  # baseline
 flat/hw.rs::Pit::next_due_ms::arith::(self.last+self.divisorasu64)*1000 1  # baseline
 flat/hw.rs::Pit::next_due_ns::arith::((self.last+self.divisorasu64)asu128*1_000_000_000/PIT_HZasu128) 1  # baseline
-flat/hw.rs::Pit::out2::arith::d-1 1  # baseline
-flat/hw.rs::Pit::out2::div::elapsed%d 2  # ch2_divisor is 1..=65536 (Access::write maps 0 to 65536)
 flat/hw.rs::Pit::tick_due_at::arith::self.delivered+=d 1  # baseline
 flat/hw.rs::Pit::tick_due_at::arith::self.last+8*d 1  # baseline
 flat/hw.rs::Pit::tick_due_at::arith::self.last+=d 1  # baseline
@@ -278,7 +273,6 @@ flat/hw.rs::ns_to_pit::arith::(nsasu128*PIT_HZasu128/1_000_000_000) 1  # baselin
 flat/hw.rs::ns_to_pit::arith::nsasu128*PIT_HZasu128 1  # baseline
 flat/hw.rs::poll_host::arith::x-lx 2  # baseline
 flat/hw.rs::poll_host::arith::y-ly 2  # baseline
-flat/hw.rs::port_in::arith::(now/15_000) 1  # baseline
 flat/hw.rs::port_in::index::st.vga.crtc[(st.vga.crtc_index&0x1f)asusize] 1  # baseline
 flat/hw.rs::port_in::index::st.vga.gc[(st.vga.gc_indexasusize).min(8)] 1  # baseline
 flat/hw.rs::port_in::index::st.vga.seq[(st.vga.seq_index&7)asusize] 1  # baseline
@@ -540,9 +534,6 @@ lib.rs::dump_com::slice::data[..end] 1  # end is a position in data + 1 (or 0)
 lib.rs::int::index::ivt(&mutctx.memory)[interruptasusize] 1  # baseline
 lib.rs::irq16::index::ivt(&mutctx.memory)[vectorasusize] 1  # baseline
 lib.rs::ivt::unwrap::<[SegOfs]>::mut_from_prefix_with_elems(&mutmem.bytes,0x400).unwrap() 1  # memory is at least 1 MB, the IVT 1 KB
-lib.rs::load::arith::psp-1 1  # baseline
-lib.rs::load::arith::pspasu32*16+0x80 1  # baseline
-lib.rs::load::slice::memory[segofs(environment_segment,0)..][..environment.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: baseline
 lib.rs::run_loop::arith::i+=1 1  # baseline
 lib.rs::with_bios::arith::segasu32*16+ofsasu32 1  # baseline
 services.rs::mem_name::arith::addr-0x400 1  # baseline
