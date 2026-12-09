@@ -2171,4 +2171,17 @@ fn pixel_formats() {
     crate::kernel32::set_last_error(0xdeadbeef);
     assert_eq!(wglCreateContext(ctx, bad), 0);
     assert_eq!(err(), 6);
+
+    // The host window (HWND 1, made for a window whose class isn't registered, as piglit's)
+    // is a window: its DCs take a format, and GetWindowDC shares it (opengl.c:1158).
+    let hwnd = crate::user32::create_host_window("pf", 64, 64);
+    let wdc = crate::user32::GetDC(ctx, hwnd).to_raw();
+    desc(ctx, window, 0, 24, 32);
+    let pf = wglChoosePixelFormat(ctx, wdc, pfd);
+    assert!(pf > 0);
+    assert!(wglSetPixelFormat(ctx, wdc, pf, 0));
+    let whole = crate::user32::GetWindowDC(ctx, hwnd).to_raw();
+    assert_ne!(whole, 0);
+    assert_eq!(wglGetPixelFormat(ctx, whole), pf);
+    assert_ne!(wglCreateContext(ctx, whole), 0);
 }

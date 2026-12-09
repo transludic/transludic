@@ -67,13 +67,7 @@ pub fn dc_window(hdc: u32) -> Option<u32> {
         .dcs
         .get(crate::gdi32::HDC::from_raw(hdc))
         .map(|dc| dc.hwnd)?;
-    if hwnd != 0
-        && !crate::user32::state()
-            .windows
-            .borrow()
-            .windows
-            .contains_key(&hwnd)
-    {
+    if hwnd != 0 && !crate::user32::window_exists(hwnd) {
         return None;
     }
     Some(hwnd)
