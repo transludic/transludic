@@ -89,10 +89,51 @@ pub fn _strupr(ctx: &mut Context, s: u32) -> u32 {
     s
 }
 
-/// A pure virtual function was called: the runtime reports it and ends the program.
+/// A pure virtual function was called: the runtime reports it and ends the program. Wine's
+/// crtdll forwards to msvcrt's _purecall, which calls the handler _set_purecall_handler set (an
+/// msvcr71+ function crtdll programs don't have: none here) and then _amsg_exit(25): "runtime
+/// error R6025" and exit code 255 (tools/wineprobe/sc_pending.c under Wine 12).
+// provenance: wine-informed dlls/msvcrt/exit.c _purecall
+// Wine: dlls/msvcrt/exit.c _purecall (crtdll.spec: forwarded to msvcrt)
 #[win32_derive::dllexport(cdecl)]
-pub fn _purecall(_ctx: &mut Context) -> u32 {
-    panic!("crtdll: _purecall (a pure virtual function was called)");
+pub fn _purecall(ctx: &mut Context) -> u32 {
+    crate::msvcrt::_amsg_exit(ctx, 25);
+    0
+}
+
+#[cfg(test)]
+mod purecall_tests {
+    /// crtdll's _purecall under Wine 12 (tools/wineprobe/sc_pending.c): the process ends with
+    /// exit code 255 and "runtime error R6025"; nothing after the call runs.
+    #[test]
+    fn purecall_ends_the_process_as_wine() {
+        const VAR: &str = "THESEUS_PURECALL_CHILD";
+        if std::env::var(VAR).is_ok() {
+            let mut ctx = crate::test_util::context();
+            super::_purecall(&mut ctx);
+            println!("after _purecall");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "crtdll::purecall_tests::purecall_ends_the_process_as_wine",
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(VAR, "1")
+            .env("THESEUS_HEADLESS", "1")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(255), "{text}");
+        assert!(text.contains("runtime error R6025"), "{text}");
+        assert!(!text.contains("after _purecall"), "{text}");
+    }
 }
 
 /// The absolute path of `rel` into `buf` (`len` bytes; a null `buf` is not supported), or 0.
