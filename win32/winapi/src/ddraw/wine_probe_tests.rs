@@ -1285,7 +1285,9 @@ fn cube_map_faces_as_wine() {
     });
 }
 
-// provenance: wine-data dlls/ddraw/tests/ddraw1.c test_surface_attachment (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_attach_surface,
+// ddraw_surface_delete_attached_surface, ddraw_surface_cleanup (the release counts are read from
+// Wine's source; the caps are test_surface_attachment's)
 /// A flip chain built with AddAttachedSurface from IDirectDraw surfaces, step by step as Wine's
 /// dlls/ddraw/surface.c ddraw_surface_attach_surface, ddraw_surface_delete_attached_surface and
 /// ddraw_surface_cleanup do it (ddraw1.c test_surface_attachment checks the same caps): the
@@ -1486,7 +1488,9 @@ fn primary_flip_chain_attachment_as_wine() {
     );
 }
 
-// provenance: wine-data tools/wineprobe/ddraw_flip.c (values recorded under Wine 12)
+// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_create (is_flip_chain_start, line
+// 7134), ddraw_surface_delete_attached_surface (2290-2294): values read from Wine's source until
+// tools/wineprobe/ddraw_flip.c is recorded under Wine 12
 /// A CreateSurface flip chain's front is its start (Wine's is_flip_chain_start, issue 689):
 /// DeleteAttachedSurface of the front from the last back buffer is refused and changes
 /// nothing; over-releasing the last back buffer ends (no endless detach loop).
@@ -1503,42 +1507,48 @@ fn created_chain_front_is_its_start() {
                 IDirectDraw::SetCooperativeLevel(ctx, dd, HWND, 0x11),
                 DD::OK
             );
-            fill(ctx, DESC, 108, 0);
-            wr(ctx, DESC, 108);
-            wr(ctx, DESC + 4, 0x1 | 0x20);
-            wr(ctx, DESC + 20, 2);
-            wr(ctx, DESC + 104, 0x200 | 0x8 | 0x10);
-            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
-            let front = rd(ctx, OUT);
-            let next = |ctx: &mut Context, s: u32| {
-                wr(ctx, CAPS, 0x10);
-                assert_eq!(
-                    IDirectDrawSurface::GetAttachedSurface(ctx, s, CAPS, OUT),
-                    DD::OK
-                );
-                rd(ctx, OUT)
-            };
-            let bb1 = next(ctx, front);
-            let bb2 = next(ctx, bb1);
-            let caps = |ctx: &mut Context, s: u32| {
+            for count in [1, 2] {
                 fill(ctx, DESC, 108, 0);
                 wr(ctx, DESC, 108);
-                assert_eq!(IDirectDrawSurface::GetSurfaceDesc(ctx, s, DESC), DD::OK);
-                (rd(ctx, DESC + 104) & 0x823c, rd(ctx, DESC + 20))
-            };
-            let before = (caps(ctx, front), caps(ctx, bb2));
-            assert_eq!(
-                IDirectDrawSurface::DeleteAttachedSurface(ctx, bb2, 0, front),
-                DD::ERR_CANNOTDETACHSURFACE
-            );
-            assert_eq!((caps(ctx, front), caps(ctx, bb2)), before);
-            assert_eq!(before.0, (0x200 | 0x8 | 0x10 | 0x20 | 0x8000, 2));
-            assert_eq!(IDirectDrawSurface::Flip(ctx, front, 0, 1), DD::OK);
-            // Over-releasing the last back buffer returns.
-            for _ in 0..4 {
-                IDirectDrawSurface::Release(ctx, bb2);
+                wr(ctx, DESC + 4, 0x1 | 0x20);
+                wr(ctx, DESC + 20, count);
+                wr(ctx, DESC + 104, 0x200 | 0x8 | 0x10);
+                assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+                let front = rd(ctx, OUT);
+                let next = |ctx: &mut Context, s: u32| {
+                    wr(ctx, CAPS, 0x10);
+                    assert_eq!(
+                        IDirectDrawSurface::GetAttachedSurface(ctx, s, CAPS, OUT),
+                        DD::OK
+                    );
+                    rd(ctx, OUT)
+                };
+                let bb1 = next(ctx, front);
+                let bb2 = if count == 1 { bb1 } else { next(ctx, bb1) };
+                let caps = |ctx: &mut Context, s: u32| {
+                    fill(ctx, DESC, 108, 0);
+                    wr(ctx, DESC, 108);
+                    assert_eq!(IDirectDrawSurface::GetSurfaceDesc(ctx, s, DESC), DD::OK);
+                    (rd(ctx, DESC + 104) & 0x823c, rd(ctx, DESC + 20))
+                };
+                let before = (caps(ctx, front), caps(ctx, bb2));
+                assert_eq!(
+                    IDirectDrawSurface::DeleteAttachedSurface(ctx, bb2, 0, front),
+                    DD::ERR_CANNOTDETACHSURFACE
+                );
+                assert_eq!((caps(ctx, front), caps(ctx, bb2)), before);
+                assert_eq!(before.0, (0x200 | 0x8 | 0x10 | 0x20 | 0x8000, count));
+                assert_eq!(IDirectDrawSurface::Flip(ctx, front, 0, 1), DD::OK);
+                // Over-releasing the last back buffer returns (with one back buffer it is also
+                // the first: the case that looped).
+                for _ in 0..4 {
+                    IDirectDrawSurface::Release(ctx, bb2);
+                }
+                if count == 2 {
+                    IDirectDrawSurface::Release(ctx, bb1);
+                }
+                assert_eq!(IDirectDrawSurface::Release(ctx, front), 0);
             }
-            IDirectDrawSurface::Release(ctx, bb1);
         },
     );
 }
