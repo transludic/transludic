@@ -746,6 +746,7 @@ pub fn ftell(ctx: &mut Context, file: u32) -> i32 {
     logical_tell(ctx, file) as i32
 }
 
+// provenance: wine-informed dlls/msvcrt/file.c _ungetc_nolock _fgetwc_nolock _fputwc_nolock _ungetwc_nolock _fseeki64_nolock (LGPL-2.1-or-later)
 /// ungetc: push `c` back for the next read. Streams here are unbuffered, so the pushback is a
 /// host-side stack rather than the bytes before _ptr; Wine accepts as many as were read from the
 /// current buffer, here there is no limit.

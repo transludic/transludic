@@ -328,6 +328,7 @@ pub fn toupper(_ctx: &mut Context, c: i32) -> i32 {
     }
 }
 
+// provenance: wine-data dlls/msvcrt/errno.c MSVCRT__sys_errlist (LGPL-2.1-or-later)
 /// strerror's messages, msvcrt's _sys_errlist, and their count.
 // Wine: dlls/msvcrt/errno.c MSVCRT__sys_errlist (str_success .. str_EILSEQ, str_generic_error
 // for the unused numbers) (tools/wineprobe/msvcrt_batch7).

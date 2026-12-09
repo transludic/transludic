@@ -547,6 +547,7 @@ pub fn _wtoi(ctx: &mut Context, s: u32) -> i32 {
     }
 }
 
+// provenance: wine-informed dlls/msvcrt/wcs.c _wcstod_l _wtof (LGPL-2.1-or-later)
 /// iswspace for scanning: U+3000 and the other Unicode blanks count.
 pub(super) fn is_wspace(c: u16) -> bool {
     c != 0xffff && wctype(c) & SPACE != 0

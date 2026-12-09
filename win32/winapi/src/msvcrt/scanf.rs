@@ -48,6 +48,7 @@ use runtime::Context;
 use super::printf::Args;
 use super::string::{is_space, parse_float};
 
+// provenance: wine-informed dlls/msvcrt/scanf.h (streams, wide scanning, EOF and lookahead rules) (LGPL-2.1-or-later)
 /// The input: a string up to its terminator, or a stream read one character at a time (Wine's
 /// _GETC_: fgetc, or fgetwc for wide scanning), what was read but not consumed being given back
 /// at the end (_UNGETC_). Characters are UTF-16 units; narrow input's are bytes.

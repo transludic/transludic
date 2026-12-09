@@ -6,6 +6,9 @@
 //! shares one threadlocinfo and one threadmbcinfo, built once in guest memory with Wine's
 //! values (tools/wineprobe/msvcrt_batch6, recorded under Wine 12).
 
+// provenance: wine-data dlls/msvcrt/locale.c cloc_lconv cloc_time_data create_locinfo (C locale layout and values), msvcr*.spec export lists (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/msvcrt/locale.c localeconv __lconv_init grab_locinfo _get_current_locale _free_locale (LGPL-2.1-or-later)
+
 use runtime::Context;
 
 use super::{block, galloc, state, write_ptr};
