@@ -446,22 +446,55 @@ static ECHO: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 static FILE_ACCESS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> =
     std::sync::Mutex::new(None);
 
-/// Whether a file handle may read (or write) data: GENERIC_READ / FILE_READ_DATA
-/// (GENERIC_WRITE / FILE_WRITE_DATA / FILE_APPEND_DATA), GENERIC_ALL or MAXIMUM_ALLOWED.
-/// Handles CreateFile didn't make (none recorded) may.
+/// Whether a file handle may read (or write) data (see file_access_error, which also sets the
+/// last error for a refusal). Handles CreateFile didn't make (none recorded) may. (A refusal
+/// is logged.) DuplicateHandle hands back the same handle value, so a duplicate has
+/// the original's access, as DUPLICATE_SAME_ACCESS gives it.
 pub(super) fn file_access_allows(handle: u32, write: bool) -> bool {
+    match file_access_error(handle, write) {
+        None => true,
+        Some(error) => {
+            super::set_last_error(error);
+            false
+        }
+    }
+}
+
+/// The error a read (or write) through `handle` fails with, if its access refuses it. Wine 12
+/// (tools/wineprobe/kernel32_access.c): GENERIC_ALL reads and writes; GENERIC_READ and
+/// FILE_READ_DATA read; GENERIC_WRITE, FILE_WRITE_DATA and FILE_APPEND_DATA write; the others are
+/// ERROR_ACCESS_DENIED, except that a MAXIMUM_ALLOWED handle reads and its write is
+/// ERROR_INVALID_HANDLE.
+fn file_access_error(handle: u32, write: bool) -> Option<u32> {
     let guard = FILE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(access) = guard.as_ref().and_then(|m| m.get(&handle)).copied() else {
-        return true;
+    let access = guard.as_ref().and_then(|m| m.get(&handle)).copied()?;
+    drop(guard);
+    if access_grants(access, write) {
+        return None;
+    }
+    let error = if write && access & MAXIMUM_ALLOWED != 0 {
+        6
+    } else {
+        5
     };
-    const GENERIC_ALL: u32 = 0x1000_0000;
-    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    log::warn!(
+        "{} on file handle {handle:#x} opened with access {access:#x}: error {error}",
+        if write { "write" } else { "read" }
+    );
+    Some(error)
+}
+
+const GENERIC_ALL: u32 = 0x1000_0000;
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+
+/// Whether an access mask grants reading (or writing) file data (see file_access_error).
+fn access_grants(access: u32, write: bool) -> bool {
     let rights = if write {
         GENERIC_WRITE | 0x2 | 0x4 // FILE_WRITE_DATA, FILE_APPEND_DATA
     } else {
-        GENERIC_READ | 0x1 // FILE_READ_DATA
+        GENERIC_READ | 0x1 | MAXIMUM_ALLOWED // FILE_READ_DATA
     };
-    access & (rights | GENERIC_ALL | MAXIMUM_ALLOWED) != 0
+    access & (rights | GENERIC_ALL) != 0
 }
 
 pub(super) fn create_file(
@@ -475,7 +508,9 @@ pub(super) fn create_file(
         super::set_last_error(3); // ERROR_PATH_NOT_FOUND
         return crate::HANDLE::invalid();
     }
-    let write = dwDesiredAccess & GENERIC_WRITE != 0;
+    // The host file is opened for what the access mask grants (issue 0745: GENERIC_ALL and
+    // FILE_WRITE_DATA/FILE_APPEND_DATA write too).
+    let write = access_grants(dwDesiredAccess, true);
     // A read of a file known to be missing fails at once (see `missing`).
     let plain_open = !write && matches!(dwCreationDisposition, CreationDisposition::OPEN_EXISTING);
     if plain_open && let Some(code) = missing(name, None) {
@@ -486,7 +521,7 @@ pub(super) fn create_file(
     // this generation (see `missing`).
     let generation = host::fs::generation();
     let path = resolve_path(name);
-    let read = dwDesiredAccess & GENERIC_READ != 0;
+    let read = access_grants(dwDesiredAccess, false);
     let mut opts = host::fs::OpenOptions::new();
     opts.read(read || !write);
     if write {
@@ -581,9 +616,7 @@ pub fn ReadFile(
         return false;
     };
     if !file_access_allows(hFile.to_raw(), false) {
-        drop(kernel32);
-        super::set_last_error(5); // ERROR_ACCESS_DENIED
-        return false;
+        return false; // (its error set)
     }
     // Wine: dlls/kernelbase/file.c ReadFile -> NtReadFile, whose check of the user buffer fails
     // the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS) for memory the process can't write.
@@ -664,9 +697,7 @@ pub fn WriteFile(
         return 0;
     };
     if !file_access_allows(hFile, true) {
-        drop(kernel32);
-        super::set_last_error(5); // ERROR_ACCESS_DENIED
-        return 0;
+        return 0; // (its error set)
     }
     let Some(buf) = crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
     else {
@@ -762,11 +793,22 @@ pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     file.flush().is_ok()
 }
 
+// provenance: wine-informed dlls/kernelbase/process.c CloseHandle
+// Wine: dlls/kernelbase/process.c CloseHandle (NtClose)
 #[win32_derive::dllexport]
 pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     // Also called for handles we don't track (stdio etc.); succeed regardless.
     super::close(hObject);
     ECHO.lock().unwrap().retain(|&h| h != hObject.to_raw());
+    // The handle's access goes with its object (a duplicate keeps the object open).
+    if lock().objects.get(hObject).is_none()
+        && let Some(m) = FILE_ACCESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+    {
+        m.remove(&hObject.to_raw());
+    }
     true
 }
 

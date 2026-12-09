@@ -180,6 +180,15 @@ pub fn CompareStringA(
         crate::guest::bad_pointer("CompareStringA", lpString2.addr);
         return 0;
     };
+    // Wine converts with the locale's ANSI code page (or CP_ACP for LOCALE_USE_CP_ACP); every
+    // locale's is Windows-1252 here (issue 0745).
+    // (The default locales are US English here, whose code page that is.)
+    if !matches!(Locale, 0 | 0x400 | 0x800) && Locale & 0x3ff != 0x09 {
+        crate::faked::faked!(
+            "kernel32",
+            "CompareStringA: strings converted from Windows-1252 whatever the locale's code page"
+        );
+    }
     let wide = |s: &[u8]| -> Vec<u16> { s.iter().map(|&c| super::cp1252_to_unicode(c)).collect() };
     sort_for_lcid(Locale);
     compare_string_ex(dwCmpFlags, Some(&wide(&a)), Some(&wide(&b)))

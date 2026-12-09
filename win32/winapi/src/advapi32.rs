@@ -144,6 +144,11 @@ mod registry {
         })
     }
 
+    /// Whether `key` is a root or an open key.
+    pub fn valid(key: HKEY) -> bool {
+        with(|r| r.path(key).is_some())
+    }
+
     /// Open `sub` under `parent`: a handle if the key, or a key below it, has values.
     pub fn open(parent: HKEY, sub: &str) -> Option<HKEY> {
         with(|r| {
@@ -407,8 +412,10 @@ pub fn RegQueryValueA(
     ERROR_FILE_NOT_FOUND
 }
 
-/// There is no registry: no key exists (as RegOpenKeyExW). Reporting success without a key had
-/// Red Alert go on to read values through unimplemented calls (RegQueryValueA, RegEnumKeyExA).
+/// RegOpenKeyExA. Keys exist where the registry file (THESEUS_REGISTRY) has values below them;
+/// reporting success without a key had Red Alert go on to read values through unimplemented
+/// calls (RegQueryValueA, RegEnumKeyExA).
+// provenance: wine-informed dlls/kernelbase/registry.c RegOpenKeyExA
 #[win32_derive::dllexport]
 pub fn RegOpenKeyExA(
     ctx: &mut Context,
@@ -423,30 +430,36 @@ pub fn RegOpenKeyExA(
     } else {
         ctx.memory.read_str(lpSubKey)
     };
-    // provenance: wine-informed dlls/kernelbase/registry.c RegOpenKeyExW
-    // A root key with no subkey is itself; otherwise the open checks the access asked for:
-    // none at all (only the KEY_WOW64_* view bits) is ERROR_ACCESS_DENIED, as Wine 12's server
-    // answers (issue 0635, recorded by the wtrace oracle: access 0 -> 5, KEY_READ -> 0).
+    // Wine: a root key with no subkey is itself.
     if sub.is_empty() && (0x8000_0000..=0x8000_0006).contains(&hKey) {
         ctx.memory.write::<u32>(phkResult, hKey);
         return 0;
     }
+    // Wine: Win95 ignores the access mask (!is_version_nt(): MAXIMUM_ALLOWED).
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let nt = crate::kernel32::osversion::rtl_version().platform == 2; // VER_PLATFORM_WIN32_NT
+    let access = if nt { samDesired } else { MAXIMUM_ALLOWED };
+    // Wine 12 (tools/wineprobe/advapi32_regopen.c): the server looks the key up before it checks
+    // the access, so a bad handle is ERROR_INVALID_HANDLE and a missing key
+    // ERROR_FILE_NOT_FOUND whatever the access; an existing key opened with no access (or only
+    // the KEY_WOW64_* view bits) is ERROR_ACCESS_DENIED (issues 0635, 0743). *retkey is NULL on
+    // failure.
+    if !registry::valid(hKey) {
+        ctx.memory.write::<u32>(phkResult, 0);
+        return 6; // ERROR_INVALID_HANDLE
+    }
+    let Some(h) = registry::open(hKey, &sub) else {
+        ctx.memory.write::<u32>(phkResult, 0);
+        return ERROR_FILE_NOT_FOUND;
+    };
     const KEY_WOW64_MASK: u32 = 0x0300;
-    if samDesired & !KEY_WOW64_MASK == 0 {
+    if access & !KEY_WOW64_MASK == 0 {
+        registry::close(h);
         ctx.memory.write::<u32>(phkResult, 0);
         return 5; // ERROR_ACCESS_DENIED
     }
-    match registry::open(hKey, &sub) {
-        Some(h) => {
-            ctx.memory.write::<u32>(phkResult, h);
-            0
-        }
-        None => {
-            // provenance: wine-informed dlls/kernelbase/registry.c RegOpenKeyExW
-            ctx.memory.write::<u32>(phkResult, 0); // Wine: *retkey = NULL first
-            ERROR_FILE_NOT_FOUND
-        }
-    }
+    ctx.memory.write::<u32>(phkResult, h);
+    0
 }
 
 #[win32_derive::dllexport]
@@ -724,9 +737,21 @@ pub fn RegSetValueExA(
     }
 }
 
+/// RegOpenKeyA: RegOpenKeyExA with MAXIMUM_ALLOWED (issue 0742: access 0 refused every
+/// subkey); no key pointer is ERROR_INVALID_PARAMETER, and no name is the key itself (any
+/// handle, unchecked).
+// provenance: wine-informed dlls/advapi32/registry.c RegOpenKeyA
+// Wine: dlls/advapi32/registry.c RegOpenKeyA
 #[win32_derive::dllexport]
 pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY) -> u32 {
-    RegOpenKeyExA(ctx, hKey, lpSubKey, 0, 0, phkResult)
+    if phkResult == 0 {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    if lpSubKey == 0 || ctx.memory.read::<u8>(lpSubKey) == 0 {
+        ctx.memory.write::<u32>(phkResult, hKey);
+        return 0;
+    }
+    RegOpenKeyExA(ctx, hKey, lpSubKey, 0, 0x0200_0000, phkResult) // MAXIMUM_ALLOWED
 }
 
 // Security: tokens, SIDs, ACLs and security descriptors, as far as a program checking whether its

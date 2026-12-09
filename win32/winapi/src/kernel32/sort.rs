@@ -9,7 +9,8 @@
 //! nls_sortkeys.bin is the sortkey table's first 0x10000 entries (the default sort indexes it
 //! by character), nls_sortexp.bin the 730 expansions, nls_jamo.bin the 357 jamo entries.
 //!
-//! Replaceable as a unit: this file and the three tables (PROVENANCE.toml).
+//! Replaceable as a unit: this file and the three tables (registered in PROVENANCE.d/; to be
+//! replaced by the clean sort from Microsoft's tables, plans/MS_SORT_SPEC.md).
 
 // provenance: wine-port dlls/kernelbase/locale.c compare_string (LGPL-2.1-or-later)
 
