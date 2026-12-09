@@ -8,7 +8,7 @@ Swept on 2026-12-08 (issue 600), over the 507 tracked files outside out/ and thi
 wine-12.0-rc1.
 
 ## How a file was classified
-The classes are the provenance scheme's (deusex-web plans/PROVENANCE.md, which the provenance lane owns):
+The classes are the project's provenance scheme's:
 - `wine-port`: Wine's code, translated;
 - `wine-data`: Wine's tables, constants or test data, copied, including the vectors and case tables of
   ported Wine tests;
@@ -49,8 +49,8 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
   Wine's vectors or case tables is `wine-data`. The files below were reclassified for it, and the
   mechanically swept files still need reading for it (see the limits).
 
-  The structure, names and code are this project's own. This is the CLAUDE.md policy "checked against
-  Wine".
+  The structure, names and code are this project's own. This is the project's policy of checking
+  Windows behaviour against Wine.
 - **Factual or generated:** names, GUIDs, export lists and argument counts, ABI layouts (vtable order),
   and GL prototypes, generated from headers or .spec files. They are interface facts, not expression.
 - **Method:**
@@ -150,7 +150,7 @@ names, scoring constants or copied comments, so the file is listed.
     - bad_input_tests;
     - d3dx9_27's sdk, sdk_version and store tests.
 
-    The provenance lane reads these with the mechanically swept files.
+    They are read with the mechanically swept files, as part of the provenance work.
   - **Plausible, not confirmed (issue 628):** d3d8/translate.rs convert_declaration and caps_8 (the sweep read
     them as this project's structure), rpcrt4.rs hex2bin (a hex-digit conversion named after Wine's table:
     `wine-informed` at most).
