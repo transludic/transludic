@@ -1,5 +1,6 @@
 //! shfolder.dll: the redistributable SHGetFolderPath of programs that ran on Windows 95/NT 4;
 //! both exports forward to shell32's.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 

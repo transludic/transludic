@@ -1,3 +1,4 @@
+// provenance-begin: wine-data/fact dlls/oleacc/oleacc.spec (export names, argument counts) (borderline: see plans/PROVENANCE_INVENTORY.md)
 //! Active Accessibility: not provided (statically linked MFC imports it).
 
 use runtime::Context;
@@ -18,3 +19,4 @@ pub fn CreateStdAccessibleObject(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, 
 pub fn LresultFromObject(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("oleacc!LresultFromObject", 0x0u32, a0, a1, a2)
 }
+// provenance-end

@@ -194,6 +194,7 @@ pub const PS_INPUTS: &str = "    let fc = vin.pos;
     let d3d_fog = vin.fog;
 ";
 
+// provenance-begin: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_fog_code, shader_glsl_texm3x2depth (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The tail of every pixel stage: fog and the alpha test on the color `c` (a var). The block at
 /// `pb` starts with (alpha reference, ...), the fog color and the fog parameters (start, end,
 /// density, 1 / (end - start)).
@@ -1158,6 +1159,7 @@ impl Gen<'_> {
         }
     }
 }
+// provenance-end
 
 /// The condition of predicate source `p`'s component for destination component `k`:
 /// `p0.<swizzle[k]>`, negated by the NOT modifier.

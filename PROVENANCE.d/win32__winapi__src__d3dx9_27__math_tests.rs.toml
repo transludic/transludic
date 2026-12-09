@@ -1,0 +1,12 @@
+# win32/winapi/src/d3dx9_27/math_tests.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dx9_27/math_tests.rs"
+class = "wine-data"
+scope = "file"
+functions = ["ulps", "wine_mat", "matrix_rotations", "matrix_projections", "planes", "quaternions", "project_fixture", "vectors", "project_unproject", "transform_coord_array", "float32_to_16", "fvf_vertex_size", "bounding_box_and_sphere"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/d3dx9_36/tests/math.c", "dlls/d3dx9_36/tests/math.c compare_float (line 35)", "dlls/d3dx9_36/tests/math.c D3DXMatrixTest (line 372) mat", "dlls/d3dx9_36/tests/math.c D3DXMatrixTest (lines 372-1430)", "dlls/d3dx9_36/tests/math.c D3DXPlaneTest (lines 1431-1533)", "dlls/d3dx9_36/tests/math.c D3DXQuaternionTest (lines 1534-1922)", "dlls/d3dx9_36/tests/math.c D3DXVector3Test (lines 2095-~2400)", "dlls/d3dx9_36/tests/math.c D3DXVector2Test/D3DXVector3Test (lines 1923-2400)"]
+introduced_by = ["ba26d71e"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

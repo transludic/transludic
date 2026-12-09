@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# provenance-file: wine-data/fact wine-12.0-rc1 include/*.h (GUIDs and interface names, generated)
 """gen_iids.py <wine source>/include > src/iids.rs: the COM interface and class ids games ask for
 (IID_*, CLSID_*), from Wine's headers and IDL files, as winapi's `iids::KNOWN` table.
 

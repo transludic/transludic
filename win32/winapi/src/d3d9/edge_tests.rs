@@ -12,6 +12,7 @@
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! D3D9 Reset, mode changes and surface sizes with degenerate values: a 0x0 back buffer (the
 //! window's size), 1x1, odd sizes, DXTn sizes that aren't whole blocks, and sizes whose bytes
@@ -409,6 +410,7 @@ fn fvf_to_declaration() {
     }
 }
 
+// provenance: wine-data dlls/d3d9/tests/device.c test_fvf_decl_management (lines 844-~905) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// SetFVF binds a declaration shared per FVF that the device owns (Wine's
 /// test_fvf_decl_management refcounts), GetFVF reports it, FVF 0 changes nothing.
 #[test]
@@ -629,6 +631,7 @@ fn lost_device_until_reset() {
     });
 }
 
+// provenance: wine-data dlls/d3d9/tests/device.c test_private_data (lines 8824-~8970) (LGPL-2.1-or-later)
 /// Private data as Wine's test_private_data: an IUnknown entry must be pointer-sized, holds a
 /// reference (released when freed, replaced, or with its resource), GetPrivateData reports the
 /// size, D3DERR_MOREDATA for a short buffer, D3DERR_NOTFOUND for a GUID never set (nothing

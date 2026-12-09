@@ -1,3 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// ffp_ps_key follows Wine (found by the provenance review, issue 628 follow-up); the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/wined3d/utils.c:
+//   Copyright 2002-2004 Jason Edmeades
+//   Copyright 2003-2004 Raphael Junqueira
+//   Copyright 2004 Christian Costa
+//   Copyright 2005 Oliver Stieber
+//   Copyright 2006-2008 Henri Verbeet
+//   Copyright 2007-2008 Stefan Dösinger for CodeWeavers
+//   Copyright 2009-2010 Henri Verbeet for CodeWeavers
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! The Direct3D 9 device's GL backend: GLES 3.0 natively (EGL, as opengl32's renderer) and
 //! WebGL2 in the browser (opengl32/remote.rs records the same calls for the page). It reuses
 //! opengl32's `Renderer` for the context, the frame framebuffer the window shows, and the
@@ -14,6 +28,7 @@
 //! - **Threads**: natively the EGL context is current on the thread that made the device; GL
 //!   work asked for on another thread (Hitman presents from a loading thread) is skipped and
 //!   counted.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use super::format::{self, GlFormat};
 use super::pipeline::{self, PipelineKey, ViewKey};
@@ -1784,6 +1799,7 @@ impl Backend {
         glsl::FragCommon { alpha_func, fog }
     }
 
+    // provenance: wine-port dlls/wined3d/utils.c is_invalid_op (lines 5496-5515) and wined3d_ffp_get_fs_settings (lines 6100-6180) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     pub(super) fn ffp_ps_key(st: &State) -> ffp::PsKey {
         let mut k = ffp::PsKey::default();
         let mut n = 0;
