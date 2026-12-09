@@ -268,8 +268,6 @@ d3d6/mod.rs::guest_str::slice-api::.copy_from_slice(s.as_bytes()) 1
 d3d6/mod.rs::guest_words::arith::4*words.len()asu32 1
 d3d6/mod.rs::guest_words::arith::a+4*iasu32 1
 d3d6/mod.rs::heap_alloc::slice::ctx.memory[a..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d6/mod.rs::lock_surface::arith::o.locks+=1 1
-d3d6/mod.rs::lock_surface::slice::ctx.memory[data..][..sliceasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d6/mod.rs::obj_addref::arith::*r+=1 1
 d3d6/mod.rs::surface_addref::arith::s.refs+=1 1
 d3d6/mod.rs::to_argb::arith::c*17 1
@@ -713,11 +711,6 @@ d3d9/mod.rs::level_count::div::o.children.len()asu32/faces 1
 d3d9/mod.rs::lock_box::div::bits+=front*slice+top/block*pitch+left/block*bytes 1
 d3d9/mod.rs::lock_box::div::left/block 1
 d3d9/mod.rs::lock_box::div::top/block 1
-d3d9/mod.rs::lock_rect::arith::o.locks+=1 1
-d3d9/mod.rs::lock_rect::div::bits+=top/block*pitch+left/block*bytes 1
-d3d9/mod.rs::lock_rect::div::left/block 1
-d3d9/mod.rs::lock_rect::div::top/block 1
-d3d9/mod.rs::lock_rect::index::RELOCKS[i] 1
 d3d9/mod.rs::memstat::arith::e.0+=1 1
 d3d9/mod.rs::memstat::arith::e.1+=o.sizeasu64 1
 d3d9/mod.rs::memstat::arith::e.2+=1 1
@@ -3691,7 +3684,6 @@ wsock32.rs::WSAStartup::arith::lpWSAData+392 1
 wsock32.rs::WSAStartup::arith::lpWSAData+4+iasu32 1
 wsock32.rs::WSAStartup::guest-mem::ctx.memory[lpWSAData..][..400] 1
 wsock32.rs::bind::arith::name+2 1
-wsock32.rs::gethostname::arith::name+iasu32 1
 wsock32.rs::getsockname::arith::name+2 1
 wsock32.rs::getsockname::arith::name+4 1
 wsock32.rs::getsockname::guest-mem::ctx.memory[name..][..16] 1
