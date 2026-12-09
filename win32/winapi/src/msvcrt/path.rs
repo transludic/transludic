@@ -1,0 +1,387 @@
+//! Paths and directories: _splitpath/_makepath, _fullpath, _access, _unlink, _rmdir, _chdir.
+//! Files are kernel32's (paths resolve as CreateFile's do); OS errors become errno and _doserrno
+//! as msvcrt maps them.
+
+use runtime::Context;
+
+use super::string::at;
+use super::{EINVAL, ERANGE, Tls, set_errno, tls};
+use crate::kernel32;
+
+/// msvcrt_set_errno: _doserrno gets the Win32 error, errno its C equivalent.
+// Wine: dlls/msvcrt/errno.c msvcrt_set_errno (the same table; anything else is EINVAL).
+pub(super) fn set_oserr(ctx: &mut Context, err: u32) {
+    let at = tls(ctx).wrapping_add(Tls::DOSERRNO);
+    ctx.memory.write::<u32>(at, err);
+    let e = match err {
+        5 | 65 | 82 | 132 | 167 | 83 | 16 | 108 | 158 | 12 | 32 | 33 => 13, // EACCES
+        2 | 18 | 161 | 53 | 15 | 67 | 206 | 3 => 2,                         // ENOENT
+        1117 => 5,                                                          // EIO
+        11 => 8,                                                            // ENOEXEC
+        6 => 9,                                                             // EBADF
+        14 | 9 | 1816 | 7 => 12,                                            // ENOMEM
+        170 => 16,                                                          // EBUSY
+        183 | 80 => 17,                                                     // EEXIST
+        1200 => 19,                                                         // ENODEV
+        4 => 24,                                                            // EMFILE
+        112 => 28,                                                          // ENOSPC
+        109 => 32,                                                          // EPIPE
+        1131 => 36,                                                         // EDEADLK
+        145 => 41,                                                          // ENOTEMPTY
+        10 => 7,                                                            // E2BIG
+        128 | 129 => 10,                                                    // ECHILD
+        89 | 164 | 215 => 11,                                               // EAGAIN
+        _ => EINVAL,
+    };
+    set_errno(ctx, e);
+}
+
+/// set_oserr for a host I/O error, through kernel32's Win32 error for it.
+fn set_ioerr(ctx: &mut Context, e: &std::io::Error) {
+    set_oserr(ctx, kernel32::io_error_code(e));
+}
+
+/// The text of a narrow or wide string at `s`, as bytes (wide characters above 0xff become '?').
+fn text(ctx: &Context, s: u32, wide: bool) -> Vec<u16> {
+    if wide {
+        ctx.memory.read_wstr(s).into_vec()
+    } else {
+        ctx.memory.read_cstr(s).iter().map(|&c| c as u16).collect()
+    }
+}
+
+/// Store `s` and a NUL as narrow or wide characters.
+fn put(ctx: &mut Context, dst: u32, s: &[u16], wide: bool) {
+    for (i, &c) in s.iter().chain(std::iter::once(&0)).enumerate() {
+        if wide {
+            ctx.memory.write::<u16>(at(dst, i.wrapping_mul(2)), c);
+        } else {
+            ctx.memory.write::<u8>(at(dst, i), c as u8);
+        }
+    }
+}
+
+/// _MAX_DRIVE, _MAX_DIR, _MAX_FNAME, _MAX_EXT.
+const MAX_DRIVE: usize = 3;
+const MAX_DIR: usize = 256;
+const MAX_FNAME: usize = 256;
+const MAX_EXT: usize = 256;
+
+/// _splitpath/_wsplitpath: the drive ("X:"), the directory up to its last slash, the name up to
+/// its last dot, and the extension from it. A part that doesn't fit its _MAX_ size empties
+/// every part (ERANGE).
+// Wine: dlls/msvcrt/dir.c _splitpath (_splitpath_s with the _MAX_ sizes; a NULL part has size 0
+// and isn't checked) and _wsplitpath_s. The narrow one skips a lead byte's trail when looking for
+// slashes, which the C locale (no lead bytes) never has.
+fn splitpath(ctx: &mut Context, wide: bool, path: u32, drv: u32, dir: u32, fname: u32, ext: u32) {
+    if path == 0 {
+        set_errno(ctx, EINVAL);
+        return;
+    }
+    let p = text(ctx, path, wide);
+    let (drive, rest): (&[u16], &[u16]) = match p.get(1) {
+        Some(&c) if c == b':' as u16 => p.split_at(2),
+        _ => (&[], &p[..]),
+    };
+    let slash = rest
+        .iter()
+        .rposition(|&c| c == b'/' as u16 || c == b'\\' as u16)
+        .map_or(0, |i| i.wrapping_add(1));
+    let (d, name) = rest.split_at_checked(slash).unwrap_or((&[], rest));
+    let dot = name
+        .iter()
+        .rposition(|&c| c == b'.' as u16)
+        .unwrap_or(name.len());
+    let (f, e) = name.split_at_checked(dot).unwrap_or((name, &[]));
+    // (Only the parts asked for are checked against their sizes.)
+    let fits = [
+        (drv, drive.len(), MAX_DRIVE),
+        (dir, d.len(), MAX_DIR),
+        (fname, f.len(), MAX_FNAME),
+        (ext, e.len(), MAX_EXT),
+    ]
+    .iter()
+    .all(|&(dst, len, max)| dst == 0 || len < max);
+    for (dst, part) in [(drv, drive), (dir, d), (fname, f), (ext, e)] {
+        if dst != 0 {
+            put(ctx, dst, if fits { part } else { &[] }, wide);
+        }
+    }
+    if !fits {
+        set_errno(ctx, ERANGE);
+    }
+}
+
+// Wine: dlls/msvcrt/dir.c _splitpath
+#[win32_derive::dllexport(cdecl)]
+pub fn _splitpath(ctx: &mut Context, path: u32, drv: u32, dir: u32, fname: u32, ext: u32) {
+    splitpath(ctx, false, path, drv, dir, fname, ext)
+}
+
+// Wine: dlls/msvcrt/dir.c _wsplitpath
+#[win32_derive::dllexport(cdecl)]
+pub fn _wsplitpath(ctx: &mut Context, path: u32, drv: u32, dir: u32, fname: u32, ext: u32) {
+    splitpath(ctx, true, path, drv, dir, fname, ext)
+}
+
+/// _makepath/_wmakepath: drive letter and ':', the directory with a '\\' added unless it ends in
+/// a slash, the name, then the extension with a '.' added unless it has one. Unchecked length,
+/// as msvcrt's.
+// Wine: dlls/msvcrt/dir.c _makepath and _wmakepath.
+fn makepath(ctx: &mut Context, wide: bool, path: u32, drive: u32, dir: u32, fname: u32, ext: u32) {
+    if path == 0 {
+        return;
+    }
+    let part = |ctx: &Context, s: u32| {
+        if s == 0 {
+            Vec::new()
+        } else {
+            text(ctx, s, wide)
+        }
+    };
+    let mut out: Vec<u16> = Vec::new();
+    if let Some(&d) = part(ctx, drive).first() {
+        out.push(d);
+        out.push(b':' as u16);
+    }
+    let d = part(ctx, dir);
+    if let Some(&last) = d.last() {
+        out.extend_from_slice(&d);
+        if last != b'/' as u16 && last != b'\\' as u16 {
+            out.push(b'\\' as u16);
+        }
+    }
+    out.extend(part(ctx, fname));
+    let e = part(ctx, ext);
+    if let Some(&first) = e.first() {
+        if first != b'.' as u16 {
+            out.push(b'.' as u16);
+        }
+        out.extend_from_slice(&e);
+    }
+    put(ctx, path, &out, wide);
+}
+
+// Wine: dlls/msvcrt/dir.c _makepath
+#[win32_derive::dllexport(cdecl)]
+pub fn _makepath(ctx: &mut Context, path: u32, drive: u32, dir: u32, fname: u32, ext: u32) {
+    makepath(ctx, false, path, drive, dir, fname, ext)
+}
+
+// Wine: dlls/msvcrt/dir.c _wmakepath
+#[win32_derive::dllexport(cdecl)]
+pub fn _wmakepath(ctx: &mut Context, path: u32, drive: u32, dir: u32, fname: u32, ext: u32) {
+    makepath(ctx, true, path, drive, dir, fname, ext)
+}
+
+/// MAX_PATH: the size _fullpath allocates for a NULL buffer.
+const MAX_PATH: u32 = 260;
+
+/// _fullpath/_wfullpath: GetFullPathName into `buf` (`size` characters), or a malloc'ed
+/// buffer when `buf` is NULL; an empty or NULL path is the current directory.
+// Wine: dlls/msvcrt/dir.c _wfullpath: an empty path is _wgetcwd(buf, size) (ERANGE when the
+// directory and its NUL don't fit); NULL buf mallocs MAX_PATH; size < 4 is ERANGE; a result
+// GetFullPathNameW can't fit is NULL with errno untouched. _fullpath instead resolves into a
+// MAX_PATH wide buffer, then: NULL buf is a strdup of the result, and a result whose length with
+// its NUL is over `size` is NULL with ERANGE.
+fn fullpath(ctx: &mut Context, wide: bool, buf: u32, rel: u32, size: u32) -> u32 {
+    let rel_text = if rel == 0 {
+        Vec::new()
+    } else {
+        text(ctx, rel, wide)
+    };
+    let full: Vec<u16> = if rel_text.is_empty() {
+        kernel32::current_dir_win().bytes().map(u16::from).collect()
+    } else {
+        kernel32::full_path(&String::from_utf16_lossy(&rel_text))
+            .encode_utf16()
+            .collect()
+    };
+    let needed = u32::try_from(full.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(1);
+    if !wide {
+        // _fullpath resolves into abs_pathW[MAX_PATH] first: a longer result is NULL there
+        // (GetFullPathNameW doesn't fit, errno untouched), whatever the caller's buffer.
+        if !rel_text.is_empty() && needed > MAX_PATH {
+            return 0;
+        }
+        if buf == 0 {
+            let p = super::heap::alloc(ctx, needed);
+            if p != 0 {
+                put(ctx, p, &full, false);
+            }
+            return p;
+        }
+        if needed > size {
+            set_errno(ctx, ERANGE);
+            return 0;
+        }
+        put(ctx, buf, &full, false);
+        return buf;
+    }
+    if rel_text.is_empty() {
+        // _wgetcwd(buf, size): NULL buf is a copy of the directory's own length.
+        let (dst, room) = if buf == 0 {
+            (super::heap::alloc(ctx, needed.saturating_mul(2)), needed)
+        } else {
+            (buf, size)
+        };
+        if dst == 0 {
+            return 0;
+        }
+        if needed > room {
+            set_errno(ctx, ERANGE);
+            return 0;
+        }
+        put(ctx, dst, &full, true);
+        return dst;
+    }
+    let (dst, size) = if buf == 0 {
+        let p = super::heap::alloc(ctx, MAX_PATH.wrapping_mul(2));
+        if p == 0 {
+            return 0;
+        }
+        (p, MAX_PATH)
+    } else {
+        (buf, size)
+    };
+    if size < 4 || needed > size {
+        if buf == 0 {
+            super::heap::release(ctx, dst);
+        }
+        if size < 4 {
+            set_errno(ctx, ERANGE);
+        }
+        return 0;
+    }
+    put(ctx, dst, &full, true);
+    dst
+}
+
+// Wine: dlls/msvcrt/dir.c _fullpath
+#[win32_derive::dllexport(cdecl)]
+pub fn _fullpath(ctx: &mut Context, buf: u32, rel: u32, size: u32) -> u32 {
+    fullpath(ctx, false, buf, rel, size)
+}
+
+// Wine: dlls/msvcrt/dir.c _wfullpath
+#[win32_derive::dllexport(cdecl)]
+pub fn _wfullpath(ctx: &mut Context, buf: u32, rel: u32, size: u32) -> u32 {
+    fullpath(ctx, true, buf, rel, size)
+}
+
+fn path_of(ctx: &Context, s: u32, wide: bool) -> String {
+    String::from_utf16_lossy(&text(ctx, s, wide))
+}
+
+/// _access/_waccess: 0 if the file or directory exists (mode 0, 2 write, 4 read, 6 both), -1
+/// with errno ENOENT if not. Files carry no read-only attribute here (kernel32's
+/// GetFileAttributes has none), so W_OK always passes, as it does for any writable file.
+// Wine: dlls/msvcrt/file.c _waccess: GetFileAttributesW; INVALID_FILE_ATTRIBUTES is
+// msvcrt_set_errno(GetLastError()); a read-only file refuses W_OK (EACCES).
+fn access(ctx: &mut Context, wide: bool, path: u32, _mode: i32) -> i32 {
+    if path == 0 {
+        set_oserr(ctx, 2);
+        return -1;
+    }
+    let p = kernel32::resolve_path(&path_of(ctx, path, wide));
+    if host::fs::exists(&p) {
+        return 0;
+    }
+    // GetFileAttributes' error: the file's (ERROR_FILE_NOT_FOUND) when its directory exists, else
+    // the path's (ERROR_PATH_NOT_FOUND).
+    let dir_exists = p.parent().is_none_or(host::fs::is_dir);
+    set_oserr(ctx, if dir_exists { 2 } else { 3 });
+    -1
+}
+
+// Wine: dlls/msvcrt/file.c _access
+#[win32_derive::dllexport(cdecl)]
+pub fn _access(ctx: &mut Context, path: u32, mode: i32) -> i32 {
+    access(ctx, false, path, mode)
+}
+
+// Wine: dlls/msvcrt/file.c _waccess
+#[win32_derive::dllexport(cdecl)]
+pub fn _waccess(ctx: &mut Context, path: u32, mode: i32) -> i32 {
+    access(ctx, true, path, mode)
+}
+
+/// Run a host file-system operation on the path at `path`: 0, or -1 with errno.
+fn fs_op(
+    ctx: &mut Context,
+    wide: bool,
+    path: u32,
+    op: fn(&std::path::Path) -> std::io::Result<()>,
+) -> i32 {
+    if path == 0 {
+        set_oserr(ctx, 2);
+        return -1;
+    }
+    let p = kernel32::resolve_path(&path_of(ctx, path, wide));
+    match op(&p) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_ioerr(ctx, &e);
+            -1
+        }
+    }
+}
+
+/// Deletes a file.
+// Wine: dlls/msvcrt/file.c _wunlink: DeleteFileW, else msvcrt_set_errno(GetLastError()) (a
+// directory is ERROR_ACCESS_DENIED: EACCES).
+#[win32_derive::dllexport(cdecl)]
+pub fn _unlink(ctx: &mut Context, path: u32) -> i32 {
+    fs_op(ctx, false, path, |p| {
+        if host::fs::is_dir(p) {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            host::fs::remove_file(p)
+        }
+    })
+}
+
+// Wine: dlls/msvcrt/file.c _wunlink
+#[win32_derive::dllexport(cdecl)]
+pub fn _wunlink(ctx: &mut Context, path: u32) -> i32 {
+    fs_op(ctx, true, path, |p| {
+        if host::fs::is_dir(p) {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            host::fs::remove_file(p)
+        }
+    })
+}
+
+/// Removes an empty directory.
+// Wine: dlls/msvcrt/dir.c _rmdir/_wrmdir: RemoveDirectoryW, else msvcrt_set_errno(GetLastError()).
+#[win32_derive::dllexport(cdecl)]
+pub fn _rmdir(ctx: &mut Context, path: u32) -> i32 {
+    fs_op(ctx, false, path, host::fs::remove_dir)
+}
+
+/// Changes the current directory.
+// Wine: dlls/msvcrt/dir.c _chdir/_wchdir: SetCurrentDirectoryW; on failure
+// msvcrt_set_errno(GetLastError()), and ERROR_INVALID_NAME becomes ENOENT.
+#[win32_derive::dllexport(cdecl)]
+pub fn _chdir(ctx: &mut Context, path: u32) -> i32 {
+    if path == 0 {
+        set_oserr(ctx, 0); // Wine: msvcrt_set_errno(newdir ? GetLastError() : 0): EINVAL
+        return -1;
+    }
+    let name = path_of(ctx, path, false);
+    let p = kernel32::resolve_real(&name);
+    if !host::fs::is_dir(&p) {
+        set_oserr(ctx, 2);
+        return -1;
+    }
+    match host::fs::set_current_dir(&p) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_ioerr(ctx, &e);
+            -1
+        }
+    }
+}

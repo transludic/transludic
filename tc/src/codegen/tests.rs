@@ -413,3 +413,85 @@ fn real_mode_interrupt_flag() {
         "{popfd}"
     );
 }
+
+/// gen_init of a layout DLL whose image is one header page and one section at 0x10000.
+fn gen_init_dll(tls: bool) -> (String, Option<Vec<u8>>) {
+    use crate::memory::Memory;
+    let base = 0x10000u32;
+    let mut mem = Memory::default();
+    mem.reserve("dll header".into(), base, 0x1000);
+    mem.reserve("dll .text".into(), base + 0x1000, 0x1000);
+    mem.write(base + 0x3c, 0x80u32);
+    mem.write(base + 0x80, 0x4550u32);
+    if tls {
+        mem.write(base + 0x80 + 24 + 96 + 9 * 8, base + 0x1800);
+    }
+    mem.write_bytes(base + 0x1000, &[0xc3, 0x90, 0x90]);
+    let module = |stem: &str, base: u32| crate::layout::LayoutModule {
+        file: format!("{stem}.dll"),
+        win_path: format!("C:\\{stem}.dll"),
+        stem: stem.into(),
+        base,
+        size: 0x2000,
+        exports: Default::default(),
+        ordinals: Default::default(),
+        imports: Vec::new(),
+        smc: false,
+    };
+    let layout = crate::layout::Layout {
+        modules: vec![module("exe", 0x400000), module("dll", base)],
+        bits: 32,
+        builtins: Default::default(),
+        layer: Default::default(),
+    };
+    let state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            image_base: base,
+            is_dll: true,
+            ..Default::default()
+        }),
+        mem,
+        layout: Some((layout, 1)),
+        ..Default::default()
+    };
+    let dir = std::env::temp_dir().join(format!("tc-split-image-{}-{tls}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cg = CodeGen::new(&state, false, false, false);
+    cg.gen_init(dir.to_str().unwrap()).unwrap();
+    let img = std::fs::read(dir.join("data/split.img")).ok();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (cg.buf.clone(), img)
+}
+
+#[test]
+fn split_image_init() {
+    let (text, img) = gen_init_dll(false);
+    // Each copy happens only without the feature; with it, the sections are registered for
+    // the loader, and their bytes are data/split.img in the same order.
+    assert_eq!(
+        text.matches("#[cfg(not(feature = \"split_image\"))]")
+            .count(),
+        2,
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "#[cfg(feature = \"split_image\")]\nruntime::split_image(0x10000, &[(0x10000, 0x1000),(0x11000, 0x1000),]);"
+        ),
+        "{text}"
+    );
+    let img = img.expect("data/split.img");
+    assert_eq!(img.len(), 0x2000);
+    assert_eq!(&img[0x80..0x84], b"PE\0\0");
+    assert_eq!(&img[0x1000..0x1003], &[0xc3, 0x90, 0x90]);
+    // A DLL with a TLS directory can't be split: the feature is a compile error, and the
+    // copies are unconditional.
+    let (text, img) = gen_init_dll(true);
+    assert!(img.is_none());
+    assert!(!text.contains("not(feature = \"split_image\")"), "{text}");
+    assert!(
+        text.contains("compile_error!(\"split_image: this DLL has a TLS directory"),
+        "{text}"
+    );
+}
