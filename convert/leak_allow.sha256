@@ -26,3 +26,29 @@ d9760d23d4471780613645318b404ffa27dc50bad3c7ee336404af93e25eb587  out/threadsf/d
 e202a7fea68494e0f4d3497aef31ca7a5a7cfa324d93a53837df2beb44db2208  out/zig_hello/data/00400000.raw
 baf705e14e2f584dd1fdb7a405c7f40ab757e593ea3ac7653281f444197535ff  win32/tests/exthello/exthello.exe
 099c8804617111d5c26e1a5344b3a717a086ee4b1590e81eb4b9a78acb00315a  win32/tests/gl4test/gl4test.exe
+
+# The project's own program directories under out/ (the upstream test programs' translations):
+# any other out/<name>/ is refused (a recipe's translation, from this repository or not).
+dir out/basicdd/
+dir out/bench/
+dir out/benchfn/
+dir out/benchfnt/
+dir out/chillin/
+dir out/chillin-unpack/
+dir out/dos/
+dir out/gl4test/
+dir out/hello6/
+dir out/interp/
+dir out/mine/
+dir out/mofo/
+dir out/mofo-unpack/
+dir out/pathsb/
+dir out/pathsf/
+dir out/pathsft/
+dir out/sbaitso/
+dir out/thread/
+dir out/threadsf/
+dir out/toy/
+dir out/winapi/
+dir out/winpin/
+dir out/zig_hello/

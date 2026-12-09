@@ -360,6 +360,9 @@ class Gate(unittest.TestCase):
                 changes(lambda: put(os.path.join(rdir, "imports.accepted"), b"gpa:X  # why\n"), "the recipe's accepted keys")
                 changes(lambda: put(os.path.join(rdir, "imports.observed"), b"gpa:Y\n"), "the recipe's observed keys")
                 changes(lambda: put(os.path.join(rdir, "g.entries"), b"401000\n"), "an entries file")
+                os.makedirs(os.path.join(rdir, "keys"))
+                r["translate"]["accepted"] = "keys/accepted.txt"
+                changes(lambda: put(os.path.join(rdir, "keys", "accepted.txt"), b"gpa:Z  # why\n"), "accepted keys in a subdirectory")
                 changes(lambda: put(os.path.join(rdir, "x.layer"), b"module k winapi::k\n"), "a layer file")
                 changes(lambda: r["translate"].__setitem__("env", {"TC_HOOK": "0x401000"}), "translate.env")
                 changes(lambda: put(os.path.join(work, "c", "G.EXE"), b"MZ two"), "a staged module")
@@ -396,6 +399,26 @@ class Gate(unittest.TestCase):
             self.assertEqual(open(os.path.join(work, "gate", "imports.accepted")).read(), "gpa:X  # why\n")
             self.assertNotIn("IMPORT_GATE", calls[0])
             self.assertEqual(calls[0]["GATE_FRESH"], "1")
+
+
+class Package(unittest.TestCase):
+    def test_pending_keys_refuse_packaging_unless_allowed(self):
+        with tempfile.TemporaryDirectory() as root:
+            work = os.path.join(root, "work")
+            for d in ("page", "exe/t_prog", "gate", "c/GAME"):
+                os.makedirs(os.path.join(work, d))
+            with open(os.path.join(work, "page", "index.html"), "w") as f:
+                f.write("<html></html>")
+            for n in ("t_prog_bg.wasm", "t_prog.js"):
+                with open(os.path.join(work, "exe", "t_prog", n), "wb") as f:
+                    f.write(b"x")
+            with open(os.path.join(work, "gate", "imports.pending"), "w") as f:
+                f.write("# header\nkernel32!Foo\n")
+            r = plain_recipe()
+            with self.assertRaises(SystemExit):
+                convert.stage_package(r, work)
+            convert.stage_package(r, work, allow_pending=True)
+            self.assertTrue(os.path.isfile(os.path.join(work, "site", "data", "t-index.json")))
 
 
 class RecipeFiles(unittest.TestCase):
@@ -441,6 +464,34 @@ class RecipeFiles(unittest.TestCase):
             os.symlink(rdir, os.path.join(root, "linked"))
             with self.assertRaises(SystemExit):
                 convert.load_recipe(os.path.join(root, "linked"))
+
+    def test_recipe_under_a_linked_parent(self):
+        """Links above the recipe's directory are the machine's (FreeBSD's /home, macOS's /tmp)."""
+        with tempfile.TemporaryDirectory() as root:
+            real = os.path.join(root, "real")
+            os.makedirs(real)
+            rdir = self.recipe(real, "exe_base 0x400000\nlayer g.layer\nC:\\G.EXE\n")
+            with open(os.path.join(rdir, "g.layer"), "w") as f:
+                f.write("module k winapi::k\n")
+            os.symlink(real, os.path.join(root, "home"))
+            r = convert.load_recipe(os.path.join(root, "home", "recipe"))
+            work = os.path.join(root, "home", "work")
+            os.makedirs(work)
+            convert.layout_for(r, work)
+            self.assertTrue(convert.recipe_file(r, "g.layer", "layer"))
+
+    def test_under_a_linked_tmpdir(self):
+        """The file-handling tests again, with TMPDIR itself behind a symbolic link."""
+        if os.environ.get("CONVERT_TEST_LINKED_TMP"):
+            self.skipTest("already the linked run")
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "real"))
+            os.symlink(os.path.join(root, "real"), os.path.join(root, "tmp"))
+            env = dict(os.environ, TMPDIR=os.path.join(root, "tmp"), CONVERT_TEST_LINKED_TMP="1")
+            r = subprocess.run([sys.executable, "-m", "unittest", "test_convert.Stages", "test_convert.RecipeFiles",
+                                "test_convert.Win32Translate", "test_convert.Gate"],
+                               cwd=HERE, env=env, capture_output=True, text=True, timeout=300)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
 
     def test_work_directory_must_be_new_or_ours(self):
         with tempfile.TemporaryDirectory() as root:

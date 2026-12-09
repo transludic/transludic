@@ -75,14 +75,28 @@ convert.py writes a `.gitignore` into it, so git ignores it wherever it is, and 
 crates under `out/<recipe id>/` get one too. That only keeps them out of `git add`: a forced add, a
 copy, or an archive of the folder still carries the game. `convert/leak_check.py` refuses what it
 can recognise:
-- anything in a directory named `utsushi-work`, and anything under `out/<recipe id>/`;
-- files a recipe lists by hash, also inside zip, tar and compressed files, and when embedded as
-  byte arrays, base64 or hex in source files;
-- WebAssembly modules and executables, and files with common game-data extensions.
+- anything in a directory named `utsushi-work`, and anything under an `out/` directory that isn't
+  one of the project's own programs (`convert/leak_allow.sha256` lists them);
+- files a recipe in this repository lists by hash, also inside zip, tar, gzip, bzip2 and xz
+  files nested up to 4 deep, and when embedded in source files as byte arrays, `\x` escapes,
+  base64 (also wrapped over lines) or hex (also `0x`-prefixed);
+- WebAssembly modules and executables (but the project's own, pinned by path and hash), files with
+  common game-data extensions, and symbolic links.
 
-A work directory given another name with `--work`, or game data in a form it doesn't recognise,
-is not caught. Give a work directory of another name a place outside the repository, and keep
-every work directory out of anything you publish.
+### Limits of the leak check
+
+It is a safety net, not a guarantee. It does not catch:
+- a work directory given another name with `--work` and placed inside the repository;
+- a game's file that no recipe in this repository lists by hash, unless its form gives it away
+  (an executable, a wasm module, a game-data extension);
+- a file changed in any way, or cut into pieces, since it matches whole files by hash;
+- 7z, zstd, lzma-alone and RAR archives, encrypted zip members, and nesting deeper than 4;
+- data embedded in forms other than those above (e.g. base64 split across string fragments of
+  different lengths, or other encodings);
+- Git LFS pointers, whose content is stored outside the repository.
+
+Give a work directory of another name a place outside the repository, and keep every work
+directory out of anything you publish.
 
 The end of a successful run looks like this:
 
@@ -163,6 +177,11 @@ and read a recipe before running it.
   lists them with the call chain that reaches each. Either implement them (in `win32/winapi`, checked
   against Wine's behaviour), or, after reading the call path, accept each in the recipe's
   `imports.accepted` with a `# why`.
+- **`package` refuses: import-gate keys are still pending.** A Windows program's first conversion
+  may let through functions that are reached only in theory (through a function pointer) as
+  *pending*. They must be resolved like any other key before the result counts. To try the game on
+  your own machine anyway, add `--allow-pending`: the site is built with a warning, and the game
+  may stop when it reaches one of them.
 - **The game stops in the browser:** the page's console shows `THESEUS_FAIL` lines with the reason.
 
 To check the tooling itself, run `convert/check.sh`. It needs no game files.

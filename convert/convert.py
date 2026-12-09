@@ -89,16 +89,17 @@ def run(cmd, cwd=REPO, env=None, check=True):
     return r.returncode
 
 
-def no_symlinks(path, what):
-    """Refuse a path any of whose components is a symbolic link (a recipe's files are read as they
-    are in its directory; a link could point anywhere on the machine)."""
-    p = os.path.abspath(path)
-    while True:
+def no_symlinks(path, top, what):
+    """Refuse a path with a symbolic link among its components below top (the recipe's directory:
+    a link there could point anywhere on the machine). Links above top are the machine's own
+    layout (FreeBSD's /home, macOS's /tmp and /var) and are fine."""
+    p, top = os.path.abspath(path), os.path.abspath(top)
+    while p != top:
         if os.path.islink(p):
-            die(f"{what}: {p} is a symbolic link: recipes may not contain or be links")
+            die(f"{what}: {p} is a symbolic link: recipes may not contain links")
         parent = os.path.dirname(p)
         if parent == p:
-            return
+            die(f"{what}: {path} isn't inside the recipe's directory {top}")
         p = parent
 
 
@@ -108,7 +109,7 @@ def recipe_file(r, rel, what):
     p = os.path.join(r["_dir"], *rel_parts(rel, what))
     if not os.path.lexists(p):
         return None
-    no_symlinks(p, what)
+    no_symlinks(p, r["_dir"], what)
     if os.path.commonpath([os.path.realpath(p), os.path.realpath(r["_dir"])]) != os.path.realpath(r["_dir"]):
         die(f"{what}: {rel!r} is outside the recipe's directory")
     return p if os.path.isfile(p) else None
@@ -660,8 +661,11 @@ def gate_inputs(r, work):
     layout = layout_for(r, work)
     add("layout", read(layout))
     for n in sorted(os.listdir(r["_dir"])):
-        if n.endswith((".layer", ".entries")) or n in (t.get("accepted", "imports.accepted"), "imports.pending", "imports.observed"):
+        if n.endswith((".layer", ".entries")):
             add("recipe:" + n, read(recipe_file(r, n, "recipe file")))
+    # The keys, by their recipe-relative paths (translate.accepted may name a subdirectory).
+    for rel in (t.get("accepted", "imports.accepted"), "imports.pending", "imports.observed"):
+        add("keys:" + rel, read(recipe_file(r, rel, "gate keys")))
     if not recipe_file(r, "imports.pending", "gate keys"):
         add("work:imports.pending", read(os.path.join(work, "gate", "imports.pending")))
     for line in open(layout):
@@ -794,7 +798,7 @@ personal use of the person who owns the game.</p>
         f.write(page)
 
 
-def stage_package(r, work):
+def stage_package(r, work, allow_pending=False):
     prog = prog_name(r)
     page, site = os.path.join(work, "page"), os.path.join(work, "site")
     if not os.path.isfile(os.path.join(page, "index.html")):
@@ -808,10 +812,12 @@ def stage_package(r, work):
     pending = os.path.join(work, "gate", "imports.pending")
     if os.path.isfile(pending):
         keys = [l.split("#")[0].strip() for l in open(pending) if l.split("#")[0].strip()]
+        if keys and not allow_pending:
+            die(f"{len(keys)} import-gate keys are still pending ({pending}): resolve each (implement it, or accept it in "
+                "the recipe's imports.accepted with a why), or package anyway for a try on this machine with --allow-pending")
         if keys:
-            print(f"WARNING: {len(keys)} import-gate keys are still pending ({pending}): fine for trying it out on this "
-                  "machine; resolve each (implement it, or accept it in the recipe's imports.accepted with a why) before "
-                  "calling the recipe tested")
+            print(f"WARNING: --allow-pending: {len(keys)} import-gate keys are still pending ({pending}); the game may stop "
+                  "at a function that isn't implemented. Don't call the recipe tested until none are left.")
     # The landing page: only this game's card.
     index = open(os.path.join(site, "index.html")).read()
     index = re.sub(r'\s*<section class="game" data-prog="(?!%s")[^"]+">.*?</section>' % prog, "", index, flags=re.S)
@@ -858,6 +864,8 @@ def main():
     ap.add_argument("--work", help="the work directory (default: $UTSUSHI_WORK/<recipe id>, UTSUSHI_WORK default ./utsushi-work)")
     ap.add_argument("--from", dest="start", choices=STAGES, default=STAGES[0])
     ap.add_argument("--to", dest="end", choices=STAGES, default=STAGES[-1])
+    ap.add_argument("--allow-pending", action="store_true",
+                    help="package even with import-gate keys still pending (a warning, not an error; for a try on this machine)")
     ap.add_argument("--fetch", action="store_true",
                     help="download the installer from the recipe's official source (instead of giving its path)")
     a = ap.parse_args()
@@ -875,7 +883,7 @@ def main():
              "stage": lambda: stage_tree(r, work), "tc": lambda: stage_tc(r, work),
              "translate": lambda: stage_translate(r, work), "gate": lambda: stage_gate(r, work),
              "wasm": lambda: stage_wasm(r, work), "page": lambda: stage_page(r, work),
-             "package": lambda: stage_package(r, work)}
+             "package": lambda: stage_package(r, work, a.allow_pending)}
     for s in STAGES[STAGES.index(a.start): STAGES.index(a.end) + 1]:
         say(s)
         steps[s]()

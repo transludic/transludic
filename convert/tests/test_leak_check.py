@@ -82,6 +82,14 @@ PLANTS = [
     ("web/blob.ts", "export const B = \"" + base64.b64encode(WASM).decode() + "\";\n", "game"),
     ("web/blob2.ts", "export const B = \"" + base64.b64encode(GAME_BYTES).decode() + "\";\n", "game"),
     ("src/esc.rs", "const Z: &[u8] = b\"" + "".join(f"\\x{b:02x}" for b in zip_of({"GAME.DAT": GAME_BYTES})) + "\";\n", "game"),
+    # Base64 wrapped at 76 columns, as quoted and concatenated lines; a 0x-prefixed hex run.
+    ("web/wrapped.ts", "export const B =\n" + "".join(f'  "{base64.b64encode(WASM * 4).decode()[i:i + 76]}" +\n'
+                                                       for i in range(0, len(base64.b64encode(WASM * 4)), 76)) + '  "";\n', "game"),
+    ("src/hex.rs", "const H: &str = \"0x" + (WASM * 3).hex() + "\";\n", "game"),
+    # A recipe's translation from outside the repository: an out/ directory that isn't the project's own.
+    ("out/some-other-game/prog/src/lib.rs", "fn main() {}\n", "game"),
+    # A game's file at an allow-listed path: the allow-list never covers a recipe-listed hash.
+    ("out/winapi/data/00400000.raw", GAME_BYTES, "game"),
     # An executable image under a path the old allow-list took by its shape alone.
     ("out/prog/data/00400000.raw", b"MZ\x90\x00" + b"\0" * 64, "game"),
     ("win32/tests/thing/thing.exe", b"MZ\x90\x00" + b"\0" * 64, "game"),
@@ -153,10 +161,10 @@ class LeakCheck(unittest.TestCase):
                                               "Paths like /home/me/games are placeholders. Mail noreply@example.com.\n")
             write(root, "convert/ok.py", "# plain words only\n")
             write(root, "engine/old.rs", "// an older comment: the " + FAKE_WORD + " tool, see issue " + "12\n")
-            write(root, "out/prog/data/00400000.raw", b"tc's image of a test program")
+            write(root, "out/winapi/data/00400000.raw", b"tc's image of a test program")
             write(root, "engine/table.rs", rust_array(bytes(range(200))))
             r = self.run_check(root, ["recipes/x/recipe.toml", "docs/CONVERTING.md", "convert/ok.py", "engine/old.rs",
-                                      "out/prog/data/00400000.raw", "engine/table.rs"])
+                                      "out/winapi/data/00400000.raw", "engine/table.rs"])
             self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_recipe_hashes_in_any_form(self):

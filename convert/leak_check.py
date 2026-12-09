@@ -118,7 +118,10 @@ NEST_BYTES = 1 << 30
 BYTE_RUN_RE = re.compile(r"(?:(?:0[xX][0-9a-fA-F]{1,2}|\d{1,3})(?:u8)?\s*,\s*){63,}(?:0[xX][0-9a-fA-F]{1,2}|\d{1,3})")
 ESC_RUN_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){64,}")
 B64_RUN_RE = re.compile(r"[A-Za-z0-9+/]{44,}={0,2}")
-HEX_RUN_RE = re.compile(r"\b[0-9a-fA-F]{256,}\b")
+HEX_RUN_RE = re.compile(r"(?:\b|(?<=0[xX]))[0-9a-fA-F]{256,}\b")
+# Base64 wrapped over lines (76 columns, quoted and concatenated): consecutive lines whose only
+# long token is base64 are joined before decoding.
+B64_LINE_RE = re.compile(r"[A-Za-z0-9+/]{40,}={0,2}")
 HOST_RE = re.compile(r"\b(127\.0\.0\.1|localhost|0\.0\.0\.0):(?!(8080|8000)\b)\d{2,5}\b|\b192\.168\.\d{1,3}\.\d{1,3}\b|\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")
 WORDING = [
     ("session link", re.compile(r"\bsession_[0-9A-Za-z]{12,}|/code/sess[i]on", re.I)),
@@ -171,10 +174,22 @@ def load_allow(path=ALLOW_FILE):
     if os.path.isfile(path):
         for line in open(path):
             line = line.split("#")[0].strip()
-            if line:
+            if line and not line.startswith("dir "):
                 h, rel = line.split(None, 1)
                 allow[rel.strip()] = h.lower()
     return allow
+
+
+def load_out_dirs(path=ALLOW_FILE):
+    """The project's own program directories under out/ ("dir out/<name>/" lines), or None when
+    the file lists none (then out/ isn't restricted)."""
+    dirs = set()
+    if os.path.isfile(path):
+        for line in open(path):
+            f = line.split("#")[0].split()
+            if len(f) == 2 and f[0] == "dir" and f[1].startswith("out/"):
+                dirs.add(f[1].strip("/").split("/")[1])
+    return dirs or None
 
 
 def nested(body, depth=0, budget=None):
@@ -235,6 +250,20 @@ def embedded(text):
             yield "base64", base64.b64decode(v + "=" * (-len(v) % 4), validate=True)
         except (binascii.Error, ValueError):
             pass
+    run = []
+    for line in text.splitlines() + [""]:
+        toks = B64_LINE_RE.findall(line)
+        if len(toks) == 1:
+            run.append(toks[0])
+            if not toks[0].endswith("="):
+                continue
+        if len(run) > 1:
+            v = "".join(run)
+            try:
+                yield "wrapped base64", base64.b64decode(v + "=" * (-len(v) % 4), validate=True)
+            except (binascii.Error, ValueError):
+                pass
+        run = []
     for m in HEX_RUN_RE.finditer(text):
         if len(m.group(0)) % 2 == 0:
             yield "hex", bytes.fromhex(m.group(0))
@@ -272,7 +301,10 @@ def marked_dir(root, rel, cache):
 def check(root, files, prefixes, deny, report=False, private=PRIVATE_SHA256, allow=None):
     findings, baseline = [], {}
     games, ids = recipe_hashes(root, files)
-    allow = load_allow() if allow is None else allow
+    if allow is None:
+        allow, out_dirs = load_allow(), load_out_dirs()
+    else:
+        out_dirs = None
     marks = {}
     for rel in files:
         path = os.path.join(root, rel)
@@ -283,6 +315,11 @@ def check(root, files, prefixes, deny, report=False, private=PRIVATE_SHA256, all
             findings.append((rel, "game", f"inside a {WORK_DIR_NAME}/ directory (a convert.py work directory)"))
         if len(parts) > 2 and parts[0] == "out" and parts[1] in ids:
             findings.append((rel, "game", f"inside out/{parts[1]}/ (a recipe's translated game code)"))
+        elif len(parts) > 2 and parts[0] == "out" and out_dirs is not None and parts[1] not in out_dirs:
+            # A recipe from outside the repository translates into out/<its id>/ too: any out/
+            # directory that isn't one of the project's own programs is refused.
+            findings.append((rel, "game", f"inside out/{parts[1]}/, which isn't one of the project's own programs "
+                                          f"(convert/leak_allow.sha256 'dir' lines)"))
         if os.path.islink(path):
             findings.append((rel, "game", "a symbolic link (not allowed in the repository: it could point at anything)"))
             continue
@@ -294,10 +331,13 @@ def check(root, files, prefixes, deny, report=False, private=PRIVATE_SHA256, all
         if any(fnmatch.fnmatch(name, p) for p in SECRET_NAMES):
             findings.append((rel, "secret", f"a credentials file name ({name})"))
         h = hashlib.sha256(body).hexdigest()
+        # An allow-listed file (the project's own executable, at its path with its hash) is let off
+        # the executable and extension rules only: never a recipe-listed hash or what's inside it.
         allowed = allow.get(rel) == h
-        why = game_content(body, games)
-        if why and not allowed:
-            findings.append((rel, "game", why))
+        if h in games:
+            findings.append((rel, "game", game_content(body, games)))
+        elif not allowed and game_content(body, games):
+            findings.append((rel, "game", game_content(body, games)))
         if GAME_EXT.search(rel) and not allowed:
             findings.append((rel, "game", "a game data file extension"))
         # Inside archives and compressed files, at any depth.
@@ -314,7 +354,7 @@ def check(root, files, prefixes, deny, report=False, private=PRIVATE_SHA256, all
             findings.append((rel, "game", f"inside a convert.py work or translation directory ({m})"))
         binary = b"\0" in body[:8192]
         # Data embedded in text (byte arrays, escapes, base64, hex), decoded, and inside that.
-        if not binary and not allowed:
+        if not binary:
             text = body.decode("utf-8", "replace")
             for label, data in embedded(text):
                 why = game_content(data, games)
