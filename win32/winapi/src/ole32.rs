@@ -366,6 +366,13 @@ mod tests {
                             crate::dplayx::IDirectPlayLobby3::EXPORTS,
                             crate::dplayx::IDirectPlayLobby3A::EXPORTS,
                         ],
+                        "ddraw" => &[
+                            crate::ddraw::IDirectDraw::EXPORTS,
+                            crate::ddraw::IDirectDraw2::EXPORTS,
+                            crate::ddraw::IDirectDraw4::EXPORTS,
+                            crate::ddraw::IDirectDraw7::EXPORTS,
+                            crate::ddraw::IDirectDrawClipper::EXPORTS,
+                        ],
                         _ => panic!("{dll}: add its interfaces to this test"),
                     }
                 };

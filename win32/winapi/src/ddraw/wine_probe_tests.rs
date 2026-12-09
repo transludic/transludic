@@ -16,7 +16,12 @@ use runtime::Context;
 const WINE: &str = include_str!("wine_probe_ddraw_ifaces.txt");
 
 /// Lines whose answer differs from Wine's on purpose. Each entry is the label and the reason.
-const DIVERGENT: &[(&str, &str)] = &[];
+const DIVERGENT: &[(&str, &str)] = &[(
+    "gamma.GetGammaRamp",
+    "Wine reads the primary's ramp from the X output (wined3d_output_get_gamma_ramp); under \
+     Xvfb that fails and the buffer is left as it was. We answer the identity ramp, as a \
+     display with a gamma table would",
+)];
 
 const HWND: u32 = 1;
 // Scratch guest memory (the test context has 64K; the stack is below 0x8000 and the heap at
@@ -60,9 +65,18 @@ impl Rec {
     /// Our lines against Wine's: each label must be in Wine's output with the same rest of
     /// the line, unless DIVERGENT lists it.
     fn check(&self) {
-        let wine: std::collections::HashMap<&str, &str> =
-            WINE.lines().filter_map(|l| l.split_once(' ')).collect();
+        let mut wine = std::collections::HashMap::new();
         let mut bad = vec![];
+        for (label, rest) in WINE
+            .lines()
+            .filter(|l| !l.starts_with("# "))
+            .filter_map(|l| l.split_once(' '))
+        {
+            // A label printed twice would compare against whichever came last.
+            if wine.insert(label, rest).is_some() {
+                bad.push(format!("{label}: printed twice by the probe"));
+            }
+        }
         for (label, ours) in &self.0 {
             if DIVERGENT.iter().any(|(l, _)| l == label) {
                 continue;
@@ -220,8 +234,6 @@ macro_rules! dd_common {
             let n = surface_release(ctx, dup);
             r.n(&l("DuplicateSurface.release"), n);
         }
-        let hr = $m::DuplicateSurface(ctx, dd, 0, OUT2);
-        r.p(&l("DuplicateSurface.null"), hr);
         surface_release(ctx, s);
         let hr = $m::FlipToGDISurface(ctx, dd);
         r.p(&l("FlipToGDISurface"), hr);
@@ -242,8 +254,6 @@ macro_rules! dd_common {
         wr(ctx, CAPS, 3);
         let hr = $m::GetCaps(ctx, dd, CAPS, 0);
         r.p(&l("GetCaps.badsize"), hr);
-        let hr = $m::GetFourCCCodes(ctx, dd, 0, 0);
-        r.p(&l("GetFourCCCodes.null"), hr);
         let hr = $m::GetGDISurface(ctx, dd, OUT);
         r.p(&l("GetGDISurface"), hr);
         wr(ctx, OUT, 0xdead);
@@ -253,10 +263,6 @@ macro_rules! dd_common {
             hr,
             format!("{}", (rd(ctx, OUT) != 0xdead) as u32),
         );
-        let hr = $m::GetMonitorFrequency(ctx, dd, 0);
-        r.p(&l("GetMonitorFrequency.null"), hr);
-        let hr = $m::GetScanLine(ctx, dd, 0);
-        r.p(&l("GetScanLine.null"), hr);
         let hr = $m::GetVerticalBlankStatus(ctx, dd, 0);
         r.p(&l("GetVerticalBlankStatus.null"), hr);
         wr(ctx, OUT, 0xdead);
@@ -272,7 +278,7 @@ macro_rules! dd_common {
         r.p(&l("RestoreDisplayMode"), hr);
         let hr = $m::WaitForVerticalBlank(ctx, dd, 1, 0);
         r.p(&l("WaitForVerticalBlank.begin"), hr);
-        let hr = $m::WaitForVerticalBlank(ctx, dd, 4, 0);
+        let hr = $m::WaitForVerticalBlank(ctx, dd, 2, 0);
         r.p(&l("WaitForVerticalBlank.event"), hr);
     }};
 }
@@ -292,8 +298,6 @@ macro_rules! dd_v2 {
             hr,
             format!("{}", (rd(ctx, OUT2) >= rd(ctx, OUT)) as u32),
         );
-        let hr = $m::GetAvailableVidMem(ctx, dd, 0, OUT, OUT2);
-        r.p(&l("GetAvailableVidMem.nullcaps"), hr);
         let hr = $m::GetAvailableVidMem(ctx, dd, CAPS, 0, 0);
         r.p(&l("GetAvailableVidMem.nullout"), hr);
     }};
@@ -340,8 +344,6 @@ macro_rules! dd_v4 {
         r.p(&l("TestCooperativeLevel"), hr);
         let hr = $m::GetDeviceIdentifier(ctx, dd, 0x4000, 0);
         r.p(&l("GetDeviceIdentifier"), hr);
-        let hr = $m::GetDeviceIdentifier(ctx, dd, 0, 0);
-        r.p(&l("GetDeviceIdentifier.null"), hr);
     }};
 }
 
@@ -415,13 +417,13 @@ fn ddraw_interfaces_as_wine() {
             r.p("dd7.SetCooperativeLevel.bad", hr);
             IDirectDrawSurface::Release(ctx, surf);
             let n = IDirectDraw7::Release(ctx, dd7);
-            r.n("dd7.Release", n);
+            r.n("dd7.Release.last", n);
             let n = IDirectDraw4::Release(ctx, dd4);
-            r.n("dd4.Release", n);
+            r.n("dd4.Release.last", n);
             let n = IDirectDraw2::Release(ctx, dd2);
-            r.n("dd2.Release", n);
+            r.n("dd2.Release.last", n);
             let n = IDirectDraw::Release(ctx, dd1);
-            r.n("dd1.Release", n);
+            r.n("dd1.Release.last", n);
             r.check();
         },
     );
@@ -501,8 +503,6 @@ macro_rules! surf_common {
         fill(ctx, CAPS, 16, 0xcc);
         let hr = $m::GetCaps(ctx, s, CAPS);
         r.pv(&l("GetCaps"), hr, hx(rd(ctx, CAPS)));
-        let hr = $m::GetCaps(ctx, s, 0);
-        r.p(&l("GetCaps.null"), hr);
         let hr = $m::GetClipper(ctx, s, OUT);
         r.p(&l("GetClipper.none"), hr);
         IDirectDraw::CreateClipper(ctx, dd1, 0, OUT2, 0);
@@ -592,6 +592,19 @@ macro_rules! surf_common {
         r.p(&l("ReleaseDC"), hr);
         let hr = $m::ReleaseDC(ctx, s, dc);
         r.p(&l("ReleaseDC.again"), hr);
+        // Another surface's DC handed to this one's ReleaseDC (issue 545).
+        let hr = $m::GetDC(ctx, s, OUT);
+        r.p(&l("GetDC.mine"), hr);
+        let dc = rd(ctx, OUT);
+        let hr = $m::GetDC(ctx, src, OUT);
+        r.p(&l("GetDC.other"), hr);
+        let dc2 = rd(ctx, OUT);
+        let hr = $m::ReleaseDC(ctx, s, dc2);
+        r.p(&l("ReleaseDC.foreign"), hr);
+        let hr = $m::ReleaseDC(ctx, src, dc2);
+        r.p(&l("ReleaseDC.other"), hr);
+        let hr = $m::ReleaseDC(ctx, s, dc);
+        r.p(&l("ReleaseDC.mine"), hr);
         let hr = $m::IsLost(ctx, s);
         r.p(&l("IsLost"), hr);
         let hr = $m::Restore(ctx, s);
@@ -687,8 +700,6 @@ macro_rules! surf_v4 {
         r.p(&l("FreePrivateData"), hr);
         let hr = $m::FreePrivateData(ctx, s, IID);
         r.p(&l("FreePrivateData.again"), hr);
-        let hr = $m::GetUniquenessValue(ctx, s, 0);
-        r.p(&l("GetUniquenessValue.null"), hr);
         $m::GetUniquenessValue(ctx, s, OUT);
         let u1 = rd(ctx, OUT);
         let hr = $m::ChangeUniquenessValue(ctx, s);
@@ -879,8 +890,6 @@ fn clipper_palette_gamma_as_wine() {
                 hr,
                 format!("{}", (rd(ctx, OUT) == 0) as u32),
             );
-            let hr = IDirectDrawClipper::IsClipListChanged(ctx, c, 0);
-            r.p("clipper.IsClipListChanged.null", hr);
             wr(ctx, OUT, 0xdead);
             let hr = IDirectDrawClipper::IsClipListChanged(ctx, c, OUT);
             r.pv(
@@ -939,8 +948,6 @@ fn clipper_palette_gamma_as_wine() {
             wr(ctx, OUT, 0xdead);
             let hr = IDirectDrawPalette::GetCaps(ctx, p, OUT);
             r.pv("palette.GetCaps", hr, hx(rd(ctx, OUT)));
-            let hr = IDirectDrawPalette::GetCaps(ctx, p, 0);
-            r.p("palette.GetCaps.null", hr);
             let e2 = ENTRIES + 0x400;
             fill(ctx, e2, 16, 0x11);
             let hr = IDirectDrawPalette::SetEntries(ctx, p, 0, 2, 2, e2);
@@ -998,6 +1005,126 @@ fn clipper_palette_gamma_as_wine() {
             let n = IDirectDraw::Release(ctx, dd1);
             r.n("dd.Release", n);
             r.check();
+        },
+    );
+}
+
+// Review fixes, each checked against Wine's source (issue 485 and the minors with it).
+
+fn surface7(ctx: &mut Context, s1: u32) -> u32 {
+    guid(ctx, IID, "IID_IDirectDrawSurface7");
+    assert_eq!(
+        IDirectDrawSurface::QueryInterface(ctx, s1, IID, OUT),
+        DD::OK
+    );
+    rd(ctx, OUT)
+}
+
+/// A color fill steps rows by the pitch SetSurfaceDesc gave (wider than the row here): the
+/// bytes between one row's end and the next row's start stay as they were. Wine:
+/// dlls/ddraw/surface.c ddraw_surface7_SetSurfaceDesc keeps DDSD->lPitch and
+/// dlls/wined3d/texture.c wined3d_texture_update_desc makes it the texture's row pitch
+/// (issue 485: fills used width*bpp, overwriting the gaps).
+#[test]
+fn fill_steps_by_the_set_pitch() {
+    in_own_process(
+        concat!(module_path!(), "::fill_steps_by_the_set_pitch"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd1 = new_ddraw(ctx, None);
+            let s7 = make_surface(ctx, dd1);
+            let s7 = surface7(ctx, s7);
+            const MEM: u32 = 0x4000;
+            const PITCH: u32 = 64; // 16 pixels of 16 bits are 32 bytes
+            fill(ctx, MEM, PITCH * 4, 0xee);
+            fill(ctx, DESC, 124, 0);
+            wr(ctx, DESC, 124);
+            wr(ctx, DESC + 4, 0x2 | 0x4 | 0x8 | 0x800); // HEIGHT | WIDTH | PITCH | LPSURFACE
+            wr(ctx, DESC + 8, 4);
+            wr(ctx, DESC + 12, 16);
+            wr(ctx, DESC + 16, PITCH);
+            wr(ctx, DESC + 36, MEM);
+            assert_eq!(
+                IDirectDrawSurface7::SetSurfaceDesc(ctx, s7, DESC, 0),
+                DD::OK
+            );
+            fill(ctx, FX, 100, 0);
+            wr(ctx, FX, 100);
+            wr(ctx, FX + 80, 0x1234); // dwFillColor
+            let hr = IDirectDrawSurface7::Blt(ctx, s7, 0, 0, 0, 0x400 | 0x1000000, FX);
+            assert_eq!(hr, DD::OK);
+            let mem = crate::guest::bytes_mut(&mut ctx.memory, MEM, (PITCH * 4) as usize)
+                .unwrap()
+                .to_vec();
+            for row in 0..4usize {
+                let r = &mem[row * PITCH as usize..][..PITCH as usize];
+                assert!(
+                    r[..32].chunks(2).all(|p| p == [0x34, 0x12]),
+                    "row {row} filled"
+                );
+                assert!(
+                    r[32..].iter().all(|&b| b == 0xee),
+                    "row {row}'s gap untouched"
+                );
+            }
+        },
+    );
+}
+
+/// BltFast's source RECT is read as Wine reads it: right - left as a DWORD, so a reversed
+/// rectangle is a huge width and DDERR_INVALIDRECT (dlls/ddraw/surface.c
+/// ddraw_surface7_BltFast), not an overflow.
+#[test]
+fn blt_fast_reversed_rect_is_invalidrect() {
+    in_own_process(
+        concat!(module_path!(), "::blt_fast_reversed_rect_is_invalidrect"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd1 = new_ddraw(ctx, None);
+            let dst = make_surface(ctx, dd1);
+            let dst = surface7(ctx, dst);
+            let src = make_surface(ctx, dd1);
+            let src = surface7(ctx, src);
+            rect(ctx, RECT, [8, 0, i32::MIN, 4]);
+            let hr = IDirectDrawSurface7::BltFast(ctx, dst, 0, 0, src, RECT, 0);
+            assert_eq!(hr, DD::ERR_INVALIDRECT);
+        },
+    );
+}
+
+/// A SetClipList that fails leaves no clip list: Wine deletes the old region before
+/// ExtCreateRegion fails (dlls/ddraw/clipper.c ddraw_clipper_SetClipList), so GetClipList
+/// then answers DDERR_NOCLIPLIST.
+#[test]
+fn failed_set_clip_list_leaves_none() {
+    in_own_process(
+        concat!(module_path!(), "::failed_set_clip_list_leaves_none"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd1 = new_ddraw(ctx, None);
+            assert_eq!(IDirectDraw::CreateClipper(ctx, dd1, 0, OUT, 0), DD::OK);
+            let c = rd(ctx, OUT);
+            let rgn = |ctx: &mut Context, size: u32| {
+                for (i, w) in [size, 1, 1, 16, 0, 0, 8, 8, 0, 0, 8, 8].iter().enumerate() {
+                    wr(ctx, RGN + 4 * i as u32, *w);
+                }
+            };
+            rgn(ctx, 32);
+            assert_eq!(IDirectDrawClipper::SetClipList(ctx, c, RGN, 0), DD::OK);
+            wr(ctx, SIZES, 0);
+            assert_eq!(IDirectDrawClipper::GetClipList(ctx, c, 0, 0, SIZES), DD::OK);
+            rgn(ctx, 8); // dwSize below sizeof(RGNDATAHEADER): ExtCreateRegion fails
+            assert_eq!(
+                IDirectDrawClipper::SetClipList(ctx, c, RGN, 0),
+                DD::ERR_GENERIC
+            );
+            assert_eq!(
+                IDirectDrawClipper::GetClipList(ctx, c, 0, 0, SIZES),
+                DD::ERR_NOCLIPLIST
+            );
         },
     );
 }

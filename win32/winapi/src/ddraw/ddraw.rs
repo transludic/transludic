@@ -272,6 +272,18 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
                 state().surf.borrow_mut().remove(&a);
             }
         }
+        // A DC still out goes with the surface (Wine: wined3d_texture_cleanup destroys the
+        // texture's DCs).
+        let dc = {
+            let mut dcs = SURFACE_DCS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let at = dcs.iter().position(|&(s, _)| s == surface.addr);
+            at.map(|at| dcs.remove(at).1)
+        };
+        if let Some(dc) = dc {
+            gdi32::lock().release_dc(dc);
+        }
         // The primary is gone: the window's GDI frames are shown again (Window::flush).
         if let Target::Window(window) = &surface.target {
             window.borrow_mut().ddraw_primary = false;
@@ -1122,7 +1134,8 @@ impl Frame<'_> {
     }
 }
 
-/// The surfaces that have a DC out (GetDC until ReleaseDC), and the DC.
+/// The surfaces that have a DC out (GetDC until ReleaseDC), by the surface's creation
+/// interface (any of its interfaces' ReleaseDC releases it, as Wine's one surface->dc), and the DC.
 static SURFACE_DCS: std::sync::Mutex<Vec<(u32, gdi32::HDC)>> = std::sync::Mutex::new(Vec::new());
 
 /// A surface's pixels as a GDI bitmap in its own format (wined3d texture_get_dc makes a DIB
@@ -1165,14 +1178,14 @@ pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
     let mut dcs = SURFACE_DCS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if dcs.iter().any(|&(s, _)| s == this) {
-        return DD::ERR_DCALREADYCREATED;
-    }
     let surfaces = state().surf.borrow_mut();
     let Some(surface) = surfaces.get(&this) else {
         return DD::ERR_INVALIDPARAMS;
     };
     let mut surface = surface.borrow_mut();
+    if dcs.iter().any(|&(s, _)| s == surface.addr) {
+        return DD::ERR_DCALREADYCREATED;
+    }
     let pixels = surface.lock(&mut ctx.memory);
     let bmp = surface_bitmap(&surface, pixels);
     if bmp.bit_count == 8 && bmp.palette.is_empty() {
@@ -1183,20 +1196,28 @@ pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
     }
     let hdc = gdi32::lock().new_memory_dc(bmp);
     ctx.memory.write(lphdc, hdc.to_raw());
-    dcs.push((this, hdc));
+    dcs.push((surface.addr, hdc));
     DD::OK
 }
 
 /// IDirectDrawSurface*::ReleaseDC: what was drawn goes to the surface (and the screen for the
 /// primary, as Unlock). Wine: dlls/ddraw/surface.c ddraw_surface7_ReleaseDC (no DC out:
-/// DDERR_NODC).
+/// DDERR_NODC; a DC other than the surface's: wined3d_texture_release_dc's
+/// WINED3DERR_INVALIDCALL, passed on, and nothing released).
 pub fn release_dc(ctx: &mut Context, this: u32, hdc: gdi32::HDC) -> DD {
+    let Some((surface, _)) = surface_of(this) else {
+        return DD::ERR_INVALIDPARAMS;
+    };
+    let key = surface.borrow().addr;
     let mut dcs = SURFACE_DCS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(at) = dcs.iter().position(|&(s, _)| s == this) else {
+    let Some(at) = dcs.iter().position(|&(s, _)| s == key) else {
         return DD::ERR_NODC;
     };
+    if dcs[at].1 != hdc {
+        return DD::D3DERR_INVALIDCALL;
+    }
     dcs.remove(at);
     gdi32::lock().release_dc(hdc);
     let surfaces = state().surf.borrow_mut();
@@ -1500,6 +1521,15 @@ pub fn release_by_holder(iface: u32) -> u32 {
 /// (NULL driver GUID; the object is made, queried for `iid`, and its IDirectDraw7 reference
 /// released); the flag DDRAW_INITIALIZED is set only by ddraw7_Initialize.
 pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) -> u32 {
+    // A layout without "dynamic ddraw" can't make the object: REGDB_E_CLASSNOTREG, as for any
+    // class the program's layout leaves out (com::try_new_object logs it as faked).
+    let vtable = unsafe { *std::ptr::addr_of!(ddraw7::IDirectDraw7::VTABLE) };
+    if !crate::com::can_make("ddraw", vtable, ddraw7::IDirectDraw7::EXPORTS) {
+        let mut v = vtable;
+        return crate::com::try_new_object(ctx, "ddraw", &mut v, ddraw7::IDirectDraw7::EXPORTS)
+            .err()
+            .unwrap_or(crate::com::REGDB_E_CLASSNOTREG);
+    }
     let iid7 = IID_IDIRECTDRAW7;
     let hr = create(ctx, 0, ppv, Some(iid7), outer);
     if hr != DD::OK {
@@ -1517,6 +1547,14 @@ pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) ->
 /// CoCreateInstance(CLSID_DirectDrawClipper). Wine: dlls/ddraw/main.c CF_CreateDirectDrawClipper
 /// (DirectDrawCreateClipper, then QueryInterface for `riid`).
 pub fn class_create_clipper(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) -> u32 {
+    let vtable = unsafe { *std::ptr::addr_of!(crate::ddraw::IDirectDrawClipper::VTABLE) };
+    let methods = crate::ddraw::IDirectDrawClipper::EXPORTS;
+    if !crate::com::can_make("ddraw", vtable, methods) {
+        let mut v = vtable;
+        return crate::com::try_new_object(ctx, "ddraw", &mut v, methods)
+            .err()
+            .unwrap_or(crate::com::REGDB_E_CLASSNOTREG);
+    }
     let hr = crate::ddraw::clipper::create_clipper(ctx, 0, ppv, outer);
     if hr != DD::OK {
         return hr as u32;

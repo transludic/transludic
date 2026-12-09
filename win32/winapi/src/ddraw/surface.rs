@@ -1588,8 +1588,8 @@ pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
 }
 
 /// IDirectDrawSurface*::DeleteAttachedSurface. Wine: dlls/ddraw/surface.c
-/// ddraw_surface_delete_attached_surface: NULL, or a surface not attached to this one, is
-/// DDERR_CANNOTDETACHSURFACE (a flip chain's own back buffers can't be detached); detached, it
+/// ddraw_surface_delete_attached_surface: NULL is DDERR_CANNOTDETACHSURFACE, a surface not
+/// attached to this one DDERR_SURFACENOTATTACHED (the probe under Wine 12); detached, it
 /// loses the reference the attachment held.
 pub fn delete_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     let (s, _) = surf!("DeleteAttachedSurface", this);
@@ -1597,8 +1597,10 @@ pub fn delete_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD 
         return DD::ERR_CANNOTDETACHSURFACE;
     };
     let pos = s.borrow().explicit.iter().position(|e| Rc::ptr_eq(e, &a));
+    // Wine: ddraw_surface_delete_attached_surface walks next_attached and answers
+    // DDERR_SURFACENOTATTACHED for a surface not in the list (CANNOTDETACH is for NULL).
     let Some(pos) = pos else {
-        return DD::ERR_CANNOTDETACHSURFACE;
+        return DD::ERR_SURFACENOTATTACHED;
     };
     if a.borrow().attached_by != Some(attach) {
         return DD::ERR_SURFACENOTATTACHED;
