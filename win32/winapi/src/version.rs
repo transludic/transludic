@@ -207,7 +207,10 @@ struct Node {
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
+    Some(u16::from_le_bytes([
+        *b.get(at)?,
+        *b.get(at.checked_add(1)?)?,
+    ]))
 }
 
 /// The node at `at`, its key read up to its terminator (VersionInfo32_Value/_Children's
@@ -216,16 +219,18 @@ fn u16_at(b: &[u8], at: usize) -> Option<u16> {
 // provenance: wine-informed dlls/kernelbase/version.c VersionInfo32_Value VersionInfo32_Children
 // Wine: dlls/kernelbase/version.c VersionInfo32_Value, VersionInfo32_Children
 fn node(b: &[u8], at: usize) -> Option<Node> {
+    // Offsets stay within the block (at most 64 KB), so the checked steps only guard nonsense.
     let length = u16_at(b, at)? as usize;
-    let value_len = u16_at(b, at + 2)? as usize;
-    let text = u16_at(b, at + 4)? != 0;
-    let mut key_end = at + 6;
+    let value_len = u16_at(b, at.checked_add(2)?)? as usize;
+    let text = u16_at(b, at.checked_add(4)?)? != 0;
+    let mut key_end = at.checked_add(6)?;
     while u16_at(b, key_end)? != 0 {
-        key_end += 2;
+        key_end = key_end.checked_add(2)?;
     }
-    let align = |p: usize| at + ((p - at + 3) & !3);
-    let value = align(key_end + 2);
-    let children = value + ((value_len * if text { 2 } else { 1 } + 3) & !3);
+    let align = |p: usize| Some(at.checked_add((p.checked_sub(at)?.checked_add(3)?) & !3)?);
+    let value = align(key_end.checked_add(2)?)?;
+    let value_bytes = value_len.checked_mul(if text { 2 } else { 1 })?;
+    let children = value.checked_add((value_bytes.checked_add(3)?) & !3)?;
     Some(Node {
         at,
         length,
@@ -242,9 +247,10 @@ fn node(b: &[u8], at: usize) -> Option<Node> {
 // Wine: dlls/kernelbase/version.c VersionInfo32_FindChild
 fn find_child(b: &[u8], parent: &Node, key: &[u16]) -> Option<Node> {
     let mut at = parent.children;
-    while at < parent.at + parent.length {
+    let end = parent.at.saturating_add(parent.length);
+    while at < end {
         let child = node(b, at)?;
-        let name = (child.at + 6..child.key_end)
+        let name = (child.at.saturating_add(6)..child.key_end)
             .step_by(2)
             .map(|i| u16_at(b, i).unwrap_or(0));
         let lower = |c: u16| char::from_u32(c as u32).map_or(c, |c| c.to_ascii_lowercase() as u16);
@@ -254,7 +260,7 @@ fn find_child(b: &[u8], parent: &Node, key: &[u16]) -> Option<Node> {
         if child.length == 0 {
             return None;
         }
-        at += (child.length + 3) & !3;
+        at = at.saturating_add((child.length.saturating_add(3)) & !3);
     }
     None
 }
@@ -325,24 +331,27 @@ pub fn VerQueryValueA(
         }
     }
     // An empty value points at the key's terminator.
-    let value = if info.value >= info.at + info.length {
+    let value = if info.value >= info.at.saturating_add(info.length) {
         info.key_end
     } else {
         info.value
     };
-    let mut ptr = pBlock + value as u32;
+    let mut ptr = pBlock.wrapping_add(value as u32);
     let mut len = info.value_len as u32;
     if info.text {
         // WideCharToMultiByte(CP_ACP, value_len chars) into the second half.
         let units: Vec<u16> = (0..info.value_len)
-            .map(|i| u16_at(&b, value + 2 * i).unwrap_or(0))
+            .map(|i| {
+                let at = i.checked_mul(2).and_then(|o| o.checked_add(value));
+                at.and_then(|at| u16_at(&b, at)).unwrap_or(0)
+            })
             .collect();
         let out: Vec<u8> = units
             .iter()
             .map(|&u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
             .take(total.saturating_sub(value))
             .collect();
-        ptr = pBlock + (total + 4 + value) as u32;
+        ptr = pBlock.wrapping_add(total.saturating_add(4).saturating_add(value) as u32);
         if out.is_empty() {
             crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         } else if !crate::guest::write_bytes(&mut ctx.memory, ptr, &out) {
@@ -599,8 +608,9 @@ mod tests {
             ctx.memory[BLOCK + 352..][..4].copy_from_slice(b"FE2X");
             let sub = match path {
                 Some(p) => {
-                    ctx.memory[PATH..][..p.len()].copy_from_slice(p.as_bytes());
-                    ctx.memory.write::<u8>(PATH + p.len() as u32, 0);
+                    let mut z = p.as_bytes().to_vec();
+                    z.push(0);
+                    assert!(crate::guest::write_bytes(&mut ctx.memory, PATH, &z));
                     PATH
                 }
                 None => 0,
