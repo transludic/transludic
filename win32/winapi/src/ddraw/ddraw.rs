@@ -1986,6 +1986,31 @@ mod tests {
                     .count();
                 assert!(black > 10, "ink {black}");
                 assert_eq!(other, 0, "1-bit text, 16-bit pixels");
+
+                // Another DC handed to ReleaseDC releases nothing: the surface's DC stays out
+                // and alive (issue 545: it used to free the DC it was given).
+                assert_eq!(get_dc(&mut ctx, 0x3100, 0x2000) as u32, DD::OK as u32);
+                let hdc = gdi32::HDC::from_raw(ctx.memory.read::<u32>(0x2000));
+                let other = gdi32::HDC::from_raw(hdc.to_raw().wrapping_add(1));
+                assert_eq!(
+                    release_dc(&mut ctx, 0x3100, other) as u32,
+                    DD::D3DERR_INVALIDCALL as u32
+                );
+                assert!(gdi32::lock().dcs.get(hdc).is_some());
+                // A DC still out when the surface's last reference goes is freed with it.
+                surf.borrow_mut().pixels = None; // not from the heap here
+                while surf.borrow().refs > 1 {
+                    release_surface(&mut ctx, 0x3100);
+                }
+                assert_eq!(release_surface(&mut ctx, 0x3100), 0);
+                assert!(gdi32::lock().dcs.get(hdc).is_none());
+                assert!(
+                    SURFACE_DCS
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|&(s, _)| s != 0x3100)
+                );
             },
         );
     }
