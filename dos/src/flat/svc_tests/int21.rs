@@ -409,26 +409,6 @@ fn int21_ff_dos4g() {
     });
 }
 
-/// EDh and F3h are no DOS function (RBIL: OS/386, NetWare, DoubleDOS only): DOS answers a
-/// function it doesn't have with AL = 00h, AH and the carry flag as they were (FreeDOS's
-/// int21_service default).
-#[test]
-fn int21_ed_f3_unknown_function() {
-    run(|| {
-        let mut c = ctx();
-        for ah in [0xed, 0xf3] {
-            for carry in [false, true] {
-                c.cpu.flags.set(Flags::CF, carry);
-                c.cpu.regs.ebx = 0x1234;
-                call(&mut c, ah << 8 | 0x55);
-                assert_eq!(c.cpu.regs.get_ax(), (ah as u16) << 8);
-                assert_eq!(cf(&c), carry);
-                assert_eq!(c.cpu.regs.ebx, 0x1234);
-            }
-        }
-    });
-}
-
 /// 02h and 06h (DL other than FFh) write DL to standard output, AL = the character (RBIL);
 /// 09h writes a '$'-terminated string at DS:EDX, AL = 24h.
 #[test]
