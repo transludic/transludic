@@ -2,6 +2,7 @@
 //! while starting up: critical sections, interlocked operations, locale queries, path and
 //! drive queries, and system information. (Critical sections and interlocked operations are in
 //! sync.rs.)
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -588,6 +589,7 @@ pub fn SystemTimeToFileTime(ctx: &mut Context, lpSystemTime: u32, lpFileTime: u3
     let f = |i: u32| ctx.memory.read::<u16>(lpSystemTime + 2 * i) as i64;
     let (y, m, d) = (f(0), f(1), f(3));
     let (hh, mm, ss, ms) = (f(4), f(5), f(6), f(7));
+    // provenance-begin: other-LicenseRef-Hinnant-date-algorithms Howard Hinnant days_from_civil (no local copy) (LicenseRef-Hinnant-date-algorithms) (borderline: see plans/PROVENANCE_INVENTORY.md)
     // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
     let y2 = if m <= 2 { y - 1 } else { y };
     let era = y2.div_euclid(400);
@@ -595,6 +597,7 @@ pub fn SystemTimeToFileTime(ctx: &mut Context, lpSystemTime: u32, lpFileTime: u3
     let mp = (m + 9) % 12;
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    // provenance-end
     let days = era * 146_097 + doe - 719_468;
     let ms_total = ((days * 86400 + hh * 3600 + mm * 60 + ss) * 1000) + ms;
     let ft = (ms_total * 10_000 + 116_444_736_000_000_000) as u64;

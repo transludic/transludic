@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use runtime::Context;
@@ -869,6 +870,7 @@ pub fn FindFirstFileA(
         .add(Object::FindHandle(FindHandle { entries, index: 1 }))
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c fixup_mask (lines 1261-1280); dlls/ntdll/unix/file.c match_filename_part (1135-1222) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// A name against a FindFirstFile pattern, as Windows matches it: a "." followed by "*" or "?"
 /// also matches the end of a name without one (Wine: dlls/kernelbase/file.c fixup_mask makes it
 /// DOS_DOT), so "*.*" is every name and "name.*" is "name" too. Halo lists its profiles with

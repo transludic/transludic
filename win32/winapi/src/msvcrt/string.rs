@@ -169,6 +169,7 @@ pub fn strcspn(ctx: &mut Context, s: u32, reject: u32) -> u32 {
     cstr(ctx, s).iter().take_while(|c| !set.contains(c)).count() as u32
 }
 
+// provenance: wine-port dlls/msvcrt/string.c strtok (lines 287-306) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// strtok keeps its position per thread, as msvcrt does.
 #[win32_derive::dllexport(cdecl)]
 pub fn strtok(ctx: &mut Context, s: u32, delim: u32) -> u32 {
@@ -386,6 +387,7 @@ pub fn strerror(ctx: &mut Context, err: i32) -> u32 {
 }
 
 // provenance: other-BSD-3-Clause lib/libc/stdlib/strtoll.c [strtoll] (BSD-3-Clause)
+// provenance: other-BSD-3-Clause FreeBSD lib/libc/stdlib/strtoll.c strtoll_l (lines 50-153) (BSD-3-Clause)
 /// strtol's parsing, in 64 bits (_strtoi64): a port of FreeBSD libc's
 /// lib/libc/stdlib/strtoll.c (Copyright (c) 1992, 1993 The Regents of the University of
 /// California; Copyright (c) 2011 The FreeBSD Foundation, portions by David Chisnall; under

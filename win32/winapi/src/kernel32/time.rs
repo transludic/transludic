@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 #[win32_derive::dllexport]
@@ -144,6 +145,7 @@ pub fn QueryPerformanceFrequency(ctx: &mut Context, lpFrequency: crate::Ptr<u64>
 /// FILETIME units (100 ns) from 1601-01-01 to 1970-01-01.
 const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
 
+// provenance-begin: other-LicenseRef-Hinnant-date-algorithms Howard Hinnant, chrono-Compatible Low-Level Date Algorithms (civil_from_days, days_from_civil) (LicenseRef-Hinnant-public-domain) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// (year, month, day) for days since 1970-01-01 (Howard Hinnant's civil_from_days).
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
@@ -165,6 +167,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
     era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
+// provenance-end
 
 /// The MS-DOS date and time (two-second steps, 1980 to 2107) of a FILETIME, clamped to that range.
 fn dos_date_time(filetime: u64) -> (u16, u16) {

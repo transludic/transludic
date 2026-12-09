@@ -53,6 +53,7 @@ impl Sorter<'_> {
         call_cdecl(self.ctx, self.cmp, &[a, b])
     }
 
+    // provenance-begin: other-BSD-3-Clause FreeBSD libc (freebsd-ltp/fbsd-src/lib/libc) stdlib/qsort.c swapfunc (56-65), med3 (81-90), local_qsort (104-198) (BSD-3-Clause)
     /// Swap `n` bytes at `a` and `b` (swapfunc; vecswap when n may be 0).
     fn swap(&mut self, a: u32, b: u32, n: u32) {
         let m = &mut self.ctx.memory;
@@ -178,6 +179,7 @@ impl Sorter<'_> {
             return;
         }
     }
+    // provenance-end
 }
 
 // provenance: other-BSD-3-Clause lib/libc/stdlib/qsort.c [qsort] (BSD-3-Clause)

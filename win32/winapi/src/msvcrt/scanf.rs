@@ -87,6 +87,7 @@ struct Flags {
     wide: bool,
 }
 
+// provenance-begin: other-BSD-3-Clause FreeBSD libc (freebsd-ltp/fbsd-src/lib/libc) stdio/vfscanf.c parseint_fsm (lines 304-412) and parseint (lines 421-451) (BSD-3-Clause)
 #[derive(PartialEq, Clone, Copy)]
 enum IntState {
     Begin,
@@ -161,6 +162,7 @@ fn parseint<'a>(inp: &mut Input<'a>, width: usize, mut base: u32, prefix: bool) 
     }
     (&inp.s[start..inp.pos], base.max(2))
 }
+// provenance-end
 
 /// The value of parseint's text, as strtoimax (`signed`) or strtoumax would give it:
 /// saturated on overflow, and for strtoumax a negative number is negated in u64.

@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// civil, asctime follow Wine (found by the provenance review, issue 628 follow-up); the rest is
+// this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/msvcrt/time.c:
+//   Copyright 1996,1998 Marcus Meissner
+//   Copyright 1996 Jukka Iivonen
+//   Copyright 1997,2000 Uwe Bonnes
+//   Copyright 2000 Jon Griffiths
+//   Copyright 2004 Hans Leidekker
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Time: time_t values, struct tm (in the thread's block, as msvcrt returns it), asctime's
 //! text, clock(). Local time is UTC shifted by the host's current offset (no DST rules).
 
@@ -13,6 +25,7 @@ fn now() -> (i64, i64) {
     ((ms / 1000.0).floor() as i64, tz_minutes as i64 * 60)
 }
 
+// provenance: other-LicenseRef-Hinnant-date-algorithms Howard Hinnant civil_from_days (LicenseRef-Hinnant-public-domain) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Days since 1970-01-01 -> (year, month 1-12, day 1-31) (Howard Hinnant's civil_from_days).
 fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -118,6 +131,7 @@ pub fn localtime(ctx: &mut Context, t: u32) -> u32 {
     to_tm(ctx, t + local_offset())
 }
 
+// provenance: wine-port dlls/msvcrt/time.c asctime_buf (lines 1610-1638) (LGPL-2.1-or-later)
 /// "Thu Jan 01 00:00:00 1970\n" in the thread's buffer.
 #[win32_derive::dllexport(cdecl)]
 pub fn asctime(ctx: &mut Context, tm: u32) -> u32 {

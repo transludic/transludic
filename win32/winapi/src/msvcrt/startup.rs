@@ -1,4 +1,5 @@
 //! Process start and exit, signals, floating-point control, environment, locale.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -259,6 +260,7 @@ pub fn abort(ctx: &mut Context) {
     std::process::exit(3);
 }
 
+// provenance: wine-informed dlls/msvcrt/exit.c _assert/_wassert (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// assert() failed: the message, then abort.
 // Wine: dlls/msvcrt/exit.c _assert/_wassert: "Assertion failed: %s, file %s, line %d" on stderr,
 // then abort() (exit code 3). (A GUI program gets a message box first on Windows and Wine;

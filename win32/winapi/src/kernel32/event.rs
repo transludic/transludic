@@ -2,6 +2,7 @@
 //! Threads take turns (crate::gil): an object's state only changes on the thread holding the
 //! turn, and a wait that can't be satisfied hands the turn over until something is signalled
 //! (gil::wait_until).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 

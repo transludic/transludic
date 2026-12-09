@@ -2,6 +2,7 @@
 //! queries (the runtime pseudo-relocator), version checks, the system time, and the x64
 //! unwinding entry points (registered function tables and unwinding go unused while nothing
 //! raises).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(unused_variables)]
 

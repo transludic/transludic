@@ -245,6 +245,7 @@ pub fn seh_nested_handler(ctx: &mut Context) -> Cont {
     ctx.indirect32(ret)
 }
 
+// provenance: wine-informed dlls/ntdll/signal_i386.c __regs_RtlUnwind (lines 302-356) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// RtlUnwind: call each handler above `TargetFrame` in unwind mode and unlink it. Unwind
 /// handlers run destructors and __finally blocks and return, so they run nested.
 #[win32_derive::dllexport]
