@@ -167,15 +167,24 @@ pub(crate) fn todo_once(what: String) {
     }
 }
 
+/// The lines `info_once` logged.
+static INFO_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Log a deliberate answer (a documented divergence, or a function that isn't there) once per
 /// message: never a silent stub.
 pub(crate) fn info_once(what: String) {
-    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = INFO_SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&what) {
         log::info!("dos: {what}");
         seen.push(what);
     }
+}
+
+/// How many lines `info_once` logged that contain `part` (each is logged at most once).
+#[cfg(test)]
+pub(crate) fn info_logged(part: &str) -> usize {
+    let seen = INFO_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.iter().filter(|s| s.contains(part)).count()
 }
 
 /// The linear address of a pointer in segment register `sreg` (es cs ss ds fs gs) with offset
