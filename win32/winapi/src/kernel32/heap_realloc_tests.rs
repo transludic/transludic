@@ -5,10 +5,14 @@
 
 use super::*;
 
-/// HeapReAlloc(NULL) is NULL; a block it moves keeps its bytes.
+/// HeapReAlloc(NULL) is NULL; a block it moves keeps its bytes; one reallocated to 0 bytes is a
+/// live 0-byte block.
 // provenance: wine-data dlls/kernel32/tests/heap.c test_HeapCreate (HeapReAlloc NULL, 0-size checks)
-// Wine: dlls/kernel32/tests/heap.c 258-259 (`HeapReAlloc( heap, 0, NULL, 1 )` fails) and
-// 309-310 (a live block reallocates). The NULL case's last error is a todo_wine there, so not checked.
+// Wine: dlls/kernel32/tests/heap.c 258-259 and 309-310 make the same calls. The expected values
+// are a Wine 12.0-rc1 run of these exact calls (deusex-web tools/wine_oracle/kernel32_oracle.c,
+// kernel32_oracle.wine.txt): `HeapReAlloc(0, NULL, 1) ok=0`, `HeapReAlloc(0, 0x10->0x100) ok=1
+// kept=16 of 16 size=256`, `HeapReAlloc(0, 0x100->0) ok=1 size=0`. (heap.c's last error for the
+// NULL case is a todo_wine, so not checked.)
 #[test]
 fn heap_realloc_null_and_live_block() {
     crate::test_util::in_own_process(
@@ -27,16 +31,19 @@ fn heap_realloc_null_and_live_block() {
             let b = HeapReAlloc(&mut ctx, heap, flags, Ptr::new(a), 0x100);
             assert_ne!(b, 0);
             assert!(ctx.memory[b..][..0x10].iter().all(|&x| x == 0x5a));
+            assert_eq!(kernel32::lock().process_heap.size(&mut ctx.memory, b), 0x100);
             let c = HeapReAlloc(&mut ctx, heap, flags, Ptr::new(b), 0);
             assert_ne!(c, 0);
+            assert_eq!(kernel32::lock().process_heap.size(&mut ctx.memory, c), 0);
         },
     );
 }
 
 /// HEAP_ZERO_MEMORY growth zeroes the new part even where the heap's memory held other bytes.
 // provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/kernel32_oracle.c)
-// Wine 12.0-rc1: 16 -> 64 bytes kept the 0x5a bytes and zeroed the other 48 (deusex-web
-// tools/wine_oracle/kernel32_oracle.c); dlls/kernel32/tests/heap.c 391-396 checks the zeroing too.
+// Wine 12.0-rc1, this exact call (deusex-web tools/wine_oracle/kernel32_oracle.c,
+// kernel32_oracle.wine.txt): `HeapReAlloc(ZERO_MEMORY, 16->64) ok=1 kept=16 of 16 zero_bytes=48 of 48
+// size=64`.
 #[test]
 fn zero_memory_growth_over_dirty_memory() {
     let mut mem = runtime::Memory::leak_new(0x2000);
@@ -50,4 +57,5 @@ fn zero_memory_growth_over_dirty_memory() {
     assert_ne!(b, 0);
     assert!(mem[b..][..16].iter().all(|&x| x == 0x5a));
     assert!(mem[b + 16..][..48].iter().all(|&x| x == 0));
+    assert_eq!(heap.size(&mut mem, b), 64);
 }
