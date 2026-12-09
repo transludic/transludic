@@ -836,8 +836,8 @@ fn private_data() {
     });
 }
 
-/// What the backends don't do is said (faked.rs), never silent: a depth bias (issue 235), a front
-/// buffer read-back (issue 236).
+/// What the backends don't do is said (faked.rs), never silent: a front buffer read-back
+/// (issue 236). (A depth bias is applied: wgpu tests depth_bias_reaches_pipeline; issue 235.)
 #[test]
 fn silent_ignores_are_flagged() {
     in_own_process(
@@ -849,21 +849,16 @@ fn silent_ignores_are_flagged() {
                     .iter()
                     .any(|s| s.1 == "d3d9" && s.2.contains(what))
             };
-            assert!(!hit("D3DRS_DEPTHBIAS"));
-            // The defaults (0) are what the backends draw with: not flagged.
-            assert_eq!(IDirect3DDevice9::SetRenderState(&mut ctx, 0, 195, 0), S_OK);
-            assert_eq!(IDirect3DDevice9::SetRenderState(&mut ctx, 0, 175, 0), S_OK);
-            assert!(!hit("DEPTHBIAS"));
+            // A depth bias is applied by both backends: not a faked feature.
             assert_eq!(
                 IDirect3DDevice9::SetRenderState(&mut ctx, 0, 195, 1.0f32.to_bits()),
                 S_OK
             );
-            assert!(hit("D3DRS_DEPTHBIAS"));
             assert_eq!(
                 IDirect3DDevice9::SetRenderState(&mut ctx, 0, 175, 1.0f32.to_bits()),
                 S_OK
             );
-            assert!(hit("D3DRS_SLOPESCALEDEPTHBIAS"));
+            assert!(!hit("DEPTHBIAS"));
             assert!(!hit("GetFrontBufferData"));
             IDirect3DDevice9::GetFrontBufferData(&mut ctx, 0, 0, 0);
             assert!(hit("GetFrontBufferData"));

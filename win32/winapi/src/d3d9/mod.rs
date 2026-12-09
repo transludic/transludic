@@ -745,15 +745,11 @@ fn ignored_render_state(state: u32) -> Option<(&'static str, u32)> {
         157 => ("D3DRS_POINTSCALEENABLE", 0),
         163 => ("D3DRS_PATCHEDGESTYLE", 0),
         167 => ("D3DRS_INDEXEDVERTEXBLENDENABLE", 0),
-        // Neither backend applies a polygon offset yet (issue 235). Wine: wined3d ffp_gl.c
-        // state_depthbias (glPolygonOffset from DEPTHBIAS and SLOPESCALEDEPTHBIAS).
-        175 => ("D3DRS_SLOPESCALEDEPTHBIAS", 0),
         184 => ("D3DRS_ENABLEADAPTIVETESSELLATION", 0),
         190 if !backend::webgpu() => ("D3DRS_COLORWRITEENABLE1", 0xf),
         191 if !backend::webgpu() => ("D3DRS_COLORWRITEENABLE2", 0xf),
         192 if !backend::webgpu() => ("D3DRS_COLORWRITEENABLE3", 0xf),
         194 => ("D3DRS_SRGBWRITEENABLE", 0),
-        195 => ("D3DRS_DEPTHBIAS", 0),
         _ => return None,
     })
 }

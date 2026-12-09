@@ -439,6 +439,27 @@ fn mip_chain(w: u32, h: u32, levels: u32) -> Vec<(u32, u32, u32, u32)> {
         .collect()
 }
 
+/// A pipeline's depthBias and depthBiasSlopeScale from D3DRS_DEPTHBIAS and
+/// D3DRS_SLOPESCALEDEPTHBIAS (`bias`, float bits): Direct3D's bias is in depth units of [0, 1],
+/// WebGPU's in the depth format's steps; triangles only (WebGPU refuses it for points and lines).
+// Wine: dlls/wined3d/ffp_gl.c state_depthbias (the scale for the format's depth bits)
+fn depth_bias(bias: Option<(u32, u32)>, format: &str, tri: bool) -> (i32, f32) {
+    match bias.filter(|_| tri) {
+        Some((b, sl)) => {
+            let steps = if format.starts_with("depth16") {
+                65535.0
+            } else {
+                16777215.0
+            };
+            (
+                (f32::from_bits(b) * steps).round() as i32,
+                f32::from_bits(sl),
+            )
+        }
+        None => (0, 0.0),
+    }
+}
+
 /// Whether a draw is DrawIndexedPrimitive(UP): the draws SetStreamSourceFreq instances.
 fn indexed_draw(d: &Draw) -> bool {
     d.indexed.is_some() || d.up_indices.is_some()
@@ -1347,21 +1368,7 @@ impl Gpu {
                         0,
                     ),
                 };
-                let (bias, slope) = match s.bias.filter(|_| tri) {
-                    Some((b, sl)) => {
-                        // Direct3D's bias is in depth units; WebGPU's in the format's steps.
-                        let steps = if f.starts_with("depth16") {
-                            65535.0
-                        } else {
-                            16777215.0
-                        };
-                        (
-                            (f32::from_bits(b) * steps).round() as i32,
-                            f32::from_bits(sl),
-                        )
-                    }
-                    None => (0, 0.0),
-                };
+                let (bias, slope) = depth_bias(s.bias, f, tri);
                 format!(
                     r#"{{"format":"{f}","write":{},"compare":"{}","bias":{bias},"slope":{slope},"front":{front},"back":{back},"rmask":{rmask},"wmask":{wmask}}}"#,
                     s.depth.write,
@@ -3198,6 +3205,25 @@ mod tests {
             vec![(8, 2, 4, 1), (4, 1, 2, 1), (2, 1, 1, 1)]
         );
         assert!(mip_chain(8, 8, 1).is_empty());
+    }
+
+    /// D3DRS_DEPTHBIAS and SLOPESCALEDEPTHBIAS reach the pipeline key and the WebGPU pipeline's
+    /// depthBias (in the format's steps) and depthBiasSlopeScale; 0 and -0.0 don't bias.
+    #[test]
+    fn depth_bias_reaches_pipeline() {
+        let mut st = super::super::State::default();
+        super::super::reset_states(&mut st, true, 64, 64);
+        assert_eq!(super::super::pipeline::pipeline_key(&st).bias, None);
+        st.render_states[rs::SLOPESCALEDEPTHBIAS] = (-0.0f32).to_bits();
+        assert_eq!(super::super::pipeline::pipeline_key(&st).bias, None);
+        let b = 2.0f32.powi(-20);
+        st.render_states[rs::DEPTHBIAS] = b.to_bits();
+        st.render_states[rs::SLOPESCALEDEPTHBIAS] = 1.5f32.to_bits();
+        let k = super::super::pipeline::pipeline_key(&st).bias;
+        assert_eq!(k, Some((b.to_bits(), 1.5f32.to_bits())));
+        assert_eq!(depth_bias(k, "depth24plus-stencil8", true), (16, 1.5));
+        assert_eq!(depth_bias(k, "depth16unorm", true), (0, 1.5));
+        assert_eq!(depth_bias(k, "depth32float", false), (0, 0.0));
     }
 
     /// An INSTANCEDATA stream's buffer steps per instance in the pipeline's JSON; others don't.
