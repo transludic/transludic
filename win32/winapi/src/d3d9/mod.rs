@@ -1635,7 +1635,7 @@ fn set_private_data(
 
 /// SetPriority of a texture or buffer: a managed resource keeps the new priority and answers the
 /// previous one; any other pool ignores it and answers 0.
-// provenance: wine-informed dlls/wined3d/resource.c wined3d_resource_set_priority (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/wined3d/resource.c wined3d_resource_set_priority
 // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority (d3d9/texture.c, buffer.c);
 // checks: dlls/d3d9/tests/device.c test_resource_priority.
 fn set_priority(this: u32, priority: u32) -> u32 {
@@ -1647,7 +1647,7 @@ fn set_priority(this: u32, priority: u32) -> u32 {
 }
 
 /// GetPriority of a texture or buffer.
-// provenance: wine-informed dlls/wined3d/resource.c wined3d_resource_get_priority (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/wined3d/resource.c wined3d_resource_get_priority
 // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
 fn get_priority(this: u32) -> u32 {
     lock().objects.get(&this).map_or(0, |o| o.priority)
@@ -4210,7 +4210,7 @@ pub mod IDirect3DDevice9 {
     /// pass. A failure leaves *pNumPasses as it was (Wine's test_filter checks both).
     /// Wine's E_FAIL for a non-filterable texture with a filter other than point isn't here:
     /// every format winapi offers answers D3DUSAGE_QUERY_FILTER, so there's no such texture.
-    // provenance: wine-informed dlls/wined3d/device.c wined3d_device_validate_device (LGPL-2.1-or-later)
+    // provenance: wine-informed dlls/wined3d/device.c wined3d_device_validate_device
     // Wine: dlls/wined3d/device.c wined3d_device_validate_device (d3d9/device.c
     // d3d9_device_ValidateDevice); checks: dlls/d3d9/tests/device.c test_filter.
     #[win32_derive::dllexport]
@@ -4774,7 +4774,7 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::SetVertexShaderConstantI");
         let mut st = lock();
         let len = st.vs_const_i.len() as u32;
-        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_vs_consts_i (LGPL-2.1-or-later)
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_vs_consts_i
         // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_vs_consts_i: NULL or a first
         // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
         if data == 0 || reg_idx >= len {
@@ -4806,7 +4806,7 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::GetVertexShaderConstantI");
         let st = lock();
         let len = st.vs_const_i.len() as u32;
-        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_get_vs_consts_i (LGPL-2.1-or-later)
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_get_vs_consts_i
         // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_get_vs_consts_i: NULL or a first
         // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
         if pConstantData == 0 || StartRegister >= len {
@@ -4835,7 +4835,7 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::SetVertexShaderConstantB");
         let mut st = lock();
         let len = st.vs_const_b.len() as u32;
-        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_vs_consts_b (LGPL-2.1-or-later)
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_vs_consts_b
         // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_vs_consts_b: NULL or a first
         // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
         if data == 0 || reg_idx >= len {
@@ -4867,7 +4867,7 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::GetVertexShaderConstantB");
         let st = lock();
         let len = st.vs_const_b.len() as u32;
-        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_get_vs_consts_b (LGPL-2.1-or-later)
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_get_vs_consts_b
         // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_get_vs_consts_b: NULL or a first
         // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
         if pConstantData == 0 || StartRegister >= len {
@@ -5166,7 +5166,7 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::SetPixelShaderConstantI");
         let mut st = lock();
         let len = st.ps_const_i.len() as u32;
-        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_ps_consts_i (LGPL-2.1-or-later)
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_ps_consts_i
         // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_ps_consts_i: NULL or a first
         // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
         if data == 0 || reg_idx >= len {
@@ -5198,7 +5198,7 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::GetPixelShaderConstantI");
         let st = lock();
         let len = st.ps_const_i.len() as u32;
-        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_get_ps_consts_i (LGPL-2.1-or-later)
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_get_ps_consts_i
         // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_get_ps_consts_i: NULL or a first
         // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
         if pConstantData == 0 || StartRegister >= len {
@@ -5227,7 +5227,7 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::SetPixelShaderConstantB");
         let mut st = lock();
         let len = st.ps_const_b.len() as u32;
-        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_ps_consts_b (LGPL-2.1-or-later)
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_ps_consts_b
         // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_ps_consts_b: NULL or a first
         // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
         if data == 0 || reg_idx >= len {
@@ -5259,7 +5259,7 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::GetPixelShaderConstantB");
         let st = lock();
         let len = st.ps_const_b.len() as u32;
-        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_get_ps_consts_b (LGPL-2.1-or-later)
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_get_ps_consts_b
         // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_get_ps_consts_b: NULL or a first
         // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
         if pConstantData == 0 || StartRegister >= len {

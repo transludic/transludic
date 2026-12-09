@@ -68,6 +68,12 @@ pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u3
 #[win32_derive::dllexport]
 pub fn IsProcessorFeaturePresent(ctx: &mut Context, ProcessorFeature: u32) -> bool {
     let (ecx, edx) = cpuid_leaf1(ctx);
+    feature_from_cpuid(ecx, edx, ProcessorFeature)
+}
+
+/// A PF_* feature from CPUID leaf 1's ecx and edx, by Wine's mapping.
+// provenance: wine-informed dlls/ntdll/unix/system.c get_cpuinfo
+fn feature_from_cpuid(ecx: u32, edx: u32, ProcessorFeature: u32) -> bool {
     let bit = |r: u32, n: u32| r & (1 << n) != 0;
     match ProcessorFeature {
         0 => false,                        // PF_FLOATING_POINT_PRECISION_ERRATA
@@ -1087,6 +1093,54 @@ mod feature_tests {
 
     /// The features follow the program's cpuid (Wine derives them from CPUID too):
     /// MMX and RDTSC always, SSE and SSE2 exactly when cpuid reports them, nothing past SSE2.
+    /// Each feature follows its CPUID bit as Wine's get_cpuinfo maps them (dlls/ntdll/unix/
+    /// system.c: edx 4 RDTSC, 6 PAE, 23 MMX, 24+25 FXSR+SSE, 26 SSE2; ecx 0 SSE3, 9 SSSE3, 13
+    /// CMPXCHG16B, 19 SSE4.1, 20 SSE4.2, 27 XSAVE, 28 AVX); here also edx 8 for
+    /// PF_COMPARE_EXCHANGE_DOUBLE (Wine: always TRUE, a documented divergence above). Each bit
+    /// alone sets its feature and no other; no bits set none. Found by: mutation (the program's
+    /// own cpuid has most bits clear, so a wrong arm went unnoticed).
+    // provenance: wine-data dlls/ntdll/unix/system.c get_cpuinfo (LGPL-2.1-or-later)
+    #[test]
+    fn features_follow_their_cpuid_bits() {
+        // (feature, ecx, edx)
+        let cases: [(u32, u32, u32); 13] = [
+            (2, 0, 1 << 8),
+            (3, 0, 1 << 23),
+            (6, 0, (1 << 24) | (1 << 25)),
+            (8, 0, 1 << 4),
+            (9, 0, 1 << 6),
+            (10, 0, 1 << 26),
+            (13, 1 << 0, 0),
+            (14, 1 << 13, 0),
+            (17, 1 << 27, 0),
+            (36, 1 << 9, 0),
+            (37, 1 << 19, 0),
+            (38, 1 << 20, 0),
+            (39, 1 << 28, 0),
+        ];
+        let fpu = 1; // edx bit 0: an FPU, so PF_FLOATING_POINT_EMULATED is FALSE
+        for (feature, ecx, edx) in cases {
+            for (other, _, _) in cases {
+                assert_eq!(
+                    feature_from_cpuid(ecx, edx | fpu, other),
+                    other == feature,
+                    "bits for {feature}, asked {other}"
+                );
+            }
+            assert!(
+                !feature_from_cpuid(0, fpu, feature),
+                "{feature} with no bits"
+            );
+        }
+        // SSE needs FXSR and SSE both.
+        assert!(!feature_from_cpuid(0, fpu | (1 << 25), 6));
+        assert!(!feature_from_cpuid(0, fpu | (1 << 24), 6));
+        // No FPU bit: emulated; never the precision errata.
+        assert!(feature_from_cpuid(0, 0, 1));
+        assert!(!feature_from_cpuid(0, fpu, 1));
+        assert!(!feature_from_cpuid(u32::MAX, u32::MAX, 0));
+    }
+
     #[test]
     fn processor_features_match_cpuid() {
         let mut ctx = crate::test_util::context();

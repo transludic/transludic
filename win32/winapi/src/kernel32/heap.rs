@@ -162,7 +162,7 @@ fn heap_realloc(
         // The block must not move (msvcrt's _expand): a shrink keeps it where it is, with its
         // new size (HeapSize, _msize); a growth fails.
         if bytes > old_size {
-            // provenance: wine-informed dlls/ntdll/heap.c RtlReAllocateHeap (LGPL-2.1-or-later)
+            // provenance: wine-informed dlls/ntdll/heap.c RtlReAllocateHeap
             // Wine (RtlReAllocateHeap) grows a block in place when the space after it is free
             // (dlls/kernel32/tests/heap.c: HEAP_REALLOC_IN_PLACE_ONLY to 3/2 the size succeeds);
             // this heap doesn't, so the growth fails where Wine's may succeed. Reported.
