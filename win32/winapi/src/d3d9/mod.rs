@@ -212,6 +212,7 @@ const D3DUSAGE_AUTOGENMIPMAP: u32 = 0x400;
 const D3DTEXF_NONE: u32 = 0;
 const D3DTEXF_LINEAR: u32 = 2;
 
+// provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init (LGPL-2.1-or-later)
 /// GetAutoGenFilterType of a 2D or cube texture. Wine: dlls/d3d9/texture.c d3d9_texture_init
 /// starts it at D3DTEXF_LINEAR with D3DUSAGE_AUTOGENMIPMAP, else D3DTEXF_NONE;
 /// d3d9_texture_2d/cube_GetAutoGenFilterType return it.
@@ -226,6 +227,7 @@ fn autogen_filter(this: u32) -> u32 {
     })
 }
 
+// provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType (LGPL-2.1-or-later)
 /// SetAutoGenFilterType of a 2D or cube texture. Wine: dlls/d3d9/texture.c
 /// d3d9_texture_2d/cube_SetAutoGenFilterType: D3DTEXF_NONE is D3DERR_INVALIDCALL; any other is
 /// kept (with or without AUTOGENMIPMAP, a WARN there), D3D_OK.
@@ -425,6 +427,10 @@ fn rebuild_backend(ctx: &mut Context, width: u32, height: u32) -> bool {
     }
     backend::recreate(ctx.thread_id, width, height);
     let mut st = lock();
+    // The new backend starts without ddraw's screen palette (issue 503): hand it again.
+    if let Some((entries, objs)) = st.screen_palette.clone() {
+        backend::set_screen_palette(&entries, &objs);
+    }
     // Levels whose guest copy was freed (THESEUS_D3D9_COPIES=drop) have nothing to come back from.
     st.uploaded.clear();
     let gone = st.objects.values().filter(|o| o.dropped).count();
@@ -1821,14 +1827,53 @@ mod read_shader_tests {
     }
 }
 
+// provenance: wine-informed dlls/wined3d/shader.c wined3d_shader_get_byte_code (LGPL-2.1-or-later)
 /// Copy `blob` to guest memory at `data` with its size in `*size` (GetFunction,
 /// GetDeclaration): null `data` asks for the size only.
-fn out_blob(ctx: &mut Context, blob: &[u8], data: u32, size: u32, unit: u32) -> u32 {
-    if data != 0 {
-        ctx.memory[data..][..blob.len()].copy_from_slice(blob);
+/// A shader's bytecode out (GetFunction). Wine: dlls/wined3d/shader.c
+/// wined3d_shader_get_byte_code: NULL `data` answers the size in *size; a *size smaller than
+/// the bytecode is D3DERR_INVALIDCALL with nothing written (not D3DERR_MOREDATA, despite MSDN);
+/// else the bytecode is copied and *size left as it was. (A NULL `size` crashes in Wine:
+/// D3DERR_INVALIDCALL here.)
+fn out_bytecode(ctx: &mut Context, blob: &[u8], data: u32, size: u32) -> u32 {
+    if size == 0 {
+        return D3DERR_INVALIDCALL;
     }
-    if size != 0 {
-        ctx.memory.write::<u32>(size, blob.len() as u32 / unit);
+    let len = blob.len() as u32;
+    if data == 0 {
+        if !crate::guest::write_bytes(&mut ctx.memory, size, &len.to_le_bytes()) {
+            return D3DERR_INVALIDCALL;
+        }
+        return S_OK;
+    }
+    let have = crate::guest::bytes(&ctx.memory, size, 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes);
+    match have {
+        Some(have) if have >= len => {
+            if crate::guest::write_bytes(&mut ctx.memory, data, blob) {
+                S_OK
+            } else {
+                crate::guest::bad_pointer("GetFunction", data);
+                D3DERR_INVALIDCALL
+            }
+        }
+        _ => D3DERR_INVALIDCALL,
+    }
+}
+
+// provenance: wine-informed dlls/d3d9/vertexdeclaration.c d3d9_vertex_declaration_GetDeclaration (LGPL-2.1-or-later)
+/// A vertex declaration's elements out (GetDeclaration). Wine: dlls/d3d9/vertexdeclaration.c
+/// d3d9_vertex_declaration_GetDeclaration: *count is always written; the elements are copied
+/// when `elements` isn't NULL (no size check, as Wine's).
+fn out_elements(ctx: &mut Context, blob: &[u8], elements: u32, count: u32) -> u32 {
+    let n = (blob.len() / 8) as u32;
+    if count == 0 || !crate::guest::write_bytes(&mut ctx.memory, count, &n.to_le_bytes()) {
+        return D3DERR_INVALIDCALL;
+    }
+    if elements != 0 && !crate::guest::write_bytes(&mut ctx.memory, elements, blob) {
+        crate::guest::bad_pointer("GetDeclaration", elements);
+        return D3DERR_INVALIDCALL;
     }
     S_OK
 }
@@ -7016,7 +7061,7 @@ pub mod IDirect3DVertexDeclaration9 {
             .get(&this)
             .map(|o| o.blob.clone())
             .unwrap_or_default();
-        out_blob(ctx, &blob, a0, pNumElements, 8)
+        out_elements(ctx, &blob, a0, pNumElements)
     }
 }
 
@@ -7084,7 +7129,7 @@ pub mod IDirect3DVertexShader9 {
             .get(&this)
             .map(|o| o.blob.clone())
             .unwrap_or_default();
-        out_blob(ctx, &blob, a0, pSizeOfData, 1)
+        out_bytecode(ctx, &blob, a0, pSizeOfData)
     }
 }
 
@@ -7152,7 +7197,7 @@ pub mod IDirect3DPixelShader9 {
             .get(&this)
             .map(|o| o.blob.clone())
             .unwrap_or_default();
-        out_blob(ctx, &blob, a0, pSizeOfData, 1)
+        out_bytecode(ctx, &blob, a0, pSizeOfData)
     }
 }
 

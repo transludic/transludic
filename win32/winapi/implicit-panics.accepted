@@ -757,8 +757,6 @@ d3d9/mod.rs::note_locked::arith::(last.0+last.1).max(off+len)-last.0 1
 d3d9/mod.rs::note_locked::arith::last.0+last.1 1
 d3d9/mod.rs::object_data::slice::ctx.memory[data..][..o.sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/mod.rs::object_data::unwrap::st.objects.get_mut(&this).unwrap() 1
-d3d9/mod.rs::out_blob::div::blob.len()asu32/unit 1
-d3d9/mod.rs::out_blob::slice::ctx.memory[data..][..blob.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d9/mod.rs::read_decl::arith::addr+8*i 1
 d3d9/mod.rs::read_level::arith::(o.width*o.height) 1
 d3d9/mod.rs::read_level::arith::n*4 2

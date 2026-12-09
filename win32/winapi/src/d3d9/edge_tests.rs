@@ -881,3 +881,89 @@ fn autogen_filter_type_as_wine() {
         },
     );
 }
+
+/// GetFunction and GetDeclaration size handling as tools/wineprobe/d3d9_bytecode.c recorded
+/// them under Wine 12 (issue 599; wined3d_shader_get_byte_code,
+/// d3d9_vertex_declaration_GetDeclaration): a NULL buffer answers the size; a smaller *size is
+/// D3DERR_INVALIDCALL with nothing written; an exact or larger one gets the bytecode and keeps
+/// its *size; GetDeclaration always writes the count.
+// provenance: wine-informed dlls/wined3d/shader.c wined3d_shader_get_byte_code
+#[test]
+fn bytecode_size_as_wine() {
+    in_own_process(concat!(module_path!(), "::bytecode_size_as_wine"), || {
+        let mut ctx = context();
+        let (vs, decl, size, buf) = (0xf000, 0xf004, 0x2000, 0x2100);
+        let code: Vec<u8> = [
+            0xfffe0101u32,
+            0x0000001f,
+            0x80000000,
+            0x900f0000,
+            0x00000001,
+            0xc00f0000,
+            0x90e40000,
+            0x0000ffff,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let elems: Vec<u8> = [0u32, 0x0002_0000, 0, 0x00ff_0000, 0x0011_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .take(16)
+            .collect();
+        {
+            let mut st = lock();
+            st.objects.insert(
+                vs,
+                Object {
+                    refs: 1,
+                    blob: code.clone(),
+                    ..Default::default()
+                },
+            );
+            st.objects.insert(
+                decl,
+                Object {
+                    refs: 1,
+                    blob: elems.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        let len = code.len() as u32;
+        ctx.memory.write::<u32>(size, 0xdead);
+        assert_eq!(
+            IDirect3DVertexShader9::GetFunction(&mut ctx, vs, 0, size),
+            S_OK
+        );
+        assert_eq!(ctx.memory.read::<u32>(size), len);
+        ctx.memory.write::<u32>(size, len - 4);
+        ctx.memory.write::<u32>(buf, 0xcccc_cccc);
+        assert_eq!(
+            IDirect3DVertexShader9::GetFunction(&mut ctx, vs, buf, size),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(ctx.memory.read::<u32>(size), len - 4);
+        assert_eq!(ctx.memory.read::<u32>(buf), 0xcccc_cccc);
+        ctx.memory.write::<u32>(size, len + 16);
+        assert_eq!(
+            IDirect3DVertexShader9::GetFunction(&mut ctx, vs, buf, size),
+            S_OK
+        );
+        assert_eq!(ctx.memory.read::<u32>(size), len + 16);
+        assert_eq!(ctx.memory.read::<u32>(buf), 0xfffe0101);
+        // A buffer past the end of guest memory: refused, not a host panic.
+        ctx.memory.write::<u32>(size, len);
+        let end = 0xffff_fff0;
+        assert_eq!(
+            IDirect3DVertexShader9::GetFunction(&mut ctx, vs, end, size),
+            D3DERR_INVALIDCALL
+        );
+        ctx.memory.write::<u32>(size, 0xdead);
+        assert_eq!(
+            IDirect3DVertexDeclaration9::GetDeclaration(&mut ctx, decl, 0, size),
+            S_OK
+        );
+        assert_eq!(ctx.memory.read::<u32>(size), 2);
+    });
+}
