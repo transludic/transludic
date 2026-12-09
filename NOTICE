@@ -68,6 +68,7 @@ Copyright lines of the Wine files each one derives from are at its top.
   msvcr71.rs, locale.rs and string.rs ERRLIST (dlls/msvcrt); msvcrt/startup.rs
   exception_filter; kernel32/sort.rs and the nls_*.bin sort tables (from
   nls/sortdefault.nls); kernel32/memstatus_wine.rs (GlobalMemoryStatus's clamps);
+  kernel32/heap_realloc_tests.rs (two HeapReAlloc checks);
   kernel32/wine_ported_tests.rs; opengl32/pixelformat.rs (choose) and
   glcov_tests.rs; ddraw/surface.rs, ddraw/ddraw.rs (release_surface's
   cleanup) and ddraw/wine_probe_tests.rs; gdi32/dc.rs (the ROP2 table),
@@ -79,7 +80,6 @@ Copyright lines of the Wine files each one derives from are at its top.
   msacm32_adpcm_wine.rs (dlls/msadp32.acm); ws2_32_tests.rs (a test table);
   msvcrt/string.rs strtok (dlls/msvcrt/string.c); shell32.rs (a test); user32/wine_tests.rs; gdi32/misc.rs (the
   GetDeviceCaps constants); ws2_32.rs and kernel32/heap.rs (a test each);
-  kernel32/heap_realloc_tests.rs (two HeapReAlloc checks);
   kernel32/nls.rs and nls_casemap.bin, nls_ctype.bin (from Wine's nls/);
   kernel32/console.rs (FillConsoleOutputCharacterA, the set_output_info
   checks); d3d9/mod.rs out_blob and Query GetData; more of gdi32/font.rs
