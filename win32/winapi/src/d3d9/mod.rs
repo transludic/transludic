@@ -261,6 +261,8 @@ pub struct State {
     pub creation: [u32; 4],
     pub backbuffer: u32,
     pub depth_stencil: u32,
+    /// Between BeginScene and EndScene (wined3d's device->inScene).
+    pub in_scene: bool,
     pub render_targets: [u32; 4],
     /// Render states by D3DRENDERSTATETYPE, texture stage states by stage and type, sampler
     /// states by sampler (`sampler_index`) and type: Wine's defaults from CreateDevice/Reset.
@@ -793,6 +795,9 @@ fn flag_render_state(state: u32, value: u32) {
 }
 
 pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
+    // Wine: dlls/wined3d/device.c wined3d_device_reset ends a scene in progress.
+    // provenance: wine-informed dlls/wined3d/device.c wined3d_device_reset
+    st.in_scene = false;
     let f = |v: f32| v.to_bits();
     let mut r = vec![0u32; 256];
     let set = |r: &mut Vec<u32>, k: usize, v: u32| r[k] = v;
@@ -2329,15 +2334,31 @@ pub mod IDirect3D9 {
     pub fn CheckDeviceMultiSampleType(
         ctx: &mut Context,
         _this: u32,
-        _Adapter: u32,
+        Adapter: u32,
         _DeviceType: u32,
-        _SurfaceFormat: u32,
+        SurfaceFormat: u32,
         _Windowed: u32,
         MultiSampleType: u32,
         pQualityLevels: u32,
     ) -> u32 {
         note("IDirect3D9::CheckDeviceMultiSampleType");
-        // No multisampling (D3DMULTISAMPLE_NONE only).
+        // Wine: dlls/d3d9/directx.c d3d9_CheckDeviceMultiSampleType and dlls/wined3d/directx.c
+        // wined3d_check_device_multisample_type: an adapter past the last, a type past
+        // D3DMULTISAMPLE_16_SAMPLES or D3DFMT_UNKNOWN is D3DERR_INVALIDCALL.
+        // provenance: wine-informed dlls/d3d9/directx.c d3d9_CheckDeviceMultiSampleType
+        if Adapter != 0 || MultiSampleType > 16 || SurfaceFormat == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        // No multisampling (D3DMULTISAMPLE_NONE only). Wine answers D3D_OK for the types its GL
+        // driver can resolve (issue 0828: the wtrace oracle's llvmpipe has 4x); this device
+        // renders without multisampling, so it says so rather than accept a type it would
+        // ignore.
+        if MultiSampleType != 0 {
+            crate::faked::faked!(
+                "d3d9",
+                "IDirect3D9::CheckDeviceMultiSampleType: no multisample type is available (Wine has those its GL driver resolves)"
+            );
+        }
         if pQualityLevels != 0 {
             ctx.memory.write::<u32>(pQualityLevels, 1);
         }
@@ -3813,21 +3834,37 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT ()
     #[win32_derive::dllexport]
+    // Wine: dlls/wined3d/device.c wined3d_device_begin_scene: already in a scene is
+    // D3DERR_INVALIDCALL (issue 0829).
+    // provenance: wine-informed dlls/wined3d/device.c wined3d_device_begin_scene
     pub fn BeginScene(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::BeginScene");
         if super::tracing() {
             log::info!("trace IDirect3DDevice9::BeginScene ");
         }
+        let mut st = lock();
+        if st.in_scene {
+            return D3DERR_INVALIDCALL;
+        }
+        st.in_scene = true;
         S_OK
     }
 
     /// HRESULT ()
     #[win32_derive::dllexport]
+    // Wine: dlls/wined3d/device.c wined3d_device_end_scene: not in a scene is
+    // D3DERR_INVALIDCALL (issue 0829).
+    // provenance: wine-informed dlls/wined3d/device.c wined3d_device_end_scene
     pub fn EndScene(_ctx: &mut Context, _this: u32) -> u32 {
         note("IDirect3DDevice9::EndScene");
         if super::tracing() {
             log::info!("trace IDirect3DDevice9::EndScene ");
         }
+        let mut st = lock();
+        if !st.in_scene {
+            return D3DERR_INVALIDCALL;
+        }
+        st.in_scene = false;
         S_OK
     }
 
@@ -3846,6 +3883,18 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::Clear");
         if tracing() {
             log::info!("trace Clear {rect_count} {flags:#x} {color:#x} {z} {stencil}");
+        }
+        // Wine: dlls/wined3d/device.c wined3d_device_clear: rects with a zero count clear
+        // nothing (D3D_OK); D3DCLEAR_ZBUFFER or D3DCLEAR_STENCIL with no depth-stencil set is
+        // D3DERR_INVALIDCALL, and nothing is cleared (issue 0829).
+        // provenance: wine-informed dlls/wined3d/device.c wined3d_device_clear
+        const D3DCLEAR_ZBUFFER: u32 = 2;
+        const D3DCLEAR_STENCIL: u32 = 4;
+        if rect_count == 0 && rects != 0 {
+            return S_OK;
+        }
+        if flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) != 0 && lock().depth_stencil == 0 {
+            return D3DERR_INVALIDCALL;
         }
         let r: Vec<[i32; 4]> = (0..if rects == 0 { 0 } else { rect_count })
             .map(|i| ctx.memory.read::<[i32; 4]>(rects + 16 * i))
@@ -7566,6 +7615,8 @@ pub mod IDirect3DQuery9 {
 mod edge_tests;
 #[cfg(test)]
 mod edge_tests_ddcov;
+#[cfg(test)]
+mod edge_tests_scene;
 #[cfg(test)]
 mod stateblock_tests;
 
