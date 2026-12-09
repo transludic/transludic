@@ -27,6 +27,7 @@ const MMSYSERR_INVALPARAM: u32 = 11;
 
 // Wine: dlls/winmm/winmm.c auxGetDevCapsA (no caps: MMSYSERR_INVALPARAM) -> auxGetDevCapsW (no
 // such device: MMSYSERR_BADDEVICEID)
+// provenance: wine-informed dlls/winmm/winmm.c auxGetDevCapsA
 #[win32_derive::dllexport]
 pub fn auxGetDevCapsA(_ctx: &mut Context, _uDeviceID: u32, pac: u32, _cbac: u32) -> u32 {
     if pac == 0 {
@@ -36,6 +37,7 @@ pub fn auxGetDevCapsA(_ctx: &mut Context, _uDeviceID: u32, pac: u32, _cbac: u32)
 }
 
 // Wine: dlls/winmm/winmm.c auxSetVolume (no such device: MMSYSERR_INVALHANDLE)
+// provenance: wine-informed dlls/winmm/winmm.c auxSetVolume
 #[win32_derive::dllexport]
 pub fn auxSetVolume(_ctx: &mut Context, _uDeviceID: u32, _dwVolume: u32) -> u32 {
     MMSYSERR_INVALHANDLE
@@ -43,6 +45,7 @@ pub fn auxSetVolume(_ctx: &mut Context, _uDeviceID: u32, _dwVolume: u32) -> u32 
 
 /// auxGetVolume: no auxiliary device, so MMSYSERR_INVALHANDLE for any id (the volume is left).
 // Wine: dlls/winmm/winmm.c auxGetVolume (MMDRV_Get finds no device: MMSYSERR_INVALHANDLE)
+// provenance: wine-informed dlls/winmm/winmm.c auxGetVolume
 #[win32_derive::dllexport]
 pub fn auxGetVolume(_ctx: &mut Context, _uDeviceID: u32, _lpdwVolume: u32) -> u32 {
     MMSYSERR_INVALHANDLE
@@ -90,7 +93,7 @@ pub fn PlaySoundA(_ctx: &mut Context, _pszSound: u32, _hmod: HMODULE, _fdwSound:
 }
 
 #[cfg(test)]
-// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs) (LGPL-2.1-or-later)
+// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs)
 mod aux_mci_tests {
     use super::*;
 
@@ -133,13 +136,47 @@ mod aux_mci_tests {
         const MCI_OPEN_TYPE: u32 = 0x2000;
         const MCI_OPEN_TYPE_ID: u32 = 0x1000;
         const MCI_WAIT: u32 = 2;
+        const MCI_OPEN_ELEMENT: u32 = 0x200;
+        const MCI_OPEN_ELEMENT_ID: u32 = 0x800;
+        // The probe's opens: "cdaudio" by name, MCI_DEVTYPE_CD_AUDIO (516) by id.
+        let name = 0x3200;
+        assert!(crate::guest::write_cstr(&mut ctx.memory, name, b"cdaudio"));
+        ctx.memory.write::<[u32; 5]>(parms, [0, 0, name, 0, 0]);
         assert_eq!(
             mci(ctx, 0, MCI_OPEN, MCI_OPEN_TYPE, parms),
             probe("mci_open_cdaudio")
         );
+        ctx.memory.write::<[u32; 5]>(parms, [0, 0, 516, 0, 0]);
         assert_eq!(
             mci(ctx, 0, MCI_OPEN, MCI_OPEN_TYPE | MCI_OPEN_TYPE_ID, parms),
             probe("mci_open_cdaudio_id")
+        );
+        // MCI_Open's parameter checks.
+        ctx.memory.write::<[u32; 5]>(parms, [0; 5]);
+        assert_eq!(
+            mci(ctx, 0, MCI_OPEN, MCI_OPEN_TYPE, parms),
+            probe("mci_open_nulltype")
+        );
+        ctx.memory.write::<[u32; 5]>(parms, [0, 0, 0x300, 0, 0]);
+        assert_eq!(
+            mci(ctx, 0, MCI_OPEN, MCI_OPEN_TYPE | MCI_OPEN_TYPE_ID, parms),
+            probe("mci_open_badtypeid")
+        );
+        ctx.memory.write::<[u32; 5]>(parms, [0; 5]);
+        assert_eq!(
+            mci(ctx, 0, MCI_OPEN, MCI_OPEN_ELEMENT, parms),
+            probe("mci_open_nullelement")
+        );
+        ctx.memory.write::<[u32; 5]>(parms, [0, 0, 0, name, 0]);
+        assert_eq!(
+            mci(
+                ctx,
+                0,
+                MCI_OPEN,
+                MCI_OPEN_ELEMENT | MCI_OPEN_ELEMENT_ID,
+                parms
+            ),
+            probe("mci_open_elementid")
         );
         assert_eq!(mci(ctx, 1, MCI_PLAY, 0, 0), probe("mci_play_baddev"));
         assert_eq!(mci(ctx, 1, MCI_STOP, 0, 0), probe("mci_stop_baddev"));
@@ -159,5 +196,49 @@ mod aux_mci_tests {
         );
         assert!(include_str!("../jksw_wine_probe.txt").contains("mci_sysinfo_cd ret=0 n=7"));
         assert_eq!(ctx.memory.read::<u32>(n), 0, "no MCI drivers here");
+
+        // MCI_SysInfo's checks.
+        const MCI_SYSINFO_OPEN: u32 = 0x200;
+        assert_eq!(
+            mci(ctx, 0xffff, MCI_SYSINFO, 0x100, 0),
+            probe("mci_sysinfo_null")
+        );
+        ctx.memory.write::<[u32; 5]>(parms, [0, 0, 4, 0, 0]);
+        assert_eq!(
+            mci(ctx, 0xffff, MCI_SYSINFO, 0x100, parms),
+            probe("mci_sysinfo_noreturn")
+        );
+        ctx.memory.write::<u32>(n, 0xdead);
+        ctx.memory.write::<[u32; 5]>(parms, [0, n, 2, 0, 0]);
+        assert_eq!(
+            mci(ctx, 0xffff, MCI_SYSINFO, 0x100, parms),
+            probe("mci_sysinfo_small")
+        );
+        assert_eq!(
+            ctx.memory.read::<u32>(n),
+            0xdead,
+            "mci_sysinfo_small n=57005"
+        );
+        ctx.memory.write::<[u32; 5]>(parms, [0, n, 4, 0, 0]);
+        assert_eq!(
+            mci(ctx, 0xffff, MCI_SYSINFO, 0x100 | MCI_SYSINFO_OPEN, parms),
+            probe("mci_sysinfo_open")
+        );
+        assert_eq!(ctx.memory.read::<u32>(n), 0, "mci_sysinfo_open n=0");
+        // Of one type, on device 0: Wine says 1 CD audio driver (its FIXME's guess); none here.
+        ctx.memory.write::<u32>(n, 0xdead);
+        ctx.memory.write::<[u32; 5]>(parms, [0, n, 4, 0, 516]);
+        assert_eq!(
+            mci(ctx, 0, MCI_SYSINFO, 0x100, parms),
+            probe("mci_sysinfo_type_cd")
+        );
+        assert!(include_str!("../jksw_wine_probe.txt").contains("mci_sysinfo_type_cd ret=0 n=1"));
+        assert_eq!(ctx.memory.read::<u32>(n), 0, "no CD audio driver here");
+        ctx.memory.write::<[u32; 5]>(parms, [0, n, 4, 0, 520]);
+        assert_eq!(
+            mci(ctx, 0, MCI_SYSINFO, 0x100, parms),
+            probe("mci_sysinfo_type_dv")
+        );
+        assert_eq!(ctx.memory.read::<u32>(n), 0, "mci_sysinfo_type_dv n=0");
     }
 }

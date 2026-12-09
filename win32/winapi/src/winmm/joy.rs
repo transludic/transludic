@@ -15,6 +15,7 @@ const SIZEOF_JOYINFOEX: u32 = 52;
 
 /// joyGetNumDevs: the slots the driver has, not the joysticks attached: 16.
 // Wine: dlls/winmm/joystick.c joyGetNumDevs (ARRAY_SIZE(joysticks))
+// provenance: wine-informed dlls/winmm/joystick.c joyGetNumDevs
 #[win32_derive::dllexport]
 pub fn joyGetNumDevs(_ctx: &mut Context) -> u32 {
     SLOTS
@@ -24,6 +25,7 @@ pub fn joyGetNumDevs(_ctx: &mut Context) -> u32 {
 /// JOYCAPS2A's JOYERR_PARMS, then (no joystick in any slot) JOYERR_PARMS.
 // Wine: dlls/winmm/joystick.c joyGetDevCapsA -> joyGetDevCapsW (id ~0: JOYERR_NOERROR, the
 // driver's caps; past the slots or no device there: JOYERR_PARMS)
+// provenance: wine-informed dlls/winmm/joystick.c joyGetDevCapsA
 #[win32_derive::dllexport]
 pub fn joyGetDevCapsA(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u32 {
     if pjc == 0 {
@@ -33,8 +35,14 @@ pub fn joyGetDevCapsA(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u3
         return JOYERR_PARMS;
     }
     if uJoyID == u32::MAX {
-        // Wine answers JOYERR_NOERROR and copies its (unset) W caps: zeroes here.
-        if !crate::guest::write_bytes(&mut ctx.memory, pjc, &vec![0; cbjc as usize]) {
+        // Wine answers JOYERR_NOERROR with its W caps zeroed but for szRegKey "DINPUT.DLL",
+        // converted: JOYCAPSA's szRegKey is at 112 (wMid, wPid, szPname[32], 15 UINTs).
+        const REGKEY_AT: usize = 112;
+        let mut caps = vec![0u8; cbjc as usize];
+        for (d, s) in caps.iter_mut().skip(REGKEY_AT).zip(b"DINPUT.DLL") {
+            *d = *s;
+        }
+        if !crate::guest::write_bytes(&mut ctx.memory, pjc, &caps) {
             crate::guest::bad_pointer("joyGetDevCapsA", pjc);
             return MMSYSERR_INVALPARAM;
         }
@@ -46,6 +54,7 @@ pub fn joyGetDevCapsA(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u3
 /// joyGetPosEx: no info MMSYSERR_INVALPARAM; else JOYERR_PARMS (a slot past the 16, a short
 /// JOYINFOEX, or no joystick in the slot).
 // Wine: dlls/winmm/joystick.c joyGetPosEx
+// provenance: wine-informed dlls/winmm/joystick.c joyGetPosEx
 #[win32_derive::dllexport]
 pub fn joyGetPosEx(ctx: &mut Context, _uJoyID: u32, pji: u32) -> u32 {
     if pji == 0 {
@@ -63,6 +72,7 @@ pub fn joyGetPosEx(ctx: &mut Context, _uJoyID: u32, pji: u32) -> u32 {
 /// joyGetPos: joyGetPosEx's answer for X, Y, Z and the buttons; the JOYINFO is left alone on
 /// failure (always, with no joystick).
 // Wine: dlls/winmm/joystick.c joyGetPos (no info: MMSYSERR_INVALPARAM; joyGetPosEx's error)
+// provenance: wine-informed dlls/winmm/joystick.c joyGetPos
 #[win32_derive::dllexport]
 pub fn joyGetPos(_ctx: &mut Context, _uJoyID: u32, pji: u32) -> u32 {
     if pji == 0 {
@@ -71,7 +81,7 @@ pub fn joyGetPos(_ctx: &mut Context, _uJoyID: u32, pji: u32) -> u32 {
     JOYERR_PARMS
 }
 
-// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs) (LGPL-2.1-or-later)
+// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs)
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +134,20 @@ mod tests {
             joyGetDevCapsA(ctx, 0, 0, SIZEOF_JOYCAPSA),
             want("joydevcaps_null")
         );
+        // id ~0: the caps zeroed but for szRegKey (the probe fills them with 0xcc first).
+        assert!(crate::guest::write_bytes(
+            &mut ctx.memory,
+            caps,
+            &[0xcc; 404]
+        ));
+        let r = joyGetDevCapsA(ctx, u32::MAX, caps, SIZEOF_JOYCAPSA);
+        let regkey = ctx.memory.read_str(caps + 112);
+        let pname0 = ctx.memory.read::<u8>(caps + 4);
+        let xmax = ctx.memory.read::<u32>(caps + 40);
+        let oem0 = ctx.memory.read::<u8>(caps + 144);
+        let got = format!(
+            "joydevcaps_minus1 ret={r} regkey={regkey} pname0={pname0} xmax={xmax} oem0={oem0}"
+        );
+        assert!(probe.lines().any(|l| l == got), "{got}");
     }
 }

@@ -1,7 +1,7 @@
 # wine: wine-12.0-rc1
-# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B740000: builtin
-# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7B310000: builtin
-# winmm: build_module Loaded L"C:\\windows\\system32\\winmm.dll" at 7A8E0000: builtin
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B9E0000: builtin
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7B5B0000: builtin
+# winmm: build_module Loaded L"C:\\windows\\system32\\winmm.dll" at 7AB80000: builtin
 loadmodule_null ret=2
 loadmodule_missing ret=2 err=2
 animate ret=1
@@ -34,6 +34,7 @@ joydevcaps0 ret=165
 joydevcaps_size ret=165
 joydevcaps16 ret=165
 joydevcaps_null ret=11
+joydevcaps_minus1 ret=0 regkey=DINPUT.DLL pname0=0 xmax=0 oem0=0
 joycaps_sizeof a=404
 waveoutgetid_nullptr ret=11
 waveoutgetid_bad ret=5 id=dead
@@ -51,6 +52,16 @@ mci_stop_baddev ret=257
 mci_close_baddev ret=257
 mci_close_all ret=0
 mci_sysinfo_cd ret=0 n=7
+mci_sysinfo_null ret=297
+mci_sysinfo_noreturn ret=268
+mci_sysinfo_small ret=268 n=57005
+mci_sysinfo_open ret=0 n=0
+mci_sysinfo_type_cd ret=0 n=1
+mci_sysinfo_type_dv ret=0 n=0
+mci_open_nulltype ret=297
+mci_open_badtypeid ret=270
+mci_open_nullelement ret=297
+mci_open_elementid ret=259
 auxnumdevs ret=0
 auxgetvolume0 ret=5 v=deadbeef
 auxgetvolume_null ret=5

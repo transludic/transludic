@@ -21,16 +21,29 @@ pub fn MessageBoxExA(
     super::MessageBoxA(ctx, hWnd, lpText, lpCaption, uType)
 }
 
+// provenance: clean tools/wineprobe/user32_msgbox_ex.c (Wine 12 run outputs)
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Wine's MessageBoxA is MessageBoxExA(LANG_NEUTRAL) (dlls/user32/msgbox.c): any language
-    /// answers as MessageBoxA does.
+    /// Wine 12's answers (deusex-web tools/wineprobe/user32_msgbox_ex.c): an MB_OK box,
+    /// accepted, returns IDOK through MessageBoxA and through MessageBoxExA in any language.
+    /// We draw no box and answer as an accepted one.
+    const PROBE: &str = include_str!("msgbox_ex_wine_probe.txt");
+
+    fn probe(name: &str) -> u32 {
+        PROBE
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(" ret="))
+            .and_then(|v| v.split(' ').next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("{name} not in the probe"))
+    }
+
     #[test]
-    fn message_box_ex_is_message_box() {
+    fn message_box_ex_as_wine() {
         crate::test_util::in_own_process(
-            concat!(module_path!(), "::message_box_ex_is_message_box"),
+            concat!(module_path!(), "::message_box_ex_as_wine"),
             || {
                 let mut ctx = crate::test_util::context();
                 assert!(crate::guest::write_cstr(&mut ctx.memory, 0x2000, b"text"));
@@ -40,10 +53,20 @@ mod tests {
                     b"caption"
                 ));
                 let (t, c) = (Ptr::new(0x2000), Ptr::new(0x2100));
-                let a = crate::user32::MessageBoxA(&mut ctx, HWND::null(), t, c, 0);
-                for lang in [0, 0x409, 0x407] {
+                assert_eq!(
+                    crate::user32::MessageBoxA(&mut ctx, HWND::null(), t, c, 0),
+                    probe("msgbox_a")
+                );
+                for (lang, name) in [
+                    (0, "msgbox_ex_0"),
+                    (0x409, "msgbox_ex_409"),
+                    (0x407, "msgbox_ex_407"),
+                ] {
                     let (t, c) = (Ptr::new(0x2000), Ptr::new(0x2100));
-                    assert_eq!(MessageBoxExA(&mut ctx, HWND::null(), t, c, 0, lang), a);
+                    assert_eq!(
+                        MessageBoxExA(&mut ctx, HWND::null(), t, c, 0, lang),
+                        probe(name)
+                    );
                 }
             },
         );

@@ -25,6 +25,8 @@ pub struct State {
     volume: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// waveOutReset: resets asked for, and done by the mixer thread.
     reset: std::sync::Arc<(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU32)>,
+    /// waveOutClose: set before WOM_CLOSE, so the mixer thread reports no block after it.
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 // provenance: wine-informed dlls/winmm/waveform.c waveOutGetID, waveOutClose, waveOutReset/WINMM_Reset, waveOutSetVolume (LGPL-2.1-or-later)
@@ -33,6 +35,7 @@ const HWO: u32 = 1;
 
 /// Whether `hwo` is the open device's handle (Wine: WINMM_GetDeviceFromHWAVE and
 /// WINMM_ValidateAndLock: else MMSYSERR_INVALHANDLE).
+// provenance: wine-informed dlls/winmm/waveform.c open_device
 fn open_device(hwo: u32) -> bool {
     hwo == HWO && state().wave.is_some()
 }
@@ -180,6 +183,7 @@ impl Notify {
 ///
 /// Strategy: waveOutWrite pushes the pointer to the buffer to the queue,
 /// and we pull it out here and pass it to SDL.
+// provenance: wine-informed dlls/winmm/waveform.c thread_proc
 fn thread_proc(
     ctx: &mut Context,
     stream: host::AudioStream,
@@ -200,18 +204,13 @@ fn thread_proc(
         len: u32,
     }
     let mut queued_blocks: VecDeque<QueuedBlock> = VecDeque::new();
-    // A block done: WHDR_DONE set, WHDR_INQUEUE cleared, the program told.
-    let done = |ctx: &mut Context, addr: u32| {
-        let ptr = crate::Ptr::<WAVEHDR>::new(addr);
-        if let Some(mut header) = ptr.read(&ctx.memory) {
-            header.dwFlags.insert(WHDR::DONE);
-            header.dwFlags.remove(WHDR::INQUEUE);
-            let _ = ptr.write(&mut ctx.memory, header);
-        }
-        notify.send(ctx, HWO, MM_WOM::DONE as u32, addr);
-    };
+    let done = |ctx: &mut Context, addr: u32| block_done(ctx, &notify, &shared.closed, addr);
 
     loop {
+        // waveOutClose: the device is stopped; nothing more is played or reported.
+        if shared.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         // waveOutReset: every block written so far is done, in order, without playing on.
         // Wine: dlls/winmm/waveform.c WINMM_Reset (the client stopped and reset, then each
         // queued header WHDR_DONE and WOM_DONE). The samples already handed to the host's
@@ -392,6 +391,7 @@ pub fn waveOutOpen(
     let shared = Shared {
         volume: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
         reset: std::sync::Arc::default(),
+        closed: std::sync::Arc::default(),
         channels: fmt.nChannels,
     };
     state().wave = Some(State {
@@ -400,6 +400,7 @@ pub fn waveOutOpen(
         device: uDeviceID,
         volume: shared.volume.clone(),
         reset: shared.reset.clone(),
+        closed: shared.closed.clone(),
     });
 
     kernel32::lock().create_thread(ctx, "winmm thread".to_string(), false, move |ctx| {
@@ -415,6 +416,7 @@ pub fn waveOutOpen(
 /// waveOutReset: playback stops; every block written is marked done (WHDR_DONE, WOM_DONE) in
 /// order before this returns. MMSYSERR_INVALHANDLE unless `hwo` is the open device.
 // Wine: dlls/winmm/waveform.c waveOutReset -> WINMM_Reset
+// provenance: wine-informed dlls/winmm/waveform.c waveOutReset
 #[win32_derive::dllexport]
 pub fn waveOutReset(_ctx: &mut Context, hwo: u32) -> u32 {
     if !open_device(hwo) {
@@ -452,6 +454,7 @@ pub fn waveOutRestart(_ctx: &mut Context, _hwo: u32) -> u32 {
 /// waveOutSetVolume: the device's left (low word) and right (high word) volume, applied to
 /// what is written from now on; MMSYSERR_INVALHANDLE unless `hwo` is the open device.
 // Wine: dlls/winmm/waveform.c waveOutSetVolume (the stream's channel volumes, each word / 0xffff)
+// provenance: wine-informed dlls/winmm/waveform.c waveOutSetVolume
 #[win32_derive::dllexport]
 pub fn waveOutSetVolume(_ctx: &mut Context, hwo: u32, dwVolume: u32) -> u32 {
     if !open_device(hwo) {
@@ -468,6 +471,7 @@ pub fn waveOutSetVolume(_ctx: &mut Context, hwo: u32, dwVolume: u32) -> u32 {
 /// MMSYSERR_INVALHANDLE unless `hwo` is the open device.
 // Wine: dlls/winmm/waveform.c waveOutClose (WINMM_ValidateAndLock, WODM_CLOSE, then
 // WINMM_NotifyClient(WOM_CLOSE); blocks still queued don't stop it)
+// provenance: wine-informed dlls/winmm/waveform.c waveOutClose
 #[win32_derive::dllexport]
 pub fn waveOutClose(ctx: &mut Context, hwo: u32) -> u32 {
     if !open_device(hwo) {
@@ -476,7 +480,9 @@ pub fn waveOutClose(ctx: &mut Context, hwo: u32) -> u32 {
     let Some(wave) = state().wave.take() else {
         return MMSYSERR_INVALHANDLE;
     };
-    // (Dropping the sender ends the mixer thread at its next wait.)
+    // The mixer thread stops reporting blocks now; dropping the sender ends it at its next wait.
+    wave.closed
+        .store(true, std::sync::atomic::Ordering::Release);
     let notify = wave.notify;
     drop(wave);
     notify.send(ctx, HWO, MM_WOM::CLOSE as u32, 0);
@@ -486,6 +492,7 @@ pub fn waveOutClose(ctx: &mut Context, hwo: u32) -> u32 {
 /// waveOutGetID: the device the handle was opened on (0, or WAVE_MAPPER) into `puDeviceID`.
 // Wine: dlls/winmm/waveform.c waveOutGetID (NULL: MMSYSERR_INVALPARAM, before the handle is
 // checked; not an open device: MMSYSERR_INVALHANDLE; the mapper's index is WAVE_MAPPER)
+// provenance: wine-informed dlls/winmm/waveform.c waveOutGetID
 #[win32_derive::dllexport]
 pub fn waveOutGetID(ctx: &mut Context, hwo: u32, puDeviceID: u32) -> u32 {
     if puDeviceID == 0 {
@@ -504,8 +511,32 @@ pub fn waveOutGetID(ctx: &mut Context, hwo: u32, puDeviceID: u32) -> u32 {
     MMSYSERR_NOERROR
 }
 
+/// A block done: WHDR_DONE set, WHDR_INQUEUE cleared, the program told (WOM_DONE); nothing
+/// once the device is closed.
+// Wine: dlls/winmm/waveform.c WOD_PushData/WOD_Close (WINMM_CloseDevice stops the device: no
+// WOM_DONE follows waveOutClose's WOM_CLOSE)
+// provenance: wine-informed dlls/winmm/waveform.c block_done
+fn block_done(
+    ctx: &mut Context,
+    notify: &Notify,
+    closed: &std::sync::atomic::AtomicBool,
+    addr: u32,
+) {
+    if closed.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let ptr = crate::Ptr::<WAVEHDR>::new(addr);
+    if let Some(mut header) = ptr.read(&ctx.memory) {
+        header.dwFlags.insert(WHDR::DONE);
+        header.dwFlags.remove(WHDR::INQUEUE);
+        let _ = ptr.write(&mut ctx.memory, header);
+    }
+    notify.send(ctx, HWO, MM_WOM::DONE as u32, addr);
+}
+
 /// What waveOutOpen shares with its mixer thread.
 struct Shared {
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     volume: std::sync::Arc<std::sync::atomic::AtomicU32>,
     reset: std::sync::Arc<(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU32)>,
     channels: u16,
@@ -680,7 +711,7 @@ mod tests {
 }
 
 #[cfg(test)]
-// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs) (LGPL-2.1-or-later)
+// provenance: clean tools/wineprobe/jksw_misc.c (Wine 12 run outputs)
 mod handle_tests {
     use super::*;
     use crate::test_util::{context, in_own_process};
@@ -735,6 +766,7 @@ mod handle_tests {
                 device: WAVE_MAPPER,
                 volume: volume.clone(),
                 reset: std::sync::Arc::default(),
+                closed: std::sync::Arc::default(),
             });
             assert_eq!(waveOutGetID(ctx, HWO, id), MMSYSERR_NOERROR);
             assert_eq!(ctx.memory.read::<u32>(id), WAVE_MAPPER);
@@ -752,6 +784,26 @@ mod handle_tests {
             );
             assert_eq!(waveOutClose(ctx, HWO), MMSYSERR_INVALHANDLE);
         });
+    }
+
+    /// A block finishing after waveOutClose is not reported: its header stays as it was.
+    #[test]
+    fn no_block_done_after_close() {
+        let mut ctx = crate::test_util::context();
+        let ctx = &mut ctx;
+        let hdr = 0x2000u32;
+        let flags_at = hdr + 16; // WAVEHDR's dwFlags
+        ctx.memory.write::<u32>(flags_at, 0x12); // WHDR_PREPARED | WHDR_INQUEUE
+        let closed = std::sync::atomic::AtomicBool::new(true);
+        block_done(ctx, &Notify::None, &closed, hdr);
+        assert_eq!(ctx.memory.read::<u32>(flags_at), 0x12);
+        closed.store(false, std::sync::atomic::Ordering::Release);
+        block_done(ctx, &Notify::None, &closed, hdr);
+        assert_eq!(
+            ctx.memory.read::<u32>(flags_at),
+            0x03,
+            "WHDR_DONE, not INQUEUE"
+        );
     }
 
     /// waveOutSetVolume's scaling: left by the low word, right by the high (stereo); mono by
