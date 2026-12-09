@@ -282,7 +282,7 @@ export class Telemetry {
     if (this.hosted) {
       // Never the input recording (a dev feature), and only crash reports unless sampled.
       if (kind === "input" || kind === "coverage" || (!this.sampled && !CRASH_KINDS.has(kind))) return;
-      if (kind === "fail" || kind === "error") {
+      if (kind === "fail" || kind === "error" || kind === "load-failure") {
         if (this.crashes++ >= MAX_CRASHES) return;
         // What the program logged before it: its tail (a sampled session sends all of it anyway).
         if (!this.sampled && this.log) {

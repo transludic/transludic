@@ -97,6 +97,15 @@ pub fn module_of(addr: u32) -> Option<&'static ModuleData> {
         .find(|d| addr.wrapping_sub(d.base) < d.size)
 }
 
+/// GetModuleHandle of a translated module: its handle once it is loaded, after any load another
+/// thread is running has finished (Wine: dlls/ntdll/loader.c LdrGetDllHandleEx takes the loader
+/// lock). On the thread loading it (its DllMain, or one of its imports') it counts as loaded.
+/// provenance: wine-informed dlls/ntdll/loader.c LdrGetDllHandleEx
+pub fn loaded_handle(ctx: &Context, data: &'static ModuleData) -> Option<u32> {
+    let _lock = LoaderLock::take(ctx.thread_id);
+    is_loaded(data).then_some(data.base)
+}
+
 /// Whether this module's DllMain has run (GetModuleHandle only finds loaded modules).
 pub fn is_loaded(data: &'static ModuleData) -> bool {
     let mods = MODULES.lock().unwrap();
@@ -142,7 +151,18 @@ pub fn load(ctx: &mut Context, name: &str) -> Option<Result<u32, LoadError>> {
 
 /// A module that didn't load: logged, and reported (natively a THESEUS_LOAD_FAILURE line, on
 /// the web the page's console and telemetry). The load itself fails (the caller's error).
+/// Once per module and reason: a program retrying a missing DLL every frame (WC2R) would
+/// otherwise report it every frame.
 fn report_failure(data: &'static ModuleData, why: &str) {
+    static SEEN: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.iter().any(|(m, w)| *m == data.name && w == why) {
+            log::debug!("{}: not loaded: {why} (again)", data.name);
+            return;
+        }
+        seen.push((data.name, why.to_string()));
+    }
     log::error!("{}: not loaded: {why}", data.name);
     host::report(
         "load_failure",
@@ -266,10 +286,21 @@ fn ensure_init(
     data: &'static ModuleData,
     at_start: bool,
 ) -> Result<(), LoadError> {
+    ensure_init_unwinding(ctx, data, at_start, true)
+}
+
+/// ensure_init; `unwind`: on a failure, detach what the load attached (not at startup, where
+/// the process ends without DLL_PROCESS_DETACH: Wine loader_init terminates it).
+fn ensure_init_unwinding(
+    ctx: &mut Context,
+    data: &'static ModuleData,
+    at_start: bool,
+    unwind: bool,
+) -> Result<(), LoadError> {
     let _lock = LoaderLock::take(ctx.thread_id);
     let mut attached = Vec::new();
     let r = attach(ctx, data, at_start, &mut attached);
-    if r.is_err() {
+    if r.is_err() && unwind {
         for &(m, reserved) in attached.iter().rev() {
             if m.is_dll && m.entry != 0 {
                 log::info!(
@@ -377,9 +408,7 @@ fn attach(
         }
     }
     set_state(data, InitState::Ready);
-    if data.is_dll && data.entry != 0 {
-        attached.push((data, if at_start { 1 } else { 0 }));
-    }
+    attached.push((data, if at_start { 1 } else { 0 }));
     Ok(())
 }
 
@@ -408,7 +437,7 @@ fn load_exe_imports(ctx: &mut Context, exe: &'static ModuleData) -> Result<(), L
         map_closure(ctx, d)?;
     }
     for &d in &deps {
-        ensure_init(ctx, d, true)?;
+        ensure_init_unwinding(ctx, d, true, false)?;
     }
     Ok(())
 }
@@ -1022,6 +1051,114 @@ mod tests {
                 // At startup: lpvReserved non-null.
                 assert_eq!(*calls.borrow(), vec![(0xa000, 1), (0xb000, 1)]);
                 let _ = std::fs::remove_dir_all(&dir);
+            },
+        );
+    }
+
+    #[test]
+    fn dllmain_reserved_and_startup_failure() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::dllmain_reserved_and_startup_failure"),
+            || {
+                use crate::test_util::CALLBACK_3;
+                // lpvReserved: non-null for the exe's imports, null for LoadLibrary. A failed
+                // startup import detaches nothing (the process ends), and a failed LoadLibrary
+                // also unloads an attached import that has no entry point.
+                let noentry = test_module!("NoEntry.dll", 0x9000, &[], 0, false);
+                let first = test_module!("First.dll", 0xa000, &[], CALLBACK_3, false);
+                let second = test_module!("Second.dll", 0xb000, &[], CALLBACK_3, false);
+                let exe = test_module!("Game.exe", 0xc000, &["first.dll", "second.dll"], 0, false);
+                let late = test_module!(
+                    "Late.dll",
+                    0xd000,
+                    &["noentry.dll", "second.dll"],
+                    CALLBACK_3,
+                    false
+                );
+                let mut ctx = crate::test_util::context();
+                let mut regs = runtime::Regs::default();
+                let mut mappings = runtime::Mappings::default();
+                for m in [noentry, first, second, exe, late] {
+                    (m.init)(&mut regs, &mut ctx.memory, &mut mappings);
+                }
+                *MODULES.lock().unwrap() = [noentry, first, second, exe, late]
+                    .iter()
+                    .map(|&data| Module {
+                        data,
+                        state: InitState::NotLoaded,
+                    })
+                    .collect();
+                let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let fail_second = std::rc::Rc::new(std::cell::Cell::new(true));
+                let (c, f) = (calls.clone(), fail_second.clone());
+                crate::test_util::ON_CALLBACK.with(|cb| {
+                    *cb.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _, args| {
+                        c.borrow_mut().push((args[0], args[1], args[2]));
+                        ctx.cpu.regs.eax =
+                            u32::from(!(args[0] == 0xb000 && args[1] == 1 && f.get()));
+                    }))
+                });
+                // Startup, Second fails: First attached with a non-null lpvReserved, then
+                // Second's own attach and detach, and no detach of First.
+                assert_eq!(load_exe_imports(&mut ctx, exe), Err(LoadError::InitFailed));
+                assert_eq!(
+                    *calls.borrow(),
+                    vec![(0xa000, 1, 1), (0xb000, 1, 1), (0xb000, 0, 1)]
+                );
+                assert!(is_loaded(first));
+                // LoadLibrary(Late): NoEntry attaches (no DllMain), Second fails: NoEntry is
+                // unloaded again; lpvReserved null.
+                calls.borrow_mut().clear();
+                assert_eq!(load(&mut ctx, "late.dll"), Some(Err(LoadError::InitFailed)));
+                assert_eq!(*calls.borrow(), vec![(0xb000, 1, 0), (0xb000, 0, 0)]);
+                assert!(!is_loaded(noentry) && !is_loaded(late));
+                fail_second.set(false);
+                calls.borrow_mut().clear();
+                assert_eq!(load(&mut ctx, "late.dll"), Some(Ok(0xd000)));
+                assert_eq!(*calls.borrow(), vec![(0xb000, 1, 0), (0xd000, 1, 0)]);
+            },
+        );
+    }
+
+    #[test]
+    fn module_handle_waits_for_another_threads_load() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::module_handle_waits_for_another_threads_load"
+            ),
+            || {
+                use crate::test_util::CALLBACK_3;
+                // Thread 1 is in A's DllMain; thread 2's GetModuleHandle(A) waits until it has
+                // returned (LdrGetDllHandleEx takes the loader lock), not "loaded" before.
+                let a = test_module!("A.dll", 0xa000, &[], CALLBACK_3, false);
+                *MODULES.lock().unwrap() = vec![Module {
+                    data: a,
+                    state: InitState::NotLoaded,
+                }];
+                static DONE: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                let loader = std::thread::spawn(move || {
+                    let mut ctx = crate::test_util::context();
+                    ctx.thread_id = 1;
+                    crate::test_util::ON_CALLBACK.with(|cb| {
+                        *cb.borrow_mut() = Some(Box::new(|ctx: &mut Context, _, _| {
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+                            ctx.cpu.regs.eax = 1;
+                        }))
+                    });
+                    load(&mut ctx, "a.dll")
+                });
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let mut ctx = crate::test_util::context();
+                ctx.thread_id = 2;
+                assert_eq!(loaded_handle(&ctx, a), Some(0xa000));
+                assert!(
+                    DONE.load(std::sync::atomic::Ordering::SeqCst),
+                    "returned during DllMain"
+                );
+                assert_eq!(loader.join().unwrap(), Some(Ok(0xa000)));
             },
         );
     }

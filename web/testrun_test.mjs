@@ -44,4 +44,15 @@ assert.equal(failure.module, "SoftDrv.dll");
 assert.equal(failure.exe, "dxd_prog");
 assert.equal(globalThis.theseusLoadFailures.length, 1);
 assert.ok(warned.some((w) => w.startsWith("THESEUS_LOAD_FAILURE ")), "logged");
+// The same failure again (a game retrying a missing DLL every frame): not sent again; and many
+// different ones stay within telemetry's crash budget (MAX_CRASHES).
+posts.length = 0;
+for (let i = 0; i < 5; i++) run.report("load_failure", JSON.stringify({ kind: "load-failure", module: "SoftDrv.dll", why: "its image can't be read" }));
+await telemetry.flush();
+assert.equal(posts.flatMap((p) => p.samples).filter((s) => s.kind === "load-failure").length, 0, "a repeat isn't sent");
+assert.equal(globalThis.theseusLoadFailures.length, 1);
+for (let i = 0; i < 500; i++) run.report("load_failure", JSON.stringify({ kind: "load-failure", module: `M${i}.dll`, why: "x" }));
+await telemetry.flush();
+const sent = posts.flatMap((p) => p.samples).filter((s) => s.kind === "load-failure").length;
+assert.ok(sent > 0 && sent <= 50, `bounded by the crash budget: ${sent}`);
 console.log("testrun: ok");

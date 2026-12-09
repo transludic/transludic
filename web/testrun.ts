@@ -76,6 +76,7 @@ export class TestRun {
   readonly interpEntries: Record<string, unknown>[] = [];
   /** DLLs of the program that didn't load (load_failure reports). */
   readonly loadFailures: Record<string, unknown>[] = [];
+  private readonly loadFailureKeys = new Set<string>();
   private regions: Region[] | undefined;
   private readonly faked = new Map<string, Faked>();
   private fakedChanged = false;
@@ -119,6 +120,10 @@ export class TestRun {
   /** A DLL of the program that didn't load (winapi program.rs report_failure): its image
    * missing, an import failed, or its DllMain said FALSE. Logged, and sent to telemetry. */
   private loadFailure(data: any): void {
+    // Once per module and reason: a game retrying a missing DLL every frame repeats it.
+    const key = `${data.module}\u0000${data.why}`;
+    if (this.loadFailureKeys.has(key)) return;
+    this.loadFailureKeys.add(key);
     const entry = { ...data, kind: "load-failure", exe: this.exe, t: Math.round(performance.now()) };
     this.loadFailures.push(entry);
     console.warn(`THESEUS_LOAD_FAILURE ${JSON.stringify(entry)}`);
