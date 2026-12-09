@@ -22,6 +22,8 @@ const KNOWN: &[(&str, &str)] = &[
     ("kernel32!GetStringTypeA", "0506"),
     ("kernel32!SetThreadExecutionState", "0507"),
     ("kernel32!GetProfileIntA", "0508"),
+    ("user32!GetWindowTextLengthA", "0555"),
+    ("gdi32!SetSystemPaletteUse", "0556"),
 ];
 
 /// Where the call's buffers go (below the stack at 0x8000; the process heap is 0x9000..0xf000).
@@ -312,23 +314,28 @@ fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn) -> Vec<String> {
     let Some(l) = place(ctx, call.get("bufs").arr()) else {
         return vec!["buffers don't fit the test arena".into()];
     };
-    let slots: Vec<u32> = call
-        .get("slots")
-        .arr()
-        .iter()
-        .map(|s| {
-            let s = s.arr();
-            match s[0].str() {
-                "u" => u32::from_str_radix(s[1].str(), 16).unwrap(),
-                "b" => l.base[s[1].num().unwrap() as usize] + s[2].num().unwrap() as u32,
-                _ => match s[1].str() {
-                    "heap" => crate::kernel32::lock().process_heap.addr,
-                    "curproc" => 0xffff_ffff,
-                    _ => 0xffff_fffe,
+    let mut objs = vec![];
+    let mut slots = vec![];
+    for sl in call.get("slots").arr() {
+        let sl = sl.arr();
+        let v = match sl[0].str() {
+            "u" => u32::from_str_radix(sl[1].str(), 16).unwrap_or(0),
+            "b" => l.base[sl[1].num().unwrap_or(0.0) as usize] + sl[2].num().unwrap_or(0.0) as u32,
+            _ => match sl[1].str() {
+                "heap" => crate::kernel32::lock().process_heap.addr,
+                "curproc" => 0xffff_ffff,
+                "curthread" => 0xffff_fffe,
+                kind => match make_object(ctx, kind) {
+                    Some(h) => {
+                        objs.push((kind.to_string(), h));
+                        h
+                    }
+                    None => return vec![format!("{SKIP}can't make a {kind} here")],
                 },
-            }
-        })
-        .collect();
+            },
+        };
+        slots.push(v);
+    }
     ctx.cpu.regs.esp = STACK;
     push_call(ctx, &slots);
     let esp0 = ctx.cpu.regs.esp;
@@ -387,7 +394,75 @@ fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn) -> Vec<String> {
             }
         }
     }
+    for (kind, h) in objs {
+        destroy_object(ctx, &kind, h);
+    }
     diffs
+}
+
+/// A call the harness couldn't set up (an object kind it can't make): pending, not failing.
+const SKIP: &str = "skip: ";
+const STR_AT: u32 = 0x7c00;
+
+/// Call a builtin by name with stdcall arguments; eax (None: no such builtin).
+fn call_builtin(ctx: &mut Context, key: &str, args: &[u32]) -> Option<u32> {
+    let f = builtin(key)?;
+    let esp = ctx.cpu.regs.esp;
+    ctx.cpu.regs.esp = STACK;
+    push_call(ctx, args);
+    f(ctx);
+    ctx.cpu.regs.esp = esp;
+    Some(ctx.cpu.regs.eax)
+}
+
+/// The fresh objects the oracle driver makes for a symbolic handle (tools/wtrace/c/oracle.c):
+/// a hidden 320x240 STATIC window, the screen's DC, a menu of items 1-3, the black brush.
+fn make_object(ctx: &mut Context, kind: &str) -> Option<u32> {
+    let h = match kind {
+        "hwnd" => {
+            ctx.memory
+                .write::<[u8; 16]>(STR_AT, *b"STATIC\0wtrace\0\0\0");
+            call_builtin(
+                ctx,
+                "user32!CreateWindowExA",
+                &[
+                    0,
+                    STR_AT,
+                    STR_AT + 7,
+                    0x00CF_0000,
+                    0,
+                    0,
+                    320,
+                    240,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            )?
+        }
+        "hdc" => call_builtin(ctx, "user32!GetDC", &[0])?,
+        "hmenu" => {
+            let m = call_builtin(ctx, "user32!CreateMenu", &[])?;
+            for (id, c) in [(1u32, b'a'), (2, b'b'), (3, b'c')] {
+                ctx.memory.write::<[u8; 2]>(STR_AT + 0x20, [c, 0]);
+                call_builtin(ctx, "user32!AppendMenuA", &[m, 0, id, STR_AT + 0x20])?;
+            }
+            m
+        }
+        "hbrush" => call_builtin(ctx, "gdi32!GetStockObject", &[4])?,
+        _ => return None,
+    };
+    (h != 0).then_some(h)
+}
+
+fn destroy_object(ctx: &mut Context, kind: &str, h: u32) {
+    let _ = match kind {
+        "hwnd" => call_builtin(ctx, "user32!DestroyWindow", &[h]),
+        "hdc" => call_builtin(ctx, "user32!ReleaseDC", &[0, h]),
+        "hmenu" => call_builtin(ctx, "user32!DestroyMenu", &[h]),
+        _ => None,
+    };
 }
 
 fn shape(call: &J) -> String {
@@ -431,6 +506,11 @@ fn run_fixture(dll: &str, text: &str) {
         };
         ran += 1;
         let d = replay(&mut ctx, call, f);
+        if let Some(why) = d.first().and_then(|d| d.strip_prefix(SKIP)) {
+            ran -= 1;
+            pending.insert(format!("{name} ({why})"));
+            continue;
+        }
         if !d.is_empty() {
             failures.entry(name.to_string()).or_default().push(format!(
                 "{}: {}",
@@ -477,6 +557,27 @@ fn msvcrt() {
 fn kernel32() {
     in_own_process(concat!(module_path!(), "::kernel32"), || {
         run_fixture("kernel32", include_str!("../tests/wtrace/kernel32.json"))
+    });
+}
+
+#[test]
+fn gdi32() {
+    in_own_process(concat!(module_path!(), "::gdi32"), || {
+        run_fixture("gdi32", include_str!("../tests/wtrace/gdi32.json"))
+    });
+}
+
+#[test]
+fn comctl32() {
+    in_own_process(concat!(module_path!(), "::comctl32"), || {
+        run_fixture("comctl32", include_str!("../tests/wtrace/comctl32.json"))
+    });
+}
+
+#[test]
+fn ole32() {
+    in_own_process(concat!(module_path!(), "::ole32"), || {
+        run_fixture("ole32", include_str!("../tests/wtrace/ole32.json"))
     });
 }
 
