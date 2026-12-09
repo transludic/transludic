@@ -3742,3 +3742,67 @@ fn push_anonymous_pipes_follow_wine() {
         },
     );
 }
+
+// provenance: clean (expected values: dlls/kernelbase/file.c SetFilePointerEx's checks and the
+// Wine 12 wtrace sequence seq_kernel32, issue 0811)
+/// Issue 0811: a move before the start of the file (FILE_BEGIN negative, FILE_CURRENT or
+/// FILE_END past the start) is INVALID_SET_FILE_POINTER with ERROR_NEGATIVE_SEEK, the position
+/// unchanged; FILE_END works from the end of file.
+#[test]
+fn set_file_pointer_negative_seek_follows_wine() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::set_file_pointer_negative_seek_follows_wine"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("negseek");
+            put_a(&mut ctx, 0x2000, b"seek.tmp\0");
+            put_a(&mut ctx, 0x2100, b"0123456789");
+            let f = CreateFileA(
+                &mut ctx,
+                Ptr::new(0x2000),
+                0xc000_0000,
+                0,
+                Ptr::new(0),
+                Ok(CreationDisposition::CREATE_ALWAYS),
+                0,
+                0,
+            );
+            assert!(!f.is_invalid());
+            assert_ne!(
+                WriteFile(
+                    &mut ctx,
+                    f.to_raw(),
+                    Ptr::new(0x2100),
+                    10,
+                    Ptr::new(0x2200),
+                    Ptr::new(0)
+                ),
+                0
+            );
+            let seek = |ctx: &mut runtime::Context, d: i32, m: MoveMethod| {
+                set_last_error(0xdeadbeef);
+                (SetFilePointer(ctx, f, d, Ptr::new(0), Ok(m)), last_error())
+            };
+            assert_eq!(seek(&mut ctx, 4, MoveMethod::FILE_BEGIN), (4, 0xdeadbeef));
+            assert_eq!(
+                seek(&mut ctx, -5, MoveMethod::FILE_CURRENT),
+                (u32::MAX, 131)
+            );
+            assert_eq!(seek(&mut ctx, -1, MoveMethod::FILE_BEGIN), (u32::MAX, 131));
+            assert_eq!(seek(&mut ctx, -11, MoveMethod::FILE_END), (u32::MAX, 131));
+            // The failures left it at 4.
+            assert_eq!(seek(&mut ctx, 0, MoveMethod::FILE_CURRENT), (4, 0xdeadbeef));
+            assert_eq!(seek(&mut ctx, -3, MoveMethod::FILE_END), (7, 0xdeadbeef));
+            assert_eq!(
+                seek(&mut ctx, -7, MoveMethod::FILE_CURRENT),
+                (0, 0xdeadbeef)
+            );
+            assert!(CloseHandle(&mut ctx, f));
+            std::fs::remove_dir_all(&dir).unwrap();
+        },
+    );
+}

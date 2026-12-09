@@ -973,11 +973,6 @@ pub fn SetFilePointer(
     } else {
         lDistanceToMove as i64
     };
-    let from = match dwMoveMethod {
-        MoveMethod::FILE_BEGIN => SeekFrom::Start(distance as u64),
-        MoveMethod::FILE_CURRENT => SeekFrom::Current(distance),
-        MoveMethod::FILE_END => SeekFrom::End(distance),
-    };
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("SetFilePointer({hFile:?}): unknown handle");
@@ -986,9 +981,39 @@ pub fn SetFilePointer(
         super::set_last_error(6); // ERROR_INVALID_HANDLE
         return INVALID_SET_FILE_POINTER;
     };
-    match file.seek(from) {
+    // Wine: SetFilePointerEx works out the new position itself (FILE_CURRENT from the current
+    // one, FILE_END from the end of file); one before the start of the file is
+    // ERROR_NEGATIVE_SEEK, and the position is left as it was.
+    let base = match dwMoveMethod {
+        MoveMethod::FILE_BEGIN => Ok(0i64),
+        MoveMethod::FILE_CURRENT => file.stream_position().map(|p| p as i64),
+        MoveMethod::FILE_END => file.stream_position().and_then(|cur| {
+            let len = file.seek(SeekFrom::End(0))?;
+            file.seek(SeekFrom::Start(cur))?;
+            Ok(len as i64)
+        }),
+    };
+    let target = match base {
+        Ok(b) => b.checked_add(distance),
+        Err(err) => {
+            drop(kernel32);
+            log::warn!("SetFilePointer({hFile:?}): {err}");
+            return INVALID_SET_FILE_POINTER;
+        }
+    };
+    let Some(target) = target.filter(|&t| t >= 0) else {
+        drop(kernel32);
+        super::set_last_error(131); // ERROR_NEGATIVE_SEEK
+        return INVALID_SET_FILE_POINTER;
+    };
+    match file.seek(SeekFrom::Start(target as u64)) {
         Ok(pos) => {
             drop(kernel32);
+            // Wine: a position whose low DWORD is INVALID_SET_FILE_POINTER sets the last error
+            // to 0, so the caller can tell it from a failure.
+            if pos as u32 == INVALID_SET_FILE_POINTER {
+                super::set_last_error(0);
+            }
             if lpDistanceToMoveHigh.addr != 0
                 && lpDistanceToMoveHigh
                     .write(&mut ctx.memory, (pos >> 32) as i32)
