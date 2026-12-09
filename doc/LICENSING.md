@@ -40,8 +40,22 @@ wine-12.0-rc1.
     only GL entry-point names in common);
   - a side-by-side reading of every flagged file.
 
-  **Limit:** a function-level port with renamed identifiers and no copied comments, strings or tables is
-  not caught by the sweeps.
+## Limits of this sweep
+- **What the sweeps miss:** a function-level port with renamed identifiers and no copied comments, strings or
+  tables.
+- **Files only swept mechanically:** about 148 Wine-citing files were checked by the mechanical sweeps only, not
+  read one by one against Wine.
+- **Not compared against upstream source:**
+  - dos/ against DOSBox;
+  - sdl2.rs and setupapi.rs against SDL.
+- **Copyright lines not checked upstream:**
+  - The Wine copyright lines in the headers were checked against the Wine 12.0-rc1 files (102 lines).
+  - The ymfm, FreeBSD and libretro/shader lines are as the files already carried them, without an upstream copy.
+  - The FSR shader in scalers.ts came to libretro through an intermediate port (shadertoy stXSWB, MIT), whose
+    porter's notice isn't reproduced.
+- **Not swept:**
+  - out/ (generated code and test programs);
+  - branches not yet merged.
 
 ## Derived files
 
@@ -69,7 +83,7 @@ wine-12.0-rc1.
 | d3d9/ffp_wgsl.rs | the same lighting, from ffp.rs, in WGSL (in part) | glsl_shader.c |
 | d3d9/mod.rs | `vdecl_convert_fvf` (in part) | dlls/d3d9/vertexdeclaration.c |
 | win32/winapi/src/user32/text.rs | DrawText and tabbed text, function by function (port) | dlls/user32/text.c |
-| win32/winapi/src/kernel32/format_msg.rs | the message formatter: add_format, get_arg (port; judgement) | dlls/ntdll/rtlstr.c, dlls/kernelbase/locale.c |
+| win32/winapi/src/kernel32/format_msg.rs | the message formatter: RtlFormatMessageEx, add_format, get_arg (in part; judgement) | dlls/ntdll/rtlstr.c, dlls/kernelbase/locale.c |
 | win32/winapi/src/gdi32/font.rs | the font metric formulas (in part; judgement) | dlls/win32u/freetype.c, dlls/win32u/font.c |
 | gdi32/text.rs | `enum_entry` (in part) | dlls/win32u/font.c |
 | win32/winapi/src/dplayx.rs | `create_compound` (in part) | dlls/dplayx/dplobby.c and the dplayx files named in it |
@@ -107,7 +121,8 @@ names, scoring constants or copied comments, so the file is listed.
       the *_test_data.rs files listed above.
 - **Mesa, the GL specification, piglit:** gl/, opengl32/, opengl32_core/ and webgpu/ cite Mesa functions
   and GL rules. Only GL names are shared. Piglit appears only as test names.
-- **DOS:** dos/ follows DOSBox and Ralf Brown's Interrupt List as behaviour only. dos/src/flat/sb.rs
+- **DOS:** dos/ cites DOSBox and DOSBox-X (GPL) and Ralf Brown's Interrupt List for behaviour. Its code was
+  **not compared** with DOSBox's source, since no copy is local; see the limits below. dos/src/flat/sb.rs
   returns Creative's DSP copyright string, which is hardware-interface data a program checks.
 - **Factual or generated:**
   - iids.rs (from Wine's include/: Microsoft-defined GUIDs);

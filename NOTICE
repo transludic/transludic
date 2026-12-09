@@ -28,10 +28,9 @@ Copyright lines of the Wine files each one derives from are at its top.
     (Wine's test data); image_tests.rs, surface_tests.rs (Wine's case tables)
   win32/winapi/src/d3d9/: stateblock.rs, stateblock_tests.rs (ports); ffp.rs,
     ffp_wgsl.rs, mod.rs (in part)
-  win32/winapi/src/user32/text.rs, win32/winapi/src/kernel32/format_msg.rs
-    (ports)
-  win32/winapi/src/gdi32/font.rs, gdi32/text.rs, win32/winapi/src/dplayx.rs
-    (in part)
+  win32/winapi/src/user32/text.rs (port)
+  win32/winapi/src/kernel32/format_msg.rs, gdi32/font.rs, gdi32/text.rs,
+    win32/winapi/src/dplayx.rs (in part)
 
 bcdec (Sergii Kudlai) and stb_dxt (Sean Barrett), as Wine carries them:
 MIT (LICENSES/MIT.txt), with Wine's tweak under the LGPL.
