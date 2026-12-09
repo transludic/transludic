@@ -1,0 +1,86 @@
+# wine: wine-12.0-rc1
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B540000: builtin
+start
+free1 ret=1 err=0
+free2 ret=1 err=0
+stdout_after_free same=1
+info_noconsole ret=0 err=6
+title_noconsole ret=0 err=6
+textattr_noconsole ret=0 err=6
+cursorpos_noconsole ret=0 err=6
+cursorinfo_noconsole ret=0 err=6
+fill_noconsole ret=0 err=6
+fill_noconsole_written n=0
+flush_noconsole ret=0 err=6
+info_null ret=0 err=6
+alloc1 ret=1 err=0
+alloc2 ret=0 err=5
+stdhandles out_changed=1 out_valid=1 in_valid=1 err_is_out=0
+info_new ret=1 size=80,150 cursor=0,0 attr=15 window=0,0,79,24 max=80,46
+info_input ret=0 err=6
+textattr ret=1 err=0
+textattr_big ret=1 err=0
+info_attr ret=1 size=80,150 cursor=0,0 attr=65535 window=0,0,79,24 max=80,46
+textattr_back ret=1 err=0
+cursorpos ret=1 err=0
+info_cursor ret=1 size=80,150 cursor=10,5 attr=30 window=0,0,79,24 max=80,46
+cursorpos_x80 ret=0 err=87
+cursorpos_ybig ret=0 err=87
+cursorpos_neg ret=0 err=87
+info_cursor2 ret=1 size=80,150 cursor=10,5 attr=30 window=0,0,79,24 max=80,46
+cursorpos_corner ret=1 err=0
+info_cursor3 ret=1 size=80,150 cursor=79,24 attr=30 window=0,0,79,24 max=80,46
+cursorpos_scroll_down ret=1 err=0
+info_scroll_down ret=1 size=80,150 cursor=3,100 attr=30 window=0,76,79,100 max=80,46
+cursorpos_scroll_end ret=1 err=0
+info_scroll_end ret=1 size=80,150 cursor=3,149 attr=30 window=0,125,79,149 max=80,46
+cursorpos_scroll_up ret=1 err=0
+info_scroll_up ret=1 size=80,150 cursor=3,40 attr=30 window=0,40,79,64 max=80,46
+cursorpos_scroll_top ret=1 err=0
+info_scroll_top ret=1 size=80,150 cursor=0,0 attr=30 window=0,0,79,24 max=80,46
+cursorinfo ret=1 err=0
+getcursorinfo ret=1 err=0
+getcursorinfo_val size=25 visible=0
+cursorinfo_0 ret=0 err=87
+cursorinfo_101 ret=0 err=87
+cursorinfo_100 ret=1 err=0
+getcursorinfo_val2 size=100 visible=1
+cursorinfo_input ret=0 err=6
+fill ret=1 err=0
+fill_written n=10
+fill_wrap ret=1 err=0
+fill_wrap_written n=10
+fill_wrap_read n=10 text=BBBBBBBBBB
+fill_huge ret=1 err=0
+fill_huge_written n=12000
+fill_past ret=1 err=0
+fill_past_written n=24
+fill_neg ret=1 err=0
+fill_neg_written n=0
+fill_wrapstart ret=1 err=0
+fill_wrapstart_written n=3
+fill_wrapstart_read n=4 text= EEE
+fill_nullwritten ret=0 err=12
+fill_zero ret=1 err=0
+fill_zero_written n=0
+info_after_fill ret=1 size=80,150 cursor=0,0 attr=30 window=0,0,79,24 max=80,46
+fill_input ret=0 err=6
+fill_input_written n=0
+flush ret=1 err=0
+flush_output ret=0 err=6
+flush_bad ret=0 err=6
+title ret=1 err=0
+gettitle n=11 text=Jedi Knight
+title_empty ret=1 err=0
+gettitle_empty n=0 first=122
+textattr_bad ret=0 err=6
+cursorpos_bad ret=0 err=6
+info_bad ret=0 err=6
+free3 ret=1 err=0
+info_freed ret=0 err=6
+textattr_freed ret=0 err=6
+title_freed ret=0 err=6
+alloc3 ret=1 err=0
+free4 ret=1 err=0
+alloc_lasterror ret=1 err=0
+done

@@ -2,6 +2,7 @@ mod callprof;
 pub use interrupt::spin_wait;
 mod code_copy;
 mod codemap;
+mod cold;
 mod coverage;
 mod exe;
 mod flags;
@@ -38,6 +39,7 @@ pub mod interp_api {
         set_force, set_force_suspended, set_heap_code, set_log, set_report,
     };
 }
+pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code};
 pub mod dos;
 pub mod interrupt;

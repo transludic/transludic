@@ -4110,8 +4110,6 @@ winmm/mod.rs::state::unwrap::STATE.lock().unwrap() 1
 winmm/time.rs::timeGetDevCaps::arith::ptc+4 1
 winmm/time.rs::timeGetTime::arith::(crate::idle::clock_ns()/1_000_000) 1
 winmm/time.rs::timeSetEvent::arith::state.next_timer_id+=1 1
-winmm/wave.rs::thread_proc::arith::total_pending-=len 1
-winmm/wave.rs::thread_proc::arith::total_pending-queued_bytes 1
 ws2_32.rs::gethostname::slice::ctx.memory[name..][..host.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 ws2_32.rs::inet_ntoa::slice::ctx.memory[buf..][..s.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 ws2_32.rs::inet_ntoa::slice-api::.copy_from_slice(s.as_bytes()) 1

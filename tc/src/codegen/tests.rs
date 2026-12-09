@@ -385,6 +385,125 @@ fn real_mode_port_io_sizes() {
     assert!(in8i.contains("dos::in_(ctx, 0x60"), "{in8i}");
 }
 
+/// The interrupt flag in real-mode code (issue 497): cli/sti set runtime::dos's IF, which
+/// hardware interrupt delivery reads (Intel SDM CLI/STI); pushf/pushfd push it as bit 9 and
+/// popf/popfd restore it, so `pushf; cli; ...; popf` sections hold off the program's own IRQ
+/// handlers as on the CPU.
+#[test]
+fn real_mode_interrupt_flag() {
+    let cli = gen16(&[0xfa]);
+    assert!(cli.contains("runtime::dos::set_if_at(false, "), "{cli}");
+    let sti = gen16(&[0xfb]);
+    assert!(sti.contains("runtime::dos::set_if(true)"), "{sti}");
+    let pushf = gen16(&[0x9c]);
+    assert!(
+        pushf.contains("push16") && pushf.contains("runtime::dos::if_bit()"),
+        "{pushf}"
+    );
+    let popf = gen16(&[0x9d]);
+    assert!(
+        popf.contains("pop16") && popf.contains("set_if_at(popped_flags & 0x200 != 0"),
+        "{popf}"
+    );
+    let pushfd = gen16(&[0x66, 0x9c]);
+    assert!(pushfd.contains("runtime::dos::if_bit()"), "{pushfd}");
+    let popfd = gen16(&[0x66, 0x9d]);
+    assert!(
+        popfd.contains("set_if_at(popped_flags & 0x200 != 0"),
+        "{popfd}"
+    );
+}
+
+/// Blocks of 32-bit code, one per (address, bytes), decoded at their addresses.
+fn blocks32(code: &[(u32, &[u8])]) -> std::collections::HashMap<u32, crate::Block> {
+    code.iter()
+        .map(|&(addr, bytes)| {
+            let instrs =
+                iced_x86::Decoder::with_ip(32, bytes, addr as u64, iced_x86::DecoderOptions::NONE)
+                    .into_iter()
+                    .map(|iced| Instr {
+                        ip: crate::IP::Flat(iced.ip32()),
+                        iced,
+                        hint: None,
+                    })
+                    .collect();
+            (
+                addr,
+                crate::Block {
+                    name: None,
+                    ty: crate::BlockType::Instrs(instrs),
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn cold_functions_closure() {
+    // 0x1000 (the module entry): call 0x1010; ret. 0x1010, 0x1020, 0x1030: ret. 0x1040: a
+    // chunk split from 0x1020. Kept: 0x1030 only.
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
+    let blocks = blocks32(&[
+        (0x1000, &[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3]),
+        (0x1010, &[0xc3]),
+        (0x1020, &[0xc3]),
+        (0x1030, &[0xc3]),
+        (0x1040, &[0xc3]),
+    ]);
+    let entries = [0x1000, 0x1010, 0x1020, 0x1030, 0x1040];
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        funcs: entries
+            .iter()
+            .map(|&e| super::func::Func {
+                entry: e,
+                blocks: BTreeSet::from([e]),
+            })
+            .collect(),
+        owner: entries.iter().map(|&e| (e, e)).collect::<BTreeMap<_, _>>(),
+        emitted_blocks: entries.len(),
+        split: HashMap::from([(0x1040, 0x1020)]),
+    };
+    let cold = |keep: &[u32]| {
+        let keep: HashSet<u32> = keep.iter().copied().collect();
+        super::func::cold_functions(&part, &blocks, &HashMap::new(), &keep, 0x1000)
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    // The entry and what it calls stay hot, as does the kept function; the unreached function
+    // and its chunk are cold together.
+    assert_eq!(cold(&[0x1030]), vec![0x1020, 0x1040]);
+    // Keeping a chunk keeps the function it belongs to.
+    assert_eq!(cold(&[0x1040]), vec![0x1030]);
+    // A guarded call site's targets count as named (guards.rs): 0x1000's call guards 0x1030.
+    let guards = HashMap::from([(0x1000, vec![0x1030])]);
+    let keep = HashSet::new();
+    let c: Vec<u32> = super::func::cold_functions(&part, &blocks, &guards, &keep, 0x1000)
+        .into_iter()
+        .collect();
+    assert_eq!(c, vec![0x1020, 0x1040]);
+    // A thunk (a lone jmp) is never cold, its target as cold as before: 0x1050 jumps to 0x1020.
+    let blocks = blocks32(&[
+        (0x1000, &[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3]),
+        (0x1010, &[0xc3]),
+        (0x1020, &[0xc3]),
+        (0x1030, &[0xc3]),
+        (0x1040, &[0xc3]),
+        (0x1050, &[0xeb, 0xce]),
+    ]);
+    let mut part = part;
+    part.funcs.push(super::func::Func {
+        entry: 0x1050,
+        blocks: BTreeSet::from([0x1050]),
+    });
+    part.owner.insert(0x1050, 0x1050);
+    let c: Vec<u32> = super::func::cold_functions(&part, &blocks, &HashMap::new(), &keep, 0x1000)
+        .into_iter()
+        .collect();
+    assert_eq!(c, vec![0x1020, 0x1030, 0x1040]);
+}
+
 /// gen_init of a layout DLL whose image is one header page and one section at 0x10000.
 fn gen_init_dll(tls: bool) -> (String, Option<Vec<u8>>) {
     use crate::memory::Memory;

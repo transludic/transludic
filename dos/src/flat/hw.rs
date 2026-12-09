@@ -217,6 +217,11 @@ pub struct Pit {
     ch2_divisor: u32,
     ch2_start: u64,
     ch2: Access,
+    /// Channel 2's gate (port 61h bit 0), and its count held while the gate is low: the 8254
+    /// doesn't count then (DOSBox timer.cpp read_counter returns last_counter while !gate,
+    /// set_gate captures it as the gate falls).
+    ch2_gate: bool,
+    ch2_held: u16,
     /// PIT ticks of the timer interrupts delivered: the program's time, which stands still
     /// while it is stopped (scripted input waits by it).
     pub delivered: u64,
@@ -231,6 +236,8 @@ impl Default for Pit {
             ch2_divisor: 65536,
             ch2_start: 0,
             ch2: Access::default(),
+            ch2_gate: false,
+            ch2_held: 0,
             delivered: 0,
         }
     }
@@ -244,6 +251,27 @@ fn pit_now() -> u64 {
 /// about 4.3 hours (which stopped IRQ0 for good).
 fn ns_to_pit(ns: u64) -> u64 {
     (ns as u128 * PIT_HZ as u128 / 1_000_000_000) as u64
+}
+
+/// A periodic counter's count `elapsed` PIT ticks into its run with `divisor` (1-65536): mode 3
+/// (square wave) counts down by 2 through each half of the period, so the count read back is
+/// even and goes round twice per period (8254 datasheet, mode 3; DOSBox timer.cpp read_counter:
+/// `tmp = fmod(index, delay) * 2`, less a period in the second half, `& 0xFFFE`); mode 2 (and
+/// the others treated as periodic) count down by 1 once per period.
+fn periodic_count(mode: u8, divisor: u32, elapsed: u64) -> u16 {
+    let d = u64::from(divisor.max(1));
+    let phase = elapsed.checked_rem(d).unwrap_or(0);
+    if mode == 3 {
+        let twice = phase.wrapping_mul(2);
+        let into_half = if twice >= d {
+            twice.wrapping_sub(d)
+        } else {
+            twice
+        };
+        (d.wrapping_sub(into_half) as u16) & 0xfffe
+    } else {
+        d.wrapping_sub(phase) as u16
+    }
 }
 
 impl Pit {
@@ -267,6 +295,9 @@ impl Pit {
                 if let Some(d) = self.ch2.write(v) {
                     self.ch2_divisor = d;
                     self.ch2_start = now;
+                    if !self.ch2_gate {
+                        self.ch2_held = d as u16; // loaded, not counting yet
+                    }
                 }
             }
             0x43 => match (v >> 6, (v >> 4) & 3) {
@@ -304,17 +335,30 @@ impl Pit {
     }
 
     fn count0(&self, now: u64) -> u16 {
-        let elapsed = now.saturating_sub(self.last) % self.divisor as u64;
-        (self.divisor as u64 - elapsed) as u16
+        periodic_count(self.ch0.mode, self.divisor, now.saturating_sub(self.last))
     }
 
     fn count2(&self, now: u64) -> u16 {
+        if !self.ch2_gate {
+            return self.ch2_held;
+        }
         let elapsed = now.saturating_sub(self.ch2_start);
         match self.ch2.mode {
             // One-shot modes count down once, then on from FFFFh.
             0 | 1 | 4 | 5 => (self.ch2_divisor as u64).wrapping_sub(elapsed) as u16,
-            _ => (self.ch2_divisor as u64 - elapsed % self.ch2_divisor as u64) as u16,
+            mode => periodic_count(mode, self.ch2_divisor, elapsed),
         }
+    }
+
+    /// Channel 2's gate (port 61h bit 0) to `on`: rising, the count starts again from the
+    /// divisor; falling, it holds where it is.
+    pub fn set_gate2(&mut self, on: bool, now: u64) {
+        if on && !self.ch2_gate {
+            self.ch2_start = now;
+        } else if !on && self.ch2_gate {
+            self.ch2_held = self.count2(now);
+        }
+        self.ch2_gate = on;
     }
 
     /// Channel 2's output (port 61h bit 5) while its gate is high: mode 0 (interrupt on
@@ -616,7 +660,7 @@ fn vga_status() -> u8 {
 pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
     if size == 16 {
         let lo = port_in(ctx, port, 8);
-        let hi = port_in(ctx, port + 1, 8);
+        let hi = port_in(ctx, port.wrapping_add(1), 8);
         return lo | hi << 8;
     }
     crate::services::note_port(port, false);
@@ -702,7 +746,7 @@ pub fn port_in(ctx: &mut Context, port: u16, size: usize) -> u32 {
 pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
     if size == 16 {
         port_out(ctx, port, 8, value & 0xff);
-        port_out(ctx, port + 1, 8, (value >> 8) & 0xff);
+        port_out(ctx, port.wrapping_add(1), 8, (value >> 8) & 0xff);
         return;
     }
     let v = value as u8;
@@ -723,9 +767,7 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
         0x60 | 0x64 => {} // keyboard LEDs and commands
         // Port B: channel 2's gate (bit 0; rising, it restarts the count) and the speaker.
         0x61 => {
-            if v & 1 != 0 && st.hw.port61 & 1 == 0 {
-                st.hw.pit.ch2_start = pit_now();
-            }
+            st.hw.pit.set_gate2(v & 1 != 0, pit_now());
             st.hw.port61 = v & 0x0f;
             let tone = st.hw.speaker_tone();
             st.sb.speaker = tone;
@@ -1125,6 +1167,7 @@ mod tests {
     #[test]
     fn pit_channel2_output() {
         let mut pit = Pit::default();
+        pit.set_gate2(true, 0);
         pit.out_at(0x43, 0xb0, 0); // channel 2, low/high, mode 0
         pit.out_at(0x42, 100, 0);
         pit.out_at(0x42, 0, 0);
@@ -1148,5 +1191,60 @@ mod tests {
             ]
         );
         assert_eq!(&wave[10..], &wave[..10]);
+    }
+
+    /// Mode 3 (square wave) counts down by 2 through each half of the period, so the count
+    /// read back is even and goes round twice per period (8254 datasheet, mode 3; DOSBox
+    /// timer.cpp read_counter's mode 3: `tmp = fmod(index, delay) * 2`, less the period in the
+    /// second half, `& 0xFFFE`). Channel 0 and channel 2 alike.
+    #[test]
+    fn pit_mode3_counts_by_two() {
+        let mut pit = Pit::default();
+        pit.out_at(0x43, 0x36, 0); // channel 0, low/high, mode 3
+        pit.out_at(0x40, 10, 0);
+        pit.out_at(0x40, 0, 0);
+        let read0 =
+            |pit: &mut Pit, now| pit.in_at(0x40, now) as u16 | (pit.in_at(0x40, now) as u16) << 8;
+        let counts: Vec<u16> = (0..12).map(|t| read0(&mut pit, t)).collect();
+        assert_eq!(counts, [10, 8, 6, 4, 2, 10, 8, 6, 4, 2, 10, 8]);
+        pit.out_at(0x43, 0x36, 0);
+        pit.out_at(0x40, 11, 0);
+        pit.out_at(0x40, 0, 0);
+        assert_eq!(read0(&mut pit, 0), 10, "odd counts read even");
+        pit.set_gate2(true, 0);
+        pit.out_at(0x43, 0xb6, 0); // channel 2, mode 3
+        pit.out_at(0x42, 10, 0);
+        pit.out_at(0x42, 0, 0);
+        let c = pit.in_at(0x42, 3) as u16 | (pit.in_at(0x42, 3) as u16) << 8;
+        assert_eq!(c, 4);
+    }
+
+    /// Channel 2 doesn't count while its gate (port 61h bit 0) is low: the count holds where
+    /// the gate fell (or at the value loaded while it was low), and the gate rising starts it
+    /// from the divisor again (8254 datasheet, GATE; DOSBox timer.cpp read_counter returns
+    /// last_counter while !gate, set_gate captures it as the gate falls).
+    #[test]
+    fn pit_channel2_gate_holds_the_count() {
+        let mut pit = Pit::default();
+        pit.out_at(0x43, 0xb4, 0); // channel 2, low/high, mode 2
+        pit.out_at(0x42, 0x00, 0);
+        pit.out_at(0x42, 0x10, 0); // 4096, gate low
+        let read2 =
+            |pit: &mut Pit, now| pit.in_at(0x42, now) as u16 | (pit.in_at(0x42, now) as u16) << 8;
+        assert_eq!(read2(&mut pit, 500), 0x1000, "loaded, not counting");
+        pit.set_gate2(true, 1000);
+        assert_eq!(read2(&mut pit, 1100), 0x1000 - 100);
+        pit.set_gate2(false, 1200);
+        assert_eq!(
+            read2(&mut pit, 1900),
+            0x1000 - 200,
+            "held while the gate is low"
+        );
+        pit.set_gate2(true, 2000);
+        assert_eq!(
+            read2(&mut pit, 2000),
+            0x1000,
+            "restarted by the gate rising"
+        );
     }
 }
