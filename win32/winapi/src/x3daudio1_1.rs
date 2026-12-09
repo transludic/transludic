@@ -109,8 +109,10 @@ pub const SPEAKER_5POINT1_SURROUND: u32 = SPEAKER_FRONT_LEFT
     | SPEAKER_SIDE_RIGHT;
 pub const SPEAKER_7POINT1_SURROUND: u32 = SPEAKER_5POINT1 | SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT;
 
-pub const X3DAUDIO_PI: f32 = 3.141592654;
-pub const X3DAUDIO_2PI: f32 = 6.283185307;
+// x3daudio.h: 3.141592654f and 6.283185307f, the same f32s as these (tests::header_pi): games compare
+// cone angles against X3DAUDIO_2PI exactly.
+pub const X3DAUDIO_PI: f32 = std::f32::consts::PI;
+pub const X3DAUDIO_2PI: f32 = std::f32::consts::TAU;
 
 pub const X3DAUDIO_CALCULATE_MATRIX: u32 = 0x0000_0001;
 pub const X3DAUDIO_CALCULATE_DELAY: u32 = 0x0000_0002;
@@ -828,6 +830,7 @@ fn compute_inner_radius_diffusion_factors(
     radial_distance: f32,
     inner_radius: f32,
 ) -> DiffusionFactors {
+    #[allow(clippy::approx_constant)] // FAudio's literal, not 1/sqrt(2) (0.70710677): kept bit-exact
     const DIFFUSION_LERP_MIDPOINT_VALUE: f32 = 0.707107;
     const DIFFUSION_DISTANCE_MINIMUM_INNER_RADIUS: f32 = 4e-7;
     const DIFFUSION_DISTANCE_EQUAL_ENERGY: f32 = 1e-7;
@@ -1530,6 +1533,20 @@ mod tests {
     const LISTENER: u32 = 0x9100;
     const EMITTER: u32 = 0x9200;
     const DSP: u32 = 0x9300;
+
+    // x3daudio.h's decimal constants (parsed, so clippy's approx_constant doesn't object) are
+    // exactly the std consts the module uses.
+    #[test]
+    fn header_pi() {
+        assert_eq!(
+            X3DAUDIO_PI.to_bits(),
+            "3.141592654".parse::<f32>().unwrap().to_bits()
+        );
+        assert_eq!(
+            X3DAUDIO_2PI.to_bits(),
+            "6.283185307".parse::<f32>().unwrap().to_bits()
+        );
+    }
     const MATRIX: u32 = 0x9400;
     const DELAYS: u32 = 0x9600;
     const CURVE: u32 = 0x9700;
@@ -2118,6 +2135,7 @@ mod tests {
     /// (0.6, 0, 0.8), radius 1.5, exercises VectorScale's (front.x * radius) * cos order; into a
     /// mono format every channel gets the attenuation alone.
     #[test]
+    #[allow(clippy::approx_constant)] // 6-digit azimuths: the inputs the oracle's expected values were computed from
     fn matrix_multichannel_emitters() {
         let mut ctx = context();
         putf(
@@ -2192,6 +2210,7 @@ mod tests {
     /// The x64 export's layout (8-byte pointers in the packed structures) gives the i386 one's
     /// results for the same scene.
     #[test]
+    #[allow(clippy::approx_constant)] // 6-digit azimuths: the inputs the oracle's expected values were computed from
     fn x64_layout() {
         let mut ctx = context();
         putf(&mut ctx, CONE, &[1.0, 3.0, 1.0, 0.25, 1.0, 0.5, 1.0, 0.5]);
@@ -2378,6 +2397,7 @@ mod tests {
     /// doesn't dereference them): unmapped curves with DOPPLER alone, and unmapped LPF and
     /// reverb curves under MATRIX | DOPPLER, still compute.
     #[test]
+    #[allow(clippy::approx_constant)] // 6-digit azimuths: the inputs the oracle's expected values were computed from
     fn unused_pointers_unchecked() {
         let mut ctx = context();
         let p = [0.0, 0.0, 10.0];

@@ -20,27 +20,34 @@ const D3DLOCK_READONLY: u32 = 0x10;
 
 /// D3DSURFACE_DESC { Format, Type, Usage, Pool, MultiSampleType, MultiSampleQuality, Width,
 /// Height }.
-struct SurfDesc {
-    format: u32,
-    usage: u32,
-    multisample: u32,
-    width: u32,
-    height: u32,
+pub(super) struct SurfDesc {
+    pub format: u32,
+    pub usage: u32,
+    pub multisample: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Guest scratch memory for the d3d9 calls' out structures, freed on drop... by `done`.
-struct Scratch(u32);
+pub(super) struct Scratch(u32);
 
 impl Scratch {
-    fn new(ctx: &mut Context) -> Scratch {
-        Scratch(kernel32::lock().process_heap.alloc(&mut ctx.memory, 64))
+    pub(super) fn new(ctx: &mut Context) -> Scratch {
+        Scratch::sized(ctx, 64)
     }
-    fn done(self, ctx: &mut Context) {
+    /// `size` bytes (D3DCAPS9 needs 304).
+    pub(super) fn sized(ctx: &mut Context, size: u32) -> Scratch {
+        Scratch(kernel32::lock().process_heap.alloc(&mut ctx.memory, size))
+    }
+    pub(super) fn addr(&self) -> u32 {
+        self.0
+    }
+    pub(super) fn done(self, ctx: &mut Context) {
         kernel32::lock().process_heap.free(&mut ctx.memory, self.0);
     }
 }
 
-fn get_desc(ctx: &mut Context, scratch: &Scratch, surface: u32) -> Option<SurfDesc> {
+pub(super) fn get_desc(ctx: &mut Context, scratch: &Scratch, surface: u32) -> Option<SurfDesc> {
     if crate::d3d9::IDirect3DSurface9::GetDesc(ctx, surface, scratch.0) != S_OK {
         return None;
     }
@@ -55,7 +62,7 @@ fn get_desc(ctx: &mut Context, scratch: &Scratch, surface: u32) -> Option<SurfDe
 }
 
 /// LockRect of `rect` (None: the whole surface): (pBits, Pitch).
-fn lock_rect(
+pub(super) fn lock_rect(
     ctx: &mut Context,
     scratch: &Scratch,
     surface: u32,
@@ -79,17 +86,17 @@ fn lock_rect(
     Ok((bits, pitch))
 }
 
-fn unlock(ctx: &mut Context, surface: u32) -> u32 {
+pub(super) fn unlock(ctx: &mut Context, surface: u32) -> u32 {
     crate::d3d9::IDirect3DSurface9::UnlockRect(ctx, surface)
 }
 
 /// A RECT from the guest.
-fn read_rect(ctx: &Context, p: u32) -> [i32; 4] {
+pub(super) fn read_rect(ctx: &Context, p: u32) -> [i32; 4] {
     ctx.memory.read(p)
 }
 
 /// PALETTEENTRY[256] from the guest, or None for NULL.
-fn read_palette(ctx: &Context, p: u32) -> Option<Vec<[u8; 4]>> {
+pub(super) fn read_palette(ctx: &Context, p: u32) -> Option<Vec<[u8; 4]>> {
     if p == 0 {
         return None;
     }
@@ -110,7 +117,7 @@ fn read_palette(ctx: &Context, p: u32) -> Option<Vec<[u8; 4]>> {
 
 /// Wine: dlls/d3dx9_36/d3dx9_private.h d3dx9_handle_load_filter: D3DX_DEFAULT is TRIANGLE | DITHER; an
 /// invalid filter is D3DERR_INVALIDCALL.
-fn handle_load_filter(filter: u32) -> Result<u32, u32> {
+pub(super) fn handle_load_filter(filter: u32) -> Result<u32, u32> {
     let filter = if filter == D3DX_DEFAULT {
         pixel::D3DX_FILTER_TRIANGLE | pixel::D3DX_FILTER_DITHER
     } else {
@@ -124,7 +131,7 @@ fn handle_load_filter(filter: u32) -> Result<u32, u32> {
 }
 
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c get_aligned_rect: out to whole blocks, not past the surface.
-fn aligned_rect(r: [i32; 4], w: u32, h: u32, d: &Desc) -> [i32; 4] {
+pub(super) fn aligned_rect(r: [i32; 4], w: u32, h: u32, d: &Desc) -> [i32; 4] {
     let (bw, bh) = (d.bw as i32, d.bh as i32);
     let mut a = r;
     if a[0] & bw.wrapping_sub(1) != 0 {
@@ -143,31 +150,40 @@ fn aligned_rect(r: [i32; 4], w: u32, h: u32, d: &Desc) -> [i32; 4] {
 }
 
 /// Wine's rect check for a surface (LONG against UINT compares unsigned, as in C).
-fn rect_invalid(r: [i32; 4], w: u32, h: u32) -> bool {
+pub(super) fn rect_invalid(r: [i32; 4], w: u32, h: u32) -> bool {
     r[0] > r[2] || r[2] as u32 > w || r[1] > r[3] || r[3] as u32 > h || r[0] < 0 || r[1] < 0
 }
 
 /// Copy `px.span()` bytes from guest `addr` into `px` (None when they aren't guest memory:
 /// Wine would fault reading them).
-fn fill_from_guest(ctx: &Context, px: &mut Px, d: &Desc, addr: u32) -> Option<()> {
+pub(super) fn fill_from_guest(ctx: &Context, px: &mut Px, d: &Desc, addr: u32) -> Option<()> {
     let span = px.span(d);
     px.buf = guest::bytes(&ctx.memory, addr, span)?.to_vec();
     px.off = 0;
     Some(())
 }
 
+/// Where d3dx_load_surface_from_memory's source pixels are: guest memory (with a guest
+/// palette pointer), or a decoded image level in a host buffer (d3dx_image_get_pixels).
+pub(super) enum Source<'a> {
+    Guest {
+        memory: u32,
+        pitch: u32,
+        palette: u32,
+    },
+    Host(&'a Px),
+}
+
 /// Wine: dlls/d3dx9_36/surface.c d3dx_load_surface_from_memory (after the export's checks).
 #[allow(clippy::too_many_arguments)]
-fn load_surface_from_memory(
+pub(super) fn load_surface_from_memory(
     ctx: &mut Context,
     scratch: &Scratch,
     dst_surface: u32,
     dst_palette: u32,
     dst_rect: u32,
-    src_memory: u32,
+    source: Source,
     sd: &Desc,
-    src_pitch: u32,
-    src_palette: u32,
     src_rect: [i32; 4],
     filter: u32,
     color_key: u32,
@@ -199,22 +215,43 @@ fn load_surface_from_memory(
         );
         return E_NOTIMPL;
     };
-    let src_pal = read_palette(ctx, src_palette);
-    if sd.index() && src_pal.is_none() {
-        // Wine reads the NULL palette and faults.
-        return D3DERR_INVALIDCALL;
-    }
     let [l, t, r, b] = src_rect;
-    let (off, mut src) = pixel::pixels_init(
-        sd,
-        src_pitch,
-        0,
-        src_pal,
-        [l as u32, t as u32, r as u32, b as u32, 0, 1],
-    );
-    if fill_from_guest(ctx, &mut src, sd, src_memory.wrapping_add(off)).is_none() {
-        return D3DERR_INVALIDCALL;
-    }
+    let src = match source {
+        Source::Guest {
+            memory,
+            pitch,
+            palette,
+        } => {
+            let src_pal = read_palette(ctx, palette);
+            if sd.index() && src_pal.is_none() {
+                // Wine reads the NULL palette and faults.
+                return D3DERR_INVALIDCALL;
+            }
+            let (off, mut src) = pixel::pixels_init(
+                sd,
+                pitch,
+                0,
+                src_pal,
+                [l as u32, t as u32, r as u32, b as u32, 0, 1],
+            );
+            if fill_from_guest(ctx, &mut src, sd, memory.wrapping_add(off)).is_none() {
+                return D3DERR_INVALIDCALL;
+            }
+            src
+        }
+        Source::Host(px) => {
+            let (off, mut src) = pixel::pixels_init(
+                sd,
+                px.row_pitch,
+                0,
+                px.palette.clone(),
+                [l as u32, t as u32, r as u32, b as u32, 0, 1],
+            );
+            src.buf = px.buf.clone();
+            src.off = off as usize;
+            src
+        }
+    };
 
     let aligned = aligned_rect(rect, desc.width, desc.height, &dd);
     if desc.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0 {
@@ -305,10 +342,12 @@ pub fn D3DXLoadSurfaceFromMemory(
         pDestSurface,
         pDestPalette,
         pDestRect,
-        pSrcMemory,
+        Source::Guest {
+            memory: pSrcMemory,
+            pitch: SrcPitch,
+            palette: pSrcPalette,
+        },
         &sd,
-        SrcPitch,
-        pSrcPalette,
         src_rect,
         filter,
         ColorKey,
@@ -344,7 +383,7 @@ const fn cc(s: &[u8; 4]) -> u32 {
 
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c dds_pixel_formats (the first entry for a format), as
 /// (flags, fourcc, bpp, rmask, gmask, bmask, amask).
-fn dds_pixel_format(id: Id) -> Option<[u32; 7]> {
+pub(super) fn dds_pixel_format(id: Id) -> Option<[u32; 7]> {
     use Id::*;
     let f = DDS_PF_FOURCC;
     let rgb = DDS_PF_RGB;
@@ -396,13 +435,21 @@ fn dds_pixel_format(id: Id) -> Option<[u32; 7]> {
         U8V8W8Q8 => [DDS_PF_BUMPDUDV, 0, 32, 0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000],
         U10V10W10A2 => [DDS_PF_BUMPDUDV | DDS_PF_ALPHA, 0, 32, 0x3ff00000, 0x000ffc00, 0x000003ff, 0xc0000000],
         U8V8L8X8 => [DDS_PF_BUMPLUMINANCE, 0, 32, 0x000000ff, 0x0000ff00, 0x00ff0000, 0],
+        // Internal formats: no DDS pixel format.
+        R16G16B16 | P1 | P2 | P4 => return None,
     };
     Some(pf)
 }
 
-/// Wine: d3dx_init_dds_header for a 2D texture of one level, with its 'DDS ' signature: 128
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_init_dds_header for a 2D texture of one level, with its 'DDS ' signature: 128
 /// bytes.
-fn dds_header(id: Id, size: [u32; 3]) -> Vec<u8> {
+pub(super) fn dds_header(id: Id, size: [u32; 3]) -> Vec<u8> {
+    dds_header_ex(id, size, 1, false)
+}
+
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_init_dds_header: `mips` levels, a cube map when
+/// `cube`.
+pub(super) fn dds_header_ex(id: Id, size: [u32; 3], mips: u32, cube: bool) -> Vec<u8> {
     let pf = dds_pixel_format(id).unwrap_or_default();
     let mut flags: u32 = 0x1 | 0x2 | 0x4 | 0x1000; // CAPS | HEIGHT | WIDTH | PIXELFORMAT
     let mut caps: u32 = 0x1000; // DDS_CAPS_TEXTURE
@@ -412,13 +459,32 @@ fn dds_header(id: Id, size: [u32; 3]) -> Vec<u8> {
         depth = size[2];
         caps2 |= 0x20_0000; // DDS_CAPS2_VOLUME
     }
+    let mut miplevels = 0u32;
+    if mips > 1 {
+        flags |= 0x2_0000; // DDS_MIPMAPCOUNT
+        caps |= 0x40_0000 | 0x8; // DDS_CAPS_MIPMAP | DDS_CAPS_COMPLEX
+        miplevels = mips;
+    }
+    if cube {
+        caps |= 0x8; // DDS_CAPS_COMPLEX
+        caps2 |= 0x200 | 0xfc00; // DDS_CAPS2_CUBEMAP | DDS_CAPS2_CUBEMAP_ALL_FACES
+    }
     if pf[0] & (DDS_PF_ALPHA | DDS_PF_ALPHA_ONLY) != 0 {
         caps |= 0x2; // DDSCAPS_ALPHA
     }
     if pf[0] & DDS_PF_INDEXED != 0 {
         caps |= 0x100; // DDSCAPS_PALETTE
     }
-    let mut words: Vec<u32> = vec![cc(b"DDS "), 124, flags, size[1], size[0], 0, depth, 0];
+    let mut words: Vec<u32> = vec![
+        cc(b"DDS "),
+        124,
+        flags,
+        size[1],
+        size[0],
+        0,
+        depth,
+        miplevels,
+    ];
     words.extend([0u32; 11]);
     words.push(32);
     words.extend(pf);
@@ -437,7 +503,7 @@ const BMP_FORMATS: &[Id] = &[
     Id::B8G8R8A8,
     Id::P8,
 ];
-/// Wine: unimplemented_bmp_save_pixel_formats (E_NOTIMPL, a FIXME in Wine).
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c unimplemented_bmp_save_pixel_formats (E_NOTIMPL, a FIXME in Wine).
 const BMP_UNIMPLEMENTED: &[Id] = &[
     Id::A8,
     Id::P8A8,
@@ -459,7 +525,7 @@ const BMP_UNIMPLEMENTED: &[Id] = &[
     Id::R10G10B10A2,
 ];
 
-/// Wine: d3dx_get_closest_d3dx_pixel_format_id: the format itself if listed, else the best
+/// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_get_closest_d3dx_pixel_format_id: the format itself if listed, else the best
 /// scored (channel types, channel counts, bit differences), None if none can be converted to.
 fn closest(list: &[Id], id: Id) -> Option<Id> {
     if list.contains(&id) {
@@ -693,7 +759,7 @@ fn encode_png(px: &Px, id: Id) -> Vec<u8> {
 }
 
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_save_pixels_to_memory (d3dx9's file formats).
-fn save_pixels(src: &Px, sd: &Desc, file_format: u32) -> Result<Vec<u8>, u32> {
+pub(super) fn save_pixels(src: &Px, sd: &Desc, file_format: u32) -> Result<Vec<u8>, u32> {
     let dst_id = match file_format {
         D3DXIFF_DDS => {
             dds_pixel_format(sd.id).ok_or(E_NOTIMPL)?;
@@ -879,7 +945,7 @@ fn save_surface_locked(
 }
 
 /// HRESULT_FROM_WIN32.
-fn hresult_from_win32(e: u32) -> u32 {
+pub(super) fn hresult_from_win32(e: u32) -> u32 {
     if e == 0 {
         0
     } else {
@@ -889,7 +955,7 @@ fn hresult_from_win32(e: u32) -> u32 {
 
 /// Wine: dlls/d3dx9_36/util.c write_buffer_to_file: CreateFile(CREATE_ALWAYS) and WriteFile, their errors
 /// as HRESULT_FROM_WIN32(GetLastError()).
-fn write_file(ctx: &mut Context, name: u32, data: &[u8]) -> u32 {
+pub(super) fn write_file(ctx: &mut Context, name: u32, data: &[u8]) -> u32 {
     let h = kernel32::CreateFileA(
         ctx,
         crate::Ptr::new(name),

@@ -16,6 +16,11 @@ ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] 
 ab_glyph_rasterizer = "0.1.10"
 host = { workspace = true }
 log = { workspace = true }
+# d3dx9_27/image.rs: PNG and JPEG decoding where Wine's d3dx9 uses windowscodecs (libpng,
+# libjpeg). png gives the palette indices and 16-bit samples WIC hands D3DX; zune-jpeg is the
+# image crate's JPEG decoder, without its SIMD paths so native and wasm decode alike.
+png = { version = "0.17.16", default-features = false }
+zune-jpeg = { version = "0.4.21", default-features = false, features = ["std"] }
 runtime = { workspace = true }
 widestring = { workspace = true }
 win32-derive = { path = "../derive" }
