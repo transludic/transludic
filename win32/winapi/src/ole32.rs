@@ -30,6 +30,7 @@ struct Apartments {
 }
 
 impl Apartments {
+    // provenance: wine-informed dlls/combase/combase.c CoGetApartmentType; apartment.c enter_apartment/leave_apartment, static main_sta (borderline: see plans/PROVENANCE_INVENTORY.md)
     // Wine: dlls/combase/combase.c CoInitializeEx, apartment.c enter_apartment
     fn enter(&mut self, thread: u32, model: u32) -> u32 {
         let mta = model & COINIT_APARTMENTTHREADED == 0;

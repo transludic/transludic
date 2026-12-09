@@ -2177,6 +2177,7 @@ mod tests {
         assert_ne!(r.face.family, "MS Sans Serif");
     }
 
+    // provenance: wine-data/fact fonts/*.fon via sfnt2fon (Wine's FNT char tables) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// The strike rows against the .ttf files sfnt2fon builds the .fon files from: a strike of
     /// that size whose EBLC ascender is the row's, the widest advance over 0x20..=0xff (code
     /// page 1252) the row's maximum width, and MS Sans Serif's "A" as Wine's FNT tables have

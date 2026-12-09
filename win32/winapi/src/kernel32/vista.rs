@@ -49,6 +49,7 @@ pub fn InitializeSListHead(ctx: &mut Context, ListHead: u32) {
     ctx.memory.write::<u64>(ListHead, 0);
 }
 
+// provenance: wine-informed dlls/ntdll/sync.c RtlInterlockedPushEntrySList (lines 1076-1102, 32-bit branch) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Pushes `ListEntry` and returns the previous first entry. A 64-bit compare-and-swap of the
 /// whole header, as Windows does it, so it stays atomic against guest code doing its own
 /// cmpxchg8b on the header and against threads running in parallel; the depth and the sequence
@@ -69,7 +70,7 @@ pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u3
     }
 }
 
-// provenance: wine-data dlls/ntdll/unix/system.c get_cpuinfo (lines 554-571) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-data dlls/ntdll/unix/system.c init_shared_data_cpuinfo (lines 549-571) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IsProcessorFeaturePresent: what the program's own `cpuid` says, as Wine derives the
 /// features from CPUID: the runtime's cpuid (a Pentium II: FPU, TSC, MMX), or with the x64
 /// feature, which programs translated with tc --sse are built with, cpuid_sse2 (adds CX8, CMOV,
@@ -600,7 +601,6 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 /// The last number a name was made from (Wine's `static UINT last`).
 static LAST_TEMP: Mutex<u32> = Mutex::new(0);
 
-// provenance: wine-port dlls/kernelbase/file.c [GetTempFileNameW] (LGPL-2.1-or-later)
 /// GetTempFileName's name and number, or 0 with the last error set.
 // Wine: dlls/kernelbase/file.c GetTempFileNameW: the directory must exist (else
 // ERROR_DIRECTORY); a '\' is added if missing; at most 3 prefix characters; a nonzero unique

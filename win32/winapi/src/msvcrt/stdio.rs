@@ -819,6 +819,7 @@ fn stat_path(path: &str) -> Option<(u64, bool)> {
     Some((f.seek(SeekFrom::End(0)).ok()?, false))
 }
 
+// provenance: wine-informed dlls/msvcrt/file.c _wstat64 (lines 3188-3259) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// struct _stat64 (the same in 32-bit and 64-bit code). Times aren't known: 0.
 #[win32_derive::dllexport(cdecl)]
 pub fn _stat64(ctx: &mut Context, path: u32, buf: u32) -> i32 {

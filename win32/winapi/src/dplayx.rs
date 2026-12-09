@@ -2112,6 +2112,7 @@ pub fn create_instance(ctx: &mut Context, lobby: bool, outer: u32, riid: u32) ->
     }
 }
 
+// provenance-begin: wine-data/fact dlls/dplayx/dplay.c dp_vt/dp2_vt/dp3_vt/dp4_vt and IDirectPlay*Impl_* signatures; dlls/dplayx/dplobby.c dpl3_vt; dpclassfactory.c (borderline: see plans/PROVENANCE_INVENTORY.md)
 pub mod IClassFactory {
     use super::*;
 
@@ -5847,6 +5848,7 @@ pub mod IDirectPlayLobby3A {
         dpl::WaitForConnectionSettings(ctx, this, flags)
     }
 }
+// provenance-end
 
 #[cfg(test)]
 mod tests {

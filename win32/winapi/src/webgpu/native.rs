@@ -14,7 +14,7 @@
 //! fresh buffer, the old one kept for them. Objects destroyed go after the pending commands ran.
 //!
 //! Native runs only (a frame is read back at Present and shown through user32, like opengl32's).
-// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+// provenance-file: clean (read function by function against Wine and Mesa, 2026-12-08; make_view is wine-informed)
 
 use super::rec::MAGIC;
 use glow::HasContext;
@@ -1072,6 +1072,7 @@ impl Player {
         }
     }
 
+    // provenance: wine-informed dlls/wined3d/view.c create_texture_view (the stencil-view fact)
     fn make_view(&mut self, d: &J) -> Obj {
         let Obj::Texture(t) = self.obj(d.get("tex").u()) else {
             return Obj::None;
