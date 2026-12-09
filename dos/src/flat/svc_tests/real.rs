@@ -25,6 +25,8 @@ fn real_with(name: &str, files: &[(&str, &[u8])], blocks: &[(u32, runtime::ContF
     crate::flat::setup_bios(&mut mem);
     let mut c = Context::new(CPU::default(), 0, 1, mem, crate::with_bios(blocks), &[]);
     c.cpu.real_mode = true;
+    runtime::dos::set_if(true); // a program starts with interrupts on
+
     {
         let mut st = crate::state();
         st.psp_segment = PSP;

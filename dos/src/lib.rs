@@ -228,7 +228,7 @@ fn bios_irq_default(ctx: &mut Context, vector: u8) {
 fn call_interrupt(ctx: &mut Context, handler: SegOfs) {
     let cs = ctx.cpu.regs.cs;
     let esp = ctx.cpu.regs.esp;
-    ctx.push16(ctx.cpu.flags.bits() as u16);
+    push_flags_enter(ctx);
     ctx.push16(handler.seg);
     ctx.push16(handler.ofs);
     let f = ctx.jmpf16(handler.seg, handler.ofs);
@@ -292,7 +292,7 @@ pub fn state() -> RefMut<'static, State> {
 pub fn int(ctx: &mut Context, next_ip: u16, interrupt: u8) -> Cont {
     let v = ivt(&mut ctx.memory)[interrupt as usize];
     if !is_bios(v, interrupt) {
-        ctx.push16(ctx.cpu.flags.bits() as u16);
+        push_flags_enter(ctx);
         ctx.push16(ctx.cpu.regs.cs);
         ctx.push16(next_ip);
         return ctx.jmpf16(v.seg, v.ofs);
@@ -301,6 +301,18 @@ pub fn int(ctx: &mut Context, next_ip: u16, interrupt: u8) -> Cont {
         return next;
     }
     ctx.indirect16((ctx.cpu.regs.cs, next_ip).into())
+}
+
+/// An interrupt's entry, as the CPU's INT and hardware interrupts in real mode: the flags pushed
+/// with the program's IF (runtime::dos's, which cli/sti/popf set), then IF and TF cleared, so a
+/// hardware interrupt can't pre-empt the handler until it does `sti` or returns with `iret`
+/// (Intel SDM INT n / real-address-mode operation; issue 497).
+fn push_flags_enter(ctx: &mut Context) {
+    let flags = (ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit();
+    ctx.push16(flags as u16);
+    runtime::dos::set_if(false);
+    // TF (bit 8) isn't modelled; cleared all the same.
+    ctx.cpu.flags = runtime::Flags::from_bits_retain(ctx.cpu.flags.bits() & !0x100);
 }
 
 /// The BIOS's handler of vector N (F000:FE00h + N; the IVT's entry until the program sets
@@ -317,7 +329,11 @@ fn bios_stub<const N: u8>(ctx: &mut Context) -> Cont {
     }
     let ip = ctx.pop16();
     let cs = ctx.pop16();
-    ctx.pop16(); // the caller's flags, discarded: the service's stand
+    // The caller's flags, discarded: the service's stand; but its IF comes back, as from the
+    // BIOS's and DOS's own handlers (they `sti` and return with the caller's IF): a program's
+    // hook chaining to them must not leave interrupts off (the INT that entered cleared it).
+    let flags = ctx.pop16();
+    runtime::dos::set_if(flags & 0x200 != 0);
     ctx.jmpf16(cs, ip)
 }
 
@@ -402,6 +418,22 @@ fn real_bases(ctx: &Context) -> flat::bios::Real {
 /// `int` (it ended).
 pub fn service(ctx: &mut Context, n: u8) -> Option<Cont> {
     services::note_int(n, ctx.cpu.regs.get_ax());
+    as_bios(ctx, |ctx| service_body(ctx, n))
+}
+
+/// A BIOS or DOS service runs with interrupts on, as theirs do (they `sti` on entry, and return
+/// with the caller's flags): one that waits (a key, int 16h 00h) must see the hardware
+/// interrupts the program's own handlers feed it, even when the program called it after a `cli`
+/// or through a hook the INT entered with IF clear. The caller's IF comes back after.
+fn as_bios<R>(ctx: &mut Context, f: impl FnOnce(&mut Context) -> R) -> R {
+    let saved = runtime::dos::interrupts_enabled();
+    runtime::dos::set_if(true);
+    let r = f(ctx);
+    runtime::dos::set_if(saved);
+    r
+}
+
+fn service_body(ctx: &mut Context, n: u8) -> Option<Cont> {
     with_16bit_regs(ctx, |ctx| {
         match n {
             // Terminate and stay resident: the run ends here (dosapi::tsr).

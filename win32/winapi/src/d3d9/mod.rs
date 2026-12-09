@@ -408,6 +408,53 @@ fn rebuild_backend(ctx: &mut Context, width: u32, height: u32) -> bool {
     true
 }
 
+/// The resources that would make Wine fail a Reset (D3DERR_INVALIDCALL): alive D3DPOOL_DEFAULT
+/// textures, program-made surfaces and buffers (not the device's own: back buffers, the automatic
+/// depth buffer; not a texture's levels, counted with their texture). Wine also refuses while
+/// the program holds a reference to a back buffer (tests/device.c test_reset); that isn't told
+/// apart here (the device's own references aren't counted separately).
+/// Wine: dlls/d3d9/device.c:1055-1100 reset_enum_callback (CPU-accessible and managed resources
+/// don't block; d3d9's default pool has no CPU access, wined3daccess_from_d3dpool).
+fn reset_blockers(st: &State) -> usize {
+    st.objects
+        .values()
+        .filter(|o| {
+            o.refs > 0
+                && !o.implicit
+                && o.pool == D3DPOOL_DEFAULT
+                && o.parent == 0
+                && matches!(
+                    o.kind,
+                    Some(
+                        Kind::Surface
+                            | Kind::Volume
+                            | Kind::VertexBuffer
+                            | Kind::IndexBuffer
+                            | Kind::Texture
+                            | Kind::CubeTexture
+                            | Kind::VolumeTexture
+                    )
+                )
+        })
+        .count()
+}
+
+/// Reset with resources Wine's Reset refuses (`reset_blockers`): it goes on here (they are made
+/// again from their guest copies or empty); logged as a divergence from Wine's D3DERR_INVALIDCALL.
+fn note_reset_blockers(st: &State) {
+    let n = reset_blockers(st);
+    if n != 0 {
+        log::warn!(
+            "d3d9: Reset with {n} live D3DPOOL_DEFAULT resources: done (Wine: D3DERR_INVALIDCALL)"
+        );
+        crate::faked::faked!(
+            kind: "differs",
+            "d3d9",
+            "Reset with live D3DPOOL_DEFAULT resources succeeds (Wine: D3DERR_INVALIDCALL, device.c reset_enum_callback)"
+        );
+    }
+}
+
 /// A frame was presented: count it, trace, and pump host input.
 pub(crate) fn frame_done(ctx: &mut Context) {
     let mut state = lock();
@@ -2772,7 +2819,8 @@ pub mod IDirect3DDevice9 {
         // (D3DERR_INVALIDCALL, device.c reset_enum_callback) while a D3DPOOL_DEFAULT resource
         // other than a buffer with a system-memory copy is still alive; here none blocks it (as
         // no Reset here did before): what's left is made again empty, which is more than Wine
-        // does, never less.
+        // does, never less. A divergence all the same: logged (faked.rs, "differs").
+        note_reset_blockers(&lock());
         if lost == DEVICE_NOT_RESET && !rebuild_backend(ctx, pp[0], pp[1]) {
             return D3DERR_DEVICELOST;
         }
