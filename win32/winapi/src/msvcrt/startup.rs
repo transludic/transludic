@@ -3,7 +3,8 @@
 use runtime::Context;
 
 use super::{
-    EINVAL, block, call_cdecl, environ_array, galloc, gstr, ptr_size, read_ptr, state, write_ptr,
+    EINVAL, block, call_cdecl, environ_array, galloc, gstr, ptr_size, read_ptr, set_errno, state,
+    write_ptr,
 };
 use crate::kernel32;
 
@@ -117,11 +118,6 @@ pub fn _controlfp(ctx: &mut Context, new: u32, mask: u32) -> u32 {
     st.control_word
 }
 
-#[win32_derive::dllexport(cdecl)]
-pub fn __lconv_init(_ctx: &mut Context) -> i32 {
-    0
-}
-
 /// The CRT's internal locks (stdio streams, the heap, the environment, exit...): mtdll.h's
 /// _TOTAL_LOCKS = _STREAM_LOCKS (28) + _IOB_ENTRIES (20).
 const TOTAL_LOCKS: i32 = 48;
@@ -214,9 +210,45 @@ pub fn _onexit(_ctx: &mut Context, func: u32) -> u32 {
 }
 
 #[win32_derive::dllexport(cdecl)]
-pub fn atexit(_ctx: &mut Context, func: u32) -> i32 {
-    state().onexit.push(func);
-    0
+pub fn atexit(ctx: &mut Context, func: u32) -> i32 {
+    // Wine: dlls/msvcrt/exit.c atexit: _onexit(func) == func ? 0 : -1. _onexit(NULL) registers
+    // nothing and returns NULL, so atexit(NULL) is 0.
+    if _onexit(ctx, func) == func { 0 } else { -1 }
+}
+
+/// A DLL's private atexit table (its CRT startup's __onexit): append `func` to the table between
+/// *start and *end, reallocating it, and return func; NULL for a bad table.
+// Wine: dlls/msvcrt/exit.c __dllonexit: start, *start, end and *end must be non-NULL; the table
+// grows by one entry through realloc and *start/*end are updated.
+#[win32_derive::dllexport(cdecl)]
+pub fn __dllonexit(ctx: &mut Context, func: u32, start: u32, end: u32) -> u32 {
+    if start == 0 || end == 0 {
+        return 0;
+    }
+    let (first, last) = (read_ptr(ctx, start), read_ptr(ctx, end));
+    if first == 0 || last == 0 {
+        return 0;
+    }
+    let ps = ptr_size(ctx);
+    let Some(len) = last
+        .checked_sub(first)
+        .and_then(|bytes| bytes.checked_div(ps))
+        .and_then(|n| n.checked_add(1))
+    else {
+        return 0;
+    };
+    let Some(size) = len.checked_mul(ps) else {
+        return 0;
+    };
+    let table = super::heap::realloc(ctx, first, size);
+    if table == 0 {
+        return 0;
+    }
+    let new_end = table.wrapping_add(size);
+    write_ptr(ctx, start, table);
+    write_ptr(ctx, end, new_end);
+    write_ptr(ctx, new_end.wrapping_sub(ps), func);
+    func
 }
 
 /// Run the atexit/_onexit functions, last registered first.
@@ -251,12 +283,25 @@ pub fn _exit(ctx: &mut Context, status: i32) {
     crate::kernel32::ExitProcess(ctx, status as u32);
 }
 
-/// msvcrt prints the message and exits with code 3.
+/// abort: raise(SIGABRT), then _exit(3). msvcrt.dll prints nothing; msvcr71/msvcr80/msvcr90
+/// and msvcr120 print "abnormal program termination" first.
+// Wine: dlls/msvcrt/exit.c abort (_WRITE_ABORT_MSG only when 0 < _MSVCR_VER < 100 or 120, to the
+// console here: no message box for console programs).
 #[win32_derive::dllexport(cdecl)]
 pub fn abort(ctx: &mut Context) {
+    let ver = super::version::msvcr_ver();
+    if (ver > 0 && ver < 100) || ver == 120 {
+        // Wine shows a "Runtime error!" message box instead for a GUI program
+        // (__set_app_type 2) when the error mode is the default or _OUT_TO_MSGBOX.
+        crate::faked::faked!(
+            kind: "differs",
+            "msvcrt",
+            "abort: message written to the console, never a message box"
+        );
+        host::host().console_write(b"\nabnormal program termination\n");
+    }
     raise(ctx, SIGABRT);
-    host::host().console_write(b"\nabnormal program termination\n");
-    std::process::exit(3);
+    _exit(ctx, 3);
 }
 
 /// assert() failed: the message, then abort.
@@ -284,10 +329,46 @@ pub fn _assert(ctx: &mut Context, str: u32, file: u32, line: u32) {
 
 /// Fatal runtime error (R6xxx): msvcrt reports it and exits with 255.
 #[win32_derive::dllexport(cdecl)]
-pub fn _amsg_exit(_ctx: &mut Context, errnum: i32) {
+pub fn _amsg_exit(ctx: &mut Context, errnum: i32) {
     let msg = format!("runtime error R60{errnum:02}\n");
+    log::error!("{}", msg.trim_end());
     host::host().console_write(msg.as_bytes());
-    std::process::exit(255);
+    // Wine: dlls/msvcrt/exit.c _amsg_exit ends with _aexit_rtn(255), _exit: ExitProcess (which
+    // reports the exit, as `exit` does).
+    crate::kernel32::ExitProcess(ctx, 255);
+}
+
+/// _purecall: a call through a pure virtual function's slot. Calls the handler
+/// _set_purecall_handler installed, if any, then ends the process with _amsg_exit(25)
+/// ("runtime error R6025", exit code 255).
+// provenance: wine-informed dlls/msvcrt/exit.c _purecall
+// Wine: dlls/msvcrt/exit.c _purecall (purecall_handler() if set, then _amsg_exit(25))
+// (tools/wineprobe/msvcrt_purecall).
+#[win32_derive::dllexport(cdecl)]
+pub fn _purecall(ctx: &mut Context) {
+    let handler = state().purecall_handler;
+    if handler != 0 {
+        call_cdecl(ctx, handler, &[]);
+    }
+    _amsg_exit(ctx, 25);
+}
+
+/// _set_purecall_handler (msvcr71 and later): install _purecall's handler, returning the
+/// previous one.
+// provenance: wine-informed dlls/msvcrt/exit.c _set_purecall_handler
+// Wine: dlls/msvcrt/exit.c _set_purecall_handler (_MSVCR_VER >= 71; pe-interp exports it only
+// there: exported_in) (tools/wineprobe/msvcrt_purecall).
+#[win32_derive::dllexport(cdecl)]
+pub fn _set_purecall_handler(_ctx: &mut Context, handler: u32) -> u32 {
+    std::mem::replace(&mut state().purecall_handler, handler)
+}
+
+/// _get_purecall_handler (msvcr80 and later).
+// provenance: wine-informed dlls/msvcrt/exit.c _get_purecall_handler
+// Wine: dlls/msvcrt/exit.c _get_purecall_handler (_MSVCR_VER >= 80).
+#[win32_derive::dllexport(cdecl)]
+pub fn _get_purecall_handler(_ctx: &mut Context) -> u32 {
+    state().purecall_handler
 }
 
 /// x64 SEH language handler of `__try` scopes (named by .xdata unwind info). It is only reached
@@ -322,17 +403,22 @@ fn valid_signal(sig: i32) -> bool {
     )
 }
 
+/// signal: install `handler` for `sig`, returning the previous one; SIG_ERR (errno untouched)
+/// for a signal msvcrt doesn't handle or for SIG_ERR as the handler.
+// Wine: dlls/msvcrt/except.c signal (SIGABRT, SIGFPE, SIGILL, SIGSEGV, SIGINT, SIGTERM,
+// SIGBREAK; anything else is SIG_ERR without errno, tools/wineprobe/msvcrt_batch4).
 #[win32_derive::dllexport(cdecl)]
-pub fn signal(ctx: &mut Context, sig: i32, handler: u32) -> u32 {
-    if !valid_signal(sig) {
-        super::set_errno(ctx, EINVAL);
+pub fn signal(_ctx: &mut Context, sig: i32, handler: u32) -> u32 {
+    if handler == SIG_ERR || !valid_signal(sig) {
         return SIG_ERR;
     }
     state().signals.insert(sig, handler).unwrap_or(SIG_DFL)
 }
 
 /// Run the handler of `sig` (reset to the default first, as msvcrt does), or the default
-/// action: terminate with exit code 3.
+/// action: _exit(3).
+// Wine: dlls/msvcrt/except.c raise: an unknown signal is -1; SIG_DFL is _exit(3); otherwise the
+// handler is reset to SIG_DFL (SIGFPE included) and called, SIGFPE's with _FPE_EXPLICITGEN.
 #[win32_derive::dllexport(cdecl)]
 pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
     if !valid_signal(sig) {
@@ -341,15 +427,9 @@ pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
     let handler = state().signals.get(&sig).copied().unwrap_or(SIG_DFL);
     match handler {
         SIG_IGN => {}
-        SIG_DFL => {
-            if sig != SIGABRT {
-                std::process::exit(3);
-            }
-        }
+        SIG_DFL => _exit(ctx, 3),
         f => {
-            if sig != SIGFPE {
-                state().signals.insert(sig, SIG_DFL);
-            }
+            state().signals.insert(sig, SIG_DFL);
             if sig == SIGFPE {
                 call_cdecl(ctx, f, &[sig as u32, 0x8d]); // _FPE_EXPLICITGEN
             } else {
@@ -391,7 +471,12 @@ fn kernel32_getenv(ctx: &mut Context, name: &[u8]) -> u32 {
         return 0;
     };
     let key = name.to_ascii_uppercase();
-    let value = value.into_bytes();
+    // Wine: dlls/msvcrt/data.c builds _environ from the wide process environment with
+    // WideCharToMultiByte(CP_ACP): characters the code page (1252) lacks become '?'.
+    let value: Vec<u8> = value
+        .encode_utf16()
+        .map(|u| kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .collect();
     if let Some((v, addr)) = state().kernel32_env.get(&key) {
         if *v == value {
             return *addr;
@@ -430,29 +515,36 @@ pub fn _putenv(ctx: &mut Context, string: u32) -> i32 {
 
 /// Only the "C" locale exists.
 #[win32_derive::dllexport(cdecl)]
-pub fn setlocale(ctx: &mut Context, _category: i32, locale: u32) -> u32 {
+pub fn setlocale(ctx: &mut Context, category: i32, locale: u32) -> u32 {
+    // Wine: dlls/msvcrt/locale.c setlocale: a category outside LC_ALL..LC_TIME (0..=5) is NULL.
+    if !(0..=5).contains(&category) {
+        return 0;
+    }
     if locale != 0 {
         let name = ctx.memory.read_str(locale);
+        if name.is_empty() {
+            // Wine: "" selects the user-default locale (GetUserDefaultLocaleName), which is a
+            // named locale there; here it is C.
+            crate::faked::faked!(
+                kind: "differs",
+                "msvcrt",
+                "setlocale(\"\"): the user-default locale is C here (Wine: the system's named locale)"
+            );
+        }
         if !(name == "C" || name.is_empty()) {
+            // Wine: dlls/msvcrt/locale.c setlocale/create_locinfo builds a named locale
+            // ("English", "German_Germany.1252") from kernel32's NLS data; only C exists here, so
+            // the call fails (NULL) where Wine's succeeds.
+            crate::faked::faked!(
+                kind: "refuses",
+                "msvcrt",
+                "setlocale: only the C locale exists; a named locale gives NULL (Wine builds it from NLS data)"
+            );
             log::warn!("setlocale({name:?}): only the C locale is available");
             return 0;
         }
     }
     super::static_str(ctx, "C")
-}
-
-/// struct lconv of the C locale: ten strings, then eight chars, 0xff (unset) as msvcrt has them.
-#[win32_derive::dllexport(cdecl)]
-pub fn localeconv(ctx: &mut Context) -> u32 {
-    let ps = ptr_size(ctx);
-    let dot = super::static_str(ctx, ".");
-    let empty = super::static_str(ctx, "");
-    block(ctx, "lconv", 10 * ps + 8, |ctx, a| {
-        for i in 0..10 {
-            write_ptr(ctx, a + ps * i, if i == 0 { dot } else { empty });
-        }
-        ctx.memory[a + 10 * ps..][..8].fill(0xff);
-    })
 }
 
 /// msvcrt's rand: a per-thread linear congruential generator, seeded with 1.
@@ -467,6 +559,91 @@ pub fn rand(ctx: &mut Context) -> i32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn srand(ctx: &mut Context, seed: u32) {
     state().rand.insert(ctx.thread_id, seed);
+}
+
+// provenance: wine-informed dlls/msvcrt/process.c _getpid
+// Wine: dlls/msvcrt/process.c _getpid (GetCurrentProcessId).
+#[win32_derive::dllexport(cdecl)]
+pub fn _getpid(ctx: &mut Context) -> i32 {
+    kernel32::GetCurrentProcessId(ctx) as i32
+}
+
+/// _beginthread: run the cdecl `start(arg)` on a new thread, which ends with _endthread when it
+/// returns. Returns the thread's handle, or -1 with EINVAL for no routine. The thread's handle is
+/// closed when it ends (the caller's copy may be stale by then), as Wine does.
+// provenance: wine-informed dlls/msvcrt/thread.c _beginthread
+// Wine: dlls/msvcrt/thread.c _beginthread (MSVCRT_CHECK_PMT(start_address): -1; the trampoline
+// stores the handle in the thread data, calls the routine, then _endthread)
+// (tools/wineprobe/msvcrt_batch7).
+#[win32_derive::dllexport(cdecl)]
+pub fn _beginthread(ctx: &mut Context, start: u32, _stack_size: u32, arg: u32) -> u32 {
+    if start == 0 {
+        set_errno(ctx, EINVAL);
+        return u32::MAX;
+    }
+    let mut lock = kernel32::lock();
+    let name = format!("thread {}@{:x}", lock.next_thread_id, start);
+    let (handle, _) = lock.create_thread(ctx, name, false, move |ctx| {
+        kernel32::run_tls_callbacks(ctx, 2); // DLL_THREAD_ATTACH
+        state()
+            .beginthread_handles
+            .insert(ctx.thread_id, ctx.thread_handle);
+        call_cdecl(ctx, start, &[arg]);
+        // _endthread, returning instead of ExitThread: the exit code is 0.
+        close_beginthread_handle(ctx);
+        ctx.cpu.regs.eax = 0;
+    });
+    drop(lock);
+    handle.to_raw()
+}
+
+/// Close the calling thread's _beginthread handle, if it has one.
+pub(super) fn close_beginthread_handle(ctx: &mut Context) {
+    let handle = state().beginthread_handles.remove(&ctx.thread_id);
+    if let Some(h) = handle {
+        kernel32::CloseHandle(ctx, crate::HANDLE::from_raw(h));
+    }
+}
+
+/// _endthread: end the calling thread with exit code 0, closing the handle _beginthread gave it.
+// provenance: wine-informed dlls/msvcrt/thread.c _endthread
+// Wine: dlls/msvcrt/thread.c _endthread (CloseHandle(tls->handle) unless INVALID_HANDLE_VALUE,
+// then _endthreadex(0)).
+#[win32_derive::dllexport(cdecl)]
+pub fn _endthread(ctx: &mut Context) {
+    close_beginthread_handle(ctx);
+    super::_endthreadex(ctx, 0);
+}
+
+/// _set_security_error_handler (msvcr70 and msvcr71 only): install the handler that
+/// __security_error_handler calls, returning the previous one.
+// provenance: wine-informed dlls/msvcrt/except.c _set_security_error_handler
+// Wine: dlls/msvcrt/except.c _set_security_error_handler (_MSVCR_VER 70..=71; pe-interp exports
+// it only there: exported_in).
+#[win32_derive::dllexport(cdecl)]
+pub fn _set_security_error_handler(_ctx: &mut Context, handler: u32) -> u32 {
+    std::mem::replace(&mut state().security_error_handler, handler)
+}
+
+/// __security_error_handler (msvcr70/71): /GS's buffer overrun report. Calls the installed
+/// handler, then ends the process with _exit(3).
+// provenance: wine-informed dlls/msvcrt/except.c __security_error_handler
+// Wine: dlls/msvcrt/except.c __security_error_handler (the handler if set, else a FIXME; then
+// _exit(3)). Microsoft's msvcr71 shows a "Buffer overrun detected!" message box when there is
+// no handler: not shown here (faked, as Wine).
+#[win32_derive::dllexport(cdecl)]
+pub fn __security_error_handler(ctx: &mut Context, code: i32, data: u32) {
+    let handler = state().security_error_handler;
+    if handler != 0 {
+        call_cdecl(ctx, handler, &[code as u32, data]);
+    } else {
+        crate::faked::faked!(
+            kind: "differs",
+            "msvcrt",
+            "__security_error_handler: no 'Buffer overrun detected!' message box (Wine: FIXME)"
+        );
+    }
+    super::_exit(ctx, 3);
 }
 
 #[cfg(test)]
@@ -550,4 +727,128 @@ mod lock_tests {
         _lock(&mut ctx, TOTAL_LOCKS);
         _unlock(&mut ctx, -1);
     }
+}
+
+/// _wgetenv: getenv's value as UTF-16, in a guest copy kept while the value stays the same.
+// Wine: dlls/msvcrt/environ.c _wgetenv (NULL name: EINVAL and NULL; otherwise the value in
+// _wenviron, or NULL).
+#[win32_derive::dllexport(cdecl)]
+pub fn _wgetenv(ctx: &mut Context, name: u32) -> u32 {
+    if name == 0 {
+        super::set_errno(ctx, EINVAL);
+        return 0;
+    }
+    // Wine reads _wenviron: the process's wide environment, with _putenv's variables converted
+    // by MultiByteToWideChar(CP_ACP). So a variable _putenv set widens through code page 1252,
+    // and a process variable is its own UTF-16 text. A name character 1252 lacks becomes '?'.
+    let wname: Vec<u8> = ctx
+        .memory
+        .read_wstr(name)
+        .into_vec()
+        .into_iter()
+        .map(|c| kernel32::unicode_to_cp1252(c).unwrap_or(b'?'))
+        .collect();
+    let set_by_putenv = state()
+        .env
+        .iter()
+        .find(|v| {
+            v.len() > wname.len()
+                && v.get(wname.len()) == Some(&b'=')
+                && v.get(..wname.len())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&wname))
+        })
+        .and_then(|v| v.get(wname.len().wrapping_add(1)..).map(<[u8]>::to_vec));
+    let text: Vec<u16> = if let Some(v) = set_by_putenv {
+        v.iter().map(|&b| kernel32::cp1252_to_unicode(b)).collect()
+    } else {
+        match kernel32::env_get(&String::from_utf8_lossy(&wname)) {
+            Some(v) => v.encode_utf16().collect(),
+            None => return 0,
+        }
+    };
+    let key = wname.to_ascii_uppercase();
+    if let Some((v, addr)) = state().wide_env.get(&key) {
+        if *v == text {
+            return *addr;
+        }
+    }
+    let bytes = u32::try_from(text.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(1)
+        .saturating_mul(2);
+    let addr = galloc(ctx, bytes);
+    for (i, &c) in text.iter().enumerate() {
+        ctx.memory
+            .write::<u16>(addr.wrapping_add((i as u32).wrapping_mul(2)), c);
+    }
+    state().wide_env.insert(key, (text, addr));
+    addr
+}
+
+/// system: system(NULL) is 1 (a command interpreter is named), as Wine's; running a command
+/// fails (-1, ENOENT) since no process can be started here.
+// Wine: dlls/msvcrt/process.c system/_wsystem: NULL gives 1 whenever msvcrt_get_comspec()
+// returns a name (%COMSPEC%, else "cmd", unchecked); a command runs as "comspec /c cmd" through
+// msvcrt_spawn, which gives -1 with msvcrt_set_errno(GetLastError()) when CreateProcess fails.
+#[win32_derive::dllexport(cdecl)]
+pub fn system(ctx: &mut Context, cmd: u32) -> i32 {
+    if cmd == 0 {
+        return 1;
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "msvcrt",
+        "system: commands aren't run (no process creation): -1 with ENOENT"
+    );
+    super::set_errno(ctx, super::ENOENT);
+    -1
+}
+
+/// _beginthreadex: CreateThread with the program's start routine (already __stdcall
+/// unsigned (void *), so it needs no trampoline here); 0 and EINVAL for no routine.
+// Wine: dlls/msvcrt/thread.c _beginthreadex (MSVCRT_CHECK_PMT(start_address), then CreateThread
+// via a trampoline that calls _endthreadex with the routine's result; a failed CreateThread
+// gives 0 with msvcrt_set_errno).
+#[win32_derive::dllexport(cdecl)]
+pub fn _beginthreadex(
+    ctx: &mut Context,
+    security: u32,
+    stack_size: u32,
+    start: u32,
+    arg: u32,
+    flags: u32,
+    id: u32,
+) -> u32 {
+    if start == 0 {
+        super::set_errno(ctx, EINVAL);
+        return 0;
+    }
+    kernel32::CreateThread(
+        ctx,
+        crate::Ptr::new(security),
+        stack_size,
+        crate::Ptr::new(start),
+        crate::Ptr::new(arg),
+        flags,
+        crate::Ptr::new(id),
+    )
+    .to_raw()
+}
+
+/// _endthreadex: end the calling thread with `code`.
+// Wine: dlls/msvcrt/thread.c _endthreadex (frees the thread data, then ExitThread(retval)).
+#[win32_derive::dllexport(cdecl)]
+pub fn _endthreadex(ctx: &mut Context, code: u32) {
+    kernel32::ExitThread(ctx, code);
+}
+
+/// _chkesp: debug builds call it after each call to check the stack pointer (ZF set when it
+/// matched). msvcrt only reports a mismatch, then continues; here no check is made. It must
+/// keep eax (the checked call's result), so it returns it.
+// Wine: dlls/msvcrt/misc.c _chkesp (asm: returns if ZF; otherwise chkesp_fail logs ERR and
+// DebugBreak()s, then returns with eax, ecx and edx kept).
+#[win32_derive::dllexport(cdecl)]
+pub fn _chkesp(ctx: &mut Context) -> u32 {
+    crate::faked::faked!("msvcrt", "_chkesp: stack pointer check not made");
+    ctx.cpu.regs.eax
 }

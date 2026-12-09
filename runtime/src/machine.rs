@@ -270,10 +270,15 @@ impl Context {
     }
 
     /// Function mode: the translated function containing block `addr` (codemap.rs), unless it
-    /// is dropped from the code map for the interpreter (THESEUS_INTERP_FORCE).
+    /// is dropped from the code map for the interpreter (THESEUS_INTERP_FORCE) or is cold code
+    /// not callable in this thread yet (cold.rs).
     pub fn find_func(&self, addr: u32) -> Option<FuncFn> {
         let f = self.find_func_raw(addr)?;
         if crate::interp::force_active() && crate::interp::forced(self.funcs, addr, f) {
+            return None;
+        }
+        // A cold function not callable in this thread yet (cold.rs): the interpreter runs it.
+        if crate::cold::active() && crate::cold::unready(self.funcs, f) {
             return None;
         }
         Some(f)

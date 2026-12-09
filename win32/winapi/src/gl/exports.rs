@@ -1278,8 +1278,8 @@ pub fn glPointSize(_ctx: &mut Context, size: f32) {
 pub fn glDepthBoundsEXT(_ctx: &mut Context, _zmin: f64, _zmax: f64) {}
 
 /// glReadPixels: the frame read back as RGBA8 and packed as the program asks (every colour
-/// format and component type of GL 1.1, opengl32/pack.rs); pixels outside the framebuffer read
-/// as 0. Mesa: src/mesa/main/readpix.c _mesa_ReadnPixelsARB, pack.c _mesa_pack_rgba_span_float.
+/// format and component type of GL 1.1, opengl32/pack.rs); the program's memory for pixels
+/// outside the framebuffer is left as it was (Mesa: main/image.c _mesa_clip_readpixels). Mesa: src/mesa/main/readpix.c _mesa_ReadnPixelsARB, pack.c _mesa_pack_rgba_span_float.
 #[allow(clippy::too_many_arguments)]
 pub fn glReadPixels(
     ctx: &mut Context,
@@ -1304,32 +1304,46 @@ pub fn glReadPixels(
     else {
         return;
     };
-    let (w, h) = (width as usize, height as usize);
-    let Some(n) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+    // Only the part inside the framebuffer is read and written (opengl32::pack::clip, as
+    // Mesa's _mesa_clip_readpixels): the program's size can't make this allocate more than
+    // the framebuffer. GLint coordinates.
+    let fb = (i64::from(bw), i64::from(bh));
+    let rect = [x, y, width, height].map(|v| i64::from(v as i32));
+    let [rx, ry, rw, rh] = rect;
+    let Some(c) = crate::opengl32::pack::clip(rx, ry, rw, rh, fb) else {
+        return;
+    };
+    let Some(n) = c.w.checked_mul(c.h).and_then(|n| n.checked_mul(4)) else {
         return;
     };
     let mut rgba = vec![0u8; n];
-    let (bw, bh) = (bw as usize, bh as usize);
-    for (j, row) in rgba
-        .chunks_exact_mut(w.max(1).saturating_mul(4))
-        .enumerate()
-    {
-        let sy = (y as usize).saturating_add(j);
-        for (i, d) in row.chunks_exact_mut(4).enumerate() {
-            let sx = (x as usize).saturating_add(i);
-            if sx < bw && sy < bh {
-                let k = sy.saturating_mul(bw).saturating_add(sx).saturating_mul(4);
-                if let Some(p) = px.get(k..k.saturating_add(4)) {
-                    for (o, b) in d.iter_mut().zip(p) {
-                        *o = *b;
-                    }
-                }
-            }
+    let bw = bw as usize;
+    let (cx, cy) = (c.x as usize, c.y as usize);
+    let row = c.w.saturating_mul(4);
+    for j in 0..c.h {
+        let k = cy
+            .saturating_add(j)
+            .saturating_mul(bw)
+            .saturating_add(cx)
+            .saturating_mul(4);
+        let at = j.saturating_mul(row);
+        let (Some(p), Some(d)) = (
+            px.get(k..k.saturating_add(row)),
+            rgba.get_mut(at..at.saturating_add(row)),
+        ) else {
+            continue;
+        };
+        for (o, b) in d.iter_mut().zip(p) {
+            *o = *b;
         }
     }
-    if let Some(out) = crate::opengl32::pack::pack(&rgba, w, h, format, ty, align) {
-        let mut at = pixels;
-        for &b in &out {
+    let Some(rows) = crate::opengl32::pack::place(&rgba, c, width as usize, format, ty, align)
+    else {
+        return;
+    };
+    for (off, row) in rows {
+        let mut at = pixels.wrapping_add(off);
+        for b in row {
             ctx.memory.write::<u8>(at, b);
             at = at.wrapping_add(1);
         }

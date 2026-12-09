@@ -25,7 +25,7 @@ use host::SingleThreader;
 use runtime::{CPU, Cont, Context, EXEData, Mappings, Memory, Regs, SegOfs, segofs};
 use zerocopy::FromBytes;
 
-/// DOSBox-X loads com files into this segment.
+/// The segment a COM file was observed loaded at in a running DOS environment.
 pub const DOSBOX_SEG: u16 = 0x813;
 
 /// A real-mode program's memory: every address a segment:offset can form (FFFF:FFFFh is
@@ -74,28 +74,14 @@ impl PSP {
     }
 }
 
-use zerocopy::byteorder::little_endian::U16;
-
-/// Memory Control Block
-/// Note that owner/size are unaligned, so we use zerocopy's unaligned U16 not u16.
-#[repr(C)]
-#[derive(
-    Debug, zerocopy::FromBytes, zerocopy::KnownLayout, zerocopy::IntoBytes, zerocopy::Immutable,
-)]
-struct MCB {
-    /// 'M': more in chain, 'Z': last MCB
-    typ: u8,
-    /// PSP segment of block owner
-    owner: U16,
-    /// Size of block in paragraphs
-    size: U16,
-    reserved: [u8; 3],
-    owner_name: [u8; 8],
-}
-
 pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
     host::init();
+    load_image(exe, command_line)
+}
 
+/// `load` after the host's set-up: memory, the IVT and BIOS data, the arena, the environment
+/// and the PSP, the program's image and registers.
+pub(crate) fn load_image(exe: &EXEData, command_line: Option<&str>) -> Context {
     let mut memory = Memory::leak_new(REAL_MEMORY);
     // programs can write to memory address zero to overwrite the IVT
     memory.null_page = false;
@@ -110,13 +96,9 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
         state.psp_segment = psp;
         state.dta = (psp, 0x80);
     }
-    flat::state().dta = psp as u32 * 16 + 0x80;
+    flat::state().dta = (psp as u32).wrapping_mul(16).wrapping_add(0x80);
 
-    // The program's memory block: all of conventional memory, as DOS gives an EXE (it gives
-    // back what it doesn't need with int 21h 4Ah).
-    dosapi::mcb::init(&mut memory, psp - 1, psp);
-
-    // from dosbox; BLASTER as the emulated card (flat/sb.rs: base 220h, IRQ 5, DMA 1, high
+    // Values as observed in a running DOS environment; BLASTER as the emulated card (flat/sb.rs: base 220h, IRQ 5, DMA 1, high
     // DMA 5), the flat layer's.
     let environment = [
         b"COMSPEC=Z:\\COMMAND.COM".as_slice(),
@@ -126,19 +108,35 @@ pub fn load(exe: &EXEData, command_line: Option<&str>) -> Context {
         b"",     // list terminator
         b"\x01", // count of following strings
         b"S:\\READ.EXE",
-        //b"UNT.COM\0",  // saw this in dosbox memory, but I think isn't needed
+        //b"UNT.COM\0",  // observed in a running DOS environment's memory, but likely not needed
     ]
     .join(b"\0".as_slice());
-    let environment_segment = 0x7ca; // from dosbox
-    // (A constant block at a constant address in conventional memory: stored a byte at a time,
-    // no slice of the memory by its length.)
-    let env_at = segofs(environment_segment, 0);
-    for (i, &b) in environment.iter().enumerate() {
-        memory.write::<u8>(env_at.wrapping_add(i as u32), b);
+    let environment_segment = 0x7ca; // value as observed in a running DOS environment
+    // provenance: clean RBIL INT 21/AH=26h (PSP 2Ch: the environment's segment); SPEC.md §1.2
+    let env_at = segofs(environment_segment, 0) as usize;
+    match env_at
+        .checked_add(environment.len())
+        .and_then(|end| memory.bytes.get_mut(env_at..end))
+    {
+        Some(dst) => {
+            for (d, &b) in dst.iter_mut().zip(&environment) {
+                *d = b;
+            }
+        }
+        None => log::warn!("dos: no memory for the environment at {environment_segment:04x}h"),
     }
 
+    // The arena (SPEC.md §1.2, issue 698): the program's memory block, all of conventional
+    // memory, as DOS gives an EXE (it gives back what it doesn't need with int 21h 4Ah); below
+    // it the environment's, which the chain starts at.
+    // Its bytes, and the NUL that ends the program's name.
+    // provenance: clean RBIL INT 21/AH=26h, Table 01628; SPEC.md §1.2 (the environment block, the chain's first MCB)
+    let env_len = environment.len().saturating_add(1);
+    let first = dosapi::mcb::setup(&mut memory, psp, environment_segment, env_len);
+    state().first_mcb = first;
+
     let mut psp = PSP::new();
-    psp.memory_top = 0x9fff; // from dosbox
+    psp.memory_top = 0x9fff; // value as observed in a running DOS environment
     psp.environment = environment_segment;
     psp.set_args(command_line.unwrap_or(""));
     memory.write(exe.image_base, psp);
@@ -230,7 +228,7 @@ fn bios_irq_default(ctx: &mut Context, vector: u8) {
 fn call_interrupt(ctx: &mut Context, handler: SegOfs) {
     let cs = ctx.cpu.regs.cs;
     let esp = ctx.cpu.regs.esp;
-    ctx.push16(ctx.cpu.flags.bits() as u16);
+    push_flags_enter(ctx);
     ctx.push16(handler.seg);
     ctx.push16(handler.ofs);
     let f = ctx.jmpf16(handler.seg, handler.ofs);
@@ -266,6 +264,8 @@ pub struct State {
     // We wrap this in some threading goop so that we can check it on every iteration through the main trampoline.
     exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
     psp_segment: u16,
+    /// The first memory control block of the DOS arena's chain (int 21h 48h-4Ah).
+    first_mcb: u16,
     /// The disk transfer area as the program set it (int 21h 1Ah, 2Fh): segment, offset.
     dta: (u16, u16),
 }
@@ -275,6 +275,7 @@ impl State {
         State {
             exited: Default::default(),
             psp_segment: 0,
+            first_mcb: 0,
             dta: (0, 0x80),
         }
     }
@@ -291,7 +292,7 @@ pub fn state() -> RefMut<'static, State> {
 pub fn int(ctx: &mut Context, next_ip: u16, interrupt: u8) -> Cont {
     let v = ivt(&mut ctx.memory)[interrupt as usize];
     if !is_bios(v, interrupt) {
-        ctx.push16(ctx.cpu.flags.bits() as u16);
+        push_flags_enter(ctx);
         ctx.push16(ctx.cpu.regs.cs);
         ctx.push16(next_ip);
         return ctx.jmpf16(v.seg, v.ofs);
@@ -300,6 +301,18 @@ pub fn int(ctx: &mut Context, next_ip: u16, interrupt: u8) -> Cont {
         return next;
     }
     ctx.indirect16((ctx.cpu.regs.cs, next_ip).into())
+}
+
+/// An interrupt's entry, as the CPU's INT and hardware interrupts in real mode: the flags pushed
+/// with the program's IF (runtime::dos's, which cli/sti/popf set), then IF and TF cleared, so a
+/// hardware interrupt can't pre-empt the handler until it does `sti` or returns with `iret`
+/// (Intel SDM INT n / real-address-mode operation; issue 497).
+fn push_flags_enter(ctx: &mut Context) {
+    let flags = (ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit();
+    ctx.push16(flags as u16);
+    runtime::dos::set_if(false);
+    // TF (bit 8) isn't modelled; cleared all the same.
+    ctx.cpu.flags = runtime::Flags::from_bits_retain(ctx.cpu.flags.bits() & !0x100);
 }
 
 /// The BIOS's handler of vector N (F000:FE00h + N; the IVT's entry until the program sets
@@ -316,7 +329,11 @@ fn bios_stub<const N: u8>(ctx: &mut Context) -> Cont {
     }
     let ip = ctx.pop16();
     let cs = ctx.pop16();
-    ctx.pop16(); // the caller's flags, discarded: the service's stand
+    // The caller's flags, discarded: the service's stand; but its IF comes back, as from the
+    // BIOS's and DOS's own handlers (they `sti` and return with the caller's IF): a program's
+    // hook chaining to them must not leave interrupts off (the INT that entered cleared it).
+    let flags = ctx.pop16();
+    runtime::dos::set_if(flags & 0x200 != 0);
     ctx.jmpf16(cs, ip)
 }
 
@@ -401,6 +418,22 @@ fn real_bases(ctx: &Context) -> flat::bios::Real {
 /// `int` (it ended).
 pub fn service(ctx: &mut Context, n: u8) -> Option<Cont> {
     services::note_int(n, ctx.cpu.regs.get_ax());
+    as_bios(ctx, |ctx| service_body(ctx, n))
+}
+
+/// A BIOS or DOS service runs with interrupts on, as theirs do (they `sti` on entry, and return
+/// with the caller's flags): one that waits (a key, int 16h 00h) must see the hardware
+/// interrupts the program's own handlers feed it, even when the program called it after a `cli`
+/// or through a hook the INT entered with IF clear. The caller's IF comes back after.
+fn as_bios<R>(ctx: &mut Context, f: impl FnOnce(&mut Context) -> R) -> R {
+    let saved = runtime::dos::interrupts_enabled();
+    runtime::dos::set_if(true);
+    let r = f(ctx);
+    runtime::dos::set_if(saved);
+    r
+}
+
+fn service_body(ctx: &mut Context, n: u8) -> Option<Cont> {
     with_16bit_regs(ctx, |ctx| {
         match n {
             // Terminate and stay resident: the run ends here (dosapi::tsr).

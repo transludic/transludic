@@ -7,8 +7,6 @@ advapi32.rs::AllocateAndInitializeSid::arith::sid+2 1
 advapi32.rs::AllocateAndInitializeSid::arith::sid+8+4*i 1
 advapi32.rs::AllocateAndInitializeSid::index::subs[iasusize] 1
 advapi32.rs::GetLengthSid::arith::pSid+1 1
-advapi32.rs::GetUserNameA::arith::name.len()+1 1
-advapi32.rs::GetUserNameA::arith::name.len()asu32+1 1
 advapi32.rs::GetUserNameW::arith::lpBuffer.addr+2*iasu32 1
 advapi32.rs::GetUserNameW::arith::name.len()asu32+1 2
 advapi32.rs::InitializeAcl::arith::pAcl+1 1
@@ -27,19 +25,6 @@ advapi32.rs::registry::with::unwrap::REGISTRY.lock().unwrap() 1
 advapi32.rs::sid_len::arith::8+4*count 1
 bitmap_format.rs::BITMAPCOREHEADER::stride::arith::(((self.bcWidth*self.bcBitCount)asusize)+31) 1
 bitmap_format.rs::BITMAPINFOHEADER::stride::arith::((self.biWidthasusize*self.biBitCountasusize)+31) 1
-bitmap_format.rs::Bitmap::parse::explicit::unimplemented!("unimplementedbitmapheadersize{}",header_size) 1
-bitmap_format.rs::Bitmap::parse::slice::buf[header_sizeasusize..] 1
-bitmap_format.rs::Bitmap::parse::slice::rest[12..] 1
-bitmap_format.rs::Bitmap::parse::unwrap::<u32>::read_from_prefix(buf).unwrap() 1
-bitmap_format.rs::Bitmap::parse::unwrap::BITMAPCOREHEADER::read_from_prefix(buf).unwrap() 1
-bitmap_format.rs::Bitmap::parse::unwrap::BITMAPINFOHEADER::read_from_prefix(buf).unwrap() 2
-bitmap_format.rs::Bitmap::parseBMPv2::arith::(header.bcHeightasusize*header.stride()) 1
-bitmap_format.rs::Bitmap::parseBMPv2::explicit::todo!() 1
-bitmap_format.rs::Bitmap::parseBMPv2::slice::buf[..(header.bcHeightasusize*header.stride())] 1
-bitmap_format.rs::Bitmap::parseBMPv2::unwrap::<[[u8;3]]>::ref_from_prefix_with_elems(buf,palette_len).unwrap() 1
-bitmap_format.rs::Bitmap::parseBMPv3::arith::(header.height()asusize*header.stride()) 1
-bitmap_format.rs::Bitmap::parseBMPv3::slice::buf[..(header.height()asusize*header.stride())] 1
-bitmap_format.rs::Bitmap::parseBMPv3::unwrap::<[[u8;4]]>::ref_from_prefix_with_elems(buf,palette_len).unwrap() 1
 bitmap_format.rs::Bitmap::pixels_len::arith::(self.height*self.stride()) 1
 bitmap_format.rs::Bitmap::pixels_mut::index::memory.bytes[self.pixels_range()] 1
 bitmap_format.rs::Bitmap::pixels_range::arith::self.pixelsasusize+self.pixels_len() 1
@@ -150,9 +135,6 @@ crash.rs::install::arith::now_ms()+(secs*1000.0)asu64 1
 crash.rs::install::unwrap::FAIL_TEST.lock().unwrap() 1
 crash.rs::json_str::arith::s.len().min(max)+2 1
 crash.rs::recurse::arith::n+1 1
-crtdll.rs::_purecall::explicit::panic!("crtdll:_purecall(apurevirtualfunctionwascalled)") 1
-crtdll.rs::_strupr::arith::sasusize+len 1
-crtdll.rs::_strupr::slice::ctx.memory.bytes[sasusize..sasusize+len] 1
 d3d6/d3d.rs::IDirect3D3::CreateVertexBuffer::arith::stride*count 1
 d3d6/d3d.rs::IDirect3D3::EnumDevices::guest-mem::ctx.memory[guid..][..16] 1
 d3d6/d3d.rs::IDirect3D3::FindDevice::arith::result+20 1
@@ -663,7 +645,6 @@ d3d9/glsl.rs::Gen::tex::index::i.src[1] 4
 d3d9/glsl.rs::Gen::tex::index::self.ps_key.fixups[snasusize&15] 1
 d3d9/glsl.rs::Gen::tex::index::self.ps_key.tex_types[snasusize&15] 1
 d3d9/glsl.rs::Gen::tex::index::self.texm_regs[row] 1
-d3d9/glsl.rs::globals::arith::temps-1 1
 d3d9/glsl.rs::new_gen::index::g.ps_key.tex_types[d.reg.numasusize&15] 1
 d3d9/glsl.rs::pixel::index::g.ps_key.tex_types[n] 1
 d3d9/glsl.rs::swz_str::index::c[kasusize] 1
@@ -1404,24 +1385,6 @@ d3dx9_27/preshader.rs::find_comment::index::words[i+1] 1
 d3dx9_27/preshader.rs::find_comment::index::words[i] 2
 d3dx9_27/preshader.rs::find_comment::slice::words[i+2..i+1+size] 1
 d3dx9_27/preshader.rs::parse_arg::arith::*i+=1 1
-d3dx9_27/preshader.rs::parse_ctab::arith::ci+10 1
-d3dx9_27/preshader.rs::parse_ctab::arith::ci+12 1
-d3dx9_27/preshader.rs::parse_ctab::arith::ci+4 1
-d3dx9_27/preshader.rs::parse_ctab::arith::ci+6 1
-d3dx9_27/preshader.rs::parse_ctab::arith::ci+8 1
-d3dx9_27/preshader.rs::parse_ctab::arith::info+20*iasusize 1
-d3dx9_27/preshader.rs::parse_ctab::arith::regindex+regcount 1
-d3dx9_27/preshader.rs::parse_ctab_type::arith::columns*rows 1
-d3dx9_27/preshader.rs::parse_ctab_type::arith::index+size 2
-d3dx9_27/preshader.rs::parse_ctab_type::arith::member_info+8*iasusize 1
-d3dx9_27/preshader.rs::parse_ctab_type::arith::mi+4 1
-d3dx9_27/preshader.rs::parse_ctab_type::arith::size+=m.register_count 1
-d3dx9_27/preshader.rs::parse_ctab_type::arith::typeoff+10 1
-d3dx9_27/preshader.rs::parse_ctab_type::arith::typeoff+12 1
-d3dx9_27/preshader.rs::parse_ctab_type::arith::typeoff+2 1
-d3dx9_27/preshader.rs::parse_ctab_type::arith::typeoff+4 1
-d3dx9_27/preshader.rs::parse_ctab_type::arith::typeoff+6 1
-d3dx9_27/preshader.rs::parse_ctab_type::arith::typeoff+8 1
 d3dx9_27/preshader.rs::parse_reg::arith::*i+1 1
 d3dx9_27/preshader.rs::parse_reg::arith::*i+=2 1
 d3dx9_27/preshader.rs::rd16::arith::off+2 1
@@ -1434,13 +1397,6 @@ d3dx9_27/preshader.rs::update_sizes::index::sizes[t] 2
 d3dx9_27/preshader.rs::words_of::unwrap::c.try_into().unwrap() 1
 d3dx9_27/store.rs::includes::str-slice::inner[..end] 1
 d3dx9_27/store.rs::includes::str-slice::rest[open.len_utf8()..] 1
-d3dx9_27/store.rs::open_include::arith::name.len()asu32+1 1
-d3dx9_27/store.rs::open_include::arith::name_ptr+name.len()asu32 1
-d3dx9_27/store.rs::open_include::arith::scratch+4 1
-d3dx9_27/store.rs::open_include::arith::vtable+4 1
-d3dx9_27/store.rs::open_include::slice::ctx.memory[data..][..bytesasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3dx9_27/store.rs::open_include::slice::ctx.memory[name_ptr..][..name.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3dx9_27/store.rs::open_include::slice-api::.copy_from_slice(name.as_bytes()) 1
 d3dx9_27/values.rs::Effect::at::index::self.params[p] 1
 d3dx9_27/values.rs::Effect::color_vector::index::self.params[p] 1
 d3dx9_27/values.rs::Effect::get_array::arith::q.bytesasusize/4 1
@@ -1599,7 +1555,6 @@ ddraw/ddraw1.rs::IDirectDrawSurface::DeleteAttachedSurface::explicit::todo!() 1
 ddraw/ddraw1.rs::IDirectDrawSurface::EnumAttachedSurfaces::explicit::todo!() 1
 ddraw/ddraw1.rs::IDirectDrawSurface::EnumOverlayZOrders::explicit::todo!() 1
 ddraw/ddraw1.rs::IDirectDrawSurface::GetClipper::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDrawSurface::GetDC::explicit::todo!() 1
 ddraw/ddraw1.rs::IDirectDrawSurface::GetOverlayPosition::explicit::todo!() 1
 ddraw/ddraw1.rs::IDirectDrawSurface::GetPalette::explicit::todo!() 1
 ddraw/ddraw1.rs::IDirectDrawSurface::GetSurfaceDesc::arith::surface.bytes_per_pixel*8 1
@@ -1608,7 +1563,6 @@ ddraw/ddraw1.rs::IDirectDrawSurface::Lock::arith::r.topasu32*pitch+r.leftasu32*s
 ddraw/ddraw1.rs::IDirectDrawSurface::Lock::arith::surface.bytes_per_pixel*8 1
 ddraw/ddraw1.rs::IDirectDrawSurface::Lock::arith::surface.lock(&mutctx.memory)+offset 1
 ddraw/ddraw1.rs::IDirectDrawSurface::Lock::arith::surface.width*surface.bytes_per_pixel 1
-ddraw/ddraw1.rs::IDirectDrawSurface::ReleaseDC::explicit::todo!() 1
 ddraw/ddraw1.rs::IDirectDrawSurface::SetOverlayPosition::explicit::todo!() 1
 ddraw/ddraw1.rs::IDirectDrawSurface::UpdateOverlay::explicit::todo!() 1
 ddraw/ddraw1.rs::IDirectDrawSurface::UpdateOverlayDisplay::explicit::todo!() 1
@@ -1654,7 +1608,6 @@ ddraw/ddraw7.rs::IDirectDrawSurface7::EnumOverlayZOrders::explicit::todo!() 1
 ddraw/ddraw7.rs::IDirectDrawSurface7::FreePrivateData::explicit::todo!() 1
 ddraw/ddraw7.rs::IDirectDrawSurface7::GetBltStatus::explicit::todo!() 1
 ddraw/ddraw7.rs::IDirectDrawSurface7::GetClipper::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::GetDC::unwrap::surfaces.get(&this).unwrap() 1
 ddraw/ddraw7.rs::IDirectDrawSurface7::GetDDInterface::explicit::todo!() 1
 ddraw/ddraw7.rs::IDirectDrawSurface7::GetFlipStatus::explicit::todo!() 1
 ddraw/ddraw7.rs::IDirectDrawSurface7::GetLOD::explicit::todo!() 1
@@ -1670,7 +1623,6 @@ ddraw/ddraw7.rs::IDirectDrawSurface7::Lock::arith::surface.lock(&mutctx.memory)+
 ddraw/ddraw7.rs::IDirectDrawSurface7::Lock::arith::surface.width*surface.bytes_per_pixel 1
 ddraw/ddraw7.rs::IDirectDrawSurface7::PageLock::explicit::todo!() 1
 ddraw/ddraw7.rs::IDirectDrawSurface7::PageUnlock::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::ReleaseDC::unwrap::surfaces.get(&this).unwrap() 1
 ddraw/ddraw7.rs::IDirectDrawSurface7::SetClipper::explicit::todo!() 1
 ddraw/ddraw7.rs::IDirectDrawSurface7::SetLOD::explicit::todo!() 1
 ddraw/ddraw7.rs::IDirectDrawSurface7::SetOverlayPosition::explicit::todo!() 1
@@ -1817,13 +1769,9 @@ fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
 gdi32/bitmap.rs::CreateCompatibleBitmap::arith::w*h*4 1
 gdi32/dc.rs::SetROP2::abi-enum::rop2:R2 1
 gdi32/dc.rs::SetROP2::unwrap::state.dcs.get_mut(hdc).unwrap() 1
-gdi32/extra.rs::CreateDIBSection::arith::bitmap.stride()*bitmap.height 1
-gdi32/extra.rs::CreateDIBSection::slice::ctx.memory[pixels..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 gdi32/extra.rs::CreateDIBitmap::arith::pbmih+4 1
 gdi32/extra.rs::CreateDIBitmap::arith::pbmih+8 1
 gdi32/extra.rs::new_bitmap::arith::(w*h*4) 1
-gdi32/extra.rs::text_extent::arith::n.max(0)*8 1
-gdi32/extra.rs::text_extent::arith::size+4 1
 gdi32/misc.rs::GetSystemPaletteEntries::arith::addr+=1 1
 gdi32/misc.rs::GetSystemPaletteEntries::arith::iStart+cEntries 1
 gdi32/object.rs::CreatePalette::arith::plpal+2 1
@@ -2080,7 +2028,6 @@ gl/exports.rs::glMultiTexCoord4fARB::index::f.st.units[unit_of(target)] 1 # Open
 gl/exports.rs::glMultiTexCoord4fvARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glProgramStringARB::slice::ctx.memory[string..][..lenasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glPushMatrix::unwrap::s.last().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glReadPixels::slice-api::.chunks_exact_mut(w.max(1).saturating_mul(4)) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
 gl/exports.rs::glStencilFunc::index::f.st.stencil[f.st.stencil_face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glStencilMask::index::f.st.stencil[f.st.stencil_face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glStencilOp::index::f.st.stencil[f.st.stencil_face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -2964,35 +2911,16 @@ msvcrt/qsort.rs::Sorter::sort::div::d1/es 2
 msvcrt/qsort.rs::Sorter::sort::div::d2/es 2
 msvcrt/qsort.rs::Sorter::swap::arith::a+k 2
 msvcrt/qsort.rs::Sorter::swap::arith::b+k 2
-msvcrt/scanf.rs::Input::skip_space::arith::self.pos+=1 1
 msvcrt/scanf.rs::int_value::index::s[0] 1
 msvcrt/scanf.rs::int_value::index::s[1] 1
 msvcrt/scanf.rs::int_value::slice::s[1..] 1
 msvcrt/scanf.rs::int_value::slice::s[2..] 1
-msvcrt/scanf.rs::parseint::arith::inp.pos+=1 1
 msvcrt/scanf.rs::parseint::arith::inp.pos-=1 1
-msvcrt/scanf.rs::parseint::arith::n+=1 1
-msvcrt/scanf.rs::parseint::slice::inp.s[start..inp.pos] 1
 msvcrt/scanf.rs::parseint_fsm::arith::(c-b'0') 1
 msvcrt/scanf.rs::parseint_fsm::arith::(c.to_ascii_lowercase()-b'a'+10) 1
-msvcrt/scanf.rs::scan::arith::(c-b'0') 1
-msvcrt/scanf.rs::scan::arith::fl.h+=1 1
-msvcrt/scanf.rs::scan::arith::inp.pos+=1 4
-msvcrt/scanf.rs::scan::arith::inp.pos+=used 1
-msvcrt/scanf.rs::scan::arith::n+=1 3
-msvcrt/scanf.rs::scan::arith::nassigned+=1 1
-msvcrt/scanf.rs::scan::arith::nconversions+=1 1
-msvcrt/scanf.rs::scan::arith::p+1 2
-msvcrt/scanf.rs::scan::arith::p+=1 2
-msvcrt/scanf.rs::scan::arith::p+=2 2
-msvcrt/scanf.rs::scan::index::tab[casusize] 1
-msvcrt/scanf.rs::scan::slice::inp.s[inp.pos..end] 1
-msvcrt/scanf.rs::scanset::arith::p+=1 4
 msvcrt/scanf.rs::scanset::arith::p-1 2
 msvcrt/scanf.rs::scanset::index::tab[casusize] 1
 msvcrt/scanf.rs::scanset::index::tab[xasusize] 1
-msvcrt/scanf.rs::store_char::arith::at+1 1
-msvcrt/scanf.rs::store_char::arith::at+2 1
 msvcrt/setjmp.rs::longjmp64::explicit::unreachable!() 1
 msvcrt/setjmp.rs::longjmp::arith::buf+x86::EBX 1
 msvcrt/setjmp.rs::longjmp::arith::buf+x86::EDI 1
@@ -3028,10 +2956,6 @@ msvcrt/startup.rs::getenv::arith::i+=1 1
 msvcrt/startup.rs::getenv::arith::var+name.len()asu32+1 1
 msvcrt/startup.rs::getenv::index::s[name.len()] 1
 msvcrt/startup.rs::getenv::slice::s[..name.len()] 1
-msvcrt/startup.rs::localeconv::arith::10*ps+8 1
-msvcrt/startup.rs::localeconv::arith::a+10*ps 1
-msvcrt/startup.rs::localeconv::arith::a+ps*i 1
-msvcrt/startup.rs::localeconv::guest-mem::ctx.memory[a+10*ps..][..8] 1
 msvcrt/startup.rs::tests::getenv_and_putenv_share_kernel32_env::slice-api::.copy_from_slice(text.as_bytes()) 1
 msvcrt/stdio.rs::_findnext64::arith::find.index+=1 1
 msvcrt/stdio.rs::_getcwd::arith::(bytes.len()asi32+1) 1
@@ -3039,12 +2963,6 @@ msvcrt/stdio.rs::_getcwd::arith::buf+bytes.len()asu32 1
 msvcrt/stdio.rs::_getcwd::arith::p+bytes.len()asu32 1
 msvcrt/stdio.rs::_getcwd::slice::ctx.memory[buf..][..bytes.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/stdio.rs::_getcwd::slice::ctx.memory[p..][..bytes.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-msvcrt/stdio.rs::_stat64::arith::(d-b'A') 1
-msvcrt/stdio.rs::_stat64::arith::buf+16 1
-msvcrt/stdio.rs::_stat64::arith::buf+24 1
-msvcrt/stdio.rs::_stat64::arith::buf+6 1
-msvcrt/stdio.rs::_stat64::arith::buf+8 1
-msvcrt/stdio.rs::_stat64::guest-mem::ctx.memory[buf..][..56] 1
 msvcrt/stdio.rs::_write::slice::ctx.memory[buf..][..countasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/stdio.rs::fd_at::arith::file+3*ptr_size(ctx)+4 1
 msvcrt/stdio.rs::fd_read::arith::i+1 2
@@ -3124,8 +3042,6 @@ msvcrt/string.rs::strerror::slice::ctx.memory[buf..][..msg.len()] 1 # burn-down 
 msvcrt/string.rs::strerror::index::ERRLIST[i] 1
 msvcrt/string.rs::strncat::arith::dst+strlen_at(ctx,dst) 1
 msvcrt/string.rs::strncat::arith::end+len 1
-msvcrt/string.rs::strncmp::slice::a[..a.len().min(n)] 1
-msvcrt/string.rs::strncmp::slice::b[..b.len().min(n)] 1
 msvcrt/string.rs::strncpy::arith::(n-len) 1
 msvcrt/string.rs::strncpy::arith::dst+len 1
 msvcrt/string.rs::strncpy::slice::ctx.memory[dst+len..][..(n-len)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
@@ -3202,38 +3118,18 @@ ole32.rs::read_guid::arith::addr+4 1
 ole32.rs::read_guid::arith::addr+6 1
 ole32.rs::read_guid::arith::addr+8 1
 ole32.rs::read_guid::unwrap::ctx.memory[addr+8..][..8].try_into().unwrap() 1
-opengl32/front.rs::Gl::add::arith::2*q 1
-opengl32/front.rs::Gl::add::arith::4*q 2
-opengl32/front.rs::Gl::add::arith::4*q+1 1
-opengl32/front.rs::Gl::add::arith::4*q+2 2
-opengl32/front.rs::Gl::add::arith::4*q+3 1
-opengl32/front.rs::Gl::add::arith::i+1 4
-opengl32/front.rs::Gl::add::arith::i+2 3
-opengl32/front.rs::Gl::add::arith::i+3 2
-opengl32/front.rs::Gl::add::arith::n.saturating_sub(2)/2 1
-opengl32/front.rs::Gl::add::arith::n/3*3 1
-opengl32/front.rs::Gl::add::arith::n/4 1
-opengl32/front.rs::Gl::add::index::v[a] 1
-opengl32/front.rs::Gl::add::index::v[b] 1
-opengl32/front.rs::Gl::add::index::v[c] 1
-opengl32/front.rs::Gl::add::slice::v[..n/3*3] 1
 opengl32/front.rs::Gl::flush::index::mvp[i] 2
 opengl32/front.rs::Matrices::current::index::self.m[self.mode] 1
 opengl32/front.rs::fps_log::arith::frames+1 3
 opengl32/front.rs::glColor4ubv::arith::v+iasu32 1
 opengl32/front.rs::glDeleteTextures::arith::textures+4*i 1
 opengl32/front.rs::glDrawArrays::arith::(first+count) 1
-opengl32/front.rs::glTranslatef::slice-api::.copy_from_slice(&[x,y,z]) 1
 opengl32/front.rs::mul::arith::c*4+k 1
 opengl32/front.rs::mul::arith::i/4 1
 opengl32/front.rs::mul::arith::k*4+r 1
 opengl32/front.rs::mul::index::a[k*4+r] 1
 opengl32/front.rs::mul::index::b[c*4+k] 1
-opengl32/front.rs::read_array::arith::a.ptr+i*stride 1
 opengl32/front.rs::read_array::arith::a.size*elem 1
-opengl32/front.rs::read_array::arith::base+4*k 1
-opengl32/front.rs::read_array::arith::base+k 1
-opengl32/front.rs::read_array::index::out[kasusize] 1
 opengl32/front.rs::read_f32s::arith::p+4*iasu32 1
 opengl32/front.rs::stats::arith::frames+1 2
 opengl32/front.rs::stats::arith::texels+n 1
@@ -3246,8 +3142,6 @@ opengl32/front.rs::transform_uv::arith::4+r 1
 opengl32/front.rs::transform_uv::index::m[12+r] 1
 opengl32/front.rs::transform_uv::index::m[4+r] 1
 opengl32/front.rs::transform_uv::index::m[r] 1
-opengl32/front.rs::upload::arith::(w*h) 1
-opengl32/front.rs::upload::slice::ctx.memory.bytes[pixelsasusize..][..len] 1
 opengl32/front.rs::upload_len::arith::(w*bppasusize) 1
 opengl32/front.rs::upload_len::arith::row*(h-1)+w*bppasusize 1
 opengl32/mod.rs::get_values::arith::params+i*size 1
@@ -3605,7 +3499,7 @@ point.rs::POINT::mul::arith::self.x*o.x 1
 point.rs::POINT::mul::arith::self.y*o.y 1
 point.rs::POINT::sub::arith::self.x-delta.x 1
 point.rs::POINT::sub::arith::self.y-delta.y 1
-program.rs::ensure_init::unwrap::MODULES.lock().unwrap() 2
+program.rs::ensure_init::unwrap::MODULES.lock().unwrap() 1
 program.rs::find_by_base::unwrap::MODULES.lock().unwrap() 1
 program.rs::find_by_name::unwrap::MODULES.lock().unwrap() 1
 program.rs::hook_split_code::arith::m.base+m.size 1
@@ -4193,8 +4087,6 @@ winmm/mod.rs::state::unwrap::STATE.lock().unwrap() 1
 winmm/time.rs::timeGetDevCaps::arith::ptc+4 1
 winmm/time.rs::timeGetTime::arith::(crate::idle::clock_ns()/1_000_000) 1
 winmm/time.rs::timeSetEvent::arith::state.next_timer_id+=1 1
-winmm/wave.rs::thread_proc::arith::total_pending-=len 1
-winmm/wave.rs::thread_proc::arith::total_pending-queued_bytes 1
 ws2_32.rs::gethostname::slice::ctx.memory[name..][..host.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 ws2_32.rs::inet_ntoa::slice::ctx.memory[buf..][..s.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 ws2_32.rs::inet_ntoa::slice-api::.copy_from_slice(s.as_bytes()) 1

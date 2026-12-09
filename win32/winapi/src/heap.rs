@@ -104,6 +104,8 @@ impl Heap {
             addr,
             desc: String::new(),
             grow: 0,
+            // The segment list: a Vec of ranges, one so far (more are pushed as the heap grows).
+            #[allow(clippy::single_range_in_vec_init)]
             segments: RefCell::new(vec![addr..addr + size]),
             freelist: RefCell::new(FreeList::new(addr, size)),
             big: Default::default(),
