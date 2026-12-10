@@ -584,7 +584,10 @@ fn get_window_long(hwnd: HWND, index: i32) -> u32 {
         GWL_HINSTANCE => w.hinstance,
         GWL_HWNDPARENT => w.parent,
         GWL_ID => w.id,
-        GWL_STYLE => w.style,
+        // WS_VISIBLE is whether the window is shown (ShowWindow, SWP_SHOWWINDOW/HIDEWINDOW keep
+        // `visible`), as Windows' style bit (Wine: dlls/win32u/window.c, show_window and
+        // set_window_pos update WS_VISIBLE in the style).
+        GWL_STYLE => (w.style & !WS_VISIBLE) | if w.visible { WS_VISIBLE } else { 0 },
         GWL_EXSTYLE => w.ex_style,
         GWL_USERDATA => w.userdata,
         i if i >= 0 && (i as usize + 4) <= w.extra.len() => {
@@ -837,6 +840,28 @@ pub fn GetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
 /// MoveWindow/SetWindowPos bookkeeping.
 pub fn set_rect(hwnd: HWND, rect: RECT) {
     with_window(hwnd, |w| w.rect = rect);
+}
+
+/// The program's top-level windows (no WS_CHILD), and the legacy host window: where a
+/// broadcast (HWND_BROADCAST) goes, in handle order.
+pub(crate) fn top_level_windows() -> Vec<u32> {
+    let mut out: Vec<u32> = state()
+        .windows
+        .borrow()
+        .windows
+        .iter()
+        .filter(|(_, w)| w.style & WS_CHILD == 0)
+        .map(|(&h, _)| h)
+        .collect();
+    if let Some(h) = legacy_host_window() {
+        out.insert(0, h);
+    }
+    out
+}
+
+/// Set and clear bits of a table window's extended style (the legacy host window keeps none).
+pub(crate) fn update_ex_style(hwnd: u32, set: u32, clear: u32) {
+    with_window(HWND::from_raw(hwnd), |w| w.ex_style = (w.ex_style & !clear) | set);
 }
 
 /// A known window's rect (None for an unknown hWnd).

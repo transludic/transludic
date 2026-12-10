@@ -13,9 +13,12 @@ pub fn GetSystemMetrics(_ctx: &mut Context, nIndex: u32 /* SYSTEM_METRICS_INDEX 
         16, 16, 12, 15, 18, 18, 8, 160, 24, 652, 492, 648, 460, 3, 0, 0, 0, 0, 4, 4, 0, 13, 13, 0,
         0, 1, 0, 0, 640, 480, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    // The screen size follows THESEUS_SCREEN (user32::screen): SM_CXSCREEN/CYSCREEN and the
-    // work-area-less SM_CXFULLSCREEN/CYFULLSCREEN, so a program sizes itself to it.
-    let (w, h) = crate::user32::screen();
+    // The screen size is the display mode's (user32::display_mode: ChangeDisplaySettings' or
+    // DirectDraw's SetDisplayMode, else THESEUS_SCREEN, user32::screen): SM_CXSCREEN/CYSCREEN
+    // and the work-area-less SM_CXFULLSCREEN/CYFULLSCREEN, so a program sizes itself to it.
+    // Wine: dlls/win32u/sysparams.c get_system_metrics SM_CXSCREEN (the primary monitor's
+    // current mode).
+    let (w, h, _) = crate::user32::display_mode();
     if matches!(nIndex, 0 | 1 | 16 | 17) && (w, h) != crate::user32::desktop_size() {
         // On Windows the screen, the desktop window's rect and the display mode agree; here the
         // screen (THESEUS_SCREEN, 640x480) and the desktop (DESKTOP_SIZE, Direct3D 9's mode)

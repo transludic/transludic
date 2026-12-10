@@ -36,6 +36,43 @@ pub fn display_mode() -> (u32, u32, u32) {
     })
 }
 
+/// The registry's mode: `screen()` at 32 bits per pixel.
+pub fn registry_mode() -> (u32, u32, u32) {
+    let (w, h) = crate::user32::screen();
+    (w, h, 32)
+}
+
+/// Whether (width, height, bits per pixel) is a mode the display has (EnumDisplaySettings'
+/// sizes; 8, 16 or 32 bits).
+pub fn mode_supported(mode: (u32, u32, u32)) -> bool {
+    modes().contains(&(mode.0, mode.1)) && matches!(mode.2, 8 | 16 | 32)
+}
+
+/// Make `mode` the display mode (None: the registry's); whether the mode changed. The caller
+/// sends WM_DISPLAYCHANGE (broadcast_display_change) once its windows are where the mode puts
+/// them, as Wine's DirectDraw device window is resized before the program sees the message.
+pub fn set_mode(mode: Option<(u32, u32, u32)>) -> bool {
+    let before = display_mode();
+    *MODE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = mode.filter(|m| *m != registry_mode());
+    display_mode() != before
+}
+
+/// WM_DISPLAYCHANGE (bits per pixel, MAKELPARAM(width, height) of the current mode) to every
+/// top-level window. Wine: dlls/win32u/sysparams.c display_mode_changed(TRUE):
+/// send_message_timeout(HWND_BROADCAST, WM_DISPLAYCHANGE, ...). Wine sends it after every
+/// applied change; here only after one that changed the mode (set_mode's answer), so a program
+/// restoring the mode it already has gets no message.
+pub fn broadcast_display_change(ctx: &mut Context) {
+    const WM_DISPLAYCHANGE: u32 = 0x7e;
+    let (w, h, bpp) = display_mode();
+    let lparam = (h & 0xffff) << 16 | (w & 0xffff);
+    for hwnd in super::wnd::top_level_windows() {
+        super::wnd::send_to_window(ctx, hwnd, WM_DISPLAYCHANGE, bpp, lparam);
+    }
+}
+
 const DM_BITSPERPEL: u32 = 0x0004_0000;
 const DM_PELSWIDTH: u32 = 0x0008_0000;
 const DM_PELSHEIGHT: u32 = 0x0010_0000;
@@ -82,7 +119,7 @@ fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, fla
                 if h == 0 { ch } else { h },
                 if bpp == 0 { cb } else { bpp },
             );
-            if !modes().contains(&(mode.0, mode.1)) || !matches!(mode.2, 8 | 16 | 32) {
+            if !mode_supported(mode) {
                 return DISP_CHANGE_BADMODE;
             }
             Some(mode)
@@ -91,14 +128,10 @@ fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, fla
     if flags & (CDS_TEST | CDS_NORESET) != 0 {
         return DISP_CHANGE_SUCCESSFUL;
     }
-    let registry = {
-        let (w, h) = crate::user32::screen();
-        (w, h, 32)
-    };
-    let set = target.filter(|m| *m != registry);
-    *MODE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = set;
+    let set = target.filter(|m| *m != registry_mode());
+    if set_mode(target) {
+        broadcast_display_change(ctx);
+    }
     if set.is_some() {
         // Wine changes the screen; here the canvas doesn't follow yet (ddmode step 1).
         crate::faked::faked!(

@@ -7,6 +7,9 @@ mod dde;
 mod dialog;
 mod display;
 mod extra;
+pub(crate) mod fullscreen;
+#[cfg(test)]
+mod tests_fullscreen;
 mod input;
 mod legacy;
 mod msgbox_ex;
