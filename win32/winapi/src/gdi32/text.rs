@@ -2198,6 +2198,45 @@ pub fn GetTextCharset(ctx: &mut Context, hdc: HDC) -> u32 {
     GetTextCharsetInfo(ctx, hdc, 0, 0)
 }
 
+/// GetFontLanguageInfo: the GCP_* features GetCharacterPlacement would use for the DC's font,
+/// read off its FONTSIGNATURE's code-page bits (fsCsb[0]): GCP_DBCS for a CJK code page,
+/// GCP_GLYPHSHAPE for Arabic, GCP_REORDER for Hebrew or Arabic when the DC reads right to left
+/// (TA_RTLREADING), and GCP_USEKERNING when the font has kerning pairs. A bad DC is GCP_ERROR.
+// Wine: dlls/gdi32/text.c GetFontLanguageInfo (its DIACRITIC, GLYPHS, KASHIDA and LIGATE masks
+// are 0: never set). Microsoft's d3dx9_27 imports it.
+#[win32_derive::dllexport]
+pub fn GetFontLanguageInfo(ctx: &mut Context, hdc: HDC) -> u32 {
+    const GCP_DBCS: u32 = 0x0001;
+    const GCP_GLYPHSHAPE: u32 = 0x0010;
+    const TA_RTLREADING: u32 = 0x0100;
+    const FS_HEBREW: u32 = 0x20;
+    const FS_ARABIC: u32 = 0x40;
+    // FS_JISJAPAN, FS_CHINESESIMP, FS_WANSUNG, FS_CHINESETRAD, FS_JOHAB
+    const DBCS_MASK: u32 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000 | 0x0020_0000;
+    const GCP_ERROR: u32 = 0x8000;
+    // FONTSIGNATURE: fsUsb[4], then fsCsb[2].
+    let Some(sig) = with_face(hdc, |r, f| r.font_signature(f)) else {
+        // Microsoft documents GCP_ERROR when the call fails; Wine reads an uninitialized
+        // FONTSIGNATURE for a bad DC.
+        return GCP_ERROR;
+    };
+    let csb0 = sig.get(4).copied().unwrap_or(0);
+    let mut result = 0;
+    if csb0 & DBCS_MASK != 0 {
+        result |= GCP_DBCS;
+    }
+    if csb0 & FS_ARABIC != 0 {
+        result |= GCP_GLYPHSHAPE;
+    }
+    if GetKerningPairsW(ctx, hdc, 0, 0) != 0 {
+        result |= GCP_USEKERNING;
+    }
+    if GetTextAlign(ctx, hdc) & TA_RTLREADING != 0 && csb0 & (FS_HEBREW | FS_ARABIC) != 0 {
+        result |= GCP_REORDER;
+    }
+    result
+}
+
 // Wine: dlls/win32u/font.c NtGdiGetFontUnicodeRanges, font_GetFontUnicodeRanges: the
 // GLYPHSET's size (cbThis, flAccel, cGlyphsSupported, cRanges, then WCRANGEs); 0 for a bad DC
 #[win32_derive::dllexport]
