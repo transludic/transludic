@@ -440,6 +440,8 @@ pub fn CreateWindowExW(
     })
 }
 
+/// Wine: dlls/win32u/window.c NtUserShowWindow (show_window: visibility, then the minimized or
+/// maximized state, min_max_for_show).
 #[win32_derive::dllexport]
 pub fn ShowWindow(
     _ctx: &mut Context,

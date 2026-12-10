@@ -1182,6 +1182,7 @@ pub(crate) fn min_max_for_show(hwnd: HWND, cmd: u32) {
     with_window(hwnd, |w| w.style = (w.style & !clear) | set);
 }
 
+/// Wine: dlls/user32/win.c IsIconic (WS_MINIMIZE in the style; min_max_for_show keeps it).
 #[win32_derive::dllexport]
 pub fn IsIconic(_ctx: &mut Context, hWnd: HWND) -> bool {
     const WS_MINIMIZE: u32 = 0x2000_0000;
