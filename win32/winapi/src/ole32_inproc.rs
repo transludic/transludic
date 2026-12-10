@@ -27,74 +27,154 @@ pub(crate) fn clsid_key(ctx: &Context, addr: u32) -> String {
     )
 }
 
-/// The class object of a registered in-process server: None when the class has no
-/// InprocServer32 key (the caller goes on to its own classes or REGDB_E_CLASSNOTREG); else the
-/// HRESULT, with *ppv written by the server's DllGetClassObject on success.
-// Wine: combase.c com_get_class_object (open_key_for_clsid "InprocServer32", then
-// apartment_get_inproc_class_object -> apartment_add_dll: LoadLibraryExW fails E_ACCESSDENIED,
-// no DllGetClassObject export CO_E_DLLNOTFOUND; else the export's result).
-pub(crate) fn class_object(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> Option<u32> {
+/// CLSCTX_INPROC_SERVER: only a request with it reads InprocServer32.
+const CLSCTX_INPROC_SERVER: u32 = 0x1;
+const E_UNEXPECTED: u32 = 0x8000_ffff;
+const E_OUTOFMEMORY: u32 = 0x8007_000e;
+
+/// FAILED(hr): the severity bit.
+fn failed(hr: u32) -> bool {
+    hr & 0x8000_0000 != 0
+}
+
+/// A refusal of a registered class, reported as a faked feature (CLSID and why).
+fn refused(key: &str, why: &str) {
+    crate::faked::hit_dyn("class", "ole32", &format!("{key}: {why}"));
+}
+
+/// The InprocServer32 path as Wine reads it (apartment.c get_object_dll_path): the default value,
+/// between its quotes when it has a pair. (REG_EXPAND_SZ would be expanded first; winapi's
+/// ExpandEnvironmentStrings expands nothing, so neither does this.)
+fn dll_path(value: &str) -> String {
+    if let Some(start) = value.find('"')
+        && let Some(len) = value[start + 1..].find('"')
+    {
+        return value[start + 1..start + 1 + len].to_string();
+    }
+    value.to_string()
+}
+
+/// The class object of a registered in-process server: None when the request has no
+/// CLSCTX_INPROC_SERVER or the class has no InprocServer32 key (the caller goes on to its own
+/// classes or REGDB_E_CLASSNOTREG); else the HRESULT, with *ppv written by the server's
+/// DllGetClassObject on success.
+// Wine: combase.c com_get_class_object (with CLSCTX_INPROC_SERVER: open_key_for_clsid
+// "InprocServer32", then apartment_get_inproc_class_object -> apartment_add_dll: LoadLibraryExW
+// fails E_ACCESSDENIED, no DllGetClassObject export CO_E_DLLNOTFOUND; else the export's result).
+pub(crate) fn class_object(
+    ctx: &mut Context,
+    rclsid: u32,
+    clsctx: u32,
+    riid: u32,
+    ppv: u32,
+) -> Option<u32> {
+    if clsctx & CLSCTX_INPROC_SERVER == 0 {
+        return None;
+    }
     let key = format!("CLSID\\{}\\InprocServer32", clsid_key(ctx, rclsid));
-    let dll = crate::advapi32::registry_string(HKEY_CLASSES_ROOT, &key, "")?;
+    let dll = dll_path(&crate::advapi32::registry_string(
+        HKEY_CLASSES_ROOT,
+        &key,
+        "",
+    )?);
     // Only a translated module can serve: a registered system DLL the program doesn't have fails
     // to load, as on Windows without the file.
     let base = match crate::program::load(ctx, &dll) {
         Some(Ok(base)) => base,
-        _ => {
+        Some(Err(_)) => {
+            log::warn!("CoGetClassObject: {key}: {dll} didn't load");
+            refused(&key, &format!("{dll} didn't load (E_ACCESSDENIED)"));
+            return Some(E_ACCESSDENIED);
+        }
+        None => {
             log::warn!("CoGetClassObject: {key}: {dll} isn't one of the program's modules");
+            refused(
+                &key,
+                &format!("{dll} isn't one of the program's modules (E_ACCESSDENIED)"),
+            );
             return Some(E_ACCESSDENIED);
         }
     };
     let Some(get) = crate::program::get_proc_address(base, "DllGetClassObject") else {
+        refused(
+            &key,
+            &format!("{dll} has no DllGetClassObject (CO_E_DLLNOTFOUND)"),
+        );
         return Some(CO_E_DLLNOTFOUND);
     };
-    let f = ctx.indirect32(get);
+    let Some(f) = ctx.try_indirect32(get) else {
+        log::error!("CoGetClassObject: {dll}!DllGetClassObject at {get:#x} isn't code");
+        return Some(E_UNEXPECTED);
+    };
     Some(ctx.call_guest(f, &[rclsid, riid, ppv]))
 }
 
-/// CoCreateInstance of a registered in-process server: None when the class has no
-/// InprocServer32 key; else the HRESULT, with *ppv the object (NULL on failure).
-// Wine: combase.c CoCreateInstanceEx: the class object as IClassFactory, CreateInstance(outer,
-// riid), the factory released; return_multi_qi with the one interface asked for.
+/// Call method `slot` of the guest COM object `obj` with `args` after `this`; None if its vtable
+/// entry isn't code.
+fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
+    let vtable = ctx.memory.read::<u32>(obj);
+    let method = ctx.memory.read::<u32>(vtable.wrapping_add(4 * slot));
+    let f = ctx.try_indirect32(method)?;
+    let all: Vec<u32> = std::iter::once(obj).chain(args.iter().copied()).collect();
+    Some(ctx.call_guest(f, &all))
+}
+
+/// CoCreateInstance of a registered in-process server: None when the class isn't one (see
+/// class_object); else the HRESULT, with *ppv the object (NULL on failure).
+// Wine: combase.c CoCreateInstanceEx: the class object as IClassFactory (FAILED: returned),
+// CreateInstance(outer, riid), the factory released either way; FAILED: returned, else the object
+// (return_multi_qi with the one interface asked for).
 pub(crate) fn create_instance(
     ctx: &mut Context,
     rclsid: u32,
     outer: u32,
+    clsctx: u32,
     riid: u32,
     ppv: u32,
 ) -> Option<u32> {
+    if clsctx & CLSCTX_INPROC_SERVER == 0 {
+        return None;
+    }
     // Guest scratch: the factory's slot, the created object's slot, IID_IClassFactory.
-    let scratch = crate::kernel32::lock()
+    let Some(scratch) = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, 24);
+        .try_alloc(&mut ctx.memory, 24)
+    else {
+        ctx.memory.write::<u32>(ppv, 0);
+        return Some(E_OUTOFMEMORY);
+    };
     ctx.memory.write::<u32>(scratch, 0);
     ctx.memory.write::<u32>(scratch + 4, 0);
     ctx.memory.write::<[u8; 16]>(scratch + 8, IID_ICLASSFACTORY);
-    let hr = match class_object(ctx, rclsid, scratch + 8, scratch) {
+    let hr = class_object(ctx, rclsid, clsctx, scratch + 8, scratch);
+    let hr = match hr {
         None => {
             crate::kernel32::lock()
                 .process_heap
                 .free(&mut ctx.memory, scratch);
             return None;
         }
-        Some(hr) => hr,
+        Some(hr) if failed(hr) => hr,
+        Some(_) => match ctx.memory.read::<u32>(scratch) {
+            0 => E_UNEXPECTED,
+            factory => {
+                // IClassFactory: QueryInterface, AddRef, Release, CreateInstance, LockServer.
+                let hr = call_method(ctx, factory, 3, &[outer, riid, scratch + 4]);
+                let released = call_method(ctx, factory, 2, &[]);
+                match (hr, released) {
+                    (Some(hr), Some(_)) => hr,
+                    _ => {
+                        log::error!("CoCreateInstance: a class factory method isn't code");
+                        E_UNEXPECTED
+                    }
+                }
+            }
+        },
     };
-    let hr = if hr != 0 {
-        hr
-    } else {
-        let factory = ctx.memory.read::<u32>(scratch);
-        let vtable = ctx.memory.read::<u32>(factory);
-        // IClassFactory: QueryInterface, AddRef, Release, CreateInstance, LockServer.
-        let create = ctx.indirect32(ctx.memory.read::<u32>(vtable + 12));
-        let hr = ctx.call_guest(create, &[factory, outer, riid, scratch + 4]);
-        let release = ctx.indirect32(ctx.memory.read::<u32>(vtable + 8));
-        ctx.call_guest(release, &[factory]);
-        hr
-    };
-    let obj = if hr == 0 {
-        ctx.memory.read::<u32>(scratch + 4)
-    } else {
+    let obj = if failed(hr) {
         0
+    } else {
+        ctx.memory.read::<u32>(scratch + 4)
     };
     ctx.memory.write::<u32>(ppv, obj);
     crate::kernel32::lock()

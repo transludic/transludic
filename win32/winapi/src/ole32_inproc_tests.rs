@@ -19,6 +19,9 @@ const CLSID: [u8; 16] = [
 const CLSID_ELSEWHERE: [u8; 16] = [0x01; 16];
 const CLSID_NO_EXPORT: [u8; 16] = [0x02; 16];
 const CLSID_UNREGISTERED: [u8; 16] = [0x03; 16];
+const CLSID_QUOTED: [u8; 16] = [0x04; 16];
+const E_UNEXPECTED: u32 = 0x8000_ffff;
+const S_FALSE: u32 = 1;
 const IID_ICLASSFACTORY: [u8; 16] = [0x01, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 
 // Guest data (above the test callbacks' addresses, below the stack and the heap).
@@ -69,8 +72,16 @@ fn key(g: &[u8; 16]) -> String {
 /// A process with the two modules, a registry naming their classes, and a factory at FACTORY
 /// whose CreateInstance answers `create_hr`. Returns the context and the calls the guest
 /// functions got: (callback address, arguments).
-fn setup(
+type Calls = std::rc::Rc<std::cell::RefCell<Vec<(u32, [u32; 5])>>>;
+
+fn setup(create_hr: u32) -> (Context, Calls) {
+    setup_with(create_hr, FACTORY)
+}
+
+/// `setup`, with DllGetClassObject handing back `factory`.
+fn setup_with(
     create_hr: u32,
+    factory: u32,
 ) -> (
     Context,
     std::rc::Rc<std::cell::RefCell<Vec<(u32, [u32; 5])>>>,
@@ -81,10 +92,12 @@ fn setup(
         format!(
             "HKCR\\CLSID\\{}\\InprocServer32\t\tsz\tC:\\Game\\server.dll\n\
              HKCR\\CLSID\\{}\\InprocServer32\t\tsz\tC:\\Windows\\system32\\msxml3.dll\n\
-             HKCR\\CLSID\\{}\\InprocServer32\t\tsz\tplain.dll\n",
+             HKCR\\CLSID\\{}\\InprocServer32\t\tsz\tplain.dll\n\
+             HKCR\\CLSID\\{}\\InprocServer32\t\tsz\t\"C:\\Game\\server.dll\" /quoted\n",
             key(&CLSID),
             key(&CLSID_ELSEWHERE),
-            key(&CLSID_NO_EXPORT)
+            key(&CLSID_NO_EXPORT),
+            key(&CLSID_QUOTED)
         ),
     )
     .unwrap();
@@ -104,12 +117,12 @@ fn setup(
             ctx.cpu.regs.eax = match addr {
                 // DllGetClassObject(rclsid, riid, ppv): the factory.
                 CALLBACK_3 => {
-                    ctx.memory.write::<u32>(args[2], FACTORY);
+                    ctx.memory.write::<u32>(args[2], factory);
                     0
                 }
                 // IClassFactory::CreateInstance(this, outer, riid, ppv).
                 CALLBACK_4 => {
-                    if create_hr == 0 {
+                    if create_hr & 0x8000_0000 == 0 {
                         ctx.memory.write::<u32>(args[3], OBJ);
                     }
                     create_hr
@@ -122,10 +135,14 @@ fn setup(
 }
 
 fn create(ctx: &mut Context, clsid: [u8; 16]) -> u32 {
+    create_in(ctx, clsid, 1)
+}
+
+fn create_in(ctx: &mut Context, clsid: [u8; 16], clsctx: u32) -> u32 {
     ctx.memory.write(RCLSID, clsid);
     ctx.memory.write(RIID, [0x55u8; 16]);
     ctx.memory.write::<u32>(PPV, 0xdead_beef);
-    crate::ole32::CoCreateInstance(ctx, RCLSID, 0, 1, RIID, PPV)
+    crate::ole32::CoCreateInstance(ctx, RCLSID, 0, clsctx, RIID, PPV)
 }
 
 #[test]
@@ -213,5 +230,54 @@ fn get_class_object() {
             REGDB_E_CLASSNOTREG
         );
         assert_eq!(ctx.memory.read::<u32>(PPV), 0);
+    });
+}
+
+/// Wine's com_get_class_object reads InprocServer32 only with CLSCTX_INPROC_SERVER: a
+/// local-server-only request for a registered class is REGDB_E_CLASSNOTREG, and no guest runs.
+#[test]
+fn inproc_server_context_only() {
+    in_own_process(
+        concat!(module_path!(), "::inproc_server_context_only"),
+        || {
+            let (mut ctx, calls) = setup(0);
+            assert_eq!(create_in(&mut ctx, CLSID, 0x4), REGDB_E_CLASSNOTREG);
+            assert_eq!(ctx.memory.read::<u32>(PPV), 0);
+            assert!(calls.borrow().is_empty());
+            assert_eq!(create_in(&mut ctx, CLSID, 0x17), 0); // CLSCTX_ALL
+            assert_eq!(ctx.memory.read::<u32>(PPV), OBJ);
+        },
+    );
+}
+
+/// SUCCEEDED, not == S_OK (Wine's FAILED checks): S_FALSE from CreateInstance hands back the
+/// object with that code.
+#[test]
+fn s_false_is_success() {
+    in_own_process(concat!(module_path!(), "::s_false_is_success"), || {
+        let (mut ctx, _calls) = setup(S_FALSE);
+        assert_eq!(create(&mut ctx, CLSID), S_FALSE);
+        assert_eq!(ctx.memory.read::<u32>(PPV), OBJ);
+    });
+}
+
+/// A server that succeeds without a factory: E_UNEXPECTED and *ppv NULL, nothing called on it.
+#[test]
+fn null_factory() {
+    in_own_process(concat!(module_path!(), "::null_factory"), || {
+        let (mut ctx, calls) = setup_with(0, 0);
+        assert_eq!(create(&mut ctx, CLSID), E_UNEXPECTED);
+        assert_eq!(ctx.memory.read::<u32>(PPV), 0);
+        assert_eq!(calls.borrow().len(), 1);
+    });
+}
+
+/// Wine's get_object_dll_path: a quoted InprocServer32 path is the text between the quotes.
+#[test]
+fn quoted_server_path() {
+    in_own_process(concat!(module_path!(), "::quoted_server_path"), || {
+        let (mut ctx, _calls) = setup(0);
+        assert_eq!(create(&mut ctx, CLSID_QUOTED), 0);
+        assert_eq!(ctx.memory.read::<u32>(PPV), OBJ);
     });
 }

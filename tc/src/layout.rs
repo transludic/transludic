@@ -812,8 +812,19 @@ mod tests {
     /// Import names bind to the module winapi::DLL_ALIASES names (d3dx9_26/29/30/31/34/35/41 to d3dx9_27, SDL264
     /// to sdl2); every other DLL, d3dx9_27 itself and versions not listed keep their own name.
     /// A layout file names a DLL as winapi does, so an alias there is refused.
+    /// The process-wide CRT_RUNTIMES and PROGRAM_MODULES: tests that read or set them hold this,
+    /// with the program's modules reset, so a parallel test's state never leaks in.
+    static GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn globals() -> std::sync::MutexGuard<'static, ()> {
+        let g = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        set_program_modules(Vec::new());
+        g
+    }
+
     #[test]
     fn dll_aliases() {
+        let _g = globals();
         for v in [
             "d3dx9_26", "d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_34", "d3dx9_35", "d3dx9_41",
         ] {
@@ -921,6 +932,7 @@ mod tests {
     /// implemented ones) as msvcr71's exports. Another versioned runtime keeps its name.
     #[test]
     fn crt_runtime_served_by_msvcrt() {
+        let _g = globals();
         assert_eq!(crt_version("msvcr71"), Some(71));
         assert_eq!(crt_version("msvcr80"), Some(80));
         assert_eq!(crt_version("msvcrt"), None);
