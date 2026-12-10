@@ -65,7 +65,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 - **What the sweeps miss:** a function-level port with renamed identifiers and no copied comments, strings or
   tables.
 - **Files only swept mechanically:** about 148 Wine-citing files were checked by the mechanical sweeps only at
-  first; they are being read function by function (deusex-web plans/PROVENANCE_UNREAD.txt lists what's left).
+  first; they are being read function by function.
 - **Not compared against upstream source:**
   - dos/ against DOSBox (not needed: DOSBox's source wasn't used; see the last section);
   - sdl2.rs and setupapi.rs against SDL.
@@ -181,7 +181,7 @@ names, scoring constants or copied comments, so the file is listed.
 | win32/winapi/src/x3daudio1_1.rs | FAudio F3DAudio (altered source version) | Zlib |
 | web/scalers.ts | xBR (Hyllian), ScaleFX (Sp00kyFox), MMPX (McGuire & Gagiu), FSR 1 (AMD, via libretro), crt-lottes, sharp bilinear (libretro sharp-bilinear-simple, rsn8887 after TheMaister) | MIT; crt-lottes and sharp bilinear public domain |
 | web/public/coi-serviceworker.min.js | coi-serviceworker v0.1.7 (Guido Zuidhof), unmodified | MIT |
-| win32/winapi/src/msvcrt/undname.rs | LLVM's MicrosoftDemangle (llvm/lib/Demangle/MicrosoftDemangle.cpp, MicrosoftDemangleNodes.cpp); replaced the Wine undname.c port (crtundname-fixes 629e60b4, clean-room evidence in deusex-web traces/cleanroom/crtundname/) | Apache-2.0 WITH LLVM-exception (LICENSES/LLVM-exception.txt) |
+| win32/winapi/src/msvcrt/undname.rs | LLVM's MicrosoftDemangle (llvm/lib/Demangle/MicrosoftDemangle.cpp, MicrosoftDemangleNodes.cpp); replaced the Wine undname.c port in 629e60b4, a clean-room rewrite whose evidence (the specification, the transcripts and their audit) is kept by the project | Apache-2.0 WITH LLVM-exception (LICENSES/LLVM-exception.txt) |
 | win32/winapi/src/fxhash.rs | rustc-hash's FxHash | MIT OR Apache-2.0 (used as Apache-2.0) |
 | win32/winapi/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (`inverse`) | SGI GLU's __gluInvertMatrixd (libutil/project.c; Wine carries it in dlls/glu32/project.c). Issue 628 | SGI-B-2.0 (LICENSES/SGI-B-2.0.txt) |
 | win32/winapi/src/opengl32/lighting.rs, texenv.rs (when present; glcov2-fixes) | Mesa | MIT (in part) |
@@ -237,12 +237,12 @@ file-level summary.
 - A new port or copy gets the SPDX header and the upstream copyright lines when it's written, and a line
   here and in NOTICE.
 - Code that only follows Wine's behaviour keeps citing it (`// Wine: …`). It doesn't need a header.
-- Every derived file has an entry in PROVENANCE.d/ (one TOML per file). The merge gate (deusex-web
-  provmarkgate) refuses a new unmarked Wine cite, port wording without a registry entry, and a NOTICE or
-  LICENSING.md name that isn't registered.
+- Every shipped file with ported code has an entry in PROVENANCE.d/ (one TOML per file). A check before
+  each merge refuses port wording in a file without a registry entry, a registered port that NOTICE and this
+  file don't name, and a NOTICE or LICENSING.md name that isn't registered.
 
-## DOS values once suspected to follow DOSBox (issue 0668, closed)
-No DOSBox code is in the tree. The user said on 2026-12-08 that DOSBox wasn't used, and a structural check on the same day found no DOSBox identifiers, control flow, comments or quirks. The values themselves are under Apache-2.0 with the rest.
+## DOS values once suspected to follow DOSBox
+No DOSBox code is in the tree. The author confirmed on 2026-12-08 that DOSBox wasn't used, and a structural check on the same day found no DOSBox identifiers, control flow, comments or quirks. The values themselves are under Apache-2.0 with the rest.
 
 | Value | Where | Origin |
 |---|---|---|
