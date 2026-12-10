@@ -104,15 +104,17 @@ fn wsa_events_are_events() {
 /// WSAWaitForMultipleEvents passes on); an infinite wait on none never returned.
 #[test]
 fn wsa_wait_event_counts() {
-    let mut ctx = crate::test_util::context();
-    crate::kernel32::init_state(0, 0..0);
-    for n in [0, 65] {
-        set_last_error(0xdead_beef);
-        assert_eq!(
-            WSAWaitForMultipleEvents(&mut ctx, n, 0x2000, false, 0xffff_ffff, false),
-            0xffff_ffff,
-            "{n} events"
-        );
-        assert_eq!(GetLastError(&mut ctx), 87);
-    }
+    in_own_process(concat!(module_path!(), "::wsa_wait_event_counts"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        for n in [0, 65] {
+            set_last_error(0xdead_beef);
+            assert_eq!(
+                WSAWaitForMultipleEvents(&mut ctx, n, 0x2000, false, 0xffff_ffff, false),
+                0xffff_ffff,
+                "{n} events"
+            );
+            assert_eq!(GetLastError(&mut ctx), 87);
+        }
+    });
 }
