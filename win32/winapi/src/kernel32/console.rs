@@ -510,6 +510,11 @@ pub fn WriteConsoleOutputCharacterA(
     }
     let (x, y) = coord(dwWriteCoord);
     let Some(n) = with_console(ctx, hConsoleOutput, Kind::Output, |c| {
+        // conhost.c write_output: a start column past the row (x >= width, x unsigned) writes
+        // nothing.
+        if i32::from(x) as u32 >= WIDTH {
+            return Ok(0u32);
+        }
         let Some((s, n)) = span(x, y, nLength) else {
             return Ok(0u32);
         };
@@ -526,19 +531,27 @@ pub fn WriteConsoleOutputCharacterA(
     true
 }
 
-/// WriteConsoleW: the text goes to the log (as WriteConsoleA); the count is `nNumberOfCharsToWrite`
-/// when it succeeds.
+/// WriteConsoleW: on the console's screen buffer, the text goes to the log (as WriteConsoleA) and
+/// the count is `nNumberOfCharsToWrite`; another handle is FALSE with ERROR_INVALID_HANDLE.
 // provenance: wine-informed dlls/kernelbase/console.c WriteConsoleW
 // Wine: dlls/kernelbase/console.c WriteConsoleW (*written = ret ? length : 0)
 #[win32_derive::dllexport]
 pub fn WriteConsoleW(
     ctx: &mut Context,
-    _hConsoleOutput: u32,
+    hConsoleOutput: u32,
     lpBuffer: u32,
     nNumberOfCharsToWrite: u32,
     lpNumberOfCharsWritten: u32,
     _lpReserved: u32,
 ) -> bool {
+    // Not the console's screen buffer (or no console): FALSE, ERROR_INVALID_HANDLE (Wine:
+    // console_ioctl refuses it; C runtimes then write with WriteFile).
+    if with_console(ctx, hConsoleOutput, Kind::Output, |_| Ok(())).is_none() {
+        if lpNumberOfCharsWritten != 0 {
+            crate::guest::write_bytes(&mut ctx.memory, lpNumberOfCharsWritten, &0u32.to_le_bytes());
+        }
+        return false;
+    }
     let n = nNumberOfCharsToWrite.min(1 << 16) as usize;
     let Some(bytes) = crate::guest::bytes(&ctx.memory, lpBuffer, n.saturating_mul(2)) else {
         super::set_last_error(998); // ERROR_NOACCESS

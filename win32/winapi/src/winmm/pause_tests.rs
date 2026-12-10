@@ -18,6 +18,11 @@ fn pause_restart() {
         assert!(!paused.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(waveOutRestart(ctx, 1), 0, "not paused: nothing to do");
         assert_eq!(waveOutPause(ctx, 2), 5);
+
+        // Wine's WINMM_Reset stops the device; the next write starts it: a reset ends a pause.
+        assert_eq!(waveOutPause(ctx, 1), 0);
+        assert_eq!(waveOutReset(ctx, 1), 0);
+        assert!(!paused.load(std::sync::atomic::Ordering::Acquire));
     });
 }
 

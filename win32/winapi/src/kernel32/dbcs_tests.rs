@@ -15,10 +15,14 @@ fn dbcs_lead_bytes() {
     let ctx = &mut ctx;
     for b in [0x00, 0x41, 0x81, 0xe0, 0xfe] {
         assert!(!IsDBCSLeadByte(ctx, b));
-        for cp in [0, 1, 1252, 437, 65001] {
+        for cp in [0, 1, 1252, 437, 65001, 1250, 1251, 866, 28591, 20866] {
             assert!(!IsDBCSLeadByteEx(ctx, cp, b));
         }
     }
+    // Wine's single-byte tables: FALSE and the last error untouched.
+    set_last_error(0xdead);
+    assert!(!IsDBCSLeadByteEx(ctx, 1251, 0x81));
+    assert_eq!(last_error(), 0xdead);
     set_last_error(0);
     assert!(!IsDBCSLeadByteEx(ctx, 12345, 0x81));
     assert_eq!(last_error(), 87);

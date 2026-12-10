@@ -1,7 +1,7 @@
 //! GetDateFormatA/GetTimeFormatA. The expected values are Wine's dlls/kernel32/tests/locale.c
 //! test_GetDateFormatA and test_GetTimeFormatA (en-US), which pass on Windows.
 
-use crate::kernel32::{GetDateFormatA, GetTimeFormatA, last_error, set_last_error};
+use crate::kernel32::{GetDateFormatA, GetTimeFormatA, GetTimeFormatW, last_error, set_last_error};
 use crate::test_util::context_of;
 
 const LCID: u32 = 0x409;
@@ -121,4 +121,29 @@ fn get_date_format_a() {
     assert_eq!(last_error(), 1004);
     assert_eq!(date_str(ctx, 8 | 1 | 2, Some("m/d/y")), None);
     assert_eq!(last_error(), 1004);
+}
+
+/// Review fixes. The W form with too small a buffer: 0, ERROR_INSUFFICIENT_BUFFER, and the buffer
+/// holds len - 1 units and a NUL (Wine get_time_format's lstrcpynW). An unreadable format: 0,
+/// ERROR_NOACCESS (Windows faults reading it; see guest::bad_pointer).
+#[test]
+fn get_time_format_w_short_and_bad_format() {
+    let mut ctx = context_of(0x10000);
+    let ctx = &mut ctx;
+    set_time(ctx, [0x0202, 0x0202, 0x0202, 0x0202, 8, 56, 13, 22]);
+    for (i, c) in "HH:mm\0".encode_utf16().enumerate() {
+        ctx.memory.write::<u16>(FMT + 2 * i as u32, c);
+    }
+    for i in 0..8 {
+        ctx.memory.write::<u16>(BUF + 2 * i, 0xffff);
+    }
+    set_last_error(0);
+    assert_eq!(GetTimeFormatW(ctx, LCID, 0, TIME, FMT, BUF, 3), 0);
+    assert_eq!(last_error(), 122);
+    let got: Vec<u16> = (0..4).map(|i| ctx.memory.read::<u16>(BUF + 2 * i)).collect();
+    assert_eq!(got, [u16::from(b'0'), u16::from(b'8'), 0, 0xffff]);
+
+    set_last_error(0);
+    assert_eq!(GetTimeFormatA(ctx, LCID, 0, TIME, 0xffff_fff0, BUF, 80), 0);
+    assert_eq!(last_error(), 998);
 }

@@ -152,14 +152,23 @@ pub fn ImmCreateContext(_ctx: &mut Context) -> u32 {
 /// Wine: dlls/imm32/imm.c ImmDestroyContext.
 // provenance: wine-informed dlls/imm32/imm.c ImmDestroyContext
 #[win32_derive::dllexport]
-pub fn ImmDestroyContext(_ctx: &mut Context, hIMC: u32) -> bool {
+pub fn ImmDestroyContext(ctx: &mut Context, hIMC: u32) -> bool {
     let mut created = CREATED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(i) = created.iter().position(|&h| h == hIMC) else {
         return false;
     };
     created.remove(i);
-    if let Some(m) = BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        m.remove(&hIMC);
+    drop(created);
+    let block = BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&hIMC));
+    // Wine: free_input_context_data frees the context's IMCC blocks, message buffer and
+    // INPUTCONTEXT.
+    if let Some(p) = block {
+        for at in [IC_COMP_STR, IC_CAND_INFO, IC_GUIDE_LINE, IC_MSG_BUF] {
+            if let Some(h) = get_u32(ctx, p + at).filter(|&h| h != 0) {
+                crate::kernel32::GlobalFree(ctx, crate::Ptr::new(h));
+            }
+        }
+        crate::kernel32::GlobalFree(ctx, crate::Ptr::new(p));
     }
     true
 }

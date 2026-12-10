@@ -1290,9 +1290,9 @@ const FALT: u16 = 0x10;
 /// (WM_CHAR's character converted from ANSI) and dlls/win32u/menu.c NtUserTranslateAccelerator /
 /// translate_accelerator: the key must equal the entry's; a virtual-key entry needs exactly its
 /// Shift/Ctrl/Alt; a character entry matches WM_CHAR with its Alt state, or WM_KEYDOWN with Alt
-/// held (lParam bit 29) and not an extended key; a captured mouse or a disabled window swallows
-/// the command (still TRUE). There's no menu bar here, so no WM_INITMENU/WM_INITMENUPOPUP is sent
-/// and no menu item's state is checked, reported.
+/// held (lParam bit 29) and not an extended key. There's no menu bar here, so no
+/// WM_INITMENU/WM_INITMENUPOPUP is sent and no menu item's state (nor capture or a disabled
+/// window, which Wine checks only for menu commands) holds the command back, reported.
 // provenance: wine-informed dlls/win32u/menu.c translate_accelerator, NtUserTranslateAccelerator
 fn translate_accelerator(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: u32, ansi: bool) -> i32 {
     let Some(b) = crate::guest::bytes(&ctx.memory, msg, 16) else { return 0 };
@@ -1335,12 +1335,11 @@ fn translate_accelerator(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: u32,
         if !found {
             continue;
         }
+        // (Wine checks capture, a disabled window and the item's state only for a command found
+        // in the window's or system menu; there are no menus here, so it is always sent.)
         crate::faked::faked!("user32", "TranslateAccelerator: no menu, no WM_INITMENU and no menu item state check");
-        let captured = !super::GetCapture(ctx).is_null();
-        if !captured && super::IsWindowEnabled(ctx, hwnd) {
-            const WM_COMMAND: u32 = 0x111;
-            super::send_message(ctx, hwnd.to_raw(), WM_COMMAND, 0x10000 | u32::from(cmd), 0);
-        }
+        const WM_COMMAND: u32 = 0x111;
+        super::send_message(ctx, hwnd.to_raw(), WM_COMMAND, 0x10000 | u32::from(cmd), 0);
         return 1;
     }
     0

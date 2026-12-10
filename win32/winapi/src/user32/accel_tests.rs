@@ -99,5 +99,17 @@ fn translate_accelerator() {
         assert_eq!(translate(ctx, 0, WM_KEYDOWN, 0x70, 0), 0);
         assert_eq!(translate(ctx, hwnd, WM_KEYDOWN, 0x71, 0), 0);
         assert!(commands(&calls).is_empty());
+
+        // Review fix: a captured mouse or a disabled window doesn't hold the command back (Wine's
+        // translate_accelerator checks those only for a command found in a menu; no menu here).
+        SetCapture(ctx, HWND::from_raw(hwnd));
+        calls.borrow_mut().clear();
+        assert_eq!(translate(ctx, hwnd, WM_KEYDOWN, 0x70, 0), 1);
+        assert_eq!(commands(&calls), [0x10000 | 102]);
+        ReleaseCapture(ctx);
+        EnableWindow(ctx, HWND::from_raw(hwnd), false);
+        calls.borrow_mut().clear();
+        assert_eq!(translate(ctx, hwnd, WM_KEYDOWN, 0x70, 0), 1);
+        assert_eq!(commands(&calls), [0x10000 | 102]);
     });
 }

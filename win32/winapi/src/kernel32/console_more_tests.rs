@@ -57,6 +57,12 @@ fn console_more_as_wine() {
         assert_eq!(rd(ctx, n), 5);
         assert!(WriteConsoleOutputCharacterA(ctx, out, text, 5, at(77, 149), n));
         assert_eq!(rd(ctx, n), 3);
+        // conhost.c write_output: a start column past the row (or negative, as unsigned) writes
+        // nothing.
+        assert!(WriteConsoleOutputCharacterA(ctx, out, text, 5, at(80, 0), n));
+        assert_eq!(rd(ctx, n), 0);
+        assert!(WriteConsoleOutputCharacterA(ctx, out, text, 5, at(-1, 1), n));
+        assert_eq!(rd(ctx, n), 0);
         assert!(WriteConsoleOutputCharacterA(ctx, out, 0, 0, at(0, 0), n));
         assert_eq!(rd(ctx, n), 0);
         assert!(!WriteConsoleOutputCharacterA(ctx, out, 0, 5, at(0, 0), n));
@@ -70,6 +76,11 @@ fn console_more_as_wine() {
         }
         assert!(WriteConsoleW(ctx, out, text, 2, n, 0));
         assert_eq!(rd(ctx, n), 2);
+        // Not the screen buffer: FALSE, ERROR_INVALID_HANDLE, count 0 (Wine's console ioctl).
+        ctx.memory.write::<u32>(n, 7);
+        assert!(!WriteConsoleW(ctx, stdin, text, 2, n, 0));
+        assert_eq!(super::super::GetLastError(ctx), ERROR_INVALID_HANDLE);
+        assert_eq!(rd(ctx, n), 0);
 
         // No console input here: reads fail with ERROR_INVALID_HANDLE and a count of 0.
         ctx.memory.write::<u32>(n, 7);

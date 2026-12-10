@@ -412,6 +412,11 @@ pub fn waveOutOpen(
         paused: std::sync::Arc::default(),
         channels: fmt.nChannels,
     };
+    // A device opened again without waveOutClose: the old mixer thread stops (its sender goes
+    // too, but a paused thread doesn't wait on it).
+    if let Some(old) = state().wave.as_ref() {
+        old.closed.store(true, std::sync::atomic::Ordering::Release);
+    }
     state().wave = Some(State {
         sender,
         notify,
@@ -441,9 +446,12 @@ pub fn waveOutReset(_ctx: &mut Context, hwo: u32) -> u32 {
     if !open_device(hwo) {
         return MMSYSERR_INVALHANDLE;
     }
-    let Some(reset) = state().wave.as_ref().map(|w| w.reset.clone()) else {
+    let Some((reset, paused)) = state().wave.as_ref().map(|w| (w.reset.clone(), w.paused.clone())) else {
         return MMSYSERR_INVALHANDLE;
     };
+    // Wine: WINMM_Reset stops the device; the next waveOutWrite starts it again, so a pause
+    // doesn't outlive a reset.
+    paused.store(false, std::sync::atomic::Ordering::Release);
     let want = reset
         .0
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)

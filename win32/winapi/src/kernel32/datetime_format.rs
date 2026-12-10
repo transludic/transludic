@@ -241,12 +241,17 @@ fn time_format(loc: &'static super::locale_data::Locale, flags: u32, time: Optio
     Ok(out)
 }
 
-fn read_format(ctx: &Context, addr: u32, ansi: bool) -> Option<Vec<u16>> {
-    (addr != 0).then(|| crate::user32::guest_text(ctx, addr, ansi).unwrap_or_default())
+/// The format string: None for NULL (the locale's), Err for one that isn't readable.
+fn read_format(ctx: &Context, addr: u32, ansi: bool) -> Result<Option<Vec<u16>>, ()> {
+    if addr == 0 {
+        return Ok(None);
+    }
+    crate::user32::guest_text(ctx, addr, ansi).map(Some).ok_or(())
 }
 
 /// Writes `text` + NUL (as A or W) into the buffer: the length with the NUL; with `len` 0 only
-/// the length; too small: 0 with ERROR_INSUFFICIENT_BUFFER (Wine copies what fits first).
+/// the length; too small: 0 with ERROR_INSUFFICIENT_BUFFER (Wine copies what fits first, the W
+/// form NUL-terminated).
 fn answer(ctx: &mut Context, text: &[u16], buf: u32, len: i32, ansi: bool) -> i32 {
     let mut units = text.to_vec();
     units.push(0);
@@ -255,6 +260,12 @@ fn answer(ctx: &mut Context, text: &[u16], buf: u32, len: i32, ansi: bool) -> i3
         return need;
     }
     let fit = units.len().min(len.max(0) as usize);
+    // Too small for the W form: Wine's lstrcpynW, len - 1 units and a NUL. (The A form converts
+    // with WideCharToMultiByte, which writes what fits without a NUL.)
+    if !ansi && fit < units.len() && fit > 0 {
+        units.truncate(fit - 1);
+        units.push(0);
+    }
     let bytes: Vec<u8> = if ansi {
         units.iter().take(fit).map(|&c| super::unicode_to_cp1252(c).unwrap_or(b'?')).collect()
     } else {
@@ -301,7 +312,10 @@ fn get_format(
             }
         }
     };
-    let format = read_format(ctx, lpFormat, ansi);
+    let Ok(format) = read_format(ctx, lpFormat, ansi) else {
+        crate::guest::bad_pointer("GetDate/TimeFormat(lpFormat)", lpFormat);
+        return 0;
+    };
     let result = if date { date_format(loc, flags, time, format) } else { time_format(loc, flags, time, format) };
     match result {
         Ok(text) => answer(ctx, &text, buf, len, ansi),
