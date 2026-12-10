@@ -36,20 +36,8 @@ pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lP
     // The descendants, each followed by its own (the list is made first: the callback may
     // create or destroy windows).
     let list = {
-        let ws = state().windows.borrow();
-        let children = |p: u32| -> Vec<u32> {
-            ws.windows
-                .iter()
-                .filter(|(_, w)| {
-                    if p == 0 {
-                        w.style & 0x4000_0000 == 0 // top-level (WS_CHILD clear)
-                    } else {
-                        w.style & 0x4000_0000 != 0 && w.parent == p
-                    }
-                })
-                .map(|(&h, _)| h)
-                .collect()
-        };
+        // (Each level in z-order, top first: wnd.rs children.)
+        let children = super::wnd::children;
         let mut out = Vec::new();
         let mut stack: Vec<u32> = children(parent).into_iter().rev().collect();
         while let Some(h) = stack.pop() {

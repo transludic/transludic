@@ -68,7 +68,10 @@ fn re_added_font_has_a_new_key() {
             };
             assert_ne!(font::add_font_file(path, data.clone(), false), 0);
             let first = keys();
+            assert!(first.iter().all(|k| font::file_cached(k)));
             assert!(font::remove_font_file(path, false));
+            // Its bytes go with it (the review of issue 1012: each re-add kept another copy).
+            assert!(first.iter().all(|k| !font::file_cached(k)));
             assert_ne!(font::add_font_file(path, data, false), 0);
             let second = keys();
             assert!(!second.is_empty());

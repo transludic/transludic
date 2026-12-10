@@ -852,7 +852,24 @@ pub fn remove_font_file(path: &str, private: bool) -> bool {
         a.refcount = a.refcount.saturating_sub(1);
         matched = true;
     }
+    // A face gone for good takes its file's bytes with it (realised fonts hold their own Arc;
+    // the review of issue 1012: every add/remove/re-add kept another copy).
+    let gone: Vec<&'static str> = list
+        .iter()
+        .filter(|a| a.refcount == 0)
+        .map(|a| a.face.file)
+        .collect();
     list.retain(|a| a.refcount != 0);
+    drop(list);
+    if let Some(files) = FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        for f in gone {
+            files.remove(f);
+        }
+    }
     matched
 }
 
@@ -862,6 +879,16 @@ pub fn remove_font_file(path: &str, private: bool) -> bool {
 const FONTS_DIR: &str = "C:\\windows\\Fonts";
 
 static FILES: Mutex<Option<HashMap<&'static str, Option<Arc<Vec<u8>>>>>> = Mutex::new(None);
+
+/// Whether `file`'s bytes are held (tests: a removed face's are dropped).
+#[cfg(test)]
+pub(crate) fn file_cached(file: &str) -> bool {
+    FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|f| f.contains_key(file))
+}
 
 #[cfg(test)]
 pub(crate) static TEST_FONTS_DIR: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());

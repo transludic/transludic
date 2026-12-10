@@ -27,10 +27,19 @@ fn context() -> Context {
 fn char_upper_a_is_cp1252() {
     let mut ctx = crate::test_util::context_of(0x2_0000);
     let at = 0x1_3000; // (above 0xffff: a pointer, not a character)
-    assert!(crate::guest::write_bytes(&mut ctx.memory, at, b"caf\xe9 \xff\0"));
+    assert!(crate::guest::write_bytes(
+        &mut ctx.memory,
+        at,
+        b"caf\xe9 \xff\0"
+    ));
     CharUpperA(&mut ctx, at);
     assert_eq!(ctx.memory.read::<[u8; 7]>(at), *b"CAF\xc9 \x9f\0");
     assert_eq!(CharUpperA(&mut ctx, 0xe9), 0xc9);
+    // The bytes 1252 leaves undefined stay themselves (Wine's c_1252.nls maps them to U+0081
+    // and the like and back), not '?'.
+    for b in [0x81u32, 0x8d, 0x8f, 0x90, 0x9d] {
+        assert_eq!(CharUpperA(&mut ctx, b), b);
+    }
 }
 
 /// Issue 1030. Microsoft (GetSystemMetrics docs): SM_CXVIRTUALSCREEN/SM_CYVIRTUALSCREEN are
@@ -122,6 +131,13 @@ fn find_and_enum_own_windows() {
             assert!(FindWindowA(ctx, at + 0x80, 0).is_null(), "no such class");
             assert_eq!(FindWindowExA(ctx, top, HWND::null(), at, 0), kid);
             assert!(FindWindowExA(ctx, top, kid, at, 0).is_null());
+            // hWndChildAfter that isn't the parent's child: NULL (Wine find_window).
+            assert!(FindWindowExA(ctx, top, grandkid, 0, 0).is_null());
+            // A newer top-level window of the class is above the older: found first (Wine:
+            // the desktop's children in z-order, a new top-level window linked at the top).
+            let newer = create(ctx, b"FindMe\0", b"Second\0", WS_POPUP, HWND::null());
+            assert_eq!(FindWindowA(ctx, at, 0), newer);
+            assert_eq!(FindWindowExA(ctx, HWND::null(), newer, at, 0), top);
 
             assert!(EnumChildWindows(ctx, top, CALLBACK_2, 7));
             assert_eq!(*seen.borrow(), vec![kid.to_raw(), grandkid.to_raw()]);
@@ -154,11 +170,24 @@ fn iconic_and_map_virtual_key_ex() {
             class(ctx, b"Icon\0");
             let h = create(ctx, b"Icon\0", b"\0", WS_POPUP | WS_MINIMIZE, HWND::null());
             assert!(IsIconic(ctx, h));
+            // Restored, it isn't iconic any more; minimized again, it is (Wine: show_window ->
+            // NtUserMinMaximize; the review of issue 1032: nothing cleared WS_MINIMIZE).
+            ShowWindow(ctx, h, 9); // SW_RESTORE
+            assert!(!IsIconic(ctx, h));
+            ShowWindow(ctx, h, 6); // SW_MINIMIZE
+            assert!(IsIconic(ctx, h));
+            ShowWindow(ctx, h, 1); // SW_SHOWNORMAL
+            assert!(!IsIconic(ctx, h));
             let g = create(ctx, b"Icon\0", b"\0", WS_POPUP, HWND::null());
             assert!(!IsIconic(ctx, g));
             assert_eq!(MapVirtualKeyA(ctx, 0x2a, 3), 0xa0);
             assert_eq!(MapVirtualKeyA(ctx, 0x36, 3), 0xa1);
             assert_eq!(MapVirtualKeyA(ctx, 0x2a, 1), 0x10);
+            // The 0xe0-prefixed right control and alt (Wine: NtUserMapVirtualKeyEx's
+            // `code -= 0xdf00`): VK_RCONTROL and VK_RMENU, where plain 0x1d is VK_LCONTROL.
+            assert_eq!(MapVirtualKeyA(ctx, 0x1d, 3), 0xa2);
+            assert_eq!(MapVirtualKeyA(ctx, 0xe01d, 3), 0xa3);
+            assert_eq!(MapVirtualKeyA(ctx, 0xe038, 3), 0xa5);
         },
     );
 }
