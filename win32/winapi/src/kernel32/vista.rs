@@ -200,9 +200,54 @@ pub fn GetProcessTimes(
     true
 }
 
+/// GetProcessId: the program's own id (GetCurrentProcessId) for its process handle; another
+/// handle isn't a process (ERROR_INVALID_HANDLE, 0). Wine: GetProcessId(GetCurrentProcess())
+/// is GetCurrentProcessId() (it was 1 here, another id than GetCurrentProcessId's).
+// provenance: wine-informed dlls/kernelbase/process.c GetProcessId
 #[win32_derive::dllexport]
-pub fn GetProcessId(_ctx: &mut Context, Process: u32) -> u32 {
-    1
+pub fn GetProcessId(ctx: &mut Context, Process: u32) -> u32 {
+    if Process != super::process::CURRENT_PROCESS_HANDLE {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    super::GetCurrentProcessId(ctx)
+}
+
+/// GetThreadTimes: as GetProcessTimes, for a thread handle (a bad one is ERROR_INVALID_HANDLE).
+/// Per-thread CPU times aren't measured: kernel time 0, user time the time since start
+/// (counted as faked).
+// provenance: wine-informed dlls/kernelbase/thread.c GetThreadTimes
+#[win32_derive::dllexport]
+pub fn GetThreadTimes(
+    ctx: &mut Context,
+    hThread: u32,
+    lpCreationTime: u32,
+    lpExitTime: u32,
+    lpKernelTime: u32,
+    lpUserTime: u32,
+) -> bool {
+    let is_thread = hThread == ctx.thread_handle
+        || hThread == 0xffff_fffe
+        || matches!(
+            super::lock().objects.get(crate::HANDLE::from_raw(hThread)),
+            Some(super::Object::Thread(_))
+        );
+    if !is_thread {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    crate::faked::faked!(
+        "kernel32",
+        "GetThreadTimes: no per-thread CPU times (the process's)"
+    );
+    GetProcessTimes(
+        ctx,
+        super::process::CURRENT_PROCESS_HANDLE,
+        lpCreationTime,
+        lpExitTime,
+        lpKernelTime,
+        lpUserTime,
+    )
 }
 
 /// The memory figures GlobalMemoryStatusEx reports: (dwMemoryLoad, TotalPhys, AvailPhys,
@@ -591,6 +636,12 @@ const TEMP_DIR: &str = "C:\\TEMP\\";
 /// names exists (Wine: dlls/kernelbase/file.c GetTempPathW takes TMP/TEMP/USERPROFILE, which
 /// the prefix has), and programs create files in it without checking (Wine's imagehlp tests
 /// write C:\TEMP\testdll.dll). Ours is C:\TEMP under the guest drive.
+/// GetTempPath's directory ("C:\\TEMP\\"), made if missing: what Windows' TMP and TEMP name.
+pub(crate) fn temp_dir() -> &'static str {
+    ensure_temp_dir();
+    TEMP_DIR
+}
+
 fn ensure_temp_dir() {
     let path = super::resolve_path(TEMP_DIR.trim_end_matches('\\'));
     if !host::fs::is_dir(&path) {
@@ -607,12 +658,47 @@ fn ensure_temp_dir() {
     }
 }
 
+/// The temporary directory GetTempPath names, with a trailing '\': TMP, else TEMP, made
+/// absolute as GetFullPathName does; ERROR_FILENAME_EXCED_RANGE when it is longer than MAX_PATH.
+/// With neither set, C:\TEMP\ (created if missing): Wine goes on to USERPROFILE and then the
+/// Windows directory, but a Wine prefix sets TMP and TEMP, and so does Windows, so a program never
+/// sees those; C:\TEMP stands for the prefix's directory.
+// provenance: wine-informed dlls/kernelbase/file.c GetTempPathW
+fn temp_path() -> Result<String, u32> {
+    const MAX_PATH: usize = 260;
+    const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+    let var = ["TMP", "TEMP"]
+        .iter()
+        .find_map(|v| super::env::env_get(v).filter(|s| !s.is_empty()));
+    let Some(var) = var else {
+        ensure_temp_dir();
+        return Ok(TEMP_DIR.to_string());
+    };
+    if var.encode_utf16().count() >= MAX_PATH {
+        return Err(ERROR_FILENAME_EXCED_RANGE);
+    }
+    let mut path = super::extra::full_path(&var);
+    if path.encode_utf16().count() > MAX_PATH - 2 {
+        return Err(ERROR_FILENAME_EXCED_RANGE);
+    }
+    if !path.ends_with('\\') {
+        path.push('\\');
+    }
+    Ok(path)
+}
+
 // Wine: dlls/kernelbase/file.c GetTempPathA (GetTempPathW, then converted): the length without
-// the terminator, or the size needed with it when the buffer is too small.
+// the terminator, or the size needed with it when the buffer is too small (the buffer untouched).
 #[win32_derive::dllexport]
 pub fn GetTempPathA(ctx: &mut Context, nBufferLength: u32, lpBuffer: u32) -> u32 {
-    ensure_temp_dir();
-    let s = TEMP_DIR.as_bytes();
+    let path = match temp_path() {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(e);
+            return 0;
+        }
+    };
+    let s = path.as_bytes();
     if (nBufferLength as usize) < s.len() + 1 {
         return s.len() as u32 + 1;
     }
@@ -629,15 +715,41 @@ pub fn GetTempPathA(ctx: &mut Context, nBufferLength: u32, lpBuffer: u32) -> u32
     s.len() as u32
 }
 
-// Wine: dlls/kernelbase/file.c GetTempPathW
+/// GetTempPathW. Wine: dlls/kernelbase/file.c GetTempPathW: when the path fits, it is stored and
+/// the rest of the buffer zeroed (up to 32767 characters), the length without the terminator
+/// returned; when it doesn't, the whole buffer is zeroed and the size needed (with the
+/// terminator) returned.
+// provenance: wine-informed dlls/kernelbase/file.c GetTempPathW
 #[win32_derive::dllexport]
 pub fn GetTempPathW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr<u16>) -> u32 {
-    ensure_temp_dir();
-    put_wstr(ctx, lpBuffer, nBufferLength, TEMP_DIR)
+    let path = match temp_path() {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(e);
+            return 0;
+        }
+    };
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let len = units.len() as u32;
+    let need = len.saturating_add(1);
+    let (bytes, ret): (Vec<u8>, u32) = if nBufferLength >= need {
+        let total = nBufferLength.min(32767).max(need) as usize;
+        let mut b: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        b.resize(total.saturating_mul(2), 0);
+        (b, len)
+    } else {
+        (vec![0; (nBufferLength as usize).saturating_mul(2)], need)
+    };
+    if !bytes.is_empty() && !crate::guest::write_bytes(&mut ctx.memory, lpBuffer.addr, &bytes) {
+        crate::guest::bad_pointer("GetTempPathW", lpBuffer.addr);
+        return 0;
+    }
+    ret
 }
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_DIRECTORY: u32 = 267;
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_SHARING_VIOLATION: u32 = 32;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -651,9 +763,16 @@ static LAST_TEMP: Mutex<u32> = Mutex::new(0);
 // ERROR_DIRECTORY); a '\' is added if missing; at most 3 prefix characters; a nonzero unique
 // (low 16 bits) only names the file ("%X.tmp"); with 0, numbers from the tick count are tried
 // (not within 10 of the last one used) until CreateFile(CREATE_NEW) makes a new file, stopping
-// on an error other than ERROR_FILE_EXISTS/ERROR_SHARING_VIOLATION (the number is returned
-// either way, as Wine does).
-fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
+// on an error other than ERROR_FILE_EXISTS/ERROR_SHARING_VIOLATION.
+// Where this differs from Wine, Microsoft's documentation wins: a directory longer than
+// MAX_PATH - 14 fails (ERROR_BUFFER_OVERFLOW; Wine copies it into a MAX_PATH buffer unchecked),
+// and when no file could be made (another error, or every number taken: ERROR_FILE_EXISTS) the
+// call fails with 0, where Wine returns the number of a name it didn't create.
+pub(crate) fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
+    if dir.len() > 260 - 14 {
+        set_last_error(ERROR_BUFFER_OVERFLOW);
+        return (String::new(), 0);
+    }
     let attr = file_attributes(dir);
     if attr == u32::MAX || attr & FILE_ATTRIBUTE_DIRECTORY == 0 {
         set_last_error(ERROR_DIRECTORY);
@@ -691,14 +810,15 @@ fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
         }
         let err = kernel32::last_error();
         if err != ERROR_FILE_EXISTS && err != ERROR_SHARING_VIOLATION {
-            return (name, unique);
+            return (String::new(), 0);
         }
         unique = unique.wrapping_add(1);
         if unique & 0xffff == 0 {
             unique = 1;
         }
         if unique == num {
-            return (name, unique);
+            set_last_error(ERROR_FILE_EXISTS);
+            return (String::new(), 0);
         }
     }
 }

@@ -31,9 +31,9 @@
 //!   declaration), as wined3d's does, and one on the device (dlls/d3d9/stateblock.c
 //!   stateblock_init). Callers take the (old, new) pairs `Refs` collects and `rebind` them with
 //!   the state unlocked.
-//! - Left out, as the device does: stream source frequencies (SetStreamSourceFreq ignores a
-//!   divider other than 1 and reports it as a faked flag), so blocks don't hold them. Clip
-//!   planes are held, but drawing doesn't clip by them (D3DRS_CLIPPLANEENABLE is a faked flag).
+//! - Left out: stream source frequencies (Wine's blocks hold them: changed.streamFreq);
+//!   SetStreamSourceFreq while recording is a faked flag. Clip planes are held (the WebGPU
+//!   backend clips by them; GL doesn't, a faked site).
 
 use super::*;
 
