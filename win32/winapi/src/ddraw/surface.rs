@@ -74,25 +74,84 @@ pub fn get_flip_status(this: u32, flags: u32) -> DD {
     }
 }
 
-/// Wine: dlls/ddraw/surface.c ddraw_surface7_IsLost: DDERR_SURFACELOST for a lost surface; none
-/// is lost here (nothing takes the display away from the program).
+/// Whether a surface can be lost (Wine: dlls/ddraw/ddraw_private.h ddraw_surface_can_be_lost:
+/// one not in system memory, or a primary or Z buffer whatever its memory; a system-memory
+/// texture's sysmem fallback doesn't arise here).
+fn can_be_lost(s: &Surface) -> bool {
+    !caps_has(s, DDSCAPS::SYSTEMMEMORY) || caps_has(s, DDSCAPS::PRIMARYSURFACE | DDSCAPS::ZBUFFER)
+}
+
+/// After a display mode change (DirectDraw::mode_changed), every surface that can be lost is
+/// lost; the change is then accounted for. Wine: dlls/ddraw/ddraw.c ddraw_update_lost_surfaces
+/// (called by surface creation and Restore).
+pub fn update_lost_surfaces() {
+    let changed = state()
+        .ddraw
+        .borrow_mut()
+        .as_mut()
+        .is_some_and(|dd| std::mem::take(&mut dd.mode_changed));
+    if !changed {
+        return;
+    }
+    for s in state().surf.borrow().values() {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            s.is_lost = can_be_lost(&s);
+        }
+    }
+}
+
+/// Wine: dlls/ddraw/surface.c ddraw_surface7_IsLost: DDERR_SURFACELOST for a lost surface
+/// (ddraw_surface_is_lost: it can be lost, and the mode changed since, or it was marked lost and
+/// not restored). Blt, Lock and Flip of a lost surface still work here (faked: Wine's return
+/// DDERR_SURFACELOST).
 pub fn is_lost(this: u32) -> DD {
-    let _ = surf!("IsLost", this);
-    DD::OK
+    let (s, _) = surf!("IsLost", this);
+    let s = s.borrow();
+    let mode_changed = state()
+        .ddraw
+        .borrow()
+        .as_ref()
+        .is_some_and(|dd| dd.mode_changed);
+    if can_be_lost(&s) && (mode_changed || s.is_lost) {
+        crate::faked::faked!(
+            "ddraw",
+            "a lost surface (display mode changed) still takes Blt, Lock and Flip (Wine: DDERR_SURFACELOST)"
+        );
+        DD::ERR_SURFACELOST
+    } else {
+        DD::OK
+    }
 }
 
 /// Wine: dlls/ddraw/surface.c ddraw_surface7_Restore: a primary whose size no longer matches
-/// the display mode is DDERR_WRONGMODE; otherwise DD_OK (nothing is lost here).
+/// the display mode is DDERR_WRONGMODE (it keeps its size: no resize); otherwise a surface that
+/// can be lost is restored with its flip chain (is_lost cleared), DD_OK.
 pub fn restore(this: u32) -> DD {
     let (s, _) = surf!("Restore", this);
-    let s = s.borrow();
-    if caps_has(&s, DDSCAPS::PRIMARYSURFACE) {
-        let mode = state().ddraw.borrow().as_ref().map(|dd| dd.display_mode());
-        if let Some((w, h, _)) = mode {
-            if (w, h) != (s.desc.dwWidth, s.desc.dwHeight) {
-                return DD::ERR_WRONGMODE;
+    {
+        let s = s.borrow();
+        if caps_has(&s, DDSCAPS::PRIMARYSURFACE) {
+            let mode = state().ddraw.borrow().as_ref().map(|dd| dd.display_mode());
+            if let Some((w, h, _)) = mode {
+                if (w, h) != (s.desc.dwWidth, s.desc.dwHeight) {
+                    return DD::ERR_WRONGMODE;
+                }
             }
         }
+        if !can_be_lost(&s) {
+            return DD::OK;
+        }
+    }
+    update_lost_surfaces();
+    // The surface and its flip chain (Wine: the complex_array attachments, a ring).
+    let mut next = Some(s.clone());
+    for _ in 0..64 {
+        let Some(cur) = next.take() else { break };
+        let Ok(mut c) = cur.try_borrow_mut() else {
+            break;
+        };
+        c.is_lost = false;
+        next = c.attached.clone().filter(|a| !Rc::ptr_eq(a, &s));
     }
     DD::OK
 }

@@ -17,6 +17,8 @@ mod surface1;
 mod surface7;
 pub mod types;
 #[cfg(test)]
+mod tests_display_mode;
+#[cfg(test)]
 mod tests_raster;
 #[cfg(test)]
 mod wine_probe_tests;

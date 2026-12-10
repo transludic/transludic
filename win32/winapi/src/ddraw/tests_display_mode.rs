@@ -1,0 +1,158 @@
+//! DirectDraw's display mode is user32's, not the window's size (ddmode). Expected values from
+//! Wine's dlls/ddraw/tests/ddraw1.c..ddraw7.c test_coop_level_mode_set: exclusive fullscreen
+//! puts the window over the mode (WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED), SetDisplayMode
+//! moves it to the new mode before WM_DISPLAYCHANGE, the primary made before keeps its size and
+//! is lost (IsLost DDERR_SURFACELOST, Restore DDERR_WRONGMODE), and RestoreDisplayMode puts the
+//! registry's mode back without resizing the window.
+
+use std::{cell::RefCell, rc::Rc};
+
+use super::*;
+use crate::test_util::{CALLBACK_4, ON_CALLBACK, context_of, in_own_process};
+use runtime::Context;
+
+const OUT: u32 = 0x2010;
+const DESC: u32 = 0x2100;
+const MODE: u32 = 0x2200;
+const WM_WINDOWPOSCHANGING: u32 = 0x46;
+const WM_WINDOWPOSCHANGED: u32 = 0x47;
+const WM_DISPLAYCHANGE: u32 = 0x7e;
+const DDSCL_EXCLUSIVE_FULLSCREEN: u32 = 0x10 | 0x1;
+const DDSCL_NORMAL: u32 = 0x8;
+
+type Log = Rc<RefCell<Vec<(u32, u32, u32, u32)>>>;
+
+/// A heap, the vtables, and a legacy host window (HWND 1, RegisterClass without class windows,
+/// as StarCraft's) of 100x100 whose procedure (CALLBACK_4) logs (hwnd, msg, w, l) and, while a
+/// DirectDraw object `dd` is set, reads its display mode and the primary's IsLost from inside
+/// WM_WINDOWPOSCHANGED and WM_DISPLAYCHANGE (re-entering DirectDraw from its own calls).
+fn setup(dd: Rc<RefCell<(u32, u32)>>, seen: Rc<RefCell<Vec<(u32, u32, DD)>>>) -> (Context, Log) {
+    let mut ctx = context_of(0x20_0000);
+    crate::kernel32::init_state(0, 0..0);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
+    unsafe {
+        IDirectDraw::VTABLE = 0x8100;
+        IDirectDrawSurface::VTABLE = 0x8110;
+    }
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let l = log.clone();
+    ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+            l.borrow_mut().push((a[0], a[1], a[2], a[3]));
+            let (ddraw, primary) = *dd.borrow();
+            if ddraw != 0 && matches!(a[1], WM_WINDOWPOSCHANGED | WM_DISPLAYCHANGE) {
+                ctx.memory.write::<u32>(MODE, 108);
+                assert_eq!(IDirectDraw::GetDisplayMode(ctx, ddraw, MODE), DD::OK);
+                let lost = if primary != 0 {
+                    IDirectDrawSurface::IsLost(ctx, primary)
+                } else {
+                    DD::OK
+                };
+                seen.borrow_mut().push((
+                    ctx.memory.read::<u32>(MODE + 12),
+                    ctx.memory.read::<u32>(MODE + 8),
+                    lost,
+                ));
+            }
+            ctx.cpu.regs.eax = 0;
+        }))
+    });
+    // The legacy class (RegisterClassA, THESEUS_CLASS_WINDOWS unset) and its host window.
+    let wc: [u32; 10] = [0, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 0, 0, 0];
+    ctx.memory.write(0x1_0900, wc);
+    crate::user32::RegisterClassA(&mut ctx, crate::Ptr::new(0x1_0900));
+    crate::user32::create_host_window("t", 100, 100);
+    (ctx, log)
+}
+
+fn rect(hwnd: u32) -> crate::RECT {
+    crate::user32::fullscreen::window_rect(hwnd).expect("a window")
+}
+
+fn primary(ctx: &mut Context, dd: u32) -> u32 {
+    ctx.memory[DESC..][..108].fill(0);
+    ctx.memory.write::<[u32; 2]>(DESC, [108, 0x1]); // dwSize, DDSD_CAPS
+    ctx.memory.write::<u32>(DESC + 104, 0x200); // DDSCAPS_PRIMARYSURFACE
+    assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+    ctx.memory.read::<u32>(OUT)
+}
+
+fn size_of_surface(ctx: &mut Context, s: u32) -> (u32, u32) {
+    ctx.memory.write::<u32>(DESC, 108);
+    assert_eq!(IDirectDrawSurface::GetSurfaceDesc(ctx, s, DESC), DD::OK);
+    (ctx.memory.read::<u32>(DESC + 12), ctx.memory.read::<u32>(DESC + 8))
+}
+
+#[test]
+fn exclusive_mode_set_follows_wine() {
+    in_own_process(
+        concat!(module_path!(), "::exclusive_mode_set_follows_wine"),
+        || {
+            let dd_cell = Rc::new(RefCell::new((0u32, 0u32)));
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let (mut ctx, log) = setup(dd_cell.clone(), seen.clone());
+            let ctx = &mut ctx;
+            let hwnd = 1;
+            assert_eq!(rect(hwnd), crate::RECT::from_size(100, 100));
+            let registry = crate::user32::registry_mode();
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd = ctx.memory.read::<u32>(OUT);
+
+            // Exclusive fullscreen: the window covers the mode (the registry's here).
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, hwnd, DDSCL_EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            assert_eq!(rect(hwnd), crate::RECT::from_size(registry.0, registry.1));
+            let msgs: Vec<u32> = log.borrow().iter().map(|m| m.1).collect();
+            assert_eq!(msgs, [WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED]);
+
+            // The primary is the mode's size, not the window's.
+            let p = primary(ctx, dd);
+            assert_eq!(size_of_surface(ctx, p), (registry.0, registry.1));
+            *dd_cell.borrow_mut() = (dd, p);
+
+            // SetDisplayMode: the window moves to the new mode, then WM_DISPLAYCHANGE
+            // (bpp, MAKELPARAM(w, h)); the primary is lost and keeps its size.
+            log.borrow_mut().clear();
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, p), DD::OK);
+            assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 800, 600, 32), DD::OK);
+            let msgs: Vec<(u32, u32)> = log.borrow().iter().map(|m| (m.1, m.2)).collect();
+            assert_eq!(
+                msgs,
+                [
+                    (WM_WINDOWPOSCHANGING, 0),
+                    (WM_WINDOWPOSCHANGED, 0),
+                    (WM_DISPLAYCHANGE, 32)
+                ]
+            );
+            assert_eq!(log.borrow()[2].3, (600 << 16) | 800);
+            assert_eq!(rect(hwnd), crate::RECT::from_size(800, 600));
+            // Inside the procedure: the new mode, and the primary already lost.
+            assert_eq!(
+                *seen.borrow(),
+                [(800, 600, DD::ERR_SURFACELOST), (800, 600, DD::ERR_SURFACELOST)]
+            );
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, p), DD::ERR_SURFACELOST);
+            assert_eq!(size_of_surface(ctx, p), (registry.0, registry.1));
+            // Restore doesn't resize it: the old-size primary is DDERR_WRONGMODE.
+            assert_eq!(IDirectDrawSurface::Restore(ctx, p), DD::ERR_WRONGMODE);
+
+            // RestoreDisplayMode: the registry's mode, WM_DISPLAYCHANGE; the window stays.
+            *dd_cell.borrow_mut() = (0, 0);
+            log.borrow_mut().clear();
+            assert_eq!(IDirectDraw::RestoreDisplayMode(ctx, dd), DD::OK);
+            let msgs: Vec<u32> = log.borrow().iter().map(|m| m.1).collect();
+            assert_eq!(msgs, [WM_DISPLAYCHANGE]);
+            assert_eq!(crate::user32::display_mode(), registry);
+            assert_eq!(rect(hwnd), crate::RECT::from_size(800, 600));
+            // The mode matches the primary again: Restore brings it back.
+            assert_eq!(IDirectDrawSurface::Restore(ctx, p), DD::OK);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, p), DD::OK);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, hwnd, DDSCL_NORMAL),
+                DD::OK
+            );
+        },
+    );
+}
