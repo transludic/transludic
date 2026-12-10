@@ -117,7 +117,16 @@ pub(crate) fn bitmap_object(
     v.extend_from_slice(&(bpp as u16).to_le_bytes());
     let bitfields = bpp == 16 && bitmap.masks != crate::bitmap_format::MASKS_555;
     put(&mut v, if bitfields { 3 } else { 0 }); // biCompression: BI_BITFIELDS or BI_RGB
-    put(&mut v, stride.saturating_mul(bitmap.height)); // biSizeImage
+    // biSizeImage: a DirectDraw surface's DC (bits it doesn't own) reports 0, as Wine's
+    // ddraw7.c test_getdc (14369) has it; a CreateDIBSection one its bits' size.
+    put(
+        &mut v,
+        if bitmap.foreign_bits {
+            0
+        } else {
+            stride.saturating_mul(bitmap.height)
+        },
+    );
     put(&mut v, 0);
     put(&mut v, 0);
     put(&mut v, bitmap.palette.len() as u32); // biClrUsed

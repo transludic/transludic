@@ -142,6 +142,11 @@ fn surface_dc_falls_back_to_the_primary_palette() {
                 Some(crate::gdi32::Object::Bitmap(b)) => b.dib && b.foreign_bits,
                 _ => false,
             });
+            // GetObject's DIBSECTION: biSizeImage 0 for a surface's DC (ddraw7.c:14369).
+            let ds = 0x4000;
+            assert_eq!(crate::gdi32::GetObjectA(ctx, bitmap, 84, ds), 84);
+            assert_eq!(ctx.memory.read::<u32>(ds + 24 + 20), 0, "biSizeImage");
+            assert_eq!(ctx.memory.read::<u32>(ds + 24 + 4), 16, "biWidth");
             assert_eq!(IDirectDrawSurface::ReleaseDC(ctx, surface, dc.to_raw()), DD::OK);
         },
     );
