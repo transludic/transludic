@@ -1226,7 +1226,10 @@ fn set_window_pos(
             (X, Y)
         };
         let (w, h) = if uFlags & SWP_NOSIZE != 0 {
-            (old.right - old.left, old.bottom - old.top)
+            (
+                old.right.wrapping_sub(old.left),
+                old.bottom.wrapping_sub(old.top),
+            )
         } else {
             (cx, cy)
         };

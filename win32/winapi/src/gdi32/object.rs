@@ -550,10 +550,13 @@ pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: b
     let mut selected = SELECTED_PALETTES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let prev = match selected.iter().position(|(dc, _)| *dc == hdc) {
-        Some(i) => selected.swap_remove(i).1,
-        None => default,
-    };
+    let mut prev = default;
+    selected.retain(|&(dc, pal)| {
+        if dc == hdc {
+            prev = pal;
+        }
+        dc != hdc
+    });
     // (The default palette needs no entry: it is what a DC without one has.)
     if hpal != default {
         selected.push((hdc, hpal));

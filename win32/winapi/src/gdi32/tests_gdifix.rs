@@ -293,8 +293,7 @@ fn pat_blt_rop_index_and_bottom_up() {
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
-            let mut bi = header32(2, 2);
-            bi[8..12].copy_from_slice(&2i32.to_le_bytes()); // bottom-up
+            let bi = header32(2, -2); // biHeight 2: bottom-up
             assert!(crate::guest::write_bytes(&mut ctx.memory, BI, &bi));
             let dc = gdi32::CreateCompatibleDC(ctx, gdi32::HDC::null());
             let bmp = gdi32::CreateDIBSection(
