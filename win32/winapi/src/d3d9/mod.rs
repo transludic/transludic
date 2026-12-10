@@ -8238,6 +8238,8 @@ mod edge_tests_instancing;
 mod edge_tests_surface_copy;
 #[cfg(test)]
 mod format_check_tests;
+#[cfg(test)]
+mod shader_arity_tests;
 
 #[cfg(test)]
 mod guest_range_tests {
