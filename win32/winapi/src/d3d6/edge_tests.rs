@@ -331,7 +331,9 @@ fn palettized_primary_and_screen_palette() {
                 back2,
                 Surf {
                     refs: 1,
-                    caps: DDSCAPS_BACKBUFFER,
+                    // Offscreen plain: Wine's ddraw_surface4_AddAttachedSurface attaches only
+                    // primaries and offscreen plain surfaces to a primary (and Z buffers).
+                    caps: DDSCAPS_BACKBUFFER | DDSCAPS_OFFSCREENPLAIN,
                     width: 64,
                     height: 32,
                     format: fmt::P8,

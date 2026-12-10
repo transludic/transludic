@@ -297,6 +297,10 @@ pub mod IDirectDraw {
         // GetCaps a DDSCAPS, told apart by note_iface).
         match create_surface(ctx, surface_desc) {
             Ok(s) => {
+                // Wine: dlls/ddraw/ddraw.c ddraw1_CreateSurface (ddraw_surface_create version 1).
+                if let Some(x) = lock().surfaces.get_mut(&s) {
+                    x.v1 = true;
+                }
                 note_iface(s, IFACE_V1);
                 out_ptr(ctx, surface, s);
                 DD_OK
@@ -1008,86 +1012,49 @@ pub mod IDirectDrawSurface4 {
         if a == this {
             return DDERR_CANNOTATTACHSURFACE;
         }
-        // Already attached here, or a member of a chain or mip chain (made with another
-        // surface, or a chain's front): "already attached somewhere".
-        if t.attached.contains(&a) || x.root != 0 || x.back_count > 0 || chain_of(a).is_some() {
-            return DDERR_SURFACEALREADYATTACHED;
-        }
-        // A plain surface onto another (DirectX 3's hand-built flipping chains): Wine's
-        // surface_attachable_for_flip. They must match in size and format; both become
-        // flippable, `this` a front buffer unless it is a front or back buffer already, the
-        // attachment a back buffer (a front buffer behind a back buffer).
+        // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface: primaries and
+        // offscreen plain surfaces attach to each other only at the same size; otherwise only a
+        // Z buffer to a primary or 3D device surface (or, for IDirectDraw's surfaces, a flip
+        // attachment, below).
+        const PLAIN: u32 = DDSCAPS_PRIMARYSURFACE | DDSCAPS_OFFSCREENPLAIN;
         const NOT_FLIP: u32 = DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE | DDSCAPS_OVERLAY;
-        let for_flip = x.caps & NOT_FLIP == 0 && t.caps & NOT_FLIP == 0;
-        if for_flip && (x.width != t.width || x.height != t.height || x.format != t.format) {
+        // Wine's surface_attachable_for_flip: an IDirectDraw (version 1) surface, not made with
+        // another, neither Z buffer, texture nor overlay.
+        let for_flip = x.v1 && x.root == 0 && x.caps & NOT_FLIP == 0;
+        if t.caps & PLAIN != 0 && x.caps & PLAIN != 0 {
+            if x.width != t.width || x.height != t.height {
+                return DDERR_CANNOTATTACHSURFACE;
+            }
+        } else if (t.caps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_3DDEVICE) == 0
+            || x.caps & DDSCAPS_ZBUFFER == 0)
+            && !(t.v1 && t.caps & NOT_FLIP == 0 && for_flip)
+        {
             return DDERR_CANNOTATTACHSURFACE;
         }
-        // Less than Wine, which inserts it there too: a chain CreateSurface made (its buffers'
-        // references count on its front) takes no hand-attached buffer.
-        if for_flip
-            && (t.root != 0
-                || flip_chain(this)
-                    .iter()
-                    .any(|m| surf(*m).is_some_and(|y| y.root != 0)))
-        {
+        // Already attached somewhere (Wine: ddraw_surface_attach_surface's next_attached /
+        // first_attached check): attached to a surface, holding attachments of its own, or
+        // made with another surface (a chain's buffers, mip levels).
+        let attached_somewhere = x.root != 0
+            || x.back_count > 0
+            || !x.attached.is_empty()
+            || chain_of(a).is_some()
+            || lock().surfaces.values().any(|y| y.attached.contains(&a));
+        if attached_somewhere {
+            return DDERR_SURFACEALREADYATTACHED;
+        }
+        // DirectX 3's flipping chains built by hand (Wine: ddraw_surface_attach_surface's
+        // surface_attachable_for_flip branch, which makes both flippable and links them in a
+        // ring): not built here. Less than Wine, said loudly; v4 surfaces attach plainly, as in
+        // Wine.
+        if for_flip {
             crate::faked::faked!(
                 "d3d6",
-                "AddAttachedSurface of a plain surface onto a flipping chain CreateSurface made: refused (DDERR_CANNOTATTACHSURFACE)"
+                "IDirectDrawSurface::AddAttachedSurface of a plain surface (a flipping chain built by hand): refused (DDERR_CANNOTATTACHSURFACE)"
             );
             return DDERR_CANNOTATTACHSURFACE;
         }
-        {
-            let mut st = lock();
-            if for_flip {
-                let this_front_or_back = t.caps & (DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER);
-                let started = t.caps & DDSCAPS_FLIP != 0;
-                if let Some(s) = st.surfaces.get_mut(&this) {
-                    if !started {
-                        s.saved_caps = Some(s.caps & !DDSCAPS_FRONTBUFFER);
-                        s.caps |= DDSCAPS_FLIP;
-                        if this_front_or_back == 0 {
-                            s.caps |= DDSCAPS_FRONTBUFFER;
-                        }
-                    }
-                }
-                let next = if started {
-                    // Joined right after `this`, before its next one (Wine: complex_array[0]).
-                    let st_this = st.surfaces.get(&this);
-                    st_this.and_then(|s| {
-                        s.attached.iter().copied().find(|n| {
-                            st.surfaces
-                                .get(n)
-                                .is_some_and(|y| y.caps & DDSCAPS_FLIP != 0 && y.root == 0)
-                        })
-                    })
-                } else {
-                    None
-                };
-                if let Some(s) = st.surfaces.get_mut(&a) {
-                    s.saved_caps = Some(s.caps & !DDSCAPS_FRONTBUFFER);
-                    s.caps |= DDSCAPS_FLIP;
-                    if !started {
-                        s.caps |= if t.caps & DDSCAPS_BACKBUFFER != 0 {
-                            DDSCAPS_FRONTBUFFER
-                        } else {
-                            DDSCAPS_BACKBUFFER
-                        };
-                    }
-                    if let Some(n) = next {
-                        // The reference `this` held on its next one passes to `a`.
-                        s.attached.push(n);
-                    }
-                }
-                if let (Some(n), Some(s)) = (next, st.surfaces.get_mut(&this)) {
-                    s.attached.retain(|y| *y != n);
-                }
-            }
-            if let Some(s) = st.surfaces.get_mut(&this) {
-                s.attached.push(a);
-            }
-        }
-        if for_flip {
-            set_chain_count(this);
+        if let Some(s) = lock().surfaces.get_mut(&this) {
+            s.attached.push(a);
         }
         surface_addref(a);
         refresh_screen_objects();
@@ -1103,7 +1070,7 @@ pub mod IDirectDrawSurface4 {
         DD_OK
     }
 
-    /// HRESULT (LPRECT lpRect)    /// HRESULT (LPRECT lpRect)
+    /// HRESULT (LPRECT lpRect)
     #[win32_derive::dllexport]
     pub fn AddOverlayDirtyRect(_ctx: &mut Context, _this: u32, _lpRect: u32) -> u32 {
         note("IDirectDrawSurface4::AddOverlayDirtyRect");
@@ -1211,61 +1178,6 @@ pub mod IDirectDrawSurface4 {
             if let Some(t) = st.surfaces.get_mut(&this) {
                 t.attached.retain(|y| *y != a);
             }
-            // A buffer of a hand-built flipping chain: the one after it follows `this` now (the
-            // reference it held passes on); `this` and the rest take Wine's caps.
-            if let Some(saved) = x.saved_caps {
-                let next = x.attached.iter().copied().find(|n| {
-                    st.surfaces
-                        .get(n)
-                        .is_some_and(|y| y.caps & DDSCAPS_FLIP != 0 && y.root == 0)
-                });
-                if let Some(s) = st.surfaces.get_mut(&a) {
-                    s.caps = saved;
-                    s.saved_caps = None;
-                    if let Some(n) = next {
-                        s.attached.retain(|y| *y != n);
-                    }
-                }
-                match next {
-                    Some(n) => {
-                        if let Some(t) = st.surfaces.get_mut(&this) {
-                            t.attached.push(n);
-                            if x.caps & DDSCAPS_FRONTBUFFER != 0 {
-                                t.caps |= DDSCAPS_BACKBUFFER;
-                            }
-                        }
-                        if let Some(ns) = st.surfaces.get_mut(&n) {
-                            ns.caps &= !(DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER);
-                            ns.caps |= if x.caps & DDSCAPS_FRONTBUFFER != 0 {
-                                DDSCAPS_FRONTBUFFER
-                            } else {
-                                DDSCAPS_BACKBUFFER
-                            };
-                        }
-                    }
-                    None => {
-                        // `this` was the chain's only other buffer: no chain is left.
-                        let still = st.surfaces.get(&this).is_some_and(|t| {
-                            t.attached.iter().any(|y| {
-                                st.surfaces
-                                    .get(y)
-                                    .is_some_and(|z| z.caps & DDSCAPS_FLIP != 0)
-                            })
-                        });
-                        if let Some(t) = st.surfaces.get_mut(&this) {
-                            if !still && t.caps & DDSCAPS_FRONTBUFFER != 0 && t.root == 0 {
-                                if let Some(c) = t.saved_caps.take() {
-                                    t.caps = c;
-                                }
-                                t.back_count = 0;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if x.saved_caps.is_some() {
-            set_chain_count(this);
         }
         let aobj = surf(a).map_or(0, |x| x.obj);
         {
@@ -1340,6 +1252,22 @@ pub mod IDirectDrawSurface4 {
             Some(_) => return DDERR_NOTFLIPPABLE,
             None => std::iter::once(this).chain(chain).collect(),
         };
+        // A buffer locked or with a DC out: refused, DDERR_SURFACEBUSY, one of Flip's documented
+        // codes (Microsoft's IDirectDrawSurface4::Flip reference). Wine differs: its Flip
+        // renames the wined3d textures with their maps (dlls/ddraw/surface.c
+        // ddraw_surface1_Flip), so the program's Unlock or ReleaseDC then meets another
+        // buffer's. Here Lock and the DC are kept per surface, over an object Flip moves, so
+        // moving them is refused rather than done halfway.
+        if order
+            .iter()
+            .any(|k| surf(*k).is_some_and(|x| x.lock.is_some()) || has_dc(*k))
+        {
+            crate::faked::faked!(
+                "d3d6",
+                "Flip with a chain buffer locked or its DC out: refused (DDERR_SURFACEBUSY; Wine moves the map)"
+            );
+            return DDERR_SURFACEBUSY;
+        }
         // Not checked (Wine: DDERR_NOEXCLUSIVEMODE for a primary outside exclusive mode): this
         // DirectDraw keeps no cooperative level per object, and programs' probe objects set
         // DDSCL_NORMAL beside the one in exclusive mode.
@@ -1872,16 +1800,6 @@ fn primary_chain_has(st: &State, s: u32) -> bool {
         cur = next;
     }
     false
-}
-
-/// A hand-built flipping chain's front (that `member` belongs to): its back buffer count is
-/// the chain's length now (Wine: surface_update_backbuffer_count).
-fn set_chain_count(member: u32) {
-    if let Some((front, chain)) = chain_of(member) {
-        if let Some(f) = lock().surfaces.get_mut(&front) {
-            f.back_count = chain.len() as u32;
-        }
-    }
 }
 
 /// IDirectDrawClipper: 9 methods (windowed programs clip to their window; accepted and
