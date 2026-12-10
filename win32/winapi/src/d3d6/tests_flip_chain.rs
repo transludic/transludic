@@ -119,15 +119,17 @@ fn offscreen_flip_chain_as_wine() {
     });
 }
 
-/// A flippable texture is refused as Wine refuses it (logged: Windows makes one), and so is a
-/// primary with DDSCAPS_COMPLEX but no DDSCAPS_FLIP (ddraw_surface_create).
+/// A flippable texture is made, as Windows makes one (ddraw1.c:5498-5500's todo_wine_if: Wine
+/// refuses it); a primary with DDSCAPS_COMPLEX but no DDSCAPS_FLIP is refused
+/// (ddraw_surface_create).
 #[test]
 fn flip_caps_refused_as_wine() {
     in_own_process(concat!(module_path!(), "::flip_caps_refused_as_wine"), || {
         let mut ctx = setup();
         let ctx = &mut ctx;
         let tex = DDSCAPS_COMPLEX | DDSCAPS_FLIP | DDSCAPS_TEXTURE;
-        assert_eq!(create(ctx, tex, Some(3)), Err(DDERR_INVALIDCAPS));
+        let front = create(ctx, tex, Some(3)).expect("a flippable texture");
+        assert_eq!(flip_chain(front).len(), 3);
         let primary = DDSCAPS_PRIMARYSURFACE | DDSCAPS_COMPLEX;
         assert_eq!(create(ctx, primary, None), Err(DDERR_INVALIDCAPS));
     });

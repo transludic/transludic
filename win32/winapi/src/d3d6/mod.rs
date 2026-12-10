@@ -787,14 +787,8 @@ fn check_flip_caps(flags: u32, caps: u32, back_count: u32) -> Result<(), u32> {
         if !has_count || back_count == 0 || caps & DDSCAPS_COMPLEX == 0 {
             return Err(DDERR_INVALIDCAPS);
         }
-        if caps & DDSCAPS_TEXTURE != 0 {
-            // Wine's FIXME; Windows makes one (ddraw1.c test_flip's todo_wine_if).
-            crate::faked::faked!(
-                "d3d6",
-                "CreateSurface: a flippable texture is refused (DDERR_INVALIDCAPS, as Wine)"
-            );
-            return Err(DDERR_INVALIDCAPS);
-        }
+        // A flippable texture is made, as Windows makes one (ddraw1.c test_flip's
+        // todo_wine_if: Wine refuses it, a FIXME there; Microsoft's behaviour wins).
         if back_count > MAX_BACK_BUFFERS {
             crate::faked::faked!(
                 "d3d6",
