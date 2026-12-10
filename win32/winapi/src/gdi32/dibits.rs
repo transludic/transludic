@@ -1,0 +1,321 @@
+//! GetDIBits: a bitmap's pixels, or its description, in the DIB format the caller describes.
+
+#![allow(non_snake_case)]
+
+use std::sync::Arc;
+
+use runtime::Context;
+
+use super::{Bitmap, HBITMAP, HDC, Object};
+
+const BI_RGB: u32 = 0;
+const BI_RLE8: u32 = 1;
+const BI_RLE4: u32 = 2;
+const BI_BITFIELDS: u32 = 3;
+const BI_JPEG: u32 = 4;
+const BI_PNG: u32 = 5;
+const DIB_PAL_COLORS: u32 = 1;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+/// The bytes of one row of a DIB `width` pixels wide at `bpp` bits, padded to 4 bytes.
+fn dib_stride(width: u32, bpp: u32) -> u32 {
+    let bits = u64::from(width).saturating_mul(u64::from(bpp));
+    u32::try_from((bits.saturating_add(31) / 32).saturating_mul(4)).unwrap_or(u32::MAX)
+}
+
+/// The fields of the caller's BITMAPINFOHEADER that GetDIBits reads.
+struct Header {
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+}
+
+fn read_header(ctx: &Context, info: u32) -> Option<(u32, Header)> {
+    let b = crate::guest::bytes(&ctx.memory, info, 20)?;
+    let u32_at = |i: usize| {
+        b.get(i..i.saturating_add(4))
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map(u32::from_le_bytes)
+    };
+    let u16_at = |i: usize| {
+        b.get(i..i.saturating_add(2))
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .map(u16::from_le_bytes)
+    };
+    Some((
+        u32_at(0)?,
+        Header {
+            width: u32_at(4)? as i32,
+            height: u32_at(8)? as i32,
+            planes: u16_at(12)?,
+            bit_count: u16_at(14)?,
+            compression: u32_at(16)?,
+        },
+    ))
+}
+
+fn put(ctx: &mut Context, addr: u32, v: u32) -> bool {
+    crate::guest::write_bytes(&mut ctx.memory, addr, &v.to_le_bytes())
+}
+
+/// The caller's header filled in from the bitmap (the "query" form: no bits and a zero
+/// bit count): its size, one plane, its depth, BI_BITFIELDS for 16 and 32 bits (else BI_RGB),
+/// the image size, no resolution and no colours used; the bitmap's height returned.
+fn query(ctx: &mut Context, info: u32, bmp: &Bitmap) -> i32 {
+    let bpp = u32::from(bmp.bit_count);
+    let compression = if matches!(bpp, 16 | 32) {
+        BI_BITFIELDS
+    } else {
+        BI_RGB
+    };
+    let mut h = Vec::with_capacity(36);
+    for v in [bmp.width, bmp.height] {
+        h.extend_from_slice(&v.to_le_bytes());
+    }
+    h.extend_from_slice(&1u16.to_le_bytes());
+    h.extend_from_slice(&(bpp as u16).to_le_bytes());
+    let size = dib_stride(bmp.width, bpp).saturating_mul(bmp.height);
+    for v in [compression, size, 0, 0, 0, 0] {
+        h.extend_from_slice(&v.to_le_bytes());
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, info.saturating_add(4), &h) {
+        return 0;
+    }
+    i32::try_from(bmp.height).unwrap_or(i32::MAX)
+}
+
+/// 8-8-8 red, green and blue masks: 32-bit BI_RGB's layout.
+const MASKS_888: [u32; 3] = [0x00ff_0000, 0x0000_ff00, 0x0000_00ff];
+
+/// An 8-bit colour channel into the bits of `mask` (its top bits, for a narrower field).
+fn put_field(c: u8, mask: u32) -> u32 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let len = mask.wrapping_shr(shift).trailing_ones();
+    let v = if len <= 8 {
+        u32::from(c).wrapping_shr(8u32.saturating_sub(len))
+    } else {
+        u32::from(c).wrapping_shl(len.saturating_sub(8))
+    };
+    v.wrapping_shl(shift) & mask
+}
+
+/// One pixel (RGBA from read_pixels, or a 32-bit BGRX DIB's own four bytes, `raw`, which go
+/// out unchanged into 8-8-8 masks) in the output format: 24 bits B, G, R; 16 or 32 bits by
+/// `masks`.
+fn convert(rgba: &[u8], raw: Option<&[u8]>, bpp: u32, masks: [u32; 3], out: &mut Vec<u8>) {
+    let [r, g, b] = [0, 1, 2].map(|i| rgba.get(i).copied().unwrap_or(0));
+    match (bpp, raw) {
+        (32, Some(raw)) if masks == MASKS_888 => out.extend(raw.iter().take(4)),
+        (24, _) => out.extend_from_slice(&[b, g, r]),
+        _ => {
+            let [mr, mg, mb] = masks;
+            let p = put_field(r, mr) | put_field(g, mg) | put_field(b, mb);
+            let bytes = p.to_le_bytes();
+            out.extend_from_slice(bytes.get(..(bpp / 8) as usize).unwrap_or_default());
+        }
+    }
+}
+
+/// Image row `y` (from the top) of `bmp`, converted: `cols` pixels.
+fn source_row(bits: &[u8], bmp: &Bitmap, y: u32, cols: u32, bpp: u32, masks: [u32; 3]) -> Vec<u8> {
+    let stored = if bmp.is_bottom_up {
+        bmp.height.saturating_sub(y).saturating_sub(1)
+    } else {
+        y
+    };
+    let mut rgba = vec![0u8; (cols as usize).saturating_mul(4)];
+    bmp.read_pixels(bits, stored, 0, cols, &mut rgba);
+    let raw32 = bmp.bit_count == 32 && bmp.bgrx && bmp.palette.is_empty();
+    let row_at = (stored as usize).saturating_mul(bmp.stride() as usize);
+    let mut out = Vec::new();
+    for (x, px) in rgba.chunks_exact(4).enumerate() {
+        let raw = raw32
+            .then(|| bits.get(row_at.saturating_add(x.saturating_mul(4))..))
+            .flatten()
+            .and_then(|s| s.get(..4));
+        convert(px, raw, bpp, masks, &mut out);
+    }
+    out
+}
+
+/// GetDIBits.
+/// - The header: a BITMAPINFOHEADER or larger (a BITMAPCOREHEADER is refused here, faked;
+///   Wine takes it); DIB_RGB_COLORS or DIB_PAL_COLORS; JPEG or PNG with bits: 0. An unknown DC:
+///   0 with ERROR_INVALID_PARAMETER; a handle that isn't a bitmap: 0.
+/// - No lines, or the first one past the header's height, asks for no bits.
+/// - No bits and a zero bit count: the header filled in from the bitmap (query).
+/// - Otherwise the header must describe a DIB Windows has (width > 0, height != 0, the
+///   compression and depth pairs it allows, planes with lines), else 0.
+/// - Converted here: 16, 24 and 32 bits (BI_RGB: 5-5-5 and 8-8-8; BI_BITFIELDS at the
+///   bitmap's own depth: its masks). Palette depths (1, 4, 8: their colour tables) and
+///   BI_BITFIELDS at another depth are refused (0, faked).
+/// - With bits: scanlines start..start+lines of the header's image (bottom-up for a positive
+///   height, so scanline 0 is its last row; top-down for a negative one, the scanlines then
+///   being the last rows asked for), clipped to that image, each the bitmap's row at the same
+///   distance from the top, columns up to the narrower width. Rows of the image past the
+///   bitmap are zeroed; the number of rows copied is returned. Without bits, 1.
+/// - Then the header's colour info: for a BI_BITFIELDS header, the bitmap's masks at
+///   bmiColors; biClrUsed 0 and biSizeImage the header's image
+///   size.
+// provenance: wine-informed dlls/win32u/dib.c NtGdiGetDIBitsInternal
+// Wine: dlls/gdi32/dib.c GetDIBits -> dlls/win32u/dib.c NtGdiGetDIBitsInternal, fill_query_info,
+// copy_color_info; the row window as dlls/gdi32/tests/bitmap.c test_GetDIBits_scanlines observes
+#[win32_derive::dllexport]
+pub fn GetDIBits(
+    ctx: &mut Context,
+    hdc: HDC,
+    hbm: HBITMAP,
+    start: u32,
+    cLines: u32,
+    lpvBits: u32,
+    lpbmi: u32,
+    usage: u32,
+) -> i32 {
+    let Some((size, h)) = read_header(ctx, lpbmi) else {
+        return 0;
+    };
+    if size == 12 {
+        crate::faked::faked!(
+            kind: "refused",
+            "gdi32",
+            "GetDIBits with a BITMAPCOREHEADER: 0 (Wine converts it)"
+        );
+        return 0;
+    }
+    if size < 40 || usage > DIB_PAL_COLORS {
+        return 0;
+    }
+    if lpvBits != 0 && matches!(h.compression, BI_JPEG | BI_PNG) {
+        return 0;
+    }
+    let bmp: Arc<Bitmap> = {
+        let state = super::lock();
+        if state.dcs.get(hdc).is_none() {
+            drop(state);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        match state.objects.get(hbm) {
+            Some(Object::Bitmap(b)) => b.clone(),
+            _ => return 0,
+        }
+    };
+    let image_h = h.height.unsigned_abs();
+    let bits = if cLines == 0 || start >= image_h {
+        0
+    } else {
+        lpvBits
+    };
+    let bpp = u32::from(h.bit_count);
+    if bits == 0 && bpp == 0 {
+        return query(ctx, lpbmi, &bmp);
+    }
+    if h.width <= 0 || h.height == 0 {
+        return 0;
+    }
+    let valid = match h.compression {
+        BI_RLE4 => bpp == 4 && h.height > 0 && bits == 0,
+        BI_RLE8 => bpp == 8 && h.height > 0 && bits == 0,
+        BI_BITFIELDS | BI_RGB => {
+            (h.compression == BI_RGB || matches!(bpp, 16 | 32))
+                && !(cLines != 0 && h.planes == 0)
+                && matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32)
+        }
+        _ => false,
+    };
+    if !valid {
+        return 0;
+    }
+    if bpp <= 8 {
+        crate::faked::faked!(
+            kind: "refused",
+            "gdi32",
+            "GetDIBits into a palette (1/4/8-bit) DIB: 0 (Wine converts, with a colour table)"
+        );
+        return 0;
+    }
+    // BI_BITFIELDS output takes the source's own masks (Wine copies them over the header's
+    // working copy when the depths match, and that copy holds only the header otherwise: the
+    // caller's masks are never read). A different depth is refused here (faked).
+    let bitfields = h.compression == BI_BITFIELDS;
+    let same_depth = usage != DIB_PAL_COLORS && u32::from(bmp.bit_count) == bpp;
+    if bitfields && !same_depth {
+        crate::faked::faked!(
+            kind: "refused",
+            "gdi32",
+            "GetDIBits into BI_BITFIELDS of another depth than the bitmap's: 0"
+        );
+        return 0;
+    }
+    let masks = if bitfields {
+        if bpp == 32 { MASKS_888 } else { bmp.masks }
+    } else if bpp == 16 {
+        crate::bitmap_format::MASKS_555
+    } else {
+        MASKS_888
+    };
+    let width = h.width.unsigned_abs();
+    let stride = dib_stride(width, bpp);
+    let ret = if bits == 0 {
+        1
+    } else {
+        // The scanlines asked for that the image has, and the image row of the first.
+        let n = cLines.min(image_h.saturating_sub(start));
+        let bottom_up = h.height > 0;
+        let first_top = image_h.saturating_sub(start).saturating_sub(n);
+        let cols = width.min(bmp.width);
+        let src = crate::guest::bytes(&ctx.memory, bmp.pixels, bmp.pixels_len())
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
+        let mut copied = 0u32;
+        for j in 0..n {
+            // Output row j: bottom-up, scanline start + j (image row from the top
+            // image_h - 1 - start - j); top-down, image row first_top + j.
+            let y = if bottom_up {
+                image_h
+                    .saturating_sub(1)
+                    .saturating_sub(start)
+                    .saturating_sub(j)
+            } else {
+                first_top.saturating_add(j)
+            };
+            let row = if y < bmp.height {
+                copied = copied.saturating_add(1);
+                source_row(&src, &bmp, y, cols, bpp, masks)
+            } else {
+                vec![0; stride as usize]
+            };
+            let Some(at) = j.checked_mul(stride).and_then(|off| bits.checked_add(off)) else {
+                return 0;
+            };
+            if !crate::guest::write_bytes(&mut ctx.memory, at, &row) {
+                return 0;
+            }
+        }
+        i32::try_from(copied).unwrap_or(i32::MAX)
+    };
+    // The colour info: the source's masks when the depths match (its 16- or 32-bit layout).
+    // The caller's masks, for a BI_BITFIELDS header only (Wine: copy_color_info copies them
+    // when the working header is BI_BITFIELDS; a BI_RGB header may have no room after it).
+    if bitfields {
+        let bytes: Vec<u8> = masks.iter().flat_map(|m| m.to_le_bytes()).collect();
+        // Always at bmiColors (after a BITMAPINFOHEADER), whatever the header's size.
+        crate::guest::write_bytes(&mut ctx.memory, lpbmi.saturating_add(40), &bytes);
+    }
+    put(ctx, lpbmi.saturating_add(32), 0);
+    put(
+        ctx,
+        lpbmi.saturating_add(20),
+        stride.saturating_mul(image_h),
+    );
+    ret
+}
+
+#[cfg(test)]
+#[path = "dibits_tests.rs"]
+mod tests;

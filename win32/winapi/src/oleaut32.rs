@@ -1,4 +1,4 @@
-//! OLE automation: SysFreeString (ordinal 6) on strings nothing allocates.
+//! OLE automation: BSTRs (on the process heap), VARIANT init/clear, GetErrorInfo.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case)]
@@ -9,9 +9,129 @@ use runtime::Context;
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
+/// SysFreeString (ordinal 6): the BSTR's block (its length prefix on) back to the process heap,
+/// where SysAllocString/SysAllocStringLen/SysAllocStringByteLen put it. NULL does nothing. Wine
+/// keeps a cache of freed strings before giving them back; here they go straight to the heap.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysFreeString
+// Wine: dlls/oleaut32/oleaut.c SysFreeString
 #[win32_derive::dllexport]
-pub fn ordinal6(_ctx: &mut Context, _a0: u32) -> u32 {
-    0x0
+pub fn ordinal6(ctx: &mut Context, bstr: u32) -> u32 {
+    if bstr != 0 {
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, bstr.wrapping_sub(4));
+    }
+    0
+}
+
+/// A BSTR of `len` bytes on the process heap: the length prefix, the bytes (`body`, else
+/// zeros) and two zero bytes after them, at least up to the next whole character. NULL when
+/// it can't be allocated or written.
+fn alloc_bstr(ctx: &mut Context, len: u32, body: Option<&[u8]>) -> u32 {
+    // The prefix, the bytes, a terminating character after the last whole or half one.
+    let Some(total) = len.checked_add(7) else {
+        return 0;
+    };
+    let Some(p) = crate::kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, total)
+    else {
+        return 0;
+    };
+    let mut data = Vec::with_capacity(total as usize);
+    data.extend_from_slice(&len.to_le_bytes());
+    match body {
+        Some(b) => data.extend_from_slice(b),
+        None => data.resize(4usize.saturating_add(len as usize), 0),
+    }
+    data.resize(total as usize, 0);
+    if !crate::guest::write_bytes(&mut ctx.memory, p, &data) {
+        return 0;
+    }
+    p.saturating_add(4)
+}
+
+/// SysAllocString (ordinal 2): NULL for NULL; otherwise a BSTR of the string up to its
+/// terminator (an empty string is a valid empty BSTR, not NULL). A string running past the
+/// guest memory is NULL.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysAllocString
+// Wine: dlls/oleaut32/oleaut.c SysAllocString (SysAllocStringLen of lstrlenW)
+#[win32_derive::dllexport]
+pub fn ordinal2(ctx: &mut Context, psz: u32) -> u32 {
+    if psz == 0 {
+        return 0;
+    }
+    let mut chars: u32 = 0;
+    loop {
+        let Some(at) = chars.checked_mul(2).and_then(|off| psz.checked_add(off)) else {
+            return 0;
+        };
+        match crate::guest::bytes(&ctx.memory, at, 2) {
+            Some([0, 0]) => break,
+            Some(_) => chars = chars.saturating_add(1),
+            None => return 0,
+        }
+    }
+    let len = chars.saturating_mul(2);
+    let Some(body) = crate::guest::bytes(&ctx.memory, psz, len as usize).map(<[u8]>::to_vec) else {
+        return 0;
+    };
+    alloc_bstr(ctx, len, Some(&body))
+}
+
+/// SysStringByteLen (ordinal 149): the length prefix (bytes), 0 for NULL.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysStringByteLen
+// Wine: dlls/oleaut32/oleaut.c SysStringByteLen
+#[win32_derive::dllexport]
+pub fn ordinal149(ctx: &mut Context, bstr: u32) -> u32 {
+    if bstr == 0 {
+        return 0;
+    }
+    crate::guest::bytes(&ctx.memory, bstr.wrapping_sub(4), 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// SysAllocStringByteLen (ordinal 150): a BSTR of `len` bytes copied from `psz` (no
+/// terminator looked for), or zeros for NULL, terminated by a zero byte and a zero character
+/// after the last whole one. A length too close to 4 GB (no room for the prefix and
+/// terminator, or past 2 GB as on 32-bit Windows) is NULL.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysAllocStringByteLen
+// Wine: dlls/oleaut32/oleaut.c SysAllocStringByteLen (len >= UINT_MAX - sizeof(WCHAR) -
+// sizeof(DWORD): NULL)
+#[win32_derive::dllexport]
+pub fn ordinal150(ctx: &mut Context, psz: u32, len: u32) -> u32 {
+    // Wine refuses only the overflowing lengths; 32-bit Windows also refuses 0x80000000
+    // (oleaut32/tests/vartype.c test_SysAllocStringByteLen), as SysAllocStringLen's bound here.
+    if len >= u32::MAX.wrapping_sub(6) || len > 0x7fff_fff0 {
+        return 0;
+    }
+    let body = if psz != 0 {
+        match crate::guest::bytes(&ctx.memory, psz, len as usize) {
+            Some(b) => Some(b.to_vec()),
+            None => return 0,
+        }
+    } else {
+        None
+    };
+    alloc_bstr(ctx, len, body.as_deref())
+}
+
+/// GetErrorInfo (ordinal 200, ole32's): a reserved value other than 0 or a NULL out pointer is
+/// E_INVALIDARG; otherwise the thread's error object, which nothing sets here (SetErrorInfo
+/// isn't exported), so *ppErrInfo = NULL and S_FALSE.
+// provenance: wine-informed dlls/combase/errorinfo.c GetErrorInfo
+// Wine: dlls/combase/errorinfo.c GetErrorInfo (no error info: NULL, S_FALSE)
+#[win32_derive::dllexport]
+pub fn ordinal200(ctx: &mut Context, dwReserved: u32, pperrinfo: u32) -> u32 {
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    if dwReserved != 0 || pperrinfo == 0 {
+        return E_INVALIDARG;
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, pperrinfo, &0u32.to_le_bytes()) {
+        return E_INVALIDARG;
+    }
+    1 // S_FALSE
 }
 
 /// VariantInit (ordinal 8): VT_EMPTY.
@@ -91,6 +211,10 @@ pub fn ordinal12(
 ) -> u32 {
     0x8002_0005
 }
+
+#[cfg(test)]
+#[path = "oleaut32_bstr_tests.rs"]
+mod bstr_tests;
 
 #[cfg(test)]
 mod edge_tests {
