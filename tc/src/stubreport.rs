@@ -443,6 +443,9 @@ const FACTORIES: &[(&str, &str, &str)] = &[
     ("dinput", "DirectInputCreateA", "dinput"),
     ("dinput", "DirectInputCreateW", "dinput"),
     ("dinput", "DirectInputCreateEx", "dinput7"),
+    // With the "dynamic dinput7" opt-in, DirectInputCreateA hands out dinput7's object too
+    // (only counted for layouts that opt in, below).
+    ("dinput", "DirectInputCreateA", "dinput7"),
     ("dinput", "CLSID_DirectInput", "dinput"),
     ("d3dx9_27", "D3DXCreateEffect", "d3dx9_27"),
     ("d3dx9_27", "D3DXCreateEffectFromFileA", "d3dx9_27"),
@@ -459,11 +462,16 @@ fn interfaces(dll: &str) -> Vec<(String, Vec<String>)> {
         None => out.push((iface.to_string(), vec![method.to_string()])),
     };
     for (d, funcs) in winapi::DYNAMIC_EXPORTS {
-        if *d != dll {
+        // dinput7's object makes DirectInput 8's devices (IDirectInputDevice8, under "dinput8").
+        let devices_of_dinput7 = dll == "dinput7" && *d == "dinput8";
+        if *d != dll && !devices_of_dinput7 {
             continue;
         }
         for f in funcs.iter() {
             if let Some((iface, method)) = f.split_once("::") {
+                if devices_of_dinput7 && iface != "IDirectInputDevice8" {
+                    continue;
+                }
                 add(iface, method);
             }
         }
@@ -1475,6 +1483,12 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
         .collect();
     let mut com: BTreeMap<&str, Vec<String>> = BTreeMap::new(); // iface dll -> evidence
     for &(dll, factory, ifaces) in FACTORIES {
+        if factory == "DirectInputCreateA"
+            && ifaces == "dinput7"
+            && !dynamic.iter().any(|d| d == "dinput7")
+        {
+            continue;
+        }
         let mut why = Vec::new();
         for m in &p.mods {
             if m.imports
@@ -1493,8 +1507,11 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             }
         }
         if !why.is_empty() {
-            if dynamic.iter().any(|d| d == dll) {
-                why.push(format!("layout: dynamic {dll}"));
+            for d in [dll, ifaces] {
+                let line = format!("layout: dynamic {d}");
+                if dynamic.iter().any(|x| x == d) && !why.contains(&line) {
+                    why.push(line);
+                }
             }
             let e = com.entry(ifaces).or_default();
             for w in why {
@@ -1966,6 +1983,10 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
 #[cfg(test)]
 #[path = "stubreport_tests_guids.rs"]
 mod tests_guids;
+
+#[cfg(test)]
+#[path = "stubreport_tests_dinput7.rs"]
+mod tests_dinput7;
 
 #[cfg(test)]
 mod tests {

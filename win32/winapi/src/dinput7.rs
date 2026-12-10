@@ -62,7 +62,12 @@ const W_IIDS: [&str; 4] = [
 /// The name of the IID at `riid` (iids.rs), if known.
 pub(crate) fn iid_name(ctx: &Context, riid: u32) -> Option<&'static str> {
     // A guest pointer: unreadable is no IID (never a panic).
-    let g = crate::Ptr::<crate::ddraw::GUID>::new(riid).read(&ctx.memory)?;
+    let Some(g) = crate::Ptr::<crate::ddraw::GUID>::new(riid).read(&ctx.memory) else {
+        if riid != 0 {
+            crate::guest::bad_pointer("dinput7: an IID", riid);
+        }
+        return None;
+    };
     crate::faked::guid_name(&crate::dinput8::guid_bytes(&g))
 }
 
@@ -197,14 +202,8 @@ pub mod IDirectInput7 {
                 DI_OK
             }
             None => {
-                if iid_name(ctx, riid) == Some("IID_IDirectInputJoyConfig8") {
-                    // Wine answers it with its IDirectInputJoyConfig8 interface; there is none
-                    // here.
-                    crate::faked::faked!(
-                        "dinput",
-                        "IDirectInput7::QueryInterface(IID_IDirectInputJoyConfig8): refused (E_NOINTERFACE)"
-                    );
-                }
+                // IID_IDirectInputJoyConfig8 too: Windows refuses it from a DirectInput 7 object
+                // (Wine's tests/dinput.c test_QueryInterface, todo_wine_if(i == 2); Wine answers).
                 ctx.memory.write::<u32>(ppvObject, 0);
                 DIERR_NOINTERFACE
             }
@@ -271,6 +270,12 @@ pub mod IDirectInput7 {
         if version(this) == 0 {
             return DIERR_NOTINITIALIZED;
         }
+        // DIEDFL_FORCEFEEDBACK: only force-feedback devices, and the keyboard and mouse aren't
+        // (Wine's enumeration skips them: no FF driver either) -- nothing to call back for.
+        const DIEDFL_FORCEFEEDBACK: u32 = 0x100;
+        if dwFlags & DIEDFL_FORCEFEEDBACK != 0 {
+            return DI_OK;
+        }
         IDirectInput8::EnumDevices(ctx, this, dwDevType, lpCallback, pvRef, dwFlags)
     }
 
@@ -289,11 +294,14 @@ pub mod IDirectInput7 {
         if version(this) == 0 {
             return DIERR_NOTINITIALIZED;
         }
-        match crate::dinput8::IDirectInput8::create_device(ctx, this, rguidInstance) {
-            Ok(device) => {
-                crate::dinput8::IDirectInputDevice8::Release(ctx, device);
-                DI_OK
-            }
+        // Which device the GUID names, without making one (Wine makes and releases a device;
+        // the answer is the same, and a game polling every frame allocates nothing here).
+        match crate::dinput8::IDirectInput8::device_kind(
+            ctx,
+            rguidInstance,
+            "IDirectInput7::GetDeviceStatus",
+        ) {
+            Ok(_) => DI_OK,
             Err(crate::dinput::DIERR_DEVICENOTREG) => crate::dinput::DIERR_DEVICENOTREG,
             Err(_) => DI_NOTATTACHED,
         }
@@ -325,7 +333,10 @@ pub mod IDirectInput7 {
     #[win32_derive::dllexport]
     pub fn Initialize(_ctx: &mut Context, this: u32, hinst: u32, dwVersion: u32) -> u32 {
         note("IDirectInput7::Initialize");
-        if hinst == 0 {
+        // Microsoft first: Windows accepts no instance for DirectInput 3 (Wine's tests/dinput.c
+        // test_Initialize, Initialize(NULL, 0x300) S_OK, todo_wine; test_DirectInputCreate rows
+        // 3 with 0x300: DI_OK). Wine refuses it with DIERR_INVALIDPARAM.
+        if hinst == 0 && dwVersion != 0x300 {
             return DIERR_INVALIDPARAM;
         }
         if dwVersion == 0 {
@@ -397,7 +408,12 @@ pub mod IDirectInput7 {
         if version(this) == 0 {
             return DIERR_NOTINITIALIZED;
         }
-        let device = match crate::dinput8::IDirectInput8::create_device(ctx, this, rguid) {
+        let device = match crate::dinput8::IDirectInput8::create_device(
+            ctx,
+            this,
+            rguid,
+            "IDirectInput7::CreateDeviceEx",
+        ) {
             Ok(device) => device,
             Err(hr) => return hr,
         };

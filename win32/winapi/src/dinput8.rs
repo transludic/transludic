@@ -212,7 +212,7 @@ pub mod IDirectInput8 {
         _pUnkOuter: u32,
     ) -> u32 {
         note("IDirectInput8::CreateDevice");
-        match create_device(ctx, this, rguid) {
+        match create_device(ctx, this, rguid, "IDirectInput8::CreateDevice") {
             Ok(device) => {
                 ctx.memory.write::<u32>(lplpDirectInputDevice, device);
                 S_OK
@@ -226,25 +226,45 @@ pub mod IDirectInput8 {
     // Wine: dlls/dinput/dinput.c dinput7_CreateDeviceEx/dinput8_CreateDevice: a NULL guid is
     // E_POINTER; a bad one faults (guest::bad_pointer: E_POINTER here too); a GUID that is no
     // device DIERR_DEVICENOTREG.
-    pub(crate) fn create_device(ctx: &mut Context, this: u32, rguid: u32) -> Result<u32, u32> {
-        let Some(guid) = crate::Ptr::<GUID>::new(rguid).read(&ctx.memory) else {
-            if rguid != 0 {
-                crate::guest::bad_pointer("IDirectInput8::CreateDevice", rguid);
+    pub(crate) fn create_device(
+        ctx: &mut Context,
+        this: u32,
+        rguid: u32,
+        caller: &'static str,
+    ) -> Result<u32, u32> {
+        let kind = device_kind(ctx, rguid, caller).inspect_err(|&hr| {
+            if hr == dinput::DIERR_DEVICENOTREG {
+                log::warn!("{caller}: unknown device GUID");
             }
-            return Err(0x80004003); // E_POINTER
-        };
-        let kind = if guid == GUID_SysKeyboard {
-            DeviceKind::Keyboard
-        } else if guid == GUID_SysMouse {
-            DeviceKind::Mouse
-        } else {
-            log::warn!("dinput8: CreateDevice: unknown GUID {guid:?}");
-            return Err(dinput::DIERR_DEVICENOTREG);
-        };
+        })?;
         let device = IDirectInputDevice8::new(ctx);
         let legacy = dinput::lock().legacy.contains(&this);
         dinput::register_device(device, kind, legacy);
         Ok(device)
+    }
+
+    /// The device the GUID at `rguid` names, without making one: NULL or unreadable is
+    /// E_POINTER (a bad pointer reported under `caller`), a GUID that is no device
+    /// DIERR_DEVICENOTREG.
+    // Wine: dlls/dinput/dinput.c dinput7_CreateDeviceEx (the GUID_SysKeyboard/GUID_SysMouse tests)
+    pub(crate) fn device_kind(
+        ctx: &Context,
+        rguid: u32,
+        caller: &'static str,
+    ) -> Result<DeviceKind, u32> {
+        let Some(guid) = crate::Ptr::<GUID>::new(rguid).read(&ctx.memory) else {
+            if rguid != 0 {
+                crate::guest::bad_pointer(caller, rguid);
+            }
+            return Err(0x80004003); // E_POINTER
+        };
+        if guid == GUID_SysKeyboard {
+            Ok(DeviceKind::Keyboard)
+        } else if guid == GUID_SysMouse {
+            Ok(DeviceKind::Mouse)
+        } else {
+            Err(dinput::DIERR_DEVICENOTREG)
+        }
     }
 
     /// HRESULT (DWORD dwDevType; LPDIENUMDEVICESCALLBACKA lpCallback; LPVOID pvRef; DWORD dwFlags)

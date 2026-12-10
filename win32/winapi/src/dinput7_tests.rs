@@ -330,6 +330,12 @@ fn enum_devices_refusals_as_wine() {
                 (5, 0xdead_beef, 0),
                 (0, 0xdead_beef, 0x0004_0000),
             ];
+            // DIEDFL_FORCEFEEDBACK: no force-feedback device, so no callback (the callback
+            // address is no code: a call would fail the test).
+            assert_eq!(
+                IDirectInput7::EnumDevices(ctx, di, 0, 0xdead_beef, 0, 0x100),
+                DI_OK
+            );
             for &(ty, cb, flags) in rows {
                 assert_eq!(
                     IDirectInput7::EnumDevices(ctx, di, ty, cb, 0, flags),
@@ -351,6 +357,8 @@ fn create_device_ex_refuses_other_iids() {
             let mut ctx = setup();
             let ctx = &mut ctx;
             let di = initialized(ctx);
+            let devices = || crate::dinput::lock().devices.len();
+            let before = devices();
             for name in [
                 "IID_IDirectInput7A",
                 "IID_IDirectInputEffect",
@@ -365,6 +373,7 @@ fn create_device_ex_refuses_other_iids() {
                     "{name}"
                 );
                 assert_eq!(ctx.memory.read::<u32>(OUT), 0, "{name}");
+                assert_eq!(devices(), before, "{name}: the device made is released");
             }
             // An unknown GUID is still DIERR_DEVICENOTREG (the device is made first).
             let riid = iid(ctx, "IID_IDirectInput7A");
@@ -413,7 +422,10 @@ fn get_device_status_as_wine() {
                 crate::dinput::DIERR_DEVICENOTREG
             );
             let g = write_guid(ctx, &crate::dinput::GUID_SysMouse);
+            let devices = || crate::dinput::lock().devices.len();
+            let before = devices();
             assert_eq!(IDirectInput7::GetDeviceStatus(ctx, di, g), DI_OK);
+            assert_eq!(devices(), before, "no device made to answer");
         },
     );
 }
@@ -481,29 +493,27 @@ fn run_control_panel_as_wine() {
     );
 }
 
-/// dinput7_QueryInterface answers IID_IDirectInputJoyConfig8 in Wine; it is refused here
-/// (E_NOINTERFACE, *out NULL), logged as a faked feature.
+/// QueryInterface(IID_IDirectInputJoyConfig8) on a DirectInput 7 object: E_NOINTERFACE, *out
+/// NULL, as Windows answers (Wine's tests/dinput.c test_QueryInterface, todo_wine_if(i == 2);
+/// Wine hands out its JoyConfig8 interface).
 #[test]
-fn query_interface_joyconfig8_refused_logged() {
+fn query_interface_joyconfig8_refused_as_windows() {
     in_own_process(
         concat!(
             module_path!(),
-            "::query_interface_joyconfig8_refused_logged"
+            "::query_interface_joyconfig8_refused_as_windows"
         ),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
             let di = initialized(ctx);
             let riid = iid(ctx, "IID_IDirectInputJoyConfig8");
-            let what = "IDirectInput7::QueryInterface(IID_IDirectInputJoyConfig8): refused";
-            let before = faked_count(what);
             ctx.memory.write::<u32>(OUT, 0xdead_beef);
             assert_eq!(
                 IDirectInput7::QueryInterface(ctx, di, riid, OUT),
                 DIERR_NOINTERFACE
             );
             assert_eq!(ctx.memory.read::<u32>(OUT), 0);
-            assert_eq!(faked_count(what) - before, 1);
         },
     );
 }
@@ -543,6 +553,13 @@ fn direct_input_create_a_with_the_opt_in() {
                 let want = if out { 0 } else { 0xdead_beef };
                 assert_eq!(ctx.memory.read::<u32>(OUT), want, "row {i}");
             }
+            // DirectInput 3 without an instance: DI_OK on Windows (test_DirectInputCreate rows
+            // with version 0x300; Wine: DIERR_INVALIDPARAM, todo_wine).
+            assert_eq!(
+                crate::dinput::DirectInputCreateA(ctx, 0, 0x300, OUT, 0),
+                DI_OK
+            );
+            assert_ne!(ctx.memory.read::<u32>(OUT), 0);
             // An outer object: DI_OK, *out NULL.
             ctx.memory.write::<u32>(OUT, 0xdead_beef);
             assert_eq!(
