@@ -178,3 +178,42 @@ fn a_file_created_after_its_deletion_is_the_real_one() {
         },
     );
 }
+
+// provenance: clean (expected behaviour: Microsoft's DeleteFile docs, a deleted file is gone,
+// however many times it was made again in between)
+/// Delete, create, delete again: the second delete removes the real file and the overlay's copy
+/// stays hidden (opening it, its attributes and the listing show it gone), also after a reload
+/// of the list.
+#[test]
+fn a_recreated_file_deleted_again_stays_deleted() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_recreated_file_deleted_again_stays_deleted"
+        ),
+        || {
+            let root = tree("redelete", &[], &[("game.sav", b"overlay")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2000, b"Save\\game.sav\0");
+            assert!(DeleteFileA(&mut ctx, Ptr::new(0x2000)));
+            let (h, e) = open(&mut ctx, 0x2000, CreationDisposition::CREATE_NEW);
+            assert!(!h.is_invalid(), "error {e}");
+            assert!(CloseHandle(&mut ctx, h));
+            assert!(root.join("Save/game.sav").exists());
+            assert!(DeleteFileA(&mut ctx, Ptr::new(0x2000)));
+            assert!(!root.join("Save/game.sav").exists());
+            assert!(root.join("ov/Save/game.sav").exists());
+            for reload in [false, true] {
+                if reload {
+                    super::whiteout::reload();
+                }
+                let (h, e) = open(&mut ctx, 0x2000, CreationDisposition::OPEN_EXISTING);
+                assert!(h.is_invalid());
+                assert_eq!(e, 2);
+                assert_eq!(GetFileAttributesA(&mut ctx, Ptr::new(0x2000)), u32::MAX);
+                assert!(!listed("Save\\*").contains(&"game.sav".to_string()));
+            }
+        },
+    );
+}
