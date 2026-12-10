@@ -1647,11 +1647,12 @@ fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: 
         // One current DirectDraw object: a program that makes another while one is alive gets
         // the new one as the current object, and the old one's interfaces keep working for
         // their own calls (Wine's ddraw2 test_multiple_devices creates surfaces on the first
-        // object after making a second) but share the current one's display, cooperative
-        // level and surfaces. Wine keeps each object whole.
+        // object after making a second). What goes through `ddraw_iface` (d3dim's IDirect3D*,
+        // GetDDInterface, GetSurfaceFromDC) is the current object's. Wine keeps each object
+        // whole.
         crate::faked::faked!(
             "ddraw",
-            "a second live DirectDraw object becomes current: the first keeps its interfaces and reference counts but shares the current object's display mode, cooperative level and surfaces"
+            "a second live DirectDraw object becomes current: the first keeps its own interfaces, reference counts and settings, but Direct3D (IDirect3D*, its references and QueryInterface), surfaces' GetDDInterface and GetSurfaceFromDC answer for the current object"
         );
         if old.refs.iter().any(|&r| r != 0) {
             state().replaced.borrow_mut().push(old);
@@ -1900,11 +1901,9 @@ pub fn ddraw_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32) 
         clear(ctx);
         return DD::ERR_INVALIDOBJECT;
     }
-    let have = state()
-        .ddraw
-        .borrow()
-        .as_ref()
-        .map_or(0, |dd| dd.ifaces.at(want));
+    // The interface of the object `this` belongs to (a replaced one's own, not the current
+    // object's: see `create`).
+    let have = state().get_ddraw(this).map_or(0, |dd| dd.ifaces.at(want));
     let addr = if have != 0 {
         have
     } else {
@@ -1912,9 +1911,11 @@ pub fn ddraw_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32) 
             clear(ctx);
             return DD::E_NOINTERFACE;
         };
-        if let Some(dd) = state().ddraw.borrow_mut().as_mut() {
-            dd.ifaces.set(want, addr);
-        }
+        let Some(mut dd) = state().get_ddraw(this) else {
+            clear(ctx);
+            return DD::ERR_INVALIDOBJECT;
+        };
+        dd.ifaces.set(want, addr);
         addr
     };
     ddraw_addref(addr);

@@ -71,8 +71,28 @@ fn first_object_outlives_a_second() {
             assert_eq!(surface(ctx, second), DD::OK);
             assert_eq!(IDirectDraw::AddRef(ctx, first), 2);
             assert_eq!(IDirectDraw::Release(ctx, first), 1);
+            // QueryInterface answers each object's own interface and count.
+            const IID: u32 = 0x2400;
+            const OUT4: u32 = 0x2410;
+            // IID_IDirectDraw4 {9c59509a-39bd-11d1-8c4a-00c04fd930c5}
+            let iid4: [u8; 16] = [
+                0x9a, 0x50, 0x59, 0x9c, 0xbd, 0x39, 0xd1, 0x11, 0x8c, 0x4a, 0x00, 0xc0, 0x4f, 0xd9,
+                0x30, 0xc5,
+            ];
+            assert!(crate::guest::write_bytes(&mut ctx.memory, IID, &iid4));
+            assert_eq!(IDirectDraw::QueryInterface(ctx, first, IID, OUT4), DD::OK);
+            let first4 = ctx.memory.read::<u32>(OUT4);
+            assert_eq!(IDirectDraw::QueryInterface(ctx, second, IID, OUT4), DD::OK);
+            let second4 = ctx.memory.read::<u32>(OUT4);
+            assert_ne!(first4, second4);
+            assert_eq!(IDirectDraw4::Release(ctx, second4), 0);
+            assert_eq!(IDirectDraw4::Release(ctx, first4), 0);
+            assert_eq!(IDirectDraw::AddRef(ctx, first), 2);
+            assert_eq!(IDirectDraw::Release(ctx, first), 1);
             // Releasing the first leaves the second working.
             assert_eq!(IDirectDraw::Release(ctx, first), 0);
+            // (A released object: DDERR_INVALIDOBJECT is our convention; Windows would read
+            // freed memory.)
             assert_eq!(surface(ctx, first), DD::ERR_INVALIDOBJECT);
             assert_eq!(surface(ctx, second), DD::OK);
             assert_eq!(IDirectDraw::Release(ctx, second), 0);

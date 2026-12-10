@@ -605,13 +605,32 @@ pub mod IDirect3D3 {
         desc: u32,
         buffer: u32,
         _flags: u32,
-        _outer: u32,
+        outer: u32,
     ) -> u32 {
         note("IDirect3D3::CreateVertexBuffer");
+        // Wine: dlls/ddraw/ddraw.c d3d3_CreateVertexBuffer: aggregation, then a NULL out or
+        // desc, before anything is made; d3d_vertex_buffer_create: DDERR_OUTOFMEMORY.
+        if outer != 0 {
+            return CLASS_E_NOAGGREGATION;
+        }
+        if buffer == 0 || desc == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
         // D3DVERTEXBUFFERDESC { dwSize, dwCaps, dwFVF, dwNumVertices }.
         let [_, _, fvf, count]: [u32; 4] = ctx.memory.read(desc);
         let (_, stride) = backend::fvf_elements(fvf);
-        let data = heap_alloc(ctx, stride * count);
+        let Some(size) = stride.checked_mul(count) else {
+            return DDERR_OUTOFMEMORY;
+        };
+        let Some(data) = kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, size.max(4))
+        else {
+            return DDERR_OUTOFMEMORY;
+        };
+        if let Some(m) = crate::guest::bytes_mut(&mut ctx.memory, data, size as usize) {
+            m.fill(0);
+        }
         let vb = IDirect3DVertexBuffer::new(ctx);
         lock().vbs.insert(
             vb,

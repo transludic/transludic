@@ -497,7 +497,14 @@ pub mod IDirect3D3 {
         note("IDirect3D3::CreateVertexBuffer");
         let vb = crate::d3d6::IDirect3DVertexBuffer::EXPORTS;
         let vtable = unsafe { *std::ptr::addr_of!(crate::d3d6::IDirect3DVertexBuffer::VTABLE) };
-        if desc != 0 && crate::com::can_make(crate::d3d6::DLL, vtable, vb) {
+        // Wine: d3d3_CreateVertexBuffer: aggregation, then a NULL out or desc, first.
+        if outer != 0 {
+            return CLASS_E_NOAGGREGATION;
+        }
+        if buffer == 0 || desc == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        if crate::com::can_make(crate::d3d6::DLL, vtable, vb) {
             crate::faked::faked!(
                 "d3dim",
                 "IDirect3D3::CreateVertexBuffer on a crate::ddraw object: crate::d3d6's vertex buffer (no caps kept, unlike Wine's)"

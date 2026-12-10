@@ -78,8 +78,10 @@ impl std::fmt::Debug for GUID {
 pub struct State {
     pub ddraw: RefCell<Option<DirectDraw>>,
     /// Earlier DirectDraw objects a later DirectDrawCreate replaced while they were still
-    /// referenced: their interfaces stay callable (get_ddraw, AddRef, Release), the rest of
-    /// the state (display mode, the window, surfaces) is the current object's.
+    /// referenced: their interfaces stay callable with their own settings (get_ddraw, AddRef,
+    /// Release, QueryInterface). What goes through `ddraw_iface` (d3dim's IDirect3D*, a
+    /// surface's GetDDInterface, GetSurfaceFromDC) answers for the current object (faked! in
+    /// `create`).
     pub replaced: RefCell<Vec<DirectDraw>>,
     pub surf: RefCell<HashMap<u32, Rc<RefCell<Surface>>>>,
     pub palette: RefCell<HashMap<u32, Rc<RefCell<Palette>>>>,

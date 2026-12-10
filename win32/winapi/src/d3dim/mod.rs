@@ -56,6 +56,8 @@ mod light;
 mod material;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_vertex_buffer;
 mod texture;
 mod vertex;
 mod viewport;
