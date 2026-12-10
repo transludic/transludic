@@ -441,7 +441,6 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         ));
         if addr == 0 {
             super::set_last_error(ERROR_PROC_NOT_FOUND);
-            note_refused(&name);
             warn_once(format!(
                 "GetProcAddress({hModule:#x}, {name}): no such export"
             ));
@@ -480,7 +479,9 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         } else {
             ERROR_MOD_NOT_FOUND
         });
-        note_refused(&name);
+        if let Some(module) = dll.as_deref() {
+            note_refused(module, &name);
+        }
         warn_once(format!(
             "GetProcAddress({hModule:#x}, {name}): not supported, returning null"
         ));
@@ -496,13 +497,34 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
 /// that a #[test] names is a tested refusal, not a missing function.
 pub const REFUSED_PROCS: &[&str] = &["DirectDrawCreate", "DirectDrawEnumerateA", "DirectInputCreateA"];
 
-/// Log a lookup of a REFUSED_PROCS name (one that found nothing).
-pub fn note_refused(name: &str) {
-    if REFUSED_PROCS.contains(&name) {
-        crate::faked::faked!(
+/// Log a lookup of a REFUSED_PROCS name in its own builtin module (ddraw's DirectDraw
+/// factories, dinput's DirectInputCreateA) that found nothing: one soft site per name
+/// ("missing-export": the program checks for NULL and goes on, so strict mode doesn't fail
+/// it), logged at its first lookup. A guest PE module, a handle that isn't a module, or
+/// another module asking for these names isn't this refusal.
+pub fn note_refused(module: &str, name: &str) {
+    if !REFUSED_PROCS.contains(&name) {
+        return;
+    }
+    let module = module.to_ascii_lowercase();
+    let module = module.strip_suffix(".dll").unwrap_or(&module);
+    match (module, name) {
+        ("ddraw", "DirectDrawCreate") => crate::faked::faked!(
+            kind: "missing-export",
             "kernel32",
-            "GetProcAddress of DirectDrawCreate, DirectDrawEnumerateA or DirectInputCreateA where the layout has no dynamic ddraw/dinput exports: NULL (the program does without them)"
-        );
+            "GetProcAddress(ddraw, DirectDrawCreate) where the layout has no dynamic ddraw exports: NULL (the program does without it)"
+        ),
+        ("ddraw", "DirectDrawEnumerateA") => crate::faked::faked!(
+            kind: "missing-export",
+            "kernel32",
+            "GetProcAddress(ddraw, DirectDrawEnumerateA) where the layout has no dynamic ddraw exports: NULL (the program does without it)"
+        ),
+        ("dinput", "DirectInputCreateA") => crate::faked::faked!(
+            kind: "missing-export",
+            "kernel32",
+            "GetProcAddress(dinput, DirectInputCreateA) where the layout has no dynamic dinput exports: NULL (the program does without it)"
+        ),
+        _ => {}
     }
 }
 
@@ -575,9 +597,12 @@ mod lookup_tests {
         );
     }
 
-    /// The REFUSED_PROCS refusals: GetProcAddress of DirectDrawCreate, DirectDrawEnumerateA and
-    /// DirectInputCreateA with no dynamic ddraw/dinput exports is NULL with ERROR_PROC_NOT_FOUND
-    /// (Wine's testGetProcAddress_Wrong for a missing name), and each is logged as faked.
+    /// The REFUSED_PROCS refusals: GetProcAddress of DirectDrawCreate and DirectDrawEnumerateA
+    /// in the builtin ddraw module, and DirectInputCreateA in dinput, with no dynamic exports
+    /// there, is NULL with ERROR_PROC_NOT_FOUND (Wine's testGetProcAddress_Wrong for a missing
+    /// name). Each name is its own soft site ("missing-export": strict mode doesn't fail it),
+    /// logged once however often it is looked up; the same names asked of the exe, of another
+    /// module or of a handle that isn't a module are no such refusal.
     #[test]
     fn refused_procs_are_null_and_logged() {
         crate::test_util::in_own_process(
@@ -587,29 +612,49 @@ mod lookup_tests {
                 ctx.memory = runtime::Memory::leak_new(0x3_0000);
                 ctx.memory.null_page = false;
                 crate::kernel32::init_state(0x40_0000, 0..0);
-                let hits = || {
-                    crate::faked::snapshot()
-                        .into_iter()
-                        .filter(|(_, area, what, _)| {
-                            *area == "kernel32" && what.starts_with("GetProcAddress of DirectDrawCreate")
-                        })
-                        .map(|(_, _, _, n)| n)
-                        .sum::<u64>()
+                let (ddraw, dinput, dsound) = {
+                    let mut k = lock();
+                    k.dlls.register_module("ddraw");
+                    k.dlls.register_module("dinput");
+                    k.dlls.register_module("dsound");
+                    (
+                        k.dlls.load_library("ddraw.dll"),
+                        k.dlls.load_library("dinput.dll"),
+                        k.dlls.load_library("dsound.dll"),
+                    )
                 };
-                for (i, name) in ["DirectDrawCreate", "DirectDrawEnumerateA", "DirectInputCreateA"]
-                    .into_iter()
-                    .enumerate()
-                {
+                assert!(ddraw != 0 && dinput != 0 && dsound != 0);
+                let site = |name: &str| {
+                    crate::faked::snapshot().into_iter().find(|(_, area, what, _)| {
+                        *area == "kernel32"
+                            && what.starts_with("GetProcAddress(")
+                            && what.contains(&format!(", {name})"))
+                    })
+                };
+                let cases = [
+                    (ddraw, "DirectDrawCreate"),
+                    (ddraw, "DirectDrawEnumerateA"),
+                    (dinput, "DirectInputCreateA"),
+                ];
+                for (i, (module, name)) in cases.into_iter().enumerate() {
                     assert!(REFUSED_PROCS.contains(&name));
                     let at = 0x2_0000 + 0x100 * i as u32;
                     for (j, b) in name.bytes().chain([0]).enumerate() {
                         ctx.memory.write::<u8>(at + j as u32, b);
                     }
-                    let before = hits();
-                    super::super::set_last_error(0);
-                    assert_eq!(GetProcAddress(&mut ctx, 0, Ptr::new(at)), 0, "{name}");
-                    assert_eq!(super::super::last_error(), ERROR_PROC_NOT_FOUND);
-                    assert_eq!(hits(), before + 1, "{name} logged");
+                    // Not a refusal: the exe, another builtin module, a handle that isn't one.
+                    for other in [0, dsound, 0x7777_0000] {
+                        assert_eq!(GetProcAddress(&mut ctx, other, Ptr::new(at)), 0, "{name}");
+                    }
+                    assert!(site(name).is_none(), "{name} logged for another module");
+                    for _ in 0..3 {
+                        super::super::set_last_error(0);
+                        assert_eq!(GetProcAddress(&mut ctx, module, Ptr::new(at)), 0, "{name}");
+                        assert_eq!(super::super::last_error(), ERROR_PROC_NOT_FOUND);
+                    }
+                    let (kind, _, _, n) = site(name).unwrap_or_else(|| panic!("{name} not logged"));
+                    assert_eq!(kind, "missing-export", "{name}: a soft kind");
+                    assert_eq!(n, 3, "{name}: its own site, every lookup counted");
                 }
             },
         );
