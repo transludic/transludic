@@ -253,3 +253,89 @@ fn is_dialog_message_tab_on_non_dialog() {
         },
     );
 }
+
+/// The navigation keys a window doesn't want are the dialog's, neither translated nor
+/// dispatched (Wine: IsDialogMessageW): Escape sends WM_COMMAND(IDCANCEL); Enter the
+/// DM_GETDEFID id's WM_COMMAND (a dialog's default id; IDOK for a window answering 0), or
+/// nothing when that control is disabled; an arrow WM_NEXTDLGCTL(NULL, TRUE); Tab on a dialog
+/// WM_NEXTDLGCTL(Shift, FALSE).
+#[test]
+fn is_dialog_message_navigation_commands() {
+    in_own_process(
+        concat!(module_path!(), "::is_dialog_message_navigation_commands"),
+        || {
+            const WM_COMMAND: u32 = 0x0111;
+            const WM_NEXTDLGCTL: u32 = 0x0028;
+            const DM_GETDEFID: u32 = 0x0400;
+            const DM_SETDEFID: u32 = 0x0401;
+            let mut e = env();
+            let ctx = &mut e.ctx;
+            let w = window(ctx);
+            let log = e.calls.clone();
+            let calls = |_: &()| log.borrow().clone();
+
+            log.borrow_mut().clear();
+            assert!(key(ctx, w, w, WM_KEYDOWN, 0x1b, 0x01));
+            assert!(calls(&()).contains(&(WM_COMMAND, 2)), "{:x?}", calls(&()));
+            assert!(
+                !calls(&()).contains(&(WM_KEYDOWN, 0x1b)),
+                "Escape dispatched"
+            );
+
+            log.borrow_mut().clear();
+            assert!(key(ctx, w, w, WM_KEYDOWN, 0x0d, 0x1c));
+            assert!(calls(&()).contains(&(DM_GETDEFID, 0)));
+            assert!(calls(&()).contains(&(WM_COMMAND, 1)), "{:x?}", calls(&()));
+            assert!(
+                !calls(&()).contains(&(WM_KEYDOWN, 0x0d)),
+                "Enter dispatched"
+            );
+
+            let dlg = create_dialog(ctx, 0, CALLBACK_4, 0, false, Some(7));
+            log.borrow_mut().clear();
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x0d, 0x1c));
+            assert!(calls(&()).contains(&(WM_COMMAND, 7)), "{:x?}", calls(&()));
+
+            log.borrow_mut().clear();
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x28, 0x50));
+            assert!(
+                calls(&()).contains(&(WM_NEXTDLGCTL, 0)),
+                "{:x?}",
+                calls(&())
+            );
+            log.borrow_mut().clear();
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x09, 0x0f));
+            assert!(
+                calls(&()).contains(&(WM_NEXTDLGCTL, 0)),
+                "{:x?}",
+                calls(&())
+            );
+
+            // The default id's control disabled: Enter sends nothing.
+            let ctl = CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(STR),
+                Ptr::new(0),
+                0x4800_0000, // WS_CHILD | WS_DISABLED
+                0,
+                0,
+                CW::from_abi(4),
+                CW::from_abi(4),
+                dlg,
+                9,
+                0x40_0000,
+                Ptr::new(0),
+            );
+            assert!(!ctl.is_null());
+            SendMessageA(ctx, dlg, DM_SETDEFID, 9, 0);
+            log.borrow_mut().clear();
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x0d, 0x1c));
+            assert!(
+                !calls(&()).iter().any(|c| c.0 == WM_COMMAND),
+                "{:x?}",
+                calls(&())
+            );
+        },
+    );
+}

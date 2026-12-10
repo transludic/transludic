@@ -1531,12 +1531,12 @@ fn host_window_gone(ctx: &mut Context, hwnd: u32) {
     }
 }
 
-/// Whether `hwnd` has a child GetNextDlgTabItem could move to: visible, enabled, WS_TABSTOP
+/// The first child of `hwnd` GetNextDlgTabItem could move to: visible, enabled, WS_TABSTOP
 /// (Wine: dlls/user32/dialog.c DIALOG_GetNextTabItem; here only direct children, not those of
 /// a WS_EX_CONTROLPARENT child).
-pub(crate) fn has_tab_stop_child(hwnd: u32) -> bool {
+pub(crate) fn first_tab_stop_child(hwnd: u32) -> Option<u32> {
     const WS_TABSTOP: u32 = 0x0001_0000;
-    children(hwnd).into_iter().any(|c| {
+    children(hwnd).into_iter().find(|&c| {
         let style = style_of(c);
         style & WS_TABSTOP != 0 && style & WS_VISIBLE != 0 && style & WS_DISABLED == 0
     })

@@ -612,13 +612,13 @@ pub fn DefDlgProcW(ctx: &mut Context, hDlg: HWND, Msg: u32, wParam: u32, lParam:
 /// Wine: dlls/user32/dialog.c IsDialogMessageW: FALSE for a message not for the dialog or one
 /// of its descendants. A WM_KEYDOWN asks the window WM_GETDLGCODE first: a navigation key it
 /// doesn't want (Tab without DLGC_WANTTAB, an arrow without DLGC_WANTARROWS, Enter, Escape,
-/// Cancel, Execute; none with DLGC_WANTMESSAGE) is the dialog's. Tab on a window that isn't a
-/// dialog and has no tab stop to move to is FALSE (the caller translates and dispatches it).
+/// Cancel, Execute; none with DLGC_WANTMESSAGE) is the dialog's (dialog_key, which can say
+/// FALSE for Tab).
 /// Everything else is translated (TranslateMessage: a loop that hands every message to
-/// IsDialogMessage gets its WM_CHAR from it, issue 1163) and dispatched, TRUE. The navigation
-/// itself (WM_NEXTDLGCTL, IDOK/IDCANCEL, the focus move) isn't done: a key the dialog's is
-/// dispatched untranslated instead (faked; gdifix-dlg). Strict import gate (StarCraft): it was
-/// unimplemented.
+/// IsDialogMessage gets its WM_CHAR from it, issue 1163) and dispatched, TRUE. A key the
+/// dialog's is handled by dialog_key and neither translated nor dispatched (issue 1173).
+/// Mnemonics and the MSGF_DIALOGBOX hook aren't done (faked). Strict import gate (StarCraft):
+/// it was unimplemented.
 #[win32_derive::dllexport]
 pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -> bool {
     const WM_KEYDOWN: u32 = 0x0100;
@@ -653,9 +653,8 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
     }
     crate::faked::faked!(
         "user32",
-        "IsDialogMessage: no dialog navigation (a Tab, arrow, Enter, Escape the window doesn't want is dispatched untranslated instead of WM_NEXTDLGCTL/IDOK/IDCANCEL; no focus move, EM_SETSEL or radio-group arrows), no mnemonics (DIALOG_IsAccelerator, WM_GETDLGCODE on WM_CHAR), no MSGF_DIALOGBOX hook; a dialog is a window with dialog info (DS_CONTROL children not walked up to their dialog) (gdifix-dlg)"
+        "IsDialogMessage: no mnemonics (DIALOG_IsAccelerator, WM_GETDLGCODE on WM_CHAR), no MSGF_DIALOGBOX hook; DS_CONTROL children not walked up to their dialog"
     );
-    let mut translate = true;
     if message == WM_KEYDOWN {
         // Wine: IsDialogMessageW sends WM_GETDLGCODE to msg->hwnd on every WM_KEYDOWN
         // (send_to_window: the legacy host window's procedure too).
@@ -671,29 +670,105 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
                 VK_CANCEL | VK_ESCAPE | VK_RETURN | VK_EXECUTE => true,
                 _ => false,
             };
-        if dialogs && wparam == VK_TAB && !has_info(dlg) {
-            // Wine: not a dialog: GetNextDlgTabItem(hDlg, the focus unless it's hDlg, Shift).
-            // A focus window elsewhere is its own answer (DIALOG_GetNextTabItem's
-            // `retWnd ? retWnd : hwndCtrl`); with none, Shift+Tab is NULL and Tab the first
-            // tab stop. NULL: FALSE, the key the caller's.
-            let focus = super::GetFocus(ctx).to_raw();
-            let shift = super::GetKeyState(ctx, 0x10) as u16 & 0x8000 != 0; // VK_SHIFT
-            let next = if focus != 0 && focus != dlg {
-                true
-            } else {
-                !shift && super::wnd::has_tab_stop_child(dlg)
-            };
-            if !next {
-                return false;
-            }
+        if dialogs {
+            return dialog_key(ctx, dlg, wparam);
         }
-        translate = !dialogs;
     }
-    if translate {
-        super::TranslateMessage(ctx, Ptr::new(lpMsg.addr));
-    }
+    super::TranslateMessage(ctx, Ptr::new(lpMsg.addr));
     super::DispatchMessageA(ctx, lpMsg);
     true
+}
+
+/// IsDialogMessage's navigation key `vk` the window didn't want, for dialog `dlg`
+/// (Wine: dlls/user32/dialog.c IsDialogMessageW's VK_ cases): neither translated nor
+/// dispatched; the result is IsDialogMessage's.
+/// - Tab: a dialog gets WM_NEXTDLGCTL(Shift, 0); another window moves the focus to
+///   GetNextDlgTabItem's (the focus window elsewhere, else the first tab stop; Shift+Tab from
+///   none is NULL), FALSE when there's none.
+/// - An arrow: WM_NEXTDLGCTL(GetNextDlgGroupItem's, TRUE): no group item here (NULL, faked).
+/// - Escape, Cancel: WM_COMMAND(IDCANCEL, GetDlgItem(IDCANCEL)).
+/// - Enter, Execute: the focus child's BN_CLICKED when it's the default push button, else
+///   DM_GETDEFID's id (when that control is missing or enabled), else IDOK.
+fn dialog_key(ctx: &mut Context, dlg: u32, vk: u32) -> bool {
+    const WM_GETDLGCODE: u32 = 0x0087;
+    const WM_NEXTDLGCTL: u32 = 0x0028;
+    const WM_COMMAND: u32 = 0x0111;
+    const DM_GETDEFID: u32 = 0x0400;
+    const DC_HASDEFID: u32 = 0x534b;
+    const DLGC_DEFPUSHBUTTON: u32 = 0x0010;
+    const VK_TAB: u32 = 0x09;
+    const VK_RETURN: u32 = 0x0d;
+    const VK_EXECUTE: u32 = 0x2b;
+    const IDCANCEL: u32 = 2;
+    let send = super::wnd::send_to_window;
+    match vk {
+        VK_TAB => {
+            let shift = super::GetKeyState(ctx, 0x10) as u16 & 0x8000; // VK_SHIFT
+            if has_info(dlg) {
+                send(ctx, dlg, WM_NEXTDLGCTL, u32::from(shift), 0);
+                return true;
+            }
+            // Wine: GetNextDlgTabItem(hDlg, the focus unless it's hDlg, Shift): a focus window
+            // elsewhere is its own answer (DIALOG_GetNextTabItem's `retWnd ? retWnd :
+            // hwndCtrl`); from none, Shift+Tab is NULL and Tab the first tab stop.
+            let focus = super::GetFocus(ctx).to_raw();
+            let next = if focus != 0 && focus != dlg {
+                Some(focus)
+            } else if shift != 0 {
+                None
+            } else {
+                super::wnd::first_tab_stop_child(dlg)
+            };
+            let Some(next) = next else {
+                return false;
+            };
+            crate::faked::faked!(
+                "user32",
+                "IsDialogMessage: Tab on a window that isn't a dialog moves to the first tab stop or keeps the focus (GetNextDlgTabItem's walk and EM_SETSEL not done)"
+            );
+            super::SetFocus(ctx, HWND::from_raw(next));
+            true
+        }
+        0x25..=0x28 => {
+            // VK_LEFT..=VK_DOWN.
+            crate::faked::faked!(
+                "user32",
+                "IsDialogMessage: an arrow finds no group item (GetNextDlgGroupItem, radio buttons): WM_NEXTDLGCTL(NULL, TRUE)"
+            );
+            send(ctx, dlg, WM_NEXTDLGCTL, 0, 1);
+            true
+        }
+        VK_RETURN | VK_EXECUTE => {
+            let focus = super::GetFocus(ctx);
+            let id = if super::IsChild(ctx, HWND::from_raw(dlg), focus)
+                && send(ctx, focus.to_raw(), WM_GETDLGCODE, 0, 0) & DLGC_DEFPUSHBUTTON != 0
+            {
+                Some((super::GetDlgCtrlID(ctx, focus) as u32 & 0xffff, focus))
+            } else {
+                let dw = send(ctx, dlg, DM_GETDEFID, 0, 0);
+                if dw >> 16 == DC_HASDEFID {
+                    // (DIALOG_IdToHwnd: the control with that id, any depth; here a child.)
+                    let def = super::GetDlgItem(ctx, HWND::from_raw(dlg), (dw & 0xffff) as i32);
+                    (def.is_null() || super::IsWindowEnabled(ctx, def))
+                        .then_some((dw & 0xffff, def))
+                } else {
+                    let ok = super::GetDlgItem(ctx, HWND::from_raw(dlg), IDOK as i32);
+                    Some((IDOK, ok))
+                }
+            };
+            // MAKEWPARAM(id, BN_CLICKED (0)).
+            if let Some((id, from)) = id {
+                send(ctx, dlg, WM_COMMAND, id, from.to_raw());
+            }
+            true
+        }
+        _ => {
+            // VK_ESCAPE, VK_CANCEL.
+            let cancel = super::GetDlgItem(ctx, HWND::from_raw(dlg), IDCANCEL as i32);
+            send(ctx, dlg, WM_COMMAND, IDCANCEL, cancel.to_raw());
+            true
+        }
+    }
 }
 
 // Wine: dlls/user32/dialog.c IsDlgButtonChecked (through GetDlgItem's control: none here, no_dialog_controls)
