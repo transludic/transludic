@@ -696,7 +696,7 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
                 _ => false,
             };
         if dialogs {
-            return dialog_key(ctx, dlg, wparam);
+            return dialog_key(ctx, dlg, hwnd, wparam);
         }
     }
     super::TranslateMessage(ctx, Ptr::new(lpMsg.addr));
@@ -714,7 +714,7 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
 /// - Escape, Cancel: WM_COMMAND(IDCANCEL, GetDlgItem(IDCANCEL)).
 /// - Enter, Execute: the focus child's BN_CLICKED when it's the default push button, else
 ///   DM_GETDEFID's id (when that control is missing or enabled), else IDOK.
-fn dialog_key(ctx: &mut Context, dlg: u32, vk: u32) -> bool {
+fn dialog_key(ctx: &mut Context, dlg: u32, hwnd: u32, vk: u32) -> bool {
     const WM_GETDLGCODE: u32 = 0x0087;
     const WM_NEXTDLGCTL: u32 = 0x0028;
     const WM_COMMAND: u32 = 0x0111;
@@ -733,34 +733,44 @@ fn dialog_key(ctx: &mut Context, dlg: u32, vk: u32) -> bool {
                 send(ctx, dlg, WM_NEXTDLGCTL, u32::from(shift), 0);
                 return true;
             }
-            // Wine: GetNextDlgTabItem(hDlg, the focus unless it's hDlg, Shift): a focus window
-            // elsewhere is its own answer (DIALOG_GetNextTabItem's `retWnd ? retWnd :
-            // hwndCtrl`); from none, Shift+Tab is NULL and Tab the first tab stop.
+            // Wine: GetNextDlgTabItem(hDlg, the focus unless it's hDlg, Shift)
+            // (DIALOG_GetNextTabItem): from a child, the next tab stop after it (before it
+            // with Shift), wrapping; from a focus outside hDlg, the first (last) tab stop; from
+            // none, Shift+Tab is NULL and Tab the first tab stop; with no tab stop, the focus
+            // window itself (`retWnd ? retWnd : hwndCtrl`). NULL: FALSE.
             let focus = super::GetFocus(ctx).to_raw();
             let next = if focus != 0 && focus != dlg {
-                Some(focus)
+                super::wnd::next_tab_stop(dlg, Some(focus), shift != 0).or(Some(focus))
             } else if shift != 0 {
                 None
             } else {
-                super::wnd::first_tab_stop_child(dlg)
+                super::wnd::next_tab_stop(dlg, None, false)
             };
             let Some(next) = next else {
                 return false;
             };
             crate::faked::faked!(
                 "user32",
-                "IsDialogMessage: Tab on a window that isn't a dialog moves to the first tab stop or keeps the focus (GetNextDlgTabItem's walk and EM_SETSEL not done)"
+                "IsDialogMessage: Tab on a window that isn't a dialog walks only its direct children (not WS_EX_CONTROLPARENT ones); no WM_GETDLGCODE/EM_SETSEL on the next control, no DIALOG_FixChildrenOnChangeFocus"
             );
             super::SetFocus(ctx, HWND::from_raw(next));
             true
         }
         0x25..=0x28 => {
             // VK_LEFT..=VK_DOWN.
+            // Wine: WM_NEXTDLGCTL(GetNextDlgGroupItem(hDlg, msg->hwnd, ...), TRUE). The group
+            // walk isn't done: the control itself (GetNextDlgGroupItem returns at least it),
+            // NULL for hDlg itself; no radio-button check (BM_CLICK).
             crate::faked::faked!(
                 "user32",
-                "IsDialogMessage: an arrow finds no group item (GetNextDlgGroupItem, radio buttons): WM_NEXTDLGCTL(NULL, TRUE)"
+                "IsDialogMessage: an arrow sends WM_NEXTDLGCTL(the control itself, TRUE): no GetNextDlgGroupItem walk, no radio-button BM_CLICK"
             );
-            send(ctx, dlg, WM_NEXTDLGCTL, 0, 1);
+            let ctl = if super::IsChild(ctx, HWND::from_raw(dlg), HWND::from_raw(hwnd)) {
+                hwnd
+            } else {
+                0
+            };
+            send(ctx, dlg, WM_NEXTDLGCTL, ctl, 1);
             true
         }
         VK_RETURN | VK_EXECUTE => {
@@ -772,7 +782,12 @@ fn dialog_key(ctx: &mut Context, dlg: u32, vk: u32) -> bool {
             } else {
                 let dw = send(ctx, dlg, DM_GETDEFID, 0, 0);
                 if dw >> 16 == DC_HASDEFID {
-                    // (DIALOG_IdToHwnd: the control with that id, any depth; here a child.)
+                    // (DIALOG_IdToHwnd: the control with that id, any depth; here a direct
+                    // child.)
+                    crate::faked::faked!(
+                        "user32",
+                        "IsDialogMessage: Enter finds the default id's control among direct children only (DIALOG_IdToHwnd searches every level)"
+                    );
                     let def = super::GetDlgItem(ctx, HWND::from_raw(dlg), (dw & 0xffff) as i32);
                     (def.is_null() || super::IsWindowEnabled(ctx, def))
                         .then_some((dw & 0xffff, def))

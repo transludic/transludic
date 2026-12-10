@@ -1594,12 +1594,22 @@ fn host_window_gone(ctx: &mut Context, hwnd: u32) {
     }
 }
 
-/// The first child of `hwnd` GetNextDlgTabItem could move to: visible, enabled, WS_TABSTOP
-/// (Wine: dlls/user32/dialog.c DIALOG_GetNextTabItem; here only direct children, not those of
-/// a WS_EX_CONTROLPARENT child).
-pub(crate) fn first_tab_stop_child(hwnd: u32) -> Option<u32> {
+/// GetNextDlgTabItem's walk over `dlg`'s direct children (Wine: dlls/user32/dialog.c
+/// DIALOG_GetNextTabItem, without descending into WS_EX_CONTROLPARENT children): the
+/// visible, enabled WS_TABSTOP child after `from` in z-order (before it when `prev`), wrapping
+/// around (and possibly `from` itself); from None or a window that isn't a direct child, the
+/// first (last when `prev`). None when there's no tab stop.
+pub(crate) fn next_tab_stop(dlg: u32, from: Option<u32>, prev: bool) -> Option<u32> {
     const WS_TABSTOP: u32 = 0x0001_0000;
-    children(hwnd).into_iter().find(|&c| {
+    let mut kids = children(dlg);
+    if prev {
+        kids.reverse();
+    }
+    let start = from
+        .and_then(|f| kids.iter().position(|&c| c == f))
+        .map_or(0, |i| i.saturating_add(1));
+    let (after, before) = kids.split_at(start.min(kids.len()));
+    before.iter().chain(after).copied().find(|&c| {
         let style = style_of(c);
         style & WS_TABSTOP != 0 && style & WS_VISIBLE != 0 && style & WS_DISABLED == 0
     })

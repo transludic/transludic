@@ -28,6 +28,8 @@ struct Env {
     calls: Rc<std::cell::RefCell<Vec<(u32, u32)>>>,
     /// What the window procedure answers WM_GETDLGCODE.
     dlg_code: Rc<Cell<u32>>,
+    /// (message, wParam, lParam) of every call of the window procedure.
+    full: Rc<std::cell::RefCell<Vec<(u32, u32, u32)>>>,
 }
 
 fn env() -> Env {
@@ -36,10 +38,12 @@ fn env() -> Env {
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
     let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
     let dlg_code = Rc::new(Cell::new(0));
-    let (c2, d2) = (calls.clone(), dlg_code.clone());
+    let full = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (c2, d2, f2) = (calls.clone(), dlg_code.clone(), full.clone());
     ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
             c2.borrow_mut().push((a[1], a[2]));
+            f2.borrow_mut().push((a[1], a[2], a[3]));
             if a[1] == WM_GETDLGCODE {
                 ctx.cpu.regs.eax = d2.get();
                 return;
@@ -56,6 +60,7 @@ fn env() -> Env {
         ctx,
         calls,
         dlg_code,
+        full,
     }
 }
 
@@ -336,6 +341,92 @@ fn is_dialog_message_navigation_commands() {
                 "{:x?}",
                 calls(&())
             );
+        },
+    );
+}
+
+/// Shift down (true) or up, as GetKeyState sees it.
+fn shift(down: bool) {
+    let message = if down { WM_KEYDOWN } else { 0x0101 }; // WM_KEYUP
+    state()
+        .input
+        .borrow_mut()
+        .retrieved(message, 0x10, 0x002a_0001);
+}
+
+/// The messages' lParams (Wine: IsDialogMessageW): Tab on a dialog is WM_NEXTDLGCTL(Shift's
+/// 0x8000 or 0, FALSE), an arrow WM_NEXTDLGCTL(the control, TRUE) (NULL for the dialog
+/// itself), Escape WM_COMMAND(IDCANCEL, GetDlgItem(IDCANCEL)), Enter WM_COMMAND(the default
+/// id, its control or NULL).
+#[test]
+fn is_dialog_message_navigation_lparams() {
+    in_own_process(
+        concat!(module_path!(), "::is_dialog_message_navigation_lparams"),
+        || {
+            const WM_COMMAND: u32 = 0x0111;
+            const WM_NEXTDLGCTL: u32 = 0x0028;
+            let mut e = env();
+            let ctx = &mut e.ctx;
+            let log = e.full.clone();
+            let dlg = create_dialog(ctx, 0, CALLBACK_4, 0, false, Some(7));
+            let ctl = child(ctx, dlg, 0x1001_0000); // WS_VISIBLE | WS_TABSTOP
+            let sent = |m: u32| -> Vec<(u32, u32)> {
+                log.borrow()
+                    .iter()
+                    .filter(|c| c.0 == m)
+                    .map(|c| (c.1, c.2))
+                    .collect()
+            };
+
+            log.borrow_mut().clear();
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x09, 0x0f));
+            shift(true);
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x09, 0x0f));
+            shift(false);
+            assert_eq!(sent(WM_NEXTDLGCTL), [(0, 0), (0x8000, 0)]);
+
+            log.borrow_mut().clear();
+            assert!(key(ctx, dlg, ctl, WM_KEYDOWN, 0x28, 0x50));
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x26, 0x48));
+            assert_eq!(sent(WM_NEXTDLGCTL), [(ctl.to_raw(), 1), (0, 1)]);
+
+            log.borrow_mut().clear();
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x1b, 0x01));
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x0d, 0x1c));
+            assert_eq!(sent(WM_COMMAND), [(2, 0), (7, 0)]);
+        },
+    );
+}
+
+/// Tab on a window that isn't a dialog walks its tab stops as Wine's DIALOG_GetNextTabItem:
+/// from A to the next one, B; from the last, around to the first; Shift+Tab backwards,
+/// wrapping; from a focus outside the window, the first tab stop.
+#[test]
+fn is_dialog_message_tab_walk() {
+    in_own_process(
+        concat!(module_path!(), "::is_dialog_message_tab_walk"),
+        || {
+            let mut e = env();
+            let ctx = &mut e.ctx;
+            let w = window(ctx);
+            let a = child(ctx, w, 0x1001_0000);
+            child(ctx, w, 0x1000_0000); // not a tab stop
+            let b = child(ctx, w, 0x1001_0000);
+            let other = window(ctx);
+            let tab = |ctx: &mut Context| key(ctx, w, w, WM_KEYDOWN, 0x09, 0x0f);
+
+            SetFocus(ctx, a);
+            assert!(tab(ctx));
+            assert_eq!(GetFocus(ctx), b, "A to B");
+            assert!(tab(ctx));
+            assert_eq!(GetFocus(ctx), a, "B around to A");
+            shift(true);
+            assert!(tab(ctx));
+            assert_eq!(GetFocus(ctx), b, "Shift: A back around to B");
+            shift(false);
+            SetFocus(ctx, other);
+            assert!(tab(ctx));
+            assert_eq!(GetFocus(ctx), a, "from outside: the first");
         },
     );
 }
