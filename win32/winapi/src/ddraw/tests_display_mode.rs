@@ -220,6 +220,13 @@ fn same_size_other_format_is_wrongmode() {
             assert_eq!(crate::gdi32::GetDIBColorTable(ctx, hdc, 1, 1, 0x3400), 1);
             // RGBQUAD: blue, green, red, reserved.
             assert_eq!(ctx.memory.read::<[u8; 4]>(0x3400), [0, 0, 0xff, 0]);
+            // Its bitmap is a DIBSECTION whose biSizeImage is 0 (ddraw1.c test_getdc; Wine:
+            // NtGdiDdDDICreateDCFromMemory).
+            let bitmap = crate::gdi32::GetCurrentObject(ctx, hdc, 7); // OBJ_BITMAP
+            ctx.memory[0x3500..][..84].fill(0xcc);
+            assert_eq!(crate::gdi32::GetObjectA(ctx, bitmap, 84, 0x3500), 84);
+            assert_eq!(ctx.memory.read::<u32>(0x3500 + 24), 40); // biSize
+            assert_eq!(ctx.memory.read::<u32>(0x3500 + 24 + 20), 0); // biSizeImage
             assert_eq!(IDirectDrawSurface::ReleaseDC(ctx, tex, dc), DD::OK);
 
             assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 32), DD::OK);

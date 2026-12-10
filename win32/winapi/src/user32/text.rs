@@ -941,6 +941,7 @@ mod tests {
             bgrx: true,
             masks: crate::bitmap_format::MASKS_555,
             dib: true,
+            from_memory: false,
         };
         guest::bytes_mut(&mut ctx.memory, PIXELS, (w * h * 4) as usize)
             .unwrap()

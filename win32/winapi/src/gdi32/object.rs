@@ -130,7 +130,8 @@ pub(crate) fn bitmap_object(
     v.extend_from_slice(&(bpp as u16).to_le_bytes());
     let bitfields = bpp == 16 && bitmap.masks != crate::bitmap_format::MASKS_555;
     put(&mut v, if bitfields { 3 } else { 0 }); // biCompression: BI_BITFIELDS or BI_RGB
-    put(&mut v, stride.saturating_mul(bitmap.height)); // biSizeImage
+    // biSizeImage (0 for a DC made over memory: Wine NtGdiDdDDICreateDCFromMemory leaves it)
+    put(&mut v, if bitmap.from_memory { 0 } else { stride.saturating_mul(bitmap.height) });
     put(&mut v, 0);
     put(&mut v, 0);
     put(&mut v, bitmap.palette.len() as u32); // biClrUsed
@@ -222,6 +223,7 @@ pub(crate) fn default_bitmap() -> HGDIOBJ {
             bgrx: false,
             masks: crate::bitmap_format::MASKS_555,
             dib: false,
+            from_memory: false,
         };
         let h = gdi32::lock().new_bitmap_handle(bitmap).0;
         stock().insert(h.to_raw());

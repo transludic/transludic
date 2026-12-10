@@ -3471,6 +3471,7 @@ mod tests {
             bgrx: true,
             masks: MASKS_555,
             dib: true,
+            from_memory: false,
         }
     }
 

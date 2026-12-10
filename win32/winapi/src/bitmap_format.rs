@@ -105,6 +105,9 @@ pub struct Bitmap {
     pub masks: [u32; 3],
     /// A DIB section (CreateDIBSection): GetObject describes it as a DIBSECTION, with its bits.
     pub dib: bool,
+    /// A DIB section over memory that isn't GDI's (a DirectDraw surface's DC; Wine:
+    /// win32u/dib.c NtGdiDdDDICreateDCFromMemory): its header's biSizeImage is 0.
+    pub from_memory: bool,
 }
 
 /// BI_RGB's 16-bit layout. Wine: dlls/win32u/dibdrv/dc.c bit_fields_555
@@ -163,6 +166,7 @@ impl Bitmap {
             bgrx: false,
             masks: MASKS_555,
             dib: false,
+            from_memory: false,
         }
     }
 
@@ -267,6 +271,7 @@ impl Bitmap {
             bgrx: true,
             masks: MASKS_555,
             dib: false,
+            from_memory: false,
         };
         Some((bitmap, pixels))
     }
@@ -323,6 +328,7 @@ impl Bitmap {
             bgrx: true,
             masks: MASKS_555,
             dib: false,
+            from_memory: false,
         };
         Some((bitmap, pixels))
     }

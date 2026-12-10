@@ -1367,6 +1367,7 @@ static SURFACE_DCS: std::sync::Mutex<Vec<(u32, gdi32::HDC)>> = std::sync::Mutex:
 fn surface_bitmap(surface: &Surface, pixels: u32) -> gdi32::Bitmap {
     let mut bmp = gdi32::Bitmap::new_simple(surface.width, surface.height, pixels);
     bmp.dib = true;
+    bmp.from_memory = true;
     match surface.bytes_per_pixel {
         1 => {
             bmp.bit_count = 8;
