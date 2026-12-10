@@ -19,6 +19,8 @@ mod resource;
 pub(crate) mod script;
 mod window;
 #[cfg(test)]
+mod tests_thread_quit;
+#[cfg(test)]
 mod wine_tests;
 mod winstation;
 #[cfg(test)]
