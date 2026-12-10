@@ -852,12 +852,12 @@ impl Effect {
             let fp = &self.params[first.param.unwrap()];
             let mut data = fp.data;
             let mut cur_off = off_of(first.table, first.register_index);
-            let mut element_count = 0;
+            let mut element_count: u32 = 0;
             let mut i = index;
             while i < tab.const_set.len() {
                 let cs = &tab.const_set[i];
                 let cp = &self.params[cs.param.unwrap()];
-                let count = off_of(cs.table, cs.register_count * cs.element_count);
+                let count = off_of(cs.table, cs.register_count.saturating_mul(cs.element_count));
                 let start_off = off_of(cs.table, cs.register_index);
                 let same = cs.table == first.table
                     && cur_off == start_off
@@ -874,14 +874,16 @@ impl Effect {
                 if !same {
                     break;
                 }
-                cur_off += count;
-                data += 4 * if cs.direct_copy {
+                cur_off = cur_off.saturating_add(count);
+                data = data.saturating_add(4usize.saturating_mul(if cs.direct_copy {
                     count as usize
                 } else {
-                    (cp.rows * cp.columns * cs.element_count) as usize
-                };
-                element_count += cs.element_count;
-                i += 1;
+                    cp.rows
+                        .saturating_mul(cp.columns)
+                        .saturating_mul(cs.element_count) as usize
+                }));
+                element_count = element_count.saturating_add(cs.element_count);
+                i = i.saturating_add(1);
             }
             if i > index + 1 {
                 let param = &self.params[p];
@@ -905,7 +907,13 @@ impl Effect {
     }
 
     fn parse_preshader(&self, w: &[u32]) -> Result<Preshader, Error> {
-        let magic = *w.first().ok_or_else(|| Error("empty preshader".into()))?;
+        // An empty PRES section (Microsoft's compiler writes one for a shader with no
+        // preshader, a comment of just the fourcc) is no preshader. Wine reaches it as a count
+        // of 1 (its section size counts the fourcc) and finds no CLIT or FXLC after; here the
+        // section's words after the fourcc are none (issue 1142).
+        let Some(&magic) = w.first() else {
+            return Ok(Preshader::default());
+        };
         let mut pres = Preshader::default();
         let (const_count, dconst): (usize, Vec<f64>) =
             match find_comment(&w[1..], u32::from_le_bytes(*b"CLIT")) {
@@ -1054,6 +1062,22 @@ impl Effect {
             || self.tab_dirty(&e.shader_inputs, Some(version))
     }
 
+    /// Up to `n` dwords from `p`'s value on, ending with its top-level parameter's value (for
+    /// the words missing at the end, the callers keep the registers' old values).
+    fn span_words(&self, p: usize, n: u32) -> Vec<u32> {
+        let Some(q) = self.params.get(p) else {
+            return Vec::new();
+        };
+        let Some(top) = self.params.get(q.top.unwrap_or(p)) else {
+            return Vec::new();
+        };
+        let end = top.data.saturating_add(top.bytes as usize);
+        let avail = end.saturating_sub(q.data) >> 2;
+        (0..avail.min(n as usize))
+            .map(|i| self.word(q.data.saturating_add(i.saturating_mul(4))))
+            .collect()
+    }
+
     /// Wine's set_constants: refresh a table's registers from dirty parameters; with `ops`,
     /// also emit the device uploads.
     fn set_constants(
@@ -1071,8 +1095,24 @@ impl Effect {
             }
             let param = &self.params[p];
             let t = set.table;
-            let data = self.words(p);
             let start = off_of(t, set.register_index);
+            // A merged set (merge_const_sets) spans the elements or members after `p`, which lie
+            // contiguously after its value: read them all, as Wine reads on from param->data
+            // (issue 975).
+            let words = if set.direct_copy {
+                off_of(t, set.register_count)
+            } else if set.constant_class == PC_SCALAR || set.constant_class == PC_VECTOR {
+                param
+                    .rows
+                    .max(param.columns)
+                    .saturating_mul(set.element_count)
+            } else {
+                param
+                    .rows
+                    .saturating_mul(param.columns)
+                    .saturating_mul(set.element_count)
+            };
+            let data = self.span_words(p, words);
             if set.direct_copy {
                 let n = off_of(t, set.register_count) as usize;
                 regs.set_data(t, start, &data[..n.min(data.len())], table_type(t));
@@ -1082,12 +1122,14 @@ impl Effect {
             if set.constant_class == PC_SCALAR || set.constant_class == PC_VECTOR {
                 let count = param.rows.max(param.columns);
                 if count >= comps(t) {
-                    let n = (count * set.element_count) as usize;
+                    let n = count.saturating_mul(set.element_count) as usize;
                     regs.set_data(t, start, &data[..n.min(data.len())], pvt);
                 } else {
                     for e in 0..set.element_count {
-                        let s = (e * count) as usize;
-                        let chunk = data.get(s..s + count as usize).unwrap_or(&[]);
+                        // A last element the data covers only in part uploads what there is.
+                        let s = e.saturating_mul(count) as usize;
+                        let rest = data.get(s..).unwrap_or(&[]);
+                        let chunk = rest.get(..count as usize).unwrap_or(rest);
                         regs.set_data(t, start + off_of(t, e), chunk, pvt);
                     }
                 }
@@ -1102,25 +1144,53 @@ impl Effect {
                     (info.major_count * info.major_stride + info.minor_remainder)
                         as usize
                 ];
-                let get = |i: usize| data.get(base + i).copied().unwrap_or(0);
+                // A word past the data (a last element it covers only in part) keeps the
+                // register's old value, as the vector branch does.
+                // (Tracked only for an element the data doesn't cover whole.)
+                let size = out.len();
+                let whole = param.rows.saturating_mul(param.columns) as usize;
+                let partial = data.len() < base.saturating_add(whole);
+                let mut missing = if partial {
+                    vec![false; size]
+                } else {
+                    Vec::new()
+                };
+                let mut get = |i: usize, k: usize| match data.get(base.saturating_add(i)) {
+                    Some(&v) => v,
+                    None => {
+                        if let Some(m) = missing.get_mut(k) {
+                            *m = true;
+                        }
+                        0
+                    }
+                };
                 if info.transpose {
                     let mut i = 0;
                     while i < info.major_count {
                         for j in 0..info.minor {
-                            out[(i * info.major_stride + j) as usize] =
-                                get((i + j * info.major) as usize);
+                            let k = (i * info.major_stride + j) as usize;
+                            let v = get((i + j * info.major) as usize, k);
+                            if let Some(o) = out.get_mut(k) {
+                                *o = v;
+                            }
                         }
                         i += 1;
                     }
                     for j in 0..info.minor_remainder {
-                        out[(i * info.major_stride + j) as usize] =
-                            get((i + j * info.major) as usize);
+                        let k = (i * info.major_stride + j) as usize;
+                        let v = get((i + j * info.major) as usize, k);
+                        if let Some(o) = out.get_mut(k) {
+                            *o = v;
+                        }
                     }
                 } else {
                     for i in 0..info.major_count {
                         for j in 0..info.minor {
-                            out[(i * info.major_stride + j) as usize] =
-                                get((i * info.minor + j) as usize);
+                            let k = (i * info.major_stride + j) as usize;
+                            let v = get((i * info.minor + j) as usize, k);
+                            if let Some(o) = out.get_mut(k) {
+                                *o = v;
+                            }
                         }
                     }
                 }
@@ -1136,13 +1206,13 @@ impl Effect {
                     } else {
                         (k as u32 % info.major_stride) < info.minor
                     };
-                    if !written {
+                    if !written || missing.get(k).copied().unwrap_or(false) {
                         *v = old.get(start_off as usize + k).copied().unwrap_or(0);
                     }
                 }
                 regs.set_data(t, start_off, &out, pvt);
                 start_off += off_of(t, set.register_count);
-                base += (param.rows * param.columns) as usize;
+                base = base.saturating_add(param.rows.saturating_mul(param.columns) as usize);
             }
         }
         tab.update_version = new_version;
@@ -1163,8 +1233,10 @@ impl Effect {
                 };
                 let s = off_of(t, start) as usize;
                 let n = off_of(t, count) as usize;
-                let data = regs.tables[t]
-                    .get(s..s + n)
+                let data = regs
+                    .tables
+                    .get(t)
+                    .and_then(|r| r.get(s..s.saturating_add(n)))
                     .map(|d| d.to_vec())
                     .unwrap_or_default();
                 ops.push(Op::Const(ps, kind, start, data));
@@ -1178,12 +1250,12 @@ impl Effect {
             if !(update_all || dirty) {
                 continue;
             }
-            let n = set.register_count * set.element_count;
+            let n = set.register_count.saturating_mul(set.element_count);
             match &mut cur {
                 Some((t, start, count))
-                    if *t == set.table && *start + *count == set.register_index =>
+                    if *t == set.table && start.saturating_add(*count) == set.register_index =>
                 {
-                    *count += n
+                    *count = count.saturating_add(n)
                 }
                 _ => {
                     flush(&cur, ops);

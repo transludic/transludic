@@ -1,0 +1,65 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"C:\\windows\\system32\\msvcr71.dll" at 7B1D0000: builtin
+export __p__environ: yes
+export __p__wenviron: yes
+export __p___initenv: yes
+export __p___winitenv: yes
+export _get_environ: no
+export _get_wenviron: no
+export _putenv_s: no
+export _wputenv_s: no
+export getenv_s: no
+export _wgetenv_s: no
+export _environ: yes
+export __initenv: yes
+export _wenviron: yes
+export __winitenv: yes
+start: *_environ set, *__initenv set, *__initenv==*_environ 1
+start: __p__environ()==&_environ 1, __p___initenv()==&__initenv 1
+start: *_wenviron NULL, *__winitenv NULL
+start: __p__wenviron()==&_wenviron 1, __p___winitenv()==&__winitenv 1
+__getmainargs: envp==*_environ 1, envp==*__initenv 1, *_wenviron NULL
+_putenv("cat=dog")=0
+after: *__initenv unchanged 1, *_environ moved 1, count +1 1
+after: cat in __initenv 0, last entry is cat 1, *_wenviron NULL
+getenv(cat) inside its entry 1
+__getmainargs after a change: envp==*_environ 1, envp==*__initenv 0
+cat appended 1: __wt_cat=mew
+dog appended 1, cat entry kept 1
+cat replaced in place 1: __wt_cat=purr, dog entry kept 1
+getenv(__wt_cat) inside its entry 1
+cat removed: dog moved down 1, count 1
+dog removed: count 0
+_putenv("=")=-1 _putenv("=dog")=-1 _putenv("noeq")=-1
+_putenv("__wt_none=")=0 (not set before)
+_putenv("__wt_a=b=c")=0 getenv=b=c
+case: getenv(__wt_CaT)=BAR entry=__WT_CAT=BAR
+getenv(__wt_cat) after removal NULL
+getenv("")=NULL getenv("__wt_missing")=NULL
+_putenv(NULL)=-1
+getenv(NULL)=NULL errno=22
+getenv after SetEnvironmentVariableA: NULL
+GetEnvironmentVariableA after _putenv: 4 woof
+GetEnvironmentVariableA after removal: 0
+before a wide call: *_wenviron NULL
+_wputenv(L"__wt_w=dog2")=0
+after: *_wenviron set, *__winitenv set, differ 1
+__winitenv __wt_w=005f 005f 0077 0074 005f 0077 003d 0064 006f 0067 
+_wenviron __wt_w=005f 005f 0077 0074 005f 0077 003d 0064 006f 0067 0032 
+getenv(__wt_w)=dog2
+__wgetmainargs: wenvp==*_wenviron 1, wenvp==*__winitenv 0
+__p__wenviron()==&_wenviron 1
+_wgetenv(__wt_w2)=006e 0061 0072 0072 006f 0077 
+narrow change in _wenviron 1, in __winitenv 0
+narrow removal in _wenviron 0
+wide removal: getenv NULL, _wgetenv NULL
+_wputenv(L"__wt_u=\u263a")=0
+_wgetenv(__wt_u)=263a 
+getenv(__wt_u)=3f 
+_wputenv(L"__wt_\u263a=bark")=0
+_wgetenv(__wt_\u263a)=0062 0061 0072 006b 
+getenv(__wt_?)=62 61 72 6b 
+_wgetenv(__wt_e) of a narrow \xe9=00e9 
+_wputenv(L"=x")=-1 _wputenv(L"noeq")=-1
+_wgetenv(NULL)=NULL errno=22
+done
