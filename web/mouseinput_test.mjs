@@ -54,7 +54,8 @@ let box = { left: 0, top: 0, scale: 1, w: 640, h: 480 };
 globalThis.__stubs = { frameBox: () => box, gameSize: () => [box.w, box.h], holdOrdersOn: () => true, eventAge: () => 0, HOSTED: false };
 let speed;
 class Ev {
-  constructor(type, init = {}) { Object.assign(this, { type, timeStamp: performance.now(), ...init }); }
+  // (An init dictionary's own `type`, as an event passed for one has, isn't the event's type.)
+  constructor(type, init = {}) { Object.assign(this, { timeStamp: performance.now(), ...init, type }); }
   preventDefault() {}
 }
 class PointerEvent extends Ev {
@@ -177,6 +178,39 @@ for (const [search, lockable] of [["", true], ["?nolock", false]]) {
         }
       }
     }
+  }
+}
+
+// A second button while another is held (issue 955): pointer events send it as a pointermove
+// whose `button` names it; it reaches the game as that button's down and up.
+for (const locked of [true, false]) {
+  const mod = await load("");
+  const p = page(mod, { scale: 1, locked, touchLook: false });
+  const at = { clientX: 110.5, clientY: 120.5 };
+  p.canvas.onpointerdown(new PointerEvent("pointerdown", { ...at, button: 0, buttons: 1 }));
+  p.canvas.onpointermove(new PointerEvent("pointermove", { ...at, button: 2, buttons: 3 }));
+  p.canvas.onpointermove(new PointerEvent("pointermove", { ...at, button: 2, buttons: 1 }));
+  p.canvas.onpointerup(new PointerEvent("pointerup", { ...at, button: 0, buttons: 0 }));
+  await new Promise((ok) => setTimeout(ok, 100)); // (a short click's release waits a step)
+  test(`${locked ? "locked" : "not locked"}: right pressed and released while left is held`, () => {
+    const buttons = p.sent().filter((m) => m[0] === 2 || m[0] === 3).map((m) => [m[0], m[3] & 0xffff, m[3] >> 16]);
+    // [down/up, the button (1 left, 4 right), the buttons held after it (host order: 1 left, 4 right)]
+    eq(buttons, [[2, 1, 1], [2, 4, 5], [3, 4, 1], [3, 1, 0]], "button changes sent");
+  });
+}
+
+// A mouse press without pointer lock captures the pointer (issue 956): the release reaches the
+// game wherever the pointer is let go (over the menu button, a touch chip), not stuck down.
+{
+  const mod = await load("?nolock");
+  for (const locked of [false, true]) {
+    test(`a mouse press ${locked ? "under pointer lock doesn't capture" : "without pointer lock captures the pointer"}`, () => {
+      const p = page(mod, { scale: 1, locked, touchLook: false });
+      const captured = [];
+      p.canvas.setPointerCapture = (id) => captured.push(id);
+      p.canvas.onpointerdown(new PointerEvent("pointerdown", { clientX: 50, clientY: 50, button: 0, buttons: 1, pointerId: 7 }));
+      eq(captured, locked ? [] : [7], "captured");
+    });
   }
 }
 

@@ -118,6 +118,16 @@ class MessageQueue implements PadSink {
       debug(e);
       if (e.pointerType === "mouse") {
         this.mouseDownAt = performance.now();
+        // A mouse has no implicit capture: without it the release lands on whatever is under
+        // the pointer by then (the menu button, a touch chip) and the game's button stays down
+        // (issue 956). Under pointer lock every event comes here anyway.
+        if (document.pointerLockElement !== dom) {
+          try {
+            dom.setPointerCapture(e.pointerId);
+          } catch {
+            // (No such pointer any more: nothing to capture.)
+          }
+        }
         if (!NO_LOCK && document.pointerLockElement !== dom) {
           try {
             (dom.requestPointerLock() as any)?.catch?.(() => {});
@@ -347,7 +357,17 @@ class MessageQueue implements PadSink {
     dom.onpointerenter = () => {
       this.fresh = true;
     };
-    dom.onpointermove = other;
+    dom.onpointermove = (e) => {
+      other(e);
+      // A second mouse button pressed or released while another is held comes as a pointermove
+      // whose `button` names it (pointer events send pointerdown/up only for the first down and
+      // the last up): the game gets that button's change, after the motion (issue 955).
+      if (e.pointerType === "mouse" && e.button >= 0) {
+        const down = (e.buttons & (BUTTON_BITS[e.button] ?? 0)) !== 0;
+        if (down) this.mouseDownAt = performance.now();
+        this.enqueue(new PointerEvent(down ? "pointerdown" : "pointerup", e));
+      }
+    };
     dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e), true);
     dom.oncontextmenu = this.discard;
     // The wheel (and two-finger trackpad scrolling) in notches: Deus Ex switches belt items,
@@ -838,6 +858,9 @@ function debug(e: PointerEvent) {
 const SYNC_FAILED = -1;
 
 /** MouseEvent.buttons (1 left, 2 right, 4 middle) as host::MouseButton (1 left, 2 middle, 4 right). */
+/** PointerEvent.buttons' bit for each PointerEvent.button (left, middle, right, back, forward). */
+const BUTTON_BITS = [1, 4, 2, 8, 16];
+
 function hostButtons(b: number): number {
   return (b & 1) | ((b & 4) >> 1) | ((b & 2) << 1);
 }
