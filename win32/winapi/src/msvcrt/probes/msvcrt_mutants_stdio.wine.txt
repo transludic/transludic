@@ -1,5 +1,5 @@
 # wine: wine-12.0-rc1
-# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7A8C0000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7A880000: builtin
 iob stride=32
 iob[0] file=0 flag83=1
 iob[1] file=1 flag83=2
@@ -57,6 +57,7 @@ _findnext=0
 _findclose=0
 _findclose(closed)=0 errno=0
 rename(onto existing)=-1 errno=17
+rename(missing)=-1 errno=2
 _getcwd(buf) ok=1 len<260=1
 _getcwd(NULL,0) same=1 msize-len=1
 _getcwd(NULL,300) same=1 msize=300

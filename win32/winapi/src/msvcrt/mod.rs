@@ -35,6 +35,8 @@ mod locale;
 mod locale_cp1252;
 mod locale_wine;
 mod math;
+#[cfg(test)]
+mod misc_mutant_tests;
 mod ms;
 #[cfg(test)]
 mod ms_tests;

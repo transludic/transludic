@@ -276,6 +276,10 @@ fn lowio_error_paths() {
         let (from, to) = (put(&mut ctx, A, b"m3.txt"), put(&mut ctx, B, b"m4.txt"));
         let r = rename(&mut ctx, from, to);
         wine(&format!("rename(onto existing)={r} errno={}", errno(&mut ctx)));
+        set_errno0(&mut ctx);
+        let (from, to) = (put(&mut ctx, A, b"m_missing.txt"), put(&mut ctx, B, b"m9.txt"));
+        let r = rename(&mut ctx, from, to);
+        wine(&format!("rename(missing)={r} errno={}", errno(&mut ctx)));
 
         // struct _finddata_t at D (attrib, 3 times, size, name[260]).
         let pattern = put(&mut ctx, A, b"m*.txt");
@@ -321,7 +325,7 @@ fn open_osfhandle_binary_not_append() {
 }
 
 /// _getcwd: the NUL lands right after the name in a dirty buffer; with NULL it allocates
-/// max(len + 1, size) bytes (on reused, dirty heap memory).
+/// max(len + 1, size) bytes (on a reused block that held other bytes).
 #[test]
 fn getcwd_terminates_and_sizes() {
     in_own_process(concat!(module_path!(), "::getcwd_terminates_and_sizes"), || {
@@ -335,8 +339,10 @@ fn getcwd_terminates_and_sizes() {
             (p == E) as i32,
             (cwd.len() < 260) as i32
         ));
-        let q = malloc(&mut ctx, 512);
-        ctx.memory[q..][..512].fill(b'x');
+        // A freed block of exactly the size _getcwd(NULL, 0) asks for, full of 'x'.
+        let n = cwd.len() as u32 + 1;
+        let q = malloc(&mut ctx, n);
+        ctx.memory[q..][..n as usize].fill(b'x');
         free(&mut ctx, q);
         let p = _getcwd(&mut ctx, 0, 0);
         let got = ctx.memory.read_cstr(p).to_vec();
