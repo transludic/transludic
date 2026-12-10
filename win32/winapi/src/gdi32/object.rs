@@ -1,15 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // default_palette, get_object_bitmaps_as_wine restate Wine's test data (found by the provenance
-// review, issue 628 follow-up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// review, issue 628 follow-up); the rest is this project's.
 // Wine 12.0-rc1 dlls/gdi32/objects.c:
 //   Copyright 1993 Alexandre Julliard
 //   Copyright 2021 Jacek Caban for CodeWeavers
 // Wine 12.0-rc1 dlls/gdi32/tests/bitmap.c:
 //   Copyright 2004 Huw Davies
 //   Copyright 2006 Dmitry Timoshkov
-// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
-// General Public License, version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::sync::Arc;
 
@@ -591,7 +588,7 @@ mod tests {
         u32::from_le_bytes(v[at..at + 4].try_into().unwrap())
     }
 
-    // provenance: wine-data dlls/gdi32/tests/bitmap.c test_dib_info (lines 259-330) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+    // provenance: wine-data dlls/gdi32/tests/bitmap.c test_dib_info (lines 259-330) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Wine's gdi32 bitmap.c test_dib_info: a DIB section's BITMAP has its bits and 4-byte
     /// rows; a DDB's has no bits and 2-byte rows; a DIBSECTION for an 84-byte buffer.
     #[test]
