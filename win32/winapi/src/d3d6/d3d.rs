@@ -1159,8 +1159,8 @@ pub mod IDirect3DDevice3 {
                 // (D3DMATERIAL's dwords 1..=17, D3DMATERIAL9's order).
                 if let Some(m) = m {
                     let mut d = d3d9::lock();
-                    for (i, v) in m[1..18].iter().enumerate() {
-                        d.material[i] = f32::from_bits(*v);
+                    for (dst, v) in d.material.iter_mut().zip(m.iter().skip(1).take(17)) {
+                        *dst = f32::from_bits(*v);
                     }
                 }
             }
