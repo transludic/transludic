@@ -1342,12 +1342,26 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
         // reads and writes on it fail (Fd::access).
         _ => opts.read(true),
     };
-    if oflag & O_CREAT != 0 {
-        if oflag & O_EXCL != 0 {
-            opts.write(true).create_new(true);
-        } else {
-            opts.write(true).create(true);
-        }
+    // A change to an overlaid file goes to a real copy (kernel32 resolve_for_write), but only
+    // when nothing after it can fail on the file being there: _O_CREAT|_O_EXCL (CREATE_NEW in
+    // Wine's _wsopen_dispatch) fails EEXIST on an existing file whatever _O_TRUNC says, so it
+    // never copies up; _O_RDONLY|_O_CREAT (OPEN_ALWAYS with GENERIC_READ) opens an existing
+    // file for reading as it is and only creates a missing one, in real directories, as
+    // CreateFile does.
+    let excl = oflag & O_CREAT != 0 && oflag & O_EXCL != 0;
+    let host_path = if excl {
+        kernel32::resolve_for_create(path)
+    } else if oflag & 3 != 0 || oflag & O_TRUNC != 0 {
+        kernel32::resolve_for_write(path, oflag & O_TRUNC == 0)
+    } else if oflag & O_CREAT != 0 {
+        kernel32::resolve_for_create(path)
+    } else {
+        kernel32::resolve_path(path)
+    };
+    if excl {
+        opts.write(true).create_new(true);
+    } else if oflag & O_CREAT != 0 && (oflag & 3 != 0 || !host::fs::exists(&host_path)) {
+        opts.write(true).create(true);
     }
     if oflag & O_TRUNC != 0 && (oflag & 3 != 0 || oflag & O_CREAT != 0) {
         opts.write(true).truncate(true);
@@ -1367,12 +1381,6 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     } else {
         super::data_export(ctx, "_fmode")
             .map_or(true, |a| ctx.memory.read::<i32>(a) & O_BINARY == 0)
-    };
-    // A change to an overlaid file goes to a real copy (kernel32 resolve_for_write).
-    let host_path = if oflag & 3 != 0 || oflag & O_TRUNC != 0 {
-        kernel32::resolve_for_write(path, oflag & O_TRUNC == 0)
-    } else {
-        kernel32::resolve_path(path)
     };
     match opts.open(host_path) {
         Ok(file) => {

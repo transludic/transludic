@@ -317,9 +317,14 @@ pub fn WritePrivateProfileStringA(
     let old = match host::fs::read(&path) {
         Ok(d) => d,
         Err(_) => {
+            // The directory as the merged view has it: one only THESEUS_OVERLAY has counts
+            // (the write below makes its real directories).
             let dir_ok = path
                 .parent()
-                .is_none_or(|d| d.as_os_str().is_empty() || host::fs::is_dir(d));
+                .is_none_or(|d| d.as_os_str().is_empty() || host::fs::is_dir(d))
+                || super::file::resolve_real(&guest)
+                    .parent()
+                    .is_some_and(super::file::is_merged_dir);
             if !dir_ok {
                 super::set_last_error(3); // ERROR_PATH_NOT_FOUND
                 return false;

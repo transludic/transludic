@@ -132,6 +132,20 @@ pub(crate) fn resolve_for_write(path: &str, keep: bool) -> std::path::PathBuf {
         return redirect(&site.real).unwrap_or(site.real);
     };
     make_real_parents(root, &site.real);
+    // A handle opened earlier still reads the overlay's copy, so it won't see this change
+    // (on Windows every handle sees one file): reported.
+    if FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|m| m.values().any(|p| *p == ov))
+    {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "THESEUS_OVERLAY copy-up of a file another handle has open: that handle keeps the overlay's contents"
+        );
+    }
     let copied = if keep {
         super::wide::copy_writable(&ov, &site.real)
     } else {
@@ -155,6 +169,15 @@ pub(crate) fn resolve_for_write(path: &str, keep: bool) -> std::path::PathBuf {
         }
     }
     site.real
+}
+
+/// The host path to create guest file `path` at when it doesn't exist (CREATE_NEW, OPEN_ALWAYS,
+/// C _O_CREAT): its real directories are made first if only the overlay has them; an existing
+/// file (overlaid or real) resolves as resolve_path does and isn't copied up, so a create that
+/// then fails on it (CREATE_NEW, _O_EXCL) changes nothing.
+pub(crate) fn resolve_for_create(path: &str) -> std::path::PathBuf {
+    make_real_parents(initial_cwd(), &resolve_real(path));
+    resolve_path(path)
 }
 
 /// Make the real tree's directories above `real` (under `root`) that exist only in the
@@ -597,7 +620,9 @@ pub(super) fn create_file_with_attributes(
     let replaces = matches!(disposition, CreationDisposition::CREATE_ALWAYS);
     let h = create_file(name, access, disposition);
     if !h.is_invalid() && (!existed || replaces) {
-        super::wide::set_read_only(&path, read_only);
+        // Resolved again: create_file may have copied an overlaid file up to the real tree,
+        // and the mark belongs on that copy, never on the shared overlay's.
+        super::wide::set_read_only(&resolve_path(name), read_only);
     }
     h
 }
@@ -802,6 +827,18 @@ pub(super) fn create_file(
     // The host file is opened for what the access mask grants (issue 0745: GENERIC_ALL and
     // FILE_WRITE_DATA/FILE_APPEND_DATA write too).
     let write = access_grants(dwDesiredAccess, true);
+    // TRUNCATE_EXISTING without GENERIC_WRITE is refused before anything is opened, made or
+    // copied up: ERROR_INVALID_PARAMETER, FILE_WRITE_DATA alone too (Wine's kernel32 tests
+    // file.c test_CreateFile rows 22, 23, 26, Windows' results; Wine itself is todo_wine there).
+    // It runs before the copy-up below, so a refused call leaves an overlaid file as it was.
+    if matches!(
+        dwCreationDisposition,
+        CreationDisposition::TRUNCATE_EXISTING
+    ) && dwDesiredAccess & 0x4000_0000 == 0
+    {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return crate::HANDLE::invalid();
+    }
     // A read of a file known to be missing fails at once (see `missing`).
     let plain_open = !write && matches!(dwCreationDisposition, CreationDisposition::OPEN_EXISTING);
     if plain_open && let Some(code) = missing(name, None) {
@@ -825,9 +862,10 @@ pub(super) fn create_file(
     } else {
         // A file made in a directory only the overlay has: its real directories first.
         if creates {
-            make_real_parents(initial_cwd(), &resolve_real(name));
+            resolve_for_create(name)
+        } else {
+            resolve_path(name)
         }
-        resolve_path(name)
     };
     let read = access_grants(dwDesiredAccess, false);
     let mut opts = host::fs::OpenOptions::new();
@@ -918,6 +956,15 @@ pub(super) fn create_file(
             // ERROR_ALREADY_EXISTS (issue 494: GetTempFileName's loop retries only on 80).
             let code = if err.kind() == std::io::ErrorKind::AlreadyExists {
                 80 // ERROR_FILE_EXISTS
+            } else if err.kind() == std::io::ErrorKind::NotFound
+                && resolve_real(name)
+                    .parent()
+                    .is_some_and(|d| !d.as_os_str().is_empty() && !is_merged_dir(d))
+            {
+                // A directory on the way is missing from both layers: ERROR_PATH_NOT_FOUND
+                // (Wine: ntdll/unix/file.c lookup_unix_name, a missing directory component
+                // is STATUS_OBJECT_PATH_NOT_FOUND; ntdll tests file.c create_file_test).
+                3
             } else {
                 super::io_error_code(&err)
             };

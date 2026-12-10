@@ -119,7 +119,9 @@ fn writing_an_overlay_file_copies_it_up() {
     );
 }
 
-// provenance: clean (expected behaviour: CREATE_ALWAYS and TRUNCATE_EXISTING empty the file)
+// provenance: clean (expected behaviour: CREATE_ALWAYS and TRUNCATE_EXISTING empty the file;
+// CREATE_NEW of an existing file is ERROR_FILE_EXISTS, 80 (Wine: kernel32 tests file.c
+// test_CreateFile td[] row 3))
 /// CREATE_ALWAYS and TRUNCATE_EXISTING of overlay files (any access): an empty real file, the
 /// overlay's copies unchanged.
 #[test]
@@ -236,7 +238,8 @@ fn copying_onto_an_overlay_file_copies_up() {
 }
 
 // provenance: clean (expected behaviour: RemoveDirectory of a non-empty directory is
-// ERROR_DIR_NOT_EMPTY; a removed directory is gone, and one made again is empty)
+// ERROR_DIR_NOT_EMPTY, 145 (Wine: ntdll/unix/file.c ENOTEMPTY -> STATUS_DIRECTORY_NOT_EMPTY);
+// a removed directory is gone, and one made again is empty)
 /// A directory only the overlay has: RemoveDirectory refuses it while it lists files
 /// (ERROR_DIR_NOT_EMPTY); once they're deleted it goes (not listed, its overlay files hidden);
 /// made again it is empty, and a file made in it is a real one.
@@ -277,7 +280,10 @@ fn overlay_directories_are_whited_out() {
     );
 }
 
-// provenance: clean (expected behaviour: a file can be made in any existing directory)
+// provenance: clean (expected behaviour: a file can be made in any existing directory; a
+// missing directory is ERROR_PATH_NOT_FOUND, 3 (Wine: ntdll tests file.c create_file_test,
+// STATUS_OBJECT_PATH_NOT_FOUND); CreateDirectory of an existing directory is
+// ERROR_ALREADY_EXISTS, 183 (Wine: kernel32 tests directory.c test_CreateDirectoryA))
 /// A file made in a directory only the overlay has: its real directory is made for it; a
 /// directory neither layer has stays ERROR_PATH_NOT_FOUND. CreateDirectory of an overlay-only
 /// directory is ERROR_ALREADY_EXISTS.
@@ -368,6 +374,156 @@ fn renaming_inside_an_overlay_directory() {
             assert_eq!(guest_bytes("Save\\Deep\\b.sav").unwrap(), b"overlay");
             assert_eq!(guest_bytes("Save\\Deep\\a.sav"), None);
             assert!(root.join("ov/Save/Deep/a.sav").exists());
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine's kernel32 tests file.c test_CreateFile rows 22, 23
+// and 26, Windows' results: TRUNCATE_EXISTING without GENERIC_WRITE is ERROR_INVALID_PARAMETER)
+/// A refused TRUNCATE_EXISTING (no GENERIC_WRITE) of an overlay file changes nothing: no real
+/// copy, no whiteout, the overlay's contents still what the program reads (review of k32cow
+/// 1ef99410, bug 1: the copy-up ran before the refusal).
+#[test]
+fn refused_truncate_leaves_the_overlay_file() {
+    in_own_process(
+        concat!(module_path!(), "::refused_truncate_leaves_the_overlay_file"),
+        || {
+            let root = tree("trunc", &[], &[("t.sav", b"overlay")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            for access in [0, 0x8000_0000, 2] {
+                set_last_error(0xdeadbeef);
+                let h = open(
+                    &mut ctx,
+                    "Save\\t.sav",
+                    access,
+                    CreationDisposition::TRUNCATE_EXISTING,
+                );
+                assert!(h.is_invalid(), "{access:#x}");
+                assert_eq!(last_error(), 87, "{access:#x}");
+                assert!(!root.join("Save/t.sav").exists());
+                assert_eq!(guest_bytes("Save\\t.sav").unwrap(), b"overlay");
+            }
+            assert!(!root.join(".theseus-whiteouts").exists());
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: _O_CREAT|_O_EXCL fails EEXIST on an existing file,
+// Wine's msvcrt file.c _wsopen_dispatch maps it to CREATE_NEW)
+/// _sopen(_O_CREAT|_O_EXCL|_O_TRUNC) of an overlay file: EEXIST and nothing copied up (review
+/// of k32cow 1ef99410, bug 2: an empty real copy masked the overlay's).
+#[test]
+fn crt_exclusive_create_of_an_overlay_file_changes_nothing() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::crt_exclusive_create_of_an_overlay_file_changes_nothing"
+        ),
+        || {
+            let root = tree("excl", &[], &[("e.sav", b"overlay")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2000, b"Save\\e.sav\0");
+            // _O_WRONLY | _O_CREAT | _O_TRUNC | _O_EXCL
+            let fd = crate::msvcrt::_open(&mut ctx, 0x2000, 0x1 | 0x100 | 0x200 | 0x400, 0x180);
+            assert_eq!(fd, -1);
+            assert!(!root.join("Save/e.sav").exists());
+            assert_eq!(guest_bytes("Save\\e.sav").unwrap(), b"overlay");
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: _O_RDONLY|_O_CREAT is OPEN_ALWAYS with GENERIC_READ in
+// Wine's msvcrt file.c _wsopen_dispatch: an existing file opens for reading, a missing one is
+// made)
+/// _open(_O_RDONLY|_O_CREAT): an overlay file (read-only on the host, as a shared overlay is)
+/// opens for reading with its contents, nothing copied up; a missing file in a directory only
+/// the overlay has is made in a real directory (review of k32cow 1ef99410, bug 7).
+#[test]
+fn crt_read_only_create_mirrors_create_file() {
+    in_own_process(
+        concat!(module_path!(), "::crt_read_only_create_mirrors_create_file"),
+        || {
+            let root = tree("rdcreat", &[], &[("r.sav", b"overlay"), ("Deep/x", b"x")]);
+            let ov = root.join("ov/Save/r.sav");
+            let mut perms = std::fs::metadata(&ov).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&ov, perms).unwrap();
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2000, b"Save\\r.sav\0");
+            let fd = crate::msvcrt::_open(&mut ctx, 0x2000, 0x100 | 0x8000, 0x180);
+            assert!(fd >= 0);
+            assert_eq!(crate::msvcrt::_read(&mut ctx, fd, 0x3000, 16), 7);
+            assert_eq!(crate::msvcrt::_close(&mut ctx, fd), 0);
+            assert!(!root.join("Save/r.sav").exists());
+            put_a(&mut ctx, 0x2000, b"Save\\Deep\\new.sav\0");
+            let fd = crate::msvcrt::_open(&mut ctx, 0x2000, 0x100 | 0x8000, 0x180);
+            assert!(fd >= 0);
+            assert_eq!(crate::msvcrt::_close(&mut ctx, fd), 0);
+            assert!(root.join("Save/Deep/new.sav").exists());
+            assert!(!root.join("ov/Save/Deep/new.sav").exists());
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: CreateFile's FILE_ATTRIBUTE_READONLY marks the file it
+// creates or replaces; the overlay is a shared read-only layer)
+/// CREATE_ALWAYS with FILE_ATTRIBUTE_READONLY over an overlay file: the real copy is the one
+/// marked read-only, never the overlay's path (review of k32cow 1ef99410, bug 4).
+#[test]
+fn read_only_mark_goes_on_the_real_copy() {
+    in_own_process(
+        concat!(module_path!(), "::read_only_mark_goes_on_the_real_copy"),
+        || {
+            let root = tree("romark", &[], &[("m.sav", b"overlay")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2000, b"Save\\m.sav\0");
+            let h = CreateFileA(
+                &mut ctx,
+                Ptr::new(0x2000),
+                GENERIC_WRITE,
+                3,
+                Ptr::new(0),
+                Ok(CreationDisposition::CREATE_ALWAYS),
+                1, // FILE_ATTRIBUTE_READONLY
+                0,
+            );
+            assert!(!h.is_invalid());
+            assert!(CloseHandle(&mut ctx, h));
+            assert!(root.join("Save/m.sav").exists());
+            assert_ne!(super::wide::read_only_attr(&root.join("Save/m.sav")), 0);
+            assert_eq!(super::wide::read_only_attr(&root.join("ov/Save/m.sav")), 0);
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: WritePrivateProfileString creates a profile in any
+// existing directory)
+/// WritePrivateProfileStringA of a new profile in a directory only the overlay has: written to
+/// a real directory made for it, not ERROR_PATH_NOT_FOUND (review of k32cow 1ef99410, bug 6).
+#[test]
+fn new_profile_in_an_overlay_directory() {
+    in_own_process(
+        concat!(module_path!(), "::new_profile_in_an_overlay_directory"),
+        || {
+            let root = tree("inidir", &[], &[("Cfg/other.ini", b"")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2000, b"S\0");
+            put_a(&mut ctx, 0x2100, b"k\0");
+            put_a(&mut ctx, 0x2200, b"v\0");
+            put_a(&mut ctx, 0x2300, b".\\Save\\Cfg\\new.ini\0");
+            assert!(WritePrivateProfileStringA(
+                &mut ctx, 0x2000, 0x2100, 0x2200, 0x2300
+            ));
+            assert_eq!(
+                std::fs::read(root.join("Save/Cfg/new.ini")).unwrap(),
+                b"[S]\r\nk=v\r\n"
+            );
+            assert!(!root.join("ov/Save/Cfg/new.ini").exists());
         },
     );
 }
