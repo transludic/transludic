@@ -114,6 +114,23 @@ pub(super) fn layer_size(id: Id, size: [u32; 3], mips: u32) -> u32 {
     total
 }
 
+/// The bytes `mips` levels of a layer need as Microsoft's d3dx9_27 counts them: each level's
+/// size wraps in 32 bits, as `layer_size`'s, but their sum doesn't. A 0x80000001-square
+/// X8R8G8B8 file needs 4 bytes (Wine's test_dds_header_handling 17), a 65536x52430 A8 one with
+/// 2 mips 0x100018000, more than the 0x18000 its wrapped total claims
+/// (tools/wineprobe/d3dx9_image_huge.ms-d3dx9_27.txt, "dds" and "ddswrap4"; issue 982).
+fn layer_size_levels(id: Id, size: [u32; 3], mips: u32) -> u64 {
+    let d = pixel::desc(id);
+    let mut dims = size;
+    let mut total = 0u64;
+    for _ in 0..mips {
+        let (_, slice) = d.pitch_size(dims[0], dims[1]);
+        total = total.saturating_add(u64::from(slice.wrapping_mul(dims[2])));
+        dims = next_mip(dims);
+    }
+    total
+}
+
 // ---- DDS ----
 
 // provenance-begin: wine-data/fact dlls/d3dx9_36/d3dx_helpers.c DDS defines
@@ -292,6 +309,16 @@ fn from_dds(data: &[u8], starting_mip: u32, info_only: bool) -> Result<Image, u3
         .wrapping_mul(layer_count)
         .wrapping_add(header_size as u32);
     if (data.len() as u64) < u64::from(expected) {
+        return Err(D3DXERR_INVALIDDATA);
+    }
+    // Wine's 32-bit total wraps (a 65536x52430 A8 file with 2 mips "needs" 0x18000 bytes) and
+    // it then reads past the file; Microsoft's d3dx9_27 refuses such a file
+    // (tools/wineprobe/d3dx9_image_huge.ms-d3dx9_27.txt, "dds": D3DXERR_INVALIDDATA), as we do
+    // whenever the file is shorter than its levels' sum (issue 982).
+    let wide = layer_size_levels(format, size, mip_levels)
+        .saturating_mul(u64::from(layer_count))
+        .saturating_add(header_size as u64);
+    if (data.len() as u64) < wide {
         return Err(D3DXERR_INVALIDDATA);
     }
     let palette = indexed.then(|| palette_at(data, DDS_HEADER_SIZE));
@@ -986,7 +1013,36 @@ fn png_decode(data: &[u8]) -> Result<Wic, u32> {
     let trns = info.trns.as_ref().map(|t| t.to_vec());
     let plte = info.palette.as_ref().map(|p| p.to_vec());
     let line = reader.output_line_size(width) as u64;
-    let mut raw = pixel::zeroed(line.saturating_mul(u64::from(height)))?;
+    let raw_len = line.saturating_mul(u64::from(height));
+    // The output below, sized from the header before anything is decoded: with the decoded
+    // rows it must fit a 32-bit process (the 16-bit grey + tRNS expansion is 4x the rows), or
+    // the file is refused (E_OUTOFMEMORY here; Microsoft's d3dx9_27 answers
+    // D3DXERR_INVALIDDATA at the API, as our callers do: tools/wineprobe/
+    // d3dx9_image_huge.ms-d3dx9_27.txt "png"; issue 983).
+    let px = u64::from(width).saturating_mul(u64::from(height));
+    let wide = if depth == 16 { 2 } else { 1 };
+    let out_len = if color == ColorType::Rgba
+        || color == ColorType::GrayscaleAlpha
+        || (color == ColorType::Rgb && trns.is_some())
+        || (color == ColorType::Grayscale && depth == 16 && trns.is_some())
+    {
+        px.saturating_mul(4).saturating_mul(wide)
+    } else if color == ColorType::Rgb {
+        px.saturating_mul(3).saturating_mul(wide)
+    } else if color == ColorType::Grayscale && trns.is_none() {
+        px
+    } else {
+        (u64::from(width).saturating_mul(u64::from(depth)))
+            .div_ceil(8)
+            .saturating_mul(u64::from(height))
+    };
+    if raw_len.saturating_add(out_len) > pixel::MAX_ALLOC {
+        return Err(pixel::E_OUTOFMEMORY);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(usize::try_from(out_len).map_err(|_| pixel::E_OUTOFMEMORY)?)
+        .map_err(|_| pixel::E_OUTOFMEMORY)?;
+    let mut raw = pixel::zeroed(raw_len)?;
     reader.next_frame(&mut raw).map_err(err)?;
     let raw_row = raw.len().checked_div(height as usize).unwrap_or(0);
 
@@ -1037,7 +1093,6 @@ fn png_decode(data: &[u8]) -> Result<Wic, u32> {
     if color == ColorType::Rgba || color == ColorType::GrayscaleAlpha || rgb_trns || gray16_trns {
         // 32bppBGRA (8-bit) or 64bppRGBA (16-bit).
         let max = if depth == 16 { 0xffff } else { 0xff };
-        let mut out = Vec::new();
         for row in rows() {
             for x in 0..width as usize {
                 let (r, g, b, a) = match color {
@@ -1049,7 +1104,7 @@ fn png_decode(data: &[u8]) -> Result<Wic, u32> {
                     ),
                     ColorType::GrayscaleAlpha => {
                         let v = sample(row, x.wrapping_mul(2));
-                // provenance-end
+                        // provenance-end
                         (v, v, v, sample(row, x.wrapping_mul(2).wrapping_add(1)))
                     }
                     ColorType::Rgb => {
@@ -1094,9 +1149,10 @@ fn png_decode(data: &[u8]) -> Result<Wic, u32> {
             8 => Some(Id::L8),
             _ => None,
         };
-        wic.pixels = rows()
-            .flat_map(|r| r.get(..width as usize).unwrap_or_default().to_vec())
-            .collect();
+        for r in rows() {
+            out.extend_from_slice(r.get(..width as usize).unwrap_or_default());
+        }
+        wic.pixels = out;
     } else if color == ColorType::Indexed || color == ColorType::Grayscale {
         // 1/2/4/8bppIndexed, packed as the file is; a grey image with a tRNS key gets a grey
         // ramp palette with the key transparent.
@@ -1108,9 +1164,10 @@ fn png_decode(data: &[u8]) -> Result<Wic, u32> {
             _ => return Err(E_FAIL),
         };
         let row_bytes = ((width as usize).wrapping_mul(depth as usize)).div_ceil(8);
-        wic.pixels = rows()
-            .flat_map(|r| r.get(..row_bytes).unwrap_or_default().to_vec())
-            .collect();
+        for r in rows() {
+            out.extend_from_slice(r.get(..row_bytes).unwrap_or_default());
+        }
+        wic.pixels = out;
         if color == ColorType::Indexed {
             let p = plte.ok_or(E_FAIL)?;
             let n = p.len().div_euclid(3);
@@ -1147,7 +1204,6 @@ fn png_decode(data: &[u8]) -> Result<Wic, u32> {
         }
     } else {
         // RGB without tRNS: 24bppBGR, or 48bppRGB.
-        let mut out = Vec::new();
         for row in rows() {
             for x in 0..width as usize {
                 let (r, g, b) = (
@@ -1202,7 +1258,29 @@ fn jpeg_decode(data: &[u8], decode: bool) -> Result<Wic, u32> {
             .set_max_width(usize::from(u16::MAX))
             .set_max_height(usize::from(u16::MAX));
         let mut dec = zune_jpeg::JpegDecoder::new_with_options(data, opts);
-        let mut px = dec.decode().map_err(|_| E_FAIL)?;
+        // The output buffer is ours, sized by checked math and allocated fallibly (zune's
+        // decode() sizes it with an unwrap that overflows a 32-bit usize, then a vec! that
+        // aborts when the host can't give it; issue 981). A progressive file also holds its
+        // coefficients (an i16 per sample of each component, in whole 16x16 MCUs) while it
+        // decodes. Past a 32-bit process's malloc both fail; Microsoft's d3dx9_27 refuses such
+        // a file too (tools/wineprobe/d3dx9_image_huge.ms-d3dx9_27.txt: D3DXERR_INVALIDDATA at
+        // the API, which our callers answer for any decode failure).
+        let pad = |v: u16| u64::from(v).div_ceil(16).saturating_mul(16);
+        let out_len = u64::from(info.width)
+            .saturating_mul(u64::from(info.height))
+            .saturating_mul(out_cs.num_components() as u64);
+        let coeffs = if info.sof.is_progressive() {
+            pad(info.width)
+                .saturating_mul(pad(info.height))
+                .saturating_mul(2 * u64::from(info.components))
+        } else {
+            0
+        };
+        if out_len.saturating_add(coeffs) > pixel::MAX_ALLOC {
+            return Err(pixel::E_OUTOFMEMORY);
+        }
+        let mut px = pixel::zeroed(out_len)?;
+        dec.decode_into(&mut px).map_err(|_| E_FAIL)?;
         if out_cs == ColorSpace::RGB {
             for p in px.chunks_exact_mut(3) {
                 p.swap(0, 2);
@@ -1382,26 +1460,28 @@ impl Image {
         }
         let d = pixel::desc(self.format);
         let mut size = self.size;
-        let mut at = 0usize;
+        let mut at = 0u64;
         let (mut row, mut slice) = (0, 0);
         for i in 0..self.mip_levels {
             (row, slice) = d.pitch_size(size[0], size[1]);
             if i == mip {
                 break;
             }
-            at = at.wrapping_add(slice.wrapping_mul(size[2]) as usize);
+            at = at.saturating_add(u64::from(slice).saturating_mul(u64::from(size[2])));
             size = next_mip(size);
         }
-        at = at.wrapping_add((layer as usize).wrapping_mul(self.layer_pitch as usize));
-        let len = (slice as usize).wrapping_mul(size[2] as usize);
-        let mut buf = self
-            .pixels
-            .get(at..)
-            .unwrap_or_default()
-            .get(..len)
-            .unwrap_or_default()
-            .to_vec();
-        buf.resize(len, 0);
+        at = at.saturating_add(u64::from(layer).saturating_mul(u64::from(self.layer_pitch)));
+        // Sized in 64 bits and allocated fallibly: a level past what the file held reads as
+        // zeros, and one past a 32-bit malloc is E_OUTOFMEMORY, not a panic (issue 982).
+        let len = u64::from(slice).saturating_mul(u64::from(size[2]));
+        let mut buf = pixel::zeroed(len)?;
+        let src = usize::try_from(at)
+            .ok()
+            .and_then(|at| self.pixels.get(at..))
+            .unwrap_or_default();
+        for (d, s) in buf.iter_mut().zip(src) {
+            *d = *s;
+        }
         Ok(Px {
             buf,
             off: 0,
