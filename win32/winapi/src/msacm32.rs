@@ -380,7 +380,7 @@ pub fn acmStreamConvert(ctx: &mut Context, has: u32, pash: u32, fdwConvert: u32)
         crate::guest::bad_pointer("acmStreamConvert", pb_src);
         return MMSYSERR_INVALPARAM;
     };
-    let (used_src, used_dst, out) = match st.codec {
+    let (used_src, used_dst, mut out) = match st.codec {
         Codec::Adpcm => adpcm::decode(&st.src, &st.dst, &src, cb_dst),
         Codec::Copy => {
             let align = (st.src.align as u32).max(1);
@@ -393,6 +393,16 @@ pub fn acmStreamConvert(ctx: &mut Context, has: u32, pash: u32, fdwConvert: u32)
             (n, n, out)
         }
     };
+    // A block's head samples alone can outgrow the destination (wSamplesPerBlock below 2: the
+    // blocks were counted at wSamplesPerBlock samples each); Wine writes past the buffer, this
+    // stops at its end.
+    if out.len() > cb_dst as usize {
+        log::warn!(
+            "acmStreamConvert: {} bytes of output for a {cb_dst}-byte buffer, cut",
+            out.len()
+        );
+        out.truncate(cb_dst as usize);
+    }
     if !crate::guest::write_bytes(&mut ctx.memory, pb_dst, &out) {
         crate::guest::bad_pointer("acmStreamConvert", pb_dst);
         return MMSYSERR_INVALPARAM;
@@ -429,3 +439,7 @@ pub fn acmStreamUnprepareHeader(ctx: &mut Context, has: u32, pash: u32, fdwUnpre
 #[cfg(test)]
 #[path = "msacm32_tests.rs"]
 mod stream_tests;
+
+#[cfg(test)]
+#[path = "msacm32_retro_tests.rs"]
+mod retro_tests;

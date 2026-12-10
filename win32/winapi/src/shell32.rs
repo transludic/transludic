@@ -310,12 +310,18 @@ pub fn SHGetKnownFolderPath(
         create_dirs(&path); // KF_FLAG_CREATE
     }
     let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
-    let buf = crate::kernel32::lock()
-        .process_heap
-        .alloc(&mut ctx.memory, 2 * units.len() as u32);
-    for (i, u) in units.iter().enumerate() {
-        ctx.memory.write::<u16>(buf + 2 * i as u32, *u);
-    }
+    let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    // Issue 1120: a heap that can't give the string is E_OUTOFMEMORY (and a NULL path), as
+    // Wine's CoTaskMemAlloc failing, not a panic.
+    let Some(buf) = u32::try_from(bytes.len()).ok().and_then(|n| {
+        crate::kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, n)
+    }) else {
+        ctx.memory.write::<u32>(ppszPath, 0);
+        return 0x8007_000e; // E_OUTOFMEMORY
+    };
+    crate::guest::write_bytes(&mut ctx.memory, buf, &bytes);
     ctx.memory.write::<u32>(ppszPath, buf);
     0 // S_OK
 }

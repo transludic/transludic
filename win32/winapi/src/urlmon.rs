@@ -101,10 +101,13 @@ pub fn CopyStgMedium(ctx: &mut Context, src: u32, dst: u32) -> u32 {
             if data != 0 && unk == 0 {
                 let units = ctx.memory.read_wstr(data).len() as u32;
                 let size = units.wrapping_add(1).wrapping_mul(2);
-                let copy = kernel32::lock().process_heap.alloc(&mut ctx.memory, size);
-                if copy == 0 {
+                // Issue 1120: a heap that can't give the copy is E_OUTOFMEMORY, not a panic.
+                let Some(copy) = kernel32::lock()
+                    .process_heap
+                    .try_alloc(&mut ctx.memory, size)
+                else {
                     return E_OUTOFMEMORY;
-                }
+                };
                 let Some(name) =
                     crate::guest::bytes(&ctx.memory, data, size as usize).map(<[u8]>::to_vec)
                 else {
@@ -122,10 +125,12 @@ pub fn CopyStgMedium(ctx: &mut Context, src: u32, dst: u32) -> u32 {
         TYMED_HGLOBAL => {
             if data != 0 {
                 let size = kernel32::GlobalSize(ctx, data);
-                let copy = kernel32::lock().process_heap.alloc(&mut ctx.memory, size);
-                if copy == 0 {
+                let Some(copy) = kernel32::lock()
+                    .process_heap
+                    .try_alloc(&mut ctx.memory, size)
+                else {
                     return E_OUTOFMEMORY;
-                }
+                };
                 let Some(block) =
                     crate::guest::bytes(&ctx.memory, data, size as usize).map(<[u8]>::to_vec)
                 else {
