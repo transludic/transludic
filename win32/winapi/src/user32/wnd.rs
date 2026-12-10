@@ -1165,6 +1165,23 @@ pub fn IsWindowEnabled(_ctx: &mut Context, hWnd: HWND) -> bool {
 
 /// Wine: dlls/user32/win.c IsIconic: WS_MINIMIZE in the window's style (issue 1032: always
 /// FALSE). Windows aren't minimized here unless created or styled so.
+/// ShowWindow's effect on WS_MINIMIZE/WS_MAXIMIZE (Wine: dlls/win32u/window.c show_window ->
+/// NtUserMinMaximize): the minimizing commands set WS_MINIMIZE, SW_SHOWMAXIMIZED sets
+/// WS_MAXIMIZE (and clears WS_MINIMIZE), SW_SHOWNORMAL, SW_RESTORE and SW_SHOWDEFAULT restore
+/// (clear both: a minimized window that was maximized comes back normal here, faked); the
+/// other commands keep them. (The window's rect isn't changed: no iconic size here.)
+pub(crate) fn min_max_for_show(hwnd: HWND, cmd: u32) {
+    const WS_MINIMIZE: u32 = 0x2000_0000;
+    const WS_MAXIMIZE: u32 = 0x0100_0000;
+    let (set, clear) = match cmd {
+        2 | 6 | 7 | 11 => (WS_MINIMIZE, 0), // SHOWMINIMIZED, MINIMIZE, SHOWMINNOACTIVE, FORCEMINIMIZE
+        3 => (WS_MAXIMIZE, WS_MINIMIZE),    // SW_SHOWMAXIMIZED
+        1 | 9 | 10 => (0, WS_MINIMIZE | WS_MAXIMIZE), // SHOWNORMAL, RESTORE, SHOWDEFAULT
+        _ => return,
+    };
+    with_window(hwnd, |w| w.style = (w.style & !clear) | set);
+}
+
 #[win32_derive::dllexport]
 pub fn IsIconic(_ctx: &mut Context, hWnd: HWND) -> bool {
     const WS_MINIMIZE: u32 = 0x2000_0000;
@@ -1229,18 +1246,22 @@ pub(crate) fn find_window(
     };
     let title: Option<Vec<u16>> =
         (title != 0).then(|| name_text(ctx, title, wide).encode_utf16().collect());
+    // Wine: dlls/win32u/window.c find_window: the parent's children in z-order, top first;
+    // with hWndChildAfter, those after it, and NULL when it isn't one of them.
+    let list = children(parent);
+    let start = if after == 0 {
+        0
+    } else {
+        match list.iter().position(|&h| h == after) {
+            Some(i) => i.saturating_add(1),
+            None => return HWND::null(),
+        }
+    };
     let ws = state().windows.borrow();
     let lower = |s: &[u16]| String::from_utf16_lossy(s).to_lowercase();
-    ws.windows
-        .iter()
-        .filter(|(h, _)| after == 0 || **h > after)
-        .filter(|(_, w)| {
-            if parent == 0 {
-                w.style & WS_CHILD == 0
-            } else {
-                w.style & WS_CHILD != 0 && w.parent == parent
-            }
-        })
+    list.iter()
+        .skip(start)
+        .filter_map(|h| ws.windows.get(h).map(|w| (h, w)))
         .filter(|(_, w)| atom.is_none_or(|a| w.class == a))
         .find(|(h, _)| {
             title.as_ref().is_none_or(|t| {
@@ -1625,7 +1646,7 @@ pub fn GetWindowThreadProcessId(ctx: &mut Context, hWnd: HWND, lpdwProcessId: u3
 /// set_parent_window: link_window(WINPTR_TOP) for top-level, user32 tests dialog.c
 /// test_GetDlgItem: the first child created is the top one); here z-order is creation order
 /// (SetWindowPos's hWndInsertAfter doesn't reorder).
-fn children(parent: u32) -> Vec<u32> {
+pub(crate) fn children(parent: u32) -> Vec<u32> {
     let ws = state().windows.borrow();
     let mut list: Vec<u32> = ws
         .windows

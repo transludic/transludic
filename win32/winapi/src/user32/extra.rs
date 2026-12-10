@@ -41,23 +41,8 @@ fn enum_windows(ctx: &mut Context, list: Vec<u32>, func: u32, lparam: u32, child
     ret
 }
 
-/// The windows whose parent is `p` (0: the top-level ones), in handle (creation) order.
-fn children_of(p: u32) -> Vec<u32> {
-    let ws = state().windows.borrow();
-    ws.windows
-        .iter()
-        .filter(|(_, w)| {
-            if p == 0 {
-                w.style & 0x4000_0000 == 0 // top-level (WS_CHILD clear)
-            } else {
-                w.style & 0x4000_0000 != 0 && w.parent == p
-            }
-        })
-        .map(|(&h, _)| h)
-        .collect()
-}
-
-/// Wine: dlls/user32/win.c EnumChildWindows (every descendant, depth first). Issue 1031: TRUE
+/// Wine: dlls/user32/win.c EnumChildWindows (every descendant, depth first, each level in
+/// z-order: wnd.rs children). Issue 1031: TRUE
 /// without a callback.
 #[win32_derive::dllexport]
 pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lParam: u32) -> bool {
@@ -68,18 +53,19 @@ pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lP
         parent
     };
     let mut list = Vec::new();
-    let mut stack: Vec<u32> = children_of(parent).into_iter().rev().collect();
+    let mut stack: Vec<u32> = super::wnd::children(parent).into_iter().rev().collect();
     while let Some(h) = stack.pop() {
         if list.len() >= 0x1_0000 || list.contains(&h) {
             break;
         }
         list.push(h);
-        stack.extend(children_of(h).into_iter().rev());
+        stack.extend(super::wnd::children(h).into_iter().rev());
     }
     enum_windows(ctx, list, lpEnumFunc, lParam, true)
 }
 
-/// Wine: dlls/user32/win.c EnumWindows: the top-level windows (the desktop's children), the
+/// Wine: dlls/user32/win.c EnumWindows: the top-level windows (the desktop's children, top
+/// first), the
 /// legacy host window among them. Strict import gate (StarCraft): it was unimplemented.
 #[win32_derive::dllexport]
 pub fn EnumWindows(ctx: &mut Context, lpEnumFunc: u32, lParam: u32) -> bool {
@@ -88,7 +74,7 @@ pub fn EnumWindows(ctx: &mut Context, lpEnumFunc: u32, lParam: u32) -> bool {
     if super::wnd::is_window(host) && !state().windows.borrow().windows.contains_key(&host) {
         list.push(host);
     }
-    list.extend(children_of(0));
+    list.extend(super::wnd::children(0));
     enum_windows(ctx, list, lpEnumFunc, lParam, false)
 }
 

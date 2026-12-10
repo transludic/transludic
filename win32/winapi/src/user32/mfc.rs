@@ -124,7 +124,7 @@ fn scroll_bar<R>(hwnd: HWND, bar: i32, f: impl FnOnce(&mut [i32; 4]) -> R) -> Op
 fn clamp_pos(s: &mut [i32; 4]) {
     let [min, max, page, pos] = *s;
     let top = max.saturating_sub(page.saturating_sub(1).max(0)).max(min);
-    s[3] = pos.clamp(min, top);
+    s[3] = pos.max(min).min(top);
 }
 
 /// Wine: dlls/user32/scroll.c GetScrollPos.
