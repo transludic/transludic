@@ -9,7 +9,7 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
-use crate::{Ptr, kernel32::lock, stub};
+use crate::{Ptr, kernel32::lock};
 
 pub type HMODULE = u32;
 
@@ -187,7 +187,7 @@ pub fn GetModuleFileNameA(
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
         crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
-        return stub!(0);
+        return 0;
     };
     let (out, ret) = copy_module_path(path.as_bytes(), nSize);
     for (i, b) in out.iter().enumerate() {
@@ -207,7 +207,7 @@ pub fn GetModuleFileNameW(
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
         crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
-        return stub!(0);
+        return 0;
     };
     let units: Vec<u16> = path.encode_utf16().collect();
     let (out, ret) = copy_module_path(&units, nSize);
