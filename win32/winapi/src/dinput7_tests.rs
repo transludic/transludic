@@ -336,6 +336,11 @@ fn enum_devices_refusals_as_wine() {
                 IDirectInput7::EnumDevices(ctx, di, 0, 0xdead_beef, 0, 0x100),
                 DI_OK
             );
+            // DirectInput 8's own EnumDevices filters the same way (Wine's try_enum_device).
+            assert_eq!(
+                crate::dinput8::IDirectInput8::EnumDevices(ctx, di, 0, 0xdead_beef, 0, 0x100),
+                DI_OK
+            );
             for &(ty, cb, flags) in rows {
                 assert_eq!(
                     IDirectInput7::EnumDevices(ctx, di, ty, cb, 0, flags),

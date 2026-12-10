@@ -283,10 +283,15 @@ pub mod IDirectInput8 {
         // The keyboard and the mouse, for DI8DEVCLASS_ALL (0), POINTER (2) and KEYBOARD (3), or
         // their DI8DEVTYPE_*. The callback gets a DIDEVICEINSTANCEA and returns DIENUM_CONTINUE (1).
         let mut kinds = Vec::new();
-        if matches!(dwDevType & 0xff, 0 | 3 | 0x13) {
+        // DIEDFL_FORCEFEEDBACK (0x100): only force-feedback devices, which the keyboard and the
+        // mouse aren't, so nothing is listed. Wine: dlls/dinput/dinput.c try_enum_device skips a
+        // device without DIDC_FORCEFEEDBACK under that flag.
+        let force_feedback_only = _dwFlags & 0x100 != 0;
+        if force_feedback_only {
+        } else if matches!(dwDevType & 0xff, 0 | 3 | 0x13) {
             kinds.push(DeviceKind::Keyboard);
         }
-        if matches!(dwDevType & 0xff, 0 | 2 | 0x12) {
+        if !force_feedback_only && matches!(dwDevType & 0xff, 0 | 2 | 0x12) {
             kinds.push(DeviceKind::Mouse);
         }
         let legacy = dinput::lock().legacy.contains(&this);
