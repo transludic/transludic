@@ -451,7 +451,14 @@ fn open(ctx: &mut Context, path: &str, mode: &str) -> Option<(i32, u32)> {
     let host_path = if mode.starts_with(['r', 'R']) && !plus {
         kernel32::resolve_path(path)
     } else {
-        kernel32::resolve_for_write(path, !mode.starts_with(['w', 'W']))
+        match kernel32::resolve_for_write(path, !mode.starts_with(['w', 'W'])) {
+            Ok(p) => p,
+            Err(code) => {
+                // A directory only the overlay has (issue 1268): EACCES.
+                super::path::set_oserr(ctx, code);
+                return None;
+            }
+        }
     };
     match opts.open(&host_path) {
         Ok(file) => {
@@ -1324,19 +1331,14 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     if !matches!(shflag, 0x10 | 0x20 | 0x30 | 0x40 | 0x80) {
         return -1;
     }
-    // Wine: _O_RDONLY|_O_TRUNC is TRUNCATE_EXISTING with GENERIC_READ, which truncates and
-    // gives a read-only descriptor (tools/wineprobe/msvcrt_batch3): the host file is cut first,
-    // then opened for reading.
-    if oflag & 3 == 0 && oflag & O_TRUNC != 0 && oflag & O_CREAT == 0 {
-        let p = kernel32::resolve_for_write(path, false);
-        let cut = host::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&p);
-        if let Err(e) = cut {
-            super::path::set_oserr(ctx, kernel32::io_error_code(&e));
-            return -1;
-        }
+    // _O_TRUNC without _O_CREAT and without write access (_O_RDONLY, or access mode 3) is
+    // CreateFile(TRUNCATE_EXISTING) without GENERIC_WRITE, which Windows refuses
+    // ERROR_INVALID_PARAMETER (Wine's kernel32 tests file.c test_CreateFile rows 22, 23):
+    // _doserrno 87, errno EINVAL, nothing truncated. Microsoft wins over Wine here, whose
+    // CreateFile truncates (todo_wine there; tools/wineprobe/msvcrt_batch3 recorded that).
+    if oflag & O_TRUNC != 0 && oflag & O_CREAT == 0 && !matches!(oflag & 3, O_WRONLY | O_RDWR) {
+        super::path::set_oserr(ctx, 87);
+        return -1;
     }
     let mut opts = host::fs::OpenOptions::new();
     match oflag & 3 {
@@ -1354,14 +1356,25 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     // file for reading as it is and only creates a missing one, in real directories, as
     // CreateFile does.
     let excl = oflag & O_CREAT != 0 && oflag & O_EXCL != 0;
-    let host_path = if excl {
+    // A directory only the overlay has is EACCES for every open (issue 1268; kernel32
+    // overlay_only_dir), never a real file made to mask it.
+    let resolved = if excl {
         kernel32::resolve_for_create(path)
     } else if oflag & 3 != 0 || oflag & O_TRUNC != 0 {
         kernel32::resolve_for_write(path, oflag & O_TRUNC == 0)
     } else if oflag & O_CREAT != 0 {
         kernel32::resolve_for_create(path)
+    } else if kernel32::overlay_only_dir(path) {
+        Err(5)
     } else {
-        kernel32::resolve_path(path)
+        Ok(kernel32::resolve_path(path))
+    };
+    let host_path = match resolved {
+        Ok(p) => p,
+        Err(code) => {
+            super::path::set_oserr(ctx, code);
+            return -1;
+        }
     };
     if excl {
         opts.write(true).create_new(true);

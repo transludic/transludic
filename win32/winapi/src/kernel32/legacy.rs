@@ -367,7 +367,13 @@ pub fn WritePrivateProfileStringA(
     }
     // Never into the shared THESEUS_OVERLAY: a profile it supplies is written to a real copy
     // (copy-up; the new contents replace it whole).
-    let path = super::resolve_for_write(&guest, false);
+    let path = match super::resolve_for_write(&guest, false) {
+        Ok(p) => p,
+        Err(code) => {
+            super::set_last_error(code); // a directory only the overlay has (issue 1268)
+            return false;
+        }
+    };
     let written = host::fs::OpenOptions::new()
         .write(true)
         .create(true)

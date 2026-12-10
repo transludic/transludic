@@ -920,7 +920,13 @@ fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
     }
     // Never into the shared THESEUS_OVERLAY: an overlaid destination is replaced in the real
     // tree (copy-up, its overlay copy masked).
-    let dst = super::file::resolve_for_write(to, false);
+    let dst = match super::file::resolve_for_write(to, false) {
+        Ok(p) => p,
+        Err(code) => {
+            set_last_error(code); // a directory only the overlay has (issue 1268)
+            return false;
+        }
+    };
     let ok = ok_or_error(host::fs::copy(&src, &dst), what, from);
     if ok {
         set_read_only(&dst, read_only_attr(&src) != 0);

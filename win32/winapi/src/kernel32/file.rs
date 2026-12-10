@@ -123,13 +123,18 @@ pub(crate) struct FileSite {
 /// overlay's contents when `keep` (an open that keeps them: OPEN_EXISTING/OPEN_ALWAYS for
 /// writing, fopen "a" or "r+"), else an empty file (it is about to be truncated or replaced);
 /// its real directories are made, and a whiteout masks the overlay's copy from then on.
-pub(crate) fn resolve_for_write(path: &str, keep: bool) -> std::path::PathBuf {
+/// Err(5), ERROR_ACCESS_DENIED: `path` is a directory only the overlay has (see
+/// overlay_only_dir), never a real file made to mask it.
+pub(crate) fn resolve_for_write(path: &str, keep: bool) -> Result<std::path::PathBuf, u32> {
+    if overlay_only_dir(path) {
+        return Err(5);
+    }
     let site = resolve_site(path);
     let root = initial_cwd();
     let Some(ov) = site.overlay else {
         // (A file made in a directory only the overlay has: its real directories first.)
         make_real_parents(root, &site.real);
-        return redirect(&site.real).unwrap_or(site.real);
+        return Ok(redirect(&site.real).unwrap_or(site.real));
     };
     make_real_parents(root, &site.real);
     // A handle opened earlier still reads the overlay's copy, so it won't see this change
@@ -141,9 +146,8 @@ pub(crate) fn resolve_for_write(path: &str, keep: bool) -> std::path::PathBuf {
         .is_some_and(|m| m.values().any(|p| *p == ov))
     {
         crate::faked::faked!(
-            kind: "differs",
             "kernel32",
-            "THESEUS_OVERLAY copy-up of a file another handle has open: that handle keeps the overlay's contents"
+            "THESEUS_OVERLAY copy-up of a file another CreateFile handle has open: that handle keeps the overlay's contents (CRT descriptors aren't seen)"
         );
     }
     let copied = if keep {
@@ -168,20 +172,37 @@ pub(crate) fn resolve_for_write(path: &str, keep: bool) -> std::path::PathBuf {
             );
         }
     }
-    site.real
+    Ok(site.real)
+}
+
+/// Whether guest `path` names a directory only THESEUS_OVERLAY has (no real file or directory
+/// there): opening, writing or creating it as a file is ERROR_ACCESS_DENIED, as for any
+/// directory without FILE_FLAG_BACKUP_SEMANTICS (Wine's kernel32 tests file.c test_CreateFile,
+/// the directory loop 4572-4601: 5 for every disposition, but TRUNCATE_EXISTING|GENERIC_READ's
+/// 87), never a real file masking it (issue 1268).
+pub(crate) fn overlay_only_dir(path: &str) -> bool {
+    if overlay().is_none() {
+        return false;
+    }
+    let real = resolve_real(path);
+    !host::fs::exists(&real) && overlay_dir_of(&real).is_some()
 }
 
 /// The host path to create guest file `path` at when it doesn't exist (CREATE_NEW, OPEN_ALWAYS,
 /// C _O_CREAT): its real directories are made first if only the overlay has them; an existing
 /// file (overlaid or real) resolves as resolve_path does and isn't copied up, so a create that
-/// then fails on it (CREATE_NEW, _O_EXCL) changes nothing.
-pub(crate) fn resolve_for_create(path: &str) -> std::path::PathBuf {
+/// then fails on it (CREATE_NEW, _O_EXCL) changes nothing. Err(5): a directory only the overlay
+/// has (see overlay_only_dir).
+pub(crate) fn resolve_for_create(path: &str) -> Result<std::path::PathBuf, u32> {
+    if overlay_only_dir(path) {
+        return Err(5);
+    }
     let seen = resolve_path(path);
     if host::fs::exists(&seen) {
-        return seen;
+        return Ok(seen);
     }
     make_real_parents(initial_cwd(), &resolve_real(path));
-    resolve_path(path)
+    Ok(resolve_path(path))
 }
 
 /// Make the real tree's directories above `real` (under `root`) that exist only in the
@@ -863,29 +884,28 @@ pub(super) fn create_file(
         CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING
     );
     let creates = !matches!(dwCreationDisposition, CreationDisposition::OPEN_EXISTING);
-    // A directory only the overlay has isn't a file to write, replace or create over:
-    // ERROR_ACCESS_DENIED, as for a real directory without FILE_FLAG_BACKUP_SEMANTICS (kernel32
-    // tests file.c test_CreateFileA's path table, "removeme"), never a real file masking it
-    // (issue 1268). CREATE_NEW reports the collision instead (below).
-    if (write || replaces || creates)
-        && !matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
-    {
-        let real = resolve_real(name);
-        if !host::fs::exists(&real) && overlay_dir_of(&real).is_some() {
-            super::set_last_error(5); // ERROR_ACCESS_DENIED
-            return crate::HANDLE::invalid();
-        }
+    // A directory only the overlay has isn't a file, for any disposition or access:
+    // ERROR_ACCESS_DENIED (see overlay_only_dir; TRUNCATE_EXISTING without GENERIC_WRITE was
+    // refused above, 87, as Windows orders them), never a real file masking it (issue 1268).
+    if overlay_only_dir(name) {
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return crate::HANDLE::invalid();
     }
-    let path = if (write || replaces)
+    let resolved = if (write || replaces)
         && !matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
     {
         resolve_for_write(name, !replaces)
-    } else {
+    } else if creates {
         // A file made in a directory only the overlay has: its real directories first.
-        if creates {
-            resolve_for_create(name)
-        } else {
-            resolve_path(name)
+        resolve_for_create(name)
+    } else {
+        Ok(resolve_path(name))
+    };
+    let path = match resolved {
+        Ok(p) => p,
+        Err(code) => {
+            super::set_last_error(code);
+            return crate::HANDLE::invalid();
         }
     };
     let read = access_grants(dwDesiredAccess, false);

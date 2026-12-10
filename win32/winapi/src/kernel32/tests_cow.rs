@@ -535,9 +535,9 @@ fn new_profile_in_an_overlay_directory() {
     );
 }
 
-// provenance: clean (expected values: Wine's kernel32 tests file.c test_CreateFileA path table,
-// "removeme": a directory opened as a file without FILE_FLAG_BACKUP_SEMANTICS is
-// ERROR_ACCESS_DENIED; test_CreateFile rows 22-26 for the parameter check's order)
+// provenance: clean (expected values: Wine's kernel32 tests file.c test_CreateFile, the
+// directory loop 4572-4601: a directory opened as a file is ERROR_ACCESS_DENIED for every
+// disposition, TRUNCATE_EXISTING with GENERIC_READ ERROR_INVALID_PARAMETER; rows 22-26)
 /// Issue 1268: CREATE_ALWAYS, OPEN_ALWAYS or a write open of a name that is a directory only
 /// the overlay has: ERROR_ACCESS_DENIED, no real file masking the directory. And
 /// TRUNCATE_EXISTING without GENERIC_WRITE of a read-only file is the parameter error (87)
@@ -554,6 +554,9 @@ fn overlay_directory_names_are_not_files() {
                 (GENERIC_WRITE, CreationDisposition::CREATE_ALWAYS),
                 (0x8000_0000, CreationDisposition::OPEN_ALWAYS),
                 (GENERIC_WRITE, CreationDisposition::OPEN_EXISTING),
+                (GENERIC_WRITE, CreationDisposition::CREATE_NEW),
+                (0x8000_0000, CreationDisposition::CREATE_NEW),
+                (0x8000_0000, CreationDisposition::OPEN_EXISTING),
             ] {
                 set_last_error(0xdeadbeef);
                 let h = open(&mut ctx, "Save\\Dir", access, disp);
@@ -572,6 +575,69 @@ fn overlay_directory_names_are_not_files() {
             );
             assert!(h.is_invalid());
             assert_eq!(last_error(), 87);
+        },
+    );
+}
+
+// provenance: clean (expected values: the directory loop of Wine's kernel32 tests file.c
+// test_CreateFile, 4572-4601: a directory is never opened or made as a file, ERROR_ACCESS_DENIED,
+// errno EACCES through the CRT; test_CreateFile rows 22, 23 for TRUNCATE_EXISTING without
+// GENERIC_WRITE, ERROR_INVALID_PARAMETER, errno EINVAL)
+/// Review 2 of k32cow, items 2 and 3: every writer refuses a directory only the overlay has
+/// (_open with _O_CREAT, fopen "w"/"a", WritePrivateProfileString, CopyFile's destination), no
+/// real file masking it; _open(_O_RDONLY|_O_TRUNC) of an overlay file is EINVAL with nothing
+/// copied up.
+#[test]
+fn every_writer_refuses_an_overlay_directory_name() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::every_writer_refuses_an_overlay_directory_name"
+        ),
+        || {
+            let root = tree(
+                "writers",
+                &[("src.sav", b"src")],
+                &[("Dir/x.sav", b"x"), ("t.sav", b"overlay")],
+            );
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let errno = |ctx: &mut runtime::Context| {
+                let at = crate::msvcrt::_errno(ctx);
+                ctx.memory.read::<i32>(at)
+            };
+            put_a(&mut ctx, 0x2000, b"Save\\Dir\0");
+            // _O_WRONLY|_O_CREAT, _O_RDONLY|_O_CREAT, _O_WRONLY|_O_CREAT|_O_EXCL
+            for oflag in [0x1 | 0x100, 0x100, 0x1 | 0x100 | 0x400] {
+                assert_eq!(crate::msvcrt::_open(&mut ctx, 0x2000, oflag, 0x180), -1);
+                assert_eq!(errno(&mut ctx), 13, "{oflag:#x}"); // EACCES
+            }
+            for mode in [&b"w\0"[..], b"a\0"] {
+                put_a(&mut ctx, 0x2100, mode);
+                assert_eq!(crate::msvcrt::fopen(&mut ctx, 0x2000, 0x2100), 0);
+            }
+            put_a(&mut ctx, 0x2200, b"S\0");
+            put_a(&mut ctx, 0x2300, b"k\0");
+            put_a(&mut ctx, 0x2400, b"v\0");
+            put_a(&mut ctx, 0x2500, b".\\Save\\Dir\0");
+            set_last_error(0xdeadbeef);
+            assert!(!WritePrivateProfileStringA(
+                &mut ctx, 0x2200, 0x2300, 0x2400, 0x2500
+            ));
+            put_a(&mut ctx, 0x2600, b"Save\\src.sav\0");
+            set_last_error(0xdeadbeef);
+            assert!(!CopyFileA(&mut ctx, Ptr::new(0x2600), Ptr::new(0x2000), false));
+            assert_eq!(last_error(), 5);
+            assert!(!root.join("Save/Dir").exists());
+            assert_eq!(guest_bytes("Save\\Dir\\x.sav").unwrap(), b"x");
+            // _O_RDONLY|_O_TRUNC and access mode 3 with _O_TRUNC: EINVAL, nothing copied up.
+            put_a(&mut ctx, 0x2000, b"Save\\t.sav\0");
+            for oflag in [0x200, 0x3 | 0x200] {
+                assert_eq!(crate::msvcrt::_open(&mut ctx, 0x2000, oflag, 0x180), -1);
+                assert_eq!(errno(&mut ctx), 22, "{oflag:#x}"); // EINVAL
+                assert!(!root.join("Save/t.sav").exists());
+                assert_eq!(guest_bytes("Save\\t.sav").unwrap(), b"overlay");
+            }
         },
     );
 }
