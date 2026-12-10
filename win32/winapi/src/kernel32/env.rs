@@ -45,6 +45,11 @@ fn environment_copy(ctx: &mut Context, wide: bool) -> u32 {
 /// the THESEUS_ENV_ configuration ones the host passes (env_get) aren't enumerable here.
 #[win32_derive::dllexport]
 pub fn GetEnvironmentStrings(ctx: &mut Context) -> u32 {
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "GetEnvironmentStrings(A/W): THESEUS_ENV_ variables (GetEnvironmentVariable finds them) aren't listed"
+    );
     environment_copy(ctx, false)
 }
 
@@ -52,6 +57,11 @@ pub fn GetEnvironmentStrings(ctx: &mut Context) -> u32 {
 /// the environment on the process heap (the UCRT needs one: it has no ANSI fallback).
 #[win32_derive::dllexport]
 pub fn GetEnvironmentStringsW(ctx: &mut Context) -> u32 {
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "GetEnvironmentStrings(A/W): THESEUS_ENV_ variables (GetEnvironmentVariable finds them) aren't listed"
+    );
     environment_copy(ctx, true)
 }
 

@@ -112,6 +112,10 @@ pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u3
         crate::kernel32::exit_thread(ctx, dwExitCode);
     }
     log::warn!("TerminateThread({hThread:?}, {dwExitCode}): another thread isn't stopped");
+    crate::faked::faked!(
+        "kernel32",
+        "TerminateThread of another thread: TRUE, but the thread keeps running (threads take turns here)"
+    );
     true
 }
 

@@ -298,3 +298,102 @@ fn unterminated_strings_at_the_end_of_memory() {
     assert_eq!(last_error(), 87);
     assert_eq!(ctx.memory.read_cstr(end - 4), b"xxxx");
 }
+
+// provenance: clean (expected values: Wine 12 dlls/kernel32/profile.c WritePrivateProfileStringW
+// and kernel32 tests profile.c: a written key reads back; a NULL string deletes the key, a NULL
+// key the section; all-NULL (flush) is FALSE)
+/// WritePrivateProfileStringA writes the .ini: a new file and section, a replaced value (its
+/// leading spaces dropped), a deleted key and section; GetPrivateProfileStringA reads each back
+/// (issue 1134).
+#[test]
+fn private_profile_writes_read_back() {
+    in_own_process(
+        concat!(module_path!(), "::private_profile_writes_read_back"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir =
+                std::env::temp_dir().join(format!("winapi-k32minor-ini-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_current_dir(&dir).unwrap();
+            let (file, app, other, key, k2, val, def, out) = (
+                0x2000u32, 0x2100, 0x2180, 0x2200, 0x2280, 0x2300, 0x2400, 0x3000,
+            );
+            put_a(&mut ctx, file, b"t.ini\0");
+            put_a(&mut ctx, app, b"Game\0");
+            put_a(&mut ctx, other, b"Other\0");
+            put_a(&mut ctx, key, b"Level\0");
+            put_a(&mut ctx, k2, b"Name\0");
+            put_a(&mut ctx, def, b"none\0");
+            let get = |ctx: &mut runtime::Context, app: u32, key: u32| {
+                let n = GetPrivateProfileStringA(ctx, app, key, def, out, 64, file);
+                ctx.memory
+                    .read_str(out)
+                    .to_string()
+                    .chars()
+                    .take(n as usize)
+                    .collect::<String>()
+            };
+            put_a(&mut ctx, val, b"  3\0");
+            assert!(WritePrivateProfileStringA(&mut ctx, app, key, val, file));
+            assert_eq!(get(&mut ctx, app, key), "3");
+            put_a(&mut ctx, val, b"Bob\0");
+            assert!(WritePrivateProfileStringA(&mut ctx, app, k2, val, file));
+            assert!(WritePrivateProfileStringA(&mut ctx, other, key, val, file));
+            put_a(&mut ctx, val, b"7\0");
+            assert!(WritePrivateProfileStringA(&mut ctx, app, key, val, file));
+            assert_eq!(get(&mut ctx, app, key), "7");
+            assert_eq!(get(&mut ctx, app, k2), "Bob");
+            assert_eq!(get(&mut ctx, other, key), "Bob");
+            assert!(WritePrivateProfileStringA(&mut ctx, app, key, 0, file));
+            assert_eq!(get(&mut ctx, app, key), "none");
+            assert_eq!(get(&mut ctx, app, k2), "Bob");
+            assert!(WritePrivateProfileStringA(&mut ctx, app, 0, 0, file));
+            assert_eq!(get(&mut ctx, app, k2), "none");
+            assert_eq!(get(&mut ctx, other, key), "Bob");
+            assert!(!WritePrivateProfileStringA(&mut ctx, 0, 0, 0, file));
+            let text = std::fs::read_to_string(dir.join("t.ini")).unwrap();
+            assert_eq!(text, "[Other]\r\nLevel=Bob\r\n");
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine 12 dlls/kernelbase/sync.c OpenFileMappingW
+// (NtOpenSection: a name that doesn't exist is STATUS_OBJECT_NAME_NOT_FOUND, ERROR_FILE_NOT_FOUND))
+/// OpenFileMappingW finds a mapping this process made under that name; another name is NULL
+/// with ERROR_FILE_NOT_FOUND (issue 1083).
+#[test]
+fn open_file_mapping_finds_named_mappings() {
+    in_own_process(
+        concat!(module_path!(), "::open_file_mapping_finds_named_mappings"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            {
+                let mut m = mappings();
+                m.set_limit(0x80_0000);
+                assert!(m.reserve_at("null".into(), 0, 0x10000));
+            }
+            let name: Vec<u16> = "Local\\k32minor".encode_utf16().chain([0]).collect();
+            for (i, u) in name.iter().enumerate() {
+                ctx.memory.write::<u16>(0x2000 + 2 * i as u32, *u);
+            }
+            let m = CreateFileMappingW(
+                &mut ctx,
+                crate::HANDLE::invalid(),
+                0,
+                4, // PAGE_READWRITE
+                0,
+                0x1000,
+                0x2000,
+            );
+            assert!(!m.is_null());
+            let h = OpenFileMappingW(&mut ctx, 2, false, 0x2000);
+            assert_eq!(h, m.to_raw());
+            ctx.memory.write::<u16>(0x2000, b'X' as u16);
+            set_last_error(0xdeadbeef);
+            assert_eq!(OpenFileMappingW(&mut ctx, 2, false, 0x2000), 0);
+            assert_eq!(last_error(), 2);
+        },
+    );
+}

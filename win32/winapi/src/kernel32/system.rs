@@ -205,15 +205,40 @@ pub fn ExpandEnvironmentStringsW(ctx: &mut Context, lpSrc: u32, lpDst: u32, nSiz
     total
 }
 
-/// No named shared memory (SDL looks for another instance's, for example).
+/// OpenFileMappingW: a mapping this process made under that name (another handle to it);
+/// none is ERROR_FILE_NOT_FOUND, an object of another kind ERROR_INVALID_HANDLE, NULL
+/// ERROR_INVALID_PARAMETER. There is no other process, so another instance's shared memory
+/// (SDL looks for one) is never found, as when none runs (issue 1083: NULL without an error).
+// Wine: dlls/kernelbase/sync.c OpenFileMappingW (NtOpenSection)
 #[win32_derive::dllexport]
 pub fn OpenFileMappingW(
     ctx: &mut Context,
-    dwDesiredAccess: u32,
-    bInheritHandle: bool,
+    _dwDesiredAccess: u32,
+    _bInheritHandle: bool,
     lpName: u32,
 ) -> u32 {
-    0
+    if lpName == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let name = ctx.memory.read_wstr(lpName).to_string_lossy();
+    let mut k = super::lock();
+    let Some(&h) = k.names.get(&name) else {
+        drop(k);
+        super::set_last_error(2); // ERROR_FILE_NOT_FOUND
+        return 0;
+    };
+    match k.objects.get_mut(h) {
+        Some(super::Object::FileMapping(m)) => {
+            m.refs = m.refs.saturating_add(1);
+            h.to_raw()
+        }
+        _ => {
+            drop(k);
+            super::set_last_error(6); // ERROR_INVALID_HANDLE
+            0
+        }
+    }
 }
 
 /// Adds `Condition` (3 bits) for each VER_* bit of `TypeMask` to the 64-bit condition mask:
@@ -324,6 +349,9 @@ pub fn VerifyVersionInfoW(
     )
 }
 
+/// RtlAddFunctionTable: the table isn't kept (no x64 unwinding walks it here), reported
+/// (issue 1083).
+// Wine: dlls/ntdll/unwind.c RtlAddFunctionTable
 #[win32_derive::dllexport]
 pub fn RtlAddFunctionTable(
     _ctx: &mut Context,
@@ -331,6 +359,10 @@ pub fn RtlAddFunctionTable(
     EntryCount: u32,
     BaseAddress: u32,
 ) -> bool {
+    crate::faked::faked!(
+        "kernel32",
+        "RtlAddFunctionTable: the function table isn't kept (no unwinding through it)"
+    );
     true
 }
 
