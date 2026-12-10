@@ -528,6 +528,7 @@ pub fn RegQueryValueA(
 /// reporting success without a key had Red Alert go on to read values through unimplemented
 /// calls (RegQueryValueA, RegEnumKeyExA).
 // provenance: wine-informed dlls/kernelbase/registry.c RegOpenKeyExA
+// Wine: dlls/kernelbase/registry.c RegOpenKeyExA
 #[win32_derive::dllexport]
 pub fn RegOpenKeyExA(
     ctx: &mut Context,
@@ -957,6 +958,8 @@ fn create_key(
 }
 
 /// Delete a key (in memory for the run, as created keys are; see registry::create).
+// Wine: dlls/advapi32/registry.c RegDeleteKeyA (RegDeleteKeyExA: a key with subkeys or none
+// is an error; here ERROR_FILE_NOT_FOUND)
 #[win32_derive::dllexport]
 pub fn RegDeleteKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32) -> u32 /* WIN32_ERROR */ {
     let sub = ansi_arg(ctx, lpSubKey);
