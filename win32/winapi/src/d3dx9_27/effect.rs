@@ -2141,15 +2141,17 @@ pub mod ID3DXEffect {
         // Microsoft's d3dx9_27 writes past the parameter's end on into the values after it
         // (set_raw_value; tools/wineprobe/d3dx9_effect_raw.ms-d3dx9_27.txt): only an unknown
         // parameter, an object or a typed struct is refused before the read. Data past the
-        // guest memory faults (guest::bad_pointer), all `bytes` of it as Microsoft reads them;
-        // only the bytes that land (raw_room) are copied, never a guest-sized buffer.
+        // guest memory faults (guest::bad_pointer), all `bytes` of it as Microsoft reads them,
+        // when any byte lands; only those (raw_room) are copied, never a guest-sized buffer.
+        // When none lands (an offset past the parameter), nothing is read: S_OK whatever
+        // `data` is (whether Microsoft reads it then isn't probed).
         let (room, stop) = match on_param(ctx, this, parameter, |fx, p| {
             fx.raw_room(p, byte_offset, bytes as usize)
         }) {
             Ok(r) => r,
             Err(f) => return hr(Err(f)),
         };
-        if crate::guest::user_bytes(&ctx.memory, data, bytes as usize).is_none() {
+        if room != 0 && crate::guest::user_bytes(&ctx.memory, data, bytes as usize).is_none() {
             crate::guest::bad_pointer("ID3DXEffect::SetRawValue", data);
             return D3DERR_INVALIDCALL;
         }
@@ -2172,8 +2174,11 @@ pub mod ID3DXEffect {
                 "ID3DXEffect::SetRawValue past the last parameter: the rest dropped (Microsoft writes on into its first)"
             ),
         }
-        let Some(src) = crate::guest::user_bytes(&ctx.memory, data, room).map(|b| b.to_vec())
-        else {
+        let src = if room == 0 {
+            Vec::new()
+        } else if let Some(b) = crate::guest::user_bytes(&ctx.memory, data, room) {
+            b.to_vec()
+        } else {
             crate::guest::bad_pointer("ID3DXEffect::SetRawValue", data);
             return D3DERR_INVALIDCALL;
         };

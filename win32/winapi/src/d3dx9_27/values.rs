@@ -593,14 +593,9 @@ impl Effect {
         let walk = self.raw_walk(p, offset, data.len())?;
         let mut at = walk.start;
         let mut written = 0usize;
+        let mut untransposed = false;
         for seg in &walk.segs {
-            if !seg.matrix && matches!(seg.class, PC_MATRIX_ROWS | PC_MATRIX_COLUMNS) {
-                // Microsoft's layout for these wasn't recorded (Wine: E_NOTIMPL).
-                crate::faked::faked!(
-                    "d3dx9",
-                    "ID3DXEffect::SetRawValue: non-4x4 or column-class matrix stored untransposed (unverified)"
-                );
-            }
+            untransposed |= !seg.matrix && matches!(seg.class, PC_MATRIX_ROWS | PC_MATRIX_COLUMNS);
             let from = at.saturating_sub(seg.base);
             for rel_in in from..seg.len {
                 let Some(&b) = data.get(written) else { break };
@@ -618,6 +613,13 @@ impl Effect {
                 written = written.saturating_add(1);
             }
             at = seg.base.saturating_add(seg.len);
+        }
+        if untransposed {
+            // Microsoft's layout for these wasn't recorded (Wine: E_NOTIMPL).
+            crate::faked::faked!(
+                "d3dx9",
+                "ID3DXEffect::SetRawValue: non-4x4 or column-class matrix stored untransposed (unverified)"
+            );
         }
         if walk.segs.is_empty() {
             self.set_dirty(p);

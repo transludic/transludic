@@ -101,14 +101,18 @@ fn struct_members_and_past_the_end() {
     assert_ne!(sm_now.get(..4), Some(&[503, 5, 9, 13][..]));
 }
 
-/// An oversize write into the last parameter: only its own bytes change; the value storage
-/// after it (annotations, state values) is left alone, and only what lands is counted.
+/// An oversize write into the last parameter. Ours writes c's own bytes and drops the rest: the
+/// storage after c (annotations, state values) is left alone by policy, and sm too, where
+/// Microsoft wraps c's excess (the probe's SetRawValue(c,8,16): sm.mm's floats 0 and 4 become
+/// 503 and 504). Known divergence, issue 1238.
 #[test]
 fn oversize_write_leaves_the_rest_of_storage() {
     let mut e = Effect::parse(RAW_FX).unwrap();
     let c = p(&e, "c");
     let c_end = e.params[c].data + e.params[c].bytes as usize;
     let before = e.values.clone();
+    let (sa, a, b) = (value(&e, "sa"), value(&e, "a"), value(&e, "b"));
+    let sm = value(&e, "sm");
     assert_eq!(
         e.raw_room(c, 0, 4096).unwrap(),
         (16, Some(super::values::RawStop::End))
@@ -119,8 +123,15 @@ fn oversize_write_leaves_the_rest_of_storage() {
     e.set_raw_value(c, &data, 0).unwrap();
     assert_eq!(value(&e, "c"), vec![0, 1, 2, 3]);
     assert_eq!(e.values.get(c_end..), before.get(c_end..));
+    // sa, a and b unchanged: our policy (Microsoft likely wraps through them as well; unprobed
+    // for this write: issue 1238).
     assert_eq!(
-        e.values.get(..e.params[c].data),
-        before.get(..e.params[c].data)
+        (value(&e, "sa"), value(&e, "a"), value(&e, "b")),
+        (sa, a, b)
     );
+    // The probe's write: c gets 501 502, Microsoft's sm gets 503 and 504.
+    raw(&mut e, "c", 501, 8, 16);
+    let sm_now = value(&e, "sm");
+    assert_eq!(sm_now, sm, "issue 1238 changed");
+    assert_ne!((sm_now.first(), sm_now.get(4)), (Some(&503), Some(&504)));
 }
