@@ -354,7 +354,12 @@ fn profile_edit(ini: &[u8], app: &[u8], key: Option<&[u8]>, value: Option<&[u8]>
         (None, None) => {}
         (Some(s), None) => {
             let e = end(s, &lines);
-            lines.drain(s..e);
+            let mut i = 0usize;
+            lines.retain(|_| {
+                let keep = !(s..e).contains(&i);
+                i = i.wrapping_add(1);
+                keep
+            });
         }
         (start, Some(key)) => {
             let found = start.and_then(|s| {
