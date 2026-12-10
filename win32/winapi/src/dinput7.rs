@@ -33,6 +33,15 @@ pub(crate) const DIERR_NOTINITIALIZED: u32 = 0x8007_0015;
 pub(crate) const DIERR_OLDDIRECTINPUTVERSION: u32 = 0x8007_047e;
 /// DIERR_BETADIRECTINPUTVERSION (HRESULT_FROM_WIN32(ERROR_RMODE_APP)).
 pub(crate) const DIERR_BETADIRECTINPUTVERSION: u32 = 0x8007_0481;
+/// DI_NOTATTACHED (S_FALSE).
+pub(crate) const DI_NOTATTACHED: u32 = 1;
+/// E_HANDLE.
+pub(crate) const E_HANDLE: u32 = 0x8007_0006;
+/// DIDEVTYPE_JOYSTICK: the highest device type EnumDevices takes.
+const DIDEVTYPE_JOYSTICK: u32 = 4;
+/// The DIEDFL_* flags IDirectInput7::EnumDevices takes (Wine: include/dinput.h): ATTACHEDONLY,
+/// FORCEFEEDBACK, INCLUDEALIASES, INCLUDEPHANTOMS (not DirectInput 8's INCLUDEHIDDEN).
+const DIEDFL_DI7: u32 = 0x0000_0001 | 0x0000_0100 | 0x0001_0000 | 0x0002_0000;
 
 /// The interfaces one IDirectInput7 object answers (Wine: dlls/dinput/dinput.c
 /// dinput7_QueryInterface): IDirectInputA, 2A and 7A; IUnknown and the W ones are the W
@@ -60,7 +69,11 @@ pub(crate) fn iid_name(ctx: &Context, riid: u32) -> Option<&'static str> {
 /// Whether DirectInputCreateEx and QueryInterface hand this object out for `riid` (and whether
 /// as a stand-in for a W interface).
 pub(crate) fn answers(ctx: &Context, riid: u32) -> Option<bool> {
-    let name = iid_name(ctx, riid)?;
+    answers_named(iid_name(ctx, riid)?)
+}
+
+/// `answers`, for the IID named `name`.
+fn answers_named(name: &str) -> Option<bool> {
     if A_IIDS.contains(&name) {
         Some(false)
     } else if W_IIDS.contains(&name) {
@@ -68,6 +81,49 @@ pub(crate) fn answers(ctx: &Context, riid: u32) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// The interfaces CreateDeviceEx hands a device out for (Wine: dlls/dinput/device.c
+/// dinput_device_QueryInterface): IDirectInputDeviceA, 2A, 7A and 8A; IUnknown and the W ones
+/// are the W interface there, which the A device stands in for (a faked feature). None for any
+/// other IID (E_NOINTERFACE).
+fn device_answers(name: Option<&str>) -> Option<bool> {
+    const A: [&str; 4] = [
+        "IID_IDirectInputDeviceA",
+        "IID_IDirectInputDevice2A",
+        "IID_IDirectInputDevice7A",
+        "IID_IDirectInputDevice8A",
+    ];
+    const W: [&str; 5] = [
+        "IID_IUnknown",
+        "IID_IDirectInputDeviceW",
+        "IID_IDirectInputDevice2W",
+        "IID_IDirectInputDevice7W",
+        "IID_IDirectInputDevice8W",
+    ];
+    let name = name?;
+    if A.contains(&name) {
+        Some(false)
+    } else if W.contains(&name) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Whether the program's layout opts in to IDirectInput7 objects: "dynamic dinput7" for the
+/// object's methods and "dynamic dinput8" for its devices' (dinput8.rs), or vtables built
+/// already (com::can_make).
+pub(crate) fn opted_in() -> bool {
+    com::can_make(
+        DLL,
+        unsafe { *std::ptr::addr_of!(IDirectInput7::VTABLE) },
+        IDirectInput7::EXPORTS,
+    ) && com::can_make(
+        "dinput8",
+        unsafe { *std::ptr::addr_of!(crate::dinput8::IDirectInputDevice8::VTABLE) },
+        crate::dinput8::IDirectInputDevice8::EXPORTS,
+    )
 }
 
 /// The DirectInput versions Initialize accepts (Wine: dlls/dinput/dinput.c dinput7_Initialize:
@@ -141,6 +197,14 @@ pub mod IDirectInput7 {
                 DI_OK
             }
             None => {
+                if iid_name(ctx, riid) == Some("IID_IDirectInputJoyConfig8") {
+                    // Wine answers it with its IDirectInputJoyConfig8 interface; there is none
+                    // here.
+                    crate::faked::faked!(
+                        "dinput",
+                        "IDirectInput7::QueryInterface(IID_IDirectInputJoyConfig8): refused (E_NOINTERFACE)"
+                    );
+                }
                 ctx.memory.write::<u32>(ppvObject, 0);
                 DIERR_NOINTERFACE
             }
@@ -168,12 +232,22 @@ pub mod IDirectInput7 {
     }
 
     /// HRESULT (REFGUID rguid; LPDIRECTINPUTDEVICEA *lplpDirectInputDevice; LPUNKNOWN pUnkOuter)
-    // Wine: dlls/dinput/dinput.c dinput7_CreateDevice (dinput7_CreateDeviceEx with
-    // IID_IDirectInputDeviceW)
+    // Wine: dlls/dinput/ansi.c dinput7_a_CreateDevice (no out is E_POINTER) and dinput.c
+    // dinput7_CreateDevice (dinput7_CreateDeviceEx with IID_IDirectInputDeviceW; the A one here)
     #[win32_derive::dllexport]
     pub fn CreateDevice(ctx: &mut Context, this: u32, rguid: u32, out: u32, outer: u32) -> u32 {
         note("IDirectInput7::CreateDevice");
-        IDirectInput8::CreateDevice(ctx, this, rguid, out, outer)
+        if out == 0 {
+            return E_POINTER;
+        }
+        create_device_ex(
+            ctx,
+            this,
+            rguid,
+            Some("IID_IDirectInputDeviceA"),
+            out,
+            outer,
+        )
     }
 
     /// HRESULT (DWORD dwDevType; LPDIENUMDEVICESCALLBACKA lpCallback; LPVOID pvRef; DWORD dwFlags)
@@ -188,22 +262,57 @@ pub mod IDirectInput7 {
         dwFlags: u32,
     ) -> u32 {
         note("IDirectInput7::EnumDevices");
+        // Wine: dlls/dinput/dinput.c dinput7_EnumDevices: no callback, a type past
+        // DIDEVTYPE_JOYSTICK or an unknown flag is DIERR_INVALIDPARAM; then dinput8_EnumDevices's
+        // DIERR_NOTINITIALIZED for an object never initialized.
+        if lpCallback == 0 || dwDevType > DIDEVTYPE_JOYSTICK || dwFlags & !DIEDFL_DI7 != 0 {
+            return DIERR_INVALIDPARAM;
+        }
+        if version(this) == 0 {
+            return DIERR_NOTINITIALIZED;
+        }
         IDirectInput8::EnumDevices(ctx, this, dwDevType, lpCallback, pvRef, dwFlags)
     }
 
     /// HRESULT (REFGUID rguidInstance)
-    // Wine: dlls/dinput/dinput.c dinput7_GetDeviceStatus
+    // Wine: dlls/dinput/dinput.c dinput7_GetDeviceStatus: no guid is E_POINTER, an object
+    // never initialized DIERR_NOTINITIALIZED, a device CreateDevice can't make DI_NOTATTACHED
+    // (Wine's tests/dinput.c test_GetDeviceStatus marks GUID_Unknown todo_wine: Windows says
+    // DIERR_DEVICENOTREG there; Wine's value is kept, as the review asked).
     #[win32_derive::dllexport]
     pub fn GetDeviceStatus(ctx: &mut Context, this: u32, rguidInstance: u32) -> u32 {
         note("IDirectInput7::GetDeviceStatus");
-        IDirectInput8::GetDeviceStatus(ctx, this, rguidInstance)
+        if rguidInstance == 0 {
+            return E_POINTER;
+        }
+        if version(this) == 0 {
+            return DIERR_NOTINITIALIZED;
+        }
+        match crate::dinput8::IDirectInput8::create_device(ctx, this, rguidInstance) {
+            Ok(device) => {
+                crate::dinput8::IDirectInputDevice8::Release(ctx, device);
+                DI_OK
+            }
+            Err(_) => DI_NOTATTACHED,
+        }
     }
 
     /// HRESULT (HWND hwndOwner; DWORD dwFlags)
-    // Wine: dlls/dinput/dinput.c dinput7_RunControlPanel
+    // Wine: dlls/dinput/dinput.c dinput7_RunControlPanel: an owner that is no window is
+    // E_HANDLE, then flags DIERR_INVALIDPARAM, then an object never initialized
+    // DIERR_NOTINITIALIZED; then dinput.rs's (no control panel to start).
     #[win32_derive::dllexport]
-    pub fn RunControlPanel(ctx: &mut Context, _this: u32, hwndOwner: u32, dwFlags: u32) -> u32 {
+    pub fn RunControlPanel(ctx: &mut Context, this: u32, hwndOwner: u32, dwFlags: u32) -> u32 {
         note("IDirectInput7::RunControlPanel");
+        if hwndOwner != 0 && !crate::user32::is_window(hwndOwner) {
+            return E_HANDLE;
+        }
+        if dwFlags != 0 {
+            return DIERR_INVALIDPARAM;
+        }
+        if version(this) == 0 {
+            return DIERR_NOTINITIALIZED;
+        }
         crate::dinput::IDirectInput::RunControlPanel(ctx, 0, hwndOwner, dwFlags)
     }
 
@@ -259,6 +368,23 @@ pub mod IDirectInput7 {
         lpUnknownOuter: u32,
     ) -> u32 {
         note("IDirectInput7::CreateDeviceEx");
+        let name = iid_name(ctx, riid);
+        create_device_ex(ctx, this, rguid, name, pvOut, lpUnknownOuter)
+    }
+
+    /// CreateDeviceEx's work, for the interface named `iid` (None: an IID not known here).
+    // Wine: dlls/dinput/dinput.c dinput7_CreateDeviceEx: no out is E_POINTER; *out is NULL
+    // first; no guid E_POINTER; an uninitialized object DIERR_NOTINITIALIZED; then the device,
+    // queried for the interface (dlls/dinput/device.c dinput_device_QueryInterface: an IID that
+    // is no device interface E_NOINTERFACE, *out NULL, the device released).
+    pub(crate) fn create_device_ex(
+        ctx: &mut Context,
+        this: u32,
+        rguid: u32,
+        iid: Option<&str>,
+        pvOut: u32,
+        _lpUnknownOuter: u32,
+    ) -> u32 {
         if pvOut == 0 {
             return E_POINTER;
         }
@@ -269,21 +395,31 @@ pub mod IDirectInput7 {
         if version(this) == 0 {
             return DIERR_NOTINITIALIZED;
         }
-        let hr = IDirectInput8::CreateDevice(ctx, this, rguid, pvOut, lpUnknownOuter);
-        if hr != DI_OK {
-            return hr;
+        let device = match crate::dinput8::IDirectInput8::create_device(ctx, this, rguid) {
+            Ok(device) => device,
+            Err(hr) => return hr,
+        };
+        match device_answers(iid) {
+            Some(w) => {
+                if w {
+                    crate::faked::faked!(
+                        "dinput",
+                        "IDirectInput7::CreateDeviceEx of a W device interface: the A device"
+                    );
+                }
+                ctx.memory.write::<u32>(pvOut, device);
+                DI_OK
+            }
+            None => {
+                crate::dinput8::IDirectInputDevice8::Release(ctx, device);
+                DIERR_NOINTERFACE
+            }
         }
-        let device = ctx.memory.read::<u32>(pvOut);
-        let hr = crate::dinput8::IDirectInputDevice8::QueryInterface(ctx, device, riid, pvOut);
-        crate::dinput8::IDirectInputDevice8::Release(ctx, device);
-        hr
     }
 }
 
-/// DirectInputCreateEx's work (Wine: dlls/dinput/dinput.c DirectInputCreateEx): an IID other
-/// than IDirectInputA/W, 2A/W, 7A/W is DIERR_NOINTERFACE (*out untouched); no out E_POINTER;
-/// then the object, initialized with `hinst` and `version` (failing that, its error, with *out
-/// NULL). With an outer object the answer is DI_OK and *out NULL, as Wine does.
+/// DirectInputCreateEx's work (Wine: dlls/dinput/dinput.c DirectInputCreateEx), for the IID
+/// at `riid`.
 pub fn create_ex(
     ctx: &mut Context,
     hinst: u32,
@@ -292,32 +428,34 @@ pub fn create_ex(
     out: u32,
     outer: u32,
 ) -> u32 {
-    let Some(w) = answers(ctx, riid).filter(|_| iid_name(ctx, riid) != Some("IID_IUnknown")) else {
+    let name = iid_name(ctx, riid);
+    create_ex_named(ctx, hinst, version, name, out, outer)
+}
+
+/// DirectInputCreateEx's work for the interface named `iid` (DirectInputCreateA's is
+/// IID_IDirectInput7A): an IID other than IDirectInputA/W, 2A/W, 7A/W is DIERR_NOINTERFACE
+/// (*out untouched); no out E_POINTER; then the object, initialized with `hinst` and `version`
+/// (failing that, its error, with *out NULL). With an outer object the answer is DI_OK and *out
+/// NULL, as Wine does.
+// Wine: dlls/dinput/dinput.c DirectInputCreateEx
+pub(crate) fn create_ex_named(
+    ctx: &mut Context,
+    hinst: u32,
+    version: u32,
+    iid: Option<&str>,
+    out: u32,
+    outer: u32,
+) -> u32 {
+    let Some(w) = iid.filter(|n| *n != "IID_IUnknown").and_then(answers_named) else {
         return DIERR_NOINTERFACE;
     };
     if out == 0 {
         return E_POINTER;
     }
     // Without "dynamic dinput7" (and dinput8) in the program's layout the methods have no
-    // addresses: refused,
-    // logged (as dsound_propset's IKsPropertySet), rather than a vtable of nothing.
-    // Its devices are DirectInput 8's (dinput8.rs): "dynamic dinput8" too.
-    let registered = |dll: &str, methods: &[&str], built: bool| {
-        built
-            || methods
-                .iter()
-                .all(|m| crate::kernel32::lookup_export(dll, m).is_some())
-    };
-    let ok = registered(
-        DLL,
-        IDirectInput7::EXPORTS,
-        unsafe { *std::ptr::addr_of!(IDirectInput7::VTABLE) } != 0,
-    ) && registered(
-        "dinput8",
-        crate::dinput8::IDirectInputDevice8::EXPORTS,
-        unsafe { *std::ptr::addr_of!(crate::dinput8::IDirectInputDevice8::VTABLE) } != 0,
-    );
-    if !ok {
+    // addresses: refused, logged (as dsound_propset's IKsPropertySet), rather than a vtable of
+    // nothing.
+    if !opted_in() {
         crate::faked::faked!(
             "dinput",
             "DirectInputCreateEx without \"dynamic dinput7\" and \"dynamic dinput8\" in the layout: refused (DIERR_NOINTERFACE)"

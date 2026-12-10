@@ -212,13 +212,26 @@ pub mod IDirectInput8 {
         _pUnkOuter: u32,
     ) -> u32 {
         note("IDirectInput8::CreateDevice");
-        // Wine: dlls/dinput/dinput.c dinput7_CreateDeviceEx/dinput8_CreateDevice: a NULL guid is
-        // E_POINTER; a bad one faults (guest::bad_pointer: E_POINTER here too).
+        match create_device(ctx, this, rguid) {
+            Ok(device) => {
+                ctx.memory.write::<u32>(lplpDirectInputDevice, device);
+                S_OK
+            }
+            Err(hr) => hr,
+        }
+    }
+
+    /// CreateDevice's work: the device for the GUID at `rguid`, with one reference, or the
+    /// error (dinput7.rs's CreateDeviceEx and GetDeviceStatus make devices through this too).
+    // Wine: dlls/dinput/dinput.c dinput7_CreateDeviceEx/dinput8_CreateDevice: a NULL guid is
+    // E_POINTER; a bad one faults (guest::bad_pointer: E_POINTER here too); a GUID that is no
+    // device DIERR_DEVICENOTREG.
+    pub(crate) fn create_device(ctx: &mut Context, this: u32, rguid: u32) -> Result<u32, u32> {
         let Some(guid) = crate::Ptr::<GUID>::new(rguid).read(&ctx.memory) else {
             if rguid != 0 {
                 crate::guest::bad_pointer("IDirectInput8::CreateDevice", rguid);
             }
-            return 0x80004003; // E_POINTER
+            return Err(0x80004003); // E_POINTER
         };
         let kind = if guid == GUID_SysKeyboard {
             DeviceKind::Keyboard
@@ -226,13 +239,12 @@ pub mod IDirectInput8 {
             DeviceKind::Mouse
         } else {
             log::warn!("dinput8: CreateDevice: unknown GUID {guid:?}");
-            return dinput::DIERR_DEVICENOTREG;
+            return Err(dinput::DIERR_DEVICENOTREG);
         };
         let device = IDirectInputDevice8::new(ctx);
         let legacy = dinput::lock().legacy.contains(&this);
         dinput::register_device(device, kind, legacy);
-        ctx.memory.write::<u32>(lplpDirectInputDevice, device);
-        S_OK
+        Ok(device)
     }
 
     /// HRESULT (DWORD dwDevType; LPDIENUMDEVICESCALLBACKA lpCallback; LPVOID pvRef; DWORD dwFlags)

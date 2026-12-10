@@ -339,14 +339,29 @@ pub const VTABLES: [(&'static str, &[&str]); 2] = [
     ),
 ];
 
+/// HRESULT (HINSTANCE hinst; DWORD dwVersion; LPDIRECTINPUTA *ppDI; LPUNKNOWN punkOuter).
+/// With the "dynamic dinput7" opt-in (dinput7.rs), the IDirectInput7 object, as Wine makes it
+/// (DirectInputCreateEx with IID_IDirectInput7A), so QueryInterface(IID_IDirectInput7A) and
+/// CreateDeviceEx reach IDirectInput7's methods. Without it, this module's object, as before.
+// Wine: dlls/dinput/dinput.c DirectInputCreateA
 #[win32_derive::dllexport]
 pub fn DirectInputCreateA(
     ctx: &mut Context,
-    _hinst: u32,
-    _dwVersion: u32,
+    hinst: u32,
+    dwVersion: u32,
     ppDI: u32,
-    _punkOuter: u32,
+    punkOuter: u32,
 ) -> u32 {
+    if crate::dinput7::opted_in() {
+        return crate::dinput7::create_ex_named(
+            ctx,
+            hinst,
+            dwVersion,
+            Some("IID_IDirectInput7A"),
+            ppDI,
+            punkOuter,
+        );
+    }
     let ptr = IDirectInput::new(ctx);
     ctx.memory.write::<u32>(ppDI, ptr);
     DI_OK
