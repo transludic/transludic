@@ -462,7 +462,9 @@ fn builtin_dialog_procedures_by_kind() {
 }
 
 /// A procedure handed out is the caller's kind, so saving and calling it back works either way
-/// (Wine: get_winproc(proc, ansi)): GetClassInfoExW("#32770")'s lpfnWndProc through
+/// (expected values derived from Wine's source, dlls/win32u/class.c get_winproc(proc, ansi),
+/// find_winproc, get_winproc_params; test_builtinproc's rows are in
+/// builtin_dialog_procedures_by_kind): GetClassInfoExW("#32770")'s lpfnWndProc through
 /// CallWindowProcW takes wide text; SetWindowLongA's old value on a W dialog through
 /// CallWindowProcA takes ANSI text. CreateWindowEx of a class with the builtin DefDlgProc makes
 /// a window of the call's kind, whatever the class's procedure was set with; SendMessageA/W
@@ -516,6 +518,42 @@ fn dialog_procedures_handed_out_and_called_back() {
             crate::guest::write_bytes(&mut ctx.memory, TEXT, &wide("Yo"));
             assert_eq!(SendMessageW(ctx, ad, WM_SETTEXT, 0, TEXT), 1);
             assert_eq!(title(ctx, ad), b"Yo");
+        },
+    );
+}
+
+/// A TIMERPROC that DispatchMessageW runs isn't a W message to every window it then touches:
+/// its SetWindowTextA on an A dialog sets ANSI text (the message kind is the window
+/// procedure's only; Wine: dispatch_message calls the TIMERPROC directly, and SetWindowTextA
+/// sends an A message).
+#[test]
+fn timer_proc_under_dispatch_message_w() {
+    in_own_process(
+        concat!(module_path!(), "::timer_proc_under_dispatch_message_w"),
+        || {
+            const WM_TIMER: u32 = 0x0113;
+            const MSG_AT: u32 = STR + 0x380;
+            const TEXT: u32 = STR + 0x300;
+            let mut e = env();
+            let ctx = &mut e.ctx;
+            with_blocks(ctx, false);
+            let ad = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
+            crate::guest::write_bytes(&mut ctx.memory, TEXT, b"Tick\0");
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+                    if a[1] == WM_TIMER {
+                        // (The dialog procedure, this callback again, isn't run nested: eax 0
+                        // is its answer.)
+                        ctx.cpu.regs.eax = 0;
+                        SetWindowTextA(ctx, HWND::from_raw(a[0]), Ptr::new(TEXT));
+                    }
+                    ctx.cpu.regs.eax = 0;
+                }))
+            });
+            ctx.memory
+                .write::<[u32; 7]>(MSG_AT, [ad.to_raw(), WM_TIMER, 1, CALLBACK_4, 0, 0, 0]);
+            DispatchMessageW(ctx, Ptr::new(MSG_AT));
+            assert_eq!(title(ctx, ad), b"Tick");
         },
     );
 }

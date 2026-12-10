@@ -201,29 +201,36 @@ fn find_class_registered(key: &Result<u16, String>) -> Option<u16> {
         .map(|c| c.atom)
 }
 
-/// Call a window procedure (guest code or a builtin such as DefWindowProc), returning its
-/// result. 0 is DefWindowProc: a system class registered for a program that imports neither
-/// DefWindowProcA nor W has no guest address for it.
 thread_local! {
     /// The A/W kind of the message being sent or dispatched (send_kind), for call_wndproc.
     static MSG_KIND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Run `f` (a send or dispatch to a window procedure) as a message of kind `wide`: the API the
-/// program called, SendMessageA/W or DispatchMessageA/W.
+/// program called, SendMessageA/W, SendMessageTimeoutW or DispatchMessageA/W. call_wndproc
+/// takes the kind; whatever wasn't taken is cleared afterwards (an outer value is always stale
+/// by then: its call_wndproc has run).
 pub(crate) fn send_kind<R>(wide: bool, f: impl FnOnce() -> R) -> R {
-    let outer = MSG_KIND.with(|k| k.replace(Some(wide)));
+    MSG_KIND.with(|k| k.set(Some(wide)));
     let r = f();
-    MSG_KIND.with(|k| k.set(outer));
+    MSG_KIND.with(|k| k.set(None));
     r
 }
 
+/// Call a window procedure (guest code or a builtin such as DefWindowProc), returning its
+/// result. 0 is DefWindowProc: a system class registered for a program that imports neither
+/// DefWindowProcA nor W has no guest address for it.
 pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
     // (The kind of the message that brought us here, if SendMessageA/W or DispatchMessageA/W
     // said: taken, so a send this procedure makes doesn't inherit it.)
     let kind = MSG_KIND.with(|k| k.take());
     if wndproc == 0 {
-        return super::DefWindowProcW(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l);
+        // (DefWindowProc of the message's kind; W from inside winapi, as before.)
+        return if kind == Some(false) {
+            super::DefWindowProcA(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l)
+        } else {
+            super::DefWindowProcW(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l)
+        };
     }
     // The builtin DefDlgProc at any address (reserved, or the program's import) as a
     // window's procedure: run as the message's kind, A or W (Wine: init_window_call_params /
@@ -507,10 +514,10 @@ pub fn create_window_ex(
     };
     // (A class whose procedure is the builtin DefDlgProc: the window takes the CreateWindowEx
     // call's kind, as Wine's builtin winproc gives a window of either kind.)
-    let (wndproc, unicode) = if super::dialog::builtin_dlg_proc(ctx, wndproc).is_some() {
-        (super::dialog::def_dlg_proc_addr(ctx, wide), wide)
-    } else {
-        (wndproc, unicode)
+    let (wndproc, unicode) = match super::dialog::builtin_dlg_proc(ctx, wndproc) {
+        Some(kind) if kind == wide => (wndproc, wide),
+        Some(_) => (super::dialog::def_dlg_proc_addr(ctx, wide), wide),
+        None => (wndproc, unicode),
     };
     let title = if name == 0 {
         String::new()
@@ -686,10 +693,10 @@ pub(crate) fn set_extra_dword(hwnd: u32, at: usize, value: u32) {
 /// class longs, GetClassInfo): a builtin DefDlgProc as the caller's kind, A or W (Wine:
 /// dlls/win32u/class.c get_winproc(proc, ansi): a builtin winproc has both procedures).
 fn wndproc_out(ctx: &Context, is_proc: bool, value: u32, wide: bool) -> u32 {
-    if is_proc && super::dialog::builtin_dlg_proc(ctx, value).is_some() {
-        super::dialog::def_dlg_proc_addr(ctx, wide)
-    } else {
-        value
+    // (A builtin of the caller's kind already, a DLL's own import included, stays as it is.)
+    match super::dialog::builtin_dlg_proc(ctx, value) {
+        Some(kind) if is_proc && kind != wide => super::dialog::def_dlg_proc_addr(ctx, wide),
+        _ => value,
     }
 }
 
@@ -1323,7 +1330,9 @@ pub fn SendMessageTimeoutW(
     {
         return 0;
     }
-    let r = send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam);
+    let r = send_kind(true, || {
+        send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    });
     if lpdwResult != 0 {
         ctx.memory.write::<u32>(lpdwResult, r);
     }
