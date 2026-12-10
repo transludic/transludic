@@ -92,13 +92,18 @@ fn offscreen(ctx: &mut Context, dd: u32) -> u32 {
     rd(ctx, OUT)
 }
 
-/// Whether each surface's memory and its "the program's" mark agree: only USER is the
-/// program's.
+/// Whether each surface's memory, its "the program's" mark and the pitch its description
+/// reports agree: only USER is the program's, with USER_PITCH (issue 1151: the pitch moves
+/// with the memory it describes).
 fn owners_agree(s: u32) -> bool {
     let (surface, _) = surface_of(s).expect("surface");
     let sb = surface.borrow();
     (sb.pixels == Some(USER)) == sb.user_memory
+        && (sb.desc.lPitch_dwLinearSize == USER_PITCH) == sb.user_memory
 }
+
+/// The program's memory's pitch: wider than a 16-pixel 16-bit row (32).
+const USER_PITCH: u32 = 64;
 
 /// Issue 0924: a flip moves each surface's memory, and with it whether the memory is the
 /// program's (Wine renames the textures, ddraw_texture_rename_to: the user memory goes with
@@ -118,7 +123,9 @@ fn flip_moves_user_memory_with_the_pixels() {
             let b7 = rd(ctx, OUT);
             clear(ctx, DESC, 124);
             wr(ctx, DESC, 124);
-            wr(ctx, DESC + 4, 0x800); // DDSD_LPSURFACE
+            wr(ctx, DESC + 4, 0x800 | 0x8 | 0x4); // DDSD_LPSURFACE | PITCH | WIDTH
+            wr(ctx, DESC + 12, 16);
+            wr(ctx, DESC + 16, USER_PITCH);
             wr(ctx, DESC + 36, USER);
             assert_eq!(IDirectDrawSurface7::SetSurfaceDesc(ctx, b7, DESC, 0), DD::OK);
             IDirectDrawSurface7::Release(ctx, b7);

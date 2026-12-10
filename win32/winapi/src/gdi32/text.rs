@@ -3421,6 +3421,7 @@ mod tests {
             bgrx: true,
             masks: MASKS_555,
             dib: true,
+            foreign_bits: false,
         }
     }
 

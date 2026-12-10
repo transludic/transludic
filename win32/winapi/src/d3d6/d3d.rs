@@ -662,6 +662,11 @@ pub mod IDirect3D3 {
         };
         let (_, stride) = backend::fvf_elements(fvf);
         let Some(size) = stride.checked_mul(count).filter(|&n| n <= 64 << 20) else {
+            // Windows' limit is the driver's memory, not a fixed size: logged as faked.
+            crate::faked::faked!(
+                "d3d6",
+                "CreateVertexBuffer past 64 MB (or wrapping) fails with DDERR_INVALIDPARAMS"
+            );
             return DDERR_INVALIDPARAMS;
         };
         let data = heap_alloc(ctx, size);
@@ -1385,7 +1390,7 @@ fn clear(
     // Only the rects that are in guest memory (issue 1037: a count from the program was
     // collected whole, however large; Windows would fault reading past the memory).
     let r: Vec<[i32; 4]> = (0..crate::guest::rect_count_in_memory(&ctx.memory, rects, count))
-        .map(|i| ctx.memory.read::<[i32; 4]>(rects.wrapping_add(16 * i)))
+        .map(|i| ctx.memory.read::<[i32; 4]>(rects.wrapping_add(i.wrapping_mul(16))))
         .collect();
     let saved = d3d9::lock().viewport;
     apply_viewport(vp);

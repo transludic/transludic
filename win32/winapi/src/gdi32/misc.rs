@@ -200,6 +200,7 @@ pub fn SetDIBColorTable(
         bgrx: bitmap.bgrx,
         masks: bitmap.masks,
         dib: bitmap.dib,
+        foreign_bits: bitmap.foreign_bits,
     };
     for i in 0..n {
         let [blue, green, red, _]: [u8; 4] = ctx.memory.read(prgbq.wrapping_add(i.wrapping_mul(4)));

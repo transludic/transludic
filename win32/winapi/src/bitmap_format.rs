@@ -94,6 +94,9 @@ pub struct Bitmap {
     pub masks: [u32; 3],
     /// A DIB section (CreateDIBSection): GetObject describes it as a DIBSECTION, with its bits.
     pub dib: bool,
+    /// Its bits belong to someone else (a DirectDraw surface's GetDC): DeleteObject leaves them,
+    /// as a DIB section over a caller's section isn't freed with it.
+    pub foreign_bits: bool,
 }
 
 /// BI_RGB's 16-bit layout. Wine: dlls/win32u/dibdrv/dc.c bit_fields_555
@@ -151,6 +154,7 @@ impl Bitmap {
             bgrx: false,
             masks: MASKS_555,
             dib: false,
+            foreign_bits: false,
         }
     }
 
@@ -255,6 +259,7 @@ impl Bitmap {
             bgrx: true,
             masks: MASKS_555,
             dib: false,
+            foreign_bits: false,
         };
         Some((bitmap, pixels))
     }
@@ -311,6 +316,7 @@ impl Bitmap {
             bgrx: true,
             masks: MASKS_555,
             dib: false,
+            foreign_bits: false,
         };
         Some((bitmap, pixels))
     }

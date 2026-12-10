@@ -1400,19 +1400,24 @@ pub fn blt(
     // positions are worked out in 64 bits.
     let span = |start: i32, len: i32, size: u32| -> (i64, i64) {
         let (start, len) = (i64::from(start), i64::from(len));
-        ((-start).clamp(0, len), (i64::from(size) - start).clamp(0, len))
+        (
+            start.saturating_neg().max(0).min(len),
+            i64::from(size).saturating_sub(start).max(0).min(len),
+        )
     };
     let (y0, y1) = span(dr[1], dh, d.height);
     let (x0, x1) = span(dr[0], dw, d.width);
     for y in y0..y1 {
-        let dy = i64::from(dr[1]) + y;
-        let sy = i64::from(sr[1]) + y * i64::from(sh) / i64::from(dh);
+        let dy = i64::from(dr[1]).saturating_add(y);
+        let sy = i64::from(sr[1])
+            .saturating_add(y.saturating_mul(i64::from(sh)).checked_div(i64::from(dh)).unwrap_or(0));
         if sy < 0 || sy >= i64::from(s.height) {
             continue;
         }
         for x in x0..x1 {
-            let dx = i64::from(dr[0]) + x;
-            let sx = i64::from(sr[0]) + x * i64::from(sw) / i64::from(dw);
+            let dx = i64::from(dr[0]).saturating_add(x);
+            let sx = i64::from(sr[0])
+                .saturating_add(x.saturating_mul(i64::from(sw)).checked_div(i64::from(dw)).unwrap_or(0));
             if sx < 0 || sx >= i64::from(s.width) {
                 continue;
             }

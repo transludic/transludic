@@ -1578,28 +1578,19 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
         // The memory's owner goes with it (issue 0924: a program's DDSD_LPSURFACE memory
         // moved to a surface that would free it).
         if let (Some(front), Some(other)) = (chain.first(), chain.get(stop)) {
-            let a = (front.borrow().pixels, front.borrow().user_memory);
-            let b = (other.borrow().pixels, other.borrow().user_memory);
-            {
-                let mut f = front.borrow_mut();
-                (f.pixels, f.user_memory) = b;
-            }
-            let mut o = other.borrow_mut();
-            (o.pixels, o.user_memory) = a;
+            let a = FlipMemory::of(&front.borrow());
+            let b = FlipMemory::of(&other.borrow());
+            b.put(&mut front.borrow_mut());
+            a.put(&mut other.borrow_mut());
         }
     } else {
         // Rotate the pixels: front <- chain[1] <- ... <- chain[stop] <- old front (Wine's
         // ddraw_texture_rename_to walk around the ring).
         let ring = chain.get(..=stop).unwrap_or(&chain);
         // Each memory block moves with whether it is the program's (issue 0924).
-        let pixels: Vec<(Option<u32>, bool)> = ring
-            .iter()
-            .map(|c| (c.borrow().pixels, c.borrow().user_memory))
-            .collect();
-        for (c, &(p, user)) in ring.iter().zip(pixels.iter().cycle().skip(1)) {
-            let mut c = c.borrow_mut();
-            c.pixels = p;
-            c.user_memory = user;
+        let memory: Vec<FlipMemory> = ring.iter().map(|c| FlipMemory::of(&c.borrow())).collect();
+        for (c, m) in ring.iter().zip(memory.iter().cycle().skip(1)) {
+            m.put(&mut c.borrow_mut());
         }
     }
     s.borrow_mut().present(&mut ctx.memory);
@@ -1764,4 +1755,33 @@ pub fn set_gamma_ramp(ctx: &mut Context, this: u32, ramp: u32) -> DD {
     );
     s.borrow_mut().gamma = Some(words);
     DD::OK
+}
+
+/// What a flip moves between surfaces with their pixels: the memory block, whether it is the
+/// program's (issue 0924), and the pitch and lpSurface that describe it, so GetSurfaceDesc
+/// after a flip reports the memory the surface now has.
+#[derive(Clone, Copy)]
+struct FlipMemory {
+    pixels: Option<u32>,
+    user_memory: bool,
+    pitch: u32,
+    lp_surface: u32,
+}
+
+impl FlipMemory {
+    fn of(s: &crate::ddraw::Surface) -> Self {
+        Self {
+            pixels: s.pixels,
+            user_memory: s.user_memory,
+            pitch: s.desc.lPitch_dwLinearSize,
+            lp_surface: s.desc.lpSurface,
+        }
+    }
+
+    fn put(&self, s: &mut crate::ddraw::Surface) {
+        s.pixels = self.pixels;
+        s.user_memory = self.user_memory;
+        s.desc.lPitch_dwLinearSize = self.pitch;
+        s.desc.lpSurface = self.lp_surface;
+    }
 }

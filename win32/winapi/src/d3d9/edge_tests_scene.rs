@@ -84,7 +84,8 @@ fn multisample_type_checks_as_wine() {
 /// An occlusion query as Wine's test_occlusion_query (device.c:6583-6586, 6716-6723): GetData
 /// before any Issue is S_OK with the data size's bytes 0xdd and the rest of the buffer cleared
 /// (d3d9_query_GetData on wined3d's "not started"); BEGIN/END with nothing drawn between counts
-/// no samples; a draw between them counts some.
+/// no samples; a draw between them counts some; between BEGIN and END the query is building
+/// (S_FALSE, wined3d_query_get_data's QUERY_BUILDING).
 // provenance: wine-informed dlls/d3d9/query.c d3d9_query_GetData
 #[test]
 fn occlusion_query_as_wine() {
@@ -115,6 +116,10 @@ fn occlusion_query_as_wine() {
         assert_eq!(IDirect3DQuery9::GetData(c, q, data, 8, 1), S_OK);
         assert_eq!(c.memory.read::<[u32; 2]>(data), [0, 0]);
         assert_eq!(IDirect3DQuery9::Issue(c, q, 2), S_OK);
+        // Begun, not ended: building, S_FALSE and nothing written (the last result is gone).
+        c.memory.write::<[u32; 2]>(data, [0xffff_ffff; 2]);
+        assert_eq!(IDirect3DQuery9::GetData(c, q, data, 8, 1), S_FALSE);
+        assert_eq!(c.memory.read::<[u32; 2]>(data), [0xffff_ffff; 2]);
         lock().draws += 1;
         assert_eq!(IDirect3DQuery9::Issue(c, q, 1), S_OK);
         assert_eq!(IDirect3DQuery9::GetData(c, q, data, 4, 1), S_OK);

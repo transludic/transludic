@@ -60,8 +60,29 @@ pub struct PipelineKey {
     pub color_mask: u8,
     /// None: the stencil test is off (or there is no depth-stencil surface).
     pub stencil: Option<Stencil>,
-    /// D3DRS_DEPTHBIAS and D3DRS_SLOPESCALEDEPTHBIAS (float bits); None when both are 0.
-    pub bias: Option<(u32, u32)>,
+    /// The depth bias; None when it and its slope are 0.
+    pub bias: Option<DepthBias>,
+}
+
+/// A depth bias: D3DRS_DEPTHBIAS and D3DRS_SLOPESCALEDEPTHBIAS.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct DepthBias {
+    /// The constant offset (float bits): in [0, 1] depth units (a d3d9 DEPTHBIAS), or, when
+    /// `steps`, in the depth format's own steps (a d3d8 ZBIAS: glPolygonOffset's units), which
+    /// each backend applies at its format's resolution.
+    pub bias: u32,
+    /// The slope factor (float bits).
+    pub slope: u32,
+    pub steps: bool,
+}
+
+impl DepthBias {
+    /// The constant offset in steps of a depth format with `max` as its largest value
+    /// (65535 for D16, 16777215 for 24 bits).
+    pub fn steps_of(&self, max: f32) -> f32 {
+        let b = f32::from_bits(self.bias);
+        if self.steps { b } else { b * max }
+    }
 }
 
 /// Where a draw lands: the viewport (x, y, width, height, and min/max z as float bits) and the
@@ -134,9 +155,11 @@ pub fn pipeline_key(st: &State) -> PipelineKey {
     // WINED3D_LEGACY_DEPTH_BIAS and offsets by -ZBIAS depth units and -ZBIAS times the slope
     // (dlls/wined3d/ffp_gl.c state_depthbias; issue 1033: the integer was read as a float).
     // provenance: wine-informed dlls/wined3d/ffp_gl.c state_depthbias
+    // The offset stays in depth steps, so a D16 target offsets by ZBIAS of its own steps, not
+    // by ZBIAS 24-bit steps rounded away.
     let (bias, slope) = if st.d3d8 {
-        let units = -(r[rs::DEPTHBIAS] as f32);
-        ((units / 16_777_215.0).to_bits(), units.to_bits())
+        let units = -(r.get(rs::DEPTHBIAS).copied().unwrap_or(0) as f32);
+        (units.to_bits(), units.to_bits())
     } else {
         (r[rs::DEPTHBIAS], r[rs::SLOPESCALEDEPTHBIAS])
     };
@@ -148,7 +171,11 @@ pub fn pipeline_key(st: &State) -> PipelineKey {
         cull: r[rs::CULLMODE],
         color_mask: (r[rs::COLORWRITEENABLE] & 15) as u8,
         stencil,
-        bias: (nonzero(bias) || nonzero(slope)).then_some((bias, slope)),
+        bias: (nonzero(bias) || nonzero(slope)).then_some(DepthBias {
+            bias,
+            slope,
+            steps: st.d3d8,
+        }),
     }
 }
 

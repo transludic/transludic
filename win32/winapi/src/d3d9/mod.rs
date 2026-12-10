@@ -3902,7 +3902,7 @@ pub mod IDirect3DDevice9 {
         // Only the rects that are in guest memory (issue 1037: a count from the program was
         // collected whole, however large; Windows would fault reading past the memory).
         let r: Vec<[i32; 4]> = (0..crate::guest::rect_count_in_memory(&ctx.memory, rects, rect_count))
-            .map(|i| ctx.memory.read::<[i32; 4]>(rects.wrapping_add(16 * i)))
+            .map(|i| ctx.memory.read::<[i32; 4]>(rects.wrapping_add(i.wrapping_mul(16))))
             .collect();
         let mut st = lock();
         backend::clear(ctx, &mut st, &r, flags, color, z, stencil);
@@ -7594,7 +7594,9 @@ pub mod IDirect3DQuery9 {
         let occlusion = st.objects.get(&this).is_some_and(|o| o.format == 9);
         let q = st.queries.entry(this).or_insert((draws, None));
         if dwIssueFlags & D3DISSUE_BEGIN != 0 {
+            // Building until its END: the last result is gone (wined3d's QUERY_BUILDING).
             q.0 = draws;
+            q.1 = None;
         }
         if dwIssueFlags & D3DISSUE_END != 0 {
             let value = if !occlusion {
@@ -7632,7 +7634,12 @@ pub mod IDirect3DQuery9 {
         // size) bytes, nothing past them (it zeroed all dwSize bytes and stored 4 whatever
         // dwSize was); the memcpy into a buffer outside the memory faults (guest::bad_pointer,
         // D3DERR_INVALIDCALL).
-        let Some(value) = lock().queries.get(&this).and_then(|q| q.1) else {
+        // Begun and not yet ended: building, S_FALSE (wined3d_query_get_data's QUERY_BUILDING).
+        let issued = lock().queries.get(&this).map(|q| q.1);
+        if issued == Some(None) {
+            return S_FALSE;
+        }
+        let Some(value) = issued.flatten() else {
             if pData != 0 {
                 let n = GetDataSize(ctx, this).min(dwSize) as usize;
                 // (A size past 64K is written as 64K: no query's data is near it.)

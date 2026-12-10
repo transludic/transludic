@@ -119,6 +119,8 @@ fn create_vertex_buffer_checks_its_size() {
                 IDirect3D3::CreateVertexBuffer(&mut ctx, 0, desc, out, 0, 0),
                 DDERR_INVALIDPARAMS
             );
+            // The refusal is logged (faked!), not silent.
+            assert!(faked_count("d3d6", "CreateVertexBuffer past 64 MB") >= 2);
             ctx.memory.write::<[u32; 4]>(desc, [16, 0, 0x2, 4]);
             assert_eq!(
                 IDirect3D3::CreateVertexBuffer(&mut ctx, 0, desc, out, 0, 1),
@@ -182,7 +184,10 @@ fn clear_rects_stop_at_the_memory() {
     let ctx = context();
     let end = ctx.memory.bytes.len() as u32;
     let near_end = end - 64;
+    let before = faked_count("guest", "bad guest pointer");
     assert_eq!(crate::guest::rect_count_in_memory(&ctx.memory, near_end, u32::MAX), 4);
+    // The rects dropped are a bad pointer, logged.
+    assert!(faked_count("guest", "bad guest pointer") > before);
     assert_eq!(crate::guest::rect_count_in_memory(&ctx.memory, near_end, 2), 2);
     assert_eq!(crate::guest::rect_count_in_memory(&ctx.memory, 0, 9), 0);
 }
@@ -232,4 +237,13 @@ fn blt_walks_only_the_inside_of_the_surface() {
             assert_eq!(ctx.memory.read::<u16>(ddata), 0);
         },
     );
+}
+
+/// How often a faked! site of `area` whose text starts with `what` has been hit.
+fn faked_count(area: &str, what: &str) -> u64 {
+    crate::faked::snapshot()
+        .into_iter()
+        .filter(|(_, a, w, _)| *a == area && w.starts_with(what))
+        .map(|(_, _, _, n)| n)
+        .sum()
 }

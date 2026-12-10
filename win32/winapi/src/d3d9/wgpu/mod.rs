@@ -946,17 +946,15 @@ impl Gpu {
                     ),
                 };
                 let (bias, slope) = match s.bias.filter(|_| tri) {
-                    Some((b, sl)) => {
-                        // Direct3D's bias is in depth units; WebGPU's in the format's steps.
-                        let steps = if f.starts_with("depth16") {
+                    Some(b) => {
+                        // Direct3D's bias is in depth units; WebGPU's in the format's steps
+                        // (a d3d8 ZBIAS already is).
+                        let max = if f.starts_with("depth16") {
                             65535.0
                         } else {
                             16777215.0
                         };
-                        (
-                            (f32::from_bits(b) * steps).round() as i32,
-                            f32::from_bits(sl),
-                        )
+                        (b.steps_of(max).round() as i32, f32::from_bits(b.slope))
                     }
                     None => (0, 0.0),
                 };

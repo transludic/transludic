@@ -209,6 +209,7 @@ pub(crate) fn default_bitmap() -> HGDIOBJ {
             bgrx: false,
             masks: crate::bitmap_format::MASKS_555,
             dib: false,
+            foreign_bits: false,
         };
         let h = gdi32::lock().new_bitmap_handle(bitmap).0;
         stock().insert(h.to_raw());
@@ -254,7 +255,7 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
         return true;
     }
     let dib_bits = match state.objects.remove(ho) {
-        Some(Object::Bitmap(b)) if b.dib && b.pixels != 0 => Some(b.pixels),
+        Some(Object::Bitmap(b)) if b.dib && !b.foreign_bits && b.pixels != 0 => Some(b.pixels),
         _ => None,
     };
     drop(state);
