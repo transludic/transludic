@@ -383,3 +383,53 @@ fn two_real_files_differing_in_case_are_not_one() {
         },
     );
 }
+
+// provenance: clean (expected behaviour: Wine server/fd.c 2893-2897 compares the inode: two
+// spellings of one file on a case-insensitive host are one file)
+/// Review 5 of k32wo: same_entry calls two spellings one file when their directory lists a
+/// single entry for them (a case-insensitive host, where both spellings "exist"), and two files
+/// when it lists both.
+#[test]
+fn spellings_of_one_entry_are_one_file() {
+    let dir = std::env::temp_dir().join(format!("winapi-whiteout2-same-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Sub")).unwrap();
+    std::fs::write(dir.join("Sub/Game.sav"), b"g").unwrap();
+    assert!(super::wide::same_entry(
+        &dir.join("Sub/Game.sav"),
+        &dir.join("Sub/GAME.SAV")
+    ));
+    if std::fs::read(dir.join("Sub/GAME.SAV")).is_err() {
+        // A case-sensitive host: a second spelling can be a second file.
+        std::fs::write(dir.join("Sub/GAME.SAV"), b"G").unwrap();
+        assert!(!super::wide::same_entry(
+            &dir.join("Sub/Game.sav"),
+            &dir.join("Sub/GAME.SAV")
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// provenance: clean (expected values: Wine ntdll/unix/file.c lookup_unix_name, a missing
+// directory component is STATUS_OBJECT_PATH_NOT_FOUND, ERROR_PATH_NOT_FOUND; ntdll tests file.c
+// create_file_test)
+/// Review 5 of k32wo, nit: MoveFileEx from a name whose directory is missing is
+/// ERROR_PATH_NOT_FOUND (3); from a missing file in an existing directory, 2.
+#[test]
+fn a_missing_source_directory_is_path_not_found() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_missing_source_directory_is_path_not_found"
+        ),
+        || {
+            let _root = tree("nodir", &[("t.sav", b"keep")], &[]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            assert!(!move_ex(&mut ctx, "Save\\Nowhere\\a.sav", "Save\\b.sav", 1));
+            assert_eq!(last_error(), 3);
+            assert!(!move_ex(&mut ctx, "Save\\a.sav", "Save\\b.sav", 1));
+            assert_eq!(last_error(), 2);
+        },
+    );
+}
