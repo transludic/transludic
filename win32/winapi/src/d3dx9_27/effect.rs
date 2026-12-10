@@ -357,7 +357,7 @@ fn capture_device(ops: &[Op]) -> Vec<Op> {
                 s,
                 t,
                 st.sampler_states
-                    .get(d3d9::sampler_index(s))
+                    .get(d3d9::sampler_index(s).unwrap_or(usize::MAX))
                     .and_then(|a| a.get(t as usize))
                     .copied()
                     .unwrap_or(0),

@@ -1,12 +1,9 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // async_out_of_range_is_zero restates Wine's test data (found by the provenance review, issue 628
-// follow-up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// follow-up); the rest is this project's.
 // Wine 12.0-rc1 dlls/user32/tests/input.c:
 //   Copyright 2003 Rein Klazes
 //   Copyright 2019 Remi Bernon for CodeWeavers
-// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
-// General Public License, version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Global input state.
 //!
 //! There is one source of input events — the host message pump in message.rs —
@@ -1588,7 +1585,7 @@ mod tests {
         assert_eq!(latch.read(&input, late)[0x1e], 0);
     }
 
-    // provenance: wine-data dlls/user32/tests/input.c test_get_async_key_state (lines 3603-3604) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+    // provenance: wine-data dlls/user32/tests/input.c test_get_async_key_state (lines 3603-3604) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Wine's user32 test_get_async_key_state: a key outside 0..255 (1000000, -1000000) is 0.
     #[test]
     fn async_out_of_range_is_zero() {

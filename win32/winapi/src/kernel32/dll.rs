@@ -141,7 +141,7 @@ pub fn lookup_export(dll: &str, func: &str) -> Option<u32> {
 /// DLL), its file in the system directory, where Windows keeps its own DLLs.
 // Wine: dlls/kernelbase/loader.c GetModuleFileNameW (the loader's path of the module; builtins
 // are in system32)
-fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, str>> {
+pub(super) fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, str>> {
     let base = if hModule == 0 {
         lock().image_base
     } else {
@@ -479,9 +479,24 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         } else {
             ERROR_MOD_NOT_FOUND
         });
-        warn_once(format!(
-            "GetProcAddress({hModule:#x}, {name}): not supported, returning null"
-        ));
+        match dll.as_deref() {
+            // A builtin module without the export: a soft faked site ("missing-export": never
+            // a strict-mode failure, as the CRT's FlsAlloc probe and GL loaders' probes expect
+            // NULL and go on), made once per name per process, so a name probed every frame
+            // makes one site and one telemetry report.
+            Some(module) => {
+                if first_miss(module, &name) {
+                    crate::faked::hit_dyn(
+                        "missing-export",
+                        "kernel32",
+                        &format!("GetProcAddress({module}, {name}): no such builtin export, NULL"),
+                    );
+                }
+            }
+            None => warn_once(format!(
+                "GetProcAddress({hModule:#x}, {name}): not a module, returning null"
+            )),
+        }
     }
     addr
 }
@@ -716,4 +731,27 @@ mod trim_tests {
         assert_eq!(super::trim_trailing_spaces("   "), " ");
         assert_eq!(super::trim_trailing_spaces(""), "");
     }
+}
+
+/// The most module/name misses reported (an ordinal scan probes tens of thousands of names:
+/// each would leak a site and a telemetry report).
+const MISS_SITES: usize = 512;
+
+/// True the first time `name` misses in builtin `module` (GetProcAddress), false after, and
+/// false once MISS_SITES pairs were reported (that cap itself logged once).
+fn first_miss(module: &str, name: &str) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, String)>>> =
+        std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.iter().any(|(m, n)| m == module && n == name) {
+        return false;
+    }
+    if seen.len() >= MISS_SITES {
+        warn_once(format!(
+            "GetProcAddress: more than {MISS_SITES} builtin exports missing; no more sites"
+        ));
+        return false;
+    }
+    seen.insert((module.to_string(), name.to_string()))
 }
