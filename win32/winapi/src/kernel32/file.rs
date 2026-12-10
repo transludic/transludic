@@ -1689,7 +1689,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         // "C:\name": the root's entries ("C:" alone is the drive's current directory).
         Some(2) if pattern.as_bytes()[1] == b':' => (&pattern[..3], &pattern[3..]),
         // "\name": the current drive's root ("" would be the current directory).
-        Some(0) => (&pattern[..1], &pattern[1..]),
+        Some(0) => ("/", pattern.get(1..).unwrap_or("")),
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
         None => (".", &pattern[..]),
     };
