@@ -50,6 +50,19 @@ fn setup() -> Option<Context> {
     Some(crate::test_util::context())
 }
 
+/// A DC for wglCreateContext/wglMakeCurrent (gdi32's, with a pixel format: they refuse other
+/// handles, and a DC without one, as Wine's).
+fn memory_dc(ctx: &mut Context) -> u32 {
+    let dc = bare_dc(ctx);
+    assert!(wglSetPixelFormat(ctx, dc, 1, 0));
+    dc
+}
+
+/// A memory DC with no pixel format yet.
+fn bare_dc(ctx: &mut Context) -> u32 {
+    crate::gdi32::CreateCompatibleDC(ctx, crate::gdi32::HDC::null()).to_raw()
+}
+
 fn floats(ctx: &mut Context, pname: u32, n: u32) -> Vec<f32> {
     glGetFloatv(ctx, pname, SCRATCH);
     (0..n)
@@ -1702,4 +1715,589 @@ fn hint_enums_and_stencil_ref_clamp() {
     assert_eq!(ints(ctx, GL_STENCIL_REF, 1), [255]);
     glStencilFunc(ctx, GL_ALWAYS, -5i32 as _, 0xff);
     assert_eq!(ints(ctx, GL_STENCIL_REF, 1), [0]);
+}
+
+/// Wine dlls/opengl32/tests/opengl.c test_sharelists, ported: each context keeps its own state
+/// across wglMakeCurrent; a new context has its own share group; wglShareLists gives the
+/// destination the source's objects (textures and display lists) unless the destination's
+/// were modified, even if deleted since; deleting a group's last context frees it, so a new
+/// context's names start again at 1. wglShareLists(NULL, NULL) and wglMakeCurrent(NULL, NULL)
+/// with none current fail.
+// provenance: wine-data dlls/opengl32/tests/opengl.c test_sharelists (LGPL-2.1-or-later)
+#[test]
+fn contexts_and_share_groups() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_TEXTURE_2D: u32 = 0x0de1;
+    const GL_VIEWPORT: u32 = 0x0ba2;
+    const GL_DEPTH_FUNC: u32 = 0x0b74;
+    const GL_COLOR_CLEAR_VALUE: u32 = 0x0c22;
+    const GL_LESS: u32 = 0x0201;
+    const GL_GREATER: u32 = 0x0204;
+    let hdc = memory_dc(ctx);
+    assert!(!wglShareLists(ctx, 0, 0));
+    assert!(!wglMakeCurrent(ctx, 0, 0));
+    let (source, dest) = (wglCreateContext(ctx, hdc), wglCreateContext(ctx, hdc));
+    assert!(source != 0 && dest != 0 && source != dest);
+    assert_eq!(wglGetCurrentContext(ctx), 0);
+
+    assert!(wglMakeCurrent(ctx, hdc, source));
+    assert_eq!(wglGetCurrentContext(ctx), source);
+    glViewport(ctx, 0, 0, 256, 256);
+    glDepthFunc(ctx, GL_LESS);
+    glClearColor(ctx, 0.1, 0.2, 0.3, 1.0);
+    assert!(wglMakeCurrent(ctx, hdc, dest));
+    glViewport(ctx, 0, 0, 128, 128);
+    glDepthFunc(ctx, GL_GREATER);
+    glClearColor(ctx, 0.3, 0.2, 0.1, 1.0);
+
+    assert!(wglMakeCurrent(ctx, hdc, source));
+    assert_eq!(ints(ctx, GL_VIEWPORT, 4), [0, 0, 256, 256]);
+    assert_eq!(ints(ctx, GL_DEPTH_FUNC, 1), [GL_LESS as i32]);
+    assert_eq!(floats(ctx, GL_COLOR_CLEAR_VALUE, 4), [0.1, 0.2, 0.3, 1.0]);
+    assert!(wglMakeCurrent(ctx, hdc, dest));
+    assert_eq!(ints(ctx, GL_VIEWPORT, 4), [0, 0, 128, 128]);
+    assert_eq!(ints(ctx, GL_DEPTH_FUNC, 1), [GL_GREATER as i32]);
+    assert_eq!(floats(ctx, GL_COLOR_CLEAR_VALUE, 4), [0.3, 0.2, 0.1, 1.0]);
+    assert!(wglMakeCurrent(ctx, 0, 0));
+    assert_eq!(wglGetCurrentContext(ctx), 0);
+    assert!(wglDeleteContext(ctx, source));
+    assert!(wglDeleteContext(ctx, dest));
+    assert!(!wglDeleteContext(ctx, dest));
+
+    // The object part, for textures and display lists.
+    let names = SCRATCH + 0x100;
+    let new_texture = |ctx: &mut Context| {
+        glGenTextures(ctx, 1, names);
+        let t = ctx.memory.read::<u32>(names);
+        glBindTexture(ctx, GL_TEXTURE_2D, t);
+        t
+    };
+    let (c1, c2, c3) = (
+        wglCreateContext(ctx, hdc),
+        wglCreateContext(ctx, hdc),
+        wglCreateContext(ctx, hdc),
+    );
+    assert!(wglMakeCurrent(ctx, hdc, c1));
+    assert_eq!(glIsTexture(ctx, 1), 0);
+    assert_eq!(glIsList(ctx, 1), 0);
+    assert_eq!(new_texture(ctx), 1);
+    assert_eq!(glGenLists(ctx, 1), 1);
+    assert_eq!(glIsTexture(ctx, 1), 1);
+    assert_eq!(glIsList(ctx, 1), 1);
+    assert!(wglShareLists(ctx, c1, c2));
+    assert_eq!(glIsTexture(ctx, 1), 1);
+    assert!(wglMakeCurrent(ctx, hdc, c2));
+    assert_eq!(glIsTexture(ctx, 1), 1);
+    assert_eq!(glIsList(ctx, 1), 1);
+    assert!(wglMakeCurrent(ctx, hdc, c3));
+    assert_eq!(glIsTexture(ctx, 1), 0);
+    assert_eq!(glIsList(ctx, 1), 0);
+    assert!(wglShareLists(ctx, c1, c3));
+    assert_eq!(glIsTexture(ctx, 1), 1);
+    assert_eq!(glIsList(ctx, 1), 1);
+    assert!(wglDeleteContext(ctx, c1));
+
+    // A new context's group: its own names, from 1; a modified group can't be replaced.
+    let c1 = wglCreateContext(ctx, hdc);
+    assert!(wglMakeCurrent(ctx, hdc, c1));
+    assert_eq!(glIsTexture(ctx, 1), 0);
+    assert_eq!(new_texture(ctx), 1);
+    let t2 = new_texture(ctx);
+    glDeleteTextures(ctx, 1, names);
+    assert_eq!(glIsTexture(ctx, t2), 0);
+    assert!(!wglShareLists(ctx, c1, c3));
+    assert!(!wglShareLists(ctx, c2, c1));
+    // Refused for a modified destination even when it shares the source's lists (wgl.c's
+    // modified check comes first).
+    assert!(!wglShareLists(ctx, c1, c1));
+    assert!(wglMakeCurrent(ctx, hdc, c2));
+    assert_eq!(glIsTexture(ctx, 1), 1);
+    // Objects made in a shared group are seen by every context in it.
+    // (GL 1.1 spec 3.8.8: any name not in use; Wine's test allows that it isn't the next.)
+    let t = new_texture(ctx);
+    assert_ne!(t, 1);
+    assert!(wglMakeCurrent(ctx, hdc, c3));
+    assert_eq!(glIsTexture(ctx, t), 1);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    for c in [c1, c2, c3] {
+        assert!(wglDeleteContext(ctx, c));
+    }
+    assert_eq!(wglGetCurrentContext(ctx), 0);
+}
+
+/// GL 1.1 spec 2.13 and tables 6.9/6.10: the lighting state's initial values, glLight's
+/// position transformed by the modelview matrix and its spot direction by the matrix's upper
+/// left 3x3, the integer forms' conversions (table 2.6 in, 6.1.2 out), glLightModel and
+/// glMaterial (allowed between glBegin and glEnd), GL_COLOR_MATERIAL tracking the current
+/// color (2.13.3), GL_LIGHTING_BIT and display lists; errors as Mesa main/light.c gives them.
+#[test]
+fn lighting_state() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_LIGHT0: u32 = 0x4000;
+    const GL_LIGHT1: u32 = 0x4001;
+    const GL_AMBIENT: u32 = 0x1200;
+    const GL_DIFFUSE: u32 = 0x1201;
+    const GL_SPECULAR: u32 = 0x1202;
+    const GL_POSITION: u32 = 0x1203;
+    const GL_SPOT_DIRECTION: u32 = 0x1204;
+    const GL_SPOT_EXPONENT: u32 = 0x1205;
+    const GL_SPOT_CUTOFF: u32 = 0x1206;
+    const GL_CONSTANT_ATTENUATION: u32 = 0x1207;
+    const GL_EMISSION: u32 = 0x1600;
+    const GL_SHININESS: u32 = 0x1601;
+    const GL_AMBIENT_AND_DIFFUSE: u32 = 0x1602;
+    const GL_COLOR_INDEXES: u32 = 0x1603;
+    const GL_FRONT: u32 = 0x0404;
+    const GL_BACK: u32 = 0x0405;
+    const GL_FRONT_AND_BACK: u32 = 0x0408;
+    const GL_LIGHT_MODEL_TWO_SIDE: u32 = 0x0b52;
+    const GL_LIGHT_MODEL_AMBIENT: u32 = 0x0b53;
+    const GL_COLOR_MATERIAL: u32 = 0x0b57;
+    const GL_LIGHTING_BIT: u32 = 0x40;
+    let q = SCRATCH + 0x400;
+    let p = SCRATCH + 0x300;
+    let light = |ctx: &mut Context, l: u32, pname: u32, n: u32| {
+        glGetLightfv(ctx, l, pname, q);
+        (0..n)
+            .map(|i| ctx.memory.read::<f32>(q + 4 * i))
+            .collect::<Vec<f32>>()
+    };
+    let mat = |ctx: &mut Context, face: u32, pname: u32, n: u32| {
+        glGetMaterialfv(ctx, face, pname, q);
+        (0..n)
+            .map(|i| ctx.memory.read::<f32>(q + 4 * i))
+            .collect::<Vec<f32>>()
+    };
+    // Table 6.9.
+    assert_eq!(light(ctx, GL_LIGHT0, GL_AMBIENT, 4), [0., 0., 0., 1.]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_DIFFUSE, 4), [1., 1., 1., 1.]);
+    assert_eq!(light(ctx, GL_LIGHT1, GL_DIFFUSE, 4), [0., 0., 0., 1.]);
+    assert_eq!(light(ctx, GL_LIGHT1, GL_SPECULAR, 4), [0., 0., 0., 1.]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_POSITION, 4), [0., 0., 1., 0.]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_SPOT_DIRECTION, 3), [0., 0., -1.]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_SPOT_CUTOFF, 1), [180.]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_CONSTANT_ATTENUATION, 1), [1.]);
+    assert_eq!(floats(ctx, GL_LIGHT_MODEL_AMBIENT, 4), [0.2, 0.2, 0.2, 1.0]);
+    assert_eq!(ints(ctx, GL_LIGHT_MODEL_TWO_SIDE, 1), [0]);
+    assert_eq!(ints(ctx, 0x0d31, 1), [8]); // GL_MAX_LIGHTS
+    // Table 6.10.
+    assert_eq!(mat(ctx, GL_FRONT, GL_AMBIENT, 4), [0.2, 0.2, 0.2, 1.]);
+    assert_eq!(mat(ctx, GL_BACK, GL_DIFFUSE, 4), [0.8, 0.8, 0.8, 1.]);
+    assert_eq!(mat(ctx, GL_FRONT, GL_EMISSION, 4), [0., 0., 0., 1.]);
+    assert_eq!(mat(ctx, GL_FRONT, GL_COLOR_INDEXES, 3), [0., 1., 1.]);
+
+    // Position and direction in eye coordinates, by the modelview matrix of the time.
+    glTranslatef(ctx, 1., 2., 3.);
+    put::<f32>(ctx, p, &[1., 1., 1., 1.]);
+    glLightfv(ctx, GL_LIGHT1, GL_POSITION, p);
+    assert_eq!(light(ctx, GL_LIGHT1, GL_POSITION, 4), [2., 3., 4., 1.]);
+    put::<f32>(ctx, p, &[1., 0., 0., 0.]);
+    glLightfv(ctx, GL_LIGHT1, GL_POSITION, p); // a direction: w 0, not translated
+    assert_eq!(light(ctx, GL_LIGHT1, GL_POSITION, 4), [1., 0., 0., 0.]);
+    glLoadIdentity(ctx);
+    glRotatef(ctx, 90., 0., 0., 1.); // x -> y
+    put::<f32>(ctx, p, &[1., 0., 0.]);
+    glLightfv(ctx, GL_LIGHT1, GL_SPOT_DIRECTION, p);
+    let d = light(ctx, GL_LIGHT1, GL_SPOT_DIRECTION, 3);
+    assert!(close(&d, &[0., 1., 0.]), "{d:?}");
+    glLoadIdentity(ctx);
+
+    // Integer forms.
+    put::<i32>(ctx, p, &[i32::MAX, 0, i32::MAX, i32::MAX]);
+    glLightiv(ctx, GL_LIGHT1, GL_AMBIENT, p);
+    assert!(close(
+        &light(ctx, GL_LIGHT1, GL_AMBIENT, 4),
+        &[1., 0., 1., 1.]
+    ));
+    glGetLightiv(ctx, GL_LIGHT1, GL_AMBIENT, q);
+    assert_eq!(ctx.memory.read::<i32>(q), i32::MAX);
+    glLighti(ctx, GL_LIGHT1, GL_SPOT_EXPONENT, 7);
+    assert_eq!(light(ctx, GL_LIGHT1, GL_SPOT_EXPONENT, 1), [7.]);
+    glLightf(ctx, GL_LIGHT1, GL_SPOT_CUTOFF, 45.5);
+    glGetLightiv(ctx, GL_LIGHT1, GL_SPOT_CUTOFF, q);
+    assert_eq!(ctx.memory.read::<i32>(q), 45);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+
+    // Errors: nothing changes.
+    for (l, pname, v, err) in [
+        (0x4008, GL_SPOT_EXPONENT, 1., GL_INVALID_ENUM),
+        (GL_LIGHT1, 0x1234, 1., GL_INVALID_ENUM),
+        (GL_LIGHT1, GL_SPOT_EXPONENT, 129., GL_INVALID_VALUE),
+        (GL_LIGHT1, GL_SPOT_EXPONENT, -1., GL_INVALID_VALUE),
+        (GL_LIGHT1, GL_SPOT_CUTOFF, 91., GL_INVALID_VALUE),
+        (GL_LIGHT1, GL_CONSTANT_ATTENUATION, -0.5, GL_INVALID_VALUE),
+    ] {
+        glLightf(ctx, l, pname, v);
+        assert_eq!(glGetError(ctx), err, "{l:#x} {pname:#x} {v}");
+    }
+    glLightf(ctx, GL_LIGHT1, GL_SPOT_CUTOFF, 180.);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    assert_eq!(light(ctx, GL_LIGHT1, GL_SPOT_EXPONENT, 1), [7.]);
+
+    // glLightModel.
+    put::<f32>(ctx, p, &[0., 1., 0., 1.]);
+    glLightModelfv(ctx, GL_LIGHT_MODEL_AMBIENT, p);
+    glLightModeli(ctx, GL_LIGHT_MODEL_TWO_SIDE, 1);
+    assert_eq!(floats(ctx, GL_LIGHT_MODEL_AMBIENT, 4), [0., 1., 0., 1.]);
+    assert_eq!(ints(ctx, GL_LIGHT_MODEL_TWO_SIDE, 1), [1]);
+    glLightModelf(ctx, 0x1234, 1.);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+
+    // glMaterial: both faces, between glBegin and glEnd too; shininess limits.
+    put::<f32>(ctx, p, &[0.5, 0.25, 0.125, 1.]);
+    glBegin(ctx, GL_TRIANGLES);
+    glMaterialfv(ctx, GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE, p);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    assert_eq!(mat(ctx, GL_BACK, GL_AMBIENT, 4), [0.5, 0.25, 0.125, 1.]);
+    assert_eq!(mat(ctx, GL_FRONT, GL_DIFFUSE, 4), [0.5, 0.25, 0.125, 1.]);
+    glMateriali(ctx, GL_FRONT, GL_SHININESS, 64);
+    assert_eq!(mat(ctx, GL_FRONT, GL_SHININESS, 1), [64.]);
+    assert_eq!(mat(ctx, GL_BACK, GL_SHININESS, 1), [0.]);
+    glMaterialf(ctx, GL_FRONT, GL_SHININESS, 129.);
+    assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
+    glMaterialf(ctx, 0x1234, GL_SHININESS, 1.);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    glGetMaterialfv(ctx, GL_FRONT_AND_BACK, GL_AMBIENT, q);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+    put::<i32>(ctx, p, &[i32::MAX, 0, 0, i32::MAX]);
+    glMaterialiv(ctx, GL_FRONT, GL_EMISSION, p);
+    glGetMaterialiv(ctx, GL_FRONT, GL_EMISSION, q);
+    assert_eq!(ctx.memory.read::<i32>(q), i32::MAX);
+
+    // GL_COLOR_MATERIAL: the named parameters follow the current color, and keep it after.
+    glColorMaterial(ctx, GL_FRONT, GL_SPECULAR);
+    assert_eq!(ints(ctx, 0x0b55, 1), [GL_FRONT as i32]); // GL_COLOR_MATERIAL_FACE
+    assert_eq!(ints(ctx, 0x0b56, 1), [GL_SPECULAR as i32]); // GL_COLOR_MATERIAL_PARAMETER
+    glEnable(ctx, GL_COLOR_MATERIAL);
+    glColor4f(ctx, 0.25, 0.5, 0.75, 1.);
+    assert_eq!(mat(ctx, GL_FRONT, GL_SPECULAR, 4), [0.25, 0.5, 0.75, 1.]);
+    assert_eq!(mat(ctx, GL_BACK, GL_SPECULAR, 4), [0., 0., 0., 1.]);
+    glDisable(ctx, GL_COLOR_MATERIAL);
+    glColor4f(ctx, 1., 1., 1., 1.);
+    assert_eq!(mat(ctx, GL_FRONT, GL_SPECULAR, 4), [0.25, 0.5, 0.75, 1.]);
+    glColorMaterial(ctx, GL_FRONT, 0x1234);
+    assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+
+    // GL_LIGHTING_BIT saves and restores it; display lists keep values read at compile time.
+    glPushAttrib(ctx, GL_LIGHTING_BIT);
+    glLightModeli(ctx, GL_LIGHT_MODEL_TWO_SIDE, 0);
+    glLightf(ctx, GL_LIGHT0, GL_SPOT_EXPONENT, 3.);
+    glPopAttrib(ctx);
+    assert_eq!(ints(ctx, GL_LIGHT_MODEL_TWO_SIDE, 1), [1]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_SPOT_EXPONENT, 1), [0.]);
+    put::<f32>(ctx, p, &[0.1, 0.2, 0.3, 0.4]);
+    glNewList(ctx, 9, GL_COMPILE);
+    glLightfv(ctx, GL_LIGHT0, GL_AMBIENT, p);
+    glEndList(ctx);
+    put::<f32>(ctx, p, &[0.; 4]);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_AMBIENT, 4), [0., 0., 0., 1.]);
+    glCallList(ctx, 9);
+    assert_eq!(light(ctx, GL_LIGHT0, GL_AMBIENT, 4), [0.1, 0.2, 0.3, 0.4]);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+}
+
+/// glReadPixels with a negative width or height is GL_INVALID_VALUE (GL 1.1 spec 4.3.2; Mesa
+/// _mesa_ReadnPixelsARB); a destination past the program's memory writes nothing and fails
+/// the call (guest::bad_pointer) instead of wrapping around. Internal formats host drivers
+/// take under Wine (generic compressed, S3TC, sRGB; Mesa _mesa_base_tex_format) are accepted
+/// and reported as given (6.1.3).
+#[test]
+fn read_pixels_errors_and_later_internal_formats() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_RGBA: u32 = 0x1908;
+    const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    const GL_TEXTURE_2D: u32 = 0x0de1;
+    glReadPixels(ctx, 0, 0, -1, 1, GL_RGBA, GL_UNSIGNED_BYTE, SCRATCH);
+    assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
+    glReadPixels(ctx, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, u32::MAX - 8);
+    assert_eq!(glGetError(ctx), GL_NO_ERROR);
+    assert_eq!(ctx.memory.read::<u32>(0), 0); // nothing wrapped to the bottom of memory
+    for internal in [0x83f1, 0x84ee, 0x8c43] {
+        // GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, GL_COMPRESSED_RGBA, GL_SRGB8_ALPHA8
+        glTexImage2D(
+            ctx,
+            GL_TEXTURE_2D,
+            0,
+            internal,
+            2,
+            2,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            SCRATCH,
+        );
+        assert_eq!(glGetError(ctx), GL_NO_ERROR, "{internal:#x}");
+        glGetTexLevelParameteriv(ctx, GL_TEXTURE_2D, 0, 0x1003, SCRATCH + 0x100);
+        assert_eq!(ctx.memory.read::<i32>(SCRATCH + 0x100), internal);
+    }
+}
+
+/// Wine dlls/opengl32/tests/opengl.c (wglCopyContext part of test_copy_context), ported:
+/// the groups in the mask go from the source's state into the destination's; the current
+/// context as the destination is ERROR_INVALID_HANDLE; the current context keeps its own.
+// provenance: wine-data dlls/opengl32/tests/opengl.c test_copy_context (LGPL-2.1-or-later)
+#[test]
+fn copy_context() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const GL_DEPTH_TEST: u32 = 0x0b71;
+    const GL_DEPTH_FUNC: u32 = 0x0b74;
+    const GL_LESS: i32 = 0x0201;
+    const GL_LEQUAL: u32 = 0x0203;
+    const GL_GREATER: u32 = 0x0204;
+    const GL_ENABLE_BIT: u32 = 0x2000;
+    const GL_ALL_ATTRIB_BITS: u32 = 0xffff_ffff;
+    let hdc = memory_dc(ctx);
+    let c1 = wglCreateContext(ctx, hdc);
+    assert!(wglMakeCurrent(ctx, hdc, c1));
+    glEnable(ctx, GL_DEPTH_TEST);
+    glDepthFunc(ctx, GL_GREATER);
+    let c2 = wglCreateContext(ctx, hdc);
+    assert!(wglCopyContext(ctx, c1, c2, GL_ENABLE_BIT));
+    // The current context is unchanged.
+    assert_eq!(glIsEnabled(ctx, GL_DEPTH_TEST), 1);
+    assert_eq!(ints(ctx, GL_DEPTH_FUNC, 1), [GL_GREATER as i32]);
+    assert!(wglMakeCurrent(ctx, hdc, c2));
+    assert_eq!(glIsEnabled(ctx, GL_DEPTH_TEST), 1); // the enable group came
+    assert_eq!(ints(ctx, GL_DEPTH_FUNC, 1), [GL_LESS]); // the depth group didn't
+    glDepthFunc(ctx, GL_LEQUAL);
+    assert!(!wglCopyContext(ctx, c1, c2, GL_ALL_ATTRIB_BITS));
+    assert!(wglMakeCurrent(ctx, hdc, c1));
+    assert!(wglCopyContext(ctx, c1, c2, GL_ALL_ATTRIB_BITS));
+    assert!(wglMakeCurrent(ctx, hdc, c2));
+    assert_eq!(glIsEnabled(ctx, GL_DEPTH_TEST), 1);
+    assert_eq!(ints(ctx, GL_DEPTH_FUNC, 1), [GL_GREATER as i32]);
+    assert!(wglMakeCurrent(ctx, 0, 0));
+    assert!(wglDeleteContext(ctx, c1));
+    assert!(wglDeleteContext(ctx, c2));
+}
+
+/// Wine dlls/opengl32/wgl.c wglGetProcAddress: only what the current context supports. A GL
+/// 1.x front context is GL 1.1 without extensions: a GL 1.5 function (glIsBuffer, test_sharelists'
+/// OBJ_BUFFER probe), an unadvertised extension's and a GL 1.1 function (an opengl32 export)
+/// are all NULL.
+// provenance: wine-data dlls/opengl32/tests/opengl.c test_sharelists (LGPL-2.1-or-later)
+#[test]
+fn get_proc_address_in_a_gl11_context() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let name = SCRATCH + 0x100;
+    // No context current: NULL even for a WGL extension (wgl.c:2341). (With one current the
+    // WGL name resolves through the DLL export table, which unit tests don't load: Wine's
+    // opengl.c:2678 checks that under conformance.sh.)
+    put::<u8>(ctx, name, b"wglCreateContextAttribsARB\0");
+    assert_eq!(wglGetProcAddress(ctx, name), 0);
+    let hdc = memory_dc(ctx);
+    let hglrc = wglCreateContext(ctx, hdc);
+    assert!(wglMakeCurrent(ctx, hdc, hglrc));
+    for n in [
+        "glIsBuffer",
+        "glActiveTextureARB",
+        "glBindBuffer",
+        "glClear",
+    ] {
+        put::<u8>(ctx, name, format!("{n}\0").as_bytes());
+        assert_eq!(wglGetProcAddress(ctx, name), 0, "{n}");
+    }
+    assert!(wglMakeCurrent(ctx, 0, 0));
+}
+
+/// Wine win32u/dce.c release_dc keeps a released DC's window (NtUserWindowFromDC still maps
+/// it) and tests/opengl.c:1155-1184 finds the DC invalid only once the window is destroyed: a
+/// window DC given back with ReleaseDC still swaps and takes a context; after the window is
+/// gone both fail with ERROR_INVALID_HANDLE. A DC without a pixel format takes no context
+/// (ERROR_INVALID_PIXEL_FORMAT, win32u/opengl.c create_context / make_current), and a refused
+/// wglMakeCurrent leaves the current context current (opengl.c:4589-4600).
+// provenance: wine-data dlls/opengl32/tests/opengl.c test_setpixelformat (LGPL-2.1-or-later)
+#[test]
+fn released_window_dc_and_pixel_format_checks() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let err = || crate::kernel32::last_error();
+    crate::user32::create_host_window("dc", 64, 64);
+    let hwnd = 0x2_0020;
+    crate::user32::state().windows.borrow_mut().windows.insert(
+        hwnd,
+        crate::user32::WndInfo {
+            class: 0xc000,
+            wndproc: 0,
+            unicode: false,
+            style: 0,
+            ex_style: 0,
+            parent: 0,
+            id: 0,
+            hinstance: 0,
+            userdata: 0,
+            extra: vec![],
+            rect: crate::RECT::default(),
+            visible: true,
+        },
+    );
+    let h = crate::user32::HWND::from_raw(hwnd);
+    let dc = crate::user32::GetDC(ctx, h).to_raw();
+
+    // No pixel format yet.
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert_eq!(wglCreateContext(ctx, dc), 0);
+    assert_eq!(err(), 2000);
+    assert!(wglSetPixelFormat(ctx, dc, 1, 0));
+    let hglrc = wglCreateContext(ctx, dc);
+    assert_ne!(hglrc, 0);
+    assert_eq!(
+        crate::user32::ReleaseDC(ctx, h, crate::gdi32::HDC::from_raw(dc)),
+        1
+    );
+
+    // Released, the DC still names its window.
+    assert_eq!(wglGetPixelFormat(ctx, dc), 1);
+    assert!(wglMakeCurrent(ctx, dc, hglrc));
+    assert!(wglSwapBuffers(ctx, dc));
+    assert_ne!(wglCreateContext(ctx, dc), 0);
+
+    // A refused switch keeps the current context.
+    let bare = bare_dc(ctx);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert!(!wglMakeCurrent(ctx, bare, hglrc));
+    assert_eq!(err(), 2000);
+    assert_eq!(wglGetCurrentContext(ctx), hglrc);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert!(!wglMakeCurrent(ctx, dc, 0xbad));
+    assert_eq!(err(), 6);
+    assert_eq!(wglGetCurrentContext(ctx), hglrc);
+
+    // The window gone (DestroyWindow's removal; its WM_DESTROY needs a guest window
+    // procedure), the DC is invalid.
+    crate::user32::state()
+        .windows
+        .borrow_mut()
+        .windows
+        .remove(&hwnd);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert!(!wglSwapBuffers(ctx, dc));
+    assert_eq!(err(), 6);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert!(!wglMakeCurrent(ctx, dc, hglrc));
+    assert_eq!(err(), 6);
+    assert!(wglMakeCurrent(ctx, 0, 0));
+    // GetWindowDC of a handle that isn't a window: none.
+    assert_eq!(crate::user32::GetWindowDC(ctx, h).to_raw(), 0);
+}
+
+/// Wine dlls/opengl32/tests/opengl.c test_setpixelformat, test_choosepixelformat and the
+/// invalid-DC checks (opengl.c:1161-1184), ported to a memory DC: the formats are counted and
+/// described, chosen by Wine's wglChoosePixelFormat rules (PFD_DEPTH_DONTCARE takes the least
+/// depth; a flag no format has, or color index, finds none), set once (the same again
+/// succeeds, another fails), and every call on a handle that isn't a DC fails with Wine's
+/// errors.
+// provenance: wine-data dlls/opengl32/tests/opengl.c test_setpixelformat (LGPL-2.1-or-later)
+#[test]
+fn pixel_formats() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    const PFD_DOUBLEBUFFER: u32 = 0x1;
+    const PFD_DRAW_TO_WINDOW: u32 = 0x4;
+    const PFD_SUPPORT_OPENGL: u32 = 0x20;
+    const PFD_DEPTH_DONTCARE: u32 = 0x2000_0000;
+    let dc = bare_dc(ctx);
+    let pfd = SCRATCH + 0x100;
+    let desc = |ctx: &mut Context, flags: u32, ty: u8, color: u8, depth: u8| {
+        for i in 0..40 {
+            ctx.memory.write::<u8>(pfd + i, 0);
+        }
+        ctx.memory.write::<u16>(pfd, 40);
+        ctx.memory.write::<u16>(pfd + 2, 1);
+        ctx.memory.write::<u32>(pfd + 4, flags);
+        ctx.memory.write::<u8>(pfd + 8, ty);
+        ctx.memory.write::<u8>(pfd + 9, color);
+        ctx.memory.write::<u8>(pfd + 23, depth);
+    };
+    let n = wglDescribePixelFormat(ctx, dc, 0, 0, 0);
+    assert!(n >= 1);
+    assert_eq!(wglDescribePixelFormat(ctx, dc, 1, 39, pfd), 0);
+    assert_eq!(wglDescribePixelFormat(ctx, dc, n + 1, 40, pfd), 0);
+    assert_eq!(wglDescribePixelFormat(ctx, dc, 0, 40, pfd), 0);
+    assert_eq!(wglDescribePixelFormat(ctx, dc, 1, 40, pfd), n);
+    assert_eq!(ctx.memory.read::<u16>(pfd), 40);
+
+    let window = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    desc(ctx, window, 0, 24, 32);
+    let pf = wglChoosePixelFormat(ctx, dc, pfd);
+    assert!(pf > 0);
+    assert_eq!(wglDescribePixelFormat(ctx, dc, pf, 40, pfd), n);
+    let flags = ctx.memory.read::<u32>(pfd + 4);
+    assert_eq!(flags & window, window);
+    // PFD_DEPTH_DONTCARE: the least depth any format has (opengl.c:962 expects 0 if one has).
+    desc(ctx, window | PFD_DEPTH_DONTCARE, 0, 0, 24);
+    let dontcare = wglChoosePixelFormat(ctx, dc, pfd);
+    assert!(dontcare > 0);
+    wglDescribePixelFormat(ctx, dc, dontcare, 40, pfd);
+    assert_eq!(ctx.memory.read::<u8>(pfd + 23), 0);
+    // Color index: none (Wine's formats are RGBA too).
+    desc(ctx, window, 1, 8, 0);
+    assert_eq!(wglChoosePixelFormat(ctx, dc, pfd), 0);
+
+    // Set once.
+    assert_eq!(wglGetPixelFormat(ctx, dc), 0);
+    assert!(!wglSetPixelFormat(ctx, dc, n + 1, 0));
+    assert!(!wglSetPixelFormat(ctx, dc, 0, 0));
+    assert!(wglSetPixelFormat(ctx, dc, pf, 0));
+    assert!(wglSetPixelFormat(ctx, dc, pf, 0));
+    for i in (1..=n).filter(|&i| i != pf) {
+        assert!(!wglSetPixelFormat(ctx, dc, i, 0));
+    }
+    assert_eq!(wglGetPixelFormat(ctx, dc), pf);
+
+    // A handle that isn't a DC.
+    let bad = 0xdead;
+    let err = || crate::kernel32::last_error();
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert_eq!(wglGetPixelFormat(ctx, bad), 0);
+    assert_eq!(err(), 2000); // ERROR_INVALID_PIXEL_FORMAT
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert!(!wglSetPixelFormat(ctx, bad, pf, 0));
+    assert_eq!(err(), 6); // ERROR_INVALID_HANDLE
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert_eq!(wglDescribePixelFormat(ctx, bad, 0, 0, 0), 0);
+    assert_eq!(err(), 6);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    desc(ctx, window, 0, 24, 32);
+    assert_eq!(wglChoosePixelFormat(ctx, bad, pfd), 0);
+    assert_eq!(err(), 6);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert!(!wglSwapBuffers(ctx, bad));
+    assert_eq!(err(), 6);
+    crate::kernel32::set_last_error(0xdeadbeef);
+    assert_eq!(wglCreateContext(ctx, bad), 0);
+    assert_eq!(err(), 6);
+
+    // The host window (HWND 1, made for a window whose class isn't registered, as piglit's)
+    // is a window: its DCs take a format, and GetWindowDC shares it (opengl.c:1158).
+    let hwnd = crate::user32::create_host_window("pf", 64, 64);
+    let wdc = crate::user32::GetDC(ctx, hwnd).to_raw();
+    desc(ctx, window, 0, 24, 32);
+    let pf = wglChoosePixelFormat(ctx, wdc, pfd);
+    assert!(pf > 0);
+    assert!(wglSetPixelFormat(ctx, wdc, pf, 0));
+    let whole = crate::user32::GetWindowDC(ctx, hwnd).to_raw();
+    assert_ne!(whole, 0);
+    assert_eq!(wglGetPixelFormat(ctx, whole), pf);
+    assert_ne!(wglCreateContext(ctx, whole), 0);
+}
+
+/// SDL_GL_CreateContext has no Win32 DC (its window is SDL's): the GL 2.1 context SDL asks for
+/// by default is made without the DC and pixel-format checks wglCreateContext applies (issue:
+/// d134f516 passed hdc 0 through them and every SDL GL context failed).
+#[test]
+fn sdl_gl_context_without_a_dc() {
+    let Some(mut ctx) = setup() else { return };
+    let ctx = &mut ctx;
+    let hglrc = crate::sdl2::SDL_GL_CreateContext(ctx, 0);
+    assert_ne!(hglrc, 0);
+    assert!(is_context(hglrc));
+    // wglCreateContext itself still refuses the NULL DC (opengl.c:1183).
+    assert_eq!(wglCreateContext(ctx, 0), 0);
 }

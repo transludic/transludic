@@ -1513,19 +1513,6 @@ gdi32/object.rs::SelectPalette::unwrap::SELECTED_PALETTES.lock().unwrap() 1
 gdi32/object.rs::SetPaletteEntries::arith::(iStart+i) 1
 gdi32/object.rs::SetPaletteEntries::arith::n+=1 1
 gdi32/object.rs::SetPaletteEntries::arith::pPalEntries+i*4 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+10 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+11 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+12 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+13 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+14 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+16 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+17 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+2 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+23 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+24 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+4 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+9 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+i 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::(i*257) 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::ramp+2*(c*256+i) 1
 gil.rs::acquire::unwrap::SIGNALED.wait_while(signals,|s|*s==seen).unwrap() 1
@@ -2809,12 +2796,7 @@ opengl32/front.rs::transform_uv::arith::4+r 1
 opengl32/front.rs::transform_uv::index::m[12+r] 1
 opengl32/front.rs::transform_uv::index::m[4+r] 1
 opengl32/front.rs::transform_uv::index::m[r] 1
-opengl32/front.rs::upload_len::arith::(w*bppasusize) 1
-opengl32/front.rs::upload_len::arith::row*(h-1)+w*bppasusize 1
 opengl32/mod.rs::get_values::arith::params+i*size 1
-opengl32/mod.rs::glGenTextures::arith::s.next_texture+=1 1
-opengl32/mod.rs::glGenTextures::arith::textures+4*i 1
-opengl32/mod.rs::glGenTextures::unwrap::STATE.lock().unwrap() 1
 opengl32/mod.rs::glGetBooleanv::arith::params+iasu32 1
 opengl32/mod.rs::glGetFloatv::arith::params+4*iasu32 1
 opengl32/mod.rs::glGetIntegerv::arith::params+4*iasu32 1
@@ -2822,7 +2804,6 @@ opengl32/mod.rs::glGetString::arith::addr+kasu32 1
 opengl32/mod.rs::glGetString::index::s.strings[i] 3
 opengl32/mod.rs::glGetString::unwrap::STATE.lock().unwrap() 1
 opengl32/mod.rs::wglGetCurrentDC::unwrap::STATE.lock().unwrap() 1
-opengl32/mod.rs::wglMakeCurrent::unwrap::STATE.lock().unwrap() 1
 opengl32/pack.rs::pack::slice-api::.chunks_exact(src_row) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
 opengl32/pack.rs::pack::slice-api::.chunks_mut(pixel) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
 opengl32/pack.rs::pack::slice-api::.chunks_mut(row) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
