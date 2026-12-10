@@ -543,6 +543,7 @@ pub mod IDirectDraw {
     }
 
     /// HRESULT (HWND hWnd; DWORD dwFlags)
+    // Wine: dlls/ddraw/ddraw.c ddraw1_SetCooperativeLevel (ddraw_set_cooperative_level; see set_cooperative_level)
     #[win32_derive::dllexport]
     pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw::SetCooperativeLevel");
@@ -847,6 +848,7 @@ pub mod IDirectDraw4 {
     }
 
     /// HRESULT (HWND hWnd; DWORD dwFlags)
+    // Wine: dlls/ddraw/ddraw.c ddraw4_SetCooperativeLevel (ddraw_set_cooperative_level; see set_cooperative_level)
     #[win32_derive::dllexport]
     pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw4::SetCooperativeLevel");
