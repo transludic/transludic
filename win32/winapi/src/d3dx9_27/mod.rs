@@ -25,6 +25,10 @@ mod dxt;
 #[cfg(test)]
 mod dxt2_tests;
 mod effect;
+#[cfg(test)]
+mod effect_misc_test_data;
+#[cfg(test)]
+mod effect_misc_tests;
 pub mod font;
 pub mod fx;
 mod image;

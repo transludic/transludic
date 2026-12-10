@@ -60,6 +60,9 @@ pub struct EffectObj {
     pub source: Vec<u8>,
     /// The ID3DXEffectPool it was created with (a reference held), or 0.
     pub pool: u32,
+    /// GetPassDesc's guest copies of shader bytecode, by shader object id: made once and freed
+    /// with the effect (Wine hands out a pointer into the effect's own object data).
+    pub code: HashMap<usize, u32>,
 }
 
 #[derive(Default)]
@@ -162,12 +165,105 @@ fn resolve_param(ctx: &Context, this: u32, h: u32) -> Option<(u32, usize)> {
     }
 }
 
-/// A technique of `this` (by handle or name).
-fn resolve_technique(ctx: &Context, this: u32, h: u32) -> Option<usize> {
-    match resolve(ctx, this, h)? {
-        (e, Obj::Technique(t)) if e == this => Some(t),
-        _ => None,
+// provenance: wine-informed dlls/d3dx9_36/effect.c d3dx_effect_CloneEffect copy_parameter
+/// CloneEffect's copy of every top-level parameter's value and of the parameter, technique and
+/// pass annotations, from `src` into its fresh clone `dst` (same data, so the same parameter
+/// indices and layout; issue 978). Wine: dlls/d3dx9_36/effect.c copy_parameter: numbers and
+/// structs by value, strings too (Wine duplicates the string; the guest pointer is shared
+/// here), textures and shaders by reference when both effects use one device, samplers not at
+/// all. Wine skips pool-shared parameters, whose values its pool already shares; winapi's
+/// effects keep their own (the faked! site in `create`), so those are copied as well.
+fn copy_values(ctx: &mut Context, src: u32, dst: u32, device: u32) {
+    // (index, its words) for numbers and strings; (index, object) for references.
+    let Some((words, refs, same_device)) = with(src, |e| {
+        let f = &e.fx;
+        let mut list: Vec<usize> = Vec::new();
+        for &p in &f.top {
+            list.push(p);
+            if let Some(q) = f.params.get(p) {
+                list.extend(&q.annotations);
+            }
+        }
+        for t in &f.techniques {
+            list.extend(&t.annotations);
+            for pass in &t.passes {
+                list.extend(&pass.annotations);
+            }
+        }
+        let (mut words, mut refs) = (Vec::new(), Vec::new());
+        for p in list {
+            let Some(q) = f.params.get(p) else { continue };
+            match q.ty {
+                fx::PT_VOID | fx::PT_BOOL | fx::PT_INT | fx::PT_FLOAT | fx::PT_STRING => {
+                    words.push((p, f.words(p)));
+                }
+                t if (fx::is_texture(t) || fx::is_shader(t)) && q.bytes >= 4 => {
+                    refs.push((p, f.word(q.data)));
+                }
+                _ => {}
+            }
+        }
+        (words, refs, e.device == device)
+    }) else {
+        return;
+    };
+    let refs: Vec<(usize, u32)> = if same_device {
+        refs.into_iter().filter(|&(_, v)| v != 0).collect()
+    } else {
+        Vec::new()
+    };
+    let released = with(dst, |e| {
+        let f = &mut e.fx;
+        for (p, w) in &words {
+            let Some(q) = f.params.get(*p) else { continue };
+            let base = q.data;
+            for (i, v) in w.iter().enumerate() {
+                let at = base.saturating_add(i.saturating_mul(4));
+                if at.saturating_add(4) <= f.values.len() {
+                    f.set_word(at, *v);
+                }
+            }
+            f.set_dirty(*p);
+        }
+        let mut old = Vec::new();
+        for &(p, v) in &refs {
+            let Some(at) = f.params.get(p).map(|q| q.data) else {
+                continue;
+            };
+            if at.saturating_add(4) > f.values.len() {
+                continue;
+            }
+            old.push(f.word(at));
+            f.set_word(at, v);
+            f.set_dirty(p);
+        }
+        old
+    })
+    .unwrap_or_default();
+    for (_, v) in &refs {
+        d3d9::addref(*v);
     }
+    for v in released.into_iter().filter(|&v| v != 0) {
+        d3d9::release(ctx, v);
+    }
+}
+
+/// A technique of `this` (by handle or name). Wine: dlls/d3dx9_36/effect.c
+/// get_valid_technique: a technique handle, else a technique name, whatever
+/// D3DXFX_LARGEADDRESSAWARE says (that flag only stops parameter names) and whatever
+/// parameter shares the name (issue 979).
+fn resolve_technique(ctx: &Context, this: u32, h: u32) -> Option<usize> {
+    if h == 0 {
+        return None;
+    }
+    if h >= HANDLE_BASE {
+        return match resolve(ctx, this, h)? {
+            (e, Obj::Technique(t)) if e == this => Some(t),
+            _ => None,
+        };
+    }
+    let name = ctx.memory.read_str(h);
+    with(this, |e| e.fx.technique_by_name(&name)).flatten()
 }
 
 fn hr(r: Result<(), Fail>) -> u32 {
@@ -514,6 +610,7 @@ pub fn create(ctx: &mut Context, device: u32, blob: &[u8], flags: u32) -> Result
                 pass_base,
                 source,
                 pool: 0,
+                code: HashMap::new(),
             },
         );
     });
@@ -740,6 +837,9 @@ pub mod ID3DXEffect {
             if e.device != 0 {
                 d3d9::release(ctx, e.device);
             }
+            for &a in e.code.values() {
+                heap_free(ctx, a);
+            }
         }
         refs
     }
@@ -847,36 +947,55 @@ pub mod ID3DXEffect {
         if desc == 0 {
             return D3DERR_INVALIDCALL;
         }
+        // Each shader as (object id, its guest copy if one was made already, else its bytes).
+        type Code = Option<(usize, Result<u32, Vec<u8>>)>;
         let Some((name, annotations, vs, ps)) = with(e, |o| {
             let pass = &o.fx.techniques[t].passes[p];
             let (name, ann) = (pass.name.clone(), pass.annotations.len() as u32);
-            let (vs, ps) = if o.flags & D3DXFX_NOT_CLONEABLE != 0 {
+            let code = |o: &EffectObj, id: Option<usize>| -> Code {
+                let id = id?;
+                Some((
+                    id,
+                    o.code
+                        .get(&id)
+                        .copied()
+                        .ok_or_else(|| o.fx.objects[id].data.clone()),
+                ))
+            };
+            let (vs, ps): (Code, Code) = if o.flags & D3DXFX_NOT_CLONEABLE != 0 {
                 (None, None)
             } else {
-                let vs =
-                    o.fx.pass_shader(t, p, true)
-                        .map(|id| o.fx.objects[id].data.clone());
-                let ps =
-                    o.fx.pass_shader(t, p, false)
-                        .map(|id| o.fx.objects[id].data.clone());
-                (vs, ps)
+                let (v, f) = (o.fx.pass_shader(t, p, true), o.fx.pass_shader(t, p, false));
+                (code(o, v), code(o, f))
             };
             (name, ann, vs, ps)
         }) else {
             return D3DERR_INVALIDCALL;
         };
         let name = desc_string(ctx, &name);
-        // The shader functions: guest copies (kept, like D3DX's, for the effect's life).
-        let mut put = |b: Option<Vec<u8>>| {
-            b.map_or(0, |b| {
-                let a = heap_alloc(ctx, b.len() as u32);
-                // (The heap's block is guest memory: one outside it is a heap bug; no code.)
-                if !crate::guest::write_bytes(&mut ctx.memory, a, &b) {
-                    log::error!("d3dx: shader block {a:#x} isn't guest memory");
-                    return 0;
-                }
-                a
-            })
+        // The shader functions: one guest copy per shader for the effect's life, freed by its
+        // Release (each call used to make a new one, never freed; issue 977). A heap that
+        // can't hold it gives NULL, not a panic.
+        let mut put = |c: Code| -> u32 {
+            let Some((id, c)) = c else { return 0 };
+            let b = match c {
+                Ok(a) => return a,
+                Err(b) => b,
+            };
+            let Some(a) = kernel32::lock()
+                .process_heap
+                .try_alloc(&mut ctx.memory, (b.len() as u32).max(4))
+            else {
+                return 0;
+            };
+            // (The heap's block is guest memory: one outside it is a heap bug; no code.)
+            if !crate::guest::write_bytes(&mut ctx.memory, a, &b) {
+                log::error!("d3dx: shader block {a:#x} isn't guest memory");
+                heap_free(ctx, a);
+                return 0;
+            }
+            with(e, |o| o.code.insert(id, a));
+            a
         };
         let (vs, ps) = (put(vs), put(ps));
         ctx.memory
@@ -2110,11 +2229,12 @@ pub mod ID3DXEffect {
         if flags & D3DXFX_NOT_CLONEABLE != 0 || source.is_empty() {
             return E_FAIL;
         }
-        // A fresh effect from the same data (parameter values aren't copied yet).
-        // Wine: d3dx_effect_CloneEffect creates the clone in the same pool.
+        // A fresh effect from the same data, in the same pool, then the source's values.
+        // Wine: dlls/d3dx9_36/effect.c d3dx_effect_CloneEffect.
         match create(ctx, device, &source, flags) {
             Ok(e) => {
                 super::set_pool(ctx, e, pool);
+                copy_values(ctx, this, e, device);
                 ctx.memory.write::<u32>(effect, e);
                 S_OK
             }
