@@ -1434,6 +1434,24 @@ fn host_window_gone(ctx: &mut Context, hwnd: u32) {
     }
 }
 
+/// A window of the dialog class "#32770" (create_dialog's): IsDialogMessage's stand-in for
+/// Wine's NtUserGetDialogInfo(hwnd) != NULL (the dialog rework, gdifix-dlg, keeps real dialog
+/// info).
+pub(crate) fn is_dialog_class(hwnd: u32) -> bool {
+    class_name_of(hwnd).is_some_and(|c| c == "#32770")
+}
+
+/// Whether `hwnd` has a child GetNextDlgTabItem could move to: visible, enabled, WS_TABSTOP
+/// (Wine: dlls/user32/dialog.c DIALOG_GetNextTabItem; here only direct children, not those of
+/// a WS_EX_CONTROLPARENT child).
+pub(crate) fn has_tab_stop_child(hwnd: u32) -> bool {
+    const WS_TABSTOP: u32 = 0x0001_0000;
+    children(hwnd).into_iter().any(|c| {
+        let style = style_of(c);
+        style & WS_TABSTOP != 0 && style & WS_VISIBLE != 0 && style & WS_DISABLED == 0
+    })
+}
+
 /// A handle naming a window of the program: one of `windows`, or the legacy host window.
 pub(crate) fn is_window(hwnd: u32) -> bool {
     hwnd != 0

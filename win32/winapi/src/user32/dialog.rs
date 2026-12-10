@@ -402,16 +402,29 @@ pub fn DefDlgProcA(
 }
 
 /// Wine: dlls/user32/dialog.c IsDialogMessageW: FALSE for a message not for the dialog or one
-/// of its descendants; else TRUE, the message translated (TranslateMessage: a loop that hands
-/// every message to IsDialogMessage gets its WM_CHAR from it, issue 1163) and dispatched. The
-/// keyboard navigation it does first (Tab, arrows, Enter, Escape) isn't done: dialogs here have
-/// no controls (faked); those keys are dispatched untranslated, as Wine translates them only
-/// when WM_GETDLGCODE asks for them (issue 1173). Strict import gate (StarCraft): it was
+/// of its descendants. A WM_KEYDOWN asks the window WM_GETDLGCODE first: a navigation key it
+/// doesn't want (Tab without DLGC_WANTTAB, an arrow without DLGC_WANTARROWS, Enter, Escape,
+/// Cancel, Execute; none with DLGC_WANTMESSAGE) is the dialog's. Tab on a window that isn't a
+/// dialog and has no tab stop to move to is FALSE (the caller translates and dispatches it).
+/// Everything else is translated (TranslateMessage: a loop that hands every message to
+/// IsDialogMessage gets its WM_CHAR from it, issue 1163) and dispatched, TRUE. The navigation
+/// itself (WM_NEXTDLGCTL, IDOK/IDCANCEL, the focus move) isn't done: a key the dialog's is
+/// dispatched untranslated instead (faked; gdifix-dlg). Strict import gate (StarCraft): it was
 /// unimplemented.
 #[win32_derive::dllexport]
 pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -> bool {
-    // (MSG: hwnd first; the whole 28 bytes must be readable, as DispatchMessage reads them.)
-    // (message at +4, wParam at +8.)
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_GETDLGCODE: u32 = 0x0087;
+    const DLGC_WANTARROWS: u32 = 0x1;
+    const DLGC_WANTTAB: u32 = 0x2;
+    const DLGC_WANTMESSAGE: u32 = 0x4;
+    const VK_CANCEL: u32 = 0x03;
+    const VK_TAB: u32 = 0x09;
+    const VK_RETURN: u32 = 0x0d;
+    const VK_ESCAPE: u32 = 0x1b;
+    const VK_EXECUTE: u32 = 0x2b;
+    // (MSG: hwnd, message, wParam first; the whole 28 bytes must be readable, as
+    // DispatchMessage reads them.)
     let dword = |b: &[u8], at: usize| {
         b.get(at..at.saturating_add(4))
             .and_then(|d| <[u8; 4]>::try_from(d).ok())
@@ -432,22 +445,31 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
     }
     crate::faked::faked!(
         "user32",
-        "IsDialogMessage: no dialog keyboard navigation (Tab, arrows, Enter, Escape dispatched untranslated, WM_GETDLGCODE not asked); other messages translated and dispatched (gdifix-dlg)"
+        "IsDialogMessage: no dialog navigation (a Tab, arrow, Enter, Escape the window doesn't want is dispatched untranslated instead of WM_NEXTDLGCTL/IDOK/IDCANCEL), no mnemonics (DIALOG_IsAccelerator on WM_CHAR/WM_SYSCHAR), no MSGF_DIALOGBOX hook (gdifix-dlg)"
     );
-    // Wine: dialog.c IsDialogMessageW returns before TranslateMessage for the keys it navigates
-    // with (unless WM_GETDLGCODE asks for them, not modelled here) and ends with
-    // TranslateMessage + DispatchMessageW for the rest.
-    const WM_KEYDOWN: u32 = 0x0100;
-    const NAV_KEYS: [u32; 9] = [
-        0x03, // VK_CANCEL
-        0x09, // VK_TAB
-        0x0d, // VK_RETURN
-        0x1b, // VK_ESCAPE
-        0x25, 0x26, 0x27, 0x28, // VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN
-        0x2b, // VK_EXECUTE
-    ];
-    let nav = message == WM_KEYDOWN && NAV_KEYS.contains(&wparam);
-    if !nav {
+    let mut translate = true;
+    if message == WM_KEYDOWN {
+        // Wine: IsDialogMessageW sends WM_GETDLGCODE to msg->hwnd on every WM_KEYDOWN
+        // (send_to_window: the legacy host window's procedure too).
+        let code = super::wnd::send_to_window(ctx, hwnd, WM_GETDLGCODE, wparam, lpMsg.addr);
+        let dialogs = code & DLGC_WANTMESSAGE == 0
+            && match wparam {
+                VK_TAB => code & DLGC_WANTTAB == 0,
+                0x25..=0x28 => code & DLGC_WANTARROWS == 0, // VK_LEFT..=VK_DOWN
+                VK_CANCEL | VK_ESCAPE | VK_RETURN | VK_EXECUTE => true,
+                _ => false,
+            };
+        if dialogs
+            && wparam == VK_TAB
+            && !super::wnd::is_dialog_class(dlg)
+            && !super::wnd::has_tab_stop_child(dlg)
+        {
+            // Wine: not a dialog, and GetNextDlgTabItem finds nothing: FALSE.
+            return false;
+        }
+        translate = !dialogs;
+    }
+    if translate {
         super::TranslateMessage(ctx, Ptr::new(lpMsg.addr));
     }
     super::DispatchMessageA(ctx, lpMsg);
