@@ -283,6 +283,41 @@ fn blit_without_source() {
     });
 }
 
+/// Review of issue 1000. Wine: dlls/win32u/bitblt.c NtGdiPatBlt takes the operation from
+/// `(rop >> 16) & 0xff` (the low word, and NOMIRRORBITMAP, aside): BLACKNESS with another low
+/// word is still BLACKNESS. A bottom-up DIB is drawn too, its screen row 0 last in memory.
+#[test]
+fn pat_blt_rop_index_and_bottom_up() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::pat_blt_rop_index_and_bottom_up"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let mut bi = header32(2, 2);
+            bi[8..12].copy_from_slice(&2i32.to_le_bytes()); // bottom-up
+            assert!(crate::guest::write_bytes(&mut ctx.memory, BI, &bi));
+            let dc = gdi32::CreateCompatibleDC(ctx, gdi32::HDC::null());
+            let bmp = gdi32::CreateDIBSection(
+                ctx,
+                dc,
+                crate::Ptr::new(BI),
+                0,
+                crate::Ptr::new(BITS_OUT),
+                0,
+                0,
+            );
+            assert!(!bmp.is_null());
+            gdi32::SelectObject(ctx, dc, bmp);
+            let bits = ctx.memory.read::<u32>(BITS_OUT);
+            const WHITENESS_ODD: u32 = 0x80ff_0000; // NOMIRRORBITMAP, no low word
+            assert!(gdi32::PatBlt(ctx, dc, 0, 0, 2, 1, WHITENESS_ODD));
+            // Screen row 0 is the second row in memory.
+            assert_eq!(ctx.memory.read::<[u32; 2]>(bits), [0, 0]);
+            assert_eq!(ctx.memory.read::<[u32; 2]>(bits + 8), [0xffff_ffff; 2]);
+        },
+    );
+}
+
 /// Issue 0999. Microsoft (DeleteObject docs): deleting a stock object does no harm; Wine:
 /// dlls/win32u/gdiobj.c make_gdi_object_system. A new DC's font is the stock SYSTEM_FONT, and
 /// deleting the handle SelectObject hands back keeps it.

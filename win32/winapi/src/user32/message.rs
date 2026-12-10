@@ -1177,6 +1177,17 @@ fn read_thread_message(thread_id: u32) -> MSG {
     })
 }
 
+/// Window `hwnd` is destroyed: the messages posted to it go, as its timers do (Wine:
+/// server/queue.c queue_cleanup_window -> cleanup_msg_queue's per-window removal).
+pub(crate) fn drop_window_messages(hwnd: u32) {
+    state()
+        .message_queue
+        .borrow_mut()
+        .messages
+        .retain(|m| m.hwnd.to_raw() != hwnd);
+    thread_messages().retain(|(_, m)| m.hwnd.to_raw() != hwnd);
+}
+
 /// Thread `thread_id` has ended: the messages posted to it, and a quit it never read, go.
 pub fn thread_exited(thread_id: u32) {
     let mut queue = thread_messages();

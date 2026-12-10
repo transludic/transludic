@@ -100,8 +100,27 @@ fn timers_ids_elapse_and_destroy() {
                     .any(|&(_, id, _, _)| id == 5)
             );
             assert!(KillTimer(ctx, hwnd, 5));
+            // A handle that isn't a window: 0, ERROR_INVALID_WINDOW_HANDLE (Wine's set_win_timer).
+            assert_eq!(
+                SetTimer(ctx, HWND::from_raw(0x7777), 1, 100, Ptr::new(0)),
+                0
+            );
+            assert_eq!(crate::kernel32::last_error(), 1400);
             assert_eq!(SetTimer(ctx, hwnd, 7, 100, Ptr::new(0)), 7);
+            assert!(PostMessageA(ctx, hwnd, 0x0400, 1, 2));
             assert!(DestroyWindow(ctx, hwnd));
+            // Its posted messages go with it (Wine: queue_cleanup_window).
+            for _ in 0..20 {
+                if !PeekMessageA(ctx, Ptr::new(STR + 0x500), HWND::null(), 0, 0, 1) {
+                    break;
+                }
+                let m = ctx.memory.read::<[u32; 2]>(STR + 0x500);
+                assert_ne!(
+                    m,
+                    [hwnd.to_raw(), 0x0400],
+                    "the dead window's message stayed"
+                );
+            }
             assert!(
                 !KillTimer(ctx, hwnd, 7),
                 "the destroyed window's timer is gone"
@@ -154,6 +173,37 @@ fn set_window_pos_shows_and_hides() {
                 keep | SWP_HIDEWINDOW
             ));
             assert!(!IsWindowVisible(ctx, hwnd));
+        },
+    );
+}
+
+/// Review of issue 1025. Wine: dlls/win32u/window.c set_window_pos shows the window at its new
+/// rect: a hidden window sized and shown in one call is to be painted all over, the newly
+/// exposed area included.
+#[test]
+fn set_window_pos_shows_at_the_new_size() {
+    in_own_process(
+        concat!(module_path!(), "::set_window_pos_shows_at_the_new_size"),
+        || {
+            const SWP_NOMOVE: u32 = 0x2;
+            const SWP_SHOWWINDOW: u32 = 0x40;
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let hwnd = window(ctx);
+            assert!(SetWindowPos(
+                ctx,
+                hwnd,
+                0,
+                0,
+                0,
+                200,
+                100,
+                SWP_NOMOVE | SWP_SHOWWINDOW
+            ));
+            assert!(IsWindowVisible(ctx, hwnd));
+            let r = STR + 0x400;
+            assert!(GetUpdateRect(ctx, hwnd, Ptr::new(r), false));
+            assert_eq!(ctx.memory.read::<[i32; 4]>(r), [0, 0, 200, 100]);
         },
     );
 }

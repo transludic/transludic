@@ -235,24 +235,28 @@ pub(crate) fn rop_uses_src(rop: u32) -> bool {
 
 /// PatBlt. Wine: dlls/win32u/bitblt.c NtGdiPatBlt: a rop that reads the source is FALSE, an
 /// unknown DC FALSE; the rectangle (a negative width or height extends left or up) is clipped
-/// to the bitmap. BLACKNESS, WHITENESS and DSTINVERT are drawn into a 32-bit top-down bitmap
+/// to the bitmap. BLACKNESS, WHITENESS and DSTINVERT are drawn into a 32-bit bitmap
 /// (device units: the mapping mode isn't applied); the rops that use the brush, and other
 /// bitmaps, draw nothing (faked: DCs have no brush here). Issues 1000 and 1015.
 #[win32_derive::dllexport]
 pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool {
-    const BLACKNESS: u32 = 0x0000_0042;
-    const WHITENESS: u32 = 0x00ff_0062;
-    const DSTINVERT: u32 = 0x0055_0009;
+    // (The ternary rop's index, NOMIRRORBITMAP and the operation codes aside: Wine's
+    // `(rop >> 16) & 0xff` after `rop & ~NOMIRRORBITMAP`.)
+    const BLACKNESS: u32 = 0x00;
+    const WHITENESS: u32 = 0xff;
+    const DSTINVERT: u32 = 0x55;
     if rop_uses_src(rop) {
         return false;
     }
     let Some(bmp) = gdi32::lock().dcs.get(hdc).map(|dc| dc.bitmap.1.clone()) else {
         return false;
     };
-    if !matches!(rop, BLACKNESS | WHITENESS | DSTINVERT) || !bmp.is_simple() {
+    let rop = rop.wrapping_shr(16) & 0xff;
+    let simple32 = bmp.bit_count == 32 && bmp.palette.is_empty();
+    if !matches!(rop, BLACKNESS | WHITENESS | DSTINVERT) || !simple32 {
         crate::faked::faked!(
             "gdi32",
-            "PatBlt with the brush, or into a bitmap that isn't 32-bit top-down: nothing drawn"
+            "PatBlt with the brush, or into a bitmap that isn't 32-bit: nothing drawn"
         );
         return true;
     }
@@ -271,6 +275,12 @@ pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: 
     // R, G, B with its alpha kept opaque.
     let all4 = bmp.bgrx;
     for row in top..bottom {
+        // (A bottom-up DIB's first row in memory is its last on screen.)
+        let row = if bmp.is_bottom_up {
+            bh.saturating_sub(row).saturating_sub(1)
+        } else {
+            row
+        };
         let at = usize::try_from(row).unwrap_or(0).saturating_mul(stride);
         let (l, r) = (
             usize::try_from(left).unwrap_or(0).saturating_mul(4),
