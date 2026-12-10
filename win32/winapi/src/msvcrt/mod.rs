@@ -176,6 +176,8 @@ struct State {
     /// there); None until the first _tzset, which the time functions run once (tz::tz_init).
     /// strftime's %Z in Microsoft's runtimes reads them (strftime_ms; issues 0736, 0774).
     ms_tzname: Option<[Vec<u8>; 2]>,
+    /// Whether the time functions have run their one _tzset (tz::tz_init).
+    tz_init_done: bool,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.

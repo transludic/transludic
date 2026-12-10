@@ -41,7 +41,6 @@ fn now() -> (i64, i64) {
 }
 
 // provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") civil_from_days (LicenseRef-PublicDomain)
-// provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") civil_from_days (LicenseRef-PublicDomain)
 /// Days since 1970-01-01 -> (year, month 1-12, day 1-31) (Howard Hinnant's civil_from_days).
 pub(super) fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -188,6 +187,15 @@ pub(super) fn local_tm(ctx: &mut Context, t: i64) -> Tm {
     )
 }
 
+/// Wine's gmtime/localtime fail through their _s forms into the thread's tm, which is then all
+/// -1 (Microsoft's leave it alone).
+// Wine: dlls/msvcrt/time.c _gmtime64 / _localtime64 (the _s form on data->time_buffer).
+fn invalid_thread_tm(ctx: &mut Context) {
+    if !ms_crt() {
+        thread_tm(ctx, &INVALID_TM);
+    }
+}
+
 /// struct tm of all -1, as the _s functions leave it on an error.
 // provenance: wine-informed dlls/msvcrt/time.c write_invalid_msvcrt_tm
 const INVALID_TM: Tm = [-1; 9];
@@ -232,6 +240,7 @@ pub fn _gmtime64(ctx: &mut Context, t: u32) -> u32 {
 fn gmtime_of(ctx: &mut Context, t: i64) -> u32 {
     if !gmtime_range().contains(&t) {
         out_of_range(ctx);
+        invalid_thread_tm(ctx);
         return 0;
     }
     thread_tm(ctx, &fields(t, false))
@@ -302,6 +311,7 @@ pub fn _localtime64(ctx: &mut Context, t: u32) -> u32 {
 fn localtime_of(ctx: &mut Context, t: i64) -> u32 {
     if !localtime_range().contains(&t) {
         out_of_range(ctx);
+        invalid_thread_tm(ctx);
         return 0;
     }
     let tm = local_tm(ctx, t);
@@ -512,12 +522,23 @@ pub fn _mkgmtime(ctx: &mut Context, tm: u32) -> i32 {
 
 // provenance: wine-port dlls/msvcrt/time.c asctime_buf (lines 1610-1638) (LGPL-2.1-or-later)
 // Wine: dlls/msvcrt/time.c asctime, asctime_buf
-// provenance: wine-port dlls/msvcrt/time.c asctime_buf (lines 1610-1638) (LGPL-2.1-or-later)
-// Wine: dlls/msvcrt/time.c asctime, asctime_buf
 /// "Thu Jan 01 00:00:00 1970\n" in the thread's buffer.
 #[win32_derive::dllexport(cdecl)]
 pub fn asctime(ctx: &mut Context, tm: u32) -> u32 {
-    let f: Vec<i32> = (0..9).map(|i| ctx.memory.read::<i32>(tm + 4 * i)).collect();
+    let tm = read_tm(ctx, tm);
+    let Some(text) = asctime_text(&tm) else {
+        set_errno(ctx, EINVAL);
+        return 0;
+    };
+    let buf = tls(ctx) + Tls::ASCTIME;
+    ctx.memory[buf..][..text.len()].copy_from_slice(text.as_bytes());
+    ctx.memory.write::<u8>(buf + text.len() as u32, 0);
+    buf
+}
+
+/// asctime's 25 characters for `f`, or None for a field out of range.
+// provenance: wine-port dlls/msvcrt/time.c asctime_buf (lines 1610-1638) (LGPL-2.1-or-later)
+fn asctime_text(f: &Tm) -> Option<String> {
     let (sec, min, hour, mday, mon, year, wday) = (f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
     let mlen = [
         31,
@@ -542,8 +563,7 @@ pub fn asctime(ctx: &mut Context, tm: u32) -> u32 {
         || mday < 0
         || mday > mlen[mon as usize]
     {
-        set_errno(ctx, EINVAL);
-        return 0;
+        return None;
     }
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
@@ -560,10 +580,7 @@ pub fn asctime(ctx: &mut Context, tm: u32) -> u32 {
         (b'1' + ((year + 900) / 1000) as u8) as char,
         (year + 900) % 1000
     );
-    let buf = tls(ctx) + Tls::ASCTIME;
-    ctx.memory[buf..][..text.len()].copy_from_slice(text.as_bytes());
-    ctx.memory.write::<u8>(buf + text.len() as u32, 0);
-    buf
+    Some(text)
 }
 
 #[win32_derive::dllexport(cdecl)]
@@ -609,19 +626,23 @@ fn ctime_s(ctx: &mut Context, out: u32, len: u32, t: Option<i64>) -> i32 {
         set_errno(ctx, EINVAL);
         return EINVAL;
     };
-    let tm = tls(ctx).wrapping_add(Tls::TM);
-    let r = localtime_s(ctx, tm, Some(t));
-    if r != 0 {
-        return r;
-    }
-    let text = asctime(ctx, tm);
-    if text == 0 {
+    // A tm and text of its own: the thread's gmtime/localtime/asctime buffers stay as they were
+    // (Wine's _ctime64_s formats into locals and the caller's buffer only).
+    if !(0..=MAX_TIME64).contains(&t) {
+        set_errno(ctx, EINVAL);
         return EINVAL;
     }
-    let bytes = ctx.memory.read_cstr(text).to_vec();
-    ctx.memory[out..][..bytes.len()].copy_from_slice(&bytes);
-    ctx.memory
-        .write::<u8>(out.wrapping_add(bytes.len() as u32), 0);
+    let tm = local_tm(ctx, t);
+    let Some(text) = asctime_text(&tm) else {
+        set_errno(ctx, EINVAL);
+        return EINVAL;
+    };
+    let mut bytes = text.into_bytes();
+    bytes.push(0);
+    if !crate::guest::write_bytes(&mut ctx.memory, out, &bytes) {
+        crate::guest::bad_pointer("_ctime64_s", out);
+        return EINVAL;
+    }
     0
 }
 
@@ -751,9 +772,22 @@ pub fn wcsftime(ctx: &mut Context, out: u32, max: u32, format: u32, tm: u32) -> 
     if max == 0 && ms {
         return 0;
     }
-    let size = max.saturating_mul(if ms { 2 } else { 4 }).max(1);
+    // The runtimes' buffer is max * 2 (Microsoft's) or max * 4 (Wine's); no conversion makes
+    // more than 64 characters, so a buffer of that much per format character is never the
+    // limit, and a huge max asks for no more.
+    let cap = u32::try_from(narrow.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(1)
+        .saturating_mul(64);
+    let size = max.saturating_mul(if ms { 2 } else { 4 }).min(cap).max(1);
+    let Some(tmp) = crate::kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, size)
+    else {
+        set_errno(ctx, super::ENOMEM);
+        return 0;
+    };
     let fmt = super::gstr(ctx, &narrow);
-    let tmp = super::galloc(ctx, size);
     let errno_before = super::errno_value(ctx);
     let n = super::strftime_ms::strftime_any(ctx, tmp, size, fmt, tm, 0);
     let fell_back = n == 0 && super::errno_value(ctx) != errno_before;

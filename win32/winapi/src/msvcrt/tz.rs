@@ -63,8 +63,8 @@ pub(super) fn tzname_var(ctx: &mut Context) -> u32 {
     block(ctx, "_tzname", ps.wrapping_mul(2), |ctx, a| {
         let std = super::galloc(ctx, TZNAME_SIZE);
         let dst = super::galloc(ctx, TZNAME_SIZE);
-        ctx.memory[std..][..3].copy_from_slice(b"PST");
-        ctx.memory[dst..][..3].copy_from_slice(b"PDT");
+        crate::guest::write_bytes(&mut ctx.memory, std, b"PST\0");
+        crate::guest::write_bytes(&mut ctx.memory, dst, b"PDT\0");
         write_ptr(ctx, a, std);
         write_ptr(ctx, a.wrapping_add(ps), dst);
     })
@@ -81,11 +81,13 @@ pub(super) fn zone(ctx: &mut Context) -> Zone {
     }
 }
 
-/// _tzset once: the time functions read the zone the first time they need it, and again only
-/// when the program calls _tzset.
-// Wine: dlls/msvcrt/time.c _tzset_init.
+/// _tzset once: the time functions read the zone the first time they need it. A _tzset the
+/// program called before doesn't count: that first use reads TZ again (Wine's time test sets
+/// TZ, calls _tzset, removes TZ, and expects mktime to use the system's zone).
+// Wine: dlls/msvcrt/time.c _tzset_init (its own flag, which _tzset doesn't set).
 pub(super) fn tz_init(ctx: &mut Context) {
-    if state().ms_tzname.is_none() {
+    let first = !std::mem::replace(&mut state().tz_init_done, true);
+    if first || state().ms_tzname.is_none() {
         tzset(ctx);
     }
 }
@@ -151,11 +153,14 @@ fn tzset(ctx: &mut Context) {
     let ps = super::ptr_size(ctx);
     for (i, name) in names.iter().enumerate() {
         let buf = read_ptr(ctx, names_at.wrapping_add(ps.wrapping_mul(i as u32)));
+        // The program may have pointed _tzname elsewhere: a bad pointer is reported, not a fault
+        // here.
         let n = name.len().min(TZNAME_SIZE as usize - 1);
-        if let Some(src) = name.get(..n) {
-            ctx.memory[buf..][..n].copy_from_slice(src);
+        let mut text = name.get(..n).unwrap_or(&[]).to_vec();
+        text.push(0);
+        if !crate::guest::write_bytes(&mut ctx.memory, buf, &text) {
+            crate::guest::bad_pointer("_tzset", buf);
         }
-        ctx.memory.write::<u8>(buf.wrapping_add(n as u32), 0);
     }
     state().ms_tzname = Some(names);
 }
@@ -191,6 +196,11 @@ pub(super) fn parse_tz(tz: &[u8], ms: bool) -> ParsedTz {
         while matches!(at(q), b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') {
             q = q.saturating_add(1);
         }
+        // A sign, as atol and strtol take one ("EST5:-30EDT").
+        let neg = at(q) == b'-';
+        if matches!(at(q), b'+' | b'-') {
+            q = q.saturating_add(1);
+        }
         let start = q;
         let mut v: i32 = 0;
         while at(q).is_ascii_digit() {
@@ -199,6 +209,7 @@ pub(super) fn parse_tz(tz: &[u8], ms: bool) -> ParsedTz {
                 .wrapping_add(i32::from(at(q).wrapping_sub(b'0')));
             q = q.saturating_add(1);
         }
+        let v = if neg { v.wrapping_neg() } else { v };
         (v, if q == start { p } else { q })
     };
     let digits_end = |p: usize| {
@@ -359,8 +370,10 @@ pub fn _get_tzname(ctx: &mut Context, ret: u32, buf: u32, size: u32, index: i32)
         ctx.memory.write::<u8>(buf, 0);
         return super::ERANGE;
     }
-    ctx.memory[buf..][..name.len()].copy_from_slice(&name);
-    ctx.memory
-        .write::<u8>(buf.wrapping_add(need).wrapping_sub(1), 0);
+    let mut text = name;
+    text.push(0);
+    if !crate::guest::write_bytes(&mut ctx.memory, buf, &text) {
+        crate::guest::bad_pointer("_get_tzname", buf);
+    }
     0
 }

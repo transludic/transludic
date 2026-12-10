@@ -843,3 +843,73 @@ fn tz_parse_short() {
     let p = super::tz::parse_tz(b"XY", false);
     assert_eq!(p.names, [b"XY".to_vec(), Vec::new()]);
 }
+
+/// _ctime64_s formats into the caller's buffer only: the thread's gmtime/localtime tm and
+/// asctime text stay as the program last got them (Wine's _ctime64_s uses a local tm).
+#[test]
+fn ctime_s_leaves_the_thread_buffers() {
+    in_own_process(
+        concat!(module_path!(), "::ctime_s_leaves_the_thread_buffers"),
+        || {
+            super::version::set_msvcr_ver(0);
+            let mut c = ctx();
+            c.memory.write::<i64>(A, 0);
+            let tm = _gmtime64(&mut c, A);
+            let before: Vec<i32> = (0..9).map(|i| c.memory.read::<i32>(tm + 4 * i)).collect();
+            let text = asctime(&mut c, tm);
+            let text_before = c.memory.read_cstr(text).to_vec();
+            c.memory.write::<i64>(A, 1_120_219_200);
+            assert_eq!(_ctime64_s(&mut c, C, 26, A), 0);
+            c.memory.write::<i64>(A, -1);
+            assert_eq!(_ctime64_s(&mut c, C, 26, A), EINVAL);
+            let after: Vec<i32> = (0..9).map(|i| c.memory.read::<i32>(tm + 4 * i)).collect();
+            assert_eq!(after, before);
+            assert_eq!(c.memory.read_cstr(text), &text_before[..]);
+        },
+    );
+}
+
+/// wcsftime with a huge max asks the heap for what the format can make, not max * 2.
+#[test]
+fn wcsftime_huge_max() {
+    in_own_process(concat!(module_path!(), "::wcsftime_huge_max"), || {
+        super::version::set_msvcr_ver(71);
+        let mut c = ctx();
+        let tm = A;
+        for (i, v) in [5, 4, 13, 9, 11, 126, 3, 342, 0].iter().enumerate() {
+            c.memory.write::<i32>(tm + 4 * i as u32, *v);
+        }
+        let fmt = putw(&mut c, B, &w("%Y"));
+        assert_eq!(wcsftime(&mut c, D, 0x4000_0000, fmt, tm), 4);
+        assert_eq!(c.memory.read::<u16>(D + 8), 0);
+    });
+}
+
+/// Wine's gmtime/localtime leave the thread's tm all -1 when the time is out of range (their
+/// _s form writes it); Microsoft's runtimes leave it alone.
+#[test]
+fn wine_gmtime_failure_fills_the_thread_tm() {
+    in_own_process(
+        concat!(module_path!(), "::wine_gmtime_failure_fills_the_thread_tm"),
+        || {
+            super::version::set_msvcr_ver(80);
+            let mut c = ctx();
+            c.memory.write::<i64>(A, 0);
+            let tm = _gmtime64(&mut c, A);
+            c.memory.write::<i64>(A, -50_000);
+            assert_eq!(_gmtime64(&mut c, A), 0);
+            let f: Vec<i32> = (0..9).map(|i| c.memory.read::<i32>(tm + 4 * i)).collect();
+            assert_eq!(f, vec![-1; 9]);
+        },
+    );
+}
+
+/// A signed minutes or seconds field: strtol (Wine) and atol (Microsoft) take the sign.
+#[test]
+fn tz_parse_signed_fields() {
+    let p = super::tz::parse_tz(b"EST5:-30EDT", false);
+    assert_eq!(p.timezone, 5 * 3600 - 30 * 60);
+    assert_eq!(p.names, [b"ES".to_vec(), b"ED".to_vec()]);
+    let p = super::tz::parse_tz(b"EST5:-30EDT", true);
+    assert_eq!(p.timezone, 5 * 3600 - 30 * 60);
+}
