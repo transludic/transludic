@@ -1383,9 +1383,23 @@ export class ProgramFiles {
       if (!("createWritable" in handle)) {
         const sync = await (handle as any).createSyncAccessHandle();
         try {
-          sync.truncate(0);
+          // Never truncate first (issue 957): a full disk would leave the previous save empty. Grow
+          // to the new length first (only that needs space, and the old bytes stay as they were),
+          // then overwrite, then cut a longer old file down.
           const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          const old: number = sync.getSize();
+          if (bytes.length > old) {
+            try {
+              sync.truncate(bytes.length);
+            } catch (e) {
+              try {
+                sync.truncate(old);
+              } catch {}
+              throw e;
+            }
+          }
           if (sync.write(bytes, { at: 0 }) !== bytes.length) throw new Error("short write");
+          if (bytes.length < old) sync.truncate(bytes.length);
           sync.flush();
         } finally {
           sync.close();
@@ -1393,8 +1407,14 @@ export class ProgramFiles {
         return true;
       }
       const writable = await handle.createWritable();
-      await writable.write(data as BufferSource);
-      await writable.close();
+      try {
+        await writable.write(data as BufferSource);
+        await writable.close();
+      } catch (e) {
+        // (An aborted writable leaves the file as it was.)
+        await writable.abort().catch(() => {});
+        throw e;
+      }
       return true;
     } catch (e) {
       console.error(`couldn't store ${path}: ${e}`);
