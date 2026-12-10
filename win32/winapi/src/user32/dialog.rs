@@ -463,10 +463,15 @@ pub(crate) fn def_dlg_proc_addr(ctx: &Context, wide: bool) -> u32 {
     } else {
         (DefDlgProcA_stdcall, DEF_DLG_PROC_A)
     };
-    ctx.blocks
-        .iter()
-        .find(|&&(a, g)| !crate::reserved::is_reserved(a) && std::ptr::fn_addr_eq(g, f))
-        .map_or(reserved, |&(a, _)| a)
+    // (One scan of the block table per kind; the table doesn't change once the program runs.)
+    static CACHE_A: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    static CACHE_W: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *(if wide { &CACHE_W } else { &CACHE_A }).get_or_init(|| {
+        ctx.blocks
+            .iter()
+            .find(|&&(a, g)| !crate::reserved::is_reserved(a) && std::ptr::fn_addr_eq(g, f))
+            .map_or(reserved, |&(a, _)| a)
+    })
 }
 
 /// Wine: dlls/user32/defdlg.c USER_DefDlgProcA/W and DEFDLG_Proc. DWLP_MSGRESULT cleared, the
@@ -512,14 +517,22 @@ pub(crate) fn def_dlg_proc(
     const DC_HASDEFID: u32 = 0x534b;
     const IDCANCEL: u32 = 2;
     // (Wine: DIALOG_get_info(hwnd, TRUE): any window DefDlgProc runs for becomes a dialog.)
-    with_info(|m| {
-        m.entry(hwnd).or_insert(DlgInfo { id_result: IDOK });
-    });
+    if super::wnd::is_window(hwnd) {
+        with_info(|m| {
+            m.entry(hwnd).or_insert(DlgInfo { id_result: IDOK });
+        });
+    }
     super::wnd::set_extra_dword(hwnd, DWLP_MSGRESULT, 0);
     let proc = super::wnd::extra_dword(hwnd, DWLP_DLGPROC).unwrap_or(0);
     // (DWLP_DLGPROC naming DefDlgProc itself, at any address, would call it again without end:
     // not called, as no procedure. A non-zero address that isn't code: logged, not called.)
-    let result = if proc == 0 || builtin_dlg_proc(ctx, proc).is_some() {
+    let result = if proc == 0 {
+        0
+    } else if builtin_dlg_proc(ctx, proc).is_some() {
+        crate::faked::faked!(
+            "user32",
+            "DefDlgProc: DWLP_DLGPROC is DefDlgProc itself: not called (Windows recurses until the stack overflows)"
+        );
         0
     } else if let Some(f) = ctx.try_indirect32(proc) {
         super::message::in_window_proc(|| ctx.call_guest(f, &[hwnd, msg, w, l]))
@@ -558,11 +571,17 @@ pub(crate) fn def_dlg_proc(
                     0
                 };
             }
-            WM_GETFONT => return 0,
+            WM_GETFONT => {
+                crate::faked::faked!(
+                    "user32",
+                    "DefDlgProc: WM_GETFONT is 0 (a DS_SETFONT template's font isn't made)"
+                );
+                return 0;
+            }
             WM_ACTIVATE | WM_SETFOCUS | WM_NEXTDLGCTL => {
                 crate::faked::faked!(
                     "user32",
-                    "DefDlgProc: WM_ACTIVATE/WM_SETFOCUS/WM_NEXTDLGCTL move no focus (dialogs have no controls)"
+                    "DefDlgProc: WM_ACTIVATE/WM_SETFOCUS/WM_NEXTDLGCTL move no focus (DEFDLG_SaveFocus/RestoreFocus, GetNextDlgTabItem not done)"
                 );
                 return 0;
             }
