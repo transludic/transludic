@@ -324,21 +324,25 @@ pub fn SHGetKnownFolderPath(
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
+// Wine: dlls/shell32/iconcache.c ExtractIconExW (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn ExtractIconExW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
     crate::unimplemented_call!("shell32!ExtractIconExW", 0x0u32, a0, a1, a2, a3, a4)
 }
 
+// Wine: dlls/shell32/shlexec.c FindExecutableA (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn FindExecutableA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("shell32!FindExecutableA", 0x2u32, a0, a1, a2)
 }
 
+// Wine: dlls/shell32/brsfolder.c SHBrowseForFolderA (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn SHBrowseForFolderA(_ctx: &mut Context, a0: u32) -> u32 {
     crate::unimplemented_call!("shell32!SHBrowseForFolderA", 0x0u32, a0)
 }
 
+// Wine: dlls/shell32/pidl.c SHGetPathFromIDListA (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn SHGetPathFromIDListA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("shell32!SHGetPathFromIDListA", 0x0u32, a0, a1)
