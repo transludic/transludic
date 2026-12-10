@@ -65,15 +65,17 @@ fn load_copies_palette_and_color_key_as_wine() {
     );
 }
 
-/// A source and destination sharing one palette: Load copies nothing and leaves the texture
-/// palette slot alone (review ddcov5-fixes ae6dd819: a SetEntries ran per mip level, rewriting
-/// the slot or re-converting the screen chain each Load).
+/// A source and destination sharing one palette: Wine's d3d_texture2_Load still sets the
+/// destination palette's entries (IDirectDrawPalette_SetEntries) on every Load, so the texture
+/// is shown in that palette's colours: the texture palette slot (d3d9 palettes[0], which the
+/// re-upload converts P8 with) holds them afterwards, even after another palette was set
+/// (review ddcov5-fixes 2efd4455). The entries themselves are unchanged.
 #[test]
-fn load_with_a_shared_palette_copies_nothing() {
+fn load_with_a_shared_palette_shows_its_colours() {
     in_own_process(
         concat!(
             module_path!(),
-            "::load_with_a_shared_palette_copies_nothing"
+            "::load_with_a_shared_palette_shows_its_colours"
         ),
         || {
             let mut ctx = context();
@@ -102,10 +104,15 @@ fn load_with_a_shared_palette_copies_nothing() {
                     }
                 }
             }
-            let sentinel = [[0x55u8; 4]; 256];
-            d3d9::lock().palettes.insert(0, sentinel);
+            // Another palette was set since (its colours in the slot).
+            let other = [[0x55u8; 4]; 256];
+            d3d9::lock().palettes.insert(0, other);
             assert_eq!(IDirect3DTexture2::Load(ctx, dst, src), DD_OK);
-            assert_eq!(d3d9::lock().palettes.get(&0).copied(), Some(sentinel));
+            assert_eq!(
+                d3d9::lock().palettes.get(&0).copied(),
+                Some(entries),
+                "the loaded texture shows in its own palette's colours"
+            );
             assert_eq!(
                 lock().palettes.get(&shared).map(|p| p[1]),
                 Some([9, 8, 7, 0])

@@ -914,19 +914,9 @@ fn trial_surface(ctx: &mut Context, this: u32, desc: &DDSURFACEDESC2) -> Option<
     {
         return None;
     }
-    // A second primary beside a live one is refused (DDERR_PRIMARYSURFACEALREADYEXISTS, as
-    // Windows' ddraw answers): no trial, no callback. Making one and releasing it would end
-    // the live primary's hold on the window (ddraw_primary), so GDI frames would paint over
-    // the game (review ddcov5-fixes ae6dd819). Wine's ddraw7_CreateSurface has no such check:
-    // a deliberate difference, logged.
-    if desc.ddsCaps.dwCaps.contains(DDSCAPS::PRIMARYSURFACE) && primary_surface().is_some() {
-        crate::faked::faked!(
-            kind: "differs",
-            "ddraw",
-            "EnumSurfaces(CANBECREATED) of a primary while one exists: refused (Windows' PRIMARYSURFACEALREADYEXISTS; Wine makes a trial one)"
-        );
-        return None;
-    }
+    // A primary beside a live one is made and released too, as Wine's (no
+    // PRIMARYSURFACEALREADYEXISTS in its ddraw7_CreateSurface, nor in our create_surface):
+    // release_surface leaves the live primary's hold on the window (ddraw_primary).
     let mut d = desc.clone();
     d.dwSize = std::mem::size_of::<DDSURFACEDESC2>() as u32;
     let surface =

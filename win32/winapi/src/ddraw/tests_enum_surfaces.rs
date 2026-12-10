@@ -150,9 +150,10 @@ fn enum_surfaces_as_wine() {
     });
 }
 
-/// EnumSurfaces(CANBECREATED | MATCH) for a primary while one is live: refused, no callback,
-/// and the live primary keeps the window (ddraw_primary), so GDI frames don't paint over it
-/// (review ddcov5-fixes ae6dd819: the trial made and released a second primary, clearing it).
+/// EnumSurfaces(CANBECREATED | MATCH) for a primary while one is live: as Wine's
+/// ddraw7_EnumSurfaces, a trial primary is made, the callback runs once, and the trial is
+/// released; the live primary keeps the window (ddraw_primary), so GDI frames don't paint over
+/// it (review ddcov5-fixes ae6dd819: releasing the trial cleared it).
 #[test]
 fn can_be_created_primary_beside_a_live_one() {
     in_own_process(
@@ -182,7 +183,7 @@ fn can_be_created_primary_beside_a_live_one() {
                 IDirectDraw::EnumSurfaces(ctx, dd, CANBECREATED | MATCH, DESC, 0, CALLBACK_3),
                 DD::OK
             );
-            assert_eq!(seen.borrow().n, 0, "no trial primary, no callback");
+            assert_eq!(seen.borrow().n, 1, "Wine: one callback for the trial primary");
             assert!(
                 window.borrow().ddraw_primary,
                 "the live primary keeps the window"

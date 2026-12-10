@@ -1843,9 +1843,11 @@ pub mod IDirect3DTexture2 {
         if dst == src {
             return DD_OK;
         }
-        // The destination palettes this Load gave new entries: each is shown once, after the
-        // levels (review ddcov5-fixes ae6dd819: a SetEntries per level re-converted the screen
-        // chain or rewrote the texture palette slot for every mip level).
+        // The destination palettes: each is shown once, after the levels (review ddcov5-fixes
+        // ae6dd819: a SetEntries per level re-converted the screen chain or rewrote the texture
+        // palette slot for every mip level), on every Load, even one that copied no entries
+        // (shared or equal): the one texture palette slot (d3d9 palettes[0], what mark_written's
+        // re-upload converts P8 with) may hold another palette's colours since (review 2efd4455).
         let mut changed: Vec<u32> = Vec::new();
         let result = load_levels(ctx, dst, src, &mut changed);
         for pal in changed {
@@ -1857,7 +1859,7 @@ pub mod IDirect3DTexture2 {
         result
     }
 
-    /// Load's level-by-level copy; the destination palettes it changed go in `changed`.
+    /// Load's level-by-level copy; the destination palettes it loaded go in `changed`.
     // Wine: dlls/ddraw/surface.c d3d_texture2_Load
     fn load_levels(ctx: &mut Context, mut dst: u32, mut src: u32, changed: &mut Vec<u32>) -> u32 {
         loop {
@@ -1876,14 +1878,13 @@ pub mod IDirect3DTexture2 {
                 if s.palette != d.palette {
                     let mut st = lock();
                     let entries = st.palettes.get(&s.palette).copied();
-                    if let (Some(entries), Some(to)) = (entries, st.palettes.get_mut(&d.palette))
-                        && *to != entries
-                    {
+                    if let (Some(entries), Some(to)) = (entries, st.palettes.get_mut(&d.palette)) {
                         *to = entries;
-                        if !changed.contains(&d.palette) {
-                            changed.push(d.palette);
-                        }
                     }
+                }
+                // Wine's SetEntries shows the palette on every Load, copied or not.
+                if !changed.contains(&d.palette) {
+                    changed.push(d.palette);
                 }
             }
             if let Some(k) = s.ckey
