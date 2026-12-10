@@ -94,10 +94,36 @@ pub(super) fn file_attributes(name: &str) -> u32 {
     }
 }
 
-/// Files the program made read-only (SetFileAttributes): Wine keeps the attribute in the
-/// file's Unix permissions; winapi keeps it for this run only and doesn't enforce it (counted
-/// as faked).
+/// Files the program made read-only (SetFileAttributes, _lcreat): Wine keeps the attribute in
+/// the file's Unix permissions; winapi keeps it for this run only (counted as faked). DeleteFile
+/// refuses such a file, as Wine does; other writes to it aren't refused.
 static READ_ONLY: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Mark `path` read-only or not (see READ_ONLY).
+pub(super) fn set_read_only(path: &std::path::Path, on: bool) {
+    let mut ro = READ_ONLY.lock().unwrap_or_else(|e| e.into_inner());
+    ro.retain(|p| p != path);
+    if on {
+        ro.push(path.to_path_buf());
+        drop(ro);
+        crate::faked::faked!(
+            "kernel32",
+            "FILE_ATTRIBUTE_READONLY is reported back and DeleteFile refuses the file, but writes aren't refused and it isn't kept past the run"
+        );
+    }
+}
+
+/// DeleteFile of `path`: ERROR_ACCESS_DENIED for a read-only file (Wine: the server refuses
+/// to unlink a file whose Unix mode has no write bit, STATUS_CANNOT_DELETE; kernel32 tests
+/// file.c 342-348), else the host's answer; a deleted file is no longer read-only.
+pub(super) fn delete_file(path: &std::path::Path) -> std::io::Result<()> {
+    if read_only_attr(path) != 0 && host::fs::exists(path) {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    }
+    host::fs::remove_file(path)?;
+    set_read_only(path, false);
+    Ok(())
+}
 
 fn read_only_attr(path: &std::path::Path) -> u32 {
     let ro = READ_ONLY.lock().unwrap_or_else(|e| e.into_inner());
@@ -118,17 +144,7 @@ fn set_file_attributes(name: &str, attrs: u32) -> bool {
         &resolve_path(name),
         super::change::FILE_NOTIFY_CHANGE_ATTRIBUTES,
     );
-    let path = resolve_path(name);
-    let mut ro = READ_ONLY.lock().unwrap_or_else(|e| e.into_inner());
-    ro.retain(|p| *p != path);
-    if attrs & FILE_ATTRIBUTE_READONLY != 0 {
-        ro.push(path);
-        drop(ro);
-        crate::faked::faked!(
-            "kernel32",
-            "SetFileAttributes: FILE_ATTRIBUTE_READONLY is reported back but not enforced or kept past the run"
-        );
-    }
+    set_read_only(&resolve_path(name), attrs & FILE_ATTRIBUTE_READONLY != 0);
     if attrs & 0x6 != 0 {
         crate::faked::faked!(
             "kernel32",
@@ -460,7 +476,7 @@ pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let path = resolve_path(&name);
     let ok = ok_or_error(host::fs::remove_dir(&path), "RemoveDirectoryA", &name);
     if ok {
-        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
+        super::change::removed_dir(&path);
     }
     ok
 }
@@ -472,7 +488,7 @@ pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let path = resolve_path(&name);
     let ok = ok_or_error(host::fs::remove_dir(&path), "RemoveDirectoryW", &name);
     if ok {
-        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
+        super::change::removed_dir(&path);
     }
     ok
 }
@@ -482,7 +498,7 @@ pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
 pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpFileName);
     let path = resolve_path(&name);
-    let ok = ok_or_error(host::fs::remove_file(&path), "DeleteFileW", &name);
+    let ok = ok_or_error(delete_file(&path), "DeleteFileW", &name);
     if ok {
         super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
     }

@@ -334,6 +334,44 @@ fn std_slot(n: u32) -> Option<usize> {
     }
 }
 
+/// CreateFile of the console's device names: "CONIN$" opens its input, "CONOUT$" its screen
+/// buffer, "CON" the input when opened for reading and the screen buffer for writing. The
+/// console's handles are the standard ones here (console.rs), so those are returned. Without a
+/// console, or "CON" for both reading and writing, ERROR_INVALID_HANDLE (kernel32 tests console.c
+/// 4645-4662). None for any other name.
+// provenance: wine-informed dlls/ntdll/path.c RtlIsDosDeviceName_U (the device names)
+fn console_device(name: &str, access: u32) -> Option<crate::HANDLE> {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    let slot = if name.eq_ignore_ascii_case("CONIN$") {
+        Some(0)
+    } else if name.eq_ignore_ascii_case("CONOUT$") {
+        Some(1)
+    } else if name.eq_ignore_ascii_case("CON") {
+        match (access & GENERIC_READ != 0, access & GENERIC_WRITE != 0) {
+            (true, false) => Some(0),
+            (false, true) => Some(1),
+            _ => None,
+        }
+    } else {
+        return None;
+    };
+    let handle = slot.filter(|_| super::console::exists()).and_then(|i| {
+        STD_HANDLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(i)
+            .copied()
+    });
+    Some(match handle {
+        Some(h) => crate::HANDLE::from_raw(h),
+        None => {
+            super::set_last_error(6); // ERROR_INVALID_HANDLE
+            crate::HANDLE::invalid()
+        }
+    })
+}
+
 /// GetStdHandle. Wine: dlls/kernelbase/process.c GetStdHandle: another number is
 /// ERROR_INVALID_HANDLE and INVALID_HANDLE_VALUE.
 #[win32_derive::dllexport]
@@ -586,6 +624,9 @@ pub(super) fn create_file(
     if name.is_empty() {
         super::set_last_error(3); // ERROR_PATH_NOT_FOUND
         return crate::HANDLE::invalid();
+    }
+    if let Some(h) = console_device(name, dwDesiredAccess) {
+        return h;
     }
     // The host file is opened for what the access mask grants (issue 0745: GENERIC_ALL and
     // FILE_WRITE_DATA/FILE_APPEND_DATA write too).
@@ -1131,7 +1172,7 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
 pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpFileName.addr);
     let path = resolve_path(&name);
-    match host::fs::remove_file(&path) {
+    match super::wide::delete_file(&path) {
         Ok(()) => {
             super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
             true

@@ -236,16 +236,86 @@ pub fn VerSetConditionMask(
     mask
 }
 
-/// Every version check passes: the programs ask "at least Windows N". dwlConditionMask is a
-/// DWORDLONG: 8 bytes of stack.
+/// VerifyVersionInfoA/W: the version GetVersionEx reports compared with an OSVERSIONINFOEX
+/// (verify_version_wine.rs). dwlConditionMask is a DWORDLONG: 8 bytes of stack. The A and W
+/// structures differ only in szCSDVersion's size (128 bytes or 256), which isn't compared.
+// Wine: dlls/kernel32/version.c VerifyVersionInfoA copies the fields into an OSVERSIONINFOEXW
+// and calls VerifyVersionInfoW, which compares with GetVersionExW's answer; a bad pointer
+// faults (guest::bad_pointer).
+fn verify_version_info(
+    ctx: &mut Context,
+    info: u32,
+    csd_bytes: u32,
+    type_mask: u32,
+    cond: u64,
+    name: &str,
+) -> bool {
+    // After the size, four DWORDs and szCSDVersion: wServicePackMajor/Minor, wSuiteMask,
+    // wProductType.
+    let tail = 20usize.saturating_add(csd_bytes as usize);
+    let Some(b) = crate::guest::bytes(&ctx.memory, info, tail.saturating_add(7)) else {
+        crate::guest::bad_pointer(name, info);
+        return false;
+    };
+    let field = |off: usize, n: usize| -> u32 {
+        b.get(off..).and_then(|x| x.get(..n)).map_or(0, |x| {
+            x.iter().rev().fold(0, |v, &byte| v << 8 | byte as u32)
+        })
+    };
+    let wanted = super::verify_version_wine::Wanted {
+        major: field(4, 4),
+        minor: field(8, 4),
+        build: field(12, 4),
+        platform: field(16, 4),
+        sp_major: field(tail, 2) as u16,
+        sp_minor: field(tail.saturating_add(2), 2) as u16,
+        suite: field(tail.saturating_add(4), 2) as u16,
+        product: field(tail.saturating_add(6), 1) as u8,
+    };
+    let ver = super::osversion::reported(super::osversion::pe_os_version(ctx));
+    match super::verify_version_wine::verify(&ver, &wanted, type_mask, cond) {
+        Ok(()) => true,
+        Err(e) => {
+            super::set_last_error(e);
+            false
+        }
+    }
+}
+
+// Wine: dlls/kernel32/version.c VerifyVersionInfoA
 #[win32_derive::dllexport]
 pub fn VerifyVersionInfoA(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     lpVersionInformation: u32,
     dwTypeMask: u32,
     dwlConditionMask: u64,
 ) -> bool {
-    true
+    verify_version_info(
+        ctx,
+        lpVersionInformation,
+        128,
+        dwTypeMask,
+        dwlConditionMask,
+        "VerifyVersionInfoA",
+    )
+}
+
+// Wine: dlls/kernel32/version.c VerifyVersionInfoW
+#[win32_derive::dllexport]
+pub fn VerifyVersionInfoW(
+    ctx: &mut Context,
+    lpVersionInformation: u32,
+    dwTypeMask: u32,
+    dwlConditionMask: u64,
+) -> bool {
+    verify_version_info(
+        ctx,
+        lpVersionInformation,
+        256,
+        dwTypeMask,
+        dwlConditionMask,
+        "VerifyVersionInfoW",
+    )
 }
 
 #[win32_derive::dllexport]

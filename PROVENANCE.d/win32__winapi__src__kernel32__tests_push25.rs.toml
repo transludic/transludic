@@ -2,9 +2,9 @@
 path = "win32/winapi/src/kernel32/tests_push25.rs"
 class = "wine-data"
 scope = "partial"
-functions = ["push_change_notifications_follow_wine", "push_get_process_heaps_follows_wine", "push_long_path_name_follows_wine", "push_expand_environment_strings_follow_wine", "push_file_times_follow_wine", "push_is_bad_ptr_follows_wine", "push_affinity_masks_follow_wine", "push_io_on_bad_handles_follows_wine", "push_anonymous_pipes_follow_wine"]
+functions = ["push_change_notifications_follow_wine", "push_get_process_heaps_follows_wine", "push_long_path_name_follows_wine", "push_expand_environment_strings_follow_wine", "push_file_times_follow_wine", "push_is_bad_ptr_follows_wine", "push_affinity_masks_follow_wine", "push_io_on_bad_handles_follows_wine", "push_anonymous_pipes_follow_wine", "push_file_time_to_system_time_follows_wine", "push_temp_path_follows_tmp_like_wine", "push_verify_version_info_follows_wine", "push_full_path_name_of_nothing_follows_wine", "push_read_only_file_follows_wine", "push_drive_type_follows_wine", "push_disk_free_space_follows_wine"]
 licence = "LGPL-2.1-or-later"
-upstream = ["wine-12.0-rc1 dlls/kernel32/tests/change.c", "wine-12.0-rc1 dlls/kernel32/tests/heap.c", "wine-12.0-rc1 dlls/kernel32/tests/path.c", "wine-12.0-rc1 dlls/kernel32/tests/environ.c", "wine-12.0-rc1 dlls/kernel32/tests/file.c", "wine-12.0-rc1 dlls/kernel32/tests/virtual.c", "wine-12.0-rc1 dlls/kernel32/tests/thread.c", "wine-12.0-rc1 dlls/kernel32/tests/mailslot.c", "wine-12.0-rc1 dlls/kernel32/tests/pipe.c"]
+upstream = ["wine-12.0-rc1 dlls/kernel32/tests/change.c", "wine-12.0-rc1 dlls/kernel32/tests/heap.c", "wine-12.0-rc1 dlls/kernel32/tests/path.c", "wine-12.0-rc1 dlls/kernel32/tests/environ.c", "wine-12.0-rc1 dlls/kernel32/tests/file.c", "wine-12.0-rc1 dlls/kernel32/tests/virtual.c", "wine-12.0-rc1 dlls/kernel32/tests/thread.c", "wine-12.0-rc1 dlls/kernel32/tests/mailslot.c", "wine-12.0-rc1 dlls/kernel32/tests/pipe.c", "wine-12.0-rc1 dlls/kernel32/tests/time.c", "wine-12.0-rc1 dlls/kernel32/tests/version.c", "wine-12.0-rc1 dlls/kernel32/tests/drive.c"]
 introduced_by = []
 found_by = "lane"
 status = "tainted"

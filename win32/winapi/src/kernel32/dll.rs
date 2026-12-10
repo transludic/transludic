@@ -467,9 +467,19 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         } else {
             ERROR_MOD_NOT_FOUND
         });
-        warn_once(format!(
-            "GetProcAddress({hModule:#x}, {name}): not supported, returning null"
-        ));
+        match dll.as_deref() {
+            // A builtin module without the export: a faked site per module and name, so the
+            // strict import gate tells a NULL the program expects (THESEUS_STRICT_ALLOW names
+            // it, as FlsAlloc for XP-era behaviour) from a gap in winapi.
+            Some(module) => crate::faked::hit_dyn(
+                "faked",
+                "kernel32",
+                &format!("GetProcAddress({module}, {name}): no such builtin export, NULL"),
+            ),
+            None => warn_once(format!(
+                "GetProcAddress({hModule:#x}, {name}): not a module, returning null"
+            )),
+        }
     }
     addr
 }

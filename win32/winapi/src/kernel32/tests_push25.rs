@@ -591,7 +591,10 @@ fn push_change_notifications_follow_wine() {
                 Ptr::new(0x2300),
                 Ptr::new(0x2400)
             ))));
-            assert!(RemoveDirectoryA(&mut ctx, Ptr::new(0x2400)));
+            // 159-164 removing the watched directory: notified (Windows; todo_wine in Wine)
+            assert!(watch(&mut ctx, 0x2400, 2, &mut |ctx| assert!(
+                RemoveDirectoryA(ctx, Ptr::new(0x2400))
+            )));
             // 168-172 create, 174-178 rename, 180-184 delete a directory
             assert!(watch(&mut ctx, 0x2100, 2, &mut |ctx| assert!(
                 CreateDirectoryA(ctx, Ptr::new(0x2300), 0)
@@ -1543,6 +1546,528 @@ fn push_open_file_verify_uses_file_times() {
             assert_eq!(last_error(), 2);
             assert_eq!(ctx.memory.read::<u16>(ofs + 2), 2); // nErrCode
             let _ = time;
+        },
+    );
+}
+
+// provenance: clean (expected values: kernel32 tests console.c 6226-6240 with a console,
+// 4645-4662 after FreeConsole; Microsoft's CreateFile docs for CON)
+/// CreateFile of "CONIN$"/"CONOUT$"/"CON": the console's input and screen buffer while there is
+/// one (GetConsoleScreenBufferInfo works on the CONOUT$ handle); ERROR_INVALID_HANDLE without one.
+#[test]
+fn push_console_device_names_follow_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_console_device_names_follow_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let open = |ctx: &mut runtime::Context, name: &[u8], access: u32| {
+                put_a(ctx, 0x2000, name);
+                set_last_error(0xdeadbeef);
+                let h = CreateFileA(
+                    ctx,
+                    Ptr::new(0x2000),
+                    access,
+                    0,
+                    Ptr::new(0),
+                    Ok(CreationDisposition::OPEN_EXISTING),
+                    0,
+                    0,
+                );
+                (h, last_error())
+            };
+            const RW: u32 = 0xc000_0000;
+            for name in [&b"CONOUT$\0"[..], b"CONIN$\0", b"CON\0"] {
+                let (h, e) = open(&mut ctx, name, 0x8000_0000);
+                assert!(h.is_invalid());
+                assert_eq!(e, ERROR_INVALID_HANDLE);
+            }
+            assert!(AllocConsole(&mut ctx));
+            let (out, _) = open(&mut ctx, b"conout$\0", RW);
+            assert!(!out.is_invalid());
+            assert!(GetConsoleScreenBufferInfo(&mut ctx, out.to_raw(), 0x3000));
+            let (inp, _) = open(&mut ctx, b"CONIN$\0", RW);
+            assert!(!inp.is_invalid());
+            assert_ne!(inp, out);
+            // Microsoft's CreateFile docs (Consoles): CON for writing is the screen buffer.
+            assert_eq!(open(&mut ctx, b"CON\0", 0x4000_0000).0, out);
+            assert!(FreeConsole(&mut ctx));
+            let (h, e) = open(&mut ctx, b"CONOUT$\0", 0x4000_0000);
+            assert!(h.is_invalid());
+            assert_eq!(e, ERROR_INVALID_HANDLE);
+        },
+    );
+}
+
+// provenance: wine-data dlls/kernel32/tests/time.c test_FileTimeToSystemTime (373-408) (LGPL-2.1-or-later)
+/// FileTimeToSystemTime: 0 is 1601-01-01 00:00:00.000, 1970-01-01 00:00:01 converts back, all
+/// ones is ERROR_INVALID_PARAMETER. (The day of week: 1601-01-01 was a Monday, 1970-01-01 a
+/// Thursday.)
+#[test]
+fn push_file_time_to_system_time_follows_wine() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::push_file_time_to_system_time_follows_wine"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let (ft, st) = (0x2000u32, 0x2100u32);
+            let fields = |ctx: &runtime::Context| -> Vec<u16> {
+                (0..8).map(|i| ctx.memory.read::<u16>(st + 2 * i)).collect()
+            };
+            ctx.memory.write::<u64>(ft, 0);
+            assert!(FileTimeToSystemTime(&mut ctx, Ptr::new(ft), Ptr::new(st)));
+            assert_eq!(fields(&ctx), [1601, 1, 1, 1, 0, 0, 0, 0]);
+            ctx.memory
+                .write::<u64>(ft, 10_000_000 + 116_444_736_000_000_000); // TICKSPERSEC + TICKS_1601_TO_1970
+            assert!(FileTimeToSystemTime(&mut ctx, Ptr::new(ft), Ptr::new(st)));
+            assert_eq!(fields(&ctx), [1970, 1, 4, 1, 0, 0, 1, 0]);
+            ctx.memory.write::<u64>(ft, u64::MAX);
+            set_last_error(0xdeadbeef);
+            assert!(!FileTimeToSystemTime(&mut ctx, Ptr::new(ft), Ptr::new(st)));
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+        },
+    );
+}
+
+// provenance: clean (expected values: kernel32 tests thread.c test_reserved_tls 2373-2394)
+/// TLS slot 0 is reserved: TlsAlloc never returns it.
+#[test]
+fn push_tls_slot_zero_is_reserved() {
+    in_own_process(
+        concat!(module_path!(), "::push_tls_slot_zero_is_reserved"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let tls = TlsAlloc(&mut ctx);
+            assert!(tls != 0 && tls != 0xffff_ffff, "tls = {tls:#x}");
+            assert!(TlsFree(&mut ctx, tls));
+            assert_eq!(TlsAlloc(&mut ctx), tls); // freed, the lowest free slot again
+        },
+    );
+}
+
+// provenance: wine-data dlls/kernel32/tests/path.c test_GetTempPathA, test_GetTempPathW, test_GetTempPath (930-1080) (LGPL-2.1-or-later)
+/// GetTempPathA/W follow TMP (TMP=C:\WINDOWS gives "C:\WINDOWS\"). The W form zeroes a buffer
+/// too small for the path and returns the size needed; one that fits gets the path and the rest
+/// zeroed. The A form leaves a too-small buffer untouched.
+#[test]
+fn push_temp_path_follows_tmp_like_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_temp_path_follows_tmp_like_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x1000, b"TMP\0");
+            put_a(&mut ctx, 0x1100, b"C:\\WINDOWS\0");
+            assert!(SetEnvironmentVariableA(
+                &mut ctx,
+                Ptr::new(0x1000),
+                Ptr::new(0x1100)
+            ));
+            let want = w("C:\\WINDOWS\\"); // with its NUL
+            let len_with_null = want.len() as u32;
+            let (buf, n) = (0x2000u32, 260u32);
+            let fill = |ctx: &mut runtime::Context| {
+                for i in 0..n {
+                    ctx.memory.write::<u16>(buf + 2 * i, b'a' as u16);
+                }
+            };
+            let read = |ctx: &runtime::Context| -> Vec<u16> {
+                (0..n)
+                    .map(|i| ctx.memory.read::<u16>(buf + 2 * i))
+                    .collect()
+            };
+            fill(&mut ctx);
+            assert_eq!(GetTempPathW(&mut ctx, 1, Ptr::new(buf)), len_with_null);
+            assert_eq!(read(&ctx)[0], 0);
+            assert_eq!(GetTempPathW(&mut ctx, 0, Ptr::new(0)), len_with_null);
+            fill(&mut ctx);
+            let len = GetTempPathW(&mut ctx, n, Ptr::new(buf));
+            assert_eq!(len, len_with_null - 1);
+            let got = read(&ctx);
+            assert_eq!(&got[..want.len()], &want[..]);
+            assert!(got[want.len()..].iter().all(|&c| c == 0));
+            let slen = len + 1;
+            fill(&mut ctx);
+            assert_eq!(GetTempPathW(&mut ctx, slen / 2, Ptr::new(buf)), slen);
+            let got = read(&ctx);
+            assert!(got[..(slen / 2) as usize].iter().all(|&c| c == 0));
+            assert!(got[(slen / 2) as usize..].iter().all(|&c| c == b'a' as u16));
+            // The A form: the too-small buffer untouched.
+            for i in 0..n {
+                ctx.memory.write::<u8>(buf + i, b'a');
+            }
+            assert_eq!(GetTempPathA(&mut ctx, slen / 2, buf), slen);
+            assert!((0..n).all(|i| ctx.memory.read::<u8>(buf + i) == b'a'));
+            assert_eq!(GetTempPathA(&mut ctx, n, buf), slen - 1);
+            assert_eq!(ctx.memory.read_str(buf), "C:\\WINDOWS\\");
+        },
+    );
+}
+
+// provenance: wine-data dlls/kernel32/tests/version.c test_VerifyVersionInfo (verify_version_tests rows and the v3.10 checks, 195-705) (LGPL-2.1-or-later)
+/// VerifyVersionInfoA compares GetVersionEx's version with the structure field by field, major
+/// first: a later field is compared only while the earlier ones are equal under an
+/// EQUAL/GREATER/LESS condition; a mismatch is ERROR_OLD_WIN_VERSION.
+#[test]
+fn push_verify_version_info_follows_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_verify_version_info_follows_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            // The version Wine's test saw: 6.2.9200 (Wine's win10 default, as an exe without a
+            // compatibility manifest reads it). The v3.10 checks below depend on the minor
+            // version not being 0.
+            super::osversion::set_for_test(Some(super::osversion::OsVersion {
+                major: 6,
+                minor: 2,
+                build: 9200,
+                platform: 2,
+                csd: "",
+                sp_major: 0,
+                sp_minor: 0,
+                suite: 0x100,
+                product: 1,
+            }));
+            const MINOR: u32 = 0x01;
+            const MAJOR: u32 = 0x02;
+            const SPMINOR: u32 = 0x10;
+            const SPMAJOR: u32 = 0x20;
+            const ALL: u32 = MAJOR | MINOR | SPMAJOR | SPMINOR;
+            const EQ: u64 = 1;
+            const GE: u64 = 3;
+            const LT: u64 = 4;
+            const LE: u64 = 5;
+            const AND: u64 = 6;
+            const OR: u64 = 7;
+            const ERROR_OLD_WIN_VERSION: u32 = 1150;
+            // A condition for one field (its bit's shift: VerSetConditionMask).
+            let c = |bit: u32, cond: u64| cond << (3 * bit.trailing_zeros());
+            let info = 0x2000u32;
+            // The current version, then one field changed (SRCVERSION_*).
+            let src = |ctx: &mut runtime::Context, minor: i32, sp_minor: i32, sp_major: i32| {
+                ctx.memory.write::<u32>(info, 156);
+                assert!(GetVersionExA(ctx, Ptr::new(info)));
+                let m = ctx.memory.read::<u32>(info + 8);
+                ctx.memory
+                    .write::<u32>(info + 8, m.wrapping_add_signed(minor));
+                let spj = ctx.memory.read::<u16>(info + 148);
+                ctx.memory
+                    .write::<u16>(info + 148, spj.wrapping_add_signed(sp_major as i16));
+                let spn = ctx.memory.read::<u16>(info + 150);
+                ctx.memory
+                    .write::<u16>(info + 150, spn.wrapping_add_signed(sp_minor as i16));
+            };
+            let verify = |ctx: &mut runtime::Context, mask: u32, cond: u64| -> Result<(), u32> {
+                set_last_error(0xdeadbeef);
+                if VerifyVersionInfoA(ctx, info, mask, cond) {
+                    Ok(())
+                } else {
+                    Err(last_error())
+                }
+            };
+            // (source: minor, sp minor, sp major deltas), type mask, conditions, expected error.
+            let rows: &[((i32, i32, i32), u32, u64, Option<u32>)] = &[
+                ((1, 0, 0), ALL, c(MAJOR, EQ) | c(MINOR, LT), None),
+                (
+                    (1, 0, 0),
+                    ALL,
+                    c(MAJOR, GE) | c(MINOR, LT),
+                    Some(ERROR_OLD_WIN_VERSION),
+                ),
+                ((0, 0, 0), ALL, c(MAJOR, GE) | c(MINOR, LT), None),
+                ((0, 0, 0), ALL, c(MAJOR, GE) | c(MINOR, AND), None),
+                ((1, 0, 0), ALL, c(MAJOR, LE) | c(MINOR, LT), None),
+                (
+                    (1, 0, 0),
+                    ALL,
+                    c(MAJOR, AND) | c(MINOR, LT),
+                    Some(ERROR_OLD_WIN_VERSION),
+                ),
+                (
+                    (1, 0, 0),
+                    ALL,
+                    c(MAJOR, OR) | c(MINOR, LT),
+                    Some(ERROR_OLD_WIN_VERSION),
+                ),
+                (
+                    (0, 1, 0),
+                    ALL,
+                    c(MINOR, EQ) | c(SPMINOR, LT),
+                    Some(ERROR_OLD_WIN_VERSION),
+                ),
+                (
+                    (0, 1, 0),
+                    ALL,
+                    c(MAJOR, EQ) | c(SPMINOR, LT),
+                    Some(ERROR_OLD_WIN_VERSION),
+                ),
+                (
+                    (0, 0, 1),
+                    ALL,
+                    c(MAJOR, EQ) | c(SPMAJOR, EQ),
+                    Some(ERROR_OLD_WIN_VERSION),
+                ),
+                (
+                    (0, 1, 0),
+                    SPMAJOR | SPMINOR,
+                    c(SPMAJOR, EQ) | c(SPMINOR, LT),
+                    None,
+                ),
+                (
+                    (0, 1, 0),
+                    ALL,
+                    c(SPMAJOR, EQ) | c(SPMINOR, LT),
+                    Some(ERROR_OLD_WIN_VERSION),
+                ),
+                (
+                    (0, 1, 0),
+                    MINOR | SPMAJOR | SPMINOR,
+                    c(MINOR, EQ) | c(SPMAJOR, EQ) | c(SPMINOR, LT),
+                    None,
+                ),
+                (
+                    (0, 1, 0),
+                    ALL,
+                    c(MINOR, EQ) | c(SPMAJOR, EQ) | c(SPMINOR, LT),
+                    Some(ERROR_OLD_WIN_VERSION),
+                ),
+                (
+                    (0, 1, 0),
+                    ALL,
+                    c(MAJOR, EQ) | c(MINOR, EQ) | c(SPMAJOR, EQ) | c(SPMINOR, LT),
+                    None,
+                ),
+            ];
+            for (i, &((minor, spn, spj), mask, cond, err)) in rows.iter().enumerate() {
+                src(&mut ctx, minor, spn, spj);
+                let got = verify(&mut ctx, mask, cond);
+                assert_eq!(got, err.map_or(Ok(()), Err), "row {i}");
+            }
+            // v3.10 is below v4.x even when the minor version is compared.
+            src(&mut ctx, 0, 0, 0);
+            ctx.memory.write::<u32>(info + 4, 3);
+            ctx.memory.write::<u32>(info + 8, 10);
+            let ge = c(MINOR, GE) | c(MAJOR, GE);
+            assert_eq!(verify(&mut ctx, ALL, ge), Ok(()));
+            ctx.memory.write::<u32>(info + 8, 0);
+            ctx.memory.write::<u16>(info + 148, 10);
+            assert_eq!(verify(&mut ctx, ALL, ge), Ok(()));
+            ctx.memory.write::<u16>(info + 148, 0);
+            ctx.memory.write::<u16>(info + 150, 10);
+            assert_eq!(verify(&mut ctx, MINOR | SPMAJOR | SPMINOR, ge), Ok(()));
+            // A size of 0 isn't checked.
+            src(&mut ctx, 0, 0, 0);
+            ctx.memory.write::<u32>(info, 0);
+            assert_eq!(verify(&mut ctx, ALL, c(MAJOR, GE)), Ok(()));
+        },
+    );
+}
+
+// provenance: wine-data dlls/kernel32/tests/path.c test_GetFullPathNameA/W invalid_parameters (1996-2102) (LGPL-2.1-or-later)
+/// GetFullPathNameA/W of a NULL or empty name: 0, the buffer and file part untouched, the last
+/// error unchanged.
+#[test]
+fn push_full_path_name_of_nothing_follows_wine() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::push_full_path_name_of_nothing_follows_wine"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let (empty, out, part) = (0x1000u32, 0x2000u32, 0x3000u32);
+            ctx.memory.write::<u16>(empty, 0);
+            for name in [0, empty] {
+                for (len, buf, lastpart) in [
+                    (0, 0, 0),
+                    (0, 0, part),
+                    (260, 0, 0),
+                    (260, out, 0),
+                    (260, out, part),
+                ] {
+                    put_a(&mut ctx, out, b"deadbeef\0");
+                    ctx.memory.write::<u32>(part, 0xdeadbeef);
+                    set_last_error(0xdeadbeef);
+                    assert_eq!(
+                        GetFullPathNameA(&mut ctx, Ptr::new(name), len, buf, lastpart),
+                        0
+                    );
+                    assert_eq!(ctx.memory.read_str(out), "deadbeef");
+                    assert_eq!(ctx.memory.read::<u32>(part), 0xdeadbeef);
+                    assert_eq!(last_error(), 0xdeadbeef);
+                    put_w(&mut ctx, out, &w("deadbeef"));
+                    assert_eq!(
+                        GetFullPathNameW(&mut ctx, Ptr::new(name), len, buf, lastpart),
+                        0
+                    );
+                    assert_eq!(ctx.memory.read::<u16>(out), b'd' as u16);
+                    assert_eq!(ctx.memory.read::<u32>(part), 0xdeadbeef);
+                    assert_eq!(last_error(), 0xdeadbeef);
+                }
+            }
+        },
+    );
+}
+
+// provenance: wine-data dlls/kernel32/tests/file.c test__lcreat (331-348) (LGPL-2.1-or-later)
+/// _lcreat with attribute 1 makes a read-only file: its handle still writes, DeleteFileA refuses
+/// it with ERROR_ACCESS_DENIED, and once SetFileAttributesA makes it normal it can be deleted.
+#[test]
+fn push_read_only_file_follows_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_read_only_file_follows_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let _dir = own_dir("pushro");
+            let (name, data) = (0x2000u32, 0x2100u32);
+            put_a(&mut ctx, name, b"ro.tmp\0");
+            put_a(&mut ctx, data, b"sillytext\0");
+            let h = _lcreat(&mut ctx, name, 1);
+            assert_ne!(h, 0xffff_ffff);
+            assert_eq!(_hwrite(&mut ctx, h, data, 9), 9);
+            assert_eq!(_lclose(&mut ctx, h), 0);
+            assert_eq!(GetFileAttributesA(&mut ctx, Ptr::new(name)) & 1, 1);
+            set_last_error(0xdeadbeef);
+            assert!(!DeleteFileA(&mut ctx, Ptr::new(name)));
+            assert_eq!(last_error(), 5); // ERROR_ACCESS_DENIED
+            assert!(SetFileAttributesA(&mut ctx, Ptr::new(name), 0x80));
+            assert!(DeleteFileA(&mut ctx, Ptr::new(name)));
+        },
+    );
+}
+
+// provenance: wine-data dlls/kernel32/tests/drive.c test_GetDriveTypeA/W (30-135) (LGPL-2.1-or-later)
+/// GetDriveTypeA/W: every drive GetLogicalDrives doesn't list is DRIVE_NO_ROOT_DIR; "C:" (the
+/// current directory) is a real type; "C?", "C", "?" and "" are DRIVE_NO_ROOT_DIR.
+#[test]
+fn push_drive_type_follows_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_drive_type_follows_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let _dir = own_dir("pushdrive");
+            let s = 0x2000u32;
+            let ty = |ctx: &mut runtime::Context, spec: &str| -> (u32, u32) {
+                let mut a = spec.as_bytes().to_vec();
+                a.push(0);
+                put_a(ctx, s, &a);
+                let ta = GetDriveTypeA(ctx, s);
+                put_w(ctx, s, &w(spec));
+                (ta, GetDriveTypeW(ctx, s))
+            };
+            let drives = GetLogicalDrives(&mut ctx);
+            assert_ne!(drives, 0);
+            let mut existing = None;
+            for (i, letter) in (b'A'..=b'Z').enumerate() {
+                let (ta, tw) = ty(&mut ctx, &format!("{}:\\", letter as char));
+                assert_eq!(ta, tw);
+                assert!((1..=6).contains(&ta), "{}: {ta}", letter as char);
+                if drives & (1 << i) == 0 {
+                    assert_eq!(ta, 1, "{}:", letter as char);
+                } else if ta != 1 {
+                    existing = Some(letter as char);
+                }
+            }
+            let c = existing.expect("a drive");
+            let (ta, tw) = ty(&mut ctx, &format!("{c}:"));
+            assert!(ta > 1 && ta <= 6 && tw > 1 && tw <= 6);
+            for spec in [format!("{c}?"), format!("{c}"), "?".into(), String::new()] {
+                assert_eq!(ty(&mut ctx, &spec), (1, 1), "{spec:?}");
+            }
+        },
+    );
+}
+
+// provenance: wine-data dlls/kernel32/tests/drive.c test_GetDiskFreeSpaceA (137-215) (LGPL-2.1-or-later)
+/// GetDiskFreeSpaceA: NULL, "\", "/" and "C:\" succeed; "" fails with ERROR_PATH_NOT_FOUND, as
+/// does a drive GetLogicalDrives doesn't list; the total it reports is at least
+/// GetDiskFreeSpaceExA's.
+#[test]
+fn push_disk_free_space_follows_wine() {
+    in_own_process(
+        concat!(module_path!(), "::push_disk_free_space_follows_wine"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let _dir = own_dir("pushdisk");
+            let (s, spc, bps, free, total) = (0x2000u32, 0x2100u32, 0x2104, 0x2108, 0x210c);
+            let call = |ctx: &mut runtime::Context, root: Option<&[u8]>| -> Result<(), u32> {
+                let r = match root {
+                    Some(b) => {
+                        put_a(ctx, s, b);
+                        s
+                    }
+                    None => 0,
+                };
+                set_last_error(0xdeadbeef);
+                if GetDiskFreeSpaceA(ctx, r, spc, bps, free, total) {
+                    Ok(())
+                } else {
+                    Err(last_error())
+                }
+            };
+            assert_eq!(call(&mut ctx, None), Ok(()));
+            assert_eq!(call(&mut ctx, Some(b"\0")), Err(3));
+            assert_eq!(call(&mut ctx, Some(b"\\\0")), Ok(()));
+            assert_eq!(call(&mut ctx, Some(b"/\0")), Ok(()));
+            assert_eq!(call(&mut ctx, Some(b"C:\\\0")), Ok(()));
+            let drives = GetLogicalDrives(&mut ctx);
+            let missing = (0..26).find(|i| drives & (1 << i) == 0).unwrap();
+            let root = [b'A' + missing as u8, b':', b'\\', 0];
+            assert_eq!(call(&mut ctx, Some(&root)), Err(3));
+            assert_eq!(call(&mut ctx, Some(b"C:\\\0")), Ok(()));
+            let r = |a: u32| ctx.memory.read::<u32>(a) as u64;
+            let tot = r(spc) * r(bps) * r(total);
+            put_a(&mut ctx, s, b"C:\\\0");
+            let (avail, tot_ex) = (0x2200u32, 0x2208u32);
+            assert!(GetDiskFreeSpaceExA(&mut ctx, s, avail, tot_ex, 0));
+            assert!(ctx.memory.read::<u64>(tot_ex) <= tot);
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine dlls/ntdll/loader.c LdrGetProcedureAddress, an export
+// that isn't there: STATUS_PROCEDURE_NOT_FOUND, ERROR_PROC_NOT_FOUND)
+/// GetProcAddress of a name a builtin module doesn't export: NULL with ERROR_PROC_NOT_FOUND, and a
+/// faked site naming the module and the function (the strict import gate keys on it).
+#[test]
+fn push_get_proc_address_miss_is_a_faked_site() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::push_get_proc_address_miss_is_a_faked_site"
+        ),
+        || {
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x3_0000);
+            ctx.memory.null_page = false;
+            init_state(0x40_0000, 0..0);
+            lock()
+                .dlls
+                .register_export("kernel32.dll", "CreateFileA", 0x0100_0010);
+            put_a(&mut ctx, 0x2_0000, b"kernel32.dll\0");
+            put_a(&mut ctx, 0x2_0100, b"NoSuchExportForTest\0");
+            let h = LoadLibraryA(&mut ctx, Ptr::new(0x2_0000));
+            assert_ne!(h, 0);
+            set_last_error(0xdeadbeef);
+            assert_eq!(GetProcAddress(&mut ctx, h, Ptr::new(0x2_0100)), 0);
+            assert_eq!(last_error(), 127); // ERROR_PROC_NOT_FOUND
+            let sites = crate::faked::snapshot();
+            assert!(
+                sites.iter().any(|(kind, area, what, _)| *kind == "faked"
+                    && *area == "kernel32"
+                    && what.contains("GetProcAddress(kernel32, NoSuchExportForTest)")
+                    && what.contains("NoSuchExportForTest")),
+                "{sites:?}"
+            );
         },
     );
 }

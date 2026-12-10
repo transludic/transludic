@@ -81,6 +81,11 @@ fn scroll_to_cursor(c: &mut Console) {
 
 static CONSOLE: std::sync::Mutex<Option<Console>> = std::sync::Mutex::new(None);
 
+/// Whether the program has a console (AllocConsole and no FreeConsole since).
+pub(super) fn exists() -> bool {
+    console().is_some()
+}
+
 fn console() -> std::sync::MutexGuard<'static, Option<Console>> {
     CONSOLE
         .lock()

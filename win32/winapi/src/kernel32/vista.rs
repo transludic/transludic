@@ -652,12 +652,47 @@ fn ensure_temp_dir() {
     }
 }
 
+/// The temporary directory GetTempPath names, with a trailing '\': TMP, else TEMP, made
+/// absolute as GetFullPathName does; ERROR_FILENAME_EXCED_RANGE when it is longer than MAX_PATH.
+/// With neither set, C:\TEMP\ (created if missing): Wine goes on to USERPROFILE and then the
+/// Windows directory, but a Wine prefix sets TMP and TEMP, and so does Windows, so a program never
+/// sees those; C:\TEMP stands for the prefix's directory.
+// provenance: wine-informed dlls/kernelbase/file.c GetTempPathW
+fn temp_path() -> Result<String, u32> {
+    const MAX_PATH: usize = 260;
+    const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+    let var = ["TMP", "TEMP"]
+        .iter()
+        .find_map(|v| super::env::env_get(v).filter(|s| !s.is_empty()));
+    let Some(var) = var else {
+        ensure_temp_dir();
+        return Ok(TEMP_DIR.to_string());
+    };
+    if var.encode_utf16().count() >= MAX_PATH {
+        return Err(ERROR_FILENAME_EXCED_RANGE);
+    }
+    let mut path = super::extra::full_path(&var);
+    if path.encode_utf16().count() > MAX_PATH - 2 {
+        return Err(ERROR_FILENAME_EXCED_RANGE);
+    }
+    if !path.ends_with('\\') {
+        path.push('\\');
+    }
+    Ok(path)
+}
+
 // Wine: dlls/kernelbase/file.c GetTempPathA (GetTempPathW, then converted): the length without
-// the terminator, or the size needed with it when the buffer is too small.
+// the terminator, or the size needed with it when the buffer is too small (the buffer untouched).
 #[win32_derive::dllexport]
 pub fn GetTempPathA(ctx: &mut Context, nBufferLength: u32, lpBuffer: u32) -> u32 {
-    ensure_temp_dir();
-    let s = TEMP_DIR.as_bytes();
+    let path = match temp_path() {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(e);
+            return 0;
+        }
+    };
+    let s = path.as_bytes();
     if (nBufferLength as usize) < s.len() + 1 {
         return s.len() as u32 + 1;
     }
@@ -674,11 +709,36 @@ pub fn GetTempPathA(ctx: &mut Context, nBufferLength: u32, lpBuffer: u32) -> u32
     s.len() as u32
 }
 
-// Wine: dlls/kernelbase/file.c GetTempPathW
+/// GetTempPathW. Wine: dlls/kernelbase/file.c GetTempPathW: when the path fits, it is stored and
+/// the rest of the buffer zeroed (up to 32767 characters), the length without the terminator
+/// returned; when it doesn't, the whole buffer is zeroed and the size needed (with the
+/// terminator) returned.
+// provenance: wine-informed dlls/kernelbase/file.c GetTempPathW
 #[win32_derive::dllexport]
 pub fn GetTempPathW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr<u16>) -> u32 {
-    ensure_temp_dir();
-    put_wstr(ctx, lpBuffer, nBufferLength, TEMP_DIR)
+    let path = match temp_path() {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(e);
+            return 0;
+        }
+    };
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let len = units.len() as u32;
+    let need = len.saturating_add(1);
+    let (bytes, ret): (Vec<u8>, u32) = if nBufferLength >= need {
+        let total = nBufferLength.min(32767).max(need) as usize;
+        let mut b: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        b.resize(total * 2, 0);
+        (b, len)
+    } else {
+        (vec![0; nBufferLength as usize * 2], need)
+    };
+    if !bytes.is_empty() && !crate::guest::write_bytes(&mut ctx.memory, lpBuffer.addr, &bytes) {
+        crate::guest::bad_pointer("GetTempPathW", lpBuffer.addr);
+        return 0;
+    }
+    ret
 }
 
 const ERROR_INVALID_PARAMETER: u32 = 87;

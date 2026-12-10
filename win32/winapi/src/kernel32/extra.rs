@@ -217,6 +217,11 @@ fn get_full_path_name(
     file_part: u32,
     wide: bool,
 ) -> u32 {
+    // Wine: dlls/ntdll/path.c RtlGetFullPathName_UEx: a NULL or empty name is 0, with nothing
+    // stored and the last error unchanged (kernel32 tests path.c 1996-2031, 2059-2102).
+    if name.is_empty() {
+        return 0;
+    }
     let full = full_path(name);
     log::debug!("GetFullPathName({name:?}) = {full:?}");
     let len = full.encode_utf16().count() as u32;
@@ -237,6 +242,7 @@ fn get_full_path_name(
     len
 }
 
+// Wine: dlls/kernelbase/file.c GetFullPathNameA
 #[win32_derive::dllexport]
 pub fn GetFullPathNameA(
     ctx: &mut Context,
@@ -245,10 +251,14 @@ pub fn GetFullPathNameA(
     lpBuffer: u32,
     lpFilePart: u32,
 ) -> u32 {
+    if lpFileName.addr == 0 {
+        return 0; // see get_full_path_name
+    }
     let name = ctx.memory.read_str(lpFileName.addr);
     get_full_path_name(ctx, &name, nBufferLength, lpBuffer, lpFilePart, false)
 }
 
+// Wine: dlls/kernelbase/file.c GetFullPathNameW
 #[win32_derive::dllexport]
 pub fn GetFullPathNameW(
     ctx: &mut Context,
@@ -257,6 +267,9 @@ pub fn GetFullPathNameW(
     lpBuffer: u32,
     lpFilePart: u32,
 ) -> u32 {
+    if lpFileName.addr == 0 {
+        return 0; // see get_full_path_name
+    }
     let name = ctx.memory.read_wstr(lpFileName.addr).to_string_lossy();
     get_full_path_name(ctx, &name, nBufferLength, lpBuffer, lpFilePart, true)
 }
@@ -267,8 +280,39 @@ fn is_cdrom(root: Option<String>) -> bool {
     super::file::cdrom().is_some_and(|cd| letter == Some(cd.letter))
 }
 
+/// GetDriveType. Wine: dlls/kernelbase/volume.c GetDriveTypeW opens the root as a directory
+/// (NULL: the current directory's root): one that doesn't open is DRIVE_NO_ROOT_DIR, unless the
+/// mount manager calls its drive a CD-ROM (a drive without a disc). So a drive that doesn't
+/// exist, "C?", "C" (relative names, normally missing) and "" are DRIVE_NO_ROOT_DIR (kernel32
+/// tests drive.c 30-135); a directory that exists has its drive's type.
+// provenance: wine-informed dlls/kernelbase/volume.c GetDriveTypeW, open_device_root
 fn drive_type(root: Option<String>) -> u32 {
-    if is_cdrom(root) { 5 } else { 3 } // DRIVE_CDROM, DRIVE_FIXED
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_CDROM: u32 = 5;
+    let Some(root) = root else {
+        return if is_cdrom(None) {
+            DRIVE_CDROM
+        } else {
+            DRIVE_FIXED
+        };
+    };
+    if root.is_empty() {
+        return DRIVE_NO_ROOT_DIR;
+    }
+    let full = full_path(&root);
+    if is_cdrom(Some(full.clone())) {
+        return DRIVE_CDROM;
+    }
+    if super::file::drive_letter(&full) != Some(b'C') {
+        return DRIVE_NO_ROOT_DIR;
+    }
+    let path = super::resolve_path(&full);
+    if host::fs::is_dir(&path) || super::file::is_merged_dir(&path) {
+        DRIVE_FIXED
+    } else {
+        DRIVE_NO_ROOT_DIR
+    }
 }
 
 #[win32_derive::dllexport]
@@ -357,6 +401,27 @@ pub fn GetVolumeInformationA(
     true
 }
 
+/// The root a GetDiskFreeSpace(Ex) call names opens (NULL: the current directory's): else
+/// FALSE with ERROR_PATH_NOT_FOUND. Wine: dlls/kernelbase/volume.c GetDiskFreeSpaceW/ExW open
+/// it as a directory first (open_device_root); "" and a drive that doesn't exist fail (kernel32
+/// tests drive.c 145-185).
+// provenance: wine-informed dlls/kernelbase/volume.c GetDiskFreeSpaceW, GetDiskFreeSpaceExW
+fn disk_root_opens(ctx: &Context, root: u32, wide: bool) -> bool {
+    if root == 0 {
+        return true;
+    }
+    let name = if wide {
+        ctx.memory.read_wstr(root).to_string_lossy()
+    } else {
+        ctx.memory.read_str(root).to_string()
+    };
+    if drive_type(Some(name)) == 1 {
+        set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return false;
+    }
+    true
+}
+
 fn disk_free(ctx: &mut Context, spc: u32, bps: u32, free: u32, total: u32) -> bool {
     // Just under 2 GB free and total (0x7fff8000 bytes), what Windows 95 OSR2 reports for large
     // disks: 65535 clusters of 32 KB, as on the largest FAT16 drive. Programs multiplying these
@@ -371,15 +436,19 @@ fn disk_free(ctx: &mut Context, spc: u32, bps: u32, free: u32, total: u32) -> bo
     true
 }
 
+// Wine: dlls/kernelbase/volume.c GetDiskFreeSpaceA
 #[win32_derive::dllexport]
 pub fn GetDiskFreeSpaceA(
     ctx: &mut Context,
-    _lpRootPathName: u32,
+    lpRootPathName: u32,
     lpSectorsPerCluster: u32,
     lpBytesPerSector: u32,
     lpNumberOfFreeClusters: u32,
     lpTotalNumberOfClusters: u32,
 ) -> bool {
+    if !disk_root_opens(ctx, lpRootPathName, false) {
+        return false;
+    }
     disk_free(
         ctx,
         lpSectorsPerCluster,
@@ -389,15 +458,19 @@ pub fn GetDiskFreeSpaceA(
     )
 }
 
+// Wine: dlls/kernelbase/volume.c GetDiskFreeSpaceW
 #[win32_derive::dllexport]
 pub fn GetDiskFreeSpaceW(
     ctx: &mut Context,
-    _lpRootPathName: u32,
+    lpRootPathName: u32,
     lpSectorsPerCluster: u32,
     lpBytesPerSector: u32,
     lpNumberOfFreeClusters: u32,
     lpTotalNumberOfClusters: u32,
 ) -> bool {
+    if !disk_root_opens(ctx, lpRootPathName, true) {
+        return false;
+    }
     disk_free(
         ctx,
         lpSectorsPerCluster,
@@ -588,9 +661,12 @@ pub fn LocalFileTimeToFileTime(ctx: &mut Context, lpLocalFileTime: u32, lpFileTi
     true
 }
 
-/// 16 GB free of 32 GB, for every drive.
+/// The disk GetDiskFreeSpace describes (disk_free: 65535 clusters of 32 KB, all free), in
+/// bytes: on NT GetDiskFreeSpace's total is at least GetDiskFreeSpaceEx's (kernel32 tests
+/// drive.c 196-206), so the two report the same disk.
 fn disk_free_ex(ctx: &mut Context, caller: u32, total: u32, free: u32) -> bool {
-    for (p, v) in [(caller, 16u64 << 30), (total, 32 << 30), (free, 16 << 30)] {
+    const BYTES: u64 = 0xffff * 64 * 512; // 0x7fff8000
+    for (p, v) in [(caller, BYTES), (total, BYTES), (free, BYTES)] {
         if p != 0 {
             ctx.memory.write::<u64>(p, v);
         }
@@ -598,14 +674,18 @@ fn disk_free_ex(ctx: &mut Context, caller: u32, total: u32, free: u32) -> bool {
     true
 }
 
+// Wine: dlls/kernelbase/volume.c GetDiskFreeSpaceExA
 #[win32_derive::dllexport]
 pub fn GetDiskFreeSpaceExA(
     ctx: &mut Context,
-    _lpDirectoryName: u32,
+    lpDirectoryName: u32,
     lpFreeBytesAvailableToCaller: u32,
     lpTotalNumberOfBytes: u32,
     lpTotalNumberOfFreeBytes: u32,
 ) -> bool {
+    if !disk_root_opens(ctx, lpDirectoryName, false) {
+        return false;
+    }
     disk_free_ex(
         ctx,
         lpFreeBytesAvailableToCaller,
@@ -615,14 +695,18 @@ pub fn GetDiskFreeSpaceExA(
 }
 
 /// The Deus Ex demo's save screen (DeusEx.dll) asks for the save directory's free space in KB.
+// Wine: dlls/kernelbase/volume.c GetDiskFreeSpaceExW
 #[win32_derive::dllexport]
 pub fn GetDiskFreeSpaceExW(
     ctx: &mut Context,
-    _lpDirectoryName: u32,
+    lpDirectoryName: u32,
     lpFreeBytesAvailableToCaller: u32,
     lpTotalNumberOfBytes: u32,
     lpTotalNumberOfFreeBytes: u32,
 ) -> bool {
+    if !disk_root_opens(ctx, lpDirectoryName, true) {
+        return false;
+    }
     disk_free_ex(
         ctx,
         lpFreeBytesAvailableToCaller,

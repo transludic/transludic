@@ -99,16 +99,49 @@ pub fn FileTimeToLocalFileTime(
     lpLocalFileTime.write(&mut ctx.memory, local).is_some()
 }
 
+/// FileTimeToSystemTime: the date and time a FILETIME names (UTC, to the millisecond); a
+/// negative one (the top bit set) is ERROR_INVALID_PARAMETER.
+// provenance: wine-informed dlls/kernelbase/file.c FileTimeToSystemTime
 #[win32_derive::dllexport]
 pub fn FileTimeToSystemTime(
     ctx: &mut Context,
-    _lpFileTime: crate::Ptr<u64>,
+    lpFileTime: crate::Ptr<u64>,
     lpSystemTime: crate::Ptr<u8>,
 ) -> bool {
-    // SYSTEMTIME is 16 bytes; the game only shows these values incidentally.
-    // Wine: dlls/kernelbase/file.c FileTimeToSystemTime stores *systime (a bad pointer faults:
-    // guest::bad_pointer).
-    if !crate::guest::write_bytes(&mut ctx.memory, lpSystemTime.addr, &[0; 16]) {
+    let Some(ft) = lpFileTime.read(&ctx.memory) else {
+        crate::guest::bad_pointer("FileTimeToSystemTime", lpFileTime.addr);
+        return false;
+    };
+    // Wine: li->QuadPart < 0 is ERROR_INVALID_PARAMETER (kernel32 tests time.c 401-407).
+    let Ok(ft) = i64::try_from(ft) else {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    };
+    let ms_total = ft
+        .div_euclid(10_000)
+        .saturating_sub(UNIX_EPOCH_FILETIME / 10_000);
+    let secs = ms_total.div_euclid(1000);
+    let days = secs.div_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    let rem = secs.rem_euclid(86400);
+    // 1970-01-01 was a Thursday (4; Sunday is 0).
+    let dow = days.saturating_add(4).rem_euclid(7);
+    let fields = [
+        y,
+        m,
+        dow,
+        d,
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60,
+        ms_total.rem_euclid(1000),
+    ];
+    let bytes: Vec<u8> = fields
+        .iter()
+        .flat_map(|&v| (v as u16).to_le_bytes())
+        .collect();
+    // Wine: it stores *systime (a bad pointer faults: guest::bad_pointer).
+    if !crate::guest::write_bytes(&mut ctx.memory, lpSystemTime.addr, &bytes) {
         crate::guest::bad_pointer("FileTimeToSystemTime", lpSystemTime.addr);
         return false;
     }

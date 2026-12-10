@@ -135,11 +135,6 @@ pub fn Thread32Next(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn VerifyVersionInfoW(_ctx: &mut Context, _a0: u32, _a1: u32, _a2_lo: u32, _a2_hi: u32) -> u32 {
-    0x1
-}
-
-#[win32_derive::dllexport]
 pub fn WriteConsoleW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
     crate::unimplemented_call!("kernel32!WriteConsoleW", 0x0u32, a0, a1, a2, a3, a4)
 }

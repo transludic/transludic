@@ -76,6 +76,24 @@ pub(crate) fn notify(path: &Path, kind: u32) {
     }
 }
 
+/// The directory `path` was removed: besides its parent's watches (notify), Windows signals a
+/// FILE_NOTIFY_CHANGE_DIR_NAME watch on the removed directory itself (kernel32 tests change.c
+/// 159-164: a todo_wine check, so Wine doesn't, but Windows passes it).
+pub(crate) fn removed_dir(path: &Path) {
+    notify(path, FILE_NOTIFY_CHANGE_DIR_NAME);
+    if !ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let hits: Vec<u32> = watches()
+        .iter_mut()
+        .filter(|w| w.filter & FILE_NOTIFY_CHANGE_DIR_NAME != 0 && w.dir == path)
+        .filter_map(changed)
+        .collect();
+    for e in hits {
+        super::event::signal_event(crate::HANDLE::from_raw(e));
+    }
+}
+
 /// FindFirstChangeNotification of a Windows path.
 // provenance: wine-informed dlls/kernelbase/file.c FindFirstChangeNotificationW
 fn first(ctx: &mut Context, name: Option<String>, subtree: bool, filter: u32) -> u32 {

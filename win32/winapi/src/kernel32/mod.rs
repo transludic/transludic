@@ -32,6 +32,7 @@ mod sync;
 mod system;
 mod thread;
 mod time;
+mod verify_version_wine;
 mod vista;
 mod wide;
 
