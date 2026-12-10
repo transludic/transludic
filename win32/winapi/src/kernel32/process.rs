@@ -259,7 +259,7 @@ pub fn DuplicateHandle(
     // Handles here name their objects directly, so a duplicate is the same handle with one
     // more reference: closing one leaves the other open, for the objects that count references
     // (events, mutexes, semaphores, timers, threads, mappings). Others (files, searches) have
-    // one handle, which the duplicate aliases: reported below.
+    // one handle, which the duplicate aliases: reported below (searches aren't kernel handles: refused).
     const DUPLICATE_CLOSE_SOURCE: u32 = 1;
     const CURRENT_THREAD: u32 = 0xffff_fffe;
     let src = hSourceHandle;
@@ -278,7 +278,10 @@ pub fn DuplicateHandle(
     } else {
         let mut k = lock();
         match k.objects.get_mut(crate::HANDLE::from_raw(src)) {
-            None => {
+            // A FindFirstFile handle isn't a kernel object on Windows or Wine (kernelbase's is a
+            // heap pointer FindNextFile checks for FIND_FIRST_MAGIC): NtDuplicateObject refuses
+            // it, ERROR_INVALID_HANDLE (review of 4a2e02bb).
+            None | Some(Object::FindHandle(_)) => {
                 drop(k);
                 kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
                 return false;

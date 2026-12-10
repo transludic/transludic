@@ -177,31 +177,37 @@ fn redirect(real: &std::path::Path) -> Option<std::path::PathBuf> {
 /// resolve_path in the real tree only, without THESEUS_OVERLAY: for directories, which the
 /// overlay never replaces (the current directory, a directory to list).
 pub fn resolve_real(path: &str) -> std::path::PathBuf {
-    let mut path = path.replace('\\', "/");
-    // The CD-ROM's root is a directory of C:.
-    if let Some(cd) = cdrom().filter(|cd| drive_letter(&path) == Some(cd.letter)) {
-        path = format!("/{}/{}", cd.dir, path[2..].trim_start_matches('/'));
-    }
-    // Strip any drive prefix; the initial cwd acts as the root of C:.
-    let path = if path.len() >= 2 && path.as_bytes()[1] == b':' {
-        &path[2..]
+    let path = path.replace('\\', "/");
+    // The drive's root, a ".." floor: the CD-ROM's (a directory of C:) for a path on that drive,
+    // else C:'s (the initial cwd). A root has no parent, as on Windows: ".." there is the root
+    // itself, never the host directory above it (issue 1090; review of 4a2e02bb).
+    let floor = cd_root_real()
+        .filter(|_| on_cd_drive(&path))
+        .unwrap_or_else(|| initial_cwd().to_path_buf());
+    // Strip any drive prefix.
+    let rest = if drive_letter(&path).is_some() {
+        path.get(2..).unwrap_or("")
     } else {
         &path[..]
     };
-    let mut result = if path.starts_with('/') {
-        initial_cwd().to_path_buf()
+    let start = if rest.starts_with('/') {
+        floor.clone()
     } else {
         // Absolute base so that ".." components resolve properly.
         current_dir()
     };
-    'component: for comp in path.split('/') {
+    walk(start, rest, &floor)
+}
+
+/// `rest`'s components from `result`, matching names case-insensitively; ".." stops at
+/// `floor`.
+fn walk(mut result: std::path::PathBuf, rest: &str, floor: &std::path::Path) -> std::path::PathBuf {
+    'component: for comp in rest.split('/') {
         if comp.is_empty() || comp == "." {
             continue;
         }
         if comp == ".." {
-            // The C: root has no parent: ".." there is the root itself, as on Windows, never the
-            // host directory above it (issue 1090).
-            if result != initial_cwd() {
+            if result != floor {
                 result.pop();
             }
             continue;
@@ -222,6 +228,30 @@ pub fn resolve_real(path: &str) -> std::path::PathBuf {
         result = direct; // may not exist, e.g. a file about to be created
     }
     result
+}
+
+/// The CD-ROM's root on the host (THESEUS_CDROM's directory of C:), if there is a CD-ROM.
+pub(crate) fn cd_root_real() -> Option<std::path::PathBuf> {
+    static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let cd = cdrom()?;
+        let root = initial_cwd();
+        Some(walk(root.to_path_buf(), &cd.dir, root))
+    })
+    .clone()
+}
+
+/// Whether a guest path is on the CD-ROM's drive: named with its letter, or without a letter
+/// while the current directory is on it ("\x", "..\x", "x" from D:\DATA). A CD-ROM whose
+/// directory is C:'s root itself (THESEUS_CDROM dir ".") is reached only by its letter.
+pub(crate) fn on_cd_drive(path: &str) -> bool {
+    let Some(cd) = cdrom() else {
+        return false;
+    };
+    match drive_letter(path) {
+        Some(l) => l == cd.letter,
+        None => cd_root_real().is_some_and(|r| r != initial_cwd() && current_dir().starts_with(&r)),
+    }
 }
 
 /// The overlay's file standing in for `real` (a path under the C: root `root`), if the overlay
@@ -1303,7 +1333,7 @@ pub(super) fn note_duplicate(raw: HANDLE) {
     }
 }
 
-/// A close of `raw` (CloseHandle, FindClose, the CRT's _close) that only drops a duplicate's
+/// A close of `raw` (CloseHandle, the CRT's _close) that only drops a duplicate's
 /// reference (true), or the last one (false: close the object).
 pub(crate) fn take_duplicate(raw: HANDLE) -> bool {
     let mut d = DUPLICATES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1734,9 +1764,9 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     // 4cb25af6).
     let named_root = dir == "/"
         || (dir.len() == 3 && dir.as_bytes().get(1) == Some(&b':') && dir.ends_with('/'));
+    let on_cd = on_cd_drive(dir);
     let dir = resolve_real(dir);
-    let cd_root = cdrom().map(|cd| resolve_real(&format!("{}:/", cd.letter as char)));
-    let root = named_root || cd_root.as_deref() == Some(dir.as_path());
+    let root = named_root || (on_cd && cd_root_real().as_deref() == Some(dir.as_path()));
     let mut entries = Vec::new();
     for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
         if !dos_match(file_pattern, &entry.name) {
@@ -1823,11 +1853,9 @@ pub fn FindNextFileA(
 pub fn FindClose(_ctx: &mut Context, hFindFile: crate::HANDLE) -> bool {
     let mut kernel32 = lock();
     if let Some(Object::FindHandle(_)) = kernel32.objects.get(hFindFile) {
-        // A DuplicateHandle'd search (the same value) ends with its last handle, as CloseHandle
-        // counts it (review of 4cb25af6).
-        if !take_duplicate(hFindFile.to_raw()) {
-            kernel32.objects.remove(hFindFile);
-        }
+        // (A search handle is never duplicated: DuplicateHandle refuses it, as Wine's isn't a
+        // kernel handle.)
+        kernel32.objects.remove(hFindFile);
         return true;
     }
     drop(kernel32);
