@@ -23,13 +23,32 @@ pub fn CreatePatternBrush(_ctx: &mut Context, _hbm: HBITMAP) -> HGDIOBJ {
         .add(Object::Brush(Brush(COLORREF::from_rgb(0x80, 0x80, 0x80))))
 }
 
-fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
-    let pixels = kernel32::lock()
+/// A w x h bitmap of 32-bit pixels on the process heap; NULL when its size overflows
+/// (ERROR_INVALID_PARAMETER) or the heap can't hold it (ERROR_NOT_ENOUGH_MEMORY). Wine:
+/// dlls/win32u/bitmap.c NtGdiCreateBitmap's stride * height overflow check and calloc failure
+/// (issue 1005: w * h * 4 wrapped in 32 bits, a 4-byte block for a huge bitmap).
+pub(crate) fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
+    let size = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n < 0x8000_0000);
+    let Some(size) = size else {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    };
+    let Some(pixels) = kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, (w * h * 4).max(4));
-    gdi32::lock()
+        .try_alloc(&mut ctx.memory, size.max(4))
+    else {
+        kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return HBITMAP::null();
+    };
+    let h = gdi32::lock()
         .new_bitmap_handle(Bitmap::new_simple(w, h, pixels))
-        .0
+        .0;
+    gdi32::note_heap_pixels(h, pixels); // (freed by DeleteObject: issue 1007)
+    h
 }
 
 /// Monochrome and device bitmaps (patterns, icons): their contents aren't needed.
@@ -42,7 +61,17 @@ pub fn CreateBitmap(
     _nBitCount: u32,
     _lpBits: u32,
 ) -> HBITMAP {
-    new_bitmap(ctx, nWidth.max(1) as u32, nHeight.max(1) as u32)
+    // Wine: dlls/gdi32/objects.c CreateBitmap: a 0 width or height is the default 1x1 bitmap;
+    // dlls/win32u/bitmap.c NtGdiCreateBitmap: past 0x7ffffff is ERROR_INVALID_PARAMETER, a
+    // negative size is taken as its magnitude. (gdi32 tests bitmap.c test_bitmap.)
+    if nWidth == 0 || nHeight == 0 {
+        return gdi32::default_bitmap();
+    }
+    if nWidth > 0x7ff_ffff || nHeight > 0x7ff_ffff {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    }
+    new_bitmap(ctx, nWidth.unsigned_abs(), nHeight.unsigned_abs())
 }
 
 #[win32_derive::dllexport]

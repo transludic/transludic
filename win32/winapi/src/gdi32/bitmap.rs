@@ -201,13 +201,18 @@ pub type HBITMAP = HANDLE;
 
 #[win32_derive::dllexport]
 pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) -> HBITMAP {
-    let w = cx as u32;
-    let h = cy as u32;
-    let pixels = kernel32::lock()
-        .process_heap
-        .alloc(&mut ctx.memory, w * h * 4);
-    let bitmap = Bitmap::new_simple(w, h, pixels);
-    gdi32::lock().new_bitmap_handle(bitmap).0
+    // Wine: dlls/gdi32/objects.c CreateCompatibleBitmap: a 0 width or height is the default
+    // bitmap; then dlls/win32u/bitmap.c NtGdiCreateCompatibleBitmap -> NtGdiCreateBitmap: past
+    // 0x7ffffff is ERROR_INVALID_PARAMETER, a negative size is its magnitude, and a size that
+    // overflows is refused (new_bitmap; issue 1005: cx * cy * 4 wrapped here too).
+    if cx == 0 || cy == 0 {
+        return gdi32::default_bitmap();
+    }
+    if cx > 0x7ff_ffff || cy > 0x7ff_ffff {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    }
+    gdi32::new_bitmap(ctx, cx.unsigned_abs(), cy.unsigned_abs())
 }
 
 #[win32_derive::dllexport]

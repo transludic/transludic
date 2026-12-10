@@ -1375,8 +1375,11 @@ pub fn SendMessageA(
 ) -> u32 {
     // EM_REPLACESEL into an edit control: text a program shows in its own log window (id Tech 4's
     // console), to the log.
-    if (Msg == 0xc2 || Msg == 0x0c) && lParam != 0 {
-        let text = ctx.memory.read_str(lParam as u32);
+    // (Only a readable string is logged: issue 1022. The message goes on either way.)
+    if let Some(text) = ((Msg == 0xc2 || Msg == 0x0c) && lParam != 0)
+        .then(|| super::guestmem::str_a(&ctx.memory, lParam as u32))
+        .flatten()
+    {
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             log::info!("edit: {}", line.trim_end());
         }

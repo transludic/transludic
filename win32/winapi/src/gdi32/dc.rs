@@ -160,9 +160,18 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
 /// ours are all cached).
 #[win32_derive::dllexport]
 pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
-    if gdi32::lock().dcs.remove(hdc).is_none() {
+    let mut gdi = gdi32::lock();
+    let Some(dc) = gdi.dcs.remove(hdc) else {
+        drop(gdi);
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
+    };
+    // A memory DC's own 1x1 bitmap (Wine's is the stock DEFAULT_BITMAP, never freed) goes with
+    // it, as release_dc's does, unless another DC has it selected (issue 1002: each
+    // CreateCompatibleDC/DeleteDC pair left one).
+    let own = dc.own_bitmap;
+    if !own.is_null() && !gdi.dcs.iter().any(|(_, d)| d.bitmap.0 == own) {
+        gdi.objects.remove(own);
     }
     true
 }

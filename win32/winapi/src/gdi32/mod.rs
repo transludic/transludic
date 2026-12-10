@@ -92,3 +92,5 @@ mod palette;
 pub use palette::*;
 mod stretch_wine;
 pub use stretch_wine::*;
+#[cfg(test)]
+mod tests_gdifix;

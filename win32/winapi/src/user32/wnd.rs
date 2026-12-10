@@ -101,15 +101,21 @@ const WM_NCDESTROY: u32 = 0x0082;
 fn class_key(ctx: &Context, p: u32, wide: bool) -> Result<u16, String> {
     if p < 0x1_0000 {
         Ok(p as u16)
-    } else if wide {
-        Err(ctx
-            .memory
-            .read_wstr(p)
-            .to_string_lossy()
-            .to_ascii_lowercase())
     } else {
-        Err(ctx.memory.read_str(p).to_ascii_lowercase())
+        // (Unreadable: an empty name, which no class has; issue 1022.)
+        Err(name_text(ctx, p, wide).to_ascii_lowercase())
     }
+}
+
+/// The string at a guest name pointer (UTF-16 if `wide`, else ANSI), or empty when it isn't
+/// readable guest memory (issue 1022: Memory::read_str/read_wstr panicked).
+fn name_text(ctx: &Context, p: u32, wide: bool) -> String {
+    if wide {
+        super::guestmem::str_w(&ctx.memory, p)
+    } else {
+        super::guestmem::str_a(&ctx.memory, p)
+    }
+    .unwrap_or_default()
 }
 
 /// Windows' predefined control classes, which Unreal subclasses: registered on first use,
@@ -265,10 +271,8 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     // (The atom keeps the name as registered, for GetClassName; `name` is the lookup key.)
     let spelled = if name_ptr < 0x1_0000 {
         name.clone()
-    } else if wide {
-        ctx.memory.read_wstr(name_ptr).to_string_lossy()
     } else {
-        ctx.memory.read_str(name_ptr).to_string()
+        name_text(ctx, name_ptr, wide)
     };
     // Wine: dlls/win32u/class.c NtUserRegisterClassExWOW: a WNDCLASSEX of another size or a
     // negative cbClsExtra/cbWndExtra is ERROR_INVALID_PARAMETER.
@@ -440,10 +444,8 @@ pub fn create_window_ex(
     };
     let title = if name == 0 {
         String::new()
-    } else if wide {
-        ctx.memory.read_wstr(name).to_string_lossy()
     } else {
-        ctx.memory.read_str(name).to_string()
+        name_text(ctx, name, wide)
     };
     let [x, y, mut w, mut h] = xywh;
     const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
@@ -827,10 +829,28 @@ pub fn GetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
     let Some(rect) = with_window(hWnd, |w| w.rect) else {
         return false;
     };
-    ctx.memory[lpwndpl + 4..][..40].fill(0);
-    ctx.memory.write::<u32>(lpwndpl, 44);
-    ctx.memory.write::<u32>(lpwndpl + 8, 1); // SW_SHOWNORMAL
-    ctx.memory.write(lpwndpl + 28, rect);
+    // (Wine's get_window_placement stores through the pointer: NULL or one past the guest
+    // memory faults on Windows; FALSE with ERROR_NOACCESS here, issue 1022.)
+    // WINDOWPLACEMENT: length 44, flags 0, showCmd SW_SHOWNORMAL, ptMinPosition and
+    // ptMaxPosition 0, rcNormalPosition the rect.
+    let words: [i32; 11] = [
+        44,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+    ];
+    let wp: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+    if !crate::guest::write_user(&mut ctx.memory, lpwndpl, &wp) {
+        crate::guest::bad_pointer("GetWindowPlacement", lpwndpl);
+        return false;
+    }
     true
 }
 
@@ -894,7 +914,8 @@ pub fn GetMenu(_ctx: &mut Context, _hWnd: HWND) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn RegisterWindowMessageW(ctx: &mut Context, lpString: Ptr<u16>) -> u32 {
-    let name = ctx.memory.read_wstr(lpString.addr).to_string_lossy();
+    // (NULL or unreadable: empty, ERROR_INVALID_NAME as ""; issue 1022.)
+    let name = name_text(ctx, lpString.addr, true);
     register_window_message(name)
 }
 
@@ -905,7 +926,7 @@ pub fn RegisterWindowMessageA(ctx: &mut Context, lpString: Ptr<u8>) -> u32 {
     let name = if lpString.addr == 0 {
         String::new()
     } else {
-        ctx.memory.read_str(lpString.addr).to_string()
+        name_text(ctx, lpString.addr, false)
     };
     register_window_message(name)
 }
@@ -1025,11 +1046,7 @@ fn prop_key(ctx: &Context, hwnd: HWND, name: u32, wide: bool, add: bool) -> Opti
         Ok(atom) => atom,
         Err(_) => {
             // (class_key lowercases; atoms compare without case anyway.)
-            let s = if wide {
-                ctx.memory.read_wstr(name).to_string_lossy()
-            } else {
-                ctx.memory.read_str(name).to_string()
-            };
+            let s = name_text(ctx, name, wide);
             // A property the window already has keeps its one reference to the name's global
             // atom (server/window.c set_property: the atom is added for a new property only).
             let existing = crate::kernel32::find_global_atom(&s).filter(|&a| {

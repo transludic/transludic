@@ -59,7 +59,12 @@ pub fn LoadImageA(
     let res_name = if is_intresource(name.addr) {
         exe::ResourceName::Id(name.addr)
     } else {
-        wide = widestring::U16String::from_str(&ctx.memory.read_str(name.addr).to_string());
+        // (An unreadable name: Windows faults reading it; NULL here, issue 1022.)
+        let Some(s) = super::guestmem::str_a(&ctx.memory, name.addr) else {
+            crate::guest::bad_pointer("LoadImageA", name.addr);
+            return HANDLE::null();
+        };
+        wide = widestring::U16String::from_str(&s);
         exe::ResourceName::Name(&wide)
     };
     let found = kernel32::lock().find_resource_in(
@@ -129,11 +134,12 @@ pub fn LoadAcceleratorsA(ctx: &mut Context, hInstance: HINSTANCE, lpTableName: u
     let name = if lpTableName >> 16 == 0 {
         exe::ResourceName::Id(lpTableName)
     } else {
-        name_s = ctx
-            .memory
-            .read_str(lpTableName)
-            .encode_utf16()
-            .collect::<Vec<u16>>();
+        // (An unreadable name: Windows faults reading it; NULL here, issue 1022.)
+        let Some(s) = super::guestmem::str_a(&ctx.memory, lpTableName) else {
+            crate::guest::bad_pointer("LoadAcceleratorsA", lpTableName);
+            return 0;
+        };
+        name_s = s.encode_utf16().collect::<Vec<u16>>();
         exe::ResourceName::Name(crate::kernel32::memory_wstr(&name_s))
     };
     let at = kernel32::find_resource_addr(ctx, hInstance, name, exe::ResourceName::Id(9));
@@ -230,9 +236,13 @@ pub fn LoadStringW(
     }
     // Truncated to the buffer, which always gets a terminator.
     let n = chars.min(cchBufferMax as usize - 1);
-    let buf = bytes[..n * 2].to_vec();
-    ctx.memory[lpBuffer.addr..][..n * 2].copy_from_slice(&buf);
-    ctx.memory.write::<u16>(lpBuffer.addr + n as u32 * 2, 0);
+    // (The units and the terminator, stored only if the buffer is guest memory: issue 1022.)
+    let mut buf = bytes.get(..n * 2).unwrap_or_default().to_vec();
+    buf.extend_from_slice(&[0, 0]);
+    if !crate::guest::write_user(&mut ctx.memory, lpBuffer.addr, &buf) {
+        crate::guest::bad_pointer("LoadStringW", lpBuffer.addr);
+        return 0;
+    }
     n as i32
 }
 

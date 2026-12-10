@@ -167,14 +167,18 @@ pub fn MessageBoxA(
 ) -> u32 /* MESSAGEBOX_RESULT */ {
     // We have no dialogs, but the C runtime reports fatal errors this way, so
     // the text is worth surfacing.
+    // (An unreadable string: Windows faults converting it; 0 here, issue 1022.)
     let read = |ptr: Ptr<u8>| {
         if ptr.addr == 0 {
-            String::new()
+            Some(String::new())
         } else {
-            ctx.memory.read_str(ptr.addr)
+            super::guestmem::str_a(&ctx.memory, ptr.addr)
         }
     };
-    let (caption, text) = (read(lpCaption), read(lpText));
+    let (Some(caption), Some(text)) = (read(lpCaption), read(lpText)) else {
+        crate::guest::bad_pointer("MessageBoxA", lpText.addr);
+        return 0;
+    };
     log::warn!("MessageBox: {caption} / {text}");
     // Programs show fatal errors this way (UE1's appError, the C runtime's): a failure for
     // test runs (crash.rs).
@@ -250,14 +254,18 @@ pub fn MessageBoxW(
     lpCaption: Ptr<u16>, /* WSTR */
     _uType: u32,         /* MESSAGEBOX_STYLE */
 ) -> u32 /* MESSAGEBOX_RESULT */ {
+    // (An unreadable string: Windows faults converting it; 0 here, issue 1022.)
     let read = |ptr: Ptr<u16>| {
         if ptr.addr == 0 {
-            String::new()
+            Some(String::new())
         } else {
-            ctx.memory.read_wstr(ptr.addr).to_string_lossy()
+            super::guestmem::str_w(&ctx.memory, ptr.addr)
         }
     };
-    let (caption, text) = (read(lpCaption), read(lpText));
+    let (Some(caption), Some(text)) = (read(lpCaption), read(lpText)) else {
+        crate::guest::bad_pointer("MessageBoxW", lpText.addr);
+        return 0;
+    };
     log::warn!("MessageBoxW: {caption} / {text}");
     crate::crash::report_fatal(&caption, &text);
     message_box_answer(_uType)
@@ -346,14 +354,14 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
         if !is(i, b'%') {
             out.push(at(i));
             i = i.wrapping_add(1);
-            maxlen = maxlen.wrapping_sub(1);
+            maxlen = maxlen.saturating_sub(1);
             continue;
         }
         i = i.wrapping_add(1);
         if is(i, b'%') {
             out.push(b'%' as u16);
             i = i.wrapping_add(1);
-            maxlen = maxlen.wrapping_sub(1);
+            maxlen = maxlen.saturating_sub(1);
             continue;
         }
         // WPRINTF_ParseFormatA/W: [-][#][0][width][.precision][l|h|w|I64|I32|I]type
@@ -534,16 +542,20 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
             }
             Ty::Str | Ty::WStr => {
                 let null: Vec<u16> = "(null)".encode_utf16().collect();
+                // (An unreadable string: Windows faults in its strlen; empty here, issue 1022.)
+                let read = if ty == Ty::WStr {
+                    super::guestmem::wstr(&ctx.memory, ptr)
+                } else {
+                    super::guestmem::cstr(&ctx.memory, ptr)
+                        .map(|s| s.iter().map(|&b| b as u16).collect())
+                };
                 let src: Vec<u16> = if ptr == 0 {
                     null
-                } else if ty == Ty::WStr {
-                    ctx.memory.read_wstr(ptr).into_vec()
+                } else if let Some(src) = read {
+                    src
                 } else {
-                    ctx.memory
-                        .read_cstr(ptr)
-                        .iter()
-                        .map(|&b| b as u16)
-                        .collect()
+                    crate::guest::bad_pointer("wsprintf(%s)", ptr);
+                    Vec::new()
                 };
                 let n = if precision == 0 {
                     src.len()
@@ -607,16 +619,21 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
         if flags & LEFTALIGN == 0 {
             for _ in precision..width {
                 out.push(b' ' as u16);
-                maxlen = maxlen.wrapping_sub(1);
+                maxlen = maxlen.saturating_sub(1);
             }
         }
         match ty {
             Ty::Hexa | Ty::Signed | Ty::Unsigned => {
-                if ty == Ty::Hexa && flags & PREFIX_HEX != 0 && maxlen > 3 {
-                    out.push(b'0' as u16);
-                    out.push(if flags & UPPER_HEX != 0 { b'X' } else { b'x' } as u16);
-                    maxlen = maxlen.wrapping_sub(2);
-                    len = len.wrapping_sub(2);
+                if ty == Ty::Hexa && flags & PREFIX_HEX != 0 {
+                    if maxlen > 3 {
+                        out.push(b'0' as u16);
+                        out.push(if flags & UPPER_HEX != 0 { b'X' } else { b'x' } as u16);
+                        maxlen = maxlen.saturating_sub(2);
+                    }
+                    // (Without room for the "0x", Wine leaves its 2 in len and copies two bytes
+                    // past the digits. Here they come off either way: only the digits are
+                    // copied, and maxlen isn't charged for units never written; issue 1020.)
+                    len = len.saturating_sub(2);
                 }
                 let sign = usize::from(ty != Ty::Unsigned && body.first() == Some(&(b'-' as u16)));
                 if sign == 1 {
@@ -624,7 +641,7 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
                 }
                 for _ in len..precision {
                     out.push(b'0' as u16);
-                    maxlen = maxlen.wrapping_sub(1);
+                    maxlen = maxlen.saturating_sub(1);
                 }
                 out.extend_from_slice(body.get(sign..len as usize).unwrap_or(&[]));
             }
@@ -633,17 +650,20 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
         if flags & LEFTALIGN != 0 {
             for _ in precision..width {
                 out.push(b' ' as u16);
-                maxlen = maxlen.wrapping_sub(1);
+                maxlen = maxlen.saturating_sub(1);
             }
         }
-        maxlen = maxlen.wrapping_sub(len);
+        maxlen = maxlen.saturating_sub(len);
     }
+    // (maxlen only goes down, saturating at 0 (issue 1020: it wrapped below zero, and the next
+    // width was then bounded by ~4e9 instead of 1023). The result never counts more units than
+    // are stored.)
+    out.truncate(WSPRINTF_MAX_LEN - 1);
     let ret = if maxlen > 1 {
         out.len() as i32
     } else {
         WSPRINTF_MAX_LEN as i32
     };
-    out.truncate(WSPRINTF_MAX_LEN - 1);
     (out, ret)
 }
 
@@ -662,57 +682,88 @@ fn varargs_sp(ctx: &Context) -> u32 {
     }
 }
 
+/// wsprintf's format at `fmt`, as UTF-16 units (bytes for the A versions); None when it isn't
+/// readable (issue 1022: Windows faults reading it).
+fn wsprintf_format(ctx: &Context, fmt: u32, wide: bool) -> Option<Vec<u16>> {
+    if wide {
+        super::guestmem::wstr(&ctx.memory, fmt)
+    } else {
+        super::guestmem::cstr(&ctx.memory, fmt).map(|s| s.iter().map(|&b| b as u16).collect())
+    }
+}
+
+/// wsprintf's output and its NUL to `dst` (units of 2 bytes if `wide`); false, nothing written,
+/// when they don't fit in guest memory (issue 1022).
+fn wsprintf_store(ctx: &mut Context, dst: u32, out: &[u16], wide: bool) -> bool {
+    let bytes: Vec<u8> = if wide {
+        out.iter()
+            .chain([&0])
+            .flat_map(|u| u.to_le_bytes())
+            .collect()
+    } else {
+        out.iter().map(|&u| u as u8).chain([0]).collect()
+    };
+    crate::guest::write_user(&mut ctx.memory, dst, &bytes)
+}
+
+/// wsprintfA/W and wvsprintfA: format `fmt` with the arguments at `args` into `dst`. An
+/// unreadable format or an output buffer that isn't guest memory fails (0, ERROR_NOACCESS).
+fn wsprintf_to(ctx: &mut Context, name: &str, dst: u32, fmt: u32, args: u32, wide: bool) -> i32 {
+    let Some(format) = wsprintf_format(ctx, fmt, wide) else {
+        crate::guest::bad_pointer(name, fmt);
+        return 0;
+    };
+    let (out, ret) = wsprintf_core(ctx, &format, args, wide);
+    if !wsprintf_store(ctx, dst, &out, wide) {
+        crate::guest::bad_pointer(name, dst);
+        return 0;
+    }
+    ret
+}
+
 #[win32_derive::dllexport]
 pub fn wsprintfW(ctx: &mut Context) -> i32 {
     // Wine: dlls/user32/wsprintf.c wsprintfW (wvsnprintfW, ported as wsprintf_core).
     // Cdecl varargs: declared with no args so the wrapper leaves the caller's stack alone.
     // [sp] = return addr, [sp+slot] = dst, [sp+2*slot] = fmt, [sp+3*slot...] = args.
     let (sp, slot) = (varargs_sp(ctx), varargs_slot(ctx));
-    let dst = ctx.memory.read::<u32>(sp + slot);
+    let dst = ctx.memory.read::<u32>(sp.wrapping_add(slot));
     let fmt = ctx
         .memory
-        .read_wstr(ctx.memory.read::<u32>(sp + 2 * slot))
-        .into_vec();
-    let (out, ret) = wsprintf_core(ctx, &fmt, sp + 3 * slot, true);
-    for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
-        ctx.memory.write::<u16>(dst + 2 * i as u32, *u);
-    }
-    ret
+        .read::<u32>(sp.wrapping_add(slot.wrapping_mul(2)));
+    wsprintf_to(
+        ctx,
+        "wsprintfW",
+        dst,
+        fmt,
+        sp.wrapping_add(slot.wrapping_mul(3)),
+        true,
+    )
 }
 
 #[win32_derive::dllexport]
 pub fn wsprintfA(ctx: &mut Context) -> i32 {
     // Wine: dlls/user32/wsprintf.c wsprintfA (wvsnprintfA, ported as wsprintf_core).
     let (sp, slot) = (varargs_sp(ctx), varargs_slot(ctx));
-    let dst = ctx.memory.read::<u32>(sp + slot);
-    let fmt: Vec<u16> = ctx
+    let dst = ctx.memory.read::<u32>(sp.wrapping_add(slot));
+    let fmt = ctx
         .memory
-        .read_cstr(ctx.memory.read::<u32>(sp + 2 * slot))
-        .iter()
-        .map(|&b| b as u16)
-        .collect();
-    let (out, ret) = wsprintf_core(ctx, &fmt, sp + 3 * slot, false);
-    for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
-        ctx.memory.write::<u8>(dst + i as u32, *u as u8);
-    }
-    ret
+        .read::<u32>(sp.wrapping_add(slot.wrapping_mul(2)));
+    wsprintf_to(
+        ctx,
+        "wsprintfA",
+        dst,
+        fmt,
+        sp.wrapping_add(slot.wrapping_mul(3)),
+        false,
+    )
 }
 
 /// wvsprintfA: wsprintfA with its arguments in a va_list.
 #[win32_derive::dllexport]
 pub fn wvsprintfA(ctx: &mut Context, lpOutput: u32, lpFmt: u32, arglist: u32) -> i32 {
     // Wine: dlls/user32/wsprintf.c wvsprintfA.
-    let fmt: Vec<u16> = ctx
-        .memory
-        .read_cstr(lpFmt)
-        .iter()
-        .map(|&b| b as u16)
-        .collect();
-    let (out, ret) = wsprintf_core(ctx, &fmt, arglist, false);
-    for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
-        ctx.memory.write::<u8>(lpOutput + i as u32, *u as u8);
-    }
-    ret
+    wsprintf_to(ctx, "wvsprintfA", lpOutput, lpFmt, arglist, false)
 }
 
 #[win32_derive::dllexport]

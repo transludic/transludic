@@ -2,6 +2,7 @@ mod dde;
 mod dialog;
 mod display;
 mod extra;
+mod guestmem;
 mod input;
 mod legacy;
 mod msgbox_ex;
@@ -13,6 +14,12 @@ mod text;
 mod resource;
 pub(crate) mod script;
 mod window;
+#[cfg(test)]
+mod tests_wsprintf_bounds;
+#[cfg(test)]
+mod tests_guest_ptrs;
+#[cfg(test)]
+mod tests_sys_color_brush;
 #[cfg(test)]
 mod wine_tests;
 mod wnd;

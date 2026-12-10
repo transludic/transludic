@@ -215,9 +215,10 @@ fn template_name(ctx: &Context, p: u32, wide: bool) -> String {
     if p < 0x1_0000 {
         format!("#{p}")
     } else if wide {
-        ctx.memory.read_wstr(p).to_string_lossy()
+        // (Unreadable: no name, so no template is found; issue 1022.)
+        super::guestmem::str_w(&ctx.memory, p).unwrap_or_default()
     } else {
-        ctx.memory.read_str(p)
+        super::guestmem::str_a(&ctx.memory, p).unwrap_or_default()
     }
 }
 

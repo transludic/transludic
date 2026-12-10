@@ -385,9 +385,10 @@ pub fn CreateWindowExA(
     ) {
         return hwnd;
     }
-    let name = ctx.memory.read_str(lpWindowName.addr);
+    // (An unreadable or NULL title is empty: issue 1022.)
+    let name = super::guestmem::str_a(&ctx.memory, lpWindowName.addr).unwrap_or_default();
     state().create_window(CreateWindowArgs {
-        name: name.into(),
+        name,
         x: X,
         y: Y,
         width: nWidth.value(),
@@ -427,9 +428,9 @@ pub fn CreateWindowExW(
     ) {
         return hwnd;
     }
-    let name = ctx.memory.read_wstr(lpWindowName.addr);
+    let name = super::guestmem::str_w(&ctx.memory, lpWindowName.addr).unwrap_or_default();
     state().create_window(CreateWindowArgs {
-        name: name.to_string_lossy(),
+        name,
         x: X,
         y: Y,
         width: nWidth.value(),

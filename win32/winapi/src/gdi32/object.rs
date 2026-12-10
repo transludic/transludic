@@ -173,7 +173,7 @@ pub fn GetObjectW(ctx: &mut Context, handle: HGDIOBJ, c: i32, pv: u32) -> u32 {
     get_object(ctx, handle, c.max(0) as u32, pv, false)
 }
 
-#[derive(Debug, win32_derive::ABIEnum)]
+#[derive(Debug, Clone, Copy, win32_derive::ABIEnum)]
 pub enum GetStockObjectArg {
     WHITE_BRUSH = 0,
     LTGRAY_BRUSH = 1,
@@ -205,6 +205,33 @@ fn stock() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u32>> {
     STOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Make `h` a system object, which DeleteObject keeps (Wine: dlls/win32u/gdiobj.c
+/// make_gdi_object_system): user32's GetSysColorBrush brushes.
+pub(crate) fn make_stock(h: HGDIOBJ) {
+    stock().insert(h.to_raw());
+}
+
+/// Bitmaps whose pixels are a block of the process heap (CreateBitmap, CreateCompatibleBitmap,
+/// CreateDIBitmap): (handle, block), freed with the bitmap (issue 1007: DeleteObject freed only a
+/// DIB section's bits, so each deleted bitmap leaked its pixels).
+static HEAP_PIXELS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn note_heap_pixels(h: HBITMAP, pixels: u32) {
+    HEAP_PIXELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((h.to_raw(), pixels));
+}
+
+/// The heap block of `h`'s pixels, if note_heap_pixels recorded one; forgotten.
+fn take_heap_pixels(h: HGDIOBJ) -> Option<u32> {
+    let mut list = HEAP_PIXELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let i = list.iter().position(|&(b, _)| b == h.to_raw())?;
+    Some(list.swap_remove(i).1)
 }
 
 /// The default bitmap (Wine's stock object STOCK_LAST + 1, DEFAULT_BITMAP: 1x1 monochrome),
@@ -275,6 +302,12 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
         const MEM_RELEASE: u32 = 0x8000;
         crate::kernel32::VirtualFree(ctx, crate::Ptr::new(bits), 0, MEM_RELEASE);
     }
+    // A device bitmap's pixels (Wine: dlls/win32u/bitmap.c BITMAP_DeleteObject frees bmBits).
+    if let Some(block) = take_heap_pixels(ho) {
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, block);
+    }
     true
 }
 
@@ -282,9 +315,22 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
 pub fn GetStockObject(ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOBJ {
     // Wine: dlls/gdi32/objects.c GetStockObject: the system objects, which DeleteObject keeps
     // (win32u gdiobj.c make_gdi_object_system).
+    // One handle per stock object, made on first use (issue 1004: each call made a new brush or
+    // pen, a leak per frame for programs that ask every frame).
+    static MADE: std::sync::Mutex<[u32; 20]> = std::sync::Mutex::new([0; 20]);
+    let slot = i.as_ref().ok().map(|&i| i as usize);
+    let mut made = MADE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&h) = slot.and_then(|s| made.get(s)).filter(|&&h| h != 0) {
+        return HGDIOBJ::from_raw(h);
+    }
     let h = stock_object(ctx, i);
     if !h.is_null() {
         stock().insert(h.to_raw());
+        if let Some(m) = slot.and_then(|s| made.get_mut(s)) {
+            *m = h.to_raw();
+        }
     }
     h
 }
