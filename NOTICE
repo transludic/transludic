@@ -42,7 +42,7 @@ in their comments.
   win32/winapi/src/ddraw/: flip_chain.rs
   win32/winapi/src/gdi32/: font.rs, palette.rs, stretch_wine.rs, text.rs
   win32/winapi/src/kernel32/: console_wine.rs (when present), file.rs, format_msg.rs,
-    memstatus_wine.rs, sort.rs, vista.rs
+    memstatus_wine.rs, vista.rs
   win32/winapi/src/msvcrt/: cxx_eh.rs, locale_wine.rs, msvcr71.rs, rtti.rs, startup.rs, stdio.rs,
     strftime.rs, string.rs, time.rs
   win32/winapi/src/opengl32/: pixelformat.rs (when present)

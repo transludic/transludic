@@ -37,7 +37,6 @@ mod pipe;
 mod process;
 mod resource;
 mod seh;
-mod sort;
 mod state;
 mod strings;
 mod sync;
@@ -111,3 +110,5 @@ mod tests_minor_review2;
 mod tests_retro2;
 #[cfg(test)]
 mod tests_drives;
+#[cfg(test)]
+mod sort_locale_tests;

@@ -1529,14 +1529,11 @@ impl Backend {
             }
             if old.is_none_or(|o| o.bias != k.bias) {
                 match k.bias {
-                    Some((bias, slope)) => {
+                    Some(b) => {
                         gl.enable(POLYGON_OFFSET_FILL);
                         // Direct3D's bias is in depth units of [0, 1]; for 24-bit depth one
-                        // unit is 2^-24.
-                        gl.polygon_offset(
-                            f32::from_bits(slope),
-                            f32::from_bits(bias) * 16_777_215.0,
-                        );
+                        // unit is 2^-24. A d3d8 ZBIAS is already in GL's units.
+                        gl.polygon_offset(f32::from_bits(b.slope), b.steps_of(16_777_215.0));
                     }
                     None => gl.disable(POLYGON_OFFSET_FILL),
                 }
