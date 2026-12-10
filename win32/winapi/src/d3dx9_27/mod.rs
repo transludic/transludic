@@ -22,6 +22,8 @@
 pub mod compile;
 pub mod ctab;
 mod dxt;
+#[cfg(test)]
+mod dxt2_tests;
 mod effect;
 pub mod font;
 pub mod fx;

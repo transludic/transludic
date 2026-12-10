@@ -1505,6 +1505,22 @@ pub(super) fn load(
     if sd.compressed() {
         let (mut unc, ud) = decompress(src, sd, false)?;
         unc.size = src.size;
+        if sd.flags & FMT_PM_ALPHA != 0 {
+            // DXT2/DXT4: Microsoft's d3dx9_27 divides each decoded colour by its alpha in
+            // integers, c * 255 / a rounded down and at most 255, black where a is 0
+            // (tools/wineprobe/d3dx9_dxt2.ms-d3dx9_27.txt; issue 980). Wine's float
+            // D3DX_FILTER_PMA_IN conversion gives other values (0xa3 for Microsoft's 0x79):
+            // Microsoft's wins, and the flag is spent here.
+            for px in unc.buf.chunks_exact_mut(4) {
+                let a = u32::from(px.get(3).copied().unwrap_or(0));
+                for c in px.iter_mut().take(3) {
+                    *c = (u32::from(*c) * 255)
+                        .checked_div(a)
+                        .map_or(0, |v| v.min(255) as u8);
+                }
+            }
+            filter &= !D3DX_FILTER_PMA_IN;
+        }
         // Wine's 32-bit d3dx9 drops the colour key for a compressed source (sizeof(void *) == 4).
         if !cfg!(feature = "x64") {
             color_key = 0;

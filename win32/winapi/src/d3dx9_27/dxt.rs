@@ -176,7 +176,10 @@ fn sharp_alpha_block(block: &[u8], out: &mut Block) {
     }
 }
 
-/// bcdec__smooth_alpha_block: two endpoints, 6 interpolated values (or 4, 0 and 255).
+/// bcdec__smooth_alpha_block: two endpoints, 6 interpolated values (or 4, 0 and 255), rounded
+/// to nearest as Microsoft's d3dx9_27 does (bcdec and Wine add 1 before dividing: an interpolant
+/// of 16 and 50 at 2/5 is 29 there, 30 in Microsoft's; tools/wineprobe/d3dx9_dxt2.ms-d3dx9_27.txt;
+/// issue 1162).
 fn smooth_alpha_block(block: &[u8], out: &mut Block) {
     let mut bits: u64 = 0;
     for (i, b) in block.iter().take(8).enumerate() {
@@ -187,7 +190,7 @@ fn smooth_alpha_block(block: &[u8], out: &mut Block) {
     let lerp = |w0: u32, w1: u32, d: u32| {
         (w0.wrapping_mul(a0)
             .wrapping_add(w1.wrapping_mul(a1))
-            .wrapping_add(1))
+            .wrapping_add(d >> 1))
         .checked_div(d)
         .unwrap_or(0) as u8
     };
@@ -223,17 +226,24 @@ fn smooth_alpha_block(block: &[u8], out: &mut Block) {
 // provenance-end
 
 // provenance: other-MIT bcdec.h bcdec_bc1/bc2/bc3; dispatch as in Wine dlls/d3dx9_36/d3dx_helpers.c d3dx_pixels_decompress (lines 2795-2816) (MIT)
-/// bcdec_bc1 / bc2 / bc3 by D3DX format (1, 3 or 5; DXT2 and DXT4 decode as 3 and 5).
+/// bcdec_bc1 / bc2 / bc3 by D3DX format (1, 3 or 5; DXT2 and DXT4 decode as 3 and 5; their
+/// colours stay premultiplied here: pixel::load divides them).
 pub(super) fn decode(kind: u32, block: &[u8]) -> Block {
     let mut out = [[0u8; 4]; 16];
     match kind {
         1 => color_block(block, false, &mut out),
-        3 => {
-            color_block(block.get(8..).unwrap_or(&[]), true, &mut out);
+        // DXT2 is DXT3's layout with premultiplied colour: the explicit 4-bit alpha too (it
+        // went to the DXT5 decoder; issue 980). Wine: d3dx_pixels_decompress, bcdec_bc2.
+        // The colour half as DXT1's, three colours and black when c0 <= c1: Microsoft's
+        // d3dx9_27 decodes DXT2-5 so (tools/wineprobe/d3dx9_dxt2.ms-d3dx9_27.txt: index 2 of
+        // c0 = 0x8410 < c1 = 0xf800 is their average, index 3 black; issue 1158). bcdec (and
+        // Wine) always use four colours there, as BC2/BC3 define; Microsoft's behaviour wins.
+        2 | 3 => {
+            color_block(block.get(8..).unwrap_or(&[]), false, &mut out);
             sharp_alpha_block(block, &mut out);
         }
         _ => {
-            color_block(block.get(8..).unwrap_or(&[]), true, &mut out);
+            color_block(block.get(8..).unwrap_or(&[]), false, &mut out);
             smooth_alpha_block(block, &mut out);
         }
     }
