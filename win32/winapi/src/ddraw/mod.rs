@@ -26,6 +26,8 @@ mod wine_probe_tests_enum;
 mod tests_review_fixes;
 #[cfg(test)]
 mod tests_getdc;
+#[cfg(test)]
+mod tests_enum_surfaces;
 
 pub use clipper::IDirectDrawClipper;
 pub use ddraw::*;

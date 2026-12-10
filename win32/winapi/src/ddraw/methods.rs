@@ -711,8 +711,8 @@ fn match_surface_desc(want: &DDSURFACEDESC2, have: &DDSURFACEDESC2) -> bool {
 /// is DDERR_INVALIDPARAMS; every live surface (DDENUMSURFACES_ALL) or every one matching (or,
 /// with DDENUMSURFACES_NOMATCH, not matching) the description is passed with a reference
 /// added (the callback releases it) and a copy of its description; anything but
-/// DDENUMRET_OK (1) stops. DDENUMSURFACES_CANBECREATED (asking whether a surface could be
-/// made) isn't answered: DDERR_UNSUPPORTED, faked. Neither: DDERR_INVALIDPARAMS.
+/// DDENUMRET_OK (1) stops; only this DirectDraw object's surfaces (Wine: ddraw->surface_list).
+/// DDENUMSURFACES_CANBECREATED: enum_can_be_created. Neither: DDERR_INVALIDPARAMS.
 pub fn enum_surfaces(
     ctx: &mut Context,
     this: u32,
@@ -731,21 +731,20 @@ pub fn enum_surfaces(
     let Some(iface) = ddraw_iface_of(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
-    if flags & DDENUMSURFACES_CANBECREATED != 0 {
-        crate::faked::faked!(
-            "ddraw",
-            "IDirectDraw::EnumSurfaces(DDENUMSURFACES_CANBECREATED) isn't answered (DDERR_UNSUPPORTED)"
-        );
-        return DD::ERR_UNSUPPORTED;
-    }
-    if flags & DDENUMSURFACES_DOESEXIST == 0 {
-        return DD::ERR_INVALIDPARAMS;
-    }
     let (siface, _) = surface_version(iface);
     let want = if desc != 0 {
         read_desc_any(ctx, desc, siface.desc2())
     } else {
         None
+    };
+    if flags & DDENUMSURFACES_CANBECREATED != 0 {
+        return enum_can_be_created(ctx, this, flags, want, context, callback);
+    }
+    if flags & DDENUMSURFACES_DOESEXIST == 0 {
+        return DD::ERR_INVALIDPARAMS;
+    }
+    let Some(generation) = state().get_ddraw(this).map(|dd| dd.generation) else {
+        return DD::ERR_INVALIDOBJECT;
     };
     let nomatch = flags & DDENUMSURFACES_NOMATCH != 0;
     // Each surface once (it is in the table under each of its interfaces), in creation order.
@@ -753,7 +752,7 @@ pub fn enum_surfaces(
         let surfaces = state().surf.borrow();
         surfaces
             .iter()
-            .filter(|(a, s)| **a == s.borrow().addr)
+            .filter(|(a, s)| **a == s.borrow().addr && s.borrow().ddraw_generation == generation)
             .map(|(_, s)| s.clone())
             .collect()
     };
@@ -796,6 +795,106 @@ pub fn enum_surfaces(
         }
     }
     DD::OK
+}
+
+// provenance: wine-informed dlls/ddraw/ddraw.c ddraw7_EnumSurfaces enum_surface_mode_callback
+/// DDENUMSURFACES_CANBECREATED: which surfaces like `want` could be made (Wine: dlls/ddraw/
+/// ddraw.c ddraw7_EnumSurfaces and enum_surface_mode_callback). Only with DDENUMSURFACES_MATCH
+/// (not ALL or NOMATCH), else DDERR_INVALIDPARAMS. With a width or height, one surface is made
+/// from the description and, if that works, the callback gets (NULL, its description).
+/// Without, each display mode of the current mode's pixel format is tried in its size, pitch
+/// and format (the description's other fields kept), and the callback gets (NULL, that
+/// description) for each that can be made, until it returns DDENUMRET_CANCEL. Every trial
+/// surface is released at once.
+fn enum_can_be_created(
+    ctx: &mut Context,
+    this: u32,
+    flags: u32,
+    want: Option<DDSURFACEDESC2>,
+    context: u32,
+    callback: u32,
+) -> DD {
+    const ALL: u32 = 1;
+    const MATCH: u32 = 2;
+    const NOMATCH: u32 = 4;
+    if flags & (ALL | MATCH | NOMATCH) != MATCH {
+        return DD::ERR_INVALIDPARAMS;
+    }
+    // Wine reads the description here; without one there is nothing to make.
+    let Some(want) = want else {
+        return DD::ERR_INVALIDPARAMS;
+    };
+    let Some(iface) = ddraw_iface_of(this) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
+    let siface = surface_version(iface).0;
+    let call = |ctx: &mut Context, d: &DDSURFACEDESC2| -> u32 {
+        let bytes: Vec<u8> = if siface.desc2() {
+            d.as_bytes().to_vec()
+        } else {
+            DDSURFACEDESC::from_desc2(d).as_bytes().to_vec()
+        };
+        let at = crate::kernel32::lock()
+            .process_heap
+            .alloc(&mut ctx.memory, bytes.len() as u32);
+        crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
+        let ret = ctx.call_guest(
+            runtime::Cont(Context::enter_func, callback),
+            &[0, at, context],
+        );
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, at);
+        ret
+    };
+    if want.dwFlags.intersects(DDSD::WIDTH | DDSD::HEIGHT) {
+        if let Some(made) = trial_surface(ctx, this, &want) {
+            call(ctx, &made);
+        }
+        return DD::OK;
+    }
+    let Some((_, _, bytes)) = state().get_ddraw(this).map(|dd| dd.display_mode()) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
+    let bpp = bytes.saturating_mul(8);
+    for &(width, height) in MODES {
+        let mut d = want.clone();
+        d.dwFlags |= DDSD::WIDTH | DDSD::HEIGHT | DDSD::PITCH | DDSD::PIXELFORMAT;
+        d.dwWidth = width;
+        d.dwHeight = height;
+        d.lPitch_dwLinearSize = ((bpp >> 3).saturating_mul(width).saturating_add(3)) & !3;
+        d.ddpfPixelFormat = crate::ddraw::pixel_format(bpp);
+        if trial_surface(ctx, this, &d).is_some() && call(ctx, &d) == 0 {
+            break;
+        }
+    }
+    DD::OK
+}
+
+/// Make a surface from `desc` as IDirectDraw7::CreateSurface would (the cooperative level and
+/// explicit front/back buffer checks, then the chain), take its completed description and
+/// release it. None if it can't be made.
+fn trial_surface(ctx: &mut Context, this: u32, desc: &DDSURFACEDESC2) -> Option<DDSURFACEDESC2> {
+    let iface = ddraw_iface_of(this)?;
+    let (siface, version) = surface_version(iface);
+    let coop = state().get_ddraw(this).map_or(0, |dd| dd.cooperative_level);
+    if coop & (DDSCL_NORMAL | DDSCL_EXCLUSIVE) == 0 {
+        return None;
+    }
+    if desc.ddsCaps.dwCaps.bits() & (DDSCAPS::FRONTBUFFER.bits() | DDSCAPS::BACKBUFFER.bits()) != 0 {
+        return None;
+    }
+    let mut d = desc.clone();
+    d.dwSize = std::mem::size_of::<DDSURFACEDESC2>() as u32;
+    let surface =
+        crate::ddraw::ddraw::create_surface_chain(ctx, this, d, 0, siface, version).ok()?;
+    let (addr, made) = {
+        let s = surface.borrow();
+        (s.addr, s.desc.clone())
+    };
+    drop(surface);
+    crate::ddraw::ddraw::release_surface(ctx, addr);
+    Some(made)
 }
 
 /// IDirectDraw*::CreateSurface. Wine: dlls/ddraw/ddraw.c ddraw1_CreateSurface ..

@@ -102,6 +102,9 @@ pub struct DirectDraw {
     /// Initialize has run, or the object came from DirectDrawCreate(Ex) (Wine: DDRAW_INITIALIZED;
     /// an object CoCreateInstance made starts without it).
     pub initialized: bool,
+    /// Which object this is (each DirectDrawCreate makes a new one): its surfaces carry it, and
+    /// EnumSurfaces lists only this object's (Wine: ddraw->surface_list).
+    pub generation: u64,
 }
 
 impl DirectDraw {
@@ -957,6 +960,7 @@ impl DirectDraw {
             version: params.iface,
             dd_version: 1,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ddraw_generation: self.generation,
             desc: DDSURFACEDESC2 {
                 dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
                 dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PIXELFORMAT | DDSD::CAPS | DDSD::PITCH,
@@ -1049,6 +1053,8 @@ pub struct Surface {
     pub dd_version: u32,
     /// Creation order (EnumSurfaces walks surfaces in it).
     pub serial: u64,
+    /// The DirectDraw object that made it (DirectDraw::generation).
+    pub ddraw_generation: u64,
     /// The surface's description as completed at creation (Wine: surface_desc): caps, pixel
     /// format, pitch ..
     pub desc: DDSURFACEDESC2,
@@ -1675,9 +1681,11 @@ fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: 
             "a second DirectDraw object replaces the first (one object at a time)"
         );
     }
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut dd = DirectDraw {
         bytes_per_pixel: 4,
         initialized: true,
+        generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         ..Default::default()
     };
     dd.ifaces.set(iface, addr);
