@@ -36,7 +36,6 @@ mod pipe;
 mod process;
 mod resource;
 mod seh;
-mod sort;
 mod state;
 mod strings;
 mod sync;
@@ -86,8 +85,12 @@ pub use unimpl::*;
 #[cfg(test)]
 mod locale_tests;
 #[cfg(test)]
+mod tests_ini_mapping;
+#[cfg(test)]
 mod tests_push25;
 #[cfg(test)]
 mod tests_tlj_review;
 #[cfg(test)]
 mod wine_ported_tests;
+#[cfg(test)]
+mod sort_locale_tests;
