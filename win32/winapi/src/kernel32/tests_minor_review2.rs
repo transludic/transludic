@@ -30,6 +30,8 @@ fn wait_all_with_an_abandoned_mutex_is_0x80() {
         || {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             let e = CreateEventA(&mut ctx, Ptr::new(0), true, true, Ptr::new(0));
             let m = CreateMutexA(&mut ctx, Ptr::new(0), true, Ptr::new(0));
             let owner = ctx.thread_id;
@@ -55,6 +57,8 @@ fn apc_to_an_ended_thread_is_refused() {
         || {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             let h = lock().objects.add(Object::thread(77, false));
             thread_ended(h, 77, 0);
             set_last_error(0xdeadbeef);
@@ -97,6 +101,8 @@ fn write_private_profile_string_file_data() {
             let mut ctx = context();
             let dir = own_dir("wpps");
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2300, b".\\wine.tmp\0");
             let file = dir.join("wine.tmp");
             let data = || String::from_utf8(std::fs::read(&file).unwrap()).unwrap();
@@ -149,6 +155,8 @@ fn null_section_is_file_not_found() {
             let mut ctx = context();
             let dir = own_dir("nullapp");
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2100, b"key\0");
             put_a(&mut ctx, 0x2200, b"string\0");
             put_a(&mut ctx, 0x2300, b".\\none.tmp\0");
@@ -181,6 +189,8 @@ fn utf8_bom_profiles_are_edited_in_place() {
             let mut ctx = context();
             let dir = own_dir("bom");
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             let file = dir.join("bom.ini");
             std::fs::write(&file, b"\xef\xbb\xbf[S]\r\na=1\r\n").unwrap();
             put_a(&mut ctx, 0x2300, b".\\bom.ini\0");
@@ -217,6 +227,8 @@ fn local_realloc_without_moveable_stays_in_place() {
         || {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             let p = LocalAlloc(&mut ctx, 0, 16);
             assert_ne!(p, 0);
             // Something after it, so it can't grow where it is.
@@ -249,6 +261,8 @@ fn skipped_static_tls_slots_are_null() {
         || {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             let mut k = lock();
             // A freed block full of 0xAA, which the array reuses.
             let dirty = k.process_heap.try_alloc(&mut ctx.memory, 8).unwrap();
@@ -290,6 +304,8 @@ fn bare_profile_names_are_in_the_windows_directory() {
             let mut ctx = context();
             let dir = own_dir("windir");
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             std::fs::create_dir_all(dir.join("sub")).unwrap();
             put_a(&mut ctx, 0x400, b"sub\0");
             assert!(SetCurrentDirectoryA(&mut ctx, Ptr::new(0x400)));
@@ -339,6 +355,8 @@ fn moveable_blocks_move_unless_locked() {
         || {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             let ghnd = super::GMEM::MOVEABLE | super::GMEM::ZEROINIT;
             let h = GlobalAlloc(&mut ctx, ghnd, 16);
             let _after = GlobalAlloc(&mut ctx, super::GMEM::empty(), 16);
@@ -375,6 +393,8 @@ fn profile_int_null_file_is_win_ini() {
             let mut ctx = context();
             own_dir("intnull");
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2000, b"S\0");
             put_a(&mut ctx, 0x2100, b"K\0");
             set_last_error(0xdeadbeef);
@@ -395,6 +415,8 @@ fn profile_open_errors_before_null_section() {
             let mut ctx = context();
             own_dir("openfirst");
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2100, b"key\0");
             put_a(&mut ctx, 0x2200, b"string\0");
             put_a(&mut ctx, 0x2300, b"\0");
@@ -425,6 +447,8 @@ fn moveable_unlock_errors_and_growth() {
         || {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             let h = GlobalAlloc(&mut ctx, super::GMEM::MOVEABLE, 16);
             assert_ne!(h, 0);
             assert_eq!(GlobalLock(&mut ctx, h), h);
