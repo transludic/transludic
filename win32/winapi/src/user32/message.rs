@@ -1262,7 +1262,10 @@ fn take_thread_quit(_posted: &ThreadMessages, thread_id: u32, remove: bool) -> O
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let i = quit.iter().position(|(id, _)| *id == thread_id)?;
-    let code = if remove { quit.remove(i).1 } else { quit[i].1 };
+    let code = quit.get(i)?.1;
+    if remove {
+        quit.remove(i);
+    }
     Some(MSG {
         hwnd: HWND::null(),
         message: WM::QUIT as u32,
@@ -1273,6 +1276,8 @@ fn take_thread_quit(_posted: &ThreadMessages, thread_id: u32, remove: bool) -> O
     })
 }
 
+/// Wine: dlls/user32/message.c PostThreadMessageA -> NtUserPostThreadMessage (the message in
+/// the thread's queue; its WM_QUIT is PostQuitMessage's, take_thread_quit).
 #[win32_derive::dllexport]
 pub fn PostThreadMessageA(
     _ctx: &mut Context,
