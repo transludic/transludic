@@ -248,6 +248,12 @@ pub mod IDirectInput8 {
         _dwFlags: u32,
     ) -> u32 {
         note("IDirectInput8::EnumDevices");
+        // Wine: dlls/dinput/dinput.c dinput8_EnumDevices and ansi.c dinput8_a_EnumDevices /
+        // dinput7_a_EnumDevices: no callback is DIERR_INVALIDPARAM (never a call through
+        // address 0; issue 1209).
+        if lpCallback == 0 {
+            return 0x8007_0057; // DIERR_INVALIDPARAM
+        }
         // The keyboard and the mouse, for DI8DEVCLASS_ALL (0), POINTER (2) and KEYBOARD (3), or
         // their DI8DEVTYPE_*. The callback gets a DIDEVICEINSTANCEA and returns DIENUM_CONTINUE (1).
         let mut kinds = Vec::new();
@@ -742,6 +748,10 @@ pub mod IDirectInputDevice8 {
         E_NOTIMPL
     }
 }
+
+#[cfg(test)]
+#[path = "dinput8_enum_tests.rs"]
+mod enum_tests;
 
 #[cfg(test)]
 mod tests {
