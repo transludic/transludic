@@ -967,25 +967,9 @@ pub(super) fn key_event(
     };
     let flags = memory.read::<u8>(0x417);
     memory.write::<u8>(0x417, if up { flags & !bit } else { flags | bit });
-    // Caps, Num and Scroll Lock toggle their state bits (6, 5, 4 of 0040:0017h) on a fresh
-    // press; 0040:0018h bits 6, 5, 4 say the key is held, so typematic repeats don't toggle
-    // again (RBIL MEM 0040h:0017h, 0040h:0018h). A release with no press before it toggles
-    // too: WebKit reports Caps Lock turning off as a keyup alone.
-    let lock = match (scancode, extended) {
-        (0x3a, false) => 0x40,
-        (0x45, false) => 0x20,
-        (0x46, false) => 0x10,
-        _ => 0,
-    };
-    if lock != 0 {
-        let held = memory.read::<u8>(0x418);
-        // Not held: a fresh press, or a release with no press seen.
-        if held & lock == 0 {
-            let state = memory.read::<u8>(0x417);
-            memory.write::<u8>(0x417, state ^ lock);
-        }
-        memory.write::<u8>(0x418, if up { held & !lock } else { held | lock });
-    }
+    // Caps, Num and Scroll Lock state (0040:0017h bits 6, 5, 4) isn't tracked: the keys'
+    // events can't tell it (WebKit sends Caps Lock on as a keydown alone and off as a keyup
+    // alone), so it needs the host's modifier state (issue 1198).
     // Left/right Shift, Ctrl, Alt, Caps Lock, Num Lock, Scroll Lock.
     let modifier = matches!(scancode, 0x2a | 0x36 | 0x1d | 0x38 | 0x3a | 0x45 | 0x46);
     if !up && !modifier && st.bios_keys.len() < 16 {

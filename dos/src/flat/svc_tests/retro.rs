@@ -422,24 +422,19 @@ fn modifier_keys_not_buffered() {
     });
 }
 
-/// Caps Lock, Num Lock and Scroll Lock toggle bits 6, 5 and 4 of 0040:0017h on a fresh press,
-/// not on typematic repeats (0040:0018h holds the held state); a release with no press seen
-/// (WebKit's Caps Lock off) toggles too (RBIL MEM 0040h:0017h, 0040h:0018h).
+/// Caps, Num and Scroll Lock (WebKit's Caps Lock: a keydown alone for on, a keyup alone for
+/// off) put no keystroke in the buffer and leave the lock bits of 0040:0017h as they were:
+/// the state needs the host's (issue 1198), never a guess one press behind.
 #[test]
-fn lock_keys_toggle_shift_state() {
+fn lock_keys_not_guessed() {
     run(|| {
         let mut c = ctx();
         let st = &mut *state();
-        for (scan, bit) in [(0x3a, 0x40), (0x45, 0x20), (0x46, 0x10)] {
+        for scan in [0x3a, 0x45, 0x46] {
             crate::flat::hw::key_event(st, &mut c.memory, scan, false, false);
-            crate::flat::hw::key_event(st, &mut c.memory, scan, false, false); // repeat
-            assert_eq!(c.memory.read::<u8>(0x418) & bit, bit, "{scan:#x} held");
             crate::flat::hw::key_event(st, &mut c.memory, scan, false, true);
-            assert_eq!(c.memory.read::<u8>(0x417) & bit, bit, "{scan:#x} on");
-            assert_eq!(c.memory.read::<u8>(0x418) & bit, 0, "{scan:#x} released");
-            crate::flat::hw::key_event(st, &mut c.memory, scan, false, true); // release alone
-            assert_eq!(c.memory.read::<u8>(0x417) & bit, 0, "{scan:#x} off");
         }
+        assert_eq!(c.memory.read::<u8>(0x417) & 0x70, 0);
         assert!(st.bios_keys.is_empty());
     });
 }
