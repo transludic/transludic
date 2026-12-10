@@ -204,6 +204,31 @@ fn timer_calls_user_tick_flat() {
         let _ = crate::flat::default_timer(&mut c);
         assert_eq!(c.memory.read::<u32>(0x3708), 1, "the callback ran");
         assert_eq!(c.memory.read::<u32>(0x3700), 3);
+        // Its call structure's SS:SP holds an iret frame back to the BIOS's iret.
+        let ss_sp = (
+            c.memory.read::<u16>(0x2100 + 48),
+            c.memory.read::<u16>(0x2100 + 46),
+        );
+        let frame = u32::from(ss_sp.0) * 16 + u32::from(ss_sp.1);
+        assert_eq!(
+            [0, 2, 4].map(|k| c.memory.read::<u16>(frame + k)),
+            [0xff53, 0xf000, 0x0202]
+        );
+        // DPMI 0300h with BL=1Ch: the user tick alone, no BIOS count.
+        let t = c.memory.read::<u32>(0x46c);
+        c.cpu.regs.esp = 0x8000;
+        c.memory.bytes[0x2000..0x2032].fill(0);
+        c.cpu.regs.edi = 0x2000;
+        c.cpu.regs.set_bx(0x1c);
+        c.cpu.regs.set_cx(0);
+        c.cpu.regs.set_ax(0x0300);
+        crate::flat::dpmi::int31(&mut c);
+        assert_eq!(
+            c.memory.read::<u32>(0x3708),
+            2,
+            "0300h int 1Ch: the callback ran"
+        );
+        assert_eq!(c.memory.read::<u32>(0x46c), t);
         // Midnight.
         c.memory.write::<u32>(0x46c, 0x18_00af);
         crate::flat::bios_tick(&mut c.memory);
@@ -397,8 +422,9 @@ fn modifier_keys_not_buffered() {
     });
 }
 
-/// Caps Lock, Num Lock and Scroll Lock toggle bits 6, 5 and 4 of 0040:0017h on each press
-/// (RBIL MEM 0040h:0017h).
+/// Caps Lock, Num Lock and Scroll Lock toggle bits 6, 5 and 4 of 0040:0017h on a fresh press,
+/// not on typematic repeats (0040:0018h holds the held state); a release with no press seen
+/// (WebKit's Caps Lock off) toggles too (RBIL MEM 0040h:0017h, 0040h:0018h).
 #[test]
 fn lock_keys_toggle_shift_state() {
     run(|| {
@@ -406,27 +432,34 @@ fn lock_keys_toggle_shift_state() {
         let st = &mut *state();
         for (scan, bit) in [(0x3a, 0x40), (0x45, 0x20), (0x46, 0x10)] {
             crate::flat::hw::key_event(st, &mut c.memory, scan, false, false);
+            crate::flat::hw::key_event(st, &mut c.memory, scan, false, false); // repeat
+            assert_eq!(c.memory.read::<u8>(0x418) & bit, bit, "{scan:#x} held");
             crate::flat::hw::key_event(st, &mut c.memory, scan, false, true);
             assert_eq!(c.memory.read::<u8>(0x417) & bit, bit, "{scan:#x} on");
-            crate::flat::hw::key_event(st, &mut c.memory, scan, false, false);
+            assert_eq!(c.memory.read::<u8>(0x418) & bit, 0, "{scan:#x} released");
+            crate::flat::hw::key_event(st, &mut c.memory, scan, false, true); // release alone
             assert_eq!(c.memory.read::<u8>(0x417) & bit, 0, "{scan:#x} off");
         }
         assert!(st.bios_keys.is_empty());
     });
 }
 
-/// int 1Ah 00h returns the midnight flag (0040:0070h) in AL and clears it (RBIL INT 1A/AH=00h).
+/// int 1Ah 00h's AL says midnight passed since the last read (where the tick count it returns
+/// wrapped), and the read clears it (RBIL INT 1A/AH=00h).
 #[test]
 fn int1a_00_midnight_flag() {
     run(|| {
         let mut c = ctx();
-        c.memory.write::<u8>(0x470, 1);
         c.cpu.regs.set_ax(0x0000);
         crate::flat::bios::int1a(&mut c);
-        assert_eq!(c.cpu.regs.get_al(), 1);
+        assert_eq!(c.cpu.regs.get_al(), 0, "first read");
+        state().last_1a_ticks = Some(0x18_00af);
         c.cpu.regs.set_ax(0x0000);
         crate::flat::bios::int1a(&mut c);
-        assert_eq!(c.cpu.regs.get_al(), 0);
+        assert_eq!(c.cpu.regs.get_al(), 1, "the count went back: midnight");
+        c.cpu.regs.set_ax(0x0000);
+        crate::flat::bios::int1a(&mut c);
+        assert_eq!(c.cpu.regs.get_al(), 0, "cleared by the read");
     });
 }
 

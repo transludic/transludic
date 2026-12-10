@@ -344,7 +344,8 @@ fn simulate_rm_int(ctx: &mut Context, n: u8, at: u32) {
             super::bios_tick(&mut ctx.memory);
             super::user_tick(ctx, true);
         }
-        0x1c => {}
+        // The user timer tick itself (RBIL INT 1C): the program's handler, as the timer calls it.
+        0x1c => super::user_tick(ctx, true),
         _ => {
             todo_once(format!(
                 "DPMI 0300h: real-mode int {n:02x}h ax={:04x}",
@@ -819,13 +820,34 @@ pub(super) fn run_callback(ctx: &mut Context, cs_ip: (u16, u16), hw: bool) -> bo
     {
         b.fill(0);
     }
+    // The interrupt's frame, as the BIOS's int 08h would leave it for the handler: a return to
+    // the BIOS's iret (F000:FF53h) with IF set, on a scratch real-mode stack below the BIOS
+    // stubs (F000:FE00h down, unused ROM space). DPMI 0.9 0303h: the callback simulates the
+    // iret by popping IP, CS and FLAGS from that stack into the structure.
+    const RET: (u16, u16) = (0xf000, 0xff53);
+    let (ss, sp) = (0xf000u16, 0xfdfau16); // F000:FE00h less the 6-byte frame
+    let frame = (u32::from(ss) << 4).wrapping_add(u32::from(sp));
     let m = &mut ctx.memory;
+    m.write::<u16>(frame, RET.1);
+    m.write::<u16>(frame.wrapping_add(2), RET.0);
+    m.write::<u16>(frame.wrapping_add(4), 0x0202);
     m.write::<u16>(at.wrapping_add(32), 0x0202); // flags: IF
     m.write::<u16>(at.wrapping_add(42), cs_ip.1);
     m.write::<u16>(at.wrapping_add(44), cs_ip.0);
-    m.write::<u16>(at.wrapping_add(46), 0x0100);
-    m.write::<u16>(at.wrapping_add(48), 0x0030);
-    run_callback_with(ctx, cs_ip, at, hw)
+    m.write::<u16>(at.wrapping_add(46), sp);
+    m.write::<u16>(at.wrapping_add(48), ss);
+    let ran = run_callback_with(ctx, cs_ip, at, hw);
+    let back = (
+        ctx.memory.read::<u16>(at.wrapping_add(44)),
+        ctx.memory.read::<u16>(at.wrapping_add(42)),
+    );
+    if ran && back != RET {
+        super::info_once(format!(
+            "int 1Ch callback {:04x}:{:04x} returned to {:04x}:{:04x}, not the BIOS's iret: the chain there isn't run",
+            cs_ip.0, cs_ip.1, back.0, back.1
+        ));
+    }
+    ran
 }
 
 /// Copy the 50-byte call structure at `from` to `to` (both checked in memory by the caller;

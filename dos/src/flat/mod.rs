@@ -110,6 +110,8 @@ pub struct State {
     /// DPMI 0100h's conventional memory blocks: base -> their selector (freed with the block
     /// by 0101h, or by int 21h 49h through DPMI 0300h).
     pub dos_block_sels: std::collections::HashMap<u32, u16>,
+    /// int 1Ah 00h: the tick count it last returned (midnight is where it wraps).
+    pub last_1a_ticks: Option<u32>,
 }
 
 impl State {
@@ -146,6 +148,7 @@ impl State {
             switchar: b'/',
             pending_scan: None,
             dos_block_sels: Default::default(),
+            last_1a_ticks: None,
         }
     }
 }
@@ -338,16 +341,28 @@ pub fn bios_tick(memory: &mut Memory) {
 /// runs on the current stack, the registers saved around it. Otherwise (the IRQ itself) it
 /// runs as a hardware interrupt, on the host's interrupt stack.
 pub(super) fn user_tick(ctx: &mut Context, chained: bool) {
+    static UNRUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let user = (ctx.memory.read::<u16>(0x72), ctx.memory.read::<u16>(0x70)); // IVT[1Ch]
+    let real = user != bios_vector(0x1c);
     let handler = state().pm_vectors.get(0x1c).map(|v| v.1);
     if let Some(h) = handler.filter(|&h| h != DEFAULT_HANDLER && h != DEFAULT_TIMER) {
         tick_call(ctx, chained, |ctx, hw| call_handler(ctx, h, hw));
+        // DOS/4GW passes 1Ch to the protected-mode handler; a real-mode one is reached only if
+        // that chains down to it, which a flat program can't do here.
+        if real && !UNRUN.swap(true, Ordering::Relaxed) {
+            todo_once(format!(
+                "int 1Ch: a protected-mode handler ran; the real-mode one at {:04x}:{:04x} isn't run",
+                user.0, user.1
+            ));
+        }
         return;
     }
-    let user = (ctx.memory.read::<u16>(0x72), ctx.memory.read::<u16>(0x70)); // IVT[1Ch]
-    if user == bios_vector(0x1c) {
+    if !real {
         return;
     }
-    if !tick_call(ctx, chained, |ctx, hw| dpmi::run_callback(ctx, user, hw)) {
+    if !tick_call(ctx, chained, |ctx, hw| dpmi::run_callback(ctx, user, hw))
+        && !UNRUN.swap(true, Ordering::Relaxed)
+    {
         todo_once(format!(
             "int 1Ch: the real-mode handler {:04x}:{:04x} isn't run (no real-mode code here)",
             user.0, user.1
