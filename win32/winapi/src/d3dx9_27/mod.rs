@@ -23,6 +23,10 @@ pub mod compile;
 pub mod ctab;
 mod dxt;
 mod effect;
+#[cfg(test)]
+mod effect_consts_test_data;
+#[cfg(test)]
+mod effect_pres_tests;
 pub mod font;
 pub mod fx;
 mod image;

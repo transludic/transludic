@@ -905,7 +905,13 @@ impl Effect {
     }
 
     fn parse_preshader(&self, w: &[u32]) -> Result<Preshader, Error> {
-        let magic = *w.first().ok_or_else(|| Error("empty preshader".into()))?;
+        // An empty PRES section (Microsoft's compiler writes one for a shader with no
+        // preshader, a comment of just the fourcc) is no preshader. Wine reaches it as a count
+        // of 1 (its section size counts the fourcc) and finds no CLIT or FXLC after; here the
+        // section's words after the fourcc are none (issue 1142).
+        let Some(&magic) = w.first() else {
+            return Ok(Preshader::default());
+        };
         let mut pres = Preshader::default();
         let (const_count, dconst): (usize, Vec<f64>) =
             match find_comment(&w[1..], u32::from_le_bytes(*b"CLIT")) {
