@@ -148,6 +148,13 @@ fn set_display_mode(ctx: &mut Context, w: u32, h: u32, bpp: u32) -> u32 {
     // The mode is the screen: the host window takes its size (before the GL backend starts,
     // which renders at the window's size).
     crate::user32::resize_host_window(ctx, w, h);
+    // user32's display mode follows (ddmode step 5): EnumDisplaySettings(CURRENT) and
+    // GetSystemMetrics(SM_CXSCREEN) report it, and the top-level windows hear of a change
+    // (Wine: ddraw7_SetDisplayMode -> wined3d_output_set_display_mode -> ChangeDisplaySettingsEx,
+    // whose display_mode_changed broadcasts WM_DISPLAYCHANGE).
+    if crate::user32::set_mode(Some((w, h, bpp))) {
+        crate::user32::broadcast_display_change(ctx);
+    }
     DD_OK
 }
 

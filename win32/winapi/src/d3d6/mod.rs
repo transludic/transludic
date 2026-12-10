@@ -37,6 +37,8 @@ mod d3d;
 mod ddraw;
 #[cfg(test)]
 mod edge_tests;
+#[cfg(test)]
+mod tests_display_mode;
 
 pub use d3d::*;
 pub use ddraw::*;
