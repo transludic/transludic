@@ -99,3 +99,45 @@ fn first_object_outlives_a_second() {
         },
     );
 }
+
+/// A primary surface of `dd` (DDSD_CAPS, DDSCAPS_PRIMARYSURFACE), its address in OUT.
+fn primary(ctx: &mut Context, dd: u32) -> DD {
+    for i in 0..27u32 {
+        ctx.memory.write::<u32>(DESC + 4 * i, 0);
+    }
+    ctx.memory.write::<u32>(DESC, 108);
+    ctx.memory.write::<u32>(DESC + 4, 0x1);
+    ctx.memory.write::<u32>(DESC + 104, 0x200);
+    IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0)
+}
+
+/// GetGDISurface answers the calling object's own primary (Wine: dlls/ddraw/ddraw.c
+/// ddraw7_GetGDISurface, ddraw->gdi_surface), never another live object's: with two primaries
+/// alive the answer used to be whichever the surface map yielded first (issue 1278; Wine's
+/// ddraw2.c test_gdi_surface after an earlier test left an object alive).
+#[test]
+fn gdi_surface_is_the_callers_primary() {
+    in_own_process(
+        concat!(module_path!(), "::gdi_surface_is_the_callers_primary"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let mut objects = Vec::new();
+            for _ in 0..2 {
+                assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+                let dd = ctx.memory.read::<u32>(OUT);
+                assert_eq!(IDirectDraw::SetCooperativeLevel(ctx, dd, HWND, 8), DD::OK);
+                // No primary yet: DDERR_NOTFOUND, even with another object's primary alive.
+                assert_eq!(IDirectDraw::GetGDISurface(ctx, dd, OUT), DD::ERR_NOTFOUND);
+                assert_eq!(IDirectDraw::FlipToGDISurface(ctx, dd), DD::ERR_NOTFOUND);
+                assert_eq!(primary(ctx, dd), DD::OK);
+                objects.push((dd, ctx.memory.read::<u32>(OUT)));
+            }
+            for &(dd, prim) in &objects {
+                assert_eq!(IDirectDraw::GetGDISurface(ctx, dd, OUT), DD::OK);
+                assert_eq!(ctx.memory.read::<u32>(OUT), prim, "object {dd:#x}");
+                assert_eq!(IDirectDraw::FlipToGDISurface(ctx, dd), DD::OK);
+            }
+        },
+    );
+}
