@@ -991,28 +991,104 @@ pub mod IDirectDrawSurface4 {
     #[win32_derive::dllexport]
     pub fn AddAttachedSurface(_ctx: &mut Context, this: u32, attachment: u32) -> u32 {
         note("IDirectDrawSurface4::AddAttachedSurface");
-        // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface
-        // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface (a Z buffer on a device's target
-        // becomes its depth buffer: d3d_device_update_depth_stencil)
+        // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_attach_surface
+        // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface and
+        // ddraw_surface_attach_surface (a Z buffer on a device's target becomes its depth
+        // buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
-        let added = {
-            let mut st = lock();
-            if !st.surfaces.contains_key(&a) {
-                return DDERR_INVALIDPARAMS;
-            }
-            let Some(s) = st.surfaces.get_mut(&this) else {
-                return DDERR_INVALIDOBJECT;
+        let (Some(t), Some(x)) = (surf(this), surf(a)) else {
+            return if surf(this).is_none() {
+                DDERR_INVALIDOBJECT
+            } else {
+                DDERR_INVALIDPARAMS
             };
-            let added = !s.attached.contains(&a);
-            if added {
+        };
+        if a == this {
+            return DDERR_CANNOTATTACHSURFACE;
+        }
+        // Already attached here, or a member of a chain or mip chain (made with another
+        // surface, or a chain's front): "already attached somewhere".
+        if t.attached.contains(&a) || x.root != 0 || x.back_count > 0 || chain_of(a).is_some() {
+            return DDERR_SURFACEALREADYATTACHED;
+        }
+        // A plain surface onto another (DirectX 3's hand-built flipping chains): Wine's
+        // surface_attachable_for_flip. They must match in size and format; both become
+        // flippable, `this` a front buffer unless it is a front or back buffer already, the
+        // attachment a back buffer (a front buffer behind a back buffer).
+        const NOT_FLIP: u32 = DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE | DDSCAPS_OVERLAY;
+        let for_flip = x.caps & NOT_FLIP == 0 && t.caps & NOT_FLIP == 0;
+        if for_flip && (x.width != t.width || x.height != t.height || x.format != t.format) {
+            return DDERR_CANNOTATTACHSURFACE;
+        }
+        // Less than Wine, which inserts it there too: a chain CreateSurface made (its buffers'
+        // references count on its front) takes no hand-attached buffer.
+        if for_flip
+            && (t.root != 0
+                || flip_chain(this)
+                    .iter()
+                    .any(|m| surf(*m).is_some_and(|y| y.root != 0)))
+        {
+            crate::faked::faked!(
+                "d3d6",
+                "AddAttachedSurface of a plain surface onto a flipping chain CreateSurface made: refused (DDERR_CANNOTATTACHSURFACE)"
+            );
+            return DDERR_CANNOTATTACHSURFACE;
+        }
+        {
+            let mut st = lock();
+            if for_flip {
+                let this_front_or_back = t.caps & (DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER);
+                let started = t.caps & DDSCAPS_FLIP != 0;
+                if let Some(s) = st.surfaces.get_mut(&this) {
+                    if !started {
+                        s.saved_caps = Some(s.caps & !DDSCAPS_FRONTBUFFER);
+                        s.caps |= DDSCAPS_FLIP;
+                        if this_front_or_back == 0 {
+                            s.caps |= DDSCAPS_FRONTBUFFER;
+                        }
+                    }
+                }
+                let next = if started {
+                    // Joined right after `this`, before its next one (Wine: complex_array[0]).
+                    let st_this = st.surfaces.get(&this);
+                    st_this.and_then(|s| {
+                        s.attached.iter().copied().find(|n| {
+                            st.surfaces
+                                .get(n)
+                                .is_some_and(|y| y.caps & DDSCAPS_FLIP != 0 && y.root == 0)
+                        })
+                    })
+                } else {
+                    None
+                };
+                if let Some(s) = st.surfaces.get_mut(&a) {
+                    s.saved_caps = Some(s.caps & !DDSCAPS_FRONTBUFFER);
+                    s.caps |= DDSCAPS_FLIP;
+                    if !started {
+                        s.caps |= if t.caps & DDSCAPS_BACKBUFFER != 0 {
+                            DDSCAPS_FRONTBUFFER
+                        } else {
+                            DDSCAPS_BACKBUFFER
+                        };
+                    }
+                    if let Some(n) = next {
+                        // The reference `this` held on its next one passes to `a`.
+                        s.attached.push(n);
+                    }
+                }
+                if let (Some(n), Some(s)) = (next, st.surfaces.get_mut(&this)) {
+                    s.attached.retain(|y| *y != n);
+                }
+            }
+            if let Some(s) = st.surfaces.get_mut(&this) {
                 s.attached.push(a);
             }
-            added
-        };
-        if added {
-            surface_addref(a);
-            refresh_screen_objects();
         }
+        if for_flip {
+            set_chain_count(this);
+        }
+        surface_addref(a);
+        refresh_screen_objects();
         // A Z-buffer attached to the device's render target becomes its depth buffer.
         let (zcaps, aobj) = surf(a).map_or((0, 0), |x| (x.caps, x.obj));
         let tobj = surf(this).map_or(0, |x| x.obj);
@@ -1025,7 +1101,7 @@ pub mod IDirectDrawSurface4 {
         DD_OK
     }
 
-    /// HRESULT (LPRECT lpRect)
+    /// HRESULT (LPRECT lpRect)    /// HRESULT (LPRECT lpRect)
     #[win32_derive::dllexport]
     pub fn AddOverlayDirtyRect(_ctx: &mut Context, _this: u32, _lpRect: u32) -> u32 {
         note("IDirectDrawSurface4::AddOverlayDirtyRect");
@@ -1113,21 +1189,80 @@ pub mod IDirectDrawSurface4 {
     ) -> u32 {
         note("IDirectDrawSurface4::DeleteAttachedSurface");
         // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_delete_attached_surface
-        // Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface (a Z buffer detached from
-        // the device's target stops being its depth buffer: d3d_device_update_depth_stencil)
+        // Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface (a Z buffer detached
+        // from the device's target stops being its depth buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
-        let removed = {
-            let mut st = lock();
-            match st.surfaces.get_mut(&this) {
-                Some(s) if s.attached.contains(&a) => {
-                    s.attached.retain(|x| *x != a);
-                    true
-                }
-                _ => false,
-            }
+        let Some(x) = surf(a) else {
+            return DDERR_CANNOTDETACHSURFACE;
         };
-        if !removed {
-            return DDERR_NOTFOUND;
+        if !surf(this).is_some_and(|t| t.attached.contains(&a)) {
+            return DDERR_CANNOTDETACHSURFACE;
+        }
+        // What CreateSurface made with another surface (a chain's back buffers, mip levels)
+        // and a chain's front stay: DDERR_CANNOTDETACHSURFACE.
+        if x.root != 0 || x.back_count > 0 || x.caps & DDSCAPS_FRONTBUFFER != 0 {
+            return DDERR_CANNOTDETACHSURFACE;
+        }
+        {
+            let mut st = lock();
+            if let Some(t) = st.surfaces.get_mut(&this) {
+                t.attached.retain(|y| *y != a);
+            }
+            // A buffer of a hand-built flipping chain: the one after it follows `this` now (the
+            // reference it held passes on); `this` and the rest take Wine's caps.
+            if let Some(saved) = x.saved_caps {
+                let next = x.attached.iter().copied().find(|n| {
+                    st.surfaces
+                        .get(n)
+                        .is_some_and(|y| y.caps & DDSCAPS_FLIP != 0 && y.root == 0)
+                });
+                if let Some(s) = st.surfaces.get_mut(&a) {
+                    s.caps = saved;
+                    s.saved_caps = None;
+                    if let Some(n) = next {
+                        s.attached.retain(|y| *y != n);
+                    }
+                }
+                match next {
+                    Some(n) => {
+                        if let Some(t) = st.surfaces.get_mut(&this) {
+                            t.attached.push(n);
+                            if x.caps & DDSCAPS_FRONTBUFFER != 0 {
+                                t.caps |= DDSCAPS_BACKBUFFER;
+                            }
+                        }
+                        if let Some(ns) = st.surfaces.get_mut(&n) {
+                            ns.caps &= !(DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER);
+                            ns.caps |= if x.caps & DDSCAPS_FRONTBUFFER != 0 {
+                                DDSCAPS_FRONTBUFFER
+                            } else {
+                                DDSCAPS_BACKBUFFER
+                            };
+                        }
+                    }
+                    None => {
+                        // `this` was the chain's only other buffer: no chain is left.
+                        let still = st.surfaces.get(&this).is_some_and(|t| {
+                            t.attached.iter().any(|y| {
+                                st.surfaces
+                                    .get(y)
+                                    .is_some_and(|z| z.caps & DDSCAPS_FLIP != 0)
+                            })
+                        });
+                        if let Some(t) = st.surfaces.get_mut(&this) {
+                            if !still && t.caps & DDSCAPS_FRONTBUFFER != 0 && t.root == 0 {
+                                if let Some(c) = t.saved_caps.take() {
+                                    t.caps = c;
+                                }
+                                t.back_count = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if x.saved_caps.is_some() {
+            set_chain_count(this);
         }
         let aobj = surf(a).map_or(0, |x| x.obj);
         {
@@ -1181,30 +1316,34 @@ pub mod IDirectDrawSurface4 {
             return DDERR_INVALIDOBJECT;
         };
         // Wine: dlls/ddraw/surface.c ddraw_surface1_Flip: DDERR_NOTFLIPPABLE for a flip to
-        // itself, from a chain's buffer that isn't its front, or to a surface not in its chain.
+        // itself, of a surface that isn't flippable or isn't a front buffer (or overlay), and
+        // to a surface not in its chain (an unknown one included).
         let dst = (dst_surface != 0).then(|| surface_of(dst_surface));
-        let chain = flip_chain(this);
         if dst == Some(this)
-            || (s.caps & DDSCAPS_FLIP != 0 && s.caps & DDSCAPS_FRONTBUFFER == 0)
-            || dst.is_some_and(|d| s.back_count > 0 && !chain.contains(&d))
+            || s.caps & (DDSCAPS_FRONTBUFFER | DDSCAPS_OVERLAY) == 0
+            || s.caps & DDSCAPS_FLIP == 0
         {
             return DDERR_NOTFLIPPABLE;
         }
-        if s.back_count > 0 && s.caps & DDSCAPS_PRIMARYSURFACE == 0 {
-            crate::faked::faked!(
-                "d3d6",
-                "Flip of an offscreen flipping chain: its buffers' pixels aren't rotated"
-            );
-            return DD_OK;
+        let chain = flip_chain(this);
+        if chain.is_empty() {
+            return DDERR_NOTFLIPPABLE;
         }
-        if s.back_count > 1 {
-            crate::faked::faked!(
-                "d3d6",
-                "Flip of a primary chain of several back buffers shows the one asked for (the first by default); the buffers aren't rotated"
-            );
+        // The pixels move along the chain: without a target each buffer takes the next one's
+        // (the front the first back buffer's, the last back buffer the front's); with one,
+        // the front and it swap.
+        let order: Vec<u32> = match dst {
+            Some(d) if chain.contains(&d) => vec![this, d],
+            Some(_) => return DDERR_NOTFLIPPABLE,
+            None => std::iter::once(this).chain(chain).collect(),
+        };
+        // Not checked (Wine: DDERR_NOEXCLUSIVEMODE for a primary outside exclusive mode): this
+        // DirectDraw keeps no cooperative level per object, and programs' probe objects set
+        // DDSCL_NORMAL beside the one in exclusive mode.
+        rotate_buffers(&order);
+        if s.caps & DDSCAPS_PRIMARYSURFACE != 0 {
+            present(ctx, this);
         }
-        let back = dst.unwrap_or_else(|| s.attached.first().copied().unwrap_or(this));
-        present(ctx, back);
         DD_OK
     }
 
@@ -1701,6 +1840,41 @@ fn screen_chain(st: &State, s: u32) -> bool {
     st.surfaces
         .get(&st.primary)
         .is_some_and(|p| p.attached.contains(&s))
+        || primary_chain_has(st, s)
+}
+
+/// Whether `s` is one of the primary's flipping chain's back buffers (every one, not just the
+/// first attached). Walks the state already locked.
+fn primary_chain_has(st: &State, s: u32) -> bool {
+    let front = st.primary;
+    let mut cur = front;
+    for _ in 0..=MAX_BACK_BUFFERS {
+        let Some(next) = st.surfaces.get(&cur).and_then(|c| {
+            c.attached.iter().copied().find(|a| {
+                *a != front
+                    && st.surfaces.get(a).is_some_and(|x| {
+                        x.caps & DDSCAPS_FLIP != 0 && x.caps2 & DDSCAPS2_MIPMAPSUBLEVEL == 0
+                    })
+            })
+        }) else {
+            return false;
+        };
+        if next == s {
+            return true;
+        }
+        cur = next;
+    }
+    false
+}
+
+/// A hand-built flipping chain's front (that `member` belongs to): its back buffer count is
+/// the chain's length now (Wine: surface_update_backbuffer_count).
+fn set_chain_count(member: u32) {
+    if let Some((front, chain)) = chain_of(member) {
+        if let Some(f) = lock().surfaces.get_mut(&front) {
+            f.back_count = chain.len() as u32;
+        }
+    }
 }
 
 /// IDirectDrawClipper: 9 methods (windowed programs clip to their window; accepted and

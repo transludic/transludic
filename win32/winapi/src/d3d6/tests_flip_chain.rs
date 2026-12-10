@@ -49,6 +49,11 @@ fn caps_and_count(ctx: &mut Context, s: u32) -> (u32, u32) {
     )
 }
 
+/// The d3d9 object holding the surface's pixels.
+fn obj(s: u32) -> u32 {
+    surf(s).map_or(0, |x| x.obj)
+}
+
 /// GetAttachedSurface(DDSCAPS_FLIP).
 fn next(ctx: &mut Context, s: u32) -> u32 {
     ctx.memory.write::<u32>(CAPS, DDSCAPS_FLIP);
@@ -120,8 +125,10 @@ fn offscreen_flip_chain_as_wine() {
 }
 
 /// A flippable texture is made, as Windows makes one (ddraw1.c:5498-5500's todo_wine_if: Wine
-/// refuses it); a primary with DDSCAPS_COMPLEX but no DDSCAPS_FLIP is refused
-/// (ddraw_surface_create).
+/// refuses it), but not a flippable mipmapped one (Wine's refusal: no Windows result says
+/// otherwise); a primary with DDSCAPS_COMPLEX but no DDSCAPS_FLIP, a texture primary,
+/// DDSCAPS_COMPLEX without DDSCAPS_FLIP or DDSCAPS_MIPMAP, and DDSD_MIPMAPCOUNT without
+/// DDSCAPS_COMPLEX are refused (Wine: dlls/ddraw/surface.c ddraw_surface_create).
 #[test]
 fn flip_caps_refused_as_wine() {
     in_own_process(concat!(module_path!(), "::flip_caps_refused_as_wine"), || {
@@ -132,11 +139,29 @@ fn flip_caps_refused_as_wine() {
         assert_eq!(flip_chain(front).len(), 3);
         let primary = DDSCAPS_PRIMARYSURFACE | DDSCAPS_COMPLEX;
         assert_eq!(create(ctx, primary, None), Err(DDERR_INVALIDCAPS));
+        assert_eq!(
+            create(ctx, tex | DDSCAPS_MIPMAP, Some(1)),
+            Err(DDERR_INVALIDCAPS)
+        );
+        let texture_primary = DDSCAPS_PRIMARYSURFACE | DDSCAPS_TEXTURE;
+        assert_eq!(create(ctx, texture_primary, None), Err(DDERR_INVALIDCAPS));
+        let complex = DDSCAPS_COMPLEX | DDSCAPS_TEXTURE;
+        assert_eq!(create(ctx, complex, None), Err(DDERR_INVALIDCAPS));
+        // DDSD_MIPMAPCOUNT on a mipmapped texture without DDSCAPS_COMPLEX.
+        ctx.memory[DESC..][..108].fill(0);
+        ctx.memory.write::<[u32; 4]>(
+            DESC,
+            [108, DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_MIPMAPCOUNT, 64, 64],
+        );
+        ctx.memory.write::<u32>(DESC + 24, 2);
+        ctx.memory.write::<u32>(DESC + 104, DDSCAPS_TEXTURE | DDSCAPS_MIPMAP);
+        assert_eq!(create_surface(ctx, DESC), Err(DDERR_INVALIDCAPS));
     });
 }
 
 /// The chain Thief asks for (caps COMPLEX | FLIP | PRIMARYSURFACE | VIDEOMEMORY, one back
-/// buffer): made as before, the back buffer the first attached surface, the one Flip shows.
+/// buffer): made as before, the back buffer the first attached surface. Flip moves the back
+/// buffer's pixels to the front and shows the front.
 #[test]
 fn one_back_buffer_chain_as_thief_asks() {
     in_own_process(
@@ -149,8 +174,10 @@ fn one_back_buffer_chain_as_thief_asks() {
             assert_eq!(surf(front).map(|s| s.attached.first().copied()), Some(Some(back)));
             assert_eq!(next(ctx, back), front);
             assert_eq!(caps_and_count(ctx, front).1, 1);
+            let (o_front, o_back) = (obj(front), obj(back));
             assert_eq!(IDirectDrawSurface4::Flip(ctx, front, 0, 0), DD_OK);
-            assert_eq!(lock().shown, back);
+            assert_eq!(lock().shown, front);
+            assert_eq!((obj(front), obj(back)), (o_back, o_front));
         },
     );
 }
