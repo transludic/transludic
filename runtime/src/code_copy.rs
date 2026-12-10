@@ -11,6 +11,7 @@
 //! into about 70 places) is run by the interpreter instead: its range becomes interpretable
 //! code, and the interpreter decodes the bytes actually there.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::{Context, FuncFn};
@@ -68,6 +69,7 @@ pub(crate) fn page_has_code(ctx: &Context, addr: u32) -> bool {
 /// Note that `len` bytes at `dst` are a copy of the code at `src`. Replaces any earlier copy
 /// the range overlaps.
 pub(crate) fn record(dst: u32, len: u32, src: u32) {
+    ANY_COPIES.store(true, Ordering::Relaxed);
     let mut copies = COPIES.lock().unwrap();
     copies.retain(|c| c.dst >= dst.wrapping_add(len) || dst >= c.dst.wrapping_add(c.len));
     copies.push(CodeCopy {
@@ -78,6 +80,16 @@ pub(crate) fn record(dst: u32, len: u32, src: u32) {
         patched: false,
     });
 }
+
+/// Something other than code was copied over `len` bytes at `dst`: a copy record there is
+/// stale, and the translation it points at no longer stands for those bytes (issue 905).
+fn forget(dst: u32, len: u32) {
+    let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    copies.retain(|c| c.dst >= dst.wrapping_add(len) || dst >= c.dst.wrapping_add(c.len));
+}
+
+/// Whether any copy was ever recorded (note_copy's fast path skips the lock until then).
+static ANY_COPIES: AtomicBool = AtomicBool::new(false);
 
 impl Context {
     /// The translated address standing in for `pc`, when `pc` lies in copied code.
@@ -113,16 +125,16 @@ impl Context {
     #[inline]
     pub(crate) fn note_copy(&self, dst: u32, len: u32, src: u32) {
         let pages = CODE_PAGES.get_or_init(|| CodePages::new(self.funcs));
-        if pages.table == self.funcs.as_ptr() as usize && !pages.has_code(src) {
-            return;
-        }
-        if self
-            .funcs
-            .binary_search_by_key(&src, |(addr, _)| *addr)
-            .is_ok()
-        {
+        let code = !(pages.table == self.funcs.as_ptr() as usize && !pages.has_code(src))
+            && self
+                .funcs
+                .binary_search_by_key(&src, |(addr, _)| *addr)
+                .is_ok();
+        if code {
             log::info!("code at {src:#x} copied to {dst:#x} ({len} bytes)");
             record(dst, len, src);
+        } else if ANY_COPIES.load(Ordering::Relaxed) {
+            forget(dst, len);
         }
     }
 }
@@ -133,6 +145,19 @@ mod tests {
 
     fn f(_: &mut Context, pc: u32) -> u32 {
         pc
+    }
+
+    /// Issue 905: a rep movs of non-code over a recorded copy drops the record, so the stale
+    /// translation isn't run for the new bytes.
+    #[test]
+    fn non_code_copy_over_a_copy_forgets_it() {
+        let has = |a: u32| COPIES.lock().unwrap().iter().any(|c| c.dst == a);
+        record(0x7100_0000, 16, 0x401000);
+        record(0x7200_0000, 16, 0x401000);
+        let ctx = crate::test_context();
+        ctx.note_copy(0x7100_0004, 4, 0x1234);
+        assert!(!has(0x7100_0000), "overwritten: forgotten");
+        assert!(has(0x7200_0000), "elsewhere: kept");
     }
 
     #[test]
