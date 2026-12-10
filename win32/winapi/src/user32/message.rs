@@ -6,7 +6,7 @@ use runtime::{Cont, Context};
 use crate::{
     POINT, Ptr,
     dllexport::win32flags,
-    stub, trace,
+    trace,
     user32::{HACCEL, HWND, Window, char_for_key, message_vkey, state},
 };
 
@@ -730,10 +730,12 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     } else if let Some(wndproc) = wndclass {
         // (An unknown window goes to the registered class's procedure, as it did before: the
         // single-window path's window isn't in the table.) Its result is DispatchMessage's.
-        ctx.call_guest(
-            wndproc,
-            &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
-        )
+        in_window_proc(|| {
+            ctx.call_guest(
+                wndproc,
+                &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
+            )
+        })
     } else {
         log::warn!("DispatchMessage to {hwnd:#x}: no window and no window class: dropped");
         0
@@ -1147,9 +1149,11 @@ static THREAD_MESSAGE_POSTED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn read_thread_message(thread_id: u32) -> MSG {
     let take = || {
-        let mut queue = THREAD_MESSAGES.lock().unwrap();
-        let i = queue.iter().position(|(id, _)| *id == thread_id)?;
-        Some(queue.remove(i).1)
+        let mut queue = thread_messages();
+        match queue.iter().position(|(id, _)| *id == thread_id) {
+            Some(i) => Some(queue.remove(i).1),
+            None => take_thread_quit(&queue, thread_id, true),
+        }
     };
     // Deterministic turns (the test bots, gil.rs): the wait looks again at each turn.
     if crate::gil::deterministic() {
@@ -1158,23 +1162,33 @@ fn read_thread_message(thread_id: u32) -> MSG {
     // Other threads run while this one waits (crate::gil); the queue's lock is dropped before
     // this thread takes its turn back.
     crate::gil::blocking(|| {
-        let mut queue = THREAD_MESSAGES.lock().unwrap();
+        let mut queue = thread_messages();
         loop {
             if let Some(i) = queue.iter().position(|(id, _)| *id == thread_id) {
                 return queue.remove(i).1;
             }
-            queue = THREAD_MESSAGE_POSTED.wait(queue).unwrap();
+            if let Some(quit) = take_thread_quit(&queue, thread_id, true) {
+                return quit;
+            }
+            queue = THREAD_MESSAGE_POSTED
+                .wait(queue)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     })
 }
 
 /// A message posted to `thread_id` in the range (0, 0 = any), taken if `remove`; None if none.
 fn peek_thread_message(thread_id: u32, min: u32, max: u32, remove: bool) -> Option<MSG> {
-    let mut queue = THREAD_MESSAGES.lock().unwrap();
+    let mut queue = thread_messages();
     let in_range = |m: u32| (min == 0 && max == 0) || (min..=max).contains(&m);
-    let i = queue
+    let Some(i) = queue
         .iter()
-        .position(|(id, m)| *id == thread_id && in_range(m.message))?;
+        .position(|(id, m)| *id == thread_id && in_range(m.message))
+    else {
+        // Wine: server/queue.c get_message: the quit message only once no posted message is
+        // waiting, whatever the range (get_quit_message doesn't check it).
+        return take_thread_quit(&queue, thread_id, remove);
+    };
     Some(if remove {
         queue.remove(i).1
     } else {
@@ -1182,6 +1196,67 @@ fn peek_thread_message(thread_id: u32, min: u32, max: u32, remove: bool) -> Opti
     })
 }
 
+/// PostQuitMessage's pending WM_QUIT for threads other than the main one: (thread, exit code).
+/// Taken only with THREAD_MESSAGES held (the lock order), so a waiting reader can't miss it:
+/// take_thread_quit asks for that guard.
+static THREAD_QUIT: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+thread_local! {
+    /// How many window procedures this thread is running (in_window_proc).
+    static WNDPROC_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f`, a call of a window procedure: while it runs, the thread acts as the window's
+/// (PostQuitMessage).
+pub(crate) fn in_window_proc<R>(f: impl FnOnce() -> R) -> R {
+    struct Depth;
+    impl Drop for Depth {
+        fn drop(&mut self) {
+            WNDPROC_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    WNDPROC_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    let _depth = Depth;
+    f()
+}
+
+/// Whether this thread is running a window procedure (in_window_proc).
+fn in_window_procedure() -> bool {
+    WNDPROC_DEPTH.with(|d| d.get() != 0)
+}
+
+type ThreadMessages = std::sync::MutexGuard<'static, Vec<(u32, MSG)>>;
+
+/// THREAD_MESSAGES, locked (a poisoned lock is taken as it is).
+fn thread_messages() -> ThreadMessages {
+    THREAD_MESSAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `thread_id`'s pending WM_QUIT (PostQuitMessage on that thread), cleared if `remove`.
+/// `_posted`: THREAD_MESSAGES held (the lock order).
+fn take_thread_quit(_posted: &ThreadMessages, thread_id: u32, remove: bool) -> Option<MSG> {
+    let mut quit = THREAD_QUIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let i = quit.iter().position(|(id, _)| *id == thread_id)?;
+    let code = quit.get(i)?.1;
+    if remove {
+        quit.remove(i);
+    }
+    Some(MSG {
+        hwnd: HWND::null(),
+        message: WM::QUIT as u32,
+        wParam: code,
+        lParam: 0,
+        time: 0,
+        pt: POINT::default(),
+    })
+}
+
+/// Wine: dlls/user32/message.c PostThreadMessageA -> NtUserPostThreadMessage (the message in
+/// the thread's queue; its WM_QUIT is PostQuitMessage's, take_thread_quit).
 #[win32_derive::dllexport]
 pub fn PostThreadMessageA(
     _ctx: &mut Context,
@@ -1216,7 +1291,7 @@ pub fn PostThreadMessageA(
         pt: POINT::default(),
     };
     let depth = {
-        let mut queue = THREAD_MESSAGES.lock().unwrap();
+        let mut queue = thread_messages();
         queue.push((idThread, msg));
         queue.len()
     };
@@ -1261,28 +1336,133 @@ pub fn PostThreadMessageW(
     PostThreadMessageA(ctx, idThread, Msg, wParam, lParam)
 }
 
-#[win32_derive::dllexport(stub)]
+/// One accelerator of a table (RT_ACCELERATOR's ACCELTABLEENTRY: fFlags, wAnsi, wId, padding;
+/// 0x80 in fFlags marks the last one).
+fn accelerators(ctx: &Context, table: u32) -> Vec<(u16, u16, u16)> {
+    let mut out = Vec::new();
+    let mut at = table;
+    while table != 0 && out.len() < 0x1000 {
+        let Some(b) = crate::guest::bytes(&ctx.memory, at, 8) else { break };
+        let w = |i: usize| b.get(i..i.saturating_add(2)).and_then(|c| c.try_into().ok()).map_or(0, u16::from_le_bytes);
+        let (flags, key, cmd) = (w(0), w(2), w(4));
+        out.push((flags & 0x7f, key, cmd));
+        if flags & 0x80 != 0 {
+            break;
+        }
+        at = at.wrapping_add(8);
+    }
+    out
+}
+
+const FVIRTKEY: u16 = 0x01;
+const FSHIFT: u16 = 0x04;
+const FCONTROL: u16 = 0x08;
+const FALT: u16 = 0x10;
+
+/// TranslateAccelerator: a key message matching an accelerator of the table sends the window
+/// WM_COMMAND (wParam 0x10000 | id) and returns nonzero; anything else returns 0.
+/// The table is LoadAccelerators' resource. Wine: dlls/user32/menu.c TranslateAcceleratorA
+/// (WM_CHAR's character converted from ANSI) and dlls/win32u/menu.c NtUserTranslateAccelerator /
+/// translate_accelerator: the key must equal the entry's; a virtual-key entry needs exactly its
+/// Shift/Ctrl/Alt; a character entry matches WM_CHAR with its Alt state, or WM_KEYDOWN with Alt
+/// held (lParam bit 29) and not an extended key. There's no menu bar here, so no
+/// WM_INITMENU/WM_INITMENUPOPUP is sent and no menu item's state (nor capture or a disabled
+/// window, which Wine checks only for menu commands) holds the command back, reported.
+// provenance: wine-informed dlls/win32u/menu.c translate_accelerator, NtUserTranslateAccelerator
+fn translate_accelerator(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: u32, ansi: bool) -> i32 {
+    let Some(b) = crate::guest::bytes(&ctx.memory, msg, 16) else { return 0 };
+    let d = |i: usize| b.get(i..i.saturating_add(4)).and_then(|c| c.try_into().ok()).map_or(0, u32::from_le_bytes);
+    let (message, mut wparam, lparam) = (d(4), d(8), d(12));
+    const WM_KEYDOWN: u32 = 0x100;
+    const WM_CHAR: u32 = 0x102;
+    const WM_SYSKEYDOWN: u32 = 0x104;
+    const WM_SYSCHAR: u32 = 0x106;
+    if hwnd.is_null() || !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR) {
+        return 0;
+    }
+    let is_char = matches!(message, WM_CHAR | WM_SYSCHAR);
+    if is_char && ansi {
+        let ch = crate::kernel32::cp1252_to_unicode(wparam as u8);
+        wparam = u32::from(ch) | (wparam & 0xffff_0000);
+    }
+    let down = |ctx: &mut Context, vk: u32| super::GetKeyState(ctx, vk) as u16 & 0x8000 != 0;
+    let mut mask = 0;
+    if down(ctx, 0x11) {
+        mask |= FCONTROL;
+    }
+    if down(ctx, 0x12) {
+        mask |= FALT;
+    }
+    if down(ctx, 0x10) {
+        mask |= FSHIFT;
+    }
+    for (virt, key, cmd) in accelerators(ctx, table) {
+        if wparam != u32::from(key) {
+            continue;
+        }
+        let found = if is_char {
+            virt & FVIRTKEY == 0 && (mask & FALT) == (virt & FALT)
+        } else if virt & FVIRTKEY != 0 {
+            mask == virt & (FSHIFT | FCONTROL | FALT)
+        } else {
+            lparam & 0x0100_0000 == 0 && virt & FALT != 0 && lparam & 0x2000_0000 != 0
+        };
+        if !found {
+            continue;
+        }
+        // (Wine checks capture, a disabled window and the item's state only for a command found
+        // in the window's or system menu; there are no menus here, so it is always sent.)
+        crate::faked::faked!("user32", "TranslateAccelerator: no menu, no WM_INITMENU and no menu item state check");
+        const WM_COMMAND: u32 = 0x111;
+        super::send_message(ctx, hwnd.to_raw(), WM_COMMAND, 0x10000 | u32::from(cmd), 0);
+        return 1;
+    }
+    0
+}
+
+// Wine: dlls/user32/menu.c TranslateAcceleratorA (NtUserTranslateAccelerator)
+#[win32_derive::dllexport]
 pub fn TranslateAcceleratorA(
     ctx: &mut Context,
     hWnd: HWND,
     hAccTable: HACCEL,
     lpMsg: Ptr<MSG>,
 ) -> i32 {
-    TranslateAcceleratorW(ctx, hWnd, hAccTable, lpMsg)
+    translate_accelerator(ctx, hWnd, hAccTable, lpMsg.addr, true)
 }
 
-#[win32_derive::dllexport(stub)]
+// Wine: dlls/win32u/menu.c NtUserTranslateAccelerator
+#[win32_derive::dllexport]
 pub fn TranslateAcceleratorW(
-    _ctx: &mut Context,
-    _hWnd: HWND,
-    _hAccTable: HACCEL,
-    _lpMsg: Ptr<MSG>,
+    ctx: &mut Context,
+    hWnd: HWND,
+    hAccTable: HACCEL,
+    lpMsg: Ptr<MSG>,
 ) -> i32 {
-    stub!(0) // no translation
+    translate_accelerator(ctx, hWnd, hAccTable, lpMsg.addr, false)
 }
 
 #[win32_derive::dllexport]
-pub fn PostQuitMessage(_ctx: &mut Context, nExitCode: i32) {
+pub fn PostQuitMessage(ctx: &mut Context, nExitCode: i32) {
+    // Wine: server/queue.c post_quit_message: the quit flag is the calling thread's queue's
+    // (issue 1024: StarCraft's standard.snp ends its own thread's loop with it; that quit the
+    // main thread's loop, and the game).
+    // A window procedure runs here on the thread that sent its message, but on Windows it runs
+    // on the window's thread, and every window here is the main thread's
+    // (GetWindowThreadProcessId): a WM_DESTROY handler a worker's SendMessage or DestroyWindow
+    // ran quits the main thread's loop, as there.
+    if ctx.thread_id != MAIN_THREAD_ID && !in_window_procedure() {
+        let posted = thread_messages(); // (lock order: see THREAD_QUIT)
+        let mut quit = THREAD_QUIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        quit.retain(|(id, _)| *id != ctx.thread_id);
+        quit.push((ctx.thread_id, nExitCode as u32));
+        drop(quit);
+        drop(posted);
+        THREAD_MESSAGE_POSTED.notify_all();
+        return;
+    }
     let mut queue = state().message_queue.borrow_mut();
     queue.quit = Some(MSG {
         hwnd: HWND::null(),
