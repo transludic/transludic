@@ -4,6 +4,8 @@
 //! checks, a failed RegCreateKeyEx leaves *phkResult NULL, and RegQueryValueExA best-fits.
 
 use crate::advapi32::*;
+// Guest buffers above 64 KB: advapi32 refuses data pointers in the first 64 KB (ERROR_NOACCESS,
+// as Wine).
 use crate::test_util::{context_with, in_own_process};
 
 const HKCU: u32 = 0x8000_0001;
@@ -30,28 +32,28 @@ fn read_bytes(ctx: &runtime::Context, addr: u32, n: u32) -> Vec<u8> {
 
 /// HKCU\<sub> created through RegCreateKeyExW: its handle.
 fn create_w(ctx: &mut runtime::Context, sub: &str) -> u32 {
-    put_w(ctx, 0x2000, sub);
+    put_w(ctx, 0x1_2000, sub);
     assert_eq!(
-        RegCreateKeyExW(ctx, HKCU, 0x2000, 0, 0, 0, 0, 0, 0x2100, 0),
+        RegCreateKeyExW(ctx, HKCU, 0x1_2000, 0, 0, 0, 0, 0, 0x1_2100, 0),
         0
     );
-    ctx.memory.read::<u32>(0x2100)
+    ctx.memory.read::<u32>(0x1_2100)
 }
 
 /// RegQueryValueExW of `name`: its error code.
 fn query_w(ctx: &mut runtime::Context, key: u32, name: &str) -> u32 {
-    put_w(ctx, 0x5000, name);
-    ctx.memory.write::<u32>(0x5400, 64);
-    RegQueryValueExW(ctx, key, 0x5000, 0, 0x5404, 0x6000, 0x5400)
+    put_w(ctx, 0x1_5000, name);
+    ctx.memory.write::<u32>(0x1_5400, 64);
+    RegQueryValueExW(ctx, key, 0x1_5000, 0, 0x1_5404, 0x1_6000, 0x1_5400)
 }
 
-/// RegQueryValueExA of `name` (ANSI) into 0x6000: (error, *count).
+/// RegQueryValueExA of `name` (ANSI) into 0x1_6000: (error, *count).
 fn query_a(ctx: &mut runtime::Context, key: u32, name: &[u8]) -> (u32, u32) {
-    put(ctx, 0x5000, name);
-    put(ctx, 0x5000 + name.len() as u32, b"\0");
-    ctx.memory.write::<u32>(0x5400, 64);
-    let r = RegQueryValueExA(ctx, key, 0x5000, 0, 0x5404, 0x6000, 0x5400);
-    (r, ctx.memory.read(0x5400))
+    put(ctx, 0x1_5000, name);
+    put(ctx, 0x1_5000 + name.len() as u32, b"\0");
+    ctx.memory.write::<u32>(0x1_5400, 64);
+    let r = RegQueryValueExA(ctx, key, 0x1_5000, 0, 0x1_5404, 0x1_6000, 0x1_5400);
+    (r, ctx.memory.read(0x1_5400))
 }
 
 // provenance: clean (expected behaviour: RegSetValueEx's value reads back within the run as on
@@ -62,9 +64,9 @@ fn set_value_faked_is_soft() {
     in_own_process(concat!(module_path!(), "::set_value_faked_is_soft"), || {
         let mut ctx = context_with(0x4_0000);
         let key = create_w(&mut ctx, "Software\\Sweep3\\Soft");
-        put_w(&mut ctx, 0x2200, "V");
-        let n = put_w(&mut ctx, 0x2300, "x");
-        assert_eq!(RegSetValueExW(&mut ctx, key, 0x2200, 0, 1, 0x2300, n), 0);
+        put_w(&mut ctx, 0x1_2200, "V");
+        let n = put_w(&mut ctx, 0x1_2300, "x");
+        assert_eq!(RegSetValueExW(&mut ctx, key, 0x1_2200, 0, 1, 0x1_2300, n), 0);
         let kinds: Vec<&str> = crate::faked::snapshot()
             .iter()
             .filter(|(_, _, what, n)| what.starts_with("RegSetValueEx") && *n > 0)
@@ -85,11 +87,11 @@ fn undefined_cp1252_bytes_round_trip() {
         || {
             let mut ctx = context_with(0x4_0000);
             let key = create_w(&mut ctx, "Software\\Sweep3\\Bytes");
-            put(&mut ctx, 0x2200, b"V\0");
-            put(&mut ctx, 0x2300, b"\x81\x8d\x8f\x90\x9d\0");
-            assert_eq!(RegSetValueExA(&mut ctx, key, 0x2200, 0, 1, 0x2300, 6), 0);
+            put(&mut ctx, 0x1_2200, b"V\0");
+            put(&mut ctx, 0x1_2300, b"\x81\x8d\x8f\x90\x9d\0");
+            assert_eq!(RegSetValueExA(&mut ctx, key, 0x1_2200, 0, 1, 0x1_2300, 6), 0);
             assert_eq!(query_a(&mut ctx, key, b"V"), (0, 6));
-            assert_eq!(read_bytes(&ctx, 0x6000, 6), b"\x81\x8d\x8f\x90\x9d\0");
+            assert_eq!(read_bytes(&ctx, 0x1_6000, 6), b"\x81\x8d\x8f\x90\x9d\0");
         },
     );
 }
@@ -106,9 +108,9 @@ fn names_fold_per_unit_upcase() {
             let mut ctx = context_with(0x4_0000);
             let key = create_w(&mut ctx, "Software\\Sweep3\\Fold");
             for name in ["key", "\u{3a3}", "I"] {
-                put_w(&mut ctx, 0x2200, name);
-                let n = put_w(&mut ctx, 0x2300, "x");
-                assert_eq!(RegSetValueExW(&mut ctx, key, 0x2200, 0, 1, 0x2300, n), 0);
+                put_w(&mut ctx, 0x1_2200, name);
+                let n = put_w(&mut ctx, 0x1_2300, "x");
+                assert_eq!(RegSetValueExW(&mut ctx, key, 0x1_2200, 0, 1, 0x1_2300, n), 0);
             }
             assert_eq!(query_w(&mut ctx, key, "KEY"), 0);
             assert_eq!(query_w(&mut ctx, key, "\u{212a}ey"), 2);
@@ -134,7 +136,7 @@ fn open_w_name_at_the_end_of_memory() {
             }
             // Only that nothing panics: Wine faults in RtlInitUnicodeString here (a deliberate
             // difference: the host must not stop), so its result isn't Wine's.
-            let _ = RegOpenKeyExW(&mut ctx, HKCU, end - 8, 0, 0x2_0019, 0x2100);
+            let _ = RegOpenKeyExW(&mut ctx, HKCU, end - 8, 0, 0x2_0019, 0x1_2100);
         },
     );
 }
@@ -148,20 +150,20 @@ fn create_on_a_bad_key_clears_the_result() {
         concat!(module_path!(), "::create_on_a_bad_key_clears_the_result"),
         || {
             let mut ctx = context_with(0x4_0000);
-            put_w(&mut ctx, 0x2000, "Sub");
-            ctx.memory.write::<u32>(0x2100, 0xdead_beef);
+            put_w(&mut ctx, 0x1_2000, "Sub");
+            ctx.memory.write::<u32>(0x1_2100, 0xdead_beef);
             assert_eq!(
-                RegCreateKeyExW(&mut ctx, 0x1234, 0x2000, 0, 0, 0, 0, 0, 0x2100, 0),
+                RegCreateKeyExW(&mut ctx, 0x1234, 0x1_2000, 0, 0, 0, 0, 0, 0x1_2100, 0),
                 6
             );
-            assert_eq!(ctx.memory.read::<u32>(0x2100), 0);
+            assert_eq!(ctx.memory.read::<u32>(0x1_2100), 0);
             // A NULL key: ERROR_INVALID_HANDLE before anything is stored.
-            ctx.memory.write::<u32>(0x2100, 0xdead_beef);
+            ctx.memory.write::<u32>(0x1_2100, 0xdead_beef);
             assert_eq!(
-                RegCreateKeyExW(&mut ctx, 0, 0x2000, 0, 0, 0, 0, 0, 0x2100, 0),
+                RegCreateKeyExW(&mut ctx, 0, 0x1_2000, 0, 0, 0, 0, 0, 0x1_2100, 0),
                 6
             );
-            assert_eq!(ctx.memory.read::<u32>(0x2100), 0xdead_beef);
+            assert_eq!(ctx.memory.read::<u32>(0x1_2100), 0xdead_beef);
         },
     );
 }
@@ -174,10 +176,10 @@ fn query_a_best_fits() {
     in_own_process(concat!(module_path!(), "::query_a_best_fits"), || {
         let mut ctx = context_with(0x4_0000);
         let key = create_w(&mut ctx, "Software\\Sweep3\\BestFit");
-        put_w(&mut ctx, 0x2200, "City");
-        let n = put_w(&mut ctx, 0x2300, "\u{141}\u{f3}d\u{17a}");
-        assert_eq!(RegSetValueExW(&mut ctx, key, 0x2200, 0, 1, 0x2300, n), 0);
+        put_w(&mut ctx, 0x1_2200, "City");
+        let n = put_w(&mut ctx, 0x1_2300, "\u{141}\u{f3}d\u{17a}");
+        assert_eq!(RegSetValueExW(&mut ctx, key, 0x1_2200, 0, 1, 0x1_2300, n), 0);
         assert_eq!(query_a(&mut ctx, key, b"City"), (0, 5));
-        assert_eq!(read_bytes(&ctx, 0x6000, 5), b"L\xf3dz\0");
+        assert_eq!(read_bytes(&ctx, 0x1_6000, 5), b"L\xf3dz\0");
     });
 }
