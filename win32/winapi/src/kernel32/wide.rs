@@ -231,7 +231,33 @@ pub(crate) enum MoveError {
     Exists,
     /// The target is read-only.
     ReadOnly,
+    /// A directory on the source's way is missing (ERROR_PATH_NOT_FOUND).
+    PathNotFound,
     Io(std::io::Error),
+}
+
+/// Whether two existing host paths that differ only in case are one file: on a
+/// case-insensitive host (macOS, Windows) both spellings exist and name the same entry. The
+/// same directory (recursively) and a listing of it that doesn't have both names as separate
+/// entries (host-neutral; Wine compares the inode, server/fd.c 2893-2897).
+pub(super) fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(pa), Some(pb), Some(na), Some(nb)) =
+        (a.parent(), b.parent(), a.file_name(), b.file_name())
+    else {
+        return false;
+    };
+    let (na, nb) = (na.to_string_lossy(), nb.to_string_lossy());
+    if !na.eq_ignore_ascii_case(&nb) || !same_entry(pa, pb) {
+        return false;
+    }
+    let Ok(entries) = host::fs::read_dir(pa) else {
+        return false;
+    };
+    let has = |n: &str| entries.iter().any(|e| e.name == n);
+    !(has(&na) && has(&nb))
 }
 
 /// Rename guest file `from` to `to` (replacing an existing target only if `replace`), over
@@ -244,24 +270,32 @@ pub(crate) fn move_guest(
     to: &str,
     replace: bool,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf), MoveError> {
-    let (src, dst) = (super::file::resolve_site(from), super::file::resolve_site(to));
+    let (src, dst) = (
+        super::file::resolve_site(from),
+        super::file::resolve_site(to),
+    );
     // A rename onto itself (the same name, or one differing only in case: the resolver folds
     // case) succeeds and changes nothing, with or without replace (Wine: server/fd.c
     // 2893-2897, the same inode).
     // (Compared folded: resolve_real matches case only for names the real tree has, and an
     // overlay-only file's two spellings are two real paths. Two real files that both exist
     // and differ only in case, on a case-sensitive host, are two files: not folded.)
+    // When both spellings exist: one file on a case-insensitive host, two on a case-sensitive
+    // one (same_entry decides, never the spelling alone).
     let same = src.real == dst.real
         || (src
             .real
             .to_string_lossy()
             .eq_ignore_ascii_case(&dst.real.to_string_lossy())
-            && !(host::fs::exists(&src.real) && host::fs::exists(&dst.real)));
+            && (!(host::fs::exists(&src.real) && host::fs::exists(&dst.real))
+                || same_entry(&src.real, &dst.real)));
     if same {
         let seen = resolve_path(from);
         // A missing (or deleted) source is ERROR_FILE_NOT_FOUND all the same.
         if !host::fs::exists(&seen) {
-            return Err(MoveError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)));
+            return Err(MoveError::Io(std::io::Error::from(
+                std::io::ErrorKind::NotFound,
+            )));
         }
         return Ok((seen.clone(), seen));
     }
@@ -269,7 +303,17 @@ pub(crate) fn move_guest(
     // (or deleted) source is ERROR_FILE_NOT_FOUND, with or without replace, the target left
     // alone (Wine: kernelbase/file.c MoveFileWithProgressW opens the source first).
     if !host::fs::exists(&resolve_path(from)) {
-        return Err(MoveError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        // A missing directory on the way: ERROR_PATH_NOT_FOUND (the merged view's directories).
+        if src
+            .real
+            .parent()
+            .is_some_and(|d| !super::file::is_merged_dir(d))
+        {
+            return Err(MoveError::PathNotFound);
+        }
+        return Err(MoveError::Io(std::io::Error::from(
+            std::io::ErrorKind::NotFound,
+        )));
     }
     // What the program sees at the target: the overlay's copy or a redirect's substitute,
     // and the real file even when a redirect names a substitute that doesn't exist.
@@ -732,6 +776,10 @@ fn move_file(from: &str, to: &str, replace: bool) -> bool {
         }
         Err(MoveError::ReadOnly) => {
             set_last_error(5); // ERROR_ACCESS_DENIED
+            false
+        }
+        Err(MoveError::PathNotFound) => {
+            set_last_error(3); // ERROR_PATH_NOT_FOUND
             false
         }
         Err(MoveError::Io(e)) => ok_or_error(Err::<(), _>(e), "MoveFile", from),

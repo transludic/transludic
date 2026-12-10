@@ -1213,6 +1213,11 @@ pub fn rename(ctx: &mut Context, from: u32, to: u32) -> i32 {
             set_errno(ctx, super::EACCES);
             -1
         }
+        Err(kernel32::MoveError::PathNotFound) => {
+            // ERROR_PATH_NOT_FOUND: ENOENT, as msvcrt's _dosmaperr maps it.
+            super::path::set_oserr(ctx, 3);
+            -1
+        }
         Err(kernel32::MoveError::Io(e)) => {
             set_errno(ctx, io_errno(&e));
             -1
