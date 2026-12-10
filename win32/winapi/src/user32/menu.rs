@@ -709,6 +709,17 @@ pub fn DrawMenuBar(ctx: &mut Context, hWnd: HWND) -> bool {
     true
 }
 
+/// The default check mark's size: MAKELONG(SM_CXMENUCHECK, SM_CYMENUCHECK). Wine:
+/// dlls/user32/menu.c GetMenuCheckMarkDimensions.
+#[win32_derive::dllexport]
+pub fn GetMenuCheckMarkDimensions(ctx: &mut Context) -> u32 {
+    const SM_CXMENUCHECK: u32 = 71;
+    const SM_CYMENUCHECK: u32 = 72;
+    let cx = super::GetSystemMetrics(ctx, SM_CXMENUCHECK) as u32 & 0xffff;
+    let cy = super::GetSystemMetrics(ctx, SM_CYMENUCHECK) as u32 & 0xffff;
+    cx | (cy << 16)
+}
+
 /// GetMenuItemRect: menus aren't laid out or drawn here, so an item has no rect: FALSE
 /// (faked: Wine's dlls/win32u/menu.c NtUserGetMenuItemRect gives its place on the screen).
 #[win32_derive::dllexport]

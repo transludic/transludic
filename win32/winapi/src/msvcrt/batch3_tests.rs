@@ -417,7 +417,14 @@ fn environment_time_version_threads() {
             ctx.memory.write::<i32>(C, -1);
             set_errno0(&mut ctx);
             let wc = _wctime(&mut ctx, C);
-            wine(&format!("_wctime(-1)={wc:08X} errno={}", errno(&mut ctx)));
+            // msvcrt.dll sets no errno here: _wctime is ctime widened, and Microsoft's 6.00's
+            // ctime(-1) leaves errno alone (probes/msvcrt_time.native.txt; issue 0794). Wine's
+            // errno 22 (msvcrt_batch3.wine.txt) is not followed.
+            assert_eq!(wc, 0);
+            super::tests::wine_in(
+                include_str!("probes/msvcrt_time.native.txt"),
+                &format!("ctime(-1)=NULL errno={}", errno(&mut ctx)),
+            );
 
             let info = D;
             ctx.memory.write::<u32>(info, 148);

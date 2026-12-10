@@ -321,7 +321,7 @@ pub fn _waccess(ctx: &mut Context, path: u32, mode: i32) -> i32 {
 // Microsoft's d3dx9_27 imports it.
 #[win32_derive::dllexport(cdecl)]
 pub fn _tempnam(ctx: &mut Context, dir: u32, prefix: u32) -> u32 {
-    let tmp = super::startup::getenv_bytes(ctx, b"TMP");
+    let tmp = super::environ::getenv_bytes(ctx, b"TMP");
     let tmp = if tmp == 0 {
         kernel32::temp_dir().to_string()
     } else {
