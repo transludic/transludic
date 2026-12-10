@@ -8309,6 +8309,8 @@ mod edge_tests_surface_copy;
 #[cfg(test)]
 mod format_check_tests;
 #[cfg(test)]
+mod glsl_stage_uniform_tests;
+#[cfg(test)]
 mod pipeline_depth_tests;
 #[cfg(test)]
 mod shader_arity_tests;

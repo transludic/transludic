@@ -2697,8 +2697,9 @@ impl Backend {
                     .collect();
                 self.set(key, "pc", 3, &c);
                 let ci: Vec<u32> = st.ps_const_i.iter().flatten().map(|&v| v as u32).collect();
-                self.set(key, "vi", 7, &ci);
-                self.set(key, "vb", 4, &st.ps_const_b);
+                // The pixel stage's own names (glsl.rs Gen::int_bool; issue 1055).
+                self.set(key, "pi", 7, &ci);
+                self.set(key, "pb", 4, &st.ps_const_b);
             }
         }
     }
