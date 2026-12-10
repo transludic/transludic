@@ -2,7 +2,7 @@
 
 ## Project layout
 
-- tc/: the translator ("theseus compiler", from the project Utsushi began as), exe to Rust generator
+- tc/: the translator ("theseus compiler", from the project Transludic began as), exe to Rust generator
 - out/: (mostly) generated exe code for a few test executables, the output of tc
 - runtime/: runtime x86 support for the generated programs
 - web/: web hosting implementation for running wasm output
@@ -14,7 +14,7 @@
 - host/: the host environment (SDL or web), used by winapi and DOS
 - envvar/: configuration variables, read as `UTSUSHI_X` first and then the old name `THESEUS_X`
 
-The two halves of Utsushi are:
+The two halves of Transludic are:
 
 1. The `tc` compiler uses the PE loader to load a `.exe` file and generate
    source code under `out/`.
@@ -24,8 +24,9 @@ The two halves of Utsushi are:
 ## Configuration variables
 
 Runs are configured with environment variables (natively) or `?env.` page parameters (on the
-web), e.g. `THESEUS_TRACE` or `THESEUS_CMDLINE`. The project is now Utsushi, so each can also be
-given with the new prefix, `UTSUSHI_TRACE`; when both are set, the new name wins, even if empty.
+web), e.g. `THESEUS_TRACE` or `THESEUS_CMDLINE`. The project was later named Utsushi (now
+Transludic), so each can also be given with the prefix `UTSUSHI_`, e.g. `UTSUSHI_TRACE`; when both
+are set, the `UTSUSHI_` name wins, even if empty.
 Code reads them through `host::env_var` or `envvar::var`, naming the old key so that a grep for
 it finds every reader; the page passes either spelling to the program (web/envname.ts). Output
 markers such as `THESEUS_FAIL` lines keep their names, since tools parse them.
