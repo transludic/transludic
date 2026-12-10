@@ -244,8 +244,11 @@ fn copy_menu_name(ctx: &mut Context, name: u32, wide: bool) -> u32 {
     };
     bytes.extend_from_slice(if wide { &[0, 0] } else { &[0] });
     let Ok(len) = u32::try_from(bytes.len()) else { return 0 };
-    let copy = crate::kernel32::lock().process_heap.alloc(&mut ctx.memory, len);
-    if copy == 0 || !crate::guest::write_bytes(&mut ctx.memory, copy, &bytes) {
+    // (A full heap: no menu name, as an unreadable one.)
+    let Some(copy) = crate::kernel32::lock().process_heap.try_alloc(&mut ctx.memory, len) else {
+        return 0;
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, copy, &bytes) {
         return 0;
     }
     copy
