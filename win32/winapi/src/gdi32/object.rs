@@ -218,6 +218,7 @@ pub(crate) fn default_bitmap() -> HGDIOBJ {
             pixels: 0,
             bgrx: false,
             masks: crate::bitmap_format::MASKS_555,
+            bitfields: false,
             dib: false,
         };
         let h = gdi32::lock().new_bitmap_handle(bitmap).0;
