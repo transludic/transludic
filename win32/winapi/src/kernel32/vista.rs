@@ -729,10 +729,10 @@ pub fn GetTempPathW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr<u16>) -
     let (bytes, ret): (Vec<u8>, u32) = if nBufferLength >= need {
         let total = nBufferLength.min(32767).max(need) as usize;
         let mut b: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-        b.resize(total * 2, 0);
+        b.resize(total.saturating_mul(2), 0);
         (b, len)
     } else {
-        (vec![0; nBufferLength as usize * 2], need)
+        (vec![0; (nBufferLength as usize).saturating_mul(2)], need)
     };
     if !bytes.is_empty() && !crate::guest::write_bytes(&mut ctx.memory, lpBuffer.addr, &bytes) {
         crate::guest::bad_pointer("GetTempPathW", lpBuffer.addr);

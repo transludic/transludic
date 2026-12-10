@@ -117,9 +117,7 @@ pub fn FileTimeToSystemTime(
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     };
-    let ms_total = ft
-        .div_euclid(10_000)
-        .saturating_sub(UNIX_EPOCH_FILETIME / 10_000);
+    let ms_total = ft.div_euclid(10_000).saturating_sub(UNIX_EPOCH_MS);
     let secs = ms_total.div_euclid(1000);
     let days = secs.div_euclid(86400);
     let (y, m, d) = civil_from_days(days);
@@ -131,9 +129,9 @@ pub fn FileTimeToSystemTime(
         m,
         dow,
         d,
-        rem / 3600,
-        rem / 60 % 60,
-        rem % 60,
+        rem.wrapping_div(3600),
+        rem.wrapping_div(60).wrapping_rem(60),
+        rem.wrapping_rem(60),
         ms_total.rem_euclid(1000),
     ];
     let bytes: Vec<u8> = fields
@@ -177,6 +175,8 @@ pub fn QueryPerformanceFrequency(ctx: &mut Context, lpFrequency: crate::Ptr<u64>
 
 /// FILETIME units (100 ns) from 1601-01-01 to 1970-01-01.
 const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
+/// The same, in milliseconds.
+const UNIX_EPOCH_MS: i64 = 11_644_473_600_000;
 
 // provenance-begin: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") civil_from_days, days_from_civil (LicenseRef-PublicDomain)
 /// (year, month, day) for days since 1970-01-01 (Howard Hinnant's civil_from_days).

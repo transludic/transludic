@@ -83,7 +83,7 @@ pub(super) fn verify(ver: &OsVersion, info: &Wanted, type_mask: u32, cond: u64) 
     if type_mask == 0 || cond == 0 {
         return Err(ERROR_BAD_ARGUMENTS);
     }
-    let field = |shift: u32| (cond >> (3 * shift) & 7) as u8;
+    let field = |shift: u32| (cond.wrapping_shr(shift.wrapping_mul(3)) & 7) as u8;
     let mismatch = Err(ERROR_OLD_WIN_VERSION);
     if type_mask & VER_PRODUCT_TYPE != 0
         && !compare(ver.product as u32, info.product as u32, field(7))
