@@ -218,9 +218,11 @@ pub fn has_audio_timers() -> bool {
 
 /// Run the callbacks of timers that are due. Called where the program waits for or polls its
 /// messages, so callbacks run between its tasks as they would beside them on another thread.
-pub fn run_timers(ctx: &mut Context) {
+/// False if this thread couldn't run them (inside a callback, or another thread's pass holds
+/// them).
+pub fn run_timers(ctx: &mut Context) -> bool {
     let now = host::host().time();
-    run(ctx, |t| now.wrapping_sub(t.next) as i32 >= 0, now);
+    run(ctx, |t| now.wrapping_sub(t.next) as i32 >= 0, now)
 }
 
 /// Milliseconds from `now` until the next timer is due (0 if one is due), if any timer is set
@@ -287,13 +289,14 @@ pub fn thread_exiting(thread_id: u32) {
     let _ = RUNNING.compare_exchange(thread_id.max(1), 0, Ordering::AcqRel, Ordering::Relaxed);
 }
 
-fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
+/// False if the timers couldn't be run here (see run_timers).
+fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
     if in_timer() {
-        return; // no nesting: a callback that pumps messages doesn't run timers again
+        return false; // no nesting: a callback that pumps messages doesn't run timers again
     }
     // Nor beside another thread's pass (see RUNNING).
     let Some(_pass) = Pass::take(ctx.thread_id.max(1)) else {
-        return;
+        return false;
     };
     // The due timers' ids. One-shot timers stay in the list until just before their call, so
     // a callback earlier in this pass can still kill them (timeKillEvent), as it can kill a
@@ -371,6 +374,7 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
             publish(&state.timers);
         }
     }
+    true
 }
 
 /// timeGetDevCaps: TIMECAPS {wPeriodMin, wPeriodMax} in ms.

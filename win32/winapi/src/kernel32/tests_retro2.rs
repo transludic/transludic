@@ -91,15 +91,15 @@ fn private_profile_string_stays_inside_the_buffer() {
     );
 }
 
-// provenance: clean (expected behaviour: Microsoft's DuplicateHandle docs, "the duplicate
-// handle refers to the same object... the object is not destroyed until each handle is
-// closed"; FindClose closes one handle)
-/// A search duplicated with DuplicateHandle survives FindClose of one of its handles; the second
-/// FindClose ends it, and a third fails.
+// provenance: clean (expected values: Wine 12 dlls/kernelbase/file.c FindFirstFileExW returns a
+// heap pointer, not a kernel handle (FindClose checks FIND_FIRST_MAGIC), so NtDuplicateObject
+// refuses it: ERROR_INVALID_HANDLE)
+/// DuplicateHandle of a search handle fails with ERROR_INVALID_HANDLE; the search goes on and
+/// one FindClose ends it, a second fails.
 #[test]
-fn find_close_counts_duplicates() {
+fn search_handles_are_not_duplicated() {
     in_own_process(
-        concat!(module_path!(), "::find_close_counts_duplicates"),
+        concat!(module_path!(), "::search_handles_are_not_duplicated"),
         || {
             let mut ctx = context();
             let dir = own_dir("dupfind");
@@ -110,7 +110,8 @@ fn find_close_counts_duplicates() {
             put_a(&mut ctx, 0x2000, b"*.txt\0");
             let find = FindFirstFileA(&mut ctx, Ptr::new(0x2000), Ptr::new(0x4000));
             assert!(!find.is_invalid());
-            assert!(DuplicateHandle(
+            set_last_error(0xdeadbeef);
+            assert!(!DuplicateHandle(
                 &mut ctx,
                 me,
                 find.to_raw(),
@@ -120,8 +121,7 @@ fn find_close_counts_duplicates() {
                 false,
                 2
             ));
-            assert!(FindClose(&mut ctx, find));
-            // The duplicate still searches.
+            assert_eq!(last_error(), 6);
             assert!(FindNextFileA(&mut ctx, find, Ptr::new(0x4000)));
             assert!(FindClose(&mut ctx, find));
             set_last_error(0xdeadbeef);
@@ -256,6 +256,81 @@ fn find_cd_root_reached_relatively() {
             let up = names("..\\*");
             assert!(up.iter().any(|n| n == "disc.txt"), "{up:?}");
             assert!(!up.iter().any(|n| n == "." || n == ".."), "{up:?}");
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: "\" is the root of the current directory's drive
+// (Microsoft's "Naming Files, Paths, and Namespaces"); a drive's root has no parent and lists no
+// "." or "..")
+/// With the current directory on the CD-ROM (D:\DATA), "\*" lists D:\; from D:\, "..\*" and
+/// "D:\..\*" stay at D:\ (no "." or "..", not C:'s files).
+#[test]
+fn cd_root_is_its_drives_root() {
+    in_own_process(
+        concat!(module_path!(), "::cd_root_is_its_drives_root"),
+        || {
+            let mut ctx = context();
+            roots_tree("cdfloor");
+            cd(&mut ctx, b"D:\\DATA\0");
+            let slash = names("\\*");
+            assert!(slash.iter().any(|n| n == "disc.txt"), "{slash:?}");
+            assert!(
+                !slash
+                    .iter()
+                    .any(|n| n == "top.txt" || n == "." || n == ".."),
+                "{slash:?}"
+            );
+            cd(&mut ctx, b"D:\\\0");
+            for p in ["..\\*", "D:\\..\\*"] {
+                let up = names(p);
+                assert!(up.iter().any(|n| n == "disc.txt"), "{p}: {up:?}");
+                assert!(
+                    !up.iter().any(|n| n == "top.txt" || n == "." || n == ".."),
+                    "{p}: {up:?}"
+                );
+            }
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: C:\ is the install directory, never a drive's root on
+// Windows, so a relative listing of it keeps "." and "..")
+/// A CD-ROM whose directory is C:'s root itself (THESEUS_CDROM dir ".") doesn't make relative
+/// listings of C:\ lose "." and "..".
+#[test]
+fn cd_at_the_c_root_keeps_c_listings() {
+    in_own_process(
+        concat!(module_path!(), "::cd_at_the_c_root_keeps_c_listings"),
+        || {
+            let _ctx = context();
+            let dir = own_dir("cddot");
+            std::fs::write(dir.join("top.txt"), b"t").unwrap();
+            // SAFETY: this child process runs only this test, on one thread, before the first
+            // read of THESEUS_CDROM.
+            unsafe { std::env::set_var("THESEUS_CDROM", "D,CD1,.") };
+            init_state(0x40_0000, 0..0);
+            let here = names("*.*");
+            assert_eq!(&here[..2], [".", ".."], "{here:?}");
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: Windows runs winmm timer callbacks on one timer
+// thread, one at a time, so a second thread can't run them while one does)
+/// run_timers says whether this thread ran the due timers: not while another thread's pass
+/// holds them (Sleep(INFINITE) then sleeps a millisecond instead of spinning), yes otherwise.
+#[test]
+fn run_timers_reports_a_held_pass() {
+    in_own_process(
+        concat!(module_path!(), "::run_timers_reports_a_held_pass"),
+        || {
+            let mut ctx = context();
+            crate::winmm::hold_pass_with_a_due_timer(99, crate::test_util::CALLBACK_A);
+            assert!(!crate::winmm::run_timers(&mut ctx));
+            crate::winmm::thread_exiting(99);
+            // The pass free: this thread runs the due timer (CALLBACK_A).
+            assert!(crate::winmm::run_timers(&mut ctx));
         },
     );
 }
