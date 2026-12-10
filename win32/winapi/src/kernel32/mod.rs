@@ -3,6 +3,8 @@ mod change;
 mod comm;
 mod console;
 mod console_wine;
+mod cp1252_bestfit;
+pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
 mod datetime_format;
 #[cfg(test)]
 mod datetime_format_tests;
@@ -88,6 +90,12 @@ mod locale_tests;
 mod tests_ini_mapping;
 #[cfg(test)]
 mod tests_push25;
+#[cfg(test)]
+mod tests_sweep;
+#[cfg(test)]
+mod tests_sweep2;
+#[cfg(test)]
+mod tests_sweep3;
 #[cfg(test)]
 mod tests_tlj_review;
 #[cfg(test)]

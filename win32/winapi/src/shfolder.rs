@@ -38,7 +38,7 @@ mod tests {
 
     /// The same answers as shell32's: CSIDL_PERSONAL and CSIDL_APPDATA (without
     /// CSIDL_FLAG_CREATE, so nothing is created on the host), and an unknown folder's
-    /// HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND).
+    /// E_INVALIDARG (Wine 12: "csidl 0x7f: hr 0x80070057", tools/wineprobe/shfolder_csidl.wine.txt).
     #[test]
     fn forwards_to_shell32() {
         let mut ctx = crate::test_util::context();
@@ -58,11 +58,11 @@ mod tests {
         }
         assert_eq!(
             SHGetFolderPathA(&mut ctx, 0, 0x7f, 0, 0, 0x2000),
-            0x80070002
+            0x80070057
         );
         assert_eq!(
             SHGetFolderPathW(&mut ctx, 0, 0x7f, 0, 0, 0x2000),
-            0x80070002
+            0x80070057
         );
     }
 }

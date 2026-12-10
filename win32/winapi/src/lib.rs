@@ -231,6 +231,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // CoCreateInstance (layouts opt in with "dynamic dsound"; see dsound::new_object).
     ("dsound", dsound::IDirectSound::EXPORTS),
     ("dsound", dsound::IDirectSoundBuffer::EXPORTS),
+    // Found with GetProcAddress (Bink's binkw32 asks for DirectSoundCreate), last so the
+    // methods' numbering stays.
+    ("dsound", &["DirectSoundCreate"]),
     // DirectDraw's COM methods (see com::new_object), for programs that import ddraw.
     ("ddraw", ddraw::IDirectDraw::EXPORTS),
     ("ddraw", ddraw::IDirectDrawSurface::EXPORTS),
