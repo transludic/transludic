@@ -51,6 +51,7 @@ pub mod d3dx9_27;
 mod data_imports;
 pub mod ddraw;
 pub mod dinput;
+pub mod dinput7;
 pub mod dinput8;
 mod dllexport;
 pub mod dplayx;
@@ -361,6 +362,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("ddraw", ddraw::IDirectDrawGammaControl::EXPORTS),
     ("ddraw", &["DirectDrawCreateClipper"]),
     ("ddraw", &["GetSurfaceFromDC"]),
+    // IDirectInput7 (dinput7.rs; DirectInputCreateEx's object), under the opt-in pseudo-DLL
+    // "dinput7" ("dynamic dinput7"), last, so no program's builtins renumber.
+    ("dinput7", dinput7::IDirectInput7::EXPORTS),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from

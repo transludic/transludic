@@ -227,6 +227,9 @@ pub struct State {
     /// DirectInput 8 objects handed out for DirectInputCreateA (DirectInput 3 to 7): their
     /// devices report the older device types, as Wine's dinput does for a version below 0x800.
     pub legacy: std::collections::HashSet<u32>,
+    /// IDirectInput7 objects (dinput7.rs) to the version their Initialize set (DirectInputCreateEx
+    /// initializes them; Wine's dinput->dwVersion).
+    pub di7_versions: HashMap<u32, u32>,
 }
 
 impl Device {
@@ -1349,6 +1352,21 @@ pub mod IDirectInputDevice {
         log::trace!("IDirectInputDevice::SendDeviceData({this:#x})");
         DI_OK
     }
+}
+
+/// HRESULT (HINSTANCE hinst; DWORD dwVersion; REFIID riidltf; LPVOID *ppvOut; LPUNKNOWN punkOuter):
+/// an IDirectInput7 object (dinput7.rs), for IDirectInputA/W, 2A/W and 7A/W.
+// Wine: dlls/dinput/dinput.c DirectInputCreateEx
+#[win32_derive::dllexport]
+pub fn DirectInputCreateEx(
+    ctx: &mut Context,
+    hinst: u32,
+    dwVersion: u32,
+    riidltf: u32,
+    ppvOut: u32,
+    punkOuter: u32,
+) -> u32 {
+    crate::dinput7::create_ex(ctx, hinst, dwVersion, riidltf, ppvOut, punkOuter)
 }
 
 #[cfg(test)]
