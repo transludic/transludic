@@ -56,8 +56,9 @@ pub struct PipelineKey {
     pub blend: Option<Blend>,
     /// D3DCULL: 1 none, 2 clockwise, 3 counterclockwise.
     pub cull: u32,
-    /// D3DRS_COLORWRITEENABLE's four bits.
-    pub color_mask: u8,
+    /// The colour write masks, four bits per render target: D3DRS_COLORWRITEENABLE (bits 0-3),
+    /// then COLORWRITEENABLE1-3 (D3DPMISCCAPS_INDEPENDENTWRITEMASKS).
+    pub color_mask: u16,
     /// None: the stencil test is off (or there is no depth-stencil surface).
     pub stencil: Option<Stencil>,
     /// The depth bias; None when it and its slope are 0.
@@ -93,6 +94,7 @@ pub struct ViewKey {
     pub scissor: Option<[i32; 4]>,
 }
 
+// provenance: wine-informed dlls/wined3d/stateblock.c wined3d_device_apply_stateblock
 pub fn pipeline_key(st: &State) -> PipelineKey {
     let r = &st.render_states;
     let has_depth = st.depth_stencil != 0;
@@ -169,7 +171,16 @@ pub fn pipeline_key(st: &State) -> PipelineKey {
         depth,
         blend,
         cull: r[rs::CULLMODE],
-        color_mask: (r[rs::COLORWRITEENABLE] & 15) as u8,
+        // Wine: dlls/wined3d/stateblock.c wined3d_device_apply_stateblock (desc.rt[i].writemask)
+        color_mask: [
+            rs::COLORWRITEENABLE,
+            rs::COLORWRITEENABLE1,
+            rs::COLORWRITEENABLE2,
+            rs::COLORWRITEENABLE3,
+        ]
+        .iter()
+        .enumerate()
+        .fold(0u16, |m, (i, &k)| m | ((r[k] & 15) as u16) << (4 * i)),
         stencil,
         bias: (nonzero(bias) || nonzero(slope)).then_some(DepthBias {
             bias,

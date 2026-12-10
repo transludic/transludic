@@ -26,6 +26,8 @@ mod batch7_tests;
 #[cfg(test)]
 mod finite_tests;
 #[cfg(test)]
+mod d3dx_imports_tests;
+#[cfg(test)]
 mod batch8_tests;
 #[cfg(test)]
 mod batch9_tests;

@@ -141,7 +141,7 @@ pub fn lookup_export(dll: &str, func: &str) -> Option<u32> {
 /// DLL), its file in the system directory, where Windows keeps its own DLLs.
 // Wine: dlls/kernelbase/loader.c GetModuleFileNameW (the loader's path of the module; builtins
 // are in system32)
-fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, str>> {
+pub(super) fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, str>> {
     let base = if hModule == 0 {
         lock().image_base
     } else {
@@ -479,12 +479,25 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         } else {
             ERROR_MOD_NOT_FOUND
         });
-        if let Some(module) = dll.as_deref() {
-            note_refused(module, &name);
+        match dll.as_deref() {
+            // A builtin module without the export: a soft faked site ("missing-export": never
+            // a strict-mode failure, as the CRT's FlsAlloc probe and GL loaders' probes expect
+            // NULL and go on), made once per name per process, so a name probed every frame
+            // makes one site and one telemetry report.
+            // A REFUSED_PROCS name in its own module has its own static site instead.
+            Some(module) => {
+                if !note_refused(module, &name) && first_miss(module, &name) {
+                    crate::faked::hit_dyn(
+                        "missing-export",
+                        "kernel32",
+                        &format!("GetProcAddress({module}, {name}): no such builtin export, NULL"),
+                    );
+                }
+            }
+            None => warn_once(format!(
+                "GetProcAddress({hModule:#x}, {name}): not a module, returning null"
+            )),
         }
-        warn_once(format!(
-            "GetProcAddress({hModule:#x}, {name}): not supported, returning null"
-        ));
     }
     addr
 }
@@ -495,16 +508,21 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
 /// as imports, which a dynamic export would change). The answer is NULL with
 /// ERROR_PROC_NOT_FOUND, logged as faked. tools/import_gate.py reads this list: a name here
 /// that a #[test] names is a tested refusal, not a missing function.
-pub const REFUSED_PROCS: &[&str] = &["DirectDrawCreate", "DirectDrawEnumerateA", "DirectInputCreateA"];
+pub const REFUSED_PROCS: &[&str] = &[
+    "DirectDrawCreate",
+    "DirectDrawEnumerateA",
+    "DirectInputCreateA",
+];
 
 /// Log a lookup of a REFUSED_PROCS name in its own builtin module (ddraw's DirectDraw
 /// factories, dinput's DirectInputCreateA) that found nothing: one soft site per name
 /// ("missing-export": the program checks for NULL and goes on, so strict mode doesn't fail
-/// it): every lookup is counted on that site, the first one logged. A guest PE module, a handle that isn't a module, or
+/// it): every lookup is counted on that site, the first one logged. Returns whether the lookup
+/// was such a refusal (GetProcAddress's generic missing-export site is skipped then). A guest PE module, a handle that isn't a module, or
 /// another module asking for these names isn't this refusal.
-pub fn note_refused(module: &str, name: &str) {
+pub fn note_refused(module: &str, name: &str) -> bool {
     if !REFUSED_PROCS.contains(&name) {
-        return;
+        return false;
     }
     let module = module.to_ascii_lowercase();
     let module = module.strip_suffix(".dll").unwrap_or(&module);
@@ -524,8 +542,9 @@ pub fn note_refused(module: &str, name: &str) {
             "kernel32",
             "GetProcAddress(dinput, DirectInputCreateA) where the layout has no dynamic dinput exports: NULL (the program does without it)"
         ),
-        _ => {}
+        _ => return false,
     }
+    true
 }
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -625,11 +644,15 @@ mod lookup_tests {
                 };
                 assert!(ddraw != 0 && dinput != 0 && dsound != 0);
                 let site = |name: &str| {
-                    crate::faked::snapshot().into_iter().find(|(_, area, what, _)| {
-                        *area == "kernel32"
-                            && what.starts_with("GetProcAddress(")
-                            && what.contains(&format!(", {name})"))
-                    })
+                    crate::faked::snapshot()
+                        .into_iter()
+                        .find(|(_, area, what, _)| {
+                            // The refusal's own site, not the generic missing-export one main logs
+                            // for any builtin module's miss (dsound's here).
+                            *area == "kernel32"
+                                && what.starts_with("GetProcAddress(")
+                                && what.contains(&format!(", {name}) where the layout"))
+                        })
                 };
                 let cases = [
                     (ddraw, "DirectDrawCreate"),
@@ -821,4 +844,27 @@ mod trim_tests {
         assert_eq!(super::trim_trailing_spaces("   "), " ");
         assert_eq!(super::trim_trailing_spaces(""), "");
     }
+}
+
+/// The most module/name misses reported (an ordinal scan probes tens of thousands of names:
+/// each would leak a site and a telemetry report).
+const MISS_SITES: usize = 512;
+
+/// True the first time `name` misses in builtin `module` (GetProcAddress), false after, and
+/// false once MISS_SITES pairs were reported (that cap itself logged once).
+fn first_miss(module: &str, name: &str) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, String)>>> =
+        std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.iter().any(|(m, n)| m == module && n == name) {
+        return false;
+    }
+    if seen.len() >= MISS_SITES {
+        warn_once(format!(
+            "GetProcAddress: more than {MISS_SITES} builtin exports missing; no more sites"
+        ));
+        return false;
+    }
+    seen.insert((module.to_string(), name.to_string()))
 }

@@ -924,7 +924,9 @@ fn guest_str(ctx: &mut Context, at: u32, s: &str) -> u32 {
 fn seq_setup(ctx: &mut Context, n: usize, setup: &J, base: &std::path::Path) -> Option<u32> {
     let dir = base.join(format!("s{n}"));
     std::fs::create_dir_all(&dir).ok()?;
-    host::fs::set_current_dir(&dir).ok()?;
+    // Through kernel32, so a sequence's relative paths use it even after an earlier one's
+    // SetCurrentDirectory set kernel32's current directory.
+    crate::kernel32::change_dir(&dir).ok()?;
     for f in setup.get("files").arr() {
         let path = dir.join(f.get("name").str());
         if matches!(f.get("dir"), J::Bool(true)) {

@@ -202,6 +202,10 @@ pub struct Object {
     /// With `dirty`: only these rows (first, last) were written (d3d6's Unlock compares a render
     /// target's rows with what Lock handed out), so only they are uploaded. None: all of it.
     pub dirty_rows: Option<(u32, u32)>,
+    /// With `dirty`: the union (left, top, right, bottom) of the rectangles LockRect handed out
+    /// since the WebGPU backend's upload, which uploads only it. None: all of it (any other
+    /// write goes through `mark_dirty`).
+    pub dirty_rect: Option<[u32; 4]>,
     /// Vertex and index buffers: the byte ranges (offset, length) handed out by Lock since the
     /// GL backend last uploaded the buffer (it keeps a copy in a GL buffer).
     pub locked: Vec<(u32, u32)>,
@@ -216,11 +220,13 @@ pub struct Object {
     pub dropped: bool,
     /// Locked again after an upload: it keeps its guest copy from then on.
     pub keep: bool,
+    /// D3DUSAGE_AUTOGENMIPMAP textures: the levels of the backends' texture, generated from
+    /// level 0 (the only one the program sees); 0 for others.
+    pub gen_levels: u32,
     /// 2D and cube textures: SetAutoGenFilterType's filter (None: the default by usage).
     pub autogen_filter: Option<u32>,
 }
 
-const D3DUSAGE_AUTOGENMIPMAP: u32 = 0x400;
 const D3DTEXF_NONE: u32 = 0;
 const D3DTEXF_LINEAR: u32 = 2;
 
@@ -248,6 +254,15 @@ fn set_autogen_filter(this: u32, filter: u32) -> u32 {
         return D3DERR_INVALIDCALL;
     }
     if let Some(o) = lock().objects.get_mut(&this) {
+        // Generation is linear whatever the filter (d3d9_texture_gen_auto_mipmap's blitter, as
+        // Wine's FIXME for another filter): a faked flag.
+        if o.usage & D3DUSAGE_AUTOGENMIPMAP != 0 && filter != D3DTEXF_LINEAR {
+            crate::faked::faked!(
+                kind: "flag",
+                "d3d9",
+                "SetAutoGenFilterType other than D3DTEXF_LINEAR: mipmaps generated linear"
+            );
+        }
         o.autogen_filter = Some(filter);
     }
     S_OK
@@ -285,11 +300,14 @@ pub struct State {
     pub ps_const_b: Vec<u32>,
     /// D3DMATERIAL9, and D3DLIGHT9s with their enable flags.
     pub material: [f32; 17],
+    /// AUTOGENMIPMAP textures whose level 0 was written since their mipmaps were generated:
+    /// generated when next bound for a draw (`flag_autogen`).
+    pub autogen_dirty: std::collections::HashSet<u32>,
     pub lights: HashMap<u32, ([u32; 26], bool)>,
     pub scissor: [i32; 4],
-    /// User clip planes (Wine stores WINED3D_MAX_CLIP_DISTANCES; caps report 6). Stored for
-    /// Get and state blocks: clipping by them isn't done (D3DRS_CLIPPLANEENABLE is a faked flag,
-    /// `ignored_render_state`).
+    /// User clip planes (Wine stores WINED3D_MAX_CLIP_DISTANCES; caps report 6), the floats'
+    /// bits: world space for fixed function, clip space for vertex shaders. The WebGPU backend
+    /// clips by the first MAX_CLIP_PLANES of them; the GL backend doesn't (a faked site).
     pub clip_planes: [[u32; 4]; stateblock::CLIP_PLANES],
     /// State blocks by their interface pointer (stateblock.rs).
     pub stateblocks: HashMap<u32, StateBlock>,
@@ -309,6 +327,9 @@ pub struct State {
     pub chain_presents: u32,
     pub textures: HashMap<u32, u32>,
     pub streams: HashMap<u32, (u32, u32, u32)>,
+    /// SetStreamSourceFreq per stream: D3DSTREAMSOURCE_INDEXEDDATA / INSTANCEDATA | frequency
+    /// (`stream_freq`); 1 by default.
+    pub stream_freq: [u32; 16],
     pub indices: u32,
     /// The base vertex index of d3d8's SetIndices, which d3d8's DrawIndexedPrimitive draws with
     /// (d3d9 passes it to DrawIndexedPrimitive instead; d3d9 never sets it).
@@ -338,6 +359,9 @@ pub struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// MaxUserClipPlanes on the WebGPU backend (wgpu: interpolated distances and a discard).
+pub const MAX_CLIP_PLANES: usize = 6;
 
 /// THESEUS_D3D9_TRACE=<frame>: log every device call (with its arguments) of that frame and
 /// the next.
@@ -554,14 +578,17 @@ pub const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
-/// Samplers 0-15 of the pixel stage, then D3DVERTEXTEXTURESAMPLER0-3 (257-260) at 16-19;
-/// D3DDMAPSAMPLER (256) shares 16.
-pub fn sampler_index(s: u32) -> usize {
+// provenance: wine-informed dlls/d3d9/device.c d3d9_device_SetTexture
+/// Samplers 0-15 of the pixel stage, then D3DVERTEXTEXTURESAMPLER0-3 (257-260) at 16-19; None
+/// for others (D3DDMAPSAMPLER, 256, among them), which are ignored. Indices 16-19 are the vertex
+/// samplers too, as in wined3d.
+// Wine: dlls/d3d9/device.c d3d9_device_SetTexture, wined3d_stateblock_set_texture ("Ignoring
+// invalid stage")
+pub fn sampler_index(s: u32) -> Option<usize> {
     match s {
-        0..=15 => s as usize,
-        256 => 16,
-        257..=260 => (s - 241) as usize,
-        _ => 19,
+        0..=19 => Some(s as usize),
+        257..=260 => Some((s - 241) as usize),
+        _ => None,
     }
 }
 
@@ -769,20 +796,17 @@ fn ignored_render_state(state: u32) -> Option<(&'static str, u32)> {
         9 => ("D3DRS_SHADEMODE", 2),
         128..=135 | 198..=205 => ("D3DRS_WRAPn", 0),
         151 => ("D3DRS_VERTEXBLEND", 0),
-        152 => ("D3DRS_CLIPPLANEENABLE", 0),
+        // Applied by the WebGPU backend (clip distances; MRT write masks), not by GL.
+        152 if !backend::webgpu() => ("D3DRS_CLIPPLANEENABLE", 0),
         156 => ("D3DRS_POINTSPRITEENABLE", 0),
         157 => ("D3DRS_POINTSCALEENABLE", 0),
         163 => ("D3DRS_PATCHEDGESTYLE", 0),
         167 => ("D3DRS_INDEXEDVERTEXBLENDENABLE", 0),
-        // Neither backend applies a polygon offset yet (issue 235). Wine: wined3d ffp_gl.c
-        // state_depthbias (glPolygonOffset from DEPTHBIAS and SLOPESCALEDEPTHBIAS).
-        175 => ("D3DRS_SLOPESCALEDEPTHBIAS", 0),
         184 => ("D3DRS_ENABLEADAPTIVETESSELLATION", 0),
-        190 => ("D3DRS_COLORWRITEENABLE1", 0xf),
-        191 => ("D3DRS_COLORWRITEENABLE2", 0xf),
-        192 => ("D3DRS_COLORWRITEENABLE3", 0xf),
+        190 if !backend::webgpu() => ("D3DRS_COLORWRITEENABLE1", 0xf),
+        191 if !backend::webgpu() => ("D3DRS_COLORWRITEENABLE2", 0xf),
+        192 if !backend::webgpu() => ("D3DRS_COLORWRITEENABLE3", 0xf),
         194 => ("D3DRS_SRGBWRITEENABLE", 0),
-        195 => ("D3DRS_DEPTHBIAS", 0),
         _ => return None,
     })
 }
@@ -903,6 +927,7 @@ pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height:
     st.viewport = [0, 0, width, height, 0, 1.0f32.to_bits()];
     st.textures.clear();
     st.streams.clear();
+    st.stream_freq = [1; 16];
     st.indices = 0;
     st.vertex_declaration = 0;
     st.fvf = 0;
@@ -1239,11 +1264,7 @@ fn create_texture(
     pool: u32,
     faces: u32,
 ) -> u32 {
-    let levels = if levels == 0 {
-        full_chain(width, height, depth)
-    } else {
-        levels.min(full_chain(width, height, depth))
-    };
+    let (levels, gen_levels) = texture_levels(width, height, depth, levels, usage, format);
     let tex = create(
         ctx,
         kind,
@@ -1254,6 +1275,7 @@ fn create_texture(
             format,
             usage,
             pool,
+            gen_levels,
             ..Default::default()
         },
     );
@@ -1581,7 +1603,13 @@ fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(
         } else if let Some(o) = st.objects.get_mut(&surface) {
             o.locks = o.locks.saturating_add(1);
             if !read_only {
+                let r = (rect != 0).then(|| ctx.memory.read::<[i32; 4]>(rect));
+                let was = o.dirty;
                 o.dirty = true;
+                o.dirty_rect = union_rect(
+                    if was { o.dirty_rect } else { Some([0; 4]) },
+                    r.map(|r| lock_extent(o.format, o.width, o.height, r)),
+                );
                 o.keep |= relock;
             }
         }
@@ -1598,11 +1626,222 @@ fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(
     Ok((pitch, bits))
 }
 
+// provenance: wine-informed dlls/wined3d/device.c wined3d_device_context_copy_sub_resource_region
+/// The rows UpdateSurface copies, as (source offset, destination offset, bytes), from the
+/// source rectangle `rect` (left, top, right, bottom; None: as much of the source as fits) to
+/// `point` in the destination (None: the origin), between surfaces of `format` and these
+/// sizes; None when the rectangle is empty, outside either surface or not on block edges.
+// Wine: dlls/wined3d/device.c wined3d_device_context_copy_sub_resource_region,
+// dlls/wined3d/resource.c wined3d_resource_check_box_dimensions
+fn surface_copy(
+    format: u32,
+    src: (u32, u32),
+    dst: (u32, u32),
+    rect: Option<[i32; 4]>,
+    point: Option<[i32; 2]>,
+) -> Option<Vec<(u32, u32, u32)>> {
+    let (block, bytes) = format_block(format);
+    let [dx, dy] = point.unwrap_or([0, 0]);
+    let (dx, dy) = (u32::try_from(dx).ok()?, u32::try_from(dy).ok()?);
+    let [l, t, r, b] = match rect {
+        Some(rc) => rc.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+        None => [
+            0,
+            0,
+            src.0.min(dst.0.saturating_sub(dx)),
+            src.1.min(dst.1.saturating_sub(dy)),
+        ],
+    };
+    // A box inside its surface, its edges on blocks (but for the surface's own edge).
+    let inside = |l: u32, t: u32, r: u32, b: u32, (w, h): (u32, u32)| {
+        l < r
+            && t < b
+            && r <= w
+            && b <= h
+            && l % block == 0
+            && t % block == 0
+            && (r % block == 0 || r == w)
+            && (b % block == 0 || b == h)
+    };
+    let (w, h) = (r.checked_sub(l)?, b.checked_sub(t)?);
+    if !inside(l, t, r, b, src) || !inside(dx, dy, dx.checked_add(w)?, dy.checked_add(h)?, dst) {
+        return None;
+    }
+    let (sp, _) = image_size(format, src.0, src.1);
+    let (dp, _) = image_size(format, dst.0, dst.1);
+    // Offsets in the surfaces' bytes, from guest sizes: computed checked (an overflow copies
+    // nothing).
+    let row = w.div_ceil(block).checked_mul(bytes)?;
+    let at = |row: u32, pitch: u32, x: u32| -> Option<u32> {
+        row.checked_mul(pitch)?
+            .checked_add(x.checked_div(block)?.checked_mul(bytes)?)
+    };
+    (0..h.div_ceil(block))
+        .map(|y| {
+            Some((
+                at(t.checked_div(block)?.checked_add(y)?, sp, l)?,
+                at(dy.checked_div(block)?.checked_add(y)?, dp, dx)?,
+                row,
+            ))
+        })
+        .collect()
+}
+
+/// D3DSTREAMSOURCE_INDEXEDDATA: the stream's frequency is the draw's instance count.
+pub const STREAMSOURCE_INDEXEDDATA: u32 = 1 << 30;
+/// D3DSTREAMSOURCE_INSTANCEDATA: the stream steps once per instance.
+pub const STREAMSOURCE_INSTANCEDATA: u32 = 2 << 30;
+
+// provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_stream_source_freq
+/// SetStreamSourceFreq's stored value for stream `stream` and `divider` (flags | frequency),
+/// None for what Wine refuses: both flags, INSTANCEDATA on stream 0, a zero divider; and a
+/// stream past MaxStreams (16).
+// Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_stream_source_freq
+pub(crate) fn stream_freq(stream: u32, divider: u32) -> Option<u32> {
+    let flags = divider & (STREAMSOURCE_INDEXEDDATA | STREAMSOURCE_INSTANCEDATA);
+    if stream >= 16
+        || flags == STREAMSOURCE_INDEXEDDATA | STREAMSOURCE_INSTANCEDATA
+        || (flags == STREAMSOURCE_INSTANCEDATA && stream == 0)
+        || divider == 0
+    {
+        return None;
+    }
+    Some(flags | (divider & 0x7f_ffff))
+}
+
+/// D3DUSAGE_AUTOGENMIPMAP.
+pub(crate) const D3DUSAGE_AUTOGENMIPMAP: u32 = 0x400;
+
+/// Whether mipmaps are generated for a format: the backends render a level from the one above
+/// with linear filtering, so the format must be a render target and filterable (CheckDeviceFormat
+/// answers D3DOK_NOAUTOGEN for the others, and their textures have one level, as in Wine).
+pub(crate) fn autogen_supported(format: u32) -> bool {
+    format_caps(format, backend::webgpu()).is_some_and(|c| c.render_target && c.filter)
+}
+
+// provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init
+/// A new texture's levels: those the program sees, and the generated chain's (0 if none).
+/// AUTOGENMIPMAP: one level the program sees; the backends' texture has the whole chain,
+/// generated, where the format allows (else one level, as Wine).
+// Wine: dlls/d3d9/texture.c d3d9_texture_init
+fn texture_levels(
+    width: u32,
+    height: u32,
+    depth: u32,
+    levels: u32,
+    usage: u32,
+    format: u32,
+) -> (u32, u32) {
+    let full = full_chain(width, height, depth);
+    if usage & D3DUSAGE_AUTOGENMIPMAP != 0 {
+        (1, if autogen_supported(format) { full } else { 0 })
+    } else if levels == 0 {
+        (full, 0)
+    } else {
+        (levels.min(full), 0)
+    }
+}
+
+// provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init
+/// CreateTexture's checks of D3DUSAGE_AUTOGENMIPMAP: not for volumes or system memory, and
+/// with 0 or 1 levels.
+// Wine: dlls/d3d9/texture.c d3d9_texture_init
+fn autogen_check(volume: bool, levels: u32, usage: u32, pool: u32) -> bool {
+    usage & D3DUSAGE_AUTOGENMIPMAP == 0 || (!volume && pool != 2 && levels <= 1)
+}
+
+// provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_flag_auto_gen_mipmap
+/// Level 0 of an AUTOGENMIPMAP texture was written (by a lock, a copy, a fill, a clear or a
+/// draw into `surface`, or `surface` is the texture): its mipmaps are generated anew when it is
+/// next bound for a draw.
+// Wine: dlls/d3d9/texture.c d3d9_texture_flag_auto_gen_mipmap, dlls/d3d9/device.c
+// d3d9_rts_flag_auto_gen_mipmap and d3d9_generate_auto_mipmaps
+pub(crate) fn flag_autogen(st: &mut State, surface: u32) {
+    let Some(o) = st.objects.get(&surface) else {
+        return;
+    };
+    let tex = if o.parent != 0 { o.parent } else { surface };
+    if st.objects.get(&tex).is_some_and(|t| t.gen_levels > 1) {
+        st.autogen_dirty.insert(tex);
+    }
+}
+
+// provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_gen_auto_mipmap
+/// Generate the mipmaps of `tex` if level 0 changed since they were.
+// Wine: dlls/d3d9/texture.c d3d9_texture_gen_auto_mipmap
+pub(crate) fn gen_auto_mipmap(ctx: &Context, st: &mut State, tex: u32) {
+    if st.autogen_dirty.remove(&tex) {
+        backend::gen_mips(ctx, st, tex);
+    }
+}
+
+// provenance: wine-informed dlls/d3d9/device.c d3d9_generate_auto_mipmaps
+/// Before a draw: the mipmaps of the bound AUTOGENMIPMAP textures whose level 0 changed.
+// Wine: dlls/d3d9/device.c d3d9_generate_auto_mipmaps
+fn gen_auto_mipmaps(ctx: &Context, st: &mut State) {
+    if st.autogen_dirty.is_empty() {
+        return;
+    }
+    let bound: Vec<u32> = st.textures.values().copied().collect();
+    for t in bound {
+        gen_auto_mipmap(ctx, st, t);
+    }
+}
+
+/// flag_autogen of the render targets (after a draw or a clear).
+fn flag_autogen_rts(st: &mut State) {
+    for rt in st.render_targets {
+        if rt != 0 {
+            flag_autogen(st, rt);
+        }
+    }
+}
+
+/// Mark a surface written in guest memory, all of it (LockRect marks only its rectangle).
+pub(crate) fn mark_dirty(o: &mut Object) {
+    o.dirty = true;
+    o.dirty_rect = None;
+}
+
+/// A locked rectangle (left, top, right, bottom) inside a `width` x `height` surface of
+/// `format`, out to whole blocks (DXT) but within the surface.
+fn lock_extent(format: u32, width: u32, height: u32, r: [i32; 4]) -> [u32; 4] {
+    let (block, _) = format_block(format);
+    let c = |v: i32, max: u32| (v.max(0) as u32).min(max);
+    let (l, t) = (c(r[0], width), c(r[1], height));
+    let (rr, b) = (c(r[2], width).max(l), c(r[3], height).max(t));
+    [
+        l / block * block,
+        t / block * block,
+        rr.div_ceil(block).saturating_mul(block).min(width),
+        b.div_ceil(block).saturating_mul(block).min(height),
+    ]
+}
+
+/// The dirty rectangle after another lock: `prev` the one so far (Some([0; 4]): nothing yet;
+/// None: all), `next` the lock's (None: all).
+fn union_rect(prev: Option<[u32; 4]>, next: Option<[u32; 4]>) -> Option<[u32; 4]> {
+    match (prev, next) {
+        (Some([0, 0, 0, 0]), n) => n,
+        (Some(a), Some(b)) => Some([
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]),
+        _ => None,
+    }
+}
+
+// provenance: wine-informed dlls/d3d9/surface.c d3d9_surface_UnlockRect
 /// UnlockRect of a surface (or a texture's level).
 fn unlock_rect(surface: u32) {
-    if let Some(o) = lock().objects.get_mut(&surface) {
+    let mut st = lock();
+    if let Some(o) = st.objects.get_mut(&surface) {
         o.locks = o.locks.saturating_sub(1);
     }
+    // Wine: dlls/d3d9/surface.c d3d9_surface_UnlockRect (d3d9_texture_flag_auto_gen_mipmap)
+    flag_autogen(&mut st, surface);
 }
 
 /// The surfaces with a DC out (GetDC until ReleaseDC): (surface, its texture or itself, DC).
@@ -1777,7 +2016,7 @@ fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32) -> u32 {
         return D3DERR_INVALIDCALL;
     };
     if let Some(o) = lock().objects.get_mut(&volume) {
-        o.dirty = true;
+        mark_dirty(o);
     }
     let (pitch, slice) = image_size(o.format, o.width, o.height);
     let mut bits = data;
@@ -2170,6 +2409,204 @@ fn out_elements(ctx: &mut Context, blob: &[u8], elements: u32, count: u32) -> u3
     S_OK
 }
 
+/// D3DOK_NOAUTOGEN: the format is usable, but mipmaps aren't generated for it.
+pub const D3DOK_NOAUTOGEN: u32 = 0x0876_086F;
+
+/// D3DUSAGE_* bits CheckDeviceFormat looks at.
+mod usage_bits {
+    pub const RENDERTARGET: u32 = 0x1;
+    pub const DEPTHSTENCIL: u32 = 0x2;
+    pub const SOFTWAREPROCESSING: u32 = 0x10;
+    pub const DYNAMIC: u32 = 0x200;
+    pub const AUTOGENMIPMAP: u32 = 0x400;
+    pub const QUERY_LEGACYBUMPMAP: u32 = 0x8000;
+    pub const QUERY_SRGBREAD: u32 = 0x1_0000;
+    pub const QUERY_FILTER: u32 = 0x2_0000;
+    pub const QUERY_SRGBWRITE: u32 = 0x4_0000;
+    pub const QUERY_POSTPIXELSHADER_BLENDING: u32 = 0x8_0000;
+    pub const QUERY_VERTEXTEXTURE: u32 = 0x10_0000;
+    pub const QUERY_WRAPANDMIP: u32 = 0x20_0000;
+    /// wined3d's WINED3DUSAGE_MASK | WINED3DUSAGE_QUERY_MASK: the bits d3d9 passes on (the
+    /// render target and depth bits become bind flags).
+    pub const CHECKED: u32 = 0x1000_7bf0 | 0x003f_8400;
+}
+
+/// What the device does with a format, as CheckDeviceFormat reports it: what our backends
+/// implement, not what a period card did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FormatCaps {
+    /// Sampled as a texture.
+    texture: bool,
+    render_target: bool,
+    depth_stencil: bool,
+    /// Linear filtering (32-bit floats need a WebGPU feature D3D9-era cards lacked anyway).
+    filter: bool,
+    /// Blending as a render target (32-bit floats: as filtering).
+    blend: bool,
+    /// Sampled by a vertex shader (the WebGPU backend's texldl; the GL backend has none).
+    vertex_texture: bool,
+    /// D3DUSAGE_QUERY_LEGACYBUMPMAP: a signed format for texbem / BUMPENVMAP.
+    bump: bool,
+}
+
+/// FormatCaps of `format`; None for formats the device doesn't know (vendor FOURCCs among them:
+/// INTZ, DF16/DF24, NULL, ATI1/2, RESZ; refusing them selects the games' portable paths).
+fn format_caps(format: u32, webgpu: bool) -> Option<FormatCaps> {
+    use format::fmt::*;
+    if matches!(format, INTZ | NULL) {
+        return None;
+    }
+    let glf = format::gl_format(format)?;
+    let float32 = matches!(format, R32F | G32R32F | A32B32G32R32F);
+    // Render targets: the formats the backends store at their own precision and render to.
+    // Not R8G8B8 (no D3D9 card renders to it), the 8-bit, luminance, alpha, palette and bump
+    // formats (stored expanded or converted: what a draw writes isn't what Direct3D would
+    // keep), G16R16 and A16B16G16R16 (stored as 8 bits: their precision would be lost), DXT.
+    let render_target = matches!(
+        format,
+        A8R8G8B8
+            | X8R8G8B8
+            | A8B8G8R8
+            | X8B8G8R8
+            | R5G6B5
+            | X1R5G5B5
+            | A1R5G5B5
+            | A4R4G4B4
+            | X4R4G4B4
+            | A2B10G10R10
+            | A2R10G10B10
+            | R16F
+            | G16R16F
+            | A16B16G16R16F
+            | R32F
+            | G32R32F
+            | A32B32G32R32F
+    );
+    Some(FormatCaps {
+        // Depth formats aren't sampled as Direct3D samples them (NVIDIA's hardware shadow maps
+        // compare; we'd return the depth), so they aren't textures (as on ATI cards).
+        texture: !glf.depth,
+        render_target,
+        depth_stencil: glf.depth,
+        filter: !glf.depth && !float32,
+        blend: render_target && !float32,
+        vertex_texture: webgpu && !glf.depth,
+        bump: matches!(format, V8U8 | L6V5U5 | X8L8V8U8 | Q8W8V8U8 | V16U16),
+    })
+}
+
+// provenance: wine-informed dlls/d3d9/directx.c d3d9_CheckDeviceFormat
+/// IDirect3D9::CheckDeviceFormat: whether `format` serves as a resource of type `rtype` (a
+/// D3DRESOURCETYPE) with `usage`, on adapter `adapter` in display format `adapter_format`.
+// Wine: dlls/d3d9/directx.c d3d9_CheckDeviceFormat, dlls/wined3d/directx.c
+// wined3d_check_device_format (the order of the checks and the usage each type allows)
+fn check_format(
+    adapter: u32,
+    adapter_format: u32,
+    usage: u32,
+    rtype: u32,
+    format: u32,
+    webgpu: bool,
+) -> u32 {
+    use usage_bits::*;
+    if adapter != 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    if !matches!(adapter_format, D3DFMT_X8R8G8B8 | 23 | 24) {
+        // Display formats: X8R8G8B8, R5G6B5, X1R5G5B5.
+        return if adapter_format == 0 {
+            D3DERR_INVALIDCALL
+        } else {
+            D3DERR_NOTAVAILABLE
+        };
+    }
+    let (rt, ds) = (usage & RENDERTARGET != 0, usage & DEPTHSTENCIL != 0);
+    let usage = usage & CHECKED;
+    const SURFACE: u32 = 1;
+    const VOLUME: u32 = 2;
+    const TEXTURE: u32 = 3;
+    const VOLUMETEXTURE: u32 = 4;
+    const CUBETEXTURE: u32 = 5;
+    const VERTEXBUFFER: u32 = 6;
+    const INDEXBUFFER: u32 = 7;
+    let (sampled, cube) = match rtype {
+        SURFACE => (false, false),
+        TEXTURE => (true, false),
+        CUBETEXTURE => (true, true),
+        VOLUME | VOLUMETEXTURE => {
+            // Volumes: never render targets or depth buffers.
+            let allowed = DYNAMIC
+                | SOFTWAREPROCESSING
+                | QUERY_FILTER
+                | QUERY_POSTPIXELSHADER_BLENDING
+                | QUERY_SRGBREAD
+                | QUERY_SRGBWRITE
+                | QUERY_VERTEXTEXTURE
+                | QUERY_WRAPANDMIP;
+            if rt || ds || usage & !allowed != 0 {
+                return D3DERR_NOTAVAILABLE;
+            }
+            (true, false)
+        }
+        VERTEXBUFFER | INDEXBUFFER => {
+            return if rt || ds || usage & !DYNAMIC != 0 {
+                D3DERR_NOTAVAILABLE
+            } else {
+                S_OK
+            };
+        }
+        _ => return D3DERR_INVALIDCALL,
+    };
+    if rtype == SURFACE || rtype == TEXTURE || rtype == CUBETEXTURE {
+        let mut allowed = QUERY_POSTPIXELSHADER_BLENDING;
+        if rt {
+            allowed |= QUERY_SRGBWRITE;
+        }
+        if sampled {
+            allowed |= DYNAMIC
+                | SOFTWAREPROCESSING
+                | QUERY_FILTER
+                | AUTOGENMIPMAP
+                | QUERY_LEGACYBUMPMAP
+                | QUERY_SRGBREAD
+                | QUERY_SRGBWRITE
+                | QUERY_VERTEXTEXTURE
+                | QUERY_WRAPANDMIP;
+            if cube {
+                allowed &= !QUERY_LEGACYBUMPMAP;
+            }
+        }
+        if usage & !allowed != 0 || (cube && ds) {
+            return D3DERR_NOTAVAILABLE;
+        }
+    }
+    let Some(c) = format_caps(format, webgpu) else {
+        return D3DERR_NOTAVAILABLE;
+    };
+    // A plain surface (no usage) only needs to be blittable: any known format.
+    let need = [
+        (sampled, c.texture),
+        (rt, c.render_target),
+        (ds, c.depth_stencil),
+        (usage & QUERY_FILTER != 0, c.filter),
+        (usage & QUERY_POSTPIXELSHADER_BLENDING != 0, c.blend),
+        (usage & QUERY_VERTEXTEXTURE != 0, c.vertex_texture),
+        (usage & QUERY_LEGACYBUMPMAP != 0, c.bump),
+        // sRGB reads and writes aren't implemented.
+        (usage & (QUERY_SRGBREAD | QUERY_SRGBWRITE) != 0, false),
+    ];
+    if need.iter().any(|&(asked, has)| asked && !has) {
+        return D3DERR_NOTAVAILABLE;
+    }
+    // Mipmaps are generated for render target formats that filter (autogen_supported);
+    // others: wined3d's answer when it can't.
+    if usage & AUTOGENMIPMAP != 0 && !(c.render_target && c.filter) {
+        return D3DOK_NOAUTOGEN;
+    }
+    S_OK
+}
+
+// provenance: wine-informed dlls/wined3d/directx.c wined3d_get_device_caps
 /// D3DCAPS9 (304 bytes) of a shader model 3 card, written at `caps`.
 fn device_caps(ctx: &mut Context, caps: u32) {
     let mut c = [0u32; 76];
@@ -2181,7 +2618,9 @@ fn device_caps(ctx: &mut Context, caps: u32) {
     c[5] = 0x8000_000f; // PresentationIntervals: IMMEDIATE | ONE..FOUR
     c[7] = 0x0019_aff0; // DevCaps: EXECUTE*, TLVERTEX*, TEXTURE*, DRAWPRIMITIVES2(EX), HWTNL, HWRASTERIZATION, PUREDEVICE
     c[8] = 0x000f_cef2; // PrimitiveMiscCaps: MASKZ, CULL*, COLORWRITEENABLE, CLIPTLVERTS, TSSARGTEMP, BLENDOP, INDEPENDENTWRITEMASKS, PERSTAGECONSTANT, FOGANDSPECULARALPHA, SEPARATEALPHABLEND, MRT*
-    c[9] = 0x0f73_2191; // RasterCaps: DITHER, ZTEST, FOGVERTEX, FOGTABLE, MIPMAPLODBIAS, FOGRANGE, ANISOTROPY, WFOG, ZFOG, COLORPERSPECTIVE, SCISSORTEST, (SLOPESCALE)DEPTHBIAS, MULTISAMPLE_TOGGLE
+    // Not WFOG (0x100000, which Wine reports): table fog goes by the fragment's z here, not its
+    // eye-space w (wgsl.rs frag_epilogue), so a game told WFOG would get almost no fog.
+    c[9] = 0x0f63_2191; // RasterCaps: DITHER, ZTEST, FOGVERTEX, FOGTABLE, MIPMAPLODBIAS, FOGRANGE, ANISOTROPY, ZFOG, COLORPERSPECTIVE, SCISSORTEST, (SLOPESCALE)DEPTHBIAS, MULTISAMPLE_TOGGLE
     c[10] = 0xff; // ZCmpCaps: all
     c[11] = 0x3fff; // SrcBlendCaps
     c[12] = 0x3fff; // DestBlendCaps
@@ -2212,7 +2651,12 @@ fn device_caps(ctx: &mut Context, caps: u32) {
     c[38] = 8; // MaxSimultaneousTextures
     c[39] = 0x17b; // VertexProcessingCaps: TEXGEN, MATERIALSOURCE7, DIRECTIONAL/POSITIONALLIGHTS, LOCALVIEWER, TWEENING, TEXGEN_SPHEREMAP
     c[40] = 8; // MaxActiveLights
-    c[41] = MAX_USER_CLIP_PLANES; // MaxUserClipPlanes
+    // User clip planes: the WebGPU backend's (wgpu, wgsl.rs CLIP); the GL backend has none.
+    c[41] = if backend::webgpu() {
+        MAX_USER_CLIP_PLANES
+    } else {
+        0
+    }; // MaxUserClipPlanes
     c[42] = 4; // MaxVertexBlendMatrices
     c[43] = 0; // MaxVertexBlendMatrixIndex
     c[44] = f(64.0); // MaxPointSize
@@ -2233,8 +2677,13 @@ fn device_caps(ctx: &mut Context, caps: u32) {
     c[52] = f(65504.0); // PixelShader1xMaxValue
     c[53] = 0x51; // DevCaps2: STREAMOFFSET, CAN_STRETCHRECT_FROM_TEXTURES, VERTEXELEMENTSCANSHARESTREAMOFFSET
     c[58] = 1; // NumberOfAdaptersInGroup
-    c[59] = 0x3ff; // DeclTypes: all
-    c[60] = 4; // NumSimultaneousRTs
+    // Not UDEC3 or DEC3N (0x40, 0x80): no vertex format for them (wgpu vertex_format), as in
+    // Wine, which reports neither.
+    // Wine: dlls/wined3d/directx.c wined3d_get_device_caps (DeclTypes)
+    c[59] = 0x33f; // DeclTypes: UBYTE4(N), SHORT2N/4N, USHORT2N/4N, FLOAT16_2/4
+    // Multiple render targets: the WebGPU backend's pixel shaders write oC0-oC3; the GL
+    // backend's one colour output.
+    c[60] = if backend::webgpu() { 4 } else { 1 }; // NumSimultaneousRTs
     c[61] = 0x0303_0000; // StretchRectFilterCaps: MIN/MAG point, linear
     // VS20Caps { Caps, DynamicFlowControlDepth, NumTemps, StaticFlowControlDepth }
     c[62..66].copy_from_slice(&[1, 24, 32, 4]);
@@ -2520,29 +2969,32 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DFORMAT AdapterFormat; DWORD Usage; D3DRESOURCETYPE RType; D3DFORMAT CheckFormat)
+    // provenance: wine-informed dlls/d3d9/directx.c d3d9_CheckDeviceFormat
+    // Wine: dlls/d3d9/directx.c d3d9_CheckDeviceFormat
     #[win32_derive::dllexport]
     pub fn CheckDeviceFormat(
         _ctx: &mut Context,
         _this: u32,
-        _Adapter: u32,
+        Adapter: u32,
         _DeviceType: u32,
-        _AdapterFormat: u32,
+        AdapterFormat: u32,
         Usage: u32,
         RType: u32,
         CheckFormat: u32,
     ) -> u32 {
         note("IDirect3D9::CheckDeviceFormat");
-        // Formats a D3D9-class card of 2006 supports; vendor FOURCC hacks (INTZ, DF24, NULL, ATI1/2,
-        // RESZ, ...) are refused, which selects the games' portable paths.
-        let ok = matches!(CheckFormat, 20..=36 | 40 | 41 | 50..=52 | 60..=64 | 67 | 70..=83 | 110..=116)
-            || matches!(
-                CheckFormat,
-                D3DFMT_DXT1 | D3DFMT_DXT2 | D3DFMT_DXT3 | D3DFMT_DXT4 | D3DFMT_DXT5
-            );
-        log::debug!(
-            "d3d9: CheckDeviceFormat(usage {Usage:#x}, rtype {RType}, {CheckFormat:#x}) -> {ok}"
+        let hr = check_format(
+            Adapter,
+            AdapterFormat,
+            Usage,
+            RType,
+            CheckFormat,
+            backend::webgpu(),
         );
-        if ok { S_OK } else { D3DERR_NOTAVAILABLE }
+        log::debug!(
+            "d3d9: CheckDeviceFormat(usage {Usage:#x}, rtype {RType}, {CheckFormat:#x}) -> {hr:#x}"
+        );
+        hr
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DFORMAT SurfaceFormat; BOOL Windowed; D3DMULTISAMPLE_TYPE MultiSampleType; DWORD* pQualityLevels)
@@ -3404,6 +3856,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT Width; UINT Height; UINT Levels; DWORD Usage; D3DFORMAT Format; D3DPOOL Pool; IDirect3DTexture9** ppTexture; HANDLE* pSharedHandle)
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init
+    // Wine: dlls/d3d9/texture.c d3d9_texture_init (AUTOGENMIPMAP checks)
     #[win32_derive::dllexport]
     pub fn CreateTexture(
         ctx: &mut Context,
@@ -3418,6 +3872,9 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateTexture");
+        if !autogen_check(false, Levels, Usage, Pool) {
+            return D3DERR_INVALIDCALL;
+        }
         if !image_fits(Format, Width, Height, 1) {
             log::warn!("d3d9: CreateTexture: a size beyond memory");
             return D3DERR_INVALIDCALL;
@@ -3455,6 +3912,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT Width; UINT Height; UINT Depth; UINT Levels; DWORD Usage; D3DFORMAT Format; D3DPOOL Pool; IDirect3DVolumeTexture9** ppVolumeTexture; HANDLE* pSharedHandle)
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init
+    // Wine: dlls/d3d9/texture.c d3d9_texture_init (no AUTOGENMIPMAP volumes)
     #[win32_derive::dllexport]
     pub fn CreateVolumeTexture(
         ctx: &mut Context,
@@ -3470,6 +3929,9 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateVolumeTexture");
+        if !autogen_check(true, Levels, Usage, Pool) {
+            return D3DERR_INVALIDCALL;
+        }
         if !image_fits(Format, Width, Height, Depth) {
             log::warn!("d3d9: CreateVolumeTexture: a size beyond memory");
             return D3DERR_INVALIDCALL;
@@ -3505,6 +3967,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT EdgeLength; UINT Levels; DWORD Usage; D3DFORMAT Format; D3DPOOL Pool; IDirect3DCubeTexture9** ppCubeTexture; HANDLE* pSharedHandle)
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_init
+    // Wine: dlls/d3d9/texture.c d3d9_texture_init (AUTOGENMIPMAP checks)
     #[win32_derive::dllexport]
     pub fn CreateCubeTexture(
         ctx: &mut Context,
@@ -3518,6 +3982,9 @@ pub mod IDirect3DDevice9 {
         _pSharedHandle: u32,
     ) -> u32 {
         note("IDirect3DDevice9::CreateCubeTexture");
+        if !autogen_check(false, Levels, Usage, Pool) {
+            return D3DERR_INVALIDCALL;
+        }
         if !image_fits(Format, EdgeLength, EdgeLength, 1) {
             log::warn!("d3d9: CreateCubeTexture: a size beyond memory");
             return D3DERR_INVALIDCALL;
@@ -3734,6 +4201,7 @@ pub mod IDirect3DDevice9 {
         S_OK
     }
 
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_UpdateSurface
     /// HRESULT (IDirect3DSurface9 *src_surface; const RECT *src_rect; IDirect3DSurface9 *dst_surface; const POINT *dst_point)
     #[win32_derive::dllexport]
     pub fn UpdateSurface(
@@ -3745,33 +4213,50 @@ pub mod IDirect3DDevice9 {
         dst_point: u32,
     ) -> u32 {
         note("IDirect3DDevice9::UpdateSurface");
-        // Both live in guest memory: copy the bytes (whole surfaces of one format). A source
-        // rect or destination point is not honoured: the copy starts at both surfaces' origin
-        // (issue 237). Wine: wined3d_device_context_copy_sub_resource_region copies the rect.
-        if src_rect != 0 || dst_point != 0 {
-            crate::faked::faked!(
-                "d3d9",
-                "UpdateSurface: source rect / destination point ignored (whole-surface copy)"
-            );
+        // Wine: dlls/d3d9/device.c d3d9_device_UpdateSurface,
+        // dlls/wined3d/device.c wined3d_device_context_copy_sub_resource_region
+        if src_surface == dst_surface {
+            return D3DERR_INVALIDCALL;
         }
         let (Some((s, so)), Some((d, dobj))) =
             (object_data(ctx, src_surface), object_data(ctx, dst_surface))
         else {
             return D3DERR_INVALIDCALL;
         };
-        let n = so.size.min(dobj.size) as usize;
-        // (Both are the surfaces' own heap blocks, at least n bytes: a range outside the guest
-        // memory is a bug of ours, failed as Wine fails a copy it can't make.)
-        if !crate::guest::copy(&mut ctx.memory, d, s, n) {
-            log::error!("d3d9: UpdateSurface: {s:#x} or {d:#x} (+{n:#x}) isn't guest memory");
+        if so.format != dobj.format {
             return D3DERR_INVALIDCALL;
         }
-        if let Some(o) = lock().objects.get_mut(&dst_surface) {
-            o.dirty = true;
+        let rect = (src_rect != 0).then(|| ctx.memory.read::<[i32; 4]>(src_rect));
+        let point = (dst_point != 0).then(|| ctx.memory.read::<[i32; 2]>(dst_point));
+        let Some(copy) = surface_copy(
+            so.format,
+            (so.width, so.height),
+            (dobj.width, dobj.height),
+            rect,
+            point,
+        ) else {
+            return D3DERR_INVALIDCALL;
+        };
+        // (Rows within the surfaces' own heap blocks: a range outside the guest memory is a bug
+        // of ours, failed as Wine fails a copy it can't make.)
+        for (src_off, dst_off, len) in copy {
+            let (Some(to), Some(from)) = (d.checked_add(dst_off), s.checked_add(src_off)) else {
+                return D3DERR_INVALIDCALL;
+            };
+            if !crate::guest::copy(&mut ctx.memory, to, from, len as usize) {
+                log::error!("d3d9: UpdateSurface: {s:#x} or {d:#x} rows aren't guest memory");
+                return D3DERR_INVALIDCALL;
+            }
         }
+        let mut st = lock();
+        if let Some(o) = st.objects.get_mut(&dst_surface) {
+            mark_dirty(o);
+        }
+        flag_autogen(&mut st, dst_surface);
         S_OK
     }
 
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_UpdateTexture
     /// HRESULT (IDirect3DBaseTexture9* pSourceTexture; IDirect3DBaseTexture9* pDestinationTexture)
     // Wine: dlls/d3d9/device.c d3d9_device_UpdateTexture (wined3d/device.c
     // wined3d_device_update_texture: source levels larger than the destination are skipped)
@@ -3807,9 +4292,11 @@ pub mod IDirect3DDevice9 {
                 return D3DERR_INVALIDCALL;
             }
             if let Some(o) = lock().objects.get_mut(d) {
-                o.dirty = true;
+                mark_dirty(o);
             }
         }
+        // Wine: dlls/d3d9/device.c d3d9_device_UpdateTexture (d3d9_texture_flag_auto_gen_mipmap)
+        flag_autogen(&mut lock(), pDestinationTexture);
         S_OK
     }
 
@@ -3856,6 +4343,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (IDirect3DSurface9 *src_surface; const RECT *src_rect; IDirect3DSurface9 *dst_surface; const RECT *dst_rect; D3DTEXTUREFILTERTYPE filter)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_StretchRect
+    // Wine: dlls/d3d9/device.c d3d9_device_StretchRect (d3d9_texture_flag_auto_gen_mipmap)
     #[win32_derive::dllexport]
     pub fn StretchRect(
         ctx: &mut Context,
@@ -3876,11 +4365,14 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         backend::stretch_rect(ctx, &mut st, src_surface, sr, dst_surface, dr, filter);
+        flag_autogen(&mut st, dst_surface);
         backend::dump_surface(ctx, &mut st, dst_surface, "stretch");
         S_OK
     }
 
     /// HRESULT (IDirect3DSurface9 *surface; const RECT *rect; D3DCOLOR color)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_ColorFill
+    // Wine: dlls/d3d9/device.c d3d9_device_ColorFill (d3d9_texture_flag_auto_gen_mipmap)
     #[win32_derive::dllexport]
     pub fn ColorFill(ctx: &mut Context, _this: u32, surface: u32, rect: u32, color: u32) -> u32 {
         note("IDirect3DDevice9::ColorFill");
@@ -3904,12 +4396,14 @@ pub mod IDirect3DDevice9 {
                     }
                 }
                 if let Some(o) = st.objects.get_mut(&surface) {
-                    o.dirty = true;
+                    mark_dirty(o);
                 }
             }
+            flag_autogen(&mut st, surface);
             return S_OK;
         }
         backend::color_fill(ctx, &mut st, surface, r, color);
+        flag_autogen(&mut st, surface);
         backend::dump_surface(ctx, &mut st, surface, "fill");
         S_OK
     }
@@ -4085,6 +4579,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (DWORD rect_count; const D3DRECT *rects; DWORD flags; D3DCOLOR color; float z; DWORD stencil)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_Clear
+    // Wine: dlls/d3d9/device.c d3d9_device_Clear (d3d9_rts_flag_auto_gen_mipmap)
     #[win32_derive::dllexport]
     pub fn Clear(
         ctx: &mut Context,
@@ -4119,6 +4615,7 @@ pub mod IDirect3DDevice9 {
             .collect();
         let mut st = lock();
         backend::clear(ctx, &mut st, &r, flags, color, z, stencil);
+        flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "clear");
         S_OK
@@ -4245,7 +4742,7 @@ pub mod IDirect3DDevice9 {
         ctx.memory.write(pMaterial, m);
         S_OK
     }
-// provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_light (lines 2090-2125) (borderline: see plans/PROVENANCE_INVENTORY.md)
+    // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_light (lines 2090-2125) (borderline: see plans/PROVENANCE_INVENTORY.md)
 
     /// HRESULT (DWORD index; const D3DLIGHT9 *light)
     #[win32_derive::dllexport]
@@ -4318,19 +4815,20 @@ pub mod IDirect3DDevice9 {
         S_OK
     }
 
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_SetClipPlane
     /// HRESULT (DWORD index; const float *plane)
     #[win32_derive::dllexport]
     pub fn SetClipPlane(ctx: &mut Context, _this: u32, index: u32, plane: u32) -> u32 {
         note("IDirect3DDevice9::SetClipPlane");
         if super::tracing() {
-            log::info!(
-                "trace IDirect3DDevice9::SetClipPlane index={:#x} plane={:#x}",
-                index,
-                plane
-            );
+            log::info!("trace IDirect3DDevice9::SetClipPlane index={index:#x} plane={plane:#x}");
         }
-        // Wine: d3d9/device.c d3d9_device_SetClipPlane: the index is clamped to the caps'
-        // MaxUserClipPlanes. Stored only: drawing doesn't clip by it (see State::clip_planes).
+        // (A null pointer, which Wine would read through: D3DERR_INVALIDCALL.)
+        if plane == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        // Wine: dlls/d3d9/device.c d3d9_device_SetClipPlane: the index is clamped to the caps'
+        // MaxUserClipPlanes; recorded into a state block being recorded.
         let p: [u32; 4] = ctx.memory.read(plane);
         let i = index.min(MAX_USER_CLIP_PLANES - 1) as usize;
         let mut st = lock();
@@ -4342,21 +4840,27 @@ pub mod IDirect3DDevice9 {
                 }
             }
         }
+        if !backend::webgpu() {
+            crate::faked::faked!(
+                "d3d9",
+                "SetClipPlane: user clip planes not applied (GL backend)"
+            );
+        }
         S_OK
     }
 
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_GetClipPlane
     /// HRESULT (DWORD Index; float* pPlane)
     #[win32_derive::dllexport]
     pub fn GetClipPlane(ctx: &mut Context, _this: u32, Index: u32, pPlane: u32) -> u32 {
         note("IDirect3DDevice9::GetClipPlane");
         if super::tracing() {
-            log::info!(
-                "trace IDirect3DDevice9::GetClipPlane Index={:#x} pPlane={:#x}",
-                Index,
-                pPlane
-            );
+            log::info!("trace IDirect3DDevice9::GetClipPlane Index={Index:#x} pPlane={pPlane:#x}");
         }
-        // Wine: d3d9_device_GetClipPlane (the index clamped as SetClipPlane's).
+        if pPlane == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        // Wine: dlls/d3d9/device.c d3d9_device_GetClipPlane (the index clamped as SetClipPlane's).
         let i = Index.min(MAX_USER_CLIP_PLANES - 1) as usize;
         let p = lock().clip_planes.get(i).copied().unwrap_or_default();
         ctx.memory.write(pPlane, p);
@@ -4490,20 +4994,21 @@ pub mod IDirect3DDevice9 {
         S_OK
     }
 
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_GetTexture
     /// HRESULT (DWORD Stage; IDirect3DBaseTexture9** ppTexture)
     #[win32_derive::dllexport]
     pub fn GetTexture(ctx: &mut Context, _this: u32, Stage: u32, ppTexture: u32) -> u32 {
         note("IDirect3DDevice9::GetTexture");
-        let t = lock()
-            .textures
-            .get(&(sampler_index(Stage) as u32))
-            .copied()
+        // Wine: dlls/d3d9/device.c d3d9_device_GetTexture (an invalid stage reads null)
+        let t = sampler_index(Stage)
+            .and_then(|i| lock().textures.get(&(i as u32)).copied())
             .unwrap_or(0);
         // No texture is a null pointer and success.
         out_ref(ctx, ppTexture, t);
         S_OK
     }
 
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_SetTexture
     /// HRESULT (DWORD Stage; IDirect3DBaseTexture9* pTexture)
     // Wine: dlls/d3d9/device.c d3d9_device_SetTexture
     #[win32_derive::dllexport]
@@ -4512,13 +5017,15 @@ pub mod IDirect3DDevice9 {
         if tracing() {
             log::info!("trace SetTexture {Stage} {pTexture:#x}");
         }
+        // Wine: dlls/d3d9/device.c d3d9_device_SetTexture (an invalid stage is ignored)
+        let Some(i) = sampler_index(Stage) else {
+            log::warn!("d3d9: SetTexture: stage {Stage} ignored");
+            return S_OK;
+        };
         let mut st = lock();
         let old = match st.recording.as_mut() {
-            Some(b) => b.record_texture(sampler_index(Stage), pTexture),
-            None => st
-                .textures
-                .insert(sampler_index(Stage) as u32, pTexture)
-                .unwrap_or(0),
+            Some(b) => b.record_texture(i, pTexture),
+            None => st.textures.insert(i as u32, pTexture).unwrap_or(0),
         };
         drop(st);
         rebind(ctx, old, pTexture);
@@ -4590,6 +5097,7 @@ pub mod IDirect3DDevice9 {
         S_OK
     }
 
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_GetSamplerState
     /// HRESULT (DWORD Sampler; D3DSAMPLERSTATETYPE Type; DWORD* pValue)
     #[win32_derive::dllexport]
     pub fn GetSamplerState(
@@ -4608,9 +5116,10 @@ pub mod IDirect3DDevice9 {
                 pValue
             );
         }
+        // Wine: dlls/d3d9/device.c d3d9_device_GetSamplerState (an invalid sampler reads 0)
         let v = lock()
             .sampler_states
-            .get(sampler_index(Sampler))
+            .get(sampler_index(Sampler).unwrap_or(usize::MAX))
             .and_then(|t| t.get(Type as usize))
             .copied()
             .unwrap_or(0);
@@ -4618,6 +5127,7 @@ pub mod IDirect3DDevice9 {
         S_OK
     }
 
+    // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_sampler_state
     /// HRESULT (DWORD Sampler; D3DSAMPLERSTATETYPE Type; DWORD Value)
     // Wine: dlls/d3d9/device.c d3d9_device_SetSamplerState
     #[win32_derive::dllexport]
@@ -4637,14 +5147,19 @@ pub mod IDirect3DDevice9 {
                 Value
             );
         }
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_sampler_state (an invalid
+        // sampler is ignored)
+        let Some(i) = sampler_index(Sampler) else {
+            return S_OK;
+        };
         let mut st = lock();
         if let Some(b) = st.recording.as_mut() {
-            b.record_sampler_state(sampler_index(Sampler), Type, Value);
+            b.record_sampler_state(i, Type, Value);
             return S_OK;
         }
         if let Some(v) = st
             .sampler_states
-            .get_mut(sampler_index(Sampler))
+            .get_mut(i)
             .and_then(|t| t.get_mut(Type as usize))
         {
             *v = Value;
@@ -4837,6 +5352,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DPRIMITIVETYPE PrimitiveType; UINT StartVertex; UINT PrimitiveCount)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawPrimitive
+    // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitive (d3d9_generate_auto_mipmaps)
     #[win32_derive::dllexport]
     pub fn DrawPrimitive(
         ctx: &mut Context,
@@ -4859,13 +5376,17 @@ pub mod IDirect3DDevice9 {
             up: None,
             up_indices: None,
         };
+        gen_auto_mipmaps(ctx, &mut st);
         backend::draw(ctx, &mut st, &d);
+        flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
         S_OK
     }
 
     /// HRESULT (D3DPRIMITIVETYPE; INT BaseVertexIndex; UINT MinVertexIndex; UINT NumVertices; UINT startIndex; UINT primCount)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive
+    // Wine: dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitive (d3d9_generate_auto_mipmaps)
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitive(
         ctx: &mut Context,
@@ -4888,13 +5409,17 @@ pub mod IDirect3DDevice9 {
             up: None,
             up_indices: None,
         };
+        gen_auto_mipmaps(ctx, &mut st);
         backend::draw(ctx, &mut st, &d);
+        flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
         S_OK
     }
 
     /// HRESULT (D3DPRIMITIVETYPE primitive_type; UINT primitive_count; const void *data; UINT stride)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawPrimitiveUP
+    // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitiveUP (d3d9_generate_auto_mipmaps)
     #[win32_derive::dllexport]
     pub fn DrawPrimitiveUP(
         ctx: &mut Context,
@@ -4915,7 +5440,9 @@ pub mod IDirect3DDevice9 {
             up: Some((data, stride)),
             up_indices: None,
         };
+        gen_auto_mipmaps(ctx, &mut st);
         backend::draw(ctx, &mut st, &d);
+        flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
         // As in Direct3D, the UP call leaves stream 0 and the indices unset.
@@ -4926,6 +5453,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DPRIMITIVETYPE primitive_type; UINT min_vertex_idx; UINT vertex_count; UINT primitive_count; const void *index_data; D3DFORMAT index_format; const void *data; UINT stride)
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitiveUP
+    // Wine: dlls/d3d9/device.c d3d9_device_DrawIndexedPrimitiveUP (d3d9_generate_auto_mipmaps)
     #[win32_derive::dllexport]
     pub fn DrawIndexedPrimitiveUP(
         ctx: &mut Context,
@@ -4950,7 +5479,9 @@ pub mod IDirect3DDevice9 {
             up: Some((data, stride)),
             up_indices: Some((index_data, index_format)),
         };
+        gen_auto_mipmaps(ctx, &mut st);
         backend::draw(ctx, &mut st, &d);
+        flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
         let old = [
@@ -5411,46 +5942,61 @@ pub mod IDirect3DDevice9 {
     pub fn SetStreamSourceFreq(
         _ctx: &mut Context,
         _this: u32,
-        _StreamNumber: u32,
+        StreamNumber: u32,
         Divider: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetStreamSourceFreq");
         if super::tracing() {
             log::info!(
-                "trace IDirect3DDevice9::SetStreamSourceFreq StreamNumber={:#x} Divider={:#x}",
-                _StreamNumber,
-                Divider
+                "trace IDirect3DDevice9::SetStreamSourceFreq StreamNumber={StreamNumber:#x} Divider={Divider:#x}"
             );
         }
-        // Instancing isn't done: a divider other than 1 is ignored, and state blocks don't hold
-        // stream frequencies (Wine's do: wined3d/stateblock.c changed.streamFreq).
-        if Divider != 1 {
+        let Some(v) = stream_freq(StreamNumber, Divider) else {
+            return D3DERR_INVALIDCALL;
+        };
+        let mut st = lock();
+        // Wine records it into a state block being recorded (changed.streamFreq); our blocks
+        // don't hold stream frequencies: while recording, it's left out (stateblock.rs).
+        if st.recording.is_some() {
             crate::faked::faked!(
                 kind: "flag",
                 "d3d9",
-                "SetStreamSourceFreq (instancing) ignored, and not held by state blocks"
+                "SetStreamSourceFreq while recording a state block: not recorded"
             );
+            return S_OK;
+        }
+        if let Some(f) = st.stream_freq.get_mut(StreamNumber as usize) {
+            *f = v;
         }
         S_OK
     }
 
+    // provenance: wine-informed dlls/d3d9/device.c d3d9_device_GetStreamSourceFreq
     /// HRESULT (UINT StreamNumber; UINT* Divider)
     #[win32_derive::dllexport]
     pub fn GetStreamSourceFreq(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _StreamNumber: u32,
-        _Divider: u32,
+        StreamNumber: u32,
+        Divider: u32,
     ) -> u32 {
         note("IDirect3DDevice9::GetStreamSourceFreq");
         if super::tracing() {
             log::info!(
-                "trace IDirect3DDevice9::GetStreamSourceFreq StreamNumber={:#x} Divider={:#x}",
-                _StreamNumber,
-                _Divider
+                "trace IDirect3DDevice9::GetStreamSourceFreq StreamNumber={StreamNumber:#x} Divider={Divider:#x}"
             );
         }
-        E_NOTIMPL
+        // Wine: dlls/d3d9/device.c d3d9_device_GetStreamSourceFreq (flags | frequency); a
+        // stream past MaxStreams, which Wine would read past its array, or a null pointer:
+        // D3DERR_INVALIDCALL.
+        let Some(&v) = lock().stream_freq.get(StreamNumber as usize) else {
+            return D3DERR_INVALIDCALL;
+        };
+        if Divider == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        ctx.memory.write::<u32>(Divider, v);
+        S_OK
     }
 
     /// HRESULT (IDirect3DIndexBuffer9* pIndexData)
@@ -6887,6 +7433,8 @@ pub mod IDirect3DTexture9 {
     }
 
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType
+    // Wine: dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType
     #[win32_derive::dllexport]
     pub fn SetAutoGenFilterType(_ctx: &mut Context, this: u32, FilterType: u32) -> u32 {
         // Wine: dlls/d3d9/texture.c d3d9_texture_2d_SetAutoGenFilterType
@@ -6894,6 +7442,7 @@ pub mod IDirect3DTexture9 {
         super::set_autogen_filter(this, FilterType)
     }
 
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_GetAutoGenFilterType
     /// D3DTEXTUREFILTERTYPE ()
     #[win32_derive::dllexport]
     pub fn GetAutoGenFilterType(_ctx: &mut Context, this: u32) -> u32 {
@@ -6902,10 +7451,13 @@ pub mod IDirect3DTexture9 {
         super::autogen_filter(this)
     }
 
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_GenerateMipSubLevels
     /// void ()
     #[win32_derive::dllexport]
-    pub fn GenerateMipSubLevels(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GenerateMipSubLevels(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture9::GenerateMipSubLevels");
+        // Wine: dlls/d3d9/texture.c d3d9_texture_2d_GenerateMipSubLevels
+        super::gen_auto_mipmap(ctx, &mut lock(), this);
         0
     }
 
@@ -7143,6 +7695,8 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_cube_SetAutoGenFilterType
+    // Wine: dlls/d3d9/texture.c d3d9_texture_cube_SetAutoGenFilterType
     #[win32_derive::dllexport]
     pub fn SetAutoGenFilterType(_ctx: &mut Context, this: u32, FilterType: u32) -> u32 {
         // Wine: dlls/d3d9/texture.c d3d9_texture_cube_SetAutoGenFilterType
@@ -7150,6 +7704,7 @@ pub mod IDirect3DCubeTexture9 {
         super::set_autogen_filter(this, FilterType)
     }
 
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_GetAutoGenFilterType
     /// D3DTEXTUREFILTERTYPE ()
     #[win32_derive::dllexport]
     pub fn GetAutoGenFilterType(_ctx: &mut Context, this: u32) -> u32 {
@@ -7158,10 +7713,13 @@ pub mod IDirect3DCubeTexture9 {
         super::autogen_filter(this)
     }
 
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_2d_GenerateMipSubLevels
     /// void ()
     #[win32_derive::dllexport]
-    pub fn GenerateMipSubLevels(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GenerateMipSubLevels(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DCubeTexture9::GenerateMipSubLevels");
+        // Wine: dlls/d3d9/texture.c d3d9_texture_2d_GenerateMipSubLevels
+        super::gen_auto_mipmap(ctx, &mut lock(), this);
         0
     }
 
@@ -7391,6 +7949,7 @@ pub mod IDirect3DVolumeTexture9 {
         level_count(this)
     }
 
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_3d_SetAutoGenFilterType
     /// HRESULT (D3DTEXTUREFILTERTYPE FilterType)
     #[win32_derive::dllexport]
     pub fn SetAutoGenFilterType(_ctx: &mut Context, _this: u32, _FilterType: u32) -> u32 {
@@ -7399,6 +7958,7 @@ pub mod IDirect3DVolumeTexture9 {
         D3DERR_INVALIDCALL
     }
 
+    // provenance: wine-informed dlls/d3d9/texture.c d3d9_texture_3d_GetAutoGenFilterType
     /// D3DTEXTUREFILTERTYPE ()
     #[win32_derive::dllexport]
     pub fn GetAutoGenFilterType(_ctx: &mut Context, _this: u32) -> u32 {
@@ -7977,6 +8537,15 @@ mod edge_tests_scene;
 mod edge_tests_review;
 #[cfg(test)]
 mod stateblock_tests;
+
+#[cfg(test)]
+mod edge_tests_autogen;
+#[cfg(test)]
+mod edge_tests_instancing;
+#[cfg(test)]
+mod edge_tests_surface_copy;
+#[cfg(test)]
+mod format_check_tests;
 
 #[cfg(test)]
 mod guest_range_tests {
