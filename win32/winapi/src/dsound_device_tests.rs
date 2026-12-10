@@ -135,3 +135,73 @@ fn buffer_descriptions_as_wine() {
     wfx(ctx, 2, 2, 16, 0, None);
     assert_eq!(check(ctx), Err(0x8000_4001));
 }
+
+/// CreateSoundBuffer takes a DSBUFFERDESC (36 bytes) or a DSBUFFERDESC1 (20 bytes, as DirectX
+/// 3-6 programs pass it) and refuses any other dwSize with DSERR_INVALIDPARAM. Expected values
+/// are Microsoft's (dsound.h: DSBUFFERDESC1 is DSBUFFERDESC without guid3DAlgorithm) and Wine's
+/// (dsound.c DirectSoundDevice_CreateSoundBuffer: sizeof(DSBUFFERDESC) or sizeof(DSBUFFERDESC1)).
+/// A tag the mixer can't play (E_NOTIMPL) shows the description was taken past its size.
+#[test]
+fn buffer_description_sizes() {
+    in_own_process(
+        concat!(module_path!(), "::buffer_description_sizes"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            init();
+            device::register(DS, true);
+            wfx(ctx, 2, 2, 16, 0, None);
+            for (size, want) in [
+                (20, 0x8000_4001),
+                (36, 0x8000_4001),
+                (32, DSERR_INVALIDPARAM),
+            ] {
+                let d = desc(ctx, size, 0, 0x2400);
+                assert_eq!(
+                    IDirectSound::CreateSoundBuffer(ctx, DS, d, OUT, 0),
+                    want,
+                    "dwSize {size}"
+                );
+            }
+        },
+    );
+}
+
+/// A device's record goes once neither its count nor its IUnknown's is held, and IID_IUnknown
+/// asked of the IUnknown itself counts once (Wine: dsound.c IUnknownImpl_QueryInterface AddRefs
+/// the inner IUnknown once).
+#[test]
+fn device_records_released_and_unknown_counted_once() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::device_records_released_and_unknown_counted_once"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+            init();
+            unsafe { *std::ptr::addr_of_mut!(IDirectSound::VTABLE) = 0x5000 };
+            ctx.memory.write::<u32>(DS, 0x5000);
+            device::register(DS, true);
+            assert_eq!(device::count(), 1);
+            // IID_IUnknown {00000000-0000-0000-C000-000000000046}.
+            let riid = 0x2600;
+            ctx.memory
+                .write::<[u8; 16]>(riid, [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+            assert_eq!(IDirectSound::QueryInterface(ctx, DS, riid, OUT), DS_OK);
+            let unk = ctx.memory.read::<u32>(OUT);
+            assert_ne!(unk, DS);
+            assert_eq!(IDirectSound::QueryInterface(ctx, unk, riid, OUT), DS_OK);
+            assert_eq!(ctx.memory.read::<u32>(OUT), unk);
+            // Two references to the IUnknown: the second Release leaves none.
+            assert_eq!(IDirectSound::Release(ctx, unk), 1);
+            assert_eq!(IDirectSound::Release(ctx, unk), 0);
+            assert_eq!(device::count(), 1);
+            assert_eq!(IDirectSound::Release(ctx, DS), 0);
+            assert_eq!(device::count(), 0);
+        },
+    );
+}

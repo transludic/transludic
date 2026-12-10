@@ -2,6 +2,10 @@
 //! waveOutReset isn't done until the bytes left in the stream and then its own have played
 //! (Wine: dlls/winmm/waveform.c WINMM_Reset resets the client, so nothing old plays on and a
 //! new header is done only when its own frames have been rendered: WOD_PushData).
+//!
+//! The positions asserted here are invariants of our own model (Blocks: queued bytes, the
+//! leftover after a reset, retired as played), not values taken from Wine: what Wine fixes is
+//! the ordering they encode (nothing old done late, a new block done after its own frames).
 
 use super::*;
 

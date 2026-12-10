@@ -3,21 +3,31 @@ use runtime::Context;
 use crate::kernel32::HMODULE;
 
 /// Wine: dlls/winmm/playsound.c PlaySoundW plays a wave file, resource or alias (a NULL
-/// sound stops the current one). No sound is played here: stopping succeeds (nothing plays),
-/// anything else fails as Wine's does for a sound it can't open (FALSE), reported.
+/// sound, or SND_PURGE, stops the current one). No sound is played here: stopping succeeds
+/// (nothing plays), anything else fails as Wine's does for a sound it can't open (FALSE),
+/// reported.
 // provenance: wine-informed dlls/winmm/playsound.c PlaySoundW
 #[win32_derive::dllexport]
 pub fn PlaySoundW(
     _ctx: &mut Context,
     pszSound: u32, /* WSTR */
     _hmod: HMODULE,
-    _fdwSound: u32, /* SND_FLAGS */
+    fdwSound: u32, /* SND_FLAGS */
 ) -> bool {
-    if pszSound == 0 {
+    if stops(pszSound, fdwSound) {
         return true;
     }
     crate::faked::faked!("winmm", "PlaySoundW: no sound played (FALSE)");
     false
+}
+
+/// SND_PURGE: stop the sounds playing (Microsoft's PlaySound documentation).
+const SND_PURGE: u32 = 0x40;
+
+/// A PlaySound call that only stops sound (no sound named, or SND_PURGE): TRUE, as nothing plays.
+// Wine: dlls/winmm/playsound.c MULTIMEDIA_PlaySound (a NULL sound or SND_PURGE: stop, TRUE)
+fn stops(sound: u32, flags: u32) -> bool {
+    sound == 0 || flags & SND_PURGE != 0
 }
 
 // Auxiliary audio devices (CD audio volume) and mixers: there are none. Galaxy asks for them to
@@ -59,14 +69,14 @@ pub fn auxGetVolume(_ctx: &mut Context, _uDeviceID: u32, _lpdwVolume: u32) -> u3
     MMSYSERR_INVALHANDLE
 }
 
-/// PlaySoundA: as PlaySoundW, no sound is played: stopping (NULL) succeeds, anything else FALSE,
+/// PlaySoundA: as PlaySoundW, no sound is played: stopping (NULL, SND_PURGE) succeeds, anything else FALSE,
 /// reported.
 // Wine: dlls/winmm/playsound.c PlaySoundA -> MULTIMEDIA_PlaySound
 // provenance: wine-informed dlls/winmm/playsound.c PlaySoundA
 #[win32_derive::dllexport]
-pub fn PlaySoundA(_ctx: &mut Context, pszSound: u32, _hmod: HMODULE, _fdwSound: u32) -> bool {
+pub fn PlaySoundA(_ctx: &mut Context, pszSound: u32, _hmod: HMODULE, fdwSound: u32) -> bool {
     // As PlaySoundW (issue 0944: it reported success silently).
-    if pszSound == 0 {
+    if stops(pszSound, fdwSound) {
         return true;
     }
     crate::faked::faked!("winmm", "PlaySoundA: no sound played (FALSE)");

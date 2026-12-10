@@ -641,12 +641,20 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (DWORD dwEffectsCount; LPDSEFFECTDESC pDSFXDesc; LPDWORD pdwResultCodes)
-    #[win32_derive::dllexport]
-    /// No effects here: each result code DSFXR_UNKNOWN, then Wine's argument checks, then
-    /// DSERR_CONTROLUNAVAIL without DSBCAPS_CTRLFX; with it, refused too (faked: Wine applies
-    /// DMO effects). Issue 0935: it answered S_OK, the result codes unwritten.
-    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFX
+    ///
+    /// The mixer has no DMO effects. Removing every effect (no count, no descriptions, no result
+    /// codes) is DS_OK on a DSBCAPS_CTRLFX buffer that isn't playing: there are none to remove.
+    /// Asking for effects is refused, each result code DSFXR_UNKNOWN (faked: DirectSound applies
+    /// them). A count without descriptions, or descriptions or codes without a count, is
+    /// E_INVALIDARG; a buffer made without DSBCAPS_CTRLFX DSERR_CONTROLUNAVAIL; a playing buffer
+    /// DSERR_INVALIDCALL. Issue 0935: it answered S_OK for everything, the result codes
+    /// unwritten.
+    // Microsoft: IDirectSoundBuffer8::SetFX ("To remove all effects, set dwEffectsCount to 0 and
+    // pDSFXDesc and pdwResultCodes to NULL"; DSERR_INVALIDCALL while playing or locked;
+    // DSERR_CONTROLUNAVAIL without DSBCAPS_CTRLFX). Wine: dlls/dsound/buffer.c
+    // IDirectSoundBufferImpl_SetFX agrees on the codes.
     // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFX
+    #[win32_derive::dllexport]
     pub fn SetFX(
         ctx: &mut Context,
         this: u32,
@@ -657,7 +665,26 @@ pub mod IDirectSoundBuffer8 {
         const DSFXR_UNKNOWN: u32 = 5;
         const E_INVALIDARG: u32 = 0x8007_0057;
         const DSERR_CONTROLUNAVAIL: u32 = 0x8878_001e;
+        const DSERR_INVALIDCALL: u32 = 0x8878_0032;
         note("IDirectSoundBuffer8::SetFX");
+        let remove_all = dwEffectsCount == 0;
+        let well_formed = if remove_all {
+            pDSFXDesc == 0 && pdwResultCodes == 0
+        } else {
+            pDSFXDesc != 0
+        };
+        if !well_formed {
+            return E_INVALIDARG;
+        }
+        if !dsound::has_caps(this, dsound::DSBCAPS_FLAGS::CTRLFX) {
+            return DSERR_CONTROLUNAVAIL;
+        }
+        if dsound::is_playing(this) {
+            return DSERR_INVALIDCALL;
+        }
+        if remove_all {
+            return S_OK;
+        }
         if pdwResultCodes != 0 {
             for i in 0..dwEffectsCount.min(4096) {
                 let at = pdwResultCodes.wrapping_add(i.wrapping_mul(4));
@@ -669,14 +696,6 @@ pub mod IDirectSoundBuffer8 {
                     return E_INVALIDARG;
                 }
             }
-        }
-        if (dwEffectsCount > 0 && pDSFXDesc == 0)
-            || (dwEffectsCount == 0 && (pDSFXDesc != 0 || pdwResultCodes != 0))
-        {
-            return E_INVALIDARG;
-        }
-        if !dsound::has_caps(this, dsound::DSBCAPS_FLAGS::CTRLFX) {
-            return DSERR_CONTROLUNAVAIL;
         }
         crate::faked::faked!(
             "dsound",

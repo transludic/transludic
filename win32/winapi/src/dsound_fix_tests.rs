@@ -72,9 +72,11 @@ fn set_frequency_range_and_original() {
     );
 }
 
-/// Issue 0936: CreateSoundBuffer with nowhere to put the buffer is DSERR_INVALIDPARAM, and an
-/// outer unknown DSERR_NOAGGREGATION with the out pointer NULL (Wine: dsound.c
-/// DirectSoundDevice_CreateSoundBuffer); before, an assert and a write to address 0.
+/// Issue 0936: CreateSoundBuffer with nowhere to put the buffer is DSERR_INVALIDPARAM (Wine:
+/// dsound.c DirectSoundDevice_CreateSoundBuffer), and an outer unknown DSERR_NOAGGREGATION with
+/// the out pointer NULL (Microsoft's IDirectSound8::CreateSoundBuffer documentation: pUnkOuter
+/// "must be NULL", DSERR_NOAGGREGATION among its errors; Wine doesn't check it); before, an
+/// assert and a write to address 0.
 #[test]
 fn create_sound_buffer_out_and_aggregation() {
     crate::test_util::in_own_process(
@@ -148,4 +150,72 @@ fn direct_sound_create_has_an_address() {
             .binary_search_by(|(k, _)| (*k).cmp("dsound::DirectSoundCreate"))
             .is_ok()
     );
+}
+
+// Ported from Wine's dlls/dsound/tests/duplex.c test_create (lines 180-215; Wine-oracle: the
+// codes it accepts without a capture device)
+/// DirectSoundFullDuplexCreate: NULL ppDSFD is DSERR_INVALIDPARAM, an outer unknown
+/// DSERR_NOAGGREGATION with *ppDSFD NULL (Wine: duplex.c DirectSoundFullDuplexCreate); without a capture device, creating with the default
+/// devices fails as Wine's test allows (DSERR_NODRIVER, DSERR_ALLOCATED, E_FAIL or
+/// DSERR_INVALIDCALL), *ppDSFD NULL; and the playback and capture devices swapped fail with
+/// DSERR_NODRIVER or DSERR_INVALIDCALL.
+#[test]
+fn full_duplex_create() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::full_duplex_create"), || {
+        let mut ctx = crate::test_util::context();
+        let ctx = &mut ctx;
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        init();
+        // Vtables a translated program would have (their addresses only matter as identities).
+        unsafe {
+            *std::ptr::addr_of_mut!(crate::dsound8::FullDuplexUnknown::VTABLE) = 0x5000;
+            *std::ptr::addr_of_mut!(crate::dsound8::IDirectSoundFullDuplex::VTABLE) = 0x5100;
+            *std::ptr::addr_of_mut!(crate::dsound8::IDirectSound8::VTABLE) = 0x5200;
+            *std::ptr::addr_of_mut!(IDirectSound::VTABLE) = 0x5300;
+            *std::ptr::addr_of_mut!(IDirectSoundBuffer::VTABLE) = 0x5400;
+            *std::ptr::addr_of_mut!(crate::dsound8::IDirectSoundBuffer8::VTABLE) = 0x5500;
+        }
+        let (cdesc, desc, out, cbuf, buf, guids) = (0x3000, 0x3100, 0x3200, 0x3204, 0x3208, 0x3300);
+        // Wine's test's descriptions: 8000 Hz mono 16-bit PCM, 8192 bytes; capture
+        // DSCBCAPS_WAVEMAPPED, render DSBCAPS_GLOBALFOCUS.
+        let wfex = 0x3400;
+        ctx.memory
+            .write::<[u16; 9]>(wfex, [1, 1, 8000, 0, 16000, 0, 2, 16, 0]);
+        ctx.memory
+            .write::<[u32; 9]>(cdesc, [36, 0x8000_0000, 8192, 0, wfex, 0, 0, 0, 0]);
+        ctx.memory
+            .write::<[u32; 9]>(desc, [36, 0x8000, 8192, 0, wfex, 0, 0, 0, 0]);
+        let create = |ctx: &mut Context, cap: u32, play: u32, ppdsfd: u32, outer: u32| {
+            DirectSoundFullDuplexCreate(ctx, cap, play, cdesc, desc, 0, 3, ppdsfd, cbuf, buf, outer)
+        };
+        assert_eq!(create(ctx, 0, 0, 0, 0), DSERR_INVALIDPARAM);
+        ctx.memory.write::<u32>(out, 0xdead);
+        assert_eq!(create(ctx, 0, 0, out, 0x7777), 0x8004_0110);
+        assert_eq!(ctx.memory.read::<u32>(out), 0);
+        const NODRIVER: u32 = 0x8878_0078;
+        const ALLOCATED: u32 = 0x8878_000a;
+        const E_FAIL: u32 = 0x8000_4005;
+        const INVALIDCALL: u32 = 0x8878_0032;
+        ctx.memory.write::<u32>(out, 0xdead);
+        let hr = create(ctx, 0, 0, out, 0);
+        assert!(
+            [NODRIVER, ALLOCATED, E_FAIL, INVALIDCALL].contains(&hr),
+            "{hr:#x}"
+        );
+        assert_eq!(ctx.memory.read::<u32>(out), 0);
+        // DSDEVID_DefaultVoicePlayback {DEF00002-...} as the capture device, and
+        // DSDEVID_DefaultVoiceCapture {DEF00003-...} as the playback one.
+        let tail = [
+            0x6d, 0x9c, 0xed, 0x47, 0xaa, 0xf1, 0x4d, 0xda, 0x8f, 0x2b, 0x5c, 0x03,
+        ];
+        for (i, data1) in [0xdef0_0002u32, 0xdef0_0003].into_iter().enumerate() {
+            let at = guids + 16 * i as u32;
+            ctx.memory.write::<u32>(at, data1);
+            ctx.memory.write::<[u8; 12]>(at + 4, tail);
+        }
+        let hr = create(ctx, guids, guids + 16, out, 0);
+        assert!([NODRIVER, INVALIDCALL].contains(&hr), "{hr:#x}");
+        assert_eq!(ctx.memory.read::<u32>(out), 0);
+    });
 }

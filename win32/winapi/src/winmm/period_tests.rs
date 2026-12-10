@@ -25,4 +25,8 @@ fn play_sound_a_as_play_sound_w() {
     ctx.memory.write::<[u8; 4]>(name, *b"ding");
     assert!(PlaySoundA(&mut ctx, 0, 0, 0));
     assert!(!PlaySoundA(&mut ctx, name, 0, 0));
+    // SND_PURGE with a name stops sound: TRUE (Wine: playsound.c MULTIMEDIA_PlaySound).
+    assert!(PlaySoundA(&mut ctx, name, 0, 0x40));
+    assert!(PlaySoundW(&mut ctx, name, 0, 0x40));
+    assert!(!PlaySoundW(&mut ctx, name, 0, 0));
 }

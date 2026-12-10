@@ -77,3 +77,56 @@ fn handed_out_interfaces_answer_as_their_buffer() {
         },
     );
 }
+
+/// Issue 0935: SetFX. Expected values from Microsoft's IDirectSoundBuffer8::SetFX documentation
+/// (remove all effects with a count of 0 and both pointers NULL; DSERR_CONTROLUNAVAIL without
+/// DSBCAPS_CTRLFX; DSERR_INVALIDCALL while playing) and Wine's dlls/dsound/buffer.c
+/// IDirectSoundBufferImpl_SetFX (E_INVALIDARG for a count without descriptions, or descriptions
+/// or codes without a count), which agree.
+#[test]
+fn set_fx_removes_all_and_refuses_effects() {
+    in_own_process(
+        concat!(module_path!(), "::set_fx_removes_all_and_refuses_effects"),
+        || {
+            let mut ctx = context();
+            const E_INVALIDARG: u32 = 0x8007_0057;
+            const CONTROLUNAVAIL: u32 = 0x8878_001e;
+            const INVALIDCALL: u32 = 0x8878_0032;
+            let (fx, plain, playing, desc, codes) = (0x3100, 0x3200, 0x3300, 0x3400, 0x3500);
+            dsound::insert_test_buffer_with(fx, dsound::DSBCAPS_FLAGS::CTRLFX, false);
+            dsound::insert_test_buffer_with(plain, dsound::DSBCAPS_FLAGS::empty(), false);
+            dsound::insert_test_buffer_with(playing, dsound::DSBCAPS_FLAGS::CTRLFX, true);
+            // Removing every effect.
+            assert_eq!(IDirectSoundBuffer8::SetFX(&mut ctx, fx, 0, 0, 0), S_OK);
+            assert_eq!(
+                IDirectSoundBuffer8::SetFX(&mut ctx, plain, 0, 0, 0),
+                CONTROLUNAVAIL
+            );
+            assert_eq!(
+                IDirectSoundBuffer8::SetFX(&mut ctx, playing, 0, 0, 0),
+                INVALIDCALL
+            );
+            // Malformed calls.
+            assert_eq!(
+                IDirectSoundBuffer8::SetFX(&mut ctx, fx, 1, 0, 0),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                IDirectSoundBuffer8::SetFX(&mut ctx, fx, 0, desc, 0),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                IDirectSoundBuffer8::SetFX(&mut ctx, fx, 0, 0, codes),
+                E_INVALIDARG
+            );
+            // Effects asked for: refused, each code DSFXR_UNKNOWN (5).
+            ctx.memory.write::<[u32; 2]>(codes, [0xdead, 0xdead]);
+            assert_eq!(
+                IDirectSoundBuffer8::SetFX(&mut ctx, fx, 2, desc, codes),
+                CONTROLUNAVAIL
+            );
+            assert_eq!(ctx.memory.read::<[u32; 2]>(codes), [5, 5]);
+            assert!(crate::faked::snapshot_json().contains("SetFX"));
+        },
+    );
+}

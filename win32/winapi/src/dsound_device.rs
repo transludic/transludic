@@ -111,24 +111,43 @@ pub(crate) fn add_ref(obj: u32) -> u32 {
 }
 
 /// Release: the count left (0 for an unknown object). The object isn't freed (a program holding
-/// a stale pointer keeps working).
+/// a stale pointer keeps working), but once neither count is held its record is dropped, so the
+/// table doesn't grow with every DirectSoundCreate; a stale pointer then behaves as an unknown
+/// object.
 pub(crate) fn release(obj: u32) -> u32 {
-    with(obj, |d, is_unk| {
-        let r = if is_unk { &mut d.unk_refs } else { &mut d.refs };
-        *r = r.saturating_sub(1);
-        *r
-    })
-    .unwrap_or(0)
+    let mut all = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = all
+        .iter()
+        .position(|d| d.obj == obj || (d.unk != 0 && d.unk == obj))
+    else {
+        return 0;
+    };
+    let d = &mut all[i];
+    let is_unk = d.unk == obj && d.obj != obj;
+    let r = if is_unk { &mut d.unk_refs } else { &mut d.refs };
+    *r = r.saturating_sub(1);
+    let left = *r;
+    if d.refs == 0 && d.unk_refs == 0 {
+        all.swap_remove(i);
+    }
+    left
 }
 
-/// The object's separate IUnknown, AddRef'd: made on first use as another object with the same
-/// vtable (its QueryInterface, AddRef and Release are the IUnknown methods). An unknown object
-/// is its own IUnknown.
+/// How many devices the table holds (tests: it shrinks as they are released).
+#[cfg(test)]
+pub(crate) fn count() -> usize {
+    DEVICES.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// The object's separate IUnknown and whether this call counted the reference handed out: made
+/// on first use as another object with the same vtable (its QueryInterface, AddRef and Release
+/// are the IUnknown methods), AddRef'd when it already existed. An unknown object is its own
+/// IUnknown, not counted here (the caller AddRefs it).
 // Wine: dlls/dsound/dsound.c IUnknownImpl_QueryInterface (IID_IUnknown: &This->IUnknown_inner)
-pub(crate) fn unknown(ctx: &mut Context, obj: u32) -> u32 {
+pub(crate) fn unknown(ctx: &mut Context, obj: u32) -> (u32, bool) {
     let have = with(obj, |d, _| d.unk);
     match have {
-        None => obj,
+        None => (obj, false),
         Some(0) => {
             let vtable = crate::Ptr::<u32>::new(obj).read(&ctx.memory).unwrap_or(0);
             let unk = super::IDirectSound::new(ctx);
@@ -137,11 +156,11 @@ pub(crate) fn unknown(ctx: &mut Context, obj: u32) -> u32 {
                 d.unk = unk;
                 d.unk_refs = 1;
             });
-            unk
+            (unk, true)
         }
         Some(unk) => {
             add_ref(unk);
-            unk
+            (unk, true)
         }
     }
 }

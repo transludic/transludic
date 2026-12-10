@@ -546,6 +546,14 @@ pub fn waveOutReset(ctx: &mut Context, hwo: u32) -> u32 {
     else {
         return MMSYSERR_INVALHANDLE;
     };
+    // A paused device is stopped by the reset, and the next waveOutWrite plays again (Wine:
+    // WINMM_Reset stops the stream, WOD_PushData restarts it); left paused, nothing written after
+    // the reset would ever play or be returned.
+    if let Some(w) = state().wave.as_ref() {
+        w.position
+            .paused
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
     let want = reset
         .0
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)

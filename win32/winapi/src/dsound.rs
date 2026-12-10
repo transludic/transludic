@@ -98,6 +98,9 @@ const DSERR_CONTROLUNAVAIL: u32 = make_dserror(30);
 const DSERR_UNINITIALIZED: u32 = make_dserror(170);
 const DSERR_PRIOLEVELNEEDED: u32 = make_dserror(70);
 
+#[path = "dsound_wine.rs"]
+mod wine;
+use wine::check_desc;
 #[path = "dsound_device.rs"]
 pub(crate) mod device;
 
@@ -1381,98 +1384,6 @@ fn check_device(ctx: &Context, lpGuid: u32) -> Result<(), u32> {
     Err(DSERR_INVALIDPARAM)
 }
 
-/// The buffer description's rules before a buffer is made: a primary buffer takes no format and
-/// no DSBCAPS_CTRLFX; a secondary one needs a format we can mix (PCM, IEEE float, or
-/// WAVE_FORMAT_EXTENSIBLE of either), consistent (whole bytes per sample, channels, a rate, a
-/// byte rate, nBlockAlign = channels * bytes), two channels at most unless extensible, and an
-/// extensible one with the 22 extra bytes (more only as a full WAVEFORMATEXTENSIBLE of PCM or
-/// float: DSERR_CONTROLUNAVAIL otherwise), a PCM or float SubFormat, and wValidBitsPerSample
-/// no more than wBitsPerSample.
-// Wine: dlls/dsound/dsound.c DirectSoundDevice_CreateSoundBuffer (its checks, in this order)
-// provenance: wine-informed dlls/dsound/dsound.c DirectSoundDevice_CreateSoundBuffer
-fn check_desc(ctx: &Context, desc: &DSBUFFERDESC) -> Result<(), u32> {
-    const E_NOTIMPL: u32 = 0x8000_4001;
-    const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
-    // KSDATAFORMAT_SUBTYPE_PCM and _IEEE_FLOAT: {0000000n-0000-0010-8000-00aa00389b71}.
-    const SUBTYPE_TAIL: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
-    if !desc.dwFlags.contains(DSBCAPS_FLAGS::PRIMARYBUFFER)
-        && desc.dwFlags.contains(DSBCAPS_FLAGS::LOCHARDWARE)
-    {
-        return Ok(()); // refused below (DSERR_UNSUPPORTED), as Wine's next check
-    }
-    if desc.dwFlags.contains(DSBCAPS_FLAGS::PRIMARYBUFFER) {
-        if desc.lpwfxFormat != 0 || desc.dwFlags.contains(DSBCAPS_FLAGS::CTRLFX) {
-            // A format, or DSBCAPS_CTRLFX.
-            return Err(DSERR_INVALIDPARAM);
-        }
-        return Ok(());
-    }
-    if desc.lpwfxFormat == 0 {
-        return Err(DSERR_INVALIDPARAM);
-    }
-    let Some(fmt) = crate::Ptr::<WAVEFORMATEX>::new(desc.lpwfxFormat).read(&ctx.memory) else {
-        crate::guest::bad_pointer("IDirectSound::CreateSoundBuffer", desc.lpwfxFormat);
-        return Err(DSERR_INVALIDPARAM);
-    };
-    let (tag, channels, rate, avg, align, bits, cb) = (
-        fmt.wFormatTag,
-        fmt.nChannels,
-        fmt.nSamplesPerSec,
-        fmt.nAvgBytesPerSec,
-        fmt.nBlockAlign,
-        fmt.wBitsPerSample,
-        fmt.cbSize,
-    );
-    if tag != WAVE_FORMAT_PCM && tag != WAVE_FORMAT_IEEE_FLOAT && tag != WAVE_FORMAT_EXTENSIBLE {
-        return Err(E_NOTIMPL);
-    }
-    if bits < 8
-        || bits % 8 != 0
-        || channels == 0
-        || rate == 0
-        || avg == 0
-        || u32::from(align) != u32::from(channels).saturating_mul(u32::from(bits >> 3))
-    {
-        return Err(DSERR_INVALIDPARAM);
-    }
-    if channels > 2 && tag != WAVE_FORMAT_EXTENSIBLE {
-        return Err(DSERR_INVALIDPARAM);
-    }
-    if tag == WAVE_FORMAT_EXTENSIBLE {
-        // WAVEFORMATEXTENSIBLE: 22 bytes after the WAVEFORMATEX (40 in all).
-        if cb < 22 {
-            return Err(DSERR_INVALIDPARAM);
-        }
-        let ext = crate::guest::bytes(&ctx.memory, desc.lpwfxFormat.wrapping_add(18), 22)
-            .map(<[u8]>::to_vec)
-            .unwrap_or_default();
-        let valid_bits = ext.get(..2).map_or(0, |b| {
-            b.iter().rev().fold(0u16, |a, &x| (a << 8) | u16::from(x))
-        });
-        let sub = ext.get(6..22).unwrap_or_default();
-        let known = sub.get(4..) == Some(&SUBTYPE_TAIL[..])
-            && sub.get(1..4) == Some(&[0, 0, 0][..])
-            && matches!(sub.first(), Some(1 | 3));
-        if cb > 22 && !(known && cb == 40) {
-            return Err(DSERR_CONTROLUNAVAIL);
-        }
-        if !known {
-            if sub.iter().any(|&b| b != 0) {
-                crate::faked::faked!(
-                    "dsound",
-                    "CreateSoundBuffer: a WAVE_FORMAT_EXTENSIBLE SubFormat other than PCM/float: DSERR_INVALIDPARAM (as Wine)"
-                );
-            }
-            return Err(DSERR_INVALIDPARAM);
-        }
-        if valid_bits > bits {
-            return Err(DSERR_INVALIDPARAM);
-        }
-    }
-    Ok(())
-}
-
 /// A new IDirectSound object (DirectSoundCreate, or CoCreateInstance of CLSID_DirectSound).
 pub fn create(ctx: &mut Context) -> u32 {
     init();
@@ -1849,8 +1760,8 @@ pub mod IDirectSound {
         match crate::faked::guid_name(&g) {
             // Its separate IUnknown. Wine: dsound.c IUnknownImpl_QueryInterface.
             Some("IID_IUnknown") => {
-                let unk = device::unknown(ctx, this);
-                if unk == this {
+                let (unk, counted) = device::unknown(ctx, this);
+                if !counted {
                     AddRef(ctx, this);
                 }
                 ctx.memory.write::<u32>(ppv, unk);
@@ -1914,11 +1825,14 @@ pub mod IDirectSound {
             }
             return DSERR_INVALIDPARAM;
         };
-        // DSBUFFERDESC or DSBUFFERDESC1 (without guid3DAlgorithm), and somewhere to put it.
-        if (desc.dwSize != 36 && desc.dwSize != 32) || lplpDirectSoundBuffer == 0 {
+        // DSBUFFERDESC (36 bytes) or DSBUFFERDESC1 (20: without guid3DAlgorithm, as DirectX 3-6
+        // programs pass), and somewhere to put it.
+        if (desc.dwSize != 36 && desc.dwSize != 20) || lplpDirectSoundBuffer == 0 {
             return DSERR_INVALIDPARAM;
         }
         ctx.memory.write::<u32>(lplpDirectSoundBuffer, 0);
+        // Microsoft: IDirectSound8::CreateSoundBuffer (pUnkOuter "must be NULL";
+        // DSERR_NOAGGREGATION). Wine doesn't check it.
         if pUnkOuter != 0 {
             return DSERR_NOAGGREGATION;
         }
@@ -3711,10 +3625,24 @@ pub(crate) fn has_caps(buffer: u32, flags: DSBCAPS_FLAGS) -> bool {
         .is_some_and(|b| b.caps_flags.contains(flags))
 }
 
+/// Whether the buffer is playing (an unknown one: no).
+pub(crate) fn is_playing(buffer: u32) -> bool {
+    lock().buffers.get(&buffer).is_some_and(|b| b.playing)
+}
+
 /// A plain live test buffer (64 bytes, mono 16-bit, no caps) at `addr`, for other modules'
 /// tests.
 #[cfg(test)]
 pub(crate) fn insert_test_buffer(addr: u32) {
+    insert_test_buffer_with(addr, DSBCAPS_FLAGS::empty(), false);
+}
+
+/// A plain live test buffer at `addr` with `caps` and playing or not.
+#[cfg(test)]
+pub(crate) fn insert_test_buffer_with(addr: u32, caps: DSBCAPS_FLAGS, playing: bool) {
     init();
-    lock().buffers.insert(addr, edge_tests::buffer(64, 1, 16));
+    let mut b = edge_tests::buffer(64, 1, 16);
+    b.caps_flags = caps;
+    b.playing = playing;
+    lock().buffers.insert(addr, b);
 }

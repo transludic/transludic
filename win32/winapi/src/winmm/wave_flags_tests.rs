@@ -222,6 +222,11 @@ fn pause_and_restart() {
         assert!(paused(()));
         assert_eq!(waveOutRestart(ctx, HWO), 0);
         assert!(!paused(()));
+        // A reset after a pause stops the device, and what is written next plays (Wine:
+        // WINMM_Reset, then WOD_PushData starts the stream again).
+        assert_eq!(waveOutPause(ctx, HWO), 0);
+        assert_eq!(waveOutReset(ctx, HWO), 0);
+        assert!(!paused(()));
         state().wave = None;
     });
 }
