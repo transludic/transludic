@@ -79,7 +79,7 @@ Copyright lines of the Wine files each one derives from are at its top.
   msacm32_adpcm_wine.rs (dlls/msadp32.acm); ws2_32_tests.rs (a test table);
   winmm/mmio_wine.rs, mmio_tests.rs, wave_flags_tests.rs (dlls/winmm mmio.c and
   its tests);
-  dsound_wine.rs (CreateSoundBuffer's description checks, dlls/dsound/dsound.c);
+  win32/winapi/src/dsound_wine.rs (CreateSoundBuffer's description checks, dlls/dsound/dsound.c);
   msvcrt/string.rs strtok (dlls/msvcrt/string.c); shell32.rs (a test); user32/wine_tests.rs; user32/misc.rs (system colors
   25-30, dlls/win32u/sysparams.c); gdi32/misc.rs (the
   GetDeviceCaps constants); win32/winapi/src/dinput.rs, win32/winapi/src/shell32.rs,
