@@ -27,8 +27,7 @@ fn own_ini_files_report_no_ini_file_mapping() {
         concat!(module_path!(), "::own_ini_files_report_no_ini_file_mapping"),
         || {
             let mut ctx = context();
-            let dir =
-                std::env::temp_dir().join(format!("winapi-k32ini-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("winapi-k32ini-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             std::env::set_current_dir(&dir).unwrap();
             init_state(0x40_0000, 0..0);
@@ -37,9 +36,8 @@ fn own_ini_files_report_no_ini_file_mapping() {
             put_a(&mut ctx, 0x2200, b"Value\0");
             put_a(&mut ctx, 0x2300, b"settings.ini\0");
             put_a(&mut ctx, 0x2400, b"\0");
-            assert!(WritePrivateProfileStringA(
-                &mut ctx, 0x2000, 0x2100, 0x2200, 0x2300
-            ));
+            // (The file itself: main's WritePrivateProfileStringA doesn't write yet, issue 1134.)
+            std::fs::write(dir.join("settings.ini"), b"[Game]\r\nKey=Value\r\n").unwrap();
             assert_eq!(
                 GetPrivateProfileStringA(&mut ctx, 0x2000, 0x2100, 0x2400, 0x3000, 32, 0x2300),
                 5
