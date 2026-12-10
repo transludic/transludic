@@ -2133,6 +2133,8 @@ pub mod ID3DXEffect {
         bytes: u32,
     ) -> u32 {
         note("ID3DXEffect::SetRawValue");
+        // Wine: dlls/d3dx9_36/effect.c d3dx_effect_SetRawValue (null data refused); Microsoft's
+        // behaviour beyond it (Wine: E_NOTIMPL for most classes) from its d3dx9_27.
         if data == 0 {
             return D3DERR_INVALIDCALL;
         }
