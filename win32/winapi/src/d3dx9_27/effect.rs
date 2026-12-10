@@ -169,13 +169,13 @@ fn resolve_param(ctx: &Context, this: u32, h: u32) -> Option<(u32, usize)> {
 /// CloneEffect's copy of every top-level parameter's value and of the parameter, technique and
 /// pass annotations, from `src` into its fresh clone `dst` (same data, so the same parameter
 /// indices and layout; issue 978). Wine: dlls/d3dx9_36/effect.c copy_parameter: numbers and
-/// structs by value, strings too (Wine duplicates the string; the guest pointer is shared
-/// here), textures and shaders by reference when both effects use one device, samplers not at
-/// all. Wine skips pool-shared parameters, whose values its pool already shares; winapi's
-/// effects keep their own (the faked! site in `create`), so those are copied as well.
+/// structs member by member, strings by pointer (the clone's own copy freed), textures and
+/// shaders by reference when both effects use one device, samplers not at all. Wine skips
+/// pool-shared parameters, whose values its pool already shares; winapi's effects keep their
+/// own (the faked! site in `set_pool`), so those are copied as well (faked! below).
 fn copy_values(ctx: &mut Context, src: u32, dst: u32, device: u32) {
     // (index, its words) for numbers and strings; (index, object) for references.
-    let Some((words, refs, same_device)) = with(src, |e| {
+    let Some((words, strs, refs, same_device, pooled)) = with(src, |e| {
         let f = &e.fx;
         let mut list: Vec<usize> = Vec::new();
         for &p in &f.top {
@@ -190,12 +190,24 @@ fn copy_values(ctx: &mut Context, src: u32, dst: u32, device: u32) {
                 list.extend(&pass.annotations);
             }
         }
-        let (mut words, mut refs) = (Vec::new(), Vec::new());
-        for p in list {
+        let (mut words, mut strs, mut refs) = (Vec::new(), Vec::new(), Vec::new());
+        // Structs and arrays go member by member: a texture or shader inside one is a
+        // reference (AddRef'd below), never raw words. Wine's copy_parameter memcpys a
+        // D3DXPT_VOID struct whole, object members included and without an AddRef, which
+        // would leave the clone a pointer it doesn't own (review of issue 978).
+        list.reverse();
+        while let Some(p) = list.pop() {
             let Some(q) = f.params.get(p) else { continue };
+            if !q.members.is_empty() && (q.ty == fx::PT_VOID || q.element_count != 0) {
+                list.extend(q.members.iter().rev());
+                continue;
+            }
             match q.ty {
-                fx::PT_VOID | fx::PT_BOOL | fx::PT_INT | fx::PT_FLOAT | fx::PT_STRING => {
+                fx::PT_BOOL | fx::PT_INT | fx::PT_FLOAT => {
                     words.push((p, f.words(p)));
+                }
+                fx::PT_STRING if q.bytes >= 4 => {
+                    strs.push((p, f.word(q.data)));
                 }
                 t if (fx::is_texture(t) || fx::is_shader(t)) && q.bytes >= 4 => {
                     refs.push((p, f.word(q.data)));
@@ -203,15 +215,26 @@ fn copy_values(ctx: &mut Context, src: u32, dst: u32, device: u32) {
                 _ => {}
             }
         }
-        (words, refs, e.device == device)
+        (words, strs, refs, e.device == device, e.pool != 0)
     }) else {
         return;
     };
-    let refs: Vec<(usize, u32)> = if same_device {
-        refs.into_iter().filter(|&(_, v)| v != 0).collect()
-    } else {
-        Vec::new()
-    };
+    if pooled {
+        crate::faked::faked!(
+            "d3dx9",
+            "ID3DXEffect::CloneEffect in a pool: shared parameters' values are copied to the clone (Wine leaves them to the pool)"
+        );
+    }
+    if !same_device {
+        crate::faked::faked!(
+            "d3dx9",
+            "ID3DXEffect::CloneEffect to another device: textures and shaders are left unset, as Wine (not probed against Microsoft's d3dx9)"
+        );
+    }
+    // Strings: the clone gets the source's pointer, as Microsoft's d3dx9_27 (GetString of both
+    // gives one pointer: tools/wineprobe/d3dx9_effect_clone_struct.ms-d3dx9_27.txt); Wine
+    // strdups. Effects never free their strings (SetString and Release leave them), so the
+    // shared one outlives either effect; the clone's own fresh copy is freed below.
     let released = with(dst, |e| {
         let f = &mut e.fx;
         for (p, w) in &words {
@@ -225,6 +248,21 @@ fn copy_values(ctx: &mut Context, src: u32, dst: u32, device: u32) {
             }
             f.set_dirty(*p);
         }
+        let mut old_strs = Vec::new();
+        for &(p, v) in &strs {
+            let Some(at) = f.params.get(p).map(|q| q.data) else {
+                continue;
+            };
+            if at.saturating_add(4) > f.values.len() {
+                continue;
+            }
+            let own = f.word(at);
+            if own != v {
+                old_strs.push(own);
+            }
+            f.set_word(at, v);
+            f.set_dirty(p);
+        }
         let mut old = Vec::new();
         for &(p, v) in &refs {
             let Some(at) = f.params.get(p).map(|q| q.data) else {
@@ -237,9 +275,13 @@ fn copy_values(ctx: &mut Context, src: u32, dst: u32, device: u32) {
             f.set_word(at, v);
             f.set_dirty(p);
         }
-        old
+        (old, old_strs)
     })
     .unwrap_or_default();
+    let (released, old_strs) = released;
+    for v in old_strs.into_iter().filter(|&v| v != 0) {
+        heap_free(ctx, v);
+    }
     for (_, v) in &refs {
         d3d9::addref(*v);
     }
@@ -975,7 +1017,7 @@ pub mod ID3DXEffect {
         let name = desc_string(ctx, &name);
         // The shader functions: one guest copy per shader for the effect's life, freed by its
         // Release (each call used to make a new one, never freed; issue 977). A heap that
-        // can't hold it gives NULL, not a panic.
+        // can't hold it gives NULL (logged), not a panic.
         let mut put = |c: Code| -> u32 {
             let Some((id, c)) = c else { return 0 };
             let b = match c {
@@ -986,6 +1028,10 @@ pub mod ID3DXEffect {
                 .process_heap
                 .try_alloc(&mut ctx.memory, (b.len() as u32).max(4))
             else {
+                log::warn!(
+                    "ID3DXEffect::GetPassDesc: no heap for a {}-byte shader function; NULL in the desc",
+                    b.len()
+                );
                 return 0;
             };
             // (The heap's block is guest memory: one outside it is a heap bug; no code.)

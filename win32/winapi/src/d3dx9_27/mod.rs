@@ -26,6 +26,10 @@ mod dxt;
 mod dxt2_tests;
 mod effect;
 #[cfg(test)]
+mod effect_clone_test_data;
+#[cfg(test)]
+mod effect_clone_tests;
+#[cfg(test)]
 mod effect_misc_test_data;
 #[cfg(test)]
 mod effect_misc_tests;

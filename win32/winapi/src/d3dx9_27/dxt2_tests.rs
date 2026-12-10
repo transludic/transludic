@@ -10,32 +10,51 @@ const BLOCK: [u8; 16] = [
     0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x10, 0x84, 0x00, 0xf8, 0x00, 0x55, 0xaa, 0xff,
 ];
 
-/// The 16 pixels as A8R8G8B8 dwords.
-fn load(id: Id) -> Vec<u32> {
-    let src = Px {
-        buf: BLOCK.to_vec(),
+/// The probe's second block: a0 = 0xf0 > a1 = 0x20 (eight alphas), the same indices and colours.
+const BLOCK2: [u8; 16] = [
+    0xf0, 0x20, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x10, 0x84, 0x00, 0xf8, 0x00, 0x55, 0xaa, 0xff,
+];
+
+/// A 4x4 surface of `bytes`, row pitch `pitch`, its `rect` the loaded region.
+fn px(bytes: Vec<u8>, pitch: u32, rect: [i32; 4]) -> Px {
+    let len = bytes.len() as u32;
+    Px {
+        buf: bytes,
         off: 0,
-        row_pitch: 16,
-        slice_pitch: 16,
+        row_pitch: pitch,
+        slice_pitch: len,
         palette: None,
         size: [4, 4, 1],
-        rect: [0, 0, 4, 4],
-    };
-    let mut dst = Px {
-        buf: vec![0; 64],
-        off: 0,
-        row_pitch: 16,
-        slice_pitch: 64,
-        palette: None,
-        size: [4, 4, 1],
-        rect: [0, 0, 4, 4],
-    };
-    let (sd, dd) = (pixel::desc(id), pixel::desc(Id::B8G8R8A8));
+        rect,
+    }
+}
+
+const ALL: [i32; 4] = [0, 0, 4, 4];
+
+/// `block` of format `id` loaded into a 4x4 surface of format `to`: the surface's bytes.
+fn load_into(id: Id, block: &[u8], to: Id, dst_bytes: Vec<u8>, dst_pitch: u32) -> Vec<u8> {
+    let pitch = block.len() as u32;
+    let src = px(block.to_vec(), pitch, ALL);
+    let mut dst = px(dst_bytes, dst_pitch, ALL);
+    let (sd, dd) = (pixel::desc(id), pixel::desc(to));
     pixel::load(&mut dst, &dd, &src, &sd, D3DX_FILTER_NONE, 0).unwrap();
     dst.buf
-        .chunks(4)
+}
+
+/// The 16 pixels as A8R8G8B8 dwords.
+fn dwords(b: &[u8]) -> Vec<u32> {
+    b.chunks(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect()
+}
+
+/// `block` of format `id` read as A8R8G8B8.
+fn load_block(id: Id, block: &[u8]) -> Vec<u32> {
+    dwords(&load_into(id, block, Id::B8G8R8A8, vec![0; 64], 16))
+}
+
+fn load(id: Id) -> Vec<u32> {
+    load_block(id, &BLOCK)
 }
 
 #[rustfmt::skip]
@@ -60,6 +79,35 @@ const DXT5: [u32; 16] = [
     0x2b000000, 0x2b000000, 0xff000000, 0xff000000,
 ];
 
+#[rustfmt::skip]
+const DXT4: [u32; 16] = [
+    0x24ffffff, 0x17ffffff, 0x32ffffff, 0x1effffff,
+    0xffff0000, 0x10ff0000, 0x00000000, 0x24ff0000,
+    0x17ffffff, 0xffc14142, 0x17ffffff, 0x00000000,
+    0x2b000000, 0x2b000000, 0xff000000, 0xff000000,
+];
+#[rustfmt::skip]
+const DXT4B: [u32; 16] = [
+    0x97dedbde, 0xd2a09da0, 0x20ffffff, 0xb5bab7ba,
+    0x3effffff, 0xf0ff0000, 0x5bff0000, 0x97ff0000,
+    0xd2ea4f50, 0x3effffff, 0xd2ea4f50, 0x5bffb5b8,
+    0x79000000, 0x79000000, 0x3e000000, 0x3e000000,
+];
+#[rustfmt::skip]
+const DXT5B: [u32; 16] = [
+    0x97848284, 0xd2848284, 0x20848284, 0xb5848284,
+    0x3eff0000, 0xf0ff0000, 0x5bff0000, 0x97ff0000,
+    0xd2c14142, 0x3ec14142, 0xd2c14142, 0x5bc14142,
+    0x79000000, 0x79000000, 0x3e000000, 0x3e000000,
+];
+#[rustfmt::skip]
+const DXT1: [u32; 16] = [
+    0xff848284, 0xff848284, 0xff848284, 0xff848284,
+    0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000,
+    0xffc14142, 0xffc14142, 0xffc14142, 0xffc14142,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000,
+];
+
 /// Each channel within `tol` of Microsoft's.
 fn near(got: &[u32], want: &[u32], tol: i32, what: &str) {
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
@@ -73,19 +121,75 @@ fn near(got: &[u32], want: &[u32], tol: i32, what: &str) {
     }
 }
 
+#[rustfmt::skip]
+const DXT5_PART: [u32; 16] = [
+    0xffcedbde, 0x17b59294, 0x32b59294, 0x1eb59294,
+    0xff840000, 0x10840000, 0x00840000, 0x24840000,
+    0x179c494a, 0xff9c494a, 0x179c494a, 0x009c494a,
+    0x2b840000, 0x2b840000, 0xff840000, 0xff840000,
+];
+
 #[test]
-fn dxt2_uses_explicit_alpha() {
-    // Alphas exactly as Microsoft's; colours within one (bcdec's interpolation rounding). DXT2's
-    // colours are divided by alpha as Microsoft does, in integers rounded down (66 * 255 / 136
-    // = 123.75 -> 0x7b; Wine's float path gives 0xa5 there).
-    let alphas = |v: &[u32]| v.iter().map(|p| p >> 24).collect::<Vec<_>>();
-    for (id, want, what) in [
-        (Id::Dxt2, DXT2, "DXT2"),
-        (Id::Dxt3, DXT3, "DXT3"),
-        (Id::Dxt5, DXT5, "DXT5"),
+fn dxt_blocks_as_microsoft() {
+    // Exactly Microsoft's: explicit (DXT2/3) and interpolated alphas, both DXT5 alpha modes
+    // (a0 <= a1: six values and 0, 255; a0 > a1: eight values) rounded to nearest, the
+    // three-colour mode with its midpoint rounded down (0xc1) and black, and DXT2/4 colours
+    // divided by alpha in integers rounded down (66 * 255 / 136 = 123.75 -> 0x7b; Wine's
+    // float path gives 0xa5 there).
+    for (id, block, want, what) in [
+        (Id::Dxt2, &BLOCK[..], DXT2, "DXT2"),
+        (Id::Dxt3, &BLOCK[..], DXT3, "DXT3"),
+        (Id::Dxt4, &BLOCK[..], DXT4, "DXT4"),
+        (Id::Dxt5, &BLOCK[..], DXT5, "DXT5"),
+        (Id::Dxt4, &BLOCK2[..], DXT4B, "DXT4b"),
+        (Id::Dxt5, &BLOCK2[..], DXT5B, "DXT5b"),
+        (Id::Dxt1, &BLOCK[8..], DXT1, "DXT1"),
     ] {
-        let got = load(id);
-        assert_eq!(alphas(&got), alphas(&want), "{what}");
-        near(&got, &want, 1, what);
+        let mut got = load_block(id, block);
+        if what == "DXT4b" {
+            // Microsoft's pixel 4 (red under the eighth alpha, 61.7) is white: unexplained, kept
+            // red here (dxt::decode_unpremultiplied).
+            assert_eq!(got.get(4), Some(&0x3eff_0000));
+            if let Some(p) = got.get_mut(4) {
+                *p = 0x3eff_ffff;
+            }
+        }
+        near(&got, &want, 0, what);
+    }
+}
+
+#[test]
+fn dxt2_into_dxt2_stays_premultiplied() {
+    // Premultiplied to premultiplied: the colours aren't divided by alpha on the way; Microsoft
+    // keeps the block's bytes ("DXT2toDXT2.raw" is BLOCK).
+    let out = load_into(Id::Dxt2, &BLOCK, Id::Dxt2, vec![0; 16], 16);
+    assert_eq!(out, BLOCK);
+}
+
+#[test]
+fn partial_update_decodes_three_colours() {
+    // One white pixel loaded into a DXT5 surface holding BLOCK: the old block is decoded in
+    // the three-colour mode (its index-3 pixels black, re-encoded as Microsoft's dark red
+    // 0x840000, not as the four-colour mode's 0xd62b2c), alphas kept.
+    let src = Px {
+        buf: vec![0xff; 4],
+        off: 0,
+        row_pitch: 4,
+        slice_pitch: 4,
+        palette: None,
+        size: [1, 1, 1],
+        rect: [0, 0, 1, 1],
+    };
+    let mut dst = px(BLOCK.to_vec(), 16, [0, 0, 1, 1]);
+    let (sd, dd) = (pixel::desc(Id::B8G8R8A8), pixel::desc(Id::Dxt5));
+    pixel::load(&mut dst, &dd, &src, &sd, D3DX_FILTER_NONE, 0).unwrap();
+    let got = load_block(Id::Dxt5, &dst.buf);
+    // The encoders differ (Microsoft's white is 0xcedbde and its alphas come back as they
+    // were; stb_dxt's are coarser), so only what the decode decides is checked: the old
+    // index-3 row comes back dark (Microsoft: 0x840000), where the four-colour mode's
+    // 0xd62b2c would re-encode red.
+    assert_eq!(got.first().map(|p| p >> 24), Some(0xff));
+    for (i, p) in got.iter().enumerate().skip(12) {
+        assert!((p >> 16) & 0xff <= 0x90, "pixel {i}: {p:08x}");
     }
 }

@@ -1226,8 +1226,9 @@ fn intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
 
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_pixels_decompress for DXT1-5: R8G8B8A8 pixels of the source's unaligned rect
 /// (`is_dst`: of the destination's aligned blocks, decoding only the blocks the rect covers in
-/// part, which the load overwrites in part).
-fn decompress(px: &Px, d: &Desc, is_dst: bool) -> Result<(Px, Desc), u32> {
+/// part, which the load overwrites in part; `unpremultiply`: DXT2/DXT4 colours divided by
+/// alpha, dxt::decode_unpremultiplied).
+fn decompress(px: &Px, d: &Desc, is_dst: bool, unpremultiply: bool) -> Result<(Px, Desc), u32> {
     let ud = desc(Id::R8G8B8A8);
     let [w, h, depth] = px.size;
     let row = w.wrapping_mul(ud.bpp);
@@ -1269,7 +1270,11 @@ fn decompress(px: &Px, d: &Desc, is_dst: bool) -> Result<(Px, Desc), u32> {
                         sr[1].wrapping_sub(px.rect[1]),
                     );
                     let (bwid, bhgt) = (sr[2].wrapping_sub(sr[0]), sr[3].wrapping_sub(sr[1]));
-                    let decoded = dxt::decode(d.dxt(), &block);
+                    let decoded = if unpremultiply {
+                        dxt::decode_unpremultiplied(d.dxt(), &block)
+                    } else {
+                        dxt::decode(d.dxt(), &block)
+                    };
                     if bwid != bw || bhgt != bh {
                         if !is_dst {
                             for yy in 0..bhgt {
@@ -1503,22 +1508,16 @@ pub(super) fn load(
     }
 
     if sd.compressed() {
-        let (mut unc, ud) = decompress(src, sd, false)?;
+        // DXT2/DXT4 into a destination without premultiplied alpha: decoded with the colours
+        // divided by alpha as Microsoft's d3dx9_27 does it (dxt::decode_unpremultiplied;
+        // issue 980). Wine's D3DX_FILTER_PMA_IN conversion on the 8-bit pixels gives other
+        // values (0xa3 for Microsoft's 0x79): Microsoft's wins, and the flag is spent here. A
+        // premultiplied destination keeps the premultiplied colours: PMA_IN and PMA_OUT cancel
+        // in conv_flags, as in Wine.
+        let unpremultiply = sd.flags & FMT_PM_ALPHA != 0 && dd.flags & FMT_PM_ALPHA == 0;
+        let (mut unc, ud) = decompress(src, sd, false, unpremultiply)?;
         unc.size = src.size;
-        if sd.flags & FMT_PM_ALPHA != 0 {
-            // DXT2/DXT4: Microsoft's d3dx9_27 divides each decoded colour by its alpha in
-            // integers, c * 255 / a rounded down and at most 255, black where a is 0
-            // (tools/wineprobe/d3dx9_dxt2.ms-d3dx9_27.txt; issue 980). Wine's float
-            // D3DX_FILTER_PMA_IN conversion gives other values (0xa3 for Microsoft's 0x79):
-            // Microsoft's wins, and the flag is spent here.
-            for px in unc.buf.chunks_exact_mut(4) {
-                let a = u32::from(px.get(3).copied().unwrap_or(0));
-                for c in px.iter_mut().take(3) {
-                    *c = (u32::from(*c) * 255)
-                        .checked_div(a)
-                        .map_or(0, |v| v.min(255) as u8);
-                }
-            }
+        if unpremultiply {
             filter &= !D3DX_FILTER_PMA_IN;
         }
         // Wine's 32-bit d3dx9 drops the colour key for a compressed source (sizeof(void *) == 4).
@@ -1529,7 +1528,7 @@ pub(super) fn load(
     }
 
     if dd.compressed() {
-        let (unc, ud) = decompress(dst, dd, true)?;
+        let (unc, ud) = decompress(dst, dd, true, false)?;
         let [l, t, r, b] = dst.rect;
         let (off, mut sub) = pixels_init(
             &ud,

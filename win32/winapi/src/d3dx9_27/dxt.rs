@@ -157,7 +157,9 @@ fn color_block(block: &[u8], only_opaque: bool, out: &mut Block) {
         refs[2] = rgba(third(r0, r1), third(g0, g1), third(b0, b1));
         refs[3] = rgba(third(r1, r0), third(g1, g0), third(b1, b0));
     } else {
-        let half = |a: u32, b: u32| a.wrapping_add(b).wrapping_add(1) >> 1;
+        // Rounded down, as Microsoft's d3dx9_27 (0x84 and 0xff give 0xc1, DXT1 and DXT2-5
+        // alike; bcdec and Wine add 1 first: 0xc2; tools/wineprobe/d3dx9_dxt2.ms-d3dx9_27.txt).
+        let half = |a: u32, b: u32| a.wrapping_add(b) >> 1;
         refs[2] = rgba(half(r0, r1), half(g0, g1), half(b0, b1));
     }
     let mut indices = word(4) | (word(5) << 8) | (word(6) << 16) | (word(7) << 24);
@@ -245,6 +247,84 @@ pub(super) fn decode(kind: u32, block: &[u8]) -> Block {
         _ => {
             color_block(block.get(8..).unwrap_or(&[]), false, &mut out);
             smooth_alpha_block(block, &mut out);
+        }
+    }
+    out
+}
+
+/// A DXT2 (`kind` 2) or DXT4 (4) block decoded with its colours divided by alpha, as
+/// Microsoft's d3dx9_27 does when it loads one into a format without premultiplied alpha
+/// (tools/wineprobe/d3dx9_dxt2.ms-d3dx9_27.txt, DXT2/DXT4/DXT4b; issue 980). Its division
+/// works on the unquantized values: the 565 colours as c * 255 / 31 (or 63), the three-colour
+/// midpoint their exact average, DXT4's interpolated alphas before rounding, and the quotient
+/// c * 255 / a rounded to nearest, at most 255 (black where a is 0). The alpha bytes are
+/// `decode`'s. One recorded pixel differs: DXT4b's pixel 4, red under the eighth alpha (61.7),
+/// is white in Microsoft's (its zero channels become 255); here it stays red.
+pub(super) fn decode_unpremultiplied(kind: u32, block: &[u8]) -> Block {
+    let mut out = decode(kind, block);
+    let byte = |i: usize| u32::from(block.get(i).copied().unwrap_or(0));
+    let word = |i: usize| byte(i) | (byte(i.wrapping_add(1)) << 8);
+    let expand = |c: u32| -> [f32; 3] {
+        [
+            ((c >> 11) & 0x1f) as f32 * 255.0 / 31.0,
+            ((c >> 5) & 0x3f) as f32 * 255.0 / 63.0,
+            (c & 0x1f) as f32 * 255.0 / 31.0,
+        ]
+    };
+    let (c0, c1) = (word(8), word(10));
+    let (e0, e1) = (expand(c0), expand(c1));
+    let mix = |w0: f32, w1: f32, d: f32| -> [f32; 3] {
+        [
+            (e0[0] * w0 + e1[0] * w1) / d,
+            (e0[1] * w0 + e1[1] * w1) / d,
+            (e0[2] * w0 + e1[2] * w1) / d,
+        ]
+    };
+    let colours = if c0 > c1 {
+        [e0, e1, mix(2.0, 1.0, 3.0), mix(1.0, 2.0, 3.0)]
+    } else {
+        [e0, e1, mix(1.0, 1.0, 2.0), [0.0; 3]]
+    };
+    let alphas: [f32; 16] = if kind == 2 {
+        std::array::from_fn(|i| {
+            let b = byte(i >> 1);
+            (if i & 1 == 0 { b & 0xf } else { b >> 4 }) as f32 * 17.0
+        })
+    } else {
+        let (a0, a1) = (byte(0) as f32, byte(1) as f32);
+        let mut bits: u64 = 0;
+        for i in 0..6usize {
+            bits |= u64::from(byte(i.wrapping_add(2))) << (i.wrapping_mul(8) & 63);
+        }
+        std::array::from_fn(|i| {
+            let k = ((bits >> (i.wrapping_mul(3) & 63)) & 7) as u32;
+            match (k, a0 > a1) {
+                (0, _) => a0,
+                (1, _) => a1,
+                (k, true) => {
+                    (8u32.wrapping_sub(k) as f32 * a0 + k.wrapping_sub(1) as f32 * a1) / 7.0
+                }
+                (6, false) => 0.0,
+                (7, false) => 255.0,
+                (k, false) => {
+                    (6u32.wrapping_sub(k) as f32 * a0 + k.wrapping_sub(1) as f32 * a1) / 5.0
+                }
+            }
+        })
+    };
+    let indices = word(12) | (word(14) << 16);
+    for (i, px) in out.iter_mut().enumerate() {
+        let c = at(
+            &colours,
+            ((indices >> (i.wrapping_mul(2) & 31)) & 3) as usize,
+        );
+        let a = at(&alphas, i);
+        for (k, v) in px.iter_mut().take(3).enumerate() {
+            *v = if a <= 0.0 {
+                0
+            } else {
+                (at(&c, k) * 255.0 / a + 0.5).floor().min(255.0) as u8
+            };
         }
     }
     out
