@@ -1060,9 +1060,11 @@ pub fn glPixelStorei(_ctx: &mut Context, pname: u32, param: u32) {
 
 // The scalar forms pass (param, 0, 0, 0), as Mesa's (main/texenv.c _mesa_TexEnvf/i): a vector
 // pname (GL_TEXTURE_ENV_COLOR) takes param and three zeros.
+// Mesa: src/mesa/main/texenv.c _mesa_TexEnvf
 pub fn glTexEnvf(_ctx: &mut Context, target: u32, pname: u32, param: f32) {
     w(|f| tex_env(f, target, pname, &[param, 0., 0., 0.]))
 }
+// Mesa: src/mesa/main/texenv.c _mesa_TexEnvi
 pub fn glTexEnvi(_ctx: &mut Context, target: u32, pname: u32, param: u32) {
     w(|f| tex_env(f, target, pname, &[param as i32 as f32, 0., 0., 0.]))
 }
@@ -1142,6 +1144,7 @@ pub fn glTexGeniv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
 pub fn glGenBuffersARB(ctx: &mut Context, n: u32, buffers: u32) {
     glGenTextures(ctx, n, buffers)
 }
+// Mesa: src/mesa/main/bufferobj.c _mesa_BindBuffer
 pub fn glBindBufferARB(_ctx: &mut Context, target: u32, buffer: u32) {
     w(|f| {
         f.note_bound(buffer);
@@ -1209,6 +1212,7 @@ pub fn glDeleteProgramsARB(ctx: &mut Context, n: u32, programs: u32) {
 pub fn glIsProgramARB(_ctx: &mut Context, program: u32) -> u32 {
     with(|f| f.is_program(program) as u32).unwrap_or(0)
 }
+// Mesa: src/mesa/main/arbprogram.c _mesa_BindProgramARB
 pub fn glBindProgramARB(_ctx: &mut Context, target: u32, program: u32) {
     w(|f| {
         f.note_bound(program);

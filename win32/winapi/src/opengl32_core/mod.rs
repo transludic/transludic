@@ -928,7 +928,11 @@ pub mod shared {
                 while unit < gcd {
                     let units = per.min(gcd - unit);
                     let (rows, to) = (units * su, units * du);
-                    let at = u64::from(pixels) + (unit * su) as u64 * stride as u64;
+                    let at = u64::from(pixels).saturating_add(
+                        (unit as u64)
+                            .saturating_mul(su as u64)
+                            .saturating_mul(stride as u64),
+                    );
                     let len = (rows as usize - 1) * stride + w as usize * bpp;
                     // Rows past guest memory, or past 4 GB (Windows: an access violation in
                     // the driver): nothing more uploaded, reported (issue 0860).
@@ -1019,7 +1023,8 @@ pub mod shared {
                                 .then(|| c.unpack_from(&buf[..len], w, rows, 1, format, ty, ifmt))
                                 .flatten(),
                             None => {
-                                let at = u64::from(pixels) + y0 as u64 * stride as u64;
+                                let at = u64::from(pixels)
+                                    .saturating_add((y0 as u64).saturating_mul(stride as u64));
                                 // (Issue 0860: rows past guest memory or 4 GB are reported,
                                 // not read.)
                                 match u32::try_from(at)

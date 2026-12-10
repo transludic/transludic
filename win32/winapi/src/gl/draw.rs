@@ -846,7 +846,10 @@ impl Front {
                         // zeros (issue 0867); offsets in u64, so nothing wraps. A client
                         // array is checked once, its whole span, and reported once.
                         let zeros = direct_f.map_or(16, |f| f.1 as usize).min(16);
-                        let at = |v: u32| u64::from(a.ptr) + u64::from(v) * u64::from(stride);
+                        let at = |v: u32| {
+                            u64::from(a.ptr)
+                                .saturating_add(u64::from(v).saturating_mul(u64::from(stride)))
+                        };
                         let span_end = at(vmax).saturating_add(es as u64);
                         let client_ok = host.is_some()
                             || (u32::try_from(span_end).is_ok()
