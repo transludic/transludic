@@ -374,9 +374,14 @@ pub mod IDirectDrawPalette {
         };
         palette.borrow_mut().set(start, count, &src);
         // The screen shows the new colors (palette fades change nothing else).
-        // Each surface once: the table holds it under each interface it handed out (issue
-        // 0927: a primary with two interfaces was presented twice per SetEntries).
-        let surfaces = each_once(&state().surf.borrow(), |s| s.addr);
+        // Each surface once: the table has it under each of its interfaces (issue 0927).
+        let surfaces: Vec<_> = state()
+            .surf
+            .borrow()
+            .iter()
+            .filter(|(a, s)| **a == s.borrow().addr)
+            .map(|(_, s)| s.clone())
+            .collect();
         for surface in surfaces {
             let mut surface = surface.borrow_mut();
             if surface
@@ -401,20 +406,3 @@ pub mod IDirectDrawPalette {
         )
     }
 }
-
-/// The objects of an interface table, each once: the entry under its own address (the others
-/// are the interfaces it handed out).
-pub(crate) fn each_once<T>(
-    table: &std::collections::HashMap<u32, Rc<std::cell::RefCell<T>>>,
-    addr_of: impl Fn(&T) -> u32,
-) -> Vec<Rc<std::cell::RefCell<T>>> {
-    table
-        .iter()
-        .filter(|(a, s)| **a == addr_of(&s.borrow()))
-        .map(|(_, s)| s.clone())
-        .collect()
-}
-
-#[cfg(test)]
-#[path = "palette_fix_tests.rs"]
-mod palette_fix_tests;

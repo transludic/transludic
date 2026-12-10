@@ -103,8 +103,9 @@ impl Context {
             && (d <= s || d as u64 >= s as u64 + n)
         {
             let n = n as usize;
-            self.note_copy(gd, n as u32, gs);
             self.memory.bytes.copy_within(s..s + n, d);
+            // After the bytes land: a dispatch in between would compare the old ones (issue 905).
+            self.note_copy(gd, n as u32, gs);
             if cfg!(feature = "seg-bases") {
                 crate::dos::copied(gd, n as u32);
             }
@@ -398,9 +399,9 @@ impl Context {
             && d.saturating_add(n) <= len
             && (d <= s || d >= s + n)
         {
-            self.note_copy(d as u32, n as u32, s as u32);
             let (s, d, n) = (s as usize, d as usize, n as usize);
             self.memory.bytes.copy_within(s..s + n, d);
+            self.note_copy(d as u32, n as u32, s as u32);
             self.cpu64.regs.rsi += n as u64;
             self.cpu64.regs.rdi += n as u64;
             self.cpu64.regs.rcx = 0;

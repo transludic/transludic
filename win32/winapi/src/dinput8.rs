@@ -212,27 +212,59 @@ pub mod IDirectInput8 {
         _pUnkOuter: u32,
     ) -> u32 {
         note("IDirectInput8::CreateDevice");
-        // Wine: dlls/dinput/dinput.c dinput7_CreateDeviceEx/dinput8_CreateDevice: a NULL guid is
-        // E_POINTER; a bad one faults (guest::bad_pointer: E_POINTER here too).
-        let Some(guid) = crate::Ptr::<GUID>::new(rguid).read(&ctx.memory) else {
-            if rguid != 0 {
-                crate::guest::bad_pointer("IDirectInput8::CreateDevice", rguid);
+        match create_device(ctx, this, rguid, "IDirectInput8::CreateDevice") {
+            Ok(device) => {
+                ctx.memory.write::<u32>(lplpDirectInputDevice, device);
+                S_OK
             }
-            return 0x80004003; // E_POINTER
-        };
-        let kind = if guid == GUID_SysKeyboard {
-            DeviceKind::Keyboard
-        } else if guid == GUID_SysMouse {
-            DeviceKind::Mouse
-        } else {
-            log::warn!("dinput8: CreateDevice: unknown GUID {guid:?}");
-            return dinput::DIERR_DEVICENOTREG;
-        };
+            Err(hr) => hr,
+        }
+    }
+
+    /// CreateDevice's work: the device for the GUID at `rguid`, with one reference, or the
+    /// error (dinput7.rs's CreateDeviceEx and GetDeviceStatus make devices through this too).
+    // Wine: dlls/dinput/dinput.c dinput7_CreateDeviceEx/dinput8_CreateDevice: a NULL guid is
+    // E_POINTER; a bad one faults (guest::bad_pointer: E_POINTER here too); a GUID that is no
+    // device DIERR_DEVICENOTREG.
+    pub(crate) fn create_device(
+        ctx: &mut Context,
+        this: u32,
+        rguid: u32,
+        caller: &'static str,
+    ) -> Result<u32, u32> {
+        let kind = device_kind(ctx, rguid, caller).inspect_err(|&hr| {
+            if hr == dinput::DIERR_DEVICENOTREG {
+                log::warn!("{caller}: unknown device GUID");
+            }
+        })?;
         let device = IDirectInputDevice8::new(ctx);
         let legacy = dinput::lock().legacy.contains(&this);
         dinput::register_device(device, kind, legacy);
-        ctx.memory.write::<u32>(lplpDirectInputDevice, device);
-        S_OK
+        Ok(device)
+    }
+
+    /// The device the GUID at `rguid` names, without making one: NULL or unreadable is
+    /// E_POINTER (a bad pointer reported under `caller`), a GUID that is no device
+    /// DIERR_DEVICENOTREG.
+    // Wine: dlls/dinput/dinput.c dinput7_CreateDeviceEx (the GUID_SysKeyboard/GUID_SysMouse tests)
+    pub(crate) fn device_kind(
+        ctx: &Context,
+        rguid: u32,
+        caller: &'static str,
+    ) -> Result<DeviceKind, u32> {
+        let Some(guid) = crate::Ptr::<GUID>::new(rguid).read(&ctx.memory) else {
+            if rguid != 0 {
+                crate::guest::bad_pointer(caller, rguid);
+            }
+            return Err(0x80004003); // E_POINTER
+        };
+        if guid == GUID_SysKeyboard {
+            Ok(DeviceKind::Keyboard)
+        } else if guid == GUID_SysMouse {
+            Ok(DeviceKind::Mouse)
+        } else {
+            Err(dinput::DIERR_DEVICENOTREG)
+        }
     }
 
     /// HRESULT (DWORD dwDevType; LPDIENUMDEVICESCALLBACKA lpCallback; LPVOID pvRef; DWORD dwFlags)
@@ -257,10 +289,15 @@ pub mod IDirectInput8 {
         // The keyboard and the mouse, for DI8DEVCLASS_ALL (0), POINTER (2) and KEYBOARD (3), or
         // their DI8DEVTYPE_*. The callback gets a DIDEVICEINSTANCEA and returns DIENUM_CONTINUE (1).
         let mut kinds = Vec::new();
-        if matches!(dwDevType & 0xff, 0 | 3 | 0x13) {
+        // DIEDFL_FORCEFEEDBACK (0x100): only force-feedback devices, which the keyboard and the
+        // mouse aren't, so nothing is listed. Wine: dlls/dinput/dinput.c try_enum_device skips a
+        // device without DIDC_FORCEFEEDBACK under that flag.
+        let force_feedback_only = _dwFlags & 0x100 != 0;
+        if force_feedback_only {
+        } else if matches!(dwDevType & 0xff, 0 | 3 | 0x13) {
             kinds.push(DeviceKind::Keyboard);
         }
-        if matches!(dwDevType & 0xff, 0 | 2 | 0x12) {
+        if !force_feedback_only && matches!(dwDevType & 0xff, 0 | 2 | 0x12) {
             kinds.push(DeviceKind::Mouse);
         }
         let legacy = dinput::lock().legacy.contains(&this);

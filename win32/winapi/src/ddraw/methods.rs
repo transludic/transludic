@@ -143,7 +143,8 @@ fn raster_clock_ns() -> u64 {
 
 /// The raster clock of unit tests (raster_clock_ns).
 #[cfg(test)]
-pub(crate) static TEST_RASTER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static TEST_RASTER_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// The fake raster position Wine gives (dlls/wined3d/directx.c
 /// wined3d_output_get_raster_status): a 60 Hz frame of the mode's height plus 20 blank lines,
@@ -348,6 +349,31 @@ const VIDEO_MEMORY: u32 = 256 << 20;
 /// Wine: dlls/ddraw/ddraw.c ddraw7_GetAvailableVidMem: both pointers NULL is
 /// DDERR_INVALIDPARAMS; total and free are the video memory less the display mode's frame
 /// buffer (nothing else counts against it here).
+/// The video memory this DirectDraw object's live surfaces in video memory take (their rows
+/// times their pitch), the primary aside (the display's share is counted apart). Wine's
+/// wined3d takes each resource's size from the adapter's video memory as it is made and gives it
+/// back when it is freed (wined3d_resource_init, adapter_adjust_memory), which test_create_surface
+/// _pitch checks through GetCaps' dwVidMemFree (ddraw1.c:6995-7010).
+fn video_memory_used(this: u32) -> u32 {
+    let Some(generation) = state().get_ddraw(this).map(|dd| dd.generation) else {
+        return 0;
+    };
+    let surfaces = state().surf.borrow();
+    surfaces
+        .iter()
+        .filter_map(|(a, s)| s.try_borrow().ok().filter(|s| *a == s.addr))
+        .filter(|s| {
+            let caps = s.desc.ddsCaps.dwCaps.bits();
+            s.refs > 0
+                && s.ddraw_generation == generation
+                && caps & DDSCAPS::VIDEOMEMORY.bits() != 0
+                && caps & DDSCAPS::PRIMARYSURFACE.bits() == 0
+        })
+        .fold(0u32, |sum, s| {
+            sum.saturating_add(s.desc.lPitch_dwLinearSize.saturating_mul(s.height))
+        })
+}
+
 pub fn get_available_vid_mem(ctx: &mut Context, this: u32, total: u32, free: u32) -> DD {
     if total == 0 && free == 0 {
         return DD::ERR_INVALIDPARAMS;
@@ -361,8 +387,11 @@ pub fn get_available_vid_mem(ctx: &mut Context, this: u32, total: u32, free: u32
         .saturating_mul(4)
         .saturating_mul(h);
     let left = VIDEO_MEMORY.saturating_sub(fb);
-    for p in [free, total] {
-        if p != 0 && !put_u32(ctx, "IDirectDraw::GetAvailableVidMem", p, left) {
+    for (p, v) in [
+        (free, left.saturating_sub(video_memory_used(this))),
+        (total, left),
+    ] {
+        if p != 0 && !put_u32(ctx, "IDirectDraw::GetAvailableVidMem", p, v) {
             return DD::ERR_INVALIDPARAMS;
         }
     }
@@ -410,7 +439,7 @@ pub fn get_caps(ctx: &mut Context, this: u32, driver: u32, hel: u32) -> DD {
         .map_or((640, 480, 4), |dd| dd.display_mode());
     let left = VIDEO_MEMORY.saturating_sub(w.saturating_mul(bpp).saturating_mul(h));
     put(0x3c, left);
-    put(0x40, left);
+    put(0x40, left.saturating_sub(video_memory_used(this)));
     put(0x60, 8);
     let surface_caps = DDSCAPS::BACKBUFFER
         | DDSCAPS::COMPLEX
@@ -711,8 +740,8 @@ fn match_surface_desc(want: &DDSURFACEDESC2, have: &DDSURFACEDESC2) -> bool {
 /// is DDERR_INVALIDPARAMS; every live surface (DDENUMSURFACES_ALL) or every one matching (or,
 /// with DDENUMSURFACES_NOMATCH, not matching) the description is passed with a reference
 /// added (the callback releases it) and a copy of its description; anything but
-/// DDENUMRET_OK (1) stops. DDENUMSURFACES_CANBECREATED (asking whether a surface could be
-/// made) isn't answered: DDERR_UNSUPPORTED, faked. Neither: DDERR_INVALIDPARAMS.
+/// DDENUMRET_OK (1) stops; only this DirectDraw object's surfaces (Wine: ddraw->surface_list).
+/// DDENUMSURFACES_CANBECREATED: enum_can_be_created. Neither: DDERR_INVALIDPARAMS.
 pub fn enum_surfaces(
     ctx: &mut Context,
     this: u32,
@@ -731,21 +760,20 @@ pub fn enum_surfaces(
     let Some(iface) = ddraw_iface_of(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
-    if flags & DDENUMSURFACES_CANBECREATED != 0 {
-        crate::faked::faked!(
-            "ddraw",
-            "IDirectDraw::EnumSurfaces(DDENUMSURFACES_CANBECREATED) isn't answered (DDERR_UNSUPPORTED)"
-        );
-        return DD::ERR_UNSUPPORTED;
-    }
-    if flags & DDENUMSURFACES_DOESEXIST == 0 {
-        return DD::ERR_INVALIDPARAMS;
-    }
     let (siface, _) = surface_version(iface);
     let want = if desc != 0 {
         read_desc_any(ctx, desc, siface.desc2())
     } else {
         None
+    };
+    if flags & DDENUMSURFACES_CANBECREATED != 0 {
+        return enum_can_be_created(ctx, this, flags, want, context, callback);
+    }
+    if flags & DDENUMSURFACES_DOESEXIST == 0 {
+        return DD::ERR_INVALIDPARAMS;
+    }
+    let Some(generation) = state().get_ddraw(this).map(|dd| dd.generation) else {
+        return DD::ERR_INVALIDOBJECT;
     };
     let nomatch = flags & DDENUMSURFACES_NOMATCH != 0;
     // Each surface once (it is in the table under each of its interfaces), in creation order.
@@ -753,7 +781,7 @@ pub fn enum_surfaces(
         let surfaces = state().surf.borrow();
         surfaces
             .iter()
-            .filter(|(a, s)| **a == s.borrow().addr)
+            .filter(|(a, s)| **a == s.borrow().addr && s.borrow().ddraw_generation == generation)
             .map(|(_, s)| s.clone())
             .collect()
     };
@@ -796,6 +824,110 @@ pub fn enum_surfaces(
         }
     }
     DD::OK
+}
+
+// provenance: wine-informed dlls/ddraw/ddraw.c ddraw7_EnumSurfaces enum_surface_mode_callback
+/// DDENUMSURFACES_CANBECREATED: which surfaces like `want` could be made (Wine: dlls/ddraw/
+/// ddraw.c ddraw7_EnumSurfaces and enum_surface_mode_callback). Only with DDENUMSURFACES_MATCH
+/// (not ALL or NOMATCH), else DDERR_INVALIDPARAMS. With a width or height, one surface is made
+/// from the description and, if that works, the callback gets (NULL, its description).
+/// Without, each display mode of the current mode's pixel format is tried in its size, pitch
+/// and format (the description's other fields kept), and the callback gets (NULL, that
+/// description) for each that can be made, until it returns DDENUMRET_CANCEL. Every trial
+/// surface is released at once.
+fn enum_can_be_created(
+    ctx: &mut Context,
+    this: u32,
+    flags: u32,
+    want: Option<DDSURFACEDESC2>,
+    context: u32,
+    callback: u32,
+) -> DD {
+    const ALL: u32 = 1;
+    const MATCH: u32 = 2;
+    const NOMATCH: u32 = 4;
+    if flags & (ALL | MATCH | NOMATCH) != MATCH {
+        return DD::ERR_INVALIDPARAMS;
+    }
+    // Wine reads the description here; without one there is nothing to make.
+    let Some(want) = want else {
+        return DD::ERR_INVALIDPARAMS;
+    };
+    let Some(iface) = ddraw_iface_of(this) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
+    let siface = surface_version(iface).0;
+    let call = |ctx: &mut Context, d: &DDSURFACEDESC2| -> u32 {
+        let bytes: Vec<u8> = if siface.desc2() {
+            d.as_bytes().to_vec()
+        } else {
+            DDSURFACEDESC::from_desc2(d).as_bytes().to_vec()
+        };
+        let at = crate::kernel32::lock()
+            .process_heap
+            .alloc(&mut ctx.memory, bytes.len() as u32);
+        crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
+        let ret = ctx.call_guest(
+            runtime::Cont(Context::enter_func, callback),
+            &[0, at, context],
+        );
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, at);
+        ret
+    };
+    if want.dwFlags.intersects(DDSD::WIDTH | DDSD::HEIGHT) {
+        if let Some(made) = trial_surface(ctx, this, &want) {
+            call(ctx, &made);
+        }
+        return DD::OK;
+    }
+    let Some((_, _, bytes)) = state().get_ddraw(this).map(|dd| dd.display_mode()) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
+    let bpp = bytes.saturating_mul(8);
+    for &(width, height) in MODES {
+        let mut d = want.clone();
+        d.dwFlags |= DDSD::WIDTH | DDSD::HEIGHT | DDSD::PITCH | DDSD::PIXELFORMAT;
+        d.dwWidth = width;
+        d.dwHeight = height;
+        d.lPitch_dwLinearSize = ((bpp >> 3).saturating_mul(width).saturating_add(3)) & !3;
+        d.ddpfPixelFormat = crate::ddraw::pixel_format(bpp);
+        if trial_surface(ctx, this, &d).is_some() && call(ctx, &d) == 0 {
+            break;
+        }
+    }
+    DD::OK
+}
+
+/// Make a surface from `desc` as IDirectDraw7::CreateSurface would (the cooperative level and
+/// explicit front/back buffer checks, then the chain), take its completed description and
+/// release it. None if it can't be made.
+fn trial_surface(ctx: &mut Context, this: u32, desc: &DDSURFACEDESC2) -> Option<DDSURFACEDESC2> {
+    let iface = ddraw_iface_of(this)?;
+    let (siface, version) = surface_version(iface);
+    let coop = state().get_ddraw(this).map_or(0, |dd| dd.cooperative_level);
+    if coop & (DDSCL_NORMAL | DDSCL_EXCLUSIVE) == 0 {
+        return None;
+    }
+    if desc.ddsCaps.dwCaps.bits() & (DDSCAPS::FRONTBUFFER.bits() | DDSCAPS::BACKBUFFER.bits()) != 0
+    {
+        return None;
+    }
+    // A primary beside a live one is made and released too, as Wine's (no
+    // PRIMARYSURFACEALREADYEXISTS in its ddraw7_CreateSurface, nor in our create_surface):
+    // release_surface leaves the live primary's hold on the window (ddraw_primary).
+    let mut d = desc.clone();
+    d.dwSize = std::mem::size_of::<DDSURFACEDESC2>() as u32;
+    let surface =
+        crate::ddraw::ddraw::create_surface_chain(ctx, this, d, 0, siface, version).ok()?;
+    let (addr, made) = {
+        let s = surface.borrow();
+        (s.addr, s.desc.clone())
+    };
+    drop(surface);
+    crate::ddraw::ddraw::release_surface(ctx, addr);
+    Some(made)
 }
 
 /// IDirectDraw*::CreateSurface. Wine: dlls/ddraw/ddraw.c ddraw1_CreateSurface ..
@@ -959,8 +1091,13 @@ pub fn set_cooperative_level(ctx: &mut Context, this: u32, hwnd: u32, flags: u32
         flags & DDSCL_EXCLUSIVE == 0 && dd.cooperative_level & DDSCL_EXCLUSIVE != 0;
     dd.set_cooperative_level(crate::user32::HWND::from_raw(window), flags);
     dd.dest_window = window;
-    if leaving_exclusive && iface != DdIface::V1 && !dd.scl_ddraw1 {
+    // Wine: dlls/ddraw/ddraw.c ddraw_set_cooperative_level: leaving exclusive mode through
+    // IDirectDraw2/4/7 (no IDirectDraw SetCooperativeLevel call yet) restores the display mode,
+    // as RestoreDisplayMode does (restore_display_mode, below; issue 0925: it was only
+    // forgotten, leaving the program's depth).
+    if leaving_exclusive && iface != DdIface::V1 && !dd.scl_ddraw1 && dd.restore_mode {
         dd.restore_mode = false;
+        dd.bytes_per_pixel = 4;
     }
     if iface == DdIface::V1 {
         dd.scl_ddraw1 = true;
