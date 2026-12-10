@@ -20,7 +20,7 @@ mod registry {
 
     #[derive(Default)]
     struct Registry {
-        /// Lowercase key path -> lowercase value name -> (REG_* type, data; text as UTF-16LE).
+        /// Folded key path -> folded value name (see fold) -> (REG_* type, data; text as UTF-16LE).
         keys: HashMap<String, HashMap<String, (u32, Vec<u8>)>>,
         /// Open handles: the key path each stands for.
         open: HashMap<HKEY, String>,
@@ -399,23 +399,16 @@ pub fn RegCreateKeyExW(
 
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 
-/// A key or value name as Windows compares them: each UTF-16 unit upcased on its own
-/// (RtlUpcaseUnicodeChar: a simple, one-to-one mapping; no final-sigma context, "ß" stays
-/// itself, characters outside the BMP are unchanged), so names equal under it are one name.
+/// A key or value name as Windows compares them: each UTF-16 unit upcased on its own through
+/// RtlUpcaseUnicodeChar's table (l_intl.nls, kernel32 nls upcase_unit): no final-sigma context,
+/// U+0131 and U+03C2 stay themselves, surrogate halves are unchanged.
 // Wine: dlls/ntdll/rtlstr.c RtlUpcaseUnicodeChar (server/registry.c compares names upcased)
 fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if u32::from(c) > 0xffff {
-                return c;
-            }
-            let mut up = c.to_uppercase();
-            match (up.next(), up.next()) {
-                (Some(u), None) if u32::from(u) <= 0xffff => u,
-                _ => c,
-            }
-        })
-        .collect()
+    let units: Vec<u16> = s
+        .encode_utf16()
+        .map(crate::kernel32::upcase_unit)
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// An A function's key or value name through the ANSI code page (Windows-1252), as Wine's
@@ -968,6 +961,10 @@ fn create_key(
     }
     if reserved != 0 {
         return 87; // ERROR_INVALID_PARAMETER
+    }
+    // A NULL key fails in get_special_root_hkey before NtCreateKey (nothing stored).
+    if hKey == 0 {
+        return 6; // ERROR_INVALID_HANDLE
     }
     // NtCreateKey clears *key first (a pointer it can't write faults).
     if !store_key(ctx, call, phkResult, 0) {

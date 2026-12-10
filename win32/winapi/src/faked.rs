@@ -16,9 +16,10 @@
 //! - "class", "class-unknown": CoCreateInstance refusing a class, known or not (ole32.rs);
 //! - "flag": a flag, state or mode the program asked for that winapi accepts and ignores;
 //! - "faked": any other faked behaviour (`faked!`);
-//! - "differs": a deliberate difference from Windows and Wine that does more, not less (the
-//!   input tap latches, user32/input.rs): reported so it is never silent, never fatal in strict
-//!   mode;
+//! - "differs": a deliberate difference from Windows and Wine that does more (the input tap
+//!   latches, user32/input.rs), or less where nothing the program can observe within the run
+//!   changes (RegSetValueEx's values aren't saved past the run): reported so it is never
+//!   silent, never fatal in strict mode;
 //! - "stub": `stub!` (a path of a builtin that logs and returns a value without the work);
 //! - "unimplemented": `unimplemented_call!` (fails with ERROR_CALL_NOT_IMPLEMENTED);
 //! - "explicit-stub": a `#[dllexport(stub)]` builtin (returns success without the work);

@@ -126,6 +126,11 @@ fn case_table(lower: bool) -> usize {
 }
 
 /// Wine: dlls/kernelbase/locale.c casemap.
+/// RtlUpcaseUnicodeChar: `ch` through the upper-case table (l_intl.nls's, nls_casemap.bin).
+pub(crate) fn upcase_unit(ch: u16) -> u16 {
+    casemap(case_table(false), ch)
+}
+
 fn casemap(table: usize, ch: u16) -> u16 {
     let t = |i: usize| word(CASEMAP, table.wrapping_add(i)) as usize;
     let c = ch as usize;

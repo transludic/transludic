@@ -94,11 +94,10 @@ fn undefined_cp1252_bytes_round_trip() {
     );
 }
 
-// provenance: clean (expected behaviour: Windows compares registry names upcased per UTF-16
-// unit (RtlUpcaseUnicodeChar): U+212A KELVIN SIGN upcases to itself, never to 'K'; final sigma
-// U+03C2 upcases to U+03A3)
-/// Finding 3: "\u{212a}ey" isn't the value "key" (str::to_lowercase folded the Kelvin sign to
-/// 'k'); "\u{3b1}\u{3c2}" is the value "\u{391}\u{3a3}".
+// provenance: wine-data nls/l_intl.nls (RtlUpcaseUnicodeChar's table: U+212A KELVIN SIGN,
+// U+03C2 final sigma and U+0131 dotless i upcase to themselves)
+/// Finding 3 (review 3): "\u{212a}ey" isn't the value "key", "\u{3c2}" isn't "\u{3a3}", and
+/// "\u{131}" isn't "I" (each upcases to itself in Windows' table); "key" is "KEY".
 #[test]
 fn names_fold_per_unit_upcase() {
     in_own_process(
@@ -106,14 +105,16 @@ fn names_fold_per_unit_upcase() {
         || {
             let mut ctx = context_with(0x4_0000);
             let key = create_w(&mut ctx, "Software\\Sweep3\\Fold");
-            for name in ["key", "\u{391}\u{3a3}"] {
+            for name in ["key", "\u{3a3}", "I"] {
                 put_w(&mut ctx, 0x2200, name);
                 let n = put_w(&mut ctx, 0x2300, "x");
                 assert_eq!(RegSetValueExW(&mut ctx, key, 0x2200, 0, 1, 0x2300, n), 0);
             }
             assert_eq!(query_w(&mut ctx, key, "KEY"), 0);
             assert_eq!(query_w(&mut ctx, key, "\u{212a}ey"), 2);
-            assert_eq!(query_w(&mut ctx, key, "\u{3b1}\u{3c2}"), 0);
+            assert_eq!(query_w(&mut ctx, key, "\u{3c2}"), 2);
+            assert_eq!(query_w(&mut ctx, key, "\u{131}"), 2);
+            assert_eq!(query_w(&mut ctx, key, "i"), 0);
         },
     );
 }
@@ -131,8 +132,9 @@ fn open_w_name_at_the_end_of_memory() {
             for a in (end - 8..end).step_by(2) {
                 ctx.memory.write::<u16>(a, u16::from(b'A'));
             }
-            let r = RegOpenKeyExW(&mut ctx, HKCU, end - 8, 0, 0x2_0019, 0x2100);
-            assert_eq!(r, 2);
+            // Only that nothing panics: Wine faults in RtlInitUnicodeString here (a deliberate
+            // difference: the host must not stop), so its result isn't Wine's.
+            let _ = RegOpenKeyExW(&mut ctx, HKCU, end - 8, 0, 0x2_0019, 0x2100);
         },
     );
 }
@@ -153,6 +155,13 @@ fn create_on_a_bad_key_clears_the_result() {
                 6
             );
             assert_eq!(ctx.memory.read::<u32>(0x2100), 0);
+            // A NULL key: ERROR_INVALID_HANDLE before anything is stored.
+            ctx.memory.write::<u32>(0x2100, 0xdead_beef);
+            assert_eq!(
+                RegCreateKeyExW(&mut ctx, 0, 0x2000, 0, 0, 0, 0, 0, 0x2100, 0),
+                6
+            );
+            assert_eq!(ctx.memory.read::<u32>(0x2100), 0xdead_beef);
         },
     );
 }
