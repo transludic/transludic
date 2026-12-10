@@ -58,13 +58,29 @@ pub(super) fn civil(days: i64) -> (i64, u32, u32) {
 /// Days from 1970-01-01 to `year`-`month`-`day` (month 1-12; any day, counted on; Howard
 /// Hinnant's days_from_civil).
 pub(super) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
+    // Wrapping operations: the callers' years are i32 values plus a carry, far inside i64.
+    let y = if month <= 2 {
+        year.wrapping_sub(1)
+    } else {
+        year
+    };
     let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    let yoe = y.wrapping_sub(era.wrapping_mul(400));
+    let mp = month.wrapping_add(9).rem_euclid(12);
+    let doy = mp
+        .wrapping_mul(153)
+        .wrapping_add(2)
+        .wrapping_div(5)
+        .wrapping_add(day)
+        .wrapping_sub(1);
+    let doe = yoe
+        .wrapping_mul(365)
+        .wrapping_add(yoe.wrapping_div(4))
+        .wrapping_sub(yoe.wrapping_div(100))
+        .wrapping_add(doy);
+    era.wrapping_mul(146_097)
+        .wrapping_add(doe)
+        .wrapping_sub(719_468)
 }
 
 fn is_leap(y: i64) -> bool {
@@ -78,15 +94,15 @@ type Tm = [i32; 9];
 fn fields(t: i64, isdst: bool) -> Tm {
     let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
     let (y, m, d) = civil(days);
-    let yday = days - days_from_civil(y, 1, 1);
+    let yday = days.wrapping_sub(days_from_civil(y, 1, 1));
     [
-        (secs % 60) as i32,
-        (secs / 60 % 60) as i32,
-        (secs / 3600) as i32,
+        secs.rem_euclid(60) as i32,
+        secs.wrapping_div(60).rem_euclid(60) as i32,
+        secs.wrapping_div(3600) as i32,
         d as i32,
-        m as i32 - 1,
+        (m as i32).wrapping_sub(1),
         y.wrapping_sub(1900) as i32,
-        (days + 4).rem_euclid(7) as i32,
+        days.wrapping_add(4).rem_euclid(7) as i32,
         yday as i32,
         i32::from(isdst),
     ]
@@ -94,14 +110,17 @@ fn fields(t: i64, isdst: bool) -> Tm {
 
 fn write_tm(ctx: &mut Context, at: u32, tm: &Tm) {
     for (i, &v) in tm.iter().enumerate() {
-        ctx.memory.write::<i32>(at.wrapping_add(4 * i as u32), v);
+        ctx.memory
+            .write::<i32>(at.wrapping_add((i as u32).wrapping_mul(4)), v);
     }
 }
 
 fn read_tm(ctx: &Context, at: u32) -> Tm {
     let mut tm = [0; 9];
     for (i, v) in tm.iter_mut().enumerate() {
-        *v = ctx.memory.read::<i32>(at.wrapping_add(4 * i as u32));
+        *v = ctx
+            .memory
+            .read::<i32>(at.wrapping_add((i as u32).wrapping_mul(4)));
     }
     tm
 }
@@ -372,10 +391,21 @@ fn localtime_s(ctx: &mut Context, res: u32, t: Option<i64>) -> i32 {
 /// -1 the minute before...), and the year after the months are carried.
 fn tm_seconds(tm: &Tm) -> (i64, i64) {
     let [sec, min, hour, mday, mon, year, ..] = tm.map(i64::from);
-    let year = year + mon.div_euclid(12);
+    // i32 fields in i64: wrapping never wraps.
+    let year = year.wrapping_add(mon.div_euclid(12));
     let mon = mon.rem_euclid(12);
-    let days = days_from_civil(year + 1900, mon + 1, 1) + mday - 1;
-    (days * 86_400 + hour * 3600 + min * 60 + sec, year)
+    let days = days_from_civil(year.wrapping_add(1900), mon.wrapping_add(1), 1)
+        .wrapping_add(mday)
+        .wrapping_sub(1);
+    (day_seconds(days, hour, min, sec), year)
+}
+
+/// days * 86400 + hour * 3600 + min * 60 + sec (i32-sized fields: no wrap in i64).
+fn day_seconds(days: i64, hour: i64, min: i64, sec: i64) -> i64 {
+    days.wrapping_mul(86_400)
+        .wrapping_add(hour.wrapping_mul(3600))
+        .wrapping_add(min.wrapping_mul(60))
+        .wrapping_add(sec)
 }
 
 /// mktime in Microsoft's msvcrt.dll and msvcr71: see the module comment. `wide` is _mktime64's
@@ -412,11 +442,11 @@ fn mktime_ms(ctx: &mut Context, at: u32, wide: bool) -> i64 {
 fn mktime_wine(ctx: &mut Context, at: u32, local: bool) -> i64 {
     let mut tm = read_tm(ctx, at);
     // C's / and %: toward zero.
-    let mut year = i64::from(tm[5]) + i64::from(tm[4] / 12);
-    tm[4] %= 12;
+    let mut year = i64::from(tm[5]).wrapping_add(i64::from(tm[4].wrapping_div(12)));
+    tm[4] = tm[4].wrapping_rem(12);
     if tm[4] < 0 {
-        tm[4] += 12;
-        year -= 1;
+        tm[4] = tm[4].wrapping_add(12);
+        year = year.wrapping_sub(1);
     }
     ctx.memory.write::<i32>(at.wrapping_add(16), tm[4]);
     if !(70..=1100).contains(&year) {
@@ -424,10 +454,10 @@ fn mktime_wine(ctx: &mut Context, at: u32, local: bool) -> i64 {
         return -1;
     }
     let [sec, min, hour, mday, mon, ..] = tm.map(i64::from);
-    let wall = (days_from_civil(year + 1900, mon + 1, 1) + mday - 1) * 86_400
-        + hour * 3600
-        + min * 60
-        + sec;
+    let days = days_from_civil(year.wrapping_add(1900), mon.wrapping_add(1), 1)
+        .wrapping_add(mday)
+        .wrapping_sub(1);
+    let wall = day_seconds(days, hour, min, sec);
     let mut t = wall;
     let mut shown = wall;
     let mut dst = false;
@@ -437,7 +467,7 @@ fn mktime_wine(ctx: &mut Context, at: u32, local: bool) -> i64 {
         dst = tz::in_dst(zone, wall, ms_crt());
         let isdst = tm[8];
         if (isdst <= -1 && dst) || isdst >= 1 {
-            t = wall + bias;
+            t = wall.wrapping_add(bias);
             if tz::in_dst(zone, t, ms_crt()) {
                 dst = true;
             } else {
@@ -445,9 +475,9 @@ fn mktime_wine(ctx: &mut Context, at: u32, local: bool) -> i64 {
                 dst = false;
             }
         } else if isdst == 0 && dst {
-            shown = wall - bias;
+            shown = wall.wrapping_sub(bias);
         }
-        t += i64::from(zone.timezone);
+        t = t.wrapping_add(i64::from(zone.timezone));
     }
     write_tm(ctx, at, &fields(shown, dst));
     if t < 0 {
@@ -542,7 +572,7 @@ fn asctime_text(f: &Tm) -> Option<String> {
     let (sec, min, hour, mday, mon, year, wday) = (f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
     let mlen = [
         31,
-        28 + is_leap(1900 + year as i64) as i32,
+        28i32.wrapping_add(i32::from(is_leap(i64::from(year).wrapping_add(1900)))),
         31,
         30,
         31,
@@ -561,7 +591,7 @@ fn asctime_text(f: &Tm) -> Option<String> {
         || !(0..7).contains(&wday)
         || year < 0
         || mday < 0
-        || mday > mlen[mon as usize]
+        || mlen.get(mon as usize).is_none_or(|&n| mday > n)
     {
         return None;
     }
@@ -571,14 +601,14 @@ fn asctime_text(f: &Tm) -> Option<String> {
     ];
     let text = format!(
         "{} {} {:02} {:02}:{:02}:{:02} {}{:03}\n",
-        DAYS[wday as usize],
-        MONTHS[mon as usize],
+        DAYS.get(wday as usize)?,
+        MONTHS.get(mon as usize)?,
         mday,
         hour,
         min,
         sec,
-        (b'1' + ((year + 900) / 1000) as u8) as char,
-        (year + 900) % 1000
+        char::from(b'1'.wrapping_add(year.wrapping_add(900).wrapping_div(1000) as u8)),
+        year.wrapping_add(900).wrapping_rem(1000)
     );
     Some(text)
 }
@@ -651,9 +681,19 @@ fn ctime_s(ctx: &mut Context, out: u32, len: u32, t: Option<i64>) -> i32 {
 fn clock_text(date: bool) -> [u8; 8] {
     let (t, offset) = now();
     let [sec, min, hour, mday, mon, year, ..] = fields(t.saturating_add(offset), false);
-    let two = |v: i32| [b'0' + (v / 10 % 10) as u8, b'0' + (v % 10) as u8];
+    let two = |v: i32| {
+        [
+            b'0'.wrapping_add(v.wrapping_div(10).rem_euclid(10) as u8),
+            b'0'.wrapping_add(v.rem_euclid(10) as u8),
+        ]
+    };
     let (a, b, c, sep) = if date {
-        (two(mon + 1), two(mday), two(year.rem_euclid(100)), b'/')
+        (
+            two(mon.wrapping_add(1)),
+            two(mday),
+            two(year.rem_euclid(100)),
+            b'/',
+        )
     } else {
         (two(hour), two(min), two(sec), b':')
     };
@@ -665,7 +705,7 @@ fn put_clock_text(ctx: &mut Context, at: u32, date: bool, wide: bool) {
     for (i, &b) in text.iter().chain(std::iter::once(&0)).enumerate() {
         if wide {
             ctx.memory
-                .write::<u16>(at.wrapping_add(2 * i as u32), u16::from(b));
+                .write::<u16>(at.wrapping_add((i as u32).wrapping_mul(2)), u16::from(b));
         } else {
             ctx.memory.write::<u8>(at.wrapping_add(i as u32), b);
         }
@@ -837,7 +877,7 @@ pub fn wcsftime(ctx: &mut Context, out: u32, max: u32, format: u32, tm: u32) -> 
         .enumerate()
     {
         ctx.memory
-            .write::<u16>(out.wrapping_add(2 * i as u32), u16::from(b));
+            .write::<u16>(out.wrapping_add((i as u32).wrapping_mul(2)), u16::from(b));
     }
     len.min(max)
 }

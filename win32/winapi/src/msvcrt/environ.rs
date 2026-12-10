@@ -135,7 +135,7 @@ fn alloc_array(ctx: &mut Context, list: &[u32]) -> u32 {
 
 fn fold(u: u16) -> u16 {
     if (u16::from(b'A')..=u16::from(b'Z')).contains(&u) {
-        u + 32
+        u | 0x20
     } else {
         u
     }

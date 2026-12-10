@@ -155,7 +155,7 @@ fn tzset(ctx: &mut Context) {
         let buf = read_ptr(ctx, names_at.wrapping_add(ps.wrapping_mul(i as u32)));
         // The program may have pointed _tzname elsewhere: a bad pointer is reported, not a fault
         // here.
-        let n = name.len().min(TZNAME_SIZE as usize - 1);
+        let n = name.len().min(TZNAME_SIZE.saturating_sub(1) as usize);
         let mut text = name.get(..n).unwrap_or(&[]).to_vec();
         text.push(0);
         if !crate::guest::write_bytes(&mut ctx.memory, buf, &text) {
@@ -241,8 +241,11 @@ pub(super) fn parse_tz(tz: &[u8], ms: bool) -> ParsedTz {
     let take = if ms { 3 } else { 2 };
     let name = |from: usize| -> Vec<u8> {
         let rest = tz.get(from..).unwrap_or(&[]);
-        let rest = &rest[..rest.iter().position(|&c| c == 0).unwrap_or(rest.len())];
-        rest.get(..take).unwrap_or(rest).to_vec()
+        rest.iter()
+            .take_while(|&&c| c != 0)
+            .take(take)
+            .copied()
+            .collect()
     };
     ParsedTz {
         names: [name(0), name(p)],
@@ -255,14 +258,18 @@ pub(super) fn parse_tz(tz: &[u8], ms: bool) -> ParsedTz {
 fn nth_sunday(year: i64, month: i64, n: i64) -> i64 {
     let first = super::time::days_from_civil(year, month, 1);
     // 1970-01-01 was a Thursday (4).
-    let wday = (first + 4).rem_euclid(7);
-    let first_sunday = 1 + (7 - wday) % 7;
-    let len =
-        super::time::days_from_civil(if month == 12 { year + 1 } else { year }, month % 12 + 1, 1)
-            - first;
-    let mut day = first_sunday + 7 * (n - 1);
+    // Small values (a year, a month, n <= 5): wrapping never wraps.
+    let wday = first.wrapping_add(4).rem_euclid(7);
+    let first_sunday = 7i64.wrapping_sub(wday).rem_euclid(7).wrapping_add(1);
+    let (next_year, next_month) = if month == 12 {
+        (year.wrapping_add(1), 1)
+    } else {
+        (year, month.wrapping_add(1))
+    };
+    let len = super::time::days_from_civil(next_year, next_month, 1).wrapping_sub(first);
+    let mut day = first_sunday.wrapping_add(n.wrapping_sub(1).wrapping_mul(7));
     while day > len {
-        day -= 7;
+        day = day.wrapping_sub(7);
     }
     day
 }
