@@ -205,7 +205,8 @@ pub(super) fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
     if a == b {
         return true;
     }
-    let (Some(pa), Some(pb), Some(na), Some(nb)) = (a.parent(), b.parent(), a.file_name(), b.file_name())
+    let (Some(pa), Some(pb), Some(na), Some(nb)) =
+        (a.parent(), b.parent(), a.file_name(), b.file_name())
     else {
         return false;
     };
@@ -230,7 +231,10 @@ pub(crate) fn move_guest(
     to: &str,
     replace: bool,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf), MoveError> {
-    let (src, dst) = (super::file::resolve_site(from), super::file::resolve_site(to));
+    let (src, dst) = (
+        super::file::resolve_site(from),
+        super::file::resolve_site(to),
+    );
     // A rename onto itself (the same name, or one differing only in case: the resolver folds
     // case) succeeds and changes nothing, with or without replace (Wine: server/fd.c
     // 2893-2897, the same inode).
@@ -250,7 +254,9 @@ pub(crate) fn move_guest(
         let seen = resolve_path(from);
         // A missing (or deleted) source is ERROR_FILE_NOT_FOUND all the same.
         if !host::fs::exists(&seen) {
-            return Err(MoveError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)));
+            return Err(MoveError::Io(std::io::Error::from(
+                std::io::ErrorKind::NotFound,
+            )));
         }
         return Ok((seen.clone(), seen));
     }
@@ -266,7 +272,9 @@ pub(crate) fn move_guest(
         {
             return Err(MoveError::PathNotFound);
         }
-        return Err(MoveError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        return Err(MoveError::Io(std::io::Error::from(
+            std::io::ErrorKind::NotFound,
+        )));
     }
     // What the program sees at the target: the overlay's copy or a redirect's substitute,
     // and the real file even when a redirect names a substitute that doesn't exist.

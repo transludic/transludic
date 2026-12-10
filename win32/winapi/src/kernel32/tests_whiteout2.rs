@@ -311,7 +311,10 @@ fn move_ex(ctx: &mut runtime::Context, from: &str, to: &str, flags: u32) -> bool
 #[test]
 fn a_missing_source_never_removes_the_target() {
     in_own_process(
-        concat!(module_path!(), "::a_missing_source_never_removes_the_target"),
+        concat!(
+            module_path!(),
+            "::a_missing_source_never_removes_the_target"
+        ),
         || {
             let root = tree("nosrc", &[("t.sav", b"keep")], &[("w.sav", b"overlay")]);
             let mut ctx = context();
@@ -369,7 +372,10 @@ fn the_real_target_is_guarded_too() {
 #[test]
 fn two_real_files_differing_in_case_are_not_one() {
     in_own_process(
-        concat!(module_path!(), "::two_real_files_differing_in_case_are_not_one"),
+        concat!(
+            module_path!(),
+            "::two_real_files_differing_in_case_are_not_one"
+        ),
         || {
             let root = tree("case2", &[("Case.sav", b"A"), ("case.sav", b"b")], &[]);
             if std::fs::read(root.join("Save/Case.sav")).unwrap() != b"A" {
