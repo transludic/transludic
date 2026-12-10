@@ -3899,8 +3899,10 @@ pub mod IDirect3DDevice9 {
         if flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) != 0 && lock().depth_stencil == 0 {
             return D3DERR_INVALIDCALL;
         }
-        let r: Vec<[i32; 4]> = (0..if rects == 0 { 0 } else { rect_count })
-            .map(|i| ctx.memory.read::<[i32; 4]>(rects + 16 * i))
+        // Only the rects that are in guest memory (issue 1037: a count from the program was
+        // collected whole, however large; Windows would fault reading past the memory).
+        let r: Vec<[i32; 4]> = (0..crate::guest::rect_count_in_memory(&ctx.memory, rects, rect_count))
+            .map(|i| ctx.memory.read::<[i32; 4]>(rects.wrapping_add(16 * i)))
             .collect();
         let mut st = lock();
         backend::clear(ctx, &mut st, &r, flags, color, z, stencil);
@@ -7672,6 +7674,8 @@ mod edge_tests;
 mod edge_tests_ddcov;
 #[cfg(test)]
 mod edge_tests_scene;
+#[cfg(test)]
+mod edge_tests_review;
 #[cfg(test)]
 mod stateblock_tests;
 

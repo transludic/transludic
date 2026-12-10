@@ -520,13 +520,53 @@ pub mod IDirect3D3 {
 
     /// HRESULT (D3DFINDDEVICESEARCH *search; D3DFINDDEVICERESULT *result)
     #[win32_derive::dllexport]
-    pub fn FindDevice(ctx: &mut Context, _this: u32, _search: u32, result: u32) -> u32 {
+    // Wine: dlls/ddraw/ddraw.c d3d3_FindDevice (ddraw_find_device): a NULL search or result,
+    // a D3DFINDDEVICESEARCH whose dwSize isn't 92 or a D3DFINDDEVICERESULT whose dwSize isn't
+    // one of its three versions' (524, 428 and 364 bytes) is DDERR_INVALIDPARAMS; a D3DFDS_GUID
+    // search for a device that isn't there DDERR_NOTFOUND. The device's GUID, then the hardware
+    // and software descriptions, each in the result version's size (D3DDEVICEDESC 252, _V2 204,
+    // _V1 172 bytes) with dwSize set to 252, as Windows does (issue 1040: 524 bytes were written
+    // whatever the caller's dwSize).
+    // provenance: wine-informed dlls/ddraw/ddraw.c ddraw_find_device
+    pub fn FindDevice(ctx: &mut Context, _this: u32, search: u32, result: u32) -> u32 {
         note("IDirect3D3::FindDevice");
-        // D3DFINDDEVICERESULT { dwSize, guid, ddHwDesc, ddSwDesc }.
-        ctx.memory[result + 4..][..16].copy_from_slice(&IID_HAL_DEVICE);
-        for d in [result + 20, result + 20 + 252] {
-            ctx.memory.write::<u32>(d, 252);
+        const D3DFDS_GUID: u32 = 2;
+        // IID_IDirect3DRGBDevice {A4665C60-2673-11CF-A31A-00AA00B93356}.
+        const IID_RGB_DEVICE: [u8; 16] = [
+            0x60, 0x5c, 0x66, 0xa4, 0x73, 0x26, 0xcf, 0x11, 0xa3, 0x1a, 0x00, 0xaa, 0x00, 0xb9,
+            0x33, 0x56,
+        ];
+        let (Some(fds), Some(fdr_size)) = (
+            crate::Ptr::<[u32; 8]>::new(search).read(&ctx.memory),
+            crate::Ptr::<u32>::new(result).read(&ctx.memory),
+        ) else {
+            return DDERR_INVALIDPARAMS;
+        };
+        let [fds_size, fds_flags, ..] = fds;
+        if fds_size != 92 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let desc_size = match fdr_size {
+            524 => 252,
+            428 => 204,
+            364 => 172,
+            _ => return DDERR_INVALIDPARAMS,
+        };
+        if fds_flags & D3DFDS_GUID != 0 {
+            let want: Option<[u8; 16]> =
+                crate::Ptr::<[u8; 16]>::new(search.wrapping_add(16)).read(&ctx.memory);
+            if !want.is_some_and(|g| g == IID_HAL_DEVICE || g == IID_RGB_DEVICE) {
+                return DDERR_NOTFOUND;
+            }
+        }
+        if !crate::guest::write_bytes(&mut ctx.memory, result.wrapping_add(4), &IID_HAL_DEVICE) {
+            return DDERR_INVALIDPARAMS;
+        }
+        let hw = result.wrapping_add(20);
+        for d in [hw, hw.wrapping_add(desc_size)] {
+            ctx.memory.write::<u32>(d, desc_size);
             device_desc(ctx, d);
+            ctx.memory.write::<u32>(d, 252);
         }
         DD_OK
     }
@@ -605,10 +645,26 @@ pub mod IDirect3D3 {
         _outer: u32,
     ) -> u32 {
         note("IDirect3D3::CreateVertexBuffer");
+        // Wine: dlls/ddraw/ddraw.c d3d3_CreateVertexBuffer: aggregation is CLASS_E_NOAGGREGATION,
+        // a NULL buffer or description DDERR_INVALIDPARAMS; d3d_vertex_buffer_create makes
+        // stride * count bytes, and a size wined3d can't make fails (DDERR_INVALIDPARAMS here
+        // for one past 64 MB, or that wraps: issue 1036).
+        // provenance: wine-informed dlls/ddraw/ddraw.c d3d3_CreateVertexBuffer
+        if _outer != 0 {
+            return CLASS_E_NOAGGREGATION;
+        }
+        if buffer == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
         // D3DVERTEXBUFFERDESC { dwSize, dwCaps, dwFVF, dwNumVertices }.
-        let [_, _, fvf, count]: [u32; 4] = ctx.memory.read(desc);
+        let Some([_, _, fvf, count]) = crate::Ptr::<[u32; 4]>::new(desc).read(&ctx.memory) else {
+            return DDERR_INVALIDPARAMS;
+        };
         let (_, stride) = backend::fvf_elements(fvf);
-        let data = heap_alloc(ctx, stride * count);
+        let Some(size) = stride.checked_mul(count).filter(|&n| n <= 64 << 20) else {
+            return DDERR_INVALIDPARAMS;
+        };
+        let data = heap_alloc(ctx, size);
         let vb = IDirect3DVertexBuffer::new(ctx);
         lock().vbs.insert(
             vb,
@@ -711,15 +767,39 @@ pub mod IDirect3DDevice3 {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
+    // Wine: dlls/ddraw/device.c d3d_device_inner_QueryInterface: a NULL iid is
+    // DDERR_INVALIDPARAMS; IUnknown and (a version 3 device's) IDirect3DDevice3 get the device
+    // with a reference; anything else is E_NOINTERFACE, *out cleared (issue 1035: every IID got
+    // this vtable). Wine also hands out IDirect3DDevice2 and IDirect3DDevice, which this device
+    // doesn't have (a refusal, logged).
+    // provenance: wine-informed dlls/ddraw/device.c d3d_device_inner_QueryInterface
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DDevice3::QueryInterface");
-        log::warn!(
-            "d3d6: IDirect3DDevice3 QueryInterface {:#010x}",
-            iid(ctx, riid)
-        );
-        obj_addref(this);
-        out_ptr(ctx, ppvObject, this);
-        DD_OK
+        if riid == 0 {
+            out_ptr(ctx, ppvObject, 0);
+            return DDERR_INVALIDPARAMS;
+        }
+        match iid_name(ctx, riid) {
+            Some("IUnknown" | "IDirect3DDevice3") => {
+                obj_addref(this);
+                out_ptr(ctx, ppvObject, this);
+                DD_OK
+            }
+            name => {
+                if matches!(name, Some("IDirect3DDevice2" | "IDirect3DDevice")) {
+                    crate::faked::faked!(
+                        "d3d6",
+                        "IDirect3DDevice3::QueryInterface refuses IDirect3DDevice2/IDirect3DDevice (Wine hands them out)"
+                    );
+                }
+                log::warn!(
+                    "d3d6: IDirect3DDevice3::QueryInterface({:#010x}): E_NOINTERFACE",
+                    iid(ctx, riid)
+                );
+                out_ptr(ctx, ppvObject, 0);
+                E_NOINTERFACE
+            }
+        }
     }
 
     /// ULONG ()
@@ -1302,8 +1382,10 @@ fn clear(
     z: f32,
     stencil: u32,
 ) {
-    let r: Vec<[i32; 4]> = (0..if rects == 0 { 0 } else { count })
-        .map(|i| ctx.memory.read::<[i32; 4]>(rects + 16 * i))
+    // Only the rects that are in guest memory (issue 1037: a count from the program was
+    // collected whole, however large; Windows would fault reading past the memory).
+    let r: Vec<[i32; 4]> = (0..crate::guest::rect_count_in_memory(&ctx.memory, rects, count))
+        .map(|i| ctx.memory.read::<[i32; 4]>(rects.wrapping_add(16 * i)))
         .collect();
     let saved = d3d9::lock().viewport;
     apply_viewport(vp);
@@ -1362,11 +1444,23 @@ pub mod IDirect3DViewport3 {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
+    // Wine: dlls/ddraw/viewport.c d3d_viewport_QueryInterface: IDirect3DViewport3, 2, 1 and
+    // IUnknown get the viewport with a reference added (issue 1034: none was); anything else is
+    // E_NOINTERFACE, *out cleared.
+    // provenance: wine-informed dlls/ddraw/viewport.c d3d_viewport_QueryInterface
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
-        crate::faked::qi_any(&ctx.memory, "d3d6", "IDirect3DViewport3", riid, &[]);
         note("IDirect3DViewport3::QueryInterface");
-        out_ptr(ctx, ppvObject, this);
-        DD_OK
+        match iid_name(ctx, riid) {
+            Some("IDirect3DViewport3" | "IDirect3DViewport2" | "IDirect3DViewport" | "IUnknown") => {
+                AddRef(ctx, this);
+                out_ptr(ctx, ppvObject, this);
+                DD_OK
+            }
+            _ => {
+                out_ptr(ctx, ppvObject, 0);
+                E_NOINTERFACE
+            }
+        }
     }
 
     /// ULONG ()
@@ -1789,11 +1883,21 @@ pub mod IDirect3DVertexBuffer {
 
     /// HRESULT (REFIID riid; void** ppvObject)
     #[win32_derive::dllexport]
+    // Wine: dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_QueryInterface: *out is cleared;
+    // IUnknown and (a version 3 buffer's) IDirect3DVertexBuffer get the buffer with a reference
+    // added (issue 1034: none was); anything else is E_NOINTERFACE.
+    // provenance: wine-informed dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_QueryInterface
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
-        crate::faked::qi_any(&ctx.memory, "d3d6", "IDirect3DVertexBuffer", riid, &[]);
         note("IDirect3DVertexBuffer::QueryInterface");
-        out_ptr(ctx, ppvObject, this);
-        DD_OK
+        out_ptr(ctx, ppvObject, 0);
+        match iid_name(ctx, riid) {
+            Some("IUnknown" | "IDirect3DVertexBuffer") => {
+                AddRef(ctx, this);
+                out_ptr(ctx, ppvObject, this);
+                DD_OK
+            }
+            _ => E_NOINTERFACE,
+        }
     }
 
     /// ULONG ()

@@ -130,7 +130,16 @@ pub fn pipeline_key(st: &State) -> PipelineKey {
         mask: r[rs::STENCILMASK],
         write_mask: r[rs::STENCILWRITEMASK],
     });
-    let (bias, slope) = (r[rs::DEPTHBIAS], r[rs::SLOPESCALEDEPTHBIAS]);
+    // A d3d8 device's DEPTHBIAS is D3DRS_ZBIAS, an integer (0-16): Wine makes the device with
+    // WINED3D_LEGACY_DEPTH_BIAS and offsets by -ZBIAS depth units and -ZBIAS times the slope
+    // (dlls/wined3d/ffp_gl.c state_depthbias; issue 1033: the integer was read as a float).
+    // provenance: wine-informed dlls/wined3d/ffp_gl.c state_depthbias
+    let (bias, slope) = if st.d3d8 {
+        let units = -(r[rs::DEPTHBIAS] as f32);
+        ((units / 16_777_215.0).to_bits(), units.to_bits())
+    } else {
+        (r[rs::DEPTHBIAS], r[rs::SLOPESCALEDEPTHBIAS])
+    };
     // Either may be -0.0: only a nonzero value biases.
     let nonzero = |b: u32| b & 0x7fff_ffff != 0;
     PipelineKey {
