@@ -1951,7 +1951,7 @@ fn system_palette_use() {
     });
 }
 
-// provenance: wine-data dlls/user32/tests/win.c test_GetMessagePos (LGPL-2.1-or-later)
+// provenance: wine-data dlls/user32/tests/win.c test_GetMessagePos
 /// Wine: dlls/user32/tests/win.c test_GetMessagePos (its posted-message checks): the position
 /// is the cursor's when the message taken was posted: unchanged by SetCursorPos or
 /// SendMessage, updated by GetMessage. GetMessageTime is that message's time (input.c:2541-2560:
@@ -2011,7 +2011,7 @@ fn read_msg_time(ctx: &Context) -> u32 {
     m[4]
 }
 
-// provenance: wine-informed dlls/user32/uitools.c UnionRect (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/user32/uitools.c UnionRect
 /// UnionRect and CopyRect. Wine: dlls/user32/uitools.c UnionRect (no destination: FALSE; both
 /// empty: the destination emptied, FALSE; one empty: the other; else the bounding box) and
 /// CopyRect (FALSE for a NULL one).
@@ -2040,7 +2040,7 @@ fn union_and_copy_rect() {
     assert!(!CopyRect(ctx, Ptr::new(0), Ptr::new(a)));
 }
 
-// provenance: wine-informed dlls/user32/win.c IsZoomed (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/user32/win.c IsZoomed
 /// IsZoomed is WS_MAXIMIZE in the style (Wine: dlls/user32/win.c IsZoomed); BringWindowToTop is
 /// SetWindowPos(HWND_TOP, SWP_NOMOVE | SWP_NOSIZE) (win.c): TRUE, the window unmoved; a handle
 /// that isn't a window: FALSE.
@@ -2067,7 +2067,7 @@ fn is_zoomed_bring_to_top() {
     });
 }
 
-// provenance: wine-data dlls/win32u/sysparams.c system_colors (LGPL-2.1-or-later)
+// provenance: wine-data dlls/win32u/sysparams.c system_colors
 /// GetSysColor and SetSysColors. Wine: dlls/win32u/sysparams.c get_sys_color (indices 0-30;
 /// COLOR_MENUBAR, 30, is RGB(212, 208, 200) and COLOR_HOTLIGHT, 26, RGB(0, 0, 200) by default;
 /// 31 and -1: 0) and NtUserSetSysColors (each index in range set, others skipped; an

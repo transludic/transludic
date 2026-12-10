@@ -235,7 +235,9 @@ pub fn decode(src_fmt: &Wfx, dst_fmt: &Wfx, src: &[u8], dst_len: u32) -> (u32, u
                 put(&mut out, s, bits);
             }
             let mut p = 14;
-            for _ in 0..body {
+            // Wine's nsamp_blk is an int: wSamplesPerBlock below 2 runs no nibbles (issue 1119:
+            // the u32 count wrapped to 4 billion).
+            for _ in 0..(body as i32).max(0) {
                 let byte = b.get(p).copied().unwrap_or(0);
                 let s = l.nibble(byte >> 4);
                 put(&mut out, s, bits);
@@ -267,6 +269,12 @@ pub fn decode(src_fmt: &Wfx, dst_fmt: &Wfx, src: &[u8], dst_len: u32) -> (u32, u
         }
         at = at.saturating_add(align as usize);
         nblock = nblock.saturating_sub(1);
+        // Only wSamplesPerBlock below 2 gets here early (the head samples outgrow the
+        // blocks' count): one block past dst_len is enough for the caller to see, cut and
+        // report the overrun, so decoding further is wasted.
+        if out.len() > dst_len as usize {
+            break;
+        }
     }
     (nsrc, ndst, out)
 }
