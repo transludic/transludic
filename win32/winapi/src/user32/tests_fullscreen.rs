@@ -176,3 +176,26 @@ fn style_bits_follow_visibility_and_topmost() {
         },
     );
 }
+
+/// SetWindowLong(GWL_STYLE) sets the shown state with the style's WS_VISIBLE and returns the old
+/// style with it (Wine: dlls/win32u/window.c set_window_long replaces the style, WS_VISIBLE
+/// included; is_window_visible reads WS_VISIBLE).
+#[test]
+fn set_style_sets_visibility() {
+    in_own_process(
+        concat!(module_path!(), "::set_style_sets_visibility"),
+        || {
+            let (mut ctx, _log) = setup();
+            let ctx = &mut ctx;
+            let hwnd = window(ctx, 0x00cf_0000, 100, 100);
+            let h = HWND::from_raw(hwnd);
+            ShowWindow(ctx, h, 5); // SW_SHOW
+            assert_eq!(SetWindowLongA(ctx, h, -16, 0x00cf_0000), 0x10cf_0000);
+            assert!(!IsWindowVisible(ctx, h));
+            assert_eq!(GetWindowLongA(ctx, h, -16), 0x00cf_0000);
+            assert_eq!(SetWindowLongA(ctx, h, -16, 0x10cf_0000), 0x00cf_0000);
+            assert!(IsWindowVisible(ctx, h));
+            assert_eq!(GetWindowLongA(ctx, h, -16), 0x10cf_0000);
+        },
+    );
+}

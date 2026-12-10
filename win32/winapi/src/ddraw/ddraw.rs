@@ -1719,11 +1719,11 @@ pub fn ddraw_addref(this: u32) -> u32 {
     *r
 }
 
-/// The last DirectDraw release restored the display mode; its WM_DISPLAYCHANGE waits for an
-/// IDirectDraw*::Release export (release_notify), which may run window procedures: a release
+/// The last DirectDraw release restored the display mode; the exclusive window's resize to it
+/// (the window, 0 for none) and its WM_DISPLAYCHANGE wait for the Release export that destroyed
+/// the object (send_pending_display_change), since they run window procedures and a release
 /// through a surface or palette holder runs inside their bookkeeping.
-static DISPLAY_CHANGE_PENDING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static DISPLAY_CHANGE_PENDING: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
 
 /// IDirectDraw*::Release. Wine: dlls/ddraw/ddraw.c ddraw1_Release .. ddraw7_Release: the
 /// interface's count drops; when every interface's count is 0 the object is destroyed
@@ -1748,7 +1748,9 @@ pub fn ddraw_release(this: u32) -> u32 {
             user32::update_ex_style(window, 0, 0x8); // WS_EX_TOPMOST
         }
         if restore && user32::set_mode(None) {
-            DISPLAY_CHANGE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+            *DISPLAY_CHANGE_PENDING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(exclusive.unwrap_or(0));
         }
     }
     left
@@ -1758,9 +1760,34 @@ pub fn ddraw_release(this: u32) -> u32 {
 /// the destroyed object restored (Wine: ddraw_destroy's RestoreDisplayMode).
 pub fn release_notify(ctx: &mut Context, this: u32) -> u32 {
     let left = ddraw_release(this);
-    if DISPLAY_CHANGE_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
+    send_pending_display_change(ctx);
+    left
+}
+
+/// The WM_DISPLAYCHANGE of a display mode the last DirectDraw release restored, sent from the
+/// Release export that destroyed the object (Wine: ddraw_destroy's RestoreDisplayMode, within the
+/// Release), once that export's bookkeeping is done: IDirectDraw*::Release, and the surface and
+/// palette Releases whose holder reference was the object's last.
+pub fn send_pending_display_change(ctx: &mut Context) {
+    let pending = DISPLAY_CHANGE_PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(window) = pending {
+        // Wine: ddraw_destroy -> SetCooperativeLevel(NULL, DDSCL_NORMAL), still exclusive while
+        // it restores the mode: the window takes the registry's size first.
+        if window != 0 {
+            super::methods::fit_window_to_registry_mode(ctx, window);
+        }
         user32::broadcast_display_change(ctx);
     }
+}
+
+/// IDirectDrawSurface*::Release's and IDirectDrawGammaControl::Release's export: release_surface,
+/// then the WM_DISPLAYCHANGE if the surface's holder reference destroyed the DirectDraw object.
+pub fn release_surface_notify(ctx: &mut Context, this: u32) -> u32 {
+    let left = release_surface(ctx, this);
+    send_pending_display_change(ctx);
     left
 }
 

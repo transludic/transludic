@@ -268,8 +268,11 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
         );
         return true;
     }
+    // A DIB over memory it doesn't own (a DirectDraw surface's DC: Wine's
+    // NtGdiDdDDICreateDCFromMemory bitmap, whose memory_dib_DeleteObject frees only the handle)
+    // keeps its pixels; a DIB section's are released (Wine: dlls/win32u/dib.c DIB_DeleteObject).
     let dib_bits = match state.objects.remove(ho) {
-        Some(Object::Bitmap(b)) if b.dib && b.pixels != 0 => Some(b.pixels),
+        Some(Object::Bitmap(b)) if b.dib && b.pixels != 0 && !b.from_memory => Some(b.pixels),
         _ => None,
     };
     drop(state);

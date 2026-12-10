@@ -94,3 +94,5 @@ mod stretch_wine;
 pub use stretch_wine::*;
 #[cfg(test)]
 mod font_language_tests;
+#[cfg(test)]
+mod tests_memory_dib;

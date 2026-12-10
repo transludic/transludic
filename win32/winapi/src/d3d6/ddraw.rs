@@ -144,6 +144,15 @@ fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
 
 fn set_display_mode(ctx: &mut Context, w: u32, h: u32, bpp: u32) -> u32 {
     log::info!("d3d6: SetDisplayMode({w}x{h}x{bpp})");
+    // Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode: a zero width or height is DD_OK doing
+    // nothing; a depth with no format (ddraw's: 8, 16 and 32 are shown) is DDERR_UNSUPPORTED
+    // (wined3d_output_set_display_mode fails for it), as winapi ddraw's set_display_mode.
+    if w == 0 || h == 0 {
+        return DD_OK;
+    }
+    if !matches!(bpp, 8 | 16 | 32) {
+        return DDERR_UNSUPPORTED;
+    }
     lock().mode = Some((w, h, bpp));
     // The mode is the screen: the host window takes its size (before the GL backend starts,
     // which renders at the window's size).

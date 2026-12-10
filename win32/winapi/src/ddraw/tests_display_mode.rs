@@ -144,14 +144,20 @@ fn exclusive_mode_set_follows_wine() {
             // Restore doesn't resize it: the old-size primary is DDERR_WRONGMODE.
             assert_eq!(IDirectDrawSurface::Restore(ctx, p), DD::ERR_WRONGMODE);
 
-            // RestoreDisplayMode: the registry's mode, WM_DISPLAYCHANGE; the window stays.
+            // RestoreDisplayMode in exclusive mode (Wine's test_coop_level_mode_set after
+            // RestoreDisplayMode: exclusive_messages, the window rect is registry_rect, the
+            // primary stays lost): the window takes the registry's mode, then WM_DISPLAYCHANGE.
             *dd_cell.borrow_mut() = (0, 0);
             log.borrow_mut().clear();
             assert_eq!(IDirectDraw::RestoreDisplayMode(ctx, dd), DD::OK);
             let msgs: Vec<u32> = log.borrow().iter().map(|m| m.1).collect();
-            assert_eq!(msgs, [WM_DISPLAYCHANGE]);
+            assert_eq!(
+                msgs,
+                [WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_DISPLAYCHANGE]
+            );
             assert_eq!(crate::user32::display_mode(), registry);
-            assert_eq!(rect(hwnd), crate::RECT::from_size(800, 600));
+            assert_eq!(rect(hwnd), crate::RECT::from_size(registry.0, registry.1));
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, p), DD::ERR_SURFACELOST);
             // The mode matches the primary again: Restore brings it back.
             assert_eq!(IDirectDrawSurface::Restore(ctx, p), DD::OK);
             assert_eq!(IDirectDrawSurface::IsLost(ctx, p), DD::OK);
@@ -234,6 +240,129 @@ fn same_size_other_format_is_wrongmode() {
             assert_eq!(IDirectDrawSurface::IsLost(ctx, p), DD::ERR_SURFACELOST);
             assert_eq!(IDirectDrawSurface::Restore(ctx, p), DD::ERR_WRONGMODE);
             assert_eq!(IDirectDrawSurface::IsLost(ctx, p), DD::ERR_SURFACELOST);
+        },
+    );
+}
+
+const IID7: u32 = 0x2300;
+
+/// IDirectDraw7 from DirectDrawCreateEx, with the IDirectDraw7, IDirectDrawSurface7 and palette
+/// vtables made up.
+fn create7(ctx: &mut Context) -> u32 {
+    unsafe {
+        IDirectDraw7::VTABLE = 0x810c;
+        IDirectDrawSurface7::VTABLE = 0x8120;
+        IDirectDrawPalette::VTABLE = 0x8128;
+    }
+    ctx.memory.write::<u32>(IID7, 0x15e6_5ec0);
+    ctx.memory.write::<[u16; 2]>(IID7 + 4, [0x3b9c, 0x11d2]);
+    ctx.memory
+        .write::<[u8; 8]>(IID7 + 8, [0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b]);
+    assert_eq!(DirectDrawCreateEx(ctx, 0, OUT, IID7, 0), DD::OK);
+    ctx.memory.read::<u32>(OUT)
+}
+
+fn primary7(ctx: &mut Context, dd7: u32) -> u32 {
+    ctx.memory[DESC..][..124].fill(0);
+    ctx.memory.write::<[u32; 2]>(DESC, [124, 0x1]); // dwSize, DDSD_CAPS
+    ctx.memory.write::<u32>(DESC + 104, 0x200); // DDSCAPS_PRIMARYSURFACE
+    assert_eq!(IDirectDraw7::CreateSurface(ctx, dd7, DESC, OUT, 0), DD::OK);
+    ctx.memory.read::<u32>(OUT)
+}
+
+/// Setting the current mode again changes no mode, so no window messages and no
+/// WM_DISPLAYCHANGE (Wine: dlls/wined3d/directx.c wined3d_output_set_display_mode, "Skipping
+/// redundant mode setting call"), but the surfaces are lost all the same (Wine:
+/// ddraw7_SetDisplayMode sets DDRAW_DEVICE_STATE_NOT_RESTORED after any successful set), and
+/// RestoreAllSurfaces restores every surface (ddraw7_RestoreAllSurfaces: EnumSurfaces with
+/// Restore).
+#[test]
+fn redundant_mode_set_and_restore_all_surfaces() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::redundant_mode_set_and_restore_all_surfaces"
+        ),
+        || {
+            let (mut ctx, log) = setup(
+                Rc::new(RefCell::new((0, 0))),
+                Rc::new(RefCell::new(Vec::new())),
+            );
+            let ctx = &mut ctx;
+            let hwnd = 1;
+            let registry = crate::user32::registry_mode();
+            let dd7 = create7(ctx);
+            assert_eq!(
+                IDirectDraw7::SetCooperativeLevel(ctx, dd7, hwnd, DDSCL_EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            let p = primary7(ctx, dd7);
+            assert_eq!(IDirectDrawSurface7::IsLost(ctx, p), DD::OK);
+            log.borrow_mut().clear();
+            assert_eq!(
+                IDirectDraw7::SetDisplayMode(ctx, dd7, registry.0, registry.1, 32, 0, 0),
+                DD::OK
+            );
+            assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+            assert_eq!(IDirectDrawSurface7::IsLost(ctx, p), DD::ERR_SURFACELOST);
+            assert_eq!(IDirectDraw7::RestoreAllSurfaces(ctx, dd7), DD::OK);
+            assert_eq!(IDirectDrawSurface7::IsLost(ctx, p), DD::OK);
+        },
+    );
+}
+
+/// The DirectDraw object destroyed by the release of the palette that held it (IDirectDraw7's
+/// CreatePalette holds a reference: Wine's ifaceToRelease) restores the mode in that release:
+/// the exclusive window takes the registry's mode, then WM_DISPLAYCHANGE (Wine: ddraw_destroy ->
+/// SetCooperativeLevel(NULL, DDSCL_NORMAL) -> RestoreDisplayMode, still exclusive). A later
+/// object's release sends nothing.
+#[test]
+fn holder_release_sends_its_display_change() {
+    in_own_process(
+        concat!(module_path!(), "::holder_release_sends_its_display_change"),
+        || {
+            let (mut ctx, log) = setup(
+                Rc::new(RefCell::new((0, 0))),
+                Rc::new(RefCell::new(Vec::new())),
+            );
+            let ctx = &mut ctx;
+            let hwnd = 1;
+            let registry = crate::user32::registry_mode();
+            assert_ne!((registry.0, registry.1), (800, 600));
+            let dd7 = create7(ctx);
+            assert_eq!(
+                IDirectDraw7::SetCooperativeLevel(ctx, dd7, hwnd, DDSCL_EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            assert_eq!(
+                IDirectDraw7::SetDisplayMode(ctx, dd7, 800, 600, 32, 0, 0),
+                DD::OK
+            );
+            ctx.memory[0x3000..][..1024].fill(0);
+            assert_eq!(
+                IDirectDraw7::CreatePalette(ctx, dd7, 0x4 | 0x40, 0x3000, OUT, 0),
+                DD::OK
+            );
+            let pal = ctx.memory.read::<u32>(OUT);
+            log.borrow_mut().clear();
+            // The palette still holds the object: nothing changes.
+            assert_eq!(IDirectDraw7::Release(ctx, dd7), 1);
+            assert!(log.borrow().is_empty());
+            assert_eq!(crate::user32::display_mode(), (800, 600, 32));
+            assert_eq!(IDirectDrawPalette::Release(ctx, pal), 0);
+            let msgs: Vec<u32> = log.borrow().iter().map(|m| m.1).collect();
+            assert_eq!(
+                msgs,
+                [WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_DISPLAYCHANGE]
+            );
+            assert_eq!(crate::user32::display_mode(), registry);
+            assert_eq!(rect(hwnd), crate::RECT::from_size(registry.0, registry.1));
+            // Nothing is left over for an unrelated object's release.
+            log.borrow_mut().clear();
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirectDraw::Release(ctx, dd), 0);
+            assert!(log.borrow().is_empty());
         },
     );
 }

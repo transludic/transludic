@@ -260,8 +260,10 @@ pub mod IDirectDrawPalette {
     /// Wine: dlls/ddraw/palette.c ddraw_palette_Release. (Surfaces it is set on hold their own
     /// references: it outlives the program's last one while it is set.)
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
-        palette_of(this).map_or(0, |p| palette_unref(&p))
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        let left = palette_of(this).map_or(0, |p| palette_unref(&p));
+        crate::ddraw::ddraw::send_pending_display_change(ctx);
+        left
     }
 
     /// Wine: dlls/ddraw/palette.c ddraw_palette_GetCaps: the flags it was created with.

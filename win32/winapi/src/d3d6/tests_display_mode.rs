@@ -63,3 +63,25 @@ fn last_release_restores_the_registry_mode() {
          },
      );
  }
+
+/// A zero width or height is DD_OK doing nothing (Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode,
+/// "Need for Speed Porsche Unleashed expects DD_OK here"): user32's mode and SM_CXSCREEN stay.
+#[test]
+fn zero_size_mode_is_ok_and_does_nothing() {
+    in_own_process(
+        concat!(module_path!(), "::zero_size_mode_is_ok_and_does_nothing"),
+        || {
+            let mut ctx = context();
+            crate::user32::create_host_window("t", 640, 480);
+            let before = crate::user32::display_mode();
+            assert_eq!(IDirectDraw::SetDisplayMode(&mut ctx, 0, 0, 0, 16), DD_OK);
+            assert_eq!(IDirectDraw::SetDisplayMode(&mut ctx, 0, 0, 600, 16), DD_OK);
+            assert_eq!(crate::user32::display_mode(), before);
+            assert_eq!(lock().mode, None);
+            assert_eq!(
+                crate::user32::GetSystemMetrics(&mut ctx, 0) as u32,
+                before.0
+            );
+        },
+    );
+}

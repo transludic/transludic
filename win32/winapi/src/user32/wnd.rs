@@ -608,6 +608,15 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
             // the new procedure is A or W as the function that set it.
             w.unicode = wide;
         }
+        if index == GWL_STYLE {
+            // WS_VISIBLE is the window's shown state (see get_window_long): setting the style
+            // sets it, and the old style returned has it (Wine: dlls/win32u/window.c
+            // set_window_long, GWL_STYLE: the new style, WS_VISIBLE included, replaces the old).
+            let old = (w.style & !WS_VISIBLE) | if w.visible { WS_VISIBLE } else { 0 };
+            w.visible = value & WS_VISIBLE != 0;
+            w.style = value;
+            return old;
+        }
         let slot = match index {
             GWL_WNDPROC => &mut w.wndproc,
             GWL_HINSTANCE => &mut w.hinstance,
