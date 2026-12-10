@@ -226,7 +226,19 @@ pub fn CoCreateInstance(
             return crate::dsound8::full_duplex_create(ctx, riid, ppv);
         }
         // A layout without "dynamic dsound": refused, faked (com::try_new_object, issue 302).
-        CLSID_DIRECTSOUND | CLSID_DIRECTSOUND8 => match crate::dsound::try_create(ctx) {
+        // DirectSound8's class makes a DirectSound8 object (its vtable has IDirectSound8's
+        // methods), as DirectSoundCreate8 does. Was: an IDirectSound for both, so a program
+        // calling VerifyCertification through it jumped past the vtable (dsound8.c).
+        // Wine: dlls/dsound/dsound_main.c DSCF_CreateInstance -> IDirectSoundImpl_Create(.., TRUE)
+        // provenance: wine-informed dlls/dsound/dsound_main.c DSCF_CreateInstance
+        CLSID_DIRECTSOUND8 => match crate::dsound::try_create8(ctx) {
+            Ok(obj) => obj,
+            Err(hr) => {
+                ctx.memory.write::<u32>(ppv, 0);
+                return hr;
+            }
+        },
+        CLSID_DIRECTSOUND => match crate::dsound::try_create(ctx) {
             Ok(obj) => obj,
             Err(hr) => {
                 ctx.memory.write::<u32>(ppv, 0);

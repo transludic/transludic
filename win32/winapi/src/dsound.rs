@@ -95,6 +95,14 @@ const DSERR_UNSUPPORTED: u32 = 0x80004001;
 const DSERR_INVALIDCALL: u32 = make_dserror(50);
 const DSERR_ALREADYINITIALIZED: u32 = make_dserror(130);
 const DSERR_CONTROLUNAVAIL: u32 = make_dserror(30);
+const DSERR_UNINITIALIZED: u32 = make_dserror(170);
+const DSERR_PRIOLEVELNEEDED: u32 = make_dserror(70);
+
+#[path = "dsound_wine.rs"]
+mod wine;
+use wine::check_desc;
+#[path = "dsound_device.rs"]
+pub(crate) mod device;
 
 /// DSBVOLUME/DSBPAN are in hundredths of a decibel of attenuation, with 0 as
 /// full volume and -10000 as silence.
@@ -502,6 +510,14 @@ struct Buffer {
     /// IDirectSoundNotify's positions: (offset, event), DSBPN_OFFSETSTOP ones first, then by
     /// offset (SetNotificationPositions).
     notifies: Vec<(u32, u32)>,
+    /// Notification events the mixer passed, to be signalled once the dsound lock is let go
+    /// (signal_events): signalling under it could wake a thread that takes it (issue 0934).
+    events: Vec<u32>,
+    /// The rate it was created with: SetFrequency(DSBFREQUENCY_ORIGINAL) goes back to it.
+    orig_rate: u32,
+    /// Bytes handed out by Lock and not yet given back by Unlock: SetFX refuses a locked buffer.
+    // Wine: dlls/dsound/buffer.c (lockedbytes: Lock adds, Unlock subtracts; SetFX checks it)
+    locked_bytes: u32,
 }
 
 impl Buffer {
@@ -651,6 +667,7 @@ impl Buffer {
     ) {
         let before = self.mixed;
         let from_frame = self.cursor.floor();
+        let was_playing = self.playing;
         if tracing() {
             // This buffer's own contribution: mixed into a scratch copy first.
             let mut own = vec![(0f32, 0f32); out.len()];
@@ -675,8 +692,23 @@ impl Buffer {
             let size = f64::from(self.size);
             let pos = (from_frame * fb).rem_euclid(size.max(1.0));
             let len = ((self.mixed - before).max(0.0) * fb).min(size);
-            for event in notify_crossed(&self.notifies, pos as u32, len as u32, self.size) {
-                crate::kernel32::signal_event(crate::HANDLE::from_raw(event));
+            self.events.extend(notify_crossed(
+                &self.notifies,
+                pos as u32,
+                len as u32,
+                self.size,
+            ));
+            // A one-shot buffer that played to its end stopped: its DSBPN_OFFSETSTOP events
+            // too, as a Stop signals them (issue 0929).
+            // Wine: dlls/dsound/mixer.c cp_fields (STATE_STOPPING at the end), DSOUND_MixToTemp
+            // -> DSOUND_CheckEvent signalling the OFFSETSTOP notifies once stopped
+            if was_playing && !self.playing {
+                self.events.extend(
+                    self.notifies
+                        .iter()
+                        .filter(|n| n.0 == DSBPN_OFFSETSTOP)
+                        .map(|n| n.1),
+                );
             }
         }
     }
@@ -816,8 +848,15 @@ pub(crate) fn set_3d(buffer: u32, deferred: bool, f: impl FnOnce(&mut Params3d))
         f(&mut p);
         d.pending = Some(p);
     } else {
-        f(&mut d.params);
-        d.pending = None;
+        // Wine keeps one set of values (deferred ones stored in place, only the recalculation
+        // waits), so an immediate change takes the deferred ones with it (issue 0930: they
+        // were dropped).
+        // Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_Set* (dwApply == DS3D_IMMEDIATE:
+        // DSOUND_Mix3DBuffer with every stored value)
+        // provenance: wine-informed dlls/dsound/sound3d.c IDirectSound3DBufferImpl_SetPosition
+        let mut p = d.pending.take().unwrap_or(d.params);
+        f(&mut p);
+        d.params = p;
         state.update_3d(buffer);
     }
     true
@@ -835,7 +874,11 @@ pub(crate) fn set_listener(deferred: bool, f: impl FnOnce(&mut Listener3d)) {
         f(&mut l);
         state.listener_pending = Some(l);
     } else {
-        let mut l = state.listener;
+        // As set_3d: the deferred values go with an immediate change, so a later commit has
+        // nothing stale to put back (issue 0930: it reverted the immediate change).
+        // Wine: dlls/dsound/sound3d.c IDirectSound3DListenerImpl_Set* (values in place)
+        // provenance: wine-informed dlls/dsound/sound3d.c IDirectSound3DListenerImpl_SetPosition
+        let mut l = state.listener_pending.take().unwrap_or(state.listener);
         f(&mut l);
         state.listener = l;
         state.update_all_3d();
@@ -858,21 +901,16 @@ pub(crate) fn commit_3d() {
     state.update_all_3d();
 }
 
-/// Report the buffer capabilities asked for that the mixer doesn't have: effects (SetFX does
-/// nothing) and notifications at positions (SetNotificationPositions does nothing). 3D (CTRL3D,
-/// MUTE3DATMAXDISTANCE) is the mixer's own: dsound8.rs's DS3D and `update_3d`.
+/// Report the buffer capabilities asked for that the mixer doesn't have: effects (SetFX refuses
+/// them). Notifications at positions (DSBCAPS_CTRLPOSITIONNOTIFY) are the mixer's own, as is 3D
+/// (CTRL3D, MUTE3DATMAXDISTANCE): dsound8.rs's DS3D and `update_3d` (issue 0938: notifications
+/// were still listed as ignored).
 fn report_faked_caps(flags: DSBCAPS_FLAGS) {
     crate::faked::flags(
         "dsound",
         "CreateSoundBuffer",
         flags.bits(),
-        &[
-            (DSBCAPS_FLAGS::CTRLFX.bits(), "DSBCAPS_CTRLFX"),
-            (
-                DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY.bits(),
-                "DSBCAPS_CTRLPOSITIONNOTIFY",
-            ),
-        ],
+        &[(DSBCAPS_FLAGS::CTRLFX.bits(), "DSBCAPS_CTRLFX")],
     );
 }
 
@@ -963,6 +1001,11 @@ impl State {
             // Upsampling filters depend only on the source's Nyquist frequency relative to its
             // rate, so every rate up to the host's shares one; downsampling ones are per rate.
             let rate = buffer.format.rate.max(HOST_RATE);
+            // A pitch sweep makes a filter per rate above the host's: kept to a few dozen
+            // (issue 0931).
+            if self.filters.len() >= 64 && !self.filters.contains_key(&rate) {
+                self.filters.retain(|&r, _| r == HOST_RATE);
+            }
             let filter = self
                 .filters
                 .entry(rate)
@@ -984,6 +1027,34 @@ impl State {
             write.write(&bytes);
         }
         self.stream().put_data(&bytes);
+    }
+
+    /// The notification events the last mixes passed, taken: the caller signals them once the
+    /// lock is let go (signal_events).
+    fn take_events(&mut self) -> Vec<u32> {
+        self.buffers
+            .values_mut()
+            .flat_map(|b| std::mem::take(&mut b.events))
+            .collect()
+    }
+}
+
+/// Position notifications passed by the mixer, signalled outside the dsound lock. A handle the
+/// program closed meanwhile is skipped without touching its last error (issue 0934).
+// Wine: dlls/dsound/mixer.c DSOUND_CheckEvent (SetEvent on each notify's hEventNotify)
+fn signal_events(events: Vec<u32>) {
+    if events.is_empty() {
+        return;
+    }
+    for event in events {
+        let h = crate::HANDLE::from_raw(event);
+        let is_event = matches!(
+            crate::kernel32::lock().objects.get(h),
+            Some(crate::kernel32::Object::Event(_))
+        );
+        if is_event {
+            crate::kernel32::signal_event(h);
+        }
     }
 }
 
@@ -1205,6 +1276,9 @@ fn top_up(mem: &Memory) {
         state.mix_chunk(mem, frames.min(CHUNK_FRAMES), fresh_only());
         MIXER_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    let events = state.take_events();
+    drop(guard);
+    signal_events(events);
 }
 
 fn pump_with(ctx: &mut Context, run_timers: bool) {
@@ -1245,7 +1319,9 @@ fn pump_with(ctx: &mut Context, run_timers: bool) {
             break;
         }
         state.mix_chunk(&ctx.memory, frames.min(CHUNK_FRAMES), false);
+        let events = state.take_events();
         drop(state);
+        signal_events(events);
         note_thread(ctx, 2);
     }
     start_mixer(ctx);
@@ -1314,14 +1390,40 @@ fn check_device(ctx: &Context, lpGuid: u32) -> Result<(), u32> {
 /// A new IDirectSound object (DirectSoundCreate, or CoCreateInstance of CLSID_DirectSound).
 pub fn create(ctx: &mut Context) -> u32 {
     init();
-    IDirectSound::new(ctx)
+    let obj = IDirectSound::new(ctx);
+    device::register(obj, true);
+    obj
+}
+
+/// A new object as CoCreateInstance and the class factory make it: not initialized until its
+/// Initialize. Wine: dlls/dsound/dsound.c IDirectSoundImpl_Create (no device until
+/// DirectSoundDevice_Initialize).
+pub(crate) fn uninitialized(obj: u32) -> u32 {
+    device::register(obj, false);
+    obj
 }
 
 /// CoCreateInstance's IDirectSound: REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in
 /// to "dynamic dsound" (com::try_new_object, issue 302).
 pub fn try_create(ctx: &mut Context) -> Result<u32, u32> {
     init();
-    IDirectSound::try_new(ctx)
+    IDirectSound::try_new(ctx).map(uninitialized)
+}
+
+/// try_create for DirectSound8's class: the object with IDirectSound8's vtable when those
+/// methods can be handed out (dsound8_has), else as IDirectSound (faked: IDirectSound8 refused).
+pub(crate) fn try_create8(ctx: &mut Context) -> Result<u32, u32> {
+    let ds = try_create(ctx)?;
+    let vt = unsafe { *std::ptr::addr_of!(crate::dsound8::IDirectSound8::VTABLE) };
+    if dsound8_has(vt, crate::dsound8::IDirectSound8::EXPORTS) {
+        Ok(crate::dsound8::upgrade_device(ctx, ds))
+    } else {
+        crate::faked::faked!(
+            "dsound",
+            "CoCreateInstance(CLSID_DirectSound8): no IDirectSound8 methods in this layout: an IDirectSound"
+        );
+        Ok(ds)
+    }
 }
 
 /// QueryInterface for an interface we don't implement (IKsPropertySet for EAX, 3D buffers...):
@@ -1374,6 +1476,55 @@ pub fn DirectSoundCreate8(ctx: &mut Context, lpGuid: u32, ppDS8: u32, pUnkOuter:
     let addr = crate::dsound8::create(ctx);
     ctx.memory.write(ppDS8, addr);
     DS_OK
+}
+
+// provenance: wine-informed dlls/dsound/duplex.c DirectSoundFullDuplexCreate
+/// DirectSoundFullDuplexCreate: a full-duplex object, initialized (render, then capture); on
+/// failure released and *ppDSFD NULL. Without a capture device it always fails (as
+/// IDirectSoundFullDuplex::Initialize does, faked there).
+// Wine: dlls/dsound/duplex.c DirectSoundFullDuplexCreate (NULL ppDSFD: DSERR_INVALIDPARAM; an
+// outer unknown: *ppDSFD NULL, DSERR_NOAGGREGATION; DSOUND_FullDuplexCreate, then Initialize)
+#[win32_derive::dllexport]
+pub fn DirectSoundFullDuplexCreate(
+    ctx: &mut Context,
+    pcGuidCaptureDevice: u32,
+    pcGuidRenderDevice: u32,
+    pcDSCBufferDesc: u32,
+    pcDSBufferDesc: u32,
+    hWnd: u32,
+    dwLevel: u32,
+    ppDSFD: u32,
+    ppDSCBuffer8: u32,
+    ppDSBuffer8: u32,
+    pUnkOuter: u32,
+) -> u32 {
+    const DSERR_NOAGGREGATION: u32 = 0x8004_0110;
+    if ppDSFD == 0 {
+        return DSERR_INVALIDPARAM;
+    }
+    if pUnkOuter != 0 {
+        ctx.memory.write::<u32>(ppDSFD, 0);
+        return DSERR_NOAGGREGATION;
+    }
+    let dsfd = crate::dsound8::full_duplex_new(ctx);
+    ctx.memory.write::<u32>(ppDSFD, dsfd);
+    let hr = crate::dsound8::IDirectSoundFullDuplex::Initialize(
+        ctx,
+        dsfd,
+        pcGuidCaptureDevice,
+        pcGuidRenderDevice,
+        pcDSCBufferDesc,
+        pcDSBufferDesc,
+        hWnd,
+        dwLevel,
+        ppDSCBuffer8,
+        ppDSBuffer8,
+    );
+    if hr != DS_OK {
+        crate::dsound8::IDirectSoundFullDuplex::Release(ctx, dsfd);
+        ctx.memory.write::<u32>(ppDSFD, 0);
+    }
+    hr
 }
 
 /// GetDeviceID (dsound.dll exports it by ordinal only, 9): the device GUID behind one of the
@@ -1610,7 +1761,16 @@ pub mod IDirectSound {
             return no_interface(ctx, "IDirectSound", riid, ppv);
         };
         match crate::faked::guid_name(&g) {
-            Some("IID_IUnknown" | "IID_IDirectSound") => {}
+            // Its separate IUnknown. Wine: dsound.c IUnknownImpl_QueryInterface.
+            Some("IID_IUnknown") => {
+                let (unk, counted) = device::unknown(ctx, this);
+                if !counted {
+                    AddRef(ctx, this);
+                }
+                ctx.memory.write::<u32>(ppv, unk);
+                return DS_OK;
+            }
+            Some("IID_IDirectSound") => {}
             Some("IID_IDirectSound8") => {
                 let ds8_vtable =
                     unsafe { *std::ptr::addr_of!(crate::dsound8::IDirectSound8::VTABLE) };
@@ -1624,31 +1784,41 @@ pub mod IDirectSound {
             }
             _ => return no_interface(ctx, "IDirectSound", riid, ppv),
         }
-        AddRef(ctx, this);
-        ctx.memory.write::<u32>(ppv, this);
+        // (Asked of the IUnknown: the object it belongs to.)
+        let obj = device::main_object(this);
+        AddRef(ctx, obj);
+        ctx.memory.write::<u32>(ppv, obj);
         DS_OK
     }
 
+    /// The shared count of IDirectSound/IDirectSound8, or the IUnknown's own.
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_AddRef, IUnknownImpl_AddRef
+    // provenance: wine-informed dlls/dsound/dsound.c IDirectSound8Impl_AddRef
     #[win32_derive::dllexport]
-    pub fn AddRef(_ctx: &mut Context, _this: u32) -> u32 {
-        1
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
+        device::add_ref(this)
     }
 
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_Release, IUnknownImpl_Release
+    // provenance: wine-informed dlls/dsound/dsound.c IDirectSound8Impl_Release
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, _this: u32) -> u32 {
-        0
+    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
+        device::release(this)
     }
 
     // Wine: dlls/dsound/dsound.c DirectSoundDevice_CreateSoundBuffer
     #[win32_derive::dllexport]
     pub fn CreateSoundBuffer(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         lpcDSBufferDesc: u32,
         lplpDirectSoundBuffer: u32,
         pUnkOuter: u32,
     ) -> u32 {
-        assert_eq!(pUnkOuter, 0);
+        const DSERR_NOAGGREGATION: u32 = 0x8004_0110;
+        if !device::initialized(this) {
+            return DSERR_UNINITIALIZED;
+        }
         // Wine: DirectSoundDevice_CreateSoundBuffer: a NULL dsbd is DSERR_INVALIDPARAM; a bad one
         // faults (guest::bad_pointer: DSERR_INVALIDPARAM too).
         let Some(mut desc) = crate::Ptr::<DSBUFFERDESC>::new(lpcDSBufferDesc).read(&ctx.memory)
@@ -1658,8 +1828,29 @@ pub mod IDirectSound {
             }
             return DSERR_INVALIDPARAM;
         };
-        if lplpDirectSoundBuffer != 0 {
-            ctx.memory.write::<u32>(lplpDirectSoundBuffer, 0);
+        // DSBUFFERDESC (36 bytes) or DSBUFFERDESC1 (20: without guid3DAlgorithm, as DirectX 3-6
+        // programs pass), and somewhere to put it.
+        if (desc.dwSize != 36 && desc.dwSize != 20) || lplpDirectSoundBuffer == 0 {
+            return DSERR_INVALIDPARAM;
+        }
+        ctx.memory.write::<u32>(lplpDirectSoundBuffer, 0);
+        // Microsoft: IDirectSound8::CreateSoundBuffer (pUnkOuter "must be NULL";
+        // DSERR_NOAGGREGATION). Wine doesn't check it.
+        if pUnkOuter != 0 {
+            return DSERR_NOAGGREGATION;
+        }
+        match check_desc(ctx, &desc) {
+            Err(hr) => return hr,
+            Ok(()) => {}
+        }
+        // A device has one primary buffer: asked for again, the same one, AddRef'd.
+        if desc.dwFlags.contains(DSBCAPS_FLAGS::PRIMARYBUFFER) {
+            let have = device::primary(this);
+            if have != 0 && lock().buffers.contains_key(&have) {
+                IDirectSoundBuffer::AddRef(ctx, have);
+                ctx.memory.write::<u32>(lplpDirectSoundBuffer, have);
+                return DS_OK;
+            }
         }
         // No hardware mixing: a secondary buffer that must be in hardware is refused, so a game
         // probing for hardware (3D) voices falls back to software ones, as under Wine and under
@@ -1752,6 +1943,8 @@ pub mod IDirectSound {
                 refs: 1,
                 addr: data,
                 size,
+                orig_rate: format.rate,
+                locked_bytes: 0,
                 format,
                 primary,
                 caps_flags: desc.dwFlags,
@@ -1773,12 +1966,16 @@ pub mod IDirectSound {
                     .then(Default::default),
                 gains3d: None,
                 notifies: Vec::new(),
+                events: Vec::new(),
             },
         );
         if desc.dwFlags.contains(DSBCAPS_FLAGS::CTRL3D) {
             state.update_3d(addr);
         }
         drop(state);
+        if primary {
+            device::set_primary(this, addr);
+        }
 
         ctx.memory.write(lplpDirectSoundBuffer, addr);
         DS_OK
@@ -1789,7 +1986,10 @@ pub mod IDirectSound {
     // sets: a software mixer (every format, continuous rate, "certified"), one primary buffer,
     // one hardware mixing buffer at most and none free, no hardware 3D buffers or memory.
     #[win32_derive::dllexport]
-    pub fn GetCaps(ctx: &mut Context, _this: u32, lpDSCaps: u32) -> u32 {
+    pub fn GetCaps(ctx: &mut Context, this: u32, lpDSCaps: u32) -> u32 {
+        if !device::initialized(this) {
+            return DSERR_UNINITIALIZED;
+        }
         if lpDSCaps == 0 {
             return DSERR_INVALIDPARAM;
         }
@@ -1842,10 +2042,15 @@ pub mod IDirectSound {
     #[win32_derive::dllexport]
     pub fn DuplicateSoundBuffer(
         ctx: &mut Context,
-        _this: u32,
+        this: u32,
         pDSBufferOriginal: u32,
         ppDSBufferDuplicate: u32,
     ) -> u32 {
+        // Wine: dlls/dsound/dsound.c DirectSoundDevice_DuplicateSoundBuffer (no device:
+        // DSERR_UNINITIALIZED)
+        if !device::initialized(this) {
+            return DSERR_UNINITIALIZED;
+        }
         if pDSBufferOriginal == 0 || ppDSBufferDuplicate == 0 {
             return DSERR_INVALIDPARAM;
         }
@@ -1870,6 +2075,8 @@ pub mod IDirectSound {
             addr: original.addr,
             size: original.size,
             format: original.format,
+            orig_rate: original.orig_rate,
+            locked_bytes: 0,
             primary: original.primary,
             caps_flags: original.caps_flags,
             playing: false,
@@ -1888,6 +2095,7 @@ pub mod IDirectSound {
             ds3d: original.ds3d.clone(),
             gains3d: original.gains3d,
             notifies: Vec::new(),
+            events: Vec::new(),
         };
         state.buffers.insert(addr, duplicate);
         drop(state);
@@ -1896,33 +2104,71 @@ pub mod IDirectSound {
         DS_OK
     }
 
+    /// The level is recorded (Compact needs DSSCL_PRIORITY); we always have exclusive use of
+    /// the host's audio output, so no level reopens anything (Wine reopens the device for
+    /// DSSCL_WRITEPRIMARY).
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_SetCooperativeLevel
+    // provenance: wine-informed dlls/dsound/dsound.c IDirectSound8Impl_SetCooperativeLevel
     #[win32_derive::dllexport]
-    pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, _hwnd: u32, _dwLevel: u32) -> u32 {
-        // We always have exclusive use of the host's audio output.
+    pub fn SetCooperativeLevel(_ctx: &mut Context, this: u32, _hwnd: u32, dwLevel: u32) -> u32 {
+        if !device::initialized(this) {
+            return DSERR_UNINITIALIZED;
+        }
+        device::set_priolevel(this, dwLevel);
         DS_OK
     }
 
+    /// Nothing to defragment: DS_OK at DSSCL_PRIORITY or above, else DSERR_PRIOLEVELNEEDED.
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_Compact
+    // provenance: wine-informed dlls/dsound/dsound.c IDirectSound8Impl_Compact
     #[win32_derive::dllexport]
-    pub fn Compact(_ctx: &mut Context, _this: u32) -> u32 {
-        DS_OK // nothing to defragment
-    }
-
-    #[win32_derive::dllexport]
-    pub fn GetSpeakerConfig(ctx: &mut Context, _this: u32, lpdwSpeakerConfig: u32) -> u32 {
-        const DSSPEAKER_STEREO: u32 = 2;
-        if lpdwSpeakerConfig != 0 {
-            ctx.memory.write::<u32>(lpdwSpeakerConfig, DSSPEAKER_STEREO);
+    pub fn Compact(_ctx: &mut Context, this: u32) -> u32 {
+        if !device::initialized(this) {
+            return DSERR_UNINITIALIZED;
+        }
+        if device::priolevel(this) < device::DSSCL_PRIORITY {
+            return DSERR_PRIOLEVELNEEDED;
         }
         DS_OK
     }
 
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_GetSpeakerConfig (NULL: DSERR_INVALIDPARAM)
+    // provenance: wine-informed dlls/dsound/dsound.c IDirectSound8Impl_GetSpeakerConfig
     #[win32_derive::dllexport]
-    pub fn SetSpeakerConfig(_ctx: &mut Context, _this: u32, _dwSpeakerConfig: u32) -> u32 {
+    pub fn GetSpeakerConfig(ctx: &mut Context, this: u32, lpdwSpeakerConfig: u32) -> u32 {
+        const DSSPEAKER_STEREO: u32 = 2;
+        if !device::initialized(this) {
+            return DSERR_UNINITIALIZED;
+        }
+        if lpdwSpeakerConfig == 0 {
+            return DSERR_INVALIDPARAM;
+        }
+        ctx.memory.write::<u32>(lpdwSpeakerConfig, DSSPEAKER_STEREO);
         DS_OK
     }
 
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_SetSpeakerConfig ("NOP on Vista and above")
     #[win32_derive::dllexport]
-    pub fn Initialize(_ctx: &mut Context, _this: u32, _lpGuid: u32) -> u32 {
+    pub fn SetSpeakerConfig(_ctx: &mut Context, this: u32, _dwSpeakerConfig: u32) -> u32 {
+        if !device::initialized(this) {
+            return DSERR_UNINITIALIZED;
+        }
+        DS_OK
+    }
+
+    /// Makes the device of an object CoCreateInstance made (DSERR_ALREADYINITIALIZED for one
+    /// that has it); the device a GUID names as DirectSoundCreate checks it.
+    // Wine: dlls/dsound/dsound.c DirectSoundDevice_Initialize
+    // provenance: wine-informed dlls/dsound/dsound.c DirectSoundDevice_Initialize
+    #[win32_derive::dllexport]
+    pub fn Initialize(ctx: &mut Context, this: u32, lpGuid: u32) -> u32 {
+        if device::initialized(this) {
+            return DSERR_ALREADYINITIALIZED;
+        }
+        if let Err(hr) = check_device(ctx, lpGuid) {
+            return hr;
+        }
+        device::initialize(this);
         DS_OK
     }
 
@@ -2091,6 +2337,7 @@ pub mod IDirectSoundBuffer {
     fn destroy(ctx: &mut Context, state: &mut State, this: u32) {
         crate::dsound8::IDirectSound3DBuffer::forget(this);
         crate::dsound8::IDirectSoundNotify::forget(this);
+        device::forget_buffer(this);
         if let Some(buffer) = state.buffers.remove(&this) {
             if crate::bot::on() {
                 let mut released = RELEASED
@@ -2293,10 +2540,20 @@ pub mod IDirectSoundBuffer {
 
     #[win32_derive::dllexport]
     pub fn GetFrequency(ctx: &mut Context, this: u32, lpdwFrequency: u32) -> u32 {
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetFrequency (NULL:
+        // DSERR_INVALIDPARAM)
+        if lpdwFrequency == 0 {
+            return DSERR_INVALIDPARAM;
+        }
         let state = lock();
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
         };
+        // Wine: dlls/dsound/primary.c PrimaryBufferImpl_GetFrequency (without
+        // DSBCAPS_CTRLFREQUENCY: DSERR_CONTROLUNAVAIL)
+        if buffer.primary && !buffer.caps_flags.contains(DSBCAPS_FLAGS::CTRLFREQUENCY) {
+            return DSERR_CONTROLUNAVAIL;
+        }
         let rate = buffer.format.rate;
         drop(state);
         ctx.memory.write::<u32>(lpdwFrequency, rate);
@@ -2311,6 +2568,10 @@ pub mod IDirectSoundBuffer {
         // Games wait for a sound to finish by polling this, without pumping
         // messages meanwhile. Mixing here is what lets that wait end: otherwise
         // the app waits for playback that only advances when the app moves on.
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetStatus (NULL: DSERR_INVALIDPARAM)
+        if lpdwStatus == 0 {
+            return DSERR_INVALIDPARAM;
+        }
         pump_from_app(ctx);
         let state = lock();
         let Some(buffer) = state.buffers.get(&this) else {
@@ -2408,6 +2669,9 @@ pub mod IDirectSoundBuffer {
         let len2 = len.saturating_sub(len1);
         let ptr1 = buffer.addr.wrapping_add(offset);
         let ptr2 = if len2 == 0 { 0 } else { buffer.addr };
+        if let Some(b) = state.buffers.get_mut(&this) {
+            b.locked_bytes = b.locked_bytes.saturating_add(len1).saturating_add(len2);
+        }
         drop(state);
 
         ctx.memory.write(ppvAudioPtr1, ptr1);
@@ -2460,6 +2724,10 @@ pub mod IDirectSoundBuffer {
         // thread (see `Buffer::fresh_frames`).
         let mut state = lock();
         if let Some(buffer) = state.buffers.get_mut(&this) {
+            buffer.locked_bytes = buffer
+                .locked_bytes
+                .saturating_sub(dwAudioBytes1)
+                .saturating_sub(dwAudioBytes2);
             let bytes = dwAudioBytes1.saturating_add(dwAudioBytes2).min(buffer.size);
             if bytes != 0 {
                 let frames = buffer.frame_count();
@@ -2555,9 +2823,7 @@ pub mod IDirectSoundBuffer {
             Vec::new()
         };
         drop(state);
-        for event in stops {
-            crate::kernel32::signal_event(crate::HANDLE::from_raw(event));
-        }
+        signal_events(stops);
         DS_OK
     }
 
@@ -2595,8 +2861,15 @@ pub mod IDirectSoundBuffer {
         let Some(buffer) = state.buffers.get_mut(&this) else {
             return DSERR_INVALIDPARAM;
         };
-        // Only the primary buffer's format is settable, and since we always mix
-        // to the host's own format, recording it is all we need to do.
+        // Only the primary buffer's format is settable (a secondary one's changed under its
+        // samples made the frame size 0 and the cursor NaN: issue 0937); since we always mix to
+        // the host's own format, recording it is all we need to do.
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFormat (secondary:
+        // DSERR_INVALIDCALL)
+        // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFormat
+        if !buffer.primary {
+            return DSERR_INVALIDCALL;
+        }
         buffer.format = WaveFormat::from_wave(&fmt);
         DS_OK
     }
@@ -2649,11 +2922,21 @@ pub mod IDirectSoundBuffer {
         if buffer.primary || !buffer.caps_flags.contains(DSBCAPS_FLAGS::CTRLFREQUENCY) {
             return DSERR_CONTROLUNAVAIL;
         }
-        // Zero means "back to the buffer's original rate", which for us is the
-        // rate it was created with; we only ever change it from here.
-        if dwFrequency != 0 {
-            buffer.format.rate = dwFrequency;
+        // DSBFREQUENCY_ORIGINAL (0): the rate it was created with; else 100..=200000 Hz, as
+        // Wine's (a rate of billions made the mixer read billions of frames: issue 0931).
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFrequency
+        // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFrequency
+        const DSBFREQUENCY_MIN: u32 = 100;
+        const DSBFREQUENCY_MAX: u32 = 200_000;
+        let freq = if dwFrequency == 0 {
+            buffer.orig_rate
+        } else {
+            dwFrequency
+        };
+        if !(DSBFREQUENCY_MIN..=DSBFREQUENCY_MAX).contains(&freq) {
+            return DSERR_INVALIDPARAM;
         }
+        buffer.format.rate = freq;
         DS_OK
     }
 
@@ -2967,6 +3250,8 @@ mod tests {
                 bits: 16,
                 rate,
             },
+            orig_rate: rate,
+            locked_bytes: 0,
             primary: false,
             caps_flags: DSBCAPS_FLAGS::empty(),
             playing: true,
@@ -2984,6 +3269,7 @@ mod tests {
             ds3d: None,
             gains3d: None,
             notifies: Vec::new(),
+            events: Vec::new(),
         }
     }
 
@@ -3335,3 +3621,49 @@ mod tests {
 #[cfg(test)]
 #[path = "dsound_edge_tests.rs"]
 mod edge_tests;
+
+#[cfg(test)]
+#[path = "dsound_device_tests.rs"]
+mod dsound_device_tests;
+
+#[cfg(test)]
+#[path = "dsound_fix_tests.rs"]
+mod dsound_fix_tests;
+
+/// Whether `buffer` is a live buffer created with `flags`.
+pub(crate) fn has_caps(buffer: u32, flags: DSBCAPS_FLAGS) -> bool {
+    lock()
+        .buffers
+        .get(&buffer)
+        .is_some_and(|b| b.caps_flags.contains(flags))
+}
+
+/// Whether the buffer is playing (an unknown one: no).
+pub(crate) fn is_playing(buffer: u32) -> bool {
+    lock().buffers.get(&buffer).is_some_and(|b| b.playing)
+}
+
+/// Whether part of the buffer is locked (Lock without its Unlock; an unknown one: no).
+pub(crate) fn is_locked(buffer: u32) -> bool {
+    lock()
+        .buffers
+        .get(&buffer)
+        .is_some_and(|b| b.locked_bytes > 0)
+}
+
+/// A plain live test buffer (64 bytes, mono 16-bit, no caps) at `addr`, for other modules'
+/// tests.
+#[cfg(test)]
+pub(crate) fn insert_test_buffer(addr: u32) {
+    insert_test_buffer_with(addr, DSBCAPS_FLAGS::empty(), false);
+}
+
+/// A plain live test buffer at `addr` with `caps` and playing or not.
+#[cfg(test)]
+pub(crate) fn insert_test_buffer_with(addr: u32, caps: DSBCAPS_FLAGS, playing: bool) {
+    init();
+    let mut b = edge_tests::buffer(64, 1, 16);
+    b.caps_flags = caps;
+    b.playing = playing;
+    lock().buffers.insert(addr, b);
+}

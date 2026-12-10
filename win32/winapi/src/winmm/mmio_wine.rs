@@ -409,7 +409,7 @@ fn dos_proc(ctx: &mut Context, mi: u32, msg: u32, p1: u32, p2: u32) -> u32 {
     }
 }
 
-fn mem_proc(ctx: &mut Context, mi: u32, msg: u32) -> u32 {
+fn mem_proc(_ctx: &mut Context, mi: u32, msg: u32) -> u32 {
     match msg {
         MMIOM_OPEN => {
             // Wine: "FIXME: io proc shouldn't change it".
