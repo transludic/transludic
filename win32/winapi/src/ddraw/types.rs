@@ -2,8 +2,9 @@
 
 use crate::{ABIReturn, dllexport::win32flags};
 
-// TODO: maybe make some shared const fn for errors that sets high bit?
-// TODO: share constants with winapi ERROR type?
+/// DirectDraw's HRESULTs: DD_OK, the COM codes it shares (DDERR_INVALIDPARAMS is E_INVALIDARG,
+/// DDERR_UNSUPPORTED E_NOTIMPL, DDERR_GENERIC E_FAIL), and every DDERR_ code of Wine's
+/// include/ddraw.h (MAKE_DDHRESULT(n) = 0x88760000 + n).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[repr(u32)]
 pub enum DD {
@@ -13,16 +14,118 @@ pub enum DD {
     ERR_INVALIDPARAMS = 0x80070057,
     ERR_UNSUPPORTED = 0x80004001,
     ERR_GENERIC = 0x80004005,
-    /// A method called on an object winapi doesn't know (a released one: Windows and Wine
-    /// would use freed memory).
-    ERR_INVALIDOBJECT = 0x887600a2,
+    ERR_OUTOFMEMORY = 0x8007000e,
+    /// wined3d's WINED3DERR_INVALIDCALL, which some ddraw methods pass on.
+    D3DERR_INVALIDCALL = 0x8876086c,
+    ERR_ALREADYINITIALIZED = 0x88760005,
     ERR_CANNOTATTACHSURFACE = 0x8876000a,
-    ERR_NOCOLORKEY = 0x887600d4,
+    ERR_CANNOTDETACHSURFACE = 0x88760014,
+    ERR_CURRENTLYNOTAVAIL = 0x88760028,
+    ERR_EXCEPTION = 0x88760037,
+    ERR_HEIGHTALIGN = 0x8876005a,
+    ERR_INCOMPATIBLEPRIMARY = 0x8876005f,
+    ERR_INVALIDCAPS = 0x88760064,
+    ERR_INVALIDCLIPLIST = 0x8876006e,
+    ERR_INVALIDMODE = 0x88760078,
+    ERR_INVALIDOBJECT = 0x88760082,
+    ERR_INVALIDPIXELFORMAT = 0x88760091,
+    ERR_INVALIDRECT = 0x88760096,
+    ERR_LOCKEDSURFACES = 0x887600a0,
+    ERR_NOALPHAHW = 0x887600b4,
+    ERR_NOSTEREOHARDWARE = 0x887600b5,
+    ERR_NOSURFACELEFT = 0x887600b6,
+    ERR_NOCLIPLIST = 0x887600cd,
+    ERR_NOCOLORCONVHW = 0x887600d2,
+    ERR_NOCOOPERATIVELEVELSET = 0x887600d4,
+    ERR_NOCOLORKEY = 0x887600d7,
+    ERR_NOCOLORKEYHW = 0x887600dc,
+    ERR_NODIRECTDRAWSUPPORT = 0x887600de,
+    ERR_NOEXCLUSIVEMODE = 0x887600e1,
+    ERR_NOFLIPHW = 0x887600e6,
+    ERR_NOGDI = 0x887600f0,
+    ERR_NOMIRRORHW = 0x887600fa,
     ERR_NOTFOUND = 0x887600ff,
+    ERR_NOOVERLAYHW = 0x88760104,
+    ERR_OVERLAPPINGRECTS = 0x8876010e,
+    ERR_NORASTEROPHW = 0x88760118,
+    ERR_NOROTATIONHW = 0x88760122,
+    ERR_NOSTRETCHHW = 0x88760136,
+    ERR_NOTEXTUREHW = 0x8876014a,
+    ERR_NOVSYNCHW = 0x8876014f,
+    ERR_NOZBUFFERHW = 0x88760154,
+    ERR_NOZOVERLAYHW = 0x8876015e,
+    ERR_OUTOFCAPS = 0x88760168,
+    ERR_OUTOFVIDEOMEMORY = 0x8876017c,
+    ERR_OVERLAYCANTCLIP = 0x8876017e,
+    ERR_OVERLAYCOLORKEYONLYONEACTIVE = 0x88760180,
+    ERR_PALETTEBUSY = 0x88760183,
+    ERR_COLORKEYNOTSET = 0x88760190,
     ERR_SURFACEALREADYATTACHED = 0x8876019a,
+    ERR_SURFACEALREADYDEPENDENT = 0x887601a4,
+    ERR_SURFACEBUSY = 0x887601ae,
+    ERR_CANTLOCKSURFACE = 0x887601b3,
+    ERR_SURFACEISOBSCURED = 0x887601b8,
+    ERR_SURFACELOST = 0x887601c2,
+    ERR_SURFACENOTATTACHED = 0x887601cc,
+    ERR_TOOBIGHEIGHT = 0x887601d6,
+    ERR_TOOBIGSIZE = 0x887601e0,
+    ERR_TOOBIGWIDTH = 0x887601ea,
+    ERR_UNSUPPORTEDFORMAT = 0x887601fe,
+    ERR_UNSUPPORTEDMASK = 0x88760208,
+    ERR_INVALIDSTREAM = 0x88760209,
+    ERR_VERTICALBLANKINPROGRESS = 0x88760219,
+    ERR_WASSTILLDRAWING = 0x8876021c,
+    ERR_DDSCAPSCOMPLEXREQUIRED = 0x8876021e,
+    ERR_XALIGN = 0x88760230,
+    ERR_INVALIDDIRECTDRAWGUID = 0x88760231,
+    ERR_DIRECTDRAWALREADYCREATED = 0x88760232,
+    ERR_NODIRECTDRAWHW = 0x88760233,
+    ERR_PRIMARYSURFACEALREADYEXISTS = 0x88760234,
+    ERR_NOEMULATION = 0x88760235,
+    ERR_REGIONTOOSMALL = 0x88760236,
+    ERR_CLIPPERISUSINGHWND = 0x88760237,
+    ERR_NOCLIPPERATTACHED = 0x88760238,
+    ERR_NOHWND = 0x88760239,
+    ERR_HWNDSUBCLASSED = 0x8876023a,
+    ERR_HWNDALREADYSET = 0x8876023b,
+    ERR_NOPALETTEATTACHED = 0x8876023c,
+    ERR_NOPALETTEHW = 0x8876023d,
+    ERR_BLTFASTCANTCLIP = 0x8876023e,
+    ERR_NOBLTHW = 0x8876023f,
+    ERR_NODDROPSHW = 0x88760240,
+    ERR_OVERLAYNOTVISIBLE = 0x88760241,
+    ERR_NOOVERLAYDEST = 0x88760242,
+    ERR_INVALIDPOSITION = 0x88760243,
+    ERR_NOTAOVERLAYSURFACE = 0x88760244,
+    ERR_EXCLUSIVEMODEALREADYSET = 0x88760245,
+    ERR_NOTFLIPPABLE = 0x88760246,
+    ERR_CANTDUPLICATE = 0x88760247,
+    ERR_NOTLOCKED = 0x88760248,
     ERR_CANTCREATEDC = 0x88760249,
     ERR_NODC = 0x8876024a,
+    ERR_WRONGMODE = 0x8876024b,
+    ERR_IMPLICITLYCREATED = 0x8876024c,
+    ERR_NOTPALETTIZED = 0x8876024d,
+    ERR_UNSUPPORTEDMODE = 0x8876024e,
+    ERR_NOMIPMAPHW = 0x8876024f,
+    ERR_INVALIDSURFACETYPE = 0x88760250,
+    ERR_NOOPTIMIZEHW = 0x88760258,
+    ERR_NOTLOADED = 0x88760259,
+    ERR_NOFOCUSWINDOW = 0x8876025a,
+    ERR_NOTONMIPMAPSUBLEVEL = 0x8876025b,
     ERR_DCALREADYCREATED = 0x8876026c,
+    ERR_NONONLOCALVIDMEM = 0x88760276,
+    ERR_CANTPAGELOCK = 0x88760280,
+    ERR_CANTPAGEUNLOCK = 0x88760294,
+    ERR_NOTPAGELOCKED = 0x887602a8,
+    ERR_MOREDATA = 0x887602b2,
+    ERR_EXPIRED = 0x887602b3,
+    ERR_TESTFINISHED = 0x887602b4,
+    ERR_NEWMODE = 0x887602b5,
+    ERR_VIDEONOTACTIVE = 0x887602b7,
+    ERR_NOMONITORINFORMATION = 0x887602b8,
+    ERR_NODRIVERSUPPORT = 0x887602b9,
+    ERR_DEVICEDOESNTOWNSURFACE = 0x887602bb,
 }
 
 /// DDCKEY_* flags, selecting which of a surface's color keys an operation
@@ -40,6 +143,7 @@ impl Into<ABIReturn> for DD {
 
 #[repr(C)]
 #[derive(
+    Clone,
     Debug,
     Default,
     zerocopy::FromBytes,
@@ -49,9 +153,9 @@ impl Into<ABIReturn> for DD {
 )]
 pub struct DDSCAPS2 {
     pub dwCaps: DDSCAPS,
-    dwCaps2: u32,
-    dwCaps3: u32,
-    dwCaps4: u32,
+    pub dwCaps2: u32,
+    pub dwCaps3: u32,
+    pub dwCaps4: u32,
 }
 
 win32flags! {
@@ -161,7 +265,12 @@ pub struct DDCOLORKEY {
 
 #[repr(C)]
 #[derive(
-    Default, zerocopy::FromBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::IntoBytes,
+    Clone,
+    Default,
+    zerocopy::FromBytes,
+    zerocopy::Immutable,
+    zerocopy::KnownLayout,
+    zerocopy::IntoBytes,
 )]
 pub struct DDSURFACEDESC {
     pub dwSize: u32,
@@ -252,32 +361,79 @@ impl DDSURFACEDESC {
         Some(self.dwBackBufferCount)
     }
 
-    pub fn from_desc2(desc2: &DDSURFACEDESC2) -> DDSURFACEDESC {
-        DDSURFACEDESC {
+    /// Wine: dlls/ddraw/utils.c DDSD2_to_DDSD: the fields the flags name are copied (a Z
+    /// buffer's pixel format becomes DDSD_ZBUFFERBITDEPTH), ddsCaps.dwCaps and lpSurface always;
+    /// the DDSURFACEDESC2-only flags are dropped.
+    pub fn from_desc2(i: &DDSURFACEDESC2) -> DDSURFACEDESC {
+        let f = i.dwFlags;
+        let mut o = DDSURFACEDESC {
             dwSize: std::mem::size_of::<DDSURFACEDESC>() as u32,
-            dwFlags: desc2.dwFlags,
-            dwHeight: desc2.dwHeight,
-            dwWidth: desc2.dwWidth,
-
-            lPitch_dwLinearSize: desc2.lPitch_dwLinearSize,
-            dwBackBufferCount: desc2.dwBackBufferCount_dwDepth,
-            dwMipMapCount_dwZBufferBitDepth_dwRefreshRate: Default::default(),
-            dwAlphaBitDepth: Default::default(),
-            dwReserved: Default::default(),
-            lpSurface: desc2.lpSurface,
-            ddckCKDestOverlay: Default::default(),
-            ddckCKDestBlt: Default::default(),
-            ddckCKSrcOverlay: Default::default(),
-            ddckCKSrcBlt: Default::default(),
-            ddpfPixelFormat: desc2.ddpfPixelFormat.clone(),
-            ddsCaps: desc2.ddsCaps.dwCaps,
+            dwFlags: f,
+            ..Default::default()
+        };
+        if f.contains(DDSD::WIDTH) {
+            o.dwWidth = i.dwWidth;
         }
+        if f.contains(DDSD::HEIGHT) {
+            o.dwHeight = i.dwHeight;
+        }
+        if f.contains(DDSD::PIXELFORMAT) {
+            o.ddpfPixelFormat = i.ddpfPixelFormat.clone();
+            if f.contains(DDSD::CAPS) && i.ddsCaps.dwCaps.contains(DDSCAPS::ZBUFFER) {
+                o.dwFlags.remove(DDSD::PIXELFORMAT);
+                o.dwFlags.insert(DDSD::ZBUFFERBITDEPTH);
+                // dwZBufferBitDepth is the pixel format's dwRGBBitCount slot.
+                o.dwMipMapCount_dwZBufferBitDepth_dwRefreshRate = i.ddpfPixelFormat.dwRGBBitCount;
+            }
+        }
+        o.ddsCaps = i.ddsCaps.dwCaps;
+        if f.contains(DDSD::PITCH) {
+            o.lPitch_dwLinearSize = i.lPitch_dwLinearSize;
+        }
+        if f.contains(DDSD::BACKBUFFERCOUNT) {
+            o.dwBackBufferCount = i.dwBackBufferCount_dwDepth;
+        }
+        if f.contains(DDSD::ZBUFFERBITDEPTH) {
+            o.dwMipMapCount_dwZBufferBitDepth_dwRefreshRate =
+                i.dwMipMapCount_dwRefreshRate_dwSrcVBHandle;
+        }
+        if f.contains(DDSD::ALPHABITDEPTH) {
+            o.dwAlphaBitDepth = i.dwAlphaBitDepth;
+        }
+        o.lpSurface = i.lpSurface;
+        if f.contains(DDSD::CKDESTOVERLAY) {
+            o.ddckCKDestOverlay = i.ddckCKDestOverlay_dwEmptyFaceColor.clone();
+        }
+        if f.contains(DDSD::CKDESTBLT) {
+            o.ddckCKDestBlt = i.ddckCKDestBlt.clone();
+        }
+        if f.contains(DDSD::CKSRCOVERLAY) {
+            o.ddckCKSrcOverlay = i.ddckCKSrcOverlay.clone();
+        }
+        if f.contains(DDSD::CKSRCBLT) {
+            o.ddckCKSrcBlt = i.ddckCKSrcBlt.clone();
+        }
+        if f.intersects(DDSD::MIPMAPCOUNT | DDSD::REFRESHRATE) {
+            o.dwMipMapCount_dwZBufferBitDepth_dwRefreshRate =
+                i.dwMipMapCount_dwRefreshRate_dwSrcVBHandle;
+        }
+        if f.contains(DDSD::LINEARSIZE) {
+            o.lPitch_dwLinearSize = i.lPitch_dwLinearSize;
+        }
+        o.dwFlags
+            .remove(DDSD::TEXTURESTAGE | DDSD::FVF | DDSD::SRCVBHANDLE);
+        o
     }
 }
 
 #[repr(C)]
 #[derive(
-    Default, zerocopy::FromBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::IntoBytes,
+    Clone,
+    Default,
+    zerocopy::FromBytes,
+    zerocopy::Immutable,
+    zerocopy::KnownLayout,
+    zerocopy::IntoBytes,
 )]
 pub struct DDSURFACEDESC2 {
     pub dwSize: u32,
@@ -376,31 +532,72 @@ impl DDSURFACEDESC2 {
         Some(&self.ddsCaps)
     }
 
-    pub fn from_desc(desc: &DDSURFACEDESC) -> DDSURFACEDESC2 {
-        DDSURFACEDESC2 {
+    /// Wine: dlls/ddraw/utils.c DDSD_to_DDSD2: the fields the flags name are copied
+    /// (DDSD_ZBUFFERBITDEPTH becomes a Z buffer pixel format), ddsCaps.dwCaps (read even
+    /// without DDSD_CAPS) and lpSurface always.
+    pub fn from_desc(i: &DDSURFACEDESC) -> DDSURFACEDESC2 {
+        let f = i.dwFlags;
+        let mut o = DDSURFACEDESC2 {
             dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
-            dwFlags: desc.dwFlags,
-            dwHeight: desc.dwHeight,
-            dwWidth: desc.dwWidth,
-            lPitch_dwLinearSize: desc.lPitch_dwLinearSize,
-            dwBackBufferCount_dwDepth: desc.dwBackBufferCount,
-            dwMipMapCount_dwRefreshRate_dwSrcVBHandle: Default::default(),
-            dwAlphaBitDepth: Default::default(),
-            dwReserved: Default::default(),
-            lpSurface: desc.lpSurface,
-            ddckCKDestOverlay_dwEmptyFaceColor: Default::default(),
-            ddckCKDestBlt: Default::default(),
-            ddckCKSrcOverlay: Default::default(),
-            ddckCKSrcBlt: Default::default(),
-            ddpfPixelFormat: Default::default(),
-            ddsCaps: DDSCAPS2 {
-                dwCaps: desc.ddsCaps,
-                dwCaps2: Default::default(),
-                dwCaps3: Default::default(),
-                dwCaps4: Default::default(),
-            },
-            dwTextureStage: Default::default(),
+            dwFlags: f.difference(DDSD::ZBUFFERBITDEPTH),
+            ..Default::default()
+        };
+        if f.contains(DDSD::WIDTH) {
+            o.dwWidth = i.dwWidth;
         }
+        if f.contains(DDSD::HEIGHT) {
+            o.dwHeight = i.dwHeight;
+        }
+        if f.contains(DDSD::PIXELFORMAT) {
+            o.ddpfPixelFormat = i.ddpfPixelFormat.clone();
+        } else if f.contains(DDSD::ZBUFFERBITDEPTH) {
+            let depth = i.dwMipMapCount_dwZBufferBitDepth_dwRefreshRate;
+            o.dwFlags.insert(DDSD::PIXELFORMAT);
+            o.ddpfPixelFormat = DDPIXELFORMAT {
+                dwSize: std::mem::size_of::<DDPIXELFORMAT>() as u32,
+                dwFlags: 0x400, // DDPF_ZBUFFER
+                dwRGBBitCount: depth,
+                // dwZBitMask (dwGBitMask's slot): 0 bits deep gives all of them, as Wine's
+                // shift by 32 does on x86.
+                dwGBitMask: if depth == 0 || depth >= 32 {
+                    !0
+                } else {
+                    !0u32 >> 32u32.wrapping_sub(depth)
+                },
+                ..Default::default()
+            };
+        }
+        o.ddsCaps.dwCaps = i.ddsCaps;
+        if f.contains(DDSD::PITCH) {
+            o.lPitch_dwLinearSize = i.lPitch_dwLinearSize;
+        }
+        if f.contains(DDSD::BACKBUFFERCOUNT) {
+            o.dwBackBufferCount_dwDepth = i.dwBackBufferCount;
+        }
+        if f.contains(DDSD::ALPHABITDEPTH) {
+            o.dwAlphaBitDepth = i.dwAlphaBitDepth;
+        }
+        o.lpSurface = i.lpSurface;
+        if f.contains(DDSD::CKDESTOVERLAY) {
+            o.ddckCKDestOverlay_dwEmptyFaceColor = i.ddckCKDestOverlay.clone();
+        }
+        if f.contains(DDSD::CKDESTBLT) {
+            o.ddckCKDestBlt = i.ddckCKDestBlt.clone();
+        }
+        if f.contains(DDSD::CKSRCOVERLAY) {
+            o.ddckCKSrcOverlay = i.ddckCKSrcOverlay.clone();
+        }
+        if f.contains(DDSD::CKSRCBLT) {
+            o.ddckCKSrcBlt = i.ddckCKSrcBlt.clone();
+        }
+        if f.intersects(DDSD::MIPMAPCOUNT | DDSD::REFRESHRATE) {
+            o.dwMipMapCount_dwRefreshRate_dwSrcVBHandle =
+                i.dwMipMapCount_dwZBufferBitDepth_dwRefreshRate;
+        }
+        if f.contains(DDSD::LINEARSIZE) {
+            o.lPitch_dwLinearSize = i.lPitch_dwLinearSize;
+        }
+        o
     }
 }
 

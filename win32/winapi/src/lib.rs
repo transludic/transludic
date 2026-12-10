@@ -82,6 +82,7 @@ mod locked_state;
 pub mod memstat;
 pub mod mpr;
 pub mod msacm32;
+pub mod msacm32_adpcm_wine;
 pub mod msimg32;
 pub mod msvcrt;
 pub mod msvfw32;
@@ -100,6 +101,7 @@ pub mod program;
 pub mod psapi;
 mod ptr;
 mod rect;
+pub mod region;
 mod resample;
 pub mod rpcrt4;
 pub mod sdl2;
@@ -340,6 +342,17 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
             "D3D8GetSWInfo",
         ],
     ),
+    // DirectDraw's other interfaces (IDirectDraw2, 4; IDirectDrawSurface2, 3, 4; the clipper,
+    // the gamma control) and DirectDrawCreateClipper, last, so no program's builtins renumber.
+    ("ddraw", ddraw::IDirectDraw2::EXPORTS),
+    ("ddraw", ddraw::IDirectDraw4::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface2::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface3::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawSurface4::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawClipper::EXPORTS),
+    ("ddraw", ddraw::IDirectDrawGammaControl::EXPORTS),
+    ("ddraw", &["DirectDrawCreateClipper"]),
+    ("ddraw", &["GetSurfaceFromDC"]),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
@@ -545,6 +558,16 @@ macro_rules! __win64 {
 #[macro_export]
 macro_rules! __win64 {
     ($($item:tt)*) => {};
+}
+
+/// A builtin that does nothing because Wine does nothing there either (a conformant no-op, not
+/// a gap): `crate::wine_noop!("dlls/ddraw/ddraw.c ddraw7_Compact")`, the Wine source file and
+/// function it matches. win32-derive refuses it without one, and its silent-stub check
+/// (IGNORES) doesn't count the body. Never for a body that does less than Wine: that's
+/// faked!.
+#[macro_export]
+macro_rules! wine_noop {
+    ($cite:literal) => {};
 }
 
 macro_rules! stub {

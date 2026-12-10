@@ -1373,7 +1373,15 @@ pub mod IDirect3DDevice8 {
         PrimitiveCount: u32,
     ) -> u32 {
         note("IDirect3DDevice8::DrawPrimitive");
-        d3d9::IDirect3DDevice9::DrawPrimitive(ctx, this, PrimitiveType, StartVertex, PrimitiveCount)
+        let hr = d3d9::IDirect3DDevice9::DrawPrimitive(
+            ctx,
+            this,
+            PrimitiveType,
+            StartVertex,
+            PrimitiveCount,
+        );
+        super::draw_done(false);
+        hr
     }
 
     /// HRESULT (D3DPRIMITIVETYPE  PrimitiveType; UINT  minIndex; UINT  NumVertices; UINT  startIndex; UINT  primCount)
@@ -1397,7 +1405,7 @@ pub mod IDirect3DDevice8 {
         if ib == 0 {
             return S_OK;
         }
-        d3d9::IDirect3DDevice9::DrawIndexedPrimitive(
+        let hr = d3d9::IDirect3DDevice9::DrawIndexedPrimitive(
             ctx,
             this,
             PrimitiveType,
@@ -1406,7 +1414,9 @@ pub mod IDirect3DDevice8 {
             NumVertices,
             startIndex,
             primCount,
-        )
+        );
+        super::draw_done(true);
+        hr
     }
 
     /// HRESULT (D3DPRIMITIVETYPE primitive_type; UINT primitive_count; const void *data; UINT stride)
@@ -2249,7 +2259,7 @@ pub mod IDirect3DVertexBuffer8 {
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexBuffer8::Release");
-        d3d9::release(ctx, this)
+        super::release_buffer(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice8 ** ppDevice)
@@ -2342,6 +2352,7 @@ pub mod IDirect3DVertexBuffer8 {
         Flags: u32,
     ) -> u32 {
         note("IDirect3DVertexBuffer8::Lock");
+        let Flags = super::filter_discard(this, Flags);
         d3d9::IDirect3DVertexBuffer9::Lock(ctx, this, OffsetToLock, SizeToLock, ppbData, Flags)
     }
 
@@ -2425,7 +2436,7 @@ pub mod IDirect3DIndexBuffer8 {
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DIndexBuffer8::Release");
-        d3d9::release(ctx, this)
+        super::release_buffer(ctx, this)
     }
 
     /// HRESULT (struct IDirect3DDevice8 ** ppDevice)
@@ -2518,6 +2529,7 @@ pub mod IDirect3DIndexBuffer8 {
         Flags: u32,
     ) -> u32 {
         note("IDirect3DIndexBuffer8::Lock");
+        let Flags = super::filter_discard(this, Flags);
         d3d9::IDirect3DIndexBuffer9::Lock(ctx, this, OffsetToLock, SizeToLock, ppbData, Flags)
     }
 

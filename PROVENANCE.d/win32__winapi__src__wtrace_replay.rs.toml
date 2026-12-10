@@ -10,4 +10,3 @@ found_by = "lane"
 status = "tainted"
 replaced_by = {}
 note = ""
-pending = "wtrace2-fixes"

@@ -844,6 +844,437 @@ fn wine_fixme_stubs_answer_invalidcall() {
     );
 }
 
+/// Wine's d3d9 device.c test_getdc: GetDC for the GDI formats (not DXT1, L8 or P8), with *dc
+/// untouched when refused; one DC per texture at a time (a second GetDC, a ReleaseDC of another
+/// DC, either face of a cube); no DC while a face is locked, and no lock while a DC is out. Text
+/// drawn through the DC lands in the surface's memory as R5G6B5.
+#[test]
+fn surface_get_dc_as_wine() {
+    in_own_process(concat!(module_path!(), "::surface_get_dc_as_wine"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        crate::gdi32::font::use_wine_fonts();
+        let (cube, face0, face1, plain, dxt, l8) = (
+            0x9000_0001,
+            0x9000_0002,
+            0x9000_0003,
+            0x9000_0004,
+            0x9000_0005,
+            0x9000_0006,
+        );
+        {
+            let mut st = lock();
+            let surface = |format, parent| {
+                let (_, size) = image_size(format, 32, 16);
+                Object {
+                    refs: 1,
+                    format,
+                    width: 32,
+                    height: 16,
+                    size,
+                    parent,
+                    kind: Some(Kind::Surface),
+                    ..Default::default()
+                }
+            };
+            st.objects.insert(
+                cube,
+                Object {
+                    refs: 1,
+                    children: vec![face0, face1],
+                    kind: Some(Kind::CubeTexture),
+                    ..Default::default()
+                },
+            );
+            st.objects.insert(face0, surface(D3DFMT_R5G6B5, cube));
+            st.objects.insert(face1, surface(D3DFMT_R5G6B5, cube));
+            st.objects.insert(plain, surface(D3DFMT_X8R8G8B8, 0));
+            st.objects.insert(dxt, surface(D3DFMT_DXT1, 0));
+            st.objects.insert(l8, surface(50, 0));
+        }
+        use IDirect3DSurface9 as S;
+        let (dc_at, dc2_at, map) = (0x2000, 0x2004, 0x2010);
+        for refused in [dxt, l8] {
+            ctx.memory.write::<u32>(dc_at, 0x1234);
+            assert_eq!(S::GetDC(&mut ctx, refused, dc_at), D3DERR_INVALIDCALL);
+            assert_eq!(ctx.memory.read::<u32>(dc_at), 0x1234);
+        }
+        assert_eq!(S::GetDC(&mut ctx, plain, dc_at), S_OK);
+        let dc = ctx.memory.read::<u32>(dc_at);
+        assert_eq!(S::ReleaseDC(&mut ctx, plain, dc), S_OK);
+
+        assert_eq!(S::GetDC(&mut ctx, face0, dc_at), S_OK);
+        let dc = ctx.memory.read::<u32>(dc_at);
+        ctx.memory.write::<u32>(dc2_at, 0x1234);
+        assert_eq!(S::GetDC(&mut ctx, face0, dc2_at), D3DERR_INVALIDCALL);
+        assert_eq!(ctx.memory.read::<u32>(dc2_at), 0x1234);
+        assert_eq!(S::GetDC(&mut ctx, face1, dc2_at), D3DERR_INVALIDCALL);
+        assert_eq!(S::ReleaseDC(&mut ctx, face1, dc), D3DERR_INVALIDCALL);
+        assert_eq!(
+            S::LockRect(&mut ctx, face0, map, 0, 0x10),
+            D3DERR_INVALIDCALL
+        );
+        assert_eq!(
+            S::LockRect(&mut ctx, face1, map, 0, 0x10),
+            D3DERR_INVALIDCALL
+        );
+
+        // Text through the DC: black RGB565 ink on white.
+        let bits = lock().objects[&face0].data;
+        crate::guest::bytes_mut(&mut ctx.memory, bits, 32 * 16 * 2)
+            .unwrap()
+            .fill(0xff);
+        let hdc = crate::gdi32::HDC::from_raw(dc);
+        crate::gdi32::SetBkMode(&mut ctx, hdc, 1);
+        let h: Vec<u8> = "H".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        crate::guest::write_bytes(&mut ctx.memory, 0x2100, &h);
+        assert!(crate::gdi32::TextOutW(&mut ctx, hdc, 0, 0, 0x2100, 1));
+        assert_eq!(S::ReleaseDC(&mut ctx, face0, dc), S_OK);
+        assert_eq!(S::ReleaseDC(&mut ctx, face0, dc), D3DERR_INVALIDCALL);
+        let px = crate::guest::bytes(&ctx.memory, bits, 32 * 16 * 2).unwrap();
+        let ink = px.chunks_exact(2).filter(|p| *p == [0, 0]).count();
+        assert!(ink > 8, "ink {ink}");
+        assert!(px.chunks_exact(2).all(|p| p == [0, 0] || p == [0xff, 0xff]));
+
+        // A face locked: no DC for any face; unlocked, GetDC again.
+        assert_eq!(S::LockRect(&mut ctx, face1, map, 0, 0x10), S_OK);
+        assert_eq!(S::GetDC(&mut ctx, face0, dc_at), D3DERR_INVALIDCALL);
+        assert_eq!(S::UnlockRect(&mut ctx, face1), S_OK);
+        assert_eq!(S::GetDC(&mut ctx, face0, dc_at), S_OK);
+        let dc = ctx.memory.read::<u32>(dc_at);
+        assert_eq!(S::ReleaseDC(&mut ctx, face0, dc), S_OK);
+
+        // GetDC and ReleaseDC pairs leave no GDI objects behind (issue: each pair leaked a
+        // bitmap object).
+        let objects = || crate::gdi32::lock().objects.iter().count();
+        let dcs = || crate::gdi32::lock().dcs.iter().count();
+        let before = (objects(), dcs());
+        for _ in 0..8 {
+            assert_eq!(S::GetDC(&mut ctx, plain, dc_at), S_OK);
+            let dc = ctx.memory.read::<u32>(dc_at);
+            assert_eq!(S::ReleaseDC(&mut ctx, plain, dc), S_OK);
+        }
+        assert_eq!((objects(), dcs()), before);
+        // A DC still out when its surface is released (through COM, to its last reference) is
+        // freed with it.
+        let out = 0x2020;
+        // com::new_object finds the vtable in the program's layout, which a unit test has none
+        // of: any address does, nothing calls through it.
+        unsafe { crate::d3d9::IDirect3DSurface9::VTABLE = crate::test_util::RET };
+        assert_eq!(
+            crate::d3d9::IDirect3DDevice9::CreateOffscreenPlainSurface(
+                &mut ctx,
+                0,
+                32,
+                16,
+                D3DFMT_X8R8G8B8,
+                2, // D3DPOOL_SYSTEMMEM
+                out,
+                0
+            ),
+            S_OK
+        );
+        let made = ctx.memory.read::<u32>(out);
+        assert_eq!(S::GetDC(&mut ctx, made, dc_at), S_OK);
+        assert_eq!(dcs(), before.1 + 1);
+        assert_eq!(S::Release(&mut ctx, made), 0);
+        assert_eq!((objects(), dcs()), before);
+        assert!(super::surface_dcs().iter().all(|&(s, _, _)| s != made));
+    });
+}
+/// ValidateDevice as Wine's (dlls/wined3d/device.c wined3d_device_validate_device). Expected
+/// values from Wine's tests: dlls/d3d9/tests/device.c test_filter (its rows without a texture:
+/// a MINFILTER or MAGFILTER of D3DTEXF_NONE is D3DERR_UNSUPPORTEDTEXTUREFILTER and leaves the
+/// pass count alone; point filters pass with a nonzero count; the pass count is seeded with 0
+/// here, not 0xdeadbeef, so a count that isn't written shows) and dlls/d3d9/tests/visual.c
+/// (depth on with a 32x32 depth-stencil and a 64x64 render target: D3DERR_CONFLICTINGRENDERSTATE
+/// is one of the answers Wine's test accepts, and the one wined3d gives).
+/// Found by: mutation (tools/mutation_check.py; ValidateDevice's tests checked neither).
+// provenance: wine-data dlls/d3d9/tests/device.c test_filter, visual.c (LGPL-2.1-or-later); depth sizes: clean (Wine 12.0-rc1 run)
+#[test]
+fn validate_device() {
+    in_own_process(concat!(module_path!(), "::validate_device"), || {
+        const D3DERR_UNSUPPORTEDTEXTUREFILTER: u32 = 0x8876_0822;
+        const D3DERR_CONFLICTINGRENDERSTATE: u32 = 0x8876_0821;
+        const NONE: u32 = 0;
+        const POINT: u32 = 1;
+        let mut ctx = context();
+        reset_states(&mut lock(), false, 64, 64);
+        let passes = 0x2000;
+        use IDirect3DDevice9 as D;
+        // (mag, min, mip, result): test_filter's rows without a texture.
+        for (mag, min, mip, hr) in [
+            (NONE, NONE, NONE, D3DERR_UNSUPPORTEDTEXTUREFILTER),
+            (POINT, NONE, NONE, D3DERR_UNSUPPORTEDTEXTUREFILTER),
+            (NONE, POINT, NONE, D3DERR_UNSUPPORTEDTEXTUREFILTER),
+            (POINT, POINT, NONE, S_OK),
+            (POINT, POINT, POINT, S_OK),
+        ] {
+            assert_eq!(D::SetSamplerState(&mut ctx, 0, 0, 5, mag), S_OK);
+            assert_eq!(D::SetSamplerState(&mut ctx, 0, 0, 6, min), S_OK);
+            assert_eq!(D::SetSamplerState(&mut ctx, 0, 0, 7, mip), S_OK);
+            ctx.memory.write::<u32>(passes, 0);
+            assert_eq!(
+                D::ValidateDevice(&mut ctx, 0, passes),
+                hr,
+                "{mag} {min} {mip}"
+            );
+            if hr == S_OK {
+                assert_ne!(ctx.memory.read::<u32>(passes), 0);
+            } else {
+                assert_eq!(ctx.memory.read::<u32>(passes), 0);
+            }
+        }
+        // A NULL count: no write, still D3D_OK.
+        assert_eq!(D::ValidateDevice(&mut ctx, 0, 0), S_OK);
+        // visual.c: a 64x64 render target, a 32x32 depth-stencil. Depth off: valid.
+        let (rt, ds) = (0x9000_0001, 0x9000_0002);
+        {
+            let mut st = lock();
+            let fmt = D3DFMT_X8R8G8B8;
+            st.objects.insert(
+                rt,
+                surface(64, 64, fmt, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT, 0),
+            );
+            st.objects.insert(
+                ds,
+                surface(32, 32, fmt, D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT, 0),
+            );
+            st.render_targets[0] = rt;
+            st.depth_stencil = ds;
+        }
+        for rs in [7, 14, 52] {
+            assert_eq!(D::SetRenderState(&mut ctx, 0, rs, 0), S_OK);
+        }
+        assert_eq!(D::ValidateDevice(&mut ctx, 0, passes), S_OK);
+        for rs in [7, 14, 52] {
+            assert_eq!(D::SetRenderState(&mut ctx, 0, rs, 1), S_OK);
+            assert_eq!(
+                D::ValidateDevice(&mut ctx, 0, passes),
+                D3DERR_CONFLICTINGRENDERSTATE,
+                "render state {rs}"
+            );
+            assert_eq!(D::SetRenderState(&mut ctx, 0, rs, 0), S_OK);
+        }
+        // Smaller in one dimension conflicts too; as large or larger doesn't (Wine 12.0-rc1:
+        // deusex-web tools/wine_oracle/d3d9_oracle.c, a 64x64 render target, depth on).
+        assert_eq!(D::SetRenderState(&mut ctx, 0, 7, 1), S_OK);
+        for (w, h, hr) in [
+            (64, 32, D3DERR_CONFLICTINGRENDERSTATE),
+            (32, 64, D3DERR_CONFLICTINGRENDERSTATE),
+            (64, 64, S_OK),
+            (128, 128, S_OK),
+        ] {
+            if let Some(o) = lock().objects.get_mut(&ds) {
+                (o.width, o.height) = (w, h);
+            }
+            assert_eq!(
+                D::ValidateDevice(&mut ctx, 0, passes),
+                hr,
+                "depth-stencil {w}x{h}"
+            );
+        }
+    });
+}
+
+/// Integer and boolean shader constants: 16 registers each; a count running past the end is
+/// clamped, not refused; NULL data and a first register past the end are D3DERR_INVALIDCALL.
+/// Expected values from Wine 12.0-rc1 (deusex-web tools/wine_oracle/d3d9_oracle.c through
+/// tools/wine12.sh --display; output in d3d9_oracle.wine.txt:
+/// SetPixelShaderConstantB(14, b, 4) = D3D_OK and registers 14-15 set, 12-13 untouched;
+/// (12, 4), (15, 1) D3D_OK; (16, 1), (16, 0), (0, NULL, 1) D3DERR_INVALIDCALL;
+/// GetPixelShaderConstantB(14, 4) D3D_OK, (16, 1) D3DERR_INVALIDCALL), as
+/// dlls/wined3d/stateblock.c wined3d_stateblock_{set,get}_{vs,ps}_consts_{i,b} clamp.
+/// Found by: mutation (tools/mutation_check.py; no test reached the end of the range).
+// provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/d3d9_oracle.c)
+#[test]
+fn shader_constants_ib_clamp() {
+    in_own_process(
+        concat!(module_path!(), "::shader_constants_ib_clamp"),
+        || {
+            let mut ctx = context();
+            reset_states(&mut lock(), false, 64, 64);
+            use IDirect3DDevice9 as D;
+            let (data, out) = (0x2000, 0x2100);
+            for i in 0..4u32 {
+                ctx.memory.write::<u32>(data + 4 * i, 1);
+                ctx.memory
+                    .write::<[i32; 4]>(data + 0x40 + 16 * i, [1, 2, 3, 4]);
+            }
+            for ps in [false, true] {
+                let (set_b, get_b, set_i, get_i): (
+                    fn(&mut Context, u32, u32, u32, u32) -> u32,
+                    fn(&mut Context, u32, u32, u32, u32) -> u32,
+                    fn(&mut Context, u32, u32, u32, u32) -> u32,
+                    fn(&mut Context, u32, u32, u32, u32) -> u32,
+                ) = if ps {
+                    (
+                        D::SetPixelShaderConstantB,
+                        D::GetPixelShaderConstantB,
+                        D::SetPixelShaderConstantI,
+                        D::GetPixelShaderConstantI,
+                    )
+                } else {
+                    (
+                        D::SetVertexShaderConstantB,
+                        D::GetVertexShaderConstantB,
+                        D::SetVertexShaderConstantI,
+                        D::GetVertexShaderConstantI,
+                    )
+                };
+                assert_eq!(set_b(&mut ctx, 0, 14, data, 4), S_OK);
+                for i in 0..4u32 {
+                    ctx.memory.write::<u32>(out + 4 * i, 0x55);
+                }
+                assert_eq!(get_b(&mut ctx, 0, 12, out, 4), S_OK);
+                let got: Vec<u32> = (0..4)
+                    .map(|i| ctx.memory.read::<u32>(out + 4 * i))
+                    .collect();
+                assert_eq!(got, [0, 0, 1, 1]);
+                assert_eq!(set_b(&mut ctx, 0, 12, data, 4), S_OK);
+                assert_eq!(set_b(&mut ctx, 0, 15, data, 1), S_OK);
+                assert_eq!(set_b(&mut ctx, 0, 16, data, 1), D3DERR_INVALIDCALL);
+                assert_eq!(set_b(&mut ctx, 0, 16, data, 0), D3DERR_INVALIDCALL);
+                assert_eq!(set_b(&mut ctx, 0, 0, 0, 1), D3DERR_INVALIDCALL);
+                assert_eq!(get_b(&mut ctx, 0, 14, out, 4), S_OK);
+                assert_eq!(get_b(&mut ctx, 0, 16, out, 1), D3DERR_INVALIDCALL);
+                // The integer constants follow the same wined3d rule (WINED3D_MAX_CONSTS_I = 16).
+                assert_eq!(set_i(&mut ctx, 0, 15, data + 0x40, 4), S_OK);
+                assert_eq!(get_i(&mut ctx, 0, 15, out, 4), S_OK);
+                assert_eq!(ctx.memory.read::<[i32; 4]>(out), [1, 2, 3, 4]);
+                assert_eq!(set_i(&mut ctx, 0, 16, data + 0x40, 1), D3DERR_INVALIDCALL);
+                assert_eq!(get_i(&mut ctx, 0, 16, out, 1), D3DERR_INVALIDCALL);
+                assert_eq!(set_i(&mut ctx, 0, 0, 0, 1), D3DERR_INVALIDCALL);
+            }
+        },
+    );
+}
+
+/// SetPrivateData with NULL data and size 0 stores an empty entry (D3D_OK; GetPrivateData then
+/// reports size 0), for surfaces and vertex buffers alike. Expected values from Wine 12.0-rc1
+/// (tools/wine_oracle/d3d9_oracle.c through tools/wine12.sh: SetPrivateData(NULL, 0) = D3D_OK,
+/// GetPrivateData(NULL, &size) = D3D_OK with size 0), as wined3d_private_store_set_private_data
+/// copies zero bytes. Found by: mutation (tools/mutation_check.py).
+// provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/d3d9_oracle.c)
+#[test]
+fn private_data_null_empty() {
+    in_own_process(concat!(module_path!(), "::private_data_null_empty"), || {
+        let mut ctx = context();
+        let (surf, vb, guid, size) = (0x9000_0002, 0x9000_0005, 0x2000, 0x2024);
+        {
+            let mut st = lock();
+            for o in [surf, vb] {
+                st.objects.insert(
+                    o,
+                    Object {
+                        refs: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        ctx.memory.write::<[u8; 16]>(guid, [7; 16]);
+        assert_eq!(
+            IDirect3DSurface9::SetPrivateData(&mut ctx, surf, guid, 0, 0, 0),
+            S_OK
+        );
+        ctx.memory.write::<u32>(size, 0xdead);
+        assert_eq!(
+            IDirect3DSurface9::GetPrivateData(&mut ctx, surf, guid, 0, size),
+            S_OK
+        );
+        assert_eq!(ctx.memory.read::<u32>(size), 0);
+        assert_eq!(
+            IDirect3DVertexBuffer9::SetPrivateData(&mut ctx, vb, guid, 0, 0, 0),
+            S_OK
+        );
+        ctx.memory.write::<u32>(size, 0xdead);
+        assert_eq!(
+            IDirect3DVertexBuffer9::GetPrivateData(&mut ctx, vb, guid, 0, size),
+            S_OK
+        );
+        assert_eq!(ctx.memory.read::<u32>(size), 0);
+    });
+}
+
+/// SetPriority/GetPriority as Wine's test_resource_priority (dlls/d3d9/tests/device.c): a
+/// managed texture or buffer keeps its priority (SetPriority answers the previous one), other
+/// pools answer 0 and keep nothing, surfaces always answer 0.
+/// Found by: mutation (tools/mutation_check.py: SetPriority's result was never checked).
+// provenance: wine-data dlls/d3d9/tests/device.c test_resource_priority (LGPL-2.1-or-later)
+#[test]
+fn resource_priority() {
+    in_own_process(concat!(module_path!(), "::resource_priority"), || {
+        let mut ctx = context();
+        // (pool, can_set_priority): Wine's test_data.
+        for (k, (pool, can)) in [(0u32, false), (2, false), (1, true), (3, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let base = 0x9000_0100 + 0x10 * k as u32;
+            let (tex, cube, vol, vb, ib, surf) =
+                (base, base + 1, base + 2, base + 3, base + 4, base + 5);
+            {
+                let mut st = lock();
+                for o in [tex, cube, vol, vb, ib, surf] {
+                    st.objects.insert(
+                        o,
+                        Object {
+                            refs: 1,
+                            pool,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            type Pri = fn(&mut Context, u32, u32) -> u32;
+            type Get = fn(&mut Context, u32) -> u32;
+            let ifaces: [(u32, Pri, Get); 5] = [
+                (
+                    tex,
+                    IDirect3DTexture9::SetPriority,
+                    IDirect3DTexture9::GetPriority,
+                ),
+                (
+                    cube,
+                    IDirect3DCubeTexture9::SetPriority,
+                    IDirect3DCubeTexture9::GetPriority,
+                ),
+                (
+                    vol,
+                    IDirect3DVolumeTexture9::SetPriority,
+                    IDirect3DVolumeTexture9::GetPriority,
+                ),
+                (
+                    vb,
+                    IDirect3DVertexBuffer9::SetPriority,
+                    IDirect3DVertexBuffer9::GetPriority,
+                ),
+                (
+                    ib,
+                    IDirect3DIndexBuffer9::SetPriority,
+                    IDirect3DIndexBuffer9::GetPriority,
+                ),
+            ];
+            for (o, set, get) in ifaces {
+                assert_eq!(get(&mut ctx, o), 0, "pool {pool}");
+                assert_eq!(set(&mut ctx, o, 1), 0, "pool {pool}");
+                if can {
+                    assert_eq!(get(&mut ctx, o), 1);
+                    assert_eq!(set(&mut ctx, o, 2), 1);
+                    assert_eq!(get(&mut ctx, o), 2);
+                } else {
+                    assert_eq!(get(&mut ctx, o), 0, "pool {pool}");
+                }
+            }
+            assert_eq!(IDirect3DSurface9::GetPriority(&mut ctx, surf), 0);
+            assert_eq!(IDirect3DSurface9::SetPriority(&mut ctx, surf, 1), 0);
+            assert_eq!(IDirect3DSurface9::GetPriority(&mut ctx, surf), 0);
+        }
+    });
+}
+
 /// A Reset while a D3DPOOL_DEFAULT texture, surface or buffer the program made is alive: Wine
 /// answers D3DERR_INVALIDCALL (device.c:1055-1100 reset_enum_callback; test_reset's "Reset
 /// with a default-pool texture alive" checks); ours goes on, and says so through faked.rs

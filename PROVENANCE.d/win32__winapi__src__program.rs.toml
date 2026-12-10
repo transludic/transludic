@@ -1,0 +1,12 @@
+# win32/winapi/src/program.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/program.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["LoadError::win32_error (two status-to-error entries)"]
+licence = "LGPL-2.1-or-later (two table entries; arguably interface facts)"
+upstream = ["wine-12.0-rc1 dlls/ntdll/error.c"]
+introduced_by = ["128f373a"]
+found_by = "gate"
+status = "tainted"
+replaced_by = {}
+note = "the loader lane's marker, on main without an entry; registered when crtcxx-fixes' precheck tripped on it"

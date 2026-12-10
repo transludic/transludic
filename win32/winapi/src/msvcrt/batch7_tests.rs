@@ -637,9 +637,8 @@ fn review_positions_eof_tz_layout() {
             version::set_msvcr_ver(71);
             let t = _Gettnames(&mut ctx);
             let p0 = ctx.memory.read::<u32>(t);
-            // Microsoft's msvcr71 has lcid 0x409 here (issue 0737): the locale lane's
-            // locale-fixes takes it; until then Wine's 0x9.
-            wine71(&format!(
+            // Microsoft's msvcr71 has lcid 0x409 here (issue 0737; locale.rs's C time data).
+            ms(&format!(
                 "msvcr71 _Gettnames str[0] at +{} str[0]={} lcid={}",
                 p0 - t,
                 String::from_utf8_lossy(ctx.memory.read_cstr(p0)),

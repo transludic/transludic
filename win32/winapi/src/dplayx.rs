@@ -8265,6 +8265,61 @@ mod tests {
                 DP_OK
             );
             assert_eq!(seen.borrow().len(), 1);
+            // provenance: clean (Wine 12.0-rc1 runs, deusex-web tools/wine_oracle/dplay_oracle.c), to the end of the CreateCompoundAddress checks
+            // An empty address with NULL callback and address: DP_OK, nothing called (Wine
+            // 12.0-rc1: deusex-web tools/wine_oracle/dplay_oracle.c; found by mutation).
+            assert_eq!(IDirectPlayLobby3::EnumAddress(ctx, w, 0, 0, 0, 0), DP_OK);
+
+            // CreateCompoundAddress with an INetPort and a ComPort element: the sizes and the
+            // INetPort address Wine 12.0-rc1 writes (deusex-web tools/wine_oracle/dplay_oracle.c;
+            // found by mutation: deleting either size arm survived).
+            let (ce, port, com, out) = (0x3600, 0x3680, 0x3690, 0x3700);
+            ctx.memory.write::<u16>(port, 47624);
+            ctx.memory.write::<[u32; 5]>(com, [1, 9600, 0, 0, 0]); // COM1, 9600, ONESTOPBIT, NOPARITY, DPCPA_NOFLOW
+            ctx.memory.write(ce, guid_bytes(DPAID_INETPORT));
+            ctx.memory.write::<[u32; 2]>(ce + 16, [2, port]);
+            ctx.memory.write(ce + 24, guid_bytes(DPAID_COMPORT));
+            ctx.memory
+                .write::<[u32; 2]>(ce + 40, [COMPORTADDRESS_SIZE, com]);
+            for (first, n, size) in [(ce, 1, 46), (ce + 24, 1, 64), (ce, 2, 86)] {
+                ctx.memory.write::<u32>(sz, 0);
+                assert_eq!(
+                    IDirectPlayLobby3A::CreateCompoundAddress(ctx, a, first, n, 0, sz),
+                    DPERR_BUFFERTOOSMALL
+                );
+                assert_eq!(
+                    ctx.memory.read::<u32>(sz),
+                    size,
+                    "{n} element(s) from {first:#x}"
+                );
+            }
+            // A NULL address is DPERR_BUFFERTOOSMALL whatever size is offered.
+            ctx.memory.write::<u32>(sz, 200);
+            assert_eq!(
+                IDirectPlayLobby3A::CreateCompoundAddress(ctx, a, ce, 1, 0, sz),
+                DPERR_BUFFERTOOSMALL
+            );
+            assert_eq!(ctx.memory.read::<u32>(sz), 46);
+            ctx.memory.write::<u32>(sz, 46);
+            assert_eq!(
+                IDirectPlayLobby3A::CreateCompoundAddress(ctx, a, ce, 1, out, sz),
+                DP_OK
+            );
+            let wine = "60f518132c91d0119daa00a0c90a43cb040000002e000000414552e4a58ed1118a96006097b014110200000008ba";
+            let got: String = (0..46)
+                .map(|i| format!("{:02x}", ctx.memory.read::<u8>(out + i)))
+                .collect();
+            assert_eq!(got, wine);
+            ctx.memory.write::<u32>(sz, 64);
+            assert_eq!(
+                IDirectPlayLobby3A::CreateCompoundAddress(ctx, a, ce + 24, 1, out, sz),
+                DP_OK
+            );
+            let wine = "60f518132c91d0119daa00a0c90a43cb040000004000000000cef0f2afe0cf119c4e00a0c905425e140000000100000080250000000000000000000000000000";
+            let got: String = (0..64)
+                .map(|i| format!("{:02x}", ctx.memory.read::<u8>(out + i)))
+                .collect();
+            assert_eq!(got, wine, "the ComPort address");
 
             // CreateAddress: provider and INet address; an ANSI string GUID through the Unicode
             // interface (and the reverse) is DPERR_INVALIDFLAGS.

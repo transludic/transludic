@@ -1,0 +1,484 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B070000: builtin
+GLI 0409 1 A=5 need=5 "0409" W=5 "0409" num=1033
+GLI 0409 2 A=24 need=24 "English (United States)" W=24 "English (United States)" num=err1004
+GLI 0409 3 A=4 need=4 "ENU" W=4 "ENU" num=err1004
+GLI 0409 4 A=8 need=8 "English" W=8 "English" num=err1004
+GLI 0409 5 A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 6 A=14 need=14 "United States" W=14 "United States" num=err1004
+GLI 0409 7 A=4 need=4 "USA" W=4 "USA" num=err1004
+GLI 0409 8 A=14 need=14 "United States" W=14 "United States" num=err1004
+GLI 0409 9 A=5 need=5 "0409" W=5 "0409" num=1033
+GLI 0409 a A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 b A=4 need=4 "437" W=4 "437" num=437
+GLI 0409 c A=2 need=2 "," W=2 "," num=err1004
+GLI 0409 d A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 e A=2 need=2 "." W=2 "." num=err1004
+GLI 0409 f A=2 need=2 "," W=2 "," num=err1004
+GLI 0409 10 A=4 need=4 "3;0" W=4 "3;0" num=err1004
+GLI 0409 11 A=2 need=2 "2" W=2 "2" num=2
+GLI 0409 12 A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 13 A=11 need=11 "0123456789" W=11 "0123456789" num=err1004
+GLI 0409 14 A=2 need=2 "$" W=2 "$" num=err1004
+GLI 0409 15 A=4 need=4 "USD" W=4 "USD" num=err1004
+GLI 0409 16 A=2 need=2 "." W=2 "." num=err1004
+GLI 0409 17 A=2 need=2 "," W=2 "," num=err1004
+GLI 0409 18 A=4 need=4 "3;0" W=4 "3;0" num=err1004
+GLI 0409 19 A=2 need=2 "2" W=2 "2" num=2
+GLI 0409 1a A=2 need=2 "2" W=2 "2" num=2
+GLI 0409 1b A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 1c A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 1d A=2 need=2 "/" W=2 "/" num=err1004
+GLI 0409 1e A=2 need=2 ":" W=2 ":" num=err1004
+GLI 0409 1f A=9 need=9 "M/d/yyyy" W=9 "M/d/yyyy" num=err1004
+GLI 0409 20 A=19 need=19 "dddd, MMMM d, yyyy" W=19 "dddd, MMMM d, yyyy" num=err1004
+GLI 0409 21 A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 22 A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 23 A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 24 A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 25 A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 26 A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 27 A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 28 A=3 need=3 "AM" W=3 "AM" num=err1004
+GLI 0409 29 A=3 need=3 "PM" W=3 "PM" num=err1004
+GLI 0409 2a A=7 need=7 "Monday" W=7 "Monday" num=err1004
+GLI 0409 2b A=8 need=8 "Tuesday" W=8 "Tuesday" num=err1004
+GLI 0409 2c A=10 need=10 "Wednesday" W=10 "Wednesday" num=err1004
+GLI 0409 2d A=9 need=9 "Thursday" W=9 "Thursday" num=err1004
+GLI 0409 2e A=7 need=7 "Friday" W=7 "Friday" num=err1004
+GLI 0409 2f A=9 need=9 "Saturday" W=9 "Saturday" num=err1004
+GLI 0409 30 A=7 need=7 "Sunday" W=7 "Sunday" num=err1004
+GLI 0409 31 A=4 need=4 "Mon" W=4 "Mon" num=err1004
+GLI 0409 32 A=4 need=4 "Tue" W=4 "Tue" num=err1004
+GLI 0409 33 A=4 need=4 "Wed" W=4 "Wed" num=err1004
+GLI 0409 34 A=4 need=4 "Thu" W=4 "Thu" num=err1004
+GLI 0409 35 A=4 need=4 "Fri" W=4 "Fri" num=err1004
+GLI 0409 36 A=4 need=4 "Sat" W=4 "Sat" num=err1004
+GLI 0409 37 A=4 need=4 "Sun" W=4 "Sun" num=err1004
+GLI 0409 38 A=8 need=8 "January" W=8 "January" num=err1004
+GLI 0409 39 A=9 need=9 "February" W=9 "February" num=err1004
+GLI 0409 3a A=6 need=6 "March" W=6 "March" num=err1004
+GLI 0409 3b A=6 need=6 "April" W=6 "April" num=err1004
+GLI 0409 3c A=4 need=4 "May" W=4 "May" num=err1004
+GLI 0409 3d A=5 need=5 "June" W=5 "June" num=err1004
+GLI 0409 3e A=5 need=5 "July" W=5 "July" num=err1004
+GLI 0409 3f A=7 need=7 "August" W=7 "August" num=err1004
+GLI 0409 40 A=10 need=10 "September" W=10 "September" num=err1004
+GLI 0409 41 A=8 need=8 "October" W=8 "October" num=err1004
+GLI 0409 42 A=9 need=9 "November" W=9 "November" num=err1004
+GLI 0409 43 A=9 need=9 "December" W=9 "December" num=err1004
+GLI 0409 44 A=4 need=4 "Jan" W=4 "Jan" num=err1004
+GLI 0409 45 A=4 need=4 "Feb" W=4 "Feb" num=err1004
+GLI 0409 46 A=4 need=4 "Mar" W=4 "Mar" num=err1004
+GLI 0409 47 A=4 need=4 "Apr" W=4 "Apr" num=err1004
+GLI 0409 48 A=4 need=4 "May" W=4 "May" num=err1004
+GLI 0409 49 A=4 need=4 "Jun" W=4 "Jun" num=err1004
+GLI 0409 4a A=4 need=4 "Jul" W=4 "Jul" num=err1004
+GLI 0409 4b A=4 need=4 "Aug" W=4 "Aug" num=err1004
+GLI 0409 4c A=4 need=4 "Sep" W=4 "Sep" num=err1004
+GLI 0409 4d A=4 need=4 "Oct" W=4 "Oct" num=err1004
+GLI 0409 4e A=4 need=4 "Nov" W=4 "Nov" num=err1004
+GLI 0409 4f A=4 need=4 "Dec" W=4 "Dec" num=err1004
+GLI 0409 50 A=1 need=1 "" W=1 "" num=err1004
+GLI 0409 51 A=2 need=2 "-" W=2 "-" num=err1004
+GLI 0409 52 A=2 need=2 "3" W=2 "3" num=3
+GLI 0409 53 A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 54 A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 55 A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 56 A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 57 A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 58 A=32 need=32 "\x03" W=16 "\u0003" num=err1004
+GLI 0409 59 A=3 need=3 "en" W=3 "en" num=err1004
+GLI 0409 5a A=3 need=3 "US" W=3 "US" num=err1004
+GLI 0409 5b A=4 need=4 "244" W=4 "244" num=244
+GLI 0409 5c A=6 need=6 "en-US" W=6 "en-US" num=err1004
+GLI 0409 5d A=9 need=9 "hh:mm:ss" W=9 "hh:mm:ss" num=err1004
+GLI 0409 5e A=14 need=14 "0409:00000409" W=14 "0409:00000409" num=err1004
+GLI 0409 5f A=0 err=1004 W=0 err=1004
+GLI 0409 60 A=3 need=3 "Mo" W=3 "Mo" num=err1004
+GLI 0409 61 A=3 need=3 "Tu" W=3 "Tu" num=err1004
+GLI 0409 62 A=3 need=3 "We" W=3 "We" num=err1004
+GLI 0409 63 A=3 need=3 "Th" W=3 "Th" num=err1004
+GLI 0409 64 A=3 need=3 "Fr" W=3 "Fr" num=err1004
+GLI 0409 65 A=3 need=3 "Sa" W=3 "Sa" num=err1004
+GLI 0409 66 A=3 need=3 "Su" W=3 "Su" num=err1004
+GLI 0409 67 A=4 need=4 "eng" W=4 "eng" num=err1004
+GLI 0409 68 A=4 need=4 "USA" W=4 "USA" num=err1004
+GLI 0409 69 A=4 need=4 "NaN" W=4 "NaN" num=err1004
+GLI 0409 6a A=2 need=2 "8" W=2 "\u221e" num=err1004
+GLI 0409 6b A=3 need=3 "-8" W=3 "-\u221e" num=err1004
+GLI 0409 6c A=6 need=6 "Latn;" W=6 "Latn;" num=err1004
+GLI 0409 6d A=3 need=3 "en" W=3 "en" num=err1004
+GLI 0409 6e A=6 need=6 "en-US" W=6 "en-US" num=err1004
+GLI 0409 6f A=8 need=8 "English" W=8 "English" num=err1004
+GLI 0409 70 A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 71 A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 72 A=24 need=24 "English (United States)" W=24 "English (United States)" num=err1004
+GLI 0409 73 A=24 need=24 "English (United States)" W=24 "English (United States)" num=err1004
+GLI 0409 74 A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 75 A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 76 A=2 need=2 "%" W=2 "%" num=err1004
+GLI 0409 77 A=2 need=2 "\x89" W=2 "\u2030" num=err1004
+GLI 0409 78 A=7 need=7 "MMMM d" W=7 "MMMM d" num=err1004
+GLI 0409 79 A=0 need=0 "err1004" W=8 "h:mm tt" num=err1004
+GLI 0409 7a A=5 need=5 "ENG " W=5 "ENG " num=err1004
+GLI 0409 7b A=6 need=6 "en-US" W=6 "en-US" num=err1004
+GLI 0409 7c A=13 need=13 "dddd, MMMM d" W=13 "dddd, MMMM d" num=err1004
+GLI 0409 7d A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 7e A=2 need=2 "a" W=2 "a" num=err1004
+GLI 0409 7f A=2 need=2 "p" W=2 "p" num=err1004
+GLI 0409 1001 A=8 need=8 "English" W=8 "English" num=err1004
+GLI 0409 1002 A=14 need=14 "United States" W=14 "United States" num=err1004
+GLI 0409 1003 A=11 need=11 "h:mm:ss tt" W=11 "h:mm:ss tt" num=err1004
+GLI 0409 1004 A=5 need=5 "1252" W=5 "1252" num=1252
+GLI 0409 1005 A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 1006 A=10 need=10 "MMMM yyyy" W=10 "MMMM yyyy" num=err1004
+GLI 0409 1007 A=10 need=10 "US Dollar" W=10 "US Dollar" num=err1004
+GLI 0409 1008 A=10 need=10 "US Dollar" W=10 "US Dollar" num=err1004
+GLI 0409 1009 A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 100a A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 100b A=2 need=2 "0" W=2 "0" num=0
+GLI 0409 100c A=2 need=2 "6" W=2 "6" num=6
+GLI 0409 1010 A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 1011 A=6 need=6 "10000" W=6 "10000" num=10000
+GLI 0409 1012 A=4 need=4 "037" W=4 "037" num=37
+GLI 0409 1013 A=8 need=8 "Default" W=8 "Default" num=err1004
+GLI 0409 1014 A=2 need=2 "1" W=2 "1" num=1
+GLI 0409 1015 A=0 err=1004 W=0 err=1004
+GLI 0409 1016 A=0 err=1004 W=0 err=1004
+GLI 0409 1017 A=0 err=1004 W=0 err=1004
+GLI 0409 1018 A=0 err=1004 W=0 err=1004
+GLI 0409 1019 A=0 err=1004 W=0 err=1004
+GLI 0409 80000048 A=4 need=4 "May" W=4 "May" num=err1004
+GLI 0409 8000000e A=2 need=2 "." W=2 "." num=err1004
+GLI 0407 1 A=5 need=5 "0407" W=5 "0407" num=1031
+GLI 0407 2 A=17 need=17 "German (Germany)" W=17 "German (Germany)" num=err1004
+GLI 0407 3 A=4 need=4 "DEU" W=4 "DEU" num=err1004
+GLI 0407 4 A=8 need=8 "Deutsch" W=8 "Deutsch" num=err1004
+GLI 0407 5 A=3 need=3 "49" W=3 "49" num=49
+GLI 0407 6 A=8 need=8 "Germany" W=8 "Germany" num=err1004
+GLI 0407 7 A=4 need=4 "DEU" W=4 "DEU" num=err1004
+GLI 0407 8 A=12 need=12 "Deutschland" W=12 "Deutschland" num=err1004
+GLI 0407 9 A=5 need=5 "0407" W=5 "0407" num=1031
+GLI 0407 a A=3 need=3 "49" W=3 "49" num=49
+GLI 0407 b A=4 need=4 "850" W=4 "850" num=850
+GLI 0407 c A=2 need=2 ";" W=2 ";" num=err1004
+GLI 0407 d A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 e A=2 need=2 "," W=2 "," num=err1004
+GLI 0407 f A=2 need=2 "." W=2 "." num=err1004
+GLI 0407 10 A=4 need=4 "3;0" W=4 "3;0" num=err1004
+GLI 0407 11 A=2 need=2 "2" W=2 "2" num=2
+GLI 0407 12 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 13 A=11 need=11 "0123456789" W=11 "0123456789" num=err1004
+GLI 0407 14 A=2 need=2 "\x80" W=2 "\u20ac" num=err1004
+GLI 0407 15 A=4 need=4 "EUR" W=4 "EUR" num=err1004
+GLI 0407 16 A=2 need=2 "," W=2 "," num=err1004
+GLI 0407 17 A=2 need=2 "." W=2 "." num=err1004
+GLI 0407 18 A=4 need=4 "3;0" W=4 "3;0" num=err1004
+GLI 0407 19 A=2 need=2 "2" W=2 "2" num=2
+GLI 0407 1a A=2 need=2 "2" W=2 "2" num=2
+GLI 0407 1b A=2 need=2 "3" W=2 "3" num=3
+GLI 0407 1c A=2 need=2 "8" W=2 "8" num=8
+GLI 0407 1d A=2 need=2 "." W=2 "." num=err1004
+GLI 0407 1e A=2 need=2 ":" W=2 ":" num=err1004
+GLI 0407 1f A=9 need=9 "d.M.yyyy" W=9 "d.M.yyyy" num=err1004
+GLI 0407 20 A=19 need=19 "dddd, d. MMMM yyyy" W=19 "dddd, d. MMMM yyyy" num=err1004
+GLI 0407 21 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 22 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 23 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 24 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 25 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 26 A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 27 A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 28 A=3 need=3 "AM" W=3 "AM" num=err1004
+GLI 0407 29 A=3 need=3 "PM" W=3 "PM" num=err1004
+GLI 0407 2a A=7 need=7 "Montag" W=7 "Montag" num=err1004
+GLI 0407 2b A=9 need=9 "Dienstag" W=9 "Dienstag" num=err1004
+GLI 0407 2c A=9 need=9 "Mittwoch" W=9 "Mittwoch" num=err1004
+GLI 0407 2d A=11 need=11 "Donnerstag" W=11 "Donnerstag" num=err1004
+GLI 0407 2e A=8 need=8 "Freitag" W=8 "Freitag" num=err1004
+GLI 0407 2f A=8 need=8 "Samstag" W=8 "Samstag" num=err1004
+GLI 0407 30 A=8 need=8 "Sonntag" W=8 "Sonntag" num=err1004
+GLI 0407 31 A=4 need=4 "Mo." W=4 "Mo." num=err1004
+GLI 0407 32 A=4 need=4 "Di." W=4 "Di." num=err1004
+GLI 0407 33 A=4 need=4 "Mi." W=4 "Mi." num=err1004
+GLI 0407 34 A=4 need=4 "Do." W=4 "Do." num=err1004
+GLI 0407 35 A=4 need=4 "Fr." W=4 "Fr." num=err1004
+GLI 0407 36 A=4 need=4 "Sa." W=4 "Sa." num=err1004
+GLI 0407 37 A=4 need=4 "So." W=4 "So." num=err1004
+GLI 0407 38 A=7 need=7 "Januar" W=7 "Januar" num=err1004
+GLI 0407 39 A=8 need=8 "Februar" W=8 "Februar" num=err1004
+GLI 0407 3a A=5 need=5 "M\xe4rz" W=5 "M\u00e4rz" num=err1004
+GLI 0407 3b A=6 need=6 "April" W=6 "April" num=err1004
+GLI 0407 3c A=4 need=4 "Mai" W=4 "Mai" num=err1004
+GLI 0407 3d A=5 need=5 "Juni" W=5 "Juni" num=err1004
+GLI 0407 3e A=5 need=5 "Juli" W=5 "Juli" num=err1004
+GLI 0407 3f A=7 need=7 "August" W=7 "August" num=err1004
+GLI 0407 40 A=10 need=10 "September" W=10 "September" num=err1004
+GLI 0407 41 A=8 need=8 "Oktober" W=8 "Oktober" num=err1004
+GLI 0407 42 A=9 need=9 "November" W=9 "November" num=err1004
+GLI 0407 43 A=9 need=9 "Dezember" W=9 "Dezember" num=err1004
+GLI 0407 44 A=4 need=4 "Jan" W=4 "Jan" num=err1004
+GLI 0407 45 A=4 need=4 "Feb" W=4 "Feb" num=err1004
+GLI 0407 46 A=4 need=4 "M\xe4r" W=4 "M\u00e4r" num=err1004
+GLI 0407 47 A=4 need=4 "Apr" W=4 "Apr" num=err1004
+GLI 0407 48 A=4 need=4 "Mai" W=4 "Mai" num=err1004
+GLI 0407 49 A=4 need=4 "Jun" W=4 "Jun" num=err1004
+GLI 0407 4a A=4 need=4 "Jul" W=4 "Jul" num=err1004
+GLI 0407 4b A=4 need=4 "Aug" W=4 "Aug" num=err1004
+GLI 0407 4c A=4 need=4 "Sep" W=4 "Sep" num=err1004
+GLI 0407 4d A=4 need=4 "Okt" W=4 "Okt" num=err1004
+GLI 0407 4e A=4 need=4 "Nov" W=4 "Nov" num=err1004
+GLI 0407 4f A=4 need=4 "Dez" W=4 "Dez" num=err1004
+GLI 0407 50 A=1 need=1 "" W=1 "" num=err1004
+GLI 0407 51 A=2 need=2 "-" W=2 "-" num=err1004
+GLI 0407 52 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 53 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 54 A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 55 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 56 A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 57 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 58 A=32 need=32 "\x03" W=16 "\u0003" num=err1004
+GLI 0407 59 A=3 need=3 "de" W=3 "de" num=err1004
+GLI 0407 5a A=3 need=3 "DE" W=3 "DE" num=err1004
+GLI 0407 5b A=3 need=3 "94" W=3 "94" num=94
+GLI 0407 5c A=6 need=6 "de-DE" W=6 "de-DE" num=err1004
+GLI 0407 5d A=9 need=9 "hh:mm:ss" W=9 "hh:mm:ss" num=err1004
+GLI 0407 5e A=14 need=14 "0409:00000409" W=14 "0409:00000409" num=err1004
+GLI 0407 5f A=0 err=1004 W=0 err=1004
+GLI 0407 60 A=4 need=4 "Mo." W=4 "Mo." num=err1004
+GLI 0407 61 A=4 need=4 "Di." W=4 "Di." num=err1004
+GLI 0407 62 A=4 need=4 "Mi." W=4 "Mi." num=err1004
+GLI 0407 63 A=4 need=4 "Do." W=4 "Do." num=err1004
+GLI 0407 64 A=4 need=4 "Fr." W=4 "Fr." num=err1004
+GLI 0407 65 A=4 need=4 "Sa." W=4 "Sa." num=err1004
+GLI 0407 66 A=4 need=4 "So." W=4 "So." num=err1004
+GLI 0407 67 A=4 need=4 "deu" W=4 "deu" num=err1004
+GLI 0407 68 A=4 need=4 "DEU" W=4 "DEU" num=err1004
+GLI 0407 69 A=4 need=4 "NaN" W=4 "NaN" num=err1004
+GLI 0407 6a A=2 need=2 "8" W=2 "\u221e" num=err1004
+GLI 0407 6b A=3 need=3 "-8" W=3 "-\u221e" num=err1004
+GLI 0407 6c A=6 need=6 "Latn;" W=6 "Latn;" num=err1004
+GLI 0407 6d A=3 need=3 "de" W=3 "de" num=err1004
+GLI 0407 6e A=6 need=6 "de-DE" W=6 "de-DE" num=err1004
+GLI 0407 6f A=7 need=7 "German" W=7 "German" num=err1004
+GLI 0407 70 A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 71 A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 72 A=17 need=17 "German (Germany)" W=17 "German (Germany)" num=err1004
+GLI 0407 73 A=22 need=22 "Deutsch (Deutschland)" W=22 "Deutsch (Deutschland)" num=err1004
+GLI 0407 74 A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 75 A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 76 A=2 need=2 "%" W=2 "%" num=err1004
+GLI 0407 77 A=2 need=2 "\x89" W=2 "\u2030" num=err1004
+GLI 0407 78 A=8 need=8 "d. MMMM" W=8 "d. MMMM" num=err1004
+GLI 0407 79 A=0 need=0 "err1004" W=6 "HH:mm" num=err1004
+GLI 0407 7a A=5 need=5 "DEU " W=5 "DEU " num=err1004
+GLI 0407 7b A=6 need=6 "de-DE" W=6 "de-DE" num=err1004
+GLI 0407 7c A=14 need=14 "dddd, d. MMMM" W=14 "dddd, d. MMMM" num=err1004
+GLI 0407 7d A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 7e A=2 need=2 "a" W=2 "a" num=err1004
+GLI 0407 7f A=2 need=2 "p" W=2 "p" num=err1004
+GLI 0407 1001 A=7 need=7 "German" W=7 "German" num=err1004
+GLI 0407 1002 A=8 need=8 "Germany" W=8 "Germany" num=err1004
+GLI 0407 1003 A=9 need=9 "HH:mm:ss" W=9 "HH:mm:ss" num=err1004
+GLI 0407 1004 A=5 need=5 "1252" W=5 "1252" num=1252
+GLI 0407 1005 A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 1006 A=10 need=10 "MMMM yyyy" W=10 "MMMM yyyy" num=err1004
+GLI 0407 1007 A=5 need=5 "Euro" W=5 "Euro" num=err1004
+GLI 0407 1008 A=5 need=5 "Euro" W=5 "Euro" num=err1004
+GLI 0407 1009 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 100a A=2 need=2 "9" W=2 "9" num=9
+GLI 0407 100b A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 100c A=2 need=2 "0" W=2 "0" num=0
+GLI 0407 1010 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 1011 A=6 need=6 "10000" W=6 "10000" num=10000
+GLI 0407 1012 A=6 need=6 "20273" W=6 "20273" num=20273
+GLI 0407 1013 A=11 need=11 "Dictionary" W=11 "Dictionary" num=err1004
+GLI 0407 1014 A=2 need=2 "1" W=2 "1" num=1
+GLI 0407 1015 A=0 err=1004 W=0 err=1004
+GLI 0407 1016 A=0 err=1004 W=0 err=1004
+GLI 0407 1017 A=0 err=1004 W=0 err=1004
+GLI 0407 1018 A=0 err=1004 W=0 err=1004
+GLI 0407 1019 A=0 err=1004 W=0 err=1004
+GLI 0407 80000048 A=4 need=4 "Mai" W=4 "Mai" num=err1004
+GLI 0407 8000000e A=2 need=2 "," W=2 "," num=err1004
+GLI 0400 2 A=24 need=24 "English (United States)" W=24 "English (United States)" num=err1004
+GLI 0800 2 A=24 need=24 "English (United States)" W=24 "English (United States)" num=err1004
+GLI 0000 2 A=24 need=24 "English (United States)" W=24 "English (United States)" num=err1004
+GLI 007f 2 A=39 need=39 "Invariant Language (Invariant Country)" W=39 "Invariant Language (Invariant Country)" num=err1004
+GLI 0007 2 A=17 need=17 "German (Germany)" W=17 "German (Germany)" num=err1004
+GLI 0009 2 A=24 need=24 "English (United States)" W=24 "English (United States)" num=err1004
+GLI 9999 2 A=0 err=87 W=0 err=87
+GLI 0409 7777 A=0 err=1004 W=0 err=1004
+GLI 0409 40000002 A=24 need=24 "English (United States)" W=24 "English (United States)" num=err1004
+GLI small A=0 err=122 buf=Engl
+GLI small W=0 err=122
+GLI NULL buf size 5 A=0 err=87
+GLI num size1 A=4 err=57005
+GLI num size2 A=0 err=122 val=1818717765
+GLI num of string A=0 err=1004
+IsValidLocale 409=1 407=1 7=1 400=0 9999=0 c07=1 809=1
+GetUserDefaultLCID=409 GetSystemDefaultLCID=409 GetThreadLocale=409
+LocaleNameToLCID("en-US")=409 err=57005
+LocaleNameToLCID("de-DE")=407 err=57005
+LocaleNameToLCID("de")=407 err=57005
+LocaleNameToLCID("en")=409 err=57005
+LocaleNameToLCID("DE-de")=407 err=57005
+LocaleNameToLCID("de_DE")=407 err=57005
+LocaleNameToLCID("xx-YY")=0 err=87
+LocaleNameToLCID("")=7f err=57005
+LCIDToLocaleName(409)=6 err=57005 "en-US"
+LCIDToLocaleName(407)=6 err=57005 "de-DE"
+LCIDToLocaleName(7)=6 err=57005 "de-DE"
+LCIDToLocaleName(9)=6 err=57005 "en-US"
+LCIDToLocaleName(400)=6 err=57005 "en-US"
+LCIDToLocaleName(800)=6 err=57005 "en-US"
+LCIDToLocaleName(0)=6 err=57005 "en-US"
+LCIDToLocaleName(9999)=0 err=87 ""
+EnumSystemLocalesA=1 count>100 1 first=00000436,0000045e,00003801,00003c01,00001401,00000c01,00000801,00002c01, 407before409 1
+[C] all=C
+[C] cat1=C id=0000/0000/0
+[C] cat2=C id=0000/0000/0
+[C] cat3=C id=0000/0000/0
+[C] cat4=C id=0000/0000/0
+[C] cat5=C id=0000/0000/0
+[C] codepage=0 collate_cp=0 mb_cur_max=1 handles=0,0,0,0,0,0 clike=1
+[C] lconv dp="." ts="" grouping= ics="" cs="" mdp="" mts="" mgrouping= ps="" ns="" chars 127 127 127 127 127 127 127 127
+[C] pctype=20,20,20,20,20,20,20,20,20,28,28,28,28,28,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,48,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,84,84,84,84,84,84,84,84,84,84,10,10,10,10,10,10,10,81,81,81,81,81,81,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,10,10,10,10,10,10,82,82,82,82,82,82,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,10,10,10,10,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+[C] pctype==locinfo 1 clmap=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f406162636465666768696a6b6c6d6e6f707172737475767778797a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+[C] cumap=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f604142434445464748494a4b4c4d4e4f505152535455565758595a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+[C] isalpha(e4)=0 toupper(e4)=e4 tolower(c4)=c4 isupper(c4)=0
+[C] days=:Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday
+[C] months=:Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December
+[C] time lcid=9
+setlocale(0, "English")="English_United States.1252"
+setlocale(0, "German")="German_Germany.1252"
+setlocale(0, "German_Germany.1252")="German_Germany.1252"
+setlocale(0, "English_United States.1252")="English_United States.1252"
+setlocale(0, "english")="English_United States.1252"
+setlocale(0, "GERMAN")="German_Germany.1252"
+setlocale(0, "Germ")="German_Germany.1252"
+setlocale(0, "Eng")="English_United Kingdom.1252"
+setlocale(0, "deu")="German_Germany.1252"
+setlocale(0, "DEU")="German_Germany.1252"
+setlocale(0, "enu")="English_United States.1252"
+setlocale(0, "de")="German_Germany.1252"
+setlocale(0, "en")="English_United States.1252"
+setlocale(0, "de-DE")=NULL
+setlocale(0, "en-US")=NULL
+setlocale(0, "american")="English_United States.1252"
+setlocale(0, "uk")="English_United Kingdom.1252"
+setlocale(0, "german-swiss")="German_Switzerland.1252"
+setlocale(0, "German_Switzerland")="German_Switzerland.1252"
+setlocale(0, "German_Austria")="German_Austria.1252"
+setlocale(0, "English_United Kingdom")="English_United Kingdom.1252"
+setlocale(0, "German_Germany")="German_Germany.1252"
+setlocale(0, "German_Germany.850")="German_Germany.850"
+setlocale(0, "German_Germany.OCP")="German_Germany.850"
+setlocale(0, "German_Germany.ACP")="German_Germany.1252"
+setlocale(0, "German.ACP")="German_Germany.1252"
+setlocale(0, "German_Germany.")="German_Germany.1252"
+setlocale(0, ".1252")="English_United States.1252"
+setlocale(0, ".850")="English_United States.850"
+setlocale(0, ".OCP")="English_United States.437"
+setlocale(0, ".ACP")="English_United States.1252"
+setlocale(0, "_Germany")="German_Germany.1252"
+setlocale(0, "German_DEU")="German_Germany.1252"
+setlocale(0, "German_Deutschland")=NULL
+setlocale(0, "Klingon")=NULL
+setlocale(0, "German_France")=NULL
+setlocale(0, "German_Germany.1234")=NULL
+setlocale(0, "German_Germany.65001")="LC_COLLATE=German_Germany.65001;LC_CTYPE=C;LC_MONETARY=German_Germany.65001;LC_NUMERIC=German_Germany.65001;LC_TIME=German_Germany.65001"
+setlocale(0, "English_USA")="English_United States.1252"
+setlocale(0, "English_US")="English_United States.1252"
+setlocale(0, "C")="C"
+setlocale(0, "")="English_United States.1252"
+setlocale(0, "English")="English_United States.1252"
+[English] all=English_United States.1252
+[English] cat1=English_United States.1252 id=0409/0409/1252
+[English] cat2=English_United States.1252 id=0409/0409/1252
+[English] cat3=English_United States.1252 id=0409/0409/1252
+[English] cat4=English_United States.1252 id=0409/0409/1252
+[English] cat5=English_United States.1252 id=0409/0409/1252
+[English] codepage=1252 collate_cp=1252 mb_cur_max=1 handles=0,409,409,409,409,409 clike=1
+[English] lconv dp="." ts="," grouping=3, ics="USD" cs="$" mdp="." mts="," mgrouping=3, ps="" ns="-" chars 2 2 1 0 1 0 3 0
+[English] pctype=220,220,220,220,220,220,220,220,220,268,228,228,228,228,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,248,210,210,210,210,210,210,210,210,210,210,210,210,210,210,210,284,284,284,284,284,284,284,284,284,284,210,210,210,210,210,210,210,381,381,381,381,381,381,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,210,210,210,210,210,210,382,382,382,382,382,382,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,210,210,210,210,220,200,220,210,302,210,210,210,210,300,210,301,210,301,220,301,220,220,210,210,210,210,210,210,210,200,200,302,210,302,220,302,301,248,210,210,210,210,210,210,210,210,210,312,210,210,230,210,210,210,210,214,214,210,312,210,210,210,214,312,210,210,210,210,210,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,210,301,301,301,301,301,301,301,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,210,302,302,302,302,302,302,302,302
+[English] pctype==locinfo 1 clmap=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f406162636465666768696a6b6c6d6e6f707172737475767778797a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788899a8b9c8d9e8f909192939495969798999a9b9c9d9effa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6d7f8f9fafbfcfdfedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+[English] cumap=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f604142434445464748494a4b4c4d4e4f505152535455565758595a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798998a9b8c9d8e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6f7d8d9dadbdcddde9f
+[English] isalpha(e4)=1 toupper(e4)=c4 tolower(c4)=e4 isupper(c4)=1
+[English] days=:Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday
+[English] months=:Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December
+[English] time lcid=409
+setlocale(0, "German")="German_Germany.1252"
+[German] all=German_Germany.1252
+[German] cat1=German_Germany.1252 id=0407/0407/1252
+[German] cat2=German_Germany.1252 id=0407/0407/1252
+[German] cat3=German_Germany.1252 id=0407/0407/1252
+[German] cat4=German_Germany.1252 id=0407/0407/1252
+[German] cat5=German_Germany.1252 id=0407/0407/1252
+[German] codepage=1252 collate_cp=1252 mb_cur_max=1 handles=0,407,407,407,407,407 clike=1
+[German] lconv dp="," ts="." grouping=3, ics="EUR" cs="\x80" mdp="," mts="." mgrouping=3, ps="" ns="-" chars 2 2 0 1 0 1 1 1
+[German] pctype=220,220,220,220,220,220,220,220,220,268,228,228,228,228,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,248,210,210,210,210,210,210,210,210,210,210,210,210,210,210,210,284,284,284,284,284,284,284,284,284,284,210,210,210,210,210,210,210,381,381,381,381,381,381,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,210,210,210,210,210,210,382,382,382,382,382,382,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,210,210,210,210,220,200,220,210,302,210,210,210,210,300,210,301,210,301,220,301,220,220,210,210,210,210,210,210,210,200,200,302,210,302,220,302,301,248,210,210,210,210,210,210,210,210,210,312,210,210,230,210,210,210,210,214,214,210,312,210,210,210,214,312,210,210,210,210,210,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,210,301,301,301,301,301,301,301,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,210,302,302,302,302,302,302,302,302
+[German] pctype==locinfo 1 clmap=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f406162636465666768696a6b6c6d6e6f707172737475767778797a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788899a8b9c8d9e8f909192939495969798999a9b9c9d9effa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6d7f8f9fafbfcfdfedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+[German] cumap=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f604142434445464748494a4b4c4d4e4f505152535455565758595a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798998a9b8c9d8e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6f7d8d9dadbdcddde9f
+[German] isalpha(e4)=1 toupper(e4)=c4 tolower(c4)=e4 isupper(c4)=1
+[German] days=:So.:Sonntag:Mo.:Montag:Di.:Dienstag:Mi.:Mittwoch:Do.:Donnerstag:Fr.:Freitag:Sa.:Samstag
+[German] months=:Jan:Januar:Feb:Februar:M\xe4r:M\xe4rz:Apr:April:Mai:Mai:Jun:Juni:Jul:Juli:Aug:August:Sep:September:Okt:Oktober:Nov:November:Dez:Dezember
+[German] time lcid=407
+setlocale(0, "C")="C"
+setlocale(4, "German")="German_Germany.1252"
+[C+numeric German] all=LC_COLLATE=C;LC_CTYPE=C;LC_MONETARY=C;LC_NUMERIC=German_Germany.1252;LC_TIME=C
+[C+numeric German] cat1=C id=0000/0000/0
+[C+numeric German] cat2=C id=0000/0000/0
+[C+numeric German] cat3=C id=0000/0000/0
+[C+numeric German] cat4=German_Germany.1252 id=0407/0407/1252
+[C+numeric German] cat5=C id=0000/0000/0
+[C+numeric German] codepage=0 collate_cp=0 mb_cur_max=1 handles=0,0,0,0,407,0 clike=1
+[C+numeric German] lconv dp="," ts="." grouping=3, ics="" cs="" mdp="" mts="" mgrouping= ps="" ns="" chars 127 127 127 127 127 127 127 127
+[C+numeric German] pctype=20,20,20,20,20,20,20,20,20,28,28,28,28,28,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,48,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,84,84,84,84,84,84,84,84,84,84,10,10,10,10,10,10,10,81,81,81,81,81,81,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,10,10,10,10,10,10,82,82,82,82,82,82,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,10,10,10,10,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+[C+numeric German] pctype==locinfo 1 clmap=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f406162636465666768696a6b6c6d6e6f707172737475767778797a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+[C+numeric German] cumap=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f604142434445464748494a4b4c4d4e4f505152535455565758595a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+[C+numeric German] isalpha(e4)=0 toupper(e4)=e4 tolower(c4)=c4 isupper(c4)=0
+[C+numeric German] days=:Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday
+[C+numeric German] months=:Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December
+[C+numeric German] time lcid=9
+setlocale(0, "English")="English_United States.1252"
+setlocale(0, "LC_COLLATE=C;LC_CTYPE=C;LC_MONETARY=C;LC_NUMERIC=German_Germany.1252;LC_TIME=C")="LC_COLLATE=C;LC_CTYPE=C;LC_MONETARY=C;LC_NUMERIC=German_Germany.1252;LC_TIME=C"
+setlocale(0, "LC_COLLATE=C;LC_CTYPE=German;LC_MONETARY=C;LC_NUMERIC=C;LC_TIME=English")="LC_COLLATE=C;LC_CTYPE=German_Germany.1252;LC_MONETARY=C;LC_NUMERIC=C;LC_TIME=English_United States.1252"
+setlocale(0, "LC_COLLATE=C;LC_CTYPE=Klingon;LC_MONETARY=C;LC_NUMERIC=C;LC_TIME=C")=NULL
+setlocale(0, "LC_TIME=German")="LC_COLLATE=C;LC_CTYPE=C;LC_MONETARY=C;LC_NUMERIC=C;LC_TIME=German_Germany.1252"
+setlocale(0, "LC_FOO=C")=NULL
+setlocale(5, "German_Germany.1252")="German_Germany.1252"
+setlocale(2, "German_Germany.850")="German_Germany.850"
+[mixed] all=LC_COLLATE=C;LC_CTYPE=German_Germany.850;LC_MONETARY=C;LC_NUMERIC=C;LC_TIME=German_Germany.1252
+[mixed] cat1=C id=0000/0000/0
+[mixed] cat2=German_Germany.850 id=0407/0407/850
+[mixed] cat3=C id=0000/0000/0
+[mixed] cat4=C id=0000/0000/0
+[mixed] cat5=German_Germany.1252 id=0407/0407/1252
+[mixed] codepage=850 collate_cp=0 mb_cur_max=1 handles=0,0,407,0,0,407 clike=1
+[mixed] lconv dp="." ts="" grouping= ics="" cs="" mdp="" mts="" mgrouping= ps="" ns="" chars 127 127 127 127 127 127 127 127
+[mixed] pctype=220,220,220,220,220,220,220,220,220,268,228,228,228,228,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,248,210,210,210,210,210,210,210,210,210,210,210,210,210,210,210,284,284,284,284,284,284,284,284,284,284,210,210,210,210,210,210,210,381,381,381,381,381,381,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,210,210,210,210,210,210,382,382,382,382,382,382,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,210,210,210,210,220,301,302,302,302,302,302,302,302,302,302,302,302,302,302,301,301,301,302,301,302,302,302,302,302,302,301,301,302,210,301,210,302,302,302,302,302,302,301,312,312,210,210,210,210,210,210,210,210,200,200,200,200,200,301,301,301,210,200,200,200,200,210,210,200,200,200,200,200,200,200,302,301,200,200,200,200,200,200,200,210,302,301,301,301,301,302,301,301,301,200,200,200,200,210,301,200,301,302,301,301,302,301,312,302,301,301,301,301,302,301,210,210,230,210,210,210,210,210,210,210,210,210,210,214,214,214,200,248
+[mixed] pctype==locinfo 1 clmap=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f406162636465666768696a6b6c6d6e6f707172737475767778797a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f878182838485868788898a8b8c8d848682919193949596979894819b9c9b9e9fa0a1a2a3a4a4a6a7a8a9aaabacadaeafb0b1b2b3b4a08385b8b9babbbcbdbebfc0c1c2c3c4c5c6c6c8c9cacbcccdcecfd0d088898ad5a18c8bd9dadbdcdd8ddfa2e19395e4e4e6e7e7a39697ececeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+[mixed] cumap=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f604142434445464748494a4b4c4d4e4f505152535455565758595a7b7c7d7e7f809a90b68eb78f80d2d3d4d8d7de8e8f909292e299e3eaeb59999a9d9c9d9e9fb5d6e0e9a5a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c7c7c8c9cacbcccdcecfd1d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e5e5e6e8e8e9eaebededeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+[mixed] isalpha(e4)=1 toupper(e4)=e5 tolower(c4)=c4 isupper(c4)=0
+[mixed] days=:So.:Sonntag:Mo.:Montag:Di.:Dienstag:Mi.:Mittwoch:Do.:Donnerstag:Fr.:Freitag:Sa.:Samstag
+[mixed] months=:Jan:Januar:Feb:Februar:M\xe4r:M\xe4rz:Apr:April:Mai:Mai:Jun:Juni:Jul:Juli:Aug:August:Sep:September:Okt:Oktober:Nov:November:Dez:Dezember
+[mixed] time lcid=407
+setlocale(0, "C")="C"
+setlocale(0, "")="English_United States.1252"
+[default] all=English_United States.1252
+[default] cat1=English_United States.1252 id=0409/0409/1252
+[default] cat2=English_United States.1252 id=0409/0409/1252
+[default] cat3=English_United States.1252 id=0409/0409/1252
+[default] cat4=English_United States.1252 id=0409/0409/1252
+[default] cat5=English_United States.1252 id=0409/0409/1252
+[default] codepage=1252 collate_cp=1252 mb_cur_max=1 handles=0,409,409,409,409,409 clike=1
+[default] lconv dp="." ts="," grouping=3, ics="USD" cs="$" mdp="." mts="," mgrouping=3, ps="" ns="-" chars 2 2 1 0 1 0 3 0
+[default] pctype=220,220,220,220,220,220,220,220,220,268,228,228,228,228,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,220,248,210,210,210,210,210,210,210,210,210,210,210,210,210,210,210,284,284,284,284,284,284,284,284,284,284,210,210,210,210,210,210,210,381,381,381,381,381,381,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,210,210,210,210,210,210,382,382,382,382,382,382,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,210,210,210,210,220,200,220,210,302,210,210,210,210,300,210,301,210,301,220,301,220,220,210,210,210,210,210,210,210,200,200,302,210,302,220,302,301,248,210,210,210,210,210,210,210,210,210,312,210,210,230,210,210,210,210,214,214,210,312,210,210,210,214,312,210,210,210,210,210,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,301,210,301,301,301,301,301,301,301,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,302,210,302,302,302,302,302,302,302,302
+[default] pctype==locinfo 1 clmap=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f406162636465666768696a6b6c6d6e6f707172737475767778797a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788899a8b9c8d9e8f909192939495969798999a9b9c9d9effa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6d7f8f9fafbfcfdfedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+[default] cumap=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f604142434445464748494a4b4c4d4e4f505152535455565758595a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798998a9b8c9d8e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6f7d8d9dadbdcddde9f
+[default] isalpha(e4)=1 toupper(e4)=c4 tolower(c4)=e4 isupper(c4)=1
+[default] days=:Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday
+[default] months=:Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December
+[default] time lcid=409

@@ -1,0 +1,14 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7AAF0000: builtin
+execute handler: [raise filter-main:e0000001 handler ]
+record: code=e0000001 flags=0 nparams=2 info0=1234
+continue search to an outer frame: [raise filter-inner:e0000002 filter-outer:e0000002 outer-handler ]
+finally runs in the unwind: [try-finally raise filter-main:e0000003 finally-abnormal handler ]
+finally without an exception: [try finally-normal ]
+continue execution: [raise filter-continue:e0000005 raise-returned after-continue ]
+nested levels in one frame: [raise filter-level1:e0000004 filter-level0:e0000004 where=3 ]
+finally and except in one frame: [raise filter-same-frame:e0000006 finally-inner handler ]
+noncontinuable: [raise filter-code:e0000007 handler ]
+record: code=e0000007 flags=1
+VC6 __CxxFrameHandler unwinds: [raise filter-vc6:e0000008 unwind1 unwind0 handler ]
+_EH_prolog: trylevel=-1 handler=0x1234 fs0-ebp=-12 esp-ebp=-12 saved-ebp-is-callers=1

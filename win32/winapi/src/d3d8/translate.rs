@@ -29,7 +29,6 @@ const TOKEN_STREAMDATA: u32 = 2;
 const TOKEN_TESSELLATOR: u32 = 3;
 const TOKEN_CONSTMEM: u32 = 4;
 const TOKEN_EXT: u32 = 5;
-const TOKEN_END: u32 = 7;
 pub const D3DVSD_END: u32 = 0xFFFF_FFFF;
 const STREAMNUMBER_MASK: u32 = 0xF;
 const STREAMTESS_MASK: u32 = 1 << 28;
@@ -185,9 +184,6 @@ pub fn convert_declaration(tokens: &[u32], fixed_function: bool) -> Result<Decla
                     // A non-FLOAT3 normal with the fixed-function pipeline.
                     return Err(D3DERR_INVALIDCALL);
                 }
-                if d.elements.len() >= 127 {
-                    return Err(D3DERR_INVALIDCALL);
-                }
                 d.elements.push(Element {
                     stream,
                     offset: offset as u16,
@@ -198,6 +194,12 @@ pub fn convert_declaration(tokens: &[u32], fixed_function: bool) -> Result<Decla
                 });
                 d.stream_map |= 1 << stream;
                 offset = offset.saturating_add(size);
+                // Wine stops reading at 127 elements ("More than 127 elements?"): the
+                // declaration is what was read, up to and including this token.
+                if d.elements.len() >= 127 {
+                    d.tokens = tokens.get(..=i).unwrap_or_default().to_vec();
+                    return Ok(d);
+                }
             }
             TOKEN_STREAMDATA => {
                 // D3DVSD_SKIP(count): count DWORDs of the stream the shader doesn't read.
@@ -219,8 +221,9 @@ pub fn convert_declaration(tokens: &[u32], fixed_function: bool) -> Result<Decla
             }
             // Stream tessellation and the tessellator: N-patches, which nothing implements
             // (DrawRectPatch/DrawTriPatch are refused); EXT and NOP: skipped, as Wine does.
+            // A type-7 token other than D3DVSD_END itself is skipped too (Wine's loop ends only
+            // at D3DVSD_END()).
             TOKEN_STREAM | TOKEN_TESSELLATOR | TOKEN_EXT | TOKEN_NOP => {}
-            TOKEN_END => return Err(D3DERR_INVALIDCALL),
             _ => {}
         }
         i = i.saturating_add(len);
@@ -642,6 +645,22 @@ mod tests {
     }
     const fn konst(addr: u32, count: u32) -> u32 {
         TOKEN_CONSTMEM << 29 | count << 25 | addr
+    }
+
+    /// Wine's convert_to_wined3d_declaration stops reading at 127 elements ("More than 127
+    /// elements?"): the declaration is the tokens up to that element, and it is accepted. A
+    /// type-7 token that isn't D3DVSD_END itself is skipped: only D3DVSD_END() ends the loop.
+    #[test]
+    fn declaration_limits_as_wine() {
+        let mut toks = vec![stream(0)];
+        toks.extend(std::iter::repeat_n(reg_tok(0, 2), 130));
+        toks.push(D3DVSD_END);
+        let d = convert_declaration(&toks, false).unwrap();
+        assert_eq!(d.elements.len(), 127);
+        assert_eq!(d.tokens.len(), 128, "the stream token and 127 elements");
+        let toks = [stream(0), 7 << 29 | 1, reg_tok(0, 2), D3DVSD_END];
+        let d = convert_declaration(&toks, false).unwrap();
+        assert_eq!(d.elements.len(), 1);
     }
 
     /// A declaration of position, normal, diffuse on stream 0 and two texture coordinates on

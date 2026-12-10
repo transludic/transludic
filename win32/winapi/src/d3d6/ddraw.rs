@@ -991,6 +991,9 @@ pub mod IDirectDrawSurface4 {
     #[win32_derive::dllexport]
     pub fn AddAttachedSurface(_ctx: &mut Context, this: u32, attachment: u32) -> u32 {
         note("IDirectDrawSurface4::AddAttachedSurface");
+        // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface
+        // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface (a Z buffer on a device's target
+        // becomes its depth buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
         let added = {
             let mut st = lock();
@@ -1008,6 +1011,7 @@ pub mod IDirectDrawSurface4 {
         };
         if added {
             surface_addref(a);
+            refresh_screen_objects();
         }
         // A Z-buffer attached to the device's render target becomes its depth buffer.
         let (zcaps, aobj) = surf(a).map_or((0, 0), |x| (x.caps, x.obj));
@@ -1108,6 +1112,9 @@ pub mod IDirectDrawSurface4 {
         attachment: u32,
     ) -> u32 {
         note("IDirectDrawSurface4::DeleteAttachedSurface");
+        // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_delete_attached_surface
+        // Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface (a Z buffer detached from
+        // the device's target stops being its depth buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
         let removed = {
             let mut st = lock();
@@ -1130,6 +1137,7 @@ pub mod IDirectDrawSurface4 {
             }
         }
         surface_release(ctx, a);
+        refresh_screen_objects();
         DD_OK
     }
 
@@ -1238,12 +1246,11 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (HDC *lphDC)
+    // Wine: dlls/ddraw/surface.c ddraw_surface4_GetDC (ddraw_surface7_GetDC)
     #[win32_derive::dllexport]
-    pub fn GetDC(_ctx: &mut Context, this: u32, _lphDC: u32) -> u32 {
+    pub fn GetDC(ctx: &mut Context, this: u32, lphDC: u32) -> u32 {
         note("IDirectDrawSurface4::GetDC");
-        log::warn!("d3d6: GetDC({this:#x}): not supported");
-        crate::faked::faked!("ddraw", "GetDC: not supported");
-        DDERR_CANTCREATEDC
+        super::get_dc(ctx, this, lphDC)
     }
 
     /// HRESULT (DWORD dwFlags)
@@ -1321,10 +1328,11 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (HDC hDC)
+    // Wine: dlls/ddraw/surface.c ddraw_surface4_ReleaseDC (ddraw_surface7_ReleaseDC)
     #[win32_derive::dllexport]
-    pub fn ReleaseDC(_ctx: &mut Context, _this: u32, _hDC: u32) -> u32 {
+    pub fn ReleaseDC(ctx: &mut Context, this: u32, hDC: u32) -> u32 {
         note("IDirectDrawSurface4::ReleaseDC");
-        DD_OK
+        super::release_dc(ctx, this, hDC)
     }
 
     /// HRESULT ()
@@ -1643,13 +1651,35 @@ pub mod IDirectDrawPalette {
         };
         // Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries (the primary's palette: the
         // front buffer is shown again in the new colors).
-        if this == lock().screen_palette {
+        // The screen's palette converts the primary chain; a texture showing this palette (the
+        // screen's too, possibly) takes the new colors as its texture palette (issue 503).
+        let (screen, textured) = {
+            let st = lock();
+            let screen = this == st.screen_palette;
+            let textured = st
+                .surfaces
+                .iter()
+                .any(|(&s, x)| x.palette == this && s != st.primary && !screen_chain(&st, s));
+            (screen, textured)
+        };
+        if screen {
             screen_palette_changed(ctx, &p);
-        } else {
+        }
+        if textured || !screen {
+            let mut st = d3d9::lock();
+            st.palettes.insert(0, p);
+            drop(st);
             backend::set_palette(&p);
         }
         DD_OK
     }
+}
+
+/// Whether `s` is the primary or one of its back buffers.
+fn screen_chain(st: &State, s: u32) -> bool {
+    st.surfaces
+        .get(&st.primary)
+        .is_some_and(|p| p.attached.contains(&s))
 }
 
 /// IDirectDrawClipper: 9 methods (windowed programs clip to their window; accepted and
