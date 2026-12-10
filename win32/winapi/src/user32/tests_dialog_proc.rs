@@ -411,7 +411,8 @@ fn create(ctx: &mut Context, class: u32, wide: bool) -> HWND {
     h
 }
 
-/// Ported from Wine's dlls/user32/tests/class.c test_builtinproc, the "#32770" row:
+/// Expected values from Wine's test (dlls/user32/tests/class.c test_builtinproc, the "#32770"
+/// row):
 /// GetWindowLongPtrA and W give the A and W procedures (not handles), and CallWindowProcA/W
 /// of each runs that procedure's kind: WM_GETTEXT through procA gives ANSI text, through procW
 /// wide text, whichever CallWindowProc was used.
