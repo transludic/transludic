@@ -13,6 +13,8 @@ mod dialog_wine_tests;
 mod display;
 mod extra;
 mod input;
+#[cfg(test)]
+mod keystate_tests;
 mod legacy;
 mod menu;
 #[cfg(test)]
@@ -22,11 +24,14 @@ mod menu_review_tests;
 mod message;
 mod misc;
 mod msgbox_ex;
+mod oem;
 pub(crate) mod paint;
 mod rect;
 mod resource;
 pub(crate) mod script;
 mod text;
+#[cfg(test)]
+mod tlj_basics_tests;
 mod window;
 #[cfg(test)]
 mod tests_thread_quit;
@@ -56,6 +61,7 @@ pub use menu::*;
 pub use message::*;
 pub use misc::*;
 pub use msgbox_ex::*;
+pub use oem::*;
 pub use rect::*;
 pub use resource::*;
 pub use text::*;
