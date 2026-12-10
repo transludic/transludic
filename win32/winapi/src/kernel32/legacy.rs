@@ -394,27 +394,64 @@ pub fn EnumResourceLanguagesA(
     ret
 }
 
-/// A resource type or name argument's text (UTF-16), empty for an id (MAKEINTRESOURCE).
+/// A resource type or name argument's text (UTF-16, from the ANSI code page), empty for an id
+/// (MAKEINTRESOURCE).
 fn res_name_units(ctx: &Context, arg: u32) -> Vec<u16> {
+    let mut units = Vec::new();
     if arg >> 16 == 0 {
-        return Vec::new();
+        return units;
     }
-    ctx.memory.read_str(arg).encode_utf16().collect()
+    let mut at = arg;
+    while let Some(&b) = crate::guest::bytes(&ctx.memory, at, 1).and_then(|s| s.first()) {
+        if b == 0 {
+            break;
+        }
+        units.push(super::nls::cp1252_to_unicode(b));
+        at = at.wrapping_add(1);
+    }
+    units
 }
 
-/// A resource type or name argument: an id, "#<decimal>" as that id (get_res_nameW), else
-/// the name.
-fn res_name(arg: u32, units: &[u16]) -> exe::ResourceName<'_> {
+/// A resource type or name argument: an id, "#<number>" as that id, else the name.
+// Wine: dlls/kernelbase/loader.c get_res_nameW: "#" then RtlUnicodeStringToInteger base 10
+// (leading characters up to ' ' skipped, one sign, digits up to the first non-digit: "#abc" is
+// id 0); a failure or a value above 0xFFFF is STATUS_INVALID_PARAMETER, ERROR_INVALID_PARAMETER.
+fn res_name(arg: u32, units: &[u16]) -> Result<exe::ResourceName<'_>, u32> {
     if arg >> 16 == 0 {
-        return exe::ResourceName::Id(arg);
+        return Ok(exe::ResourceName::Id(arg));
     }
-    if units.first() == Some(&u16::from(b'#')) {
-        let text = String::from_utf16_lossy(units.get(1..).unwrap_or_default());
-        if let Ok(id) = text.parse::<u32>() {
-            return exe::ResourceName::Id(id);
-        }
+    let Some(rest) = units.strip_prefix(&[u16::from(b'#')]) else {
+        return Ok(exe::ResourceName::Name(widestring::U16Str::from_slice(
+            units,
+        )));
+    };
+    let mut s = rest;
+    while let Some((&c, tail)) = s.split_first()
+        && c <= u16::from(b' ')
+    {
+        s = tail;
     }
-    exe::ResourceName::Name(widestring::U16Str::from_slice(units))
+    let mut minus = false;
+    if let Some((&c, tail)) = s.split_first()
+        && (c == u16::from(b'+') || c == u16::from(b'-'))
+    {
+        minus = c == u16::from(b'-');
+        s = tail;
+    }
+    let mut value: u32 = 0;
+    for &c in s {
+        let Some(d) = char::from_u32(u32::from(c)).and_then(|c| c.to_digit(10)) else {
+            break;
+        };
+        value = value.wrapping_mul(10).wrapping_add(d);
+    }
+    if minus {
+        value = value.wrapping_neg();
+    }
+    if value >> 16 != 0 {
+        return Err(87); // ERROR_INVALID_PARAMETER
+    }
+    Ok(exe::ResourceName::Id(value))
 }
 
 #[win32_derive::dllexport]

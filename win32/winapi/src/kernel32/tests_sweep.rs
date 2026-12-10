@@ -143,8 +143,8 @@ fn registry_wide_functions_and_delete_value() {
             }
             let key = ctx.memory.read::<u32>(0x2100);
             put_w(&mut ctx, 0x2200, "Name");
-            put_w(&mut ctx, 0x2300, "Caf\u{e9}");
-            assert_eq!(RegSetValueExW(&mut ctx, key, 0x2200, 0, 1, 0x2300, 10), 0);
+            put_w(&mut ctx, 0x1_2300, "Caf\u{e9}");
+            assert_eq!(RegSetValueExW(&mut ctx, key, 0x2200, 0, 1, 0x1_2300, 10), 0);
             // A: "Caf\xe9\0", 5 bytes.
             put(&mut ctx, 0x2400, b"Name\0");
             ctx.memory.write::<u32>(0x2500, 64);
@@ -173,8 +173,9 @@ fn registry_wide_functions_and_delete_value() {
                 .collect();
             assert_eq!(w, "Caf\u{e9}\0".encode_utf16().collect::<Vec<_>>());
             // A DWORD isn't converted.
-            ctx.memory.write::<u32>(0x2700, 0x1234_5678);
-            assert_eq!(RegSetValueExW(&mut ctx, key, 0x2200, 0, 4, 0x2700, 4), 0);
+            // (Data below 0x10000 is ERROR_NOACCESS for RegSetValueExW, as Wine's.)
+            ctx.memory.write::<u32>(0x1_2700, 0x1234_5678);
+            assert_eq!(RegSetValueExW(&mut ctx, key, 0x2200, 0, 4, 0x1_2700, 4), 0);
             ctx.memory.write::<u32>(0x2500, 4);
             assert_eq!(
                 RegQueryValueExW(&mut ctx, key, 0x2200, 0, 0, 0x2600, 0x2500),

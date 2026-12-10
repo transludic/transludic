@@ -55,8 +55,8 @@ impl State {
         &self,
         ctx: &Context,
         hmodule: HMODULE,
-        typ: exe::ResourceName,
-        name: exe::ResourceName,
+        typ: Result<exe::ResourceName, u32>,
+        name: Result<exe::ResourceName, u32>,
     ) -> Result<Vec<u32>, u32> {
         let range = if hmodule == 0 || hmodule == self.image_base {
             self.resources.clone()
@@ -66,14 +66,19 @@ impl State {
                 None => self.resources.clone(),
             }
         };
+        // No resource directory: LdrFindResourceDirectory_U's STATUS_RESOURCE_DATA_NOT_FOUND,
+        // ERROR_RESOURCE_DATA_NOT_FOUND (Wine: dlls/kernelbase/loader.c EnumResourceLanguagesExW
+        // looks the module's directory up first).
         let Some(section) = ctx
             .memory
             .bytes
             .get(range.start as usize..range.end as usize)
+            .filter(|s| !s.is_empty())
         else {
-            return Err(1813); // ERROR_RESOURCE_TYPE_NOT_FOUND (no resource directory)
+            return Err(1812);
         };
-        exe::resource_languages(section, typ, name)
+        // Then the names (a bad "#number": ERROR_INVALID_PARAMETER), then the lookup.
+        exe::resource_languages(section, typ?, name?)
     }
 }
 
