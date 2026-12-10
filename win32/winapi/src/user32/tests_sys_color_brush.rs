@@ -1,4 +1,4 @@
-//! GetSysColorBrush (issue 1019). Ported from Wine's dlls/user32/tests/sysparams.c
+//! GetSysColorBrush (issue 1019). Expected values from Wine's dlls/user32/tests/sysparams.c
 //! test_GetSysColorBrush (-1 and COLOR_MENUBAR + 1 are NULL, the last error untouched), and
 //! dlls/win32u/sysparams.c get_sys_color_brush (one brush per color, a system object that
 //! DeleteObject keeps).

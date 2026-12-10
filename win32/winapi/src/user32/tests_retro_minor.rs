@@ -25,9 +25,9 @@ fn context() -> Context {
 /// UTF-16, uppercased, back): "café" is "CAFÉ", ÿ (0xff) is Ÿ (0x9f).
 #[test]
 fn char_upper_a_is_cp1252() {
-    let mut ctx = crate::test_util::context();
-    let at = 0x3000;
-    crate::guest::write_bytes(&mut ctx.memory, at, b"caf\xe9 \xff\0");
+    let mut ctx = crate::test_util::context_of(0x2_0000);
+    let at = 0x1_3000; // (above 0xffff: a pointer, not a character)
+    assert!(crate::guest::write_bytes(&mut ctx.memory, at, b"caf\xe9 \xff\0"));
     CharUpperA(&mut ctx, at);
     assert_eq!(ctx.memory.read::<[u8; 7]>(at), *b"CAF\xc9 \x9f\0");
     assert_eq!(CharUpperA(&mut ctx, 0xe9), 0xc9);

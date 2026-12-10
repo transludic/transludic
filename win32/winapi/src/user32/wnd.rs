@@ -842,6 +842,7 @@ pub fn GetWindowRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
     lpRect.write(&mut ctx.memory, rect).is_some()
 }
 
+/// Wine: dlls/win32u/window.c NtUserGetWindowPlacement (get_window_placement).
 /// GetWindowPlacement: shown normally, at its rect (WINDOWPLACEMENT, 44 bytes).
 #[win32_derive::dllexport]
 pub fn GetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
@@ -937,6 +938,7 @@ pub fn GetMenu(_ctx: &mut Context, _hWnd: HWND) -> u32 {
     0
 }
 
+/// Wine: dlls/user32/message.c RegisterWindowMessageW (win32u NtUserRegisterWindowMessage).
 #[win32_derive::dllexport]
 pub fn RegisterWindowMessageW(ctx: &mut Context, lpString: Ptr<u16>) -> u32 {
     // (NULL or unreadable: empty, ERROR_INVALID_NAME as ""; issue 1022.)
