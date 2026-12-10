@@ -47,6 +47,8 @@ mod tests_flip_rotate;
 mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_viewports;
+#[cfg(test)]
+mod tests_texture_load;
 
 pub use d3d::*;
 pub use ddraw::*;

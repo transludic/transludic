@@ -1827,10 +1827,36 @@ pub mod IDirect3DTexture2 {
         // Copy the source's levels into this texture's (a system-memory texture into the
         // video-memory one): level by level down both mip chains, where the sizes match.
         let (mut dst, mut src) = (surface_of(this), surface_of(texture));
+        // Wine: dlls/ddraw/surface.c d3d_texture2_Load: loading a texture into itself is D3D_OK.
+        if dst == src {
+            return DD_OK;
+        }
         loop {
             let (Some(d), Some(s)) = (surf(dst), surf(src)) else {
                 break;
             };
+            // Each level: the source's palette entries go into the destination's palette
+            // (none there: DDERR_NOPALETTEATTACHED), and the source's blit color key, if it
+            // has one, becomes the destination's (one it lacks leaves the destination's).
+            if s.palette != 0 {
+                if d.palette == 0 {
+                    return DDERR_NOPALETTEATTACHED;
+                }
+                let entries = lock().palettes.get(&s.palette).copied();
+                if let Some(entries) = entries {
+                    let at = heap_alloc(ctx, 1024);
+                    for (i, e) in (0u32..).zip(entries.iter()) {
+                        ctx.memory.write::<[u8; 4]>(at + 4 * i, *e);
+                    }
+                    IDirectDrawPalette::SetEntries(ctx, d.palette, 0, 0, 256, at);
+                    heap_free(ctx, at);
+                }
+            }
+            if let Some(k) = s.ckey
+                && let Some(x) = lock().surfaces.get_mut(&dst)
+            {
+                x.ckey = Some(k);
+            }
             // Levels of different sizes fail the load, as in Wine (dlls/ddraw/surface.c
             // d3d_texture2_Load: "Error in surface sizes", D3DERR_TEXTURE_LOAD_FAILED).
             if (d.width, d.height) != (s.width, s.height) {
@@ -1872,14 +1898,12 @@ pub mod IDirect3DTexture2 {
                 _ => break,
             }
         }
-        if let Some(k) = surf(src).and_then(|s| s.ckey)
-            && let Some(d) = lock().surfaces.get_mut(&surface_of(this))
-        {
-            d.ckey = Some(k);
-        }
         DD_OK
     }
 }
+
+/// MAKE_DDHRESULT(643) (Wine: include/ddraw.h).
+pub const DDERR_NOPALETTEATTACHED: u32 = 0x8876_0283;
 
 /// MAKE_DDHRESULT(725) (Wine: include/d3d.h).
 const D3DERR_TEXTURE_LOAD_FAILED: u32 = 0x8876_02d5;
