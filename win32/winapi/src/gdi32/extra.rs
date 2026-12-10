@@ -44,6 +44,17 @@ pub(crate) fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
         kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
         return HBITMAP::null();
     };
+    // A new bitmap is black (Wine: dlls/win32u/bitmap.c NtGdiCreateBitmap callocs its bits):
+    // the block may be a deleted bitmap's, picture and all.
+    if !crate::guest::fill(
+        &mut ctx.memory,
+        pixels,
+        usize::try_from(size.max(4)).unwrap_or(usize::MAX),
+        0,
+    ) {
+        kernel32::set_last_error(8);
+        return HBITMAP::null();
+    }
     let h = gdi32::lock()
         .new_bitmap_handle(Bitmap::new_simple(w, h, pixels))
         .0;

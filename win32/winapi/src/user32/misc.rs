@@ -183,8 +183,18 @@ pub fn MessageBoxA(
             super::guestmem::str_a(&ctx.memory, ptr.addr)
         }
     };
-    let (Some(caption), Some(text)) = (read(lpCaption), read(lpText)) else {
-        crate::guest::bad_pointer("MessageBoxA", lpText.addr);
+    let (caption, text) = (read(lpCaption), read(lpText));
+    let (Some(caption), Some(text)) = (caption.clone(), text.clone()) else {
+        let bad = if text.is_none() {
+            lpText.addr
+        } else {
+            lpCaption.addr
+        };
+        crate::guest::bad_pointer("MessageBoxA", bad);
+        // (The readable part still reports a fatal error: crash.rs.)
+        if let Some(text) = text {
+            crate::crash::report_fatal("", &text);
+        }
         return 0;
     };
     log::warn!("MessageBox: {caption} / {text}");
@@ -270,8 +280,18 @@ pub fn MessageBoxW(
             super::guestmem::str_w(&ctx.memory, ptr.addr)
         }
     };
-    let (Some(caption), Some(text)) = (read(lpCaption), read(lpText)) else {
-        crate::guest::bad_pointer("MessageBoxW", lpText.addr);
+    let (caption, text) = (read(lpCaption), read(lpText));
+    let (Some(caption), Some(text)) = (caption.clone(), text.clone()) else {
+        let bad = if text.is_none() {
+            lpText.addr
+        } else {
+            lpCaption.addr
+        };
+        crate::guest::bad_pointer("MessageBoxW", bad);
+        // (The readable part still reports a fatal error: crash.rs.)
+        if let Some(text) = text {
+            crate::crash::report_fatal("", &text);
+        }
         return 0;
     };
     log::warn!("MessageBoxW: {caption} / {text}");
@@ -502,11 +522,15 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
             i = i.wrapping_add(1); // (an unknown type character is printed as a normal one)
         }
         let mut next = |n: u32| {
-            let v = if n == 8 {
-                ctx.memory.read::<u64>(arg_addr)
-            } else {
-                ctx.memory.read::<u32>(arg_addr) as u64
-            };
+            // (An unreadable argument list reads as 0: Windows faults there, issue 1022.)
+            let v = crate::guest::user_bytes(&ctx.memory, arg_addr, if n == 8 { 8 } else { 4 })
+                .map_or(0, |b| {
+                    let mut w = [0u8; 8];
+                    for (d, s) in w.iter_mut().zip(b) {
+                        *d = *s;
+                    }
+                    u64::from_le_bytes(w)
+                });
             arg_addr = arg_addr.wrapping_add(n.max(slot));
             v
         };

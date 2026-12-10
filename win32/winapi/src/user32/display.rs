@@ -274,7 +274,13 @@ pub fn EnumDisplayDevicesA(
     let Some((name, string, flags)) = display_device(device.as_deref(), iDevNum) else {
         return false;
     };
-    let cb = ctx.memory.read::<u32>(lpDisplayDevice);
+    let Some(cb) = crate::guest::user_bytes(&ctx.memory, lpDisplayDevice, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+    else {
+        crate::guest::bad_pointer("EnumDisplayDevicesA", lpDisplayDevice);
+        return false;
+    };
     let put = |ctx: &mut Context, at: u32, len: usize, s: &str| {
         let mut bytes = vec![0u8; len];
         for (d, c) in bytes.iter_mut().zip(s.bytes().take(len.saturating_sub(1))) {
@@ -284,8 +290,11 @@ pub fn EnumDisplayDevicesA(
     };
     put(ctx, lpDisplayDevice.wrapping_add(4), 32, name); // DeviceName[32]
     put(ctx, lpDisplayDevice.wrapping_add(36), 128, string); // DeviceString[128]
-    ctx.memory
-        .write::<u32>(lpDisplayDevice.wrapping_add(164), flags);
+    let _ = crate::guest::write_user(
+        &mut ctx.memory,
+        lpDisplayDevice.wrapping_add(164),
+        &flags.to_le_bytes(),
+    );
     if cb >= 168 + 128 {
         crate::faked::faked!(
             "user32",

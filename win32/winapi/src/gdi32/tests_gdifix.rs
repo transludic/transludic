@@ -101,6 +101,46 @@ fn delete_object_frees_bitmap_pixels() {
     );
 }
 
+/// Review of issue 1007: a new bitmap is black (Wine: dlls/win32u/bitmap.c NtGdiCreateBitmap
+/// callocs its bits), even in the heap block a deleted, painted one of the same size had.
+#[test]
+fn new_bitmap_after_delete_is_black() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::new_bitmap_after_delete_is_black"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let pixels = |h: gdi32::HBITMAP| match gdi32::lock().objects.get(h) {
+                Some(gdi32::Object::Bitmap(b)) => b.pixels,
+                _ => panic!("not a bitmap"),
+            };
+            for make in 0..2 {
+                let create = |ctx: &mut Context| {
+                    if make == 0 {
+                        gdi32::CreateBitmap(ctx, 8, 8, 1, 32, 0)
+                    } else {
+                        gdi32::CreateCompatibleBitmap(ctx, gdi32::HDC::null(), 8, 8)
+                    }
+                };
+                let a = create(ctx);
+                let at = pixels(a);
+                assert!(crate::guest::fill(&mut ctx.memory, at, 8 * 8 * 4, 0xff));
+                assert!(gdi32::DeleteObject(ctx, a));
+                let b = create(ctx);
+                let bt = pixels(b);
+                let bits = crate::guest::bytes(&ctx.memory, bt, 8 * 8 * 4)
+                    .unwrap()
+                    .to_vec();
+                assert!(
+                    bits.iter().all(|&x| x == 0),
+                    "bitmap {make} at {bt:#x} (was {at:#x}) isn't black"
+                );
+                assert!(gdi32::DeleteObject(ctx, b));
+            }
+        },
+    );
+}
+
 /// Issue 1002. Wine: dlls/gdi32/tests/bitmap.c test_CreateBitmap (a new memory DC holds the
 /// stock 1x1 bitmap, which outlives it): CreateCompatibleDC/DeleteDC leaves no object behind.
 #[test]
