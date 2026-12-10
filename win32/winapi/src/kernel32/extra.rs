@@ -1033,7 +1033,11 @@ fn private_profile_int(ctx: &Context, app: u32, key: u32, default: i32, file: &s
         );
         return default;
     }
-    let (app, key) = (ctx.memory.read_str(app), ctx.memory.read_str(key));
+    // (Decoded as the file is: the same code page as GetPrivateProfileStringA's names.)
+    let (app, key) = (
+        ansi_text(&cstr_bytes(ctx, app)),
+        ansi_text(&cstr_bytes(ctx, key)),
+    );
     profile_int(profile_value(file, &app, &key).as_deref(), default)
 }
 
@@ -1250,10 +1254,15 @@ fn private_profile_string(
         Err(()) => default.chars().take(len.saturating_sub(1)).collect(),
     };
     // Back to the ANSI code page (a character it lacks, from a UTF-8 file, is '?').
-    let bytes: Vec<u8> = out
+    let mut bytes: Vec<u8> = out
         .encode_utf16()
         .map(|u| super::nls::unicode_to_cp1252(u).unwrap_or(b'?'))
         .collect();
+    // At most nSize - 1 bytes and the NUL: a character outside the BMP is two UTF-16 units and
+    // so two '?' bytes, which can outgrow the characters counted above. Wine:
+    // dlls/kernel32/profile.c GetPrivateProfileStringA converts with WideCharToMultiByte into
+    // len - 1 bytes (review of 4cb25af6).
+    bytes.truncate(len.saturating_sub(1));
     // Wine: dlls/kernel32/profile.c GetPrivateProfileStringA stores the string (a bad pointer
     // faults: guest::bad_pointer, 0).
     if !crate::guest::write_cstr(&mut ctx.memory, lpReturnedString, &bytes) {
