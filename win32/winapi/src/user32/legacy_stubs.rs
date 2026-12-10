@@ -30,11 +30,6 @@ pub fn InsertMenuItemA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -
     crate::unimplemented_call!("user32!InsertMenuItemA", 0x0u32, a0, a1, a2, a3)
 }
 
-#[win32_derive::dllexport]
-pub fn SetMenuItemBitmaps(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
-    crate::unimplemented_call!("user32!SetMenuItemBitmaps", 0x0u32, a0, a1, a2, a3, a4)
-}
-
 // Wine: dlls/win32u/window.c NtUserSetWindowPlacement (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn SetWindowPlacement(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
