@@ -690,7 +690,19 @@ fn ctime_s(ctx: &mut Context, out: u32, len: u32, t: Option<i64>) -> i32 {
 /// GetLocalTime gives them; not the C runtime's TZ).
 fn clock_text(date: bool) -> [u8; 8] {
     let (t, offset) = now();
-    let [sec, min, hour, mday, mon, year, ..] = fields(t.saturating_add(offset), false);
+    text_of(t.saturating_add(offset), date)
+}
+
+/// "mm/dd/yy" or "hh:mm:ss" with its NUL for `t`, seconds since 1970 already shifted for local
+/// time: two digits each, the year's last two.
+pub(super) fn date_time_text(t: i64, date: bool) -> Vec<u8> {
+    let mut v = text_of(t, date).to_vec();
+    v.push(0);
+    v
+}
+
+fn text_of(t: i64, date: bool) -> [u8; 8] {
+    let [sec, min, hour, mday, mon, year, ..] = fields(t, false);
     let two = |v: i32| {
         [
             b'0'.wrapping_add(v.wrapping_div(10).rem_euclid(10) as u8),
@@ -710,15 +722,24 @@ fn clock_text(date: bool) -> [u8; 8] {
     [a[0], a[1], sep, b[0], b[1], sep, c[0], c[1]]
 }
 
+/// The text and its NUL into `at` (bytes, or UTF-16 units when `wide`); a buffer outside guest
+/// memory is reported, not a fault here.
 fn put_clock_text(ctx: &mut Context, at: u32, date: bool, wide: bool) {
     let text = clock_text(date);
-    for (i, &b) in text.iter().chain(std::iter::once(&0)).enumerate() {
-        if wide {
-            ctx.memory
-                .write::<u16>(at.wrapping_add((i as u32).wrapping_mul(2)), u16::from(b));
-        } else {
-            ctx.memory.write::<u8>(at.wrapping_add(i as u32), b);
-        }
+    let units = text.iter().chain(std::iter::once(&0));
+    let bytes: Vec<u8> = if wide {
+        units.flat_map(|&b| u16::from(b).to_le_bytes()).collect()
+    } else {
+        units.copied().collect()
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, at, &bytes) {
+        let what = match (date, wide) {
+            (true, false) => "_strdate",
+            (false, false) => "_strtime",
+            (true, true) => "_wstrdate",
+            (false, true) => "_wstrtime",
+        };
+        crate::guest::bad_pointer(what, at);
     }
 }
 
@@ -727,6 +748,7 @@ fn put_clock_text(ctx: &mut Context, at: u32, date: bool, wide: bool) {
 // provenance: wine-informed dlls/msvcrt/time.c _strdate _strtime _wstrdate _wstrtime
 // Wine: dlls/msvcrt/time.c _strdate (GetLocalTime's month, day, two-digit year), _strtime,
 // _wstrdate (GetDateFormatW "MM'/'dd'/'yy"), _wstrtime ("HH':'mm':'ss").
+// Microsoft's d3dx9_27 imports _strdate and _strtime.
 #[win32_derive::dllexport(cdecl)]
 pub fn _strdate(ctx: &mut Context, buf: u32) -> u32 {
     put_clock_text(ctx, buf, true, false);
@@ -927,46 +949,4 @@ pub fn _wctime(ctx: &mut Context, t: u32) -> u32 {
     ctx.memory
         .write::<u16>(buf.wrapping_add((n as u32).wrapping_mul(2)), 0);
     buf
-}
-
-/// "mm/dd/yy" or "hh:mm:ss" (with its NUL) for `t`, seconds since 1970 already shifted for
-/// local time: two digits each, the year's last two.
-pub(super) fn date_time_text(t: i64, date: bool) -> Vec<u8> {
-    let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
-    let text = if date {
-        let (y, m, d) = civil(days);
-        format!("{m:02}/{d:02}/{:02}\0", y.rem_euclid(100))
-    } else {
-        format!(
-            "{:02}:{:02}:{:02}\0",
-            secs.div_euclid(3600),
-            secs.div_euclid(60).rem_euclid(60),
-            secs.rem_euclid(60)
-        )
-    };
-    text.into_bytes()
-}
-
-fn write_now(ctx: &mut Context, buf: u32, date: bool) -> u32 {
-    let (t, offset) = now();
-    let text = date_time_text(t.saturating_add(offset), date);
-    if !crate::guest::write_bytes(&mut ctx.memory, buf, &text) {
-        crate::guest::bad_pointer(if date { "_strdate" } else { "_strtime" }, buf);
-    }
-    buf
-}
-
-/// _strdate: today's local date as "mm/dd/yy" into a 9-byte buffer, which it returns.
-// Wine: dlls/msvcrt/time.c _strdate (GetLocalTime's month, day and year % 100). Microsoft's
-// d3dx9_27 imports it.
-#[win32_derive::dllexport(cdecl)]
-pub fn _strdate(ctx: &mut Context, date: u32) -> u32 {
-    write_now(ctx, date, true)
-}
-
-/// _strtime: the local time as "hh:mm:ss" (24-hour) into a 9-byte buffer, which it returns.
-// Wine: dlls/msvcrt/time.c _strtime (GetLocalTime's hour, minute and second).
-#[win32_derive::dllexport(cdecl)]
-pub fn _strtime(ctx: &mut Context, time: u32) -> u32 {
-    write_now(ctx, time, false)
 }
