@@ -37,11 +37,10 @@ mod d3d;
 mod ddraw;
 #[cfg(test)]
 mod edge_tests;
-mod flip_attach;
 #[cfg(test)]
 mod tests_device_target;
 #[cfg(test)]
-mod tests_flip_attach;
+mod tests_v1_attach;
 
 pub use d3d::*;
 pub use ddraw::*;
@@ -66,14 +65,6 @@ pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
 pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
 /// DDERR_CANNOTATTACHSURFACE (MAKE_DDHRESULT(10), include/ddraw.h).
 pub const DDERR_CANNOTATTACHSURFACE: u32 = 0x8876_000a;
-/// MAKE_DDHRESULT(20) (include/ddraw.h).
-pub const DDERR_CANNOTDETACHSURFACE: u32 = 0x8876_0014;
-/// MAKE_DDHRESULT(225) (include/ddraw.h).
-pub const DDERR_NOEXCLUSIVEMODE: u32 = 0x8876_00e1;
-/// MAKE_DDHRESULT(410) (include/ddraw.h).
-pub const DDERR_SURFACEALREADYATTACHED: u32 = 0x8876_019a;
-/// MAKE_DDHRESULT(460) (include/ddraw.h).
-pub const DDERR_SURFACENOTATTACHED: u32 = 0x8876_01cc;
 pub const DDERR_NOTLOCKED: u32 = 0x8876_0248;
 /// MAKE_DDHRESULT(585) (Wine: include/ddraw.h).
 pub const DDERR_CANTCREATEDC: u32 = 0x8876_0249;
@@ -182,12 +173,6 @@ pub struct Surf {
     /// The interfaces it was handed out as (IFACE_V1, IFACE_V4): this one object serves both,
     /// and their GetCaps differ in size (see IDirectDrawSurface4::GetCaps).
     pub ifaces: u8,
-    /// Created by IDirectDraw::CreateSurface (Wine: ddraw_surface's version 1): such a surface
-    /// attached by AddAttachedSurface joins a flip chain (surface_attachable_for_flip).
-    pub created_v1: bool,
-    /// In a flip chain built by AddAttachedSurface: its caps before (without
-    /// DDSCAPS_FRONTBUFFER), given back on detach (Wine: attach_saved_caps).
-    pub flip_saved: Option<u32>,
 }
 
 /// Surf::ifaces: handed out as an IDirectDrawSurface (DDSCAPS, 4 bytes).
@@ -246,8 +231,6 @@ pub struct State {
     /// DirectDraw object; 0 until made), and the references held on each.
     pub ddraw1: u32,
     pub ddraw4: u32,
-    /// The last SetCooperativeLevel's flags (Wine: ddraw->cooperative_level).
-    pub coop_level: u32,
     pub d3d3: u32,
     pub device: u32,
     /// The surface interface the device renders to, holding a reference on it (Wine:
@@ -839,7 +822,6 @@ pub fn surface_release(ctx: &mut Context, this: u32) -> u32 {
         return s.refs;
     }
     drop(st);
-    flip_attach::detach_all(ctx, root);
     free_surface(ctx, root);
     0
 }

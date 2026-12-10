@@ -292,17 +292,12 @@ pub mod IDirectDraw {
         _outer: u32,
     ) -> u32 {
         note("IDirectDraw::CreateSurface");
-        // Wine: dlls/ddraw/ddraw.c ddraw1_CreateSurface (a version 1 surface: ddraw_surface_create
-        // with version 1, which surface_attachable_for_flip checks).
         // The surface's interface is IDirectDrawSurface4's (IDirectDrawSurface's first methods
         // are the same; its Lock/GetSurfaceDesc take a DDSURFACEDESC, told apart by dwSize; its
         // GetCaps a DDSCAPS, told apart by note_iface).
         match create_surface(ctx, surface_desc) {
             Ok(s) => {
                 note_iface(s, IFACE_V1);
-                if let Some(x) = lock().surfaces.get_mut(&s) {
-                    x.created_v1 = true;
-                }
                 out_ptr(ctx, surface, s);
                 DD_OK
             }
@@ -440,9 +435,6 @@ pub mod IDirectDraw {
     pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw::SetCooperativeLevel");
         log::info!("d3d6: SetCooperativeLevel({hWnd:#x}, {dwFlags:#x})");
-        // Wine: dlls/ddraw/ddraw.c ddraw_set_cooperative_level (ddraw->cooperative_level, which
-        // AddAttachedSurface's flip-chain check reads).
-        lock().coop_level = dwFlags;
         DD_OK
     }
 
@@ -745,9 +737,6 @@ pub mod IDirectDraw4 {
     pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw4::SetCooperativeLevel");
         log::info!("d3d6: SetCooperativeLevel({hWnd:#x}, {dwFlags:#x})");
-        // Wine: dlls/ddraw/ddraw.c ddraw_set_cooperative_level (ddraw->cooperative_level, which
-        // AddAttachedSurface's flip-chain check reads).
-        lock().coop_level = dwFlags;
         DD_OK
     }
 
@@ -1031,8 +1020,25 @@ pub mod IDirectDrawSurface4 {
             );
             return DDERR_CANNOTATTACHSURFACE;
         }
-        if let Err(e) = flip_attach::attach(this, a) {
-            return e;
+        // Wine: surface.c ddraw_surface_attach_surface: two IDirectDraw (version 1) surfaces,
+        // neither part of a complex surface nor a Z buffer, texture or overlay
+        // (surface_attachable_for_flip), become a flip chain: FLIP|FRONTBUFFER on `this`,
+        // FLIP|BACKBUFFER on the attachment. Ours attaches them (DD_OK, as Wine) without those
+        // caps or Flip across them (issue 1226).
+        let v1_flip = |x: &Surf| {
+            x.ifaces & IFACE_V1 != 0
+                && x.root == 0
+                && x.caps & (DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE | DDSCAPS_OVERLAY) == 0
+        };
+        if let (Some(s), Some(x)) = (surf(this), surf(a))
+            && v1_flip(&s)
+            && v1_flip(&x)
+        {
+            crate::faked::faked!(
+                kind: "differs",
+                "d3d6",
+                "AddAttachedSurface of IDirectDraw (v1) surfaces: attached without the flip-chain caps Wine sets (FLIP|FRONTBUFFER, FLIP|BACKBUFFER) (issue 1226)"
+            );
         }
         let added = {
             let mut st = lock();
@@ -1155,9 +1161,6 @@ pub mod IDirectDrawSurface4 {
         // Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface (a Z buffer detached from
         // the device's target stops being its depth buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
-        if let Err(e) = flip_attach::detach_check(this, a) {
-            return e;
-        }
         let removed = {
             let mut st = lock();
             match st.surfaces.get_mut(&this) {
@@ -1171,7 +1174,6 @@ pub mod IDirectDrawSurface4 {
         if !removed {
             return DDERR_NOTFOUND;
         }
-        flip_attach::detach(this, a);
         let aobj = surf(a).map_or(0, |x| x.obj);
         {
             let mut st = d3d9::lock();
