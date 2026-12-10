@@ -10,4 +10,3 @@ found_by = "review"
 status = "tainted"
 replaced_by = {}
 note = "moved out of dsound.rs (was marked wine-informed; review found it a near translation)"
-pending = "jksw6-fixes"

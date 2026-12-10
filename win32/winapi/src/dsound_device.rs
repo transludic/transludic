@@ -116,20 +116,17 @@ pub(crate) fn add_ref(obj: u32) -> u32 {
 /// object.
 pub(crate) fn release(obj: u32) -> u32 {
     let mut all = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(i) = all
-        .iter()
-        .position(|d| d.obj == obj || (d.unk != 0 && d.unk == obj))
+    let Some(d) = all
+        .iter_mut()
+        .find(|d| d.obj == obj || (d.unk != 0 && d.unk == obj))
     else {
         return 0;
     };
-    let d = &mut all[i];
     let is_unk = d.unk == obj && d.obj != obj;
     let r = if is_unk { &mut d.unk_refs } else { &mut d.refs };
     *r = r.saturating_sub(1);
     let left = *r;
-    if d.refs == 0 && d.unk_refs == 0 {
-        all.swap_remove(i);
-    }
+    all.retain(|d| d.refs != 0 || d.unk_refs != 0);
     left
 }
 
