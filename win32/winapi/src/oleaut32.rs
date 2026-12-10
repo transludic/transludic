@@ -24,10 +24,11 @@ pub fn ordinal6(ctx: &mut Context, bstr: u32) -> u32 {
     0
 }
 
-/// A BSTR of `len` bytes on the process heap: the length prefix, the bytes (`body`, else
-/// zeros) and two zero bytes after them, at least up to the next whole character. NULL when
-/// it can't be allocated or written.
-fn alloc_bstr(ctx: &mut Context, len: u32, body: Option<&[u8]>) -> u32 {
+/// A BSTR of `len` bytes on the process heap: the length prefix, then the `len` bytes at guest
+/// address `src` (zeros for 0), then zeros up to and including the character after the last
+/// whole or half one. The block is allocated first, the bytes copied guest to guest; NULL
+/// when it can't be allocated or the source isn't all readable (the block freed again).
+fn alloc_bstr(ctx: &mut Context, len: u32, src: u32) -> u32 {
     // The prefix, the bytes, a terminating character after the last whole or half one.
     let Some(total) = len.checked_add(7) else {
         return 0;
@@ -38,17 +39,21 @@ fn alloc_bstr(ctx: &mut Context, len: u32, body: Option<&[u8]>) -> u32 {
     else {
         return 0;
     };
-    let mut data = Vec::with_capacity(total as usize);
-    data.extend_from_slice(&len.to_le_bytes());
-    match body {
-        Some(b) => data.extend_from_slice(b),
-        None => data.resize(4usize.saturating_add(len as usize), 0),
-    }
-    data.resize(total as usize, 0);
-    if !crate::guest::write_bytes(&mut ctx.memory, p, &data) {
+    let body = p.saturating_add(4);
+    let ok = crate::guest::write_bytes(&mut ctx.memory, p, &len.to_le_bytes())
+        && if src != 0 {
+            crate::guest::copy(&mut ctx.memory, body, src, len as usize)
+        } else {
+            crate::guest::fill(&mut ctx.memory, body, len as usize, 0)
+        }
+        && crate::guest::fill(&mut ctx.memory, body.saturating_add(len), 3, 0);
+    if !ok {
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, p);
         return 0;
     }
-    p.saturating_add(4)
+    body
 }
 
 /// SysAllocString (ordinal 2): NULL for NULL; otherwise a BSTR of the string up to its
@@ -72,11 +77,7 @@ pub fn ordinal2(ctx: &mut Context, psz: u32) -> u32 {
             None => return 0,
         }
     }
-    let len = chars.saturating_mul(2);
-    let Some(body) = crate::guest::bytes(&ctx.memory, psz, len as usize).map(<[u8]>::to_vec) else {
-        return 0;
-    };
-    alloc_bstr(ctx, len, Some(&body))
+    alloc_bstr(ctx, chars.saturating_mul(2), psz)
 }
 
 /// SysStringByteLen (ordinal 149): the length prefix (bytes), 0 for NULL.
@@ -106,15 +107,7 @@ pub fn ordinal150(ctx: &mut Context, psz: u32, len: u32) -> u32 {
     if len >= u32::MAX.wrapping_sub(6) || len > 0x7fff_fff0 {
         return 0;
     }
-    let body = if psz != 0 {
-        match crate::guest::bytes(&ctx.memory, psz, len as usize) {
-            Some(b) => Some(b.to_vec()),
-            None => return 0,
-        }
-    } else {
-        None
-    };
-    alloc_bstr(ctx, len, body.as_deref())
+    alloc_bstr(ctx, len, psz)
 }
 
 /// GetErrorInfo (ordinal 200, ole32's): a reserved value other than 0 or a NULL out pointer is
@@ -175,28 +168,7 @@ pub fn ordinal4(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
     let Some(bytes) = ui.checked_mul(2).filter(|&b| b <= 0x7fff_fff0) else {
         return 0;
     };
-    // The source must be readable before anything is allocated.
-    let src = if strIn != 0 {
-        match crate::guest::bytes(&ctx.memory, strIn, bytes as usize) {
-            Some(b) => Some(b.to_vec()),
-            None => return 0,
-        }
-    } else {
-        None
-    };
-    let p = crate::kernel32::lock()
-        .process_heap
-        .alloc(&mut ctx.memory, bytes.saturating_add(6));
-    if p == 0 {
-        return 0;
-    }
-    ctx.memory.write::<u32>(p, bytes);
-    let mut body = src.unwrap_or_else(|| vec![0; bytes as usize]);
-    body.extend_from_slice(&[0, 0]);
-    if !crate::guest::write_bytes(&mut ctx.memory, p.saturating_add(4), &body) {
-        return 0;
-    }
-    p.saturating_add(4)
+    alloc_bstr(ctx, bytes, strIn)
 }
 
 /// VariantChangeType (ordinal 12): no conversions (DISP_E_TYPEMISMATCH). id Tech 4's WMI query

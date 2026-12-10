@@ -204,3 +204,101 @@ fn get_dibits_query_then_bitfields_as_wine() {
         },
     );
 }
+
+/// Rows are padded with zeros to the destination's stride (Wine: dlls/win32u/dibdrv/
+/// primitives.c convert_to_888's and convert_to_8888's pad_size, the destination width or
+/// stride less the pixels copied): a 1-wide 24-bit row (3 bytes, stride 4), and a header wider
+/// than the bitmap. A header far wider than memory fails (0) instead of building its rows on
+/// the host; bits that aren't in guest memory are refused (0, faked).
+#[test]
+fn get_dibits_pads_rows_as_wine() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::get_dibits_pads_rows_as_wine"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+
+            // 1x2 24 bpp, bottom-up: rows (B, G, R) 1,2,3 then 4,5,6 as stored.
+            header(ctx, BI, 1, 2, 24, 0);
+            let hbm = gdi32::CreateDIBSection(ctx, dc, Ptr::new(BI), 0, Ptr::new(BITS_OUT), 0, 0);
+            let bits = ctx.memory.read::<u32>(BITS_OUT);
+            ctx.memory
+                .write::<[u8; 8]>(bits, [1, 2, 3, 0x77, 4, 5, 6, 0x77]);
+            header(ctx, INFO, 1, 2, 24, 0);
+            assert!(crate::guest::fill(&mut ctx.memory, DATA, 16, 0xaa));
+            assert_eq!(GetDIBits(ctx, dc, hbm, 0, 2, DATA, INFO, 0), 2);
+            assert_eq!(
+                ctx.memory.read::<[u8; 9]>(DATA),
+                [1, 2, 3, 0, 4, 5, 6, 0, 0xaa]
+            );
+
+            // 2x1 32 bpp read into a 3-wide header: the third pixel zeroed.
+            header(ctx, BI, 2, 1, 32, 0);
+            let hbm = gdi32::CreateDIBSection(ctx, dc, Ptr::new(BI), 0, Ptr::new(BITS_OUT), 0, 0);
+            let bits = ctx.memory.read::<u32>(BITS_OUT);
+            ctx.memory.write::<[u32; 2]>(bits, [0x11, 0x22]);
+            header(ctx, INFO, 3, 1, 32, 0);
+            assert!(crate::guest::fill(&mut ctx.memory, DATA, 16, 0xaa));
+            assert_eq!(GetDIBits(ctx, dc, hbm, 0, 1, DATA, INFO, 0), 1);
+            assert_eq!(
+                ctx.memory.read::<[u32; 4]>(DATA),
+                [0x11, 0x22, 0, 0xaaaa_aaaa]
+            );
+
+            // A header 0x7fffffff wide (a row past the bitmap, and the bitmap's own): 0.
+            for height in [16, 1] {
+                header(ctx, INFO, i32::MAX, height, 32, 0);
+                assert_eq!(GetDIBits(ctx, dc, hbm, 0, 1, DATA, INFO, 0), 0);
+            }
+
+            // A bitmap whose bits run past the guest memory: 0.
+            let end = ctx.memory.bytes.len() as u32;
+            let (bad, _) = gdi32::lock()
+                .new_bitmap_handle(crate::bitmap_format::Bitmap::new_simple(4, 4, end - 16));
+            header(ctx, INFO, 4, 4, 32, 0);
+            assert_eq!(GetDIBits(ctx, dc, bad, 0, 4, DATA, INFO, 0), 0);
+        },
+    );
+}
+
+/// A 32-bit BI_BITFIELDS DIB section keeps its own masks (red 0xff, green 0xff00, blue
+/// 0xff0000): ported from Wine's tests/bitmap.c test_GetDIBits_BI_BITFIELDS (the query leaves
+/// the masks alone; a read returns the section's masks and sets biSizeImage). Its pixel comes
+/// back as stored (Wine's convert_to_8888 copies a source of the same format).
+#[test]
+fn get_dibits_bitfields_section_masks_as_wine() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::get_dibits_bitfields_section_masks_as_wine"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            header(ctx, BI, 1, 1, 32, 3);
+            ctx.memory
+                .write::<[u32; 3]>(BI + 40, [0x0000ff, 0x00ff00, 0xff0000]);
+            let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let hbm = gdi32::CreateDIBSection(ctx, dc, Ptr::new(BI), 0, Ptr::new(BITS_OUT), 0, 0);
+            assert!(!hbm.is_null());
+            let bits = ctx.memory.read::<u32>(BITS_OUT);
+            ctx.memory.write::<u32>(bits, 0x0012_3456);
+
+            assert!(crate::guest::fill(&mut ctx.memory, INFO, 40 + 1024, 0));
+            ctx.memory.write::<u32>(INFO, 40);
+            assert_eq!(GetDIBits(ctx, dc, hbm, 0, 0, 0, INFO, 0), 1);
+            assert_eq!(ctx.memory.read::<u32>(INFO + 16), 3);
+            assert_eq!(ctx.memory.read::<[u32; 3]>(INFO + 40), [0; 3]);
+
+            ctx.memory.write::<u32>(INFO + 20, 0xdeadbeef);
+            assert_eq!(GetDIBits(ctx, dc, hbm, 0, 1, DATA, INFO, 0), 1);
+            assert_eq!(
+                ctx.memory.read::<[u32; 3]>(INFO + 40),
+                [0x0000ff, 0x00ff00, 0xff0000]
+            );
+            assert_ne!(ctx.memory.read::<u32>(INFO + 20), 0xdeadbeef);
+            assert_eq!(ctx.memory.read::<u32>(DATA), 0x0012_3456);
+        },
+    );
+}

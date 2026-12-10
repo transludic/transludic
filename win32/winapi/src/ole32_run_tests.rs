@@ -136,3 +136,42 @@ fn ole_run_as_wine() {
         assert_eq!(OleRun(&mut ctx, 0), 0x8007_0057);
     });
 }
+
+/// A ProgID is looked up under HKEY_CLASSES_ROOT\<progid>\CLSID (Wine's compobj.c
+/// test_CLSIDFromProgID: CLSIDFromString("StdFont") is S_OK and CLSID_StdFont, with StdFont
+/// registered as Wine registers it); an unregistered one is CO_E_CLASSSTRING, zeroed
+/// (test_CLSIDFromString's NULL-CLSID result for a string without a brace).
+#[test]
+fn clsid_from_string_progid_as_wine() {
+    in_own_process(
+        concat!(module_path!(), "::clsid_from_string_progid_as_wine"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let value = [STDFONT.as_bytes(), b"\0"].concat();
+            assert_eq!(
+                crate::advapi32::create_and_set(0x8000_0000, "StdFont\\CLSID", "", 1, value),
+                0
+            );
+            let progid: Vec<u16> = "StdFont".encode_utf16().collect();
+            assert_eq!(clsid(ctx, Some(&progid), 0xcc), (0, CLSID_STDFONT));
+            let missing: Vec<u16> = "NonExistent".encode_utf16().collect();
+            assert_eq!(clsid(ctx, Some(&missing), 0xcc), (0x8004_01f3, [0; 16]));
+        },
+    );
+}
+
+/// An object whose QueryInterface slot isn't code (NULL, or an address no code is at): no
+/// call is made and OleRun fails (E_INVALIDARG) instead of panicking.
+#[test]
+fn ole_run_bad_vtable() {
+    in_own_process(concat!(module_path!(), "::ole_run_bad_vtable"), || {
+        let mut ctx = context();
+        let seen = object(&mut ctx, true);
+        for slot in [0, 0x1234] {
+            ctx.memory.write::<u32>(VTBL, slot);
+            assert_eq!(OleRun(&mut ctx, OBJ), 0x8007_0057);
+        }
+        assert!(seen.borrow().is_empty());
+    });
+}

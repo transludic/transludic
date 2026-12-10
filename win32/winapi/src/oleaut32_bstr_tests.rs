@@ -101,3 +101,22 @@ fn get_error_info_as_wine() {
     assert_eq!(ordinal200(&mut ctx, 0xdeadbeef, 0x2000), 0x8007_0057);
     assert_eq!(ordinal200(&mut ctx, 0, 0), 0x8007_0057);
 }
+
+/// The block is allocated before anything is copied: a length the heap can't give is NULL
+/// with no host copy made, and a source that isn't all readable is NULL (the block given back);
+/// a NULL source is zeros. (Our ordering: Windows/Wine fault on an unreadable source.)
+#[test]
+fn bstr_alloc_before_copy() {
+    in_own_process(concat!(module_path!(), "::bstr_alloc_before_copy"), || {
+        let mut ctx = setup();
+        let end = ctx.memory.bytes.len() as u32;
+        assert_eq!(ordinal150(&mut ctx, 0, 0x7fff_fff0), 0);
+        assert_eq!(ordinal4(&mut ctx, 0, 0x3fff_fff8), 0);
+        assert_eq!(ordinal150(&mut ctx, end - 2, 8), 0);
+        assert_eq!(ordinal4(&mut ctx, end - 2, 4), 0);
+        let s = ordinal150(&mut ctx, 0, 8);
+        assert_ne!(s, 0);
+        assert_eq!(ordinal149(&mut ctx, s), 8);
+        assert_eq!(ctx.memory.read::<[u8; 11]>(s), [0; 11]);
+    });
+}
