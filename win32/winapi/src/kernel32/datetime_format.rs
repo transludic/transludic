@@ -65,9 +65,9 @@ fn normalize_date(t: SystemTime) -> Option<SystemTime> {
     // (y >= 1601 and d <= 31: no overflow; checked all the same.)
     let yy = if m < 3 { y.checked_sub(1)? } else { y };
     let dow = yy
-        .checked_add(yy / 4)?
-        .checked_sub(yy / 100)?
-        .checked_add(yy / 400)?
+        .checked_add(yy.checked_div(4)?)?
+        .checked_sub(yy.checked_div(100)?)?
+        .checked_add(yy.checked_div(400)?)?
         .checked_add(*offs.get(mi)?)?
         .checked_add(d)?
         % 7;
