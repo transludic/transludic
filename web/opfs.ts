@@ -1382,19 +1382,37 @@ export class ProgramFiles {
       const handle = await at.getFileHandle(name, { create: true });
       if (!("createWritable" in handle)) {
         const sync = await (handle as any).createSyncAccessHandle();
+        // Never truncate first (issue 957): a full disk would leave the previous save empty. Grow
+        // to the new length first (only that needs space, and the old bytes stay as they were),
+        // then overwrite, then cut a longer old file down; on any failure, back to the old
+        // length. (Awaited: Safari before 16.4 has getSize, truncate, flush and close return
+        // promises.)
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        let old: number | undefined;
         try {
-          sync.truncate(0);
-          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+          old = (await sync.getSize()) as number;
+          if (bytes.length > old) await sync.truncate(bytes.length);
           if (sync.write(bytes, { at: 0 }) !== bytes.length) throw new Error("short write");
-          sync.flush();
+          if (bytes.length < old) await sync.truncate(bytes.length);
+          await sync.flush();
+        } catch (e) {
+          if (old !== undefined) await Promise.resolve().then(() => sync.truncate(old)).catch(() => {});
+          throw e;
         } finally {
-          sync.close();
+          // (A close that fails after a good write doesn't make it a failed save.)
+          await Promise.resolve().then(() => sync.close()).catch(() => {});
         }
         return true;
       }
       const writable = await handle.createWritable();
-      await writable.write(data as BufferSource);
-      await writable.close();
+      try {
+        await writable.write(data as BufferSource);
+        await writable.close();
+      } catch (e) {
+        // (An aborted writable leaves the file as it was.)
+        await writable.abort().catch(() => {});
+        throw e;
+      }
       return true;
     } catch (e) {
       console.error(`couldn't store ${path}: ${e}`);

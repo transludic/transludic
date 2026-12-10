@@ -19,8 +19,39 @@ class FileH {
   async createWritable() {
     let buf = new Uint8Array(0);
     return {
-      write: async (d) => { buf = new Uint8Array(d instanceof ArrayBuffer ? d : d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength)); },
+      write: async (d) => {
+        if (fs.failWrite) throw Object.assign(new Error("quota"), { name: "QuotaExceededError" });
+        buf = new Uint8Array(d instanceof ArrayBuffer ? d : d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength)); },
       close: async () => { await sleep(fs.writeDelay); fs.writes++; this.data = buf; },
+      abort: async () => { fs.aborts++; },
+    };
+  }
+}
+/** A file as Safari before 26 has it: no createWritable, only a sync access handle; a full disk
+ * (fs.quota bytes) fails a truncate that grows the file and shortens a write past it. */
+class SyncFileH {
+  kind = "file";
+  constructor(name) { this.name = name; this.data = new Uint8Array(0); }
+  async getFile() { return new File([this.data], this.name); }
+  async createSyncAccessHandle() {
+    const f = this;
+    const resize = (n) => { const d = new Uint8Array(n); d.set(f.data.subarray(0, n)); f.data = d; };
+    // (Safari before 16.4: getSize, truncate, flush and close return promises.)
+    const later = (f) => (fs.syncPromises ? (...a) => new Promise((ok) => ok(f(...a))) : f);
+    return {
+      getSize: later(() => f.data.length),
+      truncate: later((n) => {
+        if (n > fs.quota) throw Object.assign(new Error("quota"), { name: "QuotaExceededError" });
+        resize(n);
+      }),
+      write(bytes, { at = 0 } = {}) {
+        const n = fs.shortWrite ? 0 : Math.max(0, Math.min(bytes.length, fs.quota - at));
+        if (at + n > f.data.length) resize(at + n);
+        f.data.set(bytes.subarray(0, n), at);
+        return n;
+      },
+      flush: later(() => {}),
+      close: later(() => {}),
     };
   }
 }
@@ -39,7 +70,7 @@ class DirH {
     let f = this.items.get(name);
     if (!f) {
       if (!o.create) throw Object.assign(new Error("not found"), { name: "NotFoundError" });
-      this.items.set(name, (f = new FileH(name)));
+      this.items.set(name, (f = fs.syncOnly ? new SyncFileH(name) : new FileH(name)));
     }
     return f;
   }
@@ -48,7 +79,7 @@ class DirH {
   }
   async *entries() { for (const e of [...this.items]) yield e; }
 }
-const fs = { root: new DirH(""), getFileDelay: 0, writeDelay: 0, writes: 0 };
+const fs = { root: new DirH(""), getFileDelay: 0, writeDelay: 0, writes: 0, syncOnly: false, quota: Infinity, failWrite: false, aborts: 0 };
 globalThis.FileSystemFileHandle = FileH;
 Object.defineProperty(globalThis, "navigator", {
   value: { storage: { getDirectory: async () => fs.root, estimate: async () => ({ quota: 1e12, usage: 0 }) } },
@@ -137,6 +168,7 @@ function reset() {
   fs.getFileDelay = 0;
   fs.writeDelay = 0;
   fs.writes = 0;
+  Object.assign(fs, { syncOnly: false, syncPromises: false, shortWrite: false, quota: Infinity, failWrite: false, aborts: 0 });
   Object.assign(server, { ignoreRange: false, offline: false, log: [], headerDelay: 0 });
   server.faults.clear();
   server.slow.clear();
@@ -353,6 +385,43 @@ await test("a server ignoring Range: a chunk read while its whole answer comes w
   assert(await read(files, "big.u", 20 * CHUNK + 1, 100), "a later chunk");
   assert(await first, "the first read");
   assert(files.stats.fetched === 8 << 20, `${files.stats.fetched >> 20} MB read`);
+});
+
+// Issue 957: Safari's sync-handle path truncated the old save before writing the new one.
+for (const promises of [false, true]) await test(`a save that fails for space (Safari's sync handle${promises ? ", methods returning promises" : ""}) leaves the previous save as it was`, async () => {
+  reset();
+  game({ "game.dat": 1000 });
+  fs.syncOnly = true;
+  fs.syncPromises = promises;
+  const files = await open();
+  const save = (n, v) => new Uint8Array(n).fill(v);
+  const saved = async () => (await (await (await fs.root.getDirectoryHandle("game")).getDirectoryHandle("files")).getFileHandle("save.sav")).data;
+  assert(await files.write("save.sav", save(3000, 1)), "first save");
+  fs.quota = 4000;
+  assert(!(await files.write("save.sav", save(5000, 2))), "a save that doesn't fit fails");
+  let d = await saved();
+  assert(d.length === 3000 && d.every((v) => v === 1), `the previous save is kept (${d.length} bytes, [0]=${d[0]})`);
+  assert(await files.write("save.sav", save(1000, 3)), "a shorter save");
+  d = await saved();
+  assert(d.length === 1000 && d.every((v) => v === 3), `a shorter save replaces it whole (${d.length} bytes)`);
+  fs.shortWrite = true;
+  assert(!(await files.write("save.sav", save(1500, 5))), "a write that comes short fails");
+  fs.shortWrite = false;
+  d = await saved();
+  assert(d.length === 1000 && d.every((v) => v === 3), `after a short write, the old length (${d.length} bytes)`);
+  assert(await files.write("save.sav", save(3500, 4)), "a longer save that fits");
+  d = await saved();
+  assert(d.length === 3500 && d.every((v) => v === 4), `a longer save (${d.length} bytes)`);
+});
+
+await test("a save whose writable fails is aborted (the file stays as it was)", async () => {
+  reset();
+  game({ "game.dat": 1000 });
+  const files = await open();
+  assert(await files.write("save.sav", new Uint8Array(100).fill(1)), "first save");
+  fs.failWrite = true;
+  assert(!(await files.write("save.sav", new Uint8Array(200).fill(2))), "a failing save");
+  assert(fs.aborts === 1, `writable aborted ${fs.aborts} times`);
 });
 
 await test("an index row with a URL of its own (a shared file) is fetched from there", async () => {
