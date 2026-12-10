@@ -377,7 +377,14 @@ pub mod IDirectDrawPalette {
         };
         palette.borrow_mut().set(start, count, &src);
         // The screen shows the new colors (palette fades change nothing else).
-        let surfaces: Vec<_> = state().surf.borrow().values().cloned().collect();
+        // Each surface once: the table has it under each of its interfaces (issue 0927).
+        let surfaces: Vec<_> = state()
+            .surf
+            .borrow()
+            .iter()
+            .filter(|(a, s)| **a == s.borrow().addr)
+            .map(|(_, s)| s.clone())
+            .collect();
         for surface in surfaces {
             let mut surface = surface.borrow_mut();
             if surface

@@ -511,20 +511,11 @@ impl Front {
 
     /// Drop cached bind groups that name a view about to go.
     fn forget_view(&mut self, view: H) {
-        let gone: Vec<_> = self
-            .core
-            .bind_groups
-            .keys()
-            .filter(|k| k.1.iter().any(|e| e.0 == view))
-            .cloned()
-            .collect();
-        for k in gone {
-            if let Some(b) = self.core.bind_groups.remove(&k) {
-                if self.core.cur.bg1 == b {
-                    self.core.cur.bg1 = 0;
-                }
-                self.core.emit(Op::Destroy, &[b]);
+        for b in self.core.bind_groups.forget_views(&[view]) {
+            if self.core.cur.bg1 == b {
+                self.core.cur.bg1 = 0;
             }
+            self.core.emit(Op::Destroy, &[b]);
         }
     }
 

@@ -1,15 +1,12 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // default_palette, get_object_bitmaps_as_wine restate Wine's test data (found by the provenance
-// review, issue 628 follow-up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// review, issue 628 follow-up); the rest is this project's.
 // Wine 12.0-rc1 dlls/gdi32/objects.c:
 //   Copyright 1993 Alexandre Julliard
 //   Copyright 2021 Jacek Caban for CodeWeavers
 // Wine 12.0-rc1 dlls/gdi32/tests/bitmap.c:
 //   Copyright 2004 Huw Davies
 //   Copyright 2006 Dmitry Timoshkov
-// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
-// General Public License, version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::sync::Arc;
 
@@ -128,14 +125,35 @@ pub(crate) fn bitmap_object(
     put(&mut v, bitmap.height);
     v.extend_from_slice(&1u16.to_le_bytes());
     v.extend_from_slice(&(bpp as u16).to_le_bytes());
-    let bitfields = bpp == 16 && bitmap.masks != crate::bitmap_format::MASKS_555;
+    // A DirectDraw surface's DC: every 16-bit format is BI_BITFIELDS with its masks (Wine:
+    // dlls/win32u/dib.c NtGdiDdDDICreateDCFromMemory's format table, X1R5G5B5 included;
+    // ddraw1.c test_getdc:11660). A CreateDIBSection one: only masks other than 5-5-5.
+    let bitfields = bpp == 16
+        && (bitmap.foreign_bits || bitmap.masks != crate::bitmap_format::MASKS_555);
     put(&mut v, if bitfields { 3 } else { 0 }); // biCompression: BI_BITFIELDS or BI_RGB
-    // biSizeImage (0 for a DC made over memory: Wine NtGdiDdDDICreateDCFromMemory leaves it)
-    put(&mut v, if bitmap.from_memory { 0 } else { stride.saturating_mul(bitmap.height) });
+    // biSizeImage: a DirectDraw surface's DC (bits it doesn't own) reports 0, as Wine's
+    // ddraw7.c test_getdc (14369) has it; a CreateDIBSection one its bits' size.
+    put(
+        &mut v,
+        if bitmap.foreign_bits {
+            0
+        } else {
+            stride.saturating_mul(bitmap.height)
+        },
+    );
     put(&mut v, 0);
     put(&mut v, 0);
     put(&mut v, bitmap.palette.len() as u32); // biClrUsed
-    put(&mut v, 0);
+    // biClrImportant: a DirectDraw surface's DC has its palette's size there too (Wine:
+    // NtGdiDdDDICreateDCFromMemory, 256 for P8; 0 for the formats test_getdc checks).
+    put(
+        &mut v,
+        if bitmap.foreign_bits {
+            bitmap.palette.len() as u32
+        } else {
+            0
+        },
+    );
     for m in if bitfields { bitmap.masks } else { [0; 3] } {
         put(&mut v, m);
     }
@@ -222,8 +240,9 @@ pub(crate) fn default_bitmap() -> HGDIOBJ {
             pixels: 0,
             bgrx: false,
             masks: crate::bitmap_format::MASKS_555,
+            bitfields: false,
             dib: false,
-            from_memory: false,
+            foreign_bits: false,
         };
         let h = gdi32::lock().new_bitmap_handle(bitmap).0;
         stock().insert(h.to_raw());
@@ -272,7 +291,7 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
     // NtGdiDdDDICreateDCFromMemory bitmap, whose memory_dib_DeleteObject frees only the handle)
     // keeps its pixels; a DIB section's are released (Wine: dlls/win32u/dib.c DIB_DeleteObject).
     let dib_bits = match state.objects.remove(ho) {
-        Some(Object::Bitmap(b)) if b.dib && b.pixels != 0 && !b.from_memory => Some(b.pixels),
+        Some(Object::Bitmap(b)) if b.dib && !b.foreign_bits && b.pixels != 0 => Some(b.pixels),
         _ => None,
     };
     drop(state);
@@ -474,7 +493,7 @@ mod tests {
         u32::from_le_bytes(v[at..at + 4].try_into().unwrap())
     }
 
-    // provenance: wine-data dlls/gdi32/tests/bitmap.c test_dib_info (lines 259-330) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+    // provenance: wine-data dlls/gdi32/tests/bitmap.c test_dib_info (lines 259-330) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Wine's gdi32 bitmap.c test_dib_info: a DIB section's BITMAP has its bits and 4-byte
     /// rows; a DDB's has no bits and 2-byte rows; a DIBSECTION for an 84-byte buffer.
     #[test]

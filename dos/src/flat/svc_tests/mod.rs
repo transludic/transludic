@@ -23,6 +23,7 @@ mod dpmi;
 mod int21;
 mod ports;
 mod real;
+mod retro;
 mod stubs;
 
 /// The payload of `super::exit` in tests: the exit code.

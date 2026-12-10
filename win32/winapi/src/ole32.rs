@@ -129,6 +129,7 @@ pub const CLASSES: &[&str] = &[
     "CLSID_DirectDraw",
     "CLSID_DirectDraw7",
     "CLSID_DirectDrawClipper",
+    "CLSID_ShellLink",
 ];
 
 const CLSID_DIRECTDRAW: u128 = 0xd7b70ee0_4340_11cf_b063_0020afc2cd35;
@@ -159,6 +160,11 @@ pub const CLASS_DLLS: &[(&str, u128, &str)] = &[
     ("CLSID_DirectDraw", CLSID_DIRECTDRAW, "ddraw"),
     ("CLSID_DirectDraw7", CLSID_DIRECTDRAW7, "ddraw"),
     ("CLSID_DirectDrawClipper", CLSID_DIRECTDRAWCLIPPER, "ddraw"),
+    (
+        "CLSID_ShellLink",
+        crate::shelllink::CLSID_SHELLLINK,
+        "shelllink",
+    ),
 ];
 
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
@@ -260,6 +266,15 @@ pub fn CoCreateInstance(
             }
             return hr;
         }
+        // Wine: dlls/shell32/shellole.c InterfaceTable (DllGetClassObject) -> IShellLink_Constructor
+        // provenance: wine-informed dlls/shell32/shelllink.c IShellLink_Constructor
+        crate::shelllink::CLSID_SHELLLINK => match crate::shelllink::create(ctx, pUnkOuter, riid) {
+            Ok(obj) => obj,
+            Err(hr) => {
+                ctx.memory.write::<u32>(ppv, 0);
+                return hr;
+            }
+        },
         _ => {
             // A class registered as an in-process server of one of the program's translated
             // modules (a game's own msxml3, ole32_inproc.rs).
@@ -383,9 +398,258 @@ pub fn CoCreateGuid(ctx: &mut Context, pguid: u32) -> u32 /* HRESULT */ {
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
+const CO_E_CLASSSTRING: u32 = 0x8004_01f3;
+
+/// The value of a hex digit (0-9, a-f, A-F), else None.
+fn hex_digit(c: u16) -> Option<u8> {
+    char::from_u32(u32::from(c))
+        .and_then(|c| c.to_digit(16))
+        .and_then(|d| u8::try_from(d).ok())
+}
+
+/// Parse "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" (exactly that: the terminator right after
+/// the brace) into `guid` (its 16 bytes as stored), field by field in place: a field is zeroed
+/// when its first digit is due and each digit shifted in, so a string that goes wrong leaves
+/// the fields before it whole, the failing one partly parsed and those after it untouched (as
+/// Wine's tests/compobj.c test_CLSIDFromString observes on Windows). `ch(i)` is the string's
+/// character i (None past the readable memory). Text not starting with '{' zeroes the GUID.
+fn parse_guid(ch: &mut dyn FnMut(usize) -> Option<u16>, guid: &mut [u8; 16]) -> bool {
+    if ch(0) != Some(u16::from(b'{')) {
+        *guid = [0; 16];
+        return false;
+    }
+    let dash = Some(u16::from(b'-'));
+    // Data1 (4 bytes at 0), Data2 (2 at 4), Data3 (2 at 6): little-endian numbers, each
+    // followed by a dash.
+    let mut at = 1;
+    for (offset, len) in [(0usize, 4usize), (4, 2), (6, 2)] {
+        let mut v: u32 = 0;
+        let store = |v: u32, guid: &mut [u8; 16]| {
+            for (i, b) in v.to_le_bytes().iter().take(len).enumerate() {
+                if let Some(d) = guid.get_mut(offset.saturating_add(i)) {
+                    *d = *b;
+                }
+            }
+        };
+        store(0, guid);
+        for _ in 0..len.saturating_mul(2) {
+            let Some(d) = ch(at).and_then(hex_digit) else {
+                return false;
+            };
+            v = v.wrapping_shl(4) | u32::from(d);
+            store(v, guid);
+            at = at.saturating_add(1);
+        }
+        if ch(at) != dash {
+            return false;
+        }
+        at = at.saturating_add(1);
+    }
+    // Data4: eight bytes of two digits each, a dash after the second.
+    for i in 0..8usize {
+        if i == 2 {
+            if ch(at) != dash {
+                return false;
+            }
+            at = at.saturating_add(1);
+        }
+        let (Some(hi), Some(lo)) = (
+            ch(at).and_then(hex_digit),
+            ch(at.saturating_add(1)).and_then(hex_digit),
+        ) else {
+            return false;
+        };
+        if let Some(b) = guid.get_mut(i.saturating_add(8)) {
+            *b = hi << 4 | lo;
+        }
+        at = at.saturating_add(2);
+    }
+    ch(at) == Some(u16::from(b'}')) && ch(at.saturating_add(1)) == Some(0)
+}
+
+/// The CLSID registered for a ProgID: <progid>\CLSID's default value under HKEY_CLASSES_ROOT,
+/// a GUID in braces. HKEY_CLASSES_ROOT is a view of HKEY_CURRENT_USER\Software\Classes over
+/// HKEY_LOCAL_MACHINE\Software\Classes (where installers register classes), so those are
+/// looked in: HKCU, then keys written through HKCR (the registry's own HKCR tree here), then
+/// HKLM. None when it is missing or isn't a braced GUID.
+// Wine: dlls/combase/combase.c clsid_from_string_reg, open_classes_key
+fn clsid_from_progid(progid: &[u16]) -> Option<[u8; 16]> {
+    const HKEY_CLASSES_ROOT: u32 = 0x8000_0000;
+    const HKEY_CURRENT_USER: u32 = 0x8000_0001;
+    const HKEY_LOCAL_MACHINE: u32 = 0x8000_0002;
+    let name = String::from_utf16(progid).ok()?;
+    let value = [
+        (
+            HKEY_CURRENT_USER,
+            format!("Software\\Classes\\{name}\\CLSID"),
+        ),
+        // (Keys a program wrote through HKEY_CLASSES_ROOT itself are kept in the registry's own
+        // HKCR tree here; on Windows they land in the merged view above HKLM's, so they are
+        // looked at before HKLM.)
+        (HKEY_CLASSES_ROOT, format!("{name}\\CLSID")),
+        (
+            HKEY_LOCAL_MACHINE,
+            format!("Software\\Classes\\{name}\\CLSID"),
+        ),
+    ]
+    .iter()
+    .find_map(|(root, key)| crate::advapi32::registry_string(*root, key, ""))?;
+    let text: Vec<u16> = value.encode_utf16().collect();
+    let mut guid = [0u8; 16];
+    let mut ch = |i: usize| Some(text.get(i).copied().unwrap_or(0));
+    parse_guid(&mut ch, &mut guid).then_some(guid)
+}
+
+/// CLSIDFromString: a NULL CLSID pointer is E_INVALIDARG; a NULL string is CLSID_NULL and
+/// S_OK; a GUID in braces is parsed (parse_guid). Anything else is looked up as a ProgID
+/// (HKEY_CLASSES_ROOT\<progid>\CLSID, through clsid_from_progid's HKCU, HKCR, HKLM order: S_OK
+/// and its CLSID when registered); otherwise
+/// CO_E_CLASSSTRING, with the CLSID as the failed parse left it. Only what the registry here
+/// holds (THESEUS_REGISTRY, keys the run created) is found: no ProgID is registered by default,
+/// as Wine's own classes are (faked, for strings that aren't a braced GUID).
+// provenance: wine-informed dlls/combase/combase.c CLSIDFromString
+// Wine: dlls/combase/combase.c CLSIDFromString, guid_from_string, clsid_from_string_reg
 #[win32_derive::dllexport]
-pub fn CLSIDFromString(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("ole32!CLSIDFromString", 0x800401f3u32, a0, a1)
+pub fn CLSIDFromString(ctx: &mut Context, lpsz: u32, pclsid: u32) -> u32 {
+    /// A ProgID is shorter than this (a registry key name is at most 255 characters).
+    const MAX_PROGID: usize = 256;
+    if pclsid == 0 {
+        return E_INVALIDARG;
+    }
+    let Some(mut guid) =
+        crate::guest::bytes(&ctx.memory, pclsid, 16).and_then(|b| <[u8; 16]>::try_from(b).ok())
+    else {
+        return E_INVALIDARG;
+    };
+    if lpsz == 0 {
+        crate::guest::write_bytes(&mut ctx.memory, pclsid, &[0; 16]);
+        return S_OK;
+    }
+    let mem = &ctx.memory;
+    let mut ch = |i: usize| {
+        let off = u32::try_from(i).ok()?.checked_mul(2)?;
+        let b = crate::guest::bytes(mem, lpsz.checked_add(off)?, 2)?;
+        Some(u16::from_le_bytes(<[u8; 2]>::try_from(b).ok()?))
+    };
+    let braced = ch(0) == Some(u16::from(b'{'));
+    let ok = parse_guid(&mut ch, &mut guid);
+    // The string, for the ProgID lookup: up to its terminator. Unreadable is a bad pointer;
+    // longer than a key name can be, or empty, is no ProgID (not looked up).
+    let mut text = Vec::new();
+    let mut readable = true;
+    if !ok {
+        for i in 0..=MAX_PROGID {
+            match ch(i) {
+                None => {
+                    readable = false;
+                    break;
+                }
+                Some(0) => break,
+                Some(c) => text.push(c),
+            }
+        }
+    }
+    crate::guest::write_bytes(&mut ctx.memory, pclsid, &guid);
+    if ok {
+        return S_OK;
+    }
+    if !readable {
+        crate::guest::bad_pointer("CLSIDFromString", lpsz);
+        return CO_E_CLASSSTRING;
+    }
+    if text.is_empty() || text.len() >= MAX_PROGID {
+        return CO_E_CLASSSTRING;
+    }
+    if let Some(found) = clsid_from_progid(&text) {
+        crate::guest::write_bytes(&mut ctx.memory, pclsid, &found);
+        return S_OK;
+    }
+    if !braced {
+        crate::faked::faked!(
+            "ole32",
+            "CLSIDFromString: a ProgID not in the registry here (no classes registered): CO_E_CLASSSTRING"
+        );
+    }
+    CO_E_CLASSSTRING
+}
+
+/// IID_IRunnableObject {00000126-0000-0000-C000-000000000046}, as stored.
+const IID_IRUNNABLEOBJECT: [u8; 16] = [0x26, 0x01, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+
+/// Call method `slot` of the guest COM object `obj` (stdcall, `obj` first); None when its
+/// vtable or the method can't be read, or the method isn't code (where Windows and Wine fault
+/// in the call: faked).
+fn guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
+    let r = try_guest_method(ctx, obj, slot, args);
+    if r.is_none() {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "a COM object whose vtable or method isn't readable code: the call fails (Windows faults)"
+        );
+    }
+    r
+}
+
+fn try_guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
+    let read = |ctx: &Context, addr: u32| {
+        crate::guest::bytes(&ctx.memory, addr, 4)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
+    };
+    let vtable = read(ctx, obj)?;
+    let method = read(ctx, vtable.checked_add(slot.checked_mul(4)?)?)?;
+    let mut all = vec![obj];
+    all.extend_from_slice(args);
+    // A slot that isn't code (NULL, or data) is None, not a panic.
+    let f = ctx.try_indirect32(method)?;
+    Some(ctx.call_guest(f, &all))
+}
+
+/// OleRun: asks the object for IRunnableObject; one that doesn't have it is already running
+/// (S_OK); otherwise its Run(NULL)'s result, the interface released. A NULL object, or one
+/// whose vtable can't be read, is E_INVALIDARG (Wine would fault on it).
+// provenance: wine-informed dlls/ole32/ole2.c OleRun
+// Wine: dlls/ole32/ole2.c OleRun
+#[win32_derive::dllexport]
+pub fn OleRun(ctx: &mut Context, pUnknown: u32) -> u32 {
+    const QUERY_INTERFACE: u32 = 0;
+    const RELEASE: u32 = 2;
+    /// IRunnableObject: QueryInterface, AddRef, Release, GetRunningClass, Run.
+    const RUN: u32 = 4;
+    if pUnknown == 0 {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "OleRun(NULL): E_INVALIDARG (Wine faults)"
+        );
+        return E_INVALIDARG;
+    }
+    // The IID and the out pointer live below the guest's stack pointer while QueryInterface
+    // runs (call_guest pushes its arguments under them).
+    let esp = ctx.cpu.regs.esp;
+    let scratch = esp.wrapping_sub(32);
+    let (iid, out) = (scratch, scratch.wrapping_add(16));
+    let mut data = IID_IRUNNABLEOBJECT.to_vec();
+    data.extend_from_slice(&[0; 4]);
+    if !crate::guest::write_bytes(&mut ctx.memory, iid, &data) {
+        return E_INVALIDARG;
+    }
+    ctx.cpu.regs.esp = scratch;
+    let hr = guest_method(ctx, pUnknown, QUERY_INTERFACE, &[iid, out]);
+    let runnable = crate::guest::bytes(&ctx.memory, out, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes);
+    ctx.cpu.regs.esp = esp;
+    let Some(hr) = hr else {
+        return E_INVALIDARG;
+    };
+    if hr & 0x8000_0000 != 0 || runnable == 0 {
+        return S_OK; // Wine: "Appears to return no error."
+    }
+    let run = guest_method(ctx, runnable, RUN, &[0]).unwrap_or(E_INVALIDARG);
+    guest_method(ctx, runnable, RELEASE, &[]);
+    run
 }
 
 /// CoInitializeEx: enter the thread's apartment of `dwCoInit`'s model (Apartments).
@@ -477,9 +741,11 @@ pub fn CoSetProxyBlanket(
     0
 }
 
-#[cfg(test)]
 #[path = "ole32_refusal_tests.rs"]
 mod refusal_tests;
+#[cfg(test)]
+#[path = "ole32_run_tests.rs"]
+mod run_tests;
 
 #[cfg(test)]
 mod tests {
@@ -609,6 +875,11 @@ mod tests {
                             crate::ddraw::IDirectDraw4::EXPORTS,
                             crate::ddraw::IDirectDraw7::EXPORTS,
                             crate::ddraw::IDirectDrawClipper::EXPORTS,
+                        ],
+                        "shelllink" => &[
+                            crate::shelllink::IShellLinkA::EXPORTS,
+                            crate::shelllink::IShellLinkW::EXPORTS,
+                            crate::shelllink::IPersistFile::EXPORTS,
                         ],
                         _ => panic!("{dll}: add its interfaces to this test"),
                     }

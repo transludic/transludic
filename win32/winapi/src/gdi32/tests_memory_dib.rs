@@ -13,12 +13,12 @@ const MEM_COMMIT: u32 = 0x1000;
 const MEM_RELEASE: u32 = 0x8000;
 const PAGE_READWRITE: u32 = 0x04;
 
-fn dib_over_new_memory(ctx: &mut runtime::Context, from_memory: bool) -> (HGDIOBJ, u32) {
+fn dib_over_new_memory(ctx: &mut runtime::Context, foreign_bits: bool) -> (HGDIOBJ, u32) {
     let bits = crate::kernel32::VirtualAlloc(ctx, Ptr::new(0), 0x1000, MEM_COMMIT, PAGE_READWRITE);
     assert_ne!(bits, 0);
     let mut bmp = Bitmap::new_simple(16, 16, bits);
     bmp.dib = true;
-    bmp.from_memory = from_memory;
+    bmp.foreign_bits = foreign_bits;
     let (h, _) = crate::gdi32::lock().new_bitmap_handle(bmp);
     (h, bits)
 }

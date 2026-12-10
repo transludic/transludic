@@ -493,13 +493,36 @@ impl SoundBlaster {
         let mut raw = Vec::with_capacity(bytes as usize);
         let ch = &mut self.dma.ch[c];
         let mut pos = ch.pos * unit;
+        // The page register reaches 16 MB; guest memory may be smaller (a real-mode program's
+        // is 1.1 MB). A buffer byte past its end reads as nothing: its frame is silence
+        // (logged once), never a panic (issue 888).
+        let mut outside = false;
         for _ in 0..bytes {
-            raw.push(memory.bytes[(addr + pos % len.max(1)) as usize]);
+            let b = memory
+                .bytes
+                .get((addr + pos % len.max(1)) as usize)
+                .copied();
+            outside |= b.is_none();
+            raw.push(b);
             pos += 1;
+        }
+        if outside {
+            super::info_once(format!(
+                "sb: DMA channel {c} buffer {addr:#x}+{len:#x} is past the end of memory: silence"
+            ));
         }
         let end = pos >= len;
         ch.pos = (pos % len.max(1)) / unit;
         for f in raw.chunks_exact(frame) {
+            if f.iter().any(Option::is_none) {
+                self.frames.push((0, 0));
+                continue;
+            }
+            let mut fb = [0u8; 4]; // a frame is at most 16-bit stereo
+            for (d, b) in fb.iter_mut().zip(f) {
+                *d = b.unwrap_or(0);
+            }
+            let f = &fb;
             let sample = |i: usize| -> i16 {
                 if fmt.bits16 {
                     let v = i16::from_le_bytes([f[i * 2], f[i * 2 + 1]]);

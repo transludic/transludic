@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 //! HeapReAlloc and HEAP_ZERO_MEMORY growth, from Wine's kernel32 heap checks (found by mutation:
 //! no test called HeapReAlloc itself, and the ZERO_MEMORY growth tests ran on memory that was
 //! already zero, so skipping the fill went unnoticed).

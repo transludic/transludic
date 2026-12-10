@@ -106,6 +106,9 @@ pub struct DirectDraw {
     /// Initialize has run, or the object came from DirectDrawCreate(Ex) (Wine: DDRAW_INITIALIZED;
     /// an object CoCreateInstance made starts without it).
     pub initialized: bool,
+    /// Which object this is (each DirectDrawCreate makes a new one): its surfaces carry it, and
+    /// EnumSurfaces lists only this object's (Wine: ddraw->surface_list).
+    pub generation: u64,
 }
 
 impl DirectDraw {
@@ -338,9 +341,16 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
         if let Some(dc) = dc {
             gdi32::lock().release_dc(dc);
         }
-        // The primary is gone: the window's GDI frames are shown again (Window::flush).
+        // The primary is gone: the window's GDI frames are shown again (Window::flush), unless
+        // another live surface still shows on that window (a second primary).
         if let Target::Window(window) = &surface.target {
-            window.borrow_mut().ddraw_primary = false;
+            let other = state().surf.borrow().values().any(|s| {
+                s.try_borrow()
+                    .is_ok_and(|s| matches!(&s.target, Target::Window(w) if Rc::ptr_eq(w, window)))
+            });
+            if !other {
+                window.borrow_mut().ddraw_primary = false;
+            }
         }
         // Games recreate surfaces when changing screens, so returning the
         // pixels keeps the heap from growing without bound.
@@ -952,6 +962,7 @@ impl DirectDraw {
             version: params.iface,
             dd_version: 1,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ddraw_generation: self.generation,
             desc: DDSURFACEDESC2 {
                 dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
                 dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PIXELFORMAT | DDSD::CAPS | DDSD::PITCH,
@@ -1045,6 +1056,8 @@ pub struct Surface {
     pub dd_version: u32,
     /// Creation order (EnumSurfaces walks surfaces in it).
     pub serial: u64,
+    /// The DirectDraw object that made it (DirectDraw::generation).
+    pub ddraw_generation: u64,
     /// The surface's description as completed at creation (Wine: surface_desc): caps, pixel
     /// format, pitch ..
     pub desc: DDSURFACEDESC2,
@@ -1147,7 +1160,10 @@ impl Surface {
         match self.target {
             // Writes to the primary surface go straight to the screen.
             Target::Window(_) => self.present(mem),
-            Target::Texture(_) => self.update_texture(mem, &None),
+            // An offscreen surface's host texture is shown by nothing: a Flip rotates the guest
+            // pixels and the primary presents its own (Surface::present reads them), so
+            // converting and uploading it on every Unlock only cost time (issue 0926).
+            Target::Texture(_) => {}
             Target::None => {}
         }
     }
@@ -1277,6 +1293,8 @@ impl Surface {
     // App can write pixels to back buffer but attach palette to front buffer,
     // so take palette as an argument.
     fn update_texture(&mut self, mem: &mut Memory, palette: &Option<Rc<RefCell<Palette>>>) {
+        #[cfg(test)]
+        TEXTURE_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(frame) = self.frame(mem, palette) else {
             return;
         };
@@ -1294,6 +1312,8 @@ impl Surface {
         let Target::Window(window) = &self.target else {
             return;
         };
+        #[cfg(test)]
+        PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(frame) = self.frame(mem, &self.palette) else {
             return;
         };
@@ -1341,6 +1361,15 @@ impl Surface {
     }
 }
 
+/// Primary surface presents (Surface::present), for the tests.
+#[cfg(test)]
+pub(crate) static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Offscreen surfaces' host texture uploads (Surface::update_texture), for the tests.
+#[cfg(test)]
+pub(crate) static TEXTURE_UPLOADS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// A surface's pixels for the host (Surface::frame).
 enum Frame<'a> {
     /// Palette indices, and the palette as R, G, B, 0xff.
@@ -1361,27 +1390,48 @@ impl Frame<'_> {
 /// interface (any of its interfaces' ReleaseDC releases it, as Wine's one surface->dc), and the DC.
 static SURFACE_DCS: std::sync::Mutex<Vec<(u32, gdi32::HDC)>> = std::sync::Mutex::new(Vec::new());
 
+/// Whether surface `addr` (the address it was created as) has its GetDC DC out.
+pub fn dc_out(addr: u32) -> bool {
+    SURFACE_DCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|&(s, _)| s == addr)
+}
+
 /// A surface's pixels as a GDI bitmap in its own format (wined3d texture_get_dc makes a DIB
 /// section of the texture's format): 8-bit with its palette, 16-bit RGB565, else 32-bit RGBA.
-/// A DIB section, so GetDIBColorTable answers the palette (Wine's ddraw2.c test_palette_alpha).
-fn surface_bitmap(surface: &Surface, pixels: u32) -> gdi32::Bitmap {
+fn surface_bitmap(
+    surface: &Surface,
+    pixels: u32,
+    primary_palette: Option<Rc<RefCell<Palette>>>,
+) -> gdi32::Bitmap {
     let mut bmp = gdi32::Bitmap::new_simple(surface.width, surface.height, pixels);
+    // A DIB section, so GetDIBColorTable/SetDIBColorTable see an 8-bit surface's table (Wine's
+    // test_palette_gdi). Its bits are the surface's: DeleteObject of it must leave them.
     bmp.dib = true;
-    bmp.from_memory = true;
+    bmp.foreign_bits = true;
     match surface.bytes_per_pixel {
         1 => {
             bmp.bit_count = 8;
-            bmp.palette = surface
-                .palette
-                .as_ref()
-                .map(|p| {
-                    p.borrow()
-                        .entries
-                        .iter()
-                        .map(|e| gdi32::COLORREF::from_rgb(e.peRed, e.peGreen, e.peBlue))
-                        .collect()
-                })
-                .unwrap_or_default();
+            // Wine: dlls/ddraw/surface.c ddraw_surface7_GetDC: the surface's palette, else the
+            // primary's, applied to the DC.
+            bmp.palette = match surface.palette.clone().or(primary_palette) {
+                Some(p) => p
+                    .borrow()
+                    .entries
+                    .iter()
+                    .map(|e| gdi32::COLORREF::from_rgb(e.peRed, e.peGreen, e.peBlue))
+                    .collect(),
+                None => {
+                    // Without either Windows leaves the table uninitialized.
+                    crate::faked::faked!(
+                        "ddraw",
+                        "GetDC of an 8-bit surface without a palette (its own or the primary's): its color table is black"
+                    );
+                    vec![gdi32::COLORREF::from_rgb(0, 0, 0); 256].into()
+                }
+            };
         }
         2 => {
             bmp.bit_count = 16;
@@ -1396,7 +1446,8 @@ fn surface_bitmap(surface: &Surface, pixels: u32) -> gdi32::Bitmap {
 
 /// IDirectDrawSurface*::GetDC: a DC over the surface's memory, until ReleaseDC. Wine:
 /// dlls/ddraw/surface.c ddraw_surface7_GetDC (NULL: DDERR_INVALIDPARAMS; a second one:
-/// DDERR_DCALREADYCREATED; the 8-bit palette applied to the DC).
+/// DDERR_DCALREADYCREATED; the 8-bit palette applied to the DC: the surface's, else the
+/// primary's).
 pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
     if lphdc == 0 {
         return DD::ERR_INVALIDPARAMS;
@@ -1408,18 +1459,23 @@ pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
     let Some(surface) = surfaces.get(&this) else {
         return DD::ERR_INVALIDPARAMS;
     };
+    // The primary's palette (this DirectDraw object's primary: Wine's ddraw->primary), read
+    // before this surface is borrowed mutably (it may be the primary).
+    let generation = surface.borrow().ddraw_generation;
+    let primary_palette = surfaces
+        .values()
+        .filter_map(|s| s.try_borrow().ok())
+        .find(|s| {
+            s.ddraw_generation == generation
+                && s.desc.ddsCaps.dwCaps.bits() & DDSCAPS::PRIMARYSURFACE.bits() != 0
+        })
+        .and_then(|s| s.palette.clone());
     let mut surface = surface.borrow_mut();
     if dcs.iter().any(|&(s, _)| s == surface.addr) {
         return DD::ERR_DCALREADYCREATED;
     }
     let pixels = surface.lock(&mut ctx.memory);
-    let bmp = surface_bitmap(&surface, pixels);
-    if bmp.bit_count == 8 && bmp.palette.is_empty() {
-        crate::faked::faked!(
-            "ddraw",
-            "GetDC of an 8-bit surface without a palette: drawn with black"
-        );
-    }
+    let bmp = surface_bitmap(&surface, pixels, primary_palette);
     let hdc = gdi32::lock().new_memory_dc(bmp);
     ctx.memory.write(lphdc, hdc.to_raw());
     dcs.push((surface.addr, hdc));
@@ -1618,9 +1674,14 @@ pub const IID_IDIRECTDRAW7: GUID = GUID((
 /// handed out as IDirectDraw (DirectDrawCreate) or IDirectDraw7 (DirectDrawCreateEx) with a
 /// reference of 1 on that interface.
 fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u32) -> DD {
-    if lplpDD != 0 {
-        ctx.memory.write(lplpDD, 0u32);
+    // Wine: dlls/ddraw/main.c DDRAW_Create writes *out = NULL first, so a NULL out pointer
+    // faults there; here it is logged and refused (DDERR_INVALIDPARAMS) instead of writing the
+    // new interface to address 0 (issue 0928).
+    if lplpDD == 0 {
+        crate::guest::bad_pointer("DirectDrawCreate", lplpDD);
+        return DD::ERR_INVALIDPARAMS;
     }
+    ctx.memory.write(lplpDD, 0u32);
     if outer != 0 {
         return DD::CLASS_E_NOAGGREGATION;
     }
@@ -1641,9 +1702,11 @@ fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: 
             "a second DirectDraw object replaces the first (one object at a time)"
         );
     }
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut dd = DirectDraw {
         bytes_per_pixel: 4,
         initialized: true,
+        generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         ..Default::default()
     };
     dd.ifaces.set(iface, addr);

@@ -214,11 +214,16 @@ fn is_bios(v: SegOfs, n: u8) -> bool {
     (v.seg, v.ofs) == flat::bios_vector(n)
 }
 
-/// The BIOS's handler of hardware interrupt `vector`, with the PIC handled by the caller.
+/// The BIOS's handler of hardware interrupt `vector`, with the PIC handled by the caller. The
+/// timer (08h) counts its tick, then calls the user timer tick, int 1Ch, when the program
+/// hooked it (RBIL INT 08, INT 1C; issue 885).
 fn bios_irq_default(ctx: &mut Context, vector: u8) {
     if vector == 0x08 {
-        let t = ctx.memory.read::<u32>(0x46c);
-        ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+        flat::bios_tick(&mut ctx.memory);
+        let user = ivt(&mut ctx.memory).get(0x1c).copied();
+        if let Some(user) = user.filter(|&u| !is_bios(u, 0x1c)) {
+            call_interrupt(ctx, user);
+        }
     }
 }
 
