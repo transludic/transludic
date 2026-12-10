@@ -33,6 +33,17 @@ fn prop_variant_clear_frees_and_zeroes() {
             ctx.memory.write::<[u32; 4]>(pv, [0x7fff, 0, 1, 2]);
             assert_eq!(PropVariantClear(&mut ctx, pv), 0x8003_0057);
             assert_eq!(ctx.memory.read::<[u32; 4]>(pv), [0; 4]);
+            // Vectors and arrays of a base Wine's propvar_validatetype refuses (VT_VECTOR alone,
+            // VT_VECTOR|VT_DISPATCH, VT_ARRAY|VT_LPSTR, VT_VARIANT alone): the same, zeroed.
+            for vt in [0x1000, 0x1009, 0x201e, 12] {
+                ctx.memory.write::<[u32; 4]>(pv, [vt, 0, 1, 2]);
+                assert_eq!(PropVariantClear(&mut ctx, pv), 0x8003_0057, "vt {vt:#x}");
+                assert_eq!(ctx.memory.read::<[u32; 4]>(pv), [0; 4]);
+            }
+            // VT_VECTOR|VT_I4 is a type: S_OK (its elements aren't freed: faked), zeroed.
+            ctx.memory.write::<[u32; 4]>(pv, [0x1003, 0, 0, 0]);
+            assert_eq!(PropVariantClear(&mut ctx, pv), 0);
+            assert_eq!(ctx.memory.read::<[u32; 4]>(pv), [0; 4]);
             // NULL: S_OK.
             assert_eq!(PropVariantClear(&mut ctx, 0), 0);
         },

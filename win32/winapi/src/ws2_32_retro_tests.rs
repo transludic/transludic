@@ -28,6 +28,12 @@ fn sockets_and_lookups_fail_with_their_errors() {
         &mut ctx, 0x40, 0x2200, 0x2100, false, 0x2104
     ));
     assert_eq!(GetLastError(&mut ctx), WSAENOTSOCK);
+    // Wine: no OVERLAPPED is WSA_INVALID_PARAMETER.
+    set_last_error(0xdead_beef);
+    assert!(!WSAGetOverlappedResult(
+        &mut ctx, 0x40, 0, 0x2100, false, 0x2104
+    ));
+    assert_eq!(GetLastError(&mut ctx), 87);
 
     // getaddrinfo: *ppResult NULL first; no node and no service is WSAHOST_NOT_FOUND (Wine);
     // a name is WSANOTINITIALISED, returned and as the last error.
@@ -91,4 +97,22 @@ fn wsa_events_are_events() {
         // A second close is FALSE on Windows and Wine; our kernel32 CloseHandle succeeds for any
         // handle (deusex-web issue 1145), so it isn't checked here.
     });
+}
+
+/// No events, or more than WSA_MAXIMUM_WAIT_EVENTS (64): WSA_WAIT_FAILED with
+/// WSA_INVALID_PARAMETER (WaitForMultipleObjectsEx's ERROR_INVALID_PARAMETER, which Wine's
+/// WSAWaitForMultipleEvents passes on); an infinite wait on none never returned.
+#[test]
+fn wsa_wait_event_counts() {
+    let mut ctx = crate::test_util::context();
+    crate::kernel32::init_state(0, 0..0);
+    for n in [0, 65] {
+        set_last_error(0xdead_beef);
+        assert_eq!(
+            WSAWaitForMultipleEvents(&mut ctx, n, 0x2000, false, 0xffff_ffff, false),
+            0xffff_ffff,
+            "{n} events"
+        );
+        assert_eq!(GetLastError(&mut ctx), 87);
+    }
 }

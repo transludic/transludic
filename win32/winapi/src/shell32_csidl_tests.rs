@@ -156,6 +156,13 @@ fn every_csidl_as_wine() {
             "csidl {csidl:#x}"
         );
         let got = ctx.memory.read_str(buf);
+        // Wine's prefix folders, as kernel32's GetWindowsDirectory/GetSystemDirectory name them
+        // here (both APIs agree, as on Windows); a 32-bit Windows has no syswow64.
+        let path = path
+            .replace("C:\\windows\\syswow64", "C:\\windows\\system32")
+            .replace("C:\\windows\\system32", crate::kernel32::SYSTEM_DIR)
+            .replacen("C:\\windows", crate::kernel32::WINDOWS_DIR, 1);
+        let path = path.as_str();
         if csidl == 0x30 {
             assert!(got.starts_with(path), "csidl {csidl:#x}: {got}");
         } else {

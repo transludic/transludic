@@ -495,8 +495,12 @@ pub fn PropVariantClear(ctx: &mut Context, pvar: u32) -> u32 {
                 "PropVariantClear: an interface in the PROPVARIANT isn't released"
             );
         }
-        // VT_VECTOR (0x1000) or VT_ARRAY (0x2000) alone; other high bits are not a type.
-        _ if matches!(vt & 0xf000, 0x1000 | 0x2000) => {
+        // A vector or array of a base type Wine's propvar_validatetype takes; others fall
+        // through to STG_E_INVALIDPARAMETER.
+        _ if (vt & 0xf000 == 0x1000
+            && matches!(vt & 0xfff, 2..=8 | 10..=12 | 16..=21 | 30 | 31 | 64 | 71 | 72))
+            || (vt & 0xf000 == 0x2000 && matches!(vt & 0xfff, 2..=14 | 16..=19 | 22 | 23)) =>
+        {
             crate::faked::faked!(
                 "ole32",
                 "PropVariantClear: a vector or array's elements aren't freed"

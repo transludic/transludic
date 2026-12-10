@@ -604,6 +604,9 @@ pub fn GetUserNameW(
 const ERROR_INVALID_PARAMETER: u32 = 87;
 /// NTE_PROV_TYPE_NOT_DEF: no provider of the type is registered.
 const NTE_PROV_TYPE_NOT_DEF: u32 = 0x8009_0017;
+const NTE_BAD_PROV_TYPE: u32 = 0x8009_0014;
+/// crypt.h MAXPROVTYPES.
+const MAX_PROV_TYPES: u32 = 999;
 
 /// A handle that can't be a provider, hash or key (none is ever made): FALSE,
 /// ERROR_INVALID_PARAMETER.
@@ -621,12 +624,21 @@ fn not_a_crypt_handle(what: &str, handle: u32) -> bool {
 #[win32_derive::dllexport]
 pub fn CryptAcquireContextA(
     _ctx: &mut Context,
-    _phProv: u32,
+    phProv: u32,
     _szContainer: u32,
     _szProvider: u32,
-    _dwProvType: u32,
+    dwProvType: u32,
     _dwFlags: u32,
 ) -> bool {
+    // Wine's argument checks come first: the type, then the handle's pointer.
+    if !(1..=MAX_PROV_TYPES).contains(&dwProvType) {
+        crate::kernel32::set_last_error(NTE_BAD_PROV_TYPE);
+        return false;
+    }
+    if phProv == 0 {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
     crate::faked::faked!(
         "advapi32",
         "CryptAcquireContextA refused (NTE_PROV_TYPE_NOT_DEF): no cryptographic provider"

@@ -163,8 +163,14 @@ pub fn lineNegotiateAPIVersion(
     lpdwAPIVersion: u32,
     lpExtensionID: u32,
 ) -> u32 {
-    if lpdwAPIVersion != 0 {
-        ctx.memory.write::<u32>(lpdwAPIVersion, dwAPIHighVersion);
+    if lpdwAPIVersion != 0
+        && !crate::guest::write_user(
+            &mut ctx.memory,
+            lpdwAPIVersion,
+            &dwAPIHighVersion.to_le_bytes(),
+        )
+    {
+        crate::guest::bad_pointer("lineNegotiateAPIVersion", lpdwAPIVersion);
     }
     wine_stub("lineNegotiateAPIVersion", 0)
 }

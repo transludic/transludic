@@ -206,11 +206,15 @@ fn csidl_folder(csidl: u32) -> Option<Folder> {
     let roaming = |rel: &str| profile(&format!("AppData\\Roaming\\Microsoft\\Windows\\{rel}"));
     let local = |rel: &str| profile(&format!("AppData\\Local\\Microsoft\\Windows\\{rel}"));
     let fixed = |p: &str| p.to_string();
+    // The Windows and system folders are kernel32's (GetWindowsDirectory, GetSystemDirectory), as
+    // on Windows where both read the same place; Wine's prefix (C:\windows, ...\system32) differs.
+    let windows = |rel: &str| format!("{}{rel}", crate::kernel32::WINDOWS_DIR);
+    let system = |rel: &str| format!("{}{rel}", crate::kernel32::SYSTEM_DIR);
     let path = match csidl {
         0x00 | 0x10 => profile("Desktop"),
         0x02 => roaming("Start Menu\\Programs"),
-        0x03 => fixed("C:\\windows\\system32\\::{21EC2020-3AEA-1069-A2DD-08002B30309D}"),
-        0x04 | 0x25 => fixed("C:\\windows\\system32"),
+        0x03 => system("\\::{21EC2020-3AEA-1069-A2DD-08002B30309D}"),
+        0x04 | 0x25 => system(""),
         0x05 => profile("Documents"),
         0x06 | 0x1f => profile("Favorites"),
         0x07 => roaming("Start Menu\\Programs\\StartUp"),
@@ -220,7 +224,7 @@ fn csidl_folder(csidl: u32) -> Option<Folder> {
         0x0d => profile("Music"),
         0x0e => profile("Videos"),
         0x13 => roaming("Network Shortcuts"),
-        0x14 => fixed("C:\\windows\\Fonts"),
+        0x14 => windows("\\Fonts"),
         0x15 => roaming("Templates"),
         0x16 => fixed("C:\\ProgramData\\Microsoft\\Windows\\Start Menu"),
         0x17 => fixed("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"),
@@ -234,11 +238,12 @@ fn csidl_folder(csidl: u32) -> Option<Folder> {
         0x21 => local("INetCookies"),
         0x22 => local("History"),
         0x23 => fixed("C:\\ProgramData"),
-        0x24 => fixed("C:\\windows"),
+        0x24 => windows(""),
         0x26 | 0x2a => fixed("C:\\Program Files (x86)"),
         0x27 => profile("Pictures"),
         0x28 => profile(""),
-        0x29 => fixed("C:\\windows\\syswow64"),
+        // CSIDL_SYSTEMX86: the system folder of a 32-bit Windows (Wine's WoW64 prefix: syswow64).
+        0x29 => system(""),
         0x2b | 0x2c => fixed("C:\\Program Files (x86)\\Common Files"),
         0x2d => fixed("C:\\ProgramData\\Microsoft\\Windows\\Templates"),
         0x2e => fixed("C:\\users\\Public\\Documents"),
@@ -249,7 +254,7 @@ fn csidl_folder(csidl: u32) -> Option<Folder> {
         0x35 => fixed("C:\\users\\Public\\Music"),
         0x36 => fixed("C:\\users\\Public\\Pictures"),
         0x37 => fixed("C:\\users\\Public\\Videos"),
-        0x38 => fixed("C:\\windows\\Resources"),
+        0x38 => windows("\\Resources"),
         0x3a => fixed("C:\\ProgramData\\OEM Links"),
         0x3b => local("Burn\\Burn"),
         _ => return None,

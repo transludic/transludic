@@ -13,6 +13,14 @@ fn acquire_context_refused_as_faked() {
     set_last_error(0xdead_beef);
     assert!(!CryptAcquireContextA(&mut ctx, 0x2000, 0, 0, 1, 0));
     assert_eq!(GetLastError(&mut ctx), NTE_PROV_TYPE_NOT_DEF);
+    // Wine's checks before that: type 0 or past MAXPROVTYPES (999) NTE_BAD_PROV_TYPE, then a
+    // NULL phProv ERROR_INVALID_PARAMETER.
+    for t in [0, 1000] {
+        assert!(!CryptAcquireContextA(&mut ctx, 0x2000, 0, 0, t, 0));
+        assert_eq!(GetLastError(&mut ctx), 0x8009_0014, "type {t}");
+    }
+    assert!(!CryptAcquireContextA(&mut ctx, 0, 0, 0, 1, 0));
+    assert_eq!(GetLastError(&mut ctx), 87);
     assert!(
         crate::faked::snapshot()
             .iter()

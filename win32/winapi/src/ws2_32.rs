@@ -17,6 +17,10 @@ const WSAEINVAL: u32 = 10022;
 const WSAENOTSOCK: u32 = 10038;
 const WSANOTINITIALISED: u32 = 10093;
 const WSAHOST_NOT_FOUND: i32 = 11001;
+/// ERROR_INVALID_PARAMETER as Winsock names it.
+const WSA_INVALID_PARAMETER: u32 = 87;
+const WSA_WAIT_FAILED: u32 = 0xffff_ffff;
+const WSA_MAXIMUM_WAIT_EVENTS: u32 = 64;
 /// INVALID_SOCKET and SOCKET_ERROR: all ones (sign-extended to 64 bits for x64 code).
 const FAIL: i32 = -1;
 const INADDR_NONE: u32 = !0;
@@ -298,9 +302,11 @@ pub fn getaddrinfo(
     pHints: u32,
     ppResult: u32,
 ) -> i32 {
-    if ppResult != 0 {
-        ctx.memory.write::<u32>(ppResult, 0);
+    if ppResult != 0 && !crate::guest::write_user(&mut ctx.memory, ppResult, &0u32.to_le_bytes()) {
+        crate::guest::bad_pointer("getaddrinfo", ppResult);
     }
+    // Wine's order (no name and no service before anything else); Microsoft documents
+    // WSANOTINITIALISED before WSAStartup for every call, which Windows checks first.
     if pNodeName == 0 && pServiceName == 0 {
         crate::kernel32::set_last_error(WSAHOST_NOT_FOUND as u32);
         return WSAHOST_NOT_FOUND;
@@ -538,6 +544,12 @@ pub fn WSAWaitForMultipleEvents(
     dwTimeout: u32,
     fAlertable: bool,
 ) -> u32 {
+    // No events (an infinite wait never returned) or more than a wait takes (they were cut to
+    // 64): WSA_WAIT_FAILED, WSA_INVALID_PARAMETER, as WaitForMultipleObjectsEx's own check.
+    if cEvents == 0 || cEvents > WSA_MAXIMUM_WAIT_EVENTS {
+        crate::kernel32::set_last_error(WSA_INVALID_PARAMETER);
+        return WSA_WAIT_FAILED;
+    }
     crate::kernel32::WaitForMultipleObjectsEx(
         ctx,
         cEvents,
@@ -559,6 +571,11 @@ pub fn WSAGetOverlappedResult(
     fWait: bool,
     lpdwFlags: u32,
 ) -> bool {
+    // Wine: no OVERLAPPED is WSA_INVALID_PARAMETER before anything else.
+    if lpOverlapped == 0 {
+        crate::kernel32::set_last_error(WSA_INVALID_PARAMETER);
+        return false;
+    }
     crate::faked::faked!(
         "ws2_32",
         "WSAGetOverlappedResult: WSAENOTSOCK, no socket has overlapped I/O (Wine reads the OVERLAPPED)"
@@ -567,7 +584,8 @@ pub fn WSAGetOverlappedResult(
     false
 }
 /// WSARecvFrom: no socket exists here, so `s` isn't one: SOCKET_ERROR, WSAENOTSOCK (Wine's answer for
-/// a handle that isn't a socket; recorded for the other socket calls in ws2_32_nostartup).
+/// a handle that isn't a socket; recorded for the other socket calls in ws2_32_nostartup, which
+/// all answer so). Microsoft documents WSANOTINITIALISED before a successful WSAStartup.
 // provenance: wine-informed dlls/ws2_32/socket.c WSARecvFrom
 // Wine: dlls/ws2_32/socket.c WSARecvFrom (WSAENOTSOCK for a non-socket handle)
 #[win32_derive::dllexport]
