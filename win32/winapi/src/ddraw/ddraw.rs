@@ -1147,7 +1147,10 @@ impl Surface {
         match self.target {
             // Writes to the primary surface go straight to the screen.
             Target::Window(_) => self.present(mem),
-            Target::Texture(_) => self.update_texture(mem, &None),
+            // An offscreen surface's host texture is shown by nothing (a flip rotates the
+            // pixels and the primary presents them), so converting and uploading it on every
+            // Unlock only cost time (issue 0926). Surface::flip uploads it when it shows it.
+            Target::Texture(_) => {}
             Target::None => {}
         }
     }
@@ -1277,6 +1280,7 @@ impl Surface {
     // App can write pixels to back buffer but attach palette to front buffer,
     // so take palette as an argument.
     fn update_texture(&mut self, mem: &mut Memory, palette: &Option<Rc<RefCell<Palette>>>) {
+        TEXTURE_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(frame) = self.frame(mem, palette) else {
             return;
         };
@@ -1294,6 +1298,7 @@ impl Surface {
         let Target::Window(window) = &self.target else {
             return;
         };
+        PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(frame) = self.frame(mem, &self.palette) else {
             return;
         };
@@ -1341,6 +1346,12 @@ impl Surface {
     }
 }
 
+/// Primary surface presents (Surface::present), for the tests.
+pub(crate) static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Offscreen surfaces' host texture uploads (Surface::update_texture), for the tests.
+pub(crate) static TEXTURE_UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A surface's pixels for the host (Surface::frame).
 enum Frame<'a> {
     /// Palette indices, and the palette as R, G, B, 0xff.
@@ -1365,6 +1376,10 @@ static SURFACE_DCS: std::sync::Mutex<Vec<(u32, gdi32::HDC)>> = std::sync::Mutex:
 /// section of the texture's format): 8-bit with its palette, 16-bit RGB565, else 32-bit RGBA.
 fn surface_bitmap(surface: &Surface, pixels: u32) -> gdi32::Bitmap {
     let mut bmp = gdi32::Bitmap::new_simple(surface.width, surface.height, pixels);
+    // A DIB section, so GetDIBColorTable/SetDIBColorTable see an 8-bit surface's table (Wine's
+    // test_palette_gdi: the palette's 256 entries; without a palette Windows leaves the table
+    // uninitialized: black here).
+    bmp.dib = true;
     match surface.bytes_per_pixel {
         1 => {
             bmp.bit_count = 8;
@@ -1378,7 +1393,7 @@ fn surface_bitmap(surface: &Surface, pixels: u32) -> gdi32::Bitmap {
                         .map(|e| gdi32::COLORREF::from_rgb(e.peRed, e.peGreen, e.peBlue))
                         .collect()
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(|| vec![gdi32::COLORREF::from_rgb(0, 0, 0); 256].into());
         }
         2 => {
             bmp.bit_count = 16;
@@ -1615,9 +1630,14 @@ pub const IID_IDIRECTDRAW7: GUID = GUID((
 /// handed out as IDirectDraw (DirectDrawCreate) or IDirectDraw7 (DirectDrawCreateEx) with a
 /// reference of 1 on that interface.
 fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u32) -> DD {
-    if lplpDD != 0 {
-        ctx.memory.write(lplpDD, 0u32);
+    // Wine: dlls/ddraw/main.c DDRAW_Create writes *out = NULL first, so a NULL out pointer
+    // faults there; here it is logged and refused (DDERR_INVALIDPARAMS) instead of writing the
+    // new interface to address 0 (issue 0928).
+    if lplpDD == 0 {
+        crate::guest::bad_pointer("DirectDrawCreate", lplpDD);
+        return DD::ERR_INVALIDPARAMS;
     }
+    ctx.memory.write(lplpDD, 0u32);
     if outer != 0 {
         return DD::CLASS_E_NOAGGREGATION;
     }

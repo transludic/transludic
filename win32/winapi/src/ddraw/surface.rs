@@ -1199,17 +1199,22 @@ pub fn blt(
         }
         None => None,
     };
-    // wined3d_resource_check_box_dimensions: rectangles must lie in their surfaces.
+    // wined3d_resource_check_box_dimensions: rectangles must lie in their surfaces. With a
+    // clipper Wine checks each clipped piece instead (ddraw_surface_blt_clipped blits piece by
+    // piece), so a destination rectangle past the surface is clipped, not refused (issue 0923).
     let inside = |r: &RECT, w: u32, h: u32| {
         r.left >= 0 && r.top >= 0 && r.right as u32 <= w && r.bottom as u32 <= h
     };
-    if !inside(&drect, dw, dh) {
-        return DD::ERR_INVALIDRECT;
-    }
-    if let (Some(s), Some(r)) = (&src_s, &srect) {
-        let (w, h) = (s.borrow().width, s.borrow().height);
-        if !inside(r, w, h) {
+    let src_size = src_s.as_ref().map(|s| (s.borrow().width, s.borrow().height));
+    let clipped = dst.borrow().clipper.is_some();
+    if !clipped {
+        if !inside(&drect, dw, dh) {
             return DD::ERR_INVALIDRECT;
+        }
+        if let (Some((w, h)), Some(r)) = (src_size, &srect) {
+            if !inside(r, w, h) {
+                return DD::ERR_INVALIDRECT;
+            }
         }
     }
     if dst.borrow().locked || src_s.as_ref().is_some_and(|s| s.borrow().locked) {
@@ -1246,6 +1251,11 @@ pub fn blt(
     };
     let pieces = clip.unwrap_or_else(|| vec![drect]);
     for piece in pieces {
+        // Wine: dlls/ddraw/surface.c ddraw_surface_blt_clipped (each piece through
+        // ddraw_surface_blt, the first failure ends the Blt).
+        if clipped && !inside(&piece, dw, dh) {
+            return DD::ERR_INVALIDRECT;
+        }
         if flags & DDBLT_COLORFILL != 0 {
             fill_rect(ctx, &dst, piece, fill);
             continue;
@@ -1275,6 +1285,9 @@ pub fn blt(
                 .bottom
                 .saturating_sub((span(piece.bottom, drect.bottom) * sy) as i32),
         };
+        if clipped && src_size.is_some_and(|(w, h)| !inside(&sub, w, h)) {
+            return DD::ERR_INVALIDRECT;
+        }
         if let Err(e) = stretch(ctx, s, sub, &dst, piece, src_key, dst_key, ddfx) {
             return e;
         }
@@ -1562,18 +1575,31 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
     if target != 0 {
         // An override swaps the front buffer's pixels with that surface's only (Wine: the
         // src_impl branch, one ddraw_texture_rename_to each way).
+        // The memory's owner goes with it (issue 0924: a program's DDSD_LPSURFACE memory
+        // moved to a surface that would free it).
         if let (Some(front), Some(other)) = (chain.first(), chain.get(stop)) {
-            let (a, b) = (front.borrow().pixels, other.borrow().pixels);
-            front.borrow_mut().pixels = b;
-            other.borrow_mut().pixels = a;
+            let a = (front.borrow().pixels, front.borrow().user_memory);
+            let b = (other.borrow().pixels, other.borrow().user_memory);
+            {
+                let mut f = front.borrow_mut();
+                (f.pixels, f.user_memory) = b;
+            }
+            let mut o = other.borrow_mut();
+            (o.pixels, o.user_memory) = a;
         }
     } else {
         // Rotate the pixels: front <- chain[1] <- ... <- chain[stop] <- old front (Wine's
         // ddraw_texture_rename_to walk around the ring).
         let ring = chain.get(..=stop).unwrap_or(&chain);
-        let pixels: Vec<Option<u32>> = ring.iter().map(|c| c.borrow().pixels).collect();
-        for (c, p) in ring.iter().zip(pixels.iter().cycle().skip(1)) {
-            c.borrow_mut().pixels = *p;
+        // Each memory block moves with whether it is the program's (issue 0924).
+        let pixels: Vec<(Option<u32>, bool)> = ring
+            .iter()
+            .map(|c| (c.borrow().pixels, c.borrow().user_memory))
+            .collect();
+        for (c, &(p, user)) in ring.iter().zip(pixels.iter().cycle().skip(1)) {
+            let mut c = c.borrow_mut();
+            c.pixels = p;
+            c.user_memory = user;
         }
     }
     s.borrow_mut().present(&mut ctx.memory);
