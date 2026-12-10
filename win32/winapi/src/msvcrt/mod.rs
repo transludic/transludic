@@ -59,12 +59,16 @@ mod musl_data;
 mod path;
 pub(crate) mod printf;
 mod qsort;
+#[cfg(test)]
+mod retro_minor_tests;
 mod rtti;
 mod scanf;
 mod setjmp;
 mod startup;
 #[cfg(test)]
 mod startup_mutant_tests;
+#[cfg(all(test, feature = "x64"))]
+mod stat_x64_tests;
 mod stdio;
 #[cfg(test)]
 mod stdio_ms_tests;
@@ -192,8 +196,8 @@ struct State {
     tz_init_done: bool,
     /// The _findfirst handles _findclose has closed (a second _findclose of one is 0).
     closed_finds: std::collections::HashSet<u32>,
-    /// _controlfp's control word.
-    control_word: u32,
+    /// _controlfp's control word; None until the first call sets the default.
+    control_word: Option<u32>,
     /// File descriptors (lowio): index = fd.
     fds: Vec<Option<stdio::Fd>>,
     /// FILE structures in use beyond the _iob array (fopen'ed after its 20 are taken).
@@ -279,7 +283,9 @@ impl Tls {
     const STRERROR: u32 = 80;
     /// _wasctime/_wctime's 26 wide characters.
     const WASCTIME: u32 = 192;
-    const SIZE: u32 = 244;
+    /// fgetc's byte, past _wasctime's 52 bytes (issue 0910: it was at 240, inside them).
+    const SCRATCH: u32 = 244;
+    const SIZE: u32 = 248;
 }
 
 fn tls(ctx: &mut Context) -> u32 {
