@@ -18,7 +18,7 @@ const CP437_HIGH: [u16; 128] = [
 ];
 
 fn oem_to_unicode(b: u8) -> u16 {
-    if b < 0x80 { b as u16 } else { CP437_HIGH[(b - 0x80) as usize] }
+    if b < 0x80 { b as u16 } else { CP437_HIGH.get(usize::from(b & 0x7f)).copied().unwrap_or(0x3f) }
 }
 
 /// The OEM byte for a character; '?' (the table's default character) for one 437 lacks.
@@ -27,7 +27,7 @@ fn unicode_to_oem(c: u16) -> u8 {
         return c as u8;
     }
     match CP437_HIGH.iter().position(|&u| u == c) {
-        Some(i) => 0x80 + i as u8,
+        Some(i) => 0x80 | (i as u8 & 0x7f),
         None => {
             // Windows's WideCharToMultiByte uses c_437's best-fit table here (an accented
             // letter without a 437 code becomes its base letter); there is none here.
@@ -66,7 +66,7 @@ fn len_with_nul(ctx: &Context, s: u32) -> Option<u32> {
     let mut n = 0u32;
     loop {
         if *crate::guest::bytes(&ctx.memory, s.wrapping_add(n), 1)?.first()? == 0 {
-            return Some(n + 1);
+            return n.checked_add(1);
         }
         n = n.checked_add(1)?;
     }

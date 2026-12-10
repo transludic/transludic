@@ -1037,8 +1037,9 @@ pub fn SetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
     };
-    let mut keys = [0u8; 256];
-    keys.copy_from_slice(bytes);
+    let Ok(keys) = <[u8; 256]>::try_from(bytes) else {
+        return false;
+    };
     state().input.borrow_mut().set_msg_keys(keys);
     true
 }
