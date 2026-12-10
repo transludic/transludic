@@ -1,5 +1,7 @@
 //! IsDialogMessage's keyboard handling (Wine: dlls/user32/dialog.c IsDialogMessageW).
 
+use std::{cell::Cell, rc::Rc};
+
 use runtime::Context;
 
 use crate::{
@@ -9,92 +11,175 @@ use crate::{
 };
 
 const STR: u32 = 0x1_0000;
-const WCX: u32 = 0x1_0900;
 const MSG_AT: u32 = 0x1_0380;
+const PEEKED: u32 = 0x1_0800;
+const WCX: u32 = 0x1_0900;
 
-fn context() -> Context {
-    let ctx = context_of(0x20_0000);
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSCHAR: u32 = 0x0106;
+const WM_GETDLGCODE: u32 = 0x0087;
+const DLGC_WANTALLKEYS: u32 = 0x4;
+
+struct Env {
+    ctx: Context,
+    /// (message, wParam) of every call of the window procedure.
+    calls: Rc<std::cell::RefCell<Vec<(u32, u32)>>>,
+    /// What the window procedure answers WM_GETDLGCODE.
+    dlg_code: Rc<Cell<u32>>,
+}
+
+fn env() -> Env {
+    let mut ctx = context_of(0x20_0000);
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
-    ctx
+    let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let dlg_code = Rc::new(Cell::new(0));
+    let (c2, d2) = (calls.clone(), dlg_code.clone());
+    ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+            c2.borrow_mut().push((a[1], a[2]));
+            if a[1] == WM_GETDLGCODE {
+                ctx.cpu.regs.eax = d2.get();
+                return;
+            }
+            let msg = <Result<WM, u32> as FromABIParam>::from_abi(a[1]);
+            ctx.cpu.regs.eax = DefWindowProcA(ctx, HWND::from_raw(a[0]), msg, a[2], a[3]);
+        }))
+    });
+    crate::guest::write_bytes(&mut ctx.memory, STR, b"win\0");
+    let wcx: [u32; 12] = [48, 0x3, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 6, 0, STR, 0];
+    ctx.memory.write(WCX, wcx);
+    assert_ne!(RegisterClassExA(&mut ctx, WCX), 0);
+    Env {
+        ctx,
+        calls,
+        dlg_code,
+    }
+}
+
+/// A childless top-level window, as StarCraft's main window.
+fn window(ctx: &mut Context) -> HWND {
+    let h = CreateWindowExA(
+        ctx,
+        0,
+        Ptr::new(STR),
+        Ptr::new(0),
+        0x8000_0000,
+        0,
+        0,
+        CW::from_abi(16),
+        CW::from_abi(16),
+        HWND::null(),
+        0,
+        0x40_0000,
+        Ptr::new(0),
+    );
+    assert!(!h.is_null());
+    h
+}
+
+/// IsDialogMessageA on a key message (`message`, `vk`, scan code `scan`) for `hwnd`.
+fn key(ctx: &mut Context, dlg: HWND, hwnd: HWND, message: u32, vk: u32, scan: u32) -> bool {
+    ctx.memory.write::<[u32; 7]>(
+        MSG_AT,
+        [hwnd.to_raw(), message, vk, (scan << 16) | 1, 0, 0, 0],
+    );
+    IsDialogMessageA(ctx, dlg, Ptr::new(MSG_AT))
+}
+
+/// The character message (`message`) posted, if any: (hwnd, wParam).
+fn posted(ctx: &mut Context, message: u32) -> Option<(u32, u32)> {
+    PeekMessageA(ctx, Ptr::new(PEEKED), HWND::null(), message, message, 1).then(|| {
+        let m: [u32; 7] = ctx.memory.read(PEEKED);
+        (m[0], m[2])
+    })
 }
 
 /// A key IsDialogMessageA takes for its dialog is translated, then dispatched: Wine's
 /// IsDialogMessageW ends with TranslateMessage + DispatchMessageW, so a game whose loop hands
-/// every message to IsDialogMessage (StarCraft) still gets its WM_CHAR (issue 1163). The
-/// dialog navigation keys aren't translated.
+/// every message to IsDialogMessage (StarCraft) still gets its WM_CHAR (issue 1163), and
+/// WM_SYSCHAR for WM_SYSKEYDOWN. WM_GETDLGCODE is asked on each WM_KEYDOWN.
 #[test]
 fn is_dialog_message_translates_keys() {
     in_own_process(
         concat!(module_path!(), "::is_dialog_message_translates_keys"),
         || {
-            let mut ctx = context();
-            let ctx = &mut ctx;
-            let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let c2 = calls.clone();
-            ON_CALLBACK.with(|c| {
-                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
-                    c2.borrow_mut().push((a[1], a[2]));
-                    let msg = <Result<WM, u32> as FromABIParam>::from_abi(a[1]);
-                    ctx.cpu.regs.eax = DefWindowProcA(ctx, HWND::from_raw(a[0]), msg, a[2], a[3]);
-                }))
-            });
-            crate::guest::write_bytes(&mut ctx.memory, STR, b"dlg\0");
-            let wcx: [u32; 12] = [48, 0x3, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 6, 0, STR, 0];
-            ctx.memory.write(WCX, wcx);
-            assert_ne!(RegisterClassExA(ctx, WCX), 0);
-            let dlg = CreateWindowExA(
-                ctx,
-                0,
-                Ptr::new(STR),
-                Ptr::new(0),
-                0x8000_0000,
-                0,
-                0,
-                CW::from_abi(16),
-                CW::from_abi(16),
-                HWND::null(),
-                0,
-                0x40_0000,
-                Ptr::new(0),
-            );
-            assert!(!dlg.is_null());
-            calls.borrow_mut().clear();
+            let mut e = env();
+            let ctx = &mut e.ctx;
+            let w = window(ctx);
+            e.calls.borrow_mut().clear();
 
-            // WM_KEYDOWN 'A' (lParam: scan code 0x1e, repeat 1).
-            ctx.memory
-                .write::<[u32; 7]>(MSG_AT, [dlg.to_raw(), 0x0100, 0x41, 0x001e_0001, 0, 0, 0]);
-            assert!(IsDialogMessageA(ctx, dlg, Ptr::new(MSG_AT)));
+            assert!(key(ctx, w, w, WM_KEYDOWN, 0x41, 0x1e)); // 'A'
             assert!(
-                calls
-                    .borrow()
-                    .iter()
-                    .any(|&(m, w)| m == 0x0100 && w == 0x41),
+                e.calls.borrow().contains(&(WM_GETDLGCODE, 0x41)),
+                "WM_GETDLGCODE not asked"
+            );
+            assert!(
+                e.calls.borrow().contains(&(WM_KEYDOWN, 0x41)),
                 "the WM_KEYDOWN wasn't dispatched"
             );
-            // The WM_CHAR TranslateMessage posted (PM_REMOVE, WM_CHAR only).
-            const PEEKED: u32 = 0x1_0800;
-            assert!(
-                PeekMessageA(ctx, Ptr::new(PEEKED), HWND::null(), 0x0102, 0x0102, 1),
-                "no WM_CHAR posted"
-            );
-            let m: [u32; 7] = ctx.memory.read(PEEKED);
-            assert_eq!([m[0], m[1], m[2]], [dlg.to_raw(), 0x0102, u32::from(b'a')]);
+            assert_eq!(posted(ctx, WM_CHAR), Some((w.to_raw(), u32::from(b'a'))));
 
-            // Enter and Escape: Wine's IsDialogMessageW handles them (WM_COMMAND IDOK/IDCANCEL
-            // when WM_GETDLGCODE, here DefWindowProcA's 0, doesn't ask for them) and returns
-            // before TranslateMessage, so no WM_CHAR 0d/1b (issue 1173).
-            for (vk, scan) in [(0x0d, 0x1c), (0x1b, 0x01)] {
-                ctx.memory.write::<[u32; 7]>(
-                    MSG_AT,
-                    [dlg.to_raw(), 0x0100, vk, (scan << 16) | 1, 0, 0, 0],
-                );
-                assert!(IsDialogMessageA(ctx, dlg, Ptr::new(MSG_AT)));
-                assert!(
-                    !PeekMessageA(ctx, Ptr::new(PEEKED), HWND::null(), 0x0102, 0x0102, 1),
-                    "a WM_CHAR posted for vk {vk:#x}"
-                );
+            assert!(key(ctx, w, w, WM_SYSKEYDOWN, 0x41, 0x1e));
+            assert_eq!(
+                posted(ctx, WM_SYSCHAR),
+                Some((w.to_raw(), u32::from(b'a')))
+            );
+        },
+    );
+}
+
+/// The navigation keys a window doesn't want (WM_GETDLGCODE 0, DefWindowProc's) are the
+/// dialog's: Wine handles Enter, Escape and the arrows before TranslateMessage, so no WM_CHAR
+/// 0d/1b (issue 1173). Tab on a window that isn't a dialog and has no tab stop is FALSE (Wine:
+/// GetNextDlgTabItem finds nothing), left to the caller. With DLGC_WANTALLKEYS every key is
+/// the window's, translated: Enter gives WM_CHAR 0d.
+#[test]
+fn is_dialog_message_navigation_keys() {
+    in_own_process(
+        concat!(module_path!(), "::is_dialog_message_navigation_keys"),
+        || {
+            let mut e = env();
+            let ctx = &mut e.ctx;
+            let w = window(ctx);
+
+            for (vk, scan) in [(0x0d, 0x1c), (0x1b, 0x01), (0x25, 0x4b)] {
+                assert!(key(ctx, w, w, WM_KEYDOWN, vk, scan), "vk {vk:#x}");
+                assert_eq!(posted(ctx, WM_CHAR), None, "a WM_CHAR for vk {vk:#x}");
             }
+
+            e.calls.borrow_mut().clear();
+            assert!(!key(ctx, w, w, WM_KEYDOWN, 0x09, 0x0f), "Tab on a non-dialog");
+            assert!(
+                !e.calls.borrow().contains(&(WM_KEYDOWN, 0x09)),
+                "Tab dispatched"
+            );
+            assert_eq!(posted(ctx, WM_CHAR), None);
+
+            e.dlg_code.set(DLGC_WANTALLKEYS);
+            assert!(key(ctx, w, w, WM_KEYDOWN, 0x0d, 0x1c));
+            assert_eq!(posted(ctx, WM_CHAR), Some((w.to_raw(), 0x0d)));
+            assert!(key(ctx, w, w, WM_KEYDOWN, 0x09, 0x0f));
+            assert_eq!(posted(ctx, WM_CHAR), Some((w.to_raw(), 0x09)));
+        },
+    );
+}
+
+/// Tab on a dialog (a "#32770" window) is the dialog's even without a control: TRUE, no
+/// WM_CHAR (Wine: WM_NEXTDLGCTL).
+#[test]
+fn is_dialog_message_tab_on_dialog() {
+    in_own_process(
+        concat!(module_path!(), "::is_dialog_message_tab_on_dialog"),
+        || {
+            let mut e = env();
+            let ctx = &mut e.ctx;
+            let dlg = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
+            assert!(!dlg.is_null());
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x09, 0x0f));
+            assert_eq!(posted(ctx, WM_CHAR), None);
         },
     );
 }
