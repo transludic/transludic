@@ -535,7 +535,9 @@ impl Host {
             // input ever comes here (see `poll`). A message that does nothing (no view scroll)
             // after a moment, so the caller looks at its own queue again (other threads' posts,
             // scripted input) rather than blocking for good (issue 962).
-            host::sleep(std::time::Duration::from_millis(10));
+            // (A real sleep, also under the virtual clock: advancing it here would let a
+            // thread in GetMessage push every thread's clock forward without bound.)
+            std::thread::sleep(std::time::Duration::from_millis(10));
             return host::Message::ViewScroll(0, 0);
         }
         self.main_thread.get().wait()

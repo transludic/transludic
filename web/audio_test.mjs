@@ -20,7 +20,21 @@ globalThis.addEventListener = () => {};
 const dir = mkdtempSync(join(tmpdir(), "audio-test-"));
 const ts = async (name) => (await transformWithOxc(readFileSync(new URL(`./${name}.ts`, import.meta.url), "utf8"), `${name}.ts`, { lang: "ts" })).code;
 for (const name of ["audio", "audiostate", "resample"]) writeFileSync(join(dir, `${name}.mjs`), (await ts(name)).replace(/"\.\/(\w+)\.js"/g, '"./$1.mjs"'));
-const { processor, audioStats, noteStreamStats, endStreamStats } = await import(join(dir, "audio.mjs"));
+// A page's audio for openAudio/closeAudio: a context whose suspend can be held, and nodes.
+let suspendGate;
+const nodes = [];
+globalThis.AudioContext = class {
+  state = "running"; sampleRate = 44100; destination = {};
+  audioWorklet = { addModule: async () => {} };
+  suspend() { this.state = "suspended"; return suspendGate ?? Promise.resolve(); }
+  resume() { this.state = "running"; return Promise.resolve(); }
+};
+globalThis.AudioWorkletNode = class {
+  constructor() { this.port = { postMessage: (m) => (this.posted ??= []).push(m) }; nodes.push(this); }
+  connect() {}
+  disconnect() {}
+};
+const { processor, audioStats, noteStreamStats, endStreamStats, openAudio, closeAudio, setAudioPaused } = await import(join(dir, "audio.mjs"));
 const { WRITE, READ, RUNNING, RELEASED } = await import(join(dir, "audiostate.mjs"));
 
 // ---- the worklet's processor, with an AudioWorkletGlobalScope's names
@@ -99,6 +113,51 @@ test("two streams' totals add up; a closed stream's stay", () => {
   noteStreamStats(music, stats(6, 5));
   assert(audioStats.dropouts === 7 && audioStats.longestMs === 9, `after a close: dropouts ${audioStats.dropouts}, longest ${audioStats.longestMs}`);
 });
+
+const settle = () => new Promise((ok) => setTimeout(ok, 0));
+const wasmMemory = { buffer: new SharedArrayBuffer(1 << 16) };
+const counters = (addr) => new Int32Array(wasmMemory.buffer, addr, 4);
+
+await (async () => {
+  // Issue 963: a stream closed before its player was made: the ring is released at once.
+  const addr = 1024;
+  const opening = openAudio(wasmMemory, addr, addr + 16, 4096, 44100, 2, () => {});
+  closeAudio(addr);
+  await opening;
+  test("a stream closed before its player was made releases its ring", () => assert(counters(addr)[RELEASED] === 1, "RELEASED"));
+})();
+
+await (async () => {
+  // Issue 970: a stats report on its way as the stream closed doesn't count it twice.
+  const addr = 2048;
+  await openAudio(wasmMemory, addr, addr + 16, 4096, 44100, 2, () => {});
+  const node = nodes.at(-1);
+  const before = audioStats.dropouts;
+  node.port.onmessage({ data: { frames: 0, audible: 0, underruns: 0, dropouts: 5, abrupt: 0, starvedMs: 0, longestMs: 0 } });
+  closeAudio(addr);
+  node.port.onmessage({ data: { frames: 0, audible: 0, underruns: 0, dropouts: 6, abrupt: 0, starvedMs: 0, longestMs: 0 } });
+  test("a closed stream's late report is ignored", () => assert(audioStats.dropouts === before + 5, `dropouts +${audioStats.dropouts - before}`));
+})();
+
+await (async () => {
+  // Issue 963: closed while openAudio waited on the suspend (a paused page): the ring, maybe
+  // another stream's by then, isn't touched.
+  const addr = 3072;
+  setAudioPaused(true);
+  let open;
+  suspendGate = new Promise((ok) => (open = ok));
+  const opening = openAudio(wasmMemory, addr, addr + 16, 4096, 44100, 2, () => {});
+  await settle();
+  closeAudio(addr);
+  const c = counters(addr);
+  c[WRITE] = 4096; c[READ] = 0; c[RUNNING] = 7; // (the next stream's, say)
+  open();
+  await opening;
+  suspendGate = undefined;
+  setAudioPaused(false);
+  test("a stream closed during openAudio's suspend: its ring left alone", () =>
+    assert(c[READ] === 0 && c[RUNNING] === 7, `READ ${c[READ]}, RUNNING ${c[RUNNING]}`));
+})();
 
 if (failed) {
   console.log(`${failed} failed`);

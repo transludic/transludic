@@ -164,6 +164,20 @@ fn mem_write_at(data: &mut Vec<u8>, pos: u64, buf: &[u8]) -> Result<usize> {
 
 /// Read from an in-memory file's bytes at `pos` into `buf`: how many bytes there were (0 at or
 /// past the end, whatever `pos` is).
+/// Set an in-memory file's length (SetEndOfFile), growing it with zeros: past what memory holds,
+/// an error as a full disk (issue 958), not a length cut to 32 bits or an allocation abort.
+fn mem_set_len(data: &mut Vec<u8>, len: u64) -> Result<()> {
+    let len = Some(len)
+        .filter(|&len| len <= MEM_FILE_MAX)
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or_else(disk_full)?;
+    if len > data.len() {
+        data.try_reserve(len - data.len()).map_err(|_| disk_full())?;
+    }
+    data.resize(len, 0);
+    Ok(())
+}
+
 fn mem_read_at(data: &[u8], pos: u64, buf: &mut [u8]) -> usize {
     let start = usize::try_from(pos).unwrap_or(usize::MAX).min(data.len());
     let src = data.get(start..).unwrap_or_default();
@@ -259,10 +273,7 @@ mod imp {
         pub fn set_len(&mut self, len: u64) -> Result<()> {
             match self {
                 File::Disk(f, _) => f.set_len(len),
-                File::Mem(m, _) => {
-                    m.lock().unwrap().resize(len as usize, 0);
-                    Ok(())
-                }
+                File::Mem(m, _) => mem_set_len(&mut m.lock().unwrap(), len),
             }
         }
     }
@@ -707,6 +718,9 @@ mod mem {
     /// `buf.len()` bytes from `offset` of version `id` of the file at `path`: kept here if it
     /// was retired, else from the page.
     fn read_version(path: &str, id: u32, offset: u64, buf: &mut [u8]) -> bool {
+        // (Not while the file is being rewritten: the page's copy could be the new version by
+        // the time it's read, cached as this one, issue 974. See CHANGING.)
+        let _changing = changing();
         if let Some(data) = fs().as_ref().unwrap().retired.get(&id) {
             let at = offset as usize;
             let Some(part) = data.get(at..at + buf.len()) else {
@@ -965,7 +979,7 @@ mod mem {
             if !self.writable {
                 return Err(not_writable());
             }
-            self.data.resize(len as usize, 0);
+            mem_set_len(&mut self.data, len)?;
             self.dirty = true;
             Ok(())
         }

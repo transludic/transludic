@@ -1,7 +1,7 @@
 //! In-memory files at positions the guest chose (issue 958): SetFilePointerEx can put a file's
 //! position anywhere, and a write there must fail as a full disk does, not wrap, truncate the
 //! position to 32 bits, or abort on the allocation.
-use super::{MEM_FILE_MAX, mem_read_at, mem_write_at};
+use super::{MEM_FILE_MAX, mem_read_at, mem_set_len, mem_write_at};
 
 #[test]
 fn write_past_the_end_grows_with_zeros() {
@@ -42,4 +42,17 @@ fn read_at_or_past_the_end_reads_nothing() {
     // A position of 4 GiB + 1 read at offset 1 once cut to 32 bits.
     assert_eq!(mem_read_at(&data, (1 << 32) + 1, &mut buf), 0);
     assert_eq!(mem_read_at(&data, u64::MAX, &mut buf), 0);
+}
+
+#[test]
+fn set_len_past_the_largest_file_fails() {
+    let mut data = vec![1u8; 4];
+    mem_set_len(&mut data, 8).unwrap();
+    assert_eq!(data, [1, 1, 1, 1, 0, 0, 0, 0]);
+    mem_set_len(&mut data, 2).unwrap();
+    assert_eq!(data, [1, 1]);
+    // SetEndOfFile at 4 GiB and more: cut to 32 bits on wasm32 it truncated the file.
+    assert!(mem_set_len(&mut data, (1 << 32) + 1).is_err());
+    assert!(mem_set_len(&mut data, u64::MAX).is_err());
+    assert_eq!(data, [1, 1], "unchanged");
 }

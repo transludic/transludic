@@ -142,6 +142,11 @@ impl AudioStream {
     }
 
     pub fn queued_bytes(&self) -> u32 {
+        // Under the virtual clock a position read moves it as a clock read does (issue 964:
+        // the drain otherwise never ends for a program spinning on the position).
+        if crate::vclock::on() {
+            crate::vclock::advance(std::time::Duration::from_nanos(crate::vclock::QUERY_NS));
+        }
         let ring = self.ring;
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let (queued, switched) = queue.queued(

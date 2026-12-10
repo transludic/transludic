@@ -119,6 +119,8 @@ class RingPlayer extends AudioWorkletProcessor {
     if (Atomics.load(this.counters, ${RUNNING}) === 0) {
       this.gain = 0;
       this.muted = true;
+      if (this.tap) this.tapOut(outputs[0], outputs[0][0].length);
+      this.report();
       return true;
     }
     const out = outputs[0];
@@ -189,11 +191,14 @@ class RingPlayer extends AudioWorkletProcessor {
       if (peak > 1 / 256) this.stats.audible += n;
     }
     if (this.tap) this.tapOut(out, n);
+    this.report();
+    return true;
+  }
+  report() {
     if (currentTime - this.lastReport >= 1) {
       this.lastReport = currentTime;
       this.port.postMessage(this.stats);
     }
-    return true;
   }
 }
 registerProcessor("ring-player", RingPlayer);
@@ -333,6 +338,8 @@ export async function openAudio(
   });
   node.port.onmessage = (e) => {
     if (e.data.tap) return tapped.push(e.data.tap);
+    // (A report on its way when the stream closed: its totals are counted as closed already.)
+    if (rings.get(countersAddr)?.node !== node) return;
     noteStreamStats(node, e.data);
   };
   node.onprocessorerror = () => report("audio: the player stopped with an error");
@@ -341,6 +348,8 @@ export async function openAudio(
   const counters = new Int32Array(buffer, countersAddr, 4);
   rings.set(countersAddr, { counters, node });
   if (paused) await c.suspend();
+  // Closed meanwhile: the ring may be another stream's already (RELEASED), not to be touched.
+  if (rings.get(countersAddr)?.node !== node) return;
   publishAudioState(c.state, counters);
   report(`audio: ${rate} Hz, ${channels} ch, context ${c.sampleRate} Hz, ${c.state}` +
     (c.state === "running" ? "" : " (tap to start)"));
