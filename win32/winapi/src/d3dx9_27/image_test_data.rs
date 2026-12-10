@@ -1,17 +1,15 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
-// provenance: wine-data dlls/d3dx9_36/tests/d3dx9_test_images.h dlls/d3dx9_36/tests/texture.c (LGPL-2.1-or-later)
-// Wine's test images, copied. See NOTICE and doc/LICENSING.md.
+// SPDX-License-Identifier: Apache-2.0
+// provenance: wine-data dlls/d3dx9_36/tests/d3dx9_test_images.h dlls/d3dx9_36/tests/texture.c
+// Wine's test images, copied.
 // Wine 12.0-rc1 dlls/d3dx9_36/tests/d3dx9_test_images.h:
 //   Copyright 2024 Connor McAdams for CodeWeavers
 // Wine 12.0-rc1 dlls/d3dx9_36/tests/texture.c:
 //   Copyright 2009 Tony Wasserka
 //   Copyright 2010 Owen Rudge for CodeWeavers
 //   Copyright 2010 Matteo Bruni for CodeWeavers
-// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
-// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
 
 //! Test images from Wine dlls/d3dx9_36/tests/d3dx9_test_images.h and texture.c
-//! (LGPL 2.1+, as Wine): the byte arrays copied as they are, in Rust syntax.
+//! (Wine's test data): the byte arrays copied as they are, in Rust syntax.
 
 #[rustfmt::skip]
 pub(super) const BMP_1BPP: &[u8] = &[

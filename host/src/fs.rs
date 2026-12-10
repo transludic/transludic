@@ -130,6 +130,72 @@ pub fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// The largest in-memory file (the browser's files, the native overlay): 4 GiB, what a FAT32
+/// volume holds and more than wasm32 memory. A write past it fails as a full disk would.
+const MEM_FILE_MAX: u64 = 1 << 32;
+
+fn disk_full() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::StorageFull,
+        "write past what an in-memory file can hold",
+    )
+}
+
+/// Write `buf` at `pos` into an in-memory file's bytes, growing them with zeros as needed. A
+/// position the guest chose (SetFilePointerEx) past what memory holds is an error, as a full disk
+/// is: never a wrapped `pos + len` and a panic, a position cut to 32 bits, or an allocation abort
+/// (issue 958).
+fn mem_write_at(data: &mut Vec<u8>, pos: u64, buf: &[u8]) -> Result<usize> {
+    let end = pos
+        .checked_add(buf.len() as u64)
+        .filter(|&end| end <= MEM_FILE_MAX)
+        .and_then(|end| usize::try_from(end).ok())
+        .ok_or_else(disk_full)?;
+    let start = end - buf.len();
+    if data.len() < end {
+        data.try_reserve(end - data.len()).map_err(|_| disk_full())?;
+        data.resize(end, 0);
+    }
+    data.get_mut(start..end)
+        .ok_or_else(disk_full)?
+        .copy_from_slice(buf);
+    Ok(buf.len())
+}
+
+/// Read from an in-memory file's bytes at `pos` into `buf`: how many bytes there were (0 at or
+/// past the end, whatever `pos` is).
+/// Set an in-memory file's length (SetEndOfFile), growing it with zeros: past what memory holds,
+/// an error as a full disk (issue 958), not a length cut to 32 bits or an allocation abort.
+fn mem_set_len(data: &mut Vec<u8>, len: u64) -> Result<()> {
+    let len = Some(len)
+        .filter(|&len| len <= MEM_FILE_MAX)
+        .and_then(|len| usize::try_from(len).ok())
+        .ok_or_else(disk_full)?;
+    if len > data.len() {
+        data.try_reserve(len - data.len()).map_err(|_| disk_full())?;
+    }
+    data.resize(len, 0);
+    Ok(())
+}
+
+fn mem_read_at(data: &[u8], pos: u64, buf: &mut [u8]) -> usize {
+    let start = usize::try_from(pos).unwrap_or(usize::MAX).min(data.len());
+    let src = data.get(start..).unwrap_or_default();
+    let n = buf.len().min(src.len());
+    if let (Some(dst), Some(src)) = (buf.get_mut(..n), src.get(..n)) {
+        dst.copy_from_slice(src);
+    }
+    n
+}
+
+#[cfg(test)]
+#[path = "fs_tests_pos.rs"]
+mod tests_pos;
+
+#[cfg(test)]
+#[path = "fs_tests_versions.rs"]
+mod tests_versions;
+
 #[cfg(not(target_family = "wasm"))]
 mod imp {
     use super::*;
@@ -207,10 +273,7 @@ mod imp {
         pub fn set_len(&mut self, len: u64) -> Result<()> {
             match self {
                 File::Disk(f, _) => f.set_len(len),
-                File::Mem(m, _) => {
-                    m.lock().unwrap().resize(len as usize, 0);
-                    Ok(())
-                }
+                File::Mem(m, _) => mem_set_len(&mut m.lock().unwrap(), len),
             }
         }
     }
@@ -224,10 +287,7 @@ mod imp {
                     Ok(n)
                 }
                 File::Mem(m, pos) => {
-                    let m = m.lock().unwrap();
-                    let start = (*pos as usize).min(m.len());
-                    let n = buf.len().min(m.len() - start);
-                    buf[..n].copy_from_slice(&m[start..start + n]);
+                    let n = mem_read_at(&m.lock().unwrap(), *pos, buf);
                     *pos += n as u64;
                     Ok(n)
                 }
@@ -244,14 +304,9 @@ mod imp {
                     Ok(n)
                 }
                 File::Mem(m, pos) => {
-                    let mut m = m.lock().unwrap();
-                    let start = *pos as usize;
-                    if m.len() < start + buf.len() {
-                        m.resize(start + buf.len(), 0);
-                    }
-                    m[start..start + buf.len()].copy_from_slice(buf);
-                    *pos += buf.len() as u64;
-                    Ok(buf.len())
+                    let n = mem_write_at(&mut m.lock().unwrap(), *pos, buf)?;
+                    *pos += n as u64;
+                    Ok(n)
                 }
             }
         }
@@ -538,7 +593,22 @@ mod mem {
             buf.copy_from_slice(&data[at..at + buf.len()]);
             true
         }
+        /// A test's hook, run as the page is given a new version of the path it names, before
+        /// it replaces the old one.
+        pub type PersistHook = (String, Box<dyn FnOnce() + Send>);
+        pub static ON_PERSIST: Mutex<Option<PersistHook>> = Mutex::new(None);
+
         pub fn persist_file(path: &str, data: &[u8]) -> bool {
+            let hook = {
+                let mut hook = ON_PERSIST.lock().unwrap();
+                match hook.as_ref() {
+                    Some((p, _)) if p == path => hook.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_, f)) = hook {
+                f();
+            }
             FILES
                 .lock()
                 .unwrap()
@@ -586,6 +656,17 @@ mod mem {
         } else {
             Err(not_found())
         })
+    }
+
+    /// Held while a file's contents change (its readers' version kept, the page given the new
+    /// one, the new version recorded: retire, persist, files.insert) and while open takes a
+    /// version. The fs lock isn't held across the page's calls, so without this a reader could
+    /// open the old version between retire, which found no readers, and persist, and then read
+    /// the new bytes, by path, into it (issue 974). Taken before the fs lock, never inside it.
+    static CHANGING: Mutex<()> = Mutex::new(());
+
+    fn changing() -> MutexGuard<'static, ()> {
+        CHANGING.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// `path` now holds `data`: given to the page to keep, and then read back from it like the
@@ -637,6 +718,9 @@ mod mem {
     /// `buf.len()` bytes from `offset` of version `id` of the file at `path`: kept here if it
     /// was retired, else from the page.
     fn read_version(path: &str, id: u32, offset: u64, buf: &mut [u8]) -> bool {
+        // (Not while the file is being rewritten: the page's copy could be the new version by
+        // the time it's read, cached as this one, issue 974. See CHANGING.)
+        let _changing = changing();
         if let Some(data) = fs().as_ref().unwrap().retired.get(&id) {
             let at = offset as usize;
             let Some(part) = data.get(at..at + buf.len()) else {
@@ -895,7 +979,7 @@ mod mem {
             if !self.writable {
                 return Err(not_writable());
             }
-            self.data.resize(len as usize, 0);
+            mem_set_len(&mut self.data, len)?;
             self.dirty = true;
             Ok(())
         }
@@ -907,6 +991,7 @@ mod mem {
                 return;
             }
             self.dirty = false;
+            let _changing = changing();
             retire(&self.path);
             let content = persist(&self.path, &self.data);
             let existed = fs()
@@ -963,9 +1048,7 @@ mod mem {
                 self.pos += n;
                 return Ok(n as usize);
             }
-            let start = (self.pos as usize).min(self.data.len());
-            let n = buf.len().min(self.data.len() - start);
-            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            let n = mem_read_at(&self.data, self.pos, buf);
             self.pos += n as u64;
             Ok(n)
         }
@@ -976,14 +1059,10 @@ mod mem {
             if !self.writable {
                 return Err(not_writable());
             }
-            let start = self.pos as usize;
-            if self.data.len() < start + buf.len() {
-                self.data.resize(start + buf.len(), 0);
-            }
-            self.data[start..start + buf.len()].copy_from_slice(buf);
-            self.pos += buf.len() as u64;
+            let n = mem_write_at(&mut self.data, self.pos, buf)?;
+            self.pos += n as u64;
             self.dirty = true;
-            Ok(buf.len())
+            Ok(n)
         }
 
         fn flush(&mut self) -> Result<()> {
@@ -995,24 +1074,30 @@ mod mem {
     impl Seek for File {
         fn seek(&mut self, pos: std::io::SeekFrom) -> Result<u64> {
             use std::io::SeekFrom::*;
+            // (Checked: positions are the guest's, issue 958.)
             let base = match pos {
-                Start(n) => n as i64,
-                Current(n) => self.pos as i64 + n,
-                End(n) => self.remote.map_or(self.data.len() as u64, |r| r.0) as i64 + n,
+                Start(n) => Some(n),
+                Current(n) => self.pos.checked_add_signed(n),
+                End(n) => self
+                    .remote
+                    .map_or(self.data.len() as u64, |r| r.0)
+                    .checked_add_signed(n),
             };
-            if base < 0 {
+            let Some(base) = base else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "seek before start",
                 ));
-            }
-            self.pos = base as u64;
+            };
+            self.pos = base;
             Ok(self.pos)
         }
     }
 
     pub fn open(path: &Path, options: OpenOptions) -> Result<File> {
         let path = normalize(path);
+        // (Not while the file is being rewritten: see CHANGING.)
+        let _changing = changing();
         let exists = fs().as_ref().unwrap().files.contains_key(&path);
         if exists && options.create_new {
             return Err(std::io::Error::new(
@@ -1134,6 +1219,7 @@ mod mem {
 
     pub fn remove_file(path: &Path) -> Result<()> {
         let path = normalize(path);
+        let _changing = changing();
         retire(&path);
         let removed = {
             let mut fs = fs();
@@ -1210,6 +1296,7 @@ mod mem {
 
     pub fn rename(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
+        let _changing = changing();
         let data = contents(&from).ok_or_else(not_found)??;
         retire(&from);
         retire(&to);
@@ -1228,6 +1315,7 @@ mod mem {
 
     pub fn copy(from: &Path, to: &Path) -> Result<()> {
         let (from, to) = (normalize(from), normalize(to));
+        let _changing = changing();
         let data = contents(&from).ok_or_else(not_found)??;
         retire(&to);
         let content = persist(&to, &data);
