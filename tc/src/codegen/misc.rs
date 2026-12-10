@@ -26,26 +26,47 @@ fn cmov_cond(m: iced_x86::Mnemonic) -> Option<String> {
 }
 
 impl<'a> CodeGen<'a> {
+    /// The runtime's word push: ss:sp in real-mode code, esp flat in 32-bit code (issue 903).
+    fn push16(&self) -> &'static str {
+        if self.module.segment_addressed() {
+            "push16"
+        } else {
+            "push16_flat"
+        }
+    }
+
+    /// The word pop matching push16.
+    fn pop16(&self) -> &'static str {
+        if self.module.segment_addressed() {
+            "pop16"
+        } else {
+            "pop16_flat"
+        }
+    }
+
     pub fn codegen_misc(&mut self, instr: &iced_x86::Instruction) -> bool {
         use iced_x86::Mnemonic::*;
         match instr.mnemonic() {
-            // In 32-bit code, push/pop of a segment register moves 4 bytes.
+            // In 32-bit code, push/pop of a segment register moves 4 bytes; under a 66 prefix
+            // (pushw ds), 2, as the word forms below (issue 882).
             Push if self.module.bitness() == 32
                 && instr.op_kind(0) == iced_x86::OpKind::Register
-                && instr.op_register(0).is_segment_register() =>
+                && instr.op_register(0).is_segment_register()
+                && instr.stack_pointer_increment() == -4 =>
             {
                 self.line(format!("ctx.push32({} as u32);", self.get_op(instr, 0)));
             }
             Pop if self.module.bitness() == 32
                 && instr.op_kind(0) == iced_x86::OpKind::Register
-                && instr.op_register(0).is_segment_register() =>
+                && instr.op_register(0).is_segment_register()
+                && instr.stack_pointer_increment() == 4 =>
             {
                 self.line("let x = ctx.pop32();");
                 self.line(self.set_op(instr, 0, "x as u16".into()))
             }
             Push => {
                 let func = match op_size(instr, 0) {
-                    16 => "push16",
+                    16 => self.push16(),
                     32 => "push32",
                     64 => "push64",
                     _ => return false,
@@ -54,7 +75,7 @@ impl<'a> CodeGen<'a> {
             }
             Pop => {
                 let func = match op_size(instr, 0) {
-                    16 => "pop16",
+                    16 => self.pop16(),
                     32 => "pop32",
                     64 => "pop64",
                     _ => return false,
@@ -194,8 +215,8 @@ impl<'a> CodeGen<'a> {
             }
 
             Lea => {
-                // Note: in 16-bit mode lea ignores segment registers.
-                let addr = self.gen_addr_offset(instr);
+                // lea ignores the segment (Intel SDM LEA), in every mode.
+                let addr = self.gen_effective_addr(instr);
                 // 64-bit code computes the address in u64; a smaller destination takes its
                 // low bits.
                 let addr = if long_mode() {
@@ -397,11 +418,13 @@ impl<'a> CodeGen<'a> {
             Sti if self.module.is_flat_dos() || self.module.is_dos() => {
                 self.line("runtime::dos::set_if(true);")
             }
-            Pushf if self.module.is_dos() => self.line(
-                "ctx.push16(((ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit()) as u16);",
-            ),
-            Popf if self.module.is_dos() => {
-                self.line("let popped_flags = ctx.pop16();");
+            // pushf/popf with a 16-bit operand: flat DOS too (issue 893).
+            Pushf if self.module.is_flat_dos() || self.module.is_dos() => self.line(format!(
+                "ctx.{}(((ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit()) as u16);",
+                self.push16()
+            )),
+            Popf if self.module.is_flat_dos() || self.module.is_dos() => {
+                self.line(format!("let popped_flags = ctx.{}();", self.pop16()));
                 self.line(format!(
                     "runtime::dos::set_if_at(popped_flags & 0x200 != 0, {:#x});",
                     instr.ip32()
@@ -419,7 +442,10 @@ impl<'a> CodeGen<'a> {
                 ));
                 self.line("ctx.cpu.flags = Flags::from_bits_retain(popped_flags);");
             }
-            Pushf => self.line("ctx.push16(ctx.cpu.flags.bits() as u16);"),
+            Pushf => self.line(format!(
+                "ctx.{}(ctx.cpu.flags.bits() as u16);",
+                self.push16()
+            )),
             Pushfd => self.line("ctx.push32(ctx.cpu.flags.bits());"),
             Pushfq => self.line("ctx.push64(ctx.cpu.flags.bits() as u64);"),
             Popfq => {
@@ -427,7 +453,7 @@ impl<'a> CodeGen<'a> {
                 self.line("ctx.cpu.flags = Flags::from_bits_retain(popped_flags);");
             }
             Popf => {
-                self.line("let popped_flags = ctx.pop16();");
+                self.line(format!("let popped_flags = ctx.{}();", self.pop16()));
                 self.line("ctx.cpu.flags = Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xFFFF_0000) | popped_flags as u32);");
             }
             Popfd => {
