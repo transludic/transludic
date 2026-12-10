@@ -31,8 +31,6 @@ mod d3dx_imports_tests;
 mod batch8_tests;
 #[cfg(test)]
 mod batch9_tests;
-#[cfg(test)]
-mod locale_named_tests;
 mod cxx;
 mod cxx_eh;
 #[cfg(test)]
@@ -43,6 +41,10 @@ mod environ_tests;
 mod heap;
 mod locale;
 mod locale_cp1252;
+#[cfg(test)]
+mod locale_named_tests;
+#[cfg(test)]
+mod locale_tests;
 mod locale_wine;
 mod math;
 mod mblen;
@@ -60,18 +62,22 @@ mod scanf;
 mod setjmp;
 mod startup;
 mod stdio;
+#[cfg(test)]
+mod stdio_ms_tests;
 mod strftime;
 mod strftime_ms;
 mod string;
 #[cfg(test)]
 mod tests;
 mod time;
+#[cfg(test)]
+mod time_tests;
+#[cfg(all(test, feature = "x64"))]
+mod time_x64_tests;
+mod tz;
 mod undname;
 #[cfg(test)]
 mod undname_tests;
-#[cfg(test)]
-mod time_tests;
-mod tz;
 pub mod version;
 mod wide;
 

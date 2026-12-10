@@ -21,9 +21,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use runtime::Context;
 
-use super::{
-    EBADF, EILSEQ, EINVAL, ENOENT, block, errno_value, galloc, io_errno, ptr_size, set_errno, state,
-};
+use super::{EBADF, EILSEQ, EINVAL, ENOENT, block, galloc, io_errno, ptr_size, set_errno, state};
 use crate::kernel32::{self, Object};
 
 const IOB_ENTRIES: u32 = 20;
@@ -98,10 +96,9 @@ pub(super) fn iob(ctx: &mut Context) -> u32 {
             let file = iob + size * i as u32;
             init_file(ctx, file, flag, i as i32);
         }
-        for i in 3..IOB_ENTRIES {
-            ctx.memory
-                .write::<i32>(iob + size * i + 3 * ptr_size(ctx) + 4, -1);
-        }
+        // The other entries stay zero, _file included (issue 0821: Microsoft's msvcrt.dll 6.00
+        // and msvcr71 7.10, run natively, and Wine 12 all show iob[3..] file=0 flag=0:
+        // tools/wineprobe/msvcrt_stdio_ms). A free entry is one with no flags (new_file).
     })
 }
 
@@ -926,7 +923,12 @@ pub fn fsetpos(ctx: &mut Context, file: u32, pos: u32) -> i32 {
     let p = ctx.memory.read::<i64>(pos);
     match whence(p, 0) {
         Some(pos) => seek_file(ctx, file, pos),
-        None => -1,
+        // A negative position: -1 and EINVAL (issue 0835: Microsoft 6.00/7.10 natively and Wine
+        // 12, fsetpos(-5)=-1 errno=22: tools/wineprobe/msvcrt_stdio_ms).
+        None => {
+            set_errno(ctx, EINVAL);
+            -1
+        }
     }
 }
 
@@ -1158,18 +1160,22 @@ pub fn _findnext64(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
     }
 }
 
+/// _findclose: close a _findfirst handle. Microsoft's msvcrt.dll 6.00 and msvcr71 7.10 (run
+/// natively under Wine 12: tools/wineprobe/msvcrt_stdio_ms) give 0 with errno untouched for a
+/// handle already closed (issue 0824; Wine 12 the same) and -1 with EINVAL for -1 (Wine: EBADF,
+/// from FindClose's ERROR_INVALID_HANDLE; Microsoft's runtime sets EINVAL on any FindClose
+/// failure). A handle that was never a find handle is treated as a closed one.
+// Wine: dlls/msvcrt/dir.c _findclose (FindClose; on failure msvcrt_set_errno, -1)
 #[win32_derive::dllexport(cdecl)]
 pub fn _findclose(ctx: &mut Context, handle: u32) -> i32 {
-    match kernel32::lock()
-        .objects
-        .remove(crate::HANDLE::from_raw(handle))
-    {
-        Some(_) => 0,
-        None => {
-            set_errno(ctx, EINVAL);
-            -1
-        }
+    if handle == u32::MAX {
+        set_errno(ctx, EINVAL);
+        return -1;
     }
+    kernel32::lock()
+        .objects
+        .remove(crate::HANDLE::from_raw(handle));
+    0
 }
 
 #[win32_derive::dllexport(cdecl)]
@@ -1508,9 +1514,12 @@ pub fn _chsize(ctx: &mut Context, fd: i32, size: i32) -> i32 {
         return -1;
     };
     let Some((Target::File(h), _, _)) = fd_info(fd) else {
-        // Wine's _chsize_s returns *_errno() for an unknown descriptor without setting it, so
-        // _chsize gives 0 when errno was 0 (recorded: _chsize(99)=0 errno=0) and -1 otherwise.
-        return if errno_value(ctx) == 0 { 0 } else { -1 };
+        // Microsoft's msvcrt.dll 6.00 and msvcr71 7.10 (run natively: tools/wineprobe/
+        // msvcrt_stdio_ms) give -1 and EBADF for a descriptor that isn't open, whatever errno
+        // was (issue 1191). Wine's _chsize_s returns *_errno() without setting it (0 when errno
+        // was 0); Microsoft's behaviour wins.
+        set_errno(ctx, EBADF);
+        return -1;
     };
     match with_file(h, |f| f.set_len(size)) {
         Some(Ok(())) => 0,

@@ -237,9 +237,16 @@ pub fn _time32(ctx: &mut Context, out: u32) -> i32 {
     t
 }
 
+/// time: _time32 in a 32-bit program, _time64 in a 64-bit one (issue 0917: x64 programs' time_t
+/// is 64 bits).
+// Wine: dlls/msvcrt/msvcrt.spec time (-arch=win32 _time32, -arch=win64 _time64)
 #[win32_derive::dllexport(cdecl)]
-pub fn time(ctx: &mut Context, out: u32) -> i32 {
-    _time32(ctx, out)
+pub fn time(ctx: &mut Context, out: u32) -> i64 {
+    if ctx.cpu.long_mode() {
+        _time64(ctx, out)
+    } else {
+        i64::from(_time32(ctx, out))
+    }
 }
 
 /// gmtime of a 64-bit time: the thread's struct tm, or NULL out of range.
@@ -277,10 +284,14 @@ pub fn _gmtime32(ctx: &mut Context, t: u32) -> u32 {
     gmtime_of(ctx, i64::from(ctx.memory.read::<i32>(t)))
 }
 
-// Wine: dlls/msvcrt/msvcrt.spec gmtime (_gmtime32 on win32)
+// Wine: dlls/msvcrt/msvcrt.spec gmtime (-arch=win32 _gmtime32, -arch=win64 _gmtime64)
 #[win32_derive::dllexport(cdecl)]
 pub fn gmtime(ctx: &mut Context, t: u32) -> u32 {
-    _gmtime32(ctx, t)
+    if ctx.cpu.long_mode() {
+        _gmtime64(ctx, t)
+    } else {
+        _gmtime32(ctx, t)
+    }
 }
 
 /// _gmtime64_s / _gmtime32_s: gmtime into *res; EINVAL for NULL or out of range, *res all -1.
@@ -351,10 +362,14 @@ pub fn _localtime32(ctx: &mut Context, t: u32) -> u32 {
     localtime_of(ctx, i64::from(ctx.memory.read::<i32>(t)))
 }
 
-// Wine: dlls/msvcrt/msvcrt.spec localtime (_localtime32 on win32)
+// Wine: dlls/msvcrt/msvcrt.spec localtime (-arch=win32 _localtime32, -arch=win64 _localtime64)
 #[win32_derive::dllexport(cdecl)]
 pub fn localtime(ctx: &mut Context, t: u32) -> u32 {
-    _localtime32(ctx, t)
+    if ctx.cpu.long_mode() {
+        _localtime64(ctx, t)
+    } else {
+        _localtime32(ctx, t)
+    }
 }
 
 /// _localtime64_s / _localtime32_s: localtime into *res; EINVAL for NULL or out of range, *res
@@ -524,10 +539,14 @@ pub fn _mktime32(ctx: &mut Context, tm: u32) -> i32 {
     i32::try_from(t).unwrap_or(-1)
 }
 
-// Wine: dlls/msvcrt/msvcrt.spec mktime (_mktime32 on win32)
+// Wine: dlls/msvcrt/msvcrt.spec mktime (-arch=win32 _mktime32, -arch=win64 _mktime64)
 #[win32_derive::dllexport(cdecl)]
-pub fn mktime(ctx: &mut Context, tm: u32) -> i32 {
-    _mktime32(ctx, tm)
+pub fn mktime(ctx: &mut Context, tm: u32) -> i64 {
+    if ctx.cpu.long_mode() {
+        _mktime64(ctx, tm)
+    } else {
+        i64::from(_mktime32(ctx, tm))
+    }
 }
 
 /// _mkgmtime64 / _mkgmtime32 / _mkgmtime: *tm as UTC (tm_isdst ignored), *tm normalized.
@@ -551,10 +570,14 @@ pub fn _mkgmtime32(ctx: &mut Context, tm: u32) -> i32 {
     i32::try_from(mktime_wine(ctx, tm, false)).unwrap_or(-1)
 }
 
-// Wine: dlls/msvcrt/msvcrt.spec _mkgmtime (_mkgmtime32 on win32)
+// Wine: dlls/msvcrt/msvcrt.spec _mkgmtime (-arch=win32 _mkgmtime32, -arch=win64 _mkgmtime64)
 #[win32_derive::dllexport(cdecl)]
-pub fn _mkgmtime(ctx: &mut Context, tm: u32) -> i32 {
-    _mkgmtime32(ctx, tm)
+pub fn _mkgmtime(ctx: &mut Context, tm: u32) -> i64 {
+    if ctx.cpu.long_mode() {
+        _mkgmtime64(ctx, tm)
+    } else {
+        i64::from(_mkgmtime32(ctx, tm))
+    }
 }
 
 // provenance: wine-port dlls/msvcrt/time.c asctime_buf (lines 1610-1638) (LGPL-2.1-or-later)
@@ -633,10 +656,15 @@ pub fn _ctime32(ctx: &mut Context, t: u32) -> u32 {
     if tm == 0 { 0 } else { asctime(ctx, tm) }
 }
 
-// Wine: dlls/msvcrt/msvcrt.spec ctime (_ctime32 on win32)
+// Wine: dlls/msvcrt/msvcrt.spec ctime (-arch=win32 _ctime32, -arch=win64 _ctime64; _wctime
+// follows it: -arch=win64 _wctime64)
 #[win32_derive::dllexport(cdecl)]
 pub fn ctime(ctx: &mut Context, t: u32) -> u32 {
-    _ctime32(ctx, t)
+    if ctx.cpu.long_mode() {
+        _ctime64(ctx, t)
+    } else {
+        _ctime32(ctx, t)
+    }
 }
 
 /// _ctime64_s / _ctime32_s: ctime's 26 characters into `out` (`len` >= 26).
@@ -930,7 +958,8 @@ pub fn clock(_ctx: &mut Context) -> i32 {
     ((now - start) / 1_000_000) as i32
 }
 
-/// _wctime: ctime as UTF-16, in the thread's buffer (26 characters).
+/// _wctime: ctime as UTF-16, in the thread's buffer (26 characters); through ctime, _wctime64 in a
+/// 64-bit program (issue 0917).
 // Wine: dlls/msvcrt/time.c _wctime32 (_wasctime(_localtime32(time)): asctime's text widened
 // into the thread's wasctime buffer; NULL when localtime fails).
 #[win32_derive::dllexport(cdecl)]

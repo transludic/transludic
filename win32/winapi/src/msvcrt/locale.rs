@@ -20,27 +20,68 @@ use std::sync::Mutex;
 use super::locale_wine::{self as lw, Spec};
 use super::{block, galloc, gstr, state, write_ptr};
 
-/// struct threadlocaleinfostruct (msvcrt before msvcr140, 32-bit) field offsets.
+/// struct threadlocaleinfostruct (msvcrt before msvcr140) field offsets. The fields up to
+/// lc_category are ints and LC_IDs at the same offsets in 32- and 64-bit programs; from
+/// lc_category on they follow the pointer size `ps` (4 or 8): lc_category[6] { locale, wlocale,
+/// refcount, wrefcount }, lc_clike, mb_cur_max, then ten pointers (issue 0914: the 32-bit
+/// offsets overran the block in x64 programs).
+// Wine: include/msvcrt/corecrt.h (struct threadlocaleinfostruct, _MSVCR_VER < 140; lc_handle is
+// __msvcrt_ulong, 4 bytes in Win64 too). Offsets are ABI facts.
 mod li {
     pub const REFCOUNT: u32 = 0;
     pub const CODEPAGE: u32 = 4;
     pub const COLLATE_CP: u32 = 8;
     pub const HANDLE: u32 = 12; // [6] LCID
     pub const ID: u32 = 36; // [6] LC_ID { wLanguage, wCountry, wCodePage }
-    pub const CATEGORY: u32 = 72; // [6] { locale, wlocale, refcount, wrefcount }
-    pub const CLIKE: u32 = 168;
-    pub const MB_CUR_MAX: u32 = 172;
-    pub const LCONV_INTL_REFCOUNT: u32 = 176;
-    pub const LCONV_NUM_REFCOUNT: u32 = 180;
-    pub const LCONV_MON_REFCOUNT: u32 = 184;
-    pub const LCONV: u32 = 188;
-    pub const CTYPE1_REFCOUNT: u32 = 192;
-    pub const CTYPE1: u32 = 196;
-    pub const PCTYPE: u32 = 200;
-    pub const PCLMAP: u32 = 204;
-    pub const PCUMAP: u32 = 208;
-    pub const TIME: u32 = 212;
-    pub const SIZE: u32 = 216;
+    const CATEGORY: u32 = 72;
+
+    /// lc_category[cat]; its refcount pointer is at + 2 * ps, wrefcount at + 3 * ps.
+    pub fn category(ps: u32, cat: u32) -> u32 {
+        CATEGORY.wrapping_add(cat.wrapping_mul(4).wrapping_mul(ps))
+    }
+    pub fn clike(ps: u32) -> u32 {
+        category(ps, 6)
+    }
+    pub fn mb_cur_max(ps: u32) -> u32 {
+        clike(ps).wrapping_add(4)
+    }
+    /// The i-th pointer after mb_cur_max.
+    fn ptr(ps: u32, i: u32) -> u32 {
+        clike(ps).wrapping_add(8).wrapping_add(i.wrapping_mul(ps))
+    }
+    pub fn lconv_intl_refcount(ps: u32) -> u32 {
+        ptr(ps, 0)
+    }
+    pub fn lconv_num_refcount(ps: u32) -> u32 {
+        ptr(ps, 1)
+    }
+    pub fn lconv_mon_refcount(ps: u32) -> u32 {
+        ptr(ps, 2)
+    }
+    pub fn lconv(ps: u32) -> u32 {
+        ptr(ps, 3)
+    }
+    pub fn ctype1_refcount(ps: u32) -> u32 {
+        ptr(ps, 4)
+    }
+    pub fn ctype1(ps: u32) -> u32 {
+        ptr(ps, 5)
+    }
+    pub fn pctype(ps: u32) -> u32 {
+        ptr(ps, 6)
+    }
+    pub fn pclmap(ps: u32) -> u32 {
+        ptr(ps, 7)
+    }
+    pub fn pcumap(ps: u32) -> u32 {
+        ptr(ps, 8)
+    }
+    pub fn time(ps: u32) -> u32 {
+        ptr(ps, 9)
+    }
+    pub fn size(ps: u32) -> u32 {
+        ptr(ps, 10)
+    }
 }
 
 /// threadmbcinfostruct: refcount, mbcodepage, ismbcodepage, mblcid, mbulinfo[6],
@@ -54,9 +95,31 @@ mod mb {
     pub const SIZE: u32 = 544;
 }
 
-/// __lc_time_data (msvcrt.dll): str[43], lcid, unk, refcount, wstr[43].
-pub(super) const TIME_SIZE: u32 = 43 * 4 + 12 + 43 * 4;
-const TIME_REFCOUNT: u32 = 43 * 4 + 8;
+/// __lc_time_data (msvcrt.dll, msvcr71..msvcr90): str[43], lcid, unk, refcount, wstr[43], with
+/// pointers of `ps` bytes (wstr aligned to them).
+// Wine: dlls/msvcrt/msvcrt.h (struct __lc_time_data). Offsets are ABI facts.
+pub(super) mod td {
+    pub fn str(ps: u32, i: u32) -> u32 {
+        i.wrapping_mul(ps)
+    }
+    pub fn lcid(ps: u32) -> u32 {
+        43u32.wrapping_mul(ps)
+    }
+    pub fn unk(ps: u32) -> u32 {
+        lcid(ps).wrapping_add(4)
+    }
+    pub fn refcount(ps: u32) -> u32 {
+        lcid(ps).wrapping_add(8)
+    }
+    pub fn wstr(ps: u32, i: u32) -> u32 {
+        let at = lcid(ps).wrapping_add(12);
+        let at = at.wrapping_add(ps - 1) & !(ps - 1);
+        at.wrapping_add(i.wrapping_mul(ps))
+    }
+    pub fn size(ps: u32) -> u32 {
+        wstr(ps, 43)
+    }
+}
 
 /// The C locale's names (Wine: dlls/msvcrt/locale.c cloc_time_data).
 const TIME_NAMES: [&str; 43] = [
@@ -137,11 +200,13 @@ fn wstr(ctx: &mut Context, s: &str) -> u32 {
 /// The current locale's __lc_time_data (threadlocinfo's lc_time_curr).
 pub(super) fn time_data(ctx: &mut Context) -> u32 {
     let l = current(ctx);
-    ctx.memory.read::<u32>(l.wrapping_add(li::TIME))
+    let ps = super::ptr_size(ctx);
+    ctx.memory.read::<u32>(l.wrapping_add(li::time(ps)))
 }
 
 fn locinfo(ctx: &mut Context) -> u32 {
-    block(ctx, "c_locinfo", li::SIZE, |ctx, a| {
+    let ps = super::ptr_size(ctx);
+    block(ctx, "c_locinfo", li::size(ps), |ctx, a| {
         if super::version::msvcr_ver() >= 100 {
             crate::faked::faked!(
                 kind: "differs",
@@ -152,18 +217,16 @@ fn locinfo(ctx: &mut Context) -> u32 {
         ctx.memory.write::<i32>(a.wrapping_add(li::REFCOUNT), 1);
         let c = super::static_str(ctx, "C");
         for cat in 1..6u32 {
-            let at = a
-                .wrapping_add(li::CATEGORY)
-                .wrapping_add(cat.wrapping_mul(16));
+            let at = a.wrapping_add(li::category(ps, cat));
             let refcount = galloc(ctx, 4);
             ctx.memory.write::<i32>(refcount, 1);
             write_ptr(ctx, at, c);
-            write_ptr(ctx, at.wrapping_add(8), refcount);
+            write_ptr(ctx, at.wrapping_add(2 * ps), refcount);
         }
-        ctx.memory.write::<i32>(a.wrapping_add(li::CLIKE), 1);
-        ctx.memory.write::<i32>(a.wrapping_add(li::MB_CUR_MAX), 1);
+        ctx.memory.write::<i32>(a.wrapping_add(li::clike(ps)), 1);
+        ctx.memory
+            .write::<i32>(a.wrapping_add(li::mb_cur_max(ps)), 1);
         // struct lconv: ten strings, then eight CHAR_MAX chars (pointer-sized strides).
-        let ps = super::ptr_size(ctx);
         let chars = lconv_chars(ctx);
         let lconv = galloc(ctx, chars.wrapping_add(8));
         let dot = super::static_str(ctx, ".");
@@ -176,9 +239,9 @@ fn locinfo(ctx: &mut Context) -> u32 {
             ctx.memory
                 .write::<u8>(lconv.wrapping_add(chars).wrapping_add(i), 127);
         }
-        write_ptr(ctx, a.wrapping_add(li::LCONV), lconv);
+        write_ptr(ctx, a.wrapping_add(li::lconv(ps)), lconv);
         let pctype = super::string::pctype_table(ctx);
-        write_ptr(ctx, a.wrapping_add(li::PCTYPE), pctype);
+        write_ptr(ctx, a.wrapping_add(li::pctype(ps)), pctype);
         let (lmap, umap) = (galloc(ctx, 256), galloc(ctx, 256));
         for c in 0..=255u8 {
             let l = if c.is_ascii_uppercase() {
@@ -194,20 +257,15 @@ fn locinfo(ctx: &mut Context) -> u32 {
             ctx.memory.write::<u8>(lmap.wrapping_add(u32::from(c)), l);
             ctx.memory.write::<u8>(umap.wrapping_add(u32::from(c)), u);
         }
-        write_ptr(ctx, a.wrapping_add(li::PCLMAP), lmap);
-        write_ptr(ctx, a.wrapping_add(li::PCUMAP), umap);
-        let time = galloc(ctx, TIME_SIZE);
+        write_ptr(ctx, a.wrapping_add(li::pclmap(ps)), lmap);
+        write_ptr(ctx, a.wrapping_add(li::pcumap(ps)), umap);
+        let time = galloc(ctx, td::size(ps));
         for (i, name) in TIME_NAMES.iter().enumerate() {
             let s = super::static_str(ctx, name);
             let w = wstr(ctx, name);
             let i = i as u32;
-            write_ptr(ctx, time.wrapping_add(i.wrapping_mul(4)), s);
-            write_ptr(
-                ctx,
-                time.wrapping_add(43 * 4 + 12)
-                    .wrapping_add(i.wrapping_mul(4)),
-                w,
-            );
+            write_ptr(ctx, time.wrapping_add(td::str(ps, i)), s);
+            write_ptr(ctx, time.wrapping_add(td::wstr(ps, i)), w);
         }
         // Wine: cloc_time_data's lcid MAKELCID(LANG_ENGLISH) (0x9, recorded: msvcrt_batch6).
         // Microsoft's msvcr71 (7.10.3052.4, run natively: crtcov's tools/wineprobe/msvcrt_ms.c)
@@ -217,10 +275,12 @@ fn locinfo(ctx: &mut Context) -> u32 {
         } else {
             0x9
         };
-        ctx.memory.write::<u32>(time.wrapping_add(43 * 4), lcid);
-        ctx.memory.write::<i32>(time.wrapping_add(43 * 4 + 4), 1);
-        ctx.memory.write::<i32>(time.wrapping_add(TIME_REFCOUNT), 1);
-        write_ptr(ctx, a.wrapping_add(li::TIME), time);
+        ctx.memory
+            .write::<u32>(time.wrapping_add(td::lcid(ps)), lcid);
+        ctx.memory.write::<i32>(time.wrapping_add(td::unk(ps)), 1);
+        ctx.memory
+            .write::<i32>(time.wrapping_add(td::refcount(ps)), 1);
+        write_ptr(ctx, a.wrapping_add(li::time(ps)), time);
     })
 }
 
@@ -265,13 +325,27 @@ fn add(ctx: &mut Context, at: u32, d: i32) {
 // never freed: the process holds a reference) (tools/wineprobe/msvcrt_batch8).
 fn reference(ctx: &mut Context, d: i32) -> (u32, u32) {
     let (l, m) = (current(ctx), mbcinfo(ctx));
+    reference_of(ctx, l, m, d);
+    (l, m)
+}
+
+/// Take or drop a reference on the locinfo `l` and mbcinfo `m` (either may be NULL: skipped, as
+/// Wine's free_locinfo and free_mbcinfo do).
+fn reference_of(ctx: &mut Context, l: u32, m: u32, d: i32) {
+    if m != 0 {
+        add(ctx, m.wrapping_add(mb::REFCOUNT), d);
+    }
+    if l == 0 {
+        return;
+    }
+    let ps = super::ptr_size(ctx);
     add(ctx, l.wrapping_add(li::REFCOUNT), d);
     // A named locale's lconv and ctype1 refcounts (NULL in C).
     for field in [
-        li::LCONV_INTL_REFCOUNT,
-        li::LCONV_NUM_REFCOUNT,
-        li::LCONV_MON_REFCOUNT,
-        li::CTYPE1_REFCOUNT,
+        li::lconv_intl_refcount(ps),
+        li::lconv_num_refcount(ps),
+        li::lconv_mon_refcount(ps),
+        li::ctype1_refcount(ps),
     ] {
         let p = ctx.memory.read::<u32>(l.wrapping_add(field));
         if p != 0 {
@@ -281,45 +355,47 @@ fn reference(ctx: &mut Context, d: i32) -> (u32, u32) {
     // The categories' references (lc_category[1..=5].refcount, and wrefcount where there is one:
     // none for C). The lconv and ctype1 refcounts are NULL for C, as Wine has them.
     for cat in 1..6u32 {
-        let at = l
-            .wrapping_add(li::CATEGORY)
-            .wrapping_add(cat.wrapping_mul(16));
-        for field in [8u32, 12] {
+        let at = l.wrapping_add(li::category(ps, cat));
+        for field in [2 * ps, 3 * ps] {
             let p = ctx.memory.read::<u32>(at.wrapping_add(field));
             if p != 0 {
                 add(ctx, p, d);
             }
         }
     }
-    let time = ctx.memory.read::<u32>(l.wrapping_add(li::TIME));
-    add(ctx, time.wrapping_add(TIME_REFCOUNT), d);
-    add(ctx, m.wrapping_add(mb::REFCOUNT), d);
-    (l, m)
+    let time = ctx.memory.read::<u32>(l.wrapping_add(li::time(ps)));
+    add(ctx, time.wrapping_add(td::refcount(ps)), d);
 }
 
-/// _get_current_locale: a malloc'ed _locale_t { locinfo, mbcinfo } referencing the thread's
-/// locale.
+/// _get_current_locale: a malloc'ed _locale_t { locinfo, mbcinfo } (two pointers) referencing
+/// the thread's locale.
 // Wine: dlls/msvcrt/locale.c _get_current_locale (get_current_locale_noalloc)
 #[win32_derive::dllexport(cdecl)]
 pub fn _get_current_locale(ctx: &mut Context) -> u32 {
-    let loc = super::malloc(ctx, 8);
+    let ps = super::ptr_size(ctx);
+    let loc = super::malloc(ctx, 2 * ps);
     if loc == 0 {
         return 0;
     }
     let (l, m) = reference(ctx, 1);
     write_ptr(ctx, loc, l);
-    write_ptr(ctx, loc.wrapping_add(4), m);
+    write_ptr(ctx, loc.wrapping_add(ps), m);
     loc
 }
 
-/// _free_locale: drop the references and free the _locale_t (NULL is ignored).
-// Wine: dlls/msvcrt/locale.c _free_locale
+/// _free_locale: drop the references of the locale `loc` holds (not the current one's: issue
+/// 0915) and free the _locale_t (NULL is ignored).
+// Wine: dlls/msvcrt/locale.c _free_locale (free_locale_noalloc: free_locinfo(locale->locinfo),
+// free_mbcinfo(locale->mbcinfo))
 #[win32_derive::dllexport(cdecl)]
 pub fn _free_locale(ctx: &mut Context, loc: u32) {
     if loc == 0 {
         return;
     }
-    reference(ctx, -1);
+    let ps = super::ptr_size(ctx);
+    let l = super::read_ptr(ctx, loc);
+    let m = super::read_ptr(ctx, loc.wrapping_add(ps));
+    reference_of(ctx, l, m, -1);
     super::free(ctx, loc);
 }
 
@@ -346,7 +422,8 @@ fn lconv_chars(ctx: &Context) -> u32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn localeconv(ctx: &mut Context) -> u32 {
     let l = current(ctx);
-    ctx.memory.read::<u32>(l.wrapping_add(li::LCONV))
+    let ps = super::ptr_size(ctx);
+    ctx.memory.read::<u32>(l.wrapping_add(li::lconv(ps)))
 }
 
 /// __lconv_init: make the C locale's lconv chars UCHAR_MAX (for code built with /J); returns 0.
@@ -356,7 +433,8 @@ pub fn localeconv(ctx: &mut Context) -> u32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn __lconv_init(ctx: &mut Context) -> i32 {
     let l = locinfo(ctx);
-    let lconv = ctx.memory.read::<u32>(l.wrapping_add(li::LCONV));
+    let ps = super::ptr_size(ctx);
+    let lconv = ctx.memory.read::<u32>(l.wrapping_add(li::lconv(ps)));
     let chars = lconv_chars(ctx);
     for i in 0..8u32 {
         ctx.memory
@@ -389,7 +467,8 @@ pub fn ___lc_handle_func(ctx: &mut Context) -> u32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn __pctype_func(ctx: &mut Context) -> u32 {
     let l = current(ctx);
-    ctx.memory.read::<u32>(l.wrapping_add(li::PCTYPE))
+    let ps = super::ptr_size(ctx);
+    ctx.memory.read::<u32>(l.wrapping_add(li::pctype(ps)))
 }
 
 // ---- named locales (issue 0609)
@@ -503,22 +582,20 @@ fn refcount(ctx: &mut Context) -> u32 {
 // (tools/wineprobe/locale_named: German's _Getdays is ":So.:Sonntag:Mo.:Montag..." and its time
 // lcid 407).
 fn named_time_data(ctx: &mut Context, loc: &'static crate::kernel32::Locale) -> u32 {
-    let time = galloc(ctx, TIME_SIZE);
+    let ps = super::ptr_size(ctx);
+    let time = galloc(ctx, td::size(ps));
     for (i, &t) in LCID_TIME_TYPES.iter().enumerate() {
         let s = info_str(ctx, loc, t);
         let w = wstr(ctx, crate::kernel32::info_w(loc, t).unwrap_or(""));
         let i = i as u32;
-        write_ptr(ctx, time.wrapping_add(i.wrapping_mul(4)), s);
-        write_ptr(
-            ctx,
-            time.wrapping_add(43 * 4 + 12)
-                .wrapping_add(i.wrapping_mul(4)),
-            w,
-        );
+        write_ptr(ctx, time.wrapping_add(td::str(ps, i)), s);
+        write_ptr(ctx, time.wrapping_add(td::wstr(ps, i)), w);
     }
-    ctx.memory.write::<u32>(time.wrapping_add(43 * 4), loc.lcid);
-    ctx.memory.write::<i32>(time.wrapping_add(43 * 4 + 4), 1);
-    ctx.memory.write::<i32>(time.wrapping_add(TIME_REFCOUNT), 1);
+    ctx.memory
+        .write::<u32>(time.wrapping_add(td::lcid(ps)), loc.lcid);
+    ctx.memory.write::<i32>(time.wrapping_add(td::unk(ps)), 1);
+    ctx.memory
+        .write::<i32>(time.wrapping_add(td::refcount(ps)), 1);
     time
 }
 
@@ -553,7 +630,7 @@ fn named_lconv(ctx: &mut Context, l: u32, spec: &Spec, c_lconv: u32) {
             .write::<u8>(lconv.wrapping_add(chars).wrapping_add(i), v);
     }
     let intl = refcount(ctx);
-    write_ptr(ctx, l.wrapping_add(li::LCONV_INTL_REFCOUNT), intl);
+    write_ptr(ctx, l.wrapping_add(li::lconv_intl_refcount(ps)), intl);
     let field = |i: u32| lconv.wrapping_add(i.wrapping_mul(ps));
     if let Some(loc) = spec[lw::LC_NUMERIC].locale() {
         let dp = info_str(ctx, loc, 0x0e);
@@ -564,7 +641,7 @@ fn named_lconv(ctx: &mut Context, l: u32, spec: &Spec, c_lconv: u32) {
         write_ptr(ctx, field(1), ts);
         write_ptr(ctx, field(2), g);
         let r = refcount(ctx);
-        write_ptr(ctx, l.wrapping_add(li::LCONV_NUM_REFCOUNT), r);
+        write_ptr(ctx, l.wrapping_add(li::lconv_num_refcount(ps)), r);
     }
     if let Some(loc) = spec[lw::LC_MONETARY].locale() {
         for (i, t) in [
@@ -590,9 +667,9 @@ fn named_lconv(ctx: &mut Context, l: u32, spec: &Spec, c_lconv: u32) {
                 .write::<u8>(lconv.wrapping_add(chars).wrapping_add(i as u32), v as u8);
         }
         let r = refcount(ctx);
-        write_ptr(ctx, l.wrapping_add(li::LCONV_MON_REFCOUNT), r);
+        write_ptr(ctx, l.wrapping_add(li::lconv_mon_refcount(ps)), r);
     }
-    write_ptr(ctx, l.wrapping_add(li::LCONV), lconv);
+    write_ptr(ctx, l.wrapping_add(li::lconv(ps)), lconv);
 }
 
 /// A named locale's threadlocinfo, laid out as create_locinfo leaves it.
@@ -606,13 +683,12 @@ fn named_lconv(ctx: &mut Context, l: u32, spec: &Spec, c_lconv: u32) {
 // codepage 1252, collate_cp 1252, clike 1).
 fn named_locinfo(ctx: &mut Context, spec: &Spec) -> u32 {
     let c = locinfo(ctx);
-    let a = galloc(ctx, li::SIZE);
+    let ps = super::ptr_size(ctx);
+    let a = galloc(ctx, li::size(ps));
     ctx.memory.write::<i32>(a.wrapping_add(li::REFCOUNT), 1);
     for (cat, cs) in spec.iter().enumerate().skip(1) {
         let i = cat as u32;
-        let at = a
-            .wrapping_add(li::CATEGORY)
-            .wrapping_add(i.wrapping_mul(16));
+        let at = a.wrapping_add(li::category(ps, i));
         let name = if cs.lcid == 0 {
             super::static_str(ctx, "C")
         } else {
@@ -620,7 +696,7 @@ fn named_locinfo(ctx: &mut Context, spec: &Spec) -> u32 {
         };
         write_ptr(ctx, at, name);
         let r = refcount(ctx);
-        write_ptr(ctx, at.wrapping_add(8), r);
+        write_ptr(ctx, at.wrapping_add(2 * ps), r);
         if cs.lcid != 0 {
             ctx.memory.write::<u32>(
                 a.wrapping_add(li::HANDLE).wrapping_add(i.wrapping_mul(4)),
@@ -636,11 +712,12 @@ fn named_locinfo(ctx: &mut Context, spec: &Spec) -> u32 {
         .write::<u32>(a.wrapping_add(li::CODEPAGE), spec[lw::LC_CTYPE].cp);
     ctx.memory
         .write::<u32>(a.wrapping_add(li::COLLATE_CP), spec[lw::LC_COLLATE].cp);
-    ctx.memory.write::<i32>(a.wrapping_add(li::CLIKE), 1);
-    ctx.memory.write::<i32>(a.wrapping_add(li::MB_CUR_MAX), 1);
+    ctx.memory.write::<i32>(a.wrapping_add(li::clike(ps)), 1);
+    ctx.memory
+        .write::<i32>(a.wrapping_add(li::mb_cur_max(ps)), 1);
     if spec[lw::LC_CTYPE].lcid != 0 {
         let r = refcount(ctx);
-        write_ptr(ctx, a.wrapping_add(li::CTYPE1_REFCOUNT), r);
+        write_ptr(ctx, a.wrapping_add(li::ctype1_refcount(ps)), r);
         let ctype1 = galloc(ctx, 2 * 257);
         for (i, v) in super::locale_cp1252::PCTYPE.iter().enumerate() {
             ctx.memory.write::<u16>(
@@ -650,33 +727,33 @@ fn named_locinfo(ctx: &mut Context, spec: &Spec) -> u32 {
                 *v,
             );
         }
-        write_ptr(ctx, a.wrapping_add(li::CTYPE1), ctype1);
-        write_ptr(ctx, a.wrapping_add(li::PCTYPE), ctype1.wrapping_add(2));
+        write_ptr(ctx, a.wrapping_add(li::ctype1(ps)), ctype1);
+        write_ptr(ctx, a.wrapping_add(li::pctype(ps)), ctype1.wrapping_add(2));
         let lmap = gstr(ctx, &super::locale_cp1252::LOWER);
         let umap = gstr(ctx, &super::locale_cp1252::UPPER);
-        write_ptr(ctx, a.wrapping_add(li::PCLMAP), lmap);
-        write_ptr(ctx, a.wrapping_add(li::PCUMAP), umap);
+        write_ptr(ctx, a.wrapping_add(li::pclmap(ps)), lmap);
+        write_ptr(ctx, a.wrapping_add(li::pcumap(ps)), umap);
     } else {
-        for f in [li::PCTYPE, li::PCLMAP, li::PCUMAP] {
+        for f in [li::pctype(ps), li::pclmap(ps), li::pcumap(ps)] {
             let p = ctx.memory.read::<u32>(c.wrapping_add(f));
             write_ptr(ctx, a.wrapping_add(f), p);
         }
     }
-    let c_lconv = ctx.memory.read::<u32>(c.wrapping_add(li::LCONV));
+    let c_lconv = ctx.memory.read::<u32>(c.wrapping_add(li::lconv(ps)));
     if spec[lw::LC_MONETARY].lcid != 0 || spec[lw::LC_NUMERIC].lcid != 0 {
         named_lconv(ctx, a, spec, c_lconv);
     } else {
-        write_ptr(ctx, a.wrapping_add(li::LCONV), c_lconv);
+        write_ptr(ctx, a.wrapping_add(li::lconv(ps)), c_lconv);
     }
     let time = match spec[lw::LC_TIME].locale() {
         Some(loc) => named_time_data(ctx, loc),
         None => {
-            let t = ctx.memory.read::<u32>(c.wrapping_add(li::TIME));
-            add(ctx, t.wrapping_add(TIME_REFCOUNT), 1);
+            let t = ctx.memory.read::<u32>(c.wrapping_add(li::time(ps)));
+            add(ctx, t.wrapping_add(td::refcount(ps)), 1);
             t
         }
     };
-    write_ptr(ctx, a.wrapping_add(li::TIME), time);
+    write_ptr(ctx, a.wrapping_add(li::time(ps)), time);
     a
 }
 
@@ -765,16 +842,16 @@ pub(super) fn set_locale(ctx: &mut Context, category: i32, locale: Option<&[u8]>
 
 /// lc_category[cat].locale of a threadlocinfo.
 fn category_name(ctx: &Context, l: u32, cat: usize) -> u32 {
-    ctx.memory.read::<u32>(
-        l.wrapping_add(li::CATEGORY)
-            .wrapping_add((cat as u32).wrapping_mul(16)),
-    )
+    let ps = super::ptr_size(ctx);
+    ctx.memory
+        .read::<u32>(l.wrapping_add(li::category(ps, cat as u32)))
 }
 
 /// The data exports that follow the locale: _pctype and __mb_cur_max (when the program
 /// imported them).
 fn update_data_exports(ctx: &mut Context) {
     let l = current(ctx);
+    let ps = super::ptr_size(ctx);
     let (pctype_var, mb_var) = {
         let st = state();
         (
@@ -783,11 +860,11 @@ fn update_data_exports(ctx: &mut Context) {
         )
     };
     if let Some(v) = pctype_var {
-        let p = ctx.memory.read::<u32>(l.wrapping_add(li::PCTYPE));
+        let p = ctx.memory.read::<u32>(l.wrapping_add(li::pctype(ps)));
         write_ptr(ctx, v, p);
     }
     if let Some(v) = mb_var {
-        let m = ctx.memory.read::<u32>(l.wrapping_add(li::MB_CUR_MAX));
+        let m = ctx.memory.read::<u32>(l.wrapping_add(li::mb_cur_max(ps)));
         ctx.memory.write::<u32>(v, m);
     }
 }
