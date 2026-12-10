@@ -195,32 +195,41 @@ fn error_and_eof_flags() {
 /// (no read, write or read/write flag) is EOF; fgetwc at a text stream's end is WEOF.
 #[test]
 fn ungetc_and_seek_direction() {
-    in_own_process(concat!(module_path!(), "::ungetc_and_seek_direction"), || {
-        in_temp_dir("unget");
-        let mut ctx = ctx();
-        write_file("m1.txt", b"hello world");
-        let f = open_stream(&mut ctx, "m1.txt", "r+");
-        let r = ungetc(&mut ctx, 'z' as i32, f);
-        wine(&format!("ungetc(r+)={r} flag83={:x}", raw_flag(&ctx, f) & 0x83));
-        let r = fseek(&mut ctx, f, 0, 0);
-        wine(&format!("fseek(r+)={r} flag83={:x}", raw_flag(&ctx, f) & 0x83));
-        fclose(&mut ctx, f);
+    in_own_process(
+        concat!(module_path!(), "::ungetc_and_seek_direction"),
+        || {
+            in_temp_dir("unget");
+            let mut ctx = ctx();
+            write_file("m1.txt", b"hello world");
+            let f = open_stream(&mut ctx, "m1.txt", "r+");
+            let r = ungetc(&mut ctx, 'z' as i32, f);
+            wine(&format!(
+                "ungetc(r+)={r} flag83={:x}",
+                raw_flag(&ctx, f) & 0x83
+            ));
+            let r = fseek(&mut ctx, f, 0, 0);
+            wine(&format!(
+                "fseek(r+)={r} flag83={:x}",
+                raw_flag(&ctx, f) & 0x83
+            ));
+            fclose(&mut ctx, f);
 
-        let free = __iob_func(&mut ctx) + FILE_SIZE * 19;
-        wine(&format!(
-            "ungetc(free FILE)={}",
-            ungetc(&mut ctx, 'a' as i32, free)
-        ));
-        wine(&format!(
-            "ungetwc(free FILE)={:x}",
-            ungetwc(&mut ctx, 'a' as u32, free)
-        ));
+            let free = __iob_func(&mut ctx) + FILE_SIZE * 19;
+            wine(&format!(
+                "ungetc(free FILE)={}",
+                ungetc(&mut ctx, 'a' as i32, free)
+            ));
+            wine(&format!(
+                "ungetwc(free FILE)={:x}",
+                ungetwc(&mut ctx, 'a' as u32, free)
+            ));
 
-        let f = open_stream(&mut ctx, "m1.txt", "rt");
-        fseek(&mut ctx, f, 0, 2);
-        wine(&format!("fgetwc(text, eof)={:x}", fgetwc(&mut ctx, f)));
-        fclose(&mut ctx, f);
-    });
+            let f = open_stream(&mut ctx, "m1.txt", "rt");
+            fseek(&mut ctx, f, 0, 2);
+            wine(&format!("fgetwc(text, eof)={:x}", fgetwc(&mut ctx, f)));
+            fclose(&mut ctx, f);
+        },
+    );
 }
 
 /// With _fmode binary, fopen's "t" still opens in text mode ("\r\n" reads as "\n").
@@ -275,9 +284,15 @@ fn lowio_error_paths() {
         set_errno0(&mut ctx);
         let (from, to) = (put(&mut ctx, A, b"m3.txt"), put(&mut ctx, B, b"m4.txt"));
         let r = rename(&mut ctx, from, to);
-        wine(&format!("rename(onto existing)={r} errno={}", errno(&mut ctx)));
+        wine(&format!(
+            "rename(onto existing)={r} errno={}",
+            errno(&mut ctx)
+        ));
         set_errno0(&mut ctx);
-        let (from, to) = (put(&mut ctx, A, b"m_missing.txt"), put(&mut ctx, B, b"m9.txt"));
+        let (from, to) = (
+            put(&mut ctx, A, b"m_missing.txt"),
+            put(&mut ctx, B, b"m9.txt"),
+        );
         let r = rename(&mut ctx, from, to);
         wine(&format!("rename(missing)={r} errno={}", errno(&mut ctx)));
 
@@ -328,37 +343,40 @@ fn open_osfhandle_binary_not_append() {
 /// max(len + 1, size) bytes (on a reused block that held other bytes).
 #[test]
 fn getcwd_terminates_and_sizes() {
-    in_own_process(concat!(module_path!(), "::getcwd_terminates_and_sizes"), || {
-        in_temp_dir("getcwd");
-        let mut ctx = ctx();
-        ctx.memory[E..][..300].fill(b'x');
-        let p = _getcwd(&mut ctx, E, 260);
-        let cwd = ctx.memory.read_cstr(E).to_vec();
-        wine(&format!(
-            "_getcwd(buf) ok={} len<260={}",
-            (p == E) as i32,
-            (cwd.len() < 260) as i32
-        ));
-        // A freed block of exactly the size _getcwd(NULL, 0) asks for, full of 'x'.
-        let n = cwd.len() as u32 + 1;
-        let q = malloc(&mut ctx, n);
-        ctx.memory[q..][..n as usize].fill(b'x');
-        free(&mut ctx, q);
-        let p = _getcwd(&mut ctx, 0, 0);
-        let got = ctx.memory.read_cstr(p).to_vec();
-        wine(&format!(
-            "_getcwd(NULL,0) same={} msize-len={}",
-            (got == cwd) as i32,
-            _msize(&mut ctx, p) as i64 - got.len() as i64
-        ));
-        free(&mut ctx, p);
-        let p = _getcwd(&mut ctx, 0, 300);
-        let got = ctx.memory.read_cstr(p).to_vec();
-        wine(&format!(
-            "_getcwd(NULL,300) same={} msize={}",
-            (got == cwd) as i32,
-            _msize(&mut ctx, p)
-        ));
-        free(&mut ctx, p);
-    });
+    in_own_process(
+        concat!(module_path!(), "::getcwd_terminates_and_sizes"),
+        || {
+            in_temp_dir("getcwd");
+            let mut ctx = ctx();
+            ctx.memory[E..][..300].fill(b'x');
+            let p = _getcwd(&mut ctx, E, 260);
+            let cwd = ctx.memory.read_cstr(E).to_vec();
+            wine(&format!(
+                "_getcwd(buf) ok={} len<260={}",
+                (p == E) as i32,
+                (cwd.len() < 260) as i32
+            ));
+            // A freed block of exactly the size _getcwd(NULL, 0) asks for, full of 'x'.
+            let n = cwd.len() as u32 + 1;
+            let q = malloc(&mut ctx, n);
+            ctx.memory[q..][..n as usize].fill(b'x');
+            free(&mut ctx, q);
+            let p = _getcwd(&mut ctx, 0, 0);
+            let got = ctx.memory.read_cstr(p).to_vec();
+            wine(&format!(
+                "_getcwd(NULL,0) same={} msize-len={}",
+                (got == cwd) as i32,
+                _msize(&mut ctx, p) as i64 - got.len() as i64
+            ));
+            free(&mut ctx, p);
+            let p = _getcwd(&mut ctx, 0, 300);
+            let got = ctx.memory.read_cstr(p).to_vec();
+            wine(&format!(
+                "_getcwd(NULL,300) same={} msize={}",
+                (got == cwd) as i32,
+                _msize(&mut ctx, p)
+            ));
+            free(&mut ctx, p);
+        },
+    );
 }

@@ -92,7 +92,11 @@ fn ldexp_nextafter_matherr() {
         for (x, e, line) in [(0.0, 5, "ldexp(0,5)"), (1.0, -2000, "ldexp(1,-2000)")] {
             set_errno0(&mut ctx);
             let d = ldexp(&mut ctx, x, e);
-            wine(&format!("{line}={:016x} errno={}", d.to_bits(), errno(&mut ctx)));
+            wine(&format!(
+                "{line}={:016x} errno={}",
+                d.to_bits(),
+                errno(&mut ctx)
+            ));
         }
         for (x, y, line) in [
             (1.0, 1.0, "_nextafter(1,1)"),
@@ -182,7 +186,8 @@ fn sscanf_size_prefixes() {
         use Arg::*;
         let mut ctx = ctx();
         let (p64, p32) = (0x5000, 0x5010);
-        ctx.memory.write::<i64>(p64, 0);
+        // All ones first: %I64d must write the whole 64 bits.
+        ctx.memory.write::<i64>(p64, -1);
         ctx.memory.write::<i32>(p32, 0);
         let i = put(&mut ctx, A, b"12 34");
         let f = put(&mut ctx, B, b"%I64d %I32d");
@@ -199,6 +204,19 @@ fn sscanf_size_prefixes() {
         frame(&mut ctx, &[U(i), U(f), U(p32)]);
         let n = sscanf(&mut ctx);
         wine(&format!("sscanf I3={n} {}", ctx.memory.read::<i32>(p32)));
+        // %I32d has no width: all 33 digits are its number, and %d gets the 9.
+        let (pa, pb) = (0x5020, 0x5030);
+        ctx.memory.write::<i32>(pa, -1);
+        ctx.memory.write::<i32>(pb, -1);
+        let i = put(&mut ctx, A, b"000000000000000000000000000000007 9");
+        let f = put(&mut ctx, B, b"%I32d%d");
+        frame(&mut ctx, &[U(i), U(f), U(pa), U(pb)]);
+        let n = sscanf(&mut ctx);
+        wine(&format!(
+            "sscanf I32 33 digits={n} {} {}",
+            ctx.memory.read::<i32>(pa),
+            ctx.memory.read::<i32>(pb)
+        ));
     });
 }
 
@@ -218,6 +236,23 @@ fn string_cases() {
         wine(&format!("strtok 3={}", get(&ctx, t)));
         let t = strtok(&mut ctx, 0, delim);
         wine(&format!("strtok 4={}", (t == 0) as i32));
+        let s = put(&mut ctx, A, b"ab,,cde,f");
+        let t = strtok(&mut ctx, s, delim);
+        wine(&format!("strtok long 1={}", get(&ctx, t)));
+        let t = strtok(&mut ctx, 0, delim);
+        wine(&format!("strtok long 2={}", get(&ctx, t)));
+        let t = strtok(&mut ctx, 0, delim);
+        wine(&format!("strtok long 3={}", get(&ctx, t)));
+        for (n, line) in [
+            ("9223372036854775807", "_strtoi64(max)"),
+            ("9223372036854775808", "_strtoi64(max+1)"),
+            ("-9223372036854775809", "_strtoi64(min-1)"),
+        ] {
+            let s = put(&mut ctx, A, n.as_bytes());
+            set_errno0(&mut ctx);
+            let r = _strtoi64(&mut ctx, s, 0, 10);
+            wine(&format!("{line}={r} errno={}", errno(&mut ctx)));
+        }
 
         for n in ["4294967295", "4294967296"] {
             let s = put(&mut ctx, A, n.as_bytes());
@@ -252,6 +287,16 @@ fn string_cases() {
         wine(&format!(
             "_memicmp(e4,c4)={r1} _memicmp(41,e1)={r2} _memicmp(e1,41)={r3}"
         ));
+        let a61 = put(&mut ctx, A + 32, b"a");
+        for (x, y, line) in [
+            (a41, e1, "_memicmp(41,e1)"),
+            (e1, a41, "_memicmp(e1,41)"),
+            (a61, a41, "_memicmp(61,41)"),
+        ] {
+            set_errno0(&mut ctx);
+            _memicmp(&mut ctx, x, y, 1);
+            wine(&format!("{line} errno={}", errno(&mut ctx)));
+        }
 
         let n = wctomb(&mut ctx, B, 0xff);
         wine(&format!(

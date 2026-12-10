@@ -1,5 +1,5 @@
 # wine: wine-12.0-rc1
-# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B010000: builtin
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7AB70000: builtin
 realloc(16->64) kept=16 msize=64
 _strdup msize=6
 operator delete then malloc same=1
@@ -24,10 +24,17 @@ sprintf ls above ff=-1
 sprintf ls ff=5 [[aÿb]]
 sscanf I64/I32=2 12 34
 sscanf I3=1 56
+sscanf I32 33 digits=2 7 9
 strtok 1=a
 strtok 2=b
 strtok 3=c
 strtok 4=1
+strtok long 1=ab
+strtok long 2=cde
+strtok long 3=f
+_strtoi64(max)=9223372036854775807 errno=0
+_strtoi64(max+1)=9223372036854775807 errno=34
+_strtoi64(min-1)=-9223372036854775808 errno=34
 strtoul(4294967295)=4294967295 errno=0
 strtoul(4294967296)=4294967295 errno=34
 strtol(2147483647)=2147483647 errno=0
@@ -35,6 +42,9 @@ strtol(2147483648)=2147483647 errno=34
 strtol(-2147483649)=-2147483648 errno=34
 wcslen(abc)=3 wcslen()=0
 _memicmp(e4,c4)=0 _memicmp(41,e1)=-128 _memicmp(e1,41)=128
+_memicmp(41,e1) errno=42
+_memicmp(e1,41) errno=42
+_memicmp(61,41) errno=0
 wctomb(ff)=1 byte=ff
 wctomb(100)=-1
 _stricmp(abc,ABD)=-1 _strnicmp(abc,ABD,2)=0
