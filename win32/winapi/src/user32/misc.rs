@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
 use runtime::Context;
 
 use super::*;
@@ -75,28 +76,7 @@ pub fn WinHelpW(
     false
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn CheckMenuItem(_ctx: &mut Context, _hMenu: HMENU, _uIDCheckItem: u32, _uCheck: u32) -> u32 {
-    stub!(0) // previously unchecked
-}
-
 pub type LRESULT = i32;
-
-// provenance: wine-informed dlls/user32/menu.c GetMenuItemRect
-#[win32_derive::dllexport]
-pub fn GetMenuItemRect(
-    _ctx: &mut Context,
-    _hWnd: HWND,
-    _hMenu: HMENU,
-    _uItem: u32,
-    _lprcItem: Ptr<RECT>,
-) -> bool {
-    // Wine: dlls/user32/menu.c GetMenuItemRect (win32u NtUserGetMenuItemRect): the item's
-    // rectangle in screen coordinates, FALSE for a menu or item it doesn't find. Menus aren't
-    // laid out here, so no item is found: FALSE, reported.
-    crate::faked::faked!("user32", "GetMenuItemRect: menus have no layout (FALSE)");
-    false
-}
 
 /// A SetTimer timer: WM_TIMER for (hwnd, id) every `elapse` ms, or `proc` called at dispatch.
 struct UserTimer {
@@ -261,11 +241,6 @@ pub fn MessageBoxW(
     log::warn!("MessageBoxW: {caption} / {text}");
     crate::crash::report_fatal(&caption, &text);
     message_box_answer(_uType)
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn SetMenu(_ctx: &mut Context, _hWnd: HWND, _hMenu: HMENU) -> bool {
-    stub!(true) // success
 }
 
 #[win32_derive::dllexport]
