@@ -684,11 +684,13 @@ impl MessageQueue {
     }
 }
 
+// Wine: dlls/user32/message.c DispatchMessageA (an A message to the window procedure)
 #[win32_derive::dllexport]
 pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     dispatch_message(ctx, lpMsg, false)
 }
 
+// Wine: dlls/user32/message.c DispatchMessageW
 #[win32_derive::dllexport]
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     dispatch_message(ctx, lpMsg, true)
@@ -1570,6 +1572,7 @@ pub fn PostMessageA(
     post_window_message(ctx, hWnd, Msg, wParam, lParam)
 }
 
+// Wine: dlls/user32/message.c SendMessageW (a W message to the window procedure)
 #[win32_derive::dllexport]
 pub fn SendMessageW(
     ctx: &mut Context,

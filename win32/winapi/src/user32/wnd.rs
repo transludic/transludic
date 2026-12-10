@@ -751,12 +751,14 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
     .unwrap_or(0)
 }
 
+// Wine: dlls/user32/win.c GetWindowLongW (win32u get_window_long, get_winproc)
 #[win32_derive::dllexport]
 pub fn GetWindowLongW(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u32 {
     let v = get_window_long(hWnd, nIndex);
     wndproc_out(ctx, nIndex == GWL_WNDPROC, v, true)
 }
 
+// Wine: dlls/user32/win.c GetWindowLongA (win32u get_window_long, get_winproc)
 #[win32_derive::dllexport]
 pub fn GetWindowLongA(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u32 {
     let v = get_window_long(hWnd, nIndex);
@@ -1311,6 +1313,7 @@ pub fn IsIconic(_ctx: &mut Context, hWnd: HWND) -> bool {
 }
 
 /// SendMessage that can't time out: the target is always this thread's own window.
+// Wine: dlls/user32/message.c SendMessageTimeoutW
 #[win32_derive::dllexport]
 pub fn SendMessageTimeoutW(
     ctx: &mut Context,
