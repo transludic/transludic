@@ -6,8 +6,8 @@ use runtime::Context;
 
 use crate::gdi32::{self, HDC};
 
-/// Wine: dlls/win32u/painting.c NtGdiRectangle (the pen's outline, the brush's fill). DCs here
-/// have no brush, so nothing is drawn (faked); an unknown DC is FALSE. Strict import gate
+/// Wine: dlls/win32u/painting.c NtGdiRectangle (the pen's outline, the brush's fill). Neither is
+/// drawn here (faked); an unknown DC is FALSE. Strict import gate
 /// (StarCraft's storm.dll): it was unimplemented.
 #[win32_derive::dllexport]
 pub fn Rectangle(
@@ -21,7 +21,10 @@ pub fn Rectangle(
     if gdi32::lock().dcs.get(hdc).is_none() {
         return false;
     }
-    crate::faked::faked!("gdi32", "Rectangle: nothing drawn (DCs have no brush here)");
+    crate::faked::faked!(
+        "gdi32",
+        "Rectangle: nothing drawn (neither the pen's outline nor the brush's fill)"
+    );
     true
 }
 

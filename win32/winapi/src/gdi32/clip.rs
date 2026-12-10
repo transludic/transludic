@@ -11,16 +11,40 @@ use crate::{
     gdi32::{self, HDC},
 };
 
-/// The visible area of `hdc`'s bitmap (device units), None for an unknown DC.
+/// The visible area of `hdc` (device units), None for an unknown DC: a memory DC's bitmap; a
+/// window DC's client area; a display DC's (GetDC(NULL), CreateDC("DISPLAY")) screen. (Wine:
+/// the DC's vis_rect, set by the window or the device.)
 fn vis_rect(hdc: HDC) -> Option<RECT> {
-    let gdi = gdi32::lock();
-    let b = &gdi.dcs.get(hdc)?.bitmap.1;
-    Some(RECT {
+    let (hwnd, display, w, h) = {
+        let gdi = gdi32::lock();
+        let dc = gdi.dcs.get(hdc)?;
+        let b = &dc.bitmap.1;
+        (dc.hwnd, dc.display, b.width, b.height)
+    };
+    let full = |w: u32, h: u32| RECT {
         left: 0,
         top: 0,
-        right: i32::try_from(b.width).unwrap_or(i32::MAX),
-        bottom: i32::try_from(b.height).unwrap_or(i32::MAX),
-    })
+        right: i32::try_from(w).unwrap_or(i32::MAX),
+        bottom: i32::try_from(h).unwrap_or(i32::MAX),
+    };
+    if display || hwnd == crate::user32::DESKTOP_HWND {
+        let (sw, sh) = crate::user32::screen();
+        return Some(full(sw, sh));
+    }
+    if hwnd != 0 {
+        if let Some((cw, ch)) = crate::user32::paint::client_size(hwnd) {
+            return Some(RECT {
+                left: 0,
+                top: 0,
+                right: cw,
+                bottom: ch,
+            });
+        }
+        // (A window DC of a window not known here: the screen.)
+        let (sw, sh) = crate::user32::screen();
+        return Some(full(sw, sh));
+    }
+    Some(full(w, h))
 }
 
 /// Wine: dlls/win32u/clipping.c NtGdiGetAppClipBox: with no clip region, the DC's visible
@@ -55,9 +79,10 @@ pub fn RectVisible(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> bool {
     let (Some(v), Some(r)) = (vis_rect(hdc), lprect.read(&ctx.memory)) else {
         return false;
     };
+    // (Put in order; an empty rectangle is never visible: Wine's intersect_rect.)
     let (l, rt) = (r.left.min(r.right), r.left.max(r.right));
     let (t, b) = (r.top.min(r.bottom), r.top.max(r.bottom));
-    l < v.right && v.left < rt && t < v.bottom && v.top < b
+    l < rt && t < b && l < v.right && v.left < rt && t < v.bottom && v.top < b
 }
 
 /// SaveDC levels by DC (Wine: dc->attr->save_level).
@@ -67,6 +92,11 @@ fn levels() -> std::sync::MutexGuard<'static, Vec<(HDC, i32)>> {
     SAVE_LEVELS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A deleted or released DC's save level goes with it.
+pub(crate) fn forget_dc_levels(hdc: HDC) {
+    levels().retain(|(h, _)| *h != hdc);
 }
 
 /// Wine: dlls/win32u/dc.c NtGdiSaveDC: the new save level (0 for an unknown DC). The state
@@ -118,8 +148,9 @@ pub fn RestoreDC(_ctx: &mut Context, hdc: HDC, level: i32) -> bool {
     true
 }
 
-/// Wine: dlls/gdi32/dc.c Escape -> ExtEscape: the display driver supports no escape here, so 0
-/// (faked: QUERYESCSUPPORT and the printer escapes are all "not supported").
+/// Escape: no escape is supported here, 0 (faked). Wine (dlls/gdi32/dc.c Escape) answers
+/// QUERYESCSUPPORT for the printer escapes and fills GETPHYSPAGESIZE, GETPRINTINGOFFSET and
+/// GETSCALINGFACTOR from GetDeviceCaps before ExtEscape: none of that is done.
 #[win32_derive::dllexport]
 pub fn Escape(
     _ctx: &mut Context,
@@ -129,6 +160,9 @@ pub fn Escape(
     _pvIn: u32,
     _pvOut: u32,
 ) -> i32 {
-    crate::faked::faked!("gdi32", "Escape: no escape is supported (0)");
+    crate::faked::faked!(
+        "gdi32",
+        "Escape: no escape is supported (0), not even Wine's QUERYESCSUPPORT and page-size answers"
+    );
     0
 }

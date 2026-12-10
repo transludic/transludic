@@ -66,6 +66,9 @@ fn regions_as_wine() {
         assert!(!gdi32::RectInRegion(ctx, a, p));
         let p = rc(ctx, [15, 15, 5, 5]); // put in order
         assert!(gdi32::RectInRegion(ctx, a, p));
+        // An empty rectangle inside the region is in it (Wine's walk, not an intersection).
+        let p = rc(ctx, [5, 5, 5, 5]);
+        assert!(gdi32::RectInRegion(ctx, a, p));
         assert!(gdi32::SetRectRgn(ctx, d, 4, 4, 2, 2));
         assert_eq!(gdi32::GetRegionData(ctx, d, 64, BUF), 48);
         let words: [i32; 12] = ctx.memory.read(BUF);
@@ -178,6 +181,26 @@ fn clip_box_and_saved_levels() {
             assert!(gdi32::RectVisible(ctx, dc, out()));
             ctx.memory.write(BUF + 0x100, [8i32, 0, 20, 20]);
             assert!(!gdi32::RectVisible(ctx, dc, out()));
+            // An empty rectangle is never visible (Wine: intersect_rect).
+            ctx.memory.write(BUF + 0x100, [2i32, 2, 2, 2]);
+            assert!(!gdi32::RectVisible(ctx, dc, out()));
+            // A display DC's visible area is the screen, not its 1x1 placeholder bitmap.
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                BUF + 0x300,
+                b"DISPLAY\0"
+            ));
+            let screen = gdi32::CreateDCA(ctx, BUF + 0x300, 0, 0, 0);
+            assert!(!screen.is_null());
+            {
+                assert_eq!(gdi32::GetClipBox(ctx, screen, out()), gdi32::SIMPLEREGION);
+                let (w, h) = crate::user32::screen();
+                assert_eq!(
+                    ctx.memory.read::<[i32; 4]>(BUF + 0x100),
+                    [0, 0, w as i32, h as i32]
+                );
+                assert!(gdi32::PtVisible(ctx, screen, 100, 100));
+            }
 
             assert_eq!(gdi32::SaveDC(ctx, dc), 1);
             assert_eq!(gdi32::SaveDC(ctx, dc), 2);

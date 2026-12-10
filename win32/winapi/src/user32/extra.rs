@@ -32,7 +32,11 @@ fn enum_windows(ctx: &mut Context, list: Vec<u32>, func: u32, lparam: u32, child
         if !super::wnd::is_window(h) {
             continue;
         }
-        let f = ctx.indirect32(func);
+        // (A NULL or untranslated callback: Windows faults calling it; FALSE here, logged.)
+        let Some(f) = ctx.try_indirect32(func) else {
+            crate::guest::bad_pointer("EnumWindows/EnumChildWindows callback", func);
+            return false;
+        };
         ret = ctx.call_guest(f, &[h, lparam]) != 0;
         if !ret {
             break;

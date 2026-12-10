@@ -80,6 +80,9 @@ fn enum_windows_and_update_rgn() {
             seen.borrow_mut().clear();
             assert!(!EnumWindows(ctx, CALLBACK_2, 0), "the callback's FALSE");
             assert_eq!(seen.borrow().len(), 1);
+            // A NULL callback: FALSE, logged, not a host panic (Windows faults calling it).
+            assert!(!EnumWindows(ctx, 0, 1));
+            assert!(!EnumChildWindows(ctx, a, 0, 1));
 
             let rgn = crate::gdi32::CreateRectRgn(ctx, 0, 0, 0, 0);
             assert_eq!(GetUpdateRgn(ctx, b, 0x7777, false), crate::gdi32::RGN_ERROR);
@@ -134,7 +137,17 @@ fn dialog_functions_and_cursor() {
             // WM_SETTEXT through DefDlgProcA is DefWindowProcA's: the title is set.
             let title = STR + 0x300;
             crate::guest::write_bytes(&mut ctx.memory, title, b"Dialog\0");
-            assert_eq!(DefDlgProcA(ctx, dlg, Err(0x000c), 0, title), 1);
+            assert_eq!(DefDlgProcA(ctx, dlg, 0x000c, 0, title), 1);
+            // WM_CLOSE the dialog procedure didn't handle: WM_COMMAND(IDCANCEL) posted (Wine:
+            // defdlg.c DEFDLG_Proc), 0 returned.
+            assert_eq!(DefDlgProcA(ctx, dlg, 0x0010, 0, 0), 0);
+            let got = STR + 0x3c0;
+            let mut cancel = false;
+            while PeekMessageA(ctx, Ptr::new(got), HWND::null(), 0, 0, 1) {
+                cancel |= ctx.memory.read::<[u32; 3]>(got) == [dlg.to_raw(), 0x0111, 2];
+            }
+            assert!(cancel, "no WM_COMMAND(IDCANCEL)");
+            DefDlgProcA(ctx, dlg, 0x0014, 0, 0); // WM_ERASEBKGND: DEFDLG_Proc's, faked
 
             let msg = STR + 0x380;
             ctx.memory
@@ -148,6 +161,16 @@ fn dialog_functions_and_cursor() {
                 calls.borrow().contains(&0x0400),
                 "the message wasn't dispatched"
             );
+            // A key the dialog gets is translated first (Wine: IsDialogMessageW's
+            // TranslateMessage): its WM_CHAR is posted.
+            ctx.memory
+                .write::<[u32; 7]>(msg, [dlg.to_raw(), 0x0100, 0x41, 0x001e_0001, 0, 0, 0]);
+            assert!(IsDialogMessageA(ctx, dlg, Ptr::new(msg)));
+            let mut chr = false;
+            while PeekMessageA(ctx, Ptr::new(got), HWND::null(), 0, 0, 1) {
+                chr |= ctx.memory.read::<[u32; 2]>(got) == [dlg.to_raw(), 0x0102];
+            }
+            assert!(chr, "no WM_CHAR from IsDialogMessage");
 
             assert_ne!(
                 CreateCursor(ctx, 0, 0, 0, 32, 32, Ptr::new(0), Ptr::new(0)),

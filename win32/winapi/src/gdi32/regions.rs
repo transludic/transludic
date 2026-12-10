@@ -127,8 +127,8 @@ pub fn GetRegionData(ctx: &mut Context, hrgn: HRGN, nCount: u32, lpRgnData: u32)
     size
 }
 
-/// Wine: dlls/win32u/region.c NtGdiRectInRegion: the rectangle (put in order) overlaps one of
-/// the region's; FALSE for a handle that isn't a region.
+/// Wine: dlls/win32u/region.c NtGdiRectInRegion: the rectangle (put in order) against the
+/// region's bands, as Wine walks them; FALSE for a handle that isn't a region.
 #[win32_derive::dllexport]
 pub fn RectInRegion(ctx: &mut Context, hrgn: HRGN, lprect: Ptr<RECT>) -> bool {
     let Some(r) = region(hrgn) else {
@@ -138,9 +138,35 @@ pub fn RectInRegion(ctx: &mut Context, hrgn: HRGN, lprect: Ptr<RECT>) -> bool {
         crate::guest::bad_pointer("RectInRegion", lprect.addr);
         return false;
     };
-    !r.combine(&Region::from_rect_ordered(rc), RgnOp::And)
-        .rects
-        .is_empty()
+    // Wine's walk (not an intersection: an empty rectangle inside the region is TRUE): the
+    // extents overlap, then the rectangle's top-left corner is in the region, or a rectangle of
+    // it overlaps.
+    let (left, right) = (rc.left.min(rc.right), rc.left.max(rc.right));
+    let (top, bottom) = (rc.top.min(rc.bottom), rc.top.max(rc.bottom));
+    let e = r.bounds();
+    if r.rects.is_empty() || !(e.right > left && e.left < right && e.bottom > top && e.top < bottom)
+    {
+        return false;
+    }
+    if r.contains(left, top) {
+        return true;
+    }
+    for c in &r.rects {
+        if c.bottom <= top {
+            continue;
+        }
+        if c.top >= bottom {
+            break;
+        }
+        if c.right <= left {
+            continue;
+        }
+        if c.left >= right {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 /// SelectObject of a region: SelectClipRgn's answer (the region's type) without clipping

@@ -585,6 +585,7 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     // Its timers go too (Wine: server/queue.c queue_cleanup_window frees the window's timers;
     // issue 1017: they kept firing for the dead window).
     super::misc::kill_window_timers(hwnd);
+    super::mfc::forget_scroll_bars(hwnd);
     super::message::drop_window_messages(hwnd);
     host_window_gone(ctx, hwnd);
     true

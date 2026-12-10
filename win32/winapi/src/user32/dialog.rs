@@ -380,22 +380,59 @@ pub fn GetDlgItemTextA(
     0
 }
 
-/// Wine: dlls/user32/defdlg.c DefDlgProcA: a dialog's own messages (DM_*, focus and default
-/// button handling, DWLP_MSGRESULT), then DefWindowProcA. Dialogs here have no controls, so
-/// only DefWindowProcA's part is done (faked). Strict import gate (StarCraft): unimplemented.
+/// Wine: dlls/user32/defdlg.c USER_DefDlgProcA: DWLP_MSGRESULT cleared, the dialog procedure
+/// (DWLP_DLGPROC) called; when it returns 0, WM_CLOSE posts WM_COMMAND(IDCANCEL, BN_CLICKED)
+/// and the other messages go to DefWindowProcA (WM_INITDIALOG, WM_VKEYTOITEM, WM_COMPAREITEM
+/// and WM_CHARTOITEM don't); the result is the procedure's for WM_CTLCOLOR*, WM_COMPAREITEM,
+/// WM_VKEYTOITEM, WM_CHARTOITEM, WM_QUERYDRAGICON and WM_INITDIALOG, else DWLP_MSGRESULT.
+/// DEFDLG_Proc's focus, default-button, DM_ and background handling aren't done (dialogs have
+/// no controls here): those messages go to DefWindowProcA (faked). Strict import gate
+/// (StarCraft): it was unimplemented.
 #[win32_derive::dllexport]
-pub fn DefDlgProcA(
-    ctx: &mut Context,
-    hDlg: HWND,
-    Msg: Result<super::WM, u32>,
-    wParam: u32,
-    lParam: u32,
-) -> u32 {
-    crate::faked::faked!(
-        "user32",
-        "DefDlgProcA: DefWindowProcA only (no dialog focus, default-button or DM_ handling)"
-    );
-    super::DefWindowProcA(ctx, hDlg, Msg, wParam, lParam)
+pub fn DefDlgProcA(ctx: &mut Context, hDlg: HWND, Msg: u32, wParam: u32, lParam: u32) -> u32 {
+    const DWLP_MSGRESULT: i32 = 0;
+    const DWLP_DLGPROC: i32 = 4;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_COMMAND: u32 = 0x0111;
+    const IDCANCEL: u32 = 2;
+    let hwnd = hDlg.to_raw();
+    super::SetWindowLongA(ctx, HWND::from_raw(hwnd), DWLP_MSGRESULT, 0);
+    let proc = super::GetWindowLongA(ctx, HWND::from_raw(hwnd), DWLP_DLGPROC);
+    let result = match (proc != 0).then(|| ctx.try_indirect32(proc)).flatten() {
+        Some(f) => ctx.call_guest(f, &[hwnd, Msg, wParam, lParam]),
+        None => 0,
+    };
+    if result == 0 && super::wnd::is_window(hwnd) {
+        match Msg {
+            WM_CLOSE => {
+                // (GetDlgItem(IDCANCEL): no controls here, NULL.)
+                super::PostMessageA(ctx, HWND::from_raw(hwnd), WM_COMMAND, IDCANCEL, 0);
+                return 0;
+            }
+            // WM_ERASEBKGND, WM_SHOWWINDOW, WM_ACTIVATE, WM_SETFOCUS, DM_SETDEFID, DM_GETDEFID,
+            // WM_NEXTDLGCTL, WM_GETFONT, WM_NCDESTROY, WM_ENTERMENULOOP, WM_LBUTTONDOWN,
+            // WM_NCLBUTTONDOWN: DEFDLG_Proc's.
+            0x14 | 0x18 | 0x06 | 0x07 | 0x401 | 0x400 | 0x28 | 0x31 | 0x82 | 0x211 | 0x201
+            | 0xa1 => {
+                crate::faked::faked!(
+                    "user32",
+                    "DefDlgProcA: DEFDLG_Proc's focus, default-button, DM_ and background handling go to DefWindowProcA"
+                );
+                return def_window_proc_a(ctx, hwnd, Msg, wParam, lParam);
+            }
+            0x110 | 0x2e | 0x39 | 0x2f => {}
+            _ => return def_window_proc_a(ctx, hwnd, Msg, wParam, lParam),
+        }
+    }
+    if (0x132..=0x138).contains(&Msg) || matches!(Msg, 0x19 | 0x39 | 0x2e | 0x2f | 0x37 | 0x110) {
+        return result;
+    }
+    super::GetWindowLongA(ctx, HWND::from_raw(hwnd), DWLP_MSGRESULT)
+}
+
+fn def_window_proc_a(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
+    let msg = <Result<super::WM, u32> as crate::FromABIParam>::from_abi(msg);
+    super::DefWindowProcA(ctx, HWND::from_raw(hwnd), msg, w, l)
 }
 
 /// Wine: dlls/user32/dialog.c IsDialogMessageW: FALSE for a message not for the dialog or one
@@ -424,6 +461,9 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
         "user32",
         "IsDialogMessage: the message dispatched without dialog keyboard navigation"
     );
+    // Wine: dialog.c IsDialogMessageW translates before dispatching (a caller's own
+    // TranslateMessage is skipped when this returns TRUE: WM_CHAR comes from here).
+    super::TranslateMessage(ctx, Ptr::new(lpMsg.addr));
     super::DispatchMessageA(ctx, lpMsg);
     true
 }

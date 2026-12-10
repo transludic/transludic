@@ -31,6 +31,7 @@ impl State {
         let mut hwnd = 0;
         if let Some(dc) = self.dcs.remove(hdc) {
             super::forget_dc_palette(hdc);
+            super::forget_dc_levels(hdc);
             hwnd = dc.hwnd;
             if !dc.own_bitmap.is_null() {
                 self.objects.remove(dc.own_bitmap);
@@ -171,6 +172,7 @@ pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
     // it, as release_dc's does, unless another DC has it selected (issue 1002: each
     // CreateCompatibleDC/DeleteDC pair left one).
     super::forget_dc_palette(hdc); // (issue 1003)
+    super::forget_dc_levels(hdc);
     let own = dc.own_bitmap;
     if !own.is_null() && !gdi.dcs.iter().any(|(_, d)| d.bitmap.0 == own) {
         gdi.objects.remove(own);

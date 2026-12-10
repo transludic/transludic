@@ -150,7 +150,7 @@ fn is_legacy_host(hwnd: u32) -> bool {
 
 /// The client area's size: a table window's rect (no non-client area here), or the host
 /// window's.
-fn client_size(hwnd: u32) -> Option<(i32, i32)> {
+pub(crate) fn client_size(hwnd: u32) -> Option<(i32, i32)> {
     if let Some(r) = state().windows.borrow().windows.get(&hwnd).map(|w| w.rect) {
         return Some((
             r.right.wrapping_sub(r.left).max(0),

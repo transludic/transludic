@@ -68,6 +68,23 @@ fn scroll_defer_dde_as_wine() {
             ctx.memory
                 .write::<[i32; 7]>(si, [28, 2 | 4, 0, 0, 11, 1000, 0]); // SIF_PAGE | SIF_POS
             assert_eq!(SetScrollInfo(ctx, h, SB_VERT, si, false), 40);
+            // A range change clamps the page too (11 into 0..=4: 5), and the position (Wine's
+            // set_scroll_info order).
+            assert!(SetScrollRange(ctx, h, SB_VERT, 0, 4, false));
+            ctx.memory.write::<[i32; 7]>(si, [28, 4, 0, 0, 0, 3, 0]); // SIF_POS 3
+            assert_eq!(SetScrollInfo(ctx, h, SB_VERT, si, false), 0, "4 - (5 - 1)");
+            // An inverted range is (0, 0), and SetScrollRange is TRUE all the same.
+            assert!(SetScrollRange(ctx, h, SB_VERT, 10, 5, false));
+            assert_eq!(GetScrollPos(ctx, h, SB_VERT), 0);
+            // A bad cbSize or an unknown fMask bit: 0, nothing set (validate_scroll_info).
+            ctx.memory.write::<[i32; 7]>(si, [20, 4, 0, 0, 0, 0, 0]);
+            assert_eq!(SetScrollInfo(ctx, h, SB_VERT, si, false), 0);
+            ctx.memory
+                .write::<[i32; 7]>(si, [28, 0x40 | 1, 0, 50, 0, 0, 0]);
+            assert_eq!(SetScrollInfo(ctx, h, SB_VERT, si, false), 0);
+            ctx.memory
+                .write::<[i32; 7]>(si, [24, 1 | 4, 0, 50, 0, 20, 0]); // the 24-byte size
+            assert_eq!(SetScrollInfo(ctx, h, SB_VERT, si, false), 20);
             assert_eq!(GetScrollPos(ctx, HWND::from_raw(0x7777), SB_VERT), 0);
             assert!(ShowScrollBar(ctx, h, SB_VERT, true));
             assert!(ScrollWindow(ctx, h, 0, 4, Ptr::new(0), Ptr::new(0)));
@@ -94,8 +111,17 @@ fn scroll_defer_dde_as_wine() {
             let (lo, hi) = (STR + 0x400, STR + 0x404);
             assert!(UnpackDDElParam(ctx, 0x3e0, 0x0002_0001, lo, hi)); // WM_DDE_INITIATE
             assert_eq!(ctx.memory.read::<[u32; 2]>(lo), [1, 2]);
-            assert!(!UnpackDDElParam(ctx, 0x3e4, 0x0002_0001, lo, hi)); // WM_DDE_ACK: packed
             assert_eq!(ReuseDDElParam(ctx, 0, 0x3e0, 0x3e6, 3, 4), 0x0004_0003);
+            // WM_DDE_EXECUTE's lParam is its command data's handle (Wine: dde_misc.c).
+            assert!(UnpackDDElParam(ctx, 0x3e8, 0x00ab_cdef, lo, hi));
+            assert_eq!(ctx.memory.read::<[u32; 2]>(lo), [0, 0x00ab_cdef]);
+            assert_eq!(
+                ReuseDDElParam(ctx, 0, 0x3e0, 0x3e8, 3, 0x1234_5678),
+                0x1234_5678
+            );
+            // A packed message's failure zeroes both.
+            assert!(!UnpackDDElParam(ctx, 0x3e4, 0x0002_0001, lo, hi));
+            assert_eq!(ctx.memory.read::<[u32; 2]>(lo), [0, 0]);
 
             assert!(GetNextDlgTabItem(ctx, h, HWND::null(), false).is_null());
             assert!(!GrayStringA(ctx, 0, 0, 0, 0, 0, 0, 0, 0, 0));

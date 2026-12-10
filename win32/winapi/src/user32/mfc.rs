@@ -96,6 +96,14 @@ pub fn GrayStringA(
 /// (SCROLLBAR_INFO), the defaults 0..100, page 0, pos 0.
 static SCROLL: std::sync::Mutex<Vec<((u32, i32), [i32; 4])>> = std::sync::Mutex::new(Vec::new());
 
+/// A destroyed window's scroll bars go with it.
+pub(crate) fn forget_scroll_bars(hwnd: u32) {
+    SCROLL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|((h, _), _)| *h != hwnd);
+}
+
 fn scroll_bar<R>(hwnd: HWND, bar: i32, f: impl FnOnce(&mut [i32; 4]) -> R) -> Option<R> {
     // SB_HORZ, SB_VERT, SB_CTL.
     if !(0..=2).contains(&bar) || !super::wnd::is_window(hwnd.to_raw()) {
@@ -120,11 +128,51 @@ fn scroll_bar<R>(hwnd: HWND, bar: i32, f: impl FnOnce(&mut [i32; 4]) -> R) -> Op
     all.get_mut(i).map(|(_, s)| f(s))
 }
 
-/// Wine: dlls/win32u/scroll.c set_scroll_info: the position clamped to min..=max - (page - 1).
-fn clamp_pos(s: &mut [i32; 4]) {
-    let [min, max, page, pos] = *s;
-    let top = max.saturating_sub(page.saturating_sub(1).max(0)).max(min);
-    s[3] = pos.max(min).min(top);
+const SIF_RANGE: u32 = 0x1;
+const SIF_PAGE: u32 = 0x2;
+const SIF_POS: u32 = 0x4;
+const SIF_DISABLENOSCROLL: u32 = 0x8;
+const SIF_TRACKPOS: u32 = 0x10;
+const SIF_RETURNPREV: u32 = 0x1000;
+
+/// Wine: dlls/win32u/scroll.c set_scroll_info, in its order: the page, the position, the range
+/// (an inverted range or one of 0x80000000 or more is (0, 0)), then the page clamped to the
+/// range's size and the position to min..=max - (page - 1). The new position, or with
+/// SIF_RETURNPREV the previous one. `[min, max, page, pos]`.
+fn set_scroll(s: &mut [i32; 4], mask: u32, min: i32, max: i32, page: i32, pos: i32) -> i32 {
+    let prev = s[3];
+    if mask & SIF_PAGE != 0 {
+        s[2] = page;
+    }
+    if mask & SIF_POS != 0 {
+        s[3] = pos;
+    }
+    if mask & SIF_RANGE != 0 {
+        if min > max || (max as u32).wrapping_sub(min as u32) >= 0x8000_0000 {
+            (s[0], s[1]) = (0, 0);
+        } else {
+            (s[0], s[1]) = (min, max);
+        }
+    }
+    let size = i64::from(s[1])
+        .saturating_sub(i64::from(s[0]))
+        .saturating_add(1);
+    if s[2] < 0 {
+        s[2] = 0;
+    } else if i64::from(s[2]) > size {
+        s[2] = i32::try_from(size).unwrap_or(i32::MAX);
+    }
+    let top = s[1].saturating_sub(s[2].saturating_sub(1).max(0));
+    if s[3] < s[0] {
+        s[3] = s[0];
+    } else if s[3] > top {
+        s[3] = top;
+    }
+    if mask & SIF_RETURNPREV != 0 {
+        prev
+    } else {
+        s[3]
+    }
 }
 
 /// Wine: dlls/user32/scroll.c GetScrollPos.
@@ -133,21 +181,18 @@ pub fn GetScrollPos(_ctx: &mut Context, hWnd: HWND, nBar: i32) -> i32 {
     scroll_bar(hWnd, nBar, |s| s[3]).unwrap_or(0)
 }
 
-/// Wine: dlls/win32u/scroll.c NtUserSetScrollPos (set_scroll_info SIF_POS): the previous
-/// position; the new one clamped.
+/// Wine: dlls/win32u/scroll.c NtUserSetScrollPos (set_scroll_info SIF_POS | SIF_RETURNPREV):
+/// the previous position; the new one clamped.
 #[win32_derive::dllexport]
 pub fn SetScrollPos(_ctx: &mut Context, hWnd: HWND, nBar: i32, nPos: i32, _bRedraw: bool) -> i32 {
     scroll_bar(hWnd, nBar, |s| {
-        let old = s[3];
-        s[3] = nPos;
-        clamp_pos(s);
-        old
+        set_scroll(s, SIF_POS | SIF_RETURNPREV, 0, 0, 0, nPos)
     })
     .unwrap_or(0)
 }
 
-/// Wine: dlls/user32/scroll.c SetScrollRange (set_scroll_info SIF_RANGE): TRUE; a range wider
-/// than 0x7fffffff is ERROR_INVALID_SCROLLBAR_RANGE (1448) and FALSE.
+/// Wine: dlls/user32/scroll.c SetScrollRange: set_scroll_info SIF_RANGE, and TRUE whatever it
+/// did (an invalid range becomes (0, 0) there).
 #[win32_derive::dllexport]
 pub fn SetScrollRange(
     _ctx: &mut Context,
@@ -157,24 +202,19 @@ pub fn SetScrollRange(
     nMaxPos: i32,
     _bRedraw: bool,
 ) -> bool {
-    if i64::from(nMaxPos).saturating_sub(i64::from(nMinPos)) > 0x7fff_ffff {
-        crate::kernel32::set_last_error(1448);
-        return false;
-    }
-    scroll_bar(hWnd, nBar, |s| {
-        s[0] = nMinPos;
-        s[1] = nMaxPos;
-        clamp_pos(s);
-    })
-    .is_some()
+    let _ = scroll_bar(hWnd, nBar, |s| {
+        set_scroll(s, SIF_RANGE, nMinPos, nMaxPos, 0, 0)
+    });
+    true
 }
 
-/// Wine: dlls/win32u/scroll.c set_scroll_info: SCROLLINFO's fields by fMask (SIF_RANGE 1,
-/// SIF_PAGE 2, SIF_POS 4; the page at most the range's size), the new position.
+/// Wine: dlls/win32u/scroll.c NtUserSetScrollInfo (set_scroll_info): 0 for a SCROLLINFO whose
+/// cbSize is neither 28 nor 24 or whose fMask has unknown bits (validate_scroll_info); else
+/// the new position.
 #[win32_derive::dllexport]
 pub fn SetScrollInfo(ctx: &mut Context, hwnd: HWND, nBar: i32, lpsi: u32, _redraw: bool) -> i32 {
     let Some(si) =
-        crate::guest::user_bytes(&ctx.memory, lpsi, 28).and_then(|b| <[u8; 28]>::try_from(b).ok())
+        crate::guest::user_bytes(&ctx.memory, lpsi, 24).and_then(|b| <[u8; 24]>::try_from(b).ok())
     else {
         crate::guest::bad_pointer("SetScrollInfo", lpsi);
         return 0;
@@ -185,25 +225,12 @@ pub fn SetScrollInfo(ctx: &mut Context, hwnd: HWND, nBar: i32, lpsi: u32, _redra
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
             .map_or(0, i32::from_le_bytes)
     };
-    let (mask, min, max, page, pos) = (w(1) as u32, w(2), w(3), w(4), w(5));
-    scroll_bar(hwnd, nBar, |s| {
-        if mask & 1 != 0 {
-            s[0] = min;
-            s[1] = max;
-        }
-        if mask & 2 != 0 {
-            let size = i64::from(s[1])
-                .saturating_sub(i64::from(s[0]))
-                .saturating_add(1);
-            s[2] = i32::try_from(i64::from(page.max(0)).min(size.max(0))).unwrap_or(0);
-        }
-        if mask & 4 != 0 {
-            s[3] = pos;
-        }
-        clamp_pos(s);
-        s[3]
-    })
-    .unwrap_or(0)
+    let (cb, mask) = (w(0) as u32, w(1) as u32);
+    let all = SIF_RANGE | SIF_PAGE | SIF_POS | SIF_TRACKPOS;
+    if mask & !(all | SIF_DISABLENOSCROLL | SIF_RETURNPREV) != 0 || (cb != 28 && cb != 24) {
+        return 0;
+    }
+    scroll_bar(hwnd, nBar, |s| set_scroll(s, mask, w(2), w(3), w(4), w(5))).unwrap_or(0)
 }
 
 /// Scroll bars aren't drawn here (faked: TRUE).
@@ -248,48 +275,54 @@ fn dde_packed(msg: u32) -> bool {
     matches!(msg, 0x3e4 | 0x3e2 | 0x3e5 | 0x3e7)
 }
 
-/// Wine: dlls/user32/dde_misc.c UnpackDDElParam: an unpacked lParam's low and high words; a
-/// packed one's pair isn't read here (faked: FALSE).
+/// Wine: dlls/user32/dde_misc.c UnpackDDElParam: WM_DDE_EXECUTE's lParam is its data
+/// (*puiLo 0, *puiHi the lParam); another unpacked lParam's low and high words; a packed one's
+/// pair isn't read here (faked: FALSE, both outputs 0, as Wine's failure path).
 #[win32_derive::dllexport]
 pub fn UnpackDDElParam(ctx: &mut Context, msg: u32, lParam: u32, puiLo: u32, puiHi: u32) -> bool {
-    if dde_packed(msg) {
+    const WM_DDE_EXECUTE: u32 = 0x3e8;
+    let (lo, hi, ok) = if dde_packed(msg) {
         crate::faked::faked!(
             "user32",
             "UnpackDDElParam of a packed DDE lParam: not unpacked (FALSE)"
         );
-        return false;
-    }
+        (0, 0, false)
+    } else if msg == WM_DDE_EXECUTE {
+        (0, lParam, true)
+    } else {
+        (lParam & 0xffff, lParam.wrapping_shr(16), true)
+    };
     if puiLo != 0 {
-        let _ = crate::guest::write_user(&mut ctx.memory, puiLo, &(lParam & 0xffff).to_le_bytes());
+        let _ = crate::guest::write_user(&mut ctx.memory, puiLo, &lo.to_le_bytes());
     }
     if puiHi != 0 {
-        let _ = crate::guest::write_user(
-            &mut ctx.memory,
-            puiHi,
-            &lParam.wrapping_shr(16).to_le_bytes(),
-        );
+        let _ = crate::guest::write_user(&mut ctx.memory, puiHi, &hi.to_le_bytes());
     }
-    true
+    ok
 }
 
-/// Wine: dlls/user32/dde_misc.c ReuseDDElParam: PackDDElParam(msgOut, uiLo, uiHi); for an
-/// unpacked message MAKELPARAM(uiLo, uiHi). A packed one isn't made here (faked: the lParam
-/// unchanged).
+/// Wine: dlls/user32/dde_misc.c ReuseDDElParam: to WM_DDE_EXECUTE, uiHi (its data); to another
+/// unpacked message, MAKELPARAM(uiLo, uiHi); to a packed one (a global pair), not made here
+/// (faked: the lParam unchanged when it was packed, else 0).
 #[win32_derive::dllexport]
 pub fn ReuseDDElParam(
     _ctx: &mut Context,
     lParam: u32,
-    _msgIn: u32,
+    msgIn: u32,
     msgOut: u32,
     uiLo: u32,
     uiHi: u32,
 ) -> u32 {
+    const WM_DDE_EXECUTE: u32 = 0x3e8;
+    if msgOut == WM_DDE_EXECUTE {
+        return uiHi;
+    }
     if dde_packed(msgOut) {
         crate::faked::faked!(
             "user32",
-            "ReuseDDElParam to a packed DDE message: the lParam unchanged"
+            "ReuseDDElParam to a packed DDE message: no global pair made"
         );
-        return lParam;
+        return if dde_packed(msgIn) { lParam } else { 0 };
     }
     (uiLo & 0xffff) | uiHi.wrapping_shl(16)
 }
