@@ -9,7 +9,7 @@
 //! program layout opts in with "dynamic dinput7"), so no other program's builtins renumber. The
 //! factory, DirectInputCreateEx, is dinput.rs's.
 //!
-//! Semantics follow Wine's dlls/dinput/dinput.c (LGPL; read, not linked).
+//! Semantics follow Wine's dlls/dinput/dinput.c.
 // provenance-default: wine-informed dlls/dinput/dinput.c (DirectInputCreateEx, dinput7_*)
 
 use runtime::Context;
@@ -52,11 +52,9 @@ const W_IIDS: [&str; 4] = [
 
 /// The name of the IID at `riid` (iids.rs), if known.
 pub(crate) fn iid_name(ctx: &Context, riid: u32) -> Option<&'static str> {
-    if riid == 0 {
-        return None;
-    }
-    let g = ctx.memory.read::<[u8; 16]>(riid);
-    crate::faked::guid_name(&g)
+    // A guest pointer: unreadable is no IID (never a panic).
+    let g = crate::Ptr::<crate::ddraw::GUID>::new(riid).read(&ctx.memory)?;
+    crate::faked::guid_name(&crate::dinput8::guid_bytes(&g))
 }
 
 /// Whether DirectInputCreateEx and QueryInterface hand this object out for `riid` (and whether
@@ -299,17 +297,29 @@ pub fn create_ex(
     if out == 0 {
         return E_POINTER;
     }
-    // Without "dynamic dinput7" in the program's layout the methods have no addresses: refused,
+    // Without "dynamic dinput7" (and dinput8) in the program's layout the methods have no
+    // addresses: refused,
     // logged (as dsound_propset's IKsPropertySet), rather than a vtable of nothing.
-    let built = unsafe { *std::ptr::addr_of!(IDirectInput7::VTABLE) } != 0;
-    if !built
-        && !IDirectInput7::EXPORTS
-            .iter()
-            .all(|m| crate::kernel32::lookup_export(DLL, m).is_some())
-    {
+    // Its devices are DirectInput 8's (dinput8.rs): "dynamic dinput8" too.
+    let registered = |dll: &str, methods: &[&str], built: bool| {
+        built
+            || methods
+                .iter()
+                .all(|m| crate::kernel32::lookup_export(dll, m).is_some())
+    };
+    let ok = registered(
+        DLL,
+        IDirectInput7::EXPORTS,
+        unsafe { *std::ptr::addr_of!(IDirectInput7::VTABLE) } != 0,
+    ) && registered(
+        "dinput8",
+        crate::dinput8::IDirectInputDevice8::EXPORTS,
+        unsafe { *std::ptr::addr_of!(crate::dinput8::IDirectInputDevice8::VTABLE) } != 0,
+    );
+    if !ok {
         crate::faked::faked!(
             "dinput",
-            "DirectInputCreateEx without \"dynamic dinput7\" in the layout: refused (DIERR_NOINTERFACE)"
+            "DirectInputCreateEx without \"dynamic dinput7\" and \"dynamic dinput8\" in the layout: refused (DIERR_NOINTERFACE)"
         );
         return DIERR_NOINTERFACE;
     }

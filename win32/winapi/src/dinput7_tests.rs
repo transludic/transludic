@@ -11,6 +11,13 @@ const OUTER: u32 = 0x2040;
 const INSTANCE: u32 = 0x40_0000;
 const VERSION: u32 = 0x700;
 
+fn bare() -> Context {
+    let ctx = context_with(0x10_0000);
+    crate::kernel32::init_state(0, 0..0);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x1_0000, 0xf_0000);
+    ctx
+}
+
 fn setup() -> Context {
     let ctx = context_with(0x10_0000);
     crate::kernel32::init_state(0, 0..0);
@@ -230,6 +237,40 @@ fn create_device_ex_as_wine() {
             // Initialize keeps its first version; FindDevice is Wine's DI_OK stub.
             assert_eq!(IDirectInput7::Initialize(ctx, di, INSTANCE, 0x500), DI_OK);
             assert_eq!(IDirectInput7::FindDevice(ctx, di, GUID_AT, 0, 0), DI_OK);
+        },
+    );
+}
+
+/// Without "dynamic dinput7" and "dinput8" in the layout (no addresses for the methods), the
+/// refusal is DIERR_NOINTERFACE, logged, never a vtable of nothing or a panic.
+#[test]
+fn create_ex_refused_without_the_opt_in() {
+    in_own_process(
+        concat!(module_path!(), "::create_ex_refused_without_the_opt_in"),
+        || {
+            let what = "DirectInputCreateEx without \"dynamic dinput7\" and \"dynamic dinput8\" in the layout";
+            let count = || -> u64 {
+                crate::faked::snapshot()
+                    .into_iter()
+                    .filter(|(_, a, w, _)| *a == "dinput" && w.starts_with(what))
+                    .map(|(_, _, _, n)| n)
+                    .sum()
+            };
+            let mut ctx = bare();
+            let ctx = &mut ctx;
+            // dinput7's methods only: the devices' (dinput8) are missing.
+            for (i, m) in IDirectInput7::EXPORTS.iter().enumerate() {
+                crate::kernel32::register_export(DLL, m, 0x100 + i as u32);
+            }
+            let riid = iid(ctx, "IID_IDirectInput7A");
+            ctx.memory.write::<u32>(OUT, 0xdead_beef);
+            let before = count();
+            assert_eq!(
+                create_ex(ctx, INSTANCE, VERSION, riid, OUT, 0),
+                DIERR_NOINTERFACE
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT), 0xdead_beef);
+            assert_eq!(count() - before, 1);
         },
     );
 }
