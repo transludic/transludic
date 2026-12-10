@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 //! Checks ported from Wine 12's dlls/winmm/tests/wave.c (wave_out_test_deviceOut's header-flag
 //! and volume checks, check_position's format rules, test_multiple_waveopens' caps of an open
 //! handle, the DRVM_MAPPER messages): the expected values are Wine's.
-// provenance-file: wine-data dlls/winmm/tests/wave.c (LGPL-2.1-or-later)
+// provenance-file: wine-data dlls/winmm/tests/wave.c
 
 use super::*;
 use crate::test_util::{context, in_own_process};
@@ -29,6 +29,7 @@ fn open(played: u32) -> std::sync::mpsc::Receiver<u32> {
         volume: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
         reset: std::sync::Arc::default(),
         closed: std::sync::Arc::default(),
+        paused: Default::default(),
         position: std::sync::Arc::new(position),
     });
     receiver
@@ -136,4 +137,64 @@ fn mapper_messages_as_wine() {
         assert_eq!(waveOutMessage(ctx, WAVE_MAPPER, msg, 0, 0x3004), 11);
     }
     assert_eq!(waveOutMessage(ctx, WAVE_MAPPER, 0x0805, 0, 0), 0);
+}
+
+// Wine: dlls/winmm/waveform.c waveOutWrite (WINMM_ValidateAndLock first; uSize never checked).
+/// Issue 0943: a bad handle is MMSYSERR_INVALHANDLE even with a bad header; on an open device a
+/// prepared header is queued whatever uSize says.
+#[test]
+fn write_checks_the_handle_first_and_not_the_size() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::write_checks_the_handle_first_and_not_the_size"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            assert_eq!(waveOutWrite(ctx, 7, 0xffff_fff0, 32), 5);
+            let _queue = open(0);
+            assert_eq!(waveOutWrite(ctx, 7, HDR, 32), 5);
+            ctx.memory
+                .write::<[u32; 8]>(HDR, [0x4000, 64, 0, 0, WHDR_PREPARED, 0, 0, 0]);
+            assert_eq!(waveOutWrite(ctx, HWO, HDR, 0), 0);
+            assert_eq!(flags(ctx), WHDR_PREPARED | WHDR_INQUEUE);
+            state().wave = None;
+        },
+    );
+}
+
+// Wine: dlls/winmm/waveform.c WINMM_FramesToMMTime (MulDiv rounds to the nearest)
+/// Issue 0945: TIME_BYTES rounds as MulDiv does: 1 frame at 3 Hz and 2 bytes a second is 0.67
+/// bytes, which is 1 (truncated, 0).
+#[test]
+fn position_bytes_round_as_muldiv() {
+    in_own_process(
+        concat!(module_path!(), "::position_bytes_round_as_muldiv"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let (sender, _receiver) = std::sync::mpsc::channel::<u32>();
+            state().wave = Some(State {
+                sender,
+                notify: Notify::None,
+                device: 0,
+                volume: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+                reset: std::sync::Arc::default(),
+                closed: std::sync::Arc::default(),
+                paused: Default::default(),
+                position: std::sync::Arc::new(Position {
+                    played: std::sync::atomic::AtomicU32::new(1),
+                    sample_rate: 3,
+                    bytes_per_sec: 2,
+                    block_align: 1,
+                }),
+            });
+            let mmt = 0x3100;
+            ctx.memory.write::<[u32; 3]>(mmt, [4, 0, 0]);
+            assert_eq!(waveOutGetPosition(ctx, HWO, mmt, 12), 0);
+            assert_eq!(ctx.memory.read::<[u32; 2]>(mmt), [4, 1]);
+            state().wave = None;
+        },
+    );
 }

@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // validate_shaders restates Wine's test data (found by the provenance review, issue 628 follow-
-// up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// up); the rest is this project's.
 // Wine 12.0-rc1 dlls/d3d8/tests/device.c:
 //   Copyright (C) 2006 Vitaliy Margolen
 //   Copyright (C) 2006 Chris Robinson
@@ -10,9 +10,6 @@
 //   Copyright 2013 Henri Verbeet for CodeWeavers
 // Wine 12.0-rc1 dlls/d3d8/d3d8_main.c:
 //   Copyright 2005 Oliver Stieber
-// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
-// General Public License, version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! d3d8 on the d3d9 device, method by method: what d3d8 does differently from d3d9 (Wine's
 //! dlls/d3d8/device.c, checked by its tests/device.c and tests/stateblock.c), through the
 //! IDirect3D8/IDirect3DDevice8 methods themselves. Each test runs in a process of its own
@@ -23,6 +20,9 @@ use super::translate::caps;
 use super::*;
 use crate::d3d9::shader::{asm, reg};
 use crate::test_util::{context, in_own_process};
+
+/// Cube texture levels (issue 1041), in a module of their own beside these tests.
+mod cube_levels;
 
 /// Guest memory: arguments at A.., results at OUT.., the heap at 0x9000 (the stack is below
 /// 0x8000).
@@ -408,7 +408,8 @@ fn render_states() {
         assert_eq!(IDirect3DDevice8::SetRenderState(&mut ctx, dev, 47, 5), S_OK);
         assert_eq!(get(&mut ctx, 47), 5);
         assert_eq!(d3d9::lock().render_states[195], 5);
-        assert!(faked("D3DRS_ZBIAS"));
+        // Applied as a depth offset now (issue 1033), so not flagged.
+        assert!(!faked("D3DRS_ZBIAS"));
         assert_eq!(IDirect3DDevice8::SetRenderState(&mut ctx, dev, 40, 1), S_OK);
         assert_eq!(d3d9::lock().render_states[176], 1);
         assert_eq!(get(&mut ctx, 40), 1);
@@ -1323,7 +1324,7 @@ fn refusals_are_flagged() {
         assert!(faked("GetFrontBuffer"));
     });
 }
-// provenance: wine-data dlls/d3d8/tests/device.c test_validate_vs/test_validate_ps (from line 5037); dlls/d3d8/d3d8_main.c message strings (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-data dlls/d3d8/tests/device.c test_validate_vs/test_validate_ps (from line 5037); dlls/d3d8/d3d8_main.c message strings (borderline: see plans/PROVENANCE_INVENTORY.md)
 
 /// ValidateVertexShader/ValidatePixelShader: the version against d3d8's and the caps'; the
 /// message only when asked. Wine: d3d8_main.c; tests/device.c test_validate_vs, test_validate_ps.

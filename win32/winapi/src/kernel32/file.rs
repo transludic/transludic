@@ -45,6 +45,32 @@ fn initial_cwd() -> &'static std::path::Path {
     CWD.get_or_init(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
 }
 
+/// The current directory as the program named it (resolve_real's path, under the C: root), set
+/// by `change_dir`. The host's own current directory is the same directory with symlinks
+/// resolved, which can leave the C: root: Jedi Knight's tree has c/jedidemo -> .., so
+/// C:\jedidemo's host cwd was the directory above c/, relative paths lost the overlay
+/// (resolve_path compares them with the C: root) and GetCurrentDirectory said C:\.
+static CURRENT_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// The current directory under the C: root (see CURRENT_DIR).
+fn current_dir() -> std::path::PathBuf {
+    let cur = CURRENT_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    cur.unwrap_or_else(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
+}
+
+/// Make `path` (a path resolve_real gave) the current directory, on the host too. Every change
+/// of the current directory goes through here (SetCurrentDirectory, msvcrt's _chdir), or
+/// GetCurrentDirectory and relative paths keep the old one.
+pub fn change_dir(path: &std::path::Path) -> std::io::Result<()> {
+    initial_cwd();
+    host::fs::set_current_dir(path)?;
+    *CURRENT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
+    Ok(())
+}
+
 /// THESEUS_CWD=<Windows path>: the program's current directory at start (a launcher's working
 /// directory, e.g. C:\WC2R\x86), instead of C:\ (the host's cwd).
 pub fn set_startup_dir() {
@@ -52,7 +78,7 @@ pub fn set_startup_dir() {
         return;
     };
     initial_cwd();
-    if let Err(err) = host::fs::set_current_dir(&resolve_real(&dir)) {
+    if let Err(err) = change_dir(&resolve_real(&dir)) {
         log::warn!("THESEUS_CWD={dir}: {err}");
     }
 }
@@ -162,7 +188,7 @@ pub fn resolve_real(path: &str) -> std::path::PathBuf {
         initial_cwd().to_path_buf()
     } else {
         // Absolute base so that ".." components resolve properly.
-        host::fs::current_dir().unwrap_or_else(|_| ".".into())
+        current_dir()
     };
     'component: for comp in path.split('/') {
         if comp.is_empty() || comp == "." {
@@ -228,10 +254,7 @@ fn list_dir(
     overlay: Option<(&std::path::Path, &std::path::Path)>,
 ) -> Vec<host::fs::DirEntry> {
     let mut entries = host::fs::read_dir(dir).unwrap_or_default();
-    let ov_dir = overlay.and_then(|(ov, root)| {
-        let path = in_overlay(ov, dir.strip_prefix(root).ok()?)?;
-        host::fs::is_dir(&path).then_some(path)
-    });
+    let ov_dir = overlay.and_then(|(ov, root)| overlay_dir(ov, root, dir));
     for o in ov_dir
         .and_then(|d| host::fs::read_dir(&d).ok())
         .unwrap_or_default()
@@ -258,11 +281,40 @@ fn overlay() -> Option<&'static std::path::Path> {
     static OVERLAY: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     OVERLAY
         .get_or_init(|| {
-            host::env_var("THESEUS_OVERLAY")
-                .map(std::path::PathBuf::from)
-                .filter(|p| host::fs::exists(p))
+            let ov = overlay_from(host::env_var("THESEUS_OVERLAY"), initial_cwd());
+            if let (None, Some(var)) = (&ov, host::env_var("THESEUS_OVERLAY")) {
+                log::warn!("THESEUS_OVERLAY={var}: no such directory; overlay disabled");
+            }
+            ov
         })
         .as_deref()
+}
+
+/// THESEUS_OVERLAY's directory: a relative path is relative to the directory the program was
+/// started in (the C: root), not to wherever THESEUS_CWD or SetCurrentDirectory moved the
+/// host's current directory before the overlay was first used (Jedi Knight's run: a relative
+/// overlay vanished after THESEUS_CWD, so its Resource\*.gob weren't found).
+fn overlay_from(var: Option<String>, launch: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path = launch.join(var?);
+    host::fs::is_dir(&path).then_some(path)
+}
+
+/// The overlay's directory at the same place as `real` (a path under the C: root `root`), if it
+/// has one there: a directory that may exist only in the overlay.
+fn overlay_dir(
+    ov: &std::path::Path,
+    root: &std::path::Path,
+    real: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let path = in_overlay(ov, real.strip_prefix(root).ok()?)?;
+    host::fs::is_dir(&path).then_some(path)
+}
+
+/// Whether `real` (a path resolve_real gave) is a directory in the merged view: in the real
+/// tree, or only in THESEUS_OVERLAY.
+pub(super) fn is_merged_dir(real: &std::path::Path) -> bool {
+    host::fs::is_dir(real)
+        || overlay().is_some_and(|ov| overlay_dir(ov, initial_cwd(), real).is_some())
 }
 
 /// The process's standard handles (Wine: the PEB's ProcessParameters hStdInput/Output/Error),
@@ -281,6 +333,57 @@ fn std_slot(n: u32) -> Option<usize> {
         _ => None,
     }
 }
+
+/// CreateFile of the console's device names: "CONIN$" opens its input, "CONOUT$" its screen
+/// buffer, "CON" the input when opened for reading and the screen buffer for writing. The
+/// console's handles are the standard ones here (console.rs), so those are returned. Without a
+/// console, or "CON" for both reading and writing, ERROR_INVALID_HANDLE (kernel32 tests console.c
+/// 4645-4662). None for any other name.
+// provenance: wine-informed dlls/ntdll/path.c RtlIsDosDeviceName_U (the device names)
+fn console_device(name: &str, access: u32) -> Option<crate::HANDLE> {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    // The console's own input and screen buffer, whatever SetStdHandle put in the standard
+    // slots since (console.rs takes these as the console's handles too).
+    let handle = if name.eq_ignore_ascii_case("CONIN$") {
+        Some(STDIN_HFILE)
+    } else if name.eq_ignore_ascii_case("CONOUT$") {
+        Some(STDOUT_HFILE)
+    } else if name.eq_ignore_ascii_case("CON") {
+        match (access & GENERIC_READ != 0, access & GENERIC_WRITE != 0) {
+            (true, false) => Some(STDIN_HFILE),
+            (false, true) => Some(STDOUT_HFILE),
+            _ => None,
+        }
+    } else {
+        return None;
+    };
+    if !super::console::exists() {
+        // A console program has a console on Windows; a process starts without one here (see
+        // console.rs), so the names fail as they do after FreeConsole. A GUI program gets this
+        // answer on Windows too (the MS CRT's _cputs/_getch probe CONOUT$/CONIN$ lazily), so
+        // the mark is soft: never a strict-mode stop.
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "CreateFile(CONIN$/CONOUT$/CON) before AllocConsole: ERROR_INVALID_HANDLE (a console program's inherited console isn't modelled)"
+        );
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return Some(crate::HANDLE::invalid());
+    }
+    Some(match handle {
+        Some(h) => crate::HANDLE::from_raw(h),
+        None => {
+            // CON for both reading and writing: Microsoft's CreateFile docs (Consoles):
+            // ERROR_FILE_NOT_FOUND.
+            super::set_last_error(2);
+            crate::HANDLE::invalid()
+        }
+    })
+}
+
+/// The console's own handles: input, screen buffer, and the error stream's (console.rs).
+pub(super) const CONSOLE_HANDLES: [HANDLE; 3] = [STDIN_HFILE, STDOUT_HFILE, STDERR_HFILE];
 
 /// GetStdHandle. Wine: dlls/kernelbase/process.c GetStdHandle: another number is
 /// ERROR_INVALID_HANDLE and INVALID_HANDLE_VALUE.
@@ -322,6 +425,8 @@ pub fn SetStdHandle(_ctx: &mut Context, nStdHandle: u32, hHandle: u32) -> bool {
     }
 }
 
+// Wine: dlls/kernelbase/file.c CreateFileA (-> CreateFileW: the attributes on a created file; a
+// read-only file refuses write access: ERROR_ACCESS_DENIED)
 #[win32_derive::dllexport]
 pub fn CreateFileA(
     ctx: &mut Context,
@@ -330,7 +435,7 @@ pub fn CreateFileA(
     _dwShareMode: u32,
     _lpSecurityAttributes: Ptr<()>,
     dwCreationDisposition: Result<CreationDisposition, u32>,
-    _dwFlagsAndAttributes: u32,
+    dwFlagsAndAttributes: u32,
     _hTemplateFile: u32,
 ) -> crate::HANDLE {
     let Ok(dwCreationDisposition) = dwCreationDisposition else {
@@ -338,7 +443,56 @@ pub fn CreateFileA(
         return crate::HANDLE::invalid();
     };
     let name = ctx.memory.read_str(lpFileName.addr);
-    create_file(&name, dwDesiredAccess, dwCreationDisposition)
+    create_file_with_attributes(
+        &name,
+        dwDesiredAccess,
+        dwCreationDisposition,
+        dwFlagsAndAttributes,
+    )
+}
+
+/// create_file, keeping FILE_ATTRIBUTE_READONLY (see wide.rs READ_ONLY):
+/// - a file it creates, or CREATE_ALWAYS replaces, is read-only exactly when `attrs` has
+///   FILE_ATTRIBUTE_READONLY (Wine: dlls/kernelbase/file.c CreateFileW passes the attributes
+///   to NtCreateFile, which sets them on creation); the others (hidden, system) aren't kept;
+/// - an existing read-only file doesn't open for writing and isn't truncated or replaced:
+///   ERROR_ACCESS_DENIED (kernel32 tests file.c test_file_readonly_access 6319-6324), except
+///   that CREATE_NEW reports the collision first, ERROR_FILE_EXISTS.
+/// While no file is read-only and `attrs` doesn't ask for it, this is create_file itself (whose
+/// missing-file fast path a program retrying a missing file every frame relies on).
+pub(super) fn create_file_with_attributes(
+    name: &str,
+    access: u32,
+    disposition: CreationDisposition,
+    attrs: u32,
+) -> crate::HANDLE {
+    const FILE_ATTRIBUTE_READONLY: u32 = 1;
+    // GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA.
+    const WRITE_ACCESS: u32 = 0x4000_0000 | 0x1000_0000 | 2 | 4;
+    let read_only = attrs & FILE_ATTRIBUTE_READONLY != 0;
+    if !read_only && !super::wide::any_read_only() {
+        return create_file(name, access, disposition);
+    }
+    let path = resolve_path(name);
+    let marked = super::wide::read_only_attr(&path) != 0;
+    if marked
+        && !matches!(disposition, CreationDisposition::CREATE_NEW)
+        && (access & WRITE_ACCESS != 0
+            || matches!(
+                disposition,
+                CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING
+            ))
+    {
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return crate::HANDLE::invalid();
+    }
+    let existed = host::fs::exists(&path);
+    let replaces = matches!(disposition, CreationDisposition::CREATE_ALWAYS);
+    let h = create_file(name, access, disposition);
+    if !h.is_invalid() && (!existed || replaces) {
+        super::wide::set_read_only(&path, read_only);
+    }
+    h
 }
 
 /// THESEUS_ECHO_FILE=<file name>: what the program writes to files of that name (in any
@@ -447,6 +601,32 @@ static ECHO: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 static FILE_ACCESS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> =
     std::sync::Mutex::new(None);
 
+/// The host path of each CreateFile handle, for the change notifications of writes through it
+/// (change.rs).
+static FILE_PATHS: std::sync::Mutex<Option<std::collections::HashMap<u32, std::path::PathBuf>>> =
+    std::sync::Mutex::new(None);
+
+/// The host path a CreateFile handle was opened on.
+pub(super) fn handle_path(handle: u32) -> Option<std::path::PathBuf> {
+    FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&handle).cloned())
+}
+
+/// Tell change notifications that the file behind `handle` changed (`kind`).
+fn notify_handle(handle: u32, kind: u32) {
+    let path = FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&handle).cloned());
+    if let Some(path) = path {
+        super::change::notify(&path, kind);
+    }
+}
+
 /// Whether a file handle may read (or write) data (see file_access_error, which also sets the
 /// last error for a refusal). Handles CreateFile didn't make (none recorded) may. (A refusal
 /// is logged.) DuplicateHandle hands back the same handle value, so a duplicate has
@@ -509,6 +689,9 @@ pub(super) fn create_file(
         super::set_last_error(3); // ERROR_PATH_NOT_FOUND
         return crate::HANDLE::invalid();
     }
+    if let Some(h) = console_device(name, dwDesiredAccess) {
+        return h;
+    }
     // The host file is opened for what the access mask grants (issue 0745: GENERIC_ALL and
     // FILE_WRITE_DATA/FILE_APPEND_DATA write too).
     let write = access_grants(dwDesiredAccess, true);
@@ -567,6 +750,28 @@ pub(super) fn create_file(
             // CREATE_ALWAYS found the file, else 0 (issue 0633).
             super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
             let handle = lock().objects.add(Object::File(file));
+            {
+                use super::change::*;
+                let truncated = matches!(
+                    dwCreationDisposition,
+                    CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING
+                );
+                if !existed && opens_or_creates
+                    || matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
+                {
+                    notify(&path, FILE_NOTIFY_CHANGE_FILE_NAME);
+                } else if truncated {
+                    notify(
+                        &path,
+                        FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                    );
+                }
+            }
+            FILE_PATHS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .insert(handle.to_raw(), path.clone());
             FILE_ACCESS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -601,6 +806,106 @@ pub(super) fn create_file(
     }
 }
 
+const STATUS_END_OF_FILE: u32 = 0xc000_0011;
+const STATUS_PENDING: u32 = 0x103;
+
+/// Where an OVERLAPPED (at `ov`, if not 0) puts the I/O: Offset | OffsetHigh << 32 as a signed
+/// LARGE_INTEGER. FILE_USE_FILE_POINTER_POSITION (-2) is the file pointer; for a write,
+/// FILE_WRITE_TO_END_OF_FILE (-1) is the end of the file; any other negative offset is
+/// ERROR_INVALID_PARAMETER (STATUS_INVALID_PARAMETER: a write's check, or pread's EINVAL).
+// provenance: wine-informed dlls/ntdll/unix/file.c NtReadFile, NtWriteFile
+fn overlapped_pos(ctx: &Context, ov: u32, write: bool) -> Option<Result<SeekFrom, u32>> {
+    const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
+    const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
+    (ov != 0).then(|| {
+        let raw = (ctx.memory.read::<u32>(ov.wrapping_add(8)) as u64
+            | (ctx.memory.read::<u32>(ov.wrapping_add(12)) as u64) << 32) as i64;
+        match raw {
+            FILE_USE_FILE_POINTER_POSITION => Ok(SeekFrom::Current(0)),
+            FILE_WRITE_TO_END_OF_FILE if write => Ok(SeekFrom::End(0)),
+            r if r < 0 => Err(87), // ERROR_INVALID_PARAMETER
+            r => Ok(SeekFrom::Start(r as u64)),
+        }
+    })
+}
+
+/// Move `file` to where an OVERLAPPED put the I/O (see overlapped_pos): false with the last error
+/// set when the offset is invalid or the seek fails.
+fn seek_overlapped(
+    file: &mut impl Seek,
+    pos: Option<Result<SeekFrom, u32>>,
+    what: &str,
+    h: u32,
+) -> bool {
+    match pos {
+        None => true,
+        Some(Err(e)) => {
+            super::set_last_error(e);
+            false
+        }
+        Some(Ok(at)) => match file.seek(at) {
+            Ok(_) => true,
+            Err(err) => {
+                log::warn!("{what}({h:#x}) at {at:?}: {err}");
+                super::set_last_error(super::io_error_code(&err));
+                false
+            }
+        },
+    }
+}
+
+/// Complete an overlapped operation: its IO_STATUS_BLOCK (Internal = status, InternalHigh =
+/// bytes) and its hEvent signaled, at the end of the file too (Wine 12: NtReadFile/NtWriteFile
+/// complete synchronous I/O in the call and set the event; kernel32_push_missing.c).
+fn overlapped_done(ctx: &mut Context, ov: u32, status: u32, bytes: u32) {
+    ctx.memory.write::<u32>(ov, status);
+    ctx.memory.write::<u32>(ov.wrapping_add(4), bytes);
+    let event = ctx.memory.read::<u32>(ov.wrapping_add(16));
+    // On Windows a set low bit in hEvent means "don't queue a completion packet" and Wine masks
+    // it off; there are no completion ports here, and handles are numbered 1, 2, 3..., so the
+    // low bit is part of the handle and is kept.
+    if event != 0 {
+        super::event::signal_event(crate::HANDLE::from_raw(event));
+    }
+}
+
+/// GetOverlappedResult. Handles here are synchronous, so an operation is complete when this is
+/// called, unless the program left Internal at STATUS_PENDING itself.
+// provenance: wine-informed dlls/kernelbase/file.c GetOverlappedResult
+#[win32_derive::dllexport]
+pub fn GetOverlappedResult(
+    ctx: &mut Context,
+    hFile: u32,
+    lpOverlapped: u32,
+    lpNumberOfBytesTransferred: u32,
+    bWait: bool,
+) -> bool {
+    let _ = hFile;
+    let status = ctx.memory.read::<u32>(lpOverlapped);
+    if status == STATUS_PENDING {
+        if !bWait {
+            super::set_last_error(996); // ERROR_IO_INCOMPLETE
+            return false;
+        }
+        // Nothing here completes later: waiting would never end.
+        log::warn!("GetOverlappedResult: waiting on an operation left pending");
+        crate::faked::faked!(
+            "kernel32",
+            "GetOverlappedResult(bWait) on a STATUS_PENDING OVERLAPPED: returns at once"
+        );
+    }
+    let bytes = ctx.memory.read::<u32>(lpOverlapped.wrapping_add(4));
+    ctx.memory.write::<u32>(lpNumberOfBytesTransferred, bytes);
+    let error = match status {
+        0 | STATUS_PENDING => 0,
+        STATUS_END_OF_FILE => 38, // ERROR_HANDLE_EOF
+        _ => 31,                  // ERROR_GEN_FAILURE
+    };
+    super::set_last_error(error);
+    status == 0 || status == STATUS_PENDING
+}
+
+// provenance: wine-informed dlls/kernelbase/file.c ReadFile
 #[win32_derive::dllexport]
 pub fn ReadFile(
     ctx: &mut Context,
@@ -610,12 +915,34 @@ pub fn ReadFile(
     lpNumberOfBytesRead: Ptr<u32>,
     lpOverlapped: Ptr<()>,
 ) -> bool {
-    assert_eq!(lpOverlapped.addr, 0);
+    // provenance: wine-informed dlls/kernelbase/file.c ReadFile
+    // Wine: *result is 0 first; with an OVERLAPPED the read is at its Offset/OffsetHigh and its
+    // Internal/InternalHigh are the IO_STATUS_BLOCK (handles here are synchronous, so the read
+    // completes in the call: see overlapped_done).
+    if lpNumberOfBytesRead.addr != 0 {
+        let _ = lpNumberOfBytesRead.write(&mut ctx.memory, 0);
+    }
+    if let Some(r) = super::pipe::pipe_read(
+        ctx,
+        hFile,
+        lpBuffer.addr,
+        nNumberOfBytesToRead,
+        lpNumberOfBytesRead.addr,
+    ) {
+        return r;
+    }
+    let offset = overlapped_pos(ctx, lpOverlapped.addr, false);
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("ReadFile({hFile:?}): unknown handle");
+        drop(kernel32);
+        // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
+    if !seek_overlapped(file, offset, "ReadFile", hFile.to_raw()) {
+        return false;
+    }
     if !file_access_allows(hFile.to_raw(), false) {
         return false; // (its error set)
     }
@@ -643,6 +970,21 @@ pub fn ReadFile(
     }
     drop(kernel32);
     crate::idle::progress(crate::idle::Progress::Read);
+    if lpOverlapped.addr != 0 {
+        // Wine: reading nothing at the end of the file is STATUS_END_OF_FILE, which an
+        // overlapped read reports (ERROR_HANDLE_EOF) and a plain one doesn't.
+        let eof = total == 0 && nNumberOfBytesToRead != 0;
+        overlapped_done(
+            ctx,
+            lpOverlapped.addr,
+            if eof { STATUS_END_OF_FILE } else { 0 },
+            total as u32,
+        );
+        if eof {
+            super::set_last_error(38); // ERROR_HANDLE_EOF
+            return false;
+        }
+    }
     // Wine: ReadFile stores *result when result isn't NULL (a bad one faults: guest::bad_pointer).
     if lpNumberOfBytesRead.addr != 0
         && lpNumberOfBytesRead
@@ -655,6 +997,7 @@ pub fn ReadFile(
     true
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c WriteFile
 #[win32_derive::dllexport]
 pub fn WriteFile(
     ctx: &mut Context,
@@ -664,7 +1007,10 @@ pub fn WriteFile(
     lpNumberOfBytesWritten: Ptr<u32>,
     lpOverlapped: Ptr<()>,
 ) -> u32 {
-    assert_eq!(lpOverlapped.addr, 0);
+    // provenance: wine-informed dlls/kernelbase/file.c WriteFile
+    // Wine: with an OVERLAPPED the write is at its Offset/OffsetHigh, and Internal/InternalHigh
+    // receive the status and the count (see ReadFile).
+    let offset = overlapped_pos(ctx, lpOverlapped.addr, true);
     // Wine: dlls/kernelbase/file.c WriteFile -> NtWriteFile: a buffer the process can't read
     // fails the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS); *result is stored when
     // result isn't NULL (a bad one faults: guest::bad_pointer).
@@ -692,9 +1038,21 @@ pub fn WriteFile(
         return written(ctx);
     }
 
+    if let Some(r) = super::pipe::pipe_write(
+        ctx,
+        crate::HANDLE::from_raw(hFile),
+        lpBuffer.addr,
+        nNumberOfBytesToWrite,
+        lpNumberOfBytesWritten.addr,
+    ) {
+        return r as u32;
+    }
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(crate::HANDLE::from_raw(hFile)) else {
         log::warn!("WriteFile({hFile:x}): unknown handle");
+        drop(kernel32);
+        // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
         return 0;
     };
     if !file_access_allows(hFile, true) {
@@ -707,9 +1065,22 @@ pub fn WriteFile(
     if ECHO.lock().unwrap().contains(&hFile) {
         host::host().console_write(buf);
     }
+    if !seek_overlapped(file, offset, "WriteFile", hFile) {
+        return 0;
+    }
     match file.write_all(buf) {
         Ok(()) => {
             drop(kernel32);
+            if nNumberOfBytesToWrite != 0 {
+                use super::change::*;
+                notify_handle(
+                    hFile,
+                    FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                );
+            }
+            if lpOverlapped.addr != 0 {
+                overlapped_done(ctx, lpOverlapped.addr, 0, nNumberOfBytesToWrite);
+            }
             written(ctx)
         }
         Err(err) => {
@@ -719,6 +1090,7 @@ pub fn WriteFile(
     }
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c SetFilePointer
 #[win32_derive::dllexport]
 pub fn SetFilePointer(
     ctx: &mut Context,
@@ -742,19 +1114,47 @@ pub fn SetFilePointer(
     } else {
         lDistanceToMove as i64
     };
-    let from = match dwMoveMethod {
-        MoveMethod::FILE_BEGIN => SeekFrom::Start(distance as u64),
-        MoveMethod::FILE_CURRENT => SeekFrom::Current(distance),
-        MoveMethod::FILE_END => SeekFrom::End(distance),
-    };
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("SetFilePointer({hFile:?}): unknown handle");
+        drop(kernel32);
+        // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
         return INVALID_SET_FILE_POINTER;
     };
-    match file.seek(from) {
+    // Wine: SetFilePointerEx works out the new position itself (FILE_CURRENT from the current
+    // one, FILE_END from the end of file); one before the start of the file is
+    // ERROR_NEGATIVE_SEEK, and the position is left as it was.
+    let base = match dwMoveMethod {
+        MoveMethod::FILE_BEGIN => Ok(0i64),
+        MoveMethod::FILE_CURRENT => file.stream_position().map(|p| p as i64),
+        MoveMethod::FILE_END => file.stream_position().and_then(|cur| {
+            let len = file.seek(SeekFrom::End(0))?;
+            file.seek(SeekFrom::Start(cur))?;
+            Ok(len as i64)
+        }),
+    };
+    let target = match base {
+        Ok(b) => b.checked_add(distance),
+        Err(err) => {
+            drop(kernel32);
+            log::warn!("SetFilePointer({hFile:?}): {err}");
+            return INVALID_SET_FILE_POINTER;
+        }
+    };
+    let Some(target) = target.filter(|&t| t >= 0) else {
+        drop(kernel32);
+        super::set_last_error(131); // ERROR_NEGATIVE_SEEK
+        return INVALID_SET_FILE_POINTER;
+    };
+    match file.seek(SeekFrom::Start(target as u64)) {
         Ok(pos) => {
             drop(kernel32);
+            // Wine: a position whose low DWORD is INVALID_SET_FILE_POINTER sets the last error
+            // to 0, so the caller can tell it from a failure.
+            if pos as u32 == INVALID_SET_FILE_POINTER {
+                super::set_last_error(0);
+            }
             if lpDistanceToMoveHigh.addr != 0
                 && lpDistanceToMoveHigh
                     .write(&mut ctx.memory, (pos >> 32) as i32)
@@ -772,17 +1172,26 @@ pub fn SetFilePointer(
     }
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c SetEndOfFile
 #[win32_derive::dllexport]
 pub fn SetEndOfFile(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("SetEndOfFile({hFile:?}): unknown handle");
+        drop(kernel32);
+        // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
     let Ok(pos) = file.stream_position() else {
         return false;
     };
-    file.set_len(pos).is_ok()
+    let ok = file.set_len(pos).is_ok();
+    drop(kernel32);
+    if ok {
+        notify_handle(hFile.to_raw(), super::change::FILE_NOTIFY_CHANGE_SIZE);
+    }
+    ok
 }
 
 #[win32_derive::dllexport]
@@ -810,6 +1219,14 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     {
         m.remove(&hObject.to_raw());
     }
+    if lock().objects.get(hObject).is_none()
+        && let Some(m) = FILE_PATHS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+    {
+        m.remove(&hObject.to_raw());
+    }
     true
 }
 
@@ -818,8 +1235,12 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
 #[win32_derive::dllexport]
 pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpFileName.addr);
-    match host::fs::remove_file(&resolve_path(&name)) {
-        Ok(()) => true,
+    let path = resolve_path(&name);
+    match super::wide::delete_file(&path) {
+        Ok(()) => {
+            super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+            true
+        }
         Err(err) => {
             super::set_last_error(super::io_error_code(&err));
             false
@@ -827,6 +1248,7 @@ pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     }
 }
 
+// Wine: dlls/kernelbase/file.c GetFileType
 #[win32_derive::dllexport]
 pub fn GetFileType(_ctx: &mut Context, hFile: u32) -> u32 /* FILE_TYPE */ {
     let FILE_TYPE_DISK = 0x1;
@@ -838,6 +1260,9 @@ pub fn GetFileType(_ctx: &mut Context, hFile: u32) -> u32 /* FILE_TYPE */ {
     }
     if let Some(Object::File(_)) = lock().objects.get(crate::HANDLE::from_raw(hFile)) {
         return FILE_TYPE_DISK;
+    }
+    if super::pipe::is_pipe(crate::HANDLE::from_raw(hFile)) {
+        return 0x3; // FILE_TYPE_PIPE
     }
 
     log::error!("GetFileType({hFile:?}) unknown handle");
@@ -867,7 +1292,7 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 
 /// The current directory as a Windows path (the initial host cwd is C:\).
 pub(crate) fn current_dir_win() -> String {
-    let cur = host::fs::current_dir().unwrap_or_default();
+    let cur = current_dir();
     let rel = cur
         .strip_prefix(initial_cwd())
         .unwrap_or(std::path::Path::new(""))
@@ -880,12 +1305,16 @@ pub(crate) fn current_dir_win() -> String {
     }
 }
 
+// Wine: dlls/kernelbase/file.c SetCurrentDirectoryA
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
     let path = resolve_real(&name);
-    match host::fs::set_current_dir(&path) {
-        Ok(()) => true,
+    match change_dir(&path) {
+        Ok(()) => {
+            log::debug!("SetCurrentDirectoryA({name:?} => {path:?})");
+            true
+        }
         Err(err) => {
             log::warn!("SetCurrentDirectoryA({name:?} => {path:?}): {err}");
             false
@@ -903,6 +1332,14 @@ pub struct FindEntry {
     pub name: String,
     pub size: u64,
     pub is_dir: bool,
+    /// Creation, last access and last write, as GetFileTime reports them (ftime.rs); 0 for a
+    /// directory.
+    pub times: [u64; 3],
+}
+
+/// A FILETIME as WIN32_FIND_DATA's two DWORDs (low, high).
+pub(super) fn filetime_words(t: u64) -> [u32; 2] {
+    [t as u32, (t >> 32) as u32]
 }
 
 #[repr(C)]
@@ -934,9 +1371,9 @@ fn find_data(entry: &FindEntry) -> WIN32_FIND_DATAA {
         } else {
             FILE_ATTRIBUTE_ARCHIVE
         },
-        ftCreationTime: [0; 2],
-        ftLastAccessTime: [0; 2],
-        ftLastWriteTime: [0; 2],
+        ftCreationTime: filetime_words(entry.times[0]),
+        ftLastAccessTime: filetime_words(entry.times[1]),
+        ftLastWriteTime: filetime_words(entry.times[2]),
         nFileSizeHigh: (entry.size >> 32) as u32,
         nFileSizeLow: entry.size as u32,
         dwReserved0: 0,
@@ -1196,6 +1633,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     // dlls/ntdll/unix/file.c read_directory_data, which passes them on from the host's
     // directory, and dlls/kernelbase/file.c FindFirstFileExW, which keeps them).
     let root = dir.len() <= 3 && (dir == "/" || dir.as_bytes().get(1) == Some(&b':'));
+    let dir_name = dir.to_string();
     let dir = resolve_real(dir);
     let mut entries = Vec::new();
     for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
@@ -1205,10 +1643,17 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         // provenance: wine-informed dlls/ntdll/unix/file.c fill_file_info
         // A directory's size is 0 (Wine: dlls/ntdll/unix/file.c fill_file_info sets
         // EndOfFile/AllocationSize to 0 for directories); the host's (4096 on Linux) isn't.
+        // The times GetFileTime gives the same file (ftime.rs), so the two agree.
+        let times = if entry.is_dir {
+            [0; 3]
+        } else {
+            super::ftime::get(&resolve_path(&format!("{dir_name}/{}", entry.name)))
+        };
         entries.push(FindEntry {
             name: entry.name,
             size: if entry.is_dir { 0 } else { entry.len },
             is_dir: entry.is_dir,
+            times,
         });
     }
     // In NTFS's order: by name, case-insensitively (a program may take the first entry that is a
@@ -1216,7 +1661,8 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     entries.sort_by(|a, b| {
         (a.name.to_ascii_uppercase(), &a.name).cmp(&(b.name.to_ascii_uppercase(), &b.name))
     });
-    if !root && host::fs::is_dir(&dir) {
+    // (A directory only THESEUS_OVERLAY has lists them too: the merged view.)
+    if !root && is_merged_dir(&dir) {
         for d in ["..", "."] {
             if dos_match(file_pattern, d) {
                 entries.insert(
@@ -1225,6 +1671,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
                         name: d.into(),
                         size: 0,
                         is_dir: true,
+                        times: [0; 3],
                     },
                 );
             }
@@ -1284,7 +1731,9 @@ pub fn FindClose(_ctx: &mut Context, hFindFile: crate::HANDLE) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_path_redirect, list_dir, redirect, shadow, wildcard_match};
+    use super::{
+        add_path_redirect, list_dir, overlay_dir, overlay_from, redirect, shadow, wildcard_match,
+    };
     use std::path::{Path, PathBuf};
 
     /// Redirects are asked in registration order, the first answer wins, and a path none of
@@ -1363,6 +1812,69 @@ mod tests {
         );
         // Without an overlay, only the real entries.
         assert_eq!(list_dir(&root.join("Data"), None).len(), 3);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A directory only THESEUS_OVERLAY has (Jedi Knight's jedidemo\resource, holding its
+    /// .gob files) is part of the merged view: it lists its entries, is a directory to
+    /// is_merged_dir, and doesn't shadow a real directory of the same name. A relative overlay
+    /// path is relative to the launch directory, whatever the current directory is later.
+    #[test]
+    fn overlay_only_directories() {
+        let base = std::env::temp_dir().join(format!("theseus-ovdir-{}", std::process::id()));
+        let (root, ov) = (base.join("c"), base.join("ov"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(root.join("jedidemo")).unwrap();
+        std::fs::create_dir_all(ov.join("jedidemo/resource")).unwrap();
+        std::fs::write(root.join("jedidemo/jk.exe"), b"x").unwrap();
+        std::fs::write(ov.join("jedidemo/resource/Res1demo.gob"), b"gob").unwrap();
+
+        // The real tree's spelling of a missing directory finds the overlay's, ignoring case.
+        let dir = root.join("jedidemo/Resource");
+        assert_eq!(
+            overlay_dir(&ov, &root, &dir),
+            Some(ov.join("jedidemo/resource"))
+        );
+        let names: Vec<_> = list_dir(&dir, Some((&ov, &root)))
+            .into_iter()
+            .map(|e| (e.name, e.is_dir, e.len))
+            .collect();
+        assert_eq!(names, vec![("Res1demo.gob".to_string(), false, 3)]);
+        // The parent lists the overlay-only directory beside the real file.
+        let mut names: Vec<_> = list_dir(&root.join("jedidemo"), Some((&ov, &root)))
+            .into_iter()
+            .map(|e| (e.name, e.is_dir))
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                ("jk.exe".to_string(), false),
+                ("resource".to_string(), true)
+            ]
+        );
+        // Not a directory: a file, or a path neither tree has.
+        assert_eq!(
+            overlay_dir(&ov, &root, &root.join("jedidemo/resource/Res1demo.gob")),
+            None
+        );
+        assert_eq!(
+            overlay_dir(&ov, &root, &root.join("jedidemo/episode")),
+            None
+        );
+        assert_eq!(overlay_dir(&ov, &root, &base.join("elsewhere")), None);
+
+        // THESEUS_OVERLAY: absolute, relative to the launch directory, missing, unset.
+        assert_eq!(
+            overlay_from(Some(ov.to_str().unwrap().into()), &root.join("jedidemo")),
+            Some(ov.clone())
+        );
+        assert_eq!(
+            overlay_from(Some("../ov".into()), &root),
+            Some(root.join("../ov"))
+        );
+        assert_eq!(overlay_from(Some("ov".into()), &root), None);
+        assert_eq!(overlay_from(None, &root), None);
         std::fs::remove_dir_all(&base).unwrap();
     }
 

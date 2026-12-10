@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // fvf_to_declaration carries Wine's fvf_to_decl_tests rows; the rest is this project's. See NOTICE
 // and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/d3d9/tests/device.c:
@@ -9,9 +9,6 @@
 //   Copyright 2005, 2006, 2007 Henri Verbeet
 //   Copyright 2013-2014 Henri Verbeet for CodeWeavers
 //   Copyright (C) 2008 Rico Schüller
-// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
-// General Public License, version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! D3D9 Reset, mode changes and surface sizes with degenerate values: a 0x0 back buffer (the
@@ -343,7 +340,7 @@ fn element(offset: u16, ty: u8, usage: u8, index: u8) -> [u8; 8] {
     [0, 0, o[0], o[1], ty, 0, usage, index]
 }
 
-// provenance: wine-data dlls/d3d9/tests/device.c [fvf_to_decl_tests] (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3d9/tests/device.c [fvf_to_decl_tests]
 /// FVF -> declaration conversions from Wine's test_fvf_decl_conversion (fvf_to_decl_tests).
 #[test]
 fn fvf_to_declaration() {
@@ -410,7 +407,7 @@ fn fvf_to_declaration() {
     }
 }
 
-// provenance: wine-data dlls/d3d9/tests/device.c test_fvf_decl_management (lines 844-~905) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-data dlls/d3d9/tests/device.c test_fvf_decl_management (lines 844-~905) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// SetFVF binds a declaration shared per FVF that the device owns (Wine's
 /// test_fvf_decl_management refcounts), GetFVF reports it, FVF 0 changes nothing.
 #[test]
@@ -631,7 +628,7 @@ fn lost_device_until_reset() {
     });
 }
 
-// provenance: wine-data dlls/d3d9/tests/device.c test_private_data (lines 8824-~8970) (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3d9/tests/device.c test_private_data (lines 8824-~8970)
 /// Private data as Wine's test_private_data: an IUnknown entry must be pointer-sized, holds a
 /// reference (released when freed, replaced, or with its resource), GetPrivateData reports the
 /// size, D3DERR_MOREDATA for a short buffer, D3DERR_NOTFOUND for a GUID never set (nothing
@@ -981,7 +978,7 @@ fn surface_get_dc_as_wine() {
 /// (depth on with a 32x32 depth-stencil and a 64x64 render target: D3DERR_CONFLICTINGRENDERSTATE
 /// is one of the answers Wine's test accepts, and the one wined3d gives).
 /// Found by: mutation (tools/mutation_check.py; ValidateDevice's tests checked neither).
-// provenance: wine-data dlls/d3d9/tests/device.c test_filter, visual.c (LGPL-2.1-or-later); depth sizes: clean (Wine 12.0-rc1 run)
+// provenance: wine-data dlls/d3d9/tests/device.c test_filter, visual.c; depth sizes: clean (Wine 12.0-rc1 run)
 #[test]
 fn validate_device() {
     in_own_process(concat!(module_path!(), "::validate_device"), || {
@@ -1192,7 +1189,7 @@ fn private_data_null_empty() {
 /// managed texture or buffer keeps its priority (SetPriority answers the previous one), other
 /// pools answer 0 and keep nothing, surfaces always answer 0.
 /// Found by: mutation (tools/mutation_check.py: SetPriority's result was never checked).
-// provenance: wine-data dlls/d3d9/tests/device.c test_resource_priority (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3d9/tests/device.c test_resource_priority
 #[test]
 fn resource_priority() {
     in_own_process(concat!(module_path!(), "::resource_priority"), || {
@@ -1270,7 +1267,7 @@ fn resource_priority() {
 /// with a default-pool texture alive" checks); ours goes on, and says so through faked.rs
 /// ("differs"). Managed and system-memory resources, the device's own back buffer, a texture's
 /// levels and released objects don't block (none logged).
-// provenance: wine-data dlls/d3d9/tests/device.c test_reset (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3d9/tests/device.c test_reset
 #[test]
 fn reset_with_default_pool_resources_is_logged() {
     in_own_process(

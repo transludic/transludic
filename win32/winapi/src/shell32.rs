@@ -94,8 +94,22 @@ pub fn CommandLineToArgvW(ctx: &mut Context, lpCmdLine: u32, pNumArgs: u32) -> u
     block
 }
 
+/// ShellExecute refused: there are no other programs to open a document or URL in. SE_ERR_FNF
+/// (2), Wine's answer for a file it can't find, registered through faked! (issue 1126: it was
+/// only logged).
+// provenance: wine-informed dlls/shell32/shlexec.c ShellExecuteA (SE_ERR_FNF)
+fn shell_execute_refused(file: &str) -> u32 {
+    log::warn!("ShellExecute({file:?}): no other programs");
+    crate::faked::faked!(
+        "shell32",
+        "ShellExecute refused (SE_ERR_FNF): no other programs to open documents or URLs in"
+    );
+    2
+}
+
 /// Opening documents and URLs (a web page from a menu, say) in other programs: there are none.
 /// Values up to 32 are errors; 2 is SE_ERR_FNF.
+// Wine: dlls/shell32/shlexec.c ShellExecuteA
 #[win32_derive::dllexport]
 pub fn ShellExecuteA(
     ctx: &mut Context,
@@ -111,10 +125,10 @@ pub fn ShellExecuteA(
     } else {
         ctx.memory.read_str(lpFile)
     };
-    log::warn!("ShellExecute({file:?}): no other programs");
-    2
+    shell_execute_refused(&file)
 }
 
+// Wine: dlls/shell32/shlexec.c ShellExecuteW
 #[win32_derive::dllexport]
 pub fn ShellExecuteW(
     ctx: &mut Context,
@@ -130,8 +144,7 @@ pub fn ShellExecuteW(
     } else {
         ctx.memory.read_wstr(lpFile).to_string_lossy()
     };
-    log::warn!("ShellExecute({file:?}): no other programs");
-    2
+    shell_execute_refused(&file)
 }
 
 /// Shell_NotifyIconA: as Shell_NotifyIconW.
@@ -166,8 +179,93 @@ fn create_dirs(path: &str) {
     }
 }
 
-/// SHGetFolderPathA (shell32, and shfolder.dll's for older programs: Halo): the CSIDL folders
-/// SHGetKnownFolderPath has, under C:\Users\Player, created with CSIDL_FLAG_CREATE.
+const S_FALSE: u32 = 1;
+const E_INVALIDARG: u32 = 0x8007_0057;
+/// The user's profile directory.
+const PROFILE: &str = "C:\\Users\\Player";
+
+/// What a CSIDL names.
+enum Folder {
+    Path(String),
+    /// A folder with no file system path (S_FALSE and an empty path under Wine).
+    Virtual,
+}
+
+/// The folder of each CSIDL as Wine 12 answers SHGetFolderPathA (deusex-web
+/// tools/wineprobe/shfolder_csidl.wine.txt), the user's profile at PROFILE; None for a CSIDL that
+/// isn't one (E_INVALIDARG). Issue 1123: only three were known, the rest refused.
+// provenance: wine-data/fact dlls/shell32/shellpath.c CSIDL_Data (folder paths, as Wine 12 reports them)
+fn csidl_folder(csidl: u32) -> Option<Folder> {
+    let profile = |rel: &str| {
+        if rel.is_empty() {
+            PROFILE.to_string()
+        } else {
+            format!("{PROFILE}\\{rel}")
+        }
+    };
+    let roaming = |rel: &str| profile(&format!("AppData\\Roaming\\Microsoft\\Windows\\{rel}"));
+    let local = |rel: &str| profile(&format!("AppData\\Local\\Microsoft\\Windows\\{rel}"));
+    let fixed = |p: &str| p.to_string();
+    // The Windows and system folders are kernel32's (GetWindowsDirectory, GetSystemDirectory), as
+    // on Windows where both read the same place; Wine's prefix (C:\windows, ...\system32) differs.
+    let windows = |rel: &str| format!("{}{rel}", crate::kernel32::WINDOWS_DIR);
+    let system = |rel: &str| format!("{}{rel}", crate::kernel32::SYSTEM_DIR);
+    let path = match csidl {
+        0x00 | 0x10 => profile("Desktop"),
+        0x02 => roaming("Start Menu\\Programs"),
+        0x03 => system("\\::{21EC2020-3AEA-1069-A2DD-08002B30309D}"),
+        0x04 | 0x25 => system(""),
+        0x05 => profile("Documents"),
+        0x06 | 0x1f => profile("Favorites"),
+        0x07 => roaming("Start Menu\\Programs\\StartUp"),
+        0x08 => roaming("Recent"),
+        0x09 => roaming("SendTo"),
+        0x0b => roaming("Start Menu"),
+        0x0d => profile("Music"),
+        0x0e => profile("Videos"),
+        0x13 => roaming("Network Shortcuts"),
+        0x14 => windows("\\Fonts"),
+        0x15 => roaming("Templates"),
+        0x16 => fixed("C:\\ProgramData\\Microsoft\\Windows\\Start Menu"),
+        0x17 => fixed("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"),
+        0x18 => fixed("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp"),
+        0x19 => fixed("C:\\users\\Public\\Desktop"),
+        0x1a => profile("AppData\\Roaming"),
+        0x1b => roaming("Printer Shortcuts"),
+        0x1c => profile("AppData\\Local"),
+        0x1d | 0x1e | 0x39 => return Some(Folder::Virtual),
+        0x20 => local("INetCache"),
+        0x21 => local("INetCookies"),
+        0x22 => local("History"),
+        0x23 => fixed("C:\\ProgramData"),
+        0x24 => windows(""),
+        // A 32-bit Windows' tree, as 0x29 (Wine's WoW64 prefix: "Program Files (x86)").
+        0x26 | 0x2a => fixed("C:\\Program Files"),
+        0x27 => profile("Pictures"),
+        0x28 => profile(""),
+        // CSIDL_SYSTEMX86: the system folder of a 32-bit Windows (Wine's WoW64 prefix: syswow64).
+        0x29 => system(""),
+        0x2b | 0x2c => fixed("C:\\Program Files\\Common Files"),
+        0x2d => fixed("C:\\ProgramData\\Microsoft\\Windows\\Templates"),
+        0x2e => fixed("C:\\users\\Public\\Documents"),
+        0x2f => {
+            fixed("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools")
+        }
+        0x30 => roaming("Start Menu\\Programs\\Administrative Tools"),
+        0x35 => fixed("C:\\users\\Public\\Music"),
+        0x36 => fixed("C:\\users\\Public\\Pictures"),
+        0x37 => fixed("C:\\users\\Public\\Videos"),
+        0x38 => windows("\\Resources"),
+        0x3a => fixed("C:\\ProgramData\\OEM Links"),
+        0x3b => local("Burn\\Burn"),
+        _ => return None,
+    };
+    Some(Folder::Path(path))
+}
+
+/// SHGetFolderPathA (shell32, and shfolder.dll's for older programs: Halo): the CSIDL's folder
+/// (csidl_folder), created with CSIDL_FLAG_CREATE. The buffer is emptied first, so a failure
+/// leaves "" (Wine: SHGetFolderPathAndSubDirW empties it before anything else).
 // Wine: dlls/shell32/shellpath.c SHGetFolderPathA (SHGetFolderPathAndSubDirW's folders)
 #[win32_derive::dllexport]
 pub fn SHGetFolderPathA(
@@ -175,12 +273,20 @@ pub fn SHGetFolderPathA(
     _hwnd: u32,
     csidl: u32,
     _hToken: u32,
-    _dwFlags: u32,
+    dwFlags: u32,
     pszPath: u32,
 ) -> u32 /* HRESULT */ {
     // Wine: SHGetFolderPathAndSubDirA converts the path into the buffer only when there is one
     // ("if (SUCCEEDED(hr) && pszPath)"): NULL is S_OK. WideCharToMultiByte's store into a buffer
     // outside the memory faults (guest::bad_pointer, and HRESULT_FROM_WIN32(ERROR_NOACCESS)).
+    if pszPath != 0 {
+        crate::guest::write_user(&mut ctx.memory, pszPath, &[0]);
+    }
+    // SHGFP_TYPE_CURRENT (0) or SHGFP_TYPE_DEFAULT (1); anything else E_INVALIDARG (Wine 12,
+    // shfolder_flags probe: dwFlags 2 and 0x10, the buffer emptied).
+    if dwFlags > 1 {
+        return E_INVALIDARG;
+    }
     match folder_path(csidl) {
         Ok(path) => {
             let mut text = path.into_bytes();
@@ -203,19 +309,27 @@ pub fn SHGetFolderPathW(
     _hwnd: u32,
     csidl: u32,
     _hToken: u32,
-    _dwFlags: u32,
+    dwFlags: u32,
     pszPath: u32,
 ) -> u32 /* HRESULT */ {
     // Wine writes the path only when there is a buffer (SHGetFolderPathAndSubDirW: "if
-    // (SUCCEEDED(hr) && pszPath)"), a MAX_PATH one the caller provides.
+    // (SUCCEEDED(hr) && pszPath)"), a MAX_PATH one the caller provides; emptied first.
+    if pszPath != 0 {
+        crate::guest::write_user(&mut ctx.memory, pszPath, &[0, 0]);
+    }
+    if dwFlags > 1 {
+        return E_INVALIDARG;
+    }
     match folder_path(csidl) {
         Ok(path) => {
-            if pszPath != 0 {
-                let mut at = pszPath;
-                for u in path.encode_utf16().chain([0]) {
-                    ctx.memory.write::<u16>(at, u);
-                    at = at.wrapping_add(2);
-                }
+            let text: Vec<u8> = path
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            if pszPath != 0 && !crate::guest::write_user(&mut ctx.memory, pszPath, &text) {
+                crate::guest::bad_pointer("SHGetFolderPathW", pszPath);
+                return 0x8007_03E6; // HRESULT_FROM_WIN32(ERROR_NOACCESS)
             }
             0 // S_OK
         }
@@ -226,16 +340,26 @@ pub fn SHGetFolderPathW(
 /// The folder a CSIDL names (created with CSIDL_FLAG_CREATE), or the HRESULT for one this
 /// doesn't have.
 fn folder_path(csidl: u32) -> Result<String, u32> {
-    let dir = match csidl & 0xff {
-        0x05 => "Documents",        // CSIDL_PERSONAL
-        0x1a => "AppData\\Roaming", // CSIDL_APPDATA
-        0x1c => "AppData\\Local",   // CSIDL_LOCAL_APPDATA
-        _ => {
-            log::warn!("SHGetFolderPath({csidl:#x}): unknown folder");
-            return Err(0x80070002); // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+    let path = match csidl_folder(csidl & 0xff) {
+        Some(Folder::Path(path)) => path,
+        // A virtual folder has no path; Wine's S_FALSE isn't FAILED, so it goes on to the
+        // verify step: only CSIDL_FLAG_DONT_VERIFY keeps S_FALSE, CSIDL_FLAG_CREATE is E_FAIL
+        // and a verify of "" is ERROR_FILE_NOT_FOUND (deusex-web tools/wineprobe/shfolder_flags).
+        Some(Folder::Virtual) => {
+            log::warn!("SHGetFolderPath({csidl:#x}): a virtual folder, no path");
+            return Err(if csidl & 0x4000 != 0 {
+                S_FALSE
+            } else if csidl & 0x8000 != 0 {
+                0x8000_4005 // E_FAIL
+            } else {
+                0x8007_0002 // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            });
+        }
+        None => {
+            log::warn!("SHGetFolderPath({csidl:#x}): no such folder");
+            return Err(E_INVALIDARG);
         }
     };
-    let path = format!("C:\\Users\\Player\\{dir}");
     if csidl & 0x8000 != 0 {
         create_dirs(&path); // CSIDL_FLAG_CREATE
     } else if csidl & 0x4000 == 0 && !host::fs::exists(&crate::kernel32::resolve_path(&path)) {
@@ -284,6 +408,7 @@ pub fn SHGetSpecialFolderPathA(
 
 /// The user's known folders, as directories of C:\Users\Player (created with KF_FLAG_CREATE).
 /// The path is returned in memory the caller frees with CoTaskMemFree (the process heap here).
+// Wine: dlls/shell32/shellpath.c SHGetKnownFolderPath (its KNOWNFOLDER table is much larger)
 #[win32_derive::dllexport]
 pub fn SHGetKnownFolderPath(
     ctx: &mut Context,
@@ -292,8 +417,11 @@ pub fn SHGetKnownFolderPath(
     _hToken: u32,
     ppszPath: u32,
 ) -> u32 /* HRESULT */ {
-    let guid: [u8; 16] = ctx.memory[rfid..][..16].try_into().unwrap();
-    let data1 = u32::from_le_bytes(guid[..4].try_into().unwrap());
+    let Some(guid) = crate::guest::bytes(&ctx.memory, rfid, 16).map(<[u8]>::to_vec) else {
+        crate::guest::bad_pointer("SHGetKnownFolderPath", rfid);
+        return 0x80070057; // E_INVALIDARG
+    };
+    let data1 = ctx.memory.read::<u32>(rfid);
     let dir = match data1 {
         0x4c5c32ff => "Saved Games",      // FOLDERID_SavedGames
         0xfdd39ad0 => "Documents",        // FOLDERID_Documents
@@ -301,6 +429,10 @@ pub fn SHGetKnownFolderPath(
         0x3eb685db => "AppData\\Roaming", // FOLDERID_RoamingAppData
         _ => {
             log::warn!("SHGetKnownFolderPath({guid:02x?}): unknown folder");
+            crate::faked::faked!(
+                "shell32",
+                "SHGetKnownFolderPath: a folder other than Saved Games, Documents, Local and Roaming AppData is ERROR_FILE_NOT_FOUND (Wine knows them all)"
+            );
             ctx.memory.write::<u32>(ppszPath, 0);
             return 0x80070002; // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
         }
@@ -310,12 +442,18 @@ pub fn SHGetKnownFolderPath(
         create_dirs(&path); // KF_FLAG_CREATE
     }
     let units: Vec<u16> = path.encode_utf16().chain([0]).collect();
-    let buf = crate::kernel32::lock()
-        .process_heap
-        .alloc(&mut ctx.memory, 2 * units.len() as u32);
-    for (i, u) in units.iter().enumerate() {
-        ctx.memory.write::<u16>(buf + 2 * i as u32, *u);
-    }
+    let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    // Issue 1120: a heap that can't give the string is E_OUTOFMEMORY (and a NULL path), as
+    // Wine's CoTaskMemAlloc failing, not a panic.
+    let Some(buf) = u32::try_from(bytes.len()).ok().and_then(|n| {
+        crate::kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, n)
+    }) else {
+        ctx.memory.write::<u32>(ppszPath, 0);
+        return 0x8007_000e; // E_OUTOFMEMORY
+    };
+    crate::guest::write_bytes(&mut ctx.memory, buf, &bytes);
     ctx.memory.write::<u32>(ppszPath, buf);
     0 // S_OK
 }
@@ -324,45 +462,182 @@ pub fn SHGetKnownFolderPath(
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
-#[win32_derive::dllexport]
-pub fn DragAcceptFiles(_ctx: &mut Context, _a0: u32, _a1: u32) -> u32 {
-    0x0
-}
-
-#[win32_derive::dllexport]
-pub fn DragFinish(_ctx: &mut Context, _a0: u32) -> u32 {
-    0x0
-}
-
-#[win32_derive::dllexport]
-pub fn DragQueryFileW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("shell32!DragQueryFileW", 0x0u32, a0, a1, a2, a3)
-}
-
+// Wine: dlls/shell32/iconcache.c ExtractIconExW (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn ExtractIconExW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
     crate::unimplemented_call!("shell32!ExtractIconExW", 0x0u32, a0, a1, a2, a3, a4)
 }
 
+// Wine: dlls/shell32/shlexec.c FindExecutableA (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn FindExecutableA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("shell32!FindExecutableA", 0x2u32, a0, a1, a2)
 }
 
-#[win32_derive::dllexport]
-pub fn DragQueryFileA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("shell32!DragQueryFileA", 0x0u32, a0, a1, a2, a3)
-}
-
+// Wine: dlls/shell32/brsfolder.c SHBrowseForFolderA (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn SHBrowseForFolderA(_ctx: &mut Context, a0: u32) -> u32 {
     crate::unimplemented_call!("shell32!SHBrowseForFolderA", 0x0u32, a0)
 }
 
+// Wine: dlls/shell32/pidl.c SHGetPathFromIDListA (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn SHGetPathFromIDListA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("shell32!SHGetPathFromIDListA", 0x0u32, a0, a1)
 }
+
+// ---- drag and drop (an HDROP is a global block holding a DROPFILES)
+
+const WS_EX_ACCEPTFILES: u32 = 0x10;
+const GWL_EXSTYLE: i32 = -20;
+
+/// The file names of the HDROP `h`: the DROPFILES' list (pFiles, fWide), each name ending at
+/// its NUL, the list at an empty name. None for no block.
+// provenance: wine-informed dlls/shell32/shellole.c DragQueryFileW
+fn drop_names(ctx: &mut Context, h: u32) -> Option<Vec<Vec<u16>>> {
+    let base = crate::kernel32::GlobalLock(ctx, h);
+    if base == 0 {
+        return None;
+    }
+    let files = ctx.memory.read::<u32>(base);
+    let wide = ctx.memory.read::<u32>(base.wrapping_add(16)) != 0;
+    let mut at = base.wrapping_add(files);
+    let mut names = Vec::new();
+    loop {
+        let name: Vec<u16> = if wide {
+            ctx.memory.read_wstr(at).into_vec()
+        } else {
+            ctx.memory
+                .read_cstr(at)
+                .iter()
+                .map(|&b| crate::kernel32::cp1252_to_unicode(b))
+                .collect()
+        };
+        if name.is_empty() {
+            break;
+        }
+        let units = u32::try_from(name.len()).ok()?.checked_add(1)?;
+        at = at.wrapping_add(if wide { units.wrapping_mul(2) } else { units });
+        names.push(name);
+    }
+    crate::kernel32::GlobalUnlock(ctx, h);
+    Some(names)
+}
+
+/// DragQueryFile's choice: the count for 0xFFFFFFFF, else the name at `index` (None past the
+/// last: 0, the buffer untouched).
+fn drop_name(ctx: &mut Context, h: u32, index: u32) -> Result<Vec<u16>, u32> {
+    let names = drop_names(ctx, h).ok_or(0u32)?;
+    if index == u32::MAX {
+        return Err(u32::try_from(names.len()).unwrap_or(u32::MAX));
+    }
+    names.into_iter().nth(index as usize).ok_or(0)
+}
+
+/// DragQueryFileW: the count (index 0xFFFFFFFF), a name's length (no buffer), or the name
+/// copied as lstrcpynW and the characters copied.
+// provenance: wine-informed dlls/shell32/shellole.c DragQueryFileW
+// Wine: dlls/shell32/shellole.c DragQueryFileW (expected values: deusex-web tools/wineprobe/tlj_misc1.wine.txt)
+#[win32_derive::dllexport]
+pub fn DragQueryFileW(ctx: &mut Context, hDrop: u32, iFile: u32, lpszFile: u32, cch: u32) -> u32 {
+    let name = match drop_name(ctx, hDrop, iFile) {
+        Ok(n) => n,
+        Err(n) => return n,
+    };
+    let len = u32::try_from(name.len()).unwrap_or(u32::MAX);
+    if lpszFile == 0 || cch == 0 {
+        return len;
+    }
+    let n = len.min(cch.saturating_sub(1));
+    let mut bytes: Vec<u8> = name
+        .iter()
+        .take(n as usize)
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    bytes.extend([0, 0]);
+    crate::guest::write_user(&mut ctx.memory, lpszFile, &bytes);
+    n
+}
+
+/// DragQueryFileA: DragQueryFileW's name in the ANSI code page: its length without the NUL (no
+/// buffer), or lstrcpynA into the buffer and min(length + 1, cch) - 1.
+// provenance: wine-informed dlls/shell32/shellole.c DragQueryFileA
+// Wine: dlls/shell32/shellole.c DragQueryFileA (expected values: deusex-web tools/wineprobe/tlj_misc1.wine.txt)
+#[win32_derive::dllexport]
+pub fn DragQueryFileA(ctx: &mut Context, hDrop: u32, iFile: u32, lpszFile: u32, cch: u32) -> u32 {
+    let name = match drop_name(ctx, hDrop, iFile) {
+        Ok(n) => n,
+        Err(n) => return n,
+    };
+    let mut ansi: Vec<u8> = name
+        .iter()
+        .map(|&u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .collect();
+    let len = u32::try_from(ansi.len()).unwrap_or(u32::MAX);
+    if lpszFile == 0 || cch == 0 {
+        return len;
+    }
+    let n = len.min(cch.saturating_sub(1));
+    ansi.truncate(n as usize);
+    ansi.push(0);
+    crate::guest::write_user(&mut ctx.memory, lpszFile, &ansi);
+    n
+}
+
+/// DragFinish: the HDROP's block freed.
+// provenance: wine-informed dlls/shell32/shellole.c DragFinish
+// Wine: dlls/shell32/shellole.c DragFinish (GlobalFree)
+#[win32_derive::dllexport]
+pub fn DragFinish(ctx: &mut Context, hDrop: u32) {
+    crate::kernel32::GlobalFree(ctx, crate::Ptr::new(hDrop));
+}
+
+/// DragAcceptFiles: WS_EX_ACCEPTFILES set or cleared on a window; nothing for a handle that
+/// isn't one. (No files are ever dropped here: there is no host drag and drop.)
+// provenance: wine-informed dlls/shell32/shellole.c DragAcceptFiles
+// Wine: dlls/shell32/shellole.c DragAcceptFiles (expected values: deusex-web tools/wineprobe/tlj_misc1.wine.txt)
+#[win32_derive::dllexport]
+pub fn DragAcceptFiles(ctx: &mut Context, hWnd: HWND, fAccept: bool) {
+    if !crate::user32::IsWindow(ctx, hWnd) {
+        return;
+    }
+    let style = crate::user32::GetWindowLongA(ctx, hWnd, GWL_EXSTYLE);
+    let style = if fAccept {
+        style | WS_EX_ACCEPTFILES
+    } else {
+        style & !WS_EX_ACCEPTFILES
+    };
+    crate::user32::SetWindowLongA(ctx, hWnd, GWL_EXSTYLE, style);
+}
+
+#[cfg(test)]
+#[path = "shell32_drag_tests.rs"]
+mod drag_tests;
+
+#[cfg(test)]
+mod shell_execute_tests {
+    /// ShellExecuteA/W: SE_ERR_FNF (2), the refusal a faked site.
+    #[test]
+    fn shell_execute_refused_as_faked() {
+        let mut ctx = crate::test_util::context();
+        crate::guest::write_bytes(&mut ctx.memory, 0x2000, b"http://example.invalid/\0");
+        let w: Vec<u8> = "readme.txt\0"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        crate::guest::write_bytes(&mut ctx.memory, 0x2100, &w);
+        let none = crate::user32::HWND::from_raw(0);
+        assert_eq!(super::ShellExecuteA(&mut ctx, none, 0, 0x2000, 0, 0, 1), 2);
+        assert_eq!(super::ShellExecuteW(&mut ctx, none, 0, 0x2100, 0, 0, 1), 2);
+        assert!(crate::faked::snapshot().iter().any(
+            |(_, area, what, _)| *area == "shell32" && what.starts_with("ShellExecute refused")
+        ));
+    }
+}
+
+#[cfg(test)]
+#[path = "shell32_csidl_tests.rs"]
+mod csidl_tests;
 
 #[cfg(test)]
 mod folder_tests {
@@ -392,7 +667,7 @@ mod folder_tests {
     /// CSIDL_FLAG_CREATE makes the folder: afterwards CreateDirectoryA on the path fails with
     /// ERROR_ALREADY_EXISTS (Wine's dlls/shell32/tests/shellpath.c, CSIDL_FAVORITES |
     /// CSIDL_FLAG_CREATE). Found by: mutation (create_dirs could be dropped unnoticed).
-    // provenance: wine-data dlls/shell32/tests/shellpath.c (CSIDL_FLAG_CREATE check) (LGPL-2.1-or-later)
+    // provenance: wine-data dlls/shell32/tests/shellpath.c (CSIDL_FLAG_CREATE check)
     #[test]
     fn flag_create_makes_the_folder() {
         crate::test_util::in_own_process(

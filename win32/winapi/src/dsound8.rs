@@ -16,8 +16,8 @@
 //! DirectSound 8 (DirectSoundCreate8, dsound ordinal 11): IDirectSound8 and IDirectSoundBuffer8
 //! over dsound.rs's objects. An object is made by dsound.rs and gets the version-8 vtable; its
 //! methods go to dsound.rs's with the same `this`. The 3D buffer and listener interfaces a buffer
-//! hands out position its sound (dsound.rs `gains_3d`); the notification interface is a stub
-//! (nothing signalled).
+//! hands out position its sound (dsound.rs `gains_3d`); the notification interface's events are
+//! signalled by the mixer as it passes their positions, and by Stop or a one-shot's end.
 //!
 //! A separate DLL name ("dsound8") for the new interfaces' dynamic exports keeps the builtin
 //! numbering of programs that use dsound.rs (Deus Ex, UT) as it was; a layout that needs these
@@ -64,6 +64,11 @@ fn upgrade_buffer(ctx: &mut Context, obj: u32) {
 /// A new IDirectSound8.
 pub fn create(ctx: &mut Context) -> u32 {
     let ds = dsound::create(ctx);
+    upgrade_device(ctx, ds)
+}
+
+/// The DirectSound object `ds` given IDirectSound8's vtable.
+pub(crate) fn upgrade_device(ctx: &mut Context, ds: u32) -> u32 {
     let vt = vtable(
         ctx,
         std::ptr::addr_of_mut!(IDirectSound8::VTABLE),
@@ -73,35 +78,39 @@ pub fn create(ctx: &mut Context) -> u32 {
     ds
 }
 
-/// QueryInterface of a buffer, by the first dword of the IID: the buffer itself for
-/// IDirectSoundBuffer(8) and IUnknown, a stub object for the 3D and notification interfaces.
+/// QueryInterface of a buffer: IDirectSoundBuffer8 is the buffer itself; every other IID (by
+/// its whole GUID) as dsound.rs's buffer QueryInterface answers it: IUnknown,
+/// IDirectSoundBuffer, IKsPropertySet (EAX detection), the 3D and notification interfaces.
+/// Issue 0932: IKsPropertySet was refused here, and IIDs were told apart by their first dword
+/// (any GUID with Data1 0 was taken for IUnknown).
+// Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface (one QueryInterface for
+// both vtables)
+// provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface
 fn buffer_query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
-    let iid: u32 = ctx.memory.read(riid);
-    let obj = match iid {
-        0x6825_a449 | 0x279a_fa85 | 0 => {
-            dsound::IDirectSoundBuffer::AddRef(ctx, this);
-            this
-        }
-        // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface (LGPL-2.1-or-later)
-        // The 3D interfaces as dsound.rs's buffer QueryInterface answers them (Wine buffer.c:920-933:
-        // a CTRL3D secondary's IDirectSound3DBuffer; IDirectSound3DListener only on the primary,
-        // never on a secondary buffer).
-        0x279a_fa86 | 0x279a_fa84 => {
-            return dsound::IDirectSoundBuffer::QueryInterface(ctx, this, riid, ppv);
-        }
-        // IDirectSoundNotify as dsound.rs's buffer QueryInterface answers it.
-        0xb021_0783 => {
-            return dsound::IDirectSoundBuffer::QueryInterface(ctx, this, riid, ppv);
-        }
-        _ => {
-            log::warn!("dsound8: buffer QueryInterface for {iid:#010x}: none");
-            crate::faked::qi_refused(&ctx.memory, "dsound", "IDirectSoundBuffer8", riid);
-            ctx.memory.write::<u32>(ppv, 0);
-            return E_NOINTERFACE;
-        }
-    };
-    ctx.memory.write::<u32>(ppv, obj);
-    S_OK
+    const IID_IDIRECTSOUNDBUFFER8: u128 = 0x6825a449_7524_4d82_920f_50e36ab3ab1e;
+    if ppv != 0 && riid != 0 && guid(ctx, riid) == IID_IDIRECTSOUNDBUFFER8 {
+        dsound::IDirectSoundBuffer::AddRef(ctx, this);
+        ctx.memory.write::<u32>(ppv, this);
+        return S_OK;
+    }
+    dsound::IDirectSoundBuffer::QueryInterface(ctx, this, riid, ppv)
+}
+
+/// QueryInterface of an interface a buffer handed out (3D, notify): as that buffer's own, by the
+/// vtable it has: a DirectSoundCreate8 buffer's (IDirectSoundBuffer8 granted), else a
+/// DirectSoundCreate one's (IDirectSoundBuffer8 refused: its vtable has 21 slots). Issue 0933:
+/// the 3D interface always answered as DS8, the notify interface always as DS1.
+// Wine: dlls/dsound/sound3d.c IDirectSound3DBufferImpl_QueryInterface, buffer.c
+// IDirectSoundNotifyImpl_QueryInterface (both the buffer's QueryInterface)
+// provenance: wine-informed dlls/dsound/buffer.c IDirectSoundNotifyImpl_QueryInterface
+fn query_as_buffer(ctx: &mut Context, buffer: u32, riid: u32, ppv: u32) -> u32 {
+    let ds8 = unsafe { *std::ptr::addr_of!(IDirectSoundBuffer8::VTABLE) };
+    let is_ds8 = ds8 != 0 && crate::Ptr::<u32>::new(buffer).read(&ctx.memory) == Some(ds8);
+    if is_ds8 {
+        buffer_query(ctx, buffer, riid, ppv)
+    } else {
+        dsound::IDirectSoundBuffer::QueryInterface(ctx, buffer, riid, ppv)
+    }
 }
 
 const DSERR_INVALIDPARAM: u32 = 0x8007_0057;
@@ -359,8 +368,13 @@ pub mod IDirectSound8 {
 
     /// HRESULT (LPDWORD pdwCertified)
     #[win32_derive::dllexport]
-    pub fn VerifyCertification(ctx: &mut Context, _this: u32, pdwCertified: u32) -> u32 {
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_VerifyCertification (no device:
+    // DSERR_UNINITIALIZED)
+    pub fn VerifyCertification(ctx: &mut Context, this: u32, pdwCertified: u32) -> u32 {
         note("IDirectSound8::VerifyCertification");
+        if !dsound::device::initialized(this) {
+            return 0x8878_00aa; // DSERR_UNINITIALIZED
+        }
         // DS_CERTIFIED.
         ctx.memory.write::<u32>(pdwCertified, 0);
         S_OK
@@ -627,16 +641,67 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (DWORD dwEffectsCount; LPDSEFFECTDESC pDSFXDesc; LPDWORD pdwResultCodes)
+    ///
+    /// The mixer has no DMO effects. Removing every effect (no count, no descriptions, no result
+    /// codes) is DS_OK on a DSBCAPS_CTRLFX buffer that isn't playing: there are none to remove.
+    /// Asking for effects is refused, each result code DSFXR_UNKNOWN (faked: DirectSound applies
+    /// them). A count without descriptions, or descriptions or codes without a count, is
+    /// E_INVALIDARG; a buffer made without DSBCAPS_CTRLFX DSERR_CONTROLUNAVAIL; a playing or
+    /// locked one DSERR_INVALIDCALL. Issue 0935: it answered S_OK for everything, the result codes
+    /// unwritten.
+    // Microsoft: IDirectSoundBuffer8::SetFX ("To remove all effects, set dwEffectsCount to 0 and
+    // pDSFXDesc and pdwResultCodes to NULL"; DSERR_INVALIDCALL while playing or locked;
+    // DSERR_CONTROLUNAVAIL without DSBCAPS_CTRLFX). Wine: dlls/dsound/buffer.c
+    // IDirectSoundBufferImpl_SetFX agrees on the codes.
+    // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFX
     #[win32_derive::dllexport]
     pub fn SetFX(
-        _ctx: &mut Context,
-        _this: u32,
-        _dwEffectsCount: u32,
-        _pDSFXDesc: u32,
-        _pdwResultCodes: u32,
+        ctx: &mut Context,
+        this: u32,
+        dwEffectsCount: u32,
+        pDSFXDesc: u32,
+        pdwResultCodes: u32,
     ) -> u32 {
+        const DSFXR_UNKNOWN: u32 = 5;
+        const E_INVALIDARG: u32 = 0x8007_0057;
+        const DSERR_CONTROLUNAVAIL: u32 = 0x8878_001e;
+        const DSERR_INVALIDCALL: u32 = 0x8878_0032;
         note("IDirectSoundBuffer8::SetFX");
-        S_OK
+        let remove_all = dwEffectsCount == 0;
+        let well_formed = if remove_all {
+            pDSFXDesc == 0 && pdwResultCodes == 0
+        } else {
+            pDSFXDesc != 0
+        };
+        if !well_formed {
+            return E_INVALIDARG;
+        }
+        if !dsound::has_caps(this, dsound::DSBCAPS_FLAGS::CTRLFX) {
+            return DSERR_CONTROLUNAVAIL;
+        }
+        if dsound::is_playing(this) || dsound::is_locked(this) {
+            return DSERR_INVALIDCALL;
+        }
+        if remove_all {
+            return S_OK;
+        }
+        if pdwResultCodes != 0 {
+            for i in 0..dwEffectsCount.min(4096) {
+                let at = pdwResultCodes.wrapping_add(i.wrapping_mul(4));
+                if crate::Ptr::<u32>::new(at)
+                    .write(&mut ctx.memory, DSFXR_UNKNOWN)
+                    .is_none()
+                {
+                    crate::guest::bad_pointer("IDirectSoundBuffer8::SetFX", at);
+                    return E_INVALIDARG;
+                }
+            }
+        }
+        crate::faked::faked!(
+            "dsound",
+            "IDirectSoundBuffer8::SetFX: no DMO effects: DSERR_CONTROLUNAVAIL"
+        );
+        DSERR_CONTROLUNAVAIL
     }
 
     /// HRESULT (DWORD dwFlags; DWORD dwEffectsCount; LPDWORD pdwResultCodes)
@@ -779,7 +844,7 @@ pub mod IDirectSound3DBuffer {
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirectSound3DBuffer::QueryInterface");
-        buffer_query(ctx, buffer(this), riid, ppvObject)
+        query_as_buffer(ctx, buffer(this), riid, ppvObject)
     }
 
     /// ULONG ()
@@ -1482,7 +1547,7 @@ pub mod IDirectSoundNotify {
     // Wine: dlls/dsound/buffer.c IDirectSoundNotifyImpl_QueryInterface (the buffer's)
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
-        dsound::IDirectSoundBuffer::QueryInterface(ctx, buffer(this), riid, ppvObject)
+        query_as_buffer(ctx, buffer(this), riid, ppvObject)
     }
 
     /// ULONG ()
@@ -1708,7 +1773,7 @@ pub mod IClassFactory {
     }
 
     /// A new DirectSound (8) object, asked for as IUnknown, IDirectSound or (DirectSound8's
-    /// class only) IDirectSound8. The object is ready to use; Wine's isn't before Initialize.
+    /// class only) IDirectSound8, not initialized until its Initialize (as Wine's).
     // Wine: dlls/dsound/dsound_main.c DSCF_CreateInstance, dsound.c IDirectSoundImpl_Create,
     // IDirectSound8Impl_QueryInterface
     #[win32_derive::dllexport]
@@ -1737,11 +1802,13 @@ pub mod IClassFactory {
         if !ok {
             return E_NOINTERFACE;
         }
+        // Not initialized until its Initialize, as Wine's.
         let obj = if ds8 {
             create(ctx)
         } else {
             dsound::create(ctx)
         };
+        let obj = dsound::uninitialized(obj);
         ctx.memory.write::<u32>(ppvObject, obj);
         S_OK
     }
@@ -2021,7 +2088,7 @@ pub mod IDirectSoundFullDuplex {
             return DSERR_ALREADYINITIALIZED;
         }
         // The render side.
-        let ds8 = create(ctx);
+        let ds8 = dsound::uninitialized(create(ctx));
         let mut hr = dsound::IDirectSound::Initialize(ctx, ds8, pRendererGuid);
         if hr == S_OK {
             dsound::IDirectSound::SetCooperativeLevel(ctx, ds8, hWnd, dwLevel);
@@ -2068,6 +2135,28 @@ pub(crate) fn full_duplex_create(ctx: &mut Context, riid: u32, ppv: u32) -> u32 
     hr
 }
 
+// provenance: wine-informed dlls/dsound/duplex.c DSOUND_FullDuplexCreate
+/// A new full-duplex object as its IDirectSoundFullDuplex (counted once), for
+/// DirectSoundFullDuplexCreate: what full_duplex_create leaves after querying that interface.
+// Wine: dlls/dsound/duplex.c DSOUND_FullDuplexCreate with IID_IDirectSoundFullDuplex (ref 0,
+// refdsfd 1, numIfaces 1)
+pub(crate) fn full_duplex_new(ctx: &mut Context) -> u32 {
+    let unk = FullDuplexUnknown::new(ctx);
+    let dsfd = IDirectSoundFullDuplex::new(ctx);
+    DUPLEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Duplex {
+            unk,
+            dsfd,
+            ref_unk: 0,
+            ref_dsfd: 1,
+            ifaces: 1,
+            ds8: 0,
+        });
+    dsfd
+}
+
 pub mod FullDuplex {
     use super::*;
 
@@ -2076,3 +2165,7 @@ pub mod FullDuplex {
         full_duplex_create(ctx, riid, ppv)
     }
 }
+
+#[cfg(test)]
+#[path = "dsound8_fix_tests.rs"]
+mod dsound8_fix_tests;

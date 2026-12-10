@@ -130,9 +130,9 @@ pub enum DD {
 
 /// DDCKEY_* flags, selecting which of a surface's color keys an operation
 /// refers to.
-pub const DDCKEY_DESTOVERLAY: u32 = 0x0001;
+pub const DDCKEY_DESTOVERLAY: u32 = 0x0004;
 pub const DDCKEY_DESTBLT: u32 = 0x0002;
-pub const DDCKEY_SRCOVERLAY: u32 = 0x0004;
+pub const DDCKEY_SRCOVERLAY: u32 = 0x0010;
 pub const DDCKEY_SRCBLT: u32 = 0x0008;
 
 impl Into<ABIReturn> for DD {

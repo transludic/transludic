@@ -26,6 +26,8 @@ mod batch7_tests;
 #[cfg(test)]
 mod finite_tests;
 #[cfg(test)]
+mod d3dx_imports_tests;
+#[cfg(test)]
 mod batch8_tests;
 #[cfg(test)]
 mod batch9_tests;
@@ -35,11 +37,17 @@ mod cxx;
 mod cxx_eh;
 #[cfg(test)]
 mod cxx_eh_tests;
+mod environ;
+#[cfg(test)]
+mod environ_tests;
 mod heap;
 mod locale;
 mod locale_cp1252;
 mod locale_wine;
 mod math;
+mod mblen;
+#[cfg(test)]
+mod misc_mutant_tests;
 mod ms;
 #[cfg(test)]
 mod ms_tests;
@@ -53,7 +61,11 @@ mod rtti;
 mod scanf;
 mod setjmp;
 mod startup;
+#[cfg(test)]
+mod startup_mutant_tests;
 mod stdio;
+#[cfg(test)]
+mod stdio_mutant_tests;
 mod strftime;
 mod strftime_ms;
 mod string;
@@ -63,14 +75,19 @@ mod time;
 mod undname;
 #[cfg(test)]
 mod undname_tests;
+#[cfg(test)]
+mod time_tests;
+mod tz;
 pub mod version;
 mod wide;
 
 pub use cxx::*;
 pub use cxx_eh::*;
+pub use environ::*;
 pub use heap::*;
 pub use locale::*;
 pub use math::*;
+pub use mblen::*;
 pub use ms::*;
 pub use msvcr71::*;
 pub use path::*;
@@ -84,6 +101,7 @@ pub use stdio::*;
 pub use strftime_ms::*;
 pub use string::*;
 pub use time::*;
+pub use tz::*;
 pub use wide::*;
 
 use std::collections::HashMap;
@@ -107,6 +125,12 @@ pub const DATA_EXPORTS: &[&str] = &[
     "_wcmdln",
     "__initenv",
     "_environ",
+    "__winitenv",
+    "_wenviron",
+    "_daylight",
+    "_timezone",
+    "_dstbias",
+    "_tzname",
     "__argc",
     "__argv",
     "_fmode",
@@ -138,8 +162,6 @@ struct State {
     /// The program's math error handler (__setusermatherr), 0 if none.
     matherr: u32,
     signals: HashMap<i32, u32>,
-    /// The environment ("NAME=value"), as _putenv leaves it.
-    env: Vec<Vec<u8>>,
     /// getenv's guest copies of kernel32's variables (not set through _putenv), by uppercase
     /// name: (value, address of the value).
     kernel32_env: HashMap<Vec<u8>, (Vec<u8>, u32)>,
@@ -156,9 +178,12 @@ struct State {
     beginthread_handles: HashMap<u32, u32>,
     /// _set_purecall_handler's handler.
     purecall_handler: u32,
-    /// The time zone names strftime's %Z gives in Microsoft's runtimes: read from TZ once, at the
-    /// first use (strftime_ms; issue 0736).
+    /// The time zone names the last _tzset set (as _tzname holds them unless the program wrote
+    /// there); None until the first _tzset, which the time functions run once (tz::tz_init).
+    /// strftime's %Z in Microsoft's runtimes reads them (strftime_ms; issues 0736, 0774).
     ms_tzname: Option<[Vec<u8>; 2]>,
+    /// Whether the time functions have run their one _tzset (tz::tz_init).
+    tz_init_done: bool,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.
@@ -328,14 +353,14 @@ pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
             let cmd = kernel32::lock().command_line.command_line_16;
             block(ctx, "_wcmdln", ps, |ctx, a| write_ptr(ctx, a, cmd))
         }
-        "__initenv" => {
-            let env = environ_array(ctx);
-            block(ctx, "__initenv", ps, |ctx, a| write_ptr(ctx, a, env))
-        }
-        "_environ" => {
-            let env = environ_array(ctx);
-            block(ctx, "_environ", ps, |ctx, a| write_ptr(ctx, a, env))
-        }
+        "__initenv" => environ::initenv_var(ctx),
+        "_environ" => environ::environ_var(ctx),
+        "__winitenv" => environ::winitenv_var(ctx),
+        "_wenviron" => environ::wenviron_var(ctx),
+        "_daylight" => tz::daylight_var(ctx),
+        "_timezone" => tz::timezone_var(ctx),
+        "_dstbias" => tz::dstbias_var(ctx),
+        "_tzname" => tz::tzname_var(ctx),
         "__argc" => {
             let (argc, _) = startup::args(ctx);
             block(ctx, "__argc", 4, |ctx, a| ctx.memory.write::<u32>(a, argc))
@@ -399,25 +424,6 @@ fn os_version(ctx: &mut Context) -> (u32, u32, u32) {
     let version = (at(ctx, 4), at(ctx, 8), at(ctx, 12));
     kernel32::lock().process_heap.free(&mut ctx.memory, info);
     version
-}
-
-/// The environment as a guest char*[] (NULL-terminated), rebuilt after each _putenv.
-fn environ_array(ctx: &mut Context) -> u32 {
-    if let Some(&a) = state().blocks.get("environ") {
-        return a;
-    }
-    let env = state().env.clone();
-    let ps = ptr_size(ctx);
-    let arr = galloc(ctx, ps * (env.len() as u32 + 1));
-    for (i, var) in env.iter().enumerate() {
-        let s = gstr(ctx, var);
-        write_ptr(ctx, arr + ps * i as u32, s);
-    }
-    state().blocks.insert("environ", arr);
-    if let Some(&var) = state().blocks.get("_environ") {
-        write_ptr(ctx, var, arr);
-    }
-    arr
 }
 
 #[win32_derive::dllexport(cdecl)]

@@ -51,6 +51,7 @@ pub mod d3dx9_27;
 mod data_imports;
 pub mod ddraw;
 pub mod dinput;
+pub mod dinput7;
 pub mod dinput8;
 mod dllexport;
 pub mod dplayx;
@@ -110,6 +111,7 @@ pub mod rpcrt4;
 pub mod sdl2;
 pub mod setupapi;
 pub mod shell32;
+pub mod shelllink;
 pub mod shfolder;
 pub mod shlwapi;
 pub mod starcraft;
@@ -226,6 +228,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // CoCreateInstance (layouts opt in with "dynamic dsound"; see dsound::new_object).
     ("dsound", dsound::IDirectSound::EXPORTS),
     ("dsound", dsound::IDirectSoundBuffer::EXPORTS),
+    // Found with GetProcAddress (Bink's binkw32 asks for DirectSoundCreate), last so the
+    // methods' numbering stays.
+    ("dsound", &["DirectSoundCreate"]),
     // DirectDraw's COM methods (see com::new_object), for programs that import ddraw.
     ("ddraw", ddraw::IDirectDraw::EXPORTS),
     ("ddraw", ddraw::IDirectDrawSurface::EXPORTS),
@@ -327,6 +332,12 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("dplayx", dplayx::IDirectPlayLobby3::EXPORTS),
     ("dplayx", dplayx::IDirectPlayLobby3A::EXPORTS),
     ("dplayx", dplayx::IClassFactory::EXPORTS),
+    // The shell link object's interfaces (CoCreateInstance(CLSID_ShellLink); shelllink.rs), for a
+    // layout that opts in with "dynamic shelllink": a DLL name of its own, so no shell32
+    // importer's builtins renumber.
+    ("shelllink", shelllink::IShellLinkA::EXPORTS),
+    ("shelllink", shelllink::IShellLinkW::EXPORTS),
+    ("shelllink", shelllink::IPersistFile::EXPORTS),
     // Direct3D 8 on the Direct3D 9 device (d3d8/): its interfaces' methods and the factory, for
     // programs that import d3d8 or load it by name (layouts opt in with "dynamic d3d8"). Last,
     // so no other program's builtins renumber.
@@ -361,6 +372,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("ddraw", ddraw::IDirectDrawGammaControl::EXPORTS),
     ("ddraw", &["DirectDrawCreateClipper"]),
     ("ddraw", &["GetSurfaceFromDC"]),
+    // IDirectInput7 (dinput7.rs; DirectInputCreateEx's object), under the opt-in pseudo-DLL
+    // "dinput7" ("dynamic dinput7"), last, so no program's builtins renumber.
+    ("dinput7", dinput7::IDirectInput7::EXPORTS),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from

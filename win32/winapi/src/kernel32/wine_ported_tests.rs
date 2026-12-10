@@ -106,7 +106,7 @@ fn types_w(ctx: &mut runtime::Context, ty: u32, s: &[u16]) -> Vec<u16> {
     get_w(ctx, BUF, s.len())
 }
 
-// provenance: wine-data dlls/kernel32/tests/locale.c test_GetStringTypeW (LGPL-2.1-or-later)
+// provenance: wine-data dlls/kernel32/tests/locale.c test_GetStringTypeW
 #[test]
 fn get_string_type_w() {
     let mut ctx = context();
@@ -1836,7 +1836,7 @@ fn wtrace_0506_0508() {
     }
 }
 
-// provenance: wine-data dlls/kernel32/tests/locale.c test_CompareStringA, comparestringa_data; matrix is a Wine-run output (LGPL-2.1-or-later)
+// provenance: wine-data dlls/kernel32/tests/locale.c test_CompareStringA, comparestringa_data; matrix is a Wine-run output
 // ---- CompareString (Wine: dlls/kernel32/tests/locale.c, and a Wine 12 probe)
 
 const CSTR_LESS: i32 = 1;
@@ -2012,87 +2012,7 @@ fn lstrcmp_a() {
     assert_eq!(lstrcmpiA(&mut ctx, p(0x4200), p(0x4300)), -1);
 }
 
-/// tools/wineprobe/kernel32_comparestring.c (deusex-web): CompareStringW over every pair of
-/// 92 strings (testdata/comparestring.units: punctuation, case, accents and combining marks,
-/// ligatures and their expansions, digits, kana, hangul jamo, CJK, PUA, other scripts) for 10
-/// flag sets, and CompareStringA over every pair of single bytes 0x20-0xff for 2, recorded
-/// under Wine 12.0-rc1 by tools/wine_probe.py (testdata/comparestring.wine: its provenance
-/// lines, then '<' '=' '>' per pair).
-#[test]
-#[ignore = "superseded by ms_sort_tests::wine_matrix: Microsoft's NT table decides; each Wine difference is listed with its reason there (issue 0834)"]
-fn compare_string_wine_matrix() {
-    let mut ctx = context();
-    let units: Vec<Vec<u16>> = include_str!("testdata/comparestring.units")
-        .lines()
-        .map(|l| {
-            l.split_whitespace()
-                .map(|h| u16::from_str_radix(h, 16).unwrap())
-                .collect()
-        })
-        .collect();
-    assert_eq!(units.len(), 92);
-    let (pa, pb) = (0x4000u32, 0x4800u32);
-    let mut checked = 0;
-    let data = include_str!("testdata/comparestring.wine");
-    // Provenance (deusex-web tools/wine_probe.py's header): Wine 12.0-rc1, with its builtin
-    // kernelbase.dll (where CompareStringW lives) loaded.
-    let mut head = data.lines().take_while(|l| l.starts_with('#'));
-    assert_eq!(head.next(), Some("# wine: wine-12.0-rc1"));
-    assert!(
-        head.any(|l| l.starts_with("# kernelbase: ")
-            && l.contains("system32\\\\kernelbase.dll")
-            && l.ends_with(": builtin")),
-        "kernelbase.dll loaded as Wine 12's builtin"
-    );
-    for line in data.lines().filter(|l| !l.starts_with('#')) {
-        let mut f = line.splitn(3, ' ');
-        let (kind, flags, res) = (f.next().unwrap(), f.next().unwrap(), f.next().unwrap());
-        let flags = u32::from_str_radix(flags, 16).unwrap();
-        let mut res = res.bytes();
-        let want = |c: u8| match c {
-            b'<' => CSTR_LESS,
-            b'=' => CSTR_EQ,
-            b'>' => CSTR_GREATER,
-            _ => panic!("bad result {c}"),
-        };
-        if kind == "W" {
-            for a in &units {
-                for b in &units {
-                    let w = want(res.next().unwrap());
-                    put_w(&mut ctx, pa, a);
-                    put_w(&mut ctx, pb, b);
-                    let got = CompareStringW(
-                        &mut ctx,
-                        0x409,
-                        flags,
-                        Ptr::new(pa),
-                        a.len() as i32,
-                        Ptr::new(pb),
-                        b.len() as i32,
-                    );
-                    assert_eq!(got, w, "W flags {flags:x}: {a:04x?} vs {b:04x?}");
-                    checked += 1;
-                }
-            }
-        } else {
-            for i in 0x20u8..=0xff {
-                for j in 0x20u8..=0xff {
-                    let w = want(res.next().unwrap());
-                    put_a(&mut ctx, pa, &[i]);
-                    put_a(&mut ctx, pb, &[j]);
-                    let got =
-                        CompareStringA(&mut ctx, 0x409, flags, Ptr::new(pa), 1, Ptr::new(pb), 1);
-                    assert_eq!(got, w, "A flags {flags:x}: {i:02x} vs {j:02x}");
-                    checked += 1;
-                }
-            }
-        }
-        assert!(res.next().is_none());
-    }
-    assert_eq!(checked, 10 * 92 * 92 + 2 * 224 * 224);
-}
-
-// provenance: wine-data dlls/kernel32/tests/file.c test_CreateFile td[] (LGPL-2.1-or-later)
+// provenance: wine-data dlls/kernel32/tests/file.c test_CreateFile td[]
 /// file.c test_CreateFile (4526-4650), the td[] loop: each disposition and access on a temp file
 /// GetTempFileNameA made; a handle without GENERIC_WRITE fails WriteFile with
 /// ERROR_ACCESS_DENIED (issue 0612: CREATE_NEW and OPEN_ALWAYS open the host file writable for

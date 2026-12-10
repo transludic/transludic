@@ -158,7 +158,8 @@ impl Mappings {
         self.limit == 0 || self.largest_free().is_some_and(|(_, free)| free >= size)
     }
 
-    /// The largest free range, as (address, size), or None if nothing is free.
+    /// The largest free range alloc can use, as (address, size), or None if nothing is free.
+    /// alloc places nothing below LOWEST_AUTO, so neither does this (issue 907).
     pub fn largest_free(&self) -> Option<(u32, u32)> {
         let mut best: Option<(u32, u32)> = None;
         let mut prev_end = 0;
@@ -168,8 +169,9 @@ impl Mappings {
             .map(|m| (m.addr, m.addr + m.size))
             .chain(std::iter::once((self.limit, self.limit)));
         for (start, end) in ends {
-            if start > prev_end && best.is_none_or(|b| start - prev_end > b.1) {
-                best = Some((prev_end, start - prev_end));
+            let from = prev_end.max(LOWEST_AUTO);
+            if start > from && best.is_none_or(|b| start - from > b.1) {
+                best = Some((from, start - from));
             }
             prev_end = prev_end.max(end);
         }
@@ -261,5 +263,28 @@ mod lowest_auto_tests {
         m.reserve(fixed("low", 0x8000, 0x1000));
         // Too big for the space below the image: past it.
         assert_eq!(m.alloc("c".into(), 0x40_0000), 0x40_1000);
+    }
+
+    /// has_room counts only the space alloc uses, from LOWEST_AUTO up (issue 907): with
+    /// 60 KB free below 64 KB and 4 KB above, a 8 KB mapping has no room.
+    #[test]
+    fn has_room_ignores_the_first_64k() {
+        let mut m = Mappings::new();
+        m.set_limit(0x1_2000);
+        m.reserve(Mapping {
+            desc: "null page".into(),
+            addr: 0,
+            size: 0x1000,
+            section: false,
+        });
+        m.reserve(Mapping {
+            desc: "image".into(),
+            addr: LOWEST_AUTO,
+            size: 0x1000,
+            section: false,
+        });
+        assert!(!m.has_room(0x2000));
+        assert!(m.has_room(0x1000));
+        assert_eq!(m.alloc("a".into(), 0x1000), LOWEST_AUTO + 0x1000);
     }
 }

@@ -54,6 +54,8 @@ guest_feature() {
         duk_prog) echo "-F runtime/guest-64m" ;;
         # Hitman: Blood Money: its guest top reaches 643 MB (deusex-web hitmanbm/NOTES.md).
         hbm_prog) echo "-F runtime/guest-768m" ;;
+        # The Blood Money demo hybrid (deusex-web hbmdemo/NOTES.md): the same exe, M00 only.
+        hbmd_prog) echo "-F runtime/guest-768m" ;;
         # The Prey demo: its guest top is 240 MB in game/roadhouse (natively), gamex86.dll at its
         # preferred 0x10000000 (deusex-web prey/NOTES.md); host.ts gives it 832 MB.
         prey_prog) echo "-F runtime/guest-512m" ;;

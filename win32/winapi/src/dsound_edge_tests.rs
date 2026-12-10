@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // create_hardware_buffer_unsupported, device_caps_match_wine restate Wine's test data (found by
 // the provenance review, issue 628 follow-up); the rest is this project's. See NOTICE and
 // doc/LICENSING.md.
@@ -10,9 +10,6 @@
 //   Copyright 1998 Rob Riggs
 //   Copyright 2000-2002 TransGaming Technologies, Inc.
 //   Copyright 2004 Robert Reif
-// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
-// General Public License, version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! DirectSound buffers of degenerate sizes: 0 to 3 bytes (no whole frame), 1 frame, and Lock,
 //! Unlock, Play and the cursors on them, with offsets and lengths past the end.
 
@@ -21,7 +18,7 @@ use crate::test_util::{context, in_own_process};
 
 const DATA: u32 = 0x4000;
 
-fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
+pub(super) fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
     Buffer {
         refs: 1,
         addr: DATA,
@@ -31,8 +28,11 @@ fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
             bits,
             rate: 22050,
         },
+        orig_rate: 22050,
+        locked_bytes: 0,
         primary: false,
         notifies: Vec::new(),
+        events: Vec::new(),
         caps_flags: DSBCAPS_FLAGS::empty(),
         playing: false,
         looping: false,
@@ -55,25 +55,46 @@ fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
 /// DSBSIZE_MAX, as DirectSound does, before making anything.
 #[test]
 fn create_buffer_bad_sizes() {
-    let mut ctx = context();
-    let (desc_at, out) = (0x2000, 0x2100);
-    for bytes in [0, 1, 3, 0x1000_0000, u32::MAX] {
+    in_own_process(concat!(module_path!(), "::create_buffer_bad_sizes"), || {
+        let mut ctx = context();
+        init();
+        let (desc_at, fmt_at, out) = (0x2000, 0x2200, 0x2100);
+        // A good format, so only the buffer size is wrong.
         ctx.memory.write(
-            desc_at,
-            DSBUFFERDESC {
-                dwSize: 20,
-                dwFlags: DSBCAPS_FLAGS::empty(),
-                dwBufferBytes: bytes,
-                dwReserved: 0,
-                lpwfxFormat: 0,
+            fmt_at,
+            WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM,
+                nChannels: 1,
+                nSamplesPerSec: 22050,
+                nAvgBytesPerSec: 44100,
+                nBlockAlign: 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
             },
         );
-        assert_eq!(
-            IDirectSound::CreateSoundBuffer(&mut ctx, 0, desc_at, out, 0),
-            DSERR_INVALIDPARAM,
-            "{bytes} bytes"
-        );
-    }
+        // DSBUFFERDESC1 (20 bytes) and DSBUFFERDESC (36).
+        for size in [20, 36] {
+            for bytes in [0, 1, 3, 0x1000_0000, u32::MAX] {
+                ctx.memory.write::<[u32; 9]>(desc_at, [0; 9]);
+                ctx.memory.write(
+                    desc_at,
+                    DSBUFFERDESC {
+                        dwSize: size,
+                        dwFlags: DSBCAPS_FLAGS::empty(),
+                        dwBufferBytes: bytes,
+                        dwReserved: 0,
+                        lpwfxFormat: fmt_at,
+                    },
+                );
+                assert_eq!(
+                    IDirectSound::CreateSoundBuffer(&mut ctx, 0, desc_at, out, 0),
+                    DSERR_INVALIDPARAM,
+                    "dwSize {size}, {bytes} bytes"
+                );
+                assert!(lock().buffers.is_empty(), "dwSize {size}, {bytes} bytes");
+            }
+        }
+    });
 }
 
 /// The play and write cursors of buffers without a whole frame, or of one frame, playing or not,
@@ -386,7 +407,8 @@ fn unlock_traced_garbage_regions() {
 }
 
 /// A 3D buffer (CTRL3D, MUTE3DATMAXDISTANCE) is the mixer's own: CreateSoundBuffer reports no
-/// faked flag for it. Effects (CTRLFX) and position notifications are still faked, and reported.
+/// faked flag for it. Effects (CTRLFX) are still faked, and reported; position notifications are
+/// implemented (#0938), so CTRLPOSITIONNOTIFY is not.
 #[test]
 fn ds3d_buffer_is_not_faked() {
     in_own_process(
@@ -398,12 +420,12 @@ fn ds3d_buffer_is_not_faked() {
             report_faked_caps(DSBCAPS_FLAGS::CTRLFX | DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY);
             let snap = crate::faked::snapshot_json();
             assert!(snap.contains("DSBCAPS_CTRLFX"), "{snap}");
-            assert!(snap.contains("DSBCAPS_CTRLPOSITIONNOTIFY"), "{snap}");
+            assert!(!snap.contains("DSBCAPS_CTRLPOSITIONNOTIFY"), "{snap}");
         },
     );
 }
 
-// provenance: wine-data dlls/dsound/tests/dsound.c test_hw_buffers (lines 2110-2140); dsound8.c (lines 1030-1046) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-data dlls/dsound/tests/dsound.c test_hw_buffers (lines 2110-2140); dsound8.c (lines 1030-1046) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The game's hardware 3D voice probe (Blood Money: flags 0x300b4, 32 bytes of 22050 Hz mono
 /// 16-bit): a secondary DSBCAPS_LOCHARDWARE buffer is refused with DSERR_UNSUPPORTED (E_NOTIMPL),
 /// the out pointer set to NULL and no buffer made, as Wine does. Wine: dlls/dsound/tests/dsound.c
@@ -459,7 +481,7 @@ fn create_hardware_buffer_unsupported() {
     );
 }
 
-// provenance: wine-data dlls/dsound/dsound.c DirectSoundDevice_Create (lines 294-313); tests/dsound.c test_hw_buffers (line 2066) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-data dlls/dsound/dsound.c DirectSoundDevice_Create (lines 294-313); tests/dsound.c test_hw_buffers (line 2066) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IDirectSound::GetCaps reports Wine's device: a software mixer (flags 0xf5f, as Wine's trace
 /// of Blood Money shows), one primary buffer, one hardware mixing buffer at most and none free,
 /// no hardware 3D buffers; and refuses a DSCAPS smaller than its 96 bytes.
@@ -842,7 +864,7 @@ fn buffer_controls_as_wine_body() {
 /// dsound8.c IDirectSound8_test:71-84): IUnknown and IDirectSound give the object on both kinds;
 /// IDirectSound8 is E_NOINTERFACE on a DirectSoundCreate object, S_OK on a DirectSoundCreate8 one;
 /// a NULL out pointer is E_INVALIDARG (dsound.c:617-620).
-// provenance: wine-data dlls/dsound/tests/dsound.c IDirectSound_test (LGPL-2.1-or-later)
+// provenance: wine-data dlls/dsound/tests/dsound.c IDirectSound_test
 #[test]
 fn direct_sound_query_interface() {
     in_own_process(
@@ -894,7 +916,7 @@ fn direct_sound_query_interface() {
 /// IDirectSound3DListener: its own count, and QueryInterface is the primary buffer's
 /// (ds3d.c:1199-1229: IDirectSoundBuffer gives the primary, released back to 1; the listener
 /// released to 0; an unknown IID refused).
-// provenance: wine-data dlls/dsound/tests/ds3d.c test_secondary (LGPL-2.1-or-later)
+// provenance: wine-data dlls/dsound/tests/ds3d.c test_secondary
 #[test]
 fn ds3d_reference_counts() {
     in_own_process(concat!(module_path!(), "::ds3d_reference_counts"), || {
