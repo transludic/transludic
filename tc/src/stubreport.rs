@@ -442,7 +442,7 @@ const FACTORIES: &[(&str, &str, &str)] = &[
     ("dinput8", "CLSID_DirectInput8", "dinput8"),
     ("dinput", "DirectInputCreateA", "dinput"),
     ("dinput", "DirectInputCreateW", "dinput"),
-    ("dinput", "DirectInputCreateEx", "dinput"),
+    ("dinput", "DirectInputCreateEx", "dinput7"),
     ("dinput", "CLSID_DirectInput", "dinput"),
     ("d3dx9_27", "D3DXCreateEffect", "d3dx9_27"),
     ("d3dx9_27", "D3DXCreateEffectFromFileA", "d3dx9_27"),
