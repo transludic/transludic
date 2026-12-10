@@ -487,6 +487,12 @@ impl AudioStream {
 
     pub fn queued_bytes(&self) -> u32 {
         if self.0.is_null() {
+            // Under the virtual clock time moves only when the program waits or reads a clock:
+            // the play position is a clock too, read as one (winapi idle::clock_ns), so a
+            // program spinning on it until a sound ends gets there (issue 964).
+            if crate::vclock::on() {
+                crate::vclock::advance(std::time::Duration::from_nanos(crate::vclock::QUERY_NS));
+            }
             return self.1.lock().unwrap().queued(host::host().time());
         }
         unsafe { sdl::audio::SDL_GetAudioStreamQueued(self.0) as u32 }
@@ -524,6 +530,16 @@ impl Host {
         self.main_thread.get().poll()
     }
     pub fn wait(&self) -> host::Message {
+        if self.headless_elsewhere() {
+            // Headless, on another thread: SDL's queue isn't this thread's to read, and no host
+            // input ever comes here (see `poll`). A message that does nothing (no view scroll)
+            // after a moment, so the caller looks at its own queue again (other threads' posts,
+            // scripted input) rather than blocking for good (issue 962).
+            // (A real sleep, also under the virtual clock: advancing it here would let a
+            // thread in GetMessage push every thread's clock forward without bound.)
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            return host::Message::ViewScroll(0, 0);
+        }
         self.main_thread.get().wait()
     }
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
@@ -634,3 +650,7 @@ impl Host {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "sdl_tests_headless.rs"]
+mod tests_headless;
