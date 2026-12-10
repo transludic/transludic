@@ -137,6 +137,9 @@ fn alpha_code(st: &GlState) -> u8 {
 
 /// The element sequence of a primitive mode as a WebGPU topology and the vertices (as indices
 /// into `e`) in list order when GL's mode has no WebGPU equivalent.
+/// The most vertices one draw takes (larger ones are skipped and reported).
+const MAX_DRAW_VERTICES: u32 = 1 << 22;
+
 fn topology(mode: u32, n: usize) -> (u8, Option<Vec<u32>>) {
     let n32 = n as u32;
     match mode {
@@ -598,10 +601,20 @@ impl Front {
         if self.st.cull && self.st.cull_face == 0x0408 && mode >= e::TRIANGLES {
             return; // FRONT_AND_BACK culls every polygon
         }
+        // A count past the vertex cap is skipped before anything is sized by it (the element
+        // order below is up to 6/4 of it).
+        if count > MAX_DRAW_VERTICES {
+            self.warn(format!("draw of {count} vertices skipped"));
+            return;
+        }
         // Elements in draw order, and the topology.
         let (topo, order) = topology(mode, count as usize);
         let elems: Option<Vec<u32>> = match (&indices, &order) {
-            (Some(ix), Some(o)) => Some(o.iter().map(|&i| ix[i as usize]).collect()),
+            (Some(ix), Some(o)) => Some(
+                o.iter()
+                    .map(|&i| ix.get(i as usize).copied().unwrap_or(0))
+                    .collect(),
+            ),
             (Some(ix), None) => Some(ix.clone()),
             (None, Some(o)) => Some(o.iter().map(|&i| first.wrapping_add(i)).collect()),
             (None, None) => None,
@@ -614,8 +627,9 @@ impl Front {
                 None => return crate::guest::bad_pointer("glDrawArrays", first),
             },
         };
-        let nverts = vmax - vmin + 1;
-        if nverts > 1 << 22 {
+        // (In u64: indices spanning 0..=0xffffffff are 1 << 32 vertices.)
+        let nverts = u64::from(vmax.saturating_sub(vmin)).saturating_add(1);
+        if nverts > u64::from(MAX_DRAW_VERTICES) {
             self.warn(format!("draw over {nverts} vertices skipped"));
             return;
         }

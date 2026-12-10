@@ -338,8 +338,10 @@ pub fn create(w: u32, h: u32) {
                 "gl",
                 "a second live compat context shares the first's state and objects (one front end)"
             );
+            // At another size only what's drawn into follows: the live context keeps its
+            // objects and state.
             if f.size() != (w, h) {
-                f.reset(w, h);
+                f.resize_targets(w, h);
             }
         }
     }
@@ -350,10 +352,24 @@ pub fn create(w: u32, h: u32) {
 
 /// wglDeleteContext of a compat context: when none is left, the next wglCreateContext starts
 /// afresh (create).
-pub fn delete_context() {
-    if let Some(f) = FRONT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        f.contexts = f.contexts.saturating_sub(1);
+/// False when no compat context is live (the handle isn't a context any more).
+pub fn delete_context() -> bool {
+    match FRONT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        Some(f) if f.contexts > 0 => {
+            f.contexts -= 1;
+            true
+        }
+        _ => false,
     }
+}
+
+/// Whether a compat context is live (created and not yet deleted).
+pub fn live() -> bool {
+    FRONT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|f| f.contexts > 0)
 }
 
 /// wglMakeCurrent: the compatibility front end is current on this thread with its context.
@@ -1483,6 +1499,21 @@ impl Front {
 
     pub fn size(&self) -> (u32, u32) {
         (self.w, self.h)
+    }
+
+    /// A second live context at another size: what's drawn into follows the new size; the
+    /// objects and state carry on (they're the live context's too).
+    fn resize_targets(&mut self, w: u32, h: u32) {
+        self.core.flush_run();
+        for (t, v) in [self.back, self.depth, self.present] {
+            self.core.emit(Op::Destroy, &[v]);
+            self.core.emit(Op::Destroy, &[t]);
+        }
+        self.core.rec.call(Op::Canvas, &[w, h, 1]);
+        [self.back, self.depth, self.present] = Front::targets(&mut self.core, w, h);
+        self.core.cur.targets = None;
+        (self.w, self.h) = (w, h);
+        log::info!("OpenGL (compat on WebGPU): a second live context, drawn into at {w}x{h}");
     }
 
     /// A new context at w x h (id Tech 4 makes one for a throwaway window first, then the real

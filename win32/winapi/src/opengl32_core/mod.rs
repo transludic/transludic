@@ -371,22 +371,34 @@ pub fn wglCreateContextAttribsARB(ctx: &mut Context, hdc: u32, share: u32, attri
 /// first, as SDL's WGL code does to find the extensions, is reused). Compatibility-profile
 /// requests get the core profile too. `hdc` is None for SDL's (its window has no Win32 DC).
 pub fn create_context(ctx: &mut Context, hdc: Option<u32>, major: u32, minor: u32) -> u32 {
-    let legacy = crate::opengl32::create_context(ctx, hdc);
-    if major < 3 || legacy == 0 {
-        return legacy;
-    }
+    // (Refused before the legacy context is made, so a refusal leaves nothing counted.)
     if (major, minor) > (4, 6) {
         log::warn!("OpenGL {major}.{minor}: only 4.6 is offered");
         return 0;
     }
-    crate::opengl32::GL.with_borrow(|g| {
-        let g = g.as_ref().unwrap();
+    let legacy = crate::opengl32::create_context(ctx, hdc);
+    if major < 3 || legacy == 0 {
+        return legacy;
+    }
+    let made = crate::opengl32::GL.with_borrow(|g| {
+        let Some(g) = g.as_ref() else {
+            return false;
+        };
         CORE.with_borrow_mut(|c| {
             if c.is_none() {
                 *c = Some(Core::new(&g.r));
             }
-        })
+        });
+        true
     });
+    if !made {
+        // The compatibility front made the context (gl::wanted): it has no core profile.
+        crate::faked::faked!(
+            "opengl32",
+            "a 3.0-4.6 context requested with the compat front: the compat context is returned"
+        );
+        return legacy;
+    }
     HGLRC_CORE
 }
 
@@ -940,7 +952,9 @@ pub mod shared {
                         .ok()
                         .and_then(|at| crate::guest::user_bytes(&ctx.memory, at, len));
                     let Some(strip) = strip else {
-                        return crate::guest::bad_pointer("glTexImage2D", pixels);
+                        // (The strip's address: the first row not in guest memory.)
+                        let at = u32::try_from(at).unwrap_or(u32::MAX);
+                        return crate::guest::bad_pointer("glTexImage2D", at);
                     };
                     let Some(data) = c.unpack_from(strip, w, rows, 1, format, ty, ifmt) else {
                         return warn_once(format!(
@@ -1034,9 +1048,10 @@ pub mod shared {
                                     Some(strip) => {
                                         c.unpack_from(strip, w, rows, 1, format, ty, ifmt)
                                     }
+                                    // Reported once, at the strip's address.
                                     None => {
-                                        crate::guest::bad_pointer("glTexSubImage2D", pixels);
-                                        None
+                                        let at = u32::try_from(at).unwrap_or(u32::MAX);
+                                        return crate::guest::bad_pointer("glTexSubImage2D", at);
                                     }
                                 }
                             }
