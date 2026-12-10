@@ -8,7 +8,7 @@ use runtime::Memory;
 
 /// The bytes of the NUL-terminated string at `addr`, without the NUL. None in the null page,
 /// past the guest memory, or with no NUL before its end.
-pub(crate) fn cstr(mem: &Memory, addr: u32) -> Option<&[u8]> {
+pub(crate) fn cstr<'m>(mem: &'m Memory<'_>, addr: u32) -> Option<&'m [u8]> {
     if addr < crate::guest::NULL_PAGE_END {
         return None;
     }
@@ -18,7 +18,7 @@ pub(crate) fn cstr(mem: &Memory, addr: u32) -> Option<&[u8]> {
 }
 
 /// `cstr` as text, as Memory::read_str makes it: UTF-8, else each byte a Latin-1 character.
-pub(crate) fn str_a(mem: &Memory, addr: u32) -> Option<String> {
+pub(crate) fn str_a(mem: &Memory<'_>, addr: u32) -> Option<String> {
     let b = cstr(mem, addr)?;
     Some(match std::str::from_utf8(b) {
         Ok(s) => s.to_string(),
@@ -27,7 +27,7 @@ pub(crate) fn str_a(mem: &Memory, addr: u32) -> Option<String> {
 }
 
 /// The UTF-16 units of the NUL-terminated string at `addr`, without the NUL; None as `cstr`.
-pub(crate) fn wstr(mem: &Memory, addr: u32) -> Option<Vec<u16>> {
+pub(crate) fn wstr(mem: &Memory<'_>, addr: u32) -> Option<Vec<u16>> {
     if addr < crate::guest::NULL_PAGE_END {
         return None;
     }
@@ -45,6 +45,6 @@ pub(crate) fn wstr(mem: &Memory, addr: u32) -> Option<Vec<u16>> {
 }
 
 /// `wstr` as text (unpaired surrogates replaced).
-pub(crate) fn str_w(mem: &Memory, addr: u32) -> Option<String> {
+pub(crate) fn str_w(mem: &Memory<'_>, addr: u32) -> Option<String> {
     wstr(mem, addr).map(|w| String::from_utf16_lossy(&w))
 }
