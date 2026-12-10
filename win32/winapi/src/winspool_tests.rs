@@ -45,11 +45,13 @@ fn open_printer_as_wine() {
         assert!(!open(&mut ctx, 0, h, 0));
         assert_eq!(err(&mut ctx), 87);
 
-        for n in [name, empty] {
+        // An unknown name: ERROR_INVALID_PRINTER_NAME; an empty one ERROR_INVALID_PARAMETER (a
+        // Wine 12 run, tools/wineprobe/tlj_misc1.wine.txt; test_OpenPrinter accepts both).
+        for (n, e) in [(name, 1801), (empty, 87)] {
             crate::kernel32::set_last_error(MAGIC_DEAD);
             ctx.memory.write::<u32>(h, MAGIC_DEAD);
             assert!(!open(&mut ctx, n, h, 0));
-            assert_eq!(err(&mut ctx), 1801);
+            assert_eq!(err(&mut ctx), e);
             assert_eq!(ctx.memory.read::<u32>(h), 0);
         }
     }

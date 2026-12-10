@@ -52,6 +52,8 @@ pub mod sdk;
 mod sdk_tests;
 #[cfg(test)]
 mod sdk_version_tests;
+#[cfg(test)]
+mod sdk_shipped_tests;
 pub mod shader;
 #[cfg(test)]
 mod shader_test_data;

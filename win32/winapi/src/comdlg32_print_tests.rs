@@ -16,7 +16,7 @@ fn print_dlg(ctx: &mut Context, size: u32, dev_mode: u32, flags: u32) -> (bool, 
     pd[8..12].copy_from_slice(&dev_mode.to_le_bytes());
     pd[20..24].copy_from_slice(&flags.to_le_bytes());
     assert!(crate::guest::write_bytes(&mut ctx.memory, PD, &pd));
-    set_extended_error(0xdead);
+    set_extended_error(ctx, 0xdead);
     let ok = PrintDlgA(ctx, PD);
     (ok, CommDlgExtendedError(ctx))
 }
@@ -24,7 +24,7 @@ fn print_dlg(ctx: &mut Context, size: u32, dev_mode: u32, flags: u32) -> (bool, 
 #[test]
 fn print_dlg_a_as_wine() {
     let mut ctx = crate::test_util::context();
-    set_extended_error(0xdead);
+    set_extended_error(&ctx, 0xdead);
     assert!(!PrintDlgA(&mut ctx, 0));
     assert_eq!(CommDlgExtendedError(&mut ctx), 2);
     assert_eq!(print_dlg(&mut ctx, 65, 0, 0), (false, 1));

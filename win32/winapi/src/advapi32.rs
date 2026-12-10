@@ -286,6 +286,26 @@ pub(crate) fn registry_string(root: HKEY, key: &str, name: &str) -> Option<Strin
     Some(String::from_utf8_lossy(data.get(..end)?).into_owned())
 }
 
+/// For other DLLs (faultrep): RegCreateKey of `sub` under `root`, RegSetValueEx of `name`
+/// (type `ty`, `data`), RegCloseKey; the error RegCreateKey gave, or 0.
+pub(crate) fn create_and_set(root: HKEY, sub: &str, name: &str, ty: u32, data: Vec<u8>) -> u32 {
+    let Some((h, _)) = registry::create(root, sub) else {
+        return 6; // ERROR_INVALID_HANDLE, as RegCreateKeyExA
+    };
+    registry::set_value(h, name, ty, data);
+    registry::close(h);
+    0
+}
+
+/// A value of the key `sub` under `root`, if both exist (for other DLLs' tests).
+#[cfg(test)]
+pub(crate) fn value_of(root: HKEY, sub: &str, name: &str) -> Option<(u32, Vec<u8>)> {
+    let h = registry::open(root, sub)?;
+    let v = registry::value(h, name);
+    registry::close(h);
+    v
+}
+
 #[win32_derive::dllexport]
 pub fn RegCloseKey(_ctx: &mut Context, hKey: HKEY) -> u32 /* WIN32_ERROR */ {
     registry::close(hKey);

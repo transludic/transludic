@@ -174,7 +174,7 @@ pub fn CoCreateInstance(
     ctx: &mut Context,
     rclsid: u32,
     pUnkOuter: u32,
-    _dwClsContext: u32,
+    dwClsContext: u32,
     riid: u32,
     ppv: u32,
 ) -> u32 /* HRESULT */ {
@@ -261,6 +261,18 @@ pub fn CoCreateInstance(
             return hr;
         }
         _ => {
+            // A class registered as an in-process server of one of the program's translated
+            // modules (a game's own msxml3, ole32_inproc.rs).
+            if let Some(hr) = crate::ole32_inproc::create_instance(
+                ctx,
+                rclsid,
+                pUnkOuter,
+                dwClsContext,
+                riid,
+                ppv,
+            ) {
+                return hr;
+            }
             log::info!("CoCreateInstance: class {clsid:032x} not available");
             // A class Windows has (iids.rs) is a faked feature; others (A3D, EAX drivers
             // audio libraries probe for) aren't on a stock system either.
@@ -304,7 +316,7 @@ fn dsound_iid_ok(iid: u128, ds8: bool) -> bool {
 pub fn CoGetClassObject(
     ctx: &mut Context,
     rclsid: u32,
-    _dwClsContext: u32,
+    dwClsContext: u32,
     _pServerInfo: u32,
     riid: u32,
     ppv: u32,
@@ -324,6 +336,10 @@ pub fn CoGetClassObject(
     let clsid = read_guid(ctx, rclsid);
     if DSOUND_CLASSES.contains(&clsid) {
         return crate::dsound8::get_class_object(ctx, rclsid, riid, ppv);
+    }
+    // A class registered as an in-process server of one of the program's translated modules.
+    if let Some(hr) = crate::ole32_inproc::class_object(ctx, rclsid, dwClsContext, riid, ppv) {
+        return hr;
     }
     let g: [u8; 16] = ctx.memory.read(rclsid);
     let known = crate::faked::guid_name(&g).is_some();
@@ -624,6 +640,8 @@ pub fn CoSetProxyBlanket(
     0
 }
 
+#[path = "ole32_refusal_tests.rs"]
+mod refusal_tests;
 #[cfg(test)]
 #[path = "ole32_run_tests.rs"]
 mod run_tests;
