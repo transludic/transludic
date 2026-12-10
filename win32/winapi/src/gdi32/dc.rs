@@ -30,6 +30,7 @@ impl State {
     pub fn release_dc(&mut self, hdc: HDC) {
         let mut hwnd = 0;
         if let Some(dc) = self.dcs.remove(hdc) {
+            super::forget_dc_palette(hdc);
             hwnd = dc.hwnd;
             if !dc.own_bitmap.is_null() {
                 self.objects.remove(dc.own_bitmap);
@@ -169,6 +170,7 @@ pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
     // A memory DC's own 1x1 bitmap (Wine's is the stock DEFAULT_BITMAP, never freed) goes with
     // it, as release_dc's does, unless another DC has it selected (issue 1002: each
     // CreateCompatibleDC/DeleteDC pair left one).
+    super::forget_dc_palette(hdc); // (issue 1003)
     let own = dc.own_bitmap;
     if !own.is_null() && !gdi.dcs.iter().any(|(_, d)| d.bitmap.0 == own) {
         gdi.objects.remove(own);
@@ -258,9 +260,9 @@ pub fn SetROP2(_ctx: &mut Context, hdc: HDC, rop2: Result<R2, u32>) -> i32 {
 /// One pixel (R, G, B, A bytes) of a line in ROP2 mode `rop2`. The mode's number less one is
 /// its truth table over pen bit P and destination bit D (bit 2P+D): Wine's table of the 16
 /// ROP2s (dlls/win32u/dibdrv/objects.c, the comment above rop2_and_array, and
-/// calc_and_xor_masks). The alpha byte stays opaque, as COLORREF::to_pixel's.
+/// calc_and_xor_masks), applied to all four bytes, as to a 32-bit DIB's whole pixel value.
 // provenance: wine-data dlls/win32u/dibdrv/objects.c rop2_and_array, rop2_xor_array (the ROP2 truth table) (LGPL-2.1-or-later)
-fn rop2_pixel(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+fn rop2_pixel_32(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
     let t = (rop2 as u32).wrapping_sub(1) & 0xf;
     let bit = |p: u8, d: u8| -> u8 {
         let mut v = 0u8;
@@ -278,9 +280,15 @@ fn rop2_pixel(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
         }
         v
     };
-    let [pr, pg, pb, _] = pen;
-    let [dr, dg, db, _] = dst;
-    [bit(pr, dr), bit(pg, dg), bit(pb, db), 0xff]
+    let [pr, pg, pb, pa] = pen;
+    let [dr, dg, db, da] = dst;
+    [bit(pr, dr), bit(pg, dg), bit(pb, db), bit(pa, da)]
+}
+
+/// rop2_pixel_32 with the alpha byte kept opaque (a host surface's pixels, R, G, B, A).
+fn rop2_pixel(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    let [r, g, b, _] = rop2_pixel_32(rop2, pen, dst);
+    [r, g, b, 0xff]
 }
 
 /// The first `i` in `a..b` where `pred` holds, `b` if none: `pred` is false, then true, over the
@@ -419,6 +427,16 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
 
     // Every ROP2 mix, as Wine's dibdrv applies it (rop2_pixel); R2_NOP leaves the pixels.
     let (pen, rop2) = (dc.pen.1.0.to_pixel(), dc.rop2);
+    // A DIB section's pixels are B, G, R, X, the pen's X byte 0 (Wine: dibdrv rgb_to_pixel), and
+    // the mix applies to all 32 bits (issue 1001: the pen went in as R, G, B, A, red and blue
+    // swapped).
+    let bgrx = bitmap.bgrx;
+    let pen = if bgrx {
+        let [r, g, b, _] = pen;
+        [b, g, r, 0]
+    } else {
+        pen
+    };
     let from = dc.pos;
     dc.pos = POINT { x, y };
     // (Like Windows, the end point itself isn't drawn; points outside the bitmap are clipped.)
@@ -438,7 +456,11 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
             .and_then(|p| p.get_mut(..4))
             .and_then(|d| <&mut [u8; 4]>::try_from(d).ok())
         {
-            *dst = rop2_pixel(rop2, pen, *dst);
+            *dst = if bgrx {
+                rop2_pixel_32(rop2, pen, *dst)
+            } else {
+                rop2_pixel(rop2, pen, *dst)
+            };
         }
     });
     true

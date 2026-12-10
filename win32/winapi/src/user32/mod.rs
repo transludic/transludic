@@ -2,7 +2,7 @@ mod dde;
 mod dialog;
 mod display;
 mod extra;
-mod guestmem;
+pub(crate) mod guestmem;
 mod input;
 mod legacy;
 mod msgbox_ex;
@@ -22,6 +22,8 @@ mod tests_guest_ptrs;
 mod tests_sys_color_brush;
 #[cfg(test)]
 mod tests_thread_quit;
+#[cfg(test)]
+mod tests_retro_fixes;
 #[cfg(test)]
 mod wine_tests;
 mod wnd;

@@ -211,16 +211,69 @@ pub fn CreateDIBSection(
     gdi32::lock().new_bitmap_handle(bitmap).0
 }
 
+/// Whether a ternary raster operation reads the source. Wine: dlls/win32u/bitblt.c
+/// rop_uses_src.
+pub(crate) fn rop_uses_src(rop: u32) -> bool {
+    rop.wrapping_shr(2) & 0x33_0000 != rop & 0x33_0000
+}
+
+/// PatBlt. Wine: dlls/win32u/bitblt.c NtGdiPatBlt: a rop that reads the source is FALSE, an
+/// unknown DC FALSE; the rectangle (a negative width or height extends left or up) is clipped
+/// to the bitmap. BLACKNESS, WHITENESS and DSTINVERT are drawn into a 32-bit top-down bitmap
+/// (device units: the mapping mode isn't applied); the rops that use the brush, and other
+/// bitmaps, draw nothing (faked: DCs have no brush here). Issues 1000 and 1015.
 #[win32_derive::dllexport]
-pub fn PatBlt(
-    _ctx: &mut Context,
-    _hdc: HDC,
-    _x: i32,
-    _y: i32,
-    _w: i32,
-    _h: i32,
-    _rop: u32,
-) -> bool {
+pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool {
+    const BLACKNESS: u32 = 0x0000_0042;
+    const WHITENESS: u32 = 0x00ff_0062;
+    const DSTINVERT: u32 = 0x0055_0009;
+    if rop_uses_src(rop) {
+        return false;
+    }
+    let Some(bmp) = gdi32::lock().dcs.get(hdc).map(|dc| dc.bitmap.1.clone()) else {
+        return false;
+    };
+    if !matches!(rop, BLACKNESS | WHITENESS | DSTINVERT) || !bmp.is_simple() {
+        crate::faked::faked!(
+            "gdi32",
+            "PatBlt with the brush, or into a bitmap that isn't 32-bit top-down: nothing drawn"
+        );
+        return true;
+    }
+    // The rectangle, normalised and clipped to the bitmap.
+    let (x0, x1) = (i64::from(x), i64::from(x).saturating_add(i64::from(w)));
+    let (y0, y1) = (i64::from(y), i64::from(y).saturating_add(i64::from(h)));
+    let (bw, bh) = (i64::from(bmp.width), i64::from(bmp.height));
+    let (left, right) = (x0.min(x1).clamp(0, bw), x0.max(x1).clamp(0, bw));
+    let (top, bottom) = (y0.min(y1).clamp(0, bh), y0.max(y1).clamp(0, bh));
+    let stride = usize::try_from(bmp.stride()).unwrap_or(0);
+    let Some(pixels) = crate::guest::bytes_mut(&mut ctx.memory, bmp.pixels, bmp.pixels_len())
+    else {
+        return true;
+    };
+    // A DIB section's whole 32-bit value is set or inverted (B, G, R, X); a host surface's
+    // R, G, B with its alpha kept opaque.
+    let all4 = bmp.bgrx;
+    for row in top..bottom {
+        let at = usize::try_from(row).unwrap_or(0).saturating_mul(stride);
+        let (l, r) = (
+            usize::try_from(left).unwrap_or(0).saturating_mul(4),
+            usize::try_from(right).unwrap_or(0).saturating_mul(4),
+        );
+        let Some(line) = pixels.get_mut(at.saturating_add(l)..at.saturating_add(r)) else {
+            continue;
+        };
+        for px in line.chunks_exact_mut(4) {
+            for (i, b) in px.iter_mut().enumerate() {
+                *b = match (i == 3 && !all4, rop) {
+                    (true, _) => 0xff,
+                    (false, BLACKNESS) => 0,
+                    (false, WHITENESS) => 0xff,
+                    _ => !*b,
+                };
+            }
+        }
+    }
     true
 }
 

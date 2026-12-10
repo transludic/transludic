@@ -422,18 +422,41 @@ pub(crate) fn default_palette() -> HGDIOBJ {
     HGDIOBJ::from_raw(raw)
 }
 
-/// LOGPALETTE: palVersion (0x300), palNumEntries, then the entries.
+/// The PALETTEENTRYs at `addr`, `n` of them; None when they aren't guest memory.
+fn guest_entries(ctx: &Context, addr: u32, n: u32) -> Option<Vec<u32>> {
+    let len = usize::try_from(n).ok()?.checked_mul(4)?;
+    let b = crate::guest::user_bytes(&ctx.memory, addr, len)?;
+    Some(
+        b.chunks_exact(4)
+            .filter_map(|c| <[u8; 4]>::try_from(c).ok())
+            .map(u32::from_le_bytes)
+            .collect(),
+    )
+}
+
+/// LOGPALETTE: palVersion (0x300), palNumEntries, then the entries. Wine: dlls/gdi32/objects.c
+/// CreatePalette (NULL is NULL) and dlls/win32u/palette.c NtGdiCreatePaletteInternal. An
+/// unreadable LOGPALETTE fails (issue 1008: it was read unchecked).
 #[win32_derive::dllexport]
 pub fn CreatePalette(ctx: &mut Context, plpal: u32) -> HGDIOBJ {
-    let n = ctx.memory.read::<u16>(plpal + 2) as u32;
-    let entries = (0..n)
-        .map(|i| ctx.memory.read::<u32>(plpal + 4 + i * 4))
-        .collect();
+    if plpal == 0 {
+        return HGDIOBJ::null();
+    }
+    let entries = crate::guest::user_bytes(&ctx.memory, plpal, 4)
+        .and_then(|h| h.get(2..4))
+        .and_then(|n| <[u8; 2]>::try_from(n).ok())
+        .map(|n| u32::from(u16::from_le_bytes(n)))
+        .and_then(|n| guest_entries(ctx, plpal.checked_add(4)?, n));
+    let Some(entries) = entries else {
+        crate::guest::bad_pointer("CreatePalette", plpal);
+        return HGDIOBJ::null();
+    };
     gdi32::lock().objects.add(Object::Palette(entries))
 }
 
-/// Entries `iStart..iStart + cEntries` into `pPalEntries`; with a null buffer, how many the
-/// palette has. 0 on failure.
+/// Wine: dlls/win32u/palette.c get_palette_entries: a count of 0 is the palette's size
+/// (whatever the buffer); else the count clipped to the palette, copied when there's a buffer
+/// (none from a start past the end). Issue 1008: the arithmetic was unchecked.
 #[win32_derive::dllexport]
 pub fn GetPaletteEntries(
     ctx: &mut Context,
@@ -446,18 +469,30 @@ pub fn GetPaletteEntries(
     let Some(Object::Palette(entries)) = state.objects.get(hpal) else {
         return 0;
     };
+    let n = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    if cEntries == 0 {
+        return n;
+    }
+    let count = cEntries.min(n.saturating_sub(iStart));
     if pPalEntries == 0 {
-        return entries.len() as u32;
+        return count;
     }
-    let got = entries.iter().skip(iStart as usize).take(cEntries as usize);
-    let mut n = 0;
-    for (i, e) in got.enumerate() {
-        ctx.memory.write::<u32>(pPalEntries + i as u32 * 4, *e);
-        n += 1;
+    let out: Vec<u8> = entries
+        .iter()
+        .skip(iStart as usize)
+        .take(count as usize)
+        .flat_map(|e| e.to_le_bytes())
+        .collect();
+    drop(state);
+    if !crate::guest::write_user(&mut ctx.memory, pPalEntries, &out) {
+        crate::guest::bad_pointer("GetPaletteEntries", pPalEntries);
+        return 0;
     }
-    n
+    count
 }
 
+/// Wine: dlls/win32u/palette.c set_palette_entries: the default palette is 0, a start past the
+/// end 0, the count clipped to the palette.
 #[win32_derive::dllexport]
 pub fn SetPaletteEntries(
     ctx: &mut Context,
@@ -466,37 +501,64 @@ pub fn SetPaletteEntries(
     cEntries: u32,
     pPalEntries: u32,
 ) -> u32 {
+    if hpal == default_palette() {
+        return 0;
+    }
+    let n = match gdi32::lock().objects.get(hpal) {
+        Some(Object::Palette(entries)) => u32::try_from(entries.len()).unwrap_or(u32::MAX),
+        _ => return 0,
+    };
+    if iStart >= n {
+        return 0;
+    }
+    let count = cEntries.min(n.saturating_sub(iStart));
+    let Some(new) = guest_entries(ctx, pPalEntries, count) else {
+        crate::guest::bad_pointer("SetPaletteEntries", pPalEntries);
+        return 0;
+    };
     let mut state = gdi32::lock();
     let Some(Object::Palette(entries)) = state.objects.get_mut(hpal) else {
         return 0;
     };
-    let mut n = 0;
-    for i in 0..cEntries {
-        let Some(e) = entries.get_mut((iStart + i) as usize) else {
-            break;
-        };
-        *e = ctx.memory.read::<u32>(pPalEntries + i * 4);
-        n += 1;
+    for (e, v) in entries.iter_mut().skip(iStart as usize).zip(new) {
+        *e = v;
     }
-    n
+    count
 }
 
-/// The DC's previous palette (the default palette at first), or null if `hpal` isn't one.
+/// The DC's previous palette (the default palette at first), or null if `hpal` isn't one or
+/// `hdc` isn't a DC. Wine: dlls/win32u/palette.c NtUserSelectPalette (issue 1003: an unknown
+/// DC took an entry; the entries outlived their DCs).
 #[win32_derive::dllexport]
 pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: bool) -> HGDIOBJ {
-    if !matches!(gdi32::lock().objects.get(hpal), Some(Object::Palette(_))) {
-        return HGDIOBJ::null();
+    {
+        let gdi = gdi32::lock();
+        if !matches!(gdi.objects.get(hpal), Some(Object::Palette(_))) || gdi.dcs.get(hdc).is_none()
+        {
+            return HGDIOBJ::null();
+        }
     }
     let default = default_palette();
-    let mut selected = SELECTED_PALETTES.lock().unwrap();
-    let prev = match selected.iter_mut().find(|(dc, _)| *dc == hdc) {
-        Some((_, p)) => std::mem::replace(p, hpal),
-        None => {
-            selected.push((hdc, hpal));
-            default
-        }
+    let mut selected = SELECTED_PALETTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prev = match selected.iter().position(|(dc, _)| *dc == hdc) {
+        Some(i) => selected.swap_remove(i).1,
+        None => default,
     };
+    // (The default palette needs no entry: it is what a DC without one has.)
+    if hpal != default {
+        selected.push((hdc, hpal));
+    }
     prev
+}
+
+/// DC `hdc` is gone (DeleteDC, ReleaseDC): its palette is no longer selected.
+pub(crate) fn forget_dc_palette(hdc: HDC) {
+    SELECTED_PALETTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(dc, _)| *dc != hdc);
 }
 
 /// How many entries of the selected palette changed the system palette: none (the screen's

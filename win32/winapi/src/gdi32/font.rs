@@ -584,7 +584,9 @@ fn pitch_and_family(f: &ttf_parser::Face) -> (bool, u8) {
 /// AddFontToList (every face of a collection; a .fon's bitmap faces).
 pub fn add_font_file(path: &str, data: Vec<u8>, private: bool) -> u32 {
     {
-        // The same file again: its faces' reference counts go up.
+        // The same file again: its faces' reference counts go up, and the count is the faces
+        // it added the first time (Wine: each FNT of a .fon is a face; issue 1010: a .fon's
+        // name-weight-slant groups were counted instead, 1 where the first add said 3).
         let mut list = added();
         let mut n = 0u32;
         for a in list
@@ -592,7 +594,8 @@ pub fn add_font_file(path: &str, data: Vec<u8>, private: bool) -> u32 {
             .filter(|a| a.path.eq_ignore_ascii_case(path))
         {
             a.refcount = a.refcount.saturating_add(1);
-            n = n.saturating_add(1);
+            let faces = u32::try_from(a.strikes.len()).unwrap_or(u32::MAX).max(1);
+            n = n.saturating_add(faces);
         }
         if n != 0 {
             return n;
@@ -1585,7 +1588,7 @@ impl Realized {
     }
 
     /// `face` realised for `lf`, with its metrics `m`.
-    fn with_face(
+    pub(crate) fn with_face(
         lf: &LogFont,
         face: &'static Face,
         fake_bold: bool,

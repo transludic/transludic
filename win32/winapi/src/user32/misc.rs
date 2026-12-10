@@ -129,7 +129,7 @@ pub(super) fn due_timers(
     let mut out = Vec::new();
     for t in timers.iter_mut() {
         if now.wrapping_sub(t.due) as i32 >= 0 && !queued(t.hwnd, t.id) {
-            t.due = now.wrapping_add(t.elapse.max(10));
+            t.due = now.wrapping_add(t.elapse);
             out.push((t.hwnd, t.id, t.proc_, now));
         }
     }
@@ -146,6 +146,14 @@ pub(super) fn next_timer_in() -> Option<u32> {
         .iter()
         .map(|t| (t.due.wrapping_sub(now) as i32).max(0) as u32)
         .min()
+}
+
+/// Drop every timer of window `hwnd` (DestroyWindow).
+pub(super) fn kill_window_timers(hwnd: u32) {
+    TIMERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|t| t.hwnd != hwnd);
 }
 
 #[win32_derive::dllexport]
@@ -298,15 +306,20 @@ pub fn SetTimer(
     } else {
         nIDEvent
     };
+    // Wine: dlls/win32u/message.c NtUserSetTimer: the elapse is clamped to
+    // USER_TIMER_MINIMUM..=USER_TIMER_MAXIMUM (issue 1018: INFINITE wrapped the due time to
+    // the past, and the timer fired at every look); the result is the timer's id (the
+    // server's reply), TRUE if that is 0.
+    let elapse = uElapse.clamp(0xa, 0x7fff_ffff);
     timers.retain(|t| !(t.hwnd == hwnd && t.id == id));
     timers.push(UserTimer {
         hwnd,
         id,
-        elapse: uElapse,
+        elapse,
         proc_: lpTimerFunc.addr,
-        due: now_ms().wrapping_add(uElapse.max(10)),
+        due: now_ms().wrapping_add(elapse),
     });
-    if hwnd == 0 { id } else { 1 }
+    if id == 0 { 1 } else { id }
 }
 
 /// Documented maximum output of wsprintf, including the nul.
@@ -883,7 +896,10 @@ pub fn DefMDIChildProcA(
     wParam: u32,
     lParam: u32,
 ) -> u32 {
-    DefWindowProcW(ctx, hWnd, msg, wParam, lParam)
+    // Wine: dlls/user32/mdi.c DefMDIChildProcA ends in DefWindowProcA: an ANSI child's text
+    // messages are ANSI (issue 1016: it went to DefWindowProcW, WM_GETTEXT wrote UTF-16 into
+    // an ANSI buffer).
+    super::DefWindowProcA(ctx, hWnd, msg, wParam, lParam)
 }
 
 #[win32_derive::dllexport]

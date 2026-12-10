@@ -1172,6 +1172,23 @@ pub fn SetWindowPos(
         crate::kernel32::set_last_error(1400);
         return false;
     }
+    // Wine: dlls/win32u/window.c set_window_pos: SWP_SHOWWINDOW sets WS_VISIBLE (the window
+    // exposed), SWP_HIDEWINDOW clears it, with or without a move or size (issue 1025: both
+    // were ignored). SWP_NOACTIVATE shows without activating.
+    const SWP_NOZORDER: u32 = 0x4;
+    const SWP_NOACTIVATE: u32 = 0x10;
+    const SWP_SHOWWINDOW: u32 = 0x40;
+    const SWP_HIDEWINDOW: u32 = 0x80;
+    if uFlags & SWP_SHOWWINDOW != 0 {
+        let cmd = if uFlags & SWP_NOACTIVATE != 0 { 8 } else { 5 }; // SW_SHOWNA, SW_SHOW
+        super::set_visible(hWnd, cmd);
+        super::take_host_window(ctx, hWnd.to_raw());
+    } else if uFlags & SWP_HIDEWINDOW != 0 {
+        super::set_visible(hWnd, 0); // SW_HIDE
+    }
+    if uFlags & SWP_NOZORDER == 0 && _hWndInsertAfter != 0 {
+        crate::faked::faked!("user32", "SetWindowPos: the z-order isn't kept");
+    }
     if uFlags & (SWP_NOSIZE | SWP_NOMOVE) == SWP_NOSIZE | SWP_NOMOVE {
         return true;
     }

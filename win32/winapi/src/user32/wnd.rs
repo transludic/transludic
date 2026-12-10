@@ -258,6 +258,19 @@ fn class_extra_len(n: u32) -> usize {
     n.min(0x1000) as usize
 }
 
+/// cbWndExtra's bytes for a new window, at most 4 KB as cbClsExtra's (issue 1027: a huge
+/// cbWndExtra, from RegisterClass or SetClassLong(GCL_CBWNDEXTRA), asked for a Vec that size
+/// at each CreateWindowEx; Wine allocates any size, so a larger one is faked).
+fn window_extra_len(n: i32) -> usize {
+    if n > 0x1000 {
+        crate::faked::faked!(
+            "user32",
+            "CreateWindowEx: cbWndExtra above 4 KB is cut to 4 KB"
+        );
+    }
+    n.clamp(0, 0x1000) as usize
+}
+
 fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     // WNDCLASSEX: cbSize style lpfnWndProc cbClsExtra cbWndExtra hInstance hIcon hCursor
     // hbrBackground lpszMenuName lpszClassName hIconSm
@@ -440,7 +453,7 @@ pub fn create_window_ex(
     let (wndproc, wnd_extra, unicode) = {
         let ws = state().windows.borrow();
         let c = ws.classes.iter().find(|c| c.atom == atom).unwrap();
-        (c.wndproc, c.wnd_extra.max(0) as usize, c.unicode)
+        (c.wndproc, window_extra_len(c.wnd_extra), c.unicode)
     };
     let title = if name == 0 {
         String::new()
@@ -520,6 +533,7 @@ pub fn create_window_ex(
     if !ok {
         log::warn!("CreateWindowEx: creation refused by the window procedure");
         state().windows.borrow_mut().windows.remove(&hwnd);
+        host_window_gone(ctx, hwnd);
         return Some(HWND::null());
     }
     send_message(
@@ -568,6 +582,10 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     ws.texts.remove(&hwnd);
     drop(ws);
     super::paint::forget(hwnd);
+    // Its timers go too (Wine: server/queue.c queue_cleanup_window frees the window's timers;
+    // issue 1017: they kept firing for the dead window).
+    super::misc::kill_window_timers(hwnd);
+    host_window_gone(ctx, hwnd);
     true
 }
 
@@ -1261,7 +1279,39 @@ fn note_legacy_host(hwnd: u32, what: &str) {
 
 fn legacy_host_window() -> Option<u32> {
     let hwnd = state().window.borrow().as_ref()?.borrow().hwnd.to_raw();
-    (!state().windows.borrow().windows.contains_key(&hwnd)).then_some(hwnd)
+    // Only the host window made without a table window (window.rs: handle 1) is one: a table
+    // window's handle the host kept after the window was destroyed or refused its creation
+    // names nothing (issue 1023: IsWindow, PostMessage and the rest took it for the host).
+    (hwnd == LEGACY_HOST_HWND && !state().windows.borrow().windows.contains_key(&hwnd))
+        .then_some(hwnd)
+}
+
+/// The handle of a host window made without a table window (window.rs create_window and
+/// create_host_window). Table windows' handles start above DESKTOP_HWND.
+pub(crate) const LEGACY_HOST_HWND: u32 = 1;
+
+/// Window `hwnd` is gone: if the host window showed it, another shown top-level window takes
+/// the host (as when a window is hidden and another is shown); with none, the host keeps the
+/// dead handle, which names nothing (issue 1023).
+fn host_window_gone(ctx: &mut Context, hwnd: u32) {
+    let shows = state()
+        .window
+        .borrow()
+        .as_ref()
+        .is_some_and(|w| w.borrow().hwnd.to_raw() == hwnd);
+    if !shows {
+        return;
+    }
+    let next = state()
+        .windows
+        .borrow()
+        .windows
+        .iter()
+        .find(|(_, w)| w.visible && w.style & WS_CHILD == 0)
+        .map(|(&h, _)| h);
+    if let Some(next) = next {
+        take_host_window(ctx, next);
+    }
 }
 
 /// A handle naming a window of the program: one of `windows`, or the legacy host window.
@@ -1609,6 +1659,12 @@ fn client_offset(hwnd: u32) -> Option<(i32, i32)> {
     let (mut x, mut y) = (0i32, 0i32);
     let mut h = hwnd;
     for _ in 0..64 {
+        // A child of the legacy host or the desktop (neither is in the window table): their
+        // client areas are at the screen origin, so the walk ends there (issue 1026: it failed
+        // with ERROR_INVALID_WINDOW_HANDLE).
+        if h != hwnd && (h == 0 || h == super::DESKTOP_HWND || legacy_host_window() == Some(h)) {
+            break;
+        }
         let (style, parent, rect) =
             with_window(HWND::from_raw(h), |w| (w.style, w.parent, w.rect))?;
         if style & WS_CHILD == 0 {

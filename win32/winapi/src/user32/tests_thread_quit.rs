@@ -35,6 +35,9 @@ fn worker_post_quit_message_is_the_workers() {
             crate::kernel32::init_state(0, 0..0);
             crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
             let ctx = &mut ctx;
+            // (Threads 2..=WORKER exist, as if CreateThread had made them: PostThreadMessage
+            // refuses an id that isn't a thread.)
+            crate::kernel32::lock().next_thread_id = WORKER + 1;
 
             ctx.thread_id = WORKER;
             PostQuitMessage(ctx, 3);

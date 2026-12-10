@@ -231,6 +231,10 @@ pub(crate) fn stock_font(state: &mut State, i: u32) -> HGDIOBJ {
             .objects
             .add(Object::Font(Box::new(stock_logfont(i))))
             .to_raw();
+        // A system object however it is reached (GetStockObject, or a DC's default font that
+        // SelectObject or GetCurrentObject hands back): DeleteObject keeps it (Wine:
+        // dlls/win32u/gdiobj.c make_gdi_object_system; issue 0999).
+        super::make_stock(HGDIOBJ::from_raw(*slot));
     }
     HGDIOBJ::from_raw(*slot)
 }
@@ -3025,7 +3029,9 @@ fn enum_entry(
         ..Default::default()
     };
     lf.charset = charset;
-    let r = Realized::new(&lf);
+    // The enumerated face itself, not the one find_face would pick for its family (issue 1009:
+    // a family's bold or italic face was enumerated with the regular face's metrics).
+    let r = Realized::with_face(&lf, face, false, false, font::metrics(face));
     let big = &r.tm;
     let cell_height = big.height;
     let mut tm = big.clone();
@@ -3111,10 +3117,15 @@ fn bitmap_enum_entry(
 ) -> EnumEntry {
     let lf = LogFont {
         height: s.height,
+        weight: face.weight as i32,
+        italic: face.italic as u8,
         face_name: face.family.to_string(),
         ..Default::default()
     };
-    let mut tm = Realized::new(&lf).tm.clone();
+    // This face's strike, not the family's regular face's (issue 1009).
+    let mut tm = Realized::with_face(&lf, face, false, false, font::metrics(face))
+        .tm
+        .clone();
     tm.charset = charset;
     let bold = tm.weight > font::FW_NORMAL as i32;
     let name: Vec<u16> = subst.unwrap_or(family).encode_utf16().collect();
@@ -3146,6 +3157,10 @@ fn bitmap_enum_entry(
         font_type: RASTER_FONTTYPE,
     }
 }
+
+#[cfg(test)]
+#[path = "tests_enum_faces.rs"]
+mod tests_enum_faces;
 
 fn wide_field(s: &str, chars: usize) -> Vec<u8> {
     let mut v: Vec<u8> = s
