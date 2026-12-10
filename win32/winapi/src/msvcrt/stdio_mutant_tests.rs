@@ -25,10 +25,28 @@ const SH_DENYNO: i32 = 0x40;
 /// struct FILE in 32-bit code: _ptr, _cnt, _base, then _flag at 12 and _file at 16; 32 bytes.
 const FILE_SIZE: u32 = 32;
 
-fn in_temp_dir(name: &str) {
+/// A scratch directory made the current one, removed when the guard drops (each test runs in a
+/// process of its own, so the current directory is the test's alone).
+struct TempDir(std::path::PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[must_use]
+fn in_temp_dir(name: &str) -> TempDir {
     let dir = std::env::temp_dir().join(format!("mutants-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::env::set_current_dir(&dir).unwrap();
+    // _getcwd's cases need the guest's name for it to fit in 260 bytes.
+    assert!(
+        dir.as_os_str().len() < 200,
+        "TMPDIR too long for these tests: {}",
+        dir.display()
+    );
+    TempDir(dir)
 }
 
 /// The FILE's _flag and _file, read where a program's macros read them.
@@ -70,7 +88,7 @@ fn file_fields_where_programs_read_them() {
     in_own_process(
         concat!(module_path!(), "::file_fields_where_programs_read_them"),
         || {
-            in_temp_dir("fields");
+            let _dir = in_temp_dir("fields");
             let mut ctx = ctx();
             let iob = __iob_func(&mut ctx);
             for i in 0..3u32 {
@@ -134,7 +152,7 @@ fn file_fields_where_programs_read_them() {
 #[test]
 fn error_and_eof_flags() {
     in_own_process(concat!(module_path!(), "::error_and_eof_flags"), || {
-        in_temp_dir("flags");
+        let _dir = in_temp_dir("flags");
         let mut ctx = ctx();
         write_file("m1.txt", b"hello world");
         let f = open_stream(&mut ctx, "m1.txt", "r");
@@ -198,7 +216,7 @@ fn ungetc_and_seek_direction() {
     in_own_process(
         concat!(module_path!(), "::ungetc_and_seek_direction"),
         || {
-            in_temp_dir("unget");
+            let _dir = in_temp_dir("unget");
             let mut ctx = ctx();
             write_file("m1.txt", b"hello world");
             let f = open_stream(&mut ctx, "m1.txt", "r+");
@@ -236,7 +254,7 @@ fn ungetc_and_seek_direction() {
 #[test]
 fn fmode_binary_and_t() {
     in_own_process(concat!(module_path!(), "::fmode_binary_and_t"), || {
-        in_temp_dir("fmode");
+        let _dir = in_temp_dir("fmode");
         let mut ctx = ctx();
         write_file("m3.txt", b"a\r\nb");
         let fmode = __p__fmode(&mut ctx);
@@ -257,7 +275,7 @@ fn fmode_binary_and_t() {
 #[test]
 fn lowio_error_paths() {
     in_own_process(concat!(module_path!(), "::lowio_error_paths"), || {
-        in_temp_dir("lowio");
+        let _dir = in_temp_dir("lowio");
         let mut ctx = ctx();
         write_file("m1.txt", b"hello world");
         write_file("m3.txt", b"a\r\nb");
@@ -311,7 +329,7 @@ fn open_osfhandle_binary_not_append() {
     in_own_process(
         concat!(module_path!(), "::open_osfhandle_binary_not_append"),
         || {
-            in_temp_dir("osf");
+            let _dir = in_temp_dir("osf");
             let mut ctx = ctx();
             write_file("m4.txt", b"hello world");
             let name = put(&mut ctx, A, b"m4.txt");
@@ -346,7 +364,7 @@ fn getcwd_terminates_and_sizes() {
     in_own_process(
         concat!(module_path!(), "::getcwd_terminates_and_sizes"),
         || {
-            in_temp_dir("getcwd");
+            let _dir = in_temp_dir("getcwd");
             let mut ctx = ctx();
             ctx.memory[E..][..300].fill(b'x');
             let p = _getcwd(&mut ctx, E, 260);

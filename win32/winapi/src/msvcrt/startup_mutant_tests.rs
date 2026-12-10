@@ -6,7 +6,7 @@
 
 use super::tests::{ctx, wine_in};
 use super::*;
-use crate::test_util::{CALLBACK_C, ON_CALLBACK, in_own_process};
+use crate::test_util::{CALLBACK_0, CALLBACK_C, ON_CALLBACK, in_own_process};
 
 const PROBE: &str = include_str!("probes/msvcrt_mutants_stdio.wine.txt");
 
@@ -64,31 +64,47 @@ fn system_null() {
 }
 
 /// atexit returns 0 and _onexit its function; both handlers run at exit (_cexit runs the
-/// table): Wine printed both handlers' lines after "main done".
+/// table), the last registered first: Wine printed _onexit's handler, then atexit's, after
+/// "main done". (CALLBACK_0, a stdcall callback of no arguments, returns as a cdecl one of no
+/// arguments does: it pops only its return address.)
 #[test]
-fn atexit_and_onexit_handlers_run() {
+fn atexit_and_onexit_handlers_run_last_first() {
     in_own_process(
-        concat!(module_path!(), "::atexit_and_onexit_handlers_run"),
+        concat!(
+            module_path!(),
+            "::atexit_and_onexit_handlers_run_last_first"
+        ),
         || {
             let mut ctx = ctx();
-            wine(&format!("atexit={}", atexit(&mut ctx, CALLBACK_C)));
+            wine(&format!("atexit={}", atexit(&mut ctx, CALLBACK_0)));
             wine(&format!(
                 "_onexit==func={}",
                 (_onexit(&mut ctx, CALLBACK_C) == CALLBACK_C) as i32
             ));
-            let ran = std::rc::Rc::new(std::cell::Cell::new(0));
-            let r = ran.clone();
+            let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let o = order.clone();
             ON_CALLBACK.with(|c| {
                 *c.borrow_mut() = Some(Box::new(move |_ctx, addr, _args| {
-                    if addr == CALLBACK_C {
-                        r.set(r.get() + 1);
-                    }
+                    o.borrow_mut().push(addr);
                 }))
             });
             _cexit(&mut ctx);
-            wine("onexit handler 2 ran");
-            wine("atexit handler 1 ran");
-            assert_eq!(ran.get(), 2, "both handlers ran at exit");
+            let names: Vec<&str> = order
+                .borrow()
+                .iter()
+                .map(|&a| match a {
+                    CALLBACK_C => "onexit handler 2 ran",
+                    CALLBACK_0 => "atexit handler 1 ran",
+                    _ => "?",
+                })
+                .collect();
+            // The probe's last lines, in the order the handlers printed them.
+            let wine_order: Vec<&str> = PROBE
+                .lines()
+                .skip_while(|l| *l != "main done")
+                .skip(1)
+                .collect();
+            assert_eq!(names, wine_order);
         },
     );
 }

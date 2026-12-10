@@ -145,6 +145,9 @@ fn ldexp_nextafter_matherr() {
             wine(&format!("{line} matherr type={}", seen.get().0));
         }
         __setusermatherr(&mut ctx, 0);
+        // _cabs is sqrt(x * x + y * y), as Wine's: 3e200, 4e200 overflows to an infinity there too.
+        let d = _cabs(&mut ctx, 3e200, 4e200);
+        wine(&format!("_cabs(3e200,4e200)={:016x}", d.to_bits()));
     });
 }
 
