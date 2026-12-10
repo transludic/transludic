@@ -456,9 +456,37 @@ pub fn ordinal116(ctx: &mut Context) -> i32 {
     WSACleanup(ctx)
 }
 
+/// connect (ordinal 4).
+// provenance: wine-informed dlls/ws2_32/socket.c connect
+// Wine: dlls/ws2_32/ws2_32.spec (ordinal 4 is connect)
+#[win32_derive::dllexport]
+pub fn ordinal4(ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
+    connect(ctx, s, name, namelen)
+}
+
 // Hitman: Blood Money's imports (its online features; WSAStartup failing keeps them off).
+/// WSASocketA: as WSASocketW (Wine converts the protocol info and calls it).
+// provenance: wine-informed dlls/ws2_32/socket.c WSASocketA
+// Wine: dlls/ws2_32/socket.c WSASocketA
 #[win32_derive::dllexport]
 pub fn WSASocketA(
+    ctx: &mut Context,
+    af: i32,
+    ty: i32,
+    protocol: i32,
+    lpProtocolInfo: u32,
+    g: u32,
+    dwFlags: u32,
+) -> i32 {
+    WSASocketW(ctx, af, ty, protocol, lpProtocolInfo, g, dwFlags)
+}
+
+/// WSASocketW: WSAStartup never succeeded, so INVALID_SOCKET with WSANOTINITIALISED, before
+/// any argument is looked at (as socket).
+// provenance: wine-informed dlls/ws2_32/socket.c WSASocketW
+// Wine: dlls/ws2_32/socket.c WSASocketW (num_startup 0: WSANOTINITIALISED, -1)
+#[win32_derive::dllexport]
+pub fn WSASocketW(
     _ctx: &mut Context,
     af: i32,
     ty: i32,
@@ -467,7 +495,47 @@ pub fn WSASocketA(
     g: u32,
     dwFlags: u32,
 ) -> i32 {
-    FAIL
+    fail_with(WSANOTINITIALISED)
+}
+
+/// WSASend: no socket exists, so SOCKET_ERROR with WSAENOTSOCK (checked first, before the
+/// NULL byte count's WSAEFAULT); nothing is written.
+// provenance: wine-informed dlls/ws2_32/socket.c WSASend
+// Wine: dlls/ws2_32/socket.c WSASend -> WS2_sendto (is_valid_socket fails: WSAENOTSOCK)
+#[win32_derive::dllexport]
+pub fn WSASend(
+    _ctx: &mut Context,
+    s: u32,
+    lpBuffers: u32,
+    dwBufferCount: u32,
+    lpNumberOfBytesSent: u32,
+    dwFlags: u32,
+    lpOverlapped: u32,
+    lpCompletionRoutine: u32,
+) -> i32 {
+    not_a_socket()
+}
+
+/// WSARecv: no buffers is WSAEINVAL, checked before the socket; otherwise the socket isn't
+/// one: SOCKET_ERROR with WSAENOTSOCK, nothing written.
+// provenance: wine-informed dlls/ws2_32/socket.c WSARecv
+// Wine: dlls/ws2_32/socket.c WSARecv (dwBufferCount 0: WSAEINVAL) -> WS2_recv_base (the
+// device call on a handle that isn't a socket: STATUS_INVALID_HANDLE, mapped to WSAENOTSOCK)
+#[win32_derive::dllexport]
+pub fn WSARecv(
+    _ctx: &mut Context,
+    s: u32,
+    lpBuffers: u32,
+    dwBufferCount: u32,
+    lpNumberOfBytesRecvd: u32,
+    lpFlags: u32,
+    lpOverlapped: u32,
+    lpCompletionRoutine: u32,
+) -> i32 {
+    if dwBufferCount == 0 {
+        return fail_with(WSAEINVAL);
+    }
+    not_a_socket()
 }
 #[win32_derive::dllexport]
 pub fn WSACreateEvent(_ctx: &mut Context) -> u32 {
@@ -700,6 +768,10 @@ pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> i32 {
 #[cfg(test)]
 #[path = "ws2_32_tests.rs"]
 mod wine_tests;
+
+#[cfg(test)]
+#[path = "ws2_32_wsa_tests.rs"]
+mod wsa_tests;
 
 #[cfg(test)]
 mod edge_tests {
