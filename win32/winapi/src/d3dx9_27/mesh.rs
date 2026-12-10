@@ -389,6 +389,33 @@ fn mesh(this: u32) -> Option<Mesh> {
     meshes().0.get(&this).cloned()
 }
 
+/// A mesh for a call that reads all its vertices or faces into host tables. D3DXCreateMesh
+/// wraps numvertices * vertex size and numfaces * 3 * index size to 32 bits, as Microsoft's
+/// d3dx9_27 and Wine do (tools/wineprobe/d3dx9_mesh_wrap.ms-d3dx9_27.txt: 0x40000001 vertices
+/// of 4 bytes make a 4-byte buffer, S_OK); such a mesh's buffers hold fewer elements than
+/// it claims, which Microsoft's code would read past. Refused here (E_OUTOFMEMORY) rather
+/// than tables of billions of entries (issue 984).
+fn sized_mesh(this: u32) -> Result<Mesh, u32> {
+    let m = mesh(this).ok_or(D3DERR_INVALIDCALL)?;
+    let isize: u64 = if m.options & D3DXMESH_32BIT != 0 {
+        4
+    } else {
+        2
+    };
+    let vbytes = u64::from(m.numvertices).saturating_mul(u64::from(m.vsize));
+    let ibytes = u64::from(m.numfaces)
+        .saturating_mul(3)
+        .saturating_mul(isize);
+    if vbytes > u64::from(u32::MAX) || ibytes > u64::from(u32::MAX) {
+        crate::faked::faked!(
+            "d3dx9",
+            "ID3DXMesh: a mesh whose vertex/index counts wrapped its buffer sizes refuses whole-mesh calls (E_OUTOFMEMORY; Microsoft reads past its buffers)"
+        );
+        return Err(E_OUTOFMEMORY);
+    }
+    Ok(m)
+}
+
 fn update(this: u32, f: impl FnOnce(&mut Mesh)) {
     if let Some(m) = meshes().0.get_mut(&this) {
         f(m);
@@ -1189,7 +1216,7 @@ fn clone_mesh(
     decl: &[Elem],
     device: u32,
 ) -> Result<u32, u32> {
-    let m = mesh(this).ok_or(D3DERR_INVALIDCALL)?;
+    let m = sized_mesh(this)?;
     let clone = create_mesh(
         ctx,
         m.numfaces,
@@ -1295,8 +1322,9 @@ fn optimize_inplace(
     face_remap_out: u32,
     vertex_remap_out: u32,
 ) -> u32 {
-    let Some(m) = mesh(this) else {
-        return D3DERR_INVALIDCALL;
+    let m = match sized_mesh(this) {
+        Ok(m) => m,
+        Err(hr) => return hr,
     };
     if flags == 0 {
         return D3DERR_INVALIDCALL;
@@ -1554,8 +1582,9 @@ fn optimize_inplace(
 /// by angle, into the mesh's NORMAL 0 element.
 // Wine: dlls/d3dx9_36/mesh.c D3DXComputeTangentFrameEx
 fn compute_normals(ctx: &mut Context, this: u32, adjacency: u32) -> u32 {
-    let Some(m) = mesh(this) else {
-        return D3DERR_INVALIDCALL;
+    let m = match sized_mesh(this) {
+        Ok(m) => m,
+        Err(hr) => return hr,
     };
     let live = |d: &Elem| stream(d) != 0xff;
     let decl: Vec<Elem> = m.decl.iter().copied().take_while(live).collect();
@@ -2660,8 +2689,9 @@ pub mod ID3DXMesh {
         adjacency: u32,
     ) -> u32 {
         note("ID3DXMesh::ConvertPointRepsToAdjacency");
-        let Some(m) = mesh(this) else {
-            return D3DERR_INVALIDCALL;
+        let m = match sized_mesh(this) {
+            Ok(m) => m,
+            Err(hr) => return hr,
         };
         if adjacency == 0 {
             return D3DERR_INVALIDCALL;
@@ -2690,8 +2720,9 @@ pub mod ID3DXMesh {
         point_reps: u32,
     ) -> u32 {
         note("ID3DXMesh::ConvertAdjacencyToPointReps");
-        let Some(m) = mesh(this) else {
-            return D3DERR_INVALIDCALL;
+        let m = match sized_mesh(this) {
+            Ok(m) => m,
+            Err(hr) => return hr,
         };
         if adjacency == 0 || point_reps == 0 || m.numfaces == 0 {
             return D3DERR_INVALIDCALL;
@@ -2718,8 +2749,9 @@ pub mod ID3DXMesh {
     #[win32_derive::dllexport]
     pub fn GenerateAdjacency(ctx: &mut Context, this: u32, epsilon: f32, adjacency: u32) -> u32 {
         note("ID3DXMesh::GenerateAdjacency");
-        let Some(m) = mesh(this) else {
-            return D3DERR_INVALIDCALL;
+        let m = match sized_mesh(this) {
+            Ok(m) => m,
+            Err(hr) => return hr,
         };
         if adjacency == 0 {
             return D3DERR_INVALIDCALL;

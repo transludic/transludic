@@ -44,6 +44,8 @@ pub mod mesh;
 #[cfg(test)]
 mod mesh_tests;
 #[cfg(test)]
+mod mesh_wrap_tests;
+#[cfg(test)]
 mod oom_tests;
 mod pixel;
 pub mod pool;
