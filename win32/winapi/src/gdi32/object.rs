@@ -231,7 +231,7 @@ fn take_heap_pixels(h: HGDIOBJ) -> Option<u32> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let i = list.iter().position(|&(b, _)| b == h.to_raw())?;
-    Some(list.swap_remove(i).1)
+    (i < list.len()).then(|| list.swap_remove(i).1)
 }
 
 /// The default bitmap (Wine's stock object STOCK_LAST + 1, DEFAULT_BITMAP: 1x1 monochrome),
