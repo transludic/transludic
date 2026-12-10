@@ -6,7 +6,7 @@ use runtime::{Cont, Context};
 use crate::{
     POINT, Ptr,
     dllexport::win32flags,
-    stub, trace,
+    trace,
     user32::{HACCEL, HWND, Window, char_for_key, message_vkey, state},
 };
 
@@ -1364,24 +1364,110 @@ pub fn PostThreadMessageW(
     PostThreadMessageA(ctx, idThread, Msg, wParam, lParam)
 }
 
-#[win32_derive::dllexport(stub)]
+/// One accelerator of a table (RT_ACCELERATOR's ACCELTABLEENTRY: fFlags, wAnsi, wId, padding;
+/// 0x80 in fFlags marks the last one).
+fn accelerators(ctx: &Context, table: u32) -> Vec<(u16, u16, u16)> {
+    let mut out = Vec::new();
+    let mut at = table;
+    while table != 0 && out.len() < 0x1000 {
+        let Some(b) = crate::guest::bytes(&ctx.memory, at, 8) else { break };
+        let w = |i: usize| b.get(i..i.saturating_add(2)).and_then(|c| c.try_into().ok()).map_or(0, u16::from_le_bytes);
+        let (flags, key, cmd) = (w(0), w(2), w(4));
+        out.push((flags & 0x7f, key, cmd));
+        if flags & 0x80 != 0 {
+            break;
+        }
+        at = at.wrapping_add(8);
+    }
+    out
+}
+
+const FVIRTKEY: u16 = 0x01;
+const FSHIFT: u16 = 0x04;
+const FCONTROL: u16 = 0x08;
+const FALT: u16 = 0x10;
+
+/// TranslateAccelerator: a key message matching an accelerator of the table sends the window
+/// WM_COMMAND (wParam 0x10000 | id) and returns nonzero; anything else returns 0.
+/// The table is LoadAccelerators' resource. Wine: dlls/user32/menu.c TranslateAcceleratorA
+/// (WM_CHAR's character converted from ANSI) and dlls/win32u/menu.c NtUserTranslateAccelerator /
+/// translate_accelerator: the key must equal the entry's; a virtual-key entry needs exactly its
+/// Shift/Ctrl/Alt; a character entry matches WM_CHAR with its Alt state, or WM_KEYDOWN with Alt
+/// held (lParam bit 29) and not an extended key. There's no menu bar here, so no
+/// WM_INITMENU/WM_INITMENUPOPUP is sent and no menu item's state (nor capture or a disabled
+/// window, which Wine checks only for menu commands) holds the command back, reported.
+// provenance: wine-informed dlls/win32u/menu.c translate_accelerator, NtUserTranslateAccelerator
+fn translate_accelerator(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: u32, ansi: bool) -> i32 {
+    let Some(b) = crate::guest::bytes(&ctx.memory, msg, 16) else { return 0 };
+    let d = |i: usize| b.get(i..i.saturating_add(4)).and_then(|c| c.try_into().ok()).map_or(0, u32::from_le_bytes);
+    let (message, mut wparam, lparam) = (d(4), d(8), d(12));
+    const WM_KEYDOWN: u32 = 0x100;
+    const WM_CHAR: u32 = 0x102;
+    const WM_SYSKEYDOWN: u32 = 0x104;
+    const WM_SYSCHAR: u32 = 0x106;
+    if hwnd.is_null() || !matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR) {
+        return 0;
+    }
+    let is_char = matches!(message, WM_CHAR | WM_SYSCHAR);
+    if is_char && ansi {
+        let ch = crate::kernel32::cp1252_to_unicode(wparam as u8);
+        wparam = u32::from(ch) | (wparam & 0xffff_0000);
+    }
+    let down = |ctx: &mut Context, vk: u32| super::GetKeyState(ctx, vk) as u16 & 0x8000 != 0;
+    let mut mask = 0;
+    if down(ctx, 0x11) {
+        mask |= FCONTROL;
+    }
+    if down(ctx, 0x12) {
+        mask |= FALT;
+    }
+    if down(ctx, 0x10) {
+        mask |= FSHIFT;
+    }
+    for (virt, key, cmd) in accelerators(ctx, table) {
+        if wparam != u32::from(key) {
+            continue;
+        }
+        let found = if is_char {
+            virt & FVIRTKEY == 0 && (mask & FALT) == (virt & FALT)
+        } else if virt & FVIRTKEY != 0 {
+            mask == virt & (FSHIFT | FCONTROL | FALT)
+        } else {
+            lparam & 0x0100_0000 == 0 && virt & FALT != 0 && lparam & 0x2000_0000 != 0
+        };
+        if !found {
+            continue;
+        }
+        // (Wine checks capture, a disabled window and the item's state only for a command found
+        // in the window's or system menu; there are no menus here, so it is always sent.)
+        crate::faked::faked!("user32", "TranslateAccelerator: no menu, no WM_INITMENU and no menu item state check");
+        const WM_COMMAND: u32 = 0x111;
+        super::send_message(ctx, hwnd.to_raw(), WM_COMMAND, 0x10000 | u32::from(cmd), 0);
+        return 1;
+    }
+    0
+}
+
+// Wine: dlls/user32/menu.c TranslateAcceleratorA (NtUserTranslateAccelerator)
+#[win32_derive::dllexport]
 pub fn TranslateAcceleratorA(
     ctx: &mut Context,
     hWnd: HWND,
     hAccTable: HACCEL,
     lpMsg: Ptr<MSG>,
 ) -> i32 {
-    TranslateAcceleratorW(ctx, hWnd, hAccTable, lpMsg)
+    translate_accelerator(ctx, hWnd, hAccTable, lpMsg.addr, true)
 }
 
-#[win32_derive::dllexport(stub)]
+// Wine: dlls/win32u/menu.c NtUserTranslateAccelerator
+#[win32_derive::dllexport]
 pub fn TranslateAcceleratorW(
-    _ctx: &mut Context,
-    _hWnd: HWND,
-    _hAccTable: HACCEL,
-    _lpMsg: Ptr<MSG>,
+    ctx: &mut Context,
+    hWnd: HWND,
+    hAccTable: HACCEL,
+    lpMsg: Ptr<MSG>,
 ) -> i32 {
-    stub!(0) // no translation
+    translate_accelerator(ctx, hWnd, hAccTable, lpMsg.addr, false)
 }
 
 #[win32_derive::dllexport]
