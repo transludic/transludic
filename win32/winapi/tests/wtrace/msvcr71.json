@@ -1,0 +1,12 @@
+{
+  "oracle": "wine-12.0-rc1",
+  "driver": "null (headless)",
+  "date": "2026-12-09",
+  "generator": "deusex-web tools/wtrace/wtrace.py oracle",
+  "calls": [
+    {"fn":"msvcr71!strftime","bufs":[{"cmp":true,"fill":"cc","size":27},{"cmp":false,"fill":"cc","init":"5b25632025662c20254a202d20254f3a25523a25555d2000","size":24},{"cmp":false,"fill":"cc","init":"28000000150000000a000000090000000b0000007e000000030000005601000004000000","size":36}],"slots":[["b",0,0],["u","0000001b"],["b",1,0],["b",2,0]],"games":1,"conv":"cdecl","ret":"u32","wine":{"pop":0,"err":null,"ret":0,"out":{"0":"0031322f30392f32362031303a32313a343020cccccccccccccccc"}}},
+    {"fn":"msvcr71!strftime","bufs":[{"cmp":true,"fill":"cc","size":27},{"cmp":false,"fill":"cc","init":"5b25632025662c20254a202d20254f3a25523a25555d2000","size":24},{"cmp":false,"fill":"cc","init":"1c0000002f0000000a000000090000000b0000007e000000030000005601000004000000","size":36}],"slots":[["b",0,0],["u","0000001b"],["b",1,0],["b",2,0]],"games":1,"conv":"cdecl","ret":"u32","wine":{"pop":0,"err":null,"ret":0,"out":{"0":"0031322f30392f32362031303a34373a323820cccccccccccccccc"}}},
+    {"fn":"msvcr71!strftime","bufs":[{"cmp":true,"fill":"cc","size":27},{"cmp":false,"fill":"cc","init":"5b25632025662c20254a202d20254f3a25523a25555d2000","size":24},{"cmp":false,"fill":"cc","init":"0d0000000e0000000b000000090000000b0000007e000000030000005601000004000000","size":36}],"slots":[["b",0,0],["u","0000001b"],["b",1,0],["b",2,0]],"games":1,"conv":"cdecl","ret":"u32","wine":{"pop":0,"err":null,"ret":0,"out":{"0":"0031322f30392f32362031313a31343a313320cccccccccccccccc"}}},
+    {"fn":"msvcr71!strftime","bufs":[{"cmp":true,"fill":"cc","size":27},{"cmp":false,"fill":"cc","init":"5b25632025662c20254a202d20254f3a25523a25555d2000","size":24},{"cmp":false,"fill":"cc","init":"090000000800000002000000090000000b0000007e0000000300000056010000ea070c00","size":36}],"slots":[["b",0,0],["u","0000001b"],["b",1,0],["b",2,0]],"games":1,"conv":"cdecl","ret":"u32","wine":{"pop":0,"err":null,"ret":0,"out":{"0":"0031322f30392f32362030323a30383a303920cccccccccccccccc"}}}
+  ]
+}

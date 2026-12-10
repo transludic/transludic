@@ -337,6 +337,9 @@ pub fn make_current(hglrc: u32) {
     ACTIVE.set(core);
 }
 
+// Wine: dlls/opengl32/wgl.c wglCreateContextAttribsARB (win32u/opengl.c create_context: the
+// DC is checked as wglCreateContext's)
+// provenance: wine-informed dlls/opengl32/wgl.c wglCreateContextAttribsARB
 #[win32_derive::dllexport]
 pub fn wglCreateContextAttribsARB(ctx: &mut Context, hdc: u32, share: u32, attribs: u32) -> u32 {
     let (mut major, mut minor, mut profile, mut flags) = (1, 0, 1, 0);
@@ -359,16 +362,16 @@ pub fn wglCreateContextAttribsARB(ctx: &mut Context, hdc: u32, share: u32, attri
         }
     }
     log::info!("wglCreateContextAttribsARB: {major}.{minor} profile {profile:#x} flags {flags:#x}");
-    create_context(ctx, hdc, major, minor)
+    create_context(ctx, Some(hdc), major, minor)
 }
 
 /// A context of this GL version (wglCreateContextAttribsARB, and SDL_GL_CreateContext in sdl2.rs
 /// with SDL_GL_CONTEXT_MAJOR_VERSION 3 or more): below 3.0 opengl32's GL 1.x context, else the
 /// core profile on the same renderer (one canvas, one handle space; a legacy context made
 /// first, as SDL's WGL code does to find the extensions, is reused). Compatibility-profile
-/// requests get the core profile too.
-pub fn create_context(ctx: &mut Context, hdc: u32, major: u32, minor: u32) -> u32 {
-    let legacy = crate::opengl32::wglCreateContext(ctx, hdc);
+/// requests get the core profile too. `hdc` is None for SDL's (its window has no Win32 DC).
+pub fn create_context(ctx: &mut Context, hdc: Option<u32>, major: u32, minor: u32) -> u32 {
+    let legacy = crate::opengl32::create_context(ctx, hdc);
     if major < 3 || legacy == 0 {
         return legacy;
     }
