@@ -145,7 +145,7 @@ of the project; the settings keep them for now). The driver's own settings are `
 work directory, and `UTSUSHI_FONTS`, a folder of `.ttf` fonts a Windows program sees in
 `C:\windows\Fonts`. Wine's fonts (LGPL) and Liberation (OFL) are the usual choice. `CARGO_TARGET_DIR` works as it does for cargo.
 
-A container image, `ghcr.io/utsushiapp/utsushi-convert`, is planned. It will wrap `convert.py` with
+A container image, `ghcr.io/transludic/transludic-convert`, is planned. It will wrap `convert.py` with
 the tools above preinstalled, so the commands stay the same.
 
 ### Per-game code
