@@ -91,7 +91,10 @@ fn no_name_escapes_the_c_root() {
                     }
                     let full = super::extra::full_path(form);
                     if !full.starts_with("\\\\") {
-                        assert!(resolve_real(&full).starts_with(&c), "{cwd} {form:?} {full:?}");
+                        assert!(
+                            resolve_real(&full).starts_with(&c),
+                            "{cwd} {form:?} {full:?}"
+                        );
                     }
                 }
             }
@@ -136,29 +139,26 @@ fn drive_relative_names_use_their_own_drive() {
 /// say D:, and "C:x" is from C:'s root.
 #[test]
 fn current_directory_on_d() {
-    in_own_process(
-        concat!(module_path!(), "::current_directory_on_d"),
-        || {
-            let mut ctx = context();
-            let c = tree("ond");
-            let d = c.join("CD1");
-            cd(&mut ctx, "D:\\DATA");
-            assert_eq!(current_dir_win(), "D:\\DATA");
-            assert_eq!(super::extra::full_path("..\\setup.ini"), "D:\\setup.ini");
-            assert_eq!(resolve_path("..\\setup.ini"), d.join("setup.ini"));
-            assert_eq!(resolve_real("\\x"), d.join("x"));
-            assert_eq!(super::extra::full_path("\\x"), "D:\\x");
-            assert_eq!(resolve_real("C:x"), c.join("x"));
-            assert_eq!(super::extra::full_path("C:x"), "C:\\x");
-            assert_eq!(resolve_real("x"), d.join("DATA").join("x"));
-            // "D:" alone is D:'s current directory.
-            assert_eq!(resolve_real("D:"), d.join("DATA"));
-            cd(&mut ctx, "C:\\GAME");
-            assert_eq!(current_dir_win(), "C:\\GAME");
-            cd(&mut ctx, "D:");
-            assert_eq!(current_dir_win(), "D:\\");
-        },
-    );
+    in_own_process(concat!(module_path!(), "::current_directory_on_d"), || {
+        let mut ctx = context();
+        let c = tree("ond");
+        let d = c.join("CD1");
+        cd(&mut ctx, "D:\\DATA");
+        assert_eq!(current_dir_win(), "D:\\DATA");
+        assert_eq!(super::extra::full_path("..\\setup.ini"), "D:\\setup.ini");
+        assert_eq!(resolve_path("..\\setup.ini"), d.join("setup.ini"));
+        assert_eq!(resolve_real("\\x"), d.join("x"));
+        assert_eq!(super::extra::full_path("\\x"), "D:\\x");
+        assert_eq!(resolve_real("C:x"), c.join("x"));
+        assert_eq!(super::extra::full_path("C:x"), "C:\\x");
+        assert_eq!(resolve_real("x"), d.join("DATA").join("x"));
+        // "D:" alone is D:'s current directory.
+        assert_eq!(resolve_real("D:"), d.join("DATA"));
+        cd(&mut ctx, "C:\\GAME");
+        assert_eq!(current_dir_win(), "C:\\GAME");
+        cd(&mut ctx, "D:");
+        assert_eq!(current_dir_win(), "D:\\");
+    });
 }
 
 // provenance: clean (expected behaviour: the CD-ROM's directory reached through C: is a C:

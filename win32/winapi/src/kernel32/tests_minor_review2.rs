@@ -104,7 +104,12 @@ fn write_private_profile_string_file_data() {
             wpps(&mut ctx, b"App1\0", Some(b"key2\0"), Some(b"string2\0"));
             wpps(&mut ctx, b"App1\0", Some(b"key3\0"), Some(b"string3\0"));
             wpps(&mut ctx, b"App2\0", Some(b"key4\0"), Some(b"string4\0"));
-            assert!(wpps(&mut ctx, b"App3\0", Some(b"key5\0"), Some(b"string5\0")));
+            assert!(wpps(
+                &mut ctx,
+                b"App3\0",
+                Some(b"key5\0"),
+                Some(b"string5\0")
+            ));
             assert_eq!(
                 data(),
                 "[App1]\r\nkey1=string1\r\nkey2=string2\r\nkey3=string3\r\n[App2]\r\nkey4=string4\r\n[App3]\r\nkey5=string5\r\n"
@@ -116,7 +121,10 @@ fn write_private_profile_string_file_data() {
                 "[App1]\r\nkey1=string1\r\nkey3=string3\r\n[App2]\r\nkey4=string4\r\n[App3]\r\nkey5=string5\r\n"
             );
             assert!(wpps(&mut ctx, b"App1\0", None, Some(b"string1\0")));
-            assert_eq!(data(), "[App2]\r\nkey4=string4\r\n[App3]\r\nkey5=string5\r\n");
+            assert_eq!(
+                data(),
+                "[App2]\r\nkey4=string4\r\n[App3]\r\nkey5=string5\r\n"
+            );
             assert!(wpps(&mut ctx, b"App2\0", None, None));
             assert_eq!(data(), "[App3]\r\nkey5=string5\r\n");
             assert!(wpps(&mut ctx, b"App3\0", Some(b"key5\0"), None));
@@ -145,13 +153,17 @@ fn null_section_is_file_not_found() {
             put_a(&mut ctx, 0x2200, b"string\0");
             put_a(&mut ctx, 0x2300, b".\\none.tmp\0");
             set_last_error(0xdeadbeef);
-            assert!(!WritePrivateProfileStringA(&mut ctx, 0, 0x2100, 0x2200, 0x2300));
+            assert!(!WritePrivateProfileStringA(
+                &mut ctx, 0, 0x2100, 0x2200, 0x2300
+            ));
             assert_eq!(last_error(), 2);
             assert!(!dir.join("none.tmp").exists());
             put_a(&mut ctx, 0x2000, b"App\0");
             put_a(&mut ctx, 0x2300, b"\0");
             set_last_error(0xdeadbeef);
-            assert!(!WritePrivateProfileStringA(&mut ctx, 0x2000, 0x2100, 0x2200, 0x2300));
+            assert!(!WritePrivateProfileStringA(
+                &mut ctx, 0x2000, 0x2100, 0x2200, 0x2300
+            ));
             assert_eq!(last_error(), 5);
         },
     );
@@ -198,7 +210,10 @@ fn utf8_bom_profiles_are_edited_in_place() {
 #[test]
 fn local_realloc_without_moveable_stays_in_place() {
     in_own_process(
-        concat!(module_path!(), "::local_realloc_without_moveable_stays_in_place"),
+        concat!(
+            module_path!(),
+            "::local_realloc_without_moveable_stays_in_place"
+        ),
         || {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
@@ -267,7 +282,10 @@ fn skipped_static_tls_slots_are_null() {
 #[test]
 fn bare_profile_names_are_in_the_windows_directory() {
     in_own_process(
-        concat!(module_path!(), "::bare_profile_names_are_in_the_windows_directory"),
+        concat!(
+            module_path!(),
+            "::bare_profile_names_are_in_the_windows_directory"
+        ),
         || {
             let mut ctx = context();
             let dir = own_dir("windir");
@@ -292,7 +310,10 @@ fn bare_profile_names_are_in_the_windows_directory() {
             // A missing bare-named file: ERROR_FILE_NOT_FOUND (the Windows directory exists).
             put_a(&mut ctx, 0x2300, b"absent.ini\0");
             set_last_error(0xdeadbeef);
-            assert_eq!(GetPrivateProfileIntA(&mut ctx, 0x2000, 0x2100, 7, 0x2300), 7);
+            assert_eq!(
+                GetPrivateProfileIntA(&mut ctx, 0x2000, 0x2100, 7, 0x2300),
+                7
+            );
             assert_eq!(last_error(), 2);
             // ".\name" is the current directory's.
             std::fs::write(dir.join("sub").join("here.ini"), b"[App]\r\nkey=cwd\r\n").unwrap();

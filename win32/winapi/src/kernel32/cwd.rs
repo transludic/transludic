@@ -22,7 +22,11 @@ use std::path::{Path, PathBuf};
 enum Cwd {
     /// On a drive: its letter, its components below the drive's root (as the host spells them)
     /// and the host directory they name (the drive's host root joined with them).
-    Drive { letter: u8, comps: Vec<String>, host: PathBuf },
+    Drive {
+        letter: u8,
+        comps: Vec<String>,
+        host: PathBuf,
+    },
     /// A host directory outside the C: root: only a host caller (tests, the wtrace harness) sets
     /// one (`change_dir`). It reads as C:\, and ".." from it walks the host tree as before.
     Host(PathBuf),
@@ -123,7 +127,10 @@ impl GuestPath {
 /// (contained in it; no such host files exist).
 fn strip_device_prefix(s: &str) -> &str {
     match s.get(..4) {
-        Some("//?/" | "//./") if s.get(4..).is_some_and(|r| super::file::drive_letter(r).is_some()) => {
+        Some("//?/" | "//./")
+            if s.get(4..)
+                .is_some_and(|r| super::file::drive_letter(r).is_some()) =>
+        {
             s.get(4..).unwrap_or(s)
         }
         _ => s,
