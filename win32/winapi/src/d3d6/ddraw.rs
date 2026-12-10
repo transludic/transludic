@@ -280,6 +280,7 @@ pub mod IDirectDraw {
         obj_addref(this)
     }
 
+    // Wine: dlls/ddraw/ddraw.c ddraw1_Release
     /// ULONG ()
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
@@ -586,6 +587,7 @@ pub mod IDirectDraw4 {
         obj_addref(this)
     }
 
+    // Wine: dlls/ddraw/ddraw.c ddraw4_Release
     /// ULONG ()
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
