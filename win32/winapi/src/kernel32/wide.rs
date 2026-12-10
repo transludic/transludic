@@ -8,8 +8,8 @@ use std::io::{Seek, SeekFrom};
 use runtime::Context;
 
 use super::file::{
-    CreationDisposition, FindEntry, FindHandle, create_file, current_dir_win, find_entries,
-    resolve_path, resolve_real,
+    CreationDisposition, FindEntry, FindHandle, current_dir_win, find_entries, resolve_path,
+    resolve_real,
 };
 use super::{Object, io_error_code, lock, set_last_error};
 use crate::Ptr;
@@ -18,7 +18,7 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
-const INVALID_FILE_ATTRIBUTES: u32 = 0xffff_ffff;
+pub(super) const INVALID_FILE_ATTRIBUTES: u32 = 0xffff_ffff;
 const ERROR_INVALID_HANDLE: u32 = 6;
 
 pub(super) fn wstr(ctx: &Context, p: Ptr<u16>) -> String {
@@ -59,11 +59,12 @@ pub fn GetCurrentDirectoryW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
     put_wstr(ctx, lpBuffer, nBufferLength, &current_dir_win())
 }
 
+// Wine: dlls/kernelbase/file.c SetCurrentDirectoryW
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
     ok_or_error(
-        host::fs::set_current_dir(&resolve_real(&name)),
+        super::file::change_dir(&resolve_real(&name)),
         "SetCurrentDirectoryW",
         &name,
     )
@@ -76,9 +77,13 @@ pub(crate) fn file_attributes(name: &str) -> u32 {
     // ERROR_PATH_NOT_FOUND (both recorded under Wine: tools/wineprobe/kernel32_k32cov.c).
     let path = resolve_path(name);
     if !host::fs::exists(&path) {
+        // A directory only THESEUS_OVERLAY has (resolve_path shadows files only).
+        if super::file::is_merged_dir(&path) {
+            return FILE_ATTRIBUTE_DIRECTORY;
+        }
         let parent_missing = path
             .parent()
-            .is_some_and(|p| !p.as_os_str().is_empty() && !host::fs::is_dir(p));
+            .is_some_and(|p| !p.as_os_str().is_empty() && !super::file::is_merged_dir(p));
         set_last_error(if parent_missing { 3 } else { 2 });
         return INVALID_FILE_ATTRIBUTES;
     }
@@ -89,16 +94,74 @@ pub(crate) fn file_attributes(name: &str) -> u32 {
     }
 }
 
-/// Files the program made read-only (SetFileAttributes): Wine keeps the attribute in the
-/// file's Unix permissions; winapi keeps it for this run only and doesn't enforce it (counted
-/// as faked).
+/// Files the program made read-only (SetFileAttributes, CreateFile/_lcreat with
+/// FILE_ATTRIBUTE_READONLY, CopyFile of a read-only file): Wine keeps the attribute in the
+/// file's Unix permissions; winapi keeps it for this run only (counted as faked). A mark goes
+/// with its file through MoveFile, msvcrt's rename and a directory's move, and goes away when
+/// the file is deleted (DeleteFile, msvcrt's remove/_unlink) or is found gone.
 static READ_ONLY: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-fn read_only_attr(path: &std::path::Path) -> u32 {
-    let ro = READ_ONLY.lock().unwrap_or_else(|e| e.into_inner());
-    if ro.iter().any(|p| p == path) {
+fn read_only_marks() -> std::sync::MutexGuard<'static, Vec<std::path::PathBuf>> {
+    READ_ONLY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether any file is marked read-only (callers skip their checks while none is).
+pub(crate) fn any_read_only() -> bool {
+    !read_only_marks().is_empty()
+}
+
+/// Mark `path` read-only or not (see READ_ONLY).
+pub(super) fn set_read_only(path: &std::path::Path, on: bool) {
+    let mut ro = read_only_marks();
+    ro.retain(|p| p != path);
+    if on {
+        ro.push(path.to_path_buf());
+        drop(ro);
+        crate::faked::faked!(
+            "kernel32",
+            "FILE_ATTRIBUTE_READONLY is kept in memory only: reported back, DeleteFile/CreateFile for writing/a replacing MoveFileEx refuse the file, but it isn't kept past the run"
+        );
+    }
+}
+
+/// The marks of `src` and of everything under it (a directory's files) move to `dst`.
+pub(crate) fn rename_read_only(src: &std::path::Path, dst: &std::path::Path) {
+    let mut ro = read_only_marks();
+    for p in ro.iter_mut() {
+        if let Ok(rest) = p.strip_prefix(src) {
+            *p = if rest.as_os_str().is_empty() {
+                dst.to_path_buf()
+            } else {
+                dst.join(rest)
+            };
+        }
+    }
+}
+
+/// DeleteFile of `path`: ERROR_ACCESS_DENIED for a read-only file (Wine: the server refuses
+/// to unlink a file whose Unix mode has no write bit, STATUS_CANNOT_DELETE; kernel32 tests
+/// file.c 342-348), else the host's answer; a deleted file is no longer read-only. msvcrt's
+/// remove and _unlink delete through it (Wine: dlls/msvcrt/file.c _wunlink calls DeleteFileW).
+pub(crate) fn delete_file(path: &std::path::Path) -> std::io::Result<()> {
+    if read_only_attr(path) != 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    }
+    host::fs::remove_file(path)?;
+    set_read_only(path, false);
+    Ok(())
+}
+
+/// FILE_ATTRIBUTE_READONLY if `path` is marked and still exists (a mark whose file is gone,
+/// deleted outside these functions, is dropped).
+pub(super) fn read_only_attr(path: &std::path::Path) -> u32 {
+    let mut ro = read_only_marks();
+    if !ro.iter().any(|p| p == path) {
+        return 0;
+    }
+    if host::fs::exists(path) {
         FILE_ATTRIBUTE_READONLY
     } else {
+        ro.retain(|p| p != path);
         0
     }
 }
@@ -109,17 +172,11 @@ fn set_file_attributes(name: &str, attrs: u32) -> bool {
     if file_attributes(name) == INVALID_FILE_ATTRIBUTES {
         return false;
     }
-    let path = resolve_path(name);
-    let mut ro = READ_ONLY.lock().unwrap_or_else(|e| e.into_inner());
-    ro.retain(|p| *p != path);
-    if attrs & FILE_ATTRIBUTE_READONLY != 0 {
-        ro.push(path);
-        drop(ro);
-        crate::faked::faked!(
-            "kernel32",
-            "SetFileAttributes: FILE_ATTRIBUTE_READONLY is reported back but not enforced or kept past the run"
-        );
-    }
+    super::change::notify(
+        &resolve_path(name),
+        super::change::FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    );
+    set_read_only(&resolve_path(name), attrs & FILE_ATTRIBUTE_READONLY != 0);
     if attrs & 0x6 != 0 {
         crate::faked::faked!(
             "kernel32",
@@ -155,6 +212,8 @@ pub fn SetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>, dwFileAttribu
     set_file_attributes(&name, dwFileAttributes)
 }
 
+// Wine: dlls/kernelbase/file.c CreateFileW (the attributes on a created file; a read-only file
+// refuses write access: ERROR_ACCESS_DENIED)
 #[win32_derive::dllexport]
 pub fn CreateFileW(
     ctx: &mut Context,
@@ -163,7 +222,7 @@ pub fn CreateFileW(
     _dwShareMode: u32,
     _lpSecurityAttributes: Ptr<()>,
     dwCreationDisposition: Result<CreationDisposition, u32>,
-    _dwFlagsAndAttributes: u32,
+    dwFlagsAndAttributes: u32,
     _hTemplateFile: u32,
 ) -> crate::HANDLE {
     let Ok(dwCreationDisposition) = dwCreationDisposition else {
@@ -171,7 +230,12 @@ pub fn CreateFileW(
         return crate::HANDLE::invalid();
     };
     let name = wstr(ctx, lpFileName);
-    create_file(&name, dwDesiredAccess, dwCreationDisposition)
+    super::file::create_file_with_attributes(
+        &name,
+        dwDesiredAccess,
+        dwCreationDisposition,
+        dwFlagsAndAttributes,
+    )
 }
 
 #[win32_derive::dllexport]
@@ -197,7 +261,9 @@ fn is_file(h: crate::HANDLE) -> bool {
     matches!(lock().objects.get(h), Some(Object::File(_)))
 }
 
-/// File times aren't kept: zero, as file searches report them.
+/// GetFileTime: the times winapi keeps for the file (ftime.rs), each stored where asked.
+// provenance: wine-informed dlls/kernelbase/file.c GetFileTime
+// Wine: dlls/kernelbase/file.c GetFileTime
 #[win32_derive::dllexport]
 pub fn GetFileTime(
     ctx: &mut Context,
@@ -210,26 +276,43 @@ pub fn GetFileTime(
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
     }
-    for p in [lpCreationTime, lpLastAccessTime, lpLastWriteTime] {
+    let times = super::file::handle_path(hFile.to_raw())
+        .map(|p| super::ftime::get(&p))
+        .unwrap_or([0; 3]);
+    for (p, t) in [lpCreationTime, lpLastAccessTime, lpLastWriteTime]
+        .into_iter()
+        .zip(times)
+    {
         if p.addr != 0 {
-            p.write(&mut ctx.memory, 0);
+            p.write(&mut ctx.memory, t);
         }
     }
     true
 }
 
-/// File times aren't kept (GetFileTime): accepted and dropped.
+/// SetFileTime: the given times replace the file's (ftime.rs).
+// provenance: wine-informed dlls/kernelbase/file.c SetFileTime
+// Wine: dlls/kernelbase/file.c SetFileTime
 #[win32_derive::dllexport]
 pub fn SetFileTime(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     hFile: crate::HANDLE,
-    _lpCreationTime: u32,
-    _lpLastAccessTime: u32,
-    _lpLastWriteTime: u32,
+    lpCreationTime: u32,
+    lpLastAccessTime: u32,
+    lpLastWriteTime: u32,
 ) -> bool {
     if !is_file(hFile) {
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
+    }
+    let read = |p: u32| (p != 0).then(|| ctx.memory.read::<u64>(p));
+    let new = [
+        read(lpCreationTime),
+        read(lpLastAccessTime),
+        read(lpLastWriteTime),
+    ];
+    if let Some(path) = super::file::handle_path(hFile.to_raw()) {
+        super::ftime::set(&path, new);
     }
     true
 }
@@ -303,9 +386,9 @@ pub(super) fn find_data_w(entry: &FindEntry) -> WIN32_FIND_DATAW {
         } else {
             FILE_ATTRIBUTE_ARCHIVE
         },
-        ftCreationTime: [0; 2],
-        ftLastAccessTime: [0; 2],
-        ftLastWriteTime: [0; 2],
+        ftCreationTime: super::file::filetime_words(entry.times[0]),
+        ftLastAccessTime: super::file::filetime_words(entry.times[1]),
+        ftLastWriteTime: super::file::filetime_words(entry.times[2]),
         nFileSizeHigh: (entry.size >> 32) as u32,
         nFileSizeLow: entry.size as u32,
         dwReserved0: 0,
@@ -393,6 +476,7 @@ pub fn GetEnvironmentVariableW(
     units.len() as u32
 }
 
+// Wine: dlls/kernelbase/file.c CreateDirectoryA
 #[win32_derive::dllexport]
 pub fn CreateDirectoryA(
     ctx: &mut Context,
@@ -400,13 +484,15 @@ pub fn CreateDirectoryA(
     _lpSecurityAttributes: u32,
 ) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    ok_or_error(
-        host::fs::create_dir(&resolve_path(&name)),
-        "CreateDirectoryA",
-        &name,
-    )
+    let path = resolve_path(&name);
+    let ok = ok_or_error(host::fs::create_dir(&path), "CreateDirectoryA", &name);
+    if ok {
+        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
+    }
+    ok
 }
 
+// Wine: dlls/kernelbase/file.c CreateDirectoryW
 #[win32_derive::dllexport]
 pub fn CreateDirectoryW(
     ctx: &mut Context,
@@ -414,41 +500,48 @@ pub fn CreateDirectoryW(
     _lpSecurityAttributes: u32,
 ) -> bool {
     let name = wstr(ctx, lpPathName);
-    ok_or_error(
-        host::fs::create_dir(&resolve_path(&name)),
-        "CreateDirectoryW",
-        &name,
-    )
+    let path = resolve_path(&name);
+    let ok = ok_or_error(host::fs::create_dir(&path), "CreateDirectoryW", &name);
+    if ok {
+        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
+    }
+    ok
 }
 
+// Wine: dlls/kernelbase/file.c RemoveDirectoryA
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    ok_or_error(
-        host::fs::remove_dir(&resolve_path(&name)),
-        "RemoveDirectoryA",
-        &name,
-    )
+    let path = resolve_path(&name);
+    let ok = ok_or_error(host::fs::remove_dir(&path), "RemoveDirectoryA", &name);
+    if ok {
+        super::change::removed_dir(&path);
+    }
+    ok
 }
 
+// Wine: dlls/kernelbase/file.c RemoveDirectoryW
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
-    ok_or_error(
-        host::fs::remove_dir(&resolve_path(&name)),
-        "RemoveDirectoryW",
-        &name,
-    )
+    let path = resolve_path(&name);
+    let ok = ok_or_error(host::fs::remove_dir(&path), "RemoveDirectoryW", &name);
+    if ok {
+        super::change::removed_dir(&path);
+    }
+    ok
 }
 
+// Wine: dlls/kernelbase/file.c DeleteFileW
 #[win32_derive::dllexport]
 pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpFileName);
-    ok_or_error(
-        host::fs::remove_file(&resolve_path(&name)),
-        "DeleteFileW",
-        &name,
-    )
+    let path = resolve_path(&name);
+    let ok = ok_or_error(delete_file(&path), "DeleteFileW", &name);
+    if ok {
+        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+    }
+    ok
 }
 
 /// MoveFile/MoveFileEx: rename, replacing an existing target only when asked to.
@@ -459,9 +552,28 @@ fn move_file(from: &str, to: &str, replace: bool) -> bool {
             set_last_error(183); // ERROR_ALREADY_EXISTS
             return false;
         }
+        // A read-only target isn't replaced: ERROR_ACCESS_DENIED (Windows; Wine's
+        // NtSetInformationFile(FileRenameInformation) refuses it the same way).
+        if read_only_attr(&dst) != 0 {
+            set_last_error(5); // ERROR_ACCESS_DENIED
+            return false;
+        }
         let _ = host::fs::remove_file(&dst);
     }
-    ok_or_error(host::fs::rename(&src, &dst), "MoveFile", from)
+    let kind = if host::fs::is_dir(&src) {
+        super::change::FILE_NOTIFY_CHANGE_DIR_NAME
+    } else {
+        super::change::FILE_NOTIFY_CHANGE_FILE_NAME
+    };
+    let ok = ok_or_error(host::fs::rename(&src, &dst), "MoveFile", from);
+    if ok {
+        super::ftime::renamed(&src, &dst);
+        // The read-only marks go with the file, or with a directory's files (see READ_ONLY).
+        rename_read_only(&src, &dst);
+        super::change::notify(&src, kind);
+        super::change::notify(&dst, kind);
+    }
+    ok
 }
 
 #[win32_derive::dllexport]
@@ -571,6 +683,7 @@ pub fn GetSystemTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
     write_system_time(ctx, lpSystemTime, false);
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c copy_file
 /// CopyFile(A/W). Wine: dlls/kernelbase/file.c copy_file: the source must open (its error
 /// otherwise); without COPY_FILE_FAIL_IF_EXISTS a destination that is the source itself is
 /// ERROR_SHARING_VIOLATION; with it an existing destination is ERROR_FILE_EXISTS (CREATE_NEW);
@@ -589,8 +702,19 @@ fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
         set_last_error(32); // ERROR_SHARING_VIOLATION
         return false;
     }
+    // Wine's copy_file creates the destination with GENERIC_WRITE (CREATE_ALWAYS): a
+    // read-only one refuses it, ERROR_ACCESS_DENIED; the copy gets the source's attributes.
+    if read_only_attr(&dst) != 0 {
+        set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
     let ok = ok_or_error(host::fs::copy(&src, &dst), what, from);
     if ok {
+        set_read_only(&dst, read_only_attr(&src) != 0);
+        // Wine: copy_file gives the destination the source's FileBasicInformation (its times).
+        let t = super::ftime::get(&src);
+        super::ftime::set(&dst, t.map(Some));
+        super::change::notify(&dst, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
         set_last_error(0);
     }
     ok
@@ -622,7 +746,7 @@ fn put_str(ctx: &mut Context, buf: Ptr<u8>, size: u32, s: &str) -> u32 {
 
 // The Windows directories, as on Windows 98. Nothing is there: programs ask for them to find
 // system files (Unreal's first-run setup looks for DirectX and 3D drivers in them).
-const WINDOWS_DIR: &str = "C:\\WINDOWS";
+pub(crate) const WINDOWS_DIR: &str = "C:\\WINDOWS";
 pub(crate) const SYSTEM_DIR: &str = "C:\\WINDOWS\\SYSTEM";
 
 #[win32_derive::dllexport]
@@ -645,8 +769,9 @@ pub fn GetSystemDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) ->
     put_wstr(ctx, lpBuffer, uSize, SYSTEM_DIR)
 }
 
-/// GetFileAttributesExA(GetFileExInfoStandard): WIN32_FILE_ATTRIBUTE_DATA, the attributes and
-/// the size (file times aren't kept: zero, as GetFileTime).
+/// GetFileAttributesExA(GetFileExInfoStandard): WIN32_FILE_ATTRIBUTE_DATA, the attributes, the
+/// file times (as GetFileTime) and the size.
+// Wine: dlls/kernelbase/file.c GetFileAttributesExA
 #[win32_derive::dllexport]
 pub fn GetFileAttributesExA(
     ctx: &mut Context,
@@ -671,9 +796,21 @@ pub fn GetFileAttributesExA(
             size = f.seek(SeekFrom::End(0)).unwrap_or(0);
         }
     }
+    // The times GetFileTime reports (ftime.rs); a directory's aren't kept: 0.
+    let times = if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        super::ftime::get(&resolve_path(&name))
+    } else {
+        [0; 3]
+    };
     ctx.memory.write::<u32>(lpFileInformation, attrs);
-    for i in 0..6 {
-        ctx.memory.write::<u32>(lpFileInformation + 4 + 4 * i, 0); // three FILETIMEs
+    for (i, t) in times.iter().enumerate() {
+        // Three FILETIMEs, each two DWORDs (4-byte aligned in the structure).
+        let at = lpFileInformation
+            .wrapping_add(4)
+            .wrapping_add((i as u32).wrapping_mul(8));
+        ctx.memory.write::<u32>(at, *t as u32);
+        ctx.memory
+            .write::<u32>(at.wrapping_add(4), (*t >> 32) as u32);
     }
     ctx.memory
         .write::<u32>(lpFileInformation + 28, (size >> 32) as u32);
@@ -681,8 +818,13 @@ pub fn GetFileAttributesExA(
     true
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c CompareFileTime
 #[win32_derive::dllexport]
 pub fn CompareFileTime(ctx: &mut Context, lpFileTime1: u32, lpFileTime2: u32) -> i32 {
+    // Wine: dlls/kernelbase/file.c CompareFileTime: either pointer NULL is -1.
+    if lpFileTime1 == 0 || lpFileTime2 == 0 {
+        return -1;
+    }
     let a = ctx.memory.read::<u64>(lpFileTime1);
     let b = ctx.memory.read::<u64>(lpFileTime2);
     a.cmp(&b) as i32
