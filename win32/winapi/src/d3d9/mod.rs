@@ -1828,7 +1828,7 @@ fn surface_desc(ctx: &mut Context, this: u32, desc: u32) -> u32 {
 }
 
 /// A texture's level `level` of face `face` (surface or volume), if it exists.
-fn level(this: u32, face: u32, level: u32) -> Option<u32> {
+pub(crate) fn level(this: u32, face: u32, level: u32) -> Option<u32> {
     let state = lock();
     let o = state.objects.get(&this)?;
     let faces = if o.kind == Some(Kind::CubeTexture) {
