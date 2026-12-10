@@ -1594,17 +1594,42 @@ fn host_window_gone(ctx: &mut Context, hwnd: u32) {
     }
 }
 
+/// The child of `dlg` that is `hwnd` or holds it (`hwnd` itself when it's not under `dlg`).
+fn child_holding(dlg: u32, hwnd: u32) -> u32 {
+    let mut h = hwnd;
+    for _ in 0..64 {
+        match with_window(HWND::from_raw(h), |w| (w.style, w.parent)) {
+            Some((style, parent)) if style & WS_CHILD != 0 && parent == dlg => return h,
+            Some((style, parent)) if style & WS_CHILD != 0 && parent != 0 => h = parent,
+            _ => return hwnd,
+        }
+    }
+    hwnd
+}
+
+/// The first visible, enabled child of `dlg` (Wine: GetNextDlgGroupItem(hDlg, hDlg, FALSE)).
+pub(crate) fn first_visible_enabled_child(dlg: u32) -> Option<u32> {
+    children(dlg).into_iter().find(|&c| {
+        let style = style_of(c);
+        style & WS_VISIBLE != 0 && style & WS_DISABLED == 0
+    })
+}
+
 /// GetNextDlgTabItem's walk over `dlg`'s direct children (Wine: dlls/user32/dialog.c
 /// DIALOG_GetNextTabItem, without descending into WS_EX_CONTROLPARENT children): the
 /// visible, enabled WS_TABSTOP child after `from` in z-order (before it when `prev`), wrapping
-/// around (and possibly `from` itself); from None or a window that isn't a direct child, the
-/// first (last when `prev`). None when there's no tab stop.
+/// around (and possibly `from` itself; a window deeper down counts as the child holding
+/// it); from None or a window not under `dlg`, the first (last when `prev`). None when
+/// there's no tab stop.
 pub(crate) fn next_tab_stop(dlg: u32, from: Option<u32>, prev: bool) -> Option<u32> {
     const WS_TABSTOP: u32 = 0x0001_0000;
     let mut kids = children(dlg);
     if prev {
         kids.reverse();
     }
+    // (A focus deeper down, an edit inside a panel: from the child of dlg that holds it.
+    // Wine's DIALOG_GetNextTabItem goes on after GetParent(focus).)
+    let from = from.map(|f| child_holding(dlg, f));
     let start = from
         .and_then(|f| kids.iter().position(|&c| c == f))
         .map_or(0, |i| i.saturating_add(1));

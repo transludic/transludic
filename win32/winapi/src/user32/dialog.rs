@@ -708,9 +708,11 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
 /// (Wine: dlls/user32/dialog.c IsDialogMessageW's VK_ cases): neither translated nor
 /// dispatched; the result is IsDialogMessage's.
 /// - Tab: a dialog gets WM_NEXTDLGCTL(Shift, 0); another window moves the focus to
-///   GetNextDlgTabItem's (the focus window elsewhere, else the first tab stop; Shift+Tab from
-///   none is NULL), FALSE when there's none.
-/// - An arrow: WM_NEXTDLGCTL(GetNextDlgGroupItem's, TRUE): no group item here (NULL, faked).
+///   GetNextDlgTabItem's (wnd::next_tab_stop: the tab stop after the focus' control, wrapping;
+///   from outside, the first; Shift+Tab from none is NULL), FALSE when there's none.
+/// - An arrow: WM_NEXTDLGCTL(GetNextDlgGroupItem's, TRUE): the control the key was for (no
+///   group walk, faked); for the dialog itself, NULL for Left/Up and its first visible,
+///   enabled child for Right/Down.
 /// - Escape, Cancel: WM_COMMAND(IDCANCEL, GetDlgItem(IDCANCEL)).
 /// - Enter, Execute: the focus child's BN_CLICKED when it's the default push button, else
 ///   DM_GETDEFID's id (when that control is missing or enabled), else IDOK.
@@ -767,6 +769,10 @@ fn dialog_key(ctx: &mut Context, dlg: u32, hwnd: u32, vk: u32) -> bool {
             );
             let ctl = if super::IsChild(ctx, HWND::from_raw(dlg), HWND::from_raw(hwnd)) {
                 hwnd
+            } else if vk == 0x27 || vk == 0x28 {
+                // (VK_RIGHT, VK_DOWN from the dialog: GetNextDlgGroupItem(hDlg, hDlg, FALSE),
+                // the first visible, enabled child; Left/Up: NULL.)
+                super::wnd::first_visible_enabled_child(dlg).unwrap_or(0)
             } else {
                 0
             };

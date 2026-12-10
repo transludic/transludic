@@ -388,7 +388,16 @@ fn is_dialog_message_navigation_lparams() {
             log.borrow_mut().clear();
             assert!(key(ctx, dlg, ctl, WM_KEYDOWN, 0x28, 0x50));
             assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x26, 0x48));
-            assert_eq!(sent(WM_NEXTDLGCTL), [(ctl.to_raw(), 1), (0, 1)]);
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x25, 0x4b));
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x27, 0x4d));
+            assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x28, 0x50));
+            // (An arrow: the control the key was for; from the dialog itself, Left/Up NULL and
+            // Right/Down its first visible, enabled child: GetNextDlgGroupItem(hDlg, hDlg).)
+            let c = ctl.to_raw();
+            assert_eq!(
+                sent(WM_NEXTDLGCTL),
+                [(c, 1), (0, 1), (0, 1), (c, 1), (c, 1)]
+            );
 
             log.borrow_mut().clear();
             assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x1b, 0x01));
@@ -427,6 +436,16 @@ fn is_dialog_message_tab_walk() {
             SetFocus(ctx, other);
             assert!(tab(ctx));
             assert_eq!(GetFocus(ctx), a, "from outside: the first");
+
+            // The focus on a grandchild (an edit in a panel): from the child holding it, so Tab
+            // goes on to the next tab stop, not back to the first (Wine: DIALOG_GetNextTabItem
+            // continues after GetParent(focus)).
+            let panel = child(ctx, w, 0x1000_0000); // visible, not a tab stop
+            let c = child(ctx, w, 0x1001_0000);
+            let inner = child(ctx, panel, 0x1001_0000);
+            SetFocus(ctx, inner);
+            assert!(tab(ctx));
+            assert_eq!(GetFocus(ctx), c, "from inside the panel to the next");
         },
     );
 }
