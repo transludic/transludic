@@ -18,7 +18,6 @@ fn open(played: u32) -> std::sync::mpsc::Receiver<u32> {
     let (sender, receiver) = std::sync::mpsc::channel::<u32>();
     let position = Position {
         played: std::sync::atomic::AtomicU32::new(played),
-        paused: Default::default(),
         sample_rate: 22050,
         bytes_per_sec: 22050 * 4,
         block_align: 4,
@@ -30,6 +29,7 @@ fn open(played: u32) -> std::sync::mpsc::Receiver<u32> {
         volume: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
         reset: std::sync::Arc::default(),
         closed: std::sync::Arc::default(),
+        paused: Default::default(),
         position: std::sync::Arc::new(position),
     });
     receiver
@@ -182,9 +182,9 @@ fn position_bytes_round_as_muldiv() {
                 volume: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
                 reset: std::sync::Arc::default(),
                 closed: std::sync::Arc::default(),
+                paused: Default::default(),
                 position: std::sync::Arc::new(Position {
                     played: std::sync::atomic::AtomicU32::new(1),
-                    paused: Default::default(),
                     sample_rate: 3,
                     bytes_per_sec: 2,
                     block_align: 1,
@@ -197,36 +197,4 @@ fn position_bytes_round_as_muldiv() {
             state().wave = None;
         },
     );
-}
-
-// Wine: dlls/winmm/waveform.c waveOutPause, waveOutRestart (WINMM_ValidateAndLock:
-// MMSYSERR_INVALHANDLE; else MMSYSERR_NOERROR)
-/// Pause and restart: a bad handle is MMSYSERR_INVALHANDLE; on the open device they succeed and
-/// pause/resume the mixer's feed.
-#[test]
-fn pause_and_restart() {
-    in_own_process(concat!(module_path!(), "::pause_and_restart"), || {
-        let mut ctx = context();
-        let ctx = &mut ctx;
-        assert_eq!(waveOutPause(ctx, HWO), 5);
-        assert_eq!(waveOutRestart(ctx, HWO), 5);
-        let _queue = open(0);
-        assert_eq!(waveOutPause(ctx, 7), 5);
-        assert_eq!(waveOutPause(ctx, HWO), 0);
-        let paused = |_: ()| {
-            state()
-                .wave
-                .as_ref()
-                .is_some_and(|w| w.position.paused.load(std::sync::atomic::Ordering::Acquire))
-        };
-        assert!(paused(()));
-        assert_eq!(waveOutRestart(ctx, HWO), 0);
-        assert!(!paused(()));
-        // A reset after a pause stops the device, and what is written next plays (Wine:
-        // WINMM_Reset, then WOD_PushData starts the stream again).
-        assert_eq!(waveOutPause(ctx, HWO), 0);
-        assert_eq!(waveOutReset(ctx, HWO), 0);
-        assert!(!paused(()));
-        state().wave = None;
-    });
 }

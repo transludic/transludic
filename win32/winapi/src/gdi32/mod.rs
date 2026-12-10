@@ -26,6 +26,11 @@ pub type HPEN = HGDIOBJ;
 pub struct State {
     pub dcs: Handles<DC>,
     pub objects: Handles<Object>,
+    /// Window DCs ReleaseDC/EndPaint gave back, newest last, as (HDC, HWND): Wine's DCEs keep
+    /// their window when released (win32u/dce.c release_dc), so the handle still names it
+    /// (WindowFromDC, SwapBuffers, wglMakeCurrent) until the window goes. Bounded, as Wine's
+    /// DCE cache is.
+    pub released: std::collections::VecDeque<(u32, u32)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -36,6 +41,7 @@ pub fn lock() -> Lock {
         // avoid low-numbered object handles to avoid conflicting with COLOR_* constants for HBRUSH
         objects: Handles::new(0x1000),
         dcs: Default::default(),
+        released: Default::default(),
     })
 }
 
@@ -86,3 +92,5 @@ mod palette;
 pub use palette::*;
 mod stretch_wine;
 pub use stretch_wine::*;
+#[cfg(test)]
+mod font_language_tests;

@@ -1,14 +1,14 @@
-Utsushi
-https://github.com/utsushiapp/utsushi
+Transludic
+https://github.com/transludic/transludic
 
-Utsushi is a modified version of Theseus, by Evan Martin and the Theseus
+Transludic is a modified version of Theseus, by Evan Martin and the Theseus
 contributors (https://github.com/evmar/theseus), licensed under the Apache
 License, Version 2.0 (LICENSE).
 
-Utsushi began as a fork of Theseus, and its history before the fork is
-Theseus's history (the repository keeps it). Since the fork, files of
-Theseus in this repository have been modified, and files have been added;
-"git log" on a file shows what changed in it and when.
+Transludic (earlier named Utsushi) began as a fork of Theseus, and its
+history before the fork is Theseus's history (the repository keeps it).
+Since the fork, files of Theseus in this repository have been modified, and
+files have been added; "git log" on a file shows what changed in it and when.
 
 The project's own code, original and modified, is under the Apache License
 2.0. The files listed below contain code or data derived from other projects
@@ -24,7 +24,7 @@ Wine (https://www.winehq.org), version 12.0-rc1:
 GNU Lesser General Public License 2.1 or later (LICENSES/LGPL-2.1-or-later.txt).
 Copyright lines of the Wine files each one derives from are at its top.
   win32/winapi/src/d3dx9_27/: fx.rs, values.rs, preshader.rs, shader.rs,
-    pixel.rs, math.rs, effect.rs (ports); image.rs, surface.rs, texture.rs
+    ctab.rs, pixel.rs, math.rs, effect.rs (ports); image.rs, surface.rs, texture.rs
     (in part); image_test_data.rs, surface_test_data.rs, shader_test_data.rs,
     math_tests.rs, shader_tests.rs (Wine's test data); image_tests.rs,
     surface_tests.rs, texture_tests.rs (Wine's case tables, in part)

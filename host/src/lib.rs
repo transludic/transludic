@@ -12,6 +12,8 @@ use std::sync::LazyLock;
 pub mod fs;
 #[cfg(not(target_family = "wasm"))]
 mod sdl;
+#[cfg(any(target_family = "wasm", test))]
+mod ringpool;
 mod single_thread;
 pub mod vclock;
 #[cfg(not(target_family = "wasm"))]

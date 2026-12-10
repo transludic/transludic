@@ -268,8 +268,6 @@ d3d6/mod.rs::guest_str::slice-api::.copy_from_slice(s.as_bytes()) 1
 d3d6/mod.rs::guest_words::arith::4*words.len()asu32 1
 d3d6/mod.rs::guest_words::arith::a+4*iasu32 1
 d3d6/mod.rs::heap_alloc::slice::ctx.memory[a..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d6/mod.rs::lock_surface::arith::o.locks+=1 1
-d3d6/mod.rs::lock_surface::slice::ctx.memory[data..][..sliceasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d6/mod.rs::obj_addref::arith::*r+=1 1
 d3d6/mod.rs::surface_addref::arith::s.refs+=1 1
 d3d6/mod.rs::to_argb::arith::c*17 1
@@ -713,11 +711,6 @@ d3d9/mod.rs::level_count::div::o.children.len()asu32/faces 1
 d3d9/mod.rs::lock_box::div::bits+=front*slice+top/block*pitch+left/block*bytes 1
 d3d9/mod.rs::lock_box::div::left/block 1
 d3d9/mod.rs::lock_box::div::top/block 1
-d3d9/mod.rs::lock_rect::arith::o.locks+=1 1
-d3d9/mod.rs::lock_rect::div::bits+=top/block*pitch+left/block*bytes 1
-d3d9/mod.rs::lock_rect::div::left/block 1
-d3d9/mod.rs::lock_rect::div::top/block 1
-d3d9/mod.rs::lock_rect::index::RELOCKS[i] 1
 d3d9/mod.rs::memstat::arith::e.0+=1 1
 d3d9/mod.rs::memstat::arith::e.1+=o.sizeasu64 1
 d3d9/mod.rs::memstat::arith::e.2+=1 1
@@ -1520,19 +1513,6 @@ gdi32/object.rs::SelectPalette::unwrap::SELECTED_PALETTES.lock().unwrap() 1
 gdi32/object.rs::SetPaletteEntries::arith::(iStart+i) 1
 gdi32/object.rs::SetPaletteEntries::arith::n+=1 1
 gdi32/object.rs::SetPaletteEntries::arith::pPalEntries+i*4 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+10 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+11 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+12 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+13 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+14 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+16 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+17 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+2 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+23 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+24 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+4 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+9 1
-gdi32/pixelformat.rs::DescribePixelFormat::arith::ppfd+i 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::(i*257) 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::ramp+2*(c*256+i) 1
 gil.rs::acquire::unwrap::SIGNALED.wait_while(signals,|s|*s==seen).unwrap() 1
@@ -2625,11 +2605,6 @@ msvcrt/startup.rs::args::arith::run-1 1
 msvcrt/startup.rs::args::arith::run/2 1
 msvcrt/startup.rs::args::slice::rest[1..] 2
 msvcrt/startup.rs::args::slice::rest[run-1..] 1
-msvcrt/startup.rs::getenv::arith::env+ps*i 1
-msvcrt/startup.rs::getenv::arith::i+=1 1
-msvcrt/startup.rs::getenv::arith::var+name.len()asu32+1 1
-msvcrt/startup.rs::getenv::index::s[name.len()] 1
-msvcrt/startup.rs::getenv::slice::s[..name.len()] 1
 msvcrt/startup.rs::tests::getenv_and_putenv_share_kernel32_env::slice-api::.copy_from_slice(text.as_bytes()) 1
 msvcrt/stdio.rs::_findnext64::arith::find.index+=1 1
 msvcrt/stdio.rs::_getcwd::arith::(bytes.len()asi32+1) 1
@@ -2816,12 +2791,7 @@ opengl32/front.rs::transform_uv::arith::4+r 1
 opengl32/front.rs::transform_uv::index::m[12+r] 1
 opengl32/front.rs::transform_uv::index::m[4+r] 1
 opengl32/front.rs::transform_uv::index::m[r] 1
-opengl32/front.rs::upload_len::arith::(w*bppasusize) 1
-opengl32/front.rs::upload_len::arith::row*(h-1)+w*bppasusize 1
 opengl32/mod.rs::get_values::arith::params+i*size 1
-opengl32/mod.rs::glGenTextures::arith::s.next_texture+=1 1
-opengl32/mod.rs::glGenTextures::arith::textures+4*i 1
-opengl32/mod.rs::glGenTextures::unwrap::STATE.lock().unwrap() 1
 opengl32/mod.rs::glGetBooleanv::arith::params+iasu32 1
 opengl32/mod.rs::glGetFloatv::arith::params+4*iasu32 1
 opengl32/mod.rs::glGetIntegerv::arith::params+4*iasu32 1
@@ -2829,7 +2799,6 @@ opengl32/mod.rs::glGetString::arith::addr+kasu32 1
 opengl32/mod.rs::glGetString::index::s.strings[i] 3
 opengl32/mod.rs::glGetString::unwrap::STATE.lock().unwrap() 1
 opengl32/mod.rs::wglGetCurrentDC::unwrap::STATE.lock().unwrap() 1
-opengl32/mod.rs::wglMakeCurrent::unwrap::STATE.lock().unwrap() 1
 opengl32/pack.rs::pack::slice-api::.chunks_exact(src_row) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
 opengl32/pack.rs::pack::slice-api::.chunks_mut(pixel) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
 opengl32/pack.rs::pack::slice-api::.chunks_mut(row) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
@@ -3237,10 +3206,6 @@ shell32.rs::CommandLineToArgvW::arith::n/2 1
 shell32.rs::CommandLineToArgvW::arith::s+=2 1
 shell32.rs::CommandLineToArgvW::arith::table+2*chars 1
 shell32.rs::CommandLineToArgvW::index::line[i] 5
-shell32.rs::SHGetKnownFolderPath::arith::2*units.len()asu32 1
-shell32.rs::SHGetKnownFolderPath::arith::buf+2*iasu32 1
-shell32.rs::SHGetKnownFolderPath::unwrap::ctx.memory[rfid..][..16].try_into().unwrap() 1
-shell32.rs::SHGetKnownFolderPath::unwrap::guid[..4].try_into().unwrap() 1
 shell32.rs::create_dirs::str-slice::path[3..] 1
 starcraft.rs::install::arith::SET_VIEW_BYTES.len()/2 1
 starcraft.rs::install::arith::SET_VIEWasusize+n 1
@@ -3425,7 +3390,6 @@ user32/message.rs::MessageQueue::enqueue_message::arith::v.1+dy 1
 user32/message.rs::MessageQueue::enqueue_message::unwrap::VIEW_SCROLL.lock().unwrap() 1
 user32/message.rs::MessageQueue::msg_from_message::explicit::unreachable!("convertedinenqueue_message") 1
 user32/message.rs::MessageQueue::msg_from_message::explicit::unreachable!() 1
-user32/message.rs::PostThreadMessageA::unwrap::THREAD_MESSAGES.lock().unwrap() 1
 user32/message.rs::add_pump_hook::unwrap::PUMP_HOOKS.lock().unwrap() 1
 user32/message.rs::dinput_reads::arith::left-=dinput_gain(v,k) 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/message.rs::dinput_reads::arith::v+1 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
@@ -3433,9 +3397,6 @@ user32/message.rs::dinput_reads::arith::v+=1 1 # cursor warp and tap ordering (H
 user32/message.rs::peek_message::index::queue.messages[i] 1
 user32/message.rs::peek_message::unwrap::queue.messages.remove(i).unwrap() 1
 user32/message.rs::peek_thread_message::index::queue[i] 1
-user32/message.rs::peek_thread_message::unwrap::THREAD_MESSAGES.lock().unwrap() 1
-user32/message.rs::read_thread_message::unwrap::THREAD_MESSAGES.lock().unwrap() 2
-user32/message.rs::read_thread_message::unwrap::THREAD_MESSAGE_POSTED.wait(queue).unwrap() 1
 user32/message.rs::read_thread_message::unwrap::crate::gil::wait_until(None,take,||None).unwrap() 1
 user32/message.rs::run_pump_hooks::index::PUMP_HOOKS.lock().unwrap()[i] 1
 user32/message.rs::take_view_scroll::unwrap::VIEW_SCROLL.lock().unwrap() 1
@@ -3672,15 +3633,6 @@ webgpu/rec.rs::Rec::send::index::BUSY[slot] 1 # OpenGL front end / WebGPU layer 
 webgpu/rec.rs::Rec::send::index::BUSY[slot^1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/rec.rs::Rec::sync::index::BUSY[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/rec.rs::json_str::arith::s.len()+2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-winmm/mmio.rs::File::read_u32::arith::at+4 1
-winmm/mmio.rs::File::read_u32::unwrap::bytes.try_into().unwrap() 1
-winmm/mmio.rs::mmioAdvance::arith::buffer+len 1
-winmm/mmio.rs::mmioAdvance::arith::buffer+pos 1
-winmm/mmio.rs::mmioAscend::arith::end+=end%2 1
-winmm/mmio.rs::mmioGetInfo::arith::buffer+len 2
-winmm/mmio.rs::mmioGetInfo::arith::buffer+pos 1
-winmm/mmio.rs::mmioOpenA::arith::mmio.next_handle+=1 1
-winmm/mmio.rs::mmioSeek::arith::base+lOffsetasi64 1
 winmm/mod.rs::state::unwrap::STATE.lock().unwrap() 1
 winmm/time.rs::timeGetDevCaps::arith::ptc+4 1
 winmm/time.rs::timeGetTime::arith::(crate::idle::clock_ns()/1_000_000) 1

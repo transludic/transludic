@@ -1,6 +1,6 @@
 # Licensing: where code comes from
 
-Utsushi's own code, original and modified from Theseus, is Apache-2.0 (LICENSE). Some files hold code or
+Transludic's own code, original and modified from Theseus, is Apache-2.0 (LICENSE). Some files hold code or
 data derived from other projects, and keep those projects' licences. This page lists them and says how
 every file was classified. NOTICE carries the same list in short, and LICENSES/ holds the licence texts.
 
@@ -86,7 +86,8 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/d3dx9_27/fx.rs | the effect parser and runtime (port) | dlls/d3dx9_36/effect.c |
 | d3dx9_27/values.rs | the effect Set*/Get* value methods (port) | effect.c |
 | d3dx9_27/preshader.rs | the preshader and the constant table parser (port) | preshader.c, shader.c |
-| d3dx9_27/shader.rs | shader helpers, ID3DXConstantTable (port) | shader.c |
+| d3dx9_27/shader.rs | the shader bytecode helpers, profiles and semantics (port) | shader.c |
+| d3dx9_27/ctab.rs | ID3DXConstantTable and D3DXGetShaderConstantTable(Ex) (port) | shader.c |
 | d3dx9_27/pixel.rs | pixel formats and the pixel loader, and the format table (port) | d3dx_helpers.c, util.c |
 | d3dx9_27/math.rs | D3DX math, the same operations in the same order (port) | math.c, mesh.c, include/d3dx9math.inl |
 | d3dx9_27/image.rs | the DDS, TGA and BMP readers (in part; the PNG/JPEG paths use crates) | d3dx_helpers.c, util.c, dlls/windowscodecs/bmpdecode.c |

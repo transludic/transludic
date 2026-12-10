@@ -1,22 +1,8 @@
-//! timeBeginPeriod/timeEndPeriod's range (issue 0942). Wine: dlls/kernel32/sync.c
-//! timeBeginPeriod (MMSYSTIME_MININTERVAL 1 .. MMSYSTIME_MAXINTERVAL 65535, else
-//! TIMERR_NOCANDO); PlaySoundA's no-sound answers as PlaySoundW's (issue 0944).
+//! PlaySoundA's no-sound answers as PlaySoundW's (issue 0944). timeBeginPeriod/timeEndPeriod's
+//! range (issue 0942) is pause_tests.rs time_period.
 
 use super::*;
 use crate::test_util::context;
-
-#[test]
-fn period_range_as_wine() {
-    let mut ctx = context();
-    for p in [0, 65536, u32::MAX] {
-        assert_eq!(timeBeginPeriod(&mut ctx, p), 97);
-        assert_eq!(timeEndPeriod(&mut ctx, p), 97);
-    }
-    for p in [1, 10, 65535] {
-        assert_eq!(timeBeginPeriod(&mut ctx, p), 0);
-        assert_eq!(timeEndPeriod(&mut ctx, p), 0);
-    }
-}
 
 #[test]
 fn play_sound_a_as_play_sound_w() {

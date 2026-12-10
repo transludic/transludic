@@ -42,26 +42,26 @@ const MAX_DELAY: u32 = 65535;
 // provenance-end
 const MAX_TIMERS: usize = 16;
 
-/// The resolution is always the finest; a period outside 1..=65535 ms is TIMERR_NOCANDO
-/// (issue 0942: any period was accepted).
-// Wine: dlls/kernel32/sync.c timeBeginPeriod, timeEndPeriod (MMSYSTIME_MININTERVAL..MAXINTERVAL)
-// provenance: wine-informed dlls/kernel32/sync.c timeBeginPeriod
+/// timeBeginPeriod/timeEndPeriod: a period outside 1..=65535 ms is TIMERR_NOCANDO; any other
+/// succeeds (timers already run at the finest resolution). Wine: dlls/kernel32/sync.c
+/// timeBeginPeriod, timeEndPeriod (MMSYSTIME_MININTERVAL 1, MMSYSTIME_MAXINTERVAL 65535).
+// provenance: wine-informed dlls/kernel32/sync.c timeBeginPeriod, timeEndPeriod
+fn time_period(uPeriod: u32) -> u32 {
+    const TIMERR_NOCANDO: u32 = 97;
+    if (1..=65535).contains(&uPeriod) { TIMERR_NOERROR } else { TIMERR_NOCANDO }
+}
+
+// Wine: dlls/kernel32/sync.c timeBeginPeriod
 #[win32_derive::dllexport]
 pub fn timeBeginPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
-    if !(MIN_DELAY..=MAX_DELAY).contains(&uPeriod) {
-        return TIMERR_NOCANDO;
-    }
-    TIMERR_NOERROR
+    time_period(uPeriod)
 }
 
 // Wine: dlls/kernel32/sync.c timeEndPeriod
-// provenance: wine-informed dlls/kernel32/sync.c timeEndPeriod
+// Wine: dlls/kernel32/sync.c timeEndPeriod
 #[win32_derive::dllexport]
 pub fn timeEndPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
-    if !(MIN_DELAY..=MAX_DELAY).contains(&uPeriod) {
-        return TIMERR_NOCANDO;
-    }
-    TIMERR_NOERROR
+    time_period(uPeriod)
 }
 
 // Wine: dlls/winmm/time.c timeSetEvent: a delay outside 1..=65535 or a 17th timer fails (0);

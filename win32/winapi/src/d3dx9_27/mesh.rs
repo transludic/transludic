@@ -1556,13 +1556,14 @@ fn compute_normals(ctx: &mut Context, this: u32, adjacency: u32) -> u32 {
     };
     let live = |d: &Elem| stream(d) != 0xff;
     let decl: Vec<Elem> = m.decl.iter().copied().take_while(live).collect();
+    // Wine's loop over the declaration keeps the last match of each (issue 558).
     let pos = decl
         .iter()
-        .find(|e| e[6] == USAGE_POSITION && e[7] == 0)
+        .rfind(|e| e[6] == USAGE_POSITION && e[7] == 0)
         .copied();
     let nrm = decl
         .iter()
-        .find(|e| e[6] == USAGE_NORMAL && e[7] == 0)
+        .rfind(|e| e[6] == USAGE_NORMAL && e[7] == 0)
         .copied();
     let (Some(pos), Some(nrm)) = (pos, nrm) else {
         return D3DERR_INVALIDCALL;
@@ -1601,11 +1602,15 @@ fn compute_normals(ctx: &mut Context, this: u32, adjacency: u32) -> u32 {
             default.get(..normal_floats).unwrap_or_default(),
         );
     }
-    // read_vec3: FLOAT1/2 positions are padded with zeros.
+    // Wine: dlls/d3dx9_36/mesh.c read_vec3: FLOAT1/2 positions are padded with zeros,
+    // FLOAT3/4 read as three floats, and any other type is the zero vector (its ERR "Cannot
+    // read vec3"), not three floats of whatever the element holds (issue 558).
+    // provenance: wine-informed dlls/d3dx9_36/mesh.c read_vec3, D3DXComputeTangentFrameEx
     let pf = match pos[4] {
         FLOAT1 => 1usize,
         FLOAT2 => 2,
-        _ => 3,
+        FLOAT3 | FLOAT4 => 3,
+        _ => 0,
     };
     let read_pos = |vb: &[u8], i: u32| {
         let mut v = vec3_at(vb, vsize, i, offset(&pos));
@@ -2328,6 +2333,9 @@ pub mod ID3DXMesh {
             out,
             &[IID_ID3DXBASEMESH, IID_ID3DXMESH],
             AddRef,
+            // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_QueryInterface leaves *out on a miss.
+            // provenance: wine-informed dlls/d3dx9_36/mesh.c d3dx9_mesh_QueryInterface
+            false,
         )
     }
 
@@ -2877,13 +2885,37 @@ pub mod ID3DXMesh {
         if mesh(this).is_none() {
             return D3DERR_INVALIDCALL;
         }
-        if attrib_table_size == 0 && attrib_table != 0 {
-            return D3DERR_INVALIDCALL;
+        // Wine: dlls/d3dx9_36/mesh.c d3dx9_mesh_SetAttributeTable (a malloc of the table's
+        // size, E_OUTOFMEMORY when it fails; a table with no size is INVALIDCALL).
+        // provenance: wine-informed dlls/d3dx9_36/mesh.c d3dx9_mesh_SetAttributeTable
+        if attrib_table_size == 0 {
+            if attrib_table != 0 {
+                return D3DERR_INVALIDCALL;
+            }
+            update(this, |m| m.table = Vec::new());
+            return S_OK;
         }
-        let table: Vec<[u32; 5]> = (0..attrib_table_size.min(0x0100_0000))
-            .map(|i| {
-                ctx.memory
-                    .read(attrib_table.wrapping_add(i.wrapping_mul(20)))
+        // Past what a 32-bit malloc gives (or a size that wraps in Wine's 32-bit size_t, which
+        // Wine would allocate short and overrun): E_OUTOFMEMORY, as Wine's failed malloc.
+        let Some(size) = attrib_table_size
+            .checked_mul(20)
+            .filter(|&n| u64::from(n) <= super::pixel::MAX_ALLOC)
+        else {
+            return E_OUTOFMEMORY;
+        };
+        let Some(raw) = crate::guest::bytes(&ctx.memory, attrib_table, size as usize) else {
+            // Wine's CopyMemory would fault on a table that isn't the program's memory.
+            crate::guest::bad_pointer("ID3DXMesh::SetAttributeTable", attrib_table);
+            return D3DERR_INVALIDCALL;
+        };
+        let table: Vec<[u32; 5]> = raw
+            .chunks_exact(20)
+            .map(|c| {
+                let mut e = [0u32; 5];
+                for (w, b) in e.iter_mut().zip(c.chunks_exact(4)) {
+                    *w = u32::from_le_bytes(b.try_into().unwrap_or([0; 4]));
+                }
+                e
             })
             .collect();
         update(this, |m| m.table = table);
