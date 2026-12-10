@@ -1567,11 +1567,19 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32
     let Some((data, o)) = object_data(ctx, surface) else {
         return D3DERR_INVALIDCALL;
     };
+    // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map: "Sub-resource is already
+    // mapped" -> WINED3DERR_INVALIDCALL, the D3DLOCKED_RECT left as it was (issue 1044).
+    if o.locks != 0 {
+        return D3DERR_INVALIDCALL;
+    }
     {
         let mut st = lock();
         if gl_backed(&st, surface) {
             // GL holds a render target's contents.
             backend::read_back(ctx, &mut st, surface, surface);
+            if let Some(o) = st.objects.get_mut(&surface) {
+                o.locks += 1;
+            }
         } else if let Some(o) = st.objects.get_mut(&surface) {
             o.locks += 1;
             if !read_only {
@@ -1589,9 +1597,15 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32
     let (pitch, _) = image_size(o.format, o.width, o.height);
     let mut bits = data;
     if rect != 0 {
+        // A rectangle outside the surface is mapped anyway, as Windows XP and Wine do for 2D
+        // resources (dlls/wined3d/device.c wined3d_device_context_map; d3d9 tests
+        // test_lockrect_invalid: C&C3 depends on it). The offset is Wine's unsigned 32-bit
+        // math (texture.c texture_resource_sub_resource_map), so it wraps rather than panics.
         let [left, top, _, _]: [u32; 4] = ctx.memory.read(rect);
         let (block, bytes) = format_block(o.format);
-        bits += top / block * pitch + left / block * bytes;
+        bits = bits
+            .wrapping_add((top / block).wrapping_mul(pitch))
+            .wrapping_add((left / block).wrapping_mul(bytes));
     }
     ctx.memory.write::<[u32; 2]>(locked, [pitch, bits]);
     S_OK
@@ -1820,18 +1834,60 @@ fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32) -> u32 {
     let Some((data, o)) = object_data(ctx, volume) else {
         return D3DERR_INVALIDCALL;
     };
+    // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map: already mapped ->
+    // WINED3DERR_INVALIDCALL (d3d9 tests test_lockbox_invalid).
+    if o.locks != 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    let (block, bytes) = format_block(o.format);
+    let bx = (bx != 0).then(|| ctx.memory.read::<[u32; 6]>(bx));
+    // Wine: dlls/wined3d/resource.c wined3d_resource_check_box_dimensions; for a volume
+    // (not a 2D resource) wined3d_device_context_map refuses a box outside it or off its
+    // blocks (d3d9 tests test_lockbox_invalid; issue 1045).
+    if let Some([l, t, r, b, f, k]) = bx {
+        let off_block = |v: u32, end: u32| v % block != 0 && v != end;
+        if l >= r
+            || r > o.width
+            || t >= b
+            || b > o.height
+            || f >= k
+            || k > o.depth.max(1)
+            || l % block != 0
+            || t % block != 0
+            || off_block(r, o.width)
+            || off_block(b, o.height)
+        {
+            return D3DERR_INVALIDCALL;
+        }
+    }
     if let Some(o) = lock().objects.get_mut(&volume) {
         mark_dirty(o);
+        o.locks += 1;
     }
     let (pitch, slice) = image_size(o.format, o.width, o.height);
     let mut bits = data;
-    if bx != 0 {
-        let [left, top, _, _, front, _]: [u32; 6] = ctx.memory.read(bx);
-        let (block, bytes) = format_block(o.format);
-        bits += front * slice + top / block * pitch + left / block * bytes;
+    if let Some([left, top, _, _, front, _]) = bx {
+        bits = bits
+            .wrapping_add(front.wrapping_mul(slice))
+            .wrapping_add((top / block).wrapping_mul(pitch))
+            .wrapping_add((left / block).wrapping_mul(bytes));
     }
     ctx.memory.write::<[u32; 3]>(locked, [pitch, slice, bits]);
     S_OK
+}
+
+// provenance: wine-informed dlls/d3d9/volume.c d3d9_volume_UnlockBox
+/// UnlockBox of a volume (or a volume texture's level). Wine: dlls/wined3d/texture.c
+/// texture_resource_sub_resource_unmap: not mapped -> WINEDDERR_NOTLOCKED, which d3d9 returns
+/// as D3DERR_INVALIDCALL (d3d9 tests test_lockbox_invalid).
+fn unlock_box(volume: u32) -> u32 {
+    match lock().objects.get_mut(&volume) {
+        Some(o) if o.locks != 0 => {
+            o.locks -= 1;
+            S_OK
+        }
+        _ => D3DERR_INVALIDCALL,
+    }
 }
 
 /// D3DSURFACE_DESC { Format, Type, Usage, Pool, MultiSampleType, MultiSampleQuality, Width,
@@ -6654,9 +6710,10 @@ pub mod IDirect3DVolume9 {
 
     /// HRESULT ()
     #[win32_derive::dllexport]
-    pub fn UnlockBox(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn UnlockBox(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVolume9::UnlockBox");
-        S_OK
+        // Wine: dlls/d3d9/volume.c d3d9_volume_UnlockBox
+        unlock_box(this)
     }
 }
 
@@ -6808,7 +6865,10 @@ pub mod IDirect3DVertexBuffer9 {
         note("IDirect3DVertexBuffer9::Lock");
         match object_data(ctx, this) {
             Some((data, _)) => {
-                ctx.memory.write::<u32>(ppbData, data + OffsetToLock);
+                // Wine: dlls/wined3d/buffer.c buffer_resource_sub_resource_map: base + offset,
+                // unchecked (a buffer's map box isn't refused); 32-bit pointer math (issue 1045).
+                ctx.memory
+                    .write::<u32>(ppbData, data.wrapping_add(OffsetToLock));
                 note_locked(this, OffsetToLock, SizeToLock, Flags);
                 S_OK
             }
@@ -6994,7 +7054,10 @@ pub mod IDirect3DIndexBuffer9 {
         note("IDirect3DIndexBuffer9::Lock");
         match object_data(ctx, this) {
             Some((data, _)) => {
-                ctx.memory.write::<u32>(ppbData, data + OffsetToLock);
+                // Wine: dlls/wined3d/buffer.c buffer_resource_sub_resource_map: base + offset,
+                // unchecked (a buffer's map box isn't refused); 32-bit pointer math (issue 1045).
+                ctx.memory
+                    .write::<u32>(ppbData, data.wrapping_add(OffsetToLock));
                 note_locked(this, OffsetToLock, SizeToLock, Flags);
                 S_OK
             }
@@ -7770,9 +7833,14 @@ pub mod IDirect3DVolumeTexture9 {
 
     /// HRESULT (UINT Level)
     #[win32_derive::dllexport]
-    pub fn UnlockBox(_ctx: &mut Context, _this: u32, _Level: u32) -> u32 {
+    pub fn UnlockBox(_ctx: &mut Context, this: u32, Level: u32) -> u32 {
         note("IDirect3DVolumeTexture9::UnlockBox");
-        S_OK
+        // Wine: dlls/d3d9/texture.c d3d9_texture_3d_UnlockBox (an invalid level:
+        // D3DERR_INVALIDCALL)
+        match super::level(this, 0, Level) {
+            Some(volume) => unlock_box(volume),
+            None => D3DERR_INVALIDCALL,
+        }
     }
 
     /// HRESULT (const D3DBOX *dirty_box)
@@ -8234,6 +8302,8 @@ mod stateblock_tests;
 mod edge_tests_autogen;
 #[cfg(test)]
 mod edge_tests_instancing;
+#[cfg(test)]
+mod edge_tests_locks;
 #[cfg(test)]
 mod edge_tests_surface_copy;
 #[cfg(test)]
