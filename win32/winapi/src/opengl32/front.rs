@@ -3226,7 +3226,12 @@ pub fn glClear(_ctx: &mut Context, mask: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    change(|g| unsafe { g.r.gl.clear(mask) });
+    // Only GL_RENDER clears (Mesa: main/clear.c _mesa_Clear, RenderMode != GL_RENDER returns).
+    change(|g| {
+        if g.legacy.rasterizes() {
+            unsafe { g.r.gl.clear(mask) }
+        }
+    });
 }
 
 #[cfg(test)]

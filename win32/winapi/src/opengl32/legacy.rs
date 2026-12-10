@@ -1412,7 +1412,7 @@ pub fn glRenderMode(_ctx: &mut Context, mode: u32) -> u32 {
     if mode != GL_RENDER {
         crate::faked::faked!(
             "opengl32",
-            "glRenderMode(GL_SELECT/GL_FEEDBACK): no hit or feedback records (glRenderMode answers 0), primitives still drawn (GL 1.1 spec 5.2, 5.3)"
+            "glRenderMode(GL_SELECT/GL_FEEDBACK): no hit or feedback records (glRenderMode answers 0); primitives and clears are dropped (GL 1.1 spec 5.2, 5.3)"
         );
     }
     0
@@ -1646,8 +1646,8 @@ pub fn glInterleavedArrays(ctx: &mut Context, format: u32, stride: i32, ptr: u32
 #[win32_derive::dllexport]
 pub fn glAreTexturesResident(ctx: &mut Context, n: i32, textures: u32, _residences: u32) -> u32 {
     if crate::gl::active() || crate::opengl32_core::active() {
-        // The compat and core fronts: as before legacy.rs (main forwarded both to gl/), GL_TRUE
-        // with residences untouched (GL_FALSE would say they were written).
+        // The compat and core fronts: as before legacy.rs (main forwarded both to gl/):
+        // gl::exports writes 1 into each residence and answers GL_TRUE.
         return crate::gl::exports::glAreTexturesResident(ctx, n as u32, textures, _residences);
     }
     if !list::outside_begin_end() {

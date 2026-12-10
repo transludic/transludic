@@ -616,6 +616,10 @@ mod review1 {
             }
             glEnd(ctx);
             assert_eq!(center(), [0, 0, 0, 255], "nothing drawn in GL_SELECT");
+            // Nor cleared (Mesa: main/clear.c _mesa_Clear).
+            glClearColor(ctx, 0., 0., 1., 1.);
+            glClear(ctx, GL_COLOR_BUFFER_BIT);
+            assert_eq!(center(), [0, 0, 0, 255], "no clear in GL_SELECT");
             glRenderMode(ctx, GL_RENDER);
             glBegin(ctx, GL_QUADS);
             for (x, y) in [(-1f32, -1f32), (1., -1.), (1., 1.), (-1., 1.)] {
