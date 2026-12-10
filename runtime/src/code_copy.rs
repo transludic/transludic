@@ -11,6 +11,7 @@
 //! into about 70 places) is run by the interpreter instead: its range becomes interpretable
 //! code, and the interpreter decodes the bytes actually there.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::{Context, FuncFn};
@@ -77,7 +78,36 @@ pub(crate) fn record(dst: u32, len: u32, src: u32) {
         checked: false,
         patched: false,
     });
+    drop(copies);
+    // Published after the record (Release; recheck's loads Acquire): a thread that sees the
+    // span finds the record under the lock.
+    SPAN_LO.fetch_min(dst, Ordering::Release);
+    SPAN_HI.fetch_max(dst.saturating_add(len), Ordering::Release);
 }
+
+/// Something other than code was copied over `len` bytes at `dst`: a copy record there may be
+/// stale (issue 905). It is kept but compared again at its next dispatch (copied_code), which
+/// hands it to the interpreter if its bytes no longer match the original's: a program that
+/// patches an address into copied code (rep movsd of a few bytes) keeps running.
+fn recheck(dst: u32, len: u32) {
+    let end = dst.wrapping_add(len);
+    if len == 0 || end <= SPAN_LO.load(Ordering::Acquire) || dst >= SPAN_HI.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    for c in copies.iter_mut() {
+        if dst < c.dst.wrapping_add(c.len) && c.dst < end {
+            c.checked = false;
+            c.patched = false;
+        }
+    }
+}
+
+/// The span of every recorded copy (lowest start, highest end; empty until one is): what a
+/// bulk copy must touch to need recheck's lock, so ordinary memcpys stay lock-free.
+static SPAN_LO: AtomicU32 = AtomicU32::new(u32::MAX);
+static SPAN_HI: AtomicU32 = AtomicU32::new(0);
 
 impl Context {
     /// The translated address standing in for `pc`, when `pc` lies in copied code.
@@ -112,17 +142,20 @@ impl Context {
     /// entry of a translated function.
     #[inline]
     pub(crate) fn note_copy(&self, dst: u32, len: u32, src: u32) {
-        let pages = CODE_PAGES.get_or_init(|| CodePages::new(self.funcs));
-        if pages.table == self.funcs.as_ptr() as usize && !pages.has_code(src) {
+        if len == 0 {
             return;
         }
-        if self
-            .funcs
-            .binary_search_by_key(&src, |(addr, _)| *addr)
-            .is_ok()
-        {
+        let pages = CODE_PAGES.get_or_init(|| CodePages::new(self.funcs));
+        let code = !(pages.table == self.funcs.as_ptr() as usize && !pages.has_code(src))
+            && self
+                .funcs
+                .binary_search_by_key(&src, |(addr, _)| *addr)
+                .is_ok();
+        if code {
             log::info!("code at {src:#x} copied to {dst:#x} ({len} bytes)");
             record(dst, len, src);
+        } else {
+            recheck(dst, len);
         }
     }
 }
@@ -133,6 +166,39 @@ mod tests {
 
     fn f(_: &mut Context, pc: u32) -> u32 {
         pc
+    }
+
+    /// Issue 905: a rep movs of non-code over a recorded copy has the copy compared again at
+    /// its next dispatch (it may now differ from the original); one elsewhere, or of 0 bytes,
+    /// leaves it alone.
+    #[test]
+    fn non_code_copy_over_a_copy_rechecks_it() {
+        let checked = |a: u32| {
+            COPIES
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|c| c.dst == a)
+                .map(|c| c.checked)
+        };
+        record(0x7100_0000, 16, 0x401000);
+        record(0x7200_0000, 16, 0x401000);
+        for c in COPIES.lock().unwrap().iter_mut() {
+            if c.dst == 0x7100_0000 || c.dst == 0x7200_0000 {
+                c.checked = true;
+            }
+        }
+        let ctx = crate::test_context();
+        ctx.note_copy(0x7100_0004, 4, 0x1234);
+        ctx.note_copy(0x7200_0004, 0, 0x1234);
+        assert_eq!(
+            checked(0x7100_0000),
+            Some(false),
+            "overwritten: kept, compared again"
+        );
+        assert_eq!(checked(0x7200_0000), Some(true), "0 bytes: untouched");
+        ctx.note_copy(0x7300_0000, 64, 0x1234);
+        assert_eq!(checked(0x7200_0000), Some(true), "elsewhere: untouched");
     }
 
     #[test]

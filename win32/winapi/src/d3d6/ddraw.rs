@@ -297,6 +297,13 @@ pub mod IDirectDraw {
         // GetCaps a DDSCAPS, told apart by note_iface).
         match create_surface(ctx, surface_desc) {
             Ok(s) => {
+                // Wine: dlls/ddraw/ddraw.c ddraw1_CreateSurface (ddraw_surface_create version 1).
+                // The chain's buffers and mip levels made with it are version 1 too.
+                for (k, x) in lock().surfaces.iter_mut() {
+                    if *k == s || x.root == s {
+                        x.v1 = true;
+                    }
+                }
                 note_iface(s, IFACE_V1);
                 out_ptr(ctx, surface, s);
                 DD_OK
@@ -991,28 +998,67 @@ pub mod IDirectDrawSurface4 {
     #[win32_derive::dllexport]
     pub fn AddAttachedSurface(_ctx: &mut Context, this: u32, attachment: u32) -> u32 {
         note("IDirectDrawSurface4::AddAttachedSurface");
-        // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface
-        // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface (a Z buffer on a device's target
-        // becomes its depth buffer: d3d_device_update_depth_stencil)
+        // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_attach_surface
+        // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface and
+        // ddraw_surface_attach_surface (a Z buffer on a device's target becomes its depth
+        // buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
-        let added = {
-            let mut st = lock();
-            if !st.surfaces.contains_key(&a) {
-                return DDERR_INVALIDPARAMS;
-            }
-            let Some(s) = st.surfaces.get_mut(&this) else {
-                return DDERR_INVALIDOBJECT;
+        let (Some(t), Some(x)) = (surf(this), surf(a)) else {
+            return if surf(this).is_none() {
+                DDERR_INVALIDOBJECT
+            } else {
+                DDERR_INVALIDPARAMS
             };
-            let added = !s.attached.contains(&a);
-            if added {
-                s.attached.push(a);
-            }
-            added
         };
-        if added {
-            surface_addref(a);
-            refresh_screen_objects();
+        if a == this {
+            return DDERR_CANNOTATTACHSURFACE;
         }
+        // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface: primaries and
+        // offscreen plain surfaces attach to each other only at the same size; otherwise only a
+        // Z buffer to a primary or 3D device surface (or, for IDirectDraw's surfaces, a flip
+        // attachment, below).
+        const PLAIN: u32 = DDSCAPS_PRIMARYSURFACE | DDSCAPS_OFFSCREENPLAIN;
+        const NOT_FLIP: u32 = DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE | DDSCAPS_OVERLAY;
+        // Wine's surface_attachable_for_flip: an IDirectDraw (version 1) surface, not made with
+        // another, neither Z buffer, texture nor overlay.
+        let for_flip = x.v1 && x.root == 0 && x.caps & NOT_FLIP == 0;
+        if t.caps & PLAIN != 0 && x.caps & PLAIN != 0 {
+            if x.width != t.width || x.height != t.height {
+                return DDERR_CANNOTATTACHSURFACE;
+            }
+        } else if (t.caps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_3DDEVICE) == 0
+            || x.caps & DDSCAPS_ZBUFFER == 0)
+            && !(t.v1 && t.caps & NOT_FLIP == 0 && for_flip)
+        {
+            return DDERR_CANNOTATTACHSURFACE;
+        }
+        // Already attached somewhere (Wine: ddraw_surface_attach_surface's next_attached /
+        // first_attached check): attached to a surface, holding attachments of its own, or
+        // made with another surface (a chain's buffers, mip levels).
+        let attached_somewhere = x.root != 0
+            || x.back_count > 0
+            || !x.attached.is_empty()
+            || chain_of(a).is_some()
+            || lock().surfaces.values().any(|y| y.attached.contains(&a));
+        if attached_somewhere {
+            return DDERR_SURFACEALREADYATTACHED;
+        }
+        // DirectX 3's flipping chains built by hand (Wine: ddraw_surface_attach_surface's
+        // surface_attachable_for_flip branch, which makes both flippable and links them in a
+        // ring): not built here. Less than Wine, said loudly; v4 surfaces attach plainly, as in
+        // Wine.
+        if for_flip {
+            crate::faked::faked!(
+                "d3d6",
+                "IDirectDrawSurface::AddAttachedSurface of a plain surface (a flipping chain built by hand): refused (DDERR_CANNOTATTACHSURFACE)"
+            );
+            return DDERR_CANNOTATTACHSURFACE;
+        }
+        if let Some(s) = lock().surfaces.get_mut(&this) {
+            s.attached.push(a);
+        }
+        surface_addref(a);
+        refresh_screen_objects();
         // A Z-buffer attached to the device's render target becomes its depth buffer.
         let (zcaps, aobj) = surf(a).map_or((0, 0), |x| (x.caps, x.obj));
         let tobj = surf(this).map_or(0, |x| x.obj);
@@ -1113,21 +1159,26 @@ pub mod IDirectDrawSurface4 {
     ) -> u32 {
         note("IDirectDrawSurface4::DeleteAttachedSurface");
         // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_delete_attached_surface
-        // Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface (a Z buffer detached from
-        // the device's target stops being its depth buffer: d3d_device_update_depth_stencil)
+        // Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface (a Z buffer detached
+        // from the device's target stops being its depth buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
-        let removed = {
-            let mut st = lock();
-            match st.surfaces.get_mut(&this) {
-                Some(s) if s.attached.contains(&a) => {
-                    s.attached.retain(|x| *x != a);
-                    true
-                }
-                _ => false,
-            }
+        let Some(x) = surf(a) else {
+            return DDERR_CANNOTDETACHSURFACE;
         };
-        if !removed {
-            return DDERR_NOTFOUND;
+        if !surf(this).is_some_and(|t| t.attached.contains(&a)) {
+            return DDERR_CANNOTDETACHSURFACE;
+        }
+        // What CreateSurface made with another surface (a chain's back buffers, mip levels)
+        // and a chain's front (back_count) stay: DDERR_CANNOTDETACHSURFACE. A plain primary
+        // (FRONTBUFFER here without FLIP) detaches, as in Wine.
+        if x.root != 0 || x.back_count > 0 {
+            return DDERR_CANNOTDETACHSURFACE;
+        }
+        {
+            let mut st = lock();
+            if let Some(t) = st.surfaces.get_mut(&this) {
+                t.attached.retain(|y| *y != a);
+            }
         }
         let aobj = surf(a).map_or(0, |x| x.obj);
         {
@@ -1174,16 +1225,57 @@ pub mod IDirectDrawSurface4 {
 
     /// HRESULT (IDirectDrawSurface4 *dst_surface; DWORD flags)
     #[win32_derive::dllexport]
+    // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface1_Flip
     pub fn Flip(ctx: &mut Context, this: u32, dst_surface: u32, _flags: u32) -> u32 {
         note("IDirectDrawSurface4::Flip");
-        let back = if dst_surface != 0 {
-            surface_of(dst_surface)
-        } else {
-            surf(this)
-                .and_then(|s| s.attached.first().copied())
-                .unwrap_or(this)
+        let Some(s) = surf(this) else {
+            return DDERR_INVALIDOBJECT;
         };
-        present(ctx, back);
+        // Wine: dlls/ddraw/surface.c ddraw_surface1_Flip: DDERR_NOTFLIPPABLE for a flip to
+        // itself, of a surface that isn't flippable or isn't a front buffer (or overlay), and
+        // to a surface not in its chain (an unknown one included).
+        let dst = (dst_surface != 0).then(|| surface_of(dst_surface));
+        if dst == Some(this)
+            || s.caps & (DDSCAPS_FRONTBUFFER | DDSCAPS_OVERLAY) == 0
+            || s.caps & DDSCAPS_FLIP == 0
+        {
+            return DDERR_NOTFLIPPABLE;
+        }
+        let chain = flip_chain(this);
+        if chain.is_empty() {
+            return DDERR_NOTFLIPPABLE;
+        }
+        // The pixels move along the chain: without a target each buffer takes the next one's
+        // (the front the first back buffer's, the last back buffer the front's); with one,
+        // the front and it swap.
+        let order: Vec<u32> = match dst {
+            Some(d) if chain.contains(&d) => vec![this, d],
+            Some(_) => return DDERR_NOTFLIPPABLE,
+            None => std::iter::once(this).chain(chain).collect(),
+        };
+        // A buffer locked or with a DC out: refused, DDERR_SURFACEBUSY, one of Flip's documented
+        // codes (Microsoft's IDirectDrawSurface4::Flip reference). Wine differs: its Flip
+        // renames the wined3d textures with their maps (dlls/ddraw/surface.c
+        // ddraw_surface1_Flip), so the program's Unlock or ReleaseDC then meets another
+        // buffer's. Here Lock and the DC are kept per surface, over an object Flip moves, so
+        // moving them is refused rather than done halfway.
+        if order
+            .iter()
+            .any(|k| surf(*k).is_some_and(|x| x.lock.is_some()) || has_dc(*k))
+        {
+            crate::faked::faked!(
+                "d3d6",
+                "Flip with a chain buffer locked or its DC out: refused (DDERR_SURFACEBUSY; Wine moves the map)"
+            );
+            return DDERR_SURFACEBUSY;
+        }
+        // Not checked (Wine: DDERR_NOEXCLUSIVEMODE for a primary outside exclusive mode): this
+        // DirectDraw keeps no cooperative level per object, and programs' probe objects set
+        // DDSCL_NORMAL beside the one in exclusive mode.
+        rotate_buffers(&order);
+        if s.caps & DDSCAPS_PRIMARYSURFACE != 0 {
+            present(ctx, this);
+        }
         DD_OK
     }
 
@@ -1355,6 +1447,13 @@ pub mod IDirectDrawSurface4 {
         note("IDirectDrawSurface4::SetColorKey");
         const DDCKEY_SRCBLT: u32 = 8;
         if flags & DDCKEY_SRCBLT == 0 {
+            // An ignored flag: a soft kind (strict Thief runs set destination keys; review
+            // ddcov5-fixes ae6dd819).
+            crate::faked::faked!(
+                kind: "ignores-fails",
+                "d3d6",
+                "IDirectDrawSurface4::SetColorKey: destination and overlay keys are accepted and ignored"
+            );
             return DD_OK;
         }
         let key = (color_key != 0).then(|| ctx.memory.read::<[u32; 2]>(color_key));
@@ -1629,6 +1728,7 @@ pub mod IDirectDrawPalette {
     }
 
     /// HRESULT (DWORD dwFlags; DWORD dwStartingEntry; DWORD dwCount; LPPALETTEENTRY lpEntries)
+    // Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries
     #[win32_derive::dllexport]
     pub fn SetEntries(
         ctx: &mut Context,
@@ -1649,8 +1749,17 @@ pub mod IDirectDrawPalette {
             }
             *p
         };
-        // Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries (the primary's palette: the
-        // front buffer is shown again in the new colors).
+        palette_changed(ctx, this, &p);
+        DD_OK
+    }
+}
+
+/// Palette `this` has new entries `p`: what SetEntries shows of them. Texture2::Load copies
+/// entries straight into a palette and calls this once per palette it changed.
+// Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries (the primary's palette: the front buffer
+// is shown again in the new colors).
+pub(super) fn palette_changed(ctx: &mut Context, this: u32, p: &[[u8; 4]; 256]) {
+    {
         // The screen's palette converts the primary chain; a texture showing this palette (the
         // screen's too, possibly) takes the new colors as its texture palette (issue 503).
         let (screen, textured) = {
@@ -1663,15 +1772,14 @@ pub mod IDirectDrawPalette {
             (screen, textured)
         };
         if screen {
-            screen_palette_changed(ctx, &p);
+            screen_palette_changed(ctx, p);
         }
         if textured || !screen {
             let mut st = d3d9::lock();
-            st.palettes.insert(0, p);
+            st.palettes.insert(0, *p);
             drop(st);
-            backend::set_palette(&p);
+            backend::set_palette(p);
         }
-        DD_OK
     }
 }
 
@@ -1680,6 +1788,31 @@ fn screen_chain(st: &State, s: u32) -> bool {
     st.surfaces
         .get(&st.primary)
         .is_some_and(|p| p.attached.contains(&s))
+        || primary_chain_has(st, s)
+}
+
+/// Whether `s` is one of the primary's flipping chain's back buffers (every one, not just the
+/// first attached). Walks the state already locked.
+fn primary_chain_has(st: &State, s: u32) -> bool {
+    let front = st.primary;
+    let mut cur = front;
+    for _ in 0..=MAX_BACK_BUFFERS {
+        let Some(next) = st.surfaces.get(&cur).and_then(|c| {
+            c.attached.iter().copied().find(|a| {
+                *a != front
+                    && st.surfaces.get(a).is_some_and(|x| {
+                        x.caps & DDSCAPS_FLIP != 0 && x.caps2 & DDSCAPS2_MIPMAPSUBLEVEL == 0
+                    })
+            })
+        }) else {
+            return false;
+        };
+        if next == s {
+            return true;
+        }
+        cur = next;
+    }
+    false
 }
 
 /// IDirectDrawClipper: 9 methods (windowed programs clip to their window; accepted and

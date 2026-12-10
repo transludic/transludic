@@ -215,6 +215,14 @@ pub(crate) fn dump_frame<'a>(
 ) {
     use std::sync::atomic::Ordering;
     let n = super::script::FRAMES.fetch_add(1, Ordering::Relaxed);
+    // THESEUS_EXIT_AFTER_FRAMES: a normal exit (atexit handlers run) once that many are presented.
+    if super::script::exit_after_frames_due(
+        super::script::EXIT_AFTER_FRAMES.load(Ordering::Relaxed),
+        n.saturating_add(1),
+    ) {
+        log::info!("THESEUS_EXIT_AFTER_FRAMES: {} frames presented, exiting", n.saturating_add(1));
+        std::process::exit(0);
+    }
     crate::interp::cold_report();
     // A scripted step waiting for a pixel (THESEUS_INPUT until/tapuntil, or a bot step's
     // input) looks at every other frame.
@@ -353,7 +361,7 @@ impl State {
     }
 }
 
-/// Wine: dlls/user32/win.c CreateWindowExA (WIN_CreateWindowEx, NtUserCreateWindowEx).
+// Wine: dlls/user32/win.c CreateWindowExA (WIN_CreateWindowEx, NtUserCreateWindowEx)
 #[win32_derive::dllexport]
 pub fn CreateWindowExA(
     ctx: &mut Context,
@@ -386,18 +394,23 @@ pub fn CreateWindowExA(
     ) {
         return hwnd;
     }
+    let Ok(menu) = super::menu::host_create_menu(_dwStyle, _hMenu) else {
+        return HWND::null();
+    };
     // (An unreadable or NULL title is empty: issue 1022.)
     let name = super::guestmem::str_a(&ctx.memory, lpWindowName.addr).unwrap_or_default();
-    state().create_window(CreateWindowArgs {
+    let hwnd = state().create_window(CreateWindowArgs {
         name,
         x: X,
         y: Y,
         width: nWidth.value(),
         height: nHeight.value(),
-    })
+    });
+    super::menu::set_host_menu(hwnd.to_raw(), menu);
+    hwnd
 }
 
-/// Wine: dlls/user32/win.c CreateWindowExW (WIN_CreateWindowEx, NtUserCreateWindowEx).
+// Wine: dlls/user32/win.c CreateWindowExW (WIN_CreateWindowEx, NtUserCreateWindowEx)
 #[win32_derive::dllexport]
 pub fn CreateWindowExW(
     ctx: &mut Context,
@@ -430,14 +443,19 @@ pub fn CreateWindowExW(
     ) {
         return hwnd;
     }
+    let Ok(menu) = super::menu::host_create_menu(_dwStyle, _hMenu) else {
+        return HWND::null();
+    };
     let name = super::guestmem::str_w(&ctx.memory, lpWindowName.addr).unwrap_or_default();
-    state().create_window(CreateWindowArgs {
+    let hwnd = state().create_window(CreateWindowArgs {
         name,
         x: X,
         y: Y,
         width: nWidth.value(),
         height: nHeight.value(),
-    })
+    });
+    super::menu::set_host_menu(hwnd.to_raw(), menu);
+    hwnd
 }
 
 /// Wine: dlls/win32u/window.c NtUserShowWindow (show_window: visibility, then the minimized or

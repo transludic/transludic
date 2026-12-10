@@ -51,6 +51,23 @@ pub fn bytes<'m>(mem: &'m Memory, addr: u32, len: usize) -> Option<&'m [u8]> {
     mem.bytes.get(start..start.checked_add(len)?)
 }
 
+/// How many of `count` 16-byte RECTs from guest address `rects` lie in guest memory (0 for a
+/// NULL `rects`): a rect list a program passes is read no further than the memory goes. Rects
+/// dropped that way are a bad pointer (logged by bad_pointer, where Windows would fault).
+#[track_caller]
+pub fn rect_count_in_memory(mem: &Memory, rects: u32, count: u32) -> u32 {
+    if rects == 0 {
+        return 0;
+    }
+    // (Guest addresses fold onto the memory's bytes: the room is from the folded index.)
+    let room = (mem.bytes.len() as u64).saturating_sub(u64::from(runtime::fold(rects))) >> 4;
+    let n = count.min(u32::try_from(room).unwrap_or(u32::MAX));
+    if n < count {
+        bad_pointer("rect list", rects.wrapping_add(n.wrapping_mul(16)));
+    }
+    n
+}
+
 /// The `len` bytes at guest address `addr`, writable, if all of them are guest memory.
 pub fn bytes_mut<'m>(mem: &'m mut Memory, addr: u32, len: usize) -> Option<&'m mut [u8]> {
     let start = range(addr, len)?;
@@ -136,10 +153,19 @@ pub fn copy(mem: &mut Memory, dst: u32, src: u32, len: usize) -> bool {
     if dst < NULL_PAGE_END && len != 0 {
         return false;
     }
-    match user_bytes(mem, src, len).map(|s| s.to_vec()) {
-        Some(data) => write_bytes(mem, dst, &data),
-        None => false,
+    // Both ranges checked, then moved within the memory: no host buffer (a realloc of a
+    // 200 MB block mustn't allocate and copy twice on the host).
+    if user_bytes(mem, src, len).is_none() || bytes(mem, dst, len).is_none() {
+        return false;
     }
+    let (Some(s), Some(d)) = (range(src, len), range(dst, len)) else {
+        return false;
+    };
+    let Some(end) = s.checked_add(len) else {
+        return false;
+    };
+    mem.bytes.copy_within(s..end, d);
+    true
 }
 
 /// Where `addr` is in the guest memory's bytes, if `len` bytes from it fold to one range.

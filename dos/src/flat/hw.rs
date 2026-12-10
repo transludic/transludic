@@ -939,6 +939,45 @@ fn ascii(scan: u8, shift: bool) -> u8 {
     t.get(scan as usize).copied().unwrap_or(0)
 }
 
+/// A key pressed or released: its scancode (E0-prefixed for an extended key) for IRQ1; the
+/// shift state at 0040:0017h; and, for a press, a keystroke in the BIOS buffer. The shift,
+/// Ctrl, Alt and lock keys change the shift state only: the BIOS's int 09h puts no keystroke
+/// in the buffer for them (IBM PC AT Technical Reference, BIOS keyboard routine; RBIL INT 09,
+/// INT 16/AH=00h and MEM 0040h:0017h; issue 1152).
+pub(super) fn key_event(
+    st: &mut super::State,
+    memory: &mut Memory,
+    scancode: u8,
+    extended: bool,
+    up: bool,
+) {
+    if extended {
+        st.hw.kbd_queue.push_back(0xe0);
+    }
+    st.hw
+        .kbd_queue
+        .push_back(scancode | if up { 0x80 } else { 0 });
+    // Shift state for the BIOS (0040:0017).
+    let bit = match scancode {
+        0x2a => 2,
+        0x36 => 1,
+        0x1d => 4,
+        0x38 => 8,
+        _ => 0,
+    };
+    let flags = memory.read::<u8>(0x417);
+    memory.write::<u8>(0x417, if up { flags & !bit } else { flags | bit });
+    // Caps, Num and Scroll Lock state (0040:0017h bits 6, 5, 4) isn't tracked: the keys'
+    // events can't tell it (WebKit sends Caps Lock on as a keydown alone and off as a keyup
+    // alone), so it needs the host's modifier state (issue 1198).
+    // Left/right Shift, Ctrl, Alt, Caps Lock, Num Lock, Scroll Lock.
+    let modifier = matches!(scancode, 0x2a | 0x36 | 0x1d | 0x38 | 0x3a | 0x45 | 0x46);
+    if !up && !modifier && st.bios_keys.len() < 16 {
+        let a = ascii(scancode, flags & 3 != 0);
+        st.bios_keys.push_back((scancode, a));
+    }
+}
+
 /// Take the host's input (and scripted input): keys become scancodes for IRQ1 and the BIOS
 /// buffer; the mouse moves the driver's state. Also presents the frame and feeds audio. At
 /// most every few milliseconds.
@@ -961,27 +1000,7 @@ pub fn poll_host(ctx: &mut Context) {
         let up = matches!(msg, host::Message::KeyUp(_) | host::Message::MouseUp(_));
         match msg {
             host::Message::KeyDown(k) | host::Message::KeyUp(k) => {
-                if k.extended {
-                    st.hw.kbd_queue.push_back(0xe0);
-                }
-                st.hw
-                    .kbd_queue
-                    .push_back(k.scancode | if up { 0x80 } else { 0 });
-                // Shift state for the BIOS (0040:0017).
-                let bit = match k.scancode {
-                    0x2a => 2,
-                    0x36 => 1,
-                    0x1d => 4,
-                    0x38 => 8,
-                    _ => 0,
-                };
-                let flags = ctx.memory.read::<u8>(0x417);
-                ctx.memory
-                    .write::<u8>(0x417, if up { flags & !bit } else { flags | bit });
-                if !up && st.bios_keys.len() < 16 {
-                    let a = ascii(k.scancode, flags & 3 != 0);
-                    st.bios_keys.push_back((k.scancode, a));
-                }
+                key_event(&mut st, &mut ctx.memory, k.scancode, k.extended, up)
             }
             host::Message::MouseMotion(dx, dy) => st.mouse.motion(dx, dy),
             host::Message::MouseMove(m) => {

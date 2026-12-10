@@ -104,6 +104,14 @@ pub struct State {
     pub tick_adjust: i64,
     /// int 21h 3701h: the switch character.
     pub switchar: u8,
+    /// int 21h 01h/06h/07h/08h: an extended key's scan code, which the next call returns
+    /// after this one returned 00h (RBIL INT 21/AH=07h; issue 887).
+    pub pending_scan: Option<u8>,
+    /// DPMI 0100h's conventional memory blocks: base -> their selector (freed with the block
+    /// by 0101h, or by int 21h 49h through DPMI 0300h).
+    pub dos_block_sels: std::collections::HashMap<u32, u16>,
+    /// int 1Ah 00h: the tick count it last returned (midnight is where it wraps).
+    pub last_1a_ticks: Option<u32>,
 }
 
 impl State {
@@ -138,6 +146,9 @@ impl State {
             phys_maps: Vec::new(),
             tick_adjust: 0,
             switchar: b'/',
+            pending_scan: None,
+            dos_block_sels: Default::default(),
+            last_1a_ticks: None,
         }
     }
 }
@@ -301,10 +312,76 @@ fn default_handler(ctx: &mut Context) -> Cont {
 }
 
 fn default_timer(ctx: &mut Context) -> Cont {
-    // The BIOS tick count at 0040:006c.
-    let t = ctx.memory.read::<u32>(0x46c);
-    ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+    bios_tick(&mut ctx.memory);
+    user_tick(ctx, true);
     default_handler(ctx)
+}
+
+/// The BIOS timer interrupt's count (RBIL INT 08): the tick count at 0040:006Ch goes up by
+/// one; at 1800B0h (24 hours) it starts again at 0 and the midnight flag at 0040:0070h is set.
+pub fn bios_tick(memory: &mut Memory) {
+    let t = memory.read::<u32>(0x46c).wrapping_add(1);
+    if t >= 0x18_00b0 {
+        memory.write::<u32>(0x46c, 0);
+        memory.write::<u8>(0x470, 1);
+    } else {
+        memory.write::<u32>(0x46c, t);
+    }
+}
+
+/// The BIOS timer interrupt's call of the user timer tick, int 1Ch (RBIL INT 08, INT 1C),
+/// after the count (issue 885): a flat program's protected-mode handler, if it installed one
+/// (DOS/4GW passes int 1Ch up to protected mode); else a real-mode handler in the IVT when it
+/// is one of the program's DPMI 0303h callbacks (whose procedure is protected-mode code);
+/// else the BIOS's iret. Any other real-mode handler can't run here (no real-mode code runs
+/// in a flat program): logged.
+///
+/// `chained`: reached inside an interrupt handler (the program's int 08h handler chaining to
+/// the default timer, or DPMI 0300h's int 08h), whose stack may be its own: the 1Ch handler
+/// runs on the current stack, the registers saved around it. Otherwise (the IRQ itself) it
+/// runs as a hardware interrupt, on the host's interrupt stack.
+pub(super) fn user_tick(ctx: &mut Context, chained: bool) {
+    static UNRUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let user = (ctx.memory.read::<u16>(0x72), ctx.memory.read::<u16>(0x70)); // IVT[1Ch]
+    let real = user != bios_vector(0x1c);
+    let handler = state().pm_vectors.get(0x1c).map(|v| v.1);
+    if let Some(h) = handler.filter(|&h| h != DEFAULT_HANDLER && h != DEFAULT_TIMER) {
+        tick_call(ctx, chained, |ctx, hw| call_handler(ctx, h, hw));
+        // DOS/4GW passes 1Ch to the protected-mode handler; a real-mode one is reached only if
+        // that chains down to it, which a flat program can't do here.
+        if real && !UNRUN.swap(true, Ordering::Relaxed) {
+            todo_once(format!(
+                "int 1Ch: a protected-mode handler ran; the real-mode one at {:04x}:{:04x} isn't run",
+                user.0, user.1
+            ));
+        }
+        return;
+    }
+    if !real {
+        return;
+    }
+    if !tick_call(ctx, chained, |ctx, hw| dpmi::run_callback(ctx, user, hw))
+        && !UNRUN.swap(true, Ordering::Relaxed)
+    {
+        todo_once(format!(
+            "int 1Ch: the real-mode handler {:04x}:{:04x} isn't run (no real-mode code here)",
+            user.0, user.1
+        ));
+    }
+}
+
+/// Run `f` (a handler call, told whether it is a hardware interrupt's) for user_tick.
+fn tick_call<R>(ctx: &mut Context, chained: bool, f: impl FnOnce(&mut Context, bool) -> R) -> R {
+    if !chained {
+        return f(ctx, true);
+    }
+    let saved = (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.fpu);
+    let saved_if = runtime::dos::interrupts_enabled();
+    runtime::dos::set_if(false);
+    let r = f(ctx, false);
+    (ctx.cpu.regs, ctx.cpu.flags, ctx.cpu.fpu) = saved;
+    runtime::dos::set_if(saved_if);
+    r
 }
 
 /// Run a translated flat DOS program. `exe_path` is its DOS path (for the environment block);
@@ -726,8 +803,8 @@ pub fn deliver_pending(ctx: &mut Context) {
         } else {
             match handler {
                 DEFAULT_TIMER => {
-                    let t = ctx.memory.read::<u32>(0x46c);
-                    ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+                    bios_tick(&mut ctx.memory);
+                    user_tick(ctx, false);
                 }
                 DEFAULT_HANDLER => {}
                 h => call_handler(ctx, h, true),
