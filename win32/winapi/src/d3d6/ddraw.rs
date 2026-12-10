@@ -1728,6 +1728,7 @@ pub mod IDirectDrawPalette {
     }
 
     /// HRESULT (DWORD dwFlags; DWORD dwStartingEntry; DWORD dwCount; LPPALETTEENTRY lpEntries)
+    // Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries
     #[win32_derive::dllexport]
     pub fn SetEntries(
         ctx: &mut Context,

@@ -1908,9 +1908,14 @@ pub mod IDirect3DTexture2 {
                     (d3d9::object_data(ctx, s.obj), d3d9::object_data(ctx, d.obj))
                 {
                     let size = d3d9::image_size(s.format, s.width, s.height).1 as usize;
-                    let bytes = ctx.memory[sd..][..size].to_vec();
-                    ctx.memory[dd..][..size].copy_from_slice(&bytes);
-                    mark_written(dst);
+                    // Guest memory read and written through checked helpers: a level past the
+                    // end of memory is left as it was (never a panic).
+                    let bytes = crate::guest::bytes(&ctx.memory, sd, size).map(|b| b.to_vec());
+                    if let Some(bytes) = bytes
+                        && crate::guest::write_bytes(&mut ctx.memory, dd, &bytes)
+                    {
+                        mark_written(dst);
+                    }
                 }
             } else {
                 // Wine copies the bytes whatever the two formats are ("Should also check for
