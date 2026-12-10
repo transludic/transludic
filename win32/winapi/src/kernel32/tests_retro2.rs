@@ -143,6 +143,8 @@ fn crt_close_counts_duplicates() {
             let mut ctx = context();
             let _dir = own_dir("dupcrt");
             init_state(0x40_0000, 0..0);
+            // The CRT's descriptor table lives on the process heap.
+            lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
             let me = GetCurrentProcess(&mut ctx);
             put_a(&mut ctx, 0x2400, b"c.txt\0");
             let fd = crate::msvcrt::_open(&mut ctx, 0x2400, 0x0102, 0x180); // O_RDWR|O_CREAT
