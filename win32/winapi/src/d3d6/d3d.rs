@@ -626,6 +626,7 @@ pub mod IDirect3D3 {
         }
         {
             let mut st = lock();
+            // Wine: dlls/ddraw/device.c d3d_device_create (device->target is the surface).
             st.rt_surface = target;
             st.map_blend = None;
             st.viewport = 0;
@@ -967,6 +968,7 @@ pub mod IDirect3DDevice3 {
             .find(|a| surf(*a).is_some_and(|x| x.caps & DDSCAPS_ZBUFFER != 0))
             .and_then(surf)
             .map_or(0, |x| x.obj);
+        // Wine: dlls/ddraw/device.c d3d_device3_SetRenderTarget (target_public).
         lock().rt_surface = target;
         let mut st = d3d9::lock();
         st.render_targets[0] = s.obj;

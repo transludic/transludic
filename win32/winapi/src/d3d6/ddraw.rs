@@ -297,6 +297,7 @@ pub mod IDirectDraw {
         // GetCaps a DDSCAPS, told apart by note_iface).
         match create_surface(ctx, surface_desc) {
             Ok(s) => {
+                // Wine: dlls/ddraw/ddraw.c ddraw1_CreateSurface (ddraw_surface_create version 1).
                 if let Some(x) = lock().surfaces.get_mut(&s) {
                     x.v1 = true;
                 }
