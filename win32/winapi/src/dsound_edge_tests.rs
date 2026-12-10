@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // create_hardware_buffer_unsupported, device_caps_match_wine restate Wine's test data (found by
 // the provenance review, issue 628 follow-up); the rest is this project's. See NOTICE and
 // doc/LICENSING.md.
@@ -10,9 +10,6 @@
 //   Copyright 1998 Rob Riggs
 //   Copyright 2000-2002 TransGaming Technologies, Inc.
 //   Copyright 2004 Robert Reif
-// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
-// General Public License, version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! DirectSound buffers of degenerate sizes: 0 to 3 bytes (no whole frame), 1 frame, and Lock,
 //! Unlock, Play and the cursors on them, with offsets and lengths past the end.
 
@@ -428,7 +425,7 @@ fn ds3d_buffer_is_not_faked() {
     );
 }
 
-// provenance: wine-data dlls/dsound/tests/dsound.c test_hw_buffers (lines 2110-2140); dsound8.c (lines 1030-1046) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-data dlls/dsound/tests/dsound.c test_hw_buffers (lines 2110-2140); dsound8.c (lines 1030-1046) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The game's hardware 3D voice probe (Blood Money: flags 0x300b4, 32 bytes of 22050 Hz mono
 /// 16-bit): a secondary DSBCAPS_LOCHARDWARE buffer is refused with DSERR_UNSUPPORTED (E_NOTIMPL),
 /// the out pointer set to NULL and no buffer made, as Wine does. Wine: dlls/dsound/tests/dsound.c
@@ -484,7 +481,7 @@ fn create_hardware_buffer_unsupported() {
     );
 }
 
-// provenance: wine-data dlls/dsound/dsound.c DirectSoundDevice_Create (lines 294-313); tests/dsound.c test_hw_buffers (line 2066) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-data dlls/dsound/dsound.c DirectSoundDevice_Create (lines 294-313); tests/dsound.c test_hw_buffers (line 2066) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IDirectSound::GetCaps reports Wine's device: a software mixer (flags 0xf5f, as Wine's trace
 /// of Blood Money shows), one primary buffer, one hardware mixing buffer at most and none free,
 /// no hardware 3D buffers; and refuses a DSCAPS smaller than its 96 bytes.
@@ -867,7 +864,7 @@ fn buffer_controls_as_wine_body() {
 /// dsound8.c IDirectSound8_test:71-84): IUnknown and IDirectSound give the object on both kinds;
 /// IDirectSound8 is E_NOINTERFACE on a DirectSoundCreate object, S_OK on a DirectSoundCreate8 one;
 /// a NULL out pointer is E_INVALIDARG (dsound.c:617-620).
-// provenance: wine-data dlls/dsound/tests/dsound.c IDirectSound_test (LGPL-2.1-or-later)
+// provenance: wine-data dlls/dsound/tests/dsound.c IDirectSound_test
 #[test]
 fn direct_sound_query_interface() {
     in_own_process(
@@ -919,7 +916,7 @@ fn direct_sound_query_interface() {
 /// IDirectSound3DListener: its own count, and QueryInterface is the primary buffer's
 /// (ds3d.c:1199-1229: IDirectSoundBuffer gives the primary, released back to 1; the listener
 /// released to 0; an unknown IID refused).
-// provenance: wine-data dlls/dsound/tests/ds3d.c test_secondary (LGPL-2.1-or-later)
+// provenance: wine-data dlls/dsound/tests/ds3d.c test_secondary
 #[test]
 fn ds3d_reference_counts() {
     in_own_process(concat!(module_path!(), "::ds3d_reference_counts"), || {

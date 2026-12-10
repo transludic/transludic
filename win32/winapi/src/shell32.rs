@@ -518,7 +518,7 @@ mod folder_tests {
     /// CSIDL_FLAG_CREATE makes the folder: afterwards CreateDirectoryA on the path fails with
     /// ERROR_ALREADY_EXISTS (Wine's dlls/shell32/tests/shellpath.c, CSIDL_FAVORITES |
     /// CSIDL_FLAG_CREATE). Found by: mutation (create_dirs could be dropped unnoticed).
-    // provenance: wine-data dlls/shell32/tests/shellpath.c (CSIDL_FLAG_CREATE check) (LGPL-2.1-or-later)
+    // provenance: wine-data dlls/shell32/tests/shellpath.c (CSIDL_FLAG_CREATE check)
     #[test]
     fn flag_create_makes_the_folder() {
         crate::test_util::in_own_process(

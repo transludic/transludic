@@ -22,73 +22,32 @@ and the files that only follow another project's documented behaviour.
 
 Wine (https://www.winehq.org), version 12.0-rc1:
 GNU Lesser General Public License 2.1 or later (LICENSES/LGPL-2.1-or-later.txt).
-Copyright lines of the Wine files each one derives from are at its top.
-  win32/winapi/src/d3dx9_27/: fx.rs, values.rs, preshader.rs, shader.rs,
-    ctab.rs, pixel.rs, math.rs, effect.rs (ports); image.rs, surface.rs, texture.rs
-    (in part); image_test_data.rs, surface_test_data.rs, shader_test_data.rs,
-    math_tests.rs, shader_tests.rs (Wine's test data); image_tests.rs,
-    surface_tests.rs, texture_tests.rs (Wine's case tables, in part)
-  win32/winapi/src/d3d9/: stateblock.rs, stateblock_tests.rs (ports); ffp.rs,
-    ffp_wgsl.rs, mod.rs, edge_tests.rs (in part)
-  win32/winapi/src/d3d8/mod.rs, d3d6/d3d.rs, dsound.rs, kernel32/vista.rs
-    (in part)
-  win32/winapi/src/kernel32/file.rs (when present): the FindFirstFile
-    pattern-matching functions fixup_mask and match_filename_part, adapted
-    from Wine's dlls/kernelbase/file.c and dlls/ntdll/unix/file.c
-  win32/winapi/src/user32/text.rs (port)
-  win32/winapi/src/kernel32/format_msg.rs, gdi32/font.rs, gdi32/text.rs,
-    win32/winapi/src/dplayx.rs (in part)
-  Found by the provenance review (issue 628 follow-up; PROVENANCE.d/ has each
-  file's functions and Wine sources), in part:
-    win32/winapi/src/: bitmap_format.rs, dsound8.rs, imagehlp.rs, netapi32.rs,
-      rpcrt4.rs, shlwapi.rs, urlmon.rs, wintrust.rs (ports); powrprof.rs
-      (Wine's data); dsound_edge_tests.rs (Wine's test data)
-    win32/winapi/src/d3d8/: translate.rs (ports, including caps_8: issue 0672);
-      edge_tests.rs (Wine's test data)
-    win32/winapi/src/d3d9/: backend.rs (port)
-    win32/winapi/src/d3dx9_27/: store_tests.rs (Wine's test data, via
-      shader_test_data.rs)
-    win32/winapi/src/gdi32/: object.rs (Wine's data and test data)
-    win32/winapi/src/kernel32/: dll.rs (Wine's test data)
-    win32/winapi/src/msvcrt/: stdio.rs, time.rs (ports)
-    win32/winapi/src/user32/: edge_tests.rs, input.rs (Wine's test data)
-    win32/winapi/src/winmm/: wave.rs (Wine's data)
-  and more of the files above than first listed: gdi32/text.rs (ext_text_out,
-  outline_fields, outline_metrics, textmetric_a, GetTextFaceA, stock_logfont,
-  two font tests), dplayx.rs (write_conn, conn_size, CreateAddress,
-  EnumAddress, three tests), gdi32/text.rs enum_fonts,
-  kernel32/format_msg.rs (FormatMessageA/W), d3dx9_27/dxt.rs (encode: Wine's
-  d3dx_compress_block), d3d9/ffp.rs and ffp_wgsl.rs (the fragment stages) and
-  d3d9/mod.rs (get_private_data).
-  When present (they come with lane branches; PROVENANCE.d/ keys each one
-  `pending`): win32/winapi/src/d3dim/ (Direct3D immediate mode from
-  dlls/ddraw and dlls/wined3d/device.c); msvcrt/cxx_eh.rs, rtti.rs
-  (dlls/msvcrt C++ exceptions and RTTI); msvcrt/strftime.rs,
-  msvcr71.rs, locale.rs and string.rs ERRLIST (dlls/msvcrt); msvcrt/startup.rs
-  exception_filter; kernel32/sort.rs and the nls_*.bin sort tables (from
-  nls/sortdefault.nls); kernel32/memstatus_wine.rs (GlobalMemoryStatus's clamps);
-  kernel32/heap_realloc_tests.rs (two HeapReAlloc checks);
-  kernel32/wine_ported_tests.rs; opengl32/pixelformat.rs (choose) and
-  glcov_tests.rs; ddraw/flip_chain.rs (flip chains and the cleanup's detach
-  loop, dlls/ddraw/surface.c) and ddraw/wine_probe_tests.rs; gdi32/dc.rs (the ROP2 table),
-  gdi32/palette.rs, stretch_wine.rs, stretch_blt_wine_tests.rs; wing32.rs,
-  wing32_tests.rs; dinput.rs (object tables, device_instance_bytes and a size
-  test); msvcrt/locale_wine.rs (setlocale's name matching, dlls/msvcrt/locale.c);
-  kernel32/console_wine.rs and winmm/errtext_wine.rs (conhost, kernelbase console,
-  winmm.rc error texts);
-  msacm32_adpcm_wine.rs (dlls/msadp32.acm); ws2_32_tests.rs (a test table);
-  winmm/mmio_wine.rs, mmio_tests.rs, wave_flags_tests.rs (dlls/winmm mmio.c and
-  its tests);
-  win32/winapi/src/dsound_wine.rs (CreateSoundBuffer's description checks, dlls/dsound/dsound.c);
-  msvcrt/string.rs strtok (dlls/msvcrt/string.c); shell32.rs (a test); user32/wine_tests.rs; user32/misc.rs (system colors
-  25-30, dlls/win32u/sysparams.c); gdi32/misc.rs (the
-  GetDeviceCaps constants); win32/winapi/src/dinput.rs, win32/winapi/src/shell32.rs,
-  win32/winapi/src/wing32.rs, win32/winapi/src/wing32_tests.rs (as above); win32/winapi/src/ws2_32.rs and kernel32/heap.rs (a test
-  each); win32/winapi/src/program.rs (LoadError::win32_error's two dlls/ntdll/error.c
-  entries);
-  kernel32/nls.rs and nls_casemap.bin, nls_ctype.bin (from Wine's nls/);
-  d3d9/mod.rs out_blob and Query GetData; more of gdi32/font.rs
-  (the fonts lanes' ports and tests)
+The shipped files below contain code ported from Wine (in whole or in part; PROVENANCE.d/
+names the functions and their Wine sources, and each file's Wine copyright lines are at its
+top). Their source, and the rest of this project's, is at https://github.com/transludic/transludic.
+Constants, ABI values, default tables and the expected values of tests taken from Wine are
+facts, not licensed code; tests ported from Wine are not shipped and carry their attribution
+in their comments.
+  win32/winapi/src/: bitmap_format.rs, dplayx.rs, dsound.rs, dsound8.rs, dsound_wine.rs, imagehlp.rs,
+    msacm32_adpcm_wine.rs (when present), netapi32.rs, rpcrt4.rs, shlwapi.rs, urlmon.rs, wing32.rs,
+    wintrust.rs
+  win32/winapi/src/d3d6/: d3d.rs
+  win32/winapi/src/d3d8/: mod.rs, translate.rs
+  win32/winapi/src/d3d9/: backend.rs, ffp.rs, ffp_wgsl.rs, mod.rs, stateblock.rs
+  win32/winapi/src/d3dim/: caps.rs (when present), d3d.rs (when present), device.rs (when present),
+    execbuf.rs (when present), light.rs (when present), material.rs (when present), mod.rs (when
+    present), texture.rs (when present), vertex.rs (when present), viewport.rs (when present)
+  win32/winapi/src/d3dx9_27/: ctab.rs, dxt.rs, effect.rs, fx.rs, image.rs, math.rs, pixel.rs,
+    preshader.rs, shader.rs, surface.rs, texture.rs, values.rs
+  win32/winapi/src/ddraw/: flip_chain.rs
+  win32/winapi/src/gdi32/: font.rs, palette.rs, stretch_wine.rs, text.rs
+  win32/winapi/src/kernel32/: console_wine.rs (when present), file.rs, format_msg.rs,
+    memstatus_wine.rs, sort.rs, vista.rs
+  win32/winapi/src/msvcrt/: cxx_eh.rs, locale_wine.rs, msvcr71.rs, rtti.rs, startup.rs, stdio.rs,
+    strftime.rs, string.rs, time.rs
+  win32/winapi/src/opengl32/: pixelformat.rs (when present)
+  win32/winapi/src/user32/: text.rs
+  win32/winapi/src/winmm/: errtext_wine.rs (when present), mmio_wine.rs (when present)
 
 bcdec (Sergii Kudlai) and stb_dxt (Sean Barrett), as Wine carries them:
 MIT (LICENSES/MIT.txt), with Wine's tweak under the LGPL.
@@ -139,7 +98,7 @@ dlls/glu32/project.c: SGI Free Software License B, version 2.0
 OpenGL prototypes and enum values in win32/winapi/src/opengl32/compat.rs and
 opengl32_ext/mod.rs, generated from the Khronos GL headers: MIT (LICENSES/MIT.txt).
 
-win32/winapi/src/msvcrt/undname.rs: a port of LLVM's Microsoft demangler
+  win32/winapi/src/msvcrt/undname.rs: a port of LLVM's Microsoft demangler
 (llvm/lib/Demangle/MicrosoftDemangle.cpp, MicrosoftDemangleNodes.cpp), part of the LLVM
 Project, under the Apache License v2.0 with LLVM Exceptions (LICENSE, LICENSES/LLVM-exception.txt;
 https://llvm.org/LICENSE.txt). It replaced a port of Wine's undname.c.
