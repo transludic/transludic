@@ -263,31 +263,65 @@ fn guid_status(name: &str) -> (&'static str, usize, usize) {
             return r;
         }
     }
-    // An interface winapi hands out as another's object, whose methods begin with its own
-    // (issue 1140).
+    // An interface winapi hands out as another's object, whose vtable begins with its methods
+    // (issue 1140): scored on that prefix.
     if r.0 == "missing"
-        && let Some((_, by)) = SERVED_BY.iter().find(|(i, _)| *i == iface)
+        && let Some(&(_, dll, by, count)) = SERVED_BY.iter().find(|(i, ..)| *i == iface)
     {
-        return iface_status(by);
+        return prefix_status(dll, by, count);
     }
     r
 }
 
 /// Interfaces winapi answers QueryInterface for with an object of another interface whose
-/// vtable starts with all of their methods: (interface, the one serving it). From the
-/// QueryInterface lists of dinput8.rs's IDirectInputDevice8 (A, 2A, 7A: what a program
-/// translated whole gets, dinput.rs new_interface) and dinput.rs's IDirectInputDevice (also
-/// 2W, 7W; its vtable is IDirectInputDevice2's).
-const SERVED_BY: &[(&str, &str)] = &[
-    ("IDirectInputDevice2A", "IDirectInputDevice8"),
-    ("IDirectInputDevice7A", "IDirectInputDevice8"),
-    ("IDirectInputDevice2W", "IDirectInputDevice"),
-    ("IDirectInputDevice7W", "IDirectInputDevice"),
+/// vtable begins with all of their methods: (interface, the serving object's DLL and
+/// interface, the interface's method count with IUnknown's, from dinput.h). A program
+/// translated whole gets dinput8.rs's IDirectInputDevice8 for every device (dinput.rs
+/// IDirectInputDevice::new), whose QueryInterface lists 2A and 7A. 2W and 7W aren't listed
+/// (it would hand the A object out for them): they stay missing.
+const SERVED_BY: &[(&str, &str, &str, usize)] = &[
+    ("IDirectInputDevice2A", "dinput8", "IDirectInputDevice8", 27),
+    ("IDirectInputDevice7A", "dinput8", "IDirectInputDevice8", 29),
 ];
+
+/// The status of the first `count` methods (IUnknown's included) of `dll`'s `iface`, in vtable
+/// order (winapi's DYNAMIC_EXPORTS).
+fn prefix_status(dll: &str, iface: &str, count: usize) -> (&'static str, usize, usize) {
+    let unknown = |m: &str| matches!(m, "QueryInterface" | "AddRef" | "Release");
+    let Some((_, order)) = interfaces(dll).into_iter().find(|(i, _)| i == iface) else {
+        return ("missing", 0, 0);
+    };
+    let own: Vec<&String> = order.iter().filter(|m| !unknown(m)).collect();
+    let want = count.saturating_sub(3);
+    if own.len() < want {
+        return ("missing", 0, 0);
+    }
+    let bad = own[..want]
+        .iter()
+        .filter(|m| {
+            let key = format!("{dll}::{iface}::{m}");
+            winapi::EXPORT_KINDS
+                .iter()
+                .any(|(k, kind)| *k == key && *kind != 0)
+        })
+        .count();
+    (status_of(want, bad), want, bad)
+}
+
+fn status_of(methods: usize, bad: usize) -> &'static str {
+    match (methods, bad) {
+        (0, _) => "missing",
+        (m, b) if b == m => "stub",
+        (_, 0) => "implemented",
+        _ => "partial",
+    }
+}
 
 fn iface_status(iface: &str) -> (&'static str, usize, usize) {
     let unknown = |m: &str| matches!(m, "QueryInterface" | "AddRef" | "Release");
-    let (mut methods, mut bad) = (0, 0);
+    // Each method once: dinput's IDirectInputDevice is both exported (EXPORT_KINDS) and listed
+    // in its VTABLES.
+    let mut methods: HashMap<&str, bool> = HashMap::new();
     for (key, kind) in winapi::EXPORT_KINDS {
         let mut parts = key.split("::");
         if let (Some(_), Some(i), Some(m), None) =
@@ -295,24 +329,18 @@ fn iface_status(iface: &str) -> (&'static str, usize, usize) {
             && i == iface
             && !unknown(m)
         {
-            methods += 1;
-            if *kind != 0 {
-                bad += 1;
-            }
+            *methods.entry(m).or_default() |= *kind != 0;
         }
     }
     for (i, ms) in winapi::dinput::VTABLES.iter() {
         if *i == iface {
-            methods += ms.iter().filter(|m| !unknown(m)).count();
+            for m in ms.iter().filter(|m| !unknown(m)) {
+                methods.entry(m).or_default();
+            }
         }
     }
-    let status = match (methods, bad) {
-        (0, _) => "missing",
-        (m, b) if b == m => "stub",
-        (_, 0) => "implemented",
-        _ => "partial",
-    };
-    (status, methods, bad)
+    let bad = methods.values().filter(|&&b| b).count();
+    (status_of(methods.len(), bad), methods.len(), bad)
 }
 
 /// A known GUID in a module's image: its index in KNOWN, address, and the code addresses that
@@ -341,8 +369,8 @@ fn own_qi(text: &[u8], ofs: usize) -> bool {
 /// The places in the code section `text` (at `start`) that refer to a GUID whose address is
 /// in `at` (address -> index): (site, index, whether it is the program's own QueryInterface,
 /// own_qi). A reference is an operand of a decoded instruction (`push offset IID_x`, `mov
-/// eax, offset`, `[IID_x]`), at the instruction's address; or an aligned word in bytes no
-/// decoded instruction covers (data in the code section). Bytes that merely spell the address
+/// eax, offset`, `[IID_x]`), at the instruction's address; or a word at any offset in bytes
+/// no decoded instruction covers (undecoded code, data in the code section). Bytes that merely spell the address
 /// across instructions aren't one (issue 1139: Thief's CRT `mov edx,[esp+10h]; mov bl,[ebp]`
 /// spelled CLSID_DirectInput's).
 fn guid_sites<'a>(
@@ -373,11 +401,18 @@ fn guid_sites<'a>(
         }
         for v in vals {
             if let Some(&i) = at.get(&v) {
-                out.push((x.ip32(), i, own_qi(text, ofs)));
+                // own_qi's windows start at the operand, as the byte scan's did.
+                let opnd = text[ofs..end]
+                    .windows(4)
+                    .position(|w| w == v.to_le_bytes())
+                    .map_or(ofs, |p| ofs + p);
+                out.push((x.ip32(), i, own_qi(text, opnd)));
             }
         }
     }
-    for ofs in (0..text.len().saturating_sub(3)).step_by(4) {
+    // Bytes no decoded instruction covers (code gather didn't reach, data in the code
+    // section): every offset, as the byte scan was; their sites have no block, so no tier.
+    for ofs in 0..text.len().saturating_sub(3) {
         if covered[ofs..ofs + 4].iter().any(|&c| c) {
             continue;
         }
@@ -387,6 +422,7 @@ fn guid_sites<'a>(
         }
     }
     out.sort_unstable();
+    out.dedup();
     out
 }
 
