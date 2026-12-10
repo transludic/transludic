@@ -27,6 +27,9 @@ struct Apartments {
     mta_threads: u32,
     /// The thread whose STA is the main one.
     main_sta: Option<u32>,
+    /// Holds on the multithreaded apartment without a thread in it (Wine's
+    /// CoIncrementMTAUsage, which a DirectSound device takes while it exists).
+    mta_usage: u32,
 }
 
 impl Apartments {
@@ -80,7 +83,9 @@ impl Apartments {
                 (S_OK, APTTYPE_MAINSTA, APTTYPEQUALIFIER_NONE)
             }
             Some((false, _)) => (S_OK, APTTYPE_STA, APTTYPEQUALIFIER_NONE),
-            None if self.mta_threads > 0 => (S_OK, APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA),
+            None if self.mta_threads > 0 || self.mta_usage > 0 => {
+                (S_OK, APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA)
+            }
             None => (CO_E_NOTINITIALIZED, APTTYPE_CURRENT, APTTYPEQUALIFIER_NONE),
         }
     }
@@ -91,6 +96,19 @@ static APARTMENTS: std::sync::Mutex<Option<Apartments>> = std::sync::Mutex::new(
 fn apartments<R>(f: impl FnOnce(&mut Apartments) -> R) -> R {
     let mut guard = APARTMENTS.lock().unwrap_or_else(|e| e.into_inner());
     f(guard.get_or_insert_with(Default::default))
+}
+
+/// Keep the multithreaded apartment alive with no thread in it (true), or let one such hold go
+/// (false): threads outside any apartment are then in it implicitly.
+// Wine: dlls/combase/combase.c CoIncrementMTAUsage / CoDecrementMTAUsage (the MTA's refcount)
+pub(crate) fn mta_usage(hold: bool) {
+    apartments(|a| {
+        a.mta_usage = if hold {
+            a.mta_usage.saturating_add(1)
+        } else {
+            a.mta_usage.saturating_sub(1)
+        }
+    });
 }
 
 /// CoInitialize: CoInitializeEx with COINIT_APARTMENTTHREADED.
