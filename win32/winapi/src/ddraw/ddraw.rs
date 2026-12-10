@@ -1452,11 +1452,16 @@ pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
     let Some(surface) = surfaces.get(&this) else {
         return DD::ERR_INVALIDPARAMS;
     };
-    // The primary's palette, read before this surface is borrowed (it may be the primary).
+    // The primary's palette (this DirectDraw object's primary: Wine's ddraw->primary), read
+    // before this surface is borrowed mutably (it may be the primary).
+    let generation = surface.borrow().ddraw_generation;
     let primary_palette = surfaces
         .values()
         .filter_map(|s| s.try_borrow().ok())
-        .find(|s| s.desc.ddsCaps.dwCaps.bits() & DDSCAPS::PRIMARYSURFACE.bits() != 0)
+        .find(|s| {
+            s.ddraw_generation == generation
+                && s.desc.ddsCaps.dwCaps.bits() & DDSCAPS::PRIMARYSURFACE.bits() != 0
+        })
         .and_then(|s| s.palette.clone());
     let mut surface = surface.borrow_mut();
     if dcs.iter().any(|&(s, _)| s == surface.addr) {

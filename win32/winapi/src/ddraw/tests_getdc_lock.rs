@@ -134,3 +134,58 @@ fn surface_dc_dibsection_as_wine() {
         },
     );
 }
+
+/// test_palette_gdi (ddraw1.c:8495-8520): an 8-bit surface without a palette takes its own
+/// DirectDraw object's primary's palette into its DC (Wine: ddraw->primary), not that of a
+/// primary an earlier object left behind.
+#[test]
+fn palette_fallback_is_this_objects_primary() {
+    in_own_process(
+        concat!(module_path!(), "::palette_fallback_is_this_objects_primary"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let mut primary_with = |ctx: &mut Context, entry1: u8| -> u32 {
+                assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+                let dd = ctx.memory.read::<u32>(OUT);
+                assert_eq!(IDirectDraw::SetCooperativeLevel(ctx, dd, 1, 0x11), DD::OK);
+                assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 8), DD::OK);
+                ctx.memory[DESC..][..108].fill(0);
+                ctx.memory.write::<[u32; 2]>(DESC, [108, 0x1]);
+                ctx.memory.write::<u32>(DESC + 104, 0x200);
+                assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+                let primary = ctx.memory.read::<u32>(OUT);
+                ctx.memory[0x3000..][..1024].fill(0);
+                ctx.memory.write::<[u8; 4]>(0x3004, [entry1, 0, 0, 0]);
+                assert_eq!(
+                    IDirectDraw::CreatePalette(ctx, dd, 0x4 | 0x40, 0x3000, OUT, 0),
+                    DD::OK
+                );
+                let palette = ctx.memory.read::<u32>(OUT);
+                assert_eq!(
+                    IDirectDrawSurface::SetPalette(ctx, primary, palette),
+                    DD::OK
+                );
+                dd
+            };
+            // An earlier object's primary, never released, entry 1 red 0x77.
+            primary_with(ctx, 0x77);
+            let dd = primary_with(ctx, 0x01);
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory
+                .write::<[u32; 4]>(DESC, [108, 0x1 | 0x2 | 0x4, 16, 16]);
+            ctx.memory.write::<u32>(DESC + 104, 0x40);
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            let s = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirectDrawSurface::GetDC(ctx, s, OUT), DD::OK);
+            let dc = ctx.memory.read::<u32>(OUT);
+            let table = 0x5000;
+            let n =
+                crate::gdi32::GetDIBColorTable(ctx, crate::gdi32::HDC::from_raw(dc), 0, 2, table);
+            assert_eq!(n, 2);
+            // RGBQUAD (blue, green, red, 0).
+            assert_eq!(ctx.memory.read::<[u8; 4]>(table + 4), [0, 0, 1, 0]);
+            assert_eq!(IDirectDrawSurface::ReleaseDC(ctx, s, dc), DD::OK);
+        },
+    );
+}
