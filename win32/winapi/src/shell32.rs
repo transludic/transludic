@@ -284,6 +284,7 @@ pub fn SHGetSpecialFolderPathA(
 
 /// The user's known folders, as directories of C:\Users\Player (created with KF_FLAG_CREATE).
 /// The path is returned in memory the caller frees with CoTaskMemFree (the process heap here).
+// Wine: dlls/shell32/shellpath.c SHGetKnownFolderPath (its KNOWNFOLDER table is much larger)
 #[win32_derive::dllexport]
 pub fn SHGetKnownFolderPath(
     ctx: &mut Context,
@@ -304,6 +305,10 @@ pub fn SHGetKnownFolderPath(
         0x3eb685db => "AppData\\Roaming", // FOLDERID_RoamingAppData
         _ => {
             log::warn!("SHGetKnownFolderPath({guid:02x?}): unknown folder");
+            crate::faked::faked!(
+                "shell32",
+                "SHGetKnownFolderPath: a folder other than Saved Games, Documents, Local and Roaming AppData is ERROR_FILE_NOT_FOUND (Wine knows them all)"
+            );
             ctx.memory.write::<u32>(ppszPath, 0);
             return 0x80070002; // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
         }
