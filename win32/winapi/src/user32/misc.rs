@@ -192,14 +192,14 @@ pub fn MessageBoxA(
     // We have no dialogs, but the C runtime reports fatal errors this way, so
     // the text is worth surfacing.
     // (An unreadable string: Windows faults converting it; 0 here, issue 1022.)
-    let read = |ptr: Ptr<u8>| {
-        if ptr.addr == 0 {
+    let read = |addr: u32| {
+        if addr == 0 {
             Some(String::new())
         } else {
-            super::guestmem::str_a(&ctx.memory, ptr.addr)
+            super::guestmem::str_a(&ctx.memory, addr)
         }
     };
-    let (caption, text) = (read(lpCaption), read(lpText));
+    let (caption, text) = (read(lpCaption.addr), read(lpText.addr));
     let (Some(caption), Some(text)) = (caption.clone(), text.clone()) else {
         let bad = if text.is_none() {
             lpText.addr
@@ -289,14 +289,14 @@ pub fn MessageBoxW(
     _uType: u32,         /* MESSAGEBOX_STYLE */
 ) -> u32 /* MESSAGEBOX_RESULT */ {
     // (An unreadable string: Windows faults converting it; 0 here, issue 1022.)
-    let read = |ptr: Ptr<u16>| {
-        if ptr.addr == 0 {
+    let read = |addr: u32| {
+        if addr == 0 {
             Some(String::new())
         } else {
-            super::guestmem::str_w(&ctx.memory, ptr.addr)
+            super::guestmem::str_w(&ctx.memory, addr)
         }
     };
-    let (caption, text) = (read(lpCaption), read(lpText));
+    let (caption, text) = (read(lpCaption.addr), read(lpText.addr));
     let (Some(caption), Some(text)) = (caption.clone(), text.clone()) else {
         let bad = if text.is_none() {
             lpText.addr
@@ -600,7 +600,7 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
                     super::guestmem::wstr(&ctx.memory, ptr)
                 } else {
                     super::guestmem::cstr(&ctx.memory, ptr)
-                        .map(|s| s.iter().map(|&b| b as u16).collect())
+                        .map(|s| s.iter().map(|&b| b as u16).collect::<Vec<u16>>())
                 };
                 let src: Vec<u16> = if ptr == 0 {
                     null
@@ -741,7 +741,8 @@ fn wsprintf_format(ctx: &Context, fmt: u32, wide: bool) -> Option<Vec<u16>> {
     if wide {
         super::guestmem::wstr(&ctx.memory, fmt)
     } else {
-        super::guestmem::cstr(&ctx.memory, fmt).map(|s| s.iter().map(|&b| b as u16).collect())
+        super::guestmem::cstr(&ctx.memory, fmt)
+            .map(|s| s.iter().map(|&b| b as u16).collect::<Vec<u16>>())
     }
 }
 

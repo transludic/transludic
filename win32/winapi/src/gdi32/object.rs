@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use runtime::Context;
 
-use crate::gdi32::{self, Bitmap, COLORREF, HDC, HGDIOBJ, HPEN};
+use crate::gdi32::{self, Bitmap, COLORREF, HBITMAP, HDC, HGDIOBJ, HPEN};
 
 #[derive(Debug, Clone)]
 pub struct Brush(pub COLORREF);
