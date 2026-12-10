@@ -32,6 +32,12 @@ fn set_keyboard_state() {
         assert_eq!(GetKeyState(ctx, b'T' as u32), 1);
         assert_eq!(GetKeyState(ctx, b'X' as u32), 0);
 
+        // A NULL or unreadable key state: FALSE, ERROR_NOACCESS (Windows faults reading it).
+        crate::kernel32::set_last_error(0);
+        assert!(!SetKeyboardState(ctx, 0));
+        assert_eq!(crate::kernel32::last_error(), 998);
+        assert_eq!(GetKeyState(ctx, b'C' as u32) as u16, 0xff81, "the state kept");
+
         // Cleared again.
         ctx.memory.write::<u8>(set + b'C' as u32, 0);
         assert!(SetKeyboardState(ctx, set));

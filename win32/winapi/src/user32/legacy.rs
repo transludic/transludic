@@ -287,14 +287,20 @@ pub fn BringWindowToTop(ctx: &mut Context, hWnd: HWND) -> bool {
 
 /// Wine: dlls/win32u/dce.c NtUserLockWindowUpdate: NULL unlocks (TRUE); locking succeeds only
 /// while no window is locked. (Wine's is a partial stub too: a locked window still paints.)
+/// A handle that isn't a window: FALSE, ERROR_INVALID_WINDOW_HANDLE, as Windows answers (Wine's
+/// stub takes the lock for it; Microsoft's behaviour is followed).
 #[win32_derive::dllexport]
-pub fn LockWindowUpdate(_ctx: &mut Context, hWndLock: HWND) -> bool {
+pub fn LockWindowUpdate(ctx: &mut Context, hWndLock: HWND) -> bool {
     use std::sync::atomic::{AtomicU32, Ordering};
     static LOCKED: AtomicU32 = AtomicU32::new(0);
     let hwnd = hWndLock.to_raw();
     if hwnd == 0 {
         LOCKED.store(0, Ordering::Relaxed);
         return true;
+    }
+    if !super::IsWindow(ctx, hWndLock) {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return false;
     }
     crate::faked::faked!("user32", "LockWindowUpdate: the locked window still paints");
     LOCKED.compare_exchange(0, hwnd, Ordering::Relaxed, Ordering::Relaxed).is_ok()

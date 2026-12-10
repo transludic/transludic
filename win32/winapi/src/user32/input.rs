@@ -1033,8 +1033,8 @@ pub fn GetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
 /// bytes into the thread's input state; there is one input state here).
 #[win32_derive::dllexport]
 pub fn SetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
-    let Some(bytes) = crate::guest::bytes(&ctx.memory, lpKeyState, 256) else {
-        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+    let Some(bytes) = crate::guest::user_bytes(&ctx.memory, lpKeyState, 256) else {
+        crate::guest::bad_pointer("SetKeyboardState", lpKeyState);
         return false;
     };
     let Ok(keys) = <[u8; 256]>::try_from(bytes) else {

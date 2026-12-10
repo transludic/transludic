@@ -7,7 +7,7 @@
 use runtime::Context;
 
 use crate::{
-    Ptr,
+    FromABIParam, Ptr,
     test_util::{context_of, in_own_process},
     user32::*,
 };
@@ -47,16 +47,40 @@ fn tlj_basics() {
         // GetDoubleClickTime: 500 ms, Windows's default (DoubleClickSpeed "500"; Wine's default too).
         assert_eq!(GetDoubleClickTime(ctx), 500);
 
-        // GetMenuCheckMarkDimensions: MAKELONG(SM_CXMENUCHECK, SM_CYMENUCHECK)
-        // (Wine dlls/user32/menu.c).
-        let (cx, cy) = (GetSystemMetrics(ctx, 71) as u32, GetSystemMetrics(ctx, 72) as u32);
-        assert_eq!(GetMenuCheckMarkDimensions(ctx), (cy << 16) | cx);
+        // GetMenuCheckMarkDimensions: MAKELONG(SM_CXMENUCHECK, SM_CYMENUCHECK), 13x13 at 96 DPI
+        // (Windows' default metrics; Wine dlls/user32/menu.c).
+        assert_eq!(GetMenuCheckMarkDimensions(ctx), 0x000d_000d);
 
-        // LockWindowUpdate (Wine dlls/win32u/dce.c): one window at a time; NULL unlocks.
-        assert!(LockWindowUpdate(ctx, HWND::from_raw(0x1234)));
-        assert!(!LockWindowUpdate(ctx, HWND::from_raw(0x5678)));
+        // LockWindowUpdate (Wine dlls/win32u/dce.c): one window at a time; NULL unlocks. A
+        // handle that isn't a window: FALSE, ERROR_INVALID_WINDOW_HANDLE (Windows; Wine's stub
+        // takes the lock).
+        let class = put(ctx, 0x3000, b"static\0");
+        let mk = |ctx: &mut Context| {
+            CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(class),
+                Ptr::new(0),
+                0x8000_0000,
+                0,
+                0,
+                CW::from_abi(10),
+                CW::from_abi(10),
+                HWND::null(),
+                0,
+                0x40_0000,
+                Ptr::new(0),
+            )
+        };
+        let (a, b) = (mk(ctx), mk(ctx));
+        assert!(!a.is_null() && !b.is_null());
+        crate::kernel32::set_last_error(0);
+        assert!(!LockWindowUpdate(ctx, HWND::from_raw(0x1234)));
+        assert_eq!(crate::kernel32::last_error(), 1400);
+        assert!(LockWindowUpdate(ctx, a));
+        assert!(!LockWindowUpdate(ctx, b));
         assert!(LockWindowUpdate(ctx, HWND::null()));
-        assert!(LockWindowUpdate(ctx, HWND::from_raw(0x5678)));
+        assert!(LockWindowUpdate(ctx, b));
         assert!(LockWindowUpdate(ctx, HWND::null()));
 
         // WaitMessage: TRUE at once when a message is queued (Microsoft's WaitMessage docs).
@@ -91,5 +115,20 @@ fn tlj_basics() {
         put(ctx, src, &[0x82, 0x80, b'a', 0]);
         assert!(OemToCharA(ctx, src, dst));
         assert_eq!(get(ctx, dst, 4), [0xe9, 0xc7, b'a', 0]);
+
+        // Best fit (WideCharToMultiByte with Wine's nls/c_437.nls and c_1252.nls tables): ANSI
+        // À, the smart quote, the en dash, ©, § -> OEM 'A', '"', '-', 'c', 0x15; OEM box drawing
+        // ┌ ─ │, α, ∞ -> ANSI '+', '-', ¦, 'a', '8'.
+        put(ctx, src, &[0xc0, 0x93, 0x96, 0xa9, 0xa7, 0]);
+        assert!(CharToOemA(ctx, src, dst));
+        assert_eq!(get(ctx, dst, 6), [b'A', b'"', b'-', b'c', 0x15, 0]);
+        put(ctx, src, &[0xda, 0xc4, 0xb3, 0xe0, 0xec, 0]);
+        assert!(OemToCharBuffA(ctx, src, dst, 6));
+        assert_eq!(get(ctx, dst, 6), [b'+', b'-', 0xa6, b'a', b'8', 0]);
+
+        // An unreadable source: FALSE, ERROR_NOACCESS (guest::bad_pointer), nothing written.
+        crate::kernel32::set_last_error(0);
+        assert!(!CharToOemBuffA(ctx, 0x1f_fff0, dst, 0x100));
+        assert_eq!(crate::kernel32::last_error(), 998);
     });
 }
