@@ -6,6 +6,8 @@ mod misc;
 mod mmx;
 mod shift;
 mod string;
+#[cfg(test)]
+mod tests_retro;
 
 pub use flags::*;
 pub use math::*;

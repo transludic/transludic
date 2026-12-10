@@ -697,6 +697,12 @@ const TEMP_DIR: &str = "C:\\TEMP\\";
 /// names exists (Wine: dlls/kernelbase/file.c GetTempPathW takes TMP/TEMP/USERPROFILE, which
 /// the prefix has), and programs create files in it without checking (Wine's imagehlp tests
 /// write C:\TEMP\testdll.dll). Ours is C:\TEMP under the guest drive.
+/// GetTempPath's directory ("C:\\TEMP\\"), made if missing: what Windows' TMP and TEMP name.
+pub(crate) fn temp_dir() -> &'static str {
+    ensure_temp_dir();
+    TEMP_DIR
+}
+
 fn ensure_temp_dir() {
     let path = super::resolve_path(TEMP_DIR.trim_end_matches('\\'));
     if !host::fs::is_dir(&path) {
@@ -804,6 +810,7 @@ pub fn GetTempPathW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr<u16>) -
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_DIRECTORY: u32 = 267;
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_SHARING_VIOLATION: u32 = 32;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -817,9 +824,16 @@ static LAST_TEMP: Mutex<u32> = Mutex::new(0);
 // ERROR_DIRECTORY); a '\' is added if missing; at most 3 prefix characters; a nonzero unique
 // (low 16 bits) only names the file ("%X.tmp"); with 0, numbers from the tick count are tried
 // (not within 10 of the last one used) until CreateFile(CREATE_NEW) makes a new file, stopping
-// on an error other than ERROR_FILE_EXISTS/ERROR_SHARING_VIOLATION (the number is returned
-// either way, as Wine does).
-fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
+// on an error other than ERROR_FILE_EXISTS/ERROR_SHARING_VIOLATION.
+// Where this differs from Wine, Microsoft's documentation wins: a directory longer than
+// MAX_PATH - 14 fails (ERROR_BUFFER_OVERFLOW; Wine copies it into a MAX_PATH buffer unchecked),
+// and when no file could be made (another error, or every number taken: ERROR_FILE_EXISTS) the
+// call fails with 0, where Wine returns the number of a name it didn't create.
+pub(crate) fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
+    if dir.len() > 260 - 14 {
+        set_last_error(ERROR_BUFFER_OVERFLOW);
+        return (String::new(), 0);
+    }
     let attr = file_attributes(dir);
     if attr == u32::MAX || attr & FILE_ATTRIBUTE_DIRECTORY == 0 {
         set_last_error(ERROR_DIRECTORY);
@@ -857,14 +871,15 @@ fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u32) {
         }
         let err = kernel32::last_error();
         if err != ERROR_FILE_EXISTS && err != ERROR_SHARING_VIOLATION {
-            return (name, unique);
+            return (String::new(), 0);
         }
         unique = unique.wrapping_add(1);
         if unique & 0xffff == 0 {
             unique = 1;
         }
         if unique == num {
-            return (name, unique);
+            set_last_error(ERROR_FILE_EXISTS);
+            return (String::new(), 0);
         }
     }
 }

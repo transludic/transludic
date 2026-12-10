@@ -122,6 +122,19 @@ pub fn _controlfp(ctx: &mut Context, new: u32, mask: u32) -> u32 {
     st.control_word
 }
 
+// Wine: dlls/msvcrt/math.c _clearfp (the x87 status word's exception flags, plus SSE's, before
+// clearing them). The runtime keeps no FP exception flags (fnstsw and stmxcsr read them as 0,
+// runtime/src/fpu.rs), so there are none to report or clear. Microsoft's d3dx9_27 imports it.
+#[win32_derive::dllexport(cdecl)]
+pub fn _clearfp(_ctx: &mut Context) -> u32 {
+    crate::faked::faked!(
+        kind: "ignores",
+        "msvcrt",
+        "_clearfp: 0 (the emulated FPU keeps no exception flags)"
+    );
+    0
+}
+
 /// The CRT's internal locks (stdio streams, the heap, the environment, exit...): mtdll.h's
 /// _TOTAL_LOCKS = _STREAM_LOCKS (28) + _IOB_ENTRIES (20).
 const TOTAL_LOCKS: i32 = 48;
@@ -490,25 +503,31 @@ pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
     0
 }
 
+// Wine: dlls/msvcrt/environ.c getenv (the first _environ entry whose name matches, case
+// ignored, then the process environment).
 #[win32_derive::dllexport(cdecl)]
 pub fn getenv(ctx: &mut Context, name: u32) -> u32 {
     let name = ctx.memory.read_cstr(name).to_vec();
-    let env = environ_array(ctx);
+    getenv_bytes(ctx, &name)
+}
+
+/// getenv of a name given from Rust: the value's address in _environ, or 0.
+pub(super) fn getenv_bytes(ctx: &mut Context, name: &[u8]) -> u32 {
     let ps = ptr_size(ctx);
-    let mut i = 0;
+    let mut at = environ_array(ctx);
     loop {
-        let var = read_ptr(ctx, env + ps * i);
+        let var = read_ptr(ctx, at);
         if var == 0 {
-            return kernel32_getenv(ctx, &name);
+            return kernel32_getenv(ctx, name);
         }
         let s = ctx.memory.read_cstr(var);
-        if s.len() > name.len()
-            && s[name.len()] == b'='
-            && s[..name.len()].eq_ignore_ascii_case(&name)
+        if s.get(name.len()) == Some(&b'=')
+            && s.get(..name.len())
+                .is_some_and(|key| key.eq_ignore_ascii_case(name))
         {
-            return var + name.len() as u32 + 1;
+            return var.wrapping_add(name.len() as u32).wrapping_add(1);
         }
-        i += 1;
+        at = at.wrapping_add(ps);
     }
 }
 
