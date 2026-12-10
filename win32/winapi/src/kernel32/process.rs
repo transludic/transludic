@@ -242,6 +242,7 @@ pub fn ThunkConnect32(
 /// A duplicate is the same handle, counted once more: threads, events, mutexes and semaphores
 /// live until it is closed as often as it was opened (other objects go at the first close).
 /// Programs duplicate their thread handle to keep one past the call.
+// Wine: dlls/kernelbase/process.c DuplicateHandle
 #[win32_derive::dllexport]
 pub fn DuplicateHandle(
     ctx: &mut Context,
@@ -251,13 +252,58 @@ pub fn DuplicateHandle(
     lpTargetHandle: u32,
     _dwDesiredAccess: u32,
     _bInheritHandle: bool,
-    _dwOptions: u32,
+    dwOptions: u32,
 ) -> bool {
-    if lpTargetHandle != 0 {
-        ctx.memory.write::<u32>(lpTargetHandle, hSourceHandle);
+    // Wine: dlls/kernelbase/process.c DuplicateHandle -> NtDuplicateObject: a source that isn't
+    // a handle is ERROR_INVALID_HANDLE; DUPLICATE_CLOSE_SOURCE closes the source (issue 1077).
+    // Handles here name their objects directly, so a duplicate is the same handle with one
+    // more reference: closing one leaves the other open, for the objects that count references
+    // (events, mutexes, semaphores, timers, threads, mappings). Others (files, searches) have
+    // one handle, which the duplicate aliases: reported below.
+    const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+    const CURRENT_THREAD: u32 = 0xffff_fffe;
+    let src = hSourceHandle;
+    let (target, counted) = if src == CURRENT_PROCESS_HANDLE {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "DuplicateHandle(GetCurrentProcess()): the pseudo-handle itself, not a real process handle"
+        );
+        (src, false)
+    } else if src == CURRENT_THREAD {
+        // The current thread's own handle (Windows and Wine give a real one).
+        (ctx.thread_handle, true)
+    } else if (0xF11E_0001..=0xF11E_0003).contains(&src) {
+        (src, false) // the standard handles: no object, always open
+    } else {
+        let mut k = lock();
+        match k.objects.get_mut(crate::HANDLE::from_raw(src)) {
+            None => {
+                drop(k);
+                kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+                return false;
+            }
+            Some(o) => (src, o.refs().is_some()),
+        }
+    };
+    if lpTargetHandle != 0
+        && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &target.to_le_bytes())
+    {
+        crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
+        return false;
     }
-    // Both must be closed before the object goes.
-    kernel32::add_ref(crate::HANDLE::from_raw(hSourceHandle));
+    if !counted && src != CURRENT_PROCESS_HANDLE && !(0xF11E_0001..=0xF11E_0003).contains(&src) {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "DuplicateHandle of a file or search handle: the duplicate is the same handle, so closing either closes both"
+        );
+    }
+    // DUPLICATE_CLOSE_SOURCE: the source's reference becomes the duplicate's, so the count stays
+    // (the same handle). Otherwise both must be closed before the object goes.
+    if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 || src == CURRENT_THREAD {
+        kernel32::add_ref(crate::HANDLE::from_raw(target));
+    }
     true
 }
 

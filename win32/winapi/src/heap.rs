@@ -216,6 +216,20 @@ impl Heap {
         Some(header + 4)
     }
 
+    /// Whether `addr` can be a block of this heap: a big block's address, or one whose header
+    /// (the 4 bytes before it) is in a segment. Checked before a block's header is trusted.
+    pub fn owns(&self, addr: u32) -> bool {
+        if self.big.borrow().contains_key(&addr) {
+            return true;
+        }
+        addr >= 4
+            && self
+                .segments
+                .borrow()
+                .iter()
+                .any(|r| r.contains(&addr.wrapping_sub(4)))
+    }
+
     /// The size the block at `addr` was allocated with.
     #[allow(unused)]
     pub fn size(&self, mem: &mut Memory, addr: u32) -> u32 {

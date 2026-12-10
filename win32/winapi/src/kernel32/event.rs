@@ -27,7 +27,7 @@ pub enum Object {
 impl Object {
     /// Open handles to it (DuplicateHandle adds one, CloseHandle drops one); for objects
     /// handles don't count, None.
-    fn refs(&mut self) -> Option<&mut u32> {
+    pub(super) fn refs(&mut self) -> Option<&mut u32> {
         match self {
             Object::Thread(t) => Some(&mut t.refs),
             Object::Event(e) => Some(&mut e.refs),
@@ -383,10 +383,28 @@ pub fn WaitForSingleObjectEx(
 
 pub(crate) fn read_handles(ctx: &Context, count: u32, handles: Ptr<u32>) -> Vec<HANDLE> {
     (0..count.min(64))
-        .map(|i| HANDLE::from_raw(ctx.memory.read::<u32>(handles.addr + 4 * i)))
+        .map(|i| {
+            HANDLE::from_raw(
+                ctx.memory
+                    .read::<u32>(handles.addr.wrapping_add(i.wrapping_mul(4))),
+            )
+        })
         .collect()
 }
 
+/// WaitForMultipleObjects(Ex)'s count: 1 to MAXIMUM_WAIT_OBJECTS (64), else WAIT_FAILED with
+/// ERROR_INVALID_PARAMETER (issue 1075). Wine: dlls/kernelbase/sync.c WaitForMultipleObjectsEx
+/// refuses more than 64; ntdll NtWaitForMultipleObjects refuses 0 (STATUS_INVALID_PARAMETER_1).
+// provenance: wine-informed dlls/kernelbase/sync.c WaitForMultipleObjectsEx, dlls/ntdll/unix/sync.c NtWaitForMultipleObjects
+fn wait_count_ok(count: u32) -> bool {
+    if count == 0 || count > 64 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    true
+}
+
+// Wine: dlls/kernelbase/sync.c WaitForMultipleObjects
 #[win32_derive::dllexport]
 pub fn WaitForMultipleObjects(
     ctx: &mut Context,
@@ -395,10 +413,14 @@ pub fn WaitForMultipleObjects(
     bWaitAll: bool,
     dwMilliseconds: u32,
 ) -> u32 /* WAIT_EVENT */ {
+    if !wait_count_ok(nCount) {
+        return WAIT_FAILED;
+    }
     let handles = read_handles(ctx, nCount, lpHandles);
     wait_handles(ctx, &handles, bWaitAll, dwMilliseconds)
 }
 
+// Wine: dlls/kernelbase/sync.c WaitForMultipleObjectsEx
 #[win32_derive::dllexport]
 pub fn WaitForMultipleObjectsEx(
     ctx: &mut Context,
@@ -408,6 +430,9 @@ pub fn WaitForMultipleObjectsEx(
     dwMilliseconds: u32,
     bAlertable: bool,
 ) -> u32 /* WAIT_EVENT */ {
+    if !wait_count_ok(nCount) {
+        return WAIT_FAILED;
+    }
     let handles = read_handles(ctx, nCount, lpHandles);
     wait_handles_ex(ctx, &handles, bWaitAll, dwMilliseconds, bAlertable)
 }
@@ -798,6 +823,10 @@ pub fn SetWaitableTimer(
             t.signaled = false;
             t.due = Some(host::host().time().wrapping_add(ms));
             t.period = lPeriod.max(0) as u32;
+            drop(k);
+            // A thread already waiting on the timer computed its wake time from the old due
+            // time (none, for a timer never set): wake it to recompute (issue 1076).
+            crate::gil::signal();
             true
         }
         _ => {
@@ -807,15 +836,25 @@ pub fn SetWaitableTimer(
     }
 }
 
+/// CancelWaitableTimer: the timer stops (its state stays). Wine: dlls/kernelbase/sync.c
+/// CancelWaitableTimer -> NtCancelTimer: a handle that isn't a timer is ERROR_INVALID_HANDLE
+/// (issue 1076).
+// Wine: dlls/kernelbase/sync.c CancelWaitableTimer
 #[win32_derive::dllexport]
 pub fn CancelWaitableTimer(_ctx: &mut Context, hTimer: HANDLE) -> bool {
     let mut k = lock();
     match k.objects.get_mut(hTimer) {
         Some(Object::Timer(t)) => {
             t.due = None;
+            drop(k);
+            crate::gil::signal(); // waiters recompute their wake time (see SetWaitableTimer)
             true
         }
-        _ => false,
+        _ => {
+            drop(k);
+            set_last_error(ERROR_INVALID_HANDLE);
+            false
+        }
     }
 }
 

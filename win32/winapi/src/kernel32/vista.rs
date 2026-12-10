@@ -145,8 +145,13 @@ pub fn GetTickCount64(_ctx: &mut Context) -> u64 {
 /// STARTUPINFOW has the layout of STARTUPINFOA (68 bytes, pointers for strings): all zero.
 #[win32_derive::dllexport]
 pub fn GetStartupInfoW(ctx: &mut Context, lpStartupInfo: u32) {
-    ctx.memory[lpStartupInfo..][..68].fill(0);
-    ctx.memory.write::<u32>(lpStartupInfo, 68);
+    // Wine: dlls/kernelbase/process.c GetStartupInfoW stores the structure (a bad pointer
+    // faults: guest::bad_pointer) (issue 1086: the store sliced guest memory raw).
+    let mut info = [0u8; 68];
+    info[..4].copy_from_slice(&68u32.to_le_bytes());
+    if !crate::guest::write_bytes(&mut ctx.memory, lpStartupInfo, &info) {
+        crate::guest::bad_pointer("GetStartupInfoW", lpStartupInfo);
+    }
 }
 
 #[win32_derive::dllexport]
@@ -323,10 +328,15 @@ pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
 /// Local memory is global memory (fixed: handle = pointer).
 #[win32_derive::dllexport]
 pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, uBytes: u32) -> u32 {
-    let ptr = lock().process_heap.alloc(&mut ctx.memory, uBytes);
+    // Wine: dlls/kernelbase/memory.c LocalAlloc -> RtlAllocateHeap: a heap that can't hold the
+    // size is NULL with ERROR_NOT_ENOUGH_MEMORY (issue 1086: the heap's alloc panicked).
+    let Some(ptr) = lock().process_heap.try_alloc(&mut ctx.memory, uBytes) else {
+        set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return 0;
+    };
     if uFlags & 0x40 != 0 {
         // LMEM_ZEROINIT
-        ctx.memory[ptr..][..uBytes as usize].fill(0);
+        crate::guest::fill(&mut ctx.memory, ptr, uBytes as usize, 0);
     }
     ptr
 }
@@ -408,7 +418,25 @@ pub fn LoadLibraryExA(
     kernel32::LoadLibraryA(ctx, lpLibFileName)
 }
 
-/// GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) names a module by an address in it: the exe's.
+/// The module whose image holds `addr`: a translated module's (the exe or a DLL), or, for a
+/// program translated as a single exe, the exe's image (its SizeOfImage from the PE header).
+fn module_holding(mem: &runtime::Memory, addr: u32) -> Option<u32> {
+    if let Some(m) = crate::program::module_of(addr) {
+        return Some(m.base);
+    }
+    let base = lock().image_base;
+    let e_lfanew = crate::guest::bytes(mem, base.wrapping_add(0x3c), 4)?;
+    let nt = base.wrapping_add(u32::from_le_bytes(e_lfanew.try_into().ok()?));
+    // SizeOfImage: the optional header's field at 0x38 (the NT header's 0x50).
+    let size = crate::guest::bytes(mem, nt.wrapping_add(0x50), 4)?;
+    let size = u32::from_le_bytes(size.try_into().ok()?);
+    (addr.wrapping_sub(base) < size).then_some(base)
+}
+
+/// GetModuleHandleExW. GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) names a module by an address
+/// in it; an address in no module is ERROR_MOD_NOT_FOUND with *phModule NULL; a NULL phModule
+/// is ERROR_INVALID_PARAMETER (issue 1087; kernel32 tests module.c 1210-1265).
+// Wine: dlls/kernelbase/loader.c GetModuleHandleExW
 #[win32_derive::dllexport]
 pub fn GetModuleHandleExW(
     ctx: &mut Context,
@@ -416,13 +444,27 @@ pub fn GetModuleHandleExW(
     lpModuleName: Ptr<u16>,
     phModule: u32,
 ) -> bool {
+    if phModule == 0 {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
     let h = if dwFlags & 4 != 0 {
-        lock().image_base
+        let found = module_holding(&ctx.memory, lpModuleName.addr);
+        if found.is_none() {
+            // Builtin DLLs' functions sit at addresses in no module here.
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "GetModuleHandleEx(FROM_ADDRESS): an address outside the translated modules (a builtin DLL's function) is ERROR_MOD_NOT_FOUND"
+            );
+        }
+        found.unwrap_or(0)
     } else {
         kernel32::GetModuleHandleW(ctx, lpModuleName)
     };
-    if phModule != 0 {
-        ctx.memory.write::<u32>(phModule, h);
+    if !crate::guest::write_bytes(&mut ctx.memory, phModule, &h.to_le_bytes()) {
+        crate::guest::bad_pointer("GetModuleHandleExW", phModule);
+        return false;
     }
     if h == 0 {
         set_last_error(126); // ERROR_MOD_NOT_FOUND
@@ -577,6 +619,7 @@ pub fn SetFilePointerEx(
 }
 
 /// WIN32_FILE_ATTRIBUTE_DATA is the first 36 bytes of WIN32_FIND_DATAW.
+// Wine: dlls/kernelbase/file.c GetFileAttributesExW
 #[win32_derive::dllexport]
 pub fn GetFileAttributesExW(
     ctx: &mut Context,
@@ -591,14 +634,22 @@ pub fn GetFileAttributesExW(
     let entries = find_entries(&name);
     let Some(e) = entries.first() else {
         // A directory or root that a find doesn't list: attributes only.
-        ctx.memory[lpFileInformation..][..36].fill(0);
-        ctx.memory
-            .write::<u32>(lpFileInformation, file_attributes(&name));
-        return true;
+        let mut info = [0u8; 36];
+        info[..4].copy_from_slice(&file_attributes(&name).to_le_bytes());
+        return store_attribute_data(ctx, lpFileInformation, &info);
     };
     let data = find_data_w(e);
     let bytes = zerocopy::IntoBytes::as_bytes(&data);
-    ctx.memory[lpFileInformation..][..36].copy_from_slice(&bytes[..36]);
+    store_attribute_data(ctx, lpFileInformation, bytes.get(..36).unwrap_or(&[]))
+}
+
+/// GetFileAttributesExW's WIN32_FILE_ATTRIBUTE_DATA (36 bytes) at `at`. Wine: dlls/kernelbase/
+/// file.c GetFileAttributesExW stores it (a bad pointer faults: guest::bad_pointer, FALSE).
+fn store_attribute_data(ctx: &mut Context, at: u32, info: &[u8]) -> bool {
+    if !crate::guest::write_bytes(&mut ctx.memory, at, info) {
+        crate::guest::bad_pointer("GetFileAttributesExW", at);
+        return false;
+    }
     true
 }
 
@@ -1218,7 +1269,14 @@ pub fn MapViewOfFile(
     // (The address range is taken only once the view is certain: no early return after it.)
     let addr = super::state::mappings().alloc(desc.clone(), len.max(1));
     let pos = file.stream_position().unwrap_or(0);
-    let buf = &mut ctx.memory[addr..][..len as usize];
+    // (The mapping allocator handed out [addr, addr+len): guest memory, so the slice is
+    // there; taken checked all the same, issue 1086.)
+    let Some(buf) = crate::guest::bytes_mut(&mut ctx.memory, addr, len as usize) else {
+        drop(k);
+        super::state::mappings().remove(addr, &desc);
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    };
     buf.fill(0);
     let _ = file.seek(SeekFrom::Start(offset));
     let mut total = 0;

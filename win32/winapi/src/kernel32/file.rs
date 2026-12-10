@@ -1147,8 +1147,26 @@ pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
 // Wine: dlls/kernelbase/process.c CloseHandle (NtClose)
 #[win32_derive::dllexport]
 pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
-    // Also called for handles we don't track (stdio etc.); succeed regardless.
-    super::close(hObject);
+    // Wine: CloseHandle turns STD_INPUT/OUTPUT/ERROR_HANDLE (-10, -11, -12) into the standard
+    // handle, which it clears; NtClose succeeds for the pseudo-handles -1 to -6 (the current
+    // process and thread among them) and fails anything that isn't a handle with
+    // STATUS_INVALID_HANDLE, ERROR_INVALID_HANDLE (issue 1145; kernel32 tests actctx.c
+    // 2333-2335). The standard handles here have no object and are always open.
+    let mut hObject = hObject;
+    if let Some(i) = std_slot(hObject.to_raw()) {
+        let mut std = STD_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = std.get_mut(i) {
+            hObject = crate::HANDLE::from_raw(std::mem::take(slot));
+        }
+    }
+    let raw = hObject.to_raw();
+    if raw >= !5 || matches!(raw, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE) {
+        return true;
+    }
+    if !super::close(hObject) {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
     ECHO.lock().unwrap().retain(|&h| h != hObject.to_raw());
     // The handle's access goes with its object (a duplicate keeps the object open).
     if lock().objects.get(hObject).is_none()
