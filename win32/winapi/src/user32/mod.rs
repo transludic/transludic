@@ -1,3 +1,8 @@
+mod caret;
+#[cfg(test)]
+mod caret_tests;
+#[cfg(test)]
+mod accel_tests;
 mod cursor_file;
 #[cfg(test)]
 mod cursor_file_tests;
@@ -24,7 +29,12 @@ pub(crate) mod script;
 mod text;
 mod window;
 #[cfg(test)]
+mod tests_thread_quit;
+#[cfg(test)]
 mod wine_tests;
+mod winstation;
+#[cfg(test)]
+mod winstation_tests;
 mod wnd;
 
 use std::{
@@ -32,6 +42,7 @@ use std::{
     rc::Rc,
 };
 
+pub use caret::*;
 pub use dde::*;
 pub use dialog::*;
 pub use display::*;
@@ -47,6 +58,7 @@ pub use rect::*;
 pub use resource::*;
 pub use text::*;
 pub use window::*;
+pub use winstation::*;
 pub use wnd::*;
 
 use crate::HANDLE;

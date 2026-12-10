@@ -32,8 +32,7 @@ fn window_context(ctx: &mut Context, hwnd: u32) -> Option<u32> {
 }
 
 /// ImmAssociateContext: give the window `hIMC` (0: none) and return the context it had. A handle
-/// that isn't a window, or a context that isn't one (only the default exists: ImmCreateContext
-/// isn't offered), changes nothing and returns 0 (ERROR_INVALID_WINDOW_HANDLE,
+/// that isn't a window, or a context that isn't one (the default or ImmCreateContext's), changes nothing and returns 0 (ERROR_INVALID_WINDOW_HANDLE,
 /// ERROR_INVALID_HANDLE). Unreal detaches the IME from its viewport window this way.
 // provenance: wine-informed dlls/imm32/imm.c ImmAssociateContext, dlls/win32u/imm.c NtUserAssociateInputContext
 // Wine: dlls/imm32/imm.c ImmAssociateContext
@@ -42,7 +41,7 @@ pub fn ImmAssociateContext(ctx: &mut Context, hWnd: u32, hIMC: u32) -> u32 {
     let Some(old) = window_context(ctx, hWnd) else {
         return 0;
     };
-    if hIMC != 0 && hIMC != DEFAULT_HIMC {
+    if hIMC != 0 && !is_context(hIMC) {
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     }
@@ -68,29 +67,299 @@ pub fn ImmReleaseContext(_ctx: &mut Context, _hWnd: u32, _hIMC: u32) -> bool {
     true
 }
 
+/// Input contexts ImmCreateContext made (the default one is always there).
+static CREATED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Each context's INPUTCONTEXT in guest memory (allocated at its first ImmLockIMC).
+static BLOCKS: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
+
+fn is_context(himc: u32) -> bool {
+    himc == DEFAULT_HIMC || CREATED.lock().unwrap_or_else(|e| e.into_inner()).contains(&himc)
+}
+
+// INPUTCONTEXT (imm.h / immdev.h): 320 bytes.
+const INPUTCONTEXT_SIZE: u32 = 320;
+const IC_FOPEN: u32 = 4;
+const IC_CONVERSION: u32 = 24;
+const IC_SENTENCE: u32 = 28;
+const IC_CAND_FORM: u32 = 152; // CANDIDATEFORM[4], 32 bytes each, dwIndex first
+const IC_COMP_STR: u32 = 280;
+const IC_CAND_INFO: u32 = 284;
+const IC_GUIDE_LINE: u32 = 288;
+const IC_MSG_BUF: u32 = 300;
+
+fn put_u32(ctx: &mut Context, addr: u32, v: u32) -> bool {
+    crate::guest::write_bytes(&mut ctx.memory, addr, &v.to_le_bytes())
+}
+
+fn get_u32(ctx: &Context, addr: u32) -> Option<u32> {
+    let b = crate::guest::bytes(&ctx.memory, addr, 4)?;
+    Some(u32::from_le_bytes([*b.first()?, *b.get(1)?, *b.get(2)?, *b.get(3)?]))
+}
+
+/// A zeroed block of `size` bytes whose first DWORD is its size (ImmCreateIMCC's
+/// COMPOSITIONSTRING, CANDIDATEINFO, GUIDELINE as Wine's input_context_init fills them).
+fn imcc_with_size(ctx: &mut Context, size: u32) -> u32 {
+    let gmem = crate::kernel32::GMEM::ZEROINIT | crate::kernel32::GMEM::MOVEABLE;
+    let h = crate::kernel32::GlobalAlloc(ctx, gmem, size);
+    if h != 0 && size >= 4 {
+        put_u32(ctx, h, size);
+    }
+    h
+}
+
+/// The context's INPUTCONTEXT, made at first use as Wine's input_context_init does: a message
+/// buffer, an empty COMPOSITIONSTRING (96 bytes), CANDIDATEINFO (144) and GUIDELINE (28), and
+/// each CANDIDATEFORM's dwIndex ~0. Closed, conversion and sentence modes 0.
+// provenance: wine-informed dlls/imm32/imm.c input_context_init, create_input_context
+fn context_block(ctx: &mut Context, himc: u32) -> Option<u32> {
+    if !is_context(himc) {
+        return None;
+    }
+    if let Some(&p) = BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&himc)) {
+        return Some(p);
+    }
+    let p = crate::kernel32::GlobalAlloc(ctx, crate::kernel32::GMEM::ZEROINIT, INPUTCONTEXT_SIZE);
+    if p == 0 {
+        return None;
+    }
+    let gmem = crate::kernel32::GMEM::ZEROINIT | crate::kernel32::GMEM::MOVEABLE;
+    let msg_buf = crate::kernel32::GlobalAlloc(ctx, gmem, 0);
+    let comp = imcc_with_size(ctx, 96);
+    let cand = imcc_with_size(ctx, 144);
+    let guide = imcc_with_size(ctx, 28);
+    put_u32(ctx, p.wrapping_add(IC_MSG_BUF), msg_buf);
+    put_u32(ctx, p.wrapping_add(IC_COMP_STR), comp);
+    put_u32(ctx, p.wrapping_add(IC_CAND_INFO), cand);
+    put_u32(ctx, p.wrapping_add(IC_GUIDE_LINE), guide);
+    for i in 0u32..4 {
+        put_u32(ctx, p.wrapping_add(IC_CAND_FORM).wrapping_add(i.wrapping_mul(32)), !0);
+    }
+    BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(himc, p);
+    Some(p)
+}
+
+/// ImmCreateContext: a new input context. Wine: dlls/imm32/imm.c ImmCreateContext.
+// provenance: wine-informed dlls/imm32/imm.c ImmCreateContext
+#[win32_derive::dllexport]
+pub fn ImmCreateContext(_ctx: &mut Context) -> u32 {
+    let mut created = CREATED.lock().unwrap_or_else(|e| e.into_inner());
+    let himc = created.iter().max().copied().unwrap_or(DEFAULT_HIMC).wrapping_add(4);
+    created.push(himc);
+    himc
+}
+
+/// ImmDestroyContext: FALSE for the default context or one that isn't a context, else TRUE.
+/// Wine: dlls/imm32/imm.c ImmDestroyContext.
+// provenance: wine-informed dlls/imm32/imm.c ImmDestroyContext
+#[win32_derive::dllexport]
+pub fn ImmDestroyContext(ctx: &mut Context, hIMC: u32) -> bool {
+    let mut created = CREATED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = created.iter().position(|&h| h == hIMC) else {
+        return false;
+    };
+    created.remove(i);
+    drop(created);
+    let block = BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(&hIMC));
+    // Wine: free_input_context_data frees the context's IMCC blocks, message buffer and
+    // INPUTCONTEXT.
+    if let Some(p) = block {
+        for at in [IC_COMP_STR, IC_CAND_INFO, IC_GUIDE_LINE, IC_MSG_BUF] {
+            if let Some(h) = get_u32(ctx, p.wrapping_add(at)).filter(|&h| h != 0) {
+                crate::kernel32::GlobalFree(ctx, crate::Ptr::new(h));
+            }
+        }
+        crate::kernel32::GlobalFree(ctx, crate::Ptr::new(p));
+    }
+    true
+}
+
+/// ImmLockIMC: the context's INPUTCONTEXT; NULL for a handle that isn't a context.
+/// Wine: dlls/imm32/imm.c ImmLockIMC (get_imc_data; the lock count isn't kept here).
+// provenance: wine-informed dlls/imm32/imm.c ImmLockIMC
+#[win32_derive::dllexport]
+pub fn ImmLockIMC(ctx: &mut Context, hIMC: u32) -> u32 {
+    context_block(ctx, hIMC).unwrap_or(0)
+}
+
+/// ImmUnlockIMC: TRUE for a context, FALSE otherwise. Wine: dlls/imm32/imm.c ImmUnlockIMC.
+// provenance: wine-informed dlls/imm32/imm.c ImmUnlockIMC
+#[win32_derive::dllexport]
+pub fn ImmUnlockIMC(_ctx: &mut Context, hIMC: u32) -> bool {
+    is_context(hIMC)
+}
+
+/// ImmLockIMCC/ImmUnlockIMCC: GlobalLock/GlobalUnlock. Wine: dlls/imm32/imm.c.
+// provenance: wine-informed dlls/imm32/imm.c ImmLockIMCC
+#[win32_derive::dllexport]
+pub fn ImmLockIMCC(ctx: &mut Context, imcc: u32) -> u32 {
+    crate::kernel32::GlobalLock(ctx, imcc)
+}
+
+// provenance: wine-informed dlls/imm32/imm.c ImmUnlockIMCC
+// Wine: dlls/imm32/imm.c ImmUnlockIMCC (GlobalUnlock)
+#[win32_derive::dllexport]
+pub fn ImmUnlockIMCC(ctx: &mut Context, imcc: u32) -> bool {
+    crate::kernel32::GlobalUnlock(ctx, imcc)
+}
+
+/// ImmIsIME: whether the keyboard layout is an IME. The layout here is US English
+/// (GetKeyboardLayout 0x04090409), which on Windows has none: FALSE (Microsoft's ImmIsIME docs).
+/// Wine: dlls/imm32/imm.c ImmIsIME answers TRUE for any nonzero layout, because Wine gives every
+/// layout its builtin IME; Microsoft's behaviour is followed here.
+#[win32_derive::dllexport]
+pub fn ImmIsIME(_ctx: &mut Context, _hKL: u32) -> bool {
+    false
+}
+
+/// ImmGetDefaultIMEWnd: the thread's default IME window. Wine: dlls/imm32/imm.c
+/// ImmGetDefaultIMEWnd (win32u creates an "IME" class window per thread). No IME windows are made
+/// here: NULL, reported.
+#[win32_derive::dllexport]
+pub fn ImmGetDefaultIMEWnd(_ctx: &mut Context, _hWnd: u32) -> u32 {
+    crate::faked::faked!("imm32", "ImmGetDefaultIMEWnd: no default IME window (NULL)");
+    0
+}
+
+/// ImmGetOpenStatus: the context's fOpen (FALSE for a handle that isn't one). Wine:
+/// dlls/imm32/imm.c ImmGetOpenStatus.
+// provenance: wine-informed dlls/imm32/imm.c ImmGetOpenStatus
+#[win32_derive::dllexport]
+pub fn ImmGetOpenStatus(ctx: &mut Context, hIMC: u32) -> bool {
+    context_block(ctx, hIMC).and_then(|p| get_u32(ctx, p.wrapping_add(IC_FOPEN))).is_some_and(|v| v != 0)
+}
+
+/// ImmSetOpenStatus: stores fOpen, TRUE; FALSE for a handle that isn't a context. Wine:
+/// dlls/imm32/imm.c ImmSetOpenStatus, which also tells the IME and sends the context's window
+/// WM_IME_NOTIFY (IMN_SETOPENSTATUS) on a change: there's no IME, and no window is tied to a
+/// context here, reported.
+// provenance: wine-informed dlls/imm32/imm.c ImmSetOpenStatus
+#[win32_derive::dllexport]
+pub fn ImmSetOpenStatus(ctx: &mut Context, hIMC: u32, fOpen: bool) -> bool {
+    let Some(p) = context_block(ctx, hIMC) else {
+        return false;
+    };
+    if get_u32(ctx, p.wrapping_add(IC_FOPEN)) != Some(fOpen as u32) {
+        crate::faked::faked!("imm32", "ImmSetOpenStatus: no WM_IME_NOTIFY(IMN_SETOPENSTATUS) sent");
+    }
+    put_u32(ctx, p.wrapping_add(IC_FOPEN), fOpen as u32)
+}
+
+/// ImmGetConversionStatus: the context's conversion and sentence modes (either pointer may be
+/// NULL), TRUE; FALSE for a handle that isn't a context. Wine: dlls/imm32/imm.c
+/// ImmGetConversionStatus.
+// provenance: wine-informed dlls/imm32/imm.c ImmGetConversionStatus
+#[win32_derive::dllexport]
+pub fn ImmGetConversionStatus(ctx: &mut Context, hIMC: u32, lpfdwConversion: u32, lpfdwSentence: u32) -> bool {
+    let Some(p) = context_block(ctx, hIMC) else {
+        return false;
+    };
+    let conversion = get_u32(ctx, p.wrapping_add(IC_CONVERSION)).unwrap_or(0);
+    let sentence = get_u32(ctx, p.wrapping_add(IC_SENTENCE)).unwrap_or(0);
+    (lpfdwConversion == 0 || put_u32(ctx, lpfdwConversion, conversion))
+        && (lpfdwSentence == 0 || put_u32(ctx, lpfdwSentence, sentence))
+}
+
+/// ImmSetConversionStatus: stores both modes, TRUE; FALSE for a handle that isn't a context.
+/// Wine: dlls/imm32/imm.c ImmSetConversionStatus (which also notifies the IME and the window, as
+/// ImmSetOpenStatus: not here, reported).
+// provenance: wine-informed dlls/imm32/imm.c ImmSetConversionStatus
+#[win32_derive::dllexport]
+pub fn ImmSetConversionStatus(ctx: &mut Context, hIMC: u32, fdwConversion: u32, fdwSentence: u32) -> bool {
+    let Some(p) = context_block(ctx, hIMC) else {
+        return false;
+    };
+    if get_u32(ctx, p.wrapping_add(IC_CONVERSION)) != Some(fdwConversion) || get_u32(ctx, p.wrapping_add(IC_SENTENCE)) != Some(fdwSentence) {
+        crate::faked::faked!("imm32", "ImmSetConversionStatus: no WM_IME_NOTIFY sent");
+    }
+    put_u32(ctx, p.wrapping_add(IC_CONVERSION), fdwConversion) && put_u32(ctx, p.wrapping_add(IC_SENTENCE), fdwSentence)
+}
+
+/// ImmGetVirtualKey: the key the IME took (none was: 0) for the window's context;
+/// VK_PROCESSKEY for a window without one. Wine: dlls/imm32/imm.c ImmGetVirtualKey (struct imc's
+/// vkey starts 0, calloc).
+// provenance: wine-informed dlls/imm32/imm.c ImmGetVirtualKey
+#[win32_derive::dllexport]
+pub fn ImmGetVirtualKey(ctx: &mut Context, hWnd: u32) -> u32 {
+    const VK_PROCESSKEY: u32 = 0xe5;
+    match window_context(ctx, hWnd) {
+        Some(himc) if is_context(himc) => 0,
+        _ => VK_PROCESSKEY,
+    }
+}
+
+/// ImmGetCompositionStringA: 0, as there's no IME to have composed anything. Wine:
+/// dlls/imm32/imm.c ImmGetCompositionStringT returns 0 when the context has no IME
+/// (imc_select_ime) or isn't a context.
+// provenance: wine-informed dlls/imm32/imm.c ImmGetCompositionStringT
+#[win32_derive::dllexport]
+pub fn ImmGetCompositionStringA(_ctx: &mut Context, _hIMC: u32, _dwIndex: u32, _lpBuf: u32, _dwBufLen: u32) -> i32 {
+    0
+}
+
+/// ImmGetCandidateListA: 0, no candidates (a fresh CANDIDATEINFO has dwCount 0). Wine:
+/// dlls/imm32/imm.c ImmGetCandidateListA.
+// provenance: wine-informed dlls/imm32/imm.c ImmGetCandidateListA
+#[win32_derive::dllexport]
+pub fn ImmGetCandidateListA(_ctx: &mut Context, _hIMC: u32, _dwIndex: u32, _lpCandList: u32, _dwBufLen: u32) -> u32 {
+    0
+}
+
+/// ImmSimulateHotKey: FALSE with ERROR_CALL_NOT_IMPLEMENTED, as Wine's stub (dlls/imm32/imm.c);
+/// there are no IME hot keys here.
+// provenance: wine-informed dlls/imm32/imm.c ImmSimulateHotKey
+#[win32_derive::dllexport]
+pub fn ImmSimulateHotKey(_ctx: &mut Context, _hWnd: u32, _dwHotKeyID: u32) -> bool {
+    crate::faked::faked!("imm32", "ImmSimulateHotKey: no IME hot keys (FALSE)");
+    crate::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
+    false
+}
+
+/// ImmDisableTextFrameService: TRUE (Microsoft's docs: nonzero on success). There is no Text
+/// Services Framework here, so it is already off. Wine: dlls/imm32/imm.c
+/// ImmDisableTextFrameService is a stub returning FALSE; Microsoft's behaviour is followed.
+#[win32_derive::dllexport]
+pub fn ImmDisableTextFrameService(_ctx: &mut Context, _idThread: u32) -> bool {
+    true
+}
+
 // provenance-begin: wine-data/fact dlls/imm32/imm32.spec (export names, argument counts)
 // --- unimplemented (generated: Warcraft II Remastered's imports) ---
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
+/// ImmGetCandidateListW: 0, no candidates (as ImmGetCandidateListA). Wine: dlls/imm32/imm.c
+/// ImmGetCandidateListW.
+// provenance: wine-informed dlls/imm32/imm.c ImmGetCandidateListW
 #[win32_derive::dllexport]
-pub fn ImmGetCandidateListW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("imm32!ImmGetCandidateListW", 0x0u32, a0, a1, a2, a3)
+pub fn ImmGetCandidateListW(_ctx: &mut Context, _hIMC: u32, _dwIndex: u32, _lpCandList: u32, _dwBufLen: u32) -> u32 {
+    0
 }
 
+/// ImmGetCompositionStringW: 0, nothing composed (as ImmGetCompositionStringA). Wine:
+/// dlls/imm32/imm.c ImmGetCompositionStringT.
+// provenance: wine-informed dlls/imm32/imm.c ImmGetCompositionStringT
 #[win32_derive::dllexport]
-pub fn ImmGetCompositionStringW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("imm32!ImmGetCompositionStringW", 0x0u32, a0, a1, a2, a3)
+pub fn ImmGetCompositionStringW(_ctx: &mut Context, _hIMC: u32, _dwIndex: u32, _lpBuf: u32, _dwBufLen: u32) -> i32 {
+    0
 }
 
+/// ImmGetIMEFileNameA: 0, as the layout has no IME file (Wine: dlls/imm32/imm.c
+/// ImmGetIMEFileNameW reads the layout's "Ime File" registry value; the US layout has none).
+// provenance: wine-informed dlls/imm32/imm.c ImmGetIMEFileNameA, ImmGetIMEFileNameW
 #[win32_derive::dllexport]
-pub fn ImmGetIMEFileNameA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("imm32!ImmGetIMEFileNameA", 0x0u32, a0, a1, a2)
+pub fn ImmGetIMEFileNameA(_ctx: &mut Context, _hKL: u32, _lpszFileName: u32, _uBufLen: u32) -> u32 {
+    0
 }
 
+/// ImmNotifyIME: FALSE, there is no IME to notify; a NULL context also sets ERROR_SUCCESS.
+/// Wine: dlls/imm32/imm.c ImmNotifyIME (imc_select_ime finds none: FALSE).
+// provenance: wine-informed dlls/imm32/imm.c ImmNotifyIME
 #[win32_derive::dllexport]
-pub fn ImmNotifyIME(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("imm32!ImmNotifyIME", 0x0u32, a0, a1, a2, a3)
+pub fn ImmNotifyIME(_ctx: &mut Context, hIMC: u32, _dwAction: u32, _dwIndex: u32, _dwValue: u32) -> bool {
+    if hIMC == 0 {
+        crate::kernel32::set_last_error(0);
+    }
+    false
 }
 
 #[win32_derive::dllexport]
@@ -125,6 +394,10 @@ pub fn ImmSetCompositionWindow(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("imm32!ImmSetCompositionWindow", 0x0u32, a0, a1)
 }
 // provenance-end
+
+#[cfg(test)]
+#[path = "imm32_ime_tests.rs"]
+mod ime_tests;
 
 #[cfg(test)]
 mod wine_tests {

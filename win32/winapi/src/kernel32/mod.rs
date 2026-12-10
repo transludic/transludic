@@ -1,6 +1,14 @@
 mod apc;
 mod console;
 mod console_wine;
+mod datetime_format;
+#[cfg(test)]
+mod datetime_format_tests;
+mod dbcs;
+#[cfg(test)]
+mod dbcs_tests;
+#[cfg(test)]
+mod lstrcatw_tests;
 mod dll;
 mod env;
 mod event;
@@ -34,6 +42,8 @@ mod wide;
 
 pub use apc::*;
 pub use console::*;
+pub use datetime_format::*;
+pub use dbcs::*;
 pub use dll::*;
 pub use env::*;
 pub use event::*;

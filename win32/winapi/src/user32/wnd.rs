@@ -190,7 +190,7 @@ pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32
         return super::DefWindowProcW(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l);
     }
     let f: Cont = ctx.indirect32(wndproc);
-    ctx.call_guest(f, &[hwnd, msg, w, l])
+    super::message::in_window_proc(|| ctx.call_guest(f, &[hwnd, msg, w, l]))
 }
 
 /// SendMessage: run the window's procedure on this message now.
@@ -1343,7 +1343,9 @@ pub(crate) fn send_to_window(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: 
     }
     let proc_ = state().wndclass.borrow().as_ref().map(|c| c.wndproc);
     match proc_ {
-        Some(p) if legacy_host_window() == Some(hwnd) => ctx.call_guest(p, &[hwnd, msg, w, l]),
+        Some(p) if legacy_host_window() == Some(hwnd) => {
+            super::message::in_window_proc(|| ctx.call_guest(p, &[hwnd, msg, w, l]))
+        }
         _ => 0,
     }
 }
