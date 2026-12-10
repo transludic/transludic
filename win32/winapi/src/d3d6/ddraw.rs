@@ -1018,6 +1018,7 @@ pub mod IDirectDrawSurface4 {
             && (z.width, z.height) != (s.width, s.height)
         {
             crate::faked::faked!(
+                kind: "differs",
                 "d3d6",
                 "AddAttachedSurface: a Z buffer of another size than the surface refused (Windows' answer; Wine attaches it)"
             );
