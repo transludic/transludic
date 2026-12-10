@@ -159,3 +159,142 @@ fn local_realloc_of_null_is_invalid_handle() {
         },
     );
 }
+
+// provenance: clean (expected values: Wine 12 dlls/kernelbase/locale.c NlsValidateLocale,
+// LOCALE_CUSTOM_DEFAULT/UNSPECIFIED/UI_DEFAULT are the user (UI) locale)
+/// GetLocaleInfoW of LOCALE_CUSTOM_DEFAULT (0xc00), LOCALE_CUSTOM_UNSPECIFIED (0x1000) and
+/// LOCALE_CUSTOM_UI_DEFAULT (0x1400) answers as LOCALE_USER_DEFAULT does (issue 1131).
+#[test]
+fn custom_default_locales_are_the_user_locale() {
+    let mut ctx = context();
+    const LOCALE_SDECIMAL: u32 = 0x0e;
+    let user = GetLocaleInfoW(&mut ctx, 0x400, LOCALE_SDECIMAL, 0x2000, 8);
+    assert!(user > 0);
+    let want: Vec<u16> = (0..user as u32)
+        .map(|i| ctx.memory.read::<u16>(0x2000 + 2 * i))
+        .collect();
+    for lcid in [0xc00, 0x1000, 0x1400] {
+        set_last_error(0xdeadbeef);
+        let n = GetLocaleInfoW(&mut ctx, lcid, LOCALE_SDECIMAL, 0x3000, 8);
+        assert_eq!(n, user, "{lcid:#x}: error {}", last_error());
+        let got: Vec<u16> = (0..n as u32)
+            .map(|i| ctx.memory.read::<u16>(0x3000 + 2 * i))
+            .collect();
+        assert_eq!(got, want);
+    }
+}
+
+// provenance: clean (expected values: Wine 12 dlls/kernelbase/thread.c QueueUserAPC,
+// GetExitCodeThread, ResumeThread, SuspendThread (set_ntstatus of STATUS_INVALID_HANDLE) and
+// TlsAlloc (ERROR_NO_MORE_ITEMS once the slots are gone))
+/// Failure paths set Wine's last error: a handle that isn't a thread is ERROR_INVALID_HANDLE for
+/// QueueUserAPC, GetExitCodeThread, ResumeThread and SuspendThread; TlsAlloc out of slots is
+/// TLS_OUT_OF_INDEXES with ERROR_NO_MORE_ITEMS (issue 1081).
+#[test]
+fn thread_failures_set_wines_errors() {
+    in_own_process(
+        concat!(module_path!(), "::thread_failures_set_wines_errors"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let bad = crate::HANDLE::from_raw(0x1234);
+            set_last_error(0xdeadbeef);
+            assert_eq!(QueueUserAPC(&mut ctx, 0x1000, bad, 0), 0);
+            assert_eq!(last_error(), 6);
+            set_last_error(0xdeadbeef);
+            assert!(!GetExitCodeThread(&mut ctx, bad, Ptr::new(0x2000)));
+            assert_eq!(last_error(), 6);
+            set_last_error(0xdeadbeef);
+            assert_eq!(ResumeThread(&mut ctx, bad), u32::MAX);
+            assert_eq!(last_error(), 6);
+            set_last_error(0xdeadbeef);
+            assert_eq!(SuspendThread(&mut ctx, bad), u32::MAX);
+            assert_eq!(last_error(), 6);
+            while TlsAlloc(&mut ctx) != u32::MAX {}
+            set_last_error(0xdeadbeef);
+            assert_eq!(TlsAlloc(&mut ctx), u32::MAX);
+            assert_eq!(last_error(), 259); // ERROR_NO_MORE_ITEMS
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine 12 server/mutex.c, a mutex whose owner ends is
+// abandoned: the next wait to own it returns STATUS_ABANDONED_WAIT_0, WAIT_ABANDONED)
+/// A mutex whose owning thread ends without releasing it: the next thread's
+/// WaitForSingleObject gets WAIT_ABANDONED (0x80) and owns it; a later wait doesn't (issue 1080).
+#[test]
+fn mutex_of_an_ended_thread_is_abandoned() {
+    in_own_process(
+        concat!(module_path!(), "::mutex_of_an_ended_thread_is_abandoned"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let m = CreateMutexA(&mut ctx, Ptr::new(0), true, Ptr::new(0));
+            assert!(!m.is_null());
+            let owner = ctx.thread_id;
+            thread_ended(crate::HANDLE::null(), owner, 0);
+            ctx.thread_id = owner.wrapping_add(100);
+            assert_eq!(WaitForSingleObject(&mut ctx, m, 0), 0x80);
+            assert!(ReleaseMutex(&mut ctx, m));
+            assert_eq!(WaitForSingleObject(&mut ctx, m, 0), 0);
+            assert!(ReleaseMutex(&mut ctx, m));
+        },
+    );
+}
+
+// provenance: clean (behaviour: a malformed TLS directory or a full heap must not stop the
+// host; Windows' loader refuses such an image, this logs and leaves the block out)
+/// Static TLS with a template whose end is before its start, or with no room in the heap: the
+/// thread's setup goes on without panicking (issue 1082).
+#[test]
+fn malformed_static_tls_doesnt_panic() {
+    in_own_process(
+        concat!(module_path!(), "::malformed_static_tls_doesnt_panic"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let mut k = lock();
+            k.static_tls.push(TlsTemplate {
+                start: 0x5000,
+                end: 0x4000,
+                zero_fill: 0,
+                callbacks: 0,
+                base: 0,
+                wide: false,
+            });
+            k.alloc_static_tls(&mut ctx);
+            k.static_tls.clear();
+            k.static_tls.push(TlsTemplate {
+                start: 0x4000,
+                end: 0x5000,
+                zero_fill: 0xffff_0000,
+                callbacks: 0,
+                base: 0,
+                wide: false,
+            });
+            k.alloc_static_tls(&mut ctx);
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine 12 dlls/kernel32/virtual.c lstrcpyA/lstrcatA, a fault
+// reading the source under __TRY is NULL with ERROR_INVALID_PARAMETER)
+/// lstrcpyA/lstrcatA from a string with no terminator before the end of guest memory: NULL
+/// with ERROR_INVALID_PARAMETER, not a host panic; lstrlenA of it doesn't panic (issue 1130).
+#[test]
+fn unterminated_strings_at_the_end_of_memory() {
+    let mut ctx = context();
+    let end = ctx.memory.bytes.len() as u32;
+    for a in end - 4..end {
+        ctx.memory.write::<u8>(a, b'x');
+    }
+    let src = end - 4;
+    set_last_error(0xdeadbeef);
+    assert_eq!(lstrcpyA(&mut ctx, Ptr::new(0x2000), Ptr::new(src)), 0);
+    assert_eq!(last_error(), 87);
+    put_a(&mut ctx, 0x2000, b"ab\0");
+    set_last_error(0xdeadbeef);
+    assert_eq!(lstrcatA(&mut ctx, Ptr::new(0x2000), Ptr::new(src)), 0);
+    assert_eq!(last_error(), 87);
+    assert_eq!(ctx.memory.read_cstr(end - 4), b"xxxx");
+}

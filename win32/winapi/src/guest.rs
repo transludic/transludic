@@ -51,6 +51,18 @@ pub fn bytes<'m>(mem: &'m Memory, addr: u32, len: usize) -> Option<&'m [u8]> {
     mem.bytes.get(start..start.checked_add(len)?)
 }
 
+/// The bytes of the NUL-terminated string at guest address `addr` (without the NUL); None for
+/// NULL or a string that runs to the end of guest memory unterminated (where Windows faults).
+pub fn cstr<'m>(mem: &'m Memory, addr: u32) -> Option<&'m [u8]> {
+    if addr == 0 {
+        return None;
+    }
+    let start = range(addr, 1)?;
+    let rest = mem.bytes.get(start..)?;
+    let nul = rest.iter().position(|&b| b == 0)?;
+    rest.get(..nul)
+}
+
 /// The `len` bytes at guest address `addr`, writable, if all of them are guest memory.
 pub fn bytes_mut<'m>(mem: &'m mut Memory, addr: u32, len: usize) -> Option<&'m mut [u8]> {
     let start = range(addr, len)?;
