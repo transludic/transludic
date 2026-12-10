@@ -348,6 +348,31 @@ const VIDEO_MEMORY: u32 = 256 << 20;
 /// Wine: dlls/ddraw/ddraw.c ddraw7_GetAvailableVidMem: both pointers NULL is
 /// DDERR_INVALIDPARAMS; total and free are the video memory less the display mode's frame
 /// buffer (nothing else counts against it here).
+/// The video memory this DirectDraw object's live surfaces in video memory take (their rows
+/// times their pitch), the primary aside (the display's share is counted apart). Wine's
+/// wined3d takes each resource's size from the adapter's video memory as it is made and gives it
+/// back when it is freed (wined3d_resource_init, adapter_adjust_memory), which test_create_surface
+/// _pitch checks through GetCaps' dwVidMemFree (ddraw1.c:6995-7010).
+fn video_memory_used(this: u32) -> u32 {
+    let Some(generation) = state().get_ddraw(this).map(|dd| dd.generation) else {
+        return 0;
+    };
+    let surfaces = state().surf.borrow();
+    surfaces
+        .iter()
+        .filter_map(|(a, s)| s.try_borrow().ok().filter(|s| *a == s.addr))
+        .filter(|s| {
+            let caps = s.desc.ddsCaps.dwCaps.bits();
+            s.refs > 0
+                && s.ddraw_generation == generation
+                && caps & DDSCAPS::VIDEOMEMORY.bits() != 0
+                && caps & DDSCAPS::PRIMARYSURFACE.bits() == 0
+        })
+        .fold(0u32, |sum, s| {
+            sum.saturating_add(s.desc.lPitch_dwLinearSize.saturating_mul(s.height))
+        })
+}
+
 pub fn get_available_vid_mem(ctx: &mut Context, this: u32, total: u32, free: u32) -> DD {
     if total == 0 && free == 0 {
         return DD::ERR_INVALIDPARAMS;
@@ -361,8 +386,8 @@ pub fn get_available_vid_mem(ctx: &mut Context, this: u32, total: u32, free: u32
         .saturating_mul(4)
         .saturating_mul(h);
     let left = VIDEO_MEMORY.saturating_sub(fb);
-    for p in [free, total] {
-        if p != 0 && !put_u32(ctx, "IDirectDraw::GetAvailableVidMem", p, left) {
+    for (p, v) in [(free, left.saturating_sub(video_memory_used(this))), (total, left)] {
+        if p != 0 && !put_u32(ctx, "IDirectDraw::GetAvailableVidMem", p, v) {
             return DD::ERR_INVALIDPARAMS;
         }
     }
@@ -410,7 +435,7 @@ pub fn get_caps(ctx: &mut Context, this: u32, driver: u32, hel: u32) -> DD {
         .map_or((640, 480, 4), |dd| dd.display_mode());
     let left = VIDEO_MEMORY.saturating_sub(w.saturating_mul(bpp).saturating_mul(h));
     put(0x3c, left);
-    put(0x40, left);
+    put(0x40, left.saturating_sub(video_memory_used(this)));
     put(0x60, 8);
     let surface_caps = DDSCAPS::BACKBUFFER
         | DDSCAPS::COMPLEX
