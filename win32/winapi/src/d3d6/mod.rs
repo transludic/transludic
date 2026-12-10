@@ -48,6 +48,8 @@ mod tests_flip_review;
 #[cfg(test)]
 mod tests_flip_rotate;
 #[cfg(test)]
+mod tests_device3_states;
+#[cfg(test)]
 mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_viewports;
@@ -290,6 +292,8 @@ pub struct State {
     pub clippers: HashMap<u32, u32>,
     /// IDirect3DMaterial3 pointers (their handles too), to their D3DMATERIAL (20 dwords).
     pub materials: HashMap<u32, [u32; 20]>,
+    /// IDirect3DDevice3's D3DLIGHTSTATE_MATERIAL (a material handle, 0 for none).
+    pub light_material: u32,
     /// IDirect3DLight pointers, to their D3DLIGHT2 (20 dwords; kept only).
     pub lights: HashMap<u32, [u32; 20]>,
     /// The display mode (width, height, bits per pixel), once set.
