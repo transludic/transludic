@@ -402,16 +402,23 @@ pub fn DefDlgProcA(
 }
 
 /// Wine: dlls/user32/dialog.c IsDialogMessageW: FALSE for a message not for the dialog or one
-/// of its descendants; else TRUE, the message dispatched. The keyboard navigation it does first
-/// (tab, arrows, the default button) isn't done: dialogs here have no controls (faked). Strict
-/// import gate (StarCraft): it was unimplemented.
+/// of its descendants; else TRUE, the message translated (TranslateMessage: a loop that hands
+/// every message to IsDialogMessage gets its WM_CHAR from it, issue 1163) and dispatched. The
+/// keyboard navigation it does first (Tab, arrows, Enter, Escape) isn't done: dialogs here have
+/// no controls (faked); those keys are dispatched untranslated, as Wine translates them only
+/// when WM_GETDLGCODE asks for them (issue 1173). Strict import gate (StarCraft): it was
+/// unimplemented.
 #[win32_derive::dllexport]
 pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -> bool {
     // (MSG: hwnd first; the whole 28 bytes must be readable, as DispatchMessage reads them.)
-    let Some(hwnd) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28)
-        .and_then(|b| b.get(..4))
-        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-        .map(u32::from_le_bytes)
+    // (message at +4, wParam at +8.)
+    let dword = |b: &[u8], at: usize| {
+        b.get(at..at.saturating_add(4))
+            .and_then(|d| <[u8; 4]>::try_from(d).ok())
+            .map(u32::from_le_bytes)
+    };
+    let Some((hwnd, message, wparam)) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28)
+        .and_then(|b| Some((dword(b, 0)?, dword(b, 4)?, dword(b, 8)?)))
     else {
         crate::guest::bad_pointer("IsDialogMessageA", lpMsg.addr);
         return false;
@@ -425,8 +432,24 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
     }
     crate::faked::faked!(
         "user32",
-        "IsDialogMessage: the message dispatched without dialog keyboard navigation and not translated (no WM_CHAR from it; gdifix-dlg)"
+        "IsDialogMessage: no dialog keyboard navigation (Tab, arrows, Enter, Escape dispatched untranslated, WM_GETDLGCODE not asked); other messages translated and dispatched (gdifix-dlg)"
     );
+    // Wine: dialog.c IsDialogMessageW returns before TranslateMessage for the keys it navigates
+    // with (unless WM_GETDLGCODE asks for them, not modelled here) and ends with
+    // TranslateMessage + DispatchMessageW for the rest.
+    const WM_KEYDOWN: u32 = 0x0100;
+    const NAV_KEYS: [u32; 9] = [
+        0x03, // VK_CANCEL
+        0x09, // VK_TAB
+        0x0d, // VK_RETURN
+        0x1b, // VK_ESCAPE
+        0x25, 0x26, 0x27, 0x28, // VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN
+        0x2b, // VK_EXECUTE
+    ];
+    let nav = message == WM_KEYDOWN && NAV_KEYS.contains(&wparam);
+    if !nav {
+        super::TranslateMessage(ctx, Ptr::new(lpMsg.addr));
+    }
     super::DispatchMessageA(ctx, lpMsg);
     true
 }
