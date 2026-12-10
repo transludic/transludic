@@ -58,7 +58,7 @@ fn put_u32(ctx: &mut Context, addr: u32, v: u32) {
 // provenance: wine-informed dlls/winspool.drv/info.c OpenPrinter2W
 // Wine: dlls/winspool.drv/info.c OpenPrinter2W, get_opened_printer_entry; dlls/localspl/provider.c
 // fpOpenPrinter, printer_alloc_handle (no such printer: ERROR_INVALID_PRINTER_NAME)
-fn open_printer(ctx: &mut Context, name: u32, phPrinter: u32, wide: bool) -> bool {
+fn open_printer(ctx: &mut Context, name: u32, phPrinter: u32) -> bool {
     if phPrinter == 0 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
@@ -73,37 +73,28 @@ fn open_printer(ctx: &mut Context, name: u32, phPrinter: u32, wide: bool) -> boo
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    // An empty name: ERROR_INVALID_PARAMETER, as a Wine 12 run gives (deusex-web
-    // tools/wineprobe/tlj_misc1.wine.txt "OpenPrinterA empty: 0 err 87"); test_OpenPrinter notes
-    // NT answers ERROR_INVALID_PRINTER_NAME, 9x ERROR_INVALID_PARAMETER, and accepts both.
-    if wide_or_ansi_empty(ctx, name, wide) {
-        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
-        return false;
-    }
+    // An empty name is no printer either: ERROR_INVALID_PRINTER_NAME, NT's answer as Wine's
+    // dlls/winspool.drv/tests/info.c test_OpenPrinter records it ("NT: ERROR_INVALID_PRINTER_NAME,
+    // 9x: ERROR_INVALID_PARAMETER"). Microsoft's behaviour is followed; Wine 12 itself gives
+    // ERROR_INVALID_PARAMETER (tools/wineprobe/tlj_misc1.wine.txt "OpenPrinterA empty: 0 err 87").
     // Wine also opens its pseudo-printers (",XcvMonitor ...", ",XcvPort ...", port and job
     // names) through localspl; none exist here.
     crate::kernel32::set_last_error(ERROR_INVALID_PRINTER_NAME);
     false
 }
 
-/// Whether the name at `name` is empty (its first character NUL).
-fn wide_or_ansi_empty(ctx: &Context, name: u32, wide: bool) -> bool {
-    let len = if wide { 2 } else { 1 };
-    crate::guest::bytes(&ctx.memory, name, len).is_some_and(|b| b.iter().all(|&c| c == 0))
-}
-
 // provenance: wine-informed dlls/winspool.drv/info.c OpenPrinterA
 // Wine: dlls/winspool.drv/info.c OpenPrinterA (OpenPrinter2A -> OpenPrinter2W)
 #[win32_derive::dllexport]
 pub fn OpenPrinterA(ctx: &mut Context, pPrinterName: u32, phPrinter: u32, pDefault: u32) -> bool {
-    open_printer(ctx, pPrinterName, phPrinter, false)
+    open_printer(ctx, pPrinterName, phPrinter)
 }
 
 // provenance: wine-informed dlls/winspool.drv/info.c OpenPrinterW
 // Wine: dlls/winspool.drv/info.c OpenPrinterW (OpenPrinter2W)
 #[win32_derive::dllexport]
 pub fn OpenPrinterW(ctx: &mut Context, pPrinterName: u32, phPrinter: u32, pDefault: u32) -> bool {
-    open_printer(ctx, pPrinterName, phPrinter, true)
+    open_printer(ctx, pPrinterName, phPrinter)
 }
 
 /// GetPrinterW: no handle names an open printer (OpenPrinter never succeeds): FALSE,
@@ -209,8 +200,10 @@ mod wine_tests {
     }
 
     /// deusex-web tools/wineprobe/tlj_misc1.wine.txt (Wine 12): "OpenPrinterA missing: 0 err
-    /// 1801 handle 00000000", "empty: 0 err 87 handle 00000000", "no handle: 0 err 87",
-    /// "DocumentPropertiesA missing size: -1 err 3735928559" (the last error untouched).
+    /// 1801 handle 00000000", "no handle: 0 err 87", "DocumentPropertiesA missing size: -1 err
+    /// 3735928559" (the last error untouched). An empty name: ERROR_INVALID_PRINTER_NAME, NT's
+    /// answer as Wine's tests/info.c test_OpenPrinter records it (Wine 12 gives 87; Microsoft's
+    /// behaviour is followed).
     // provenance: clean tools/wineprobe/tlj_misc1.c (Wine 12 run outputs)
     #[test]
     fn open_printer_as_wine() {
@@ -225,7 +218,7 @@ mod wine_tests {
         crate::guest::write_bytes(&mut ctx.memory, 0x2200, b"\0");
         ctx.memory.write::<u32>(out, 0xdeadbeef);
         assert!(!super::OpenPrinterA(&mut ctx, 0x2200, out, 0));
-        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 87);
+        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 1801);
         assert_eq!(ctx.memory.read::<u32>(out), 0);
         crate::kernel32::set_last_error(0xdeadbeef);
         assert!(!super::OpenPrinterA(&mut ctx, name, 0, 0));

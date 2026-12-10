@@ -51,6 +51,7 @@ const OEM_TO_ANSI: [u8; 256] = [
 /// Each of `len` bytes at `s` mapped through `table` into `d` (the same buffer is allowed). An
 /// unreadable or unwritable range: FALSE after guest::bad_pointer (ERROR_NOACCESS), as Windows'
 /// access violation inside the call.
+#[track_caller]
 fn convert(ctx: &mut Context, call: &str, s: u32, d: u32, len: u32, table: &[u8; 256]) -> bool {
     if s == 0 || d == 0 {
         return false;
@@ -71,11 +72,12 @@ fn convert(ctx: &mut Context, call: &str, s: u32, d: u32, len: u32, table: &[u8;
 
 /// The string's length with its NUL; None (after guest::bad_pointer) if it runs out of the
 /// guest's memory first.
+#[track_caller]
 fn len_with_nul(ctx: &Context, call: &str, s: u32) -> Option<u32> {
     let mut n = 0u32;
     loop {
         let Some(&c) = crate::guest::user_bytes(&ctx.memory, s.wrapping_add(n), 1).and_then(|b| b.first()) else {
-            crate::guest::bad_pointer(call, s);
+            crate::guest::bad_pointer(call, s.wrapping_add(n));
             return None;
         };
         if c == 0 {

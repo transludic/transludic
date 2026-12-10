@@ -48,12 +48,11 @@ fn tlj_basics() {
         assert_eq!(GetDoubleClickTime(ctx), 500);
 
         // GetMenuCheckMarkDimensions: MAKELONG(SM_CXMENUCHECK, SM_CYMENUCHECK), 13x13 at 96 DPI
-        // (Windows' default metrics; Wine dlls/user32/menu.c).
+        // (Windows 2000's default metrics; Wine dlls/user32/menu.c).
         assert_eq!(GetMenuCheckMarkDimensions(ctx), 0x000d_000d);
 
-        // LockWindowUpdate (Wine dlls/win32u/dce.c): one window at a time; NULL unlocks. A
-        // handle that isn't a window: FALSE, ERROR_INVALID_WINDOW_HANDLE (Windows; Wine's stub
-        // takes the lock).
+        // LockWindowUpdate (Wine dlls/win32u/dce.c NtUserLockWindowUpdate): one window at a time;
+        // NULL unlocks; a handle that isn't a window takes the lock too (Wine doesn't check it).
         let class = put(ctx, 0x3000, b"static\0");
         let mk = |ctx: &mut Context| {
             CreateWindowExA(
@@ -74,9 +73,9 @@ fn tlj_basics() {
         };
         let (a, b) = (mk(ctx), mk(ctx));
         assert!(!a.is_null() && !b.is_null());
-        crate::kernel32::set_last_error(0);
-        assert!(!LockWindowUpdate(ctx, HWND::from_raw(0x1234)));
-        assert_eq!(crate::kernel32::last_error(), 1400);
+        assert!(LockWindowUpdate(ctx, HWND::from_raw(0x1234)));
+        assert!(!LockWindowUpdate(ctx, a));
+        assert!(LockWindowUpdate(ctx, HWND::null()));
         assert!(LockWindowUpdate(ctx, a));
         assert!(!LockWindowUpdate(ctx, b));
         assert!(LockWindowUpdate(ctx, HWND::null()));
@@ -126,9 +125,31 @@ fn tlj_basics() {
         assert!(OemToCharBuffA(ctx, src, dst, 6));
         assert_eq!(get(ctx, dst, 6), [b'+', b'-', 0xa6, b'a', b'8', 0]);
 
-        // An unreadable source: FALSE, ERROR_NOACCESS (guest::bad_pointer), nothing written.
+        // An unreadable source or unwritable destination: FALSE, ERROR_NOACCESS
+        // (guest::bad_pointer; Windows faults), nothing written.
+        put(ctx, dst, &[0x5a; 8]);
         crate::kernel32::set_last_error(0);
         assert!(!CharToOemBuffA(ctx, 0x1f_fff0, dst, 0x100));
         assert_eq!(crate::kernel32::last_error(), 998);
+        assert_eq!(get(ctx, dst, 8), [0x5a; 8], "dst unchanged");
+        crate::kernel32::set_last_error(0);
+        assert!(!OemToCharBuffA(ctx, 0x1f_fff0, dst, 0x100));
+        assert_eq!(crate::kernel32::last_error(), 998);
+        assert_eq!(get(ctx, dst, 8), [0x5a; 8], "dst unchanged");
+        put(ctx, src, &[0xc0, 0]);
+        crate::kernel32::set_last_error(0);
+        assert!(!CharToOemBuffA(ctx, src, 0xffff_fff0, 2), "unwritable destination");
+        assert_eq!(crate::kernel32::last_error(), 998);
+        crate::kernel32::set_last_error(0);
+        assert!(!OemToCharA(ctx, src, 0xffff_fff0), "unwritable destination");
+        assert_eq!(crate::kernel32::last_error(), 998);
+
+        // In place (source and destination the same buffer, as Wine's test does).
+        put(ctx, src, &[0xc0, 0xa9, b'x', 0]);
+        assert!(CharToOemA(ctx, src, src));
+        assert_eq!(get(ctx, src, 4), [b'A', b'c', b'x', 0]);
+        put(ctx, src, &[0xe0, 0xec, 0]);
+        assert!(OemToCharBuffA(ctx, src, src, 2));
+        assert_eq!(get(ctx, src, 3), [b'a', b'8', 0]);
     });
 }
