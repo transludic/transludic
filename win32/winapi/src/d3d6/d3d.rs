@@ -570,7 +570,6 @@ pub mod IDirect3D3 {
                 // Wine makes a new device each time, holding its own target; ours is one
                 // device, whose target (and the reference on it) moves to this surface.
                 crate::faked::faked!(
-                    kind: "differs",
                     "d3d6",
                     "IDirect3D3::CreateDevice again: the one device is handed out again, its render target reference moved to the new surface"
                 );
@@ -750,6 +749,11 @@ pub mod IDirect3DDevice3 {
         let left = obj_release(this);
         if left == 0 {
             set_device_target(ctx, 0);
+            // The next CreateDevice makes a new device, as Wine's does.
+            let mut st = lock();
+            if st.device == this {
+                st.device = 0;
+            }
         }
         left
     }

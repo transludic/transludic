@@ -440,6 +440,9 @@ pub mod IDirectDraw {
     pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw::SetCooperativeLevel");
         log::info!("d3d6: SetCooperativeLevel({hWnd:#x}, {dwFlags:#x})");
+        // Wine: dlls/ddraw/ddraw.c ddraw_set_cooperative_level (ddraw->cooperative_level, which
+        // AddAttachedSurface's flip-chain check reads).
+        lock().coop_level = dwFlags;
         DD_OK
     }
 
@@ -742,6 +745,9 @@ pub mod IDirectDraw4 {
     pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw4::SetCooperativeLevel");
         log::info!("d3d6: SetCooperativeLevel({hWnd:#x}, {dwFlags:#x})");
+        // Wine: dlls/ddraw/ddraw.c ddraw_set_cooperative_level (ddraw->cooperative_level, which
+        // AddAttachedSurface's flip-chain check reads).
+        lock().coop_level = dwFlags;
         DD_OK
     }
 
@@ -905,95 +911,6 @@ fn write_caps(ctx: &mut Context, s: &Surf, caps: u32) {
     ctx.memory.write::<u32>(caps, s.caps);
 }
 
-/// AddAttachedSurface of a surface that can join a flip chain (Wine: dlls/ddraw/surface.c
-/// surface_attachable_for_flip: created through IDirectDraw, not part of a complex surface, not
-/// a Z buffer, texture or overlay): the flip-chain caps ddraw_surface_attach_surface gives. The
-/// first attachment to `this` makes it a chain's front (FLIP, FRONTBUFFER unless it is a front
-/// or back buffer already) and the attachment its back buffer (FLIP|BACKBUFFER; FRONTBUFFER when
-/// `this` is a BACKBUFFER); attached to a surface already in a chain, the attachment gets FLIP.
-/// A surface already in a chain, or of another size or format, can't be attached
-/// (DDERR_CANNOTATTACHSURFACE). Ok(()) also when `a` isn't flip-attachable (nothing to do).
-fn attach_for_flip(this: u32, a: u32) -> Result<(), u32> {
-    let mut st = lock();
-    let (Some(s), Some(x)) = (st.surfaces.get(&this), st.surfaces.get(&a)) else {
-        return Ok(());
-    };
-    if !x.created_v1
-        || x.root != 0
-        || x.caps & (DDSCAPS_ZBUFFER | DDSCAPS_TEXTURE | DDSCAPS_OVERLAY) != 0
-        || this == a
-    {
-        return Ok(());
-    }
-    if x.flip_saved.is_some()
-        || x.caps & DDSCAPS_FLIP != 0
-        || (x.width, x.height, x.format) != (s.width, s.height, s.format)
-    {
-        return Err(DDERR_CANNOTATTACHSURFACE);
-    }
-    let starts_chain = s.flip_saved.is_none() && s.caps & DDSCAPS_FLIP == 0;
-    let this_back = s.caps & DDSCAPS_BACKBUFFER != 0;
-    if starts_chain && let Some(s) = st.surfaces.get_mut(&this) {
-        s.flip_saved = Some(s.caps & !DDSCAPS_FRONTBUFFER);
-        s.caps |= DDSCAPS_FLIP;
-        if s.caps & (DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER) == 0 {
-            s.caps |= DDSCAPS_FRONTBUFFER;
-        }
-    }
-    if let Some(x) = st.surfaces.get_mut(&a) {
-        x.flip_saved = Some(x.caps & !DDSCAPS_FRONTBUFFER);
-        x.caps |= DDSCAPS_FLIP;
-        if starts_chain {
-            x.caps |= if this_back {
-                DDSCAPS_FRONTBUFFER
-            } else {
-                DDSCAPS_BACKBUFFER
-            };
-        }
-    }
-    Ok(())
-}
-
-/// DeleteAttachedSurface of a flip chain member attached by AddAttachedSurface: its caps are
-/// given back, and so are `this`'s when the chain was the two of them (Wine: dlls/ddraw/surface.c
-/// ddraw_surface_delete_attached_surface, attach_saved_caps).
-fn detach_from_flip(this: u32, a: u32) {
-    let mut st = lock();
-    let Some(x) = st.surfaces.get_mut(&a) else {
-        return;
-    };
-    let Some(saved) = x.flip_saved.take() else {
-        return;
-    };
-    x.caps = saved;
-    let in_chain = |st: &State, m: &u32| st.surfaces.get(m).is_some_and(|m| m.flip_saved.is_some());
-    let a_more = st
-        .surfaces
-        .get(&a)
-        .is_some_and(|x| x.attached.iter().any(|m| in_chain(&st, m)));
-    let this_more = st
-        .surfaces
-        .get(&this)
-        .is_some_and(|s| s.attached.iter().any(|m| in_chain(&st, m)));
-    let this_member = st
-        .surfaces
-        .values()
-        .any(|p| p.flip_saved.is_some() && p.attached.contains(&this));
-    if a_more || this_more || this_member {
-        // Wine passes the front/back caps on to the next surface of a longer chain.
-        crate::faked::faked!(
-            "d3d6",
-            "DeleteAttachedSurface from a hand-built flip chain of 3+ surfaces: the others' FRONTBUFFER/BACKBUFFER caps not passed on"
-        );
-        return;
-    }
-    if let Some(s) = st.surfaces.get_mut(&this)
-        && let Some(saved) = s.flip_saved.take()
-    {
-        s.caps = saved;
-    }
-}
-
 /// IDirectDrawSurface4: 45 methods.
 pub mod IDirectDrawSurface4 {
     use super::*;
@@ -1089,6 +1006,10 @@ pub mod IDirectDrawSurface4 {
         // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface (a Z buffer on a device's target
         // becomes its depth buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
+        // Wine: ddraw_surface_attach_surface: a surface attached to itself (marked "unchecked").
+        if a == this {
+            return DDERR_CANNOTATTACHSURFACE;
+        }
         // A Z buffer of another size than the surface can't be attached: Windows' answer
         // (Wine's tests/ddraw4.c test_surface_attachment, 32x32 and 128x128 depth buffers on a
         // 64x64 target: DDERR_CANNOTATTACHSURFACE, todo_wine; Wine attaches them).
@@ -1097,7 +1018,6 @@ pub mod IDirectDrawSurface4 {
             && (z.width, z.height) != (s.width, s.height)
         {
             crate::faked::faked!(
-                kind: "differs",
                 "d3d6",
                 "AddAttachedSurface: a Z buffer of another size than the surface refused (Windows' answer; Wine attaches it)"
             );
@@ -1110,7 +1030,7 @@ pub mod IDirectDrawSurface4 {
             );
             return DDERR_CANNOTATTACHSURFACE;
         }
-        if let Err(e) = attach_for_flip(this, a) {
+        if let Err(e) = flip_attach::attach(this, a) {
             return e;
         }
         let added = {
@@ -1234,6 +1154,9 @@ pub mod IDirectDrawSurface4 {
         // Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface (a Z buffer detached from
         // the device's target stops being its depth buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
+        if let Err(e) = flip_attach::detach_check(this, a) {
+            return e;
+        }
         let removed = {
             let mut st = lock();
             match st.surfaces.get_mut(&this) {
@@ -1247,7 +1170,7 @@ pub mod IDirectDrawSurface4 {
         if !removed {
             return DDERR_NOTFOUND;
         }
-        detach_from_flip(this, a);
+        flip_attach::detach(this, a);
         let aobj = surf(a).map_or(0, |x| x.obj);
         {
             let mut st = d3d9::lock();
