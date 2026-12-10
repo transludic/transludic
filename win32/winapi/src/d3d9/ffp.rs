@@ -121,6 +121,8 @@ pub struct VsKey {
     pub fog: u8,
     pub range_fog: bool,
     pub point_size: bool,
+    /// User clip planes enabled (bit per plane; WebGPU only, ffp_wgsl.rs).
+    pub clip: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -146,6 +148,9 @@ pub struct PsKey {
     pub count: u8,
     pub specular_add: bool,
     pub common: FragCommon,
+    /// User clip planes: the clip distance interpolators to test (wgsl::clip_vec4s; WebGPU
+    /// only).
+    pub clip: u8,
 }
 
 // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_mcs (lines 9001-9015) (LGPL-2.1-or-later)

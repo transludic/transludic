@@ -22,6 +22,8 @@ mod tests_raster;
 mod tests_two_objects;
 #[cfg(test)]
 mod wine_probe_tests;
+#[cfg(test)]
+mod wine_probe_tests_enum;
 
 pub use clipper::IDirectDrawClipper;
 pub use ddraw::*;

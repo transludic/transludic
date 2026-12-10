@@ -41,6 +41,8 @@ pub trait Backend {
         dst_rect: Option<[i32; 4]>,
         filter: u32,
     );
+    /// Generate an AUTOGENMIPMAP texture's levels 1.. from level 0 (Object::gen_levels).
+    fn gen_mips(ctx: &Context, st: &mut State, tex: u32);
     fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>>;
     fn read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32);
     fn present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame;
@@ -104,6 +106,9 @@ impl Backend for Gl {
     ) {
         gl::stretch_rect(ctx, st, src, src_rect, dst, dst_rect, filter)
     }
+    fn gen_mips(ctx: &Context, st: &mut State, tex: u32) {
+        gl::gen_mips(ctx, st, tex)
+    }
     fn read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>> {
         gl::read_rgba(ctx, st, surface)
     }
@@ -162,6 +167,7 @@ dispatch! {
     clear(ctx: &Context, st: &mut State, rects: &[[i32; 4]], flags: u32, c: u32, z: f32, s: u32);
     color_fill(ctx: &Context, st: &mut State, surface: u32, rect: Option<[i32; 4]>, c: u32) -> bool;
     stretch_rect(ctx: &Context, st: &mut State, src: u32, src_rect: Option<[i32; 4]>, dst: u32, dst_rect: Option<[i32; 4]>, filter: u32);
+    gen_mips(ctx: &Context, st: &mut State, tex: u32);
     read_rgba(ctx: &Context, st: &mut State, surface: u32) -> Option<Vec<u8>>;
     read_back(ctx: &mut Context, st: &mut State, surface: u32, into: u32);
     present(ctx: &mut Context, st: &mut State, backbuffer: u32) -> Frame;

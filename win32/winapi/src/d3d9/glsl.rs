@@ -134,6 +134,12 @@ pub struct PsKey {
     /// none): one- and two-channel float formats, and L8/A8/A8L8 stored as R8/RG8.
     pub fixups: [u8; 16],
     pub common: FragCommon,
+    /// Shader model 3 (WebGPU, wgsl.rs): the semantics the vertex shader passes in the extra
+    /// interpolators (`wgsl::sm3_links`), for a ps_3_0 to find its inputs by.
+    pub links: [u16; 3],
+    /// User clip planes (WebGPU, wgsl.rs): the clip distance interpolators the vertex stage
+    /// passes (`clip_vec4s`), whose negative components the pixel stage discards.
+    pub clip: u8,
 }
 
 pub struct Translated {

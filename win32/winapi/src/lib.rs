@@ -111,6 +111,7 @@ pub mod rpcrt4;
 pub mod sdl2;
 pub mod setupapi;
 pub mod shell32;
+pub mod shelllink;
 pub mod shfolder;
 pub mod shlwapi;
 pub mod starcraft;
@@ -344,6 +345,12 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("dplayx", dplayx::IDirectPlayLobby3::EXPORTS),
     ("dplayx", dplayx::IDirectPlayLobby3A::EXPORTS),
     ("dplayx", dplayx::IClassFactory::EXPORTS),
+    // The shell link object's interfaces (CoCreateInstance(CLSID_ShellLink); shelllink.rs), for a
+    // layout that opts in with "dynamic shelllink": a DLL name of its own, so no shell32
+    // importer's builtins renumber.
+    ("shelllink", shelllink::IShellLinkA::EXPORTS),
+    ("shelllink", shelllink::IShellLinkW::EXPORTS),
+    ("shelllink", shelllink::IPersistFile::EXPORTS),
     // Direct3D 8 on the Direct3D 9 device (d3d8/): its interfaces' methods and the factory, for
     // programs that import d3d8 or load it by name (layouts opt in with "dynamic d3d8"). Last,
     // so no other program's builtins renumber.
