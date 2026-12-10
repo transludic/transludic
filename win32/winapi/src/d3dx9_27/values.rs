@@ -465,43 +465,89 @@ impl Effect {
         Ok(self.at(p, 0))
     }
 
-    /// SetRawValue: bytes at an offset into a numeric parameter's value.
+    /// SetRawValue: bytes from an offset into a numeric parameter's value, as Microsoft's
+    /// d3dx9_27 writes them (tools/wineprobe/d3dx9_effect_consts.ms-d3dx9_27.txt and
+    /// d3dx9_effect_raw.ms-d3dx9_27.txt; issue 976): through the value buffer leaf by leaf (a
+    /// struct's members, an array's elements, and past the parameter's end on into the values
+    /// after it), each 4x4 matrix leaf stored transposed float by float (a row of the source
+    /// lands in a column) and the rest as given. Wine: dlls/d3dx9_36/effect.c
+    /// d3dx_effect_SetRawValue transposes whole 4x4 matrix parameters and returns E_NOTIMPL
+    /// for partial ones, other classes and writes past the end; Microsoft's behaviour wins.
     pub fn set_raw_value(&mut self, p: usize, data: &[u8], offset: u32) -> R<()> {
         let q = &self.params[p];
         if q.class == PC_OBJECT || q.class == PC_STRUCT && q.ty != PT_VOID {
             return Err(Fail::InvalidCall);
         }
-        let end = offset as usize + data.len();
-        if end > q.bytes as usize {
-            return Err(Fail::InvalidCall);
-        }
-        let off = q.data + offset as usize;
-        if q.class == PC_MATRIX_ROWS && q.rows == 4 && q.columns == 4 {
-            // Microsoft's d3dx9_27 (tools/wineprobe/d3dx9_effect_consts.ms-d3dx9_27.txt, issue
-            // 976) stores each D3DXMATRIX transposed, float by float, so a partial write (a row
-            // of the source) lands in a column. Wine: dlls/d3dx9_36/effect.c
-            // d3dx_effect_SetRawValue transposes whole matrices and returns E_NOTIMPL for
-            // partial ones; Microsoft's behaviour wins.
-            for (i, &b) in data.iter().enumerate() {
-                let at = offset as usize + i;
-                let (f, k) = (at / 4, at % 4);
-                let (m, r, c) = (f / 16, f % 16 / 4, f % 4);
-                let dst = q.data + 4 * (m * 16 + c * 4 + r) + k;
-                if let Some(v) = self.values.get_mut(dst) {
-                    *v = b;
+        let start = q.data.saturating_add(offset as usize);
+        // The leaves whose values lie in the written range, by where they start.
+        let end = start.saturating_add(data.len());
+        let mut leaves: Vec<usize> = (0..self.params.len())
+            .filter(|&l| {
+                let x = &self.params[l];
+                x.members.is_empty()
+                    && x.bytes != 0
+                    && x.data < end
+                    && x.data.saturating_add(x.bytes as usize) > start
+            })
+            .collect();
+        leaves.sort_by_key(|&l| self.params[l].data);
+        let mut written = 0usize;
+        let mut dirty = Vec::new();
+        for l in leaves {
+            let x = &self.params[l];
+            let (base, len) = (x.data, x.bytes as usize);
+            if base < start.saturating_add(written) {
+                // A leaf the write starts inside (or one sharing storage with the last).
+                if base.saturating_add(len) <= start.saturating_add(written) {
+                    continue;
                 }
+            } else if base != start.saturating_add(written) {
+                break; // a gap: storage that isn't a value
             }
-        } else {
-            if matches!(q.class, PC_MATRIX_ROWS | PC_MATRIX_COLUMNS) {
-                // Microsoft's layout for these wasn't recorded (Wine: E_NOTIMPL): stored as given.
+            if x.class == PC_OBJECT {
+                break; // an object's id or interface: never raw bytes
+            }
+            let matrix = x.class == PC_MATRIX_ROWS && x.rows == 4 && x.columns == 4;
+            if !matrix && matches!(x.class, PC_MATRIX_ROWS | PC_MATRIX_COLUMNS) {
+                // Microsoft's layout for these wasn't recorded (Wine: E_NOTIMPL).
                 crate::faked::faked!(
                     "d3dx9",
                     "ID3DXEffect::SetRawValue: non-4x4 or column-class matrix stored untransposed (unverified)"
                 );
             }
-            self.values[off..off + data.len()].copy_from_slice(data);
+            let (from, to) = (start.saturating_add(written) - base, len.min(end - base));
+            for at in from..to {
+                let Some(&b) = data.get(written) else { break };
+                let dst = if matrix {
+                    let (f, k) = (at / 4, at % 4);
+                    base + 4 * ((f % 4) * 4 + f / 4) + k
+                } else {
+                    base + at
+                };
+                if let Some(v) = self.values.get_mut(dst) {
+                    *v = b;
+                }
+                written += 1;
+            }
+            dirty.push(l);
+            if written >= data.len() {
+                break;
+            }
         }
-        self.set_dirty(p);
+        if written < data.len() {
+            // Microsoft writes on through its own value storage, whose order past the effect's
+            // last parameter (into the first, in its probe) and through objects isn't ours.
+            crate::faked::faked!(
+                "d3dx9",
+                "ID3DXEffect::SetRawValue past the effect's numeric values: the rest dropped (Microsoft writes on into its own storage)"
+            );
+        }
+        if dirty.is_empty() {
+            dirty.push(p);
+        }
+        for l in dirty {
+            self.set_dirty(l);
+        }
         Ok(())
     }
 }

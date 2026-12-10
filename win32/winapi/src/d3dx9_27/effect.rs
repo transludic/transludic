@@ -2136,27 +2136,11 @@ pub mod ID3DXEffect {
         if data == 0 {
             return D3DERR_INVALIDCALL;
         }
-        // Wine: d3dx_effect_SetRawValue checks byte_offset + bytes against the parameter before
-        // reading `bytes` of data (set_raw_value's D3DERR_INVALIDCALL here, before the read;
-        // it read first, and panicked past the memory); data past the guest memory faults
+        // Microsoft's d3dx9_27 writes past the parameter's end on into the values after it
+        // (set_raw_value; tools/wineprobe/d3dx9_effect_raw.ms-d3dx9_27.txt): only an unknown
+        // parameter is refused before the read. Data past the guest memory faults
         // (guest::bad_pointer).
-        let size = resolve_param(ctx, this, parameter)
-            .and_then(|(e, p)| with(e, |o| o.fx.params.get(p).map(|q| q.bytes)).flatten());
-        let fits = size.is_some_and(|size| {
-            byte_offset
-                .checked_add(bytes)
-                .is_some_and(|end| end <= size)
-        });
-        if !fits {
-            if size.is_some() {
-                // Microsoft's d3dx9_27 returns D3D_OK and writes on into the parameters after
-                // (tools/wineprobe/d3dx9_effect_consts.ms-d3dx9_27.txt, "rb,0,144"); Wine
-                // returns E_NOTIMPL. Its layout of the next parameter isn't ours: refused.
-                crate::faked::faked!(
-                    "d3dx9",
-                    "ID3DXEffect::SetRawValue past the parameter's end refused (Microsoft writes the next parameters)"
-                );
-            }
+        if resolve_param(ctx, this, parameter).is_none() {
             return D3DERR_INVALIDCALL;
         }
         let Some(src) =

@@ -1060,8 +1060,6 @@ impl Effect {
             || self.tab_dirty(&e.shader_inputs, Some(version))
     }
 
-    /// Wine's set_constants: refresh a table's registers from dirty parameters; with `ops`,
-    /// also emit the device uploads.
     /// Up to `n` dwords from `p`'s value on, ending with its top-level parameter's value (the
     /// callers read missing words as zeros).
     fn span_words(&self, p: usize, n: u32) -> Vec<u32> {
@@ -1074,6 +1072,8 @@ impl Effect {
             .collect()
     }
 
+    /// Wine's set_constants: refresh a table's registers from dirty parameters; with `ops`,
+    /// also emit the device uploads.
     fn set_constants(
         &self,
         regs: &mut RegStore,
@@ -1116,12 +1116,14 @@ impl Effect {
             if set.constant_class == PC_SCALAR || set.constant_class == PC_VECTOR {
                 let count = param.rows.max(param.columns);
                 if count >= comps(t) {
-                    let n = (count * set.element_count) as usize;
+                    let n = count.saturating_mul(set.element_count) as usize;
                     regs.set_data(t, start, &data[..n.min(data.len())], pvt);
                 } else {
                     for e in 0..set.element_count {
-                        let s = (e * count) as usize;
-                        let chunk = data.get(s..s + count as usize).unwrap_or(&[]);
+                        // A last element the data covers only in part uploads what there is.
+                        let s = e.saturating_mul(count) as usize;
+                        let rest = data.get(s..).unwrap_or(&[]);
+                        let chunk = rest.get(..count as usize).unwrap_or(rest);
                         regs.set_data(t, start + off_of(t, e), chunk, pvt);
                     }
                 }
@@ -1176,7 +1178,7 @@ impl Effect {
                 }
                 regs.set_data(t, start_off, &out, pvt);
                 start_off += off_of(t, set.register_count);
-                base += (param.rows * param.columns) as usize;
+                base = base.saturating_add(param.rows.saturating_mul(param.columns) as usize);
             }
         }
         tab.update_version = new_version;
