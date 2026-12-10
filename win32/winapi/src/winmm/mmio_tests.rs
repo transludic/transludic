@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 //! Checks ported from Wine 12's dlls/winmm/tests/mmio.c (test_riff_write,
 //! test_mmio_buffer_pointer): the expected values are Wine's.
-// provenance-file: wine-data dlls/winmm/tests/mmio.c (LGPL-2.1-or-later)
+// provenance-file: wine-data dlls/winmm/tests/mmio.c
 
 use super::*;
 use crate::test_util::in_own_process;

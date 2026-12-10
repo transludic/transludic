@@ -343,3 +343,179 @@ fn def_dlg_proc_without_extra_bytes() {
         },
     );
 }
+
+fn wide(s: &str) -> Vec<u8> {
+    s.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// The window's text, read as ANSI (DefWindowProcA's WM_GETTEXT: not through the window's
+/// procedure, which may be a test callback).
+fn title(ctx: &mut Context, h: HWND) -> Vec<u8> {
+    const OUT: u32 = STR + 0x600;
+    let get = <Result<WM, u32> as FromABIParam>::from_abi(0x000d);
+    let n = DefWindowProcA(ctx, h, get, 64, OUT);
+    (0..n).map(|i| ctx.memory.read::<u8>(OUT + i)).collect()
+}
+
+fn create(ctx: &mut Context, class: u32, wide: bool) -> HWND {
+    let args = (
+        0,
+        class,
+        0,
+        0x00cf_0000, // WS_OVERLAPPEDWINDOW
+        0,
+        0,
+        CW::from_abi(16),
+        CW::from_abi(16),
+        HWND::null(),
+        0,
+        0x40_0000,
+    );
+    let h = if wide {
+        CreateWindowExW(
+            ctx,
+            args.0,
+            Ptr::new(args.1),
+            Ptr::new(args.2),
+            args.3,
+            args.4,
+            args.5,
+            args.6,
+            args.7,
+            args.8,
+            args.9,
+            args.10,
+            Ptr::new(0),
+        )
+    } else {
+        CreateWindowExA(
+            ctx,
+            args.0,
+            Ptr::new(args.1),
+            Ptr::new(args.2),
+            args.3,
+            args.4,
+            args.5,
+            args.6,
+            args.7,
+            args.8,
+            args.9,
+            args.10,
+            Ptr::new(0),
+        )
+    };
+    assert!(!h.is_null());
+    h
+}
+
+/// Ported from Wine's dlls/user32/tests/class.c test_builtinproc, the "#32770" row:
+/// GetWindowLongPtrA and W give the A and W procedures (not handles), and CallWindowProcA/W
+/// of each runs that procedure's kind: WM_GETTEXT through procA gives ANSI text, through procW
+/// wide text, whichever CallWindowProc was used.
+#[test]
+fn builtin_dialog_procedures_by_kind() {
+    in_own_process(
+        concat!(module_path!(), "::builtin_dialog_procedures_by_kind"),
+        || {
+            const CLASS: u32 = STR + 0x40;
+            const BUF: u32 = STR + 0x200;
+            let mut e = env();
+            let ctx = &mut e.ctx;
+            with_blocks(ctx, false);
+            crate::guest::write_bytes(&mut ctx.memory, CLASS, b"#32770\0");
+            let h = create(ctx, CLASS, false);
+            crate::guest::write_bytes(&mut ctx.memory, STR, b"deftest\0");
+            assert!(SetWindowTextA(ctx, h, Ptr::new(STR)));
+            let proc_a = GetWindowLongA(ctx, h, GWL_WNDPROC);
+            let proc_w = GetWindowLongW(ctx, h, GWL_WNDPROC);
+            assert_eq!((proc_a, proc_w), (DEF_DLG_PROC_A, DEF_DLG_PROC_W));
+            const WM_GETTEXT: u32 = 0x000d;
+            let ansi = b"deftest\0".to_vec();
+            let wide_text = wide("deftest");
+            for (call_w, proc, expect) in [
+                (false, proc_a, &ansi),
+                (false, proc_w, &wide_text),
+                (true, proc_a, &ansi),
+                (true, proc_w, &wide_text),
+            ] {
+                crate::guest::write_bytes(&mut ctx.memory, BUF, &[0xcc; 32]);
+                if call_w {
+                    CallWindowProcW(ctx, proc, h, WM_GETTEXT, 120, BUF);
+                } else {
+                    CallWindowProcA(ctx, proc, h, WM_GETTEXT, 120, BUF);
+                }
+                let got: Vec<u8> = (0..expect.len() as u32)
+                    .map(|i| ctx.memory.read::<u8>(BUF + i))
+                    .collect();
+                assert_eq!(
+                    &got,
+                    expect,
+                    "CallWindowProc{} {proc:#x}",
+                    if call_w { "W" } else { "A" }
+                );
+            }
+        },
+    );
+}
+
+/// A procedure handed out is the caller's kind, so saving and calling it back works either way
+/// (Wine: get_winproc(proc, ansi)): GetClassInfoExW("#32770")'s lpfnWndProc through
+/// CallWindowProcW takes wide text; SetWindowLongA's old value on a W dialog through
+/// CallWindowProcA takes ANSI text. CreateWindowEx of a class with the builtin DefDlgProc makes
+/// a window of the call's kind, whatever the class's procedure was set with; SendMessageA/W
+/// runs it as the message's kind.
+#[test]
+fn dialog_procedures_handed_out_and_called_back() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::dialog_procedures_handed_out_and_called_back"
+        ),
+        || {
+            const CLASS: u32 = STR + 0x40;
+            const CLASS_W: u32 = STR + 0x80;
+            const WCX: u32 = STR + 0x100;
+            const TEXT: u32 = STR + 0x300;
+            let mut e = env();
+            let ctx = &mut e.ctx;
+            with_blocks(ctx, false);
+            crate::guest::write_bytes(&mut ctx.memory, CLASS, b"#32770\0");
+            crate::guest::write_bytes(&mut ctx.memory, CLASS_W, &wide("#32770"));
+
+            assert_ne!(GetClassInfoExW(ctx, 0, CLASS_W, WCX), 0);
+            let saved = ctx.memory.read::<u32>(WCX + 8);
+            assert_eq!(saved, DEF_DLG_PROC_W);
+            let a = create(ctx, CLASS, false);
+            crate::guest::write_bytes(&mut ctx.memory, TEXT, &wide("Hello"));
+            assert_eq!(CallWindowProcW(ctx, saved, a, WM_SETTEXT, 0, TEXT), 1);
+            assert_eq!(title(ctx, a), b"Hello");
+
+            let w = CreateDialogParamW(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
+            let old = SetWindowLongA(ctx, w, GWL_WNDPROC, CALLBACK_4);
+            assert_eq!(old, DEF_DLG_PROC_A);
+            crate::guest::write_bytes(&mut ctx.memory, TEXT, b"Hey\0");
+            assert_eq!(CallWindowProcA(ctx, old, w, WM_SETTEXT, 0, TEXT), 1);
+            assert_eq!(title(ctx, w), b"Hey");
+
+            SetClassLongW(ctx, a, GCL_WNDPROC, DEF_DLG_PROC_W);
+            let ca = create(ctx, CLASS, false);
+            assert!(!IsWindowUnicode(ctx, ca));
+            assert_eq!(GetWindowLongA(ctx, ca, GWL_WNDPROC), DEF_DLG_PROC_A);
+            let cw = create(ctx, CLASS_W, true);
+            assert!(IsWindowUnicode(ctx, cw));
+
+            // SendMessageA to a W dialog, SendMessageW to an A one: the message's kind.
+            let wd = CreateDialogParamW(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
+            crate::guest::write_bytes(&mut ctx.memory, TEXT, b"Hi\0");
+            assert_eq!(SendMessageA(ctx, wd, WM_SETTEXT, 0, TEXT), 1);
+            assert_eq!(title(ctx, wd), b"Hi");
+            let ad = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
+            crate::guest::write_bytes(&mut ctx.memory, TEXT, &wide("Yo"));
+            assert_eq!(SendMessageW(ctx, ad, WM_SETTEXT, 0, TEXT), 1);
+            assert_eq!(title(ctx, ad), b"Yo");
+        },
+    );
+}
