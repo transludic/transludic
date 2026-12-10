@@ -1,4 +1,6 @@
-//! OLE automation: BSTRs (on the process heap), VARIANT init/clear, GetErrorInfo.
+//! OLE automation: BSTRs on the process heap (SysAllocString, SysAllocStringLen,
+//! SysAllocStringByteLen, SysStringByteLen, SysFreeString), VariantInit, VariantClear,
+//! VariantChangeType without conversions, and GetErrorInfo.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case)]
@@ -9,19 +11,19 @@ use runtime::Context;
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
-/// SysFreeString (ordinal 6): the BSTR's block (its length prefix on) back to the process heap,
-/// where SysAllocString/SysAllocStringLen/SysAllocStringByteLen put it. NULL does nothing. Wine
-/// keeps a cache of freed strings before giving them back; here they go straight to the heap.
+/// SysFreeString (ordinal 6): the BSTR's block (from 4 bytes before the characters, where its
+/// length is) back to the process heap, where SysAllocStringLen made it; NULL is nothing. Issue
+/// 1121: it was a no-op, so every BSTR leaked.
 // provenance: wine-informed dlls/oleaut32/oleaut.c SysFreeString
-// Wine: dlls/oleaut32/oleaut.c SysFreeString
+// Wine: dlls/oleaut32/oleaut.c SysFreeString (NULL: return; else the string's block is freed)
 #[win32_derive::dllexport]
-pub fn ordinal6(ctx: &mut Context, bstr: u32) -> u32 {
-    if bstr != 0 {
-        crate::kernel32::lock()
-            .process_heap
-            .free(&mut ctx.memory, bstr.wrapping_sub(4));
+pub fn ordinal6(ctx: &mut Context, bstrString: u32) {
+    if bstrString == 0 {
+        return;
     }
-    0
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, bstrString.wrapping_sub(4));
 }
 
 /// A BSTR of `len` bytes on the process heap: the length prefix, then the `len` bytes at guest
@@ -187,6 +189,10 @@ pub fn ordinal12(
 #[cfg(test)]
 #[path = "oleaut32_bstr_tests.rs"]
 mod bstr_tests;
+
+#[cfg(test)]
+#[path = "oleaut32_retro_tests.rs"]
+mod retro_tests;
 
 #[cfg(test)]
 mod edge_tests {

@@ -39,9 +39,9 @@ fn sys_alloc_string_as_wine() {
             ctx.memory.write::<u16>(end - 2, 0x41);
             assert_eq!(ordinal2(&mut ctx, end - 2), 0);
             // Freed back to the heap: the next string of the size takes its block.
-            assert_eq!(ordinal6(&mut ctx, s), 0);
+            ordinal6(&mut ctx, s);
             assert_eq!(ordinal2(&mut ctx, 0x2000), s);
-            assert_eq!(ordinal6(&mut ctx, 0), 0);
+            ordinal6(&mut ctx, 0);
         },
     );
 }

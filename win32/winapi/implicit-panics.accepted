@@ -2605,11 +2605,6 @@ msvcrt/startup.rs::args::arith::run-1 1
 msvcrt/startup.rs::args::arith::run/2 1
 msvcrt/startup.rs::args::slice::rest[1..] 2
 msvcrt/startup.rs::args::slice::rest[run-1..] 1
-msvcrt/startup.rs::getenv::arith::env+ps*i 1
-msvcrt/startup.rs::getenv::arith::i+=1 1
-msvcrt/startup.rs::getenv::arith::var+name.len()asu32+1 1
-msvcrt/startup.rs::getenv::index::s[name.len()] 1
-msvcrt/startup.rs::getenv::slice::s[..name.len()] 1
 msvcrt/startup.rs::tests::getenv_and_putenv_share_kernel32_env::slice-api::.copy_from_slice(text.as_bytes()) 1
 msvcrt/stdio.rs::_findnext64::arith::find.index+=1 1
 msvcrt/stdio.rs::_getcwd::arith::(bytes.len()asi32+1) 1
@@ -3211,10 +3206,6 @@ shell32.rs::CommandLineToArgvW::arith::n/2 1
 shell32.rs::CommandLineToArgvW::arith::s+=2 1
 shell32.rs::CommandLineToArgvW::arith::table+2*chars 1
 shell32.rs::CommandLineToArgvW::index::line[i] 5
-shell32.rs::SHGetKnownFolderPath::arith::2*units.len()asu32 1
-shell32.rs::SHGetKnownFolderPath::arith::buf+2*iasu32 1
-shell32.rs::SHGetKnownFolderPath::unwrap::ctx.memory[rfid..][..16].try_into().unwrap() 1
-shell32.rs::SHGetKnownFolderPath::unwrap::guid[..4].try_into().unwrap() 1
 shell32.rs::create_dirs::str-slice::path[3..] 1
 starcraft.rs::install::arith::SET_VIEW_BYTES.len()/2 1
 starcraft.rs::install::arith::SET_VIEWasusize+n 1
