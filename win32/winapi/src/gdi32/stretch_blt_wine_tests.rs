@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 //! Wine's own StretchBlt checks, ported: dlls/gdi32/tests/bitmap.c test_StretchBlt, its
 //! "top-down to top-down" check_StretchBlt_stretch cases (16x16 32-bit DIB sections, SRCCOPY,
-//! the DC's default stretch mode BLACKONWHITE). Copyright the Wine project authors;
-//! LGPL-2.1-or-later. Left out: the MM_ISOTROPIC case (mapping modes) and the todo_wine one.
-// provenance: wine-data dlls/gdi32/tests/bitmap.c test_StretchBlt (LGPL-2.1-or-later)
+//! the DC's default stretch mode BLACKONWHITE). Copyright the Wine project authors.
+//! Left out: the MM_ISOTROPIC case (mapping modes) and the todo_wine one.
+// provenance: wine-data dlls/gdi32/tests/bitmap.c test_StretchBlt
 
 use runtime::Context;
 

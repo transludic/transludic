@@ -608,18 +608,26 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
     let m = i.mnemonic();
     let flag = |ctx: &Context, f: Flags| ctx.cpu.flags.contains(f);
     match m {
-        Push if i.op_kind(0) == OpKind::Register && i.op_register(0).is_segment_register() => {
+        // A segment register moves 4 bytes, or 2 under a 66 prefix (issue 882).
+        Push if i.op_kind(0) == OpKind::Register
+            && i.op_register(0).is_segment_register()
+            && i.stack_pointer_increment() == -4 =>
+        {
             let v = get(ctx, i, 0);
             ctx.push32(v);
         }
-        Pop if i.op_kind(0) == OpKind::Register && i.op_register(0).is_segment_register() => {
+        Pop if i.op_kind(0) == OpKind::Register
+            && i.op_register(0).is_segment_register()
+            && i.stack_pointer_increment() == 4 =>
+        {
             let v = ctx.pop32();
             set(ctx, i, 0, v as u16 as u32);
         }
+        // Word pushes and pops address esp flat (issue 903).
         Push => {
             let v = get(ctx, i, 0);
             match size_of(i, 0) {
-                2 => ctx.push16(v as u16),
+                2 => ctx.push16_flat(v as u16),
                 _ => ctx.push32(v),
             }
         }
@@ -627,7 +635,7 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
             // pop [esp+n] addresses with esp already incremented, as the translation does
             // (it pops first, then computes the address).
             let v = match size_of(i, 0) {
-                2 => ctx.pop16() as u32,
+                2 => ctx.pop16_flat() as u32,
                 _ => ctx.pop32(),
             };
             set(ctx, i, 0, v);
@@ -828,10 +836,10 @@ fn misc(ctx: &mut Context, i: &Instruction) -> bool {
             f.set(Flags::PF, ah & 0x04 != 0);
             f.set(Flags::CF, ah & 0x01 != 0);
         }
-        Pushf => ctx.push16(ctx.cpu.flags.bits() as u16),
+        Pushf => ctx.push16_flat(ctx.cpu.flags.bits() as u16),
         Pushfd => ctx.push32(ctx.cpu.flags.bits()),
         Popf => {
-            let v = ctx.pop16();
+            let v = ctx.pop16_flat();
             ctx.cpu.flags =
                 Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xffff_0000) | v as u32);
         }
@@ -1157,8 +1165,10 @@ fn fpu(ctx: &mut Context, i: &Instruction) -> bool {
         }
         Fincstp if FFREE_ST0_END.with(|e| e.get()) == Some(i.ip32()) => {}
         Ffree => {}
+        // Intel SDM FNINIT: the status word is cleared, condition codes included (issue 908).
         Fninit => {
             ctx.cpu.fpu.control = 0x037f;
+            ctx.cpu.fpu.cc = 0;
             ctx.cpu.fpu.st_top = 8;
         }
         // The environment and state images, through the runtime's (as tc). The 16-bit operand

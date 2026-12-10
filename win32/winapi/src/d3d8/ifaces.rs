@@ -2969,20 +2969,14 @@ pub mod IDirect3DCubeTexture8 {
     #[win32_derive::dllexport]
     pub fn GetLevelDesc(ctx: &mut Context, this: u32, Level: u32, pDesc: u32) -> u32 {
         note("IDirect3DCubeTexture8::GetLevelDesc");
+        // Wine: wined3d_texture_get_sub_resource of level `Level` of the first face; a level
+        // past the texture's levels is D3DERR_INVALIDCALL (the children hold every face's
+        // levels, face by face, so a plain index ran into the other faces; issue 1041).
         // D3DSURFACE_DESC8 has Size.
-        let mut s = 0;
-        let level = d3d9::lock()
-            .objects
-            .get(&this)
-            .map(|o| o.children.clone())
-            .unwrap_or_default();
-        if let Some(&l) = level.get(Level as usize) {
-            s = l;
+        match d3d9::level(this, 0, Level) {
+            Some(s) => surface_desc(ctx, s, pDesc),
+            None => D3DERR_INVALIDCALL,
         }
-        if s == 0 {
-            return D3DERR_INVALIDCALL;
-        }
-        surface_desc(ctx, s, pDesc)
     }
 
     /// HRESULT (D3DCUBEMAP_FACES  FaceType; UINT  Level; IDirect3DSurface8 ** ppCubeMapSurface)

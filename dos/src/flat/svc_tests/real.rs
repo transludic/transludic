@@ -19,7 +19,11 @@ const HIGH: u32 = 0xdead_0000;
 /// A real-mode context: crate::REAL_MEMORY, the IVT and BIOS data area as `load` sets them, the PSP at 1000h
 /// with all memory its block, C:\ a fresh directory with `files`, and `blocks` (the BIOS's
 /// handlers added), a stack at 0900:F000h.
-fn real_with(name: &str, files: &[(&str, &[u8])], blocks: &[(u32, runtime::ContFn)]) -> Context {
+pub(super) fn real_with(
+    name: &str,
+    files: &[(&str, &[u8])],
+    blocks: &[(u32, runtime::ContFn)],
+) -> Context {
     let mut mem = Memory::leak_new(crate::REAL_MEMORY);
     mem.null_page = false;
     crate::flat::setup_bios(&mut mem);
