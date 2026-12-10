@@ -770,8 +770,19 @@ export class ProgramFiles {
           const drops = (this.wholeDrops.get(path) ?? 0) + 1;
           this.wholeDrops.set(path, drops);
           if (drops >= WHOLE_RETRIES || (this.wire.get(path) ?? entry.size) > entry.size * 0.75) this.chunksOnly.add(path);
-          if (job.set < 0 && this.chunksOnly.has(path)) {
-            for (let k = this.chunks(entry) - 1; k >= 0; k--) if (!this.here(entry, k)) queue.unshift({ path, entry, n: k, set: -1 });
+          // (A set's job for the whole file (the set listed it whole) too: its chunks become the
+          // set's pieces, or the set would fetch it whole from byte 0 at every drop, issue 961.
+          // A set's chunk job fetched whole here (wholeFirst) is queued again as it is, a chunk.)
+          if (job.n < 0 && this.chunksOnly.has(path)) {
+            const set = job.set >= 0 ? this.sets[job.set]! : undefined;
+            for (let k = this.chunks(entry) - 1; k >= 0; k--) {
+              if (this.here(entry, k)) continue;
+              queue.unshift({ path, entry, n: k, set: job.set });
+              if (set) {
+                set.left++;
+                this.setOf.set(this.pieceName(entry, k), job.set);
+              }
+            }
             return;
           }
         }
@@ -1151,8 +1162,10 @@ export class ProgramFiles {
           if (data.length !== len) {
             console.warn(`read ${path}${range ? ` (${range})` : ""}: ${data.length} bytes (HTTP ${status}), not ${len}`);
             if (!range) return undefined;
-            this.giveUpRange(`${path}: ${data.length} bytes for ${range}`);
-            return this.download(path, entry, -1, flight, cls);
+            // A body cut short (a proxy or CDN dropping the connection) says nothing about Range
+            // for other files: tried again, then this file whole if that fits, as a body that
+            // fails (below). Giving Range up for good fetched every big file whole (issue 960).
+            throw new Error(`${data.length} bytes for ${range}`);
           }
           return data;
         } catch (e) {
