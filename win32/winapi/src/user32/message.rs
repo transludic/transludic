@@ -1179,9 +1179,7 @@ fn read_thread_message(thread_id: u32) -> MSG {
 
 /// Thread `thread_id` has ended: the messages posted to it, and a quit it never read, go.
 pub fn thread_exited(thread_id: u32) {
-    let mut queue = THREAD_MESSAGES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut queue = thread_messages();
     queue.retain(|(id, _)| *id != thread_id);
     THREAD_QUIT
         .lock()
