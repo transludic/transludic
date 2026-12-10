@@ -18,7 +18,7 @@ use crate::test_util::{context, in_own_process};
 
 const DATA: u32 = 0x4000;
 
-fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
+pub(super) fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
     Buffer {
         refs: 1,
         addr: DATA,
@@ -28,8 +28,11 @@ fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
             bits,
             rate: 22050,
         },
+        orig_rate: 22050,
+        locked_bytes: 0,
         primary: false,
         notifies: Vec::new(),
+        events: Vec::new(),
         caps_flags: DSBCAPS_FLAGS::empty(),
         playing: false,
         looping: false,
@@ -52,25 +55,46 @@ fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
 /// DSBSIZE_MAX, as DirectSound does, before making anything.
 #[test]
 fn create_buffer_bad_sizes() {
-    let mut ctx = context();
-    let (desc_at, out) = (0x2000, 0x2100);
-    for bytes in [0, 1, 3, 0x1000_0000, u32::MAX] {
+    in_own_process(concat!(module_path!(), "::create_buffer_bad_sizes"), || {
+        let mut ctx = context();
+        init();
+        let (desc_at, fmt_at, out) = (0x2000, 0x2200, 0x2100);
+        // A good format, so only the buffer size is wrong.
         ctx.memory.write(
-            desc_at,
-            DSBUFFERDESC {
-                dwSize: 20,
-                dwFlags: DSBCAPS_FLAGS::empty(),
-                dwBufferBytes: bytes,
-                dwReserved: 0,
-                lpwfxFormat: 0,
+            fmt_at,
+            WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM,
+                nChannels: 1,
+                nSamplesPerSec: 22050,
+                nAvgBytesPerSec: 44100,
+                nBlockAlign: 2,
+                wBitsPerSample: 16,
+                cbSize: 0,
             },
         );
-        assert_eq!(
-            IDirectSound::CreateSoundBuffer(&mut ctx, 0, desc_at, out, 0),
-            DSERR_INVALIDPARAM,
-            "{bytes} bytes"
-        );
-    }
+        // DSBUFFERDESC1 (20 bytes) and DSBUFFERDESC (36).
+        for size in [20, 36] {
+            for bytes in [0, 1, 3, 0x1000_0000, u32::MAX] {
+                ctx.memory.write::<[u32; 9]>(desc_at, [0; 9]);
+                ctx.memory.write(
+                    desc_at,
+                    DSBUFFERDESC {
+                        dwSize: size,
+                        dwFlags: DSBCAPS_FLAGS::empty(),
+                        dwBufferBytes: bytes,
+                        dwReserved: 0,
+                        lpwfxFormat: fmt_at,
+                    },
+                );
+                assert_eq!(
+                    IDirectSound::CreateSoundBuffer(&mut ctx, 0, desc_at, out, 0),
+                    DSERR_INVALIDPARAM,
+                    "dwSize {size}, {bytes} bytes"
+                );
+                assert!(lock().buffers.is_empty(), "dwSize {size}, {bytes} bytes");
+            }
+        }
+    });
 }
 
 /// The play and write cursors of buffers without a whole frame, or of one frame, playing or not,
@@ -383,7 +407,8 @@ fn unlock_traced_garbage_regions() {
 }
 
 /// A 3D buffer (CTRL3D, MUTE3DATMAXDISTANCE) is the mixer's own: CreateSoundBuffer reports no
-/// faked flag for it. Effects (CTRLFX) and position notifications are still faked, and reported.
+/// faked flag for it. Effects (CTRLFX) are still faked, and reported; position notifications are
+/// implemented (#0938), so CTRLPOSITIONNOTIFY is not.
 #[test]
 fn ds3d_buffer_is_not_faked() {
     in_own_process(
@@ -395,7 +420,7 @@ fn ds3d_buffer_is_not_faked() {
             report_faked_caps(DSBCAPS_FLAGS::CTRLFX | DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY);
             let snap = crate::faked::snapshot_json();
             assert!(snap.contains("DSBCAPS_CTRLFX"), "{snap}");
-            assert!(snap.contains("DSBCAPS_CTRLPOSITIONNOTIFY"), "{snap}");
+            assert!(!snap.contains("DSBCAPS_CTRLPOSITIONNOTIFY"), "{snap}");
         },
     );
 }

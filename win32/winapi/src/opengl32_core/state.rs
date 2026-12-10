@@ -565,14 +565,32 @@ impl Core {
 
     pub fn name(&mut self) -> u32 {
         let n = self.next;
-        self.next += 1;
+        self.next = self.next.wrapping_add(1).max(1);
         n
+    }
+
+    /// A glGen* name: one no object has, including a name the program bound without
+    /// generating it (glBindBuffer/glBindTexture take any unused name; Mesa's
+    /// _mesa_HashFindFreeKeyBlock never hands one in use out). Issue 0862.
+    pub fn free_name(&mut self) -> u32 {
+        loop {
+            let n = self.name();
+            let used = self.buffers.contains_key(&n)
+                || self.textures.contains_key(&n)
+                || self.vaos.contains_key(&n)
+                || self.fbs.contains_key(&n)
+                || self.rbs.contains_key(&n)
+                || self.samplers.contains_key(&n);
+            if !used {
+                return n;
+            }
+        }
     }
 
     // ---- Buffers.
 
     pub fn new_buffer(&mut self) -> u32 {
-        let n = self.name();
+        let n = self.free_name();
         self.buffers.insert(n, Buf::default());
         n
     }
@@ -802,7 +820,7 @@ impl Core {
     // ---- Vertex arrays.
 
     pub fn new_vao(&mut self, gl: &Gl) -> u32 {
-        let n = self.name();
+        let n = self.free_name();
         let be = unsafe { gl.create_vertex_array().ok() };
         self.vaos.insert(n, Vao::new(be));
         n
@@ -826,7 +844,7 @@ impl Core {
     // ---- Textures.
 
     pub fn new_texture(&mut self, gl: &Gl, target: u32) -> u32 {
-        let n = self.name();
+        let n = self.free_name();
         if let Ok(be) = unsafe { gl.create_texture() } {
             self.textures.insert(
                 n,
@@ -1089,7 +1107,15 @@ impl Core {
                 return None;
             }
             let need = self.unpack_need(w, h, d, format, ty)?;
-            &ctx.memory[pixels..pixels + need as u32]
+            // Pixels past guest memory (Windows: an access violation in the driver): no
+            // upload, reported (issue 0860).
+            match crate::guest::user_bytes(&ctx.memory, pixels, need as usize) {
+                Some(b) => b,
+                None => {
+                    crate::guest::bad_pointer("a texture upload", pixels);
+                    return None;
+                }
+            }
         };
         self.unpack_from(src, w, h, d, format, ty, ifmt)
     }
@@ -1194,7 +1220,7 @@ impl Core {
     // ---- Framebuffers.
 
     pub fn new_fb(&mut self, gl: &Gl) -> u32 {
-        let n = self.name();
+        let n = self.free_name();
         let be = unsafe { gl.create_framebuffer().ok() };
         self.fbs.insert(
             n,
@@ -1246,7 +1272,7 @@ impl Core {
     }
 
     pub fn new_rb(&mut self, gl: &Gl) -> u32 {
-        let n = self.name();
+        let n = self.free_name();
         if let Ok(be) = unsafe { gl.create_renderbuffer() } {
             self.rbs.insert(n, be);
         }
@@ -1429,7 +1455,7 @@ impl Core {
     // ---- Samplers.
 
     pub fn new_sampler(&mut self, gl: &Gl) -> u32 {
-        let n = self.name();
+        let n = self.free_name();
         if let Ok(be) = unsafe { gl.create_sampler() } {
             self.samplers.insert(n, be);
         }
@@ -2311,6 +2337,31 @@ mod tests {
             let r = Renderer::new(gl, 64, 64).ok()?;
             let c = Core::new(&r);
             Some((c, r))
+        }
+
+        /// glGenBuffers/glGenTextures skip a name the program bound without generating it
+        /// (issue 0862: glBindBuffer of name 5, then a glGenBuffers that returns 5, wiped the
+        /// buffer; Mesa's _mesa_HashFindFreeKeyBlock never hands out a name in use).
+        #[test]
+        fn gen_skips_names_bound_without_gen() {
+            let Some((mut c, r)) = setup() else { return };
+            let start = c.next;
+            c.buffers.insert(start, Default::default());
+            let b = c.new_buffer();
+            assert_ne!(b, start);
+            let t = c.new_texture(&r.gl, 0x0de1);
+            assert!(t != start && t != b);
+        }
+
+        /// A texture upload from pixels past guest memory reads nothing (issue 0860: it sliced
+        /// guest memory raw and panicked the host).
+        #[test]
+        fn upload_past_guest_memory_reads_nothing() {
+            let Some((c, _r)) = setup() else { return };
+            let ctx = crate::test_util::context();
+            // GL_RGBA, GL_UNSIGNED_BYTE, GL_RGBA8 at the top of the address space.
+            let got = c.read_pixels_in(&ctx, 4, 4, 1, 0x1908, 0x1401, 0x8058, 0xffff_ff00);
+            assert!(got.is_none());
         }
 
         /// The model's status. The driver must agree on complete or not; for incomplete ones
