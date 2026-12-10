@@ -37,6 +37,14 @@
 //!   167 2`, so the AW column is the script member (82, 84, 86: ascending, next to the
 //!   syllables') and the DW column the primary weight, as EXTENSION_A's (AW, DW) does. Read
 //!   literally, a lone U+1100 would be SM 2, ahead of every script.
+//! - Erratum 9: EASTASIA_SPECIAL's repeat/cho-on look-back stops at an EXPANSION character and
+//!   takes CorrectUnicodeWeight of its weights, which for an expansion-only code point are the
+//!   placeholders SM 2 AW 0: a 0x00 byte inside the Unicode weights. The mark takes the weight
+//!   of the expansion's last character instead (U+00DF U+309D sorts as "sss").
+//! - Erratum 10: NONSPACE_MARK adds DWs without saying what happens past 255; the sum
+//!   saturates, so it can never become 0x00 or 0x01.
+//! - Erratum 11: the W6/W7 trims compare against 0xe4, but W7 (X & ISOLATE_WIDTH) is only ever
+//!   0xc4 or 0xc5, so W7's trim never fires; kept as written (bytes only, no ordering effect).
 //! - Open 1 (Wine-followed): PUNCTUATION stores Position = Length(UnicodeWeights), written in
 //!   GetPositionSpecialWeight's form ((x << 2) | 0x8003, 3.1.5.2.15, which keeps 0/1 bytes out
 //!   of the key). The pseudocode leaves the order of positions ambiguous; read literally it puts
@@ -566,8 +574,9 @@ impl Sorter {
         match w.sm {
             UNSORTABLE => {}
             NONSPACE_MARK => match key.diacritic.last_mut() {
-                // Wrapping: the byte the pseudocode stores (8-bit weights).
-                Some(last) => *last = last.wrapping_add(w.dw),
+                // Erratum 10: saturating, so a stack of marks can't wrap to the 0x00/0x01
+                // terminator and separator values.
+                Some(last) => *last = last.saturating_add(w.dw),
                 None => key.diacritic.push(w.dw),
             },
             EXPANSION => {
@@ -655,6 +664,16 @@ impl Sorter {
                     }
                     // The pseudocode leaves "APPEND ExtraWeight to ExtraWeights" commented out
                     // here: a repeat or cho-on adds no extra weight.
+                } else if pw.sm == EXPANSION {
+                    // Erratum 9: an expansion's placeholder weights (SM 2, AW 0) would put a
+                    // 0x00 byte in the Unicode weights; the mark repeats the expansion's last
+                    // character instead (invalid weight if it has none).
+                    let c = s.get(p).copied().unwrap_or(0);
+                    if let Some(last) = self.get_expansion_weights(c).last() {
+                        if last.sm > MAX_SPECIAL_CASE {
+                            uw = self.correct_unicode_weight(*last);
+                        }
+                    }
                 } else {
                     uw = self.correct_unicode_weight(pw);
                 }

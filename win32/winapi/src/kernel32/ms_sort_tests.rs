@@ -217,6 +217,20 @@ fn kana() {
     );
 }
 
+/// Erratum 9: a repeat mark after an expansion (ß, nt4 52132: s s) repeats the expansion's last
+/// character, never the placeholder weight SM 2 AW 0 (which would put a 0x00 among the Unicode
+/// weights). Erratum 10: stacked nonspace marks saturate instead of wrapping.
+#[test]
+fn repeat_after_expansion_and_mark_stack() {
+    assert_eq!(key("ß\u{309d}", EN_US, 0), key("sss", EN_US, 0));
+    assert_eq!(key("æ\u{30fd}", EN_US, 0)[..6], key("aee", EN_US, 0)[..6]);
+    // U+0301 adds 12 (nt4 664): 2 + 22 * 12 saturates at 0xff.
+    let stacked: String = std::iter::once('e')
+        .chain(std::iter::repeat_n('\u{301}', 22))
+        .collect();
+    assert_eq!(key(&stacked, EN_US, 0), [0x0e, 0x21, 1, 0xff, 1, 1, 1, 0]);
+}
+
 /// CJK Extension A (nt4 45517, 0x3400 5 16 2 2): two Unicode weights, (254, 255) then (AW, DW)
 /// (UCODEREF 3.1.5.2.14 EXTENSION_A).
 #[test]
