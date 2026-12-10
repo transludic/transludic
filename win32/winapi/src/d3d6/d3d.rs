@@ -1145,10 +1145,24 @@ pub mod IDirect3DDevice3 {
             // MATERIAL: a handle CreateMaterial made (GetHandle's), or 0.
             1 => {
                 let mut st = lock();
-                if dwLightState != 0 && !st.materials.contains_key(&dwLightState) {
-                    return DDERR_INVALIDPARAMS;
-                }
+                let m = match dwLightState {
+                    0 => None,
+                    h => match st.materials.get(&h) {
+                        Some(m) => Some(*m),
+                        None => return DDERR_INVALIDPARAMS,
+                    },
+                };
                 st.light_material = dwLightState;
+                drop(st);
+                // Wine: dlls/ddraw/material.c material_activate: the material's diffuse,
+                // ambient, specular, emissive and power become the device's material
+                // (D3DMATERIAL's dwords 1..=17, D3DMATERIAL9's order).
+                if let Some(m) = m {
+                    let mut d = d3d9::lock();
+                    for (i, v) in m[1..18].iter().enumerate() {
+                        d.material[i] = f32::from_bits(*v);
+                    }
+                }
             }
             // COLORMODEL: D3DCOLOR_MONO (1, an ERR in Wine) and D3DCOLOR_RGB (2) change nothing.
             3 => {
@@ -1289,9 +1303,9 @@ pub mod IDirect3DDevice3 {
             2, // D3DCLIPSTATUS_EXTENTS2
             0,
             (x as f32).to_bits(),
-            ((x + w) as f32).to_bits(),
+            (x as f32 + w as f32).to_bits(),
             (y as f32).to_bits(),
-            ((y + h) as f32).to_bits(),
+            (y as f32 + h as f32).to_bits(),
             0f32.to_bits(),
             0f32.to_bits(),
         ];

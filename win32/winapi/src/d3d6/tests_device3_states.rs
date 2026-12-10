@@ -48,10 +48,19 @@ fn light_states_as_wine() {
         );
         // ddraw4.c 10024-10034: MATERIAL.
         let handle = 0x4440;
-        lock().materials.insert(handle, [0; 20]);
+        // A D3DMATERIAL: dwSize, diffuse, ambient, specular, emissive (RGBA each), power.
+        let mut mat = [0u32; 20];
+        mat[0] = 80;
+        for i in 1..18 {
+            mat[i] = (i as f32 * 0.5).to_bits();
+        }
+        lock().materials.insert(handle, mat);
         assert_eq!(get(ctx, 1), 0);
         assert_eq!(IDirect3DDevice3::SetLightState(ctx, 0, 1, handle), DD_OK);
         assert_eq!(get(ctx, 1), handle);
+        // material_activate: the device's material is the handle's.
+        let want: Vec<f32> = (1..18).map(|i| i as f32 * 0.5).collect();
+        assert_eq!(d3d9::lock().material.to_vec(), want);
         assert_eq!(IDirect3DDevice3::SetLightState(ctx, 0, 1, 0), DD_OK);
         assert_eq!(get(ctx, 1), 0);
         // A handle no material has: DDERR_INVALIDPARAMS, the state unchanged.
@@ -142,6 +151,9 @@ fn clip_status_as_wine() {
             ctx.memory.read::<[u32; 8]>(OUT),
             [2, 0, f(10.), f(110.), f(20.), f(70.), f(0.), f(0.)]
         );
+        // A viewport at the top of the range doesn't overflow (the sums are floats).
+        d3d9::lock().viewport = [u32::MAX, u32::MAX, u32::MAX, u32::MAX, 0, 0];
+        assert_eq!(IDirect3DDevice3::GetClipStatus(ctx, 0, OUT), DD_OK);
     });
 }
 
