@@ -46,10 +46,10 @@ fn refused(key: &str, why: &str) {
 /// between its quotes when it has a pair. (REG_EXPAND_SZ would be expanded first; winapi's
 /// ExpandEnvironmentStrings expands nothing, so neither does this.)
 fn dll_path(value: &str) -> String {
-    if let Some(start) = value.find('"')
-        && let Some(len) = value[start + 1..].find('"')
+    if let Some((_, rest)) = value.split_once('"')
+        && let Some((inner, _)) = rest.split_once('"')
     {
-        return value[start + 1..start + 1 + len].to_string();
+        return inner.to_string();
     }
     value.to_string()
 }
@@ -113,7 +113,9 @@ pub(crate) fn class_object(
 /// entry isn't code.
 fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
     let vtable = ctx.memory.read::<u32>(obj);
-    let method = ctx.memory.read::<u32>(vtable.wrapping_add(4 * slot));
+    let method = ctx
+        .memory
+        .read::<u32>(vtable.wrapping_add(slot.wrapping_mul(4)));
     let f = ctx.try_indirect32(method)?;
     let all: Vec<u32> = std::iter::once(obj).chain(args.iter().copied()).collect();
     Some(ctx.call_guest(f, &all))
@@ -144,9 +146,10 @@ pub(crate) fn create_instance(
         return Some(E_OUTOFMEMORY);
     };
     ctx.memory.write::<u32>(scratch, 0);
-    ctx.memory.write::<u32>(scratch + 4, 0);
-    ctx.memory.write::<[u8; 16]>(scratch + 8, IID_ICLASSFACTORY);
-    let hr = class_object(ctx, rclsid, clsctx, scratch + 8, scratch);
+    ctx.memory.write::<u32>(scratch.wrapping_add(4), 0);
+    ctx.memory
+        .write::<[u8; 16]>(scratch.wrapping_add(8), IID_ICLASSFACTORY);
+    let hr = class_object(ctx, rclsid, clsctx, scratch.wrapping_add(8), scratch);
     let hr = match hr {
         None => {
             crate::kernel32::lock()
@@ -159,7 +162,7 @@ pub(crate) fn create_instance(
             0 => E_UNEXPECTED,
             factory => {
                 // IClassFactory: QueryInterface, AddRef, Release, CreateInstance, LockServer.
-                let hr = call_method(ctx, factory, 3, &[outer, riid, scratch + 4]);
+                let hr = call_method(ctx, factory, 3, &[outer, riid, scratch.wrapping_add(4)]);
                 let released = call_method(ctx, factory, 2, &[]);
                 match (hr, released) {
                     (Some(hr), Some(_)) => hr,
@@ -174,7 +177,7 @@ pub(crate) fn create_instance(
     let obj = if failed(hr) {
         0
     } else {
-        ctx.memory.read::<u32>(scratch + 4)
+        ctx.memory.read::<u32>(scratch.wrapping_add(4))
     };
     ctx.memory.write::<u32>(ppv, obj);
     crate::kernel32::lock()
