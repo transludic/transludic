@@ -15,6 +15,8 @@ mod locale;
 mod locale_data;
 mod memstatus_wine;
 mod misc;
+pub(crate) mod ms_sort_table;
+pub(crate) mod ms_sort;
 mod nls;
 pub mod osversion;
 mod process;

@@ -1027,6 +1027,38 @@ pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
     lock.dcs.add(dc)
 }
 
+/// GetWindowDC: a DC for the whole window, frame included. Our windows have no non-client
+/// area, so it is the client DC GetDC gives (the same window, the same pixel format).
+// Wine: dlls/user32/painting.c GetWindowDC (NtUserGetDCEx with DCX_USESTYLE | DCX_WINDOW)
+// provenance: wine-informed dlls/user32/painting.c GetWindowDC
+#[win32_derive::dllexport]
+pub fn GetWindowDC(ctx: &mut Context, hWnd: HWND) -> HDC {
+    // NULL is the screen's (GetDC's too); a handle that isn't a window gets none (Wine:
+    // NtUserGetDCEx fails for an invalid hwnd). A window with no host window yet has no
+    // pixels to draw into: none, reported.
+    if !hWnd.is_null() && hWnd.to_raw() != DESKTOP_HWND {
+        if !window_exists(hWnd.to_raw()) {
+            return HDC::null();
+        }
+        if state().window.borrow().is_none() {
+            crate::faked::faked!(
+                "user32",
+                "GetWindowDC of a window before the host window exists: no DC"
+            );
+            return HDC::null();
+        }
+    }
+    GetDC(ctx, hWnd)
+}
+
+/// Whether `hwnd` is a live window: one CreateWindowEx registered, or the host window
+/// (HWND 1) made for a window whose class isn't registered, or for a layer with no Win32
+/// window (sdl2).
+pub fn window_exists(hwnd: u32) -> bool {
+    state().windows.borrow().windows.contains_key(&hwnd)
+        || (hwnd == 1 && state().window.borrow().is_some())
+}
+
 #[win32_derive::dllexport]
 pub fn ReleaseDC(ctx: &mut Context, hWnd: HWND, hDC: HDC) -> i32 {
     // The screen's DC (GetDC of 0 or the desktop) is a memory DC with no window to show: Deus
