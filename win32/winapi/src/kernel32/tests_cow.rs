@@ -97,6 +97,8 @@ fn writing_an_overlay_file_copies_it_up() {
             let root = tree("write", &[], &[("a.sav", b"overlay")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             let h = open(
                 &mut ctx,
                 "Save\\a.sav",
@@ -139,6 +141,8 @@ fn truncating_an_overlay_file_copies_it_up_empty() {
             );
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             let h = open(
                 &mut ctx,
                 "Save\\a.sav",
@@ -189,6 +193,8 @@ fn crt_fopen_for_writing_copies_up() {
             let root = tree("fopen", &[], &[("a.txt", b"one"), ("w.txt", b"old")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2000, b"Save\\a.txt\0");
             put_a(&mut ctx, 0x2100, b"a\0");
             let f = crate::msvcrt::fopen(&mut ctx, 0x2000, 0x2100);
@@ -220,6 +226,8 @@ fn copying_onto_an_overlay_file_copies_up() {
             let root = tree("copy", &[("src.sav", b"mine")], &[("dst.sav", b"overlay")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2000, b"Save\\src.sav\0");
             put_a(&mut ctx, 0x2100, b"Save\\dst.sav\0");
             assert!(CopyFileA(
@@ -251,6 +259,8 @@ fn overlay_directories_are_whited_out() {
             let root = tree("dirs", &[], &[("Sub/a.sav", b"overlay")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2000, b"Save\\Sub\0");
             set_last_error(0xdeadbeef);
             assert!(!RemoveDirectoryA(&mut ctx, Ptr::new(0x2000)));
@@ -298,6 +308,8 @@ fn files_made_in_overlay_directories_get_real_parents() {
             let root = tree("parents", &[], &[("Deep/x.sav", b"overlay")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             let h = open(
                 &mut ctx,
                 "Save\\Deep\\new.sav",
@@ -338,6 +350,8 @@ fn writing_an_overlay_profile_copies_it_up() {
             let root = tree("ini", &[], &[("game.ini", b"[S]\r\na=1\r\n")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2000, b"S\0");
             put_a(&mut ctx, 0x2100, b"b\0");
             put_a(&mut ctx, 0x2200, b"2\0");
@@ -368,6 +382,8 @@ fn renaming_inside_an_overlay_directory() {
             let root = tree("mvdir", &[], &[("Deep/a.sav", b"overlay")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2000, b"Save\\Deep\\a.sav\0");
             put_a(&mut ctx, 0x2100, b"Save\\Deep\\b.sav\0");
             assert!(MoveFileA(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2100)));
@@ -391,6 +407,8 @@ fn refused_truncate_leaves_the_overlay_file() {
             let root = tree("trunc", &[], &[("t.sav", b"overlay")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             for access in [0, 0x8000_0000, 2] {
                 set_last_error(0xdeadbeef);
                 let h = open(
@@ -424,6 +442,8 @@ fn crt_exclusive_create_of_an_overlay_file_changes_nothing() {
             let root = tree("excl", &[], &[("e.sav", b"overlay"), ("Deep/d.sav", b"overlay")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2000, b"Save\\e.sav\0");
             // _O_WRONLY | _O_CREAT | _O_TRUNC | _O_EXCL
             let fd = crate::msvcrt::_open(&mut ctx, 0x2000, 0x1 | 0x100 | 0x200 | 0x400, 0x180);
@@ -459,6 +479,8 @@ fn crt_read_only_create_mirrors_create_file() {
             std::fs::set_permissions(&ov, perms).unwrap();
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2000, b"Save\\r.sav\0");
             let fd = crate::msvcrt::_open(&mut ctx, 0x2000, 0x100 | 0x8000, 0x180);
             assert!(fd >= 0);
@@ -487,6 +509,8 @@ fn read_only_mark_goes_on_the_real_copy() {
             let root = tree("romark", &[], &[("m.sav", b"overlay")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2000, b"Save\\m.sav\0");
             let h = CreateFileA(
                 &mut ctx,
@@ -519,6 +543,8 @@ fn new_profile_in_an_overlay_directory() {
             let root = tree("inidir", &[], &[("Cfg/other.ini", b"")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             put_a(&mut ctx, 0x2000, b"S\0");
             put_a(&mut ctx, 0x2100, b"k\0");
             put_a(&mut ctx, 0x2200, b"v\0");
@@ -550,6 +576,8 @@ fn overlay_directory_names_are_not_files() {
             let root = tree("dirname", &[("ro.sav", b"real")], &[("Dir/x.sav", b"x")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             for (access, disp) in [
                 (GENERIC_WRITE, CreationDisposition::CREATE_ALWAYS),
                 (0x8000_0000, CreationDisposition::OPEN_ALWAYS),
@@ -602,6 +630,8 @@ fn every_writer_refuses_an_overlay_directory_name() {
             );
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
+            // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
+            lock().process_heap = crate::heap::Heap::new(0x8000, 0x8000);
             let errno = |ctx: &mut runtime::Context| {
                 let at = crate::msvcrt::_errno(ctx);
                 ctx.memory.read::<i32>(at)
