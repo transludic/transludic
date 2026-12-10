@@ -130,7 +130,8 @@ fn alpha_code(st: &GlState) -> u8 {
     if !st.alpha_test || st.alpha_func == 0x0207 {
         0
     } else {
-        (st.alpha_func - 0x0200 + 1) as u8
+        // (glAlphaFunc keeps it in GL_NEVER..GL_ALWAYS.)
+        (st.alpha_func.wrapping_sub(0x0200).wrapping_add(1) & 0xff) as u8
     }
 }
 
@@ -204,17 +205,27 @@ impl Front {
             e::UNSIGNED_SHORT => 2,
             _ => 4,
         };
-        let n = (count * size) as usize;
+        let Some(n) = count.checked_mul(size).map(|n| n as usize) else {
+            return self.set_error(0x0501); // GL_INVALID_VALUE: more than memory holds
+        };
         let bytes: Vec<u8> = if self.st.element_buffer != 0 {
             match self.buffers.get(&self.st.element_buffer) {
-                Some(b) => match b.data.get(ptr as usize..ptr as usize + n) {
+                Some(b) => match (ptr as usize)
+                    .checked_add(n)
+                    .and_then(|end| b.data.get(ptr as usize..end))
+                {
                     Some(s) => s.to_vec(),
                     None => return,
                 },
                 None => return,
             }
         } else {
-            mem[ptr..][..n].to_vec()
+            // A client index array past guest memory (Windows: an access violation in the
+            // driver): nothing drawn, reported (issue 0867).
+            match crate::guest::user_bytes(mem, ptr, n) {
+                Some(b) => b.to_vec(),
+                None => return crate::guest::bad_pointer("glDrawElements", ptr),
+            }
         };
         let idx: Vec<u32> = match size {
             1 => bytes.iter().map(|&b| b as u32).collect(),
@@ -830,7 +841,21 @@ impl Front {
                                         continue;
                                     }
                                 },
-                                None => &mem[at as u32..][..es],
+                                // A client array element past guest memory reads as zeros
+                                // (issue 0867), as a host array element past its end.
+                                None => match crate::guest::user_bytes(mem, at as u32, es) {
+                                    Some(x) => x,
+                                    None => {
+                                        crate::guest::bad_pointer(
+                                            "a client vertex array",
+                                            at as u32,
+                                        );
+                                        out.extend_from_slice(
+                                            &[0; 16][..direct_f.map_or(16, |f| f.1 as usize)],
+                                        );
+                                        continue;
+                                    }
+                                },
                             };
                             match direct_f {
                                 Some(_) => out.extend_from_slice(el),

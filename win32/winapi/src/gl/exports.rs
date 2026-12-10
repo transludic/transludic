@@ -325,8 +325,12 @@ pub fn glCullFace(_ctx: &mut Context, mode: u32) {
 pub fn glFrontFace(_ctx: &mut Context, mode: u32) {
     w(|f| f.st.front_face = mode)
 }
+// Mesa: main/blend.c _mesa_AlphaFunc: a func outside GL_NEVER..GL_ALWAYS is GL_INVALID_ENUM.
 pub fn glAlphaFunc(_ctx: &mut Context, func: u32, r: f32) {
     w(|f| {
+        if !(0x0200..=0x0207).contains(&func) {
+            return f.set_error(0x0500);
+        }
         f.st.alpha_func = func;
         f.st.alpha_ref = r;
     })
@@ -803,6 +807,10 @@ pub fn glClientActiveTextureARB(_ctx: &mut Context, texture: u32) {
     })
 }
 pub fn glGenTextures(ctx: &mut Context, n: u32, textures: u32) {
+    // Mesa: main/texobj.c create_textures: n < 0 is GL_INVALID_VALUE.
+    if (n as i32) < 0 {
+        return w(|f| f.set_error(0x0501));
+    }
     let names = with(|f| f.gen_names(n as usize)).unwrap_or_default();
     for (i, k) in names.iter().enumerate() {
         ctx.memory.write::<u32>(textures + 4 * i as u32, *k);
@@ -1006,7 +1014,13 @@ pub fn glGetTexLevelParameteriv(
     pname: u32,
     params: u32,
 ) {
-    let v = with(|f| f.level_parameter(target, level, pname)).unwrap_or(0);
+    // Mesa: main/texparam.c get_tex_level_parameter: a bad level is GL_INVALID_VALUE and
+    // writes nothing.
+    let Some(v) =
+        with(|f| (!f.bad_level(level)).then(|| f.level_parameter(target, level, pname))).flatten()
+    else {
+        return;
+    };
     ctx.memory.write::<i32>(params, v);
 }
 pub fn glGetTexImage(
@@ -1036,11 +1050,13 @@ pub fn glPixelStorei(_ctx: &mut Context, pname: u32, param: u32) {
 
 // ---- Texture environment and coordinate generation.
 
+// The scalar forms pass (param, 0, 0, 0), as Mesa's (main/texenv.c _mesa_TexEnvf/i): a vector
+// pname (GL_TEXTURE_ENV_COLOR) takes param and three zeros.
 pub fn glTexEnvf(_ctx: &mut Context, target: u32, pname: u32, param: f32) {
-    w(|f| tex_env(f, target, pname, &[param]))
+    w(|f| tex_env(f, target, pname, &[param, 0., 0., 0.]))
 }
 pub fn glTexEnvi(_ctx: &mut Context, target: u32, pname: u32, param: u32) {
-    w(|f| tex_env(f, target, pname, &[param as i32 as f32]))
+    w(|f| tex_env(f, target, pname, &[param as i32 as f32, 0., 0., 0.]))
 }
 pub fn glTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     let v = f4(ctx, params);
@@ -1055,27 +1071,28 @@ pub fn glTexEnviv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     w(|f| tex_env(f, target, pname, &v))
 }
 
-fn tex_env(f: &mut Front, target: u32, pname: u32, v: &[f32]) {
+fn tex_env(f: &mut Front, target: u32, pname: u32, v: &[f32; 4]) {
     let u = f.st.active;
     let env = &mut f.st.units[u].env;
-    let i = v[0] as u32;
+    let [v0, v1, v2, v3] = *v;
+    let i = v0 as u32;
     if target == 0x8500 {
         if pname == 0x8501 {
-            env.lod_bias = v[0];
+            env.lod_bias = v0;
         }
         return;
     }
     match pname {
         0x2200 => env.mode = i,
-        0x2201 => env.color = [v[0], v[1], v[2], v[3]],
+        0x2201 => env.color = [v0, v1, v2, v3],
         0x8571 => env.combine_rgb = i,
         0x8572 => env.combine_alpha = i,
         0x8580..=0x8582 => env.src_rgb[(pname - 0x8580) as usize] = i,
         0x8588..=0x858A => env.src_alpha[(pname - 0x8588) as usize] = i,
         0x8590..=0x8592 => env.op_rgb[(pname - 0x8590) as usize] = i,
         0x8598..=0x859A => env.op_alpha[(pname - 0x8598) as usize] = i,
-        0x8573 => env.scale_rgb = v[0],
-        0x0D1C => env.scale_alpha = v[0],
+        0x8573 => env.scale_rgb = v0,
+        0x0D1C => env.scale_alpha = v0,
         _ => {}
     }
 }
@@ -1119,6 +1136,7 @@ pub fn glGenBuffersARB(ctx: &mut Context, n: u32, buffers: u32) {
 }
 pub fn glBindBufferARB(_ctx: &mut Context, target: u32, buffer: u32) {
     w(|f| {
+        f.note_bound(buffer);
         if target == 0x8893 {
             f.st.element_buffer = buffer;
         } else {
@@ -1185,6 +1203,7 @@ pub fn glIsProgramARB(_ctx: &mut Context, program: u32) -> u32 {
 }
 pub fn glBindProgramARB(_ctx: &mut Context, target: u32, program: u32) {
     w(|f| {
+        f.note_bound(program);
         if target == e::VERTEX_PROGRAM {
             f.st.vp = program;
         } else {
@@ -1369,6 +1388,10 @@ pub fn swap_buffers(ctx: &mut Context) {
     let _ = ctx;
 }
 
+/// The front end is one global: the tests that use it run one at a time.
+#[cfg(test)]
+static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// ARB_multitexture's and EXT_compiled_vertex_array's entry points against their specs and Mesa.
 #[cfg(test)]
 mod multitexture_tests {
@@ -1376,8 +1399,7 @@ mod multitexture_tests {
 
     const GL_TEXTURE0: u32 = 0x84C0;
 
-    /// The front end is one global: tests that use it run one at a time.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::TEST_SERIAL as SERIAL;
 
     fn setup() -> (std::sync::MutexGuard<'static, ()>, Context) {
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1442,5 +1464,125 @@ mod multitexture_tests {
         // No error and no state change (EXT_compiled_vertex_array; Mesa main/varray.c).
         assert_eq!(glGetError(&mut ctx), 0);
         assert_eq!(with(|f| f.st.active), Some(1));
+    }
+}
+
+/// Retro-review issue 0873: the scalar glTexEnv forms on GL_TEXTURE_ENV_COLOR take (param, 0,
+/// 0, 0) as Mesa's _mesa_TexEnvf/i (they panicked indexing a one-element slice); glAlphaFunc
+/// outside GL_NEVER..GL_ALWAYS is GL_INVALID_ENUM (Mesa _mesa_AlphaFunc) and a mip level past
+/// the last is GL_INVALID_VALUE (Mesa _mesa_legal_texture_level), not a subtraction or shift
+/// overflow.
+#[cfg(test)]
+mod retro_0873_tests {
+    use super::*;
+
+    use super::TEST_SERIAL as SERIAL;
+
+    #[test]
+    fn scalar_env_color_alpha_func_and_levels() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = crate::test_util::context();
+        let ctx = &mut ctx;
+        super::super::create(64, 64);
+        with(|f| f.error = 0);
+        glTexEnvf(ctx, 0x2300, 0x2201, 0.5);
+        assert_eq!(
+            with(|f| f.st.units[f.st.active].env.color),
+            Some([0.5, 0., 0., 0.])
+        );
+        glTexEnvi(ctx, 0x2300, 0x2201, 1);
+        assert_eq!(
+            with(|f| f.st.units[f.st.active].env.color),
+            Some([1., 0., 0., 0.])
+        );
+        assert_eq!(glGetError(ctx), 0);
+
+        let before = with(|f| f.st.alpha_func);
+        glAlphaFunc(ctx, 0, 0.5);
+        assert_eq!(glGetError(ctx), 0x0500);
+        assert_eq!(with(|f| f.st.alpha_func), before);
+        glAlphaFunc(ctx, 0x0204, 0.5); // GL_GREATER
+        assert_eq!(glGetError(ctx), 0);
+
+        glBindTexture(ctx, 0x0de1, 3);
+        glTexImage2D(ctx, 0x0de1, 40, 0x1908, 1, 1, 0, 0x1908, 0x1401, 0);
+        assert_eq!(glGetError(ctx), 0x0501);
+        glTexImage2D(
+            ctx,
+            0x0de1,
+            super::super::MAX_LEVEL + 1,
+            0x1908,
+            1,
+            1,
+            0,
+            0x1908,
+            0x1401,
+            0,
+        );
+        assert_eq!(glGetError(ctx), 0x0501);
+        glGetTexLevelParameteriv(ctx, 0x0de1, 40, 0x1000, 0x4000);
+        assert_eq!(glGetError(ctx), 0x0501);
+    }
+}
+
+/// Retro-review issues 0868 and 0872: glGen* never hands out a name the program bound itself
+/// (Mesa _mesa_HashFindFreeKeyBlock), and every wglCreateContext is a new context sharing
+/// nothing, at the same size too (its state and objects went only on a size change).
+#[cfg(test)]
+mod retro_0868_0872_tests {
+    use super::*;
+
+    use super::TEST_SERIAL as SERIAL;
+
+    #[test]
+    fn gen_skips_bound_names_and_create_resets() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = crate::test_util::context();
+        let ctx = &mut ctx;
+        super::super::create(64, 64);
+        glBindTexture(ctx, 0x0de1, 1);
+        glBindBufferARB(ctx, 0x8892, 2);
+        glBindProgramARB(ctx, e::VERTEX_PROGRAM, 3);
+        let at = 0x4000;
+        glGenTextures(ctx, 3, at);
+        let names: Vec<u32> = (0..3).map(|i| ctx.memory.read::<u32>(at + 4 * i)).collect();
+        for n in &names {
+            assert!(![0, 1, 2, 3].contains(n), "{names:?}");
+        }
+        glGenTextures(ctx, (-1i32) as u32, at);
+        assert_eq!(glGetError(ctx), 0x0501);
+
+        // Same size: a new context all the same.
+        glEnable(ctx, 0x0bc0); // GL_ALPHA_TEST
+        super::super::create(64, 64);
+        assert_eq!(
+            with(|f| (f.st.alpha_test, f.textures.len())),
+            Some((false, 0))
+        );
+        glGenTextures(ctx, 1, at);
+        assert_eq!(ctx.memory.read::<u32>(at), 1);
+    }
+}
+
+/// Retro-review issue 0867: client arrays past guest memory are reported, not sliced raw (a
+/// bad pointer panicked the host): glDrawElements draws nothing, a vertex array reads zeros.
+#[cfg(test)]
+mod retro_0867_tests {
+    use super::*;
+
+    use super::TEST_SERIAL as SERIAL;
+
+    #[test]
+    fn client_arrays_past_guest_memory() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = crate::test_util::context();
+        let ctx = &mut ctx;
+        super::super::create(64, 64);
+        let bad = 0xffff_ff00;
+        glVertexPointer(ctx, 3, 0x1406, 0, bad);
+        glEnableClientState(ctx, 0x8074); // GL_VERTEX_ARRAY
+        glDrawArrays(ctx, 0x0004, 0, 3);
+        glDrawElements(ctx, 0x0004, 3, 0x1403, bad); // GL_UNSIGNED_SHORT
+        glDisableClientState(ctx, 0x8074);
     }
 }

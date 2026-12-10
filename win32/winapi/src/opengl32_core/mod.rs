@@ -928,9 +928,13 @@ pub mod shared {
                 while unit < gcd {
                     let units = per.min(gcd - unit);
                     let (rows, to) = (units * su, units * du);
-                    let at = pixels + ((unit * su) as usize * stride) as u32;
+                    let at = pixels.wrapping_add(((unit * su) as usize * stride) as u32);
                     let len = (rows as usize - 1) * stride + w as usize * bpp;
-                    let strip = &ctx.memory[at..at + len as u32];
+                    // Rows past guest memory (Windows: an access violation in the driver):
+                    // nothing more uploaded, reported (issue 0860).
+                    let Some(strip) = crate::guest::user_bytes(&ctx.memory, at, len) else {
+                        return crate::guest::bad_pointer("glTexImage2D", at);
+                    };
                     let Some(data) = c.unpack_from(strip, w, rows, 1, format, ty, ifmt) else {
                         return warn_once(format!(
                             "texture upload at {pixels:#x}: {w}x{h} failed at row {}",
@@ -1012,9 +1016,17 @@ pub mod shared {
                                 .then(|| c.unpack_from(&buf[..len], w, rows, 1, format, ty, ifmt))
                                 .flatten(),
                             None => {
-                                let at = pixels + (y0 as usize * stride) as u32;
-                                let strip = &ctx.memory[at..at + len as u32];
-                                c.unpack_from(strip, w, rows, 1, format, ty, ifmt)
+                                let at = pixels.wrapping_add((y0 as usize * stride) as u32);
+                                // (Issue 0860: rows past guest memory are reported, not read.)
+                                match crate::guest::user_bytes(&ctx.memory, at, len) {
+                                    Some(strip) => {
+                                        c.unpack_from(strip, w, rows, 1, format, ty, ifmt)
+                                    }
+                                    None => {
+                                        crate::guest::bad_pointer("glTexSubImage2D", at);
+                                        None
+                                    }
+                                }
                             }
                         };
                         let Some(data) = data else {

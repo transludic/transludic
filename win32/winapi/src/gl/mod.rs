@@ -280,6 +280,10 @@ pub struct Front {
     buffers: HashMap<u32, Buffer>,
     programs: HashMap<u32, Prog>,
     next_name: u32,
+    /// Names the program bound without generating them (glBindTexture, glBindBufferARB,
+    /// glBindProgramARB of its own number): in use, so glGen* skips them (issue 0868; Mesa:
+    /// main/hash.c _mesa_HashFindFreeKeyBlock never returns a name in use).
+    bound_names: std::collections::HashSet<u32>,
     /// The versions glProgramStringARB hands out, unique for the front end's life: a program
     /// deleted and specified again under its name never meets its old modules.
     prog_versions: u32,
@@ -323,8 +327,9 @@ pub fn create(w: u32, h: u32) {
     let mut f = FRONT.lock().unwrap();
     match f.as_mut() {
         None => *f = Some(Front::new(w, h)),
-        Some(f) if f.size() != (w, h) => f.reset(w, h),
-        Some(_) => {}
+        // Every wglCreateContext is a new context sharing nothing (issue 0872: at the same size
+        // the old one's state and objects carried over, and each restart leaked them).
+        Some(f) => f.reset(w, h),
     }
 }
 
@@ -348,6 +353,9 @@ fn tex_json(w: u32, h: u32, d: u32, levels: u32, format: &str, usage: u32, label
         r#"{{"w":{w},"h":{h},"d":{d},"levels":{levels},"format":"{format}","dim":"2d","usage":{usage},"label":"{label}"}}"#
     )
 }
+
+/// The last mip level of a GL_MAX_TEXTURE_SIZE (4096) texture.
+pub const MAX_LEVEL: u32 = 12;
 
 impl Front {
     /// The back buffer, depth-stencil buffer and present target at w x h: (texture, view) each.
@@ -423,6 +431,7 @@ impl Front {
             buffers: HashMap::new(),
             programs: HashMap::new(),
             next_name: 1,
+            bound_names: Default::default(),
             prog_versions: 0,
             modules: HashMap::new(),
             pipelines: HashMap::new(),
@@ -442,20 +451,45 @@ impl Front {
         self.core.warn_once(m);
     }
 
+    /// A mip level past the last a GL_MAX_TEXTURE_SIZE (4096) texture has: GL_INVALID_VALUE
+    /// (Mesa: main/teximage.c _mesa_legal_texture_level, level >= MaxTextureLevels), so the
+    /// level shifts below never overflow.
+    pub fn bad_level(&mut self, level: u32) -> bool {
+        if level > MAX_LEVEL {
+            self.set_error(0x0501); // GL_INVALID_VALUE
+            return true;
+        }
+        false
+    }
+
     pub fn set_error(&mut self, e: u32) {
         if self.error == 0 {
             self.error = e;
         }
     }
 
+    /// glGen*'s names: unused ones (not an object, nor a name bound without glGen*).
     pub fn gen_names(&mut self, n: usize) -> Vec<u32> {
-        (0..n)
-            .map(|_| {
-                let k = self.next_name;
-                self.next_name += 1;
-                k
-            })
-            .collect()
+        let mut out = Vec::with_capacity(n.min(1 << 16));
+        while out.len() < n {
+            let k = self.next_name;
+            self.next_name = self.next_name.wrapping_add(1).max(1);
+            let used = self.textures.contains_key(&k)
+                || self.buffers.contains_key(&k)
+                || self.programs.contains_key(&k)
+                || self.bound_names.contains(&k);
+            if !used {
+                out.push(k);
+            }
+        }
+        out
+    }
+
+    /// A name the program binds: in use from now on (gen_names).
+    pub fn note_bound(&mut self, name: u32) {
+        if name != 0 && name >= self.next_name {
+            self.bound_names.insert(name);
+        }
     }
 
     // ---- Textures.
@@ -480,6 +514,7 @@ impl Front {
             _ => 0,
         };
         self.st.units[self.st.active].bound[slot] = name;
+        self.note_bound(name);
         if name != 0 {
             let t = self.textures.entry(name).or_insert_with(Texture::new);
             if t.target == 0 {
@@ -753,6 +788,9 @@ impl Front {
         ty: u32,
         pixels: u32,
     ) {
+        if self.bad_level(level) {
+            return;
+        }
         if w == 0 || h == 0 {
             return;
         }
@@ -787,6 +825,9 @@ impl Front {
         ty: u32,
         pixels: u32,
     ) {
+        if self.bad_level(level) {
+            return;
+        }
         let (name, face) = self.bound_name(target);
         let Some(t) = self.textures.get(&name) else {
             return;
@@ -844,6 +885,9 @@ impl Front {
         size: u32,
         data: u32,
     ) {
+        if self.bad_level(level) {
+            return;
+        }
         let (kind, conv) = match internal {
             e::DXT1_RGB | e::DXT1_RGBA => (1u8, Convert::Dxt1),
             e::DXT3 => (2, Convert::Dxt3),
@@ -912,6 +956,9 @@ impl Front {
         w: u32,
         h: u32,
     ) {
+        if self.bad_level(level) {
+            return;
+        }
         if let Some(internal) = internal {
             self.define_level(target, level, internal, Storage::Rgba8, w, h, 1, None);
             // The whole level is copied.
@@ -1422,6 +1469,7 @@ impl Front {
         (self.w, self.h) = (w, h);
         self.st = GlState::new(w, h);
         self.next_name = 1;
+        self.bound_names.clear();
         self.error = 0;
         self.prog_error = (-1, String::new());
         self.imm = None;
