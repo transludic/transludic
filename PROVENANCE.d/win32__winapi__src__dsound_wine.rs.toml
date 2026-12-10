@@ -1,0 +1,12 @@
+# win32/winapi/src/dsound_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/dsound_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["check_desc: CreateSoundBuffer's buffer-description checks (primary/secondary, format tags, consistency, channels, WAVEFORMATEXTENSIBLE)"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/dsound/dsound.c DirectSoundDevice_CreateSoundBuffer"]
+introduced_by = ["4c698de6", "a0077cf1"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "moved out of dsound.rs (was marked wine-informed; review found it a near translation)"

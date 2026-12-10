@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 use runtime::Context;
 
-use crate::{dllexport::win32flags, kernel32, stub, winmm::state};
+use crate::{dllexport::win32flags, kernel32, winmm::state};
 
 const MMSYSERR_NOERROR: u32 = 0;
 const MMSYSERR_BADDEVICEID: u32 = 2;
@@ -35,6 +35,8 @@ pub struct State {
     reset: Reset,
     /// waveOutClose: set before WOM_CLOSE, so the mixer thread reports no block after it.
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// waveOutPause/waveOutRestart: while set, the mixer thread plays no more blocks.
+    paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// waveOutGetPosition's position and format.
     position: std::sync::Arc<Position>,
 }
@@ -229,23 +231,7 @@ fn thread_proc(
     bits: u16,
     shared: Shared,
 ) {
-    // We need to notify when a queued block is done, but SDL doesn't make that easy.
-    // We keep track of how much data we have passed to SDL, then compare it against
-    // how much data SDL says is yet to be processed, and use the difference to decide
-    // whether a given block has been fully processed.
-    // total_pending is the total number of bytes that have been submitted to SDL,
-    // and is the sum of the lengths of all queued blocks.
-    let mut total_pending = 0u32;
-    struct QueuedBlock {
-        addr: u32,
-        /// The program's bytes.
-        len: u32,
-        /// The bytes handed to the stream (8-bit samples go as 16-bit: twice as many).
-        out_len: u32,
-    }
-    // The program's bytes of the blocks done (the position adds the front block's share).
-    let mut played_done = 0u32;
-    let mut queued_blocks: VecDeque<QueuedBlock> = VecDeque::new();
+    let mut blocks = Blocks::default();
     let done = |ctx: &mut Context, addr: u32| block_done(ctx, &notify, &shared.closed, addr);
 
     loop {
@@ -264,32 +250,26 @@ fn thread_proc(
                 "winmm",
                 "waveOutReset: the samples already queued to the host stream (up to 8 KB) play out"
             );
-            while let Ok(addr) = receiver.try_recv() {
-                queued_blocks.push_back(QueuedBlock {
-                    addr,
-                    len: 0,
-                    out_len: 0,
-                });
-            }
+            let mut taken = blocks.reset(stream.queued_bytes() as u32);
+            taken.extend(receiver.try_iter());
             // The caller reports them (waveOutReset), as Wine's WINMM_Reset does on its thread.
             shared
                 .reset
                 .2
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(
-                    std::mem::take(&mut queued_blocks)
-                        .into_iter()
-                        .map(|b| b.addr),
-                );
-            total_pending = stream.queued_bytes() as u32;
+                .extend(taken);
             // Wine: WINMM_Reset sets played_frames to 0.
-            played_done = 0;
             shared
                 .position
                 .played
                 .store(0, std::sync::atomic::Ordering::Release);
             did.store(want, std::sync::atomic::Ordering::Release);
+        }
+        // waveOutPause: no block is played (or done) until waveOutRestart.
+        if shared.paused.load(std::sync::atomic::Ordering::Acquire) {
+            crate::gil::sleep(20);
+            continue;
         }
         while stream.queued_bytes() < 8 << 10 {
             // The device was closed or reopened (the sender gone): this stream is done. The
@@ -361,42 +341,88 @@ fn thread_proc(
             } else {
                 stream.put_data(buf);
             }
-            total_pending = total_pending.wrapping_add(out_len);
-            queued_blocks.push_back(QueuedBlock {
-                addr,
-                len: block_len,
-                out_len,
-            });
+            blocks.push(addr, block_len, out_len);
         }
 
-        // Every block the stream has consumed is done, in order (8-bit blocks were counted in
-        // the program's bytes against the stream's 16-bit ones, and finished at half time); the
-        // position is the blocks done plus the share of the next one played.
-        let queued_bytes = stream.queued_bytes() as u32;
-        let mut partial = 0u32;
-        while let Some(&QueuedBlock { addr, len, out_len }) = queued_blocks.front() {
-            let consumed = total_pending.saturating_sub(queued_bytes);
-            if consumed >= out_len {
-                total_pending = total_pending.saturating_sub(out_len);
-                played_done = played_done.wrapping_add(len);
-                queued_blocks.pop_front();
-                done(ctx, addr);
-            } else {
-                partial = if out_len == len {
-                    consumed
-                } else {
-                    consumed >> 1
-                };
-                break;
-            }
+        let (finished, played) = blocks.retire(stream.queued_bytes() as u32);
+        for addr in finished {
+            done(ctx, addr);
         }
-        shared.position.played.store(
-            played_done.wrapping_add(partial),
-            std::sync::atomic::Ordering::Release,
-        );
+        shared
+            .position
+            .played
+            .store(played, std::sync::atomic::Ordering::Release);
 
         // (With the turn handed over, as Sleep does.)
         crate::gil::sleep(50);
+    }
+}
+
+/// The mixer thread's blocks handed to the host stream, oldest first. The stream says only how
+/// many bytes it still holds, so a block is done once the bytes taken from the stream since it
+/// was queued (its own and those before it) have played. 8-bit blocks go to the stream as 16-bit
+/// (twice the bytes), so each block counts its program bytes and its stream bytes apart (issue
+/// 0785). After a waveOutReset the bytes already in the stream play out first: they are a
+/// leading entry with no block, so a block written after the reset isn't credited with them
+/// (issue 0941).
+#[derive(Default)]
+struct Blocks {
+    /// (header address, 0 for the leftover after a reset; program bytes; stream bytes).
+    queued: VecDeque<(u32, u32, u32)>,
+    /// The stream bytes of everything in `queued`.
+    pending: u32,
+    /// The program bytes of the blocks done since the open or reset.
+    played: u32,
+}
+
+impl Blocks {
+    fn push(&mut self, addr: u32, len: u32, out_len: u32) {
+        self.pending = self.pending.wrapping_add(out_len);
+        self.queued.push_back((addr, len, out_len));
+    }
+
+    /// A reset: the blocks queued (to report done), and the `left` stream bytes still to play
+    /// counted ahead of anything written next.
+    fn reset(&mut self, left: u32) -> Vec<u32> {
+        let taken = std::mem::take(&mut self.queued)
+            .into_iter()
+            .filter(|b| b.0 != 0)
+            .map(|b| b.0)
+            .collect();
+        self.played = 0;
+        self.pending = left;
+        if left != 0 {
+            self.queued.push_back((0, 0, left));
+        }
+        taken
+    }
+
+    /// With `in_stream` bytes still in the stream: the blocks now done, in order, and the
+    /// position (program bytes of the blocks done, plus the share of the next one played).
+    fn retire(&mut self, in_stream: u32) -> (Vec<u32>, u32) {
+        let mut finished = Vec::new();
+        let mut partial = 0u32;
+        while let Some(&(addr, len, out_len)) = self.queued.front() {
+            let consumed = self.pending.saturating_sub(in_stream);
+            if consumed >= out_len {
+                self.pending = self.pending.saturating_sub(out_len);
+                self.played = self.played.wrapping_add(len);
+                self.queued.pop_front();
+                if addr != 0 {
+                    finished.push(addr);
+                }
+            } else {
+                if addr != 0 {
+                    partial = if out_len == len {
+                        consumed
+                    } else {
+                        consumed >> 1
+                    };
+                }
+                break;
+            }
+        }
+        (finished, self.played.wrapping_add(partial))
     }
 }
 
@@ -473,6 +499,7 @@ pub fn waveOutOpen(
         volume: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
         reset: std::sync::Arc::default(),
         closed: std::sync::Arc::default(),
+        paused: std::sync::Arc::default(),
         channels: fmt.nChannels,
         position: std::sync::Arc::new(Position {
             played: Default::default(),
@@ -481,6 +508,11 @@ pub fn waveOutOpen(
             block_align: u32::from(fmt.nBlockAlign),
         }),
     };
+    // A device opened again without waveOutClose: the old mixer thread stops (its sender goes
+    // too, but a paused thread doesn't wait on it).
+    if let Some(old) = state().wave.as_ref() {
+        old.closed.store(true, std::sync::atomic::Ordering::Release);
+    }
     state().wave = Some(State {
         sender,
         notify,
@@ -488,6 +520,7 @@ pub fn waveOutOpen(
         volume: shared.volume.clone(),
         reset: shared.reset.clone(),
         closed: shared.closed.clone(),
+        paused: shared.paused.clone(),
         position: shared.position.clone(),
     });
 
@@ -511,13 +544,16 @@ pub fn waveOutReset(ctx: &mut Context, hwo: u32) -> u32 {
         return MMSYSERR_INVALHANDLE;
     }
     drain_reset_blocks(ctx);
-    let Some((reset, notify, closed)) = state()
+    let Some((reset, notify, closed, paused)) = state()
         .wave
         .as_ref()
-        .map(|w| (w.reset.clone(), w.notify, w.closed.clone()))
+        .map(|w| (w.reset.clone(), w.notify, w.closed.clone(), w.paused.clone()))
     else {
         return MMSYSERR_INVALHANDLE;
     };
+    // Wine: WINMM_Reset stops the device; the next waveOutWrite starts it again, so a pause
+    // doesn't outlive a reset.
+    paused.store(false, std::sync::atomic::Ordering::Release);
     let want = reset
         .0
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -547,6 +583,15 @@ pub fn waveOutReset(ctx: &mut Context, hwo: u32) -> u32 {
     MMSYSERR_NOERROR
 }
 
+/// waveOutPause: playback stops where it is (blocks written meanwhile wait, not done) until
+/// waveOutRestart; MMSYSERR_INVALHANDLE unless `hwo` is the open device.
+// Wine: dlls/winmm/waveform.c waveOutPause -> WINMM_Pause (the stream stopped, device->stopped)
+// provenance: wine-informed dlls/winmm/waveform.c waveOutPause
+#[win32_derive::dllexport]
+pub fn waveOutPause(_ctx: &mut Context, hwo: u32) -> u32 {
+    set_paused(hwo, true)
+}
+
 /// Report the blocks a waveOutReset took back that it didn't report itself (it gave up waiting
 /// for the mixer thread): WHDR_DONE and WOM_DONE, in order, on this thread, as the reset would
 /// have. Issue 0782: left parked, they stayed WHDR_INQUEUE.
@@ -569,14 +614,49 @@ fn drain_reset_blocks(ctx: &mut Context) {
     }
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn waveOutPause(_ctx: &mut Context, _hwo: u32) -> u32 {
-    stub!(MMSYSERR_NOERROR)
+/// waveOutRestart: playback goes on after waveOutPause (nothing happens if it wasn't paused);
+/// MMSYSERR_INVALHANDLE unless `hwo` is the open device.
+// Wine: dlls/winmm/waveform.c waveOutRestart -> WINMM_Restart (the stream started if stopped)
+// provenance: wine-informed dlls/winmm/waveform.c waveOutRestart
+#[win32_derive::dllexport]
+pub fn waveOutRestart(_ctx: &mut Context, hwo: u32) -> u32 {
+    set_paused(hwo, false)
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn waveOutRestart(_ctx: &mut Context, _hwo: u32) -> u32 {
-    stub!(MMSYSERR_NOERROR)
+/// An open device, as waveOutOpen leaves it but without the mixer thread (for tests); its pause
+/// flag.
+#[cfg(test)]
+pub(crate) fn open_for_test() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let (sender, _receiver) = std::sync::mpsc::channel::<u32>();
+    let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    state().wave = Some(State {
+        sender,
+        notify: Notify::None,
+        device: 0,
+        volume: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+        reset: std::sync::Arc::default(),
+        closed: std::sync::Arc::default(),
+        paused: paused.clone(),
+        position: std::sync::Arc::default(),
+    });
+    paused
+}
+
+fn set_paused(hwo: u32, paused: bool) -> u32 {
+    if !open_device(hwo) {
+        return MMSYSERR_INVALHANDLE;
+    }
+    let Some(w) = state().wave.as_ref().map(|w| w.paused.clone()) else {
+        return MMSYSERR_INVALHANDLE;
+    };
+    if paused {
+        crate::faked::faked!(
+            "winmm",
+            "waveOutPause: the samples already queued to the host stream (up to 8 KB) play out"
+        );
+    }
+    w.store(paused, std::sync::atomic::Ordering::Release);
+    MMSYSERR_NOERROR
 }
 
 /// waveOutSetVolume: the device's left (low word) and right (high word) volume, applied to
@@ -666,6 +746,7 @@ fn block_done(
 /// What waveOutOpen shares with its mixer thread.
 struct Shared {
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     volume: std::sync::Arc<std::sync::atomic::AtomicU32>,
     reset: Reset,
     channels: u16,
@@ -796,9 +877,17 @@ pub fn waveOutUnprepareHeader(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) 
 pub fn waveOutWrite(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) -> u32 {
     const WAVERR_STILLPLAYING: u32 = 33;
     const WAVERR_UNPREPARED: u32 = 34;
-    // The header size as waveOutPrepareHeader checks it (Wine reads the header unchecked).
-    if pwh == 0 || cbwh < std::mem::size_of::<WAVEHDR>() as u32 {
-        return MMSYSERR_INVALPARAM;
+    // The handle first; the size isn't checked, as Wine's (issue 0943: a short size was
+    // refused and the header read before the handle was checked).
+    if !open_device(hwo) {
+        return MMSYSERR_INVALHANDLE;
+    }
+    if cbwh < std::mem::size_of::<WAVEHDR>() as u32 {
+        crate::faked::faked!(
+            kind: "flag",
+            "winmm",
+            "waveOutWrite: a uSize short of a WAVEHDR is ignored (as Wine)"
+        );
     }
     // The mixer thread reads the header later: a bad pointer fails here (Wine faults reading
     // it: guest::bad_pointer, MMSYSERR_INVALPARAM).
@@ -806,9 +895,6 @@ pub fn waveOutWrite(ctx: &mut Context, hwo: u32, pwh: u32, cbwh: u32) -> u32 {
         crate::guest::bad_pointer("waveOutWrite", pwh);
         return MMSYSERR_INVALPARAM;
     };
-    if !open_device(hwo) {
-        return MMSYSERR_INVALHANDLE;
-    }
     drain_reset_blocks(ctx);
     let flags = header.dwFlags.bits();
     if header.lpData == 0 || flags & WHDR::PREPARED.bits() == 0 {
@@ -866,8 +952,12 @@ pub fn waveOutGetPosition(ctx: &mut Context, hwo: u32, pmmt: u32, cbmmt: u32) ->
     let (kind, value) = if kind == TIME_SAMPLES {
         (TIME_SAMPLES, frames)
     } else {
-        let cb = u64::from(frames).saturating_mul(u64::from(pos.bytes_per_sec));
-        let cb = cb.checked_div(u64::from(pos.sample_rate)).unwrap_or(0) as u32;
+        // MulDiv: rounded to the nearest (issue 0945: it was truncated).
+        let rate = u64::from(pos.sample_rate);
+        let cb = u64::from(frames)
+            .saturating_mul(u64::from(pos.bytes_per_sec))
+            .saturating_add(rate >> 1);
+        let cb = cb.checked_div(rate).unwrap_or(0) as u32;
         (TIME_BYTES, cb)
     };
     let _ = crate::Ptr::<u32>::new(pmmt).write(&mut ctx.memory, kind);
@@ -1012,7 +1102,8 @@ mod tests {
                 MMSYSERR_INVALPARAM
             );
             assert_eq!(waveOutWrite(&mut ctx, 1, 0x3000, 32), MMSYSERR_INVALHANDLE);
-            assert_eq!(waveOutWrite(&mut ctx, 1, 0x3000, 4), MMSYSERR_INVALPARAM);
+            // No device: the handle is checked first, whatever the size (issue 0943).
+            assert_eq!(waveOutWrite(&mut ctx, 1, 0x3000, 4), MMSYSERR_INVALHANDLE);
             assert_eq!(
                 waveOutPrepareHeader(&mut ctx, 1, 0, 32),
                 MMSYSERR_INVALPARAM
@@ -1078,6 +1169,7 @@ mod handle_tests {
                 volume: volume.clone(),
                 reset: std::sync::Arc::default(),
                 closed: std::sync::Arc::default(),
+                paused: std::sync::Arc::default(),
                 position: std::sync::Arc::default(),
             });
             assert_eq!(waveOutGetID(ctx, HWO, id), MMSYSERR_NOERROR);
@@ -1119,6 +1211,7 @@ mod handle_tests {
                     volume: std::sync::Arc::default(),
                     reset: std::sync::Arc::default(),
                     closed: closed.clone(),
+                    paused: Default::default(),
                     position: std::sync::Arc::default(),
                 });
                 assert_eq!(waveOutClose(ctx, HWO), MMSYSERR_NOERROR);
@@ -1164,6 +1257,7 @@ mod handle_tests {
                 volume: std::sync::Arc::default(),
                 reset: reset.clone(),
                 closed: std::sync::Arc::default(),
+                paused: Default::default(),
                 position: std::sync::Arc::default(),
             });
             assert_eq!(waveOutReset(ctx, HWO), MMSYSERR_NOERROR);
@@ -1200,6 +1294,7 @@ mod handle_tests {
                     volume: std::sync::Arc::default(),
                     reset: reset.clone(),
                     closed: std::sync::Arc::default(),
+                    paused: Default::default(),
                     position: std::sync::Arc::default(),
                 });
                 assert_eq!(waveOutClose(ctx, HWO), MMSYSERR_NOERROR);
@@ -1242,3 +1337,7 @@ mod handle_tests {
 #[cfg(test)]
 #[path = "wave_flags_tests.rs"]
 mod wave_flags_tests;
+
+#[cfg(test)]
+#[path = "blocks_tests.rs"]
+mod blocks_tests;

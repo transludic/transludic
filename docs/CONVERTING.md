@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Converting a game you own into a browser build
 
-Utsushi translates a game's original x86 program into Rust, builds that into WebAssembly, and runs
+Transludic translates a game's original x86 program into Rust, builds that into WebAssembly, and runs
 it in a web page with the game's own data files. This page shows how to do that on your own machine,
 for a game you own, from a clone of this repository. The result is a folder of static files that you
 serve on your own computer and play in your browser.
@@ -9,7 +9,7 @@ serve on your own computer and play in your browser.
 **For personal use only.**
 - Convert only copies you own. They must be DRM-free: an installer or archive with no copy
   protection, such as GOG's offline installers, or freeware and shareware releases.
-- Utsushi does not remove or work around copy protection, and recipes for protected releases are
+- Transludic does not remove or work around copy protection, and recipes for protected releases are
   not accepted.
 - The output folder holds the game's own files, and they stay under the game's licence. Keep the
   folder for yourself. Do not host commercial game data publicly.
@@ -44,8 +44,8 @@ and how to translate the program. A recipe is either **tested**, meaning it was 
 fresh clone and played into the first level, or **untested**.
 
 ```sh
-git clone https://github.com/utsushiapp/utsushi
-cd utsushi
+git clone https://github.com/transludic/transludic
+cd transludic
 python3 convert/convert.py duke3d-shareware ~/Downloads/3dduke13.zip
 ```
 
@@ -140,12 +140,12 @@ licence note above before putting it anywhere other people can reach.
 | `convert/ci/` | a GitHub Actions workflow for `convert/check.sh`, not enabled (`convert/ci/NOTE.md`) |
 | `recipes/<id>/` | one game's recipe: data only |
 
-Settings are read as `UTSUSHI_<NAME>`, with `THESEUS_<NAME>`, the project's earlier name, as a
-fallback. The driver's own settings are `UTSUSHI_WORK`, the work directory, and `UTSUSHI_FONTS`, a
-folder of `.ttf` fonts a Windows program sees in `C:\windows\Fonts`. Wine's fonts (LGPL) and
-Liberation (OFL) are the usual choice. `CARGO_TARGET_DIR` works as it does for cargo.
+Settings are read as `UTSUSHI_<NAME>`, with `THESEUS_<NAME>` as a fallback (both are earlier names
+of the project; the settings keep them for now). The driver's own settings are `UTSUSHI_WORK`, the
+work directory, and `UTSUSHI_FONTS`, a folder of `.ttf` fonts a Windows program sees in
+`C:\windows\Fonts`. Wine's fonts (LGPL) and Liberation (OFL) are the usual choice. `CARGO_TARGET_DIR` works as it does for cargo.
 
-A container image, `ghcr.io/utsushiapp/utsushi-convert`, is planned. It will wrap `convert.py` with
+A container image, `ghcr.io/transludic/transludic-convert`, is planned. It will wrap `convert.py` with
 the tools above preinstalled, so the commands stay the same.
 
 ### Per-game code

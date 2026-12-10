@@ -1,12 +1,9 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // async_out_of_range_is_zero restates Wine's test data (found by the provenance review, issue 628
-// follow-up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// follow-up); the rest is this project's.
 // Wine 12.0-rc1 dlls/user32/tests/input.c:
 //   Copyright 2003 Rein Klazes
 //   Copyright 2019 Remi Bernon for CodeWeavers
-// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
-// General Public License, version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Global input state.
 //!
 //! There is one source of input events — the host message pump in message.rs —
@@ -513,6 +510,11 @@ impl Input {
         self.msg_keys[vkey as usize]
     }
 
+    /// SetKeyboardState: the states as the program gives them.
+    pub fn set_msg_keys(&mut self, keys: [u8; 256]) {
+        self.msg_keys = keys;
+    }
+
     /// The app took a message from the queue: a key message brings msg_keys up to it, and a
     /// mouse message (its MK_ flags) the mouse buttons'.
     pub fn retrieved(&mut self, message: u32, w_param: u32, l_param: u32) {
@@ -989,10 +991,12 @@ pub fn ToAscii(
     }
 }
 
+/// Wine: dlls/win32u/input.c NtUserGetKeyState: the key's state byte masked to 0x81 and sign
+/// extended, so a key that is down is 0xff80 (| 1 when toggled).
 #[win32_derive::dllexport]
 pub fn GetKeyState(_ctx: &mut Context, nVirtKey: u32) -> i16 {
     let state = state().input.borrow().msg_key_state(nVirtKey as u8);
-    ((state as i16) << 8) | (state & KEY_TOGGLED) as i16
+    (state & (KEY_DOWN | KEY_TOGGLED)) as i8 as i16
 }
 
 /// The physical state of a key: 0x8000 down, 0x0001 pressed since the last call for it, with a
@@ -1011,12 +1015,29 @@ pub fn GetAsyncKeyState(_ctx: &mut Context, vKey: u32) -> i16 {
 
 /// The key states as of the last key message the program took, as GetKeyState reports
 /// them (not the physical states, which GetAsyncKeyState reports).
+// Wine: dlls/win32u/input.c NtUserGetKeyboardState (each byte masked to 0x81).
 #[win32_derive::dllexport]
 pub fn GetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
     let input = state().input.borrow();
     for vkey in 0..256u32 {
-        ctx.memory[lpKeyState + vkey] = input.msg_key_state(vkey as u8);
+        ctx.memory[lpKeyState + vkey] = input.msg_key_state(vkey as u8) & (KEY_DOWN | KEY_TOGGLED);
     }
+    true
+}
+
+/// Replaces the key states GetKeyState and GetKeyboardState report (not the physical ones).
+/// Wine: dlls/win32u/input.c NtUserSetKeyboardState (server/queue.c set_key_state copies the 256
+/// bytes into the thread's input state; there is one input state here).
+#[win32_derive::dllexport]
+pub fn SetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
+    let Some(bytes) = crate::guest::user_bytes(&ctx.memory, lpKeyState, 256) else {
+        crate::guest::bad_pointer("SetKeyboardState", lpKeyState);
+        return false;
+    };
+    let Ok(keys) = <[u8; 256]>::try_from(bytes) else {
+        return false;
+    };
+    state().input.borrow_mut().set_msg_keys(keys);
     true
 }
 
@@ -1558,7 +1579,7 @@ mod tests {
         assert_eq!(latch.read(&input, late)[0x1e], 0);
     }
 
-    // provenance: wine-data dlls/user32/tests/input.c test_get_async_key_state (lines 3603-3604) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+    // provenance: wine-data dlls/user32/tests/input.c test_get_async_key_state (lines 3603-3604) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Wine's user32 test_get_async_key_state: a key outside 0..255 (1000000, -1000000) is 0.
     #[test]
     fn async_out_of_range_is_zero() {

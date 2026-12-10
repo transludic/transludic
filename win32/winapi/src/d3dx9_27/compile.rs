@@ -8,7 +8,7 @@
 //!
 //! - **The key holds what the game asked for.** Wine's d3dx9 adds
 //!   D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY to a compile's flags for D3DX_SDK_VERSION <= 36
-//!   (d3dx9_27, 29, 30, 31) and not for d3dx9_41 (winapi::DLL_ALIASES), and vkd3d reads the
+//!   (d3dx9_27, 29, 30, 31, 34, 35) and not for d3dx9_41 (winapi::DLL_ALIASES), and vkd3d reads the
 //!   version too; the key takes the flags as passed, so the store's compile (made under the
 //!   DLL the game loaded, by the capture) is the one the game would get.
 //! - **A miss** is Wine's answer to a compile that fails: E_FAIL from the compiler, with an
@@ -43,8 +43,11 @@ pub(super) fn compile_failed(
         let msg = format!(
             "{api}: no precompiled {ext} for {key} in the shader store (theseus has no HLSL compiler)\n\0"
         );
-        let b = new_buffer(ctx, msg.as_bytes());
-        ctx.memory.write::<u32>(errors, b);
+        // No heap for the message: no message (said in the log), the E_FAIL stands.
+        match new_buffer(ctx, msg.as_bytes()) {
+            Ok(b) => ctx.memory.write::<u32>(errors, b),
+            Err(_) => log::warn!("d3dx: {api}: no heap for the error message buffer"),
+        }
     }
     E_FAIL
 }
@@ -126,7 +129,10 @@ fn compile_shader(
         "d3dx: {api} {fun} {prof} {key}: {} bytes from the store",
         blob.len()
     );
-    let buf = new_buffer(ctx, &blob);
+    let buf = match new_buffer(ctx, &blob) {
+        Ok(b) => b,
+        Err(hr) => return hr,
+    };
     let mut hr = S_OK;
     if constant_table != 0 {
         // Wine: D3DXGetShaderConstantTable of the compiled shader; on failure the shader goes.
@@ -240,7 +246,10 @@ fn preprocess(
     // Wine: libs/vkd3d vkd3d_utils_main.c D3DPreprocessVKD3D: the size counts the terminator.
     text.push(0);
     if shader != 0 {
-        let b = new_buffer(ctx, &text);
+        let b = match new_buffer(ctx, &text) {
+            Ok(b) => b,
+            Err(hr) => return hr,
+        };
         ctx.memory.write::<u32>(shader, b);
     }
     S_OK

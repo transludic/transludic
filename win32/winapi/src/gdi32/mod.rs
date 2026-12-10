@@ -18,6 +18,10 @@ mod object;
 pub use object::*;
 mod pixelformat;
 pub use pixelformat::*;
+mod print;
+pub use print::*;
+mod dibits;
+pub use dibits::*;
 
 pub type HGDIOBJ = HANDLE;
 pub type HBRUSH = HGDIOBJ;
@@ -92,3 +96,5 @@ mod palette;
 pub use palette::*;
 mod stretch_wine;
 pub use stretch_wine::*;
+#[cfg(test)]
+mod font_language_tests;

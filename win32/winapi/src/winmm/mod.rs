@@ -3,6 +3,8 @@ use std::sync::{Mutex, MutexGuard};
 mod time;
 pub use time::*;
 mod wave;
+#[cfg(test)]
+mod pause_tests;
 pub use wave::*;
 mod misc;
 pub use misc::*;
@@ -35,3 +37,7 @@ mod mmio_wine;
 pub use mmio_wine::*;
 mod nodev;
 pub use nodev::*;
+
+#[cfg(test)]
+#[path = "period_tests.rs"]
+mod period_tests;

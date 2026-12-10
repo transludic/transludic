@@ -328,70 +328,13 @@ impl Out<'_> {
     }
 }
 
-/// The time zone's standard (`dst` false) or daylight name as Microsoft's runtimes give it: TZ
-/// ("tzn[+|-]hh[:mm[:ss]][dzn]") read once, at the first use; the first three characters are
-/// the standard name, and after the offset up to three more the daylight one (empty when there
-/// are none). With no TZ, the system's names (GetTimeZoneInformation), as Wine has them.
+/// The time zone's standard (`dst` false) or daylight name as Microsoft's runtimes give it:
+/// what the first _tzset set (tz::tzset; TZ's names take three characters), read once.
 // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 _tzset and %Z (observed)
 fn ms_tzname(ctx: &mut Context, dst: bool) -> Vec<u8> {
-    let cached = super::state().ms_tzname.clone();
-    let names = match cached {
-        Some(n) => n,
-        None => {
-            let tz_name = super::static_str(ctx, "TZ");
-            let tz = super::getenv(ctx, tz_name);
-            let tz = if tz == 0 {
-                Vec::new()
-            } else {
-                ctx.memory.read_cstr(tz).to_vec()
-            };
-            let n = if tz.is_empty() {
-                [
-                    super::strftime::tzname(ctx, false),
-                    super::strftime::tzname(ctx, true),
-                ]
-            } else {
-                tz_names(&tz)
-            };
-            super::state().ms_tzname = Some(n.clone());
-            n
-        }
-    };
-    let [std, dl] = names;
+    super::tz::tz_init(ctx);
+    let [std, dl] = super::state().ms_tzname.clone().unwrap_or_default();
     if dst { dl } else { std }
-}
-
-/// TZ's two names, Microsoft's way: "XY-1:30:15QRS" is "XY-" and "QRS", "ABCD+05DEFG" is "ABC"
-/// and "D+0".
-fn tz_names(tz: &[u8]) -> [Vec<u8>; 2] {
-    let std = tz.get(..3).unwrap_or(tz).to_vec();
-    if tz.len() < 3 {
-        // Microsoft's _tzset reads on past the terminator here.
-        crate::faked::faked!(
-            kind: "differs",
-            "msvcrt",
-            "TZ shorter than three characters: no daylight name (Microsoft reads past its end)"
-        );
-        return [std, Vec::new()];
-    }
-    let mut p = 3;
-    if matches!(tz.get(p), Some(b'+' | b'-')) {
-        p = p.saturating_add(1);
-    }
-    let digits = |p: &mut usize| {
-        while tz.get(*p).is_some_and(u8::is_ascii_digit) {
-            *p = p.saturating_add(1);
-        }
-    };
-    digits(&mut p);
-    for _ in 0..2 {
-        if tz.get(p) == Some(&b':') {
-            p = p.saturating_add(1);
-            digits(&mut p);
-        }
-    }
-    let rest = tz.get(p..).unwrap_or(&[]);
-    [std, rest.get(..3).unwrap_or(rest).to_vec()]
 }
 
 /// strftime in msvcrt.dll and msvcr71, or None for the Wine port: a NULL argument (Microsoft's
@@ -476,7 +419,14 @@ fn strftime_ms(
     Some(0)
 }
 
-fn strftime_any(ctx: &mut Context, str: u32, max: u32, format: u32, tm: u32, td: u32) -> u32 {
+pub(super) fn strftime_any(
+    ctx: &mut Context,
+    str: u32,
+    max: u32,
+    format: u32,
+    tm: u32,
+    td: u32,
+) -> u32 {
     if super::ms::ms_crt() {
         if let Some(n) = strftime_ms(ctx, str, max, format, tm, td) {
             return n;

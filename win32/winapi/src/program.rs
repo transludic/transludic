@@ -60,6 +60,18 @@ fn stem(name: &str) -> String {
     }
 }
 
+/// Tests: make `mods` the program's modules, none loaded yet.
+#[cfg(test)]
+pub(crate) fn set_modules_for_tests(mods: &[&'static ModuleData]) {
+    *MODULES.lock().unwrap() = mods
+        .iter()
+        .map(|&data| Module {
+            data,
+            state: InitState::NotLoaded,
+        })
+        .collect();
+}
+
 /// The translated module with this file name, if the program has one; else a DLL with this stem
 /// (a name with a dot of its own, as tc's stems may have).
 pub fn find_by_name(name: &str) -> Option<&'static ModuleData> {
@@ -577,6 +589,13 @@ pub fn run(
                 log::info!("THESEUS_EXIT_AFTER: exiting");
                 std::process::exit(0);
             });
+        }
+        // THESEUS_EXIT_AFTER_FRAMES=<n>: exit normally once n frames have been presented (dump_frame
+        // checks it), e.g. pe_smoke's Halo gate instead of running to its time cap.
+        if let Some(n) = crate::user32::script::parse_exit_after_frames(
+            envvar::var("THESEUS_EXIT_AFTER_FRAMES").ok().as_deref(),
+        ) {
+            crate::user32::script::EXIT_AFTER_FRAMES.store(n, std::sync::atomic::Ordering::Relaxed);
         }
     }
 

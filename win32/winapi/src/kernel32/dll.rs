@@ -9,7 +9,7 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
-use crate::{Ptr, kernel32::lock, stub};
+use crate::{Ptr, kernel32::lock};
 
 pub type HMODULE = u32;
 
@@ -141,7 +141,7 @@ pub fn lookup_export(dll: &str, func: &str) -> Option<u32> {
 /// DLL), its file in the system directory, where Windows keeps its own DLLs.
 // Wine: dlls/kernelbase/loader.c GetModuleFileNameW (the loader's path of the module; builtins
 // are in system32)
-fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, str>> {
+pub(super) fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, str>> {
     let base = if hModule == 0 {
         lock().image_base
     } else {
@@ -187,7 +187,7 @@ pub fn GetModuleFileNameA(
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
         crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
-        return stub!(0);
+        return 0;
     };
     let (out, ret) = copy_module_path(path.as_bytes(), nSize);
     for (i, b) in out.iter().enumerate() {
@@ -207,7 +207,7 @@ pub fn GetModuleFileNameW(
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
         crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
-        return stub!(0);
+        return 0;
     };
     let units: Vec<u16> = path.encode_utf16().collect();
     let (out, ret) = copy_module_path(&units, nSize);
@@ -479,11 +479,72 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         } else {
             ERROR_MOD_NOT_FOUND
         });
-        warn_once(format!(
-            "GetProcAddress({hModule:#x}, {name}): not supported, returning null"
-        ));
+        match dll.as_deref() {
+            // A builtin module without the export: a soft faked site ("missing-export": never
+            // a strict-mode failure, as the CRT's FlsAlloc probe and GL loaders' probes expect
+            // NULL and go on), made once per name per process, so a name probed every frame
+            // makes one site and one telemetry report.
+            // A REFUSED_PROCS name in its own module has its own static site instead.
+            Some(module) => {
+                if !note_refused(module, &name) && first_miss(module, &name) {
+                    crate::faked::hit_dyn(
+                        "missing-export",
+                        "kernel32",
+                        &format!("GetProcAddress({module}, {name}): no such builtin export, NULL"),
+                    );
+                }
+            }
+            None => warn_once(format!(
+                "GetProcAddress({hModule:#x}, {name}): not a module, returning null"
+            )),
+        }
     }
     addr
+}
+
+/// GetProcAddress names refused on purpose where a layout has no dynamic exports for their DLL:
+/// the DirectDraw and DirectInput factories that Deus Ex's WinDrv and Hitman's binkw32 look up
+/// and do without when the answer is NULL (their layouts give those games ddraw and dinput only
+/// as imports, which a dynamic export would change). The answer is NULL with
+/// ERROR_PROC_NOT_FOUND, logged as faked. tools/import_gate.py reads this list: a name here
+/// that a #[test] names is a tested refusal, not a missing function.
+pub const REFUSED_PROCS: &[&str] = &[
+    "DirectDrawCreate",
+    "DirectDrawEnumerateA",
+    "DirectInputCreateA",
+];
+
+/// Log a lookup of a REFUSED_PROCS name in its own builtin module (ddraw's DirectDraw
+/// factories, dinput's DirectInputCreateA) that found nothing: one soft site per name
+/// ("missing-export": the program checks for NULL and goes on, so strict mode doesn't fail
+/// it): every lookup is counted on that site, the first one logged. Returns whether the lookup
+/// was such a refusal (GetProcAddress's generic missing-export site is skipped then). A guest PE module, a handle that isn't a module, or
+/// another module asking for these names isn't this refusal.
+pub fn note_refused(module: &str, name: &str) -> bool {
+    if !REFUSED_PROCS.contains(&name) {
+        return false;
+    }
+    let module = module.to_ascii_lowercase();
+    let module = module.strip_suffix(".dll").unwrap_or(&module);
+    match (module, name) {
+        ("ddraw", "DirectDrawCreate") => crate::faked::faked!(
+            kind: "missing-export",
+            "kernel32",
+            "GetProcAddress(ddraw, DirectDrawCreate) where the layout has no dynamic ddraw exports: NULL (the program does without it)"
+        ),
+        ("ddraw", "DirectDrawEnumerateA") => crate::faked::faked!(
+            kind: "missing-export",
+            "kernel32",
+            "GetProcAddress(ddraw, DirectDrawEnumerateA) where the layout has no dynamic ddraw exports: NULL (the program does without it)"
+        ),
+        ("dinput", "DirectInputCreateA") => crate::faked::faked!(
+            kind: "missing-export",
+            "kernel32",
+            "GetProcAddress(dinput, DirectInputCreateA) where the layout has no dynamic dinput exports: NULL (the program does without it)"
+        ),
+        _ => return false,
+    }
+    true
 }
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -551,6 +612,73 @@ mod lookup_tests {
                 assert_eq!(super::super::last_error(), ERROR_MOD_NOT_FOUND);
                 assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(0)), 0);
                 assert_eq!(super::super::last_error(), ERROR_INVALID_PARAMETER);
+            },
+        );
+    }
+
+    /// The REFUSED_PROCS refusals: GetProcAddress of DirectDrawCreate and DirectDrawEnumerateA
+    /// in the builtin ddraw module, and DirectInputCreateA in dinput, with no dynamic exports
+    /// there, is NULL with ERROR_PROC_NOT_FOUND (Wine's testGetProcAddress_Wrong for a missing
+    /// name). Each name is its own soft site ("missing-export": strict mode doesn't fail it),
+    /// logged once however often it is looked up; the same names asked of the exe, of another
+    /// module or of a handle that isn't a module are no such refusal.
+    #[test]
+    fn refused_procs_are_null_and_logged() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::refused_procs_are_null_and_logged"),
+            || {
+                let mut ctx = crate::test_util::context();
+                ctx.memory = runtime::Memory::leak_new(0x3_0000);
+                ctx.memory.null_page = false;
+                crate::kernel32::init_state(0x40_0000, 0..0);
+                let (ddraw, dinput, dsound) = {
+                    let mut k = lock();
+                    k.dlls.register_module("ddraw");
+                    k.dlls.register_module("dinput");
+                    k.dlls.register_module("dsound");
+                    (
+                        k.dlls.load_library("ddraw.dll"),
+                        k.dlls.load_library("dinput.dll"),
+                        k.dlls.load_library("dsound.dll"),
+                    )
+                };
+                assert!(ddraw != 0 && dinput != 0 && dsound != 0);
+                let site = |name: &str| {
+                    crate::faked::snapshot()
+                        .into_iter()
+                        .find(|(_, area, what, _)| {
+                            // The refusal's own site, not the generic missing-export one main logs
+                            // for any builtin module's miss (dsound's here).
+                            *area == "kernel32"
+                                && what.starts_with("GetProcAddress(")
+                                && what.contains(&format!(", {name}) where the layout"))
+                        })
+                };
+                let cases = [
+                    (ddraw, "DirectDrawCreate"),
+                    (ddraw, "DirectDrawEnumerateA"),
+                    (dinput, "DirectInputCreateA"),
+                ];
+                for (i, (module, name)) in cases.into_iter().enumerate() {
+                    assert!(REFUSED_PROCS.contains(&name));
+                    let at = 0x2_0000 + 0x100 * i as u32;
+                    for (j, b) in name.bytes().chain([0]).enumerate() {
+                        ctx.memory.write::<u8>(at + j as u32, b);
+                    }
+                    // Not a refusal: the exe, another builtin module, a handle that isn't one.
+                    for other in [0, dsound, 0x7777_0000] {
+                        assert_eq!(GetProcAddress(&mut ctx, other, Ptr::new(at)), 0, "{name}");
+                    }
+                    assert!(site(name).is_none(), "{name} logged for another module");
+                    for _ in 0..3 {
+                        super::super::set_last_error(0);
+                        assert_eq!(GetProcAddress(&mut ctx, module, Ptr::new(at)), 0, "{name}");
+                        assert_eq!(super::super::last_error(), ERROR_PROC_NOT_FOUND);
+                    }
+                    let (kind, _, _, n) = site(name).unwrap_or_else(|| panic!("{name} not logged"));
+                    assert_eq!(kind, "missing-export", "{name}: a soft kind");
+                    assert_eq!(n, 3, "{name}: its own site, every lookup counted");
+                }
             },
         );
     }
@@ -716,4 +844,27 @@ mod trim_tests {
         assert_eq!(super::trim_trailing_spaces("   "), " ");
         assert_eq!(super::trim_trailing_spaces(""), "");
     }
+}
+
+/// The most module/name misses reported (an ordinal scan probes tens of thousands of names:
+/// each would leak a site and a telemetry report).
+const MISS_SITES: usize = 512;
+
+/// True the first time `name` misses in builtin `module` (GetProcAddress), false after, and
+/// false once MISS_SITES pairs were reported (that cap itself logged once).
+fn first_miss(module: &str, name: &str) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, String)>>> =
+        std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.iter().any(|(m, n)| m == module && n == name) {
+        return false;
+    }
+    if seen.len() >= MISS_SITES {
+        warn_once(format!(
+            "GetProcAddress: more than {MISS_SITES} builtin exports missing; no more sites"
+        ));
+        return false;
+    }
+    seen.insert((module.to_string(), name.to_string()))
 }

@@ -1,20 +1,47 @@
+mod caret;
+#[cfg(test)]
+mod caret_tests;
+#[cfg(test)]
+mod accel_tests;
+mod cursor_file;
+#[cfg(test)]
+mod cursor_file_tests;
 mod dde;
 mod dialog;
+#[cfg(test)]
+mod dialog_wine_tests;
 mod display;
 mod extra;
 mod input;
+#[cfg(test)]
+mod keystate_tests;
 mod legacy;
-mod msgbox_ex;
+mod menu;
+#[cfg(test)]
+mod menu_tests;
+#[cfg(test)]
+mod menu_review_tests;
 mod message;
 mod misc;
+mod msgbox_ex;
+mod oem;
 pub(crate) mod paint;
 mod rect;
-mod text;
 mod resource;
 pub(crate) mod script;
+mod text;
+#[cfg(test)]
+mod tlj_basics_tests;
 mod window;
 #[cfg(test)]
+mod tests_thread_quit;
+#[cfg(test)]
+mod tests_wndproc_guard;
+#[cfg(test)]
 mod wine_tests;
+mod winstation;
+#[cfg(test)]
+mod winstation_tests;
 mod wnd;
 
 use std::{
@@ -22,19 +49,24 @@ use std::{
     rc::Rc,
 };
 
+pub use caret::*;
 pub use dde::*;
 pub use dialog::*;
 pub use display::*;
 pub use extra::*;
 pub use input::*;
 pub use legacy::*;
+pub use cursor_file::*;
+pub use menu::*;
 pub use message::*;
 pub use misc::*;
 pub use msgbox_ex::*;
+pub use oem::*;
 pub use rect::*;
-pub use text::*;
 pub use resource::*;
+pub use text::*;
 pub use window::*;
+pub use winstation::*;
 pub use wnd::*;
 
 use crate::HANDLE;

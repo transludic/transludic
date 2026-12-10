@@ -29,6 +29,32 @@ pub(crate) const GUID_SysKeyboard: GUID = GUID((
 ));
 
 const DI_OK: u32 = 0;
+const E_NOINTERFACE: u32 = 0x8000_4002;
+
+/// QueryInterface for an interface whose vtable is longer than this object's (`longer`, names
+/// without IID_): refused with E_NOINTERFACE and *ppv cleared, logged as a refused interface
+/// (Windows has them; a program asking falls back to the older interface). None for any other.
+fn refuse_longer_iface(
+    ctx: &mut Context,
+    iface: &str,
+    riid: u32,
+    ppv: u32,
+    longer: &[&str],
+) -> Option<u32> {
+    if riid == 0 {
+        return None;
+    }
+    let g = ctx.memory.read::<[u8; 16]>(riid);
+    let name = crate::faked::guid_name(&g)?;
+    if !longer.contains(&name.strip_prefix("IID_").unwrap_or(name)) {
+        return None;
+    }
+    crate::faked::qi_refused(&ctx.memory, "dinput", iface, riid);
+    if ppv != 0 {
+        ctx.memory.write::<u32>(ppv, 0);
+    }
+    Some(E_NOINTERFACE)
+}
 /// S_FALSE: the call changed nothing (a repeat Acquire). Wine: include/dinput.h.
 const DI_NOEFFECT: u32 = 1;
 /// More events were buffered than the app's buffer could hold.
@@ -227,6 +253,9 @@ pub struct State {
     /// DirectInput 8 objects handed out for DirectInputCreateA (DirectInput 3 to 7): their
     /// devices report the older device types, as Wine's dinput does for a version below 0x800.
     pub legacy: std::collections::HashSet<u32>,
+    /// IDirectInput7 objects (dinput7.rs) to the version their Initialize set (DirectInputCreateEx
+    /// initializes them; Wine's dinput->dwVersion).
+    pub di7_versions: HashMap<u32, u32>,
 }
 
 impl Device {
@@ -310,14 +339,29 @@ pub const VTABLES: [(&'static str, &[&str]); 2] = [
     ),
 ];
 
+/// HRESULT (HINSTANCE hinst; DWORD dwVersion; LPDIRECTINPUTA *ppDI; LPUNKNOWN punkOuter).
+/// With the "dynamic dinput7" opt-in (dinput7.rs), the IDirectInput7 object, as Wine makes it
+/// (DirectInputCreateEx with IID_IDirectInput7A), so QueryInterface(IID_IDirectInput7A) and
+/// CreateDeviceEx reach IDirectInput7's methods. Without it, this module's object, as before.
+// Wine: dlls/dinput/dinput.c DirectInputCreateA
 #[win32_derive::dllexport]
 pub fn DirectInputCreateA(
     ctx: &mut Context,
-    _hinst: u32,
-    _dwVersion: u32,
+    hinst: u32,
+    dwVersion: u32,
     ppDI: u32,
-    _punkOuter: u32,
+    punkOuter: u32,
 ) -> u32 {
+    if crate::dinput7::opted_in() {
+        return crate::dinput7::create_ex_named(
+            ctx,
+            hinst,
+            dwVersion,
+            Some("IID_IDirectInput7A"),
+            ppDI,
+            punkOuter,
+        );
+    }
     let ptr = IDirectInput::new(ctx);
     ctx.memory.write::<u32>(ppDI, ptr);
     DI_OK
@@ -438,19 +482,18 @@ pub mod IDirectInput {
     /// Any DirectInput interface (IDirectInputA, 2A, 7A): this object.
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        // IDirectInput2 and 7 add FindDevice and CreateDeviceEx past this vtable's 8 entries:
+        // handing this object out for them would send those calls through garbage (issue 1109).
+        let longer = ["IDirectInput2A", "IDirectInput2W", "IDirectInput7A", "IDirectInput7W"];
+        if let Some(e) = refuse_longer_iface(ctx, "IDirectInput", riid, ppv, &longer) {
+            return e;
+        }
         crate::faked::qi_any(
             &ctx.memory,
             "dinput",
             "IDirectInput",
             riid,
-            &[
-                "IDirectInputA",
-                "IDirectInputW",
-                "IDirectInput2A",
-                "IDirectInput2W",
-                "IDirectInput7A",
-                "IDirectInput7W",
-            ],
+            &["IDirectInputA", "IDirectInputW"],
         );
         let iid = if riid != 0 {
             ctx.memory.read::<u32>(riid)
@@ -656,6 +699,12 @@ pub mod IDirectInputDevice {
     /// IDirectInputDevice(2/7)A: this object (its vtable has IDirectInputDevice2's methods).
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        // IDirectInputDevice7 adds EnumEffectsInFile and WriteEffectToFile past this vtable's 27
+        // entries (issue 1109).
+        let longer = ["IDirectInputDevice7A", "IDirectInputDevice7W"];
+        if let Some(e) = refuse_longer_iface(ctx, "IDirectInputDevice", riid, ppv, &longer) {
+            return e;
+        }
         crate::faked::qi_any(
             &ctx.memory,
             "dinput",
@@ -666,8 +715,6 @@ pub mod IDirectInputDevice {
                 "IDirectInputDeviceW",
                 "IDirectInputDevice2A",
                 "IDirectInputDevice2W",
-                "IDirectInputDevice7A",
-                "IDirectInputDevice7W",
             ],
         );
         let iid = if riid != 0 {
@@ -1351,6 +1398,21 @@ pub mod IDirectInputDevice {
     }
 }
 
+/// HRESULT (HINSTANCE hinst; DWORD dwVersion; REFIID riidltf; LPVOID *ppvOut; LPUNKNOWN punkOuter):
+/// an IDirectInput7 object (dinput7.rs), for IDirectInputA/W, 2A/W and 7A/W.
+// Wine: dlls/dinput/dinput.c DirectInputCreateEx
+#[win32_derive::dllexport]
+pub fn DirectInputCreateEx(
+    ctx: &mut Context,
+    hinst: u32,
+    dwVersion: u32,
+    riidltf: u32,
+    ppvOut: u32,
+    punkOuter: u32,
+) -> u32 {
+    crate::dinput7::create_ex(ctx, hinst, dwVersion, riidltf, ppvOut, punkOuter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1509,3 +1571,7 @@ mod tests {
         assert_eq!(GetCapabilities(&mut ctx, this, end + 0x100), E_POINTER);
     }
 }
+
+#[cfg(test)]
+#[path = "dinput_qi_tests.rs"]
+mod qi_tests;

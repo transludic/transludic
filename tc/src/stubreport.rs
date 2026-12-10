@@ -258,14 +258,70 @@ fn guid_status(name: &str) -> (&'static str, usize, usize) {
     if r.0 == "missing"
         && let Some(bare) = iface.strip_suffix('A').or_else(|| iface.strip_suffix('W'))
     {
-        return iface_status(bare);
+        let r = iface_status(bare);
+        if r.0 != "missing" {
+            return r;
+        }
+    }
+    // An interface winapi hands out as another's object, whose vtable begins with its methods
+    // (issue 1140): scored on that prefix.
+    if r.0 == "missing"
+        && let Some(&(_, dll, by, count)) = SERVED_BY.iter().find(|(i, ..)| *i == iface)
+    {
+        return prefix_status(dll, by, count);
     }
     r
 }
 
+/// Interfaces winapi answers QueryInterface for with an object of another interface whose
+/// vtable begins with all of their methods: (interface, the serving object's DLL and
+/// interface, the interface's method count with IUnknown's, from dinput.h). A program
+/// translated whole gets dinput8.rs's IDirectInputDevice8 for every device (dinput.rs
+/// IDirectInputDevice::new), whose QueryInterface lists 2A and 7A. 2W and 7W aren't listed
+/// (it would hand the A object out for them): they stay missing.
+const SERVED_BY: &[(&str, &str, &str, usize)] = &[
+    ("IDirectInputDevice2A", "dinput8", "IDirectInputDevice8", 27),
+    ("IDirectInputDevice7A", "dinput8", "IDirectInputDevice8", 29),
+];
+
+/// The status of the first `count` methods (IUnknown's included) of `dll`'s `iface`, in vtable
+/// order (winapi's DYNAMIC_EXPORTS).
+fn prefix_status(dll: &str, iface: &str, count: usize) -> (&'static str, usize, usize) {
+    let unknown = |m: &str| matches!(m, "QueryInterface" | "AddRef" | "Release");
+    let Some((_, order)) = interfaces(dll).into_iter().find(|(i, _)| i == iface) else {
+        return ("missing", 0, 0);
+    };
+    let own: Vec<&String> = order.iter().filter(|m| !unknown(m)).collect();
+    let want = count.saturating_sub(3);
+    if own.len() < want {
+        return ("missing", 0, 0);
+    }
+    let bad = own[..want]
+        .iter()
+        .filter(|m| {
+            let key = format!("{dll}::{iface}::{m}");
+            winapi::EXPORT_KINDS
+                .iter()
+                .any(|(k, kind)| *k == key && *kind != 0)
+        })
+        .count();
+    (status_of(want, bad), want, bad)
+}
+
+fn status_of(methods: usize, bad: usize) -> &'static str {
+    match (methods, bad) {
+        (0, _) => "missing",
+        (m, b) if b == m => "stub",
+        (_, 0) => "implemented",
+        _ => "partial",
+    }
+}
+
 fn iface_status(iface: &str) -> (&'static str, usize, usize) {
     let unknown = |m: &str| matches!(m, "QueryInterface" | "AddRef" | "Release");
-    let (mut methods, mut bad) = (0, 0);
+    // Each method once: dinput's IDirectInputDevice is both exported (EXPORT_KINDS) and listed
+    // in its VTABLES.
+    let mut methods: HashMap<&str, bool> = HashMap::new();
     for (key, kind) in winapi::EXPORT_KINDS {
         let mut parts = key.split("::");
         if let (Some(_), Some(i), Some(m), None) =
@@ -273,24 +329,18 @@ fn iface_status(iface: &str) -> (&'static str, usize, usize) {
             && i == iface
             && !unknown(m)
         {
-            methods += 1;
-            if *kind != 0 {
-                bad += 1;
-            }
+            *methods.entry(m).or_default() |= *kind != 0;
         }
     }
     for (i, ms) in winapi::dinput::VTABLES.iter() {
         if *i == iface {
-            methods += ms.iter().filter(|m| !unknown(m)).count();
+            for m in ms.iter().filter(|m| !unknown(m)) {
+                methods.entry(m).or_default();
+            }
         }
     }
-    let status = match (methods, bad) {
-        (0, _) => "missing",
-        (m, b) if b == m => "stub",
-        (_, 0) => "implemented",
-        _ => "partial",
-    };
-    (status, methods, bad)
+    let bad = methods.values().filter(|&&b| b).count();
+    (status_of(methods.len(), bad), methods.len(), bad)
 }
 
 /// A known GUID in a module's image: its index in KNOWN, address, and the code addresses that
@@ -316,6 +366,66 @@ fn own_qi(text: &[u8], ofs: usize) -> bool {
     near(24, &[0xf3, 0xa7]) && near(64, &[0x02, 0x40, 0x00, 0x80])
 }
 
+/// The places in the code section `text` (at `start`) that refer to a GUID whose address is
+/// in `at` (address -> index): (site, index, whether it is the program's own QueryInterface,
+/// own_qi). A reference is an operand of a decoded instruction (`push offset IID_x`, `mov
+/// eax, offset`, `[IID_x]`), at the instruction's address; or a word at any offset in bytes
+/// no decoded instruction covers (undecoded code, data in the code section). Bytes that merely spell the address
+/// across instructions aren't one (issue 1139: Thief's CRT `mov edx,[esp+10h]; mov bl,[ebp]`
+/// spelled CLSID_DirectInput's).
+fn guid_sites<'a>(
+    text: &[u8],
+    start: u32,
+    instrs: impl Iterator<Item = &'a iced_x86::Instruction>,
+    at: &HashMap<u32, usize>,
+) -> Vec<(u32, usize, bool)> {
+    let mut covered = vec![false; text.len()];
+    let mut out = Vec::new();
+    for x in instrs {
+        let Some(ofs) = x.ip32().checked_sub(start).map(|o| o as usize) else {
+            continue;
+        };
+        if ofs >= text.len() {
+            continue;
+        }
+        let end = (ofs + x.len()).min(text.len());
+        covered[ofs..end].fill(true);
+        let mut vals = Vec::new();
+        if (0..x.op_count()).any(|k| x.op_kind(k) == OpKind::Memory) {
+            vals.push(x.memory_displacement32());
+        }
+        for k in 0..x.op_count() {
+            if matches!(x.op_kind(k), OpKind::Immediate32 | OpKind::Immediate32to64) {
+                vals.push(x.immediate32());
+            }
+        }
+        for v in vals {
+            if let Some(&i) = at.get(&v) {
+                // own_qi's windows start at the operand, as the byte scan's did.
+                let opnd = text[ofs..end]
+                    .windows(4)
+                    .position(|w| w == v.to_le_bytes())
+                    .map_or(ofs, |p| ofs + p);
+                out.push((x.ip32(), i, own_qi(text, opnd)));
+            }
+        }
+    }
+    // Bytes no decoded instruction covers (code gather didn't reach, data in the code
+    // section): every offset, as the byte scan was; their sites have no block, so no tier.
+    for ofs in 0..text.len().saturating_sub(3) {
+        if covered[ofs..ofs + 4].iter().any(|&c| c) {
+            continue;
+        }
+        let v = u32::from_le_bytes([text[ofs], text[ofs + 1], text[ofs + 2], text[ofs + 3]]);
+        if let Some(&i) = at.get(&v) {
+            out.push((start + ofs as u32, i, own_qi(text, ofs)));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// COM factories: (DLL the program gets it from, factory function or class id, winapi DLL of
 /// the interfaces it hands out).
 const FACTORIES: &[(&str, &str, &str)] = &[
@@ -332,7 +442,10 @@ const FACTORIES: &[(&str, &str, &str)] = &[
     ("dinput8", "CLSID_DirectInput8", "dinput8"),
     ("dinput", "DirectInputCreateA", "dinput"),
     ("dinput", "DirectInputCreateW", "dinput"),
-    ("dinput", "DirectInputCreateEx", "dinput"),
+    ("dinput", "DirectInputCreateEx", "dinput7"),
+    // With the "dynamic dinput7" opt-in, DirectInputCreateA hands out dinput7's object too
+    // (only counted for layouts that opt in, below).
+    ("dinput", "DirectInputCreateA", "dinput7"),
     ("dinput", "CLSID_DirectInput", "dinput"),
     ("d3dx9_27", "D3DXCreateEffect", "d3dx9_27"),
     ("d3dx9_27", "D3DXCreateEffectFromFileA", "d3dx9_27"),
@@ -343,29 +456,57 @@ const FACTORIES: &[(&str, &str, &str)] = &[
 
 /// The COM interfaces winapi implements for a DLL: (interface, methods in vtable order).
 fn interfaces(dll: &str) -> Vec<(String, Vec<String>)> {
-    let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    let mut add = |iface: &str, method: &str| match out.iter_mut().find(|(i, _)| i == iface) {
-        Some((_, v)) => v.push(method.to_string()),
-        None => out.push((iface.to_string(), vec![method.to_string()])),
+    interfaces_owned(dll)
+        .into_iter()
+        .map(|(iface, _, methods)| (iface, methods))
+        .collect()
+}
+
+/// `dll`'s interfaces as `interfaces`, each with the DLL whose exports hold its methods (the
+/// key prefix of its EXPORT_KINDS rows): dinput7's object makes DirectInput 8's devices, whose
+/// methods are dinput8's (review of dinput7-fixes cb086865: classified as dinput7's, every
+/// device method was reported missing).
+fn interfaces_owned(dll: &str) -> Vec<(String, &'static str, Vec<String>)> {
+    let mut out: Vec<(String, &'static str, Vec<String>)> = Vec::new();
+    let mut add = |iface: &str, owner: &'static str, method: &str| match out
+        .iter_mut()
+        .find(|(i, o, _)| i == iface && *o == owner)
+    {
+        Some((_, _, v)) => v.push(method.to_string()),
+        None => out.push((iface.to_string(), owner, vec![method.to_string()])),
     };
     for (d, funcs) in winapi::DYNAMIC_EXPORTS {
-        if *d != dll {
+        // dinput7's object makes DirectInput 8's devices (IDirectInputDevice8, under "dinput8").
+        let devices_of_dinput7 = dll == "dinput7" && *d == "dinput8";
+        if *d != dll && !devices_of_dinput7 {
             continue;
         }
         for f in funcs.iter() {
             if let Some((iface, method)) = f.split_once("::") {
-                add(iface, method);
+                if devices_of_dinput7 && iface != "IDirectInputDevice8" {
+                    continue;
+                }
+                add(iface, d, method);
             }
         }
     }
     if dll == "dinput" {
         for (iface, methods) in winapi::dinput::VTABLES.iter() {
             for m in methods.iter() {
-                add(iface, m);
+                add(iface, "dinput", m);
             }
         }
     }
     out
+}
+
+/// Whether a layout's DirectInputCreateA hands out dinput7's object, as winapi's
+/// dinput7::opted_in at run time: dinput7's methods and dinput8's device methods both have
+/// addresses ("dynamic dinput7" and "dynamic dinput8"; review of dinput7-fixes cb086865).
+fn dinput7_opted_in(dynamic: &[String]) -> bool {
+    ["dinput7", "dinput8"]
+        .iter()
+        .all(|d| dynamic.iter().any(|x| x == d))
 }
 
 /// The file name translate_program.sh gives a module's entries file: `<stem>.entries` beside
@@ -426,7 +567,7 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
         .map(|d| d.VirtualAddress);
     let mut state = State::default();
     state.layout = Some((layout, index));
-    state.module = crate::exe::load_exe_at(&mut state.mem, buf, None, Some(base));
+    state.module = crate::exe::load_exe_at(&mut state.mem, buf, None, Some(base))?;
     state.apply_layout()?;
     state.init_imports(None);
 
@@ -728,20 +869,21 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
             s = e + 1;
         }
     }
-    // Code holding a GUID's address (byte scan of the code section: over-approximates, the
-    // block's reach decides).
+    // Code holding a GUID's address: decoded instructions' operands, and words of data in
+    // the code section (the block's reach decides).
     if !guids.is_empty() {
         let at: HashMap<u32, usize> = guids.iter().enumerate().map(|(i, g)| (g.addr, i)).collect();
         let text = state.mem.slice(code.start, code.end - code.start);
-        for ofs in 0..text.len().saturating_sub(3) {
-            let v = u32::from_le_bytes([text[ofs], text[ofs + 1], text[ofs + 2], text[ofs + 3]]);
-            if let Some(&i) = at.get(&v)
-                && guids[i].sites.len() < 64
-            {
-                if own_qi(text, ofs) {
-                    guids[i].own.push(code.start + ofs as u32);
+        let instrs = state.blocks.values().flat_map(|b| match &b.ty {
+            BlockType::Instrs(is) => is.as_slice(),
+            _ => &[],
+        });
+        for (site, i, own) in guid_sites(text, code.start, instrs.map(|i| &i.iced), &at) {
+            if guids[i].sites.len() < 64 {
+                if own {
+                    guids[i].own.push(site);
                 } else {
-                    guids[i].sites.push(code.start + ofs as u32);
+                    guids[i].sites.push(site);
                 }
             }
         }
@@ -1364,6 +1506,11 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
         .collect();
     let mut com: BTreeMap<&str, Vec<String>> = BTreeMap::new(); // iface dll -> evidence
     for &(dll, factory, ifaces) in FACTORIES {
+        // DirectInputCreateA: dinput7's object when the layout opts in, else dinput's.
+        if factory == "DirectInputCreateA" && (ifaces == "dinput7") != dinput7_opted_in(&dynamic)
+        {
+            continue;
+        }
         let mut why = Vec::new();
         for m in &p.mods {
             if m.imports
@@ -1382,8 +1529,11 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             }
         }
         if !why.is_empty() {
-            if dynamic.iter().any(|d| d == dll) {
-                why.push(format!("layout: dynamic {dll}"));
+            for d in [dll, ifaces] {
+                let line = format!("layout: dynamic {d}");
+                if dynamic.iter().any(|x| x == d) && !why.contains(&line) {
+                    why.push(line);
+                }
             }
             let e = com.entry(ifaces).or_default();
             for w in why {
@@ -1401,10 +1551,10 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
     }
     let mut com_rows: Vec<ComIface> = Vec::new();
     for dll in com.keys() {
-        for (iface, methods) in interfaces(dll) {
+        for (iface, owner, methods) in interfaces_owned(dll) {
             let bad: Vec<(String, Class)> = methods
                 .iter()
-                .map(|mth| (mth.clone(), ctx.class(dll, &format!("{iface}::{mth}"))))
+                .map(|mth| (mth.clone(), ctx.class(owner, &format!("{iface}::{mth}"))))
                 .filter(|(_, c)| c.reportable())
                 .collect();
             com_rows.push(ComIface {
@@ -1851,6 +2001,14 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
     log::info!("import report: {txt}");
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "stubreport_tests_guids.rs"]
+mod tests_guids;
+
+#[cfg(test)]
+#[path = "stubreport_tests_dinput7.rs"]
+mod tests_dinput7;
 
 #[cfg(test)]
 mod tests {
