@@ -1643,13 +1643,19 @@ fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: 
     };
 
     let mut ddraw = state().ddraw.borrow_mut();
-    if ddraw.is_some() {
-        // One DirectDraw object at a time: a program that made one before, released or not,
-        // gets a new one in its place. Wine keeps each.
+    if let Some(old) = ddraw.take() {
+        // One current DirectDraw object: a program that makes another while one is alive gets
+        // the new one as the current object, and the old one's interfaces keep working for
+        // their own calls (Wine's ddraw2 test_multiple_devices creates surfaces on the first
+        // object after making a second) but share the current one's display, cooperative
+        // level and surfaces. Wine keeps each object whole.
         crate::faked::faked!(
             "ddraw",
-            "a second DirectDraw object replaces the first (one object at a time)"
+            "a second live DirectDraw object becomes current: the first keeps its interfaces and reference counts but shares the current object's display mode, cooperative level and surfaces"
         );
+        if old.refs.iter().any(|&r| r != 0) {
+            state().replaced.borrow_mut().push(old);
+        }
     }
     let mut dd = DirectDraw {
         bytes_per_pixel: 4,
@@ -1704,12 +1710,8 @@ pub fn ddraw_iface(ctx: &mut Context, iface: DdIface) -> Option<u32> {
 
 /// Which interface of the live DirectDraw object `this` is.
 pub fn ddraw_iface_of(this: u32) -> Option<DdIface> {
-    let dd = state().ddraw.borrow();
-    let i = dd
-        .as_ref()?
-        .ifaces
-        .iter()
-        .position(|&a| a != 0 && a == this)?;
+    let dd = state().get_ddraw(this)?;
+    let i = dd.ifaces.iter().position(|&a| a != 0 && a == this)?;
     [DdIface::V1, DdIface::V2, DdIface::V4, DdIface::V7]
         .get(i)
         .copied()
@@ -1722,8 +1724,9 @@ pub fn ddraw_addref(this: u32) -> u32 {
         log::warn!("IDirectDraw::AddRef({this:#x}): not a live DirectDraw object");
         return 0;
     };
-    let mut dd = state().ddraw.borrow_mut();
-    let Some(dd) = dd.as_mut() else { return 0 };
+    let Some(mut dd) = state().get_ddraw(this) else {
+        return 0;
+    };
     let r = dd.refs.at_mut(iface);
     *r = r.saturating_add(1);
     *r
@@ -1739,13 +1742,28 @@ pub fn ddraw_release(this: u32) -> u32 {
         return 0;
     };
     let mut slot = state().ddraw.borrow_mut();
-    let Some(dd) = slot.as_mut() else { return 0 };
+    if let Some(dd) = slot.as_mut().filter(|dd| dd.ifaces.contains(&this)) {
+        let r = dd.refs.at_mut(iface);
+        *r = r.saturating_sub(1);
+        let left = *r;
+        if dd.refs.iter().all(|&r| r == 0) {
+            *slot = None;
+        }
+        return left;
+    }
+    drop(slot);
+    // A replaced object (see `create`).
+    let mut replaced = state().replaced.borrow_mut();
+    let Some(k) = replaced.iter().position(|dd| dd.ifaces.contains(&this)) else {
+        return 0;
+    };
+    let Some(dd) = replaced.get_mut(k) else {
+        return 0;
+    };
     let r = dd.refs.at_mut(iface);
     *r = r.saturating_sub(1);
     let left = *r;
-    if dd.refs.iter().all(|&r| r == 0) {
-        *slot = None;
-    }
+    replaced.retain(|dd| dd.refs.iter().any(|&r| r != 0));
     left
 }
 

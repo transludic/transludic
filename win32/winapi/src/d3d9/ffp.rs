@@ -81,10 +81,15 @@ pub mod ta {
 pub struct VsKey {
     /// XYZRHW positions: already in screen space (`u_screen` maps them).
     pub rhw: bool,
-    /// XYZRHW positions drawn without a depth test (no depth buffer, or ZENABLE off): their z
-    /// is flattened to 0, so a z outside [0, 1] isn't clipped.
+    /// XYZRHW positions drawn without a depth test (no depth buffer, or ZENABLE off): a z
+    /// outside [0, 1] isn't clipped. Wine flattens z to 0 there and takes table fog from the
+    /// vertex's z (ffp_varying_fogcoord = ec_pos.z); our table fog reads the window depth
+    /// (gl_FragCoord.z), so z is clamped into the depth range instead: unclipped, and the fog
+    /// of a z inside it unchanged (d3d9 visual.c test_table_fog_zw, test_fog's transformed
+    /// table fog).
     // provenance: wine-informed dlls/wined3d/glsl_shader.c get_projection_matrix
-    // Wine: dlls/wined3d/glsl_shader.c get_projection_matrix (z_scale 0 when !zenable)
+    // Wine: dlls/wined3d/glsl_shader.c get_projection_matrix (z_scale 0 when !zenable),
+    // shader_glsl_generate_ffp_vertex_shader (WINED3D_FFP_VS_FOG_DEPTH, transformed)
     pub rhw_flat_z: bool,
     pub normal: bool,
     pub diffuse: bool,
@@ -200,7 +205,7 @@ void main() {
 ",
         );
         if k.rhw_flat_z {
-            s.push_str("    clip.z = 0.0;\n");
+            s.push_str("    clip.z = max(min(clip.z, clip.w), 0.0);\n");
         }
         s.push_str("    gl_Position = d3d_fixup(clip);\n");
     } else {

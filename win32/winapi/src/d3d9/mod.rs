@@ -7857,6 +7857,8 @@ mod edge_tests;
 #[cfg(test)]
 mod edge_tests_ddcov;
 #[cfg(test)]
+mod ffp_fog_z_tests;
+#[cfg(test)]
 mod stateblock_tests;
 
 #[cfg(test)]

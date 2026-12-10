@@ -176,9 +176,9 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     let scr = {sc};
     var clip = vec4f((a_pos.x - scr.x) * scr.z - 1.0, (a_pos.y - scr.y) * scr.w + 1.0, a_pos.z, 1.0) * w;"
         );
-        // Without a depth test, z is flattened (ffp.rs VsKey::rhw_flat_z).
+        // Without a depth test, z is clamped into the depth range (ffp.rs VsKey::rhw_flat_z).
         if k.rhw_flat_z {
-            s.push_str("    clip.z = 0.0;\n");
+            s.push_str("    clip.z = max(min(clip.z, clip.w), 0.0);\n");
         }
         let _ = writeln!(s, "    o.pos = d3d_fixup(clip, {pf});");
     } else {

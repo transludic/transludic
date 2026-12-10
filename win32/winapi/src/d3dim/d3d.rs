@@ -481,20 +481,34 @@ pub mod IDirect3D3 {
         DDERR_INVALIDPARAMS
     }
 
-    /// Wine: d3d3_CreateVertexBuffer. Not here: refused (faked).
+    /// Wine: d3d3_CreateVertexBuffer. A vertex buffer is device-independent memory: crate::d3d6's
+    /// (IDirect3DVertexBuffer), when the program's layout has its methods; otherwise refused.
+    /// Either way faked: d3d6's buffer doesn't keep the caps Wine's does (and a refused call
+    /// leaves the program a NULL buffer, which Wine's ddraw4 test_vb_desc then calls).
     #[win32_derive::dllexport]
     pub fn CreateVertexBuffer(
         ctx: &mut Context,
-        _this: u32,
-        _desc: u32,
+        this: u32,
+        desc: u32,
         buffer: u32,
-        _flags: u32,
-        _outer: u32,
+        flags: u32,
+        outer: u32,
     ) -> u32 {
         note("IDirect3D3::CreateVertexBuffer");
+        let vb = crate::d3d6::IDirect3DVertexBuffer::EXPORTS;
+        let vtable = unsafe { *std::ptr::addr_of!(crate::d3d6::IDirect3DVertexBuffer::VTABLE) };
+        if desc != 0 && crate::com::can_make(crate::d3d6::DLL, vtable, vb) {
+            crate::faked::faked!(
+                "d3dim",
+                "IDirect3D3::CreateVertexBuffer on a crate::ddraw object: crate::d3d6's vertex buffer (no caps kept, unlike Wine's)"
+            );
+            return crate::d3d6::IDirect3D3::CreateVertexBuffer(
+                ctx, this, desc, buffer, flags, outer,
+            );
+        }
         crate::faked::faked!(
             "d3dim",
-            "IDirect3D3::CreateVertexBuffer on a crate::ddraw object: refused (Wine makes one)"
+            "IDirect3D3::CreateVertexBuffer on a crate::ddraw object: refused, no IDirect3DVertexBuffer in this layout (Wine makes one)"
         );
         out_ptr(ctx, buffer, 0);
         DDERR_INVALIDPARAMS
