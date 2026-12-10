@@ -208,8 +208,7 @@ fn get_dibits_query_then_bitfields_as_wine() {
 /// Rows are padded with zeros to the destination's stride (Wine: dlls/win32u/dibdrv/
 /// primitives.c convert_to_888's and convert_to_8888's pad_size, the destination width or
 /// stride less the pixels copied): a 1-wide 24-bit row (3 bytes, stride 4), and a header wider
-/// than the bitmap. A header far wider than memory fails (0) instead of building its rows on
-/// the host; bits that aren't in guest memory are refused (0, faked).
+/// than the bitmap.
 #[test]
 fn get_dibits_pads_rows_as_wine() {
     crate::test_util::in_own_process(
@@ -245,19 +244,69 @@ fn get_dibits_pads_rows_as_wine() {
                 ctx.memory.read::<[u32; 4]>(DATA),
                 [0x11, 0x22, 0, 0xaaaa_aaaa]
             );
+        },
+    );
+}
 
-            // A header 0x7fffffff wide (a row past the bitmap, and the bitmap's own): 0.
+/// Our refusals, where Windows and Wine fault: a header far wider than memory is 0 with
+/// ERROR_NOACCESS and nothing written (the whole destination is checked first, even for a row
+/// of the bitmap's own); a bitmap whose bits aren't in guest memory is 0 (faked), nothing
+/// written.
+#[test]
+fn get_dibits_refusals_ours() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::get_dibits_refusals_ours"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            header(ctx, BI, 2, 1, 32, 0);
+            let hbm = gdi32::CreateDIBSection(ctx, dc, Ptr::new(BI), 0, Ptr::new(BITS_OUT), 0, 0);
             for height in [16, 1] {
                 header(ctx, INFO, i32::MAX, height, 32, 0);
+                assert!(crate::guest::fill(&mut ctx.memory, DATA, 16, 0xaa));
+                crate::kernel32::set_last_error(0);
                 assert_eq!(GetDIBits(ctx, dc, hbm, 0, 1, DATA, INFO, 0), 0);
+                assert_eq!(crate::kernel32::GetLastError(ctx), 998);
+                assert_eq!(ctx.memory.read::<[u8; 16]>(DATA), [0xaa; 16]);
             }
-
-            // A bitmap whose bits run past the guest memory: 0.
+            // A bitmap whose last rows run past the guest memory: nothing written.
             let end = ctx.memory.bytes.len() as u32;
             let (bad, _) = gdi32::lock()
-                .new_bitmap_handle(crate::bitmap_format::Bitmap::new_simple(4, 4, end - 16));
-            header(ctx, INFO, 4, 4, 32, 0);
+                .new_bitmap_handle(crate::bitmap_format::Bitmap::new_simple(4, 4, end - 40));
+            header(ctx, INFO, 4, -4, 32, 0);
+            assert!(crate::guest::fill(&mut ctx.memory, DATA, 64, 0xaa));
             assert_eq!(GetDIBits(ctx, dc, bad, 0, 4, DATA, INFO, 0), 0);
+            assert_eq!(ctx.memory.read::<[u8; 64]>(DATA), [0xaa; 64]);
+        },
+    );
+}
+
+/// A 32-bit BI_BITFIELDS section in another layout (red 0xff, green 0xff00, blue 0xff0000) read
+/// into 24 bits: each channel through its mask (Wine's dibdrv/primitives.c convert_to_888 from
+/// a 32-bit source with masks: get_field), so pixel 0x00123456 is red 0x56, green 0x34, blue
+/// 0x12, stored B, G, R.
+#[test]
+fn get_dibits_bitfields_section_converts_as_wine() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::get_dibits_bitfields_section_converts_as_wine"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            header(ctx, BI, 1, 1, 32, 3);
+            ctx.memory
+                .write::<[u32; 3]>(BI + 40, [0x0000ff, 0x00ff00, 0xff0000]);
+            let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let hbm = gdi32::CreateDIBSection(ctx, dc, Ptr::new(BI), 0, Ptr::new(BITS_OUT), 0, 0);
+            let bits = ctx.memory.read::<u32>(BITS_OUT);
+            ctx.memory.write::<u32>(bits, 0x0012_3456);
+            header(ctx, INFO, 1, 1, 24, 0);
+            assert!(crate::guest::fill(&mut ctx.memory, DATA, 8, 0xaa));
+            assert_eq!(GetDIBits(ctx, dc, hbm, 0, 1, DATA, INFO, 0), 1);
+            assert_eq!(ctx.memory.read::<[u8; 4]>(DATA), [0x12, 0x34, 0x56, 0]);
         },
     );
 }

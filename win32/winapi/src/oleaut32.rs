@@ -7,10 +7,6 @@
 
 use runtime::Context;
 
-// --- unimplemented (generated: Warcraft II Remastered's imports) ---
-// Each reports the call and returns its failure value, or succeeds silently where doing
-// nothing is right.
-
 /// SysFreeString (ordinal 6): the BSTR's block (from 4 bytes before the characters, where its
 /// length is) back to the process heap, where SysAllocStringLen made it; NULL is nothing. Issue
 /// 1121: it was a no-op, so every BSTR leaked.

@@ -147,6 +147,19 @@ fn convert_row(
 ) -> Vec<u8> {
     let mut rgba = vec![0u8; (cols as usize).saturating_mul(4)];
     bmp.read_pixels(row, 0, 0, cols, &mut rgba);
+    // A 32-bit BI_BITFIELDS source in another layout than B, G, R, X: each channel decoded
+    // through its mask (read_pixels takes every 32-bit source as B, G, R, X).
+    // Wine: dlls/win32u/dibdrv/primitives.c pixel_to_colorref_masks / get_field
+    if bmp.bit_count == 32 && bmp.bitfields && bmp.masks != MASKS_888 {
+        for (px, s) in rgba.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+            let v = <[u8; 4]>::try_from(s).map_or(0, u32::from_le_bytes);
+            let [mr, mg, mb] = bmp.masks;
+            let rgb = [mr, mg, mb].map(|m| crate::bitmap_format::field(v, m));
+            for (d, c) in px.iter_mut().zip(rgb) {
+                *d = c;
+            }
+        }
+    }
     let mut out = Vec::new();
     for (x, px) in rgba.chunks_exact(4).enumerate() {
         let raw = raw32
@@ -268,8 +281,8 @@ pub fn GetDIBits(
         return 0;
     }
     // The source's own layout: a 32-bit DIB section made with BI_BITFIELDS keeps its masks; any
-    // other 32-bit bitmap is 8-8-8 (its `masks` are the 5-5-5 default then).
-    let src_masks = if bmp.bit_count == 32 && bmp.masks == crate::bitmap_format::MASKS_555 {
+    // other 32-bit bitmap is 8-8-8.
+    let src_masks = if bmp.bit_count == 32 && !bmp.bitfields {
         MASKS_888
     } else {
         bmp.masks
@@ -298,50 +311,68 @@ pub fn GetDIBits(
             && bmp.bgrx
             && bmp.palette.is_empty()
             && masks == src_masks;
-        let mut copied = 0u32;
-        for j in 0..n {
-            // Output row j: bottom-up, scanline start + j (image row from the top
-            // image_h - 1 - start - j); top-down, image row first_top + j.
-            let y = if bottom_up {
+        // Output row j's image row (from the top): bottom-up, scanline start + j (image row
+        // image_h - 1 - start - j); top-down, image row first_top + j.
+        let image_row = |j: u32| {
+            if bottom_up {
                 image_h
                     .saturating_sub(1)
                     .saturating_sub(start)
                     .saturating_sub(j)
             } else {
                 first_top.saturating_add(j)
-            };
-            let Some(at) = j.checked_mul(stride).and_then(|off| bits.checked_add(off)) else {
-                return 0;
-            };
+            }
+        };
+        // Everything is checked before anything is written: the whole destination, and every
+        // source row the copy needs.
+        let total = n.checked_mul(stride).and_then(|t| usize::try_from(t).ok());
+        if total
+            .and_then(|t| crate::guest::user_bytes_mut(&mut ctx.memory, bits, t))
+            .is_none()
+        {
+            crate::guest::bad_pointer("GetDIBits", bits);
+            return 0;
+        }
+        if (0..n)
+            .map(image_row)
+            .any(|y| y < bmp.height && stored_row(&ctx.memory, &bmp, y).is_none())
+        {
+            crate::faked::faked!(
+                kind: "refused",
+                "gdi32",
+                "GetDIBits: the bitmap's bits aren't in guest memory: 0"
+            );
+            return 0;
+        }
+        let mut copied = 0u32;
+        for j in 0..n {
+            let y = image_row(j);
             // The converted pixels (none for a row past the bitmap), the rest of the row
             // zeroed up to the stride (Wine's convert_to_* pad every row).
-            let row = if y < bmp.height {
-                let Some(src) = stored_row(&ctx.memory, &bmp, y) else {
-                    crate::faked::faked!(
-                        kind: "refused",
-                        "gdi32",
-                        "GetDIBits: the bitmap's bits aren't in guest memory: 0"
-                    );
-                    return 0;
-                };
-                copied = copied.saturating_add(1);
-                convert_row(src, &bmp, cols, bpp, masks, raw32)
-            } else {
-                Vec::new()
+            let row = match (y < bmp.height)
+                .then(|| stored_row(&ctx.memory, &bmp, y))
+                .flatten()
+            {
+                Some(src) => {
+                    copied = copied.saturating_add(1);
+                    convert_row(src, &bmp, cols, bpp, masks, raw32)
+                }
+                None => Vec::new(),
             };
+            let at = bits.saturating_add(j.saturating_mul(stride));
             let len = u32::try_from(row.len()).unwrap_or(u32::MAX).min(stride);
-            if !crate::guest::write_bytes(
+            // (Checked above: these succeed.)
+            crate::guest::write_bytes(
                 &mut ctx.memory,
                 at,
                 row.get(..len as usize).unwrap_or_default(),
-            ) || !crate::guest::fill(
+            );
+            crate::guest::fill(
                 &mut ctx.memory,
                 at.saturating_add(len),
                 stride.saturating_sub(len) as usize,
                 0,
-            ) {
-                return 0;
-            }
+            );
         }
         i32::try_from(copied).unwrap_or(i32::MAX)
     };

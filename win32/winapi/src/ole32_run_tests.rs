@@ -1,8 +1,8 @@
 //! CLSIDFromString and OleRun, with expected values ported from Wine's conformance tests:
 //! dlls/ole32/tests/compobj.c test_CLSIDFromString (its strings and the partial results it
 //! observes on Windows) and dlls/ole32/tests/ole2.c test_OleRun (an object without
-//! IRunnableObject: S_OK; one whose Run returns 0xdeadc0de: that). The ProgID case ("StdFont",
-//! registered under Wine) is not ported: no class registry here (faked).
+//! IRunnableObject: S_OK; one whose Run returns 0xdeadc0de: that), and test_CLSIDFromProgID's
+//! CLSIDFromString("StdFont") with StdFont registered (here by the test, in the registry).
 
 use super::*;
 use crate::test_util::{CALLBACK_1, CALLBACK_2, CALLBACK_3, ON_CALLBACK, context, in_own_process};
@@ -157,6 +157,47 @@ fn clsid_from_string_progid_as_wine() {
             assert_eq!(clsid(ctx, Some(&progid), 0xcc), (0, CLSID_STDFONT));
             let missing: Vec<u16> = "NonExistent".encode_utf16().collect();
             assert_eq!(clsid(ctx, Some(&missing), 0xcc), (0x8004_01f3, [0; 16]));
+            // HKEY_CLASSES_ROOT is HKLM\Software\Classes too (Wine: combase.c
+            // open_classes_key), where installers register their classes.
+            let value = [STDFONT.as_bytes(), b"\0"].concat();
+            assert_eq!(
+                crate::advapi32::create_and_set(
+                    0x8000_0002,
+                    "SOFTWARE\\Classes\\Game.Object\\CLSID",
+                    "",
+                    1,
+                    value
+                ),
+                0
+            );
+            let game: Vec<u16> = "Game.Object".encode_utf16().collect();
+            assert_eq!(clsid(ctx, Some(&game), 0xcc), (0, CLSID_STDFONT));
+        },
+    );
+}
+
+/// Our choices where Windows and Wine have no answer to give: an empty string, or one longer
+/// than a registry key name, is CO_E_CLASSSTRING without a lookup (zeroed, as any string
+/// without a brace); a string running off the guest memory is CO_E_CLASSSTRING with
+/// ERROR_NOACCESS (bad_pointer; Windows faults).
+#[test]
+fn clsid_from_string_bad_progids_ours() {
+    in_own_process(
+        concat!(module_path!(), "::clsid_from_string_bad_progids_ours"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            // "\CLSID" under HKCR would be found for an empty ProgID if it were looked up.
+            let value = [STDFONT.as_bytes(), b"\0"].concat();
+            crate::advapi32::create_and_set(0x8000_0000, "CLSID", "", 1, value);
+            assert_eq!(clsid(ctx, Some(&[]), 0xcc), (0x8004_01f3, [0; 16]));
+            let long = vec![u16::from(b'A'); 300];
+            assert_eq!(clsid(ctx, Some(&long), 0xcc), (0x8004_01f3, [0; 16]));
+            let end = ctx.memory.bytes.len() as u32;
+            ctx.memory.write::<u16>(end - 2, u16::from(b'A'));
+            crate::kernel32::set_last_error(0);
+            assert_eq!(CLSIDFromString(ctx, end - 2, OUT), 0x8004_01f3);
+            assert_eq!(crate::kernel32::GetLastError(ctx), 998);
         },
     );
 }

@@ -452,13 +452,30 @@ fn parse_guid(ch: &mut dyn FnMut(usize) -> Option<u16>, guid: &mut [u8; 16]) -> 
     ch(at) == Some(u16::from(b'}')) && ch(at.saturating_add(1)) == Some(0)
 }
 
-/// The CLSID registered for a ProgID: HKEY_CLASSES_ROOT\<progid>\CLSID's default value, a GUID
-/// in braces (THESEUS_REGISTRY's, or keys the run created). None when it is missing or isn't one.
-// Wine: dlls/combase/combase.c clsid_from_string_reg
+/// The CLSID registered for a ProgID: <progid>\CLSID's default value under HKEY_CLASSES_ROOT,
+/// a GUID in braces. HKEY_CLASSES_ROOT is a view of HKEY_CURRENT_USER\Software\Classes over
+/// HKEY_LOCAL_MACHINE\Software\Classes (where installers register classes), so those are
+/// looked in, in that order, then the registry's own HKCR keys. None when it is missing or
+/// isn't a braced GUID.
+// Wine: dlls/combase/combase.c clsid_from_string_reg, open_classes_key
 fn clsid_from_progid(progid: &[u16]) -> Option<[u8; 16]> {
     const HKEY_CLASSES_ROOT: u32 = 0x8000_0000;
+    const HKEY_CURRENT_USER: u32 = 0x8000_0001;
+    const HKEY_LOCAL_MACHINE: u32 = 0x8000_0002;
     let name = String::from_utf16(progid).ok()?;
-    let value = crate::advapi32::registry_string(HKEY_CLASSES_ROOT, &format!("{name}\\CLSID"), "")?;
+    let value = [
+        (
+            HKEY_CURRENT_USER,
+            format!("Software\\Classes\\{name}\\CLSID"),
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            format!("Software\\Classes\\{name}\\CLSID"),
+        ),
+        (HKEY_CLASSES_ROOT, format!("{name}\\CLSID")),
+    ]
+    .iter()
+    .find_map(|(root, key)| crate::advapi32::registry_string(*root, key, ""))?;
     let text: Vec<u16> = value.encode_utf16().collect();
     let mut guid = [0u8; 16];
     let mut ch = |i: usize| Some(text.get(i).copied().unwrap_or(0));
@@ -475,7 +492,7 @@ fn clsid_from_progid(progid: &[u16]) -> Option<[u8; 16]> {
 // Wine: dlls/combase/combase.c CLSIDFromString, guid_from_string, clsid_from_string_reg
 #[win32_derive::dllexport]
 pub fn CLSIDFromString(ctx: &mut Context, lpsz: u32, pclsid: u32) -> u32 {
-    /// The longest string read as a ProgID (a registry key name is at most 255 characters).
+    /// A ProgID is shorter than this (a registry key name is at most 255 characters).
     const MAX_PROGID: usize = 256;
     if pclsid == 0 {
         return E_INVALIDARG;
@@ -497,17 +514,32 @@ pub fn CLSIDFromString(ctx: &mut Context, lpsz: u32, pclsid: u32) -> u32 {
     };
     let braced = ch(0) == Some(u16::from(b'{'));
     let ok = parse_guid(&mut ch, &mut guid);
-    // The string, for the ProgID lookup (up to its terminator; unreadable: none).
-    let text: Vec<u16> = if ok {
-        Vec::new()
-    } else {
-        (0..MAX_PROGID)
-            .map_while(|i| ch(i).filter(|&c| c != 0))
-            .collect()
-    };
+    // The string, for the ProgID lookup: up to its terminator. Unreadable is a bad pointer;
+    // longer than a key name can be, or empty, is no ProgID (not looked up).
+    let mut text = Vec::new();
+    let mut readable = true;
+    if !ok {
+        for i in 0..=MAX_PROGID {
+            match ch(i) {
+                None => {
+                    readable = false;
+                    break;
+                }
+                Some(0) => break,
+                Some(c) => text.push(c),
+            }
+        }
+    }
     crate::guest::write_bytes(&mut ctx.memory, pclsid, &guid);
     if ok {
         return S_OK;
+    }
+    if !readable {
+        crate::guest::bad_pointer("CLSIDFromString", lpsz);
+        return CO_E_CLASSSTRING;
+    }
+    if text.is_empty() || text.len() >= MAX_PROGID {
+        return CO_E_CLASSSTRING;
     }
     if let Some(found) = clsid_from_progid(&text) {
         crate::guest::write_bytes(&mut ctx.memory, pclsid, &found);
@@ -526,8 +558,21 @@ pub fn CLSIDFromString(ctx: &mut Context, lpsz: u32, pclsid: u32) -> u32 {
 const IID_IRUNNABLEOBJECT: [u8; 16] = [0x26, 0x01, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 
 /// Call method `slot` of the guest COM object `obj` (stdcall, `obj` first); None when its
-/// vtable or the method can't be read, or the method isn't code.
+/// vtable or the method can't be read, or the method isn't code (where Windows and Wine fault
+/// in the call: faked).
 fn guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
+    let r = try_guest_method(ctx, obj, slot, args);
+    if r.is_none() {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "a COM object whose vtable or method isn't readable code: the call fails (Windows faults)"
+        );
+    }
+    r
+}
+
+fn try_guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
     let read = |ctx: &Context, addr: u32| {
         crate::guest::bytes(&ctx.memory, addr, 4)
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
@@ -554,6 +599,11 @@ pub fn OleRun(ctx: &mut Context, pUnknown: u32) -> u32 {
     /// IRunnableObject: QueryInterface, AddRef, Release, GetRunningClass, Run.
     const RUN: u32 = 4;
     if pUnknown == 0 {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "OleRun(NULL): E_INVALIDARG (Wine faults)"
+        );
         return E_INVALIDARG;
     }
     // The IID and the out pointer live below the guest's stack pointer while QueryInterface

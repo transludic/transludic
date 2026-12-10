@@ -249,6 +249,7 @@ pub fn SetDIBColorTable(
         pixels: bitmap.pixels,
         bgrx: bitmap.bgrx,
         masks: bitmap.masks,
+        bitfields: bitmap.bitfields,
         dib: bitmap.dib,
     };
     for i in 0..n {

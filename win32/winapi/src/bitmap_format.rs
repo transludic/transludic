@@ -103,6 +103,9 @@ pub struct Bitmap {
     pub bgrx: bool,
     /// 16-bit pixels' red, green and blue masks: BI_BITFIELDS's, else 5-5-5 (BI_RGB).
     pub masks: [u32; 3],
+    /// `masks` are the bitmap's BI_BITFIELDS masks (a DIB the program described so, at 16 or
+    /// 32 bits), not the 5-5-5 default.
+    pub bitfields: bool,
     /// A DIB section (CreateDIBSection): GetObject describes it as a DIBSECTION, with its bits.
     pub dib: bool,
 }
@@ -114,7 +117,7 @@ pub const MASKS_555: [u32; 3] = [0x7c00, 0x03e0, 0x001f];
 /// One colour field of a pixel scaled to 8 bits, its top bits repeated into the low ones
 /// (0x1f -> 0xff). Wine: dlls/win32u/dibdrv/primitives.c get_field, with
 /// dibdrv/dc.c calc_shift_and_len's shift and length.
-fn field(pixel: u32, mask: u32) -> u8 {
+pub(crate) fn field(pixel: u32, mask: u32) -> u8 {
     if mask == 0 {
         return 0;
     }
@@ -162,6 +165,7 @@ impl Bitmap {
             pixels,
             bgrx: false,
             masks: MASKS_555,
+            bitfields: false,
             dib: false,
         }
     }
@@ -214,6 +218,7 @@ impl Bitmap {
                 };
                 let (mut bitmap, pixels) = Self::parseBMPv3(&header, rest)?;
                 bitmap.masks = masks;
+                bitmap.bitfields = header.biCompression == 3;
                 Some((bitmap, pixels))
             }
             // BITMAPV4HEADER (108) / BITMAPV5HEADER (124), and any other header longer than a
@@ -228,6 +233,7 @@ impl Bitmap {
                 let (mut bitmap, pixels) = Self::parseBMPv3(&header, rest)?;
                 if header.biCompression == 3 {
                     bitmap.masks = read_masks(buf.get(40..).unwrap_or_default());
+                    bitmap.bitfields = true;
                 }
                 Some((bitmap, pixels))
             }
@@ -266,6 +272,7 @@ impl Bitmap {
             pixels: 0,
             bgrx: true,
             masks: MASKS_555,
+            bitfields: false,
             dib: false,
         };
         Some((bitmap, pixels))
@@ -322,6 +329,7 @@ impl Bitmap {
             pixels: 0,
             bgrx: true,
             masks: MASKS_555,
+            bitfields: false,
             dib: false,
         };
         Some((bitmap, pixels))

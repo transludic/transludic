@@ -120,3 +120,22 @@ fn bstr_alloc_before_copy() {
         assert_eq!(ctx.memory.read::<[u8; 11]>(s), [0; 11]);
     });
 }
+
+/// A large readable source is copied whole, guest to guest (8 MB here; Wine's
+/// SysAllocStringByteLen memcpys it): its first and last bytes arrive, then the terminator.
+#[test]
+fn bstr_large_source() {
+    in_own_process(concat!(module_path!(), "::bstr_large_source"), || {
+        let mut ctx = crate::test_util::context_of(32 << 20);
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x100_0000, 0x100_0000);
+        let (src, len) = (0x10_0000u32, 8u32 << 20);
+        ctx.memory.write::<u8>(src, 0x11);
+        ctx.memory.write::<u8>(src + len - 1, 0x22);
+        let s = ordinal150(&mut ctx, src, len);
+        assert_ne!(s, 0);
+        assert_eq!(ordinal149(&mut ctx, s), len);
+        assert_eq!(ctx.memory.read::<u8>(s), 0x11);
+        assert_eq!(ctx.memory.read::<[u8; 3]>(s + len - 1), [0x22, 0, 0]);
+    });
+}
