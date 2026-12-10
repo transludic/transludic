@@ -64,10 +64,11 @@ export function trackDevicePixels(canvas: HTMLCanvasElement, resized: () => void
   const observer = new ResizeObserver(([entry]) => measure(entry?.devicePixelContentBoxSize?.[0]));
   try {
     observer.observe(canvas, { box: "device-pixel-content-box" });
+    return;
   } catch {
     observer.observe(canvas);
   }
-  // And the pixel ratio itself (Safari: no device-pixel box): a query for the ratio now, again
+  // Else the pixel ratio itself (Safari: no device-pixel box): a query for the ratio now, again
   // for each new one.
   const watchRatio = () => {
     const query = window.matchMedia?.(`(resolution: ${devicePixelRatio}dppx)`);

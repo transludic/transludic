@@ -1093,7 +1093,7 @@ export class ProgramFiles {
         const d = await carrier;
         if (d) return d;
       }
-      for (let attempt = 1, failed = 0; ; attempt++) {
+      for (let attempt = 1, failed = 0, shortBodies = 0; ; attempt++) {
         if (flight?.aborted) return undefined;
         let status = 0;
         const dog = watchdog(flight?.abort.signal);
@@ -1145,6 +1145,21 @@ export class ProgramFiles {
           }
           const data = await read;
           if (!data) return undefined;
+          if (range && status !== 200 && data.length !== len) {
+            // A body cut short (a proxy or CDN dropping the connection) says nothing about Range
+            // for other files: tried again, then this file whole if that fits, as a body that
+            // fails (below). Giving Range up for good fetched every big file whole (issue 960).
+            // (Not counted: what's kept is the retry's.)
+            console.warn(`read ${path} (${range}): ${data.length} bytes (HTTP ${status}), not ${len}`);
+            shortBodies++;
+            // A file too big to fetch whole that keeps coming short: Range given up as before,
+            // rather than a read that fails and ends the program.
+            if (shortBodies >= 4 && entry.size > WHOLE_MAX) {
+              this.giveUpRange(`${path}: ${data.length} bytes for ${range}, ${shortBodies} times`);
+              return this.download(path, entry, -1, flight, cls);
+            }
+            throw new Error(`${data.length} bytes for ${range}`);
+          }
           this.stats.fetched += data.length;
           this.stats.requests++;
           if (cls === "fill") {
@@ -1160,12 +1175,8 @@ export class ProgramFiles {
             return data;
           }
           if (data.length !== len) {
-            console.warn(`read ${path}${range ? ` (${range})` : ""}: ${data.length} bytes (HTTP ${status}), not ${len}`);
-            if (!range) return undefined;
-            // A body cut short (a proxy or CDN dropping the connection) says nothing about Range
-            // for other files: tried again, then this file whole if that fits, as a body that
-            // fails (below). Giving Range up for good fetched every big file whole (issue 960).
-            throw new Error(`${data.length} bytes for ${range}`);
+            console.warn(`read ${path}: ${data.length} bytes (HTTP ${status}), not ${len}`);
+            return undefined;
           }
           return data;
         } catch (e) {

@@ -433,6 +433,33 @@ let drive, at;
   });
 }
 
+// The homing checks above at the default step: a click's release waits, and what follows waits
+// behind it, then the same flags.
+{
+  const mod = await load("");
+  const p = page(mod, { scale: 2, locked: false, touchLook: false });
+  const click = async (gx, gy) => {
+    const [x, y] = [box.left + (gx + 0.5) * box.scale, box.top + (gy + 0.5) * box.scale];
+    p.canvas.onpointerdown(new PointerEvent("pointerdown", { clientX: x, clientY: y, button: 0, buttons: 1 }));
+    p.canvas.onpointerup(new PointerEvent("pointerup", { clientX: x, clientY: y, button: 0, buttons: 0 }));
+    await new Promise((ok) => setTimeout(ok, 80));
+  };
+  const flags = () => p.sent().filter((m) => m[0] === 8).map((m) => m[3]);
+  at(p, 100, 100);
+  at(p, 110, 100);
+  await click(110, 100);
+  const first = flags();
+  at(p, 120, 100);
+  await click(120, 100);
+  at(p, 130, 104);
+  await click(130, 104);
+  const later = flags();
+  test("at the default step: the click after a rebase homes, later ones don't", () => {
+    eq(first.at(-1), 1, "the first click");
+    eq(later, [0, 0, 0, 0], "moves and clicks after it");
+  });
+}
+
 if (failed) {
   console.log(`mouseinput_test: ${failed} failed`);
   process.exit(1);

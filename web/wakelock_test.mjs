@@ -69,6 +69,16 @@ await test("refused, held at a tap, let go and refused again: the next tap asks 
   assert(!current.released, "held again");
 });
 
+await test("one tap (pointerup, touchend, click) makes one request", async () => {
+  current.released = true;
+  grant = false;
+  await fire(docListeners, "visibilitychange");
+  const before = requests;
+  for (const t of ["pointerup", "touchend", "click"]) for (const f of [...(listeners.get(t) ?? [])]) f();
+  await new Promise((ok) => setTimeout(ok, 0));
+  assert(requests === before + 1, `${requests - before} requests`);
+});
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

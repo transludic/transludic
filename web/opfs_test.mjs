@@ -281,6 +281,15 @@ await test("a Range answer cut short is fetched again; Range stays on", async ()
   assert(server.log.every(([, r]) => r), "nothing fetched whole");
 });
 
+await test("a file too big to fetch whole whose Range answers keep coming short: Range given up, the read works", async () => {
+  reset();
+  game({ "big.u": 40 << 20 });
+  server.faults.set("big.u", ["short", "short", "short", "short"]);
+  const files = await open();
+  assert(await read(files, "big.u", 100, 1000), "read");
+  assert(files.noRange, "Range given up");
+});
+
 await test("a small file whose Range answers keep coming short is fetched whole; others keep Range", async () => {
   reset();
   game({ "small.u": 3 << 20, "big.u": 40 << 20 });

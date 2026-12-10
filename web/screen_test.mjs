@@ -9,9 +9,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const observers = [];
+// (deviceBox: the browser has the device-pixel box (Chrome); else observe() refuses it (Safari).)
+let deviceBox = false;
 globalThis.ResizeObserver = class {
   constructor(f) { this.f = f; observers.push(this); }
-  observe(el, options) { this.el = el; this.options = options; }
+  observe(el, options) {
+    if (options?.box === "device-pixel-content-box" && !deviceBox) throw new TypeError("box");
+    this.el = el;
+    this.options = options;
+  }
 };
 const queries = [];
 globalThis.window = globalThis;
@@ -57,8 +63,12 @@ test("a change of pixel ratio alone resizes the backing store", () => {
   assert(resized === 3, `resized ${resized} times`);
 });
 
-test("the device-pixel box is observed where the browser has it", () => {
+test("the device-pixel box is observed where the browser has it, and then no media query", () => {
+  deviceBox = true;
+  const before = queries.length;
+  trackDevicePixels({ width: 0, height: 0, getBoundingClientRect: () => ({ width: 4, height: 3 }) }, () => {});
   assert(observers.at(-1).options?.box === "device-pixel-content-box", JSON.stringify(observers.at(-1).options));
+  assert(queries.length === before, "no resolution query (the observer sees ratio changes)");
 });
 
 if (failed) {

@@ -1463,7 +1463,9 @@ export class TouchControls {
     const id = "key" in action ? action.key : "mouse" in action ? `mouse${action.mouse}` : "";
     const before = id ? this.pendingAct.get(id) : undefined;
     const gen = this.actGen;
-    if (before) return this.chainAct(id, before.then(() => (down && gen !== this.actGen ? undefined : this.step(action, down, id))));
+    // (A step queued from before everything was let go (releaseAll) is dropped: a press would
+    // hold what was let go, a release would let go of a hold made since, issue 968.)
+    if (before) return this.chainAct(id, before.then(() => (gen !== this.actGen ? undefined : this.step(action, down, id))));
     const later = this.step(action, down, id);
     if (later) this.chainAct(id, later);
   }

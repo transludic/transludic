@@ -97,6 +97,20 @@ await test("a release waiting from before a release-all doesn't let go of a new 
   assert(mine.at(-1) === true, `held again, but: ${mine.join()}`);
 });
 
+await test("two quick taps' chained release from before a release-all doesn't let go of a new hold", async () => {
+  const { c, events } = controls();
+  c.act({ mouse: 0 }, true);
+  c.act({ mouse: 0 }, false); // waits
+  c.act({ mouse: 0 }, true); // chained behind it
+  c.act({ mouse: 0 }, false); // chained too
+  c.release();
+  await sleep(10);
+  c.act({ mouse: 0 }, true);
+  await sleep(300);
+  const mine = events.filter((e) => e[1] === "mouse0").map((e) => e[2]);
+  assert(mine.at(-1) === true, `held again, but: ${mine.join()}`);
+});
+
 // Issue 966: a soft keyboard step that threw stopped every key typed after it.
 await test("a typed key whose step throws doesn't stop the keys after it", async () => {
   const { c, events } = controls();
