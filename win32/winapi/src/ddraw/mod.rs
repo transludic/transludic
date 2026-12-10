@@ -28,6 +28,8 @@ mod tests_review_fixes;
 mod tests_getdc;
 #[cfg(test)]
 mod tests_enum_surfaces;
+#[cfg(test)]
+mod tests_getdc_lock;
 
 pub use clipper::IDirectDrawClipper;
 pub use ddraw::*;

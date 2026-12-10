@@ -1383,6 +1383,15 @@ impl Frame<'_> {
 /// interface (any of its interfaces' ReleaseDC releases it, as Wine's one surface->dc), and the DC.
 static SURFACE_DCS: std::sync::Mutex<Vec<(u32, gdi32::HDC)>> = std::sync::Mutex::new(Vec::new());
 
+/// Whether surface `addr` (the address it was created as) has its GetDC DC out.
+pub fn dc_out(addr: u32) -> bool {
+    SURFACE_DCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|&(s, _)| s == addr)
+}
+
 /// A surface's pixels as a GDI bitmap in its own format (wined3d texture_get_dc makes a DIB
 /// section of the texture's format): 8-bit with its palette, 16-bit RGB565, else 32-bit RGBA.
 fn surface_bitmap(

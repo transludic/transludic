@@ -185,8 +185,8 @@ pub fn get_surface_desc(ctx: &mut Context, this: u32, out: u32) -> DD {
 /// Wine: dlls/ddraw/surface.c surface_lock and surface_validate_lock_desc: the description
 /// (NULL, or a dwSize other than DDSURFACEDESC's or DDSURFACEDESC2's, is DDERR_INVALIDPARAMS)
 /// gets lpSurface cleared first; a rectangle outside the surface (negative, inverted, or past
-/// its size) is DDERR_INVALIDPARAMS; a surface already locked is DDERR_SURFACEBUSY (wined3d's
-/// map); then the surface's description, by size, with lpSurface at the rectangle's first
+/// its size) is DDERR_INVALIDPARAMS; a surface already locked, or with its GetDC DC out, is
+/// DDERR_SURFACEBUSY (wined3d's map); then the surface's description, by size, with lpSurface at the rectangle's first
 /// pixel. IDirectDrawSurface .. 3 get it as a DDSURFACEDESC (ddraw_surface_lock_ddsd).
 pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> DD {
     if out == 0 {
@@ -246,7 +246,10 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
         None
     };
     let mut sb = s.borrow_mut();
-    if sb.locked {
+    // Locked, or its GetDC DC out (Wine: wined3d_texture_get_dc maps the surface until
+    // ReleaseDC, so surface_lock's map fails: test_getdc, ddraw1.c:11752-11755). A Lock before
+    // GetDC stays allowed.
+    if sb.locked || crate::ddraw::ddraw::dc_out(sb.addr) {
         return DD::ERR_SURFACEBUSY;
     }
     sb.locked = true;
