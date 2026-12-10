@@ -995,6 +995,15 @@ pub mod IDirectDrawSurface4 {
         // Wine: dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface (a Z buffer on a device's target
         // becomes its depth buffer: d3d_device_update_depth_stencil)
         let a = surface_of(attachment);
+        // A Z buffer of another size than the surface can't be attached: Windows' answer
+        // (Wine's tests/ddraw4.c test_surface_attachment, 32x32 and 128x128 depth buffers on a
+        // 64x64 target: DDERR_CANNOTATTACHSURFACE, todo_wine; Wine attaches them).
+        if let (Some(s), Some(z)) = (surf(this), surf(a))
+            && z.caps & DDSCAPS_ZBUFFER != 0
+            && (z.width, z.height) != (s.width, s.height)
+        {
+            return DDERR_CANNOTATTACHSURFACE;
+        }
         let added = {
             let mut st = lock();
             if !st.surfaces.contains_key(&a) {

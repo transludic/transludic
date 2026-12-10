@@ -584,6 +584,8 @@ pub mod IDirect3D3 {
             st.depth_stencil = z;
             st.device = dev;
         }
+        // Wine: dlls/ddraw/device.c d3d_device_init: the device holds a reference on its target.
+        set_device_target(ctx, surface);
         {
             let mut st = lock();
             st.map_blend = None;
@@ -734,9 +736,15 @@ pub mod IDirect3DDevice3 {
 
     /// ULONG ()
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
+    // Wine: dlls/ddraw/device.c d3d_device_inner_Release: the last reference releases the
+    // render target (rt_iface).
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice3::Release");
-        obj_release(this)
+        let left = obj_release(this);
+        if left == 0 {
+            set_device_target(ctx, 0);
+        }
+        left
     }
 
     /// HRESULT (D3DDEVICEDESC *hal_desc; D3DDEVICEDESC *hel_desc)
@@ -868,7 +876,9 @@ pub mod IDirect3DDevice3 {
 
     /// HRESULT (IDirectDrawSurface4 *surface; DWORD flags)
     #[win32_derive::dllexport]
-    pub fn SetRenderTarget(_ctx: &mut Context, _this: u32, surface: u32, _flags: u32) -> u32 {
+    // Wine: dlls/ddraw/device.c d3d_device3_SetRenderTarget, d3d_device_set_render_target (a
+    // reference on the new target, the old one released)
+    pub fn SetRenderTarget(ctx: &mut Context, _this: u32, surface: u32, _flags: u32) -> u32 {
         note("IDirect3DDevice3::SetRenderTarget");
         let target = surface_of(surface);
         let Some(s) = surf(target) else {
@@ -881,9 +891,12 @@ pub mod IDirect3DDevice3 {
             .find(|a| surf(*a).is_some_and(|x| x.caps & DDSCAPS_ZBUFFER != 0))
             .and_then(surf)
             .map_or(0, |x| x.obj);
-        let mut st = d3d9::lock();
-        st.render_targets[0] = s.obj;
-        st.depth_stencil = z;
+        {
+            let mut st = d3d9::lock();
+            st.render_targets[0] = s.obj;
+            st.depth_stencil = z;
+        }
+        set_device_target(ctx, surface);
         DD_OK
     }
 
@@ -891,6 +904,10 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn GetRenderTarget(ctx: &mut Context, _this: u32, surface: u32) -> u32 {
         note("IDirect3DDevice3::GetRenderTarget");
+        // Wine: dlls/ddraw/device.c d3d_device3_GetRenderTarget: no out is DDERR_INVALIDPARAMS.
+        if surface == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
         let rt = d3d9::lock().render_targets[0];
         surface_addref(rt);
         out_ptr(ctx, surface, rt);

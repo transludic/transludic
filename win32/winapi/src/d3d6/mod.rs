@@ -37,6 +37,8 @@ mod d3d;
 mod ddraw;
 #[cfg(test)]
 mod edge_tests;
+#[cfg(test)]
+mod tests_device_target;
 
 pub use d3d::*;
 pub use ddraw::*;
@@ -59,6 +61,8 @@ pub const DDERR_INVALIDPARAMS: u32 = 0x8007_0057;
 pub const DDERR_UNSUPPORTED: u32 = 0x8000_4001;
 pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
 pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
+/// DDERR_CANNOTATTACHSURFACE (MAKE_DDHRESULT(10), include/ddraw.h).
+pub const DDERR_CANNOTATTACHSURFACE: u32 = 0x8876_000a;
 pub const DDERR_NOTLOCKED: u32 = 0x8876_0248;
 /// MAKE_DDHRESULT(585) (Wine: include/ddraw.h).
 pub const DDERR_CANTCREATEDC: u32 = 0x8876_0249;
@@ -226,6 +230,10 @@ pub struct State {
     pub ddraw4: u32,
     pub d3d3: u32,
     pub device: u32,
+    /// The surface interface the device renders to, holding a reference on it (Wine:
+    /// d3d_device's rt_iface, AddRef'd by d3d_device_init and SetRenderTarget, released when
+    /// replaced or with the device); 0 for none.
+    pub device_target: u32,
     pub refs: HashMap<u32, u32>,
     pub surfaces: HashMap<u32, Surf>,
     /// IDirect3DTexture2 and IDirectDrawGammaControl interface pointers, to their surface.
@@ -676,7 +684,13 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
         if host::env_var("THESEUS_D3D6_GDI_OVER").is_none_or(|v| v == "0") {
             crate::user32::set_ddraw_primary();
         }
-        caps |= DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER;
+        // Wine: dlls/ddraw/ddraw.c ddraw_surface_create: DDSCAPS_FRONTBUFFER only on a flipping
+        // chain's front (DDSCAPS_FLIP); a lone primary has none (surface.c: "DDSCAPS_FRONTBUFFER
+        // is not actually set if there aren't any backbuffers").
+        caps |= DDSCAPS_VISIBLE;
+        if caps & DDSCAPS_FLIP != 0 {
+            caps |= DDSCAPS_FRONTBUFFER;
+        }
         let primary = new_surface(ctx, caps, caps2, w, h, format);
         lock().primary = primary;
         if flags & DDSD_BACKBUFFERCOUNT != 0 && back_count > 0 {
@@ -762,6 +776,23 @@ fn root_of(st: &State, this: u32) -> u32 {
     match st.surfaces.get(&this) {
         Some(s) if s.root != 0 => s.root,
         _ => this,
+    }
+}
+
+/// The device's render target becomes `target` (a surface interface; 0 for none): a reference
+/// on the new one, then the old one's released (Wine: dlls/ddraw/device.c
+/// d3d_device_set_render_target, IUnknown_AddRef(rt_iface) then IUnknown_Release(old)).
+pub(crate) fn set_device_target(ctx: &mut Context, target: u32) {
+    let old = lock().device_target;
+    if old == target {
+        return;
+    }
+    if target != 0 {
+        surface_addref(target);
+    }
+    lock().device_target = target;
+    if old != 0 {
+        surface_release(ctx, old);
     }
 }
 
