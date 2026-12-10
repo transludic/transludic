@@ -40,6 +40,8 @@ mod tests_mfc;
 #[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
+mod tests_dialog_proc;
+#[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]
 mod wine_tests;

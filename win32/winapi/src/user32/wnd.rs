@@ -152,6 +152,16 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
         .try_proc_addr(super::DefWindowProcW_stdcall)
         .or_else(|| ctx.try_proc_addr(super::DefWindowProcA_stdcall))
         .unwrap_or(0);
+    // The dialog class: DefDlgProcA (the program's import, else its reserved address) and
+    // DLGWINDOWEXTRA bytes (Wine: dlls/win32u/class.c builtin_classes, the "#32770" entry:
+    // DefDlgProcA/W, DLGWINDOWEXTRA). (One procedure per class here: the A one; a W dialog
+    // gets DefDlgProcW from create_dialog.)
+    let dialog = name == "#32770";
+    let (wndproc, wnd_extra) = if dialog {
+        (super::dialog::def_dlg_proc_addr(ctx, false), DLGWINDOWEXTRA)
+    } else {
+        (wndproc, 0)
+    };
     let Some(atom) = user_atom(name) else { return };
     let mut ws = state().windows.borrow_mut();
     ws.classes.push(ClassInfo {
@@ -160,7 +170,7 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
         style: 0,
         wndproc,
         cls_extra: 0,
-        wnd_extra: 0,
+        wnd_extra,
         hinstance: 0,
         hicon: 0,
         hcursor: 0,
@@ -168,9 +178,12 @@ fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
         menu_name: 0,
         hicon_sm: 0,
         extra: Vec::new(),
-        unicode: ctx.try_proc_addr(super::DefWindowProcW_stdcall).is_some(),
+        unicode: !dialog && ctx.try_proc_addr(super::DefWindowProcW_stdcall).is_some(),
     });
 }
+
+/// DLGWINDOWEXTRA: a dialog's extra window bytes (DWLP_MSGRESULT, DWLP_DLGPROC, DWLP_USER...).
+const DLGWINDOWEXTRA: i32 = 30;
 
 fn find_class(ctx: &mut Context, key: &Result<u16, String>) -> Option<u16> {
     ensure_system_class(ctx, key);
@@ -194,6 +207,12 @@ fn find_class_registered(key: &Result<u16, String>) -> Option<u16> {
 pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
     if wndproc == 0 {
         return super::DefWindowProcW(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l);
+    }
+    // The builtin DefDlgProcA/W at their reserved addresses (no guest call needed).
+    if let Some(wide) = super::dialog::reserved_dlg_proc(wndproc) {
+        return super::message::in_window_proc(|| {
+            super::dialog::def_dlg_proc(ctx, hwnd, msg, w, l, wide)
+        });
     }
     // (A procedure address that isn't code, set by the program: Windows faults calling it;
     // here 0, logged, not a host panic.)
@@ -592,6 +611,7 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     // issue 1017: they kept firing for the dead window).
     super::misc::kill_window_timers(hwnd);
     super::mfc::forget_scroll_bars(hwnd);
+    super::dialog::forget(hwnd);
     super::message::drop_window_messages(hwnd);
     host_window_gone(ctx, hwnd);
     true
@@ -604,6 +624,27 @@ fn with_window<R>(hwnd: HWND, f: impl FnOnce(&mut WndInfo) -> R) -> Option<R> {
         .windows
         .get_mut(&hwnd.to_raw())
         .map(f)
+}
+
+/// The dword at `at` of a table window's extra bytes; None for a window without them there
+/// (or not in the table: the legacy host window). No warning, unlike GetWindowLong.
+pub(crate) fn extra_dword(hwnd: u32, at: usize) -> Option<u32> {
+    with_window(HWND::from_raw(hwnd), |w| {
+        w.extra
+            .get(at..at.saturating_add(4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
+    })
+    .flatten()
+}
+
+/// Set the dword at `at` of a table window's extra bytes, if it has them there.
+pub(crate) fn set_extra_dword(hwnd: u32, at: usize, value: u32) {
+    with_window(HWND::from_raw(hwnd), |w| {
+        if let Some(b) = w.extra.get_mut(at..at.saturating_add(4)) {
+            b.copy_from_slice(&value.to_le_bytes());
+        }
+    });
 }
 
 fn get_window_long(hwnd: HWND, index: i32) -> u32 {
@@ -693,6 +734,14 @@ pub fn CallWindowProcW(
     if lpPrevWndFunc == 0 {
         return 0;
     }
+    // DefDlgProcA or W at any address, through CallWindowProcW: DefDlgProcW's handling
+    // (Wine converts the message to the procedure's kind, so a wide one never reaches
+    // DefWindowProcA as text: here, the caller's kind runs).
+    if super::dialog::builtin_dlg_proc(ctx, lpPrevWndFunc).is_some() {
+        return super::message::in_window_proc(|| {
+            super::dialog::def_dlg_proc(ctx, hWnd.to_raw(), Msg, wParam, lParam, true)
+        });
+    }
     call_wndproc(ctx, lpPrevWndFunc, hWnd.to_raw(), Msg, wParam, lParam)
 }
 
@@ -709,6 +758,14 @@ pub fn CallWindowProcA(
     // NULL procedure is 0, not called).
     if lpPrevWndFunc == 0 {
         return 0;
+    }
+    // DefDlgProcA or W at any address, through CallWindowProcA: DefDlgProcA's handling
+    // (Wine converts the message to the procedure's kind, so a wide one never reaches
+    // DefWindowProcA as text: here, the caller's kind runs).
+    if super::dialog::builtin_dlg_proc(ctx, lpPrevWndFunc).is_some() {
+        return super::message::in_window_proc(|| {
+            super::dialog::def_dlg_proc(ctx, hWnd.to_raw(), Msg, wParam, lParam, false)
+        });
     }
     call_wndproc(ctx, lpPrevWndFunc, hWnd.to_raw(), Msg, wParam, lParam)
 }
@@ -1331,14 +1388,52 @@ pub fn FindWindowExW(
 }
 
 /// A modeless dialog (CreateDialogParam) without its template's controls: a hidden "#32770"
-/// window whose messages go straight to the dialog procedure, which gets WM_INITDIALOG.
-/// Enough for splash screens; dialogs never become the host window.
-pub fn create_dialog(ctx: &mut Context, parent: u32, dlgproc: u32, param: u32) -> HWND {
+/// window. As Wine's DIALOG_CreateIndirect (dlls/user32/dialog.c): its window procedure is the
+/// class's (DefDlgProcA; DefDlgProcW for a W dialog while the class keeps the builtin one;
+/// SetClassLong on "#32770" is honoured), the dialog procedure is at DWLP_DLGPROC, the dialog
+/// info (default id: the template's default push button, else IDOK) is made before
+/// WM_INITDIALOG, and WM_INITDIALOG is sent to the window, which DefDlgProc hands the dialog
+/// procedure. The window is put in the table directly rather than through CreateWindowEx, so
+/// it gets no WM_NCCREATE/WM_CREATE (faked): CreateWindowEx would make a dialog created before
+/// the main window the host window (splash screens). Dialogs never become the host window.
+pub fn create_dialog(
+    ctx: &mut Context,
+    parent: u32,
+    dlgproc: u32,
+    param: u32,
+    wide: bool,
+    default_id: Option<u32>,
+) -> HWND {
     const WM_INITDIALOG: u32 = 0x0110;
     const WS_POPUP: u32 = 0x8000_0000;
+    const DWLP_DLGPROC: usize = 4;
     let Some(atom) = find_class(ctx, &Err("#32770".into())) else {
         return HWND::null();
     };
+    let Some((class_proc, class_unicode, extra_len)) = state()
+        .windows
+        .borrow()
+        .classes
+        .iter()
+        .find(|c| c.atom == atom)
+        .map(|c| (c.wndproc, c.unicode, window_extra_len(c.wnd_extra)))
+    else {
+        return HWND::null();
+    };
+    // (A W dialog: DefDlgProcW where the class has the builtin DefDlgProcA, as Wine's
+    // CreateWindowExW of the class takes its W procedure.)
+    let (wndproc, unicode) = match super::dialog::builtin_dlg_proc(ctx, class_proc) {
+        Some(false) if wide => (super::dialog::def_dlg_proc_addr(ctx, true), true),
+        _ => (class_proc, class_unicode),
+    };
+    crate::faked::faked!(
+        "user32",
+        "CreateDialogParam: the dialog window gets no WM_NCCREATE/WM_CREATE/WM_SETFONT (not made through CreateWindowEx)"
+    );
+    let mut extra = vec![0u8; extra_len];
+    if let Some(b) = extra.get_mut(DWLP_DLGPROC..DWLP_DLGPROC + 4) {
+        b.copy_from_slice(&dlgproc.to_le_bytes());
+    }
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
         ws.next_hwnd = ws.next_hwnd.max(0x1_0010) + 4;
@@ -1347,23 +1442,25 @@ pub fn create_dialog(ctx: &mut Context, parent: u32, dlgproc: u32, param: u32) -
             hwnd,
             WndInfo {
                 class: atom,
-                wndproc: dlgproc,
-                unicode: false, // (CreateDialogParam's A/W isn't passed down)
+                wndproc,
+                unicode,
                 style: WS_POPUP,
                 ex_style: 0,
                 parent,
                 id: 0,
                 hinstance: 0,
                 userdata: 0,
-                extra: vec![0; 30], // DLGWINDOWEXTRA
+                extra,
                 rect: RECT::default(),
                 visible: false,
             },
         );
         hwnd
     };
+    super::dialog::init_info(hwnd, default_id);
     log::info!("CreateDialogParam: dialog {hwnd:#x} (no controls)");
-    call_wndproc(ctx, dlgproc, hwnd, WM_INITDIALOG, 0, param);
+    // (wParam: the first tab-stop control, none here.)
+    send_message(ctx, hwnd, WM_INITDIALOG, 0, param);
     HWND::from_raw(hwnd)
 }
 
@@ -1432,13 +1529,6 @@ fn host_window_gone(ctx: &mut Context, hwnd: u32) {
     if let Some(next) = next {
         take_host_window(ctx, next);
     }
-}
-
-/// A window of the dialog class "#32770" (create_dialog's): IsDialogMessage's stand-in for
-/// Wine's NtUserGetDialogInfo(hwnd) != NULL (the dialog rework, gdifix-dlg, keeps real dialog
-/// info).
-pub(crate) fn is_dialog_class(hwnd: u32) -> bool {
-    class_name_of(hwnd).is_some_and(|c| c == "#32770")
 }
 
 /// Whether `hwnd` has a child GetNextDlgTabItem could move to: visible, enabled, WS_TABSTOP

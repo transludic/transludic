@@ -7,7 +7,7 @@
 use runtime::{ContFn, Context};
 
 /// The reserved entries: (address, builtin).
-fn entries() -> [(u32, ContFn); 6] {
+fn entries() -> [(u32, ContFn); 8] {
     [
         (runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),
         (
@@ -32,6 +32,16 @@ fn entries() -> [(u32, ContFn); 6] {
         (
             crate::msvcrt::TYPE_INFO_VECTOR_DTOR,
             crate::msvcrt::type_info_vector_dtor,
+        ),
+        // The dialog class's window procedure for a program that doesn't import DefDlgProc
+        // (user32/dialog.rs).
+        (
+            crate::user32::DEF_DLG_PROC_A,
+            crate::user32::DefDlgProcA_stdcall,
+        ),
+        (
+            crate::user32::DEF_DLG_PROC_W,
+            crate::user32::DefDlgProcW_stdcall,
         ),
     ]
 }

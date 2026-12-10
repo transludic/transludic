@@ -137,7 +137,7 @@ fn dialog_functions_and_cursor() {
             // WM_SETTEXT through DefDlgProcA is DefWindowProcA's: the title is set.
             let title = STR + 0x300;
             crate::guest::write_bytes(&mut ctx.memory, title, b"Dialog\0");
-            assert_eq!(DefDlgProcA(ctx, dlg, Err(0x000c), 0, title), 1);
+            assert_eq!(DefDlgProcA(ctx, dlg, 0x000c, 0, title), 1);
 
             let msg = STR + 0x380;
             ctx.memory
@@ -157,12 +157,7 @@ fn dialog_functions_and_cursor() {
                 0
             );
             let faked = crate::faked::snapshot();
-            for what in [
-                "dialog item functions",
-                "DefDlgProcA",
-                "IsDialogMessage",
-                "CreateCursor",
-            ] {
+            for what in ["dialog item functions", "IsDialogMessage", "CreateCursor"] {
                 assert!(
                     faked.iter().any(|(_, _, w, _)| w.starts_with(what)),
                     "{what} not logged"
