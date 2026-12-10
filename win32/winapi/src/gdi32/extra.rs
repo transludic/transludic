@@ -264,8 +264,8 @@ pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: 
     let (x0, x1) = (i64::from(x), i64::from(x).saturating_add(i64::from(w)));
     let (y0, y1) = (i64::from(y), i64::from(y).saturating_add(i64::from(h)));
     let (bw, bh) = (i64::from(bmp.width), i64::from(bmp.height));
-    let (left, right) = (x0.min(x1).clamp(0, bw), x0.max(x1).clamp(0, bw));
-    let (top, bottom) = (y0.min(y1).clamp(0, bh), y0.max(y1).clamp(0, bh));
+    let (left, right) = (x0.min(x1).max(0).min(bw), x0.max(x1).max(0).min(bw));
+    let (top, bottom) = (y0.min(y1).max(0).min(bh), y0.max(y1).max(0).min(bh));
     let stride = usize::try_from(bmp.stride()).unwrap_or(0);
     let Some(pixels) = crate::guest::bytes_mut(&mut ctx.memory, bmp.pixels, bmp.pixels_len())
     else {
