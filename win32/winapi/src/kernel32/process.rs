@@ -372,9 +372,7 @@ pub fn GetProcessVersion(ctx: &mut Context, ProcessId: u32) -> u32 {
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
-    let read16 = |ctx: &Context, addr: u32| {
-        crate::guest::bytes(&ctx.memory, addr, 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
-    };
+    let read16 = |ctx: &Context, addr: u32| crate::Ptr::<u16>::new(addr).read(&ctx.memory);
     let version = (|| {
         let base = kernel32::lock().image_base;
         let e_lfanew = crate::guest::bytes(&ctx.memory, base.wrapping_add(0x3c), 4)?;

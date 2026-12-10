@@ -653,7 +653,7 @@ pub fn RegSetValueExW(
     // Text is stored as the A functions keep it: ANSI (a character the code page lacks is '?').
     let data = if is_text(dwType) {
         data.chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .map(|c| <[u8; 2]>::try_from(c).map_or(0, u16::from_le_bytes))
             .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
             .collect()
     } else {
