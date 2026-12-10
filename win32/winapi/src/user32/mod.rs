@@ -1,3 +1,6 @@
+mod caret;
+#[cfg(test)]
+mod caret_tests;
 mod dde;
 mod dialog;
 mod display;
@@ -22,6 +25,7 @@ use std::{
     rc::Rc,
 };
 
+pub use caret::*;
 pub use dde::*;
 pub use dialog::*;
 pub use display::*;
