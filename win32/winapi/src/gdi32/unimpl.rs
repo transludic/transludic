@@ -7,6 +7,7 @@
 
 use runtime::Context;
 
+// Wine: dlls/gdi32/icm.c GetICMProfileW (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn GetICMProfileW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("gdi32!GetICMProfileW", 0x0u32, a0, a1, a2)
