@@ -153,9 +153,13 @@ fn create_thread_fails_when_the_host_cannot_spawn() {
         ),
         || {
             let mut ctx = context();
-            ctx.memory = runtime::Memory::leak_new(0x80_0000);
+            // (Room for a thread's 4 MB stack above the image.)
+            ctx.memory = runtime::Memory::leak_new(0x100_0000);
             init_state(0x40_0000, 0..0);
-            reserve_low_memory(0x80_0000);
+            reserve_low_memory(0x100_0000);
+            // A process heap (the TEB's blocks), its range taken from the mapping allocator.
+            assert!(mappings().reserve_at("heap".into(), 0x20_0000, 0x4_0000));
+            lock().process_heap = crate::heap::Heap::new(0x20_0000, 0x4_0000);
             super::thread::FAIL_SPAWN.store(true, std::sync::atomic::Ordering::Relaxed);
             let objects_before = lock().objects.iter().count();
             ctx.memory.write::<u32>(0x2000, 0x55);
