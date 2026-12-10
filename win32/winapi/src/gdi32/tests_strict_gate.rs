@@ -39,14 +39,17 @@ fn regions_as_wine() {
         assert_eq!(&words[4..8], &[0, 0, 30, 10]); // rcBound
         assert_eq!(&words[8..16], &[0, 0, 10, 10, 20, 0, 30, 10]);
         assert_eq!(gdi32::CombineRgn(ctx, d, a, b, 1), gdi32::NULLREGION); // RGN_AND
-        assert_eq!(gdi32::CombineRgn(ctx, d, a, 0, 5), gdi32::SIMPLEREGION); // RGN_COPY
+        assert_eq!(
+            gdi32::CombineRgn(ctx, d, a, gdi32::HRGN::null(), 5),
+            gdi32::SIMPLEREGION
+        ); // RGN_COPY
         assert_eq!(
             gdi32::CombineRgn(ctx, d, a, b, 9),
             gdi32::RGN_ERROR,
             "bad mode"
         );
         assert_eq!(
-            gdi32::CombineRgn(ctx, d, a, 0, 2),
+            gdi32::CombineRgn(ctx, d, a, gdi32::HRGN::null(), 2),
             gdi32::RGN_ERROR,
             "no second source"
         );
@@ -164,17 +167,17 @@ fn clip_box_and_saved_levels() {
             let bmp =
                 gdi32::CreateDIBSection(ctx, dc, Ptr::new(BUF), 0, Ptr::new(BUF + 0x80), 0, 0);
             gdi32::SelectObject(ctx, dc, bmp);
-            let out = Ptr::<RECT>::new(BUF + 0x100);
-            assert_eq!(gdi32::GetClipBox(ctx, dc, out), gdi32::SIMPLEREGION);
+            let out = || Ptr::<RECT>::new(BUF + 0x100);
+            assert_eq!(gdi32::GetClipBox(ctx, dc, out()), gdi32::SIMPLEREGION);
             assert_eq!(ctx.memory.read::<[i32; 4]>(BUF + 0x100), [0, 0, 8, 6]);
             let bogus = gdi32::HDC::from_raw(0x7777);
-            assert_eq!(gdi32::GetClipBox(ctx, bogus, out), gdi32::RGN_ERROR);
+            assert_eq!(gdi32::GetClipBox(ctx, bogus, out()), gdi32::RGN_ERROR);
             assert!(gdi32::PtVisible(ctx, dc, 7, 5));
             assert!(!gdi32::PtVisible(ctx, dc, 8, 0));
             ctx.memory.write(BUF + 0x100, [7i32, 5, 20, 20]);
-            assert!(gdi32::RectVisible(ctx, dc, out));
+            assert!(gdi32::RectVisible(ctx, dc, out()));
             ctx.memory.write(BUF + 0x100, [8i32, 0, 20, 20]);
-            assert!(!gdi32::RectVisible(ctx, dc, out));
+            assert!(!gdi32::RectVisible(ctx, dc, out()));
 
             assert_eq!(gdi32::SaveDC(ctx, dc), 1);
             assert_eq!(gdi32::SaveDC(ctx, dc), 2);
