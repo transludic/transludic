@@ -106,12 +106,18 @@ struct Ring {
     /// (browsers start audio only then), or while the browser suspends it, nothing plays and
     /// the stream drains on its own instead (see host::Drain).
     running: AtomicU32,
+    /// Set by the page once the closed stream's player has stopped and touches the ring no more
+    /// (web/audio.ts RELEASED): the ring can serve another stream (RINGS).
+    released: AtomicU32,
     data: std::cell::UnsafeCell<[u8; RING_BYTES]>,
 }
 unsafe impl Sync for Ring {}
 
 /// About 1.5 s of 44.1 kHz stereo.
 const RING_BYTES: usize = 1 << 18;
+
+/// Rings of closed streams, for the next one once the page let go of them (issue 963).
+static RINGS: crate::ringpool::RingPool<Ring> = crate::ringpool::RingPool::new();
 
 pub struct AudioStream {
     ring: &'static Ring,
@@ -208,7 +214,8 @@ impl AudioStream {
 
 impl Drop for AudioStream {
     /// The page stops playing the ring. The ring itself stays: the page's player may still touch
-    /// its counters until it has stopped.
+    /// its counters until it has stopped, which it says through `released`; another stream
+    /// takes it then (RINGS).
     fn drop(&mut self) {
         let addr = self.ring as *const Ring as u32;
         let args = js_sys::Array::of1(&JsValue::from(addr));
@@ -217,6 +224,7 @@ impl Drop for AudioStream {
             .lock()
             .unwrap()
             .send_async("audio_close", args);
+        RINGS.retire(self.ring);
     }
 }
 
@@ -251,8 +259,14 @@ impl Host {
         self.chan.lock().unwrap().poll_message()
     }
 
+    /// Block until the page has input. Not under `chan` (issue 973): the wait lasts until the
+    /// player does something, and every other thread's file reads, saves and audio calls take
+    /// `chan`. The channel holds no state (each call has its own answer word); WAITING only
+    /// keeps one waiter at a time, as the page's queue answers one (web/host.ts MessageQueue).
     pub fn wait(&self) -> host::Message {
-        self.chan.lock().unwrap().wait_message()
+        static WAITING: Mutex<()> = Mutex::new(());
+        let _one = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        WebHostSendChannel::new().wait_message()
     }
 
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
@@ -260,8 +274,18 @@ impl Host {
     }
 
     pub fn create_audio_stream(&self, spec: host::AudioSpec) -> AudioStream {
-        // Zeroed in place: the ring is too big for a worker's stack.
-        let ring: &'static Ring = Box::leak(unsafe { Box::<Ring>::new_zeroed().assume_init() });
+        // A closed stream's ring the page let go of, its counters back at 0 (the samples left
+        // in it are never read: the player reads from `read` to `write`); or a new one, zeroed
+        // in place (too big for a worker's stack).
+        let ring: &'static Ring = match RINGS.take(|r| r.released.load(Ordering::Acquire) != 0) {
+            Some(ring) => {
+                for c in [&ring.write, &ring.read, &ring.running, &ring.released] {
+                    c.store(0, Ordering::Release);
+                }
+                ring
+            }
+            None => Box::leak(unsafe { Box::<Ring>::new_zeroed().assume_init() }),
+        };
         self.chan.lock().unwrap().audio_open(ring, spec);
         AudioStream {
             ring,
@@ -357,8 +381,8 @@ impl Host {
     /// A named word in wasm memory for test harnesses on the page (globalThis.guestWords[name]()):
     /// the guest's cursor (host::note_cursor), the frames it sent (PRESENTS).
     pub fn word(&self, name: &str, word: &'static AtomicU32) {
-        // Straight to the page, not through `chan`: wait() holds it while it blocks for input,
-        // and a GL or input thread's first frame or cursor would then wait for the user.
+        // Straight to the page, not through `chan` (wait() once held it while it blocked for
+        // input, and a GL or input thread's first frame or cursor then waited for the user).
         let args = js_sys::Array::of2(&JsValue::from(name), &JsValue::from(word.as_ptr() as u32));
         send_to_host("word", args, 0);
     }
