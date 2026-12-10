@@ -385,14 +385,19 @@ pub fn CreateWindowExA(
     ) {
         return hwnd;
     }
+    let Ok(menu) = super::menu::host_create_menu(_dwStyle, _hMenu) else {
+        return HWND::null();
+    };
     let name = ctx.memory.read_str(lpWindowName.addr);
-    state().create_window(CreateWindowArgs {
+    let hwnd = state().create_window(CreateWindowArgs {
         name: name.into(),
         x: X,
         y: Y,
         width: nWidth.value(),
         height: nHeight.value(),
-    })
+    });
+    super::menu::set_host_menu(hwnd.to_raw(), menu);
+    hwnd
 }
 
 #[win32_derive::dllexport]
@@ -427,14 +432,19 @@ pub fn CreateWindowExW(
     ) {
         return hwnd;
     }
+    let Ok(menu) = super::menu::host_create_menu(_dwStyle, _hMenu) else {
+        return HWND::null();
+    };
     let name = ctx.memory.read_wstr(lpWindowName.addr);
-    state().create_window(CreateWindowArgs {
+    let hwnd = state().create_window(CreateWindowArgs {
         name: name.to_string_lossy(),
         x: X,
         y: Y,
         width: nWidth.value(),
         height: nHeight.value(),
-    })
+    });
+    super::menu::set_host_menu(hwnd.to_raw(), menu);
+    hwnd
 }
 
 #[win32_derive::dllexport]

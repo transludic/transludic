@@ -34,19 +34,75 @@ fn image_loads(b: &[u8]) -> bool {
     const PNG_SIGN: u32 = 0x474e_5089;
     let Some(size) = u32_at(b, 0) else { return false };
     if size == PNG_SIGN {
-        // (load_png decodes it with libpng; png's decoder here.)
-        return png::Decoder::new(std::io::Cursor::new(b))
-            .read_info()
-            .is_ok_and(|mut r| {
-                let mut buf = vec![0u8; r.output_buffer_size()];
-                r.next_frame(&mut buf).is_ok()
-            });
+        return png_loads(b);
     }
     if b.len() < 12 || b.len() < size as usize {
         return false;
     }
     let compression = u32_at(b, 16).unwrap_or(u32::MAX);
-    size == 12 || (size == 40 && (compression == 0 || compression == 3))
+    if !(size == 12 || (size == 40 && (compression == 0 || compression == 3))) {
+        return false;
+    }
+    // The header with its colour table, then the colour image (half the height: the other half
+    // is the mask) must be inside the bytes there are (create_icon_frame's "truncated file").
+    dib_sizes(b, size, compression).is_some_and(|(info, color)| {
+        info.checked_add(color).is_some_and(|n| n <= b.len() as u64)
+    })
+}
+
+/// (bitmap_info_size, the colour image's size) of a DIB header: Wine's bitmap_info_size,
+/// DIB_GetBitmapInfo and get_dib_image_size(width, height / 2, bpp).
+fn dib_sizes(b: &[u8], size: u32, compression: u32) -> Option<(u64, u64)> {
+    let (width, height, bpp, info) = if size == 12 {
+        let bpp = u16_at(b, 10)?;
+        let colors: u64 = if bpp <= 8 { 1u64.checked_shl(u32::from(bpp))? } else { 0 };
+        let w = i64::from(u16_at(b, 4)?);
+        let h = i64::from(u16_at(b, 6)?);
+        (w, h, bpp, 12u64.checked_add(colors.checked_mul(3)?)?)
+    } else {
+        let bpp = u16_at(b, 14)?;
+        let w = i64::from(u32_at(b, 4)? as i32);
+        let h = i64::from(u32_at(b, 8)? as i32);
+        let mut colors = u64::from(u32_at(b, 32)?).min(256);
+        if colors == 0 && bpp <= 8 {
+            colors = 1u64.checked_shl(u32::from(bpp))?;
+        }
+        let masks: u64 = if compression == 3 { 3 } else { 0 };
+        let head = u64::from(size).max(40u64.checked_add(masks.checked_mul(4)?)?);
+        (w, h, bpp, head.checked_add(colors.checked_mul(4)?)?)
+    };
+    // ((width * bpp + 31) / 8 & ~3) * |height / 2|
+    let stride = width
+        .checked_mul(i64::from(bpp))?
+        .checked_add(31)?
+        .checked_div(8)?
+        & !3;
+    let rows = height.checked_div(2)?.checked_abs()?;
+    let color = u64::try_from(stride.checked_mul(rows)?).ok()?;
+    Some((info, color))
+}
+
+/// The most a PNG cursor image may decode to here (a cursor is at most 256x256; this leaves room
+/// while keeping a small file claiming a huge image from asking for gigabytes).
+const MAX_PNG_DECODED: usize = 16 << 20;
+
+/// Whether a PNG image decodes (create_icon_frame's PNG_SIGN case: load_png with libpng, which
+/// warns about a bad chunk CRC rather than failing).
+fn png_loads(b: &[u8]) -> bool {
+    let mut d = png::Decoder::new(std::io::Cursor::new(b));
+    d.ignore_checksums(true);
+    let Ok(mut r) = d.read_info() else { return false };
+    let n = r.output_buffer_size();
+    if n > MAX_PNG_DECODED {
+        crate::faked::faked!("user32", "LoadCursorFromFile: a PNG image over 16 MB decoded isn't loaded (no cursor)");
+        return false;
+    }
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(n).is_err() {
+        return false;
+    }
+    buf.resize(n, 0);
+    r.next_frame(&mut buf).is_ok()
 }
 
 /// A .cur (or .ico) file's directory and its first image (cursoricon.c CURSORICON_LoadFromFile):

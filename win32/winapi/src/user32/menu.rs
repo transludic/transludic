@@ -90,7 +90,7 @@ fn find_item(m: &Menus, handle: u32, id: u32, flags: u32, depth: u32) -> Option<
     let mut fallback = None;
     for (i, item) in menu.items.iter().enumerate() {
         if item.f_type & MF_POPUP != 0 {
-            if depth < 16 {
+            if depth < MAX_MENU_DEPTH {
                 if let Some(found) = find_item(m, item.submenu, id, flags, depth.saturating_add(1))
                 {
                     return Some(found);
@@ -176,7 +176,7 @@ fn destroy_menu(m: &mut Menus, h: u32, depth: u32) -> bool {
         return false;
     };
     // Its popups go with it (win32u/menu.c NtUserDestroyMenu).
-    if depth < 16 {
+    if depth < MAX_MENU_DEPTH {
         for item in menu.items {
             if item.f_type & MF_POPUP != 0 {
                 destroy_menu(m, item.submenu, depth.saturating_add(1));
@@ -640,7 +640,10 @@ fn menu_disallowed(ctx: &mut Context, hwnd: HWND) -> bool {
 #[win32_derive::dllexport]
 pub fn GetMenu(ctx: &mut Context, hWnd: HWND) -> HMENU {
     if super::wnd::with_window(hWnd, |_| ()).is_none() {
-        // The legacy host window (no WndInfo): SetMenu's record.
+        // The legacy host window (no WndInfo): SetMenu's record, while it is a window.
+        if !super::wnd::is_window(hWnd.to_raw()) {
+            return 0;
+        }
         return HOST_MENUS.lock().unwrap_or_else(|e| e.into_inner()).get(&hWnd.to_raw()).copied().unwrap_or(0);
     }
     super::GetWindowLongA(ctx, hWnd, -12)
@@ -649,6 +652,32 @@ pub fn GetMenu(ctx: &mut Context, hWnd: HWND) -> HMENU {
 /// Menus SetMenu gave windows without a WndInfo (the legacy host window), whose GWLP_ID
 /// SetWindowLong can't hold.
 static HOST_MENUS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+
+/// The legacy host window's CreateWindowEx (no WndInfo): as win32u/window.c
+/// NtUserCreateWindowEx, a window that isn't a child takes hMenu as its menu, and one that isn't
+/// a menu fails the creation (ERROR_INVALID_MENU_HANDLE): Err.
+pub(crate) fn host_create_menu(style: u32, hmenu: u32) -> Result<u32, ()> {
+    const WS_CHILD: u32 = 0x4000_0000;
+    const WS_POPUP: u32 = 0x8000_0000;
+    if style & (WS_CHILD | WS_POPUP) == WS_CHILD || hmenu == 0 {
+        return Ok(0);
+    }
+    if !is_menu(hmenu) {
+        crate::kernel32::set_last_error(1401);
+        return Err(());
+    }
+    Ok(hmenu)
+}
+
+/// The legacy host window `hwnd` made with `menu` (host_create_menu's); none: its record goes.
+pub(crate) fn set_host_menu(hwnd: u32, menu: u32) {
+    let mut m = HOST_MENUS.lock().unwrap_or_else(|e| e.into_inner());
+    if menu == 0 {
+        m.remove(&hwnd);
+    } else {
+        m.insert(hwnd, menu);
+    }
+}
 
 /// Wine: dlls/win32u/menu.c NtUserSetMenu (set_window_menu): FALSE for a handle that isn't a
 /// menu or a child window; else the menu becomes the window's (GWLP_ID). TRUE.
@@ -726,7 +755,7 @@ fn parse_menu(data: &[u8], hmenu: u32, depth: u32) -> Option<&[u8]> {
         }
         rest = r;
         if flags & MF_POPUP != 0 {
-            if depth >= 16 {
+            if depth >= MAX_MENU_DEPTH {
                 return None;
             }
             let sub = create_menu(true);
@@ -779,6 +808,30 @@ fn load_menu_template(data: &[u8]) -> HMENU {
     h
 }
 
+/// The id a "#..." resource name gives: Wine's get_res_nameW, RtlUnicodeStringToInteger(base
+/// 10): leading white space and a sign skipped, digits up to the first non-digit (none: 0), the
+/// value wrapping as a ULONG (a minus negates it); a value with a high word is None
+/// (ERROR_INVALID_PARAMETER).
+fn res_id(digits: &[u16]) -> Option<u32> {
+    let mut it = digits.iter().copied().skip_while(|&c| c <= u16::from(b' ')).peekable();
+    let mut negative = false;
+    if let Some(&c) = it.peek() {
+        if c == u16::from(b'-') || c == u16::from(b'+') {
+            negative = c == u16::from(b'-');
+            it.next();
+        }
+    }
+    let mut value = 0u32;
+    for c in it {
+        let Some(d) = char::from_u32(u32::from(c)).and_then(|ch| ch.to_digit(10)) else { break };
+        value = value.wrapping_mul(10).wrapping_add(d);
+    }
+    if negative {
+        value = value.wrapping_neg();
+    }
+    (value >> 16 == 0).then_some(value)
+}
+
 fn load_menu(ctx: &mut Context, hinstance: u32, name: u32, wide: bool) -> HMENU {
     const RT_MENU: u32 = 4;
     let units;
@@ -792,10 +845,9 @@ fn load_menu(ctx: &mut Context, hinstance: u32, name: u32, wide: bool) -> HMENU 
         // without regard to case (Wine: dlls/kernelbase/loader.c get_res_nameW, '#' with
         // RtlUnicodeStringToInteger, else RtlUpcaseUnicodeString).
         if s.first() == Some(&u16::from(b'#')) {
-            let digits = String::from_utf16_lossy(s.get(1..).unwrap_or(&[]));
-            match digits.parse::<u32>() {
-                Ok(id) => exe::ResourceName::Id(id & 0xffff),
-                Err(_) => {
+            match res_id(s.get(1..).unwrap_or(&[])) {
+                Some(id) => exe::ResourceName::Id(id),
+                None => {
                     crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
                     return 0;
                 }
@@ -804,8 +856,11 @@ fn load_menu(ctx: &mut Context, hinstance: u32, name: u32, wide: bool) -> HMENU 
             units = s
                 .iter()
                 .map(|&c| {
+                    // Only a one-to-one mapping (RtlUpcaseUnicodeString maps unit for unit).
                     char::from_u32(u32::from(c))
-                        .and_then(|ch| ch.to_uppercase().next())
+                        .map(char::to_uppercase)
+                        .filter(|u| u.len() == 1)
+                        .and_then(|mut u| u.next())
                         .and_then(|ch| u16::try_from(u32::from(ch)).ok())
                         .unwrap_or(c)
                 })
