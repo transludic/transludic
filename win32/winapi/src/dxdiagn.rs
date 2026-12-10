@@ -185,12 +185,12 @@ fn copy_name(ctx: &mut Context, out: u32, cch: u32, name: &str) -> u32 {
 fn alloc_bstr(ctx: &mut Context, s: &str) -> u32 {
     let units: Vec<u16> = s.encode_utf16().collect();
     let bytes = (units.len() as u32).saturating_mul(2);
-    let p = crate::kernel32::lock()
+    let Some(p) = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, bytes.saturating_add(6));
-    if p == 0 {
+        .try_alloc(&mut ctx.memory, bytes.saturating_add(6))
+    else {
         return 0;
-    }
+    };
     ctx.memory.write::<u32>(p, bytes);
     let mut at = p.wrapping_add(4);
     for u in units {
