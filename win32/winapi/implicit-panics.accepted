@@ -3399,7 +3399,6 @@ user32/message.rs::MessageQueue::enqueue_message::arith::v.1+dy 1
 user32/message.rs::MessageQueue::enqueue_message::unwrap::VIEW_SCROLL.lock().unwrap() 1
 user32/message.rs::MessageQueue::msg_from_message::explicit::unreachable!("convertedinenqueue_message") 1
 user32/message.rs::MessageQueue::msg_from_message::explicit::unreachable!() 1
-user32/message.rs::PostThreadMessageA::unwrap::THREAD_MESSAGES.lock().unwrap() 1
 user32/message.rs::add_pump_hook::unwrap::PUMP_HOOKS.lock().unwrap() 1
 user32/message.rs::dinput_reads::arith::left-=dinput_gain(v,k) 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/message.rs::dinput_reads::arith::v+1 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
@@ -3407,9 +3406,6 @@ user32/message.rs::dinput_reads::arith::v+=1 1 # cursor warp and tap ordering (H
 user32/message.rs::peek_message::index::queue.messages[i] 1
 user32/message.rs::peek_message::unwrap::queue.messages.remove(i).unwrap() 1
 user32/message.rs::peek_thread_message::index::queue[i] 1
-user32/message.rs::peek_thread_message::unwrap::THREAD_MESSAGES.lock().unwrap() 1
-user32/message.rs::read_thread_message::unwrap::THREAD_MESSAGES.lock().unwrap() 2
-user32/message.rs::read_thread_message::unwrap::THREAD_MESSAGE_POSTED.wait(queue).unwrap() 1
 user32/message.rs::read_thread_message::unwrap::crate::gil::wait_until(None,take,||None).unwrap() 1
 user32/message.rs::run_pump_hooks::index::PUMP_HOOKS.lock().unwrap()[i] 1
 user32/message.rs::take_view_scroll::unwrap::VIEW_SCROLL.lock().unwrap() 1
