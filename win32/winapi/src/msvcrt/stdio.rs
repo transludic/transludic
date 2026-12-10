@@ -449,6 +449,11 @@ fn open(ctx: &mut Context, path: &str, mode: &str) -> Option<(i32, u32)> {
     // A change to a file THESEUS_OVERLAY supplies goes to a real copy, never the shared
     // overlay ("w" replaces it; "a" and "+" keep its contents).
     let host_path = if mode.starts_with(['r', 'R']) && !plus {
+        // A directory only the overlay has: EACCES, as _open gives (issue 1268).
+        if kernel32::overlay_only_dir(path) {
+            super::path::set_oserr(ctx, 5);
+            return None;
+        }
         kernel32::resolve_path(path)
     } else {
         match kernel32::resolve_for_write(path, !mode.starts_with(['w', 'W'])) {

@@ -615,6 +615,7 @@ fn every_writer_refuses_an_overlay_directory_name() {
             for mode in [&b"w\0"[..], b"a\0"] {
                 put_a(&mut ctx, 0x2100, mode);
                 assert_eq!(crate::msvcrt::fopen(&mut ctx, 0x2000, 0x2100), 0);
+                assert_eq!(errno(&mut ctx), 13);
             }
             put_a(&mut ctx, 0x2200, b"S\0");
             put_a(&mut ctx, 0x2300, b"k\0");
@@ -624,6 +625,20 @@ fn every_writer_refuses_an_overlay_directory_name() {
             assert!(!WritePrivateProfileStringA(
                 &mut ctx, 0x2200, 0x2300, 0x2400, 0x2500
             ));
+            assert_eq!(last_error(), 5);
+            // Deleting a key (NULL string) or a whole section (NULL key) is refused the same.
+            set_last_error(0xdeadbeef);
+            assert!(!WritePrivateProfileStringA(&mut ctx, 0x2200, 0x2300, 0, 0x2500));
+            assert_eq!(last_error(), 5);
+            set_last_error(0xdeadbeef);
+            assert!(!WritePrivateProfileStringA(&mut ctx, 0x2200, 0, 0, 0x2500));
+            assert_eq!(last_error(), 5);
+            // fopen "r" is EACCES as _open(_O_RDONLY) is.
+            put_a(&mut ctx, 0x2100, b"r\0");
+            assert_eq!(crate::msvcrt::fopen(&mut ctx, 0x2000, 0x2100), 0);
+            assert_eq!(errno(&mut ctx), 13);
+            assert_eq!(crate::msvcrt::_open(&mut ctx, 0x2000, 0, 0), -1);
+            assert_eq!(errno(&mut ctx), 13);
             put_a(&mut ctx, 0x2600, b"Save\\src.sav\0");
             set_last_error(0xdeadbeef);
             assert!(!CopyFileA(&mut ctx, Ptr::new(0x2600), Ptr::new(0x2000), false));

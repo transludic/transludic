@@ -301,6 +301,12 @@ pub fn WritePrivateProfileStringA(
         super::set_last_error(5); // ERROR_ACCESS_DENIED
         return false;
     };
+    // A directory only the overlay has isn't a profile, whatever the call would change
+    // (deleting a key or section too): ERROR_ACCESS_DENIED (issue 1268).
+    if super::file::overlay_only_dir(&guest) {
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
     let path = super::resolve_path(&guest);
     if guest != file {
         // Windows always has its Windows directory: made here the first time a program writes

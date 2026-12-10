@@ -145,7 +145,9 @@ pub(crate) fn resolve_for_write(path: &str, keep: bool) -> Result<std::path::Pat
         .as_ref()
         .is_some_and(|m| m.values().any(|p| *p == ov))
     {
+        // (A soft kind: a strict run must not abort on a game rewriting a save it reads.)
         crate::faked::faked!(
+            kind: "differs",
             "kernel32",
             "THESEUS_OVERLAY copy-up of a file another CreateFile handle has open: that handle keeps the overlay's contents (CRT descriptors aren't seen)"
         );
