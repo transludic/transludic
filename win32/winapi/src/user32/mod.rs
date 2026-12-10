@@ -2,6 +2,10 @@ mod caret;
 #[cfg(test)]
 mod caret_tests;
 #[cfg(test)]
+mod charcase_tests;
+#[cfg(test)]
+mod window_tree_tests;
+#[cfg(test)]
 mod accel_tests;
 mod dde;
 mod dialog;

@@ -43,7 +43,12 @@ pub struct WndInfo {
     pub unicode: bool,
     pub style: u32,
     pub ex_style: u32,
+    /// The parent window (a WS_CHILD window's); 0 for a top-level window, whose parent is the
+    /// desktop (Wine: WND.parent, the desktop for top-level windows).
     pub parent: u32,
+    /// The owner window (a top-level window's: always a top-level window itself); 0 for none
+    /// (Wine: WND.owner).
+    pub owner: u32,
     pub id: u32,
     pub hinstance: u32,
     pub userdata: u32,
@@ -422,6 +427,61 @@ pub fn GetClassInfoExA(ctx: &mut Context, _hInstance: u32, lpszClass: u32, lpwcx
     get_class_info_ex(ctx, lpszClass, lpwcx, false)
 }
 
+const HWND_MESSAGE: u32 = 0xffff_fffd;
+const ERROR_TLW_WITH_WSCHILD: u32 = 1406;
+
+/// The top-level window a would-be owner stands for: itself, or for a child window its first
+/// ancestor that isn't a child (Wine: server/window.c create_window "owner must be a top-level
+/// window"); the desktop owns nothing (0).
+fn top_level_owner(owner: u32) -> u32 {
+    if owner == super::DESKTOP_HWND {
+        return 0;
+    }
+    let mut h = owner;
+    for _ in 0..64 {
+        match with_window(HWND::from_raw(h), |w| (w.style, w.parent)) {
+            Some((style, parent)) if style & WS_CHILD != 0 && parent != 0 => h = parent,
+            _ => break,
+        }
+    }
+    h
+}
+
+/// CreateWindowEx's hWndParent as the new window's (parent, owner). Wine: dlls/win32u/window.c
+/// NtUserCreateWindowEx and server/window.c create_window: a WS_CHILD window's hWndParent is
+/// its parent, and it has none it fails with ERROR_TLW_WITH_WSCHILD; any other window is
+/// top-level and hWndParent is its owner, made top-level. A handle that names no window fails
+/// with ERROR_INVALID_WINDOW_HANDLE (the legacy host window is one). None: creation fails.
+fn parent_and_owner(hwnd_parent: u32, style: u32) -> Option<(u32, u32)> {
+    if hwnd_parent == 0 {
+        if style & WS_CHILD != 0 {
+            crate::kernel32::set_last_error(ERROR_TLW_WITH_WSCHILD);
+            return None;
+        }
+        return Some((0, 0));
+    }
+    if hwnd_parent == HWND_MESSAGE {
+        crate::faked::faked!(
+            "user32",
+            "CreateWindowEx(HWND_MESSAGE): a message-only window is a top-level window here"
+        );
+        return Some((0, 0));
+    }
+    if hwnd_parent != super::DESKTOP_HWND && !is_window(hwnd_parent) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return None;
+    }
+    if style & WS_CHILD != 0 {
+        let parent = if hwnd_parent == super::DESKTOP_HWND {
+            0
+        } else {
+            hwnd_parent
+        };
+        return Some((parent, 0));
+    }
+    Some((0, top_level_owner(hwnd_parent)))
+}
+
 /// CreateWindowEx for a class registered with RegisterClassEx. Returns None for classes
 /// only window.rs knows (RegisterClass), which keep the old single-window path.
 pub fn create_window_ex(
@@ -459,6 +519,9 @@ pub fn create_window_ex(
         h = 480;
     }
     let top_level = style & WS_CHILD == 0;
+    let Some((tree_parent, owner)) = parent_and_owner(parent, style) else {
+        return Some(HWND::null());
+    };
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
         ws.next_hwnd = ws.next_hwnd.max(0x1_0010) + 4;
@@ -471,7 +534,8 @@ pub fn create_window_ex(
                 unicode,
                 style,
                 ex_style,
-                parent,
+                parent: tree_parent,
+                owner,
                 id: if top_level { 0 } else { menu },
                 hinstance,
                 userdata: 0,
@@ -550,11 +614,73 @@ pub fn create_window_ex(
 
 #[win32_derive::dllexport]
 pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
-    let hwnd = hWnd.to_raw();
-    if !state().windows.borrow().windows.contains_key(&hwnd) {
+    destroy_window_tree(ctx, hWnd.to_raw(), 0)
+}
+
+/// The windows whose `key` (parent or owner) is `hwnd`.
+fn windows_with(hwnd: u32, key: fn(&WndInfo) -> u32) -> Vec<u32> {
+    state()
+        .windows
+        .borrow()
+        .windows
+        .iter()
+        .filter(|(_, w)| key(w) == hwnd)
+        .map(|(&h, _)| h)
+        .collect()
+}
+
+/// Wine: dlls/win32u/window.c NtUserDestroyWindow: the windows it owns are destroyed first,
+/// then WM_DESTROY goes to it and to its descendants, parents first (send_destroy_message),
+/// then each is freed, children first, with WM_NCDESTROY (destroy_window). Every window is the
+/// one thread's here, so none is left to another thread. (`depth` bounds a window tree made
+/// cyclic by SetParent.)
+fn destroy_window_tree(ctx: &mut Context, hwnd: u32, depth: u32) -> bool {
+    if depth > 64 || !state().windows.borrow().windows.contains_key(&hwnd) {
+        if depth == 0 {
+            crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        }
         return false;
     }
+    let top_level = with_window(HWND::from_raw(hwnd), |w| w.parent == 0).unwrap_or(false);
+    if top_level {
+        for owned in windows_with(hwnd, |w| if w.parent == 0 { w.owner } else { 0 }) {
+            if owned != hwnd {
+                destroy_window_tree(ctx, owned, depth.saturating_add(1));
+            }
+        }
+    }
+    if !state().windows.borrow().windows.contains_key(&hwnd) {
+        return true; // (an owned window's WM_DESTROY destroyed it)
+    }
+    send_destroy_message(ctx, hwnd, depth);
+    free_window(ctx, hwnd, depth);
+    true
+}
+
+/// WM_DESTROY to `hwnd`, then to each of its children's subtrees (Wine: send_destroy_message).
+fn send_destroy_message(ctx: &mut Context, hwnd: u32, depth: u32) {
+    if depth > 64 || !state().windows.borrow().windows.contains_key(&hwnd) {
+        return;
+    }
     send_message(ctx, hwnd, WM_DESTROY, 0, 0);
+    for child in windows_with(hwnd, |w| w.parent) {
+        if child != hwnd {
+            send_destroy_message(ctx, child, depth.saturating_add(1));
+        }
+    }
+}
+
+/// Free `hwnd`'s children (children first), then send it WM_NCDESTROY and forget it (Wine:
+/// destroy_window).
+fn free_window(ctx: &mut Context, hwnd: u32, depth: u32) {
+    if depth > 64 || !state().windows.borrow().windows.contains_key(&hwnd) {
+        return;
+    }
+    for child in windows_with(hwnd, |w| w.parent) {
+        if child != hwnd {
+            free_window(ctx, child, depth.saturating_add(1));
+        }
+    }
     send_message(ctx, hwnd, WM_NCDESTROY, 0, 0);
     let mut ws = state().windows.borrow_mut();
     ws.windows.remove(&hwnd);
@@ -572,7 +698,6 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     ws.texts.remove(&hwnd);
     drop(ws);
     super::paint::forget(hwnd);
-    true
 }
 
 fn with_window<R>(hwnd: HWND, f: impl FnOnce(&mut WndInfo) -> R) -> Option<R> {
@@ -588,6 +713,9 @@ fn get_window_long(hwnd: HWND, index: i32) -> u32 {
     with_window(hwnd, |w| match index {
         GWL_WNDPROC => w.wndproc,
         GWL_HINSTANCE => w.hinstance,
+        // Wine: dlls/win32u/window.c get_window_long_size: the parent, or a top-level
+        // window's owner.
+        GWL_HWNDPARENT if w.parent == 0 => w.owner,
         GWL_HWNDPARENT => w.parent,
         GWL_ID => w.id,
         GWL_STYLE => w.style,
@@ -614,6 +742,9 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
         let slot = match index {
             GWL_WNDPROC => &mut w.wndproc,
             GWL_HINSTANCE => &mut w.hinstance,
+            // Wine: set_window_long_size: a top-level window's owner (set_window_owner), else
+            // its parent (NtUserSetParent, which here only relinks it).
+            GWL_HWNDPARENT if w.parent == 0 => &mut w.owner,
             GWL_HWNDPARENT => &mut w.parent,
             GWL_ID => &mut w.id,
             GWL_STYLE => &mut w.style,
@@ -750,7 +881,7 @@ fn note_activated(hwnd: u32) {
     for _ in 0..64 {
         ws.last_active.insert(owner, hwnd);
         match ws.windows.get(&owner) {
-            Some(w) if w.style & WS_CHILD == 0 && w.parent != 0 => owner = w.parent,
+            Some(w) if w.parent == 0 && w.owner != 0 => owner = w.owner,
             _ => break,
         }
     }
@@ -1190,6 +1321,7 @@ pub fn create_dialog(ctx: &mut Context, parent: u32, dlgproc: u32, param: u32) -
     let Some(atom) = find_class(ctx, &Err("#32770".into())) else {
         return HWND::null();
     };
+    let owner = top_level_owner(parent);
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
         ws.next_hwnd = ws.next_hwnd.max(0x1_0010) + 4;
@@ -1202,7 +1334,8 @@ pub fn create_dialog(ctx: &mut Context, parent: u32, dlgproc: u32, param: u32) -
                 unicode: false, // (CreateDialogParam's A/W isn't passed down)
                 style: WS_POPUP,
                 ex_style: 0,
-                parent,
+                parent: 0,
+                owner,
                 id: 0,
                 hinstance: 0,
                 userdata: 0,
@@ -1435,20 +1568,104 @@ pub fn EnableWindow(ctx: &mut Context, hWnd: HWND, bEnable: bool) -> bool {
 }
 
 /// Wine: dlls/win32u/window.c get_parent: the owner of a WS_POPUP window, the parent of a
-/// WS_CHILD one, else 0 (a top-level window's owner isn't its parent); an invalid window is 0
-/// with ERROR_INVALID_WINDOW_HANDLE.
+/// WS_CHILD one, else 0 (by style: a child made WS_POPUP answers its owner, none); an invalid
+/// window is 0 with ERROR_INVALID_WINDOW_HANDLE.
 #[win32_derive::dllexport]
 pub fn GetParent(_ctx: &mut Context, hWnd: HWND) -> HWND {
-    let Some((style, parent)) = with_window(hWnd, |w| (w.style, w.parent)) else {
+    if hWnd.to_raw() == super::DESKTOP_HWND {
+        return HWND::null(); // (WND_DESKTOP: 0, no error)
+    }
+    let Some((style, parent, owner)) = with_window(hWnd, |w| (w.style, w.parent, w.owner)) else {
         if legacy_host_window() != Some(hWnd.to_raw()) {
             crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         }
         return HWND::null();
     };
-    if style & (WS_POPUP | WS_CHILD) != 0 {
-        HWND::from_raw(parent)
+    if style & WS_POPUP != 0 {
+        HWND::from_raw(owner)
+    } else if style & WS_CHILD != 0 {
+        HWND::from_raw(if parent == 0 {
+            super::DESKTOP_HWND
+        } else {
+            parent
+        })
     } else {
         HWND::null()
+    }
+}
+
+const GA_PARENT: u32 = 1;
+const GA_ROOT: u32 = 2;
+const GA_ROOTOWNER: u32 = 3;
+
+/// Wine: dlls/win32u/window.c NtUserGetAncestor:
+/// - GA_PARENT: the parent (the desktop for a top-level window); the desktop has none (0); an
+///   invalid window is 0 with ERROR_INVALID_WINDOW_HANDLE.
+/// - GA_ROOT: the window's last ancestor below the desktop (itself when top-level); 0 for the
+///   desktop and for an invalid window.
+/// - GA_ROOTOWNER: GetParent followed to the end (parents, then owners of popups); 0 for the
+///   desktop. An invalid window is returned as it is (GetParent of it is 0, with
+///   ERROR_INVALID_WINDOW_HANDLE).
+/// - Any other flag: 0, no error.
+#[win32_derive::dllexport]
+pub fn GetAncestor(ctx: &mut Context, hwnd: HWND, gaFlags: u32) -> HWND {
+    let h = hwnd.to_raw();
+    let desktop = super::DESKTOP_HWND;
+    match gaFlags {
+        GA_PARENT => {
+            if h == desktop {
+                return HWND::null();
+            }
+            if legacy_host_window() == Some(h) {
+                return HWND::from_raw(desktop);
+            }
+            match with_window(hwnd, |w| w.parent) {
+                Some(0) => HWND::from_raw(desktop),
+                Some(p) => HWND::from_raw(p),
+                None => {
+                    crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+                    HWND::null()
+                }
+            }
+        }
+        GA_ROOT => {
+            // (The desktop has no parents to list: 0, as Wine's test_parent_owner records.)
+            if h == desktop {
+                return HWND::null();
+            }
+            if legacy_host_window() == Some(h) {
+                return hwnd;
+            }
+            let mut cur = h;
+            for _ in 0..64 {
+                match with_window(HWND::from_raw(cur), |w| w.parent) {
+                    Some(0) => return HWND::from_raw(cur),
+                    Some(p) => cur = p,
+                    None if cur == h => {
+                        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+                        return HWND::null();
+                    }
+                    // A parent that is no window any more (destroyed under its child).
+                    None => return HWND::from_raw(cur),
+                }
+            }
+            HWND::from_raw(cur)
+        }
+        GA_ROOTOWNER => {
+            if h == desktop {
+                return HWND::null();
+            }
+            let mut cur = hwnd;
+            for _ in 0..64 {
+                let p = GetParent(ctx, cur);
+                if p.is_null() {
+                    break;
+                }
+                cur = p;
+            }
+            cur
+        }
+        _ => HWND::null(),
     }
 }
 
@@ -1480,9 +1697,9 @@ fn children(parent: u32) -> Vec<u32> {
         .iter()
         .filter(|(_, w)| {
             if parent == 0 || parent == super::DESKTOP_HWND {
-                w.style & WS_CHILD == 0
+                w.parent == 0
             } else {
-                w.style & WS_CHILD != 0 && w.parent == parent
+                w.parent == parent
             }
         })
         .map(|(&h, _)| h)
@@ -1514,7 +1731,7 @@ pub fn GetWindow(_ctx: &mut Context, hWnd: u32, uCmd: u32) -> u32 {
             _ => 0,
         };
     }
-    let Some((style, parent)) = with_window(HWND::from_raw(hwnd), |w| (w.style, w.parent)) else {
+    let Some((parent, owner)) = with_window(HWND::from_raw(hwnd), |w| (w.parent, w.owner)) else {
         note_legacy_host(hwnd, "GetWindow");
         const ERROR_INVALID_HANDLE: u32 = 6;
         crate::kernel32::set_last_error(if uCmd == GW_OWNER {
@@ -1524,7 +1741,7 @@ pub fn GetWindow(_ctx: &mut Context, hWnd: u32, uCmd: u32) -> u32 {
         });
         return 0;
     };
-    let siblings = || children(if style & WS_CHILD != 0 { parent } else { 0 });
+    let siblings = || children(parent);
     match uCmd {
         GW_HWNDFIRST => siblings().first().copied().unwrap_or(0),
         GW_HWNDLAST => siblings().last().copied().unwrap_or(0),
@@ -1540,8 +1757,7 @@ pub fn GetWindow(_ctx: &mut Context, hWnd: u32, uCmd: u32) -> u32 {
             };
             j.and_then(|j| list.get(j)).copied().unwrap_or(0)
         }
-        GW_OWNER if style & WS_CHILD == 0 => parent,
-        GW_OWNER => 0,
+        GW_OWNER => owner,
         GW_CHILD => children(hwnd).first().copied().unwrap_or(0),
         _ => 0,
     }

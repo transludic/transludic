@@ -17,7 +17,17 @@ pub fn SetParent(_ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HW
         .borrow_mut()
         .windows
         .get_mut(&hWndChild.to_raw())
-        .map(|w| std::mem::replace(&mut w.parent, hWndNewParent.to_raw()))
+        .map(|w| {
+            // (0 stands for the desktop: a top-level window.)
+            let new = match hWndNewParent.to_raw() {
+                super::DESKTOP_HWND => 0,
+                p => p,
+            };
+            match std::mem::replace(&mut w.parent, new) {
+                0 => super::DESKTOP_HWND,
+                p => p,
+            }
+        })
         .unwrap_or(0);
     HWND::from_raw(old)
 }
