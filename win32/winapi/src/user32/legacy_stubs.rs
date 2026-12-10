@@ -99,11 +99,6 @@ pub fn ReuseDDElParam(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4
 }
 
 #[win32_derive::dllexport]
-pub fn SetMenuItemBitmaps(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
-    crate::unimplemented_call!("user32!SetMenuItemBitmaps", 0x0u32, a0, a1, a2, a3, a4)
-}
-
-#[win32_derive::dllexport]
 pub fn SetScrollPos(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
     crate::unimplemented_call!("user32!SetScrollPos", 0x0u32, a0, a1, a2, a3)
 }
