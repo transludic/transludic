@@ -1002,6 +1002,14 @@ fn private_profile_int(ctx: &Context, app: u32, key: u32, default: i32, file: &s
     profile_int(profile_value(file, &app, &key).as_deref(), default)
 }
 
+/// Whether Windows' IniFileMapping registry key maps sections of `file` to the registry by
+/// default (win.ini and system.ini): only those reads do less than Windows here, so only they
+/// report it (a game's own .ini is read as a plain file on Windows too).
+pub(crate) fn ini_file_mapped(file: &str) -> bool {
+    let name = file.rsplit(['\\', '/']).next().unwrap_or(file);
+    name.eq_ignore_ascii_case("win.ini") || name.eq_ignore_ascii_case("system.ini")
+}
+
 /// An INI file's value: `[app]` sections and `key=value` lines, case-insensitive (a missing
 /// file or key: None). The file name is a guest path (a bare name means the Windows directory
 /// on Windows; here, the current directory).
@@ -1013,10 +1021,12 @@ fn private_profile_int(ctx: &Context, app: u32, key: u32, default: i32, file: &s
 /// as faked. Wine first looks up HKLM\\...\\IniFileMapping, which can redirect a file's section to
 /// the registry; there are no such mappings here (faked).
 fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
-    crate::faked::faked!(
-        "kernel32",
-        "GetPrivateProfile*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
-    );
+    if ini_file_mapped(file) {
+        crate::faked::faked!(
+            "kernel32",
+            "GetPrivateProfile*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
+        );
+    }
     let data = match host::fs::read(super::resolve_path(file)) {
         Ok(d) => {
             set_last_error(0);
