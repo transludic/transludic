@@ -412,3 +412,46 @@ fn profile_open_errors_before_null_section() {
         },
     );
 }
+
+// Wine: kernel32 tests heap.c 1534-1543 (GlobalUnlock) and 2299-2308 (LocalUnlock): expected
+// values ported
+/// Review 4 of k32minor, bug 2: unlocking a moveable block to a count of 0 is FALSE with
+/// NO_ERROR; unlocking it again is FALSE with ERROR_NOT_LOCKED. Bug 1: a growth that moves an
+/// unlocked moveable block leaves no ERROR_NOT_ENOUGH_MEMORY behind (no in-place try first).
+#[test]
+fn moveable_unlock_errors_and_growth() {
+    in_own_process(
+        concat!(module_path!(), "::moveable_unlock_errors_and_growth"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let h = GlobalAlloc(&mut ctx, super::GMEM::MOVEABLE, 16);
+            assert_ne!(h, 0);
+            assert_eq!(GlobalLock(&mut ctx, h), h);
+            assert_eq!(GlobalLock(&mut ctx, h), h);
+            assert!(GlobalUnlock(&mut ctx, h));
+            set_last_error(0xdeadbeef);
+            assert!(!GlobalUnlock(&mut ctx, h));
+            assert_eq!(last_error(), 0);
+            set_last_error(0xdeadbeef);
+            assert!(!GlobalUnlock(&mut ctx, h));
+            assert_eq!(last_error(), 158);
+            let l = LocalAlloc(&mut ctx, 0x2, 16); // LMEM_MOVEABLE
+            assert_ne!(l, 0);
+            assert_ne!(LocalLock(&mut ctx, l), 0);
+            set_last_error(0xdeadbeef);
+            assert!(!LocalUnlock(&mut ctx, l));
+            assert_eq!(last_error(), 0);
+            set_last_error(0xdeadbeef);
+            assert!(!LocalUnlock(&mut ctx, l));
+            assert_eq!(last_error(), 158);
+            // A growth past the next block: moved, and the last error untouched.
+            let g = GlobalAlloc(&mut ctx, super::GMEM::MOVEABLE, 16);
+            let _after = GlobalAlloc(&mut ctx, super::GMEM::empty(), 16);
+            set_last_error(0xdeadbeef);
+            let moved = GlobalReAlloc(&mut ctx, g, 0x1000, super::GMEM::empty());
+            assert_ne!(moved, 0);
+            assert_eq!(last_error(), 0xdeadbeef);
+        },
+    );
+}

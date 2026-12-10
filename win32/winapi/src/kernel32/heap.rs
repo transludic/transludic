@@ -411,10 +411,15 @@ pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -
         flags |= HEAP_FLAGS::REALLOC_IN_PLACE_ONLY;
     }
     let state = lock();
-    // A moveable block keeps its handle on Windows: in place first (a shrink always fits),
-    // moved only when it must be.
+    // A moveable block keeps its handle on Windows: a shrink (or the same size) stays in
+    // place, since it always fits; a growth goes straight to the moving realloc (an in-place try
+    // would report a refused growth and leave ERROR_NOT_ENOUGH_MEMORY behind on success).
     let mut p = 0;
-    if locks.is_some() && !flags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY) {
+    if locks.is_some()
+        && !flags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY)
+        && state.process_heap.owns(hMem)
+        && dwBytes <= state.process_heap.size(&mut ctx.memory, hMem)
+    {
         p = heap_realloc(
             &state.process_heap,
             &mut ctx.memory,
@@ -458,9 +463,18 @@ pub fn GlobalLock(_ctx: &mut Context, hMem: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn GlobalUnlock(_ctx: &mut Context, hMem: u32) -> bool {
     // Wine: dlls/kernelbase/memory.c LocalUnlock: a moveable block's answer is whether it is
-    // still locked (`while (GlobalUnlock(h));` ends); a fixed one's stays TRUE here.
+    // still locked (`while (GlobalUnlock(h));` ends), NO_ERROR once the count reaches 0, and
+    // FALSE with ERROR_NOT_LOCKED when it wasn't locked (kernel32 tests heap.c 1534-1543); a
+    // fixed one's stays TRUE here.
     if let Some(n) = moveable().get_mut(&hMem) {
+        if *n == 0 {
+            kernel32::set_last_error(158); // ERROR_NOT_LOCKED
+            return false;
+        }
         *n = n.saturating_sub(1);
+        if *n == 0 {
+            kernel32::set_last_error(0); // NO_ERROR
+        }
         return *n > 0;
     }
     true
