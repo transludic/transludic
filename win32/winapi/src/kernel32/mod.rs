@@ -2,6 +2,15 @@ mod apc;
 mod change;
 mod comm;
 mod console;
+mod console_wine;
+mod datetime_format;
+#[cfg(test)]
+mod datetime_format_tests;
+mod dbcs;
+#[cfg(test)]
+mod dbcs_tests;
+#[cfg(test)]
+mod lstrcatw_tests;
 mod dll;
 mod env;
 mod event;
@@ -19,6 +28,8 @@ mod locale;
 mod locale_data;
 mod memstatus_wine;
 mod misc;
+pub(crate) mod ms_sort_table;
+pub(crate) mod ms_sort;
 mod nls;
 pub mod osversion;
 mod pipe;
@@ -40,6 +51,8 @@ pub use apc::*;
 pub use change::*;
 pub use comm::*;
 pub use console::*;
+pub use datetime_format::*;
+pub use dbcs::*;
 pub use dll::*;
 pub use env::*;
 pub use event::*;
@@ -74,6 +87,8 @@ pub use unimpl::*;
 mod locale_tests;
 #[cfg(test)]
 mod tests_push25;
+#[cfg(test)]
+mod tests_tlj_review;
 #[cfg(test)]
 mod wine_ported_tests;
 #[cfg(test)]

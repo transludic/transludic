@@ -11,4 +11,3 @@ status = "tainted"
 replaced_by = {}
 note = ""
 vendored = true
-pending = "k32cov-fixes"

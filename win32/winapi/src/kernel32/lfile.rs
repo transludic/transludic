@@ -69,15 +69,20 @@ fn create_file_of(ctx: &mut Context, path: u32, mode: u32) -> u32 {
 // Wine: dlls/kernel32/file.c _lcreat
 #[win32_derive::dllexport]
 pub fn _lcreat(ctx: &mut Context, lpPathName: u32, iAttribute: i32) -> u32 {
-    // Wine: CreateFileA with the attributes iAttribute & 7: a new read-only file (1) is
-    // read-only once made, though this handle still writes (kernel32 tests file.c 331-348).
-    // HIDDEN/SYSTEM aren't kept (see SetFileAttributes).
-    let h = create_file(ctx, lpPathName, GENERIC_READ | GENERIC_WRITE, 3, 2);
-    if h != u32::MAX && iAttribute & 1 != 0 {
-        let name = ctx.memory.read_str(lpPathName);
-        super::wide::set_read_only(&super::resolve_path(&name), true);
-    }
-    h
+    // Wine: CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    // NULL, CREATE_ALWAYS, attr & 7, 0): read-only (1) is kept on the new file, though this
+    // handle still writes (kernel32 tests file.c 331-348); HIDDEN/SYSTEM aren't kept.
+    super::CreateFileA(
+        ctx,
+        Ptr::new(lpPathName),
+        GENERIC_READ | GENERIC_WRITE,
+        3,
+        Ptr::new(0),
+        Ok(super::CreationDisposition::CREATE_ALWAYS),
+        (iAttribute & 7) as u32,
+        0,
+    )
+    .to_raw()
 }
 
 // provenance: wine-informed dlls/kernel32/file.c _lopen

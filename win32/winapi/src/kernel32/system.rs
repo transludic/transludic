@@ -250,6 +250,12 @@ fn verify_version_info(
     cond: u64,
     name: &str,
 ) -> bool {
+    // A zero type or condition mask fails before the structure is read (Wine: RtlVerifyVersionInfo
+    // checks them first, ERROR_BAD_ARGUMENTS), so a NULL structure with them doesn't fault.
+    if type_mask == 0 || cond == 0 {
+        super::set_last_error(160); // ERROR_BAD_ARGUMENTS
+        return false;
+    }
     // After the size, four DWORDs and szCSDVersion: wServicePackMajor/Minor, wSuiteMask,
     // wProductType.
     let tail = 20usize.saturating_add(csd_bytes as usize);

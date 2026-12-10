@@ -1,5 +1,5 @@
-This crate implements Utsushi's translator "tc" (the Theseus Compiler, from the
-project Utsushi began as), which consumes a `.exe` file and generates Rust source
+This crate implements Transludic's translator "tc" (the Theseus Compiler, from the
+project Transludic began as), which consumes a `.exe` file and generates Rust source
 code.
 
 CPU operations are generally parsed here, and the generated code calls a

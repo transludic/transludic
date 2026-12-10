@@ -10,4 +10,3 @@ found_by = "review"
 status = "tainted"
 replaced_by = {}
 note = "GlobalMemoryStatus's DWORD clamps, contained; extra.rs GlobalMemoryStatus only calls it (issue 0744)"
-pending = "k32cov2-fixes"

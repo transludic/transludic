@@ -1582,6 +1582,14 @@ fn push_console_device_names_follow_wine() {
                 assert!(h.is_invalid());
                 assert_eq!(e, ERROR_INVALID_HANDLE);
             }
+            // Without a console the refusal is a logged fake (a console program has one on
+            // Windows).
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, what, _)| *area == "kernel32"
+                        && what.starts_with("CreateFile(CONIN$/CONOUT$/CON) before AllocConsole"))
+            );
             assert!(AllocConsole(&mut ctx));
             let (out, _) = open(&mut ctx, b"conout$\0", RW);
             assert!(!out.is_invalid());
@@ -1591,6 +1599,19 @@ fn push_console_device_names_follow_wine() {
             assert_ne!(inp, out);
             // Microsoft's CreateFile docs (Consoles): CON for writing is the screen buffer.
             assert_eq!(open(&mut ctx, b"CON\0", 0x4000_0000).0, out);
+            // CON for reading and writing: ERROR_FILE_NOT_FOUND (same docs).
+            let (h, e) = open(&mut ctx, b"CON\0", RW);
+            assert!(h.is_invalid());
+            assert_eq!(e, 2);
+            // CONOUT$ is the console's screen buffer, not whatever the standard output was
+            // redirected to (Microsoft's CreateFile docs: "CONOUT$ gets a handle to the active
+            // screen buffer, even if SetStdHandle redirects the standard output handle").
+            assert!(SetStdHandle(&mut ctx, 0xffff_fff5, 0x1234)); // STD_OUTPUT_HANDLE
+            assert!(SetStdHandle(&mut ctx, 0xffff_fff6, 0x1238)); // STD_INPUT_HANDLE
+            let (out2, _) = open(&mut ctx, b"CONOUT$\0", RW);
+            assert_eq!(out2, out);
+            assert!(GetConsoleScreenBufferInfo(&mut ctx, out2.to_raw(), 0x3000));
+            assert_eq!(open(&mut ctx, b"CONIN$\0", RW).0, inp);
             assert!(FreeConsole(&mut ctx));
             let (h, e) = open(&mut ctx, b"CONOUT$\0", 0x4000_0000);
             assert!(h.is_invalid());
@@ -2037,7 +2058,9 @@ fn push_disk_free_space_follows_wine() {
 // provenance: clean (expected values: Wine dlls/ntdll/loader.c LdrGetProcedureAddress, an export
 // that isn't there: STATUS_PROCEDURE_NOT_FOUND, ERROR_PROC_NOT_FOUND)
 /// GetProcAddress of a name a builtin module doesn't export: NULL with ERROR_PROC_NOT_FOUND, and a
-/// faked site naming the module and the function (the strict import gate keys on it).
+/// soft faked site ("missing-export") naming the module and the function, made once per name:
+/// strict mode doesn't stop on it (the CRT probes FlsAlloc this way and goes on), and a name
+/// probed again adds no hit (one site, one telemetry report).
 #[test]
 fn push_get_proc_address_miss_is_a_faked_site() {
     in_own_process(
@@ -2046,6 +2069,10 @@ fn push_get_proc_address_miss_is_a_faked_site() {
             "::push_get_proc_address_miss_is_a_faked_site"
         ),
         || {
+            // Strict mode, read once by the first faked hit: the miss mustn't stop the program.
+            // SAFETY: this child process runs only this test, on one thread, before any read.
+            unsafe { std::env::set_var("THESEUS_STRICT", "1") };
+            assert!(crate::faked::strict());
             let mut ctx = context();
             ctx.memory = runtime::Memory::leak_new(0x3_0000);
             ctx.memory.null_page = false;
@@ -2062,12 +2089,22 @@ fn push_get_proc_address_miss_is_a_faked_site() {
             assert_eq!(last_error(), 127); // ERROR_PROC_NOT_FOUND
             let sites = crate::faked::snapshot();
             assert!(
-                sites.iter().any(|(kind, area, what, _)| *kind == "faked"
-                    && *area == "kernel32"
-                    && what.contains("GetProcAddress(kernel32, NoSuchExportForTest)")
-                    && what.contains("NoSuchExportForTest")),
+                sites
+                    .iter()
+                    .any(|(kind, area, what, n)| *kind == "missing-export"
+                        && *area == "kernel32"
+                        && what.contains("GetProcAddress(kernel32, NoSuchExportForTest)")
+                        && *n == 1),
                 "{sites:?}"
             );
+            assert_eq!(GetProcAddress(&mut ctx, h, Ptr::new(0x2_0100)), 0);
+            assert_eq!(last_error(), 127);
+            let hits: Vec<_> = crate::faked::snapshot()
+                .into_iter()
+                .filter(|(_, _, what, _)| what.contains("NoSuchExportForTest"))
+                .collect();
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            assert_eq!(hits[0].3, 1, "a name probed again adds no hit");
         },
     );
 }

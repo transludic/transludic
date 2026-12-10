@@ -9,7 +9,7 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
-use crate::{Ptr, kernel32::lock, stub};
+use crate::{Ptr, kernel32::lock};
 
 pub type HMODULE = u32;
 
@@ -187,7 +187,7 @@ pub fn GetModuleFileNameA(
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
         crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
-        return stub!(0);
+        return 0;
     };
     let (out, ret) = copy_module_path(path.as_bytes(), nSize);
     for (i, b) in out.iter().enumerate() {
@@ -207,7 +207,7 @@ pub fn GetModuleFileNameW(
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
         crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
-        return stub!(0);
+        return 0;
     };
     let units: Vec<u16> = path.encode_utf16().collect();
     let (out, ret) = copy_module_path(&units, nSize);
@@ -447,11 +447,23 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         }
         return addr;
     }
-    let (addr, dll) = {
+    let (mut addr, dll, crt_malloc) = {
         let mut k = lock();
         let addr = k.dlls.get_proc_address(hModule, &name);
-        (addr, k.dlls.module_name(hModule))
+        let crt_malloc = k.dlls.get_proc_address(hModule, "malloc");
+        (addr, k.dlls.module_name(hModule), crt_malloc)
     };
+    // A variable msvcrt exports (_iob, the classes' vtables...): its storage. The C runtime is
+    // msvcrt or a DLL aliased to it, whose malloc is msvcrt's.
+    // provenance: wine-informed dlls/kernelbase/loader.c GetProcAddress (LGPL-2.1-or-later)
+    // Wine: dlls/kernelbase/loader.c GetProcAddress (data exports resolve like functions).
+    if addr == 0
+        && crt_malloc != 0
+        && lookup_export("msvcrt", "malloc") == Some(crt_malloc)
+        && crate::is_data_export("msvcrt", &name)
+    {
+        addr = crate::msvcrt::data_export(ctx, &name).unwrap_or(0);
+    }
     log_lookup(lookup_line(
         "GetProcAddress",
         Some((hModule, dll.as_deref().unwrap_or("?"))),
@@ -468,14 +480,19 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
             ERROR_MOD_NOT_FOUND
         });
         match dll.as_deref() {
-            // A builtin module without the export: a faked site per module and name, so the
-            // strict import gate tells a NULL the program expects (THESEUS_STRICT_ALLOW names
-            // it, as FlsAlloc for XP-era behaviour) from a gap in winapi.
-            Some(module) => crate::faked::hit_dyn(
-                "faked",
-                "kernel32",
-                &format!("GetProcAddress({module}, {name}): no such builtin export, NULL"),
-            ),
+            // A builtin module without the export: a soft faked site ("missing-export": never
+            // a strict-mode failure, as the CRT's FlsAlloc probe and GL loaders' probes expect
+            // NULL and go on), made once per name per process, so a name probed every frame
+            // makes one site and one telemetry report.
+            Some(module) => {
+                if first_miss(&name) {
+                    crate::faked::hit_dyn(
+                        "missing-export",
+                        "kernel32",
+                        &format!("GetProcAddress({module}, {name}): no such builtin export, NULL"),
+                    );
+                }
+            }
             None => warn_once(format!(
                 "GetProcAddress({hModule:#x}, {name}): not a module, returning null"
             )),
@@ -714,4 +731,13 @@ mod trim_tests {
         assert_eq!(super::trim_trailing_spaces("   "), " ");
         assert_eq!(super::trim_trailing_spaces(""), "");
     }
+}
+
+/// True the first time `name` misses in a builtin module (GetProcAddress), false after.
+fn first_miss(name: &str) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+        std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.get_or_insert_with(Default::default)
+        .insert(name.to_string())
 }

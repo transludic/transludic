@@ -1,4 +1,4 @@
-This crate is the Utsushi implementation of (the beginnings of) the win32 API.
+This crate is the Transludic implementation of (the beginnings of) the win32 API.
 
 Modules like `ddraw/`, `gdi32/`, etc. are implementing the corresponding Windows
 DLL. The code generator, when seeing a call to a function like `DrawText()` in
