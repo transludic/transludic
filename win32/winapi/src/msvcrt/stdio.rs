@@ -1257,6 +1257,7 @@ pub fn _getcwd(ctx: &mut Context, buf: u32, size: i32) -> u32 {
     buf
 }
 
+// Wine: dlls/msvcrt/dir.c _mkdir (_wmkdir: CreateDirectoryW, errno from the Win32 error).
 #[win32_derive::dllexport(cdecl)]
 pub fn _mkdir(ctx: &mut Context, path: u32) -> i32 {
     match kernel32::create_dir_guest(&ctx.memory.read_str(path)) {
