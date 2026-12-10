@@ -105,6 +105,20 @@ pub fn ordinal111(ctx: &mut Context) -> u32 {
     WSAGetLastError(ctx)
 }
 
+/// The thread's last error, as ws2_32's (wsock32 forwards it).
+// provenance: wine-data/fact dlls/wsock32/wsock32.spec WSASetLastError
+// Wine: dlls/wsock32/wsock32.spec WSASetLastError (forwarded to ws2_32.WSASetLastError; expected values: tools/wineprobe/tlj_misc1.wine.txt)
+#[win32_derive::dllexport]
+pub fn WSASetLastError(ctx: &mut Context, iError: i32) {
+    ws2_32::WSASetLastError(ctx, iError)
+}
+
+// Wine: dlls/wsock32/wsock32.spec WSASetLastError (ordinal 112)
+#[win32_derive::dllexport]
+pub fn ordinal112(ctx: &mut Context, iError: i32) {
+    WSASetLastError(ctx, iError)
+}
+
 // provenance: wine-data/fact dlls/wsock32/wsock32.spec socket
 // Wine: dlls/wsock32/wsock32.spec socket (forwarded to ws2_32.socket; expected values: tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
@@ -695,3 +709,7 @@ pub fn __WSAFDIsSet(ctx: &mut Context, fd: u32, set: u32) -> i32 {
 pub fn ordinal151(ctx: &mut Context, fd: u32, set: u32) -> i32 {
     __WSAFDIsSet(ctx, fd, set)
 }
+
+#[cfg(test)]
+#[path = "wsock32_tests.rs"]
+mod tests;
