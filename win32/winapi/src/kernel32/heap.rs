@@ -357,21 +357,21 @@ pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -
         }
         return hMem;
     }
-    if !uFlags.contains(GMEM::MOVEABLE) {
-        crate::faked::faked!(
-            "kernel32",
-            "GlobalReAlloc without GMEM_MOVEABLE may move the block (Wine: in place only, HEAP_REALLOC_IN_PLACE_ONLY)"
-        );
-    }
     if uFlags.contains(GMEM::DISCARDABLE) {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let flags = if uFlags.contains(GMEM::ZEROINIT) {
+    let mut flags = if uFlags.contains(GMEM::ZEROINIT) {
         HEAP_FLAGS::ZERO_MEMORY
     } else {
         HEAP_FLAGS::empty()
     };
+    // Wine: dlls/kernelbase/memory.c LocalReAlloc 1207-1210: a fixed block without
+    // LMEM_MOVEABLE is reallocated in place only (HEAP_REALLOC_IN_PLACE_ONLY), NULL with
+    // ERROR_NOT_ENOUGH_MEMORY when it can't be (issue 1133).
+    if !uFlags.contains(GMEM::MOVEABLE) {
+        flags |= HEAP_FLAGS::REALLOC_IN_PLACE_ONLY;
+    }
     let state = lock();
     heap_realloc(&state.process_heap, &mut ctx.memory, flags, hMem, dwBytes)
 }

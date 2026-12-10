@@ -3,6 +3,7 @@ mod change;
 mod comm;
 mod console;
 mod console_wine;
+mod cwd;
 mod datetime_format;
 #[cfg(test)]
 mod datetime_format_tests;
@@ -103,4 +104,10 @@ mod tests_retro;
 #[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
+mod tests_minor_review;
+#[cfg(test)]
+mod tests_minor_review2;
+#[cfg(test)]
 mod tests_retro2;
+#[cfg(test)]
+mod tests_drives;

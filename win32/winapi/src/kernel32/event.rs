@@ -308,19 +308,21 @@ fn wait_handles_held(
                         Some(true) => {}
                     }
                 }
-                let mut abandoned = None;
-                for (i, &h) in handles.iter().enumerate() {
+                // An abandoned mutex among them: exactly WAIT_ABANDONED_0, whichever it was (Wine:
+                // server/thread.c check_wait gives a wait-all STATUS_WAIT_0 and end_wait adds
+                // STATUS_ABANDONED_WAIT_0 if any was abandoned).
+                let mut abandoned = false;
+                for &h in handles {
                     // (All of them were found just above.)
                     if let Some(o) = k.objects.get_mut(h) {
                         try_claim(o, tid, true);
-                        if take_abandoned(o) && abandoned.is_none() {
-                            abandoned = Some(i as u32);
-                        }
+                        abandoned |= take_abandoned(o);
                     }
                 }
-                return Some(Ok(match abandoned {
-                    Some(i) => WAIT_ABANDONED_0.wrapping_add(i),
-                    None => WAIT_OBJECT_0,
+                return Some(Ok(if abandoned {
+                    WAIT_ABANDONED_0
+                } else {
+                    WAIT_OBJECT_0
                 }));
             }
             for (i, &h) in handles.iter().enumerate() {

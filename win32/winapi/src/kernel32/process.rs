@@ -258,8 +258,8 @@ pub fn DuplicateHandle(
     // a handle is ERROR_INVALID_HANDLE; DUPLICATE_CLOSE_SOURCE closes the source (issue 1077).
     // Handles here name their objects directly, so a duplicate is the same handle with one
     // more reference: closing one leaves the other open, for the objects that count references
-    // (events, mutexes, semaphores, timers, threads, mappings). Others (files, searches) have
-    // one handle, which the duplicate aliases: reported below (searches aren't kernel handles: refused).
+    // (events, mutexes, semaphores, timers, threads, mappings). Files have one handle, which
+    // the duplicate aliases: reported below. Searches aren't kernel handles: refused.
     const DUPLICATE_CLOSE_SOURCE: u32 = 1;
     const CURRENT_THREAD: u32 = 0xffff_fffe;
     let src = hSourceHandle;
@@ -301,7 +301,7 @@ pub fn DuplicateHandle(
         crate::faked::faked!(
             kind: "differs",
             "kernel32",
-            "DuplicateHandle of a file or search handle: the duplicate has the source's value (each still needs its own CloseHandle)"
+            "DuplicateHandle of a file handle: the duplicate has the source's value (each still needs its own CloseHandle)"
         );
         if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
             super::file::note_duplicate(src);

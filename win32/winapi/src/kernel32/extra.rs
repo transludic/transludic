@@ -174,39 +174,44 @@ pub fn HeapWalk(_ctx: &mut Context, _hHeap: u32, _lpEntry: u32) -> bool {
 
 // ---- paths and drives
 
-/// Absolute, normalized Windows path for `name` (relative to the current directory).
+/// Absolute, normalized Windows path for `name` (relative to the current directory), as
+/// GetFullPathName gives it: the guest path model's text (kernel32/cwd.rs), so it names the file
+/// resolve_path opens. "\\?\" and "\\.\" device names and UNC names keep their prefix ("\\?\",
+/// "\\.\", "\\server\share"), ".." stopping there (Wine: dlls/ntdll/path.c get_full_path_helper,
+/// RtlPathTypeLocalDevice / RtlPathTypeUncAbsolute, and collapse_path).
 pub(crate) fn full_path(name: &str) -> String {
-    let name = name.replace('/', "\\");
-    let joined = if name.len() >= 2 && name.as_bytes()[1] == b':' {
-        // "C:dir" (no backslash after the colon) is relative to the drive's current directory:
-        // C:'s is the current directory (the Dark Engine asks for "C:." for its install path).
-        let cur = current_dir_win();
-        if !name[2..].starts_with('\\') && name[..2].eq_ignore_ascii_case(&cur[..2]) {
-            format!("{}\\{}", cur.trim_end_matches('\\'), &name[2..])
+    let s = name.replace('/', "\\");
+    if let Some(rest) = s.strip_prefix("\\\\") {
+        // The prefix kept: "\\?\" / "\\.\" (4 characters), or "\\server\share".
+        let (prefix, tail) = if rest.starts_with("?\\") || rest.starts_with(".\\") {
+            s.split_at(4)
         } else {
-            name
-        }
-    } else if name.starts_with('\\') {
-        format!("C:{name}")
-    } else {
-        format!("{}\\{name}", current_dir_win().trim_end_matches('\\'))
-    };
-    let (drive, rest) = joined.split_at(2);
-    let mut parts: Vec<&str> = Vec::new();
-    for p in rest.split('\\') {
-        match p {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
+            let mut seps = rest.match_indices('\\').map(|(i, _)| i + 2);
+            let end = seps.nth(1).unwrap_or(s.len());
+            s.split_at(end)
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for p in tail.split('\\') {
+            match p {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                p => parts.push(p),
             }
-            p => parts.push(p),
         }
+        let mut out = prefix.trim_end_matches('\\').to_string();
+        // "\\?\" keeps its separator; "\\server\share" gets one only before more.
+        if prefix.len() == 4 || !parts.is_empty() {
+            out.push('\\');
+        }
+        out.push_str(&parts.join("\\"));
+        if s.ends_with('\\') && !parts.is_empty() {
+            out.push('\\');
+        }
+        return out;
     }
-    let mut out = format!("{drive}\\{}", parts.join("\\"));
-    if joined.ends_with('\\') && !parts.is_empty() {
-        out.push('\\');
-    }
-    out
+    super::cwd::guest_path(&s).text()
 }
 
 fn get_full_path_name(
@@ -286,10 +291,8 @@ fn is_cdrom(root: Option<String>) -> bool {
 /// Whether the current directory is on the CD-ROM. (Its root is a directory of C:, so the
 /// current directory reads as a C: path there: compared as host paths.)
 fn current_dir_on_cdrom() -> bool {
-    let cur = super::resolve_real(&super::file::current_dir_win());
-    super::file::cdrom().is_some_and(|cd| {
-        cur.starts_with(super::resolve_real(&format!("{}:\\", cd.letter as char)))
-    })
+    let cur = super::cwd::current_drive();
+    super::file::cdrom().is_some_and(|cd| cur == cd.letter)
 }
 
 /// GetDriveType. Wine: dlls/kernelbase/volume.c GetDriveTypeW opens the root as a directory
@@ -1042,8 +1045,8 @@ fn private_profile_int(ctx: &Context, app: u32, key: u32, default: i32, file: &s
 }
 
 /// An INI file's value: `[app]` sections and `key=value` lines, case-insensitive (a missing
-/// file or key: None). The file name is a guest path (a bare name means the Windows directory
-/// on Windows; here, the current directory).
+/// file or key: None). The file name is a guest path; a bare name is in the Windows directory
+/// (`profile_file`).
 ///
 /// The last error is what Wine's PROFILE_Open leaves (dlls/kernel32/profile.c): its
 /// CreateFileW(OPEN_EXISTING) clears it when the file opens, and a missing file leaves
@@ -1055,19 +1058,50 @@ fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
     profile_lookup(file, app, key).ok().flatten()
 }
 
+/// Whether Windows' IniFileMapping registry key maps sections of `file` to the registry by
+/// default (win.ini and system.ini): only those calls do less than Windows here, so only they
+/// report it (a game's own .ini is read and written as a file on Windows too).
+pub(crate) fn ini_file_mapped(file: &str) -> bool {
+    let name = file.rsplit(['\\', '/']).next().unwrap_or(file);
+    name.eq_ignore_ascii_case("win.ini") || name.eq_ignore_ascii_case("system.ini")
+}
+
+/// The guest path PROFILE_Open opens for `file`: a bare name (relative, without a separator) is
+/// in the Windows directory, as Windows and Wine have it; any other is the name itself. An empty
+/// name opens nothing (None: ERROR_ACCESS_DENIED). (Wine: dlls/kernel32/profile.c PROFILE_Open.)
+pub(crate) fn profile_file(file: &str) -> Option<String> {
+    if file.is_empty() {
+        return None;
+    }
+    let bare = !file.contains(['\\', '/']) && super::file::drive_letter(file).is_none();
+    Some(if bare {
+        format!("{}\\{file}", super::WINDOWS_DIR)
+    } else {
+        file.to_string()
+    })
+}
+
 /// `profile_value`, telling a file that didn't open (Err) from one without the key (Ok(None)):
 /// GetPrivateProfileString copies the default differently in the two cases.
 fn profile_lookup(file: &str, app: &str, key: &str) -> Result<Option<String>, ()> {
-    crate::faked::faked!(
-        "kernel32",
-        "GetPrivateProfile*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
-    );
+    if ini_file_mapped(file) {
+        crate::faked::faked!(
+            "kernel32",
+            "GetPrivateProfile*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
+        );
+    }
+    let name = file;
+    let Some(file) = profile_file(file) else {
+        set_last_error(5); // ERROR_ACCESS_DENIED (PROFILE_Open)
+        return Err(());
+    };
+    let file = file.as_str();
     let data = match host::fs::read(super::resolve_path(file)) {
         Ok(d) => {
             set_last_error(0);
             d
         }
-        Err(_) if file.eq_ignore_ascii_case("win.ini") => {
+        Err(_) if name.eq_ignore_ascii_case("win.ini") => {
             crate::faked::faked!(
                 "kernel32",
                 "GetProfile*/GetPrivateProfile*(win.ini): there is no win.ini, read as one without the key"
@@ -1077,10 +1111,12 @@ fn profile_lookup(file: &str, app: &str, key: &str) -> Result<Option<String>, ()
         }
         Err(_) => {
             // CreateFileW's error: ERROR_PATH_NOT_FOUND when the directory is missing too.
+            // (The Windows directory a bare name is in always exists on Windows.)
             let path = super::resolve_path(file);
-            let dir_ok = std::path::Path::new(&path)
-                .parent()
-                .is_none_or(|d| d.as_os_str().is_empty() || host::fs::is_dir(d));
+            let dir_ok = file != name
+                || std::path::Path::new(&path)
+                    .parent()
+                    .is_none_or(|d| d.as_os_str().is_empty() || host::fs::is_dir(d));
             set_last_error(if dir_ok { 2 } else { 3 });
             return Err(());
         }
@@ -1287,7 +1323,7 @@ fn private_profile_string(
 }
 
 /// `bytes` in the ANSI code page (Windows-1252) as text.
-fn ansi_text(bytes: &[u8]) -> String {
+pub(crate) fn ansi_text(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
         .iter()
         .map(|&b| super::nls::cp1252_to_unicode(b))

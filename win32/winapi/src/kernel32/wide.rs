@@ -64,7 +64,7 @@ pub fn GetCurrentDirectoryW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 pub fn SetCurrentDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
     ok_or_error(
-        super::file::change_dir(&resolve_real(&name)),
+        super::file::set_current_dir(&name),
         "SetCurrentDirectoryW",
         &name,
     )

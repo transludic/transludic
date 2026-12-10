@@ -13,6 +13,7 @@ use crate::Ptr;
 
 const LMEM_ZEROINIT: u32 = 0x40;
 const LMEM_MODIFY: u32 = 0x80;
+const LMEM_DISCARDABLE: u32 = 0x0F00;
 
 /// LocalReAlloc: LMEM_MODIFY only changes flags (of fixed memory: nothing); otherwise as
 /// GlobalReAlloc, with LMEM_MOVEABLE and LMEM_ZEROINIT passed on (so its faked mark for a
@@ -36,6 +37,11 @@ pub fn LocalReAlloc(ctx: &mut Context, hMem: u32, uBytes: u32, uFlags: u32) -> u
     }
     if uFlags & LMEM_MOVEABLE != 0 {
         flags |= super::GMEM::MOVEABLE;
+    }
+    // Wine: dlls/kernelbase/memory.c LocalReAlloc: LMEM_DISCARDABLE (0x0F00) without
+    // LMEM_MODIFY is ERROR_INVALID_PARAMETER (issue 1250: it was dropped).
+    if uFlags & LMEM_DISCARDABLE != 0 {
+        flags |= super::GMEM::DISCARDABLE;
     }
     super::GlobalReAlloc(ctx, hMem, uBytes, flags)
 }
@@ -276,23 +282,45 @@ pub fn WritePrivateProfileStringA(
     if lpAppName == 0 && lpKeyName == 0 && lpString == 0 {
         return false;
     }
+    // Wine: dlls/kernel32/profile.c WritePrivateProfileStringW 1695: a NULL section (with a key
+    // or string) is ERROR_FILE_NOT_FOUND, nothing written.
     if lpAppName == 0 {
+        super::set_last_error(2); // ERROR_FILE_NOT_FOUND
         return false;
     }
-    crate::faked::faked!(
-        "kernel32",
-        "WritePrivateProfileString*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
-    );
     let text = |p: u32| ctx.memory.read_cstr(p).to_vec();
     let file = if lpFileName == 0 {
         "win.ini".to_string()
     } else {
         ctx.memory.read_str(lpFileName).to_string()
     };
-    let app = text(lpAppName);
-    let key = (lpKeyName != 0).then(|| text(lpKeyName));
-    let value = (lpString != 0).then(|| text(lpString));
-    let path = super::resolve_path(&file);
+    // Only a file Windows maps to the registry by default is written differently here (strict
+    // mode must not stop every game that saves its own .ini: review of bbad2084).
+    if super::ini_file_mapped(&file) {
+        crate::faked::faked!(
+            "kernel32",
+            "WritePrivateProfileString*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
+        );
+    }
+    let mut app = text(lpAppName);
+    let mut key = (lpKeyName != 0).then(|| text(lpKeyName));
+    let mut value = (lpString != 0).then(|| text(lpString));
+    // A bare name is in the Windows directory (Wine: PROFILE_Open); "" opens nothing.
+    let Some(guest) = super::profile_file(&file) else {
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    };
+    let path = super::resolve_path(&guest);
+    if guest != file {
+        // Windows always has its Windows directory: made here the first time a program writes
+        // a bare-named profile into it.
+        if let Some(dir) = path.parent()
+            && !host::fs::is_dir(dir)
+        {
+            log::info!("WritePrivateProfileStringA({file}): making {}", super::WINDOWS_DIR);
+            let _ = host::fs::create_dir(dir);
+        }
+    }
     let old = match host::fs::read(&path) {
         Ok(d) => d,
         Err(_) => {
@@ -306,7 +334,26 @@ pub fn WritePrivateProfileStringA(
             Vec::new()
         }
     };
-    let new = profile_edit(&old, &app, key.as_deref(), value.as_deref());
+    // A UTF-8 file (its BOM, as Wine's PROFILE_Load detects it) stays one: the BOM kept and the
+    // ANSI (Windows-1252) names and value written as UTF-8, as the reader decodes such a file
+    // (Wine's PROFILE_Save writes the encoding it loaded).
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    let new = match old.strip_prefix(BOM) {
+        Some(body) => {
+            let utf8 = |b: &mut Vec<u8>| *b = super::ansi_text(b).into_bytes();
+            utf8(&mut app);
+            if let Some(k) = key.as_mut() {
+                utf8(k);
+            }
+            if let Some(v) = value.as_mut() {
+                utf8(v);
+            }
+            let mut new = BOM.to_vec();
+            new.extend(profile_edit(body, &app, key.as_deref(), value.as_deref()));
+            new
+        }
+        None => profile_edit(&old, &app, key.as_deref(), value.as_deref()),
+    };
     if new == old {
         return true;
     }
@@ -405,9 +452,8 @@ fn profile_edit(ini: &[u8], app: &[u8], key: Option<&[u8]>, value: Option<&[u8]>
                             lines.insert(at, line);
                         }
                         (None, None) => {
-                            if lines.last().is_some_and(|l| !trim(l).is_empty()) {
-                                lines.push(Vec::new());
-                            }
+                            // Straight after the last line, no blank line between (Wine's
+                            // test_WritePrivateProfileString check_file_data).
                             let mut header = b"[".to_vec();
                             header.extend_from_slice(trim(app));
                             header.push(b']');

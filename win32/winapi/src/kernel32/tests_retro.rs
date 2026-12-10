@@ -428,7 +428,7 @@ fn private_profile_string_quotes_bytes_and_default() {
             put_a(&mut ctx, 0x2020, b"Name\0");
             put_a(&mut ctx, 0x2030, b"Missing\0");
             put_a(&mut ctx, 0x2040, b"dflt   \0");
-            put_a(&mut ctx, 0x2100, b"game.ini\0");
+            put_a(&mut ctx, 0x2100, b".\\game.ini\0");
             let get = |ctx: &mut runtime::Context, key: u32| -> (u32, Vec<u8>) {
                 let n = GetPrivateProfileStringA(ctx, 0x2000, key, 0x2040, 0x3000, 64, 0x2100);
                 let bytes = (0..n).map(|i| ctx.memory.read::<u8>(0x3000 + i)).collect();
@@ -702,7 +702,7 @@ fn private_profile_names_and_values_are_cp1252() {
             init_state(0x40_0000, 0..0);
             let dir = own_dir("ini1252");
             std::fs::write(dir.join("c.ini"), b"[S]\r\ncaf\xe9=v\x85\r\n").unwrap();
-            put_a(&mut ctx, 0x2000, b"c.ini\0");
+            put_a(&mut ctx, 0x2000, b".\\c.ini\0");
             put_a(&mut ctx, 0x2100, b"S\0");
             put_a(&mut ctx, 0x2200, b"caf\xe9\0");
             put_a(&mut ctx, 0x2300, b"\0");
