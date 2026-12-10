@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use runtime::Context;
 
 use super::fx::{self, Effect, Op};
-use super::values::Fail;
+use super::values::{Fail, RawStop};
 use crate::{
     com::{self, com_methods, note},
     d3d9, kernel32,
@@ -2140,25 +2140,39 @@ pub mod ID3DXEffect {
         }
         // Microsoft's d3dx9_27 writes past the parameter's end on into the values after it
         // (set_raw_value; tools/wineprobe/d3dx9_effect_raw.ms-d3dx9_27.txt): only an unknown
-        // parameter is refused before the read. Data past the guest memory faults
-        // (guest::bad_pointer).
-        // The object/struct refusal first, then the read clamped to the value storage a call
-        // can reach: a huge `bytes` reads no more than that (the rest logged), never copying
-        // a guest-sized buffer on the host.
-        let room = match on_param(ctx, this, parameter, |fx, p| fx.raw_room(p, byte_offset)) {
+        // parameter, an object or a typed struct is refused before the read. Data past the
+        // guest memory faults (guest::bad_pointer), all `bytes` of it as Microsoft reads them;
+        // only the bytes that land (raw_room) are copied, never a guest-sized buffer.
+        let (room, stop) = match on_param(ctx, this, parameter, |fx, p| {
+            fx.raw_room(p, byte_offset, bytes as usize)
+        }) {
             Ok(r) => r,
             Err(f) => return hr(Err(f)),
         };
-        let bytes = if bytes as usize > room {
-            crate::faked::faked!(
+        if crate::guest::user_bytes(&ctx.memory, data, bytes as usize).is_none() {
+            crate::guest::bad_pointer("ID3DXEffect::SetRawValue", data);
+            return D3DERR_INVALIDCALL;
+        }
+        match stop {
+            None => {}
+            Some(RawStop::Object) => crate::faked::faked!(
                 "d3dx9",
-                "ID3DXEffect::SetRawValue past the effect's value storage: the excess not read (Microsoft writes on)"
-            );
-            room
-        } else {
-            bytes as usize
-        };
-        let Some(src) = crate::guest::user_bytes(&ctx.memory, data, bytes).map(|b| b.to_vec())
+                "ID3DXEffect::SetRawValue reached an object parameter: the rest dropped (Microsoft writes on into its own storage)"
+            ),
+            Some(RawStop::Struct) => crate::faked::faked!(
+                "d3dx9",
+                "ID3DXEffect::SetRawValue reached a struct parameter: the rest dropped (Microsoft's storage order isn't ours there: rb's excess goes to w)"
+            ),
+            Some(RawStop::Gap) => crate::faked::faked!(
+                "d3dx9",
+                "ID3DXEffect::SetRawValue reached storage that isn't the next value: the rest dropped"
+            ),
+            Some(RawStop::End) => crate::faked::faked!(
+                "d3dx9",
+                "ID3DXEffect::SetRawValue past the last parameter: the rest dropped (Microsoft writes on into its first)"
+            ),
+        }
+        let Some(src) = crate::guest::user_bytes(&ctx.memory, data, room).map(|b| b.to_vec())
         else {
             crate::guest::bad_pointer("ID3DXEffect::SetRawValue", data);
             return D3DERR_INVALIDCALL;

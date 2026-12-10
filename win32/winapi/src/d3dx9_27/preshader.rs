@@ -1146,8 +1146,15 @@ impl Effect {
                 ];
                 // A word past the data (a last element it covers only in part) keeps the
                 // register's old value, as the vector branch does.
+                // (Tracked only for an element the data doesn't cover whole.)
                 let size = out.len();
-                let mut missing = vec![false; size];
+                let whole = param.rows.saturating_mul(param.columns) as usize;
+                let partial = data.len() < base.saturating_add(whole);
+                let mut missing = if partial {
+                    vec![false; size]
+                } else {
+                    Vec::new()
+                };
                 let mut get = |i: usize, k: usize| match data.get(base.saturating_add(i)) {
                     Some(&v) => v,
                     None => {

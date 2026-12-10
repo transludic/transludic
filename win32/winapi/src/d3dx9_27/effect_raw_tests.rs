@@ -89,7 +89,38 @@ fn struct_members_and_past_the_end() {
     );
     // Past the effect's last value: what fits is written. Microsoft wraps the rest into sm,
     // its storage's next (GetValue(sm) 503 5 9 13 504 ...: sm.mm's column 0 rows 0-1); ours
-    // drops it (logged as faked), so sm stays: that is the one divergence, asserted as ours.
+    // drops it (logged as faked), so sm stays. Known divergence, issue 1238: when the sm
+    // assert fails the divergence is gone, assert Microsoft's sm instead.
     raw(&mut e, "c", 501, 8, 16);
-    assert_eq!(all(&e), [sm, sa, a, b, vec![405, 406, 501, 502]]);
+    let [sm_now, sa_now, a_now, b_now, c_now] = all(&e);
+    assert_eq!(
+        (sa_now, a_now, b_now, c_now),
+        (sa, a, b, vec![405, 406, 501, 502])
+    );
+    assert_eq!(sm_now, sm, "issue 1238 changed");
+    assert_ne!(sm_now.get(..4), Some(&[503, 5, 9, 13][..]));
+}
+
+/// An oversize write into the last parameter: only its own bytes change; the value storage
+/// after it (annotations, state values) is left alone, and only what lands is counted.
+#[test]
+fn oversize_write_leaves_the_rest_of_storage() {
+    let mut e = Effect::parse(RAW_FX).unwrap();
+    let c = p(&e, "c");
+    let c_end = e.params[c].data + e.params[c].bytes as usize;
+    let before = e.values.clone();
+    assert_eq!(
+        e.raw_room(c, 0, 4096).unwrap(),
+        (16, Some(super::values::RawStop::End))
+    );
+    let data: Vec<u8> = (0..1024u32)
+        .flat_map(|v| (v as f32).to_le_bytes())
+        .collect();
+    e.set_raw_value(c, &data, 0).unwrap();
+    assert_eq!(value(&e, "c"), vec![0, 1, 2, 3]);
+    assert_eq!(e.values.get(c_end..), before.get(c_end..));
+    assert_eq!(
+        e.values.get(..e.params[c].data),
+        before.get(..e.params[c].data)
+    );
 }
