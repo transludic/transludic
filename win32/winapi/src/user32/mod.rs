@@ -21,6 +21,8 @@ mod menu;
 mod menu_tests;
 #[cfg(test)]
 mod menu_review_tests;
+#[cfg(test)]
+mod menu_track_tests;
 mod message;
 mod misc;
 mod msgbox_ex;
