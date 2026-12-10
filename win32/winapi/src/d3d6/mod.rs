@@ -47,6 +47,12 @@ mod tests_flip_chain;
 mod tests_flip_review;
 #[cfg(test)]
 mod tests_flip_rotate;
+#[cfg(test)]
+mod tests_faked_stubs;
+#[cfg(test)]
+mod tests_viewports;
+#[cfg(test)]
+mod tests_texture_load;
 
 pub use d3d::*;
 pub use ddraw::*;

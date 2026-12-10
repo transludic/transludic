@@ -847,8 +847,13 @@ pub mod IDirect3DDevice3 {
 
     /// HRESULT (IDirect3DViewport3 *viewport)
     #[win32_derive::dllexport]
+    // Wine: dlls/ddraw/device.c d3d_device3_AddViewport (NULL: DDERR_INVALIDPARAMS; the device
+    // holds a reference on each viewport it has)
     pub fn AddViewport(_ctx: &mut Context, _this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice3::AddViewport");
+        if viewport == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
         let mut st = lock();
         if !st.device_viewports.contains(&viewport) {
             st.device_viewports.push(viewport);
@@ -861,12 +866,21 @@ pub mod IDirect3DDevice3 {
 
     /// HRESULT (IDirect3DViewport3 *viewport)
     #[win32_derive::dllexport]
+    // Wine: dlls/ddraw/device.c d3d_device3_DeleteViewport (NULL, or a viewport the device
+    // doesn't have: DDERR_INVALIDPARAMS; the current one is unset; AddViewport's reference is
+    // released)
     pub fn DeleteViewport(_ctx: &mut Context, _this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice3::DeleteViewport");
         let mut st = lock();
+        if viewport == 0 || !st.device_viewports.contains(&viewport) {
+            return DDERR_INVALIDPARAMS;
+        }
         st.device_viewports.retain(|v| *v != viewport);
         if st.viewport == viewport {
             st.viewport = 0;
+        }
+        if let Some(v) = st.viewports.get_mut(&viewport) {
+            v.refs = v.refs.saturating_sub(1);
         }
         DD_OK
     }
@@ -1320,6 +1334,8 @@ pub mod IDirect3DDevice3 {
         ret: u32,
     ) -> u32 {
         note("IDirect3DDevice3::ComputeSphereVisibility");
+        // Soft (review ddcov5-fixes ae6dd819): does less than Wine, which clip-tests each sphere.
+        crate::faked::faked!(kind: "differs", "d3d6", "IDirect3DDevice3::ComputeSphereVisibility: every sphere is reported visible (no clip test; Wine tests each)");
         for i in 0..sphere_count {
             ctx.memory.write::<u32>(ret + 4 * i, 0);
         }
@@ -1400,7 +1416,10 @@ fn clear(
     // Only the rects that are in guest memory (issue 1037: a count from the program was
     // collected whole, however large; Windows would fault reading past the memory).
     let r: Vec<[i32; 4]> = (0..crate::guest::rect_count_in_memory(&ctx.memory, rects, count))
-        .map(|i| ctx.memory.read::<[i32; 4]>(rects.wrapping_add(i.wrapping_mul(16))))
+        .map(|i| {
+            ctx.memory
+                .read::<[i32; 4]>(rects.wrapping_add(i.wrapping_mul(16)))
+        })
         .collect();
     let saved = d3d9::lock().viewport;
     apply_viewport(vp);
@@ -1466,7 +1485,9 @@ pub mod IDirect3DViewport3 {
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DViewport3::QueryInterface");
         match iid_name(ctx, riid) {
-            Some("IDirect3DViewport3" | "IDirect3DViewport2" | "IDirect3DViewport" | "IUnknown") => {
+            Some(
+                "IDirect3DViewport3" | "IDirect3DViewport2" | "IDirect3DViewport" | "IUnknown",
+            ) => {
                 AddRef(ctx, this);
                 out_ptr(ctx, ppvObject, this);
                 DD_OK
@@ -1629,6 +1650,10 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn AddLight(_ctx: &mut Context, _this: u32, _light: u32) -> u32 {
         note("IDirect3DViewport3::AddLight");
+        crate::faked::faked!(
+            "d3d6",
+            "IDirect3DViewport3::AddLight: accepted, but the viewport's lights don't light anything"
+        );
         DD_OK
     }
 
@@ -1636,6 +1661,10 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn DeleteLight(_ctx: &mut Context, _this: u32, _light: u32) -> u32 {
         note("IDirect3DViewport3::DeleteLight");
+        crate::faked::faked!(
+            "d3d6",
+            "IDirect3DViewport3::DeleteLight: accepted; the viewport keeps no lights"
+        );
         DD_OK
     }
 
@@ -1809,11 +1838,60 @@ pub mod IDirect3DTexture2 {
         note("IDirect3DTexture2::Load");
         // Copy the source's levels into this texture's (a system-memory texture into the
         // video-memory one): level by level down both mip chains, where the sizes match.
-        let (mut dst, mut src) = (surface_of(this), surface_of(texture));
+        let (dst, src) = (surface_of(this), surface_of(texture));
+        // Wine: dlls/ddraw/surface.c d3d_texture2_Load: loading a texture into itself is D3D_OK.
+        if dst == src {
+            return DD_OK;
+        }
+        // The destination palettes: each is shown once, after the levels (review ddcov5-fixes
+        // ae6dd819: a SetEntries per level re-converted the screen chain or rewrote the texture
+        // palette slot for every mip level), on every Load, even one that copied no entries
+        // (shared or equal): the one texture palette slot (d3d9 palettes[0], what mark_written's
+        // re-upload converts P8 with) may hold another palette's colours since (review 2efd4455).
+        let mut changed: Vec<u32> = Vec::new();
+        let result = load_levels(ctx, dst, src, &mut changed);
+        for pal in changed {
+            let entries = lock().palettes.get(&pal).copied();
+            if let Some(entries) = entries {
+                super::ddraw::palette_changed(ctx, pal, &entries);
+            }
+        }
+        result
+    }
+
+    /// Load's level-by-level copy; the destination palettes it loaded go in `changed`.
+    // Wine: dlls/ddraw/surface.c d3d_texture2_Load
+    fn load_levels(ctx: &mut Context, mut dst: u32, mut src: u32, changed: &mut Vec<u32>) -> u32 {
         loop {
             let (Some(d), Some(s)) = (surf(dst), surf(src)) else {
                 break;
             };
+            // Each level: the source's palette entries go into the destination's palette
+            // (none there: DDERR_NOPALETTEATTACHED), and the source's blit color key, if it
+            // has one, becomes the destination's (one it lacks leaves the destination's).
+            if s.palette != 0 {
+                if d.palette == 0 {
+                    return DDERR_NOPALETTEATTACHED;
+                }
+                // Shared with the source: nothing to copy. Otherwise the entries, straight
+                // into the destination palette (Wine: IDirectDrawPalette_SetEntries of all 256).
+                if s.palette != d.palette {
+                    let mut st = lock();
+                    let entries = st.palettes.get(&s.palette).copied();
+                    if let (Some(entries), Some(to)) = (entries, st.palettes.get_mut(&d.palette)) {
+                        *to = entries;
+                    }
+                }
+                // Wine's SetEntries shows the palette on every Load, copied or not.
+                if !changed.contains(&d.palette) {
+                    changed.push(d.palette);
+                }
+            }
+            if let Some(k) = s.ckey
+                && let Some(x) = lock().surfaces.get_mut(&dst)
+            {
+                x.ckey = Some(k);
+            }
             // Levels of different sizes fail the load, as in Wine (dlls/ddraw/surface.c
             // d3d_texture2_Load: "Error in surface sizes", D3DERR_TEXTURE_LOAD_FAILED).
             if (d.width, d.height) != (s.width, s.height) {
@@ -1831,9 +1909,14 @@ pub mod IDirect3DTexture2 {
                     (d3d9::object_data(ctx, s.obj), d3d9::object_data(ctx, d.obj))
                 {
                     let size = d3d9::image_size(s.format, s.width, s.height).1 as usize;
-                    let bytes = ctx.memory[sd..][..size].to_vec();
-                    ctx.memory[dd..][..size].copy_from_slice(&bytes);
-                    mark_written(dst);
+                    // Guest memory read and written through checked helpers: a level past the
+                    // end of memory is left as it was (never a panic).
+                    let bytes = crate::guest::bytes(&ctx.memory, sd, size).map(|b| b.to_vec());
+                    if let Some(bytes) = bytes
+                        && crate::guest::write_bytes(&mut ctx.memory, dd, &bytes)
+                    {
+                        mark_written(dst);
+                    }
                 }
             } else {
                 // Wine copies the bytes whatever the two formats are ("Should also check for
@@ -1855,14 +1938,12 @@ pub mod IDirect3DTexture2 {
                 _ => break,
             }
         }
-        if let Some(k) = surf(src).and_then(|s| s.ckey)
-            && let Some(d) = lock().surfaces.get_mut(&surface_of(this))
-        {
-            d.ckey = Some(k);
-        }
         DD_OK
     }
 }
+
+/// MAKE_DDHRESULT(643) (Wine: include/ddraw.h).
+pub const DDERR_NOPALETTEATTACHED: u32 = 0x8876_0283;
 
 /// MAKE_DDHRESULT(725) (Wine: include/d3d.h).
 const D3DERR_TEXTURE_LOAD_FAILED: u32 = 0x8876_02d5;

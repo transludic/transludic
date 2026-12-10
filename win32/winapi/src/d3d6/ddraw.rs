@@ -1447,6 +1447,13 @@ pub mod IDirectDrawSurface4 {
         note("IDirectDrawSurface4::SetColorKey");
         const DDCKEY_SRCBLT: u32 = 8;
         if flags & DDCKEY_SRCBLT == 0 {
+            // An ignored flag: a soft kind (strict Thief runs set destination keys; review
+            // ddcov5-fixes ae6dd819).
+            crate::faked::faked!(
+                kind: "ignores-fails",
+                "d3d6",
+                "IDirectDrawSurface4::SetColorKey: destination and overlay keys are accepted and ignored"
+            );
             return DD_OK;
         }
         let key = (color_key != 0).then(|| ctx.memory.read::<[u32; 2]>(color_key));
@@ -1721,6 +1728,7 @@ pub mod IDirectDrawPalette {
     }
 
     /// HRESULT (DWORD dwFlags; DWORD dwStartingEntry; DWORD dwCount; LPPALETTEENTRY lpEntries)
+    // Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries
     #[win32_derive::dllexport]
     pub fn SetEntries(
         ctx: &mut Context,
@@ -1741,8 +1749,17 @@ pub mod IDirectDrawPalette {
             }
             *p
         };
-        // Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries (the primary's palette: the
-        // front buffer is shown again in the new colors).
+        palette_changed(ctx, this, &p);
+        DD_OK
+    }
+}
+
+/// Palette `this` has new entries `p`: what SetEntries shows of them. Texture2::Load copies
+/// entries straight into a palette and calls this once per palette it changed.
+// Wine: dlls/ddraw/palette.c ddraw_palette_SetEntries (the primary's palette: the front buffer
+// is shown again in the new colors).
+pub(super) fn palette_changed(ctx: &mut Context, this: u32, p: &[[u8; 4]; 256]) {
+    {
         // The screen's palette converts the primary chain; a texture showing this palette (the
         // screen's too, possibly) takes the new colors as its texture palette (issue 503).
         let (screen, textured) = {
@@ -1755,15 +1772,14 @@ pub mod IDirectDrawPalette {
             (screen, textured)
         };
         if screen {
-            screen_palette_changed(ctx, &p);
+            screen_palette_changed(ctx, p);
         }
         if textured || !screen {
             let mut st = d3d9::lock();
-            st.palettes.insert(0, p);
+            st.palettes.insert(0, *p);
             drop(st);
-            backend::set_palette(&p);
+            backend::set_palette(p);
         }
-        DD_OK
     }
 }
 

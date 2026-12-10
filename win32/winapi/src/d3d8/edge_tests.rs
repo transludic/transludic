@@ -21,6 +21,9 @@ use super::*;
 use crate::d3d9::shader::{asm, reg};
 use crate::test_util::{context, in_own_process};
 
+/// Cube texture levels (issue 1041), in a module of their own beside these tests.
+mod cube_levels;
+
 /// Guest memory: arguments at A.., results at OUT.., the heap at 0x9000 (the stack is below
 /// 0x8000).
 const A: u32 = 0x2000;
