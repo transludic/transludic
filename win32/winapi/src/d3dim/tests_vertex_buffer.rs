@@ -1,7 +1,7 @@
 //! IDirect3D3::CreateVertexBuffer on a crate::ddraw object (issue 1233), after Wine's ddraw4.c
 //! test_vb_desc and d3d3_CreateVertexBuffer's argument checks: aggregation refused, then a NULL
 //! out pointer or desc, before anything is made; the buffer (crate::d3d6's) keeps the FVF and
-//! vertex count. The wrapping size's error is ours (see the test). Not kept: the caps, and
+//! vertex count; a size that wraps is DDERR_INVALIDPARAMS as Wine's (issue 1036). Not kept: the caps, and
 //! GetVertexBufferDesc's dwSize 0 (d3d6 writes 16; issue 1283), so those test_vb_desc checks
 //! aren't ported.
 
@@ -12,7 +12,6 @@ use crate::test_util::{context, in_own_process};
 const DESC: u32 = 0x2100;
 const OUT: u32 = 0x2010;
 const GOT: u32 = 0x2200;
-const DDERR_OUTOFMEMORY: u32 = 0x8007_000e;
 
 #[test]
 fn create_vertex_buffer_as_wine() {
@@ -48,13 +47,12 @@ fn create_vertex_buffer_as_wine() {
             );
             let [_, _, fvf, n] = c.memory.read::<[u32; 4]>(GOT);
             assert_eq!((fvf, n), (0x2, 256));
-            // A vertex count whose size wraps 32 bits: refused with DDERR_OUTOFMEMORY, our
-            // policy (Wine's DWORD size wraps to 0 and wined3d refuses that with
-            // DDERR_INVALIDPARAMS); the point is no panic.
+            // A vertex count whose size wraps 32 bits: DDERR_INVALIDPARAMS (Wine's DWORD size
+            // wraps to 0 and wined3d refuses that; here the issue-1036 size check, faked!).
             c.memory.write::<[u32; 4]>(DESC, [16, 0, 0x2, 0x8000_0000]);
             assert_eq!(
                 IDirect3D3::CreateVertexBuffer(c, 0, DESC, OUT, 0, 0),
-                DDERR_OUTOFMEMORY
+                DDERR_INVALIDPARAMS
             );
         },
     );

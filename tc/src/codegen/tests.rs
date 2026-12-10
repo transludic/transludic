@@ -450,7 +450,7 @@ fn real_mode_interrupt_flag() {
 }
 
 /// Blocks of 32-bit code, one per (address, bytes), decoded at their addresses.
-fn blocks32(code: &[(u32, &[u8])]) -> std::collections::HashMap<u32, crate::Block> {
+pub(super) fn blocks32(code: &[(u32, &[u8])]) -> std::collections::HashMap<u32, crate::Block> {
     code.iter()
         .map(|&(addr, bytes)| {
             let instrs =

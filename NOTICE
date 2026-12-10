@@ -28,7 +28,7 @@ top). Their source, and the rest of this project's, is at https://github.com/tra
 Constants, ABI values, default tables and the expected values of tests taken from Wine are
 facts, not licensed code; tests ported from Wine are not shipped and carry their attribution
 in their comments.
-  win32/winapi/src/: bitmap_format.rs, dplayx.rs, dsound.rs, dsound8.rs, imagehlp.rs,
+  win32/winapi/src/: bitmap_format.rs, dplayx.rs, dsound.rs, dsound8.rs, dsound_wine.rs, imagehlp.rs,
     msacm32_adpcm_wine.rs (when present), netapi32.rs, rpcrt4.rs, shlwapi.rs, urlmon.rs, wing32.rs,
     wintrust.rs
   win32/winapi/src/d3d6/: d3d.rs
@@ -42,7 +42,7 @@ in their comments.
   win32/winapi/src/ddraw/: flip_chain.rs
   win32/winapi/src/gdi32/: font.rs, palette.rs, stretch_wine.rs, text.rs
   win32/winapi/src/kernel32/: console_wine.rs (when present), file.rs, format_msg.rs,
-    memstatus_wine.rs, sort.rs, vista.rs
+    memstatus_wine.rs, vista.rs
   win32/winapi/src/msvcrt/: cxx_eh.rs, locale_wine.rs, msvcr71.rs, rtti.rs, startup.rs, stdio.rs,
     strftime.rs, string.rs, time.rs
   win32/winapi/src/opengl32/: pixelformat.rs (when present)

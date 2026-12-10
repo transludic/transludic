@@ -1,14 +1,11 @@
-//! OLE automation: BSTRs (SysAllocStringLen, SysFreeString) on the process heap, VariantInit,
-//! VariantClear, and VariantChangeType without conversions.
+//! OLE automation: BSTRs on the process heap (SysAllocString, SysAllocStringLen,
+//! SysAllocStringByteLen, SysStringByteLen, SysFreeString), VariantInit, VariantClear,
+//! VariantChangeType without conversions, and GetErrorInfo.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case)]
 
 use runtime::Context;
-
-// --- unimplemented (generated: Warcraft II Remastered's imports) ---
-// Each reports the call and returns its failure value, or succeeds silently where doing
-// nothing is right.
 
 /// SysFreeString (ordinal 6): the BSTR's block (from 4 bytes before the characters, where its
 /// length is) back to the process heap, where SysAllocStringLen made it; NULL is nothing. Issue
@@ -23,6 +20,109 @@ pub fn ordinal6(ctx: &mut Context, bstrString: u32) {
     crate::kernel32::lock()
         .process_heap
         .free(&mut ctx.memory, bstrString.wrapping_sub(4));
+}
+
+/// A BSTR of `len` bytes on the process heap: the length prefix, then the `len` bytes at guest
+/// address `src` (zeros for 0), then zeros up to and including the character after the last
+/// whole or half one. The block is allocated first, the bytes copied guest to guest; NULL
+/// when it can't be allocated or the source isn't all readable (the block freed again).
+fn alloc_bstr(ctx: &mut Context, len: u32, src: u32) -> u32 {
+    // The prefix, the bytes, a terminating character after the last whole or half one.
+    let Some(total) = len.checked_add(7) else {
+        return 0;
+    };
+    let Some(p) = crate::kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, total)
+    else {
+        return 0;
+    };
+    let body = p.saturating_add(4);
+    let ok = crate::guest::write_bytes(&mut ctx.memory, p, &len.to_le_bytes())
+        && if src != 0 {
+            crate::guest::copy(&mut ctx.memory, body, src, len as usize)
+        } else {
+            crate::guest::fill(&mut ctx.memory, body, len as usize, 0)
+        }
+        && crate::guest::fill(&mut ctx.memory, body.saturating_add(len), 3, 0);
+    if !ok {
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, p);
+        return 0;
+    }
+    body
+}
+
+/// SysAllocString (ordinal 2): NULL for NULL; otherwise a BSTR of the string up to its
+/// terminator (an empty string is a valid empty BSTR, not NULL). A string running past the
+/// guest memory is NULL.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysAllocString
+// Wine: dlls/oleaut32/oleaut.c SysAllocString (SysAllocStringLen of lstrlenW)
+#[win32_derive::dllexport]
+pub fn ordinal2(ctx: &mut Context, psz: u32) -> u32 {
+    if psz == 0 {
+        return 0;
+    }
+    let mut chars: u32 = 0;
+    loop {
+        let Some(at) = chars.checked_mul(2).and_then(|off| psz.checked_add(off)) else {
+            return 0;
+        };
+        match crate::guest::bytes(&ctx.memory, at, 2) {
+            Some([0, 0]) => break,
+            Some(_) => chars = chars.saturating_add(1),
+            None => return 0,
+        }
+    }
+    alloc_bstr(ctx, chars.saturating_mul(2), psz)
+}
+
+/// SysStringByteLen (ordinal 149): the length prefix (bytes), 0 for NULL.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysStringByteLen
+// Wine: dlls/oleaut32/oleaut.c SysStringByteLen
+#[win32_derive::dllexport]
+pub fn ordinal149(ctx: &mut Context, bstr: u32) -> u32 {
+    if bstr == 0 {
+        return 0;
+    }
+    crate::guest::bytes(&ctx.memory, bstr.wrapping_sub(4), 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// SysAllocStringByteLen (ordinal 150): a BSTR of `len` bytes copied from `psz` (no
+/// terminator looked for), or zeros for NULL, terminated by a zero byte and a zero character
+/// after the last whole one. A length too close to 4 GB (no room for the prefix and
+/// terminator, or past 2 GB as on 32-bit Windows) is NULL.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysAllocStringByteLen
+// Wine: dlls/oleaut32/oleaut.c SysAllocStringByteLen (len >= UINT_MAX - sizeof(WCHAR) -
+// sizeof(DWORD): NULL)
+#[win32_derive::dllexport]
+pub fn ordinal150(ctx: &mut Context, psz: u32, len: u32) -> u32 {
+    // Wine refuses only the overflowing lengths; 32-bit Windows also refuses 0x80000000
+    // (oleaut32/tests/vartype.c test_SysAllocStringByteLen), as SysAllocStringLen's bound here.
+    if len >= u32::MAX.wrapping_sub(6) || len > 0x7fff_fff0 {
+        return 0;
+    }
+    alloc_bstr(ctx, len, psz)
+}
+
+/// GetErrorInfo (ordinal 200, ole32's): a reserved value other than 0 or a NULL out pointer is
+/// E_INVALIDARG; otherwise the thread's error object, which nothing sets here (SetErrorInfo
+/// isn't exported), so *ppErrInfo = NULL and S_FALSE.
+// provenance: wine-informed dlls/combase/errorinfo.c GetErrorInfo
+// Wine: dlls/combase/errorinfo.c GetErrorInfo (no error info: NULL, S_FALSE)
+#[win32_derive::dllexport]
+pub fn ordinal200(ctx: &mut Context, dwReserved: u32, pperrinfo: u32) -> u32 {
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    if dwReserved != 0 || pperrinfo == 0 {
+        return E_INVALIDARG;
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, pperrinfo, &0u32.to_le_bytes()) {
+        return E_INVALIDARG;
+    }
+    1 // S_FALSE
 }
 
 /// VariantInit (ordinal 8): VT_EMPTY.
@@ -66,33 +166,13 @@ pub fn ordinal4(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
     let Some(bytes) = ui.checked_mul(2).filter(|&b| b <= 0x7fff_fff0) else {
         return 0;
     };
-    // The source must be readable before anything is allocated.
-    let src = if strIn != 0 {
-        match crate::guest::bytes(&ctx.memory, strIn, bytes as usize) {
-            Some(b) => Some(b.to_vec()),
-            None => return 0,
-        }
-    } else {
-        None
-    };
-    // A heap that can't give the block: NULL, as Wine's (issue 1120: alloc panicked).
-    let Some(p) = crate::kernel32::lock()
-        .process_heap
-        .try_alloc(&mut ctx.memory, bytes.saturating_add(6))
-    else {
-        return 0;
-    };
-    ctx.memory.write::<u32>(p, bytes);
-    let mut body = src.unwrap_or_else(|| vec![0; bytes as usize]);
-    body.extend_from_slice(&[0, 0]);
-    if !crate::guest::write_bytes(&mut ctx.memory, p.saturating_add(4), &body) {
-        return 0;
-    }
-    p.saturating_add(4)
+    alloc_bstr(ctx, bytes, strIn)
 }
 
-/// VariantChangeType (ordinal 12): no conversions (DISP_E_TYPEMISMATCH). id Tech 4's WMI query
-/// for the video memory fails before needing one.
+/// VariantChangeType (ordinal 12): no conversions (DISP_E_TYPEMISMATCH), refused through
+/// faked! (Wine's dlls/oleaut32/variant.c VariantChangeTypeEx converts between the VARIANT
+/// types). id Tech 4's WMI query for the video memory fails before needing one.
+// Wine: dlls/oleaut32/variant.c VariantChangeType
 #[win32_derive::dllexport]
 pub fn ordinal12(
     _ctx: &mut Context,
@@ -101,12 +181,40 @@ pub fn ordinal12(
     _wFlags: u16,
     _vt: u16,
 ) -> u32 {
+    crate::faked::faked!(
+        kind: "refused",
+        "oleaut32",
+        "VariantChangeType: no conversions (DISP_E_TYPEMISMATCH)"
+    );
     0x8002_0005
 }
 
 #[cfg(test)]
+#[path = "oleaut32_bstr_tests.rs"]
+mod bstr_tests;
+
+#[cfg(test)]
 #[path = "oleaut32_retro_tests.rs"]
 mod retro_tests;
+
+#[cfg(test)]
+mod change_type_tests {
+    /// VariantChangeType is refused (DISP_E_TYPEMISMATCH) and the refusal is a faked site.
+    #[test]
+    fn variant_change_type_refused_as_faked() {
+        let mut ctx = crate::test_util::context();
+        assert_eq!(
+            super::ordinal12(&mut ctx, 0x2000, 0x2010, 0, 8),
+            0x8002_0005
+        );
+        assert!(
+            crate::faked::snapshot()
+                .iter()
+                .any(|(_, area, what, _)| *area == "oleaut32"
+                    && what.starts_with("VariantChangeType: no conversions"))
+        );
+    }
+}
 
 #[cfg(test)]
 mod edge_tests {
