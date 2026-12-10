@@ -1,4 +1,4 @@
-//! Shader-constant uploads of array, struct and matrix parameters (issue 975), against
+//! Shader-constant uploads of array, struct and matrix parameters (issues 975, 976), against
 //! Microsoft's d3dx9_27 run natively: deusex-web tools/wineprobe/d3dx9_effect_consts.c and its
 //! d3dx9_effect_consts.ms-d3dx9_27.txt (the device's vertex shader constants after BeginPass).
 //!
@@ -88,3 +88,62 @@ fn arrays_and_structs_upload_every_element() {
     }
 }
 
+fn raw(e: &mut Effect, name: &str, from: u32, offset: u32, bytes: u32) {
+    let q = p(e, name);
+    let data: Vec<u8> = floats(from, bytes / 4)
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    e.set_raw_value(q, &data, offset).unwrap();
+}
+
+fn value(e: &Effect, name: &str) -> Vec<f32> {
+    let q = p(e, name);
+    let bytes = e.get_value(q, e.params[q].bytes).unwrap();
+    bytes
+        .chunks(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn fl(v: &[u32]) -> Vec<f32> {
+    v.iter().map(|&x| x as f32).collect()
+}
+
+/// Issue 976: SetRawValue transposes matrix-class parameters float by float (whole matrices,
+/// and a partial write lands transposed), and copies vectors and structs as given, as
+/// Microsoft's d3dx9_27 does ("SetRawValue"/"GetValue"/"raw.c*" lines).
+#[test]
+fn set_raw_value_transposes_matrices() {
+    let mut e = effect();
+    set_all(&mut e);
+    raw(&mut e, "rb", 501, 0, 128);
+    let t = |b: u32| -> Vec<u32> { (0..16).map(|k| b + (k % 4) * 4 + k / 4).collect() };
+    assert_eq!(value(&e, "rb"), fl(&[t(501), t(517)].concat()));
+    raw(&mut e, "cb", 601, 0, 128);
+    assert_eq!(value(&e, "cb"), fl(&[t(601), t(617)].concat()));
+    raw(&mut e, "w", 701, 16, 16);
+    assert_eq!(
+        value(&e, "w"),
+        fl(&[1, 2, 3, 4, 701, 702, 703, 704, 9, 10, 11, 12])
+    );
+    raw(&mut e, "sm", 701, 0, 8);
+    assert_eq!(value(&e, "sm"), fl(&[701, 702, 103, 104, 105, 106]));
+    raw(&mut e, "st", 701, 0, 16);
+    assert_eq!(
+        value(&e, "st"),
+        fl(&[701, 702, 703, 704, 405, 406, 407, 408])
+    );
+    raw(&mut e, "rb", 801, 64, 64);
+    assert_eq!(value(&e, "rb"), fl(&[t(501), t(801)].concat()));
+    // A partial write (row 1 of matrix 0) lands in column 1.
+    raw(&mut e, "rb", 801, 16, 16);
+    #[rustfmt::skip]
+    let rb0 = [501, 801, 509, 513, 502, 802, 510, 514, 503, 803, 511, 515, 504, 804, 512, 516];
+    assert_eq!(value(&e, "rb"), fl(&[&rb0[..], &t(801)].concat()));
+    // The uploads: cb (column-major registers) comes back untransposed, rb as stored.
+    let r = vs_regs(&mut e);
+    let regs: Vec<f32> = r.iter().flatten().copied().collect();
+    assert_eq!(regs[..32], fl(&(601..633).collect::<Vec<_>>())[..]);
+    assert_eq!(regs[32..64], fl(&[&rb0[..], &t(801)].concat())[..]);
+}

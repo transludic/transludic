@@ -476,7 +476,31 @@ impl Effect {
             return Err(Fail::InvalidCall);
         }
         let off = q.data + offset as usize;
-        self.values[off..off + data.len()].copy_from_slice(data);
+        if q.class == PC_MATRIX_ROWS && q.rows == 4 && q.columns == 4 {
+            // Microsoft's d3dx9_27 (tools/wineprobe/d3dx9_effect_consts.ms-d3dx9_27.txt, issue
+            // 976) stores each D3DXMATRIX transposed, float by float, so a partial write (a row
+            // of the source) lands in a column. Wine: dlls/d3dx9_36/effect.c
+            // d3dx_effect_SetRawValue transposes whole matrices and returns E_NOTIMPL for
+            // partial ones; Microsoft's behaviour wins.
+            for (i, &b) in data.iter().enumerate() {
+                let at = offset as usize + i;
+                let (f, k) = (at / 4, at % 4);
+                let (m, r, c) = (f / 16, f % 16 / 4, f % 4);
+                let dst = q.data + 4 * (m * 16 + c * 4 + r) + k;
+                if let Some(v) = self.values.get_mut(dst) {
+                    *v = b;
+                }
+            }
+        } else {
+            if matches!(q.class, PC_MATRIX_ROWS | PC_MATRIX_COLUMNS) {
+                // Microsoft's layout for these wasn't recorded (Wine: E_NOTIMPL): stored as given.
+                crate::faked::faked!(
+                    "d3dx9",
+                    "ID3DXEffect::SetRawValue: non-4x4 or column-class matrix stored untransposed (unverified)"
+                );
+            }
+            self.values[off..off + data.len()].copy_from_slice(data);
+        }
         self.set_dirty(p);
         Ok(())
     }
