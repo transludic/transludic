@@ -295,3 +295,91 @@ fn an_unreadable_list_is_kept() {
         },
     );
 }
+
+fn move_ex(ctx: &mut runtime::Context, from: &str, to: &str, flags: u32) -> bool {
+    put_w(ctx, 0x2000, from);
+    put_w(ctx, 0x2400, to);
+    set_last_error(0xdeadbeef);
+    MoveFileExW(ctx, Ptr::new(0x2000), Ptr::new(0x2400), flags)
+}
+
+// provenance: clean (expected behaviour: Wine kernelbase/file.c MoveFileWithProgressW opens the
+// source before it looks at the target: a missing source is ERROR_FILE_NOT_FOUND, the target
+// untouched)
+/// Review 4 of k32wo, bug 1: MoveFileEx from a missing or whited-out source, with or without
+/// MOVEFILE_REPLACE_EXISTING, is ERROR_FILE_NOT_FOUND and leaves the target as it was.
+#[test]
+fn a_missing_source_never_removes_the_target() {
+    in_own_process(
+        concat!(module_path!(), "::a_missing_source_never_removes_the_target"),
+        || {
+            let root = tree("nosrc", &[("t.sav", b"keep")], &[("w.sav", b"overlay")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            for flags in [1, 0] {
+                assert!(!move_ex(&mut ctx, "Save\\none.sav", "Save\\t.sav", flags));
+                assert_eq!(last_error(), 2, "flags {flags}");
+                assert_eq!(std::fs::read(root.join("Save/t.sav")).unwrap(), b"keep");
+            }
+            put_a(&mut ctx, 0x2800, b"Save\\w.sav\0");
+            assert!(DeleteFileA(&mut ctx, Ptr::new(0x2800)));
+            for flags in [1, 0] {
+                assert!(!move_ex(&mut ctx, "Save\\w.sav", "Save\\t.sav", flags));
+                assert_eq!(last_error(), 2, "flags {flags}");
+                assert_eq!(std::fs::read(root.join("Save/t.sav")).unwrap(), b"keep");
+            }
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: MoveFileEx refuses to replace a directory or a
+// read-only file, ERROR_ACCESS_DENIED, as delete_file checks the real target too)
+/// Review 4 of k32wo, bug 2: a real target hidden behind the overlay's copy of the same name
+/// is checked too: a real directory, or a read-only real file, isn't replaced (5).
+#[test]
+fn the_real_target_is_guarded_too() {
+    in_own_process(
+        concat!(module_path!(), "::the_real_target_is_guarded_too"),
+        || {
+            let root = tree(
+                "guard",
+                &[("src.sav", b"src"), ("ro.sav", b"real")],
+                &[("ro.sav", b"overlay"), ("d", b"overlay")],
+            );
+            std::fs::create_dir_all(root.join("Save/d")).unwrap();
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            super::wide::set_read_only(&root.join("Save/ro.sav"), true);
+            assert!(!move_ex(&mut ctx, "Save\\src.sav", "Save\\ro.sav", 1));
+            assert_eq!(last_error(), 5);
+            assert_eq!(std::fs::read(root.join("Save/ro.sav")).unwrap(), b"real");
+            assert!(!move_ex(&mut ctx, "Save\\src.sav", "Save\\d", 1));
+            assert_eq!(last_error(), 5);
+            assert!(root.join("Save/d").is_dir());
+            assert_eq!(std::fs::read(root.join("Save/src.sav")).unwrap(), b"src");
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: two distinct files are never one; Wine server/fd.c
+// 2893-2897 treats only the same inode as a rename onto itself)
+/// Review 4 of k32wo, bug 3: on a case-sensitive host, two real files differing only in case
+/// are two files: renaming one onto the other without replace is ERROR_ALREADY_EXISTS, not a
+/// no-op success.
+#[test]
+fn two_real_files_differing_in_case_are_not_one() {
+    in_own_process(
+        concat!(module_path!(), "::two_real_files_differing_in_case_are_not_one"),
+        || {
+            let root = tree("case2", &[("Case.sav", b"A"), ("case.sav", b"b")], &[]);
+            if std::fs::read(root.join("Save/Case.sav")).unwrap() != b"A" {
+                return; // a case-insensitive host: one file
+            }
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            assert!(!move_ex(&mut ctx, "Save\\Case.sav", "Save\\case.sav", 0));
+            assert_eq!(last_error(), 183);
+            assert_eq!(std::fs::read(root.join("Save/case.sav")).unwrap(), b"b");
+        },
+    );
+}

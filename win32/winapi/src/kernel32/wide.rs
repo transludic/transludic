@@ -210,12 +210,14 @@ pub(crate) fn move_guest(
     // case) succeeds and changes nothing, with or without replace (Wine: server/fd.c
     // 2893-2897, the same inode).
     // (Compared folded: resolve_real matches case only for names the real tree has, and an
-    // overlay-only file's two spellings are two real paths.)
+    // overlay-only file's two spellings are two real paths. Two real files that both exist
+    // and differ only in case, on a case-sensitive host, are two files: not folded.)
     let same = src.real == dst.real
-        || src
+        || (src
             .real
             .to_string_lossy()
-            .eq_ignore_ascii_case(&dst.real.to_string_lossy());
+            .eq_ignore_ascii_case(&dst.real.to_string_lossy())
+            && !(host::fs::exists(&src.real) && host::fs::exists(&dst.real)));
     if same {
         let seen = resolve_path(from);
         // A missing (or deleted) source is ERROR_FILE_NOT_FOUND all the same.
@@ -223,6 +225,12 @@ pub(crate) fn move_guest(
             return Err(MoveError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)));
         }
         return Ok((seen.clone(), seen));
+    }
+    // The source must be there before the target is looked at, let alone removed: a missing
+    // (or deleted) source is ERROR_FILE_NOT_FOUND, with or without replace, the target left
+    // alone (Wine: kernelbase/file.c MoveFileWithProgressW opens the source first).
+    if !host::fs::exists(&resolve_path(from)) {
+        return Err(MoveError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)));
     }
     // What the program sees at the target: the overlay's copy or a redirect's substitute,
     // and the real file even when a redirect names a substitute that doesn't exist.
@@ -232,12 +240,13 @@ pub(crate) fn move_guest(
             return Err(MoveError::Exists);
         }
         // Replacing a directory: ERROR_ACCESS_DENIED (Wine: server/fd.c 2906).
-        if host::fs::is_dir(&dst_seen) {
+        // (The real target counts too, as delete_file checks it.)
+        if host::fs::is_dir(&dst_seen) || host::fs::is_dir(&dst.real) {
             return Err(MoveError::ReadOnly);
         }
         // A read-only target isn't replaced: ERROR_ACCESS_DENIED (Windows; Wine's
         // NtSetInformationFile(FileRenameInformation) refuses it the same way).
-        if read_only_attr(&dst_seen) != 0 {
+        if read_only_attr(&dst_seen) != 0 || read_only_attr(&dst.real) != 0 {
             return Err(MoveError::ReadOnly);
         }
         remove_if_there(&dst.real).map_err(MoveError::Io)?;
