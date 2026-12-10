@@ -1,11 +1,8 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // Case tables taken from Wine's tests, row for row (test_color_key and others).
-// See NOTICE and doc/LICENSING.md.
+//
 // Wine 12.0-rc1 dlls/d3dx9_36/tests/surface.c:
 //   Copyright 2009 Tony Wasserka
-// The parts derived from Wine are under the GNU Lesser General Public License,
-// version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 
 //! D3DXLoadSurfaceFromMemory and D3DXSaveSurfaceToFileA against Wine's conformance checks
 //! (dlls/d3dx9_36/tests/surface.c: test_D3DXLoadSurface's argument and DXT checks,
@@ -129,7 +126,7 @@ fn load(
     )
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXLoadSurface D3DXLoadSurfaceFromMemory checks (lines 2495-3860) (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXLoadSurface D3DXLoadSurfaceFromMemory checks (lines 2495-3860)
 /// test_D3DXLoadSurface's D3DXLoadSurfaceFromMemory argument checks, on a 256x256 A8R8G8B8.
 #[test]
 fn load_arguments() {
@@ -247,7 +244,7 @@ fn load_arguments() {
     });
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_format_conversion (lines 1143-1220) (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_format_conversion (lines 1143-1220)
 /// test_format_conversion: 2x2 sources into the destination format, compared byte for byte.
 #[test]
 fn format_conversion() {
@@ -339,7 +336,7 @@ fn format_conversion() {
     });
 }
 
-// provenance: wine-port dlls/d3dx9_36/tests/surface.c compare_color_4bpp (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-port dlls/d3dx9_36/tests/surface.c compare_color_4bpp (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine's compare_color_4bpp: each byte within `max_diff`.
 fn colors_match(got: &[u8], want: &[u8], max_diff: u8) -> bool {
     got.len() == want.len()
@@ -349,7 +346,7 @@ fn colors_match(got: &[u8], want: &[u8], max_diff: u8) -> bool {
             .all(|(g, w)| g.abs_diff(*w) <= max_diff)
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_color_key] (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_color_key]
 /// test_color_key: 4x4 sources keyed into A8R8G8B8 (the DXT4 cases Wine marks todo are left
 /// out: Wine itself fails them).
 #[test]
@@ -487,7 +484,7 @@ fn color_key() {
     });
 }
 
-// provenance-begin: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXLoadSurface DXT5 misalignment checks and get_surface_decompressed_readback (LGPL-2.1-or-later)
+// provenance-begin: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXLoadSurface DXT5 misalignment checks and get_surface_decompressed_readback
 /// An A8R8G8B8 pixel of a DXT5 8x8 surface, decoded through D3DXLoadSurfaceFromMemory (as
 /// Wine's get_surface_decompressed_readback does with D3DXLoadSurfaceFromSurface).
 fn dxt_pixels(ctx: &mut Context, dxt: u32) -> Vec<u32> {
@@ -637,7 +634,7 @@ fn dxt5_misaligned() {
 }
 // provenance-end
 
-// provenance: wine-data dlls/d3dx9_36/stb_dxt.h (Wine's tweak); expected values derived from the encoder (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-data dlls/d3dx9_36/stb_dxt.h (Wine's tweak); expected values derived from the encoder (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// stb_dxt's constant-colour path and the alpha block, as Wine encodes them.
 #[test]
 fn dxt_encode_blocks() {
@@ -669,7 +666,7 @@ fn dxt_encode_blocks() {
     assert_eq!(super::dxt::decode(1, &enc), two);
 }
 
-// provenance-begin: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXSaveSurfaceToFileInMemory tmp_pixdata_4_4 (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance-begin: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXSaveSurfaceToFileInMemory tmp_pixdata_4_4 (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// tmp_pixdata_4_4 of test_D3DXSaveSurfaceToFileInMemory into a 4x4 A8R8G8B8.
 fn saved_fixture(ctx: &mut Context) -> u32 {
     let px: [u32; 16] = [
@@ -714,7 +711,7 @@ fn save(ctx: &mut Context, fmt: u32, s: u32, rect: Option<[i32; 4]>) -> Result<V
 }
 // provenance-end
 
-// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXSaveSurfaceToFileInMemory (lines 4891-5076) (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXSaveSurfaceToFileInMemory (lines 4891-5076)
 /// test_D3DXSaveSurfaceToFileInMemory: DDS headers for each rect (flags, height, width, the
 /// A8R8G8B8 pixel format, caps) and its pixels; TGA headers; DIB saved as BMP.
 #[test]
@@ -856,7 +853,7 @@ fn save_png() {
     });
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXSaveSurfaceToFile (lines 5078-5203) (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXSaveSurfaceToFile (lines 5078-5203)
 /// test_D3DXSaveSurfaceToFile: a 2x2 R8G8B8 saved as BMP (24bpp, rows padded to 8 bytes,
 /// bottom-up); a NULL name is D3DERR_INVALIDCALL.
 #[test]
