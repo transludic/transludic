@@ -124,6 +124,8 @@ globalThis.fetch = async (url, init = {}) => {
     status = 206;
     headers["Content-Range"] = `bytes ${a}-${b}/${data.length}`;
   }
+  // ("short": the body cut off before its end, as by a proxy that dropped the connection.)
+  if (fault === "short") body = body.subarray(0, body.length - 100);
   const slow = server.slow.get(path);
   if (slow) {
     const [pieces, ms] = slow;
@@ -241,6 +243,63 @@ await test("transient failures and server errors on Range requests don't give Ra
   assert(!files.noRange && !files.stats.noRange, "Range still on");
   assert(await read(files, "big.u", 20 << 20, 1000), "later read");
   assert(server.log.every(([, r]) => r), "no whole download of the 40 MB file");
+});
+
+// Issue 961: a set's whole-file job dropped again and again restarted whole from byte 0.
+await test("a working set's whole file dropped for chunks-only becomes the set's chunks", async () => {
+  reset();
+  game({ "big.u": 3 << 20 });
+  const files = await open();
+  files.pump = () => {};
+  const i = files.addSet("level", [["big.u", -1]], CHUNK, false);
+  const set = files.sets[i];
+  const job = set.jobs.shift();
+  assert(job.n === -1, "the set lists it whole");
+  files.chunksOnly.add("big.u"); // (dropped WHOLE_RETRIES times)
+  // The program's read drops it.
+  files.fetchPiece = (path, entry, n) => {
+    files.inflight.set(files.pieceName(entry, n), { aborted: true });
+    return Promise.resolve(undefined);
+  };
+  files.run(job, "fill");
+  await sleep(10);
+  const chunks = (3 << 20) / CHUNK;
+  assert(set.jobs.length === chunks && set.jobs.every((j) => j.n >= 0 && j.set === i), `the set's jobs: ${JSON.stringify(set.jobs.map((j) => j.n))}`);
+  assert(set.left === chunks, `left ${set.left}`);
+  assert(set.jobs.every((j) => files.setOf.get(files.pieceName(j.entry, j.n)) === i), "each chunk the set's");
+});
+
+// Issue 960: one short 206 body turned Range off for every file.
+await test("a Range answer cut short is fetched again; Range stays on", async () => {
+  reset();
+  game({ "big.u": 40 << 20, "other.u": 40 << 20 });
+  server.faults.set("big.u", ["short"]);
+  const files = await open();
+  assert(await read(files, "big.u", 100, 1000), "read");
+  assert(!files.noRange && !files.stats.noRange, "Range still on");
+  assert(await read(files, "other.u", 20 << 20, 1000), "another file");
+  assert(server.log.every(([, r]) => r), "nothing fetched whole");
+});
+
+await test("a file too big to fetch whole whose Range answers keep coming short: Range given up, the read works", async () => {
+  reset();
+  game({ "big.u": 40 << 20 });
+  server.faults.set("big.u", ["short", "short", "short", "short"]);
+  const files = await open();
+  assert(await read(files, "big.u", 100, 1000), "read");
+  assert(files.noRange, "Range given up");
+});
+
+await test("a small file whose Range answers keep coming short is fetched whole; others keep Range", async () => {
+  reset();
+  game({ "small.u": 3 << 20, "big.u": 40 << 20 });
+  server.faults.set("small.u", ["short", "short"]);
+  const files = await open();
+  assert(await read(files, "small.u", 100, 1000), "read");
+  assert(!files.noRange, "Range still on");
+  assert(server.log.some(([p, r]) => p === "small.u" && !r), "small.u fetched whole");
+  assert(await read(files, "big.u", 20 << 20, 1000), "big.u");
+  assert(server.log.filter(([p]) => p === "big.u").every(([, r]) => r), "big.u by Range");
 });
 
 await test("a server ignoring Range: the whole file is fetched and stored once, chunks copied", async () => {

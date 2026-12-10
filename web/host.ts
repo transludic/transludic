@@ -83,10 +83,23 @@ class MessageQueue implements PadSink {
     return promise;
   }
 
+  /** Input behind a mouse release that waits (a short click's, see `other`), until it goes. */
+  private holdBack: Event[] | undefined;
   private enqueue = (e: Event) => {
+    // Keys (held for walking, repeating) don't move the cursor, nor do the mouse's own buttons;
+    // other input may. As it comes, not as it goes to the program (a release held back, below).
+    // (A mouse button's release counted: the next move rebased and the next click homed,
+    // turning a 3D view, whenever the release reached the queue before them, issue 331.)
+    if (e.type !== "pointerto" && !(e instanceof KeyboardEvent) && !isMouseButton(e)) this.following = false;
+    if (this.holdBack) {
+      e.preventDefault();
+      this.holdBack.push(e);
+      return;
+    }
+    this.deliver(e);
+  };
+  private deliver = (e: Event) => {
     e.preventDefault();
-    // Keys (held for walking, repeating) don't move the cursor; other input may.
-    if (e.type !== "pointerto" && !(e instanceof KeyboardEvent)) this.following = false;
     if (this.waiter) {
       this.waiter(e);
       this.waiter = undefined;
@@ -395,7 +408,9 @@ class MessageQueue implements PadSink {
    * serializeEvent carries what isn't a whole pixel over to the next move. */
   private lockedMotion(dx: number, dy: number) {
     if (!dx && !dy) return;
-    const last = this.messages[this.messages.length - 1];
+    // (Behind a release that waits, the last held: never a move from before it, see holdBack.)
+    const queue = this.holdBack ?? this.messages;
+    const last = queue[queue.length - 1];
     if (last?.type === "pointerrel" && LOCKED_MOTION.has(last)) {
       const d = (last as CustomEvent).detail as number[];
       d[0] = d[0]! + dx;
@@ -414,9 +429,27 @@ class MessageQueue implements PadSink {
    * lost under ?fps (the game samples its buttons once a frame): the release waits until the
    * press is TOUCH_STEP_MS old, as a tap's does. */
   private mouseRelease(e: PointerEvent) {
+    // (Behind a release already waiting: in order, after it.)
+    if (this.holdBack) {
+      e.preventDefault();
+      return void this.holdBack.push(e);
+    }
     const wait = this.mouseDownAt + TOUCH_STEP_MS - performance.now();
-    if (wait > 0) return void setTimeout(() => this.enqueue(e), wait);
-    this.enqueue(e);
+    if (wait <= 0) return this.enqueue(e);
+    // Input after it waits too, so it comes after the release, in order (issue 965: a move
+    // overtook it, and the click became a drag).
+    e.preventDefault();
+    const held: Event[] = (this.holdBack = []);
+    setTimeout(() => {
+      this.holdBack = undefined;
+      this.deliver(e);
+      for (const h of held) {
+        // A release among them waits its own step, and what follows it waits behind it.
+        if (h.type === "pointerup" && (h as PointerEvent).pointerType === "mouse") this.mouseRelease(h as PointerEvent);
+        else if (this.holdBack) (this.holdBack as Event[]).push(h);
+        else this.deliver(h);
+      }
+    }, wait);
   }
 
   /** The game's cursor to the bottom-right corner (tapSelect), after the tap's click. Not on a
@@ -727,12 +760,16 @@ class MessageQueue implements PadSink {
   private touchSteps: Promise<void> = Promise.resolve();
   private touchFrame = 0;
   private touch(step: () => void, ms = TOUCH_STEP_MS, release = false) {
-    this.touchSteps = this.touchSteps.then(async () => {
-      if (release) await pressHeld(this.touchFrame, performance.now(), ms);
-      else if (ms > 0) await new Promise((ok) => setTimeout(ok, ms));
-      step();
-      this.touchFrame = framesShown();
-    });
+    this.touchSteps = this.touchSteps
+      .then(async () => {
+        if (release) await pressHeld(this.touchFrame, performance.now(), ms);
+        else if (ms > 0) await new Promise((ok) => setTimeout(ok, ms));
+        step();
+        this.touchFrame = framesShown();
+      })
+      // One step that throws is logged; the chain goes on (a rejected one dropped every later
+      // tap until a reload, issue 966).
+      .catch((e) => console.error(`touch input: ${e}`));
   }
 
   /** Keys held, by KeyboardEvent.code, released if the page loses focus. */
@@ -872,6 +909,11 @@ function debug(e: PointerEvent) {
  * FAILED, which no call answers otherwise (no message for poll_message and wait_message, no surface
  * or window, a file call that failed). */
 const SYNC_FAILED = -1;
+
+/** A mouse's button press or release (not its motion, nor a touch). */
+function isMouseButton(e: Event): boolean {
+  return (e.type === "pointerdown" || e.type === "pointerup") && (e as PointerEvent).pointerType === "mouse";
+}
 
 /** PointerEvent.buttons' bit for each PointerEvent.button (left, middle, right, back, forward). */
 const BUTTON_BITS = [1, 4, 2, 8, 16];

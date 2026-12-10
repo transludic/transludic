@@ -229,6 +229,55 @@ for (const locked of [true, false]) {
   });
 }
 
+// A short click's release waits a step (TOUCH_STEP_MS); input after it waits behind it, so a
+// move after the click doesn't come while the button is still down (issue 965).
+for (const locked of [true, false]) {
+  const mod = await load("");
+  const p = page(mod, { scale: 1, locked, touchLook: false });
+  const at = (x) => ({ clientX: x, clientY: 120.5, movementX: 5, movementY: 0 });
+  p.canvas.onpointerdown(new PointerEvent("pointerdown", { ...at(110.5), button: 0, buttons: 1 }));
+  p.canvas.onpointerup(new PointerEvent("pointerup", { ...at(110.5), button: 0, buttons: 0 }));
+  p.canvas.onpointermove(new PointerEvent("pointermove", { ...at(150.5) }));
+  p.canvas.onpointerdown(new PointerEvent("pointerdown", { ...at(150.5), button: 0, buttons: 1 }));
+  await new Promise((ok) => setTimeout(ok, 150));
+  test(`${locked ? "locked" : "not locked"}: a quick click, a move and another press arrive in order`, () => {
+    const kinds = p.sent().map((m) => ({ 2: "down", 3: "up", 7: "move", 8: "move" })[m[0]]).filter((k) => k);
+    const order = kinds.filter((k, i) => k !== "move" || kinds[i - 1] !== "move");
+    // (Without the lock a press first puts the game's cursor under the pointer: a move.)
+    eq(order, locked ? ["down", "up", "move", "down"] : ["move", "down", "up", "move", "down"], "order");
+  });
+}
+
+// A fast double click: down, up, down, up, each release a step after its press.
+{
+  const mod = await load("");
+  const p = page(mod, { scale: 1, locked: true, touchLook: false });
+  const at = { clientX: 110.5, clientY: 120.5 };
+  for (let i = 0; i < 2; i++) {
+    p.canvas.onpointerdown(new PointerEvent("pointerdown", { ...at, button: 0, buttons: 1 }));
+    p.canvas.onpointerup(new PointerEvent("pointerup", { ...at, button: 0, buttons: 0 }));
+  }
+  await new Promise((ok) => setTimeout(ok, 200));
+  test("a fast double click arrives down, up, down, up", () => {
+    eq(p.sent().filter((m) => m[0] === 2 || m[0] === 3).map((m) => m[0]), [2, 3, 2, 3], "order");
+  });
+}
+
+// A touch step that throws doesn't stop the ones after it (issue 966: the chain stayed rejected
+// and touch input was dead until a reload).
+{
+  const mod = await load("");
+  const p = page(mod, { scale: 1, locked: false, touchLook: false });
+  let ran = false;
+  const error = console.error;
+  console.error = () => {};
+  p.q.touch(() => { throw new Error("a step that fails"); }, 0);
+  p.q.touch(() => (ran = true), 0);
+  await new Promise((ok) => setTimeout(ok, 50));
+  console.error = error;
+  test("a touch step that throws: the next one still runs", () => eq(ran, true, "the next step ran"));
+}
+
 // A mouse press without pointer lock captures the pointer (issue 956): the release reaches the
 // game wherever the pointer is let go (over the menu button, a touch chip), not stuck down.
 {
@@ -350,9 +399,10 @@ let drive, at;
 
 // A click homes the game's cursor only the first time after its position went stale (a rebase):
 // later clicks while the pointer moves on don't (a homing turns a 3D view; Halo fired with an
-// iPad's trackpad). Issue 331.
+// iPad's trackpad). Issue 331. (?touchstep=0: a click's release goes at once, so what follows it
+// isn't held behind it, issue 965, and the checks can look right away.)
 {
-  const mod = await load("");
+  const mod = await load("?touchstep=0");
   const p = page(mod, { scale: 2, locked: false, touchLook: false });
   const click = (gx, gy) => {
     const [x, y] = [box.left + (gx + 0.5) * box.scale, box.top + (gy + 0.5) * box.scale];
@@ -380,6 +430,33 @@ let drive, at;
     at(p, 304, 200);
     click(304, 200);
     eq(flags(), [2, 0, 1], "MouseTo flags");
+  });
+}
+
+// The homing checks above at the default step: a click's release waits, and what follows waits
+// behind it, then the same flags.
+{
+  const mod = await load("");
+  const p = page(mod, { scale: 2, locked: false, touchLook: false });
+  const click = async (gx, gy) => {
+    const [x, y] = [box.left + (gx + 0.5) * box.scale, box.top + (gy + 0.5) * box.scale];
+    p.canvas.onpointerdown(new PointerEvent("pointerdown", { clientX: x, clientY: y, button: 0, buttons: 1 }));
+    p.canvas.onpointerup(new PointerEvent("pointerup", { clientX: x, clientY: y, button: 0, buttons: 0 }));
+    await new Promise((ok) => setTimeout(ok, 80));
+  };
+  const flags = () => p.sent().filter((m) => m[0] === 8).map((m) => m[3]);
+  at(p, 100, 100);
+  at(p, 110, 100);
+  await click(110, 100);
+  const first = flags();
+  at(p, 120, 100);
+  await click(120, 100);
+  at(p, 130, 104);
+  await click(130, 104);
+  const later = flags();
+  test("at the default step: the click after a rebase homes, later ones don't", () => {
+    eq(first.at(-1), 1, "the first click");
+    eq(later, [0, 0, 0, 0], "moves and clicks after it");
   });
 }
 
