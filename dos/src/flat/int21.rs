@@ -51,15 +51,25 @@ pub struct SimSegs {
 /// memory is conventional memory by segment (48h-4Ah), far pointers come back in ES (2Fh,
 /// 35h), and counts are 16-bit.
 pub fn int21_sim(ctx: &mut Context, segs: &mut SimSegs) {
-    ctx.cpu.regs.ecx &= 0xffff;
     let real = bios::Real {
         ds: u32::from(segs.ds).wrapping_mul(16),
         es: u32::from(segs.es).wrapping_mul(16),
     };
-    ctx.cpu.regs.edx &= 0xffff;
-    ctx.cpu.regs.esi &= 0xffff;
-    ctx.cpu.regs.edi &= 0xffff;
+    // The high words of ECX, EDX, ESI and EDI are the caller's: DOS sees and changes only
+    // the low ones.
+    let r = &mut ctx.cpu.regs;
+    let high = [r.ecx, r.edx, r.esi, r.edi].map(|v| v & 0xffff_0000);
+    for v in [&mut r.ecx, &mut r.edx, &mut r.esi, &mut r.edi] {
+        *v &= 0xffff;
+    }
     services(ctx, real.ds, real.es, Some(segs));
+    let r = &mut ctx.cpu.regs;
+    for (v, h) in [&mut r.ecx, &mut r.edx, &mut r.esi, &mut r.edi]
+        .into_iter()
+        .zip(high)
+    {
+        *v = (*v & 0xffff) | h;
+    }
 }
 
 /// int 21h's functions that differ in a DPMI 0300h simulation (int21_sim); None for those
@@ -88,7 +98,15 @@ fn sim_service(ctx: &mut Context, ah: u8, al: u8, segs: &mut SimSegs) -> Option<
         // above the first megabyte (set from protected mode) has none: refused, logged.
         0x2f => {
             let dta = state().dta;
-            if dta < 0x10_0000 {
+            // As 1Ah set it (seg:ofs), or the PSP's at PSP:0080h.
+            let (seg, ofs) = crate::state().dta;
+            if u32::from(seg).wrapping_mul(16).wrapping_add(u32::from(ofs)) == dta {
+                segs.es = seg;
+                ctx.cpu.regs.set_bx(ofs);
+            } else if dta == PSP + 0x80 {
+                segs.es = (PSP >> 4) as u16;
+                ctx.cpu.regs.set_bx(0x80);
+            } else if dta < 0x10_0000 {
                 segs.es = (dta >> 4) as u16;
                 ctx.cpu.regs.set_bx((dta & 0xf) as u16);
             } else {
@@ -120,8 +138,15 @@ fn sim_service(ctx: &mut Context, ah: u8, al: u8, segs: &mut SimSegs) -> Option<
         }
         // Free the conventional memory block at segment ES (RBIL INT 21/AH=49h): 09h if it
         // isn't one.
+        // A block DPMI 0100h allocated loses its selector with it.
         0x49 => {
-            if state().dos_mem.free(u32::from(segs.es).wrapping_mul(16)) {
+            let base = u32::from(segs.es).wrapping_mul(16);
+            let mut st = state();
+            if st.dos_mem.free(base) {
+                if let Some(sel) = st.dos_block_sels.remove(&base) {
+                    st.selectors.free(sel);
+                }
+                drop(st);
                 ok(ctx);
             } else {
                 err(ctx, 9);
@@ -423,18 +448,29 @@ fn services(ctx: &mut Context, ds: u32, es: u32, mut sim: Option<&mut SimSegs>) 
             }
             let n =
                 (ctx.cpu.regs.ecx as usize).min(ctx.memory.bytes.len().saturating_sub(at)) as u32;
-            // A buffer starting past the end of memory: refused as access denied (05h, logged),
-            // never a panic (issue 883).
+            // An invalid handle first (06h); then a buffer starting past the end of memory:
+            // refused as access denied (05h, logged), never a panic (issue 883); one running
+            // past it is cut short there (logged).
+            if h != files::STDIN && !state().files.is_open(h) {
+                err(ctx, 6);
+                return;
+            }
             if n == 0 && ctx.cpu.regs.ecx != 0 {
                 log::warn!("dos: int 21h 3Fh: buffer at {at:#x} past the end of memory");
                 err(ctx, 5);
                 return;
             }
+            if n < ctx.cpu.regs.ecx {
+                log::warn!(
+                    "dos: int 21h 3Fh: buffer at {at:#x} cut to {n:#x} bytes at the end of memory"
+                );
+            }
             if h == files::STDIN {
                 // CX = 0: nothing read, no key taken.
                 let mut got = 0;
                 if n > 0 {
-                    let (_, ascii) = bios::wait_key(ctx);
+                    // A pending extended scan code first (see next_char).
+                    let ascii = next_char(ctx, true).unwrap_or(0);
                     if let Some(b) = ctx.memory.bytes.get_mut(at) {
                         *b = ascii;
                         got = 1;
@@ -477,10 +513,19 @@ fn services(ctx: &mut Context, ds: u32, es: u32, mut sim: Option<&mut SimSegs>) 
                 (ctx.cpu.regs.ecx as usize).min(ctx.memory.bytes.len().saturating_sub(at)) as u32;
             // A buffer starting past the end of memory: refused as access denied (05h, logged),
             // never a panic (issue 883). CX = 0 writes nothing from anywhere.
+            if !(h < 5 || state().files.is_open(h)) {
+                err(ctx, 6);
+                return;
+            }
             if n == 0 && ctx.cpu.regs.ecx != 0 {
                 log::warn!("dos: int 21h 40h: buffer at {at:#x} past the end of memory");
                 err(ctx, 5);
                 return;
+            }
+            if n < ctx.cpu.regs.ecx {
+                log::warn!(
+                    "dos: int 21h 40h: buffer at {at:#x} cut to {n:#x} bytes at the end of memory"
+                );
             }
             let buf = ctx
                 .memory

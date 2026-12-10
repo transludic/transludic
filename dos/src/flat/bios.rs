@@ -564,14 +564,16 @@ fn clock() -> (u64, u32) {
 pub fn int1a(ctx: &mut Context) {
     let ah = ctx.cpu.regs.get_ah();
     match ah {
-        // Ticks since midnight (CX:DX; AL nonzero if midnight passed since the last read:
-        // never here).
+        // Ticks since midnight (CX:DX); AL = the midnight flag at 0040:0070h, which the read
+        // clears (RBIL INT 1A/AH=00h).
         0x00 => {
             let adjust = state().tick_adjust;
             let ticks = (clock_ticks() as i64 + adjust).rem_euclid(TICKS_PER_DAY as i64) as u32;
             ctx.cpu.regs.set_cx((ticks >> 16) as u16);
             ctx.cpu.regs.set_dx(ticks as u16);
-            ctx.cpu.regs.set_al(0);
+            let midnight = ctx.memory.read::<u8>(0x470);
+            ctx.memory.write::<u8>(0x470, 0);
+            ctx.cpu.regs.set_al(midnight);
         }
         // Set the tick count to CX:DX (RBIL INT 1A/AH=01h): 00h counts on from it; the BIOS
         // data area's count (006Ch) too.

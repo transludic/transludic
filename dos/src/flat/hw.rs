@@ -967,6 +967,18 @@ pub(super) fn key_event(
     };
     let flags = memory.read::<u8>(0x417);
     memory.write::<u8>(0x417, if up { flags & !bit } else { flags | bit });
+    // Caps, Num and Scroll Lock toggle their state bits (6, 5, 4) on each press (RBIL MEM
+    // 0040h:0017h).
+    let lock = match scancode {
+        0x3a => 0x40,
+        0x45 => 0x20,
+        0x46 => 0x10,
+        _ => 0,
+    };
+    if !up && lock != 0 {
+        let flags = memory.read::<u8>(0x417);
+        memory.write::<u8>(0x417, flags ^ lock);
+    }
     // Left/right Shift, Ctrl, Alt, Caps Lock, Num Lock, Scroll Lock.
     let modifier = matches!(scancode, 0x2a | 0x36 | 0x1d | 0x38 | 0x3a | 0x45 | 0x46);
     if !up && !modifier && st.bios_keys.len() < 16 {

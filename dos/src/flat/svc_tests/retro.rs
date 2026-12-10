@@ -111,6 +111,7 @@ fn int31_0300_int21_real_mode_semantics() {
 
 /// The program's protected-mode int 1Ch handler: counts its calls at 700h, irets.
 fn pm_user_tick(ctx: &mut Context) -> Cont {
+    ctx.memory.write::<u32>(0x3704, ctx.cpu.regs.esp);
     ctx.pop32();
     let n = ctx.memory.read::<u32>(0x3700);
     ctx.memory.write::<u32>(0x3700, n + 1);
@@ -120,9 +121,22 @@ fn pm_user_tick(ctx: &mut Context) -> Cont {
 }
 
 const PM_USER_TICK: u32 = 0x40_0100;
+const PM_TICK_CALLBACK: u32 = 0x40_0200;
 
-static TICK_BLOCKS: [(u32, ContFn); 2] = [
+/// A 0303h callback's procedure (for a real-mode int 1Ch handler): counts its calls at 3708h,
+/// irets.
+fn pm_tick_callback(ctx: &mut Context) -> Cont {
+    ctx.pop32();
+    let n = ctx.memory.read::<u32>(0x3708);
+    ctx.memory.write::<u32>(0x3708, n + 1);
+    ctx.pop32(); // cs
+    ctx.pop32(); // eflags
+    Cont(Context::return_from_x86, 0)
+}
+
+static TICK_BLOCKS: [(u32, ContFn); 3] = [
     (PM_USER_TICK, pm_user_tick),
+    (PM_TICK_CALLBACK, pm_tick_callback),
     (RETURN_FROM_X86_ADDR32, Context::return_from_x86),
 ];
 
@@ -152,6 +166,44 @@ fn timer_calls_user_tick_flat() {
         assert_eq!(c.memory.read::<u32>(0x46c), 2);
         assert_eq!(c.memory.read::<u32>(0x3700), 1, "the program's int 1Ch ran");
         assert_eq!(c.cpu.regs.esp, 0x8000, "the frame popped");
+        // Chained from a program's int 08h handler on its own stack (outside the host's
+        // interrupt stack): the 1Ch handler runs on that stack, below the frame, leaving it
+        // whole.
+        let frame_at = |c: &mut Context, esp: u32| {
+            c.cpu.regs.esp = esp;
+            c.push32(0x202);
+            c.push32(crate::flat::SEL_CODE as u32);
+            c.push32(RETURN_FROM_X86_ADDR32);
+        };
+        frame_at(&mut c, 0x2_0000);
+        let _ = crate::flat::default_timer(&mut c);
+        assert_eq!(c.memory.read::<u32>(0x3700), 2);
+        let esp = c.memory.read::<u32>(0x3704);
+        assert!((0x1_f000..0x2_0000 - 12).contains(&esp), "{esp:#x}");
+        assert_eq!(c.cpu.regs.esp, 0x2_0000);
+        // DPMI 0300h's int 08h runs it too.
+        c.cpu.regs.esp = 0x8000;
+        c.memory.bytes[0x2000..0x2032].fill(0);
+        c.cpu.regs.edi = 0x2000;
+        c.cpu.regs.set_bx(0x08);
+        c.cpu.regs.set_cx(0);
+        c.cpu.regs.set_ax(0x0300);
+        crate::flat::dpmi::int31(&mut c);
+        assert_eq!(
+            c.memory.read::<u32>(0x3700),
+            3,
+            "0300h int 08h: int 1Ch ran"
+        );
+        // A real-mode int 1Ch handler that is a 0303h callback: its procedure runs.
+        state().pm_vectors[0x1c] = (crate::flat::SEL_CODE, crate::flat::DEFAULT_HANDLER);
+        state().callbacks[0] = Some((crate::flat::SEL_CODE, PM_TICK_CALLBACK, SEL_DATA, 0x2100));
+        let (cs, ip) = crate::flat::dpmi::callback_address(0);
+        c.memory.write::<u16>(0x70, ip);
+        c.memory.write::<u16>(0x72, cs);
+        frame(&mut c);
+        let _ = crate::flat::default_timer(&mut c);
+        assert_eq!(c.memory.read::<u32>(0x3708), 1, "the callback ran");
+        assert_eq!(c.memory.read::<u32>(0x3700), 3);
         // Midnight.
         c.memory.write::<u32>(0x46c, 0x18_00af);
         crate::flat::bios_tick(&mut c.memory);
@@ -342,5 +394,98 @@ fn modifier_keys_not_buffered() {
         call(&mut c, 0x0700);
         assert_eq!(c.cpu.regs.get_al(), b'A');
         assert!(state().bios_keys.is_empty());
+    });
+}
+
+/// Caps Lock, Num Lock and Scroll Lock toggle bits 6, 5 and 4 of 0040:0017h on each press
+/// (RBIL MEM 0040h:0017h).
+#[test]
+fn lock_keys_toggle_shift_state() {
+    run(|| {
+        let mut c = ctx();
+        let st = &mut *state();
+        for (scan, bit) in [(0x3a, 0x40), (0x45, 0x20), (0x46, 0x10)] {
+            crate::flat::hw::key_event(st, &mut c.memory, scan, false, false);
+            crate::flat::hw::key_event(st, &mut c.memory, scan, false, true);
+            assert_eq!(c.memory.read::<u8>(0x417) & bit, bit, "{scan:#x} on");
+            crate::flat::hw::key_event(st, &mut c.memory, scan, false, false);
+            assert_eq!(c.memory.read::<u8>(0x417) & bit, 0, "{scan:#x} off");
+        }
+        assert!(st.bios_keys.is_empty());
+    });
+}
+
+/// int 1Ah 00h returns the midnight flag (0040:0070h) in AL and clears it (RBIL INT 1A/AH=00h).
+#[test]
+fn int1a_00_midnight_flag() {
+    run(|| {
+        let mut c = ctx();
+        c.memory.write::<u8>(0x470, 1);
+        c.cpu.regs.set_ax(0x0000);
+        crate::flat::bios::int1a(&mut c);
+        assert_eq!(c.cpu.regs.get_al(), 1);
+        c.cpu.regs.set_ax(0x0000);
+        crate::flat::bios::int1a(&mut c);
+        assert_eq!(c.cpu.regs.get_al(), 0);
+    });
+}
+
+/// int 21h through DPMI 0300h (review findings): the high words of ECX, EDX, ESI and EDI come
+/// back as the caller set them; 2Fh gives the DTA as 1Ah set it (DS:DX); 49h of a block DPMI
+/// 0100h allocated frees its selector too.
+#[test]
+fn int31_0300_int21_high_words_dta_selector() {
+    run(|| {
+        let mut c = ctx();
+        crate::flat::setup_bios(&mut c.memory);
+        let at = rm_regs(&mut c, 0x3000, 0, 0, 0, 0);
+        c.memory.write::<u32>(at + 0x18, 0xdead_0005); // ecx
+        int31(&mut c, 0x0300);
+        assert_eq!(
+            c.memory.read::<u32>(at + 0x18),
+            0xdead_0000,
+            "CX = 0, high word kept"
+        );
+        rm_regs(&mut c, 0x1a00, 0, 0x0010, 0x1234, 0);
+        int31(&mut c, 0x0300);
+        rm_regs(&mut c, 0x2f00, 0, 0, 0, 0);
+        int31(&mut c, 0x0300);
+        assert_eq!(c.memory.read::<u16>(at + 0x10), 0x0010);
+        assert_eq!(c.memory.read::<u16>(at + 0x22), 0x1234);
+        // 0100h: a block and its selector; 49h through 0300h frees both.
+        c.cpu.regs.set_bx(0x10);
+        int31(&mut c, 0x0100);
+        assert!(!cf(&c));
+        let (seg, sel) = (c.cpu.regs.get_ax(), c.cpu.regs.get_dx());
+        rm_regs(&mut c, 0x4900, 0, 0, 0, seg);
+        int31(&mut c, 0x0300);
+        assert_eq!(c.memory.read::<u16>(at + 0x20) & 1, 0, "CF clear");
+        assert!(state().dos_block_sels.is_empty());
+        c.cpu.regs.set_bx(sel);
+        int31(&mut c, 0x0001);
+        assert!(cf(&c), "the selector is gone");
+    });
+}
+
+/// int 21h 3Fh on STDIN returns a pending extended scan code first; a bad handle is 06h even
+/// with a buffer past the end of memory (review findings).
+#[test]
+fn int21_3f_stdin_pending_scan_and_handle_first() {
+    run(|| {
+        let mut c = ctx();
+        state().pending_scan = Some(0x48);
+        c.cpu.regs.set_bx(files::STDIN);
+        c.cpu.regs.ecx = 1;
+        c.cpu.regs.edx = 0x1000;
+        call(&mut c, 0x3f00);
+        assert_eq!((cf(&c), c.cpu.regs.eax), (false, 1));
+        assert_eq!(c.memory.bytes[0x1000], 0x48);
+        assert_eq!(state().pending_scan, None);
+        c.cpu.regs.set_bx(40);
+        c.cpu.regs.edx = MEM as u32 + 0x100;
+        call(&mut c, 0x3f00);
+        assert_eq!((cf(&c), c.cpu.regs.get_ax()), (true, 6));
+        call(&mut c, 0x4000);
+        assert_eq!((cf(&c), c.cpu.regs.get_ax()), (true, 6));
     });
 }
