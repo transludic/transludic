@@ -140,3 +140,56 @@ fn pixels_and_refusals() {
         }
     });
 }
+
+/// Wine: dlls/win32u/clipping.c NtGdiGetAppClipBox (no clip region: the visible rectangle,
+/// SIMPLEREGION; ERROR for an unknown DC), NtGdiPtVisible, NtGdiRectVisible; dlls/win32u/dc.c
+/// NtGdiSaveDC (the new level) and NtGdiRestoreDC (a level of 0 or past the saved ones is
+/// FALSE; -1 is the latest). Escape: no escape supported (0, faked).
+#[test]
+fn clip_box_and_saved_levels() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::clip_box_and_saved_levels"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let mut bi = Vec::new();
+            for v in [40u32, 8, (-6i32) as u32] {
+                bi.extend_from_slice(&v.to_le_bytes());
+            }
+            bi.extend_from_slice(&1u16.to_le_bytes());
+            bi.extend_from_slice(&32u16.to_le_bytes());
+            bi.extend_from_slice(&[0; 24]);
+            assert!(crate::guest::write_bytes(&mut ctx.memory, BUF, &bi));
+            let dc = gdi32::CreateCompatibleDC(ctx, gdi32::HDC::null());
+            let bmp =
+                gdi32::CreateDIBSection(ctx, dc, Ptr::new(BUF), 0, Ptr::new(BUF + 0x80), 0, 0);
+            gdi32::SelectObject(ctx, dc, bmp);
+            let out = Ptr::<RECT>::new(BUF + 0x100);
+            assert_eq!(gdi32::GetClipBox(ctx, dc, out), gdi32::SIMPLEREGION);
+            assert_eq!(ctx.memory.read::<[i32; 4]>(BUF + 0x100), [0, 0, 8, 6]);
+            let bogus = gdi32::HDC::from_raw(0x7777);
+            assert_eq!(gdi32::GetClipBox(ctx, bogus, out), gdi32::RGN_ERROR);
+            assert!(gdi32::PtVisible(ctx, dc, 7, 5));
+            assert!(!gdi32::PtVisible(ctx, dc, 8, 0));
+            ctx.memory.write(BUF + 0x100, [7i32, 5, 20, 20]);
+            assert!(gdi32::RectVisible(ctx, dc, out));
+            ctx.memory.write(BUF + 0x100, [8i32, 0, 20, 20]);
+            assert!(!gdi32::RectVisible(ctx, dc, out));
+
+            assert_eq!(gdi32::SaveDC(ctx, dc), 1);
+            assert_eq!(gdi32::SaveDC(ctx, dc), 2);
+            assert!(!gdi32::RestoreDC(ctx, dc, 0));
+            assert!(!gdi32::RestoreDC(ctx, dc, 3));
+            assert!(gdi32::RestoreDC(ctx, dc, -1));
+            assert_eq!(
+                gdi32::SaveDC(ctx, dc),
+                2,
+                "back to level 1, so the next is 2"
+            );
+            assert!(gdi32::RestoreDC(ctx, dc, 1));
+            assert_eq!(gdi32::SaveDC(ctx, dc), 1);
+            assert_eq!(gdi32::SaveDC(ctx, bogus), 0);
+            assert_eq!(gdi32::Escape(ctx, dc, 8, 0, 0, 0), 0); // QUERYESCSUPPORT
+        },
+    );
+}

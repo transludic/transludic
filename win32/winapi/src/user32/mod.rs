@@ -2,6 +2,8 @@ mod dde;
 mod dialog;
 mod display;
 mod extra;
+mod mfc;
+pub use mfc::*;
 pub(crate) mod guestmem;
 mod input;
 mod legacy;
@@ -28,6 +30,8 @@ mod tests_retro_fixes;
 mod tests_retro_minor;
 #[cfg(test)]
 mod tests_strict_gate;
+#[cfg(test)]
+mod tests_mfc;
 #[cfg(test)]
 mod wine_tests;
 mod wnd;

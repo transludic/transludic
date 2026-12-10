@@ -96,6 +96,8 @@ mod regions;
 pub use regions::*;
 mod refusals;
 pub use refusals::*;
+mod clip;
+pub use clip::*;
 #[cfg(test)]
 mod tests_gdifix;
 #[cfg(test)]
