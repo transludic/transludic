@@ -27,7 +27,7 @@
 
 #![allow(non_snake_case)]
 
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use runtime::Context;
 
@@ -73,7 +73,11 @@ const HAS_ICON_LOCATION: u32 = 0x40;
 const IS_UNICODE: u32 = 0x80;
 /// [MS-SHLLINK] 2.1: HeaderSize, and LinkInfo's header without the Unicode offsets (2.3).
 const HEADER_SIZE: u32 = 0x4c;
+/// The most of a link file Load reads (links are a few hundred bytes; ExtraData can add a few
+/// kilobytes).
+const MAX_LINK_FILE: u64 = 1 << 20;
 const LINK_INFO_HEADER_SIZE: u32 = 0x1c;
+const LINK_INFO_HEADER_SIZE_UNICODE: u32 = 0x24;
 /// [MS-SHLLINK] 2.3.1 VolumeID: its fixed part (size, type, serial, label offset).
 const VOLUME_ID_SIZE: u32 = 0x10;
 /// GetDriveType: DRIVE_FIXED, DRIVE_CDROM.
@@ -341,11 +345,11 @@ fn put_a(ctx: &mut Context, buf: u32, cch: i32, s: &[u16]) {
     crate::guest::write_user(&mut ctx.memory, buf, &bytes);
 }
 
-/// lstrcpynW(buf, s, cch): at most cch - 1 characters, then a NUL; nothing for cch <= 0.
+/// lstrcpynW(buf, s, cch): at most cch - 1 characters, then a NUL; nothing for cch 0, the whole
+/// string for a negative cch (Wine's lstrcpynW counts in a UINT).
 fn put_w(ctx: &mut Context, buf: u32, cch: i32, s: &[u16]) {
-    let Ok(cch) = usize::try_from(cch) else {
-        return;
-    };
+    // lstrcpynW takes the count as a UINT: a negative one is no limit.
+    let cch = usize::try_from(cch).unwrap_or(usize::MAX);
     let Some(max) = cch.checked_sub(1) else {
         return;
     };
@@ -585,7 +589,8 @@ fn to_bytes(l: &Link) -> Vec<u8> {
 
 /// The LinkInfo for a path "X:\...": a VolumeID for drive X (as GetDriveType and
 /// GetVolumeInformation answer for it) and the path as LocalBasePath, with an empty
-/// CommonPathSuffix. None for a path not on a drive.
+/// CommonPathSuffix; also as LocalBasePathUnicode when code page 1252 can't hold it. None for a
+/// path not on a drive.
 // provenance: clean [MS-SHLLINK] 2.3 LinkInfo, 2.3.1 VolumeID
 fn link_info(path: &[u16]) -> Option<Vec<u8>> {
     let letter = match path {
@@ -597,26 +602,48 @@ fn link_info(path: &[u16]) -> Option<Vec<u8>> {
         _ => (DRIVE_FIXED, 0x1234_5678u32, &b""[..]),
     };
     let base = to_ansi(path);
+    // A path code page 1252 can't hold also goes in as LocalBasePathUnicode, which needs the
+    // longer header (0x24: the two Unicode offsets).
+    let unicode = path
+        .iter()
+        .any(|&u| crate::kernel32::unicode_to_cp1252(u).is_none());
+    let header = if unicode {
+        LINK_INFO_HEADER_SIZE_UNICODE
+    } else {
+        LINK_INFO_HEADER_SIZE
+    };
     let volume_size = u32::try_from(label.len())
         .ok()?
         .checked_add(VOLUME_ID_SIZE + 1)?;
-    let base_offset = LINK_INFO_HEADER_SIZE.checked_add(volume_size)?;
+    let base_offset = header.checked_add(volume_size)?;
     let suffix_offset = base_offset.checked_add(u32::try_from(base.len()).ok()?.checked_add(1)?)?;
-    let size = suffix_offset.checked_add(1)?;
-    let mut out = Vec::new();
-    for v in [
-        size,
-        LINK_INFO_HEADER_SIZE,
+    let mut size = suffix_offset.checked_add(1)?;
+    let mut fields = vec![
+        0, // LinkInfoSize, below
+        header,
         1, // VolumeIDAndLocalBasePath
-        LINK_INFO_HEADER_SIZE,
+        header,
         base_offset,
         0, // CommonNetworkRelativeLinkOffset
         suffix_offset,
-        volume_size,
-        drive_type,
-        serial,
-        VOLUME_ID_SIZE,
-    ] {
+    ];
+    if unicode {
+        let base_unicode = size;
+        let suffix_unicode = base_unicode.checked_add(
+            u32::try_from(path.len())
+                .ok()?
+                .checked_add(1)?
+                .checked_mul(2)?,
+        )?;
+        size = suffix_unicode.checked_add(2)?;
+        fields.extend([base_unicode, suffix_unicode]);
+    }
+    if let Some(first) = fields.first_mut() {
+        *first = size;
+    }
+    fields.extend([volume_size, drive_type, serial, VOLUME_ID_SIZE]);
+    let mut out = Vec::new();
+    for v in fields {
         out.extend(v.to_le_bytes());
     }
     out.extend(label);
@@ -624,6 +651,13 @@ fn link_info(path: &[u16]) -> Option<Vec<u8>> {
     out.extend(base);
     out.push(0);
     out.push(0); // CommonPathSuffix ""
+    if unicode {
+        for u in path {
+            out.extend(u.to_le_bytes());
+        }
+        out.extend([0, 0]);
+        out.extend([0, 0]); // CommonPathSuffixUnicode ""
+    }
     Some(out)
 }
 
@@ -725,18 +759,22 @@ fn parse_link_info(info: &[u8]) -> Result<Option<Vec<u16>>, ()> {
 /// unknown header) or is cut short in the parts its flags announce, as Wine's
 /// IPersistStream_fnLoad. ExtraData blocks are skipped.
 // provenance: clean [MS-SHLLINK] 2.1-2.5 (results for broken files: Wine 12 run outputs, tools/wineprobe/shelllink.c)
-fn parse(data: &[u8]) -> Result<Link, u32> {
-    let mut r = Reader { data, at: 0 };
-    if r.u32() != Some(HEADER_SIZE) {
+fn parse(data: &[u8]) -> Result<Link, (u32, bool)> {
+    let l = parse_header(data).map_err(|hr| (hr, false))?;
+    parse_rest(data, l).map_err(|hr| (hr, true))
+}
+
+/// The header's fields, or E_FAIL for a file that isn't a link.
+fn parse_header(data: &[u8]) -> Result<Link, u32> {
+    if u32_at(data, 0) != Some(HEADER_SIZE) {
         return Err(E_FAIL);
     }
     let header = data.get(..HEADER_SIZE as usize).ok_or(E_FAIL)?;
     if header.get(4..20) != Some(&guid_bytes(CLSID_SHELLLINK)[..]) {
         return Err(E_FAIL);
     }
-    let flags = u32_at(header, 0x14).ok_or(E_FAIL)?;
     let show = u32_at(header, 0x3c).ok_or(E_FAIL)? as i32;
-    let mut l = Link {
+    let l = Link {
         icon_index: u32_at(header, 0x38).ok_or(E_FAIL)? as i32,
         // 2.1: "All other values MUST be treated as SW_SHOWNORMAL".
         show_cmd: match show {
@@ -749,7 +787,16 @@ fn parse(data: &[u8]) -> Result<Link, u32> {
         ]),
         ..Link::new()
     };
-    r.at = HEADER_SIZE as usize;
+    Ok(l)
+}
+
+/// The parts after the header that its flags announce; E_FAIL where the file is cut short.
+fn parse_rest(data: &[u8], mut l: Link) -> Result<Link, u32> {
+    let flags = u32_at(data, 0x14).ok_or(E_FAIL)?;
+    let mut r = Reader {
+        data,
+        at: HEADER_SIZE as usize,
+    };
     if flags & HAS_ID_LIST != 0 {
         crate::faked::faked!(
             "shell32",
@@ -777,7 +824,7 @@ fn parse(data: &[u8]) -> Result<Link, u32> {
             continue;
         }
         let n = r.u16().ok_or(E_FAIL)? as usize;
-        *field = Some(if unicode {
+        let mut s: Vec<u16> = if unicode {
             r.take(n.checked_mul(2).ok_or(E_FAIL)?)
                 .ok_or(E_FAIL)?
                 .chunks_exact(2)
@@ -789,7 +836,12 @@ fn parse(data: &[u8]) -> Result<Link, u32> {
                 .iter()
                 .map(|&b| crate::kernel32::cp1252_to_unicode(b))
                 .collect()
-        });
+        };
+        // Wine's writer counts and writes each string's NUL: not part of the string.
+        if s.last() == Some(&0) {
+            s.pop();
+        }
+        *field = Some(s);
     }
     if r.u32().is_some_and(|v| v != 0) {
         crate::faked::faked!(
@@ -819,10 +871,21 @@ fn io_hresult(e: &std::io::Error, path: &std::path::Path) -> u32 {
 // provenance: wine-informed dlls/shell32/shelllink.c IPersistFile_fnLoad
 fn load(this: u32, name: &[u16]) -> u32 {
     let path = crate::kernel32::resolve_path(&text(name));
-    let data = match host::fs::read(&path) {
-        Ok(d) => d,
+    let mut file = match host::fs::OpenOptions::new().read(true).open(&path) {
+        Ok(f) => f,
         Err(e) => return io_hresult(&e, &path),
     };
+    // The header first: a file that isn't a link is refused without reading the rest (a large
+    // data file named by mistake); a link is read up to MAX_LINK_FILE bytes.
+    let mut data = Vec::new();
+    let header_ok = (&mut file)
+        .take(u64::from(HEADER_SIZE))
+        .read_to_end(&mut data)
+        .is_ok()
+        && parse_header(&data).is_ok();
+    if header_ok {
+        let _ = file.take(MAX_LINK_FILE).read_to_end(&mut data);
+    }
     let parsed = parse(&data);
     with(this, |o| {
         // Wine keeps the file name and clears the dirty flag whenever the file opened, also
@@ -835,7 +898,13 @@ fn load(this: u32, name: &[u16]) -> u32 {
                 o.link = l;
                 S_OK
             }
-            Err(hr) => hr,
+            Err((hr, reset)) => {
+                // After a good header Wine has already cleared the old fields.
+                if reset {
+                    o.link = Link::new();
+                }
+                hr
+            }
         }
     })
     .unwrap_or(E_FAIL)
@@ -861,13 +930,19 @@ fn save(this: u32, name: Option<Vec<u16>>, remember: bool) -> u32 {
     );
     let bytes = to_bytes(&l);
     let path = crate::kernel32::resolve_path(&text(&name));
-    let written = host::fs::OpenOptions::new()
+    let mut f = match host::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&path)
-        .and_then(|mut f| f.write_all(&bytes));
-    if let Err(e) = written {
+    {
+        Ok(f) => f,
+        Err(e) => return io_hresult(&e, &path),
+    };
+    if let Err(e) = f.write_all(&bytes) {
+        // Wine deletes a link it couldn't write whole.
+        drop(f);
+        let _ = host::fs::remove_file(&path);
         return io_hresult(&e, &path);
     }
     with(this, |o| {
@@ -1289,7 +1364,9 @@ pub mod IShellLinkW {
         if let Some(p) = &path {
             put_w(ctx, pszFile, cch, p);
         }
-        find_data(ctx, pfd, path.as_deref(), true);
+        // An empty path is S_OK, but there is nothing to look up (Wine's GetFileAttributesEx
+        // of "" fails, PathFindFileName is ""): the structure stays zeroed.
+        find_data(ctx, pfd, path.as_deref().filter(|p| !p.is_empty()), true);
         if path.is_some() { S_OK } else { S_FALSE }
     }
 
@@ -1334,14 +1411,18 @@ pub mod IShellLinkW {
         get_w(ctx, pszDir, cch, link(this).work_dir)
     }
 
-    /// NULL: E_OUTOFMEMORY, as Wine (its wcsdup of NULL).
+    /// NULL: the directory cleared, then E_OUTOFMEMORY, as Wine (free, then its wcsdup of
+    /// NULL fails). The A method keeps the old one (it fails before calling this).
     // Wine: dlls/shell32/shelllink.c IShellLinkW_fnSetWorkingDirectory
     // provenance: wine-informed dlls/shell32/shelllink.c IShellLinkW_fnSetWorkingDirectory
     #[win32_derive::dllexport]
     pub fn SetWorkingDirectory(ctx: &mut Context, this: u32, pszDir: u32) -> u32 {
         match opt_w(ctx, pszDir) {
             Some(s) => set(this, |l| l.work_dir = Some(s)),
-            None => E_OUTOFMEMORY,
+            None => {
+                with(this, |o| o.link.work_dir = None);
+                E_OUTOFMEMORY
+            }
         }
     }
 
@@ -1426,6 +1507,10 @@ pub mod IShellLinkW {
     #[win32_derive::dllexport]
     pub fn SetRelativePath(ctx: &mut Context, this: u32, pszPathRel: u32, _dwReserved: u32) -> u32 {
         let s = opt_w(ctx, pszPathRel);
+        if s.is_none() {
+            // Wine's W method frees the old path before its wcsdup of NULL fails.
+            with(this, |o| o.link.relative = None);
+        }
         set_relative_path(this, s)
     }
 
@@ -1523,7 +1608,14 @@ pub mod IPersistFile {
     // Wine: dlls/shell32/shelllink.c IPersistFile_fnLoad
     // provenance: wine-informed dlls/shell32/shelllink.c IPersistFile_fnLoad
     #[win32_derive::dllexport]
-    pub fn Load(ctx: &mut Context, this: u32, pszFileName: u32, _dwMode: u32) -> u32 {
+    pub fn Load(ctx: &mut Context, this: u32, pszFileName: u32, dwMode: u32) -> u32 {
+        // STGM_WRITE, STGM_READWRITE, STGM_CREATE: the file is opened for reading only.
+        if dwMode & 0x1003 != 0 {
+            crate::faked::faked!(
+                "shell32",
+                "ShellLink IPersistFile::Load: a write or create mode is ignored (read only)"
+            );
+        }
         match opt_w(ctx, pszFileName) {
             Some(name) => load(this, &name),
             None => E_INVALIDARG,
@@ -1567,13 +1659,13 @@ pub mod IPersistFile {
         let Ok(len) = u32::try_from(bytes.len()) else {
             return E_OUTOFMEMORY;
         };
-        let p = crate::kernel32::lock()
+        let Some(p) = crate::kernel32::lock()
             .process_heap
-            .alloc(&mut ctx.memory, len);
-        if p == 0 {
+            .try_alloc(&mut ctx.memory, len)
+        else {
             ctx.memory.write::<u32>(ppszFileName, 0);
             return E_OUTOFMEMORY;
-        }
+        };
         crate::guest::write_bytes(&mut ctx.memory, p, &bytes);
         ctx.memory.write::<u32>(ppszFileName, p);
         S_OK

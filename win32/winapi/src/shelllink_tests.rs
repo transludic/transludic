@@ -209,6 +209,13 @@ fn get_set_as_wine() {
             get(ctx, sl, IShellLinkA::GetWorkingDirectory),
             (S_OK, "c:\\nonexistent\\directory".into())
         );
+        // W GetPath of the empty path: S_OK, the find data zeroed (nothing looked up).
+        crate::guest::write_bytes(&mut ctx.memory, FD, &[0xaa; 592]);
+        assert_eq!(IShellLinkW::GetPath(ctx, slw, B, 300, FD, 0), S_OK);
+        assert_eq!(
+            crate::guest::bytes(&ctx.memory, FD, 592).unwrap(),
+            &[0u8; 592][..]
+        );
         let s = a(ctx, "c:\\nonexistent\\file\\");
         assert_eq!(IShellLinkA::SetPath(ctx, sl, s), S_OK);
         assert_eq!(get_path(ctx, sl), (S_OK, "c:\\nonexistent\\file".into()));
@@ -282,6 +289,24 @@ fn get_set_as_wine() {
         assert_eq!(IShellLinkW::GetIconLocation(ctx, slw, B, 300, OUT), S_OK);
         assert_eq!(got_w(ctx), "c:\\nonexistent\\icon.ico");
 
+        // A SetWorkingDirectory(NULL) fails keeping the directory; the W one clears it first.
+        assert_eq!(IShellLinkA::SetWorkingDirectory(ctx, sl, 0), E_OUTOFMEMORY);
+        assert_eq!(
+            get(ctx, sl, IShellLinkA::GetWorkingDirectory),
+            (S_OK, "c:\\nonexistent\\directory".into())
+        );
+        assert_eq!(IShellLinkW::SetWorkingDirectory(ctx, slw, 0), E_OUTOFMEMORY);
+        assert_eq!(
+            get(ctx, sl, IShellLinkA::GetWorkingDirectory),
+            (S_OK, "".into())
+        );
+        let s = a(ctx, "c:\\nonexistent\\directory");
+        assert_eq!(IShellLinkA::SetWorkingDirectory(ctx, sl, s), S_OK);
+        // W getters with a negative count copy the whole string (lstrcpynW's UINT count).
+        garbage_w(ctx);
+        assert_eq!(IShellLinkW::GetWorkingDirectory(ctx, slw, B, -1), S_OK);
+        assert_eq!(got_w(ctx), "c:\\nonexistent\\directory");
+
         // W setters.
         let s = w(ctx, "Wide description");
         assert_eq!(IShellLinkW::SetDescription(ctx, slw, s), S_OK);
@@ -347,12 +372,12 @@ fn spec_layout() {
     assert_eq!(parse(&odd).map(|l| l.show_cmd), Ok(SW_SHOWNORMAL));
     // Wine 12: "Load header cut", "Load linkinfo cut", "Load bad clsid" E_FAIL; "Load no
     // terminal" S_OK.
-    assert_eq!(parse(&bytes[..0x40]), Err(E_FAIL));
-    assert_eq!(parse(&bytes[..0x60]), Err(E_FAIL));
+    assert_eq!(parse(&bytes[..0x40]), Err((E_FAIL, false)));
+    assert_eq!(parse(&bytes[..0x60]), Err((E_FAIL, true)));
     assert_eq!(parse(&bytes[..bytes.len() - 4]), Ok(spec));
     let mut bad = bytes.clone();
     bad[4] ^= 1;
-    assert_eq!(parse(&bad), Err(E_FAIL));
+    assert_eq!(parse(&bad), Err((E_FAIL, false)));
     // Wine's own file (probe1.lnk, with an item ID list): its LinkInfo path is read past the
     // list, the strings as flagged.
     let wine = unhex(concat!(
@@ -380,6 +405,21 @@ fn spec_layout() {
     assert_eq!(l.icon_index, 0xbabecafe_u32 as i32);
     assert_eq!(l.hotkey, 0x341);
     assert_eq!(l.show_cmd, SW_SHOWMAXIMIZED);
+    // Its strings carry their NUL, which isn't kept. (Its relative path is unflagged, so its
+    // later strings are read one place early, as Wine's own Load does: "loaded probe1".)
+    assert_eq!(text(l.description.as_ref().unwrap()), "Some description");
+    assert_eq!(text(l.work_dir.as_ref().unwrap()), "..\\rel\\game.exe");
+
+    // A path code page 1252 can't hold: LinkInfo with the 0x24-byte header and
+    // LocalBasePathUnicode after the ANSI one ([MS-SHLLINK] 2.3); read back whole.
+    let uni = Link {
+        path: Some("C:\\\u{3042}.exe".encode_utf16().collect()),
+        ..Link::new()
+    };
+    let out = to_bytes(&uni);
+    let info = &out[0x4c..];
+    assert_eq!(u32_at(info, 4), Some(0x24));
+    assert_eq!(parse(&out).unwrap().path, uni.path);
 }
 
 /// Save and Load through files, as recorded: "Save probe1 remember", "IsDirty after save",
