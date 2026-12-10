@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 static VERSION: AtomicU32 = AtomicU32::new(0);
 
 /// The SDK version this program's d3dx9 import has: 26 when its modules import d3dx9_26 and no
-/// other d3dx9_NN this module serves, else 27 (d3dx9_27, and 29/30/31/41, which behave as 27
+/// other d3dx9_NN this module serves (one the program translates isn't served here), else 27 (d3dx9_27, and 29/30/31/34/35/41, which behave as 27
 /// for everything the version selects here).
 pub fn version(mem: &runtime::Memory) -> u32 {
     let v = VERSION.load(Ordering::Relaxed);
@@ -45,6 +45,9 @@ pub fn version_of(names: &[String]) -> u32 {
         .iter()
         .filter_map(|n| n.strip_suffix(".dll"))
         .filter(|s| crate::winapi_dll(s) == "d3dx9_27")
+        // A d3dx9 the program ships and translated (deusex-web plans/BUNDLED_MS_DLLS.md) serves its
+        // own importers: tc binds them to that module, not here.
+        .filter(|s| crate::program::find_by_name(&format!("{s}.dll")).is_none())
         .collect();
     let has26 = served.contains(&"d3dx9_26");
     if has26 && served.iter().all(|s| *s == "d3dx9_26") {
