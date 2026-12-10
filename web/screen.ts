@@ -48,18 +48,32 @@ export function trackDevicePixels(canvas: HTMLCanvasElement, resized: () => void
     canvas.height = h;
     resized();
   };
-  new ResizeObserver(([entry]) => {
+  const measure = (exact?: ResizeObserverSize) => {
     // CSS pixels times the pixel ratio (Safari reports nothing else), or exactly the device
     // pixels where the browser reports them (Chrome) and they agree: with an emulated pixel
     // ratio (headless tests) Chrome reports CSS pixels there.
     const r = canvas.getBoundingClientRect();
     let [w, h] = [r.width * devicePixelRatio, r.height * devicePixelRatio];
-    const exact = entry?.devicePixelContentBoxSize?.[0];
     if (exact && Math.abs(exact.inlineSize - w) <= 1 && Math.abs(exact.blockSize - h) <= 1) {
       [w, h] = [exact.inlineSize, exact.blockSize];
     }
     apply(w, h);
-  }).observe(canvas);
+  };
+  // The device-pixel box where the browser has one: it changes with the pixel ratio too (the
+  // window moved to a denser screen), which the CSS box doesn't (issue 972).
+  const observer = new ResizeObserver(([entry]) => measure(entry?.devicePixelContentBoxSize?.[0]));
+  try {
+    observer.observe(canvas, { box: "device-pixel-content-box" });
+  } catch {
+    observer.observe(canvas);
+  }
+  // And the pixel ratio itself (Safari: no device-pixel box): a query for the ratio now, again
+  // for each new one.
+  const watchRatio = () => {
+    const query = window.matchMedia?.(`(resolution: ${devicePixelRatio}dppx)`);
+    query?.addEventListener("change", () => (measure(), watchRatio()), { once: true });
+  };
+  watchRatio();
 }
 
 /** ?scale=: how frames are scaled to the screen. `sharp` (the default): nearest-neighbour to
