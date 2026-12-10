@@ -918,6 +918,17 @@ fn guest_str(ctx: &mut Context, at: u32, s: &str) -> u32 {
     at
 }
 
+/// A setup name the oracle recorded as its bytes decoded as Latin-1 (tools/wtrace/seqs.py), back
+/// to those bytes, with a NUL, at `at` (an ANSI name for the A functions: "Uvwxy\u{d9}" is the
+/// byte 0xD9, not its UTF-8).
+fn guest_latin1(ctx: &mut Context, at: u32, s: &str) -> u32 {
+    for (k, c) in s.chars().chain(['\0']).enumerate() {
+        ctx.memory
+            .write::<u8>(at + k as u32, u8::try_from(u32::from(c)).unwrap_or(b'?'));
+    }
+    at
+}
+
 /// A sequence's setup, as the oracle driver makes it: files in a fresh current directory and keys
 /// and values under a fresh HKCU\Software\wtrace\s<n> (made through our own advapi32, as the
 /// driver makes Wine's through Wine's). None: something couldn't be made (the sequence is pending).
@@ -947,7 +958,7 @@ fn seq_setup(ctx: &mut Context, n: usize, setup: &J, base: &std::path::Path) -> 
     }
     let root = ctx.memory.read::<u32>(out);
     let make_key = |ctx: &mut Context, path: &str| -> Option<u32> {
-        let p = guest_str(ctx, 0x6000, path);
+        let p = guest_latin1(ctx, 0x6000, path);
         let r = call_builtin(
             ctx,
             "advapi32!RegCreateKeyExA",
@@ -960,7 +971,7 @@ fn seq_setup(ctx: &mut Context, n: usize, setup: &J, base: &std::path::Path) -> 
     }
     for v in setup.get("values").arr() {
         let key = make_key(ctx, v.get("key").str())?;
-        let name = guest_str(ctx, 0x6000, v.get("name").str());
+        let name = guest_latin1(ctx, 0x6000, v.get("name").str());
         let ty = v.get("type").num()? as u32;
         let data = value_data(ty, v.get("size").num()? as usize);
         for (k, &b) in data.iter().enumerate() {
