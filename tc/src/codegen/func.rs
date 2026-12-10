@@ -409,7 +409,7 @@ fn needs_sync(text: &str) -> bool {
 
 /// Rewrite block-mode instruction text to operate on the function's local registers/flags
 /// (and MMX registers, when the function keeps them in locals).
-fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
+pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool) -> String {
     let mut text = if mmx {
         text.replace("ctx.cpu.mmx", "mmx")
     } else {
@@ -1157,30 +1157,90 @@ fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
 
 /// Per-function codegen settings.
 /// Flat DOS: the functions that read flags at their entry (see flaglive::CallFlags): those that
-/// do themselves, then those that call one of them first, until nothing changes.
+/// do themselves, then those that call one of them first; and the functions whose callers
+/// read the flags they return (their ret keeps the flags live, issue 880); until nothing
+/// changes.
 pub fn find_flag_readers(part: &Partition, blocks: &HashMap<u32, Block>) {
-    use super::flaglive::{CALL_FLAGS, CallFlags};
-    let mut readers = std::collections::HashSet::new();
+    let mode = flag_modes(part, blocks);
+    *super::flaglive::CALL_FLAGS
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = mode;
+}
+
+/// find_flag_readers' fixpoint, without setting CALL_FLAGS.
+pub fn flag_modes(part: &Partition, blocks: &HashMap<u32, Block>) -> super::flaglive::CallFlags {
+    use super::flaglive::CallFlags;
+    use std::collections::HashSet;
+    // A function that hands its flags back hands back those of the functions it tail-jumps
+    // to (their ret is its ret). A jump with no known target is compiled code's (a switch
+    // whose table wasn't found), which stays in the function: not followed.
+    let exits: HashMap<u32, Vec<u32>> = part
+        .funcs
+        .iter()
+        .map(|f| {
+            let cfg = Cfg::new(f, blocks, &part.jump_targets);
+            (f.entry, super::flaglive::exits(&cfg))
+        })
+        .collect();
+    let mut readers = HashSet::new();
+    let mut returners: HashSet<u32> = HashSet::new();
     loop {
-        *CALL_FLAGS.lock().unwrap() = CallFlags::Readers(readers.clone());
-        let next: std::collections::HashSet<u32> = part
-            .funcs
-            .iter()
-            .filter(|f| {
-                flags_live_in(f, part, blocks)
-                    .get(&f.entry)
-                    .copied()
-                    .unwrap_or(1)
-                    != 0
-            })
-            .map(|f| f.entry)
-            .collect();
-        if next == readers {
-            break;
+        let mode = CallFlags::Readers {
+            entry: readers.clone(),
+            ret: returners.clone(),
+        };
+        let mut next = HashSet::new();
+        let mut consumed = HashSet::new();
+        for f in &part.funcs {
+            let (live, c) = flags_live_in_calls(f, part, blocks, &mode);
+            if live.get(&f.entry).copied().unwrap_or(1) != 0 {
+                next.insert(f.entry);
+            }
+            consumed.extend(c);
+        }
+        // Close over chunks split from a returning function (they return for it) and the
+        // functions a returning one tail-jumps to.
+        let mut work: Vec<u32> = consumed.iter().copied().collect();
+        while let Some(f) = work.pop() {
+            let chunks = part
+                .split
+                .iter()
+                .filter(|&(_, &parent)| parent == f)
+                .map(|(&c, _)| c);
+            let targets = exits.get(&f).cloned().unwrap_or_default();
+            let owners = targets
+                .into_iter()
+                .map(|t| part.owner.get(&t).copied().unwrap_or(t));
+            for g in chunks.chain(owners).collect::<Vec<_>>() {
+                if consumed.insert(g) {
+                    work.push(g);
+                }
+            }
+        }
+        if next == readers && consumed == returners {
+            log::info!(
+                "flags: {} functions read flags at entry, {} hand them back at ret",
+                readers.len(),
+                returners.len()
+            );
+            return mode;
         }
         readers = next;
+        returners = consumed;
     }
-    log::info!("flags: {} functions read flags at entry", readers.len());
+}
+
+/// flaglive::live_in_calls of one function (TC_FLAGS_LIVE=0: everything live).
+pub fn flags_live_in_calls(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    mode: &super::flaglive::CallFlags,
+) -> (HashMap<u32, u32>, std::collections::HashSet<u32>) {
+    if std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
+        return (HashMap::new(), Default::default());
+    }
+    super::flaglive::live_in_calls(&Cfg::new(f, blocks, &part.jump_targets), mode)
 }
 
 fn flags_live_in(f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, u32> {
@@ -1521,7 +1581,7 @@ impl<'a> CodeGen<'a> {
     /// flags (SF == OF) LLVM computes the sign and the overflow of a - b, six instructions
     /// where one compare does. The flags are still set for anyone else reading them.
     /// TC_CMP=check evaluates both and checks they agree (runtime::check_cmp).
-    fn cmp_cond(&self, body: &[Instr], jcc: &Instr) -> Option<String> {
+    pub(super) fn cmp_cond(&self, body: &[Instr], jcc: &Instr) -> Option<String> {
         let m = jcc.iced.mnemonic();
         let op = match m {
             Mnemonic::Jl => "<",
@@ -1530,12 +1590,21 @@ impl<'a> CodeGen<'a> {
             Mnemonic::Jle => "<=",
             _ => return None,
         };
-        let cmp = &body.last()?.iced;
-        if cmp.mnemonic() != Mnemonic::Cmp {
+        let last = body.last()?;
+        let cmp = &last.iced;
+        // A cmp that became a translation gap has no operands to compare (issue 881).
+        if cmp.mnemonic() != Mnemonic::Cmp || self.last_gap == Some(last.ip.to_addr()) {
             return None;
         }
         let size = super::op_size(cmp, 0);
-        let (a, b) = (self.get_op(cmp, 0), self.get_op(cmp, 1));
+        // The operands translated with the cmp; should one still be a codegen gap, fall back to
+        // the flags rather than unwind out of the translation.
+        CATCHING.with(|c| c.set(true));
+        let ops = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (self.get_op(cmp, 0), self.get_op(cmp, 1))
+        }));
+        CATCHING.with(|c| c.set(false));
+        let (a, b) = ops.ok()?;
         let mut cond = format!("((({a}) as i{size}) {op} (({b}) as i{size}))")
             .replace("ctx.memory.", "mem.")
             .replace("ctx.cpu64.regs", "regs")

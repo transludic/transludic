@@ -7,7 +7,10 @@
 //!
 //! Calls and returns end flag liveness (compiled code never passes flags across them; the
 //! caller's flags locals aren't the callee's anyway). A jump out of the function keeps
-//! everything live, since the flags are handed on in ctx.
+//! everything live, since the flags are handed on in ctx. Flat DOS programs are the exception
+//! (CallFlags::Readers): asm helpers take and return status in the flags, so a call to a
+//! function that reads them keeps them live, and so does the ret of a function whose caller
+//! reads them after the call (Watcom's `int 21h; jc err; ...; ret` helpers, issue 880).
 
 use super::dataflow::{Analysis, Cfg, backward};
 use iced_x86::{Mnemonic, RflagsBits};
@@ -23,7 +26,11 @@ pub const FLAGS: [(u32, &str); 5] = [
 ];
 const ALL: u32 = RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
 
-struct FlagLive;
+struct FlagLive<'m> {
+    mode: &'m CallFlags,
+    /// Direct call targets with flags live after the call (their ret hands flags back).
+    consumed: std::collections::HashSet<u32>,
+}
 
 /// What a call does to flag liveness.
 pub enum CallFlags {
@@ -32,32 +39,64 @@ pub enum CallFlags {
     /// Every call may read the flags (flat DOS programs, before the callees are known).
     #[allow(dead_code)]
     All,
-    /// Direct calls to these functions may read the flags (flat DOS: Watcom's asm helpers read
-    /// the CF an int left); others don't (compiled code never passes flags through a pointer).
-    Readers(std::collections::HashSet<u32>),
+    /// Flat DOS. `entry`: direct calls to these functions may read the flags (Watcom's asm
+    /// helpers read the CF an int left); others don't (compiled code never passes flags
+    /// through a pointer). `ret`: the functions (and chunks) whose callers read the flags
+    /// after the call, so their ret reads them all (the ret spills them to ctx and the caller
+    /// takes them back, func.rs flags_back). As for `entry`, a call through a pointer is
+    /// compiled code's, which never takes flags back: only direct calls' callees are in it.
+    Readers {
+        entry: std::collections::HashSet<u32>,
+        ret: std::collections::HashSet<u32>,
+    },
 }
 
-pub static CALL_FLAGS: std::sync::Mutex<CallFlags> = std::sync::Mutex::new(CallFlags::Abi);
+/// Read by every function's analysis (codegen threads in parallel), set once by
+/// func::find_flag_readers.
+pub static CALL_FLAGS: std::sync::RwLock<CallFlags> = std::sync::RwLock::new(CallFlags::Abi);
 
-fn call_reads(x: &iced_x86::Instruction) -> bool {
-    match &*CALL_FLAGS.lock().unwrap() {
-        CallFlags::Abi => false,
-        CallFlags::All => true,
-        CallFlags::Readers(set) => super::func::near_target(x).is_some_and(|t| set.contains(&t)),
+impl FlagLive<'_> {
+    fn call_reads(&self, x: &iced_x86::Instruction) -> bool {
+        match self.mode {
+            CallFlags::Abi => false,
+            CallFlags::All => true,
+            CallFlags::Readers { entry, .. } => {
+                super::func::near_target(x).is_some_and(|t| entry.contains(&t))
+            }
+        }
+    }
+
+    /// Whether a ret (or a flat DOS retf) ending a block of the function at `entry` hands the
+    /// flags back to a caller that reads them.
+    fn ret_reads(&self, entry: u32) -> bool {
+        match self.mode {
+            CallFlags::Abi => false,
+            CallFlags::All => true,
+            CallFlags::Readers { ret, .. } => ret.contains(&entry),
+        }
     }
 }
 
-impl Analysis for FlagLive {
+impl Analysis for FlagLive<'_> {
     type State = u32;
     type Err = ();
     fn transfer(&mut self, cfg: &Cfg, b: u32, s: &mut u32) -> Result<(), ()> {
-        if cfg.succs(b).iter().any(|t| !cfg.f.blocks.contains(t)) || ends_unknown(cfg, b) {
+        if cfg.succs(b).iter().any(|t| !cfg.f.blocks.contains(t))
+            || ends_unknown(cfg, b)
+            || (ends_return(cfg, b) && self.ret_reads(cfg.f.entry))
+        {
             *s = ALL;
         }
         for i in cfg.code(b).iter().rev() {
             let x = &i.iced;
             if x.mnemonic() == Mnemonic::Call {
-                *s = if call_reads(x) { ALL } else { 0 };
+                // States only grow, so flags seen live here are live at the fixpoint.
+                if *s != 0
+                    && let Some(t) = super::func::near_target(x)
+                {
+                    self.consumed.insert(t);
+                }
+                *s = if self.call_reads(x) { ALL } else { 0 };
                 continue;
             }
             // A DOS software interrupt (flat DOS programs) may read or keep any flag.
@@ -103,9 +142,42 @@ fn ends_unknown(cfg: &Cfg, b: u32) -> bool {
     })
 }
 
-/// Flags live at the start of each block (RflagsBits).
+/// Where the function's blocks leave it other than by call or ret: the targets of its tail
+/// jumps.
+pub fn exits(cfg: &Cfg) -> Vec<u32> {
+    cfg.f
+        .blocks
+        .iter()
+        .flat_map(|&b| cfg.succs(b))
+        .filter(|t| !cfg.f.blocks.contains(t))
+        .collect()
+}
+
+/// A ret or retf (not an iret: the runtime restores the flags itself).
+fn ends_return(cfg: &Cfg, b: u32) -> bool {
+    cfg.code(b)
+        .last()
+        .is_some_and(|l| matches!(l.iced.mnemonic(), Mnemonic::Ret | Mnemonic::Retf))
+}
+
+/// Flags live at the start of each block (RflagsBits), under CALL_FLAGS.
 pub fn live_in(cfg: &Cfg) -> HashMap<u32, u32> {
-    backward(cfg, &mut FlagLive).unwrap_or_default()
+    let mode = CALL_FLAGS.read().unwrap_or_else(|e| e.into_inner());
+    live_in_calls(cfg, &mode).0
+}
+
+/// live_in under `mode`, with the direct call targets whose flags the function reads after
+/// the call.
+pub fn live_in_calls(
+    cfg: &Cfg,
+    mode: &CallFlags,
+) -> (HashMap<u32, u32>, std::collections::HashSet<u32>) {
+    let mut a = FlagLive {
+        mode,
+        consumed: Default::default(),
+    };
+    let live = backward(cfg, &mut a).unwrap_or_default();
+    (live, a.consumed)
 }
 
 /// Statements killing the flags dead on entry to `t` (live_in as from `live_in`).
