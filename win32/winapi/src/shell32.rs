@@ -239,12 +239,13 @@ fn csidl_folder(csidl: u32) -> Option<Folder> {
         0x22 => local("History"),
         0x23 => fixed("C:\\ProgramData"),
         0x24 => windows(""),
-        0x26 | 0x2a => fixed("C:\\Program Files (x86)"),
+        // A 32-bit Windows' tree, as 0x29 (Wine's WoW64 prefix: "Program Files (x86)").
+        0x26 | 0x2a => fixed("C:\\Program Files"),
         0x27 => profile("Pictures"),
         0x28 => profile(""),
         // CSIDL_SYSTEMX86: the system folder of a 32-bit Windows (Wine's WoW64 prefix: syswow64).
         0x29 => system(""),
-        0x2b | 0x2c => fixed("C:\\Program Files (x86)\\Common Files"),
+        0x2b | 0x2c => fixed("C:\\Program Files\\Common Files"),
         0x2d => fixed("C:\\ProgramData\\Microsoft\\Windows\\Templates"),
         0x2e => fixed("C:\\users\\Public\\Documents"),
         0x2f => {
@@ -272,7 +273,7 @@ pub fn SHGetFolderPathA(
     _hwnd: u32,
     csidl: u32,
     _hToken: u32,
-    _dwFlags: u32,
+    dwFlags: u32,
     pszPath: u32,
 ) -> u32 /* HRESULT */ {
     // Wine: SHGetFolderPathAndSubDirA converts the path into the buffer only when there is one
@@ -280,6 +281,11 @@ pub fn SHGetFolderPathA(
     // outside the memory faults (guest::bad_pointer, and HRESULT_FROM_WIN32(ERROR_NOACCESS)).
     if pszPath != 0 {
         crate::guest::write_user(&mut ctx.memory, pszPath, &[0]);
+    }
+    // SHGFP_TYPE_CURRENT (0) or SHGFP_TYPE_DEFAULT (1); anything else E_INVALIDARG (Wine 12,
+    // shfolder_flags probe: dwFlags 2 and 0x10, the buffer emptied).
+    if dwFlags > 1 {
+        return E_INVALIDARG;
     }
     match folder_path(csidl) {
         Ok(path) => {
@@ -303,7 +309,7 @@ pub fn SHGetFolderPathW(
     _hwnd: u32,
     csidl: u32,
     _hToken: u32,
-    _dwFlags: u32,
+    dwFlags: u32,
     pszPath: u32,
 ) -> u32 /* HRESULT */ {
     // Wine writes the path only when there is a buffer (SHGetFolderPathAndSubDirW: "if
@@ -311,14 +317,19 @@ pub fn SHGetFolderPathW(
     if pszPath != 0 {
         crate::guest::write_user(&mut ctx.memory, pszPath, &[0, 0]);
     }
+    if dwFlags > 1 {
+        return E_INVALIDARG;
+    }
     match folder_path(csidl) {
         Ok(path) => {
-            if pszPath != 0 {
-                let mut at = pszPath;
-                for u in path.encode_utf16().chain([0]) {
-                    ctx.memory.write::<u16>(at, u);
-                    at = at.wrapping_add(2);
-                }
+            let text: Vec<u8> = path
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            if pszPath != 0 && !crate::guest::write_user(&mut ctx.memory, pszPath, &text) {
+                crate::guest::bad_pointer("SHGetFolderPathW", pszPath);
+                return 0x8007_03E6; // HRESULT_FROM_WIN32(ERROR_NOACCESS)
             }
             0 // S_OK
         }
@@ -331,9 +342,18 @@ pub fn SHGetFolderPathW(
 fn folder_path(csidl: u32) -> Result<String, u32> {
     let path = match csidl_folder(csidl & 0xff) {
         Some(Folder::Path(path)) => path,
+        // A virtual folder has no path; Wine's S_FALSE isn't FAILED, so it goes on to the
+        // verify step: only CSIDL_FLAG_DONT_VERIFY keeps S_FALSE, CSIDL_FLAG_CREATE is E_FAIL
+        // and a verify of "" is ERROR_FILE_NOT_FOUND (deusex-web tools/wineprobe/shfolder_flags).
         Some(Folder::Virtual) => {
             log::warn!("SHGetFolderPath({csidl:#x}): a virtual folder, no path");
-            return Err(S_FALSE);
+            return Err(if csidl & 0x4000 != 0 {
+                S_FALSE
+            } else if csidl & 0x8000 != 0 {
+                0x8000_4005 // E_FAIL
+            } else {
+                0x8007_0002 // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            });
         }
         None => {
             log::warn!("SHGetFolderPath({csidl:#x}): no such folder");

@@ -112,42 +112,48 @@ pub fn lineMakeCall(
 // registered through faked! (nothing is done). Issue 1125: they failed with
 // LINEERR_OPERATIONFAILED where Wine succeeds.
 
-/// A Wine stub's answer, registered.
-fn wine_stub(what: &'static str, ret: u32) -> u32 {
-    crate::faked::hit_dyn(
-        "faked",
-        "tapi32",
-        &format!("{what}: Wine's stub answer {ret:#x}, nothing done (no telephony)"),
-    );
-    ret
-}
-
 // provenance: wine-informed dlls/tapi32/line.c lineAnswer
 // Wine: dlls/tapi32/line.c lineAnswer (FIXME stub: return 1)
 #[win32_derive::dllexport]
 pub fn lineAnswer(_ctx: &mut Context, hCall: u32, lpsUserUserInfo: u32, dwSize: u32) -> u32 {
-    wine_stub("lineAnswer", 1)
+    crate::faked::faked!(
+        "tapi32",
+        "lineAnswer: Wine's stub answer 1, nothing done (no telephony)"
+    );
+    1
 }
 
 // provenance: wine-informed dlls/tapi32/line.c lineDeallocateCall
 // Wine: dlls/tapi32/line.c lineDeallocateCall (FIXME stub: return 0)
 #[win32_derive::dllexport]
 pub fn lineDeallocateCall(_ctx: &mut Context, hCall: u32) -> u32 {
-    wine_stub("lineDeallocateCall", 0)
+    crate::faked::faked!(
+        "tapi32",
+        "lineDeallocateCall: Wine's stub answer 0, nothing done (no telephony)"
+    );
+    0
 }
 
 // provenance: wine-informed dlls/tapi32/line.c lineDrop
 // Wine: dlls/tapi32/line.c lineDrop (FIXME stub: return 1)
 #[win32_derive::dllexport]
 pub fn lineDrop(_ctx: &mut Context, hCall: u32, lpsUserUserInfo: u32, dwSize: u32) -> u32 {
-    wine_stub("lineDrop", 1)
+    crate::faked::faked!(
+        "tapi32",
+        "lineDrop: Wine's stub answer 1, nothing done (no telephony)"
+    );
+    1
 }
 
 // provenance: wine-informed dlls/tapi32/line.c lineGetCallStatus
 // Wine: dlls/tapi32/line.c lineGetCallStatus (FIXME stub: return 0, the structure untouched)
 #[win32_derive::dllexport]
 pub fn lineGetCallStatus(_ctx: &mut Context, hCall: u32, lpCallStatus: u32) -> u32 {
-    wine_stub("lineGetCallStatus", 0)
+    crate::faked::faked!(
+        "tapi32",
+        "lineGetCallStatus: Wine's stub answer 0, nothing done (no telephony)"
+    );
+    0
 }
 
 /// lineNegotiateAPIVersion: the highest version asked for, as Wine's stub negotiates it.
@@ -171,15 +177,24 @@ pub fn lineNegotiateAPIVersion(
         )
     {
         crate::guest::bad_pointer("lineNegotiateAPIVersion", lpdwAPIVersion);
+        return 0x8000_0035; // LINEERR_INVALPOINTER
     }
-    wine_stub("lineNegotiateAPIVersion", 0)
+    crate::faked::faked!(
+        "tapi32",
+        "lineNegotiateAPIVersion: Wine's stub answer 0, nothing done (no telephony)"
+    );
+    0
 }
 
 // provenance: wine-informed dlls/tapi32/line.c lineShutdown
 // Wine: dlls/tapi32/line.c lineShutdown (FIXME stub: return 0)
 #[win32_derive::dllexport]
 pub fn lineShutdown(_ctx: &mut Context, hLineApp: u32) -> u32 {
-    wine_stub("lineShutdown", 0)
+    crate::faked::faked!(
+        "tapi32",
+        "lineShutdown: Wine's stub answer 0, nothing done (no telephony)"
+    );
+    0
 }
 
 // provenance: wine-informed dlls/tapi32/line.c lineTranslateAddressA
@@ -195,7 +210,11 @@ pub fn lineTranslateAddress(
     dwTranslateOptions: u32,
     lpTranslateOutput: u32,
 ) -> u32 {
-    wine_stub("lineTranslateAddress", 0)
+    crate::faked::faked!(
+        "tapi32",
+        "lineTranslateAddress: Wine's stub answer 0, nothing done (no telephony)"
+    );
+    0
 }
 
 #[cfg(test)]
@@ -228,6 +247,11 @@ mod stub_tests {
                 .iter()
                 .any(|(_, area, what, _)| *area == "tapi32"
                     && what.starts_with("lineShutdown: Wine's stub answer"))
+        );
+        // An out pointer that can't be written: LINEERR_INVALPOINTER.
+        assert_eq!(
+            lineNegotiateAPIVersion(&mut ctx, 0x10, 0, 0x10000, 0x20000, 0x10, 0),
+            0x8000_0035
         );
     }
 }

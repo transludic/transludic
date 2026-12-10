@@ -16,7 +16,6 @@ const WSAEFAULT: u32 = 10014;
 const WSAEINVAL: u32 = 10022;
 const WSAENOTSOCK: u32 = 10038;
 const WSANOTINITIALISED: u32 = 10093;
-const WSAHOST_NOT_FOUND: i32 = 11001;
 /// ERROR_INVALID_PARAMETER as Winsock names it.
 const WSA_INVALID_PARAMETER: u32 = 87;
 const WSA_WAIT_FAILED: u32 = 0xffff_ffff;
@@ -305,11 +304,12 @@ pub fn getaddrinfo(
     if ppResult != 0 && !crate::guest::write_user(&mut ctx.memory, ppResult, &0u32.to_le_bytes()) {
         crate::guest::bad_pointer("getaddrinfo", ppResult);
     }
-    // Wine's order (no name and no service before anything else); Microsoft documents
-    // WSANOTINITIALISED before WSAStartup for every call, which Windows checks first.
+    // Microsoft first: WSANOTINITIALISED before WSAStartup, whatever the arguments (Windows
+    // checks startup first). Wine fails no name and no service with WSAHOST_NOT_FOUND before
+    // anything else, and resolves names without WSAStartup.
     if pNodeName == 0 && pServiceName == 0 {
-        crate::kernel32::set_last_error(WSAHOST_NOT_FOUND as u32);
-        return WSAHOST_NOT_FOUND;
+        crate::kernel32::set_last_error(WSANOTINITIALISED);
+        return WSANOTINITIALISED as i32;
     }
     crate::faked::faked!(
         "ws2_32",
@@ -545,7 +545,8 @@ pub fn WSAWaitForMultipleEvents(
     fAlertable: bool,
 ) -> u32 {
     // No events (an infinite wait never returned) or more than a wait takes (they were cut to
-    // 64): WSA_WAIT_FAILED, WSA_INVALID_PARAMETER, as WaitForMultipleObjectsEx's own check.
+    // 64): WSA_WAIT_FAILED, WSA_INVALID_PARAMETER, as Wine's WaitForMultipleObjectsEx answers
+    // (our kernel32 doesn't check the count yet: deusex-web issue 1234).
     if cEvents == 0 || cEvents > WSA_MAXIMUM_WAIT_EVENTS {
         crate::kernel32::set_last_error(WSA_INVALID_PARAMETER);
         return WSA_WAIT_FAILED;
@@ -585,7 +586,9 @@ pub fn WSAGetOverlappedResult(
 }
 /// WSARecvFrom: no socket exists here, so `s` isn't one: SOCKET_ERROR, WSAENOTSOCK (Wine's answer for
 /// a handle that isn't a socket; recorded for the other socket calls in ws2_32_nostartup, which
-/// all answer so). Microsoft documents WSANOTINITIALISED before a successful WSAStartup.
+/// all answer so). Microsoft documents WSANOTINITIALISED before a successful WSAStartup; this
+/// keeps the file's socket calls on one model (Wine's, from the probe) rather than mixing two,
+/// and the move of all of them to Microsoft's is deusex-web issue 1235.
 // provenance: wine-informed dlls/ws2_32/socket.c WSARecvFrom
 // Wine: dlls/ws2_32/socket.c WSARecvFrom (WSAENOTSOCK for a non-socket handle)
 #[win32_derive::dllexport]

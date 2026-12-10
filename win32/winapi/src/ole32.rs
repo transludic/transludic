@@ -453,6 +453,11 @@ pub fn PropVariantClear(ctx: &mut Context, pvar: u32) -> u32 {
     if pvar == 0 {
         return 0;
     }
+    // Wine faults on a PROVARIANT outside memory; refused here.
+    if pvar < crate::guest::NULL_PAGE_END || crate::guest::bytes(&ctx.memory, pvar, 16).is_none() {
+        crate::guest::bad_pointer("PropVariantClear", pvar);
+        return STG_E_INVALIDPARAMETER;
+    }
     let vt = ctx.memory.read::<u16>(pvar);
     let free = |ctx: &mut Context, p: u32| {
         if p != 0 {
@@ -483,8 +488,15 @@ pub fn PropVariantClear(ctx: &mut Context, pvar: u32) -> u32 {
         71 => {
             let clip = ctx.memory.read::<u32>(pvar.wrapping_add(8));
             if clip != 0 {
-                let data = ctx.memory.read::<u32>(clip.wrapping_add(8));
-                free(ctx, data);
+                // CLIPDATA { cbSize, ulClipFmt, pClipData }: its data pointer at +8, if it's there.
+                let data = crate::guest::bytes(&ctx.memory, clip.wrapping_add(8), 4)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u32::from_le_bytes);
+                if let Some(data) = data {
+                    free(ctx, data);
+                } else {
+                    crate::guest::bad_pointer("PropVariantClear(VT_CF)", clip);
+                }
                 free(ctx, clip);
             }
         }
@@ -511,7 +523,7 @@ pub fn PropVariantClear(ctx: &mut Context, pvar: u32) -> u32 {
             hr = STG_E_INVALIDPARAMETER;
         }
     }
-    crate::guest::write_bytes(&mut ctx.memory, pvar, &[0; 16]);
+    crate::guest::write_user(&mut ctx.memory, pvar, &[0; 16]);
     hr
 }
 

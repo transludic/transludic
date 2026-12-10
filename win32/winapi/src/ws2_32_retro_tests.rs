@@ -35,14 +35,18 @@ fn sockets_and_lookups_fail_with_their_errors() {
     ));
     assert_eq!(GetLastError(&mut ctx), 87);
 
-    // getaddrinfo: *ppResult NULL first; no node and no service is WSAHOST_NOT_FOUND (Wine);
+    // getaddrinfo: *ppResult NULL first; no node and no service is WSANOTINITIALISED too
+    // (Microsoft: startup is checked first; Wine answers WSAHOST_NOT_FOUND);
     // a name is WSANOTINITIALISED, returned and as the last error.
     let (node, out) = (0x2300, 0x2400);
     crate::guest::write_bytes(&mut ctx.memory, node, b"localhost\0");
     ctx.memory.write::<u32>(out, 0xdead_beef);
-    assert_eq!(getaddrinfo(&mut ctx, 0, 0, 0, out), WSAHOST_NOT_FOUND);
+    assert_eq!(
+        getaddrinfo(&mut ctx, 0, 0, 0, out),
+        WSANOTINITIALISED as i32
+    );
     assert_eq!(ctx.memory.read::<u32>(out), 0);
-    assert_eq!(GetLastError(&mut ctx), WSAHOST_NOT_FOUND as u32);
+    assert_eq!(GetLastError(&mut ctx), WSANOTINITIALISED);
     ctx.memory.write::<u32>(out, 0xdead_beef);
     set_last_error(0xdead_beef);
     assert_eq!(

@@ -157,9 +157,11 @@ fn every_csidl_as_wine() {
         );
         let got = ctx.memory.read_str(buf);
         // Wine's prefix folders, as kernel32's GetWindowsDirectory/GetSystemDirectory name them
-        // here (both APIs agree, as on Windows); a 32-bit Windows has no syswow64.
+        // here (both APIs agree, as on Windows); a 32-bit Windows has no syswow64 and no
+        // "Program Files (x86)" (Wine's prefix is WoW64).
         let path = path
             .replace("C:\\windows\\syswow64", "C:\\windows\\system32")
+            .replace("C:\\Program Files (x86)", "C:\\Program Files")
             .replace("C:\\windows\\system32", crate::kernel32::SYSTEM_DIR)
             .replacen("C:\\windows", crate::kernel32::WINDOWS_DIR, 1);
         let path = path.as_str();
@@ -174,4 +176,42 @@ fn every_csidl_as_wine() {
     assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x7f, 0, 0, buf), 0x8007_0057);
     assert_eq!(ctx.memory.read::<u8>(buf), 0);
     assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1a | 0x4000, 0, 0, 0), 0);
+}
+
+/// The verify flags and dwFlags under Wine 12 (deusex-web tools/wineprobe/shfolder_flags.c and
+/// its .wine.txt): a virtual CSIDL is S_FALSE only with CSIDL_FLAG_DONT_VERIFY, E_FAIL with
+/// CSIDL_FLAG_CREATE and ERROR_FILE_NOT_FOUND with neither ("csidl 0x1d flags 000000: hr
+/// 0x80070002 first 00"); dwFlags past SHGFP_TYPE_DEFAULT is E_INVALIDARG, buffer emptied.
+#[test]
+fn verify_flags_and_types_as_wine() {
+    let mut ctx = crate::test_util::context();
+    let buf = 0x2000;
+    for csidl in [0x1d, 0x1e, 0x39] {
+        for (flags, hr) in [(0, 0x8007_0002), (0x8000, 0x8000_4005), (0x4000, 1)] {
+            crate::guest::write_bytes(&mut ctx.memory, buf, b"xx\0");
+            assert_eq!(
+                SHGetFolderPathA(&mut ctx, 0, csidl | flags, 0, 0, buf),
+                hr,
+                "csidl {csidl:#x} flags {flags:#x}"
+            );
+            assert_eq!(ctx.memory.read::<u8>(buf), 0);
+        }
+    }
+    // "CSIDL_APPDATA dwFlags 0x1: hr 0 first 43"; 0x2 and 0x10: "hr 0x80070057 first 00".
+    for (ty, hr) in [(0, 0), (1, 0), (2, 0x8007_0057), (0x10, 0x8007_0057)] {
+        crate::guest::write_bytes(&mut ctx.memory, buf, b"xx\0");
+        assert_eq!(
+            SHGetFolderPathA(&mut ctx, 0, 0x1a | 0x4000, 0, ty, buf),
+            hr,
+            "dwFlags {ty:#x}"
+        );
+        assert_eq!(ctx.memory.read::<u8>(buf) != 0, hr == 0);
+        crate::guest::write_bytes(&mut ctx.memory, buf, b"x\0x\0\0\0");
+        assert_eq!(
+            SHGetFolderPathW(&mut ctx, 0, 0x1a | 0x4000, 0, ty, buf),
+            hr,
+            "W dwFlags {ty:#x}"
+        );
+        assert_eq!(ctx.memory.read::<u16>(buf) != 0, hr == 0);
+    }
 }

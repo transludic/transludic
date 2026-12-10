@@ -44,6 +44,8 @@ fn prop_variant_clear_frees_and_zeroes() {
             ctx.memory.write::<[u32; 4]>(pv, [0x1003, 0, 0, 0]);
             assert_eq!(PropVariantClear(&mut ctx, pv), 0);
             assert_eq!(ctx.memory.read::<[u32; 4]>(pv), [0; 4]);
+            // A PROPVARIANT in the null page: refused (Wine faults), nothing written.
+            assert_eq!(PropVariantClear(&mut ctx, 0x10), 0x8003_0057);
             // NULL: S_OK.
             assert_eq!(PropVariantClear(&mut ctx, 0), 0);
         },

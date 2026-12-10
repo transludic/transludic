@@ -97,10 +97,10 @@ pub fn ordinal4(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
 // Wine: dlls/oleaut32/variant.c VariantChangeType (VariantChangeTypeEx; converts)
 #[win32_derive::dllexport]
 pub fn ordinal12(_ctx: &mut Context, _pvargDest: u32, _pvarSrc: u32, _wFlags: u16, vt: u16) -> u32 {
-    crate::faked::hit_dyn(
-        "faked",
+    log::warn!("VariantChangeType(vt {vt}) refused");
+    crate::faked::faked!(
         "oleaut32",
-        &format!("VariantChangeType(vt {vt}) refused (DISP_E_TYPEMISMATCH): no conversions"),
+        "VariantChangeType refused (DISP_E_TYPEMISMATCH): no conversions"
     );
     0x8002_0005
 }
@@ -123,7 +123,7 @@ mod change_type_tests {
             crate::faked::snapshot()
                 .iter()
                 .any(|(_, area, what, _)| *area == "oleaut32"
-                    && what.starts_with("VariantChangeType(vt 8) refused"))
+                    && what.starts_with("VariantChangeType refused"))
         );
     }
 }

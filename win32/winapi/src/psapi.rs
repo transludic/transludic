@@ -16,18 +16,24 @@ pub fn EnumProcesses(ctx: &mut Context, lpidProcess: u32, cb: u32, lpcbNeeded: u
         "psapi",
         "EnumProcesses: only the program's own process is listed"
     );
-    let mut used = 0u32;
+    // Wine's order: *lpcbNeeded = 0, then each id and its bytes. A pointer Wine would fault on
+    // is FALSE with ERROR_NOACCESS here.
+    let fail = |at: u32| {
+        crate::guest::bad_pointer("EnumProcesses", at);
+        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+        false
+    };
+    if !crate::guest::write_user(&mut ctx.memory, lpcbNeeded, &0u32.to_le_bytes()) {
+        return fail(lpcbNeeded);
+    }
     if cb >= 4 {
         let pid = crate::kernel32::GetCurrentProcessId(ctx);
         if !crate::guest::write_user(&mut ctx.memory, lpidProcess, &pid.to_le_bytes()) {
-            crate::guest::bad_pointer("EnumProcesses", lpidProcess);
-            return false;
+            return fail(lpidProcess);
         }
-        used = 4;
-    }
-    if !crate::guest::write_user(&mut ctx.memory, lpcbNeeded, &used.to_le_bytes()) {
-        crate::guest::bad_pointer("EnumProcesses", lpcbNeeded);
-        return false;
+        if !crate::guest::write_user(&mut ctx.memory, lpcbNeeded, &4u32.to_le_bytes()) {
+            return fail(lpcbNeeded);
+        }
     }
     true
 }
@@ -49,6 +55,13 @@ mod tests {
             crate::kernel32::GetCurrentProcessId(&mut ctx)
         );
         assert!(EnumProcesses(&mut ctx, ids, 3, used));
+        assert_eq!(ctx.memory.read::<u32>(used), 0);
+        // Wine zeroes *used before the ids; an ids pointer it would fault on is FALSE,
+        // ERROR_NOACCESS here, *used still 0.
+        ctx.memory.write::<u32>(used, 0xdead_beef);
+        crate::kernel32::set_last_error(0);
+        assert!(!EnumProcesses(&mut ctx, 0x10, 64, used));
+        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 998);
         assert_eq!(ctx.memory.read::<u32>(used), 0);
     }
 }
