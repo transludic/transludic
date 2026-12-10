@@ -91,7 +91,12 @@ pub(crate) fn drive_root(letter: u8) -> PathBuf {
 
 /// A guest path parsed against the current directory (see the module doc).
 pub(crate) struct GuestPath {
+    /// The drive's letter, uppercase (drive roots and comparisons).
     pub letter: u8,
+    /// The letter as the full path spells it: the caller's own for "x:\..." (and "x:..." on
+    /// another drive without "=X:"), the current directory's or "=X:"'s otherwise (Wine:
+    /// ntdll/path.c get_full_path_helper copies name[0], cd->Buffer or the variable's text).
+    shown: u8,
     /// Its components below the drive's root, "." and ".." applied.
     pub comps: Vec<String>,
     /// The host directory `comps[..base.0]` names, when the path starts from the current
@@ -114,7 +119,7 @@ impl GuestPath {
 
     /// The Windows path: "X:\a\b" (a trailing separator kept, as GetFullPathName keeps it).
     pub fn text(&self) -> String {
-        let mut out = format!("{}:\\{}", self.letter as char, self.comps.join("\\"));
+        let mut out = format!("{}:\\{}", self.shown as char, self.comps.join("\\"));
         if self.trailing && !self.comps.is_empty() {
             out.push('\\');
         }
@@ -149,8 +154,14 @@ fn parse(name: &str, cwd: &Cwd) -> GuestPath {
         Some(l) => (l, s.get(2..).unwrap_or(""), true),
         None => (cwd.letter(), s, false),
     };
+    let shown = if named {
+        s.as_bytes().first().copied().unwrap_or(letter)
+    } else {
+        letter
+    };
     let mut g = GuestPath {
         letter,
+        shown,
         comps: Vec::new(),
         base: None,
         trailing: rest.ends_with('/'),
@@ -161,6 +172,7 @@ fn parse(name: &str, cwd: &Cwd) -> GuestPath {
         if !named || letter == cwd.letter() {
             match cwd {
                 Cwd::Drive { comps, host, .. } => {
+                    g.shown = cwd.letter();
                     g.comps = comps.clone();
                     g.base = Some((comps.len(), host.clone()));
                 }
@@ -176,6 +188,7 @@ fn parse(name: &str, cwd: &Cwd) -> GuestPath {
             if super::file::drive_letter(&dir) == Some(letter)
                 && dir.get(2..).is_some_and(|r| r.starts_with('/'))
             {
+                g.shown = dir.as_bytes().first().copied().unwrap_or(letter);
                 push_comps(&mut g, dir.get(2..).unwrap_or(""), false);
             }
         }
