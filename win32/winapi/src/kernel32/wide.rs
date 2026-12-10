@@ -248,13 +248,25 @@ pub(crate) fn move_guest(
     // A rename onto itself (the same name, or one differing only in case: the resolver folds
     // case) succeeds and changes nothing, with or without replace (Wine: server/fd.c
     // 2893-2897, the same inode).
-    if src.real == dst.real {
+    // (Compared folded: resolve_real matches case only for names the real tree has, and an
+    // overlay-only file's two spellings are two real paths.)
+    let same = src.real == dst.real
+        || src
+            .real
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&dst.real.to_string_lossy());
+    if same {
         let seen = resolve_path(from);
+        // A missing (or deleted) source is ERROR_FILE_NOT_FOUND all the same.
+        if !host::fs::exists(&seen) {
+            return Err(MoveError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        }
         return Ok((seen.clone(), seen));
     }
-    // What the program sees at the target: the overlay's copy or a redirect's substitute too.
+    // What the program sees at the target: the overlay's copy or a redirect's substitute,
+    // and the real file even when a redirect names a substitute that doesn't exist.
     let dst_seen = resolve_path(to);
-    if host::fs::exists(&dst_seen) {
+    if host::fs::exists(&dst_seen) || host::fs::exists(&dst.real) {
         if !replace {
             return Err(MoveError::Exists);
         }
