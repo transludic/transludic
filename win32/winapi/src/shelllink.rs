@@ -516,18 +516,17 @@ fn find_data(ctx: &mut Context, pfd: u32, path: Option<&[u16]>, wide: bool) {
         } else {
             to_ansi(name).into_iter().take(259).collect()
         };
-        if let Some(dst) = data.get_mut(FIND_DATA_NAME as usize..)
-            && let Some(dst) = dst.get_mut(..bytes.len())
-        {
-            dst.copy_from_slice(&bytes);
+        let dst = data.iter_mut().skip(FIND_DATA_NAME as usize);
+        for (d, s) in dst.zip(&bytes) {
+            *d = *s;
         }
     }
     crate::guest::write_user(&mut ctx.memory, pfd, &data);
 }
 
 fn put_le(data: &mut [u8], at: usize, v: u32) {
-    if let Some(dst) = data.get_mut(at..at.saturating_add(4)) {
-        dst.copy_from_slice(&v.to_le_bytes());
+    for (d, s) in data.iter_mut().skip(at).zip(v.to_le_bytes()) {
+        *d = s;
     }
 }
 
