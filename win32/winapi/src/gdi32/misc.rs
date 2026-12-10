@@ -1,6 +1,6 @@
 use runtime::Context;
 
-use crate::{gdi32::HDC, stub};
+use crate::gdi32::HDC;
 
 pub type HGDIOBJ = u32;
 
@@ -127,10 +127,43 @@ pub(crate) fn device_caps(index: GetDeviceCapsArg) -> i32 {
     }
 }
 
-/// GetPixel: CLR_INVALID (there is no readable surface behind a DC here).
-#[win32_derive::dllexport(stub)]
-pub fn GetPixel(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32) -> u32 {
-    stub!(0xffff_ffffu32)
+/// Wine: dlls/win32u/painting.c NtGdiGetPixel (an unknown DC is CLR_INVALID) and
+/// dibdrv_GetPixel (a point outside the bitmap is CLR_INVALID; else the pixel's color). Read
+/// from a 32-bit top-down bitmap (device units); other bitmaps aren't read (faked:
+/// CLR_INVALID). Strict import gate (StarCraft's smackw32.dll): it was a stub.
+#[win32_derive::dllexport]
+pub fn GetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> u32 {
+    const CLR_INVALID: u32 = 0xffff_ffff;
+    let Some(bitmap) = super::lock().dcs.get(hdc).map(|dc| dc.bitmap.1.clone()) else {
+        return CLR_INVALID;
+    };
+    if !bitmap.is_simple() {
+        crate::faked::faked!(
+            "gdi32",
+            "GetPixel of a bitmap that isn't 32-bit top-down: CLR_INVALID"
+        );
+        return CLR_INVALID;
+    }
+    let (Ok(px), Ok(py)) = (u32::try_from(x), u32::try_from(y)) else {
+        return CLR_INVALID;
+    };
+    if px >= bitmap.width || py >= bitmap.height {
+        return CLR_INVALID;
+    }
+    let at = u64::from(py)
+        .saturating_mul(u64::from(bitmap.stride()))
+        .saturating_add(u64::from(px).saturating_mul(4));
+    let Some([a, b, c, _]) = u32::try_from(at)
+        .ok()
+        .and_then(|at| bitmap.pixels.checked_add(at))
+        .and_then(|addr| crate::guest::bytes(&ctx.memory, addr, 4))
+        .and_then(|p| <[u8; 4]>::try_from(p).ok())
+    else {
+        return CLR_INVALID;
+    };
+    // (A DIB section's pixels are B, G, R, X; a host surface's R, G, B, A.)
+    let (r, g, b) = if bitmap.bgrx { (c, b, a) } else { (a, b, c) };
+    u32::from_le_bytes([r, g, b, 0])
 }
 
 /// The system palette's use, process-wide (Wine keeps one SystemPaletteUse): SYSPAL_STATIC

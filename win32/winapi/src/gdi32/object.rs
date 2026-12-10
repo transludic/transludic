@@ -63,6 +63,8 @@ pub enum Object {
     /// A logical palette: its PALETTEENTRYs (red, green, blue, flags; little-endian u32s). It
     /// only holds colors: an 8-bit game's screen palette is DirectDraw's.
     Palette(Vec<u32>),
+    /// A region (regions.rs).
+    Region(crate::region::Region),
 }
 
 impl Object {
@@ -398,6 +400,7 @@ pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         Object::Font(_) => HGDIOBJ::null(), // select_font, above
         // SelectPalette selects palettes.
         Object::Palette(_) => HGDIOBJ::null(),
+        Object::Region(r) => super::select_region(hdc, r),
     }
 }
 

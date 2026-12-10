@@ -338,7 +338,9 @@ pub fn EndDialog(_ctx: &mut Context, _hDlg: HWND, _nResult: i32) -> bool {
     true
 }
 
-#[win32_derive::dllexport(stub)]
+/// Wine: dlls/user32/dialog.c SendDlgItemMessageA: the message to GetDlgItem's control, 0 when
+/// there is none, as here (no_dialog_controls). Strict import gate (StarCraft): a stub.
+#[win32_derive::dllexport]
 pub fn SendDlgItemMessageA(
     _ctx: &mut Context,
     _hDlg: HWND,
@@ -347,7 +349,82 @@ pub fn SendDlgItemMessageA(
     _wParam: u32,
     _lParam: u32,
 ) -> u32 {
-    crate::stub!(0)
+    no_dialog_controls();
+    0
+}
+
+/// Wine: dlls/user32/dialog.c SetDlgItemTextA (SendDlgItemMessageA(WM_SETTEXT)): FALSE with no
+/// such control (no_dialog_controls). Strict import gate (StarCraft): it was unimplemented.
+#[win32_derive::dllexport]
+pub fn SetDlgItemTextA(_ctx: &mut Context, _hDlg: HWND, _nIDDlgItem: i32, _lpString: u32) -> bool {
+    no_dialog_controls();
+    false
+}
+
+/// Wine: dlls/user32/dialog.c GetDlgItemTextA: the control's text (WM_GETTEXT); with no such
+/// control (no_dialog_controls) 0, and the buffer an empty string. Strict import gate
+/// (StarCraft): it was unimplemented.
+#[win32_derive::dllexport]
+pub fn GetDlgItemTextA(
+    ctx: &mut Context,
+    _hDlg: HWND,
+    _nIDDlgItem: i32,
+    lpString: u32,
+    cchMax: i32,
+) -> u32 {
+    no_dialog_controls();
+    if cchMax > 0 && lpString != 0 && !crate::guest::write_user(&mut ctx.memory, lpString, &[0]) {
+        crate::guest::bad_pointer("GetDlgItemTextA", lpString);
+    }
+    0
+}
+
+/// Wine: dlls/user32/defdlg.c DefDlgProcA: a dialog's own messages (DM_*, focus and default
+/// button handling, DWLP_MSGRESULT), then DefWindowProcA. Dialogs here have no controls, so
+/// only DefWindowProcA's part is done (faked). Strict import gate (StarCraft): unimplemented.
+#[win32_derive::dllexport]
+pub fn DefDlgProcA(
+    ctx: &mut Context,
+    hDlg: HWND,
+    Msg: Result<super::WM, u32>,
+    wParam: u32,
+    lParam: u32,
+) -> u32 {
+    crate::faked::faked!(
+        "user32",
+        "DefDlgProcA: DefWindowProcA only (no dialog focus, default-button or DM_ handling)"
+    );
+    super::DefWindowProcA(ctx, hDlg, Msg, wParam, lParam)
+}
+
+/// Wine: dlls/user32/dialog.c IsDialogMessageW: FALSE for a message not for the dialog or one
+/// of its descendants; else TRUE, the message dispatched. The keyboard navigation it does first
+/// (tab, arrows, the default button) isn't done: dialogs here have no controls (faked). Strict
+/// import gate (StarCraft): it was unimplemented.
+#[win32_derive::dllexport]
+pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -> bool {
+    // (MSG: hwnd first; the whole 28 bytes must be readable, as DispatchMessage reads them.)
+    let Some(hwnd) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28)
+        .and_then(|b| b.get(..4))
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+    else {
+        crate::guest::bad_pointer("IsDialogMessageA", lpMsg.addr);
+        return false;
+    };
+    let dlg = hDlg.to_raw();
+    if dlg == 0 || dlg == super::DESKTOP_HWND || !super::wnd::is_window(dlg) {
+        return false;
+    }
+    if hwnd != dlg && !super::IsChild(ctx, hDlg, HWND::from_raw(hwnd)) {
+        return false;
+    }
+    crate::faked::faked!(
+        "user32",
+        "IsDialogMessage: the message dispatched without dialog keyboard navigation"
+    );
+    super::DispatchMessageA(ctx, lpMsg);
+    true
 }
 
 #[win32_derive::dllexport]

@@ -27,6 +27,8 @@ mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;
 #[cfg(test)]
+mod tests_strict_gate;
+#[cfg(test)]
 mod wine_tests;
 mod wnd;
 

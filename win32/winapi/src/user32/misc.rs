@@ -56,7 +56,10 @@ pub fn ShowCursor(_ctx: &mut Context, bShow: bool) -> i32 {
     mouse.show_count
 }
 
-#[win32_derive::dllexport(stub)]
+/// Wine: dlls/user32/cursoricon.c CreateCursor (a cursor from the planes). Cursors aren't drawn
+/// here: a handle of its own that nothing shows (faked), as LoadCursorA's. Strict import gate
+/// (StarCraft's storm.dll): it was a stub returning NULL.
+#[win32_derive::dllexport]
 pub fn CreateCursor(
     _ctx: &mut Context,
     _hInst: HINSTANCE,
@@ -67,7 +70,10 @@ pub fn CreateCursor(
     _pvANDPlane: Ptr<u8>,
     _pvXORPlane: Ptr<u8>,
 ) -> HCURSOR {
-    stub!(0)
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    crate::faked::faked!("user32", "CreateCursor: a handle whose cursor isn't drawn");
+    // (Above LoadCursorA's 0xc_0000 | id range.)
+    0xd_0000 | (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff)
 }
 
 // provenance: wine-informed dlls/user32/winhelp.c WinHelpA

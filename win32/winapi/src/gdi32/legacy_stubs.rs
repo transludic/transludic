@@ -65,11 +65,6 @@ pub fn SelectClipRgn(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn SetRectRgn(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
-    crate::unimplemented_call!("gdi32!SetRectRgn", 0x1u32, a0, a1, a2, a3, a4)
-}
-
-#[win32_derive::dllexport]
 pub fn StartDocA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("gdi32!StartDocA", 0x0u32, a0, a1)
 }
@@ -79,39 +74,4 @@ pub fn StartPage(_ctx: &mut Context, a0: u32) -> u32 {
     crate::unimplemented_call!("gdi32!StartPage", 0x0u32, a0)
 }
 
-#[win32_derive::dllexport]
-pub fn StretchDIBits(
-    _ctx: &mut Context,
-    a0: u32,
-    a1: u32,
-    a2: u32,
-    a3: u32,
-    a4: u32,
-    a5: u32,
-    a6: u32,
-    a7: u32,
-    a8: u32,
-    a9: u32,
-    a10: u32,
-    a11: u32,
-    a12: u32,
-) -> u32 {
-    crate::unimplemented_call!(
-        "gdi32!StretchDIBits",
-        0x0u32,
-        a0,
-        a1,
-        a2,
-        a3,
-        a4,
-        a5,
-        a6,
-        a7,
-        a8,
-        a9,
-        a10,
-        a11,
-        a12
-    )
-}
 // provenance-end

@@ -2934,6 +2934,7 @@ pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
         Some(Object::Palette(_)) => OBJ_PAL,
         Some(Object::Font(_)) => OBJ_FONT,
         Some(Object::Bitmap(_)) => OBJ_BITMAP,
+        Some(Object::Region(_)) => 8, // OBJ_REGION
         None => {
             crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
             0
