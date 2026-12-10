@@ -2077,8 +2077,6 @@ kernel32/extra.rs::GetComputerNameW::arith::name.len()asu32+1 2
 kernel32/extra.rs::GetLogicalDriveStringsA::arith::b'A'+i 1
 kernel32/extra.rs::GetLogicalDriveStringsA::arith::out.len()asu32+1 2
 kernel32/extra.rs::GetLogicalDrives::arith::(cd.letter-b'A') 1
-kernel32/extra.rs::GetPrivateProfileStringA::arith::nSizeasusize-1 1
-kernel32/extra.rs::GetPrivateProfileStringA::slice::value.as_bytes()[..n] 1
 kernel32/extra.rs::GetSystemInfo::arith::p+12 1
 kernel32/extra.rs::GetSystemInfo::arith::p+16 1
 kernel32/extra.rs::GetSystemInfo::arith::p+20 1
@@ -2257,7 +2255,6 @@ kernel32/sync.rs::cs_try::arith::cs+CS_RECURSION 3
 kernel32/sync.rs::cs_try::arith::n+1 1
 kernel32/sync.rs::lock_taken::arith::HELD.get()+1 1
 kernel32/sync.rs::srw_try::arith::v+2 1
-kernel32/system.rs::ExpandEnvironmentStringsA::arith::s.len()asu32+1 1
 kernel32/system.rs::VerSetConditionMask::arith::(3*bit) 1
 kernel32/system.rs::VirtualQuery::arith::lpBuffer+off 1
 kernel32/thread.rs::SuspendThread::arith::t.suspend+=1 1
@@ -2346,7 +2343,6 @@ kernel32/wide.rs::GetEnvironmentVariableW::arith::lpBuffer.addr+2*iasu32 1
 kernel32/wide.rs::GetEnvironmentVariableW::arith::units.len()asu32+1 1
 kernel32/wide.rs::GetFileAttributesExA::arith::lpFileInformation+28 1
 kernel32/wide.rs::GetFileAttributesExA::arith::lpFileInformation+32 1
-kernel32/wide.rs::GetFileAttributesExA::arith::lpFileInformation+4+4*i 1
 kernel32/wide.rs::GetFileInformationByHandle::arith::offset+4 1
 kernel32/wide.rs::GetFileInformationByHandle::slice-api::.copy_from_slice(&value.to_le_bytes()) 1
 kernel32/wide.rs::GetFileInformationByHandle::slice::info[offset..offset+4] 1
