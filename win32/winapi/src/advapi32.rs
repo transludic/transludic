@@ -595,7 +595,29 @@ pub fn GetUserNameW(
 
 // ---- CryptoAPI: no cryptographic provider. Programs then use their own fallbacks (e.g.
 // ioquake3's Sys_RandomBytes reports failure and seeds from the time).
+//
+// CryptAcquireContext is refused (faked: Windows and Wine have the Microsoft providers), so no
+// provider, hash or key handle ever exists; every other function gets a handle that isn't one
+// and answers as Wine's does then: FALSE with ERROR_INVALID_PARAMETER (crypt.c
+// pointer_from_handle). Issue 1101: they returned FALSE (or TRUE) with the last error untouched.
 
+const ERROR_INVALID_PARAMETER: u32 = 87;
+/// NTE_PROV_TYPE_NOT_DEF: no provider of the type is registered.
+const NTE_PROV_TYPE_NOT_DEF: u32 = 0x8009_0017;
+
+/// A handle that can't be a provider, hash or key (none is ever made): FALSE,
+/// ERROR_INVALID_PARAMETER.
+// provenance: wine-informed dlls/advapi32/crypt.c pointer_from_handle
+// Wine: dlls/advapi32/crypt.c pointer_from_handle (SetLastError(ERROR_INVALID_PARAMETER))
+fn not_a_crypt_handle(what: &str, handle: u32) -> bool {
+    log::warn!("{what}({handle:#x}): no such CryptoAPI handle (no provider is ever acquired)");
+    crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+    false
+}
+
+/// Refused: no cryptographic service provider (NTE_PROV_TYPE_NOT_DEF), through faked!.
+// provenance: wine-informed dlls/advapi32/crypt.c CryptAcquireContextW
+// Wine: dlls/advapi32/crypt.c CryptAcquireContextW (NTE_PROV_TYPE_NOT_DEF when no provider of the type is registered)
 #[win32_derive::dllexport]
 pub fn CryptAcquireContextA(
     _ctx: &mut Context,
@@ -605,52 +627,111 @@ pub fn CryptAcquireContextA(
     _dwProvType: u32,
     _dwFlags: u32,
 ) -> bool {
+    crate::faked::faked!(
+        "advapi32",
+        "CryptAcquireContextA refused (NTE_PROV_TYPE_NOT_DEF): no cryptographic provider"
+    );
+    crate::kernel32::set_last_error(NTE_PROV_TYPE_NOT_DEF);
     false
 }
+// Wine: dlls/advapi32/crypt.c CryptReleaseContext (provider_from_handle)
 #[win32_derive::dllexport]
-pub fn CryptReleaseContext(_ctx: &mut Context, _hProv: u32, _dwFlags: u32) -> bool {
-    true
+pub fn CryptReleaseContext(_ctx: &mut Context, hProv: u32, _dwFlags: u32) -> bool {
+    not_a_crypt_handle("CryptReleaseContext", hProv)
 }
+// Wine: dlls/advapi32/crypt.c CryptGenRandom (provider_from_handle)
 #[win32_derive::dllexport]
-pub fn CryptGenRandom(_ctx: &mut Context, _hProv: u32, _dwLen: u32, _pbBuffer: u32) -> bool {
-    false
+pub fn CryptGenRandom(_ctx: &mut Context, hProv: u32, _dwLen: u32, _pbBuffer: u32) -> bool {
+    not_a_crypt_handle("CryptGenRandom", hProv)
 }
+// Wine: dlls/advapi32/crypt.c CryptCreateHash (provider_from_handle)
 #[win32_derive::dllexport]
 pub fn CryptCreateHash(
     _ctx: &mut Context,
-    _hProv: u32,
+    hProv: u32,
     _Algid: u32,
     _hKey: u32,
     _dwFlags: u32,
     _phHash: u32,
 ) -> bool {
-    false
+    not_a_crypt_handle("CryptCreateHash", hProv)
 }
+// Wine: dlls/advapi32/crypt.c CryptHashData (hash_from_handle)
 #[win32_derive::dllexport]
 pub fn CryptHashData(
     _ctx: &mut Context,
-    _hHash: u32,
+    hHash: u32,
     _pbData: u32,
     _dwDataLen: u32,
     _dwFlags: u32,
 ) -> bool {
-    false
+    not_a_crypt_handle("CryptHashData", hHash)
 }
+// Wine: dlls/advapi32/crypt.c CryptGetHashParam (hash_from_handle)
 #[win32_derive::dllexport]
 pub fn CryptGetHashParam(
     _ctx: &mut Context,
-    _hHash: u32,
+    hHash: u32,
     _dwParam: u32,
     _pbData: u32,
     _pdwDataLen: u32,
     _dwFlags: u32,
 ) -> bool {
-    false
+    not_a_crypt_handle("CryptGetHashParam", hHash)
 }
+// Wine: dlls/advapi32/crypt.c CryptDestroyHash (hash_from_handle)
 #[win32_derive::dllexport]
-pub fn CryptDestroyHash(_ctx: &mut Context, _hHash: u32) -> bool {
-    true
+pub fn CryptDestroyHash(_ctx: &mut Context, hHash: u32) -> bool {
+    not_a_crypt_handle("CryptDestroyHash", hHash)
 }
+// Wine: dlls/advapi32/crypt.c CryptDestroyKey (key_from_handle)
+#[win32_derive::dllexport]
+pub fn CryptDestroyKey(_ctx: &mut Context, hKey: u32) -> bool {
+    not_a_crypt_handle("CryptDestroyKey", hKey)
+}
+// Wine: dlls/advapi32/crypt.c CryptImportKey (provider_from_handle)
+#[win32_derive::dllexport]
+pub fn CryptImportKey(
+    _ctx: &mut Context,
+    hProv: u32,
+    _pbData: u32,
+    _dwDataLen: u32,
+    _hPubKey: u32,
+    _dwFlags: u32,
+    _phKey: u32,
+) -> bool {
+    not_a_crypt_handle("CryptImportKey", hProv)
+}
+// Wine: dlls/advapi32/crypt.c CryptSignHashA -> CryptSignHashW (hash_from_handle)
+#[win32_derive::dllexport]
+pub fn CryptSignHashA(
+    _ctx: &mut Context,
+    hHash: u32,
+    _dwKeySpec: u32,
+    _sDescription: u32,
+    _dwFlags: u32,
+    _pbSignature: u32,
+    _pdwSigLen: u32,
+) -> bool {
+    not_a_crypt_handle("CryptSignHashA", hHash)
+}
+// Wine: dlls/advapi32/crypt.c CryptVerifySignatureA -> CryptVerifySignatureW (hash_from_handle)
+#[win32_derive::dllexport]
+pub fn CryptVerifySignatureA(
+    _ctx: &mut Context,
+    hHash: u32,
+    _pbSignature: u32,
+    _dwSigLen: u32,
+    _hPubKey: u32,
+    _sDescription: u32,
+    _dwFlags: u32,
+) -> bool {
+    not_a_crypt_handle("CryptVerifySignatureA", hHash)
+}
+
+#[cfg(test)]
+#[path = "advapi32_crypt_tests.rs"]
+mod crypt_tests;
 
 /// There is no registry: no key exists.
 #[win32_derive::dllexport]

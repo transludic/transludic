@@ -91,22 +91,42 @@ pub fn ordinal4(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
     p.saturating_add(4)
 }
 
-/// VariantChangeType (ordinal 12): no conversions (DISP_E_TYPEMISMATCH). id Tech 4's WMI query
-/// for the video memory fails before needing one.
+/// VariantChangeType (ordinal 12): no conversions (DISP_E_TYPEMISMATCH), registered through
+/// faked! (Wine converts). id Tech 4's WMI query for the video memory fails before needing one.
+// provenance: wine-informed dlls/oleaut32/variant.c VariantChangeType
+// Wine: dlls/oleaut32/variant.c VariantChangeType (VariantChangeTypeEx; converts)
 #[win32_derive::dllexport]
-pub fn ordinal12(
-    _ctx: &mut Context,
-    _pvargDest: u32,
-    _pvarSrc: u32,
-    _wFlags: u16,
-    _vt: u16,
-) -> u32 {
+pub fn ordinal12(_ctx: &mut Context, _pvargDest: u32, _pvarSrc: u32, _wFlags: u16, vt: u16) -> u32 {
+    crate::faked::hit_dyn(
+        "faked",
+        "oleaut32",
+        &format!("VariantChangeType(vt {vt}) refused (DISP_E_TYPEMISMATCH): no conversions"),
+    );
     0x8002_0005
 }
 
 #[cfg(test)]
 #[path = "oleaut32_retro_tests.rs"]
 mod retro_tests;
+
+#[cfg(test)]
+mod change_type_tests {
+    /// VariantChangeType is refused (DISP_E_TYPEMISMATCH) and the refusal is a faked site.
+    #[test]
+    fn variant_change_type_refused_as_faked() {
+        let mut ctx = crate::test_util::context();
+        assert_eq!(
+            super::ordinal12(&mut ctx, 0x2000, 0x2010, 0, 8),
+            0x8002_0005
+        );
+        assert!(
+            crate::faked::snapshot()
+                .iter()
+                .any(|(_, area, what, _)| *area == "oleaut32"
+                    && what.starts_with("VariantChangeType(vt 8) refused"))
+        );
+    }
+}
 
 #[cfg(test)]
 mod edge_tests {

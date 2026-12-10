@@ -94,8 +94,22 @@ pub fn CommandLineToArgvW(ctx: &mut Context, lpCmdLine: u32, pNumArgs: u32) -> u
     block
 }
 
+/// ShellExecute refused: there are no other programs to open a document or URL in. SE_ERR_FNF
+/// (2), Wine's answer for a file it can't find, registered through faked! (issue 1126: it was
+/// only logged).
+// provenance: wine-informed dlls/shell32/shlexec.c ShellExecuteA (SE_ERR_FNF)
+fn shell_execute_refused(file: &str) -> u32 {
+    log::warn!("ShellExecute({file:?}): no other programs");
+    crate::faked::faked!(
+        "shell32",
+        "ShellExecute refused (SE_ERR_FNF): no other programs to open documents or URLs in"
+    );
+    2
+}
+
 /// Opening documents and URLs (a web page from a menu, say) in other programs: there are none.
 /// Values up to 32 are errors; 2 is SE_ERR_FNF.
+// Wine: dlls/shell32/shlexec.c ShellExecuteA
 #[win32_derive::dllexport]
 pub fn ShellExecuteA(
     ctx: &mut Context,
@@ -111,10 +125,10 @@ pub fn ShellExecuteA(
     } else {
         ctx.memory.read_str(lpFile)
     };
-    log::warn!("ShellExecute({file:?}): no other programs");
-    2
+    shell_execute_refused(&file)
 }
 
+// Wine: dlls/shell32/shlexec.c ShellExecuteW
 #[win32_derive::dllexport]
 pub fn ShellExecuteW(
     ctx: &mut Context,
@@ -130,8 +144,7 @@ pub fn ShellExecuteW(
     } else {
         ctx.memory.read_wstr(lpFile).to_string_lossy()
     };
-    log::warn!("ShellExecute({file:?}): no other programs");
-    2
+    shell_execute_refused(&file)
 }
 
 /// Shell_NotifyIconA: as Shell_NotifyIconW.
@@ -166,8 +179,87 @@ fn create_dirs(path: &str) {
     }
 }
 
-/// SHGetFolderPathA (shell32, and shfolder.dll's for older programs: Halo): the CSIDL folders
-/// SHGetKnownFolderPath has, under C:\Users\Player, created with CSIDL_FLAG_CREATE.
+const S_FALSE: u32 = 1;
+const E_INVALIDARG: u32 = 0x8007_0057;
+/// The user's profile directory.
+const PROFILE: &str = "C:\\Users\\Player";
+
+/// What a CSIDL names.
+enum Folder {
+    Path(String),
+    /// A folder with no file system path (S_FALSE and an empty path under Wine).
+    Virtual,
+}
+
+/// The folder of each CSIDL as Wine 12 answers SHGetFolderPathA (deusex-web
+/// tools/wineprobe/shfolder_csidl.wine.txt), the user's profile at PROFILE; None for a CSIDL that
+/// isn't one (E_INVALIDARG). Issue 1123: only three were known, the rest refused.
+// provenance: wine-data/fact dlls/shell32/shellpath.c CSIDL_Data (folder paths, as Wine 12 reports them)
+fn csidl_folder(csidl: u32) -> Option<Folder> {
+    let profile = |rel: &str| {
+        if rel.is_empty() {
+            PROFILE.to_string()
+        } else {
+            format!("{PROFILE}\\{rel}")
+        }
+    };
+    let roaming = |rel: &str| profile(&format!("AppData\\Roaming\\Microsoft\\Windows\\{rel}"));
+    let local = |rel: &str| profile(&format!("AppData\\Local\\Microsoft\\Windows\\{rel}"));
+    let fixed = |p: &str| p.to_string();
+    let path = match csidl {
+        0x00 | 0x10 => profile("Desktop"),
+        0x02 => roaming("Start Menu\\Programs"),
+        0x03 => fixed("C:\\windows\\system32\\::{21EC2020-3AEA-1069-A2DD-08002B30309D}"),
+        0x04 | 0x25 => fixed("C:\\windows\\system32"),
+        0x05 => profile("Documents"),
+        0x06 | 0x1f => profile("Favorites"),
+        0x07 => roaming("Start Menu\\Programs\\StartUp"),
+        0x08 => roaming("Recent"),
+        0x09 => roaming("SendTo"),
+        0x0b => roaming("Start Menu"),
+        0x0d => profile("Music"),
+        0x0e => profile("Videos"),
+        0x13 => roaming("Network Shortcuts"),
+        0x14 => fixed("C:\\windows\\Fonts"),
+        0x15 => roaming("Templates"),
+        0x16 => fixed("C:\\ProgramData\\Microsoft\\Windows\\Start Menu"),
+        0x17 => fixed("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"),
+        0x18 => fixed("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp"),
+        0x19 => fixed("C:\\users\\Public\\Desktop"),
+        0x1a => profile("AppData\\Roaming"),
+        0x1b => roaming("Printer Shortcuts"),
+        0x1c => profile("AppData\\Local"),
+        0x1d | 0x1e | 0x39 => return Some(Folder::Virtual),
+        0x20 => local("INetCache"),
+        0x21 => local("INetCookies"),
+        0x22 => local("History"),
+        0x23 => fixed("C:\\ProgramData"),
+        0x24 => fixed("C:\\windows"),
+        0x26 | 0x2a => fixed("C:\\Program Files (x86)"),
+        0x27 => profile("Pictures"),
+        0x28 => profile(""),
+        0x29 => fixed("C:\\windows\\syswow64"),
+        0x2b | 0x2c => fixed("C:\\Program Files (x86)\\Common Files"),
+        0x2d => fixed("C:\\ProgramData\\Microsoft\\Windows\\Templates"),
+        0x2e => fixed("C:\\users\\Public\\Documents"),
+        0x2f => {
+            fixed("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools")
+        }
+        0x30 => roaming("Start Menu\\Programs\\Administrative Tools"),
+        0x35 => fixed("C:\\users\\Public\\Music"),
+        0x36 => fixed("C:\\users\\Public\\Pictures"),
+        0x37 => fixed("C:\\users\\Public\\Videos"),
+        0x38 => fixed("C:\\windows\\Resources"),
+        0x3a => fixed("C:\\ProgramData\\OEM Links"),
+        0x3b => local("Burn\\Burn"),
+        _ => return None,
+    };
+    Some(Folder::Path(path))
+}
+
+/// SHGetFolderPathA (shell32, and shfolder.dll's for older programs: Halo): the CSIDL's folder
+/// (csidl_folder), created with CSIDL_FLAG_CREATE. The buffer is emptied first, so a failure
+/// leaves "" (Wine: SHGetFolderPathAndSubDirW empties it before anything else).
 // Wine: dlls/shell32/shellpath.c SHGetFolderPathA (SHGetFolderPathAndSubDirW's folders)
 #[win32_derive::dllexport]
 pub fn SHGetFolderPathA(
@@ -181,6 +273,9 @@ pub fn SHGetFolderPathA(
     // Wine: SHGetFolderPathAndSubDirA converts the path into the buffer only when there is one
     // ("if (SUCCEEDED(hr) && pszPath)"): NULL is S_OK. WideCharToMultiByte's store into a buffer
     // outside the memory faults (guest::bad_pointer, and HRESULT_FROM_WIN32(ERROR_NOACCESS)).
+    if pszPath != 0 {
+        crate::guest::write_user(&mut ctx.memory, pszPath, &[0]);
+    }
     match folder_path(csidl) {
         Ok(path) => {
             let mut text = path.into_bytes();
@@ -207,7 +302,10 @@ pub fn SHGetFolderPathW(
     pszPath: u32,
 ) -> u32 /* HRESULT */ {
     // Wine writes the path only when there is a buffer (SHGetFolderPathAndSubDirW: "if
-    // (SUCCEEDED(hr) && pszPath)"), a MAX_PATH one the caller provides.
+    // (SUCCEEDED(hr) && pszPath)"), a MAX_PATH one the caller provides; emptied first.
+    if pszPath != 0 {
+        crate::guest::write_user(&mut ctx.memory, pszPath, &[0, 0]);
+    }
     match folder_path(csidl) {
         Ok(path) => {
             if pszPath != 0 {
@@ -226,16 +324,17 @@ pub fn SHGetFolderPathW(
 /// The folder a CSIDL names (created with CSIDL_FLAG_CREATE), or the HRESULT for one this
 /// doesn't have.
 fn folder_path(csidl: u32) -> Result<String, u32> {
-    let dir = match csidl & 0xff {
-        0x05 => "Documents",        // CSIDL_PERSONAL
-        0x1a => "AppData\\Roaming", // CSIDL_APPDATA
-        0x1c => "AppData\\Local",   // CSIDL_LOCAL_APPDATA
-        _ => {
-            log::warn!("SHGetFolderPath({csidl:#x}): unknown folder");
-            return Err(0x80070002); // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+    let path = match csidl_folder(csidl & 0xff) {
+        Some(Folder::Path(path)) => path,
+        Some(Folder::Virtual) => {
+            log::warn!("SHGetFolderPath({csidl:#x}): a virtual folder, no path");
+            return Err(S_FALSE);
+        }
+        None => {
+            log::warn!("SHGetFolderPath({csidl:#x}): no such folder");
+            return Err(E_INVALIDARG);
         }
     };
-    let path = format!("C:\\Users\\Player\\{dir}");
     if csidl & 0x8000 != 0 {
         create_dirs(&path); // CSIDL_FLAG_CREATE
     } else if csidl & 0x4000 == 0 && !host::fs::exists(&crate::kernel32::resolve_path(&path)) {
@@ -489,6 +588,31 @@ pub fn DragAcceptFiles(ctx: &mut Context, hWnd: HWND, fAccept: bool) {
 #[cfg(test)]
 #[path = "shell32_drag_tests.rs"]
 mod drag_tests;
+
+#[cfg(test)]
+mod shell_execute_tests {
+    /// ShellExecuteA/W: SE_ERR_FNF (2), the refusal a faked site.
+    #[test]
+    fn shell_execute_refused_as_faked() {
+        let mut ctx = crate::test_util::context();
+        crate::guest::write_bytes(&mut ctx.memory, 0x2000, b"http://example.invalid/\0");
+        let w: Vec<u8> = "readme.txt\0"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        crate::guest::write_bytes(&mut ctx.memory, 0x2100, &w);
+        let none = crate::user32::HWND::from_raw(0);
+        assert_eq!(super::ShellExecuteA(&mut ctx, none, 0, 0x2000, 0, 0, 1), 2);
+        assert_eq!(super::ShellExecuteW(&mut ctx, none, 0, 0x2100, 0, 0, 1), 2);
+        assert!(crate::faked::snapshot().iter().any(
+            |(_, area, what, _)| *area == "shell32" && what.starts_with("ShellExecute refused")
+        ));
+    }
+}
+
+#[cfg(test)]
+#[path = "shell32_csidl_tests.rs"]
+mod csidl_tests;
 
 #[cfg(test)]
 mod folder_tests {

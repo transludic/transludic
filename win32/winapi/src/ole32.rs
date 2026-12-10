@@ -435,9 +435,80 @@ pub fn CoTaskMemFree(ctx: &mut Context, pv: u32) {
     crate::kernel32::HeapFree(ctx, heap, 0, crate::Ptr::new(pv));
 }
 
+/// PropVariantClear: the payload freed where it is memory (strings, CLSIDs and blobs from task
+/// memory, the process heap here; a BSTR as SysFreeString), then the 16 bytes zeroed (VT_EMPTY).
+/// Interfaces aren't released and vectors and arrays aren't freed (registered through faked!);
+/// an unknown type is STG_E_INVALIDPARAMETER. Issue 1108: it was a no-op.
+// provenance: wine-informed dlls/combase/combase.c PropVariantClear
+// Wine: dlls/combase/combase.c PropVariantClear
 #[win32_derive::dllexport]
-pub fn PropVariantClear(_ctx: &mut Context, _a0: u32) -> u32 {
-    0x0
+pub fn PropVariantClear(ctx: &mut Context, pvar: u32) -> u32 {
+    const VT_LPSTR: u16 = 30;
+    const VT_LPWSTR: u16 = 31;
+    const VT_CLSID: u16 = 72;
+    const VT_BLOB: u16 = 65;
+    const VT_BLOB_OBJECT: u16 = 70;
+    const VT_BSTR: u16 = 8;
+    const STG_E_INVALIDPARAMETER: u32 = 0x8003_0057;
+    if pvar == 0 {
+        return 0;
+    }
+    let vt = ctx.memory.read::<u16>(pvar);
+    let free = |ctx: &mut Context, p: u32| {
+        if p != 0 {
+            crate::kernel32::lock()
+                .process_heap
+                .free(&mut ctx.memory, p);
+        }
+    };
+    let mut hr = 0;
+    match vt {
+        // Scalars: VT_EMPTY..VT_UINT and VT_FILETIME hold no memory.
+        0..=7 | 10 | 11 | 14 | 16..=23 | 64 => {}
+        VT_LPSTR | VT_LPWSTR | VT_CLSID => {
+            let p = ctx.memory.read::<u32>(pvar.wrapping_add(8));
+            free(ctx, p);
+        }
+        VT_BLOB | VT_BLOB_OBJECT => {
+            let p = ctx.memory.read::<u32>(pvar.wrapping_add(12));
+            free(ctx, p);
+        }
+        VT_BSTR => {
+            let p = ctx.memory.read::<u32>(pvar.wrapping_add(8));
+            if p != 0 {
+                free(ctx, p.wrapping_sub(4));
+            }
+        }
+        // VT_CF: the CLIPDATA's data, then the CLIPDATA.
+        71 => {
+            let clip = ctx.memory.read::<u32>(pvar.wrapping_add(8));
+            if clip != 0 {
+                let data = ctx.memory.read::<u32>(clip.wrapping_add(8));
+                free(ctx, data);
+                free(ctx, clip);
+            }
+        }
+        // VT_DISPATCH, VT_UNKNOWN, VT_STREAM, VT_STORAGE...: Release isn't called.
+        9 | 13 | 66..=69 => {
+            crate::faked::faked!(
+                "ole32",
+                "PropVariantClear: an interface in the PROPVARIANT isn't released"
+            );
+        }
+        // VT_VECTOR (0x1000) or VT_ARRAY (0x2000) alone; other high bits are not a type.
+        _ if matches!(vt & 0xf000, 0x1000 | 0x2000) => {
+            crate::faked::faked!(
+                "ole32",
+                "PropVariantClear: a vector or array's elements aren't freed"
+            );
+        }
+        _ => {
+            log::warn!("PropVariantClear: type {vt} isn't one");
+            hr = STG_E_INVALIDPARAMETER;
+        }
+    }
+    crate::guest::write_bytes(&mut ctx.memory, pvar, &[0; 16]);
+    hr
 }
 
 /// StringFromGUID2: "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" as UTF-16; its length with the NUL
@@ -480,6 +551,10 @@ pub fn CoSetProxyBlanket(
 #[cfg(test)]
 #[path = "ole32_refusal_tests.rs"]
 mod refusal_tests;
+
+#[cfg(test)]
+#[path = "ole32_propvariant_tests.rs"]
+mod propvariant_tests;
 
 #[cfg(test)]
 mod tests {

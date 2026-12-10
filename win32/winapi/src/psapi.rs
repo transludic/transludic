@@ -5,9 +5,52 @@
 
 use runtime::Context;
 
+/// EnumProcesses: the process ids that fit in `cb` bytes and *lpcbNeeded their bytes, TRUE. The
+/// only process is this one (Wine lists every process of the system: registered as faked).
+/// Issue 1126: it returned FALSE without a last error.
+// provenance: wine-informed dlls/kernelbase/debug.c EnumProcesses
+// Wine: dlls/kernelbase/debug.c EnumProcesses (K32EnumProcesses; psapi forwards it)
 #[win32_derive::dllexport]
-pub fn EnumProcesses(_ctx: &mut Context, lpidProcess: u32, cb: u32, lpcbNeeded: u32) -> bool {
-    false
+pub fn EnumProcesses(ctx: &mut Context, lpidProcess: u32, cb: u32, lpcbNeeded: u32) -> bool {
+    crate::faked::faked!(
+        "psapi",
+        "EnumProcesses: only the program's own process is listed"
+    );
+    let mut used = 0u32;
+    if cb >= 4 {
+        let pid = crate::kernel32::GetCurrentProcessId(ctx);
+        if !crate::guest::write_user(&mut ctx.memory, lpidProcess, &pid.to_le_bytes()) {
+            crate::guest::bad_pointer("EnumProcesses", lpidProcess);
+            return false;
+        }
+        used = 4;
+    }
+    if !crate::guest::write_user(&mut ctx.memory, lpcbNeeded, &used.to_le_bytes()) {
+        crate::guest::bad_pointer("EnumProcesses", lpcbNeeded);
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wine's loop: ids while cb holds a DWORD, *used their bytes, TRUE (cb 0: none, used 0).
+    #[test]
+    fn enum_processes_lists_this_process() {
+        let mut ctx = crate::test_util::context();
+        let (ids, used) = (0x2000, 0x2100);
+        ctx.memory.write::<u32>(used, 0xdead_beef);
+        assert!(EnumProcesses(&mut ctx, ids, 64, used));
+        assert_eq!(ctx.memory.read::<u32>(used), 4);
+        assert_eq!(
+            ctx.memory.read::<u32>(ids),
+            crate::kernel32::GetCurrentProcessId(&mut ctx)
+        );
+        assert!(EnumProcesses(&mut ctx, ids, 3, used));
+        assert_eq!(ctx.memory.read::<u32>(used), 0);
+    }
 }
 
 /// GetModuleInformation: kernel32's K32GetModuleInformation (Wine: psapi.spec forwards it).
