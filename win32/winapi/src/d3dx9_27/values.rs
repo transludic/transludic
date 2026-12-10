@@ -481,53 +481,63 @@ impl Effect {
         let start = q.data.saturating_add(offset as usize);
         // The leaves whose values lie in the written range, by where they start.
         let end = start.saturating_add(data.len());
-        let mut leaves: Vec<usize> = (0..self.params.len())
-            .filter(|&l| {
-                let x = &self.params[l];
+        let mut leaves: Vec<(usize, usize, bool, bool)> = self
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| {
                 x.members.is_empty()
                     && x.bytes != 0
                     && x.data < end
                     && x.data.saturating_add(x.bytes as usize) > start
             })
+            .map(|(l, x)| {
+                let matrix = x.class == PC_MATRIX_ROWS && x.rows == 4 && x.columns == 4;
+                (l, x.bytes as usize, matrix, x.class == PC_OBJECT)
+            })
             .collect();
-        leaves.sort_by_key(|&l| self.params[l].data);
+        let base_of = |e: &Effect, l: usize| e.params.get(l).map_or(usize::MAX, |x| x.data);
+        leaves.sort_by_key(|&(l, ..)| base_of(self, l));
         let mut written = 0usize;
         let mut dirty = Vec::new();
-        for l in leaves {
-            let x = &self.params[l];
-            let (base, len) = (x.data, x.bytes as usize);
-            if base < start.saturating_add(written) {
+        for (l, len, matrix, object) in leaves {
+            let base = base_of(self, l);
+            let at_now = start.saturating_add(written);
+            if base < at_now {
                 // A leaf the write starts inside (or one sharing storage with the last).
-                if base.saturating_add(len) <= start.saturating_add(written) {
+                if base.saturating_add(len) <= at_now {
                     continue;
                 }
-            } else if base != start.saturating_add(written) {
+            } else if base != at_now {
                 break; // a gap: storage that isn't a value
             }
-            if x.class == PC_OBJECT {
+            if object {
                 break; // an object's id or interface: never raw bytes
             }
-            let matrix = x.class == PC_MATRIX_ROWS && x.rows == 4 && x.columns == 4;
-            if !matrix && matches!(x.class, PC_MATRIX_ROWS | PC_MATRIX_COLUMNS) {
+            let class = self.params.get(l).map_or(0, |x| x.class);
+            if !matrix && matches!(class, PC_MATRIX_ROWS | PC_MATRIX_COLUMNS) {
                 // Microsoft's layout for these wasn't recorded (Wine: E_NOTIMPL).
                 crate::faked::faked!(
                     "d3dx9",
                     "ID3DXEffect::SetRawValue: non-4x4 or column-class matrix stored untransposed (unverified)"
                 );
             }
-            let (from, to) = (start.saturating_add(written) - base, len.min(end - base));
+            let from = at_now.saturating_sub(base);
+            let to = len.min(end.saturating_sub(base));
             for at in from..to {
                 let Some(&b) = data.get(written) else { break };
-                let dst = if matrix {
-                    let (f, k) = (at / 4, at % 4);
-                    base + 4 * ((f % 4) * 4 + f / 4) + k
+                let rel = if matrix {
+                    // Float f of the source goes to float (f % 4) * 4 + f / 4: transposed.
+                    // (Bytes of a 4x4 matrix: at < 64, so f < 16.)
+                    let (f, k) = (at >> 2, at & 3);
+                    ((f & 3) << 4) | ((f >> 2) << 2) | k
                 } else {
-                    base + at
+                    at
                 };
-                if let Some(v) = self.values.get_mut(dst) {
+                if let Some(v) = self.values.get_mut(base.saturating_add(rel)) {
                     *v = b;
                 }
-                written += 1;
+                written = written.saturating_add(1);
             }
             dirty.push(l);
             if written >= data.len() {

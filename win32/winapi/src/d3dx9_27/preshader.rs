@@ -1063,12 +1063,16 @@ impl Effect {
     /// Up to `n` dwords from `p`'s value on, ending with its top-level parameter's value (the
     /// callers read missing words as zeros).
     fn span_words(&self, p: usize, n: u32) -> Vec<u32> {
-        let q = &self.params[p];
-        let top = &self.params[q.top.unwrap_or(p)];
+        let Some(q) = self.params.get(p) else {
+            return Vec::new();
+        };
+        let Some(top) = self.params.get(q.top.unwrap_or(p)) else {
+            return Vec::new();
+        };
         let end = top.data.saturating_add(top.bytes as usize);
-        let avail = end.saturating_sub(q.data) / 4;
+        let avail = end.saturating_sub(q.data) >> 2;
         (0..avail.min(n as usize))
-            .map(|i| self.word(q.data + 4 * i))
+            .map(|i| self.word(q.data.saturating_add(i.saturating_mul(4))))
             .collect()
     }
 
