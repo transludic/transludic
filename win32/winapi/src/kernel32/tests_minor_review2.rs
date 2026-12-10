@@ -346,9 +346,16 @@ fn moveable_blocks_move_unless_locked() {
             set_last_error(0xdeadbeef);
             assert_eq!(GlobalReAlloc(&mut ctx, h, 0x1000, super::GMEM::ZEROINIT), 0);
             assert_eq!(last_error(), 8);
-            assert!(GlobalUnlock(&mut ctx, h));
+            assert!(!GlobalUnlock(&mut ctx, h)); // unlocked now
             let moved = GlobalReAlloc(&mut ctx, h, 0x1000, super::GMEM::ZEROINIT);
             assert_ne!(moved, 0);
+            // A shrink keeps the handle; the lock count ends GlobalUnlock's loop.
+            assert_eq!(
+                GlobalReAlloc(&mut ctx, moved, 8, super::GMEM::empty()),
+                moved
+            );
+            assert_eq!(GlobalLock(&mut ctx, moved), moved);
+            assert!(!GlobalUnlock(&mut ctx, moved));
             let l = LocalAlloc(&mut ctx, 0x42, 16); // LHND
             let _after = LocalAlloc(&mut ctx, 0, 16);
             assert_ne!(LocalReAlloc(&mut ctx, l, 0x1000, 0x40), 0);
@@ -377,8 +384,8 @@ fn profile_int_null_file_is_win_ini() {
     );
 }
 
-// provenance: wine-data dlls/kernel32/tests/profile.c test_WritePrivateProfileString ("" file
-// name: ERROR_ACCESS_DENIED, before the NULL section's ERROR_FILE_NOT_FOUND)
+// provenance: wine-informed dlls/kernel32/profile.c WritePrivateProfileStringW 1693-1697
+// (PROFILE_Open's errors come before the NULL section's ERROR_FILE_NOT_FOUND)
 /// Review 2 of k32minor, nit: PROFILE_Open's errors come before the NULL section's.
 #[test]
 fn profile_open_errors_before_null_section() {
