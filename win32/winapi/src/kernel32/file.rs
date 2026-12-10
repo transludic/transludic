@@ -121,6 +121,10 @@ pub fn drive_letter(path: &str) -> Option<u8> {
 /// that, to where a registered redirect sends it (see `add_path_redirect`).
 pub fn resolve_path(path: &str) -> std::path::PathBuf {
     let real = resolve_real(path);
+    // A file deleted while the overlay supplied it: the real tree's (whiteout.rs).
+    if overlay().is_some() && super::whiteout::is(initial_cwd(), &real) {
+        return real;
+    }
     if let Some(ov) = overlay()
         && let Some(shadowed) = shadow(ov, initial_cwd(), &real)
     {
@@ -258,11 +262,19 @@ fn list_dir(
     overlay: Option<(&std::path::Path, &std::path::Path)>,
 ) -> Vec<host::fs::DirEntry> {
     let mut entries = host::fs::read_dir(dir).unwrap_or_default();
+    // The whiteout list isn't the program's file.
+    if dir == initial_cwd() {
+        entries.retain(|e| e.name != super::whiteout::FILE);
+    }
     let ov_dir = overlay.and_then(|(ov, root)| overlay_dir(ov, root, dir));
     for o in ov_dir
         .and_then(|d| host::fs::read_dir(&d).ok())
         .unwrap_or_default()
     {
+        // A file the program deleted (whiteout.rs): not listed from the overlay.
+        if !o.is_dir && super::whiteout::is(initial_cwd(), &dir.join(&o.name)) {
+            continue;
+        }
         match entries
             .iter_mut()
             .find(|e| e.name.eq_ignore_ascii_case(&o.name))
@@ -273,6 +285,22 @@ fn list_dir(
         }
     }
     entries
+}
+
+/// `path`, a file in THESEUS_OVERLAY (resolve_path's answer for a shadowed file), as the real
+/// tree's path of the same guest file; None for a path outside the overlay.
+pub(super) fn overlay_to_real(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let rel = path.strip_prefix(overlay()?).ok()?;
+    let guest: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(resolve_real(&format!("C:\\{}", guest.join("\\"))))
+}
+
+/// The C: root (the directory the program started in), for whiteout.rs.
+pub(super) fn c_root() -> &'static std::path::Path {
+    initial_cwd()
 }
 
 /// THESEUS_OVERLAY=<host dir>: a directory that shadows the guest filesystem. A path that

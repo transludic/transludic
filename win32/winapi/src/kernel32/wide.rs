@@ -146,6 +146,19 @@ pub(crate) fn delete_file(path: &std::path::Path) -> std::io::Result<()> {
     if read_only_attr(path) != 0 {
         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
     }
+    // A file THESEUS_OVERLAY supplies (`path` is the overlay's copy): the overlay is left as
+    // it is; a real copy under it goes, and the path is whited out (whiteout.rs, issue 1091).
+    if let Some(real) = super::file::overlay_to_real(path) {
+        match host::fs::remove_file(&real) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        super::whiteout::add(super::file::c_root(), &real);
+        set_read_only(path, false);
+        set_read_only(&real, false);
+        return Ok(());
+    }
     host::fs::remove_file(path)?;
     set_read_only(path, false);
     Ok(())
