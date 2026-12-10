@@ -365,7 +365,7 @@ fn gethostname_arguments() {
 /// The probe's inet_addr inputs (tools/wineprobe/ws2_32_nostartup.c `addrs`) and Wine's
 /// results ("inet_addr(i) = ... err -559038737": the last error is left alone). Most inputs
 /// come from Wine's test_inet_addr table, in its order (values re-recorded under Wine 12).
-// provenance: wine-data dlls/ws2_32/tests/protocol.c test_inet_addr (LGPL-2.1-or-later)
+// provenance: wine-data dlls/ws2_32/tests/protocol.c test_inet_addr
 const INET_ADDR: &[(&[u8], u32)] = &[
     (b"1.2.3.4", 0x04030201),
     (b"1 2 3 4", 0x01000000),

@@ -126,11 +126,30 @@ pub fn initialize(this: u32) -> DD {
     }
 }
 
+/// The time the raster position is read from: the host's clock when running; in unit tests a
+/// fixed time (TEST_RASTER_NS, 0: the frame's first line, outside the vertical blank), so the
+/// wtrace replay, whose Wine answers were recorded outside the blank, doesn't land in it on ~4%
+/// of runs (issue 1156).
+fn raster_clock_ns() -> u64 {
+    #[cfg(test)]
+    {
+        TEST_RASTER_NS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        crate::idle::clock_ns()
+    }
+}
+
+/// The raster clock of unit tests (raster_clock_ns).
+#[cfg(test)]
+pub(crate) static TEST_RASTER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The fake raster position Wine gives (dlls/wined3d/directx.c
 /// wined3d_output_get_raster_status): a 60 Hz frame of the mode's height plus 20 blank lines,
 /// by the performance counter; (scan line, in vertical blank).
-fn raster_status(height: u32) -> (u32, bool) {
-    let ns = crate::idle::clock_ns();
+pub(crate) fn raster_status(height: u32) -> (u32, bool) {
+    let ns = raster_clock_ns();
     const FRAME_NS: u64 = 16_666_666; // 1e9 / 60
     let line_ns = FRAME_NS
         .checked_div((height as u64).saturating_add(20))
@@ -225,6 +244,10 @@ pub fn get_fourcc_codes(ctx: &mut Context, this: u32, count: u32, _codes: u32) -
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
+    crate::faked::faked!(
+        "ddraw",
+        "IDirectDraw::GetFourCCCodes lists no FourCC formats (Wine lists those wined3d can make textures of)"
+    );
     if count != 0 && !put_u32(ctx, "IDirectDraw::GetFourCCCodes", count, 0) {
         return DD::ERR_INVALIDPARAMS;
     }

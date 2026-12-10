@@ -4,10 +4,8 @@
 0567	ddraw!IDirectDraw7::Compact(obj:IDirectDraw7)#f063538e	panicked: not yet implemented
 0567	ddraw!IDirectDraw7::EvaluateMode(obj:IDirectDraw7, 0x, buf[4])#7a16b66f	panicked: not yet implemented
 0567	ddraw!IDirectDraw7::GetMonitorFrequency(obj:IDirectDraw7, buf[4])#9f2de9de	panicked: not yet implemented
-0567	ddraw!IDirectDraw7::GetScanLine(obj:IDirectDraw7, buf[4])#2dd56e19	panicked: not yet implemented
 0567	ddraw!IDirectDraw7::StartModeTest(obj:IDirectDraw7, 0x, 0x, 0x)#03b2d9e9	panicked: not yet implemented
 0567	ddraw!IDirectDraw::Compact(obj:IDirectDraw)#594931c8	panicked: not yet implemented
-0567	ddraw!IDirectDraw::GetScanLine(obj:IDirectDraw, buf[4])#8fd65a35	panicked: not yet implemented
 0567	ddraw!IDirectDrawSurface7::AddOverlayDirtyRect(obj:IDirectDrawSurface7, "00000000000000000000000000000000")#20c29244	panicked: not yet implemented
 0567	ddraw!IDirectDrawSurface7::ChangeUniquenessValue(obj:IDirectDrawSurface7)#2dbdf1c8	panicked: not yet implemented
 0567	ddraw!IDirectDrawSurface7::GetBltStatus(obj:IDirectDrawSurface7, 0x1)#e3607ca9	panicked: not yet implemented

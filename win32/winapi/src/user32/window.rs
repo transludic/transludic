@@ -215,6 +215,14 @@ pub(crate) fn dump_frame<'a>(
 ) {
     use std::sync::atomic::Ordering;
     let n = super::script::FRAMES.fetch_add(1, Ordering::Relaxed);
+    // THESEUS_EXIT_AFTER_FRAMES: a normal exit (atexit handlers run) once that many are presented.
+    if super::script::exit_after_frames_due(
+        super::script::EXIT_AFTER_FRAMES.load(Ordering::Relaxed),
+        n.saturating_add(1),
+    ) {
+        log::info!("THESEUS_EXIT_AFTER_FRAMES: {} frames presented, exiting", n.saturating_add(1));
+        std::process::exit(0);
+    }
     crate::interp::cold_report();
     // A scripted step waiting for a pixel (THESEUS_INPUT until/tapuntil, or a bot step's
     // input) looks at every other frame.
