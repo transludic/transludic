@@ -316,9 +316,22 @@ pub fn CheckDlgButton(
     false // no such control (see GetDlgItem)
 }
 
+// provenance: wine-informed dlls/user32/dialog.c EndDialog (LGPL-2.1-or-later)
+/// Wine: dlls/user32/dialog.c EndDialog: FALSE for a window that isn't a dialog
+/// (DIALOG_get_info(hwnd, FALSE)); a dialog is hidden (SetWindowPos SWP_HIDEWINDOW), its owner
+/// enabled, and a WM_NULL posted to wake its loop. TRUE. (Modal dialogs aren't run here,
+/// DialogBoxParam answers for them, so there is no loop to end and the result isn't kept.)
 #[win32_derive::dllexport]
-pub fn EndDialog(_ctx: &mut Context, _hDlg: HWND, _nResult: i32) -> bool {
-    // Modal dialogs aren't run (DialogBoxParamA), so there is no dialog loop to end.
+pub fn EndDialog(ctx: &mut Context, hDlg: HWND, _nResult: i32) -> bool {
+    if !super::wnd::is_dialog(ctx, hDlg.to_raw()) {
+        return false;
+    }
+    let owner = super::GetWindowLongA(ctx, hDlg, -8); // GWLP_HWNDPARENT
+    if owner != 0 {
+        super::EnableWindow(ctx, HWND::from_raw(owner), true);
+    }
+    super::ShowWindow(ctx, hDlg, 0); // SW_HIDE
+    super::PostMessageA(ctx, hDlg, 0, 0, 0); // WM_NULL
     true
 }
 

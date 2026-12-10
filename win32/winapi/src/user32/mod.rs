@@ -1,17 +1,25 @@
+mod cursor_file;
+#[cfg(test)]
+mod cursor_file_tests;
 mod dde;
 mod dialog;
+#[cfg(test)]
+mod dialog_wine_tests;
 mod display;
 mod extra;
 mod input;
 mod legacy;
-mod msgbox_ex;
+mod menu;
+#[cfg(test)]
+mod menu_tests;
 mod message;
 mod misc;
+mod msgbox_ex;
 pub(crate) mod paint;
 mod rect;
-mod text;
 mod resource;
 pub(crate) mod script;
+mod text;
 mod window;
 #[cfg(test)]
 mod wine_tests;
@@ -28,12 +36,14 @@ pub use display::*;
 pub use extra::*;
 pub use input::*;
 pub use legacy::*;
+pub use cursor_file::*;
+pub use menu::*;
 pub use message::*;
 pub use misc::*;
 pub use msgbox_ex::*;
 pub use rect::*;
-pub use text::*;
 pub use resource::*;
+pub use text::*;
 pub use window::*;
 pub use wnd::*;
 

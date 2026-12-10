@@ -888,11 +888,6 @@ pub fn ClipCursor(_ctx: &mut Context, _lpRect: u32) -> bool {
 }
 
 #[win32_derive::dllexport]
-pub fn GetMenu(_ctx: &mut Context, _hWnd: HWND) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
 pub fn RegisterWindowMessageW(ctx: &mut Context, lpString: Ptr<u16>) -> u32 {
     let name = ctx.memory.read_wstr(lpString.addr).to_string_lossy();
     register_window_message(name)
@@ -1178,6 +1173,21 @@ pub fn FindWindowExW(
 /// A modeless dialog (CreateDialogParam) without its template's controls: a hidden "#32770"
 /// window whose messages go straight to the dialog procedure, which gets WM_INITDIALOG.
 /// Enough for splash screens; dialogs never become the host window.
+/// Whether `hwnd` is a dialog: one CreateDialogParam made, of the dialog class (#32770): Wine's
+/// DIALOG_get_info(hwnd, FALSE) finds its DIALOGINFO.
+pub(crate) fn is_dialog(ctx: &mut Context, hwnd: u32) -> bool {
+    let Some(atom) = find_class_registered(&Err("#32770".into())) else {
+        return false;
+    };
+    let _ = ctx;
+    state()
+        .windows
+        .borrow()
+        .windows
+        .get(&hwnd)
+        .is_some_and(|w| w.class == atom)
+}
+
 pub fn create_dialog(ctx: &mut Context, parent: u32, dlgproc: u32, param: u32) -> HWND {
     const WM_INITDIALOG: u32 = 0x0110;
     const WS_POPUP: u32 = 0x8000_0000;
