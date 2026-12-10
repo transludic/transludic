@@ -110,9 +110,9 @@ mod registry {
                     }
                 };
                 self.keys
-                    .entry(key.to_lowercase())
+                    .entry(super::fold(key))
                     .or_default()
-                    .insert(name.to_lowercase(), (ty, bytes));
+                    .insert(super::fold(name), (ty, bytes));
             }
         }
 
@@ -126,7 +126,7 @@ mod registry {
 
         fn value(&self, key: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
             let path = self.path(key)?;
-            let v = self.keys.get(&path)?.get(&name.to_lowercase()).cloned();
+            let v = self.keys.get(&path)?.get(&super::fold(name)).cloned();
             log::debug!("registry: {path}\\{name}: {}", v.is_some());
             v
         }
@@ -139,10 +139,10 @@ mod registry {
 
     fn root(h: HKEY) -> Option<&'static str> {
         Some(match h {
-            0x8000_0000 => "hkcr",
-            0x8000_0001 => "hkcu",
-            0x8000_0002 => "hklm",
-            0x8000_0003 => "hku",
+            0x8000_0000 => "HKCR",
+            0x8000_0001 => "HKCU",
+            0x8000_0002 => "HKLM",
+            0x8000_0003 => "HKU",
             _ => return None,
         })
     }
@@ -156,7 +156,7 @@ mod registry {
     pub fn open(parent: HKEY, sub: &str) -> Option<HKEY> {
         with(|r| {
             let base = r.path(parent)?;
-            let sub = sub.trim_matches('\\').to_lowercase();
+            let sub = super::fold(sub.trim_matches('\\'));
             let path = if sub.is_empty() {
                 base
             } else {
@@ -180,7 +180,7 @@ mod registry {
     pub fn create(parent: HKEY, sub: &str) -> Option<(HKEY, bool)> {
         with(|r| {
             let base = r.path(parent)?;
-            let sub = sub.trim_matches('\\').to_lowercase();
+            let sub = super::fold(sub.trim_matches('\\'));
             let path = if sub.is_empty() {
                 base
             } else {
@@ -203,7 +203,7 @@ mod registry {
             let Some(base) = r.path(parent) else {
                 return false;
             };
-            let sub = sub.trim_matches('\\').to_lowercase();
+            let sub = super::fold(sub.trim_matches('\\'));
             let path = format!("{base}\\{sub}");
             let prefix = format!("{path}\\");
             if r.keys.keys().any(|k| k.starts_with(&prefix)) {
@@ -221,7 +221,7 @@ mod registry {
             Some(
                 r.keys
                     .get_mut(&path)
-                    .is_some_and(|v| v.remove(&name.to_lowercase()).is_some()),
+                    .is_some_and(|v| v.remove(&super::fold(name)).is_some()),
             )
         })
     }
@@ -232,8 +232,10 @@ mod registry {
             let Some(path) = r.path(key) else {
                 return false;
             };
-            // Less than Windows does: nothing outlives the run.
+            // Less than Windows does: nothing outlives the run. Within the run the value reads
+            // back as on Windows, so a soft kind (strict runs go on: review of 7f4899d9).
             crate::faked::faked!(
+                kind: "differs",
                 "advapi32",
                 "RegSetValueEx: the value is kept in memory for the run, not saved (Wine's registry keeps it)"
             );
@@ -244,7 +246,7 @@ mod registry {
             r.keys
                 .entry(path)
                 .or_default()
-                .insert(name.to_lowercase(), (ty, data));
+                .insert(super::fold(name), (ty, data));
             true
         })
     }
@@ -274,11 +276,11 @@ mod registry {
                 "HKLM\\Software\\Game\tJunk\tdword\tlots\n",
                 "HKLM\\Software\\Game\tNeg\tdword\t-1\n",
             ));
-            let game = &r.keys["hklm\\software\\game"];
-            assert_eq!(game["dec"], (4, 42u32.to_le_bytes().to_vec()));
-            assert_eq!(game["hex"], (4, 0x1fu32.to_le_bytes().to_vec()));
-            assert!(!game.contains_key("junk"));
-            assert!(!game.contains_key("neg"));
+            let game = &r.keys["HKLM\\SOFTWARE\\GAME"];
+            assert_eq!(game["DEC"], (4, 42u32.to_le_bytes().to_vec()));
+            assert_eq!(game["HEX"], (4, 0x1fu32.to_le_bytes().to_vec()));
+            assert!(!game.contains_key("JUNK"));
+            assert!(!game.contains_key("NEG"));
             // HKEY_LOCAL_MACHINE itself.
             let text: Vec<u8> = "at the root\0"
                 .encode_utf16()
@@ -286,7 +288,7 @@ mod registry {
                 .collect();
             assert_eq!(r.value(0x8000_0002, "rootvalue"), Some((1, text)));
             assert_eq!(r.value(0x8000_0001, "rootvalue"), None); // HKCU
-            r.open.insert(7, "hklm\\software\\game".into());
+            r.open.insert(7, "HKLM\\SOFTWARE\\GAME".into());
             assert_eq!(r.value(7, "HEX"), Some((4, 0x1fu32.to_le_bytes().to_vec())));
         }
     }
@@ -384,12 +386,11 @@ pub fn RegCreateKeyExW(
     phkResult: HKEY,
     lpdwDisposition: u32, /* REG_CREATE_KEY_DISPOSITION */
 ) -> u32 /* WIN32_ERROR */ {
-    let sub = wide_arg(ctx, lpSubKey);
     create_key(
         ctx,
         "RegCreateKeyExW",
         hKey,
-        &sub,
+        (lpSubKey, wide_arg),
         _Reserved,
         phkResult,
         lpdwDisposition,
@@ -397,6 +398,25 @@ pub fn RegCreateKeyExW(
 }
 
 const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+/// A key or value name as Windows compares them: each UTF-16 unit upcased on its own
+/// (RtlUpcaseUnicodeChar: a simple, one-to-one mapping; no final-sigma context, "ß" stays
+/// itself, characters outside the BMP are unchanged), so names equal under it are one name.
+// Wine: dlls/ntdll/rtlstr.c RtlUpcaseUnicodeChar (server/registry.c compares names upcased)
+fn fold(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if u32::from(c) > 0xffff {
+                return c;
+            }
+            let mut up = c.to_uppercase();
+            match (up.next(), up.next()) {
+                (Some(u), None) if u32::from(u) <= 0xffff => u,
+                _ => c,
+            }
+        })
+        .collect()
+}
 
 /// An A function's key or value name through the ANSI code page (Windows-1252), as Wine's
 /// RtlAnsiStringToUnicodeString converts it (so "\x80" and a W "\u{20ac}" are one name); empty
@@ -417,12 +437,22 @@ fn ansi_arg(ctx: &Context, addr: u32) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// A W function's key or value name; empty for NULL.
+/// A W function's key or value name; empty for NULL or where guest memory ends (read unit by
+/// unit, bounds-checked like `ansi_arg`: a bad pointer never panics the host).
 fn wide_arg(ctx: &Context, addr: u32) -> String {
-    if addr == 0 {
-        return String::new();
+    let mut units = Vec::new();
+    let mut at = addr;
+    while addr != 0
+        && let Some(u) = crate::guest::bytes(&ctx.memory, at, 2)
+            .and_then(|s| Some(u16::from_le_bytes([*s.first()?, *s.get(1)?])))
+    {
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+        at = at.wrapping_add(2);
     }
-    ctx.memory.read_wstr(addr).to_string_lossy()
+    String::from_utf16_lossy(&units)
 }
 
 /// ANSI (Windows-1252) text as the UTF-16LE bytes the registry keeps (RtlMultiByteToUnicodeN).
@@ -434,7 +464,7 @@ fn ansi_to_wide(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Stored UTF-16LE text as ANSI bytes (RtlUnicodeToMultiByteN: a character Windows-1252 lacks is
-/// '?'; an odd last byte is no character).
+/// its best fit ("\u{141}" as "L"), else '?'; an odd last byte is no character).
 fn wide_to_ansi(bytes: &[u8]) -> Vec<u8> {
     bytes
         .chunks_exact(2)
@@ -444,7 +474,7 @@ fn wide_to_ansi(bytes: &[u8]) -> Vec<u8> {
                 c.get(1).copied().unwrap_or(0),
             ])
         })
-        .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .map(crate::kernel32::unicode_to_cp1252_best_fit)
         .collect()
 }
 
@@ -908,26 +938,27 @@ pub fn RegCreateKeyExA(
     phkResult: u32,
     lpdwDisposition: u32,
 ) -> u32 /* WIN32_ERROR */ {
-    let sub = ansi_arg(ctx, lpSubKey);
     create_key(
         ctx,
         "RegCreateKeyExA",
         hKey,
-        &sub,
+        (lpSubKey, ansi_arg),
         _Reserved,
         phkResult,
         lpdwDisposition,
     )
 }
 
-/// RegCreateKeyEx(A/W) once the subkey's name is read. Wine checks the result pointer (NULL:
-/// ERROR_BADKEY) and Reserved (not 0: ERROR_INVALID_PARAMETER) before the key.
+/// RegCreateKeyEx(A/W); `sub` is the subkey name's address and its reader, used only after
+/// the checks. Wine checks the result pointer (NULL: ERROR_BADKEY) and Reserved (not 0:
+/// ERROR_INVALID_PARAMETER) before the key, and NtCreateKey clears *key before the handle's
+/// check (an invalid one leaves it NULL).
 // Wine: dlls/kernelbase/registry.c RegCreateKeyExW/RegCreateKeyExA
 fn create_key(
     ctx: &mut Context,
     call: &str,
     hKey: HKEY,
-    sub: &str,
+    sub: (u32, fn(&Context, u32) -> String),
     reserved: u32,
     phkResult: u32,
     lpdwDisposition: u32,
@@ -938,14 +969,15 @@ fn create_key(
     if reserved != 0 {
         return 87; // ERROR_INVALID_PARAMETER
     }
-    if !registry::valid(hKey) {
-        return 6; // ERROR_INVALID_HANDLE
-    }
     // NtCreateKey clears *key first (a pointer it can't write faults).
     if !store_key(ctx, call, phkResult, 0) {
         return crate::guest::ERROR_NOACCESS;
     }
-    let Some((h, existed)) = registry::create(hKey, sub) else {
+    if !registry::valid(hKey) {
+        return 6; // ERROR_INVALID_HANDLE
+    }
+    let sub = (sub.1)(ctx, sub.0);
+    let Some((h, existed)) = registry::create(hKey, &sub) else {
         return 6; // ERROR_INVALID_HANDLE
     };
     store_key(ctx, call, phkResult, h);
