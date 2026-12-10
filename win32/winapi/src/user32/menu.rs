@@ -504,14 +504,13 @@ pub fn GetMenuState(_ctx: &mut Context, hMenu: HMENU, uId: u32, uFlags: u32) -> 
     .unwrap_or(u32::MAX)
 }
 
-/// MF_USECHECKBITMAPS: the item's check marks are its own bitmaps.
-const MF_USECHECKBITMAPS: u32 = 0x200;
 const ERROR_MENU_ITEM_NOT_FOUND: u32 = 1456;
 
 /// Wine: dlls/user32/menu.c SetMenuItemBitmaps: no such item fails (win32u/menu.c
-/// get_menu_item_info: ERROR_MENU_ITEM_NOT_FOUND); otherwise MF_USECHECKBITMAPS is set when either
-/// bitmap is given and cleared when neither is, and TRUE. The bitmaps themselves aren't kept
-/// (faked: menus aren't drawn here, so nothing would show them).
+/// get_menu_item_info: ERROR_MENU_ITEM_NOT_FOUND); otherwise TRUE. Its MF_USECHECKBITMAPS
+/// (0x200, the same bit as MFT_RADIOCHECK) is masked off by set_menu_item_info's
+/// MENUITEMINFO_STATE_MASK, so the item's state is unchanged. The bitmaps themselves aren't
+/// kept (faked: menus aren't drawn here, so nothing would show them).
 #[win32_derive::dllexport]
 pub fn SetMenuItemBitmaps(
     _ctx: &mut Context,
@@ -521,45 +520,46 @@ pub fn SetMenuItemBitmaps(
     hBitmapUnchecked: u32,
     hBitmapChecked: u32,
 ) -> bool {
-    let set = with_menus(|m| {
-        let at = find_item(m, hMenu, uPosition, uFlags, 0)?;
-        let item = item_mut(m, at)?;
-        if hBitmapUnchecked != 0 || hBitmapChecked != 0 {
-            item.f_state |= MF_USECHECKBITMAPS;
-        } else {
-            item.f_state &= !MF_USECHECKBITMAPS;
-        }
-        Some(())
-    });
-    if set.is_none() {
+    if with_menus(|m| find_item(m, hMenu, uPosition, uFlags, 0)).is_none() {
         crate::kernel32::set_last_error(ERROR_MENU_ITEM_NOT_FOUND);
         return false;
     }
-    crate::faked::faked!(
-        "user32",
-        "SetMenuItemBitmaps: the check-mark bitmaps aren't kept (menus aren't drawn)"
-    );
+    if hBitmapUnchecked != 0 || hBitmapChecked != 0 {
+        crate::faked::faked!(
+            "user32",
+            "SetMenuItemBitmaps: the check-mark bitmaps aren't kept (menus aren't drawn)"
+        );
+    }
     true
 }
 
 const TPM_NONOTIFY: u32 = 0x80;
+const TPM_RETURNCMD: u32 = 0x100;
+const WM_SETCURSOR: u32 = 0x0020;
 const WM_INITMENU: u32 = 0x0116;
 const WM_INITMENUPOPUP: u32 = 0x0117;
-const WM_SETCURSOR: u32 = 0x0020;
+const WM_MENUSELECT: u32 = 0x011f;
+const WM_UNINITMENUPOPUP: u32 = 0x0125;
 const WM_ENTERMENULOOP: u32 = 0x0211;
 const WM_EXITMENULOOP: u32 = 0x0212;
-const WM_UNINITMENUPOPUP: u32 = 0x0125;
 const HTCAPTION: u32 = 2;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 
-/// Wine: dlls/win32u/menu.c NtUserTrackPopupMenuEx. A handle that isn't a menu fails
-/// (ERROR_INVALID_MENU_HANDLE) and so does an owner that isn't a window (init_popup:
-/// ERROR_INVALID_WINDOW_HANDLE), with no messages. Otherwise the owner gets init_tracking's
-/// WM_ENTERMENULOOP, WM_SETCURSOR and WM_INITMENU, then WM_INITMENUPOPUP, and exit_tracking's
-/// WM_EXITMENULOOP and WM_UNINITMENUPOPUP (TPM_NONOTIFY leaves out all but WM_SETCURSOR and
-/// WM_EXITMENULOOP); the last error is cleared and the result is 0. Faked: the popup isn't
-/// shown or tracked, so it ends at once as if the user dismissed it (no command, no
-/// WM_MENUSELECT); a popup already showing (ERROR_POPUP_ALREADY_ACTIVE) can't happen here.
+/// Wine: dlls/win32u/menu.c NtUserTrackPopupMenuEx, with the popup dismissed at once:
+/// - A handle that isn't a menu fails (ERROR_INVALID_MENU_HANDLE), and so does an owner that
+///   isn't a window (init_popup: ERROR_INVALID_WINDOW_HANDLE). Neither sends a message.
+/// - init_tracking sends WM_ENTERMENULOOP(TRUE), WM_SETCURSOR(owner, HTCAPTION) and
+///   WM_INITMENU, then WM_INITMENUPOPUP.
+/// - track_menu's end for a dismissed popup sends WM_UNINITMENUPOPUP (its menu window is gone,
+///   so NtUserTrackPopupMenuEx's own WM_UNINITMENUPOPUP doesn't fire) and then
+///   WM_MENUSELECT(MAKEWPARAM(0, 0xffff), 0). It clears the last error and returns TRUE, or the
+///   command (0) under TPM_RETURNCMD.
+/// - exit_tracking sends WM_EXITMENULOOP(TRUE).
+///
+/// TPM_NONOTIFY leaves out WM_ENTERMENULOOP, WM_INITMENU, WM_INITMENUPOPUP and
+/// WM_UNINITMENUPOPUP. Faked: the popup isn't shown or tracked, so the user can never pick an
+/// item, and there is no ERROR_POPUP_ALREADY_ACTIVE. The fake is kind "differs", which strict
+/// mode accepts, since every call takes this path.
 pub(crate) fn track_popup_menu(ctx: &mut Context, hmenu: u32, flags: u32, hwnd: u32) -> u32 {
     if !is_menu(hmenu) {
         crate::kernel32::set_last_error(ERROR_INVALID_MENU_HANDLE);
@@ -570,7 +570,8 @@ pub(crate) fn track_popup_menu(ctx: &mut Context, hmenu: u32, flags: u32, hwnd: 
         return 0;
     }
     let notify = flags & TPM_NONOTIFY == 0;
-    let send = super::wnd::send_message;
+    // send_to_window: the legacy host window has no WndInfo but gets messages too.
+    let send = super::wnd::send_to_window;
     if notify {
         send(ctx, hwnd, WM_ENTERMENULOOP, 1, 0);
     }
@@ -580,16 +581,20 @@ pub(crate) fn track_popup_menu(ctx: &mut Context, hmenu: u32, flags: u32, hwnd: 
         send(ctx, hwnd, WM_INITMENUPOPUP, hmenu, 0);
     }
     crate::faked::faked!(
+        kind: "differs",
         "user32",
-        "TrackPopupMenu: the menu isn't shown; it ends at once as if dismissed (0)"
+        "TrackPopupMenu: the menu isn't shown; it is dismissed at once (no command)"
     );
-    send(ctx, hwnd, WM_EXITMENULOOP, 1, 0);
-    if notify {
-        // MAKELPARAM(0, IS_SYSTEM_MENU): a popup made here is never the system menu.
-        send(ctx, hwnd, WM_UNINITMENUPOPUP, hmenu, 0);
+    if is_menu(hmenu) && super::wnd::is_window(hwnd) {
+        if notify {
+            // MAKELPARAM(0, IS_SYSTEM_MENU): a popup is never the system menu.
+            send(ctx, hwnd, WM_UNINITMENUPOPUP, hmenu, 0);
+        }
+        send(ctx, hwnd, WM_MENUSELECT, 0xffff_0000, 0);
     }
+    send(ctx, hwnd, WM_EXITMENULOOP, 1, 0);
     crate::kernel32::set_last_error(0);
-    0
+    u32::from(flags & TPM_RETURNCMD == 0)
 }
 
 /// Wine: dlls/win32u/menu.c get_sub_menu: the popup at a position, else 0.

@@ -1,6 +1,6 @@
 //! TrackPopupMenu and SetMenuItemBitmaps. Expected values come from Wine's test
 //! (dlls/user32/tests/menu.c test_menu_trackpopupmenu) and implementation
-//! (dlls/win32u/menu.c NtUserTrackPopupMenuEx, init_tracking, exit_tracking;
+//! (dlls/win32u/menu.c NtUserTrackPopupMenuEx, init_tracking, track_menu's end, exit_tracking;
 //! dlls/user32/menu.c SetMenuItemBitmaps), never from this implementation's output.
 
 use std::cell::RefCell;
@@ -17,7 +17,7 @@ use crate::{
 
 const STR: u32 = 0x1_0000;
 const MF_BYPOSITION: u32 = 0x400;
-const MF_USECHECKBITMAPS: u32 = 0x200;
+const MF_CHECKED: u32 = 0x8;
 const TPM_RETURNCMD: u32 = 0x100;
 const TPM_NONOTIFY: u32 = 0x80;
 
@@ -34,8 +34,10 @@ fn cstr(ctx: &mut Context, at: u32, s: &str) -> u32 {
     at
 }
 
-/// A window of a class whose procedure is CALLBACK_4, logging (msg, wParam, lParam).
-fn window(ctx: &mut Context) -> (HWND, Rc<RefCell<Vec<(u32, u32, u32)>>>) {
+type Log = Rc<RefCell<Vec<(u32, u32, u32, u32)>>>;
+
+/// A class whose procedure is CALLBACK_4, logging (hwnd, msg, wParam, lParam).
+fn class(ctx: &mut Context) -> (u32, Log) {
     let name = cstr(ctx, STR, "TrackClass");
     let wcx = STR + 0x100;
     ctx.memory.write::<[u32; 12]>(
@@ -43,15 +45,21 @@ fn window(ctx: &mut Context) -> (HWND, Rc<RefCell<Vec<(u32, u32, u32)>>>) {
         [48, 0, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 0, 0, name, 0],
     );
     assert_ne!(RegisterClassExA(ctx, wcx), 0);
-    let log = Rc::new(RefCell::new(Vec::new()));
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
     let l = log.clone();
     ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
-            l.borrow_mut().push((a[1], a[2], a[3]));
+            l.borrow_mut().push((a[0], a[1], a[2], a[3]));
             // TRUE to WM_NCCREATE so the window is made; 0 otherwise.
             ctx.cpu.regs.eax = u32::from(a[1] == 0x0081);
         }))
     });
+    (name, log)
+}
+
+/// A window of that class.
+fn window(ctx: &mut Context) -> (HWND, Log) {
+    let (name, log) = class(ctx);
     let hwnd = CreateWindowExA(
         ctx,
         0,
@@ -72,6 +80,22 @@ fn window(ctx: &mut Context) -> (HWND, Rc<RefCell<Vec<(u32, u32, u32)>>>) {
     (hwnd, log)
 }
 
+/// The owner's messages for a popup dismissed at once (win32u/menu.c): init_tracking's
+/// WM_ENTERMENULOOP(TRUE), WM_SETCURSOR(owner, HTCAPTION) and WM_INITMENU; WM_INITMENUPOPUP;
+/// track_menu's end: WM_UNINITMENUPOPUP, WM_MENUSELECT(MAKEWPARAM(0, 0xffff), 0); exit_tracking's
+/// WM_EXITMENULOOP(TRUE).
+fn dismissed(hwnd: u32, menu: u32) -> Vec<(u32, u32, u32, u32)> {
+    vec![
+        (hwnd, 0x0211, 1, 0),
+        (hwnd, 0x0020, hwnd, 2),
+        (hwnd, 0x0116, menu, 0),
+        (hwnd, 0x0117, menu, 0),
+        (hwnd, 0x0125, menu, 0),
+        (hwnd, 0x011f, 0xffff_0000, 0),
+        (hwnd, 0x0212, 1, 0),
+    ]
+}
+
 /// test_menu_trackpopupmenu: a NULL menu and a window handle as the menu fail with
 /// ERROR_INVALID_MENU_HANDLE, a NULL owner with ERROR_INVALID_WINDOW_HANDLE, all with no
 /// WM_INITMENUPOPUP/WM_ENTERMENULOOP/WM_INITMENU; a good call returns 0 (dismissed), clears
@@ -88,9 +112,7 @@ fn track_popup_menu_errors_and_notifications() {
             let ctx = &mut ctx;
             let (hwnd, log) = window(ctx);
             let menu = CreatePopupMenu(ctx);
-            let msgs = |log: &Rc<RefCell<Vec<(u32, u32, u32)>>>| {
-                log.borrow().iter().map(|m| m.0).collect::<Vec<_>>()
-            };
+            let msgs = |log: &Log| log.borrow().iter().map(|m| m.1).collect::<Vec<_>>();
             for bad in [0, hwnd.to_raw()] {
                 set_last_error(0xdead_beef);
                 assert_eq!(
@@ -120,25 +142,18 @@ fn track_popup_menu_errors_and_notifications() {
                     0
                 );
                 assert_eq!(last_error(), 0);
-                // init_tracking, WM_INITMENUPOPUP, exit_tracking (win32u/menu.c).
-                assert_eq!(
-                    *log.borrow(),
-                    vec![
-                        (0x0211, 1, 0),
-                        (0x0020, hwnd.to_raw(), 2),
-                        (0x0116, menu, 0),
-                        (0x0117, menu, 0),
-                        (0x0212, 1, 0),
-                        (0x0125, menu, 0),
-                    ]
-                );
+                assert_eq!(*log.borrow(), dismissed(hwnd.to_raw(), menu));
             }
+            // Without TPM_RETURNCMD, track_menu's end returns TRUE.
+            log.borrow_mut().clear();
+            assert_eq!(TrackPopupMenu(ctx, menu, 0, 100, 100, 0, hwnd, 0), 1);
+            assert_eq!(*log.borrow(), dismissed(hwnd.to_raw(), menu));
         },
     );
 }
 
-/// NtUserTrackPopupMenuEx with TPM_NONOTIFY: only WM_SETCURSOR (init_tracking) and
-/// WM_EXITMENULOOP (exit_tracking) reach the owner.
+/// NtUserTrackPopupMenuEx with TPM_NONOTIFY: only WM_SETCURSOR (init_tracking), WM_MENUSELECT
+/// (track_menu's end) and WM_EXITMENULOOP (exit_tracking) reach the owner.
 #[test]
 fn track_popup_menu_no_notify() {
     in_own_process(
@@ -147,19 +162,48 @@ fn track_popup_menu_no_notify() {
             let mut ctx = context();
             let ctx = &mut ctx;
             let (hwnd, log) = window(ctx);
+            let h = hwnd.to_raw();
             let menu = CreatePopupMenu(ctx);
-            assert_eq!(TrackPopupMenu(ctx, menu, TPM_NONOTIFY, 0, 0, 0, hwnd, 0), 0);
+            assert_eq!(
+                TrackPopupMenu(ctx, menu, TPM_NONOTIFY | TPM_RETURNCMD, 0, 0, 0, hwnd, 0),
+                0
+            );
             assert_eq!(
                 *log.borrow(),
-                vec![(0x0020, hwnd.to_raw(), 2), (0x0212, 1, 0)]
+                vec![
+                    (h, 0x0020, h, 2),
+                    (h, 0x011f, 0xffff_0000, 0),
+                    (h, 0x0212, 1, 0)
+                ]
             );
         },
     );
 }
 
+/// The legacy host window (no WndInfo) is a window to TrackPopupMenu, and its class
+/// procedure gets the owner's messages, as DispatchMessage reaches it.
+#[test]
+fn track_popup_menu_host_window_owner() {
+    in_own_process(
+        concat!(module_path!(), "::track_popup_menu_host_window_owner"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let (_, log) = class(ctx);
+            let host = HWND::from_raw(1);
+            crate::user32::state().create_host_window(host, "track", 0, 0, 64, 64);
+            let menu = CreatePopupMenu(ctx);
+            log.borrow_mut().clear();
+            assert_eq!(TrackPopupMenu(ctx, menu, 0, 0, 0, 0, host, 0), 1);
+            assert_eq!(*log.borrow(), dismissed(1, menu));
+        },
+    );
+}
+
 /// dlls/user32/menu.c SetMenuItemBitmaps: no such item fails (get_menu_item_info:
-/// ERROR_MENU_ITEM_NOT_FOUND); a bitmap sets MF_USECHECKBITMAPS in the item's state
-/// (GetMenuState shows it), none clears it.
+/// ERROR_MENU_ITEM_NOT_FOUND). Otherwise TRUE. The MF_USECHECKBITMAPS it adds is masked off
+/// by set_menu_item_info's MENUITEMINFO_STATE_MASK (menu.c), so the item's state, checked
+/// here, is unchanged.
 #[test]
 fn set_menu_item_bitmaps() {
     in_own_process(concat!(module_path!(), "::set_menu_item_bitmaps"), || {
@@ -167,24 +211,22 @@ fn set_menu_item_bitmaps() {
         let ctx = &mut ctx;
         let menu = CreatePopupMenu(ctx);
         let text = cstr(ctx, STR, "item");
-        assert!(AppendMenuA(ctx, menu, 0, 7, text));
+        assert!(AppendMenuA(ctx, menu, MF_CHECKED, 7, text));
         set_last_error(0);
         assert!(!SetMenuItemBitmaps(ctx, menu, 8, 0, 0x1234, 0));
         assert_eq!(last_error(), 1456);
+        set_last_error(0);
         assert!(!SetMenuItemBitmaps(ctx, menu, 1, MF_BYPOSITION, 0x1234, 0));
+        assert_eq!(last_error(), 1456);
         assert!(!SetMenuItemBitmaps(ctx, 0x77, 0, MF_BYPOSITION, 0x1234, 0));
 
+        let before = GetMenuState(ctx, menu, 7, 0);
+        assert_eq!(before, MF_CHECKED);
         assert!(SetMenuItemBitmaps(ctx, menu, 7, 0, 0x1234, 0));
-        assert_eq!(
-            GetMenuState(ctx, menu, 7, 0) & MF_USECHECKBITMAPS,
-            MF_USECHECKBITMAPS
-        );
+        assert_eq!(GetMenuState(ctx, menu, 7, 0), before);
         assert!(SetMenuItemBitmaps(ctx, menu, 0, MF_BYPOSITION, 0, 0x5678));
-        assert_eq!(
-            GetMenuState(ctx, menu, 7, 0) & MF_USECHECKBITMAPS,
-            MF_USECHECKBITMAPS
-        );
+        assert_eq!(GetMenuState(ctx, menu, 7, 0), before);
         assert!(SetMenuItemBitmaps(ctx, menu, 7, 0, 0, 0));
-        assert_eq!(GetMenuState(ctx, menu, 7, 0) & MF_USECHECKBITMAPS, 0);
+        assert_eq!(GetMenuState(ctx, menu, 7, 0), before);
     });
 }
