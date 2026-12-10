@@ -320,3 +320,33 @@ fn files_made_in_overlay_directories_get_real_parents() {
         },
     );
 }
+
+// provenance: clean (expected behaviour: WritePrivateProfileString changes the file it names)
+/// WritePrivateProfileStringA to a profile the overlay supplies: a real copy gets the change,
+/// the overlay's copy is unchanged.
+#[test]
+fn writing_an_overlay_profile_copies_it_up() {
+    in_own_process(
+        concat!(module_path!(), "::writing_an_overlay_profile_copies_it_up"),
+        || {
+            let root = tree("ini", &[], &[("game.ini", b"[S]\r\na=1\r\n")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2000, b"S\0");
+            put_a(&mut ctx, 0x2100, b"b\0");
+            put_a(&mut ctx, 0x2200, b"2\0");
+            put_a(&mut ctx, 0x2300, b".\\Save\\game.ini\0");
+            assert!(WritePrivateProfileStringA(
+                &mut ctx, 0x2000, 0x2100, 0x2200, 0x2300
+            ));
+            assert_eq!(
+                std::fs::read(root.join("ov/Save/game.ini")).unwrap(),
+                b"[S]\r\na=1\r\n"
+            );
+            assert_eq!(
+                guest_bytes("Save\\game.ini").unwrap(),
+                b"[S]\r\na=1\r\nb=2\r\n"
+            );
+        },
+    );
+}
