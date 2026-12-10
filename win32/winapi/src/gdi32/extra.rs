@@ -67,9 +67,9 @@ fn set_initial_bits(ctx: &mut Context, dst: u32, w: u32, h: u32, bpp: u32, bits:
         );
         return;
     }
-    let bytes_pp = (bpp / 8) as usize;
+    let bytes_pp: usize = if bpp == 24 { 3 } else { 4 };
     // Wine: get_bitmap_stride, ((width * bpp + 15) >> 3) & ~1.
-    let stride = (w as usize * bpp as usize + 15) / 8 & !1;
+    let stride = ((w as usize).saturating_mul(bpp as usize).saturating_add(15) >> 3) & !1;
     let Some(src) = stride
         .checked_mul(h as usize)
         .and_then(|n| crate::guest::bytes(&ctx.memory, bits, n))
@@ -77,9 +77,11 @@ fn set_initial_bits(ctx: &mut Context, dst: u32, w: u32, h: u32, bpp: u32, bits:
     else {
         return crate::guest::bad_pointer("CreateBitmap", bits);
     };
-    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-    for row in src.chunks_exact(stride) {
-        for px in row.chunks_exact(bytes_pp).take(w as usize) {
+    let mut out = Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(4));
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let at = y.saturating_mul(stride).saturating_add(x.saturating_mul(bytes_pp));
+            let px = src.get(at..at.saturating_add(bytes_pp)).unwrap_or_default();
             if let [b, g, r, rest @ ..] = px {
                 out.extend_from_slice(&[*r, *g, *b, rest.first().copied().unwrap_or(0)]);
             }
