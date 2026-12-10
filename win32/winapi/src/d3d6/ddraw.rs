@@ -298,8 +298,11 @@ pub mod IDirectDraw {
         match create_surface(ctx, surface_desc) {
             Ok(s) => {
                 // Wine: dlls/ddraw/ddraw.c ddraw1_CreateSurface (ddraw_surface_create version 1).
-                if let Some(x) = lock().surfaces.get_mut(&s) {
-                    x.v1 = true;
+                // The chain's buffers and mip levels made with it are version 1 too.
+                for (k, x) in lock().surfaces.iter_mut() {
+                    if *k == s || x.root == s {
+                        x.v1 = true;
+                    }
                 }
                 note_iface(s, IFACE_V1);
                 out_ptr(ctx, surface, s);
@@ -1166,8 +1169,9 @@ pub mod IDirectDrawSurface4 {
             return DDERR_CANNOTDETACHSURFACE;
         }
         // What CreateSurface made with another surface (a chain's back buffers, mip levels)
-        // and a chain's front stay: DDERR_CANNOTDETACHSURFACE.
-        if x.root != 0 || x.back_count > 0 || x.caps & DDSCAPS_FRONTBUFFER != 0 {
+        // and a chain's front (back_count) stay: DDERR_CANNOTDETACHSURFACE. A plain primary
+        // (FRONTBUFFER here without FLIP) detaches, as in Wine.
+        if x.root != 0 || x.back_count > 0 {
             return DDERR_CANNOTDETACHSURFACE;
         }
         {

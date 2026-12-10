@@ -1154,6 +1154,11 @@ fn free_surface(ctx: &mut Context, this: u32) {
     let mut gone = vec![this];
     gone.extend(&owned_keys);
     gone.extend(&children);
+    // No surface left holds them attached: their addresses may be reused by a new surface, which
+    // must not read as attached somewhere (AddAttachedSurface's check).
+    for x in lock().surfaces.values_mut() {
+        x.attached.retain(|a| !gone.contains(a));
+    }
     // A DC still out on a freed surface goes with it.
     let stale: Vec<u32> = {
         let mut dcs = surface_dcs();

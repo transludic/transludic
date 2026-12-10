@@ -207,23 +207,34 @@ fn flip_moves_locked_pixels() {
     );
 }
 
-/// Wine's ddraw4.c test_surface_attachment (8780-8830): offscreen plain surfaces of the same
-/// size attach to each other with IDirectDrawSurface4 (caps unchanged: no flipping chain);
-/// the reverse attach while attached is DDERR_SURFACEALREADYATTACHED; the reverse detach
-/// DDERR_CANNOTDETACHSURFACE; another size DDERR_CANNOTATTACHSURFACE.
+/// Wine's ddraw4.c test_surface_attachment (8772-8830): a primary and offscreen plain surfaces
+/// of the screen's size attach to each other with IDirectDrawSurface4 (caps unchanged: no
+/// flipping chain); the reverse attach while attached is DDERR_SURFACEALREADYATTACHED; the
+/// reverse detach DDERR_CANNOTDETACHSURFACE; another size DDERR_CANNOTATTACHSURFACE.
 #[test]
 fn v4_attach_is_plain() {
     in_own_process(concat!(module_path!(), "::v4_attach_is_plain"), || {
         let mut ctx = setup();
         let ctx = &mut ctx;
-        let s1 = create(ctx, DDSCAPS_OFFSCREENPLAIN, None);
-        let s2 = create(ctx, DDSCAPS_OFFSCREENPLAIN, None);
-        let s3 = create(ctx, DDSCAPS_OFFSCREENPLAIN, None);
-        let s4 = create_sized(ctx, DDSCAPS_OFFSCREENPLAIN, None, 128);
+        ctx.memory[DESC..][..108].fill(0);
+        ctx.memory.write::<[u32; 2]>(DESC, [108, DDSD_CAPS]);
+        ctx.memory.write::<u32>(DESC + 104, DDSCAPS_PRIMARYSURFACE);
+        let s1 = create_surface(ctx, DESC).expect("the primary");
+        let (w, h) = surf(s1).map_or((0, 0), |x| (x.width, x.height));
+        assert_eq!(w, h.max(w), "a primary of the screen's size");
+        let sized = |ctx: &mut Context, w: u32, h: u32| {
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory
+                .write::<[u32; 4]>(DESC, [108, DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT, h, w]);
+            ctx.memory.write::<u32>(DESC + 104, DDSCAPS_OFFSCREENPLAIN);
+            create_surface(ctx, DESC).expect("CreateSurface")
+        };
+        let s2 = sized(ctx, w, h);
+        let s3 = sized(ctx, w, h);
+        let s4 = sized(ctx, 128, 128 + h);
         let caps = [s1, s2].map(|s| surf(s).map_or(0, |x| x.caps));
         assert_eq!(IDirectDrawSurface4::AddAttachedSurface(ctx, s1, s2), DD_OK);
         assert_eq!(caps, [s1, s2].map(|s| surf(s).map_or(0, |x| x.caps)));
-        assert_eq!(IDirectDrawSurface4::Flip(ctx, s1, 0, 0), DDERR_NOTFLIPPABLE);
         assert_eq!(
             IDirectDrawSurface4::AddAttachedSurface(ctx, s2, s1),
             DDERR_SURFACEALREADYATTACHED
@@ -250,6 +261,86 @@ fn v4_attach_is_plain() {
             IDirectDrawSurface4::AddAttachedSurface(ctx, s1, s4),
             DDERR_CANNOTATTACHSURFACE
         );
+        assert_eq!(
+            IDirectDrawSurface4::AddAttachedSurface(ctx, s4, s1),
+            DDERR_CANNOTATTACHSURFACE
+        );
+    });
+}
+
+/// A freed surface leaves no other surface's attachment list: a new surface at its address
+/// (a Z buffer over-released, then made again on a restore) attaches (review round 3).
+#[test]
+fn freed_surface_leaves_attachment_lists() {
+    in_own_process(
+        concat!(module_path!(), "::freed_surface_leaves_attachment_lists"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let (front, back) = chain(ctx);
+            let other = create(ctx, DDSCAPS_OFFSCREENPLAIN, None);
+            assert_eq!(
+                IDirectDrawSurface4::AddAttachedSurface(ctx, back, other),
+                DD_OK
+            );
+            // Over-released: the program's reference and the attachment's.
+            surface_release(ctx, other);
+            surface_release(ctx, other);
+            assert!(surf(other).is_none());
+            for s in [front, back] {
+                assert!(
+                    surf(s).is_some_and(|x| !x.attached.contains(&other)),
+                    "{s:#x} no longer lists it"
+                );
+            }
+        },
+    );
+}
+
+/// IDirectDraw's chains are version 1 throughout: a plain v1 surface attached to the chain's
+/// back buffer reaches the logged refusal, not an unlogged DDERR_CANNOTATTACHSURFACE.
+#[test]
+fn v1_chain_members_are_v1() {
+    in_own_process(concat!(module_path!(), "::v1_chain_members_are_v1"), || {
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        ctx.memory[DESC..][..108].fill(0);
+        ctx.memory.write::<[u32; 4]>(
+            DESC,
+            [
+                108,
+                DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_BACKBUFFERCOUNT,
+                64,
+                64,
+            ],
+        );
+        ctx.memory.write::<u32>(DESC + 20, 1);
+        ctx.memory.write::<u32>(
+            DESC + 104,
+            DDSCAPS_COMPLEX | DDSCAPS_FLIP | DDSCAPS_OFFSCREENPLAIN,
+        );
+        assert_eq!(IDirectDraw::CreateSurface(ctx, 0, DESC, OUT, 0), DD_OK);
+        let front = ctx.memory.read::<u32>(OUT);
+        ctx.memory.write::<u32>(CAPS, DDSCAPS_FLIP);
+        assert_eq!(
+            IDirectDrawSurface4::GetAttachedSurface(ctx, front, CAPS, OUT),
+            DD_OK
+        );
+        let back = ctx.memory.read::<u32>(OUT);
+        assert!(surf(back).is_some_and(|x| x.v1));
+        ctx.memory[DESC..][..108].fill(0);
+        ctx.memory
+            .write::<[u32; 4]>(DESC, [108, DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT, 64, 64]);
+        ctx.memory.write::<u32>(DESC + 104, DDSCAPS_OFFSCREENPLAIN);
+        assert_eq!(IDirectDraw::CreateSurface(ctx, 0, DESC, OUT, 0), DD_OK);
+        let plain = ctx.memory.read::<u32>(OUT);
+        let what = "IDirectDrawSurface::AddAttachedSurface of a plain surface (a flipping chain built by hand)";
+        let before = faked_count("d3d6", what);
+        assert_eq!(
+            IDirectDrawSurface4::AddAttachedSurface(ctx, back, plain),
+            DDERR_CANNOTATTACHSURFACE
+        );
+        assert_eq!(faked_count("d3d6", what) - before, 1);
     });
 }
 
