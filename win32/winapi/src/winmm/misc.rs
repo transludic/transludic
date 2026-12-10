@@ -59,10 +59,18 @@ pub fn auxGetVolume(_ctx: &mut Context, _uDeviceID: u32, _lpdwVolume: u32) -> u3
     MMSYSERR_INVALHANDLE
 }
 
-/// PlaySoundA: system sounds aren't played (id Tech 4 plays none it needs); reported as played.
+/// PlaySoundA: as PlaySoundW, no sound is played: stopping (NULL) succeeds, anything else FALSE,
+/// reported.
+// Wine: dlls/winmm/playsound.c PlaySoundA -> MULTIMEDIA_PlaySound
+// provenance: wine-informed dlls/winmm/playsound.c PlaySoundA
 #[win32_derive::dllexport]
-pub fn PlaySoundA(_ctx: &mut Context, _pszSound: u32, _hmod: HMODULE, _fdwSound: u32) -> bool {
-    true
+pub fn PlaySoundA(_ctx: &mut Context, pszSound: u32, _hmod: HMODULE, _fdwSound: u32) -> bool {
+    // As PlaySoundW (issue 0944: it reported success silently).
+    if pszSound == 0 {
+        return true;
+    }
+    crate::faked::faked!("winmm", "PlaySoundA: no sound played (FALSE)");
+    false
 }
 
 #[cfg(test)]
@@ -289,3 +297,7 @@ mod aux_mci_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "aux_tests.rs"]
+mod aux_tests;

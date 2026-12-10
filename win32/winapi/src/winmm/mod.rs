@@ -35,3 +35,7 @@ mod mmio_wine;
 pub use mmio_wine::*;
 mod nodev;
 pub use nodev::*;
+
+#[cfg(test)]
+#[path = "period_tests.rs"]
+mod period_tests;
