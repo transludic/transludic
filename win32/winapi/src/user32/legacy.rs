@@ -82,12 +82,23 @@ pub fn EqualRect(ctx: &mut Context, lprc1: Ptr<RECT>, lprc2: Ptr<RECT>) -> bool 
     }
 }
 
+/// A code page 1252 byte uppercased as Windows does: to UTF-16, LCMapStringW(LCMAP_UPPERCASE),
+/// back with '?' for a character 1252 lacks (Wine: dlls/kernelbase/string.c CharUpperBuffA;
+/// issue 1029: only ASCII was uppercased, "café" stayed "CAFé").
+fn upper_1252(c: u8) -> u8 {
+    let u = crate::kernel32::cp1252_to_unicode(c);
+    let up = crate::kernel32::uppercase_w(&[u]);
+    up.first()
+        .and_then(|&w| crate::kernel32::unicode_to_cp1252(w))
+        .unwrap_or(b'?')
+}
+
 /// CharUpperA: one character (high word zero) or a string in place.
 // Wine: dlls/kernelbase/string.c CharUpperA
 #[win32_derive::dllexport]
 pub fn CharUpperA(ctx: &mut Context, lpsz: u32) -> u32 {
     if lpsz >> 16 == 0 {
-        return (lpsz as u8).to_ascii_uppercase() as u32;
+        return upper_1252(lpsz as u8) as u32;
     }
     let mut p = lpsz;
     loop {
@@ -95,7 +106,7 @@ pub fn CharUpperA(ctx: &mut Context, lpsz: u32) -> u32 {
         if c == 0 {
             break;
         }
-        ctx.memory.write::<u8>(p, c.to_ascii_uppercase());
+        ctx.memory.write::<u8>(p, upper_1252(c));
         // A string running to the top of the address space ends there.
         let Some(next) = p.checked_add(1) else { break };
         p = next;
@@ -287,11 +298,15 @@ pub fn BringWindowToTop(ctx: &mut Context, hWnd: HWND) -> bool {
 
 #[win32_derive::dllexport]
 pub fn LockWindowUpdate(_ctx: &mut Context, _hWndLock: HWND) -> bool {
+    // (Issue 1031: unlogged.)
+    crate::faked::faked!("user32", "LockWindowUpdate: drawing isn't locked");
     true
 }
 
 #[win32_derive::dllexport]
 pub fn WindowFromPoint(_ctx: &mut Context, _x: i32, _y: i32) -> u32 {
+    // (Issue 1031: unlogged.)
+    crate::faked::faked!("user32", "WindowFromPoint: no window found (NULL)");
     0
 }
 

@@ -25,12 +25,22 @@ pub fn GetSystemMetrics(_ctx: &mut Context, nIndex: u32 /* SYSTEM_METRICS_INDEX 
             "GetSystemMetrics(SM_CXSCREEN/SM_CYSCREEN): the screen isn't the desktop window's size"
         );
     }
+    // The other metrics that follow the screen's size keep the table's offsets from 640x480
+    // (issue 1030: the virtual screen, maximized and max-track sizes stayed 640x480's, so SDL,
+    // clamping to the virtual screen, kept itself to 640x480).
+    let dx = (w as i32).wrapping_sub(640);
+    let dy = (h as i32).wrapping_sub(480);
+    let table = |i: u32| METRICS.get(i as usize).copied().unwrap_or(0);
     match nIndex {
         0 | 16 => w as i32, // SM_CXSCREEN, SM_CXFULLSCREEN
         1 | 17 => h as i32, // SM_CYSCREEN, SM_CYFULLSCREEN
+        // SM_CXMAXTRACK, SM_CXMAXIMIZED, SM_CXVIRTUALSCREEN
+        59 | 61 | 78 => table(nIndex).wrapping_add(dx),
+        // SM_CYMAXTRACK, SM_CYMAXIMIZED, SM_CYVIRTUALSCREEN
+        60 | 62 | 79 => table(nIndex).wrapping_add(dy),
         // An index past the table (SM_CMONITORS 80 is in it; SM_REMOTESESSION 0x1000 and
         // SM_SHUTTINGDOWN 0x2000 aren't) is one Windows 2000 doesn't know: 0, as there.
-        _ => METRICS.get(nIndex as usize).copied().unwrap_or(0),
+        _ => table(nIndex),
     }
 }
 
@@ -236,12 +246,12 @@ pub(crate) fn message_box_answer(ty: u32) -> u32 {
         .unwrap_or(IDOK)
 }
 
-/// No other program's windows exist, so a lookup by class or title (typically "is another copy
-/// of me, or a companion program, running?", before the program makes its own window) finds
-/// nothing.
+/// The program's own top-level window of that class and title (wnd.rs find_window). No other
+/// program's windows exist, so a lookup for one (typically "is another copy of me, or a
+/// companion program, running?", before the program makes its own window) finds nothing.
 #[win32_derive::dllexport]
-pub fn FindWindowA(_ctx: &mut Context, _lpClassName: u32, _lpWindowName: u32) -> HWND {
-    HWND::null()
+pub fn FindWindowA(ctx: &mut Context, lpClassName: u32, lpWindowName: u32) -> HWND {
+    super::find_window(ctx, 0, 0, lpClassName, lpWindowName, false)
 }
 
 #[win32_derive::dllexport]
@@ -870,6 +880,7 @@ pub fn SetSysColors(
 /// Window chrome isn't drawn here.
 #[win32_derive::dllexport]
 pub fn DrawFocusRect(_ctx: &mut Context, _hDC: u32, _lprc: u32) -> bool {
+    crate::faked::faked!("user32", "DrawFocusRect: nothing drawn"); // (issue 1031)
     true
 }
 

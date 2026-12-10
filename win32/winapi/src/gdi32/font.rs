@@ -501,6 +501,14 @@ struct AddedFace {
 
 static ADDED: Mutex<Vec<AddedFace>> = Mutex::new(Vec::new());
 
+/// A number for an added face's file key, never reused (issue 1012: the list's length was
+/// used, which repeats after RemoveFontResource, so a re-added file's key named the removed
+/// one's cached data).
+fn next_added_key() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn added() -> std::sync::MutexGuard<'static, Vec<AddedFace>> {
     ADDED
         .lock()
@@ -623,7 +631,8 @@ pub fn add_font_file(path: &str, data: Vec<u8>, private: bool) -> u32 {
             .any(|s| s.platform_id == ttf_parser::PlatformId::Windows && s.encoding_id == 0)
     });
     let mut list = added();
-    let file: &'static str = Box::leak(format!("<added {}>{path}", list.len()).into_boxed_str());
+    let file: &'static str =
+        Box::leak(format!("<added {}>{path}", next_added_key()).into_boxed_str());
     let face: &'static Face = Box::leak(Box::new(Face {
         family: Box::leak(family.into_boxed_str()),
         file,
@@ -702,7 +711,7 @@ fn add_fon_file(path: &str, data: &[u8], private: bool) -> u32 {
         let pitch = first.map_or(0, |s| s.pitch_and_family);
         let mut list = added();
         let file: &'static str =
-            Box::leak(format!("<added {}>{path}", list.len()).into_boxed_str());
+            Box::leak(format!("<added {}>{path}", next_added_key()).into_boxed_str());
         let face: &'static Face = Box::leak(Box::new(Face {
             family: Box::leak(name.into_boxed_str()),
             file,

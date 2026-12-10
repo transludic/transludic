@@ -22,14 +22,57 @@ pub fn SetParent(_ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HW
     HWND::from_raw(old)
 }
 
+/// Wine: dlls/user32/win.c EnumChildWindows (enum_windows over NtUserBuildHwndList's list of
+/// every descendant): the callback for each, depth first, until it returns FALSE; the result
+/// is the last callback's, FALSE with no children (issue 1031: TRUE without a callback).
 #[win32_derive::dllexport]
-pub fn EnumChildWindows(
-    _ctx: &mut Context,
-    _hWndParent: HWND,
-    _lpEnumFunc: u32,
-    _lParam: u32,
-) -> bool {
-    true
+pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lParam: u32) -> bool {
+    let parent = hWndParent.to_raw();
+    let parent = if parent == super::DESKTOP_HWND {
+        0
+    } else {
+        parent
+    };
+    // The descendants, each followed by its own (the list is made first: the callback may
+    // create or destroy windows).
+    let list = {
+        let ws = state().windows.borrow();
+        let children = |p: u32| -> Vec<u32> {
+            ws.windows
+                .iter()
+                .filter(|(_, w)| {
+                    if p == 0 {
+                        w.style & 0x4000_0000 == 0 // top-level (WS_CHILD clear)
+                    } else {
+                        w.style & 0x4000_0000 != 0 && w.parent == p
+                    }
+                })
+                .map(|(&h, _)| h)
+                .collect()
+        };
+        let mut out = Vec::new();
+        let mut stack: Vec<u32> = children(parent).into_iter().rev().collect();
+        while let Some(h) = stack.pop() {
+            if out.len() >= 0x1_0000 || out.contains(&h) {
+                break;
+            }
+            out.push(h);
+            stack.extend(children(h).into_iter().rev());
+        }
+        out
+    };
+    let mut ret = false;
+    for h in list {
+        if !super::wnd::is_window(h) {
+            continue;
+        }
+        let f = ctx.indirect32(lpEnumFunc);
+        ret = ctx.call_guest(f, &[h, lParam]) != 0;
+        if !ret {
+            break;
+        }
+    }
+    ret
 }
 
 #[win32_derive::dllexport]

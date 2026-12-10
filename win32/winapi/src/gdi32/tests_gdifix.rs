@@ -331,3 +331,26 @@ fn fon_re_add_counts_the_same() {
         },
     );
 }
+
+/// Issue 1015. Wine: dlls/win32u/painting.c NtGdiSetPixel (an unknown DC is CLR_INVALID) and
+/// dibdrv_SetPixel (the pixel set, the color returned, a point outside the bitmap left alone).
+#[test]
+fn set_pixel_draws() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::set_pixel_draws"), || {
+        let mut ctx = setup();
+        let ctx = &mut ctx;
+        let (dc, bits) = dib8(ctx);
+        let red = gdi32::COLORREF::from_rgb(0xff, 0, 0);
+        let got = gdi32::SetPixel(ctx, dc, 1, 0, red);
+        assert_eq!(got.as_win32(), 0x0000_00ff);
+        assert_eq!(ctx.memory.read::<[u8; 4]>(bits + 4), [0, 0, 0xff, 0]);
+        assert_eq!(
+            gdi32::SetPixel(ctx, dc, 100, 0, red).as_win32(),
+            0x0000_00ff
+        );
+        assert_eq!(
+            gdi32::SetPixel(ctx, gdi32::HDC::from_raw(0x7777), 0, 0, red).as_win32(),
+            0xffff_ffff
+        );
+    });
+}

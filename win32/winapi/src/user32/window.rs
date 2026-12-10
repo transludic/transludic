@@ -1507,5 +1507,12 @@ pub fn MsgWaitForMultipleObjects(
     if let Some(r) = signalled(ctx) {
         return r;
     }
+    // (Wine waits up to dwMilliseconds for input or a handle and returns WAIT_TIMEOUT; here
+    // input is reported after at most 1 ms, so a caller pacing frames by the timeout spins.
+    // Issue 1032: unlogged.)
+    crate::faked::faked!(
+        "user32",
+        "MsgWaitForMultipleObjects: input reported after 1 ms instead of waiting out the timeout"
+    );
     nCount // WAIT_OBJECT_0 + nCount: input is available
 }

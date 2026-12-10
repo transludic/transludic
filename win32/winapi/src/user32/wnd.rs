@@ -884,7 +884,13 @@ pub fn get_rect(hwnd: HWND) -> Option<RECT> {
 
 #[win32_derive::dllexport]
 pub fn AdjustWindowRect(_ctx: &mut Context, _lpRect: u32, _dwStyle: u32, _bMenu: bool) -> bool {
-    true // windows have no frame: the client area is the whole window
+    // Windows have no frame: the client area is the whole window (as AdjustWindowRectEx;
+    // issue 1032: unlogged).
+    crate::faked::faked!(
+        "user32",
+        "AdjustWindowRect: the rect unchanged (windows have no frame, caption or menu bar)"
+    );
+    true
 }
 
 /// AdjustWindowRectEx: the rect unchanged. Windows here have no non-client area (no frame,
@@ -1154,10 +1160,12 @@ pub fn IsWindowEnabled(_ctx: &mut Context, hWnd: HWND) -> bool {
     with_window(hWnd, |w| w.style & WS_DISABLED == 0).unwrap_or(false)
 }
 
-/// Windows are never minimized here.
+/// Wine: dlls/user32/win.c IsIconic: WS_MINIMIZE in the window's style (issue 1032: always
+/// FALSE). Windows aren't minimized here unless created or styled so.
 #[win32_derive::dllexport]
-pub fn IsIconic(_ctx: &mut Context, _hWnd: HWND) -> bool {
-    false
+pub fn IsIconic(_ctx: &mut Context, hWnd: HWND) -> bool {
+    const WS_MINIMIZE: u32 = 0x2000_0000;
+    get_window_long(hWnd, -16) & WS_MINIMIZE != 0
 }
 
 /// SendMessage that can't time out: the target is always this thread's own window.
@@ -1187,27 +1195,105 @@ pub fn SendMessageTimeoutW(
     1
 }
 
-/// No other program's windows exist (see FindWindowA).
+/// FindWindow(Ex): the program's own windows under `parent` (0: the top-level ones) after
+/// `after`, of the class (an atom or a name; 0: any) and title (0: any; compared without case).
+/// Wine: dlls/win32u/window.c NtUserFindWindowEx (an empty class name is NULL, a class no
+/// window has finds none). Other programs' windows don't exist here (faked). Issue 1031: it
+/// found nothing, the program's own windows included.
+pub(crate) fn find_window(
+    ctx: &Context,
+    parent: u32,
+    after: u32,
+    class: u32,
+    title: u32,
+    wide: bool,
+) -> HWND {
+    crate::faked::faked!(
+        "user32",
+        "FindWindow: only the program's own windows exist, no other program's"
+    );
+    let atom = if class == 0 {
+        None
+    } else {
+        let key = class_key(ctx, class, wide);
+        if matches!(&key, Err(name) if name.is_empty()) {
+            return HWND::null();
+        }
+        match find_class_registered(&key) {
+            Some(a) => Some(a),
+            None => return HWND::null(),
+        }
+    };
+    let title: Option<Vec<u16>> =
+        (title != 0).then(|| name_text(ctx, title, wide).encode_utf16().collect());
+    let ws = state().windows.borrow();
+    let lower = |s: &[u16]| String::from_utf16_lossy(s).to_lowercase();
+    ws.windows
+        .iter()
+        .filter(|(h, _)| after == 0 || **h > after)
+        .filter(|(_, w)| {
+            if parent == 0 {
+                w.style & WS_CHILD == 0
+            } else {
+                w.style & WS_CHILD != 0 && w.parent == parent
+            }
+        })
+        .filter(|(_, w)| atom.is_none_or(|a| w.class == a))
+        .find(|(h, _)| {
+            title.as_ref().is_none_or(|t| {
+                let have = ws.texts.get(*h).map(Vec::as_slice).unwrap_or_default();
+                lower(have) == lower(t)
+            })
+        })
+        .map_or(HWND::null(), |(&h, _)| HWND::from_raw(h))
+}
+
 #[win32_derive::dllexport]
 pub fn FindWindowExA(
-    _ctx: &mut Context,
-    _hWndParent: HWND,
-    _hWndChildAfter: HWND,
-    _lpszClass: u32,
-    _lpszWindow: u32,
+    ctx: &mut Context,
+    hWndParent: HWND,
+    hWndChildAfter: HWND,
+    lpszClass: u32,
+    lpszWindow: u32,
 ) -> HWND {
-    HWND::null()
+    let parent = hWndParent.to_raw();
+    let parent = if parent == super::DESKTOP_HWND {
+        0
+    } else {
+        parent
+    };
+    find_window(
+        ctx,
+        parent,
+        hWndChildAfter.to_raw(),
+        lpszClass,
+        lpszWindow,
+        false,
+    )
 }
 
 #[win32_derive::dllexport]
 pub fn FindWindowExW(
-    _ctx: &mut Context,
-    _hWndParent: HWND,
-    _hWndChildAfter: HWND,
-    _lpszClass: u32,
-    _lpszWindow: u32,
+    ctx: &mut Context,
+    hWndParent: HWND,
+    hWndChildAfter: HWND,
+    lpszClass: u32,
+    lpszWindow: u32,
 ) -> HWND {
-    HWND::null()
+    let parent = hWndParent.to_raw();
+    let parent = if parent == super::DESKTOP_HWND {
+        0
+    } else {
+        parent
+    };
+    find_window(
+        ctx,
+        parent,
+        hWndChildAfter.to_raw(),
+        lpszClass,
+        lpszWindow,
+        true,
+    )
 }
 
 /// A modeless dialog (CreateDialogParam) without its template's controls: a hidden "#32770"

@@ -304,6 +304,11 @@ pub fn CreateDialogIndirectParamA(
     _dwInitParam: u32,
 ) -> HWND {
     log::warn!("CreateDialogIndirectParamA(template at {lpTemplate:#x}): not created");
+    // (Issue 1032: logged only as a warning.)
+    crate::faked::faked!(
+        "user32",
+        "CreateDialogIndirectParam: no dialog is created (NULL)"
+    );
     HWND::null()
 }
 
@@ -314,7 +319,17 @@ pub fn CheckDlgButton(
     _nIDButton: i32,
     _uCheck: u32, /* DLG_BUTTON_CHECK_STATE */
 ) -> bool {
+    no_dialog_controls();
     false // no such control (see GetDlgItem)
+}
+
+/// Dialogs here have no controls (their templates' items aren't made): the item functions find
+/// none, reported (issue 1032: they failed silently).
+fn no_dialog_controls() {
+    crate::faked::faked!(
+        "user32",
+        "dialog item functions: dialogs have no controls (the template's items aren't made)"
+    );
 }
 
 #[win32_derive::dllexport]
@@ -337,6 +352,7 @@ pub fn SendDlgItemMessageA(
 
 #[win32_derive::dllexport]
 pub fn IsDlgButtonChecked(_ctx: &mut Context, _hDlg: HWND, _nIDButton: i32) -> u32 {
+    no_dialog_controls();
     0 // BST_UNCHECKED: no such control
 }
 
@@ -349,6 +365,7 @@ pub fn GetDlgItemInt(
     _bSigned: bool,
 ) -> u32 {
     // No such control: nothing translated.
+    no_dialog_controls();
     if lpTranslated.addr != 0 {
         lpTranslated.write(&mut ctx.memory, 0);
     }
@@ -364,6 +381,7 @@ pub fn GetDlgItemTextW(
     cchMax: i32,
 ) -> u32 {
     // No such control: an empty string.
+    no_dialog_controls();
     if cchMax > 0 && lpString.addr != 0 {
         lpString.write(&mut ctx.memory, 0);
     }
@@ -378,6 +396,7 @@ pub fn SetDlgItemInt(
     _uValue: u32,
     _bSigned: bool,
 ) -> bool {
+    no_dialog_controls();
     false // no such control
 }
 
@@ -388,6 +407,7 @@ pub fn SetDlgItemTextW(
     _nIDDlgItem: i32,
     _lpString: Ptr<u16>, /* WSTR */
 ) -> bool {
+    no_dialog_controls();
     false // no such control
 }
 
@@ -400,6 +420,7 @@ pub fn CreateDialogParamA(
     lpDialogFunc: u32, /* DLGPROC */
     dwInitParam: u32,
 ) -> HWND {
+    no_dialog_controls(); // (the template is ignored: issue 1032)
     super::create_dialog(ctx, hWndParent.to_raw(), lpDialogFunc, dwInitParam)
 }
 
@@ -412,6 +433,7 @@ pub fn CreateDialogParamW(
     lpDialogFunc: u32, /* DLGPROC */
     dwInitParam: u32,
 ) -> HWND {
+    no_dialog_controls(); // (the template is ignored: issue 1032)
     super::create_dialog(ctx, hWndParent.to_raw(), lpDialogFunc, dwInitParam)
 }
 

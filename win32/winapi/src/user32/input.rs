@@ -937,6 +937,20 @@ pub fn MapVirtualKeyA(_ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
             .find(|&v| vkey_scancode(v) == uCode as u8 && uCode != 0)
             .map_or(0, |v| message_vkey(v) as u32),
         2 => vkey_to_char(uCode as u8, false, false).map_or(0, |c| c.to_ascii_uppercase() as u32),
+        // MAPVK_VSC_TO_VK_EX: as 1, but the left and right shift, control and alt keys apart
+        // (Wine: dlls/win32u/input.c NtUserMapVirtualKeyEx; issue 1032: 0).
+        3 => (0xa0..=0xa5)
+            .chain(1..=0xfe)
+            .find(|&v| vkey_scancode(v) == uCode as u8 && uCode != 0)
+            .map_or(0, u32::from),
+        // MAPVK_VK_TO_VSC_EX: as 0 (the extended keys' 0xe0 prefix isn't given: faked).
+        4 => {
+            crate::faked::faked!(
+                "user32",
+                "MapVirtualKey(MAPVK_VK_TO_VSC_EX): no 0xe0 prefix for extended keys"
+            );
+            vkey_scancode(uCode as u8) as u32
+        }
         _ => 0,
     }
 }

@@ -25,6 +25,8 @@ mod tests_thread_quit;
 #[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
+mod tests_retro_minor;
+#[cfg(test)]
 mod wine_tests;
 mod wnd;
 

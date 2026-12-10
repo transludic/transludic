@@ -158,7 +158,11 @@ pub fn CreateDIBSection(
         }
     }
     if usage != 0 {
-        log::warn!("CreateDIBSection: palette usage {usage}");
+        // (Issue 1015: logged only as a warning.)
+        crate::faked::faked!(
+            "gdi32",
+            "CreateDIBSection(DIB_PAL_COLORS): the color table's WORD indices read as RGBQUADs"
+        );
     }
     let Some((mut bitmap, _)) = ctx
         .memory

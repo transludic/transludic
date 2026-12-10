@@ -271,8 +271,12 @@ pub fn LoadStringA(
     };
     let text: Vec<u8> = bytes
         .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .map(|u| if u < 0x100 { u as u8 } else { b'?' })
+        .filter_map(|c| <[u8; 2]>::try_from(c).ok())
+        .map(u16::from_le_bytes)
+        // To the ANSI code page, 1252, '?' for what it lacks (Wine: LoadStringA's
+        // RtlUnicodeToMultiByteN; issue 1029: Latin-1 was assumed, so U+2019 and U+2026
+        // became '?' and U+0080..U+009F went out as they were).
+        .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
         .collect();
     if cchBufferMax <= 0 {
         return 0; // (a read-only pointer to the resource would be returned for W only)

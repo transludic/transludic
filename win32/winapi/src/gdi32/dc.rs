@@ -482,14 +482,64 @@ pub fn MoveToEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lppt: Ptr<POINT>) -
 }
 
 #[win32_derive::dllexport]
-pub fn SetLayout(_ctx: &mut Context, _hdc: HDC, _l: u32 /* DC_LAYOUT */) -> u32 {
+pub fn SetLayout(_ctx: &mut Context, _hdc: HDC, l: u32 /* DC_LAYOUT */) -> u32 {
+    const LAYOUT_RTL: u32 = 1;
+    if l & LAYOUT_RTL != 0 {
+        // (Issue 1015: ignored silently.)
+        crate::faked::faked!("gdi32", "SetLayout(LAYOUT_RTL): drawing isn't mirrored");
+    }
     0 // the previous layout: left to right
 }
 
+// provenance: wine-informed dlls/win32u/painting.c NtGdiSetPixel, dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel
+/// Wine: dlls/win32u/painting.c NtGdiSetPixel (an unknown DC is CLR_INVALID) and
+/// dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel: the pixel set with the DC's ROP2 when it is
+/// inside the bitmap, and the color set returned either way. Drawn into a 32-bit top-down
+/// bitmap in device units (as LineTo); other bitmaps draw nothing (faked). Issue 1015: it drew
+/// nothing, logged only as a warning.
 #[win32_derive::dllexport]
-pub fn SetPixel(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _color: COLORREF) -> COLORREF {
-    log::warn!("SetPixel: not drawn");
-    _color
+pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> COLORREF {
+    let state = gdi32::lock();
+    let Some(dc) = state.dcs.get(hdc) else {
+        return COLORREF(0xffff_ffff); // CLR_INVALID
+    };
+    let (bitmap, rop2) = (dc.bitmap().clone(), dc.rop2);
+    drop(state);
+    let [r, g, b] = color.to_rgb();
+    let set = COLORREF::from_rgb(r, g, b);
+    if !bitmap.is_simple() {
+        crate::faked::faked!(
+            "gdi32",
+            "SetPixel into a bitmap that isn't 32-bit top-down: nothing drawn"
+        );
+        return set;
+    }
+    let (Ok(px), Ok(py)) = (u32::try_from(x), u32::try_from(y)) else {
+        return set;
+    };
+    if px >= bitmap.width || py >= bitmap.height {
+        return set;
+    }
+    let at = u64::from(py)
+        .saturating_mul(u64::from(bitmap.stride()))
+        .saturating_add(u64::from(px).saturating_mul(4));
+    let Some(addr) = u32::try_from(at)
+        .ok()
+        .and_then(|at| bitmap.pixels.checked_add(at))
+    else {
+        return set;
+    };
+    let Some(dst) = crate::guest::bytes_mut(&mut ctx.memory, addr, 4)
+        .and_then(|d| <&mut [u8; 4]>::try_from(d).ok())
+    else {
+        return set;
+    };
+    *dst = if bitmap.bgrx {
+        rop2_pixel_32(rop2, [b, g, r, 0], *dst)
+    } else {
+        rop2_pixel(rop2, [r, g, b, 0xff], *dst)
+    };
+    set
 }
 
 #[cfg(test)]

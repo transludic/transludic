@@ -152,6 +152,11 @@ pub fn SetLayeredWindowAttributes(
     _a2: u32,
     _a3: u32,
 ) -> u32 {
+    // (Issue 1031: unlogged.)
+    crate::faked::faked!(
+        "user32",
+        "SetLayeredWindowAttributes: no transparency (TRUE)"
+    );
     0x1
 }
 
@@ -167,6 +172,11 @@ pub fn ToUnicode(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32
 
 #[win32_derive::dllexport]
 pub fn TrackMouseEvent(_ctx: &mut Context, _a0: u32) -> u32 {
+    // (Issue 1031: unlogged.)
+    crate::faked::faked!(
+        "user32",
+        "TrackMouseEvent: no WM_MOUSELEAVE or WM_MOUSEHOVER is sent (TRUE)"
+    );
     0x1
 }
 
