@@ -49,6 +49,8 @@ export class WakeLock {
         const retry = () => {
           if (this.lock && !this.lock.released) {
             for (const t of events) window.removeEventListener(t, retry, true);
+            // (So a later refusal, after the browser let the lock go, listens again: issue 967.)
+            this.retryOnGesture = false;
             return;
           }
           void this.request("gesture");
