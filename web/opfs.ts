@@ -1386,23 +1386,24 @@ export class ProgramFiles {
           // Never truncate first (issue 957): a full disk would leave the previous save empty. Grow
           // to the new length first (only that needs space, and the old bytes stay as they were),
           // then overwrite, then cut a longer old file down.
+          // (Awaited: Safari before 16.4 has getSize, truncate, flush and close return promises.)
           const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-          const old: number = sync.getSize();
+          const old: number = await sync.getSize();
           if (bytes.length > old) {
             try {
-              sync.truncate(bytes.length);
+              await sync.truncate(bytes.length);
             } catch (e) {
               try {
-                sync.truncate(old);
+                await sync.truncate(old);
               } catch {}
               throw e;
             }
           }
           if (sync.write(bytes, { at: 0 }) !== bytes.length) throw new Error("short write");
-          if (bytes.length < old) sync.truncate(bytes.length);
-          sync.flush();
+          if (bytes.length < old) await sync.truncate(bytes.length);
+          await sync.flush();
         } finally {
-          sync.close();
+          await sync.close();
         }
         return true;
       }

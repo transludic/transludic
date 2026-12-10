@@ -36,20 +36,22 @@ class SyncFileH {
   async createSyncAccessHandle() {
     const f = this;
     const resize = (n) => { const d = new Uint8Array(n); d.set(f.data.subarray(0, n)); f.data = d; };
+    // (Safari before 16.4: getSize, truncate, flush and close return promises.)
+    const later = (f) => (fs.syncPromises ? (...a) => new Promise((ok) => ok(f(...a))) : f);
     return {
-      getSize: () => f.data.length,
-      truncate(n) {
+      getSize: later(() => f.data.length),
+      truncate: later((n) => {
         if (n > fs.quota) throw Object.assign(new Error("quota"), { name: "QuotaExceededError" });
         resize(n);
-      },
+      }),
       write(bytes, { at = 0 } = {}) {
         const n = Math.max(0, Math.min(bytes.length, fs.quota - at));
         if (at + n > f.data.length) resize(at + n);
         f.data.set(bytes.subarray(0, n), at);
         return n;
       },
-      flush() {},
-      close() {},
+      flush: later(() => {}),
+      close: later(() => {}),
     };
   }
 }
@@ -166,7 +168,7 @@ function reset() {
   fs.getFileDelay = 0;
   fs.writeDelay = 0;
   fs.writes = 0;
-  Object.assign(fs, { syncOnly: false, quota: Infinity, failWrite: false, aborts: 0 });
+  Object.assign(fs, { syncOnly: false, syncPromises: false, quota: Infinity, failWrite: false, aborts: 0 });
   Object.assign(server, { ignoreRange: false, offline: false, log: [], headerDelay: 0 });
   server.faults.clear();
   server.slow.clear();
@@ -386,10 +388,11 @@ await test("a server ignoring Range: a chunk read while its whole answer comes w
 });
 
 // Issue 957: Safari's sync-handle path truncated the old save before writing the new one.
-await test("a save that fails for space (Safari's sync handle) leaves the previous save as it was", async () => {
+for (const promises of [false, true]) await test(`a save that fails for space (Safari's sync handle${promises ? ", methods returning promises" : ""}) leaves the previous save as it was`, async () => {
   reset();
   game({ "game.dat": 1000 });
   fs.syncOnly = true;
+  fs.syncPromises = promises;
   const files = await open();
   const save = (n, v) => new Uint8Array(n).fill(v);
   const saved = async () => (await (await (await fs.root.getDirectoryHandle("game")).getDirectoryHandle("files")).getFileHandle("save.sav")).data;
