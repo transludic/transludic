@@ -176,6 +176,23 @@ fn restore_display_mode(ctx: &mut Context) -> u32 {
     DD_OK
 }
 
+/// IDirectDraw::Release and IDirectDraw4::Release: the last reference on the DirectDraw object
+/// (both interfaces at 0) puts back the registry's display mode after a SetDisplayMode (Wine:
+/// ddraw_destroy -> ddraw7_RestoreDisplayMode, which restores only with DDRAW_RESTORE_MODE; Wine's
+/// ddraw1.c test_coop_level_mode_set_multi). The object itself stays (one per process here).
+fn ddraw_release(ctx: &mut Context, this: u32) -> u32 {
+    let left = obj_release(this);
+    let last = {
+        let st = lock();
+        let refs = |p: u32| st.refs.get(&p).copied().unwrap_or(0);
+        left == 0 && refs(st.ddraw1) == 0 && refs(st.ddraw4) == 0 && st.mode.is_some()
+    };
+    if last {
+        restore_display_mode(ctx);
+    }
+    left
+}
+
 /// The video memory the surfaces take: free memory goes down as textures are made (the Dark
 /// Engine makes one and checks, refusing a driver whose free memory doesn't change).
 fn vid_mem_used() -> u32 {
@@ -265,9 +282,9 @@ pub mod IDirectDraw {
 
     /// ULONG ()
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectDraw::Release");
-        obj_release(this)
+        ddraw_release(ctx, this)
     }
 
     /// HRESULT ()
@@ -448,6 +465,7 @@ pub mod IDirectDraw {
         DD_OK
     }
 
+    // Wine: dlls/ddraw/ddraw.c ddraw1_RestoreDisplayMode
     /// HRESULT ()
     #[win32_derive::dllexport]
     pub fn RestoreDisplayMode(ctx: &mut Context, _this: u32) -> u32 {
@@ -570,9 +588,9 @@ pub mod IDirectDraw4 {
 
     /// ULONG ()
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectDraw4::Release");
-        obj_release(this)
+        ddraw_release(ctx, this)
     }
 
     /// HRESULT ()
@@ -750,6 +768,7 @@ pub mod IDirectDraw4 {
         DD_OK
     }
 
+    // Wine: dlls/ddraw/ddraw.c ddraw4_RestoreDisplayMode
     /// HRESULT ()
     #[win32_derive::dllexport]
     pub fn RestoreDisplayMode(ctx: &mut Context, _this: u32) -> u32 {
