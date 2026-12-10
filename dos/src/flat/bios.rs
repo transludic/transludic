@@ -169,6 +169,28 @@ const VBE_ROM: u32 = 0xc0000;
 /// 0301h calls run as 4F05h (dpmi.rs real_mode_call).
 pub const VBE_WINDOW_FN: (u16, u16) = (0xc000, 0x0100);
 
+/// Whether `len` bytes at `buf` are in guest memory; logged when not (VBE refuses the call,
+/// AX = 014Fh, rather than panic: issue 889).
+fn fits(m: &runtime::Memory, buf: u32, len: usize) -> bool {
+    let fits = (buf as usize)
+        .checked_add(len)
+        .is_some_and(|end| end <= m.bytes.len());
+    if !fits {
+        log::warn!("int 10h 4Fh: buffer {buf:#x}+{len:#x} past the end of memory: refused");
+    }
+    fits
+}
+
+/// The VbeInfoBlock's size: 512 bytes if the caller asked for "VBE2" in it, else 256.
+fn vbe_info_len(m: &runtime::Memory, buf: u32) -> usize {
+    let at = buf as usize;
+    if m.bytes.get(at..at.saturating_add(4)) == Some(&b"VBE2"[..]) {
+        512
+    } else {
+        256
+    }
+}
+
 /// int 10h 4Fxx, function `al`; `buf` the linear address of es:di.
 fn vbe(ctx: &mut Context, al: u8, buf: u32) {
     use super::vga::{LFB_BASE, LFB_PHYS, VESA_MODES, VRAM, Vesa};
@@ -185,6 +207,7 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
     let m = &mut ctx.memory;
     let ok = match al {
         // Controller info (VbeInfoBlock, 512 bytes if the caller asked for "VBE2").
+        0x00 if !fits(m, buf, vbe_info_len(m, buf)) => false,
         0x00 => {
             let len = if &m.bytes[buf as usize..][..4] == b"VBE2" {
                 512
@@ -212,6 +235,7 @@ fn vbe(ctx: &mut Context, al: u8, buf: u32) {
         }
         // Mode info (ModeInfoBlock, 256 bytes).
         0x01 => match mode_of(ctx.cpu.regs.get_cx()) {
+            Some(_) if !fits(m, buf, 256) => false,
             Some((_, w, h)) => {
                 m.bytes[buf as usize..][..256].fill(0);
                 // Supported, optional info, color, graphics, VGA compatible, linear framebuffer.

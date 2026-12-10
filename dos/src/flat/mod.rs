@@ -104,6 +104,9 @@ pub struct State {
     pub tick_adjust: i64,
     /// int 21h 3701h: the switch character.
     pub switchar: u8,
+    /// int 21h 01h/06h/07h/08h: an extended key's scan code, which the next call returns
+    /// after this one returned 00h (RBIL INT 21/AH=07h; issue 887).
+    pub pending_scan: Option<u8>,
 }
 
 impl State {
@@ -138,6 +141,7 @@ impl State {
             phys_maps: Vec::new(),
             tick_adjust: 0,
             switchar: b'/',
+            pending_scan: None,
         }
     }
 }
@@ -301,10 +305,31 @@ fn default_handler(ctx: &mut Context) -> Cont {
 }
 
 fn default_timer(ctx: &mut Context) -> Cont {
-    // The BIOS tick count at 0040:006c.
-    let t = ctx.memory.read::<u32>(0x46c);
-    ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+    bios_tick(&mut ctx.memory);
+    user_tick(ctx);
     default_handler(ctx)
+}
+
+/// The BIOS timer interrupt's count (RBIL INT 08): the tick count at 0040:006Ch goes up by
+/// one; at 1800B0h (24 hours) it starts again at 0 and the midnight flag at 0040:0070h is set.
+pub fn bios_tick(memory: &mut Memory) {
+    let t = memory.read::<u32>(0x46c).wrapping_add(1);
+    if t >= 0x18_00b0 {
+        memory.write::<u32>(0x46c, 0);
+        memory.write::<u8>(0x470, 1);
+    } else {
+        memory.write::<u32>(0x46c, t);
+    }
+}
+
+/// The BIOS timer interrupt's call of the user timer tick, int 1Ch (RBIL INT 08, INT 1C),
+/// after the count: a flat program's protected-mode handler, if it installed one (DOS/4GW
+/// passes int 1Ch up to protected mode); the default is an iret (issue 885).
+fn user_tick(ctx: &mut Context) {
+    let handler = state().pm_vectors.get(0x1c).map(|v| v.1);
+    if let Some(h) = handler.filter(|&h| h != DEFAULT_HANDLER && h != DEFAULT_TIMER) {
+        call_handler(ctx, h, true);
+    }
 }
 
 /// Run a translated flat DOS program. `exe_path` is its DOS path (for the environment block);
@@ -726,8 +751,8 @@ pub fn deliver_pending(ctx: &mut Context) {
         } else {
             match handler {
                 DEFAULT_TIMER => {
-                    let t = ctx.memory.read::<u32>(0x46c);
-                    ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+                    bios_tick(&mut ctx.memory);
+                    user_tick(ctx);
                 }
                 DEFAULT_HANDLER => {}
                 h => call_handler(ctx, h, true),

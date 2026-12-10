@@ -319,20 +319,36 @@ fn simulate_rm_int(ctx: &mut Context, n: u8, at: u32) {
         es: rm.es as u32 * 16,
         ds: rm.ds as u32 * 16,
     };
+    // ES as the service leaves it (int 21h 35h, 2Fh return far pointers in it).
+    let mut sim_es = rm.es;
     match n {
         0x10 => bios::int10_real(ctx, Some(&real)),
         0x33 => bios::int33(ctx),
-        0x21 => int21::int21_real(ctx, &real),
+        0x21 => {
+            let mut segs = int21::SimSegs {
+                ds: rm.ds,
+                es: rm.es,
+            };
+            int21::int21_sim(ctx, &mut segs);
+            sim_es = segs.es;
+        }
         0x16 => bios::int16(ctx),
         0x1a => bios::int1a(ctx),
         0x2f => bios::int2f(ctx),
         0x15 => bios::int15(ctx),
         0x11 => ctx.cpu.regs.set_ax(0x0021),
         0x12 => ctx.cpu.regs.set_ax(640),
-        // The BIOS's timer tick: the count at 0040:006Ch (and its user hook, 1Ch, an iret).
+        // The BIOS's timer tick: the count at 0040:006Ch, then its user hook, 1Ch: an iret,
+        // unless the program put a real-mode handler there, which isn't run (logged).
         0x08 => {
-            let t = ctx.memory.read::<u32>(0x46c);
-            ctx.memory.write::<u32>(0x46c, t.wrapping_add(1));
+            super::bios_tick(&mut ctx.memory);
+            let user = (ctx.memory.read::<u16>(0x72), ctx.memory.read::<u16>(0x70)); // IVT[1Ch]
+            if user != super::bios_vector(0x1c) {
+                todo_once(format!(
+                    "DPMI 0300h: real-mode int 08h: the real-mode int 1Ch handler {:04x}:{:04x} not run",
+                    user.0, user.1
+                ));
+            }
         }
         0x1c => {}
         _ => {
@@ -352,6 +368,7 @@ fn simulate_rm_int(ctx: &mut Context, n: u8, at: u32) {
         edi: ctx.cpu.regs.edi,
         ebp: ctx.cpu.regs.ebp,
         flags: ctx.cpu.flags.bits() as u16,
+        es: sim_es,
         ..rm
     };
     (ctx.cpu.regs, ctx.cpu.flags) = saved;
