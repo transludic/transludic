@@ -974,8 +974,8 @@ fn rotate_buffers(order: &[u32]) {
     };
     {
         let mut st = lock();
-        for (i, k) in order.iter().enumerate() {
-            let (obj, tex, gl_newer) = old[(i + 1) % n];
+        // Each takes the next one's: the old list turned by one.
+        for (k, &(obj, tex, gl_newer)) in order.iter().zip(old.iter().cycle().skip(1)) {
             if let Some(s) = st.surfaces.get_mut(k) {
                 s.obj = obj;
                 s.tex = tex;
@@ -991,7 +991,7 @@ fn rotate_buffers(order: &[u32]) {
             return 0;
         }
         match old.iter().position(|o| pick(o) == x) {
-            Some(i) => pick(&old[(i + 1) % n]),
+            Some(i) => old.iter().cycle().skip(i).nth(1).map_or(x, pick),
             None => x,
         }
     };
