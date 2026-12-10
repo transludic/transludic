@@ -118,6 +118,8 @@ pub struct Gl {
     unpack_align: u32,
     /// The state the program reads back (glIsEnabled, glGet*), as it last set it.
     shadow: Shadow,
+    /// GL 1.1 state the front keeps for queries or does on the CPU (legacy.rs).
+    legacy: Box<super::legacy::Legacy>,
 }
 
 /// GL 1.x state kept for reads (the page's WebGL state can't be read without a round trip),
@@ -438,6 +440,8 @@ pub struct CtxState {
     pack_align: u32,
     unpack_align: u32,
     shadow: Shadow,
+    /// GL 1.1 state the front keeps for queries or does on the CPU (legacy.rs).
+    legacy: Box<super::legacy::Legacy>,
 }
 
 impl Default for CtxState {
@@ -472,6 +476,7 @@ impl Default for CtxState {
             pack_align: 4,
             unpack_align: 4,
             shadow: Shadow::default(),
+            legacy: Box::default(),
         }
     }
 }
@@ -526,6 +531,7 @@ impl Gl {
             pack_align,
             unpack_align,
             shadow,
+            legacy,
         } = CtxState::default();
         Gl {
             r,
@@ -563,6 +569,7 @@ impl Gl {
             pack_align,
             unpack_align,
             shadow,
+            legacy,
         }
     }
 
@@ -599,6 +606,7 @@ impl Gl {
         std::mem::swap(&mut self.pack_align, &mut c.pack_align);
         std::mem::swap(&mut self.unpack_align, &mut c.unpack_align);
         std::mem::swap(&mut self.shadow, &mut c.shadow);
+        std::mem::swap(&mut self.legacy, &mut c.legacy);
         self.apply_gles();
     }
 
@@ -915,10 +923,11 @@ pub fn fog(pname: u32, v: &[f32]) {
     change(|g| match pname {
         GL_FOG_MODE => match x as u32 {
             m @ (0x2601 | 0x0800 | 0x0801) => g.fog.mode = m,
-            m => log::warn!("glFog(GL_FOG_MODE, {m:#x}): GL_INVALID_ENUM, ignored"),
+            _ => list::error(list::GL_INVALID_ENUM),
         },
         // A negative density is GL_INVALID_VALUE (Mesa leaves the state).
         GL_FOG_DENSITY if x >= 0. => g.fog.density = x,
+        GL_FOG_DENSITY => list::error(list::GL_INVALID_VALUE),
         GL_FOG_START => g.fog.start = x,
         GL_FOG_END => g.fog.end = x,
         GL_FOG_COLOR => {
@@ -931,7 +940,8 @@ pub fn fog(pname: u32, v: &[f32]) {
             "opengl32",
             "glFog GL_FOG_INDEX / GL_FOG_COORDINATE source ignored: fog from fragment depth"
         ),
-        _ => log::warn!("glFog({pname:#x}): ignored"),
+        // Mesa: main/fog.c _mesa_Fogfv, an unknown name.
+        _ => list::error(list::GL_INVALID_ENUM),
     });
 }
 
@@ -1435,6 +1445,13 @@ fn set_cap(cap: u32, on: bool) {
             }
             g.r.set_cap(c, on)
         }
+        // Evaluator maps and GL_AUTO_NORMAL: evaluated on the CPU (legacy.rs).
+        c if super::legacy::EVAL_CAPS.iter().any(|r| r.contains(&c)) => {
+            g.shadow.caps.retain(|&x| x != c);
+            if on {
+                g.shadow.caps.push(c);
+            }
+        }
         c if UNDRAWN_CAPS.iter().any(|r| r.contains(&c)) => {
             // Kept for glIsEnabled; drawing ignores it: registered, never silent.
             g.shadow.caps.retain(|&x| x != c);
@@ -1442,7 +1459,7 @@ fn set_cap(cap: u32, on: bool) {
                 g.shadow.caps.push(c);
                 crate::faked::faked!(
                     "opengl32",
-                    "glEnable of a GL 1.x capability the GL 1.x front doesn't draw (lighting, clip planes, texgen, stipple, smoothing, logic op, evaluators, 1D textures): kept for glIsEnabled only"
+                    "glEnable of a GL 1.x capability the GL 1.x front doesn't draw (lighting, clip planes, texgen, stipple, smoothing, logic op, 1D textures): kept for glIsEnabled only"
                 );
             }
         }
@@ -1453,9 +1470,9 @@ fn set_cap(cap: u32, on: bool) {
 
 /// GL 1.1 capabilities (glEnable's table, GL 1.1 spec 6.2) the GL 1.x front keeps but doesn't
 /// draw: point/line/polygon smoothing and stipple, lighting and its lights, color material,
-/// normalize, clip planes, texture generation, logic ops, evaluator maps and auto normals,
-/// 1D textures, point and line polygon offset.
-const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 16] = [
+/// normalize, clip planes, texture generation, logic ops, 1D textures, point and line polygon
+/// offset. (Evaluator maps and auto normals are legacy.rs's EVAL_CAPS.)
+const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 13] = [
     0x0b10..=0x0b10, // GL_POINT_SMOOTH
     0x0b20..=0x0b20, // GL_LINE_SMOOTH
     0x0b24..=0x0b24, // GL_LINE_STIPPLE
@@ -1465,9 +1482,6 @@ const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 16] = [
     0x0ba1..=0x0ba1, // GL_NORMALIZE
     0x0bf1..=0x0bf2, // GL_INDEX_LOGIC_OP, GL_COLOR_LOGIC_OP
     0x0c60..=0x0c63, // GL_TEXTURE_GEN_S..Q
-    0x0d80..=0x0d80, // GL_AUTO_NORMAL
-    0x0d90..=0x0d98, // GL_MAP1_*
-    0x0db0..=0x0db8, // GL_MAP2_*
     0x0de0..=0x0de0, // GL_TEXTURE_1D
     0x2a01..=0x2a02, // GL_POLYGON_OFFSET_POINT, GL_POLYGON_OFFSET_LINE
     0x3000..=0x3005, // GL_CLIP_PLANE0..5
@@ -1576,7 +1590,7 @@ pub fn get_is_normalized(pname: u32) -> bool {
     // GL_COLOR_CLEAR_VALUE, GL_DEPTH_CLEAR_VALUE, GL_ALPHA_TEST_REF (Mesa: TYPE_FLOATN)
     matches!(
         pname,
-        0x0b00 | 0x0b02 | 0x0b04 | 0x0b70 | 0x0c22 | 0x0b73 | 0x0bc2
+        0x0b00 | 0x0b02 | 0x0b04 | 0x0b70 | 0x0c22 | 0x0b73 | 0x0bc2 | 0x0b80 | 0x0b66
     )
 }
 
@@ -1991,6 +2005,9 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
     if let Some(v) = super::lighting::query(pname) {
         return Some(v);
     }
+    if let Some(v) = super::legacy::legacy_query(pname) {
+        return Some(v);
+    }
     let b = |x: bool| if x { 1. } else { 0. };
     let f = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
     GL.with_borrow_mut(|g| {
@@ -2067,6 +2084,13 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
             0x0b91 => vec![s.clear_stencil as f64],         // GL_STENCIL_CLEAR_VALUE
             0x0b46 => vec![s.front_face as f64],            // GL_FRONT_FACE
             0x0b21 => vec![s.line_width as f64],            // GL_LINE_WIDTH
+            // Fog (table 6.8): GL_FOG_INDEX (color index mode only) is 0.
+            0x0b61 => vec![0.],
+            0x0b62 => vec![g.fog.density as f64], // GL_FOG_DENSITY
+            0x0b63 => vec![g.fog.start as f64],   // GL_FOG_START
+            0x0b64 => vec![g.fog.end as f64],     // GL_FOG_END
+            0x0b65 => vec![g.fog.mode as f64],    // GL_FOG_MODE
+            0x0b66 => f(&g.fog.color),            // GL_FOG_COLOR
             // GL_PERSPECTIVE_CORRECTION_HINT .. GL_FOG_HINT
             t @ 0x0c50..=0x0c54 => {
                 let mode = s
@@ -2144,6 +2168,57 @@ pub fn apply_snapshot(mask: u32, s: Snapshot) {
 /// The current context's lighting state (lighting.rs).
 pub fn lighting<R: Default>(f: impl FnOnce(&mut super::lighting::Lighting) -> R) -> R {
     with(|g| f(&mut g.shadow.lighting))
+}
+
+/// The current context's legacy.rs state.
+pub fn legacy<R: Default>(f: impl FnOnce(&mut super::legacy::Legacy) -> R) -> R {
+    with(|g| f(&mut g.legacy))
+}
+
+/// glPixelStorei's GL_UNPACK_ALIGNMENT and GL_PACK_ALIGNMENT.
+pub fn aligns() -> (u32, u32) {
+    with(|g| (g.unpack_align, g.pack_align))
+}
+
+/// An evaluator's glBegin and glEnd (glEvalMesh, legacy.rs): as glBegin/glEnd, never compiled
+/// into a list (the glEvalMesh is). False when a glBegin is already open.
+pub fn eval_begin(mode: u32) -> bool {
+    if !list::begin(true) {
+        return false;
+    }
+    with(|g| g.immediate = Some((mode, Vec::new())));
+    true
+}
+
+pub fn eval_end() {
+    if list::begin(false) {
+        with(|g| {
+            if let Some((mode, vs)) = g.immediate.take() {
+                g.add(mode, &vs);
+            }
+        });
+    }
+}
+
+/// A vertex an evaluator made (glEvalCoord, GL 1.1 spec 5.1): the attributes it evaluated
+/// stand in for the current ones for this vertex only; the current ones keep their values
+/// (Mesa: vbo/vbo_exec_eval.c vbo_exec_EvalCoord1f restores them). Never compiled into a list.
+pub fn eval_vertex(
+    pos: [f32; 4],
+    color: Option<[f32; 4]>,
+    tc: Option<[f32; 4]>,
+    normal: Option<[f32; 3]>,
+    index: Option<f32>,
+) {
+    with(|g| {
+        let saved = (g.color, g.tc, g.normal, g.index);
+        g.color = color.unwrap_or(g.color);
+        g.tc = tc.unwrap_or(g.tc);
+        g.normal = normal.unwrap_or(g.normal);
+        g.index = index.unwrap_or(g.index);
+        g.vertex(pos[0], pos[1], pos[2], pos[3]);
+        (g.color, g.tc, g.normal, g.index) = saved;
+    })
 }
 
 /// The current modelview matrix (column-major).
@@ -3059,6 +3134,11 @@ pub fn glCullFace(_ctx: &mut Context, mode: u32) {
     }
     if !list::outside_begin_end() {
         return;
+    }
+    // GL_FRONT, GL_BACK or GL_FRONT_AND_BACK, else GL_INVALID_ENUM (Mesa: main/polygon.c
+    // _mesa_CullFace).
+    if !matches!(mode, 0x0404 | 0x0405 | 0x0408) {
+        return list::error(list::GL_INVALID_ENUM);
     }
     change(|g| unsafe {
         g.shadow.cull_mode = mode;
