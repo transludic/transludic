@@ -2,9 +2,9 @@
 path = "win32/winapi/src/msvcrt/time.rs"
 class = "wine-port"
 scope = "partial"
-functions = ["civil", "asctime"]
+functions = ["civil", "days_from_civil", "asctime"]
 licence = "LGPL-2.1-or-later"
-upstream = ["Howard Hinnant civil_from_days", "dlls/msvcrt/time.c asctime_buf (lines 1610-1638)"]
+upstream = ["Howard Hinnant civil_from_days", "Howard Hinnant days_from_civil", "dlls/msvcrt/time.c asctime_buf (lines 1610-1638)"]
 introduced_by = ["b7cddf30"]
 found_by = "review"
 status = "tainted"
