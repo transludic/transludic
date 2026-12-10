@@ -462,6 +462,10 @@ pub fn CoSetProxyBlanket(
 }
 
 #[cfg(test)]
+#[path = "ole32_refusal_tests.rs"]
+mod refusal_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
