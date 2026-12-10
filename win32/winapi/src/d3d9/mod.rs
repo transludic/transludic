@@ -5059,14 +5059,20 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (const D3DCLIPSTATUS9 *clip_status)
     #[win32_derive::dllexport]
-    pub fn SetClipStatus(_ctx: &mut Context, _this: u32, _clip_status: u32) -> u32 {
+    pub fn SetClipStatus(_ctx: &mut Context, _this: u32, clip_status: u32) -> u32 {
         note("IDirect3DDevice9::SetClipStatus");
         if super::tracing() {
-            log::info!(
-                "trace IDirect3DDevice9::SetClipStatus clip_status={:#x}",
-                _clip_status
-            );
+            log::info!("trace IDirect3DDevice9::SetClipStatus clip_status={clip_status:#x}");
         }
+        // Wine: dlls/wined3d/device.c wined3d_device_set_clip_status (a FIXME stub: null is
+        // D3DERR_INVALIDCALL, anything else D3D_OK and ignored).
+        if clip_status == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        crate::faked::faked!(
+            "d3d9",
+            "SetClipStatus: clip status ignored (a stub, as Wine)"
+        );
         S_OK
     }
 
@@ -5080,7 +5086,18 @@ pub mod IDirect3DDevice9 {
                 pClipStatus
             );
         }
-        ctx.memory[pClipStatus..][..8].fill(0);
+        // Wine: dlls/wined3d/device.c wined3d_device_get_clip_status (a FIXME stub: null is
+        // D3DERR_INVALIDCALL, else D3D_OK with the structure untouched). Here it is zeroed
+        // (no clip planes crossed, nothing clipped) rather than left as the program's garbage.
+        if pClipStatus == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        crate::faked::faked!(
+            kind: "differs",
+            "d3d9",
+            "GetClipStatus: a zeroed D3DCLIPSTATUS9, no clip status tracked (Wine leaves it untouched)"
+        );
+        ctx.memory.write::<[u32; 2]>(pClipStatus, [0, 0]);
         S_OK
     }
 
@@ -5609,6 +5626,12 @@ pub mod IDirect3DDevice9 {
                 _Flags
             );
         }
+        // Wine: dlls/d3d9/device.c d3d9_device_ProcessVertices transforms the vertices in
+        // software (wined3d_device_process_vertices); nothing here does.
+        crate::faked::faked!(
+            "d3d9",
+            "ProcessVertices: E_NOTIMPL, no software vertex processing (Wine transforms them)"
+        );
         E_NOTIMPL
     }
 
@@ -6390,6 +6413,11 @@ pub mod IDirect3DDevice9 {
                 _patch_info
             );
         }
+        // Wine: dlls/d3d9/device.c d3d9_device_DrawRectPatch (a FIXME stub: D3D_OK, nothing drawn).
+        crate::faked::faked!(
+            "d3d9",
+            "DrawRectPatch: nothing drawn, D3D_OK (a stub, as Wine)"
+        );
         S_OK
     }
 
@@ -6411,6 +6439,11 @@ pub mod IDirect3DDevice9 {
                 _patch_info
             );
         }
+        // Wine: dlls/d3d9/device.c d3d9_device_DrawTriPatch (a FIXME stub: D3D_OK, nothing drawn).
+        crate::faked::faked!(
+            "d3d9",
+            "DrawTriPatch: nothing drawn, D3D_OK (a stub, as Wine)"
+        );
         S_OK
     }
 
@@ -6575,7 +6608,14 @@ pub mod IDirect3DSwapChain9 {
                 _pDestSurface
             );
         }
-        E_NOTIMPL
+        // As the device's GetFrontBufferData (issue 236). Wine: dlls/d3d9/swapchain.c
+        // d3d9_swapchain_GetFrontBufferData, wined3d_swapchain_get_front_buffer_data copies the
+        // front buffer into the destination.
+        crate::faked::faked!(
+            "d3d9",
+            "IDirect3DSwapChain9::GetFrontBufferData: destination not written (no front-buffer read-back)"
+        );
+        S_OK
     }
 
     /// HRESULT (UINT iBackBuffer; D3DBACKBUFFER_TYPE Type; struct IDirect3DSurface9 **ppBackBuffer)
@@ -8586,6 +8626,7 @@ mod edge_tests_instancing;
 #[cfg(test)]
 mod edge_tests_locks;
 #[cfg(test)]
+mod edge_tests_stubs;
 #[cfg(test)]
 mod edge_tests_surface_copy;
 #[cfg(test)]
