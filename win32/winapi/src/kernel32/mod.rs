@@ -38,7 +38,6 @@ mod pipe;
 mod process;
 mod resource;
 mod seh;
-mod sort;
 mod state;
 mod strings;
 mod sync;
@@ -99,3 +98,5 @@ mod tests_sweep3;
 mod tests_tlj_review;
 #[cfg(test)]
 mod wine_ported_tests;
+#[cfg(test)]
+mod sort_locale_tests;

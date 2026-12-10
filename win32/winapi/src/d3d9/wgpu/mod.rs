@@ -489,18 +489,17 @@ fn mip_chain(w: u32, h: u32, levels: u32) -> Vec<(u32, u32, u32, u32)> {
 /// D3DRS_SLOPESCALEDEPTHBIAS (`bias`, float bits): Direct3D's bias is in depth units of [0, 1],
 /// WebGPU's in the depth format's steps; triangles only (WebGPU refuses it for points and lines).
 // Wine: dlls/wined3d/ffp_gl.c state_depthbias (the scale for the format's depth bits)
-fn depth_bias(bias: Option<(u32, u32)>, format: &str, tri: bool) -> (i32, f32) {
+fn depth_bias(bias: Option<super::pipeline::DepthBias>, format: &str, tri: bool) -> (i32, f32) {
     match bias.filter(|_| tri) {
-        Some((b, sl)) => {
-            let steps = if format.starts_with("depth16") {
+        // Direct3D's bias is in depth units; WebGPU's in the format's steps (a d3d8 ZBIAS
+        // already is: DepthBias::steps_of).
+        Some(b) => {
+            let max = if format.starts_with("depth16") {
                 65535.0
             } else {
                 16777215.0
             };
-            (
-                (f32::from_bits(b) * steps).round() as i32,
-                f32::from_bits(sl),
-            )
+            (b.steps_of(max).round() as i32, f32::from_bits(b.slope))
         }
         None => (0, 0.0),
     }
@@ -3330,7 +3329,14 @@ mod tests {
         st.render_states[rs::DEPTHBIAS] = b.to_bits();
         st.render_states[rs::SLOPESCALEDEPTHBIAS] = 1.5f32.to_bits();
         let k = super::super::pipeline::pipeline_key(&st).bias;
-        assert_eq!(k, Some((b.to_bits(), 1.5f32.to_bits())));
+        assert_eq!(
+            k,
+            Some(super::super::pipeline::DepthBias {
+                bias: b.to_bits(),
+                slope: 1.5f32.to_bits(),
+                steps: false,
+            })
+        );
         assert_eq!(depth_bias(k, "depth24plus-stencil8", true), (16, 1.5));
         assert_eq!(depth_bias(k, "depth16unorm", true), (0, 1.5));
         assert_eq!(depth_bias(k, "depth32float", false), (0, 0.0));

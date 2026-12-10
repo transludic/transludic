@@ -164,15 +164,6 @@ pub fn LoadIconW(_ctx: &mut Context, _hInstance: HINSTANCE, lpIconName: Ptr<u16>
     0xc_0000 | (lpIconName.addr & 0xffff)
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn LoadMenuW(
-    _ctx: &mut Context,
-    _hInstance: HINSTANCE,
-    _lpMenuName: Ptr<u16>, /* WSTR */
-) -> HMENU {
-    stub!(0)
-}
-
 /// String `uID` (UTF-16, not terminated) of the module at `hInstance` (0: the exe).
 fn find_string(ctx: &Context, hInstance: HINSTANCE, uID: u32) -> Option<&[u8]> {
     // Strings are stored as blocks of 16 consecutive strings.
