@@ -784,19 +784,20 @@ pub fn DrawFocusRect(_ctx: &mut Context, _hDC: u32, _lprc: u32) -> bool {
     true
 }
 
-/// No menus are shown: as if the user dismissed it.
-#[win32_derive::dllexport(stub)]
+/// Wine: dlls/user32/menu.c TrackPopupMenu (NtUserTrackPopupMenuEx with no TPMPARAMS). See
+/// menu::track_popup_menu: the menu isn't shown, as if the user dismissed it.
+#[win32_derive::dllexport]
 pub fn TrackPopupMenu(
-    _ctx: &mut Context,
-    _hMenu: u32,
-    _uFlags: u32,
+    ctx: &mut Context,
+    hMenu: u32,
+    uFlags: u32,
     _x: i32,
     _y: i32,
     _nReserved: i32,
-    _hWnd: HWND,
+    hWnd: HWND,
     _prcRect: u32,
 ) -> u32 {
-    stub!(0)
+    super::menu::track_popup_menu(ctx, hMenu, uFlags, hWnd.to_raw())
 }
 
 #[win32_derive::dllexport]

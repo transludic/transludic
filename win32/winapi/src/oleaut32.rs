@@ -198,6 +198,25 @@ mod bstr_tests;
 mod retro_tests;
 
 #[cfg(test)]
+mod change_type_tests {
+    /// VariantChangeType is refused (DISP_E_TYPEMISMATCH) and the refusal is a faked site.
+    #[test]
+    fn variant_change_type_refused_as_faked() {
+        let mut ctx = crate::test_util::context();
+        assert_eq!(
+            super::ordinal12(&mut ctx, 0x2000, 0x2010, 0, 8),
+            0x8002_0005
+        );
+        assert!(
+            crate::faked::snapshot()
+                .iter()
+                .any(|(_, area, what, _)| *area == "oleaut32"
+                    && what.starts_with("VariantChangeType: no conversions"))
+        );
+    }
+}
+
+#[cfg(test)]
 mod edge_tests {
     use super::*;
 

@@ -1010,7 +1010,7 @@ d3dx9_27/effect.rs::ID3DXEffect::GetParameterElement::index::o.fx.params[p] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetParameterElement::index::q.members[index] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetPass::index::e.fx.techniques[t] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetPassByName::index::e.fx.techniques[t] 1
-d3dx9_27/effect.rs::ID3DXEffect::GetPassDesc::index::o.fx.objects[id] 2
+d3dx9_27/effect.rs::ID3DXEffect::GetPassDesc::index::o.fx.objects[id] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetPassDesc::index::o.fx.techniques[t].passes[p] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetValue::index::fx.params[p] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetValue::unwrap::c.try_into().unwrap() 1
