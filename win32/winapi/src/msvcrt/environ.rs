@@ -488,6 +488,7 @@ pub fn _putenv_s(ctx: &mut Context, name: u32, value: u32) -> i32 {
     0
 }
 
+// Wine: dlls/msvcrt/environ.c _wputenv_s
 #[win32_derive::dllexport(cdecl)]
 pub fn _wputenv_s(ctx: &mut Context, name: u32, value: u32) -> i32 {
     if name == 0 || value == 0 {
@@ -517,6 +518,7 @@ pub fn getenv_s(ctx: &mut Context, ret_len: u32, buf: u32, len: u32, name: u32) 
     getenv_s_any(ctx, ret_len, buf, len, name, Width::Narrow)
 }
 
+// Wine: dlls/msvcrt/environ.c _wgetenv_s
 #[win32_derive::dllexport(cdecl)]
 pub fn _wgetenv_s(ctx: &mut Context, ret_len: u32, buf: u32, len: u32, name: u32) -> i32 {
     getenv_s_any(ctx, ret_len, buf, len, name, Width::Wide)
@@ -589,16 +591,19 @@ pub fn __p__environ(ctx: &mut Context) -> u32 {
     environ_var(ctx)
 }
 
+// Wine: dlls/msvcrt/data.c __p__wenviron
 #[win32_derive::dllexport(cdecl)]
 pub fn __p__wenviron(ctx: &mut Context) -> u32 {
     wenviron_var(ctx)
 }
 
+// Wine: dlls/msvcrt/data.c __p___initenv
 #[win32_derive::dllexport(cdecl)]
 pub fn __p___initenv(ctx: &mut Context) -> u32 {
     initenv_var(ctx)
 }
 
+// Wine: dlls/msvcrt/data.c __p___winitenv
 #[win32_derive::dllexport(cdecl)]
 pub fn __p___winitenv(ctx: &mut Context) -> u32 {
     winitenv_var(ctx)
@@ -614,6 +619,7 @@ pub fn _get_environ(ctx: &mut Context, ptr: u32) {
     write_ptr(ctx, ptr, v);
 }
 
+// Wine: dlls/msvcrt/environ.c _get_wenviron
 #[win32_derive::dllexport(cdecl)]
 pub fn _get_wenviron(ctx: &mut Context, ptr: u32) {
     let var = wenviron_var(ctx);

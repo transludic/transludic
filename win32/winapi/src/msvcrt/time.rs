@@ -277,6 +277,7 @@ pub fn _gmtime32(ctx: &mut Context, t: u32) -> u32 {
     gmtime_of(ctx, i64::from(ctx.memory.read::<i32>(t)))
 }
 
+// Wine: dlls/msvcrt/msvcrt.spec gmtime (_gmtime32 on win32)
 #[win32_derive::dllexport(cdecl)]
 pub fn gmtime(ctx: &mut Context, t: u32) -> u32 {
     _gmtime32(ctx, t)
@@ -291,6 +292,7 @@ pub fn _gmtime64_s(ctx: &mut Context, res: u32, t: u32) -> i32 {
     gmtime_s(ctx, res, t)
 }
 
+// Wine: dlls/msvcrt/time.c _gmtime32_s
 #[win32_derive::dllexport(cdecl)]
 pub fn _gmtime32_s(ctx: &mut Context, res: u32, t: u32) -> i32 {
     let t = (t != 0).then(|| i64::from(ctx.memory.read::<i32>(t)));
@@ -349,6 +351,7 @@ pub fn _localtime32(ctx: &mut Context, t: u32) -> u32 {
     localtime_of(ctx, i64::from(ctx.memory.read::<i32>(t)))
 }
 
+// Wine: dlls/msvcrt/msvcrt.spec localtime (_localtime32 on win32)
 #[win32_derive::dllexport(cdecl)]
 pub fn localtime(ctx: &mut Context, t: u32) -> u32 {
     _localtime32(ctx, t)
@@ -364,6 +367,7 @@ pub fn _localtime64_s(ctx: &mut Context, res: u32, t: u32) -> i32 {
     localtime_s(ctx, res, t)
 }
 
+// Wine: dlls/msvcrt/time.c _localtime32_s
 #[win32_derive::dllexport(cdecl)]
 pub fn _localtime32_s(ctx: &mut Context, res: u32, t: u32) -> i32 {
     let t = (t != 0).then(|| i64::from(ctx.memory.read::<i32>(t)));
@@ -520,6 +524,7 @@ pub fn _mktime32(ctx: &mut Context, tm: u32) -> i32 {
     i32::try_from(t).unwrap_or(-1)
 }
 
+// Wine: dlls/msvcrt/msvcrt.spec mktime (_mktime32 on win32)
 #[win32_derive::dllexport(cdecl)]
 pub fn mktime(ctx: &mut Context, tm: u32) -> i32 {
     _mktime32(ctx, tm)
@@ -537,6 +542,7 @@ pub fn _mkgmtime64(ctx: &mut Context, tm: u32) -> i64 {
     mktime_wine(ctx, tm, false)
 }
 
+// Wine: dlls/msvcrt/time.c _mkgmtime32
 #[win32_derive::dllexport(cdecl)]
 pub fn _mkgmtime32(ctx: &mut Context, tm: u32) -> i32 {
     if tm == 0 {
@@ -545,6 +551,7 @@ pub fn _mkgmtime32(ctx: &mut Context, tm: u32) -> i32 {
     i32::try_from(mktime_wine(ctx, tm, false)).unwrap_or(-1)
 }
 
+// Wine: dlls/msvcrt/msvcrt.spec _mkgmtime (_mkgmtime32 on win32)
 #[win32_derive::dllexport(cdecl)]
 pub fn _mkgmtime(ctx: &mut Context, tm: u32) -> i32 {
     _mkgmtime32(ctx, tm)
@@ -619,12 +626,14 @@ pub fn _ctime64(ctx: &mut Context, t: u32) -> u32 {
     if tm == 0 { 0 } else { asctime(ctx, tm) }
 }
 
+// Wine: dlls/msvcrt/time.c _ctime32
 #[win32_derive::dllexport(cdecl)]
 pub fn _ctime32(ctx: &mut Context, t: u32) -> u32 {
     let tm = _localtime32(ctx, t);
     if tm == 0 { 0 } else { asctime(ctx, tm) }
 }
 
+// Wine: dlls/msvcrt/msvcrt.spec ctime (_ctime32 on win32)
 #[win32_derive::dllexport(cdecl)]
 pub fn ctime(ctx: &mut Context, t: u32) -> u32 {
     _ctime32(ctx, t)
@@ -640,6 +649,7 @@ pub fn _ctime64_s(ctx: &mut Context, out: u32, len: u32, t: u32) -> i32 {
     ctime_s(ctx, out, len, t)
 }
 
+// Wine: dlls/msvcrt/time.c _ctime32_s
 #[win32_derive::dllexport(cdecl)]
 pub fn _ctime32_s(ctx: &mut Context, out: u32, len: u32, t: u32) -> i32 {
     let t = (t != 0).then(|| i64::from(ctx.memory.read::<i32>(t)));
@@ -723,18 +733,21 @@ pub fn _strdate(ctx: &mut Context, buf: u32) -> u32 {
     buf
 }
 
+// Wine: dlls/msvcrt/time.c _strtime
 #[win32_derive::dllexport(cdecl)]
 pub fn _strtime(ctx: &mut Context, buf: u32) -> u32 {
     put_clock_text(ctx, buf, false, false);
     buf
 }
 
+// Wine: dlls/msvcrt/time.c _wstrdate
 #[win32_derive::dllexport(cdecl)]
 pub fn _wstrdate(ctx: &mut Context, buf: u32) -> u32 {
     put_clock_text(ctx, buf, true, true);
     buf
 }
 
+// Wine: dlls/msvcrt/time.c _wstrtime
 #[win32_derive::dllexport(cdecl)]
 pub fn _wstrtime(ctx: &mut Context, buf: u32) -> u32 {
     put_clock_text(ctx, buf, false, true);
@@ -765,21 +778,25 @@ fn clock_text_s(ctx: &mut Context, buf: u32, size: u32, date: bool, wide: bool) 
     0
 }
 
+// Wine: dlls/msvcrt/time.c _strdate_s
 #[win32_derive::dllexport(cdecl)]
 pub fn _strdate_s(ctx: &mut Context, buf: u32, size: u32) -> i32 {
     clock_text_s(ctx, buf, size, true, false)
 }
 
+// Wine: dlls/msvcrt/time.c _strtime_s
 #[win32_derive::dllexport(cdecl)]
 pub fn _strtime_s(ctx: &mut Context, buf: u32, size: u32) -> i32 {
     clock_text_s(ctx, buf, size, false, false)
 }
 
+// Wine: dlls/msvcrt/time.c _wstrdate_s
 #[win32_derive::dllexport(cdecl)]
 pub fn _wstrdate_s(ctx: &mut Context, buf: u32, size: u32) -> i32 {
     clock_text_s(ctx, buf, size, true, true)
 }
 
+// Wine: dlls/msvcrt/time.c _wstrtime_s
 #[win32_derive::dllexport(cdecl)]
 pub fn _wstrtime_s(ctx: &mut Context, buf: u32, size: u32) -> i32 {
     clock_text_s(ctx, buf, size, false, true)

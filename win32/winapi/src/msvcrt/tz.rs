@@ -309,6 +309,7 @@ pub fn __p__daylight(ctx: &mut Context) -> u32 {
     daylight_var(ctx)
 }
 
+// Wine: dlls/msvcrt/msvcrt.spec __daylight (__p__daylight)
 #[win32_derive::dllexport(cdecl)]
 pub fn __daylight(ctx: &mut Context) -> u32 {
     daylight_var(ctx)
@@ -330,6 +331,7 @@ pub fn __p__dstbias(ctx: &mut Context) -> u32 {
     dstbias_var(ctx)
 }
 
+// Wine: dlls/msvcrt/msvcrt.spec __dstbias (__p__dstbias)
 #[win32_derive::dllexport(cdecl)]
 pub fn __dstbias(ctx: &mut Context) -> u32 {
     dstbias_var(ctx)

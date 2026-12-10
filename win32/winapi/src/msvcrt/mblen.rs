@@ -35,6 +35,7 @@ pub fn mblen(ctx: &mut Context, s: u32, size: u32) -> i32 {
     1
 }
 
+// Wine: dlls/msvcrt/mbcs.c _mblen_l
 #[win32_derive::dllexport(cdecl)]
 pub fn _mblen_l(ctx: &mut Context, s: u32, size: u32, _locale: u32) -> i32 {
     mblen(ctx, s, size)
@@ -49,6 +50,7 @@ pub fn _mbstrlen(ctx: &mut Context, s: u32) -> u32 {
     u32::try_from(ctx.memory.read_cstr(s).len()).unwrap_or(u32::MAX)
 }
 
+// Wine: dlls/msvcrt/mbcs.c _mbstrlen_l
 #[win32_derive::dllexport(cdecl)]
 pub fn _mbstrlen_l(ctx: &mut Context, s: u32, _locale: u32) -> u32 {
     _mbstrlen(ctx, s)
