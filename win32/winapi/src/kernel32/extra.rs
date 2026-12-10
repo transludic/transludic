@@ -1055,13 +1055,23 @@ fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
     profile_lookup(file, app, key).ok().flatten()
 }
 
+/// Whether Windows' IniFileMapping registry key maps sections of `file` to the registry by
+/// default (win.ini and system.ini): only those calls do less than Windows here, so only they
+/// report it (a game's own .ini is read and written as a file on Windows too).
+pub(crate) fn ini_file_mapped(file: &str) -> bool {
+    let name = file.rsplit(['\\', '/']).next().unwrap_or(file);
+    name.eq_ignore_ascii_case("win.ini") || name.eq_ignore_ascii_case("system.ini")
+}
+
 /// `profile_value`, telling a file that didn't open (Err) from one without the key (Ok(None)):
 /// GetPrivateProfileString copies the default differently in the two cases.
 fn profile_lookup(file: &str, app: &str, key: &str) -> Result<Option<String>, ()> {
-    crate::faked::faked!(
-        "kernel32",
-        "GetPrivateProfile*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
-    );
+    if ini_file_mapped(file) {
+        crate::faked::faked!(
+            "kernel32",
+            "GetPrivateProfile*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
+        );
+    }
     let data = match host::fs::read(super::resolve_path(file)) {
         Ok(d) => {
             set_last_error(0);

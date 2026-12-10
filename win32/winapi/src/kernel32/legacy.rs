@@ -279,16 +279,20 @@ pub fn WritePrivateProfileStringA(
     if lpAppName == 0 {
         return false;
     }
-    crate::faked::faked!(
-        "kernel32",
-        "WritePrivateProfileString*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
-    );
     let text = |p: u32| ctx.memory.read_cstr(p).to_vec();
     let file = if lpFileName == 0 {
         "win.ini".to_string()
     } else {
         ctx.memory.read_str(lpFileName).to_string()
     };
+    // Only a file Windows maps to the registry by default is written differently here (strict
+    // mode must not stop every game that saves its own .ini: review of bbad2084).
+    if super::ini_file_mapped(&file) {
+        crate::faked::faked!(
+            "kernel32",
+            "WritePrivateProfileString*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
+        );
+    }
     let app = text(lpAppName);
     let key = (lpKeyName != 0).then(|| text(lpKeyName));
     let value = (lpString != 0).then(|| text(lpString));
