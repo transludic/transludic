@@ -90,7 +90,7 @@ fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, fla
         None
     } else {
         let fields = devmode.wrapping_add(name_units); // dmSpecVersion
-        let tail = fields.wrapping_add(38 + name_units); // dmLogPixels
+        let tail = fields.wrapping_add(38).wrapping_add(name_units); // dmLogPixels
         let Some(dm_fields) = crate::Ptr::<u32>::new(fields.wrapping_add(8)).read(&ctx.memory)
         else {
             crate::guest::bad_pointer("ChangeDisplaySettings", devmode);

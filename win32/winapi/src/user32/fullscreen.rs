@@ -76,7 +76,7 @@ pub fn set_window_pos_notified(
         (nx, ny)
     };
     let (pw, ph) = if nflags & SWP_NOSIZE != 0 {
-        (old.right - old.left, old.bottom - old.top)
+        rect_size(old)
     } else {
         (ncx, ncy)
     };
@@ -86,8 +86,7 @@ pub fn set_window_pos_notified(
     if (now.left, now.top) == (old.left, old.top) {
         changed |= SWP_NOCLIENTMOVE;
     }
-    if (now.right - now.left, now.bottom - now.top) == (old.right - old.left, old.bottom - old.top)
-    {
+    if rect_size(now) == rect_size(old) {
         changed |= SWP_NOCLIENTSIZE;
     }
     write(
@@ -97,8 +96,8 @@ pub fn set_window_pos_notified(
             after,
             now.left as u32,
             now.top as u32,
-            (now.right - now.left) as u32,
-            (now.bottom - now.top) as u32,
+            rect_size(now).0 as u32,
+            rect_size(now).1 as u32,
             changed,
         ],
     );
@@ -124,7 +123,12 @@ pub fn window_pos_changed(ctx: &mut Context, hwnd: u32, winpos: u32) {
         super::wnd::send_to_window(ctx, hwnd, WM_MOVE, 0, l);
     }
     if flags & SWP_NOCLIENTSIZE == 0 {
-        let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+        let (w, h) = (rect_size(r).0 as u32, rect_size(r).1 as u32);
         super::wnd::send_to_window(ctx, hwnd, WM_SIZE, 0, (h & 0xffff) << 16 | (w & 0xffff));
     }
+}
+
+/// A rectangle's width and height (wrapping, as Win32's LONG arithmetic on a bad rectangle).
+fn rect_size(r: crate::RECT) -> (i32, i32) {
+    (r.right.wrapping_sub(r.left), r.bottom.wrapping_sub(r.top))
 }
