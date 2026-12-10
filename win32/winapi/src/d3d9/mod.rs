@@ -263,6 +263,9 @@ pub struct State {
     pub depth_stencil: u32,
     /// Between BeginScene and EndScene (wined3d's device->inScene).
     pub in_scene: bool,
+    /// Issued queries: the draw count at their D3DISSUE_BEGIN, and (once D3DISSUE_END has been
+    /// issued) their result.
+    pub queries: HashMap<u32, (u64, Option<u32>)>,
     pub render_targets: [u32; 4],
     /// Render states by D3DRENDERSTATETYPE, texture stage states by stage and type, sampler
     /// states by sampler (`sampler_index`) and type: Wine's defaults from CreateDevice/Reset.
@@ -7539,7 +7542,11 @@ pub mod IDirect3DQuery9 {
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DQuery9::Release");
-        release(ctx, this)
+        let left = release(ctx, this);
+        if left == 0 {
+            lock().queries.remove(&this);
+        }
+        left
     }
 
     /// HRESULT (struct IDirect3DDevice9** ppDevice)
@@ -7571,8 +7578,36 @@ pub mod IDirect3DQuery9 {
 
     /// HRESULT (DWORD dwIssueFlags)
     #[win32_derive::dllexport]
-    pub fn Issue(_ctx: &mut Context, _this: u32, _dwIssueFlags: u32) -> u32 {
+    // An occlusion query counts the samples drawn between D3DISSUE_BEGIN and D3DISSUE_END:
+    // none when nothing was drawn (Wine's test_occlusion_query), else a full screen of them (the
+    // samples aren't counted: faked).
+    // Wine: dlls/wined3d/query.c wined3d_query_issue, occlusion_query_ops_issue
+    // provenance: wine-informed dlls/wined3d/query.c wined3d_query_issue
+    pub fn Issue(_ctx: &mut Context, this: u32, dwIssueFlags: u32) -> u32 {
         note("IDirect3DQuery9::Issue");
+        const D3DISSUE_END: u32 = 1;
+        const D3DISSUE_BEGIN: u32 = 2;
+        let mut st = lock();
+        let draws = st.draws;
+        let occlusion = st.objects.get(&this).is_some_and(|o| o.format == 9);
+        let q = st.queries.entry(this).or_insert((draws, None));
+        if dwIssueFlags & D3DISSUE_BEGIN != 0 {
+            q.0 = draws;
+        }
+        if dwIssueFlags & D3DISSUE_END != 0 {
+            let value = if !occlusion {
+                1
+            } else if draws > q.0 {
+                crate::faked::faked!(
+                    "d3d9",
+                    "occlusion query: a full screen of samples whenever anything was drawn"
+                );
+                1280 * 720
+            } else {
+                0
+            };
+            q.1 = Some(value);
+        }
         S_OK
     }
 
@@ -7586,22 +7621,42 @@ pub mod IDirect3DQuery9 {
         _dwGetDataFlags: u32,
     ) -> u32 {
         note("IDirect3DQuery9::GetData");
-        // Every query is done at once: an event has happened (TRUE), an occlusion query saw a
-        // full screen of pixels, a timestamp is the frame count.
+        // Every issued query is done at once: an event has happened (TRUE), an occlusion query
+        // has its Issue's count. One never ended: Wine's d3d9_query_GetData answers S_OK with
+        // the buffer cleared and its first data-size bytes 0xdd (wined3d's
+        // WINED3DERR_INVALIDCALL for a query not started).
+        // provenance: wine-informed dlls/d3d9/query.c d3d9_query_GetData
         // Wine: dlls/wined3d/query.c wined3d_query_get_data copies min(size, the query's data
         // size) bytes, nothing past them (it zeroed all dwSize bytes and stored 4 whatever
         // dwSize was); the memcpy into a buffer outside the memory faults (guest::bad_pointer,
         // D3DERR_INVALIDCALL).
+        let Some(value) = lock().queries.get(&this).and_then(|q| q.1) else {
+            if pData != 0 {
+                let n = GetDataSize(ctx, this).min(dwSize) as usize;
+                // (A size past 64K is written as 64K: no query's data is near it.)
+                let mut b = vec![0u8; dwSize.min(0x1_0000) as usize];
+                if let Some(head) = b.get_mut(..n) {
+                    head.fill(0xdd);
+                }
+                if !crate::guest::write_user(&mut ctx.memory, pData, &b) {
+                    crate::guest::bad_pointer("IDirect3DQuery9::GetData", pData);
+                    return D3DERR_INVALIDCALL;
+                }
+            }
+            return S_OK;
+        };
         if pData != 0 && dwSize != 0 {
-            let value = match lock().objects.get(&this).map_or(0, |o| o.format) {
-                9 => 1280 * 720,
-                _ => 1,
-            };
             let mut out = [0u8; 24];
             for (d, s) in out.iter_mut().zip(u32::to_le_bytes(value)) {
                 *d = s;
             }
-            let n = (dwSize as usize).min(GetDataSize(ctx, this) as usize);
+            // wined3d keeps an occlusion count as 64 bits and copies min(size, 8) bytes of it
+            // (device.c:6723 reads both dwords); other queries their d3d9 data size.
+            let size = match lock().objects.get(&this).map_or(0, |o| o.format) {
+                9 => 8,
+                _ => GetDataSize(ctx, this),
+            };
+            let n = (dwSize as usize).min(size as usize);
             if !crate::guest::write_user(&mut ctx.memory, pData, out.get(..n).unwrap_or(&[])) {
                 crate::guest::bad_pointer("IDirect3DQuery9::GetData", pData);
                 return D3DERR_INVALIDCALL;
@@ -7626,7 +7681,7 @@ mod guest_range_tests {
 
     /// IDirect3DQuery9::GetData copies min(dwSize, the query's data size) bytes and nothing past
     /// them (Wine: wined3d/query.c wined3d_query_get_data): a dwSize far past the guest memory
-    /// with the 4 bytes of an occlusion query at its end is S_OK (it sliced dwSize bytes and
+    /// with the 8 bytes of an occlusion count at its end is S_OK (it sliced dwSize bytes and
     /// panicked); a buffer outside the memory fails.
     #[test]
     fn query_get_data_copies_its_size() {
@@ -7639,10 +7694,14 @@ mod guest_range_tests {
                 ..Default::default()
             },
         ); // OCCLUSION
+        // Something drawn between BEGIN and END: a full screen of samples.
+        IDirect3DQuery9::Issue(&mut ctx, q, 2);
+        lock().draws += 1;
+        IDirect3DQuery9::Issue(&mut ctx, q, 1);
         let end = ctx.memory.bytes.len() as u32;
         use IDirect3DQuery9::GetData;
-        assert_eq!(GetData(&mut ctx, q, end - 4, 0x7fff_ffff, 0), S_OK);
-        assert_eq!(ctx.memory.read::<u32>(end - 4), 1280 * 720);
+        assert_eq!(GetData(&mut ctx, q, end - 8, 0x7fff_ffff, 0), S_OK);
+        assert_eq!(ctx.memory.read::<u32>(end - 8), 1280 * 720);
         ctx.memory.write::<u32>(0x2000, 0xdddd_dddd);
         assert_eq!(GetData(&mut ctx, q, 0x2000, 2, 0), S_OK);
         assert_eq!(
@@ -7651,6 +7710,7 @@ mod guest_range_tests {
         );
         assert_eq!(GetData(&mut ctx, q, end - 2, 4, 0), D3DERR_INVALIDCALL);
         lock().objects.remove(&q);
+        lock().queries.remove(&q);
     }
 
     /// GetFunction (Wine: wined3d/shader.c wined3d_shader_get_byte_code): NULL data stores the
