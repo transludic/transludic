@@ -124,6 +124,11 @@ fn drive_relative_names_use_their_own_drive() {
             assert_eq!(super::extra::full_path("D:..\\..\\x"), "D:\\x");
             assert_eq!(super::extra::full_path("x"), "C:\\GAME\\x");
             assert_eq!(super::extra::full_path("\\x"), "C:\\x");
+            // The letter as written: name[0] for an absolute name and for another drive's
+            // relative one without "=X:"; the current directory's for its own drive.
+            assert_eq!(super::extra::full_path("c:\\x"), "c:\\x");
+            assert_eq!(super::extra::full_path("d:x"), "d:\\x");
+            assert_eq!(super::extra::full_path("c:x"), "C:\\GAME\\x");
             // An "=D:" variable is D:'s directory for D:-relative names (Wine's lookup).
             super::env::env_set("=D:", Some("D:\\DATA".into()));
             assert_eq!(super::extra::full_path("D:x"), "D:\\DATA\\x");
