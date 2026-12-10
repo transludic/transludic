@@ -1285,9 +1285,8 @@ fn cube_map_faces_as_wine() {
     });
 }
 
-// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_attach_surface,
-// ddraw_surface_delete_attached_surface, ddraw_surface_cleanup (the release counts are read from
-// Wine's source; the caps are test_surface_attachment's)
+// provenance: clean (values recorded by running tools/wineprobe/ddraw_flip.c under Wine 12: the
+// caps 0x30/0x14/0x10, SURFACEALREADYATTACHED, SURFACENOTATTACHED, b's references 2 then 1)
 /// A flip chain built with AddAttachedSurface from IDirectDraw surfaces, step by step as Wine's
 /// dlls/ddraw/surface.c ddraw_surface_attach_surface, ddraw_surface_delete_attached_surface and
 /// ddraw_surface_cleanup do it (ddraw1.c test_surface_attachment checks the same caps): the
@@ -1488,9 +1487,8 @@ fn primary_flip_chain_attachment_as_wine() {
     );
 }
 
-// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_create (is_flip_chain_start, line
-// 7134), ddraw_surface_delete_attached_surface (2290-2294): values read from Wine's source until
-// tools/wineprobe/ddraw_flip.c is recorded under Wine 12
+// provenance: clean (values recorded by running tools/wineprobe/ddraw_flip.c under Wine 12:
+// Delete.last_front 0x88760014, front.caps 0x8238 count 2, Flip 0)
 /// A CreateSurface flip chain's front is its start (Wine's is_flip_chain_start, issue 689):
 /// DeleteAttachedSurface of the front from the last back buffer is refused and changes
 /// nothing; over-releasing the last back buffer ends (no endless detach loop).
