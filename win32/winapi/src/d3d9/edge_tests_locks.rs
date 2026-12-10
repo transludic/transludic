@@ -60,14 +60,66 @@ fn lock_rect_bounds_and_nesting() {
             let (hr, got) = lock_at(&mut ctx, [0, 0, 8, 8]);
             assert_eq!(hr, D3DERR_INVALIDCALL);
             assert_eq!(got, [0xdead_beef, 0xdead_beef]);
-            IDirect3DSurface9::UnlockRect(&mut ctx, s);
+            assert_eq!(IDirect3DSurface9::UnlockRect(&mut ctx, s), S_OK);
             assert_eq!(lock_at(&mut ctx, [0, 0, 8, 8]).0, S_OK);
+            assert_eq!(IDirect3DSurface9::UnlockRect(&mut ctx, s), S_OK);
+            // Not locked: D3DERR_INVALIDCALL for a plain surface (test_lockrect_invalid).
+            assert_eq!(
+                IDirect3DSurface9::UnlockRect(&mut ctx, s),
+                D3DERR_INVALIDCALL
+            );
+        },
+    );
+}
+
+/// A DEFAULT-pool DXT surface refuses a rectangle off its blocks or outside it (Wine:
+/// wined3d_device_context_map refuses a bad box of a block format without CPU access); a
+/// MANAGED one maps it anyway. A 2D texture's level answers D3D_OK to an UnlockRect with
+/// nothing locked (test_lockrect_invalid).
+#[test]
+fn lock_rect_dxt_default_pool() {
+    in_own_process(
+        concat!(module_path!(), "::lock_rect_dxt_default_pool"),
+        || {
+            let mut ctx = context();
+            let (def, man, tex, out, rect) =
+                (0x9200_0011, 0x9200_0012, 0x9200_0013, 0x2000, 0x2100);
+            put(
+                def,
+                surface(16, 16, D3DFMT_DXT1, 0, D3DPOOL_DEFAULT, 0),
+                Kind::Surface,
+            );
+            put(man, surface(16, 16, D3DFMT_DXT1, 0, 1, tex), Kind::Surface);
+            put(tex, surface(16, 16, D3DFMT_DXT1, 0, 1, 0), Kind::Texture);
+            for (r, ok) in [
+                ([0, 0, 4, 4], true),
+                ([4, 4, 16, 16], true),
+                ([1, 0, 4, 4], false),
+                ([0, 0, 3, 4], false),
+                ([0, 0, 20, 4], false),
+            ] {
+                for (s, managed) in [(def, false), (man, true)] {
+                    ctx.memory.write::<[i32; 4]>(rect, r);
+                    let hr = IDirect3DSurface9::LockRect(&mut ctx, s, out, rect, 0);
+                    let want = if ok || managed {
+                        S_OK
+                    } else {
+                        D3DERR_INVALIDCALL
+                    };
+                    assert_eq!(hr, want, "{r:?} managed {managed}");
+                    if hr == S_OK {
+                        assert_eq!(IDirect3DSurface9::UnlockRect(&mut ctx, s), S_OK);
+                    }
+                }
+            }
+            assert_eq!(IDirect3DSurface9::UnlockRect(&mut ctx, man), S_OK);
         },
     );
 }
 
 /// LockBox of a 4x4x2 volume: test_lockbox_invalid's boxes, a box far past the volume (which
-/// overflowed front * slice pitch), nested locks and an UnlockBox with nothing locked.
+/// overflowed front * slice pitch), nested locks and an UnlockBox with nothing locked; a failed
+/// lock's D3DLOCKED_BOX has pBits NULL (test_volume_locking).
 #[test]
 fn lock_box_bounds_and_nesting() {
     in_own_process(
@@ -113,11 +165,15 @@ fn lock_box_bounds_and_nesting() {
                     assert_eq!(IDirect3DVolume9::UnlockBox(&mut ctx, v), S_OK);
                 } else {
                     assert_eq!(hr, D3DERR_INVALIDCALL, "{b:?}");
-                    assert_eq!([row, slice, bits], [1, 2, 3]);
+                    // A failed lock writes pBits NULL (test_volume_locking).
+                    assert_eq!([row, slice, bits], [16, 64, 0]);
                 }
             }
             assert_eq!(lock_at(&mut ctx, [0, 0, 2, 2, 0, 1]).0, S_OK);
-            assert_eq!(lock_at(&mut ctx, [0, 0, 2, 2, 0, 1]).0, D3DERR_INVALIDCALL);
+            assert_eq!(
+                lock_at(&mut ctx, [0, 0, 2, 2, 0, 1]),
+                (D3DERR_INVALIDCALL, [16, 64, 0])
+            );
             assert_eq!(IDirect3DVolume9::UnlockBox(&mut ctx, v), S_OK);
             assert_eq!(IDirect3DVolume9::UnlockBox(&mut ctx, v), D3DERR_INVALIDCALL);
         },

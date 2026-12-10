@@ -473,10 +473,15 @@ pub fn parse(tokens: &[u32]) -> Result<Shader, String> {
                 }
             }
         }
-        // A shader model 2+ length that leaves out sources the opcode reads (issue 1064):
-        // refused, as Windows' runtime validation refuses the shader, rather than translated
-        // with missing operands.
+        // A shader model 2+ length that leaves out sources the opcode reads (issue 1064): the
+        // shader is refused here, when a backend translates it, rather than translated with
+        // missing operands (its draws are skipped). Windows' runtime refuses it earlier, at
+        // Create*Shader, which accepts it here: logged as faked.
         if version.major >= 2 && sm2_sources(opcode, version).is_some_and(|n| i.src.len() < n) {
+            crate::faked::faked!(
+                "d3d9",
+                "a shader model 2+ instruction missing sources: refused at translation (draws skipped), not by Create*Shader as Windows does"
+            );
             return Err(format!(
                 "opcode {opcode}: {} sources, it reads {}",
                 i.src.len(),

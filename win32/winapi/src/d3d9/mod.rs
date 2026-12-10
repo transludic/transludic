@@ -1553,6 +1553,21 @@ const D3DLOCK_READONLY: u32 = 0x10;
 /// LockRect of a surface: fills D3DLOCKED_RECT { Pitch, pBits } (pBits at `rect`'s corner).
 /// A D3DLOCK_READONLY lock leaves what GL has as it is: Halo reads two textures so 16 times a
 /// frame on the CPU (a 512x256 R5G6B5 and a 256x256 DXT3), and each lock re-uploaded them.
+/// Wine: dlls/wined3d/resource.c wined3d_resource_check_box_dimensions for a rectangle
+/// (left, top, right, bottom) of a `width` x `height` surface with `block`-pixel blocks.
+fn box_fits(r: [i32; 4], (width, height): (u32, u32), block: u32) -> bool {
+    let [l, t, rr, b] = r.map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+    let off = |v: u32| v.checked_rem(block).unwrap_or(0) != 0;
+    l < rr
+        && rr <= width
+        && t < b
+        && b <= height
+        && !off(l)
+        && !off(t)
+        && (!off(rr) || rr == width)
+        && (!off(b) || b == height)
+}
+
 fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32) -> u32 {
     // A surface whose texture has a DC out can't be locked (Wine: wined3d/texture.c
     // wined3d_texture_sub_resource_map, WINED3D_TEXTURE_DC_IN_USE).
@@ -1572,6 +1587,12 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32
 /// its lock counted, and its pitch and the address of `rect`'s corner.
 fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(u32, u32), u32> {
     let read_only = flags & D3DLOCK_READONLY != 0;
+    // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map: "Sub-resource is already
+    // mapped" -> WINED3DERR_INVALIDCALL, the D3DLOCKED_RECT left as it was (issue 1044); before
+    // anything else happens to the surface (a read back, its memory made).
+    if lock().objects.get(&surface).is_some_and(|o| o.locks != 0) {
+        return Err(D3DERR_INVALIDCALL);
+    }
     if let Some(o) = lock().objects.get(&surface)
         && o.data != 0
     {
@@ -1587,10 +1608,16 @@ fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(
     let Some((data, o)) = object_data(ctx, surface) else {
         return Err(D3DERR_INVALIDCALL);
     };
-    // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map: "Sub-resource is already
-    // mapped" -> WINED3DERR_INVALIDCALL, the D3DLOCKED_RECT left as it was (issue 1044).
-    if o.locks != 0 {
-        return Err(D3DERR_INVALIDCALL);
+    // A rectangle outside the surface or off its blocks: mapped anyway for a 2D resource
+    // (below), except a block-compressed one without CPU access (the DEFAULT pool), which Wine
+    // refuses (dlls/wined3d/device.c wined3d_device_context_map, resource.c
+    // wined3d_resource_check_box_dimensions).
+    if rect != 0 {
+        let (block, _) = format_block(o.format);
+        let r: [i32; 4] = ctx.memory.read(rect);
+        if block > 1 && o.pool == D3DPOOL_DEFAULT && !box_fits(r, (o.width, o.height), block) {
+            return Err(D3DERR_INVALIDCALL);
+        }
     }
     {
         let mut st = lock();
@@ -1839,13 +1866,34 @@ fn union_rect(prev: Option<[u32; 4]>, next: Option<[u32; 4]>) -> Option<[u32; 4]
 
 // provenance: wine-informed dlls/d3d9/surface.c d3d9_surface_UnlockRect
 /// UnlockRect of a surface (or a texture's level).
-fn unlock_rect(surface: u32) {
+/// Whether the surface was locked (Wine's unmap of an unmapped one: WINEDDERR_NOTLOCKED).
+fn unlock_rect(surface: u32) -> bool {
     let mut st = lock();
+    let mut was = false;
     if let Some(o) = st.objects.get_mut(&surface) {
+        was = o.locks != 0;
         o.locks = o.locks.saturating_sub(1);
     }
     // Wine: dlls/d3d9/surface.c d3d9_surface_UnlockRect (d3d9_texture_flag_auto_gen_mipmap)
     flag_autogen(&mut st, surface);
+    was
+}
+
+// provenance: wine-informed dlls/d3d9/surface.c d3d9_surface_UnlockRect
+/// UnlockRect's answer: D3D_OK, or for a surface that wasn't locked, D3D_OK if it is a 2D
+/// texture's level and D3DERR_INVALIDCALL otherwise (Wine: dlls/d3d9/surface.c
+/// d3d9_surface_UnlockRect, WINEDDERR_NOTLOCKED; d3d9 tests test_lockrect_invalid).
+fn unlock_rect_hr(surface: u32) -> u32 {
+    if unlock_rect(surface) {
+        return S_OK;
+    }
+    let st = lock();
+    let parent = st.objects.get(&surface).map_or(0, |o| o.parent);
+    let texture = st
+        .objects
+        .get(&parent)
+        .is_some_and(|p| p.kind == Some(Kind::Texture));
+    if texture { S_OK } else { D3DERR_INVALIDCALL }
 }
 
 /// The surfaces with a DC out (GetDC until ReleaseDC): (surface, its texture or itself, DC).
@@ -2016,14 +2064,26 @@ fn surface_release_dc(this: u32, hdc: u32) -> u32 {
 
 /// LockBox of a volume: D3DLOCKED_BOX { RowPitch, SlicePitch, pBits }.
 fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32) -> u32 {
-    let Some((data, o)) = object_data(ctx, volume) else {
-        return D3DERR_INVALIDCALL;
+    // A failed lock still writes the D3DLOCKED_BOX, with pBits NULL (Wine: dlls/d3d9/volume.c
+    // d3d9_volume_LockBox; d3d9 tests test_volume_locking).
+    let fail = |ctx: &mut Context, o: Option<&Object>| {
+        let (pitch, slice) = o.map_or((0, 0), |o| image_size(o.format, o.width, o.height));
+        ctx.memory.write::<[u32; 3]>(locked, [pitch, slice, 0]);
+        D3DERR_INVALIDCALL
     };
     // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map: already mapped ->
-    // WINED3DERR_INVALIDCALL (d3d9 tests test_lockbox_invalid).
-    if o.locks != 0 {
-        return D3DERR_INVALIDCALL;
+    // WINED3DERR_INVALIDCALL (d3d9 tests test_lockbox_invalid), before anything else.
+    let held = lock()
+        .objects
+        .get(&volume)
+        .filter(|o| o.locks != 0)
+        .cloned();
+    if let Some(o) = held {
+        return fail(ctx, Some(&o));
     }
+    let Some((data, o)) = object_data(ctx, volume) else {
+        return fail(ctx, None);
+    };
     let (block, bytes) = format_block(o.format);
     let bx = (bx != 0).then(|| ctx.memory.read::<[u32; 6]>(bx));
     // Wine: dlls/wined3d/resource.c wined3d_resource_check_box_dimensions; for a volume
@@ -2043,7 +2103,7 @@ fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32) -> u32 {
             || off_block(r, o.width)
             || off_block(b, o.height)
         {
-            return D3DERR_INVALIDCALL;
+            return fail(ctx, Some(&o));
         }
     }
     if let Some(o) = lock().objects.get_mut(&volume) {
@@ -6750,8 +6810,7 @@ pub mod IDirect3DSurface9 {
     #[win32_derive::dllexport]
     pub fn UnlockRect(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DSurface9::UnlockRect");
-        super::unlock_rect(this);
-        S_OK
+        super::unlock_rect_hr(this)
     }
 
     /// HRESULT (HDC* phdc)
@@ -7519,15 +7578,16 @@ pub mod IDirect3DTexture9 {
     #[win32_derive::dllexport]
     pub fn UnlockRect(ctx: &mut Context, this: u32, Level: u32) -> u32 {
         note("IDirect3DTexture9::UnlockRect");
-        if let Some(s) = super::level(this, 0, Level) {
-            super::unlock_rect(s);
-        }
-        if Level == 0
-            && let Some(s) = super::level(this, 0, 0)
-        {
+        // Wine: dlls/d3d9/texture.c d3d9_texture_2d_UnlockRect (an invalid level:
+        // D3DERR_INVALIDCALL; else the surface's UnlockRect)
+        let Some(s) = super::level(this, 0, Level) else {
+            return D3DERR_INVALIDCALL;
+        };
+        let hr = super::unlock_rect_hr(s);
+        if Level == 0 {
             backend::dump_unlocked(ctx, &lock(), s);
         }
-        S_OK
+        hr
     }
 
     /// HRESULT (const RECT *dirty_rect)
@@ -7779,10 +7839,12 @@ pub mod IDirect3DCubeTexture9 {
     #[win32_derive::dllexport]
     pub fn UnlockRect(_ctx: &mut Context, this: u32, FaceType: u32, Level: u32) -> u32 {
         note("IDirect3DCubeTexture9::UnlockRect");
-        if let Some(s) = super::level(this, FaceType, Level) {
-            super::unlock_rect(s);
+        // Wine: dlls/d3d9/texture.c d3d9_texture_cube_UnlockRect (an invalid face or level:
+        // D3DERR_INVALIDCALL; else the surface's UnlockRect)
+        match super::level(this, FaceType, Level) {
+            Some(s) => super::unlock_rect_hr(s),
+            None => D3DERR_INVALIDCALL,
         }
-        S_OK
     }
 
     /// HRESULT (D3DCUBEMAP_FACES face; const RECT *dirty_rect)
