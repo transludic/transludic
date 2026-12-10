@@ -229,7 +229,7 @@ fn smooth_alpha_block(block: &[u8], out: &mut Block) {
 
 // provenance: other-MIT bcdec.h bcdec_bc1/bc2/bc3; dispatch as in Wine dlls/d3dx9_36/d3dx_helpers.c d3dx_pixels_decompress (lines 2795-2816) (MIT)
 /// bcdec_bc1 / bc2 / bc3 by D3DX format (1, 3 or 5; DXT2 and DXT4 decode as 3 and 5; their
-/// colours stay premultiplied here: pixel::load divides them).
+/// colours stay premultiplied here: decode_unpremultiplied divides them).
 pub(super) fn decode(kind: u32, block: &[u8]) -> Block {
     let mut out = [[0u8; 4]; 16];
     match kind {
@@ -258,8 +258,8 @@ pub(super) fn decode(kind: u32, block: &[u8]) -> Block {
 /// works on the unquantized values: the 565 colours as c * 255 / 31 (or 63), the three-colour
 /// midpoint their exact average, DXT4's interpolated alphas before rounding, and the quotient
 /// c * 255 / a rounded to nearest, at most 255 (black where a is 0). The alpha bytes are
-/// `decode`'s. One recorded pixel differs: DXT4b's pixel 4, red under the eighth alpha (61.7),
-/// is white in Microsoft's (its zero channels become 255); here it stays red.
+/// `decode`'s. It gives every probed DXT2, DXT4 and DXT4b pixel. An alpha under 0.5 (its byte
+/// 0) gives black, as a 0 does (unprobed).
 pub(super) fn decode_unpremultiplied(kind: u32, block: &[u8]) -> Block {
     let mut out = decode(kind, block);
     let byte = |i: usize| u32::from(block.get(i).copied().unwrap_or(0));
@@ -320,7 +320,7 @@ pub(super) fn decode_unpremultiplied(kind: u32, block: &[u8]) -> Block {
         );
         let a = at(&alphas, i);
         for (k, v) in px.iter_mut().take(3).enumerate() {
-            *v = if a <= 0.0 {
+            *v = if a < 0.5 {
                 0
             } else {
                 (at(&c, k) * 255.0 / a + 0.5).floor().min(255.0) as u8

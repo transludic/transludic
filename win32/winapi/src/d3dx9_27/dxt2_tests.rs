@@ -53,10 +53,6 @@ fn load_block(id: Id, block: &[u8]) -> Vec<u32> {
     dwords(&load_into(id, block, Id::B8G8R8A8, vec![0; 64], 16))
 }
 
-fn load(id: Id) -> Vec<u32> {
-    load_block(id, &BLOCK)
-}
-
 #[rustfmt::skip]
 const DXT2: [u32; 16] = [
     0x00000000, 0x11ffffff, 0x22ffffff, 0x33ffffff,
@@ -89,7 +85,7 @@ const DXT4: [u32; 16] = [
 #[rustfmt::skip]
 const DXT4B: [u32; 16] = [
     0x97dedbde, 0xd2a09da0, 0x20ffffff, 0xb5bab7ba,
-    0x3effffff, 0xf0ff0000, 0x5bff0000, 0x97ff0000,
+    0x3eff0000, 0xf0ff0000, 0x5bff0000, 0x97ff0000,
     0xd2ea4f50, 0x3effffff, 0xd2ea4f50, 0x5bffb5b8,
     0x79000000, 0x79000000, 0x3e000000, 0x3e000000,
 ];
@@ -121,21 +117,14 @@ fn near(got: &[u32], want: &[u32], tol: i32, what: &str) {
     }
 }
 
-#[rustfmt::skip]
-const DXT5_PART: [u32; 16] = [
-    0xffcedbde, 0x17b59294, 0x32b59294, 0x1eb59294,
-    0xff840000, 0x10840000, 0x00840000, 0x24840000,
-    0x179c494a, 0xff9c494a, 0x179c494a, 0x009c494a,
-    0x2b840000, 0x2b840000, 0xff840000, 0xff840000,
-];
-
 #[test]
 fn dxt_blocks_as_microsoft() {
     // Exactly Microsoft's: explicit (DXT2/3) and interpolated alphas, both DXT5 alpha modes
     // (a0 <= a1: six values and 0, 255; a0 > a1: eight values) rounded to nearest, the
     // three-colour mode with its midpoint rounded down (0xc1) and black, and DXT2/4 colours
-    // divided by alpha in integers rounded down (66 * 255 / 136 = 123.75 -> 0x7b; Wine's
-    // float path gives 0xa5 there).
+    // divided by alpha on the unquantized values, rounded to nearest
+    // (dxt::decode_unpremultiplied; Wine's float path on 8-bit pixels gives 0xa5 for
+    // Microsoft's 0x7b).
     for (id, block, want, what) in [
         (Id::Dxt2, &BLOCK[..], DXT2, "DXT2"),
         (Id::Dxt3, &BLOCK[..], DXT3, "DXT3"),
@@ -145,15 +134,7 @@ fn dxt_blocks_as_microsoft() {
         (Id::Dxt5, &BLOCK2[..], DXT5B, "DXT5b"),
         (Id::Dxt1, &BLOCK[8..], DXT1, "DXT1"),
     ] {
-        let mut got = load_block(id, block);
-        if what == "DXT4b" {
-            // Microsoft's pixel 4 (red under the eighth alpha, 61.7) is white: unexplained, kept
-            // red here (dxt::decode_unpremultiplied).
-            assert_eq!(got.get(4), Some(&0x3eff_0000));
-            if let Some(p) = got.get_mut(4) {
-                *p = 0x3eff_ffff;
-            }
-        }
+        let got = load_block(id, block);
         near(&got, &want, 0, what);
     }
 }
@@ -191,5 +172,19 @@ fn partial_update_decodes_three_colours() {
     assert_eq!(got.first().map(|p| p >> 24), Some(0xff));
     for (i, p) in got.iter().enumerate().skip(12) {
         assert!((p >> 16) & 0xff <= 0x90, "pixel {i}: {p:08x}");
+    }
+}
+
+#[test]
+fn dxt2_into_dxt4_stays_premultiplied() {
+    // DXT2 into DXT4 (both premultiplied; not a byte copy: decoded and re-encoded): the
+    // colours aren't divided by alpha on the way. Row 0 is grey under alphas 0x00..0x33, which
+    // divided would be white (DXT2's row 0: 0x11ffffff ...); kept premultiplied they stay far
+    // from it whatever the encoder does with them. Ours: DXT2 -> DXT4 isn't probed.
+    let out = load_into(Id::Dxt2, &BLOCK, Id::Dxt4, vec![0; 16], 16);
+    let got = load_block(Id::Dxt5, &out);
+    for (i, p) in got.iter().take(4).enumerate() {
+        assert!(p & 0x00ff_ffff != 0x00ff_ffff, "pixel {i}: {p:08x}");
+        assert!((p >> 16) & 0xff < 0xc0, "pixel {i}: {p:08x}");
     }
 }

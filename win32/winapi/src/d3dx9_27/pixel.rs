@@ -1508,13 +1508,15 @@ pub(super) fn load(
     }
 
     if sd.compressed() {
-        // DXT2/DXT4 into a destination without premultiplied alpha: decoded with the colours
+        // DXT2/DXT4 into a destination without premultiplied alpha (filter carries PMA_IN from
+        // the source's format and PMA_OUT from the destination's, above): decoded with the colours
         // divided by alpha as Microsoft's d3dx9_27 does it (dxt::decode_unpremultiplied;
         // issue 980). Wine's D3DX_FILTER_PMA_IN conversion on the 8-bit pixels gives other
         // values (0xa3 for Microsoft's 0x79): Microsoft's wins, and the flag is spent here. A
         // premultiplied destination keeps the premultiplied colours: PMA_IN and PMA_OUT cancel
         // in conv_flags, as in Wine.
-        let unpremultiply = sd.flags & FMT_PM_ALPHA != 0 && dd.flags & FMT_PM_ALPHA == 0;
+        // (As conv_flags decides it: PMA_IN without PMA_OUT, a caller's PMA_OUT included.)
+        let unpremultiply = filter & D3DX_FILTER_PMA == D3DX_FILTER_PMA_IN;
         let (mut unc, ud) = decompress(src, sd, false, unpremultiply)?;
         unc.size = src.size;
         if unpremultiply {

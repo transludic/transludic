@@ -116,3 +116,77 @@ fn clone_struct_texture_string() {
         },
     );
 }
+
+/// A texture member of a struct (only a hand-made effect has one: Microsoft's compiler refuses
+/// objects in structs, X3082; here s.f is retyped): the clone holds its own reference, as for a
+/// top-level texture, never the bare pointer. Ours: no Microsoft probe can make this effect.
+#[test]
+fn clone_struct_member_texture() {
+    in_own_process(
+        concat!(module_path!(), "::clone_struct_member_texture"),
+        || {
+            let mut ctx = setup();
+            let c = &mut ctx;
+            let n = CLONE_FX.len() as u32;
+            assert_eq!(D3DXCreateEffect(c, DEV, SRC, n, 0, 0, 0, 0, OUT, 0), 0);
+            let fx = c.memory.read::<u32>(OUT);
+            assert_eq!(
+                d3d9::IDirect3DDevice9::CreateTexture(c, DEV, 4, 4, 1, 0, 21, 1, OUT, 0),
+                0
+            );
+            let tex = c.memory.read::<u32>(OUT);
+            super::effect::test_set_object(fx, "s.f", super::fx::PT_TEXTURE, tex);
+            assert_eq!(refs(c, tex), 2);
+            assert_eq!(ID3DXEffect::CloneEffect(c, fx, DEV, OUT), 0);
+            let clone = c.memory.read::<u32>(OUT);
+            assert_eq!(refs(c, tex), 3, "the clone's own reference");
+            // (The clone is made from the effect's data, where s.f is a float: the same
+            // hand-made retype, so its Release sees the texture.)
+            super::effect::test_set_object(clone, "s.f", super::fx::PT_TEXTURE, 0);
+            ID3DXEffect::Release(c, fx);
+            assert_eq!(refs(c, tex), 2);
+            assert_eq!(super::effect::test_get_word(clone, "s.f"), tex);
+            ID3DXEffect::Release(c, clone);
+            assert_eq!(refs(c, tex), 1);
+        },
+    );
+}
+
+/// Wine's copy_parameter: a texture goes to a clone only on the same device, and a NULL one not
+/// at all; a clone to another device leaves it unset and takes no reference.
+#[test]
+fn clone_other_device_and_null_texture() {
+    in_own_process(
+        concat!(module_path!(), "::clone_other_device_and_null_texture"),
+        || {
+            let mut ctx = setup();
+            let c = &mut ctx;
+            let n = CLONE_FX.len() as u32;
+            assert_eq!(D3DXCreateEffect(c, DEV, SRC, n, 0, 0, 0, 0, OUT, 0), 0);
+            let fx = c.memory.read::<u32>(OUT);
+            let t = s(c, 2, "t");
+            // NULL in the source: NULL in the clone.
+            assert_eq!(ID3DXEffect::CloneEffect(c, fx, DEV, OUT), 0);
+            let clone = c.memory.read::<u32>(OUT);
+            assert_eq!(ID3DXEffect::GetTexture(c, clone, t, BUF), 0);
+            assert_eq!(c.memory.read::<u32>(BUF), 0);
+            ID3DXEffect::Release(c, clone);
+            assert_eq!(
+                d3d9::IDirect3DDevice9::CreateTexture(c, DEV, 4, 4, 1, 0, 21, 1, OUT, 0),
+                0
+            );
+            let tex = c.memory.read::<u32>(OUT);
+            assert_eq!(ID3DXEffect::SetTexture(c, fx, t, tex), 0);
+            assert_eq!(refs(c, tex), 2);
+            // Another device: unset, no reference taken.
+            assert_eq!(ID3DXEffect::CloneEffect(c, fx, DEV + 1, OUT), 0);
+            let other = c.memory.read::<u32>(OUT);
+            assert_eq!(refs(c, tex), 2);
+            assert_eq!(ID3DXEffect::GetTexture(c, other, t, BUF), 0);
+            assert_eq!(c.memory.read::<u32>(BUF), 0);
+            ID3DXEffect::Release(c, other);
+            ID3DXEffect::Release(c, fx);
+            assert_eq!(refs(c, tex), 1);
+        },
+    );
+}

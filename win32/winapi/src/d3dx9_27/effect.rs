@@ -168,13 +168,16 @@ fn resolve_param(ctx: &Context, this: u32, h: u32) -> Option<(u32, usize)> {
 // provenance: wine-informed dlls/d3dx9_36/effect.c d3dx_effect_CloneEffect copy_parameter
 /// CloneEffect's copy of every top-level parameter's value and of the parameter, technique and
 /// pass annotations, from `src` into its fresh clone `dst` (same data, so the same parameter
-/// indices and layout; issue 978). Wine: dlls/d3dx9_36/effect.c copy_parameter: numbers and
-/// structs member by member, strings by pointer (the clone's own copy freed), textures and
-/// shaders by reference when both effects use one device, samplers not at all. Wine skips
+/// indices and layout; issue 978), after Wine's dlls/d3dx9_36/effect.c copy_parameter: numbers
+/// by value, textures and shaders by reference when both effects use one device and the
+/// source's is non-NULL, samplers not at all. Unlike Wine: structs go member by member (Wine
+/// memcpys them whole, object members included), and strings by pointer as Microsoft's
+/// d3dx9_27 does (Wine strdups), the clone's own copy freed. Wine skips
 /// pool-shared parameters, whose values its pool already shares; winapi's effects keep their
 /// own (the faked! site in `set_pool`), so those are copied as well (faked! below).
 fn copy_values(ctx: &mut Context, src: u32, dst: u32, device: u32) {
-    // (index, its words) for numbers and strings; (index, object) for references.
+    // (index, its words) for numbers; (index, pointer) for strings; (index, object) for
+    // textures and shaders.
     let Some((words, strs, refs, same_device, pooled)) = with(src, |e| {
         let f = &e.fx;
         let mut list: Vec<usize> = Vec::new();
@@ -215,7 +218,12 @@ fn copy_values(ctx: &mut Context, src: u32, dst: u32, device: u32) {
                 _ => {}
             }
         }
-        (words, strs, refs, e.device == device, e.pool != 0)
+        // D3DX_PARAMETER_SHARED (flag 1): a parameter the pool would share.
+        let shared = f
+            .top
+            .iter()
+            .any(|&p| f.params.get(p).is_some_and(|q| q.flags & 1 != 0));
+        (words, strs, refs, e.device == device, e.pool != 0 && shared)
     }) else {
         return;
     };
@@ -225,12 +233,19 @@ fn copy_values(ctx: &mut Context, src: u32, dst: u32, device: u32) {
             "ID3DXEffect::CloneEffect in a pool: shared parameters' values are copied to the clone (Wine leaves them to the pool)"
         );
     }
-    if !same_device {
+    if !same_device && refs.iter().any(|&(_, v)| v != 0) {
         crate::faked::faked!(
             "d3dx9",
-            "ID3DXEffect::CloneEffect to another device: textures and shaders are left unset, as Wine (not probed against Microsoft's d3dx9)"
+            "ID3DXEffect::CloneEffect to another device: the source's textures and shaders are left unset in the clone, as Wine (not probed against Microsoft's d3dx9)"
         );
     }
+    // Textures and shaders only to a clone on the same device, and only non-NULL ones (Wine:
+    // copy_parameter).
+    let refs: Vec<(usize, u32)> = if same_device {
+        refs.into_iter().filter(|&(_, v)| v != 0).collect()
+    } else {
+        Vec::new()
+    };
     // Strings: the clone gets the source's pointer, as Microsoft's d3dx9_27 (GetString of both
     // gives one pointer: tools/wineprobe/d3dx9_effect_clone_struct.ms-d3dx9_27.txt); Wine
     // strdups. Effects never free their strings (SetString and Release leave them), so the
@@ -2327,4 +2342,33 @@ pub mod ID3DXEffect {
         }))
     }
     // provenance-end
+}
+
+/// Tests: make parameter `name` of effect `this` an object of type `ty` (a struct member
+/// holding a texture, as only a hand-made effect has: Microsoft's compiler refuses objects in
+/// structs), holding `object` with the reference the effect holds; 0 only retypes it.
+#[cfg(test)]
+pub(super) fn test_set_object(this: u32, name: &str, ty: u32, object: u32) {
+    with(this, |e| {
+        let p = e.fx.get_parameter_by_name(None, name).unwrap();
+        e.fx.params[p].ty = ty;
+        e.fx.params[p].class = fx::PC_OBJECT;
+        if object != 0 {
+            let at = e.fx.params[p].data;
+            e.fx.set_word(at, object);
+        }
+    });
+    if object != 0 {
+        d3d9::addref(object);
+    }
+}
+
+/// Tests: the first word of parameter `name`'s value in effect `this`.
+#[cfg(test)]
+pub(super) fn test_get_word(this: u32, name: &str) -> u32 {
+    with(this, |e| {
+        let p = e.fx.get_parameter_by_name(None, name).unwrap();
+        e.fx.word(e.fx.params[p].data)
+    })
+    .unwrap_or(0)
 }
