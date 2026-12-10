@@ -52,6 +52,14 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
                     .then(|| crate::winmm::next_timer_in(host::host().time()))
                     .flatten()
             };
+            // A timer still due after run_timers is one this thread couldn't run (another
+            // thread's pass holds them, or its callback is running): wait_until would return at
+            // once, so this loop would spin with the turn held. Sleep a millisecond instead (the
+            // turn handed over), as a timed Sleep's wait does (review of 4cb25af6).
+            if due().is_some_and(|d| d <= 0) {
+                crate::gil::sleep(1);
+                continue;
+            }
             crate::gil::wait_until(
                 None,
                 || due().is_some_and(|d| d <= 0).then_some(()),

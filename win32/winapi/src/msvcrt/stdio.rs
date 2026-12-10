@@ -333,7 +333,11 @@ fn fd_close(fd: i32) -> bool {
     else {
         return false;
     };
-    if let Target::File(h) = f.target {
+    // The OS handle goes with the descriptor unless DuplicateHandle made another reference to
+    // it (the same value: kernel32's count, review of 4cb25af6).
+    if let Target::File(h) = f.target
+        && !kernel32::take_duplicate(h)
+    {
         kernel32::lock().objects.remove(crate::HANDLE::from_raw(h));
     }
     true

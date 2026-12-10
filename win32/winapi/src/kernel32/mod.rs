@@ -98,3 +98,5 @@ mod wine_ported_tests;
 mod tests_retro;
 #[cfg(test)]
 mod tests_minor;
+#[cfg(test)]
+mod tests_retro2;
