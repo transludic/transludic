@@ -141,6 +141,7 @@ fn ensure_std(ctx: &mut Context) {
 /// fdstart), 0-2 included once closed; the standard ones are set up first.
 fn new_fd(ctx: &mut Context, target: Target, text: bool, append: bool) -> i32 {
     ensure_std(ctx);
+    let handle = target_handle(&target);
     let mut st = state();
     let fd = (0..)
         .find(|&i| st.fds.get(i).is_none_or(|f| f.is_none()))
@@ -155,6 +156,8 @@ fn new_fd(ctx: &mut Context, target: Target, text: bool, append: bool) -> i32 {
             access: 3,
         },
     );
+    drop(st);
+    set_std_handle(ctx, fd as i32, handle);
     fd as i32
 }
 
@@ -331,17 +334,37 @@ fn fd_seek(fd: i32, pos: SeekFrom) -> Result<u64, i32> {
     r.map_err(|_| EINVAL)
 }
 
-fn fd_close(fd: i32) -> bool {
-    let Some(f) = state()
-        .fds
-        .get_mut(fd.max(0) as usize)
-        .and_then(|f| f.take())
-    else {
+/// Point kernel32's standard handle for descriptor 0, 1 or 2 at `handle` (0: none).
+// Wine: dlls/msvcrt/file.c msvcrt_set_fd and msvcrt_free_fd (SetStdHandle for fd < 3).
+fn set_std_handle(ctx: &mut Context, fd: i32, handle: u32) {
+    let which = match fd {
+        0 => -10i32,
+        1 => -11,
+        2 => -12,
+        _ => return,
+    };
+    kernel32::SetStdHandle(ctx, which as u32, handle);
+}
+
+/// The handle kernel32 knows a descriptor's target by (the console's are GetStdHandle's values).
+fn target_handle(target: &Target) -> u32 {
+    match *target {
+        Target::Console(i) => 0xF11E_0001u32.wrapping_add(u32::from(i)),
+        Target::File(h) => h,
+    }
+}
+
+fn fd_close(ctx: &mut Context, fd: i32) -> bool {
+    let Ok(i) = usize::try_from(fd) else {
+        return false;
+    };
+    let Some(f) = state().fds.get_mut(i).and_then(|f| f.take()) else {
         return false;
     };
     if let Target::File(h) = f.target {
         kernel32::lock().objects.remove(crate::HANDLE::from_raw(h));
     }
+    set_std_handle(ctx, fd, 0);
     true
 }
 
@@ -517,7 +540,8 @@ fn reopen(ctx: &mut Context, path: String, mode: String, file: u32) -> u32 {
     // freopen of stdout keeps descriptor 1 (issue 0912; Microsoft's msvcrt 6.00 and msvcr71 7.10
     // and Wine: tools/wineprobe/msvcrt_retro_minor2).
     if in_use(ctx, file) {
-        fd_close(file_fd(ctx, file));
+        let fd = file_fd(ctx, file);
+        fd_close(ctx, fd);
     }
     super::state().pushback.remove(&file);
     set_flags(ctx, file, 0);
@@ -580,7 +604,7 @@ pub fn fclose(ctx: &mut Context, file: u32) -> i32 {
     // _file keeps the closed descriptor (Microsoft natively and Wine 12: "after fclose file=3
     // flag=0", tools/wineprobe/msvcrt_iob_unused); the cleared flags mark the entry free.
     set_flags(ctx, file, 0);
-    if !fd_close(fd) || err { -1 } else { 0 }
+    if !fd_close(ctx, fd) || err { -1 } else { 0 }
 }
 
 #[win32_derive::dllexport(cdecl)]
@@ -1016,7 +1040,7 @@ pub fn _write(ctx: &mut Context, fd: i32, buf: u32, count: u32) -> i32 {
 
 #[win32_derive::dllexport(cdecl)]
 pub fn _close(ctx: &mut Context, fd: i32) -> i32 {
-    if fd_close(fd) {
+    if fd_close(ctx, fd) {
         0
     } else {
         set_errno(ctx, EBADF);

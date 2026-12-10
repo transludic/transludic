@@ -97,6 +97,18 @@ fn freopen_stdout_keeps_descriptor_1() {
             let fd = if f != 0 { _fileno(&mut c, f) } else { -2 };
             let line = format!("freopen(stdout) ok={} fileno={fd}", i32::from(f == stdout));
             wine_in(MS0_2, &line);
+            // The standard handle follows descriptor 1 to the file (Wine: dlls/msvcrt/file.c
+            // msvcrt_free_fd/msvcrt_set_fd call SetStdHandle for fd < 3).
+            let h = _get_osfhandle(&mut c, 1);
+            assert_ne!(h, 0xF11E_0002, "descriptor 1 is the file, not the console");
+            assert_eq!(crate::kernel32::GetStdHandle(&mut c, -11i32 as u32), h);
+            assert_eq!(_close(&mut c, 1), 0);
+            assert_eq!(crate::kernel32::GetStdHandle(&mut c, -11i32 as u32), 0);
+            // A negative descriptor closes nothing (stdin stays).
+            set_errno0(&mut c);
+            assert_eq!(_close(&mut c, -1), -1);
+            assert_eq!(errno(&mut c), 9);
+            assert_ne!(_get_osfhandle(&mut c, 0), u32::MAX);
         },
     );
 }
@@ -197,12 +209,34 @@ fn strtol_bad_base_and_null() {
                     if untouched { "untouched" } else { "set" }
                 ),
             );
+            // strtoul and _strtoi64 go through the same _strtoi64_l check in Wine (string.c):
+            // its strtol(NULL) line holds for them too.
+            for which in ["strtoul", "_strtoi64"] {
+                c.memory.write::<u32>(end, 0x1234);
+                set_errno0(&mut c);
+                let r = if which == "strtoul" {
+                    i64::from(strtoul(&mut c, 0, end, 10))
+                } else {
+                    _strtoi64(&mut c, 0, end, 10)
+                };
+                let e = errno(&mut c);
+                let untouched = c.memory.read::<u32>(end) == 0x1234;
+                wine_in(
+                    WINE0,
+                    &format!(
+                        "strtol(NULL)={r} errno={e} end={}",
+                        if untouched { "untouched" } else { "set" }
+                    ),
+                );
+            }
         },
     );
 }
 
-/// 0920: _msize(NULL) faults in Microsoft's and Wine's runtimes (the probes stop there); Theseus
-/// returns -1 (size_t) without a fault.
+/// 0920: _msize(NULL) faults in Microsoft's and Wine's runtimes (the probes stop there), so there
+/// is no oracle value: what's checked is that Theseus doesn't read below address 0. The -1 is a
+/// deliberate difference (Wine's _msize answer when HeapSize fails), logged by faked! as
+/// "differs msvcrt: _msize(NULL)".
 #[test]
 fn msize_null() {
     in_own_process(concat!(module_path!(), "::msize_null"), || {

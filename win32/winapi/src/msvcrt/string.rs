@@ -522,6 +522,22 @@ fn parse_int(ctx: &mut Context, s: &[u8], base: u32) -> (i64, usize) {
     (v, if any != 0 { i } else { 0 })
 }
 
+/// strtol, strtoul and _strtoi64 of a NULL string: Wine's MSVCRT_CHECK_PMT answer, EINVAL (the
+/// caller returns 0, *end untouched). Microsoft's msvcrt 6.00 and msvcr71 7.10 fault there
+/// (tools/wineprobe/msvcrt_retro_minor stops at strtol(NULL)).
+fn null_string(ctx: &mut Context, s: u32) -> bool {
+    if s != 0 {
+        return false;
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "msvcrt",
+        "strtol/strtoul/_strtoi64(NULL): 0 with EINVAL (Wine's answer; Microsoft's runtimes fault)"
+    );
+    set_errno(ctx, EINVAL);
+    true
+}
+
 fn store_end(ctx: &mut Context, end: u32, s: u32, used: usize) {
     if end != 0 {
         super::write_ptr(ctx, end, s + used as u32);
@@ -535,13 +551,7 @@ fn store_end(ctx: &mut Context, end: u32, s: u32, used: usize) {
 // untouched.
 #[win32_derive::dllexport(cdecl)]
 pub fn strtol(ctx: &mut Context, s: u32, end: u32, base: i32) -> i32 {
-    if s == 0 {
-        crate::faked::faked!(
-            kind: "differs",
-            "msvcrt",
-            "strtol(NULL): 0 with EINVAL (Wine's answer; Microsoft's runtimes fault)"
-        );
-        set_errno(ctx, EINVAL);
+    if null_string(ctx, s) {
         return 0;
     }
     let text = cstr(ctx, s).to_vec();
@@ -558,8 +568,12 @@ pub fn strtol(ctx: &mut Context, s: u32, end: u32, base: i32) -> i32 {
     }
 }
 
+// Wine: dlls/msvcrt/string.c strtoul (_strtoi64_l: a NULL string is EINVAL and 0, *end untouched).
 #[win32_derive::dllexport(cdecl)]
 pub fn strtoul(ctx: &mut Context, s: u32, end: u32, base: i32) -> u32 {
+    if null_string(ctx, s) {
+        return 0;
+    }
     let text = cstr(ctx, s).to_vec();
     let (v, used) = parse_int(ctx, &text, base as u32);
     store_end(ctx, end, s, used);
@@ -574,8 +588,12 @@ pub fn strtoul(ctx: &mut Context, s: u32, end: u32, base: i32) -> u32 {
     }
 }
 
+// Wine: dlls/msvcrt/string.c _strtoi64 (_strtoi64_l: a NULL string is EINVAL and 0, *end untouched).
 #[win32_derive::dllexport(cdecl)]
 pub fn _strtoi64(ctx: &mut Context, s: u32, end: u32, base: i32) -> i64 {
+    if null_string(ctx, s) {
+        return 0;
+    }
     let text = cstr(ctx, s).to_vec();
     let (v, used) = parse_int(ctx, &text, base as u32);
     store_end(ctx, end, s, used);

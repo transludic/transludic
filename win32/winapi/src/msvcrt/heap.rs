@@ -25,7 +25,7 @@ pub(super) fn alloc(ctx: &mut Context, size: u32) -> u32 {
 }
 
 pub(super) fn size_of(ctx: &Context, p: u32) -> u32 {
-    ctx.memory.read::<u32>(p - 4)
+    ctx.memory.read::<u32>(p.wrapping_sub(4))
 }
 
 pub(super) fn release(ctx: &mut Context, p: u32) {
