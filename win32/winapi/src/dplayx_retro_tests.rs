@@ -60,6 +60,40 @@ fn connection_settings_huge_address_size() {
     );
 }
 
+/// No address with a 128 KB address size is Wine's to accept (it copies an address only when
+/// lpAddress is set); the size still counts in GetConnectionSettings' (DPLAYX_SizeOfLobbyDataW).
+#[test]
+fn connection_settings_no_address_large_size() {
+    let mut ctx = setup();
+    let (conn, sz) = (0x2700, 0x2600);
+    ctx.memory
+        .write::<[u32; 10]>(conn, [DPLCONNECTION_SIZE, 0, 0, 0, 0, 0, 0, 0, 0, 0x2_0000]);
+    assert_eq!(
+        dpl::SetConnectionSettings(&mut ctx, 0, 0, 0, conn, false),
+        DP_OK
+    );
+    ctx.memory.write::<u32>(sz, 0);
+    assert_eq!(
+        dpl::GetConnectionSettings(&mut ctx, 0, 0, 0, sz, false),
+        DPERR_BUFFERTOOSMALL
+    );
+    assert_eq!(ctx.memory.read::<u32>(sz), DPLCONNECTION_SIZE + 0x2_0000);
+}
+
+/// Issue 1093: a count of elements that are all in guest memory is walked where they are (no
+/// host list of `count`): 0x200 elements of a type Wine skips are just the DPAID_TotalSize chunk.
+#[test]
+fn compound_address_many_skipped_elements() {
+    let mut ctx = setup();
+    let (els, sz) = (0x3000, 0x2500);
+    ctx.memory.write::<u32>(sz, 0);
+    assert_eq!(
+        dpl::CreateCompoundAddress(&mut ctx, 0, els, 0x200, 0, sz, true),
+        DPERR_BUFFERTOOSMALL
+    );
+    assert_eq!(ctx.memory.read::<u32>(sz), DPADDRESS_SIZE + 4);
+}
+
 /// Issue 1097: EnumAddress with a callback that isn't code is DPERR_INVALIDPARAMS (it panicked);
 /// a chunk whose data size runs past the address ends the walk after its callback.
 #[test]

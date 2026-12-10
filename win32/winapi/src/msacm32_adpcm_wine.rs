@@ -269,6 +269,12 @@ pub fn decode(src_fmt: &Wfx, dst_fmt: &Wfx, src: &[u8], dst_len: u32) -> (u32, u
         }
         at = at.saturating_add(align as usize);
         nblock = nblock.saturating_sub(1);
+        // Only wSamplesPerBlock below 2 gets here early (the head samples outgrow the
+        // blocks' count): one block past dst_len is enough for the caller to see, cut and
+        // report the overrun, so decoding further is wasted.
+        if out.len() > dst_len as usize {
+            break;
+        }
     }
     (nsrc, ndst, out)
 }

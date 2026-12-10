@@ -292,8 +292,11 @@ pub fn SHGetKnownFolderPath(
     _hToken: u32,
     ppszPath: u32,
 ) -> u32 /* HRESULT */ {
-    let guid: [u8; 16] = ctx.memory[rfid..][..16].try_into().unwrap();
-    let data1 = u32::from_le_bytes(guid[..4].try_into().unwrap());
+    let Some(guid) = crate::guest::bytes(&ctx.memory, rfid, 16).map(<[u8]>::to_vec) else {
+        crate::guest::bad_pointer("SHGetKnownFolderPath", rfid);
+        return 0x80070057; // E_INVALIDARG
+    };
+    let data1 = ctx.memory.read::<u32>(rfid);
     let dir = match data1 {
         0x4c5c32ff => "Saved Games",      // FOLDERID_SavedGames
         0xfdd39ad0 => "Documents",        // FOLDERID_Documents

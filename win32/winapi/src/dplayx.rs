@@ -1238,7 +1238,16 @@ mod dpl {
                 data,
             },
         ];
-        create_compound(ctx, &elements, address, address_size, ansi)
+        let count = elements.len() as u32;
+        let element = |_: &Context, i: u32| {
+            let e = elements.get(i as usize);
+            Element {
+                kind: e.map_or(0, |e| e.kind),
+                size: e.map_or(0, |e| e.size),
+                data: e.map_or(0, |e| e.data),
+            }
+        };
+        create_compound(ctx, count, &element, address, address_size, ansi)
     }
 
     // provenance: wine-port dlls/dplayx/dplobby.c DPL_EnumAddress (lines 368-395) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
@@ -1278,11 +1287,13 @@ mod dpl {
             }
             // Issue 1097: a chunk whose size runs past the address ends the walk (Wine's DWORD
             // sum wraps and walks on at a wrong place); both counters move by the same step.
-            let Some(step) = DPADDRESS_SIZE
-                .checked_add(data_size)
-                .filter(|&s| s <= size.saturating_sub(done))
-            else {
-                crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::EnumAddress: a chunk larger than the rest of the address ends the walk (Wine's sizes wrap)");
+            // A chunk that only runs past the end stops the walk as Wine's loop condition does.
+            let step = DPADDRESS_SIZE.checked_add(data_size);
+            if step.and_then(|s| done.checked_add(s)).is_none() {
+                crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::EnumAddress: a chunk size past 4 GB ends the walk (Wine's sizes wrap)");
+                break;
+            }
+            let Some(step) = step.filter(|&s| s <= size.saturating_sub(done)) else {
                 break;
             };
             at = at.wrapping_add(step);
@@ -1365,7 +1376,8 @@ mod dpl {
             crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::GetConnectionSettings(size NULL): DPERR_INVALIDPARAMS where Wine faults");
             return DPERR_INVALIDPARAMS;
         }
-        let need = conn_size(&conn, ansi);
+        // SetConnectionSettings refused settings whose size wraps.
+        let need = conn_size(&conn, ansi).unwrap_or(u32::MAX);
         if data == 0 || ctx.memory.read::<u32>(size) < need {
             ctx.memory.write::<u32>(size, need);
             return DPERR_BUFFERTOOSMALL;
@@ -1496,6 +1508,12 @@ mod dpl {
         let Some(c) = read_conn(ctx, conn, ansi) else {
             return DPERR_INVALIDPARAMS;
         };
+        // Issue 1098: an address size (with or without an address) whose total passes 4 GB made
+        // GetConnectionSettings' size check wrap and write past the buffer.
+        if conn_size(&c, ansi).is_none() {
+            crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::SetConnectionSettings: settings whose size passes 4 GB, DPERR_INVALIDPARAMS (Wine's size wraps)");
+            return DPERR_INVALIDPARAMS;
+        }
         state(|s| {
             s.apps.entry(target).or_default().conn = Some(c);
         });
@@ -1542,17 +1560,17 @@ mod dpl {
             crate::guest::bad_pointer("IDirectPlayLobby::CreateCompoundAddress", elements);
             return DPERR_INVALIDPARAMS;
         }
-        let list: Vec<Element> = (0..count)
-            .map(|i| {
-                let at = elements.wrapping_add(i.wrapping_mul(ELEMENT_SIZE));
-                Element {
-                    kind: guid_at(ctx, at),
-                    size: ctx.memory.read::<u32>(at.wrapping_add(16)),
-                    data: ctx.memory.read::<u32>(at.wrapping_add(20)),
-                }
-            })
-            .collect();
-        create_compound(ctx, &list, address, address_size, ansi)
+        // The elements are read where they are, twice (sizing, then writing): a list of `count`
+        // host Elements is larger than the guest's and could exhaust the host heap.
+        let element = move |ctx: &Context, i: u32| {
+            let at = elements.wrapping_add(i.wrapping_mul(ELEMENT_SIZE));
+            Element {
+                kind: guid_at(ctx, at),
+                size: ctx.memory.read::<u32>(at.wrapping_add(16)),
+                data: ctx.memory.read::<u32>(at.wrapping_add(20)),
+            }
+        };
+        create_compound(ctx, count, &element, address, address_size, ansi)
     }
 
     /// Wine's stub: DP_OK, nothing registered.
@@ -1605,13 +1623,15 @@ mod dpl {
     // Wine: dlls/dplayx/dplobby.c DPL_CreateCompoundAddress
     fn create_compound(
         ctx: &mut Context,
-        elements: &[Element],
+        count: u32,
+        element: &dyn Fn(&Context, u32) -> Element,
         address: u32,
         address_size: u32,
         ansi: bool,
     ) -> u32 {
         let mut need: Option<u32> = Some(DPADDRESS_SIZE + 4);
-        for e in elements {
+        for i in 0..count {
+            let e = element(ctx, i);
             let add = match e.kind {
                 DPAID_SERVICEPROVIDER | DPAID_LOBBYPROVIDER => Some(DPADDRESS_SIZE + 16),
                 DPAID_PHONE | DPAID_MODEM | DPAID_INET => {
@@ -1657,7 +1677,8 @@ mod dpl {
         let data = chunk(ctx, address, DPAID_TOTALSIZE, 4);
         ctx.memory.write::<u32>(data, need);
         let mut at = data.wrapping_add(4);
-        for e in elements {
+        for i in 0..count {
+            let e = element(ctx, i);
             at = match e.kind {
                 DPAID_SERVICEPROVIDER | DPAID_LOBBYPROVIDER => {
                     let d = chunk(ctx, at, e.kind, 16);
@@ -1804,20 +1825,20 @@ mod dpl {
             }
         };
         let address_size = word(conn, 36);
-        // Issue 1098: the size counts without an address too (DPLAYX_SizeOfLobbyData), so it is
-        // bounded either way; a sum past 4 GB made GetConnectionSettings write past the buffer.
-        if address_size > MAX_ADDRESS {
-            log::warn!(
-                "dplayx: SetConnectionSettings: a {address_size}-byte address (Wine's whole block is 508 bytes): refused"
-            );
-            return bad(conn);
-        }
         let address = match word(conn, 32) {
             0 => None,
-            p => match crate::guest::bytes(&ctx.memory, p, address_size as usize) {
-                Some(b) => Some(b.to_vec()),
-                None => return bad(p),
-            },
+            p => {
+                if address_size > MAX_ADDRESS {
+                    log::warn!(
+                        "dplayx: SetConnectionSettings: a {address_size}-byte address (Wine's whole block is 508 bytes): refused"
+                    );
+                    return bad(p);
+                }
+                match crate::guest::bytes(&ctx.memory, p, address_size as usize) {
+                    Some(b) => Some(b.to_vec()),
+                    None => return bad(p),
+                }
+            }
         };
         Some(Conn {
             head,
@@ -1859,22 +1880,22 @@ mod dpl {
 
     // provenance: wine-port dlls/dplayx/dplayx_global.c DPLAYX_SizeOfLobbyDataA (683-728), DPLAYX_SizeOfLobbyDataW (730-) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     // Wine: dlls/dplayx/dplayx_global.c DPLAYX_SizeOfLobbyDataA/W
-    fn conn_size(c: &Conn, ansi: bool) -> u32 {
-        let mut n = DPLCONNECTION_SIZE;
+    /// None when the sum doesn't fit a DWORD (issue 1098: Wine's wraps).
+    fn conn_size(c: &Conn, ansi: bool) -> Option<u32> {
+        let mut n = Some(DPLCONNECTION_SIZE);
         if let Some((_, name, pw)) = &c.session {
             n = n
-                .saturating_add(SESSIONDESC2_SIZE)
-                .saturating_add(text_size(name, ansi))
-                .saturating_add(text_size(pw, ansi));
+                .and_then(|n| n.checked_add(SESSIONDESC2_SIZE))
+                .and_then(|n| n.checked_add(text_size(name, ansi)))
+                .and_then(|n| n.checked_add(text_size(pw, ansi)));
         }
         if let Some((_, short, long)) = &c.player {
             n = n
-                .saturating_add(DPNAME_SIZE)
-                .saturating_add(text_size(short, ansi))
-                .saturating_add(text_size(long, ansi));
+                .and_then(|n| n.checked_add(DPNAME_SIZE))
+                .and_then(|n| n.checked_add(text_size(short, ansi)))
+                .and_then(|n| n.checked_add(text_size(long, ansi)));
         }
-        // read_conn bounds address_size (MAX_ADDRESS), so this can't wrap (issue 1098).
-        n.saturating_add(c.address_size)
+        n.and_then(|n| n.checked_add(c.address_size))
     }
 
     /// Write a string; its address.

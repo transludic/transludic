@@ -397,12 +397,10 @@ pub fn acmStreamConvert(ctx: &mut Context, has: u32, pash: u32, fdwConvert: u32)
     // blocks were counted at wSamplesPerBlock samples each); Wine writes past the buffer, this
     // stops at its end.
     if out.len() > cb_dst as usize {
-        log::warn!(
-            "acmStreamConvert: {} bytes of output for a {cb_dst}-byte buffer, cut",
-            out.len()
-        );
+        crate::faked::faked!(kind: "differs", "msacm32", "acmStreamConvert: output past cbDstLength is cut (Wine writes past the buffer)");
         out.truncate(cb_dst as usize);
     }
+    let used_dst = used_dst.min(cb_dst);
     if !crate::guest::write_bytes(&mut ctx.memory, pb_dst, &out) {
         crate::guest::bad_pointer("acmStreamConvert", pb_dst);
         return MMSYSERR_INVALPARAM;

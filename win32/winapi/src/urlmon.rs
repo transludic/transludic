@@ -111,6 +111,7 @@ pub fn CopyStgMedium(ctx: &mut Context, src: u32, dst: u32) -> u32 {
                 let Some(name) =
                     crate::guest::bytes(&ctx.memory, data, size as usize).map(<[u8]>::to_vec)
                 else {
+                    kernel32::lock().process_heap.free(&mut ctx.memory, copy);
                     return E_POINTER;
                 };
                 crate::guest::write_bytes(&mut ctx.memory, copy, &name);
