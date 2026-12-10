@@ -39,9 +39,8 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
     const CHUNK: u32 = 1 << 30;
     let start = host::host().time();
     loop {
-        if timers {
-            crate::winmm::run_timers(ctx);
-        }
+        // Whether this thread could run the due timers (another thread's pass may hold them).
+        let ran = !timers || crate::winmm::run_timers(ctx);
         let now = host::host().time();
         if dwMilliseconds == INFINITE {
             // No deadline at all (a chain of long timed waits would let parked mode's idle
@@ -52,11 +51,12 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
                     .then(|| crate::winmm::next_timer_in(host::host().time()))
                     .flatten()
             };
-            // A timer still due after run_timers is one this thread couldn't run (another
-            // thread's pass holds them, or its callback is running): wait_until would return at
-            // once, so this loop would spin with the turn held. Sleep a millisecond instead (the
-            // turn handed over), as a timed Sleep's wait does (review of 4cb25af6).
-            if due().is_some_and(|d| d <= 0) {
+            // A due timer this thread couldn't run (another thread's pass holds them, or a
+            // callback is running): wait_until would return at once, so this loop would spin
+            // with the turn held. Sleep a millisecond instead (the turn handed over), as a timed
+            // Sleep's wait does (reviews of 4cb25af6 and 4a2e02bb). A timer that came due
+            // during a pass this thread ran is run at once on the next pass.
+            if !ran && due().is_some_and(|d| d <= 0) {
                 crate::gil::sleep(1);
                 continue;
             }
