@@ -99,6 +99,8 @@ pub fn resolve_path(path: &str) -> std::path::PathBuf {
     let site = resolve_site(path);
     match site.overlay {
         Some(shadowed) => shadowed,
+        // A deleted (whited-out) file is the real tree's: no redirect brings it back.
+        None if site.whited_out => site.real,
         None => redirect(&site.real).unwrap_or(site.real),
     }
 }
@@ -111,15 +113,22 @@ pub fn resolve_path(path: &str) -> std::path::PathBuf {
 pub(crate) struct FileSite {
     pub real: std::path::PathBuf,
     pub overlay: Option<std::path::PathBuf>,
+    /// The path is whited out (deleted while the overlay supplied it).
+    pub whited_out: bool,
 }
 
 /// The `FileSite` of guest path `path`.
 pub(crate) fn resolve_site(path: &str) -> FileSite {
     let real = resolve_real(path);
+    let whited_out = overlay().is_some() && super::whiteout::is(initial_cwd(), &real);
     let overlay = overlay()
-        .filter(|_| !super::whiteout::is(initial_cwd(), &real))
+        .filter(|_| !whited_out)
         .and_then(|ov| shadow(ov, initial_cwd(), &real));
-    FileSite { real, overlay }
+    FileSite {
+        real,
+        overlay,
+        whited_out,
+    }
 }
 
 /// A path redirect (see `add_path_redirect`): the host path to use in place of the resolved

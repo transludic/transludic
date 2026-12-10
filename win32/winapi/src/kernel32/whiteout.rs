@@ -68,12 +68,20 @@ fn with_list<T>(root: &Path, f: impl FnOnce(&mut List) -> T) -> T {
             keys: String::from_utf8_lossy(&b).lines().filter_map(line_key).collect(),
             unreadable: false,
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => List {
-            keys: Vec::new(),
-            unreadable: false,
-        },
+        // (The web host reports a failed read of an existing file as NotFound: existence
+        // decides.)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !host::fs::exists(&list_path(root)) => {
+            List {
+                keys: Vec::new(),
+                unreadable: false,
+            }
+        }
         Err(e) => {
             log::error!("whiteouts: {}: {e}; not saved this run", list_path(root).display());
+            crate::faked::faked!(
+                "kernel32",
+                "whiteouts: the list couldn't be read, so deletions of overlay files last only this run"
+            );
             List {
                 keys: Vec::new(),
                 unreadable: true,
@@ -109,11 +117,7 @@ pub(super) fn add(root: &Path, real: &Path) {
         }
         l.keys.push(k);
         if l.unreadable {
-            crate::faked::faked!(
-                "kernel32",
-                "whiteouts: the list couldn't be read, so deletions of overlay files last only this run"
-            );
-            return;
+            return; // (reported at load)
         }
         let text = l.keys.join("\n") + "\n";
         let tmp = root.join(format!("{FILE}.tmp"));
