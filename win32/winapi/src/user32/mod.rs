@@ -21,6 +21,8 @@ mod tests_guest_ptrs;
 #[cfg(test)]
 mod tests_sys_color_brush;
 #[cfg(test)]
+mod tests_thread_quit;
+#[cfg(test)]
 mod wine_tests;
 mod wnd;
 
