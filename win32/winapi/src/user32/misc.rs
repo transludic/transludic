@@ -322,8 +322,14 @@ pub fn SetTimer(
     uElapse: u32,
     lpTimerFunc: Ptr<()>, /* TIMERPROC */
 ) -> u32 {
-    let mut timers = TIMERS.lock().unwrap();
     let hwnd = hWnd.to_raw();
+    // Wine: dlls/win32u/message.c NtUserSetTimer (the server's set_win_timer): a handle that
+    // isn't a window is 0 with ERROR_INVALID_WINDOW_HANDLE.
+    if hwnd != 0 && !super::wnd::is_window(hwnd) {
+        crate::kernel32::set_last_error(1400);
+        return 0;
+    }
+    let mut timers = TIMERS.lock().unwrap();
     // Without a window, the id is the system's choice, unless nIDEvent is a timer of this kind
     // already: that one is replaced (its elapse and callback), as Windows and Wine do.
     let id = if hwnd == 0 && nIDEvent != 0 && timers.iter().any(|t| t.hwnd == 0 && t.id == nIDEvent)

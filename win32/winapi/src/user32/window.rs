@@ -1154,6 +1154,35 @@ pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
 pub fn SetWindowPos(
     ctx: &mut Context,
     hWnd: HWND,
+    hWndInsertAfter: u32,
+    X: i32,
+    Y: i32,
+    cx: i32,
+    cy: i32,
+    uFlags: u32,
+) -> bool {
+    // Wine: dlls/win32u/window.c set_window_pos: SWP_SHOWWINDOW shows the window at its new
+    // rect, so all of it, newly exposed area included, is painted (the review of issue 1025:
+    // shown first, a hidden 0x0 window sized and shown in one call was never painted).
+    // SWP_NOACTIVATE shows without activating.
+    const SWP_NOACTIVATE: u32 = 0x10;
+    const SWP_SHOWWINDOW: u32 = 0x40;
+    if !set_window_pos(ctx, hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags) {
+        return false;
+    }
+    if uFlags & SWP_SHOWWINDOW != 0 {
+        let cmd = if uFlags & SWP_NOACTIVATE != 0 { 8 } else { 5 }; // SW_SHOWNA, SW_SHOW
+        super::set_visible(hWnd, cmd);
+        super::take_host_window(ctx, hWnd.to_raw());
+    }
+    true
+}
+
+/// SetWindowPos but for SWP_SHOWWINDOW.
+#[allow(clippy::too_many_arguments)]
+fn set_window_pos(
+    ctx: &mut Context,
+    hWnd: HWND,
     _hWndInsertAfter: u32,
     X: i32,
     Y: i32,
@@ -1172,18 +1201,13 @@ pub fn SetWindowPos(
         crate::kernel32::set_last_error(1400);
         return false;
     }
-    // Wine: dlls/win32u/window.c set_window_pos: SWP_SHOWWINDOW sets WS_VISIBLE (the window
-    // exposed), SWP_HIDEWINDOW clears it, with or without a move or size (issue 1025: both
-    // were ignored). SWP_NOACTIVATE shows without activating.
+    // Wine: dlls/win32u/window.c set_window_pos: SWP_HIDEWINDOW clears WS_VISIBLE, at the old
+    // rect (what it covered is exposed), with or without a move or size (issue 1025: it was
+    // ignored). SWP_SHOWWINDOW: SetWindowPos, once the rect is the new one.
     const SWP_NOZORDER: u32 = 0x4;
-    const SWP_NOACTIVATE: u32 = 0x10;
     const SWP_SHOWWINDOW: u32 = 0x40;
     const SWP_HIDEWINDOW: u32 = 0x80;
-    if uFlags & SWP_SHOWWINDOW != 0 {
-        let cmd = if uFlags & SWP_NOACTIVATE != 0 { 8 } else { 5 }; // SW_SHOWNA, SW_SHOW
-        super::set_visible(hWnd, cmd);
-        super::take_host_window(ctx, hWnd.to_raw());
-    } else if uFlags & SWP_HIDEWINDOW != 0 {
+    if uFlags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) == SWP_HIDEWINDOW {
         super::set_visible(hWnd, 0); // SW_HIDE
     }
     if uFlags & SWP_NOZORDER == 0 && _hWndInsertAfter != 0 {
