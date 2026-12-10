@@ -1173,15 +1173,36 @@ pub mod IDirectDrawSurface4 {
 
     /// HRESULT (IDirectDrawSurface4 *dst_surface; DWORD flags)
     #[win32_derive::dllexport]
+    // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface1_Flip
     pub fn Flip(ctx: &mut Context, this: u32, dst_surface: u32, _flags: u32) -> u32 {
         note("IDirectDrawSurface4::Flip");
-        let back = if dst_surface != 0 {
-            surface_of(dst_surface)
-        } else {
-            surf(this)
-                .and_then(|s| s.attached.first().copied())
-                .unwrap_or(this)
+        let Some(s) = surf(this) else {
+            return DDERR_INVALIDOBJECT;
         };
+        // Wine: dlls/ddraw/surface.c ddraw_surface1_Flip: DDERR_NOTFLIPPABLE for a flip to
+        // itself, from a chain's buffer that isn't its front, or to a surface not in its chain.
+        let dst = (dst_surface != 0).then(|| surface_of(dst_surface));
+        let chain = flip_chain(this);
+        if dst == Some(this)
+            || (s.caps & DDSCAPS_FLIP != 0 && s.caps & DDSCAPS_FRONTBUFFER == 0)
+            || dst.is_some_and(|d| s.back_count > 0 && !chain.contains(&d))
+        {
+            return DDERR_NOTFLIPPABLE;
+        }
+        if s.back_count > 0 && s.caps & DDSCAPS_PRIMARYSURFACE == 0 {
+            crate::faked::faked!(
+                "d3d6",
+                "Flip of an offscreen flipping chain: its buffers' pixels aren't rotated"
+            );
+            return DD_OK;
+        }
+        if s.back_count > 1 {
+            crate::faked::faked!(
+                "d3d6",
+                "Flip of a primary chain of several back buffers shows the one asked for (the first by default); the buffers aren't rotated"
+            );
+        }
+        let back = dst.unwrap_or_else(|| s.attached.first().copied().unwrap_or(this));
         present(ctx, back);
         DD_OK
     }

@@ -38,6 +38,8 @@ mod ddraw;
 mod edge_tests;
 #[cfg(test)]
 mod edge_tests_review;
+#[cfg(test)]
+mod tests_flip_chain;
 
 pub use d3d::*;
 pub use ddraw::*;
@@ -63,6 +65,8 @@ pub const CLASS_E_NOAGGREGATION: u32 = 0x8004_0110;
 pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
 pub const DDERR_NOTLOCKED: u32 = 0x8876_0248;
 pub const DDERR_CANTCREATEDC: u32 = 0x8876_0219;
+pub const DDERR_INVALIDCAPS: u32 = 0x8876_0064;
+pub const DDERR_NOTFLIPPABLE: u32 = 0x8876_0246;
 pub const E_NOINTERFACE: u32 = 0x8000_4002;
 pub const E_NOTIMPL: u32 = 0x8000_4001;
 
@@ -163,6 +167,9 @@ pub struct Surf {
     /// The interfaces it was handed out as (IFACE_V1, IFACE_V4): this one object serves both,
     /// and their GetCaps differ in size (see IDirectDrawSurface4::GetCaps).
     pub ifaces: u8,
+    /// A flipping chain's front buffer: its back buffer count (GetSurfaceDesc's
+    /// dwBackBufferCount); 0 for any other surface.
+    pub back_count: u32,
 }
 
 /// Surf::ifaces: handed out as an IDirectDrawSurface (DDSCAPS, 4 bytes).
@@ -604,8 +611,20 @@ fn surface_usage(caps: u32, format: u32) -> u32 {
 /// Make a surface of `w` x `h` in `format`, its pixels where `usage` (render target, depth)
 /// puts them. Returns its interface pointer.
 fn new_surface(ctx: &mut Context, caps: u32, caps2: u32, w: u32, h: u32, format: u32) -> u32 {
+    new_surface_as(ctx, caps, caps2, w, h, format, surface_usage(caps, format))
+}
+
+/// new_surface, its pixels kept as `usage` says (a flipping chain's buffers as its front's).
+fn new_surface_as(
+    ctx: &mut Context,
+    caps: u32,
+    caps2: u32,
+    w: u32,
+    h: u32,
+    format: u32,
+    usage: u32,
+) -> u32 {
     let this = IDirectDrawSurface4::new(ctx);
-    let usage = surface_usage(caps, format);
     let kind = if caps & DDSCAPS_TEXTURE != 0 {
         Kind::Texture
     } else {
@@ -644,6 +663,7 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
     } else {
         0
     };
+    check_flip_caps(flags, caps, back_count)?;
     let mode = display_mode();
     let mut format = if flags & DDSD_PIXELFORMAT != 0 {
         format_of_pf(ctx, desc + 72).ok_or(DDERR_INVALIDPARAMS)?
@@ -683,18 +703,8 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
         caps |= DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER;
         let primary = new_surface(ctx, caps, caps2, w, h, format);
         lock().primary = primary;
-        if flags & DDSD_BACKBUFFERCOUNT != 0 && back_count > 0 {
-            let back_caps = (caps
-                & !(DDSCAPS_PRIMARYSURFACE | DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER))
-                | DDSCAPS_BACKBUFFER
-                | DDSCAPS_3DDEVICE;
-            let back = new_surface(ctx, back_caps, caps2, w, h, format);
-            let mut st = lock();
-            st.surfaces.get_mut(&back).unwrap().root = primary;
-            st.surfaces.get_mut(&primary).unwrap().attached.push(back);
-            if back_count > 1 {
-                log::warn!("d3d6: {back_count} back buffers; one is made");
-            }
+        if caps & DDSCAPS_FLIP != 0 {
+            make_flip_chain(ctx, primary, back_count);
         }
         return Ok(primary);
     }
@@ -711,7 +721,13 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
     } else {
         1
     };
+    if caps & DDSCAPS_FLIP != 0 {
+        caps |= DDSCAPS_FRONTBUFFER;
+    }
     let top = new_surface(ctx, caps, caps2, w, h, format);
+    if caps & DDSCAPS_FLIP != 0 {
+        make_flip_chain(ctx, top, back_count);
+    }
     if levels > 1 {
         // A mip chain: the texture (`top`) gets children for its levels, level 0 a hidden
         // object of its own (Lock of the top surface locks it), the others surfaces of their
@@ -759,6 +775,98 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
         lock().surfaces.get_mut(&top).unwrap().ckey = Some(key);
     }
     Ok(top)
+}
+
+// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_create
+/// CreateSurface's flipping-chain caps checks (Wine: dlls/ddraw/surface.c ddraw_surface_create,
+/// the DDERR_INVALIDCAPS ones): DDSCAPS_FLIP needs DDSCAPS_COMPLEX and a back buffer count,
+/// a back buffer count needs DDSCAPS_FLIP, and a primary's DDSCAPS_COMPLEX needs DDSCAPS_FLIP.
+fn check_flip_caps(flags: u32, caps: u32, back_count: u32) -> Result<(), u32> {
+    let has_count = flags & DDSD_BACKBUFFERCOUNT != 0;
+    if caps & DDSCAPS_FLIP != 0 {
+        if !has_count || back_count == 0 || caps & DDSCAPS_COMPLEX == 0 {
+            return Err(DDERR_INVALIDCAPS);
+        }
+        if caps & DDSCAPS_TEXTURE != 0 {
+            // Wine's FIXME; Windows makes one (ddraw1.c test_flip's todo_wine_if).
+            crate::faked::faked!(
+                "d3d6",
+                "CreateSurface: a flippable texture is refused (DDERR_INVALIDCAPS, as Wine)"
+            );
+            return Err(DDERR_INVALIDCAPS);
+        }
+        if back_count > MAX_BACK_BUFFERS {
+            crate::faked::faked!(
+                "d3d6",
+                "CreateSurface: a flipping chain of more than 64 back buffers is refused"
+            );
+            return Err(DDERR_INVALIDPARAMS);
+        }
+    } else if has_count {
+        return Err(DDERR_INVALIDCAPS);
+    }
+    if caps & DDSCAPS_PRIMARYSURFACE != 0 && caps & DDSCAPS_COMPLEX != 0 && caps & DDSCAPS_FLIP == 0
+    {
+        return Err(DDERR_INVALIDCAPS);
+    }
+    Ok(())
+}
+
+/// The most back buffers a flipping chain is made with.
+const MAX_BACK_BUFFERS: u32 = 64;
+
+// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_create
+/// Make `front`'s `count` back buffers (Wine: dlls/ddraw/surface.c ddraw_surface_create): each
+/// the front's description without VISIBLE, PRIMARYSURFACE and FRONTBUFFER, the first one
+/// DDSCAPS_BACKBUFFER; each attached to the one before it and the last to the front, a ring
+/// GetAttachedSurface(DDSCAPS_FLIP) walks. Their pixels are kept as the front's, and their
+/// references count on the front (`root`).
+fn make_flip_chain(ctx: &mut Context, front: u32, count: u32) {
+    let Some(f) = surf(front) else {
+        return;
+    };
+    let usage = surface_usage(f.caps, f.format);
+    let base = f.caps
+        & !(DDSCAPS_VISIBLE | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER);
+    let mut prev = front;
+    for i in 0..count {
+        let caps = if i == 0 { base | DDSCAPS_BACKBUFFER } else { base };
+        let back = new_surface_as(ctx, caps, f.caps2, f.width, f.height, f.format, usage);
+        let mut st = lock();
+        if let Some(b) = st.surfaces.get_mut(&back) {
+            b.root = front;
+        }
+        if let Some(p) = st.surfaces.get_mut(&prev) {
+            p.attached.push(back);
+        }
+        prev = back;
+    }
+    let mut st = lock();
+    if let Some(p) = st.surfaces.get_mut(&prev) {
+        p.attached.push(front);
+    }
+    if let Some(f) = st.surfaces.get_mut(&front) {
+        f.back_count = count;
+    }
+}
+
+/// A flipping chain's back buffers in order (none for a surface that isn't a chain's front).
+pub fn flip_chain(front: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut cur = front;
+    while let Some(next) = surf(cur).and_then(|s| {
+        s.attached
+            .iter()
+            .copied()
+            .find(|a| *a != front && surf(*a).is_some_and(|x| x.root == front && x.caps & DDSCAPS_FLIP != 0))
+    }) {
+        if out.contains(&next) || out.len() > MAX_BACK_BUFFERS as usize {
+            break;
+        }
+        out.push(next);
+        cur = next;
+    }
+    out
 }
 
 /// The surface's root (a chain's references count there).
@@ -987,9 +1095,9 @@ pub fn fill_desc(ctx: &mut Context, this: u32, desc: u32, surface: u32, pitch: u
         flags |= DDSD_LPSURFACE;
         ctx.memory.write::<u32>(desc + 36, surface);
     }
-    if !s.attached.is_empty() && s.caps & DDSCAPS_PRIMARYSURFACE != 0 {
+    if s.back_count > 0 {
         flags |= DDSD_BACKBUFFERCOUNT;
-        ctx.memory.write::<u32>(desc + 20, 1);
+        ctx.memory.write::<u32>(desc + 20, s.back_count);
     }
     if s.caps & DDSCAPS_MIPMAP != 0 {
         flags |= DDSD_MIPMAPCOUNT;
@@ -1227,13 +1335,15 @@ pub fn present(ctx: &mut Context, rt: u32) {
 /// The primary chain's d3d9 objects, the ones the screen palette converts.
 fn screen_objects() -> Vec<u32> {
     let primary = lock().primary;
-    surf(primary)
-        .map(|p| {
-            std::iter::once(primary)
-                .chain(p.attached)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
+    let mut chain: Vec<u32> = surf(primary)
+        .map(|p| std::iter::once(primary).chain(p.attached).collect())
+        .unwrap_or_default();
+    for b in flip_chain(primary) {
+        if !chain.contains(&b) {
+            chain.push(b);
+        }
+    }
+    chain
         .into_iter()
         .filter_map(surf)
         .map(|s| s.obj)
@@ -1275,9 +1385,14 @@ pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
         let st = lock();
         (st.primary, st.shown)
     };
-    let chain: Vec<u32> = surf(primary)
+    let mut chain: Vec<u32> = surf(primary)
         .map(|p| std::iter::once(primary).chain(p.attached).collect())
         .unwrap_or_default();
+    for b in flip_chain(primary) {
+        if !chain.contains(&b) {
+            chain.push(b);
+        }
+    }
     // The screen's palette converts the primary chain only; a texture's palette stays its own
     // (Wine: dlls/ddraw/surface.c ddraw_surface_set_palette sets the swapchain's palette for a
     // primary, wined3d_swapchain_set_palette; issue 503).
