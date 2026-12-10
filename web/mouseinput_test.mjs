@@ -197,6 +197,17 @@ for (const locked of [true, false]) {
     // [down/up, the button (1 left, 4 right), the buttons held after it (host order: 1 left, 4 right)]
     eq(buttons, [[2, 1, 1], [2, 4, 5], [3, 4, 1], [3, 1, 0]], "button changes sent");
   });
+  // Left let go while right is still held (left stayed down for good).
+  const q = page(mod, { scale: 1, locked, touchLook: false });
+  q.canvas.onpointerdown(new PointerEvent("pointerdown", { ...at, button: 0, buttons: 1 }));
+  q.canvas.onpointermove(new PointerEvent("pointermove", { ...at, button: 2, buttons: 3 }));
+  q.canvas.onpointermove(new PointerEvent("pointermove", { ...at, button: 0, buttons: 2 }));
+  q.canvas.onpointerup(new PointerEvent("pointerup", { ...at, button: 2, buttons: 0 }));
+  await new Promise((ok) => setTimeout(ok, 100));
+  test(`${locked ? "locked" : "not locked"}: left released while right is held`, () => {
+    const buttons = q.sent().filter((m) => m[0] === 2 || m[0] === 3).map((m) => [m[0], m[3] & 0xffff, m[3] >> 16]);
+    eq(buttons, [[2, 1, 1], [2, 4, 5], [3, 1, 4], [3, 4, 0]], "button changes sent");
+  });
 }
 
 // A mouse press without pointer lock captures the pointer (issue 956): the release reaches the

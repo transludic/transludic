@@ -1099,11 +1099,10 @@ export class WebGPUPlayer {
       this.clearPipes.set(key, pl);
     }
     const pass = this.pass;
-    const [x, y, w, h] = rect[2] === 0 ? [0, 0, t.w, t.h] : rect;
     pass.setPipeline(pl);
     pass.setBindGroup(0, pl.__group);
     pass.setViewport(0, 0, t.w, t.h, 0, 1);
-    this.setScissor([x, y, w, h]);
+    this.setScissor(rect[2] === 0 ? [0, 0, t.w, t.h] : rect);
     if (flags & 4) pass.setStencilReference(s);
     pass.draw(3, 1, 0, k);
     this.commands += 5;
