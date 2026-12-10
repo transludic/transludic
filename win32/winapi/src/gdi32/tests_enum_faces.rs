@@ -5,6 +5,7 @@
 //! is weight 700 with NTM_BOLD, Tahoma 400 with NTM_REGULAR.
 
 use super::*;
+use font::ANSI_CHARSET;
 
 #[test]
 fn each_face_enumerated_as_itself() {

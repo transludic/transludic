@@ -345,13 +345,26 @@ pub fn SetDIBitsToDevice(
             // A DIB section's pixels are B, G, R, X (issue 1001: read_pixels' R, G, B, A went in
             // as they were, red and blue swapped). A 32-bit BI_RGB source's X byte is copied as
             // it is, as StretchBlt does; otherwise it is 0 (Wine's rgb_to_pixel).
+            // (read_pixels makes A 0xff: the source's own byte 3 is read here.)
             let raw32 = bmp_src.bit_count == 32 && bmp_src.bgrx && bmp_src.palette.is_empty();
-            for px in dst.chunks_exact_mut(4) {
+            let src_row = (row as usize)
+                .saturating_mul(bmp_src.stride() as usize)
+                .saturating_add((xSrc as usize).saturating_mul(4));
+            for (i, px) in dst.chunks_exact_mut(4).enumerate() {
                 if let [r, g, b, a] = px {
                     std::mem::swap(r, b);
-                    if !raw32 {
-                        *a = 0;
-                    }
+                    *a = if raw32 {
+                        pixels_src
+                            .get(
+                                src_row
+                                    .saturating_add(i.saturating_mul(4))
+                                    .saturating_add(3),
+                            )
+                            .copied()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
                 }
             }
         }
