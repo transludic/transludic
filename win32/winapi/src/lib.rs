@@ -106,6 +106,7 @@ mod ptr;
 mod rect;
 pub mod region;
 mod resample;
+pub(crate) mod reserved;
 pub mod rpcrt4;
 pub mod sdl2;
 pub mod setupapi;
@@ -687,7 +688,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
             .to_raw(),
         1,
         memory,
-        exe.blocks,
+        // The single exe's blocks with the reserved builtins (reserved.rs), as program::run's.
+        Box::leak(reserved::with_reserved(exe.blocks.to_vec()).into_boxed_slice()),
         exe.funcs,
     );
     runtime::interrupt::set_max_depth(crate::program::max_call_depth());
