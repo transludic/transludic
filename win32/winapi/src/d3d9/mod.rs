@@ -1198,10 +1198,11 @@ pub fn format_block(format: u32) -> (u32, u32) {
 }
 
 /// (pitch, bytes) of a `width` x `height` image of `format`.
+/// Saturating: a size image_fits refuses is never made, so the cap is never used as a size.
 pub fn image_size(format: u32, width: u32, height: u32) -> (u32, u32) {
     let (block, bytes) = format_block(format);
-    let pitch = width.div_ceil(block).max(1) * bytes;
-    (pitch, pitch * height.div_ceil(block).max(1))
+    let pitch = width.div_ceil(block).max(1).saturating_mul(bytes);
+    (pitch, pitch.saturating_mul(height.div_ceil(block).max(1)))
 }
 
 /// Whether an image of this size has a size in bytes at all (image_size doesn't overflow), with
@@ -1217,6 +1218,27 @@ pub(crate) fn image_fits(format: u32, width: u32, height: u32, depth: u32) -> bo
         .and_then(|pitch| pitch.checked_mul(height.div_ceil(block).max(1)))
         .and_then(|slice| slice.checked_mul(depth.max(1)))
         .is_some()
+}
+
+/// Whether a swap chain's back buffer and, with EnableAutoDepthStencil, its depth surface have
+/// a size in bytes (image_fits): one too large for memory is D3DERR_INVALIDCALL, as for any
+/// surface (issue 1046), not a size that wrapped. Wine: dlls/wined3d/swapchain.c
+/// swapchain_create_texture makes the back buffers and the auto depth stencil as textures,
+/// whose creation fails on such a size, and the swap chain with them.
+fn swapchain_fits(pp: &[u32; 14]) -> bool {
+    let fits =
+        image_fits(pp[2], pp[0], pp[1], 1) && (pp[9] == 0 || image_fits(pp[10], pp[0], pp[1], 1));
+    if !fits {
+        log::warn!(
+            "d3d9: a {}x{} back buffer (format {}, depth {} format {}): beyond memory",
+            pp[0],
+            pp[1],
+            pp[2],
+            pp[9],
+            pp[10]
+        );
+    }
+    fits
 }
 
 /// The number of levels of a full mip chain down to 1x1.
@@ -3230,8 +3252,7 @@ pub mod IDirect3D9 {
         if pp[2] == D3DFMT_UNKNOWN {
             pp[2] = D3DFMT_X8R8G8B8;
         }
-        if !image_fits(pp[2], pp[0], pp[1], 1) {
-            log::warn!("d3d9: a {}x{} back buffer: beyond memory", pp[0], pp[1]);
+        if !swapchain_fits(&pp) {
             return D3DERR_INVALIDCALL;
         }
         pp[3] = pp[3].max(1);
@@ -3645,6 +3666,9 @@ pub mod IDirect3DDevice9 {
         if pp[2] == D3DFMT_UNKNOWN {
             pp[2] = dev[2];
         }
+        if !swapchain_fits(&pp) {
+            return D3DERR_INVALIDCALL;
+        }
         ctx.memory.write(pPresentationParameters, pp);
         log::info!(
             "d3d9: CreateAdditionalSwapChain: {}x{} format {}",
@@ -3727,8 +3751,7 @@ pub mod IDirect3DDevice9 {
         if pp[2] == D3DFMT_UNKNOWN {
             pp[2] = D3DFMT_X8R8G8B8;
         }
-        if !image_fits(pp[2], pp[0], pp[1], 1) {
-            log::warn!("d3d9: a {}x{} back buffer: beyond memory", pp[0], pp[1]);
+        if !swapchain_fits(&pp) {
             return D3DERR_INVALIDCALL;
         }
         // After a lost device the backend is made again. Wine fails the Reset
@@ -8563,7 +8586,10 @@ mod edge_tests_instancing;
 #[cfg(test)]
 mod edge_tests_locks;
 #[cfg(test)]
+#[cfg(test)]
 mod edge_tests_surface_copy;
+#[cfg(test)]
+mod edge_tests_swapchain_fits;
 #[cfg(test)]
 mod format_check_tests;
 #[cfg(test)]
