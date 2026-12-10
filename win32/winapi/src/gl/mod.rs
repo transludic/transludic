@@ -356,7 +356,7 @@ pub fn create(w: u32, h: u32) {
 pub fn delete_context() -> bool {
     match FRONT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         Some(f) if f.contexts > 0 => {
-            f.contexts -= 1;
+            f.contexts = f.contexts.saturating_sub(1);
             true
         }
         _ => false,
