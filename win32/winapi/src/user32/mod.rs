@@ -38,6 +38,8 @@ mod tests_strict_gate;
 #[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
+mod tests_dialog_keys;
+#[cfg(test)]
 mod wine_tests;
 mod winstation;
 #[cfg(test)]

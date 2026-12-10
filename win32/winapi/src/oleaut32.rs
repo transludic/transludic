@@ -1,4 +1,5 @@
-//! OLE automation: SysFreeString (ordinal 6) on strings nothing allocates.
+//! OLE automation: BSTRs (SysAllocStringLen, SysFreeString) on the process heap, VariantInit,
+//! VariantClear, and VariantChangeType without conversions.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case)]
@@ -9,9 +10,19 @@ use runtime::Context;
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
+/// SysFreeString (ordinal 6): the BSTR's block (from 4 bytes before the characters, where its
+/// length is) back to the process heap, where SysAllocStringLen made it; NULL is nothing. Issue
+/// 1121: it was a no-op, so every BSTR leaked.
+// provenance: wine-informed dlls/oleaut32/oleaut.c SysFreeString
+// Wine: dlls/oleaut32/oleaut.c SysFreeString (NULL: return; else the string's block is freed)
 #[win32_derive::dllexport]
-pub fn ordinal6(_ctx: &mut Context, _a0: u32) -> u32 {
-    0x0
+pub fn ordinal6(ctx: &mut Context, bstrString: u32) {
+    if bstrString == 0 {
+        return;
+    }
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, bstrString.wrapping_sub(4));
 }
 
 /// VariantInit (ordinal 8): VT_EMPTY.
@@ -64,12 +75,13 @@ pub fn ordinal4(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
     } else {
         None
     };
-    let p = crate::kernel32::lock()
+    // A heap that can't give the block: NULL, as Wine's (issue 1120: alloc panicked).
+    let Some(p) = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, bytes.saturating_add(6));
-    if p == 0 {
+        .try_alloc(&mut ctx.memory, bytes.saturating_add(6))
+    else {
         return 0;
-    }
+    };
     ctx.memory.write::<u32>(p, bytes);
     let mut body = src.unwrap_or_else(|| vec![0; bytes as usize]);
     body.extend_from_slice(&[0, 0]);
@@ -91,6 +103,10 @@ pub fn ordinal12(
 ) -> u32 {
     0x8002_0005
 }
+
+#[cfg(test)]
+#[path = "oleaut32_retro_tests.rs"]
+mod retro_tests;
 
 #[cfg(test)]
 mod edge_tests {

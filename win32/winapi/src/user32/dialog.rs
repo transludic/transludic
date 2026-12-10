@@ -402,16 +402,36 @@ pub fn DefDlgProcA(
 }
 
 /// Wine: dlls/user32/dialog.c IsDialogMessageW: FALSE for a message not for the dialog or one
-/// of its descendants; else TRUE, the message dispatched. The keyboard navigation it does first
-/// (tab, arrows, the default button) isn't done: dialogs here have no controls (faked). Strict
-/// import gate (StarCraft): it was unimplemented.
+/// of its descendants. A WM_KEYDOWN asks the window WM_GETDLGCODE first: a navigation key it
+/// doesn't want (Tab without DLGC_WANTTAB, an arrow without DLGC_WANTARROWS, Enter, Escape,
+/// Cancel, Execute; none with DLGC_WANTMESSAGE) is the dialog's. Tab on a window that isn't a
+/// dialog and has no tab stop to move to is FALSE (the caller translates and dispatches it).
+/// Everything else is translated (TranslateMessage: a loop that hands every message to
+/// IsDialogMessage gets its WM_CHAR from it, issue 1163) and dispatched, TRUE. The navigation
+/// itself (WM_NEXTDLGCTL, IDOK/IDCANCEL, the focus move) isn't done: a key the dialog's is
+/// dispatched untranslated instead (faked; gdifix-dlg). Strict import gate (StarCraft): it was
+/// unimplemented.
 #[win32_derive::dllexport]
 pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -> bool {
-    // (MSG: hwnd first; the whole 28 bytes must be readable, as DispatchMessage reads them.)
-    let Some(hwnd) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28)
-        .and_then(|b| b.get(..4))
-        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-        .map(u32::from_le_bytes)
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_GETDLGCODE: u32 = 0x0087;
+    const DLGC_WANTARROWS: u32 = 0x1;
+    const DLGC_WANTTAB: u32 = 0x2;
+    const DLGC_WANTMESSAGE: u32 = 0x4;
+    const VK_CANCEL: u32 = 0x03;
+    const VK_TAB: u32 = 0x09;
+    const VK_RETURN: u32 = 0x0d;
+    const VK_ESCAPE: u32 = 0x1b;
+    const VK_EXECUTE: u32 = 0x2b;
+    // (MSG: hwnd, message, wParam first; the whole 28 bytes must be readable, as
+    // DispatchMessage reads them.)
+    let dword = |b: &[u8], at: usize| {
+        b.get(at..at.saturating_add(4))
+            .and_then(|d| <[u8; 4]>::try_from(d).ok())
+            .map(u32::from_le_bytes)
+    };
+    let Some((hwnd, message, wparam)) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28)
+        .and_then(|b| Some((dword(b, 0)?, dword(b, 4)?, dword(b, 8)?)))
     else {
         crate::guest::bad_pointer("IsDialogMessageA", lpMsg.addr);
         return false;
@@ -425,8 +445,45 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
     }
     crate::faked::faked!(
         "user32",
-        "IsDialogMessage: the message dispatched without dialog keyboard navigation and not translated (no WM_CHAR from it; gdifix-dlg)"
+        "IsDialogMessage: no dialog navigation (a Tab, arrow, Enter, Escape the window doesn't want is dispatched untranslated instead of WM_NEXTDLGCTL/IDOK/IDCANCEL; no focus move, EM_SETSEL or radio-group arrows), no mnemonics (DIALOG_IsAccelerator, WM_GETDLGCODE on WM_CHAR), no MSGF_DIALOGBOX hook; a dialog is a #32770 window (not any DefDlgProc window, DS_CONTROL children not walked up) (gdifix-dlg)"
     );
+    let mut translate = true;
+    if message == WM_KEYDOWN {
+        // Wine: IsDialogMessageW sends WM_GETDLGCODE to msg->hwnd on every WM_KEYDOWN
+        // (send_to_window: the legacy host window's procedure too).
+        let code = super::wnd::send_to_window(ctx, hwnd, WM_GETDLGCODE, wparam, lpMsg.addr);
+        // (Wine reads msg->wParam again after the send: the procedure may have changed it.)
+        let wparam = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 12)
+            .and_then(|b| dword(b, 8))
+            .unwrap_or(wparam);
+        let dialogs = code & DLGC_WANTMESSAGE == 0
+            && match wparam {
+                VK_TAB => code & DLGC_WANTTAB == 0,
+                0x25..=0x28 => code & DLGC_WANTARROWS == 0, // VK_LEFT..=VK_DOWN
+                VK_CANCEL | VK_ESCAPE | VK_RETURN | VK_EXECUTE => true,
+                _ => false,
+            };
+        if dialogs && wparam == VK_TAB && !super::wnd::is_dialog_class(dlg) {
+            // Wine: not a dialog: GetNextDlgTabItem(hDlg, the focus unless it's hDlg, Shift).
+            // A focus window elsewhere is its own answer (DIALOG_GetNextTabItem's
+            // `retWnd ? retWnd : hwndCtrl`); with none, Shift+Tab is NULL and Tab the first
+            // tab stop. NULL: FALSE, the key the caller's.
+            let focus = super::GetFocus(ctx).to_raw();
+            let shift = super::GetKeyState(ctx, 0x10) as u16 & 0x8000 != 0; // VK_SHIFT
+            let next = if focus != 0 && focus != dlg {
+                true
+            } else {
+                !shift && super::wnd::has_tab_stop_child(dlg)
+            };
+            if !next {
+                return false;
+            }
+        }
+        translate = !dialogs;
+    }
+    if translate {
+        super::TranslateMessage(ctx, Ptr::new(lpMsg.addr));
+    }
     super::DispatchMessageA(ctx, lpMsg);
     true
 }

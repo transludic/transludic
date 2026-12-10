@@ -104,3 +104,5 @@ mod tests_gdifix;
 mod tests_get_pixel;
 #[cfg(test)]
 mod tests_strict_gate;
+#[cfg(test)]
+mod font_language_tests;
