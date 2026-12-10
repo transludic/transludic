@@ -983,7 +983,7 @@ fn dib_to_bmp(data: &[u8]) -> Option<Vec<u8>> {
 /// Wine: dlls/windowscodecs/libpng.c png_decoder_initialize: the frame libpng gives with
 /// Wine's transformations. libpng decodes the whole image there, so a broken file is
 /// WINCODEC_ERR_UNKNOWNIMAGEFORMAT even for D3DXGetImageInfoFromFileInMemory.
-fn png_decode(data: &[u8]) -> Result<Wic, u32> {
+fn png_decode(data: &[u8], decode: bool) -> Result<Wic, u32> {
     use png::{ColorType, Transformations};
     let err = |_| WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
     // Wine's libpng refuses an IHDR wider or taller than 1,000,000 (PNG_USER_WIDTH_MAX and
@@ -1036,6 +1036,13 @@ fn png_decode(data: &[u8]) -> Result<Wic, u32> {
             .div_ceil(8)
             .saturating_mul(u64::from(height))
     };
+    // `decode` false (GetImageInfo): the header only, as Microsoft's answers for a 23000x23000
+    // file it can't load (the probe's "png": GetImageInfo D3D_OK); no rows are read or made.
+    let (out_len, raw_len, rows_n) = if decode {
+        (out_len, raw_len, height as usize)
+    } else {
+        (0, 0, 0)
+    };
     if raw_len.saturating_add(out_len) > pixel::MAX_ALLOC {
         return Err(pixel::E_OUTOFMEMORY);
     }
@@ -1043,7 +1050,9 @@ fn png_decode(data: &[u8]) -> Result<Wic, u32> {
     out.try_reserve_exact(usize::try_from(out_len).map_err(|_| pixel::E_OUTOFMEMORY)?)
         .map_err(|_| pixel::E_OUTOFMEMORY)?;
     let mut raw = pixel::zeroed(raw_len)?;
-    reader.next_frame(&mut raw).map_err(err)?;
+    if decode {
+        reader.next_frame(&mut raw).map_err(err)?;
+    }
     let raw_row = raw.len().checked_div(height as usize).unwrap_or(0);
 
     let sample = |row: &[u8], i: usize| -> u32 {
@@ -1076,7 +1085,7 @@ fn png_decode(data: &[u8]) -> Result<Wic, u32> {
         palette: Vec::new(),
     };
     let rows = || {
-        (0..height as usize).map(|y| {
+        (0..rows_n).map(|y| {
             raw.get(y.wrapping_mul(raw_row)..y.wrapping_add(1).wrapping_mul(raw_row))
                 .unwrap_or_default()
         })
@@ -1349,7 +1358,7 @@ fn from_wic(data: &[u8], iff: Iff, info_only: bool) -> Result<Image, u32> {
                 head
             }
         }
-        Iff::Png => png_decode(data)?,
+        Iff::Png => png_decode(data, !info_only)?,
         _ => jpeg_decode(data, !info_only)?,
     };
     // D3DX refuses P2 from a BMP (BMP's decoder maps it to None above) and every format it has
@@ -1467,13 +1476,15 @@ impl Image {
             if i == mip {
                 break;
             }
-            at = at.saturating_add(u64::from(slice).saturating_mul(u64::from(size[2])));
+            at = at.saturating_add(u64::from(slice.wrapping_mul(size[2])));
             size = next_mip(size);
         }
         at = at.saturating_add(u64::from(layer).saturating_mul(u64::from(self.layer_pitch)));
-        // Sized in 64 bits and allocated fallibly: a level past what the file held reads as
-        // zeros, and one past a 32-bit malloc is E_OUTOFMEMORY, not a panic (issue 982).
-        let len = u64::from(slice).saturating_mul(u64::from(size[2]));
+        // Each level's size wraps in 32 bits, as from_dds checked it (layer_size_levels:
+        // Microsoft's per-level wrap), and the sum is taken in 64 bits; the level is
+        // allocated fallibly: one past what the file held reads as zeros, one past a 32-bit
+        // malloc is E_OUTOFMEMORY, not a panic (issue 982).
+        let len = u64::from(slice.wrapping_mul(size[2]));
         let mut buf = pixel::zeroed(len)?;
         let src = usize::try_from(at)
             .ok()

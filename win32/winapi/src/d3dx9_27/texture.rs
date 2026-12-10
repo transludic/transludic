@@ -765,7 +765,16 @@ fn texture_from_file(
 ) -> Result<(u32, image::Info), u32> {
     let filter = handle_load_filter(a.filter)?;
     let (mip_filter, skip) = mip_filter_value(a.mip_filter);
-    let img = image::init(data, skip, false)?;
+    // A file too large to decode in a 32-bit process: D3DXERR_INVALIDDATA, as Microsoft's
+    // d3dx9_27 answers (tools/wineprobe/d3dx9_image_huge.ms-d3dx9_27.txt), not the decoder's
+    // E_OUTOFMEMORY.
+    let img = image::init(data, skip, false).map_err(|e| {
+        if e == super::pixel::E_OUTOFMEMORY {
+            D3DXERR_INVALIDDATA
+        } else {
+            e
+        }
+    })?;
     let info = img.info().ok_or(D3DXERR_INVALIDDATA)?;
     let [iw, ih, id, imips, iformat, irtype, _] = info;
     if kind == TexKind::Cube && irtype != Rtype::Cube as u32 {

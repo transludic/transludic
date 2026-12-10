@@ -1,7 +1,9 @@
 //! A mesh whose claimed counts wrap its buffer sizes (issue 984). D3DXCreateMesh makes it, as
 //! Microsoft's d3dx9_27 does (deusex-web tools/wineprobe/d3dx9_mesh_wrap.ms-d3dx9_27.txt:
 //! 0x40000001 4-byte vertices, a 4-byte buffer, S_OK); the calls that build tables over every
-//! vertex or face refuse it (E_OUTOFMEMORY) instead of tables of the claimed size.
+//! vertex or face refuse it (E_OUTOFMEMORY) instead of tables of the claimed size. Those
+//! refusals are ours, a faked! divergence (Microsoft's read past its buffers): the test checks
+//! the faked refusal, not a Microsoft-recorded value.
 
 use super::image_tests::big_context;
 use super::mesh::*;

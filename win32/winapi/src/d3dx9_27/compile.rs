@@ -43,9 +43,10 @@ pub(super) fn compile_failed(
         let msg = format!(
             "{api}: no precompiled {ext} for {key} in the shader store (theseus has no HLSL compiler)\n\0"
         );
-        // (No heap for the message: no message, the E_FAIL stands.)
-        if let Ok(b) = new_buffer(ctx, msg.as_bytes()) {
-            ctx.memory.write::<u32>(errors, b);
+        // No heap for the message: no message (said in the log), the E_FAIL stands.
+        match new_buffer(ctx, msg.as_bytes()) {
+            Ok(b) => ctx.memory.write::<u32>(errors, b),
+            Err(_) => log::warn!("d3dx: {api}: no heap for the error message buffer"),
         }
     }
     E_FAIL

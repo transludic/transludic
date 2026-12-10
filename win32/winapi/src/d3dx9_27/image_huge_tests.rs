@@ -90,7 +90,9 @@ fn jpeg_of(size: u16) -> Vec<u8> {
 /// 65535x65535 is past the decoder's header limit (a failure, as Microsoft's
 /// D3DXERR_INVALIDDATA). A 16384x16384 progressive RGB file is within it, but its output
 /// (805 MB) and coefficients (1.6 GB) together are past a 32-bit malloc: E_OUTOFMEMORY before
-/// either is allocated (zune's own vec! aborts the host when it can't have them).
+/// either is allocated (zune's own vec! aborts the host when it can't have them). That code is
+/// our decoder's refusal; at the API it is D3DXERR_INVALIDDATA, as Microsoft's (the probe's
+/// "jpeg" line; texture_from_file maps it).
 #[test]
 fn jpeg_huge() {
     assert!(image::init(&jpeg_of(65535), 0, false).is_err());
@@ -140,6 +142,20 @@ fn dds_wrapped_size() {
     assert_eq!(ok.info().unwrap()[..4], [256, 256, 1, 2]);
 }
 
+/// A 0x80000001x1x2 A8 volume: each level's size wraps in 32 bits as Microsoft counts it
+/// (0x80000001 x 2 = 2 bytes, which the file holds), so pixels() reads that wrapped size, as
+/// from_dds checked it, rather than refusing the 4 GB it would be unwrapped.
+#[test]
+fn dds_volume_wrapped_level() {
+    let mut v = dds(0x8000_0001, 1, 2);
+    // DDSD_DEPTH, depth 2, one mip.
+    v[8..12].copy_from_slice(&(0x1u32 | 0x2 | 0x4 | 0x1000 | 0x80_0000).to_le_bytes());
+    v[24..28].copy_from_slice(&2u32.to_le_bytes());
+    v[28..32].copy_from_slice(&1u32.to_le_bytes());
+    let img = image::init(&v, 0, false).unwrap();
+    assert!(img.pixels(0, 0).is_ok());
+}
+
 /// A 23000x23000 16-bit greyscale PNG with a tRNS key and five bytes of image data: its 64bppRGBA output
 /// (4.2 GB) is past a 32-bit process, refused from the header.
 #[test]
@@ -165,4 +181,8 @@ fn png_huge_expansion() {
     );
     chunk(&mut v, b"IEND", &[]);
     assert_eq!(image::init(&v, 0, false).err(), Some(E_OUTOFMEMORY));
+    // GetImageInfo reads the header only and answers, as Microsoft's (the probe's "png":
+    // D3D_OK, 23000x23000).
+    let info = image::init(&v, 0, true).unwrap().info().unwrap();
+    assert_eq!(info[..2], [23000, 23000]);
 }
