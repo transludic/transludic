@@ -1432,8 +1432,16 @@ export class TouchControls {
   /** Typed keys, in order, each step after the last (shift, key down, key up). */
   private typing: Promise<void> = Promise.resolve();
   private typeKey(code: string, shift: boolean) {
+    // (A step that throws is logged, and the next still comes: issue 966.)
+    const run = (fn: () => void) => {
+      try {
+        fn();
+      } catch (e) {
+        console.error(`soft keyboard: ${e}`);
+      }
+    };
     const step = (fn: () => void, ms: number) =>
-      (this.typing = this.typing.then(() => new Promise((ok) => setTimeout(() => (fn(), ok()), ms))));
+      (this.typing = this.typing.then(() => new Promise((ok) => setTimeout(() => (run(fn), ok()), ms))));
     if (shift) step(() => this.sink.key("ShiftLeft", true), 0);
     step(() => this.sink.key(code, true), 10);
     step(() => this.sink.key(code, false), 20);
@@ -1477,7 +1485,12 @@ export class TouchControls {
       const least = Math.max(MIN_PRESS_MS, this.layout.press ?? 0);
       const frame = this.pressedFrame.get(id) ?? 0;
       if (held < least || (framesShown() - frame < FRAMES && framesAwaited() && held < 2000)) {
-        return pressHeld(frame, at, least).then(() => this.apply(action, false, id));
+        // (Not once everything was let go meanwhile (releaseAll): this press was let go of
+        // then, and the button may be held again since, issue 968.)
+        const gen = this.actGen;
+        return pressHeld(frame, at, least).then(() => {
+          if (gen === this.actGen) this.apply(action, false, id);
+        });
       }
     }
     this.apply(action, down, id);

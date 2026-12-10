@@ -82,6 +82,44 @@ await test("a press queued behind a release is dropped when everything is let go
   assert(mine.at(-1) === false, `ends ${mine.join()}`);
 });
 
+// Issue 968: a release still waiting from before everything was let go (the menu opened) let go
+// of the same button held again after.
+await test("a release waiting from before a release-all doesn't let go of a new hold", async () => {
+  const { c, events } = controls();
+  c.act({ mouse: 0 }, true);
+  await sleep(10);
+  c.act({ mouse: 0 }, false); // too soon (press: 80 ms): waits
+  c.release(); // the menu opens: everything let go
+  await sleep(10);
+  c.act({ mouse: 0 }, true); // the menu closed, Fire held again
+  await sleep(200);
+  const mine = events.filter((e) => e[1] === "mouse0").map((e) => e[2]);
+  assert(mine.at(-1) === true, `held again, but: ${mine.join()}`);
+});
+
+// Issue 966: a soft keyboard step that threw stopped every key typed after it.
+await test("a typed key whose step throws doesn't stop the keys after it", async () => {
+  const { c, events } = controls();
+  c.typing = Promise.resolve();
+  const key = c.sink.key;
+  let first = true;
+  c.sink.key = (code, down) => {
+    if (first) { first = false; throw new Error("a step that fails"); }
+    key(code, down);
+  };
+  const error = console.error;
+  console.error = () => {};
+  c.typeKey("KeyA", false);
+  c.typeKey("KeyB", false);
+  await sleep(150);
+  console.error = error;
+  const typed = events.map((e) => `${e[1]}${e[2] ? "+" : "-"}`).join();
+  assert(typed === "KeyA-,KeyB+,KeyB-", `typed: ${typed}`);
+});
+
+// The controls show at once only on a touch screen: a coarse pointer without touch points (a desktop
+// browser with a tablet or pen driver) leaves them for the first touch, so they never cover a mouse
+// (issue 307).
 // Issue 954: a backslash before ";" in the table escaped it, so every key after ] was one off.
 await test("the soft keyboard's punctuation: each character is its own US key", async () => {
   const want = {
