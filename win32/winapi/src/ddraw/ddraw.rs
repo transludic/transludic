@@ -1616,9 +1616,13 @@ pub const IID_IDIRECTDRAW7: GUID = GUID((
 /// handed out as IDirectDraw (DirectDrawCreate) or IDirectDraw7 (DirectDrawCreateEx) with a
 /// reference of 1 on that interface.
 fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u32) -> DD {
-    if lplpDD != 0 {
-        ctx.memory.write(lplpDD, 0u32);
+    // Nowhere to put the object: refused before anything is made (Wine's DDRAW_Create writes
+    // *ddraw unchecked and faults; issue 0928: here it wrote to address 0).
+    if lplpDD == 0 {
+        crate::guest::bad_pointer("DirectDrawCreate", lplpDD);
+        return DD::ERR_INVALIDPARAMS;
     }
+    ctx.memory.write(lplpDD, 0u32);
     if outer != 0 {
         return DD::CLASS_E_NOAGGREGATION;
     }
