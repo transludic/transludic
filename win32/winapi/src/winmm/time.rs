@@ -48,7 +48,11 @@ const MAX_TIMERS: usize = 16;
 // provenance: wine-informed dlls/kernel32/sync.c timeBeginPeriod, timeEndPeriod
 fn time_period(uPeriod: u32) -> u32 {
     const TIMERR_NOCANDO: u32 = 97;
-    if (1..=65535).contains(&uPeriod) { TIMERR_NOERROR } else { TIMERR_NOCANDO }
+    if (1..=65535).contains(&uPeriod) {
+        TIMERR_NOERROR
+    } else {
+        TIMERR_NOCANDO
+    }
 }
 
 // Wine: dlls/kernel32/sync.c timeBeginPeriod
@@ -380,6 +384,27 @@ pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
     ctx.memory.write::<u32>(ptc, MIN_DELAY);
     ctx.memory.write::<u32>(ptc + 4, MAX_DELAY);
     TIMERR_NOERROR
+}
+
+/// Tests: another thread's pass holds the timers (`thread_id` in RUNNING), and a one-shot timer
+/// is due now, so `run_timers` here runs nothing.
+#[cfg(test)]
+pub(crate) fn hold_pass_with_a_due_timer(thread_id: u32, callback: u32) {
+    RUNNING.store(thread_id, Ordering::Release);
+    let mut state = state();
+    state.next_timer_id += 1;
+    let id = state.next_timer_id;
+    state.timers.push(Timer {
+        id,
+        period: 1,
+        next: host::host().time(),
+        periodic: false,
+        callback,
+        user_data: 0,
+        audio: false,
+        event: 0,
+    });
+    publish(&state.timers);
 }
 
 #[cfg(test)]

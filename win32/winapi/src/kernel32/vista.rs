@@ -455,11 +455,11 @@ pub fn GetModuleHandleExW(
     let h = if dwFlags & 4 != 0 {
         let found = module_holding(&ctx.memory, lpModuleName.addr);
         if found.is_none() {
-            // Builtin DLLs' functions sit at addresses in no module here.
+            // A builtin DLL has no image here: only its exports' addresses name it.
             crate::faked::faked!(
                 kind: "differs",
                 "kernel32",
-                "GetModuleHandleEx(FROM_ADDRESS): an address outside the translated modules (a builtin DLL's function) is ERROR_MOD_NOT_FOUND"
+                "GetModuleHandleEx(FROM_ADDRESS): an address in no translated module that isn't a builtin DLL's export (a builtin's own code or data) is ERROR_MOD_NOT_FOUND"
             );
         }
         found.unwrap_or(0)

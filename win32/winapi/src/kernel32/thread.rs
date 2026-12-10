@@ -110,8 +110,20 @@ impl kernel32::State {
         // What init_thread mapped, for a spawn that fails (the body owns new_ctx by then).
         let teb_addr = new_ctx.cpu.regs.fs_base;
         let stack = teb(&mut new_ctx).Tib.StackLimit;
+        // In long mode the TLS array is ThreadLocalStoragePointer of the TEB64 (gs:[0x58]), of
+        // 8-byte pointers; otherwise the TEB's (fs:[0x2c]), of 4-byte ones.
+        #[cfg(feature = "x64")]
+        let teb64 = new_ctx
+            .cpu
+            .long_mode()
+            .then(|| new_ctx.cpu64.regs.gs_base as u32);
+        #[cfg(not(feature = "x64"))]
+        let teb64: Option<u32> = None;
         let tls_array = (!self.static_tls.is_empty())
-            .then(|| new_ctx.memory.read::<u32>(teb_addr.wrapping_add(0x2c)))
+            .then(|| match teb64 {
+                Some(t) => new_ctx.memory.read::<u64>(t.wrapping_add(0x58)) as u32,
+                None => new_ctx.memory.read::<u32>(teb_addr.wrapping_add(0x2c)),
+            })
             .filter(|&a| a != 0);
         let ticket = crate::gil::thread_created();
         let body = Box::new(move || {
@@ -159,12 +171,19 @@ impl kernel32::State {
                 let mut m = kernel32::mappings();
                 m.remove(teb_addr, &format!("thread {thread_id} TEB"));
                 m.remove(stack, &format!("thread {thread_id} stack"));
+                if let Some(t) = teb64 {
+                    m.remove(t, &format!("thread {thread_id} TEB64"));
+                }
             }
             if let Some(array) = tls_array {
+                let wide = teb64.is_some();
                 for i in 0..self.static_tls.len() as u32 {
-                    let block = ctx
-                        .memory
-                        .read::<u32>(array.wrapping_add(4u32.wrapping_mul(i)));
+                    let at = array.wrapping_add(if wide { 8u32 } else { 4u32 }.wrapping_mul(i));
+                    let block = if wide {
+                        ctx.memory.read::<u64>(at) as u32
+                    } else {
+                        ctx.memory.read::<u32>(at)
+                    };
                     if block != 0 {
                         self.process_heap.free(&mut ctx.memory, block);
                     }

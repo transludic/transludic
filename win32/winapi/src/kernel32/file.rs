@@ -1275,9 +1275,9 @@ pub(super) fn note_duplicate(raw: HANDLE) {
     }
 }
 
-/// A CloseHandle of `raw` that only drops a duplicate's reference (true), or the last one
-/// (false: close the object).
-fn take_duplicate(raw: HANDLE) -> bool {
+/// A close of `raw` (CloseHandle, FindClose, the CRT's _close) that only drops a duplicate's
+/// reference (true), or the last one (false: close the object).
+pub(crate) fn take_duplicate(raw: HANDLE) -> bool {
     let mut d = DUPLICATES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(i) = d.iter().position(|(h, _)| *h == raw) else {
         return false;
@@ -1688,6 +1688,8 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let (dir, file_pattern) = match pattern.rfind('/') {
         // "C:\name": the root's entries ("C:" alone is the drive's current directory).
         Some(2) if pattern.as_bytes()[1] == b':' => (&pattern[..3], &pattern[3..]),
+        // "\name": the current drive's root ("" would be the current directory).
+        Some(0) => (&pattern[..1], &pattern[1..]),
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
         None => (".", &pattern[..]),
     };
@@ -1695,13 +1697,18 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     // dlls/ntdll/unix/file.c read_directory_data, which passes them on from the host's
     // directory, and dlls/kernelbase/file.c FindFirstFileExW, which keeps them).
     let dir_name = dir.to_string();
-    // Only a root named as one ("C:\", "\", "D:\"): C:\ is the program's install directory,
+    // C:'s root only when named as one ("C:\", "\"): C:\ is the program's install directory,
     // never a drive's root on Windows, so a listing of it through a relative pattern ("*" with
     // the current directory there, "..\*") keeps "." and ".." as Windows would give them for
-    // that directory (programs skip the first two entries) (issue 1090, review).
-    let root =
-        dir.len() <= 3 && (dir == "/" || dir == "\\" || dir.as_bytes().get(1) == Some(&b':'));
+    // that directory (programs skip the first two entries) (issue 1090, review). "C:a\*" is
+    // C:'s current directory's "a", not a root. The CD-ROM's root is one however it is reached
+    // ("D:\*", or "*.*" with the current directory there, or "..\*" from D:\DATA) (review of
+    // 4cb25af6).
+    let named_root = dir == "/"
+        || (dir.len() == 3 && dir.as_bytes().get(1) == Some(&b':') && dir.ends_with('/'));
     let dir = resolve_real(dir);
+    let cd_root = cdrom().map(|cd| resolve_real(&format!("{}:/", cd.letter as char)));
+    let root = named_root || cd_root.as_deref() == Some(dir.as_path());
     let mut entries = Vec::new();
     for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
         if !dos_match(file_pattern, &entry.name) {
@@ -1788,7 +1795,11 @@ pub fn FindNextFileA(
 pub fn FindClose(_ctx: &mut Context, hFindFile: crate::HANDLE) -> bool {
     let mut kernel32 = lock();
     if let Some(Object::FindHandle(_)) = kernel32.objects.get(hFindFile) {
-        kernel32.objects.remove(hFindFile);
+        // A DuplicateHandle'd search (the same value) ends with its last handle, as CloseHandle
+        // counts it (review of 4cb25af6).
+        if !take_duplicate(hFindFile.to_raw()) {
+            kernel32.objects.remove(hFindFile);
+        }
         return true;
     }
     drop(kernel32);
