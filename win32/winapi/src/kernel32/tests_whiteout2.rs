@@ -56,7 +56,10 @@ fn listed(pattern: &str) -> Vec<String> {
 #[test]
 fn deleting_through_the_overlay_directory_keeps_the_real_file() {
     in_own_process(
-        concat!(module_path!(), "::deleting_through_the_overlay_directory_keeps_the_real_file"),
+        concat!(
+            module_path!(),
+            "::deleting_through_the_overlay_directory_keeps_the_real_file"
+        ),
         || {
             let root = tree("direct", &[("x.sav", b"real")], &[("x.sav", b"overlay")]);
             let mut ctx = context();
@@ -77,7 +80,10 @@ fn deleting_through_the_overlay_directory_keeps_the_real_file() {
 #[test]
 fn renaming_an_overlay_file_copies_and_whites_out() {
     in_own_process(
-        concat!(module_path!(), "::renaming_an_overlay_file_copies_and_whites_out"),
+        concat!(
+            module_path!(),
+            "::renaming_an_overlay_file_copies_and_whites_out"
+        ),
         || {
             let root = tree("mvsrc", &[], &[("a.sav", b"overlay")]);
             let mut ctx = context();
@@ -89,7 +95,10 @@ fn renaming_an_overlay_file_copies_and_whites_out() {
             assert_eq!(guest_bytes("Save\\b.sav").unwrap(), b"overlay");
             assert_eq!(guest_bytes("Save\\a.sav"), None);
             assert!(!listed("Save\\*").contains(&"a.sav".to_string()));
-            assert_eq!(std::fs::read(root.join("ov/Save/a.sav")).unwrap(), b"overlay");
+            assert_eq!(
+                std::fs::read(root.join("ov/Save/a.sav")).unwrap(),
+                b"overlay"
+            );
         },
     );
 }
@@ -101,7 +110,10 @@ fn renaming_an_overlay_file_copies_and_whites_out() {
 #[test]
 fn renaming_onto_an_overlay_file_replaces_it_in_the_real_tree() {
     in_own_process(
-        concat!(module_path!(), "::renaming_onto_an_overlay_file_replaces_it_in_the_real_tree"),
+        concat!(
+            module_path!(),
+            "::renaming_onto_an_overlay_file_replaces_it_in_the_real_tree"
+        ),
         || {
             let root = tree("mvdst", &[("new.sav", b"mine")], &[("old.sav", b"overlay")]);
             let mut ctx = context();
@@ -109,13 +121,21 @@ fn renaming_onto_an_overlay_file_replaces_it_in_the_real_tree() {
             put_w(&mut ctx, 0x2000, "Save\\new.sav");
             put_w(&mut ctx, 0x2100, "Save\\old.sav");
             set_last_error(0xdeadbeef);
-            assert!(!MoveFileExW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2100), 0));
+            assert!(!MoveFileExW(
+                &mut ctx,
+                Ptr::new(0x2000),
+                Ptr::new(0x2100),
+                0
+            ));
             assert_eq!(last_error(), 183);
             assert!(MoveFileExW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2100), 1));
             assert_eq!(guest_bytes("Save\\old.sav").unwrap(), b"mine");
             assert_eq!(std::fs::read(root.join("Save/old.sav")).unwrap(), b"mine");
             assert_eq!(guest_bytes("Save\\new.sav"), None);
-            assert_eq!(std::fs::read(root.join("ov/Save/old.sav")).unwrap(), b"overlay");
+            assert_eq!(
+                std::fs::read(root.join("ov/Save/old.sav")).unwrap(),
+                b"overlay"
+            );
             // The new file survives a restart (the overlay's copy stays masked).
             super::whiteout::reload();
             assert_eq!(guest_bytes("Save\\old.sav").unwrap(), b"mine");
@@ -129,17 +149,23 @@ fn renaming_onto_an_overlay_file_replaces_it_in_the_real_tree() {
 /// the overlay untouched.
 #[test]
 fn crt_rename_of_an_overlay_file() {
-    in_own_process(concat!(module_path!(), "::crt_rename_of_an_overlay_file"), || {
-        let root = tree("crtmv", &[], &[("a.sav", b"overlay")]);
-        let mut ctx = context();
-        init_state(0x40_0000, 0..0);
-        put_a(&mut ctx, 0x2000, b"Save\\a.sav\0");
-        put_a(&mut ctx, 0x2100, b"Save\\c.sav\0");
-        assert_eq!(crate::msvcrt::rename(&mut ctx, 0x2000, 0x2100), 0);
-        assert_eq!(guest_bytes("Save\\c.sav").unwrap(), b"overlay");
-        assert_eq!(guest_bytes("Save\\a.sav"), None);
-        assert_eq!(std::fs::read(root.join("ov/Save/a.sav")).unwrap(), b"overlay");
-    });
+    in_own_process(
+        concat!(module_path!(), "::crt_rename_of_an_overlay_file"),
+        || {
+            let root = tree("crtmv", &[], &[("a.sav", b"overlay")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2000, b"Save\\a.sav\0");
+            put_a(&mut ctx, 0x2100, b"Save\\c.sav\0");
+            assert_eq!(crate::msvcrt::rename(&mut ctx, 0x2000, 0x2100), 0);
+            assert_eq!(guest_bytes("Save\\c.sav").unwrap(), b"overlay");
+            assert_eq!(guest_bytes("Save\\a.sav"), None);
+            assert_eq!(
+                std::fs::read(root.join("ov/Save/a.sav")).unwrap(),
+                b"overlay"
+            );
+        },
+    );
 }
 
 // provenance: clean (expected behaviour: a deletion survives a restart, as on a real disk)
@@ -147,19 +173,22 @@ fn crt_rename_of_an_overlay_file() {
 /// the same key, no temporary file is left, and a second deletion keeps the first.
 #[test]
 fn the_whiteout_list_is_saved_whole() {
-    in_own_process(concat!(module_path!(), "::the_whiteout_list_is_saved_whole"), || {
-        let root = tree("persist", &[], &[("x.sav", b"o"), ("y.sav", b"o")]);
-        std::fs::write(root.join(".theseus-whiteouts"), b"Save\\X.SAV\r\n").unwrap();
-        let mut ctx = context();
-        init_state(0x40_0000, 0..0);
-        assert_eq!(guest_bytes("Save\\x.sav"), None);
-        put_a(&mut ctx, 0x2000, b"Save\\y.sav\0");
-        assert!(DeleteFileA(&mut ctx, Ptr::new(0x2000)));
-        assert_eq!(
-            std::fs::read_to_string(root.join(".theseus-whiteouts")).unwrap(),
-            "save/x.sav\nsave/y.sav\n"
-        );
-        assert!(!root.join(".theseus-whiteouts.tmp").exists());
-        assert!(!listed("*").iter().any(|n| n.starts_with(".theseus")));
-    });
+    in_own_process(
+        concat!(module_path!(), "::the_whiteout_list_is_saved_whole"),
+        || {
+            let root = tree("persist", &[], &[("x.sav", b"o"), ("y.sav", b"o")]);
+            std::fs::write(root.join(".theseus-whiteouts"), b"Save\\X.SAV\r\n").unwrap();
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            assert_eq!(guest_bytes("Save\\x.sav"), None);
+            put_a(&mut ctx, 0x2000, b"Save\\y.sav\0");
+            assert!(DeleteFileA(&mut ctx, Ptr::new(0x2000)));
+            assert_eq!(
+                std::fs::read_to_string(root.join(".theseus-whiteouts")).unwrap(),
+                "save/x.sav\nsave/y.sav\n"
+            );
+            assert!(!root.join(".theseus-whiteouts.tmp").exists());
+            assert!(!listed("*").iter().any(|n| n.starts_with(".theseus")));
+        },
+    );
 }
