@@ -959,8 +959,13 @@ pub fn set_cooperative_level(ctx: &mut Context, this: u32, hwnd: u32, flags: u32
         flags & DDSCL_EXCLUSIVE == 0 && dd.cooperative_level & DDSCL_EXCLUSIVE != 0;
     dd.set_cooperative_level(crate::user32::HWND::from_raw(window), flags);
     dd.dest_window = window;
-    if leaving_exclusive && iface != DdIface::V1 && !dd.scl_ddraw1 {
+    // Wine: dlls/ddraw/ddraw.c ddraw_set_cooperative_level: leaving exclusive mode through
+    // IDirectDraw2/4/7 (no IDirectDraw SetCooperativeLevel call yet) restores the display mode,
+    // as RestoreDisplayMode does (restore_display_mode, below; issue 0925: it was only
+    // forgotten, leaving the program's depth).
+    if leaving_exclusive && iface != DdIface::V1 && !dd.scl_ddraw1 && dd.restore_mode {
         dd.restore_mode = false;
+        dd.bytes_per_pixel = 4;
     }
     if iface == DdIface::V1 {
         dd.scl_ddraw1 = true;

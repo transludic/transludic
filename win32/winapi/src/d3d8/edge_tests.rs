@@ -405,7 +405,8 @@ fn render_states() {
         assert_eq!(IDirect3DDevice8::SetRenderState(&mut ctx, dev, 47, 5), S_OK);
         assert_eq!(get(&mut ctx, 47), 5);
         assert_eq!(d3d9::lock().render_states[195], 5);
-        assert!(faked("D3DRS_ZBIAS"));
+        // Applied as a depth offset now (issue 1033), so not flagged.
+        assert!(!faked("D3DRS_ZBIAS"));
         assert_eq!(IDirect3DDevice8::SetRenderState(&mut ctx, dev, 40, 1), S_OK);
         assert_eq!(d3d9::lock().render_states[176], 1);
         assert_eq!(get(&mut ctx, 40), 1);

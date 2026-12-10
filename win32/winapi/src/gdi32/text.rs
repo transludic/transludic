@@ -3472,6 +3472,7 @@ mod tests {
             masks: MASKS_555,
             bitfields: false,
             dib: true,
+            foreign_bits: false,
         }
     }
 

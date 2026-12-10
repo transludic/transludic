@@ -37,6 +37,8 @@ mod d3d;
 mod ddraw;
 #[cfg(test)]
 mod edge_tests;
+#[cfg(test)]
+mod edge_tests_review;
 
 pub use d3d::*;
 pub use ddraw::*;
@@ -58,6 +60,7 @@ pub const DDERR_GENERIC: u32 = 0x8000_4005;
 pub const DDERR_INVALIDPARAMS: u32 = 0x8007_0057;
 pub const DDERR_UNSUPPORTED: u32 = 0x8000_4001;
 pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
+pub const CLASS_E_NOAGGREGATION: u32 = 0x8004_0110;
 pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
 pub const DDERR_NOTLOCKED: u32 = 0x8876_0248;
 /// MAKE_DDHRESULT(585) (Wine: include/ddraw.h).
@@ -409,6 +412,13 @@ fn iid(ctx: &Context, riid: u32) -> u32 {
         return 0;
     }
     ctx.memory.read::<u32>(riid)
+}
+
+/// The interface name (without "IID_") of the full IID at `riid`, if it is a known one.
+fn iid_name(ctx: &Context, riid: u32) -> Option<&'static str> {
+    let g: [u8; 16] = crate::Ptr::<[u8; 16]>::new(riid).read(&ctx.memory)?;
+    let name = crate::faked::guid_name(&g)?;
+    Some(name.strip_prefix("IID_").unwrap_or(name))
 }
 
 pub const IID_IUNKNOWN: u32 = 0x0000_0000;
@@ -1497,8 +1507,8 @@ pub fn blt(
     };
     let sbpp = d3d9::format_block(s.format).1;
     let dbpp = d3d9::format_block(d.format).1;
-    let (sw, sh) = ((sr[2] - sr[0]).max(0), (sr[3] - sr[1]).max(0));
-    let (dw, dh) = ((dr[2] - dr[0]).max(0), (dr[3] - dr[1]).max(0));
+    let (sw, sh) = (sr[2].saturating_sub(sr[0]).max(0), sr[3].saturating_sub(sr[1]).max(0));
+    let (dw, dh) = (dr[2].saturating_sub(dr[0]).max(0), dr[3].saturating_sub(dr[1]).max(0));
     if sw == 0 || sh == 0 {
         return DD_OK;
     }
@@ -1513,25 +1523,34 @@ pub fn blt(
             _ => ctx.memory.read::<u32>(at),
         }
     };
-    for y in 0..dh {
-        let dy = dr[1] + y;
-        if dy < 0 || dy as u32 >= d.height {
+    // Only the part of the destination rectangle inside the surface is walked (issue 1038: the
+    // whole rectangle was, however far past the surface it reached). Offsets and scaled source
+    // positions are worked out in 64 bits.
+    let span = |start: i32, len: i32, size: u32| -> (i64, i64) {
+        let (start, len) = (i64::from(start), i64::from(len));
+        (
+            start.saturating_neg().max(0).min(len),
+            i64::from(size).saturating_sub(start).max(0).min(len),
+        )
+    };
+    let (y0, y1) = span(dr[1], dh, d.height);
+    let (x0, x1) = span(dr[0], dw, d.width);
+    for y in y0..y1 {
+        let dy = i64::from(dr[1]).saturating_add(y);
+        let sy = i64::from(sr[1])
+            .saturating_add(y.saturating_mul(i64::from(sh)).checked_div(i64::from(dh)).unwrap_or(0));
+        if sy < 0 || sy >= i64::from(s.height) {
             continue;
         }
-        let sy = sr[1] + y * sh / dh;
-        if sy < 0 || sy as u32 >= s.height {
-            continue;
-        }
-        for x in 0..dw {
-            let dx = dr[0] + x;
-            if dx < 0 || dx as u32 >= d.width {
+        for x in x0..x1 {
+            let dx = i64::from(dr[0]).saturating_add(x);
+            let sx = i64::from(sr[0])
+                .saturating_add(x.saturating_mul(i64::from(sw)).checked_div(i64::from(dw)).unwrap_or(0));
+            if sx < 0 || sx >= i64::from(s.width) {
                 continue;
             }
-            let sx = sr[0] + x * sw / dw;
-            if sx < 0 || sx as u32 >= s.width {
-                continue;
-            }
-            let v = read(ctx, sdata + sy as u32 * spitch + sx as u32 * sbpp, sbpp);
+            let row = (sy as u32).wrapping_mul(spitch);
+            let v = read(ctx, sdata.wrapping_add(row).wrapping_add((sx as u32).wrapping_mul(sbpp)), sbpp);
             if let Some([lo, hi]) = key
                 && v >= lo
                 && v <= hi
@@ -1543,7 +1562,9 @@ pub fn blt(
             } else {
                 from_argb(d.format, to_argb(s.format, v))
             };
-            let at = ddata + dy as u32 * dpitch + dx as u32 * dbpp;
+            let at = ddata
+                .wrapping_add((dy as u32).wrapping_mul(dpitch))
+                .wrapping_add((dx as u32).wrapping_mul(dbpp));
             put_pixel(ctx, at, dbpp, v);
         }
     }
