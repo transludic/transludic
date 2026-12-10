@@ -654,6 +654,21 @@ fn locked_px(
     Some(px)
 }
 
+/// A texture loader's image that can't be held in a 32-bit process (the decoder's or a
+/// level's E_OUTOFMEMORY): D3DXERR_INVALIDDATA, as D3DXLoadSurfaceFromFileInMemory answers in
+/// Microsoft's d3dx9_27 (tools/wineprobe/d3dx9_image_huge.ms-d3dx9_27.txt).
+fn oom_is_invalid_data(e: u32) -> u32 {
+    if e == super::pixel::E_OUTOFMEMORY {
+        crate::faked::faked!(
+            "d3dx9",
+            "D3DXCreate*TextureFromFile*: an image too large for a 32-bit process is D3DXERR_INVALIDDATA as D3DXLoadSurfaceFromFileInMemory answers (the texture loaders not probed against Microsoft's)"
+        );
+        D3DXERR_INVALIDDATA
+    } else {
+        e
+    }
+}
+
 // provenance: wine-port dlls/d3dx9_36/texture.c D3DXCreateTextureFromFileInMemoryEx level loop (lines ~668-695) and the cube/volume equivalents (LGPL-2.1-or-later)
 /// Load image level `mip` (of every face) into the texture's level `mip`: Wine's loop in
 /// D3DXCreate*TextureFromFileInMemoryEx (d3dx_load_pixels_from_pixels of the whole level).
@@ -672,7 +687,7 @@ fn load_level(
         .ok_or(E_NOTIMPL)?;
     let sd = pixel::desc(img.format);
     for face in 0..faces {
-        let src = img.pixels(face, mip)?;
+        let src = img.pixels(face, mip).map_err(oom_is_invalid_data)?;
         let level = sub(o, face, mip).ok_or(D3DERR_INVALIDCALL)?;
         let lo = d3d9::lock()
             .objects
@@ -765,16 +780,11 @@ fn texture_from_file(
 ) -> Result<(u32, image::Info), u32> {
     let filter = handle_load_filter(a.filter)?;
     let (mip_filter, skip) = mip_filter_value(a.mip_filter);
-    // A file too large to decode in a 32-bit process: D3DXERR_INVALIDDATA, as Microsoft's
-    // d3dx9_27 answers (tools/wineprobe/d3dx9_image_huge.ms-d3dx9_27.txt), not the decoder's
-    // E_OUTOFMEMORY.
-    let img = image::init(data, skip, false).map_err(|e| {
-        if e == super::pixel::E_OUTOFMEMORY {
-            D3DXERR_INVALIDDATA
-        } else {
-            e
-        }
-    })?;
+    // A file too large to decode in a 32-bit process: D3DXERR_INVALIDDATA, not the decoder's
+    // E_OUTOFMEMORY. Microsoft's d3dx9_27 answers so for D3DXLoadSurfaceFromFileInMemory
+    // (tools/wineprobe/d3dx9_image_huge.ms-d3dx9_27.txt); the texture loaders share its
+    // image code, but this probe doesn't call them (faked! in oom_is_invalid_data).
+    let img = image::init(data, skip, false).map_err(oom_is_invalid_data)?;
     let info = img.info().ok_or(D3DXERR_INVALIDDATA)?;
     let [iw, ih, id, imips, iformat, irtype, _] = info;
     if kind == TexKind::Cube && irtype != Rtype::Cube as u32 {

@@ -1395,10 +1395,6 @@ fn optimize_inplace(
                 "ID3DXMesh::OptimizeInplace: D3DXMESHOPT_ATTRSORT vertex reordering, Wine's FIXME (mesh.c): faces sorted only"
             );
         }
-        update(this, |m| {
-            m.attrib_lock = m.attrib_lock.wrapping_add(1);
-            m.table.clear();
-        });
         let attrib = read_attrib(ctx, &m);
         let mut order: Vec<u32> = (0..nf).collect();
         // A stable sort by attribute (Wine's comparison falls back to the position).
@@ -1490,6 +1486,13 @@ fn optimize_inplace(
         None => None,
     };
     if let Some(remap) = &face_remap {
+        // Wine: d3dx9_mesh_OptimizeInplace takes the attribute lock and drops the table for
+        // the sort; here only once nothing can fail (the remap buffer exists), so a failed
+        // call leaves the mesh unlocked with its table (review of issue 984).
+        update(this, |m| {
+            m.attrib_lock = m.attrib_lock.wrapping_add(1);
+            m.table.clear();
+        });
         write_vec(ctx, m.attrib, &to_bytes(&sorted_attrib));
         let mut new_idx = vec![0u32; idx.len()];
         for (old, &new) in remap.iter().enumerate() {

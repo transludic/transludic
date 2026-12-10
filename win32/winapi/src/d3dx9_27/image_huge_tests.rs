@@ -142,22 +142,95 @@ fn dds_wrapped_size() {
     assert_eq!(ok.info().unwrap()[..4], [256, 256, 1, 2]);
 }
 
-/// A 0x80000001x1x2 A8 volume: each level's size wraps in 32 bits as Microsoft counts it
-/// (0x80000001 x 2 = 2 bytes, which the file holds), so pixels() reads that wrapped size, as
-/// from_dds checked it, rather than refusing the 4 GB it would be unwrapped.
+/// A 0x80000001x1x2 A8 DDS: each level's size wraps in 32 bits as Microsoft counts it
+/// (0x80000001 x 2 = 2 bytes, which the file holds). GetImageInfo answers as Microsoft's
+/// ("ddsvol"/"ddsvol2": 2147483649x1x2, one mip, D3DFMT_A8, D3DXIFF_DDS, with or without
+/// DDSCAPS2_VOLUME). Unverified beyond that: Microsoft's LoadSurface faults reading it, so the
+/// probe records no load; pixels() here reads the wrapped size from_dds checked instead of
+/// refusing or overrunning.
 #[test]
 fn dds_volume_wrapped_level() {
-    let mut v = dds(0x8000_0001, 1, 2);
-    // DDSD_DEPTH, depth 2, one mip.
-    v[8..12].copy_from_slice(&(0x1u32 | 0x2 | 0x4 | 0x1000 | 0x80_0000).to_le_bytes());
-    v[24..28].copy_from_slice(&2u32.to_le_bytes());
-    v[28..32].copy_from_slice(&1u32.to_le_bytes());
-    let img = image::init(&v, 0, false).unwrap();
-    assert!(img.pixels(0, 0).is_ok());
+    for caps2 in [0u32, 0x20_0000] {
+        let mut v = dds(0x8000_0001, 1, 2);
+        // DDSD_DEPTH, depth 2, one mip.
+        v[8..12].copy_from_slice(&(0x1u32 | 0x2 | 0x4 | 0x1000 | 0x80_0000).to_le_bytes());
+        v[24..28].copy_from_slice(&2u32.to_le_bytes());
+        v[28..32].copy_from_slice(&1u32.to_le_bytes());
+        v[112..116].copy_from_slice(&caps2.to_le_bytes());
+        let info = image::init(&v, 0, true).unwrap().info().unwrap();
+        assert_eq!(info[..5], [0x8000_0001, 1, 2, 1, 28], "caps2 {caps2:#x}");
+        assert_eq!(info[6], 4, "D3DXIFF_DDS");
+        let img = image::init(&v, 0, false).unwrap();
+        assert!(img.pixels(0, 0).is_ok());
+    }
 }
 
-/// A 23000x23000 16-bit greyscale PNG with a tRNS key and five bytes of image data: its 64bppRGBA output
-/// (4.2 GB) is past a 32-bit process, refused from the header.
+/// A PNG of one stored-deflate IDAT over `raw` (filter bytes included), `depth`-bit grey,
+/// with a tRNS key if `trns`; CRCs zero (png_decode ignores checksums).
+fn png(w: u32, h: u32, depth: u8, trns: Option<&[u8]>, raw: &[u8]) -> Vec<u8> {
+    let chunk = |v: &mut Vec<u8>, ty: &[u8; 4], d: &[u8]| {
+        v.extend((d.len() as u32).to_be_bytes());
+        v.extend(ty);
+        v.extend(d);
+        v.extend([0u8; 4]);
+    };
+    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend(w.to_be_bytes());
+    ihdr.extend(h.to_be_bytes());
+    ihdr.extend([depth, 0, 0, 0, 0]);
+    chunk(&mut v, b"IHDR", &ihdr);
+    if let Some(t) = trns {
+        chunk(&mut v, b"tRNS", t);
+    }
+    let n = raw.len() as u16;
+    let mut idat = vec![0x78, 0x01, 0x01];
+    idat.extend(n.to_le_bytes());
+    idat.extend((!n).to_le_bytes());
+    idat.extend(raw);
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in raw {
+        a = (a + u32::from(x)) % 65521;
+        b = (b + a) % 65521;
+    }
+    idat.extend((b << 16 | a).to_be_bytes());
+    chunk(&mut v, b"IDAT", &idat);
+    chunk(&mut v, b"IEND", &[]);
+    v
+}
+
+/// 16-bit grey with a tRNS key is D3DFMT_A8L8 (51) in Microsoft's d3dx9_27, each grey scaled to
+/// 8 bits rounded to nearest and the key transparent black ("pnggray16": 00000000 ff121212
+/// fffefefe ff808080 ff010101 once loaded into A8R8G8B8).
+#[test]
+fn png_gray16_trns_is_a8l8() {
+    let raw = [
+        0, 0x00, 0x05, 0x12, 0x34, 0xff, 0x00, 0x80, 0x80, 0x00, 0xff,
+    ];
+    let v = png(5, 1, 16, Some(&[0, 5]), &raw);
+    let info = image::init(&v, 0, true).unwrap().info().unwrap();
+    assert_eq!(info[..5], [5, 1, 1, 1, 51]);
+    assert_eq!(info[6], 3, "D3DXIFF_PNG");
+    let img = image::init(&v, 0, false).unwrap();
+    assert_eq!(img.info().unwrap()[4], 51);
+    let px = img.pixels(0, 0).unwrap();
+    assert_eq!(
+        px.buf.get(px.off..px.off + 10).unwrap(),
+        [0x00, 0x00, 0x12, 0xff, 0xfe, 0xff, 0x80, 0xff, 0x01, 0xff]
+    );
+    // Cut after IHDR: refused ("pngcut.ihdr": D3DXERR_INVALIDDATA). Cut inside IDAT: the
+    // header still answers GetImageInfo ("pngcut.idat": D3D_OK, 5x1, format 51), the load
+    // fails ("pngcut.idat.LoadSurface": D3DXERR_INVALIDDATA).
+    assert!(image::init(v.get(..33).unwrap(), 0, true).is_err());
+    let cut = v.get(..v.len() - 20).unwrap();
+    assert_eq!(
+        image::init(cut, 0, true).unwrap().info().unwrap()[..5],
+        [5, 1, 1, 1, 51]
+    );
+    assert!(image::init(cut, 0, false).is_err());
+}
+
+/// A 23000x23000 16-bit greyscale PNG with a tRNS key and five bytes of image data.
 #[test]
 fn png_huge_expansion() {
     let chunk = |v: &mut Vec<u8>, ty: &[u8; 4], d: &[u8]| {
@@ -180,9 +253,31 @@ fn png_huge_expansion() {
         &[0x78, 0x01, 0x00, 0x05, 0x00, 0xfa, 0xff, 0, 0, 0, 0, 0],
     );
     chunk(&mut v, b"IEND", &[]);
-    assert_eq!(image::init(&v, 0, false).err(), Some(E_OUTOFMEMORY));
     // GetImageInfo reads the header only and answers, as Microsoft's (the probe's "png":
-    // D3D_OK, 23000x23000).
+    // D3D_OK, 23000x23000, D3DFMT_A8L8, D3DXIFF_PNG); the load fails on its first missing row,
+    // read into reserved memory before the 1 GB output exists (Microsoft:
+    // D3DXERR_INVALIDDATA, which the callers answer for a decoder's failure).
     let info = image::init(&v, 0, true).unwrap().info().unwrap();
-    assert_eq!(info[..2], [23000, 23000]);
+    assert_eq!(info[..5], [23000, 23000, 1, 1, 51]);
+    assert_eq!(info[6], 3);
+    assert_eq!(
+        image::init(&v, 0, false).err(),
+        Some(image::WINCODEC_ERR_UNKNOWNIMAGEFORMAT)
+    );
+}
+
+/// A 23000x23000 16-bit RGB PNG with a tRNS key: its 64bppRGBA output (4.2 GB) is past a 32-bit
+/// process, refused from the header before any buffer of that size (issue 983's check; no
+/// Microsoft probe of this file).
+#[test]
+fn png_rgb16_trns_refused_by_size() {
+    let mut v = png(
+        23000,
+        23000,
+        16,
+        Some(&[0, 5, 0, 5, 0, 5]),
+        &[0, 0, 0, 0, 0],
+    );
+    v[8 + 8 + 9] = 2; // IHDR colour type: RGB
+    assert_eq!(image::init(&v, 0, false).err(), Some(E_OUTOFMEMORY));
 }

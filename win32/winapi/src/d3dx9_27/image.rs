@@ -981,8 +981,10 @@ fn dib_to_bmp(data: &[u8]) -> Option<Vec<u8>> {
 
 // provenance: wine-informed dlls/windowscodecs/libpng.c png_decoder_initialize (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/windowscodecs/libpng.c png_decoder_initialize: the frame libpng gives with
-/// Wine's transformations. libpng decodes the whole image there, so a broken file is
-/// WINCODEC_ERR_UNKNOWNIMAGEFORMAT even for D3DXGetImageInfoFromFileInMemory.
+/// Wine's transformations. With `decode` false (GetImageInfo) only the header is read, as
+/// Microsoft's d3dx9_27 does: a file cut inside its IDAT still answers GetImageInfo, one cut
+/// before it doesn't (tools/wineprobe/d3dx9_image_huge.ms-d3dx9_27.txt "pngcut.*"; Wine's
+/// libpng decodes the whole image there and refuses both).
 fn png_decode(data: &[u8], decode: bool) -> Result<Wic, u32> {
     use png::{ColorType, Transformations};
     let err = |_| WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
@@ -1015,7 +1017,7 @@ fn png_decode(data: &[u8], decode: bool) -> Result<Wic, u32> {
     let line = reader.output_line_size(width) as u64;
     let raw_len = line.saturating_mul(u64::from(height));
     // The output below, sized from the header before anything is decoded: with the decoded
-    // rows it must fit a 32-bit process (the 16-bit grey + tRNS expansion is 4x the rows), or
+    // rows it must fit a 32-bit process, or
     // the file is refused (E_OUTOFMEMORY here; Microsoft's d3dx9_27 answers
     // D3DXERR_INVALIDDATA at the API, as our callers do: tools/wineprobe/
     // d3dx9_image_huge.ms-d3dx9_27.txt "png"; issue 983).
@@ -1024,9 +1026,10 @@ fn png_decode(data: &[u8], decode: bool) -> Result<Wic, u32> {
     let out_len = if color == ColorType::Rgba
         || color == ColorType::GrayscaleAlpha
         || (color == ColorType::Rgb && trns.is_some())
-        || (color == ColorType::Grayscale && depth == 16 && trns.is_some())
     {
         px.saturating_mul(4).saturating_mul(wide)
+    } else if color == ColorType::Grayscale && depth == 16 && trns.is_some() {
+        px.saturating_mul(2)
     } else if color == ColorType::Rgb {
         px.saturating_mul(3).saturating_mul(wide)
     } else if color == ColorType::Grayscale && trns.is_none() {
@@ -1046,13 +1049,31 @@ fn png_decode(data: &[u8], decode: bool) -> Result<Wic, u32> {
     if raw_len.saturating_add(out_len) > pixel::MAX_ALLOC {
         return Err(pixel::E_OUTOFMEMORY);
     }
+    // The rows first, read one at a time into reserved (untouched) memory: a file whose data
+    // stops early fails there, before the output or the rest of a huge frame is touched (the
+    // probe's 23000x23000 "png": Microsoft's LoadSurface refuses it, D3DXERR_INVALIDDATA).
+    // An interlaced file's passes need the whole frame at once.
+    let raw = if !decode {
+        Vec::new()
+    } else if reader.info().interlaced {
+        let mut raw = pixel::zeroed(raw_len)?;
+        reader.next_frame(&mut raw).map_err(err)?;
+        raw
+    } else {
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(usize::try_from(raw_len).map_err(|_| pixel::E_OUTOFMEMORY)?)
+            .map_err(|_| pixel::E_OUTOFMEMORY)?;
+        while let Some(row) = reader.next_row().map_err(err)? {
+            raw.extend_from_slice(row.data());
+        }
+        if (raw.len() as u64) < raw_len {
+            return Err(WINCODEC_ERR_UNKNOWNIMAGEFORMAT);
+        }
+        raw
+    };
     let mut out = Vec::new();
     out.try_reserve_exact(usize::try_from(out_len).map_err(|_| pixel::E_OUTOFMEMORY)?)
         .map_err(|_| pixel::E_OUTOFMEMORY)?;
-    let mut raw = pixel::zeroed(raw_len)?;
-    if decode {
-        reader.next_frame(&mut raw).map_err(err)?;
-    }
     let raw_row = raw.len().checked_div(height as usize).unwrap_or(0);
 
     let sample = |row: &[u8], i: usize| -> u32 {
@@ -1099,7 +1120,30 @@ fn png_decode(data: &[u8], decode: bool) -> Result<Wic, u32> {
     };
     let rgb_trns = color == ColorType::Rgb && trns.is_some();
     let gray16_trns = color == ColorType::Grayscale && depth == 16 && trns.is_some();
-    if color == ColorType::Rgba || color == ColorType::GrayscaleAlpha || rgb_trns || gray16_trns {
+    if gray16_trns {
+        // 16-bit grey with a tRNS key: Microsoft's d3dx9_27 gives D3DFMT_A8L8, each grey
+        // scaled to 8 bits rounded to nearest (0x1234 -> 0x12, 0xff00 -> 0xfe, 0x00ff -> 0x01)
+        // and the key transparent black (tools/wineprobe/d3dx9_image_huge.ms-d3dx9_27.txt
+        // "pnggray16", "png"). Wine's libpng path expands it to 64bppRGBA
+        // (D3DFMT_A16B16G16R16): Microsoft's behaviour wins.
+        for row in rows() {
+            for x in 0..width as usize {
+                let v = sample(row, x);
+                if Some(v) == key16(0) {
+                    out.extend_from_slice(&[0, 0]);
+                } else {
+                    let l = v
+                        .wrapping_mul(255)
+                        .wrapping_add(32767)
+                        .checked_div(65535)
+                        .unwrap_or(0) as u8;
+                    out.extend_from_slice(&[l, 0xff]);
+                }
+            }
+        }
+        wic.format = Some(Id::L8A8);
+        wic.pixels = out;
+    } else if color == ColorType::Rgba || color == ColorType::GrayscaleAlpha || rgb_trns {
         // 32bppBGRA (8-bit) or 64bppRGBA (16-bit).
         let max = if depth == 16 { 0xffff } else { 0xff };
         for row in rows() {
