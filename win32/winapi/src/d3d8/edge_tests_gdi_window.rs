@@ -15,9 +15,9 @@ fn d3d8_device_window_keeps_gdi_pixels_off() {
             crate::user32::create_host_window("t", 16, 16);
             let window = crate::user32::state().window.borrow().clone().unwrap();
             let (_, dev) = device(&mut ctx);
-            assert!(window.borrow().gdi_hidden(false));
+            assert!(window.borrow().gdi_hidden());
             assert_eq!(IDirect3DDevice8::Release(&mut ctx, dev), 0);
-            assert!(!window.borrow().gdi_hidden(false));
+            assert!(!window.borrow().gdi_hidden());
         },
     );
 }

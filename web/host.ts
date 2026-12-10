@@ -22,6 +22,7 @@ import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./sc
 import { hasGameFiles, hostedBeacon } from "./beacon.js";
 import { EVENTS_URL } from "./config.js";
 import { Presenter } from "./present.js";
+import { DROPPED_2D, draws2d } from "./gdicanvas.js";
 import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
 import { StartScreen, startScreenHooks } from "./start.js";
 import { showEnded } from "./ended.js";
@@ -1167,6 +1168,13 @@ class Host implements exe.WasmHost {
 
   /** `workerMs`: the program's own work on this frame (host/src/wasm.rs frame_busy_ms). */
   render(_window_id: number, surface_id: number, workerMs?: number) {
+    // The window's canvas holds the GL context now (gl_run swapped it): no 2D frames on it
+    // (gdicanvas.ts, issue 1143).
+    if (!draws2d(this.window_, this.glCanvas)) {
+      if (!this.dropped2d) this.console_write(DROPPED_2D + "\n");
+      this.dropped2d = true;
+      return;
+    }
     const start = performance.now();
     if (this.presenter) {
       this.presenter.show(surface_id);
@@ -1193,6 +1201,9 @@ class Host implements exe.WasmHost {
       this.inputLogAt = performance.now();
     }
   }
+
+  /** A 2D frame was dropped on the GL canvas (render): logged once. */
+  private dropped2d = false;
 
   /** Called at the program's first frame (2D or GL). */
   firstFrame: (() => void) | undefined;

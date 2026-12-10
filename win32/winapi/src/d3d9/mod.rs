@@ -1114,10 +1114,10 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
         }
     }
     backend::forget(this);
-    // The current device gone, the window's GDI pixels show again (a program back to GDI
-    // after its device); an older device (a caps probe) leaves the current one's window alone.
-    if o.kind == Some(Kind::Device) && lock().device == this {
-        crate::user32::set_client_3d(None);
+    // The device gone, its window's GDI pixels show again (a program back to GDI after its
+    // device) unless another live device presents there.
+    if o.kind == Some(Kind::Device) {
+        crate::user32::set_device_window(this, None);
     }
     if o.data != 0 {
         heap_free(ctx, o.data);
@@ -3305,7 +3305,7 @@ pub mod IDirect3D9 {
         // device window is hDeviceWindow, else the focus window (Wine: dlls/wined3d/swapchain.c
         // wined3d_swapchain_init, desc->device_window ? : create_parms.focus_window).
         let window = if pp[7] != 0 { pp[7] } else { hFocusWindow };
-        crate::user32::set_client_3d(Some(window));
+        crate::user32::set_device_window(device, Some(window));
         // The page can now tell this program of a lost device (DEVICE_STATE). Wine:
         // dlls/d3d9/directx.c d3d9_CreateDevice: the device is calloc'd, so it starts in
         // D3D9_DEVICE_STATE_OK (0, d3d9_private.h), as DEVICE_STATE does.
@@ -3674,6 +3674,12 @@ pub mod IDirect3DDevice9 {
                 0,
             ),
         );
+        // Its frames go to the host window's canvas, whatever its hDeviceWindow (Wine presents
+        // to that window), and its window doesn't hide GDI as the device's does.
+        crate::faked::faked!(
+            "d3d9",
+            "CreateAdditionalSwapChain: the chain's hDeviceWindow isn't its own (frames go to the host window's canvas; GDI hiding follows the device's window)"
+        );
         let blob = pp.iter().flat_map(|v| v.to_le_bytes()).collect();
         let sc = create(
             ctx,
@@ -3718,7 +3724,7 @@ pub mod IDirect3DDevice9 {
 
     /// HRESULT (D3DPRESENT_PARAMETERS* pPresentationParameters)
     #[win32_derive::dllexport]
-    pub fn Reset(ctx: &mut Context, _this: u32, pPresentationParameters: u32) -> u32 {
+    pub fn Reset(ctx: &mut Context, this: u32, pPresentationParameters: u32) -> u32 {
         note("IDirect3DDevice9::Reset");
         if super::tracing() {
             log::info!(
@@ -3777,6 +3783,13 @@ pub mod IDirect3DDevice9 {
             );
             lock().auto_depth = depth;
         }
+        // The device window: the new hDeviceWindow, else the focus window (Wine:
+        // dlls/wined3d/device.c wined3d_device_reset, device_window ? : focus_window).
+        let focus = lock().creation[2];
+        let window = if pp[7] != 0 { pp[7] } else { focus };
+        if window != 0 {
+            crate::user32::set_device_window(this, Some(window));
+        }
         let mut state = lock();
         state.present_params = pp;
         // Wine: device.c d3d9_device_reset: a block being recorded is dropped (state blocks the
@@ -3834,6 +3847,14 @@ pub mod IDirect3DDevice9 {
     ) -> u32 {
         note("IDirect3DDevice9::Present");
         crate::memstat::tick(ctx);
+        // Wine: dlls/wined3d/swapchain.c wined3d_swapchain_present presents to the override
+        // window; here frames always go to the host's canvas.
+        if _dst_window_override != 0 {
+            crate::faked::faked!(
+                "d3d9",
+                "Present: hDestWindowOverride ignored (frames go to the host window's canvas)"
+            );
+        }
         // Wine: dlls/d3d9/device.c d3d9_device_Present: D3DERR_DEVICELOST unless the device state is OK.
         if let Some(hr) = present_lost(ctx) {
             return hr;
@@ -6521,6 +6542,12 @@ pub mod IDirect3DSwapChain9 {
     ) -> u32 {
         note("IDirect3DSwapChain9::Present");
         crate::memstat::tick(ctx);
+        if _dst_window_override != 0 {
+            crate::faked::faked!(
+                "d3d9",
+                "IDirect3DSwapChain9::Present: hDestWindowOverride ignored (frames go to the host window's canvas)"
+            );
+        }
         // Wine: dlls/d3d9/swapchain.c d3d9_swapchain_Present: D3DERR_DEVICELOST unless the device state is OK.
         if let Some(hr) = present_lost(ctx) {
             return hr;
