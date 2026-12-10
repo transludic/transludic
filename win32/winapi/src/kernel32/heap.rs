@@ -359,6 +359,7 @@ pub(crate) fn moveable_free(p: u32) {
     moveable().remove(&p);
 }
 
+// Wine: dlls/kernelbase/memory.c GlobalFree (LocalFree)
 #[win32_derive::dllexport]
 pub fn GlobalFree(ctx: &mut Context, hMem: Ptr<()>) -> u32 {
     lock().process_heap.free(&mut ctx.memory, hMem.addr);
@@ -452,6 +453,7 @@ pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -
 // GlobalAlloc's handles and pointers are the same value (moveable blocks too); a moveable
 // block's lock count is kept (MOVEABLE), as GlobalReAlloc's in-place rule needs it.
 
+// Wine: dlls/kernel32/heap.c GlobalLock (LocalLock: a moveable block's lock count)
 #[win32_derive::dllexport]
 pub fn GlobalLock(_ctx: &mut Context, hMem: u32) -> u32 {
     if let Some(n) = moveable().get_mut(&hMem) {
