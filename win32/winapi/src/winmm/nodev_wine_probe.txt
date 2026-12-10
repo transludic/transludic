@@ -1,0 +1,73 @@
+# wine: wine-12.0-rc1
+# winmm: build_module Loaded L"C:\\windows\\system32\\winmm.dll" at 7B830000: builtin
+waveingetnumdevs ret=0
+waveingetdevcapsa0 ret=2
+waveingetdevcapsa_mapper ret=0 mid=ff pid=ff ver=10001 name=Wine Sound Mapper formats=ffffffff channels=2 res=0
+waveingetdevcapsa_mapper8 ret=0 name0=cc
+waveingetdevcapsa_null ret=11
+waveingetdevcapsw0 ret=2
+waveingetdevcapsw_mapper ret=0
+waveinopen0 ret=2 h=kept
+waveinopen_mapper ret=2 h=kept
+waveinopen_mapper_nullfmt ret=2
+waveinopen_query ret=2
+waveinmessage_pref ret=0 pref=ffffffff status=0
+waveinmessage_voicecom ret=0 pref=ffffffff status=0
+waveinmessage_mappable ret=0
+waveinmessage_pref_bad ret=11
+waveinmessage_bad ret=8
+waveinclose_bad ret=5
+waveinprepare_bad ret=5
+waveinunprepare_bad ret=0
+waveinaddbuffer_bad ret=34
+waveinstart_bad ret=5
+waveinstop_bad ret=5
+waveinreset_bad ret=5
+waveinclose_null ret=5
+waveingeterrortexta2 ret=0 text=A device ID has been used that is out of range for your system.
+waveingeterrortexta33 ret=0 text=Cannot perform this operation while media data is still playing. Reset the device, or wait until the data is finished playing.
+waveingeterrortexta_null ret=11
+waveingeterrortexta_unknown ret=9
+mixergetnumdevs ret=0
+mixergetdevcapsa0 ret=2
+mixergetdevcapsw0 ret=2
+mixergetdevcapsw_big ret=2
+mixergetdevcapsw_null ret=11
+mixeropen0 ret=2 h=kept
+mixeropen_big ret=2
+mixeropen_m1 ret=2
+mixeropen_null ret=11
+mixergetdevcapsw0_size0 ret=0
+mixeropen_waveout0 ret=2
+mixeropen_badflag ret=2
+mixerclose_bad ret=0
+mixerclose_null ret=0
+mixergetlineinfoa0 ret=5
+mixergetlineinfoa_bad ret=5
+mixergetlineinfoa_null ret=11
+mixergetlinecontrolsa0 ret=5
+mixergetlinecontrolsa_bad ret=5
+mixergetlinecontrolsa_null ret=11
+mixergetcontroldetailsa0 ret=5
+mixergetcontroldetailsa_null ret=11
+mixersetcontroldetails0 ret=5
+mixersetcontroldetails_null ret=11
+midioutgetnumdevs ret=0
+midioutgetdevcapsa0 ret=2
+midioutgetdevcapsa_mapper ret=2
+midioutopen0 ret=2 h=null
+midioutopen_mapper ret=69 h=null
+midioutopen_null ret=2
+midioutopen_badflag ret=2
+midioutshortmsg_bad ret=5
+midioutlongmsg_bad ret=5
+midioutprepare_bad ret=5
+midioutunprepare_bad ret=5
+midioutreset_bad ret=5
+midioutclose_bad ret=5
+midioutclose_null ret=5
+midiingetnumdevs ret=0
+midiinopen0 ret=2 h=null
+midiinclose_bad ret=5
+midioutgeterrortexta68 ret=0 text=The current MIDI Mapper setup refers to a MIDI device that is not installed on the system.
+midioutgeterrortexta32 ret=9

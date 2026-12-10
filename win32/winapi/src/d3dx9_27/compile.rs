@@ -37,8 +37,11 @@ pub(super) fn compile_failed(
         "HLSL compile: no compiler, and the shader store has no result for this request (tools/shadercap): E_FAIL, Wine's answer to a failed compile"
     );
     if errors != 0 {
+        // NUL-terminated, its size counting the NUL, as Wine's message blobs are
+        // (issue 558). Wine: dlls/d3dcompiler_43/compiler.c compile_shader (strlen + 1).
+        // provenance: wine-informed dlls/d3dcompiler_43/compiler.c compile_shader
         let msg = format!(
-            "{api}: no precompiled {ext} for {key} in the shader store (theseus has no HLSL compiler)\n"
+            "{api}: no precompiled {ext} for {key} in the shader store (theseus has no HLSL compiler)\n\0"
         );
         let b = new_buffer(ctx, msg.as_bytes());
         ctx.memory.write::<u32>(errors, b);
@@ -61,7 +64,9 @@ fn arg_str(ctx: &Context, p: u32) -> String {
 // d3dx_include_from_file_open)
 fn read_main_file(ctx: &mut Context, name: u32, include: u32) -> Option<Vec<u8>> {
     if include != 0 {
-        let n = ctx.memory.read_str(name);
+        // The caller's bytes as they are (issue 558: decoding them as Latin-1 and re-encoding
+        // as UTF-8 changed every name byte >= 0x80).
+        let n = shader::cstr(ctx, name)?;
         return store::open_include(ctx, include, &n);
     }
     texture::read_file_ex(ctx, name, true).ok()
@@ -126,7 +131,7 @@ fn compile_shader(
     if constant_table != 0 {
         // Wine: D3DXGetShaderConstantTable of the compiled shader; on failure the shader goes.
         let code = ID3DXBuffer::GetBufferPointer(ctx, buf);
-        hr = shader::D3DXGetShaderConstantTable(ctx, code, constant_table);
+        hr = ctab::D3DXGetShaderConstantTable(ctx, code, constant_table);
         if hr != S_OK {
             ID3DXBuffer::Release(ctx, buf);
             return hr;
