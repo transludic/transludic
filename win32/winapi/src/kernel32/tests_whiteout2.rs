@@ -1,0 +1,165 @@
+//! THESEUS_OVERLAY whiteouts, the review of k32wo-fixes a6a0f567 (traces/review-verdicts/
+//! k32wo-fixes in deusex-web), bugs 1-3: deletes and renames decide by where the guest path
+//! resolved, never by where a host path lies; renames never move the shared overlay's copy; the
+//! list is saved whole. A topic module of its own.
+
+use super::*;
+use crate::Ptr;
+use crate::test_util::{context, in_own_process};
+
+fn put_a(ctx: &mut runtime::Context, addr: u32, s: &[u8]) {
+    for (i, &b) in s.iter().enumerate() {
+        ctx.memory.write::<u8>(addr + i as u32, b);
+    }
+}
+
+fn put_w(ctx: &mut runtime::Context, addr: u32, s: &str) {
+    for (i, u) in s.encode_utf16().chain([0]).enumerate() {
+        ctx.memory.write::<u16>(addr + 2 * i as u32, u);
+    }
+}
+
+/// A C: root with `ov/` as THESEUS_OVERLAY: `real` files in the real tree, `over` in the
+/// overlay (each under Save\), made the current directory before kernel32 looks at it.
+fn tree(tag: &str, real: &[(&str, &[u8])], over: &[(&str, &[u8])]) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("winapi-whiteout2-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("Save")).unwrap();
+    std::fs::create_dir_all(root.join("ov").join("Save")).unwrap();
+    for (n, b) in real {
+        std::fs::write(root.join("Save").join(n), b).unwrap();
+    }
+    for (n, b) in over {
+        std::fs::write(root.join("ov").join("Save").join(n), b).unwrap();
+    }
+    std::env::set_current_dir(&root).unwrap();
+    // SAFETY: this child process runs only this test, on one thread, before the first read.
+    unsafe { std::env::set_var("THESEUS_OVERLAY", "ov") };
+    root
+}
+
+/// The bytes guest file `name` reads as (None: it doesn't open).
+fn guest_bytes(name: &str) -> Option<Vec<u8>> {
+    std::fs::read(resolve_path(name)).ok()
+}
+
+fn listed(pattern: &str) -> Vec<String> {
+    super::file::find_entries(pattern)
+        .into_iter()
+        .map(|e| e.name)
+        .collect()
+}
+
+// provenance: clean (expected behaviour: DeleteFile deletes the file the program named)
+/// Bug 1: a guest path naming a file inside the overlay's directory (C:\ov\Save\x) deletes that
+/// file, never the real tree's C:\Save\x, which it would shadow.
+#[test]
+fn deleting_through_the_overlay_directory_keeps_the_real_file() {
+    in_own_process(
+        concat!(module_path!(), "::deleting_through_the_overlay_directory_keeps_the_real_file"),
+        || {
+            let root = tree("direct", &[("x.sav", b"real")], &[("x.sav", b"overlay")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2000, b"C:\\ov\\Save\\x.sav\0");
+            assert!(DeleteFileA(&mut ctx, Ptr::new(0x2000)));
+            assert_eq!(std::fs::read(root.join("Save/x.sav")).unwrap(), b"real");
+            assert!(!root.join("ov/Save/x.sav").exists());
+            assert!(!root.join(".theseus-whiteouts").exists());
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: MoveFile renames: the old name is gone, the new one
+// has its contents)
+/// Bug 2: MoveFileW of a file only the overlay has: the new name reads its contents from the
+/// real tree, the old name is gone (opens and listings), the overlay's copy is untouched.
+#[test]
+fn renaming_an_overlay_file_copies_and_whites_out() {
+    in_own_process(
+        concat!(module_path!(), "::renaming_an_overlay_file_copies_and_whites_out"),
+        || {
+            let root = tree("mvsrc", &[], &[("a.sav", b"overlay")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_w(&mut ctx, 0x2000, "Save\\a.sav");
+            put_w(&mut ctx, 0x2100, "Save\\b.sav");
+            assert!(MoveFileW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2100)));
+            assert_eq!(std::fs::read(root.join("Save/b.sav")).unwrap(), b"overlay");
+            assert_eq!(guest_bytes("Save\\b.sav").unwrap(), b"overlay");
+            assert_eq!(guest_bytes("Save\\a.sav"), None);
+            assert!(!listed("Save\\*").contains(&"a.sav".to_string()));
+            assert_eq!(std::fs::read(root.join("ov/Save/a.sav")).unwrap(), b"overlay");
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: MoveFileEx(MOVEFILE_REPLACE_EXISTING) replaces the
+// target; MoveFile without it fails with ERROR_ALREADY_EXISTS)
+/// Bug 2: a target only the overlay has: without MOVEFILE_REPLACE_EXISTING, ERROR_ALREADY_EXISTS;
+/// with it, the target reads the source's contents, from the real tree, the overlay untouched.
+#[test]
+fn renaming_onto_an_overlay_file_replaces_it_in_the_real_tree() {
+    in_own_process(
+        concat!(module_path!(), "::renaming_onto_an_overlay_file_replaces_it_in_the_real_tree"),
+        || {
+            let root = tree("mvdst", &[("new.sav", b"mine")], &[("old.sav", b"overlay")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_w(&mut ctx, 0x2000, "Save\\new.sav");
+            put_w(&mut ctx, 0x2100, "Save\\old.sav");
+            set_last_error(0xdeadbeef);
+            assert!(!MoveFileExW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2100), 0));
+            assert_eq!(last_error(), 183);
+            assert!(MoveFileExW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2100), 1));
+            assert_eq!(guest_bytes("Save\\old.sav").unwrap(), b"mine");
+            assert_eq!(std::fs::read(root.join("Save/old.sav")).unwrap(), b"mine");
+            assert_eq!(guest_bytes("Save\\new.sav"), None);
+            assert_eq!(std::fs::read(root.join("ov/Save/old.sav")).unwrap(), b"overlay");
+            // The new file survives a restart (the overlay's copy stays masked).
+            super::whiteout::reload();
+            assert_eq!(guest_bytes("Save\\old.sav").unwrap(), b"mine");
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: Wine 12 dlls/msvcrt/file.c _wrename renames through
+// MoveFileExW)
+/// Bug 2: msvcrt's rename of an overlay file behaves as MoveFile: copied, the source whited out,
+/// the overlay untouched.
+#[test]
+fn crt_rename_of_an_overlay_file() {
+    in_own_process(concat!(module_path!(), "::crt_rename_of_an_overlay_file"), || {
+        let root = tree("crtmv", &[], &[("a.sav", b"overlay")]);
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        put_a(&mut ctx, 0x2000, b"Save\\a.sav\0");
+        put_a(&mut ctx, 0x2100, b"Save\\c.sav\0");
+        assert_eq!(crate::msvcrt::rename(&mut ctx, 0x2000, 0x2100), 0);
+        assert_eq!(guest_bytes("Save\\c.sav").unwrap(), b"overlay");
+        assert_eq!(guest_bytes("Save\\a.sav"), None);
+        assert_eq!(std::fs::read(root.join("ov/Save/a.sav")).unwrap(), b"overlay");
+    });
+}
+
+// provenance: clean (expected behaviour: a deletion survives a restart, as on a real disk)
+/// Bug 3: the saved list is whole and normalised: a hand-edited line ("Save\X.SAV") is read as
+/// the same key, no temporary file is left, and a second deletion keeps the first.
+#[test]
+fn the_whiteout_list_is_saved_whole() {
+    in_own_process(concat!(module_path!(), "::the_whiteout_list_is_saved_whole"), || {
+        let root = tree("persist", &[], &[("x.sav", b"o"), ("y.sav", b"o")]);
+        std::fs::write(root.join(".theseus-whiteouts"), b"Save\\X.SAV\r\n").unwrap();
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        assert_eq!(guest_bytes("Save\\x.sav"), None);
+        put_a(&mut ctx, 0x2000, b"Save\\y.sav\0");
+        assert!(DeleteFileA(&mut ctx, Ptr::new(0x2000)));
+        assert_eq!(
+            std::fs::read_to_string(root.join(".theseus-whiteouts")).unwrap(),
+            "save/x.sav\nsave/y.sav\n"
+        );
+        assert!(!root.join(".theseus-whiteouts.tmp").exists());
+        assert!(!listed("*").iter().any(|n| n.starts_with(".theseus")));
+    });
+}

@@ -120,17 +120,30 @@ pub fn drive_letter(path: &str) -> Option<u8> {
 /// A file THESEUS_OVERLAY shadows resolves to the overlay's copy (see `overlay`); failing
 /// that, to where a registered redirect sends it (see `add_path_redirect`).
 pub fn resolve_path(path: &str) -> std::path::PathBuf {
+    let site = resolve_site(path);
+    match site.overlay {
+        Some(shadowed) => shadowed,
+        None => redirect(&site.real).unwrap_or(site.real),
+    }
+}
+
+/// Where a guest file is: `real`, its path in the real (writable) tree, and `overlay`, the
+/// THESEUS_OVERLAY copy that shadows it, if any (none for a whited-out path: whiteout.rs).
+/// Writers that must not touch the shared overlay (delete, rename) decide by this, never by
+/// where a host path happens to lie: a guest path can name the overlay's directory itself
+/// (review of a6a0f567).
+pub(crate) struct FileSite {
+    pub real: std::path::PathBuf,
+    pub overlay: Option<std::path::PathBuf>,
+}
+
+/// The `FileSite` of guest path `path`.
+pub(crate) fn resolve_site(path: &str) -> FileSite {
     let real = resolve_real(path);
-    // A file deleted while the overlay supplied it: the real tree's (whiteout.rs).
-    if overlay().is_some() && super::whiteout::is(initial_cwd(), &real) {
-        return real;
-    }
-    if let Some(ov) = overlay()
-        && let Some(shadowed) = shadow(ov, initial_cwd(), &real)
-    {
-        return shadowed;
-    }
-    redirect(&real).unwrap_or(real)
+    let overlay = overlay()
+        .filter(|_| !super::whiteout::is(initial_cwd(), &real))
+        .and_then(|ov| shadow(ov, initial_cwd(), &real));
+    FileSite { real, overlay }
 }
 
 /// A path redirect (see `add_path_redirect`): the host path to use in place of the resolved
@@ -294,7 +307,7 @@ fn list_dir(
     let mut entries = host::fs::read_dir(dir).unwrap_or_default();
     // The whiteout list isn't the program's file.
     if dir == initial_cwd() {
-        entries.retain(|e| e.name != super::whiteout::FILE);
+        entries.retain(|e| !e.name.starts_with(super::whiteout::FILE));
     }
     let ov_dir = overlay.and_then(|(ov, root)| overlay_dir(ov, root, dir));
     for o in ov_dir
@@ -315,17 +328,6 @@ fn list_dir(
         }
     }
     entries
-}
-
-/// `path`, a file in THESEUS_OVERLAY (resolve_path's answer for a shadowed file), as the real
-/// tree's path of the same guest file; None for a path outside the overlay.
-pub(super) fn overlay_to_real(path: &std::path::Path) -> Option<std::path::PathBuf> {
-    let rel = path.strip_prefix(overlay()?).ok()?;
-    let guest: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    Some(resolve_real(&format!("C:\\{}", guest.join("\\"))))
 }
 
 /// The C: root (the directory the program started in), for whiteout.rs.
@@ -1355,9 +1357,8 @@ pub(crate) fn take_duplicate(raw: HANDLE) -> bool {
 #[win32_derive::dllexport]
 pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpFileName.addr);
-    let path = resolve_path(&name);
-    match super::wide::delete_file(&path) {
-        Ok(()) => {
+    match super::wide::delete_file(&name) {
+        Ok(path) => {
             super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
             true
         }

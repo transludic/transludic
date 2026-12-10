@@ -142,26 +142,91 @@ pub(crate) fn rename_read_only(src: &std::path::Path, dst: &std::path::Path) {
 /// to unlink a file whose Unix mode has no write bit, STATUS_CANNOT_DELETE; kernel32 tests
 /// file.c 342-348), else the host's answer; a deleted file is no longer read-only. msvcrt's
 /// remove and _unlink delete through it (Wine: dlls/msvcrt/file.c _wunlink calls DeleteFileW).
-pub(crate) fn delete_file(path: &std::path::Path) -> std::io::Result<()> {
-    if read_only_attr(path) != 0 {
+/// `name` is a guest path; the answer is the host path the program saw deleted.
+pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
+    let site = super::file::resolve_site(name);
+    // A file THESEUS_OVERLAY supplies: the shared overlay is left as it is; a real copy under
+    // it goes, and the path is whited out (whiteout.rs, issue 1091).
+    if let Some(ov) = site.overlay {
+        if read_only_attr(&ov) != 0 || read_only_attr(&site.real) != 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        remove_if_there(&site.real)?;
+        super::whiteout::add(super::file::c_root(), &site.real);
+        set_read_only(&ov, false);
+        set_read_only(&site.real, false);
+        return Ok(ov);
+    }
+    let path = resolve_path(name);
+    if read_only_attr(&path) != 0 {
         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
     }
-    // A file THESEUS_OVERLAY supplies (`path` is the overlay's copy): the overlay is left as
-    // it is; a real copy under it goes, and the path is whited out (whiteout.rs, issue 1091).
-    if let Some(real) = super::file::overlay_to_real(path) {
-        match host::fs::remove_file(&real) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        super::whiteout::add(super::file::c_root(), &real);
-        set_read_only(path, false);
-        set_read_only(&real, false);
-        return Ok(());
+    host::fs::remove_file(&path)?;
+    set_read_only(&path, false);
+    Ok(path)
+}
+
+/// Remove the file `path`; one that isn't there is fine.
+fn remove_if_there(path: &std::path::Path) -> std::io::Result<()> {
+    match host::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
-    host::fs::remove_file(path)?;
-    set_read_only(path, false);
-    Ok(())
+}
+
+/// Why `move_guest` failed.
+pub(crate) enum MoveError {
+    /// The target exists and wasn't to be replaced.
+    Exists,
+    /// The target is read-only.
+    ReadOnly,
+    Io(std::io::Error),
+}
+
+/// Rename guest file `from` to `to` (replacing an existing target only if `replace`), over
+/// THESEUS_OVERLAY without touching it (review of a6a0f567): a source the overlay supplies is
+/// copied to the target's real path, then its real copy removed and the source whited out; a
+/// target the overlay supplies is replaced in the real tree, its overlay copy masked by a
+/// whiteout. The answer: the host source and target, for notifications.
+pub(crate) fn move_guest(
+    from: &str,
+    to: &str,
+    replace: bool,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), MoveError> {
+    let (src, dst) = (super::file::resolve_site(from), super::file::resolve_site(to));
+    let dst_seen = dst.overlay.clone().unwrap_or_else(|| dst.real.clone());
+    if host::fs::exists(&dst_seen) {
+        if !replace {
+            return Err(MoveError::Exists);
+        }
+        // A read-only target isn't replaced: ERROR_ACCESS_DENIED (Windows; Wine's
+        // NtSetInformationFile(FileRenameInformation) refuses it the same way).
+        if read_only_attr(&dst_seen) != 0 {
+            return Err(MoveError::ReadOnly);
+        }
+        remove_if_there(&dst.real).map_err(MoveError::Io)?;
+    }
+    let src_seen = match src.overlay {
+        Some(ov) => {
+            host::fs::copy(&ov, &dst.real).map_err(MoveError::Io)?;
+            remove_if_there(&src.real).map_err(MoveError::Io)?;
+            super::whiteout::add(super::file::c_root(), &src.real);
+            ov
+        }
+        None => {
+            let path = resolve_path(from);
+            host::fs::rename(&path, &dst.real).map_err(MoveError::Io)?;
+            path
+        }
+    };
+    // The target's overlay copy stays masked (it would shadow the renamed file).
+    if dst.overlay.is_some() {
+        super::whiteout::add(super::file::c_root(), &dst.real);
+    }
+    super::ftime::renamed(&src_seen, &dst.real);
+    // The read-only marks go with the file, or with a directory's files (see READ_ONLY).
+    rename_read_only(&src_seen, &dst.real);
+    Ok((src_seen, dst.real))
 }
 
 /// FILE_ATTRIBUTE_READONLY if `path` is marked and still exists (a mark whose file is gone,
@@ -549,44 +614,38 @@ pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
 #[win32_derive::dllexport]
 pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpFileName);
-    let path = resolve_path(&name);
-    let ok = ok_or_error(delete_file(&path), "DeleteFileW", &name);
-    if ok {
-        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+    match delete_file(&name) {
+        Ok(path) => {
+            super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+            true
+        }
+        Err(e) => ok_or_error(Err::<(), _>(e), "DeleteFileW", &name),
     }
-    ok
 }
 
 /// MoveFile/MoveFileEx: rename, replacing an existing target only when asked to.
 fn move_file(from: &str, to: &str, replace: bool) -> bool {
-    let (src, dst) = (resolve_path(from), resolve_path(to));
-    if host::fs::exists(&dst) {
-        if !replace {
-            set_last_error(183); // ERROR_ALREADY_EXISTS
-            return false;
-        }
-        // A read-only target isn't replaced: ERROR_ACCESS_DENIED (Windows; Wine's
-        // NtSetInformationFile(FileRenameInformation) refuses it the same way).
-        if read_only_attr(&dst) != 0 {
-            set_last_error(5); // ERROR_ACCESS_DENIED
-            return false;
-        }
-        let _ = host::fs::remove_file(&dst);
-    }
-    let kind = if host::fs::is_dir(&src) {
+    let kind = if host::fs::is_dir(&resolve_real(from)) {
         super::change::FILE_NOTIFY_CHANGE_DIR_NAME
     } else {
         super::change::FILE_NOTIFY_CHANGE_FILE_NAME
     };
-    let ok = ok_or_error(host::fs::rename(&src, &dst), "MoveFile", from);
-    if ok {
-        super::ftime::renamed(&src, &dst);
-        // The read-only marks go with the file, or with a directory's files (see READ_ONLY).
-        rename_read_only(&src, &dst);
-        super::change::notify(&src, kind);
-        super::change::notify(&dst, kind);
+    match move_guest(from, to, replace) {
+        Ok((src, dst)) => {
+            super::change::notify(&src, kind);
+            super::change::notify(&dst, kind);
+            true
+        }
+        Err(MoveError::Exists) => {
+            set_last_error(183); // ERROR_ALREADY_EXISTS
+            false
+        }
+        Err(MoveError::ReadOnly) => {
+            set_last_error(5); // ERROR_ACCESS_DENIED
+            false
+        }
+        Err(MoveError::Io(e)) => ok_or_error(Err::<(), _>(e), "MoveFile", from),
     }
-    ok
 }
 
 #[win32_derive::dllexport]

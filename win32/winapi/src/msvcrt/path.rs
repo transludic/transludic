@@ -334,25 +334,34 @@ fn fs_op(
 // directory is ERROR_ACCESS_DENIED: EACCES).
 #[win32_derive::dllexport(cdecl)]
 pub fn _unlink(ctx: &mut Context, path: u32) -> i32 {
-    fs_op(ctx, false, path, |p| {
-        if host::fs::is_dir(p) {
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-        } else {
-            kernel32::delete_file(p)
+    unlink(ctx, false, path)
+}
+
+/// _unlink/_wunlink: through kernel32's DeleteFile (`delete_file`), a directory EACCES.
+fn unlink(ctx: &mut Context, wide: bool, path: u32) -> i32 {
+    if path == 0 {
+        set_oserr(ctx, 2);
+        return -1;
+    }
+    let name = path_of(ctx, path, wide);
+    let r = if host::fs::is_dir(&kernel32::resolve_path(&name)) {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    } else {
+        kernel32::delete_file(&name).map(|_| ())
+    };
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            set_ioerr(ctx, &e);
+            -1
         }
-    })
+    }
 }
 
 // Wine: dlls/msvcrt/file.c _wunlink
 #[win32_derive::dllexport(cdecl)]
 pub fn _wunlink(ctx: &mut Context, path: u32) -> i32 {
-    fs_op(ctx, true, path, |p| {
-        if host::fs::is_dir(p) {
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-        } else {
-            kernel32::delete_file(p)
-        }
-    })
+    unlink(ctx, true, path)
 }
 
 /// Removes an empty directory.

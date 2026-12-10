@@ -18,8 +18,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// The list's file name at the C: root.
 pub(super) const FILE: &str = ".theseus-whiteouts";
 
-/// Whited-out paths (keys: see `key`), loaded from FILE on first use.
-static LIST: Mutex<Option<Vec<String>>> = Mutex::new(None);
+/// The list as loaded from FILE on first use: whited-out paths (keys: see `key`), and whether
+/// the file couldn't be read (anything but missing): then it is never overwritten.
+struct List {
+    keys: Vec<String>,
+    unreadable: bool,
+}
+
+static LIST: Mutex<Option<List>> = Mutex::new(None);
 /// Their number (resolve_path's check while there are none is one load). usize::MAX: not
 /// loaded yet.
 static COUNT: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -28,32 +34,54 @@ fn list_path(root: &Path) -> PathBuf {
     root.join(FILE)
 }
 
-/// `real` (a path under `root`) as a key: relative to the C: root, lowercased, '/'-separated.
+/// A name as a key: lowercased in ASCII only, as resolve_real matches names
+/// (eq_ignore_ascii_case), so two names it tells apart stay apart here.
+fn fold(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+/// `real` (a path under `root`) as a key: relative to the C: root, folded, '/'-separated.
 fn key(root: &Path, real: &Path) -> Option<String> {
     let rel = real.strip_prefix(root).ok()?;
     let parts: Vec<String> = rel
         .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .map(|c| fold(&c.as_os_str().to_string_lossy()))
         .collect();
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-fn with_list<T>(root: &Path, f: impl FnOnce(&mut Vec<String>) -> T) -> T {
+/// A line of the saved list as a key (an edited or older file: separators and case
+/// normalised).
+fn line_key(line: &str) -> Option<String> {
+    let parts: Vec<String> = line
+        .split(['/', '\\'])
+        .filter(|p| !p.is_empty())
+        .map(fold)
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn with_list<T>(root: &Path, f: impl FnOnce(&mut List) -> T) -> T {
     let mut guard = LIST.lock().unwrap_or_else(|e| e.into_inner());
-    let list = guard.get_or_insert_with(|| {
-        host::fs::read(list_path(root))
-            .map(|b| {
-                String::from_utf8_lossy(&b)
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
+    let list = guard.get_or_insert_with(|| match host::fs::read(list_path(root)) {
+        Ok(b) => List {
+            keys: String::from_utf8_lossy(&b).lines().filter_map(line_key).collect(),
+            unreadable: false,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => List {
+            keys: Vec::new(),
+            unreadable: false,
+        },
+        Err(e) => {
+            log::error!("whiteouts: {}: {e}; not saved this run", list_path(root).display());
+            List {
+                keys: Vec::new(),
+                unreadable: true,
+            }
+        }
     });
     let r = f(list);
-    COUNT.store(list.len(), Ordering::Release);
+    COUNT.store(list.keys.len(), Ordering::Release);
     r
 }
 
@@ -65,32 +93,45 @@ pub(super) fn is(root: &Path, real: &Path) -> bool {
     let Some(k) = key(root, real) else {
         return false;
     };
-    with_list(root, |l| l.contains(&k))
+    with_list(root, |l| l.keys.contains(&k))
 }
 
-/// White `real` (under `root`) out, saving the list.
+/// White `real` (under `root`) out, saving the list: under the list's lock (two threads'
+/// saves can't interleave), to a temporary file renamed over the list (a failed write never
+/// leaves it truncated).
 pub(super) fn add(root: &Path, real: &Path) {
     let Some(k) = key(root, real) else {
         return;
     };
-    let text = with_list(root, |l| {
-        if l.contains(&k) {
-            return None;
+    with_list(root, |l| {
+        if l.keys.contains(&k) {
+            return;
         }
-        l.push(k);
-        Some(l.join("\n") + "\n")
-    });
-    if let Some(text) = text {
+        l.keys.push(k);
+        if l.unreadable {
+            crate::faked::faked!(
+                "kernel32",
+                "whiteouts: the list couldn't be read, so deletions of overlay files last only this run"
+            );
+            return;
+        }
+        let text = l.keys.join("\n") + "\n";
+        let tmp = root.join(format!("{FILE}.tmp"));
         let saved = host::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(list_path(root))
-            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+            .open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+            .and_then(|()| host::fs::rename(&tmp, &list_path(root)));
         if let Err(e) = saved {
-            log::warn!("whiteouts: {}: {e}", list_path(root).display());
+            log::error!("whiteouts: {}: {e}", list_path(root).display());
+            crate::faked::faked!(
+                "kernel32",
+                "whiteouts: the list couldn't be saved, so deletions of overlay files last only this run"
+            );
         }
-    }
+    })
 }
 
 /// Tests: forget the loaded list (as a new process would).
