@@ -220,6 +220,17 @@ fn renaming_an_overlay_file_onto_itself_keeps_it() {
                 ));
                 assert_eq!(guest_bytes("Save\\a.sav").unwrap(), b"overlay");
             }
+            // A missing source onto itself: ERROR_FILE_NOT_FOUND.
+            put_w(&mut ctx, 0x2200, "Save\\none.sav");
+            put_w(&mut ctx, 0x2300, "Save\\NONE.SAV");
+            set_last_error(0xdeadbeef);
+            assert!(!MoveFileExW(
+                &mut ctx,
+                Ptr::new(0x2200),
+                Ptr::new(0x2300),
+                1
+            ));
+            assert_eq!(last_error(), 2);
             put_w(&mut ctx, 0x2100, "Save\\Dir");
             set_last_error(0xdeadbeef);
             assert!(!MoveFileExW(
@@ -262,7 +273,8 @@ fn a_renamed_overlay_file_is_writable() {
 
 // provenance: clean (expected behaviour: a list that can't be read is never overwritten)
 /// Review 2, bug 5 and nit: a whiteout list that exists but can't be read (here a directory)
-/// is reported at load and never replaced by a later deletion.
+/// is reported at load and never replaced by a later deletion. (The web host's NotFound for an
+/// existing file isn't reachable from a native test.)
 #[test]
 fn an_unreadable_list_is_kept() {
     in_own_process(
