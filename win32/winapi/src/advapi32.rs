@@ -402,7 +402,8 @@ const ERROR_NO_MORE_ITEMS: u32 = 259;
 /// A key or value name as Windows compares them: each UTF-16 unit upcased on its own through
 /// RtlUpcaseUnicodeChar's table (l_intl.nls, kernel32 nls upcase_unit): no final-sigma context,
 /// U+0131 and U+03C2 stay themselves, surrogate halves are unchanged.
-// Wine: dlls/ntdll/rtlstr.c RtlUpcaseUnicodeChar (server/registry.c compares names upcased)
+// Wine: server/unicode.c memicmp_strW compares registry names case-insensitively (through
+// its lowercase table: the same equality classes as RtlUpcaseUnicodeChar's)
 fn fold(s: &str) -> String {
     let units: Vec<u16> = s
         .encode_utf16()
