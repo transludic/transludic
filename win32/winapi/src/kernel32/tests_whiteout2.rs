@@ -192,3 +192,94 @@ fn the_whiteout_list_is_saved_whole() {
         },
     );
 }
+
+// provenance: clean (expected values: Wine 12 server/fd.c 2893-2897, a rename onto the same file
+// succeeds and changes nothing; 2906, replacing a directory is STATUS_ACCESS_DENIED)
+/// Review 2, bug 1 and nit: renaming an overlay file onto itself (case only, with and without
+/// MOVEFILE_REPLACE_EXISTING) is TRUE and keeps it; replacing a directory is ERROR_ACCESS_DENIED.
+#[test]
+fn renaming_an_overlay_file_onto_itself_keeps_it() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::renaming_an_overlay_file_onto_itself_keeps_it"
+        ),
+        || {
+            let root = tree("self", &[], &[("a.sav", b"overlay")]);
+            std::fs::create_dir_all(root.join("Save/Dir")).unwrap();
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_w(&mut ctx, 0x2000, "Save\\a.sav");
+            put_w(&mut ctx, 0x2100, "Save\\A.SAV");
+            for flags in [0, 1] {
+                assert!(MoveFileExW(
+                    &mut ctx,
+                    Ptr::new(0x2000),
+                    Ptr::new(0x2100),
+                    flags
+                ));
+                assert_eq!(guest_bytes("Save\\a.sav").unwrap(), b"overlay");
+            }
+            put_w(&mut ctx, 0x2100, "Save\\Dir");
+            set_last_error(0xdeadbeef);
+            assert!(!MoveFileExW(
+                &mut ctx,
+                Ptr::new(0x2000),
+                Ptr::new(0x2100),
+                1
+            ));
+            assert_eq!(last_error(), 5);
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: a renamed file is as writable as any other)
+/// Review 2, bug 2: an overlay file whose host mode is read-only, renamed: the real copy opens
+/// for writing.
+#[test]
+fn a_renamed_overlay_file_is_writable() {
+    in_own_process(
+        concat!(module_path!(), "::a_renamed_overlay_file_is_writable"),
+        || {
+            let root = tree("ro", &[], &[("a.sav", b"overlay")]);
+            use std::os::unix::fs::PermissionsExt;
+            let ov = root.join("ov/Save/a.sav");
+            std::fs::set_permissions(&ov, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_w(&mut ctx, 0x2000, "Save\\a.sav");
+            put_w(&mut ctx, 0x2100, "Save\\b.sav");
+            assert!(MoveFileW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2100)));
+            assert!(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(root.join("Save/b.sav"))
+                    .is_ok()
+            );
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: a list that can't be read is never overwritten)
+/// Review 2, bug 5 and nit: a whiteout list that exists but can't be read (here a directory)
+/// is reported at load and never replaced by a later deletion.
+#[test]
+fn an_unreadable_list_is_kept() {
+    in_own_process(
+        concat!(module_path!(), "::an_unreadable_list_is_kept"),
+        || {
+            let root = tree("unread", &[], &[("a.sav", b"overlay")]);
+            std::fs::create_dir_all(root.join(".theseus-whiteouts")).unwrap();
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2000, b"Save\\a.sav\0");
+            assert!(DeleteFileA(&mut ctx, Ptr::new(0x2000)));
+            assert!(root.join(".theseus-whiteouts").is_dir());
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, _, what, n)| what.contains("list couldn't be read") && *n > 0)
+            );
+        },
+    );
+}

@@ -350,3 +350,24 @@ fn writing_an_overlay_profile_copies_it_up() {
         },
     );
 }
+
+// provenance: clean (expected behaviour: MoveFile renames within any existing directory)
+/// A file renamed inside a directory only the overlay has: the real directory is made for the
+/// renamed copy, the overlay untouched.
+#[test]
+fn renaming_inside_an_overlay_directory() {
+    in_own_process(
+        concat!(module_path!(), "::renaming_inside_an_overlay_directory"),
+        || {
+            let root = tree("mvdir", &[], &[("Deep/a.sav", b"overlay")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2000, b"Save\\Deep\\a.sav\0");
+            put_a(&mut ctx, 0x2100, b"Save\\Deep\\b.sav\0");
+            assert!(MoveFileA(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2100)));
+            assert_eq!(guest_bytes("Save\\Deep\\b.sav").unwrap(), b"overlay");
+            assert_eq!(guest_bytes("Save\\Deep\\a.sav"), None);
+            assert!(root.join("ov/Save/Deep/a.sav").exists());
+        },
+    );
+}

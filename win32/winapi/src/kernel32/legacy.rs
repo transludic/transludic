@@ -16,8 +16,8 @@ const LMEM_MODIFY: u32 = 0x80;
 const LMEM_DISCARDABLE: u32 = 0x0F00;
 
 /// LocalReAlloc: LMEM_MODIFY only changes flags (of fixed memory: nothing); otherwise as
-/// GlobalReAlloc, with LMEM_MOVEABLE and LMEM_ZEROINIT passed on (so its faked mark for a
-/// non-moveable block that may move fires only then) and hMem 0 ERROR_INVALID_HANDLE (Wine:
+/// GlobalReAlloc, with LMEM_MOVEABLE, LMEM_ZEROINIT and LMEM_DISCARDABLE passed on (a fixed or
+/// locked block without LMEM_MOVEABLE stays in place) and hMem 0 ERROR_INVALID_HANDLE (Wine:
 /// dlls/kernelbase/memory.c LocalReAlloc, issue 1133).
 // Wine: dlls/kernelbase/memory.c LocalReAlloc
 #[win32_derive::dllexport]
@@ -282,12 +282,6 @@ pub fn WritePrivateProfileStringA(
     if lpAppName == 0 && lpKeyName == 0 && lpString == 0 {
         return false;
     }
-    // Wine: dlls/kernel32/profile.c WritePrivateProfileStringW 1695: a NULL section (with a key
-    // or string) is ERROR_FILE_NOT_FOUND, nothing written.
-    if lpAppName == 0 {
-        super::set_last_error(2); // ERROR_FILE_NOT_FOUND
-        return false;
-    }
     let text = |p: u32| ctx.memory.read_cstr(p).to_vec();
     let file = if lpFileName == 0 {
         "win.ini".to_string()
@@ -302,9 +296,6 @@ pub fn WritePrivateProfileStringA(
             "WritePrivateProfileString*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
         );
     }
-    let mut app = text(lpAppName);
-    let mut key = (lpKeyName != 0).then(|| text(lpKeyName));
-    let mut value = (lpString != 0).then(|| text(lpString));
     // A bare name is in the Windows directory (Wine: PROFILE_Open); "" opens nothing.
     let Some(guest) = super::profile_file(&file) else {
         super::set_last_error(5); // ERROR_ACCESS_DENIED
@@ -318,7 +309,9 @@ pub fn WritePrivateProfileStringA(
             && !host::fs::is_dir(dir)
         {
             log::info!("WritePrivateProfileStringA({file}): making {}", super::WINDOWS_DIR);
-            let _ = host::fs::create_dir(dir);
+            if let Err(e) = host::fs::create_dir(dir) {
+                log::warn!("WritePrivateProfileStringA({file}): {}: {e}", dir.display());
+            }
         }
     }
     let old = match host::fs::read(&path) {
@@ -334,6 +327,16 @@ pub fn WritePrivateProfileStringA(
             Vec::new()
         }
     };
+    // Wine: dlls/kernel32/profile.c WritePrivateProfileStringW 1693-1697: once the file opens
+    // (PROFILE_Open's errors first), a NULL section (with a key or string) is
+    // ERROR_FILE_NOT_FOUND, nothing written.
+    if lpAppName == 0 {
+        super::set_last_error(2); // ERROR_FILE_NOT_FOUND
+        return false;
+    }
+    let mut app = text(lpAppName);
+    let mut key = (lpKeyName != 0).then(|| text(lpKeyName));
+    let mut value = (lpString != 0).then(|| text(lpString));
     // A UTF-8 file (its BOM, as Wine's PROFILE_Load detects it) stays one: the BOM kept and the
     // ANSI (Windows-1252) names and value written as UTF-8, as the reader decodes such a file
     // (Wine's PROFILE_Save writes the encoding it loaded).

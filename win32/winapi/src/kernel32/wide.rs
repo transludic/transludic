@@ -205,6 +205,18 @@ pub(crate) fn remove_dir_guest(name: &str) -> std::io::Result<std::path::PathBuf
     Ok(real)
 }
 
+/// Copy `from` to a new `to` with the host's default mode: never the shared overlay's
+/// read-only mode (std::fs::copy carries it over, and a later write would be refused).
+pub(crate) fn copy_writable(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let data = host::fs::read(from)?;
+    host::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(to)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &data))
+}
+
 /// Remove the file `path`; one that isn't there is fine.
 fn remove_if_there(path: &std::path::Path) -> std::io::Result<()> {
     match host::fs::remove_file(path) {
@@ -233,10 +245,22 @@ pub(crate) fn move_guest(
     replace: bool,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf), MoveError> {
     let (src, dst) = (super::file::resolve_site(from), super::file::resolve_site(to));
-    let dst_seen = dst.overlay.clone().unwrap_or_else(|| dst.real.clone());
+    // A rename onto itself (the same name, or one differing only in case: the resolver folds
+    // case) succeeds and changes nothing, with or without replace (Wine: server/fd.c
+    // 2893-2897, the same inode).
+    if src.real == dst.real {
+        let seen = resolve_path(from);
+        return Ok((seen.clone(), seen));
+    }
+    // What the program sees at the target: the overlay's copy or a redirect's substitute too.
+    let dst_seen = resolve_path(to);
     if host::fs::exists(&dst_seen) {
         if !replace {
             return Err(MoveError::Exists);
+        }
+        // Replacing a directory: ERROR_ACCESS_DENIED (Wine: server/fd.c 2906).
+        if host::fs::is_dir(&dst_seen) {
+            return Err(MoveError::ReadOnly);
         }
         // A read-only target isn't replaced: ERROR_ACCESS_DENIED (Windows; Wine's
         // NtSetInformationFile(FileRenameInformation) refuses it the same way).
@@ -247,7 +271,9 @@ pub(crate) fn move_guest(
     }
     let src_seen = match src.overlay {
         Some(ov) => {
-            host::fs::copy(&ov, &dst.real).map_err(MoveError::Io)?;
+            // (The target may be in a directory only the overlay has.)
+            super::file::make_real_parents(super::file::c_root(), &dst.real);
+            copy_writable(&ov, &dst.real).map_err(MoveError::Io)?;
             remove_if_there(&src.real).map_err(MoveError::Io)?;
             super::whiteout::add(super::file::c_root(), &src.real);
             ov

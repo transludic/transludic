@@ -309,7 +309,8 @@ win32flags! {
 // heap_alloc fails (it panicked on the full heap, then sliced past the memory).
 #[win32_derive::dllexport]
 pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, dwBytes: u32) -> u32 {
-    // Movable memory is fixed here: GlobalLock returns the handle, which is the pointer.
+    // Movable memory is a plain pointer here too (GlobalLock returns the handle, which is the
+    // pointer); it is recorded as moveable (see MOVEABLE).
     let flags = if uFlags.contains(GMEM::ZEROINIT) {
         HEAP_FLAGS::ZERO_MEMORY
     } else {
@@ -321,21 +322,47 @@ pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, dwBytes: u32) -> u32 {
         dwBytes
     };
     let state = lock();
-    heap_alloc(&state.process_heap, &mut ctx.memory, flags, bytes)
+    let p = heap_alloc(&state.process_heap, &mut ctx.memory, flags, bytes);
+    if p != 0 && uFlags.contains(GMEM::MOVEABLE) {
+        moveable_alloc(p);
+    }
+    p
+}
+
+/// The blocks allocated moveable (GMEM_MOVEABLE, LMEM_MOVEABLE) and their lock counts. Their
+/// handles are their pointers here, but Wine reallocates an unlocked moveable block wherever it
+/// fits, and only a fixed block or a locked moveable one in place (dlls/kernelbase/memory.c
+/// LocalReAlloc 1207-1210 and 1225), so the kind is kept per block.
+static MOVEABLE: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn moveable() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u32, u32>> {
+    MOVEABLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `p` was allocated moveable (unlocked).
+pub(crate) fn moveable_alloc(p: u32) {
+    moveable().insert(p, 0);
+}
+
+/// `p` was freed: no longer a moveable block.
+pub(crate) fn moveable_free(p: u32) {
+    moveable().remove(&p);
 }
 
 #[win32_derive::dllexport]
 pub fn GlobalFree(ctx: &mut Context, hMem: Ptr<()>) -> u32 {
     lock().process_heap.free(&mut ctx.memory, hMem.addr);
+    moveable_free(hMem.addr);
     0 // success
 }
 
-/// GlobalReAlloc: memory is fixed (GlobalAlloc), so the block moves as HeapReAlloc's would.
-/// As Wine's LocalReAlloc: GMEM_MODIFY changes only the block's flags (none are kept here) and
-/// returns the handle as it is; GMEM_DISCARDABLE without it is ERROR_INVALID_PARAMETER; a null
-/// handle is ERROR_INVALID_HANDLE. Wine reallocates a fixed block in place unless
-/// GMEM_MOVEABLE is given; here every block is fixed (moveable ones too, see GlobalAlloc), so a
-/// block may move either way.
+/// GlobalReAlloc, as Wine's LocalReAlloc: GMEM_MODIFY changes only the block's flags (none are
+/// kept here) and returns the handle as it is; GMEM_DISCARDABLE without it is
+/// ERROR_INVALID_PARAMETER; a null handle is ERROR_INVALID_HANDLE. A fixed block, or a locked
+/// moveable one (MOVEABLE), is reallocated in place unless GMEM_MOVEABLE is given (NULL with
+/// ERROR_NOT_ENOUGH_MEMORY when it can't be); an unlocked moveable block may move. A moved
+/// moveable block's handle is its new pointer (Wine keeps the handle: here handle = pointer).
 #[win32_derive::dllexport]
 pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -> u32 {
     const ERROR_INVALID_HANDLE: u32 = 6;
@@ -366,26 +393,43 @@ pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -
     } else {
         HEAP_FLAGS::empty()
     };
-    // Wine: dlls/kernelbase/memory.c LocalReAlloc 1207-1210: a fixed block without
-    // LMEM_MOVEABLE is reallocated in place only (HEAP_REALLOC_IN_PLACE_ONLY), NULL with
-    // ERROR_NOT_ENOUGH_MEMORY when it can't be (issue 1133).
-    if !uFlags.contains(GMEM::MOVEABLE) {
+    // Wine: dlls/kernelbase/memory.c LocalReAlloc 1207-1210 and 1225: without LMEM_MOVEABLE a
+    // fixed block, or a locked moveable one, is reallocated in place only
+    // (HEAP_REALLOC_IN_PLACE_ONLY), NULL with ERROR_NOT_ENOUGH_MEMORY when it can't be
+    // (issue 1133); an unlocked moveable block may move.
+    let locks = moveable().get(&hMem).copied();
+    if !uFlags.contains(GMEM::MOVEABLE) && locks.is_none_or(|n| n > 0) {
         flags |= HEAP_FLAGS::REALLOC_IN_PLACE_ONLY;
     }
     let state = lock();
-    heap_realloc(&state.process_heap, &mut ctx.memory, flags, hMem, dwBytes)
+    let p = heap_realloc(&state.process_heap, &mut ctx.memory, flags, hMem, dwBytes);
+    drop(state);
+    if p != 0 && p != hMem
+        && let Some(n) = locks
+    {
+        let mut m = moveable();
+        m.remove(&hMem);
+        m.insert(p, n);
+    }
+    p
 }
 
-// GlobalAlloc only hands out fixed (non-moveable) memory, so handles and
-// pointers are the same value.
+// GlobalAlloc's handles and pointers are the same value (moveable blocks too); a moveable
+// block's lock count is kept (MOVEABLE), as GlobalReAlloc's in-place rule needs it.
 
 #[win32_derive::dllexport]
 pub fn GlobalLock(_ctx: &mut Context, hMem: u32) -> u32 {
+    if let Some(n) = moveable().get_mut(&hMem) {
+        *n = n.saturating_add(1);
+    }
     hMem
 }
 
 #[win32_derive::dllexport]
-pub fn GlobalUnlock(_ctx: &mut Context, _hMem: u32) -> bool {
+pub fn GlobalUnlock(_ctx: &mut Context, hMem: u32) -> bool {
+    if let Some(n) = moveable().get_mut(&hMem) {
+        *n = n.saturating_sub(1);
+    }
     true
 }
 
