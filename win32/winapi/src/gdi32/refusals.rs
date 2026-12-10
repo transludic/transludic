@@ -28,24 +28,6 @@ pub fn Rectangle(
     true
 }
 
-/// Wine: dlls/win32u/dib.c NtGdiGetDIBitsInternal (a bitmap's bits, or its BITMAPINFO with NULL
-/// bits). Not done here: 0, the failure value (faked). Strict import gate (StarCraft's
-/// smackw32.dll and storm.dll, Blood Money's binkw32.dll): it was unimplemented.
-#[win32_derive::dllexport]
-pub fn GetDIBits(
-    _ctx: &mut Context,
-    _hdc: HDC,
-    _hbm: u32,
-    _start: u32,
-    _cLines: u32,
-    _lpvBits: u32,
-    _lpbmi: u32,
-    _usage: u32,
-) -> i32 {
-    crate::faked::faked!("gdi32", "GetDIBits: not done (0, the failure value)");
-    0
-}
-
 /// Wine: dlls/win32u/dib.c NtGdiStretchDIBitsInternal (a DIB stretched onto the DC). Not done
 /// here: 0, the failure value (faked; programs fall back to SetDIBitsToDevice or DirectDraw).
 /// Strict import gate (StarCraft's smackw32.dll): it was unimplemented.

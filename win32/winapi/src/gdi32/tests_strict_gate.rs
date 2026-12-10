@@ -1,7 +1,7 @@
 //! gdi32 functions the strict import gate flagged for StarCraft (storm.dll, smackw32.dll):
 //! regions implemented (Wine: dlls/win32u/region.c; expected values from Wine's
 //! dlls/gdi32/tests/clipping.c and region semantics, cited per check), and the refusals
-//! (Rectangle, GetDIBits, StretchDIBits) checked to fail as logged.
+//! (Rectangle, StretchDIBits) checked to fail as logged (GetDIBits is implemented: dibits.rs).
 
 use runtime::Context;
 
@@ -79,7 +79,7 @@ fn regions_as_wine() {
 }
 
 /// GetPixel reads what SetPixel stored (Wine: dibdrv_GetPixel); CLR_INVALID outside the bitmap
-/// or for an unknown DC. Rectangle, GetDIBits and StretchDIBits are refused as logged (faked):
+/// or for an unknown DC. Rectangle and StretchDIBits are refused as logged (faked):
 /// Rectangle is TRUE drawing nothing (FALSE for an unknown DC), the others their failure 0.
 #[test]
 fn pixels_and_refusals() {
@@ -117,7 +117,6 @@ fn pixels_and_refusals() {
             2,
             2
         ));
-        assert_eq!(gdi32::GetDIBits(ctx, dc, bmp.to_raw(), 0, 4, 0, BUF, 0), 0);
         assert_eq!(
             gdi32::StretchDIBits(
                 ctx,
@@ -138,7 +137,7 @@ fn pixels_and_refusals() {
             0
         );
         let faked = crate::faked::snapshot();
-        for what in ["Rectangle:", "GetDIBits:", "StretchDIBits:"] {
+        for what in ["Rectangle:", "StretchDIBits:"] {
             assert!(
                 faked.iter().any(|(_, _, w, _)| w.starts_with(what)),
                 "{what} not logged"

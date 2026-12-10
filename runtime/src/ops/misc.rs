@@ -8,6 +8,23 @@ impl Context {
         self.memory.write_low::<u32>(self.cpu.regs.esp, x);
     }
 
+    /// A word push in 32-bit protected-mode code (`push ax`, `pushw ds`, `pushfw`): esp drops
+    /// by 2 and the word goes at ss:esp, flat (Intel SDM PUSH: the stack-address size is the
+    /// SS descriptor's B bit, 32 here); push16 is the real-mode ss:sp form (issue 903).
+    #[inline]
+    pub fn push16_flat(&mut self, x: u16) {
+        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_sub(2);
+        self.memory.write_low::<u16>(self.cpu.regs.esp, x);
+    }
+
+    /// pop16 in 32-bit protected-mode code (see push16_flat).
+    #[inline]
+    pub fn pop16_flat(&mut self) -> u16 {
+        let x = self.memory.read_low::<u16>(self.cpu.regs.esp);
+        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_add(2);
+        x
+    }
+
     #[inline]
     pub fn push16(&mut self, x: u16) {
         self.cpu.regs.esp -= 2;

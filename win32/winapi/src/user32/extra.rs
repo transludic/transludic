@@ -141,55 +141,8 @@ pub fn GetIconInfo(_ctx: &mut Context, _hIcon: u32, _piconinfo: u32) -> bool {
     false
 }
 
-// ---- menus: none exist, so they're always empty.
-
-#[win32_derive::dllexport]
-pub fn AppendMenuW(
-    _ctx: &mut Context,
-    _hMenu: u32,
-    _uFlags: u32,
-    _uIDNewItem: u32,
-    _lpNewItem: u32,
-) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn AppendMenuA(
-    _ctx: &mut Context,
-    _hMenu: u32,
-    _uFlags: u32,
-    _uIDNewItem: u32,
-    _lpNewItem: u32,
-) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn DeleteMenu(_ctx: &mut Context, _hMenu: u32, _uPosition: u32, _uFlags: u32) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn DrawMenuBar(_ctx: &mut Context, _hWnd: HWND) -> bool {
-    true
-}
-
-#[win32_derive::dllexport]
-pub fn GetMenuItemCount(_ctx: &mut Context, _hMenu: u32) -> i32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn GetMenuState(_ctx: &mut Context, _hMenu: u32, _uId: u32, _uFlags: u32) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn GetSubMenu(_ctx: &mut Context, _hMenu: u32, _nPos: i32) -> u32 {
-    0
-}
-
+// provenance: wine-informed dlls/win32u/menu.c get_menu_item_info (LGPL-2.1-or-later)
+/// Wine: dlls/win32u/menu.c get_menu_item_info (not done here: faked).
 #[win32_derive::dllexport]
 pub fn GetMenuItemInfoW(
     _ctx: &mut Context,
@@ -198,9 +151,15 @@ pub fn GetMenuItemInfoW(
     _fByPosition: bool,
     _lpmii: u32,
 ) -> bool {
+    crate::faked::faked!(
+        "user32",
+        "GetMenuItemInfoW: menu item info isn't read or changed (FALSE)"
+    );
     false
 }
 
+// provenance: wine-informed dlls/win32u/menu.c get_menu_item_info (LGPL-2.1-or-later)
+/// Wine: dlls/win32u/menu.c get_menu_item_info (not done here: faked).
 #[win32_derive::dllexport]
 pub fn GetMenuItemInfoA(
     _ctx: &mut Context,
@@ -209,9 +168,15 @@ pub fn GetMenuItemInfoA(
     _fByPosition: bool,
     _lpmii: u32,
 ) -> bool {
+    crate::faked::faked!(
+        "user32",
+        "GetMenuItemInfoA: menu item info isn't read or changed (FALSE)"
+    );
     false
 }
 
+// provenance: wine-informed dlls/win32u/menu.c set_menu_item_info (LGPL-2.1-or-later)
+/// Wine: dlls/win32u/menu.c set_menu_item_info (not done here: faked).
 #[win32_derive::dllexport]
 pub fn SetMenuItemInfoW(
     _ctx: &mut Context,
@@ -220,9 +185,15 @@ pub fn SetMenuItemInfoW(
     _fByPositon: bool,
     _lpmii: u32,
 ) -> bool {
+    crate::faked::faked!(
+        "user32",
+        "SetMenuItemInfoW: menu item info isn't read or changed (TRUE)"
+    );
     true
 }
 
+// provenance: wine-informed dlls/win32u/menu.c set_menu_item_info (LGPL-2.1-or-later)
+/// Wine: dlls/win32u/menu.c set_menu_item_info (not done here: faked).
 #[win32_derive::dllexport]
 pub fn SetMenuItemInfoA(
     _ctx: &mut Context,
@@ -231,12 +202,11 @@ pub fn SetMenuItemInfoA(
     _fByPositon: bool,
     _lpmii: u32,
 ) -> bool {
+    crate::faked::faked!(
+        "user32",
+        "SetMenuItemInfoA: menu item info isn't read or changed (TRUE)"
+    );
     true
-}
-
-#[win32_derive::dllexport]
-pub fn LoadMenuA(_ctx: &mut Context, _hInstance: u32, _lpMenuName: u32) -> u32 {
-    0
 }
 
 // ---- clipboard and hotkeys
@@ -469,12 +439,6 @@ pub fn GetKeyboardType(_ctx: &mut Context, nTypeFlag: i32) -> i32 {
         2 => 12,
         _ => 0,
     }
-}
-
-/// Menus aren't shown: destroying one succeeds.
-#[win32_derive::dllexport]
-pub fn DestroyMenu(_ctx: &mut Context, _hMenu: u32) -> bool {
-    true
 }
 
 #[win32_derive::dllexport]

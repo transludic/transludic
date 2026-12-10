@@ -590,6 +590,13 @@ pub fn run(
                 std::process::exit(0);
             });
         }
+        // THESEUS_EXIT_AFTER_FRAMES=<n>: exit normally once n frames have been presented (dump_frame
+        // checks it), e.g. pe_smoke's Halo gate instead of running to its time cap.
+        if let Some(n) = crate::user32::script::parse_exit_after_frames(
+            envvar::var("THESEUS_EXIT_AFTER_FRAMES").ok().as_deref(),
+        ) {
+            crate::user32::script::EXIT_AFTER_FRAMES.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     // The guest memory: 1 GB, or what the program was built with (runtime GUEST_SIZE), or with
