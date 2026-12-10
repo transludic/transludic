@@ -742,6 +742,11 @@ fn create_renderer() -> Result<Renderer, String> {
 pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
     // Wine: wgl.c wglDeleteContext: ERROR_INVALID_HANDLE for a handle that isn't a context;
     // the current context is released first.
+    if !gl1() && hglrc == HGLRC {
+        // The compatibility front's context (gl/): the next wglCreateContext is a new one.
+        crate::gl::delete_context();
+        return true;
+    }
     if !gl1() || hglrc == crate::opengl32_core::HGLRC_CORE {
         other_thread("wglDeleteContext", hglrc);
         return true;

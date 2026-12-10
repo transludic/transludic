@@ -811,9 +811,16 @@ pub fn glGenTextures(ctx: &mut Context, n: u32, textures: u32) {
     if (n as i32) < 0 {
         return w(|f| f.set_error(0x0501));
     }
-    let names = with(|f| f.gen_names(n as usize)).unwrap_or_default();
-    for (i, k) in names.iter().enumerate() {
-        ctx.memory.write::<u32>(textures + 4 * i as u32, *k);
+    // Each name written as it's made (no host array of n names): an array past guest memory
+    // stops at the first name that doesn't fit, reported.
+    for i in 0..n {
+        let Some(k) = with(|f| f.gen_name()) else {
+            return;
+        };
+        let at = textures.wrapping_add(i.wrapping_mul(4));
+        if !crate::guest::write_user(&mut ctx.memory, at, &k.to_le_bytes()) {
+            return crate::guest::bad_pointer("glGenTextures", at);
+        }
     }
 }
 pub fn glDeleteTextures(ctx: &mut Context, n: u32, textures: u32) {
@@ -1017,7 +1024,8 @@ pub fn glGetTexLevelParameteriv(
     // Mesa: main/texparam.c get_tex_level_parameter: a bad level is GL_INVALID_VALUE and
     // writes nothing.
     let Some(v) =
-        with(|f| (!f.bad_level(level)).then(|| f.level_parameter(target, level, pname))).flatten()
+        with(|f| (!f.bad_level(target, level)).then(|| f.level_parameter(target, level, pname)))
+            .flatten()
     else {
         return;
     };
@@ -1467,6 +1475,13 @@ mod multitexture_tests {
     }
 }
 
+/// A new compat context, the old ones deleted.
+#[cfg(test)]
+fn fresh() {
+    with(|f| f.contexts = 0);
+    super::create(64, 64);
+}
+
 /// Retro-review issue 0873: the scalar glTexEnv forms on GL_TEXTURE_ENV_COLOR take (param, 0,
 /// 0, 0) as Mesa's _mesa_TexEnvf/i (they panicked indexing a one-element slice); glAlphaFunc
 /// outside GL_NEVER..GL_ALWAYS is GL_INVALID_ENUM (Mesa _mesa_AlphaFunc) and a mip level past
@@ -1483,7 +1498,7 @@ mod retro_0873_tests {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut ctx = crate::test_util::context();
         let ctx = &mut ctx;
-        super::super::create(64, 64);
+        fresh();
         with(|f| f.error = 0);
         glTexEnvf(ctx, 0x2300, 0x2201, 0.5);
         assert_eq!(
@@ -1539,7 +1554,7 @@ mod retro_0868_0872_tests {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut ctx = crate::test_util::context();
         let ctx = &mut ctx;
-        super::super::create(64, 64);
+        fresh();
         glBindTexture(ctx, 0x0de1, 1);
         glBindBufferARB(ctx, 0x8892, 2);
         glBindProgramARB(ctx, e::VERTEX_PROGRAM, 3);
@@ -1552,13 +1567,18 @@ mod retro_0868_0872_tests {
         glGenTextures(ctx, (-1i32) as u32, at);
         assert_eq!(glGetError(ctx), 0x0501);
 
-        // Same size: a new context all the same.
+        // Deleted and made again at the same size: a new context all the same.
         glEnable(ctx, 0x0bc0); // GL_ALPHA_TEST
+        super::super::delete_context();
         super::super::create(64, 64);
         assert_eq!(
             with(|f| (f.st.alpha_test, f.textures.len())),
             Some((false, 0))
         );
+        // A second live context shares the first's (one front end), so nothing goes.
+        glBindTexture(ctx, 0x0de1, 4);
+        super::super::create(64, 64);
+        assert_eq!(with(|f| f.textures.contains_key(&4)), Some(true));
         glGenTextures(ctx, 1, at);
         assert_eq!(ctx.memory.read::<u32>(at), 1);
     }
@@ -1577,12 +1597,55 @@ mod retro_0867_tests {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let mut ctx = crate::test_util::context();
         let ctx = &mut ctx;
-        super::super::create(64, 64);
+        fresh();
         let bad = 0xffff_ff00;
         glVertexPointer(ctx, 3, 0x1406, 0, bad);
         glEnableClientState(ctx, 0x8074); // GL_VERTEX_ARRAY
         glDrawArrays(ctx, 0x0004, 0, 3);
         glDrawElements(ctx, 0x0004, 3, 0x1403, bad); // GL_UNSIGNED_SHORT
         glDisableClientState(ctx, 0x8074);
+    }
+}
+
+/// Review of the retro fixes: a buffer range past the buffer (or past 2^32) is
+/// GL_INVALID_VALUE (Mesa buffer_object_subdata_range_good); a negative count or first is
+/// GL_INVALID_VALUE (Mesa _mesa_validate_DrawArrays/DrawElements); glGenTextures into an array
+/// past guest memory stops there instead of building n names on the host.
+#[cfg(test)]
+mod retro_review_tests {
+    use super::TEST_SERIAL as SERIAL;
+    use super::*;
+
+    #[test]
+    fn ranges_counts_and_gen_arrays() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = crate::test_util::context();
+        let ctx = &mut ctx;
+        fresh();
+        let src = 0x4000;
+        glBindBufferARB(ctx, 0x8892, 5); // GL_ARRAY_BUFFER
+        glBufferDataARB(ctx, 0x8892, 16, 0, 0x88e4); // GL_STATIC_DRAW
+        assert_eq!(glGetError(ctx), 0);
+        glBufferSubDataARB(ctx, 0x8892, 8, 16, src);
+        assert_eq!(glGetError(ctx), 0x0501);
+        glBufferSubDataARB(ctx, 0x8892, 0xffff_fff0, 0x20, src);
+        assert_eq!(glGetError(ctx), 0x0501);
+        glBufferSubDataARB(ctx, 0x8892, 8, 8, src);
+        assert_eq!(glGetError(ctx), 0);
+        glGetBufferSubDataARB(ctx, 0x8892, 12, 8, src);
+        assert_eq!(glGetError(ctx), 0x0501);
+
+        glDrawArrays(ctx, 0x0004, 0, (-3i32) as u32);
+        assert_eq!(glGetError(ctx), 0x0501);
+        glDrawArrays(ctx, 0x0004, (-1i32) as u32, 3);
+        assert_eq!(glGetError(ctx), 0x0501);
+        glDrawElements(ctx, 0x0004, (-3i32) as u32, 0x1401, src);
+        assert_eq!(glGetError(ctx), 0x0501);
+
+        // 0x7fffffff names into the last 8 bytes of guest memory: two written, then it stops.
+        let end = ctx.memory.bytes.len() as u32;
+        glGenTextures(ctx, 0x7fff_ffff, end - 8);
+        assert_eq!(glGetError(ctx), 0);
+        assert_ne!(ctx.memory.read::<u32>(end - 4), 0);
     }
 }

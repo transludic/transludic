@@ -183,6 +183,11 @@ fn topology(mode: u32, n: usize) -> (u8, Option<Vec<u32>>) {
 
 impl Front {
     pub fn draw_arrays(&mut self, mem: &runtime::Memory, mode: u32, first: u32, count: u32) {
+        // Mesa: main/draw_validate.c _mesa_validate_DrawArrays: first or count < 0 is
+        // GL_INVALID_VALUE.
+        if (count as i32) < 0 || (first as i32) < 0 {
+            return self.set_error(0x0501);
+        }
         if count == 0 {
             return;
         }
@@ -197,6 +202,10 @@ impl Front {
         ty: u32,
         ptr: u32,
     ) {
+        // Mesa: _mesa_validate_DrawElements: count < 0 is GL_INVALID_VALUE.
+        if (count as i32) < 0 {
+            return self.set_error(0x0501);
+        }
         if count == 0 {
             return;
         }
@@ -205,8 +214,9 @@ impl Front {
             e::UNSIGNED_SHORT => 2,
             _ => 4,
         };
+        // (count < 2^31 here; times 4 it can still pass 2^32: more than guest memory holds.)
         let Some(n) = count.checked_mul(size).map(|n| n as usize) else {
-            return self.set_error(0x0501); // GL_INVALID_VALUE: more than memory holds
+            return crate::guest::bad_pointer("glDrawElements", ptr);
         };
         let bytes: Vec<u8> = if self.st.element_buffer != 0 {
             match self.buffers.get(&self.st.element_buffer) {
@@ -593,13 +603,16 @@ impl Front {
         let elems: Option<Vec<u32>> = match (&indices, &order) {
             (Some(ix), Some(o)) => Some(o.iter().map(|&i| ix[i as usize]).collect()),
             (Some(ix), None) => Some(ix.clone()),
-            (None, Some(o)) => Some(o.iter().map(|&i| first + i).collect()),
+            (None, Some(o)) => Some(o.iter().map(|&i| first.wrapping_add(i)).collect()),
             (None, None) => None,
         };
         let (vmin, vmax) = match &elems {
             Some(e) if !e.is_empty() => (*e.iter().min().unwrap(), *e.iter().max().unwrap()),
             Some(_) => return,
-            None => (first, first + count - 1),
+            None => match first.checked_add(count.saturating_sub(1)) {
+                Some(last) => (first, last),
+                None => return crate::guest::bad_pointer("glDrawArrays", first),
+            },
         };
         let nverts = vmax - vmin + 1;
         if nverts > 1 << 22 {
@@ -829,33 +842,34 @@ impl Front {
                             return;
                         }
                         out.reserve(nverts as usize * 16);
+                        // An element past the buffer's data or past guest memory reads as
+                        // zeros (issue 0867); offsets in u64, so nothing wraps. A client
+                        // array is checked once, its whole span, and reported once.
+                        let zeros = direct_f.map_or(16, |f| f.1 as usize).min(16);
+                        let at = |v: u32| u64::from(a.ptr) + u64::from(v) * u64::from(stride);
+                        let span_end = at(vmax).saturating_add(es as u64);
+                        let client_ok = host.is_some()
+                            || (u32::try_from(span_end).is_ok()
+                                && crate::guest::user_bytes(
+                                    mem,
+                                    at(vmin) as u32,
+                                    span_end.saturating_sub(at(vmin)) as usize,
+                                )
+                                .is_some());
+                        if !client_ok {
+                            crate::guest::bad_pointer("a client vertex array", a.ptr);
+                        }
                         for v in vmin..=vmax {
-                            let at = a.ptr as usize + (v * stride) as usize;
-                            let el: &[u8] = match host {
-                                Some(h) => match h.get(at..at + es) {
-                                    Some(x) => x,
-                                    None => {
-                                        out.extend_from_slice(
-                                            &[0; 16][..direct_f.map_or(16, |f| f.1 as usize)],
-                                        );
-                                        continue;
-                                    }
-                                },
-                                // A client array element past guest memory reads as zeros
-                                // (issue 0867), as a host array element past its end.
-                                None => match crate::guest::user_bytes(mem, at as u32, es) {
-                                    Some(x) => x,
-                                    None => {
-                                        crate::guest::bad_pointer(
-                                            "a client vertex array",
-                                            at as u32,
-                                        );
-                                        out.extend_from_slice(
-                                            &[0; 16][..direct_f.map_or(16, |f| f.1 as usize)],
-                                        );
-                                        continue;
-                                    }
-                                },
+                            let el: Option<&[u8]> = match (host, usize::try_from(at(v))) {
+                                (Some(h), Ok(o)) => o.checked_add(es).and_then(|e| h.get(o..e)),
+                                (None, Ok(_)) if client_ok => {
+                                    crate::guest::user_bytes(mem, at(v) as u32, es)
+                                }
+                                _ => None,
+                            };
+                            let Some(el) = el else {
+                                out.resize(out.len().saturating_add(zeros), 0);
+                                continue;
                             };
                             match direct_f {
                                 Some(_) => out.extend_from_slice(el),

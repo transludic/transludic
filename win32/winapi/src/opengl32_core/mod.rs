@@ -928,12 +928,15 @@ pub mod shared {
                 while unit < gcd {
                     let units = per.min(gcd - unit);
                     let (rows, to) = (units * su, units * du);
-                    let at = pixels.wrapping_add(((unit * su) as usize * stride) as u32);
+                    let at = u64::from(pixels) + (unit * su) as u64 * stride as u64;
                     let len = (rows as usize - 1) * stride + w as usize * bpp;
-                    // Rows past guest memory (Windows: an access violation in the driver):
-                    // nothing more uploaded, reported (issue 0860).
-                    let Some(strip) = crate::guest::user_bytes(&ctx.memory, at, len) else {
-                        return crate::guest::bad_pointer("glTexImage2D", at);
+                    // Rows past guest memory, or past 4 GB (Windows: an access violation in
+                    // the driver): nothing more uploaded, reported (issue 0860).
+                    let strip = u32::try_from(at)
+                        .ok()
+                        .and_then(|at| crate::guest::user_bytes(&ctx.memory, at, len));
+                    let Some(strip) = strip else {
+                        return crate::guest::bad_pointer("glTexImage2D", pixels);
                     };
                     let Some(data) = c.unpack_from(strip, w, rows, 1, format, ty, ifmt) else {
                         return warn_once(format!(
@@ -1016,14 +1019,18 @@ pub mod shared {
                                 .then(|| c.unpack_from(&buf[..len], w, rows, 1, format, ty, ifmt))
                                 .flatten(),
                             None => {
-                                let at = pixels.wrapping_add((y0 as usize * stride) as u32);
-                                // (Issue 0860: rows past guest memory are reported, not read.)
-                                match crate::guest::user_bytes(&ctx.memory, at, len) {
+                                let at = u64::from(pixels) + y0 as u64 * stride as u64;
+                                // (Issue 0860: rows past guest memory or 4 GB are reported,
+                                // not read.)
+                                match u32::try_from(at)
+                                    .ok()
+                                    .and_then(|at| crate::guest::user_bytes(&ctx.memory, at, len))
+                                {
                                     Some(strip) => {
                                         c.unpack_from(strip, w, rows, 1, format, ty, ifmt)
                                     }
                                     None => {
-                                        crate::guest::bad_pointer("glTexSubImage2D", at);
+                                        crate::guest::bad_pointer("glTexSubImage2D", pixels);
                                         None
                                     }
                                 }
