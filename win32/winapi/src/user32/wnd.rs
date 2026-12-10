@@ -642,7 +642,9 @@ pub(crate) fn extra_dword(hwnd: u32, at: usize) -> Option<u32> {
 pub(crate) fn set_extra_dword(hwnd: u32, at: usize, value: u32) {
     with_window(HWND::from_raw(hwnd), |w| {
         if let Some(b) = w.extra.get_mut(at..at.saturating_add(4)) {
-            b.copy_from_slice(&value.to_le_bytes());
+            for (d, v) in b.iter_mut().zip(value.to_le_bytes()) {
+                *d = v;
+            }
         }
     });
 }
@@ -1432,7 +1434,9 @@ pub fn create_dialog(
     );
     let mut extra = vec![0u8; extra_len];
     if let Some(b) = extra.get_mut(DWLP_DLGPROC..DWLP_DLGPROC + 4) {
-        b.copy_from_slice(&dlgproc.to_le_bytes());
+        for (d, v) in b.iter_mut().zip(dlgproc.to_le_bytes()) {
+            *d = v;
+        }
     }
     let hwnd = {
         let mut ws = state().windows.borrow_mut();
