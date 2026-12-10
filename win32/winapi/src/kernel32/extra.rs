@@ -914,7 +914,7 @@ fn open_event(name: Option<String>) -> u32 {
     match k.objects.get_mut(h) {
         Some(obj @ super::Object::Event(_)) => {
             if let Some(refs) = obj.refs() {
-                *refs += 1;
+                *refs = refs.wrapping_add(1);
             }
             h.to_raw()
         }
