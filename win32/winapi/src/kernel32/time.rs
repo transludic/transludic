@@ -43,10 +43,24 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
             crate::winmm::run_timers(ctx);
         }
         let now = host::host().time();
+        if dwMilliseconds == INFINITE {
+            // No deadline at all (a chain of long timed waits would let parked mode's idle
+            // turn advance the virtual clock to each deadline): woken only to run a due
+            // winmm timer, then waiting again.
+            let due = || {
+                timers
+                    .then(|| crate::winmm::next_timer_in(host::host().time()))
+                    .flatten()
+            };
+            crate::gil::wait_until(
+                None,
+                || due().is_some_and(|d| d <= 0).then_some(()),
+                || due().map(|d| d.max(0) as u32),
+            );
+            continue;
+        }
         let elapsed = now.wrapping_sub(start);
-        let left = if dwMilliseconds == INFINITE {
-            CHUNK
-        } else if elapsed >= dwMilliseconds {
+        let left = if elapsed >= dwMilliseconds {
             break;
         } else {
             dwMilliseconds.wrapping_sub(elapsed).min(CHUNK)

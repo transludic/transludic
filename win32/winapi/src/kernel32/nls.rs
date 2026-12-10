@@ -561,6 +561,11 @@ pub(crate) fn cp1252_to_unicode(b: u8) -> u16 {
 pub(crate) fn unicode_to_cp1252(u: u16) -> Option<u8> {
     match u {
         0..=0x7f | 0xa0..=0xff => Some(u as u8),
+        // The five bytes 1252 leaves undefined (0x81, 0x8d, 0x8f, 0x90, 0x9d) are U+0081...
+        // both ways in Windows' table (cp1252_to_unicode).
+        0x80..=0x9f if CP1252_HIGH.get(usize::from(u.wrapping_sub(0x80))) == Some(&0) => {
+            Some(u as u8)
+        }
         _ => CP1252_HIGH
             .iter()
             .position(|&c| c == u && c != 0)

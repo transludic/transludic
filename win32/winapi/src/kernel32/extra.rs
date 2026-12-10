@@ -1081,12 +1081,12 @@ fn profile_lookup(file: &str, app: &str, key: &str) -> Result<Option<String>, ()
             return Err(());
         }
     };
-    // One char per byte (the file's ANSI code page, read 1:1), so an A caller gets the file's
-    // bytes back (issue 1089; Wine converts with the ANSI code page both ways). A UTF-8 file
-    // with its BOM is decoded as UTF-8, as Wine's PROFILE_Load detects it.
+    // The file's ANSI code page (Windows-1252), so an A caller gets the file's bytes back
+    // (issue 1089; Wine converts with the ANSI code page both ways). A UTF-8 file with its BOM
+    // is decoded as UTF-8, as Wine's PROFILE_Load detects it.
     let text: String = match data.strip_prefix(b"\xef\xbb\xbf") {
         Some(utf8) => String::from_utf8_lossy(utf8).into_owned(),
-        None => data.iter().map(|&b| b as char).collect(),
+        None => ansi_text(&data),
     };
     let mut in_app = false;
     for line in text.lines() {
@@ -1227,9 +1227,10 @@ fn private_profile_string(
     }
     let file = file.to_string();
     let found = if lpAppName != 0 && lpKeyName != 0 {
+        // (Decoded as the file is: the same code page.)
         let (app, key) = (
-            ctx.memory.read_str(lpAppName),
-            ctx.memory.read_str(lpKeyName),
+            ansi_text(&cstr_bytes(ctx, lpAppName)),
+            ansi_text(&cstr_bytes(ctx, lpKeyName)),
         );
         let v = profile_lookup(&file, &app, &key);
         log::debug!("GetPrivateProfileString({file}, [{app}] {key}) = {v:?}");
@@ -1248,12 +1249,9 @@ fn private_profile_string(
         }
         return 0;
     };
-    // The default, one char per byte as the file is read, without trailing spaces (the first
-    // character stays) (issue 1088).
-    let mut default: String = cstr_bytes(ctx, lpDefault)
-        .iter()
-        .map(|&b| b as char)
-        .collect();
+    // The default, decoded as the file is, without trailing spaces (the first character
+    // stays) (issue 1088).
+    let mut default: String = ansi_text(&cstr_bytes(ctx, lpDefault));
     while default.len() > 1 && default.ends_with(' ') {
         default.pop();
     }
@@ -1265,10 +1263,10 @@ fn private_profile_string(
         // A file that didn't open: the default as lstrcpyn copies it.
         Err(()) => default.chars().take(len.saturating_sub(1)).collect(),
     };
-    // Back to bytes, one per char (a char above U+00FF, from a UTF-8 file, is '?').
+    // Back to the ANSI code page (a character it lacks, from a UTF-8 file, is '?').
     let bytes: Vec<u8> = out
-        .chars()
-        .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+        .encode_utf16()
+        .map(|u| super::nls::unicode_to_cp1252(u).unwrap_or(b'?'))
         .collect();
     // Wine: dlls/kernel32/profile.c GetPrivateProfileStringA stores the string (a bad pointer
     // faults: guest::bad_pointer, 0).
@@ -1277,6 +1275,15 @@ fn private_profile_string(
         return 0;
     }
     bytes.len() as u32
+}
+
+/// `bytes` in the ANSI code page (Windows-1252) as text.
+fn ansi_text(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .iter()
+        .map(|&b| super::nls::cp1252_to_unicode(b))
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// The bytes of the NUL-terminated string at `addr` (none for NULL, or where memory ends).

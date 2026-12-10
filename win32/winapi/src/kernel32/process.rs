@@ -293,11 +293,16 @@ pub fn DuplicateHandle(
         return false;
     }
     if !counted && src != CURRENT_PROCESS_HANDLE && !(0xF11E_0001..=0xF11E_0003).contains(&src) {
+        // The duplicate is the same handle value (Windows gives a new one): counted, so the
+        // file stays open until each copy is closed.
         crate::faked::faked!(
             kind: "differs",
             "kernel32",
-            "DuplicateHandle of a file or search handle: the duplicate is the same handle, so closing either closes both"
+            "DuplicateHandle of a file or search handle: the duplicate has the source's value (each still needs its own CloseHandle)"
         );
+        if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
+            super::file::note_duplicate(src);
+        }
     }
     // DUPLICATE_CLOSE_SOURCE: the source's reference becomes the duplicate's, so the count stays
     // (the same handle). Otherwise both must be closed before the object goes.

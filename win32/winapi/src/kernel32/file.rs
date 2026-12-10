@@ -1224,7 +1224,16 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         }
     }
     let raw = hObject.to_raw();
-    if raw >= !5 || matches!(raw, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE) {
+    // advapi32's process token (OpenProcessToken) lives outside the objects too (Halo closes it).
+    if raw >= !5
+        || matches!(raw, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE)
+        || raw == crate::advapi32::TOKEN_HANDLE
+    {
+        return true;
+    }
+    // A duplicate of a file (DuplicateHandle: the same handle, see note_duplicate) closes
+    // without closing the file until the last one (the MS CRT's _dup/_dup2 close both).
+    if take_duplicate(raw) {
         return true;
     }
     if !super::close(hObject) {
@@ -1248,6 +1257,37 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
             .as_mut()
     {
         m.remove(&hObject.to_raw());
+    }
+    true
+}
+
+/// Extra references DuplicateHandle made to objects without a count of their own (files,
+/// searches): the duplicate is the same handle value, so each needs a CloseHandle of its own
+/// before the object closes (review of issue 1145).
+static DUPLICATES: std::sync::Mutex<Vec<(HANDLE, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// DuplicateHandle made another reference to `raw` (an object without its own count).
+pub(super) fn note_duplicate(raw: HANDLE) {
+    let mut d = DUPLICATES.lock().unwrap_or_else(|e| e.into_inner());
+    match d.iter_mut().find(|(h, _)| *h == raw) {
+        Some((_, n)) => *n = n.saturating_add(1),
+        None => d.push((raw, 1)),
+    }
+}
+
+/// A CloseHandle of `raw` that only drops a duplicate's reference (true), or the last one
+/// (false: close the object).
+fn take_duplicate(raw: HANDLE) -> bool {
+    let mut d = DUPLICATES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = d.iter().position(|(h, _)| *h == raw) else {
+        return false;
+    };
+    let left = d.get_mut(i).map(|(_, n)| {
+        *n = n.saturating_sub(1);
+        *n
+    });
+    if left == Some(0) {
+        d.retain(|(h, _)| *h != raw);
     }
     true
 }
@@ -1655,11 +1695,13 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     // dlls/ntdll/unix/file.c read_directory_data, which passes them on from the host's
     // directory, and dlls/kernelbase/file.c FindFirstFileExW, which keeps them).
     let dir_name = dir.to_string();
-    // A root, however it was named ("C:\", or a relative "." or ".." that resolves to the C:
-    // root or the CD-ROM's): decided on the resolved directory (issue 1090).
+    // Only a root named as one ("C:\", "\", "D:\"): C:\ is the program's install directory,
+    // never a drive's root on Windows, so a listing of it through a relative pattern ("*" with
+    // the current directory there, "..\*") keeps "." and ".." as Windows would give them for
+    // that directory (programs skip the first two entries) (issue 1090, review).
+    let root =
+        dir.len() <= 3 && (dir == "/" || dir == "\\" || dir.as_bytes().get(1) == Some(&b':'));
     let dir = resolve_real(dir);
-    let cd_root = cdrom().map(|cd| resolve_real(&format!("{}:/", cd.letter as char)));
-    let root = dir == initial_cwd() || cd_root.as_deref() == Some(dir.as_path());
     let mut entries = Vec::new();
     for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
         if !dos_match(file_pattern, &entry.name) {

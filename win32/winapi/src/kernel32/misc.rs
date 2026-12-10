@@ -307,6 +307,12 @@ pub fn VirtualAlloc(
         "VirtualAlloc({:#x}, {dwSize:#x}, type {_flAllocationType:#x}, protect {flProtect:#x})",
         lpAddress.addr
     );
+    // A new allocation of 0 bytes: NULL with ERROR_INVALID_PARAMETER (kernel32 tests
+    // virtual.c 369-373). (At an address, a 0-byte commit of what is there keeps succeeding.)
+    if lpAddress.addr == 0 && dwSize == 0 {
+        kernel32::set_last_error(87);
+        return 0;
+    }
     let addr = if lpAddress.addr != 0 {
         virtual_alloc_at(
             &mut ctx.memory,

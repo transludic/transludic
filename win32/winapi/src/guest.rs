@@ -148,10 +148,19 @@ pub fn copy(mem: &mut Memory, dst: u32, src: u32, len: usize) -> bool {
     if dst < NULL_PAGE_END && len != 0 {
         return false;
     }
-    match user_bytes(mem, src, len).map(|s| s.to_vec()) {
-        Some(data) => write_bytes(mem, dst, &data),
-        None => false,
+    // Both ranges checked, then moved within the memory: no host buffer (a realloc of a
+    // 200 MB block mustn't allocate and copy twice on the host).
+    if user_bytes(mem, src, len).is_none() || bytes(mem, dst, len).is_none() {
+        return false;
     }
+    let (Some(s), Some(d)) = (range(src, len), range(dst, len)) else {
+        return false;
+    };
+    let Some(end) = s.checked_add(len) else {
+        return false;
+    };
+    mem.bytes.copy_within(s..end, d);
+    true
 }
 
 /// Where `addr` is in the guest memory's bytes, if `len` bytes from it fold to one range.
