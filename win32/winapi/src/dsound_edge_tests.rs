@@ -21,7 +21,7 @@ use crate::test_util::{context, in_own_process};
 
 const DATA: u32 = 0x4000;
 
-fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
+pub(super) fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
     Buffer {
         refs: 1,
         addr: DATA,
@@ -31,8 +31,10 @@ fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
             bits,
             rate: 22050,
         },
+        orig_rate: 22050,
         primary: false,
         notifies: Vec::new(),
+        events: Vec::new(),
         caps_flags: DSBCAPS_FLAGS::empty(),
         playing: false,
         looping: false,
@@ -386,7 +388,8 @@ fn unlock_traced_garbage_regions() {
 }
 
 /// A 3D buffer (CTRL3D, MUTE3DATMAXDISTANCE) is the mixer's own: CreateSoundBuffer reports no
-/// faked flag for it. Effects (CTRLFX) and position notifications are still faked, and reported.
+/// faked flag for it. Effects (CTRLFX) are still faked, and reported; position notifications are
+/// implemented (#0938), so CTRLPOSITIONNOTIFY is not.
 #[test]
 fn ds3d_buffer_is_not_faked() {
     in_own_process(
@@ -398,7 +401,7 @@ fn ds3d_buffer_is_not_faked() {
             report_faked_caps(DSBCAPS_FLAGS::CTRLFX | DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY);
             let snap = crate::faked::snapshot_json();
             assert!(snap.contains("DSBCAPS_CTRLFX"), "{snap}");
-            assert!(snap.contains("DSBCAPS_CTRLPOSITIONNOTIFY"), "{snap}");
+            assert!(!snap.contains("DSBCAPS_CTRLPOSITIONNOTIFY"), "{snap}");
         },
     );
 }
