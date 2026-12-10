@@ -184,11 +184,11 @@ pub(crate) fn full_path(name: &str) -> String {
     if let Some(rest) = s.strip_prefix("\\\\") {
         // The prefix kept: "\\?\" / "\\.\" (4 characters), or "\\server\share".
         let (prefix, tail) = if rest.starts_with("?\\") || rest.starts_with(".\\") {
-            s.split_at(4)
+            s.split_at_checked(4).unwrap_or((&s, ""))
         } else {
-            let mut seps = rest.match_indices('\\').map(|(i, _)| i + 2);
+            let mut seps = rest.match_indices('\\').map(|(i, _)| i.saturating_add(2));
             let end = seps.nth(1).unwrap_or(s.len());
-            s.split_at(end)
+            s.split_at_checked(end).unwrap_or((&s, ""))
         };
         let mut parts: Vec<&str> = Vec::new();
         for p in tail.split('\\') {
