@@ -11,14 +11,17 @@ use crate::Context;
 use std::sync::Mutex;
 
 mod compat;
+mod contexts;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod egl;
 mod front;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod glcov_tests;
 mod imm;
+mod lighting;
 pub(crate) mod list;
 pub(crate) mod pack;
+pub(crate) mod pixelformat;
 #[cfg(target_family = "wasm")]
 pub(crate) mod remote;
 pub(crate) mod render;
@@ -26,6 +29,8 @@ mod texenv;
 pub use compat::*;
 pub use front::*;
 pub use imm::*;
+pub use lighting::*;
+pub use pixelformat::*;
 use render::Renderer;
 pub use texenv::*;
 
@@ -605,10 +610,15 @@ pub fn glGenTextures(ctx: &mut Context, n: i32, textures: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    let mut s = STATE.lock().unwrap();
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     for i in 0..n.max(0) as u32 {
-        ctx.memory.write::<u32>(textures + 4 * i, s.next_texture);
-        s.next_texture += 1;
+        ctx.memory
+            .write::<u32>(textures.wrapping_add(i.wrapping_mul(4)), s.next_texture);
+        s.next_texture = s.next_texture.wrapping_add(1);
+    }
+    drop(s);
+    if n > 0 {
+        contexts::touch();
     }
 }
 
@@ -663,10 +673,20 @@ pub fn glIsTexture(_ctx: &mut Context, texture: u32) -> u32 {
 // ---- wgl: one context, always current.
 const HGLRC: u32 = 0x6c_0001;
 
+// Wine: dlls/opengl32/wgl.c wglCreateContext (win32u/opengl.c create_context)
+// provenance: wine-informed dlls/opengl32/wgl.c wglCreateContext
 #[win32_derive::dllexport]
-pub fn wglCreateContext(_ctx: &mut Context, hdc: u32) -> u32 {
+pub fn wglCreateContext(ctx: &mut Context, hdc: u32) -> u32 {
+    create_context(ctx, Some(hdc))
+}
+
+/// wglCreateContext; `hdc` None for SDL_GL_CreateContext, whose window has no Win32 DC to
+/// check (sdl2.rs).
+// provenance: wine-informed dlls/win32u/opengl.c create_context
+pub(crate) fn create_context(_ctx: &mut Context, hdc: Option<u32>) -> u32 {
     // The compatibility front end on the WebGPU layer (crate::gl), for programs that opted in.
-    if crate::gl::wanted() {
+    // (Once the GL 1.x front exists, the program uses it.)
+    if !gl1() && crate::gl::wanted() {
         let Some((w, h)) = crate::user32::host_window_size() else {
             return 0;
         };
@@ -682,7 +702,23 @@ pub fn wglCreateContext(_ctx: &mut Context, hdc: u32) -> u32 {
         }
         g.is_some()
     });
-    if made { HGLRC } else { 0 }
+    // Each context its own state and share group (contexts.rs; Wine: wgl.c
+    // wglCreateContextAttribsARB, alloc_client_context).
+    if !made {
+        return 0;
+    }
+    if let Some(hdc) = hdc {
+        if !dc_usable(hdc) {
+            crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+            return 0;
+        }
+        // Wine: win32u/opengl.c create_context: a DC without a pixel format.
+        if pixelformat::get(hdc) == 0 {
+            crate::kernel32::set_last_error(2000); // ERROR_INVALID_PIXEL_FORMAT
+            return 0;
+        }
+    }
+    contexts::create()
 }
 
 fn create_renderer() -> Result<Renderer, String> {
@@ -701,25 +737,116 @@ fn create_renderer() -> Result<Renderer, String> {
     Ok(r)
 }
 
+// provenance: wine-informed dlls/opengl32/wgl.c wglDeleteContext
 #[win32_derive::dllexport]
 pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
+    // Wine: wgl.c wglDeleteContext: ERROR_INVALID_HANDLE for a handle that isn't a context;
+    // the current context is released first.
+    if !gl1() || hglrc == crate::opengl32_core::HGLRC_CORE {
+        other_thread("wglDeleteContext", hglrc);
+        return true;
+    }
+    if !contexts::delete(hglrc) {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    if contexts::current() == 0 {
+        STATE.lock().unwrap_or_else(|e| e.into_inner()).dc = 0;
+    }
     true
 }
 
+// provenance: wine-informed dlls/opengl32/wgl.c wglMakeCurrent
 #[win32_derive::dllexport]
 pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
+    // Wine: wgl.c wglMakeCurrent / wglMakeContextCurrentARB: NULL, NULL with none current and
+    // a handle that isn't a context are ERROR_INVALID_HANDLE, a DC without a pixel format
+    // ERROR_INVALID_PIXEL_FORMAT (win32u/opengl.c); a refused call leaves the current context
+    // current (tests/opengl.c:4589-4600), so it's validated before anything is switched.
+    if gl1() && hglrc != crate::opengl32_core::HGLRC_CORE {
+        if hglrc == 0 {
+            let was_current = crate::opengl32_core::active() || contexts::current() != 0;
+            if !was_current && hdc == 0 {
+                crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+                return false;
+            }
+        } else {
+            if !dc_usable(hdc) || !contexts::is_context(hglrc) {
+                crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+                return false;
+            }
+            if pixelformat::get(hdc) == 0 {
+                crate::kernel32::set_last_error(2000); // ERROR_INVALID_PIXEL_FORMAT
+                return false;
+            }
+        }
+    } else if hglrc != crate::opengl32_core::HGLRC_CORE {
+        other_thread("wglMakeCurrent", hglrc);
+    }
     crate::opengl32_core::make_current(hglrc);
-    crate::gl::make_current(hglrc == HGLRC);
-    STATE.lock().unwrap().dc = if hglrc == 0 { 0 } else { hdc };
+    // The compatibility front's one handle; GL 1.x front handles count from the same number.
+    crate::gl::make_current(!gl1() && hglrc == HGLRC);
+    if gl1() && hglrc != crate::opengl32_core::HGLRC_CORE {
+        if hglrc == 0 {
+            contexts::release();
+        } else {
+            contexts::make_current(hglrc);
+        }
+    } else if gl1() {
+        // A core context replaces the GL 1.x one.
+        contexts::release();
+    }
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).dc = if hglrc == 0 { 0 } else { hdc };
     true
 }
 
+/// A GL 1.x context handle used on a thread without the GL front: the front and its contexts
+/// are per thread here (Wine's are per process: another thread's current context is
+/// ERROR_BUSY, wgl.c wglMakeContextCurrentARB / wglDeleteContext), so the call does nothing.
+// provenance: wine-informed dlls/opengl32/wgl.c wglMakeContextCurrentARB
+fn other_thread(what: &str, hglrc: u32) {
+    if hglrc != 0 && hglrc != HGLRC {
+        log::warn!("OpenGL: {what}({hglrc:#x}) on a thread without the GL front: ignored");
+        crate::faked::faked!(
+            "opengl32",
+            "wglMakeCurrent/wglDeleteContext on a thread without the GL front: contexts are per thread, ignored (Wine: ERROR_BUSY or the context)"
+        );
+    }
+}
+
+/// Whether the GL 1.x front is in use (wglCreateContext made it): its contexts are
+/// contexts.rs's. The compatibility front (gl::wanted) and core contexts keep one handle.
+fn gl1() -> bool {
+    GL.with_borrow(|g| g.is_some())
+}
+
+/// Whether a DC can take a context: one of gdi32's DCs whose window (if any) still exists
+/// (Wine: win32u's wglMakeContextCurrentARB and create_context fail otherwise,
+/// ERROR_INVALID_HANDLE).
+// provenance: wine-informed dlls/win32u/opengl.c create_context
+fn dc_usable(hdc: u32) -> bool {
+    pixelformat::dc_window(hdc).is_some()
+}
+
+/// glGenTextures' next name, which belongs to the current share group (contexts.rs).
+fn swap_next_texture(n: &mut u32) {
+    std::mem::swap(
+        &mut STATE.lock().unwrap_or_else(|e| e.into_inner()).next_texture,
+        n,
+    );
+}
+
+// provenance: wine-informed dlls/opengl32/wgl.c wglGetCurrentContext
 #[win32_derive::dllexport]
 pub fn wglGetCurrentContext(_ctx: &mut Context) -> u32 {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::HGLRC_CORE;
     }
-    HGLRC
+    if !gl1() {
+        return HGLRC;
+    }
+    // Wine: wgl.c wglGetCurrentContext, the thread's current context or NULL.
+    contexts::current()
 }
 
 #[win32_derive::dllexport]
@@ -730,44 +857,65 @@ pub fn wglGetCurrentDC(_ctx: &mut Context) -> u32 {
 /// Whether `h` is one of the context handles wglCreateContext (HGLRC) or
 /// wglCreateContextAttribsARB (opengl32_core's) hands out.
 fn is_context(h: u32) -> bool {
-    h == HGLRC || h == crate::opengl32_core::HGLRC_CORE
+    h == crate::opengl32_core::HGLRC_CORE
+        || if !gl1() {
+            h == HGLRC
+        } else {
+            contexts::is_context(h)
+        }
 }
 
-/// Every context is the one context (wglCreateContext returns the same handle), so its lists
-/// are already shared. Wine: dlls/opengl32/wgl.c wglShareLists (FALSE, ERROR_INVALID_HANDLE
-/// for a handle that isn't a context).
+/// The destination context takes the source's share group (display lists and textures;
+/// contexts.rs). Wine: dlls/opengl32/wgl.c wglShareLists (FALSE, ERROR_INVALID_HANDLE for a
+/// handle that isn't a context, FALSE for a destination whose objects were modified).
+// provenance: wine-informed dlls/opengl32/wgl.c wglShareLists
 #[win32_derive::dllexport]
 pub fn wglShareLists(_ctx: &mut Context, a: u32, b: u32) -> bool {
     if !is_context(a) || !is_context(b) {
         crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     }
-    crate::faked::faked!(
-        "opengl32",
-        "one GL context: wglShareLists shares nothing (every HGLRC is the same context)"
-    );
-    true
+    if !gl1() || a == crate::opengl32_core::HGLRC_CORE || b == crate::opengl32_core::HGLRC_CORE {
+        crate::faked::faked!(
+            "opengl32",
+            "one GL context on the compatibility/core fronts: wglShareLists shares nothing"
+        );
+        return true;
+    }
+    // Wine: wgl.c wglShareLists (the destination takes the source's lists unless its own
+    // were modified).
+    contexts::share(a, b)
 }
 
 /// wglCopyContext: with one context, source and destination are the same state, so there is
 /// nothing to copy. Wine: dlls/opengl32/wgl.c wglCopyContext (FALSE, ERROR_INVALID_HANDLE for
 /// a handle that isn't a context; otherwise the mask's attribute groups are copied).
+// provenance: wine-informed dlls/opengl32/wgl.c wglCopyContext
 #[win32_derive::dllexport]
 pub fn wglCopyContext(_ctx: &mut Context, src: u32, dst: u32, mask: u32) -> bool {
-    // Wine refuses the current context as the destination; with one context (made current by
-    // wglMakeCurrent with a DC), every destination is it.
-    let current = STATE.lock().unwrap_or_else(|e| e.into_inner()).dc != 0;
-    if (current && dst == wglGetCurrentContext(_ctx)) || !is_context(src) || !is_context(dst) {
+    // Wine: wgl.c wglCopyContext: the current context as the destination is
+    // ERROR_INVALID_HANDLE; a handle that isn't a context fails.
+    if dst != 0 && dst == wglGetCurrentContext(_ctx) {
         crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     }
-    if mask == 0 {
+    if !gl1() {
+        if !is_context(src) || !is_context(dst) {
+            crate::kernel32::set_last_error(6);
+            return false;
+        }
+        if mask != 0 {
+            crate::faked::faked!(
+                "opengl32",
+                "one GL context on the compatibility/core fronts: wglCopyContext copies nothing"
+            );
+        }
         return true;
     }
-    crate::faked::faked!(
-        "opengl32",
-        "one GL context: wglCopyContext copies nothing (every HGLRC is the same context)"
-    );
+    if !contexts::copy(src, dst, mask) {
+        crate::kernel32::set_last_error(6);
+        return false;
+    }
     true
 }
 
@@ -908,6 +1056,7 @@ pub fn glDebugEntry(_ctx: &mut Context, _unknown1: i32, _unknown2: i32) -> i32 {
 
 /// Extension entry points: the core profile's (opengl32_core, when the program's layout has
 /// them); OpenGlDrv's GL 1.x path advertises no extensions.
+// provenance: wine-informed dlls/opengl32/wgl.c wglGetProcAddress
 #[win32_derive::dllexport]
 pub fn wglGetProcAddress(ctx: &mut Context, name: u32) -> u32 {
     if name < 0x1000 {
@@ -922,6 +1071,20 @@ pub fn wglGetProcAddress(ctx: &mut Context, name: u32) -> u32 {
             log::debug!("wglGetProcAddress({name}): not provided");
         }
         return addr;
+    }
+    // Wine: wgl.c wglGetProcAddress returns an entry point only when the current context
+    // supports it (its GL version and extension strings): the GL 1.x front's contexts are GL
+    // 1.1 with no GL extensions, so GL functions are NULL (1.1's own are opengl32 exports, never
+    // returned here); its WGL extensions (opengl32_core's WGL_EXTENSIONS, how a program reaches
+    // wglCreateContextAttribsARB) are given. A core context gets its GL 4.6 entry points.
+    // Wine: wgl.c wglGetProcAddress: NULL with no context current.
+    if !crate::opengl32_core::active() && contexts::current() == 0 {
+        log::trace!("wglGetProcAddress({name}): no context current");
+        return 0;
+    }
+    if !crate::opengl32_core::active() && !name.starts_with("wgl") {
+        log::trace!("wglGetProcAddress({name}): not in a GL 1.1 context");
+        return 0;
     }
     let addr = crate::opengl32_core::get_proc_address(&name);
     if addr == 0 {
@@ -1616,96 +1779,6 @@ pub fn glStencilMask(_ctx: &mut Context, a0: u32) {
         return;
     }
     front::stencil_mask(a0);
-}
-
-#[win32_derive::dllexport]
-pub fn glLightModeli(_ctx: &mut Context, a0: u32, a1: i32) {
-    if list::save(move |c| glLightModeli(c, a0, a1)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glLightModelfv(_ctx: &mut Context, a0: u32, a1: u32) {
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glLightModelfv(c, a0, a1)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glLightf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
-    if list::save(move |c| glLightf(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glLightfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glLightfv(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glMaterialfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    // Compiled with its pointer: the values aren't read (a registered gap).
-    if list::save(move |c| glMaterialfv(c, a0, a1, a2)) {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glColorMaterial(_ctx: &mut Context, a0: u32, a1: u32) {
-    if list::save(move |c| glColorMaterial(c, a0, a1)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "fixed-function lighting (glLight*, glLightModel*, glMaterial*, glColorMaterial): ignored, vertices keep their glColor (GL 1.1 spec 2.13)"
-    );
 }
 
 #[win32_derive::dllexport]

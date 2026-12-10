@@ -32,6 +32,7 @@ fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
             rate: 22050,
         },
         primary: false,
+        notifies: Vec::new(),
         caps_flags: DSBCAPS_FLAGS::empty(),
         playing: false,
         looping: false,

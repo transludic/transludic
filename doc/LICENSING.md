@@ -1,6 +1,6 @@
 # Licensing: where code comes from
 
-Utsushi's own code, original and modified from Theseus, is Apache-2.0 (LICENSE). Some files hold code or
+Transludic's own code, original and modified from Theseus, is Apache-2.0 (LICENSE). Some files hold code or
 data derived from other projects, and keep those projects' licences. This page lists them and says how
 every file was classified. NOTICE carries the same list in short, and LICENSES/ holds the licence texts.
 
@@ -139,7 +139,6 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/urlmon.rs | `CopyStgMedium` (port, in part; provenance review) | dlls/urlmon/urlmon_main.c |
 | win32/winapi/src/user32/edge_tests.rs | `is_window_unicode` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/user32/tests/win.c |
 | win32/winapi/src/user32/input.rs | `async_out_of_range_is_zero` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/user32/tests/input.c |
-| win32/winapi/src/winmm/mmio.rs | `mmioDescend` (port, in part; provenance review) | dlls/winmm/mmio.c |
 | win32/winapi/src/winmm/wave.rs | `waveOutGetDevCapsA` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/winmm/waveform.c |
 | win32/winapi/src/wintrust.rs | `WinVerifyTrust` (port, in part; provenance review; has borderline items) | dlls/wintrust/wintrust_main.c |
 | win32/winapi/src/d3dim/caps.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/ddraw.c, dlls/ddraw/device.c |
@@ -187,7 +186,6 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/msvcrt/locale_wine.rs (when present) | (port; comes with locale-fixes) | dlls/msvcrt/locale.c |
 | win32/winapi/src/msvcrt/string.rs | `strtok` (port; `ERRLIST` data comes with crtcov7-fixes) | dlls/msvcrt/string.c, dlls/msvcrt/errno.c |
 | win32/winapi/src/gdi32/misc.rs (when present) | `GetDeviceCaps` constants (data; comes with uicov-fixes) | dlls/win32u/driver.c |
-| win32/winapi/src/kernel32/console.rs (when present) | `FillConsoleOutputCharacterA`, the `set_output_info` checks (port; comes with jksw-fixes) | dlls/kernelbase/console.c, programs/conhost |
 | win32/winapi/src/kernel32/heap.rs (when present) | `global_alloc_full_heap_is_null` (data; comes with panicburn-fixes) | dlls/kernel32/tests/heap.c |
 | win32/winapi/src/kernel32/nls.rs (when present) | (data; comes with k32cov-fixes) | nls/*.nls |
 | win32/winapi/src/kernel32/nls_casemap.bin (when present) | (data; comes with k32cov-fixes) | nls/l_intl.nls |

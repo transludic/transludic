@@ -1,5 +1,6 @@
 mod apc;
 mod console;
+mod console_wine;
 mod datetime_format;
 #[cfg(test)]
 mod datetime_format_tests;

@@ -451,10 +451,15 @@ fn winmm_bad_headers_and_buffers() {
                 );
                 assert_eq!(waveOutWrite(&mut ctx, 1, pwh, size), MMSYSERR_INVALPARAM);
             }
-            // An unaligned header: prepared (WHDR_DONE cleared), as on Windows.
+            // provenance: wine-informed dlls/winmm/waveform.c waveOutPrepareHeader
+            // An unaligned header is read, not refused as a bad pointer: with no device open it
+            // is MMSYSERR_INVALHANDLE, and one already prepared is accepted before the handle
+            // is checked (Wine: waveform.c waveOutPrepareHeader).
             ctx.memory.write::<u32>(0x2001 + 16, 1); // dwFlags: WHDR_DONE
+            assert_eq!(waveOutPrepareHeader(&mut ctx, 1, 0x2001, size), 5);
+            ctx.memory.write::<u32>(0x2001 + 16, 3); // WHDR_DONE | WHDR_PREPARED
             assert_eq!(waveOutPrepareHeader(&mut ctx, 1, 0x2001, size), 0);
-            assert_eq!(ctx.memory.read::<u32>(0x2001 + 16) & 1, 0);
+            assert_eq!(ctx.memory.read::<u32>(0x2001 + 16), 3);
             // waveOutOpen with a format running off the memory.
             assert_eq!(
                 waveOutOpen(&mut ctx, 0x2100, 0, TAIL, 0, 0, 0),

@@ -1,65 +1,49 @@
 //! Pixel formats and SwapBuffers, which OpenGlDrv looks up by name: one double-buffered
 //! 32-bit RGBA format with a 24-bit depth buffer.
+// provenance: wine-informed dlls/gdi32/opengl.c (pixel-format calls forwarded to opengl32)
 
 #![allow(non_snake_case, unused_variables)]
 
 use crate::Context;
 
-// PIXELFORMATDESCRIPTOR fields (40 bytes).
-const PFD_SIZE: u16 = 40;
-const PFD_FLAGS: u32 = 0x1 | 0x4 | 0x20; // DOUBLEBUFFER | DRAW_TO_WINDOW | SUPPORT_OPENGL
+// gdi32's pixel-format calls are opengl32's (Wine: dlls/gdi32/opengl.c loads opengl32 and calls
+// its wgl* functions): opengl32/pixelformat.rs.
 
+// Wine: dlls/gdi32/opengl.c ChoosePixelFormat (wglChoosePixelFormat)
+// provenance: wine-informed dlls/gdi32/opengl.c ChoosePixelFormat
 #[win32_derive::dllexport]
-pub fn ChoosePixelFormat(_ctx: &mut Context, hdc: u32, ppfd: u32) -> i32 {
-    1
+pub fn ChoosePixelFormat(ctx: &mut Context, hdc: u32, ppfd: u32) -> i32 {
+    crate::opengl32::pixelformat::choose(ctx, hdc, ppfd)
 }
 
+// Wine: dlls/gdi32/opengl.c SetPixelFormat (wglSetPixelFormat)
+// provenance: wine-informed dlls/gdi32/opengl.c SetPixelFormat
 #[win32_derive::dllexport]
 pub fn SetPixelFormat(_ctx: &mut Context, hdc: u32, format: i32, ppfd: u32) -> bool {
-    true
+    crate::opengl32::pixelformat::set(hdc, format)
 }
 
+// Wine: dlls/gdi32/opengl.c GetPixelFormat (wglGetPixelFormat)
+// provenance: wine-informed dlls/gdi32/opengl.c GetPixelFormat
 #[win32_derive::dllexport]
 pub fn GetPixelFormat(_ctx: &mut Context, hdc: u32) -> i32 {
-    1
+    crate::opengl32::pixelformat::get(hdc)
 }
 
-/// Fills in the one format; returns the number of formats.
+// Wine: dlls/gdi32/opengl.c DescribePixelFormat (wglDescribePixelFormat)
+// provenance: wine-informed dlls/gdi32/opengl.c DescribePixelFormat
 #[win32_derive::dllexport]
 pub fn DescribePixelFormat(ctx: &mut Context, hdc: u32, format: i32, size: u32, ppfd: u32) -> i32 {
-    if ppfd != 0 && size >= PFD_SIZE as u32 {
-        for i in 0..PFD_SIZE as u32 {
-            ctx.memory.write::<u8>(ppfd + i, 0);
-        }
-        ctx.memory.write::<u16>(ppfd, PFD_SIZE);
-        ctx.memory.write::<u16>(ppfd + 2, 1); // nVersion
-        ctx.memory.write::<u32>(ppfd + 4, PFD_FLAGS);
-        ctx.memory.write::<u8>(ppfd + 9, 32); // cColorBits (iPixelType 0 = RGBA)
-        ctx.memory.write::<u8>(ppfd + 10, 8); // cRedBits, then shifts and the other channels
-        ctx.memory.write::<u8>(ppfd + 11, 16);
-        ctx.memory.write::<u8>(ppfd + 12, 8);
-        ctx.memory.write::<u8>(ppfd + 13, 8);
-        ctx.memory.write::<u8>(ppfd + 14, 8);
-        ctx.memory.write::<u8>(ppfd + 16, 8); // cAlphaBits
-        ctx.memory.write::<u8>(ppfd + 17, 24);
-        ctx.memory.write::<u8>(ppfd + 23, 24); // cDepthBits
-        ctx.memory.write::<u8>(ppfd + 24, 8); // cStencilBits
-    }
-    1
+    crate::opengl32::pixelformat::describe(ctx, hdc, format, size, ppfd)
 }
 
-// Wine: dlls/gdi32/opengl.c SwapBuffers (it forwards to opengl32's wglSwapBuffers, as
-// swap_buffers does); the cold-code report is ours, once per frame.
+// Wine: dlls/gdi32/opengl.c SwapBuffers (it forwards to opengl32's wglSwapBuffers); the
+// cold-code report is ours, once per frame.
 // provenance: wine-informed dlls/gdi32/opengl.c SwapBuffers
 #[win32_derive::dllexport]
 pub fn SwapBuffers(ctx: &mut Context, hdc: u32) -> bool {
     crate::interp::cold_report();
-    if crate::gl::active() {
-        crate::gl::exports::swap_buffers(ctx);
-        return true;
-    }
-    crate::opengl32::swap_buffers(ctx);
-    true
+    crate::opengl32::wglSwapBuffers(ctx, hdc)
 }
 
 /// Gamma ramps (3 x 256 u16): report identity, ignore changes.
