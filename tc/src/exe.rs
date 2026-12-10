@@ -6,7 +6,11 @@ use crate::{DOSModule, Import, Module, WindowsModule, memory::Memory};
 
 // TODO: change load api to first load a dos exe then a windows one
 // so we don't have this weird load param
-pub fn load_exe(mem: &mut Memory, buf: Vec<u8>, load_segment: Option<u16>) -> Module {
+pub fn load_exe(
+    mem: &mut Memory,
+    buf: Vec<u8>,
+    load_segment: Option<u16>,
+) -> anyhow::Result<Module> {
     load_exe_at(mem, buf, load_segment, None)
 }
 
@@ -17,12 +21,12 @@ pub fn load_exe_at(
     buf: Vec<u8>,
     load_segment: Option<u16>,
     base: Option<u32>,
-) -> Module {
-    match exe::parse(&buf).unwrap() {
+) -> anyhow::Result<Module> {
+    Ok(match exe::parse(&buf)? {
         exe::Parse::PE(pe) => Module::Windows(load_pe(mem, &buf, pe, base)),
-        exe::Parse::LE(le) => Module::Windows(load_le(mem, le)),
+        exe::Parse::LE(le) => Module::Windows(load_le(mem, le)?),
         exe::Parse::DOS(dos) => Module::DOS(load_dos(mem, &buf, dos, load_segment)),
-    }
+    })
 }
 
 fn load_dos(
@@ -325,14 +329,67 @@ pub fn le_bases(le: &exe::LE) -> Vec<u32> {
     } else {
         0
     };
-    le.objects.iter().map(|o| o.base + delta).collect()
+    le.objects
+        .iter()
+        .map(|o| o.base.wrapping_add(delta))
+        .collect()
 }
 
 /// A 32-bit LE program (DOS/4GW): every object at its base (see le_bases) with the fixups
 /// applied, as one flat module. Executable objects are code; code found in data objects
 /// (Watcom links some asm there) is reached through the pointers the fixups give.
-fn load_le(mem: &mut Memory, le: exe::LE) -> WindowsModule {
+fn load_le(mem: &mut Memory, le: exe::LE) -> anyhow::Result<WindowsModule> {
     let bases = le_bases(&le);
+    // Malformed files are errors, not panics (issue 900): every object inside the 32-bit
+    // address space and apart from the others, the entry and stack objects real (exe::LE::parse
+    // checks the numbers), every fixup inside its objects.
+    let mut ranges = Vec::new();
+    for (i, o) in le.objects.iter().enumerate() {
+        let raw = o.size.max(u32::try_from(o.data.len()).unwrap_or(u32::MAX));
+        let end = (raw <= 0xffff_f000)
+            .then(|| runtime::round_to_page(raw))
+            .and_then(|size| bases[i].checked_add(size));
+        // le_bases moves low objects up; one that wrapped past 4 GB doing so is out too.
+        let Some(end) = end.filter(|_| bases[i] >= o.base) else {
+            anyhow::bail!("LE: object {} at {:#x}+{raw:#x} past 4 GB", i + 1, bases[i]);
+        };
+        ranges.push((bases[i], end));
+    }
+    let mut sorted = ranges.clone();
+    sorted.sort();
+    if sorted.windows(2).any(|w| w[1].0 < w[0].1) {
+        anyhow::bail!("LE: objects overlap: {sorted:x?}");
+    }
+    for f in &le.fixups {
+        let (Some(&(start, end)), Some(_)) = (ranges.get(f.src_obj), ranges.get(f.target_obj))
+        else {
+            anyhow::bail!("LE: fixup object out of range");
+        };
+        let width = match f.kind {
+            0 => 1,
+            2 | 5 => 2,
+            3 | 7 | 8 => 4,
+            6 => 6,
+            _ => 0,
+        };
+        let at = (start as i64).saturating_add(f.src_off);
+        // A fixup that straddles the object's start (src_off < 0) writes partly into the
+        // object before it: its first and last bytes must be in objects, and two different
+        // ones must touch.
+        let last = at.saturating_add(width.max(1) - 1);
+        let holder = |a: i64| ranges.iter().find(|&&(s, e)| a >= s as i64 && a < e as i64);
+        let inside = match (holder(at), holder(last)) {
+            (Some(r1), Some(r2)) => r1 == r2 || r1.1 == r2.0,
+            _ => false,
+        };
+        if !inside {
+            anyhow::bail!("LE: fixup at {at:#x} outside its object {start:#x}..{end:#x}");
+        }
+    }
+    let (Some(&entry_base), Some(&stack_base)) = (bases.get(le.entry.0), bases.get(le.stack.0))
+    else {
+        anyhow::bail!("LE: entry or stack object out of range");
+    };
     for (i, o) in le.objects.iter().enumerate() {
         let size = runtime::round_to_page(o.size.max(o.data.len() as u32));
         mem.reserve(format!("le object {}", i + 1), bases[i], size);
@@ -352,8 +409,13 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> WindowsModule {
         }
     }
     code_objs.sort();
-    let obj_range = |i: usize| bases[i]..bases[i] + le.objects[i].size;
-    let first = obj_range(code_objs[0]);
+    code_objs.dedup();
+    code_objs.retain(|&i| i < le.objects.len());
+    let obj_range = |i: usize| bases[i]..bases[i].saturating_add(le.objects[i].size);
+    let Some(&first) = code_objs.first() else {
+        anyhow::bail!("LE: no code object (none executable, no call or jmp fixup)");
+    };
+    let first = obj_range(first);
     let code = code_objs.iter().fold(first, |r, &i| {
         r.start.min(obj_range(i).start)..r.end.max(obj_range(i).end)
     });
@@ -390,11 +452,11 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> WindowsModule {
     reloc_entries.sort();
     reloc_entries.dedup();
 
-    let image_base = bases.iter().copied().min().unwrap();
+    let image_base = bases.iter().copied().min().unwrap_or(0);
     let image_end = (0..le.objects.len())
-        .map(|i| bases[i] + runtime::round_to_page(le.objects[i].size))
+        .map(|i| bases[i].saturating_add(runtime::round_to_page(le.objects[i].size)))
         .max()
-        .unwrap();
+        .unwrap_or(0);
     log::info!(
         "LE: {} objects at {:x?}, code {:x}..{:x}, {} fixups",
         le.objects.len(),
@@ -403,16 +465,20 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> WindowsModule {
         code.end,
         le.fixups.len()
     );
-    WindowsModule {
+    Ok(WindowsModule {
         image_base,
-        entry_point: bases[le.entry.0] + le.entry.1,
+        entry_point: entry_base.wrapping_add(le.entry.1),
         code_memory: code,
         reloc_pointers,
         reloc_entries,
         image_size: image_end - image_base,
         flat_dos: true,
-        initial_esp: bases[le.stack.0] + le.stack.1,
+        initial_esp: stack_base.wrapping_add(le.stack.1),
         bits: 32,
         ..Default::default()
-    }
+    })
 }
+
+#[cfg(test)]
+#[path = "exe_tests_le.rs"]
+mod tests_le;

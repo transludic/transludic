@@ -1,4 +1,6 @@
 mod apc;
+mod change;
+mod comm;
 mod console;
 mod console_wine;
 mod cp1252_bestfit;
@@ -14,12 +16,15 @@ mod lstrcatw_tests;
 mod dll;
 mod env;
 mod event;
+mod expand_env_wine;
 mod extra;
 mod file;
 mod fls;
 mod format_msg;
+mod ftime;
 mod heap;
 mod legacy;
+mod lfile;
 mod load_module;
 mod locale;
 mod locale_data;
@@ -29,6 +34,7 @@ pub(crate) mod ms_sort_table;
 pub(crate) mod ms_sort;
 mod nls;
 pub mod osversion;
+mod pipe;
 mod process;
 mod resource;
 mod seh;
@@ -39,10 +45,13 @@ mod sync;
 mod system;
 mod thread;
 mod time;
+mod verify_version_wine;
 mod vista;
 mod wide;
 
 pub use apc::*;
+pub use change::*;
+pub use comm::*;
 pub use console::*;
 pub use datetime_format::*;
 pub use dbcs::*;
@@ -55,10 +64,12 @@ pub use fls::*;
 pub use format_msg::*;
 pub use heap::*;
 pub use legacy::*;
+pub use lfile::*;
 pub use load_module::*;
 pub use locale::*;
 pub use misc::*;
 pub use nls::*;
+pub use pipe::*;
 pub use process::*;
 pub use resource::*;
 pub use seh::*;
@@ -77,10 +88,14 @@ pub use unimpl::*;
 #[cfg(test)]
 mod locale_tests;
 #[cfg(test)]
+mod tests_push25;
+#[cfg(test)]
 mod tests_sweep;
 #[cfg(test)]
 mod tests_sweep2;
 #[cfg(test)]
 mod tests_sweep3;
+#[cfg(test)]
+mod tests_tlj_review;
 #[cfg(test)]
 mod wine_ported_tests;

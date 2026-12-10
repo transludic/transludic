@@ -292,12 +292,20 @@ pub fn SetProcessWorkingSetSize(
     true
 }
 
+// provenance: wine-informed dlls/ntdll/unix/process.c NtSetInformationProcess
 #[win32_derive::dllexport]
 pub fn SetProcessAffinityMask(
     _ctx: &mut Context,
     _hProcess: u32,
-    _dwProcessAffinityMask: u32,
+    dwProcessAffinityMask: u32,
 ) -> bool {
+    // Wine: dlls/ntdll/unix/process.c NtSetInformationProcess(ProcessAffinityMask): 0, or a
+    // processor outside the system's mask (here one processor, mask 1), is
+    // ERROR_INVALID_PARAMETER; mask 1 is the only one to set, and is already set.
+    if dwProcessAffinityMask == 0 || dwProcessAffinityMask & !1 != 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
     true
 }
 
@@ -452,11 +460,6 @@ fn res_name(arg: u32, units: &[u16]) -> Result<exe::ResourceName<'_>, u32> {
         return Err(87); // ERROR_INVALID_PARAMETER
     }
     Ok(exe::ResourceName::Id(value))
-}
-
-#[win32_derive::dllexport]
-pub fn OpenFile(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("kernel32!OpenFile", 0xffffffffu32, a0, a1, a2)
 }
 
 #[cfg(test)]

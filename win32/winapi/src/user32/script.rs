@@ -78,6 +78,42 @@ const TAP_EVERY_MS: u32 = 2000;
 
 /// Presented frames so far (dump_frame counts them).
 pub(crate) static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// THESEUS_EXIT_AFTER_FRAMES=<n> (native runs): exit normally once n frames have been presented
+/// (0: off). Set by program::run; checked by dump_frame.
+pub(crate) static EXIT_AFTER_FRAMES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// THESEUS_EXIT_AFTER_FRAMES's value: a frame count above 0, else None (unset, 0 or not a number).
+pub(crate) fn parse_exit_after_frames(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// Whether the run should exit now that `presented` frames have been presented, with the limit
+/// `limit` (0: no limit).
+pub(crate) fn exit_after_frames_due(limit: u64, presented: u64) -> bool {
+    limit != 0 && presented >= limit
+}
+
+#[cfg(test)]
+mod exit_after_frames_tests {
+    use super::*;
+
+    /// THESEUS_EXIT_AFTER_FRAMES (issue 1200): the value parses to a frame count, and the run is
+    /// due to exit on the frame that reaches it, not before; 0 or no value never exits.
+    #[test]
+    fn exit_after_frames() {
+        assert_eq!(parse_exit_after_frames(Some("3000")), Some(3000));
+        assert_eq!(parse_exit_after_frames(Some(" 12 ")), Some(12));
+        assert_eq!(parse_exit_after_frames(Some("0")), None);
+        assert_eq!(parse_exit_after_frames(Some("abc")), None);
+        assert_eq!(parse_exit_after_frames(None), None);
+        assert!(!exit_after_frames_due(3000, 2999));
+        assert!(exit_after_frames_due(3000, 3000));
+        assert!(exit_after_frames_due(3000, 3001));
+        assert!(!exit_after_frames_due(0, 1_000_000));
+    }
+}
 /// The pixel a waiting `until` step looks at, and the color last seen there (0xff000000 set
 /// when seen).
 static PIXEL_WANT: Mutex<Option<(u32, u32)>> = Mutex::new(None);
