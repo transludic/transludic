@@ -324,45 +324,157 @@ pub fn SHGetKnownFolderPath(
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
-#[win32_derive::dllexport]
-pub fn DragAcceptFiles(_ctx: &mut Context, _a0: u32, _a1: u32) -> u32 {
-    0x0
-}
-
-#[win32_derive::dllexport]
-pub fn DragFinish(_ctx: &mut Context, _a0: u32) -> u32 {
-    0x0
-}
-
-#[win32_derive::dllexport]
-pub fn DragQueryFileW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("shell32!DragQueryFileW", 0x0u32, a0, a1, a2, a3)
-}
-
+// Wine: dlls/shell32/iconcache.c ExtractIconExW (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn ExtractIconExW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
     crate::unimplemented_call!("shell32!ExtractIconExW", 0x0u32, a0, a1, a2, a3, a4)
 }
 
+// Wine: dlls/shell32/shlexec.c FindExecutableA (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn FindExecutableA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("shell32!FindExecutableA", 0x2u32, a0, a1, a2)
 }
 
-#[win32_derive::dllexport]
-pub fn DragQueryFileA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("shell32!DragQueryFileA", 0x0u32, a0, a1, a2, a3)
-}
-
+// Wine: dlls/shell32/brsfolder.c SHBrowseForFolderA (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn SHBrowseForFolderA(_ctx: &mut Context, a0: u32) -> u32 {
     crate::unimplemented_call!("shell32!SHBrowseForFolderA", 0x0u32, a0)
 }
 
+// Wine: dlls/shell32/pidl.c SHGetPathFromIDListA (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn SHGetPathFromIDListA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("shell32!SHGetPathFromIDListA", 0x0u32, a0, a1)
 }
+
+// ---- drag and drop (an HDROP is a global block holding a DROPFILES)
+
+const WS_EX_ACCEPTFILES: u32 = 0x10;
+const GWL_EXSTYLE: i32 = -20;
+
+/// The file names of the HDROP `h`: the DROPFILES' list (pFiles, fWide), each name ending at
+/// its NUL, the list at an empty name. None for no block.
+// provenance: wine-informed dlls/shell32/shellole.c DragQueryFileW
+fn drop_names(ctx: &mut Context, h: u32) -> Option<Vec<Vec<u16>>> {
+    let base = crate::kernel32::GlobalLock(ctx, h);
+    if base == 0 {
+        return None;
+    }
+    let files = ctx.memory.read::<u32>(base);
+    let wide = ctx.memory.read::<u32>(base.wrapping_add(16)) != 0;
+    let mut at = base.wrapping_add(files);
+    let mut names = Vec::new();
+    loop {
+        let name: Vec<u16> = if wide {
+            ctx.memory.read_wstr(at).into_vec()
+        } else {
+            ctx.memory
+                .read_cstr(at)
+                .iter()
+                .map(|&b| crate::kernel32::cp1252_to_unicode(b))
+                .collect()
+        };
+        if name.is_empty() {
+            break;
+        }
+        let units = u32::try_from(name.len()).ok()?.checked_add(1)?;
+        at = at.wrapping_add(if wide { units.wrapping_mul(2) } else { units });
+        names.push(name);
+    }
+    crate::kernel32::GlobalUnlock(ctx, h);
+    Some(names)
+}
+
+/// DragQueryFile's choice: the count for 0xFFFFFFFF, else the name at `index` (None past the
+/// last: 0, the buffer untouched).
+fn drop_name(ctx: &mut Context, h: u32, index: u32) -> Result<Vec<u16>, u32> {
+    let names = drop_names(ctx, h).ok_or(0u32)?;
+    if index == u32::MAX {
+        return Err(u32::try_from(names.len()).unwrap_or(u32::MAX));
+    }
+    names.into_iter().nth(index as usize).ok_or(0)
+}
+
+/// DragQueryFileW: the count (index 0xFFFFFFFF), a name's length (no buffer), or the name
+/// copied as lstrcpynW and the characters copied.
+// provenance: wine-informed dlls/shell32/shellole.c DragQueryFileW
+// Wine: dlls/shell32/shellole.c DragQueryFileW (expected values: deusex-web tools/wineprobe/tlj_misc1.wine.txt)
+#[win32_derive::dllexport]
+pub fn DragQueryFileW(ctx: &mut Context, hDrop: u32, iFile: u32, lpszFile: u32, cch: u32) -> u32 {
+    let name = match drop_name(ctx, hDrop, iFile) {
+        Ok(n) => n,
+        Err(n) => return n,
+    };
+    let len = u32::try_from(name.len()).unwrap_or(u32::MAX);
+    if lpszFile == 0 || cch == 0 {
+        return len;
+    }
+    let n = len.min(cch.saturating_sub(1));
+    let mut bytes: Vec<u8> = name
+        .iter()
+        .take(n as usize)
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    bytes.extend([0, 0]);
+    crate::guest::write_user(&mut ctx.memory, lpszFile, &bytes);
+    n
+}
+
+/// DragQueryFileA: DragQueryFileW's name in the ANSI code page: its length without the NUL (no
+/// buffer), or lstrcpynA into the buffer and min(length + 1, cch) - 1.
+// provenance: wine-informed dlls/shell32/shellole.c DragQueryFileA
+// Wine: dlls/shell32/shellole.c DragQueryFileA (expected values: deusex-web tools/wineprobe/tlj_misc1.wine.txt)
+#[win32_derive::dllexport]
+pub fn DragQueryFileA(ctx: &mut Context, hDrop: u32, iFile: u32, lpszFile: u32, cch: u32) -> u32 {
+    let name = match drop_name(ctx, hDrop, iFile) {
+        Ok(n) => n,
+        Err(n) => return n,
+    };
+    let mut ansi: Vec<u8> = name
+        .iter()
+        .map(|&u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .collect();
+    let len = u32::try_from(ansi.len()).unwrap_or(u32::MAX);
+    if lpszFile == 0 || cch == 0 {
+        return len;
+    }
+    let n = len.min(cch.saturating_sub(1));
+    ansi.truncate(n as usize);
+    ansi.push(0);
+    crate::guest::write_user(&mut ctx.memory, lpszFile, &ansi);
+    n
+}
+
+/// DragFinish: the HDROP's block freed.
+// provenance: wine-informed dlls/shell32/shellole.c DragFinish
+// Wine: dlls/shell32/shellole.c DragFinish (GlobalFree)
+#[win32_derive::dllexport]
+pub fn DragFinish(ctx: &mut Context, hDrop: u32) {
+    crate::kernel32::GlobalFree(ctx, crate::Ptr::new(hDrop));
+}
+
+/// DragAcceptFiles: WS_EX_ACCEPTFILES set or cleared on a window; nothing for a handle that
+/// isn't one. (No files are ever dropped here: there is no host drag and drop.)
+// provenance: wine-informed dlls/shell32/shellole.c DragAcceptFiles
+// Wine: dlls/shell32/shellole.c DragAcceptFiles (expected values: deusex-web tools/wineprobe/tlj_misc1.wine.txt)
+#[win32_derive::dllexport]
+pub fn DragAcceptFiles(ctx: &mut Context, hWnd: HWND, fAccept: bool) {
+    if !crate::user32::IsWindow(ctx, hWnd) {
+        return;
+    }
+    let style = crate::user32::GetWindowLongA(ctx, hWnd, GWL_EXSTYLE);
+    let style = if fAccept {
+        style | WS_EX_ACCEPTFILES
+    } else {
+        style & !WS_EX_ACCEPTFILES
+    };
+    crate::user32::SetWindowLongA(ctx, hWnd, GWL_EXSTYLE, style);
+}
+
+#[cfg(test)]
+#[path = "shell32_drag_tests.rs"]
+mod drag_tests;
 
 #[cfg(test)]
 mod folder_tests {
