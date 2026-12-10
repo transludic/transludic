@@ -1,5 +1,5 @@
 Utsushi
-https://github.com/utsushiapp/utsushi
+https://github.com/transludic/transludic
 
 Utsushi is a modified version of Theseus, by Evan Martin and the Theseus
 contributors (https://github.com/evmar/theseus), licensed under the Apache
@@ -24,7 +24,7 @@ Wine (https://www.winehq.org), version 12.0-rc1:
 GNU Lesser General Public License 2.1 or later (LICENSES/LGPL-2.1-or-later.txt).
 The shipped files below contain code ported from Wine (in whole or in part; PROVENANCE.d/
 names the functions and their Wine sources, and each file's Wine copyright lines are at its
-top). Their source, and the rest of this project's, is at https://github.com/utsushiapp/utsushi.
+top). Their source, and the rest of this project's, is at https://github.com/transludic/transludic.
 Constants, ABI values, default tables and the expected values of tests taken from Wine are
 facts, not licensed code; tests ported from Wine are not shipped and carry their attribution
 in their comments.

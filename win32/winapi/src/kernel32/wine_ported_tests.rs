@@ -106,7 +106,7 @@ fn types_w(ctx: &mut runtime::Context, ty: u32, s: &[u16]) -> Vec<u16> {
     get_w(ctx, BUF, s.len())
 }
 
-// provenance: wine-data dlls/kernel32/tests/locale.c test_GetStringTypeW (LGPL-2.1-or-later)
+// provenance: wine-data dlls/kernel32/tests/locale.c test_GetStringTypeW
 #[test]
 fn get_string_type_w() {
     let mut ctx = context();
@@ -1836,7 +1836,7 @@ fn wtrace_0506_0508() {
     }
 }
 
-// provenance: wine-data dlls/kernel32/tests/locale.c test_CompareStringA, comparestringa_data; matrix is a Wine-run output (LGPL-2.1-or-later)
+// provenance: wine-data dlls/kernel32/tests/locale.c test_CompareStringA, comparestringa_data; matrix is a Wine-run output
 // ---- CompareString (Wine: dlls/kernel32/tests/locale.c, and a Wine 12 probe)
 
 const CSTR_LESS: i32 = 1;
@@ -2091,7 +2091,7 @@ fn compare_string_wine_matrix() {
     assert_eq!(checked, 10 * 92 * 92 + 2 * 224 * 224);
 }
 
-// provenance: wine-data dlls/kernel32/tests/file.c test_CreateFile td[] (LGPL-2.1-or-later)
+// provenance: wine-data dlls/kernel32/tests/file.c test_CreateFile td[]
 /// file.c test_CreateFile (4526-4650), the td[] loop: each disposition and access on a temp file
 /// GetTempFileNameA made; a handle without GENERIC_WRITE fails WriteFile with
 /// ERROR_ACCESS_DENIED (issue 0612: CREATE_NEW and OPEN_ALWAYS open the host file writable for

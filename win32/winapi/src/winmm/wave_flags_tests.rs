@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 //! Checks ported from Wine 12's dlls/winmm/tests/wave.c (wave_out_test_deviceOut's header-flag
 //! and volume checks, check_position's format rules, test_multiple_waveopens' caps of an open
 //! handle, the DRVM_MAPPER messages): the expected values are Wine's.
-// provenance-file: wine-data dlls/winmm/tests/wave.c (LGPL-2.1-or-later)
+// provenance-file: wine-data dlls/winmm/tests/wave.c
 
 use super::*;
 use crate::test_util::{context, in_own_process};

@@ -1,13 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 // FILTERS is Wine's test_filter_values data; the rest is this project's. See NOTICE and
 // doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/d3dx9_36/tests/texture.c:
 //   Copyright 2009 Tony Wasserka
 //   Copyright 2010 Owen Rudge for CodeWeavers
 //   Copyright 2010 Matteo Bruni for CodeWeavers
-// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
-// General Public License, version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 
 //! The texture exports against Wine's checks (dlls/d3dx9_36/tests/texture.c
 //! test_D3DXCheckTextureRequirements, test_D3DXFilterTexture, test_D3DXFillTexture,
@@ -42,7 +39,7 @@ const SYSTEMMEM: u32 = 2;
 const D3DX_DEFAULT_NONPOW2: u32 = 0xffff_fffe;
 const D3DX_FROM_FILE: u32 = 0xffff_fffd;
 
-// provenance: wine-data dlls/d3dx9_36/tests/texture.c [test_filter_values] (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c [test_filter_values]
 /// test_filter_values: (filter, D3DXFilterTexture and the loads' answer).
 const FILTERS: [(u32, u32); 8] = [
     (D3DX_DEFAULT, S_OK),
@@ -96,7 +93,7 @@ fn words(b: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/core.c test_ID3DXBuffer (line 76) (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/core.c test_ID3DXBuffer (line 76)
 /// D3DXCreateBuffer (core.c test_ID3DXBuffer).
 #[test]
 fn create_buffer() {
@@ -114,7 +111,7 @@ fn create_buffer() {
     });
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXCheckTextureRequirements (lines 327-~520) (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXCheckTextureRequirements (lines 327-~520)
 /// test_D3DXCheckTextureRequirements (no POW2 cap, as winapi's d3d9).
 #[test]
 fn texture_requirements() {
@@ -233,7 +230,7 @@ fn texture_requirements() {
     });
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXFilterTexture (lines 1075-1400) (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXFilterTexture (lines 1075-1400)
 /// test_D3DXFilterTexture: the arguments, pools, cube and volume textures, filter values.
 #[test]
 fn filter_texture() {
@@ -322,7 +319,7 @@ fn filter_texture() {
     });
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXFillTexture/fillfunc (lines 1401-1650) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXFillTexture/fillfunc (lines 1401-1650) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// test_D3DXFillTexture through the export: a stdcall LPD3DXFILL2D (test_util's CALLBACK_4)
 /// gets each texel's centre and size, and its colour lands in the level's format.
 #[test]
@@ -381,7 +378,7 @@ fn create_from(c: &mut Context, data: &[u8], len: usize) -> u32 {
     D3DXCreateTextureFromFileInMemory(c, DEV, FILE, len as u32, OUT)
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXCreateTextureFromFileInMemory/Ex (lines 1971-2696) (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXCreateTextureFromFileInMemory/Ex (lines 1971-2696)
 /// test_D3DXCreateTextureFromFileInMemory and Ex: DDS (all levels), a cube map's first face, the
 /// size and format defaults, the colour-key alpha format, D3DX_DEFAULT's power of two.
 #[test]
@@ -550,7 +547,7 @@ fn texture_from_file() {
     });
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXCreateCubeTextureFromFileInMemory (lines 2697-2989) (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXCreateCubeTextureFromFileInMemory (lines 2697-2989)
 /// test_D3DXCreateCubeTextureFromFileInMemory(Ex), and a bfme2/supcom-style DXT1 cube map with
 /// a full mip chain: each face's levels are the file's.
 #[test]
@@ -680,7 +677,7 @@ fn cube_texture_from_file() {
     });
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXCreateVolumeTextureFromFileInMemory (lines 2990-~3100) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
+// provenance: wine-data dlls/d3dx9_36/tests/texture.c test_D3DXCreateVolumeTextureFromFileInMemory (lines 2990-~3100) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// test_D3DXCreateVolumeTextureFromFileInMemory and D3DXCreateVolumeTexture; a 24-bit 4x4x4
 /// volume DDS's pixels.
 #[test]
@@ -789,7 +786,7 @@ fn volume_texture_from_file() {
     );
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/volume.c test_D3DXLoadVolumeFromFileInMemory (lines 213-~300) (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/volume.c test_D3DXLoadVolumeFromFileInMemory (lines 213-~300)
 /// test_D3DXLoadVolumeFromFileInMemory: the arguments and source boxes; a 2D DDS into a
 /// volume with each filter value.
 #[test]

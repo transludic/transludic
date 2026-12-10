@@ -703,7 +703,7 @@ mod wine_tests;
 
 #[cfg(test)]
 mod edge_tests {
-    // provenance: wine-data dlls/ws2_32/tests (test_gethostname) (LGPL-2.1-or-later)
+    // provenance: wine-data dlls/ws2_32/tests (test_gethostname)
     /// gethostname: Wine's protocol.c refuses a NULL buffer, a short one and a negative length
     /// with SOCKET_ERROR and WSAEFAULT, leaving the buffer as it was (tests/protocol.c
     /// test_gethostname: NULL, and a length of strlen(name), are WSAEFAULT; strlen + 1 succeeds);
