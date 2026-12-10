@@ -32,17 +32,60 @@ fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
         .0
 }
 
-/// Monochrome and device bitmaps (patterns, icons): their contents aren't needed.
+/// Device bitmaps, kept as 32-bit RGBA whatever their depth. Initial bits of a 24- or 32-bit
+/// bitmap are converted in (Wine: dlls/win32u/bitmap.c NtGdiCreateBitmap sets them with
+/// NtGdiSetBitmapBits, rows top-down, each get_bitmap_stride bytes: a multiple of 2); other
+/// depths' initial bits are ignored (faked!), so they start zeroed.
 #[win32_derive::dllexport]
 pub fn CreateBitmap(
     ctx: &mut Context,
     nWidth: i32,
     nHeight: i32,
     _nPlanes: u32,
-    _nBitCount: u32,
-    _lpBits: u32,
+    nBitCount: u32,
+    lpBits: u32,
 ) -> HBITMAP {
-    new_bitmap(ctx, nWidth.max(1) as u32, nHeight.max(1) as u32)
+    let (w, h) = (nWidth.max(1) as u32, nHeight.max(1) as u32);
+    let hbm = new_bitmap(ctx, w, h);
+    if lpBits != 0 {
+        let dst = match gdi32::lock().objects.get(hbm) {
+            Some(Object::Bitmap(b)) => b.pixels,
+            _ => return hbm,
+        };
+        set_initial_bits(ctx, dst, w, h, nBitCount, lpBits);
+    }
+    hbm
+}
+
+/// CreateBitmap's `bits` (`bpp` bits a pixel, Windows' B,G,R order) into the new bitmap's RGBA
+/// pixels at `dst`.
+fn set_initial_bits(ctx: &mut Context, dst: u32, w: u32, h: u32, bpp: u32, bits: u32) {
+    if bpp != 24 && bpp != 32 {
+        crate::faked::faked!(
+            "gdi32",
+            "CreateBitmap: initial bits of a bitmap that isn't 24 or 32 bits are ignored (zeroed)"
+        );
+        return;
+    }
+    let bytes_pp = (bpp / 8) as usize;
+    // Wine: get_bitmap_stride, ((width * bpp + 15) >> 3) & ~1.
+    let stride = (w as usize * bpp as usize + 15) / 8 & !1;
+    let Some(src) = stride
+        .checked_mul(h as usize)
+        .and_then(|n| crate::guest::bytes(&ctx.memory, bits, n))
+        .map(<[u8]>::to_vec)
+    else {
+        return crate::guest::bad_pointer("CreateBitmap", bits);
+    };
+    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+    for row in src.chunks_exact(stride) {
+        for px in row.chunks_exact(bytes_pp).take(w as usize) {
+            if let [b, g, r, rest @ ..] = px {
+                out.extend_from_slice(&[*r, *g, *b, rest.first().copied().unwrap_or(0)]);
+            }
+        }
+    }
+    crate::guest::write_bytes(&mut ctx.memory, dst, &out);
 }
 
 #[win32_derive::dllexport]
@@ -527,3 +570,7 @@ mod dib_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "create_bitmap_tests.rs"]
+mod create_bitmap_tests;
