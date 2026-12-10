@@ -360,8 +360,11 @@ fn console_device(name: &str, access: u32) -> Option<crate::HANDLE> {
     };
     if !super::console::exists() {
         // A console program has a console on Windows; a process starts without one here (see
-        // console.rs), so the names fail as they do after FreeConsole.
+        // console.rs), so the names fail as they do after FreeConsole. A GUI program gets this
+        // answer on Windows too (the MS CRT's _cputs/_getch probe CONOUT$/CONIN$ lazily), so
+        // the mark is soft: never a strict-mode stop.
         crate::faked::faked!(
+            kind: "differs",
             "kernel32",
             "CreateFile(CONIN$/CONOUT$/CON) before AllocConsole: ERROR_INVALID_HANDLE (a console program's inherited console isn't modelled)"
         );
@@ -448,10 +451,15 @@ pub fn CreateFileA(
     )
 }
 
-/// create_file, then FILE_ATTRIBUTE_READONLY (in `attrs`) for a file it created or overwrote:
-/// the attributes apply to a new file (and CREATE_ALWAYS's replacement), as on Windows and in
-/// Wine (dlls/kernelbase/file.c CreateFileW passes them to NtCreateFile, which sets them on
-/// creation). The others (hidden, system, archive) aren't kept.
+/// create_file, keeping FILE_ATTRIBUTE_READONLY (see wide.rs READ_ONLY):
+/// - a file it creates, or CREATE_ALWAYS replaces, is read-only exactly when `attrs` has
+///   FILE_ATTRIBUTE_READONLY (Wine: dlls/kernelbase/file.c CreateFileW passes the attributes
+///   to NtCreateFile, which sets them on creation); the others (hidden, system) aren't kept;
+/// - an existing read-only file doesn't open for writing and isn't truncated or replaced:
+///   ERROR_ACCESS_DENIED (kernel32 tests file.c test_file_readonly_access 6319-6324), except
+///   that CREATE_NEW reports the collision first, ERROR_FILE_EXISTS.
+/// While no file is read-only and `attrs` doesn't ask for it, this is create_file itself (whose
+/// missing-file fast path a program retrying a missing file every frame relies on).
 pub(super) fn create_file_with_attributes(
     name: &str,
     access: u32,
@@ -461,11 +469,14 @@ pub(super) fn create_file_with_attributes(
     const FILE_ATTRIBUTE_READONLY: u32 = 1;
     // GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA.
     const WRITE_ACCESS: u32 = 0x4000_0000 | 0x1000_0000 | 2 | 4;
+    let read_only = attrs & FILE_ATTRIBUTE_READONLY != 0;
+    if !read_only && !super::wide::any_read_only() {
+        return create_file(name, access, disposition);
+    }
     let path = resolve_path(name);
-    // A read-only file doesn't open for writing, and isn't truncated or replaced:
-    // ERROR_ACCESS_DENIED (kernel32 tests file.c test_file_readonly_access 6319-6324).
-    if super::wide::read_only_attr(&path) != 0
-        && host::fs::exists(&path)
+    let marked = super::wide::read_only_attr(&path) != 0;
+    if marked
+        && !matches!(disposition, CreationDisposition::CREATE_NEW)
         && (access & WRITE_ACCESS != 0
             || matches!(
                 disposition,
@@ -475,12 +486,11 @@ pub(super) fn create_file_with_attributes(
         super::set_last_error(5); // ERROR_ACCESS_DENIED
         return crate::HANDLE::invalid();
     }
-    let read_only = attrs & FILE_ATTRIBUTE_READONLY != 0;
-    let existed = read_only && host::fs::exists(&path);
+    let existed = host::fs::exists(&path);
     let replaces = matches!(disposition, CreationDisposition::CREATE_ALWAYS);
     let h = create_file(name, access, disposition);
-    if read_only && !h.is_invalid() && (!existed || replaces) {
-        super::wide::set_read_only(&path, true);
+    if !h.is_invalid() && (!existed || replaces) {
+        super::wide::set_read_only(&path, read_only);
     }
     h
 }

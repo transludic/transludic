@@ -338,7 +338,7 @@ pub fn _unlink(ctx: &mut Context, path: u32) -> i32 {
         if host::fs::is_dir(p) {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         } else {
-            host::fs::remove_file(p)
+            kernel32::delete_file(p)
         }
     })
 }
@@ -350,7 +350,7 @@ pub fn _wunlink(ctx: &mut Context, path: u32) -> i32 {
         if host::fs::is_dir(p) {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         } else {
-            host::fs::remove_file(p)
+            kernel32::delete_file(p)
         }
     })
 }
