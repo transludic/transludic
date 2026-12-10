@@ -622,6 +622,11 @@ impl Gl {
         if self.pending.is_empty() {
             return;
         }
+        if !self.legacy.rasterizes() {
+            // GL_SELECT / GL_FEEDBACK: no fragments (GL 1.1 5.2, 5.3).
+            self.pending.clear();
+            return;
+        }
         let mut mvp = self.matrices.mvp();
         if self.flip_depth {
             for i in [2, 6, 10, 14] {
@@ -1692,6 +1697,8 @@ const MAX_ATTRIB_STACK_DEPTH: usize = 16;
 /// attribute column of tables 6.5-6.27).
 #[derive(Clone)]
 struct Saved {
+    /// legacy.rs's state, its groups put back by Legacy::restore_groups.
+    legacy: Box<super::legacy::Legacy>,
     fog: Fog,
     texturing: bool,
     bound: u32,
@@ -1753,6 +1760,7 @@ fn cap_group(cap: u32) -> u32 {
 impl Gl {
     fn save(&self) -> Saved {
         Saved {
+            legacy: self.legacy.clone(),
             fog: self.fog,
             texturing: self.texturing,
             bound: self.bound,
@@ -1782,6 +1790,7 @@ impl Gl {
         use bits::*;
         let all = mask == !0;
         let on = |b: u32| all || mask & b != 0;
+        self.legacy.restore_groups(mask, &s.legacy);
         let d = &mut self.shadow;
         if on(CURRENT) {
             (self.color, self.tc, self.normal, self.index, self.edge) =
@@ -2168,6 +2177,11 @@ pub fn apply_snapshot(mask: u32, s: Snapshot) {
 /// The current context's lighting state (lighting.rs).
 pub fn lighting<R: Default>(f: impl FnOnce(&mut super::lighting::Lighting) -> R) -> R {
     with(|g| f(&mut g.shadow.lighting))
+}
+
+/// Draw what's batched (glRenderMode, legacy.rs: before the mode changes).
+pub fn flush_batch() {
+    change(|g| g.flush());
 }
 
 /// The current context's legacy.rs state.

@@ -563,3 +563,105 @@ fn tex_image_1d_tex_parameteriv_line_stipple() {
         assert_eq!(err(ctx), GL_NO_ERROR);
     });
 }
+
+/// Review round 1 of top20gl1 (issue-free: found before merge): the attribute stack carries
+/// legacy.rs's state, GL_SELECT draws nothing, and guest values can't overflow the map and
+/// glTexImage1D arithmetic.
+mod review1 {
+    use super::*;
+
+    /// 6.1.12 / table 6.11: GL_LINE_STIPPLE_PATTERN and _REPEAT are LINE_BIT state;
+    /// table 6.12: the clip planes are TRANSFORM_BIT state; table 6.25 (GL_MAP*, grids) EVAL_BIT.
+    #[test]
+    fn push_pop_attrib_restores_legacy_state() {
+        run(concat!(module_path!(), "::push_pop_attrib_restores_legacy_state"), |ctx| {
+            const LINE_BIT: u32 = 0x4;
+            const TRANSFORM_BIT: u32 = 0x1000;
+            const PATTERN: u32 = 0x0b25;
+            const REPEAT: u32 = 0x0b26;
+            const CLIP_PLANE0: u32 = 0x3000;
+            glLineStipple(ctx, 3, 0xf0f0);
+            glPushAttrib(ctx, LINE_BIT);
+            glLineStipple(ctx, 1, 0x00ff);
+            assert_eq!(ints(ctx, PATTERN, 1), [0x00ff]);
+            glPopAttrib(ctx);
+            assert_eq!(ints(ctx, PATTERN, 1), [0xf0f0]);
+            assert_eq!(ints(ctx, REPEAT, 1), [3]);
+            // A group not pushed isn't restored.
+            glPushAttrib(ctx, TRANSFORM_BIT);
+            glLineStipple(ctx, 2, 0x1234);
+            put(ctx, DATA, &[1f64, 0., 0., 0.]);
+            glClipPlane(ctx, CLIP_PLANE0, DATA);
+            glPopAttrib(ctx);
+            assert_eq!(ints(ctx, PATTERN, 1), [0x1234]);
+            glGetClipPlane(ctx, CLIP_PLANE0, SCRATCH);
+            assert_eq!(doubles(ctx, SCRATCH, 4), [0., 0., 0., 0.]);
+            assert_eq!(err(ctx), GL_NO_ERROR);
+        });
+    }
+
+    /// 5.2: in selection mode "no fragments are rendered into the framebuffer".
+    #[test]
+    fn select_mode_draws_nothing() {
+        run(concat!(module_path!(), "::select_mode_draws_nothing"), |ctx| {
+            const GL_RENDER: u32 = 0x1c00;
+            const GL_SELECT: u32 = 0x1c02;
+            clear_black(ctx);
+            glSelectBuffer(ctx, 64, SCRATCH + 0x100);
+            glRenderMode(ctx, GL_SELECT);
+            glColor3f(ctx, 1., 1., 1.);
+            glBegin(ctx, GL_QUADS);
+            for (x, y) in [(-1f32, -1f32), (1., -1.), (1., 1.), (-1., 1.)] {
+                glVertex2f(ctx, x, y);
+            }
+            glEnd(ctx);
+            assert_eq!(center(), [0, 0, 0, 255], "nothing drawn in GL_SELECT");
+            glRenderMode(ctx, GL_RENDER);
+            glBegin(ctx, GL_QUADS);
+            for (x, y) in [(-1f32, -1f32), (1., -1.), (1., 1.), (-1., 1.)] {
+                glVertex2f(ctx, x, y);
+            }
+            glEnd(ctx);
+            assert_eq!(center(), [255, 255, 255, 255], "GL_RENDER draws again");
+        });
+    }
+
+    /// Guest strides and borders at the i32 extremes: errors or reads, never an overflow panic.
+    #[test]
+    fn extreme_strides_and_borders_do_not_overflow() {
+        run(concat!(module_path!(), "::extreme_strides_and_borders_do_not_overflow"), |ctx| {
+            const GL_MAP2_VERTEX_3: u32 = 0x0db7;
+            const GL_TEXTURE_1D: u32 = 0x0de0;
+            const GL_RGBA: u32 = 0x1908;
+            const GL_UNSIGNED_BYTE: u32 = 0x1401;
+            glMap2f(ctx, GL_MAP2_VERTEX_3, 0., 1., i32::MAX, 8, 0., 1., i32::MAX, 8, DATA);
+            assert_eq!(err(ctx), GL_NO_ERROR);
+            glTexImage1D(ctx, GL_TEXTURE_1D, 0, GL_RGBA as i32, 4, i32::MAX, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+            assert_eq!(err(ctx), GL_INVALID_VALUE);
+        });
+    }
+
+    /// On the compatibility front (gl/), glTexGeniv reaches its texgen state as glTexGeni,
+    /// glTexGenf and glTexGenfv do (it forwarded before legacy.rs; review round 1).
+    #[test]
+    fn tex_gen_iv_forwards_to_the_compat_front() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::tex_gen_iv_forwards_to_the_compat_front"),
+            || {
+                const GL_S: u32 = 0x2000;
+                const GL_TEXTURE_GEN_MODE: u32 = 0x2500;
+                const GL_SPHERE_MAP: i32 = 0x2402;
+                let mut ctx = crate::test_util::context();
+                crate::gl::create(64, 64);
+                crate::gl::make_current(true);
+                assert!(crate::gl::active());
+                ctx.memory.write::<i32>(SCRATCH, GL_SPHERE_MAP);
+                glTexGeniv(&mut ctx, GL_S, GL_TEXTURE_GEN_MODE, SCRATCH);
+                assert_eq!(
+                    crate::gl::with(|f| f.st.units[0].texgen[0].mode),
+                    Some(GL_SPHERE_MAP as u32)
+                );
+            },
+        );
+    }
+}

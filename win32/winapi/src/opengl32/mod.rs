@@ -1120,7 +1120,8 @@ pub fn glTexImage1D(
     if target != 0x0de0 && target != 0x8063 {
         return list::error(list::GL_INVALID_ENUM);
     }
-    let inner = width.wrapping_sub(2 * border);
+    // (The border is checked before it's doubled.)
+    let inner = width.wrapping_sub(border.wrapping_mul(2));
     if level < 0 || !(0..=1).contains(&border) || inner < 0 || (inner as u32).count_ones() > 1 {
         return list::error(list::GL_INVALID_VALUE);
     }

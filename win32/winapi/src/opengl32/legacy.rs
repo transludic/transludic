@@ -103,6 +103,7 @@ struct TexGen {
 }
 
 /// One context's legacy state, with the GL 1.1 initial values.
+#[derive(Clone)]
 pub struct Legacy {
     accum_clear: [f32; 4],
     index_clear: f32,
@@ -125,6 +126,58 @@ pub struct Legacy {
     index_array: (u32, i32, u32),
     /// glLineStipple: factor, pattern.
     line_stipple: (i32, u16),
+}
+
+impl Legacy {
+    /// Whether primitives reach the framebuffer: GL_SELECT and GL_FEEDBACK produce no
+    /// fragments (GL 1.1 5.2, 5.3).
+    pub(super) fn rasterizes(&self) -> bool {
+        self.render_mode == GL_RENDER
+    }
+
+    /// glPopAttrib / wglCopyContext: the groups in `mask` from `s` (GL 1.1 6.1.12 and tables
+    /// 6.5-6.23: line stipple in LINE_BIT, the stipple in POLYGON_STIPPLE_BIT, clip planes in
+    /// TRANSFORM_BIT, texgen in TEXTURE_BIT, maps and grids in EVAL_BIT, pixel transfer and
+    /// maps in PIXEL_MODE_BIT, the accumulation clear in ACCUM_BUFFER_BIT, the index clear
+    /// and mask in COLOR_BUFFER_BIT).
+    pub(super) fn restore_groups(&mut self, mask: u32, s: &Legacy) {
+        const LINE: u32 = 0x4;
+        const POLYGON_STIPPLE: u32 = 0x10;
+        const PIXEL_MODE: u32 = 0x20;
+        const ACCUM_BUFFER: u32 = 0x200;
+        const TRANSFORM: u32 = 0x1000;
+        const COLOR_BUFFER: u32 = 0x4000;
+        const EVAL: u32 = 0x10000;
+        const TEXTURE: u32 = 0x40000;
+        let on = |b: u32| mask & b != 0;
+        if on(LINE) {
+            self.line_stipple = s.line_stipple;
+        }
+        if on(POLYGON_STIPPLE) {
+            self.stipple = s.stipple;
+        }
+        if on(PIXEL_MODE) {
+            self.transfer = s.transfer;
+            self.pixel_maps = s.pixel_maps.clone();
+        }
+        if on(ACCUM_BUFFER) {
+            self.accum_clear = s.accum_clear;
+        }
+        if on(TRANSFORM) {
+            self.clip = s.clip;
+        }
+        if on(COLOR_BUFFER) {
+            (self.index_clear, self.index_mask) = (s.index_clear, s.index_mask);
+        }
+        if on(EVAL) {
+            self.maps1 = s.maps1.clone();
+            self.maps2 = s.maps2.clone();
+            (self.grid1, self.grid2) = (s.grid1, s.grid2);
+        }
+        if on(TEXTURE) {
+            self.texgen = s.texgen;
+        }
+    }
 }
 
 impl Default for Legacy {
@@ -699,6 +752,11 @@ pub fn glTexGenfv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
 
 #[win32_derive::dllexport]
 pub fn glTexGeniv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
+    if crate::gl::active() {
+        // compat:
+        crate::gl::exports::glTexGeniv(ctx, coord as _, pname as _, params as _);
+        return;
+    }
     if other_front("glTexGeniv") {
         return;
     }
@@ -846,9 +904,10 @@ fn read_map_points(
     let mut pts = Vec::with_capacity((uorder * vo * k) as usize);
     for j in 0..vo {
         for i in 0..uorder {
-            let at = (i * ustride + j * vstride) as u32;
+            // (Guest strides: wrapping, as the guest's own pointer arithmetic would.)
+            let at = i.wrapping_mul(ustride).wrapping_add(j.wrapping_mul(vstride)) as u32;
             for c in 0..k as u32 {
-                let a = points.wrapping_add((at + c).wrapping_mul(size));
+                let a = points.wrapping_add(at.wrapping_add(c).wrapping_mul(size));
                 pts.push(if double {
                     ctx.memory.read::<f64>(a) as f32
                 } else {
@@ -1342,6 +1401,8 @@ pub fn glRenderMode(_ctx: &mut Context, mode: u32) -> u32 {
         }
         None => return 0,
     }
+    // What was batched in the old mode is drawn (or dropped) under it.
+    front::flush_batch();
     with(|l| {
         if l.render_mode == GL_SELECT {
             l.names.clear();
@@ -1584,11 +1645,12 @@ pub fn glInterleavedArrays(ctx: &mut Context, format: u32, stride: i32, ptr: u32
 /// main/texobj.c _mesa_AreTexturesResident).
 #[win32_derive::dllexport]
 pub fn glAreTexturesResident(ctx: &mut Context, n: i32, textures: u32, _residences: u32) -> u32 {
-    if crate::gl::active() {
-        // compat:
+    if crate::gl::active() || crate::opengl32_core::active() {
+        // The compat and core fronts: as before legacy.rs (main forwarded both to gl/), GL_TRUE
+        // with residences untouched (GL_FALSE would say they were written).
         return crate::gl::exports::glAreTexturesResident(ctx, n as u32, textures, _residences);
     }
-    if other_front("glAreTexturesResident") || !list::outside_begin_end() {
+    if !list::outside_begin_end() {
         return 0;
     }
     if n < 0 {
