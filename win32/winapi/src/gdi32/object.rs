@@ -125,13 +125,35 @@ pub(crate) fn bitmap_object(
     put(&mut v, bitmap.height);
     v.extend_from_slice(&1u16.to_le_bytes());
     v.extend_from_slice(&(bpp as u16).to_le_bytes());
-    let bitfields = bpp == 16 && bitmap.masks != crate::bitmap_format::MASKS_555;
+    // A DirectDraw surface's DC: every 16-bit format is BI_BITFIELDS with its masks (Wine:
+    // dlls/win32u/dib.c NtGdiDdDDICreateDCFromMemory's format table, X1R5G5B5 included;
+    // ddraw1.c test_getdc:11660). A CreateDIBSection one: only masks other than 5-5-5.
+    let bitfields = bpp == 16
+        && (bitmap.foreign_bits || bitmap.masks != crate::bitmap_format::MASKS_555);
     put(&mut v, if bitfields { 3 } else { 0 }); // biCompression: BI_BITFIELDS or BI_RGB
-    put(&mut v, stride.saturating_mul(bitmap.height)); // biSizeImage
+    // biSizeImage: a DirectDraw surface's DC (bits it doesn't own) reports 0, as Wine's
+    // ddraw7.c test_getdc (14369) has it; a CreateDIBSection one its bits' size.
+    put(
+        &mut v,
+        if bitmap.foreign_bits {
+            0
+        } else {
+            stride.saturating_mul(bitmap.height)
+        },
+    );
     put(&mut v, 0);
     put(&mut v, 0);
     put(&mut v, bitmap.palette.len() as u32); // biClrUsed
-    put(&mut v, 0);
+    // biClrImportant: a DirectDraw surface's DC has its palette's size there too (Wine:
+    // NtGdiDdDDICreateDCFromMemory, 256 for P8; 0 for the formats test_getdc checks).
+    put(
+        &mut v,
+        if bitmap.foreign_bits {
+            bitmap.palette.len() as u32
+        } else {
+            0
+        },
+    );
     for m in if bitfields { bitmap.masks } else { [0; 3] } {
         put(&mut v, m);
     }
@@ -218,7 +240,9 @@ pub(crate) fn default_bitmap() -> HGDIOBJ {
             pixels: 0,
             bgrx: false,
             masks: crate::bitmap_format::MASKS_555,
+            bitfields: false,
             dib: false,
+            foreign_bits: false,
         };
         let h = gdi32::lock().new_bitmap_handle(bitmap).0;
         stock().insert(h.to_raw());
@@ -264,7 +288,7 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
         return true;
     }
     let dib_bits = match state.objects.remove(ho) {
-        Some(Object::Bitmap(b)) if b.dib && b.pixels != 0 => Some(b.pixels),
+        Some(Object::Bitmap(b)) if b.dib && !b.foreign_bits && b.pixels != 0 => Some(b.pixels),
         _ => None,
     };
     drop(state);
