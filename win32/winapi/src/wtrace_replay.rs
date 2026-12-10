@@ -269,6 +269,7 @@ fn ret_value(
         "u16" => format!("{}", eax & 0xffff),
         "u8" => format!("{}", eax & 0xff),
         "nz" => format!("{}", (eax != 0) as u32),
+        "hfile" => format!("{}", (eax != 0xffff_ffff) as u32),
         "sign" => format!("{}", (eax as i32).signum()),
         "i64" => format!("{}", (edx as u64) << 32 | eax as u64),
         "f64" => format!("\"{:016x}\"", st0.unwrap_or(0)),
@@ -319,7 +320,7 @@ fn read_str(ctx: &Context, mut p: u32, wide: bool) -> String {
 }
 
 /// One fixture call against our builtin: the differences from Wine's answer (empty: same).
-fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn) -> Vec<String> {
+fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn, seq: &mut SeqState) -> Vec<String> {
     let mut diffs = vec![];
     let wine = call.get("wine");
     if !wine.get("fault").is_null() {
@@ -335,7 +336,20 @@ fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn) -> Vec<String> {
         let v = match sl[0].str() {
             "u" => u32::from_str_radix(sl[1].str(), 16).unwrap_or(0),
             "b" => l.base[sl[1].num().unwrap_or(0.0) as usize] + sl[2].num().unwrap_or(0.0) as u32,
+            // A sequence's handles: call i's result, or the dword call i left in its buffer b.
+            "r" => seq
+                .res
+                .get(sl[1].num().unwrap_or(-1.0) as usize)
+                .copied()
+                .unwrap_or(0),
+            "o" => seq
+                .outw
+                .get(sl[1].num().unwrap_or(-1.0) as usize)
+                .and_then(|w| w.get(sl[2].num().unwrap_or(-1.0) as usize))
+                .copied()
+                .unwrap_or(0),
             _ => match sl[1].str() {
+                "regroot" => seq.root,
                 "heap" => crate::kernel32::lock().process_heap.addr,
                 "curproc" => 0xffff_ffff,
                 "curthread" => 0xffff_fffe,
@@ -370,6 +384,14 @@ fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn) -> Vec<String> {
         None
     };
     let (eax, edx) = (ctx.cpu.regs.eax, ctx.cpu.regs.edx);
+    seq.res.push(eax);
+    seq.outw.push(
+        l.base
+            .iter()
+            .zip(&l.size)
+            .map(|(&b, &n)| if n >= 4 { ctx.memory.read::<u32>(b) } else { 0 })
+            .collect(),
+    );
     let popped = ctx.cpu.regs.esp.wrapping_sub(esp0).wrapping_sub(4) as i64;
     let got = ret_value(ctx, kind, eax, edx, st0, &l);
     let want = json_ret(wine.get("ret"));
@@ -382,7 +404,8 @@ fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn) -> Vec<String> {
         }
     }
     // Win32 functions' last error; the CRT's (errno is its error channel) isn't compared.
-    if !call.get("fn").str().starts_with("msvcrt!") {
+    // "x": not part of the function's contract (tools/wtrace protos.NOERR), not compared.
+    if !call.get("fn").str().starts_with("msvcrt!") && wine.get("err").str() != "x" {
         let err = crate::kernel32::GetLastError(ctx);
         let got = if err == SENTINEL { None } else { Some(err) };
         let want = wine.get("err").num().map(|n| n as u32);
@@ -399,7 +422,9 @@ fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn) -> Vec<String> {
     if let J::Obj(outs) = wine.get("out") {
         for (k, v) in outs {
             let i: usize = k.parse().unwrap();
-            let got = hex(&ctx.memory[l.base[i]..][..l.size[i] as usize]);
+            let mut bytes = ctx.memory[l.base[i]..][..l.size[i] as usize].to_vec();
+            apply_mask(&mut bytes, call.get("bufs").arr()[i].get("mask").arr());
+            let got = hex(&bytes);
             if got != v.str() {
                 diffs.push(format!("buffer {i}: {got}, Wine {}", v.str()));
             }
@@ -480,10 +505,12 @@ fn make_window(ctx: &mut Context) -> Option<u32> {
 
 /// Scratch for the COM recipes: out pointers, IIDs and descriptors (past the call arena).
 const COM_AT: u32 = 0x7800;
+// provenance-begin: wine-data/fact include/ddraw.h IID_IDirectDraw4, IID_IDirectDraw7 (Microsoft-defined GUIDs)
 const IID_IDIRECTDRAW4: [u8; 16] =
     *b"\x9a\x50\x59\x9c\xbd\x39\xd1\x11\x8c\x4a\x00\xc0\x4f\xd9\x30\xc5";
 const IID_IDIRECTDRAW7: [u8; 16] =
     *b"\xc0\x5e\xe6\x15\x9c\x3b\xd2\x11\xb9\x2f\x00\x60\x97\x97\xea\x5b";
+// provenance-end
 
 /// Call a creator whose last useful argument is an out pointer at COM_AT; the object (HRESULT 0
 /// and a pointer written), pushed on `made` as `iface`.
@@ -766,6 +793,12 @@ fn shape(call: &J) -> String {
                         format!("\"{}\"", init.get(..48).unwrap_or(init))
                     }
                 }
+                "r" => format!("r{}", s[1].num().unwrap_or(-1.0)),
+                "o" => format!(
+                    "o{}.{}",
+                    s[1].num().unwrap_or(-1.0),
+                    s[2].num().unwrap_or(-1.0)
+                ),
                 _ => s[1].str().to_string(),
             }
         })
@@ -814,7 +847,7 @@ fn run_fixture(dll: &str, text: &str) {
         // A panic making the call's objects (a creator that is still todo!) is pending, not a
         // test failure; one in the call itself is caught inside replay().
         let d = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replay(&mut ctx, call, f)
+            replay(&mut ctx, call, f, &mut SeqState::default())
         })) {
             Ok(d) => d,
             Err(_) => vec![format!("{SKIP}setting it up panicked")],
@@ -849,6 +882,213 @@ fn run_fixture(dll: &str, text: &str) {
 /// after it for diagnosis) can be an address that moves when unrelated code changes.
 fn compared(d: &str) -> &str {
     d.split_once(" (eax ").map_or(d, |(head, _)| head)
+}
+
+// provenance: clean (SeqState, the sequence setup and replay below: wtrace's own harness; no Wine source read)
+/// What a sequence's calls left for the later ones: each call's result and the first dword of
+/// each of its buffers (an out handle), and the fresh registry key standing for the roots.
+#[derive(Default)]
+struct SeqState {
+    res: Vec<u32>,
+    outw: Vec<Vec<u32>>,
+    root: u32,
+}
+
+/// Byte i of every setup file, and setup values' data (tools/wtrace/seqs.py file_byte and
+/// value_data, tools/wtrace/c/oracle.c).
+fn file_byte(i: usize) -> u8 {
+    ((i * 7 + 3) & 0xff) as u8
+}
+
+fn value_data(ty: u32, size: usize) -> Vec<u8> {
+    (0..size)
+        .map(|i| match ty {
+            1 | 2 if i + 1 == size => 0,
+            1 | 2 => 0x61 + (i % 26) as u8,
+            _ => ((i * 13 + 5) & 0xff) as u8,
+        })
+        .collect()
+}
+
+/// Write a NUL-terminated string into guest memory at `at`; its address.
+fn guest_str(ctx: &mut Context, at: u32, s: &str) -> u32 {
+    for (k, b) in s.bytes().chain([0]).enumerate() {
+        ctx.memory.write::<u8>(at + k as u32, b);
+    }
+    at
+}
+
+/// A sequence's setup, as the oracle driver makes it: files in a fresh current directory and keys
+/// and values under a fresh HKCU\Software\wtrace\s<n> (made through our own advapi32, as the
+/// driver makes Wine's through Wine's). None: something couldn't be made (the sequence is pending).
+fn seq_setup(ctx: &mut Context, n: usize, setup: &J, base: &std::path::Path) -> Option<u32> {
+    let dir = base.join(format!("s{n}"));
+    std::fs::create_dir_all(&dir).ok()?;
+    host::fs::set_current_dir(&dir).ok()?;
+    for f in setup.get("files").arr() {
+        let path = dir.join(f.get("name").str());
+        if matches!(f.get("dir"), J::Bool(true)) {
+            std::fs::create_dir_all(&path).ok()?;
+        } else {
+            let size = f.get("size").num()? as usize;
+            std::fs::write(&path, (0..size).map(file_byte).collect::<Vec<u8>>()).ok()?;
+        }
+    }
+    const KEY_ALL_ACCESS: u32 = 0xf003f;
+    let out = 0x7000;
+    let sub = guest_str(ctx, 0x6000, &format!("Software\\wtrace\\s{n}"));
+    let r = call_builtin(
+        ctx,
+        "advapi32!RegCreateKeyExA",
+        &[0x8000_0001, sub, 0, 0, 0, KEY_ALL_ACCESS, 0, out, 0],
+    )?;
+    if r != 0 {
+        return None;
+    }
+    let root = ctx.memory.read::<u32>(out);
+    let make_key = |ctx: &mut Context, path: &str| -> Option<u32> {
+        let p = guest_str(ctx, 0x6000, path);
+        let r = call_builtin(
+            ctx,
+            "advapi32!RegCreateKeyExA",
+            &[root, p, 0, 0, 0, KEY_ALL_ACCESS, 0, out, 0],
+        )?;
+        (r == 0).then(|| ctx.memory.read::<u32>(out))
+    };
+    for k in setup.get("keys").arr() {
+        make_key(ctx, k.str())?;
+    }
+    for v in setup.get("values").arr() {
+        let key = make_key(ctx, v.get("key").str())?;
+        let name = guest_str(ctx, 0x6000, v.get("name").str());
+        let ty = v.get("type").num()? as u32;
+        let data = value_data(ty, v.get("size").num()? as usize);
+        for (k, &b) in data.iter().enumerate() {
+            ctx.memory.write::<u8>(0x3000 + k as u32, b);
+        }
+        let r = call_builtin(
+            ctx,
+            "advapi32!RegSetValueExA",
+            &[key, name, 0, ty, 0x3000, data.len() as u32],
+        )?;
+        if r != 0 {
+            return None;
+        }
+    }
+    Some(root)
+}
+
+/// The file/registry sequences (tests/wtrace/seq_<dll>.json): each one's setup, then its calls in
+/// order, every call compared with Wine's answer. A sequence with a call we don't implement, or
+/// whose setup can't be made, is pending; one whose call faulted on Wine or couldn't run here
+/// stops there (the later calls depend on it).
+fn run_seq_fixture(dll: &str, text: &str) {
+    let doc = parse_json(text);
+    let mut ctx = context();
+    crate::kernel32::init_state(0x40_0000, 0..0);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+    let base = std::env::temp_dir().join(format!("theseus-wtrace-seq-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let tag = format!("seq:{dll}");
+    let mut ran_calls: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut all_calls = std::collections::BTreeSet::new();
+    let mut pending = std::collections::BTreeSet::new();
+    let (mut ran, mut seqs) = (0, 0);
+    for (n, unit) in doc.get("calls").arr().iter().enumerate() {
+        let calls = unit.get("calls").arr();
+        let keys: Vec<String> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| seq_call_key(unit, c, i))
+            .collect();
+        all_calls.extend(keys.iter().cloned());
+        if let Some(c) = calls.iter().find(|c| builtin(c.get("fn").str()).is_none()) {
+            pending.insert(c.get("fn").str().to_string());
+            continue;
+        }
+        let Some(root) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            seq_setup(&mut ctx, n, unit.get("setup"), &base)
+        }))
+        .ok()
+        .flatten() else {
+            pending.insert(format!("sequence {n} (its setup can't be made)"));
+            continue;
+        };
+        seqs += 1;
+        let mut st = SeqState {
+            root,
+            ..Default::default()
+        };
+        for (i, call) in calls.iter().enumerate() {
+            let f = builtin(call.get("fn").str()).expect("checked above");
+            ran += 1;
+            let d = replay(&mut ctx, call, f, &mut st);
+            let stop = st.res.len() != i + 1;
+            ran_calls
+                .entry(keys[i].clone())
+                .or_default()
+                .extend(d.iter().map(|d| compared(d).to_string()));
+            if stop {
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    let v = judge(KNOWN, &tag, &ran_calls, &all_calls);
+    println!(
+        "wtrace {tag}: {seqs} sequences, {ran} calls replayed, {} differences from Wine ({} known), pending: {:?}",
+        v.differences, v.known, pending
+    );
+    report_stale(&v.stale);
+    let mut msg = String::new();
+    for (key, d) in &v.unexpected {
+        msg += &format!(
+            "{key} differs from Wine ({}): {d}\n  (once filed, known.txt line: <issue>\t{key}\t{d})\n",
+            doc.get("oracle").str()
+        );
+    }
+    assert!(msg.is_empty(), "{msg}");
+}
+
+/// A sequence call's identity in known.txt: "seq:" + its shape, a hash of the whole sequence
+/// (setup and calls) and its index in it.
+fn seq_call_key(unit: &J, call: &J, i: usize) -> String {
+    let mut s = String::new();
+    canon(unit.get("setup"), &mut s);
+    for c in unit.get("calls").arr() {
+        canon(c.get("fn"), &mut s);
+        canon(c.get("bufs"), &mut s);
+        canon(c.get("slots"), &mut s);
+    }
+    let h = s.bytes().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ b as u32).wrapping_mul(0x0100_0193)
+    });
+    format!("seq:{}#{h:08x}.{i}", shape(call))
+}
+
+/// Zero the bytes that differ between runs or host filesystems, not implementations (times, 8.3
+/// names, a directory's size: tools/wtrace protos.MASKS), as tools/wtrace apply_mask zeroed Wine's.
+/// [off, n] always; [off, n, at, bits] only when the dword at `at` of this buffer has one of `bits`.
+fn apply_mask(bytes: &mut [u8], masks: &[J]) {
+    for m in masks {
+        let m: Vec<usize> = m
+            .arr()
+            .iter()
+            .map(|x| x.num().unwrap_or(0.0) as usize)
+            .collect();
+        let (off, n) = (m[0], m[1]);
+        if let [_, _, at, bits] = m[..] {
+            let word = bytes
+                .get(at..at + 4)
+                .map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+            if word & bits as u32 == 0 {
+                continue;
+            }
+        }
+        for b in bytes.iter_mut().skip(off).take(n) {
+            *b = 0;
+        }
+    }
 }
 
 /// A call's identity in known.txt: its shape (readable) and a hash of its exact function,
@@ -1179,6 +1419,27 @@ mod known_tests {
     }
 
     #[test]
+    fn directory_size_is_masked_a_files_is_kept() {
+        let masks = parse_json("[[4, 24], [28, 8, 0, 16]]");
+        let find_data = |attrs: u32, size: u32| {
+            // dwFileAttributes at 0, nFileSizeLow at 32, the rest 0xcc.
+            let mut b = attrs.to_le_bytes().to_vec();
+            b.extend([0xccu8; 28]);
+            b.extend(size.to_le_bytes());
+            b.extend([0xccu8; 28]);
+            b
+        };
+        let mut dir = find_data(0x10, 0x1000);
+        apply_mask(&mut dir, masks.arr());
+        assert_eq!(&dir[28..36], &[0; 8]);
+        assert_eq!(&dir[4..28], &[0; 24]);
+        let mut file = find_data(0x20, 0x1234);
+        apply_mask(&mut file, masks.arr());
+        assert_eq!(u32::from_le_bytes(file[32..36].try_into().unwrap()), 0x1234);
+        assert_eq!(&file[28..32], &[0xcc; 4]);
+    }
+
+    #[test]
     fn call_key_tells_same_shorthand_apart() {
         let a = parse_json(
             r#"{"fn":"kernel32!F","bufs":[{"size":4,"init":"00000000"}],"slots":[["b",0,0]]}"#,
@@ -1190,4 +1451,51 @@ mod known_tests {
         assert_eq!(call_key(&a), call_key(&a.clone()));
         assert!(call_key(&a).starts_with("kernel32!F("));
     }
+}
+
+#[test]
+fn seq_kernel32() {
+    replay_test_with(concat!(module_path!(), "::seq_kernel32"), || {
+        run_seq_fixture(
+            "kernel32",
+            include_str!("../tests/wtrace/seq_kernel32.json"),
+        )
+    });
+}
+
+#[test]
+fn seq_advapi32() {
+    replay_test_with(concat!(module_path!(), "::seq_advapi32"), || {
+        run_seq_fixture(
+            "advapi32",
+            include_str!("../tests/wtrace/seq_advapi32.json"),
+        )
+    });
+}
+
+#[test]
+fn winmm() {
+    replay_test(
+        concat!(module_path!(), "::winmm"),
+        "winmm",
+        include_str!("../tests/wtrace/winmm.json"),
+    );
+}
+
+#[test]
+fn d3dx9_33() {
+    replay_test(
+        concat!(module_path!(), "::d3dx9_33"),
+        "d3dx9_33",
+        include_str!("../tests/wtrace/d3dx9_33.json"),
+    );
+}
+
+#[test]
+fn msvcr71() {
+    replay_test(
+        concat!(module_path!(), "::msvcr71"),
+        "msvcr71",
+        include_str!("../tests/wtrace/msvcr71.json"),
+    );
 }

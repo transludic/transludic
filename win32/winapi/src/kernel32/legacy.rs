@@ -2,6 +2,7 @@
 //! (Prey's engine, whose id Tech 4 tools link MFC statically): local and global memory sizes
 //! and reallocation, global atoms, private profile strings (no .ini files: the defaults), the
 //! console the engine opens for its log, process quotas, and a few string helpers.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -69,9 +70,12 @@ fn index_of(atom: u16) -> Option<usize> {
     atom.checked_sub(0xc000).map(usize::from)
 }
 
-/// An integral atom: a pointer with a zero high word (MAKEINTATOM) is one, 0 with
-/// ERROR_INVALID_PARAMETER from 0xC000 on; a string "#<decimal>" is one too (below 0xC000).
-/// None: a string atom's name.
+/// An integral atom. Wine: dlls/kernel32/atom.c check_integral_atom: a pointer with a zero
+/// high word (MAKEINTATOM) is one, 0 with ERROR_INVALID_PARAMETER from 0xC000 on. Then
+/// dlls/ntdll/unix/sync.c is_integral_atom (NtAddAtom/NtFindAtom): a name that is '#' and
+/// nothing but one or more decimal digits is one, the number taken mod 0x10000 (RTL_ATOM
+/// arithmetic: "#70000" is 4464); 0 or 0xC000 and up is ERROR_INVALID_PARAMETER ("#0",
+/// "#49152"). Anything else ("#", "#+5", "#12a") is a string atom's name: None.
 fn int_atom(ctx: &Context, p: u32) -> Option<u16> {
     if p >> 16 == 0 {
         if p >= 0xc000 {
@@ -81,9 +85,19 @@ fn int_atom(ctx: &Context, p: u32) -> Option<u16> {
         return Some(p as u16);
     }
     let s = ctx.memory.read_str(p);
-    s.strip_prefix('#')
-        .and_then(|n| n.parse::<u16>().ok())
-        .filter(|&n| n < 0xc000)
+    let digits = s.strip_prefix('#')?;
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let atom = digits.bytes().fold(0u16, |a, c| {
+        a.wrapping_mul(10)
+            .wrapping_add(u16::from(c.wrapping_sub(b'0')))
+    });
+    if atom == 0 || atom >= 0xc000 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return Some(0);
+    }
+    Some(atom)
 }
 
 /// The longest atom name (MAX_ATOM_LEN).
@@ -153,6 +167,11 @@ pub fn GlobalFindAtomA(ctx: &mut Context, lpString: u32) -> u16 {
         return a;
     }
     let s = ctx.memory.read_str(lpString);
+    // Wine: an empty name converts to no characters: ERROR_INVALID_PARAMETER.
+    if s.is_empty() {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
     let found = atoms()
         .names
         .iter()
@@ -284,33 +303,6 @@ pub fn SetProcessAffinityMask(
 
 // ---- Strings and locales.
 
-/// lstrcmpA: case-sensitive, as -1, 0 or 1 (byte order; the word sort of CompareString is not
-/// modelled).
-#[win32_derive::dllexport]
-pub fn lstrcmpA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i32 {
-    let a = ctx.memory.read_cstr(lpString1.addr);
-    let b = ctx.memory.read_cstr(lpString2.addr);
-    a.cmp(&b) as i32
-}
-
-// Wine: dlls/kernelbase/string.c lstrcmpW (CompareStringW in the thread's locale; here an
-// ordinal compare: faked)
-#[win32_derive::dllexport]
-pub fn lstrcmpW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> i32 {
-    crate::faked::faked!(
-        "kernel32",
-        "lstrcmpW: an ordinal compare, not CompareStringW's word sort"
-    );
-    let read = |p: u32| {
-        (0..0x8000_0000u32)
-            .map_while(|i| p.checked_add(i.wrapping_mul(2)))
-            .map(|a| ctx.memory.read::<u16>(a))
-            .take_while(|&c| c != 0)
-            .collect::<Vec<u16>>()
-    };
-    read(lpString1.addr).cmp(&read(lpString2.addr)) as i32
-}
-
 #[win32_derive::dllexport]
 pub fn GetStringTypeExA(
     ctx: &mut Context,
@@ -323,11 +315,32 @@ pub fn GetStringTypeExA(
     super::GetStringTypeA(ctx, Locale, dwInfoType, lpSrcStr, cchSrc, lpCharType)
 }
 
-/// ConvertDefaultLocale: the neutral and default locales are US English.
+/// ConvertDefaultLocale. Wine: dlls/kernelbase/locale.c ConvertDefaultLocale
+/// (NlsValidateLocale): LOCALE_NEUTRAL, LOCALE_USER_DEFAULT, LOCALE_SYSTEM_DEFAULT,
+/// LOCALE_CUSTOM_DEFAULT and LOCALE_CUSTOM_UNSPECIFIED are the user's (system's) default
+/// locale, US English here, and a neutral language is its default sublanguage (locale.c 4342;
+/// recorded under Wine 12: 0x07 is de-DE's data). Only the carried locales' languages (German,
+/// English) are mapped (locale.rs); other locales are returned as they are.
+// provenance: wine-informed dlls/kernelbase/locale.c ConvertDefaultLocale
 #[win32_derive::dllexport]
 pub fn ConvertDefaultLocale(_ctx: &mut Context, Locale: u32) -> u32 {
     match Locale {
-        0 | 0x400 | 0x800 => 0x409,
+        0 | 0x400 | 0x800 | 0xc00 | 0x1000 => super::locale::LCID_DEFAULT,
+        l if l & 0xfc00 == 0 && l != 0x7f => {
+            match super::locale::carried()
+                .iter()
+                .find(|c| c.lcid & 0x3ff == l)
+            {
+                Some(c) => c.lcid,
+                None => {
+                    crate::faked::faked!(
+                        "kernel32",
+                        "ConvertDefaultLocale: a neutral language other than English and German isn't mapped to its default sublanguage"
+                    );
+                    l
+                }
+            }
+        }
         l => l,
     }
 }
@@ -395,6 +408,18 @@ mod edge_tests {
                 assert_eq!(GlobalDeleteAtom(&mut ctx, atom), atom);
             }
             assert_eq!(GlobalDeleteAtom(&mut ctx, 0xbfff), 0);
+            // provenance: clean (Wine 12.0-rc1 run, deusex-web tools/wine_oracle/kernel32_oracle.c)
+            // A string atom added twice takes two deletes, each answering 0 (Wine 12.0-rc1:
+            // deusex-web tools/wine_oracle/kernel32_oracle.c). Found by: mutation.
+            put(&mut ctx, b"Twice\0");
+            let t = GlobalAddAtomA(&mut ctx, s);
+            assert_eq!(GlobalAddAtomA(&mut ctx, s), t);
+            assert_eq!(GlobalDeleteAtom(&mut ctx, t), 0);
+            assert_eq!(GlobalFindAtomA(&mut ctx, s), t);
+            assert_eq!(GlobalDeleteAtom(&mut ctx, t), 0);
+            assert_eq!(GlobalFindAtomA(&mut ctx, s), 0);
+            assert_eq!(GlobalDeleteAtom(&mut ctx, t), t);
+            assert_eq!(GlobalDeleteAtom(&mut ctx, 0x1234), 0);
             for (buf, size) in [(0x3000, 0), (0x3000, -5), (end - 2, 16), (u32::MAX, 16)] {
                 assert_eq!(
                     GlobalGetAtomNameA(&mut ctx, a, buf, size),
@@ -407,6 +432,37 @@ mod edge_tests {
             assert_eq!(GlobalGetAtomNameA(&mut ctx, a, 0x3000, 4), 3);
             assert_eq!(ctx.memory.read::<[u8; 4]>(0x3000), *b"Abc\0");
             assert_eq!(GlobalGetAtomNameA(&mut ctx, 0xffff, 0x3000, 16), 0);
+            // Wine's is_integral_atom (dlls/ntdll/unix/sync.c): "#<digits>" is integral, its
+            // number taken mod 0x10000; 0 and 0xC000 up are ERROR_INVALID_PARAMETER; "#",
+            // "#+5" and "#12a" are string names. An empty name is ERROR_INVALID_PARAMETER for
+            // GlobalFindAtomA too (atom.c: no characters converted).
+            for (name, want, err) in [
+                (&b"#1234\0"[..], 1234u16, None),
+                (b"#70000\0", 4464, None),
+                (b"#0\0", 0, Some(87)),
+                (b"#49152\0", 0, Some(87)),
+            ] {
+                put(&mut ctx, name);
+                super::super::set_last_error(0xdeadbeef);
+                assert_eq!(GlobalAddAtomA(&mut ctx, s), want, "{name:?}");
+                assert_eq!(GlobalFindAtomA(&mut ctx, s), want, "{name:?}");
+                assert_eq!(
+                    super::super::last_error(),
+                    err.unwrap_or(0xdeadbeef),
+                    "{name:?}"
+                );
+            }
+            for name in [&b"#\0"[..], b"#+5\0", b"#12a\0"] {
+                put(&mut ctx, name);
+                let atom = GlobalAddAtomA(&mut ctx, s);
+                assert!(atom >= 0xc000, "{name:?} is a string atom");
+                assert_eq!(GlobalDeleteAtom(&mut ctx, atom), 0);
+            }
+            put(&mut ctx, b"\0");
+            super::super::set_last_error(0xdeadbeef);
+            assert_eq!(GlobalFindAtomA(&mut ctx, s), 0);
+            assert_eq!(super::super::last_error(), 87);
+
             // A full table: 0x4000 string atoms, then none.
             for i in 1..0x4000 {
                 put(&mut ctx, format!("n{i}\0").as_bytes());
@@ -426,6 +482,6 @@ mod edge_tests {
         assert!(!WriteConsoleA(&mut ctx, 0, end - 4, 100, 0, 0));
         assert!(WriteConsoleA(&mut ctx, 0, 0x2000, 4, 0, 0));
         ctx.memory.write::<u16>(0x2000, 0);
-        let _ = lstrcmpW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2000));
+        let _ = crate::kernel32::lstrcmpW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2000));
     }
 }

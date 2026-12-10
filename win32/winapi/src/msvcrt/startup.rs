@@ -1,4 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// exception_filter is adapted from Wine (dlls/msvcrt/except.c msvcrt_exception_filter,
+// LGPL-2.1-or-later); the rest is Apache-2.0.
 //! Process start and exit, signals, floating-point control, environment, locale.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -304,6 +308,7 @@ pub fn abort(ctx: &mut Context) {
     _exit(ctx, 3);
 }
 
+// provenance: wine-informed dlls/msvcrt/exit.c _assert/_wassert (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// assert() failed: the message, then abort.
 // Wine: dlls/msvcrt/exit.c _assert/_wassert: "Assertion failed: %s, file %s, line %d" on stderr,
 // then abort() (exit code 3). (A GUI program gets a message box first on Windows and Wine;
@@ -415,6 +420,51 @@ pub fn signal(_ctx: &mut Context, sig: i32, handler: u32) -> u32 {
     state().signals.insert(sig, handler).unwrap_or(SIG_DFL)
 }
 
+/// The C runtime's exception filter (Wine: dlls/msvcrt/except.c msvcrt_exception_filter): an
+/// access violation, a floating-point exception or an illegal instruction goes to the
+/// program's SIGSEGV, SIGFPE or SIGILL handler, if it set one (reset to SIG_DFL first; SIGFPE's
+/// gets the _FPE_ code too), and execution continues (EXCEPTION_CONTINUE_EXECUTION, -1);
+/// SIG_IGN continues without a call; otherwise EXCEPTION_CONTINUE_SEARCH (0). (Wine also points
+/// _pxcptinfoptrs at the exception for the handler's duration; not here.)
+// provenance: wine-port dlls/msvcrt/except.c msvcrt_exception_filter (LGPL-2.1-or-later)
+pub(super) fn exception_filter(ctx: &mut Context, ptrs: u32) -> i32 {
+    const CONTINUE_SEARCH: i32 = 0;
+    const CONTINUE_EXECUTION: i32 = -1;
+    if ptrs == 0 {
+        return CONTINUE_SEARCH;
+    }
+    let record = ctx.memory.read::<u32>(ptrs);
+    if record == 0 {
+        return CONTINUE_SEARCH;
+    }
+    let code = ctx.memory.read::<u32>(record);
+    let (sig, fpe) = match code {
+        0xc000_0005 => (SIGSEGV, None),      // EXCEPTION_ACCESS_VIOLATION
+        0xc000_008d => (SIGFPE, Some(0x82)), // FLT_DENORMAL_OPERAND: _FPE_DENORMAL
+        0xc000_008e => (SIGFPE, Some(0x83)), // FLT_DIVIDE_BY_ZERO: _FPE_ZERODIVIDE
+        0xc000_008f => (SIGFPE, Some(0x86)), // FLT_INEXACT_RESULT: _FPE_INEXACT
+        0xc000_0090 => (SIGFPE, Some(0x81)), // FLT_INVALID_OPERATION: _FPE_INVALID
+        0xc000_0091 => (SIGFPE, Some(0x84)), // FLT_OVERFLOW: _FPE_OVERFLOW
+        0xc000_0092 => (SIGFPE, Some(0x8a)), // FLT_STACK_CHECK: _FPE_STACKOVERFLOW
+        0xc000_0093 => (SIGFPE, Some(0x85)), // FLT_UNDERFLOW: _FPE_UNDERFLOW
+        0xc000_001d | 0xc000_0096 => (SIGILL, None), // ILLEGAL/PRIV_INSTRUCTION
+        _ => return CONTINUE_SEARCH,
+    };
+    let handler = state().signals.get(&sig).copied().unwrap_or(SIG_DFL);
+    match handler {
+        SIG_DFL => CONTINUE_SEARCH,
+        SIG_IGN => CONTINUE_EXECUTION,
+        f => {
+            state().signals.insert(sig, SIG_DFL);
+            match fpe {
+                Some(fpe) => call_cdecl(ctx, f, &[sig as u32, fpe]),
+                None => call_cdecl(ctx, f, &[sig as u32]),
+            };
+            CONTINUE_EXECUTION
+        }
+    }
+}
+
 /// Run the handler of `sig` (reset to the default first, as msvcrt does), or the default
 /// action: _exit(3).
 // Wine: dlls/msvcrt/except.c raise: an unknown signal is -1; SIG_DFL is _exit(3); otherwise the
@@ -513,38 +563,16 @@ pub fn _putenv(ctx: &mut Context, string: u32) -> i32 {
     0
 }
 
-/// Only the "C" locale exists.
+/// setlocale: the C locale and the named locales kernel32 carries (en-US, de-DE: "English",
+/// "German_Germany.1252", "", per-category and "LC_COLLATE=...;..." forms); locale.rs keeps the
+/// current one and locale_wine.rs matches the names.
+// provenance: wine-informed dlls/msvcrt/locale.c setlocale
+// Wine: dlls/msvcrt/locale.c setlocale (tools/wineprobe/locale_named: "English" is
+// "English_United States.1252", "" the user's default (en-US here), "Klingon" NULL).
 #[win32_derive::dllexport(cdecl)]
 pub fn setlocale(ctx: &mut Context, category: i32, locale: u32) -> u32 {
-    // Wine: dlls/msvcrt/locale.c setlocale: a category outside LC_ALL..LC_TIME (0..=5) is NULL.
-    if !(0..=5).contains(&category) {
-        return 0;
-    }
-    if locale != 0 {
-        let name = ctx.memory.read_str(locale);
-        if name.is_empty() {
-            // Wine: "" selects the user-default locale (GetUserDefaultLocaleName), which is a
-            // named locale there; here it is C.
-            crate::faked::faked!(
-                kind: "differs",
-                "msvcrt",
-                "setlocale(\"\"): the user-default locale is C here (Wine: the system's named locale)"
-            );
-        }
-        if !(name == "C" || name.is_empty()) {
-            // Wine: dlls/msvcrt/locale.c setlocale/create_locinfo builds a named locale
-            // ("English", "German_Germany.1252") from kernel32's NLS data; only C exists here, so
-            // the call fails (NULL) where Wine's succeeds.
-            crate::faked::faked!(
-                kind: "refuses",
-                "msvcrt",
-                "setlocale: only the C locale exists; a named locale gives NULL (Wine builds it from NLS data)"
-            );
-            log::warn!("setlocale({name:?}): only the C locale is available");
-            return 0;
-        }
-    }
-    super::static_str(ctx, "C")
+    let name = (locale != 0).then(|| ctx.memory.read_cstr(locale).to_vec());
+    super::locale::set_locale(ctx, category, name.as_deref())
 }
 
 /// msvcrt's rand: a per-thread linear congruential generator, seeded with 1.

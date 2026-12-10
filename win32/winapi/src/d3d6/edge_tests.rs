@@ -362,3 +362,89 @@ fn palettized_primary_and_screen_palette() {
         },
     );
 }
+
+/// IDirectDrawSurface4::GetDC as Wine's ddraw_surface7_GetDC/ReleaseDC (ddraw4.c test_getdc's
+/// errors): a DC over the surface's memory in its format, once until ReleaseDC
+/// (DDERR_DCALREADYCREATED; ReleaseDC without one DDERR_NODC; a NULL pointer
+/// DDERR_INVALIDPARAMS), and a format GDI can't draw refused with *dc NULL. Text drawn through
+/// it lands as RGB565; an 8-bit surface takes the primary's palette.
+#[test]
+fn surface_get_dc_as_wine() {
+    in_own_process(concat!(module_path!(), "::surface_get_dc_as_wine"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        crate::gdi32::font::use_wine_fonts();
+        let (s565, dxt, p8, primary, pal) = (0x3000, 0x3010, 0x3020, 0x3030, 0x3100);
+        for (this, format, caps) in [
+            (s565, fmt::R5G6B5, 0),
+            (dxt, u32::from_le_bytes(*b"DXT1"), 0),
+            (p8, fmt::P8, 0),
+            (primary, fmt::P8, DDSCAPS_PRIMARYSURFACE),
+        ] {
+            put_object(this, Kind::Surface, d3d9::surface(32, 16, format, 0, 0, 0));
+            lock().surfaces.insert(
+                this,
+                Surf {
+                    refs: 1,
+                    caps,
+                    width: 32,
+                    height: 16,
+                    format,
+                    obj: this,
+                    palette: if this == primary { pal } else { 0 },
+                    ..Default::default()
+                },
+            );
+        }
+        lock().primary = primary;
+        let mut entries = [[0u8; 4]; 256];
+        entries[1] = [0xff, 0xff, 0xff, 0];
+        lock().palettes.insert(pal, entries);
+
+        let (dc_at, dc2_at) = (0x2000, 0x2004);
+        use IDirectDrawSurface4 as S;
+        assert_eq!(S::GetDC(&mut ctx, s565, 0), DDERR_INVALIDPARAMS);
+        ctx.memory.write::<u32>(dc_at, 0x1234);
+        assert_eq!(S::GetDC(&mut ctx, dxt, dc_at), DDERR_CANTCREATEDC);
+        assert_eq!(ctx.memory.read::<u32>(dc_at), 0);
+        assert_eq!(S::ReleaseDC(&mut ctx, s565, 0x1234), DDERR_NODC);
+
+        assert_eq!(S::GetDC(&mut ctx, s565, dc_at), DD_OK);
+        let dc = ctx.memory.read::<u32>(dc_at);
+        assert_eq!(S::GetDC(&mut ctx, s565, dc2_at), DDERR_DCALREADYCREATED);
+        let (bits, _) = d3d9::object_data(&mut ctx, s565).unwrap();
+        crate::guest::bytes_mut(&mut ctx.memory, bits, 32 * 16 * 2)
+            .unwrap()
+            .fill(0xff);
+        let hdc = crate::gdi32::HDC::from_raw(dc);
+        crate::gdi32::SetBkMode(&mut ctx, hdc, 1);
+        let h: Vec<u8> = "H".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        crate::guest::write_bytes(&mut ctx.memory, 0x2100, &h);
+        assert!(crate::gdi32::TextOutW(&mut ctx, hdc, 0, 0, 0x2100, 1));
+        assert_eq!(S::ReleaseDC(&mut ctx, s565, dc), DD_OK);
+        assert_eq!(S::ReleaseDC(&mut ctx, s565, dc), DDERR_NODC);
+        assert!(surf(s565).unwrap().lock.is_none(), "unlocked again");
+        let px = crate::guest::bytes(&ctx.memory, bits, 32 * 16 * 2).unwrap();
+        let ink = px.chunks_exact(2).filter(|p| *p == [0, 0]).count();
+        assert!(ink > 8, "ink {ink}");
+        assert!(px.chunks_exact(2).all(|p| p == [0, 0] || p == [0xff, 0xff]));
+
+        // An 8-bit surface without a palette of its own draws with the primary's: white is 1.
+        assert_eq!(S::GetDC(&mut ctx, p8, dc_at), DD_OK);
+        let dc = ctx.memory.read::<u32>(dc_at);
+        let hdc = crate::gdi32::HDC::from_raw(dc);
+        let rect = 0x2200;
+        ctx.memory.write::<[i32; 4]>(rect, [0, 0, 4, 1]);
+        crate::gdi32::SetBkColor(&mut ctx, hdc, 0x00ff_ffff);
+        assert!(crate::gdi32::ExtTextOutW(
+            &mut ctx, hdc, 0, 0, 2, rect, 0, 0, 0
+        ));
+        assert_eq!(S::ReleaseDC(&mut ctx, p8, dc), DD_OK);
+        let (bits, _) = d3d9::object_data(&mut ctx, p8).unwrap();
+        assert_eq!(
+            crate::guest::bytes(&ctx.memory, bits, 4).unwrap(),
+            &[1, 1, 1, 1]
+        );
+    });
+}

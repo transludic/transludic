@@ -25,3 +25,7 @@ web/public/hbm-index.json
 
 # Out-of-tree builtin modules: this checkout's setting (doc/extern-builtins.md), never commit
 /win32/winapi/extern_builtins.local
+
+# convert/convert.py's default work directory, wherever it is run from: a game's files and its
+# build, never committed (each work directory also ignores itself)
+utsushi-work/

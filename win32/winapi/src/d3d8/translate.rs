@@ -1,6 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// register_usage, type_size, token_len, convert_declaration, stage_state, caps_8 follow Wine
+// (found by the provenance review, issue 628 follow-up); the rest is this project's. See NOTICE
+// and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/d3d8/vertexdeclaration.c:
+//   Copyright 2007 Henri Verbeet
+// Wine 12.0-rc1 dlls/d3d8/shader.c:
+//   Copyright 2002-2003 Jason Edmeades
+// Wine 12.0-rc1 dlls/d3d8/device.c:
+//   Copyright 2002-2004 Jason Edmeades
+//   Copyright 2004 Christian Costa
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Direct3D 8 → 9 translation of values and token streams: pure functions, no device state (unit
 //! tested here; d3d8/mod.rs applies them). Each follows Wine's d3d8 (dlls/d3d8, LGPL; read, not
 //! linked), which translates d3d8 to wined3d the way d3d9 does.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use crate::d3d9::shader::{self, reg};
 
@@ -39,6 +54,7 @@ pub mod usage {
     pub const COLOR: u8 = 10;
 }
 
+// provenance: wine-data/fact dlls/d3d8/vertexdeclaration.c wined3d_usage_lookup[] (lines 214-235) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// D3DVSDE_* register → (D3DDECLUSAGE, usage index): the semantic each d3d8 input register
 /// stands for. Wine: dlls/d3d8/vertexdeclaration.c wined3d_usage_lookup.
 pub fn register_usage(reg: u32) -> Option<(u8, u8)> {
@@ -58,6 +74,7 @@ pub fn register_usage(reg: u32) -> Option<(u8, u8)> {
     })
 }
 
+// provenance: wine-data/fact dlls/d3d8/vertexdeclaration.c wined3d_type_sizes[] (lines 172-191, first 8 rows)
 /// Bytes of a D3DVSDT_* type (the same numbers as D3DDECLTYPE FLOAT1..SHORT4).
 /// Wine: dlls/d3d8/vertexdeclaration.c wined3d_type_sizes.
 pub fn type_size(ty: u32) -> Option<u32> {
@@ -119,6 +136,7 @@ impl Declaration {
     }
 }
 
+// provenance: wine-port dlls/d3d8/vertexdeclaration.c parse_token (lines 74-126, tokenlen computation) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The length in tokens of the declaration token at `tokens[0]` (with its data).
 /// Wine: dlls/d3d8/vertexdeclaration.c parse_token.
 pub fn token_len(token: u32) -> usize {
@@ -131,6 +149,7 @@ pub fn token_len(token: u32) -> usize {
     }
 }
 
+// provenance: wine-port dlls/d3d8/vertexdeclaration.c convert_to_wined3d_declaration (lines 238-286) + load_local_constants (128-155); dlls/d3d8/shader.c d3d8_vertex_shader_init normal check (lines 85-109) (LGPL-2.1-or-later)
 /// Convert a declaration's tokens (`tokens` may run past D3DVSD_END: reading stops there).
 /// `fixed_function`: no shader byte code (a non-FLOAT3 normal is refused then).
 /// Wine: dlls/d3d8/vertexdeclaration.c convert_to_wined3d_declaration, dlls/d3d8/shader.c
@@ -393,6 +412,7 @@ pub enum StageState {
     Invalid,
 }
 
+// provenance: wine-data/fact dlls/d3d8/device.c tss_lookup[] (lines 2334-2365) (borderline: see plans/PROVENANCE_INVENTORY.md)
 pub fn stage_state(ty: u32) -> StageState {
     match ty {
         13 => StageState::Sampler(1),  // ADDRESSU
@@ -433,6 +453,7 @@ pub fn present_params_written_back(p: &[u32; 13], reset: bool) -> [u32; 13] {
     out
 }
 
+// provenance: wine-informed dlls/d3d8/device.c wined3d_swapchain_desc_from_d3d8 (validation part) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine's checks of d3d8 present parameters: a swap effect from DISCARD (1) to COPY_VSYNC (4);
 /// at most 3 back buffers, 1 with COPY/COPY_VSYNC; a known presentation interval.
 /// Wine: dlls/d3d8/device.c wined3d_swapchain_desc_from_d3d8.
@@ -477,6 +498,7 @@ pub mod caps {
     pub const VERTEX_SHADER_VERSION_AT: u32 = 4 * VERTEX_SHADER_VERSION as u32;
     pub const PIXEL_SHADER_VERSION_AT: u32 = 4 * PIXEL_SHADER_VERSION as u32;
 }
+// provenance: wine-port dlls/d3d8/device.c d3dcaps_from_wined3dcaps (lines 322-447) (LGPL-2.1-or-later)
 
 /// D3DCAPS9's bytes cut to D3DCAPS8, with Wine's d3d8 adjustments: each caps field keeps only
 /// the flags d3d8 defines, DEPTHBIAS becomes ZBIAS, antialiased lines become ANTIALIASEDGES, no
@@ -1006,6 +1028,7 @@ mod tests {
         assert!(!present_params_valid(&with(12, 3)));
     }
 
+    // provenance: wine-data dlls/d3d8/device.c d3dcaps_from_wined3dcaps masks (lines 377-446) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Caps: cut to D3DCAPS8 (53 words, include/d3d8caps.h) with Wine's d3dcaps_from_wined3dcaps
     /// masks, shader versions clamped to 1.1/1.4, ZBIAS for DEPTHBIAS, no two-sided stencil, 256
     /// vertex shader constants at most; the fields between are copied.

@@ -584,6 +584,15 @@ fn create_huge_counts_fail() {
                 "{faces:#x}"
             );
         }
+        // Past the index buffer to the attribute table (issue 558): 0x5555_5556 16-bit
+        // triangles wrap the index buffer's size to 4 bytes, which the device makes, and the
+        // table's 0x5555_5556 dwords overflow Wine's 32-bit calloc (dlls/d3dx9_36/mesh.c
+        // D3DXCreateMesh: calloc(numfaces, sizeof(DWORD)), NULL -> E_OUTOFMEMORY).
+        // provenance: wine-informed dlls/d3dx9_36/mesh.c D3DXCreateMesh
+        assert_eq!(
+            D3DXCreateMesh(c, 0x5555_5556, 3, D3DXMESH_MANAGED, d1, DEV, OUT),
+            0x8007_000e
+        );
     });
 }
 

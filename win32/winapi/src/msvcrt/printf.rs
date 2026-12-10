@@ -441,6 +441,7 @@ pub fn format(
     Ok(out)
 }
 
+// provenance: other-BSD-3-Clause FreeBSD libc (freebsd-ltp/fbsd-src/lib/libc) stdio/vfprintf.c __vfprintf, the 'number:' label (within lines 302-1088) (BSD-3-Clause)
 /// An integer conversion's digits. ``... diouXx conversions ... if a precision is specified,
 /// the 0 flag will be ignored.'' ``The result of converting a zero value with an explicit
 /// precision of zero is no characters.'' Defect Report #151: "%#.0o" prints 0.
@@ -533,6 +534,7 @@ fn round_digits(mut digits: Vec<u8>, mut expt: i32, keep: i32) -> (Vec<u8>, i32)
     (digits, expt)
 }
 
+// provenance: other-BSD-3-Clause FreeBSD libc (freebsd-ltp/fbsd-src/lib/libc) stdio/vfprintf.c __vfprintf fp_begin/fp_common and the float output (e.g. 'Make %[gG] smell like %[fF]' at line 784) (BSD-3-Clause)
 /// %e %f %g %a of v (its sign is the caller's): vfprintf.c's "fp_begin"/"fp_common" and its
 /// digit layout, on msvcrt's digits.
 fn float(v: f64, ch: u8, prec: i32, alt: bool) -> Vec<u16> {
@@ -619,7 +621,7 @@ fn float(v: f64, ch: u8, prec: i32, alt: bool) -> Vec<u16> {
             if expt <= 0 {
                 out.push(C(b'0'));
                 if prec > 0 || alt {
-                    out.push(C(b'.'));
+                    out.push(C(super::locale::decimal_point()));
                 }
                 out.extend(std::iter::repeat_n(C(b'0'), (-expt) as usize));
                 // already handled initial 0's
@@ -628,7 +630,7 @@ fn float(v: f64, ch: u8, prec: i32, alt: bool) -> Vec<u16> {
                 print_and_pad(&mut out, 0, expt);
                 cp = expt;
                 if prec > 0 || alt {
-                    out.push(C(b'.'));
+                    out.push(C(super::locale::decimal_point()));
                 }
             }
             print_and_pad(&mut out, cp, prec);
@@ -637,7 +639,7 @@ fn float(v: f64, ch: u8, prec: i32, alt: bool) -> Vec<u16> {
             // %[eE] or sufficiently long %[gG]
             out.push(C(digits[0]));
             if prec > 1 || alt {
-                out.push(C(b'.'));
+                out.push(C(super::locale::decimal_point()));
                 print_and_pad(&mut out, 1, prec - 1);
             }
             exponent(&mut out, e, expt - 1);
@@ -706,7 +708,7 @@ fn hex_float(v: f64, prec: i32, alt: bool, upper: bool) -> Vec<u16> {
     let total = if prec < 0 { 14 } else { prec.saturating_add(1) };
     let mut out = vec![C(xdigs[lead])];
     if total > 1 || alt {
-        out.push(C(b'.'));
+        out.push(C(super::locale::decimal_point()));
         out.extend(nibbles.iter().map(|&n| C(xdigs[n as usize])));
         out.extend(std::iter::repeat_n(
             C(b'0'),

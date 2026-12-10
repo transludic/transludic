@@ -1,0 +1,12 @@
+# win32/winapi/src/dxdiagn.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/dxdiagn.rs"
+class = "wine-data/fact"
+scope = "partial"
+functions = ["build_tree"]
+licence = "none (interface facts)"
+upstream = ["dlls/dxdiagn/provider.c build_information_tree, build_directsound_tree, dsound_enum (lines 1260-1350); dlls/winepulse.drv/pulse.c get_device_path"]
+introduced_by = ["dfa3de50"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

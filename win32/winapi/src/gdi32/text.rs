@@ -7,6 +7,7 @@
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! Text: font objects (CreateFont*, the stock fonts), a DC's font and text state, metrics
 //! (GetTextMetrics, GetTextExtent*, GetCharWidth*, GetTextFace) and drawing (TextOut,
@@ -151,6 +152,7 @@ fn logfont_w_to_a(w: &LogFontW) -> [u8; LOGFONTA_SIZE] {
 static STOCK: Mutex<[u32; 20]> = Mutex::new([0; 20]);
 pub const SYSTEM_FONT: u32 = 13;
 
+// provenance: wine-data dlls/win32u/gdiobj.c OEMFixedFont, AnsiFixedFont, AnsiVarFont (lines 99-111), default_fonts ANSI_CHARSET row (lines 140-162) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/win32u/gdiobj.c OEMFixedFont, AnsiFixedFont, AnsiVarFont and default_fonts'
 /// ANSI_CHARSET row (System, Device Default, System Fixed, DefaultGuiFont), at 96 dpi.
 fn stock_logfont(i: u32) -> LogFontW {
@@ -636,6 +638,7 @@ fn textmetric_w(tm: &TextMetric) -> Vec<u8> {
     v
 }
 
+// provenance: wine-port dlls/gdi32/text.c text_metric_WtoA (lines 733-769) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// TEXTMETRICA (56 bytes). Wine: dlls/gdi32/text.c text_metric_WtoA.
 fn textmetric_a(tm: &TextMetric) -> Vec<u8> {
     let w = textmetric_w(tm);
@@ -722,6 +725,7 @@ pub fn GetTextFaceW(ctx: &mut Context, hdc: HDC, c: i32, lpName: u32) -> i32 {
     n as i32
 }
 
+// provenance: wine-port dlls/gdi32/text.c GetTextFaceA (lines 1314-1337) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 // Wine: dlls/gdi32/text.c GetTextFaceA (the count without the NUL when a buffer is given)
 #[win32_derive::dllexport]
 pub fn GetTextFaceA(ctx: &mut Context, hdc: HDC, c: i32, lpName: u32) -> i32 {
@@ -2238,6 +2242,7 @@ fn nearest_index(palette: &[gdi32::COLORREF], [r, g, b]: [u8; 3]) -> u32 {
         .map_or(0, |(i, _)| i as u32)
 }
 
+// provenance: wine-port dlls/win32u/dibdrv/primitives.c put_field (lines 2081-2090), the twin of bitmap_format.rs field (LGPL-2.1-or-later)
 /// One 8-bit channel into a 16-bit mask's field. Wine: dibdrv/primitives.c put_field.
 fn put_field(v: u8, mask: u32) -> u32 {
     if mask == 0 {
@@ -2431,6 +2436,7 @@ fn intersect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> (i32, i32, i32
 /// ReleaseDC/EndPaint, as before).
 pub static WINDOW_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+// provenance: wine-port dlls/win32u/font.c NtGdiExtTextOutW (lines 5873-5881, 5990-6062) + dlls/win32u/dibdrv/graphics.c dibdrv_ExtTextOut (897-941) (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/font.c NtGdiExtTextOutW (alignment, TA_UPDATECP, the opaque box), then
 /// dlls/win32u/dibdrv/graphics.c dibdrv_ExtTextOut (the glyphs in the text color).
 pub(crate) fn ext_text_out(
@@ -2676,6 +2682,7 @@ fn face_name(f: &ttf_parser::Face, id: u16) -> String {
         .unwrap_or_default()
 }
 
+// provenance: wine-port dlls/win32u/freetype.c freetype_set_outline_text_metrics (OTM part, lines 3500-3541) (LGPL-2.1-or-later)
 /// OUTLINETEXTMETRIC's fields after its TEXTMETRIC (from otmFiller to otmsUnderscorePosition,
 /// 152 bytes), and its four names (family, style, face, full). None: no outline metrics (the
 /// face's file can't be read). Wine: dlls/win32u/freetype.c freetype_set_outline_text_metrics.
@@ -2756,6 +2763,7 @@ fn outline_fields(r: &Realized) -> Option<(Vec<u8>, [String; 4])> {
     Some((v, names))
 }
 
+// provenance: wine-port dlls/gdi32/text.c GetOutlineTextMetricsA (lines 1564-1720); dlls/win32u/font.c font_GetOutlineTextMetrics ('if (!physdev->font->scalable) return 0') (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 fn outline_metrics(ctx: &mut Context, hdc: HDC, size: u32, out: u32, ansi: bool) -> u32 {
     let Some(f) = realize(&mut gdi32::lock(), hdc) else {
         return 0;
@@ -2966,6 +2974,7 @@ fn families() -> Vec<(String, Vec<&'static font::Face>)> {
         .collect()
 }
 
+// provenance: wine-informed dlls/win32u/mapping.c muldiv (borderline: the rounding and overflow rules restated)
 /// Wine: dlls/win32u/mapping.c muldiv: a * b / c rounded half away from zero; -1 for a zero
 /// divisor or a result past an int.
 fn muldiv(a: i32, b: i32, c: i32) -> i32 {
@@ -3089,6 +3098,7 @@ fn enum_entry(
     }
 }
 
+// provenance: wine-port dlls/win32u/font.c get_face_enum_data set_bitmap_text_metrics branch (lines 3330-3336) and get_font_type (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// A bitmap face's strike enumerated: Wine: dlls/win32u/font.c get_face_enum_data's
 /// set_bitmap_text_metrics branch (the strike's own metrics; ntmSizeEM its height less its
 /// internal leading) and get_font_type (no TMPF_VECTOR: RASTER_FONTTYPE).
@@ -3186,6 +3196,7 @@ fn enum_structs(e: &EnumEntry, ansi: bool) -> (Vec<u8>, Vec<u8>) {
     (elf, ntm)
 }
 
+// provenance: wine-port dlls/win32u/font.c font_EnumFonts (lines 3444-3490) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/win32u/font.c font_EnumFonts and dlls/gdi32/text.c EnumFontFamiliesExW: each
 /// family once (its first face) without a name, else every face of the named family (or of
 /// its substitute), in each charset asked for that the face has; the callback's last answer.
@@ -3562,6 +3573,7 @@ mod tests {
         assert_eq!(read_ints(&ctx.memory, OUT, 2), vec![0, 0]);
     }
 
+    // provenance: wine-data dlls/gdi32/tests/font.c test_select_object, test_GetOutlineTextMetrics_subst (7780-), test_GetTextMetrics2 (4935-4983) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Wine's test_select_object (SelectObject on no DC: NULL, ERROR_INVALID_HANDLE),
     /// test_GetOutlineTextMetrics_subst (GetTextFace of a substituted name is the name asked
     /// for) and test_GetTextMetrics2 (an lfWidth over 100 times the height is ignored).
@@ -3894,6 +3906,7 @@ mod tests {
         ON_CALLBACK.with(|c| *c.borrow_mut() = None);
     }
 
+    // provenance: wine-data dlls/gdi32/tests/font.c test_GetOutlineTextMetrics (lines 2184-2290), test_GetKerningPairs (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// GetOutlineTextMetrics: the size needed, the struct and its names (W only into a buffer
     /// that fits, A's first bytes into a smaller one); GetCurrentObject and GetObjectType.
     #[test]

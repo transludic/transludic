@@ -393,6 +393,7 @@ pub fn free(ctx: &mut Context) {
     }
 }
 
+// provenance: clean fact: INT 21h AH=4Ah resize memory block; AX = the block's segment on success: value as observed (RBIL doesn't document it) (issue 0668)
 /// Resize memory (RBIL INT 21/AH=4Ah): the block at ES to BX paragraphs, in place; 08h with
 /// BX = the most it can have (the block already grown to that) if the memory after it is in
 /// use, 09h if ES isn't a block, 07h if the arena is damaged after it.
@@ -442,6 +443,7 @@ fn mz(buf: &[u8]) -> Option<Mz> {
     })
 }
 
+// provenance: clean fact: INT 21h AX=4B03h load overlay; AX and DX zero on success: value as observed (RBIL doesn't document it) (issue 0668)
 /// Load overlay (RBIL INT 21/AX=4B03h): DS:DX the file, ES:BX the parameter block (WORD the
 /// segment to load at, WORD the relocation factor). An MZ file's load image goes there, its
 /// relocations adjusted by the factor; another file is loaded whole, as it is. A missing file

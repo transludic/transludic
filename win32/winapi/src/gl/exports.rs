@@ -1291,6 +1291,11 @@ pub fn glReadPixels(
     ty: u32,
     pixels: u32,
 ) {
+    if (width as i32) < 0 || (height as i32) < 0 {
+        // GL 1.1 spec 4.3.2 (Mesa: main/readpix.c _mesa_ReadnPixelsARB).
+        with(|f| f.set_error(0x0501)); // GL_INVALID_VALUE
+        return;
+    }
     if !crate::opengl32::pack::supported(format, ty) {
         crate::faked::faked!(
             "gl",
@@ -1341,11 +1346,12 @@ pub fn glReadPixels(
     else {
         return;
     };
+    // A row past the program's memory: Windows faults in the driver; here the call stops
+    // there (guest::bad_pointer).
     for (off, row) in rows {
-        let mut at = pixels.wrapping_add(off);
-        for b in row {
-            ctx.memory.write::<u8>(at, b);
-            at = at.wrapping_add(1);
+        let at = pixels.checked_add(off);
+        if !at.is_some_and(|at| crate::guest::write_bytes(&mut ctx.memory, at, &row)) {
+            return crate::guest::bad_pointer("glReadPixels", at.unwrap_or(pixels));
         }
     }
 }

@@ -207,11 +207,42 @@ pub fn rust_name(func: &str) -> std::borrow::Cow<'_, str> {
 /// own, except for DLLs another winapi module serves (winapi::DLL_ALIASES: SDL2's 64-bit
 /// Windows build SDL264.dll, D3DX 9 versions bound to d3dx9_27) and the versioned C runtimes
 /// the program's layout opts into with `crt <dll>` (see `crt_runtimes`), served by msvcrt.
+///
+/// A DLL the program has as a module of its own keeps its name: a title that ships Microsoft's
+/// d3dx9_26.dll translates it, and its importers bind to that module, not to the d3dx9_27
+/// builtins the alias would pick (plans/BUNDLED_MS_DLLS.md).
 pub fn winapi_dll(stem: &str) -> String {
-    if crt_runtimes().iter().any(|c| c == stem) {
+    winapi_dll_in(stem, &program_modules(), &crt_runtimes())
+}
+
+/// `winapi_dll` given the program's DLL module stems and its `crt` runtimes.
+fn winapi_dll_in(stem: &str, modules: &[String], crts: &[String]) -> String {
+    if modules.iter().any(|m| m == stem) {
+        return stem.to_string();
+    }
+    if crts.iter().any(|c| c == stem) {
         return "msvcrt".to_string();
     }
     winapi::winapi_dll(stem).to_string()
+}
+
+/// The stems of the program's DLL modules (its layout's module lines after the exe), which
+/// `winapi_dll` never maps to another name. Process-wide like CRT_RUNTIMES: set by
+/// Layout::load, before the module being translated reads its imports.
+static PROGRAM_MODULES: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+fn program_modules() -> Vec<String> {
+    PROGRAM_MODULES
+        .read()
+        .map(|v| v.clone())
+        .unwrap_or_else(|e| e.into_inner().clone())
+}
+
+fn set_program_modules(v: Vec<String>) {
+    match PROGRAM_MODULES.write() {
+        Ok(mut g) => *g = v,
+        Err(e) => *e.into_inner() = v,
+    }
 }
 
 /// The versioned Microsoft C runtimes (msvcr71, msvcr80, ...) this program's imports of are
@@ -325,6 +356,7 @@ impl Layout {
         let mut layer = Layer::default();
         let mut crt: Vec<String> = Vec::new();
         set_crt_runtimes(Vec::new());
+        set_program_modules(Vec::new());
         for line in text.lines() {
             let line = line.split('#').next().unwrap().trim();
             if line.is_empty() {
@@ -434,7 +466,8 @@ impl Layout {
             let mut imports = Vec::new();
             if let Some(d) = pe.get_data_directory(exe::pe::IMAGE_DIRECTORY_ENTRY::IMPORT) {
                 for imp in exe::read_imports(d.as_slice(&img).unwrap()) {
-                    let dll = winapi_dll(&stem(std::str::from_utf8(imp.image_name(&img))?));
+                    // The raw stem: mapped by winapi_dll once every module is known (below).
+                    let dll = stem(std::str::from_utf8(imp.image_name(&img))?);
                     for (_, entry) in imp.iat_iter(&img, pe.bits) {
                         let func = match entry.as_import_symbol(&img) {
                             exe::ImportSymbol::Name(n) => String::from_utf8_lossy(n).to_string(),
@@ -471,6 +504,14 @@ impl Layout {
         // crate's name: deusex-web tools/translate_program.sh does the same).
         if modules[1..].iter().any(|m| m.stem == modules[0].stem) {
             modules[0].stem = format!("{}_exe", modules[0].stem);
+        }
+        // Now that the DLLs are known, bind each import name: to the program's own module of
+        // that name, else to the winapi module serving it (DLL_ALIASES, `crt` lines).
+        set_program_modules(modules[1..].iter().map(|m| m.stem.clone()).collect());
+        for m in &mut modules {
+            for (dll, _) in &mut m.imports {
+                *dll = winapi_dll(dll);
+            }
         }
 
         let mut layout = Layout {
@@ -702,6 +743,10 @@ pub fn register() {{
 }
 
 #[cfg(test)]
+#[path = "layout_bundled_tests.rs"]
+mod bundled_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -764,17 +809,30 @@ mod tests {
         assert_eq!(split_module_line("a.exe"), None);
     }
 
-    /// Import names bind to the module winapi::DLL_ALIASES names (d3dx9_26/29/30/31/41 to d3dx9_27, SDL264
+    /// Import names bind to the module winapi::DLL_ALIASES names (d3dx9_26/29/30/31/34/35/41 to d3dx9_27, SDL264
     /// to sdl2); every other DLL, d3dx9_27 itself and versions not listed keep their own name.
     /// A layout file names a DLL as winapi does, so an alias there is refused.
+    /// The process-wide CRT_RUNTIMES and PROGRAM_MODULES: tests that read or set them hold this,
+    /// with the program's modules reset, so a parallel test's state never leaks in.
+    static GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn globals() -> std::sync::MutexGuard<'static, ()> {
+        let g = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        set_program_modules(Vec::new());
+        g
+    }
+
     #[test]
     fn dll_aliases() {
-        for v in ["d3dx9_26", "d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_41"] {
+        let _g = globals();
+        for v in [
+            "d3dx9_26", "d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_34", "d3dx9_35", "d3dx9_41",
+        ] {
             assert_eq!(winapi_dll(v), "d3dx9_27");
         }
         assert_eq!(winapi_dll(&stem("D3DX9_30.dll")), "d3dx9_27");
         assert_eq!(winapi_dll("sdl264"), "sdl2");
-        for own in ["d3dx9_27", "d3dx9_35", "kernel32", "sdl2", ""] {
+        for own in ["d3dx9_27", "d3dx9_36", "kernel32", "sdl2", ""] {
             assert_eq!(winapi_dll(own), own);
         }
         for (from, to) in winapi::DLL_ALIASES {
@@ -874,6 +932,7 @@ mod tests {
     /// implemented ones) as msvcr71's exports. Another versioned runtime keeps its name.
     #[test]
     fn crt_runtime_served_by_msvcrt() {
+        let _g = globals();
         assert_eq!(crt_version("msvcr71"), Some(71));
         assert_eq!(crt_version("msvcr80"), Some(80));
         assert_eq!(crt_version("msvcrt"), None);

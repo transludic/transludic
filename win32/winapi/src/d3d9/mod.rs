@@ -6,6 +6,7 @@
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! Direct3D 9: the device front end. It keeps Direct3D's state and resources and hands
 //! drawing to the GL backend (backend.rs: GLES 3 natively, WebGL2 in the browser, on
@@ -183,6 +184,8 @@ pub struct Object {
     pub format: u32,
     pub usage: u32,
     pub pool: u32,
+    /// Textures and buffers in D3DPOOL_MANAGED: SetPriority's value (wined3d resource priority).
+    pub priority: u32,
     pub size: u32,
     /// Guest memory behind Lock, allocated on the first lock (0 until then).
     pub data: u32,
@@ -797,6 +800,7 @@ fn flag_render_state(state: u32, value: u32) {
     }
 }
 
+// provenance: wine-data/fact dlls/wined3d/stateblock.c init_default_render_states (2178-2316), init_default_texture_state (2318-2337), init_default_sampler_states (2339-2365) (borderline: see plans/PROVENANCE_INVENTORY.md)
 pub(crate) fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
     // Wine: dlls/wined3d/device.c wined3d_device_reset ends a scene in progress.
     // provenance: wine-informed dlls/wined3d/device.c wined3d_device_reset
@@ -1072,6 +1076,7 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
     for obj in held {
         com_release(ctx, obj);
     }
+    drop_surface_dcs(this);
     let (o, block) = {
         let mut st = lock();
         let Some(o) = st.objects.remove(&this) else {
@@ -1535,19 +1540,38 @@ const D3DLOCK_READONLY: u32 = 0x10;
 /// A D3DLOCK_READONLY lock leaves what GL has as it is: Halo reads two textures so 16 times a
 /// frame on the CPU (a 512x256 R5G6B5 and a 256x256 DXT3), and each lock re-uploaded them.
 fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32) -> u32 {
+    // A surface whose texture has a DC out can't be locked (Wine: wined3d/texture.c
+    // wined3d_texture_sub_resource_map, WINED3D_TEXTURE_DC_IN_USE).
+    if dc_out_on(&lock(), surface) {
+        return D3DERR_INVALIDCALL;
+    }
+    match lock_bits(ctx, surface, rect, flags) {
+        Ok((pitch, bits)) => {
+            ctx.memory.write::<[u32; 2]>(locked, [pitch, bits]);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+/// lock_rect's work: the surface's memory made current (read back from GL for a render target),
+/// its lock counted, and its pitch and the address of `rect`'s corner.
+fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(u32, u32), u32> {
     let read_only = flags & D3DLOCK_READONLY != 0;
     if let Some(o) = lock().objects.get(&surface)
         && o.data != 0
     {
         let i = if o.dirty { 0 } else { 1 };
-        RELOCKS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(n) = RELOCKS.get(i) {
+            n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     let relock = lock()
         .objects
         .get(&surface)
         .is_some_and(|o| o.dropped || (o.data != 0 && !o.dirty));
     let Some((data, o)) = object_data(ctx, surface) else {
-        return D3DERR_INVALIDCALL;
+        return Err(D3DERR_INVALIDCALL);
     };
     {
         let mut st = lock();
@@ -1555,7 +1579,7 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32
             // GL holds a render target's contents.
             backend::read_back(ctx, &mut st, surface, surface);
         } else if let Some(o) = st.objects.get_mut(&surface) {
-            o.locks += 1;
+            o.locks = o.locks.saturating_add(1);
             if !read_only {
                 o.dirty = true;
                 o.keep |= relock;
@@ -1567,10 +1591,11 @@ fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32
     if rect != 0 {
         let [left, top, _, _]: [u32; 4] = ctx.memory.read(rect);
         let (block, bytes) = format_block(o.format);
-        bits += top / block * pitch + left / block * bytes;
+        let rows = top.checked_div(block).unwrap_or(0).saturating_mul(pitch);
+        let cols = left.checked_div(block).unwrap_or(0).saturating_mul(bytes);
+        bits = bits.saturating_add(rows).saturating_add(cols);
     }
-    ctx.memory.write::<[u32; 2]>(locked, [pitch, bits]);
-    S_OK
+    Ok((pitch, bits))
 }
 
 /// UnlockRect of a surface (or a texture's level).
@@ -1578,6 +1603,172 @@ fn unlock_rect(surface: u32) {
     if let Some(o) = lock().objects.get_mut(&surface) {
         o.locks = o.locks.saturating_sub(1);
     }
+}
+
+/// The surfaces with a DC out (GetDC until ReleaseDC): (surface, its texture or itself, DC).
+static SURFACE_DCS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+fn surface_dcs() -> std::sync::MutexGuard<'static, Vec<(u32, u32, u32)>> {
+    SURFACE_DCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A DC still out on a freed surface (or texture) goes with it: wined3d frees a texture's DC
+/// with the texture (texture.c wined3d_texture_destroy_dc).
+fn drop_surface_dcs(this: u32) {
+    let stale: Vec<u32> = {
+        let mut dcs = surface_dcs();
+        let stale = dcs
+            .iter()
+            .filter(|&&(s, r, _)| s == this || r == this)
+            .map(|&(_, _, d)| d)
+            .collect();
+        dcs.retain(|&(s, r, _)| s != this && r != this);
+        stale
+    };
+    for hdc in stale {
+        crate::gdi32::lock().release_dc(crate::gdi32::HDC::from_raw(hdc));
+    }
+}
+
+/// The resource a surface's DC and locks count against: its texture, or the surface itself
+/// (Wine counts maps and the DC per wined3d texture: a cube's faces share one).
+fn dc_resource(st: &State, surface: u32) -> u32 {
+    match st.objects.get(&surface) {
+        Some(o) if o.parent != 0 && st.objects.contains_key(&o.parent) => o.parent,
+        _ => surface,
+    }
+}
+
+fn dc_out_on(st: &State, surface: u32) -> bool {
+    let r = dc_resource(st, surface);
+    surface_dcs().iter().any(|&(_, res, _)| res == r)
+}
+
+/// A bitmap over a surface's memory for a DC, as win32u/dib.c NtGdiDdDDICreateDCFromMemory
+/// makes one for wined3d's texture_create_dc: the formats with a D3DDDI format (wined3d/utils.c's
+/// ddi_format list), top-down, 16-bit with the format's masks. None: no DC for this format, or a
+/// pitch that isn't the bitmap's row size (our surfaces aren't padded to 4 bytes as wined3d's
+/// are: an odd-width 16-bit or a 24-bit one).
+pub(crate) fn dc_bitmap(
+    format: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    bits: u32,
+    palette: Option<&[[u8; 4]; 256]>,
+) -> Option<crate::gdi32::Bitmap> {
+    let (bit_count, masks): (u8, [u32; 3]) = match format {
+        20 => (24, crate::bitmap_format::MASKS_555),
+        21 | 22 => (32, crate::bitmap_format::MASKS_555),
+        23 => (16, [0xf800, 0x07e0, 0x001f]),
+        24 | 25 => (16, [0x7c00, 0x03e0, 0x001f]),
+        26 | 30 => (16, [0x0f00, 0x00f0, 0x000f]),
+        41 => (8, crate::bitmap_format::MASKS_555),
+        _ => return None,
+    };
+    let mut bmp = crate::gdi32::Bitmap::new_simple(width, height, bits);
+    bmp.bit_count = bit_count;
+    bmp.masks = masks;
+    bmp.bgrx = true;
+    bmp.dib = true;
+    if bit_count == 8 {
+        bmp.palette = palette
+            .map(|p| {
+                p.iter()
+                    .map(|&[r, g, b, _]| crate::gdi32::COLORREF::from_rgb(r, g, b))
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    if bmp.stride() != pitch {
+        crate::faked::faked!(
+            "d3d9",
+            "GetDC of a surface whose pitch isn't 4-byte aligned (odd-width 16-bit, 24-bit): refused"
+        );
+        return None;
+    }
+    Some(bmp)
+}
+
+/// Wine's d3d9 is_gdi_compat_wined3dformat (d3d9/device.c): the formats a d3d9 surface makes a
+/// DC for (B8G8R8A8, B8G8R8X8, B5G6R5, B5G5R5X1, B5G5R5A1, B8G8R8).
+fn d3d9_gdi_compat(format: u32) -> bool {
+    matches!(
+        format,
+        D3DFMT_A8R8G8B8 | D3DFMT_X8R8G8B8 | D3DFMT_R5G6B5 | 20 | 24 | 25
+    )
+}
+
+/// IDirect3DSurface9::GetDC. Wine: d3d9/surface.c d3d9_surface_GetDC, wined3d/texture.c
+/// wined3d_texture_get_dc: a format without GET_DC, a texture with a DC out or any of its
+/// surfaces locked, is D3DERR_INVALIDCALL with *phdc untouched; else the surface is mapped
+/// (counted as a lock) for the DC's life.
+fn surface_get_dc(ctx: &mut Context, this: u32, phdc: u32) -> u32 {
+    let (format, width, height, render_target) = {
+        let st = lock();
+        let Some(o) = st.objects.get(&this) else {
+            return D3DERR_INVALIDCALL;
+        };
+        if !d3d9_gdi_compat(o.format) {
+            return D3DERR_INVALIDCALL;
+        }
+        let r = dc_resource(&st, this);
+        let mapped = |s: &u32| st.objects.get(s).is_some_and(|o| o.locks > 0);
+        let busy = if r == this {
+            mapped(&this)
+        } else {
+            st.objects
+                .get(&r)
+                .is_some_and(|t| t.children.iter().any(mapped))
+        };
+        if busy || dc_out_on(&st, this) {
+            return D3DERR_INVALIDCALL;
+        }
+        (o.format, o.width, o.height, gl_backed(&st, this))
+    };
+    let (pitch, _) = image_size(format, width, height);
+    // Checked before the lock, so a refusal leaves the surface as it was.
+    if dc_bitmap(format, width, height, pitch, 0, None).is_none() {
+        return D3DERR_INVALIDCALL;
+    }
+    let (pitch, bits) = match lock_bits(ctx, this, 0, 0) {
+        Ok(v) => v,
+        Err(hr) => return hr,
+    };
+    let Some(bmp) = dc_bitmap(format, width, height, pitch, bits, None) else {
+        unlock_rect(this);
+        return D3DERR_INVALIDCALL;
+    };
+    if render_target {
+        crate::faked::faked!(
+            "d3d9",
+            "GetDC of a render target: GDI draws into its CPU copy, which GL doesn't take back"
+        );
+    }
+    let hdc = crate::gdi32::lock().new_memory_dc(bmp).to_raw();
+    let r = dc_resource(&lock(), this);
+    surface_dcs().push((this, r, hdc));
+    ctx.memory.write::<u32>(phdc, hdc);
+    S_OK
+}
+
+/// IDirect3DSurface9::ReleaseDC. Wine: wined3d/texture.c wined3d_texture_release_dc: no DC out
+/// on this surface, or another DC, is D3DERR_INVALIDCALL; else the map ends (what GDI drew is in
+/// the surface's memory, uploaded as after UnlockRect). (Wine also flags an AUTOGENMIPMAP
+/// texture's levels for regeneration; mipmaps are generated on upload here.)
+fn surface_release_dc(this: u32, hdc: u32) -> u32 {
+    {
+        let mut dcs = surface_dcs();
+        let Some(at) = dcs.iter().position(|&(s, _, d)| s == this && d == hdc) else {
+            return D3DERR_INVALIDCALL;
+        };
+        dcs.remove(at);
+    }
+    crate::gdi32::lock().release_dc(crate::gdi32::HDC::from_raw(hdc));
+    unlock_rect(this);
+    S_OK
 }
 
 /// LockBox of a volume: D3DLOCKED_BOX { RowPitch, SlicePitch, pBits }.
@@ -1706,6 +1897,7 @@ fn com_release(ctx: &mut Context, obj: u32) {
     com_call(ctx, obj, true);
 }
 
+// provenance: wine-informed include/wine/wined3d.h wined3d_private_store_set_private_data (lines 2710-2740) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// SetPrivateData of any resource: `data_size` bytes from `data` under the GUID, or with
 /// D3DSPD_IUNKNOWN the pointer `data` itself, holding a reference to it. A failing call leaves
 /// what was there.
@@ -1748,6 +1940,27 @@ fn set_private_data(
     S_OK
 }
 
+/// SetPriority of a texture or buffer: a managed resource keeps the new priority and answers the
+/// previous one; any other pool ignores it and answers 0.
+// provenance: wine-informed dlls/wined3d/resource.c wined3d_resource_set_priority
+// Wine: dlls/wined3d/resource.c wined3d_resource_set_priority (d3d9/texture.c, buffer.c);
+// checks: dlls/d3d9/tests/device.c test_resource_priority.
+fn set_priority(this: u32, priority: u32) -> u32 {
+    const D3DPOOL_MANAGED: u32 = 1;
+    match lock().objects.get_mut(&this) {
+        Some(o) if o.pool == D3DPOOL_MANAGED => std::mem::replace(&mut o.priority, priority),
+        _ => 0,
+    }
+}
+
+/// GetPriority of a texture or buffer.
+// provenance: wine-informed dlls/wined3d/resource.c wined3d_resource_get_priority
+// Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
+fn get_priority(this: u32) -> u32 {
+    lock().objects.get(&this).map_or(0, |o| o.priority)
+}
+
+// provenance: wine-port dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data (lines 307-343) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// GetPrivateData: the entry's size through `size`; its bytes too when `data` isn't null and
 /// they fit (D3DERR_MOREDATA if not), an IUnknown with one more reference.
 // Wine: dlls/d3d9/d3d9_main.c d3d9_resource_get_private_data
@@ -4032,6 +4245,7 @@ pub mod IDirect3DDevice9 {
         ctx.memory.write(pMaterial, m);
         S_OK
     }
+// provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_light (lines 2090-2125) (borderline: see plans/PROVENANCE_INVENTORY.md)
 
     /// HRESULT (DWORD index; const D3DLIGHT9 *light)
     #[win32_derive::dllexport]
@@ -4438,9 +4652,22 @@ pub mod IDirect3DDevice9 {
         S_OK
     }
 
-    /// HRESULT (DWORD* pNumPasses)
+    /// HRESULT (DWORD* pNumPasses): as Wine's, D3DERR_UNSUPPORTEDTEXTUREFILTER while any
+    /// sampler's MINFILTER or MAGFILTER is D3DTEXF_NONE, D3DERR_CONFLICTINGRENDERSTATE when depth
+    /// or stencil is on and the depth-stencil surface is smaller than render target 0; else one
+    /// pass. A failure leaves *pNumPasses as it was (Wine's test_filter checks both).
+    /// Wine's E_FAIL for a non-filterable texture with a filter other than point isn't here:
+    /// every format winapi offers answers D3DUSAGE_QUERY_FILTER, so there's no such texture.
+    // provenance: wine-informed dlls/wined3d/device.c wined3d_device_validate_device
+    // Wine: dlls/wined3d/device.c wined3d_device_validate_device (d3d9/device.c
+    // d3d9_device_ValidateDevice); checks: dlls/d3d9/tests/device.c test_filter.
     #[win32_derive::dllexport]
     pub fn ValidateDevice(ctx: &mut Context, _this: u32, pNumPasses: u32) -> u32 {
+        const D3DERR_UNSUPPORTEDTEXTUREFILTER: u32 = 0x8876_0822;
+        const D3DERR_CONFLICTINGRENDERSTATE: u32 = 0x8876_0821;
+        const D3DTEXF_NONE: u32 = 0;
+        const D3DSAMP_MAGFILTER: usize = 5;
+        const D3DSAMP_MINFILTER: usize = 6;
         note("IDirect3DDevice9::ValidateDevice");
         if super::tracing() {
             log::info!(
@@ -4448,6 +4675,25 @@ pub mod IDirect3DDevice9 {
                 pNumPasses
             );
         }
+        let st = lock();
+        if st.sampler_states.iter().any(|t| {
+            t.get(D3DSAMP_MINFILTER) == Some(&D3DTEXF_NONE)
+                || t.get(D3DSAMP_MAGFILTER) == Some(&D3DTEXF_NONE)
+        }) {
+            return D3DERR_UNSUPPORTEDTEXTUREFILTER;
+        }
+        let rs = |i: usize| st.render_states.get(i).copied().unwrap_or(0);
+        // D3DRS_ZENABLE 7, D3DRS_ZWRITEENABLE 14, D3DRS_STENCILENABLE 52.
+        if rs(7) != 0 || rs(14) != 0 || rs(52) != 0 {
+            let size = |h: u32| st.objects.get(&h).map(|o| (o.width, o.height));
+            if let (Some((dw, dh)), Some((rw, rh))) =
+                (size(st.depth_stencil), size(st.render_targets[0]))
+                && (dw < rw || dh < rh)
+            {
+                return D3DERR_CONFLICTINGRENDERSTATE;
+            }
+        }
+        drop(st);
         if pNumPasses != 0 {
             ctx.memory.write::<u32>(pNumPasses, 1);
         }
@@ -4981,9 +5227,13 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::SetVertexShaderConstantI");
         let mut st = lock();
         let len = st.vs_const_i.len() as u32;
-        if reg_idx.saturating_add(count) > len {
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_vs_consts_i
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_vs_consts_i: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if data == 0 || reg_idx >= len {
             return D3DERR_INVALIDCALL;
         }
+        let count = count.min(len.saturating_sub(reg_idx));
         if let Some(b) = st.recording.as_mut() {
             let vals: Vec<[i32; 4]> = (0..count)
                 .map(|i| ctx.memory.read(data.wrapping_add(i.wrapping_mul(16))))
@@ -5009,9 +5259,13 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::GetVertexShaderConstantI");
         let st = lock();
         let len = st.vs_const_i.len() as u32;
-        if StartRegister.saturating_add(Count) > len {
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_get_vs_consts_i
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_get_vs_consts_i: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if pConstantData == 0 || StartRegister >= len {
             return D3DERR_INVALIDCALL;
         }
+        let Count = Count.min(len.saturating_sub(StartRegister));
         for i in 0..Count {
             ctx.memory.write::<[i32; 4]>(
                 pConstantData + 16 * i,
@@ -5034,9 +5288,13 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::SetVertexShaderConstantB");
         let mut st = lock();
         let len = st.vs_const_b.len() as u32;
-        if reg_idx.saturating_add(count) > len {
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_vs_consts_b
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_vs_consts_b: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if data == 0 || reg_idx >= len {
             return D3DERR_INVALIDCALL;
         }
+        let count = count.min(len.saturating_sub(reg_idx));
         if let Some(b) = st.recording.as_mut() {
             let vals: Vec<u32> = (0..count)
                 .map(|i| ctx.memory.read(data.wrapping_add(i.wrapping_mul(4))))
@@ -5062,9 +5320,13 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::GetVertexShaderConstantB");
         let st = lock();
         let len = st.vs_const_b.len() as u32;
-        if StartRegister.saturating_add(Count) > len {
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_get_vs_consts_b
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_get_vs_consts_b: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if pConstantData == 0 || StartRegister >= len {
             return D3DERR_INVALIDCALL;
         }
+        let Count = Count.min(len.saturating_sub(StartRegister));
         for i in 0..Count {
             ctx.memory.write::<u32>(
                 pConstantData + 4 * i,
@@ -5365,9 +5627,13 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::SetPixelShaderConstantI");
         let mut st = lock();
         let len = st.ps_const_i.len() as u32;
-        if reg_idx.saturating_add(count) > len {
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_ps_consts_i
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_ps_consts_i: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if data == 0 || reg_idx >= len {
             return D3DERR_INVALIDCALL;
         }
+        let count = count.min(len.saturating_sub(reg_idx));
         if let Some(b) = st.recording.as_mut() {
             let vals: Vec<[i32; 4]> = (0..count)
                 .map(|i| ctx.memory.read(data.wrapping_add(i.wrapping_mul(16))))
@@ -5393,9 +5659,13 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::GetPixelShaderConstantI");
         let st = lock();
         let len = st.ps_const_i.len() as u32;
-        if StartRegister.saturating_add(Count) > len {
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_get_ps_consts_i
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_get_ps_consts_i: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if pConstantData == 0 || StartRegister >= len {
             return D3DERR_INVALIDCALL;
         }
+        let Count = Count.min(len.saturating_sub(StartRegister));
         for i in 0..Count {
             ctx.memory.write::<[i32; 4]>(
                 pConstantData + 16 * i,
@@ -5418,9 +5688,13 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::SetPixelShaderConstantB");
         let mut st = lock();
         let len = st.ps_const_b.len() as u32;
-        if reg_idx.saturating_add(count) > len {
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_set_ps_consts_b
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_set_ps_consts_b: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if data == 0 || reg_idx >= len {
             return D3DERR_INVALIDCALL;
         }
+        let count = count.min(len.saturating_sub(reg_idx));
         if let Some(b) = st.recording.as_mut() {
             let vals: Vec<u32> = (0..count)
                 .map(|i| ctx.memory.read(data.wrapping_add(i.wrapping_mul(4))))
@@ -5446,9 +5720,13 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::GetPixelShaderConstantB");
         let st = lock();
         let len = st.ps_const_b.len() as u32;
-        if StartRegister.saturating_add(Count) > len {
+        // provenance: wine-informed dlls/wined3d/stateblock.c wined3d_stateblock_get_ps_consts_b
+        // Wine: dlls/wined3d/stateblock.c wined3d_stateblock_get_ps_consts_b: NULL or a first
+        // register past the end is D3DERR_INVALIDCALL; a count running past the end is clamped.
+        if pConstantData == 0 || StartRegister >= len {
             return D3DERR_INVALIDCALL;
         }
+        let Count = Count.min(len.saturating_sub(StartRegister));
         for i in 0..Count {
             ctx.memory.write::<u32>(
                 pConstantData + 4 * i,
@@ -5930,17 +6208,19 @@ pub mod IDirect3DSurface9 {
     }
 
     /// HRESULT (HDC* phdc)
+    // Wine: dlls/d3d9/surface.c d3d9_surface_GetDC
     #[win32_derive::dllexport]
-    pub fn GetDC(_ctx: &mut Context, _this: u32, _phdc: u32) -> u32 {
+    pub fn GetDC(ctx: &mut Context, this: u32, phdc: u32) -> u32 {
         note("IDirect3DSurface9::GetDC");
-        E_NOTIMPL
+        super::surface_get_dc(ctx, this, phdc)
     }
 
     /// HRESULT (HDC hdc)
+    // Wine: dlls/d3d9/surface.c d3d9_surface_ReleaseDC
     #[win32_derive::dllexport]
-    pub fn ReleaseDC(_ctx: &mut Context, _this: u32, _hdc: u32) -> u32 {
+    pub fn ReleaseDC(_ctx: &mut Context, this: u32, hdc: u32) -> u32 {
         note("IDirect3DSurface9::ReleaseDC");
-        E_NOTIMPL
+        super::surface_release_dc(this, hdc)
     }
 }
 
@@ -6179,17 +6459,19 @@ pub mod IDirect3DVertexBuffer9 {
     }
 
     /// DWORD (DWORD PriorityNew)
+    // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
     #[win32_derive::dllexport]
-    pub fn SetPriority(_ctx: &mut Context, _this: u32, _PriorityNew: u32) -> u32 {
+    pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DVertexBuffer9::SetPriority");
-        0
+        set_priority(this, PriorityNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
     #[win32_derive::dllexport]
-    pub fn GetPriority(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVertexBuffer9::GetPriority");
-        0
+        get_priority(this)
     }
 
     /// void ()
@@ -6363,17 +6645,19 @@ pub mod IDirect3DIndexBuffer9 {
     }
 
     /// DWORD (DWORD PriorityNew)
+    // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
     #[win32_derive::dllexport]
-    pub fn SetPriority(_ctx: &mut Context, _this: u32, _PriorityNew: u32) -> u32 {
+    pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DIndexBuffer9::SetPriority");
-        0
+        set_priority(this, PriorityNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
     #[win32_derive::dllexport]
-    pub fn GetPriority(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DIndexBuffer9::GetPriority");
-        0
+        get_priority(this)
     }
 
     /// void ()
@@ -6548,17 +6832,19 @@ pub mod IDirect3DTexture9 {
     }
 
     /// DWORD (DWORD PriorityNew)
+    // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
     #[win32_derive::dllexport]
-    pub fn SetPriority(_ctx: &mut Context, _this: u32, _PriorityNew: u32) -> u32 {
+    pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DTexture9::SetPriority");
-        0
+        set_priority(this, PriorityNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
     #[win32_derive::dllexport]
-    pub fn GetPriority(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DTexture9::GetPriority");
-        0
+        get_priority(this)
     }
 
     /// void ()
@@ -6802,17 +7088,19 @@ pub mod IDirect3DCubeTexture9 {
     }
 
     /// DWORD (DWORD PriorityNew)
+    // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
     #[win32_derive::dllexport]
-    pub fn SetPriority(_ctx: &mut Context, _this: u32, _PriorityNew: u32) -> u32 {
+    pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DCubeTexture9::SetPriority");
-        0
+        set_priority(this, PriorityNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
     #[win32_derive::dllexport]
-    pub fn GetPriority(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DCubeTexture9::GetPriority");
-        0
+        get_priority(this)
     }
 
     /// void ()
@@ -7049,17 +7337,19 @@ pub mod IDirect3DVolumeTexture9 {
     }
 
     /// DWORD (DWORD PriorityNew)
+    // Wine: dlls/wined3d/resource.c wined3d_resource_set_priority
     #[win32_derive::dllexport]
-    pub fn SetPriority(_ctx: &mut Context, _this: u32, _PriorityNew: u32) -> u32 {
+    pub fn SetPriority(_ctx: &mut Context, this: u32, PriorityNew: u32) -> u32 {
         note("IDirect3DVolumeTexture9::SetPriority");
-        0
+        set_priority(this, PriorityNew)
     }
 
     /// DWORD ()
+    // Wine: dlls/wined3d/resource.c wined3d_resource_get_priority
     #[win32_derive::dllexport]
-    pub fn GetPriority(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn GetPriority(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DVolumeTexture9::GetPriority");
-        0
+        get_priority(this)
     }
 
     /// void ()

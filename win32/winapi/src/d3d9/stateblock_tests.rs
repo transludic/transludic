@@ -14,6 +14,7 @@
 //   Copyright (C) 2008 Rico Schüller
 // Distributed under the GNU Lesser General Public License, version 2.1 or (at your
 // option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+// provenance-file: wine-data wine-12.0-rc1 dlls/d3d9/tests/stateblock.c, dlls/d3d9/tests/device.c (ported test framework and event chains) (LGPL-2.1-or-later)
 
 //! State blocks against Wine's own checks: dlls/d3d9/tests/stateblock.c test_state_management
 //! (its event chains over shader constants, lights, transforms, render states and resources,

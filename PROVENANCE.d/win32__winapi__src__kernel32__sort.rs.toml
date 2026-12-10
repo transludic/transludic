@@ -1,0 +1,13 @@
+# win32/winapi/src/kernel32/sort.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/sort.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["compare_string", "append_*_weights", "compare_sortkeys"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernelbase/locale.c compare_string, append_*_weights, compare_sortkeys"]
+introduced_by = []
+found_by = "lane"
+status = "being-replaced"
+replaced_by = {branch = "k32cov (regeneration)"}
+note = ""
+clean_source = "Microsoft's published sort weight tables (pending a download OK)"

@@ -82,12 +82,16 @@ mod locked_state;
 pub mod memstat;
 pub mod mpr;
 pub mod msacm32;
+pub mod msacm32_adpcm_wine;
 pub mod msimg32;
 pub mod msvcrt;
 pub mod msvfw32;
 pub mod netapi32;
 pub mod ntdll;
 pub mod ole32;
+mod ole32_inproc;
+#[cfg(test)]
+mod ole32_inproc_tests;
 pub mod oleacc;
 pub mod oleaut32;
 pub mod opengl32;
@@ -141,8 +145,8 @@ pub mod xinput1_3;
 /// reported against the module, e.g. d3dx9_27!D3DXCreateMesh for d3dx9_29).
 ///
 /// - sdl264: SDL2's 64-bit Windows build is SDL264.dll.
-/// - d3dx9_29, d3dx9_30, d3dx9_31, d3dx9_41 -> d3dx9_27. Wine builds every d3dx9_NN from
-///   dlls/d3dx9_36 with -DD3DX_SDK_VERSION=NN. The code that reads it (wine-12.0-rc1) is:
+/// - d3dx9_29, d3dx9_30, d3dx9_31, d3dx9_34, d3dx9_35, d3dx9_41 -> d3dx9_27. Wine builds every
+///   d3dx9_NN from dlls/d3dx9_36 with -DD3DX_SDK_VERSION=NN. The code that reads it (wine-12.0-rc1) is:
 ///   effect.c:4298/4601 (>= 26: DeleteParameterBlock), effect.c:4442/4605 and
 ///   include/d3dx9effect.h:291/295 (>= 27: SetRawValue), include/d3dx9effect.h:200-206
 ///   (IID_ID3DXEffect: <= 25, == 26, else), effect.c:6701 and shader.c:457 (<= 36:
@@ -150,7 +154,7 @@ pub mod xinput1_3;
 ///   shader.c:460 (== 42, == 43, < 42: which compiler), include/d3dx9shader.h:119 (< 43:
 ///   IID_ID3DXConstantTable) and main.c:31 D3DXCheckVersion (the DLL's own version; winapi
 ///   has no D3DXCheckVersion, so no alias answers it wrongly). Every one of those gives 29,
-///   30 and 31 the same result as 27, as do the thresholds vkd3d applies to the version
+///   30, 31, 34 and 35 the same result as 27, as do the thresholds vkd3d applies to the version
 ///   shader.c:465 passes its HLSL compiler (vkd3d_utils_main.c: > 43, >= 37, <= 39, < 42);
 ///   d3dx9_27/sdk_version_tests.rs checks the table. 41 differs only where HLSL is compiled:
 ///   no D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY (> 36), and vkd3d's >= 37 and <= 39
@@ -171,6 +175,11 @@ pub const DLL_ALIASES: &[(&str, &str)] = &[
     ("d3dx9_29", "d3dx9_27"),
     ("d3dx9_30", "d3dx9_27"),
     ("d3dx9_31", "d3dx9_27"),
+    // Crysis (d3dx9_34, shipped in its DirectX cab) and the UT3 demo (d3dx9_35): Microsoft's
+    // copies are not translated, winapi's is far smaller (deusex-web plans/BUNDLED_MS_DLLS.md,
+    // bucket 2; issue 0951).
+    ("d3dx9_34", "d3dx9_27"),
+    ("d3dx9_35", "d3dx9_27"),
     ("d3dx9_41", "d3dx9_27"),
 ];
 
@@ -557,6 +566,16 @@ macro_rules! __win64 {
 #[macro_export]
 macro_rules! __win64 {
     ($($item:tt)*) => {};
+}
+
+/// A builtin that does nothing because Wine does nothing there either (a conformant no-op, not
+/// a gap): `crate::wine_noop!("dlls/ddraw/ddraw.c ddraw7_Compact")`, the Wine source file and
+/// function it matches. win32-derive refuses it without one, and its silent-stub check
+/// (IGNORES) doesn't count the body. Never for a body that does less than Wine: that's
+/// faked!.
+#[macro_export]
+macro_rules! wine_noop {
+    ($cite:literal) => {};
 }
 
 macro_rules! stub {
