@@ -43,6 +43,8 @@ mod edge_tests_review;
 mod tests_flip_chain;
 #[cfg(test)]
 mod tests_flip_rotate;
+#[cfg(test)]
+mod tests_faked_stubs;
 
 pub use d3d::*;
 pub use ddraw::*;

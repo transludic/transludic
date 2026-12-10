@@ -1009,6 +1009,7 @@ pub mod IDirect3DDevice3 {
         _flags: u32,
     ) -> u32 {
         note("IDirect3DDevice3::BeginIndexed");
+        crate::faked::faked!("d3d6", "IDirect3DDevice3::BeginIndexed/Vertex/Index/End: immediate-mode primitives aren't drawn (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1016,6 +1017,7 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn Vertex(_ctx: &mut Context, _this: u32, _vertex: u32) -> u32 {
         note("IDirect3DDevice3::Vertex");
+        crate::faked::faked!("d3d6", "IDirect3DDevice3::Vertex: immediate-mode primitives aren't drawn (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1023,6 +1025,7 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn Index(_ctx: &mut Context, _this: u32, _wVertexIndex: u32) -> u32 {
         note("IDirect3DDevice3::Index");
+        crate::faked::faked!("d3d6", "IDirect3DDevice3::Index: immediate-mode primitives aren't drawn (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1030,6 +1033,7 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn End(_ctx: &mut Context, _this: u32, _dwFlags: u32) -> u32 {
         note("IDirect3DDevice3::End");
+        crate::faked::faked!("d3d6", "IDirect3DDevice3::End: immediate-mode primitives aren't drawn (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1313,6 +1317,7 @@ pub mod IDirect3DDevice3 {
         ret: u32,
     ) -> u32 {
         note("IDirect3DDevice3::ComputeSphereVisibility");
+        crate::faked::faked!("d3d6", "IDirect3DDevice3::ComputeSphereVisibility: every sphere is reported visible (no clip test)");
         for i in 0..sphere_count {
             ctx.memory.write::<u32>(ret + 4 * i, 0);
         }
@@ -1556,6 +1561,7 @@ pub mod IDirect3DViewport3 {
         _offscreen: u32,
     ) -> u32 {
         note("IDirect3DViewport3::TransformVertices");
+        crate::faked::faked!("d3d6", "IDirect3DViewport3::TransformVertices: refused (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1563,6 +1569,7 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn LightElements(_ctx: &mut Context, _this: u32, _element_count: u32, _data: u32) -> u32 {
         note("IDirect3DViewport3::LightElements");
+        crate::faked::faked!("d3d6", "IDirect3DViewport3::LightElements: refused (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1622,6 +1629,7 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn AddLight(_ctx: &mut Context, _this: u32, _light: u32) -> u32 {
         note("IDirect3DViewport3::AddLight");
+        crate::faked::faked!("d3d6", "IDirect3DViewport3::AddLight: accepted, but the viewport's lights don't light anything");
         DD_OK
     }
 
@@ -1629,6 +1637,7 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn DeleteLight(_ctx: &mut Context, _this: u32, _light: u32) -> u32 {
         note("IDirect3DViewport3::DeleteLight");
+        crate::faked::faked!("d3d6", "IDirect3DViewport3::DeleteLight: accepted; the viewport keeps no lights");
         DD_OK
     }
 
@@ -1636,6 +1645,7 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn NextLight(_ctx: &mut Context, _this: u32, _ref_: u32, _light: u32, _flags: u32) -> u32 {
         note("IDirect3DViewport3::NextLight");
+        crate::faked::faked!("d3d6", "IDirect3DViewport3::NextLight: refused (DDERR_UNSUPPORTED; the viewport keeps no lights)");
         DDERR_UNSUPPORTED
     }
 

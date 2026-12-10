@@ -314,6 +314,7 @@ pub mod IDirectDraw {
         _dst_surface: u32,
     ) -> u32 {
         note("IDirectDraw::DuplicateSurface");
+        crate::faked::faked!("d3d6", "IDirectDraw::DuplicateSurface: refused (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -616,6 +617,7 @@ pub mod IDirectDraw4 {
         _dst_surface: u32,
     ) -> u32 {
         note("IDirectDraw4::DuplicateSurface");
+        crate::faked::faked!("d3d6", "IDirectDraw4::DuplicateSurface: refused (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1137,6 +1139,7 @@ pub mod IDirectDrawSurface4 {
     #[win32_derive::dllexport]
     pub fn BltBatch(_ctx: &mut Context, _this: u32, _batch: u32, _count: u32, _flags: u32) -> u32 {
         note("IDirectDrawSurface4::BltBatch");
+        crate::faked::faked!("d3d6", "IDirectDrawSurface4::BltBatch: refused (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1515,6 +1518,10 @@ pub mod IDirectDrawSurface4 {
         note("IDirectDrawSurface4::SetColorKey");
         const DDCKEY_SRCBLT: u32 = 8;
         if flags & DDCKEY_SRCBLT == 0 {
+            crate::faked::faked!(
+                "d3d6",
+                "IDirectDrawSurface4::SetColorKey: destination and overlay keys are accepted and ignored"
+            );
             return DD_OK;
         }
         let key = (color_key != 0).then(|| ctx.memory.read::<[u32; 2]>(color_key));
