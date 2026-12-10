@@ -375,9 +375,9 @@ pub fn GetConsoleCursorInfo(ctx: &mut Context, hConsoleOutput: u32, lpInfo: u32)
         super::set_last_error(ERROR_INVALID_ACCESS);
         return false;
     }
-    let mut info = [0u8; 8];
-    info[..4].copy_from_slice(&size.to_le_bytes());
-    info[4..].copy_from_slice(&visible.to_le_bytes());
+    let mut info = Vec::with_capacity(8);
+    info.extend_from_slice(&size.to_le_bytes());
+    info.extend_from_slice(&visible.to_le_bytes());
     if !crate::guest::write_bytes(&mut ctx.memory, lpInfo, &info) {
         crate::guest::bad_pointer("GetConsoleCursorInfo", lpInfo);
         return false;
@@ -482,8 +482,10 @@ pub fn WriteConsoleOutputCharacterA(
             return Ok(0u32);
         };
         let n = n.min(text.len());
-        if let (Some(cells), Some(src)) = (c.chars.get_mut(s..s.saturating_add(n)), text.get(..n)) {
-            cells.copy_from_slice(src);
+        if let Some(cells) = c.chars.get_mut(s..s.saturating_add(n)) {
+            for (cell, b) in cells.iter_mut().zip(text.iter().copied()) {
+                *cell = b;
+            }
         }
         log::debug!("console: write {:?} at ({x}, {y})", String::from_utf8_lossy(text.get(..n).unwrap_or(&[])));
         Ok(n as u32)

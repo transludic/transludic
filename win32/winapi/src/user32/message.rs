@@ -1268,7 +1268,7 @@ fn accelerators(ctx: &Context, table: u32) -> Vec<(u16, u16, u16)> {
     let mut at = table;
     while table != 0 && out.len() < 0x1000 {
         let Some(b) = crate::guest::bytes(&ctx.memory, at, 8) else { break };
-        let w = |i: usize| b.get(i..i + 2).and_then(|c| c.try_into().ok()).map_or(0, u16::from_le_bytes);
+        let w = |i: usize| b.get(i..i.saturating_add(2)).and_then(|c| c.try_into().ok()).map_or(0, u16::from_le_bytes);
         let (flags, key, cmd) = (w(0), w(2), w(4));
         out.push((flags & 0x7f, key, cmd));
         if flags & 0x80 != 0 {
@@ -1296,7 +1296,7 @@ const FALT: u16 = 0x10;
 // provenance: wine-informed dlls/win32u/menu.c translate_accelerator, NtUserTranslateAccelerator
 fn translate_accelerator(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: u32, ansi: bool) -> i32 {
     let Some(b) = crate::guest::bytes(&ctx.memory, msg, 16) else { return 0 };
-    let d = |i: usize| b.get(i..i + 4).and_then(|c| c.try_into().ok()).map_or(0, u32::from_le_bytes);
+    let d = |i: usize| b.get(i..i.saturating_add(4)).and_then(|c| c.try_into().ok()).map_or(0, u32::from_le_bytes);
     let (message, mut wparam, lparam) = (d(4), d(8), d(12));
     const WM_KEYDOWN: u32 = 0x100;
     const WM_CHAR: u32 = 0x102;
@@ -1345,6 +1345,7 @@ fn translate_accelerator(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: u32,
     0
 }
 
+// Wine: dlls/user32/menu.c TranslateAcceleratorA (NtUserTranslateAccelerator)
 #[win32_derive::dllexport]
 pub fn TranslateAcceleratorA(
     ctx: &mut Context,

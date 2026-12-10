@@ -127,12 +127,12 @@ fn context_block(ctx: &mut Context, himc: u32) -> Option<u32> {
     let comp = imcc_with_size(ctx, 96);
     let cand = imcc_with_size(ctx, 144);
     let guide = imcc_with_size(ctx, 28);
-    put_u32(ctx, p + IC_MSG_BUF, msg_buf);
-    put_u32(ctx, p + IC_COMP_STR, comp);
-    put_u32(ctx, p + IC_CAND_INFO, cand);
-    put_u32(ctx, p + IC_GUIDE_LINE, guide);
-    for i in 0..4 {
-        put_u32(ctx, p + IC_CAND_FORM + i * 32, !0);
+    put_u32(ctx, p.wrapping_add(IC_MSG_BUF), msg_buf);
+    put_u32(ctx, p.wrapping_add(IC_COMP_STR), comp);
+    put_u32(ctx, p.wrapping_add(IC_CAND_INFO), cand);
+    put_u32(ctx, p.wrapping_add(IC_GUIDE_LINE), guide);
+    for i in 0u32..4 {
+        put_u32(ctx, p.wrapping_add(IC_CAND_FORM).wrapping_add(i.wrapping_mul(32)), !0);
     }
     BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(himc, p);
     Some(p)
@@ -143,7 +143,7 @@ fn context_block(ctx: &mut Context, himc: u32) -> Option<u32> {
 #[win32_derive::dllexport]
 pub fn ImmCreateContext(_ctx: &mut Context) -> u32 {
     let mut created = CREATED.lock().unwrap_or_else(|e| e.into_inner());
-    let himc = created.iter().max().copied().unwrap_or(DEFAULT_HIMC) + 4;
+    let himc = created.iter().max().copied().unwrap_or(DEFAULT_HIMC).wrapping_add(4);
     created.push(himc);
     himc
 }
@@ -164,7 +164,7 @@ pub fn ImmDestroyContext(ctx: &mut Context, hIMC: u32) -> bool {
     // INPUTCONTEXT.
     if let Some(p) = block {
         for at in [IC_COMP_STR, IC_CAND_INFO, IC_GUIDE_LINE, IC_MSG_BUF] {
-            if let Some(h) = get_u32(ctx, p + at).filter(|&h| h != 0) {
+            if let Some(h) = get_u32(ctx, p.wrapping_add(at)).filter(|&h| h != 0) {
                 crate::kernel32::GlobalFree(ctx, crate::Ptr::new(h));
             }
         }
@@ -225,7 +225,7 @@ pub fn ImmGetDefaultIMEWnd(_ctx: &mut Context, _hWnd: u32) -> u32 {
 // provenance: wine-informed dlls/imm32/imm.c ImmGetOpenStatus
 #[win32_derive::dllexport]
 pub fn ImmGetOpenStatus(ctx: &mut Context, hIMC: u32) -> bool {
-    context_block(ctx, hIMC).and_then(|p| get_u32(ctx, p + IC_FOPEN)).is_some_and(|v| v != 0)
+    context_block(ctx, hIMC).and_then(|p| get_u32(ctx, p.wrapping_add(IC_FOPEN))).is_some_and(|v| v != 0)
 }
 
 /// ImmSetOpenStatus: stores fOpen, TRUE; FALSE for a handle that isn't a context. Wine:
@@ -238,10 +238,10 @@ pub fn ImmSetOpenStatus(ctx: &mut Context, hIMC: u32, fOpen: bool) -> bool {
     let Some(p) = context_block(ctx, hIMC) else {
         return false;
     };
-    if get_u32(ctx, p + IC_FOPEN) != Some(fOpen as u32) {
+    if get_u32(ctx, p.wrapping_add(IC_FOPEN)) != Some(fOpen as u32) {
         crate::faked::faked!("imm32", "ImmSetOpenStatus: no WM_IME_NOTIFY(IMN_SETOPENSTATUS) sent");
     }
-    put_u32(ctx, p + IC_FOPEN, fOpen as u32)
+    put_u32(ctx, p.wrapping_add(IC_FOPEN), fOpen as u32)
 }
 
 /// ImmGetConversionStatus: the context's conversion and sentence modes (either pointer may be
@@ -253,8 +253,8 @@ pub fn ImmGetConversionStatus(ctx: &mut Context, hIMC: u32, lpfdwConversion: u32
     let Some(p) = context_block(ctx, hIMC) else {
         return false;
     };
-    let conversion = get_u32(ctx, p + IC_CONVERSION).unwrap_or(0);
-    let sentence = get_u32(ctx, p + IC_SENTENCE).unwrap_or(0);
+    let conversion = get_u32(ctx, p.wrapping_add(IC_CONVERSION)).unwrap_or(0);
+    let sentence = get_u32(ctx, p.wrapping_add(IC_SENTENCE)).unwrap_or(0);
     (lpfdwConversion == 0 || put_u32(ctx, lpfdwConversion, conversion))
         && (lpfdwSentence == 0 || put_u32(ctx, lpfdwSentence, sentence))
 }
@@ -268,10 +268,10 @@ pub fn ImmSetConversionStatus(ctx: &mut Context, hIMC: u32, fdwConversion: u32, 
     let Some(p) = context_block(ctx, hIMC) else {
         return false;
     };
-    if get_u32(ctx, p + IC_CONVERSION) != Some(fdwConversion) || get_u32(ctx, p + IC_SENTENCE) != Some(fdwSentence) {
+    if get_u32(ctx, p.wrapping_add(IC_CONVERSION)) != Some(fdwConversion) || get_u32(ctx, p.wrapping_add(IC_SENTENCE)) != Some(fdwSentence) {
         crate::faked::faked!("imm32", "ImmSetConversionStatus: no WM_IME_NOTIFY sent");
     }
-    put_u32(ctx, p + IC_CONVERSION, fdwConversion) && put_u32(ctx, p + IC_SENTENCE, fdwSentence)
+    put_u32(ctx, p.wrapping_add(IC_CONVERSION), fdwConversion) && put_u32(ctx, p.wrapping_add(IC_SENTENCE), fdwSentence)
 }
 
 /// ImmGetVirtualKey: the key the IME took (none was: 0) for the window's context;

@@ -93,7 +93,7 @@ impl Stations {
         self.next_handle = self.next_handle.wrapping_add(4);
         self.handles.insert(h, id);
         if let Some(s) = self.stations.get_mut(&id) {
-            s.handles += 1;
+            s.handles = s.handles.wrapping_add(1);
         }
         h
     }
@@ -139,7 +139,7 @@ fn create(ctx: &Context, addr: u32, ansi: bool, flags: u32) -> u32 {
         }
         None => {
             let id = s.next_station;
-            s.next_station += 1;
+            s.next_station = s.next_station.wrapping_add(1);
             s.stations.insert(id, Station { name, handles: 0 });
             set_last_error(0);
             s.open_handle(id)
@@ -277,8 +277,8 @@ fn object_flags(ctx: &mut Context, handle: u32, pvInfo: u32, nLength: u32, lpnLe
         return false;
     }
     let flags = if visible { WSF_VISIBLE } else { 0 };
-    let mut info = [0u8; 12];
-    info[8..].copy_from_slice(&flags.to_le_bytes());
+    let mut info = vec![0u8; 8];
+    info.extend_from_slice(&flags.to_le_bytes());
     put(ctx, pvInfo, &info)
 }
 
@@ -306,7 +306,7 @@ pub fn GetUserObjectInformationA(
             };
             let ansi: Vec<u8> = text.iter().map(|&c| crate::kernel32::unicode_to_cp1252(c).unwrap_or(b'?')).collect();
             if lpnLengthNeeded != 0 {
-                let needed = if ansi.len() as u32 > nLength { text.len() as u32 * 2 } else { ansi.len() as u32 };
+                let needed = if ansi.len() as u32 > nLength { (text.len() as u32).saturating_mul(2) } else { ansi.len() as u32 };
                 put(ctx, lpnLengthNeeded, &needed.to_le_bytes());
             }
             if ansi.len() as u32 > nLength {
@@ -343,7 +343,7 @@ pub fn GetUserObjectInformationW(
                     return false;
                 }
             };
-            let size = text.len() as u32 * 2;
+            let size = (text.len() as u32).saturating_mul(2);
             if lpnLengthNeeded != 0 {
                 put(ctx, lpnLengthNeeded, &size.to_le_bytes());
             }

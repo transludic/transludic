@@ -56,13 +56,21 @@ fn normalize_date(t: SystemTime) -> Option<SystemTime> {
         return None;
     }
     let days_in = [31, if leap(y) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if d < 1 || d > *days_in.get((m - 1) as usize)? {
+    let mi = m.checked_sub(1)? as usize;
+    if d < 1 || d > *days_in.get(mi)? {
         return None;
     }
     // Day of week (0 = Sunday), Sakamoto's method.
     let offs = [0u32, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-    let yy = if m < 3 { y - 1 } else { y };
-    let dow = (yy + yy / 4 - yy / 100 + yy / 400 + offs.get((m - 1) as usize)? + d) % 7;
+    // (y >= 1601 and d <= 31: no overflow; checked all the same.)
+    let yy = if m < 3 { y.checked_sub(1)? } else { y };
+    let dow = yy
+        .checked_add(yy / 4)?
+        .checked_sub(yy / 100)?
+        .checked_add(yy / 400)?
+        .checked_add(*offs.get(mi)?)?
+        .checked_add(d)?
+        % 7;
     Some([t[0], t[1], dow as u16, t[3], 0, 0, 0, 0])
 }
 
@@ -74,14 +82,14 @@ fn pattern_len(p: &[u16], accept: &str) -> usize {
         let mut i = 1;
         while let Some(&c) = p.get(i) {
             if c != u16::from(b'\'') {
-                i += 1;
+                i = i.saturating_add(1);
                 continue;
             }
-            i += 1;
+            i = i.saturating_add(1);
             if p.get(i) != Some(&u16::from(b'\'')) {
                 return i;
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
         return p.len();
     }
@@ -96,14 +104,14 @@ fn quoted(p: &[u16], count: usize, out: &mut Vec<u16>) {
     let mut i = 1;
     while i < count {
         if p.get(i) == Some(&u16::from(b'\'')) {
-            i += 1;
+            i = i.saturating_add(1);
         }
         if i < count {
             if let Some(&c) = p.get(i) {
                 out.push(c);
             }
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 }
 
@@ -153,9 +161,9 @@ fn date_format(loc: &'static super::locale_data::Locale, flags: u32, time: Optio
             '\'' => quoted(p, count, &mut out),
             'y' => push_num(&mut out, if count <= 2 { year % 100 } else { year }, 2),
             'M' if count <= 2 => push_num(&mut out, month, count),
-            'M' => push_info(&mut out, loc, if count == 3 { LOCALE_SABBREVMONTHNAME1 } else { LOCALE_SMONTHNAME1 } + month - 1),
+            'M' => push_info(&mut out, loc, (if count == 3 { LOCALE_SABBREVMONTHNAME1 } else { LOCALE_SMONTHNAME1 }).wrapping_add(month).wrapping_sub(1)),
             'd' if count <= 2 => push_num(&mut out, day, count),
-            'd' => push_info(&mut out, loc, if count == 3 { LOCALE_SABBREVDAYNAME1 } else { LOCALE_SDAYNAME1 } + (dow + 6) % 7),
+            'd' => push_info(&mut out, loc, (if count == 3 { LOCALE_SABBREVDAYNAME1 } else { LOCALE_SDAYNAME1 }).wrapping_add(dow.wrapping_add(6) % 7)),
             'g' => {}
             _ => out.push(first),
         }
@@ -263,7 +271,7 @@ fn answer(ctx: &mut Context, text: &[u16], buf: u32, len: i32, ansi: bool) -> i3
     // Too small for the W form: Wine's lstrcpynW, len - 1 units and a NUL. (The A form converts
     // with WideCharToMultiByte, which writes what fits without a NUL.)
     if !ansi && fit < units.len() && fit > 0 {
-        units.truncate(fit - 1);
+        units.truncate(fit.saturating_sub(1));
         units.push(0);
     }
     let bytes: Vec<u8> = if ansi {

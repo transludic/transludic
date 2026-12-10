@@ -51,11 +51,13 @@ fn time_period(uPeriod: u32) -> u32 {
     if (1..=65535).contains(&uPeriod) { TIMERR_NOERROR } else { TIMERR_NOCANDO }
 }
 
+// Wine: dlls/kernel32/sync.c timeBeginPeriod
 #[win32_derive::dllexport]
 pub fn timeBeginPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
     time_period(uPeriod)
 }
 
+// Wine: dlls/kernel32/sync.c timeEndPeriod
 // Wine: dlls/kernel32/sync.c timeEndPeriod
 #[win32_derive::dllexport]
 pub fn timeEndPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
