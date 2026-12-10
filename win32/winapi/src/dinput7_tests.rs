@@ -390,9 +390,8 @@ fn create_device_ex_refuses_other_iids() {
 }
 
 /// Wine's tests/dinput.c test_GetDeviceStatus and dinput.c dinput7_GetDeviceStatus: NULL is
-/// E_POINTER; never initialized DIERR_NOTINITIALIZED; a GUID CreateDevice can't make
-/// DI_NOTATTACHED (Wine; the test's todo_wine row says Windows gives DIERR_DEVICENOTREG);
-/// the system mouse DI_OK.
+/// E_POINTER; never initialized DIERR_NOTINITIALIZED; GUID_Unknown DIERR_DEVICENOTREG (the
+/// test's todo_wine row: Windows' answer; Wine gives DI_NOTATTACHED); the system mouse DI_OK.
 #[test]
 fn get_device_status_as_wine() {
     in_own_process(
@@ -409,7 +408,10 @@ fn get_device_status_as_wine() {
             let di = initialized(ctx);
             assert_eq!(IDirectInput7::GetDeviceStatus(ctx, di, 0), E_POINTER);
             let g = unknown_guid(ctx);
-            assert_eq!(IDirectInput7::GetDeviceStatus(ctx, di, g), DI_NOTATTACHED);
+            assert_eq!(
+                IDirectInput7::GetDeviceStatus(ctx, di, g),
+                crate::dinput::DIERR_DEVICENOTREG
+            );
             let g = write_guid(ctx, &crate::dinput::GUID_SysMouse);
             assert_eq!(IDirectInput7::GetDeviceStatus(ctx, di, g), DI_OK);
         },

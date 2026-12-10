@@ -276,9 +276,10 @@ pub mod IDirectInput7 {
 
     /// HRESULT (REFGUID rguidInstance)
     // Wine: dlls/dinput/dinput.c dinput7_GetDeviceStatus: no guid is E_POINTER, an object
-    // never initialized DIERR_NOTINITIALIZED, a device CreateDevice can't make DI_NOTATTACHED
-    // (Wine's tests/dinput.c test_GetDeviceStatus marks GUID_Unknown todo_wine: Windows says
-    // DIERR_DEVICENOTREG there; Wine's value is kept, as the review asked).
+    // never initialized DIERR_NOTINITIALIZED, a device CreateDevice can't make DI_NOTATTACHED.
+    // Microsoft first (CLAUDE.md): Wine's tests/dinput.c test_GetDeviceStatus expects
+    // DIERR_DEVICENOTREG for GUID_Unknown (todo_wine: what Windows answers), so a GUID that is
+    // no device is DIERR_DEVICENOTREG here; other CreateDevice failures DI_NOTATTACHED.
     #[win32_derive::dllexport]
     pub fn GetDeviceStatus(ctx: &mut Context, this: u32, rguidInstance: u32) -> u32 {
         note("IDirectInput7::GetDeviceStatus");
@@ -293,6 +294,7 @@ pub mod IDirectInput7 {
                 crate::dinput8::IDirectInputDevice8::Release(ctx, device);
                 DI_OK
             }
+            Err(crate::dinput::DIERR_DEVICENOTREG) => crate::dinput::DIERR_DEVICENOTREG,
             Err(_) => DI_NOTATTACHED,
         }
     }
