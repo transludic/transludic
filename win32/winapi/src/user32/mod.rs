@@ -36,6 +36,8 @@ mod window;
 #[cfg(test)]
 mod tests_thread_quit;
 #[cfg(test)]
+mod tests_wndproc_guard;
+#[cfg(test)]
 mod wine_tests;
 mod winstation;
 #[cfg(test)]

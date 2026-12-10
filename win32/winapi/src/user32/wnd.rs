@@ -189,7 +189,13 @@ pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32
     if wndproc == 0 {
         return super::DefWindowProcW(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l);
     }
-    let f: Cont = ctx.indirect32(wndproc);
+    // (A procedure address that isn't code, set by the program: Windows faults calling it;
+    // here 0, logged, not a host panic.)
+    let Some(f) = ctx.try_indirect32(wndproc) else {
+        crate::guest::bad_pointer("window procedure", wndproc);
+        return 0;
+    };
+    let f: Cont = f;
     super::message::in_window_proc(|| ctx.call_guest(f, &[hwnd, msg, w, l]))
 }
 

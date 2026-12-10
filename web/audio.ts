@@ -8,17 +8,19 @@
 
 import { Resampler } from "./resample.js";
 
-// Counters at the ring's start, as i32 slots: bytes written, bytes read, page playing.
-import { publishAudioState, READ, RUNNING, WRITE } from "./audiostate.js";
+// Counters at the ring's start, as i32 slots: bytes written, bytes read, page playing, player
+// gone.
+import { publishAudioState, READ, RELEASED, RUNNING, WRITE } from "./audiostate.js";
 
-const processor = `
+/** The ring's player, run in the AudioWorklet (exported for web/audio_test.mjs). */
+export const processor = `
 const Resampler = ${Resampler.toString()};
 
 class RingPlayer extends AudioWorkletProcessor {
   constructor(options) {
     super();
     const { memory, counters, data, size, rate, channels, fade } = options.processorOptions;
-    this.counters = new Int32Array(memory, counters, 3);
+    this.counters = new Int32Array(memory, counters, 4);
     this.samples = new Int16Array(memory, data, size >> 1);
     this.size = size;
     this.frameBytes = 2 * channels;
@@ -63,7 +65,11 @@ class RingPlayer extends AudioWorkletProcessor {
     this.lastReport = 0;
     // The program closed the stream (closeAudio): play no more, and let the node go.
     this.stopped = false;
-    this.port.onmessage = () => { this.stopped = true; };
+    this.port.onmessage = () => {
+      this.stopped = true;
+      // Done with the ring (process() reads nothing once stopped): the program may reuse it.
+      Atomics.store(this.counters, ${RELEASED}, 1);
+    };
     // ?audiotap: the frames this player outputs, posted to the page in blocks (lossless).
     this.tap = options.processorOptions.tap ? { l: new Float32Array(8192), r: new Float32Array(8192), n: 0 } : undefined;
   }
@@ -108,6 +114,15 @@ class RingPlayer extends AudioWorkletProcessor {
   }
   process(_inputs, outputs) {
     if (this.stopped) return false;
+    // Not playing for the program (a context just resumed whose page hasn't published "running"
+    // yet, which skips what the ring held): silence, the ring left alone (issue 969).
+    if (Atomics.load(this.counters, ${RUNNING}) === 0) {
+      this.gain = 0;
+      this.muted = true;
+      if (this.tap) this.tapOut(outputs[0], outputs[0][0].length);
+      this.report();
+      return true;
+    }
     const out = outputs[0];
     const n = out[0].length;
     const rs = this.resampler;
@@ -146,8 +161,10 @@ class RingPlayer extends AudioWorkletProcessor {
       this.fed();
       rs.push(this.samples, (read % this.size) >> 1, need, this.size >> 1, 1 / 32768);
       let peak = rs.render(out, n);
+      // Only if the page didn't skip the ring meanwhile (publishAudioState: READ = WRITE on a
+      // resume), which a plain store would undo (issue 969). Its skip is seen next time.
       this.read = (read + need * this.frameBytes) >>> 0;
-      Atomics.store(this.counters, ${READ}, this.read | 0);
+      Atomics.compareExchange(this.counters, ${READ}, read | 0, this.read | 0);
       if (this.fade) {
         // Fade out while the ring runs low (the program stopped writing), in otherwise.
         const left = avail - need;
@@ -174,11 +191,14 @@ class RingPlayer extends AudioWorkletProcessor {
       if (peak > 1 / 256) this.stats.audible += n;
     }
     if (this.tap) this.tapOut(out, n);
+    this.report();
+    return true;
+  }
+  report() {
     if (currentTime - this.lastReport >= 1) {
       this.lastReport = currentTime;
       this.port.postMessage(this.stats);
     }
-    return true;
   }
 }
 registerProcessor("ring-player", RingPlayer);
@@ -196,8 +216,40 @@ const closedEarly = new Set<number>();
 let report: (text: string) => void = console.log;
 
 /** Running totals from the worklet (RingPlayer.stats): frames played, frames with sound,
- * underruns (render quanta), dropouts, abrupt dropouts, starved time. */
+ * underruns (render quanta), dropouts, abrupt dropouts, starved time: of all the program's
+ * streams, open and closed (longestMs: the longest of any). */
 export const audioStats = { frames: 0, audible: 0, underruns: 0, dropouts: 0, abrupt: 0, starvedMs: 0, longestMs: 0 };
+type AudioStats = typeof audioStats;
+/** Each open stream's latest totals, and the closed ones' added up. */
+const streamStats = new Map<unknown, AudioStats>();
+const closedStats: AudioStats = { ...audioStats };
+
+/** A stream's player reported its totals: audioStats is all streams' (issue 970: each report
+ * overwrote the others'). */
+export function noteStreamStats(stream: unknown, stats: AudioStats) {
+  streamStats.set(stream, { ...stats });
+  sumStats();
+}
+
+/** The stream closed: its totals stay counted. */
+export function endStreamStats(stream: unknown) {
+  const s = streamStats.get(stream);
+  if (!s) return;
+  streamStats.delete(stream);
+  for (const k of Object.keys(closedStats) as (keyof AudioStats)[]) {
+    closedStats[k] = k === "longestMs" ? Math.max(closedStats[k], s[k]) : closedStats[k] + s[k];
+  }
+  sumStats();
+}
+
+function sumStats() {
+  Object.assign(audioStats, closedStats);
+  for (const s of streamStats.values()) {
+    for (const k of Object.keys(audioStats) as (keyof AudioStats)[]) {
+      audioStats[k] = k === "longestMs" ? Math.max(audioStats[k], s[k] ?? 0) : audioStats[k] + (s[k] ?? 0);
+    }
+  }
+}
 /** ?audiofade=0: play as before fading (a dropout cuts off), for comparison. */
 const FADE = new URLSearchParams(location.search).get("audiofade") !== "0";
 
@@ -272,7 +324,11 @@ export async function openAudio(
     }
   })();
   await loaded;
-  if (closedEarly.delete(countersAddr)) return;
+  if (closedEarly.delete(countersAddr)) {
+    // No player ever read it: the program may reuse the ring.
+    Atomics.store(new Int32Array(memory.buffer, countersAddr, 4), RELEASED, 1);
+    return;
+  }
   // The memory as it is now: it only grows, so this view keeps covering the ring.
   const buffer = memory.buffer;
   const node = new AudioWorkletNode(c, "ring-player", {
@@ -282,14 +338,18 @@ export async function openAudio(
   });
   node.port.onmessage = (e) => {
     if (e.data.tap) return tapped.push(e.data.tap);
-    Object.assign(audioStats, e.data);
+    // (A report on its way when the stream closed: its totals are counted as closed already.)
+    if (rings.get(countersAddr)?.node !== node) return;
+    noteStreamStats(node, e.data);
   };
   node.onprocessorerror = () => report("audio: the player stopped with an error");
   node.connect(c.destination);
   recordAudio(c, node);
-  const counters = new Int32Array(buffer, countersAddr, 3);
+  const counters = new Int32Array(buffer, countersAddr, 4);
   rings.set(countersAddr, { counters, node });
   if (paused) await c.suspend();
+  // Closed meanwhile: the ring may be another stream's already (RELEASED), not to be touched.
+  if (rings.get(countersAddr)?.node !== node) return;
   publishAudioState(c.state, counters);
   report(`audio: ${rate} Hz, ${channels} ch, context ${c.sampleRate} Hz, ${c.state}` +
     (c.state === "running" ? "" : " (tap to start)"));
@@ -352,7 +412,9 @@ export function closeAudio(countersAddr: number) {
     return;
   }
   rings.delete(countersAddr);
+  // (Before the stop: once the player has it, it says the ring is free, RELEASED.)
+  Atomics.store(ring.counters, RUNNING, 0);
   ring.node.port.postMessage("stop");
   ring.node.disconnect();
-  Atomics.store(ring.counters, RUNNING, 0);
+  endStreamStats(ring.node);
 }
