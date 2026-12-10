@@ -1845,9 +1845,8 @@ pub mod IDirect3DTexture2 {
                 let entries = lock().palettes.get(&s.palette).copied();
                 if let Some(entries) = entries {
                     let at = heap_alloc(ctx, 1024);
-                    for (i, e) in (0u32..).zip(entries.iter()) {
-                        ctx.memory.write::<[u8; 4]>(at + 4 * i, *e);
-                    }
+                    let bytes: Vec<u8> = entries.iter().flatten().copied().collect();
+                    crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
                     IDirectDrawPalette::SetEntries(ctx, d.palette, 0, 0, 256, at);
                     heap_free(ctx, at);
                 }
