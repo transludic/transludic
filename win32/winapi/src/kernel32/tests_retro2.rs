@@ -330,9 +330,47 @@ fn run_timers_reports_a_held_pass() {
             assert!(!crate::winmm::run_timers(&mut ctx));
             crate::winmm::thread_exiting(99);
             // The pass free: this thread runs the due timer (CALLBACK_A).
+            let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = ran.clone();
+            crate::test_util::ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |_, addr, _| {
+                    seen.set(seen.get() || addr == CALLBACK_A)
+                }))
+            });
             assert!(crate::winmm::run_timers(&mut ctx));
+            assert!(ran.get(), "the due timer's callback ran");
         },
     );
+}
+
+// provenance: clean (expected behaviour: Windows runs a due timeSetEvent callback while the
+// program's thread sleeps forever)
+/// Sleep(INFINITE) runs a timer that is due when this thread can take the pass. Sleep never
+/// returns, so the callback ends the child test with the panic it expects; the parent, seeing
+/// the child pass, panics the same way (a child whose Sleep returned fails: "did not panic").
+#[test]
+#[should_panic(expected = "the due timer ran during Sleep(INFINITE)")]
+fn sleep_infinite_runs_a_due_timer() {
+    let out = crate::test_util::in_own_process_output(
+        concat!(module_path!(), "::sleep_infinite_runs_a_due_timer"),
+        || {
+            let mut ctx = context();
+            crate::winmm::hold_pass_with_a_due_timer(99, CALLBACK_A);
+            crate::winmm::thread_exiting(99);
+            crate::test_util::ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(|_, addr, _| {
+                    if addr == CALLBACK_A {
+                        panic!("the due timer ran during Sleep(INFINITE)");
+                    }
+                }))
+            });
+            Sleep(&mut ctx, 0xffff_ffff);
+        },
+    );
+    // The parent (the child's output is empty): its child panicked as expected.
+    if !out.is_empty() {
+        panic!("the due timer ran during Sleep(INFINITE)");
+    }
 }
 
 // provenance: clean (expected values: Wine 12 dlls/kernel32/profile.c GetPrivateProfileIntA
