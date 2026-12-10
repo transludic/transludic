@@ -445,13 +445,17 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
     }
     crate::faked::faked!(
         "user32",
-        "IsDialogMessage: no dialog navigation (a Tab, arrow, Enter, Escape the window doesn't want is dispatched untranslated instead of WM_NEXTDLGCTL/IDOK/IDCANCEL), no mnemonics (DIALOG_IsAccelerator on WM_CHAR/WM_SYSCHAR), no MSGF_DIALOGBOX hook (gdifix-dlg)"
+        "IsDialogMessage: no dialog navigation (a Tab, arrow, Enter, Escape the window doesn't want is dispatched untranslated instead of WM_NEXTDLGCTL/IDOK/IDCANCEL; no focus move, EM_SETSEL or radio-group arrows), no mnemonics (DIALOG_IsAccelerator, WM_GETDLGCODE on WM_CHAR), no MSGF_DIALOGBOX hook; a dialog is a #32770 window (not any DefDlgProc window, DS_CONTROL children not walked up) (gdifix-dlg)"
     );
     let mut translate = true;
     if message == WM_KEYDOWN {
         // Wine: IsDialogMessageW sends WM_GETDLGCODE to msg->hwnd on every WM_KEYDOWN
         // (send_to_window: the legacy host window's procedure too).
         let code = super::wnd::send_to_window(ctx, hwnd, WM_GETDLGCODE, wparam, lpMsg.addr);
+        // (Wine reads msg->wParam again after the send: the procedure may have changed it.)
+        let wparam = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 12)
+            .and_then(|b| dword(b, 8))
+            .unwrap_or(wparam);
         let dialogs = code & DLGC_WANTMESSAGE == 0
             && match wparam {
                 VK_TAB => code & DLGC_WANTTAB == 0,
@@ -459,13 +463,21 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
                 VK_CANCEL | VK_ESCAPE | VK_RETURN | VK_EXECUTE => true,
                 _ => false,
             };
-        if dialogs
-            && wparam == VK_TAB
-            && !super::wnd::is_dialog_class(dlg)
-            && !super::wnd::has_tab_stop_child(dlg)
-        {
-            // Wine: not a dialog, and GetNextDlgTabItem finds nothing: FALSE.
-            return false;
+        if dialogs && wparam == VK_TAB && !super::wnd::is_dialog_class(dlg) {
+            // Wine: not a dialog: GetNextDlgTabItem(hDlg, the focus unless it's hDlg, Shift).
+            // A focus window elsewhere is its own answer (DIALOG_GetNextTabItem's
+            // `retWnd ? retWnd : hwndCtrl`); with none, Shift+Tab is NULL and Tab the first
+            // tab stop. NULL: FALSE, the key the caller's.
+            let focus = super::GetFocus(ctx).to_raw();
+            let shift = super::GetKeyState(ctx, 0x10) as u16 & 0x8000 != 0; // VK_SHIFT
+            let next = if focus != 0 && focus != dlg {
+                true
+            } else {
+                !shift && super::wnd::has_tab_stop_child(dlg)
+            };
+            if !next {
+                return false;
+            }
         }
         translate = !dialogs;
     }

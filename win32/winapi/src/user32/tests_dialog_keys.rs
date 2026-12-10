@@ -123,10 +123,7 @@ fn is_dialog_message_translates_keys() {
             assert_eq!(posted(ctx, WM_CHAR), Some((w.to_raw(), u32::from(b'a'))));
 
             assert!(key(ctx, w, w, WM_SYSKEYDOWN, 0x41, 0x1e));
-            assert_eq!(
-                posted(ctx, WM_SYSCHAR),
-                Some((w.to_raw(), u32::from(b'a')))
-            );
+            assert_eq!(posted(ctx, WM_SYSCHAR), Some((w.to_raw(), u32::from(b'a'))));
         },
     );
 }
@@ -151,7 +148,10 @@ fn is_dialog_message_navigation_keys() {
             }
 
             e.calls.borrow_mut().clear();
-            assert!(!key(ctx, w, w, WM_KEYDOWN, 0x09, 0x0f), "Tab on a non-dialog");
+            assert!(
+                !key(ctx, w, w, WM_KEYDOWN, 0x09, 0x0f),
+                "Tab on a non-dialog"
+            );
             assert!(
                 !e.calls.borrow().contains(&(WM_KEYDOWN, 0x09)),
                 "Tab dispatched"
@@ -180,6 +180,76 @@ fn is_dialog_message_tab_on_dialog() {
             assert!(!dlg.is_null());
             assert!(key(ctx, dlg, dlg, WM_KEYDOWN, 0x09, 0x0f));
             assert_eq!(posted(ctx, WM_CHAR), None);
+        },
+    );
+}
+
+/// A child of `parent` of `style` (WS_CHILD added).
+fn child(ctx: &mut Context, parent: HWND, style: u32) -> HWND {
+    let h = CreateWindowExA(
+        ctx,
+        0,
+        Ptr::new(STR),
+        Ptr::new(0),
+        0x4000_0000 | style,
+        0,
+        0,
+        CW::from_abi(4),
+        CW::from_abi(4),
+        parent,
+        0,
+        0x40_0000,
+        Ptr::new(0),
+    );
+    assert!(!h.is_null());
+    h
+}
+
+/// Tab on a window that isn't a dialog follows Wine's GetNextDlgTabItem(hDlg, focus unless it's
+/// hDlg, Shift): TRUE (the key the dialog's) for a visible, enabled WS_TABSTOP child; FALSE
+/// when only hidden, disabled or non-tab-stop children; TRUE with the focus on another window
+/// (DIALOG_GetNextTabItem returns it); FALSE for Shift+Tab with the focus on hDlg.
+#[test]
+fn is_dialog_message_tab_on_non_dialog() {
+    in_own_process(
+        concat!(module_path!(), "::is_dialog_message_tab_on_non_dialog"),
+        || {
+            let mut e = env();
+            let ctx = &mut e.ctx;
+            const WS_VISIBLE: u32 = 0x1000_0000;
+            const WS_DISABLED: u32 = 0x0800_0000;
+            const WS_TABSTOP: u32 = 0x0001_0000;
+            let tab = |ctx: &mut Context, w: HWND| {
+                SetFocus(ctx, w);
+                assert_eq!(GetFocus(ctx), w);
+                key(ctx, w, w, WM_KEYDOWN, 0x09, 0x0f)
+            };
+
+            let with_stop = window(ctx);
+            child(ctx, with_stop, WS_VISIBLE | WS_TABSTOP);
+            assert!(tab(ctx, with_stop), "a tab stop child");
+
+            let without = window(ctx);
+            child(ctx, without, WS_TABSTOP); // hidden
+            child(ctx, without, WS_VISIBLE | WS_DISABLED | WS_TABSTOP);
+            let plain = child(ctx, without, WS_VISIBLE);
+            assert!(!tab(ctx, without), "no usable tab stop");
+
+            // The focus on a child: GetNextDlgTabItem finds it (or the next one).
+            SetFocus(ctx, plain);
+            assert_eq!(GetFocus(ctx), plain);
+            assert!(
+                key(ctx, without, without, WM_KEYDOWN, 0x09, 0x0f),
+                "focus on a child"
+            );
+
+            // Shift+Tab with the focus on hDlg: GetNextDlgTabItem(hDlg, NULL, TRUE) is NULL.
+            state()
+                .input
+                .borrow_mut()
+                .retrieved(WM_KEYDOWN, 0x10, 0x002a_0001);
+            assert!(GetKeyState(ctx, 0x10) as u16 & 0x8000 != 0);
+            assert!(!tab(ctx, with_stop), "Shift+Tab");
         },
     );
 }
