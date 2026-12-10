@@ -232,8 +232,16 @@ fn take_heap_pixels(h: HGDIOBJ) -> Option<u32> {
     let mut list = HEAP_PIXELS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let i = list.iter().position(|&(b, _)| b == h.to_raw())?;
-    (i < list.len()).then(|| list.swap_remove(i).1)
+    let raw = h.to_raw();
+    let mut found = None;
+    list.retain(|&(b, p)| {
+        let this = found.is_none() && b == raw;
+        if this {
+            found = Some(p);
+        }
+        !this
+    });
+    found
 }
 
 /// The default bitmap (Wine's stock object STOCK_LAST + 1, DEFAULT_BITMAP: 1x1 monochrome),
@@ -545,10 +553,13 @@ pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: b
     let mut selected = SELECTED_PALETTES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let prev = match selected.iter().position(|(dc, _)| *dc == hdc) {
-        Some(i) => selected.swap_remove(i).1,
-        None => default,
-    };
+    let mut prev = default;
+    selected.retain(|&(dc, pal)| {
+        if dc == hdc {
+            prev = pal;
+        }
+        dc != hdc
+    });
     // (The default palette needs no entry: it is what a DC without one has.)
     if hpal != default {
         selected.push((hdc, hpal));
