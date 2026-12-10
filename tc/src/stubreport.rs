@@ -442,7 +442,10 @@ const FACTORIES: &[(&str, &str, &str)] = &[
     ("dinput8", "CLSID_DirectInput8", "dinput8"),
     ("dinput", "DirectInputCreateA", "dinput"),
     ("dinput", "DirectInputCreateW", "dinput"),
-    ("dinput", "DirectInputCreateEx", "dinput"),
+    ("dinput", "DirectInputCreateEx", "dinput7"),
+    // With the "dynamic dinput7" opt-in, DirectInputCreateA hands out dinput7's object too
+    // (only counted for layouts that opt in, below).
+    ("dinput", "DirectInputCreateA", "dinput7"),
     ("dinput", "CLSID_DirectInput", "dinput"),
     ("d3dx9_27", "D3DXCreateEffect", "d3dx9_27"),
     ("d3dx9_27", "D3DXCreateEffectFromFileA", "d3dx9_27"),
@@ -453,29 +456,57 @@ const FACTORIES: &[(&str, &str, &str)] = &[
 
 /// The COM interfaces winapi implements for a DLL: (interface, methods in vtable order).
 fn interfaces(dll: &str) -> Vec<(String, Vec<String>)> {
-    let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    let mut add = |iface: &str, method: &str| match out.iter_mut().find(|(i, _)| i == iface) {
-        Some((_, v)) => v.push(method.to_string()),
-        None => out.push((iface.to_string(), vec![method.to_string()])),
+    interfaces_owned(dll)
+        .into_iter()
+        .map(|(iface, _, methods)| (iface, methods))
+        .collect()
+}
+
+/// `dll`'s interfaces as `interfaces`, each with the DLL whose exports hold its methods (the
+/// key prefix of its EXPORT_KINDS rows): dinput7's object makes DirectInput 8's devices, whose
+/// methods are dinput8's (review of dinput7-fixes cb086865: classified as dinput7's, every
+/// device method was reported missing).
+fn interfaces_owned(dll: &str) -> Vec<(String, &'static str, Vec<String>)> {
+    let mut out: Vec<(String, &'static str, Vec<String>)> = Vec::new();
+    let mut add = |iface: &str, owner: &'static str, method: &str| match out
+        .iter_mut()
+        .find(|(i, o, _)| i == iface && *o == owner)
+    {
+        Some((_, _, v)) => v.push(method.to_string()),
+        None => out.push((iface.to_string(), owner, vec![method.to_string()])),
     };
     for (d, funcs) in winapi::DYNAMIC_EXPORTS {
-        if *d != dll {
+        // dinput7's object makes DirectInput 8's devices (IDirectInputDevice8, under "dinput8").
+        let devices_of_dinput7 = dll == "dinput7" && *d == "dinput8";
+        if *d != dll && !devices_of_dinput7 {
             continue;
         }
         for f in funcs.iter() {
             if let Some((iface, method)) = f.split_once("::") {
-                add(iface, method);
+                if devices_of_dinput7 && iface != "IDirectInputDevice8" {
+                    continue;
+                }
+                add(iface, d, method);
             }
         }
     }
     if dll == "dinput" {
         for (iface, methods) in winapi::dinput::VTABLES.iter() {
             for m in methods.iter() {
-                add(iface, m);
+                add(iface, "dinput", m);
             }
         }
     }
     out
+}
+
+/// Whether a layout's DirectInputCreateA hands out dinput7's object, as winapi's
+/// dinput7::opted_in at run time: dinput7's methods and dinput8's device methods both have
+/// addresses ("dynamic dinput7" and "dynamic dinput8"; review of dinput7-fixes cb086865).
+fn dinput7_opted_in(dynamic: &[String]) -> bool {
+    ["dinput7", "dinput8"]
+        .iter()
+        .all(|d| dynamic.iter().any(|x| x == d))
 }
 
 /// The file name translate_program.sh gives a module's entries file: `<stem>.entries` beside
@@ -1475,6 +1506,11 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
         .collect();
     let mut com: BTreeMap<&str, Vec<String>> = BTreeMap::new(); // iface dll -> evidence
     for &(dll, factory, ifaces) in FACTORIES {
+        // DirectInputCreateA: dinput7's object when the layout opts in, else dinput's.
+        if factory == "DirectInputCreateA" && (ifaces == "dinput7") != dinput7_opted_in(&dynamic)
+        {
+            continue;
+        }
         let mut why = Vec::new();
         for m in &p.mods {
             if m.imports
@@ -1493,8 +1529,11 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
             }
         }
         if !why.is_empty() {
-            if dynamic.iter().any(|d| d == dll) {
-                why.push(format!("layout: dynamic {dll}"));
+            for d in [dll, ifaces] {
+                let line = format!("layout: dynamic {d}");
+                if dynamic.iter().any(|x| x == d) && !why.contains(&line) {
+                    why.push(line);
+                }
             }
             let e = com.entry(ifaces).or_default();
             for w in why {
@@ -1512,10 +1551,10 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
     }
     let mut com_rows: Vec<ComIface> = Vec::new();
     for dll in com.keys() {
-        for (iface, methods) in interfaces(dll) {
+        for (iface, owner, methods) in interfaces_owned(dll) {
             let bad: Vec<(String, Class)> = methods
                 .iter()
-                .map(|mth| (mth.clone(), ctx.class(dll, &format!("{iface}::{mth}"))))
+                .map(|mth| (mth.clone(), ctx.class(owner, &format!("{iface}::{mth}"))))
                 .filter(|(_, c)| c.reportable())
                 .collect();
             com_rows.push(ComIface {
@@ -1966,6 +2005,10 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
 #[cfg(test)]
 #[path = "stubreport_tests_guids.rs"]
 mod tests_guids;
+
+#[cfg(test)]
+#[path = "stubreport_tests_dinput7.rs"]
+mod tests_dinput7;
 
 #[cfg(test)]
 mod tests {
