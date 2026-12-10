@@ -1162,19 +1162,28 @@ impl Effect {
                     while i < info.major_count {
                         for j in 0..info.minor {
                             let k = (i * info.major_stride + j) as usize;
-                            out[k] = get((i + j * info.major) as usize, k);
+                            let v = get((i + j * info.major) as usize, k);
+                            if let Some(o) = out.get_mut(k) {
+                                *o = v;
+                            }
                         }
                         i += 1;
                     }
                     for j in 0..info.minor_remainder {
                         let k = (i * info.major_stride + j) as usize;
-                        out[k] = get((i + j * info.major) as usize, k);
+                        let v = get((i + j * info.major) as usize, k);
+                        if let Some(o) = out.get_mut(k) {
+                            *o = v;
+                        }
                     }
                 } else {
                     for i in 0..info.major_count {
                         for j in 0..info.minor {
                             let k = (i * info.major_stride + j) as usize;
-                            out[k] = get((i * info.minor + j) as usize, k);
+                            let v = get((i * info.minor + j) as usize, k);
+                            if let Some(o) = out.get_mut(k) {
+                                *o = v;
+                            }
                         }
                     }
                 }
