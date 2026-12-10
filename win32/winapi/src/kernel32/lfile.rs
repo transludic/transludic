@@ -66,6 +66,7 @@ fn create_file_of(ctx: &mut Context, path: u32, mode: u32) -> u32 {
 
 /// _lcreat: CreateFileA(GENERIC_READ | GENERIC_WRITE, CREATE_ALWAYS).
 // provenance: wine-informed dlls/kernel32/file.c _lcreat
+// Wine: dlls/kernel32/file.c _lcreat
 #[win32_derive::dllexport]
 pub fn _lcreat(ctx: &mut Context, lpPathName: u32, iAttribute: i32) -> u32 {
     let _ = iAttribute; // READONLY/HIDDEN/SYSTEM: not kept (see SetFileAttributes)
@@ -73,12 +74,14 @@ pub fn _lcreat(ctx: &mut Context, lpPathName: u32, iAttribute: i32) -> u32 {
 }
 
 // provenance: wine-informed dlls/kernel32/file.c _lopen
+// Wine: dlls/kernel32/file.c _lopen
 #[win32_derive::dllexport]
 pub fn _lopen(ctx: &mut Context, lpPathName: u32, iReadWrite: u32) -> u32 {
     create_file_of(ctx, lpPathName, iReadWrite & !OF_CREATE)
 }
 
 // provenance: wine-informed dlls/kernel32/file.c _lclose
+// Wine: dlls/kernel32/file.c _lclose
 #[win32_derive::dllexport]
 pub fn _lclose(ctx: &mut Context, hFile: u32) -> u32 {
     if super::CloseHandle(ctx, crate::HANDLE::from_raw(hFile)) {
@@ -89,6 +92,7 @@ pub fn _lclose(ctx: &mut Context, hFile: u32) -> u32 {
 }
 
 // provenance: wine-informed dlls/kernel32/file.c _lread
+// Wine: dlls/kernel32/file.c _lread
 #[win32_derive::dllexport]
 pub fn _lread(ctx: &mut Context, hFile: u32, lpBuffer: u32, uBytes: u32) -> u32 {
     let scratch = scratch_u32(ctx);
@@ -106,6 +110,7 @@ pub fn _lread(ctx: &mut Context, hFile: u32, lpBuffer: u32, uBytes: u32) -> u32 
 }
 
 // provenance: wine-informed dlls/kernel32/file.c _hread
+// Wine: dlls/kernel32/file.c _hread
 #[win32_derive::dllexport]
 pub fn _hread(ctx: &mut Context, hFile: u32, lpBuffer: u32, lBytes: u32) -> u32 {
     _lread(ctx, hFile, lpBuffer, lBytes)
@@ -113,6 +118,7 @@ pub fn _hread(ctx: &mut Context, hFile: u32, lpBuffer: u32, lBytes: u32) -> u32 
 
 /// _hwrite: a count of 0 truncates (or extends) the file at the current position.
 // provenance: wine-informed dlls/kernel32/file.c _hwrite
+// Wine: dlls/kernel32/file.c _hwrite
 #[win32_derive::dllexport]
 pub fn _hwrite(ctx: &mut Context, hFile: u32, lpBuffer: u32, lBytes: u32) -> u32 {
     if lBytes == 0 {
@@ -138,12 +144,14 @@ pub fn _hwrite(ctx: &mut Context, hFile: u32, lpBuffer: u32, lBytes: u32) -> u32
 }
 
 // provenance: wine-informed dlls/kernel32/file.c _lwrite
+// Wine: dlls/kernel32/file.c _lwrite
 #[win32_derive::dllexport]
 pub fn _lwrite(ctx: &mut Context, hFile: u32, lpBuffer: u32, uBytes: u32) -> u32 {
     _hwrite(ctx, hFile, lpBuffer, uBytes)
 }
 
 // provenance: wine-informed dlls/kernel32/file.c _llseek
+// Wine: dlls/kernel32/file.c _llseek
 #[win32_derive::dllexport]
 pub fn _llseek(ctx: &mut Context, hFile: u32, lOffset: i32, iOrigin: u32) -> u32 {
     super::SetFilePointer(
@@ -232,6 +240,7 @@ pub(crate) fn search_path(path: Option<&str>, name: &str, ext: Option<&str>) -> 
     })
 }
 
+// Wine: dlls/kernelbase/file.c SearchPathA
 #[win32_derive::dllexport]
 pub fn SearchPathA(
     ctx: &mut Context,
@@ -258,6 +267,7 @@ pub fn SearchPathA(
     )
 }
 
+// Wine: dlls/kernelbase/file.c SearchPathW
 #[win32_derive::dllexport]
 pub fn SearchPathW(
     ctx: &mut Context,
@@ -408,11 +418,13 @@ fn put_path(ctx: &mut Context, at: u32, path: &str) {
 }
 
 /// LocalLock/LocalUnlock: LocalAlloc's memory is fixed (handle = pointer), as GlobalLock's.
+// Wine: dlls/kernelbase/memory.c LocalLock
 #[win32_derive::dllexport]
 pub fn LocalLock(ctx: &mut Context, hMem: u32) -> u32 {
     super::GlobalLock(ctx, hMem)
 }
 
+// Wine: dlls/kernelbase/memory.c LocalUnlock
 #[win32_derive::dllexport]
 pub fn LocalUnlock(ctx: &mut Context, hMem: u32) -> bool {
     super::GlobalUnlock(ctx, hMem)
@@ -542,6 +554,7 @@ pub fn GetLongPathNameA(
     put_path_result(ctx, r, lpszLongPath, cchBuffer, false)
 }
 
+// Wine: dlls/kernelbase/file.c GetLongPathNameW
 #[win32_derive::dllexport]
 pub fn GetLongPathNameW(
     ctx: &mut Context,

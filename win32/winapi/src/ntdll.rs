@@ -127,6 +127,7 @@ mod tests {
 /// RtlInitUnicodeString: UNICODE_STRING { Length u16, MaximumLength u16, Buffer u32 } over a
 /// NUL-terminated string (NULL: all zero), its length in bytes capped at 0xfffc.
 // provenance: wine-informed dlls/ntdll/rtlstr.c RtlInitUnicodeString
+// Wine: dlls/ntdll/rtlstr.c RtlInitUnicodeString
 #[win32_derive::dllexport]
 pub fn RtlInitUnicodeString(ctx: &mut Context, target: u32, source: u32) {
     let (len, max) = if source != 0 {
@@ -151,6 +152,7 @@ pub fn RtlInitUnicodeString(ctx: &mut Context, target: u32, source: u32) {
 
 /// RtlInitAnsiString: ANSI_STRING over a NUL-terminated string, its length capped at 0xfffe.
 // provenance: wine-informed dlls/ntdll/rtlstr.c RtlInitAnsiString
+// Wine: dlls/ntdll/rtlstr.c RtlInitAnsiString
 #[win32_derive::dllexport]
 pub fn RtlInitAnsiString(ctx: &mut Context, target: u32, source: u32) {
     let (len, max) = if source != 0 {
@@ -169,6 +171,7 @@ pub fn RtlInitAnsiString(ctx: &mut Context, target: u32, source: u32) {
 
 /// NtQuerySystemTime: the time as a FILETIME (GetSystemTimeAsFileTime's).
 // provenance: wine-informed dlls/ntdll/unix/sync.c NtQuerySystemTime
+// Wine: dlls/ntdll/unix/sync.c NtQuerySystemTime
 #[win32_derive::dllexport]
 pub fn NtQuerySystemTime(ctx: &mut Context, time: u32) -> u32 {
     crate::kernel32::GetSystemTimeAsFileTime(ctx, time);

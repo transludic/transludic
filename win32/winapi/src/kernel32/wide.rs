@@ -59,6 +59,7 @@ pub fn GetCurrentDirectoryW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
     put_wstr(ctx, lpBuffer, nBufferLength, &current_dir_win())
 }
 
+// Wine: dlls/kernelbase/file.c SetCurrentDirectoryW
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
@@ -207,6 +208,7 @@ fn is_file(h: crate::HANDLE) -> bool {
 
 /// GetFileTime: the times winapi keeps for the file (ftime.rs), each stored where asked.
 // provenance: wine-informed dlls/kernelbase/file.c GetFileTime
+// Wine: dlls/kernelbase/file.c GetFileTime
 #[win32_derive::dllexport]
 pub fn GetFileTime(
     ctx: &mut Context,
@@ -235,6 +237,7 @@ pub fn GetFileTime(
 
 /// SetFileTime: the given times replace the file's (ftime.rs).
 // provenance: wine-informed dlls/kernelbase/file.c SetFileTime
+// Wine: dlls/kernelbase/file.c SetFileTime
 #[win32_derive::dllexport]
 pub fn SetFileTime(
     ctx: &mut Context,
@@ -418,6 +421,7 @@ pub fn GetEnvironmentVariableW(
     units.len() as u32
 }
 
+// Wine: dlls/kernelbase/file.c CreateDirectoryA
 #[win32_derive::dllexport]
 pub fn CreateDirectoryA(
     ctx: &mut Context,
@@ -433,6 +437,7 @@ pub fn CreateDirectoryA(
     ok
 }
 
+// Wine: dlls/kernelbase/file.c CreateDirectoryW
 #[win32_derive::dllexport]
 pub fn CreateDirectoryW(
     ctx: &mut Context,
@@ -448,6 +453,7 @@ pub fn CreateDirectoryW(
     ok
 }
 
+// Wine: dlls/kernelbase/file.c RemoveDirectoryA
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
@@ -459,6 +465,7 @@ pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     ok
 }
 
+// Wine: dlls/kernelbase/file.c RemoveDirectoryW
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
@@ -470,6 +477,7 @@ pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     ok
 }
 
+// Wine: dlls/kernelbase/file.c DeleteFileW
 #[win32_derive::dllexport]
 pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpFileName);

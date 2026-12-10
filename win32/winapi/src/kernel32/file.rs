@@ -1110,6 +1110,7 @@ pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     }
 }
 
+// Wine: dlls/kernelbase/file.c GetFileType
 #[win32_derive::dllexport]
 pub fn GetFileType(_ctx: &mut Context, hFile: u32) -> u32 /* FILE_TYPE */ {
     let FILE_TYPE_DISK = 0x1;
@@ -1166,6 +1167,7 @@ pub(crate) fn current_dir_win() -> String {
     }
 }
 
+// Wine: dlls/kernelbase/file.c SetCurrentDirectoryA
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);

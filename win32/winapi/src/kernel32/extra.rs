@@ -114,12 +114,14 @@ pub fn SetConsoleCtrlHandler(_ctx: &mut Context, _HandlerRoutine: u32, _Add: boo
 /// GetConsoleMode/SetConsoleMode: there is no console, so no handle is one (Wine 12, no console:
 /// ERROR_INVALID_HANDLE, *mode untouched; tools/wineprobe/kernel32_push_missing.c).
 // provenance: wine-informed dlls/kernelbase/console.c GetConsoleMode
+// Wine: dlls/kernelbase/console.c GetConsoleMode
 #[win32_derive::dllexport]
 pub fn GetConsoleMode(_ctx: &mut Context, _hConsoleHandle: u32, _lpMode: u32) -> bool {
     super::set_last_error(6); // ERROR_INVALID_HANDLE
     false
 }
 
+// Wine: dlls/kernelbase/console.c SetConsoleMode
 #[win32_derive::dllexport]
 pub fn SetConsoleMode(_ctx: &mut Context, _hConsoleHandle: u32, _dwMode: u32) -> bool {
     super::set_last_error(6); // ERROR_INVALID_HANDLE
@@ -631,6 +633,7 @@ pub fn GetDiskFreeSpaceExW(
 
 /// One processor: every thread runs on it.
 // provenance: wine-informed dlls/kernelbase/thread.c SetThreadAffinityMask, server/thread.c
+// Wine: dlls/kernel32/thread.c SetThreadAffinityMask
 #[win32_derive::dllexport]
 pub fn SetThreadAffinityMask(ctx: &mut Context, hThread: u32, dwThreadAffinityMask: u32) -> u32 {
     // One processor (GetProcessAffinityMask: mask 1), so every thread's mask is 1 and that is
@@ -986,6 +989,7 @@ pub(crate) fn profile_int(value: Option<&str>, default: i32) -> i32 {
 
 /// GetPrivateProfileStringA for one value (enumerating sections or keys with a null name gives
 /// an empty list).
+// Wine: dlls/kernel32/profile.c GetPrivateProfileStringA
 #[win32_derive::dllexport]
 pub fn GetPrivateProfileStringA(
     ctx: &mut Context,
@@ -1107,6 +1111,7 @@ pub fn DebugBreak(_ctx: &mut Context) -> u32 {
 }
 
 /// There is no console input: no events.
+// Wine: dlls/kernelbase/console.c ReadConsoleInputA
 #[win32_derive::dllexport]
 pub fn ReadConsoleInputA(
     ctx: &mut Context,

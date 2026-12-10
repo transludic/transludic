@@ -39,6 +39,7 @@ fn serial_ioctl(handle: u32, server_side: bool) -> bool {
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c GetCommState
+// Wine: dlls/kernelbase/file.c GetCommState
 #[win32_derive::dllexport]
 pub fn GetCommState(_ctx: &mut Context, hFile: u32, lpDCB: u32) -> bool {
     if lpDCB == 0 {
@@ -48,6 +49,7 @@ pub fn GetCommState(_ctx: &mut Context, hFile: u32, lpDCB: u32) -> bool {
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c SetCommState
+// Wine: dlls/kernelbase/file.c SetCommState
 #[win32_derive::dllexport]
 pub fn SetCommState(_ctx: &mut Context, hFile: u32, lpDCB: u32) -> bool {
     if lpDCB == 0 {
@@ -57,6 +59,7 @@ pub fn SetCommState(_ctx: &mut Context, hFile: u32, lpDCB: u32) -> bool {
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c SetCommTimeouts
+// Wine: dlls/kernelbase/file.c SetCommTimeouts
 #[win32_derive::dllexport]
 pub fn SetCommTimeouts(_ctx: &mut Context, hFile: u32, lpCommTimeouts: u32) -> bool {
     if lpCommTimeouts == 0 {
@@ -66,6 +69,7 @@ pub fn SetCommTimeouts(_ctx: &mut Context, hFile: u32, lpCommTimeouts: u32) -> b
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c ClearCommError
+// Wine: dlls/kernelbase/file.c ClearCommError
 #[win32_derive::dllexport]
 pub fn ClearCommError(_ctx: &mut Context, hFile: u32, _lpErrors: u32, _lpStat: u32) -> bool {
     serial_ioctl(hFile, false)
@@ -74,6 +78,7 @@ pub fn ClearCommError(_ctx: &mut Context, hFile: u32, _lpErrors: u32, _lpStat: u
 /// EscapeCommFunction: SETXOFF (1) to CLRBREAK (9); anything else is ERROR_INVALID_PARAMETER
 /// before the handle is looked at.
 // provenance: wine-informed dlls/kernelbase/file.c EscapeCommFunction
+// Wine: dlls/kernelbase/file.c EscapeCommFunction
 #[win32_derive::dllexport]
 pub fn EscapeCommFunction(_ctx: &mut Context, hFile: u32, dwFunc: u32) -> bool {
     if !(1..=9).contains(&dwFunc) {
@@ -83,18 +88,21 @@ pub fn EscapeCommFunction(_ctx: &mut Context, hFile: u32, dwFunc: u32) -> bool {
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c GetCommModemStatus
+// Wine: dlls/kernelbase/file.c GetCommModemStatus
 #[win32_derive::dllexport]
 pub fn GetCommModemStatus(_ctx: &mut Context, hFile: u32, _lpModemStat: u32) -> bool {
     serial_ioctl(hFile, false)
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c PurgeComm
+// Wine: dlls/kernelbase/file.c PurgeComm
 #[win32_derive::dllexport]
 pub fn PurgeComm(_ctx: &mut Context, hFile: u32, _dwFlags: u32) -> bool {
     serial_ioctl(hFile, false)
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c SetupComm
+// Wine: dlls/kernelbase/file.c SetupComm
 #[win32_derive::dllexport]
 pub fn SetupComm(_ctx: &mut Context, hFile: u32, _dwInQueue: u32, _dwOutQueue: u32) -> bool {
     serial_ioctl(hFile, false)
@@ -103,6 +111,7 @@ pub fn SetupComm(_ctx: &mut Context, hFile: u32, _dwInQueue: u32, _dwOutQueue: u
 // ---- console input: no console
 
 // provenance: wine-informed dlls/kernelbase/console.c GetNumberOfConsoleInputEvents
+// Wine: dlls/kernelbase/console.c GetNumberOfConsoleInputEvents
 #[win32_derive::dllexport]
 pub fn GetNumberOfConsoleInputEvents(
     _ctx: &mut Context,
@@ -114,6 +123,7 @@ pub fn GetNumberOfConsoleInputEvents(
 
 /// PeekConsoleInputA: *count is 0 (Wine stores the ioctl's size, 0, on failure too).
 // provenance: wine-informed dlls/kernelbase/console.c PeekConsoleInputW
+// Wine: dlls/kernelbase/console.c PeekConsoleInputA
 #[win32_derive::dllexport]
 pub fn PeekConsoleInputA(
     ctx: &mut Context,
@@ -130,6 +140,7 @@ pub fn PeekConsoleInputA(
 
 /// ReadConsoleA: *count is 0.
 // provenance: wine-informed dlls/kernelbase/console.c ReadConsoleA
+// Wine: dlls/kernelbase/console.c ReadConsoleA
 #[win32_derive::dllexport]
 pub fn ReadConsoleA(
     ctx: &mut Context,

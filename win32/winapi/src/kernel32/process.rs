@@ -145,6 +145,7 @@ pub fn GetCurrentProcess(_ctx: &mut Context) -> HANDLE {
 /// Another id is ERROR_INVALID_PARAMETER, as Wine's NtOpenProcess of an unknown id
 /// (STATUS_INVALID_CID; tools/wineprobe/kernel32_push_missing.c).
 // provenance: wine-informed dlls/kernelbase/process.c OpenProcess
+// Wine: dlls/kernelbase/process.c OpenProcess
 #[win32_derive::dllexport]
 pub fn OpenProcess(
     ctx: &mut Context,
@@ -163,6 +164,7 @@ pub fn OpenProcess(
 /// GetThreadContext: a handle that isn't a thread is ERROR_INVALID_HANDLE (Wine); another
 /// thread's registers aren't kept where this could read them.
 // provenance: wine-informed dlls/kernelbase/thread.c GetThreadContext
+// Wine: dlls/kernelbase/thread.c GetThreadContext
 #[win32_derive::dllexport]
 pub fn GetThreadContext(ctx: &mut Context, hThread: HANDLE, lpContext: u32) -> bool {
     // NULL, or anything but a thread, is ERROR_INVALID_HANDLE (thread_id_of).
@@ -178,6 +180,7 @@ pub fn GetThreadContext(ctx: &mut Context, hThread: HANDLE, lpContext: u32) -> b
 /// with LoadLibrary16's ERROR_FILE_NOT_FOUND (Wine 12, a missing DLL), UTUnRegister has
 /// nothing to undo, and ThunkConnect32 reports failure (0).
 // provenance: wine-informed dlls/krnl386.exe16/utthunk.c UTRegister
+// Wine: dlls/krnl386.exe16/utthunk.c UTRegister
 #[win32_derive::dllexport]
 pub fn UTRegister(
     ctx: &mut Context,
@@ -208,10 +211,12 @@ pub fn UTRegister(
 }
 
 // provenance: wine-informed dlls/krnl386.exe16/utthunk.c UTUnRegister
+// Wine: dlls/krnl386.exe16/utthunk.c UTUnRegister
 #[win32_derive::dllexport]
 pub fn UTUnRegister(_ctx: &mut Context, _hModule: u32) {}
 
 // provenance: wine-informed dlls/krnl386.exe16/thunk.c ThunkConnect32
+// Wine: dlls/krnl386.exe16/thunk.c ThunkConnect32
 #[win32_derive::dllexport]
 pub fn ThunkConnect32(
     _ctx: &mut Context,

@@ -92,6 +92,7 @@ fn first(ctx: &mut Context, name: Option<String>, subtree: bool, filter: u32) ->
     event
 }
 
+// Wine: dlls/kernelbase/file.c FindFirstChangeNotificationA
 #[win32_derive::dllexport]
 pub fn FindFirstChangeNotificationA(
     ctx: &mut Context,
@@ -103,6 +104,7 @@ pub fn FindFirstChangeNotificationA(
     first(ctx, name, bWatchSubtree, dwNotifyFilter)
 }
 
+// Wine: dlls/kernelbase/file.c FindFirstChangeNotificationW
 #[win32_derive::dllexport]
 pub fn FindFirstChangeNotificationW(
     ctx: &mut Context,
@@ -117,6 +119,7 @@ pub fn FindFirstChangeNotificationW(
 /// FindNextChangeNotification: wait for the next change (the handle unsignaled again). A
 /// handle that isn't a notification is ERROR_INVALID_HANDLE.
 // provenance: wine-informed dlls/kernelbase/file.c FindNextChangeNotification
+// Wine: dlls/kernelbase/file.c FindNextChangeNotification
 #[win32_derive::dllexport]
 pub fn FindNextChangeNotification(ctx: &mut Context, hChangeHandle: u32) -> bool {
     if !watches().iter().any(|w| w.event == hChangeHandle) {
@@ -129,6 +132,7 @@ pub fn FindNextChangeNotification(ctx: &mut Context, hChangeHandle: u32) -> bool
 /// FindCloseChangeNotification: CloseHandle of the notification (Wine); a handle that isn't
 /// one is ERROR_INVALID_HANDLE.
 // provenance: wine-informed dlls/kernelbase/file.c FindCloseChangeNotification
+// Wine: dlls/kernelbase/file.c FindCloseChangeNotification
 #[win32_derive::dllexport]
 pub fn FindCloseChangeNotification(ctx: &mut Context, hChangeHandle: u32) -> bool {
     let mut w = watches();

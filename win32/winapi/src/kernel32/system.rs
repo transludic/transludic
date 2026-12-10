@@ -187,6 +187,7 @@ pub fn ExpandEnvironmentStringsA(ctx: &mut Context, lpSrc: u32, lpDst: u32, nSiz
 /// ExpandEnvironmentStringsW: the total size needed with the terminator, whatever fit
 /// (expand_env_wine has what a short buffer gets).
 // provenance: wine-informed dlls/kernelbase/process.c ExpandEnvironmentStringsW
+// Wine: dlls/kernelbase/process.c ExpandEnvironmentStringsW
 #[win32_derive::dllexport]
 pub fn ExpandEnvironmentStringsW(ctx: &mut Context, lpSrc: u32, lpDst: u32, nSize: u32) -> u32 {
     let src: Vec<u16> = if lpSrc == 0 {

@@ -364,6 +364,7 @@ pub fn exit_thread(ctx: &mut Context, code: u32) -> ! {
 /// CreateRemoteThread: a thread in the program's own process is CreateThread's; there are no
 /// other processes here (ERROR_INVALID_HANDLE).
 // provenance: wine-informed dlls/kernelbase/thread.c CreateRemoteThreadEx
+// Wine: dlls/kernelbase/thread.c CreateRemoteThread
 #[win32_derive::dllexport]
 pub fn CreateRemoteThread(
     ctx: &mut Context,
@@ -548,6 +549,7 @@ pub(super) fn thread_id_of(ctx: &Context, h: HANDLE) -> Option<u32> {
 }
 
 // provenance: wine-informed dlls/kernelbase/thread.c GetThreadPriority
+// Wine: dlls/kernelbase/thread.c GetThreadPriority
 #[win32_derive::dllexport]
 pub fn GetThreadPriority(ctx: &mut Context, hThread: HANDLE) -> u32 {
     let Some(id) = thread_id_of(ctx, hThread) else {

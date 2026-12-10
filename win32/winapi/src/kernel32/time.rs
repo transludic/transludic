@@ -419,6 +419,7 @@ fn read_system_time(ctx: &Context, at: u32) -> [u16; 8] {
 }
 
 // provenance: wine-informed dlls/kernelbase/time.c SetLocalTime
+// Wine: dlls/kernelbase/file.c SetLocalTime
 #[win32_derive::dllexport]
 pub fn SetLocalTime(ctx: &mut Context, lpSystemTime: u32) -> bool {
     let Some(local) = checked_filetime(read_system_time(ctx, lpSystemTime)) else {
@@ -429,6 +430,7 @@ pub fn SetLocalTime(ctx: &mut Context, lpSystemTime: u32) -> bool {
 }
 
 // provenance: wine-informed dlls/kernelbase/time.c SetSystemTime
+// Wine: dlls/kernelbase/file.c SetSystemTime
 #[win32_derive::dllexport]
 pub fn SetSystemTime(ctx: &mut Context, lpSystemTime: u32) -> bool {
     let Some(ft) = checked_filetime(read_system_time(ctx, lpSystemTime)) else {

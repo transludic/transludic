@@ -66,6 +66,7 @@ pub(crate) fn is_pipe(h: HANDLE) -> bool {
 
 /// CreatePipe: a read handle and a write handle. The size is a hint (see the module comment).
 // provenance: wine-informed dlls/kernelbase/sync.c CreatePipe
+// Wine: dlls/kernelbase/sync.c CreatePipe
 #[win32_derive::dllexport]
 pub fn CreatePipe(
     ctx: &mut Context,
