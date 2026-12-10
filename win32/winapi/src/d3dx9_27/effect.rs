@@ -2142,11 +2142,23 @@ pub mod ID3DXEffect {
         // (set_raw_value; tools/wineprobe/d3dx9_effect_raw.ms-d3dx9_27.txt): only an unknown
         // parameter is refused before the read. Data past the guest memory faults
         // (guest::bad_pointer).
-        if resolve_param(ctx, this, parameter).is_none() {
-            return D3DERR_INVALIDCALL;
-        }
-        let Some(src) =
-            crate::guest::user_bytes(&ctx.memory, data, bytes as usize).map(|b| b.to_vec())
+        // The object/struct refusal first, then the read clamped to the value storage a call
+        // can reach: a huge `bytes` reads no more than that (the rest logged), never copying
+        // a guest-sized buffer on the host.
+        let room = match on_param(ctx, this, parameter, |fx, p| fx.raw_room(p, byte_offset)) {
+            Ok(r) => r,
+            Err(f) => return hr(Err(f)),
+        };
+        let bytes = if bytes as usize > room {
+            crate::faked::faked!(
+                "d3dx9",
+                "ID3DXEffect::SetRawValue past the effect's value storage: the excess not read (Microsoft writes on)"
+            );
+            room
+        } else {
+            bytes as usize
+        };
+        let Some(src) = crate::guest::user_bytes(&ctx.memory, data, bytes).map(|b| b.to_vec())
         else {
             crate::guest::bad_pointer("ID3DXEffect::SetRawValue", data);
             return D3DERR_INVALIDCALL;

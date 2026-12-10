@@ -141,9 +141,23 @@ fn set_raw_value_transposes_matrices() {
     #[rustfmt::skip]
     let rb0 = [501, 801, 509, 513, 502, 802, 510, 514, 503, 803, 511, 515, 504, 804, 512, 516];
     assert_eq!(value(&e, "rb"), fl(&[&rb0[..], &t(801)].concat()));
-    // The uploads: cb (column-major registers) comes back untransposed, rb as stored.
+    // 144 bytes into rb (128): rb whole, then the excess. Microsoft's goes into w[0] (c16 501
+    // 801 509 513: its storage order) and leaves the struct st after rb as it was; ours stops
+    // at the struct and drops it (faked!), so w[0] keeps 1 2 3 4: that register is the one
+    // divergence, asserted as ours.
+    raw(&mut e, "rb", 801, 0, 144);
+    assert_eq!(value(&e, "rb"), fl(&[t(801), t(817)].concat()));
+    // The uploads after it, Microsoft's "raw.c*" lines: cb (column-major registers) comes back
+    // untransposed, rb as stored.
     let r = vs_regs(&mut e);
     let regs: Vec<f32> = r.iter().flatten().copied().collect();
     assert_eq!(regs[..32], fl(&(601..633).collect::<Vec<_>>())[..]);
-    assert_eq!(regs[32..64], fl(&[&rb0[..], &t(801)].concat())[..]);
+    assert_eq!(regs[32..64], fl(&[t(801), t(817)].concat())[..]);
+    assert_eq!(regs[64..68], fl(&[1, 2, 3, 4])[..]); // Microsoft: 501 801 509 513
+    #[rustfmt::skip]
+    let rest = [
+        701, 702, 703, 704, 9, 10, 11, 12, 701, 702, 0, 0, 103, 104, 0, 0, 105, 106, 0, 0,
+        701, 702, 703, 704, 405, 406, 407, 408,
+    ];
+    assert_eq!(regs[68..96], fl(&rest)[..]);
 }

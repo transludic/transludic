@@ -852,12 +852,12 @@ impl Effect {
             let fp = &self.params[first.param.unwrap()];
             let mut data = fp.data;
             let mut cur_off = off_of(first.table, first.register_index);
-            let mut element_count = 0;
+            let mut element_count: u32 = 0;
             let mut i = index;
             while i < tab.const_set.len() {
                 let cs = &tab.const_set[i];
                 let cp = &self.params[cs.param.unwrap()];
-                let count = off_of(cs.table, cs.register_count * cs.element_count);
+                let count = off_of(cs.table, cs.register_count.saturating_mul(cs.element_count));
                 let start_off = off_of(cs.table, cs.register_index);
                 let same = cs.table == first.table
                     && cur_off == start_off
@@ -874,14 +874,16 @@ impl Effect {
                 if !same {
                     break;
                 }
-                cur_off += count;
-                data += 4 * if cs.direct_copy {
+                cur_off = cur_off.saturating_add(count);
+                data = data.saturating_add(4usize.saturating_mul(if cs.direct_copy {
                     count as usize
                 } else {
-                    (cp.rows * cp.columns * cs.element_count) as usize
-                };
-                element_count += cs.element_count;
-                i += 1;
+                    cp.rows
+                        .saturating_mul(cp.columns)
+                        .saturating_mul(cs.element_count) as usize
+                }));
+                element_count = element_count.saturating_add(cs.element_count);
+                i = i.saturating_add(1);
             }
             if i > index + 1 {
                 let param = &self.params[p];
@@ -1060,8 +1062,8 @@ impl Effect {
             || self.tab_dirty(&e.shader_inputs, Some(version))
     }
 
-    /// Up to `n` dwords from `p`'s value on, ending with its top-level parameter's value (the
-    /// callers read missing words as zeros).
+    /// Up to `n` dwords from `p`'s value on, ending with its top-level parameter's value (for
+    /// the words missing at the end, the callers keep the registers' old values).
     fn span_words(&self, p: usize, n: u32) -> Vec<u32> {
         let Some(q) = self.params.get(p) else {
             return Vec::new();
@@ -1142,25 +1144,37 @@ impl Effect {
                     (info.major_count * info.major_stride + info.minor_remainder)
                         as usize
                 ];
-                let get = |i: usize| data.get(base + i).copied().unwrap_or(0);
+                // A word past the data (a last element it covers only in part) keeps the
+                // register's old value, as the vector branch does.
+                let size = out.len();
+                let mut missing = vec![false; size];
+                let mut get = |i: usize, k: usize| match data.get(base.saturating_add(i)) {
+                    Some(&v) => v,
+                    None => {
+                        if let Some(m) = missing.get_mut(k) {
+                            *m = true;
+                        }
+                        0
+                    }
+                };
                 if info.transpose {
                     let mut i = 0;
                     while i < info.major_count {
                         for j in 0..info.minor {
-                            out[(i * info.major_stride + j) as usize] =
-                                get((i + j * info.major) as usize);
+                            let k = (i * info.major_stride + j) as usize;
+                            out[k] = get((i + j * info.major) as usize, k);
                         }
                         i += 1;
                     }
                     for j in 0..info.minor_remainder {
-                        out[(i * info.major_stride + j) as usize] =
-                            get((i + j * info.major) as usize);
+                        let k = (i * info.major_stride + j) as usize;
+                        out[k] = get((i + j * info.major) as usize, k);
                     }
                 } else {
                     for i in 0..info.major_count {
                         for j in 0..info.minor {
-                            out[(i * info.major_stride + j) as usize] =
-                                get((i * info.minor + j) as usize);
+                            let k = (i * info.major_stride + j) as usize;
+                            out[k] = get((i * info.minor + j) as usize, k);
                         }
                     }
                 }
@@ -1176,7 +1190,7 @@ impl Effect {
                     } else {
                         (k as u32 % info.major_stride) < info.minor
                     };
-                    if !written {
+                    if !written || missing.get(k).copied().unwrap_or(false) {
                         *v = old.get(start_off as usize + k).copied().unwrap_or(0);
                     }
                 }
@@ -1203,8 +1217,10 @@ impl Effect {
                 };
                 let s = off_of(t, start) as usize;
                 let n = off_of(t, count) as usize;
-                let data = regs.tables[t]
-                    .get(s..s + n)
+                let data = regs
+                    .tables
+                    .get(t)
+                    .and_then(|r| r.get(s..s.saturating_add(n)))
                     .map(|d| d.to_vec())
                     .unwrap_or_default();
                 ops.push(Op::Const(ps, kind, start, data));
@@ -1218,12 +1234,12 @@ impl Effect {
             if !(update_all || dirty) {
                 continue;
             }
-            let n = set.register_count * set.element_count;
+            let n = set.register_count.saturating_mul(set.element_count);
             match &mut cur {
                 Some((t, start, count))
-                    if *t == set.table && *start + *count == set.register_index =>
+                    if *t == set.table && start.saturating_add(*count) == set.register_index =>
                 {
-                    *count += n
+                    *count = count.saturating_add(n)
                 }
                 _ => {
                     flush(&cur, ops);

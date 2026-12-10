@@ -35,37 +35,61 @@ fn t(b: u32) -> Vec<u32> {
     (0..16).map(|k| b + (k % 4) * 4 + k / 4).collect()
 }
 
+/// Every parameter's value, as the probe's "GetValue" lines print them after each step.
+fn all(e: &Effect) -> [Vec<u32>; 5] {
+    ["sm", "sa", "a", "b", "c"].map(|n| value(e, n))
+}
+
 #[test]
 fn struct_members_and_past_the_end() {
     let mut e = Effect::parse(RAW_FX).unwrap();
-    // Through a struct's handle: its matrix member transposed, its vector as given.
+    // Through a struct's handle: its matrix member transposed, its vector as given. An array
+    // of structs, then a write from inside element 1's matrix (rows 1-3 -> columns).
     raw(&mut e, "sm", 1, 0, 80);
-    assert_eq!(value(&e, "sm"), [t(1), vec![17, 18, 19, 20]].concat());
-    // An array of structs, then a write from inside element 1's matrix (rows 1-3 -> columns).
     raw(&mut e, "sa", 101, 0, 160);
     raw(&mut e, "sa", 201, 96, 48);
+    let sm = [t(1), vec![17, 18, 19, 20]].concat();
     #[rustfmt::skip]
     let e1 = [121, 201, 205, 209, 122, 202, 206, 210, 123, 203, 207, 211, 124, 204, 208, 212];
+    let sa = [
+        t(101),
+        vec![117, 118, 119, 120],
+        e1.to_vec(),
+        vec![137, 138, 139, 140],
+    ]
+    .concat();
     assert_eq!(
-        value(&e, "sa"),
-        [
-            t(101),
-            vec![117, 118, 119, 120],
-            e1.to_vec(),
-            vec![137, 138, 139, 140]
-        ]
-        .concat()
+        all(&e),
+        [sm.clone(), sa.clone(), vec![0; 16], vec![0; 4], vec![0; 4]]
     );
     // Past the end: a (64 bytes) written with 96 goes on into b and c, as given.
     raw(&mut e, "a", 301, 0, 96);
-    assert_eq!(value(&e, "a"), t(301));
-    assert_eq!(value(&e, "b"), [317, 318, 319, 320]);
-    assert_eq!(value(&e, "c"), [321, 322, 323, 324]);
+    let (a, b) = (t(301), vec![317, 318, 319, 320]);
+    assert_eq!(
+        all(&e),
+        [
+            sm.clone(),
+            sa.clone(),
+            a.clone(),
+            b,
+            vec![321, 322, 323, 324]
+        ]
+    );
     raw(&mut e, "b", 401, 0, 32);
-    assert_eq!(value(&e, "b"), [401, 402, 403, 404]);
-    assert_eq!(value(&e, "c"), [405, 406, 407, 408]);
-    // Past the effect's last value: what fits is written (Microsoft wraps the rest into sm,
-    // its storage's next; dropped here, logged as faked).
+    let b = vec![401, 402, 403, 404];
+    assert_eq!(
+        all(&e),
+        [
+            sm.clone(),
+            sa.clone(),
+            a.clone(),
+            b.clone(),
+            vec![405, 406, 407, 408]
+        ]
+    );
+    // Past the effect's last value: what fits is written. Microsoft wraps the rest into sm,
+    // its storage's next (GetValue(sm) 503 5 9 13 504 ...: sm.mm's column 0 rows 0-1); ours
+    // drops it (logged as faked), so sm stays: that is the one divergence, asserted as ours.
     raw(&mut e, "c", 501, 8, 16);
-    assert_eq!(value(&e, "c"), [405, 406, 501, 502]);
+    assert_eq!(all(&e), [sm, sa, a, b, vec![405, 406, 501, 502]]);
 }
