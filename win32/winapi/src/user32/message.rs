@@ -730,10 +730,12 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     } else if let Some(wndproc) = wndclass {
         // (An unknown window goes to the registered class's procedure, as it did before: the
         // single-window path's window isn't in the table.) Its result is DispatchMessage's.
-        ctx.call_guest(
-            wndproc,
-            &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
-        )
+        in_window_proc(|| {
+            ctx.call_guest(
+                wndproc,
+                &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
+            )
+        })
     } else {
         log::warn!("DispatchMessage to {hwnd:#x}: no window and no window class: dropped");
         0
@@ -1147,10 +1149,10 @@ static THREAD_MESSAGE_POSTED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn read_thread_message(thread_id: u32) -> MSG {
     let take = || {
-        let mut queue = THREAD_MESSAGES.lock().unwrap();
+        let mut queue = thread_messages();
         match queue.iter().position(|(id, _)| *id == thread_id) {
             Some(i) => Some(queue.remove(i).1),
-            None => take_thread_quit(thread_id, true),
+            None => take_thread_quit(&queue, thread_id, true),
         }
     };
     // Deterministic turns (the test bots, gil.rs): the wait looks again at each turn.
@@ -1160,22 +1162,24 @@ fn read_thread_message(thread_id: u32) -> MSG {
     // Other threads run while this one waits (crate::gil); the queue's lock is dropped before
     // this thread takes its turn back.
     crate::gil::blocking(|| {
-        let mut queue = THREAD_MESSAGES.lock().unwrap();
+        let mut queue = thread_messages();
         loop {
             if let Some(i) = queue.iter().position(|(id, _)| *id == thread_id) {
                 return queue.remove(i).1;
             }
-            if let Some(quit) = take_thread_quit(thread_id, true) {
+            if let Some(quit) = take_thread_quit(&queue, thread_id, true) {
                 return quit;
             }
-            queue = THREAD_MESSAGE_POSTED.wait(queue).unwrap();
+            queue = THREAD_MESSAGE_POSTED
+                .wait(queue)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     })
 }
 
 /// A message posted to `thread_id` in the range (0, 0 = any), taken if `remove`; None if none.
 fn peek_thread_message(thread_id: u32, min: u32, max: u32, remove: bool) -> Option<MSG> {
-    let mut queue = THREAD_MESSAGES.lock().unwrap();
+    let mut queue = thread_messages();
     let in_range = |m: u32| (min == 0 && max == 0) || (min..=max).contains(&m);
     let Some(i) = queue
         .iter()
@@ -1183,7 +1187,7 @@ fn peek_thread_message(thread_id: u32, min: u32, max: u32, remove: bool) -> Opti
     else {
         // Wine: server/queue.c get_message: the quit message only once no posted message is
         // waiting, whatever the range (get_quit_message doesn't check it).
-        return take_thread_quit(thread_id, remove);
+        return take_thread_quit(&queue, thread_id, remove);
     };
     Some(if remove {
         queue.remove(i).1
@@ -1193,11 +1197,46 @@ fn peek_thread_message(thread_id: u32, min: u32, max: u32, remove: bool) -> Opti
 }
 
 /// PostQuitMessage's pending WM_QUIT for threads other than the main one: (thread, exit code).
-/// Taken only with THREAD_MESSAGES held (the lock order), so a waiting reader can't miss it.
+/// Taken only with THREAD_MESSAGES held (the lock order), so a waiting reader can't miss it:
+/// take_thread_quit asks for that guard.
 static THREAD_QUIT: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
 
+thread_local! {
+    /// How many window procedures this thread is running (in_window_proc).
+    static WNDPROC_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f`, a call of a window procedure: while it runs, the thread acts as the window's
+/// (PostQuitMessage).
+pub(crate) fn in_window_proc<R>(f: impl FnOnce() -> R) -> R {
+    struct Depth;
+    impl Drop for Depth {
+        fn drop(&mut self) {
+            WNDPROC_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    WNDPROC_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    let _depth = Depth;
+    f()
+}
+
+/// Whether this thread is running a window procedure (in_window_proc).
+fn in_window_procedure() -> bool {
+    WNDPROC_DEPTH.with(|d| d.get() != 0)
+}
+
+type ThreadMessages = std::sync::MutexGuard<'static, Vec<(u32, MSG)>>;
+
+/// THREAD_MESSAGES, locked (a poisoned lock is taken as it is).
+fn thread_messages() -> ThreadMessages {
+    THREAD_MESSAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// `thread_id`'s pending WM_QUIT (PostQuitMessage on that thread), cleared if `remove`.
-fn take_thread_quit(thread_id: u32, remove: bool) -> Option<MSG> {
+/// `_posted`: THREAD_MESSAGES held (the lock order).
+fn take_thread_quit(_posted: &ThreadMessages, thread_id: u32, remove: bool) -> Option<MSG> {
     let mut quit = THREAD_QUIT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1247,7 +1286,7 @@ pub fn PostThreadMessageA(
         pt: POINT::default(),
     };
     let depth = {
-        let mut queue = THREAD_MESSAGES.lock().unwrap();
+        let mut queue = thread_messages();
         queue.push((idThread, msg));
         queue.len()
     };
@@ -1317,10 +1356,12 @@ pub fn PostQuitMessage(ctx: &mut Context, nExitCode: i32) {
     // Wine: server/queue.c post_quit_message: the quit flag is the calling thread's queue's
     // (issue 1024: StarCraft's standard.snp ends its own thread's loop with it; that quit the
     // main thread's loop, and the game).
-    if ctx.thread_id != MAIN_THREAD_ID {
-        let posted = THREAD_MESSAGES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner); // (lock order: see THREAD_QUIT)
+    // A window procedure runs here on the thread that sent its message, but on Windows it runs
+    // on the window's thread, and every window here is the main thread's
+    // (GetWindowThreadProcessId): a WM_DESTROY handler a worker's SendMessage or DestroyWindow
+    // ran quits the main thread's loop, as there.
+    if ctx.thread_id != MAIN_THREAD_ID && !in_window_procedure() {
+        let posted = thread_messages(); // (lock order: see THREAD_QUIT)
         let mut quit = THREAD_QUIT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
