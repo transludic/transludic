@@ -658,6 +658,12 @@ fn locked_px(
 /// level's E_OUTOFMEMORY): D3DXERR_INVALIDDATA, as D3DXLoadSurfaceFromFileInMemory answers in
 /// Microsoft's d3dx9_27 (tools/wineprobe/d3dx9_image_huge.ms-d3dx9_27.txt).
 fn oom_is_invalid_data(e: u32) -> u32 {
+    // A decoder's failure (WINCODEC_ERR_*, facility 0x898; E_FAIL from a truncated JPEG or a
+    // PNG without PLTE) is D3DXERR_INVALIDDATA, as D3DXLoadSurfaceFromFileInMemory answers
+    // (Microsoft's probe: jpeg.LoadSurface 0x88760b59; Wine: d3dx_image_init's callers).
+    if e & 0xffff_0000 == 0x8898_0000 || e == E_FAIL {
+        return D3DXERR_INVALIDDATA;
+    }
     if e == super::pixel::E_OUTOFMEMORY {
         crate::faked::faked!(
             "d3dx9",
@@ -721,7 +727,7 @@ fn load_level(
             guest::write_bytes(&mut ctx.memory, bits, &dst.buf);
         }
         unlock(ctx);
-        r?;
+        r.map_err(oom_is_invalid_data)?;
     }
     Ok(())
 }
@@ -1778,11 +1784,12 @@ fn load_volume_from_px(
     hr
 }
 
-/// The pixels of `bx` of a level whose pixels are `px` (Wine's d3dx_pixels_init with a box).
-fn boxed(px: &Px, sd: &Desc, bx: [u32; 6]) -> Px {
+/// The pixels of `bx` of a level whose pixels are `px` (Wine's d3dx_pixels_init with a box),
+/// taking its buffer rather than copying it.
+fn boxed(px: Px, sd: &Desc, bx: [u32; 6]) -> Px {
     let (off, mut sub) =
         pixel::pixels_init(sd, px.row_pitch, px.slice_pitch, px.palette.clone(), bx);
-    sub.buf = px.buf.clone();
+    sub.buf = px.buf;
     sub.off = off as usize;
     sub
 }
@@ -1825,7 +1832,7 @@ fn load_volume_from_file(
         return E_FAIL;
     };
     let sd = pixel::desc(img.format);
-    let src = boxed(&level, &sd, bx);
+    let src = boxed(level, &sd, bx);
     let db = (dst_box != 0).then(|| ctx.memory.read::<[u32; 6]>(dst_box));
     let hr = load_volume_from_px(ctx, volume, dst_palette, db, &src, &sd, filter, color_key);
     if hr == S_OK {

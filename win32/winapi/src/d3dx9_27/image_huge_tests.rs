@@ -218,6 +218,40 @@ fn png_gray16_trns_is_a8l8() {
         px.buf.get(px.off..px.off + 10).unwrap(),
         [0x00, 0x00, 0x12, 0xff, 0xfe, 0xff, 0x80, 0xff, 0x01, 0xff]
     );
+    // Loaded into A8R8G8B8 as the probe's LoadSurface: "pnggray16.row0".
+    let src = super::pixel::Px {
+        rect: [0, 0, 5, 1],
+        ..px
+    };
+    let mut dst = super::pixel::Px {
+        buf: vec![0; 20],
+        off: 0,
+        row_pitch: 20,
+        slice_pitch: 20,
+        palette: None,
+        size: [5, 1, 1],
+        rect: [0, 0, 5, 1],
+    };
+    let (sd, dd) = (
+        super::pixel::desc(img.format),
+        super::pixel::desc(super::pixel::Id::B8G8R8A8),
+    );
+    super::pixel::load(&mut dst, &dd, &src, &sd, super::pixel::D3DX_FILTER_NONE, 0).unwrap();
+    let row: Vec<u32> = dst
+        .buf
+        .chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(
+        row,
+        [
+            0x0000_0000,
+            0xff12_1212,
+            0xfffe_fefe,
+            0xff80_8080,
+            0xff01_0101
+        ]
+    );
     // Cut after IHDR: refused ("pngcut.ihdr": D3DXERR_INVALIDDATA). Cut inside IDAT: the
     // header still answers GetImageInfo ("pngcut.idat": D3D_OK, 5x1, format 51), the load
     // fails ("pngcut.idat.LoadSurface": D3DXERR_INVALIDDATA).
@@ -230,45 +264,24 @@ fn png_gray16_trns_is_a8l8() {
     assert!(image::init(cut, 0, false).is_err());
 }
 
-/// A 23000x23000 16-bit greyscale PNG with a tRNS key and five bytes of image data.
+/// A 23000x23000 16-bit greyscale PNG with a tRNS key and its first row (the probe's "png"
+/// header): GetImageInfo answers from the header, as Microsoft's (D3D_OK, 23000x23000,
+/// D3DFMT_A8L8, D3DXIFF_PNG). A load is refused by our size bound before any buffer of that
+/// size (faked!; Microsoft's LoadSurface refuses the probe's file, which is truncated, so its
+/// own limit is unprobed).
 #[test]
 fn png_huge_expansion() {
-    let chunk = |v: &mut Vec<u8>, ty: &[u8; 4], d: &[u8]| {
-        v.extend((d.len() as u32).to_be_bytes());
-        v.extend(ty);
-        v.extend(d);
-        v.extend([0u8; 4]); // CRC (png_decode ignores checksums)
-    };
-    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut ihdr = Vec::new();
-    ihdr.extend(23000u32.to_be_bytes());
-    ihdr.extend(23000u32.to_be_bytes());
-    ihdr.extend([16, 0, 0, 0, 0]);
-    chunk(&mut v, b"IHDR", &ihdr);
-    chunk(&mut v, b"tRNS", &[0, 5]);
-    // Five zero bytes of the first row, in a stored deflate block: the rest is missing.
-    chunk(
-        &mut v,
-        b"IDAT",
-        &[0x78, 0x01, 0x00, 0x05, 0x00, 0xfa, 0xff, 0, 0, 0, 0, 0],
-    );
-    chunk(&mut v, b"IEND", &[]);
-    // GetImageInfo reads the header only and answers, as Microsoft's (the probe's "png":
-    // D3D_OK, 23000x23000, D3DFMT_A8L8, D3DXIFF_PNG); the load fails on its first missing row,
-    // read into reserved memory before the 1 GB output exists (Microsoft:
-    // D3DXERR_INVALIDDATA, which the callers answer for a decoder's failure).
+    let raw = vec![0u8; 1 + 2 * 23000];
+    let v = png(23000, 23000, 16, Some(&[0, 5]), &raw);
     let info = image::init(&v, 0, true).unwrap().info().unwrap();
     assert_eq!(info[..5], [23000, 23000, 1, 1, 51]);
     assert_eq!(info[6], 3);
-    assert_eq!(
-        image::init(&v, 0, false).err(),
-        Some(image::WINCODEC_ERR_UNKNOWNIMAGEFORMAT)
-    );
+    assert_eq!(image::init(&v, 0, false).err(), Some(E_OUTOFMEMORY));
 }
 
-/// A 23000x23000 16-bit RGB PNG with a tRNS key: its 64bppRGBA output (4.2 GB) is past a 32-bit
-/// process, refused from the header before any buffer of that size (issue 983's check; no
-/// Microsoft probe of this file).
+/// A 23000x23000 16-bit RGB PNG with a tRNS key: its rows alone (3.2 GB) are past a 32-bit
+/// process, refused from the header before any buffer of that size. Ours: no Microsoft probe of
+/// this file.
 #[test]
 fn png_rgb16_trns_refused_by_size() {
     let mut v = png(

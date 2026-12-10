@@ -1046,13 +1046,26 @@ fn png_decode(data: &[u8], decode: bool) -> Result<Wic, u32> {
     } else {
         (0, 0, 0)
     };
-    if raw_len.saturating_add(out_len) > pixel::MAX_ALLOC {
+    // Rows and output that can't fit a 32-bit process together are refused from the header,
+    // before any buffer of that size. A 16-bit grey + tRNS file is counted at 64bppRGBA, as
+    // before its output became A8L8, so the probe's 23000x23000 file stays refused.
+    // (Microsoft's LoadSurface refuses that file too, but it is truncated: Microsoft's own
+    // size limit is unprobed.)
+    let bound = if decode && color == ColorType::Grayscale && depth == 16 && trns.is_some() {
+        px.saturating_mul(8)
+    } else {
+        out_len
+    };
+    if raw_len.saturating_add(bound) > pixel::MAX_ALLOC {
+        crate::faked::faked!(
+            "d3dx9",
+            "PNG whose rows and output don't fit a 32-bit process: refused before decoding (Microsoft's own limit unprobed)"
+        );
         return Err(pixel::E_OUTOFMEMORY);
     }
     // The rows first, read one at a time into reserved (untouched) memory: a file whose data
-    // stops early fails there, before the output or the rest of a huge frame is touched (the
-    // probe's 23000x23000 "png": Microsoft's LoadSurface refuses it, D3DXERR_INVALIDDATA).
-    // An interlaced file's passes need the whole frame at once.
+    // stops early fails there, before the output or the rest of the frame is touched. An
+    // interlaced file's passes need the whole frame at once (within the bound above).
     let raw = if !decode {
         Vec::new()
     } else if reader.info().interlaced {
@@ -1174,10 +1187,9 @@ fn png_decode(data: &[u8], decode: bool) -> Result<Wic, u32> {
                         };
                         (r, g, b, a)
                     }
-                    _ => {
-                        let v = sample(row, x);
-                        (v, v, v, if Some(v) == key16(0) { 0 } else { max })
-                    }
+                    // (Not reached: this branch takes RGBA, grey + alpha and RGB + tRNS; 16-bit
+                    // grey + tRNS is the A8L8 branch above.)
+                    _ => (0, 0, 0, 0),
                 };
                 if depth == 16 {
                     for v in [r, g, b, a] {
