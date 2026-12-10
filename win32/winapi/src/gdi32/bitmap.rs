@@ -351,7 +351,7 @@ pub fn SetDIBitsToDevice(
                 .saturating_mul(bmp_src.stride() as usize)
                 .saturating_add((xSrc as usize).saturating_mul(4));
             for (i, px) in dst.chunks_exact_mut(4).enumerate() {
-                if let [r, g, b, a] = px {
+                if let [r, _, b, a] = px {
                     std::mem::swap(r, b);
                     *a = if raw32 {
                         pixels_src
