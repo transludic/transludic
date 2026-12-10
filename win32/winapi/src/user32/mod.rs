@@ -1,3 +1,8 @@
+mod caret;
+#[cfg(test)]
+mod caret_tests;
+#[cfg(test)]
+mod accel_tests;
 mod dde;
 mod dialog;
 mod display;
@@ -26,6 +31,9 @@ mod tests_thread_quit;
 mod tests_retro_fixes;
 #[cfg(test)]
 mod wine_tests;
+mod winstation;
+#[cfg(test)]
+mod winstation_tests;
 mod wnd;
 
 use std::{
@@ -33,6 +41,7 @@ use std::{
     rc::Rc,
 };
 
+pub use caret::*;
 pub use dde::*;
 pub use dialog::*;
 pub use display::*;
@@ -46,6 +55,7 @@ pub use rect::*;
 pub use text::*;
 pub use resource::*;
 pub use window::*;
+pub use winstation::*;
 pub use wnd::*;
 
 use crate::HANDLE;

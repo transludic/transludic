@@ -543,6 +543,32 @@ pub fn lstrcpyW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> 
     lpString1.addr
 }
 
+/// lstrcatW: the source appended to the destination's string; the destination. Wine:
+/// dlls/kernel32/virtual.c lstrcatW: wcscat under __TRY; a fault (NULL, a string without a
+/// terminator in memory) is NULL with ERROR_INVALID_PARAMETER.
+#[win32_derive::dllexport]
+pub fn lstrcatW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> u32 /* WSTR */ {
+    let wlen = |ctx: &Context, addr: u32| -> Option<u32> {
+        if addr == 0 {
+            return None;
+        }
+        let units = ctx.memory.bytes.get(runtime::fold(addr) as usize..)?;
+        units.chunks_exact(2).position(|c| c == [0, 0]).map(|n| n as u32)
+    };
+    let Some(dst_len) = wlen(ctx, lpString1.addr) else {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    };
+    let Some(end) = dst_len.checked_mul(2).and_then(|n| lpString1.addr.checked_add(n)) else {
+        kernel32::set_last_error(87);
+        return 0;
+    };
+    if lstrcpyW(ctx, Ptr::new(end), lpString2) == 0 {
+        return 0; // (lstrcpyW set ERROR_INVALID_PARAMETER)
+    }
+    lpString1.addr
+}
+
 #[win32_derive::dllexport]
 pub fn lstrlenW(ctx: &mut Context, lpString: Ptr<u16>) -> i32 {
     // Wine: dlls/kernelbase/string.c KERNELBASE_lstrlenW: 0 with ERROR_INVALID_PARAMETER for a

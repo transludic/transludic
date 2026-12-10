@@ -8,7 +8,7 @@
 //!
 //! - **The key holds what the game asked for.** Wine's d3dx9 adds
 //!   D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY to a compile's flags for D3DX_SDK_VERSION <= 36
-//!   (d3dx9_27, 29, 30, 31) and not for d3dx9_41 (winapi::DLL_ALIASES), and vkd3d reads the
+//!   (d3dx9_27, 29, 30, 31, 34, 35) and not for d3dx9_41 (winapi::DLL_ALIASES), and vkd3d reads the
 //!   version too; the key takes the flags as passed, so the store's compile (made under the
 //!   DLL the game loaded, by the capture) is the one the game would get.
 //! - **A miss** is Wine's answer to a compile that fails: E_FAIL from the compiler, with an

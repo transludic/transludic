@@ -29,6 +29,7 @@ fn open(played: u32) -> std::sync::mpsc::Receiver<u32> {
         volume: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
         reset: std::sync::Arc::default(),
         closed: std::sync::Arc::default(),
+        paused: Default::default(),
         position: std::sync::Arc::new(position),
     });
     receiver
