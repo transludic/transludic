@@ -101,4 +101,6 @@ pub use clip::*;
 #[cfg(test)]
 mod tests_gdifix;
 #[cfg(test)]
+mod tests_get_pixel;
+#[cfg(test)]
 mod tests_strict_gate;

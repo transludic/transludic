@@ -128,41 +128,48 @@ pub(crate) fn device_caps(index: GetDeviceCapsArg) -> i32 {
 }
 
 /// Wine: dlls/win32u/painting.c NtGdiGetPixel (an unknown DC is CLR_INVALID) and
-/// dibdrv_GetPixel (a point outside the bitmap is CLR_INVALID; else the pixel's color). Read
-/// from a 32-bit top-down bitmap (device units); other bitmaps aren't read (faked:
-/// CLR_INVALID). Strict import gate (StarCraft's smackw32.dll): it was a stub.
+/// dibdrv/graphics.c dibdrv_GetPixel (a point outside the bitmap is CLR_INVALID, clip_rect_to_dib;
+/// else the pixel through the format's pixel_to_colorref: a palette index's color, black past
+/// the color table; a 16-bit pixel's mask fields widened to 8 bits; 24- and 32-bit B, G, R).
+/// Every DIB depth (1, 4, 8, 16, 24, 32), top-down or bottom-up, through
+/// Bitmap::read_pixels, as BitBlt reads them. (Device units: no mapping mode here.) An 8-bit
+/// bitmap without a color table (Wine: the default one) reads black (faked).
 #[win32_derive::dllexport]
 pub fn GetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> u32 {
     const CLR_INVALID: u32 = 0xffff_ffff;
     let Some(bitmap) = super::lock().dcs.get(hdc).map(|dc| dc.bitmap.1.clone()) else {
         return CLR_INVALID;
     };
-    if !bitmap.is_simple() {
-        crate::faked::faked!(
-            "gdi32",
-            "GetPixel of a bitmap that isn't 32-bit top-down: CLR_INVALID"
-        );
-        return CLR_INVALID;
-    }
     let (Ok(px), Ok(py)) = (u32::try_from(x), u32::try_from(y)) else {
         return CLR_INVALID;
     };
     if px >= bitmap.width || py >= bitmap.height {
         return CLR_INVALID;
     }
-    let at = u64::from(py)
-        .saturating_mul(u64::from(bitmap.stride()))
-        .saturating_add(u64::from(px).saturating_mul(4));
-    let Some([a, b, c, _]) = u32::try_from(at)
-        .ok()
+    if bitmap.bit_count <= 8 && bitmap.palette.is_empty() {
+        crate::faked::faked!(
+            "gdi32",
+            "GetPixel of a palette bitmap without a color table: black (Wine: the default table)"
+        );
+    }
+    // The pixel's row in memory: a bottom-up bitmap stores its last row first.
+    let row = if bitmap.is_bottom_up {
+        bitmap.height.saturating_sub(1).saturating_sub(py)
+    } else {
+        py
+    };
+    let stride = bitmap.stride();
+    let Some(bytes) = u64::from(row)
+        .checked_mul(u64::from(stride))
+        .and_then(|at| u32::try_from(at).ok())
         .and_then(|at| bitmap.pixels.checked_add(at))
-        .and_then(|addr| crate::guest::bytes(&ctx.memory, addr, 4))
-        .and_then(|p| <[u8; 4]>::try_from(p).ok())
+        .and_then(|addr| crate::guest::bytes(&ctx.memory, addr, stride as usize))
     else {
         return CLR_INVALID;
     };
-    // (A DIB section's pixels are B, G, R, X; a host surface's R, G, B, A.)
-    let (r, g, b) = if bitmap.bgrx { (c, b, a) } else { (a, b, c) };
+    let mut rgba = [0u8; 4];
+    bitmap.read_pixels(bytes, 0, px, px.saturating_add(1), &mut rgba);
+    let [r, g, b, _] = rgba;
     u32::from_le_bytes([r, g, b, 0])
 }
 
