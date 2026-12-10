@@ -26,6 +26,24 @@ struct Watch {
     dir: PathBuf,
     subtree: bool,
     filter: u32,
+    /// A request is outstanding (FindFirst, or FindNext with nothing pending): the next change
+    /// completes it and signals the event.
+    armed: bool,
+    /// A change came while no request was outstanding: kept for the next FindNext, which it
+    /// completes at once (Microsoft's FindNextChangeNotification docs; Wine's server queues it).
+    pending: bool,
+}
+
+/// A change for `w`: complete its outstanding request (its event to signal), else keep it
+/// pending.
+fn changed(w: &mut Watch) -> Option<u32> {
+    if w.armed {
+        w.armed = false;
+        Some(w.event)
+    } else {
+        w.pending = true;
+        None
+    }
 }
 
 static WATCHES: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
@@ -48,10 +66,10 @@ pub(crate) fn notify(path: &Path, kind: u32) {
         return;
     };
     let hits: Vec<u32> = watches()
-        .iter()
+        .iter_mut()
         .filter(|w| w.filter & kind != 0)
         .filter(|w| parent == w.dir || (w.subtree && parent.starts_with(&w.dir)))
-        .map(|w| w.event)
+        .filter_map(changed)
         .collect();
     for e in hits {
         super::event::signal_event(crate::HANDLE::from_raw(e));
@@ -88,6 +106,8 @@ fn first(ctx: &mut Context, name: Option<String>, subtree: bool, filter: u32) ->
         dir,
         subtree,
         filter,
+        armed: true,
+        pending: false,
     });
     event
 }
@@ -116,17 +136,32 @@ pub fn FindFirstChangeNotificationW(
     first(ctx, name, bWatchSubtree, dwNotifyFilter)
 }
 
-/// FindNextChangeNotification: wait for the next change (the handle unsignaled again). A
-/// handle that isn't a notification is ERROR_INVALID_HANDLE.
+/// FindNextChangeNotification: wait for the next change (the handle unsignaled and a request
+/// outstanding again), unless one came since the last request completed: then the handle stays
+/// signaled, that change satisfying the next wait (Microsoft's FindNextChangeNotification docs).
+/// A handle that isn't a notification is ERROR_INVALID_HANDLE.
 // provenance: wine-informed dlls/kernelbase/file.c FindNextChangeNotification
 // Wine: dlls/kernelbase/file.c FindNextChangeNotification
 #[win32_derive::dllexport]
 pub fn FindNextChangeNotification(ctx: &mut Context, hChangeHandle: u32) -> bool {
-    if !watches().iter().any(|w| w.event == hChangeHandle) {
-        super::set_last_error(6); // ERROR_INVALID_HANDLE
-        return false;
+    let pending = {
+        let mut w = watches();
+        let Some(w) = w.iter_mut().find(|w| w.event == hChangeHandle) else {
+            drop(w);
+            super::set_last_error(6); // ERROR_INVALID_HANDLE
+            return false;
+        };
+        let pending = std::mem::take(&mut w.pending);
+        w.armed = !pending;
+        pending
+    };
+    if pending {
+        // The pending change completes the new request: the event is (still) signaled.
+        super::event::signal_event(crate::HANDLE::from_raw(hChangeHandle));
+        true
+    } else {
+        super::ResetEvent(ctx, crate::HANDLE::from_raw(hChangeHandle))
     }
-    super::ResetEvent(ctx, crate::HANDLE::from_raw(hChangeHandle))
 }
 
 /// FindCloseChangeNotification: CloseHandle of the notification (Wine); a handle that isn't

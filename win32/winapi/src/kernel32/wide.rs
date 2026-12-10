@@ -331,9 +331,9 @@ pub(super) fn find_data_w(entry: &FindEntry) -> WIN32_FIND_DATAW {
         } else {
             FILE_ATTRIBUTE_ARCHIVE
         },
-        ftCreationTime: [0; 2],
-        ftLastAccessTime: [0; 2],
-        ftLastWriteTime: [0; 2],
+        ftCreationTime: super::file::filetime_words(entry.times[0]),
+        ftLastAccessTime: super::file::filetime_words(entry.times[1]),
+        ftLastWriteTime: super::file::filetime_words(entry.times[2]),
         nFileSizeHigh: (entry.size >> 32) as u32,
         nFileSizeLow: entry.size as u32,
         dwReserved0: 0,
@@ -699,8 +699,9 @@ pub fn GetSystemDirectoryW(ctx: &mut Context, lpBuffer: Ptr<u16>, uSize: u32) ->
     put_wstr(ctx, lpBuffer, uSize, SYSTEM_DIR)
 }
 
-/// GetFileAttributesExA(GetFileExInfoStandard): WIN32_FILE_ATTRIBUTE_DATA, the attributes and
-/// the size (file times aren't kept: zero, as GetFileTime).
+/// GetFileAttributesExA(GetFileExInfoStandard): WIN32_FILE_ATTRIBUTE_DATA, the attributes, the
+/// file times (as GetFileTime) and the size.
+// Wine: dlls/kernelbase/file.c GetFileAttributesExA
 #[win32_derive::dllexport]
 pub fn GetFileAttributesExA(
     ctx: &mut Context,
@@ -725,9 +726,18 @@ pub fn GetFileAttributesExA(
             size = f.seek(SeekFrom::End(0)).unwrap_or(0);
         }
     }
+    // The times GetFileTime reports (ftime.rs); a directory's aren't kept: 0.
+    let times = if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        super::ftime::get(&resolve_path(&name))
+    } else {
+        [0; 3]
+    };
     ctx.memory.write::<u32>(lpFileInformation, attrs);
-    for i in 0..6 {
-        ctx.memory.write::<u32>(lpFileInformation + 4 + 4 * i, 0); // three FILETIMEs
+    for (i, t) in times.iter().enumerate() {
+        // Three FILETIMEs, each two DWORDs (4-byte aligned in the structure).
+        let at = lpFileInformation + 4 + 8 * i as u32;
+        ctx.memory.write::<u32>(at, *t as u32);
+        ctx.memory.write::<u32>(at + 4, (*t >> 32) as u32);
     }
     ctx.memory
         .write::<u32>(lpFileInformation + 28, (size >> 32) as u32);

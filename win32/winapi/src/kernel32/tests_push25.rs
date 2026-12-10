@@ -167,8 +167,9 @@ fn push_comm_and_console_follow_wine() {
                 assert_eq!(ctx.memory.read::<u32>(count), 77);
                 assert_eq!(r(&mut ctx, &|c| SetConsoleMode(c, h, 1)), (false, 6));
             }
-            // Beep: TRUE, with Wine's console ioctl error left behind.
-            assert_eq!(r(&mut ctx, &|c| Beep(c, 440, 1)), (true, 12));
+            // Beep: TRUE (Microsoft's Beep docs: nonzero on success; Wine's ERROR_INVALID_ACCESS
+            // left behind by its failed console ioctl isn't Windows behaviour).
+            assert!(r(&mut ctx, &|c| Beep(c, 440, 1)).0);
             assert!(CloseHandle(&mut ctx, file));
             std::fs::remove_dir_all(&dir).unwrap();
         },
@@ -1317,6 +1318,231 @@ fn set_file_pointer_negative_seek_follows_wine() {
             );
             assert!(CloseHandle(&mut ctx, f));
             std::fs::remove_dir_all(&dir).unwrap();
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: Wine dlls/msvcrt/dir.c _chdir calls SetCurrentDirectoryA,
+// so kernel32's current directory is the one _chdir set)
+/// msvcrt's _chdir changes kernel32's current directory too: after a SetCurrentDirectoryA, a
+/// _chdir is what GetCurrentDirectoryA reports and what relative names resolve against.
+#[test]
+fn push_msvcrt_chdir_moves_kernel32s_directory() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::push_msvcrt_chdir_moves_kernel32s_directory"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("pushchdir");
+            std::fs::create_dir_all(dir.join("a")).unwrap();
+            std::fs::create_dir_all(dir.join("b")).unwrap();
+            std::fs::write(dir.join("b").join("only_in_b.txt"), b"x").unwrap();
+            put_a(&mut ctx, 0x2000, b"a\0");
+            assert!(SetCurrentDirectoryA(&mut ctx, Ptr::new(0x2000)));
+            put_a(&mut ctx, 0x2100, b"..\\b\0");
+            assert_eq!(crate::msvcrt::_chdir(&mut ctx, 0x2100), 0);
+            let n = GetCurrentDirectoryA(&mut ctx, 260, Ptr::new(0x3000));
+            assert!(n > 0);
+            let cur = ctx.memory.read_str(0x3000).to_string();
+            assert!(cur.ends_with("\\b"), "{cur}");
+            put_a(&mut ctx, 0x2200, b"only_in_b.txt\0");
+            assert_ne!(GetFileAttributesA(&mut ctx, Ptr::new(0x2200)), u32::MAX);
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: Wine dlls/ntdll/unix/file.c NtWriteFile/NtReadFile:
+// FILE_WRITE_TO_END_OF_FILE, FILE_USE_FILE_POINTER_POSITION, other negative offsets
+// STATUS_INVALID_PARAMETER; Microsoft's WriteFile docs: Offset and OffsetHigh 0xFFFFFFFF append)
+/// An OVERLAPPED's special offsets: -1 (both halves 0xFFFFFFFF) writes at the end of the file, -2
+/// at the file pointer; another negative offset fails with ERROR_INVALID_PARAMETER.
+#[test]
+fn push_overlapped_special_offsets_follow_wine() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::push_overlapped_special_offsets_follow_wine"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("pushovoff");
+            put_a(&mut ctx, 0x2000, b"ov.bin\0");
+            put_a(&mut ctx, 0x2100, b"abcdefgh");
+            let f = CreateFileA(
+                &mut ctx,
+                Ptr::new(0x2000),
+                0xc000_0000,
+                0,
+                Ptr::new(0),
+                Ok(CreationDisposition::CREATE_ALWAYS),
+                0x80,
+                0,
+            );
+            assert!(!f.is_invalid());
+            let (ov, n) = (0x3000u32, 0x3100u32);
+            let write = |ctx: &mut runtime::Context, lo: u32, hi: u32, at: u32, len: u32| {
+                for i in 0..5 {
+                    ctx.memory.write::<u32>(ov + 4 * i, 0);
+                }
+                ctx.memory.write::<u32>(ov + 8, lo);
+                ctx.memory.write::<u32>(ov + 12, hi);
+                set_last_error(0xdeadbeef);
+                WriteFile(
+                    ctx,
+                    f.to_raw(),
+                    Ptr::new(at),
+                    len,
+                    Ptr::new(n),
+                    Ptr::new(ov),
+                )
+            };
+            assert_ne!(write(&mut ctx, 0, 0, 0x2100, 4), 0); // "abcd" at 0
+            assert_ne!(write(&mut ctx, 0xffff_ffff, 0xffff_ffff, 0x2104, 2), 0); // "ef" appended
+            assert_ne!(write(&mut ctx, 0, 0, 0x2106, 1), 0); // "g" at 0: the pointer is 1
+            assert_ne!(write(&mut ctx, 0xffff_fffe, 0xffff_ffff, 0x2107, 1), 0); // "h" at 1
+            assert_eq!(write(&mut ctx, 0xffff_fffb, 0xffff_ffff, 0x2100, 1), 0);
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+            assert!(CloseHandle(&mut ctx, f));
+            assert_eq!(std::fs::read(dir.join("ov.bin")).unwrap(), b"ghcdef");
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: Microsoft's FindNextChangeNotification docs, "If a
+// change occurs after a call to FindFirstChangeNotification but before a call to
+// FindNextChangeNotification, the operating system records the change"; Wine's server queues it)
+/// A change made after a notification fired and before FindNextChangeNotification isn't lost:
+/// FindNext leaves the handle signaled; the FindNext after that, with nothing new, unsignals it.
+#[test]
+fn push_change_between_wake_and_find_next_is_kept() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::push_change_between_wake_and_find_next_is_kept"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let _dir = own_dir("pushchnext");
+            put_a(&mut ctx, 0x2000, b"w\0");
+            put_a(&mut ctx, 0x2100, b"w\\d1\0");
+            put_a(&mut ctx, 0x2200, b"w\\d2\0");
+            assert!(CreateDirectoryA(&mut ctx, Ptr::new(0x2000), 0));
+            let n = FindFirstChangeNotificationA(&mut ctx, 0x2000, false, 2);
+            assert_ne!(n, u32::MAX);
+            let h = crate::HANDLE::from_raw(n);
+            assert_eq!(WaitForSingleObject(&mut ctx, h, 0), 0x102);
+            assert!(CreateDirectoryA(&mut ctx, Ptr::new(0x2100), 0));
+            assert_eq!(WaitForSingleObject(&mut ctx, h, 0), 0);
+            // Woken; another change before FindNext.
+            assert!(CreateDirectoryA(&mut ctx, Ptr::new(0x2200), 0));
+            assert!(FindNextChangeNotification(&mut ctx, n));
+            assert_eq!(WaitForSingleObject(&mut ctx, h, 0), 0);
+            assert!(FindNextChangeNotification(&mut ctx, n));
+            assert_eq!(WaitForSingleObject(&mut ctx, h, 0), 0x102);
+            assert!(FindCloseChangeNotification(&mut ctx, n));
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: one file's times are the same through GetFileTime,
+// FindFirstFile's WIN32_FIND_DATA and GetFileAttributesEx, as on Windows and Wine, which all read
+// the file's own times)
+/// After a SetFileTime, FindFirstFileA and GetFileAttributesExA report the times GetFileTime does.
+#[test]
+fn push_find_data_times_match_get_file_time() {
+    in_own_process(
+        concat!(module_path!(), "::push_find_data_times_match_get_file_time"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let _dir = own_dir("pushfindtimes");
+            put_a(&mut ctx, 0x2000, b"t.bin\0");
+            let f = CreateFileA(
+                &mut ctx,
+                Ptr::new(0x2000),
+                0xc000_0000,
+                0,
+                Ptr::new(0),
+                Ok(CreationDisposition::CREATE_ALWAYS),
+                0x80,
+                0,
+            );
+            assert!(!f.is_invalid());
+            // 2001-01-01 and 2002-02-02 (any distinct times).
+            let (c, w_) = (126_227_808_000_000_000u64, 126_572_544_000_000_000u64);
+            ctx.memory.write::<u64>(0x2100, c);
+            ctx.memory.write::<u64>(0x2108, w_);
+            assert!(SetFileTime(&mut ctx, f, 0x2100, 0, 0x2108));
+            let (gc, ga, gw) = (0x2200u32, 0x2208u32, 0x2210u32);
+            assert!(GetFileTime(
+                &mut ctx,
+                f,
+                Ptr::new(gc),
+                Ptr::new(ga),
+                Ptr::new(gw)
+            ));
+            let got = [gc, ga, gw].map(|a| ctx.memory.read::<u64>(a));
+            assert_eq!((got[0], got[2]), (c, w_));
+            assert!(CloseHandle(&mut ctx, f));
+            let fd = 0x3000u32;
+            let h = FindFirstFileA(&mut ctx, Ptr::new(0x2000), Ptr::new(fd));
+            assert!(!h.is_invalid());
+            let ft = |ctx: &runtime::Context, a: u32| {
+                ctx.memory.read::<u32>(a) as u64 | (ctx.memory.read::<u32>(a + 4) as u64) << 32
+            };
+            let find = [4u32, 12, 20].map(|o| ft(&ctx, fd + o));
+            assert_eq!(find, got);
+            assert!(FindClose(&mut ctx, h));
+            let ad = 0x4000u32;
+            assert!(GetFileAttributesExA(&mut ctx, Ptr::new(0x2000), 0, ad));
+            let attr = [4u32, 12, 20].map(|o| ft(&ctx, ad + o));
+            assert_eq!(attr, got);
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: Wine dlls/kernel32/file.c OpenFile: Reserved1/2 get the
+// file's DOS date and time from GetFileTime's last write; OF_REOPEN|OF_VERIFY with others fails,
+// ERROR_FILE_NOT_FOUND)
+/// OpenFile stores the file's DOS date and time in the OFSTRUCT; an OF_REOPEN|OF_VERIFY reopen
+/// succeeds while they match the file and fails with ERROR_FILE_NOT_FOUND once they don't.
+#[test]
+fn push_open_file_verify_uses_file_times() {
+    in_own_process(
+        concat!(module_path!(), "::push_open_file_verify_uses_file_times"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("pushofverify");
+            std::fs::write(dir.join("v.txt"), b"data").unwrap();
+            put_a(&mut ctx, 0x2000, b"v.txt\0");
+            let ofs = 0x3000u32;
+            const OF_READ: u32 = 0;
+            const OF_VERIFY: u32 = 0x400;
+            const OF_REOPEN: u32 = 0x8000;
+            let h = OpenFile(&mut ctx, 0x2000, ofs, OF_READ);
+            assert_ne!(h, 0xffff_ffff);
+            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(h)));
+            let (date, time) = (
+                ctx.memory.read::<u16>(ofs + 4),
+                ctx.memory.read::<u16>(ofs + 6),
+            );
+            assert_ne!(date, 0);
+            let h = OpenFile(&mut ctx, 0, ofs, OF_READ | OF_REOPEN | OF_VERIFY);
+            assert_ne!(h, 0xffff_ffff);
+            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(h)));
+            ctx.memory.write::<u16>(ofs + 4, date ^ 1);
+            set_last_error(0xdeadbeef);
+            let h = OpenFile(&mut ctx, 0, ofs, OF_READ | OF_REOPEN | OF_VERIFY);
+            assert_eq!(h, 0xffff_ffff);
+            assert_eq!(last_error(), 2);
+            assert_eq!(ctx.memory.read::<u16>(ofs + 2), 2); // nErrCode
+            let _ = time;
         },
     );
 }

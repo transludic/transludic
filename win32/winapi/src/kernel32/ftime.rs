@@ -33,10 +33,15 @@ pub(crate) fn changed(path: &Path, kind: u32) {
     use super::change::*;
     if kind & (FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE) != 0 {
         let t = now();
-        with(|m| {
-            let e = m.entry(path.to_path_buf()).or_insert([t; 3]);
-            e[1] = t;
-            e[2] = t;
+        // A known file (the usual case: each WriteFile) updates in place, without allocating.
+        with(|m| match m.get_mut(path) {
+            Some(e) => {
+                e[1] = t;
+                e[2] = t;
+            }
+            None => {
+                m.insert(path.to_path_buf(), [t; 3]);
+            }
         });
     } else if kind & FILE_NOTIFY_CHANGE_FILE_NAME != 0 {
         if host::fs::exists(path) && !host::fs::is_dir(path) {

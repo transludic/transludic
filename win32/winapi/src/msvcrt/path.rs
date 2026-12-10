@@ -377,7 +377,9 @@ pub fn _chdir(ctx: &mut Context, path: u32) -> i32 {
         set_oserr(ctx, 2);
         return -1;
     }
-    match host::fs::set_current_dir(&p) {
+    // Through kernel32 (its CURRENT_DIR), so GetCurrentDirectory, _getcwd and relative paths
+    // see the change (Wine: msvcrt _chdir calls SetCurrentDirectoryW).
+    match kernel32::change_dir(&p) {
         Ok(()) => 0,
         Err(e) => {
             set_ioerr(ctx, &e);

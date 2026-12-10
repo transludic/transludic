@@ -61,8 +61,10 @@ fn current_dir() -> std::path::PathBuf {
     cur.unwrap_or_else(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
 }
 
-/// Make `path` (a path resolve_real gave) the current directory, on the host too.
-pub(super) fn change_dir(path: &std::path::Path) -> std::io::Result<()> {
+/// Make `path` (a path resolve_real gave) the current directory, on the host too. Every change
+/// of the current directory goes through here (SetCurrentDirectory, msvcrt's _chdir), or
+/// GetCurrentDirectory and relative paths keep the old one.
+pub fn change_dir(path: &std::path::Path) -> std::io::Result<()> {
     initial_cwd();
     host::fs::set_current_dir(path)?;
     *CURRENT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
@@ -702,12 +704,49 @@ pub(super) fn create_file(
 const STATUS_END_OF_FILE: u32 = 0xc000_0011;
 const STATUS_PENDING: u32 = 0x103;
 
-/// The file offset an OVERLAPPED (at `ov`, if not 0) names: Offset | OffsetHigh << 32.
-fn overlapped_offset(ctx: &Context, ov: u32) -> Option<u64> {
+/// Where an OVERLAPPED (at `ov`, if not 0) puts the I/O: Offset | OffsetHigh << 32 as a signed
+/// LARGE_INTEGER. FILE_USE_FILE_POINTER_POSITION (-2) is the file pointer; for a write,
+/// FILE_WRITE_TO_END_OF_FILE (-1) is the end of the file; any other negative offset is
+/// ERROR_INVALID_PARAMETER (STATUS_INVALID_PARAMETER: a write's check, or pread's EINVAL).
+// provenance: wine-informed dlls/ntdll/unix/file.c NtReadFile, NtWriteFile
+fn overlapped_pos(ctx: &Context, ov: u32, write: bool) -> Option<Result<SeekFrom, u32>> {
+    const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
+    const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
     (ov != 0).then(|| {
-        ctx.memory.read::<u32>(ov.wrapping_add(8)) as u64
-            | (ctx.memory.read::<u32>(ov.wrapping_add(12)) as u64) << 32
+        let raw = (ctx.memory.read::<u32>(ov.wrapping_add(8)) as u64
+            | (ctx.memory.read::<u32>(ov.wrapping_add(12)) as u64) << 32) as i64;
+        match raw {
+            FILE_USE_FILE_POINTER_POSITION => Ok(SeekFrom::Current(0)),
+            FILE_WRITE_TO_END_OF_FILE if write => Ok(SeekFrom::End(0)),
+            r if r < 0 => Err(87), // ERROR_INVALID_PARAMETER
+            r => Ok(SeekFrom::Start(r as u64)),
+        }
     })
+}
+
+/// Move `file` to where an OVERLAPPED put the I/O (see overlapped_pos): false with the last error
+/// set when the offset is invalid or the seek fails.
+fn seek_overlapped(
+    file: &mut impl Seek,
+    pos: Option<Result<SeekFrom, u32>>,
+    what: &str,
+    h: u32,
+) -> bool {
+    match pos {
+        None => true,
+        Some(Err(e)) => {
+            super::set_last_error(e);
+            false
+        }
+        Some(Ok(at)) => match file.seek(at) {
+            Ok(_) => true,
+            Err(err) => {
+                log::warn!("{what}({h:#x}) at {at:?}: {err}");
+                super::set_last_error(super::io_error_code(&err));
+                false
+            }
+        },
+    }
 }
 
 /// Complete an overlapped operation: its IO_STATUS_BLOCK (Internal = status, InternalHigh =
@@ -787,7 +826,7 @@ pub fn ReadFile(
     ) {
         return r;
     }
-    let offset = overlapped_offset(ctx, lpOverlapped.addr);
+    let offset = overlapped_pos(ctx, lpOverlapped.addr, false);
     let mut kernel32 = lock();
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
         log::warn!("ReadFile({hFile:?}): unknown handle");
@@ -796,10 +835,7 @@ pub fn ReadFile(
         super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
-    if let Some(offset) = offset
-        && let Err(err) = file.seek(SeekFrom::Start(offset))
-    {
-        log::warn!("ReadFile({hFile:?}) at {offset}: {err}");
+    if !seek_overlapped(file, offset, "ReadFile", hFile.to_raw()) {
         return false;
     }
     if !file_access_allows(hFile.to_raw(), false) {
@@ -869,7 +905,7 @@ pub fn WriteFile(
     // provenance: wine-informed dlls/kernelbase/file.c WriteFile
     // Wine: with an OVERLAPPED the write is at its Offset/OffsetHigh, and Internal/InternalHigh
     // receive the status and the count (see ReadFile).
-    let offset = overlapped_offset(ctx, lpOverlapped.addr);
+    let offset = overlapped_pos(ctx, lpOverlapped.addr, true);
     // Wine: dlls/kernelbase/file.c WriteFile -> NtWriteFile: a buffer the process can't read
     // fails the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS); *result is stored when
     // result isn't NULL (a bad one faults: guest::bad_pointer).
@@ -924,10 +960,7 @@ pub fn WriteFile(
     if ECHO.lock().unwrap().contains(&hFile) {
         host::host().console_write(buf);
     }
-    if let Some(offset) = offset
-        && let Err(err) = file.seek(SeekFrom::Start(offset))
-    {
-        log::warn!("WriteFile({hFile:x}) at {offset}: {err}");
+    if !seek_overlapped(file, offset, "WriteFile", hFile) {
         return 0;
     }
     match file.write_all(buf) {
@@ -1194,6 +1227,14 @@ pub struct FindEntry {
     pub name: String,
     pub size: u64,
     pub is_dir: bool,
+    /// Creation, last access and last write, as GetFileTime reports them (ftime.rs); 0 for a
+    /// directory.
+    pub times: [u64; 3],
+}
+
+/// A FILETIME as WIN32_FIND_DATA's two DWORDs (low, high).
+pub(super) fn filetime_words(t: u64) -> [u32; 2] {
+    [t as u32, (t >> 32) as u32]
 }
 
 #[repr(C)]
@@ -1225,9 +1266,9 @@ fn find_data(entry: &FindEntry) -> WIN32_FIND_DATAA {
         } else {
             FILE_ATTRIBUTE_ARCHIVE
         },
-        ftCreationTime: [0; 2],
-        ftLastAccessTime: [0; 2],
-        ftLastWriteTime: [0; 2],
+        ftCreationTime: filetime_words(entry.times[0]),
+        ftLastAccessTime: filetime_words(entry.times[1]),
+        ftLastWriteTime: filetime_words(entry.times[2]),
         nFileSizeHigh: (entry.size >> 32) as u32,
         nFileSizeLow: entry.size as u32,
         dwReserved0: 0,
@@ -1487,6 +1528,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     // dlls/ntdll/unix/file.c read_directory_data, which passes them on from the host's
     // directory, and dlls/kernelbase/file.c FindFirstFileExW, which keeps them).
     let root = dir.len() <= 3 && (dir == "/" || dir.as_bytes().get(1) == Some(&b':'));
+    let dir_name = dir.to_string();
     let dir = resolve_real(dir);
     let mut entries = Vec::new();
     for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
@@ -1496,10 +1538,17 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         // provenance: wine-informed dlls/ntdll/unix/file.c fill_file_info
         // A directory's size is 0 (Wine: dlls/ntdll/unix/file.c fill_file_info sets
         // EndOfFile/AllocationSize to 0 for directories); the host's (4096 on Linux) isn't.
+        // The times GetFileTime gives the same file (ftime.rs), so the two agree.
+        let times = if entry.is_dir {
+            [0; 3]
+        } else {
+            super::ftime::get(&resolve_path(&format!("{dir_name}/{}", entry.name)))
+        };
         entries.push(FindEntry {
             name: entry.name,
             size: if entry.is_dir { 0 } else { entry.len },
             is_dir: entry.is_dir,
+            times,
         });
     }
     // In NTFS's order: by name, case-insensitively (a program may take the first entry that is a
@@ -1517,6 +1566,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
                         name: d.into(),
                         size: 0,
                         is_dir: true,
+                        times: [0; 3],
                     },
                 );
             }

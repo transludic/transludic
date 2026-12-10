@@ -500,7 +500,8 @@ pub fn TlsSetValue(ctx: &mut Context, dwTlsIndex: u32, lpTlsValue: u32) -> bool 
     true
 }
 
-#[win32_derive::dllexport(stub)]
+// Wine: dlls/kernelbase/thread.c SetThreadPriority
+#[win32_derive::dllexport]
 pub fn SetThreadPriority(
     ctx: &mut Context,
     hThread: HANDLE,
@@ -524,6 +525,11 @@ pub fn SetThreadPriority(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, priority);
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "SetThreadPriority: the priority is kept for GetThreadPriority; the host thread's scheduling isn't changed"
+    );
     true
 }
 

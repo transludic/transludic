@@ -1128,6 +1128,7 @@ pub fn _findfirst64(ctx: &mut Context, pattern: u32, buf: u32) -> i64 {
         .to_raw() as i64
 }
 
+// Wine: dlls/msvcrt/dir.c _findnext64
 #[win32_derive::dllexport(cdecl)]
 pub fn _findnext64(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
     let entry = {
@@ -1142,6 +1143,7 @@ pub fn _findnext64(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
             name: e.name.clone(),
             size: e.size,
             is_dir: e.is_dir,
+            times: e.times,
         });
         find.index += 1;
         e
@@ -1663,6 +1665,7 @@ pub fn _findnext(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
                     name: e.name.clone(),
                     size: e.size,
                     is_dir: e.is_dir,
+                    times: e.times,
                 });
                 find.index = find.index.wrapping_add(1);
                 e

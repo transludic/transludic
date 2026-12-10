@@ -170,7 +170,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 // provenance-end
 
 /// The MS-DOS date and time (two-second steps, 1980 to 2107) of a FILETIME, clamped to that range.
-fn dos_date_time(filetime: u64) -> (u16, u16) {
+pub(super) fn dos_date_time(filetime: u64) -> (u16, u16) {
     let secs = (filetime as i64 - UNIX_EPOCH_FILETIME).div_euclid(10_000_000);
     let (y, m, d) = civil_from_days(secs.div_euclid(86400));
     let rem = secs.rem_euclid(86400);

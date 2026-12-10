@@ -156,12 +156,13 @@ pub fn ReadConsoleA(
     fail(ERROR_INVALID_HANDLE)
 }
 
-/// Beep: TRUE, though without a console Wine's beep ioctl fails and leaves
-/// ERROR_INVALID_ACCESS as the last error. No sound is made.
+/// Beep: TRUE (Microsoft's Beep docs). No sound is made. (Without a console Wine's beep ioctl
+/// fails and leaves ERROR_INVALID_ACCESS as the last error; Microsoft's Beep doesn't, and comes
+/// first.)
 // provenance: wine-informed dlls/kernelbase/console.c Beep
+// Wine: dlls/kernelbase/console.c Beep
 #[win32_derive::dllexport]
 pub fn Beep(_ctx: &mut Context, _dwFreq: u32, _dwDuration: u32) -> bool {
     crate::faked::faked!("kernel32", "Beep: no sound");
-    super::set_last_error(12); // ERROR_INVALID_ACCESS
     true
 }

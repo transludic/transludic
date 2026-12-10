@@ -335,6 +335,7 @@ fn put_search_result(
 /// OpenFile: OFSTRUCT { cBytes u8, fFixedDisk u8, nErrCode u16, Reserved1 u16, Reserved2 u16,
 /// szPathName[128] }.
 // provenance: wine-informed dlls/kernel32/file.c OpenFile
+// Wine: dlls/kernel32/file.c OpenFile
 #[win32_derive::dllexport]
 pub fn OpenFile(ctx: &mut Context, lpFileName: u32, lpReOpenBuff: u32, uStyle: u32) -> u32 {
     let ofs = lpReOpenBuff;
@@ -392,16 +393,21 @@ pub fn OpenFile(ctx: &mut Context, lpFileName: u32, lpReOpenBuff: u32, uStyle: u
         if h == INVALID_HANDLE {
             return fail(ctx);
         }
-        // Reserved1/2: the file's DOS date and time. File times aren't kept (GetFileTime
-        // reports 0), so they're 0 and an OF_VERIFY reopen always matches.
-        if uStyle & OF_VERIFY != 0 && uStyle & OF_REOPEN != 0 {
-            crate::faked::faked!(
-                "kernel32",
-                "OpenFile(OF_VERIFY): file dates aren't kept, so it always matches"
-            );
+        // Reserved1/2: the file's DOS date and time (its last write, as GetFileTime gives it);
+        // an OF_VERIFY reopen whose OFSTRUCT holds others fails with ERROR_FILE_NOT_FOUND.
+        let write = super::ftime::get(&super::resolve_path(&found))[2];
+        let (date, time) = super::time::dos_date_time(write);
+        if uStyle & OF_VERIFY != 0
+            && uStyle & OF_REOPEN != 0
+            && (ctx.memory.read::<u16>(ofs.wrapping_add(4)) != date
+                || ctx.memory.read::<u16>(ofs.wrapping_add(6)) != time)
+        {
+            super::CloseHandle(ctx, crate::HANDLE::from_raw(h));
+            super::set_last_error(2); // ERROR_FILE_NOT_FOUND
+            return fail(ctx);
         }
-        ctx.memory.write::<u16>(ofs.wrapping_add(4), 0);
-        ctx.memory.write::<u16>(ofs.wrapping_add(6), 0);
+        ctx.memory.write::<u16>(ofs.wrapping_add(4), date);
+        ctx.memory.write::<u16>(ofs.wrapping_add(6), time);
         h
     };
     if uStyle & OF_EXIST != 0 {
@@ -593,6 +599,7 @@ pub fn GetShortPathNameA(
     put_path_result(ctx, long_path(&name, true), lpszShortPath, cchBuffer, false)
 }
 
+// Wine: dlls/kernelbase/file.c GetShortPathNameW
 #[win32_derive::dllexport]
 pub fn GetShortPathNameW(
     ctx: &mut Context,
