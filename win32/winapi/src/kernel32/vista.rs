@@ -424,6 +424,10 @@ fn module_holding(mem: &runtime::Memory, addr: u32) -> Option<u32> {
     if let Some(m) = crate::program::module_of(addr) {
         return Some(m.base);
     }
+    // A builtin DLL's function (its export's address): that DLL's handle.
+    if let Some(h) = lock().dlls.module_of_address(addr) {
+        return Some(h);
+    }
     let base = lock().image_base;
     let e_lfanew = crate::guest::bytes(mem, base.wrapping_add(0x3c), 4)?;
     let nt = base.wrapping_add(u32::from_le_bytes(e_lfanew.try_into().ok()?));

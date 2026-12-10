@@ -299,6 +299,12 @@ pub fn VirtualAlloc(
         "VirtualAlloc({:#x}, {dwSize:#x}, type {_flAllocationType:#x}, protect {flProtect:#x})",
         lpAddress.addr
     );
+    // A new allocation of 0 bytes: NULL with ERROR_INVALID_PARAMETER (kernel32 tests
+    // virtual.c 369-373). (At an address, a 0-byte commit of what is there keeps succeeding.)
+    if lpAddress.addr == 0 && dwSize == 0 {
+        kernel32::set_last_error(87);
+        return 0;
+    }
     let addr = if lpAddress.addr != 0 {
         virtual_alloc_at(
             &mut ctx.memory,
@@ -572,13 +578,19 @@ pub fn lstrcatW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> 
             return None;
         }
         let units = ctx.memory.bytes.get(runtime::fold(addr) as usize..)?;
-        units.chunks_exact(2).position(|c| c == [0, 0]).map(|n| n as u32)
+        units
+            .chunks_exact(2)
+            .position(|c| c == [0, 0])
+            .map(|n| n as u32)
     };
     let Some(dst_len) = wlen(ctx, lpString1.addr) else {
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     };
-    let Some(end) = dst_len.checked_mul(2).and_then(|n| lpString1.addr.checked_add(n)) else {
+    let Some(end) = dst_len
+        .checked_mul(2)
+        .and_then(|n| lpString1.addr.checked_add(n))
+    else {
         kernel32::set_last_error(87);
         return 0;
     };

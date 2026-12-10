@@ -32,12 +32,21 @@ pub fn LocalReAlloc(ctx: &mut Context, hMem: u32, uBytes: u32, uFlags: u32) -> u
     super::GlobalReAlloc(ctx, hMem, uBytes, flags)
 }
 
+// Wine: dlls/kernel32/heap.c GlobalSize -> LocalSize
 #[win32_derive::dllexport]
 pub fn GlobalSize(ctx: &mut Context, hMem: u32) -> u32 {
     if hMem == 0 {
         return 0;
     }
-    lock().process_heap.size(&mut ctx.memory, hMem)
+    let k = lock();
+    // Not a block of the heap: 0 with ERROR_INVALID_HANDLE (Wine: dlls/kernel32/heap.c
+    // LocalSize, HeapValidate first), before its header is read (GlobalSize(2) read addr-4).
+    if !k.process_heap.owns(hMem) {
+        drop(k);
+        super::set_last_error(6);
+        return 0;
+    }
+    k.process_heap.size(&mut ctx.memory, hMem)
 }
 
 /// GlobalFlags: fixed, unlocked, not discarded.

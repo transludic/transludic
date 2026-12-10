@@ -107,6 +107,12 @@ impl kernel32::State {
             ctx.funcs,
         ));
         self.init_thread(&mut new_ctx, teb(ctx).Peb);
+        // What init_thread mapped, for a spawn that fails (the body owns new_ctx by then).
+        let teb_addr = new_ctx.cpu.regs.fs_base;
+        let stack = teb(&mut new_ctx).Tib.StackLimit;
+        let tls_array = (!self.static_tls.is_empty())
+            .then(|| new_ctx.memory.read::<u32>(teb_addr.wrapping_add(0x2c)))
+            .filter(|&a| a != 0);
         let ticket = crate::gil::thread_created();
         let body = Box::new(move || {
             crate::gil::thread_body(ticket, || {
@@ -146,6 +152,24 @@ impl kernel32::State {
             self.objects.remove(handle);
             if suspended {
                 SUSPENDED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            // Its TEB, stack and static TLS copies go too (as end_thread's).
+            self.tebs.retain(|&t| t != teb_addr);
+            {
+                let mut m = kernel32::mappings();
+                m.remove(teb_addr, &format!("thread {thread_id} TEB"));
+                m.remove(stack, &format!("thread {thread_id} stack"));
+            }
+            if let Some(array) = tls_array {
+                for i in 0..self.static_tls.len() as u32 {
+                    let block = ctx
+                        .memory
+                        .read::<u32>(array.wrapping_add(4u32.wrapping_mul(i)));
+                    if block != 0 {
+                        self.process_heap.free(&mut ctx.memory, block);
+                    }
+                }
+                self.process_heap.free(&mut ctx.memory, array);
             }
             kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
             return (HANDLE::null(), 0);

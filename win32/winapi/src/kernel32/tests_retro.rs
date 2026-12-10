@@ -104,8 +104,9 @@ fn map_view_after_file_handle_closed() {
 // provenance: clean (expected behaviour: Windows' root directory has no "." or ".." entries and
 // "C:\.." is "C:\"; Wine dlls/ntdll/unix/file.c read_directory_data passes on the host's entries
 // except at a drive's root)
-/// With the current directory at C:\, "*.*" lists neither "." nor ".." and ".." stays at C:\
-/// (issue 1090); a subdirectory still lists both.
+/// "C:\*.*" lists neither "." nor ".."; the current directory at C:\ (the install directory,
+/// never a drive root on Windows) listed as "*.*" lists both, as does a subdirectory; ".."
+/// from C:\ stays at C:\ (issue 1090).
 #[test]
 fn root_has_no_dot_entries_and_no_parent() {
     in_own_process(
@@ -122,12 +123,16 @@ fn root_has_no_dot_entries_and_no_parent() {
                     .map(|e| e.name)
                     .collect()
             };
-            let root = names("*.*");
+            // C:\ named as a root: no "." or "..".
+            let root = names("C:\\*.*");
             assert!(!root.iter().any(|n| n == "." || n == ".."), "{root:?}");
             assert!(root.iter().any(|n| n == "a.txt"));
+            // The install directory listed through a relative pattern keeps them, as Windows
+            // lists a directory that isn't a drive's root (programs skip the first two).
+            let cur = names("*.*");
+            assert_eq!(&cur[..2], [".", ".."], "{cur:?}");
             let up = names("..\\*.*");
             assert!(up.iter().any(|n| n == "a.txt"), "{up:?}");
-            assert!(!up.iter().any(|n| n == "." || n == ".."));
             let sub = names("sub\\*.*");
             assert_eq!(&sub[..2], [".", ".."]);
             put_a(&mut ctx, 0x2000, b"..\0");
@@ -539,6 +544,171 @@ fn close_handle_follows_wine() {
             assert_ne!(GetStdHandle(&mut ctx, STD_OUTPUT_HANDLE), 0);
             assert!(CloseHandle(&mut ctx, h(STD_OUTPUT_HANDLE)));
             assert_eq!(GetStdHandle(&mut ctx, STD_OUTPUT_HANDLE), 0);
+        },
+    );
+}
+
+// ---- review of k32retro (711068d7)
+
+// provenance: clean (expected behaviour: memmove semantics of RtlMoveMemory, which HeapReAlloc's
+// copy needs; checked here on the shared guest copy)
+/// guest::copy moves overlapping ranges either way and refuses ranges outside guest memory,
+/// without a host buffer.
+#[test]
+fn guest_copy_moves_overlapping_ranges() {
+    let mut ctx = context();
+    put_a(&mut ctx, 0x2000, b"abcdef");
+    assert!(crate::guest::copy(&mut ctx.memory, 0x2002, 0x2000, 4));
+    assert_eq!(ctx.memory.read::<[u8; 6]>(0x2000), *b"ababcd");
+    assert!(crate::guest::copy(&mut ctx.memory, 0x2000, 0x2002, 4));
+    assert_eq!(ctx.memory.read::<[u8; 6]>(0x2000), *b"abcdcd");
+    let end = ctx.memory.bytes.len() as u32;
+    assert!(!crate::guest::copy(&mut ctx.memory, end - 2, 0x2000, 4));
+    assert!(!crate::guest::copy(&mut ctx.memory, 0x2000, end - 2, 4));
+}
+
+// provenance: clean (expected values: Wine 12 dlls/kernelbase/file.c CloseHandle → NtClose on
+// a token handle OpenProcessToken gave: TRUE; DuplicateHandle gives a handle of its own, each
+// closed once: TRUE, then the closed one is ERROR_INVALID_HANDLE)
+/// CloseHandle of advapi32's process token succeeds; a file and its DuplicateHandle copy each
+/// close (the file stays open after the first), and a third close fails.
+#[test]
+fn close_handle_of_tokens_and_duplicated_files() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::close_handle_of_tokens_and_duplicated_files"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let _dir = own_dir("dupclose");
+            assert!(crate::advapi32::OpenProcessToken(&mut ctx, !0, 8, 0x2000));
+            let token = ctx.memory.read::<u32>(0x2000);
+            assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(token)));
+            put_a(&mut ctx, 0x2100, b"dup.txt\0");
+            let f = CreateFileA(
+                &mut ctx,
+                Ptr::new(0x2100),
+                0xc000_0000,
+                0,
+                Ptr::new(0),
+                Ok(CreationDisposition::CREATE_ALWAYS),
+                0x80,
+                0,
+            );
+            assert!(!f.is_invalid());
+            let me = GetCurrentProcess(&mut ctx);
+            assert!(DuplicateHandle(
+                &mut ctx,
+                me,
+                f.to_raw(),
+                me,
+                0x2200,
+                0,
+                false,
+                2 // DUPLICATE_SAME_ACCESS
+            ));
+            let dup = crate::HANDLE::from_raw(ctx.memory.read::<u32>(0x2200));
+            assert!(CloseHandle(&mut ctx, f));
+            // Still open through the duplicate.
+            put_a(&mut ctx, 0x2300, b"x");
+            assert_ne!(
+                WriteFile(
+                    &mut ctx,
+                    dup.to_raw(),
+                    Ptr::new(0x2300),
+                    1,
+                    Ptr::new(0x2400),
+                    Ptr::new(0)
+                ),
+                0
+            );
+            assert!(CloseHandle(&mut ctx, dup));
+            set_last_error(0xdeadbeef);
+            assert!(!CloseHandle(&mut ctx, dup));
+            assert_eq!(last_error(), 6);
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine 12 dlls/kernelbase/loader.c GetModuleHandleExW
+// (FROM_ADDRESS: the module whose image holds the address); a builtin DLL's function is in that
+// DLL)
+/// GetModuleHandleExW(FROM_ADDRESS) of a builtin DLL's export address is that DLL's handle.
+#[test]
+fn module_handle_from_a_builtin_export_address() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::module_handle_from_a_builtin_export_address"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            lock()
+                .dlls
+                .register_export("user32.dll", "MessageBoxA", 0x0100_0020);
+            let user32 = lock().dlls.module_handle("user32.dll").unwrap();
+            assert!(GetModuleHandleExW(
+                &mut ctx,
+                4 | 2,
+                Ptr::new(0x0100_0020),
+                0x2000
+            ));
+            assert_eq!(ctx.memory.read::<u32>(0x2000), user32);
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine 12 dlls/kernel32/heap.c LocalSize (GlobalSize): a
+// pointer HeapValidate refuses is 0 with ERROR_INVALID_HANDLE; kernel32 tests virtual.c 369-373:
+// VirtualAlloc(NULL, 0) is NULL with ERROR_INVALID_PARAMETER)
+/// GlobalSize of a pointer that isn't a block is 0 with ERROR_INVALID_HANDLE (its header isn't
+/// read); VirtualAlloc of 0 bytes is NULL with ERROR_INVALID_PARAMETER.
+#[test]
+fn global_size_of_a_stray_pointer_and_empty_virtual_alloc() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::global_size_of_a_stray_pointer_and_empty_virtual_alloc"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            set_last_error(0xdeadbeef);
+            assert_eq!(GlobalSize(&mut ctx, 2), 0);
+            assert_eq!(last_error(), 6);
+            set_last_error(0xdeadbeef);
+            assert_eq!(VirtualAlloc(&mut ctx, Ptr::new(0), 0, 0x2000, 1), 0);
+            assert_eq!(last_error(), 87);
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine 12 dlls/kernel32/profile.c reads the file and the
+// names through the ANSI code page (Windows-1252), where 0x85 is U+2026, not whitespace)
+/// GetPrivateProfileStringA: a key named in cp1252 (0xE9) matches the file's, and a value
+/// ending in 0x85 keeps it (not trimmed as U+0085).
+#[test]
+fn private_profile_names_and_values_are_cp1252() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::private_profile_names_and_values_are_cp1252"
+        ),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let dir = own_dir("ini1252");
+            std::fs::write(dir.join("c.ini"), b"[S]\r\ncaf\xe9=v\x85\r\n").unwrap();
+            put_a(&mut ctx, 0x2000, b"c.ini\0");
+            put_a(&mut ctx, 0x2100, b"S\0");
+            put_a(&mut ctx, 0x2200, b"caf\xe9\0");
+            put_a(&mut ctx, 0x2300, b"\0");
+            let n = GetPrivateProfileStringA(&mut ctx, 0x2100, 0x2200, 0x2300, 0x3000, 32, 0x2000);
+            assert_eq!(n, 2);
+            assert_eq!(ctx.memory.read::<[u8; 3]>(0x3000), *b"v\x85\0");
         },
     );
 }
