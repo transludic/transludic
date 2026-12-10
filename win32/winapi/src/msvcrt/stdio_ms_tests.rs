@@ -266,3 +266,145 @@ fn findclose_leaves_other_handles() {
         },
     );
 }
+
+const STALE0: &str = include_str!("probes/msvcrt_stale_file.native.txt");
+const STALE71: &str = include_str!("probes/msvcrt_stale_file.msvcr71.native.txt");
+const STALE_WINE: &str = include_str!("probes/msvcrt_stale_file.wine.txt");
+
+/// The text of a file, as the probe prints it.
+fn shown(probe_name: &str, path: &str) -> String {
+    let text = std::fs::read(path).unwrap_or_default();
+    let _ = std::fs::remove_file(path);
+    format!("{probe_name}=\"{}\"", String::from_utf8_lossy(&text))
+}
+
+/// A FILE used after fclose (crtcov13 review round 2): a write to it sets only _IOERR, which
+/// leaves it free, so the next fopen takes the slot again; a second fclose closes nothing.
+/// Microsoft's msvcrt.dll 6.00 and msvcr71 7.10 natively (tools/wineprobe/msvcrt_stale_file).
+fn stale_cases(ctx: &mut Context, ms: &str, tag: &str) {
+    let line = |l: String| wine_in(ms, &l);
+    let flag = |c: &Context, f: u32| c.memory.read::<u32>(f + FILE_FLAG);
+    let fd_of = |c: &Context, f: u32| c.memory.read::<i32>(f + FILE_FD);
+    let open = |c: &mut Context, name: &str, mode: &[u8]| -> (u32, String) {
+        let path = format!("{name}_{tag}.txt");
+        let n = put(c, C, path.as_bytes());
+        let m = put(c, B, mode);
+        let f = fopen(c, n, m);
+        assert_ne!(f, 0, "fopen {path}");
+        (f, path)
+    };
+
+    let (f, a) = open(ctx, "stale_a", b"w");
+    let fd = fd_of(ctx, f);
+    assert_eq!(fd, 3);
+    fputc(ctx, i32::from(b'a'), f);
+    let r = fclose(ctx, f);
+    line(format!(
+        "fclose(f)={r} file={} flag={:x}",
+        fd_of(ctx, f),
+        flag(ctx, f)
+    ));
+    set_errno0(ctx);
+    let r = fputc(ctx, i32::from(b'x'), f);
+    let e = errno(ctx);
+    line(format!("stale fputc={r} errno={e} flag={:x}", flag(ctx, f)));
+    let (g, b) = open(ctx, "stale_b", b"w+");
+    line(format!(
+        "fopen(b) same slot={} fd same={} flag={:x}",
+        i32::from(g == f),
+        i32::from(fd_of(ctx, g) == 3),
+        flag(ctx, g)
+    ));
+    fputc(ctx, i32::from(b'b'), g);
+    fclose(ctx, g);
+    line(shown("stale_b.txt", &b));
+    let _ = std::fs::remove_file(&a);
+
+    let (f, c_) = open(ctx, "stale_c", b"w");
+    fclose(ctx, f);
+    let (g, d) = open(ctx, "stale_d", b"w");
+    line(format!("fopen(d) same slot={}", i32::from(g == f)));
+    set_errno0(ctx);
+    let r = fputc(ctx, i32::from(b'd'), g);
+    let e = errno(ctx);
+    line(format!("fputc(d)={r} errno={e}"));
+    fclose(ctx, g);
+    line(shown("stale_d.txt", &d));
+    let _ = std::fs::remove_file(&c_);
+
+    let (f, e_) = open(ctx, "stale_e", b"w");
+    fclose(ctx, f);
+    let (g, f_) = open(ctx, "stale_f", b"w");
+    line(format!("fopen(f) same slot={}", i32::from(g == f)));
+    fclose(ctx, g);
+    line(shown("stale_f.txt", &f_));
+    let _ = std::fs::remove_file(&e_);
+}
+
+#[test]
+fn stale_file_as_microsoft_msvcrt() {
+    in_own_process(
+        concat!(module_path!(), "::stale_file_as_microsoft_msvcrt"),
+        || {
+            let mut c = ctx();
+            stale_cases(&mut c, STALE0, "0");
+        },
+    );
+}
+
+#[test]
+fn stale_file_as_microsoft_msvcr71() {
+    in_own_process(
+        concat!(module_path!(), "::stale_file_as_microsoft_msvcr71"),
+        || {
+            version::set_msvcr_ver(71);
+            let mut c = ctx();
+            stale_cases(&mut c, STALE71, "71");
+        },
+    );
+}
+
+/// A second fclose of a FILE whose descriptor another stream now has (the review's example,
+/// where the stale FILE isn't the slot fopen took): EOF, errno untouched, _flag 0 (Wine: "stale
+/// fclose=-1 errno=0 flag=0"), and the other stream's descriptor stays open. A freopen of the
+/// stale FILE leaves that descriptor alone too.
+#[test]
+fn stale_file_leaves_new_descriptor() {
+    in_own_process(
+        concat!(module_path!(), "::stale_file_leaves_new_descriptor"),
+        || {
+            let mut c = ctx();
+            let iob = __iob_func(&mut c);
+            // A stale FILE: slot 5, closed, its _file 3.
+            let stale = iob + FILE_SIZE * 5;
+            let g_name = "stale_new_g.txt";
+            let n = put(&mut c, C, g_name.as_bytes());
+            let m = put(&mut c, B, b"w");
+            let g = fopen(&mut c, n, m);
+            assert_ne!(g, 0);
+            assert_ne!(g, stale);
+            let fd = c.memory.read::<i32>(g + FILE_FD);
+            c.memory.write::<i32>(stale + FILE_FD, fd);
+            c.memory.write::<u32>(stale + FILE_FLAG, 0x20);
+            set_errno0(&mut c);
+            let r = fclose(&mut c, stale);
+            let e = errno(&mut c);
+            let got = format!(
+                "stale fclose={r} errno={e} flag={:x}",
+                c.memory.read::<u32>(stale + FILE_FLAG)
+            );
+            wine_in(STALE_WINE, &got);
+            let h_name = put(&mut c, D, b"stale_new_h.txt");
+            c.memory.write::<u32>(stale + FILE_FLAG, 0x20);
+            let h = freopen(&mut c, h_name, m, stale);
+            assert_eq!(h, stale);
+            assert_ne!(c.memory.read::<i32>(h + FILE_FD), fd);
+            fclose(&mut c, h);
+            assert_eq!(fputc(&mut c, i32::from(b'g'), g), i32::from(b'g'));
+            assert_eq!(fclose(&mut c, g), 0);
+            assert_eq!(std::fs::read(g_name).unwrap(), b"g");
+            let _ = std::fs::remove_file(g_name);
+            let _ = std::fs::remove_file("stale_new_h.txt");
+        },
+    );
+}

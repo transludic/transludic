@@ -76,6 +76,12 @@ fn set_flags(ctx: &mut Context, file: u32, f: u32) {
 fn file_fd(ctx: &Context, file: u32) -> i32 {
     ctx.memory.read::<i32>(fd_at(ctx, file))
 }
+/// Whether a FILE is open: _IOREAD, _IOWRT or _IORW set. Other bits don't count: a closed or
+/// never-opened stream keeps _IOERR from a write to it, and fclose keeps its _file (Microsoft's
+/// inuse(); Wine: dlls/msvcrt/file.c _fclose_nolock's test).
+fn in_use(ctx: &Context, file: u32) -> bool {
+    flags(ctx, file) & (IOREAD | IOWRT | IORW) != 0
+}
 
 /// The _iob array: stdin, stdout, stderr and 17 free FILEs.
 pub(super) fn iob(ctx: &mut Context) -> u32 {
@@ -155,13 +161,13 @@ fn new_file(ctx: &mut Context) -> u32 {
     let size = file_size(ctx);
     for i in 3..IOB_ENTRIES {
         let f = base + size * i;
-        if flags(ctx, f) == 0 {
+        if !in_use(ctx, f) {
             return f;
         }
     }
     let extra = state().extra_files.clone();
     for f in extra {
-        if flags(ctx, f) == 0 {
+        if !in_use(ctx, f) {
             return f;
         }
     }
@@ -361,7 +367,7 @@ fn file_write(ctx: &mut Context, file: u32, data: &[u8]) -> usize {
     // A stream that isn't open: nothing written, _IOERR set, errno untouched (Microsoft's
     // msvcrt.dll 6.00 and msvcr71 7.10 natively: "unused fputc=-1 errno=0 flag=20",
     // tools/wineprobe/msvcrt_iob_unused).
-    if flags(ctx, file) == 0 {
+    if !in_use(ctx, file) {
         set_flags(ctx, file, IOERR);
         return 0;
     }
@@ -382,7 +388,7 @@ fn file_read(ctx: &mut Context, file: u32, dst: u32, count: u32) -> u32 {
     // A stream that isn't open reads nothing, flags and errno untouched (Microsoft's _filbuf
     // returns EOF for a stream not in use: msvcrt.dll 6.00 and msvcr71 7.10 natively, "unused
     // fgetc=-1 errno=0 flag=0", tools/wineprobe/msvcrt_iob_unused). Its _file 0 is not stdin.
-    if flags(ctx, file) == 0 {
+    if !in_use(ctx, file) {
         return 0;
     }
     let fd = file_fd(ctx, file);
@@ -502,8 +508,10 @@ fn reopen(ctx: &mut Context, path: String, mode: String, file: u32) -> u32 {
     if file == 0 {
         return 0;
     }
+    // Wine: _wfreopen fcloses the stream first, which leaves a stream not in use alone: its kept
+    // _file may be another stream's descriptor by now (crtcov13 review round 2).
     let fd = file_fd(ctx, file);
-    if fd > 2 {
+    if in_use(ctx, file) && fd > 2 {
         fd_close(fd);
     }
     super::state().pushback.remove(&file);
@@ -545,11 +553,17 @@ pub fn _fdopen(ctx: &mut Context, fd: i32, mode: u32) -> u32 {
 }
 
 // Wine: dlls/msvcrt/file.c fclose (_fclose_nolock: the stream buffer, and with it ungetc's
-// bytes, is released; EOF and EINVAL for a closed stream).
+// bytes, is released; NULL is EOF and EINVAL; a stream not in use gets _flag 0 and EOF, errno
+// untouched, and its descriptor stays: "stale fclose=-1 errno=0 flag=0",
+// tools/wineprobe/msvcrt_stale_file).
 #[win32_derive::dllexport(cdecl)]
 pub fn fclose(ctx: &mut Context, file: u32) -> i32 {
-    if file == 0 || flags(ctx, file) == 0 {
+    if file == 0 {
         set_errno(ctx, EINVAL);
+        return -1;
+    }
+    if !in_use(ctx, file) {
+        set_flags(ctx, file, 0);
         return -1;
     }
     let fd = file_fd(ctx, file);
@@ -683,7 +697,7 @@ pub fn clearerr(ctx: &mut Context, file: u32) {
 fn seek_file(ctx: &mut Context, file: u32, pos: SeekFrom) -> i32 {
     // A stream that isn't open: -1 and EINVAL (Microsoft natively: "unused fseek=-1 errno=22",
     // tools/wineprobe/msvcrt_iob_unused; Wine 12 gives 0).
-    if flags(ctx, file) == 0 {
+    if !in_use(ctx, file) {
         set_errno(ctx, EINVAL);
         return -1;
     }
@@ -743,7 +757,7 @@ pub fn fseek(ctx: &mut Context, file: u32, offset: i32, origin: i32) -> i32 {
 fn tell(ctx: &mut Context, file: u32) -> i64 {
     // A stream that isn't open is at 0 (Microsoft natively and Wine 12: "unused ftell=0
     // errno=0", tools/wineprobe/msvcrt_iob_unused), not wherever descriptor 0 is.
-    if flags(ctx, file) == 0 {
+    if !in_use(ctx, file) {
         return 0;
     }
     let fd = file_fd(ctx, file);
