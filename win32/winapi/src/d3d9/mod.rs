@@ -2129,7 +2129,7 @@ fn lock_box(ctx: &mut Context, volume: u32, locked: u32, bx: u32) -> u32 {
 fn unlock_box(volume: u32) -> u32 {
     match lock().objects.get_mut(&volume) {
         Some(o) if o.locks != 0 => {
-            o.locks -= 1;
+            o.locks = o.locks.saturating_sub(1);
             S_OK
         }
         _ => D3DERR_INVALIDCALL,

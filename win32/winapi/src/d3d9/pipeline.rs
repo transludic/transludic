@@ -77,12 +77,13 @@ pub struct ViewKey {
 pub fn pipeline_key(st: &State) -> PipelineKey {
     let r = &st.render_states;
     let has_depth = st.depth_stencil != 0;
+    let z_on = has_depth && r[rs::ZENABLE] != 0;
     let depth = Depth {
-        func: (has_depth && r[rs::ZENABLE] != 0).then_some(r[rs::ZFUNC]),
+        func: z_on.then_some(r[rs::ZFUNC]),
         // GL writes no depth while its depth test is off (Wine: dlls/wined3d/state.c
         // state_zenable disables GL_DEPTH_TEST for D3DZB_FALSE); WebGPU would, with compare
         // "always", so ZENABLE gates the write too (issue 1054).
-        write: has_depth && r[rs::ZENABLE] != 0 && r[rs::ZWRITEENABLE] != 0,
+        write: z_on && r[rs::ZWRITEENABLE] != 0,
     };
     let blend = (r[rs::ALPHABLENDENABLE] != 0).then(|| {
         // D3DBLEND_BOTHSRCALPHA / BOTHINVSRCALPHA set both factors.
