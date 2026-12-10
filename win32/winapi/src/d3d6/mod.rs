@@ -60,7 +60,12 @@ pub const DDERR_UNSUPPORTED: u32 = 0x8000_4001;
 pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
 pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
 pub const DDERR_NOTLOCKED: u32 = 0x8876_0248;
-pub const DDERR_CANTCREATEDC: u32 = 0x8876_0219;
+/// MAKE_DDHRESULT(585) (Wine: include/ddraw.h).
+pub const DDERR_CANTCREATEDC: u32 = 0x8876_0249;
+/// MAKE_DDHRESULT(586).
+pub const DDERR_NODC: u32 = 0x8876_024a;
+/// MAKE_DDHRESULT(620).
+pub const DDERR_DCALREADYCREATED: u32 = 0x8876_026c;
 pub const E_NOINTERFACE: u32 = 0x8000_4002;
 pub const E_NOTIMPL: u32 = 0x8000_4001;
 
@@ -362,9 +367,20 @@ static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
 /// two agree (GetDisplayMode said 1024x768x32 while the primary was 640x480x16).
 pub const DEFAULT_MODE: (u32, u32, u32) = (640, 480, 16);
 
-/// The display mode: the program's (SetDisplayMode), else DEFAULT_MODE.
+/// The display mode: the program's (SetDisplayMode), else DEFAULT_MODE. Wine reports the
+/// output's real mode before SetDisplayMode (dlls/ddraw/ddraw.c ddraw7_GetDisplayMode ->
+/// wined3d_output_get_display_mode: the desktop's, 32 bits here as gdi32's BITSPIXEL); this
+/// keeps 640x480x16 so a primary made before SetDisplayMode stays the size and depth the era's
+/// games expect: a divergence, logged as faked (issue 500).
 pub fn display_mode() -> (u32, u32, u32) {
-    lock().mode.unwrap_or(DEFAULT_MODE)
+    let mode = lock().mode;
+    mode.unwrap_or_else(|| {
+        crate::faked::faked!(
+            "ddraw",
+            "d3d6: before SetDisplayMode the display mode is 640x480x16, not the desktop's (Wine reports the desktop mode)"
+        );
+        DEFAULT_MODE
+    })
 }
 
 pub fn lock() -> LockedState<State> {
@@ -826,11 +842,28 @@ fn free_surface(ctx: &mut Context, this: u32) {
             st.primary = 0;
             st.screen_palette = 0;
         }
+        // No screen: no screen palette (issue 503's slot is cleared, not left on stale objects).
+        d3d9::lock().screen_palette = None;
+        backend::set_screen_palette(&[[0; 4]; 256], &[]);
         crate::user32::clear_ddraw_primary();
     }
     let mut gone = vec![this];
     gone.extend(&owned_keys);
     gone.extend(&children);
+    // A DC still out on a freed surface goes with it.
+    let stale: Vec<u32> = {
+        let mut dcs = surface_dcs();
+        let stale = dcs
+            .iter()
+            .filter(|(s, _, _)| gone.contains(s))
+            .map(|&(_, d, _)| d)
+            .collect();
+        dcs.retain(|(s, _, _)| !gone.contains(s));
+        stale
+    };
+    for hdc in stale {
+        crate::gdi32::lock().release_dc(crate::gdi32::HDC::from_raw(hdc));
+    }
     {
         let mut st6 = lock();
         if gone.contains(&st6.shown) {
@@ -860,6 +893,8 @@ fn free_surface(ctx: &mut Context, this: u32) {
     for a in release {
         surface_release(ctx, a);
     }
+    // A back buffer gone from the primary chain: the screen palette converts what is left.
+    refresh_screen_objects();
 }
 
 pub fn surf(this: u32) -> Option<Surf> {
@@ -989,8 +1024,20 @@ pub fn fill_desc(ctx: &mut Context, this: u32, desc: u32, surface: u32, pitch: u
 
 /// IDirectDrawSurface4::Lock.
 pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u32) -> u32 {
+    match lock_bits(ctx, this, rect, flags) {
+        Ok((bits, pitch)) => {
+            fill_desc(ctx, this, desc, bits, pitch);
+            DD_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+/// lock_surface's work: the surface locked with `flags` (its memory current, the rows a
+/// render target may change recorded), and the address of `rect`'s corner and the pitch.
+fn lock_bits(ctx: &mut Context, this: u32, rect: u32, flags: u32) -> Result<(u32, u32), u32> {
     let Some(s) = surf(this) else {
-        return DDERR_INVALIDOBJECT;
+        return Err(DDERR_INVALIDOBJECT);
     };
     if lock_trace() {
         log::info!(
@@ -1007,7 +1054,7 @@ pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u
         );
     }
     let Some((data, pitch)) = guest_pixels(ctx, this) else {
-        return DDERR_GENERIC;
+        return Err(DDERR_GENERIC);
     };
     let writable_gl = flags & DDLOCK_READONLY == 0 && is_gl(s.obj);
     let mut bits = data;
@@ -1015,7 +1062,11 @@ pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u
     if rect != 0 {
         let [l, t, _, b]: [i32; 4] = ctx.memory.read(rect);
         let bpp = d3d9::format_block(s.format).1;
-        bits += t.max(0) as u32 * pitch + l.max(0) as u32 * bpp;
+        // A guest RECT: wrapping, never an overflow panic (an out-of-surface rect gives an
+        // address past the pixels, as Wine's lock of one would).
+        bits = bits
+            .wrapping_add((t.max(0) as u32).wrapping_mul(pitch))
+            .wrapping_add((l.max(0) as u32).wrapping_mul(bpp));
         let y0 = (t.max(0) as u32).min(s.height);
         let y1 = (b.max(0) as u32).min(s.height);
         rows = Some((y0, y1));
@@ -1033,7 +1084,8 @@ pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u
             }
             None => {
                 let (_, slice) = d3d9::image_size(s.format, s.width, s.height);
-                let now = &ctx.memory[data..][..slice as usize];
+                let now =
+                    crate::guest::bytes(&ctx.memory, data, slice as usize).unwrap_or_default();
                 let mut st = lock();
                 st.lock_rows.remove(&this);
                 st.shadows.entry(this).or_default().begin(data, now);
@@ -1044,9 +1096,104 @@ pub fn lock_surface(ctx: &mut Context, this: u32, rect: u32, desc: u32, flags: u
         x.lock = Some(flags);
     }
     if let Some(o) = d3d9::lock().objects.get_mut(&s.obj) {
-        o.locks += 1;
+        o.locks = o.locks.saturating_add(1);
     }
-    fill_desc(ctx, this, desc, bits, pitch);
+    Ok((bits, pitch))
+}
+
+/// The surfaces with a DC out (GetDC until ReleaseDC): the surface, its DC, and whether GetDC
+/// locked it (not when the program had it locked already).
+static SURFACE_DCS: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+
+fn surface_dcs() -> std::sync::MutexGuard<'static, Vec<(u32, u32, bool)>> {
+    SURFACE_DCS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// IDirectDrawSurface4::GetDC (and IDirectDrawSurface's). Wine: dlls/ddraw/surface.c
+/// ddraw_surface7_GetDC over wined3d_texture_get_dc (ddraw's textures are GET_DC_LENIENT: a
+/// locked surface still gets a DC):
+/// - NULL: DDERR_INVALIDPARAMS; a DC already out: DDERR_DCALREADYCREATED;
+/// - a format GDI can't draw (no D3DDDI format): *lphDC NULL and DDERR_CANTCREATEDC;
+/// - an 8-bit surface draws with its palette, else the primary's.
+pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> u32 {
+    if lphdc == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    let Some(s) = surf(this) else {
+        return DDERR_INVALIDOBJECT;
+    };
+    if surface_dcs().iter().any(|&(x, _, _)| x == this) {
+        return DDERR_DCALREADYCREATED;
+    }
+    let cant = |ctx: &mut Context| {
+        ctx.memory.write::<u32>(lphdc, 0);
+        DDERR_CANTCREATEDC
+    };
+    let (pitch, _) = d3d9::image_size(s.format, s.width, s.height);
+    if d3d9::dc_bitmap(s.format, s.width, s.height, pitch, 0, None).is_none() {
+        return cant(ctx);
+    }
+    let locked_here = s.lock.is_none();
+    let (bits, pitch) = if locked_here {
+        match lock_bits(ctx, this, 0, 0) {
+            Ok(v) => v,
+            Err(_) => return cant(ctx),
+        }
+    } else {
+        match guest_pixels(ctx, this) {
+            Some(v) => v,
+            None => return cant(ctx),
+        }
+    };
+    let palette = {
+        let st = lock();
+        let pal = if s.palette != 0 {
+            s.palette
+        } else {
+            st.surfaces.get(&st.primary).map_or(0, |p| p.palette)
+        };
+        st.palettes.get(&pal).copied()
+    };
+    if s.format == 41 && palette.is_none() {
+        crate::faked::faked!(
+            "ddraw",
+            "GetDC of an 8-bit surface without a palette: drawn with black"
+        );
+    }
+    let Some(bmp) = d3d9::dc_bitmap(s.format, s.width, s.height, pitch, bits, palette.as_ref())
+    else {
+        if locked_here {
+            unlock_surface(ctx, this);
+        }
+        return cant(ctx);
+    };
+    let hdc = crate::gdi32::lock().new_memory_dc(bmp).to_raw();
+    surface_dcs().push((this, hdc, locked_here));
+    ctx.memory.write::<u32>(lphdc, hdc);
+    DD_OK
+}
+
+/// IDirectDrawSurface4::ReleaseDC. Wine: dlls/ddraw/surface.c ddraw_surface7_ReleaseDC: no DC
+/// out, DDERR_NODC; a DC other than the surface's, wined3d_texture_release_dc's
+/// WINED3DERR_INVALIDCALL as it is; else the map ends, and the primary is shown (as after Unlock).
+pub fn release_dc(ctx: &mut Context, this: u32, hdc: u32) -> u32 {
+    let locked_here = {
+        let mut dcs = surface_dcs();
+        let Some(at) = dcs.iter().position(|&(x, _, _)| x == this) else {
+            return DDERR_NODC;
+        };
+        if dcs.get(at).is_some_and(|&(_, d, _)| d != hdc) {
+            return 0x8876_086c; // WINED3DERR_INVALIDCALL, which ddraw passes on
+        }
+        dcs.remove(at).2
+    };
+    crate::gdi32::lock().release_dc(crate::gdi32::HDC::from_raw(hdc));
+    if locked_here {
+        unlock_surface(ctx, this);
+        primary_written(ctx, this);
+    }
     DD_OK
 }
 
@@ -1195,6 +1342,41 @@ pub fn present(ctx: &mut Context, rt: u32) {
     d3d9::frame_done(ctx);
 }
 
+/// The primary chain's d3d9 objects, the ones the screen palette converts.
+fn screen_objects() -> Vec<u32> {
+    let primary = lock().primary;
+    surf(primary)
+        .map(|p| {
+            std::iter::once(primary)
+                .chain(p.attached)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(surf)
+        .map(|s| s.obj)
+        .collect()
+}
+
+// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_set_palette (LGPL-2.1-or-later)
+/// The primary chain changed (a back buffer attached): the screen palette converts the chain
+/// as it is now.
+pub fn refresh_screen_objects() {
+    let objs = screen_objects();
+    let entries = {
+        let mut st = d3d9::lock();
+        let Some((entries, old)) = st.screen_palette.as_mut() else {
+            return;
+        };
+        if *old == objs {
+            return;
+        }
+        old.clone_from(&objs);
+        *entries
+    };
+    backend::set_screen_palette(&entries, &objs);
+}
+
 /// The screen palette (the primary's, `entries`) changed or was attached: palettized surfaces
 /// are shown through it from now on, and the front buffer is shown again in its colors, as
 /// Wine's palette SetEntries and SetPalette do (ddraw_surface_update_frontbuffer). Here Flip
@@ -1207,8 +1389,6 @@ pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
     for e in opaque.iter_mut() {
         e[3] = 0xff;
     }
-    d3d9::lock().palettes.insert(0, opaque);
-    backend::set_palette(&opaque);
     let (primary, shown) = {
         let st = lock();
         (st.primary, st.shown)
@@ -1216,6 +1396,12 @@ pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
     let chain: Vec<u32> = surf(primary)
         .map(|p| std::iter::once(primary).chain(p.attached).collect())
         .unwrap_or_default();
+    // The screen's palette converts the primary chain only; a texture's palette stays its own
+    // (Wine: dlls/ddraw/surface.c ddraw_surface_set_palette sets the swapchain's palette for a
+    // primary, wined3d_swapchain_set_palette; issue 503).
+    let objs = screen_objects();
+    backend::set_screen_palette(&opaque, &objs);
+    d3d9::lock().screen_palette = Some((opaque, objs));
     for s in &chain {
         if surf(*s).is_some_and(|x| x.format == fmt::P8) {
             // Converted again at its next upload.

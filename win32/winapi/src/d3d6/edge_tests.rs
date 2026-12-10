@@ -123,7 +123,10 @@ fn primary_present_due() {
 }
 
 /// Before SetDisplayMode, GetDisplayMode reports the mode a primary surface is made in
-/// (DEFAULT_MODE), not another one.
+/// (display_mode), not another one. The mode itself diverges from Wine's (the desktop's) on
+/// purpose and is logged as faked (issue 500), so no value is asserted here: only that the two
+/// agree, as Wine's primary and GetDisplayMode do (dlls/ddraw/surface.c ddraw_surface_create
+/// sizes a primary from wined3d_output_get_display_mode, as ddraw7_GetDisplayMode reports).
 #[test]
 fn display_mode_default_agrees() {
     in_own_process(
@@ -138,9 +141,15 @@ fn display_mode_default_agrees() {
                 ctx.memory.read::<u32>(desc + 12),
                 ctx.memory.read::<u32>(desc + 16),
             );
-            let (dw, dh, bpp) = DEFAULT_MODE;
+            let (dw, dh, bpp) = display_mode();
             assert_eq!((w, h, pitch), (dw, dh, dw * bpp / 8));
-            assert_eq!(display_mode(), DEFAULT_MODE);
+            // The default is ours, not Wine's: it must be in the faked-feature registry.
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|s| s.1 == "ddraw" && s.2.contains("before SetDisplayMode")),
+                "the default display mode is not logged as faked"
+            );
         },
     );
 }
@@ -205,6 +214,9 @@ fn palettized_primary_and_screen_palette() {
         concat!(module_path!(), "::palettized_primary_and_screen_palette"),
         || {
             let mut ctx = context();
+            // Releasing surfaces frees their memory: a process heap.
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
             let caps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX;
             assert_eq!(
                 surface_usage(caps, fmt::P8),
@@ -247,7 +259,12 @@ fn palettized_primary_and_screen_palette() {
                 DD_OK
             );
             assert_eq!(lock().screen_palette, pal);
-            assert_eq!(d3d9::lock().palettes[&0][7], [7, 0, 0, 0xff]);
+            let screen = d3d9::lock().screen_palette.clone().unwrap();
+            assert_eq!(screen.0[7], [7, 0, 0, 0xff]);
+            assert_eq!(screen.1, vec![primary, back]);
+            // The screen's palette isn't the texture palette (issue 503): a P8 texture's own
+            // palette doesn't change the screen's colors.
+            assert!(!d3d9::lock().palettes.contains_key(&0));
 
             for s in [primary, back] {
                 d3d9::lock().objects.get_mut(&s).unwrap().dirty = false;
@@ -266,7 +283,168 @@ fn palettized_primary_and_screen_palette() {
             for s in [primary, back] {
                 assert!(d3d9::lock().objects[&s].dirty, "{s:#x} not converted again");
             }
-            assert_eq!(d3d9::lock().palettes[&0][0], [1, 2, 3, 0xff]);
+            let screen = d3d9::lock().screen_palette.clone().unwrap();
+            assert_eq!(screen.0[0], [1, 2, 3, 0xff]);
+            // A texture's palette set after the screen's leaves the screen's colors (issue 503).
+            let tex = 0x3020;
+            put_object(tex, Kind::Surface, d3d9::surface(8, 8, fmt::P8, 0, 0, 0));
+            lock().surfaces.insert(
+                tex,
+                Surf {
+                    refs: 1,
+                    caps: DDSCAPS_TEXTURE,
+                    width: 8,
+                    height: 8,
+                    format: fmt::P8,
+                    obj: tex,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(IDirectDrawSurface4::SetPalette(&mut ctx, tex, other), DD_OK);
+            assert_eq!(d3d9::lock().screen_palette.clone().unwrap(), screen);
+            assert_eq!(
+                d3d9::lock().palettes[&0][0],
+                [1, 2, 3, 0],
+                "the texture palette, as set"
+            );
+            // A texture showing the screen's palette takes its new entries too (F5).
+            assert_eq!(IDirectDrawSurface4::SetPalette(&mut ctx, tex, pal), DD_OK);
+            ctx.memory.write::<[u8; 4]>(table, [9, 8, 7, 0]);
+            assert_eq!(
+                IDirectDrawPalette::SetEntries(&mut ctx, pal, 0, 0, 1, table),
+                DD_OK
+            );
+            assert_eq!(d3d9::lock().palettes[&0][0], [9, 8, 7, 0]);
+            assert_eq!(
+                d3d9::lock().screen_palette.clone().unwrap().0[0],
+                [9, 8, 7, 0xff]
+            );
+            // The screen's objects follow the primary chain (F4): a back buffer attached later
+            // is converted, one deleted isn't, and none are once the primary is gone.
+            let back2 = 0x3030;
+            put_object(
+                back2,
+                Kind::Surface,
+                d3d9::surface(64, 32, fmt::P8, 0, 0, 0),
+            );
+            lock().surfaces.insert(
+                back2,
+                Surf {
+                    refs: 1,
+                    caps: DDSCAPS_BACKBUFFER,
+                    width: 64,
+                    height: 32,
+                    format: fmt::P8,
+                    obj: back2,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                IDirectDrawSurface4::AddAttachedSurface(&mut ctx, primary, back2),
+                DD_OK
+            );
+            assert_eq!(
+                d3d9::lock().screen_palette.clone().unwrap().1,
+                vec![primary, back, back2]
+            );
+            assert_eq!(
+                IDirectDrawSurface4::DeleteAttachedSurface(&mut ctx, primary, 0, back2),
+                DD_OK
+            );
+            assert_eq!(
+                d3d9::lock().screen_palette.clone().unwrap().1,
+                vec![primary, back]
+            );
+            while lock().surfaces.contains_key(&primary) {
+                surface_release(&mut ctx, primary);
+            }
+            assert!(d3d9::lock().screen_palette.is_none());
         },
     );
+}
+
+/// IDirectDrawSurface4::GetDC as Wine's ddraw_surface7_GetDC/ReleaseDC (ddraw4.c test_getdc's
+/// errors): a DC over the surface's memory in its format, once until ReleaseDC
+/// (DDERR_DCALREADYCREATED; ReleaseDC without one DDERR_NODC; a NULL pointer
+/// DDERR_INVALIDPARAMS), and a format GDI can't draw refused with *dc NULL. Text drawn through
+/// it lands as RGB565; an 8-bit surface takes the primary's palette.
+#[test]
+fn surface_get_dc_as_wine() {
+    in_own_process(concat!(module_path!(), "::surface_get_dc_as_wine"), || {
+        let mut ctx = context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        crate::gdi32::font::use_wine_fonts();
+        let (s565, dxt, p8, primary, pal) = (0x3000, 0x3010, 0x3020, 0x3030, 0x3100);
+        for (this, format, caps) in [
+            (s565, fmt::R5G6B5, 0),
+            (dxt, u32::from_le_bytes(*b"DXT1"), 0),
+            (p8, fmt::P8, 0),
+            (primary, fmt::P8, DDSCAPS_PRIMARYSURFACE),
+        ] {
+            put_object(this, Kind::Surface, d3d9::surface(32, 16, format, 0, 0, 0));
+            lock().surfaces.insert(
+                this,
+                Surf {
+                    refs: 1,
+                    caps,
+                    width: 32,
+                    height: 16,
+                    format,
+                    obj: this,
+                    palette: if this == primary { pal } else { 0 },
+                    ..Default::default()
+                },
+            );
+        }
+        lock().primary = primary;
+        let mut entries = [[0u8; 4]; 256];
+        entries[1] = [0xff, 0xff, 0xff, 0];
+        lock().palettes.insert(pal, entries);
+
+        let (dc_at, dc2_at) = (0x2000, 0x2004);
+        use IDirectDrawSurface4 as S;
+        assert_eq!(S::GetDC(&mut ctx, s565, 0), DDERR_INVALIDPARAMS);
+        ctx.memory.write::<u32>(dc_at, 0x1234);
+        assert_eq!(S::GetDC(&mut ctx, dxt, dc_at), DDERR_CANTCREATEDC);
+        assert_eq!(ctx.memory.read::<u32>(dc_at), 0);
+        assert_eq!(S::ReleaseDC(&mut ctx, s565, 0x1234), DDERR_NODC);
+
+        assert_eq!(S::GetDC(&mut ctx, s565, dc_at), DD_OK);
+        let dc = ctx.memory.read::<u32>(dc_at);
+        assert_eq!(S::GetDC(&mut ctx, s565, dc2_at), DDERR_DCALREADYCREATED);
+        let (bits, _) = d3d9::object_data(&mut ctx, s565).unwrap();
+        crate::guest::bytes_mut(&mut ctx.memory, bits, 32 * 16 * 2)
+            .unwrap()
+            .fill(0xff);
+        let hdc = crate::gdi32::HDC::from_raw(dc);
+        crate::gdi32::SetBkMode(&mut ctx, hdc, 1);
+        let h: Vec<u8> = "H".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        crate::guest::write_bytes(&mut ctx.memory, 0x2100, &h);
+        assert!(crate::gdi32::TextOutW(&mut ctx, hdc, 0, 0, 0x2100, 1));
+        assert_eq!(S::ReleaseDC(&mut ctx, s565, dc), DD_OK);
+        assert_eq!(S::ReleaseDC(&mut ctx, s565, dc), DDERR_NODC);
+        assert!(surf(s565).unwrap().lock.is_none(), "unlocked again");
+        let px = crate::guest::bytes(&ctx.memory, bits, 32 * 16 * 2).unwrap();
+        let ink = px.chunks_exact(2).filter(|p| *p == [0, 0]).count();
+        assert!(ink > 8, "ink {ink}");
+        assert!(px.chunks_exact(2).all(|p| p == [0, 0] || p == [0xff, 0xff]));
+
+        // An 8-bit surface without a palette of its own draws with the primary's: white is 1.
+        assert_eq!(S::GetDC(&mut ctx, p8, dc_at), DD_OK);
+        let dc = ctx.memory.read::<u32>(dc_at);
+        let hdc = crate::gdi32::HDC::from_raw(dc);
+        let rect = 0x2200;
+        ctx.memory.write::<[i32; 4]>(rect, [0, 0, 4, 1]);
+        crate::gdi32::SetBkColor(&mut ctx, hdc, 0x00ff_ffff);
+        assert!(crate::gdi32::ExtTextOutW(
+            &mut ctx, hdc, 0, 0, 2, rect, 0, 0, 0
+        ));
+        assert_eq!(S::ReleaseDC(&mut ctx, p8, dc), DD_OK);
+        let (bits, _) = d3d9::object_data(&mut ctx, p8).unwrap();
+        assert_eq!(
+            crate::guest::bytes(&ctx.memory, bits, 4).unwrap(),
+            &[1, 1, 1, 1]
+        );
+    });
 }

@@ -87,6 +87,7 @@ pub fn GetSystemTimeAsFileTime(ctx: &mut Context, lpSystemTimeAsFileTime: u32) {
     ctx.memory.write::<u64>(lpSystemTimeAsFileTime, t);
 }
 
+// Wine: dlls/kernelbase/sync.c SleepEx
 #[win32_derive::dllexport]
 pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, bAlertable: bool) -> u32 {
     // Completion routines are queued when the I/O is issued (apc.rs), so an alertable sleep
@@ -95,6 +96,12 @@ pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, bAlertable: bool) -> u32 
     if !bAlertable {
         super::Sleep(ctx, dwMilliseconds);
         return 0;
+    }
+    // As Sleep: the next rdtsc reads the clock, and the main thread sleeping is a sign of
+    // life for the page's stall check (an alertable sleep is no less one).
+    runtime::tsc_resync();
+    if ctx.thread_id == 1 {
+        crate::idle::main_heartbeat();
     }
     match super::wait_handles_ex(ctx, &[], false, dwMilliseconds, true) {
         super::WAIT_IO_COMPLETION => super::WAIT_IO_COMPLETION,

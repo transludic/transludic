@@ -61,6 +61,7 @@ pub fn CreateCursor(
     stub!(0)
 }
 
+// provenance: wine-informed dlls/user32/winhelp.c WinHelpA
 #[win32_derive::dllexport]
 pub fn WinHelpW(
     _ctx: &mut Context,
@@ -69,7 +70,10 @@ pub fn WinHelpW(
     _uCommand: u32,
     _dwData: u32,
 ) -> bool {
-    todo!()
+    // Wine: dlls/user32/winhelp.c WinHelpA starts winhlp32.exe and fails (FALSE) when it can't.
+    // There is no help viewer here, reported.
+    crate::faked::faked!("user32", "WinHelpW: no help viewer (FALSE)");
+    false
 }
 
 pub type LRESULT = i32;

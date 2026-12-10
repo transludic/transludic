@@ -10,4 +10,3 @@ found_by = "lane"
 status = "tainted"
 replaced_by = {}
 note = "setlocale's locale-name matching and LC_* string handling; pure host logic over kernel32's carried locales (en-US, de-DE); the guest threadlocinfo layout stays in msvcrt/locale.rs (Apache, wine-informed)"
-pending = "locale-fixes"

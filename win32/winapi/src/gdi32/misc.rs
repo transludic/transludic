@@ -66,6 +66,8 @@ pub enum GetDeviceCapsArg {
     BLTALIGNMENT = 119,
 }
 
+// provenance: wine-data dlls/win32u/driver.c nulldrv_GetDeviceCaps (the constants) (LGPL-2.1-or-later)
+// Wine: dlls/win32u/driver.c nulldrv_GetDeviceCaps
 #[win32_derive::dllexport]
 pub fn GetDeviceCaps(_ctx: &mut Context, hdc: HDC, index: Result<GetDeviceCapsArg, u32>) -> i32 {
     // Wine: dlls/win32u/dc.c NtGdiGetDeviceCaps (the display driver's answers, nulldrv_GetDeviceCaps).

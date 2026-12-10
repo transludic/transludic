@@ -154,6 +154,11 @@ fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, str>> {
     Some(format!("{}\\{name}.dll", super::wide::SYSTEM_DIR).into())
 }
 
+/// Whether `hModule` (not NULL) is a loaded module: the program, one of its DLLs or a builtin.
+pub(crate) fn module_known(hModule: HMODULE) -> bool {
+    hModule != 0 && module_path(hModule).is_some()
+}
+
 /// Copy `units` (without terminator) into a buffer of `size` units, as GetModuleFileName does:
 /// truncated output still gets a terminator and returns `size`.
 fn copy_module_path<T: Copy + Default>(units: &[T], size: u32) -> (Vec<T>, u32) {
@@ -219,6 +224,7 @@ fn module_handle(name: Option<String>) -> HMODULE {
         return kernel32.image_base;
     };
     if let Some(data) = crate::program::find_by_name(&name) {
+        // (GetModuleHandleA/W asked program::loaded_handle first, waiting on the loader lock.)
         return if crate::program::is_loaded(data) {
             data.base
         } else {
@@ -234,19 +240,28 @@ fn module_handle(name: Option<String>) -> HMODULE {
     }
 }
 
+// Wine: dlls/kernelbase/loader.c GetModuleHandleW (GetModuleHandleExW: LdrGetDllHandle, which waits on
+// the loader lock: program::loaded_handle).
+// provenance: wine-informed dlls/kernelbase/loader.c GetModuleHandleW
 #[win32_derive::dllexport]
 pub fn GetModuleHandleW(ctx: &mut Context, lpModuleName: Ptr<u16>) -> HMODULE {
     let name =
         (lpModuleName.addr != 0).then(|| ctx.memory.read_wstr(lpModuleName.addr).to_string_lossy());
+    if let Some(data) = name.as_deref().and_then(crate::program::find_by_name) {
+        return crate::program::loaded_handle(ctx, data).unwrap_or(0);
+    }
     module_handle(name)
 }
 
+// Wine: dlls/kernelbase/loader.c GetModuleHandleA (GetModuleHandleExW: LdrGetDllHandle, which waits on
+// the loader lock: program::loaded_handle).
+// provenance: wine-informed dlls/kernelbase/loader.c GetModuleHandleA
 #[win32_derive::dllexport]
 pub fn GetModuleHandleA(ctx: &mut Context, lpModuleName: Ptr<u8>) -> HMODULE {
     if lpModuleName.addr != 0 {
         let name = ctx.memory.read_str(lpModuleName.addr);
-        if crate::program::find_by_name(&name).is_some() {
-            return module_handle(Some(name));
+        if let Some(data) = crate::program::find_by_name(&name) {
+            return crate::program::loaded_handle(ctx, data).unwrap_or(0);
         }
     }
     let kernel32 = lock();
@@ -432,11 +447,23 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         }
         return addr;
     }
-    let (addr, dll) = {
+    let (mut addr, dll, crt_malloc) = {
         let mut k = lock();
         let addr = k.dlls.get_proc_address(hModule, &name);
-        (addr, k.dlls.module_name(hModule))
+        let crt_malloc = k.dlls.get_proc_address(hModule, "malloc");
+        (addr, k.dlls.module_name(hModule), crt_malloc)
     };
+    // A variable msvcrt exports (_iob, the classes' vtables...): its storage. The C runtime is
+    // msvcrt or a DLL aliased to it, whose malloc is msvcrt's.
+    // provenance: wine-informed dlls/kernelbase/loader.c GetProcAddress (LGPL-2.1-or-later)
+    // Wine: dlls/kernelbase/loader.c GetProcAddress (data exports resolve like functions).
+    if addr == 0
+        && crt_malloc != 0
+        && lookup_export("msvcrt", "malloc") == Some(crt_malloc)
+        && crate::is_data_export("msvcrt", &name)
+    {
+        addr = crate::msvcrt::data_export(ctx, &name).unwrap_or(0);
+    }
     log_lookup(lookup_line(
         "GetProcAddress",
         Some((hModule, dll.as_deref().unwrap_or("?"))),

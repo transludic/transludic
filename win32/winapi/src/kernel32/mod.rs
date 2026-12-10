@@ -1,20 +1,26 @@
 mod apc;
 mod console;
+mod console_wine;
 mod dll;
 mod env;
 mod event;
 mod extra;
 mod file;
-mod format_msg;
 mod fls;
+mod format_msg;
 mod heap;
 mod legacy;
 mod load_module;
+mod locale;
+mod locale_data;
+mod memstatus_wine;
 mod misc;
 mod nls;
+pub mod osversion;
 mod process;
 mod resource;
 mod seh;
+mod sort;
 mod state;
 mod strings;
 mod sync;
@@ -31,11 +37,12 @@ pub use env::*;
 pub use event::*;
 pub use extra::*;
 pub use file::*;
-pub use format_msg::*;
 pub use fls::*;
+pub use format_msg::*;
 pub use heap::*;
 pub use legacy::*;
 pub use load_module::*;
+pub use locale::*;
 pub use misc::*;
 pub use nls::*;
 pub use process::*;
@@ -52,3 +59,8 @@ pub use wide::*;
 
 mod unimpl;
 pub use unimpl::*;
+
+#[cfg(test)]
+mod locale_tests;
+#[cfg(test)]
+mod wine_ported_tests;

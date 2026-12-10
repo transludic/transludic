@@ -16,7 +16,7 @@ fn reg_to_index(register: iced_x86::Register) -> usize {
         ST5 => 5,
         ST6 => 6,
         ST7 => 7,
-        r => todo!("{r:?}"),
+        r => super::unsupported(format_args!("x87 register operand {r:?}")),
     }
 }
 
@@ -88,7 +88,7 @@ impl<'a> CodeGen<'a> {
         match instr.op_kind(n) {
             Memory => self.fpu_get_mem(instr),
             Register => self.fpu_get_reg(reg_to_index(instr.op_register(n))),
-            k => todo!("{k:?}"),
+            k => super::unsupported(format_args!("x87 source operand kind {k:?} in {instr}")),
         }
     }
 
@@ -109,7 +109,9 @@ impl<'a> CodeGen<'a> {
                 self.fpu_set_mem(instr, expr)
             }
             Register => self.fpu_set_reg(reg_to_index(instr.op_register(n)), expr),
-            k => todo!("{k:?}"),
+            k => super::unsupported(format_args!(
+                "x87 destination operand kind {k:?} in {instr}"
+            )),
         }
     }
 

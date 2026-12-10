@@ -19,9 +19,7 @@ advapi32.rs::SetSecurityDescriptorDacl::arith::pSecurityDescriptor+2 2
 advapi32.rs::SetSecurityDescriptorGroup::arith::pSecurityDescriptor+8 1
 advapi32.rs::SetSecurityDescriptorOwner::arith::pSecurityDescriptor+4 1
 advapi32.rs::registry::create::arith::r.next+=1 1
-advapi32.rs::registry::load::explicit::panic!("THESEUS_REGISTRY{path}:{e}") 1
 advapi32.rs::registry::open::arith::r.next+=1 1
-advapi32.rs::registry::with::unwrap::REGISTRY.lock().unwrap() 1
 advapi32.rs::sid_len::arith::8+4*count 1
 bitmap_format.rs::BITMAPCOREHEADER::stride::arith::(((self.bcWidth*self.bcBitCount)asusize)+31) 1
 bitmap_format.rs::BITMAPINFOHEADER::stride::arith::((self.biWidthasusize*self.biBitCountasusize)+31) 1
@@ -270,9 +268,6 @@ d3d6/mod.rs::guest_str::slice-api::.copy_from_slice(s.as_bytes()) 1
 d3d6/mod.rs::guest_words::arith::4*words.len()asu32 1
 d3d6/mod.rs::guest_words::arith::a+4*iasu32 1
 d3d6/mod.rs::heap_alloc::slice::ctx.memory[a..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d6/mod.rs::lock_surface::arith::bits+=t.max(0)asu32*pitch+l.max(0)asu32*bpp 1
-d3d6/mod.rs::lock_surface::arith::o.locks+=1 1
-d3d6/mod.rs::lock_surface::slice::ctx.memory[data..][..sliceasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d6/mod.rs::obj_addref::arith::*r+=1 1
 d3d6/mod.rs::surface_addref::arith::s.refs+=1 1
 d3d6/mod.rs::to_argb::arith::c*17 1
@@ -716,11 +711,6 @@ d3d9/mod.rs::level_count::div::o.children.len()asu32/faces 1
 d3d9/mod.rs::lock_box::div::bits+=front*slice+top/block*pitch+left/block*bytes 1
 d3d9/mod.rs::lock_box::div::left/block 1
 d3d9/mod.rs::lock_box::div::top/block 1
-d3d9/mod.rs::lock_rect::arith::o.locks+=1 1
-d3d9/mod.rs::lock_rect::div::bits+=top/block*pitch+left/block*bytes 1
-d3d9/mod.rs::lock_rect::div::left/block 1
-d3d9/mod.rs::lock_rect::div::top/block 1
-d3d9/mod.rs::lock_rect::index::RELOCKS[i] 1
 d3d9/mod.rs::memstat::arith::e.0+=1 1
 d3d9/mod.rs::memstat::arith::e.1+=o.sizeasu64 1
 d3d9/mod.rs::memstat::arith::e.2+=1 1
@@ -729,7 +719,6 @@ d3d9/mod.rs::memstat::arith::total.1+=o.sizeasu64 1
 d3d9/mod.rs::note_locked::arith::(last.0+last.1).max(off+len)-last.0 1
 d3d9/mod.rs::note_locked::arith::last.0+last.1 1
 d3d9/mod.rs::object_data::unwrap::st.objects.get_mut(&this).unwrap() 1
-d3d9/mod.rs::out_blob::div::blob.len()asu32/unit 1
 d3d9/mod.rs::read_decl::arith::addr+8*i 1
 d3d9/mod.rs::read_level::arith::(o.width*o.height) 1
 d3d9/mod.rs::read_level::arith::n*4 2
@@ -1424,192 +1413,16 @@ d3dx9_27/values.rs::Effect::set_vector_array::index::self.params[p] 1
 d3dx9_27/values.rs::Effect::set_vector_of::arith::base+4*i 1
 d3dx9_27/values.rs::Effect::set_vector_of::index::self.params[p] 2
 d3dx9_27/values.rs::Effect::set_vector_of::index::v[i.min(3)] 1
-ddraw/ddraw.rs::DirectDraw::create_one_surface::unwrap::self.window.as_ref().unwrap() 1
-ddraw/ddraw.rs::DirectDraw::create_surface::unwrap::self.window.as_ref().unwrap() 1
 ddraw/ddraw.rs::Frame::send::arith::width*4 1
-ddraw/ddraw.rs::Surface::flip::explicit::unreachable!() 2
-ddraw/ddraw.rs::Surface::flip::unwrap::self.attached.as_ref().unwrap() 1
-ddraw/ddraw.rs::Surface::frame::arith::(self.width*self.height) 1
-ddraw/ddraw.rs::Surface::frame::slice::mem[addr..][..(self.width*self.height)asusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-ddraw/ddraw.rs::Surface::frame::slice-api::.copy_from_slice(&[e.peRed,e.peGreen,e.peBlue,0xff]) 1
-ddraw/ddraw.rs::Surface::lock::arith::self.width*self.height*self.bytes_per_pixel 1
-ddraw/ddraw.rs::Surface::lock::slice::mem[addr..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-ddraw/ddraw.rs::Surface::to_rgba::arith::pixels.len()*2 1
 ddraw/ddraw.rs::Surface::to_rgba::arith::pixels.len()*4 1
-ddraw/ddraw.rs::Surface::to_rgba::arith::self.width*self.height*self.bytes_per_pixel 1
-ddraw/ddraw.rs::Surface::to_rgba::slice::mem[addr..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-ddraw/ddraw.rs::Surface::to_rgba::index::entries[pasusize] 1
-ddraw/ddraw.rs::Surface::to_rgba::index::pixel[0] 1
-ddraw/ddraw.rs::Surface::to_rgba::index::pixel[1] 1
-ddraw/ddraw.rs::Surface::update_texture::explicit::unreachable!() 1
-ddraw/ddraw.rs::add_attached_surface::arith::a.refs+=1 1
-ddraw/ddraw.rs::blit_copy::arith::((rect.right-rect.left).max(0)asu32*bpp) 2
-ddraw/ddraw.rs::blit_copy::arith::(i+skip_y)*row_bytes+skip_x 1
-ddraw/ddraw.rs::blit_copy::arith::(rect.bottom-rect.top) 2
-ddraw/ddraw.rs::blit_copy::arith::(rect.left-want.left).max(0)asusize*bppasusize 1
-ddraw/ddraw.rs::blit_copy::arith::(rect.top-want.top) 1
-ddraw/ddraw.rs::blit_copy::arith::addr+(rect.top+iasi32)asu32*stride+rect.leftasu32*bpp 1
-ddraw/ddraw.rs::blit_copy::arith::addr+yasu32*stride+rect.leftasu32*bpp 1
-ddraw/ddraw.rs::blit_copy::arith::dst.width*bpp 1
-ddraw/ddraw.rs::blit_copy::arith::dst_start+xasu32*bpp 1
-ddraw/ddraw.rs::blit_copy::arith::row_bytes*row_count 1
-ddraw/ddraw.rs::blit_copy::arith::src.width*bpp 1
-ddraw/ddraw.rs::blit_copy::slice::ctx.memory[at..][..bppasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-ddraw/ddraw.rs::blit_copy::slice::ctx.memory[dst_start..][..copy_bytes] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-ddraw/ddraw.rs::blit_copy::slice::ctx.memory[start..][..row_bytes] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-ddraw/ddraw.rs::blit_copy::index::pixel[0] 1
-ddraw/ddraw.rs::blit_copy::slice-api::.chunks_exact(bppasusize) 1
-ddraw/ddraw.rs::blit_copy::slice-api::.copy_from_slice(pixel) 1
-ddraw/ddraw.rs::blit_copy::slice-api::.copy_from_slice(row) 1
-ddraw/ddraw.rs::blit_copy::slice::rows[(i+skip_y)*row_bytes+skip_x..][..copy_bytes] 1
-ddraw/ddraw.rs::blit_copy::unwrap::pixel.try_into().unwrap() 2
-ddraw/ddraw.rs::blit_copy::unwrap::state().surf.borrow_mut().get(&dst_ptr).unwrap() 1
-ddraw/ddraw.rs::blit_copy::unwrap::state().surf.borrow_mut().get(&src_ptr).unwrap() 1
-ddraw/ddraw.rs::blt::arith::((rect.right-rect.left).max(0)asu32*bpp) 1
-ddraw/ddraw.rs::blt::arith::(rect.right-rect.left) 1
-ddraw/ddraw.rs::blt::arith::addr+yasu32*stride+rect.leftasu32*bpp 1
-ddraw/ddraw.rs::blt::arith::dst.width*bpp 1
-ddraw/ddraw.rs::blt::arith::lpDDBLTFX+80 1
-ddraw/ddraw.rs::blt::arith::lpDDBLTFX+92 1
-ddraw/ddraw.rs::blt::arith::lpDDBLTFX+96 1
-ddraw/ddraw.rs::blt::arith::start+x*4 1
-ddraw/ddraw.rs::blt::explicit::todo!("Bltcolorfillbpp{bpp}") 1
-ddraw/ddraw.rs::blt::slice::ctx.memory[start..][..width_bytes] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-ddraw/ddraw.rs::blt::unwrap::state().surf.borrow_mut().get(&this).unwrap() 1
-ddraw/ddraw.rs::blt_fast::arith::(r.bottom-r.top) 1
-ddraw/ddraw.rs::blt_fast::arith::(r.right-r.left) 1
-ddraw/ddraw.rs::blt_fast::arith::dwXasi32+w 1
-ddraw/ddraw.rs::blt_fast::arith::dwYasi32+h 1
-ddraw/ddraw.rs::blt_fast::unwrap::state().surf.borrow_mut().get(&lpDDSrcSurface).unwrap() 1
-ddraw/ddraw.rs::get_attached_surface::arith::attached.refs+=1 1
-ddraw/ddraw.rs::get_color_key::arith::lpDDColorKey+4 1
-ddraw/ddraw.rs::set_color_key::arith::lpDDColorKey+4 1
-ddraw/ddraw1.rs::IDirectDraw::Compact::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDraw::CreateClipper::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDraw::DuplicateSurface::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDraw::EnumDisplayModes::arith::width*bpp.div_ceil(8) 1
-ddraw/ddraw1.rs::IDirectDraw::EnumDisplayModes::explicit::todo!("EnumDisplayModeswithafilterdesc") 1
-ddraw/ddraw1.rs::IDirectDraw::EnumSurfaces::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDraw::GetCaps::arith::caps+4 2
-ddraw/ddraw1.rs::IDirectDraw::GetCaps::arith::caps+60 1
-ddraw/ddraw1.rs::IDirectDraw::GetCaps::arith::caps+64 1
-ddraw/ddraw1.rs::IDirectDraw::GetCaps::arith::sizeasusize-4 1
-ddraw/ddraw1.rs::IDirectDraw::GetCaps::slice::ctx.memory[caps+4..][..sizeasusize-4] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-ddraw/ddraw1.rs::IDirectDraw::GetDisplayMode::arith::bytes_per_pixel*8 1
-ddraw/ddraw1.rs::IDirectDraw::GetDisplayMode::arith::width*bytes_per_pixel 1
-ddraw/ddraw1.rs::IDirectDraw::GetFourCCCodes::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDraw::GetGDISurface::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDraw::GetScanLine::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDraw::SetDisplayMode::arith::bpp/8 1
-ddraw/ddraw1.rs::IDirectDrawPalette::GetEntries::arith::(dwBase+i) 1
-ddraw/ddraw1.rs::IDirectDrawPalette::GetEntries::arith::lpEntries+i*4 1
-ddraw/ddraw1.rs::IDirectDrawPalette::SetEntries::arith::dwStartingEntryasusize+i 1
-ddraw/ddraw1.rs::IDirectDrawPalette::SetEntries::index::palette.borrow_mut().entries[index] 1
-ddraw/ddraw1.rs::IDirectDrawSurface::AddOverlayDirtyRect::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDrawSurface::AddRef::arith::surface.refs+=1 1
-ddraw/ddraw1.rs::IDirectDrawSurface::BltBatch::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDrawSurface::DeleteAttachedSurface::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDrawSurface::EnumAttachedSurfaces::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDrawSurface::EnumOverlayZOrders::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDrawSurface::GetClipper::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDrawSurface::GetOverlayPosition::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDrawSurface::GetPalette::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDrawSurface::GetSurfaceDesc::arith::surface.bytes_per_pixel*8 1
-ddraw/ddraw1.rs::IDirectDrawSurface::GetSurfaceDesc::arith::surface.width*surface.bytes_per_pixel 1
-ddraw/ddraw1.rs::IDirectDrawSurface::Lock::arith::r.topasu32*pitch+r.leftasu32*surface.bytes_per_pixel 1
-ddraw/ddraw1.rs::IDirectDrawSurface::Lock::arith::surface.bytes_per_pixel*8 1
-ddraw/ddraw1.rs::IDirectDrawSurface::Lock::arith::surface.lock(&mutctx.memory)+offset 1
-ddraw/ddraw1.rs::IDirectDrawSurface::Lock::arith::surface.width*surface.bytes_per_pixel 1
-ddraw/ddraw1.rs::IDirectDrawSurface::SetOverlayPosition::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDrawSurface::UpdateOverlay::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDrawSurface::UpdateOverlayDisplay::explicit::todo!() 1
-ddraw/ddraw1.rs::IDirectDrawSurface::UpdateOverlayZOrder::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::Compact::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::CreateClipper::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::CreatePalette::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::DuplicateSurface::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::EnumDisplayModes::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::EnumSurfaces::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::EvaluateMode::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::FlipToGDISurface::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::GetCaps::arith::caps+4 2
-ddraw/ddraw7.rs::IDirectDraw7::GetCaps::arith::caps+60 1
-ddraw/ddraw7.rs::IDirectDraw7::GetCaps::arith::caps+64 1
-ddraw/ddraw7.rs::IDirectDraw7::GetCaps::arith::sizeasusize-4 1
-ddraw/ddraw7.rs::IDirectDraw7::GetCaps::slice::ctx.memory[caps+4..][..sizeasusize-4] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-ddraw/ddraw7.rs::IDirectDraw7::GetDeviceIdentifier::arith::id+1024 1
-ddraw/ddraw7.rs::IDirectDraw7::GetDeviceIdentifier::arith::id+1032 1
-ddraw/ddraw7.rs::IDirectDraw7::GetDeviceIdentifier::arith::id+1048 1
-ddraw/ddraw7.rs::IDirectDraw7::GetDeviceIdentifier::arith::id+1064 1
-ddraw/ddraw7.rs::IDirectDraw7::GetDeviceIdentifier::arith::id+512 1
-ddraw/ddraw7.rs::IDirectDraw7::GetDeviceIdentifier::slice::ctx.memory[at..][..s.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-ddraw/ddraw7.rs::IDirectDraw7::GetDeviceIdentifier::guest-mem::ctx.memory[id..][..1068] 1
-ddraw/ddraw7.rs::IDirectDraw7::GetDisplayMode::arith::bytes_per_pixel*8 1
-ddraw/ddraw7.rs::IDirectDraw7::GetDisplayMode::arith::width*bytes_per_pixel 1
-ddraw/ddraw7.rs::IDirectDraw7::GetFourCCCodes::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::GetGDISurface::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::GetMonitorFrequency::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::GetScanLine::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::GetSurfaceFromDC::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::Initialize::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::RestoreAllSurfaces::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDraw7::StartModeTest::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::AddAttachedSurface::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::AddOverlayDirtyRect::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::AddRef::arith::surface.refs+=1 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::BltBatch::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::ChangeUniquenessValue::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::DeleteAttachedSurface::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::EnumAttachedSurfaces::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::EnumOverlayZOrders::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::FreePrivateData::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::GetBltStatus::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::GetClipper::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::GetDDInterface::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::GetFlipStatus::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::GetLOD::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::GetOverlayPosition::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::GetPalette::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::GetPriority::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::GetPrivateData::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::GetUniquenessValue::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::Initialize::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::Lock::arith::r.topasu32*pitch+r.leftasu32*surface.bytes_per_pixel 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::Lock::arith::surface.bytes_per_pixel*8 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::Lock::arith::surface.lock(&mutctx.memory)+offset 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::Lock::arith::surface.width*surface.bytes_per_pixel 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::PageLock::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::PageUnlock::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::SetClipper::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::SetLOD::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::SetOverlayPosition::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::SetPalette::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::SetPriority::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::SetPrivateData::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::SetSurfaceDesc::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::UpdateOverlay::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::UpdateOverlayDisplay::explicit::todo!() 1
-ddraw/ddraw7.rs::IDirectDrawSurface7::UpdateOverlayZOrder::explicit::todo!() 1
 ddraw/mod.rs::GUID::fmt::unwrap::self.0.3[..2].try_into().unwrap() 1
-ddraw/mod.rs::State::get_ddraw::unwrap::ddraw.as_mut().unwrap() 1
-dinput.rs::IDirectInput::RunControlPanel::explicit::todo!() 1
-dinput.rs::IDirectInputDevice::CreateEffect::explicit::todo!() 1
-dinput.rs::IDirectInputDevice::EnumCreatedEffectObjects::explicit::todo!() 1
-dinput.rs::IDirectInputDevice::EnumEffects::explicit::todo!() 1
-dinput.rs::IDirectInputDevice::Escape::explicit::todo!() 1
 dinput.rs::IDirectInputDevice::GetDeviceData::arith::rgdod+iasu32*cbObjectData 1
 dinput.rs::IDirectInputDevice::GetDeviceState::arith::12+index 2
 dinput.rs::IDirectInputDevice::GetDeviceState::arith::ofs+4 2
 dinput.rs::IDirectInputDevice::GetDeviceState::index::buf[12+index] 1
 dinput.rs::IDirectInputDevice::GetDeviceState::slice-api::.copy_from_slice(&value.to_le_bytes()) 1
 dinput.rs::IDirectInputDevice::GetDeviceState::slice::buf[ofs..ofs+4] 1
-dinput.rs::IDirectInputDevice::GetEffectInfo::explicit::todo!() 1
-dinput.rs::IDirectInputDevice::GetForceFeedbackState::explicit::todo!() 1
-dinput.rs::IDirectInputDevice::GetObjectInfo::explicit::todo!() 1
 dinput.rs::IDirectInputDevice::GetProperty::arith::pdiph+DIPROPDWORD_DWDATA 1
-dinput.rs::IDirectInputDevice::RunControlPanel::explicit::todo!() 1
-dinput.rs::IDirectInputDevice::SendDeviceData::explicit::todo!() 1
-dinput.rs::IDirectInputDevice::SendForceFeedbackCommand::explicit::todo!() 1
 dinput.rs::IDirectInputDevice::SetProperty::arith::pdiph+DIPROPDWORD_DWDATA 1
 dinput.rs::IDirectInputDevice::key_property::arith::at+=2 1
 dinput.rs::IDirectInputDevice::key_property::arith::pdiph+16 1
@@ -2286,11 +2099,7 @@ kernel32/dll.rs::copy_module_path::arith::sizeasusize-1 1
 kernel32/dll.rs::copy_module_path::slice::units[..n] 1
 kernel32/dll.rs::normalize_module_name::unwrap::name.rsplit(['\\','/']).next().unwrap() 1
 kernel32/dll.rs::warn_once::unwrap::SEEN.lock().unwrap() 1
-kernel32/env.rs::GetEnvironmentStrings::slice::_ctx.memory[addr..][..2] 1
-kernel32/env.rs::GetEnvironmentStringsW::guest-mem::ctx.memory[addr..][..4] 1
 kernel32/env.rs::GetEnvironmentVariableA::arith::b.len()asu32+1 1
-kernel32/env.rs::env_get::unwrap::SET_VARS.lock().unwrap() 1
-kernel32/env.rs::env_set::unwrap::SET_VARS.lock().unwrap() 1
 kernel32/event.rs::ReleaseMutex::arith::m.count-=1 1
 kernel32/event.rs::ReleaseSemaphore::arith::s.count+=lReleaseCount 1
 kernel32/event.rs::ReleaseSemaphore::arith::s.countasu64+lReleaseCountasu64 1
@@ -2318,9 +2127,6 @@ kernel32/extra.rs::GetSystemInfo::arith::p+32 1
 kernel32/extra.rs::GetSystemInfo::arith::p+34 1
 kernel32/extra.rs::GetSystemInfo::arith::p+4 1
 kernel32/extra.rs::GetSystemInfo::arith::p+8 1
-kernel32/extra.rs::GetVersionExW::arith::p+20 1
-kernel32/extra.rs::GetVersionExW::arith::p+4+4*iasu32 1
-kernel32/extra.rs::GlobalMemoryStatus::arith::lpBuffer+4*iasu32 1
 kernel32/extra.rs::LocalFileTimeToFileTime::arith::-host::wall_clock().1 1
 kernel32/extra.rs::MulDiv::arith::-q 1
 kernel32/extra.rs::MulDiv::arith::d.abs()/2 1
@@ -2396,22 +2202,6 @@ kernel32/misc.rs::virtual_alloc_at::arith::(addrasu64+dwSize.max(1)asu64+0xfff) 
 kernel32/misc.rs::virtual_alloc_at::arith::(clean_from-folded) 1
 kernel32/misc.rs::virtual_alloc_at::arith::(end-baseasu64) 1
 kernel32/misc.rs::virtual_alloc_at::slice::mem[base..][..n] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-kernel32/nls.rs::GetStringTypeA::arith::ctx.memory.read_cstr(lpSrcStr.addr).len()+1 1
-kernel32/nls.rs::GetStringTypeA::arith::lpCharType.addr+i*2 1
-kernel32/nls.rs::GetStringTypeA::arith::lpSrcStr.addr+i 1
-kernel32/nls.rs::GetStringTypeW::arith::lpCharType.addr+i*2 1
-kernel32/nls.rs::GetStringTypeW::arith::lpSrcStr.addr+i*2 1
-kernel32/nls.rs::GetStringTypeW::arith::lpSrcStr.addr+n*2 1
-kernel32/nls.rs::GetStringTypeW::arith::n+1 1
-kernel32/nls.rs::GetStringTypeW::arith::n+=1 1
-kernel32/nls.rs::LCMapStringA::arith::ctx.memory.read_cstr(lpSrcStr.addr).len()asu32+1 1
-kernel32/nls.rs::LCMapStringA::arith::lpDestStr.addr+i 1
-kernel32/nls.rs::LCMapStringA::arith::lpSrcStr.addr+i 1
-kernel32/nls.rs::LCMapStringW::arith::lpDestStr.addr+i*2 1
-kernel32/nls.rs::LCMapStringW::arith::lpSrcStr.addr+i*2 1
-kernel32/nls.rs::LCMapStringW::arith::lpSrcStr.addr+n*2 1
-kernel32/nls.rs::LCMapStringW::arith::n+1 1
-kernel32/nls.rs::LCMapStringW::arith::n+=1 1
 kernel32/nls.rs::MultiByteToWideChar::arith::lpWideCharStr.addr+2*iasu32 1
 kernel32/nls.rs::MultiByteToWideChar::slice::out[..n] 1
 kernel32/nls.rs::WideCharToMultiByte::arith::lpWideCharStr.addr+2*i 1
@@ -2493,7 +2283,6 @@ kernel32/seh.rs::seh_after_handler::explicit::panic!("handlercontinuedanoncontin
 kernel32/seh.rs::write_context::arith::at+o 2
 kernel32/state.rs::init_state::unwrap::STATE.lock().unwrap() 1
 kernel32/state.rs::mappings::unwrap::MAPPINGS.lock().unwrap() 1
-kernel32/strings.rs::read_counted_w::arith::addr+=2 2
 kernel32/sync.rs::InitializeCriticalSection::arith::lpCriticalSection+4 1
 kernel32/sync.rs::InitializeCriticalSection::arith::lpCriticalSection+4*i 1
 kernel32/sync.rs::LeaveCriticalSection::arith::cs+CS_OWNER 2
@@ -2579,11 +2368,6 @@ kernel32/vista.rs::GetProcessTimes::arith::host::host().time()asu64*10_000 1
 kernel32/vista.rs::GetStartupInfoW::guest-mem::ctx.memory[lpStartupInfo..][..68] 1
 kernel32/vista.rs::GetTempPathA::arith::s.len()+1 1
 kernel32/vista.rs::GetTempPathA::arith::s.len()asu32+1 1
-kernel32/vista.rs::GlobalMemoryStatusEx::arith::2*total 1
-kernel32/vista.rs::GlobalMemoryStatusEx::arith::3*total 1
-kernel32/vista.rs::GlobalMemoryStatusEx::arith::4*total 1
-kernel32/vista.rs::GlobalMemoryStatusEx::arith::lpBuffer+4 1
-kernel32/vista.rs::GlobalMemoryStatusEx::arith::lpBuffer+8+8*iasu32 1
 kernel32/vista.rs::LocalAlloc::slice::ctx.memory[ptr..][..uBytesasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 kernel32/vista.rs::MapViewOfFile::arith::addr+offsetasu32 1
 kernel32/vista.rs::MapViewOfFile::arith::total+=n 1
@@ -2591,7 +2375,6 @@ kernel32/vista.rs::MapViewOfFile::slice::ctx.memory[addr..][..lenasusize] 1 # bu
 kernel32/vista.rs::MapViewOfFile::slice::buf[total..] 1
 kernel32/vista.rs::MapViewOfFile::unwrap::VIEWS.lock().unwrap() 1
 kernel32/vista.rs::SizeofResource::unwrap::RESOURCE_SIZES.lock().unwrap() 1
-kernel32/vista.rs::UnmapViewOfFile::unwrap::VIEWS.lock().unwrap() 1
 kernel32/vista.rs::find_resource_addr::unwrap::RESOURCE_SIZES.lock().unwrap() 1
 kernel32/vista.rs::lstrcpynA::arith::i+=1 1
 kernel32/vista.rs::lstrcpynA::arith::iMaxLengthasu32-1 1
@@ -2686,11 +2469,9 @@ msvcrt/math.rs::math_error::arith::d+16 2
 msvcrt/math.rs::math_error::arith::d+8 1
 msvcrt/math.rs::math_error::arith::e+2*ps.max(4) 1
 msvcrt/math.rs::math_error::arith::e+ps 1
-msvcrt/mod.rs::_XcptFilter::explicit::todo!() 1
 msvcrt/mod.rs::__doserrno::arith::tls(ctx)+Tls::DOSERRNO 1
 msvcrt/mod.rs::__p__commode::unwrap::data_export(ctx,"_commode").unwrap() 1
 msvcrt/mod.rs::__p__fmode::unwrap::data_export(ctx,"_fmode").unwrap() 1
-msvcrt/mod.rs::_except_handler3::explicit::todo!() 1
 msvcrt/mod.rs::environ_array::arith::arr+ps*iasu32 1
 msvcrt/mod.rs::environ_array::arith::ps*(env.len()asu32+1) 1
 msvcrt/mod.rs::galloc::slice::ctx.memory[addr..][..sizeasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
@@ -3048,10 +2829,8 @@ opengl32/pack.rs::pack::slice-api::.chunks_mut(row) 1 # readback packing: each c
 opengl32/pack.rs::pack::slice-api::.chunks_mut(size) 1 # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
 opengl32/remote.rs::Gl::call_bytes::arith::at+bytes.len().div_ceil(4) 1
 opengl32/remote.rs::Gl::call_bytes::arith::cmds.len()*4 1
-opengl32/remote.rs::Gl::compressed_tex_sub_image_2d::explicit::unimplemented!("compressed_tex_sub_image_2dfromabuffer") 1
 opengl32/remote.rs::Gl::handle::arith::self.handles.get()+1 1
 opengl32/remote.rs::Gl::handle::unwrap::NonZeroU32::new(h).unwrap() 1
-opengl32/remote.rs::Gl::read_pixels::explicit::unimplemented!("read_pixelsintoabuffer") 1
 opengl32/remote.rs::Gl::read_pixels::index::BUSY[slot] 1
 opengl32/remote.rs::Gl::send::arith::cmds.len()*4 1
 opengl32/remote.rs::Gl::send::arith::frames+frameasu32 1
@@ -3060,9 +2839,6 @@ opengl32/remote.rs::Gl::send::arith::total/100/1024 1
 opengl32/remote.rs::Gl::send::arith::waited+(host::host().time_ns()-start) 1
 opengl32/remote.rs::Gl::send::index::BUSY[slot] 1
 opengl32/remote.rs::Gl::send::index::BUSY[slot^1] 1
-opengl32/remote.rs::Gl::tex_image_2d::explicit::unimplemented!("tex_image_2dfromabuffer") 1
-opengl32/remote.rs::Gl::tex_sub_image_2d::explicit::unimplemented!("tex_sub_image_2dfromabuffer") 1
-opengl32/remote.rs::Gl::tex_sub_image_3d::explicit::unimplemented!("tex_sub_image_3dfromabuffer") 1
 opengl32/remote.rs::Gl::uniform_matrix_4_f32_slice::slice::v[..16] 1
 opengl32/render.rs::Renderer::bind::unwrap::gl.create_texture().unwrap() 1
 opengl32/render.rs::Renderer::bind_read::arith::h*k 1
@@ -3367,7 +3143,6 @@ point.rs::POINT::mul::arith::self.x*o.x 1
 point.rs::POINT::mul::arith::self.y*o.y 1
 point.rs::POINT::sub::arith::self.x-delta.x 1
 point.rs::POINT::sub::arith::self.y-delta.y 1
-program.rs::ensure_init::unwrap::MODULES.lock().unwrap() 1
 program.rs::find_by_base::unwrap::MODULES.lock().unwrap() 1
 program.rs::find_by_name::unwrap::MODULES.lock().unwrap() 1
 program.rs::hook_split_code::arith::m.base+m.size 1
@@ -3459,7 +3234,6 @@ shell32.rs::SHGetKnownFolderPath::arith::2*units.len()asu32 1
 shell32.rs::SHGetKnownFolderPath::arith::buf+2*iasu32 1
 shell32.rs::SHGetKnownFolderPath::unwrap::ctx.memory[rfid..][..16].try_into().unwrap() 1
 shell32.rs::SHGetKnownFolderPath::unwrap::guid[..4].try_into().unwrap() 1
-shell32.rs::ShellAboutW::explicit::todo!() 1
 shell32.rs::create_dirs::str-slice::path[3..] 1
 starcraft.rs::install::arith::SET_VIEW_BYTES.len()/2 1
 starcraft.rs::install::arith::SET_VIEWasusize+n 1
@@ -3658,12 +3432,10 @@ user32/message.rs::read_thread_message::unwrap::THREAD_MESSAGE_POSTED.wait(queue
 user32/message.rs::read_thread_message::unwrap::crate::gil::wait_until(None,take,||None).unwrap() 1
 user32/message.rs::run_pump_hooks::index::PUMP_HOOKS.lock().unwrap()[i] 1
 user32/message.rs::take_view_scroll::unwrap::VIEW_SCROLL.lock().unwrap() 1
-user32/misc.rs::GetMenuItemRect::explicit::todo!() 1
 user32/misc.rs::KillTimer::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::SetTimer::unwrap::(1..).find(|i|!timers.iter().any(|t|t.hwnd==0&&t.id==*i)).unwrap() 1
 user32/misc.rs::SetTimer::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::ShowCursor::arith::mouse.show_count+=ifbShow{1}else{-1} 1
-user32/misc.rs::WinHelpW::explicit::todo!() 1
 user32/misc.rs::due_timers::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::now_ms::arith::(crate::idle::clock_ns()/1_000_000) 1
 user32/misc.rs::wsprintfA::arith::dst+iasu32 1
@@ -3757,10 +3529,6 @@ user32/wnd.rs::set_window_long::slice::w.extra[iasusize..iasusize+4] 1
 user32/wnd.rs::set_window_long::unwrap::r.try_into().unwrap() 1
 user32/wnd.rs::take_host_window::arith::(rect.bottom-rect.top) 1
 user32/wnd.rs::take_host_window::arith::(rect.right-rect.left) 1
-version.rs::GetFileVersionInfoA::arith::r.startasusize+n 1
-version.rs::VerQueryValueA::arith::pBlock+2 1
-version.rs::VerQueryValueA::arith::pBlock+40 1
-version.rs::version_resource::arith::start+res.len()asu32 1
 webgpu/native.rs::J::value::arith::*i+4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/native.rs::J::value::arith::*i+=1 11 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/native.rs::J::value::arith::*i+=4 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -3897,16 +3665,6 @@ webgpu/rec.rs::Rec::send::index::BUSY[slot] 1 # OpenGL front end / WebGPU layer 
 webgpu/rec.rs::Rec::send::index::BUSY[slot^1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/rec.rs::Rec::sync::index::BUSY[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/rec.rs::json_str::arith::s.len()+2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-winmm/misc.rs::PlaySoundW::explicit::todo!() 1
-winmm/mmio.rs::File::read_u32::arith::at+4 1
-winmm/mmio.rs::File::read_u32::unwrap::bytes.try_into().unwrap() 1
-winmm/mmio.rs::mmioAdvance::arith::buffer+len 1
-winmm/mmio.rs::mmioAdvance::arith::buffer+pos 1
-winmm/mmio.rs::mmioAscend::arith::end+=end%2 1
-winmm/mmio.rs::mmioGetInfo::arith::buffer+len 2
-winmm/mmio.rs::mmioGetInfo::arith::buffer+pos 1
-winmm/mmio.rs::mmioOpenA::arith::mmio.next_handle+=1 1
-winmm/mmio.rs::mmioSeek::arith::base+lOffsetasi64 1
 winmm/mod.rs::state::unwrap::STATE.lock().unwrap() 1
 winmm/time.rs::timeGetDevCaps::arith::ptc+4 1
 winmm/time.rs::timeGetTime::arith::(crate::idle::clock_ns()/1_000_000) 1
@@ -3917,7 +3675,6 @@ wsock32.rs::WSAStartup::arith::lpWSAData+392 1
 wsock32.rs::WSAStartup::arith::lpWSAData+4+iasu32 1
 wsock32.rs::WSAStartup::guest-mem::ctx.memory[lpWSAData..][..400] 1
 wsock32.rs::bind::arith::name+2 1
-wsock32.rs::gethostname::arith::name+iasu32 1
 wsock32.rs::getsockname::arith::name+2 1
 wsock32.rs::getsockname::arith::name+4 1
 wsock32.rs::getsockname::guest-mem::ctx.memory[name..][..16] 1
