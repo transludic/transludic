@@ -267,6 +267,11 @@ impl kernel32::State {
             log::error!("static TLS: no room in the process heap for the {n}-entry array");
             return;
         };
+        // A slot whose block is skipped below reads as NULL, never as the heap's old bytes
+        // (Wine: dlls/ntdll/loader.c alloc_thread_tls allocates the array HEAP_ZERO_MEMORY).
+        if !crate::guest::fill(&mut ctx.memory, array, ptr.saturating_mul(n) as usize, 0) {
+            log::error!("static TLS: array {array:#x} isn't guest memory");
+        }
         for (i, t) in self.static_tls.iter().enumerate() {
             let Some(len) = t.end.checked_sub(t.start) else {
                 log::error!(

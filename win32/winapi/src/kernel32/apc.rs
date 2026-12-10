@@ -177,6 +177,17 @@ pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32
         set_last_error(6);
         return 0;
     };
+    // A thread that has ended takes no APC (it would never run): Wine's server queue_apc
+    // returns 0 for a TERMINATED thread and the queue_apc handler sets STATUS_UNSUCCESSFUL,
+    // ERROR_GEN_FAILURE (31) (issue 1081).
+    let ended = matches!(
+        super::lock().objects.get(hThread),
+        Some(super::Object::Thread(t)) if t.exit_code.is_some()
+    );
+    if ended {
+        set_last_error(31);
+        return 0;
+    }
     queue(tid, pfnAPC, vec![dwData]);
     1
 }

@@ -1042,8 +1042,8 @@ fn private_profile_int(ctx: &Context, app: u32, key: u32, default: i32, file: &s
 }
 
 /// An INI file's value: `[app]` sections and `key=value` lines, case-insensitive (a missing
-/// file or key: None). The file name is a guest path (a bare name means the Windows directory
-/// on Windows; here, the current directory).
+/// file or key: None). The file name is a guest path; a bare name is in the Windows directory
+/// (`profile_file`).
 ///
 /// The last error is what Wine's PROFILE_Open leaves (dlls/kernel32/profile.c): its
 /// CreateFileW(OPEN_EXISTING) clears it when the file opens, and a missing file leaves
@@ -1063,6 +1063,21 @@ pub(crate) fn ini_file_mapped(file: &str) -> bool {
     name.eq_ignore_ascii_case("win.ini") || name.eq_ignore_ascii_case("system.ini")
 }
 
+/// The guest path PROFILE_Open opens for `file`: a bare name (relative, without a separator) is
+/// in the Windows directory, as Windows and Wine have it; any other is the name itself. An empty
+/// name opens nothing (None: ERROR_ACCESS_DENIED). (Wine: dlls/kernel32/profile.c PROFILE_Open.)
+pub(crate) fn profile_file(file: &str) -> Option<String> {
+    if file.is_empty() {
+        return None;
+    }
+    let bare = !file.contains(['\\', '/']) && super::file::drive_letter(file).is_none();
+    Some(if bare {
+        format!("{}\\{file}", super::WINDOWS_DIR)
+    } else {
+        file.to_string()
+    })
+}
+
 /// `profile_value`, telling a file that didn't open (Err) from one without the key (Ok(None)):
 /// GetPrivateProfileString copies the default differently in the two cases.
 fn profile_lookup(file: &str, app: &str, key: &str) -> Result<Option<String>, ()> {
@@ -1072,12 +1087,18 @@ fn profile_lookup(file: &str, app: &str, key: &str) -> Result<Option<String>, ()
             "GetPrivateProfile*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
         );
     }
+    let name = file;
+    let Some(file) = profile_file(file) else {
+        set_last_error(5); // ERROR_ACCESS_DENIED (PROFILE_Open)
+        return Err(());
+    };
+    let file = file.as_str();
     let data = match host::fs::read(super::resolve_path(file)) {
         Ok(d) => {
             set_last_error(0);
             d
         }
-        Err(_) if file.eq_ignore_ascii_case("win.ini") => {
+        Err(_) if name.eq_ignore_ascii_case("win.ini") => {
             crate::faked::faked!(
                 "kernel32",
                 "GetProfile*/GetPrivateProfile*(win.ini): there is no win.ini, read as one without the key"
@@ -1087,10 +1108,12 @@ fn profile_lookup(file: &str, app: &str, key: &str) -> Result<Option<String>, ()
         }
         Err(_) => {
             // CreateFileW's error: ERROR_PATH_NOT_FOUND when the directory is missing too.
+            // (The Windows directory a bare name is in always exists on Windows.)
             let path = super::resolve_path(file);
-            let dir_ok = std::path::Path::new(&path)
-                .parent()
-                .is_none_or(|d| d.as_os_str().is_empty() || host::fs::is_dir(d));
+            let dir_ok = file != name
+                || std::path::Path::new(&path)
+                    .parent()
+                    .is_none_or(|d| d.as_os_str().is_empty() || host::fs::is_dir(d));
             set_last_error(if dir_ok { 2 } else { 3 });
             return Err(());
         }
@@ -1297,7 +1320,7 @@ fn private_profile_string(
 }
 
 /// `bytes` in the ANSI code page (Windows-1252) as text.
-fn ansi_text(bytes: &[u8]) -> String {
+pub(crate) fn ansi_text(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
         .iter()
         .map(|&b| super::nls::cp1252_to_unicode(b))
