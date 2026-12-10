@@ -416,6 +416,7 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         ));
         if addr == 0 {
             super::set_last_error(ERROR_PROC_NOT_FOUND);
+            note_refused(&name);
             warn_once(format!(
                 "GetProcAddress({hModule:#x}, {name}): no such export"
             ));
@@ -442,11 +443,30 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         } else {
             ERROR_MOD_NOT_FOUND
         });
+        note_refused(&name);
         warn_once(format!(
             "GetProcAddress({hModule:#x}, {name}): not supported, returning null"
         ));
     }
     addr
+}
+
+/// GetProcAddress names refused on purpose where a layout has no dynamic exports for their DLL:
+/// the DirectDraw and DirectInput factories that Deus Ex's WinDrv and Hitman's binkw32 look up
+/// and do without when the answer is NULL (their layouts give those games ddraw and dinput only
+/// as imports, which a dynamic export would change). The answer is NULL with
+/// ERROR_PROC_NOT_FOUND, logged as faked. tools/import_gate.py reads this list: a name here
+/// that a #[test] names is a tested refusal, not a missing function.
+pub const REFUSED_PROCS: &[&str] = &["DirectDrawCreate", "DirectDrawEnumerateA", "DirectInputCreateA"];
+
+/// Log a lookup of a REFUSED_PROCS name (one that found nothing).
+pub fn note_refused(name: &str) {
+    if REFUSED_PROCS.contains(&name) {
+        crate::faked::faked!(
+            "kernel32",
+            "GetProcAddress of DirectDrawCreate, DirectDrawEnumerateA or DirectInputCreateA where the layout has no dynamic ddraw/dinput exports: NULL (the program does without them)"
+        );
+    }
 }
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -513,6 +533,46 @@ mod lookup_tests {
                 assert_eq!(super::super::last_error(), ERROR_MOD_NOT_FOUND);
                 assert_eq!(LoadLibraryA(&mut ctx, Ptr::new(0)), 0);
                 assert_eq!(super::super::last_error(), ERROR_INVALID_PARAMETER);
+            },
+        );
+    }
+
+    /// The REFUSED_PROCS refusals: GetProcAddress of DirectDrawCreate, DirectDrawEnumerateA and
+    /// DirectInputCreateA with no dynamic ddraw/dinput exports is NULL with ERROR_PROC_NOT_FOUND
+    /// (Wine's testGetProcAddress_Wrong for a missing name), and each is logged as faked.
+    #[test]
+    fn refused_procs_are_null_and_logged() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::refused_procs_are_null_and_logged"),
+            || {
+                let mut ctx = crate::test_util::context();
+                ctx.memory = runtime::Memory::leak_new(0x3_0000);
+                ctx.memory.null_page = false;
+                crate::kernel32::init_state(0x40_0000, 0..0);
+                let hits = || {
+                    crate::faked::snapshot()
+                        .into_iter()
+                        .filter(|(_, area, what, _)| {
+                            *area == "kernel32" && what.starts_with("GetProcAddress of DirectDrawCreate")
+                        })
+                        .map(|(_, _, _, n)| n)
+                        .sum::<u64>()
+                };
+                for (i, name) in ["DirectDrawCreate", "DirectDrawEnumerateA", "DirectInputCreateA"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    assert!(REFUSED_PROCS.contains(&name));
+                    let at = 0x2_0000 + 0x100 * i as u32;
+                    for (j, b) in name.bytes().chain([0]).enumerate() {
+                        ctx.memory.write::<u8>(at + j as u32, b);
+                    }
+                    let before = hits();
+                    super::super::set_last_error(0);
+                    assert_eq!(GetProcAddress(&mut ctx, 0, Ptr::new(at)), 0, "{name}");
+                    assert_eq!(super::super::last_error(), ERROR_PROC_NOT_FOUND);
+                    assert_eq!(hits(), before + 1, "{name} logged");
+                }
             },
         );
     }
