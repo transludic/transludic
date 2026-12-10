@@ -1363,8 +1363,10 @@ static SURFACE_DCS: std::sync::Mutex<Vec<(u32, gdi32::HDC)>> = std::sync::Mutex:
 
 /// A surface's pixels as a GDI bitmap in its own format (wined3d texture_get_dc makes a DIB
 /// section of the texture's format): 8-bit with its palette, 16-bit RGB565, else 32-bit RGBA.
+/// A DIB section, so GetDIBColorTable answers the palette (Wine's ddraw2.c test_palette_alpha).
 fn surface_bitmap(surface: &Surface, pixels: u32) -> gdi32::Bitmap {
     let mut bmp = gdi32::Bitmap::new_simple(surface.width, surface.height, pixels);
+    bmp.dib = true;
     match surface.bytes_per_pixel {
         1 => {
             bmp.bit_count = 8;

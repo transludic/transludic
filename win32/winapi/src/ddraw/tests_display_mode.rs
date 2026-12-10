@@ -196,6 +196,7 @@ fn same_size_other_format_is_wrongmode() {
 
             // DDPCAPS_8BIT | ALLOW256 | ALPHA: not on a primary.
             ctx.memory[0x3000..][..1024].fill(0);
+            ctx.memory.write::<[u8; 4]>(0x3004, [0xff, 0, 0, 0x42]); // entry 1: red
             assert_eq!(
                 IDirectDraw::CreatePalette(ctx, dd, 0x4 | 0x40 | 0x400, 0x3000, OUT, 0),
                 DD::OK
@@ -205,6 +206,21 @@ fn same_size_other_format_is_wrongmode() {
                 IDirectDrawSurface::SetPalette(ctx, p, pal),
                 DD::ERR_INVALIDSURFACETYPE
             );
+            // On a texture it's taken, and the texture's DC is a DIB section with its colours.
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory.write::<[u32; 4]>(DESC, [108, 0x7, 128, 128]); // CAPS | HEIGHT | WIDTH
+            ctx.memory.write::<u32>(DESC + 104, 0x1000); // DDSCAPS_TEXTURE
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            let tex = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirectDrawSurface::SetPalette(ctx, tex, pal), DD::OK);
+            assert_eq!(IDirectDrawSurface::GetDC(ctx, tex, OUT), DD::OK);
+            let dc = ctx.memory.read::<u32>(OUT);
+            ctx.memory.write::<u32>(0x3400, 0xdead_beef);
+            let hdc = crate::gdi32::HDC::from_raw(dc);
+            assert_eq!(crate::gdi32::GetDIBColorTable(ctx, hdc, 1, 1, 0x3400), 1);
+            // RGBQUAD: blue, green, red, reserved.
+            assert_eq!(ctx.memory.read::<[u8; 4]>(0x3400), [0, 0, 0xff, 0]);
+            assert_eq!(IDirectDrawSurface::ReleaseDC(ctx, tex, dc), DD::OK);
 
             assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 32), DD::OK);
             assert_eq!(size_of_surface(ctx, p), (640, 480));
