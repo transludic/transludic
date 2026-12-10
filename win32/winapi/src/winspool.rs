@@ -33,7 +33,6 @@ pub fn DocumentPropertiesA(
     log::warn!("DocumentPropertiesA({hPrinter:#x}): no printers");
     -1
 }
-// provenance-end
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;

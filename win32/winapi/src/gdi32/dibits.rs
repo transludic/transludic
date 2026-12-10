@@ -20,7 +20,8 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 /// The bytes of one row of a DIB `width` pixels wide at `bpp` bits, padded to 4 bytes.
 fn dib_stride(width: u32, bpp: u32) -> u32 {
     let bits = u64::from(width).saturating_mul(u64::from(bpp));
-    u32::try_from((bits.saturating_add(31) / 32).saturating_mul(4)).unwrap_or(u32::MAX)
+    // Whole 32-bit words: (bits + 31) / 32 * 4.
+    u32::try_from((bits.saturating_add(31) >> 5).saturating_mul(4)).unwrap_or(u32::MAX)
 }
 
 /// The fields of the caller's BITMAPINFOHEADER that GetDIBits reads.
@@ -116,7 +117,7 @@ fn convert(rgba: &[u8], raw: Option<&[u8]>, bpp: u32, masks: [u32; 3], out: &mut
             let [mr, mg, mb] = masks;
             let p = put_field(r, mr) | put_field(g, mg) | put_field(b, mb);
             let bytes = p.to_le_bytes();
-            out.extend_from_slice(bytes.get(..(bpp / 8) as usize).unwrap_or_default());
+            out.extend_from_slice(bytes.get(..(bpp >> 3) as usize).unwrap_or_default());
         }
     }
 }
