@@ -7541,6 +7541,8 @@ pub mod IDirect3DQuery9 {
     }
 
     /// ULONG ()
+    // Wine: dlls/d3d9/query.c d3d9_query_Release (the last release destroys the query, its
+    // issued state with it)
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DQuery9::Release");
