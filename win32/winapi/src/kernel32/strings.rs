@@ -139,7 +139,7 @@ fn cstr_result(ord: std::cmp::Ordering) -> i32 {
 /// CompareStringEx: unsupported flags are ERROR_INVALID_FLAGS, then NULL strings
 /// ERROR_INVALID_PARAMETER; the strings compare with compare_string (sort.rs).
 fn compare_string_ex(flags: u32, a: Option<&[u16]>, b: Option<&[u16]>) -> i32 {
-    if flags & !super::sort::SUPPORTED_FLAGS != 0 {
+    if super::ms_sort::invalid_flags(flags) {
         super::set_last_error(1004); // ERROR_INVALID_FLAGS
         return 0;
     }
@@ -147,7 +147,7 @@ fn compare_string_ex(flags: u32, a: Option<&[u16]>, b: Option<&[u16]>) -> i32 {
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     };
-    cstr_result(super::sort::compare(flags, a, b))
+    cstr_result(super::ms_sort::compare(flags, a, b))
 }
 
 // provenance: wine-informed dlls/kernelbase/locale.c CompareStringA
@@ -168,7 +168,7 @@ pub fn CompareStringA(
         super::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
-    if dwCmpFlags & super::sort::SORT_DIGITSASNUMBERS != 0 {
+    if super::ms_sort::invalid_flags(dwCmpFlags & super::ms_sort::SORT_DIGITSASNUMBERS) {
         super::set_last_error(1004); // ERROR_INVALID_FLAGS
         return 0;
     }
@@ -192,6 +192,7 @@ pub fn CompareStringA(
     }
     let wide = |s: &[u8]| -> Vec<u16> { s.iter().map(|&c| super::cp1252_to_unicode(c)).collect() };
     sort_for_lcid(Locale);
+    super::ms_sort::set_locale(Locale);
     compare_string_ex(dwCmpFlags, Some(&wide(&a)), Some(&wide(&b)))
 }
 
@@ -209,7 +210,8 @@ pub fn CompareStringW(
     cchCount2: i32,
 ) -> i32 {
     sort_for_lcid(Locale);
-    if dwCmpFlags & !super::sort::SUPPORTED_FLAGS != 0 {
+    super::ms_sort::set_locale(Locale);
+    if super::ms_sort::invalid_flags(dwCmpFlags) {
         super::set_last_error(1004); // ERROR_INVALID_FLAGS
         return 0;
     }
@@ -238,7 +240,7 @@ pub fn CompareStringW(
 pub fn lstrcmpiA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i32 {
     lstrcmp_a(
         ctx,
-        NORM_IGNORECASE | super::sort::LOCALE_USE_CP_ACP,
+        NORM_IGNORECASE | super::ms_sort::LOCALE_USE_CP_ACP,
         lpString1,
         lpString2,
     )
@@ -248,7 +250,7 @@ pub fn lstrcmpiA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i
 /// lstrcmpA. Wine: dlls/kernelbase/string.c lstrcmpA: as lstrcmpiA, with LOCALE_USE_CP_ACP.
 #[win32_derive::dllexport]
 pub fn lstrcmpA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> i32 {
-    lstrcmp_a(ctx, super::sort::LOCALE_USE_CP_ACP, lpString1, lpString2)
+    lstrcmp_a(ctx, super::ms_sort::LOCALE_USE_CP_ACP, lpString1, lpString2)
 }
 
 // provenance: wine-informed dlls/kernelbase/string.c lstrcmpW

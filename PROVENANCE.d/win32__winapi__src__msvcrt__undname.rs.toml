@@ -1,14 +1,12 @@
 # win32/winapi/src/msvcrt/undname.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
 path = "win32/winapi/src/msvcrt/undname.rs"
-class = "wine-port"
+class = "other-Apache-2.0-WITH-LLVM-exception"
 scope = "file"
 functions = []
-licence = "LGPL-2.1-or-later"
-upstream = ["wine-12.0-rc1 dlls/msvcrt/undname.c", "wine-12.0-rc1 dlls/msvcrt/tests/cpp.c (tests: wine-data)", "wine-12.0-rc1 dlls/ucrtbase/tests (tests: wine-data)"]
-introduced_by = ["e7e50295"]
+licence = "Apache-2.0 WITH LLVM-exception"
+upstream = ["llvm/lib/Demangle/MicrosoftDemangle.cpp", "llvm/lib/Demangle/MicrosoftDemangleNodes.cpp"]
+introduced_by = ["629e60b4"]
 found_by = "lane"
-status = "being-replaced"
-replaced_by = {branch = "crtundname-fixes", commit = "629e60b4", evidence = "deusex-web traces/cleanroom/crtundname/evidence.json, contact_note.txt (max similarity 0.056 vs Wine undname.c over 109 functions)", with = "LLVM MicrosoftDemangle port (other-Apache-2.0 WITH LLVM-exception) and a clean printer"}
-note = "tests module is wine-data (Wine's demangle tables)"
-clean_source = "LLVM MicrosoftDemangle (Apache-2.0 WITH LLVM-exception)"
-pending = "crtcxx-fixes"
+status = "replaced"
+replaced_by = {branch = "crtundname-fixes", commit = "629e60b4", evidence = "deusex-web traces/cleanroom/crtundname/evidence.json, contact_note.txt (max similarity 0.056 vs Wine undname.c over 109 functions)", merge = "0acb9281 (Theseus main, batch 20)"}
+note = "the Wine undname.c port (e7e50295, LGPL) was replaced by this LLVM MicrosoftDemangle port with a clean printer (msvcrt's format, observed under Wine 12); the tests moved to undname_tests.rs, clean (Wine 12 probe outputs). Status 'replaced' refers to the LGPL code; the file now carries the LLVM licence (issue 0825)"

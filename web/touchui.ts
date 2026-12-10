@@ -1432,8 +1432,16 @@ export class TouchControls {
   /** Typed keys, in order, each step after the last (shift, key down, key up). */
   private typing: Promise<void> = Promise.resolve();
   private typeKey(code: string, shift: boolean) {
+    // (A step that throws is logged, and the next still comes: issue 966.)
+    const run = (fn: () => void) => {
+      try {
+        fn();
+      } catch (e) {
+        console.error(`soft keyboard: ${e}`);
+      }
+    };
     const step = (fn: () => void, ms: number) =>
-      (this.typing = this.typing.then(() => new Promise((ok) => setTimeout(() => (fn(), ok()), ms))));
+      (this.typing = this.typing.then(() => new Promise((ok) => setTimeout(() => (run(fn), ok()), ms))));
     if (shift) step(() => this.sink.key("ShiftLeft", true), 0);
     step(() => this.sink.key(code, true), 10);
     step(() => this.sink.key(code, false), 20);
@@ -1455,7 +1463,9 @@ export class TouchControls {
     const id = "key" in action ? action.key : "mouse" in action ? `mouse${action.mouse}` : "";
     const before = id ? this.pendingAct.get(id) : undefined;
     const gen = this.actGen;
-    if (before) return this.chainAct(id, before.then(() => (down && gen !== this.actGen ? undefined : this.step(action, down, id))));
+    // (A step queued from before everything was let go (releaseAll) is dropped: a press would
+    // hold what was let go, a release would let go of a hold made since, issue 968.)
+    if (before) return this.chainAct(id, before.then(() => (gen !== this.actGen ? undefined : this.step(action, down, id))));
     const later = this.step(action, down, id);
     if (later) this.chainAct(id, later);
   }
@@ -1477,7 +1487,12 @@ export class TouchControls {
       const least = Math.max(MIN_PRESS_MS, this.layout.press ?? 0);
       const frame = this.pressedFrame.get(id) ?? 0;
       if (held < least || (framesShown() - frame < FRAMES && framesAwaited() && held < 2000)) {
-        return pressHeld(frame, at, least).then(() => this.apply(action, false, id));
+        // (Not once everything was let go meanwhile (releaseAll): this press was let go of
+        // then, and the button may be held again since, issue 968.)
+        const gen = this.actGen;
+        return pressHeld(frame, at, least).then(() => {
+          if (gen === this.actGen) this.apply(action, false, id);
+        });
       }
     }
     this.apply(action, down, id);
@@ -1541,7 +1556,7 @@ const SPECIAL_KEYS: Record<string, string> = {
 
 /** A character as a key on a US keyboard (KeyboardEvent.code) and whether Shift is held: the
  * program makes characters from keys and the Shift state (user32 char_for_key). */
-const UNSHIFTED = "`1234567890-=[]\;',./";
+const UNSHIFTED = "`1234567890-=[]\\;',./";
 const SHIFTED = "~!@#$%^&*()_+{}|:\"<>?";
 const CODES = ["Backquote", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Digit0",
   "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash", "Semicolon", "Quote", "Comma", "Period", "Slash"];

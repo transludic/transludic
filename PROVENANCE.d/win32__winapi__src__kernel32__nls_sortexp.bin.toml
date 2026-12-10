@@ -12,4 +12,3 @@ replaced_by = {branch = "k32cov (regeneration)"}
 note = ""
 vendored = true
 clean_source = "Microsoft's published sort weight tables (pending a download OK)"
-pending = "k32cov2-fixes"

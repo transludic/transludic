@@ -573,7 +573,7 @@ pub fn SetErrorMode(_ctx: &mut Context, uMode: u32) -> u32 {
 pub(crate) static ERROR_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// SYSTEMTIME for now, UTC or local (host::wall_clock).
-fn system_time(local: bool) -> [u16; 8] {
+pub(super) fn system_time(local: bool) -> [u16; 8] {
     let (ms, offset_min) = host::wall_clock();
     let ms = ms as i64 + if local { offset_min as i64 * 60_000 } else { 0 };
     let (secs, ms) = (ms.div_euclid(1000), ms.rem_euclid(1000) as u16);

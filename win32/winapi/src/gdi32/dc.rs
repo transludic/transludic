@@ -13,15 +13,52 @@ use crate::{
 
 pub type HDC = HANDLE;
 
+/// How many released window DCs keep naming their window (Wine's DCE cache holds a few too).
+const RELEASED_KEPT: usize = 64;
+
 impl State {
     pub fn new_memory_dc(&mut self, bitmap: Bitmap) -> HDC {
         let (hbitmap, bitmap) = self.new_bitmap_handle(bitmap);
-        let dc = DC::new(hbitmap, bitmap);
+        let mut dc = DC::new(hbitmap, bitmap);
+        dc.own_bitmap = hbitmap;
         self.dcs.add(dc)
     }
 
+    /// Free a DC new_memory_dc made, with the bitmap object it made (a surface's GetDC and
+    /// ReleaseDC pair otherwise leaves one per call). A window DC keeps naming its window.
+    // provenance: wine-informed dlls/win32u/dce.c release_dc
     pub fn release_dc(&mut self, hdc: HDC) {
-        self.dcs.remove(hdc);
+        let mut hwnd = 0;
+        if let Some(dc) = self.dcs.remove(hdc) {
+            hwnd = dc.hwnd;
+            if !dc.own_bitmap.is_null() {
+                self.objects.remove(dc.own_bitmap);
+            }
+        }
+        let raw = hdc.to_raw();
+        self.released.retain(|&(h, _)| h != raw);
+        if hwnd != 0 {
+            if self.released.len() >= RELEASED_KEPT {
+                self.released.pop_front();
+            }
+            self.released.push_back((raw, hwnd));
+        }
+    }
+
+    /// The window a DC draws to: 0 for a memory DC, the window of a window DC (also after
+    /// ReleaseDC, as Wine's), None for a handle that isn't a DC.
+    // Wine: dlls/win32u/dce.c NtUserWindowFromDC (a released DCE keeps its hwnd)
+    // provenance: wine-informed dlls/win32u/dce.c NtUserWindowFromDC
+    pub fn dc_hwnd(&self, hdc: HDC) -> Option<u32> {
+        if let Some(dc) = self.dcs.get(hdc) {
+            return Some(dc.hwnd);
+        }
+        let raw = hdc.to_raw();
+        self.released
+            .iter()
+            .rev()
+            .find(|&&(h, _)| h == raw)
+            .map(|&(_, w)| w)
     }
 }
 
@@ -49,6 +86,8 @@ pub struct DC {
     pub break_rem: i32,
     /// The window a window DC (GetDC, BeginPaint) draws into: drawing marks its pixels dirty.
     pub hwnd: u32,
+    /// The bitmap object new_memory_dc made for this DC, freed with it (release_dc).
+    pub(crate) own_bitmap: HBITMAP,
     /// The mapping mode and the window/viewport origins and extents (mapping.rs).
     pub mapping: super::Mapping,
     /// A DC of the display (CreateDC("DISPLAY"), GetDC(NULL)): OBJ_DC, not OBJ_MEMDC.
@@ -77,6 +116,7 @@ impl DC {
             break_extra: 0,
             break_rem: 0,
             hwnd: 0,
+            own_bitmap: HBITMAP::null(),
             mapping: super::Mapping::default(),
             display: false,
             miter_limit: 10.0,

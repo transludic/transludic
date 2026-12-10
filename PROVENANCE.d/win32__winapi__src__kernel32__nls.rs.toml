@@ -2,7 +2,7 @@
 path = "win32/winapi/src/kernel32/nls.rs"
 class = "wine-data"
 scope = "partial"
-functions = []
+functions = ["CASEMAP", "CTYPE"]
 licence = "LGPL-2.1-or-later"
 upstream = ["wine-12.0-rc1 nls/*.nls (the CompareString sort and case tables, the k32cov lane says)"]
 introduced_by = []
@@ -10,4 +10,3 @@ found_by = "lane"
 status = "tainted"
 replaced_by = {}
 note = ""
-pending = "k32cov-fixes"
