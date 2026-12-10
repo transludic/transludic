@@ -127,13 +127,12 @@ pub(crate) fn field(pixel: u32, mask: u32) -> u8 {
     // get_field: shift by shift - (8 - len), so the field's top 8 bits land in the low byte (a
     // wider field drops its low bits, a narrower one moves up); field_masks[len] keeps those
     // 8 (or len) bits; the top bits are then repeated below.
-    let s = i64::from(shift) - (8 - i64::from(len));
-    let v = if s < 0 {
-        pixel.checked_shl(u32::try_from(-s).unwrap_or(32)).unwrap_or(0)
-    } else {
-        pixel.checked_shr(u32::try_from(s).unwrap_or(32)).unwrap_or(0)
+    // (shift + len <= 32, so shift + len - 8 is in -8..=24.)
+    let v = match (shift.saturating_add(len)).checked_sub(8) {
+        Some(down) => pixel.checked_shr(down).unwrap_or(0),
+        None => pixel.checked_shl(8u32.saturating_sub(shift.saturating_add(len))).unwrap_or(0),
     };
-    let keep = if len >= 8 { 0xff } else { 0xffu32.checked_shl(8 - len).unwrap_or(0) & 0xff };
+    let keep = if len >= 8 { 0xff } else { 0xffu32.checked_shl(8u32.saturating_sub(len)).unwrap_or(0) & 0xff };
     let v = v & keep;
     (v | v.checked_shr(len).unwrap_or(0)) as u8
 }
