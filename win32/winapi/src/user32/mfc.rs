@@ -54,15 +54,6 @@ pub fn EndDeferWindowPos(_ctx: &mut Context, hWinPosInfo: u32) -> bool {
     hWinPosInfo != 0
 }
 
-/// Wine: dlls/user32/menu.c GetMenuCheckMarkDimensions: MAKELONG(SM_CXMENUCHECK,
-/// SM_CYMENUCHECK).
-#[win32_derive::dllexport]
-pub fn GetMenuCheckMarkDimensions(ctx: &mut Context) -> u32 {
-    let cx = super::GetSystemMetrics(ctx, 71) as u32 & 0xffff;
-    let cy = super::GetSystemMetrics(ctx, 72) as u32 & 0xffff;
-    cx | cy.wrapping_shl(16)
-}
-
 /// Dialogs here have no controls: no next tab item (faked: NULL).
 #[win32_derive::dllexport]
 pub fn GetNextDlgTabItem(_ctx: &mut Context, _hDlg: HWND, _hCtl: HWND, _bPrevious: bool) -> HWND {

@@ -1,0 +1,701 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"C:\\windows\\system32\\msvcr71.dll" at 7AEF0000: builtin
+export __p__daylight: yes
+export __p__timezone: yes
+export __p__dstbias: yes
+export __p__tzname: yes
+export __daylight: no
+export __dstbias: no
+export _tzset: yes
+export localtime: yes
+export _localtime64: yes
+export _localtime32_s: no
+export _localtime64_s: no
+export gmtime: yes
+export _gmtime32: no
+export _gmtime64: yes
+export _gmtime32_s: no
+export _gmtime64_s: no
+export mktime: yes
+export _mktime64: yes
+export _mkgmtime: no
+export _mkgmtime32: no
+export _mkgmtime64: no
+export ctime: yes
+export _ctime32_s: no
+export _ctime64_s: no
+export _strdate: yes
+export _strtime: yes
+export _strdate_s: no
+export _strtime_s: no
+export wcsftime: yes
+export strftime: yes
+export _daylight: yes
+export _timezone: yes
+export _dstbias: yes
+export _tzname: yes
+initial: daylight=1 timezone=28800 dstbias=-3600 tzname="PST"(3) "PDT"(3)
+accessors: daylight 1 timezone 1 dstbias 1 tzname 1
+TZ=xxx+1yyy: daylight=121 timezone=3600 dstbias=12345 tzname="xx"(2) "yy"(2)
+TZ=xxx+1:3:5zzz: daylight=122 timezone=3785 dstbias=12345 tzname="xx"(2) "zz"(2)
+TZ=PST8PDT: daylight=80 timezone=28800 dstbias=12345 tzname="PS"(2) "PD"(2)
+TZ=EST5: daylight=0 timezone=18000 dstbias=12345 tzname="ES"(2) ""(0)
+TZ=GMT0: daylight=0 timezone=0 dstbias=12345 tzname="GM"(2) ""(0)
+TZ=ABCD+05DEFG: daylight=68 timezone=0 dstbias=12345 tzname="AB"(2) "D+"(2)
+TZ=XY-1:30:15QRS: daylight=81 timezone=5415 dstbias=12345 tzname="XY"(2) "QR"(2)
+TZ=CET-1CEST: daylight=67 timezone=-3600 dstbias=12345 tzname="CE"(2) "CE"(2)
+TZ=UTC: daylight=0 timezone=0 dstbias=12345 tzname="UT"(2) ""(0)
+TZ=X: daylight=67 timezone=-3600 dstbias=12345 tzname="X"(1) "CE"(2)
+TZ=XY: daylight=0 timezone=0 dstbias=12345 tzname="XY"(2) ""(0)
+TZ=ABC: daylight=0 timezone=0 dstbias=12345 tzname="AB"(2) ""(0)
+TZ=ABC+: daylight=0 timezone=0 dstbias=12345 tzname="AB"(2) ""(0)
+TZ=ABC-0:59: daylight=0 timezone=-3540 dstbias=12345 tzname="AB"(2) ""(0)
+TZ=ABC+25DEF: daylight=68 timezone=90000 dstbias=12345 tzname="AB"(2) "DE"(2)
+TZ=ABC 5DEF: daylight=68 timezone=18000 dstbias=12345 tzname="AB"(2) "DE"(2)
+TZ=ABC5:99:99D: daylight=68 timezone=24039 dstbias=12345 tzname="AB"(2) "D"(1)
+TZ=ABC-12:30:45LONGNAME: daylight=76 timezone=-45045 dstbias=12345 tzname="AB"(2) "LO"(2)
+TZ=abc+3a: daylight=97 timezone=10800 dstbias=12345 tzname="ab"(2) "a"(1)
+TZ=ABC+3éxy: daylight=-23 timezone=10800 dstbias=12345 tzname="AB"(2) "éx"(2)
+TZ empty: dstbias touched 1
+TZ removed: dstbias touched 1
+tzname[0] buffer kept across _tzset 1
+PST8PDT: daylight=80 timezone=28800 dstbias=-3600 tzname="PS"(2) "PD"(2)
+PST8PDT localtime(0): 69 11 31 16 0 0 wday=3 yday=364 isdst=0
+PST8PDT localtime(15638400): 70 5 30 17 0 0 wday=2 yday=180 isdst=1
+PST8PDT localtime(1120219200): 105 6 1 5 0 0 wday=5 yday=181 isdst=1
+PST8PDT localtime(1143961200): 106 3 1 23 0 0 wday=6 yday=90 isdst=0
+PST8PDT localtime(1143968400): 106 3 2 1 0 0 wday=0 yday=91 isdst=0
+PST8PDT localtime(1162101600): 106 9 28 23 0 0 wday=6 yday=300 isdst=1
+PST8PDT localtime(1162108800): 106 9 29 1 0 0 wday=0 yday=301 isdst=1
+PST8PDT localtime(1173596400): 107 2 10 23 0 0 wday=6 yday=68 isdst=0
+PST8PDT localtime(1173603600): 107 2 11 1 0 0 wday=0 yday=69 isdst=0
+PST8PDT localtime(1194152400): 107 10 3 22 0 0 wday=6 yday=306 isdst=1
+PST8PDT localtime(1194163200): 107 10 4 1 0 0 wday=0 yday=307 isdst=1
+PST8PDT localtime(1700000000): 123 10 14 14 13 20 wday=2 yday=317 isdst=0
+PST8PDT localtime(2147483647): 138 0 18 19 14 7 wday=1 yday=17 isdst=0
+PST8PDT localtime(1143971999): 106 3 2 1 59 59 wday=0 yday=91 isdst=0
+PST8PDT localtime(1143972000): 106 3 2 3 0 0 wday=0 yday=91 isdst=1
+PST8PDT localtime(1162112399): 106 9 29 1 59 59 wday=0 yday=301 isdst=1
+PST8PDT localtime(1162112400): 106 9 29 1 0 0 wday=0 yday=301 isdst=0
+PST8PDT localtime(1162115999): 106 9 29 1 59 59 wday=0 yday=301 isdst=0
+PST8PDT localtime(1162116000): 106 9 29 2 0 0 wday=0 yday=301 isdst=0
+PST8PDT localtime(324648000): 80 3 15 5 0 0 wday=2 yday=105 isdst=1
+PST8PDT localtime(325677599): 80 3 27 2 59 59 wday=0 yday=117 isdst=1
+PST8PDT localtime(325677600): 80 3 27 3 0 0 wday=0 yday=117 isdst=1
+PST8PDT localtime(513950400): 86 3 15 5 0 0 wday=2 yday=104 isdst=1
+PST8PDT localtime(545486400): 87 3 15 5 0 0 wday=3 yday=104 isdst=1
+PST8PDT localtime(341398799): 80 9 26 1 59 59 wday=0 yday=299 isdst=1
+PST8PDT localtime(341398800): 80 9 26 1 0 0 wday=0 yday=299 isdst=0
+EST5EDT: daylight=69 timezone=18000 dstbias=-3600 tzname="ES"(2) "ED"(2)
+EST5EDT localtime(0): 69 11 31 19 0 0 wday=3 yday=364 isdst=0
+EST5EDT localtime(15638400): 70 5 30 20 0 0 wday=2 yday=180 isdst=1
+EST5EDT localtime(1120219200): 105 6 1 8 0 0 wday=5 yday=181 isdst=1
+EST5EDT localtime(1143961200): 106 3 2 3 0 0 wday=0 yday=91 isdst=1
+EST5EDT localtime(1143968400): 106 3 2 5 0 0 wday=0 yday=91 isdst=1
+EST5EDT localtime(1162101600): 106 9 29 1 0 0 wday=0 yday=301 isdst=0
+EST5EDT localtime(1162108800): 106 9 29 3 0 0 wday=0 yday=301 isdst=0
+EST5EDT localtime(1173596400): 107 2 11 3 0 0 wday=0 yday=69 isdst=1
+EST5EDT localtime(1173603600): 107 2 11 5 0 0 wday=0 yday=69 isdst=1
+EST5EDT localtime(1194152400): 107 10 4 1 0 0 wday=0 yday=307 isdst=1
+EST5EDT localtime(1194163200): 107 10 4 3 0 0 wday=0 yday=307 isdst=0
+EST5EDT localtime(1700000000): 123 10 14 17 13 20 wday=2 yday=317 isdst=0
+EST5EDT localtime(2147483647): 138 0 18 22 14 7 wday=1 yday=17 isdst=0
+EST5EDT localtime(1143971999): 106 3 2 5 59 59 wday=0 yday=91 isdst=1
+EST5EDT localtime(1143972000): 106 3 2 6 0 0 wday=0 yday=91 isdst=1
+EST5EDT localtime(1162112399): 106 9 29 3 59 59 wday=0 yday=301 isdst=0
+EST5EDT localtime(1162112400): 106 9 29 4 0 0 wday=0 yday=301 isdst=0
+EST5EDT localtime(1162115999): 106 9 29 4 59 59 wday=0 yday=301 isdst=0
+EST5EDT localtime(1162116000): 106 9 29 5 0 0 wday=0 yday=301 isdst=0
+EST5EDT localtime(324648000): 80 3 15 8 0 0 wday=2 yday=105 isdst=1
+EST5EDT localtime(325677599): 80 3 27 5 59 59 wday=0 yday=117 isdst=1
+EST5EDT localtime(325677600): 80 3 27 6 0 0 wday=0 yday=117 isdst=1
+EST5EDT localtime(513950400): 86 3 15 8 0 0 wday=2 yday=104 isdst=1
+EST5EDT localtime(545486400): 87 3 15 8 0 0 wday=3 yday=104 isdst=1
+EST5EDT localtime(341398799): 80 9 26 3 59 59 wday=0 yday=299 isdst=0
+EST5EDT localtime(341398800): 80 9 26 4 0 0 wday=0 yday=299 isdst=0
+EST5: daylight=0 timezone=18000 dstbias=-3600 tzname="ES"(2) ""(0)
+EST5 localtime(0): 69 11 31 19 0 0 wday=3 yday=364 isdst=0
+EST5 localtime(15638400): 70 5 30 19 0 0 wday=2 yday=180 isdst=0
+EST5 localtime(1120219200): 105 6 1 7 0 0 wday=5 yday=181 isdst=0
+EST5 localtime(1143961200): 106 3 2 2 0 0 wday=0 yday=91 isdst=0
+EST5 localtime(1143968400): 106 3 2 4 0 0 wday=0 yday=91 isdst=0
+EST5 localtime(1162101600): 106 9 29 1 0 0 wday=0 yday=301 isdst=0
+EST5 localtime(1162108800): 106 9 29 3 0 0 wday=0 yday=301 isdst=0
+EST5 localtime(1173596400): 107 2 11 2 0 0 wday=0 yday=69 isdst=0
+EST5 localtime(1173603600): 107 2 11 4 0 0 wday=0 yday=69 isdst=0
+EST5 localtime(1194152400): 107 10 4 0 0 0 wday=0 yday=307 isdst=0
+EST5 localtime(1194163200): 107 10 4 3 0 0 wday=0 yday=307 isdst=0
+EST5 localtime(1700000000): 123 10 14 17 13 20 wday=2 yday=317 isdst=0
+EST5 localtime(2147483647): 138 0 18 22 14 7 wday=1 yday=17 isdst=0
+EST5 localtime(1143971999): 106 3 2 4 59 59 wday=0 yday=91 isdst=0
+EST5 localtime(1143972000): 106 3 2 5 0 0 wday=0 yday=91 isdst=0
+EST5 localtime(1162112399): 106 9 29 3 59 59 wday=0 yday=301 isdst=0
+EST5 localtime(1162112400): 106 9 29 4 0 0 wday=0 yday=301 isdst=0
+EST5 localtime(1162115999): 106 9 29 4 59 59 wday=0 yday=301 isdst=0
+EST5 localtime(1162116000): 106 9 29 5 0 0 wday=0 yday=301 isdst=0
+EST5 localtime(324648000): 80 3 15 7 0 0 wday=2 yday=105 isdst=0
+EST5 localtime(325677599): 80 3 27 4 59 59 wday=0 yday=117 isdst=0
+EST5 localtime(325677600): 80 3 27 5 0 0 wday=0 yday=117 isdst=0
+EST5 localtime(513950400): 86 3 15 7 0 0 wday=2 yday=104 isdst=0
+EST5 localtime(545486400): 87 3 15 7 0 0 wday=3 yday=104 isdst=0
+EST5 localtime(341398799): 80 9 26 3 59 59 wday=0 yday=299 isdst=0
+EST5 localtime(341398800): 80 9 26 4 0 0 wday=0 yday=299 isdst=0
+xxx+1yyy: daylight=121 timezone=3600 dstbias=-3600 tzname="xx"(2) "yy"(2)
+xxx+1yyy localtime(0): 69 11 31 23 0 0 wday=3 yday=364 isdst=0
+xxx+1yyy localtime(15638400): 70 6 1 0 0 0 wday=3 yday=181 isdst=1
+xxx+1yyy localtime(1120219200): 105 6 1 12 0 0 wday=5 yday=181 isdst=1
+xxx+1yyy localtime(1143961200): 106 3 2 7 0 0 wday=0 yday=91 isdst=1
+xxx+1yyy localtime(1143968400): 106 3 2 9 0 0 wday=0 yday=91 isdst=1
+xxx+1yyy localtime(1162101600): 106 9 29 5 0 0 wday=0 yday=301 isdst=0
+xxx+1yyy localtime(1162108800): 106 9 29 7 0 0 wday=0 yday=301 isdst=0
+xxx+1yyy localtime(1173596400): 107 2 11 7 0 0 wday=0 yday=69 isdst=1
+xxx+1yyy localtime(1173603600): 107 2 11 9 0 0 wday=0 yday=69 isdst=1
+xxx+1yyy localtime(1194152400): 107 10 4 4 0 0 wday=0 yday=307 isdst=0
+xxx+1yyy localtime(1194163200): 107 10 4 7 0 0 wday=0 yday=307 isdst=0
+xxx+1yyy localtime(1700000000): 123 10 14 21 13 20 wday=2 yday=317 isdst=0
+xxx+1yyy localtime(2147483647): 138 0 19 2 14 7 wday=2 yday=18 isdst=0
+xxx+1yyy localtime(1143971999): 106 3 2 9 59 59 wday=0 yday=91 isdst=1
+xxx+1yyy localtime(1143972000): 106 3 2 10 0 0 wday=0 yday=91 isdst=1
+xxx+1yyy localtime(1162112399): 106 9 29 7 59 59 wday=0 yday=301 isdst=0
+xxx+1yyy localtime(1162112400): 106 9 29 8 0 0 wday=0 yday=301 isdst=0
+xxx+1yyy localtime(1162115999): 106 9 29 8 59 59 wday=0 yday=301 isdst=0
+xxx+1yyy localtime(1162116000): 106 9 29 9 0 0 wday=0 yday=301 isdst=0
+xxx+1yyy localtime(324648000): 80 3 15 12 0 0 wday=2 yday=105 isdst=1
+xxx+1yyy localtime(325677599): 80 3 27 9 59 59 wday=0 yday=117 isdst=1
+xxx+1yyy localtime(325677600): 80 3 27 10 0 0 wday=0 yday=117 isdst=1
+xxx+1yyy localtime(513950400): 86 3 15 12 0 0 wday=2 yday=104 isdst=1
+xxx+1yyy localtime(545486400): 87 3 15 12 0 0 wday=3 yday=104 isdst=1
+xxx+1yyy localtime(341398799): 80 9 26 7 59 59 wday=0 yday=299 isdst=0
+xxx+1yyy localtime(341398800): 80 9 26 8 0 0 wday=0 yday=299 isdst=0
+CET-1CEST: daylight=67 timezone=-3600 dstbias=-3600 tzname="CE"(2) "CE"(2)
+CET-1CEST localtime(0): 70 0 1 1 0 0 wday=4 yday=0 isdst=0
+CET-1CEST localtime(15638400): 70 6 1 2 0 0 wday=3 yday=181 isdst=1
+CET-1CEST localtime(1120219200): 105 6 1 14 0 0 wday=5 yday=181 isdst=1
+CET-1CEST localtime(1143961200): 106 3 2 9 0 0 wday=0 yday=91 isdst=1
+CET-1CEST localtime(1143968400): 106 3 2 11 0 0 wday=0 yday=91 isdst=1
+CET-1CEST localtime(1162101600): 106 9 29 7 0 0 wday=0 yday=301 isdst=0
+CET-1CEST localtime(1162108800): 106 9 29 9 0 0 wday=0 yday=301 isdst=0
+CET-1CEST localtime(1173596400): 107 2 11 9 0 0 wday=0 yday=69 isdst=1
+CET-1CEST localtime(1173603600): 107 2 11 11 0 0 wday=0 yday=69 isdst=1
+CET-1CEST localtime(1194152400): 107 10 4 6 0 0 wday=0 yday=307 isdst=0
+CET-1CEST localtime(1194163200): 107 10 4 9 0 0 wday=0 yday=307 isdst=0
+CET-1CEST localtime(1700000000): 123 10 14 23 13 20 wday=2 yday=317 isdst=0
+CET-1CEST localtime(2147483647): 138 0 19 4 14 7 wday=2 yday=18 isdst=0
+CET-1CEST localtime(1143971999): 106 3 2 11 59 59 wday=0 yday=91 isdst=1
+CET-1CEST localtime(1143972000): 106 3 2 12 0 0 wday=0 yday=91 isdst=1
+CET-1CEST localtime(1162112399): 106 9 29 9 59 59 wday=0 yday=301 isdst=0
+CET-1CEST localtime(1162112400): 106 9 29 10 0 0 wday=0 yday=301 isdst=0
+CET-1CEST localtime(1162115999): 106 9 29 10 59 59 wday=0 yday=301 isdst=0
+CET-1CEST localtime(1162116000): 106 9 29 11 0 0 wday=0 yday=301 isdst=0
+CET-1CEST localtime(324648000): 80 3 15 14 0 0 wday=2 yday=105 isdst=1
+CET-1CEST localtime(325677599): 80 3 27 11 59 59 wday=0 yday=117 isdst=1
+CET-1CEST localtime(325677600): 80 3 27 12 0 0 wday=0 yday=117 isdst=1
+CET-1CEST localtime(513950400): 86 3 15 14 0 0 wday=2 yday=104 isdst=1
+CET-1CEST localtime(545486400): 87 3 15 14 0 0 wday=3 yday=104 isdst=1
+CET-1CEST localtime(341398799): 80 9 26 9 59 59 wday=0 yday=299 isdst=0
+CET-1CEST localtime(341398800): 80 9 26 10 0 0 wday=0 yday=299 isdst=0
+GMT0BST: daylight=66 timezone=0 dstbias=-3600 tzname="GM"(2) "BS"(2)
+GMT0BST localtime(0): 70 0 1 0 0 0 wday=4 yday=0 isdst=0
+GMT0BST localtime(15638400): 70 6 1 1 0 0 wday=3 yday=181 isdst=1
+GMT0BST localtime(1120219200): 105 6 1 13 0 0 wday=5 yday=181 isdst=1
+GMT0BST localtime(1143961200): 106 3 2 8 0 0 wday=0 yday=91 isdst=1
+GMT0BST localtime(1143968400): 106 3 2 10 0 0 wday=0 yday=91 isdst=1
+GMT0BST localtime(1162101600): 106 9 29 6 0 0 wday=0 yday=301 isdst=0
+GMT0BST localtime(1162108800): 106 9 29 8 0 0 wday=0 yday=301 isdst=0
+GMT0BST localtime(1173596400): 107 2 11 8 0 0 wday=0 yday=69 isdst=1
+GMT0BST localtime(1173603600): 107 2 11 10 0 0 wday=0 yday=69 isdst=1
+GMT0BST localtime(1194152400): 107 10 4 5 0 0 wday=0 yday=307 isdst=0
+GMT0BST localtime(1194163200): 107 10 4 8 0 0 wday=0 yday=307 isdst=0
+GMT0BST localtime(1700000000): 123 10 14 22 13 20 wday=2 yday=317 isdst=0
+GMT0BST localtime(2147483647): 138 0 19 3 14 7 wday=2 yday=18 isdst=0
+GMT0BST localtime(1143971999): 106 3 2 10 59 59 wday=0 yday=91 isdst=1
+GMT0BST localtime(1143972000): 106 3 2 11 0 0 wday=0 yday=91 isdst=1
+GMT0BST localtime(1162112399): 106 9 29 8 59 59 wday=0 yday=301 isdst=0
+GMT0BST localtime(1162112400): 106 9 29 9 0 0 wday=0 yday=301 isdst=0
+GMT0BST localtime(1162115999): 106 9 29 9 59 59 wday=0 yday=301 isdst=0
+GMT0BST localtime(1162116000): 106 9 29 10 0 0 wday=0 yday=301 isdst=0
+GMT0BST localtime(324648000): 80 3 15 13 0 0 wday=2 yday=105 isdst=1
+GMT0BST localtime(325677599): 80 3 27 10 59 59 wday=0 yday=117 isdst=1
+GMT0BST localtime(325677600): 80 3 27 11 0 0 wday=0 yday=117 isdst=1
+GMT0BST localtime(513950400): 86 3 15 13 0 0 wday=2 yday=104 isdst=1
+GMT0BST localtime(545486400): 87 3 15 13 0 0 wday=3 yday=104 isdst=1
+GMT0BST localtime(341398799): 80 9 26 8 59 59 wday=0 yday=299 isdst=0
+GMT0BST localtime(341398800): 80 9 26 9 0 0 wday=0 yday=299 isdst=0
+EST5EDT dstbias -1800 localtime(2005-07-01 12:00): 105 6 1 7 30 0 wday=5 yday=181 isdst=1
+EST5EDT dstbias -1800 mktime(2005-07-01 12:00, isdst -1)=1120235400
+PST8PDT mktime(105-6-1 12:0:0 isdst -1)=1120244400 errno=0
+PST8PDT mktime(105-6-1 12:0:0 isdst -1): 105 6 1 12 0 0 wday=5 yday=181 isdst=1
+PST8PDT mktime(105-6-1 12:0:0 isdst -1) _mktime64=1120244400 errno=0
+PST8PDT mktime(105-6-1 12:0:0 isdst 0)=1120248000 errno=0
+PST8PDT mktime(105-6-1 12:0:0 isdst 0): 105 6 1 13 0 0 wday=5 yday=181 isdst=1
+PST8PDT mktime(105-6-1 12:0:0 isdst 0) _mktime64=1120248000 errno=0
+PST8PDT mktime(105-6-1 12:0:0 isdst 1)=1120244400 errno=0
+PST8PDT mktime(105-6-1 12:0:0 isdst 1): 105 6 1 12 0 0 wday=5 yday=181 isdst=1
+PST8PDT mktime(105-6-1 12:0:0 isdst 1) _mktime64=1120244400 errno=0
+PST8PDT mktime(105-0-1 12:0:0 isdst -1)=1104609600 errno=0
+PST8PDT mktime(105-0-1 12:0:0 isdst -1): 105 0 1 12 0 0 wday=6 yday=0 isdst=0
+PST8PDT mktime(105-0-1 12:0:0 isdst -1) _mktime64=1104609600 errno=0
+PST8PDT mktime(105-0-1 12:0:0 isdst 1)=1104606000 errno=0
+PST8PDT mktime(105-0-1 12:0:0 isdst 1): 105 0 1 11 0 0 wday=6 yday=0 isdst=0
+PST8PDT mktime(105-0-1 12:0:0 isdst 1) _mktime64=1104606000 errno=0
+PST8PDT mktime(105-0-1 12:0:0 isdst 0)=1104609600 errno=0
+PST8PDT mktime(105-0-1 12:0:0 isdst 0): 105 0 1 12 0 0 wday=6 yday=0 isdst=0
+PST8PDT mktime(105-0-1 12:0:0 isdst 0) _mktime64=1104609600 errno=0
+PST8PDT mktime(107-2-11 2:30:0 isdst -1)=1173605400 errno=0
+PST8PDT mktime(107-2-11 2:30:0 isdst -1): 107 2 11 1 30 0 wday=0 yday=69 isdst=0
+PST8PDT mktime(107-2-11 2:30:0 isdst -1) _mktime64=1173605400 errno=0
+PST8PDT mktime(107-10-4 1:30:0 isdst -1)=1194168600 errno=0
+PST8PDT mktime(107-10-4 1:30:0 isdst -1): 107 10 4 1 30 0 wday=0 yday=307 isdst=0
+PST8PDT mktime(107-10-4 1:30:0 isdst -1) _mktime64=1194168600 errno=0
+PST8PDT mktime(107-10-4 1:30:0 isdst 0)=1194168600 errno=0
+PST8PDT mktime(107-10-4 1:30:0 isdst 0): 107 10 4 1 30 0 wday=0 yday=307 isdst=0
+PST8PDT mktime(107-10-4 1:30:0 isdst 0) _mktime64=1194168600 errno=0
+PST8PDT mktime(107-10-4 1:30:0 isdst 1)=1194165000 errno=0
+PST8PDT mktime(107-10-4 1:30:0 isdst 1): 107 10 4 1 30 0 wday=0 yday=307 isdst=1
+PST8PDT mktime(107-10-4 1:30:0 isdst 1) _mktime64=1194165000 errno=0
+PST8PDT mktime(106-3-2 2:30:0 isdst -1)=1143970200 errno=0
+PST8PDT mktime(106-3-2 2:30:0 isdst -1): 106 3 2 1 30 0 wday=0 yday=91 isdst=0
+PST8PDT mktime(106-3-2 2:30:0 isdst -1) _mktime64=1143970200 errno=0
+PST8PDT mktime(106-9-29 1:30:0 isdst -1)=1162114200 errno=0
+PST8PDT mktime(106-9-29 1:30:0 isdst -1): 106 9 29 1 30 0 wday=0 yday=301 isdst=0
+PST8PDT mktime(106-9-29 1:30:0 isdst -1) _mktime64=1162114200 errno=0
+PST8PDT mktime(105-13-1 0:0:0 isdst -1)=1138780800 errno=0
+PST8PDT mktime(105-13-1 0:0:0 isdst -1): 106 1 1 0 0 0 wday=3 yday=31 isdst=0
+PST8PDT mktime(105-13-1 0:0:0 isdst -1) _mktime64=1138780800 errno=0
+PST8PDT mktime(105--1-1 0:0:0 isdst -1)=1101888000 errno=0
+PST8PDT mktime(105--1-1 0:0:0 isdst -1): 104 11 1 0 0 0 wday=3 yday=335 isdst=0
+PST8PDT mktime(105--1-1 0:0:0 isdst -1) _mktime64=1101888000 errno=0
+PST8PDT mktime(105-0-0 0:0:0 isdst 0)=1104480000 errno=0
+PST8PDT mktime(105-0-0 0:0:0 isdst 0): 104 11 31 0 0 0 wday=5 yday=365 isdst=0
+PST8PDT mktime(105-0-0 0:0:0 isdst 0) _mktime64=1104480000 errno=0
+PST8PDT mktime(105-0-1 0:0:-1 isdst 0)=1104566399 errno=0
+PST8PDT mktime(105-0-1 0:0:-1 isdst 0): 104 11 31 23 59 59 wday=5 yday=365 isdst=0
+PST8PDT mktime(105-0-1 0:0:-1 isdst 0) _mktime64=1104566399 errno=0
+PST8PDT mktime(105-0-1 25:61:61 isdst 0)=1104660121 errno=0
+PST8PDT mktime(105-0-1 25:61:61 isdst 0): 105 0 2 2 2 1 wday=0 yday=1 isdst=0
+PST8PDT mktime(105-0-1 25:61:61 isdst 0) _mktime64=1104660121 errno=0
+PST8PDT mktime(105-0-32 0:0:0 isdst 0)=1107244800 errno=0
+PST8PDT mktime(105-0-32 0:0:0 isdst 0): 105 1 1 0 0 0 wday=2 yday=31 isdst=0
+PST8PDT mktime(105-0-32 0:0:0 isdst 0) _mktime64=1107244800 errno=0
+PST8PDT mktime(105-1-29 0:0:0 isdst 0)=1109664000 errno=0
+PST8PDT mktime(105-1-29 0:0:0 isdst 0): 105 2 1 0 0 0 wday=2 yday=59 isdst=0
+PST8PDT mktime(105-1-29 0:0:0 isdst 0) _mktime64=1109664000 errno=0
+PST8PDT mktime(104-1-29 0:0:0 isdst 0)=1078041600 errno=0
+PST8PDT mktime(104-1-29 0:0:0 isdst 0): 104 1 29 0 0 0 wday=0 yday=59 isdst=0
+PST8PDT mktime(104-1-29 0:0:0 isdst 0) _mktime64=1078041600 errno=0
+PST8PDT mktime(105-0--40 0:0:0 isdst 0)=1101024000 errno=0
+PST8PDT mktime(105-0--40 0:0:0 isdst 0): 104 10 21 0 0 0 wday=0 yday=325 isdst=0
+PST8PDT mktime(105-0--40 0:0:0 isdst 0) _mktime64=1101024000 errno=0
+PST8PDT mktime(70-0-1 0:0:0 isdst 0)=28800 errno=0
+PST8PDT mktime(70-0-1 0:0:0 isdst 0): 70 0 1 0 0 0 wday=4 yday=0 isdst=0
+PST8PDT mktime(70-0-1 0:0:0 isdst 0) _mktime64=28800 errno=0
+PST8PDT mktime(69-11-31 23:0:0 isdst 0)=-1 errno=22
+PST8PDT mktime(69-11-31 23:0:0 isdst 0): 69 11 31 23 0 0 wday=9 yday=999 isdst=0
+PST8PDT mktime(69-11-31 23:0:0 isdst 0) _mktime64=-1 errno=22
+PST8PDT mktime(69-11-31 16:0:0 isdst 0)=-1 errno=22
+PST8PDT mktime(69-11-31 16:0:0 isdst 0): 69 11 31 16 0 0 wday=9 yday=999 isdst=0
+PST8PDT mktime(69-11-31 16:0:0 isdst 0) _mktime64=-1 errno=22
+PST8PDT mktime(69-0-1 0:0:0 isdst 0)=-1 errno=22
+PST8PDT mktime(69-0-1 0:0:0 isdst 0): 69 0 1 0 0 0 wday=9 yday=999 isdst=0
+PST8PDT mktime(69-0-1 0:0:0 isdst 0) _mktime64=-1 errno=22
+PST8PDT mktime(138-0-19 3:14:7 isdst 0)=-1 errno=0
+PST8PDT mktime(138-0-19 3:14:7 isdst 0): 138 0 19 3 14 7 wday=2 yday=18 isdst=0
+PST8PDT mktime(138-0-19 3:14:7 isdst 0) _mktime64=2147512447 errno=0
+PST8PDT mktime(138-0-19 3:14:8 isdst 0)=-1 errno=0
+PST8PDT mktime(138-0-19 3:14:8 isdst 0): 138 0 19 3 14 8 wday=2 yday=18 isdst=0
+PST8PDT mktime(138-0-19 3:14:8 isdst 0) _mktime64=2147512448 errno=0
+PST8PDT mktime(200-0-1 0:0:0 isdst 0)=-1 errno=0
+PST8PDT mktime(200-0-1 0:0:0 isdst 0): 200 0 1 0 0 0 wday=5 yday=0 isdst=0
+PST8PDT mktime(200-0-1 0:0:0 isdst 0) _mktime64=4102473600 errno=0
+PST8PDT mktime(1100-11-31 23:59:59 isdst 0)=-1 errno=0
+PST8PDT mktime(1100-11-31 23:59:59 isdst 0): 1100 11 31 23 59 59 wday=3 yday=364 isdst=0
+PST8PDT mktime(1100-11-31 23:59:59 isdst 0) _mktime64=32535244799 errno=0
+PST8PDT mktime(1101-0-1 0:0:0 isdst 0)=-1 errno=22
+PST8PDT mktime(1101-0-1 0:0:0 isdst 0): 1101 0 1 0 0 0 wday=9 yday=999 isdst=0
+PST8PDT mktime(1101-0-1 0:0:0 isdst 0) _mktime64=-1 errno=22
+PST8PDT mktime(70-24-1 0:0:0 isdst 0)=63100800 errno=0
+PST8PDT mktime(70-24-1 0:0:0 isdst 0): 72 0 1 0 0 0 wday=6 yday=0 isdst=0
+PST8PDT mktime(70-24-1 0:0:0 isdst 0) _mktime64=63100800 errno=0
+PST8PDT mktime(105-0-1 0:0:0 isdst 5)=1104562800 errno=0
+PST8PDT mktime(105-0-1 0:0:0 isdst 5): 104 11 31 23 0 0 wday=5 yday=365 isdst=0
+PST8PDT mktime(105-0-1 0:0:0 isdst 5) _mktime64=1104562800 errno=0
+PST8PDT mktime(106-3-2 1:59:59 isdst -1)=1143971999 errno=0
+PST8PDT mktime(106-3-2 1:59:59 isdst -1): 106 3 2 1 59 59 wday=0 yday=91 isdst=0
+PST8PDT mktime(106-3-2 1:59:59 isdst -1) _mktime64=1143971999 errno=0
+PST8PDT mktime(106-3-2 2:0:0 isdst -1)=1143968400 errno=0
+PST8PDT mktime(106-3-2 2:0:0 isdst -1): 106 3 2 1 0 0 wday=0 yday=91 isdst=0
+PST8PDT mktime(106-3-2 2:0:0 isdst -1) _mktime64=1143968400 errno=0
+PST8PDT mktime(106-3-2 3:0:0 isdst -1)=1143972000 errno=0
+PST8PDT mktime(106-3-2 3:0:0 isdst -1): 106 3 2 3 0 0 wday=0 yday=91 isdst=1
+PST8PDT mktime(106-3-2 3:0:0 isdst -1) _mktime64=1143972000 errno=0
+PST8PDT mktime(106-9-29 0:59:59 isdst -1)=1162108799 errno=0
+PST8PDT mktime(106-9-29 0:59:59 isdst -1): 106 9 29 0 59 59 wday=0 yday=301 isdst=1
+PST8PDT mktime(106-9-29 0:59:59 isdst -1) _mktime64=1162108799 errno=0
+PST8PDT mktime(106-9-29 1:0:0 isdst -1)=1162112400 errno=0
+PST8PDT mktime(106-9-29 1:0:0 isdst -1): 106 9 29 1 0 0 wday=0 yday=301 isdst=0
+PST8PDT mktime(106-9-29 1:0:0 isdst -1) _mktime64=1162112400 errno=0
+PST8PDT mktime(106-9-29 1:59:59 isdst -1)=1162115999 errno=0
+PST8PDT mktime(106-9-29 1:59:59 isdst -1): 106 9 29 1 59 59 wday=0 yday=301 isdst=0
+PST8PDT mktime(106-9-29 1:59:59 isdst -1) _mktime64=1162115999 errno=0
+PST8PDT mktime(106-9-29 2:0:0 isdst -1)=1162116000 errno=0
+PST8PDT mktime(106-9-29 2:0:0 isdst -1): 106 9 29 2 0 0 wday=0 yday=301 isdst=0
+PST8PDT mktime(106-9-29 2:0:0 isdst -1) _mktime64=1162116000 errno=0
+PST8PDT mktime(80-3-15 12:0:0 isdst -1)=324673200 errno=0
+PST8PDT mktime(80-3-15 12:0:0 isdst -1): 80 3 15 12 0 0 wday=2 yday=105 isdst=1
+PST8PDT mktime(80-3-15 12:0:0 isdst -1) _mktime64=324673200 errno=0
+PST8PDT mktime(87-3-15 12:0:0 isdst -1)=545511600 errno=0
+PST8PDT mktime(87-3-15 12:0:0 isdst -1): 87 3 15 12 0 0 wday=3 yday=104 isdst=1
+PST8PDT mktime(87-3-15 12:0:0 isdst -1) _mktime64=545511600 errno=0
+PST8PDT mktime(138-0-19 3:14:7 isdst -1)=-1 errno=0
+PST8PDT mktime(138-0-19 3:14:7 isdst -1): 138 0 19 3 14 7 wday=2 yday=18 isdst=0
+PST8PDT mktime(138-0-19 3:14:7 isdst -1) _mktime64=2147512447 errno=0
+PST8PDT mktime(69-11-31 23:0:0 isdst -1)=-1 errno=22
+PST8PDT mktime(69-11-31 23:0:0 isdst -1): 69 11 31 23 0 0 wday=9 yday=999 isdst=-1
+PST8PDT mktime(69-11-31 23:0:0 isdst -1) _mktime64=-1 errno=22
+EST5 mktime(105-6-1 12:0:0 isdst -1)=1120237200 errno=0
+EST5 mktime(105-6-1 12:0:0 isdst -1): 105 6 1 12 0 0 wday=5 yday=181 isdst=0
+EST5 mktime(105-6-1 12:0:0 isdst -1) _mktime64=1120237200 errno=0
+EST5 mktime(105-6-1 12:0:0 isdst 0)=1120237200 errno=0
+EST5 mktime(105-6-1 12:0:0 isdst 0): 105 6 1 12 0 0 wday=5 yday=181 isdst=0
+EST5 mktime(105-6-1 12:0:0 isdst 0) _mktime64=1120237200 errno=0
+EST5 mktime(105-6-1 12:0:0 isdst 1)=1120233600 errno=0
+EST5 mktime(105-6-1 12:0:0 isdst 1): 105 6 1 11 0 0 wday=5 yday=181 isdst=0
+EST5 mktime(105-6-1 12:0:0 isdst 1) _mktime64=1120233600 errno=0
+EST5 mktime(105-0-1 12:0:0 isdst -1)=1104598800 errno=0
+EST5 mktime(105-0-1 12:0:0 isdst -1): 105 0 1 12 0 0 wday=6 yday=0 isdst=0
+EST5 mktime(105-0-1 12:0:0 isdst -1) _mktime64=1104598800 errno=0
+EST5 mktime(105-0-1 12:0:0 isdst 1)=1104595200 errno=0
+EST5 mktime(105-0-1 12:0:0 isdst 1): 105 0 1 11 0 0 wday=6 yday=0 isdst=0
+EST5 mktime(105-0-1 12:0:0 isdst 1) _mktime64=1104595200 errno=0
+EST5 mktime(105-0-1 12:0:0 isdst 0)=1104598800 errno=0
+EST5 mktime(105-0-1 12:0:0 isdst 0): 105 0 1 12 0 0 wday=6 yday=0 isdst=0
+EST5 mktime(105-0-1 12:0:0 isdst 0) _mktime64=1104598800 errno=0
+EST5 mktime(107-2-11 2:30:0 isdst -1)=1173598200 errno=0
+EST5 mktime(107-2-11 2:30:0 isdst -1): 107 2 11 2 30 0 wday=0 yday=69 isdst=0
+EST5 mktime(107-2-11 2:30:0 isdst -1) _mktime64=1173598200 errno=0
+EST5 mktime(107-10-4 1:30:0 isdst -1)=1194157800 errno=0
+EST5 mktime(107-10-4 1:30:0 isdst -1): 107 10 4 1 30 0 wday=0 yday=307 isdst=0
+EST5 mktime(107-10-4 1:30:0 isdst -1) _mktime64=1194157800 errno=0
+EST5 mktime(107-10-4 1:30:0 isdst 0)=1194157800 errno=0
+EST5 mktime(107-10-4 1:30:0 isdst 0): 107 10 4 1 30 0 wday=0 yday=307 isdst=0
+EST5 mktime(107-10-4 1:30:0 isdst 0) _mktime64=1194157800 errno=0
+EST5 mktime(107-10-4 1:30:0 isdst 1)=1194154200 errno=0
+EST5 mktime(107-10-4 1:30:0 isdst 1): 107 10 4 0 30 0 wday=0 yday=307 isdst=0
+EST5 mktime(107-10-4 1:30:0 isdst 1) _mktime64=1194154200 errno=0
+EST5 mktime(106-3-2 2:30:0 isdst -1)=1143963000 errno=0
+EST5 mktime(106-3-2 2:30:0 isdst -1): 106 3 2 2 30 0 wday=0 yday=91 isdst=0
+EST5 mktime(106-3-2 2:30:0 isdst -1) _mktime64=1143963000 errno=0
+EST5 mktime(106-9-29 1:30:0 isdst -1)=1162103400 errno=0
+EST5 mktime(106-9-29 1:30:0 isdst -1): 106 9 29 1 30 0 wday=0 yday=301 isdst=0
+EST5 mktime(106-9-29 1:30:0 isdst -1) _mktime64=1162103400 errno=0
+EST5 mktime(105-13-1 0:0:0 isdst -1)=1138770000 errno=0
+EST5 mktime(105-13-1 0:0:0 isdst -1): 106 1 1 0 0 0 wday=3 yday=31 isdst=0
+EST5 mktime(105-13-1 0:0:0 isdst -1) _mktime64=1138770000 errno=0
+EST5 mktime(105--1-1 0:0:0 isdst -1)=1101877200 errno=0
+EST5 mktime(105--1-1 0:0:0 isdst -1): 104 11 1 0 0 0 wday=3 yday=335 isdst=0
+EST5 mktime(105--1-1 0:0:0 isdst -1) _mktime64=1101877200 errno=0
+EST5 mktime(105-0-0 0:0:0 isdst 0)=1104469200 errno=0
+EST5 mktime(105-0-0 0:0:0 isdst 0): 104 11 31 0 0 0 wday=5 yday=365 isdst=0
+EST5 mktime(105-0-0 0:0:0 isdst 0) _mktime64=1104469200 errno=0
+EST5 mktime(105-0-1 0:0:-1 isdst 0)=1104555599 errno=0
+EST5 mktime(105-0-1 0:0:-1 isdst 0): 104 11 31 23 59 59 wday=5 yday=365 isdst=0
+EST5 mktime(105-0-1 0:0:-1 isdst 0) _mktime64=1104555599 errno=0
+EST5 mktime(105-0-1 25:61:61 isdst 0)=1104649321 errno=0
+EST5 mktime(105-0-1 25:61:61 isdst 0): 105 0 2 2 2 1 wday=0 yday=1 isdst=0
+EST5 mktime(105-0-1 25:61:61 isdst 0) _mktime64=1104649321 errno=0
+EST5 mktime(105-0-32 0:0:0 isdst 0)=1107234000 errno=0
+EST5 mktime(105-0-32 0:0:0 isdst 0): 105 1 1 0 0 0 wday=2 yday=31 isdst=0
+EST5 mktime(105-0-32 0:0:0 isdst 0) _mktime64=1107234000 errno=0
+EST5 mktime(105-1-29 0:0:0 isdst 0)=1109653200 errno=0
+EST5 mktime(105-1-29 0:0:0 isdst 0): 105 2 1 0 0 0 wday=2 yday=59 isdst=0
+EST5 mktime(105-1-29 0:0:0 isdst 0) _mktime64=1109653200 errno=0
+EST5 mktime(104-1-29 0:0:0 isdst 0)=1078030800 errno=0
+EST5 mktime(104-1-29 0:0:0 isdst 0): 104 1 29 0 0 0 wday=0 yday=59 isdst=0
+EST5 mktime(104-1-29 0:0:0 isdst 0) _mktime64=1078030800 errno=0
+EST5 mktime(105-0--40 0:0:0 isdst 0)=1101013200 errno=0
+EST5 mktime(105-0--40 0:0:0 isdst 0): 104 10 21 0 0 0 wday=0 yday=325 isdst=0
+EST5 mktime(105-0--40 0:0:0 isdst 0) _mktime64=1101013200 errno=0
+EST5 mktime(70-0-1 0:0:0 isdst 0)=18000 errno=0
+EST5 mktime(70-0-1 0:0:0 isdst 0): 70 0 1 0 0 0 wday=4 yday=0 isdst=0
+EST5 mktime(70-0-1 0:0:0 isdst 0) _mktime64=18000 errno=0
+EST5 mktime(69-11-31 23:0:0 isdst 0)=-1 errno=22
+EST5 mktime(69-11-31 23:0:0 isdst 0): 69 11 31 23 0 0 wday=9 yday=999 isdst=0
+EST5 mktime(69-11-31 23:0:0 isdst 0) _mktime64=-1 errno=22
+EST5 mktime(69-11-31 16:0:0 isdst 0)=-1 errno=22
+EST5 mktime(69-11-31 16:0:0 isdst 0): 69 11 31 16 0 0 wday=9 yday=999 isdst=0
+EST5 mktime(69-11-31 16:0:0 isdst 0) _mktime64=-1 errno=22
+EST5 mktime(69-0-1 0:0:0 isdst 0)=-1 errno=22
+EST5 mktime(69-0-1 0:0:0 isdst 0): 69 0 1 0 0 0 wday=9 yday=999 isdst=0
+EST5 mktime(69-0-1 0:0:0 isdst 0) _mktime64=-1 errno=22
+EST5 mktime(138-0-19 3:14:7 isdst 0)=-1 errno=0
+EST5 mktime(138-0-19 3:14:7 isdst 0): 138 0 19 3 14 7 wday=2 yday=18 isdst=0
+EST5 mktime(138-0-19 3:14:7 isdst 0) _mktime64=2147501647 errno=0
+EST5 mktime(138-0-19 3:14:8 isdst 0)=-1 errno=0
+EST5 mktime(138-0-19 3:14:8 isdst 0): 138 0 19 3 14 8 wday=2 yday=18 isdst=0
+EST5 mktime(138-0-19 3:14:8 isdst 0) _mktime64=2147501648 errno=0
+EST5 mktime(200-0-1 0:0:0 isdst 0)=-1 errno=0
+EST5 mktime(200-0-1 0:0:0 isdst 0): 200 0 1 0 0 0 wday=5 yday=0 isdst=0
+EST5 mktime(200-0-1 0:0:0 isdst 0) _mktime64=4102462800 errno=0
+EST5 mktime(1100-11-31 23:59:59 isdst 0)=-1 errno=0
+EST5 mktime(1100-11-31 23:59:59 isdst 0): 1100 11 31 23 59 59 wday=3 yday=364 isdst=0
+EST5 mktime(1100-11-31 23:59:59 isdst 0) _mktime64=32535233999 errno=0
+EST5 mktime(1101-0-1 0:0:0 isdst 0)=-1 errno=22
+EST5 mktime(1101-0-1 0:0:0 isdst 0): 1101 0 1 0 0 0 wday=9 yday=999 isdst=0
+EST5 mktime(1101-0-1 0:0:0 isdst 0) _mktime64=-1 errno=22
+EST5 mktime(70-24-1 0:0:0 isdst 0)=63090000 errno=0
+EST5 mktime(70-24-1 0:0:0 isdst 0): 72 0 1 0 0 0 wday=6 yday=0 isdst=0
+EST5 mktime(70-24-1 0:0:0 isdst 0) _mktime64=63090000 errno=0
+EST5 mktime(105-0-1 0:0:0 isdst 5)=1104552000 errno=0
+EST5 mktime(105-0-1 0:0:0 isdst 5): 104 11 31 23 0 0 wday=5 yday=365 isdst=0
+EST5 mktime(105-0-1 0:0:0 isdst 5) _mktime64=1104552000 errno=0
+EST5 mktime(106-3-2 1:59:59 isdst -1)=1143961199 errno=0
+EST5 mktime(106-3-2 1:59:59 isdst -1): 106 3 2 1 59 59 wday=0 yday=91 isdst=0
+EST5 mktime(106-3-2 1:59:59 isdst -1) _mktime64=1143961199 errno=0
+EST5 mktime(106-3-2 2:0:0 isdst -1)=1143961200 errno=0
+EST5 mktime(106-3-2 2:0:0 isdst -1): 106 3 2 2 0 0 wday=0 yday=91 isdst=0
+EST5 mktime(106-3-2 2:0:0 isdst -1) _mktime64=1143961200 errno=0
+EST5 mktime(106-3-2 3:0:0 isdst -1)=1143964800 errno=0
+EST5 mktime(106-3-2 3:0:0 isdst -1): 106 3 2 3 0 0 wday=0 yday=91 isdst=0
+EST5 mktime(106-3-2 3:0:0 isdst -1) _mktime64=1143964800 errno=0
+EST5 mktime(106-9-29 0:59:59 isdst -1)=1162101599 errno=0
+EST5 mktime(106-9-29 0:59:59 isdst -1): 106 9 29 0 59 59 wday=0 yday=301 isdst=0
+EST5 mktime(106-9-29 0:59:59 isdst -1) _mktime64=1162101599 errno=0
+EST5 mktime(106-9-29 1:0:0 isdst -1)=1162101600 errno=0
+EST5 mktime(106-9-29 1:0:0 isdst -1): 106 9 29 1 0 0 wday=0 yday=301 isdst=0
+EST5 mktime(106-9-29 1:0:0 isdst -1) _mktime64=1162101600 errno=0
+EST5 mktime(106-9-29 1:59:59 isdst -1)=1162105199 errno=0
+EST5 mktime(106-9-29 1:59:59 isdst -1): 106 9 29 1 59 59 wday=0 yday=301 isdst=0
+EST5 mktime(106-9-29 1:59:59 isdst -1) _mktime64=1162105199 errno=0
+EST5 mktime(106-9-29 2:0:0 isdst -1)=1162105200 errno=0
+EST5 mktime(106-9-29 2:0:0 isdst -1): 106 9 29 2 0 0 wday=0 yday=301 isdst=0
+EST5 mktime(106-9-29 2:0:0 isdst -1) _mktime64=1162105200 errno=0
+EST5 mktime(80-3-15 12:0:0 isdst -1)=324666000 errno=0
+EST5 mktime(80-3-15 12:0:0 isdst -1): 80 3 15 12 0 0 wday=2 yday=105 isdst=0
+EST5 mktime(80-3-15 12:0:0 isdst -1) _mktime64=324666000 errno=0
+EST5 mktime(87-3-15 12:0:0 isdst -1)=545504400 errno=0
+EST5 mktime(87-3-15 12:0:0 isdst -1): 87 3 15 12 0 0 wday=3 yday=104 isdst=0
+EST5 mktime(87-3-15 12:0:0 isdst -1) _mktime64=545504400 errno=0
+EST5 mktime(138-0-19 3:14:7 isdst -1)=-1 errno=0
+EST5 mktime(138-0-19 3:14:7 isdst -1): 138 0 19 3 14 7 wday=2 yday=18 isdst=0
+EST5 mktime(138-0-19 3:14:7 isdst -1) _mktime64=2147501647 errno=0
+EST5 mktime(69-11-31 23:0:0 isdst -1)=-1 errno=22
+EST5 mktime(69-11-31 23:0:0 isdst -1): 69 11 31 23 0 0 wday=9 yday=999 isdst=-1
+EST5 mktime(69-11-31 23:0:0 isdst -1) _mktime64=-1 errno=22
+GMT0 mktime(105-6-1 12:0:0 isdst -1)=1120219200 errno=0
+GMT0 mktime(105-6-1 12:0:0 isdst -1): 105 6 1 12 0 0 wday=5 yday=181 isdst=0
+GMT0 mktime(105-6-1 12:0:0 isdst -1) _mktime64=1120219200 errno=0
+GMT0 mktime(105-6-1 12:0:0 isdst 0)=1120219200 errno=0
+GMT0 mktime(105-6-1 12:0:0 isdst 0): 105 6 1 12 0 0 wday=5 yday=181 isdst=0
+GMT0 mktime(105-6-1 12:0:0 isdst 0) _mktime64=1120219200 errno=0
+GMT0 mktime(105-6-1 12:0:0 isdst 1)=1120215600 errno=0
+GMT0 mktime(105-6-1 12:0:0 isdst 1): 105 6 1 11 0 0 wday=5 yday=181 isdst=0
+GMT0 mktime(105-6-1 12:0:0 isdst 1) _mktime64=1120215600 errno=0
+GMT0 mktime(105-0-1 12:0:0 isdst -1)=1104580800 errno=0
+GMT0 mktime(105-0-1 12:0:0 isdst -1): 105 0 1 12 0 0 wday=6 yday=0 isdst=0
+GMT0 mktime(105-0-1 12:0:0 isdst -1) _mktime64=1104580800 errno=0
+GMT0 mktime(105-0-1 12:0:0 isdst 1)=1104577200 errno=0
+GMT0 mktime(105-0-1 12:0:0 isdst 1): 105 0 1 11 0 0 wday=6 yday=0 isdst=0
+GMT0 mktime(105-0-1 12:0:0 isdst 1) _mktime64=1104577200 errno=0
+GMT0 mktime(105-0-1 12:0:0 isdst 0)=1104580800 errno=0
+GMT0 mktime(105-0-1 12:0:0 isdst 0): 105 0 1 12 0 0 wday=6 yday=0 isdst=0
+GMT0 mktime(105-0-1 12:0:0 isdst 0) _mktime64=1104580800 errno=0
+GMT0 mktime(107-2-11 2:30:0 isdst -1)=1173580200 errno=0
+GMT0 mktime(107-2-11 2:30:0 isdst -1): 107 2 11 2 30 0 wday=0 yday=69 isdst=0
+GMT0 mktime(107-2-11 2:30:0 isdst -1) _mktime64=1173580200 errno=0
+GMT0 mktime(107-10-4 1:30:0 isdst -1)=1194139800 errno=0
+GMT0 mktime(107-10-4 1:30:0 isdst -1): 107 10 4 1 30 0 wday=0 yday=307 isdst=0
+GMT0 mktime(107-10-4 1:30:0 isdst -1) _mktime64=1194139800 errno=0
+GMT0 mktime(107-10-4 1:30:0 isdst 0)=1194139800 errno=0
+GMT0 mktime(107-10-4 1:30:0 isdst 0): 107 10 4 1 30 0 wday=0 yday=307 isdst=0
+GMT0 mktime(107-10-4 1:30:0 isdst 0) _mktime64=1194139800 errno=0
+GMT0 mktime(107-10-4 1:30:0 isdst 1)=1194136200 errno=0
+GMT0 mktime(107-10-4 1:30:0 isdst 1): 107 10 4 0 30 0 wday=0 yday=307 isdst=0
+GMT0 mktime(107-10-4 1:30:0 isdst 1) _mktime64=1194136200 errno=0
+GMT0 mktime(106-3-2 2:30:0 isdst -1)=1143945000 errno=0
+GMT0 mktime(106-3-2 2:30:0 isdst -1): 106 3 2 2 30 0 wday=0 yday=91 isdst=0
+GMT0 mktime(106-3-2 2:30:0 isdst -1) _mktime64=1143945000 errno=0
+GMT0 mktime(106-9-29 1:30:0 isdst -1)=1162085400 errno=0
+GMT0 mktime(106-9-29 1:30:0 isdst -1): 106 9 29 1 30 0 wday=0 yday=301 isdst=0
+GMT0 mktime(106-9-29 1:30:0 isdst -1) _mktime64=1162085400 errno=0
+GMT0 mktime(105-13-1 0:0:0 isdst -1)=1138752000 errno=0
+GMT0 mktime(105-13-1 0:0:0 isdst -1): 106 1 1 0 0 0 wday=3 yday=31 isdst=0
+GMT0 mktime(105-13-1 0:0:0 isdst -1) _mktime64=1138752000 errno=0
+GMT0 mktime(105--1-1 0:0:0 isdst -1)=1101859200 errno=0
+GMT0 mktime(105--1-1 0:0:0 isdst -1): 104 11 1 0 0 0 wday=3 yday=335 isdst=0
+GMT0 mktime(105--1-1 0:0:0 isdst -1) _mktime64=1101859200 errno=0
+GMT0 mktime(105-0-0 0:0:0 isdst 0)=1104451200 errno=0
+GMT0 mktime(105-0-0 0:0:0 isdst 0): 104 11 31 0 0 0 wday=5 yday=365 isdst=0
+GMT0 mktime(105-0-0 0:0:0 isdst 0) _mktime64=1104451200 errno=0
+GMT0 mktime(105-0-1 0:0:-1 isdst 0)=1104537599 errno=0
+GMT0 mktime(105-0-1 0:0:-1 isdst 0): 104 11 31 23 59 59 wday=5 yday=365 isdst=0
+GMT0 mktime(105-0-1 0:0:-1 isdst 0) _mktime64=1104537599 errno=0
+GMT0 mktime(105-0-1 25:61:61 isdst 0)=1104631321 errno=0
+GMT0 mktime(105-0-1 25:61:61 isdst 0): 105 0 2 2 2 1 wday=0 yday=1 isdst=0
+GMT0 mktime(105-0-1 25:61:61 isdst 0) _mktime64=1104631321 errno=0
+GMT0 mktime(105-0-32 0:0:0 isdst 0)=1107216000 errno=0
+GMT0 mktime(105-0-32 0:0:0 isdst 0): 105 1 1 0 0 0 wday=2 yday=31 isdst=0
+GMT0 mktime(105-0-32 0:0:0 isdst 0) _mktime64=1107216000 errno=0
+GMT0 mktime(105-1-29 0:0:0 isdst 0)=1109635200 errno=0
+GMT0 mktime(105-1-29 0:0:0 isdst 0): 105 2 1 0 0 0 wday=2 yday=59 isdst=0
+GMT0 mktime(105-1-29 0:0:0 isdst 0) _mktime64=1109635200 errno=0
+GMT0 mktime(104-1-29 0:0:0 isdst 0)=1078012800 errno=0
+GMT0 mktime(104-1-29 0:0:0 isdst 0): 104 1 29 0 0 0 wday=0 yday=59 isdst=0
+GMT0 mktime(104-1-29 0:0:0 isdst 0) _mktime64=1078012800 errno=0
+GMT0 mktime(105-0--40 0:0:0 isdst 0)=1100995200 errno=0
+GMT0 mktime(105-0--40 0:0:0 isdst 0): 104 10 21 0 0 0 wday=0 yday=325 isdst=0
+GMT0 mktime(105-0--40 0:0:0 isdst 0) _mktime64=1100995200 errno=0
+GMT0 mktime(70-0-1 0:0:0 isdst 0)=0 errno=0
+GMT0 mktime(70-0-1 0:0:0 isdst 0): 70 0 1 0 0 0 wday=4 yday=0 isdst=0
+GMT0 mktime(70-0-1 0:0:0 isdst 0) _mktime64=0 errno=0
+GMT0 mktime(69-11-31 23:0:0 isdst 0)=-1 errno=22
+GMT0 mktime(69-11-31 23:0:0 isdst 0): 69 11 31 23 0 0 wday=9 yday=999 isdst=0
+GMT0 mktime(69-11-31 23:0:0 isdst 0) _mktime64=-1 errno=22
+GMT0 mktime(69-11-31 16:0:0 isdst 0)=-1 errno=22
+GMT0 mktime(69-11-31 16:0:0 isdst 0): 69 11 31 16 0 0 wday=9 yday=999 isdst=0
+GMT0 mktime(69-11-31 16:0:0 isdst 0) _mktime64=-1 errno=22
+GMT0 mktime(69-0-1 0:0:0 isdst 0)=-1 errno=22
+GMT0 mktime(69-0-1 0:0:0 isdst 0): 69 0 1 0 0 0 wday=9 yday=999 isdst=0
+GMT0 mktime(69-0-1 0:0:0 isdst 0) _mktime64=-1 errno=22
+GMT0 mktime(138-0-19 3:14:7 isdst 0)=2147483647 errno=0
+GMT0 mktime(138-0-19 3:14:7 isdst 0): 138 0 19 3 14 7 wday=2 yday=18 isdst=0
+GMT0 mktime(138-0-19 3:14:7 isdst 0) _mktime64=2147483647 errno=0
+GMT0 mktime(138-0-19 3:14:8 isdst 0)=-1 errno=0
+GMT0 mktime(138-0-19 3:14:8 isdst 0): 138 0 19 3 14 8 wday=2 yday=18 isdst=0
+GMT0 mktime(138-0-19 3:14:8 isdst 0) _mktime64=2147483648 errno=0
+GMT0 mktime(200-0-1 0:0:0 isdst 0)=-1 errno=0
+GMT0 mktime(200-0-1 0:0:0 isdst 0): 200 0 1 0 0 0 wday=5 yday=0 isdst=0
+GMT0 mktime(200-0-1 0:0:0 isdst 0) _mktime64=4102444800 errno=0
+GMT0 mktime(1100-11-31 23:59:59 isdst 0)=-1 errno=0
+GMT0 mktime(1100-11-31 23:59:59 isdst 0): 1100 11 31 23 59 59 wday=3 yday=364 isdst=0
+GMT0 mktime(1100-11-31 23:59:59 isdst 0) _mktime64=32535215999 errno=0
+GMT0 mktime(1101-0-1 0:0:0 isdst 0)=-1 errno=22
+GMT0 mktime(1101-0-1 0:0:0 isdst 0): 1101 0 1 0 0 0 wday=9 yday=999 isdst=0
+GMT0 mktime(1101-0-1 0:0:0 isdst 0) _mktime64=-1 errno=22
+GMT0 mktime(70-24-1 0:0:0 isdst 0)=63072000 errno=0
+GMT0 mktime(70-24-1 0:0:0 isdst 0): 72 0 1 0 0 0 wday=6 yday=0 isdst=0
+GMT0 mktime(70-24-1 0:0:0 isdst 0) _mktime64=63072000 errno=0
+GMT0 mktime(105-0-1 0:0:0 isdst 5)=1104534000 errno=0
+GMT0 mktime(105-0-1 0:0:0 isdst 5): 104 11 31 23 0 0 wday=5 yday=365 isdst=0
+GMT0 mktime(105-0-1 0:0:0 isdst 5) _mktime64=1104534000 errno=0
+GMT0 mktime(106-3-2 1:59:59 isdst -1)=1143943199 errno=0
+GMT0 mktime(106-3-2 1:59:59 isdst -1): 106 3 2 1 59 59 wday=0 yday=91 isdst=0
+GMT0 mktime(106-3-2 1:59:59 isdst -1) _mktime64=1143943199 errno=0
+GMT0 mktime(106-3-2 2:0:0 isdst -1)=1143943200 errno=0
+GMT0 mktime(106-3-2 2:0:0 isdst -1): 106 3 2 2 0 0 wday=0 yday=91 isdst=0
+GMT0 mktime(106-3-2 2:0:0 isdst -1) _mktime64=1143943200 errno=0
+GMT0 mktime(106-3-2 3:0:0 isdst -1)=1143946800 errno=0
+GMT0 mktime(106-3-2 3:0:0 isdst -1): 106 3 2 3 0 0 wday=0 yday=91 isdst=0
+GMT0 mktime(106-3-2 3:0:0 isdst -1) _mktime64=1143946800 errno=0
+GMT0 mktime(106-9-29 0:59:59 isdst -1)=1162083599 errno=0
+GMT0 mktime(106-9-29 0:59:59 isdst -1): 106 9 29 0 59 59 wday=0 yday=301 isdst=0
+GMT0 mktime(106-9-29 0:59:59 isdst -1) _mktime64=1162083599 errno=0
+GMT0 mktime(106-9-29 1:0:0 isdst -1)=1162083600 errno=0
+GMT0 mktime(106-9-29 1:0:0 isdst -1): 106 9 29 1 0 0 wday=0 yday=301 isdst=0
+GMT0 mktime(106-9-29 1:0:0 isdst -1) _mktime64=1162083600 errno=0
+GMT0 mktime(106-9-29 1:59:59 isdst -1)=1162087199 errno=0
+GMT0 mktime(106-9-29 1:59:59 isdst -1): 106 9 29 1 59 59 wday=0 yday=301 isdst=0
+GMT0 mktime(106-9-29 1:59:59 isdst -1) _mktime64=1162087199 errno=0
+GMT0 mktime(106-9-29 2:0:0 isdst -1)=1162087200 errno=0
+GMT0 mktime(106-9-29 2:0:0 isdst -1): 106 9 29 2 0 0 wday=0 yday=301 isdst=0
+GMT0 mktime(106-9-29 2:0:0 isdst -1) _mktime64=1162087200 errno=0
+GMT0 mktime(80-3-15 12:0:0 isdst -1)=324648000 errno=0
+GMT0 mktime(80-3-15 12:0:0 isdst -1): 80 3 15 12 0 0 wday=2 yday=105 isdst=0
+GMT0 mktime(80-3-15 12:0:0 isdst -1) _mktime64=324648000 errno=0
+GMT0 mktime(87-3-15 12:0:0 isdst -1)=545486400 errno=0
+GMT0 mktime(87-3-15 12:0:0 isdst -1): 87 3 15 12 0 0 wday=3 yday=104 isdst=0
+GMT0 mktime(87-3-15 12:0:0 isdst -1) _mktime64=545486400 errno=0
+GMT0 mktime(138-0-19 3:14:7 isdst -1)=2147483647 errno=0
+GMT0 mktime(138-0-19 3:14:7 isdst -1): 138 0 19 3 14 7 wday=2 yday=18 isdst=0
+GMT0 mktime(138-0-19 3:14:7 isdst -1) _mktime64=2147483647 errno=0
+GMT0 mktime(69-11-31 23:0:0 isdst -1)=-1 errno=22
+GMT0 mktime(69-11-31 23:0:0 isdst -1): 69 11 31 23 0 0 wday=9 yday=999 isdst=-1
+GMT0 mktime(69-11-31 23:0:0 isdst -1) _mktime64=-1 errno=22
+mktime(NULL) crashed
+localtime(-1)=NULL errno=22
+localtime(3600): 69 11 31 17 0 0 wday=3 yday=364 isdst=0
+localtime(28799): 69 11 31 23 59 59 wday=3 yday=364 isdst=0
+localtime(NULL)=NULL errno=0
+_localtime64(-1) errno=22
+_localtime64(-1): NULL
+_localtime64(0) errno=0
+_localtime64(0): 69 11 31 16 0 0 wday=3 yday=364 isdst=0
+_localtime64(32535215999) errno=0
+_localtime64(32535215999): 1100 11 31 15 59 59 wday=3 yday=364 isdst=0
+_localtime64(32535244799) errno=0
+_localtime64(32535244799): 1100 11 31 23 59 59 wday=3 yday=364 isdst=0
+_localtime64(32535244800) errno=22
+_localtime64(32535244800): NULL
+_localtime64(2147483648) errno=0
+_localtime64(2147483648): 138 0 18 19 14 8 wday=1 yday=17 isdst=0
+gmtime(0) errno=0
+gmtime(0): 70 0 1 0 0 0 wday=4 yday=0 isdst=0
+gmtime(-1) errno=0
+gmtime(-1): 69 11 31 23 59 59 wday=3 yday=364 isdst=0
+gmtime(2147483647) errno=0
+gmtime(2147483647): 138 0 19 3 14 7 wday=2 yday=18 isdst=0
+gmtime(-43200) errno=0
+gmtime(-43200): 69 11 31 12 0 0 wday=3 yday=364 isdst=0
+gmtime(-43201) errno=22
+gmtime(-43201): NULL
+gmtime(951782400) errno=0
+gmtime(951782400): 100 1 29 0 0 0 wday=2 yday=59 isdst=0
+_gmtime64(-43200) errno=0
+_gmtime64(-43200): 69 11 31 12 0 0 wday=3 yday=364 isdst=0
+_gmtime64(-43201) errno=22
+_gmtime64(-43201): NULL
+_gmtime64(32535215999) errno=0
+_gmtime64(32535215999): 1100 11 31 23 59 59 wday=3 yday=364 isdst=0
+_gmtime64(32535244799) errno=0
+_gmtime64(32535244799): 1101 0 1 7 59 59 wday=4 yday=0 isdst=0
+_gmtime64(32535244800) errno=0
+_gmtime64(32535244800): 1101 0 1 8 0 0 wday=4 yday=0 isdst=0
+ctime(2005-07-01)=Fri Jul 01 05:00:00 2005
+ctime(-1)=NULL errno=22
+_strdate: ret==buf 1 len=8 slashes 1 1
+_strtime: ret==buf 1 len=8 colons 1 1
+wcsftime[0]=19 errno=0
+wcsftime[0]=0032 0030 0032 0036 002d 0031 0032 002d 0030 0039 0020 0031 0033 003a 0030 0034 003a 0030 0035 0000 
+wcsftime[1]=26 errno=0
+wcsftime[1]=0057 0065 0064 0020 0057 0065 0064 006e 0065 0073 0064 0061 0079 0020 0044 0065 0063 0020 0044 0065 0063 0065 006d 0062 0065 0072 0000 
+wcsftime[2]=35 errno=0
+wcsftime[2]=0031 0032 002f 0030 0039 002f 0032 0036 0020 0031 0033 003a 0030 0034 003a 0030 0035 007c 0031 0032 002f 0030 0039 002f 0032 0036 007c 0031 0033 003a 0030 0034 003a 0030 0035 0000 
+wcsftime[3]=66 errno=0
+wcsftime[3]=0057 0065 0064 006e 0065 0073 0064 0061 0079 002c 0020 0044 0065 0063 0065 006d 0062 0065 0072 0020 0030 0039 002c 0020 0032 0030 0032 0036 0020 0031 0033 003a 0030 0034 003a 0030 0035 007c 0057 0065 0064 006e 0065 0073 0064 0061 0079 002c 0020 0044 0065 0063 0065 006d 0062 0065 0072 0020 0030 0039 002c 0020 0032 0030 0032 0036 0000 
+wcsftime[4]=20 errno=0
+wcsftime[4]=0050 004d 0020 0030 0031 0020 0033 0034 0033 0020 0034 0039 0020 0034 0039 0020 0033 0020 0032 0036 0000 
+wcsftime[5]=5 errno=0
+wcsftime[5]=0050 0053 007c 0050 0053 0000 
+wcsftime[6]=0 errno=22
+wcsftime[6]=0000 
+wcsftime[7]=0 errno=22
+wcsftime[7]=0000 
+wcsftime[8]=0 errno=0
+wcsftime[8]=0000 
+wcsftime[9]=5 errno=0
+wcsftime[9]=0070 006c 0061 0069 006e 0000 
+wcsftime[10]=0 errno=22
+wcsftime[10]=0000 
+wcsftime[11]=8 errno=0
+wcsftime[11]=0039 0020 0031 0033 0020 0033 0034 0033 0000 
+wcsftime[12]=0 errno=22
+wcsftime[12]=0000 
+wcsftime[13]=0 errno=22
+wcsftime[13]=0000 
+wcsftime(4, %Y-%m)=4 errno=0
+wcsftime small=0032 0030 0032 0036 0078 0078 
+wcsftime(5, %Y)=4 errno=0
+wcsftime fits=0032 0030 0032 0036 0000 0078 
+wcsftime(4, %Y)=4 errno=0
+wcsftime one short=0032 0030 0032 0036 0078 0078 
+wcsftime(0, %Y)=0 errno=34 out[0]=0078
+wcsftime(%b, mon 12)=0 errno=22
+wcsftime bad mon=0000 0078 0078 
+wcsftime(%H, hour 24)=0 errno=22
+wcsftime bad hour=0000 0078 0078 
+wcsftime NULL format crashed
+wcsftime(NULL out)=4 errno=0
+wcsftime(NULL tm)=0 errno=22
+wcsftime(NULL tm, ab)=2 errno=0
+%Z isdst: strftime=2 "D+" wcsftime=2
+wcsftime %Z isdst=0044 002b 0000 
+done
