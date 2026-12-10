@@ -77,3 +77,23 @@ fn malformed_le_objects_and_fixups_are_errors() {
     let e = err(l);
     assert!(e.to_string().contains("outside its object"), "{e}");
 }
+
+#[test]
+fn straddling_fixup_into_the_previous_object_loads() {
+    // A fixup 2 bytes before its object's start (src_off -2) writes across the end of the
+    // object before it, which touches it: accepted.
+    let code = flags::READABLE | flags::EXECUTABLE;
+    let mut l = le(
+        vec![object(0x50_0000, code), object(0x50_1000, flags::READABLE)],
+        (0, 0),
+        (0, 0),
+    );
+    l.fixups.push(exe::le::LEFixup {
+        src_obj: 1,
+        src_off: -2,
+        kind: 7,
+        target_obj: 0,
+        target_off: 0,
+    });
+    assert!(load_le(&mut Memory::default(), l).is_ok());
+}

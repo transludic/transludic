@@ -69,8 +69,6 @@ pub(crate) fn page_has_code(ctx: &Context, addr: u32) -> bool {
 /// Note that `len` bytes at `dst` are a copy of the code at `src`. Replaces any earlier copy
 /// the range overlaps.
 pub(crate) fn record(dst: u32, len: u32, src: u32) {
-    SPAN_LO.fetch_min(dst, Ordering::Relaxed);
-    SPAN_HI.fetch_max(dst.saturating_add(len), Ordering::Relaxed);
     let mut copies = COPIES.lock().unwrap();
     copies.retain(|c| c.dst >= dst.wrapping_add(len) || dst >= c.dst.wrapping_add(c.len));
     copies.push(CodeCopy {
@@ -80,6 +78,11 @@ pub(crate) fn record(dst: u32, len: u32, src: u32) {
         checked: false,
         patched: false,
     });
+    drop(copies);
+    // Published after the record (Release; recheck's loads Acquire): a thread that sees the
+    // span finds the record under the lock.
+    SPAN_LO.fetch_min(dst, Ordering::Release);
+    SPAN_HI.fetch_max(dst.saturating_add(len), Ordering::Release);
 }
 
 /// Something other than code was copied over `len` bytes at `dst`: a copy record there may be
@@ -88,7 +91,7 @@ pub(crate) fn record(dst: u32, len: u32, src: u32) {
 /// patches an address into copied code (rep movsd of a few bytes) keeps running.
 fn recheck(dst: u32, len: u32) {
     let end = dst.wrapping_add(len);
-    if len == 0 || end <= SPAN_LO.load(Ordering::Relaxed) || dst >= SPAN_HI.load(Ordering::Relaxed)
+    if len == 0 || end <= SPAN_LO.load(Ordering::Acquire) || dst >= SPAN_HI.load(Ordering::Acquire)
     {
         return;
     }
@@ -139,6 +142,9 @@ impl Context {
     /// entry of a translated function.
     #[inline]
     pub(crate) fn note_copy(&self, dst: u32, len: u32, src: u32) {
+        if len == 0 {
+            return;
+        }
         let pages = CODE_PAGES.get_or_init(|| CodePages::new(self.funcs));
         let code = !(pages.table == self.funcs.as_ptr() as usize && !pages.has_code(src))
             && self

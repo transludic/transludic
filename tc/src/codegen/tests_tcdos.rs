@@ -275,3 +275,28 @@ fn flat_dos_ret_after_indirect_call() {
     assert!(!kill_dead(&live(1), 0x2010).contains("flags.cf"));
     assert!(kill_dead(&live(2), 0x3010).contains("flags.cf = false;"));
 }
+
+#[test]
+fn flat_dos_ret_after_unknown_jump_and_taken_block() {
+    // Issue 880 (review): a returning function that leaves by a jump with no known target
+    // (`stc; jmp eax`) hands back the flags of any function whose address is taken; and an
+    // address taken inside a function (0x3010, a block of 0x3000) counts as its function.
+    let blocks = blocks32(&[
+        (0x1000, &[0xe8, 0xfb, 0x0f, 0x00, 0x00]),
+        (0x1005, &[0x72, 0x09]),
+        (0x1007, &[0x31, 0xc0, 0xc3]),
+        (0x1010, &[0xc3]),
+        (0x2000, &[0xf9, 0xff, 0xe0]),
+        (0x3000, &[0xf8, 0xeb, 0x0d]),
+        (0x3010, &[0x5b, 0xc3]),
+    ]);
+    let part = partition(&[
+        (0x1000, &[0x1000, 0x1005, 0x1007, 0x1010]),
+        (0x2000, &[0x2000]),
+        (0x3000, &[0x3000, 0x3010]),
+    ]);
+    let mode = flag_modes(&part, &blocks, &[0x3010].into_iter().collect());
+    let cfg = super::dataflow::Cfg::new(&part.funcs[2], &blocks, &part.jump_targets);
+    let live = live_in_calls(&cfg, &mode).0;
+    assert!(!kill_dead(&live, 0x3010).contains("flags.cf"), "{live:x?}");
+}

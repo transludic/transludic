@@ -148,14 +148,19 @@ fn ends_unknown(cfg: &Cfg, b: u32) -> bool {
 }
 
 /// Where the function's blocks leave it other than by call or ret: the targets of its tail
-/// jumps.
-pub fn exits(cfg: &Cfg) -> Vec<u32> {
-    cfg.f
-        .blocks
-        .iter()
-        .flat_map(|&b| cfg.succs(b))
-        .filter(|t| !cfg.f.blocks.contains(t))
-        .collect()
+/// jumps, and whether an indirect jump with no known target leaves it.
+pub fn exits(cfg: &Cfg) -> (Vec<u32>, bool) {
+    let mut out = Vec::new();
+    let mut unknown = false;
+    for &b in &cfg.f.blocks {
+        out.extend(
+            cfg.succs(b)
+                .into_iter()
+                .filter(|t| !cfg.f.blocks.contains(t)),
+        );
+        unknown |= ends_unknown(cfg, b);
+    }
+    (out, unknown)
 }
 
 /// A ret or retf (not an iret: the runtime restores the flags itself).

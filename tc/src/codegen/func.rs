@@ -1181,15 +1181,21 @@ pub fn flag_modes(
     use super::flaglive::CallFlags;
     use std::collections::HashSet;
     // A function that hands its flags back hands back those of the functions it tail-jumps
-    // to (their ret is its ret). A jump with no known target is compiled code's (a switch
-    // whose table wasn't found), which stays in the function: not followed.
-    let exits: HashMap<u32, Vec<u32>> = part
+    // to (their ret is its ret); through a jump with no known target, those of any function
+    // whose address is taken, as for a call through a pointer.
+    let exits: HashMap<u32, (Vec<u32>, bool)> = part
         .funcs
         .iter()
         .map(|f| {
             let cfg = Cfg::new(f, blocks, &part.jump_targets);
             (f.entry, super::flaglive::exits(&cfg))
         })
+        .collect();
+    // The functions a taken address belongs to (a block or chunk of one counts as it).
+    let taken_funcs: HashSet<u32> = taken
+        .iter()
+        .filter_map(|t| part.owner.get(t))
+        .map(|&o| part.split.get(&o).copied().unwrap_or(o))
         .collect();
     let mut readers = HashSet::new();
     let mut returners: HashSet<u32> = HashSet::new();
@@ -1209,26 +1215,26 @@ pub fn flag_modes(
             consumed.extend(c);
             indirect |= ind;
         }
-        // Flags live after a call through a pointer: any function whose address is taken may
-        // hand them back (issue 880).
-        if indirect {
-            consumed.extend(
-                part.funcs
-                    .iter()
-                    .map(|f| f.entry)
-                    .filter(|e| taken.contains(e)),
-            );
-        }
-        // Close over chunks split from a returning function (they return for it) and the
-        // functions a returning one tail-jumps to.
+        // Close over chunks split from a returning function (they return for it), the
+        // functions a returning one tail-jumps to, and, once flags are live after a call or
+        // jump through a pointer, every function whose address is taken (issue 880).
         let mut work: Vec<u32> = consumed.iter().copied().collect();
-        while let Some(f) = work.pop() {
+        let mut taken_added = false;
+        loop {
+            if indirect && !taken_added {
+                taken_added = true;
+                work.extend(taken_funcs.iter().copied().filter(|&f| consumed.insert(f)));
+            }
+            let Some(f) = work.pop() else {
+                break;
+            };
             let chunks = part
                 .split
                 .iter()
                 .filter(|&(_, &parent)| parent == f)
                 .map(|(&c, _)| c);
-            let targets = exits.get(&f).cloned().unwrap_or_default();
+            let (targets, unknown) = exits.get(&f).cloned().unwrap_or_default();
+            indirect |= unknown;
             let owners = targets
                 .into_iter()
                 .map(|t| part.owner.get(&t).copied().unwrap_or(t));

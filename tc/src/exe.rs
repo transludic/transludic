@@ -373,10 +373,16 @@ fn load_le(mem: &mut Memory, le: exe::LE) -> anyhow::Result<WindowsModule> {
             _ => 0,
         };
         let at = (start as i64).saturating_add(f.src_off);
-        // A fixup that straddles the object's start (src_off < 0) writes into the object
-        // before it: inside some object is enough.
-        let inside = |&(s, e): &(u32, u32)| at >= s as i64 && at.saturating_add(width) <= e as i64;
-        if !ranges.iter().any(inside) {
+        // A fixup that straddles the object's start (src_off < 0) writes partly into the
+        // object before it: its first and last bytes must be in objects, and two different
+        // ones must touch.
+        let last = at.saturating_add(width.max(1) - 1);
+        let holder = |a: i64| ranges.iter().find(|&&(s, e)| a >= s as i64 && a < e as i64);
+        let inside = match (holder(at), holder(last)) {
+            (Some(r1), Some(r2)) => r1 == r2 || r1.1 == r2.0,
+            _ => false,
+        };
+        if !inside {
             anyhow::bail!("LE: fixup at {at:#x} outside its object {start:#x}..{end:#x}");
         }
     }
