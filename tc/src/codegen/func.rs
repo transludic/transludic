@@ -1160,15 +1160,24 @@ fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
 /// do themselves, then those that call one of them first; and the functions whose callers
 /// read the flags they return (their ret keeps the flags live, issue 880); until nothing
 /// changes.
-pub fn find_flag_readers(part: &Partition, blocks: &HashMap<u32, Block>) {
-    let mode = flag_modes(part, blocks);
+pub fn find_flag_readers(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    taken: &std::collections::HashSet<u32>,
+) {
+    let mode = flag_modes(part, blocks, taken);
     *super::flaglive::CALL_FLAGS
         .write()
         .unwrap_or_else(|e| e.into_inner()) = mode;
 }
 
-/// find_flag_readers' fixpoint, without setting CALL_FLAGS.
-pub fn flag_modes(part: &Partition, blocks: &HashMap<u32, Block>) -> super::flaglive::CallFlags {
+/// find_flag_readers' fixpoint, without setting CALL_FLAGS. `taken`: the code addresses the
+/// program stores (an LE's fixups to code): the callees a call through a pointer may reach.
+pub fn flag_modes(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    taken: &std::collections::HashSet<u32>,
+) -> super::flaglive::CallFlags {
     use super::flaglive::CallFlags;
     use std::collections::HashSet;
     // A function that hands its flags back hands back those of the functions it tail-jumps
@@ -1191,12 +1200,24 @@ pub fn flag_modes(part: &Partition, blocks: &HashMap<u32, Block>) -> super::flag
         };
         let mut next = HashSet::new();
         let mut consumed = HashSet::new();
+        let mut indirect = false;
         for f in &part.funcs {
-            let (live, c) = flags_live_in_calls(f, part, blocks, &mode);
+            let (live, c, ind) = flags_live_in_calls(f, part, blocks, &mode);
             if live.get(&f.entry).copied().unwrap_or(1) != 0 {
                 next.insert(f.entry);
             }
             consumed.extend(c);
+            indirect |= ind;
+        }
+        // Flags live after a call through a pointer: any function whose address is taken may
+        // hand them back (issue 880).
+        if indirect {
+            consumed.extend(
+                part.funcs
+                    .iter()
+                    .map(|f| f.entry)
+                    .filter(|e| taken.contains(e)),
+            );
         }
         // Close over chunks split from a returning function (they return for it) and the
         // functions a returning one tail-jumps to.
@@ -1236,9 +1257,9 @@ pub fn flags_live_in_calls(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
     mode: &super::flaglive::CallFlags,
-) -> (HashMap<u32, u32>, std::collections::HashSet<u32>) {
+) -> (HashMap<u32, u32>, std::collections::HashSet<u32>, bool) {
     if std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
-        return (HashMap::new(), Default::default());
+        return (HashMap::new(), Default::default(), false);
     }
     super::flaglive::live_in_calls(&Cfg::new(f, blocks, &part.jump_targets), mode)
 }
@@ -1599,11 +1620,11 @@ impl<'a> CodeGen<'a> {
         let size = super::op_size(cmp, 0);
         // The operands translated with the cmp; should one still be a codegen gap, fall back to
         // the flags rather than unwind out of the translation.
-        CATCHING.with(|c| c.set(true));
+        let outer = CATCHING.with(|c| c.replace(true));
         let ops = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (self.get_op(cmp, 0), self.get_op(cmp, 1))
         }));
-        CATCHING.with(|c| c.set(false));
+        CATCHING.with(|c| c.set(outer));
         let (a, b) = ops.ok()?;
         let mut cond = format!("((({a}) as i{size}) {op} (({b}) as i{size}))")
             .replace("ctx.memory.", "mem.")

@@ -1148,7 +1148,16 @@ regs.esp = {stack_pointer:#x};
             log::warn!("funcs.map: {e}");
         }
         if self.module.is_flat_dos() {
-            func::find_flag_readers(&part, blocks);
+            let taken: std::collections::HashSet<u32> = match &self.module {
+                Module::Windows(m) => m
+                    .reloc_pointers
+                    .iter()
+                    .chain(&m.reloc_entries)
+                    .copied()
+                    .collect(),
+                Module::DOS(_) => Default::default(),
+            };
+            func::find_flag_readers(&part, blocks, &taken);
         }
         // Register masks (regmask.rs); TC_REGMASK=0 for full spills. Not combined with frame
         // lifting or --abi-trust, which have their own spill rules.

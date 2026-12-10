@@ -30,6 +30,8 @@ struct FlagLive<'m> {
     mode: &'m CallFlags,
     /// Direct call targets with flags live after the call (their ret hands flags back).
     consumed: std::collections::HashSet<u32>,
+    /// An indirect call with flags live after it (any address-taken function may be its callee).
+    consumed_indirect: bool,
 }
 
 /// What a call does to flag liveness.
@@ -43,8 +45,8 @@ pub enum CallFlags {
     /// helpers read the CF an int left); others don't (compiled code never passes flags
     /// through a pointer). `ret`: the functions (and chunks) whose callers read the flags
     /// after the call, so their ret reads them all (the ret spills them to ctx and the caller
-    /// takes them back, func.rs flags_back). As for `entry`, a call through a pointer is
-    /// compiled code's, which never takes flags back: only direct calls' callees are in it.
+    /// takes them back, func.rs flags_back): direct calls' callees, and when a call through a
+    /// pointer has flags live after it, every function whose address the program takes.
     Readers {
         entry: std::collections::HashSet<u32>,
         ret: std::collections::HashSet<u32>,
@@ -91,10 +93,13 @@ impl Analysis for FlagLive<'_> {
             let x = &i.iced;
             if x.mnemonic() == Mnemonic::Call {
                 // States only grow, so flags seen live here are live at the fixpoint.
-                if *s != 0
-                    && let Some(t) = super::func::near_target(x)
-                {
-                    self.consumed.insert(t);
+                if *s != 0 && !matches!(self.mode, CallFlags::Abi) {
+                    match super::func::near_target(x) {
+                        Some(t) => {
+                            self.consumed.insert(t);
+                        }
+                        None => self.consumed_indirect = true,
+                    }
                 }
                 *s = if self.call_reads(x) { ALL } else { 0 };
                 continue;
@@ -167,17 +172,18 @@ pub fn live_in(cfg: &Cfg) -> HashMap<u32, u32> {
 }
 
 /// live_in under `mode`, with the direct call targets whose flags the function reads after
-/// the call.
+/// the call, and whether flags are live after an indirect call.
 pub fn live_in_calls(
     cfg: &Cfg,
     mode: &CallFlags,
-) -> (HashMap<u32, u32>, std::collections::HashSet<u32>) {
+) -> (HashMap<u32, u32>, std::collections::HashSet<u32>, bool) {
     let mut a = FlagLive {
         mode,
         consumed: Default::default(),
+        consumed_indirect: false,
     };
     let live = backward(cfg, &mut a).unwrap_or_default();
-    (live, a.consumed)
+    (live, a.consumed, a.consumed_indirect)
 }
 
 /// Statements killing the flags dead on entry to `t` (live_in as from `live_in`).

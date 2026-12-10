@@ -49,3 +49,31 @@ fn malformed_le_is_an_error() {
     assert!(m.flat_dos);
     assert_eq!(m.initial_esp, m.entry_point + 0x800);
 }
+
+#[test]
+fn malformed_le_objects_and_fixups_are_errors() {
+    let code = flags::READABLE | flags::EXECUTABLE;
+    // An object near 4 GB: past the address space once its size is added.
+    let mut big = object(0xffff_f000, code);
+    big.size = 0x2000;
+    let e = err(le(vec![big], (0, 0), (0, 0)));
+    assert!(e.to_string().contains("past 4 GB"), "{e}");
+    // Two objects at the same address.
+    let e = err(le(
+        vec![object(0x50_0000, code), object(0x50_0000, flags::READABLE)],
+        (0, 0),
+        (0, 0),
+    ));
+    assert!(e.to_string().contains("overlap"), "{e}");
+    // A fixup past the end of its object.
+    let mut l = le(vec![object(0x50_0000, code)], (0, 0), (0, 0));
+    l.fixups.push(exe::le::LEFixup {
+        src_obj: 0,
+        src_off: 0xffe,
+        kind: 7,
+        target_obj: 0,
+        target_off: 0,
+    });
+    let e = err(l);
+    assert!(e.to_string().contains("outside its object"), "{e}");
+}

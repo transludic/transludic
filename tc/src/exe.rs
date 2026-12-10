@@ -329,7 +329,10 @@ pub fn le_bases(le: &exe::LE) -> Vec<u32> {
     } else {
         0
     };
-    le.objects.iter().map(|o| o.base + delta).collect()
+    le.objects
+        .iter()
+        .map(|o| o.base.wrapping_add(delta))
+        .collect()
 }
 
 /// A 32-bit LE program (DOS/4GW): every object at its base (see le_bases) with the fixups
@@ -338,15 +341,43 @@ pub fn le_bases(le: &exe::LE) -> Vec<u32> {
 fn load_le(mem: &mut Memory, le: exe::LE) -> anyhow::Result<WindowsModule> {
     let bases = le_bases(&le);
     // Malformed files are errors, not panics (issue 900): every object inside the 32-bit
-    // address space, the entry and stack objects real (exe::LE::parse checks the numbers).
+    // address space and apart from the others, the entry and stack objects real (exe::LE::parse
+    // checks the numbers), every fixup inside its objects.
+    let mut ranges = Vec::new();
     for (i, o) in le.objects.iter().enumerate() {
-        let size = runtime::round_to_page(o.size.max(o.data.len() as u32));
-        if bases[i].checked_add(size).is_none() {
-            anyhow::bail!(
-                "LE: object {} at {:#x}+{size:#x} past 4 GB",
-                i + 1,
-                bases[i]
-            );
+        let raw = o.size.max(u32::try_from(o.data.len()).unwrap_or(u32::MAX));
+        let end = (raw <= 0xffff_f000)
+            .then(|| runtime::round_to_page(raw))
+            .and_then(|size| bases[i].checked_add(size));
+        // le_bases moves low objects up; one that wrapped past 4 GB doing so is out too.
+        let Some(end) = end.filter(|_| bases[i] >= o.base) else {
+            anyhow::bail!("LE: object {} at {:#x}+{raw:#x} past 4 GB", i + 1, bases[i]);
+        };
+        ranges.push((bases[i], end));
+    }
+    let mut sorted = ranges.clone();
+    sorted.sort();
+    if sorted.windows(2).any(|w| w[1].0 < w[0].1) {
+        anyhow::bail!("LE: objects overlap: {sorted:x?}");
+    }
+    for f in &le.fixups {
+        let (Some(&(start, end)), Some(_)) = (ranges.get(f.src_obj), ranges.get(f.target_obj))
+        else {
+            anyhow::bail!("LE: fixup object out of range");
+        };
+        let width = match f.kind {
+            0 => 1,
+            2 | 5 => 2,
+            3 | 7 | 8 => 4,
+            6 => 6,
+            _ => 0,
+        };
+        let at = (start as i64).saturating_add(f.src_off);
+        // A fixup that straddles the object's start (src_off < 0) writes into the object
+        // before it: inside some object is enough.
+        let inside = |&(s, e): &(u32, u32)| at >= s as i64 && at.saturating_add(width) <= e as i64;
+        if !ranges.iter().any(inside) {
+            anyhow::bail!("LE: fixup at {at:#x} outside its object {start:#x}..{end:#x}");
         }
     }
     let (Some(&entry_base), Some(&stack_base)) = (bases.get(le.entry.0), bases.get(le.stack.0))

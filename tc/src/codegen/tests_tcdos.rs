@@ -46,7 +46,7 @@ fn flat_dos_ret_hands_flags_back() {
         (0x2000, &[0x2000, 0x2010]),
         (0x3000, &[0x3000, 0x3010]),
     ]);
-    let mode = flag_modes(&part, &blocks);
+    let mode = flag_modes(&part, &blocks, &Default::default());
     let live = |f: usize| {
         let cfg = super::dataflow::Cfg::new(&part.funcs[f], &blocks, &part.jump_targets);
         live_in_calls(&cfg, &mode).0
@@ -172,7 +172,7 @@ fn flat_dos_ret_after_tail_jump() {
         (0x2000, &[0x2000]),
         (0x4000, &[0x4000]),
     ]);
-    let mode = flag_modes(&part, &blocks);
+    let mode = flag_modes(&part, &blocks, &Default::default());
     let cfg = super::dataflow::Cfg::new(&part.funcs[2], &blocks, &part.jump_targets);
     let live = live_in_calls(&cfg, &mode).0;
     assert!(!kill_dead(&live, 0x4000).contains("flags.cf"), "{live:x?}");
@@ -245,4 +245,33 @@ fn fninit_clears_condition_codes() {
     // Issue 908. fninit (DB E3) clears the status word's condition codes (Intel SDM FNINIT).
     let s = gen32_in(&[0xdb, 0xe3], false);
     assert!(s.contains("ctx.cpu.fpu.cc = 0;"), "{s}");
+}
+
+#[test]
+fn flat_dos_ret_after_indirect_call() {
+    // Issue 880 through a pointer: the caller reads CF after `call [eax]`; the function at
+    // 0x2000 (`clc; jmp done / done: pop ebx; ret`) has its address taken, so its ret hands
+    // the flags back. A function whose address isn't taken (0x3000) stays as it was.
+    let blocks = blocks32(&[
+        (0x1000, &[0xff, 0x10]),
+        (0x1002, &[0x72, 0x0c]),
+        (0x1004, &[0x31, 0xc0, 0xc3]),
+        (0x1010, &[0xc3]),
+        (0x2000, &[0xf8, 0xeb, 0x0d]),
+        (0x2010, &[0x5b, 0xc3]),
+        (0x3000, &[0xf8, 0xeb, 0x0d]),
+        (0x3010, &[0x5b, 0xc3]),
+    ]);
+    let part = partition(&[
+        (0x1000, &[0x1000, 0x1002, 0x1004, 0x1010]),
+        (0x2000, &[0x2000, 0x2010]),
+        (0x3000, &[0x3000, 0x3010]),
+    ]);
+    let mode = flag_modes(&part, &blocks, &[0x2000].into_iter().collect());
+    let live = |f: usize| {
+        let cfg = super::dataflow::Cfg::new(&part.funcs[f], &blocks, &part.jump_targets);
+        live_in_calls(&cfg, &mode).0
+    };
+    assert!(!kill_dead(&live(1), 0x2010).contains("flags.cf"));
+    assert!(kill_dead(&live(2), 0x3010).contains("flags.cf = false;"));
 }
