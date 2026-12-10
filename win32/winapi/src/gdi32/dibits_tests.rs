@@ -351,3 +351,46 @@ fn get_dibits_bitfields_section_masks_as_wine() {
         },
     );
 }
+
+/// 32-bit BI_BITFIELDS sections with fields wider and narrower than 8 bits read into 24 bits:
+/// Wine's dibdrv/primitives.c get_field (shift by shift - (8 - len), keep field_masks[len], repeat
+/// the top bits). 10-10-10 (red 0x3ff00000, green 0xffc00, blue 0x3ff): red 0x200 -> 0x80, green
+/// 0x3ff -> 0xff, blue 0x001 -> 0x00. 5-6-5 (0xf800, 0x7e0, 0x1f): red 0x10 -> 0x84, green 0x20
+/// -> 0x82, blue 0x01 -> 0x08.
+#[test]
+fn get_dibits_bitfields_wide_and_narrow_fields_as_wine() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::get_dibits_bitfields_wide_and_narrow_fields_as_wine"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            for (masks, pixel, bgr) in [
+                (
+                    [0x3ff0_0000u32, 0x000f_fc00, 0x0000_03ff],
+                    (0x200u32 << 20) | (0x3ff << 10) | 0x001,
+                    [0x00u8, 0xff, 0x80],
+                ),
+                (
+                    [0xf800, 0x07e0, 0x001f],
+                    (0x10 << 11) | (0x20 << 5) | 0x01,
+                    [0x08, 0x82, 0x84],
+                ),
+            ] {
+                header(ctx, BI, 1, 1, 32, 3);
+                ctx.memory.write::<[u32; 3]>(BI + 40, masks);
+                let hbm =
+                    gdi32::CreateDIBSection(ctx, dc, Ptr::new(BI), 0, Ptr::new(BITS_OUT), 0, 0);
+                let bits = ctx.memory.read::<u32>(BITS_OUT);
+                ctx.memory.write::<u32>(bits, pixel);
+                header(ctx, INFO, 1, 1, 24, 0);
+                assert!(crate::guest::fill(&mut ctx.memory, DATA, 8, 0xaa));
+                assert_eq!(GetDIBits(ctx, dc, hbm, 0, 1, DATA, INFO, 0), 1, "{masks:x?}");
+                assert_eq!(ctx.memory.read::<[u8; 3]>(DATA), bgr, "{masks:x?}");
+            }
+        },
+    );
+}

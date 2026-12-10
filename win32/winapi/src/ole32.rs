@@ -455,8 +455,8 @@ fn parse_guid(ch: &mut dyn FnMut(usize) -> Option<u16>, guid: &mut [u8; 16]) -> 
 /// The CLSID registered for a ProgID: <progid>\CLSID's default value under HKEY_CLASSES_ROOT,
 /// a GUID in braces. HKEY_CLASSES_ROOT is a view of HKEY_CURRENT_USER\Software\Classes over
 /// HKEY_LOCAL_MACHINE\Software\Classes (where installers register classes), so those are
-/// looked in, in that order, then the registry's own HKCR keys. None when it is missing or
-/// isn't a braced GUID.
+/// looked in: HKCU, then keys written through HKCR (the registry's own HKCR tree here), then
+/// HKLM. None when it is missing or isn't a braced GUID.
 // Wine: dlls/combase/combase.c clsid_from_string_reg, open_classes_key
 fn clsid_from_progid(progid: &[u16]) -> Option<[u8; 16]> {
     const HKEY_CLASSES_ROOT: u32 = 0x8000_0000;
@@ -468,11 +468,14 @@ fn clsid_from_progid(progid: &[u16]) -> Option<[u8; 16]> {
             HKEY_CURRENT_USER,
             format!("Software\\Classes\\{name}\\CLSID"),
         ),
+        // (Keys a program wrote through HKEY_CLASSES_ROOT itself are kept in the registry's own
+        // HKCR tree here; on Windows they land in the merged view above HKLM's, so they are
+        // looked at before HKLM.)
+        (HKEY_CLASSES_ROOT, format!("{name}\\CLSID")),
         (
             HKEY_LOCAL_MACHINE,
             format!("Software\\Classes\\{name}\\CLSID"),
         ),
-        (HKEY_CLASSES_ROOT, format!("{name}\\CLSID")),
     ]
     .iter()
     .find_map(|(root, key)| crate::advapi32::registry_string(*root, key, ""))?;
@@ -484,7 +487,8 @@ fn clsid_from_progid(progid: &[u16]) -> Option<[u8; 16]> {
 
 /// CLSIDFromString: a NULL CLSID pointer is E_INVALIDARG; a NULL string is CLSID_NULL and
 /// S_OK; a GUID in braces is parsed (parse_guid). Anything else is looked up as a ProgID
-/// (HKEY_CLASSES_ROOT\<progid>\CLSID: S_OK and its CLSID when registered); otherwise
+/// (HKEY_CLASSES_ROOT\<progid>\CLSID, through clsid_from_progid's HKCU, HKCR, HKLM order: S_OK
+/// and its CLSID when registered); otherwise
 /// CO_E_CLASSSTRING, with the CLSID as the failed parse left it. Only what the registry here
 /// holds (THESEUS_REGISTRY, keys the run created) is found: no ProgID is registered by default,
 /// as Wine's own classes are (faked, for strings that aren't a braced GUID).

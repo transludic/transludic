@@ -169,8 +169,10 @@ pub fn ordinal4(ctx: &mut Context, strIn: u32, ui: u32) -> u32 {
     alloc_bstr(ctx, bytes, strIn)
 }
 
-/// VariantChangeType (ordinal 12): no conversions (DISP_E_TYPEMISMATCH). id Tech 4's WMI query
-/// for the video memory fails before needing one.
+/// VariantChangeType (ordinal 12): no conversions (DISP_E_TYPEMISMATCH), refused through
+/// faked! (Wine's dlls/oleaut32/variant.c VariantChangeTypeEx converts between the VARIANT
+/// types). id Tech 4's WMI query for the video memory fails before needing one.
+// Wine: dlls/oleaut32/variant.c VariantChangeType
 #[win32_derive::dllexport]
 pub fn ordinal12(
     _ctx: &mut Context,
@@ -179,6 +181,11 @@ pub fn ordinal12(
     _wFlags: u16,
     _vt: u16,
 ) -> u32 {
+    crate::faked::faked!(
+        kind: "refused",
+        "oleaut32",
+        "VariantChangeType: no conversions (DISP_E_TYPEMISMATCH)"
+    );
     0x8002_0005
 }
 

@@ -101,7 +101,8 @@ pub struct Bitmap {
     /// 32-bit pixels in Windows' B,G,R,X order (bitmaps the app describes), rather than the
     /// RGBA that our own surfaces use.
     pub bgrx: bool,
-    /// 16-bit pixels' red, green and blue masks: BI_BITFIELDS's, else 5-5-5 (BI_RGB).
+    /// 16- and 32-bit pixels' red, green and blue masks: BI_BITFIELDS's when `bitfields`, else
+    /// the 5-5-5 default (BI_RGB; 32-bit BI_RGB pixels are read as B,G,R,X).
     pub masks: [u32; 3],
     /// `masks` are the bitmap's BI_BITFIELDS masks (a DIB the program described so, at 16 or
     /// 32 bits), not the 5-5-5 default.
@@ -114,19 +115,27 @@ pub struct Bitmap {
 pub const MASKS_555: [u32; 3] = [0x7c00, 0x03e0, 0x001f];
 
 // provenance: wine-port dlls/win32u/dibdrv/primitives.c get_field (lines 2069-2079), dlls/win32u/dibdrv/dc.c calc_shift_and_len (lines 39-63) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
-/// One colour field of a pixel scaled to 8 bits, its top bits repeated into the low ones
-/// (0x1f -> 0xff). Wine: dlls/win32u/dibdrv/primitives.c get_field, with
+/// One colour field of a pixel scaled to 8 bits: a field wider than 8 bits keeps its top 8, a
+/// narrower one has its top bits repeated into the low ones (0x1f -> 0xff). Wine: dlls/win32u/dibdrv/primitives.c get_field, with
 /// dibdrv/dc.c calc_shift_and_len's shift and length.
 pub(crate) fn field(pixel: u32, mask: u32) -> u8 {
     if mask == 0 {
         return 0;
     }
     let shift = mask.trailing_zeros();
-    let len = mask.wrapping_shr(shift).trailing_ones().min(8);
-    let v = (pixel & mask).wrapping_shr(shift); // len bits
-    // The field in the top bits, then its top bits repeated below.
-    let top = v.checked_shl(8u32.saturating_sub(len)).unwrap_or(0) & 0xff;
-    (top | top.checked_shr(len).unwrap_or(0)) as u8
+    let len = mask.wrapping_shr(shift).trailing_ones();
+    // get_field: shift by shift - (8 - len), so the field's top 8 bits land in the low byte (a
+    // wider field drops its low bits, a narrower one moves up); field_masks[len] keeps those
+    // 8 (or len) bits; the top bits are then repeated below.
+    let s = i64::from(shift) - (8 - i64::from(len));
+    let v = if s < 0 {
+        pixel.checked_shl(u32::try_from(-s).unwrap_or(32)).unwrap_or(0)
+    } else {
+        pixel.checked_shr(u32::try_from(s).unwrap_or(32)).unwrap_or(0)
+    };
+    let keep = if len >= 8 { 0xff } else { 0xffu32.checked_shl(8 - len).unwrap_or(0) & 0xff };
+    let v = v & keep;
+    (v | v.checked_shr(len).unwrap_or(0)) as u8
 }
 
 impl std::fmt::Debug for Bitmap {

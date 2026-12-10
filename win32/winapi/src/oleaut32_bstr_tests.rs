@@ -139,3 +139,16 @@ fn bstr_large_source() {
         assert_eq!(ctx.memory.read::<[u8; 3]>(s + len - 1), [0x22, 0, 0]);
     });
 }
+
+/// VariantChangeType (ordinal 12): every conversion is refused (DISP_E_TYPEMISMATCH, ours: Wine
+/// converts), reported through faked!.
+#[test]
+fn variant_change_type_refused_ours() {
+    let mut ctx = context();
+    assert_eq!(ordinal12(&mut ctx, 0x1000, 0x2000, 0, 8), 0x8002_0005);
+    assert!(
+        crate::faked::snapshot()
+            .iter()
+            .any(|(_, area, what, _)| *area == "oleaut32" && what.starts_with("VariantChangeType"))
+    );
+}

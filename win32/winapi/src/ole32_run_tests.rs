@@ -132,8 +132,6 @@ fn ole_run_as_wine() {
         assert_eq!(OleRun(&mut ctx, OBJ), 0xdeadc0de);
         assert_eq!(*seen.borrow(), [CALLBACK_3, CALLBACK_2, CALLBACK_1]);
         assert_eq!(ctx.cpu.regs.esp, esp);
-
-        assert_eq!(OleRun(&mut ctx, 0), 0x8007_0057);
     });
 }
 
@@ -172,6 +170,32 @@ fn clsid_from_string_progid_as_wine() {
             );
             let game: Vec<u16> = "Game.Object".encode_utf16().collect();
             assert_eq!(clsid(ctx, Some(&game), 0xcc), (0, CLSID_STDFONT));
+
+            // The merged view's order: HKCU's class over HKLM's (Wine: open_classes_key, the user
+            // key first), and a class the program registered through HKCR over HKLM's.
+            let other = "{00000000-0000-0000-c000-000000000046}";
+            let other_bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+            for (root, key) in [
+                (0x8000_0001u32, "Software\\Classes\\Game.Object\\CLSID"),
+                (0x8000_0000, "Game.Object2\\CLSID"),
+            ] {
+                let value = [other.as_bytes(), b"\0"].concat();
+                assert_eq!(crate::advapi32::create_and_set(root, key, "", 1, value), 0);
+            }
+            let value = [STDFONT.as_bytes(), b"\0"].concat();
+            assert_eq!(
+                crate::advapi32::create_and_set(
+                    0x8000_0002,
+                    "SOFTWARE\\Classes\\Game.Object2\\CLSID",
+                    "",
+                    1,
+                    value
+                ),
+                0
+            );
+            assert_eq!(clsid(ctx, Some(&game), 0xcc), (0, other_bytes), "HKCU over HKLM");
+            let game2: Vec<u16> = "Game.Object2".encode_utf16().collect();
+            assert_eq!(clsid(ctx, Some(&game2), 0xcc), (0, other_bytes), "HKCR over HKLM");
         },
     );
 }
@@ -214,5 +238,7 @@ fn ole_run_bad_vtable() {
             assert_eq!(OleRun(&mut ctx, OBJ), 0x8007_0057);
         }
         assert!(seen.borrow().is_empty());
+        // A NULL object: E_INVALIDARG (ours; Wine calls through it and faults).
+        assert_eq!(OleRun(&mut ctx, 0), 0x8007_0057);
     });
 }
