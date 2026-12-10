@@ -34,6 +34,8 @@ mod text;
 mod tlj_basics_tests;
 mod window;
 #[cfg(test)]
+mod queue_status_tests;
+#[cfg(test)]
 mod tests_thread_quit;
 #[cfg(test)]
 mod tests_wndproc_guard;

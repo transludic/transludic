@@ -1456,30 +1456,12 @@ pub fn MsgWaitForMultipleObjectsEx(
     dwWakeMask: u32,
     dwFlags: u32,
 ) -> u32 {
-    const MWMO_WAITALL: u32 = 1;
-    const MWMO_ALERTABLE: u32 = 2;
-    let alertable = dwFlags & MWMO_ALERTABLE != 0;
-    if alertable && crate::kernel32::run_apcs(ctx) {
-        return crate::kernel32::WAIT_IO_COMPLETION;
-    }
-    let r = MsgWaitForMultipleObjects(
-        ctx,
-        nCount,
-        pHandles,
-        dwFlags & MWMO_WAITALL != 0,
-        dwMilliseconds,
-        dwWakeMask,
-    );
-    if r == nCount && alertable && crate::kernel32::run_apcs(ctx) {
-        return crate::kernel32::WAIT_IO_COMPLETION;
-    }
-    r
+    msg_wait(ctx, nCount, pHandles, dwMilliseconds, dwWakeMask, dwFlags)
 }
 
-/// SDL_WaitEventTimeout's wait for input, and StarCraft's for its network provider's thread.
-/// A handle already signalled (or signalled during a short sleep) is reported; otherwise it
-/// reports input, so the caller pumps its queue (PeekMessage hands over the turn and runs the
-/// timers).
+/// Wine: dlls/user32/message.c MsgWaitForMultipleObjects: MsgWaitForMultipleObjectsEx with
+/// MWMO_WAITALL for `fWaitAll`. SDL_WaitEventTimeout waits for input this way, and StarCraft
+/// for its network provider's thread.
 #[win32_derive::dllexport]
 pub fn MsgWaitForMultipleObjects(
     ctx: &mut Context,
@@ -1487,27 +1469,78 @@ pub fn MsgWaitForMultipleObjects(
     pHandles: Ptr<u32>,
     fWaitAll: bool,
     dwMilliseconds: u32,
-    _dwWakeMask: u32,
+    dwWakeMask: u32,
 ) -> u32 {
-    // The handles are looked at (without waiting) before and after the sleep: a program that
-    // waits for another thread this way (StarCraft's network providers signal an event when
-    // they've started) has to see it signalled.
-    let handles = crate::kernel32::read_handles(ctx, nCount, pHandles);
-    let signalled = |ctx: &mut Context| {
-        if handles.is_empty() {
-            return None;
-        }
-        match crate::kernel32::wait_handles(ctx, &handles, fWaitAll, 0) {
-            crate::kernel32::WAIT_TIMEOUT | crate::kernel32::WAIT_FAILED => None,
-            r => Some(r),
-        }
+    let flags = if fWaitAll { MWMO_WAITALL } else { 0 };
+    msg_wait(ctx, nCount, pHandles, dwMilliseconds, dwWakeMask, flags)
+}
+
+const MWMO_WAITALL: u32 = 1;
+const MWMO_ALERTABLE: u32 = 2;
+const MWMO_INPUTAVAILABLE: u32 = 4;
+
+fn msg_wait(
+    ctx: &mut Context,
+    nCount: u32,
+    pHandles: Ptr<u32>,
+    dwMilliseconds: u32,
+    mask: u32,
+    flags: u32,
+) -> u32 {
+    const INFINITE: u32 = 0xffff_ffff;
+    const MAXIMUM_WAIT_OBJECTS: u32 = 64;
+    if nCount > MAXIMUM_WAIT_OBJECTS - 1 {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return crate::kernel32::WAIT_FAILED;
+    }
+    let alertable = flags & MWMO_ALERTABLE != 0;
+    let wait_all = flags & MWMO_WAITALL != 0;
+    // Wine: wait_objects(..., wake_mask, changed_mask): the queue's wake bits count only with
+    // MWMO_INPUTAVAILABLE, its changed bits always (server/queue.c get_queue_status).
+    let wake_mask = if flags & MWMO_INPUTAVAILABLE != 0 {
+        mask
+    } else {
+        0
     };
-    if let Some(r) = signalled(ctx) {
-        return r;
+    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+    // The handles are looked at (without waiting) at each turn of the wait: a program that
+    // waits for another thread this way (StarCraft's network providers signal an event when
+    // they've started) sees it signalled. A signalled handle comes before the queue (Wine:
+    // the queue is the last handle of the wait).
+    let handles = crate::kernel32::read_handles(ctx, nCount, pHandles);
+    let start = host::host().time();
+    loop {
+        if !handles.is_empty() {
+            match crate::kernel32::wait_handles(ctx, &handles, wait_all, 0) {
+                crate::kernel32::WAIT_TIMEOUT => {}
+                r => return r,
+            }
+        }
+        let (wake, changed) = super::message::queue_bits(ctx);
+        if wake & wake_mask != 0 || changed & mask != 0 {
+            return nCount; // WAIT_OBJECT_0 + nCount: the queue
+        }
+        // Queued APCs only when nothing is ready (Wine's wait: the objects first; msg.c
+        // test_MsgWaitForMultipleObjects: "even with MWMO_ALERTABLE window events are
+        // preferred").
+        if alertable && crate::kernel32::run_apcs(ctx) {
+            return crate::kernel32::WAIT_IO_COMPLETION;
+        }
+        let waited = host::host().time().wrapping_sub(start);
+        if dwMilliseconds != INFINITE && waited >= dwMilliseconds {
+            return crate::kernel32::WAIT_TIMEOUT;
+        }
+        // Meanwhile winapi's periodic work goes on (timer callbacks, the audio mixer), as a
+        // message loop's would, and other threads run; input is looked for again at least
+        // every 10 ms.
+        if ctx.thread_id == super::message::MAIN_THREAD_ID {
+            super::message::pump_work(ctx);
+        }
+        let left = if dwMilliseconds == INFINITE {
+            10
+        } else {
+            (dwMilliseconds - waited).min(10)
+        };
+        crate::kernel32::Sleep(ctx, left);
     }
-    crate::kernel32::Sleep(ctx, dwMilliseconds.min(1));
-    if let Some(r) = signalled(ctx) {
-        return r;
-    }
-    nCount // WAIT_OBJECT_0 + nCount: input is available
 }
