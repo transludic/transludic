@@ -910,11 +910,12 @@ pub fn LoadMenuIndirectW(ctx: &mut Context, lpMenuTemplate: u32) -> HMENU {
 fn load_menu_indirect(ctx: &mut Context, template: u32) -> HMENU {
     let (mut lo, mut hi) = (0usize, 0x1_0000usize);
     while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
+        // (lo < hi: no overflow or underflow.)
+        let mid = lo.saturating_add(hi.saturating_sub(lo).saturating_add(1) >> 1);
         if crate::guest::bytes(&ctx.memory, template, mid).is_some() {
             lo = mid;
         } else {
-            hi = mid - 1;
+            hi = mid.saturating_sub(1);
         }
     }
     match crate::guest::bytes(&ctx.memory, template, lo) {

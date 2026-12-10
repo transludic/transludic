@@ -353,6 +353,7 @@ impl State {
     }
 }
 
+// Wine: dlls/user32/win.c CreateWindowExA (WIN_CreateWindowEx, NtUserCreateWindowEx)
 #[win32_derive::dllexport]
 pub fn CreateWindowExA(
     ctx: &mut Context,
@@ -400,6 +401,7 @@ pub fn CreateWindowExA(
     hwnd
 }
 
+// Wine: dlls/user32/win.c CreateWindowExW (WIN_CreateWindowEx, NtUserCreateWindowEx)
 #[win32_derive::dllexport]
 pub fn CreateWindowExW(
     ctx: &mut Context,
