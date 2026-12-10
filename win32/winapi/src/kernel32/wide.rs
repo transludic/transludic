@@ -735,9 +735,12 @@ pub fn GetFileAttributesExA(
     ctx.memory.write::<u32>(lpFileInformation, attrs);
     for (i, t) in times.iter().enumerate() {
         // Three FILETIMEs, each two DWORDs (4-byte aligned in the structure).
-        let at = lpFileInformation + 4 + 8 * i as u32;
+        let at = lpFileInformation
+            .wrapping_add(4)
+            .wrapping_add((i as u32).wrapping_mul(8));
         ctx.memory.write::<u32>(at, *t as u32);
-        ctx.memory.write::<u32>(at + 4, (*t >> 32) as u32);
+        ctx.memory
+            .write::<u32>(at.wrapping_add(4), (*t >> 32) as u32);
     }
     ctx.memory
         .write::<u32>(lpFileInformation + 28, (size >> 32) as u32);
