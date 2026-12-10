@@ -1190,6 +1190,14 @@ pub fn SetWindowPos(
             _ => {}
         }
     }
+    // SWP_HIDEWINDOW (0x80) hides and SWP_SHOWWINDOW (0x40) shows the window (its WS_VISIBLE;
+    // Wine: dlls/win32u/window.c set_window_pos -> the window's style). Activation isn't
+    // modelled here (as ShowWindow's SW_SHOWNA).
+    if uFlags & 0x80 != 0 {
+        super::set_visible(hWnd, 0);
+    } else if uFlags & 0x40 != 0 {
+        super::set_visible(hWnd, 8);
+    }
     if uFlags & (SWP_NOSIZE | SWP_NOMOVE) == SWP_NOSIZE | SWP_NOMOVE {
         return true;
     }

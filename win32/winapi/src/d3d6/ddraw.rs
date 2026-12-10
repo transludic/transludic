@@ -158,6 +158,24 @@ fn set_display_mode(ctx: &mut Context, w: u32, h: u32, bpp: u32) -> u32 {
     DD_OK
 }
 
+/// RestoreDisplayMode: user32's display mode goes back to the registry's (WM_DISPLAYCHANGE on a
+/// change; Wine: ddraw7_RestoreDisplayMode -> wined3d_restore_display_modes). The d3d6 mode the
+/// primary and the host window are sized from stays the program's last SetDisplayMode (faked:
+/// Wine's GetDisplayMode reports the registry's mode again).
+fn restore_display_mode(ctx: &mut Context) -> u32 {
+    if crate::user32::set_mode(None) {
+        crate::user32::broadcast_display_change(ctx);
+    }
+    if lock().mode.is_some() {
+        crate::faked::faked!(
+            kind: "differs",
+            "ddraw",
+            "d3d6: RestoreDisplayMode keeps the program's mode for its surfaces and window (Wine: the registry's mode)"
+        );
+    }
+    DD_OK
+}
+
 /// The video memory the surfaces take: free memory goes down as textures are made (the Dark
 /// Engine makes one and checks, refusing a driver whose free memory doesn't change).
 fn vid_mem_used() -> u32 {
@@ -432,9 +450,9 @@ pub mod IDirectDraw {
 
     /// HRESULT ()
     #[win32_derive::dllexport]
-    pub fn RestoreDisplayMode(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn RestoreDisplayMode(ctx: &mut Context, _this: u32) -> u32 {
         note("IDirectDraw::RestoreDisplayMode");
-        DD_OK
+        restore_display_mode(ctx)
     }
 
     /// HRESULT (HWND hWnd; DWORD dwFlags)
@@ -734,9 +752,9 @@ pub mod IDirectDraw4 {
 
     /// HRESULT ()
     #[win32_derive::dllexport]
-    pub fn RestoreDisplayMode(_ctx: &mut Context, _this: u32) -> u32 {
+    pub fn RestoreDisplayMode(ctx: &mut Context, _this: u32) -> u32 {
         note("IDirectDraw4::RestoreDisplayMode");
-        DD_OK
+        restore_display_mode(ctx)
     }
 
     /// HRESULT (HWND hWnd; DWORD dwFlags)

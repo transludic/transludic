@@ -168,6 +168,11 @@ fn style_bits_follow_visibility_and_topmost() {
             assert_eq!(GetWindowLongA(ctx, h, -20), 0x8);
             assert!(SetWindowPos(ctx, h, 0xffff_fffe, 0, 0, 0, 0, 0x3));
             assert_eq!(GetWindowLongA(ctx, h, -20), 0);
+            // SWP_SHOWWINDOW / SWP_HIDEWINDOW (ddraw7.c test_window_style hides it this way).
+            assert!(SetWindowPos(ctx, h, 0, 0, 0, 0, 0, 0x3 | 0x4 | 0x40));
+            assert_eq!(GetWindowLongA(ctx, h, -16), 0x10cf_0000);
+            assert!(SetWindowPos(ctx, h, 0xffff_fffe, 0, 0, 0, 0, 0x3 | 0x80));
+            assert_eq!(GetWindowLongA(ctx, h, -16), 0x00cf_0000);
         },
     );
 }
