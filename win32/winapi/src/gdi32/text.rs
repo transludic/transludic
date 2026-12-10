@@ -3470,6 +3470,7 @@ mod tests {
             pixels: PIXELS,
             bgrx: true,
             masks: MASKS_555,
+            bitfields: false,
             dib: true,
         }
     }
