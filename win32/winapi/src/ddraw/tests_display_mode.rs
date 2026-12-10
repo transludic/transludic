@@ -313,9 +313,9 @@ fn redundant_mode_set_and_restore_all_surfaces() {
 
 /// The DirectDraw object destroyed by the release of the palette that held it (IDirectDraw7's
 /// CreatePalette holds a reference: Wine's ifaceToRelease) restores the mode in that release:
-/// the exclusive window takes the registry's mode, then WM_DISPLAYCHANGE (Wine: ddraw_destroy ->
-/// SetCooperativeLevel(NULL, DDSCL_NORMAL) -> RestoreDisplayMode, still exclusive). A later
-/// object's release sends nothing.
+/// WM_DISPLAYCHANGE only, no window resized (Wine: ddraw_destroy -> SetCooperativeLevel(NULL,
+/// DDSCL_NORMAL) leaves no swapchain window: device_parent_mode_changed has "Nothing to
+/// resize"). A later object's release sends nothing.
 #[test]
 fn holder_release_sends_its_display_change() {
     in_own_process(
@@ -351,18 +351,65 @@ fn holder_release_sends_its_display_change() {
             assert_eq!(crate::user32::display_mode(), (800, 600, 32));
             assert_eq!(IDirectDrawPalette::Release(ctx, pal), 0);
             let msgs: Vec<u32> = log.borrow().iter().map(|m| m.1).collect();
-            assert_eq!(
-                msgs,
-                [WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_DISPLAYCHANGE]
-            );
+            assert_eq!(msgs, [WM_DISPLAYCHANGE]);
             assert_eq!(crate::user32::display_mode(), registry);
-            assert_eq!(rect(hwnd), crate::RECT::from_size(registry.0, registry.1));
+            assert_eq!(rect(hwnd), crate::RECT::from_size(800, 600));
             // Nothing is left over for an unrelated object's release.
             log.borrow_mut().clear();
             assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
             let dd = ctx.memory.read::<u32>(OUT);
             assert_eq!(IDirectDraw::Release(ctx, dd), 0);
             assert!(log.borrow().is_empty());
+        },
+    );
+}
+
+/// The release that destroys the object may come from SetPalette(NULL): the surface's palette
+/// goes, and with it the palette's holder reference, the object's last. Its WM_DISPLAYCHANGE goes
+/// out in that SetPalette (Wine: ddraw_surface_set_palette releases the old palette, whose
+/// ddraw_palette_Release releases ifaceToRelease, ddraw_destroy restoring the mode).
+#[test]
+fn set_palette_null_sends_the_display_change() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::set_palette_null_sends_the_display_change"
+        ),
+        || {
+            let (mut ctx, log) = setup(
+                Rc::new(RefCell::new((0, 0))),
+                Rc::new(RefCell::new(Vec::new())),
+            );
+            let ctx = &mut ctx;
+            let hwnd = 1;
+            let registry = crate::user32::registry_mode();
+            let dd7 = create7(ctx); // the IID and vtables
+            assert_eq!(IDirectDraw7::Release(ctx, dd7), 0);
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirectDraw::QueryInterface(ctx, dd, IID7, OUT), DD::OK);
+            let dd7 = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, hwnd, DDSCL_EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 800, 600, 8), DD::OK);
+            let p = primary(ctx, dd);
+            ctx.memory[0x3000..][..1024].fill(0);
+            assert_eq!(
+                IDirectDraw7::CreatePalette(ctx, dd7, 0x4 | 0x40, 0x3000, OUT, 0),
+                DD::OK
+            );
+            let pal = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirectDrawSurface::SetPalette(ctx, p, pal), DD::OK);
+            assert_eq!(IDirectDrawPalette::Release(ctx, pal), 1);
+            assert_eq!(IDirectDraw7::Release(ctx, dd7), 1);
+            assert_eq!(IDirectDraw::Release(ctx, dd), 0);
+            log.borrow_mut().clear();
+            assert_eq!(IDirectDrawSurface::SetPalette(ctx, p, 0), DD::OK);
+            let msgs: Vec<u32> = log.borrow().iter().map(|m| m.1).collect();
+            assert_eq!(msgs, [WM_DISPLAYCHANGE]);
+            assert_eq!(crate::user32::display_mode(), registry);
         },
     );
 }

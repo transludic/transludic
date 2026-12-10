@@ -50,6 +50,10 @@ pub struct WndInfo {
     pub extra: Vec<u8>,
     pub rect: RECT,
     pub visible: bool,
+    /// Hidden only by SetWindowLong(GWL_STYLE) clearing WS_VISIBLE (a fullscreen program's
+    /// WS_POPUP restyle), not by ShowWindow or SetWindowPos: it keeps the host window
+    /// (take_host_window), as a style change is no hand-over of the screen.
+    pub style_hidden: bool,
 }
 
 #[derive(Default)]
@@ -531,6 +535,7 @@ pub fn create_window_ex(
                     bottom: y + h,
                 },
                 visible: style & WS_VISIBLE != 0,
+                style_hidden: false,
             },
         );
         hwnd
@@ -681,6 +686,14 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
             // sets it, and the old style returned has it (Wine: dlls/win32u/window.c
             // set_window_long, GWL_STYLE: the new style, WS_VISIBLE included, replaces the old).
             let old = (w.style & !WS_VISIBLE) | if w.visible { WS_VISIBLE } else { 0 };
+            if w.visible && value & WS_VISIBLE == 0 {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "user32",
+                    "SetWindowLong(GWL_STYLE) hiding a window: no WM_STYLECHANGING/WM_STYLECHANGED, and the host window stays with it"
+                );
+            }
+            w.style_hidden = (w.visible || w.style_hidden) && value & WS_VISIBLE == 0;
             w.visible = value & WS_VISIBLE != 0;
             w.style = value;
             return old;
@@ -798,6 +811,7 @@ pub fn IsWindowVisible(_ctx: &mut Context, hWnd: HWND) -> bool {
 /// ShowWindow's bookkeeping (window.rs posts the activation messages).
 pub fn set_visible(hwnd: HWND, cmd: u32) -> bool {
     let r = with_window(hwnd, |w| {
+        w.style_hidden = false;
         (std::mem::replace(&mut w.visible, cmd != 0), w.style)
     });
     // SW_SHOWNOACTIVATE (4), SW_SHOWMINNOACTIVE (7) and SW_SHOWNA (8) show without activating.
@@ -861,7 +875,7 @@ pub fn take_host_window(ctx: &mut Context, hwnd: u32) {
         .borrow()
         .windows
         .get(&old)
-        .is_some_and(|w| w.visible);
+        .is_some_and(|w| w.visible || w.style_hidden);
     if !top_level || old == hwnd || old_shown {
         return;
     }
@@ -1315,6 +1329,7 @@ pub fn create_dialog(ctx: &mut Context, parent: u32, dlgproc: u32, param: u32) -
                 extra: vec![0; 30], // DLGWINDOWEXTRA
                 rect: RECT::default(),
                 visible: false,
+                style_hidden: false,
             },
         );
         hwnd

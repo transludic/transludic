@@ -420,12 +420,20 @@ pub fn get_palette(ctx: &mut Context, this: u32, out: u32) -> DD {
     }
 }
 
+/// set_palette (below), then the WM_DISPLAYCHANGE of a DirectDraw object whose last reference it
+/// dropped (a palette's or surface's holder reference; ddraw::send_pending_display_change).
+pub fn set_palette(ctx: &mut Context, this: u32, palette: u32) -> DD {
+    let hr = set_palette_inner(ctx, this, palette);
+    crate::ddraw::ddraw::send_pending_display_change(ctx);
+    hr
+}
+
 /// Wine: dlls/ddraw/surface.c ddraw_surface_set_palette: a DDPCAPS_ALPHA palette on a surface
 /// that isn't a texture is DDERR_INVALIDSURFACETYPE; a surface that isn't palette-indexed
 /// is DDERR_INVALIDPIXELFORMAT; the new palette gets a reference and the old one loses the
 /// surface's; a primary's palette is the screen's (DDPCAPS_PRIMARYSURFACE moves to it) and the
 /// screen is shown with it.
-pub fn set_palette(ctx: &mut Context, this: u32, palette: u32) -> DD {
+fn set_palette_inner(ctx: &mut Context, this: u32, palette: u32) -> DD {
     let (s, _) = surf!("SetPalette", this);
     let new = if palette == 0 {
         None
@@ -1746,13 +1754,21 @@ pub(super) fn set_complex_next(s: &SurfRc, next: Option<&SurfRc>) {
     s.borrow_mut().flip_next = link;
 }
 
+/// delete_attached_surface (below), then the WM_DISPLAYCHANGE of a DirectDraw object whose last
+/// reference it dropped (a surface's holder reference; ddraw::send_pending_display_change).
+pub fn delete_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
+    let hr = delete_attached_surface_inner(ctx, this, attach);
+    crate::ddraw::ddraw::send_pending_display_change(ctx);
+    hr
+}
+
 /// IDirectDrawSurface*::DeleteAttachedSurface. Wine: dlls/ddraw/surface.c
 /// ddraw_surface_delete_attached_surface: NULL is DDERR_CANNOTDETACHSURFACE; a surface a flip
 /// chain can take goes the flip branch (not this one's next: DDERR_SURFACENOTATTACHED, as the
 /// probe recorded under Wine 12); any other not attached to this one is
 /// DDERR_CANNOTDETACHSURFACE, one attached through another interface DDERR_SURFACENOTATTACHED.
 /// Detached, it loses the reference the attachment held.
-pub fn delete_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
+fn delete_attached_surface_inner(ctx: &mut Context, this: u32, attach: u32) -> DD {
     let (s, _) = surf!("DeleteAttachedSurface", this);
     let Some((a, _)) = surface_of(attach) else {
         return DD::ERR_CANNOTDETACHSURFACE;

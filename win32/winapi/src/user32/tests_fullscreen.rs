@@ -199,3 +199,35 @@ fn set_style_sets_visibility() {
         },
     );
 }
+
+/// Policy (no Wine counterpart: the host window is ours): a window hidden only by its style
+/// (SetWindowLong(GWL_STYLE, WS_POPUP), a fullscreen program's restyle) keeps the host window when
+/// another top-level window is shown; one hidden by ShowWindow hands it over.
+#[test]
+fn style_hide_keeps_the_host_window() {
+    in_own_process(
+        concat!(module_path!(), "::style_hide_keeps_the_host_window"),
+        || {
+            let (mut ctx, _log) = setup();
+            let ctx = &mut ctx;
+            let host = |_: &mut runtime::Context| {
+                state()
+                    .window
+                    .borrow()
+                    .as_ref()
+                    .map(|w| w.borrow().hwnd.to_raw())
+            };
+            let a = window(ctx, 0x10cf_0000, 100, 100);
+            assert_eq!(host(ctx), Some(a));
+            SetWindowLongA(ctx, HWND::from_raw(a), -16, 0x8000_0000); // WS_POPUP
+            assert!(!IsWindowVisible(ctx, HWND::from_raw(a)));
+            let b = window(ctx, 0x00cf_0000, 100, 100);
+            ShowWindow(ctx, HWND::from_raw(b), 5);
+            assert_eq!(host(ctx), Some(a));
+            ShowWindow(ctx, HWND::from_raw(b), 0);
+            ShowWindow(ctx, HWND::from_raw(a), 0);
+            ShowWindow(ctx, HWND::from_raw(b), 5);
+            assert_eq!(host(ctx), Some(b));
+        },
+    );
+}

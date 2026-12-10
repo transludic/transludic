@@ -1133,6 +1133,14 @@ pub fn set_cooperative_level(ctx: &mut Context, this: u32, hwnd: u32, flags: u32
         );
     }
     if restore {
+        // Wine restores the mode while the object is still exclusive (cooperative_level is
+        // stored last), so device_parent_mode_changed refits the window (test_coop_level_mode_set
+        // 3988-4004); here the level is already DDSCL_NORMAL and the window keeps its size.
+        crate::faked::faked!(
+            kind: "differs",
+            "ddraw",
+            "SetCooperativeLevel(DDSCL_NORMAL) leaving exclusive mode restores the mode without fitting the window to it"
+        );
         restore_display_mode(ctx, this);
     }
     DD::OK
@@ -1265,7 +1273,10 @@ pub fn set_display_mode(
         // desktop rect, SWP_SHOWWINDOW | SWP_NOACTIVATE)), before the program hears of the mode.
         Some(window) if window != 0 => {
             use crate::user32::fullscreen::{SWP_NOACTIVATE, set_window_pos_notified};
-            if host.as_ref().is_none_or(|h| h.borrow().hwnd.to_raw() != window) {
+            if host
+                .as_ref()
+                .is_none_or(|h| h.borrow().hwnd.to_raw() != window)
+            {
                 crate::faked::faked!(
                     kind: "differs",
                     "ddraw",
@@ -1308,8 +1319,9 @@ pub fn set_display_mode(
 /// (WM_DISPLAYCHANGE to the top-level windows) and the surfaces are lost. An exclusive window
 /// first takes the registry mode's size, as for SetDisplayMode (Wine: device_parent_mode_changed;
 /// tests/ddraw1.c test_coop_level_mode_set: WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_SIZE,
-/// then WM_DISPLAYCHANGE, and the window rect is the registry's). The depth goes back to the
-/// desktop's 32 bits.
+/// then WM_DISPLAYCHANGE, and the window rect is the registry's). When that window is the host
+/// window the canvas follows at once (the coordinator's waiver of ddmode design condition 2 for
+/// this one call, 12-10). The depth goes back to the desktop's 32 bits.
 pub fn restore_display_mode(ctx: &mut Context, this: u32) -> DD {
     let Some(mut dd) = state().get_ddraw(this) else {
         return DD::ERR_INVALIDOBJECT;
@@ -1343,5 +1355,6 @@ pub fn fit_window_to_registry_mode(ctx: &mut Context, window: u32) {
         i32::try_from(w).unwrap_or(i32::MAX),
         i32::try_from(h).unwrap_or(i32::MAX),
     );
-    set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE);
+    // SWP_SHOWWINDOW (0x40), as Wine's: the window is shown too.
+    set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
 }

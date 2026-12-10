@@ -30,6 +30,7 @@ fn window(hwnd: u32) {
         extra: vec![],
         rect: crate::RECT::default(),
         visible: false,
+        style_hidden: false,
     };
     crate::user32::state().windows.borrow_mut().windows.insert(hwnd, info);
 }
