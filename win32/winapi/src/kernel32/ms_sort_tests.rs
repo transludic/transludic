@@ -109,18 +109,24 @@ fn german_phone_book() {
 }
 
 /// Word sort (UCODEREF 3.1.5.2.14 PUNCTUATION): the hyphen (nt4 55, 6 130 2 2) is stored as a
-/// special weight, (Length(UnicodeWeights) << 2) | 0x8003 then SM and AW, after the fifth
-/// separator; SORT_STRINGSORT stores it as a symbol, in the Unicode weights.
+/// special weight, ((0x1fff - Length(UnicodeWeights)) << 2) | 0x8003 then SM and AW, after the
+/// fifth separator (Open 1: the later punctuation sorts first, as Wine 12's recorded results,
+/// from real-Windows-validated Wine tests, have it); SORT_STRINGSORT stores it as a symbol, in
+/// the Unicode weights.
 #[test]
 fn word_sort_and_string_sort() {
-    // c 14 10, o 14 124, p 14 126 (nt4 109, 121, 122); the hyphen at position 2: 0x800b.
+    // c 14 10, o 14 124, p 14 126 (nt4 109, 121, 122); the hyphen at position 2: 0xfff7.
     assert_eq!(
         key("co-op", EN_US, 0),
         [
-            0x0e, 0x0a, 0x0e, 0x7c, 0x0e, 0x7c, 0x0e, 0x7e, 1, 1, 1, 1, 0x80, 0x0b, 0x06, 0x82, 0
+            0x0e, 0x0a, 0x0e, 0x7c, 0x0e, 0x7c, 0x0e, 0x7e, 1, 1, 1, 1, 0xff, 0xf7, 0x06, 0x82, 0
         ]
     );
     assert_eq!(cmp(EN_US, 0, "co-op", "coop"), Greater);
+    // comparestring.wine: ab- < a'b < a-b < -ab (apostrophe nt4 49, 6 128 2 2).
+    assert_eq!(cmp(EN_US, 0, "ab-", "a'b"), Less);
+    assert_eq!(cmp(EN_US, 0, "a'b", "a-b"), Less);
+    assert_eq!(cmp(EN_US, 0, "a-b", "-ab"), Less);
     assert_eq!(cmp(EN_US, SORT_STRINGSORT, "co-op", "coop"), Less);
     assert_eq!(
         key("co-op", EN_US, SORT_STRINGSORT),
@@ -175,24 +181,38 @@ fn french_reverse_diacritics() {
 }
 
 /// Kana (UCODEREF 3.1.5.2.14 EASTASIA_SPECIAL): あ is 3 2 2 39 (nt4 4344), ア 3 2 2 7 (nt4
-/// 4434). The UW is (KANA 34, AW); W6 = (CW | 0xc4) & ISOLATE_KANA (0xe4), W7 = .. & 0xc5.
+/// 4434), ぁ 3 2 2 37 (nt4 4343). The UW is (KANA 34, AW); X = (CW | 0xc4), W4 = X &
+/// ISOLATE_SMALL (0xc6, Open 7), W6 = X & ISOLATE_KANA (0xe4), W7 = X & ISOLATE_WIDTH (0xc5).
 #[test]
 fn kana() {
     assert_eq!(
         key("あ", EN_US, 0),
-        [0x22, 0x02, 1, 1, 1, 0xe4, 0xff, 0xc5, 0xff, 1, 0]
+        [
+            0x22, 0x02, 1, 1, 1, 0xc6, 0xff, 0xe4, 0xff, 0xc5, 0xff, 1, 0
+        ]
     );
     assert_eq!(
         key("ア", EN_US, 0),
-        [0x22, 0x02, 1, 1, 1, 0xc4, 0xff, 0xc5, 0xff, 1, 0]
+        [
+            0x22, 0x02, 1, 1, 1, 0xc6, 0xff, 0xc4, 0xff, 0xc5, 0xff, 1, 0
+        ]
     );
     assert_eq!(cmp(EN_US, 0, "ア", "あ"), Less);
     assert_eq!(cmp(EN_US, NORM_IGNOREKANATYPE, "ア", "あ"), Equal);
+    // Small kana first (Open 7, comparestring.wine), ahead of kana type and width; not with
+    // NORM_IGNORENONSPACE.
+    assert_eq!(cmp(EN_US, 0, "ぁ", "あ"), Less);
+    assert_eq!(cmp(EN_US, 0, "ぁ", "ア"), Less);
+    assert_eq!(
+        cmp(EN_US, NORM_IGNOREKANATYPE | NORM_IGNOREWIDTH, "ぁ", "ア"),
+        Less
+    );
+    assert_eq!(cmp(EN_US, NORM_IGNORENONSPACE, "ぁ", "あ"), Equal);
     // ゝ (nt4 4431, 3 0 2 39: AW 0 is PW_REPEAT) repeats か's weight (nt4 4353, 3 10 2 39).
     assert_eq!(
         key("かゝ", EN_US, 0),
         [
-            0x22, 0x0a, 0x22, 0x0a, 1, 1, 1, 0xe4, 0xff, 0xc5, 0xff, 1, 0
+            0x22, 0x0a, 0x22, 0x0a, 1, 1, 1, 0xc6, 0xff, 0xe4, 0xff, 0xc5, 0xff, 1, 0
         ]
     );
 }
@@ -524,13 +544,6 @@ type Cell = (
     &'static str,
     &'static str,
 );
-const WORD_SORT_ROWS: &[u32] = &[0, 1, 2, 0x10, 0x20, 0x30000];
-const WORD_SORT: &str = "word sort: UCODEREF 3.1.5.2.14 stores PUNCTUATION's position as \
-    Length(UnicodeWeights), ascending in the key, so the earlier hyphen sorts first (-ab < a-b \
-    < ab-); Wine 12 sorts the later one first";
-const SMALL_KANA: &str = "small kana: U+3041 (nt4 4343, 3 2 2 37) differs from U+3042 (3 2 2 \
-    39) only in the CW bit UCODEREF's W4 (ISOLATE_SMALL) would hold, but ExtraWeightType has \
-    only W6 and W7 and only those are stored; Wine 12 orders small kana by it";
 const LINGUISTIC_CASE: &str = "LINGUISTIC_IGNORECASE (Vista+, Open 5) as NORM_IGNORECASE: the \
     width bit stays (CASE_UPPER_MASK 0xe7), as the docs say it \"ignores only actual linguistic \
     casing\"; Wine 12 also ignores width";
@@ -539,39 +552,6 @@ const LINGUISTIC_DIACRITIC: &str = "LINGUISTIC_IGNOREDIACRITIC (Vista+, Open 5) 
     diacritics only, not separate nonspacing marks (the docs: \"does not always produce \
     predictable results when used with decomposed characters\")";
 const ALGORITHM_CELLS: &[Cell] = &[
-    (
-        Some(WORD_SORT_ROWS),
-        "0061.002d.0062",
-        "0061.0062.002d",
-        WORD_SORT,
-    ),
-    (
-        Some(WORD_SORT_ROWS),
-        "0061.002d.0062",
-        "002d.0061.0062",
-        WORD_SORT,
-    ),
-    (
-        Some(WORD_SORT_ROWS),
-        "0061.0062.002d",
-        "002d.0061.0062",
-        WORD_SORT,
-    ),
-    (
-        Some(WORD_SORT_ROWS),
-        "0061.0062.002d",
-        "0061.0027.0062",
-        WORD_SORT,
-    ),
-    (
-        Some(WORD_SORT_ROWS),
-        "002d.0061.0062",
-        "0061.0027.0062",
-        WORD_SORT,
-    ),
-    (None, "3042", "3041", SMALL_KANA),
-    (None, "30a2", "3041", SMALL_KANA),
-    (None, "ff71", "3041", SMALL_KANA),
     (Some(&[0x10]), "0061", "ff21", LINGUISTIC_CASE),
     (Some(&[0x10]), "0061", "ff41", LINGUISTIC_CASE),
     (Some(&[0x10]), "0041", "ff21", LINGUISTIC_CASE),
@@ -584,6 +564,11 @@ const ALGORITHM_CELLS: &[Cell] = &[
     (Some(&[0x20]), "0061.0300", "00e0", LINGUISTIC_DIACRITIC),
     (Some(&[0x20]), "0061.0300", "00c0", LINGUISTIC_DIACRITIC),
     (Some(&[0x20]), "304b.3099", "304c", LINGUISTIC_DIACRITIC),
+    // Under NORM_IGNORENONSPACE the small-kana W4 group gives way to `ff 02` (Open 7); Wine 12
+    // keeps it under LINGUISTIC_IGNOREDIACRITIC, which it doesn't treat as NORM_IGNORENONSPACE.
+    (Some(&[0x20]), "3042", "3041", LINGUISTIC_DIACRITIC),
+    (Some(&[0x20]), "30a2", "3041", LINGUISTIC_DIACRITIC),
+    (Some(&[0x20]), "ff71", "3041", LINGUISTIC_DIACRITIC),
     (
         Some(&[0x20]),
         "0072.00e9.0073.0075.006d.00e9",

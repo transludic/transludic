@@ -37,9 +37,21 @@
 //!   167 2`, so the AW column is the script member (82, 84, 86: ascending, next to the
 //!   syllables') and the DW column the primary weight, as EXTENSION_A's (AW, DW) does. Read
 //!   literally, a lone U+1100 would be SM 2, ahead of every script.
-//! - Open 1: PUNCTUATION stores Position = Length(UnicodeWeights); the bytes written are
-//!   GetPositionSpecialWeight of it ((Position << 2) | 0x8003, 3.1.5.2.15), which keeps the key
-//!   free of 0/1 bytes. Orderings are the same either way.
+//! - Open 1 (Wine-followed): PUNCTUATION stores Position = Length(UnicodeWeights), written in
+//!   GetPositionSpecialWeight's form ((x << 2) | 0x8003, 3.1.5.2.15, which keeps 0/1 bytes out
+//!   of the key). The pseudocode leaves the order of positions ambiguous; read literally it puts
+//!   the earlier punctuation first ("-ab" < "a-b" < "ab-"). Wine 12's recorded results
+//!   (comparestring.wine) put the later one first, and on this point, a reading of ambiguous
+//!   pseudocode rather than table data, they are followed: Wine's locale tests are validated
+//!   against real Windows (coordinator decision, 2026-12-09). So x is 0x1fff - Position.
+//! - Open 7 (Wine-followed): EASTASIA_SPECIAL computes W4 = ExtraWeight & ISOLATE_SMALL for kana
+//!   but ExtraWeightType keeps only W6 and W7, and ISOLATE_SMALL is undefined. Wine 12's
+//!   recorded results order small kana (ぁ, CW 37) before full-size (あ, CW 39; ア; ｱ), ahead of
+//!   kana type and width, so W4 is kept, for the same reason as Open 1: ISOLATE_SMALL is
+//!   (bit 1, "small kana" in the CW bit layout) | CASE_EXTRA_WEIGHT_MASK, stored as a W4 group
+//!   before the W6 and W7 groups, its trailing full-size values (0xc6) trimmed as W6's 0xe4 are.
+//!   Under NORM_IGNORENONSPACE the pseudocode's `ff 02` stands in place of the W4 group (Wine 12:
+//!   small and full-size kana compare equal with that flag).
 //! - Open 2: TestHungarianCharacterSequences describes "ddzs" as "dzsdzs"; the contraction's
 //!   weights are stored twice.
 //! - Open 3: an EXPANSION weight read from a table row (SM 2, e.g. German phone book "Ä") names
@@ -235,6 +247,8 @@ const CASE_WIDTH_MASK: u8 = 0xfe;
 const CASE_EXTRA_WEIGHT_MASK: u8 = 0xc4;
 const ISOLATE_KANA: u8 = !CASE_KANA_MASK | CASE_EXTRA_WEIGHT_MASK;
 const ISOLATE_WIDTH: u8 = !CASE_WIDTH_MASK | CASE_EXTRA_WEIGHT_MASK;
+/// Open 7: CW bit 1 (small kana clear, full-size set).
+const ISOLATE_SMALL: u8 = 0x02 | CASE_EXTRA_WEIGHT_MASK;
 
 const PW_REPEAT: u8 = 0;
 const MAX_SPECIAL_PW: u8 = 1;
@@ -345,6 +359,7 @@ struct SpecialWeight {
 
 #[derive(Clone, Copy)]
 struct ExtraWeight {
+    w4: u8,
     w6: u8,
     w7: u8,
 }
@@ -650,6 +665,7 @@ impl Sorter {
             key.unicode
                 .push(self.make_unicode_weight(KANA, w.aw, self.is_korean_locale));
             key.extra.push(ExtraWeight {
+                w4: extra_weight & ISOLATE_SMALL,
                 w6: extra_weight & ISOLATE_KANA,
                 w7: extra_weight & ISOLATE_WIDTH,
             });
@@ -699,9 +715,9 @@ impl Sorter {
     }
 }
 
-/// GetPositionSpecialWeight (3.1.5.2.15).
+/// GetPositionSpecialWeight (3.1.5.2.15), with Open 1: a later position sorts first.
 fn get_position_special_weight(position: u16) -> u16 {
-    position.wrapping_shl(2) | 0x8003
+    0x1fff_u16.saturating_sub(position).wrapping_shl(2) | 0x8003
 }
 
 /// SORTTABLES\EXPANSION's row for `c`.
@@ -956,13 +972,22 @@ fn build_sort_key(sorter: &Sorter, mut key: Weighing) -> Vec<u8> {
     out.push(SORTKEY_SEPARATOR);
 
     if !key.extra.is_empty() {
-        if flags & NORM_IGNORENONSPACE != 0 {
-            out.push(0xff);
-            out.push(0x02);
-        }
-        for pick in [|x: &ExtraWeight| x.w6, |x: &ExtraWeight| x.w7] {
+        // Open 7: the W4 group, or under NORM_IGNORENONSPACE the pseudocode's `ff 02` in its
+        // place (Wine 12's recorded results: with NORM_IGNORENONSPACE small and full-size kana
+        // compare equal). Each group's trailing defaults are trimmed (W4 0xc6, W6/W7 0xe4).
+        let groups: [(fn(&ExtraWeight) -> u8, u8); 3] = [
+            (|x| x.w4, ISOLATE_SMALL),
+            (|x| x.w6, 0xe4),
+            (|x| x.w7, 0xe4),
+        ];
+        for (k, (pick, default)) in groups.into_iter().enumerate() {
+            if k == 0 && flags & NORM_IGNORENONSPACE != 0 {
+                out.push(0xff);
+                out.push(0x02);
+                continue;
+            }
             let mut end = key.extra.len();
-            while end > 1 && key.extra.get(end.wrapping_sub(1)).map(pick) == Some(0xe4) {
+            while end > 1 && key.extra.get(end.wrapping_sub(1)).map(pick) == Some(default) {
                 end = end.wrapping_sub(1);
             }
             out.extend(key.extra.iter().take(end).map(pick));
