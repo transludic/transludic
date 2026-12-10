@@ -112,6 +112,7 @@ pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, bAlertable: bool) -> u32 
     }
 }
 
+// Wine: dlls/kernelbase/memory.c LocalFree
 #[win32_derive::dllexport]
 pub fn LocalFree(ctx: &mut Context, hMem: u32) -> u32 {
     if hMem != 0 {
