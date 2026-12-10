@@ -2596,6 +2596,41 @@ fn check_format(
         (usage & (QUERY_SRGBREAD | QUERY_SRGBWRITE) != 0, false),
     ];
     if need.iter().any(|&(asked, has)| asked && !has) {
+        // Refusals where Wine (on a period card) says yes and we can't do the work: logged
+        // (issue 1284; Wine's visual.c srgbtexture_test, volume_srgb_test,
+        // srgbwrite_format_test and shadow_test skip on them).
+        if usage & (QUERY_SRGBREAD | QUERY_SRGBWRITE) != 0 {
+            crate::faked::faked!(
+                "d3d9",
+                "CheckDeviceFormat: D3DUSAGE_QUERY_SRGBREAD/SRGBWRITE refused (sRGB reads and writes aren't implemented; Wine: supported)"
+            );
+        } else if sampled && c.depth_stencil {
+            crate::faked::faked!(
+                "d3d9",
+                "CheckDeviceFormat: a depth format as a texture refused (sampling it doesn't compare as a hardware shadow map; Wine: supported)"
+            );
+        } else if rt
+            && !c.render_target
+            && matches!(
+                format,
+                format::fmt::L8 | format::fmt::G16R16 | format::fmt::A16B16G16R16
+            )
+        {
+            crate::faked::faked!(
+                "d3d9",
+                "CheckDeviceFormat: L8/G16R16/A16B16G16R16 render targets refused (stored expanded or at 8 bits, so a draw wouldn't keep what Direct3D keeps; Wine: supported)"
+            );
+        } else if usage & (QUERY_FILTER | QUERY_POSTPIXELSHADER_BLENDING) != 0
+            && matches!(
+                format,
+                format::fmt::R32F | format::fmt::G32R32F | format::fmt::A32B32G32R32F
+            )
+        {
+            crate::faked::faked!(
+                "d3d9",
+                "CheckDeviceFormat: filtering or blending a 32-bit float format refused (not implemented for them; Wine: supported on a card that does)"
+            );
+        }
         return D3DERR_NOTAVAILABLE;
     }
     // Mipmaps are generated for render target formats that filter (autogen_supported);
@@ -2683,7 +2718,16 @@ fn device_caps(ctx: &mut Context, caps: u32) {
     c[59] = 0x33f; // DeclTypes: UBYTE4(N), SHORT2N/4N, USHORT2N/4N, FLOAT16_2/4
     // Multiple render targets: the WebGPU backend's pixel shaders write oC0-oC3; the GL
     // backend's one colour output.
-    c[60] = if backend::webgpu() { 4 } else { 1 }; // NumSimultaneousRTs
+    // (Wine reports 4; issue 1284: Wine's visual.c multiple_rendertargets_test skips on GL.)
+    c[60] = if backend::webgpu() {
+        4
+    } else {
+        crate::faked::faked!(
+            "d3d9",
+            "D3DCAPS9.NumSimultaneousRTs 1 on the GL backend (its pixel shaders have one colour output; Wine: 4)"
+        );
+        1
+    }; // NumSimultaneousRTs
     c[61] = 0x0303_0000; // StretchRectFilterCaps: MIN/MAG point, linear
     // VS20Caps { Caps, DynamicFlowControlDepth, NumTemps, StaticFlowControlDepth }
     c[62..66].copy_from_slice(&[1, 24, 32, 4]);
@@ -8531,6 +8575,8 @@ pub mod IDirect3DQuery9 {
 mod edge_tests;
 #[cfg(test)]
 mod edge_tests_ddcov;
+#[cfg(test)]
+mod edge_tests_format_refusals;
 #[cfg(test)]
 mod edge_tests_scene;
 #[cfg(test)]
