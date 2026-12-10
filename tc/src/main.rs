@@ -231,7 +231,7 @@ fn run() -> anyhow::Result<()> {
             );
             state.layout = Some((layout, index));
         }
-        state.module = tc::exe::load_exe_at(&mut state.mem, buf, None, base);
+        state.module = tc::exe::load_exe_at(&mut state.mem, buf, None, base)?;
         state.apply_layout()?;
         let mut have: Option<std::collections::HashSet<String>> =
             match (&args.builtins, &args.layout) {
@@ -263,7 +263,7 @@ fn run() -> anyhow::Result<()> {
         };
         let seg = parse_hex(seg).map_err(|_| anyhow!("--load: bad segment"))? as u16;
         let buf = std::fs::read(path)?;
-        tc::exe::load_exe(&mut state.mem, buf, Some(seg));
+        tc::exe::load_exe(&mut state.mem, buf, Some(seg))?;
     }
 
     state.init_system_hooks();

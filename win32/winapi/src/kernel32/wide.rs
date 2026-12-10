@@ -70,7 +70,7 @@ pub fn SetCurrentDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     )
 }
 
-pub(super) fn file_attributes(name: &str) -> u32 {
+pub(crate) fn file_attributes(name: &str) -> u32 {
     // Wine: dlls/kernelbase/file.c GetFileAttributesW (NtQueryFullAttributesFile): a regular
     // file is FILE_ATTRIBUTE_ARCHIVE (plus READONLY once set), a directory DIRECTORY; a
     // missing file is ERROR_FILE_NOT_FOUND, a missing directory on its path

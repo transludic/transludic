@@ -1,4 +1,5 @@
-//! Paths and directories: _splitpath/_makepath, _fullpath, _access, _unlink, _rmdir, _chdir.
+//! Paths and directories: _splitpath/_makepath, _fullpath, _access, _unlink, _tempnam, _rmdir,
+//! _chdir.
 //! Files are kernel32's (paths resolve as CreateFile's do); OS errors become errno and _doserrno
 //! as msvcrt maps them.
 
@@ -327,6 +328,71 @@ fn fs_op(
             -1
         }
     }
+}
+
+/// _tempnam: a unique file name in a malloc'd block, NULL when none can be made. The directory,
+/// as Microsoft documents it: TMP when that names a directory; else `dir` when that does; else,
+/// when `dir` is NULL, the current directory; and NULL when neither TMP nor `dir` exists.
+/// Windows always defines TMP (the user's temp directory); winapi's environment doesn't, so an
+/// unset TMP stands for GetTempPath's directory, which it names on Windows.
+// Wine: dlls/msvcrt/file.c _tempnam and _wtempnam: TMP when set (whether or not it exists), else
+// `dir`, with no current-directory fallback; GetTempFileName(dir, prefix, 0) makes the file,
+// DeleteFile removes it again. The name is GetTempFileName's, as Wine's: Microsoft's CRT
+// keeps the whole prefix where GetTempFileName takes 3 characters (logged when that cuts it).
+// Microsoft's d3dx9_27 imports it.
+#[win32_derive::dllexport(cdecl)]
+pub fn _tempnam(ctx: &mut Context, dir: u32, prefix: u32) -> u32 {
+    let tmp = super::startup::getenv_bytes(ctx, b"TMP");
+    let tmp = if tmp == 0 {
+        kernel32::temp_dir().to_string()
+    } else {
+        ctx.memory.read_str(tmp).to_string()
+    };
+    let fallback = if dir == 0 {
+        kernel32::current_dir_win()
+    } else {
+        ctx.memory.read_str(dir).to_string()
+    };
+    let prefix = if prefix == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(prefix).to_string()
+    };
+    if prefix.chars().count() > 3 {
+        crate::faked::faked!(
+            kind: "differs",
+            "msvcrt",
+            "_tempnam: GetTempFileName's name (3 prefix characters, <hex>.tmp); Microsoft's CRT keeps the whole prefix"
+        );
+    }
+    for d in [tmp, fallback] {
+        let (name, n) = kernel32::temp_file_name(&d, &prefix, 0);
+        if n == 0 {
+            // A directory that doesn't exist (ERROR_DIRECTORY) or a name too long for one
+            // (ERROR_BUFFER_OVERFLOW) moves on to the next.
+            if matches!(kernel32::last_error(), 267 | 111) {
+                continue;
+            }
+            return 0;
+        }
+        // The file GetTempFileName just made (it fails rather than name one it didn't).
+        let host_path = kernel32::resolve_path(&name);
+        if let Err(e) = host::fs::remove_file(&host_path) {
+            log::warn!("_tempnam: removing {}: {e}", host_path.display());
+        }
+        let mut bytes = name.into_bytes();
+        bytes.push(0);
+        let p = super::heap::alloc(ctx, bytes.len() as u32);
+        let written = p != 0 && crate::guest::write_bytes(&mut ctx.memory, p, &bytes);
+        if !written {
+            if p != 0 {
+                super::heap::release(ctx, p);
+            }
+            return 0;
+        }
+        return p;
+    }
+    0
 }
 
 /// Deletes a file.
