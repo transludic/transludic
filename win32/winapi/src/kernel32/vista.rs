@@ -338,6 +338,10 @@ pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, uBytes: u32) -> u32 {
         // LMEM_ZEROINIT
         crate::guest::fill(&mut ctx.memory, ptr, uBytes as usize, 0);
     }
+    if uFlags & 0x2 != 0 {
+        // LMEM_MOVEABLE: GlobalReAlloc's in-place rule (heap.rs MOVEABLE).
+        super::heap::moveable_alloc(ptr);
+    }
     ptr
 }
 

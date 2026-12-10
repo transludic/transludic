@@ -116,6 +116,7 @@ pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, bAlertable: bool) -> u32 
 pub fn LocalFree(ctx: &mut Context, hMem: u32) -> u32 {
     if hMem != 0 {
         super::lock().process_heap.free(&mut ctx.memory, hMem);
+        super::heap::moveable_free(hMem);
     }
     0
 }

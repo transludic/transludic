@@ -325,3 +325,83 @@ fn bare_profile_names_are_in_the_windows_directory() {
         },
     );
 }
+
+// provenance: clean (expected values: Wine 12 dlls/kernelbase/memory.c LocalReAlloc 1225: an
+// unlocked moveable block reallocates freely, a locked one only in place without
+// LMEM_MOVEABLE)
+/// Review 2 of k32minor, bug 1: GlobalAlloc(GHND) then GlobalReAlloc to grow it without
+/// GMEM_MOVEABLE succeeds (the block moves); while it is locked it stays in place (NULL, error
+/// 8); LocalAlloc(LHND) the same.
+#[test]
+fn moveable_blocks_move_unless_locked() {
+    in_own_process(
+        concat!(module_path!(), "::moveable_blocks_move_unless_locked"),
+        || {
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            let ghnd = super::GMEM::MOVEABLE | super::GMEM::ZEROINIT;
+            let h = GlobalAlloc(&mut ctx, ghnd, 16);
+            let _after = GlobalAlloc(&mut ctx, super::GMEM::empty(), 16);
+            assert_eq!(GlobalLock(&mut ctx, h), h);
+            set_last_error(0xdeadbeef);
+            assert_eq!(GlobalReAlloc(&mut ctx, h, 0x1000, super::GMEM::ZEROINIT), 0);
+            assert_eq!(last_error(), 8);
+            assert!(GlobalUnlock(&mut ctx, h));
+            let moved = GlobalReAlloc(&mut ctx, h, 0x1000, super::GMEM::ZEROINIT);
+            assert_ne!(moved, 0);
+            let l = LocalAlloc(&mut ctx, 0x42, 16); // LHND
+            let _after = LocalAlloc(&mut ctx, 0, 16);
+            assert_ne!(LocalReAlloc(&mut ctx, l, 0x1000, 0x40), 0);
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: Wine 12 dlls/kernel32/profile.c PROFILE_Open: a NULL
+// file name is win.ini)
+/// Review 2 of k32minor, bug 2: GetPrivateProfileIntA with a NULL file name reads win.ini (the
+/// default here: there is none), never the null page.
+#[test]
+fn profile_int_null_file_is_win_ini() {
+    in_own_process(
+        concat!(module_path!(), "::profile_int_null_file_is_win_ini"),
+        || {
+            let mut ctx = context();
+            own_dir("intnull");
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2000, b"S\0");
+            put_a(&mut ctx, 0x2100, b"K\0");
+            set_last_error(0xdeadbeef);
+            assert_eq!(GetPrivateProfileIntA(&mut ctx, 0x2000, 0x2100, 7, 0), 7);
+            assert_eq!(last_error(), 0);
+        },
+    );
+}
+
+// provenance: wine-data dlls/kernel32/tests/profile.c test_WritePrivateProfileString ("" file
+// name: ERROR_ACCESS_DENIED, before the NULL section's ERROR_FILE_NOT_FOUND)
+/// Review 2 of k32minor, nit: PROFILE_Open's errors come before the NULL section's.
+#[test]
+fn profile_open_errors_before_null_section() {
+    in_own_process(
+        concat!(module_path!(), "::profile_open_errors_before_null_section"),
+        || {
+            let mut ctx = context();
+            own_dir("openfirst");
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2100, b"key\0");
+            put_a(&mut ctx, 0x2200, b"string\0");
+            put_a(&mut ctx, 0x2300, b"\0");
+            set_last_error(0xdeadbeef);
+            assert!(!WritePrivateProfileStringA(
+                &mut ctx, 0, 0x2100, 0x2200, 0x2300
+            ));
+            assert_eq!(last_error(), 5);
+            put_a(&mut ctx, 0x2300, b".\\nodir\\x.ini\0");
+            set_last_error(0xdeadbeef);
+            assert!(!WritePrivateProfileStringA(
+                &mut ctx, 0, 0x2100, 0x2200, 0x2300
+            ));
+            assert_eq!(last_error(), 3);
+        },
+    );
+}

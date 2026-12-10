@@ -72,7 +72,8 @@ pub struct Mutex {
     count: u32,
     refs: u32,
     /// Its owner ended without releasing it: the next wait to take it says so,
-    /// WAIT_ABANDONED_0 + its index (Wine: server/mutex.c, issue 1080).
+    /// WAIT_ABANDONED_0 + its index for a wait on any, exactly WAIT_ABANDONED_0 for a wait on
+    /// all (Wine: server/mutex.c, server/thread.c end_wait; issue 1080).
     abandoned: bool,
 }
 

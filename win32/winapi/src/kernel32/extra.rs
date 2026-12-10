@@ -1358,7 +1358,12 @@ pub fn GetPrivateProfileIntA(
     nDefault: i32,
     lpFileName: u32,
 ) -> i32 {
-    let file = ctx.memory.read_str(lpFileName);
+    // A NULL file name is win.ini (Wine: PROFILE_Open), as for GetPrivateProfileStringA.
+    let file = if lpFileName == 0 {
+        "win.ini".to_string()
+    } else {
+        ctx.memory.read_str(lpFileName).to_string()
+    };
     private_profile_int(ctx, lpAppName, lpKeyName, nDefault, &file)
 }
 
