@@ -214,9 +214,9 @@ fn imported_def_dlg_proc() {
     });
 }
 
-/// A W dialog's window procedure is DefDlgProcW (Unicode); CallWindowProcW of DefDlgProcA
-/// takes wide text as wide (Wine converts the message to the procedure's kind): WM_SETTEXT
-/// sets the whole title, not its first character.
+/// A W dialog's window procedure is DefDlgProcW (Unicode). CallWindowProcW of a raw address
+/// runs that address's kind (Wine: get_winproc_params finds no winproc for it, no conversion):
+/// DefDlgProcA on wide "Hi" sets "H", DefDlgProcW "Hi".
 #[test]
 fn wide_dialogs() {
     in_own_process(concat!(module_path!(), "::wide_dialogs"), || {
@@ -230,13 +230,77 @@ fn wide_dialogs() {
         let a = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
         let wide: Vec<u8> = "Hi\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
         crate::guest::write_bytes(&mut ctx.memory, STR, &wide);
-        assert_eq!(
-            CallWindowProcW(ctx, DEF_DLG_PROC_A, a, WM_SETTEXT, 0, STR),
-            1
-        );
         let out = STR + 0x100;
-        assert_eq!(GetWindowTextA(ctx, a, out, 16), 2);
+        for (proc, title) in [
+            (DEF_DLG_PROC_A, &b"H\0"[..]),
+            (DEF_DLG_PROC_W, &b"Hi\0"[..]),
+        ] {
+            assert_eq!(CallWindowProcW(ctx, proc, a, WM_SETTEXT, 0, STR), 1);
+            let n = GetWindowTextA(ctx, a, out, 16) as usize;
+            assert_eq!(n + 1, title.len(), "{proc:#x}");
+            assert_eq!(
+                ctx.memory.read::<[u8; 3]>(out)[..title.len()],
+                *title,
+                "{proc:#x}"
+            );
+        }
+    });
+}
+
+/// A W superclass of "#32770" (GetClassInfoExW's procedure is the A address here) runs
+/// DefDlgProc as W: the window's kind picks the procedure, as a builtin winproc's both do in
+/// Wine; SendMessageW(WM_SETTEXT, "Hi") sets "Hi". SetClassLongW(GCL_WNDPROC) makes the class
+/// W (Wine: alloc_winproc(newval, ansi)): the next W dialog is Unicode; the class's builtin
+/// DefDlgProc of either kind gives each dialog its own kind.
+#[test]
+fn dialog_procedure_kinds() {
+    in_own_process(concat!(module_path!(), "::dialog_procedure_kinds"), || {
+        const WCX: u32 = STR + 0x40;
+        let mut e = env();
+        let ctx = &mut e.ctx;
+        with_blocks(ctx, false);
+        let name: Vec<u8> = "MyDlg\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        crate::guest::write_bytes(&mut ctx.memory, STR, &name);
+        // WNDCLASSEXW: cbWndExtra DLGWINDOWEXTRA, lpfnWndProc DefDlgProcA's address.
+        let wcx: [u32; 12] = [48, 0, DEF_DLG_PROC_A, 0, 30, 0x40_0000, 0, 0, 6, 0, STR, 0];
+        ctx.memory.write(WCX, wcx);
+        assert_ne!(RegisterClassExW(ctx, WCX), 0);
+        let sup = CreateWindowExW(
+            ctx,
+            0,
+            Ptr::new(STR),
+            Ptr::new(0),
+            0x8000_0000,
+            0,
+            0,
+            CW::from_abi(16),
+            CW::from_abi(16),
+            HWND::null(),
+            0,
+            0x40_0000,
+            Ptr::new(0),
+        );
+        assert!(!sup.is_null() && IsWindowUnicode(ctx, sup));
+        let text = STR + 0x80;
+        let wide: Vec<u8> = "Hi\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        crate::guest::write_bytes(&mut ctx.memory, text, &wide);
+        assert_eq!(SendMessageW(ctx, sup, WM_SETTEXT, 0, text), 1);
+        let out = STR + 0x100;
+        assert_eq!(GetWindowTextA(ctx, sup, out, 16), 2);
         assert_eq!(ctx.memory.read::<[u8; 3]>(out), *b"Hi\0");
+
+        let first = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
+        SetClassLongW(ctx, first, GCL_WNDPROC, DEF_DLG_PROC_W);
+        let a = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
+        assert_eq!(GetWindowLongA(ctx, a, GWL_WNDPROC), DEF_DLG_PROC_A);
+        assert!(!IsWindowUnicode(ctx, a));
+        SetClassLongW(ctx, first, GCL_WNDPROC, CALLBACK_4);
+        let w = CreateDialogParamW(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
+        assert_eq!(GetWindowLongW(ctx, w, GWL_WNDPROC), CALLBACK_4);
+        assert!(IsWindowUnicode(ctx, w));
     });
 }
 
