@@ -3665,15 +3665,6 @@ webgpu/rec.rs::Rec::send::index::BUSY[slot] 1 # OpenGL front end / WebGPU layer 
 webgpu/rec.rs::Rec::send::index::BUSY[slot^1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/rec.rs::Rec::sync::index::BUSY[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/rec.rs::json_str::arith::s.len()+2 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-winmm/mmio.rs::File::read_u32::arith::at+4 1
-winmm/mmio.rs::File::read_u32::unwrap::bytes.try_into().unwrap() 1
-winmm/mmio.rs::mmioAdvance::arith::buffer+len 1
-winmm/mmio.rs::mmioAdvance::arith::buffer+pos 1
-winmm/mmio.rs::mmioAscend::arith::end+=end%2 1
-winmm/mmio.rs::mmioGetInfo::arith::buffer+len 2
-winmm/mmio.rs::mmioGetInfo::arith::buffer+pos 1
-winmm/mmio.rs::mmioOpenA::arith::mmio.next_handle+=1 1
-winmm/mmio.rs::mmioSeek::arith::base+lOffsetasi64 1
 winmm/mod.rs::state::unwrap::STATE.lock().unwrap() 1
 winmm/time.rs::timeGetDevCaps::arith::ptc+4 1
 winmm/time.rs::timeGetTime::arith::(crate::idle::clock_ns()/1_000_000) 1
