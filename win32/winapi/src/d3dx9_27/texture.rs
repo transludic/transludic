@@ -2207,11 +2207,13 @@ pub fn D3DXSaveSurfaceToFileInMemory(
         return D3DERR_INVALIDCALL;
     }
     match surface::save_surface(ctx, DestFormat, pSrcSurface, pSrcPalette, pSrcRect) {
-        Ok(bytes) => {
-            let buf = super::new_buffer(ctx, &bytes);
-            ctx.memory.write::<u32>(ppDestBuf, buf);
-            S_OK
-        }
+        Ok(bytes) => match super::new_buffer(ctx, &bytes) {
+            Ok(buf) => {
+                ctx.memory.write::<u32>(ppDestBuf, buf);
+                S_OK
+            }
+            Err(hr) => hr,
+        },
         Err(hr) => hr,
     }
 }

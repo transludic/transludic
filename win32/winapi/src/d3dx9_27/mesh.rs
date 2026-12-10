@@ -1534,7 +1534,10 @@ fn optimize_inplace(
     if vertex_remap_out != 0
         && let Some(r) = &out_remap
     {
-        let buf = new_buffer(ctx, &to_bytes(r));
+        let buf = match new_buffer(ctx, &to_bytes(r)) {
+            Ok(b) => b,
+            Err(hr) => return hr,
+        };
         ctx.memory.write::<u32>(vertex_remap_out, buf);
     }
     if new_vb != 0 {
@@ -1771,7 +1774,13 @@ fn finish_shape(
                 generate_adjacency(&vb, mm.vsize, &idx, mm.numvertices, 0.0)
             }
         };
-        let buf = new_buffer(ctx, &to_bytes(&adj));
+        let buf = match new_buffer(ctx, &to_bytes(&adj)) {
+            Ok(b) => b,
+            Err(hr) => {
+                ID3DXMesh::Release(ctx, m);
+                return hr;
+            }
+        };
         ctx.memory.write::<u32>(adjacency, buf);
     }
     ctx.memory.write::<u32>(mesh_out, m);
