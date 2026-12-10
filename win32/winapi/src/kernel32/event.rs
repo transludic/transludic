@@ -127,7 +127,16 @@ pub fn close(handle: HANDLE) -> bool {
                 }
             }
             let shared = match k.objects.remove(handle) {
-                Some(Object::FileMapping(m)) => m.shared_memory(),
+                Some(Object::FileMapping(m)) => {
+                    let (file, shared) = (m.file(), m.shared_memory());
+                    super::vista::release_mapped_file(&mut k.objects, file);
+                    shared
+                }
+                // A file a mapping was made of stays open for the mapping (issue 1084).
+                Some(file @ Object::File(_)) => {
+                    drop(super::vista::keep_mapped_file(&mut k.objects, handle, file));
+                    None
+                }
                 _ => None,
             };
             // Its name goes with it (a later object of that name is a new one).

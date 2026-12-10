@@ -195,7 +195,11 @@ pub fn resolve_real(path: &str) -> std::path::PathBuf {
             continue;
         }
         if comp == ".." {
-            result.pop();
+            // The C: root has no parent: ".." there is the root itself, as on Windows, never the
+            // host directory above it (issue 1090).
+            if result != initial_cwd() {
+                result.pop();
+            }
             continue;
         }
         let direct = result.join(comp);
@@ -1568,9 +1572,12 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     // A directory other than a drive's root lists "." and ".." first, as Windows (and Wine:
     // dlls/ntdll/unix/file.c read_directory_data, which passes them on from the host's
     // directory, and dlls/kernelbase/file.c FindFirstFileExW, which keeps them).
-    let root = dir.len() <= 3 && (dir == "/" || dir.as_bytes().get(1) == Some(&b':'));
     let dir_name = dir.to_string();
+    // A root, however it was named ("C:\", or a relative "." or ".." that resolves to the C:
+    // root or the CD-ROM's): decided on the resolved directory (issue 1090).
     let dir = resolve_real(dir);
+    let cd_root = cdrom().map(|cd| resolve_real(&format!("{}:/", cd.letter as char)));
+    let root = dir == initial_cwd() || cd_root.as_deref() == Some(dir.as_path());
     let mut entries = Vec::new();
     for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
         if !dos_match(file_pattern, &entry.name) {

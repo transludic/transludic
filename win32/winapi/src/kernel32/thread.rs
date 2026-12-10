@@ -64,6 +64,12 @@ pub fn unstarted(id: u32) -> bool {
     UNSTARTED.lock().unwrap().contains(&id)
 }
 
+/// Tests: the host fails to start the next threads (as the web does with its worker pool used
+/// up).
+#[cfg(test)]
+pub(super) static FAIL_SPAWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 const CREATE_SUSPENDED: u32 = 4;
 const STILL_ACTIVE: u32 = 259;
 
@@ -121,10 +127,28 @@ impl kernel32::State {
                 end_thread(ctx, code);
             })
         });
-        if let Err(err) = host::spawn_thread(name.clone(), body) {
+        #[cfg(test)]
+        let spawned = if FAIL_SPAWN.load(std::sync::atomic::Ordering::Relaxed) {
+            Err("FAIL_SPAWN (test)".to_string())
+        } else {
+            host::spawn_thread(name.clone(), body)
+        };
+        #[cfg(not(test))]
+        let spawned = host::spawn_thread(name.clone(), body);
+        if let Err(err) = spawned {
+            // No thread: no handle (a waiter on it would wait forever) and no suspend count;
+            // NULL with ERROR_NOT_ENOUGH_MEMORY, as Windows and Wine fail CreateThread when the
+            // thread can't be made (issue 1078; Wine: NtCreateThreadEx's status, e.g.
+            // STATUS_NO_MEMORY).
             log::warn!("{name} not started: {err}");
             crate::gil::thread_failed(ticket);
             UNSTARTED.lock().unwrap().push(thread_id);
+            self.objects.remove(handle);
+            if suspended {
+                SUSPENDED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+            return (HANDLE::null(), 0);
         }
         (handle, thread_id)
     }

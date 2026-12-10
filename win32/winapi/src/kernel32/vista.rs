@@ -879,7 +879,63 @@ pub struct FileMapping {
     pub(super) refs: u32,
 }
 
+/// File objects kept alive for a mapping after the program closed their handle (see
+/// `keep_mapped_file`): their handles, which the program never saw.
+static KEPT_FILES: std::sync::Mutex<Vec<HANDLE>> = std::sync::Mutex::new(Vec::new());
+
+/// CloseHandle of a file (`file`, its object just removed from `objects` under `h`) that a
+/// mapping was made of: the section keeps the file referenced (Wine: the server's mapping holds
+/// the file; Windows likewise), so its object goes back under a new handle the program never
+/// saw, and the mappings follow it. Gives the object back if no mapping refers to `h`.
+pub(super) fn keep_mapped_file(
+    objects: &mut crate::handle::Handles<Object>,
+    h: HANDLE,
+    file: Object,
+) -> Option<Object> {
+    let mapped = objects
+        .iter()
+        .any(|(_, o)| matches!(o, Object::FileMapping(m) if m.file == h));
+    if !mapped {
+        return Some(file);
+    }
+    let kept = objects.add(file);
+    for (_, o) in objects.iter_mut() {
+        if let Object::FileMapping(m) = o
+            && m.file == h
+        {
+            m.file = kept;
+        }
+    }
+    KEPT_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(kept);
+    None
+}
+
+/// A mapping (made of the file `file`) was closed: a file kept only for mappings goes when the
+/// last of them does.
+pub(super) fn release_mapped_file(objects: &mut crate::handle::Handles<Object>, file: HANDLE) {
+    let mut kept = KEPT_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !kept.contains(&file)
+        || objects
+            .iter()
+            .any(|(_, o)| matches!(o, Object::FileMapping(m) if m.file == file))
+    {
+        return;
+    }
+    kept.retain(|&k| k != file);
+    objects.remove(file);
+}
+
 impl FileMapping {
+    /// The file it maps (NULL for shared memory).
+    pub(super) fn file(&self) -> HANDLE {
+        self.file
+    }
+
     /// Its shared memory (paging-file backed), if any: CloseHandle's last handle lets go of it.
     pub(super) fn shared_memory(&self) -> Option<u32> {
         self.memory
@@ -1154,12 +1210,13 @@ pub fn MapViewOfFile(
     }
     let len = len as u32;
     let desc = format!("view {hFileMappingObject:?}+{offset:#x}");
-    let addr = super::state::mappings().alloc(desc.clone(), len.max(1));
     let Some(Object::File(file)) = k.objects.get_mut(file_h) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
         return 0;
     };
+    // (The address range is taken only once the view is certain: no early return after it.)
+    let addr = super::state::mappings().alloc(desc.clone(), len.max(1));
     let pos = file.stream_position().unwrap_or(0);
     let buf = &mut ctx.memory[addr..][..len as usize];
     buf.fill(0);

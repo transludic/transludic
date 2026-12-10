@@ -31,23 +31,33 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
         vbench_after_sleep(ctx, 0);
         return;
     }
-    let end = host::host().time().wrapping_add(dwMilliseconds);
+    // INFINITE never returns (Wine: Sleep -> SleepEx -> NtDelayExecution with no timeout). The
+    // time left is counted from the start in unsigned milliseconds, so a wait of 2^31 ms or
+    // more isn't read as already over (issue 1127).
+    const INFINITE: u32 = 0xffff_ffff;
+    // Each wait at most this long, so a wait's own end time never wraps the 32-bit clock.
+    const CHUNK: u32 = 1 << 30;
+    let start = host::host().time();
     loop {
         if timers {
             crate::winmm::run_timers(ctx);
         }
         let now = host::host().time();
-        let left = end.wrapping_sub(now) as i32;
-        if left <= 0 {
+        let elapsed = now.wrapping_sub(start);
+        let left = if dwMilliseconds == INFINITE {
+            CHUNK
+        } else if elapsed >= dwMilliseconds {
             break;
-        }
+        } else {
+            dwMilliseconds.wrapping_sub(elapsed).min(CHUNK)
+        };
         let next = if timers {
             crate::winmm::next_timer_in(now)
         } else {
             None
         };
-        let wait = next.map_or(left, |due| due.clamp(1, left));
-        crate::gil::sleep(wait as u32);
+        let wait = next.map_or(left, |due| (due.max(1) as u32).min(left));
+        crate::gil::sleep(wait);
     }
     vbench_after_sleep(ctx, dwMilliseconds);
     crate::bot::tick();

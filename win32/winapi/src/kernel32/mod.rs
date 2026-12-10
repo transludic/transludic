@@ -76,3 +76,5 @@ mod locale_tests;
 mod tests_push25;
 #[cfg(test)]
 mod wine_ported_tests;
+#[cfg(test)]
+mod tests_retro;
