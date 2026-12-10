@@ -110,9 +110,9 @@ fn german_phone_book() {
 
 /// Word sort (UCODEREF 3.1.5.2.14 PUNCTUATION): the hyphen (nt4 55, 6 130 2 2) is stored as a
 /// special weight, ((0x1fff - Length(UnicodeWeights)) << 2) | 0x8003 then SM and AW, after the
-/// fifth separator (Open 1: the later punctuation sorts first, as Wine 12's recorded results,
-/// from real-Windows-validated Wine tests, have it); SORT_STRINGSORT stores it as a symbol, in
-/// the Unicode weights.
+/// fifth separator (Open 1: the later punctuation sorts first, following Wine 12's behaviour
+/// where the pseudocode is ambiguous; real Windows unverified); SORT_STRINGSORT stores it as a
+/// symbol, in the Unicode weights.
 #[test]
 fn word_sort_and_string_sort() {
     // c 14 10, o 14 124, p 14 126 (nt4 109, 121, 122); the hyphen at position 2: 0xfff7.

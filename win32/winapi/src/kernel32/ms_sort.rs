@@ -41,9 +41,9 @@
 //!   GetPositionSpecialWeight's form ((x << 2) | 0x8003, 3.1.5.2.15, which keeps 0/1 bytes out
 //!   of the key). The pseudocode leaves the order of positions ambiguous; read literally it puts
 //!   the earlier punctuation first ("-ab" < "a-b" < "ab-"). Wine 12's recorded results
-//!   (comparestring.wine) put the later one first, and on this point, a reading of ambiguous
-//!   pseudocode rather than table data, they are followed: Wine's locale tests are validated
-//!   against real Windows (coordinator decision, 2026-12-09). So x is 0x1fff - Position.
+//!   (comparestring.wine) put the later one first. Where the pseudocode is ambiguous and the
+//!   table data doesn't decide, Wine 12's behaviour is followed (coordinator decision,
+//!   2026-12-09); real Windows is unverified here (open question). So x is 0x1fff - Position.
 //! - Open 7 (Wine-followed): EASTASIA_SPECIAL computes W4 = ExtraWeight & ISOLATE_SMALL for kana
 //!   but ExtraWeightType keeps only W6 and W7, and ISOLATE_SMALL is undefined. Wine 12's
 //!   recorded results order small kana (ぁ, CW 37) before full-size (あ, CW 39; ア; ｱ), ahead of
