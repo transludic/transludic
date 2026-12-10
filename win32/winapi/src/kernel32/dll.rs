@@ -500,7 +500,7 @@ pub const REFUSED_PROCS: &[&str] = &["DirectDrawCreate", "DirectDrawEnumerateA",
 /// Log a lookup of a REFUSED_PROCS name in its own builtin module (ddraw's DirectDraw
 /// factories, dinput's DirectInputCreateA) that found nothing: one soft site per name
 /// ("missing-export": the program checks for NULL and goes on, so strict mode doesn't fail
-/// it), logged at its first lookup. A guest PE module, a handle that isn't a module, or
+/// it): every lookup is counted on that site, the first one logged. A guest PE module, a handle that isn't a module, or
 /// another module asking for these names isn't this refusal.
 pub fn note_refused(module: &str, name: &str) {
     if !REFUSED_PROCS.contains(&name) {

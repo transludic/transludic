@@ -40,7 +40,11 @@ mod edge_tests;
 #[cfg(test)]
 mod edge_tests_review;
 #[cfg(test)]
+mod tests_create_caps;
+#[cfg(test)]
 mod tests_flip_chain;
+#[cfg(test)]
+mod tests_flip_review;
 #[cfg(test)]
 mod tests_flip_rotate;
 
@@ -77,6 +81,8 @@ pub const DDERR_DCALREADYCREATED: u32 = 0x8876_026c;
 pub const DDERR_INVALIDCAPS: u32 = 0x8876_0064;
 /// MAKE_DDHRESULT(582).
 pub const DDERR_NOTFLIPPABLE: u32 = 0x8876_0246;
+/// DDERR_SURFACEBUSY (MAKE_DDHRESULT(430)).
+pub const DDERR_SURFACEBUSY: u32 = 0x8876_01ae;
 /// MAKE_DDHRESULT(10).
 pub const DDERR_CANNOTATTACHSURFACE: u32 = 0x8876_000a;
 /// MAKE_DDHRESULT(20).
@@ -117,6 +123,16 @@ pub const DDSCAPS_MIPMAP: u32 = 0x40_0000;
 pub const DDSCAPS_OVERLAY: u32 = 0x80;
 /// DDSCAPS2_CUBEMAP.
 pub const DDSCAPS2_CUBEMAP: u32 = 0x200;
+/// DDSCAPS2_CUBEMAP_ALLFACES (POSITIVEX .. NEGATIVEZ).
+pub const DDSCAPS2_CUBEMAP_ALLFACES: u32 = 0xfc00;
+/// DDSCAPS2_TEXTUREMANAGE.
+pub const DDSCAPS2_TEXTUREMANAGE: u32 = 0x10;
+/// DDSCAPS2_D3DTEXTUREMANAGE.
+pub const DDSCAPS2_D3DTEXTUREMANAGE: u32 = 0x2_0000;
+/// DDSCAPS_WRITEONLY.
+pub const DDSCAPS_WRITEONLY: u32 = 0x1_0000;
+/// DDSCAPS_ALLOCONLOAD.
+pub const DDSCAPS_ALLOCONLOAD: u32 = 0x400_0000;
 /// DDSCAPS2_MIPMAPSUBLEVEL.
 pub const DDSCAPS2_MIPMAPSUBLEVEL: u32 = 0x1000;
 pub const DDSCAPS_LOCALVIDMEM: u32 = 0x1000_0000;
@@ -193,9 +209,9 @@ pub struct Surf {
     /// A flipping chain's front buffer: its back buffer count (GetSurfaceDesc's
     /// dwBackBufferCount); 0 for any other surface.
     pub back_count: u32,
-    /// Joined to a flipping chain by AddAttachedSurface: its caps before (Wine's
-    /// attach_saved_caps), which DeleteAttachedSurface restores.
-    pub saved_caps: Option<u32>,
+    /// Made by IDirectDraw::CreateSurface (Wine's surface version 1): such surfaces are the
+    /// ones AddAttachedSurface would link into a flipping chain by hand.
+    pub v1: bool,
 }
 
 /// Surf::ifaces: handed out as an IDirectDrawSurface (DDSCAPS, 4 bytes).
@@ -279,6 +295,10 @@ pub struct State {
     pub screen_palette: u32,
     /// The surface last presented: what is on the screen.
     pub shown: u32,
+    /// The device's render target as a surface (CreateDevice, SetRenderTarget): what
+    /// GetRenderTarget hands back. d3d9's render_targets[0] holds the surface's object, which
+    /// Flip moves to another surface of the chain, so it can't be mapped back to the surface.
+    pub rt_surface: u32,
     /// The device's viewports (AddViewport) and the current one.
     pub device_viewports: Vec<u32>,
     pub viewport: u32,
@@ -852,6 +872,35 @@ fn check_flip_caps(flags: u32, caps: u32, caps2: u32, back_count: u32) -> Result
     {
         return Err(DDERR_INVALIDCAPS);
     }
+    // Wine: dlls/ddraw/surface.c ddraw_surface_create, after the primary's checks, in its order:
+    // both system and video memory; ALLOCONLOAD or MIPMAP without TEXTURE (a COMPLEX|FLIP|
+    // MIPMAP surface is no flipping chain); cube map faces without CUBEMAP (INVALIDCAPS), a
+    // cube map without faces (INVALIDPARAMS); TEXTUREMANAGE without TEXTURE or with a memory
+    // flag; WRITEONLY without TEXTUREMANAGE.
+    let managed = caps2 & (DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE) != 0;
+    if caps & (DDSCAPS_VIDEOMEMORY | DDSCAPS_SYSTEMMEMORY)
+        == DDSCAPS_VIDEOMEMORY | DDSCAPS_SYSTEMMEMORY
+    {
+        return Err(DDERR_INVALIDCAPS);
+    }
+    if caps & (DDSCAPS_ALLOCONLOAD | DDSCAPS_MIPMAP) != 0 && caps & DDSCAPS_TEXTURE == 0 {
+        return Err(DDERR_INVALIDCAPS);
+    }
+    if caps2 & DDSCAPS2_CUBEMAP_ALLFACES != 0 && !cube {
+        return Err(DDERR_INVALIDCAPS);
+    }
+    if cube && caps2 & DDSCAPS2_CUBEMAP_ALLFACES == 0 {
+        return Err(DDERR_INVALIDPARAMS);
+    }
+    if managed
+        && (caps & DDSCAPS_TEXTURE == 0
+            || caps & (DDSCAPS_VIDEOMEMORY | DDSCAPS_SYSTEMMEMORY) != 0)
+    {
+        return Err(DDERR_INVALIDCAPS);
+    }
+    if caps & DDSCAPS_WRITEONLY != 0 && !managed {
+        return Err(DDERR_INVALIDCAPS);
+    }
     Ok(())
 }
 
@@ -895,7 +944,7 @@ fn make_flip_chain(ctx: &mut Context, front: u32, count: u32) {
 
 /// A flipping chain's back buffers in order (none for a surface that isn't a chain's front):
 /// from the front, each next flippable surface attached (GetAttachedSurface(DDSCAPS_FLIP)'s
-/// walk), made with the chain or joined to it by AddAttachedSurface, up to the front again.
+/// walk), made with the chain, up to the front again.
 pub fn flip_chain(front: u32) -> Vec<u32> {
     let mut out = Vec::new();
     let mut cur = front;
@@ -928,23 +977,8 @@ pub fn chain_of(this: u32) -> Option<(u32, Vec<u32>)> {
     } else if s.root != 0 {
         s.root
     } else {
-        // Joined by AddAttachedSurface: the front is the chain member it hangs off.
-        let st = lock();
-        let mut cur = this;
-        let mut seen = vec![this];
-        loop {
-            let prev = st.surfaces.iter().find(|(_, x)| {
-                x.attached.contains(&cur) && x.caps & DDSCAPS_FLIP != 0
-            })?;
-            if prev.1.caps & DDSCAPS_FRONTBUFFER != 0 {
-                break *prev.0;
-            }
-            if seen.contains(prev.0) || seen.len() > MAX_BACK_BUFFERS as usize {
-                return None;
-            }
-            seen.push(*prev.0);
-            cur = *prev.0;
-        }
+        // Flipping chains are only made by CreateSurface (hand-built ones are refused).
+        return None;
     };
     let chain = flip_chain(front);
     (front == this || chain.contains(&this)).then_some((front, chain))
@@ -1063,12 +1097,33 @@ fn free_surface(ctx: &mut Context, this: u32) {
             .filter_map(|k| st.surfaces.remove(&k).map(|x| (k, x)))
             .collect()
     };
-    let children = d3d9::lock()
-        .objects
-        .get(&this)
-        .map(|o| o.children.clone())
-        .unwrap_or_default();
     let owned_keys: Vec<u32> = owned.iter().map(|(k, _)| *k).collect();
+    // The d3d9 objects to free: each surface's current one (a Flip moves objects along the
+    // chain, so a surface's own pointer may name another surface's pixels): a texture's (it
+    // frees its levels with it), else the surface's.
+    let mut roots: Vec<u32> = Vec::new();
+    for x in std::iter::once(&s).chain(owned.iter().map(|(_, x)| x)) {
+        let r = if x.tex != 0 { x.tex } else { x.obj };
+        if r != 0 && !roots.contains(&r) {
+            roots.push(r);
+        }
+    }
+    let children: Vec<u32> = {
+        let d = d3d9::lock();
+        roots
+            .iter()
+            .filter_map(|r| d.objects.get(r))
+            .flat_map(|o| o.children.iter().copied())
+            .collect()
+    };
+    // A level that is another root's child goes with that root.
+    roots.retain(|r| !children.contains(r));
+    // Every object freed, for unbinding: the roots, their levels, the surfaces' objects.
+    let mut gone_objs = roots.clone();
+    gone_objs.extend(&children);
+    for x in std::iter::once(&s).chain(owned.iter().map(|(_, x)| x)) {
+        gone_objs.extend([x.obj, x.tex].into_iter().filter(|o| *o != 0));
+    }
     let mut release = Vec::new();
     for x in std::iter::once(&s).chain(owned.iter().map(|(_, x)| x)) {
         for a in &x.attached {
@@ -1095,6 +1150,7 @@ fn free_surface(ctx: &mut Context, this: u32) {
         backend::set_screen_palette(&[[0; 4]; 256], &[]);
         crate::user32::clear_ddraw_primary();
     }
+    // The surfaces freed (DCs and the screen are kept by surface).
     let mut gone = vec![this];
     gone.extend(&owned_keys);
     gone.extend(&children);
@@ -1117,27 +1173,27 @@ fn free_surface(ctx: &mut Context, this: u32) {
         if gone.contains(&st6.shown) {
             st6.shown = 0;
         }
+        if gone.contains(&st6.rt_surface) {
+            st6.rt_surface = 0;
+        }
     }
     {
-        // Unbind them wherever the device has them.
+        // Unbind their objects wherever the device has them.
         let mut st = d3d9::lock();
-        st.textures.retain(|_, t| !gone.contains(t));
+        st.textures.retain(|_, t| !gone_objs.contains(t));
         for rt in st.render_targets.iter_mut() {
-            if gone.contains(rt) {
+            if gone_objs.contains(rt) {
                 *rt = 0;
             }
         }
-        if gone.contains(&st.depth_stencil) {
+        if gone_objs.contains(&st.depth_stencil) {
             st.depth_stencil = 0;
         }
     }
-    for k in &owned_keys {
-        if !children.contains(k) {
-            d3d9::free(ctx, *k);
-        }
+    // A texture's levels (children) go with it.
+    for r in roots {
+        d3d9::free(ctx, r);
     }
-    // The texture's levels (children) go with it.
-    d3d9::free(ctx, this);
     for a in release {
         surface_release(ctx, a);
     }
@@ -1354,6 +1410,11 @@ fn lock_bits(ctx: &mut Context, this: u32, rect: u32, flags: u32) -> Result<(u32
 /// The surfaces with a DC out (GetDC until ReleaseDC): the surface, its DC, and whether GetDC
 /// locked it (not when the program had it locked already).
 static SURFACE_DCS: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// The surface has a DC out (GetDC until ReleaseDC).
+pub fn has_dc(this: u32) -> bool {
+    surface_dcs().iter().any(|(s, _, _)| *s == this)
+}
 
 fn surface_dcs() -> std::sync::MutexGuard<'static, Vec<(u32, u32, bool)>> {
     SURFACE_DCS
@@ -1631,10 +1692,10 @@ pub fn refresh_screen_objects() {
 
 /// The screen palette (the primary's, `entries`) changed or was attached: palettized surfaces
 /// are shown through it from now on, and the front buffer is shown again in its colors, as
-/// Wine's palette SetEntries and SetPalette do (ddraw_surface_update_frontbuffer). Here Flip
-/// shows the back buffer rather than swapping (`present`): a flipping chain's new colors show
-/// at its next Flip; a front buffer drawn into directly (the Dark Engine's menus) is shown
-/// again through `primary_written`, at most as often as its writes are. The screen has no
+/// Wine's palette SetEntries and SetPalette do (ddraw_surface_update_frontbuffer). Flip moves
+/// the objects along the chain and presents the front, so `shown` is the primary after any
+/// Flip: an 8-bit front buffer is shown again through `primary_written` (rate-limited as its
+/// writes are), so a palette fade shows between flips too, as in Wine. The screen has no
 /// alpha: peFlags are flags there (PC_NOCOLLAPSE...), so the entries are made opaque.
 pub fn screen_palette_changed(ctx: &mut Context, entries: &[[u8; 4]; 256]) {
     let mut opaque = *entries;

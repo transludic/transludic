@@ -6,8 +6,7 @@
 //! Also: the device keeps drawing into the same surface across a Flip (Wine's
 //! ddraw_texture_rename_to), Flip refuses what isn't a flipping chain's front, and the chain's
 //! own buffers can't be attached elsewhere or detached (Wine's ddraw_surface_attach_surface
-//! and ddraw_surface_delete_attached_surface), while a DirectX 3 chain built by hand with
-//! AddAttachedSurface flips and comes apart again.
+//! and ddraw_surface_delete_attached_surface). Hand-built chains: tests_flip_review.rs.
 // provenance: wine-informed dlls/ddraw/tests/ddraw1.c test_flip
 
 use super::*;
@@ -252,55 +251,4 @@ fn chain_members_neither_attach_nor_detach() {
             }
         },
     );
-}
-
-/// DirectX 3's chain by hand (Wine: ddraw_surface_attach_surface,
-/// ddraw_surface_delete_attached_surface): two plain surfaces of one size and format, the second
-/// attached to the first, become a front buffer and a back buffer, both flippable, the front
-/// counting one back buffer; Flip swaps their pixels. Detached, each has its caps back and Flip
-/// refuses. A surface of another size doesn't attach (DDERR_CANNOTATTACHSURFACE).
-#[test]
-fn hand_built_chain_flips() {
-    in_own_process(concat!(module_path!(), "::hand_built_chain_flips"), || {
-        let mut ctx = setup();
-        let ctx = &mut ctx;
-        let a = create(ctx, DDSCAPS_OFFSCREENPLAIN, None);
-        let b = create(ctx, DDSCAPS_OFFSCREENPLAIN, None);
-        let (caps_a, caps_b) = (surf(a).map_or(0, |s| s.caps), surf(b).map_or(0, |s| s.caps));
-        assert_eq!(IDirectDrawSurface4::AddAttachedSurface(ctx, a, b), DD_OK);
-        assert_eq!(
-            IDirectDrawSurface4::AddAttachedSurface(ctx, a, b),
-            DDERR_SURFACEALREADYATTACHED
-        );
-        let s = surf(a).expect("a");
-        assert_eq!(s.caps, caps_a | DDSCAPS_FLIP | DDSCAPS_FRONTBUFFER);
-        assert_eq!(s.back_count, 1);
-        assert_eq!(
-            surf(b).map_or(0, |s| s.caps),
-            caps_b | DDSCAPS_FLIP | DDSCAPS_BACKBUFFER
-        );
-        assert_eq!(next(ctx, a), b);
-        surface_release(ctx, b);
-        let (oa, ob) = (obj(a), obj(b));
-        assert_eq!(IDirectDrawSurface4::Flip(ctx, a, 0, 0), DD_OK);
-        assert_eq!((obj(a), obj(b)), (ob, oa));
-        assert_eq!(
-            IDirectDrawSurface4::DeleteAttachedSurface(ctx, a, 0, b),
-            DD_OK
-        );
-        assert_eq!(surf(a).map_or(0, |s| s.caps), caps_a);
-        assert_eq!(surf(b).map_or(0, |s| s.caps), caps_b);
-        assert_eq!(surf(a).map_or(9, |s| s.back_count), 0);
-        assert_eq!(IDirectDrawSurface4::Flip(ctx, a, 0, 0), DDERR_NOTFLIPPABLE);
-
-        ctx.memory[DESC..][..108].fill(0);
-        ctx.memory
-            .write::<[u32; 4]>(DESC, [108, DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT, 32, 32]);
-        ctx.memory.write::<u32>(DESC + 104, DDSCAPS_OFFSCREENPLAIN);
-        let small = create_surface(ctx, DESC).expect("CreateSurface");
-        assert_eq!(
-            IDirectDrawSurface4::AddAttachedSurface(ctx, a, small),
-            DDERR_CANNOTATTACHSURFACE
-        );
-    });
 }
