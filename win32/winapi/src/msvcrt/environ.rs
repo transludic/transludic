@@ -12,10 +12,10 @@
 //! - _wenviron is NULL until a wide function (_wputenv, _wgetenv, __wgetmainargs) needs it; it
 //!   is then made from the environment at that moment, and narrow changes reach it too.
 //!
-//! Here kernel32 can't list the process environment (GetEnvironmentStrings is empty; its
-//! variables come from THESEUS_ENV_<name> by name), so _environ starts with what that block
-//! holds, getenv also asks kernel32 by name for a variable _environ lacks (unlike Wine's, so a
-//! SetEnvironmentVariable after start is seen), and _wenviron starts from _environ.
+//! Here kernel32's environment block lists the variables the program set, but not the
+//! THESEUS_ENV_<name> configuration ones the host passes (kernel32 finds those only by name):
+//! so getenv also asks kernel32 by name for a variable _environ lacks (unlike Wine's, which
+//! means a SetEnvironmentVariable after start is seen too).
 //!
 //! Microsoft's msvcrt.dll 6.00 and msvcr71 7.10 (tools/wineprobe/msvcrt_environ.native.txt,
 //! .msvcr71.native.txt) agree with Wine but for:
@@ -164,7 +164,7 @@ fn narrow_init(ctx: &mut Context, modify: bool) {
         let blockp = kernel32::GetEnvironmentStrings(ctx);
         let mut list = Vec::new();
         let mut p = blockp;
-        loop {
+        while p != 0 {
             let s = ctx.memory.read_cstr(p).to_vec();
             if s.is_empty() {
                 break;
@@ -174,7 +174,9 @@ fn narrow_init(ctx: &mut Context, modify: bool) {
             }
             p = p.wrapping_add(s.len() as u32).wrapping_add(1);
         }
-        free(ctx, blockp);
+        if blockp != 0 {
+            free(ctx, blockp);
+        }
         let arr = alloc_array(ctx, &list);
         write_ptr(ctx, init_var, arr);
         write_ptr(ctx, env_var, arr);
@@ -193,29 +195,31 @@ fn narrow_init(ctx: &mut Context, modify: bool) {
     }
 }
 
-/// _wenviron and __winitenv the first time, from the environment as _environ has it now; with
+/// _wenviron and __winitenv the first time, from the process environment's wide block; with
 /// `modify`, _wenviron's own copy if it is still __winitenv.
 // provenance: wine-informed dlls/msvcrt/environ.c env_init
-// Wine: dlls/msvcrt/environ.c env_init(TRUE, ...) (from GetEnvironmentStringsW, which here can't
-// list the process environment: _environ's strings widened through the ANSI code page instead).
+// Wine: dlls/msvcrt/environ.c env_init(TRUE, ...) (GetEnvironmentStringsW, skipping "=..."
+// entries: the environment as it is now, _putenv's changes included).
 fn wide_init(ctx: &mut Context, modify: bool) {
     let env_var = wenviron_var(ctx);
     let init_var = winitenv_var(ctx);
     if read_ptr(ctx, init_var) == 0 {
-        let narrow_var = environ_var(ctx);
-        let narrow = entries(ctx, read_ptr(ctx, narrow_var));
-        let list: Vec<u32> = narrow
-            .iter()
-            .map(|&e| {
-                let s: Vec<u16> = ctx
-                    .memory
-                    .read_cstr(e)
-                    .iter()
-                    .map(|&b| kernel32::cp1252_to_unicode(b))
-                    .collect();
-                alloc_units(ctx, &s, Width::Wide)
-            })
-            .collect();
+        let blockp = kernel32::GetEnvironmentStringsW(ctx);
+        let mut list = Vec::new();
+        let mut p = blockp;
+        while p != 0 {
+            let s = ctx.memory.read_wstr(p).into_vec();
+            if s.is_empty() {
+                break;
+            }
+            if s.first() != Some(&u16::from(b'=')) {
+                list.push(alloc_units(ctx, &s, Width::Wide));
+            }
+            p = p.wrapping_add((s.len() as u32).wrapping_add(1).wrapping_mul(2));
+        }
+        if blockp != 0 {
+            free(ctx, blockp);
+        }
         let arr = alloc_array(ctx, &list);
         write_ptr(ctx, init_var, arr);
         write_ptr(ctx, env_var, arr);

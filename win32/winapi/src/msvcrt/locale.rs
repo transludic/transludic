@@ -852,6 +852,8 @@ pub fn exported_in(func: &str, ver: u32) -> bool {
         | "_strdate_s" | "_wstrtime_s" | "_wstrdate_s" | "_mkgmtime32" | "_mkgmtime64"
         | "__daylight" | "__dstbias" | "_get_tzname" | "_gmtime32" | "_localtime32"
         | "_mktime32" | "_ctime32" => ver == 0 || ver >= 80,
+        // Wine: msvcrt.spec and msvcr80+ have the _l forms; msvcr71.spec mblen and _mbstrlen only.
+        "_mblen_l" | "_mbstrlen_l" => ver == 0 || ver >= 80,
         _ => ver >= export_min_version(func),
     }
 }

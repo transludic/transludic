@@ -246,7 +246,9 @@ fn nth_sunday(year: i64, month: i64, n: i64) -> i64 {
     // 1970-01-01 was a Thursday (4).
     let wday = (first + 4).rem_euclid(7);
     let first_sunday = 1 + (7 - wday) % 7;
-    let len = super::time::days_from_civil(if month == 12 { year + 1 } else { year }, month % 12 + 1, 1) - first;
+    let len =
+        super::time::days_from_civil(if month == 12 { year + 1 } else { year }, month % 12 + 1, 1)
+            - first;
     let mut day = first_sunday + 7 * (n - 1);
     while day > len {
         day -= 7;
@@ -270,9 +272,10 @@ pub(super) fn in_dst(zone: Zone, local_std: i64, ms: bool) -> bool {
     } else {
         ((4, 1), (10, 5))
     };
-    let start = (super::time::days_from_civil(year, start_month, nth_sunday(year, start_month, start_n)))
-        .saturating_mul(86_400)
-        .saturating_add(7200);
+    let start =
+        (super::time::days_from_civil(year, start_month, nth_sunday(year, start_month, start_n)))
+            .saturating_mul(86_400)
+            .saturating_add(7200);
     let end = (super::time::days_from_civil(year, end_month, nth_sunday(year, end_month, end_n)))
         .saturating_mul(86_400)
         .saturating_add(7200)

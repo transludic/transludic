@@ -45,6 +45,7 @@ mod locale;
 mod locale_cp1252;
 mod locale_wine;
 mod math;
+mod mblen;
 mod ms;
 #[cfg(test)]
 mod ms_tests;
@@ -80,6 +81,7 @@ pub use environ::*;
 pub use heap::*;
 pub use locale::*;
 pub use math::*;
+pub use mblen::*;
 pub use ms::*;
 pub use msvcr71::*;
 pub use path::*;
