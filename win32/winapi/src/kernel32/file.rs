@@ -40,36 +40,13 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
 /// The host directory that maps to the root of the C: drive: the process's
 /// initial current directory. Captured on first use, before any chdir.
-fn initial_cwd() -> &'static std::path::Path {
+pub(crate) fn initial_cwd() -> &'static std::path::Path {
     static CWD: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     CWD.get_or_init(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
 }
 
-/// The current directory as the program named it (resolve_real's path, under the C: root), set
-/// by `change_dir`. The host's own current directory is the same directory with symlinks
-/// resolved, which can leave the C: root: Jedi Knight's tree has c/jedidemo -> .., so
-/// C:\jedidemo's host cwd was the directory above c/, relative paths lost the overlay
-/// (resolve_path compares them with the C: root) and GetCurrentDirectory said C:\.
-static CURRENT_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
-
-/// The current directory under the C: root (see CURRENT_DIR).
-fn current_dir() -> std::path::PathBuf {
-    let cur = CURRENT_DIR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    cur.unwrap_or_else(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
-}
-
-/// Make `path` (a path resolve_real gave) the current directory, on the host too. Every change
-/// of the current directory goes through here (SetCurrentDirectory, msvcrt's _chdir), or
-/// GetCurrentDirectory and relative paths keep the old one.
-pub fn change_dir(path: &std::path::Path) -> std::io::Result<()> {
-    initial_cwd();
-    host::fs::set_current_dir(path)?;
-    *CURRENT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
-    Ok(())
-}
+pub use super::cwd::{change_dir, set_current_dir};
+pub(crate) use super::cwd::current_dir_win;
 
 /// THESEUS_CWD=<Windows path>: the program's current directory at start (a launcher's working
 /// directory, e.g. C:\WC2R\x86), instead of C:\ (the host's cwd).
@@ -77,8 +54,7 @@ pub fn set_startup_dir() {
     let Some(dir) = host::env_var("THESEUS_CWD") else {
         return;
     };
-    initial_cwd();
-    if let Err(err) = change_dir(&resolve_real(&dir)) {
+    if let Err(err) = set_current_dir(&dir) {
         log::warn!("THESEUS_CWD={dir}: {err}");
     }
 }
@@ -189,42 +165,18 @@ fn redirect(real: &std::path::Path) -> Option<std::path::PathBuf> {
 
 /// resolve_path in the real tree only, without THESEUS_OVERLAY: for directories, which the
 /// overlay never replaces (the current directory, a directory to list).
+///
+/// The name is parsed as a guest path first (kernel32/cwd.rs): its drive, then its components
+/// with "." and ".." applied as text, ".." at a drive's root staying there as on Windows. Only
+/// then is it matched on the host, from that drive's host root, so no name reaches a host path
+/// above it (issue 1090; reviews of 4a2e02bb and 7093c47e).
 pub fn resolve_real(path: &str) -> std::path::PathBuf {
-    let path = path.replace('\\', "/");
-    // The drive's root, a ".." floor: the CD-ROM's (a directory of C:) for a path on that drive,
-    // else C:'s (the initial cwd). A root has no parent, as on Windows: ".." there is the root
-    // itself, never the host directory above it (issue 1090; review of 4a2e02bb).
-    let floor = cd_root_real()
-        .filter(|_| on_cd_drive(&path))
-        .unwrap_or_else(|| initial_cwd().to_path_buf());
-    // Strip any drive prefix.
-    let rest = if drive_letter(&path).is_some() {
-        path.get(2..).unwrap_or("")
-    } else {
-        &path[..]
-    };
-    let start = if rest.starts_with('/') {
-        floor.clone()
-    } else {
-        // Absolute base so that ".." components resolve properly.
-        current_dir()
-    };
-    walk(start, rest, &floor)
+    super::cwd::guest_path(path).host()
 }
 
-/// `rest`'s components from `result`, matching names case-insensitively; ".." stops at
-/// `floor`.
-fn walk(mut result: std::path::PathBuf, rest: &str, floor: &std::path::Path) -> std::path::PathBuf {
-    'component: for comp in rest.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp == ".." {
-            if result != floor {
-                result.pop();
-            }
-            continue;
-        }
+/// `comps` (no "." or "..") from `result`, matching names case-insensitively.
+pub(crate) fn walk(mut result: std::path::PathBuf, comps: &[String]) -> std::path::PathBuf {
+    'component: for comp in comps {
         let direct = result.join(comp);
         if host::fs::exists(&direct) {
             result = direct;
@@ -243,28 +195,31 @@ fn walk(mut result: std::path::PathBuf, rest: &str, floor: &std::path::Path) -> 
     result
 }
 
-/// The CD-ROM's root on the host (THESEUS_CDROM's directory of C:), if there is a CD-ROM.
+/// The CD-ROM's root on the host (THESEUS_CDROM's directory of C:), if there is a CD-ROM. Cached
+/// once it exists (a directory made later is found then).
 pub(crate) fn cd_root_real() -> Option<std::path::PathBuf> {
-    static ROOT: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| {
-        let cd = cdrom()?;
-        let root = initial_cwd();
-        Some(walk(root.to_path_buf(), &cd.dir, root))
-    })
-    .clone()
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let cd = cdrom()?;
+    if let Some(root) = ROOT.get() {
+        return Some(root.clone());
+    }
+    let comps: Vec<String> = cd
+        .dir
+        .split(['/', '\\'])
+        .filter(|c| !c.is_empty() && *c != ".")
+        .map(str::to_string)
+        .collect();
+    let root = walk(initial_cwd().to_path_buf(), &comps);
+    if host::fs::is_dir(&root) {
+        let _ = ROOT.set(root.clone());
+    }
+    Some(root)
 }
 
-/// Whether a guest path is on the CD-ROM's drive: named with its letter, or without a letter
-/// while the current directory is on it ("\x", "..\x", "x" from D:\DATA). A CD-ROM whose
-/// directory is C:'s root itself (THESEUS_CDROM dir ".") is reached only by its letter.
+/// Whether a guest path is on the CD-ROM's drive: named with its letter, or without one while
+/// the current drive is the CD-ROM's (the drive the program named, never a host-path guess).
 pub(crate) fn on_cd_drive(path: &str) -> bool {
-    let Some(cd) = cdrom() else {
-        return false;
-    };
-    match drive_letter(path) {
-        Some(l) => l == cd.letter,
-        None => cd_root_real().is_some_and(|r| r != initial_cwd() && current_dir().starts_with(&r)),
-    }
+    cdrom().is_some_and(|cd| super::cwd::guest_path(path).letter == cd.letter)
 }
 
 /// The overlay's file standing in for `real` (a path under the C: root `root`), if the overlay
@@ -1321,8 +1276,8 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     true
 }
 
-/// Extra references DuplicateHandle made to objects without a count of their own (files,
-/// searches): the duplicate is the same handle value, so each needs a CloseHandle of its own
+/// Extra references DuplicateHandle made to objects without a count of their own (files;
+/// searches are refused): the duplicate is the same handle value, so each needs a CloseHandle of its own
 /// before the object closes (review of issue 1145).
 static DUPLICATES: std::sync::Mutex<Vec<(HANDLE, u32)>> = std::sync::Mutex::new(Vec::new());
 
@@ -1411,33 +1366,17 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
     bytes.len() as u32
 }
 
-/// The current directory as a Windows path (the initial host cwd is C:\).
-pub(crate) fn current_dir_win() -> String {
-    let cur = current_dir();
-    let rel = cur
-        .strip_prefix(initial_cwd())
-        .unwrap_or(std::path::Path::new(""))
-        .to_string_lossy()
-        .replace('/', "\\");
-    if rel.is_empty() {
-        "C:\\".to_string()
-    } else {
-        format!("C:\\{rel}")
-    }
-}
-
 // Wine: dlls/kernelbase/file.c SetCurrentDirectoryA
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    let path = resolve_real(&name);
-    match change_dir(&path) {
+    match set_current_dir(&name) {
         Ok(()) => {
-            log::debug!("SetCurrentDirectoryA({name:?} => {path:?})");
+            log::debug!("SetCurrentDirectoryA({name:?})");
             true
         }
         Err(err) => {
-            log::warn!("SetCurrentDirectoryA({name:?} => {path:?}): {err}");
+            log::warn!("SetCurrentDirectoryA({name:?}): {err}");
             false
         }
     }
@@ -1750,6 +1689,10 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         // "\name": the current drive's root ("" would be the current directory).
         Some(0) => ("/", pattern.get(1..).unwrap_or("")),
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
+        // "D:*.*": the drive's current directory, "*.*" (issues 1245, 1249).
+        None if drive_letter(&pattern).is_some() => {
+            (pattern.get(..2).unwrap_or(""), pattern.get(2..).unwrap_or(""))
+        }
         None => (".", &pattern[..]),
     };
     // A directory other than a drive's root lists "." and ".." first, as Windows (and Wine:
@@ -1765,9 +1708,10 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     // 4cb25af6).
     let named_root = dir == "/"
         || (dir.len() == 3 && dir.as_bytes().get(1) == Some(&b':') && dir.ends_with('/'));
-    let on_cd = on_cd_drive(dir);
-    let dir = resolve_real(dir);
-    let root = named_root || (on_cd && cd_root_real().as_deref() == Some(dir.as_path()));
+    let guest = super::cwd::guest_path(dir);
+    let on_cd = cdrom().is_some_and(|cd| guest.letter == cd.letter);
+    let root = named_root || (on_cd && guest.comps.is_empty());
+    let dir = guest.host();
     let mut entries = Vec::new();
     for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
         if !dos_match(file_pattern, &entry.name) {

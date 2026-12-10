@@ -106,7 +106,7 @@ fn profile_list_fits_a_one_byte_buffer() {
         || {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
-            put_a(&mut ctx, 0x2000, b"game.ini\0");
+            put_a(&mut ctx, 0x2000, b".\\game.ini\0");
             ctx.memory.write::<u8>(0x3000, 0x55);
             ctx.memory.write::<u8>(0x3001, 0x55);
             let n = GetPrivateProfileStringA(&mut ctx, 0, 0, 0, 0x3000, 1, 0x2000);
@@ -319,7 +319,7 @@ fn private_profile_writes_read_back() {
             let (file, app, other, key, k2, val, def, out) = (
                 0x2000u32, 0x2100, 0x2180, 0x2200, 0x2280, 0x2300, 0x2400, 0x3000,
             );
-            put_a(&mut ctx, file, b"t.ini\0");
+            put_a(&mut ctx, file, b".\\t.ini\0");
             put_a(&mut ctx, app, b"Game\0");
             put_a(&mut ctx, other, b"Other\0");
             put_a(&mut ctx, key, b"Level\0");
