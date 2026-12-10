@@ -422,6 +422,8 @@ pub fn SetStdHandle(_ctx: &mut Context, nStdHandle: u32, hHandle: u32) -> bool {
     }
 }
 
+// Wine: dlls/kernelbase/file.c CreateFileA (-> CreateFileW: the attributes on a created file; a
+// read-only file refuses write access: ERROR_ACCESS_DENIED)
 #[win32_derive::dllexport]
 pub fn CreateFileA(
     ctx: &mut Context,

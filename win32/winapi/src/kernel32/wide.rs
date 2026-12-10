@@ -180,6 +180,8 @@ pub fn SetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>, dwFileAttribu
     set_file_attributes(&name, dwFileAttributes)
 }
 
+// Wine: dlls/kernelbase/file.c CreateFileW (the attributes on a created file; a read-only file
+// refuses write access: ERROR_ACCESS_DENIED)
 #[win32_derive::dllexport]
 pub fn CreateFileW(
     ctx: &mut Context,
