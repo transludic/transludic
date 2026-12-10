@@ -323,8 +323,12 @@ pub fn GlobalAlloc(ctx: &mut Context, uFlags: GMEM, dwBytes: u32) -> u32 {
     };
     let state = lock();
     let p = heap_alloc(&state.process_heap, &mut ctx.memory, flags, bytes);
-    if p != 0 && uFlags.contains(GMEM::MOVEABLE) {
-        moveable_alloc(p);
+    if p != 0 {
+        if uFlags.contains(GMEM::MOVEABLE) {
+            moveable_alloc(p);
+        } else {
+            moveable_free(p); // (an address a freed moveable block had)
+        }
     }
     p
 }
@@ -345,7 +349,12 @@ pub(crate) fn moveable_alloc(p: u32) {
     moveable().insert(p, 0);
 }
 
-/// `p` was freed: no longer a moveable block.
+/// Forget every moveable block (a new process state: init_state).
+pub(crate) fn moveable_reset() {
+    moveable().clear();
+}
+
+/// `p` was freed (or reused for a fixed block): no longer a moveable block.
 pub(crate) fn moveable_free(p: u32) {
     moveable().remove(&p);
 }
@@ -402,11 +411,32 @@ pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -
         flags |= HEAP_FLAGS::REALLOC_IN_PLACE_ONLY;
     }
     let state = lock();
-    let p = heap_realloc(&state.process_heap, &mut ctx.memory, flags, hMem, dwBytes);
+    // A moveable block keeps its handle on Windows: in place first (a shrink always fits),
+    // moved only when it must be.
+    let mut p = 0;
+    if locks.is_some() && !flags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY) {
+        p = heap_realloc(
+            &state.process_heap,
+            &mut ctx.memory,
+            flags | HEAP_FLAGS::REALLOC_IN_PLACE_ONLY,
+            hMem,
+            dwBytes,
+        );
+    }
+    if p == 0 {
+        p = heap_realloc(&state.process_heap, &mut ctx.memory, flags, hMem, dwBytes);
+    }
     drop(state);
     if p != 0 && p != hMem
         && let Some(n) = locks
     {
+        // Windows keeps a moveable block's handle and moves only its memory; here the handle
+        // is the pointer, so it changes with it (a caller keeping the old handle is wrong).
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "GlobalReAlloc/LocalReAlloc moved a moveable block: its handle changed (Windows keeps the handle)"
+        );
         let mut m = moveable();
         m.remove(&hMem);
         m.insert(p, n);
@@ -427,8 +457,11 @@ pub fn GlobalLock(_ctx: &mut Context, hMem: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn GlobalUnlock(_ctx: &mut Context, hMem: u32) -> bool {
+    // Wine: dlls/kernelbase/memory.c LocalUnlock: a moveable block's answer is whether it is
+    // still locked (`while (GlobalUnlock(h));` ends); a fixed one's stays TRUE here.
     if let Some(n) = moveable().get_mut(&hMem) {
         *n = n.saturating_sub(1);
+        return *n > 0;
     }
     true
 }
