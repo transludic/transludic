@@ -1007,7 +1007,7 @@ pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
         // No host window yet: a reference DC (nothing is shown).
         crate::faked::faked!(
             "user32",
-            "GetDC of a window before the host window: a memory DC"
+            "GetDC of a window before the host window: a display DC (the screen's area), not the window's"
         );
         // (A display DC as GetDC(NULL)'s, so its visible area (GetClipBox) is the screen, not
         // the 1x1 placeholder bitmap.)
@@ -1124,6 +1124,7 @@ pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
     HWND::from_raw(DESKTOP_HWND)
 }
 
+/// Wine: dlls/win32u/window.c get_client_rect (client_rect_of's rectangle).
 #[win32_derive::dllexport]
 pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
     let rect = client_rect_of(hWnd);

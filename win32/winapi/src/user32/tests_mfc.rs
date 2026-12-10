@@ -73,14 +73,16 @@ fn scroll_defer_dde_as_wine() {
             assert!(SetScrollRange(ctx, h, SB_VERT, 0, 4, false));
             ctx.memory.write::<[i32; 7]>(si, [28, 4, 0, 0, 0, 3, 0]); // SIF_POS 3
             assert_eq!(SetScrollInfo(ctx, h, SB_VERT, si, false), 0, "4 - (5 - 1)");
-            // A range wider than MAXLONG (an inverted one too) is FALSE, 1448, nothing set
-            // (Microsoft's SetScrollRange documentation; Wine sets (0, 0) and says TRUE).
+            // A range wider than MAXLONG is FALSE, 1448, nothing set (Microsoft's
+            // SetScrollRange documentation; Wine sets (0, 0) and says TRUE).
             ctx.memory.write::<[i32; 7]>(si, [28, 2 | 4, 0, 0, 0, 3, 0]); // page 0, pos 3
             assert_eq!(SetScrollInfo(ctx, h, SB_VERT, si, false), 3);
-            assert!(!SetScrollRange(ctx, h, SB_VERT, 10, 5, false));
-            assert_eq!(crate::kernel32::GetLastError(ctx), 1448);
             assert!(!SetScrollRange(ctx, h, SB_VERT, -1, i32::MAX, false));
+            assert_eq!(crate::kernel32::GetLastError(ctx), 1448);
             assert_eq!(GetScrollPos(ctx, h, SB_VERT), 3, "the range (0, 4) kept");
+            // An inverted range is (0, 0), TRUE (Wine; Microsoft gives no value for it).
+            assert!(SetScrollRange(ctx, h, SB_VERT, 10, 5, false));
+            assert_eq!(GetScrollPos(ctx, h, SB_VERT), 0);
             // SetScrollInfo's inverted range is (0, 0) (Wine's set_scroll_info).
             ctx.memory.write::<[i32; 7]>(si, [28, 1, 10, 5, 0, 0, 0]);
             SetScrollInfo(ctx, h, SB_VERT, si, false);

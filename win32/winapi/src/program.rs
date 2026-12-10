@@ -622,6 +622,11 @@ pub fn run(
     blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));
     blocks.push((kernel32::SEH_AFTER_HANDLER, kernel32::seh_after_handler));
     blocks.push((kernel32::SEH_NESTED_HANDLER, kernel32::seh_nested_handler));
+    // The builtin DefDlgProcA's address (the dialog class's window procedure).
+    blocks.push((
+        crate::user32::DEF_DLG_PROC,
+        crate::user32::DefDlgProcA_stdcall,
+    ));
     // msvcrt's C++ exception handling: a catch block's return, its nested-exception frame's
     // handler, and type_info's vector deleting destructor (msvcrt/cxx_eh.rs, rtti.rs).
     blocks.push((

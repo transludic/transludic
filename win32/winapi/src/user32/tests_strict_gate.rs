@@ -171,6 +171,11 @@ fn dialog_functions_and_cursor() {
                 chr |= ctx.memory.read::<[u32; 2]>(got) == [dlg.to_raw(), 0x0102];
             }
             assert!(chr, "no WM_CHAR from IsDialogMessage");
+            // Tab to a window that isn't a dialog isn't IsDialogMessage's (Wine: no next tab
+            // item, FALSE): the caller keeps it.
+            ctx.memory
+                .write::<[u32; 7]>(msg, [dlg.to_raw(), 0x0100, 0x09, 0x000f_0001, 0, 0, 0]);
+            assert!(!IsDialogMessageA(ctx, dlg, Ptr::new(msg)));
 
             assert_ne!(
                 CreateCursor(ctx, 0, 0, 0, 32, 32, Ptr::new(0), Ptr::new(0)),
@@ -214,7 +219,11 @@ fn window_dc_clip_box() {
         assert_ne!(RegisterClassExA(ctx, WCX), 0);
         let out = STR + 0x200;
         // Before the host window: a display DC, the screen visible (not a 1x1 bitmap).
-        let early = GetDC(ctx, HWND::from_raw(0x2_0000));
+        // (A window's DC before the host window exists, a dialog not making it: a display
+        // DC.)
+        let dialog = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
+        assert!(!dialog.is_null() && state().window.borrow().is_none());
+        let early = GetDC(ctx, dialog);
         assert_eq!(
             crate::gdi32::GetClipBox(ctx, early, Ptr::new(out)),
             crate::gdi32::SIMPLEREGION
@@ -310,6 +319,16 @@ fn dialog_procedure_and_keys() {
             assert!(!dlg.is_null());
             assert_eq!(GetWindowLongA(ctx, dlg, DWLP_DLGPROC), CALLBACK_4);
             assert!(seen.borrow().contains(&(0x0110, 0)), "no WM_INITDIALOG");
+            // The window procedure is DefDlgProcA's (never 0): a subclass that chains through
+            // CallWindowProc with the old procedure reaches the dialog procedure.
+            const GWL_WNDPROC: i32 = -4;
+            let old = SetWindowLongA(ctx, dlg, GWL_WNDPROC, CALLBACK_4);
+            assert_eq!(old, DEF_DLG_PROC);
+            assert_eq!(CallWindowProcA(ctx, old, dlg, 0x0111, 7, 0), 0x55);
+            assert_eq!(SetWindowLongA(ctx, dlg, GWL_WNDPROC, old), CALLBACK_4);
+            // DM_SETDEFID's id is DM_GETDEFID's (MAKELONG(id, DC_HASDEFID)); Enter sends it.
+            assert_eq!(SendMessageA(ctx, dlg, 0x0401, 9, 0), 1);
+            assert_eq!(SendMessageA(ctx, dlg, 0x0400, 0, 0), 0x534b_0009);
 
             assert_eq!(SendMessageA(ctx, dlg, 0x0111, 7, 0), 0x55, "DWLP_MSGRESULT");
             assert_eq!(
@@ -341,7 +360,7 @@ fn dialog_procedure_and_keys() {
                 chars
             };
             for (vk, sent) in [
-                (0x0d, (0x0111, 1)),
+                (0x0d, (0x0111, 9)),
                 (0x1b, (0x0111, 2)),
                 (0x09, (0x0028, 0)),
             ] {

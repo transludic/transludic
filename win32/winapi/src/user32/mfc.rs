@@ -135,44 +135,30 @@ const SIF_DISABLENOSCROLL: u32 = 0x8;
 const SIF_TRACKPOS: u32 = 0x10;
 const SIF_RETURNPREV: u32 = 0x1000;
 
-// provenance: wine-port dlls/win32u/scroll.c set_scroll_info (lines 897-1046) (LGPL-2.1-or-later)
-/// Wine: dlls/win32u/scroll.c set_scroll_info, in its order: the page, the position, the range
-/// (an inverted range or one of 0x80000000 or more is (0, 0)), then the page clamped to the
-/// range's size and the position to min..=max - (page - 1). The new position, or with
-/// SIF_RETURNPREV the previous one. `[min, max, page, pos]`.
+/// A scroll bar's new state `[min, max, page, pos]` after a SetScrollInfo with `mask`; the new
+/// position, or with SIF_RETURNPREV the previous one. Wine: dlls/win32u/scroll.c
+/// set_scroll_info's rules: a range that is inverted or 0x80000000 wide or more is (0, 0); the
+/// page is within 0..=the range's size; the position within min..=the last full page's start.
 fn set_scroll(s: &mut [i32; 4], mask: u32, min: i32, max: i32, page: i32, pos: i32) -> i32 {
-    let prev = s[3];
-    if mask & SIF_PAGE != 0 {
-        s[2] = page;
-    }
-    if mask & SIF_POS != 0 {
-        s[3] = pos;
-    }
-    if mask & SIF_RANGE != 0 {
-        if min > max || (max as u32).wrapping_sub(min as u32) >= 0x8000_0000 {
-            (s[0], s[1]) = (0, 0);
-        } else {
-            (s[0], s[1]) = (min, max);
-        }
-    }
-    let size = i64::from(s[1])
-        .saturating_sub(i64::from(s[0]))
-        .saturating_add(1);
-    if s[2] < 0 {
-        s[2] = 0;
-    } else if i64::from(s[2]) > size {
-        s[2] = i32::try_from(size).unwrap_or(i32::MAX);
-    }
-    let top = s[1].saturating_sub(s[2].saturating_sub(1).max(0));
-    if s[3] < s[0] {
-        s[3] = s[0];
-    } else if s[3] > top {
-        s[3] = top;
-    }
+    let [old_min, old_max, old_page, old_pos] = *s;
+    let range_ok =
+        i64::from(max) - i64::from(min) >= 0 && i64::from(max) - i64::from(min) < 0x8000_0000;
+    let (lo, hi) = match (mask & SIF_RANGE != 0, range_ok) {
+        (false, _) => (old_min, old_max),
+        (true, true) => (min, max),
+        (true, false) => (0, 0),
+    };
+    let want_page = if mask & SIF_PAGE != 0 { page } else { old_page };
+    let want_pos = if mask & SIF_POS != 0 { pos } else { old_pos };
+    let span = i64::from(hi) - i64::from(lo) + 1;
+    let new_page = i32::try_from(i64::from(want_page).max(0).min(span)).unwrap_or(i32::MAX);
+    let last = i64::from(hi) - i64::from(new_page.max(1)) + 1;
+    let new_pos = i32::try_from(i64::from(want_pos).min(last).max(i64::from(lo))).unwrap_or(lo);
+    *s = [lo, hi, new_page, new_pos];
     if mask & SIF_RETURNPREV != 0 {
-        prev
+        old_pos
     } else {
-        s[3]
+        new_pos
     }
 }
 
@@ -192,10 +178,10 @@ pub fn SetScrollPos(_ctx: &mut Context, hWnd: HWND, nBar: i32, nPos: i32, _bRedr
     .unwrap_or(0)
 }
 
-/// SetScrollRange: Microsoft documents that the range (nMaxPos - nMinPos) must not be wider than
-/// MAXLONG; one that is (an inverted one included) is FALSE, ERROR_INVALID_SCROLLBAR_RANGE (1448),
-/// nothing set. (Wine's dlls/user32/scroll.c sets (0, 0) and returns TRUE: Microsoft comes
-/// first.) Else set_scroll_info SIF_RANGE, and TRUE.
+/// Wine: dlls/user32/scroll.c SetScrollRange: set_scroll_info SIF_RANGE (an inverted range
+/// becomes (0, 0)) and TRUE. Microsoft documents that nMaxPos - nMinPos must not be more than
+/// MAXLONG: a wider range is FALSE, ERROR_INVALID_SCROLLBAR_RANGE (1448), nothing set
+/// (Microsoft first; Wine sets (0, 0) there too).
 #[win32_derive::dllexport]
 pub fn SetScrollRange(
     _ctx: &mut Context,
@@ -206,7 +192,7 @@ pub fn SetScrollRange(
     _bRedraw: bool,
 ) -> bool {
     const ERROR_INVALID_SCROLLBAR_RANGE: u32 = 1448;
-    if (nMaxPos as u32).wrapping_sub(nMinPos as u32) > 0x7fff_ffff {
+    if i64::from(nMaxPos) - i64::from(nMinPos) > i64::from(i32::MAX) {
         crate::kernel32::set_last_error(ERROR_INVALID_SCROLLBAR_RANGE);
         return false;
     }
