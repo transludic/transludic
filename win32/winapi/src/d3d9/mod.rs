@@ -6823,6 +6823,7 @@ pub mod IDirect3DSurface9 {
     }
 
     /// HRESULT ()
+    // Wine: dlls/d3d9/surface.c d3d9_surface_UnlockRect
     #[win32_derive::dllexport]
     pub fn UnlockRect(_ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DSurface9::UnlockRect");
