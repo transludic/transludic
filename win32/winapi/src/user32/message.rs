@@ -1148,8 +1148,10 @@ static THREAD_MESSAGE_POSTED: std::sync::Condvar = std::sync::Condvar::new();
 fn read_thread_message(thread_id: u32) -> MSG {
     let take = || {
         let mut queue = THREAD_MESSAGES.lock().unwrap();
-        let i = queue.iter().position(|(id, _)| *id == thread_id)?;
-        Some(queue.remove(i).1)
+        match queue.iter().position(|(id, _)| *id == thread_id) {
+            Some(i) => Some(queue.remove(i).1),
+            None => take_thread_quit(thread_id, true),
+        }
     };
     // Deterministic turns (the test bots, gil.rs): the wait looks again at each turn.
     if crate::gil::deterministic() {
@@ -1163,6 +1165,9 @@ fn read_thread_message(thread_id: u32) -> MSG {
             if let Some(i) = queue.iter().position(|(id, _)| *id == thread_id) {
                 return queue.remove(i).1;
             }
+            if let Some(quit) = take_thread_quit(thread_id, true) {
+                return quit;
+            }
             queue = THREAD_MESSAGE_POSTED.wait(queue).unwrap();
         }
     })
@@ -1172,13 +1177,39 @@ fn read_thread_message(thread_id: u32) -> MSG {
 fn peek_thread_message(thread_id: u32, min: u32, max: u32, remove: bool) -> Option<MSG> {
     let mut queue = THREAD_MESSAGES.lock().unwrap();
     let in_range = |m: u32| (min == 0 && max == 0) || (min..=max).contains(&m);
-    let i = queue
+    let Some(i) = queue
         .iter()
-        .position(|(id, m)| *id == thread_id && in_range(m.message))?;
+        .position(|(id, m)| *id == thread_id && in_range(m.message))
+    else {
+        // Wine: server/queue.c get_message: the quit message only once no posted message is
+        // waiting, whatever the range (get_quit_message doesn't check it).
+        return take_thread_quit(thread_id, remove);
+    };
     Some(if remove {
         queue.remove(i).1
     } else {
         queue[i].1
+    })
+}
+
+/// PostQuitMessage's pending WM_QUIT for threads other than the main one: (thread, exit code).
+/// Taken only with THREAD_MESSAGES held (the lock order), so a waiting reader can't miss it.
+static THREAD_QUIT: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// `thread_id`'s pending WM_QUIT (PostQuitMessage on that thread), cleared if `remove`.
+fn take_thread_quit(thread_id: u32, remove: bool) -> Option<MSG> {
+    let mut quit = THREAD_QUIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let i = quit.iter().position(|(id, _)| *id == thread_id)?;
+    let code = if remove { quit.remove(i).1 } else { quit[i].1 };
+    Some(MSG {
+        hwnd: HWND::null(),
+        message: WM::QUIT as u32,
+        wParam: code,
+        lParam: 0,
+        time: 0,
+        pt: POINT::default(),
     })
 }
 
@@ -1282,7 +1313,24 @@ pub fn TranslateAcceleratorW(
 }
 
 #[win32_derive::dllexport]
-pub fn PostQuitMessage(_ctx: &mut Context, nExitCode: i32) {
+pub fn PostQuitMessage(ctx: &mut Context, nExitCode: i32) {
+    // Wine: server/queue.c post_quit_message: the quit flag is the calling thread's queue's
+    // (issue 1024: StarCraft's standard.snp ends its own thread's loop with it; that quit the
+    // main thread's loop, and the game).
+    if ctx.thread_id != MAIN_THREAD_ID {
+        let posted = THREAD_MESSAGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner); // (lock order: see THREAD_QUIT)
+        let mut quit = THREAD_QUIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        quit.retain(|(id, _)| *id != ctx.thread_id);
+        quit.push((ctx.thread_id, nExitCode as u32));
+        drop(quit);
+        drop(posted);
+        THREAD_MESSAGE_POSTED.notify_all();
+        return;
+    }
     let mut queue = state().message_queue.borrow_mut();
     queue.quit = Some(MSG {
         hwnd: HWND::null(),
