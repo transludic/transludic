@@ -398,9 +398,16 @@ pub fn DefDlgProcA(ctx: &mut Context, hDlg: HWND, Msg: u32, wParam: u32, lParam:
     let hwnd = hDlg.to_raw();
     super::SetWindowLongA(ctx, HWND::from_raw(hwnd), DWLP_MSGRESULT, 0);
     let proc = super::GetWindowLongA(ctx, HWND::from_raw(hwnd), DWLP_DLGPROC);
-    let result = match (proc != 0).then(|| ctx.try_indirect32(proc)).flatten() {
-        Some(f) => ctx.call_guest(f, &[hwnd, Msg, wParam, lParam]),
-        None => 0,
+    // (DWLP_DLGPROC set to DefDlgProcA itself would call it again forever: not called, as no
+    // procedure. A non-zero address that isn't code: logged, not called.)
+    let own = ctx.try_proc_addr(DefDlgProcA_stdcall);
+    let result = if proc == 0 || Some(proc) == own {
+        0
+    } else if let Some(f) = ctx.try_indirect32(proc) {
+        super::message::in_window_proc(|| ctx.call_guest(f, &[hwnd, Msg, wParam, lParam]))
+    } else {
+        crate::guest::bad_pointer("DefDlgProcA DWLP_DLGPROC", proc);
+        0
     };
     if result == 0 && super::wnd::is_window(hwnd) {
         match Msg {
@@ -436,16 +443,25 @@ fn def_window_proc_a(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> 
 }
 
 /// Wine: dlls/user32/dialog.c IsDialogMessageW: FALSE for a message not for the dialog or one
-/// of its descendants; else TRUE, the message dispatched. The keyboard navigation it does first
-/// (tab, arrows, the default button) isn't done: dialogs here have no controls (faked). Strict
+/// of its descendants; else TRUE: a navigation key the dialog's (is_dialog_key), any other
+/// message translated and dispatched. (Dialogs here have no controls: focus moves and
+/// mnemonics are faked.) Strict
 /// import gate (StarCraft): it was unimplemented.
 #[win32_derive::dllexport]
 pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -> bool {
-    // (MSG: hwnd first; the whole 28 bytes must be readable, as DispatchMessage reads them.)
-    let Some(hwnd) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28)
-        .and_then(|b| b.get(..4))
-        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-        .map(u32::from_le_bytes)
+    // (MSG: hwnd, message, wParam first; the whole 28 bytes must be readable, as DispatchMessage
+    // reads them.)
+    let Some([hwnd, message, wparam]) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28)
+        .and_then(|b| b.get(..12))
+        .and_then(|b| <[u8; 12]>::try_from(b).ok())
+        .map(|b| {
+            let w = |i: usize| {
+                b.get(i..i.saturating_add(4))
+                    .and_then(|x| <[u8; 4]>::try_from(x).ok())
+                    .map_or(0, u32::from_le_bytes)
+            };
+            [w(0), w(4), w(8)]
+        })
     else {
         crate::guest::bad_pointer("IsDialogMessageA", lpMsg.addr);
         return false;
@@ -457,15 +473,90 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
     if hwnd != dlg && !super::IsChild(ctx, hDlg, HWND::from_raw(hwnd)) {
         return false;
     }
+    // Wine: dialog.c IsDialogMessageW: a WM_KEYDOWN of a navigation key the window doesn't want
+    // (WM_GETDLGCODE) is the dialog's, and neither translated nor dispatched.
+    const WM_KEYDOWN: u32 = 0x0100;
+    if message == WM_KEYDOWN && is_dialog_key(ctx, dlg, hwnd, wparam, lpMsg.addr) {
+        return true;
+    }
     crate::faked::faked!(
         "user32",
-        "IsDialogMessage: the message dispatched without dialog keyboard navigation"
+        "IsDialogMessage: no dialog accelerators (mnemonics: no controls here); the message translated and dispatched"
     );
-    // Wine: dialog.c IsDialogMessageW translates before dispatching (a caller's own
-    // TranslateMessage is skipped when this returns TRUE: WM_CHAR comes from here).
+    // (Translated before dispatching: a caller's own TranslateMessage is skipped when this
+    // returns TRUE, so WM_CHAR comes from here.)
     super::TranslateMessage(ctx, Ptr::new(lpMsg.addr));
     super::DispatchMessageA(ctx, lpMsg);
     true
+}
+
+/// IsDialogMessage's WM_KEYDOWN handling (Wine: dialog.c IsDialogMessageW): true when the key is
+/// the dialog's. Tab and the arrows move the focus (WM_NEXTDLGCTL: no controls here, faked);
+/// Escape and Cancel send WM_COMMAND(IDCANCEL); Enter and Execute the default button's
+/// WM_COMMAND (DM_GETDEFID's, else IDOK). A window whose WM_GETDLGCODE wants the key (or every
+/// message) keeps it.
+fn is_dialog_key(ctx: &mut Context, dlg: u32, hwnd: u32, vk: u32, msg: u32) -> bool {
+    const WM_GETDLGCODE: u32 = 0x0087;
+    const WM_NEXTDLGCTL: u32 = 0x0028;
+    const WM_COMMAND: u32 = 0x0111;
+    const DM_GETDEFID: u32 = 0x0400;
+    const DC_HASDEFID: u32 = 0x534b;
+    const DLGC_WANTARROWS: u32 = 0x1;
+    const DLGC_WANTTAB: u32 = 0x2;
+    const DLGC_WANTMESSAGE: u32 = 0x4;
+    const VK_CANCEL: u32 = 0x03;
+    const VK_TAB: u32 = 0x09;
+    const VK_RETURN: u32 = 0x0d;
+    const VK_ESCAPE: u32 = 0x1b;
+    const VK_EXECUTE: u32 = 0x2b;
+    const IDOK: u32 = 1;
+    const IDCANCEL: u32 = 2;
+    if !matches!(
+        vk,
+        VK_CANCEL | VK_TAB | VK_RETURN | VK_ESCAPE | VK_EXECUTE | 0x25..=0x28
+    ) {
+        return false;
+    }
+    let code = super::send_message(ctx, hwnd, WM_GETDLGCODE, vk, msg);
+    if code & DLGC_WANTMESSAGE != 0 {
+        return false;
+    }
+    match vk {
+        VK_TAB if code & DLGC_WANTTAB == 0 => {
+            crate::faked::faked!(
+                "user32",
+                "IsDialogMessage: Tab sends WM_NEXTDLGCTL; there are no controls to move to"
+            );
+            let shift = u32::from(super::GetKeyState(ctx, 0x10) as u16 & 0x8000 != 0);
+            super::send_message(ctx, dlg, WM_NEXTDLGCTL, shift, 0);
+            true
+        }
+        0x25..=0x28 if code & DLGC_WANTARROWS == 0 => {
+            crate::faked::faked!(
+                "user32",
+                "IsDialogMessage: an arrow sends WM_NEXTDLGCTL; there are no group items to move to"
+            );
+            super::send_message(ctx, dlg, WM_NEXTDLGCTL, 0, 1);
+            true
+        }
+        VK_CANCEL | VK_ESCAPE => {
+            // (GetDlgItem(IDCANCEL): no controls here, NULL.)
+            super::send_message(ctx, dlg, WM_COMMAND, IDCANCEL, 0);
+            true
+        }
+        VK_RETURN | VK_EXECUTE => {
+            // (No control has the focus here: the default id, else IDOK.)
+            let dw = super::send_message(ctx, dlg, DM_GETDEFID, 0, 0);
+            let id = if dw >> 16 == DC_HASDEFID {
+                dw & 0xffff // MAKEWPARAM(id, BN_CLICKED)
+            } else {
+                IDOK
+            };
+            super::send_message(ctx, dlg, WM_COMMAND, id, 0);
+            true
+        }
+        _ => false,
+    }
 }
 
 // Wine: dlls/user32/dialog.c IsDlgButtonChecked (through GetDlgItem's control: none here, no_dialog_controls)

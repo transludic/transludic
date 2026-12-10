@@ -12,8 +12,8 @@ use crate::{
 };
 
 /// The visible area of `hdc` (device units), None for an unknown DC: a memory DC's bitmap; a
-/// window DC's client area; a display DC's (GetDC(NULL), CreateDC("DISPLAY")) screen. (Wine:
-/// the DC's vis_rect, set by the window or the device.)
+/// window DC's client area (GetClientRect's); a display DC's (GetDC(NULL), CreateDC("DISPLAY"))
+/// screen. (Wine: the DC's vis_rect, set by the window or the device.)
 fn vis_rect(hdc: HDC) -> Option<RECT> {
     let (hwnd, display, w, h) = {
         let gdi = gdi32::lock();
@@ -32,24 +32,19 @@ fn vis_rect(hdc: HDC) -> Option<RECT> {
         return Some(full(sw, sh));
     }
     if hwnd != 0 {
-        if let Some((cw, ch)) = crate::user32::paint::client_size(hwnd) {
-            return Some(RECT {
-                left: 0,
-                top: 0,
-                right: cw,
-                bottom: ch,
-            });
-        }
-        // (A window DC of a window not known here: the screen.)
-        let (sw, sh) = crate::user32::screen();
-        return Some(full(sw, sh));
+        // GetClientRect's rectangle: the host window's follows its host size (a DirectDraw
+        // display-mode change), not the window table's.
+        return Some(crate::user32::client_rect_of(
+            crate::user32::HWND::from_raw(hwnd),
+        ));
     }
     Some(full(w, h))
 }
 
 /// Wine: dlls/win32u/clipping.c NtGdiGetAppClipBox: with no clip region, the DC's visible
-/// rectangle and SIMPLEREGION (ERROR when it is empty, or for an unknown DC). (The mapping mode
-/// isn't applied: device units.)
+/// rectangle and SIMPLEREGION. When it is empty: a window DC's visible region gives NULLREGION
+/// (NtGdiGetRgnBox), another DC's empty vis_rect ERROR; ERROR for an unknown DC. (The mapping
+/// mode isn't applied: device units.)
 #[win32_derive::dllexport]
 pub fn GetClipBox(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> i32 {
     let Some(r) = vis_rect(hdc) else {
@@ -60,7 +55,15 @@ pub fn GetClipBox(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> i32 {
         return gdi32::RGN_ERROR;
     }
     if r.left >= r.right || r.top >= r.bottom {
-        gdi32::RGN_ERROR
+        let window_dc = gdi32::lock()
+            .dcs
+            .get(hdc)
+            .is_some_and(|dc| dc.hwnd != 0 && !dc.display);
+        if window_dc {
+            gdi32::NULLREGION
+        } else {
+            gdi32::RGN_ERROR
+        }
     } else {
         gdi32::SIMPLEREGION
     }

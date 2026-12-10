@@ -1009,7 +1009,13 @@ pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
             "user32",
             "GetDC of a window before the host window: a memory DC"
         );
-        return gdi32::CreateCompatibleDC(ctx, HDC::null());
+        // (A display DC as GetDC(NULL)'s, so its visible area (GetClipBox) is the screen, not
+        // the 1x1 placeholder bitmap.)
+        let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+        if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
+            dc.display = true;
+        }
+        return hdc;
     };
     let mut window = window.borrow_mut();
 
@@ -1120,8 +1126,16 @@ pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
 
 #[win32_derive::dllexport]
 pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
+    let rect = client_rect_of(hWnd);
+    lpRect.write(&mut ctx.memory, rect).is_some()
+}
+
+/// GetClientRect's rectangle: the desktop's; another window's own size; the host window's
+/// (its guest size, or the host's, which follows a DirectDraw display-mode change); 640x480
+/// before there is one. Window DCs' visible area (gdi32 GetClipBox) uses it too.
+pub(crate) fn client_rect_of(hWnd: HWND) -> RECT {
     let host = state().window.borrow().as_ref().map(|w| w.borrow().hwnd);
-    let rect = if hWnd.to_raw() == DESKTOP_HWND {
+    if hWnd.to_raw() == DESKTOP_HWND {
         desktop_rect()
     } else if let Some(r) = super::get_rect(hWnd).filter(|_| host != Some(hWnd)) {
         // Another window of the program: its own size (no frame here: the client area is the
@@ -1151,8 +1165,7 @@ pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
                 bottom: 480,
             },
         }
-    };
-    lpRect.write(&mut ctx.memory, rect).is_some()
+    }
 }
 
 #[win32_derive::dllexport]

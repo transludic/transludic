@@ -135,6 +135,7 @@ const SIF_DISABLENOSCROLL: u32 = 0x8;
 const SIF_TRACKPOS: u32 = 0x10;
 const SIF_RETURNPREV: u32 = 0x1000;
 
+// provenance: wine-port dlls/win32u/scroll.c set_scroll_info (lines 897-1046) (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/scroll.c set_scroll_info, in its order: the page, the position, the range
 /// (an inverted range or one of 0x80000000 or more is (0, 0)), then the page clamped to the
 /// range's size and the position to min..=max - (page - 1). The new position, or with
@@ -191,8 +192,10 @@ pub fn SetScrollPos(_ctx: &mut Context, hWnd: HWND, nBar: i32, nPos: i32, _bRedr
     .unwrap_or(0)
 }
 
-/// Wine: dlls/user32/scroll.c SetScrollRange: set_scroll_info SIF_RANGE, and TRUE whatever it
-/// did (an invalid range becomes (0, 0) there).
+/// SetScrollRange: Microsoft documents that the range (nMaxPos - nMinPos) must not be wider than
+/// MAXLONG; one that is (an inverted one included) is FALSE, ERROR_INVALID_SCROLLBAR_RANGE (1448),
+/// nothing set. (Wine's dlls/user32/scroll.c sets (0, 0) and returns TRUE: Microsoft comes
+/// first.) Else set_scroll_info SIF_RANGE, and TRUE.
 #[win32_derive::dllexport]
 pub fn SetScrollRange(
     _ctx: &mut Context,
@@ -202,6 +205,11 @@ pub fn SetScrollRange(
     nMaxPos: i32,
     _bRedraw: bool,
 ) -> bool {
+    const ERROR_INVALID_SCROLLBAR_RANGE: u32 = 1448;
+    if (nMaxPos as u32).wrapping_sub(nMinPos as u32) > 0x7fff_ffff {
+        crate::kernel32::set_last_error(ERROR_INVALID_SCROLLBAR_RANGE);
+        return false;
+    }
     let _ = scroll_bar(hWnd, nBar, |s| {
         set_scroll(s, SIF_RANGE, nMinPos, nMaxPos, 0, 0)
     });

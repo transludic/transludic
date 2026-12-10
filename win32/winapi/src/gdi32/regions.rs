@@ -127,6 +127,7 @@ pub fn GetRegionData(ctx: &mut Context, hrgn: HRGN, nCount: u32, lpRgnData: u32)
     size
 }
 
+// provenance: wine-port dlls/win32u/region.c NtGdiRectInRegion (lines 997-1033) (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/region.c NtGdiRectInRegion: the rectangle (put in order) against the
 /// region's bands, as Wine walks them; FALSE for a handle that isn't a region.
 #[win32_derive::dllexport]
