@@ -654,6 +654,27 @@ fn locked_px(
     Some(px)
 }
 
+/// A texture loader's image that can't be held in a 32-bit process (the decoder's or a
+/// level's E_OUTOFMEMORY): D3DXERR_INVALIDDATA, as D3DXLoadSurfaceFromFileInMemory answers in
+/// Microsoft's d3dx9_27 (tools/wineprobe/d3dx9_image_huge.ms-d3dx9_27.txt).
+fn oom_is_invalid_data(e: u32) -> u32 {
+    // A decoder's failure (WINCODEC_ERR_*, facility 0x898; E_FAIL from a truncated JPEG or a
+    // PNG without PLTE) is D3DXERR_INVALIDDATA, as D3DXLoadSurfaceFromFileInMemory answers
+    // (Microsoft's probe: jpeg.LoadSurface 0x88760b59; Wine: d3dx_image_init's callers).
+    if e & 0xffff_0000 == 0x8898_0000 || e == E_FAIL {
+        return D3DXERR_INVALIDDATA;
+    }
+    if e == super::pixel::E_OUTOFMEMORY {
+        crate::faked::faked!(
+            "d3dx9",
+            "D3DXCreate*TextureFromFile*: an image too large for a 32-bit process is D3DXERR_INVALIDDATA as D3DXLoadSurfaceFromFileInMemory answers (the texture loaders not probed against Microsoft's)"
+        );
+        D3DXERR_INVALIDDATA
+    } else {
+        e
+    }
+}
+
 // provenance: wine-port dlls/d3dx9_36/texture.c D3DXCreateTextureFromFileInMemoryEx level loop (lines ~668-695) and the cube/volume equivalents (LGPL-2.1-or-later)
 /// Load image level `mip` (of every face) into the texture's level `mip`: Wine's loop in
 /// D3DXCreate*TextureFromFileInMemoryEx (d3dx_load_pixels_from_pixels of the whole level).
@@ -672,7 +693,7 @@ fn load_level(
         .ok_or(E_NOTIMPL)?;
     let sd = pixel::desc(img.format);
     for face in 0..faces {
-        let src = img.pixels(face, mip)?;
+        let src = img.pixels(face, mip).map_err(oom_is_invalid_data)?;
         let level = sub(o, face, mip).ok_or(D3DERR_INVALIDCALL)?;
         let lo = d3d9::lock()
             .objects
@@ -706,7 +727,7 @@ fn load_level(
             guest::write_bytes(&mut ctx.memory, bits, &dst.buf);
         }
         unlock(ctx);
-        r?;
+        r.map_err(oom_is_invalid_data)?;
     }
     Ok(())
 }
@@ -765,7 +786,11 @@ fn texture_from_file(
 ) -> Result<(u32, image::Info), u32> {
     let filter = handle_load_filter(a.filter)?;
     let (mip_filter, skip) = mip_filter_value(a.mip_filter);
-    let img = image::init(data, skip, false)?;
+    // A file too large to decode in a 32-bit process: D3DXERR_INVALIDDATA, not the decoder's
+    // E_OUTOFMEMORY. Microsoft's d3dx9_27 answers so for D3DXLoadSurfaceFromFileInMemory
+    // (tools/wineprobe/d3dx9_image_huge.ms-d3dx9_27.txt); the texture loaders share its
+    // image code, but this probe doesn't call them (faked! in oom_is_invalid_data).
+    let img = image::init(data, skip, false).map_err(oom_is_invalid_data)?;
     let info = img.info().ok_or(D3DXERR_INVALIDDATA)?;
     let [iw, ih, id, imips, iformat, irtype, _] = info;
     if kind == TexKind::Cube && irtype != Rtype::Cube as u32 {
@@ -1759,11 +1784,12 @@ fn load_volume_from_px(
     hr
 }
 
-/// The pixels of `bx` of a level whose pixels are `px` (Wine's d3dx_pixels_init with a box).
-fn boxed(px: &Px, sd: &Desc, bx: [u32; 6]) -> Px {
+/// The pixels of `bx` of a level whose pixels are `px` (Wine's d3dx_pixels_init with a box),
+/// taking its buffer rather than copying it.
+fn boxed(px: Px, sd: &Desc, bx: [u32; 6]) -> Px {
     let (off, mut sub) =
         pixel::pixels_init(sd, px.row_pitch, px.slice_pitch, px.palette.clone(), bx);
-    sub.buf = px.buf.clone();
+    sub.buf = px.buf;
     sub.off = off as usize;
     sub
 }
@@ -1806,7 +1832,7 @@ fn load_volume_from_file(
         return E_FAIL;
     };
     let sd = pixel::desc(img.format);
-    let src = boxed(&level, &sd, bx);
+    let src = boxed(level, &sd, bx);
     let db = (dst_box != 0).then(|| ctx.memory.read::<[u32; 6]>(dst_box));
     let hr = load_volume_from_px(ctx, volume, dst_palette, db, &src, &sd, filter, color_key);
     if hr == S_OK {
@@ -2207,11 +2233,13 @@ pub fn D3DXSaveSurfaceToFileInMemory(
         return D3DERR_INVALIDCALL;
     }
     match surface::save_surface(ctx, DestFormat, pSrcSurface, pSrcPalette, pSrcRect) {
-        Ok(bytes) => {
-            let buf = super::new_buffer(ctx, &bytes);
-            ctx.memory.write::<u32>(ppDestBuf, buf);
-            S_OK
-        }
+        Ok(bytes) => match super::new_buffer(ctx, &bytes) {
+            Ok(buf) => {
+                ctx.memory.write::<u32>(ppDestBuf, buf);
+                S_OK
+            }
+            Err(hr) => hr,
+        },
         Err(hr) => hr,
     }
 }
