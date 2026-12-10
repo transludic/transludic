@@ -1062,6 +1062,18 @@ impl Effect {
 
     /// Wine's set_constants: refresh a table's registers from dirty parameters; with `ops`,
     /// also emit the device uploads.
+    /// Up to `n` dwords from `p`'s value on, ending with its top-level parameter's value (the
+    /// callers read missing words as zeros).
+    fn span_words(&self, p: usize, n: u32) -> Vec<u32> {
+        let q = &self.params[p];
+        let top = &self.params[q.top.unwrap_or(p)];
+        let end = top.data.saturating_add(top.bytes as usize);
+        let avail = end.saturating_sub(q.data) / 4;
+        (0..avail.min(n as usize))
+            .map(|i| self.word(q.data + 4 * i))
+            .collect()
+    }
+
     fn set_constants(
         &self,
         regs: &mut RegStore,
@@ -1077,8 +1089,24 @@ impl Effect {
             }
             let param = &self.params[p];
             let t = set.table;
-            let data = self.words(p);
             let start = off_of(t, set.register_index);
+            // A merged set (merge_const_sets) spans the elements or members after `p`, which lie
+            // contiguously after its value: read them all, as Wine reads on from param->data
+            // (issue 975).
+            let words = if set.direct_copy {
+                off_of(t, set.register_count)
+            } else if set.constant_class == PC_SCALAR || set.constant_class == PC_VECTOR {
+                param
+                    .rows
+                    .max(param.columns)
+                    .saturating_mul(set.element_count)
+            } else {
+                param
+                    .rows
+                    .saturating_mul(param.columns)
+                    .saturating_mul(set.element_count)
+            };
+            let data = self.span_words(p, words);
             if set.direct_copy {
                 let n = off_of(t, set.register_count) as usize;
                 regs.set_data(t, start, &data[..n.min(data.len())], table_type(t));
