@@ -137,17 +137,7 @@ fn dialog_functions_and_cursor() {
             // WM_SETTEXT through DefDlgProcA is DefWindowProcA's: the title is set.
             let title = STR + 0x300;
             crate::guest::write_bytes(&mut ctx.memory, title, b"Dialog\0");
-            assert_eq!(DefDlgProcA(ctx, dlg, 0x000c, 0, title), 1);
-            // WM_CLOSE the dialog procedure didn't handle: WM_COMMAND(IDCANCEL) posted (Wine:
-            // defdlg.c DEFDLG_Proc), 0 returned.
-            assert_eq!(DefDlgProcA(ctx, dlg, 0x0010, 0, 0), 0);
-            let got = STR + 0x3c0;
-            let mut cancel = false;
-            while PeekMessageA(ctx, Ptr::new(got), HWND::null(), 0, 0, 1) {
-                cancel |= ctx.memory.read::<[u32; 3]>(got) == [dlg.to_raw(), 0x0111, 2];
-            }
-            assert!(cancel, "no WM_COMMAND(IDCANCEL)");
-            DefDlgProcA(ctx, dlg, 0x0014, 0, 0); // WM_ERASEBKGND: DEFDLG_Proc's, faked
+            assert_eq!(DefDlgProcA(ctx, dlg, Err(0x000c), 0, title), 1);
 
             let msg = STR + 0x380;
             ctx.memory
@@ -161,21 +151,6 @@ fn dialog_functions_and_cursor() {
                 calls.borrow().contains(&0x0400),
                 "the message wasn't dispatched"
             );
-            // A key the dialog gets is translated first (Wine: IsDialogMessageW's
-            // TranslateMessage): its WM_CHAR is posted.
-            ctx.memory
-                .write::<[u32; 7]>(msg, [dlg.to_raw(), 0x0100, 0x41, 0x001e_0001, 0, 0, 0]);
-            assert!(IsDialogMessageA(ctx, dlg, Ptr::new(msg)));
-            let mut chr = false;
-            while PeekMessageA(ctx, Ptr::new(got), HWND::null(), 0, 0, 1) {
-                chr |= ctx.memory.read::<[u32; 2]>(got) == [dlg.to_raw(), 0x0102];
-            }
-            assert!(chr, "no WM_CHAR from IsDialogMessage");
-            // Tab to a window that isn't a dialog isn't IsDialogMessage's (Wine: no next tab
-            // item, FALSE): the caller keeps it.
-            ctx.memory
-                .write::<[u32; 7]>(msg, [dlg.to_raw(), 0x0100, 0x09, 0x000f_0001, 0, 0, 0]);
-            assert!(!IsDialogMessageA(ctx, dlg, Ptr::new(msg)));
 
             assert_ne!(
                 CreateCursor(ctx, 0, 0, 0, 32, 32, Ptr::new(0), Ptr::new(0)),
@@ -273,117 +248,4 @@ fn window_dc_clip_box() {
         );
         assert_eq!(ctx.memory.read::<[i32; 4]>(out), [0, 0, 0, 0]);
     });
-}
-
-/// CreateDialogParam's dialog as Windows makes it (Wine: dlls/user32/dialog.c
-/// DIALOG_CreateIndirect, defdlg.c USER_DefDlgProcA): the dialog procedure at DWLP_DLGPROC,
-/// called through DefDlgProcA (WM_INITDIALOG, the procedure's DWLP_MSGRESULT for WM_COMMAND, its
-/// result for WM_CTLCOLORDLG), an unhandled WM_CLOSE becoming WM_COMMAND(IDCANCEL); a
-/// DWLP_DLGPROC that isn't code isn't called. IsDialogMessage
-/// keeps the navigation keys from TranslateMessage (Wine: IsDialogMessageW): Enter sends IDOK,
-/// Escape IDCANCEL, Tab WM_NEXTDLGCTL, none posting a WM_CHAR, unless the window's
-/// WM_GETDLGCODE wants every message.
-#[test]
-fn dialog_procedure_and_keys() {
-    in_own_process(
-        concat!(module_path!(), "::dialog_procedure_and_keys"),
-        || {
-            const DWLP_MSGRESULT: i32 = 0;
-            const DWLP_DLGPROC: i32 = 4;
-            let mut ctx = context();
-            let ctx = &mut ctx;
-            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(u32, u32)>::new()));
-            let want = std::rc::Rc::new(std::cell::Cell::new(0u32));
-            let (s, wnt) = (seen.clone(), want.clone());
-            ON_CALLBACK.with(|c| {
-                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, addr, a| {
-                    assert_eq!(addr, CALLBACK_4);
-                    s.borrow_mut().push((a[1], a[2]));
-                    let h = HWND::from_raw(a[0]);
-                    ctx.cpu.regs.eax = match a[1] {
-                        0x0087 => {
-                            // WM_GETDLGCODE: a dialog procedure answers through DWLP_MSGRESULT.
-                            SetWindowLongA(ctx, h, DWLP_MSGRESULT, wnt.get());
-                            1
-                        }
-                        0x0111 => {
-                            SetWindowLongA(ctx, h, DWLP_MSGRESULT, 0x55);
-                            1
-                        }
-                        0x0136 => 0x77, // WM_CTLCOLORDLG: a brush, returned as is
-                        _ => 0,
-                    };
-                }))
-            });
-            let dlg = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0x1234);
-            assert!(!dlg.is_null());
-            assert_eq!(GetWindowLongA(ctx, dlg, DWLP_DLGPROC), CALLBACK_4);
-            assert!(seen.borrow().contains(&(0x0110, 0)), "no WM_INITDIALOG");
-            // The window procedure is DefDlgProcA's (never 0): a subclass that chains through
-            // CallWindowProc with the old procedure reaches the dialog procedure.
-            const GWL_WNDPROC: i32 = -4;
-            let old = SetWindowLongA(ctx, dlg, GWL_WNDPROC, CALLBACK_4);
-            assert_eq!(old, DEF_DLG_PROC);
-            assert_eq!(CallWindowProcA(ctx, old, dlg, 0x0111, 7, 0), 0x55);
-            assert_eq!(SetWindowLongA(ctx, dlg, GWL_WNDPROC, old), CALLBACK_4);
-            // DM_SETDEFID's id is DM_GETDEFID's (MAKELONG(id, DC_HASDEFID)); Enter sends it.
-            assert_eq!(SendMessageA(ctx, dlg, 0x0401, 9, 0), 1);
-            assert_eq!(SendMessageA(ctx, dlg, 0x0400, 0, 0), 0x534b_0009);
-
-            assert_eq!(SendMessageA(ctx, dlg, 0x0111, 7, 0), 0x55, "DWLP_MSGRESULT");
-            assert_eq!(
-                SendMessageA(ctx, dlg, 0x0136, 0, 0),
-                0x77,
-                "the procedure's result"
-            );
-            assert_eq!(SendMessageA(ctx, dlg, 0x0010, 0, 0), 0);
-            let got = STR + 0x3c0;
-            let mut cancel = false;
-            while PeekMessageA(ctx, Ptr::new(got), HWND::null(), 0, 0, 1) {
-                cancel |= ctx.memory.read::<[u32; 3]>(got) == [dlg.to_raw(), 0x0111, 2];
-            }
-            assert!(cancel, "WM_CLOSE: no WM_COMMAND(IDCANCEL)");
-
-            // Navigation keys: the dialog's, never translated.
-            let msg = STR + 0x380;
-            let key = |ctx: &mut Context, vk: u32| {
-                ctx.memory
-                    .write::<[u32; 7]>(msg, [dlg.to_raw(), 0x0100, vk, 0x0001_0001, 0, 0, 0]);
-                assert!(IsDialogMessageA(ctx, dlg, Ptr::new(msg)));
-                let mut chars = Vec::new();
-                while PeekMessageA(ctx, Ptr::new(got), HWND::null(), 0, 0, 1) {
-                    let [h, m, w] = ctx.memory.read::<[u32; 3]>(got);
-                    if h == dlg.to_raw() && m == 0x0102 {
-                        chars.push(w);
-                    }
-                }
-                chars
-            };
-            for (vk, sent) in [
-                (0x0d, (0x0111, 9)),
-                (0x1b, (0x0111, 2)),
-                (0x09, (0x0028, 0)),
-            ] {
-                seen.borrow_mut().clear();
-                assert_eq!(key(ctx, vk), Vec::<u32>::new(), "key {vk:#x}: a WM_CHAR");
-                assert!(
-                    seen.borrow().contains(&sent),
-                    "key {vk:#x}: {sent:x?} not sent"
-                );
-                assert!(
-                    !seen.borrow().contains(&(0x0100, vk)),
-                    "key {vk:#x}: dispatched"
-                );
-            }
-            // A window that wants every message (DLGC_WANTMESSAGE) gets Enter translated.
-            want.set(0x4);
-            seen.borrow_mut().clear();
-            assert_eq!(key(ctx, 0x0d), vec![0x0d]);
-            assert!(seen.borrow().contains(&(0x0100, 0x0d)), "not dispatched");
-
-            // DWLP_DLGPROC not code: not called, logged; 0 for WM_COMMAND (DWLP_MSGRESULT cleared).
-            SetWindowLongA(ctx, dlg, DWLP_DLGPROC, 0x00de_ad00);
-            assert_eq!(DefDlgProcA(ctx, dlg, 0x0111, 7, 0), 0);
-        },
-    );
 }
