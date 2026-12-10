@@ -1,0 +1,12 @@
+# win32/winapi/src/user32/wine_tests.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/wine_tests.rs"
+class = "wine-data"
+scope = "partial"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/user32/tests (test_invalid_window, test_gettext, LoadString, sysparams desktop rect)"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""

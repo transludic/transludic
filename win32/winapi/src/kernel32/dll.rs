@@ -1,6 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// loader_errors_as_wine, trim_tests restate Wine's test data (found by the provenance review,
+// issue 628 follow-up); the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernel32/tests/module.c:
+//   Copyright (c) 2004 Eric Pouech
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
-use crate::{Ptr, kernel32::lock, stub};
+use crate::{Ptr, kernel32::lock};
 
 pub type HMODULE = u32;
 
@@ -145,6 +154,11 @@ fn module_path(hModule: HMODULE) -> Option<std::borrow::Cow<'static, str>> {
     Some(format!("{}\\{name}.dll", super::wide::SYSTEM_DIR).into())
 }
 
+/// Whether `hModule` (not NULL) is a loaded module: the program, one of its DLLs or a builtin.
+pub(crate) fn module_known(hModule: HMODULE) -> bool {
+    hModule != 0 && module_path(hModule).is_some()
+}
+
 /// Copy `units` (without terminator) into a buffer of `size` units, as GetModuleFileName does:
 /// truncated output still gets a terminator and returns `size`.
 fn copy_module_path<T: Copy + Default>(units: &[T], size: u32) -> (Vec<T>, u32) {
@@ -173,7 +187,7 @@ pub fn GetModuleFileNameA(
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
         crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
-        return stub!(0);
+        return 0;
     };
     let (out, ret) = copy_module_path(path.as_bytes(), nSize);
     for (i, b) in out.iter().enumerate() {
@@ -193,7 +207,7 @@ pub fn GetModuleFileNameW(
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
         crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
-        return stub!(0);
+        return 0;
     };
     let units: Vec<u16> = path.encode_utf16().collect();
     let (out, ret) = copy_module_path(&units, nSize);
@@ -210,6 +224,7 @@ fn module_handle(name: Option<String>) -> HMODULE {
         return kernel32.image_base;
     };
     if let Some(data) = crate::program::find_by_name(&name) {
+        // (GetModuleHandleA/W asked program::loaded_handle first, waiting on the loader lock.)
         return if crate::program::is_loaded(data) {
             data.base
         } else {
@@ -225,19 +240,28 @@ fn module_handle(name: Option<String>) -> HMODULE {
     }
 }
 
+// Wine: dlls/kernelbase/loader.c GetModuleHandleW (GetModuleHandleExW: LdrGetDllHandle, which waits on
+// the loader lock: program::loaded_handle).
+// provenance: wine-informed dlls/kernelbase/loader.c GetModuleHandleW
 #[win32_derive::dllexport]
 pub fn GetModuleHandleW(ctx: &mut Context, lpModuleName: Ptr<u16>) -> HMODULE {
     let name =
         (lpModuleName.addr != 0).then(|| ctx.memory.read_wstr(lpModuleName.addr).to_string_lossy());
+    if let Some(data) = name.as_deref().and_then(crate::program::find_by_name) {
+        return crate::program::loaded_handle(ctx, data).unwrap_or(0);
+    }
     module_handle(name)
 }
 
+// Wine: dlls/kernelbase/loader.c GetModuleHandleA (GetModuleHandleExW: LdrGetDllHandle, which waits on
+// the loader lock: program::loaded_handle).
+// provenance: wine-informed dlls/kernelbase/loader.c GetModuleHandleA
 #[win32_derive::dllexport]
 pub fn GetModuleHandleA(ctx: &mut Context, lpModuleName: Ptr<u8>) -> HMODULE {
     if lpModuleName.addr != 0 {
         let name = ctx.memory.read_str(lpModuleName.addr);
-        if crate::program::find_by_name(&name).is_some() {
-            return module_handle(Some(name));
+        if let Some(data) = crate::program::find_by_name(&name) {
+            return crate::program::loaded_handle(ctx, data).unwrap_or(0);
         }
     }
     let kernel32 = lock();
@@ -355,6 +379,7 @@ pub fn LoadLibraryW(ctx: &mut Context, lpLibFileName: Ptr<u16>) -> HMODULE {
     load_library(ctx, trim_trailing_spaces(&filename))
 }
 
+// provenance: wine-informed dlls/kernelbase/loader.c LoadLibraryExW (lines 573-583) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// A library name without its trailing spaces (all but the first character's).
 // Wine: dlls/kernelbase/loader.c LoadLibraryExW ("library name has trailing spaces")
 fn trim_trailing_spaces(name: &str) -> &str {
@@ -422,11 +447,23 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         }
         return addr;
     }
-    let (addr, dll) = {
+    let (mut addr, dll, crt_malloc) = {
         let mut k = lock();
         let addr = k.dlls.get_proc_address(hModule, &name);
-        (addr, k.dlls.module_name(hModule))
+        let crt_malloc = k.dlls.get_proc_address(hModule, "malloc");
+        (addr, k.dlls.module_name(hModule), crt_malloc)
     };
+    // A variable msvcrt exports (_iob, the classes' vtables...): its storage. The C runtime is
+    // msvcrt or a DLL aliased to it, whose malloc is msvcrt's.
+    // provenance: wine-informed dlls/kernelbase/loader.c GetProcAddress (LGPL-2.1-or-later)
+    // Wine: dlls/kernelbase/loader.c GetProcAddress (data exports resolve like functions).
+    if addr == 0
+        && crt_malloc != 0
+        && lookup_export("msvcrt", "malloc") == Some(crt_malloc)
+        && crate::is_data_export("msvcrt", &name)
+    {
+        addr = crate::msvcrt::data_export(ctx, &name).unwrap_or(0);
+    }
     log_lookup(lookup_line(
         "GetProcAddress",
         Some((hModule, dll.as_deref().unwrap_or("?"))),
@@ -457,6 +494,7 @@ const ERROR_PROC_NOT_FOUND: u32 = 127;
 mod lookup_tests {
     use super::*;
 
+    // provenance: wine-data dlls/kernel32/tests/module.c testGetProcAddress_Wrong (lines 343-356), testLoadLibraryA (LGPL-2.1-or-later)
     /// Wine's dlls/kernel32/tests/module.c testLoadLibraryA and testGetProcAddress_Wrong: a
     /// loaded DLL and its export leave the last error alone; GetProcAddress(NULL, missing) is
     /// ERROR_PROC_NOT_FOUND, of a handle that isn't a module ERROR_MOD_NOT_FOUND; a DLL that
@@ -667,6 +705,7 @@ pub fn K32GetModuleInformation(
     crate::guest::write_bytes(&mut ctx.memory, lpmodinfo, &out)
 }
 
+// provenance: wine-data dlls/kernel32/tests/module.c (line 270) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 #[cfg(test)]
 mod trim_tests {
     /// Wine's module.c: LoadLibraryA("kernel32   ") loads kernel32.

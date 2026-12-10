@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use runtime::Context;
@@ -34,7 +35,7 @@ const INVALID_SET_FILE_POINTER: u32 = 0xFFFF_FFFF;
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 
-const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
 /// The host directory that maps to the root of the C: drive: the process's
@@ -264,22 +265,61 @@ fn overlay() -> Option<&'static std::path::Path> {
         .as_deref()
 }
 
+/// The process's standard handles (Wine: the PEB's ProcessParameters hStdInput/Output/Error),
+/// as SetStdHandle left them.
+static STD_HANDLES: std::sync::Mutex<[HANDLE; 3]> =
+    std::sync::Mutex::new([STDIN_HFILE, STDOUT_HFILE, STDERR_HFILE]);
+
+const ERROR_INVALID_HANDLE_STD: u32 = 6;
+
+/// STD_INPUT_HANDLE (-10), STD_OUTPUT_HANDLE (-11), STD_ERROR_HANDLE (-12): the slot.
+fn std_slot(n: u32) -> Option<usize> {
+    match n as i32 {
+        -10 => Some(0),
+        -11 => Some(1),
+        -12 => Some(2),
+        _ => None,
+    }
+}
+
+/// GetStdHandle. Wine: dlls/kernelbase/process.c GetStdHandle: another number is
+/// ERROR_INVALID_HANDLE and INVALID_HANDLE_VALUE.
 #[win32_derive::dllexport]
 pub fn GetStdHandle(_ctx: &mut Context, nStdHandle: u32) -> u32 {
-    match nStdHandle as i32 {
-        -10 => STDIN_HFILE,
-        -11 => STDOUT_HFILE,
-        -12 => STDERR_HFILE,
-        _ => {
-            log::error!("GetStdHandle: invalid handle");
-            0
+    match std_slot(nStdHandle) {
+        Some(i) => STD_HANDLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(i)
+            .copied()
+            .unwrap_or(u32::MAX),
+        None => {
+            super::set_last_error(ERROR_INVALID_HANDLE_STD);
+            u32::MAX // INVALID_HANDLE_VALUE
         }
     }
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn SetStdHandle(_ctx: &mut Context, _nStdHandle: u32, _hHandle: u32) -> u32 {
-    crate::stub!(1)
+/// SetStdHandle. Wine: dlls/kernelbase/process.c SetStdHandle: stores the handle as is (no
+/// check of it); another number is ERROR_INVALID_HANDLE.
+#[win32_derive::dllexport]
+pub fn SetStdHandle(_ctx: &mut Context, nStdHandle: u32, hHandle: u32) -> bool {
+    match std_slot(nStdHandle) {
+        Some(i) => {
+            if let Some(slot) = STD_HANDLES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(i)
+            {
+                *slot = hHandle;
+            }
+            true
+        }
+        None => {
+            super::set_last_error(ERROR_INVALID_HANDLE_STD);
+            false
+        }
+    }
 }
 
 #[win32_derive::dllexport]
@@ -398,6 +438,66 @@ fn first_failure(path: &std::path::Path) -> bool {
 /// Handles of files whose writes are echoed (see echoed).
 static ECHO: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
+// provenance: wine-informed dlls/kernelbase/file.c ReadFile, WriteFile (NtReadFile/NtWriteFile access check)
+/// The access each CreateFile handle was granted (its dwDesiredAccess), by raw handle (handle
+/// values aren't reused). The host file can be open for more than that: CREATE_NEW and a
+/// creating OPEN_ALWAYS open it writable even for GENERIC_READ (the host needs write access to
+/// create), and access 0 opens it readable. Wine checks the handle's access in the server
+/// (NtReadFile/NtWriteFile get the fd for FILE_READ_DATA / FILE_WRITE_DATA): ERROR_ACCESS_DENIED.
+static FILE_ACCESS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> =
+    std::sync::Mutex::new(None);
+
+/// Whether a file handle may read (or write) data (see file_access_error, which also sets the
+/// last error for a refusal). Handles CreateFile didn't make (none recorded) may. (A refusal
+/// is logged.) DuplicateHandle hands back the same handle value, so a duplicate has
+/// the original's access, as DUPLICATE_SAME_ACCESS gives it.
+pub(super) fn file_access_allows(handle: u32, write: bool) -> bool {
+    match file_access_error(handle, write) {
+        None => true,
+        Some(error) => {
+            super::set_last_error(error);
+            false
+        }
+    }
+}
+
+/// The error a read (or write) through `handle` fails with, if its access refuses it. Wine 12
+/// (tools/wineprobe/kernel32_access.c): GENERIC_ALL reads and writes; GENERIC_READ and
+/// FILE_READ_DATA read; GENERIC_WRITE, FILE_WRITE_DATA and FILE_APPEND_DATA write; the others are
+/// ERROR_ACCESS_DENIED, except that a MAXIMUM_ALLOWED handle reads and its write is
+/// ERROR_INVALID_HANDLE.
+fn file_access_error(handle: u32, write: bool) -> Option<u32> {
+    let guard = FILE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let access = guard.as_ref().and_then(|m| m.get(&handle)).copied()?;
+    drop(guard);
+    if access_grants(access, write) {
+        return None;
+    }
+    let error = if write && access & MAXIMUM_ALLOWED != 0 {
+        6
+    } else {
+        5
+    };
+    log::warn!(
+        "{} on file handle {handle:#x} opened with access {access:#x}: error {error}",
+        if write { "write" } else { "read" }
+    );
+    Some(error)
+}
+
+const GENERIC_ALL: u32 = 0x1000_0000;
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+
+/// Whether an access mask grants reading (or writing) file data (see file_access_error).
+fn access_grants(access: u32, write: bool) -> bool {
+    let rights = if write {
+        GENERIC_WRITE | 0x2 | 0x4 // FILE_WRITE_DATA, FILE_APPEND_DATA
+    } else {
+        GENERIC_READ | 0x1 | MAXIMUM_ALLOWED // FILE_READ_DATA
+    };
+    access & (rights | GENERIC_ALL) != 0
+}
+
 pub(super) fn create_file(
     name: &str,
     dwDesiredAccess: u32,
@@ -409,7 +509,9 @@ pub(super) fn create_file(
         super::set_last_error(3); // ERROR_PATH_NOT_FOUND
         return crate::HANDLE::invalid();
     }
-    let write = dwDesiredAccess & GENERIC_WRITE != 0;
+    // The host file is opened for what the access mask grants (issue 0745: GENERIC_ALL and
+    // FILE_WRITE_DATA/FILE_APPEND_DATA write too).
+    let write = access_grants(dwDesiredAccess, true);
     // A read of a file known to be missing fails at once (see `missing`).
     let plain_open = !write && matches!(dwCreationDisposition, CreationDisposition::OPEN_EXISTING);
     if plain_open && let Some(code) = missing(name, None) {
@@ -420,7 +522,7 @@ pub(super) fn create_file(
     // this generation (see `missing`).
     let generation = host::fs::generation();
     let path = resolve_path(name);
-    let read = dwDesiredAccess & GENERIC_READ != 0;
+    let read = access_grants(dwDesiredAccess, false);
     let mut opts = host::fs::OpenOptions::new();
     opts.read(read || !write);
     if write {
@@ -428,10 +530,17 @@ pub(super) fn create_file(
     }
     match dwCreationDisposition {
         CreationDisposition::CREATE_NEW => {
-            opts.create_new(true);
+            // Windows creates the file even for read-only access (Wine's file.c
+            // test_CreateFileA opens its temp file GENERIC_READ, CREATE_NEW); the host's
+            // create_new needs write access.
+            opts.write(true).create_new(true);
         }
         CreationDisposition::CREATE_ALWAYS => {
-            opts.create(true).truncate(true);
+            // As CREATE_NEW: Windows creates (or truncates) the file for any access, 0 and
+            // GENERIC_READ too (file.c test_CreateFile rows 8, 9, 13); the host needs write
+            // access to create or truncate. The handle's own access (FILE_ACCESS) still
+            // refuses writes.
+            opts.write(true).create(true).truncate(true);
         }
         CreationDisposition::OPEN_EXISTING => {}
         CreationDisposition::OPEN_ALWAYS => {
@@ -453,11 +562,16 @@ pub(super) fn create_file(
     let existed = opens_or_creates && host::fs::exists(&path);
     match opts.open(&path) {
         Ok(file) => {
-            if opens_or_creates {
-                // These succeed either way; the last error says whether the file was there.
-                super::set_last_error(if existed { 183 } else { 0 }); // ERROR_ALREADY_EXISTS
-            }
+            // provenance: wine-informed dlls/kernelbase/file.c CreateFileW
+            // Success sets the last error: ERROR_ALREADY_EXISTS when OPEN_ALWAYS or
+            // CREATE_ALWAYS found the file, else 0 (issue 0633).
+            super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
             let handle = lock().objects.add(Object::File(file));
+            FILE_ACCESS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .insert(handle.to_raw(), dwDesiredAccess);
             log::debug!("CreateFile({name:?}) = {handle:?}");
             if write && echoed(name) {
                 ECHO.lock().unwrap().push(handle.to_raw());
@@ -470,7 +584,14 @@ pub(super) fn create_file(
             } else {
                 log::debug!("CreateFile({name:?} => {path:?}): {err} (again)");
             }
-            let code = super::io_error_code(&err);
+            // Wine: dlls/kernelbase/file.c CreateFileW: a CREATE_NEW refused because the file
+            // exists (STATUS_OBJECT_NAME_COLLISION) is ERROR_FILE_EXISTS, not
+            // ERROR_ALREADY_EXISTS (issue 494: GetTempFileName's loop retries only on 80).
+            let code = if err.kind() == std::io::ErrorKind::AlreadyExists {
+                80 // ERROR_FILE_EXISTS
+            } else {
+                super::io_error_code(&err)
+            };
             super::set_last_error(code);
             if plain_open && err.kind() == std::io::ErrorKind::NotFound {
                 missing(name, Some((code, generation)));
@@ -495,6 +616,9 @@ pub fn ReadFile(
         log::warn!("ReadFile({hFile:?}): unknown handle");
         return false;
     };
+    if !file_access_allows(hFile.to_raw(), false) {
+        return false; // (its error set)
+    }
     // Wine: dlls/kernelbase/file.c ReadFile -> NtReadFile, whose check of the user buffer fails
     // the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS) for memory the process can't write.
     let Some(buf) = crate::guest::bytes_mut(
@@ -573,6 +697,9 @@ pub fn WriteFile(
         log::warn!("WriteFile({hFile:x}): unknown handle");
         return 0;
     };
+    if !file_access_allows(hFile, true) {
+        return 0; // (its error set)
+    }
     let Some(buf) = crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
     else {
         return 0; // (checked above)
@@ -667,11 +794,22 @@ pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     file.flush().is_ok()
 }
 
+// provenance: wine-informed dlls/kernelbase/process.c CloseHandle
+// Wine: dlls/kernelbase/process.c CloseHandle (NtClose)
 #[win32_derive::dllexport]
 pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     // Also called for handles we don't track (stdio etc.); succeed regardless.
     super::close(hObject);
     ECHO.lock().unwrap().retain(|&h| h != hObject.to_raw());
+    // The handle's access goes with its object (a duplicate keeps the object open).
+    if lock().objects.get(hObject).is_none()
+        && let Some(m) = FILE_ACCESS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+    {
+        m.remove(&hObject.to_raw());
+    }
     true
 }
 
@@ -789,10 +927,12 @@ fn find_data(entry: &FindEntry) -> WIN32_FIND_DATAA {
     let len = name.len().min(259);
     cFileName[..len].copy_from_slice(&name[..len]);
     WIN32_FIND_DATAA {
+        // provenance: wine-informed dlls/ntdll/unix/file.c get_file_info
+        // A regular file is FILE_ATTRIBUTE_ARCHIVE, as GetFileAttributes reports it (issue 0634).
         dwFileAttributes: if entry.is_dir {
             FILE_ATTRIBUTE_DIRECTORY
         } else {
-            FILE_ATTRIBUTE_NORMAL
+            FILE_ATTRIBUTE_ARCHIVE
         },
         ftCreationTime: [0; 2],
         ftLastAccessTime: [0; 2],
@@ -805,6 +945,30 @@ fn find_data(entry: &FindEntry) -> WIN32_FIND_DATAA {
         cAlternateFileName: [0; 14],
         _pad: [0; 2],
     }
+}
+
+// provenance: wine-informed dlls/kernelbase/file.c FindFirstFileExA
+/// Store a WIN32_FIND_DATAA as Wine's A functions do: the fixed fields, then cFileName and
+/// cAlternateFileName each converted with its terminator only (FILE_name_WtoA), so the
+/// caller's bytes after each NUL stay (issue 0634). False if the memory faults.
+fn write_find_data(ctx: &mut Context, addr: u32, data: &WIN32_FIND_DATAA) -> bool {
+    use zerocopy::IntoBytes;
+    let bytes = data.as_bytes();
+    let name_at = std::mem::offset_of!(WIN32_FIND_DATAA, cFileName);
+    let alt_at = std::mem::offset_of!(WIN32_FIND_DATAA, cAlternateFileName);
+    let upto_nul = |field: &[u8]| -> Vec<u8> {
+        let n = field
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(field.len().saturating_sub(1));
+        field.get(..=n).unwrap_or(field).to_vec()
+    };
+    let head = bytes.get(..name_at).unwrap_or(bytes);
+    let name = upto_nul(&data.cFileName);
+    let alt = upto_nul(&data.cAlternateFileName);
+    crate::guest::write_bytes(&mut ctx.memory, addr, head)
+        && crate::guest::write_bytes(&mut ctx.memory, addr.wrapping_add(name_at as u32), &name)
+        && crate::guest::write_bytes(&mut ctx.memory, addr.wrapping_add(alt_at as u32), &alt)
 }
 
 /// Match a DOS wildcard pattern (* and ?) against a name, ignoring case.
@@ -857,10 +1021,7 @@ pub fn FindFirstFileA(
     };
     // Wine: dlls/kernelbase/file.c FindFirstFileExW stores *data (a bad pointer faults:
     // guest::bad_pointer).
-    if lpFindFileData
-        .write(&mut ctx.memory, find_data(first))
-        .is_none()
-    {
+    if !write_find_data(ctx, lpFindFileData.addr, &find_data(first)) {
         crate::guest::bad_pointer("FindFirstFileA", lpFindFileData.addr);
         return crate::HANDLE::invalid();
     }
@@ -869,6 +1030,7 @@ pub fn FindFirstFileA(
         .add(Object::FindHandle(FindHandle { entries, index: 1 }))
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c fixup_mask (lines 1261-1280)
 /// A FindFirstFile pattern made into NtQueryDirectoryFile's mask, as Wine does: trailing dots
 /// and spaces are dropped; a "." before "*" or "?" becomes DOS_DOT ('"'), every other "?"
 /// DOS_QM ('>'); a pattern that ended in "." with a last "*" makes it DOS_STAR ('<').
@@ -1040,9 +1202,12 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         if !dos_match(file_pattern, &entry.name) {
             continue;
         }
+        // provenance: wine-informed dlls/ntdll/unix/file.c fill_file_info
+        // A directory's size is 0 (Wine: dlls/ntdll/unix/file.c fill_file_info sets
+        // EndOfFile/AllocationSize to 0 for directories); the host's (4096 on Linux) isn't.
         entries.push(FindEntry {
             name: entry.name,
-            size: entry.len,
+            size: if entry.is_dir { 0 } else { entry.len },
             is_dir: entry.is_dir,
         });
     }
@@ -1078,8 +1243,12 @@ pub fn FindNextFileA(
     lpFindFileData: Ptr<WIN32_FIND_DATAA>,
 ) -> bool {
     let mut kernel32 = lock();
+    // Wine: dlls/kernelbase/file.c FindNextFileW: a handle that isn't a search is
+    // ERROR_INVALID_HANDLE.
     let Some(Object::FindHandle(find)) = kernel32.objects.get_mut(hFindFile) else {
+        drop(kernel32);
         log::warn!("FindNextFileA({hFindFile:?}): unknown handle");
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
     let Some(entry) = find.entries.get(find.index) else {
@@ -1091,16 +1260,26 @@ pub fn FindNextFileA(
     find.index += 1;
     drop(kernel32);
     // Wine: dlls/kernelbase/file.c FindNextFileW stores *data (a bad pointer faults).
-    if lpFindFileData.write(&mut ctx.memory, data).is_none() {
+    if !write_find_data(ctx, lpFindFileData.addr, &data) {
         crate::guest::bad_pointer("FindNextFileA", lpFindFileData.addr);
         return false;
     }
     true
 }
 
+/// FindClose. Wine: dlls/kernelbase/file.c FindClose: frees the search; NULL,
+/// INVALID_HANDLE_VALUE or an address that faults is ERROR_INVALID_HANDLE (another object's
+/// handle is never closed by it).
 #[win32_derive::dllexport]
 pub fn FindClose(_ctx: &mut Context, hFindFile: crate::HANDLE) -> bool {
-    lock().objects.remove(hFindFile).is_some()
+    let mut kernel32 = lock();
+    if let Some(Object::FindHandle(_)) = kernel32.objects.get(hFindFile) {
+        kernel32.objects.remove(hFindFile);
+        return true;
+    }
+    drop(kernel32);
+    super::set_last_error(6); // ERROR_INVALID_HANDLE
+    false
 }
 
 #[cfg(test)]
@@ -1220,28 +1399,114 @@ mod tests {
 }
 
 /// One program: no other process to keep out of a file's byte range.
+/// Byte-range locks, by file handle: (start, end) as Wine's server keeps them (end = start +
+/// count; an end of 0 reaches the end of any file). Wine keeps them per file (inode), so a
+/// second handle to the same file sees the first one's locks; winapi keeps them per handle
+/// (counted as faked when a lock is taken). A handle's locks go when it is closed
+/// (`drop_file_locks`).
+static FILE_LOCKS: std::sync::Mutex<Vec<(u32, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn drop_file_locks(handle: u32) {
+    FILE_LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&(h, _, _)| h != handle);
+}
+
+/// Wine: server/fd.c lock_overlaps.
+fn lock_overlaps(lock: (u64, u64), start: u64, end: u64) -> bool {
+    !((lock.1 != 0 && start >= lock.1) || (end != 0 && lock.0 >= end))
+}
+
+fn is_disk_file(h: u32) -> bool {
+    matches!(
+        lock().objects.get(crate::HANDLE::from_raw(h)),
+        Some(Object::File(_))
+    )
+}
+
+/// LockFile. Wine: dlls/kernelbase/file.c LockFile (NtLockFile, exclusive, fail immediately)
+/// and server/fd.c lock_fd: a range that wraps is ERROR_INVALID_PARAMETER; one overlapping a
+/// lock is ERROR_LOCK_VIOLATION (STATUS_FILE_LOCK_CONFLICT); a handle that isn't a disk file is
+/// ERROR_INVALID_HANDLE (a console or pipe: ERROR_INVALID_FUNCTION in Wine).
 #[win32_derive::dllexport]
 pub fn LockFile(
     _ctx: &mut Context,
-    _hFile: u32,
-    _dwFileOffsetLow: u32,
-    _dwFileOffsetHigh: u32,
-    _nNumberOfBytesToLockLow: u32,
-    _nNumberOfBytesToLockHigh: u32,
+    hFile: u32,
+    dwFileOffsetLow: u32,
+    dwFileOffsetHigh: u32,
+    nNumberOfBytesToLockLow: u32,
+    nNumberOfBytesToLockHigh: u32,
 ) -> bool {
+    if !is_disk_file(hFile) {
+        super::set_last_error(
+            if hFile == STDIN_HFILE || hFile == STDOUT_HFILE || hFile == STDERR_HFILE {
+                1 // ERROR_INVALID_FUNCTION
+            } else {
+                6 // ERROR_INVALID_HANDLE
+            },
+        );
+        return false;
+    }
+    let start = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
+    let count = (nNumberOfBytesToLockHigh as u64) << 32 | nNumberOfBytesToLockLow as u64;
+    let end = start.wrapping_add(count);
+    if end != 0 && end < start {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let mut locks = FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if locks
+        .iter()
+        .any(|&(h, s, e)| h == hFile && lock_overlaps((s, e), start, end))
+    {
+        drop(locks);
+        super::set_last_error(33); // ERROR_LOCK_VIOLATION
+        return false;
+    }
+    locks.push((hFile, start, end));
+    drop(locks);
+    crate::faked::faked!(
+        "kernel32",
+        "LockFile: byte-range locks are per handle (Wine's are per file: another handle isn't blocked)"
+    );
     true
 }
 
+/// UnlockFile. Wine: dlls/kernelbase/file.c UnlockFile (NtUnlockFile) and server/fd.c
+/// unlock_fd: removes the lock of exactly that range, else ERROR_NOT_LOCKED
+/// (STATUS_RANGE_NOT_LOCKED).
 #[win32_derive::dllexport]
 pub fn UnlockFile(
     _ctx: &mut Context,
-    _hFile: u32,
-    _dwFileOffsetLow: u32,
-    _dwFileOffsetHigh: u32,
-    _nNumberOfBytesToUnlockLow: u32,
-    _nNumberOfBytesToUnlockHigh: u32,
+    hFile: u32,
+    dwFileOffsetLow: u32,
+    dwFileOffsetHigh: u32,
+    nNumberOfBytesToUnlockLow: u32,
+    nNumberOfBytesToUnlockHigh: u32,
 ) -> bool {
-    true
+    if !is_disk_file(hFile) {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
+    let start = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
+    let count = (nNumberOfBytesToUnlockHigh as u64) << 32 | nNumberOfBytesToUnlockLow as u64;
+    let end = start.wrapping_add(count);
+    let mut locks = FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    match locks
+        .iter()
+        .position(|&(h, s, e)| h == hFile && s == start && e == end)
+    {
+        Some(i) => {
+            locks.remove(i);
+            true
+        }
+        None => {
+            drop(locks);
+            super::set_last_error(158); // ERROR_NOT_LOCKED
+            false
+        }
+    }
 }
 
 #[cfg(test)]

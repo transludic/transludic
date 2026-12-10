@@ -1,0 +1,31 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B2B0000: builtin
+catch int by type: trace=[int:42 ] made=0 copies=0 destroyed=0 live=0
+catch derived first: trace=[~throw_d:1 D&:7:70 ] made=1 copies=0 destroyed=1 live=0
+catch by base reference, unwinding: trace=[~throw_d:1 ~middle:1 B&:8:1 ] made=1 copies=0 destroyed=1 live=0
+catch by base value: trace=[~throw_d:1 B:9 ] made=1 copies=1 destroyed=2 live=0
+catch all: trace=[~throw_d:1 ... ] made=1 copies=0 destroyed=1 live=0
+rethrow: trace=[~throw_d:1 inner:5 outer:50 ] made=1 copies=0 destroyed=1 live=0
+throw in catch: trace=[~throw_d:1 nested:1:20 after-nested ~catch1:1 E:3 ] made=2 copies=0 destroyed=2 live=0
+catch pointer with base adjustment: trace=[Y*:1:2 Z*asY*:8:2 Z*asX*:0:1 ] made=0 copies=0 destroyed=0 live=0
+catch const: trace=[cint:5 ] made=0 copies=0 destroyed=0 live=0
+uncaught outside: 0
+dynamic_cast D* from D: 1
+dynamic_cast D* from E: 00000000
+dynamic_cast Y* from X* (cross): 1
+dynamic_cast X* from Y* (cross): 1
+dynamic_cast void* from Y*: 1
+dynamic_cast void* from null: 00000000
+dynamic_cast D* from null: 00000000
+dynamic_cast D& from E: bad_cast what="Bad dynamic_cast!"
+dynamic_cast D& from E as exception: what="Bad dynamic_cast!" raw=.?AVbad_cast@@
+typeid(*Y*) raw=.?AUZ@@ name="struct Z"
+typeid(*Y*) == typeid(Z): 1, != typeid(X): 1
+typeid(*B*) name="struct D" before(E): 1
+typeid(int) name="int" raw=.H
+typeid(const char*) name="char const *"
+typeid(*null): bad_typeid what="Attempted a typeid of NULL pointer!" raw=.?AVbad_typeid@@
+exception what="probe message" copy="probe message" same buffer 0 default="Unknown exception"
+exception assigned what="probe message" typeid=.?AVexception@@
+thrown exception what="probe message"
+live at end: 0

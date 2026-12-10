@@ -19,6 +19,7 @@
 //!
 //! A block of pixels is 16 RGBA8 pixels, row by row (R8G8B8A8_UNORM, as Wine's block_buf).
 
+// provenance-begin: other-MIT stb_dxt.h v1.12 (as carried in Wine dlls/d3dx9_36/stb_dxt.h) stb__OMatch5/6 (line 95-) and stb__midpoints5/6 (line 369-) (MIT)
 #[rustfmt::skip]
 const OMATCH5: [[u8; 2]; 256] = [
     [0, 0], [0, 0], [0, 1], [0, 1], [1, 0], [1, 0], [1, 0], [1, 1],
@@ -109,6 +110,7 @@ const MIDPOINTS6: [f32; 64] = [
     0.772549, 0.788235, 0.803922, 0.819608, 0.835294, 0.850980, 0.866667, 0.882353,
     0.898039, 0.913725, 0.929412, 0.945098, 0.960784, 0.976471, 0.992157, 1.0,
 ];
+// provenance-end
 
 /// 16 pixels of 4 bytes.
 pub(super) type Block = [[u8; 4]; 16];
@@ -127,6 +129,7 @@ fn omatch(table: &[[u8; 2]; 256], v: i32, which: usize) -> u16 {
 
 // ---- decoding (bcdec) ----
 
+// provenance-begin: other-MIT bcdec.h v0.96 (Wine dlls/d3dx9_36/bcdec.h) bcdec__color_block, bcdec__sharp_alpha_block, bcdec__smooth_alpha_block (MIT)
 /// bcdec__color_block: the two 565 colours expanded to 888, the 4-colour mode (or, for BC1
 /// with c0 <= c1, 3 colours and transparent black); 16 RGBA pixels.
 fn color_block(block: &[u8], only_opaque: bool, out: &mut Block) {
@@ -217,7 +220,9 @@ fn smooth_alpha_block(block: &[u8], out: &mut Block) {
         indices >>= 3;
     }
 }
+// provenance-end
 
+// provenance: other-MIT bcdec.h bcdec_bc1/bc2/bc3; dispatch as in Wine dlls/d3dx9_36/d3dx_helpers.c d3dx_pixels_decompress (lines 2795-2816) (MIT)
 /// bcdec_bc1 / bc2 / bc3 by D3DX format (1, 3 or 5; DXT2 and DXT4 decode as 3 and 5).
 pub(super) fn decode(kind: u32, block: &[u8]) -> Block {
     let mut out = [[0u8; 4]; 16];
@@ -237,6 +242,7 @@ pub(super) fn decode(kind: u32, block: &[u8]) -> Block {
 
 // ---- encoding (stb_dxt) ----
 
+// provenance-begin: other-MIT stb_dxt.h v1.12 stb__Mul8Bit, stb__From16Bit, stb__As16Bit, stb__Lerp13, stb__EvalColors, stb__MatchColorsBlock, stb__OptimizeColorsBlock, stb__QuantizeToInt/midpoints, stb__RefineBlock, stb__CompressColorBlock (MIT) (borderline: see plans/PROVENANCE_INVENTORY.md)
 fn mul8bit(a: i32, b: i32) -> i32 {
     let t = a.wrapping_mul(b).wrapping_add(128);
     t.wrapping_add(t >> 8) >> 8
@@ -532,6 +538,7 @@ fn compress_color_block(block: &Block) -> [u8; 8] {
     let [e, f, g, h] = mask.to_le_bytes();
     [a, b, c, d, e, f, g, h]
 }
+// provenance-end
 
 // provenance: wine-port dlls/d3dx9_36/stb_dxt.h [the Wine specific tweak in stb__CompressAlphaBlock] (LGPL-2.1-or-later)
 /// stb__CompressAlphaBlock with Wine's tweak (equal endpoints: all indices 0).
@@ -548,9 +555,11 @@ pub(super) fn compress_alpha_block(src: [u8; 16]) -> [u8; 8] {
     let mut out = [0u8; 8];
     out[0] = mx as u8;
     out[1] = mn as u8;
+    // provenance: wine-port dlls/d3dx9_36/stb_dxt.h stb__CompressAlphaBlock 'Wine specific tweak' (lines 566-575) (LGPL-2.1-or-later)
     if mx == mn {
         return out;
     }
+    // provenance-begin: other-MIT stb_dxt.h stb__CompressAlphaBlock (Wine copy lines 547-603) (MIT)
     let dist = mx.wrapping_sub(mn);
     let dist4 = dist.wrapping_mul(4);
     let dist2 = dist.wrapping_mul(2);
@@ -586,6 +595,7 @@ pub(super) fn compress_alpha_block(src: [u8; 16]) -> [u8; 8] {
     out
 }
 
+// provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c d3dx_compress_block (lines 3011-3058) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_compress_block for DXT1-5 (`kind` 1-5): DXT1 stb without alpha;
 /// DXT2/3 the 4-bit alphas by hand (each byte's high nibbles), then stb without alpha on the
 /// block with its alphas set to 255; DXT4/5 stb with alpha.
@@ -606,6 +616,7 @@ pub(super) fn encode(kind: u32, block: &Block) -> Vec<u8> {
             out.extend_from_slice(&compress_color_block(&b));
             out
         }
+    // provenance-end
         _ => {
             let mut out = compress_alpha_block(block.map(|p| p[3])).to_vec();
             let opaque = block.map(|p| [p[0], p[1], p[2], 255]);

@@ -1,0 +1,12 @@
+# win32/winapi/src/ddraw/wine_probe_tests.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/ddraw/wine_probe_tests.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["cube_map_faces_as_wine", "explicit_flip_chain_as_wine", "z_buffer_attaches_to_3d_device_surface"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/ddraw/tests"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""

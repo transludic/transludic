@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/heap_realloc_tests.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/heap_realloc_tests.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["heap_realloc_null_and_live_block"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernel32/tests/heap.c test_HeapCreate"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = "two checks' expected outcomes (HeapReAlloc of NULL fails; of a live block to 0 bytes succeeds); zero_memory_growth_over_dirty_memory is clean (a Wine 12 run, tools/wine_oracle/kernel32_oracle.c)"

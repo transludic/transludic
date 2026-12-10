@@ -16,6 +16,7 @@
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! D3DX's texture and image-file exports, Wine's (dlls/d3dx9_36/texture.c, surface.c,
 //! volume.c, core.c D3DXCreateBuffer) over image.rs (files), pixel.rs (conversion and filters)
@@ -128,6 +129,7 @@ fn check_device_format(ctx: &mut Context, usage: u32, rtype: u32, format: u32) -
     d3d9::IDirect3D9::CheckDeviceFormat(ctx, 0, 0, 1, 22, usage, rtype, format) == S_OK
 }
 
+// provenance: wine-data dlls/d3dx9_36/texture.c get_replacement_format (lines 165-191) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/texture.c get_replacement_format.
 fn replacement_format(format: u32) -> u32 {
     const DXT: [u32; 5] = [
@@ -148,6 +150,7 @@ fn replacement_format(format: u32) -> u32 {
     }
 }
 
+// provenance: wine-data dlls/d3dx9_36/texture.c get_alpha_replacement_format (lines 540-572) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/texture.c get_alpha_replacement_format.
 fn alpha_replacement_format(format: u32) -> u32 {
     match format {
@@ -311,6 +314,7 @@ pub(super) fn check_texture_requirements(
     Ok(())
 }
 
+// provenance: wine-port dlls/d3dx9_36/texture.c D3DXCheckCubeTextureRequirements (lines 415-449) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/texture.c D3DXCheckCubeTextureRequirements.
 fn check_cube_requirements(
     ctx: &mut Context,
@@ -361,6 +365,7 @@ fn check_cube_requirements(
     r
 }
 
+// provenance: wine-port dlls/d3dx9_36/texture.c D3DXCheckVolumeTextureRequirements (lines 451-521) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/texture.c D3DXCheckVolumeTextureRequirements.
 #[allow(clippy::too_many_arguments)]
 fn check_volume_requirements(
@@ -649,6 +654,7 @@ fn locked_px(
     Some(px)
 }
 
+// provenance: wine-port dlls/d3dx9_36/texture.c D3DXCreateTextureFromFileInMemoryEx level loop (lines ~668-695) and the cube/volume equivalents (LGPL-2.1-or-later)
 /// Load image level `mip` (of every face) into the texture's level `mip`: Wine's loop in
 /// D3DXCreate*TextureFromFileInMemoryEx (d3dx_load_pixels_from_pixels of the whole level).
 fn load_level(
@@ -705,6 +711,7 @@ fn load_level(
     Ok(())
 }
 
+// provenance: wine-port dlls/d3dx9_36/texture.c d3dx9_get_mip_filter_value (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/texture.c d3dx9_get_mip_filter_value: (filter, skipped DDS levels).
 fn mip_filter_value(mip_filter: u32) -> (u32, u32) {
     let mut filter = if mip_filter == D3DX_DEFAULT {
@@ -746,6 +753,7 @@ struct FromFile {
     palette: u32,
 }
 
+// provenance: wine-port dlls/d3dx9_36/texture.c D3DXCreateTextureFromFileInMemoryEx (lines 574-731), D3DXCreateCubeTextureFromFileInMemoryEx, D3DXCreateVolumeTextureFromFileInMemoryEx (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/texture.c D3DXCreateTextureFromFileInMemoryEx,
 /// D3DXCreateCubeTextureFromFileInMemoryEx and D3DXCreateVolumeTextureFromFileInMemoryEx
 /// after their NULL checks: the texture and the file's D3DXIMAGE_INFO.
@@ -894,6 +902,7 @@ fn put_info(ctx: &mut Context, p: u32, info: &image::Info) {
     }
 }
 
+// provenance-begin: wine-informed dlls/d3dx9_36/texture.c, surface.c exports (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The shared tail of the texture-from-file exports: the NULL checks, the file, the texture
 /// written out (NULL on failure, as Wine clears it first).
 #[allow(clippy::too_many_arguments)]
@@ -1402,7 +1411,9 @@ pub fn D3DXGetImageInfoFromFileInMemory(
         None => D3DXERR_INVALIDDATA,
     }
 }
+// provenance-end
 
+// provenance: wine-port dlls/d3dx9_36/surface.c D3DXLoadSurfaceFromFileInMemory (lines ~350-420) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// HRESULT D3DXLoadSurfaceFromFileInMemory(surface, palette, rect, data, size, srcrect,
 /// filter, colorkey, srcinfo). Wine: dlls/d3dx9_36/surface.c D3DXLoadSurfaceFromFileInMemory:
 /// D3DERR_INVALIDCALL for a NULL surface or data, a zero size or an invalid filter; every
@@ -1479,6 +1490,7 @@ pub fn D3DXLoadSurfaceFromFileInMemory(
     S_OK
 }
 
+// provenance: wine-informed dlls/d3d9/device.c d3d9_device_StretchRect checks (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine's d3d9 StretchRect would take the copy: both surfaces in D3DPOOL_DEFAULT and the
 /// destination a render target, depth surface or plain surface (not a texture's level)
 /// (Wine: dlls/d3d9/device.c d3d9_device_StretchRect's checks).
@@ -1489,6 +1501,7 @@ fn stretch_rect_allowed(src: &d3d9::Object, dst: &d3d9::Object) -> bool {
         && src.usage & D3DUSAGE_DEPTHSTENCIL == 0
 }
 
+// provenance: wine-port dlls/d3dx9_36/surface.c D3DXLoadSurfaceFromSurface (lines ~590-720) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/surface.c D3DXLoadSurfaceFromSurface (after the NULL checks).
 #[allow(clippy::too_many_arguments)]
 fn load_surface_from_surface(
@@ -1669,6 +1682,7 @@ pub fn D3DXLoadSurfaceFromSurface(
 
 // ---- volumes ----
 
+// provenance-begin: wine-port dlls/d3dx9_36/volume.c d3dx_load_volume_from_memory, D3DXLoadVolumeFromFileInMemory, D3DXLoadVolumeFromVolume (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/d3dx9_36/volume.c d3dx_load_volume_from_memory: `src` holds the source box's
 /// pixels (from its first byte).
 fn load_volume_from_px(
@@ -1908,9 +1922,11 @@ fn load_volume_from_volume(
     d3d9::IDirect3DVolume9::UnlockBox(ctx, src);
     hr
 }
+// provenance-end
 
 // ---- D3DXFilterTexture, D3DXFillTexture ----
 
+// provenance: wine-port dlls/d3dx9_36/texture.c D3DXFilterTexture (lines 42-163) (LGPL-2.1-or-later)
 /// Wine: dlls/d3dx9_36/texture.c D3DXFilterTexture.
 fn filter_texture(
     ctx: &mut Context,
@@ -2016,6 +2032,7 @@ pub fn D3DXFilterTexture(
     filter_texture(ctx, pBaseTexture, pPalette, SrcLevel, Filter)
 }
 
+// provenance: wine-port dlls/d3dx9_36/texture.c D3DXFillTexture (lines 1271-1335) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/d3dx9_36/texture.c D3DXFillTexture over `function(coord, texel_size)` giving
 /// (r, g, b, a): every level's texels from their centres.
 pub(super) fn fill_texture(
@@ -2105,6 +2122,7 @@ pub fn D3DXFillTexture(ctx: &mut Context, pTexture: u32, pFunction: u32, pData: 
 
 // ---- saving ----
 
+// provenance-begin: wine-informed dlls/d3dx9_36/volume.c D3DXSaveVolumeToFileInMemory (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/d3dx9_36/volume.c D3DXSaveVolumeToFileInMemory, the file's bytes.
 fn save_volume(
     ctx: &mut Context,
@@ -2170,6 +2188,7 @@ pub fn D3DXSaveVolumeToFileA(
         Err(hr) => hr,
     }
 }
+// provenance-end
 
 /// HRESULT D3DXSaveSurfaceToFileInMemory(buffer, format, surface, palette, rect). Wine:
 /// dlls/d3dx9_36/surface.c D3DXSaveSurfaceToFileInMemory: D3DXSaveSurfaceToFileA's file in a
@@ -2197,6 +2216,7 @@ pub fn D3DXSaveSurfaceToFileInMemory(
     }
 }
 
+// provenance: wine-port dlls/d3dx9_36/texture.c D3DXSaveTextureToFileInMemory (lines 1865-~1990) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/d3dx9_36/texture.c D3DXSaveTextureToFileInMemory, the file's bytes: a DDS of
 /// every level (and face); other formats save the first level (positive X face) as
 /// D3DXSaveSurfaceToFileInMemory or D3DXSaveVolumeToFileInMemory does.

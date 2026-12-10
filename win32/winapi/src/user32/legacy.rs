@@ -1,6 +1,7 @@
 //! user32 functions statically linked MFC and Win32 start-up code reach (Prey's engine, whose
 //! id Tech 4 tools link MFC): rectangle helpers, hooks (accepted, never called), redraws and
 //! window queries answered for the one window there is.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -13,6 +14,42 @@ pub fn CopyRect(ctx: &mut Context, lprcDst: Ptr<RECT>, lprcSrc: Ptr<RECT>) -> bo
         return false;
     };
     lprcDst.write(&mut ctx.memory, r).is_some()
+}
+
+// provenance: wine-informed dlls/user32/uitools.c UnionRect (LGPL-2.1-or-later)
+/// Wine: dlls/user32/uitools.c UnionRect: no destination: FALSE; both rects empty (IsRectEmpty:
+/// a NULL one is empty): the destination emptied, FALSE; one empty: the other; else the
+/// bounding box. TRUE.
+#[win32_derive::dllexport]
+pub fn UnionRect(
+    ctx: &mut Context,
+    lprcDst: Ptr<RECT>,
+    lprcSrc1: Ptr<RECT>,
+    lprcSrc2: Ptr<RECT>,
+) -> bool {
+    if lprcDst.addr == 0 {
+        return false;
+    }
+    let read = |p: Ptr<RECT>| {
+        p.read(&ctx.memory)
+            .filter(|r| r.right > r.left && r.bottom > r.top)
+    };
+    let r = match (read(lprcSrc1), read(lprcSrc2)) {
+        (None, None) => {
+            lprcDst.write(&mut ctx.memory, RECT::default());
+            return false;
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (Some(a), Some(b)) => RECT {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        },
+    };
+    lprcDst.write(&mut ctx.memory, r);
+    true
 }
 
 #[win32_derive::dllexport]
@@ -238,9 +275,14 @@ pub fn RedrawWindow(
     super::paint::redraw(ctx, hWnd.to_raw(), rect, hrgnUpdate, flags)
 }
 
+// provenance: wine-informed dlls/user32/win.c BringWindowToTop (LGPL-2.1-or-later)
+/// Wine: dlls/user32/win.c BringWindowToTop: SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+/// SWP_NOMOVE | SWP_NOSIZE).
 #[win32_derive::dllexport]
-pub fn BringWindowToTop(_ctx: &mut Context, _hWnd: HWND) -> bool {
-    true
+pub fn BringWindowToTop(ctx: &mut Context, hWnd: HWND) -> bool {
+    const SWP_NOSIZE: u32 = 0x1;
+    const SWP_NOMOVE: u32 = 0x2;
+    super::SetWindowPos(ctx, hWnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE)
 }
 
 #[win32_derive::dllexport]
@@ -250,11 +292,6 @@ pub fn LockWindowUpdate(_ctx: &mut Context, _hWndLock: HWND) -> bool {
 
 #[win32_derive::dllexport]
 pub fn WindowFromPoint(_ctx: &mut Context, _x: i32, _y: i32) -> u32 {
-    0
-}
-
-#[win32_derive::dllexport]
-pub fn GetMessagePos(_ctx: &mut Context) -> u32 {
     0
 }
 

@@ -1,3 +1,4 @@
+// provenance-begin: wine-data/fact dlls/d3dx9_36/effect.c, include/d3dx9effect.h (D3DX_SDK_VERSION conditionals) (borderline: see plans/PROVENANCE_INVENTORY.md)
 //! The D3DX_SDK_VERSION conditionals of Wine's d3dx9 (wine-12.0-rc1; every d3dx9_NN is built
 //! from dlls/d3dx9_36 with -DD3DX_SDK_VERSION=NN) as a table, to show which versions behave
 //! as d3dx9_27 (winapi::DLL_ALIASES).
@@ -107,7 +108,7 @@ fn differs(a: u32, b: u32) -> Vec<(&'static str, bool)> {
 
 #[test]
 fn aliases_behave_as_27() {
-    for v in [29, 30, 31] {
+    for v in [29, 30, 31, 34, 35] {
         assert_eq!(differs(v, 27), [], "d3dx9_{v}");
     }
     // 41: only the HLSL compile rows (no D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY, and the
@@ -131,10 +132,13 @@ fn aliases_behave_as_27() {
 
 #[test]
 fn alias_list() {
-    for v in ["d3dx9_26", "d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_41"] {
+    for v in [
+        "d3dx9_26", "d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_34", "d3dx9_35", "d3dx9_41",
+    ] {
         assert_eq!(crate::winapi_dll(v), "d3dx9_27", "{v}");
     }
-    for own in ["d3dx9_27", "d3dx9_35", "d3dx9_36"] {
+    for own in ["d3dx9_27", "d3dx9_33", "d3dx9_36"] {
         assert_eq!(crate::winapi_dll(own), own);
     }
 }
+// provenance-end

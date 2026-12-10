@@ -1,0 +1,12 @@
+# dos/src/flat/opl3.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "dos/src/flat/opl3.rs"
+class = "other-BSD-3-Clause"
+scope = "file"
+functions = []
+licence = "BSD-3-Clause"
+upstream = ["ymfm (Aaron Giles) commit 81aec25c src/ymfm_fm.ipp, src/ymfm_opl.cpp"]
+introduced_by = ["34f63238"]
+found_by = "header"
+status = "tainted"
+replaced_by = {}
+note = "ymfm BSD-3-Clause"

@@ -1,3 +1,4 @@
+// provenance-begin: wine-data/fact dlls/user32/user32.spec (export names, argument counts) (borderline: see plans/PROVENANCE_INVENTORY.md)
 //! user32 functions only id Tech 4's statically linked MFC tools reach (menus, scroll bars, DDE,
 //! help): reported and failed (or succeeded where doing nothing is right). Prey's engine imports
 //! them; the game never opens the tools.
@@ -90,11 +91,6 @@ pub fn GetSystemMenu(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn GetWindowDC(_ctx: &mut Context, a0: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetWindowDC", 0x0u32, a0)
-}
-
-#[win32_derive::dllexport]
 pub fn GrayStringA(
     _ctx: &mut Context,
     a0: u32,
@@ -181,3 +177,4 @@ pub fn ShowScrollBar(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
 pub fn UnpackDDElParam(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
     crate::unimplemented_call!("user32!UnpackDDElParam", 0x0u32, a0, a1, a2, a3)
 }
+// provenance-end

@@ -25,6 +25,7 @@ fn quiet(x: f64) -> f64 {
     f64::from_bits(x.to_bits() | 0x0008_0000_0000_0000)
 }
 
+// provenance-begin: wine-informed dlls/msvcrt/math.c math_error (lines 122-151) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Report a math error (msvcrt's _matherr protocol) and return the result: struct _exception goes
 /// to the program's handler, which may replace retval; errno is set unless it returns
 /// nonzero.
@@ -68,6 +69,7 @@ fn set_math_errno(ctx: &mut Context, kind: i32) {
         _ => {}
     }
 }
+// provenance-end
 
 /// The NaN `(a op b)` gives when one of them is NaN, else x86's default NaN.
 fn nan_of(a: f64, b: f64) -> f64 {

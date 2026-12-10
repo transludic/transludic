@@ -12,6 +12,7 @@
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! dplayx.dll: DirectPlay (IDirectPlay to IDirectPlay4A) and DirectPlayLobby as Wine implements
 //! them, on a machine with no DirectPlay service providers or lobby providers registered. That is
@@ -119,6 +120,7 @@ fn guid_bytes(v: u128) -> [u8; 16] {
     ]
 }
 
+// provenance-begin: wine-data/fact include/dplay.h, include/dplobby.h
 const IID_IUNKNOWN: u128 = 0x00000000_0000_0000_c000_000000000046;
 const IID_ICLASSFACTORY: u128 = 0x00000001_0000_0000_c000_000000000046;
 const IID_IDIRECTPLAY: u128 = 0x5454e9a0_db65_11ce_921c_00aa006c4972;
@@ -148,6 +150,7 @@ const DPAID_MODEMW: u128 = 0x01fd92e0_a2ff_11d0_9c4f_00a0c905425e;
 const DPAID_INET: u128 = 0xc4a54da0_e0af_11cf_9c4e_00a0c905425e;
 const DPAID_INETW: u128 = 0xe63232a0_9dbf_11d0_9cc1_00a0c905425e;
 const DPAID_INETPORT: u128 = 0xe4524541_8ea5_11d1_8a96_006097b01411;
+// provenance-end
 const DPAID_COMPORT: u128 = 0xf2f0ce00_e0af_11cf_9c4e_00a0c905425e;
 
 /// A fake whose reason is that there's no network: `no_sp!("what")`.
@@ -1159,6 +1162,7 @@ mod dpl {
         connect(ctx, this, flags, iid, lplpDP, unk)
     }
 
+    // provenance: wine-informed dlls/dplayx/dplobby.c DPL_ConnectEx (lines 189-270) (borderline: see plans/PROVENANCE_INVENTORY.md)
     // Wine: dlls/dplayx/dplobby.c DPL_ConnectEx
     fn connect(
         ctx: &mut Context,
@@ -1204,6 +1208,7 @@ mod dpl {
         }
     }
 
+    // provenance: wine-port dlls/dplayx/dplobby.c DPL_CreateAddress (lines 307-334) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// A two-element compound address: the service provider, then the data of `guidDataType`.
     // Wine: dlls/dplayx/dplobby.c DPL_CreateAddress
     pub fn CreateAddress(
@@ -1233,9 +1238,19 @@ mod dpl {
                 data,
             },
         ];
-        create_compound(ctx, &elements, address, address_size, ansi)
+        let count = elements.len() as u32;
+        let element = |_: &Context, i: u32| {
+            let e = elements.get(i as usize);
+            Element {
+                kind: e.map_or(0, |e| e.kind),
+                size: e.map_or(0, |e| e.size),
+                data: e.map_or(0, |e| e.data),
+            }
+        };
+        create_compound(ctx, count, &element, address, address_size, ansi)
     }
 
+    // provenance: wine-port dlls/dplayx/dplobby.c DPL_EnumAddress (lines 368-395) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Each chunk of the address (DPADDRESS and its data) to the callback, until it returns
     /// FALSE or the size is used up. DP_OK.
     // Wine: dlls/dplayx/dplobby.c IDirectPlayLobby3Impl_EnumAddress, DPL_EnumAddress
@@ -1251,11 +1266,18 @@ mod dpl {
             crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::EnumAddress(NULL callback or address): DPERR_INVALIDPARAMS where Wine faults");
             return DPERR_INVALIDPARAMS;
         }
+        // Issue 1097: a callback that isn't code is refused (Wine would jump to it).
+        let Some(f) = (size != 0).then(|| ctx.try_indirect32(cb)).flatten() else {
+            if size != 0 {
+                crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::EnumAddress(callback not code): DPERR_INVALIDPARAMS where Wine faults");
+                return DPERR_INVALIDPARAMS;
+            }
+            return DP_OK;
+        };
         let mut done: u32 = 0;
         let mut at = address;
         while done < size {
             let data_size = ctx.memory.read::<u32>(at.wrapping_add(16));
-            let f = ctx.indirect32(cb);
             if ctx.call_guest(
                 f,
                 &[at, data_size, at.wrapping_add(DPADDRESS_SIZE), context],
@@ -1263,9 +1285,19 @@ mod dpl {
             {
                 break;
             }
-            let step = DPADDRESS_SIZE.wrapping_add(data_size);
+            // Issue 1097: a chunk whose size runs past the address ends the walk (Wine's DWORD
+            // sum wraps and walks on at a wrong place); both counters move by the same step.
+            // A chunk that only runs past the end stops the walk as Wine's loop condition does.
+            let step = DPADDRESS_SIZE.checked_add(data_size);
+            if step.and_then(|s| done.checked_add(s)).is_none() {
+                crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::EnumAddress: a chunk size past 4 GB ends the walk (Wine's sizes wrap)");
+                break;
+            }
+            let Some(step) = step.filter(|&s| s <= size.saturating_sub(done)) else {
+                break;
+            };
             at = at.wrapping_add(step);
-            done = done.saturating_add(step.max(DPADDRESS_SIZE));
+            done = done.saturating_add(step);
         }
         DP_OK
     }
@@ -1344,7 +1376,8 @@ mod dpl {
             crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::GetConnectionSettings(size NULL): DPERR_INVALIDPARAMS where Wine faults");
             return DPERR_INVALIDPARAMS;
         }
-        let need = conn_size(&conn, ansi);
+        // SetConnectionSettings refused settings whose size wraps.
+        let need = conn_size(&conn, ansi).unwrap_or(u32::MAX);
         if data == 0 || ctx.memory.read::<u32>(size) < need {
             ctx.memory.write::<u32>(size, need);
             return DPERR_BUFFERTOOSMALL;
@@ -1427,6 +1460,7 @@ mod dpl {
         DPERR_OUTOFMEMORY
     }
 
+    // provenance: wine-informed dlls/dplayx/dplobby.c IDirectPlayLobby3Impl/3AImpl_SetConnectionSettings (1015-1072); dplayx_global.c DPLAYX_SetConnectionSettingsA/W (895-1003) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Store the connection settings of application `appid`. Flags must be 0 and the
     /// DPLCONNECTION of its size (and, ANSI, with a DPSESSIONDESC2 of its size). An application
     /// that isn't lobbied is made so first: the Unicode interface takes `appid` (0: this
@@ -1474,6 +1508,12 @@ mod dpl {
         let Some(c) = read_conn(ctx, conn, ansi) else {
             return DPERR_INVALIDPARAMS;
         };
+        // Issue 1098: an address size (with or without an address) whose total passes 4 GB made
+        // GetConnectionSettings' size check wrap and write past the buffer.
+        if conn_size(&c, ansi).is_none() {
+            crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::SetConnectionSettings: settings whose size passes 4 GB, DPERR_INVALIDPARAMS (Wine's size wraps)");
+            return DPERR_INVALIDPARAMS;
+        }
         state(|s| {
             s.apps.entry(target).or_default().conn = Some(c);
         });
@@ -1511,17 +1551,26 @@ mod dpl {
         if elements == 0 || count == 0 {
             return DPERR_INVALIDPARAMS;
         }
-        let list: Vec<Element> = (0..count)
-            .map(|i| {
-                let at = elements.wrapping_add(i.wrapping_mul(ELEMENT_SIZE));
-                Element {
-                    kind: guid_at(ctx, at),
-                    size: ctx.memory.read::<u32>(at.wrapping_add(16)),
-                    data: ctx.memory.read::<u32>(at.wrapping_add(20)),
-                }
-            })
-            .collect();
-        create_compound(ctx, &list, address, address_size, ansi)
+        // Issue 1093: the elements must be in guest memory before a list of `count` is made (a
+        // garbage count reserved gigabytes); Wine faults reading past them.
+        let in_memory = count
+            .checked_mul(ELEMENT_SIZE)
+            .is_some_and(|n| crate::guest::bytes(&ctx.memory, elements, n as usize).is_some());
+        if !in_memory {
+            crate::guest::bad_pointer("IDirectPlayLobby::CreateCompoundAddress", elements);
+            return DPERR_INVALIDPARAMS;
+        }
+        // The elements are read where they are, twice (sizing, then writing): a list of `count`
+        // host Elements is larger than the guest's and could exhaust the host heap.
+        let element = move |ctx: &Context, i: u32| {
+            let at = elements.wrapping_add(i.wrapping_mul(ELEMENT_SIZE));
+            Element {
+                kind: guid_at(ctx, at),
+                size: ctx.memory.read::<u32>(at.wrapping_add(16)),
+                data: ctx.memory.read::<u32>(at.wrapping_add(20)),
+            }
+        };
+        create_compound(ctx, count, &element, address, address_size, ansi)
     }
 
     /// Wine's stub: DP_OK, nothing registered.
@@ -1563,6 +1612,7 @@ mod dpl {
         });
         if lobbied { DPERR_NOTLOBBIED } else { DP_OK }
     }
+    // provenance: wine-port dlls/dplayx/dplobby.c DPL_CreateCompoundAddress (lines 1108-1275) (LGPL-2.1-or-later)
 
     // provenance: wine-port dlls/dplayx/dplobby.c [DPL_CreateCompoundAddress] (LGPL-2.1-or-later)
     /// The size of an address of `elements` and, with room, the address: a DPAID_TotalSize chunk,
@@ -1573,32 +1623,43 @@ mod dpl {
     // Wine: dlls/dplayx/dplobby.c DPL_CreateCompoundAddress
     fn create_compound(
         ctx: &mut Context,
-        elements: &[Element],
+        count: u32,
+        element: &dyn Fn(&Context, u32) -> Element,
         address: u32,
         address_size: u32,
         ansi: bool,
     ) -> u32 {
-        let mut need = DPADDRESS_SIZE + 4;
-        for e in elements {
-            need = need.wrapping_add(match e.kind {
-                DPAID_SERVICEPROVIDER | DPAID_LOBBYPROVIDER => DPADDRESS_SIZE + 16,
+        let mut need: Option<u32> = Some(DPADDRESS_SIZE + 4);
+        for i in 0..count {
+            let e = element(ctx, i);
+            let add = match e.kind {
+                DPAID_SERVICEPROVIDER | DPAID_LOBBYPROVIDER => Some(DPADDRESS_SIZE + 16),
                 DPAID_PHONE | DPAID_MODEM | DPAID_INET => {
                     if !ansi {
                         return DPERR_INVALIDFLAGS;
                     }
-                    DPADDRESS_SIZE.wrapping_add(e.size)
+                    DPADDRESS_SIZE.checked_add(e.size)
                 }
                 DPAID_PHONEW | DPAID_MODEMW | DPAID_INETW => {
                     if ansi {
                         return DPERR_INVALIDFLAGS;
                     }
-                    DPADDRESS_SIZE.wrapping_add(e.size.wrapping_mul(2))
+                    e.size
+                        .checked_mul(2)
+                        .and_then(|n| n.checked_add(DPADDRESS_SIZE))
                 }
-                DPAID_INETPORT => DPADDRESS_SIZE + 2,
-                DPAID_COMPORT => DPADDRESS_SIZE + COMPORTADDRESS_SIZE,
-                _ => 0,
-            });
+                DPAID_INETPORT => Some(DPADDRESS_SIZE + 2),
+                DPAID_COMPORT => Some(DPADDRESS_SIZE + COMPORTADDRESS_SIZE),
+                _ => Some(0),
+            };
+            need = need.zip(add).and_then(|(n, a)| n.checked_add(a));
         }
+        // Issue 1098: sizes whose sum doesn't fit a DWORD are refused (Wine's sum wraps, then its
+        // copies run past the buffer).
+        let Some(need) = need else {
+            crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::CreateCompoundAddress: element sizes past 4 GB, DPERR_INVALIDPARAMS (Wine's sum wraps)");
+            return DPERR_INVALIDPARAMS;
+        };
         if address_size == 0 {
             crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::CreateCompoundAddress(size NULL): DPERR_INVALIDPARAMS where Wine faults");
             return DPERR_INVALIDPARAMS;
@@ -1616,7 +1677,8 @@ mod dpl {
         let data = chunk(ctx, address, DPAID_TOTALSIZE, 4);
         ctx.memory.write::<u32>(data, need);
         let mut at = data.wrapping_add(4);
-        for e in elements {
+        for i in 0..count {
+            let e = element(ctx, i);
             at = match e.kind {
                 DPAID_SERVICEPROVIDER | DPAID_LOBBYPROVIDER => {
                     let d = chunk(ctx, at, e.kind, 16);
@@ -1816,22 +1878,24 @@ mod dpl {
         })
     }
 
+    // provenance: wine-port dlls/dplayx/dplayx_global.c DPLAYX_SizeOfLobbyDataA (683-728), DPLAYX_SizeOfLobbyDataW (730-) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     // Wine: dlls/dplayx/dplayx_global.c DPLAYX_SizeOfLobbyDataA/W
-    fn conn_size(c: &Conn, ansi: bool) -> u32 {
-        let mut n = DPLCONNECTION_SIZE;
+    /// None when the sum doesn't fit a DWORD (issue 1098: Wine's wraps).
+    fn conn_size(c: &Conn, ansi: bool) -> Option<u32> {
+        let mut n = Some(DPLCONNECTION_SIZE);
         if let Some((_, name, pw)) = &c.session {
             n = n
-                .saturating_add(SESSIONDESC2_SIZE)
-                .saturating_add(text_size(name, ansi))
-                .saturating_add(text_size(pw, ansi));
+                .and_then(|n| n.checked_add(SESSIONDESC2_SIZE))
+                .and_then(|n| n.checked_add(text_size(name, ansi)))
+                .and_then(|n| n.checked_add(text_size(pw, ansi)));
         }
         if let Some((_, short, long)) = &c.player {
             n = n
-                .saturating_add(DPNAME_SIZE)
-                .saturating_add(text_size(short, ansi))
-                .saturating_add(text_size(long, ansi));
+                .and_then(|n| n.checked_add(DPNAME_SIZE))
+                .and_then(|n| n.checked_add(text_size(short, ansi)))
+                .and_then(|n| n.checked_add(text_size(long, ansi)));
         }
-        n.wrapping_add(c.address_size)
+        n.and_then(|n| n.checked_add(c.address_size))
     }
 
     /// Write a string; its address.
@@ -1852,6 +1916,7 @@ mod dpl {
         start
     }
 
+    // provenance: wine-port dlls/dplayx/dplayx_global.c DPLAYX_CopyConnStructA (547-613), DPLAYX_CopyConnStructW (615-681) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     // Wine: dlls/dplayx/dplayx_global.c DPLAYX_CopyConnStructA/W
     fn write_conn(ctx: &mut Context, dest: u32, c: &Conn, ansi: bool) {
         ctx.memory.write(dest, c.head);
@@ -2141,6 +2206,7 @@ pub fn create_instance(ctx: &mut Context, lobby: bool, outer: u32, riid: u32) ->
     }
 }
 
+// provenance-begin: wine-data/fact dlls/dplayx/dplay.c dp_vt/dp2_vt/dp3_vt/dp4_vt and IDirectPlay*Impl_* signatures; dlls/dplayx/dplobby.c dpl3_vt; dpclassfactory.c (borderline: see plans/PROVENANCE_INVENTORY.md)
 pub mod IClassFactory {
     use super::*;
 
@@ -5876,6 +5942,11 @@ pub mod IDirectPlayLobby3A {
         dpl::WaitForConnectionSettings(ctx, this, flags)
     }
 }
+// provenance-end
+
+#[cfg(test)]
+#[path = "dplayx_retro_tests.rs"]
+mod retro_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5957,6 +6028,7 @@ mod tests {
         state(|s| s.lobby_of.get(&p).map(|o| o.1))
     }
 
+    // provenance: wine-data dlls/dplayx/tests/dplayx.c test_COM (10395-10456), test_COM_dplobby (10458-10515), test_DirectPlayCreate (2358-2386) (LGPL-2.1-or-later)
     /// Wine's test_COM, test_COM_dplobby and test_DirectPlayCreate (dlls/dplayx/tests/dplayx.c),
     /// and the class objects: CoCreateInstance refuses aggregation and an interface of the
     /// other class; every DirectPlay interface shares one count, so releasing what
@@ -6174,6 +6246,7 @@ mod tests {
         });
     }
 
+    // provenance-begin: wine-informed dlls/dplayx/dplay.c IDirectPlay4Impl_* prologues (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Every method of every DirectPlay interface: IDirectPlay's are Wine's E_NOTIMPL stubs, the
     /// others answer as Wine's do with no provider (check_dplay_methods). Each interface's
     /// QueryInterface, AddRef and Release work on the one shared count.
@@ -6307,6 +6380,7 @@ mod tests {
         );
     }
 
+    // provenance: wine-data dlls/dplayx/tests/dplayx.c test_EnumConnections (2572-2673), test_EnumerateProviders (2424-) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Wine's test_EnumerateProviders and test_EnumConnections with no provider registered:
     /// DP_OK and no callback (setup's callback fails the test if called); a NULL callback
     /// DPERR_INVALIDPARAMS; flags naming neither kind of connection DPERR_INVALIDFLAGS.
@@ -7998,6 +8072,7 @@ mod tests {
             }
         }
     }
+    // provenance-end
 
     /// Record the callbacks' arguments (instead of failing the test) and answer `ret`.
     fn record_callbacks(ret: u32) -> std::rc::Rc<std::cell::RefCell<Vec<[u32; 4]>>> {
@@ -8194,6 +8269,7 @@ mod tests {
                 DP_OK
             );
 
+            // provenance-begin: wine-data dlls/dplayx/tests/dplayx.c test_EnumAddresses (2773-2823) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
             // test_EnumAddresses: TCP/IP's provider and an unknown GUID.
             let els = 0x3000;
             ctx.memory.write(els, guid_bytes(DPAID_SERVICEPROVIDER));
@@ -8237,6 +8313,7 @@ mod tests {
             );
             // A callback answering FALSE stops it.
             let seen = record_callbacks(0);
+            // provenance-end
             assert_eq!(
                 IDirectPlayLobby3::EnumAddress(ctx, w, CALLBACK_4, addr, 60, 0),
                 DP_OK
@@ -8247,6 +8324,61 @@ mod tests {
                 DP_OK
             );
             assert_eq!(seen.borrow().len(), 1);
+            // provenance: clean (Wine 12.0-rc1 runs, deusex-web tools/wine_oracle/dplay_oracle.c), to the end of the CreateCompoundAddress checks
+            // An empty address with NULL callback and address: DP_OK, nothing called (Wine
+            // 12.0-rc1: deusex-web tools/wine_oracle/dplay_oracle.c; found by mutation).
+            assert_eq!(IDirectPlayLobby3::EnumAddress(ctx, w, 0, 0, 0, 0), DP_OK);
+
+            // CreateCompoundAddress with an INetPort and a ComPort element: the sizes and the
+            // INetPort address Wine 12.0-rc1 writes (deusex-web tools/wine_oracle/dplay_oracle.c;
+            // found by mutation: deleting either size arm survived).
+            let (ce, port, com, out) = (0x3600, 0x3680, 0x3690, 0x3700);
+            ctx.memory.write::<u16>(port, 47624);
+            ctx.memory.write::<[u32; 5]>(com, [1, 9600, 0, 0, 0]); // COM1, 9600, ONESTOPBIT, NOPARITY, DPCPA_NOFLOW
+            ctx.memory.write(ce, guid_bytes(DPAID_INETPORT));
+            ctx.memory.write::<[u32; 2]>(ce + 16, [2, port]);
+            ctx.memory.write(ce + 24, guid_bytes(DPAID_COMPORT));
+            ctx.memory
+                .write::<[u32; 2]>(ce + 40, [COMPORTADDRESS_SIZE, com]);
+            for (first, n, size) in [(ce, 1, 46), (ce + 24, 1, 64), (ce, 2, 86)] {
+                ctx.memory.write::<u32>(sz, 0);
+                assert_eq!(
+                    IDirectPlayLobby3A::CreateCompoundAddress(ctx, a, first, n, 0, sz),
+                    DPERR_BUFFERTOOSMALL
+                );
+                assert_eq!(
+                    ctx.memory.read::<u32>(sz),
+                    size,
+                    "{n} element(s) from {first:#x}"
+                );
+            }
+            // A NULL address is DPERR_BUFFERTOOSMALL whatever size is offered.
+            ctx.memory.write::<u32>(sz, 200);
+            assert_eq!(
+                IDirectPlayLobby3A::CreateCompoundAddress(ctx, a, ce, 1, 0, sz),
+                DPERR_BUFFERTOOSMALL
+            );
+            assert_eq!(ctx.memory.read::<u32>(sz), 46);
+            ctx.memory.write::<u32>(sz, 46);
+            assert_eq!(
+                IDirectPlayLobby3A::CreateCompoundAddress(ctx, a, ce, 1, out, sz),
+                DP_OK
+            );
+            let wine = "60f518132c91d0119daa00a0c90a43cb040000002e000000414552e4a58ed1118a96006097b014110200000008ba";
+            let got: String = (0..46)
+                .map(|i| format!("{:02x}", ctx.memory.read::<u8>(out + i)))
+                .collect();
+            assert_eq!(got, wine);
+            ctx.memory.write::<u32>(sz, 64);
+            assert_eq!(
+                IDirectPlayLobby3A::CreateCompoundAddress(ctx, a, ce + 24, 1, out, sz),
+                DP_OK
+            );
+            let wine = "60f518132c91d0119daa00a0c90a43cb040000004000000000cef0f2afe0cf119c4e00a0c905425e140000000100000080250000000000000000000000000000";
+            let got: String = (0..64)
+                .map(|i| format!("{:02x}", ctx.memory.read::<u8>(out + i)))
+                .collect();
+            assert_eq!(got, wine, "the ComPort address");
 
             // CreateAddress: provider and INet address; an ANSI string GUID through the Unicode
             // interface (and the reverse) is DPERR_INVALIDFLAGS.

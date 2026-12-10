@@ -1,0 +1,12 @@
+# win32/winapi/src/ws2_32.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/ws2_32.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["gethostname_bad_buffers"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/ws2_32/tests"]
+introduced_by = []
+found_by = "lane"
+status = "tainted"
+replaced_by = {}
+note = ""

@@ -106,12 +106,18 @@ struct Ring {
     /// (browsers start audio only then), or while the browser suspends it, nothing plays and
     /// the stream drains on its own instead (see host::Drain).
     running: AtomicU32,
+    /// Set by the page once the closed stream's player has stopped and touches the ring no more
+    /// (web/audio.ts RELEASED): the ring can serve another stream (RINGS).
+    released: AtomicU32,
     data: std::cell::UnsafeCell<[u8; RING_BYTES]>,
 }
 unsafe impl Sync for Ring {}
 
 /// About 1.5 s of 44.1 kHz stereo.
 const RING_BYTES: usize = 1 << 18;
+
+/// Rings of closed streams, for the next one once the page let go of them (issue 963).
+static RINGS: crate::ringpool::RingPool<Ring> = crate::ringpool::RingPool::new();
 
 pub struct AudioStream {
     ring: &'static Ring,
@@ -136,6 +142,11 @@ impl AudioStream {
     }
 
     pub fn queued_bytes(&self) -> u32 {
+        // Under the virtual clock a position read moves it as a clock read does (issue 964:
+        // the drain otherwise never ends for a program spinning on the position).
+        if crate::vclock::on() {
+            crate::vclock::advance(std::time::Duration::from_nanos(crate::vclock::QUERY_NS));
+        }
         let ring = self.ring;
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let (queued, switched) = queue.queued(
@@ -208,7 +219,8 @@ impl AudioStream {
 
 impl Drop for AudioStream {
     /// The page stops playing the ring. The ring itself stays: the page's player may still touch
-    /// its counters until it has stopped.
+    /// its counters until it has stopped, which it says through `released`; another stream
+    /// takes it then (RINGS).
     fn drop(&mut self) {
         let addr = self.ring as *const Ring as u32;
         let args = js_sys::Array::of1(&JsValue::from(addr));
@@ -217,6 +229,7 @@ impl Drop for AudioStream {
             .lock()
             .unwrap()
             .send_async("audio_close", args);
+        RINGS.retire(self.ring);
     }
 }
 
@@ -251,8 +264,14 @@ impl Host {
         self.chan.lock().unwrap().poll_message()
     }
 
+    /// Block until the page has input. Not under `chan` (issue 973): the wait lasts until the
+    /// player does something, and every other thread's file reads, saves and audio calls take
+    /// `chan`. The channel holds no state (each call has its own answer word); WAITING only
+    /// keeps one waiter at a time, as the page's queue answers one (web/host.ts MessageQueue).
     pub fn wait(&self) -> host::Message {
-        self.chan.lock().unwrap().wait_message()
+        static WAITING: Mutex<()> = Mutex::new(());
+        let _one = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        WebHostSendChannel::new().wait_message()
     }
 
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
@@ -260,8 +279,18 @@ impl Host {
     }
 
     pub fn create_audio_stream(&self, spec: host::AudioSpec) -> AudioStream {
-        // Zeroed in place: the ring is too big for a worker's stack.
-        let ring: &'static Ring = Box::leak(unsafe { Box::<Ring>::new_zeroed().assume_init() });
+        // A closed stream's ring the page let go of, its counters back at 0 (the samples left
+        // in it are never read: the player reads from `read` to `write`); or a new one, zeroed
+        // in place (too big for a worker's stack).
+        let ring: &'static Ring = match RINGS.take(|r| r.released.load(Ordering::Acquire) != 0) {
+            Some(ring) => {
+                for c in [&ring.write, &ring.read, &ring.running, &ring.released] {
+                    c.store(0, Ordering::Release);
+                }
+                ring
+            }
+            None => Box::leak(unsafe { Box::<Ring>::new_zeroed().assume_init() }),
+        };
         self.chan.lock().unwrap().audio_open(ring, spec);
         AudioStream {
             ring,
@@ -357,8 +386,8 @@ impl Host {
     /// A named word in wasm memory for test harnesses on the page (globalThis.guestWords[name]()):
     /// the guest's cursor (host::note_cursor), the frames it sent (PRESENTS).
     pub fn word(&self, name: &str, word: &'static AtomicU32) {
-        // Straight to the page, not through `chan`: wait() holds it while it blocks for input,
-        // and a GL or input thread's first frame or cursor would then wait for the user.
+        // Straight to the page, not through `chan` (wait() once held it while it blocked for
+        // input, and a GL or input thread's first frame or cursor then waited for the user).
         let args = js_sys::Array::of2(&JsValue::from(name), &JsValue::from(word.as_ptr() as u32));
         send_to_host("word", args, 0);
     }
@@ -457,6 +486,34 @@ pub(crate) fn now_ms() -> f64 {
     PERF.with(|p| p.now())
 }
 
+/// A wait for the page's answer outside worker mode (`wasm_worker`, which every build-wasm.sh
+/// build has): the page can only answer once this thread returns to its event loop, which a
+/// synchronous call never does, so the call can't complete. A build without the feature is a
+/// configuration error (only `cargo check` makes one), not something a program can cause.
+#[cfg(not(feature = "wasm_worker"))]
+#[cold]
+fn no_worker(call: &str) -> ! {
+    panic!("host: {call} waits for the page, which needs worker mode (build with -F wasm_worker)")
+}
+
+/// A page message kind this module doesn't know: logged, and reported once per kind.
+#[cold]
+fn unknown_message(kind: i32) {
+    static SEEN: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&kind) {
+        return;
+    }
+    seen.push(kind);
+    log::warn!("host: unknown page message kind {kind}: skipped");
+    crate::report(
+        "faked",
+        &format!(
+            "{{\"kind\":\"faked\",\"area\":\"host\",\"what\":\"page message kind {kind} unknown: skipped\",\"n\":1}}"
+        ),
+    );
+}
+
 /// How many input events the page has queued for the program (see poll_message), in shared
 /// memory: the page adds to it and notifies waiters (wait_input) as input arrives.
 static PENDING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -473,8 +530,10 @@ pub(crate) fn wait_input(ms: f64) {
     unsafe {
         std::arch::wasm32::memory_atomic_wait32(PENDING.as_ptr(), 0, (ms * 1e6) as i64);
     }
+    // Without worker mode (a check build; every build-wasm.sh build has it) the main thread
+    // can't block: returning early is within this wait's contract (an upper bound).
     #[cfg(not(feature = "wasm_worker"))]
-    unimplemented!("synchronous blocking requires worker mode");
+    let _ = ms;
 }
 
 /// The display's refreshes, counted by the page in shared memory (0 until it has its address,
@@ -506,8 +565,9 @@ pub(crate) fn wait_refresh(seen: u32, ms: f64) {
     unsafe {
         std::arch::wasm32::memory_atomic_wait32(REFRESHES.as_ptr(), seen as i32, (ms * 1e6) as i64);
     }
+    // Without worker mode, as wait_input: an early return.
     #[cfg(not(feature = "wasm_worker"))]
-    unimplemented!("synchronous blocking requires worker mode");
+    let _ = (seen, ms);
 }
 
 thread_local! {
@@ -579,7 +639,7 @@ impl Host {
                 );
             }
             #[cfg(not(feature = "wasm_worker"))]
-            unimplemented!("synchronous blocking requires worker mode");
+            no_worker("wait_gl");
         }
         note_wait(now_ms() - start);
     }
@@ -1010,7 +1070,12 @@ impl WebHostSendChannel {
             9 => host::Message::MouseWheel(buf[1]),
             10 => host::Message::ViewScroll(buf[1], buf[2]),
             11 => host::Message::Activate,
-            msg => todo!("host message {msg}"),
+            msg => {
+                // A page newer than this module (or a corrupt message): skipped, and reported
+                // once per kind, rather than ending the program.
+                unknown_message(msg);
+                return None;
+            }
         })
     }
 
@@ -1088,7 +1153,7 @@ impl WebHostSendChannel {
         note_wait(now_ms() - start);
 
         #[cfg(not(feature = "wasm_worker"))]
-        unimplemented!("synchronous blocking requires worker mode");
+        no_worker(msg);
     }
 
     fn send_async(&mut self, msg: &str, args: js_sys::Array) {

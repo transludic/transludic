@@ -10,6 +10,7 @@
 //! - THESEUS_FX_CAPTURE=<host dir> (native only) saves what an ingest needs for each compile:
 //!   `<key>.fx` (the source), `<key>.txt` (defines and flags) and the files it includes, under
 //!   `inc/` by lower-cased name, read through the game's ID3DXInclude.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -122,8 +123,10 @@ pub fn includes(src: &[u8]) -> Vec<String> {
 // Wine: dlls/d3dx9_36/effect.c D3DXCreateEffectFromFileExW (ID3DXInclude_Open(include,
 // D3DXINC_LOCAL, name, NULL, &buffer, &size), FAILED(ret) is an error, ID3DXInclude_Close on the
 // buffer after use)
-pub(super) fn open_include(ctx: &mut Context, include: u32, name: &str) -> Option<Vec<u8>> {
-    let mut cname = name.as_bytes().to_vec();
+/// `name` is the include's name as the program's bytes (an ANSI string: Wine hands the
+/// caller's char * to ID3DXInclude::Open unconverted), not decoded text.
+pub(super) fn open_include(ctx: &mut Context, include: u32, name: &[u8]) -> Option<Vec<u8>> {
+    let mut cname = name.to_vec();
     cname.push(0);
     let (scratch, name_ptr) = {
         let k = kernel32::lock();
@@ -132,10 +135,13 @@ pub(super) fn open_include(ctx: &mut Context, include: u32, name: &str) -> Optio
         let name_ptr = name_len.and_then(|n| k.process_heap.try_alloc(&mut ctx.memory, n));
         (scratch, name_ptr)
     };
+    let shown = String::from_utf8_lossy(name);
     let out = match (scratch, name_ptr) {
-        (Some(scratch), Some(name_ptr)) => call_open(ctx, include, name, &cname, scratch, name_ptr),
+        (Some(scratch), Some(name_ptr)) => {
+            call_open(ctx, include, &shown, &cname, scratch, name_ptr)
+        }
         _ => {
-            log::warn!("d3dx: include {name}: no room for the call's blocks");
+            log::warn!("d3dx: include {shown}: no room for the call's blocks");
             None
         }
     };
@@ -226,7 +232,7 @@ pub fn capture(
                 "{dir}/inc/{}",
                 lower.rsplit(['/', '\\']).next().unwrap_or(&lower)
             );
-            if let Some(data) = open_include(ctx, include, &name) {
+            if let Some(data) = open_include(ctx, include, name.as_bytes()) {
                 todo.extend(includes(&data));
                 let _ = std::fs::write(path, data);
             }
@@ -252,10 +258,10 @@ mod tests {
             || {
                 // A context with kernel32's state and a process heap.
                 let mut ctx = super::super::image_tests::big_context();
-                assert_eq!(open_include(&mut ctx, 0xffff_fff0, "a.fxh"), None);
+                assert_eq!(open_include(&mut ctx, 0xffff_fff0, b"a.fxh"), None);
                 // A vtable pointer past guest memory.
                 crate::guest::write_bytes(&mut ctx.memory, 0x100, &0xffff_fff0u32.to_le_bytes());
-                assert_eq!(open_include(&mut ctx, 0x100, "a.fxh"), None);
+                assert_eq!(open_include(&mut ctx, 0x100, b"a.fxh"), None);
             },
         );
     }

@@ -1,10 +1,10 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 use zerocopy::FromBytes;
 
 use crate::{
     heap::Heap,
     kernel32::{self, HANDLE, lock, teb},
-    stub,
 };
 
 // provenance: wine-informed dlls/kernel32/process.c ExitProcess (LGPL-2.1-or-later)
@@ -191,17 +191,46 @@ pub fn TerminateProcess(ctx: &mut Context, hProcess: HANDLE, uExitCode: u32) -> 
 }
 
 #[win32_derive::dllexport]
-pub fn GetPriorityClass(_ctx: &mut Context, _hProcess: HANDLE) -> u32 {
-    0x20 // NORMAL_PRIORITY_CLASS
+pub fn GetPriorityClass(_ctx: &mut Context, hProcess: HANDLE) -> u32 {
+    // Wine: dlls/kernelbase/process.c GetPriorityClass (NtQueryInformationProcess): the
+    // class SetPriorityClass set, NORMAL_PRIORITY_CLASS at first; a handle that isn't a
+    // process is ERROR_INVALID_HANDLE (the only process here is the program itself).
+    if hProcess != CURRENT_PROCESS_HANDLE {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    PRIORITY_CLASS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[win32_derive::dllexport(stub)]
+static PRIORITY_CLASS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x20);
+
+/// SetPriorityClass. Wine: dlls/kernelbase/process.c SetPriorityClass: one of the six classes
+/// (IDLE 0x40, BELOW_NORMAL 0x4000, NORMAL 0x20, ABOVE_NORMAL 0x8000, HIGH 0x80, REALTIME
+/// 0x100), else ERROR_INVALID_PARAMETER; then the process handle's check. The class is
+/// reported back; it changes no scheduling here (counted as faked).
+#[win32_derive::dllexport]
 pub fn SetPriorityClass(
     _ctx: &mut Context,
-    _hProcess: HANDLE,
-    _dwPriorityClass: u32, /* PROCESS_CREATION_FLAGS */
+    hProcess: HANDLE,
+    dwPriorityClass: u32, /* PROCESS_CREATION_FLAGS */
 ) -> bool {
-    stub!(true)
+    if !matches!(
+        dwPriorityClass,
+        0x40 | 0x4000 | 0x20 | 0x8000 | 0x80 | 0x100
+    ) {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    if hProcess != CURRENT_PROCESS_HANDLE {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    PRIORITY_CLASS.store(dwPriorityClass, std::sync::atomic::Ordering::Relaxed);
+    crate::faked::faked!(
+        "kernel32",
+        "SetPriorityClass: the class is kept and reported, the scheduling doesn't change"
+    );
+    true
 }
 
 /// Other programs (a web browser for a menu's link, a tool, a chat client): there are none, as

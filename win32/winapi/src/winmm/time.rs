@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -34,19 +35,33 @@ pub fn timeGetTime(_ctx: &mut Context) -> u32 {
 
 const TIMERR_NOERROR: u32 = 0;
 const TIMERR_NOCANDO: u32 = 97;
+// provenance-begin: wine-data/fact dlls/winmm/time.c MMSYSTIME_MININTERVAL/MAXINTERVAL (lines 101-102), timers[16] (line 46) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/winmm/time.c MMSYSTIME_MININTERVAL, MMSYSTIME_MAXINTERVAL; timers[16].
 const MIN_DELAY: u32 = 1;
 const MAX_DELAY: u32 = 65535;
+// provenance-end
 const MAX_TIMERS: usize = 16;
 
-#[win32_derive::dllexport]
-pub fn timeBeginPeriod(_ctx: &mut Context, _uPeriod: u32) -> u32 {
-    TIMERR_NOERROR
+/// timeBeginPeriod/timeEndPeriod: a period outside 1..=65535 ms is TIMERR_NOCANDO; any other
+/// succeeds (timers already run at the finest resolution). Wine: dlls/kernel32/sync.c
+/// timeBeginPeriod, timeEndPeriod (MMSYSTIME_MININTERVAL 1, MMSYSTIME_MAXINTERVAL 65535).
+// provenance: wine-informed dlls/kernel32/sync.c timeBeginPeriod, timeEndPeriod
+fn time_period(uPeriod: u32) -> u32 {
+    const TIMERR_NOCANDO: u32 = 97;
+    if (1..=65535).contains(&uPeriod) { TIMERR_NOERROR } else { TIMERR_NOCANDO }
 }
 
+// Wine: dlls/kernel32/sync.c timeBeginPeriod
 #[win32_derive::dllexport]
-pub fn timeEndPeriod(_ctx: &mut Context, _uPeriod: u32) -> u32 {
-    TIMERR_NOERROR
+pub fn timeBeginPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
+    time_period(uPeriod)
+}
+
+// Wine: dlls/kernel32/sync.c timeEndPeriod
+// Wine: dlls/kernel32/sync.c timeEndPeriod
+#[win32_derive::dllexport]
+pub fn timeEndPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
+    time_period(uPeriod)
 }
 
 // Wine: dlls/winmm/time.c timeSetEvent: a delay outside 1..=65535 or a 17th timer fails (0);

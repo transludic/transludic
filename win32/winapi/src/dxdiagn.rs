@@ -12,6 +12,7 @@
 //! here is SDL's, no bus device.
 // Wine: dlls/dxdiagn/provider.c (IDxDiagProviderImpl_*, build_information_tree,
 // build_directsound_tree, dsound_enum), dlls/dxdiagn/container.c (IDxDiagContainerImpl_*)
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![allow(non_snake_case)]
 
@@ -70,6 +71,7 @@ struct Node {
     children: Vec<usize>,
 }
 
+// provenance: wine-data/fact dlls/dxdiagn/provider.c build_information_tree, build_directsound_tree, dsound_enum (lines 1260-1350); dlls/winepulse.drv/pulse.c get_device_path (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The information tree (node 0 the root), as build_information_tree makes it, DirectSound only.
 fn build_tree() -> Vec<Node> {
     let node = |name: &str, props, children| Node {
@@ -183,12 +185,12 @@ fn copy_name(ctx: &mut Context, out: u32, cch: u32, name: &str) -> u32 {
 fn alloc_bstr(ctx: &mut Context, s: &str) -> u32 {
     let units: Vec<u16> = s.encode_utf16().collect();
     let bytes = (units.len() as u32).saturating_mul(2);
-    let p = crate::kernel32::lock()
+    let Some(p) = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, bytes.saturating_add(6));
-    if p == 0 {
+        .try_alloc(&mut ctx.memory, bytes.saturating_add(6))
+    else {
         return 0;
-    }
+    };
     ctx.memory.write::<u32>(p, bytes);
     let mut at = p.wrapping_add(4);
     for u in units {

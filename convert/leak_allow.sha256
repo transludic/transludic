@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+# The project's own executables that convert/leak_check.py's game rules would otherwise refuse:
+# the upstream test programs' images (out/<program>/data/) and the project's own test programs
+# (win32/tests/). Each is pinned by sha256: a changed or new one fails until it is reviewed and
+# listed here. Never list a game's file.
+1ca9c52e3dabef1ca18d0966c6fdf832f040fcabce6b671f656d1e4ef1f40ce2  out/basicdd/data/00400000.raw
+67522705be4600f2a4fa015aa39cf093d380999a14c29e2b231812240d28e595  out/bench/data/00400000.raw
+f68b9a0743cba2efc7d3823346499a6cc6e1a4b4128bac508f865e4f173a57bf  out/benchfn/data/00400000.raw
+67522705be4600f2a4fa015aa39cf093d380999a14c29e2b231812240d28e595  out/benchfnt/data/00400000.raw
+8d89ddfce699a80827d6fca9cbb237697c6eb896ecfa6798736b452246a9bcb0  out/chillin-unpack/data/00400000.raw
+b96ef26e715b2d5e5806accd68477ff9a23d4e612135065df506dd4321d14286  out/chillin/data/00400000.raw
+d7696fc6823ec4dc6887bdfd01f3d24f6b1a6a7d0b6ccfa0d9cd88062f55dc74  out/gl4test/gl4test/data/00400000.raw
+efe3e43a8ba9125b205f9adc10dc2538f1faa344131840f78cb911fb672035ae  out/hello6/data/00400000.raw
+7b22b142189c247e39d77197bd43e5a3bbb7301f74edfb8b2880b7533ac4daf4  out/interp/data/00400000.raw
+bf6d658e89085c114bca87a30867ca59eab7800bf9b15e546ad22f3db0d5de7b  out/mine/data/01000000.raw
+29048f83bf45611e5f3c2d1e304f0c40a700944b8283f8cbacd99a2e7e22ad89  out/mofo-unpack/data/00400000.raw
+29048f83bf45611e5f3c2d1e304f0c40a700944b8283f8cbacd99a2e7e22ad89  out/mofo/data/00400000.raw
+c59a3c32b7b82657f948d5c4437907bd47f198d09e59d343c6420a5b1159bebe  out/pathsb/data/00400000.raw
+c59a3c32b7b82657f948d5c4437907bd47f198d09e59d343c6420a5b1159bebe  out/pathsf/data/00400000.raw
+c59a3c32b7b82657f948d5c4437907bd47f198d09e59d343c6420a5b1159bebe  out/pathsft/data/00400000.raw
+e544cbba5923eb125c9e4345e706073b1bbd0ba7c615942f906fa7822e2fbb78  out/thread/data/00400000.raw
+d9760d23d4471780613645318b404ffa27dc50bad3c7ee336404af93e25eb587  out/threadsf/data/00400000.raw
+4b5e2722dbf936e3630541ae700e12f7bc35989fe6b54c34cde25e0f7bf2799a  out/toy/toydll/data/01000000.raw
+45144fc7dd30383d3ec01ec271324fa3c47408336c52f7a7254b0604131f5333  out/toy/toyexe/data/00400000.raw
+26ae26116ba2a41c13c4b03f16a46a9a694ce07faa27fea719b0594f3a52f29e  out/winapi/data/00400000.raw
+e202a7fea68494e0f4d3497aef31ca7a5a7cfa324d93a53837df2beb44db2208  out/zig_hello/data/00400000.raw
+baf705e14e2f584dd1fdb7a405c7f40ab757e593ea3ac7653281f444197535ff  win32/tests/exthello/exthello.exe
+099c8804617111d5c26e1a5344b3a717a086ee4b1590e81eb4b9a78acb00315a  win32/tests/gl4test/gl4test.exe
+
+# The project's own program directories under out/ (the upstream test programs' translations):
+# any other out/<name>/ is refused (a recipe's translation, from this repository or not).
+dir out/basicdd/
+dir out/bench/
+dir out/benchfn/
+dir out/benchfnt/
+dir out/chillin/
+dir out/chillin-unpack/
+dir out/dos/
+dir out/gl4test/
+dir out/hello6/
+dir out/interp/
+dir out/mine/
+dir out/mofo/
+dir out/mofo-unpack/
+dir out/pathsb/
+dir out/pathsf/
+dir out/pathsft/
+dir out/sbaitso/
+dir out/thread/
+dir out/threadsf/
+dir out/toy/
+dir out/winapi/
+dir out/winpin/
+dir out/zig_hello/
