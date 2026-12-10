@@ -155,13 +155,13 @@ pub(crate) fn delete_file(path: &std::path::Path) -> std::io::Result<()> {
 /// deleted outside these functions, is dropped).
 pub(super) fn read_only_attr(path: &std::path::Path) -> u32 {
     let mut ro = read_only_marks();
-    let Some(i) = ro.iter().position(|p| p == path) else {
+    if !ro.iter().any(|p| p == path) {
         return 0;
-    };
+    }
     if host::fs::exists(path) {
         FILE_ATTRIBUTE_READONLY
     } else {
-        ro.swap_remove(i);
+        ro.retain(|p| p != path);
         0
     }
 }
