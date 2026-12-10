@@ -160,3 +160,29 @@ pub fn find_resource(
     };
     Some(data.OffsetToData..(data.OffsetToData + data.Size))
 }
+
+/// The language ids of a resource (its third directory level), in directory order:
+/// Err(1813) without the type (ERROR_RESOURCE_TYPE_NOT_FOUND), Err(1814) without the name
+/// (ERROR_RESOURCE_NAME_NOT_FOUND), as Windows' EnumResourceLanguages reports them.
+pub fn resource_languages(
+    section: &[u8],
+    query_type: ResourceName,
+    query_id: ResourceName,
+) -> Result<Vec<u32>, u32> {
+    let mut dir = IMAGE_RESOURCE_DIRECTORY::entries(section);
+    let etype = dir
+        .find(|entry| entry.name(section) == query_type)
+        .ok_or(1813u32)?;
+    let ResourceValue::Dir(names) = etype.value(section) else {
+        return Err(1813);
+    };
+    let eid = IMAGE_RESOURCE_DIRECTORY::entries(names)
+        .find(|entry| entry.name(section) == query_id)
+        .ok_or(1814u32)?;
+    let ResourceValue::Dir(langs) = eid.value(section) else {
+        return Err(1814);
+    };
+    Ok(IMAGE_RESOURCE_DIRECTORY::entries(langs)
+        .map(|e| e.Name & 0xffff)
+        .collect())
+}

@@ -75,4 +75,6 @@ pub use unimpl::*;
 #[cfg(test)]
 mod locale_tests;
 #[cfg(test)]
+mod tests_sweep;
+#[cfg(test)]
 mod wine_ported_tests;

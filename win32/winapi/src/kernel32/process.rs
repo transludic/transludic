@@ -360,3 +360,34 @@ mod wow64_tests {
         assert!(!IsWow64Process(&mut ctx, 0x1234, 0x2000));
     }
 }
+
+/// GetProcessVersion: the subsystem version the program's PE header asks for, minor in the low
+/// word and major in the high (0 and the current process's id are this process; there is no
+/// other: 0 with ERROR_INVALID_PARAMETER, as OpenProcess of an unknown id fails).
+// Wine: dlls/kernelbase/process.c GetProcessVersion (ProcessImageInformation's
+// Major/MinorSubsystemVersion)
+#[win32_derive::dllexport]
+pub fn GetProcessVersion(ctx: &mut Context, ProcessId: u32) -> u32 {
+    if ProcessId != 0 && ProcessId != super::GetCurrentProcessId(ctx) {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let read16 = |ctx: &Context, addr: u32| {
+        crate::guest::bytes(&ctx.memory, addr, 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let version = (|| {
+        let base = kernel32::lock().image_base;
+        let e_lfanew = crate::guest::bytes(&ctx.memory, base.wrapping_add(0x3c), 4)?;
+        let nt = base.wrapping_add(u32::from_le_bytes(e_lfanew.try_into().ok()?));
+        // The optional header (after the 4-byte signature and 20-byte file header):
+        // MajorSubsystemVersion at 0x30, MinorSubsystemVersion at 0x32.
+        let opt = nt.wrapping_add(0x18);
+        let major = read16(ctx, opt.wrapping_add(0x30))?;
+        let minor = read16(ctx, opt.wrapping_add(0x32))?;
+        Some(u32::from(major) << 16 | u32::from(minor))
+    })();
+    version.unwrap_or_else(|| {
+        kernel32::set_last_error(87);
+        0
+    })
+}

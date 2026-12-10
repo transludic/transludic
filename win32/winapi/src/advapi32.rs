@@ -1,8 +1,6 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
-use crate::stub;
-
 pub type HKEY = u32;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -211,8 +209,26 @@ mod registry {
         })
     }
 
+    /// Delete a value of an opened key: None for an unknown handle, Some(false) for a value
+    /// it doesn't have.
+    pub fn delete_value(key: HKEY, name: &str) -> Option<bool> {
+        with(|r| {
+            let path = r.path(key)?;
+            Some(
+                r.keys
+                    .get_mut(&path)
+                    .is_some_and(|v| v.remove(&name.to_ascii_lowercase()).is_some()),
+            )
+        })
+    }
+
     /// Set a value of an opened key (in memory, see create); false for an unknown handle.
     pub fn set_value(key: HKEY, name: &str, ty: u32, data: Vec<u8>) -> bool {
+        crate::faked::faked!(
+            kind: "differs",
+            "advapi32",
+            "RegSetValueEx: the value is kept in memory for the run (Wine's registry keeps it)"
+        );
         with(|r| {
             let Some(path) = r.path(key) else {
                 return false;
@@ -339,20 +355,26 @@ pub fn GetUserNameA(
     fits
 }
 
-#[win32_derive::dllexport(stub)]
+// Wine: dlls/kernelbase/registry.c RegCreateKeyExW
+#[win32_derive::dllexport]
 pub fn RegCreateKeyExW(
-    _ctx: &mut Context,
-    _hKey: HKEY,
-    _lpSubKey: u32, /* WSTR */
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32, /* WSTR */
     _Reserved: u32,
     _lpClass: u32,              /* WSTR */
     _dwOptions: u32,            /* REG_OPEN_CREATE_OPTIONS */
     _samDesired: u32,           /* REG_SAM_FLAGS */
     _lpSecurityAttributes: u32, /* SECURITY_ATTRIBUTES */
-    _phkResult: HKEY,
-    _lpdwDisposition: u32, /* REG_CREATE_KEY_DISPOSITION */
+    phkResult: HKEY,
+    lpdwDisposition: u32, /* REG_CREATE_KEY_DISPOSITION */
 ) -> u32 /* WIN32_ERROR */ {
-    stub!(0)
+    let sub = if lpSubKey == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_wstr(lpSubKey).to_string_lossy()
+    };
+    create_key(ctx, hKey, &sub, phkResult, lpdwDisposition)
 }
 
 const ERROR_NO_MORE_ITEMS: u32 = 259;
@@ -483,6 +505,7 @@ pub fn RegOpenKeyExA(
     0
 }
 
+// Wine: dlls/kernelbase/registry.c RegQueryValueExA
 #[win32_derive::dllexport]
 pub fn RegQueryValueExA(
     ctx: &mut Context,
@@ -498,10 +521,42 @@ pub fn RegQueryValueExA(
     } else {
         ctx.memory.read_str(lpValueName)
     };
-    // provenance: wine-informed dlls/kernelbase/registry.c RegQueryValueExA
-    // Data without a count, or a reserved pointer, is ERROR_INVALID_PARAMETER; *type is
-    // REG_NONE and (without data) *count 0 before the lookup, so a missing value leaves
-    // them so (issue 0636).
+    query_value(
+        ctx,
+        hKey,
+        &name,
+        _lpReserved,
+        lpType,
+        lpData,
+        lpcbData,
+        false,
+    )
+}
+
+/// Whether a value of type `ty` holds text (REG_SZ, REG_EXPAND_SZ, REG_MULTI_SZ): converted
+/// between the stored ANSI bytes and UTF-16 for the W functions (Wine stores UTF-16 and
+/// converts for the A ones: the same pair of conversions).
+fn is_text(ty: u32) -> bool {
+    matches!(ty, 1 | 2 | 7)
+}
+
+/// RegQueryValueEx(A/W) once the value's name is read; `wide`: text values as UTF-16.
+#[allow(clippy::too_many_arguments)]
+fn query_value(
+    ctx: &mut Context,
+    hKey: HKEY,
+    name: &str,
+    _lpReserved: u32,
+    lpType: u32,
+    lpData: u32,
+    lpcbData: u32,
+    wide: bool,
+) -> u32 {
+    let call = if wide {
+        "RegQueryValueExW"
+    } else {
+        "RegQueryValueExA"
+    };
     if (lpData != 0 && lpcbData == 0) || _lpReserved != 0 {
         return 87; // ERROR_INVALID_PARAMETER
     }
@@ -522,8 +577,15 @@ pub fn RegQueryValueExA(
     if !registry::valid(hKey) {
         return 6; // ERROR_INVALID_HANDLE
     }
-    let Some((ty, data)) = registry::value(hKey, &name) else {
+    let Some((ty, data)) = registry::value(hKey, name) else {
         return ERROR_FILE_NOT_FOUND;
+    };
+    let data: Vec<u8> = if wide && is_text(ty) {
+        data.iter()
+            .flat_map(|&b| crate::kernel32::cp1252_to_unicode(b).to_le_bytes())
+            .collect()
+    } else {
+        data
     };
     if lpType != 0 {
         ctx.memory.write::<u32>(lpType, ty);
@@ -542,36 +604,66 @@ pub fn RegQueryValueExA(
     // Wine: dlls/kernelbase/registry.c RegQueryValueExA -> NtQueryValueKey, whose user-buffer check returns
     // STATUS_ACCESS_VIOLATION: ERROR_NOACCESS (guest::bad_pointer).
     if !crate::guest::write_bytes(&mut ctx.memory, lpData, &data) {
-        crate::guest::bad_pointer("RegQueryValueExA", lpData);
+        crate::guest::bad_pointer(call, lpData);
         return crate::guest::ERROR_NOACCESS;
     }
     0
 }
 
-#[win32_derive::dllexport(stub)]
+// Wine: dlls/kernelbase/registry.c RegQueryValueExW
+#[win32_derive::dllexport]
 pub fn RegQueryValueExW(
-    _ctx: &mut Context,
-    _hKey: HKEY,
-    _lpValueName: u32, /* WSTR */
-    _lpReserved: u32,
-    _lpType: u32, /* REG_VALUE_TYPE */
-    _lpData: u32,
-    _lpcbData: u32,
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpValueName: u32, /* WSTR */
+    lpReserved: u32,
+    lpType: u32, /* REG_VALUE_TYPE */
+    lpData: u32,
+    lpcbData: u32,
 ) -> u32 /* WIN32_ERROR */ {
-    stub!(ERROR_FILE_NOT_FOUND)
+    let name = if lpValueName == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_wstr(lpValueName).to_string_lossy()
+    };
+    query_value(ctx, hKey, &name, lpReserved, lpType, lpData, lpcbData, true)
 }
 
-#[win32_derive::dllexport(stub)]
+// Wine: dlls/kernelbase/registry.c RegSetValueExW
+#[win32_derive::dllexport]
 pub fn RegSetValueExW(
-    _ctx: &mut Context,
-    _hKey: HKEY,
-    _lpValueName: u32, /* WSTR */
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpValueName: u32, /* WSTR */
     _Reserved: u32,
-    _dwType: u32, /* REG_VALUE_TYPE */
-    _lpData: u32,
-    _cbData: u32,
+    dwType: u32, /* REG_VALUE_TYPE */
+    lpData: u32,
+    cbData: u32,
 ) -> u32 /* WIN32_ERROR */ {
-    stub!(0)
+    let name = if lpValueName == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_wstr(lpValueName).to_string_lossy()
+    };
+    let Some(data) = crate::guest::bytes(&ctx.memory, lpData, cbData as usize).map(|d| d.to_vec())
+    else {
+        crate::guest::bad_pointer("RegSetValueExW", lpData);
+        return crate::guest::ERROR_NOACCESS;
+    };
+    // Text is stored as the A functions keep it: ANSI (a character the code page lacks is '?').
+    let data = if is_text(dwType) {
+        data.chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+            .collect()
+    } else {
+        data
+    };
+    if registry::set_value(hKey, &name, dwType, data) {
+        0
+    } else {
+        6 // ERROR_INVALID_HANDLE
+    }
 }
 
 #[win32_derive::dllexport]
@@ -670,6 +762,7 @@ pub fn RegOpenKeyExW(
 // nothing is right.
 
 /// RegCreateKeyExA: the key, created in memory if it doesn't exist (see registry::create).
+// Wine: dlls/kernelbase/registry.c RegCreateKeyExA
 #[win32_derive::dllexport]
 pub fn RegCreateKeyExA(
     ctx: &mut Context,
@@ -688,7 +781,18 @@ pub fn RegCreateKeyExA(
     } else {
         ctx.memory.read_str(lpSubKey)
     };
-    let Some((h, existed)) = registry::create(hKey, &sub) else {
+    create_key(ctx, hKey, &sub, phkResult, lpdwDisposition)
+}
+
+/// RegCreateKeyEx(A/W) once the subkey's name is read.
+fn create_key(
+    ctx: &mut Context,
+    hKey: HKEY,
+    sub: &str,
+    phkResult: u32,
+    lpdwDisposition: u32,
+) -> u32 {
+    let Some((h, existed)) = registry::create(hKey, sub) else {
         return 6; // ERROR_INVALID_HANDLE
     };
     ctx.memory.write::<u32>(phkResult, h);
@@ -715,9 +819,21 @@ pub fn RegDeleteKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32) -> u32 /* WIN
     }
 }
 
+/// RegDeleteValueA: a value of an open key goes (in memory, as the key's values are kept);
+/// a value it doesn't have is ERROR_FILE_NOT_FOUND, a key that isn't open ERROR_INVALID_HANDLE.
+// Wine: dlls/kernelbase/registry.c RegDeleteValueA
 #[win32_derive::dllexport]
-pub fn RegDeleteValueA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("advapi32!RegDeleteValueA", 0x2u32, a0, a1)
+pub fn RegDeleteValueA(ctx: &mut Context, hKey: HKEY, lpValueName: u32) -> u32 {
+    let name = if lpValueName == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lpValueName)
+    };
+    match registry::delete_value(hKey, &name) {
+        None => 6, // ERROR_INVALID_HANDLE
+        Some(true) => 0,
+        Some(false) => ERROR_FILE_NOT_FOUND,
+    }
 }
 
 #[win32_derive::dllexport]
