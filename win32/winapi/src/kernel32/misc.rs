@@ -91,10 +91,14 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
     true
 }
 
+// Wine: dlls/kernelbase/process.c SetEnvironmentVariableA (the name and value converted from
+// the ANSI code page)
 #[win32_derive::dllexport]
 pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpName.addr).to_string();
-    let value = (lpValue.addr != 0).then(|| ctx.memory.read_str(lpValue.addr).to_string());
+    // ANSI bytes decoded as the code page (issue 1129; GetEnvironmentVariableA encodes back).
+    let value =
+        (lpValue.addr != 0).then(|| super::env::from_ansi(ctx.memory.read_cstr(lpValue.addr)));
     super::env_set(&name, value);
     true
 }
@@ -572,13 +576,19 @@ pub fn lstrcatW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> 
             return None;
         }
         let units = ctx.memory.bytes.get(runtime::fold(addr) as usize..)?;
-        units.chunks_exact(2).position(|c| c == [0, 0]).map(|n| n as u32)
+        units
+            .chunks_exact(2)
+            .position(|c| c == [0, 0])
+            .map(|n| n as u32)
     };
     let Some(dst_len) = wlen(ctx, lpString1.addr) else {
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     };
-    let Some(end) = dst_len.checked_mul(2).and_then(|n| lpString1.addr.checked_add(n)) else {
+    let Some(end) = dst_len
+        .checked_mul(2)
+        .and_then(|n| lpString1.addr.checked_add(n))
+    else {
         kernel32::set_last_error(87);
         return 0;
     };

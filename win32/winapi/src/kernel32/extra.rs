@@ -1173,7 +1173,12 @@ pub fn GetPrivateProfileStringA(
     nSize: u32,
     lpFileName: u32,
 ) -> u32 {
-    let file = ctx.memory.read_str(lpFileName);
+    // A NULL file name is win.ini (Wine: dlls/kernel32/profile.c PROFILE_Open, issue 1092).
+    let file = if lpFileName == 0 {
+        "win.ini".to_string()
+    } else {
+        ctx.memory.read_str(lpFileName).to_string()
+    };
     private_profile_string(
         ctx,
         lpAppName,
@@ -1230,8 +1235,17 @@ fn private_profile_string(
         log::debug!("GetPrivateProfileString({file}, [{app}] {key}) = {v:?}");
         v
     } else {
-        // Section or key lists: none (a double-NUL-terminated empty list).
-        ctx.memory.write::<u16>(lpReturnedString, 0);
+        // Section or key lists: none, as an empty double-NUL-terminated list, cut to nSize
+        // bytes (issue 1092: nSize 1 got 2).
+        crate::faked::faked!(
+            "kernel32",
+            "GetPrivateProfileString with a NULL section or key: an empty list (Wine lists the file's sections or the section's keys)"
+        );
+        let n = nSize.min(2) as usize;
+        match crate::guest::bytes_mut(&mut ctx.memory, lpReturnedString, n) {
+            Some(b) => b.fill(0),
+            None => crate::guest::bad_pointer("GetPrivateProfileStringA", lpReturnedString),
+        }
         return 0;
     };
     // The default, one char per byte as the file is read, without trailing spaces (the first

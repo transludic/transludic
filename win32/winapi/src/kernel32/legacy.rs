@@ -14,21 +14,29 @@ use crate::Ptr;
 const LMEM_ZEROINIT: u32 = 0x40;
 const LMEM_MODIFY: u32 = 0x80;
 
-/// LocalReAlloc: LMEM_MODIFY only changes flags (of fixed memory: nothing); otherwise the block
-/// moves as HeapReAlloc's would.
+/// LocalReAlloc: LMEM_MODIFY only changes flags (of fixed memory: nothing); otherwise as
+/// GlobalReAlloc, with LMEM_MOVEABLE and LMEM_ZEROINIT passed on (so its faked mark for a
+/// non-moveable block that may move fires only then) and hMem 0 ERROR_INVALID_HANDLE (Wine:
+/// dlls/kernelbase/memory.c LocalReAlloc, issue 1133).
+// Wine: dlls/kernelbase/memory.c LocalReAlloc
 #[win32_derive::dllexport]
 pub fn LocalReAlloc(ctx: &mut Context, hMem: u32, uBytes: u32, uFlags: u32) -> u32 {
+    const LMEM_MOVEABLE: u32 = 0x2;
+    // NULL isn't a block, LMEM_MODIFY or not.
+    if hMem == 0 {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
     if uFlags & LMEM_MODIFY != 0 {
         return hMem;
     }
-    if hMem == 0 {
-        return 0;
+    let mut flags = super::GMEM::empty();
+    if uFlags & LMEM_ZEROINIT != 0 {
+        flags |= super::GMEM::ZEROINIT;
     }
-    let flags = if uFlags & LMEM_ZEROINIT != 0 {
-        super::GMEM::ZEROINIT
-    } else {
-        super::GMEM::empty()
-    };
+    if uFlags & LMEM_MOVEABLE != 0 {
+        flags |= super::GMEM::MOVEABLE;
+    }
     super::GlobalReAlloc(ctx, hMem, uBytes, flags)
 }
 

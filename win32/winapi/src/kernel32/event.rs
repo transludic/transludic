@@ -490,12 +490,18 @@ fn is_timer(o: &Object) -> bool {
     matches!(o, Object::Timer(_))
 }
 
+/// An object's name: NULL and "" are unnamed (Wine: server/object.c create_object_with_name
+/// makes an unnamed object for a zero-length name, issue 1079).
 fn name_a(ctx: &Context, name: Ptr<u8>) -> Option<String> {
-    (name.addr != 0).then(|| ctx.memory.read_str(name.addr).to_string())
+    (name.addr != 0)
+        .then(|| ctx.memory.read_str(name.addr).to_string())
+        .filter(|n| !n.is_empty())
 }
 
 fn name_w(ctx: &Context, name: Ptr<u16>) -> Option<String> {
-    (name.addr != 0).then(|| ctx.memory.read_wstr(name.addr).to_string_lossy())
+    (name.addr != 0)
+        .then(|| ctx.memory.read_wstr(name.addr).to_string_lossy())
+        .filter(|n| !n.is_empty())
 }
 
 fn new_event(manual_reset: bool, signaled: bool) -> Object {
@@ -770,7 +776,7 @@ pub fn CreateWaitableTimerA(
     bManualReset: bool,
     lpTimerName: u32,
 ) -> HANDLE {
-    let name = (lpTimerName != 0).then(|| ctx.memory.read_str(lpTimerName));
+    let name = name_a(ctx, Ptr::new(lpTimerName));
     named(name, is_timer, || {
         Object::Timer(Timer {
             manual_reset: bManualReset,
