@@ -1241,6 +1241,56 @@ fn swapchain_fits(pp: &[u32; 14]) -> bool {
     fits
 }
 
+// provenance: wine-informed dlls/wined3d/utils.c wined3d_format_convert_from_float
+/// D3DCOLOR `color` packed in `format`: (bytes per pixel, the pixel's little-endian value), for
+/// the normalised colour formats (each channel rounded to its bits, as Wine's
+/// wined3d_format_convert_from_float: c / 255 * max + 0.5); None for the others.
+pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, u64)> {
+    use format::fmt;
+    // (bytes, [(offset, bits) of red, green, blue, alpha]); bits 0: no such channel.
+    let (bytes, ch): (u32, [(u32, u32); 4]) = match format {
+        fmt::R8G8B8 => (3, [(16, 8), (8, 8), (0, 8), (0, 0)]),
+        fmt::A8R8G8B8 => (4, [(16, 8), (8, 8), (0, 8), (24, 8)]),
+        fmt::X8R8G8B8 => (4, [(16, 8), (8, 8), (0, 8), (0, 0)]),
+        fmt::R5G6B5 => (2, [(11, 5), (5, 6), (0, 5), (0, 0)]),
+        fmt::X1R5G5B5 => (2, [(10, 5), (5, 5), (0, 5), (0, 0)]),
+        fmt::A1R5G5B5 => (2, [(10, 5), (5, 5), (0, 5), (15, 1)]),
+        fmt::A4R4G4B4 => (2, [(8, 4), (4, 4), (0, 4), (12, 4)]),
+        fmt::X4R4G4B4 => (2, [(8, 4), (4, 4), (0, 4), (0, 0)]),
+        fmt::R3G3B2 => (1, [(5, 3), (2, 3), (0, 2), (0, 0)]),
+        fmt::A8 => (1, [(0, 0), (0, 0), (0, 0), (0, 8)]),
+        fmt::A8R3G3B2 => (2, [(5, 3), (2, 3), (0, 2), (8, 8)]),
+        fmt::A2B10G10R10 => (4, [(0, 10), (10, 10), (20, 10), (30, 2)]),
+        fmt::A8B8G8R8 => (4, [(0, 8), (8, 8), (16, 8), (24, 8)]),
+        fmt::X8B8G8R8 => (4, [(0, 8), (8, 8), (16, 8), (0, 0)]),
+        fmt::G16R16 => (4, [(0, 16), (16, 16), (0, 0), (0, 0)]),
+        fmt::A2R10G10B10 => (4, [(20, 10), (10, 10), (0, 10), (30, 2)]),
+        fmt::A16B16G16R16 => (8, [(0, 16), (16, 16), (32, 16), (48, 16)]),
+        // Luminance formats: wined3d stores luminance as red.
+        fmt::L8 => (1, [(0, 8), (0, 0), (0, 0), (0, 0)]),
+        fmt::A8L8 => (2, [(0, 8), (0, 0), (0, 0), (8, 8)]),
+        fmt::A4L4 => (1, [(0, 4), (0, 0), (0, 0), (4, 4)]),
+        fmt::L16 => (2, [(0, 16), (0, 0), (0, 0), (0, 0)]),
+        _ => return None,
+    };
+    // D3DCOLOR: A8R8G8B8.
+    let c = [
+        (color >> 16) & 0xff,
+        (color >> 8) & 0xff,
+        color & 0xff,
+        color >> 24,
+    ];
+    let mut v = 0u64;
+    for (&c, &(offset, bits)) in c.iter().zip(&ch) {
+        if bits != 0 {
+            let max = 1u64.checked_shl(bits).unwrap_or(0).wrapping_sub(1) as f32;
+            let q = (c as f32 / 255.0 * max + 0.5) as u64;
+            v |= q.checked_shl(offset).unwrap_or(0);
+        }
+    }
+    Some((bytes, v))
+}
+
 /// The number of levels of a full mip chain down to 1x1.
 fn full_chain(width: u32, height: u32, depth: u32) -> u32 {
     32 - width.max(height).max(depth).max(1).leading_zeros()
@@ -4498,22 +4548,50 @@ pub mod IDirect3DDevice9 {
         note("IDirect3DDevice9::ColorFill");
         let r = (rect != 0).then(|| ctx.memory.read::<[i32; 4]>(rect));
         let mut st = lock();
+        // Wine: dlls/d3d9/device.c d3d9_device_ColorFill: refused on a surface the CPU can
+        // access (not D3DPOOL_DEFAULT), a texture level that isn't a render target, and a depth
+        // stencil (issue 1049).
+        let Some(o) = st.objects.get(&surface) else {
+            return D3DERR_INVALIDCALL;
+        };
+        let texture_level = st
+            .objects
+            .get(&o.parent)
+            .is_some_and(|p| matches!(p.kind, Some(Kind::Texture | Kind::CubeTexture)));
+        if o.pool != D3DPOOL_DEFAULT
+            || o.usage & D3DUSAGE_DEPTHSTENCIL != 0
+            || (texture_level && o.usage & D3DUSAGE_RENDERTARGET == 0)
+        {
+            return D3DERR_INVALIDCALL;
+        }
         if !gl_backed(&st, surface) {
-            // A surface in guest memory: fill it there (32-bit formats).
+            // A surface in guest memory (an offscreen plain one): fill it there, the colour
+            // packed in its format.
             if let Some((data, o)) = {
                 drop(st);
                 let d = object_data(ctx, surface);
                 st = lock();
                 d
             } {
-                let (pitch, _) = image_size(o.format, o.width, o.height);
-                if format_block(o.format) == (1, 4) {
-                    let [l, t, rr, b] = r.unwrap_or([0, 0, o.width as i32, o.height as i32]);
-                    for y in t.max(0) as u32..(b.max(0) as u32).min(o.height) {
-                        for x in l.max(0) as u32..(rr.max(0) as u32).min(o.width) {
-                            ctx.memory.write::<u32>(data + y * pitch + 4 * x, color);
+                match fill_value(o.format, color) {
+                    Some((bytes, v)) => {
+                        let (pitch, _) = image_size(o.format, o.width, o.height);
+                        let le = v.to_le_bytes();
+                        let px = le.get(..bytes as usize).unwrap_or(&le);
+                        let [l, t, rr, b] = r.unwrap_or([0, 0, o.width as i32, o.height as i32]);
+                        for y in t.max(0) as u32..(b.max(0) as u32).min(o.height) {
+                            for x in l.max(0) as u32..(rr.max(0) as u32).min(o.width) {
+                                let at = data
+                                    .wrapping_add(y.wrapping_mul(pitch))
+                                    .wrapping_add(x.wrapping_mul(bytes));
+                                let _ = crate::guest::write_bytes(&mut ctx.memory, at, px);
+                            }
                         }
                     }
+                    None => crate::faked::faked!(
+                        "d3d9",
+                        "ColorFill: an offscreen surface of this format (block, float or depth) left unfilled"
+                    ),
                 }
                 if let Some(o) = st.objects.get_mut(&surface) {
                     mark_dirty(o);
@@ -8612,6 +8690,8 @@ pub mod IDirect3DQuery9 {
 
 #[cfg(test)]
 mod edge_tests;
+#[cfg(test)]
+mod edge_tests_color_fill;
 #[cfg(test)]
 mod edge_tests_ddcov;
 #[cfg(test)]
