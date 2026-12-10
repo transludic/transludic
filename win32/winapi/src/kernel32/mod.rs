@@ -86,6 +86,8 @@ pub use unimpl::*;
 #[cfg(test)]
 mod locale_tests;
 #[cfg(test)]
+mod tests_ini_mapping;
+#[cfg(test)]
 mod tests_push25;
 #[cfg(test)]
 mod tests_tlj_review;

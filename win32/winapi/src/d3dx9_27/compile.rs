@@ -43,8 +43,11 @@ pub(super) fn compile_failed(
         let msg = format!(
             "{api}: no precompiled {ext} for {key} in the shader store (theseus has no HLSL compiler)\n\0"
         );
-        let b = new_buffer(ctx, msg.as_bytes());
-        ctx.memory.write::<u32>(errors, b);
+        // No heap for the message: no message (said in the log), the E_FAIL stands.
+        match new_buffer(ctx, msg.as_bytes()) {
+            Ok(b) => ctx.memory.write::<u32>(errors, b),
+            Err(_) => log::warn!("d3dx: {api}: no heap for the error message buffer"),
+        }
     }
     E_FAIL
 }
@@ -126,7 +129,10 @@ fn compile_shader(
         "d3dx: {api} {fun} {prof} {key}: {} bytes from the store",
         blob.len()
     );
-    let buf = new_buffer(ctx, &blob);
+    let buf = match new_buffer(ctx, &blob) {
+        Ok(b) => b,
+        Err(hr) => return hr,
+    };
     let mut hr = S_OK;
     if constant_table != 0 {
         // Wine: D3DXGetShaderConstantTable of the compiled shader; on failure the shader goes.
@@ -240,7 +246,10 @@ fn preprocess(
     // Wine: libs/vkd3d vkd3d_utils_main.c D3DPreprocessVKD3D: the size counts the terminator.
     text.push(0);
     if shader != 0 {
-        let b = new_buffer(ctx, &text);
+        let b = match new_buffer(ctx, &text) {
+            Ok(b) => b,
+            Err(hr) => return hr,
+        };
         ctx.memory.write::<u32>(shader, b);
     }
     S_OK

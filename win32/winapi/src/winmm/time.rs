@@ -62,7 +62,6 @@ pub fn timeBeginPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
 }
 
 // Wine: dlls/kernel32/sync.c timeEndPeriod
-// Wine: dlls/kernel32/sync.c timeEndPeriod
 #[win32_derive::dllexport]
 pub fn timeEndPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
     time_period(uPeriod)
@@ -289,6 +288,27 @@ pub fn thread_exiting(thread_id: u32) {
     let _ = RUNNING.compare_exchange(thread_id.max(1), 0, Ordering::AcqRel, Ordering::Relaxed);
 }
 
+/// What a tick does, by the timer's TIME_CALLBACK_EVENT_* bits.
+#[derive(Debug, PartialEq, Eq)]
+enum TickAction {
+    Call,
+    SetEvent,
+    PulseEvent,
+    Nothing,
+}
+
+// Wine: dlls/winmm/time.c TIME_MMSysTimeCallback (switch on wFlags & (EVENT_SET|EVENT_PULSE):
+// EVENT_SET, EVENT_PULSE, TIME_CALLBACK_FUNCTION (0); 0x30 matches no case)
+// provenance: wine-informed dlls/winmm/time.c TIME_MMSysTimeCallback
+fn tick_action(event: u32) -> TickAction {
+    match event & 0x30 {
+        0 => TickAction::Call,
+        0x10 => TickAction::SetEvent,
+        0x20 => TickAction::PulseEvent,
+        _ => TickAction::Nothing,
+    }
+}
+
 /// False if the timers couldn't be run here (see run_timers).
 fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
     if in_timer() {
@@ -308,6 +328,13 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
         for t in state.timers.iter_mut().filter(|t| pick(t)) {
             due.push(t.id);
             if !t.periodic {
+                continue;
+            }
+            // Run before it was due (the mixer's audio pass): the next tick is a period from
+            // now. Advancing `next` by a period on every early run put it ever further ahead,
+            // and the program's timer stalled once the mixer stopped calling (issue 0940).
+            if (now.wrapping_sub(t.next) as i32) < 0 {
+                t.next = now.wrapping_add(t.period);
                 continue;
             }
             // Ticks missed while the program was busy are dropped, not run in a burst; those
@@ -350,14 +377,23 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
             call
         };
         RUNS.fetch_add(1, Ordering::Relaxed);
-        match event {
-            0x10 => {
+        match tick_action(event) {
+            TickAction::SetEvent => {
                 crate::kernel32::SetEvent(ctx, crate::HANDLE::from_raw(callback));
             }
-            0x20 => {
+            TickAction::PulseEvent => {
                 crate::kernel32::PulseEvent(ctx, crate::HANDLE::from_raw(callback));
             }
-            _ => {
+            TickAction::Nothing => {
+                // Both TIME_CALLBACK_EVENT_SET and _PULSE: no case of Wine's switch matches,
+                // so nothing fires (lpTimeProc is a handle, never code). Issue 0939.
+                crate::faked::faked!(
+                    kind: "flag",
+                    "winmm",
+                    "timeSetEvent with TIME_CALLBACK_EVENT_SET|EVENT_PULSE: the tick does nothing (as Wine)"
+                );
+            }
+            TickAction::Call => {
                 // The callback is called from inside some API call: keep that caller's registers.
                 let (regs, flags) = (ctx.cpu.regs.clone(), ctx.cpu.flags);
                 CURRENT.set(Some(id));
@@ -595,3 +631,7 @@ mod tests {
         ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
     }
 }
+
+#[cfg(test)]
+#[path = "timer_fix_tests.rs"]
+mod timer_fix_tests;
