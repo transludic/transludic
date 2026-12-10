@@ -274,10 +274,22 @@ pub fn GetFullPathNameW(
     get_full_path_name(ctx, &name, nBufferLength, lpBuffer, lpFilePart, true)
 }
 
-/// The drive a root path names (null: the current drive, C:): the CD-ROM (file::cdrom) or not.
+/// The drive a root path names (null: the current directory's): the CD-ROM (file::cdrom) or not.
 fn is_cdrom(root: Option<String>) -> bool {
-    let letter = root.as_deref().and_then(super::file::drive_letter);
+    let Some(root) = root else {
+        return current_dir_on_cdrom();
+    };
+    let letter = super::file::drive_letter(&root);
     super::file::cdrom().is_some_and(|cd| letter == Some(cd.letter))
+}
+
+/// Whether the current directory is on the CD-ROM. (Its root is a directory of C:, so the
+/// current directory reads as a C: path there: compared as host paths.)
+fn current_dir_on_cdrom() -> bool {
+    let cur = super::resolve_real(&super::file::current_dir_win());
+    super::file::cdrom().is_some_and(|cd| {
+        cur.starts_with(super::resolve_real(&format!("{}:\\", cd.letter as char)))
+    })
 }
 
 /// GetDriveType. Wine: dlls/kernelbase/volume.c GetDriveTypeW opens the root as a directory
@@ -292,13 +304,11 @@ fn drive_type(root: Option<String>) -> u32 {
     const DRIVE_CDROM: u32 = 5;
     // NULL: the current directory's drive (a current directory on the CD-ROM is a CD-ROM).
     let Some(root) = root else {
-        // (The CD-ROM's root is a directory of C:, so the current directory reads as a C:
-        // path there: compared as host paths.)
-        let cur = super::resolve_real(&super::file::current_dir_win());
-        let on_cd = super::file::cdrom().is_some_and(|cd| {
-            cur.starts_with(super::resolve_real(&format!("{}:\\", cd.letter as char)))
-        });
-        return if on_cd { DRIVE_CDROM } else { DRIVE_FIXED };
+        return if current_dir_on_cdrom() {
+            DRIVE_CDROM
+        } else {
+            DRIVE_FIXED
+        };
     };
     let root = strip_device_prefix(&root).to_string();
     if root.is_empty() {

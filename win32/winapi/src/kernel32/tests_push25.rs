@@ -2105,6 +2105,22 @@ fn push_get_proc_address_miss_is_a_faked_site() {
                 .collect();
             assert_eq!(hits.len(), 1, "{hits:?}");
             assert_eq!(hits[0].3, 1, "a name probed again adds no hit");
+            // The same name missing in another module is a site of its own.
+            lock()
+                .dlls
+                .register_export("user32.dll", "MessageBoxA", 0x0100_0020);
+            put_a(&mut ctx, 0x2_0200, b"user32.dll\0");
+            let h2 = LoadLibraryA(&mut ctx, Ptr::new(0x2_0200));
+            assert_ne!(h2, 0);
+            assert_eq!(GetProcAddress(&mut ctx, h2, Ptr::new(0x2_0100)), 0);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(kind, _, what, _)| *kind == "missing-export"
+                        && what.contains("GetProcAddress(user32, NoSuchExportForTest)")),
+                "{:?}",
+                crate::faked::snapshot()
+            );
         },
     );
 }

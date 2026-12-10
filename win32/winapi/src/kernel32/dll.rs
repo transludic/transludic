@@ -485,7 +485,7 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
             // NULL and go on), made once per name per process, so a name probed every frame
             // makes one site and one telemetry report.
             Some(module) => {
-                if first_miss(&name) {
+                if first_miss(module, &name) {
                     crate::faked::hit_dyn(
                         "missing-export",
                         "kernel32",
@@ -733,11 +733,25 @@ mod trim_tests {
     }
 }
 
-/// True the first time `name` misses in a builtin module (GetProcAddress), false after.
-fn first_miss(name: &str) -> bool {
-    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+/// The most module/name misses reported (an ordinal scan probes tens of thousands of names:
+/// each would leak a site and a telemetry report).
+const MISS_SITES: usize = 512;
+
+/// True the first time `name` misses in builtin `module` (GetProcAddress), false after, and
+/// false once MISS_SITES pairs were reported (that cap itself logged once).
+fn first_miss(module: &str, name: &str) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, String)>>> =
         std::sync::Mutex::new(None);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    seen.get_or_insert_with(Default::default)
-        .insert(name.to_string())
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.iter().any(|(m, n)| m == module && n == name) {
+        return false;
+    }
+    if seen.len() >= MISS_SITES {
+        warn_once(format!(
+            "GetProcAddress: more than {MISS_SITES} builtin exports missing; no more sites"
+        ));
+        return false;
+    }
+    seen.insert((module.to_string(), name.to_string()))
 }

@@ -64,8 +64,10 @@ fn console() -> std::sync::MutexGuard<'static, Option<Console>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// What a handle is to the console: its screen buffer (standard output or error), its input
-/// (standard input), or neither.
+/// What a handle is to the console: its screen buffer (the standard output or error handle it
+/// starts with, which CreateFile("CONOUT$") also returns), its input, or neither. Only the
+/// console's own handles count: a file installed with SetStdHandle isn't a console (the MS CRT
+/// tells a console from a file by GetConsoleMode on the standard handle).
 #[derive(PartialEq)]
 enum Kind {
     Output,
@@ -73,20 +75,13 @@ enum Kind {
     None,
 }
 
-fn kind(ctx: &mut Context, h: u32) -> Kind {
-    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
-    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
-    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+fn kind(h: u32) -> Kind {
     let [input, output, error] = super::file::CONSOLE_HANDLES;
     if h == 0 {
         Kind::None
-    } else if h == output
-        || h == error
-        || h == super::GetStdHandle(ctx, STD_OUTPUT_HANDLE)
-        || h == super::GetStdHandle(ctx, STD_ERROR_HANDLE)
-    {
+    } else if h == output || h == error {
         Kind::Output
-    } else if h == input || h == super::GetStdHandle(ctx, STD_INPUT_HANDLE) {
+    } else if h == input {
         Kind::Input
     } else {
         Kind::None
@@ -97,12 +92,12 @@ fn kind(ctx: &mut Context, h: u32) -> Kind {
 /// console_ioctl on a handle that isn't a console's, or of the other kind: conhost refuses the
 /// ioctl, STATUS_INVALID_HANDLE).
 fn with_console<T>(
-    ctx: &mut Context,
+    _ctx: &mut Context,
     h: u32,
     want: Kind,
     f: impl FnOnce(&mut Console) -> Result<T, u32>,
 ) -> Option<T> {
-    let k = kind(ctx, h);
+    let k = kind(h);
     let mut guard = console();
     let result = match guard.as_mut() {
         Some(c) if k == want => f(c),
@@ -467,7 +462,10 @@ pub fn WriteConsoleOutputCharacterA(
         super::set_last_error(ERROR_INVALID_ACCESS);
         return false;
     }
-    let text = match usize::try_from(nLength).ok().and_then(|n| crate::guest::bytes(&ctx.memory, lpCharacter, n)) {
+    let text = match usize::try_from(nLength)
+        .ok()
+        .and_then(|n| crate::guest::bytes(&ctx.memory, lpCharacter, n))
+    {
         Some(b) => b.to_vec(),
         None if nLength == 0 => Vec::new(),
         None => {
@@ -495,7 +493,10 @@ pub fn WriteConsoleOutputCharacterA(
                 *cell = b;
             }
         }
-        log::debug!("console: write {:?} at ({x}, {y})", String::from_utf8_lossy(text.get(..n).unwrap_or(&[])));
+        log::debug!(
+            "console: write {:?} at ({x}, {y})",
+            String::from_utf8_lossy(text.get(..n).unwrap_or(&[]))
+        );
         Ok(n as u32)
     }) else {
         return false;
@@ -530,10 +531,17 @@ pub fn WriteConsoleW(
         super::set_last_error(998); // ERROR_NOACCESS
         return false;
     };
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap_or([0, 0]))).collect();
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes(c.try_into().unwrap_or([0, 0])))
+        .collect();
     log::info!("console: {}", String::from_utf16_lossy(&units).trim_end());
     if lpNumberOfCharsWritten != 0 {
-        crate::guest::write_bytes(&mut ctx.memory, lpNumberOfCharsWritten, &nNumberOfCharsToWrite.to_le_bytes());
+        crate::guest::write_bytes(
+            &mut ctx.memory,
+            lpNumberOfCharsWritten,
+            &nNumberOfCharsToWrite.to_le_bytes(),
+        );
     }
     true
 }
@@ -550,7 +558,10 @@ pub fn ReadConsoleW(
     lpNumberOfCharsRead: u32,
     _pInputControl: u32,
 ) -> bool {
-    crate::faked::faked!("kernel32", "ReadConsoleW: no console input (ERROR_INVALID_HANDLE)");
+    crate::faked::faked!(
+        "kernel32",
+        "ReadConsoleW: no console input (ERROR_INVALID_HANDLE)"
+    );
     if lpNumberOfCharsRead != 0 {
         crate::guest::write_bytes(&mut ctx.memory, lpNumberOfCharsRead, &0u32.to_le_bytes());
     }
@@ -569,7 +580,10 @@ pub fn ReadConsoleInputW(
     _nLength: u32,
     lpNumberOfEventsRead: u32,
 ) -> bool {
-    crate::faked::faked!("kernel32", "ReadConsoleInputW: no console input (ERROR_INVALID_HANDLE)");
+    crate::faked::faked!(
+        "kernel32",
+        "ReadConsoleInputW: no console input (ERROR_INVALID_HANDLE)"
+    );
     if lpNumberOfEventsRead != 0 {
         crate::guest::write_bytes(&mut ctx.memory, lpNumberOfEventsRead, &0u32.to_le_bytes());
     }

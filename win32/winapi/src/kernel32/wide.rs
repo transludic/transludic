@@ -94,14 +94,25 @@ pub(super) fn file_attributes(name: &str) -> u32 {
     }
 }
 
-/// Files the program made read-only (SetFileAttributes, _lcreat): Wine keeps the attribute in
-/// the file's Unix permissions; winapi keeps it for this run only (counted as faked). DeleteFile
-/// refuses such a file, as Wine does; other writes to it aren't refused.
+/// Files the program made read-only (SetFileAttributes, CreateFile/_lcreat with
+/// FILE_ATTRIBUTE_READONLY, CopyFile of a read-only file): Wine keeps the attribute in the
+/// file's Unix permissions; winapi keeps it for this run only (counted as faked). A mark goes
+/// with its file through MoveFile, msvcrt's rename and a directory's move, and goes away when
+/// the file is deleted (DeleteFile, msvcrt's remove/_unlink) or is found gone.
 static READ_ONLY: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn read_only_marks() -> std::sync::MutexGuard<'static, Vec<std::path::PathBuf>> {
+    READ_ONLY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether any file is marked read-only (callers skip their checks while none is).
+pub(crate) fn any_read_only() -> bool {
+    !read_only_marks().is_empty()
+}
 
 /// Mark `path` read-only or not (see READ_ONLY).
 pub(super) fn set_read_only(path: &std::path::Path, on: bool) {
-    let mut ro = READ_ONLY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ro = read_only_marks();
     ro.retain(|p| p != path);
     if on {
         ro.push(path.to_path_buf());
@@ -113,11 +124,26 @@ pub(super) fn set_read_only(path: &std::path::Path, on: bool) {
     }
 }
 
+/// The marks of `src` and of everything under it (a directory's files) move to `dst`.
+pub(crate) fn rename_read_only(src: &std::path::Path, dst: &std::path::Path) {
+    let mut ro = read_only_marks();
+    for p in ro.iter_mut() {
+        if let Ok(rest) = p.strip_prefix(src) {
+            *p = if rest.as_os_str().is_empty() {
+                dst.to_path_buf()
+            } else {
+                dst.join(rest)
+            };
+        }
+    }
+}
+
 /// DeleteFile of `path`: ERROR_ACCESS_DENIED for a read-only file (Wine: the server refuses
 /// to unlink a file whose Unix mode has no write bit, STATUS_CANNOT_DELETE; kernel32 tests
-/// file.c 342-348), else the host's answer; a deleted file is no longer read-only.
-pub(super) fn delete_file(path: &std::path::Path) -> std::io::Result<()> {
-    if read_only_attr(path) != 0 && host::fs::exists(path) {
+/// file.c 342-348), else the host's answer; a deleted file is no longer read-only. msvcrt's
+/// remove and _unlink delete through it (Wine: dlls/msvcrt/file.c _wunlink calls DeleteFileW).
+pub(crate) fn delete_file(path: &std::path::Path) -> std::io::Result<()> {
+    if read_only_attr(path) != 0 {
         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
     }
     host::fs::remove_file(path)?;
@@ -125,11 +151,17 @@ pub(super) fn delete_file(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// FILE_ATTRIBUTE_READONLY if `path` is marked and still exists (a mark whose file is gone,
+/// deleted outside these functions, is dropped).
 pub(super) fn read_only_attr(path: &std::path::Path) -> u32 {
-    let ro = READ_ONLY.lock().unwrap_or_else(|e| e.into_inner());
-    if ro.iter().any(|p| p == path) {
+    let mut ro = read_only_marks();
+    let Some(i) = ro.iter().position(|p| p == path) else {
+        return 0;
+    };
+    if host::fs::exists(path) {
         FILE_ATTRIBUTE_READONLY
     } else {
+        ro.swap_remove(i);
         0
     }
 }
@@ -536,10 +568,8 @@ fn move_file(from: &str, to: &str, replace: bool) -> bool {
     let ok = ok_or_error(host::fs::rename(&src, &dst), "MoveFile", from);
     if ok {
         super::ftime::renamed(&src, &dst);
-        // The read-only mark goes with the file (see READ_ONLY).
-        let ro = read_only_attr(&src) != 0;
-        set_read_only(&src, false);
-        set_read_only(&dst, ro);
+        // The read-only marks go with the file, or with a directory's files (see READ_ONLY).
+        rename_read_only(&src, &dst);
         super::change::notify(&src, kind);
         super::change::notify(&dst, kind);
     }
@@ -672,8 +702,15 @@ fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
         set_last_error(32); // ERROR_SHARING_VIOLATION
         return false;
     }
+    // Wine's copy_file creates the destination with GENERIC_WRITE (CREATE_ALWAYS): a
+    // read-only one refuses it, ERROR_ACCESS_DENIED; the copy gets the source's attributes.
+    if read_only_attr(&dst) != 0 {
+        set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
     let ok = ok_or_error(host::fs::copy(&src, &dst), what, from);
     if ok {
+        set_read_only(&dst, read_only_attr(&src) != 0);
         // Wine: copy_file gives the destination the source's FileBasicInformation (its times).
         let t = super::ftime::get(&src);
         super::ftime::set(&dst, t.map(Some));
