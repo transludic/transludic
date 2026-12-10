@@ -364,7 +364,7 @@ mod tests {
         m
     }
 
-    // provenance: wine-data dlls/kernel32/tests/heap.c (LGPL-2.1-or-later)
+    // provenance: wine-data dlls/kernel32/tests/heap.c
     /// GlobalAlloc as Wine's kernelbase/memory.c: HeapAlloc on the process heap, so a size it
     /// can't give is NULL with ERROR_NOT_ENOUGH_MEMORY (kernel32/tests/heap.c checks that error
     /// for HeapAlloc's and GlobalAlloc's failures; it panicked); a fixed 0-byte block is 1

@@ -1129,7 +1129,7 @@ fn failed_set_clip_list_leaves_none() {
     );
 }
 
-// provenance: wine-data dlls/ddraw/tests/ddraw2.c create_device (LGPL-2.1-or-later)
+// provenance: wine-data dlls/ddraw/tests/ddraw2.c create_device
 /// A Z buffer attaches to a 3D device surface through IDirectDrawSurface (ported from Wine's
 /// dlls/ddraw/tests/ddraw2.c create_device: "Failed to attach depth buffer"), as
 /// ddraw_surface4_AddAttachedSurface's PRIMARYSURFACE|3DDEVICE + ZBUFFER arm allows; an
@@ -1361,7 +1361,7 @@ fn explicit_flip_chain_as_wine() {
     );
 }
 
-// provenance: wine-data dlls/ddraw/tests/ddraw1.c test_surface_attachment (LGPL-2.1-or-later)
+// provenance: wine-data dlls/ddraw/tests/ddraw1.c test_surface_attachment
 /// Wine's ddraw1.c test_surface_attachment, the flip-chain part (lines 6365-6495): explicit
 /// back buffers added to and deleted from a COMPLEX|FLIP primary's chain, with the caps and
 /// back buffer counts Wine expects (issue 617).
