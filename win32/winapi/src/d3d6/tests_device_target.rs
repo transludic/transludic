@@ -1,8 +1,9 @@
 //! Direct3D 6 device and primary details the review of main found (ddtlj): a lone primary has
 //! no DDSCAPS_FRONTBUFFER; the device holds a reference on its render target; GetRenderTarget
 //! refuses a NULL out; a Z buffer of another size can't be attached.
-// Expected values: Wine's dlls/ddraw (ddraw.c ddraw_surface_create, device.c) and its
-// tests/ddraw4.c test_surface_attachment (todo_wine rows: Windows' answer).
+// Expected values: Wine's tests/ddraw4.c test_primary_caps and test_surface_attachment
+// (todo_wine rows: Windows' answer); the device's reference on its target from Wine's
+// dlls/ddraw/device.c (d3d_device_init, d3d_device_set_render_target), which no test row checks.
 
 use super::*;
 use crate::test_util::{context, in_own_process};
@@ -31,7 +32,9 @@ fn setup() -> Context {
 
 const CAPS_WH: u32 = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
 
-/// Wine's ddraw_surface_create: DDSCAPS_FRONTBUFFER only with DDSCAPS_FLIP.
+/// Wine's tests/ddraw4.c test_primary_caps, its DD_OK rows: a lone primary is
+/// VISIBLE|PRIMARYSURFACE (no DDSCAPS_FRONTBUFFER); a flipping one with a back buffer adds
+/// FRONTBUFFER|FLIP|COMPLEX. Compared without the placement bits, as its check is.
 #[test]
 fn lone_primary_has_no_frontbuffer() {
     in_own_process(
@@ -39,10 +42,29 @@ fn lone_primary_has_no_frontbuffer() {
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
+            let placement = DDSCAPS_LOCALVIDMEM | DDSCAPS_VIDEOMEMORY | DDSCAPS_SYSTEMMEMORY;
+            let caps = |s: u32| surf(s).map_or(0, |s| s.caps) & !placement;
             let p = surface(ctx, DDSD_CAPS, DDSCAPS_PRIMARYSURFACE, 0, 0, 0);
-            let caps = surf(p).map_or(0, |s| s.caps);
-            assert_eq!(caps & DDSCAPS_FRONTBUFFER, 0, "caps {caps:#x}");
-            assert_ne!(caps & DDSCAPS_PRIMARYSURFACE, 0);
+            assert_eq!(caps(p), DDSCAPS_VISIBLE | DDSCAPS_PRIMARYSURFACE);
+            while lock().surfaces.contains_key(&p) {
+                surface_release(ctx, p);
+            }
+            let p = surface(
+                ctx,
+                DDSD_CAPS | DDSD_BACKBUFFERCOUNT,
+                DDSCAPS_PRIMARYSURFACE | DDSCAPS_COMPLEX | DDSCAPS_FLIP,
+                0,
+                0,
+                1,
+            );
+            assert_eq!(
+                caps(p),
+                DDSCAPS_VISIBLE
+                    | DDSCAPS_PRIMARYSURFACE
+                    | DDSCAPS_FRONTBUFFER
+                    | DDSCAPS_FLIP
+                    | DDSCAPS_COMPLEX
+            );
         },
     );
 }

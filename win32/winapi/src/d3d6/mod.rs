@@ -39,6 +39,8 @@ mod ddraw;
 mod edge_tests;
 #[cfg(test)]
 mod tests_device_target;
+#[cfg(test)]
+mod tests_flip_attach;
 
 pub use d3d::*;
 pub use ddraw::*;
@@ -91,6 +93,7 @@ pub const DDSCAPS_COMPLEX: u32 = 8;
 pub const DDSCAPS_FLIP: u32 = 0x10;
 pub const DDSCAPS_FRONTBUFFER: u32 = 0x20;
 pub const DDSCAPS_OFFSCREENPLAIN: u32 = 0x40;
+pub const DDSCAPS_OVERLAY: u32 = 0x80;
 pub const DDSCAPS_PRIMARYSURFACE: u32 = 0x200;
 pub const DDSCAPS_SYSTEMMEMORY: u32 = 0x800;
 pub const DDSCAPS_TEXTURE: u32 = 0x1000;
@@ -170,6 +173,12 @@ pub struct Surf {
     /// The interfaces it was handed out as (IFACE_V1, IFACE_V4): this one object serves both,
     /// and their GetCaps differ in size (see IDirectDrawSurface4::GetCaps).
     pub ifaces: u8,
+    /// Created by IDirectDraw::CreateSurface (Wine: ddraw_surface's version 1): such a surface
+    /// attached by AddAttachedSurface joins a flip chain (surface_attachable_for_flip).
+    pub created_v1: bool,
+    /// In a flip chain built by AddAttachedSurface: its caps before (without
+    /// DDSCAPS_FRONTBUFFER), given back on detach (Wine: attach_saved_caps).
+    pub flip_saved: Option<u32>,
 }
 
 /// Surf::ifaces: handed out as an IDirectDrawSurface (DDSCAPS, 4 bytes).

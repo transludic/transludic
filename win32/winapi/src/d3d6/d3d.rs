@@ -567,6 +567,13 @@ pub mod IDirect3D3 {
         let dev = {
             let have = lock().device;
             if have != 0 {
+                // Wine makes a new device each time, holding its own target; ours is one
+                // device, whose target (and the reference on it) moves to this surface.
+                crate::faked::faked!(
+                    kind: "differs",
+                    "d3d6",
+                    "IDirect3D3::CreateDevice again: the one device is handed out again, its render target reference moved to the new surface"
+                );
                 obj_addref(have);
                 have
             } else {
@@ -585,7 +592,7 @@ pub mod IDirect3D3 {
             st.device = dev;
         }
         // Wine: dlls/ddraw/device.c d3d_device_init: the device holds a reference on its target.
-        set_device_target(ctx, surface);
+        set_device_target(ctx, target);
         {
             let mut st = lock();
             st.map_blend = None;
@@ -896,7 +903,7 @@ pub mod IDirect3DDevice3 {
             st.render_targets[0] = s.obj;
             st.depth_stencil = z;
         }
-        set_device_target(ctx, surface);
+        set_device_target(ctx, target);
         DD_OK
     }
 
