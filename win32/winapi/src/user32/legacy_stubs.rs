@@ -46,11 +46,6 @@ pub fn GetDCEx(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn GetMenuCheckMarkDimensions(_ctx: &mut Context) -> u32 {
-    crate::unimplemented_call!("user32!GetMenuCheckMarkDimensions", 0x000d000du32)
-}
-
-#[win32_derive::dllexport]
 pub fn GetNextDlgTabItem(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("user32!GetNextDlgTabItem", 0x0u32, a0, a1, a2)
 }
