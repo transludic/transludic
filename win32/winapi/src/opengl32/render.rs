@@ -13,6 +13,9 @@ pub use glow::Context as Gl;
 use glow::{Buffer, Framebuffer, HasContext, Renderbuffer, Texture, UniformLocation};
 use std::collections::HashMap;
 
+/// A share group's textures: guest name -> GL texture and the highest mip level uploaded.
+pub type Textures = HashMap<u32, (Texture, i32)>;
+
 /// Position (x, y, z, w), texture coordinates, color.
 pub type Vertex = [f32; 10];
 
@@ -123,7 +126,7 @@ pub struct Renderer {
     u_alpha_ref: Option<UniformLocation>,
     u_fog: Option<UniformLocation>,
     /// Guest texture name -> GL texture, and the highest mip level uploaded.
-    textures: HashMap<u32, (Texture, i32)>,
+    textures: Textures,
     /// The program's size: its window's, which its viewports and scissor boxes are in.
     pub width: u32,
     pub height: u32,
@@ -417,6 +420,26 @@ impl Renderer {
         };
         self.bind(name);
         unsafe { self.gl.tex_parameter_i32(glow::TEXTURE_2D, pname, value) };
+    }
+
+    /// Exchange the current share group's textures with `t` (contexts.rs): what is bound and
+    /// what the last draw set are forgotten, so the next draw sets them again.
+    pub fn swap_textures(&mut self, t: &mut Textures) {
+        std::mem::swap(&mut self.textures, t);
+        self.bound = None;
+        self.last = None;
+        unsafe { self.gl.bind_texture(glow::TEXTURE_2D, None) };
+    }
+
+    /// Delete a share group's textures (its last context was deleted).
+    pub fn delete_textures(&mut self, t: Textures) {
+        for (tex, _) in t.into_values() {
+            unsafe { self.gl.delete_texture(tex) };
+            if self.bound == Some(tex) {
+                self.bound = None;
+            }
+        }
+        self.last = None;
     }
 
     pub fn delete_texture(&mut self, name: u32) {

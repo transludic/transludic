@@ -418,6 +418,45 @@ fn position_pump_due(now: u32) -> bool {
     PUMPED_MS.swap(now, std::sync::atomic::Ordering::Relaxed) != now
 }
 
+// provenance: wine-informed dlls/dsound/buffer.c IDirectSoundNotifyImpl_SetNotificationPositions
+/// IDirectSoundNotify::SetNotificationPositions for `buffer`: the positions replace any set
+/// before, sorted with DSBPN_OFFSETSTOP ones first, then by offset; none clears them. False if
+/// `buffer` is gone.
+// Wine: dlls/dsound/buffer.c IDirectSoundNotifyImpl_SetNotificationPositions (a copy, qsort
+// with notify_compar); offsets aren't checked, nor whether the buffer plays
+pub(crate) fn set_notifies(buffer: u32, mut positions: Vec<(u32, u32)>) -> bool {
+    positions.sort_by_key(|&(o, _)| (o != DSBPN_OFFSETSTOP, o));
+    let mut state = lock();
+    let Some(b) = state.buffers.get_mut(&buffer) else {
+        return false;
+    };
+    b.notifies = positions;
+    true
+}
+
+/// IDirectSoundNotify's offset that means "when the buffer stops".
+pub(crate) const DSBPN_OFFSETSTOP: u32 = u32::MAX;
+
+// provenance: wine-informed dlls/dsound/mixer.c DSOUND_CheckEvent
+/// The events of `notifies` (as SetNotificationPositions sorted them) whose offsets a mix of `len`
+/// bytes from byte `pos` passed, in a `buflen`-byte buffer: [pos, pos + len), wrapping round.
+// Wine: dlls/dsound/mixer.c DSOUND_CheckEvent (offsets >= playpos and < playpos + len; past the
+// end, those below (playpos + len) % buflen too), called by DSOUND_MixInBuffer with the mix
+// position before and after
+fn notify_crossed(notifies: &[(u32, u32)], pos: u32, len: u32, buflen: u32) -> Vec<u32> {
+    let end = u64::from(pos).saturating_add(u64::from(len));
+    let wrapped = end.saturating_sub(u64::from(buflen));
+    notifies
+        .iter()
+        .filter(|&&(o, _)| o != DSBPN_OFFSETSTOP)
+        .filter(|&&(o, _)| {
+            let o = u64::from(o);
+            (o >= u64::from(pos) && o < end) || o < wrapped
+        })
+        .map(|&(_, e)| e)
+        .collect()
+}
+
 fn tracing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| host::env_var("THESEUS_DSOUND_TRACE").as_deref() == Some("1"))
@@ -460,6 +499,9 @@ struct Buffer {
     /// A CTRL3D buffer's 3D parameters, and the amplitudes they give it (see `gains_3d`).
     ds3d: Option<Box<Buffer3d>>,
     gains3d: Option<(f32, f32)>,
+    /// IDirectSoundNotify's positions: (offset, event), DSBPN_OFFSETSTOP ones first, then by
+    /// offset (SetNotificationPositions).
+    notifies: Vec<(u32, u32)>,
 }
 
 impl Buffer {
@@ -608,6 +650,7 @@ impl Buffer {
         scratch: &mut [Vec<f32>; 2],
     ) {
         let before = self.mixed;
+        let from_frame = self.cursor.floor();
         if tracing() {
             // This buffer's own contribution: mixed into a scratch copy first.
             let mut own = vec![(0f32, 0f32); out.len()];
@@ -626,6 +669,16 @@ impl Buffer {
             self.mix_frames(mem, out, filter, scratch);
         }
         self.ahead = (self.ahead - (self.mixed - before)).max(0.0);
+        if self.caps_flags.contains(DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY) && !self.notifies.is_empty()
+        {
+            let fb = f64::from(self.format.frame_bytes());
+            let size = f64::from(self.size);
+            let pos = (from_frame * fb).rem_euclid(size.max(1.0));
+            let len = ((self.mixed - before).max(0.0) * fb).min(size);
+            for event in notify_crossed(&self.notifies, pos as u32, len as u32, self.size) {
+                crate::kernel32::signal_event(crate::HANDLE::from_raw(event));
+            }
+        }
     }
 
     fn mix_frames(
@@ -1407,6 +1460,12 @@ fn capture_create(ctx: &mut Context, lpGuid: u32, pp: u32, pUnkOuter: u32) -> u3
         "dsound",
         "no capture device: DirectSoundCaptureCreate fails"
     );
+    capture_device_error(ctx, lpGuid)
+}
+
+/// What initializing a capture object on device `lpGuid` answers with no capture device: the
+/// default devices DSERR_NODRIVER, any other GUID DSERR_INVALIDPARAM.
+pub(crate) fn capture_device_error(ctx: &Context, lpGuid: u32) -> u32 {
     let default = if lpGuid == 0 {
         true
     } else {
@@ -1713,6 +1772,7 @@ pub mod IDirectSound {
                     .contains(DSBCAPS_FLAGS::CTRL3D)
                     .then(Default::default),
                 gains3d: None,
+                notifies: Vec::new(),
             },
         );
         if desc.dwFlags.contains(DSBCAPS_FLAGS::CTRL3D) {
@@ -1827,6 +1887,7 @@ pub mod IDirectSound {
             created_ms: vclock_ms(),
             ds3d: original.ds3d.clone(),
             gains3d: original.gains3d,
+            notifies: Vec::new(),
         };
         state.buffers.insert(addr, duplicate);
         drop(state);
@@ -1951,6 +2012,23 @@ pub mod IDirectSoundBuffer {
                     ))
                 .then(|| crate::dsound8::IDirectSound3DBuffer::of_buffer(ctx, this))
             }
+            // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface
+            // Wine: buffer.c:909-917: a CTRLPOSITIONNOTIFY buffer's IDirectSoundNotify (one
+            // interface, AddRef'd); without the flag E_NOINTERFACE, Wine's answer (not a fake).
+            Some("IID_IDirectSoundNotify") => {
+                let notify = lock().buffers.get(&this).is_some_and(|b| {
+                    !b.primary && b.caps_flags.contains(DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY)
+                });
+                if !notify {
+                    ctx.memory.write::<u32>(ppv, 0);
+                    return 0x8000_4002; // E_NOINTERFACE
+                }
+                dsound8_has(
+                    unsafe { *std::ptr::addr_of!(crate::dsound8::IDirectSoundNotify::VTABLE) },
+                    crate::dsound8::IDirectSoundNotify::EXPORTS,
+                )
+                .then(|| crate::dsound8::IDirectSoundNotify::of_buffer(ctx, this))
+            }
             Some("IID_IDirectSound3DListener") => {
                 let primary = lock().buffers.get(&this).is_some_and(|b| b.primary);
                 (primary
@@ -1999,6 +2077,7 @@ pub mod IDirectSoundBuffer {
             if buffer.refs > 0
                 || buffer.primary
                 || crate::dsound8::IDirectSound3DBuffer::holds(this)
+                || crate::dsound8::IDirectSoundNotify::holds(this)
             {
                 return buffer.refs;
             }
@@ -2011,6 +2090,7 @@ pub mod IDirectSoundBuffer {
     /// The last of `this`'s interfaces is released: it goes, with its 3D interface.
     fn destroy(ctx: &mut Context, state: &mut State, this: u32) {
         crate::dsound8::IDirectSound3DBuffer::forget(this);
+        crate::dsound8::IDirectSoundNotify::forget(this);
         if let Some(buffer) = state.buffers.remove(&this) {
             if crate::bot::on() {
                 let mut released = RELEASED
@@ -2054,6 +2134,8 @@ pub mod IDirectSoundBuffer {
             .buffers
             .get(&this)
             .is_some_and(|b| b.refs == 0 && !b.primary)
+            && !crate::dsound8::IDirectSound3DBuffer::holds(this)
+            && !crate::dsound8::IDirectSoundNotify::holds(this)
         {
             destroy(ctx, &mut state, this);
         }
@@ -2456,8 +2538,26 @@ pub mod IDirectSoundBuffer {
             return DSERR_INVALIDPARAM;
         };
         // Stop leaves the cursor alone; a later Play resumes from here.
+        let was_playing = buffer.playing;
         buffer.playing = false;
         buffer.trace.stops += 1;
+        // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_Stop
+        // Wine: buffer.c IDirectSoundBufferImpl_Stop -> DSOUND_CheckEvent(This, 0, 0): a buffer
+        // that was playing signals its DSBPN_OFFSETSTOP events.
+        let stops: Vec<u32> = if was_playing {
+            buffer
+                .notifies
+                .iter()
+                .filter(|&&(o, _)| o == DSBPN_OFFSETSTOP)
+                .map(|&(_, e)| e)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        drop(state);
+        for event in stops {
+            crate::kernel32::signal_event(crate::HANDLE::from_raw(event));
+        }
         DS_OK
     }
 
@@ -2883,6 +2983,7 @@ mod tests {
             created_ms: 0,
             ds3d: None,
             gains3d: None,
+            notifies: Vec::new(),
         }
     }
 
@@ -3075,6 +3176,26 @@ mod tests {
     /// A short streaming buffer refilled by halves (Blood Money's 200 ms music and speech
     /// buffers): with 100 ms queued in the host, the play cursor still reports most of a half
     /// before the mixer comes back to the half the program refills once the cursor leaves it.
+    /// The events a mix passes, by Wine's DSOUND_CheckEvent: offsets in [pos, pos + len),
+    /// wrapping round the buffer; DSBPN_OFFSETSTOP ones never (Stop signals those).
+    // provenance: wine-informed dlls/dsound/mixer.c DSOUND_CheckEvent; dlls/dsound/tests/dsound.c test_notify
+    // Wine: dlls/dsound/mixer.c DSOUND_CheckEvent; dlls/dsound/tests/dsound.c test_notify
+    // (offsets 0 and half the buffer, both signalled as it plays round)
+    #[test]
+    fn notify_crossed_as_wine() {
+        let n = [(DSBPN_OFFSETSTOP, 9), (0, 1), (500, 2), (999, 3)];
+        assert_eq!(notify_crossed(&n, 0, 100, 1000), vec![1]);
+        assert_eq!(
+            notify_crossed(&n, 100, 400, 1000),
+            Vec::<u32>::new(),
+            "500 is the end, not in"
+        );
+        assert_eq!(notify_crossed(&n, 100, 401, 1000), vec![2]);
+        assert_eq!(notify_crossed(&n, 900, 200, 1000), vec![1, 3], "wraps to 0");
+        assert_eq!(notify_crossed(&n, 0, 1000, 1000), vec![1, 2, 3]);
+        assert_eq!(notify_crossed(&n, 0, 0, 1000), Vec::<u32>::new());
+    }
+
     #[test]
     fn play_cursor_leaves_time_to_refill() {
         let mut mem = Memory::leak_new(1 << 20);

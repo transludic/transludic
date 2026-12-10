@@ -139,6 +139,8 @@ struct Shadow {
     line_width: f32,
     /// glHint's (target, mode) pairs set so far; any other target is GL_DONT_CARE.
     hints: Vec<(u32, u32)>,
+    /// glLight*, glLightModel*, glMaterial*, glColorMaterial (lighting.rs).
+    lighting: Box<super::lighting::Lighting>,
     /// glBlendFunc (source, destination), glDepthFunc, glCullFace, glPolygonOffset (factor,
     /// units), glClearColor, glClearDepth, glScissor's box (None: the window's).
     blend: (u32, u32),
@@ -169,6 +171,7 @@ impl Default for Shadow {
             front_face: GL_CCW,
             line_width: 1.,
             hints: Vec::new(),
+            lighting: Box::default(),
             blend: (1, 0),      // GL_ONE, GL_ZERO
             depth_func: 0x0201, // GL_LESS
             cull_mode: 0x0405,  // GL_BACK
@@ -391,20 +394,55 @@ fn transform_uv(m: &[f32; 16], [s, t]: [f32; 2]) -> [f32; 2] {
 
 /// The bytes of a `w` x `h` upload with `bpp` bytes per pixel and rows padded to `align`: the
 /// last row isn't padded.
-fn upload_len(w: i32, h: i32, bpp: u32, align: u32) -> usize {
+/// None when that doesn't fit in memory (the caller's GL_INVALID_VALUE).
+fn upload_len(w: i32, h: i32, bpp: u32, align: u32) -> Option<usize> {
     if w <= 0 || h <= 0 {
-        return 0;
+        return Some(0);
     }
     let (w, h) = (w as usize, h as usize);
-    let row = (w * bpp as usize).next_multiple_of(align.max(1) as usize);
-    row * (h - 1) + w * bpp as usize
+    let line = w.checked_mul(bpp as usize)?;
+    let row = line.checked_next_multiple_of(align.max(1) as usize)?;
+    row.checked_mul(h.saturating_sub(1))?.checked_add(line)
 }
 
-impl Gl {
-    pub fn new(r: Renderer) -> Self {
-        list::reset();
-        Gl {
-            r,
+/// One context's state (wglCreateContext): everything the front keeps but the renderer and
+/// what the context's share group holds (Group). contexts.rs keeps it while another context
+/// is current. Its default is a new context's (GL 1.1 spec chapter 6's initial values).
+pub struct CtxState {
+    fog: Fog,
+    pending: Vec<Vertex>,
+    texturing: bool,
+    bound: u32,
+    alpha_test: bool,
+    alpha_func: u32,
+    alpha_ref: f32,
+    matrices: Matrices,
+    flip_depth: bool,
+    color: [f32; 4],
+    tc: [f32; 4],
+    normal: [f32; 3],
+    index: f32,
+    edge: bool,
+    flat: bool,
+    viewport: Option<[i32; 4]>,
+    depth_range: [f64; 2],
+    raster: Raster,
+    attribs: Vec<(u32, Box<Saved>)>,
+    client_attribs: Vec<(u32, [Array; 3], [u32; 2])>,
+    immediate: Option<(u32, Vec<Vertex>)>,
+    vertex_array: Array,
+    color_array: Array,
+    uv_array: Array,
+    tex_env: TexEnv,
+    proxy: std::collections::HashMap<i32, Level>,
+    pack_align: u32,
+    unpack_align: u32,
+    shadow: Shadow,
+}
+
+impl Default for CtxState {
+    fn default() -> Self {
+        CtxState {
             fog: Fog::default(),
             pending: Vec::new(),
             texturing: false,
@@ -413,7 +451,6 @@ impl Gl {
             alpha_func: 0x207, // GL_ALWAYS
             alpha_ref: 0.,
             matrices: Matrices::default(),
-            names: Default::default(),
             flip_depth: false,
             color: [1.; 4],
             tc: [0., 0., 0., 1.],
@@ -430,16 +467,147 @@ impl Gl {
             vertex_array: Array::default(),
             color_array: Array::default(),
             uv_array: Array::default(),
+            tex_env: TexEnv::default(),
+            proxy: Default::default(),
+            pack_align: 4,
+            unpack_align: 4,
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// A share group's objects (wglShareLists, Wine: dlls/opengl32/wgl.c struct display_lists):
+/// texture names and images and their GL textures. The display lists are list.rs's.
+// provenance: wine-informed dlls/opengl32/wgl.c struct display_lists
+#[derive(Default)]
+pub struct Group {
+    names: std::collections::HashSet<u32>,
+    levels: std::collections::HashMap<(u32, i32), Level>,
+    textures: super::render::Textures,
+}
+
+impl Group {
+    /// The group's GL textures, to delete with its last context.
+    pub fn into_textures(self) -> super::render::Textures {
+        self.textures
+    }
+}
+
+impl Gl {
+    pub fn new(r: Renderer) -> Self {
+        list::reset();
+        let CtxState {
+            fog,
+            pending,
+            texturing,
+            bound,
+            alpha_test,
+            alpha_func,
+            alpha_ref,
+            matrices,
+            flip_depth,
+            color,
+            tc,
+            normal,
+            index,
+            edge,
+            flat,
+            viewport,
+            depth_range,
+            raster,
+            attribs,
+            client_attribs,
+            immediate,
+            vertex_array,
+            color_array,
+            uv_array,
+            tex_env,
+            proxy,
+            pack_align,
+            unpack_align,
+            shadow,
+        } = CtxState::default();
+        Gl {
+            r,
+            names: Default::default(),
+            levels: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             frame: Vec::new(),
             scratch: Vec::new(),
-            pack_align: 4,
-            unpack_align: 4,
-            tex_env: TexEnv::default(),
-            levels: Default::default(),
-            proxy: Default::default(),
-            shadow: Shadow::default(),
+            fog,
+            pending,
+            texturing,
+            bound,
+            alpha_test,
+            alpha_func,
+            alpha_ref,
+            matrices,
+            flip_depth,
+            color,
+            tc,
+            normal,
+            index,
+            edge,
+            flat,
+            viewport,
+            depth_range,
+            raster,
+            attribs,
+            client_attribs,
+            immediate,
+            vertex_array,
+            color_array,
+            uv_array,
+            tex_env,
+            proxy,
+            pack_align,
+            unpack_align,
+            shadow,
         }
+    }
+
+    /// Exchange the current context's state with `c` (wglMakeCurrent, contexts.rs): what is
+    /// pending is drawn first, and the GLES state that mirrors the front's is set to match.
+    pub fn swap_context(&mut self, c: &mut CtxState) {
+        self.flush();
+        std::mem::swap(&mut self.fog, &mut c.fog);
+        std::mem::swap(&mut self.pending, &mut c.pending);
+        std::mem::swap(&mut self.texturing, &mut c.texturing);
+        std::mem::swap(&mut self.bound, &mut c.bound);
+        std::mem::swap(&mut self.alpha_test, &mut c.alpha_test);
+        std::mem::swap(&mut self.alpha_func, &mut c.alpha_func);
+        std::mem::swap(&mut self.alpha_ref, &mut c.alpha_ref);
+        std::mem::swap(&mut self.matrices, &mut c.matrices);
+        std::mem::swap(&mut self.flip_depth, &mut c.flip_depth);
+        std::mem::swap(&mut self.color, &mut c.color);
+        std::mem::swap(&mut self.tc, &mut c.tc);
+        std::mem::swap(&mut self.normal, &mut c.normal);
+        std::mem::swap(&mut self.index, &mut c.index);
+        std::mem::swap(&mut self.edge, &mut c.edge);
+        std::mem::swap(&mut self.flat, &mut c.flat);
+        std::mem::swap(&mut self.viewport, &mut c.viewport);
+        std::mem::swap(&mut self.depth_range, &mut c.depth_range);
+        std::mem::swap(&mut self.raster, &mut c.raster);
+        std::mem::swap(&mut self.attribs, &mut c.attribs);
+        std::mem::swap(&mut self.client_attribs, &mut c.client_attribs);
+        std::mem::swap(&mut self.immediate, &mut c.immediate);
+        std::mem::swap(&mut self.vertex_array, &mut c.vertex_array);
+        std::mem::swap(&mut self.color_array, &mut c.color_array);
+        std::mem::swap(&mut self.uv_array, &mut c.uv_array);
+        std::mem::swap(&mut self.tex_env, &mut c.tex_env);
+        std::mem::swap(&mut self.proxy, &mut c.proxy);
+        std::mem::swap(&mut self.pack_align, &mut c.pack_align);
+        std::mem::swap(&mut self.unpack_align, &mut c.unpack_align);
+        std::mem::swap(&mut self.shadow, &mut c.shadow);
+        self.apply_gles();
+    }
+
+    /// Exchange the current share group's objects with `o` (contexts.rs).
+    pub fn swap_group(&mut self, o: &mut Group) {
+        self.flush();
+        std::mem::swap(&mut self.names, &mut o.names);
+        std::mem::swap(&mut self.levels, &mut o.levels);
+        self.r.swap_textures(&mut o.textures);
     }
 
     pub fn flush(&mut self) {
@@ -687,8 +855,11 @@ pub fn read_pixels(
     ty: u32,
     pixels: u32,
 ) {
-    if width <= 0 || height <= 0 {
-        // GL_INVALID_VALUE for a negative size; zero reads nothing.
+    if width < 0 || height < 0 {
+        // GL 1.1 spec 4.3.2 (Mesa: main/readpix.c _mesa_ReadnPixelsARB).
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    if width == 0 || height == 0 {
         return;
     }
     if !super::pack::supported(format, ty) {
@@ -718,11 +889,12 @@ pub fn read_pixels(
     let Some(rows) = super::pack::place(&rgba, c, width as usize, format, ty, align) else {
         return;
     };
+    // A row past the program's memory: Windows faults in the driver; here the call stops
+    // there (guest::bad_pointer).
     for (off, row) in rows {
-        let mut at = pixels.wrapping_add(off);
-        for b in row {
-            ctx.memory.write::<u8>(at, b);
-            at = at.wrapping_add(1);
+        let at = pixels.checked_add(off);
+        if !at.is_some_and(|at| crate::guest::write_bytes(&mut ctx.memory, at, &row)) {
+            return crate::guest::bad_pointer("glReadPixels", at.unwrap_or(pixels));
         }
     }
 }
@@ -1248,6 +1420,10 @@ pub fn glDisable(_ctx: &mut Context, cap: u32) {
 }
 
 fn set_cap(cap: u32, on: bool) {
+    if cap == super::lighting::GL_COLOR_MATERIAL && !on {
+        // The tracked parameters keep the color they last had (2.13.3).
+        super::lighting::commit_color_material();
+    }
     change(|g| match cap {
         GL_TEXTURE_2D => g.texturing = on,
         GL_ALPHA_TEST => g.alpha_test = on,
@@ -1607,6 +1783,7 @@ impl Gl {
         }
         if on(LIGHTING) {
             self.flat = s.flat;
+            d.lighting = s.shadow.lighting.clone();
         }
         if on(FOG) || on(ENABLE) {
             self.fog.enabled = s.fog.enabled;
@@ -1811,6 +1988,9 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
     if let Some(v) = list::get(pname) {
         return Some(v);
     }
+    if let Some(v) = super::lighting::query(pname) {
+        return Some(v);
+    }
     let b = |x: bool| if x { 1. } else { 0. };
     let f = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
     GL.with_borrow_mut(|g| {
@@ -1940,14 +2120,42 @@ pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
         if g.bound != texture {
             g.flush();
             g.bound = texture;
-            if texture != 0 {
-                g.names.insert(texture);
+            if texture != 0 && g.names.insert(texture) {
+                super::contexts::touch();
             }
         }
     });
 }
 
 /// glIsTexture: whether a name was made a texture by glBindTexture and not deleted since.
+/// The current context's glPushAttrib groups, to put into another context (wglCopyContext,
+/// contexts.rs).
+pub struct Snapshot(Box<Saved>);
+
+pub fn snapshot() -> Option<Snapshot> {
+    GL.with_borrow_mut(|g| g.as_mut().map(|g| Snapshot(Box::new(g.save()))))
+}
+
+/// Put the groups in `mask` of `s` into the current context, as glPopAttrib would.
+pub fn apply_snapshot(mask: u32, s: Snapshot) {
+    change(|g| g.restore(mask, *s.0));
+}
+
+/// The current context's lighting state (lighting.rs).
+pub fn lighting<R: Default>(f: impl FnOnce(&mut super::lighting::Lighting) -> R) -> R {
+    with(|g| f(&mut g.shadow.lighting))
+}
+
+/// The current modelview matrix (column-major).
+pub fn modelview() -> [f32; 16] {
+    with(|g| g.matrices.m.get(MODELVIEW).copied()).unwrap_or(IDENTITY)
+}
+
+/// The current color (glColor).
+pub fn current_color() -> [f32; 4] {
+    with(|g| g.color)
+}
+
 pub fn is_texture(texture: u32) -> bool {
     with(|g| g.names.contains(&texture))
 }
@@ -1977,6 +2185,7 @@ pub fn glDeleteTextures(ctx: &mut Context, n: i32, textures: u32) {
             }
             g.r.delete_texture(t);
             g.levels.retain(|&(n, _), _| n != t);
+            super::contexts::touch();
             g.names.remove(&t);
             // A deleted texture that is bound reverts the binding to 0 (so a later upload
             // doesn't make it again).
@@ -2074,24 +2283,17 @@ fn upload(
         return;
     };
     let align = alignment(false);
-    let len = upload_len(w, h, bpp, align);
+    let Some(len) = upload_len(w, h, bpp, align) else {
+        // Larger than any memory holds: GL_INVALID_VALUE (GL 1.1 spec 3.8.1's maximum size).
+        return list::error(list::GL_INVALID_VALUE);
+    };
     // The program's pixels; past the end of its memory (Windows: an access violation in the
     // driver) nothing is uploaded rather than a short image.
     let data = match pixels {
         0 => None,
-        p => match ctx
-            .memory
-            .bytes
-            .get(p as usize..)
-            .and_then(|b| b.get(..len))
-        {
+        p => match crate::guest::bytes(&ctx.memory, p, len) {
             Some(b) => Some(b),
-            None => {
-                log::warn!(
-                    "OpenGL: texture pixels {p:#x} (+{len:#x}) outside memory: not uploaded"
-                );
-                return;
-            }
+            None => return crate::guest::bad_pointer("glTexImage2D", p),
         },
     };
     if list::compiling() {
@@ -2289,6 +2491,23 @@ impl Base {
             1 | 0x1909 | 0x803f..=0x8042 => Some(Base::Luminance),
             2 | 0x190a | 0x8043..=0x8048 => Some(Base::LuminanceAlpha),
             0x8049..=0x804d => Some(Base::Intensity),
+            // Formats of later versions and extensions that host drivers take under Wine
+            // (Mesa: main/glformats.c _mesa_base_tex_format): generic compressed (GL 1.3),
+            // S3TC and sRGB. Stored uncompressed and linear here: registered.
+            f @ (0x84e9..=0x84ee | 0x83f0..=0x83f3 | 0x8c40..=0x8c47) => {
+                crate::faked::faked!(
+                    "opengl32",
+                    "compressed (generic, S3TC) or sRGB internal format stored as plain 8-bit on the GL 1.x front"
+                );
+                Some(match f {
+                    0x84e9 => Base::Alpha,
+                    0x84ea | 0x8c46 | 0x8c47 => Base::Luminance,
+                    0x84eb | 0x8c44 | 0x8c45 => Base::LuminanceAlpha,
+                    0x84ec => Base::Intensity,
+                    0x84ed | 0x83f0 | 0x8c40 | 0x8c41 => Base::Rgb,
+                    _ => Base::Rgba,
+                })
+            }
             _ => None,
         }
     }
@@ -2979,13 +3198,14 @@ mod tests {
     #[test]
     fn upload_bytes_leave_the_last_row_unpadded() {
         // RGB, 3 pixels wide: rows of 9 bytes padded to 12.
-        assert_eq!(upload_len(3, 4, 3, 4), 12 * 3 + 9);
-        assert_eq!(upload_len(3, 1, 3, 4), 9);
-        assert_eq!(upload_len(4, 4, 4, 4), 64);
-        assert_eq!(upload_len(5, 2, 1, 8), 8 + 5);
-        assert_eq!(upload_len(0, 4, 4, 4), 0);
-        assert_eq!(upload_len(4, 0, 4, 4), 0);
-        assert_eq!(upload_len(-1, 4, 4, 4), 0);
+        assert_eq!(upload_len(3, 4, 3, 4), Some(12 * 3 + 9));
+        assert_eq!(upload_len(3, 1, 3, 4), Some(9));
+        assert_eq!(upload_len(4, 4, 4, 4), Some(64));
+        assert_eq!(upload_len(5, 2, 1, 8), Some(8 + 5));
+        assert_eq!(upload_len(0, 4, 4, 4), Some(0));
+        assert_eq!(upload_len(4, 0, 4, 4), Some(0));
+        assert_eq!(upload_len(-1, 4, 4, 4), Some(0));
+        assert_eq!(upload_len(i32::MAX, i32::MAX, 16, 4), None);
     }
 }
 

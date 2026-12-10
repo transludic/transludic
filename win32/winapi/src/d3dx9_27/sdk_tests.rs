@@ -190,7 +190,10 @@ fn version_of_imports() {
     assert_eq!(v(&["d3dx9_41.dll"]), 27);
     assert_eq!(v(&["d3dx9_26.dll", "d3dx9_30.dll"]), 27);
     // Not served by this module: no say.
-    assert_eq!(v(&["d3dx9_26.dll", "d3dx9_35.dll"]), 26);
+    assert_eq!(v(&["d3dx9_26.dll", "d3dx9_36.dll"]), 26);
+    // d3dx9_34/35 are served (aliases), as 27.
+    assert_eq!(v(&["d3dx9_34.dll"]), 27);
+    assert_eq!(v(&["d3dx9_35.dll"]), 27);
     assert_eq!(v(&[]), 27);
 }
 

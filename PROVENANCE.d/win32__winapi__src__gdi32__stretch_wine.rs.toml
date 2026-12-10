@@ -10,4 +10,3 @@ found_by = "lane"
 status = "tainted"
 replaced_by = {}
 note = "contained; bitmap.rs (Apache, pixel I/O only) calls plan, run_rows and fold_pixel"
-pending = "wing-fixes"

@@ -5,6 +5,9 @@
 // another app's audio).
 
 export const WRITE = 0, READ = 1, RUNNING = 2;
+/** Set once a closed stream's player has stopped and touches the ring no more: the program may
+ * give the ring to its next stream (host/src/wasm.rs Ring.released, issue 963). */
+export const RELEASED = 3;
 
 /** Publish `state` to a ring's counters; whether it plays. On a switch to "running", skip what
  * was left in the ring when it stopped: the program counted it drained already, and doesn't write

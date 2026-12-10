@@ -1,6 +1,6 @@
 # Licensing: where code comes from
 
-Utsushi's own code, original and modified from Theseus, is Apache-2.0 (LICENSE). Some files hold code or
+Transludic's own code, original and modified from Theseus, is Apache-2.0 (LICENSE). Some files hold code or
 data derived from other projects, and keep those projects' licences. This page lists them and says how
 every file was classified. NOTICE carries the same list in short, and LICENSES/ holds the licence texts.
 
@@ -86,7 +86,8 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/d3dx9_27/fx.rs | the effect parser and runtime (port) | dlls/d3dx9_36/effect.c |
 | d3dx9_27/values.rs | the effect Set*/Get* value methods (port) | effect.c |
 | d3dx9_27/preshader.rs | the preshader and the constant table parser (port) | preshader.c, shader.c |
-| d3dx9_27/shader.rs | shader helpers, ID3DXConstantTable (port) | shader.c |
+| d3dx9_27/shader.rs | the shader bytecode helpers, profiles and semantics (port) | shader.c |
+| d3dx9_27/ctab.rs | ID3DXConstantTable and D3DXGetShaderConstantTable(Ex) (port) | shader.c |
 | d3dx9_27/pixel.rs | pixel formats and the pixel loader, and the format table (port) | d3dx_helpers.c, util.c |
 | d3dx9_27/math.rs | D3DX math, the same operations in the same order (port) | math.c, mesh.c, include/d3dx9math.inl |
 | d3dx9_27/image.rs | the DDS, TGA and BMP readers (in part; the PNG/JPEG paths use crates) | d3dx_helpers.c, util.c, dlls/windowscodecs/bmpdecode.c |
@@ -110,6 +111,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/d3d8/mod.rs | ValidateVertexShader, ValidatePixelShader with Wine's message strings (in part; issue 628) | dlls/d3d8/d3d8_main.c |
 | win32/winapi/src/d3d6/d3d.rs | `map_blend`, `fixup_modulate`: TEXTUREMAPBLEND (in part; issue 628) | dlls/ddraw/device.c |
 | win32/winapi/src/dsound.rs | `gains_3d`: DSOUND_Calc3DBuffer (in part; issue 628) | dlls/dsound/sound3d.c |
+| win32/winapi/src/kernel32/heap_realloc_tests.rs | `heap_realloc_null_and_live_block`: two checks' expected outcomes (in part) | dlls/kernel32/tests/heap.c |
 | win32/winapi/src/kernel32/vista.rs | `temp_file_name`: GetTempFileNameW, line by line (in part; issue 628) | dlls/kernelbase/file.c |
 | win32/winapi/src/kernel32/file.rs (when present) | the FindFirstFile pattern-matching functions `fixup_mask` and `match_filename_part` (in part; issue 628). They come with the branch reviewfix-fixes. Whichever of utsushi-fixes and reviewfix-fixes merges second adds the `// provenance: wine-port dlls/kernelbase/file.c dlls/ntdll/unix/file.c [...] (LGPL-2.1-or-later)` marker beside each function, and the file's SPDX header | dlls/kernelbase/file.c, dlls/ntdll/unix/file.c |
 | win32/winapi/src/user32/text.rs | DrawText and tabbed text, function by function (port) | dlls/user32/text.c |
@@ -137,7 +139,6 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/urlmon.rs | `CopyStgMedium` (port, in part; provenance review) | dlls/urlmon/urlmon_main.c |
 | win32/winapi/src/user32/edge_tests.rs | `is_window_unicode` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/user32/tests/win.c |
 | win32/winapi/src/user32/input.rs | `async_out_of_range_is_zero` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/user32/tests/input.c |
-| win32/winapi/src/winmm/mmio.rs | `mmioDescend` (port, in part; provenance review) | dlls/winmm/mmio.c |
 | win32/winapi/src/winmm/wave.rs | `waveOutGetDevCapsA` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/winmm/waveform.c |
 | win32/winapi/src/wintrust.rs | `WinVerifyTrust` (port, in part; provenance review; has borderline items) | dlls/wintrust/wintrust_main.c |
 | win32/winapi/src/d3dim/caps.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/ddraw.c, dlls/ddraw/device.c |
@@ -150,9 +151,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/d3dim/texture.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/surface.c |
 | win32/winapi/src/d3dim/vertex.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/wined3d/device.c |
 | win32/winapi/src/d3dim/viewport.rs (when present) | (port; comes with d3dlegacy-fixes) | dlls/ddraw/viewport.c |
-| win32/winapi/src/ddraw/ddraw.rs (when present) | `release_surface cleanup loop` (port; comes with ddcov-fixes) | dlls/ddraw/surface.c |
 | win32/winapi/src/ddraw/flip_chain.rs (when present) | the whole file: flip-chain attach, detach, back buffer counts and release cleanup (port; comes with ddcov-fixes) | dlls/ddraw/surface.c |
-| win32/winapi/src/ddraw/surface.rs (when present) | `add_attached_surface`, `attachable_for_flip`, `attach_for_flip`, `update_backbuffer_count`, `detach_from_flip` (port; comes with ddcov-fixes) | dlls/ddraw/surface.c |
 | win32/winapi/src/ddraw/wine_probe_tests.rs (when present) | `cube_map_faces_as_wine`, `explicit_flip_chain_as_wine`, `z_buffer_attaches_to_3d_device_surface` (data; comes with ddcov-fixes) | - |
 | win32/winapi/src/dinput.rs (when present) | `objects`, `input_guid`, `object_table_like_wine` (data; comes with todo2-fixes) | dlls/dinput/keyboard.c, dlls/dinput/mouse.c, include/dinput.h |
 | win32/winapi/src/gdi32/dc.rs (when present) | `rop2_pixel`, `line_tests::rop2_modes` (data; comes with todo2-fixes) | dlls/win32u/dibdrv/objects.c |
@@ -171,7 +170,6 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/msvcrt/rtti.rs (when present) | (port; comes with crtcxx-fixes) | dlls/msvcrt/cpp.c, dlls/msvcrt/cppexcept.h, dlls/msvcrt/cxx.h, dlls/msvcrt/undname.c |
 | win32/winapi/src/msvcrt/startup.rs (when present) | `exception_filter` (port; comes with todo2-fixes) | dlls/msvcrt/except.c |
 | win32/winapi/src/msvcrt/strftime.rs (when present) | (port; comes with crtcov7-fixes) | dlls/msvcrt/time.c |
-| win32/winapi/src/msvcrt/undname.rs (when present) | (port; comes with crtcxx-fixes) | dlls/msvcrt/tests/cpp.c, dlls/msvcrt/undname.c |
 | win32/winapi/src/opengl32/glcov_tests.rs (when present) | (data; comes with glcov2-fixes) | dlls/opengl32/tests/opengl.c |
 | win32/winapi/src/opengl32/pixelformat.rs (when present) | `choose` (port; comes with glcov2-fixes) | dlls/opengl32/wgl.c |
 | win32/winapi/src/shell32.rs (when present) | `folder_tests::flag_create_makes_the_folder` (data; comes with mutants-fixes) | dlls/shell32/tests/shellpath.c |
@@ -188,7 +186,6 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/msvcrt/locale_wine.rs (when present) | (port; comes with locale-fixes) | dlls/msvcrt/locale.c |
 | win32/winapi/src/msvcrt/string.rs | `strtok` (port; `ERRLIST` data comes with crtcov7-fixes) | dlls/msvcrt/string.c, dlls/msvcrt/errno.c |
 | win32/winapi/src/gdi32/misc.rs (when present) | `GetDeviceCaps` constants (data; comes with uicov-fixes) | dlls/win32u/driver.c |
-| win32/winapi/src/kernel32/console.rs (when present) | `FillConsoleOutputCharacterA`, the `set_output_info` checks (port; comes with jksw-fixes) | dlls/kernelbase/console.c, programs/conhost |
 | win32/winapi/src/kernel32/heap.rs (when present) | `global_alloc_full_heap_is_null` (data; comes with panicburn-fixes) | dlls/kernel32/tests/heap.c |
 | win32/winapi/src/kernel32/nls.rs (when present) | (data; comes with k32cov-fixes) | nls/*.nls |
 | win32/winapi/src/kernel32/nls_casemap.bin (when present) | (data; comes with k32cov-fixes) | nls/l_intl.nls |
@@ -212,6 +209,7 @@ names, scoring constants or copied comments, so the file is listed.
 | win32/winapi/src/x3daudio1_1.rs | FAudio F3DAudio (altered source version) | Zlib |
 | web/scalers.ts | xBR (Hyllian), ScaleFX (Sp00kyFox), MMPX (McGuire & Gagiu), FSR 1 (AMD, via libretro), crt-lottes, sharp bilinear (libretro sharp-bilinear-simple, rsn8887 after TheMaister) | MIT; crt-lottes and sharp bilinear public domain |
 | web/public/coi-serviceworker.min.js | coi-serviceworker v0.1.7 (Guido Zuidhof), unmodified | MIT |
+| win32/winapi/src/msvcrt/undname.rs | LLVM's MicrosoftDemangle (llvm/lib/Demangle/MicrosoftDemangle.cpp, MicrosoftDemangleNodes.cpp); replaced the Wine undname.c port (crtundname-fixes 629e60b4, clean-room evidence in deusex-web traces/cleanroom/crtundname/) | Apache-2.0 WITH LLVM-exception (LICENSES/LLVM-exception.txt) |
 | win32/winapi/src/fxhash.rs | rustc-hash's FxHash | MIT OR Apache-2.0 (used as Apache-2.0) |
 | win32/winapi/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (`inverse`) | SGI GLU's __gluInvertMatrixd (libutil/project.c; Wine carries it in dlls/glu32/project.c). Issue 628 | SGI-B-2.0 (LICENSES/SGI-B-2.0.txt) |
 | win32/winapi/src/opengl32/lighting.rs, texenv.rs (when present; glcov2-fixes) | Mesa | MIT (in part) |

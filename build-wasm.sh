@@ -194,14 +194,22 @@ for package in $packages; do
     else
         cold_list=
     fi
-    RUSTFLAGS="$RUSTFLAGS $remap" CARGO_TARGET_DIR=$(realpath -m "$target_dir") \
+    # A pruned build: no function merging either (rustc's MergeFunctions folds identical
+    # functions of a crate, a hot one into a cold one: the same "null function" as wasm-opt's
+    # duplicate-function-elimination; issue 0763). Only builds with a cold list change.
+    RUSTFLAGS="$RUSTFLAGS $remap ${cold_list:+-Zmerge-functions=disabled}" CARGO_TARGET_DIR=$(realpath -m "$target_dir") \
     cargo +nightly build "${manifest[@]}" -F wasm_worker "${image_features[@]}" $(guest_feature $package) --lib $build_mode -Z build-std=std,panic_abort --target wasm32-unknown-unknown -p $package
     wasm-bindgen --out-dir $out_dir/${file} --typescript --target web --reference-types \
         $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 
     if [[ $build_mode == "--release" ]]; then
         path=$out_dir/${file}/${file}_bg.wasm
-        if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g -o "$path" "$path"; fi
+        # A pruned build (cold code split out): no duplicate-function-elimination, which merges a
+        # hot function into an identical cold one, whose module isn't there yet: the hot code-map
+        # entry then leads to an empty table slot ("null function"), and the runtime takes the hot
+        # function for cold (it compares translations by pointer).
+        skip=${cold_list:+--skip-pass=duplicate-function-elimination}
+        if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g $skip -o "$path" "$path"; fi
     fi
     # No zero-fill of .bss (the guest memory) at startup: the page's memory is always new, so
     # already zero, and the fill made every guest page resident (web/wasm_bss.py).

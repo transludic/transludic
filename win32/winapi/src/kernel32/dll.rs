@@ -9,7 +9,7 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
-use crate::{Ptr, kernel32::lock, stub};
+use crate::{Ptr, kernel32::lock};
 
 pub type HMODULE = u32;
 
@@ -187,7 +187,7 @@ pub fn GetModuleFileNameA(
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
         crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
-        return stub!(0);
+        return 0;
     };
     let (out, ret) = copy_module_path(path.as_bytes(), nSize);
     for (i, b) in out.iter().enumerate() {
@@ -207,7 +207,7 @@ pub fn GetModuleFileNameW(
 ) -> u32 {
     let Some(path) = module_path(hModule) else {
         crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
-        return stub!(0);
+        return 0;
     };
     let units: Vec<u16> = path.encode_utf16().collect();
     let (out, ret) = copy_module_path(&units, nSize);
@@ -447,11 +447,23 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
         }
         return addr;
     }
-    let (addr, dll) = {
+    let (mut addr, dll, crt_malloc) = {
         let mut k = lock();
         let addr = k.dlls.get_proc_address(hModule, &name);
-        (addr, k.dlls.module_name(hModule))
+        let crt_malloc = k.dlls.get_proc_address(hModule, "malloc");
+        (addr, k.dlls.module_name(hModule), crt_malloc)
     };
+    // A variable msvcrt exports (_iob, the classes' vtables...): its storage. The C runtime is
+    // msvcrt or a DLL aliased to it, whose malloc is msvcrt's.
+    // provenance: wine-informed dlls/kernelbase/loader.c GetProcAddress (LGPL-2.1-or-later)
+    // Wine: dlls/kernelbase/loader.c GetProcAddress (data exports resolve like functions).
+    if addr == 0
+        && crt_malloc != 0
+        && lookup_export("msvcrt", "malloc") == Some(crt_malloc)
+        && crate::is_data_export("msvcrt", &name)
+    {
+        addr = crate::msvcrt::data_export(ctx, &name).unwrap_or(0);
+    }
     log_lookup(lookup_line(
         "GetProcAddress",
         Some((hModule, dll.as_deref().unwrap_or("?"))),

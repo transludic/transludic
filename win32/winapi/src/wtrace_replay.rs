@@ -1483,3 +1483,21 @@ fn winmm() {
         include_str!("../tests/wtrace/winmm.json"),
     );
 }
+
+#[test]
+fn d3dx9_33() {
+    replay_test(
+        concat!(module_path!(), "::d3dx9_33"),
+        "d3dx9_33",
+        include_str!("../tests/wtrace/d3dx9_33.json"),
+    );
+}
+
+#[test]
+fn msvcr71() {
+    replay_test(
+        concat!(module_path!(), "::msvcr71"),
+        "msvcr71",
+        include_str!("../tests/wtrace/msvcr71.json"),
+    );
+}
