@@ -957,7 +957,7 @@ pub fn clock(_ctx: &mut Context) -> i32 {
     static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let now = host::host().time_ns();
     let start = crate::kernel32::start_ns().unwrap_or_else(|| *START.get_or_init(|| now));
-    (now.saturating_sub(start) / 1_000_000) as i32
+    now.saturating_sub(start).wrapping_div(1_000_000) as i32
 }
 
 /// _wctime: ctime as UTF-16, in the thread's buffer (26 characters); through ctime, _wctime64 in a

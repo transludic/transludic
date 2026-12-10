@@ -143,9 +143,11 @@ fn new_fd(ctx: &mut Context, target: Target, text: bool, append: bool) -> i32 {
     ensure_std(ctx);
     let handle = target_handle(&target);
     let mut st = state();
-    let fd = (0..)
-        .find(|&i| st.fds.get(i).is_none_or(|f| f.is_none()))
-        .unwrap();
+    let fd = st
+        .fds
+        .iter()
+        .position(|f| f.is_none())
+        .unwrap_or(st.fds.len());
     st.fds_set(
         fd as i32,
         Fd {
@@ -1038,6 +1040,8 @@ pub fn _write(ctx: &mut Context, fd: i32, buf: u32, count: u32) -> i32 {
     }
 }
 
+// Wine: dlls/msvcrt/file.c _close (-1 with EBADF for a descriptor not open, negative ones
+// included; msvcrt_free_fd clears the standard handle of descriptor 0-2).
 #[win32_derive::dllexport(cdecl)]
 pub fn _close(ctx: &mut Context, fd: i32) -> i32 {
     if fd_close(ctx, fd) {
