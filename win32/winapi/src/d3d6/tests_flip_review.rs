@@ -3,7 +3,7 @@
 //! refused; pixels read back through Lock follow Flip as Wine's test_flip reads them; and
 //! AddAttachedSurface attaches IDirectDrawSurface4 surfaces plainly (Wine's ddraw4.c
 //! test_surface_attachment) while IDirectDraw's hand-built flipping chains are refused, logged.
-// Expected values ported from Wine's dlls/ddraw/tests/ddraw1.c test_flip and
+// Expected values from Wine's dlls/ddraw/tests/ddraw1.c test_flip and
 // dlls/ddraw/tests/ddraw4.c test_surface_attachment.
 
 use super::*;

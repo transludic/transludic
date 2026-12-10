@@ -1,5 +1,5 @@
 //! CreateSurface's caps refusals after the primary's (Wine: dlls/ddraw/surface.c
-//! ddraw_surface_create): expected values ported from Wine's dlls/ddraw/tests/ddraw7.c
+//! ddraw_surface_create): expected values from Wine's dlls/ddraw/tests/ddraw7.c
 //! test_mipmap (9703-9705), test_create_surface_pitch (9529-9549), test_texturemanage
 //! (6289-6320) and test_lock_rect's resources (13368-13379); the rows without a Wine test
 //! (both memory flags, COMPLEX|FLIP|MIPMAP without TEXTURE, the cube map faces) from
