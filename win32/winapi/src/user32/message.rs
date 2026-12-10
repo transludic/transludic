@@ -686,11 +686,15 @@ impl MessageQueue {
 
 #[win32_derive::dllexport]
 pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
-    DispatchMessageW(ctx, lpMsg)
+    super::wnd::send_kind(false, || dispatch_message(ctx, lpMsg))
 }
 
 #[win32_derive::dllexport]
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
+    super::wnd::send_kind(true, || dispatch_message(ctx, lpMsg))
+}
+
+fn dispatch_message(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     // Wine: dlls/user32/message.c DispatchMessageW reads *msg (a bad pointer faults:
     // guest::bad_pointer).
     let Some(msg) = lpMsg.read(&ctx.memory) else {
@@ -1570,7 +1574,9 @@ pub fn SendMessageW(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> u32 {
-    super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    super::wnd::send_kind(true, || {
+        super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    })
 }
 
 /// Wine: dlls/user32/message.c SendMessageA (the message to the window procedure, its result).
@@ -1593,7 +1599,9 @@ pub fn SendMessageA(
             log::info!("edit: {}", line.trim_end());
         }
     }
-    super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    super::wnd::send_kind(false, || {
+        super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    })
 }
 
 #[cfg(test)]

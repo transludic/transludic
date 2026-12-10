@@ -463,15 +463,21 @@ pub(crate) fn def_dlg_proc_addr(ctx: &Context, wide: bool) -> u32 {
     } else {
         (DefDlgProcA_stdcall, DEF_DLG_PROC_A)
     };
-    // (One scan of the block table per kind; the table doesn't change once the program runs.)
-    static CACHE_A: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    static CACHE_W: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *(if wide { &CACHE_W } else { &CACHE_A }).get_or_init(|| {
-        ctx.blocks
+    // (One scan of the block table per kind and table: ucdiff swaps ctx.blocks.)
+    static CACHE: std::sync::Mutex<[(usize, u32); 2]> = std::sync::Mutex::new([(0, 0); 2]);
+    let table = ctx.blocks.as_ptr() as usize;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let [a, w] = &mut *cache;
+    let slot = if wide { w } else { a };
+    if slot.0 != table {
+        let addr = ctx
+            .blocks
             .iter()
             .find(|&&(a, g)| !crate::reserved::is_reserved(a) && std::ptr::fn_addr_eq(g, f))
-            .map_or(reserved, |&(a, _)| a)
-    })
+            .map_or(reserved, |&(a, _)| a);
+        *slot = (table, addr);
+    }
+    slot.1
 }
 
 /// Wine: dlls/user32/defdlg.c USER_DefDlgProcA/W and DEFDLG_Proc. DWLP_MSGRESULT cleared, the
