@@ -1365,6 +1365,7 @@ pub fn SendMessageW(
     super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
 }
 
+/// Wine: dlls/user32/message.c SendMessageA (the message to the window procedure, its result).
 #[win32_derive::dllexport]
 pub fn SendMessageA(
     ctx: &mut Context,
