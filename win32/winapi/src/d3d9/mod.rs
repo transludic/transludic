@@ -1114,6 +1114,10 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
         }
     }
     backend::forget(this);
+    if o.kind == Some(Kind::Device) {
+        // The window's GDI pixels show again (a program back to GDI after its device).
+        crate::user32::set_client_3d(false);
+    }
     if o.data != 0 {
         heap_free(ctx, o.data);
     }
@@ -3290,6 +3294,8 @@ pub mod IDirect3D9 {
         reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
         drop(state);
         backend::init(ctx.thread_id, pp[0], pp[1]);
+        // Its frames are the window's client area: GDI's pixels aren't shown over them.
+        crate::user32::set_client_3d(true);
         // The page can now tell this program of a lost device (DEVICE_STATE). Wine:
         // dlls/d3d9/directx.c d3d9_CreateDevice: the device is calloc'd, so it starts in
         // D3D9_DEVICE_STATE_OK (0, d3d9_private.h), as DEVICE_STATE does.
@@ -8550,6 +8556,8 @@ mod stateblock_tests;
 
 #[cfg(test)]
 mod edge_tests_autogen;
+#[cfg(test)]
+mod edge_tests_gdi_window;
 #[cfg(test)]
 mod edge_tests_instancing;
 #[cfg(test)]

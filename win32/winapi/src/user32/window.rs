@@ -23,6 +23,9 @@ pub struct Window {
     /// A DirectDraw primary surface shows on this window: it is the screen, and the window's
     /// own GDI pixels aren't presented over it (see flush).
     pub ddraw_primary: bool,
+    /// A Direct3D 9 device presents to this window: its frames are the client area, and the
+    /// window's GDI pixels aren't presented over them (see flush).
+    pub client_3d: bool,
     /// The size the program gave the window when it can't be the host's (0 wide or high): what
     /// GetClientRect reports, while the host keeps its last size. None: the host's size.
     pub guest_size: Option<(u32, u32)>,
@@ -75,6 +78,14 @@ impl Window {
         if self.ddraw_primary {
             return;
         }
+        // A Direct3D 9 device's window: its frames cover the client area, as Wine's client
+        // surfaces do (dlls/win32u/window.c, the GL/Vulkan drawable over the window's GDI
+        // surface), so what GDI draws there isn't shown over them. In the browser the window's
+        // canvas holds the device's WebGL context and has no 2D one (issue 1143: the HBM
+        // demo's "Cannot set properties of null (setting imageSmoothingEnabled)").
+        if self.client_3d {
+            return;
+        }
         if crate::d3d6::lock_trace() {
             log::info!(
                 "user32: the window's GDI pixels shown ({}x{})",
@@ -113,6 +124,14 @@ pub fn create_host_window(title: &str, width: u32, height: u32) -> HWND {
         state().create_host_window(hwnd, title, 0, 0, width, height);
     }
     hwnd
+}
+
+/// A Direct3D 9 device presents to the host window (`on`), or no longer does (see
+/// Window::flush).
+pub fn set_client_3d(on: bool) {
+    if let Some(w) = state().window.borrow().as_ref() {
+        w.borrow_mut().client_3d = on;
+    }
 }
 
 /// A DirectDraw primary surface shows on the host window (see Window::flush).
@@ -343,6 +362,7 @@ impl State {
             pixels: None,
             surface: None,
             ddraw_primary: false,
+            client_3d: false,
             guest_size: None,
         }));
         *self.window.borrow_mut() = Some(window.clone());
