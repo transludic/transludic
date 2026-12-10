@@ -421,15 +421,22 @@ fn crt_exclusive_create_of_an_overlay_file_changes_nothing() {
             "::crt_exclusive_create_of_an_overlay_file_changes_nothing"
         ),
         || {
-            let root = tree("excl", &[], &[("e.sav", b"overlay")]);
+            let root = tree("excl", &[], &[("e.sav", b"overlay"), ("Deep/d.sav", b"overlay")]);
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             put_a(&mut ctx, 0x2000, b"Save\\e.sav\0");
             // _O_WRONLY | _O_CREAT | _O_TRUNC | _O_EXCL
             let fd = crate::msvcrt::_open(&mut ctx, 0x2000, 0x1 | 0x100 | 0x200 | 0x400, 0x180);
             assert_eq!(fd, -1);
+            let errno = crate::msvcrt::_errno(&mut ctx);
+            assert_eq!(ctx.memory.read::<i32>(errno), 17); // EEXIST
             assert!(!root.join("Save/e.sav").exists());
             assert_eq!(guest_bytes("Save\\e.sav").unwrap(), b"overlay");
+            // In a directory only the overlay has: no real directory is made for the failure.
+            put_a(&mut ctx, 0x2000, b"Save\\Deep\\d.sav\0");
+            let fd = crate::msvcrt::_open(&mut ctx, 0x2000, 0x1 | 0x100 | 0x400, 0x180);
+            assert_eq!(fd, -1);
+            assert!(!root.join("Save/Deep").exists());
         },
     );
 }
@@ -524,6 +531,47 @@ fn new_profile_in_an_overlay_directory() {
                 b"[S]\r\nk=v\r\n"
             );
             assert!(!root.join("ov/Save/Cfg/new.ini").exists());
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine's kernel32 tests file.c test_CreateFileA path table,
+// "removeme": a directory opened as a file without FILE_FLAG_BACKUP_SEMANTICS is
+// ERROR_ACCESS_DENIED; test_CreateFile rows 22-26 for the parameter check's order)
+/// Issue 1268: CREATE_ALWAYS, OPEN_ALWAYS or a write open of a name that is a directory only
+/// the overlay has: ERROR_ACCESS_DENIED, no real file masking the directory. And
+/// TRUNCATE_EXISTING without GENERIC_WRITE of a read-only file is the parameter error (87)
+/// before the read-only one.
+#[test]
+fn overlay_directory_names_are_not_files() {
+    in_own_process(
+        concat!(module_path!(), "::overlay_directory_names_are_not_files"),
+        || {
+            let root = tree("dirname", &[("ro.sav", b"real")], &[("Dir/x.sav", b"x")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            for (access, disp) in [
+                (GENERIC_WRITE, CreationDisposition::CREATE_ALWAYS),
+                (0x8000_0000, CreationDisposition::OPEN_ALWAYS),
+                (GENERIC_WRITE, CreationDisposition::OPEN_EXISTING),
+            ] {
+                set_last_error(0xdeadbeef);
+                let h = open(&mut ctx, "Save\\Dir", access, disp);
+                assert!(h.is_invalid());
+                assert_eq!(last_error(), 5);
+                assert!(!root.join("Save/Dir").exists());
+            }
+            assert_eq!(guest_bytes("Save\\Dir\\x.sav").unwrap(), b"x");
+            super::wide::set_read_only(&root.join("Save/ro.sav"), true);
+            set_last_error(0xdeadbeef);
+            let h = open(
+                &mut ctx,
+                "Save\\ro.sav",
+                0x8000_0000,
+                CreationDisposition::TRUNCATE_EXISTING,
+            );
+            assert!(h.is_invalid());
+            assert_eq!(last_error(), 87);
         },
     );
 }

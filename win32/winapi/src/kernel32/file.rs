@@ -176,6 +176,10 @@ pub(crate) fn resolve_for_write(path: &str, keep: bool) -> std::path::PathBuf {
 /// file (overlaid or real) resolves as resolve_path does and isn't copied up, so a create that
 /// then fails on it (CREATE_NEW, _O_EXCL) changes nothing.
 pub(crate) fn resolve_for_create(path: &str) -> std::path::PathBuf {
+    let seen = resolve_path(path);
+    if host::fs::exists(&seen) {
+        return seen;
+    }
     make_real_parents(initial_cwd(), &resolve_real(path));
     resolve_path(path)
 }
@@ -600,7 +604,11 @@ pub(super) fn create_file_with_attributes(
     // GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA.
     const WRITE_ACCESS: u32 = 0x4000_0000 | 0x1000_0000 | 2 | 4;
     let read_only = attrs & FILE_ATTRIBUTE_READONLY != 0;
-    if !read_only && !super::wide::any_read_only() {
+    // TRUNCATE_EXISTING without GENERIC_WRITE: create_file's ERROR_INVALID_PARAMETER comes
+    // before the read-only check's ERROR_ACCESS_DENIED (a parameter error is found first).
+    let bad_truncate = matches!(disposition, CreationDisposition::TRUNCATE_EXISTING)
+        && access & 0x4000_0000 == 0;
+    if bad_truncate || !read_only && !super::wide::any_read_only() {
         return create_file(name, access, disposition);
     }
     let path = resolve_path(name);
@@ -855,6 +863,19 @@ pub(super) fn create_file(
         CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING
     );
     let creates = !matches!(dwCreationDisposition, CreationDisposition::OPEN_EXISTING);
+    // A directory only the overlay has isn't a file to write, replace or create over:
+    // ERROR_ACCESS_DENIED, as for a real directory without FILE_FLAG_BACKUP_SEMANTICS (kernel32
+    // tests file.c test_CreateFileA's path table, "removeme"), never a real file masking it
+    // (issue 1268). CREATE_NEW reports the collision instead (below).
+    if (write || replaces || creates)
+        && !matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
+    {
+        let real = resolve_real(name);
+        if !host::fs::exists(&real) && overlay_dir_of(&real).is_some() {
+            super::set_last_error(5); // ERROR_ACCESS_DENIED
+            return crate::HANDLE::invalid();
+        }
+    }
     let path = if (write || replaces)
         && !matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
     {
