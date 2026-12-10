@@ -253,9 +253,12 @@ pub fn get_fourcc_codes(ctx: &mut Context, this: u32, count: u32, _codes: u32) -
 /// The primary surface (the GDI surface), if any.
 fn primary_surface() -> Option<std::rc::Rc<std::cell::RefCell<crate::ddraw::Surface>>> {
     let surfaces = state().surf.borrow();
+    // The newest one (Wine: ddraw->primary is the last primary created), so a primary an
+    // earlier DirectDraw object leaked isn't answered in place of this one's.
     surfaces
         .values()
-        .find(|s| s.borrow().desc.ddsCaps.dwCaps.bits() & DDSCAPS::PRIMARYSURFACE.bits() != 0)
+        .filter(|s| s.borrow().desc.ddsCaps.dwCaps.bits() & DDSCAPS::PRIMARYSURFACE.bits() != 0)
+        .max_by_key(|s| s.borrow().serial)
         .cloned()
 }
 

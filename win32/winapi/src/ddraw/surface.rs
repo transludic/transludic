@@ -124,7 +124,8 @@ pub fn is_lost(this: u32) -> DD {
 }
 
 /// Wine: dlls/ddraw/surface.c ddraw_surface7_Restore: a primary whose size no longer matches
-/// the display mode is DDERR_WRONGMODE (it keeps its size: no resize); otherwise a surface that
+/// the display mode, or whose format (bytes per pixel here) doesn't, is DDERR_WRONGMODE (it
+/// keeps its size: no resize); otherwise a surface that
 /// can be lost is restored with its flip chain (is_lost cleared), DD_OK.
 pub fn restore(this: u32) -> DD {
     let (s, _) = surf!("Restore", this);
@@ -132,8 +133,8 @@ pub fn restore(this: u32) -> DD {
         let s = s.borrow();
         if caps_has(&s, DDSCAPS::PRIMARYSURFACE) {
             let mode = state().ddraw.borrow().as_ref().map(|dd| dd.display_mode());
-            if let Some((w, h, _)) = mode {
-                if (w, h) != (s.desc.dwWidth, s.desc.dwHeight) {
+            if let Some((w, h, bytes)) = mode {
+                if (w, h) != (s.desc.dwWidth, s.desc.dwHeight) || bytes != s.bytes_per_pixel {
                     return DD::ERR_WRONGMODE;
                 }
             }
@@ -416,7 +417,8 @@ pub fn get_palette(ctx: &mut Context, this: u32, out: u32) -> DD {
     }
 }
 
-/// Wine: dlls/ddraw/surface.c ddraw_surface_set_palette: a surface that isn't palette-indexed
+/// Wine: dlls/ddraw/surface.c ddraw_surface_set_palette: a DDPCAPS_ALPHA palette on a surface
+/// that isn't a texture is DDERR_INVALIDSURFACETYPE; a surface that isn't palette-indexed
 /// is DDERR_INVALIDPIXELFORMAT; the new palette gets a reference and the old one loses the
 /// surface's; a primary's palette is the screen's (DDPCAPS_PRIMARYSURFACE moves to it) and the
 /// screen is shown with it.
@@ -435,6 +437,13 @@ pub fn set_palette(ctx: &mut Context, this: u32, palette: u32) -> DD {
             }
         }
     };
+    if let Some(p) = &new {
+        if p.borrow().flags & crate::ddraw::palette::DDPCAPS_ALPHA != 0
+            && !caps_has(&s.borrow(), DDSCAPS::TEXTURE)
+        {
+            return DD::ERR_INVALIDSURFACETYPE;
+        }
+    }
     const DDPF_PALETTEINDEXED: u32 = 0x1 | 0x1000 | 0x8 | 0x20;
     if s.borrow().desc.ddpfPixelFormat.dwFlags & DDPF_PALETTEINDEXED == 0 {
         return DD::ERR_INVALIDPIXELFORMAT;

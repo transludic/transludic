@@ -19,6 +19,7 @@ pub const DDPCAPS_PRIMARYSURFACE: u32 = 0x0000_0010;
 pub const DDPCAPS_ALLOW256: u32 = 0x0000_0040;
 pub const DDPCAPS_1BIT: u32 = 0x0000_0100;
 pub const DDPCAPS_2BIT: u32 = 0x0000_0200;
+pub const DDPCAPS_ALPHA: u32 = 0x0000_0400;
 
 pub struct Palette {
     /// The COM pointer.

@@ -80,7 +80,10 @@ fn primary(ctx: &mut Context, dd: u32) -> u32 {
 fn size_of_surface(ctx: &mut Context, s: u32) -> (u32, u32) {
     ctx.memory.write::<u32>(DESC, 108);
     assert_eq!(IDirectDrawSurface::GetSurfaceDesc(ctx, s, DESC), DD::OK);
-    (ctx.memory.read::<u32>(DESC + 12), ctx.memory.read::<u32>(DESC + 8))
+    (
+        ctx.memory.read::<u32>(DESC + 12),
+        ctx.memory.read::<u32>(DESC + 8),
+    )
 }
 
 #[test]
@@ -131,7 +134,10 @@ fn exclusive_mode_set_follows_wine() {
             // Inside the procedure: the new mode, and the primary already lost.
             assert_eq!(
                 *seen.borrow(),
-                [(800, 600, DD::ERR_SURFACELOST), (800, 600, DD::ERR_SURFACELOST)]
+                [
+                    (800, 600, DD::ERR_SURFACELOST),
+                    (800, 600, DD::ERR_SURFACELOST)
+                ]
             );
             assert_eq!(IDirectDrawSurface::IsLost(ctx, p), DD::ERR_SURFACELOST);
             assert_eq!(size_of_surface(ctx, p), (registry.0, registry.1));
@@ -153,6 +159,58 @@ fn exclusive_mode_set_follows_wine() {
                 IDirectDraw::SetCooperativeLevel(ctx, dd, hwnd, DDSCL_NORMAL),
                 DD::OK
             );
+        },
+    );
+}
+
+/// Wine's ddraw1.c test_primary_palette: a primary made in an 8 bpp mode, after a mode of the
+/// same size but 32 bpp, is DDERR_WRONGMODE on Restore and stays lost. test_gdi_surface: the GDI
+/// surface is this primary, the newest, even with an older one alive. test_palette_alpha: a
+/// DDPCAPS_ALPHA palette on a surface that isn't a texture is DDERR_INVALIDSURFACETYPE.
+#[test]
+fn same_size_other_format_is_wrongmode() {
+    in_own_process(
+        concat!(module_path!(), "::same_size_other_format_is_wrongmode"),
+        || {
+            let (mut ctx, _log) = setup(
+                Rc::new(RefCell::new((0, 0))),
+                Rc::new(RefCell::new(Vec::new())),
+            );
+            let ctx = &mut ctx;
+            unsafe { IDirectDrawPalette::VTABLE = 0x8128 };
+            let hwnd = 1;
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, hwnd, DDSCL_EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            // An older primary, left alive.
+            let old = primary(ctx, dd);
+            assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 8), DD::OK);
+            let p = primary(ctx, dd);
+            assert_eq!(IDirectDraw::GetGDISurface(ctx, dd, OUT), DD::OK);
+            assert_eq!(ctx.memory.read::<u32>(OUT), p);
+            assert_ne!(p, old);
+            IDirectDrawSurface::Release(ctx, p);
+
+            // DDPCAPS_8BIT | ALLOW256 | ALPHA: not on a primary.
+            ctx.memory[0x3000..][..1024].fill(0);
+            assert_eq!(
+                IDirectDraw::CreatePalette(ctx, dd, 0x4 | 0x40 | 0x400, 0x3000, OUT, 0),
+                DD::OK
+            );
+            let pal = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDrawSurface::SetPalette(ctx, p, pal),
+                DD::ERR_INVALIDSURFACETYPE
+            );
+
+            assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 32), DD::OK);
+            assert_eq!(size_of_surface(ctx, p), (640, 480));
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, p), DD::ERR_SURFACELOST);
+            assert_eq!(IDirectDrawSurface::Restore(ctx, p), DD::ERR_WRONGMODE);
+            assert_eq!(IDirectDrawSurface::IsLost(ctx, p), DD::ERR_SURFACELOST);
         },
     );
 }
