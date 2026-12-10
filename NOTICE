@@ -65,8 +65,7 @@ Copyright lines of the Wine files each one derives from are at its top.
   dlls/ddraw and dlls/wined3d/device.c); msvcrt/cxx_eh.rs, rtti.rs
   (dlls/msvcrt C++ exceptions and RTTI); msvcrt/strftime.rs,
   msvcr71.rs, locale.rs and string.rs ERRLIST (dlls/msvcrt); msvcrt/startup.rs
-  exception_filter; kernel32/sort.rs and the nls_*.bin sort tables (from
-  nls/sortdefault.nls); kernel32/memstatus_wine.rs (GlobalMemoryStatus's clamps);
+  exception_filter; kernel32/memstatus_wine.rs (GlobalMemoryStatus's clamps);
   kernel32/heap_realloc_tests.rs (two HeapReAlloc checks);
   kernel32/wine_ported_tests.rs; opengl32/pixelformat.rs (choose) and
   glcov_tests.rs; ddraw/flip_chain.rs (flip chains and the cleanup's detach

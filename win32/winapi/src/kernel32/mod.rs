@@ -30,7 +30,6 @@ pub mod osversion;
 mod process;
 mod resource;
 mod seh;
-mod sort;
 mod state;
 mod strings;
 mod sync;
@@ -76,3 +75,5 @@ pub use unimpl::*;
 mod locale_tests;
 #[cfg(test)]
 mod wine_ported_tests;
+#[cfg(test)]
+mod sort_locale_tests;
