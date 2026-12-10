@@ -626,6 +626,8 @@ pub mod IDirect3D3 {
         }
         {
             let mut st = lock();
+            // Wine: dlls/ddraw/device.c d3d_device_create (device->target is the surface).
+            st.rt_surface = target;
             st.map_blend = None;
             st.viewport = 0;
             st.device_viewports.clear();
@@ -966,6 +968,8 @@ pub mod IDirect3DDevice3 {
             .find(|a| surf(*a).is_some_and(|x| x.caps & DDSCAPS_ZBUFFER != 0))
             .and_then(surf)
             .map_or(0, |x| x.obj);
+        // Wine: dlls/ddraw/device.c d3d_device3_SetRenderTarget (target_public).
+        lock().rt_surface = target;
         let mut st = d3d9::lock();
         st.render_targets[0] = s.obj;
         st.depth_stencil = z;
@@ -976,7 +980,10 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn GetRenderTarget(ctx: &mut Context, _this: u32, surface: u32) -> u32 {
         note("IDirect3DDevice3::GetRenderTarget");
-        let rt = d3d9::lock().render_targets[0];
+        // The surface, not d3d9's render target object: after a Flip the back buffer's object
+        // is the old front buffer's, and the program still draws into the back buffer
+        // (Wine: dlls/ddraw/device.c d3d_device3_GetRenderTarget returns target_public).
+        let rt = lock().rt_surface;
         surface_addref(rt);
         out_ptr(ctx, surface, rt);
         DD_OK
