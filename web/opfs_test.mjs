@@ -45,7 +45,7 @@ class SyncFileH {
         resize(n);
       }),
       write(bytes, { at = 0 } = {}) {
-        const n = Math.max(0, Math.min(bytes.length, fs.quota - at));
+        const n = fs.shortWrite ? 0 : Math.max(0, Math.min(bytes.length, fs.quota - at));
         if (at + n > f.data.length) resize(at + n);
         f.data.set(bytes.subarray(0, n), at);
         return n;
@@ -168,7 +168,7 @@ function reset() {
   fs.getFileDelay = 0;
   fs.writeDelay = 0;
   fs.writes = 0;
-  Object.assign(fs, { syncOnly: false, syncPromises: false, quota: Infinity, failWrite: false, aborts: 0 });
+  Object.assign(fs, { syncOnly: false, syncPromises: false, shortWrite: false, quota: Infinity, failWrite: false, aborts: 0 });
   Object.assign(server, { ignoreRange: false, offline: false, log: [], headerDelay: 0 });
   server.faults.clear();
   server.slow.clear();
@@ -404,6 +404,11 @@ for (const promises of [false, true]) await test(`a save that fails for space (S
   assert(await files.write("save.sav", save(1000, 3)), "a shorter save");
   d = await saved();
   assert(d.length === 1000 && d.every((v) => v === 3), `a shorter save replaces it whole (${d.length} bytes)`);
+  fs.shortWrite = true;
+  assert(!(await files.write("save.sav", save(1500, 5))), "a write that comes short fails");
+  fs.shortWrite = false;
+  d = await saved();
+  assert(d.length === 1000 && d.every((v) => v === 3), `after a short write, the old length (${d.length} bytes)`);
   assert(await files.write("save.sav", save(3500, 4)), "a longer save that fits");
   d = await saved();
   assert(d.length === 3500 && d.every((v) => v === 4), `a longer save (${d.length} bytes)`);

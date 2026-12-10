@@ -210,6 +210,25 @@ for (const locked of [true, false]) {
   });
 }
 
+// A chorded release waits as a real release does (a quick second-button click isn't lost under
+// ?fps), and a move whose `button` names a button that didn't change sends nothing.
+{
+  const mod = await load("");
+  const p = page(mod, { scale: 1, locked: true, touchLook: false });
+  const at = { clientX: 110.5, clientY: 120.5 };
+  p.canvas.onpointerdown(new PointerEvent("pointerdown", { ...at, button: 0, buttons: 1 }));
+  p.canvas.onpointermove(new PointerEvent("pointermove", { ...at, button: 0, buttons: 1, movementX: 3 }));
+  p.canvas.onpointermove(new PointerEvent("pointermove", { ...at, button: 2, buttons: 3 }));
+  p.canvas.onpointermove(new PointerEvent("pointermove", { ...at, button: 2, buttons: 1 }));
+  const now = p.sent().filter((m) => m[0] === 2 || m[0] === 3).map((m) => [m[0], m[3] & 0xffff]);
+  await new Promise((ok) => setTimeout(ok, 100));
+  const later = p.sent().filter((m) => m[0] === 2 || m[0] === 3).map((m) => [m[0], m[3] & 0xffff]);
+  test("a quick chorded click's release waits a step; an unchanged button sends nothing", () => {
+    eq(now, [[2, 1], [2, 4]], "at once");
+    eq(later, [[3, 4]], "a step later");
+  });
+}
+
 // A mouse press without pointer lock captures the pointer (issue 956): the release reaches the
 // game wherever the pointer is let go (over the menu button, a touch chip), not stuck down.
 {

@@ -427,13 +427,13 @@ export class WebGPUPlayer {
             case Op.Viewport: {
               const v = [f[p]!, f[p + 1]!, f[p + 2]!, f[p + 3]!, f[p + 4]!, f[p + 5]!];
               this.shadow.viewport = v;
-              if (this.pass) { this.pass.setViewport(v[0], v[1], v[2], v[3], v[4], v[5]); this.commands++; }
+              if (this.pass) this.setViewport(v);
               break;
             }
             case Op.Scissor: {
               const s = [u[p]!, u[p + 1]!, u[p + 2]!, u[p + 3]!];
               this.shadow.scissor = s;
-              if (this.pass) { this.pass.setScissorRect(s[0], s[1], s[2], s[3]); this.commands++; }
+              if (this.pass) this.setScissor(s);
               break;
             }
             case Op.StencilRef:
@@ -941,8 +941,8 @@ export class WebGPUPlayer {
    * then fails). */
   private setViewport(v: number[]) {
     const t = this.targets;
-    const x = Math.min(v[0]!, t.w), y = Math.min(v[1]!, t.h);
-    this.pass.setViewport(x, y, Math.min(v[2]!, t.w - x), Math.min(v[3]!, t.h - y), v[4], v[5]);
+    const x = Math.min(Math.max(v[0]!, 0), t.w), y = Math.min(Math.max(v[1]!, 0), t.h);
+    this.pass.setViewport(x, y, Math.max(0, Math.min(v[2]!, t.w - x)), Math.max(0, Math.min(v[3]!, t.h - y)), v[4], v[5]);
     this.commands++;
   }
 

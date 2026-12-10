@@ -1382,28 +1382,25 @@ export class ProgramFiles {
       const handle = await at.getFileHandle(name, { create: true });
       if (!("createWritable" in handle)) {
         const sync = await (handle as any).createSyncAccessHandle();
+        // Never truncate first (issue 957): a full disk would leave the previous save empty. Grow
+        // to the new length first (only that needs space, and the old bytes stay as they were),
+        // then overwrite, then cut a longer old file down; on any failure, back to the old
+        // length. (Awaited: Safari before 16.4 has getSize, truncate, flush and close return
+        // promises.)
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+        let old: number | undefined;
         try {
-          // Never truncate first (issue 957): a full disk would leave the previous save empty. Grow
-          // to the new length first (only that needs space, and the old bytes stay as they were),
-          // then overwrite, then cut a longer old file down.
-          // (Awaited: Safari before 16.4 has getSize, truncate, flush and close return promises.)
-          const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-          const old: number = await sync.getSize();
-          if (bytes.length > old) {
-            try {
-              await sync.truncate(bytes.length);
-            } catch (e) {
-              try {
-                await sync.truncate(old);
-              } catch {}
-              throw e;
-            }
-          }
+          old = (await sync.getSize()) as number;
+          if (bytes.length > old) await sync.truncate(bytes.length);
           if (sync.write(bytes, { at: 0 }) !== bytes.length) throw new Error("short write");
           if (bytes.length < old) await sync.truncate(bytes.length);
           await sync.flush();
+        } catch (e) {
+          if (old !== undefined) await Promise.resolve().then(() => sync.truncate(old)).catch(() => {});
+          throw e;
         } finally {
-          await sync.close();
+          // (A close that fails after a good write doesn't make it a failed save.)
+          await Promise.resolve().then(() => sync.close()).catch(() => {});
         }
         return true;
       }

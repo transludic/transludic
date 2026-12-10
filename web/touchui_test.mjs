@@ -82,9 +82,6 @@ await test("a press queued behind a release is dropped when everything is let go
   assert(mine.at(-1) === false, `ends ${mine.join()}`);
 });
 
-// The controls show at once only on a touch screen: a coarse pointer without touch points (a desktop
-// browser with a tablet or pen driver) leaves them for the first touch, so they never cover a mouse
-// (issue 307).
 // Issue 954: a backslash before ";" in the table escaped it, so every key after ] was one off.
 await test("the soft keyboard's punctuation: each character is its own US key", async () => {
   const want = {
@@ -101,6 +98,9 @@ await test("the soft keyboard's punctuation: each character is its own US key", 
   }
 });
 
+// The controls show at once only on a touch screen: a coarse pointer without touch points (a desktop
+// browser with a tablet or pen driver) leaves them for the first touch, so they never cover a mouse
+// (issue 307).
 for (const [coarse, points, want] of [[true, 0, false], [true, 5, true], [false, 5, false], [false, 0, false]]) {
   await test(`controls at start: pointer coarse ${coarse}, ${points} touch points: ${want ? "shown" : "on first touch"}`, () => {
     const saved = [globalThis.matchMedia, Object.getOwnPropertyDescriptor(globalThis, "navigator"), globalThis.document];

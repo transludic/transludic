@@ -118,6 +118,7 @@ class MessageQueue implements PadSink {
       debug(e);
       if (e.pointerType === "mouse") {
         this.mouseDownAt = performance.now();
+        this.mouseButtons = e.buttons;
         // A mouse has no implicit capture: without it the release lands on whatever is under
         // the pointer by then (the menu button, a touch chip) and the game's button stays down
         // (issue 956). Under pointer lock every event comes here anyway.
@@ -338,11 +339,8 @@ class MessageQueue implements PadSink {
         return;
       }
       if (!touch && e.type === "pointerup") {
-        // A click whose press and release land in the same frame can be lost under ?fps (the
-        // game samples its buttons once a frame): the release waits until the press is
-        // TOUCH_STEP_MS old, as a tap's does.
-        const wait = this.mouseDownAt + TOUCH_STEP_MS - performance.now();
-        if (wait > 0) return void setTimeout(() => this.enqueue(e), wait);
+        this.mouseButtons = e.buttons;
+        return this.mouseRelease(e);
       }
       if (!touch && e.type === "pointermove" && document.pointerLockElement === dom) {
         // Scaled by the player's mouse speed (mousespeed.ts; the fractions carry over).
@@ -362,10 +360,18 @@ class MessageQueue implements PadSink {
       // A second mouse button pressed or released while another is held comes as a pointermove
       // whose `button` names it (pointer events send pointerdown/up only for the first down and
       // the last up): the game gets that button's change, after the motion (issue 955).
-      if (e.pointerType === "mouse" && e.button >= 0) {
-        const down = (e.buttons & (BUTTON_BITS[e.button] ?? 0)) !== 0;
-        if (down) this.mouseDownAt = performance.now();
-        this.enqueue(new PointerEvent(down ? "pointerdown" : "pointerup", e));
+      // Only when that button's bit flipped (a browser reporting 0 for plain moves would
+      // otherwise press or release the left button at every move).
+      if (e.pointerType !== "mouse") return;
+      const bit = e.button >= 0 ? (BUTTON_BITS[e.button] ?? 0) : 0;
+      const flipped = (e.buttons ^ this.mouseButtons) & bit;
+      this.mouseButtons = e.buttons;
+      if (!flipped) return;
+      if (e.buttons & bit) {
+        this.mouseDownAt = performance.now();
+        this.enqueue(new PointerEvent("pointerdown", e));
+      } else {
+        this.mouseRelease(new PointerEvent("pointerup", e));
       }
     };
     dom.onpointercancel = (e) => other(new PointerEvent("pointerup", e), true);
@@ -402,6 +408,16 @@ class MessageQueue implements PadSink {
   }
   /** When a mouse button last went down (performance.now()). */
   private mouseDownAt = 0;
+  /** The mouse's buttons as last seen (PointerEvent.buttons): which one a chorded move changed. */
+  private mouseButtons = 0;
+  /** A mouse button's release. A click whose press and release land in the same frame can be
+   * lost under ?fps (the game samples its buttons once a frame): the release waits until the
+   * press is TOUCH_STEP_MS old, as a tap's does. */
+  private mouseRelease(e: PointerEvent) {
+    const wait = this.mouseDownAt + TOUCH_STEP_MS - performance.now();
+    if (wait > 0) return void setTimeout(() => this.enqueue(e), wait);
+    this.enqueue(e);
+  }
 
   /** The game's cursor to the bottom-right corner (tapSelect), after the tap's click. Not on a
    * timer: user32 (MessageQueue::cursor_to) holds the move back until the program has read the
@@ -857,10 +873,10 @@ function debug(e: PointerEvent) {
  * or window, a file call that failed). */
 const SYNC_FAILED = -1;
 
-/** MouseEvent.buttons (1 left, 2 right, 4 middle) as host::MouseButton (1 left, 2 middle, 4 right). */
 /** PointerEvent.buttons' bit for each PointerEvent.button (left, middle, right, back, forward). */
 const BUTTON_BITS = [1, 4, 2, 8, 16];
 
+/** MouseEvent.buttons (1 left, 2 right, 4 middle) as host::MouseButton (1 left, 2 middle, 4 right). */
 function hostButtons(b: number): number {
   return (b & 1) | ((b & 4) >> 1) | ((b & 2) << 1);
 }
