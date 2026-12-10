@@ -2,6 +2,7 @@
 import type * as exe from "./exe/basicdd/basicdd.js";
 import { exeBase, setVariant, wasmBase } from "./config.js";
 import { diag, installDiag } from "./diag.js";
+import { loadModule } from "./modload.js";
 
 installDiag("program worker");
 
@@ -95,10 +96,15 @@ async function run(start: StartMessage) {
   // ~90 MB more of the renderer for the whole run once a module is under ~80 MB (Blood Money's
   // 66 MB; 89 MB didn't), and nothing of it compiling from bytes (it loses Chrome's code cache for
   // return visits; JavaScriptCore compiles from bytes as fast).
-  const source = await (start.split ? (await wasmResponse(name)).arrayBuffer() : wasmResponse(name));
+  // (Fetched again if the download breaks partway: loadModule.)
+  let source: Response | ArrayBuffer | undefined;
   let exports: any;
   try {
-    exports = await exe.default({ module_or_path: source, memory });
+    exports = await loadModule(
+      async () => (source = await (start.split ? (await wasmResponse(name)).arrayBuffer() : wasmResponse(name))),
+      (s) => exe.default({ module_or_path: s, memory }),
+      (text) => console.warn(text),
+    );
   } finally {
     Object.assign(WebAssembly, { instantiateStreaming, instantiate });
   }
