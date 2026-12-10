@@ -349,9 +349,16 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
         if let Some(dc) = dc {
             gdi32::lock().release_dc(dc);
         }
-        // The primary is gone: the window's GDI frames are shown again (Window::flush).
+        // The primary is gone: the window's GDI frames are shown again (Window::flush), unless
+        // another live surface still shows on that window (a second primary).
         if let Target::Window(window) = &surface.target {
-            window.borrow_mut().ddraw_primary = false;
+            let other = state().surf.borrow().values().any(|s| {
+                s.try_borrow()
+                    .is_ok_and(|s| matches!(&s.target, Target::Window(w) if Rc::ptr_eq(w, window)))
+            });
+            if !other {
+                window.borrow_mut().ddraw_primary = false;
+            }
         }
         // Games recreate surfaces when changing screens, so returning the
         // pixels keeps the heap from growing without bound.
@@ -1361,7 +1368,8 @@ pub(crate) static PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 
 /// Offscreen surfaces' host texture uploads (Surface::update_texture), for the tests.
 #[cfg(test)]
-pub(crate) static TEXTURE_UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static TEXTURE_UPLOADS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// A surface's pixels for the host (Surface::frame).
 enum Frame<'a> {

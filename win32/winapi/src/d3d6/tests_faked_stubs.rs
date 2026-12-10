@@ -54,22 +54,45 @@ fn stubs_are_logged() {
         );
         assert_eq!(IDirectDrawSurface4::SetColorKey(ctx, 0, 2, 0), DD_OK);
         for what in [
-            "IDirect3DDevice3::BeginIndexed",
-            "IDirect3DDevice3::Vertex",
-            "IDirect3DDevice3::Index",
-            "IDirect3DDevice3::End",
             "IDirect3DDevice3::ComputeSphereVisibility",
-            "IDirect3DViewport3::TransformVertices",
-            "IDirect3DViewport3::LightElements",
             "IDirect3DViewport3::AddLight",
             "IDirect3DViewport3::DeleteLight",
-            "IDirect3DViewport3::NextLight",
-            "IDirectDraw::DuplicateSurface",
-            "IDirectDraw4::DuplicateSurface",
-            "IDirectDrawSurface4::BltBatch",
             "IDirectDrawSurface4::SetColorKey",
         ] {
             assert!(hit(what), "{what} logged");
         }
+        // Never fatal in strict mode: the refusals are logged by their dllexport wrappers as
+        // "ignores-fails" (soft), with no inner faked! of a fatal kind; the two that do less
+        // and succeed log soft kinds.
+        use crate::stub_kind::IGNORES_FAILS;
+        for (what, kind) in [
+            ("BeginIndexed", IDirect3DDevice3::BeginIndexed_STUB),
+            ("Vertex", IDirect3DDevice3::Vertex_STUB),
+            ("Index", IDirect3DDevice3::Index_STUB),
+            ("End", IDirect3DDevice3::End_STUB),
+            (
+                "TransformVertices",
+                IDirect3DViewport3::TransformVertices_STUB,
+            ),
+            ("LightElements", IDirect3DViewport3::LightElements_STUB),
+            ("NextLight", IDirect3DViewport3::NextLight_STUB),
+            ("DuplicateSurface", IDirectDraw::DuplicateSurface_STUB),
+            ("DuplicateSurface4", IDirectDraw4::DuplicateSurface_STUB),
+            ("BltBatch", IDirectDrawSurface4::BltBatch_STUB),
+        ] {
+            assert_eq!(kind, IGNORES_FAILS, "{what}: the wrapper logs it soft");
+        }
+        let fatal: Vec<_> = crate::faked::snapshot()
+            .into_iter()
+            .filter(|(k, area, _, n)| {
+                *area == "d3d6" && *n > 0 && !matches!(*k, "ignores-fails" | "differs")
+            })
+            .map(|(_, _, w, _)| w)
+            .filter(|w| {
+                !w.starts_with("IDirect3DViewport3::AddLight")
+                    && !w.starts_with("IDirect3DViewport3::DeleteLight")
+            })
+            .collect();
+        assert!(fatal.is_empty(), "fatal d3d6 sites hit: {fatal:?}");
     });
 }

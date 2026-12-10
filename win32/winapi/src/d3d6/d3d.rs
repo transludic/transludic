@@ -1030,7 +1030,6 @@ pub mod IDirect3DDevice3 {
         _flags: u32,
     ) -> u32 {
         note("IDirect3DDevice3::BeginIndexed");
-        crate::faked::faked!("d3d6", "IDirect3DDevice3::BeginIndexed/Vertex/Index/End: immediate-mode primitives aren't drawn (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1038,7 +1037,6 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn Vertex(_ctx: &mut Context, _this: u32, _vertex: u32) -> u32 {
         note("IDirect3DDevice3::Vertex");
-        crate::faked::faked!("d3d6", "IDirect3DDevice3::Vertex: immediate-mode primitives aren't drawn (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1046,7 +1044,6 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn Index(_ctx: &mut Context, _this: u32, _wVertexIndex: u32) -> u32 {
         note("IDirect3DDevice3::Index");
-        crate::faked::faked!("d3d6", "IDirect3DDevice3::Index: immediate-mode primitives aren't drawn (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1054,7 +1051,6 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn End(_ctx: &mut Context, _this: u32, _dwFlags: u32) -> u32 {
         note("IDirect3DDevice3::End");
-        crate::faked::faked!("d3d6", "IDirect3DDevice3::End: immediate-mode primitives aren't drawn (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1338,7 +1334,8 @@ pub mod IDirect3DDevice3 {
         ret: u32,
     ) -> u32 {
         note("IDirect3DDevice3::ComputeSphereVisibility");
-        crate::faked::faked!("d3d6", "IDirect3DDevice3::ComputeSphereVisibility: every sphere is reported visible (no clip test)");
+        // Soft (review ddcov5-fixes ae6dd819): does less than Wine, which clip-tests each sphere.
+        crate::faked::faked!(kind: "differs", "d3d6", "IDirect3DDevice3::ComputeSphereVisibility: every sphere is reported visible (no clip test; Wine tests each)");
         for i in 0..sphere_count {
             ctx.memory.write::<u32>(ret + 4 * i, 0);
         }
@@ -1419,7 +1416,10 @@ fn clear(
     // Only the rects that are in guest memory (issue 1037: a count from the program was
     // collected whole, however large; Windows would fault reading past the memory).
     let r: Vec<[i32; 4]> = (0..crate::guest::rect_count_in_memory(&ctx.memory, rects, count))
-        .map(|i| ctx.memory.read::<[i32; 4]>(rects.wrapping_add(i.wrapping_mul(16))))
+        .map(|i| {
+            ctx.memory
+                .read::<[i32; 4]>(rects.wrapping_add(i.wrapping_mul(16)))
+        })
         .collect();
     let saved = d3d9::lock().viewport;
     apply_viewport(vp);
@@ -1485,7 +1485,9 @@ pub mod IDirect3DViewport3 {
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirect3DViewport3::QueryInterface");
         match iid_name(ctx, riid) {
-            Some("IDirect3DViewport3" | "IDirect3DViewport2" | "IDirect3DViewport" | "IUnknown") => {
+            Some(
+                "IDirect3DViewport3" | "IDirect3DViewport2" | "IDirect3DViewport" | "IUnknown",
+            ) => {
                 AddRef(ctx, this);
                 out_ptr(ctx, ppvObject, this);
                 DD_OK
@@ -1582,7 +1584,6 @@ pub mod IDirect3DViewport3 {
         _offscreen: u32,
     ) -> u32 {
         note("IDirect3DViewport3::TransformVertices");
-        crate::faked::faked!("d3d6", "IDirect3DViewport3::TransformVertices: refused (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1590,7 +1591,6 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn LightElements(_ctx: &mut Context, _this: u32, _element_count: u32, _data: u32) -> u32 {
         note("IDirect3DViewport3::LightElements");
-        crate::faked::faked!("d3d6", "IDirect3DViewport3::LightElements: refused (DDERR_UNSUPPORTED)");
         DDERR_UNSUPPORTED
     }
 
@@ -1650,7 +1650,10 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn AddLight(_ctx: &mut Context, _this: u32, _light: u32) -> u32 {
         note("IDirect3DViewport3::AddLight");
-        crate::faked::faked!("d3d6", "IDirect3DViewport3::AddLight: accepted, but the viewport's lights don't light anything");
+        crate::faked::faked!(
+            "d3d6",
+            "IDirect3DViewport3::AddLight: accepted, but the viewport's lights don't light anything"
+        );
         DD_OK
     }
 
@@ -1658,7 +1661,10 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn DeleteLight(_ctx: &mut Context, _this: u32, _light: u32) -> u32 {
         note("IDirect3DViewport3::DeleteLight");
-        crate::faked::faked!("d3d6", "IDirect3DViewport3::DeleteLight: accepted; the viewport keeps no lights");
+        crate::faked::faked!(
+            "d3d6",
+            "IDirect3DViewport3::DeleteLight: accepted; the viewport keeps no lights"
+        );
         DD_OK
     }
 
@@ -1666,7 +1672,6 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn NextLight(_ctx: &mut Context, _this: u32, _ref_: u32, _light: u32, _flags: u32) -> u32 {
         note("IDirect3DViewport3::NextLight");
-        crate::faked::faked!("d3d6", "IDirect3DViewport3::NextLight: refused (DDERR_UNSUPPORTED; the viewport keeps no lights)");
         DDERR_UNSUPPORTED
     }
 
@@ -1833,11 +1838,28 @@ pub mod IDirect3DTexture2 {
         note("IDirect3DTexture2::Load");
         // Copy the source's levels into this texture's (a system-memory texture into the
         // video-memory one): level by level down both mip chains, where the sizes match.
-        let (mut dst, mut src) = (surface_of(this), surface_of(texture));
+        let (dst, src) = (surface_of(this), surface_of(texture));
         // Wine: dlls/ddraw/surface.c d3d_texture2_Load: loading a texture into itself is D3D_OK.
         if dst == src {
             return DD_OK;
         }
+        // The destination palettes this Load gave new entries: each is shown once, after the
+        // levels (review ddcov5-fixes ae6dd819: a SetEntries per level re-converted the screen
+        // chain or rewrote the texture palette slot for every mip level).
+        let mut changed: Vec<u32> = Vec::new();
+        let result = load_levels(ctx, dst, src, &mut changed);
+        for pal in changed {
+            let entries = lock().palettes.get(&pal).copied();
+            if let Some(entries) = entries {
+                super::ddraw::palette_changed(ctx, pal, &entries);
+            }
+        }
+        result
+    }
+
+    /// Load's level-by-level copy; the destination palettes it changed go in `changed`.
+    // Wine: dlls/ddraw/surface.c d3d_texture2_Load
+    fn load_levels(ctx: &mut Context, mut dst: u32, mut src: u32, changed: &mut Vec<u32>) -> u32 {
         loop {
             let (Some(d), Some(s)) = (surf(dst), surf(src)) else {
                 break;
@@ -1849,13 +1871,19 @@ pub mod IDirect3DTexture2 {
                 if d.palette == 0 {
                     return DDERR_NOPALETTEATTACHED;
                 }
-                let entries = lock().palettes.get(&s.palette).copied();
-                if let Some(entries) = entries {
-                    let at = heap_alloc(ctx, 1024);
-                    let bytes: Vec<u8> = entries.iter().flatten().copied().collect();
-                    crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
-                    IDirectDrawPalette::SetEntries(ctx, d.palette, 0, 0, 256, at);
-                    heap_free(ctx, at);
+                // Shared with the source: nothing to copy. Otherwise the entries, straight
+                // into the destination palette (Wine: IDirectDrawPalette_SetEntries of all 256).
+                if s.palette != d.palette {
+                    let mut st = lock();
+                    let entries = st.palettes.get(&s.palette).copied();
+                    if let (Some(entries), Some(to)) = (entries, st.palettes.get_mut(&d.palette))
+                        && *to != entries
+                    {
+                        *to = entries;
+                        if !changed.contains(&d.palette) {
+                            changed.push(d.palette);
+                        }
+                    }
                 }
             }
             if let Some(k) = s.ckey

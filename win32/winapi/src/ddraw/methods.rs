@@ -143,7 +143,8 @@ fn raster_clock_ns() -> u64 {
 
 /// The raster clock of unit tests (raster_clock_ns).
 #[cfg(test)]
-pub(crate) static TEST_RASTER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static TEST_RASTER_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// The fake raster position Wine gives (dlls/wined3d/directx.c
 /// wined3d_output_get_raster_status): a 60 Hz frame of the mode's height plus 20 blank lines,
@@ -386,7 +387,10 @@ pub fn get_available_vid_mem(ctx: &mut Context, this: u32, total: u32, free: u32
         .saturating_mul(4)
         .saturating_mul(h);
     let left = VIDEO_MEMORY.saturating_sub(fb);
-    for (p, v) in [(free, left.saturating_sub(video_memory_used(this))), (total, left)] {
+    for (p, v) in [
+        (free, left.saturating_sub(video_memory_used(this))),
+        (total, left),
+    ] {
         if p != 0 && !put_u32(ctx, "IDirectDraw::GetAvailableVidMem", p, v) {
             return DD::ERR_INVALIDPARAMS;
         }
@@ -906,7 +910,21 @@ fn trial_surface(ctx: &mut Context, this: u32, desc: &DDSURFACEDESC2) -> Option<
     if coop & (DDSCL_NORMAL | DDSCL_EXCLUSIVE) == 0 {
         return None;
     }
-    if desc.ddsCaps.dwCaps.bits() & (DDSCAPS::FRONTBUFFER.bits() | DDSCAPS::BACKBUFFER.bits()) != 0 {
+    if desc.ddsCaps.dwCaps.bits() & (DDSCAPS::FRONTBUFFER.bits() | DDSCAPS::BACKBUFFER.bits()) != 0
+    {
+        return None;
+    }
+    // A second primary beside a live one is refused (DDERR_PRIMARYSURFACEALREADYEXISTS, as
+    // Windows' ddraw answers): no trial, no callback. Making one and releasing it would end
+    // the live primary's hold on the window (ddraw_primary), so GDI frames would paint over
+    // the game (review ddcov5-fixes ae6dd819). Wine's ddraw7_CreateSurface has no such check:
+    // a deliberate difference, logged.
+    if desc.ddsCaps.dwCaps.contains(DDSCAPS::PRIMARYSURFACE) && primary_surface().is_some() {
+        crate::faked::faked!(
+            kind: "differs",
+            "ddraw",
+            "EnumSurfaces(CANBECREATED) of a primary while one exists: refused (Windows' PRIMARYSURFACEALREADYEXISTS; Wine makes a trial one)"
+        );
         return None;
     }
     let mut d = desc.clone();

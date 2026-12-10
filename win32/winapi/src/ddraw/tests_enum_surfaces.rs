@@ -149,3 +149,44 @@ fn enum_surfaces_as_wine() {
         assert_eq!(seen.borrow().n, 0);
     });
 }
+
+/// EnumSurfaces(CANBECREATED | MATCH) for a primary while one is live: refused, no callback,
+/// and the live primary keeps the window (ddraw_primary), so GDI frames don't paint over it
+/// (review ddcov5-fixes ae6dd819: the trial made and released a second primary, clearing it).
+#[test]
+fn can_be_created_primary_beside_a_live_one() {
+    in_own_process(
+        concat!(module_path!(), "::can_be_created_primary_beside_a_live_one"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x40_0000);
+            crate::user32::create_host_window("t", 640, 480);
+            unsafe {
+                IDirectDraw::VTABLE = 0x8100;
+                IDirectDrawSurface::VTABLE = 0x8110;
+                IDirectDrawSurface7::VTABLE = 0x8120;
+            }
+            let seen = Rc::new(RefCell::new(Seen::default()));
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirectDraw::SetCooperativeLevel(ctx, dd, 0, 8), DD::OK);
+            desc(ctx, 0x1, 0, 0, 0x200); // DDSD_CAPS, PRIMARYSURFACE
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            let window = crate::user32::state().window.borrow().clone().unwrap();
+            assert!(window.borrow().ddraw_primary);
+            count(&seen);
+            desc(ctx, 0x7, 640, 480, 0x200);
+            assert_eq!(
+                IDirectDraw::EnumSurfaces(ctx, dd, CANBECREATED | MATCH, DESC, 0, CALLBACK_3),
+                DD::OK
+            );
+            assert_eq!(seen.borrow().n, 0, "no trial primary, no callback");
+            assert!(
+                window.borrow().ddraw_primary,
+                "the live primary keeps the window"
+            );
+        },
+    );
+}

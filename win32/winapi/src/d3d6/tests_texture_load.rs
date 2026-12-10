@@ -64,3 +64,52 @@ fn load_copies_palette_and_color_key_as_wine() {
         },
     );
 }
+
+/// A source and destination sharing one palette: Load copies nothing and leaves the texture
+/// palette slot alone (review ddcov5-fixes ae6dd819: a SetEntries ran per mip level, rewriting
+/// the slot or re-converting the screen chain each Load).
+#[test]
+fn load_with_a_shared_palette_copies_nothing() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::load_with_a_shared_palette_copies_nothing"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+            unsafe { IDirectDrawSurface4::VTABLE = 0x8300 };
+            let shared = 0x7000_0020;
+            let mut entries = [[0u8; 4]; 256];
+            entries[1] = [9, 8, 7, 0];
+            lock().palettes.insert(shared, entries);
+            let (src, dst) = (texture(ctx, 2), texture(ctx, 2));
+            for t in [src, dst] {
+                let mut st = lock();
+                let levels: Vec<u32> = std::iter::once(t)
+                    .chain(
+                        st.surfaces
+                            .get(&t)
+                            .map(|s| s.attached.clone())
+                            .unwrap_or_default(),
+                    )
+                    .collect();
+                for l in levels {
+                    if let Some(s) = st.surfaces.get_mut(&l) {
+                        s.palette = shared;
+                    }
+                }
+            }
+            let sentinel = [[0x55u8; 4]; 256];
+            d3d9::lock().palettes.insert(0, sentinel);
+            assert_eq!(IDirect3DTexture2::Load(ctx, dst, src), DD_OK);
+            assert_eq!(d3d9::lock().palettes.get(&0).copied(), Some(sentinel));
+            assert_eq!(
+                lock().palettes.get(&shared).map(|p| p[1]),
+                Some([9, 8, 7, 0])
+            );
+        },
+    );
+}
