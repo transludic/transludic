@@ -845,8 +845,13 @@ pub mod IDirect3DDevice3 {
 
     /// HRESULT (IDirect3DViewport3 *viewport)
     #[win32_derive::dllexport]
+    // Wine: dlls/ddraw/device.c d3d_device3_AddViewport (NULL: DDERR_INVALIDPARAMS; the device
+    // holds a reference on each viewport it has)
     pub fn AddViewport(_ctx: &mut Context, _this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice3::AddViewport");
+        if viewport == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
         let mut st = lock();
         if !st.device_viewports.contains(&viewport) {
             st.device_viewports.push(viewport);
@@ -859,12 +864,21 @@ pub mod IDirect3DDevice3 {
 
     /// HRESULT (IDirect3DViewport3 *viewport)
     #[win32_derive::dllexport]
+    // Wine: dlls/ddraw/device.c d3d_device3_DeleteViewport (NULL, or a viewport the device
+    // doesn't have: DDERR_INVALIDPARAMS; the current one is unset; AddViewport's reference is
+    // released)
     pub fn DeleteViewport(_ctx: &mut Context, _this: u32, viewport: u32) -> u32 {
         note("IDirect3DDevice3::DeleteViewport");
         let mut st = lock();
+        if viewport == 0 || !st.device_viewports.contains(&viewport) {
+            return DDERR_INVALIDPARAMS;
+        }
         st.device_viewports.retain(|v| *v != viewport);
         if st.viewport == viewport {
             st.viewport = 0;
+        }
+        if let Some(v) = st.viewports.get_mut(&viewport) {
+            v.refs = v.refs.saturating_sub(1);
         }
         DD_OK
     }
