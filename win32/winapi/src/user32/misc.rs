@@ -259,6 +259,7 @@ pub(crate) fn message_box_answer(ty: u32) -> u32 {
 /// The program's own top-level window of that class and title (wnd.rs find_window). No other
 /// program's windows exist, so a lookup for one (typically "is another copy of me, or a
 /// companion program, running?", before the program makes its own window) finds nothing.
+// Wine: dlls/user32/win.c FindWindowA (FindWindowExA from the desktop)
 #[win32_derive::dllexport]
 pub fn FindWindowA(ctx: &mut Context, lpClassName: u32, lpWindowName: u32) -> HWND {
     super::find_window(ctx, 0, 0, lpClassName, lpWindowName, false)

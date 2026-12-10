@@ -312,6 +312,7 @@ pub fn CreateDialogIndirectParamA(
     HWND::null()
 }
 
+// Wine: dlls/user32/dialog.c CheckDlgButton (through GetDlgItem's control: none here, no_dialog_controls)
 #[win32_derive::dllexport]
 pub fn CheckDlgButton(
     _ctx: &mut Context,
@@ -350,12 +351,14 @@ pub fn SendDlgItemMessageA(
     crate::stub!(0)
 }
 
+// Wine: dlls/user32/dialog.c IsDlgButtonChecked (through GetDlgItem's control: none here, no_dialog_controls)
 #[win32_derive::dllexport]
 pub fn IsDlgButtonChecked(_ctx: &mut Context, _hDlg: HWND, _nIDButton: i32) -> u32 {
     no_dialog_controls();
     0 // BST_UNCHECKED: no such control
 }
 
+// Wine: dlls/user32/dialog.c GetDlgItemInt (through GetDlgItem's control: none here, no_dialog_controls)
 #[win32_derive::dllexport]
 pub fn GetDlgItemInt(
     ctx: &mut Context,
@@ -372,6 +375,7 @@ pub fn GetDlgItemInt(
     0
 }
 
+// Wine: dlls/user32/dialog.c GetDlgItemTextW (through GetDlgItem's control: none here, no_dialog_controls)
 #[win32_derive::dllexport]
 pub fn GetDlgItemTextW(
     ctx: &mut Context,
@@ -388,6 +392,7 @@ pub fn GetDlgItemTextW(
     0
 }
 
+// Wine: dlls/user32/dialog.c SetDlgItemInt (through GetDlgItem's control: none here, no_dialog_controls)
 #[win32_derive::dllexport]
 pub fn SetDlgItemInt(
     _ctx: &mut Context,
@@ -400,6 +405,7 @@ pub fn SetDlgItemInt(
     false // no such control
 }
 
+// Wine: dlls/user32/dialog.c SetDlgItemTextW (through GetDlgItem's control: none here, no_dialog_controls)
 #[win32_derive::dllexport]
 pub fn SetDlgItemTextW(
     _ctx: &mut Context,
@@ -411,6 +417,7 @@ pub fn SetDlgItemTextW(
     false // no such control
 }
 
+// Wine: dlls/user32/dialog.c CreateDialogParamA (DIALOG_CreateIndirect of the template)
 #[win32_derive::dllexport]
 pub fn CreateDialogParamA(
     ctx: &mut Context,
@@ -424,6 +431,7 @@ pub fn CreateDialogParamA(
     super::create_dialog(ctx, hWndParent.to_raw(), lpDialogFunc, dwInitParam)
 }
 
+// Wine: dlls/user32/dialog.c CreateDialogParamW (DIALOG_CreateIndirect of the template)
 #[win32_derive::dllexport]
 pub fn CreateDialogParamW(
     ctx: &mut Context,

@@ -1251,6 +1251,7 @@ pub(crate) fn find_window(
         .map_or(HWND::null(), |(&h, _)| HWND::from_raw(h))
 }
 
+// Wine: dlls/user32/win.c FindWindowExA (FindWindowExW)
 #[win32_derive::dllexport]
 pub fn FindWindowExA(
     ctx: &mut Context,
@@ -1275,6 +1276,7 @@ pub fn FindWindowExA(
     )
 }
 
+// Wine: dlls/win32u/window.c NtUserFindWindowEx
 #[win32_derive::dllexport]
 pub fn FindWindowExW(
     ctx: &mut Context,
