@@ -1636,8 +1636,9 @@ pub(crate) fn next_tab_stop(dlg: u32, from: Option<u32>, prev: bool) -> Option<u
     let start = from
         .and_then(|f| kids.iter().position(|&c| c == f))
         .map_or(0, |i| i.saturating_add(1));
-    let (after, before) = kids.split_at(start.min(kids.len()));
-    before.iter().chain(after).copied().find(|&c| {
+    // (After `from`, then around from the start.)
+    let order = kids.iter().skip(start).chain(kids.iter().take(start));
+    order.copied().find(|&c| {
         let style = style_of(c);
         style & WS_TABSTOP != 0 && style & WS_VISIBLE != 0 && style & WS_DISABLED == 0
     })
