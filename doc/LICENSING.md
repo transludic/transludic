@@ -1,6 +1,6 @@
 # Licensing: where code comes from
 
-Utsushi's own code, original and modified from Theseus, is Apache-2.0 (LICENSE). Some files hold code or
+Transludic's own code, original and modified from Theseus, is Apache-2.0 (LICENSE). Some files hold code or
 data derived from other projects, and keep those projects' licences. This page lists them and says how
 every file was classified. NOTICE carries the same list in short, and LICENSES/ holds the licence texts.
 
