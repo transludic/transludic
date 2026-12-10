@@ -404,7 +404,7 @@ pub fn _unlink(ctx: &mut Context, path: u32) -> i32 {
         if host::fs::is_dir(p) {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         } else {
-            host::fs::remove_file(p)
+            kernel32::delete_file(p)
         }
     })
 }
@@ -416,7 +416,7 @@ pub fn _wunlink(ctx: &mut Context, path: u32) -> i32 {
         if host::fs::is_dir(p) {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         } else {
-            host::fs::remove_file(p)
+            kernel32::delete_file(p)
         }
     })
 }
@@ -443,7 +443,9 @@ pub fn _chdir(ctx: &mut Context, path: u32) -> i32 {
         set_oserr(ctx, 2);
         return -1;
     }
-    match host::fs::set_current_dir(&p) {
+    // Through kernel32 (its CURRENT_DIR), so GetCurrentDirectory, _getcwd and relative paths
+    // see the change (Wine: msvcrt _chdir calls SetCurrentDirectoryW).
+    match kernel32::change_dir(&p) {
         Ok(()) => 0,
         Err(e) => {
             set_ioerr(ctx, &e);

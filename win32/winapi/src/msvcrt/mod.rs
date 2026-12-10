@@ -48,6 +48,8 @@ mod locale_tests;
 mod locale_wine;
 mod math;
 mod mblen;
+#[cfg(test)]
+mod misc_mutant_tests;
 mod ms;
 #[cfg(test)]
 mod ms_tests;
@@ -61,9 +63,13 @@ mod rtti;
 mod scanf;
 mod setjmp;
 mod startup;
+#[cfg(test)]
+mod startup_mutant_tests;
 mod stdio;
 #[cfg(test)]
 mod stdio_ms_tests;
+#[cfg(test)]
+mod stdio_mutant_tests;
 mod strftime;
 mod strftime_ms;
 mod string;

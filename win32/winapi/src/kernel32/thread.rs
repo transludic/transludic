@@ -4,7 +4,6 @@ use runtime::Context;
 use crate::{
     HANDLE, Ptr,
     kernel32::{self, Object},
-    stub,
 };
 
 #[repr(C)]
@@ -362,6 +361,36 @@ pub fn exit_thread(ctx: &mut Context, code: u32) -> ! {
     host::exit_thread()
 }
 
+/// CreateRemoteThread: a thread in the program's own process is CreateThread's; there are no
+/// other processes here (ERROR_INVALID_HANDLE).
+// provenance: wine-informed dlls/kernelbase/thread.c CreateRemoteThreadEx
+// Wine: dlls/kernelbase/thread.c CreateRemoteThread
+#[win32_derive::dllexport]
+pub fn CreateRemoteThread(
+    ctx: &mut Context,
+    hProcess: u32,
+    lpThreadAttributes: Ptr<()>,
+    dwStackSize: u32,
+    lpStartAddress: Ptr<()>,
+    lpParameter: Ptr<()>,
+    dwCreationFlags: u32,
+    lpThreadId: Ptr<u32>,
+) -> HANDLE {
+    if hProcess != kernel32::process::CURRENT_PROCESS_HANDLE {
+        kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return HANDLE::null();
+    }
+    CreateThread(
+        ctx,
+        lpThreadAttributes,
+        dwStackSize,
+        lpStartAddress,
+        lpParameter,
+        dwCreationFlags,
+        lpThreadId,
+    )
+}
+
 #[win32_derive::dllexport]
 pub fn CreateThread(
     ctx: &mut Context,
@@ -471,18 +500,70 @@ pub fn TlsSetValue(ctx: &mut Context, dwTlsIndex: u32, lpTlsValue: u32) -> bool 
     true
 }
 
-#[win32_derive::dllexport(stub)]
+// Wine: dlls/kernelbase/thread.c SetThreadPriority
+#[win32_derive::dllexport]
 pub fn SetThreadPriority(
-    _ctx: &mut Context,
-    _hThread: HANDLE,
-    _nPriority: u32, /* THREAD_PRIORITY */
+    ctx: &mut Context,
+    hThread: HANDLE,
+    nPriority: u32, /* THREAD_PRIORITY */
 ) -> bool {
-    stub!(true)
+    // provenance: wine-informed server/thread.c set_thread_base_priority
+    // Wine: THREAD_PRIORITY_IDLE (-15), THREAD_PRIORITY_TIME_CRITICAL (15), or LOWEST (-2) to
+    // HIGHEST (2) outside the realtime class (which a program here doesn't get); else
+    // ERROR_INVALID_PARAMETER; a handle that isn't a thread is ERROR_INVALID_HANDLE. Kept and
+    // reported back by GetThreadPriority; the host thread's scheduling isn't changed.
+    let Some(id) = thread_id_of(ctx, hThread) else {
+        kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    };
+    let priority = nPriority as i32;
+    if !(priority == -15 || priority == 15 || (-2..=2).contains(&priority)) {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    THREAD_PRIORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, priority);
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "SetThreadPriority: the priority is kept for GetThreadPriority; the host thread's scheduling isn't changed"
+    );
+    true
 }
 
+/// The priorities SetThreadPriority set, by thread id (THREAD_PRIORITY_NORMAL otherwise).
+static THREAD_PRIORITIES: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The id of the thread a handle names: the calling thread's own handle (GetCurrentThread)
+/// or a thread object.
+pub(super) fn thread_id_of(ctx: &Context, h: HANDLE) -> Option<u32> {
+    // NULL is never a thread (Wine: ERROR_INVALID_HANDLE), even where the current thread's own
+    // handle is 0 (a context without a thread object).
+    if h.to_raw() == 0 {
+        return None;
+    }
+    if h.to_raw() == ctx.thread_handle || h.to_raw() == 0xffff_fffe {
+        return Some(ctx.thread_id);
+    }
+    match kernel32::lock().objects.get(h) {
+        Some(Object::Thread(t)) => Some(t.id),
+        _ => None,
+    }
+}
+
+// provenance: wine-informed dlls/kernelbase/thread.c GetThreadPriority
+// Wine: dlls/kernelbase/thread.c GetThreadPriority
 #[win32_derive::dllexport]
-pub fn GetThreadPriority(_ctx: &mut Context, _hThread: HANDLE) -> u32 {
-    0 // THREAD_PRIORITY_NORMAL
+pub fn GetThreadPriority(ctx: &mut Context, hThread: HANDLE) -> u32 {
+    let Some(id) = thread_id_of(ctx, hThread) else {
+        kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0x7fff_ffff; // THREAD_PRIORITY_ERROR_RETURN
+    };
+    let p = THREAD_PRIORITIES.lock().unwrap_or_else(|e| e.into_inner());
+    p.get(&id).copied().unwrap_or(0) as u32
 }
 
 /// A suspended thread (CREATE_SUSPENDED) starts when its count reaches 0. Returns the previous

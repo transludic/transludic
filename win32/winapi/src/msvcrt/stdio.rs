@@ -1131,6 +1131,7 @@ pub fn _findfirst64(ctx: &mut Context, pattern: u32, buf: u32) -> i64 {
         .to_raw() as i64
 }
 
+// Wine: dlls/msvcrt/dir.c _findnext64
 #[win32_derive::dllexport(cdecl)]
 pub fn _findnext64(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
     let entry = {
@@ -1145,6 +1146,7 @@ pub fn _findnext64(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
             name: e.name.clone(),
             size: e.size,
             is_dir: e.is_dir,
+            times: e.times,
         });
         find.index += 1;
         e
@@ -1182,7 +1184,8 @@ pub fn _findclose(ctx: &mut Context, handle: u32) -> i32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn remove(ctx: &mut Context, path: u32) -> i32 {
     let name = ctx.memory.read_str(path);
-    match host::fs::remove_file(&kernel32::resolve_path(&name)) {
+    // Wine: dlls/msvcrt/file.c remove -> DeleteFileW (a read-only file is EACCES).
+    match kernel32::delete_file(&kernel32::resolve_path(&name)) {
         Ok(()) => 0,
         Err(e) => {
             set_errno(ctx, io_errno(&e));
@@ -1203,7 +1206,11 @@ pub fn rename(ctx: &mut Context, from: u32, to: u32) -> i32 {
         return -1;
     }
     match host::fs::rename(&from, &to) {
-        Ok(()) => 0,
+        Ok(()) => {
+            // Wine: MoveFileExW: read-only marks go with the file (kernel32 READ_ONLY).
+            kernel32::rename_read_only(&from, &to);
+            0
+        }
         Err(e) => {
             set_errno(ctx, io_errno(&e));
             -1
@@ -1673,6 +1680,7 @@ pub fn _findnext(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
                     name: e.name.clone(),
                     size: e.size,
                     is_dir: e.is_dir,
+                    times: e.times,
                 });
                 find.index = find.index.wrapping_add(1);
                 e
