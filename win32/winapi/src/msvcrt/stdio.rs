@@ -918,6 +918,7 @@ pub fn fgetpos(ctx: &mut Context, file: u32, pos: u32) -> i32 {
     0
 }
 
+// Wine: dlls/msvcrt/file.c fsetpos (_fseeki64 to *pos, SEEK_SET)
 #[win32_derive::dllexport(cdecl)]
 pub fn fsetpos(ctx: &mut Context, file: u32, pos: u32) -> i32 {
     let p = ctx.memory.read::<i64>(pos);

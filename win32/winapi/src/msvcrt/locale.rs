@@ -113,7 +113,8 @@ pub(super) mod td {
     }
     pub fn wstr(ps: u32, i: u32) -> u32 {
         let at = lcid(ps).wrapping_add(12);
-        let at = at.wrapping_add(ps - 1) & !(ps - 1);
+        let mask = ps.wrapping_sub(1);
+        let at = at.wrapping_add(mask) & !mask;
         at.wrapping_add(i.wrapping_mul(ps))
     }
     pub fn size(ps: u32) -> u32 {
@@ -221,7 +222,7 @@ fn locinfo(ctx: &mut Context) -> u32 {
             let refcount = galloc(ctx, 4);
             ctx.memory.write::<i32>(refcount, 1);
             write_ptr(ctx, at, c);
-            write_ptr(ctx, at.wrapping_add(2 * ps), refcount);
+            write_ptr(ctx, at.wrapping_add(ps.wrapping_mul(2)), refcount);
         }
         ctx.memory.write::<i32>(a.wrapping_add(li::clike(ps)), 1);
         ctx.memory
@@ -356,7 +357,7 @@ fn reference_of(ctx: &mut Context, l: u32, m: u32, d: i32) {
     // none for C). The lconv and ctype1 refcounts are NULL for C, as Wine has them.
     for cat in 1..6u32 {
         let at = l.wrapping_add(li::category(ps, cat));
-        for field in [2 * ps, 3 * ps] {
+        for field in [ps.wrapping_mul(2), ps.wrapping_mul(3)] {
             let p = ctx.memory.read::<u32>(at.wrapping_add(field));
             if p != 0 {
                 add(ctx, p, d);
@@ -373,7 +374,7 @@ fn reference_of(ctx: &mut Context, l: u32, m: u32, d: i32) {
 #[win32_derive::dllexport(cdecl)]
 pub fn _get_current_locale(ctx: &mut Context) -> u32 {
     let ps = super::ptr_size(ctx);
-    let loc = super::malloc(ctx, 2 * ps);
+    let loc = super::malloc(ctx, ps.wrapping_mul(2));
     if loc == 0 {
         return 0;
     }
@@ -696,7 +697,7 @@ fn named_locinfo(ctx: &mut Context, spec: &Spec) -> u32 {
         };
         write_ptr(ctx, at, name);
         let r = refcount(ctx);
-        write_ptr(ctx, at.wrapping_add(2 * ps), r);
+        write_ptr(ctx, at.wrapping_add(ps.wrapping_mul(2)), r);
         if cs.lcid != 0 {
             ctx.memory.write::<u32>(
                 a.wrapping_add(li::HANDLE).wrapping_add(i.wrapping_mul(4)),
