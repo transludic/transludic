@@ -23,9 +23,12 @@ pub struct Window {
     /// A DirectDraw primary surface shows on this window: it is the screen, and the window's
     /// own GDI pixels aren't presented over it (see flush).
     pub ddraw_primary: bool,
-    /// A Direct3D 9 device presents to this window: its frames are the client area, and the
+    /// The window a live Direct3D 9 device presents to (its hDeviceWindow, else its focus
+    /// window): when it is this host window, the device's frames are the client area and the
     /// window's GDI pixels aren't presented over them (see flush).
-    pub client_3d: bool,
+    pub client_3d: Option<HWND>,
+    /// A Direct3D device has drawn on this window's canvas (see gdi_hidden).
+    pub had_3d: bool,
     /// The size the program gave the window when it can't be the host's (0 wide or high): what
     /// GetClientRect reports, while the host keeps its last size. None: the host's size.
     pub guest_size: Option<(u32, u32)>,
@@ -71,19 +74,7 @@ impl Window {
         if self.pixels.is_none() {
             return;
         }
-        // A DirectDraw primary is the screen (exclusive full screen): the window's GDI pixels
-        // (a background erased white, an empty GetDC/ReleaseDC) would flash over its frames.
-        // StarCraft: Storm's GetDC/ReleaseDC and paints showed white frames between the game's;
-        // in the browser the Dark Engine's (d3d6) black ones between its GL frames.
-        if self.ddraw_primary {
-            return;
-        }
-        // A Direct3D 9 device's window: its frames cover the client area, as Wine's client
-        // surfaces do (dlls/win32u/window.c, the GL/Vulkan drawable over the window's GDI
-        // surface), so what GDI draws there isn't shown over them. In the browser the window's
-        // canvas holds the device's WebGL context and has no 2D one (issue 1143: the HBM
-        // demo's "Cannot set properties of null (setting imageSmoothingEnabled)").
-        if self.client_3d {
+        if self.gdi_hidden(cfg!(target_family = "wasm")) {
             return;
         }
         if crate::d3d6::lock_trace() {
@@ -94,6 +85,34 @@ impl Window {
             );
         }
         self.show_pixels(ctx);
+    }
+
+    /// Whether the window's GDI pixels stay off the screen (`web`: the browser's canvas, which
+    /// holds one kind of context for good).
+    /// - A DirectDraw primary is the screen (exclusive full screen): the window's GDI pixels (a
+    ///   background erased white, an empty GetDC/ReleaseDC) would flash over its frames.
+    ///   StarCraft: Storm's GetDC/ReleaseDC and paints showed white frames between the game's;
+    ///   in the browser the Dark Engine's (d3d6) black ones between its GL frames.
+    /// - A live Direct3D 9 device presenting to this window: its frames cover the client area,
+    ///   as Wine's client surfaces do (dlls/win32u/window.c, the GL/Vulkan drawable over the
+    ///   window's GDI surface), so what GDI draws there isn't shown over them.
+    /// - In the browser, a canvas that has held a device's WebGL context never gets a 2D one
+    ///   (issue 1143: the HBM demo's "Cannot set properties of null (setting
+    ///   imageSmoothingEnabled)"), even after the device is released: GDI drawing there is
+    ///   dropped, a deliberate divergence (faked!).
+    pub fn gdi_hidden(&self, web: bool) -> bool {
+        if self.ddraw_primary || self.client_3d == Some(self.hwnd) {
+            return true;
+        }
+        if web && self.had_3d {
+            crate::faked::faked!(
+                kind: "differs",
+                "user32",
+                "GDI drawing on a window whose canvas held a Direct3D device's WebGL context: not shown"
+            );
+            return true;
+        }
+        false
     }
 
     /// Show the window's pixels: GDI's, or a frame rendered elsewhere (present_rgba_bottom_up,
@@ -126,11 +145,13 @@ pub fn create_host_window(title: &str, width: u32, height: u32) -> HWND {
     hwnd
 }
 
-/// A Direct3D 9 device presents to the host window (`on`), or no longer does (see
-/// Window::flush).
-pub fn set_client_3d(on: bool) {
+/// A Direct3D 9 device presents to `window` (0: the host window), or (None) no device does
+/// any more (see Window::gdi_hidden). Either way the host canvas has had a 3D context.
+pub fn set_client_3d(window: Option<u32>) {
     if let Some(w) = state().window.borrow().as_ref() {
-        w.borrow_mut().client_3d = on;
+        let mut w = w.borrow_mut();
+        w.client_3d = window.map(|h| if h == 0 { w.hwnd } else { HWND::from_raw(h) });
+        w.had_3d = true;
     }
 }
 
@@ -362,7 +383,8 @@ impl State {
             pixels: None,
             surface: None,
             ddraw_primary: false,
-            client_3d: false,
+            client_3d: None,
+            had_3d: false,
             guest_size: None,
         }));
         *self.window.borrow_mut() = Some(window.clone());

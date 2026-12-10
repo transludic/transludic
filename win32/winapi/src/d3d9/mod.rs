@@ -1114,9 +1114,10 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
         }
     }
     backend::forget(this);
-    if o.kind == Some(Kind::Device) {
-        // The window's GDI pixels show again (a program back to GDI after its device).
-        crate::user32::set_client_3d(false);
+    // The current device gone, the window's GDI pixels show again (a program back to GDI
+    // after its device); an older device (a caps probe) leaves the current one's window alone.
+    if o.kind == Some(Kind::Device) && lock().device == this {
+        crate::user32::set_client_3d(None);
     }
     if o.data != 0 {
         heap_free(ctx, o.data);
@@ -1554,9 +1555,6 @@ pub fn memstat() -> Vec<String> {
 
 const D3DLOCK_READONLY: u32 = 0x10;
 
-/// LockRect of a surface: fills D3DLOCKED_RECT { Pitch, pBits } (pBits at `rect`'s corner).
-/// A D3DLOCK_READONLY lock leaves what GL has as it is: Halo reads two textures so 16 times a
-/// frame on the CPU (a 512x256 R5G6B5 and a 256x256 DXT3), and each lock re-uploaded them.
 /// Wine: dlls/wined3d/resource.c wined3d_resource_check_box_dimensions for a rectangle
 /// (left, top, right, bottom) of a `width` x `height` surface with `block`-pixel blocks.
 fn box_fits(r: [i32; 4], (width, height): (u32, u32), block: u32) -> bool {
@@ -1572,6 +1570,9 @@ fn box_fits(r: [i32; 4], (width, height): (u32, u32), block: u32) -> bool {
         && (!off(b) || b == height)
 }
 
+/// LockRect of a surface: fills D3DLOCKED_RECT { Pitch, pBits } (pBits at `rect`'s corner).
+/// A D3DLOCK_READONLY lock leaves what GL has as it is: Halo reads two textures so 16 times a
+/// frame on the CPU (a 512x256 R5G6B5 and a 256x256 DXT3), and each lock re-uploaded them.
 fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32) -> u32 {
     // A surface whose texture has a DC out can't be locked (Wine: wined3d/texture.c
     // wined3d_texture_sub_resource_map, WINED3D_TEXTURE_DC_IN_USE).
@@ -1597,6 +1598,20 @@ fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(
     if lock().objects.get(&surface).is_some_and(|o| o.locks != 0) {
         return Err(D3DERR_INVALIDCALL);
     }
+    // A rectangle outside the surface or off its blocks: mapped anyway for a 2D resource
+    // (below), except a block-compressed one without CPU access (the DEFAULT pool), which Wine
+    // refuses (dlls/wined3d/device.c wined3d_device_context_map, resource.c
+    // wined3d_resource_check_box_dimensions), before the surface is touched.
+    if rect != 0 {
+        let r: [i32; 4] = ctx.memory.read(rect);
+        let refused = lock().objects.get(&surface).is_some_and(|o| {
+            let (block, _) = format_block(o.format);
+            block > 1 && o.pool == D3DPOOL_DEFAULT && !box_fits(r, (o.width, o.height), block)
+        });
+        if refused {
+            return Err(D3DERR_INVALIDCALL);
+        }
+    }
     if let Some(o) = lock().objects.get(&surface)
         && o.data != 0
     {
@@ -1612,17 +1627,6 @@ fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(
     let Some((data, o)) = object_data(ctx, surface) else {
         return Err(D3DERR_INVALIDCALL);
     };
-    // A rectangle outside the surface or off its blocks: mapped anyway for a 2D resource
-    // (below), except a block-compressed one without CPU access (the DEFAULT pool), which Wine
-    // refuses (dlls/wined3d/device.c wined3d_device_context_map, resource.c
-    // wined3d_resource_check_box_dimensions).
-    if rect != 0 {
-        let (block, _) = format_block(o.format);
-        let r: [i32; 4] = ctx.memory.read(rect);
-        if block > 1 && o.pool == D3DPOOL_DEFAULT && !box_fits(r, (o.width, o.height), block) {
-            return Err(D3DERR_INVALIDCALL);
-        }
-    }
     {
         let mut st = lock();
         if gl_backed(&st, surface) {
@@ -1878,8 +1882,11 @@ fn unlock_rect(surface: u32) -> bool {
         was = o.locks != 0;
         o.locks = o.locks.saturating_sub(1);
     }
-    // Wine: dlls/d3d9/surface.c d3d9_surface_UnlockRect (d3d9_texture_flag_auto_gen_mipmap)
-    flag_autogen(&mut st, surface);
+    // Wine: dlls/d3d9/surface.c d3d9_surface_UnlockRect: d3d9_texture_flag_auto_gen_mipmap
+    // only when the unmap succeeded.
+    if was {
+        flag_autogen(&mut st, surface);
+    }
     was
 }
 
@@ -3294,8 +3301,11 @@ pub mod IDirect3D9 {
         reset_states(&mut state, pp[9] != 0, pp[0], pp[1]);
         drop(state);
         backend::init(ctx.thread_id, pp[0], pp[1]);
-        // Its frames are the window's client area: GDI's pixels aren't shown over them.
-        crate::user32::set_client_3d(true);
+        // Its frames are its window's client area: GDI's pixels aren't shown over them. The
+        // device window is hDeviceWindow, else the focus window (Wine: dlls/wined3d/swapchain.c
+        // wined3d_swapchain_init, desc->device_window ? : create_parms.focus_window).
+        let window = if pp[7] != 0 { pp[7] } else { hFocusWindow };
+        crate::user32::set_client_3d(Some(window));
         // The page can now tell this program of a lost device (DEVICE_STATE). Wine:
         // dlls/d3d9/directx.c d3d9_CreateDevice: the device is calloc'd, so it starts in
         // D3D9_DEVICE_STATE_OK (0, d3d9_private.h), as DEVICE_STATE does.
@@ -7589,8 +7599,9 @@ pub mod IDirect3DTexture9 {
         let Some(s) = super::level(this, 0, Level) else {
             return D3DERR_INVALIDCALL;
         };
+        let was = lock().objects.get(&s).is_some_and(|o| o.locks != 0);
         let hr = super::unlock_rect_hr(s);
-        if Level == 0 {
+        if Level == 0 && was {
             backend::dump_unlocked(ctx, &lock(), s);
         }
         hr
@@ -8564,6 +8575,8 @@ mod edge_tests_instancing;
 mod edge_tests_locks;
 #[cfg(test)]
 mod edge_tests_surface_copy;
+#[cfg(test)]
+mod edge_tests_unlock_autogen;
 #[cfg(test)]
 mod format_check_tests;
 #[cfg(test)]
