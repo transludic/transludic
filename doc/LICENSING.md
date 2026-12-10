@@ -182,7 +182,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/ws2_32_tests.rs (when present) | `INET_ADDR` (data; comes with misccov-fixes) | dlls/ws2_32/tests/protocol.c |
 | win32/winapi/src/winmm/mmio_wine.rs (when present) | (port; comes with jksw4-fixes) | dlls/winmm/mmio.c |
 | win32/winapi/src/winmm/mmio_tests.rs, wave_flags_tests.rs (when present) | (Wine's tests; comes with jksw4-fixes) | dlls/winmm/tests/mmio.c, wave.c |
-| win32/winapi/src/dsound_wine.rs (when present) | `check_desc` (port; comes with jksw6-fixes) | dlls/dsound/dsound.c |
+| win32/winapi/src/dsound_wine.rs | `check_desc` (port) | dlls/dsound/dsound.c |
 | win32/winapi/src/program.rs | `LoadError::win32_error` (two status-to-error entries; data) | dlls/ntdll/error.c |
 | win32/winapi/src/msvcrt/locale_wine.rs (when present) | (port; comes with locale-fixes) | dlls/msvcrt/locale.c |
 | win32/winapi/src/msvcrt/string.rs | `strtok` (port; `ERRLIST` data comes with crtcov7-fixes) | dlls/msvcrt/string.c, dlls/msvcrt/errno.c |

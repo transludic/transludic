@@ -106,6 +106,33 @@ fn set_fx_removes_all_and_refuses_effects() {
                 IDirectSoundBuffer8::SetFX(&mut ctx, playing, 0, 0, 0),
                 INVALIDCALL
             );
+            // A locked buffer (Lock without its Unlock) is refused too; unlocked, it's fine.
+            // Wine: tests/dsound8.c (Lock, then SetFX: DSERR_INVALIDCALL); buffer.c lockedbytes.
+            let (p1, b1, p2, b2) = (0x3600, 0x3604, 0x3608, 0x360c);
+            assert_eq!(
+                dsound::IDirectSoundBuffer::Lock(
+                    &mut ctx,
+                    fx,
+                    0,
+                    16,
+                    p1,
+                    b1,
+                    p2,
+                    b2,
+                    dsound::DSBLOCK::empty()
+                ),
+                S_OK
+            );
+            assert_eq!(
+                IDirectSoundBuffer8::SetFX(&mut ctx, fx, 0, 0, 0),
+                INVALIDCALL
+            );
+            let ptr = ctx.memory.read::<u32>(p1);
+            assert_eq!(
+                dsound::IDirectSoundBuffer::Unlock(&mut ctx, fx, ptr, 16, 0, 0),
+                S_OK
+            );
+            assert_eq!(IDirectSoundBuffer8::SetFX(&mut ctx, fx, 0, 0, 0), S_OK);
             // Malformed calls.
             assert_eq!(
                 IDirectSoundBuffer8::SetFX(&mut ctx, fx, 1, 0, 0),

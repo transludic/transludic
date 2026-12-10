@@ -58,7 +58,6 @@ pub fn timeBeginPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
 }
 
 // Wine: dlls/kernel32/sync.c timeEndPeriod
-// Wine: dlls/kernel32/sync.c timeEndPeriod
 #[win32_derive::dllexport]
 pub fn timeEndPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
     time_period(uPeriod)

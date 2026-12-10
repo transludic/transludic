@@ -515,6 +515,9 @@ struct Buffer {
     events: Vec<u32>,
     /// The rate it was created with: SetFrequency(DSBFREQUENCY_ORIGINAL) goes back to it.
     orig_rate: u32,
+    /// Bytes handed out by Lock and not yet given back by Unlock: SetFX refuses a locked buffer.
+    // Wine: dlls/dsound/buffer.c (lockedbytes: Lock adds, Unlock subtracts; SetFX checks it)
+    locked_bytes: u32,
 }
 
 impl Buffer {
@@ -1941,6 +1944,7 @@ pub mod IDirectSound {
                 addr: data,
                 size,
                 orig_rate: format.rate,
+                locked_bytes: 0,
                 format,
                 primary,
                 caps_flags: desc.dwFlags,
@@ -2072,6 +2076,7 @@ pub mod IDirectSound {
             size: original.size,
             format: original.format,
             orig_rate: original.orig_rate,
+            locked_bytes: 0,
             primary: original.primary,
             caps_flags: original.caps_flags,
             playing: false,
@@ -2664,6 +2669,9 @@ pub mod IDirectSoundBuffer {
         let len2 = len.saturating_sub(len1);
         let ptr1 = buffer.addr.wrapping_add(offset);
         let ptr2 = if len2 == 0 { 0 } else { buffer.addr };
+        if let Some(b) = state.buffers.get_mut(&this) {
+            b.locked_bytes = b.locked_bytes.saturating_add(len1).saturating_add(len2);
+        }
         drop(state);
 
         ctx.memory.write(ppvAudioPtr1, ptr1);
@@ -2716,6 +2724,10 @@ pub mod IDirectSoundBuffer {
         // thread (see `Buffer::fresh_frames`).
         let mut state = lock();
         if let Some(buffer) = state.buffers.get_mut(&this) {
+            buffer.locked_bytes = buffer
+                .locked_bytes
+                .saturating_sub(dwAudioBytes1)
+                .saturating_sub(dwAudioBytes2);
             let bytes = dwAudioBytes1.saturating_add(dwAudioBytes2).min(buffer.size);
             if bytes != 0 {
                 let frames = buffer.frame_count();
@@ -3239,6 +3251,7 @@ mod tests {
                 rate,
             },
             orig_rate: rate,
+            locked_bytes: 0,
             primary: false,
             caps_flags: DSBCAPS_FLAGS::empty(),
             playing: true,
@@ -3628,6 +3641,14 @@ pub(crate) fn has_caps(buffer: u32, flags: DSBCAPS_FLAGS) -> bool {
 /// Whether the buffer is playing (an unknown one: no).
 pub(crate) fn is_playing(buffer: u32) -> bool {
     lock().buffers.get(&buffer).is_some_and(|b| b.playing)
+}
+
+/// Whether part of the buffer is locked (Lock without its Unlock; an unknown one: no).
+pub(crate) fn is_locked(buffer: u32) -> bool {
+    lock()
+        .buffers
+        .get(&buffer)
+        .is_some_and(|b| b.locked_bytes > 0)
 }
 
 /// A plain live test buffer (64 bytes, mono 16-bit, no caps) at `addr`, for other modules'

@@ -21,7 +21,8 @@ pub fn PlaySoundW(
     false
 }
 
-/// SND_PURGE: stop the sounds playing (Microsoft's PlaySound documentation).
+/// SND_PURGE (mmsystem.h 0x40): stop the sounds playing. Microsoft's current docs call it
+/// unsupported; TRUE for it is Wine's behaviour (playsound.c MULTIMEDIA_PlaySound).
 const SND_PURGE: u32 = 0x40;
 
 /// A PlaySound call that only stops sound (no sound named, or SND_PURGE): TRUE, as nothing plays.

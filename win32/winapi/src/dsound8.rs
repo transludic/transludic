@@ -646,8 +646,8 @@ pub mod IDirectSoundBuffer8 {
     /// codes) is DS_OK on a DSBCAPS_CTRLFX buffer that isn't playing: there are none to remove.
     /// Asking for effects is refused, each result code DSFXR_UNKNOWN (faked: DirectSound applies
     /// them). A count without descriptions, or descriptions or codes without a count, is
-    /// E_INVALIDARG; a buffer made without DSBCAPS_CTRLFX DSERR_CONTROLUNAVAIL; a playing buffer
-    /// DSERR_INVALIDCALL. Issue 0935: it answered S_OK for everything, the result codes
+    /// E_INVALIDARG; a buffer made without DSBCAPS_CTRLFX DSERR_CONTROLUNAVAIL; a playing or
+    /// locked one DSERR_INVALIDCALL. Issue 0935: it answered S_OK for everything, the result codes
     /// unwritten.
     // Microsoft: IDirectSoundBuffer8::SetFX ("To remove all effects, set dwEffectsCount to 0 and
     // pDSFXDesc and pdwResultCodes to NULL"; DSERR_INVALIDCALL while playing or locked;
@@ -679,7 +679,7 @@ pub mod IDirectSoundBuffer8 {
         if !dsound::has_caps(this, dsound::DSBCAPS_FLAGS::CTRLFX) {
             return DSERR_CONTROLUNAVAIL;
         }
-        if dsound::is_playing(this) {
+        if dsound::is_playing(this) || dsound::is_locked(this) {
             return DSERR_INVALIDCALL;
         }
         if remove_all {

@@ -178,12 +178,12 @@ fn full_duplex_create() {
         }
         let (cdesc, desc, out, cbuf, buf, guids) = (0x3000, 0x3100, 0x3200, 0x3204, 0x3208, 0x3300);
         // Wine's test's descriptions: 8000 Hz mono 16-bit PCM, 8192 bytes; capture
-        // DSCBCAPS_WAVEMAPPED, render DSBCAPS_GLOBALFOCUS.
+        // DSCBCAPS_WAVEMAPPED (a 28-byte DSCBUFFERDESC on 32-bit), render DSBCAPS_GLOBALFOCUS.
         let wfex = 0x3400;
         ctx.memory
             .write::<[u16; 9]>(wfex, [1, 1, 8000, 0, 16000, 0, 2, 16, 0]);
         ctx.memory
-            .write::<[u32; 9]>(cdesc, [36, 0x8000_0000, 8192, 0, wfex, 0, 0, 0, 0]);
+            .write::<[u32; 9]>(cdesc, [28, 0x8000_0000, 8192, 0, wfex, 0, 0, 0, 0]);
         ctx.memory
             .write::<[u32; 9]>(desc, [36, 0x8000, 8192, 0, wfex, 0, 0, 0, 0]);
         let create = |ctx: &mut Context, cap: u32, play: u32, ppdsfd: u32, outer: u32| {

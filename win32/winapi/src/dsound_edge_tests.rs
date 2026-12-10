@@ -32,6 +32,7 @@ pub(super) fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
             rate: 22050,
         },
         orig_rate: 22050,
+        locked_bytes: 0,
         primary: false,
         notifies: Vec::new(),
         events: Vec::new(),
