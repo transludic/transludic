@@ -358,6 +358,13 @@ fn file_write(ctx: &mut Context, file: u32, data: &[u8]) -> usize {
     if file == 0 {
         return 0;
     }
+    // A stream that isn't open: nothing written, _IOERR set, errno untouched (Microsoft's
+    // msvcrt.dll 6.00 and msvcr71 7.10 natively: "unused fputc=-1 errno=0 flag=20",
+    // tools/wineprobe/msvcrt_iob_unused).
+    if flags(ctx, file) == 0 {
+        set_flags(ctx, file, IOERR);
+        return 0;
+    }
     let fd = file_fd(ctx, file);
     match fd_write(ctx, fd, data) {
         Ok(n) => n,
@@ -372,6 +379,12 @@ fn file_write(ctx: &mut Context, file: u32, data: &[u8]) -> usize {
 
 /// Read into guest memory through a FILE, setting its EOF and error flags.
 fn file_read(ctx: &mut Context, file: u32, dst: u32, count: u32) -> u32 {
+    // A stream that isn't open reads nothing, flags and errno untouched (Microsoft's _filbuf
+    // returns EOF for a stream not in use: msvcrt.dll 6.00 and msvcr71 7.10 natively, "unused
+    // fgetc=-1 errno=0 flag=0", tools/wineprobe/msvcrt_iob_unused). Its _file 0 is not stdin.
+    if flags(ctx, file) == 0 {
+        return 0;
+    }
     let fd = file_fd(ctx, file);
     let mut total = 0;
     // ungetc's bytes come first (Wine: they sit in the stream buffer ahead of _ptr).
@@ -542,9 +555,9 @@ pub fn fclose(ctx: &mut Context, file: u32) -> i32 {
     let fd = file_fd(ctx, file);
     let err = flags(ctx, file) & IOERR != 0;
     super::state().pushback.remove(&file);
+    // _file keeps the closed descriptor (Microsoft natively and Wine 12: "after fclose file=3
+    // flag=0", tools/wineprobe/msvcrt_iob_unused); the cleared flags mark the entry free.
     set_flags(ctx, file, 0);
-    let at = fd_at(ctx, file);
-    ctx.memory.write::<i32>(at, -1);
     if !fd_close(fd) || err { -1 } else { 0 }
 }
 
@@ -668,6 +681,12 @@ pub fn clearerr(ctx: &mut Context, file: u32) {
 }
 
 fn seek_file(ctx: &mut Context, file: u32, pos: SeekFrom) -> i32 {
+    // A stream that isn't open: -1 and EINVAL (Microsoft natively: "unused fseek=-1 errno=22",
+    // tools/wineprobe/msvcrt_iob_unused; Wine 12 gives 0).
+    if flags(ctx, file) == 0 {
+        set_errno(ctx, EINVAL);
+        return -1;
+    }
     let fd = file_fd(ctx, file);
     match fd_seek(fd, pos) {
         Ok(_) => {
@@ -722,6 +741,11 @@ pub fn fseek(ctx: &mut Context, file: u32, offset: i32, origin: i32) -> i32 {
 }
 
 fn tell(ctx: &mut Context, file: u32) -> i64 {
+    // A stream that isn't open is at 0 (Microsoft natively and Wine 12: "unused ftell=0
+    // errno=0", tools/wineprobe/msvcrt_iob_unused), not wherever descriptor 0 is.
+    if flags(ctx, file) == 0 {
+        return 0;
+    }
     let fd = file_fd(ctx, file);
     match fd_seek(fd, SeekFrom::Current(0)) {
         Ok(p) => p as i64,
@@ -1163,22 +1187,35 @@ pub fn _findnext64(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
     }
 }
 
-/// _findclose: close a _findfirst handle. Microsoft's msvcrt.dll 6.00 and msvcr71 7.10 (run
-/// natively under Wine 12: tools/wineprobe/msvcrt_stdio_ms) give 0 with errno untouched for a
-/// handle already closed (issue 0824; Wine 12 the same) and -1 with EINVAL for -1 (Wine: EBADF,
-/// from FindClose's ERROR_INVALID_HANDLE; Microsoft's runtime sets EINVAL on any FindClose
-/// failure). A handle that was never a find handle is treated as a closed one.
+/// _findclose: close a _findfirst handle (only a find handle: another kernel32 object with that
+/// value is left alone). Microsoft's msvcrt.dll 6.00 and msvcr71 7.10 (run natively under Wine
+/// 12: tools/wineprobe/msvcrt_stdio_ms) give 0 with errno untouched for a find handle already
+/// closed (issue 0824; Wine 12 the same: its FindClose of the stale handle succeeds), and -1 with
+/// EINVAL when FindClose fails, -1 among them (Microsoft's runtime sets EINVAL on any failure;
+/// Wine: EBADF from ERROR_INVALID_HANDLE).
 // Wine: dlls/msvcrt/dir.c _findclose (FindClose; on failure msvcrt_set_errno, -1)
 #[win32_derive::dllexport(cdecl)]
 pub fn _findclose(ctx: &mut Context, handle: u32) -> i32 {
-    if handle == u32::MAX {
-        set_errno(ctx, EINVAL);
-        return -1;
+    let h = crate::HANDLE::from_raw(handle);
+    let closed = {
+        let mut k = kernel32::lock();
+        match k.objects.get_mut(h) {
+            Some(Object::FindHandle(_)) => {
+                k.objects.remove(h);
+                true
+            }
+            _ => false,
+        }
+    };
+    if closed {
+        state().closed_finds.insert(handle);
+        return 0;
     }
-    kernel32::lock()
-        .objects
-        .remove(crate::HANDLE::from_raw(handle));
-    0
+    if state().closed_finds.contains(&handle) {
+        return 0;
+    }
+    set_errno(ctx, EINVAL);
+    -1
 }
 
 #[win32_derive::dllexport(cdecl)]
@@ -1517,16 +1554,18 @@ pub fn _lseeki64(ctx: &mut Context, fd: i32, offset_lo: u32, offset_hi: u32, ori
 // the size, the position restored).
 #[win32_derive::dllexport(cdecl)]
 pub fn _chsize(ctx: &mut Context, fd: i32, size: i32) -> i32 {
-    let Ok(size) = u64::try_from(size) else {
-        set_errno(ctx, EINVAL);
-        return -1;
-    };
+    // The descriptor is checked before the size (Microsoft natively: "_chsize(99, -1)=-1
+    // errno=9", tools/wineprobe/msvcrt_iob_unused; Wine 12 checks the size first: EINVAL).
     let Some((Target::File(h), _, _)) = fd_info(fd) else {
         // Microsoft's msvcrt.dll 6.00 and msvcr71 7.10 (run natively: tools/wineprobe/
         // msvcrt_stdio_ms) give -1 and EBADF for a descriptor that isn't open, whatever errno
         // was (issue 1191). Wine's _chsize_s returns *_errno() without setting it (0 when errno
         // was 0); Microsoft's behaviour wins.
         set_errno(ctx, EBADF);
+        return -1;
+    };
+    let Ok(size) = u64::try_from(size) else {
+        set_errno(ctx, EINVAL);
         return -1;
     };
     match with_file(h, |f| f.set_len(size)) {

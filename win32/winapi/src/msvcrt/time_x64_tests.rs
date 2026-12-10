@@ -72,3 +72,21 @@ fn time_functions_x64() {
         assert_eq!(r, T, "mktime (UTC)");
     });
 }
+
+/// strftime's day, month and AM/PM names in a 64-bit program: __lc_time_data's str[] at 8-byte
+/// strides (crtcov13 review of issue 0914). The C locale's names (Wine: dlls/msvcrt/locale.c
+/// cloc_time_data) for T, a Sunday in February at 06:28.
+#[test]
+fn strftime_names_x64() {
+    in_own_process(concat!(module_path!(), "::strftime_names_x64"), || {
+        let mut c = ctx64();
+        for (i, v) in TM_T.iter().enumerate() {
+            c.memory.write::<i32>(B + 4 * i as u32, *v);
+        }
+        let fmt = put(&mut c, C, b"%a %A %b %B %p");
+        let out = 0x5000;
+        let n = strftime(&mut c, out, 64, fmt, B);
+        assert_eq!(get(&c, out), "Sun Sunday Feb February AM");
+        assert_eq!(n, 26);
+    });
+}

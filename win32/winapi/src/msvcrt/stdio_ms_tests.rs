@@ -162,3 +162,107 @@ fn stdio_as_microsoft_msvcr71() {
         },
     );
 }
+
+const UNUSED0: &str = include_str!("probes/msvcrt_iob_unused.native.txt");
+const UNUSED71: &str = include_str!("probes/msvcrt_iob_unused.msvcr71.native.txt");
+
+/// An _iob entry never opened (flags 0, _file 0) isn't stdin: fgetc/fread give EOF, fseek EINVAL,
+/// ftell 0, fputc -1 with _IOERR; fclose leaves _file; _chsize checks the descriptor before the
+/// size. Microsoft's msvcrt.dll 6.00 and msvcr71 7.10 natively (tools/wineprobe/msvcrt_iob_unused,
+/// crtcov13 review).
+fn unused_cases(ctx: &mut Context, ms: &str, tag: &str) {
+    let line = |l: String| wine_in(ms, &l);
+    let u = __iob_func(ctx) + FILE_SIZE * 7;
+    let flag = |c: &Context| c.memory.read::<u32>(u + FILE_FLAG);
+    let buf = 0x5800;
+    set_errno0(ctx);
+    let r = fgetc(ctx, u);
+    let e = errno(ctx);
+    line(format!("unused fgetc={r} errno={e} flag={:x}", flag(ctx)));
+    set_errno0(ctx);
+    let r = fread(ctx, buf, 1, 4, u);
+    let e = errno(ctx);
+    line(format!("unused fread={r} errno={e} flag={:x}", flag(ctx)));
+    set_errno0(ctx);
+    let r = fseek(ctx, u, 0, 0);
+    let e = errno(ctx);
+    line(format!("unused fseek={r} errno={e}"));
+    set_errno0(ctx);
+    let l = ftell(ctx, u);
+    let e = errno(ctx);
+    line(format!("unused ftell={l} errno={e}"));
+    set_errno0(ctx);
+    let r = fputc(ctx, i32::from(b'x'), u);
+    let e = errno(ctx);
+    line(format!("unused fputc={r} errno={e} flag={:x}", flag(ctx)));
+
+    let name = format!("iob_u_{tag}.txt");
+    let n = put(ctx, C, name.as_bytes());
+    let m = put(ctx, B, b"w");
+    let f = fopen(ctx, n, m);
+    assert_ne!(f, 0);
+    let fd = ctx.memory.read::<i32>(f + FILE_FD);
+    line(format!("fopen file>2={}", i32::from(fd > 2)));
+    fclose(ctx, f);
+    // Microsoft printed the descriptor number (3): here, whatever fopen gave.
+    assert_eq!(
+        ctx.memory.read::<i32>(f + FILE_FD),
+        fd,
+        "after fclose: _file kept"
+    );
+    assert!(ms.lines().any(|l| l == "after fclose file=3 flag=0"));
+    assert_eq!(ctx.memory.read::<u32>(f + FILE_FLAG), 0);
+    let _ = std::fs::remove_file(&name);
+
+    set_errno0(ctx);
+    let r = _chsize(ctx, 99, -1);
+    let e = errno(ctx);
+    line(format!("_chsize(99, -1)={r} errno={e}"));
+}
+
+#[test]
+fn unused_iob_as_microsoft_msvcrt() {
+    in_own_process(
+        concat!(module_path!(), "::unused_iob_as_microsoft_msvcrt"),
+        || {
+            let mut c = ctx();
+            unused_cases(&mut c, UNUSED0, "0");
+        },
+    );
+}
+
+#[test]
+fn unused_iob_as_microsoft_msvcr71() {
+    in_own_process(
+        concat!(module_path!(), "::unused_iob_as_microsoft_msvcr71"),
+        || {
+            version::set_msvcr_ver(71);
+            let mut c = ctx();
+            unused_cases(&mut c, UNUSED71, "71");
+        },
+    );
+}
+
+/// _findclose closes only find handles: given a file's handle it fails (-1, EINVAL: Microsoft's
+/// runtime on FindClose's failure) and the file stays open.
+#[test]
+fn findclose_leaves_other_handles() {
+    in_own_process(
+        concat!(module_path!(), "::findclose_leaves_other_handles"),
+        || {
+            let mut c = ctx();
+            let name = "findclose_other.txt";
+            let n = put(&mut c, C, name.as_bytes());
+            let fd = _open(&mut c, n, 0x101 | 0x200 | 0x8000, 0x180);
+            assert!(fd > 2);
+            let h = _get_osfhandle(&mut c, fd);
+            set_errno0(&mut c);
+            assert_eq!(_findclose(&mut c, h), -1);
+            assert_eq!(errno(&mut c), 22);
+            let data = put(&mut c, D, b"ok");
+            assert_eq!(_write(&mut c, fd, data, 2), 2, "the file is still open");
+            _close(&mut c, fd);
+            let _ = std::fs::remove_file(name);
+        },
+    );
+}
