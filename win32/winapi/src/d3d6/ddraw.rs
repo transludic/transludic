@@ -189,17 +189,69 @@ fn restore_display_mode(ctx: &mut Context) -> u32 {
 /// (both interfaces at 0) puts back the registry's display mode after a SetDisplayMode (Wine:
 /// ddraw_destroy -> ddraw7_RestoreDisplayMode, which restores only with DDRAW_RESTORE_MODE; Wine's
 /// ddraw1.c test_coop_level_mode_set_multi). The object itself stays (one per process here).
+///
+/// The last reference also lets an exclusive window go (Wine: ddraw_destroy ->
+/// SetCooperativeLevel(NULL, DDSCL_NORMAL) -> wined3d_device_release_focus_window): its
+/// procedure goes back (ddraw1.c test_wndproc).
 fn ddraw_release(ctx: &mut Context, this: u32) -> u32 {
     let left = obj_release(this);
-    let last = {
-        let st = lock();
+    let (last, exclusive, mode) = {
+        let mut st = lock();
         let refs = |p: u32| st.refs.get(&p).copied().unwrap_or(0);
-        left == 0 && refs(st.ddraw1) == 0 && refs(st.ddraw4) == 0 && st.mode.is_some()
+        let last = left == 0 && refs(st.ddraw1) == 0 && refs(st.ddraw4) == 0;
+        let exclusive = if last { st.exclusive_window.take() } else { None };
+        (last, exclusive, st.mode.is_some())
     };
-    if last {
+    if let Some(window) = exclusive {
+        crate::ddraw::focus_window::release(window);
+    }
+    if last && mode {
         restore_display_mode(ctx);
     }
     left
+}
+
+const DDSCL_FULLSCREEN: u32 = 0x0001;
+const DDSCL_EXCLUSIVE: u32 = 0x0010;
+const DDSCL_SETFOCUSWINDOW: u32 = 0x0080;
+const DDSCL_CREATEDEVICEWINDOW: u32 = 0x0200;
+
+/// IDirectDraw::SetCooperativeLevel and IDirectDraw4::SetCooperativeLevel: DD_OK, with the
+/// exclusive window's procedure ddraw's while it is exclusive (Wine: ddraw_set_cooperative_level
+/// releases the focus window when leaving exclusive mode or changing its window, and acquires it
+/// when entering exclusive mode or changing its window; DDSCL_SETFOCUSWINDOW alone only sets the
+/// focus window). The flags are otherwise not checked (faked: Wine refuses EXCLUSIVE without
+/// FULLSCREEN and a window, DDERR_INVALIDPARAMS) and no device window is made.
+fn set_cooperative_level(hwnd: u32, flags: u32) -> u32 {
+    if flags & DDSCL_SETFOCUSWINDOW != 0 && flags & DDSCL_CREATEDEVICEWINDOW == 0 {
+        return DD_OK;
+    }
+    let exclusive = flags & DDSCL_EXCLUSIVE != 0;
+    if exclusive && (flags & DDSCL_FULLSCREEN == 0 || hwnd == 0) {
+        crate::faked::faked!(
+            kind: "differs",
+            "ddraw",
+            "d3d6: SetCooperativeLevel(DDSCL_EXCLUSIVE) without FULLSCREEN or a window succeeds, changing nothing (Wine: DDERR_INVALIDPARAMS)"
+        );
+        return DD_OK;
+    }
+    let new = exclusive.then_some(hwnd);
+    let old = std::mem::replace(&mut lock().exclusive_window, new);
+    if let Some(old) = old.filter(|_| old != new) {
+        crate::ddraw::focus_window::release(old);
+    }
+    if let Some(new) = new.filter(|_| old != new) {
+        crate::ddraw::focus_window::acquire(new, DLL);
+    }
+    DD_OK
+}
+
+/// d3d6's exclusive-mode window procedure (crate::ddraw::focus_window; Wine:
+/// dlls/wined3d/wined3d_main.c wined3d_wndproc), a d3d6 builtin so it has an address in programs
+/// that use d3d6 for ddraw.
+#[win32_derive::dllexport]
+pub fn DDrawWindowProc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: u32) -> u32 {
+    crate::ddraw::focus_window::window_proc(ctx, hwnd, msg, wparam, lparam)
 }
 
 /// The video memory the surfaces take: free memory goes down as textures are made (the Dark
@@ -495,7 +547,7 @@ pub mod IDirectDraw {
     pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw::SetCooperativeLevel");
         log::info!("d3d6: SetCooperativeLevel({hWnd:#x}, {dwFlags:#x})");
-        DD_OK
+        set_cooperative_level(hWnd, dwFlags)
     }
 
     /// HRESULT (DWORD dwWidth; DWORD dwHeight; DWORD dwBPP)
@@ -799,7 +851,7 @@ pub mod IDirectDraw4 {
     pub fn SetCooperativeLevel(_ctx: &mut Context, _this: u32, hWnd: u32, dwFlags: u32) -> u32 {
         note("IDirectDraw4::SetCooperativeLevel");
         log::info!("d3d6: SetCooperativeLevel({hWnd:#x}, {dwFlags:#x})");
-        DD_OK
+        set_cooperative_level(hWnd, dwFlags)
     }
 
     /// HRESULT (DWORD dwWidth; DWORD dwHeight; DWORD dwBPP; DWORD dwRefreshRate; DWORD dwFlags)

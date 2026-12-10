@@ -372,6 +372,11 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // IDirectInput7 (dinput7.rs; DirectInputCreateEx's object), under the opt-in pseudo-DLL
     // "dinput7" ("dynamic dinput7"), last, so no program's builtins renumber.
     ("dinput7", dinput7::IDirectInput7::EXPORTS),
+    // The exclusive-mode window procedure SetCooperativeLevel(DDSCL_EXCLUSIVE) subclasses the
+    // window with (ddraw/focus_window.rs; not a Windows export: it gives the procedure an
+    // address). ddraw's importers renumber (tc sorts by name); d3d6's layouts gain it too.
+    ("ddraw", &["DDrawWindowProc"]),
+    ("d3d6", &["DDrawWindowProc"]),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from

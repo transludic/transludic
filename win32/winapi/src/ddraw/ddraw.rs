@@ -1812,6 +1812,9 @@ pub fn ddraw_release(this: u32) -> u32 {
         drop(slot);
         if let Some(window) = exclusive {
             user32::update_ex_style(window, 0, 0x8); // WS_EX_TOPMOST
+            // Wine: ddraw_destroy -> SetCooperativeLevel(NULL, DDSCL_NORMAL) ->
+            // wined3d_device_release_focus_window: the program's window procedure goes back.
+            super::focus_window::release(window);
         }
         if restore && user32::set_mode(None) {
             DISPLAY_CHANGE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1904,6 +1907,14 @@ pub fn class_create_clipper(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) 
     let hr = crate::ddraw::IDirectDrawClipper::QueryInterface(ctx, c, riid, ppv);
     crate::ddraw::IDirectDrawClipper::Release(ctx, c);
     hr as u32
+}
+
+/// ddraw's exclusive-mode window procedure (focus_window.rs; Wine: dlls/wined3d/wined3d_main.c
+/// wined3d_wndproc). Not a ddraw.dll export on Windows: the builtin gives the procedure an
+/// address the program can see and call.
+#[win32_derive::dllexport]
+pub fn DDrawWindowProc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: u32) -> u32 {
+    super::focus_window::window_proc(ctx, hwnd, msg, wparam, lparam)
 }
 
 /// ddraw.dll's GetSurfaceFromDC. Wine: dlls/ddraw/main.c GetSurfaceFromDC: a NULL `surface`

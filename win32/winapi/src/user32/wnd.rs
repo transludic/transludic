@@ -955,6 +955,19 @@ pub(crate) fn update_ex_style(hwnd: u32, set: u32, clear: u32) {
     with_window(HWND::from_raw(hwnd), |w| w.ex_style = (w.ex_style & !clear) | set);
 }
 
+/// A known window's procedure (GetWindowLongPtr(GWLP_WNDPROC)); None for a window user32 doesn't
+/// keep (window.rs's single host window without THESEUS_CLASS_WINDOWS).
+pub(crate) fn window_proc(hwnd: u32) -> Option<u32> {
+    with_window(HWND::from_raw(hwnd), |w| w.wndproc)
+}
+
+/// Replace a known window's procedure, returning the old one, without changing whether it is a
+/// W procedure (IsWindowUnicode): Wine's wined3d_register_window and restore_wndproc subclass
+/// with SetWindowLongPtrW or A as the window already is (dlls/wined3d/wined3d_main.c).
+pub(crate) fn replace_window_proc(hwnd: u32, wndproc: u32) -> Option<u32> {
+    with_window(HWND::from_raw(hwnd), |w| std::mem::replace(&mut w.wndproc, wndproc))
+}
+
 /// A known window's rect (None for an unknown hWnd).
 pub fn get_rect(hwnd: HWND) -> Option<RECT> {
     with_window(hwnd, |w| w.rect)

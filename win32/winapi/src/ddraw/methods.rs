@@ -1104,6 +1104,7 @@ pub fn set_cooperative_level(ctx: &mut Context, this: u32, hwnd: u32, flags: u32
     let leaving_exclusive =
         flags & DDSCL_EXCLUSIVE == 0 && dd.cooperative_level & DDSCL_EXCLUSIVE != 0;
     let old_window = dd.dest_window;
+    let was_exclusive = dd.cooperative_level & DDSCL_EXCLUSIVE != 0;
     dd.set_cooperative_level(crate::user32::HWND::from_raw(window), flags);
     dd.dest_window = window;
     // Wine: ddraw_set_cooperative_level(restore_mode_on_normal): leaving exclusive mode puts
@@ -1142,6 +1143,16 @@ pub fn set_cooperative_level(ctx: &mut Context, this: u32, hwnd: u32, flags: u32
             "SetCooperativeLevel(DDSCL_NORMAL) leaving exclusive mode restores the mode without fitting the window to it"
         );
         restore_display_mode(ctx, this);
+    }
+    // Wine: ddraw_set_cooperative_level: wined3d_device_release_focus_window when leaving
+    // exclusive mode or changing its window, wined3d_device_acquire_focus_window when entering
+    // it or changing its window: the window's procedure is ddraw's while it is exclusive.
+    let exclusive = flags & DDSCL_EXCLUSIVE != 0;
+    if was_exclusive && (window != old_window || !exclusive) {
+        super::focus_window::release(old_window);
+    }
+    if exclusive && (window != old_window || !was_exclusive) {
+        super::focus_window::acquire(window, "ddraw");
     }
     DD::OK
 }

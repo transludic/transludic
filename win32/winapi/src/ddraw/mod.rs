@@ -10,6 +10,7 @@ mod ddraw1;
 mod ddraw2;
 mod ddraw7;
 mod flip_chain;
+pub mod focus_window;
 pub mod methods;
 pub mod palette;
 pub mod surface;
@@ -18,6 +19,8 @@ mod surface7;
 pub mod types;
 #[cfg(test)]
 mod tests_display_mode;
+#[cfg(test)]
+mod tests_focus_window;
 #[cfg(test)]
 mod tests_raster;
 #[cfg(test)]
