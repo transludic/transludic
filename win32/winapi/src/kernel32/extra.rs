@@ -174,39 +174,44 @@ pub fn HeapWalk(_ctx: &mut Context, _hHeap: u32, _lpEntry: u32) -> bool {
 
 // ---- paths and drives
 
-/// Absolute, normalized Windows path for `name` (relative to the current directory).
+/// Absolute, normalized Windows path for `name` (relative to the current directory), as
+/// GetFullPathName gives it: the guest path model's text (kernel32/cwd.rs), so it names the file
+/// resolve_path opens. "\\?\" and "\\.\" device names and UNC names keep their prefix ("\\?\",
+/// "\\.\", "\\server\share"), ".." stopping there (Wine: dlls/ntdll/path.c get_full_path_helper,
+/// RtlPathTypeLocalDevice / RtlPathTypeUncAbsolute, and collapse_path).
 pub(crate) fn full_path(name: &str) -> String {
-    let name = name.replace('/', "\\");
-    let joined = if name.len() >= 2 && name.as_bytes()[1] == b':' {
-        // "C:dir" (no backslash after the colon) is relative to the drive's current directory:
-        // C:'s is the current directory (the Dark Engine asks for "C:." for its install path).
-        let cur = current_dir_win();
-        if !name[2..].starts_with('\\') && name[..2].eq_ignore_ascii_case(&cur[..2]) {
-            format!("{}\\{}", cur.trim_end_matches('\\'), &name[2..])
+    let s = name.replace('/', "\\");
+    if let Some(rest) = s.strip_prefix("\\\\") {
+        // The prefix kept: "\\?\" / "\\.\" (4 characters), or "\\server\share".
+        let (prefix, tail) = if rest.starts_with("?\\") || rest.starts_with(".\\") {
+            s.split_at(4)
         } else {
-            name
-        }
-    } else if name.starts_with('\\') {
-        format!("C:{name}")
-    } else {
-        format!("{}\\{name}", current_dir_win().trim_end_matches('\\'))
-    };
-    let (drive, rest) = joined.split_at(2);
-    let mut parts: Vec<&str> = Vec::new();
-    for p in rest.split('\\') {
-        match p {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
+            let mut seps = rest.match_indices('\\').map(|(i, _)| i + 2);
+            let end = seps.nth(1).unwrap_or(s.len());
+            s.split_at(end)
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for p in tail.split('\\') {
+            match p {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                p => parts.push(p),
             }
-            p => parts.push(p),
         }
+        let mut out = prefix.trim_end_matches('\\').to_string();
+        // "\\?\" keeps its separator; "\\server\share" gets one only before more.
+        if prefix.len() == 4 || !parts.is_empty() {
+            out.push('\\');
+        }
+        out.push_str(&parts.join("\\"));
+        if s.ends_with('\\') && !parts.is_empty() {
+            out.push('\\');
+        }
+        return out;
     }
-    let mut out = format!("{drive}\\{}", parts.join("\\"));
-    if joined.ends_with('\\') && !parts.is_empty() {
-        out.push('\\');
-    }
-    out
+    super::cwd::guest_path(&s).text()
 }
 
 fn get_full_path_name(
@@ -286,10 +291,8 @@ fn is_cdrom(root: Option<String>) -> bool {
 /// Whether the current directory is on the CD-ROM. (Its root is a directory of C:, so the
 /// current directory reads as a C: path there: compared as host paths.)
 fn current_dir_on_cdrom() -> bool {
-    let cur = super::resolve_real(&super::file::current_dir_win());
-    super::file::cdrom().is_some_and(|cd| {
-        cur.starts_with(super::resolve_real(&format!("{}:\\", cd.letter as char)))
-    })
+    let cur = super::cwd::current_drive();
+    super::file::cdrom().is_some_and(|cd| cur == cd.letter)
 }
 
 /// GetDriveType. Wine: dlls/kernelbase/volume.c GetDriveTypeW opens the root as a directory
