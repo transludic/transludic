@@ -34,8 +34,10 @@ fn wsprintf_prefix_without_room_does_not_wrap() {
     assert_eq!(rc, 1024, "cut at 1024 units: wsprintf's 1024");
 }
 
+/// A truncated result stores 1023 units and the nul, and is 1024, not the count stored (Wine:
+/// dlls/user32/wsprintf.c wsprintfA, `res == -1 ? 1024 : res`, wvsnprintfA's -1 for a cut).
 #[test]
-fn wsprintf_result_never_exceeds_the_units_stored() {
+fn wsprintf_truncated_result_is_1024() {
     let mut ctx = crate::test_util::context();
     let (rc, out) = sprintf_a(&mut ctx, "%1000d%1000d%1000d", &[1, 2, 3]);
     assert_eq!(out.len(), 1023);

@@ -222,7 +222,7 @@ pub fn LoadStringW(
     let Some(bytes) = find_string(ctx, hInstance, uID & 0xffff) else {
         // No such string: 0, and an empty string in the buffer (as LoadStringA).
         if cchBufferMax > 0 {
-            ctx.memory.write::<u16>(lpBuffer.addr, 0);
+            let _ = crate::guest::write_user(&mut ctx.memory, lpBuffer.addr, &[0, 0]);
         }
         return 0;
     };
@@ -231,7 +231,10 @@ pub fn LoadStringW(
         // 0: lpBuffer receives a read-only pointer to the string in the resource (not
         // terminated), and the result is its length.
         let at = bytes.as_ptr() as usize - ctx.memory.as_ptr() as usize;
-        ctx.memory.write::<u32>(lpBuffer.addr, at as u32);
+        if !crate::guest::write_user(&mut ctx.memory, lpBuffer.addr, &(at as u32).to_le_bytes()) {
+            crate::guest::bad_pointer("LoadStringW", lpBuffer.addr);
+            return 0;
+        }
         return chars as i32;
     }
     // Truncated to the buffer, which always gets a terminator.
