@@ -330,7 +330,9 @@ pub fn EndDialog(ctx: &mut Context, hDlg: HWND, _nResult: i32) -> bool {
     if owner != 0 {
         super::EnableWindow(ctx, HWND::from_raw(owner), true);
     }
-    super::ShowWindow(ctx, hDlg, 0); // SW_HIDE
+    // Hidden as SetWindowPos(SWP_HIDEWINDOW | SWP_NOACTIVATE) hides it: no WM_SHOWWINDOW and no
+    // activation messages (ShowWindow would send them).
+    super::wnd::set_visible(hDlg, 0);
     super::PostMessageA(ctx, hDlg, 0, 0, 0); // WM_NULL
     true
 }

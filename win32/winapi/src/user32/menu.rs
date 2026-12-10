@@ -106,6 +106,40 @@ fn find_item(m: &Menus, handle: u32, id: u32, flags: u32, depth: u32) -> Option<
     fallback
 }
 
+/// Wine's MAXMENUDEPTH: a popup that would make the hierarchy deeper (a loop included) is refused.
+const MAX_MENU_DEPTH: u32 = 30;
+
+/// win32u/menu.c menu_depth: the depth of the hierarchy under `h` (a loop runs past
+/// MAX_MENU_DEPTH and stops there).
+fn menu_depth(m: &Menus, h: u32, depth: u32) -> u32 {
+    let depth = depth.saturating_add(1);
+    if depth > MAX_MENU_DEPTH {
+        return depth;
+    }
+    let mut sub_depth = depth;
+    if let Some(menu) = m.menus.get(&h) {
+        for item in &menu.items {
+            if sub_depth > MAX_MENU_DEPTH {
+                break;
+            }
+            if item.f_type & MF_POPUP != 0 && m.menus.contains_key(&item.submenu) {
+                sub_depth = sub_depth.max(menu_depth(m, item.submenu, depth));
+            }
+        }
+    }
+    sub_depth
+}
+
+/// Whether the item at `at` is a popup whose hierarchy is too deep (or loops): win32u/menu.c
+/// set_menu_item_info's menu_depth(submenu) > MAXMENUDEPTH check.
+fn too_deep(m: &Menus, at: (u32, usize)) -> bool {
+    m.menus
+        .get(&at.0)
+        .and_then(|menu| menu.items.get(at.1))
+        .filter(|i| i.f_type & MF_POPUP != 0)
+        .is_some_and(|i| menu_depth(m, i.submenu, 0) > MAX_MENU_DEPTH)
+}
+
 fn item_mut(m: &mut Menus, at: (u32, usize)) -> Option<&mut Item> {
     m.menus.get_mut(&at.0)?.items.get_mut(at.1)
 }
@@ -233,6 +267,14 @@ fn insert(hmenu: u32, pos: u32, flags: u32, item: Item) -> bool {
         };
         let index = index.min(menu.items.len());
         menu.items.insert(index, item);
+        // A popup that loops back or nests too deep: the item is taken out again, FALSE (Wine:
+        // NtUserThunkedMenuItemInfo removes the item set_menu_item_info refused).
+        if too_deep(m, (target, index)) {
+            if let Some(menu) = m.menus.get_mut(&target) {
+                menu.items.remove(index);
+            }
+            return false;
+        }
         if let Some(sub) = m
             .menus
             .get(&target)
@@ -329,7 +371,32 @@ pub fn ModifyMenuA(
     uIDNewItem: u32,
     lpNewItem: u32,
 ) -> bool {
-    let text = item_text(ctx, uFlags, lpNewItem, false);
+    modify_menu(false, ctx, hMenu, uPosition, uFlags, uIDNewItem, lpNewItem)
+}
+
+/// Wine: dlls/user32/menu.c ModifyMenuW.
+#[win32_derive::dllexport]
+pub fn ModifyMenuW(
+    ctx: &mut Context,
+    hMenu: HMENU,
+    uPosition: u32,
+    uFlags: u32,
+    uIDNewItem: u32,
+    lpNewItem: u32,
+) -> bool {
+    modify_menu(true, ctx, hMenu, uPosition, uFlags, uIDNewItem, lpNewItem)
+}
+
+fn modify_menu(
+    wide: bool,
+    ctx: &mut Context,
+    hMenu: HMENU,
+    uPosition: u32,
+    uFlags: u32,
+    uIDNewItem: u32,
+    lpNewItem: u32,
+) -> bool {
+    let text = item_text(ctx, uFlags, lpNewItem, wide);
     let id_is_menu = is_menu(uIDNewItem);
     with_menus(|m| {
         let Some(at) = find_item(m, hMenu, uPosition, uFlags, 0) else {
@@ -340,6 +407,15 @@ pub fn ModifyMenuA(
         };
         let new = make_item(uFlags, uIDNewItem, text, Some(item), id_is_menu);
         *item = new;
+        // A popup that loops back or nests too deep: the item keeps no submenu, FALSE (Wine:
+        // set_menu_item_info sets hSubMenu to 0 and fails).
+        if too_deep(m, at) {
+            if let Some(item) = item_mut(m, at) {
+                item.submenu = 0;
+                item.f_type &= !MF_POPUP;
+            }
+            return false;
+        }
         true
     })
 }
@@ -563,8 +639,16 @@ fn menu_disallowed(ctx: &mut Context, hwnd: HWND) -> bool {
 /// menu.
 #[win32_derive::dllexport]
 pub fn GetMenu(ctx: &mut Context, hWnd: HWND) -> HMENU {
+    if super::wnd::with_window(hWnd, |_| ()).is_none() {
+        // The legacy host window (no WndInfo): SetMenu's record.
+        return HOST_MENUS.lock().unwrap_or_else(|e| e.into_inner()).get(&hWnd.to_raw()).copied().unwrap_or(0);
+    }
     super::GetWindowLongA(ctx, hWnd, -12)
 }
+
+/// Menus SetMenu gave windows without a WndInfo (the legacy host window), whose GWLP_ID
+/// SetWindowLong can't hold.
+static HOST_MENUS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 
 /// Wine: dlls/win32u/menu.c NtUserSetMenu (set_window_menu): FALSE for a handle that isn't a
 /// menu or a child window; else the menu becomes the window's (GWLP_ID). TRUE.
@@ -575,6 +659,10 @@ pub fn SetMenu(ctx: &mut Context, hWnd: HWND, hMenu: HMENU) -> bool {
     }
     if !super::wnd::is_window(hWnd.to_raw()) || menu_disallowed(ctx, hWnd) {
         return false;
+    }
+    if super::wnd::with_window(hWnd, |_| ()).is_none() {
+        HOST_MENUS.lock().unwrap_or_else(|e| e.into_inner()).insert(hWnd.to_raw(), hMenu);
+        return true;
     }
     super::SetWindowLongA(ctx, hWnd, -12, hMenu);
     true
@@ -700,8 +788,30 @@ fn load_menu(ctx: &mut Context, hinstance: u32, name: u32, wide: bool) -> HMENU 
         let Some(s) = super::guest_text(ctx, name, !wide) else {
             return 0;
         };
-        units = s;
-        exe::ResourceName::Name(widestring::U16Str::from_slice(&units))
+        // A string name as the loader takes it: "#123" is the id 123, anything else matches
+        // without regard to case (Wine: dlls/kernelbase/loader.c get_res_nameW, '#' with
+        // RtlUnicodeStringToInteger, else RtlUpcaseUnicodeString).
+        if s.first() == Some(&u16::from(b'#')) {
+            let digits = String::from_utf16_lossy(s.get(1..).unwrap_or(&[]));
+            match digits.parse::<u32>() {
+                Ok(id) => exe::ResourceName::Id(id & 0xffff),
+                Err(_) => {
+                    crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+                    return 0;
+                }
+            }
+        } else {
+            units = s
+                .iter()
+                .map(|&c| {
+                    char::from_u32(u32::from(c))
+                        .and_then(|ch| ch.to_uppercase().next())
+                        .and_then(|ch| u16::try_from(u32::from(ch)).ok())
+                        .unwrap_or(c)
+                })
+                .collect::<Vec<u16>>();
+            exe::ResourceName::Name(widestring::U16Str::from_slice(&units))
+        }
     };
     let data = crate::kernel32::lock()
         .find_resource_in(ctx, hinstance, exe::ResourceName::Id(RT_MENU), name)
@@ -731,14 +841,32 @@ pub fn LoadMenuW(ctx: &mut Context, hInstance: u32, lpMenuName: u32) -> HMENU {
 /// Wine: dlls/user32/menu.c LoadMenuIndirectA (LoadMenuIndirectW's).
 #[win32_derive::dllexport]
 pub fn LoadMenuIndirectA(ctx: &mut Context, lpMenuTemplate: u32) -> HMENU {
-    // A template's size isn't given: the most of 64 KB that is guest memory.
-    let mut len = 0x1_0000usize;
-    while len >= 4 {
-        if let Some(d) = crate::guest::bytes(&ctx.memory, lpMenuTemplate, len) {
-            let d = d.to_vec();
-            return load_menu_template(&d);
+    load_menu_indirect(ctx, lpMenuTemplate)
+}
+
+/// Wine: dlls/user32/menu.c LoadMenuIndirectW (the A form is the same template).
+#[win32_derive::dllexport]
+pub fn LoadMenuIndirectW(ctx: &mut Context, lpMenuTemplate: u32) -> HMENU {
+    load_menu_indirect(ctx, lpMenuTemplate)
+}
+
+/// A template's size isn't given: the bytes from it to the end of guest memory, at most 64 KB
+/// (the most that is memory: a search for the longest readable run).
+fn load_menu_indirect(ctx: &mut Context, template: u32) -> HMENU {
+    let (mut lo, mut hi) = (0usize, 0x1_0000usize);
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        if crate::guest::bytes(&ctx.memory, template, mid).is_some() {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
-        len >>= 1;
     }
-    0
+    match crate::guest::bytes(&ctx.memory, template, lo) {
+        Some(d) if lo >= 4 => {
+            let d = d.to_vec();
+            load_menu_template(&d)
+        }
+        _ => 0,
+    }
 }

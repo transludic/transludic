@@ -433,11 +433,30 @@ pub fn create_window_ex(
 ) -> Option<HWND> {
     let key = class_key(ctx, class, wide);
     let atom = find_class(ctx, &key)?;
-    let (wndproc, wnd_extra, unicode) = {
+    let (wndproc, wnd_extra, unicode, class_menu) = {
         let ws = state().windows.borrow();
         let c = ws.classes.iter().find(|c| c.atom == atom).unwrap();
-        (c.wndproc, c.wnd_extra.max(0) as usize, c.unicode)
+        (c.wndproc, c.wnd_extra.max(0) as usize, c.unicode, c.menu_name)
     };
+    // The window's menu: a window that isn't a child (WS_POPUP | WS_CHILD counts as not one)
+    // without hMenu gets its class's menu; a child's hMenu is its id. Wine: dlls/user32/win.c
+    // WIN_CreateWindowEx (LoadMenuW of lpszMenuName) and dlls/win32u/window.c
+    // NtUserCreateWindowEx (set_window_menu, which fails the creation for a handle that isn't a
+    // menu; GWLP_ID for a child).
+    let has_menu = style & (WS_CHILD | WS_POPUP) != WS_CHILD;
+    let menu = if has_menu && menu == 0 && class_menu != 0 {
+        if unicode {
+            super::LoadMenuW(ctx, hinstance, class_menu)
+        } else {
+            super::LoadMenuA(ctx, hinstance, class_menu)
+        }
+    } else {
+        menu
+    };
+    if has_menu && menu != 0 && !super::menu::is_menu(menu) {
+        crate::kernel32::set_last_error(1401); // ERROR_INVALID_MENU_HANDLE
+        return Some(HWND::null());
+    }
     let title = if name == 0 {
         String::new()
     } else if wide {
@@ -466,7 +485,7 @@ pub fn create_window_ex(
                 style,
                 ex_style,
                 parent,
-                id: if top_level { 0 } else { menu },
+                id: menu,
                 hinstance,
                 userdata: 0,
                 extra: vec![0; wnd_extra],
@@ -569,7 +588,7 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     true
 }
 
-fn with_window<R>(hwnd: HWND, f: impl FnOnce(&mut WndInfo) -> R) -> Option<R> {
+pub(crate) fn with_window<R>(hwnd: HWND, f: impl FnOnce(&mut WndInfo) -> R) -> Option<R> {
     state()
         .windows
         .borrow_mut()

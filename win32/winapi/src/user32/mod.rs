@@ -12,6 +12,8 @@ mod legacy;
 mod menu;
 #[cfg(test)]
 mod menu_tests;
+#[cfg(test)]
+mod menu_review_tests;
 mod message;
 mod misc;
 mod msgbox_ex;
