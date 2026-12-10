@@ -468,14 +468,19 @@ pub fn GetProcAddress(ctx: &mut Context, hModule: HMODULE, lpProcName: Ptr<u8>) 
             ERROR_MOD_NOT_FOUND
         });
         match dll.as_deref() {
-            // A builtin module without the export: a faked site per module and name, so the
-            // strict import gate tells a NULL the program expects (THESEUS_STRICT_ALLOW names
-            // it, as FlsAlloc for XP-era behaviour) from a gap in winapi.
-            Some(module) => crate::faked::hit_dyn(
-                "faked",
-                "kernel32",
-                &format!("GetProcAddress({module}, {name}): no such builtin export, NULL"),
-            ),
+            // A builtin module without the export: a soft faked site ("missing-export": never
+            // a strict-mode failure, as the CRT's FlsAlloc probe and GL loaders' probes expect
+            // NULL and go on), made once per name per process, so a name probed every frame
+            // makes one site and one telemetry report.
+            Some(module) => {
+                if first_miss(&name) {
+                    crate::faked::hit_dyn(
+                        "missing-export",
+                        "kernel32",
+                        &format!("GetProcAddress({module}, {name}): no such builtin export, NULL"),
+                    );
+                }
+            }
             None => warn_once(format!(
                 "GetProcAddress({hModule:#x}, {name}): not a module, returning null"
             )),
@@ -714,4 +719,13 @@ mod trim_tests {
         assert_eq!(super::trim_trailing_spaces("   "), " ");
         assert_eq!(super::trim_trailing_spaces(""), "");
     }
+}
+
+/// True the first time `name` misses in a builtin module (GetProcAddress), false after.
+fn first_miss(name: &str) -> bool {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+        std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.get_or_insert_with(Default::default)
+        .insert(name.to_string())
 }

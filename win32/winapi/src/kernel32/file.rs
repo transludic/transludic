@@ -343,34 +343,44 @@ fn std_slot(n: u32) -> Option<usize> {
 fn console_device(name: &str, access: u32) -> Option<crate::HANDLE> {
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
-    let slot = if name.eq_ignore_ascii_case("CONIN$") {
-        Some(0)
+    // The console's own input and screen buffer, whatever SetStdHandle put in the standard
+    // slots since (console.rs takes these as the console's handles too).
+    let handle = if name.eq_ignore_ascii_case("CONIN$") {
+        Some(STDIN_HFILE)
     } else if name.eq_ignore_ascii_case("CONOUT$") {
-        Some(1)
+        Some(STDOUT_HFILE)
     } else if name.eq_ignore_ascii_case("CON") {
         match (access & GENERIC_READ != 0, access & GENERIC_WRITE != 0) {
-            (true, false) => Some(0),
-            (false, true) => Some(1),
+            (true, false) => Some(STDIN_HFILE),
+            (false, true) => Some(STDOUT_HFILE),
             _ => None,
         }
     } else {
         return None;
     };
-    let handle = slot.filter(|_| super::console::exists()).and_then(|i| {
-        STD_HANDLES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(i)
-            .copied()
-    });
+    if !super::console::exists() {
+        // A console program has a console on Windows; a process starts without one here (see
+        // console.rs), so the names fail as they do after FreeConsole.
+        crate::faked::faked!(
+            "kernel32",
+            "CreateFile(CONIN$/CONOUT$/CON) before AllocConsole: ERROR_INVALID_HANDLE (a console program's inherited console isn't modelled)"
+        );
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return Some(crate::HANDLE::invalid());
+    }
     Some(match handle {
         Some(h) => crate::HANDLE::from_raw(h),
         None => {
-            super::set_last_error(6); // ERROR_INVALID_HANDLE
+            // CON for both reading and writing: Microsoft's CreateFile docs (Consoles):
+            // ERROR_FILE_NOT_FOUND.
+            super::set_last_error(2);
             crate::HANDLE::invalid()
         }
     })
 }
+
+/// The console's own handles: input, screen buffer, and the error stream's (console.rs).
+pub(super) const CONSOLE_HANDLES: [HANDLE; 3] = [STDIN_HFILE, STDOUT_HFILE, STDERR_HFILE];
 
 /// GetStdHandle. Wine: dlls/kernelbase/process.c GetStdHandle: another number is
 /// ERROR_INVALID_HANDLE and INVALID_HANDLE_VALUE.
@@ -420,7 +430,7 @@ pub fn CreateFileA(
     _dwShareMode: u32,
     _lpSecurityAttributes: Ptr<()>,
     dwCreationDisposition: Result<CreationDisposition, u32>,
-    _dwFlagsAndAttributes: u32,
+    dwFlagsAndAttributes: u32,
     _hTemplateFile: u32,
 ) -> crate::HANDLE {
     let Ok(dwCreationDisposition) = dwCreationDisposition else {
@@ -428,7 +438,49 @@ pub fn CreateFileA(
         return crate::HANDLE::invalid();
     };
     let name = ctx.memory.read_str(lpFileName.addr);
-    create_file(&name, dwDesiredAccess, dwCreationDisposition)
+    create_file_with_attributes(
+        &name,
+        dwDesiredAccess,
+        dwCreationDisposition,
+        dwFlagsAndAttributes,
+    )
+}
+
+/// create_file, then FILE_ATTRIBUTE_READONLY (in `attrs`) for a file it created or overwrote:
+/// the attributes apply to a new file (and CREATE_ALWAYS's replacement), as on Windows and in
+/// Wine (dlls/kernelbase/file.c CreateFileW passes them to NtCreateFile, which sets them on
+/// creation). The others (hidden, system, archive) aren't kept.
+pub(super) fn create_file_with_attributes(
+    name: &str,
+    access: u32,
+    disposition: CreationDisposition,
+    attrs: u32,
+) -> crate::HANDLE {
+    const FILE_ATTRIBUTE_READONLY: u32 = 1;
+    // GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA.
+    const WRITE_ACCESS: u32 = 0x4000_0000 | 0x1000_0000 | 2 | 4;
+    let path = resolve_path(name);
+    // A read-only file doesn't open for writing, and isn't truncated or replaced:
+    // ERROR_ACCESS_DENIED (kernel32 tests file.c test_file_readonly_access 6319-6324).
+    if super::wide::read_only_attr(&path) != 0
+        && host::fs::exists(&path)
+        && (access & WRITE_ACCESS != 0
+            || matches!(
+                disposition,
+                CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING
+            ))
+    {
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return crate::HANDLE::invalid();
+    }
+    let read_only = attrs & FILE_ATTRIBUTE_READONLY != 0;
+    let existed = read_only && host::fs::exists(&path);
+    let replaces = matches!(disposition, CreationDisposition::CREATE_ALWAYS);
+    let h = create_file(name, access, disposition);
+    if read_only && !h.is_invalid() && (!existed || replaces) {
+        super::wide::set_read_only(&path, true);
+    }
+    h
 }
 
 /// THESEUS_ECHO_FILE=<file name>: what the program writes to files of that name (in any

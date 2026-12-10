@@ -75,4 +75,6 @@ mod locale_tests;
 #[cfg(test)]
 mod tests_push25;
 #[cfg(test)]
+mod tests_tlj_review;
+#[cfg(test)]
 mod wine_ported_tests;

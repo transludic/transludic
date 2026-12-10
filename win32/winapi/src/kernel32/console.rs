@@ -105,13 +105,16 @@ fn kind(ctx: &mut Context, h: u32) -> Kind {
     const STD_INPUT_HANDLE: u32 = -10i32 as u32;
     const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
     const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    let [input, output, error] = super::file::CONSOLE_HANDLES;
     if h == 0 {
         Kind::None
-    } else if h == super::GetStdHandle(ctx, STD_OUTPUT_HANDLE)
+    } else if h == output
+        || h == error
+        || h == super::GetStdHandle(ctx, STD_OUTPUT_HANDLE)
         || h == super::GetStdHandle(ctx, STD_ERROR_HANDLE)
     {
         Kind::Output
-    } else if h == super::GetStdHandle(ctx, STD_INPUT_HANDLE) {
+    } else if h == input || h == super::GetStdHandle(ctx, STD_INPUT_HANDLE) {
         Kind::Input
     } else {
         Kind::None

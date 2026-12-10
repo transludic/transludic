@@ -290,13 +290,17 @@ fn drive_type(root: Option<String>) -> u32 {
     const DRIVE_NO_ROOT_DIR: u32 = 1;
     const DRIVE_FIXED: u32 = 3;
     const DRIVE_CDROM: u32 = 5;
+    // NULL: the current directory's drive (a current directory on the CD-ROM is a CD-ROM).
     let Some(root) = root else {
-        return if is_cdrom(None) {
-            DRIVE_CDROM
-        } else {
-            DRIVE_FIXED
-        };
+        // (The CD-ROM's root is a directory of C:, so the current directory reads as a C:
+        // path there: compared as host paths.)
+        let cur = super::resolve_real(&super::file::current_dir_win());
+        let on_cd = super::file::cdrom().is_some_and(|cd| {
+            cur.starts_with(super::resolve_real(&format!("{}:\\", cd.letter as char)))
+        });
+        return if on_cd { DRIVE_CDROM } else { DRIVE_FIXED };
     };
+    let root = strip_device_prefix(&root).to_string();
     if root.is_empty() {
         return DRIVE_NO_ROOT_DIR;
     }
@@ -401,10 +405,14 @@ pub fn GetVolumeInformationA(
     true
 }
 
-/// The root a GetDiskFreeSpace(Ex) call names opens (NULL: the current directory's): else
-/// FALSE with ERROR_PATH_NOT_FOUND. Wine: dlls/kernelbase/volume.c GetDiskFreeSpaceW/ExW open
-/// it as a directory first (open_device_root); "" and a drive that doesn't exist fail (kernel32
-/// tests drive.c 145-185).
+/// The root a GetDiskFreeSpace(Ex) call names, checked as far as a hosted tree allows: NULL
+/// is the current drive; "" and a drive that doesn't exist (not C: or the CD-ROM's) are FALSE
+/// with ERROR_PATH_NOT_FOUND, as Wine's open_device_root fails them (kernel32 tests drive.c
+/// 145-185). The \\?\ and \\.\ prefixes name the same path. A directory that doesn't exist
+/// on a drive that does still reports the drive's space: Windows and Wine fail it
+/// (ERROR_FILE_NOT_FOUND, or ERROR_PATH_NOT_FOUND without its parent), but a hosted game tree
+/// may lack the empty directories a game asks about (the Deus Ex demo's save directory), so
+/// this differs, reported.
 // provenance: wine-informed dlls/kernelbase/volume.c GetDiskFreeSpaceW, GetDiskFreeSpaceExW
 fn disk_root_opens(ctx: &Context, root: u32, wide: bool) -> bool {
     if root == 0 {
@@ -415,11 +423,35 @@ fn disk_root_opens(ctx: &Context, root: u32, wide: bool) -> bool {
     } else {
         ctx.memory.read_str(root).to_string()
     };
-    if drive_type(Some(name)) == 1 {
+    let name = strip_device_prefix(&name);
+    if name.is_empty() {
         set_last_error(3); // ERROR_PATH_NOT_FOUND
         return false;
     }
+    let full = full_path(name);
+    let letter = super::file::drive_letter(&full);
+    let cd = super::file::cdrom().map(|cd| cd.letter);
+    if letter != Some(b'C') && letter != cd {
+        set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return false;
+    }
+    if drive_type(Some(full)) == 1 {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "GetDiskFreeSpace(Ex) of a directory missing from the tree: the drive's space (Windows: ERROR_FILE_NOT_FOUND)"
+        );
+    }
     true
+}
+
+/// `name` without a \\?\ or \\.\ prefix (Win32 and device namespace forms of the same path).
+fn strip_device_prefix(name: &str) -> &str {
+    name.strip_prefix("\\\\?\\")
+        .or_else(|| name.strip_prefix("\\\\.\\"))
+        .or_else(|| name.strip_prefix("//?/"))
+        .or_else(|| name.strip_prefix("//./"))
+        .unwrap_or(name)
 }
 
 fn disk_free(ctx: &mut Context, spc: u32, bps: u32, free: u32, total: u32) -> bool {

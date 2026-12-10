@@ -8,8 +8,8 @@ use std::io::{Seek, SeekFrom};
 use runtime::Context;
 
 use super::file::{
-    CreationDisposition, FindEntry, FindHandle, create_file, current_dir_win, find_entries,
-    resolve_path, resolve_real,
+    CreationDisposition, FindEntry, FindHandle, current_dir_win, find_entries, resolve_path,
+    resolve_real,
 };
 use super::{Object, io_error_code, lock, set_last_error};
 use crate::Ptr;
@@ -108,7 +108,7 @@ pub(super) fn set_read_only(path: &std::path::Path, on: bool) {
         drop(ro);
         crate::faked::faked!(
             "kernel32",
-            "FILE_ATTRIBUTE_READONLY is reported back and DeleteFile refuses the file, but writes aren't refused and it isn't kept past the run"
+            "FILE_ATTRIBUTE_READONLY is kept in memory only: reported back, DeleteFile/CreateFile for writing/a replacing MoveFileEx refuse the file, but it isn't kept past the run"
         );
     }
 }
@@ -125,7 +125,7 @@ pub(super) fn delete_file(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn read_only_attr(path: &std::path::Path) -> u32 {
+pub(super) fn read_only_attr(path: &std::path::Path) -> u32 {
     let ro = READ_ONLY.lock().unwrap_or_else(|e| e.into_inner());
     if ro.iter().any(|p| p == path) {
         FILE_ATTRIBUTE_READONLY
@@ -188,7 +188,7 @@ pub fn CreateFileW(
     _dwShareMode: u32,
     _lpSecurityAttributes: Ptr<()>,
     dwCreationDisposition: Result<CreationDisposition, u32>,
-    _dwFlagsAndAttributes: u32,
+    dwFlagsAndAttributes: u32,
     _hTemplateFile: u32,
 ) -> crate::HANDLE {
     let Ok(dwCreationDisposition) = dwCreationDisposition else {
@@ -196,7 +196,12 @@ pub fn CreateFileW(
         return crate::HANDLE::invalid();
     };
     let name = wstr(ctx, lpFileName);
-    create_file(&name, dwDesiredAccess, dwCreationDisposition)
+    super::file::create_file_with_attributes(
+        &name,
+        dwDesiredAccess,
+        dwCreationDisposition,
+        dwFlagsAndAttributes,
+    )
 }
 
 #[win32_derive::dllexport]
@@ -513,6 +518,12 @@ fn move_file(from: &str, to: &str, replace: bool) -> bool {
             set_last_error(183); // ERROR_ALREADY_EXISTS
             return false;
         }
+        // A read-only target isn't replaced: ERROR_ACCESS_DENIED (Windows; Wine's
+        // NtSetInformationFile(FileRenameInformation) refuses it the same way).
+        if read_only_attr(&dst) != 0 {
+            set_last_error(5); // ERROR_ACCESS_DENIED
+            return false;
+        }
         let _ = host::fs::remove_file(&dst);
     }
     let kind = if host::fs::is_dir(&src) {
@@ -523,6 +534,10 @@ fn move_file(from: &str, to: &str, replace: bool) -> bool {
     let ok = ok_or_error(host::fs::rename(&src, &dst), "MoveFile", from);
     if ok {
         super::ftime::renamed(&src, &dst);
+        // The read-only mark goes with the file (see READ_ONLY).
+        let ro = read_only_attr(&src) != 0;
+        set_read_only(&src, false);
+        set_read_only(&dst, ro);
         super::change::notify(&src, kind);
         super::change::notify(&dst, kind);
     }
