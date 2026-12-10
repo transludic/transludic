@@ -22,6 +22,16 @@ mod tests_raster;
 mod wine_probe_tests;
 #[cfg(test)]
 mod wine_probe_tests_enum;
+#[cfg(test)]
+mod tests_review_fixes;
+#[cfg(test)]
+mod tests_getdc;
+#[cfg(test)]
+mod tests_enum_surfaces;
+#[cfg(test)]
+mod tests_getdc_lock;
+#[cfg(test)]
+mod tests_vidmem;
 
 pub use clipper::IDirectDrawClipper;
 pub use ddraw::*;

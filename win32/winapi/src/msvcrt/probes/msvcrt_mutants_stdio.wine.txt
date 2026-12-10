@@ -1,0 +1,72 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7A880000: builtin
+iob stride=32
+iob[0] file=0 flag83=1
+iob[1] file=1 flag83=2
+iob[2] file=2 flag83=2
+iob[3] file=0 flag83=0
+iob[4] file=0 flag83=0
+iob[5] file=0 flag83=0
+iob[6] file=0 flag83=0
+iob[7] file=0 flag83=0
+iob[8] file=0 flag83=0
+iob[9] file=0 flag83=0
+iob[10] file=0 flag83=0
+iob[11] file=0 flag83=0
+iob[12] file=0 flag83=0
+iob[13] file=0 flag83=0
+iob[14] file=0 flag83=0
+iob[15] file=0 flag83=0
+iob[16] file=0 flag83=0
+iob[17] file=0 flag83=0
+iob[18] file=0 flag83=0
+iob[19] file=0 flag83=0
+fopen(r) index=3 flag83=1 file>2=1 fileno==file=1
+fputc(r stream)=-1 ferror=20 flag30=20
+fputc(r stream) again=-1 ferror=20 flag30=20
+clearerr ferror=0 feof=0 flag30=0
+fgetc to eof count=11 feof=10 flag30=10
+fgetc at eof=-1 feof=10 flag30=10
+fseek(r)=0 flag83=1 flag30=0
+fgetpos(start)=0 pos=0
+fsetpos(-5)=-1 errno=22
+fopen(w) index=3 flag83=2
+fgetc(w stream)=-1 ferror=0 flag83=2
+fgetc(w stream) again=-1 ferror=0 flag83=2
+fopen(a) flag83=2
+fopen(w+) flag83=80
+fopen(r+) flag83=80
+ungetc(r+)=122 flag83=81
+fseek(r+)=0 flag83=80
+ungetc(free FILE)=-1
+ungetwc(free FILE)=ffff
+fgetwc(text, eof)=ffff
+_fmode binary fopen(rt) 2nd char=10
+_fmode binary fopen(r) 2nd char=13
+_fdopen index=3 file==fd=1
+_fsopen index=3 flag83=1
+_lseek(-5,SET)=-1 errno=22
+_lseek(bad origin)=-1 errno=22
+_lseek(99)=-1 errno=9
+_open(RDONLY|TRUNC)>2=1 errno=0
+m1.txt after _open(RDONLY|TRUNC)=
+_chsize(99) errno preset=-1 errno=22
+_open_osfhandle(0) _write=3
+m4.txt after _open_osfhandle(0) write=610a626c6f20776f726c64
+_findnext=0
+_findclose=0
+_findclose(closed)=0 errno=0
+rename(onto existing)=-1 errno=17
+rename(missing)=-1 errno=2
+_getcwd(buf) ok=1 len<260=1
+_getcwd(NULL,0) same=1 msize-len=1
+_getcwd(NULL,300) same=1 msize=300
+_controlfp(RC_NEAR) rc=0
+__dllonexit(NULL start)=0
+__dllonexit(NULL *start, *end 4)=0
+system(NULL)=1
+atexit=0
+_onexit==func=1
+main done
+onexit handler 2 ran
+atexit handler 1 ran

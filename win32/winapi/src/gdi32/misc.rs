@@ -127,42 +127,57 @@ pub(crate) fn device_caps(index: GetDeviceCapsArg) -> i32 {
     }
 }
 
-/// Wine: dlls/win32u/painting.c NtGdiGetPixel (an unknown DC is CLR_INVALID) and
-/// dibdrv_GetPixel (a point outside the bitmap is CLR_INVALID; else the pixel's color). Read
-/// from a 32-bit top-down bitmap (device units); other bitmaps aren't read (faked:
-/// CLR_INVALID). Strict import gate (StarCraft's smackw32.dll): it was a stub.
+/// GetPixel: the colour of the pixel at logical (x, y) of the DC's bitmap, as a COLORREF
+/// (0x00BBGGRR: a palette bitmap's entry, a 16-bit pixel's fields scaled up to 8 bits).
+/// CLR_INVALID for an unknown DC or a point (after the DC's mapping) outside the bitmap. A
+/// window DC reads the window's surface; a screen DC is refused (faked).
+// provenance: wine-informed dlls/win32u/dibdrv/graphics.c dibdrv_GetPixel
+// Wine: dlls/win32u/painting.c NtGdiGetPixel (unknown DC: CLR_INVALID), dlls/win32u/dibdrv/
+// graphics.c dibdrv_GetPixel (lp_to_dp, outside the DIB: CLR_INVALID, else pixel_to_colorref)
 #[win32_derive::dllexport]
 pub fn GetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> u32 {
     const CLR_INVALID: u32 = 0xffff_ffff;
-    let Some(bitmap) = super::lock().dcs.get(hdc).map(|dc| dc.bitmap.1.clone()) else {
+    let state = super::lock();
+    let Some(dc) = state.dcs.get(hdc) else {
         return CLR_INVALID;
     };
-    if !bitmap.is_simple() {
+    if dc.display {
+        // A screen DC (GetDC(NULL), CreateDC("DISPLAY")) is a memory DC here, with no screen
+        // behind it to read; Wine reads the screen.
+        drop(state);
         crate::faked::faked!(
+            kind: "refused",
             "gdi32",
-            "GetPixel of a bitmap that isn't 32-bit top-down: CLR_INVALID"
+            "GetPixel on a screen DC: CLR_INVALID (no screen surface to read)"
         );
         return CLR_INVALID;
     }
-    let (Ok(px), Ok(py)) = (u32::try_from(x), u32::try_from(y)) else {
+    let p = dc.mapping.lp_to_dp(crate::POINT { x, y });
+    let bmp = dc.bitmap.1.clone();
+    drop(state);
+    let (Ok(px), Ok(py)) = (u32::try_from(p.x), u32::try_from(p.y)) else {
         return CLR_INVALID;
     };
-    if px >= bitmap.width || py >= bitmap.height {
+    if px >= bmp.width || py >= bmp.height {
         return CLR_INVALID;
     }
-    let at = u64::from(py)
-        .saturating_mul(u64::from(bitmap.stride()))
-        .saturating_add(u64::from(px).saturating_mul(4));
-    let Some([a, b, c, _]) = u32::try_from(at)
-        .ok()
-        .and_then(|at| bitmap.pixels.checked_add(at))
-        .and_then(|addr| crate::guest::bytes(&ctx.memory, addr, 4))
-        .and_then(|p| <[u8; 4]>::try_from(p).ok())
+    let row_y = if bmp.is_bottom_up {
+        bmp.height.saturating_sub(py).saturating_sub(1)
+    } else {
+        py
+    };
+    // Only that row of the bits is read.
+    let stride = bmp.stride();
+    let Some(row) = row_y
+        .checked_mul(stride)
+        .and_then(|off| bmp.pixels.checked_add(off))
+        .and_then(|addr| crate::guest::bytes(&ctx.memory, addr, stride as usize))
     else {
         return CLR_INVALID;
     };
-    // (A DIB section's pixels are B, G, R, X; a host surface's R, G, B, A.)
-    let (r, g, b) = if bitmap.bgrx { (c, b, a) } else { (a, b, c) };
+    let mut rgba = [0u8; 4];
+    bmp.read_pixels(row, 0, px, px.saturating_add(1), &mut rgba);
+    let [r, g, b, _] = rgba;
     u32::from_le_bytes([r, g, b, 0])
 }
 
@@ -234,7 +249,9 @@ pub fn SetDIBColorTable(
         pixels: bitmap.pixels,
         bgrx: bitmap.bgrx,
         masks: bitmap.masks,
+        bitfields: bitmap.bitfields,
         dib: bitmap.dib,
+        foreign_bits: bitmap.foreign_bits,
     };
     for i in 0..n {
         let [blue, green, red, _]: [u8; 4] = ctx.memory.read(prgbq.wrapping_add(i.wrapping_mul(4)));
@@ -285,3 +302,7 @@ pub fn GetDIBColorTable(
     }
     n
 }
+
+#[cfg(test)]
+#[path = "pixel_tests.rs"]
+mod pixel_tests;

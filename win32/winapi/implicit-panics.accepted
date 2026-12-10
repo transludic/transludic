@@ -133,12 +133,7 @@ crash.rs::install::arith::now_ms()+(secs*1000.0)asu64 1
 crash.rs::install::unwrap::FAIL_TEST.lock().unwrap() 1
 crash.rs::json_str::arith::s.len().min(max)+2 1
 crash.rs::recurse::arith::n+1 1
-d3d6/d3d.rs::IDirect3D3::CreateVertexBuffer::arith::stride*count 1
 d3d6/d3d.rs::IDirect3D3::EnumDevices::guest-mem::ctx.memory[guid..][..16] 1
-d3d6/d3d.rs::IDirect3D3::FindDevice::arith::result+20 1
-d3d6/d3d.rs::IDirect3D3::FindDevice::arith::result+20+252 1
-d3d6/d3d.rs::IDirect3D3::FindDevice::arith::result+4 1
-d3d6/d3d.rs::IDirect3D3::FindDevice::guest-mem::ctx.memory[result+4..][..16] 1
 d3d6/d3d.rs::IDirect3DDevice3::AddViewport::arith::v.refs+=1 1
 d3d6/d3d.rs::IDirect3DDevice3::ComputeSphereVisibility::arith::ret+4*i 1
 d3d6/d3d.rs::IDirect3DDevice3::DrawPrimitiveVB::arith::b.data+start_vertex*b.stride 1
@@ -155,14 +150,10 @@ d3d6/d3d.rs::IDirect3DDevice3::NextViewport::arith::i+1 1
 d3d6/d3d.rs::IDirect3DLight::GetLight::arith::(size/4) 1
 d3d6/d3d.rs::IDirect3DLight::GetLight::arith::data+4*iasu32 1
 d3d6/d3d.rs::IDirect3DLight::GetLight::index::l[i] 1
-d3d6/d3d.rs::IDirect3DTexture2::Load::slice::ctx.memory[dd..][..size] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d6/d3d.rs::IDirect3DTexture2::Load::slice::ctx.memory[sd..][..size] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-d3d6/d3d.rs::IDirect3DTexture2::Load::slice-api::.copy_from_slice(&bytes) 1
 d3d6/d3d.rs::IDirect3DVertexBuffer::AddRef::arith::v.refs+=1 1
 d3d6/d3d.rs::IDirect3DVertexBuffer::Lock::arith::v.stride*v.count 1
 d3d6/d3d.rs::IDirect3DViewport3::AddRef::arith::v.refs+=1 1
 d3d6/d3d.rs::IDirect3DViewport3::Clear::index::m[i] 1
-d3d6/d3d.rs::clear::arith::rects+16*i 1
 d3d6/d3d.rs::device_desc::arith::4*iasu32 1
 d3d6/d3d.rs::device_desc::arith::at+off 1
 d3d6/d3d.rs::device_desc::arith::off+4 1
@@ -219,19 +210,7 @@ d3d6/ddraw.rs::fill_ddcaps::arith::off+4 1
 d3d6/ddraw.rs::fill_ddcaps::arith::sizeasusize-4 1
 d3d6/ddraw.rs::fill_ddcaps::slice::ctx.memory[caps+4..][..sizeasusize-4] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d6/ddraw.rs::vid_mem_used::arith::s.width*s.height*bpp 1
-d3d6/mod.rs::blt::arith::(dr[2]-dr[0]) 1
-d3d6/mod.rs::blt::arith::(dr[3]-dr[1]) 1
-d3d6/mod.rs::blt::arith::(sr[2]-sr[0]) 1
-d3d6/mod.rs::blt::arith::(sr[3]-sr[1]) 1
-d3d6/mod.rs::blt::arith::ddata+dyasu32*dpitch+dxasu32*dbpp 1
-d3d6/mod.rs::blt::arith::dr[0]+x 1
-d3d6/mod.rs::blt::arith::dr[1]+y 1
 d3d6/mod.rs::blt::arith::fx+80 2
-d3d6/mod.rs::blt::arith::sdata+syasu32*spitch+sxasu32*sbpp 1
-d3d6/mod.rs::blt::div::sr[0]+x*sw/dw 1
-d3d6/mod.rs::blt::div::sr[1]+y*sh/dh 1
-d3d6/mod.rs::blt::div::x*sw/dw 1
-d3d6/mod.rs::blt::div::y*sh/dh 1
 d3d6/mod.rs::create_surface::arith::32-w.max(h).leading_zeros() 1
 d3d6/mod.rs::create_surface::arith::desc+104 1
 d3d6/mod.rs::create_surface::arith::desc+108 1
@@ -246,8 +225,6 @@ d3d6/mod.rs::create_surface::clamp::.clamp(1,full) 1
 d3d6/mod.rs::create_surface::unwrap::d3d9::lock().objects.get_mut(&top).unwrap() 1
 d3d6/mod.rs::create_surface::unwrap::lock().surfaces.get_mut(&prev).unwrap() 1
 d3d6/mod.rs::create_surface::unwrap::lock().surfaces.get_mut(&top).unwrap() 2
-d3d6/mod.rs::create_surface::unwrap::st.surfaces.get_mut(&back).unwrap() 1
-d3d6/mod.rs::create_surface::unwrap::st.surfaces.get_mut(&primary).unwrap() 1
 d3d6/mod.rs::fill::arith::data+y*pitch+x*bpp 1
 d3d6/mod.rs::fill_desc::arith::desc+104 1
 d3d6/mod.rs::fill_desc::arith::desc+108 1
@@ -632,7 +609,6 @@ d3d9/glsl.rs::Gen::tex::index::self.texm_regs[row] 1
 d3d9/glsl.rs::new_gen::index::g.ps_key.tex_types[d.reg.numasusize&15] 1
 d3d9/glsl.rs::pixel::index::g.ps_key.tex_types[n] 1
 d3d9/glsl.rs::swz_str::index::c[kasusize] 1
-d3d9/mod.rs::IDirect3DDevice9::Clear::arith::rects+16*i 1
 d3d9/mod.rs::IDirect3DDevice9::ColorFill::arith::data+y*pitch+4*x 1
 d3d9/mod.rs::IDirect3DDevice9::CreatePixelShader::slice::blob[..4] 1
 d3d9/mod.rs::IDirect3DDevice9::CreateVertexShader::slice::blob[..4] 1

@@ -101,29 +101,43 @@ pub struct Bitmap {
     /// 32-bit pixels in Windows' B,G,R,X order (bitmaps the app describes), rather than the
     /// RGBA that our own surfaces use.
     pub bgrx: bool,
-    /// 16-bit pixels' red, green and blue masks: BI_BITFIELDS's, else 5-5-5 (BI_RGB).
+    /// 16- and 32-bit pixels' red, green and blue masks: BI_BITFIELDS's when `bitfields`, else
+    /// the 5-5-5 default (BI_RGB; 32-bit BI_RGB pixels are read as B,G,R,X).
     pub masks: [u32; 3],
+    /// `masks` are the bitmap's BI_BITFIELDS masks (a DIB the program described so, at 16 or
+    /// 32 bits), not the 5-5-5 default.
+    pub bitfields: bool,
     /// A DIB section (CreateDIBSection): GetObject describes it as a DIBSECTION, with its bits.
     pub dib: bool,
+    /// Its bits belong to someone else (a DirectDraw surface's GetDC): DeleteObject leaves them,
+    /// as a DIB section over a caller's section isn't freed with it.
+    pub foreign_bits: bool,
 }
 
 /// BI_RGB's 16-bit layout. Wine: dlls/win32u/dibdrv/dc.c bit_fields_555
 pub const MASKS_555: [u32; 3] = [0x7c00, 0x03e0, 0x001f];
 
 // provenance: wine-port dlls/win32u/dibdrv/primitives.c get_field (lines 2069-2079), dlls/win32u/dibdrv/dc.c calc_shift_and_len (lines 39-63) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
-/// One colour field of a pixel scaled to 8 bits, its top bits repeated into the low ones
-/// (0x1f -> 0xff). Wine: dlls/win32u/dibdrv/primitives.c get_field, with
+/// One colour field of a pixel scaled to 8 bits: a field wider than 8 bits keeps its top 8, a
+/// narrower one has its top bits repeated into the low ones (0x1f -> 0xff). Wine: dlls/win32u/dibdrv/primitives.c get_field, with
 /// dibdrv/dc.c calc_shift_and_len's shift and length.
-fn field(pixel: u32, mask: u32) -> u8 {
+pub(crate) fn field(pixel: u32, mask: u32) -> u8 {
     if mask == 0 {
         return 0;
     }
     let shift = mask.trailing_zeros();
-    let len = mask.wrapping_shr(shift).trailing_ones().min(8);
-    let v = (pixel & mask).wrapping_shr(shift); // len bits
-    // The field in the top bits, then its top bits repeated below.
-    let top = v.checked_shl(8u32.saturating_sub(len)).unwrap_or(0) & 0xff;
-    (top | top.checked_shr(len).unwrap_or(0)) as u8
+    let len = mask.wrapping_shr(shift).trailing_ones();
+    // get_field: shift by shift - (8 - len), so the field's top 8 bits land in the low byte (a
+    // wider field drops its low bits, a narrower one moves up); field_masks[len] keeps those
+    // 8 (or len) bits; the top bits are then repeated below.
+    // (shift + len <= 32, so shift + len - 8 is in -8..=24.)
+    let v = match (shift.saturating_add(len)).checked_sub(8) {
+        Some(down) => pixel.checked_shr(down).unwrap_or(0),
+        None => pixel.checked_shl(8u32.saturating_sub(shift.saturating_add(len))).unwrap_or(0),
+    };
+    let keep = if len >= 8 { 0xff } else { 0xffu32.checked_shl(8u32.saturating_sub(len)).unwrap_or(0) & 0xff };
+    let v = v & keep;
+    (v | v.checked_shr(len).unwrap_or(0)) as u8
 }
 
 impl std::fmt::Debug for Bitmap {
@@ -162,7 +176,9 @@ impl Bitmap {
             pixels,
             bgrx: false,
             masks: MASKS_555,
+            bitfields: false,
             dib: false,
+            foreign_bits: false,
         }
     }
 
@@ -214,6 +230,7 @@ impl Bitmap {
                 };
                 let (mut bitmap, pixels) = Self::parseBMPv3(&header, rest)?;
                 bitmap.masks = masks;
+                bitmap.bitfields = header.biCompression == 3;
                 Some((bitmap, pixels))
             }
             // BITMAPV4HEADER (108) / BITMAPV5HEADER (124), and any other header longer than a
@@ -228,6 +245,7 @@ impl Bitmap {
                 let (mut bitmap, pixels) = Self::parseBMPv3(&header, rest)?;
                 if header.biCompression == 3 {
                     bitmap.masks = read_masks(buf.get(40..).unwrap_or_default());
+                    bitmap.bitfields = true;
                 }
                 Some((bitmap, pixels))
             }
@@ -266,7 +284,9 @@ impl Bitmap {
             pixels: 0,
             bgrx: true,
             masks: MASKS_555,
+            bitfields: false,
             dib: false,
+            foreign_bits: false,
         };
         Some((bitmap, pixels))
     }
@@ -322,7 +342,9 @@ impl Bitmap {
             pixels: 0,
             bgrx: true,
             masks: MASKS_555,
+            bitfields: false,
             dib: false,
+            foreign_bits: false,
         };
         Some((bitmap, pixels))
     }
