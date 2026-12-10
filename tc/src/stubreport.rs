@@ -258,10 +258,32 @@ fn guid_status(name: &str) -> (&'static str, usize, usize) {
     if r.0 == "missing"
         && let Some(bare) = iface.strip_suffix('A').or_else(|| iface.strip_suffix('W'))
     {
-        return iface_status(bare);
+        let r = iface_status(bare);
+        if r.0 != "missing" {
+            return r;
+        }
+    }
+    // An interface winapi hands out as another's object, whose methods begin with its own
+    // (issue 1140).
+    if r.0 == "missing"
+        && let Some((_, by)) = SERVED_BY.iter().find(|(i, _)| *i == iface)
+    {
+        return iface_status(by);
     }
     r
 }
+
+/// Interfaces winapi answers QueryInterface for with an object of another interface whose
+/// vtable starts with all of their methods: (interface, the one serving it). From the
+/// QueryInterface lists of dinput8.rs's IDirectInputDevice8 (A, 2A, 7A: what a program
+/// translated whole gets, dinput.rs new_interface) and dinput.rs's IDirectInputDevice (also
+/// 2W, 7W; its vtable is IDirectInputDevice2's).
+const SERVED_BY: &[(&str, &str)] = &[
+    ("IDirectInputDevice2A", "IDirectInputDevice8"),
+    ("IDirectInputDevice7A", "IDirectInputDevice8"),
+    ("IDirectInputDevice2W", "IDirectInputDevice"),
+    ("IDirectInputDevice7W", "IDirectInputDevice"),
+];
 
 fn iface_status(iface: &str) -> (&'static str, usize, usize) {
     let unknown = |m: &str| matches!(m, "QueryInterface" | "AddRef" | "Release");
@@ -314,6 +336,58 @@ fn own_qi(text: &[u8], ofs: usize) -> bool {
             .any(|w| w == pat)
     };
     near(24, &[0xf3, 0xa7]) && near(64, &[0x02, 0x40, 0x00, 0x80])
+}
+
+/// The places in the code section `text` (at `start`) that refer to a GUID whose address is
+/// in `at` (address -> index): (site, index, whether it is the program's own QueryInterface,
+/// own_qi). A reference is an operand of a decoded instruction (`push offset IID_x`, `mov
+/// eax, offset`, `[IID_x]`), at the instruction's address; or an aligned word in bytes no
+/// decoded instruction covers (data in the code section). Bytes that merely spell the address
+/// across instructions aren't one (issue 1139: Thief's CRT `mov edx,[esp+10h]; mov bl,[ebp]`
+/// spelled CLSID_DirectInput's).
+fn guid_sites<'a>(
+    text: &[u8],
+    start: u32,
+    instrs: impl Iterator<Item = &'a iced_x86::Instruction>,
+    at: &HashMap<u32, usize>,
+) -> Vec<(u32, usize, bool)> {
+    let mut covered = vec![false; text.len()];
+    let mut out = Vec::new();
+    for x in instrs {
+        let Some(ofs) = x.ip32().checked_sub(start).map(|o| o as usize) else {
+            continue;
+        };
+        if ofs >= text.len() {
+            continue;
+        }
+        let end = (ofs + x.len()).min(text.len());
+        covered[ofs..end].fill(true);
+        let mut vals = Vec::new();
+        if (0..x.op_count()).any(|k| x.op_kind(k) == OpKind::Memory) {
+            vals.push(x.memory_displacement32());
+        }
+        for k in 0..x.op_count() {
+            if matches!(x.op_kind(k), OpKind::Immediate32 | OpKind::Immediate32to64) {
+                vals.push(x.immediate32());
+            }
+        }
+        for v in vals {
+            if let Some(&i) = at.get(&v) {
+                out.push((x.ip32(), i, own_qi(text, ofs)));
+            }
+        }
+    }
+    for ofs in (0..text.len().saturating_sub(3)).step_by(4) {
+        if covered[ofs..ofs + 4].iter().any(|&c| c) {
+            continue;
+        }
+        let v = u32::from_le_bytes([text[ofs], text[ofs + 1], text[ofs + 2], text[ofs + 3]]);
+        if let Some(&i) = at.get(&v) {
+            out.push((start + ofs as u32, i, own_qi(text, ofs)));
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 /// COM factories: (DLL the program gets it from, factory function or class id, winapi DLL of
@@ -728,20 +802,21 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
             s = e + 1;
         }
     }
-    // Code holding a GUID's address (byte scan of the code section: over-approximates, the
-    // block's reach decides).
+    // Code holding a GUID's address: decoded instructions' operands, and words of data in
+    // the code section (the block's reach decides).
     if !guids.is_empty() {
         let at: HashMap<u32, usize> = guids.iter().enumerate().map(|(i, g)| (g.addr, i)).collect();
         let text = state.mem.slice(code.start, code.end - code.start);
-        for ofs in 0..text.len().saturating_sub(3) {
-            let v = u32::from_le_bytes([text[ofs], text[ofs + 1], text[ofs + 2], text[ofs + 3]]);
-            if let Some(&i) = at.get(&v)
-                && guids[i].sites.len() < 64
-            {
-                if own_qi(text, ofs) {
-                    guids[i].own.push(code.start + ofs as u32);
+        let instrs = state.blocks.values().flat_map(|b| match &b.ty {
+            BlockType::Instrs(is) => is.as_slice(),
+            _ => &[],
+        });
+        for (site, i, own) in guid_sites(text, code.start, instrs.map(|i| &i.iced), &at) {
+            if guids[i].sites.len() < 64 {
+                if own {
+                    guids[i].own.push(site);
                 } else {
-                    guids[i].sites.push(code.start + ofs as u32);
+                    guids[i].sites.push(site);
                 }
             }
         }
@@ -1851,6 +1926,10 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
     log::info!("import report: {txt}");
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "stubreport_tests_guids.rs"]
+mod tests_guids;
 
 #[cfg(test)]
 mod tests {
