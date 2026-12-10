@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use runtime::Context;
 use zerocopy::FromBytes;
 
-use crate::{dllexport::win32flags, kernel32, stub, winmm::state};
+use crate::{dllexport::win32flags, kernel32, winmm::state};
 
 const MMSYSERR_NOERROR: u32 = 0;
 const MMSYSERR_BADDEVICEID: u32 = 2;
@@ -36,6 +36,8 @@ pub struct State {
     reset: std::sync::Arc<(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU32)>,
     /// waveOutClose: set before WOM_CLOSE, so the mixer thread reports no block after it.
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// waveOutPause/waveOutRestart: while set, the mixer thread plays no more blocks.
+    paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 // provenance: wine-informed dlls/winmm/waveform.c waveOutGetID, waveOutClose, waveOutReset/WINMM_Reset, waveOutSetVolume (LGPL-2.1-or-later)
@@ -241,6 +243,11 @@ fn thread_proc(
             total_pending = stream.queued_bytes() as u32;
             did.store(want, std::sync::atomic::Ordering::Release);
         }
+        // waveOutPause: no block is played (or done) until waveOutRestart.
+        if shared.paused.load(std::sync::atomic::Ordering::Acquire) {
+            crate::gil::sleep(20);
+            continue;
+        }
         while stream.queued_bytes() < 8 << 10 {
             // The device was closed or reopened (the sender gone): this stream is done. The
             // wait hands the turn over (crate::gil): holding it, the program could never write
@@ -402,6 +409,7 @@ pub fn waveOutOpen(
         volume: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
         reset: std::sync::Arc::default(),
         closed: std::sync::Arc::default(),
+        paused: std::sync::Arc::default(),
         channels: fmt.nChannels,
     };
     state().wave = Some(State {
@@ -411,6 +419,7 @@ pub fn waveOutOpen(
         volume: shared.volume.clone(),
         reset: shared.reset.clone(),
         closed: shared.closed.clone(),
+        paused: shared.paused.clone(),
     });
 
     kernel32::lock().create_thread(ctx, "winmm thread".to_string(), false, move |ctx| {
@@ -451,14 +460,57 @@ pub fn waveOutReset(_ctx: &mut Context, hwo: u32) -> u32 {
     MMSYSERR_NOERROR
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn waveOutPause(_ctx: &mut Context, _hwo: u32) -> u32 {
-    stub!(MMSYSERR_NOERROR)
+/// waveOutPause: playback stops where it is (blocks written meanwhile wait, not done) until
+/// waveOutRestart; MMSYSERR_INVALHANDLE unless `hwo` is the open device.
+// Wine: dlls/winmm/waveform.c waveOutPause -> WINMM_Pause (the stream stopped, device->stopped)
+// provenance: wine-informed dlls/winmm/waveform.c waveOutPause
+#[win32_derive::dllexport]
+pub fn waveOutPause(_ctx: &mut Context, hwo: u32) -> u32 {
+    set_paused(hwo, true)
 }
 
-#[win32_derive::dllexport(stub)]
-pub fn waveOutRestart(_ctx: &mut Context, _hwo: u32) -> u32 {
-    stub!(MMSYSERR_NOERROR)
+/// waveOutRestart: playback goes on after waveOutPause (nothing happens if it wasn't paused);
+/// MMSYSERR_INVALHANDLE unless `hwo` is the open device.
+// Wine: dlls/winmm/waveform.c waveOutRestart -> WINMM_Restart (the stream started if stopped)
+// provenance: wine-informed dlls/winmm/waveform.c waveOutRestart
+#[win32_derive::dllexport]
+pub fn waveOutRestart(_ctx: &mut Context, hwo: u32) -> u32 {
+    set_paused(hwo, false)
+}
+
+/// An open device, as waveOutOpen leaves it but without the mixer thread (for tests); its pause
+/// flag.
+#[cfg(test)]
+pub(crate) fn open_for_test() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let (sender, _receiver) = std::sync::mpsc::channel::<u32>();
+    let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    state().wave = Some(State {
+        sender,
+        notify: Notify::None,
+        device: 0,
+        volume: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+        reset: std::sync::Arc::default(),
+        closed: std::sync::Arc::default(),
+        paused: paused.clone(),
+    });
+    paused
+}
+
+fn set_paused(hwo: u32, paused: bool) -> u32 {
+    if !open_device(hwo) {
+        return MMSYSERR_INVALHANDLE;
+    }
+    let Some(w) = state().wave.as_ref().map(|w| w.paused.clone()) else {
+        return MMSYSERR_INVALHANDLE;
+    };
+    if paused {
+        crate::faked::faked!(
+            "winmm",
+            "waveOutPause: the samples already queued to the host stream (up to 8 KB) play out"
+        );
+    }
+    w.store(paused, std::sync::atomic::Ordering::Release);
+    MMSYSERR_NOERROR
 }
 
 /// waveOutSetVolume: the device's left (low word) and right (high word) volume, applied to
@@ -547,6 +599,7 @@ fn block_done(
 /// What waveOutOpen shares with its mixer thread.
 struct Shared {
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     volume: std::sync::Arc<std::sync::atomic::AtomicU32>,
     reset: std::sync::Arc<(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU32)>,
     channels: u16,
@@ -777,6 +830,7 @@ mod handle_tests {
                 volume: volume.clone(),
                 reset: std::sync::Arc::default(),
                 closed: std::sync::Arc::default(),
+                paused: std::sync::Arc::default(),
             });
             assert_eq!(waveOutGetID(ctx, HWO, id), MMSYSERR_NOERROR);
             assert_eq!(ctx.memory.read::<u32>(id), WAVE_MAPPER);

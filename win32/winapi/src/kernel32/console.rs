@@ -39,6 +39,8 @@ const DEFAULT_CURSOR_SIZE: u32 = 25;
 
 struct Console {
     chars: Vec<u8>,
+    /// Each cell's attributes (FillConsoleOutputAttribute), DEFAULT_ATTR at first.
+    attrs: Vec<u16>,
     cursor: (u32, u32),
     attr: u16,
     cursor_size: u32,
@@ -179,6 +181,7 @@ pub fn AllocConsole(_ctx: &mut Context) -> bool {
     );
     *c = Some(Console {
         chars: vec![b' '; (WIDTH * HEIGHT) as usize],
+        attrs: vec![DEFAULT_ATTR; (WIDTH * HEIGHT) as usize],
         cursor: (0, 0),
         attr: DEFAULT_ATTR,
         cursor_size: DEFAULT_CURSOR_SIZE,
@@ -393,6 +396,205 @@ pub fn SetConsoleTitleA(ctx: &mut Context, lpConsoleTitle: u32) -> bool {
     true
 }
 
+/// GetConsoleCursorInfo: the cursor's height and visibility into the CONSOLE_CURSOR_INFO at
+/// `lpInfo` (NULL: ERROR_INVALID_ACCESS).
+// provenance: wine-informed dlls/kernelbase/console.c GetConsoleCursorInfo
+// Wine: dlls/kernelbase/console.c GetConsoleCursorInfo (the handle checked first, then a NULL
+// info is ERROR_INVALID_ACCESS)
+#[win32_derive::dllexport]
+pub fn GetConsoleCursorInfo(ctx: &mut Context, hConsoleOutput: u32, lpInfo: u32) -> bool {
+    let Some((size, visible)) = with_console(ctx, hConsoleOutput, Kind::Output, |c| {
+        Ok((c.cursor_size, c.cursor_visible as u32))
+    }) else {
+        return false;
+    };
+    if lpInfo == 0 {
+        super::set_last_error(ERROR_INVALID_ACCESS);
+        return false;
+    }
+    let mut info = [0u8; 8];
+    info[..4].copy_from_slice(&size.to_le_bytes());
+    info[4..].copy_from_slice(&visible.to_le_bytes());
+    if !crate::guest::write_bytes(&mut ctx.memory, lpInfo, &info) {
+        crate::guest::bad_pointer("GetConsoleCursorInfo", lpInfo);
+        return false;
+    }
+    true
+}
+
+/// The cells `[start, start + count)` a fill or write at (x, y) covers, wrapping at the end of a
+/// row and cut at the end of the buffer; None when the row is past the buffer. As
+/// FillConsoleOutputCharacterA (conhost.c fill_output / write_output).
+fn span(x: i16, y: i16, count: u32) -> Option<(usize, usize)> {
+    let (x, y) = (i32::from(x) as u32, i32::from(y) as u32);
+    if y >= HEIGHT {
+        return None;
+    }
+    let end = WIDTH.saturating_mul(HEIGHT);
+    let start = y.wrapping_mul(WIDTH).wrapping_add(x).min(end);
+    let n = count.min(end.saturating_sub(start));
+    Some((usize::try_from(start).ok()?, usize::try_from(n).ok()?))
+}
+
+/// FillConsoleOutputAttribute: `nLength` cells from `dwWriteCoord` on given the attributes
+/// `wAttribute`, as FillConsoleOutputCharacterA fills characters; the cells changed into
+/// `lpNumberOfAttrsWritten` (NULL: ERROR_INVALID_ACCESS).
+// provenance: wine-informed dlls/kernelbase/console.c FillConsoleOutputAttribute
+// Wine: dlls/kernelbase/console.c FillConsoleOutputAttribute (CHAR_INFO_MODE_ATTR,
+// IOCTL_CONDRV_FILL_OUTPUT: conhost.c fill_output as for characters)
+#[win32_derive::dllexport]
+pub fn FillConsoleOutputAttribute(
+    ctx: &mut Context,
+    hConsoleOutput: u32,
+    wAttribute: u32,
+    nLength: u32,
+    dwWriteCoord: u32,
+    lpNumberOfAttrsWritten: u32,
+) -> bool {
+    if lpNumberOfAttrsWritten == 0 {
+        super::set_last_error(ERROR_INVALID_ACCESS);
+        return false;
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, lpNumberOfAttrsWritten, &0u32.to_le_bytes()) {
+        crate::guest::bad_pointer("FillConsoleOutputAttribute", lpNumberOfAttrsWritten);
+        return false;
+    }
+    let (x, y) = coord(dwWriteCoord);
+    let attr = wAttribute as u16; // a WORD argument
+    let Some(n) = with_console(ctx, hConsoleOutput, Kind::Output, |c| {
+        let Some((s, n)) = span(x, y, nLength) else {
+            return Ok(0u32);
+        };
+        if let Some(cells) = c.attrs.get_mut(s..s.saturating_add(n)) {
+            cells.fill(attr);
+        }
+        Ok(n as u32)
+    }) else {
+        return false;
+    };
+    crate::guest::write_bytes(&mut ctx.memory, lpNumberOfAttrsWritten, &n.to_le_bytes());
+    true
+}
+
+/// WriteConsoleOutputCharacterA: the `nLength` characters at `lpCharacter` written into the cells
+/// from `dwWriteCoord` on (wrapping at a row's end, cut at the buffer's end), leaving the cursor
+/// and attributes alone; the count written into `lpNumberOfCharsWritten`. A NULL string with a
+/// nonzero length, or a NULL count, is ERROR_INVALID_ACCESS.
+// provenance: wine-informed dlls/kernelbase/console.c WriteConsoleOutputCharacterA, WriteConsoleOutputCharacterW
+// Wine: dlls/kernelbase/console.c WriteConsoleOutputCharacterA -> WriteConsoleOutputCharacterW
+// (IOCTL_CONDRV_WRITE_OUTPUT, CHAR_INFO_MODE_TEXT, width 0: conhost.c write_output wraps rows)
+#[win32_derive::dllexport]
+pub fn WriteConsoleOutputCharacterA(
+    ctx: &mut Context,
+    hConsoleOutput: u32,
+    lpCharacter: u32,
+    nLength: u32,
+    dwWriteCoord: u32,
+    lpNumberOfCharsWritten: u32,
+) -> bool {
+    if (nLength > 0 && lpCharacter == 0) || lpNumberOfCharsWritten == 0 {
+        super::set_last_error(ERROR_INVALID_ACCESS);
+        return false;
+    }
+    let text = match usize::try_from(nLength).ok().and_then(|n| crate::guest::bytes(&ctx.memory, lpCharacter, n)) {
+        Some(b) => b.to_vec(),
+        None if nLength == 0 => Vec::new(),
+        None => {
+            crate::guest::bad_pointer("WriteConsoleOutputCharacterA", lpCharacter);
+            return false;
+        }
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, lpNumberOfCharsWritten, &0u32.to_le_bytes()) {
+        crate::guest::bad_pointer("WriteConsoleOutputCharacterA", lpNumberOfCharsWritten);
+        return false;
+    }
+    let (x, y) = coord(dwWriteCoord);
+    let Some(n) = with_console(ctx, hConsoleOutput, Kind::Output, |c| {
+        let Some((s, n)) = span(x, y, nLength) else {
+            return Ok(0u32);
+        };
+        let n = n.min(text.len());
+        if let (Some(cells), Some(src)) = (c.chars.get_mut(s..s.saturating_add(n)), text.get(..n)) {
+            cells.copy_from_slice(src);
+        }
+        log::debug!("console: write {:?} at ({x}, {y})", String::from_utf8_lossy(text.get(..n).unwrap_or(&[])));
+        Ok(n as u32)
+    }) else {
+        return false;
+    };
+    crate::guest::write_bytes(&mut ctx.memory, lpNumberOfCharsWritten, &n.to_le_bytes());
+    true
+}
+
+/// WriteConsoleW: the text goes to the log (as WriteConsoleA); the count is `nNumberOfCharsToWrite`
+/// when it succeeds.
+// provenance: wine-informed dlls/kernelbase/console.c WriteConsoleW
+// Wine: dlls/kernelbase/console.c WriteConsoleW (*written = ret ? length : 0)
+#[win32_derive::dllexport]
+pub fn WriteConsoleW(
+    ctx: &mut Context,
+    _hConsoleOutput: u32,
+    lpBuffer: u32,
+    nNumberOfCharsToWrite: u32,
+    lpNumberOfCharsWritten: u32,
+    _lpReserved: u32,
+) -> bool {
+    let n = nNumberOfCharsToWrite.min(1 << 16) as usize;
+    let Some(bytes) = crate::guest::bytes(&ctx.memory, lpBuffer, n.saturating_mul(2)) else {
+        super::set_last_error(998); // ERROR_NOACCESS
+        return false;
+    };
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap_or([0, 0]))).collect();
+    log::info!("console: {}", String::from_utf16_lossy(&units).trim_end());
+    if lpNumberOfCharsWritten != 0 {
+        crate::guest::write_bytes(&mut ctx.memory, lpNumberOfCharsWritten, &nNumberOfCharsToWrite.to_le_bytes());
+    }
+    true
+}
+
+/// ReadConsoleW: no console input is ever available here: *count 0, FALSE with
+/// ERROR_INVALID_HANDLE (as ReadConsoleA). Wine's would block on the console's input.
+// provenance: wine-informed dlls/kernelbase/console.c ReadConsoleW
+#[win32_derive::dllexport]
+pub fn ReadConsoleW(
+    ctx: &mut Context,
+    _hConsoleInput: u32,
+    _lpBuffer: u32,
+    _nNumberOfCharsToRead: u32,
+    lpNumberOfCharsRead: u32,
+    _pInputControl: u32,
+) -> bool {
+    crate::faked::faked!("kernel32", "ReadConsoleW: no console input (ERROR_INVALID_HANDLE)");
+    if lpNumberOfCharsRead != 0 {
+        crate::guest::write_bytes(&mut ctx.memory, lpNumberOfCharsRead, &0u32.to_le_bytes());
+    }
+    super::set_last_error(ERROR_INVALID_HANDLE);
+    false
+}
+
+/// ReadConsoleInputW: no console input here: *count 0, FALSE with ERROR_INVALID_HANDLE (as
+/// ReadConsoleInputA). Wine's would block until an event arrives.
+// provenance: wine-informed dlls/kernelbase/console.c ReadConsoleInputW
+#[win32_derive::dllexport]
+pub fn ReadConsoleInputW(
+    ctx: &mut Context,
+    _hConsoleInput: u32,
+    _lpBuffer: u32,
+    _nLength: u32,
+    lpNumberOfEventsRead: u32,
+) -> bool {
+    crate::faked::faked!("kernel32", "ReadConsoleInputW: no console input (ERROR_INVALID_HANDLE)");
+    if lpNumberOfEventsRead != 0 {
+        crate::guest::write_bytes(&mut ctx.memory, lpNumberOfEventsRead, &0u32.to_le_bytes());
+    }
+    super::set_last_error(ERROR_INVALID_HANDLE);
+    false
+}
+
 #[cfg(test)]
 #[path = "console_tests.rs"]
 mod console_tests;
+
+#[cfg(test)]
+#[path = "console_more_tests.rs"]
+mod console_more_tests;
