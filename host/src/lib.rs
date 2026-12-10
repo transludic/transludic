@@ -1,5 +1,6 @@
 //! Interface for the host environment, for APIs like "create window" or "play sound".
 //! Implemented using SDL or web technologies.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 #![cfg_attr(
     all(target_family = "wasm", feature = "wasm_worker"),
@@ -11,6 +12,8 @@ use std::sync::LazyLock;
 pub mod fs;
 #[cfg(not(target_family = "wasm"))]
 mod sdl;
+#[cfg(any(target_family = "wasm", test))]
+mod ringpool;
 mod single_thread;
 pub mod vclock;
 #[cfg(not(target_family = "wasm"))]

@@ -3,6 +3,7 @@
 //! two versions share (state, buffered data, properties, acquisition). Interface layouts are
 //! generated from Wine's include/dinput.h (deusex-web hitmanbm/gen_com.py); action maps and force
 //! feedback are not implemented.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -537,16 +538,13 @@ pub mod IDirectInputDevice8 {
     }
 
     /// HRESULT (LPDIDEVICEOBJECTINSTANCEA pdidoi; DWORD dwObj; DWORD dwHow)
+    // Wine: dlls/dinput/ansi.c dinput_device_a_GetObjectInfo (-> device.c
+    // dinput_device_GetObjectInfo), as IDirectInputDevice's
+    // provenance: wine-informed dlls/dinput/ansi.c dinput_device_a_GetObjectInfo
     #[win32_derive::dllexport]
-    pub fn GetObjectInfo(
-        _ctx: &mut Context,
-        _this: u32,
-        _pdidoi: u32,
-        _dwObj: u32,
-        _dwHow: u32,
-    ) -> u32 {
+    pub fn GetObjectInfo(ctx: &mut Context, this: u32, pdidoi: u32, dwObj: u32, dwHow: u32) -> u32 {
         note("IDirectInputDevice8::GetObjectInfo");
-        E_NOTIMPL
+        dinput::IDirectInputDevice::GetObjectInfo(ctx, this, pdidoi, dwObj, dwHow)
     }
 
     /// HRESULT (LPDIDEVICEINSTANCEA pdidi)

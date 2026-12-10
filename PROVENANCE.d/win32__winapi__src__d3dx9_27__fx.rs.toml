@@ -1,0 +1,12 @@
+# win32/winapi/src/d3dx9_27/fx.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3dx9_27/fx.rs"
+class = "wine-port"
+scope = "file"
+functions = []
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/d3dx9_36/effect.c"]
+introduced_by = ["0dc6d0c0"]
+found_by = "header"
+status = "tainted"
+replaced_by = {}
+note = "Wine effect.c LGPL"

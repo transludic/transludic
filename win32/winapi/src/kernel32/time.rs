@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 #[win32_derive::dllexport]
@@ -98,16 +99,47 @@ pub fn FileTimeToLocalFileTime(
     lpLocalFileTime.write(&mut ctx.memory, local).is_some()
 }
 
+/// FileTimeToSystemTime: the date and time a FILETIME names (UTC, to the millisecond); a
+/// negative one (the top bit set) is ERROR_INVALID_PARAMETER.
+// provenance: wine-informed dlls/kernelbase/file.c FileTimeToSystemTime
 #[win32_derive::dllexport]
 pub fn FileTimeToSystemTime(
     ctx: &mut Context,
-    _lpFileTime: crate::Ptr<u64>,
+    lpFileTime: crate::Ptr<u64>,
     lpSystemTime: crate::Ptr<u8>,
 ) -> bool {
-    // SYSTEMTIME is 16 bytes; the game only shows these values incidentally.
-    // Wine: dlls/kernelbase/file.c FileTimeToSystemTime stores *systime (a bad pointer faults:
-    // guest::bad_pointer).
-    if !crate::guest::write_bytes(&mut ctx.memory, lpSystemTime.addr, &[0; 16]) {
+    let Some(ft) = lpFileTime.read(&ctx.memory) else {
+        crate::guest::bad_pointer("FileTimeToSystemTime", lpFileTime.addr);
+        return false;
+    };
+    // Wine: li->QuadPart < 0 is ERROR_INVALID_PARAMETER (kernel32 tests time.c 401-407).
+    let Ok(ft) = i64::try_from(ft) else {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    };
+    let ms_total = ft.div_euclid(10_000).saturating_sub(UNIX_EPOCH_MS);
+    let secs = ms_total.div_euclid(1000);
+    let days = secs.div_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    let rem = secs.rem_euclid(86400);
+    // 1970-01-01 was a Thursday (4; Sunday is 0).
+    let dow = days.saturating_add(4).rem_euclid(7);
+    let fields = [
+        y,
+        m,
+        dow,
+        d,
+        rem.wrapping_div(3600),
+        rem.wrapping_div(60).wrapping_rem(60),
+        rem.wrapping_rem(60),
+        ms_total.rem_euclid(1000),
+    ];
+    let bytes: Vec<u8> = fields
+        .iter()
+        .flat_map(|&v| (v as u16).to_le_bytes())
+        .collect();
+    // Wine: it stores *systime (a bad pointer faults: guest::bad_pointer).
+    if !crate::guest::write_bytes(&mut ctx.memory, lpSystemTime.addr, &bytes) {
         crate::guest::bad_pointer("FileTimeToSystemTime", lpSystemTime.addr);
         return false;
     }
@@ -143,7 +175,10 @@ pub fn QueryPerformanceFrequency(ctx: &mut Context, lpFrequency: crate::Ptr<u64>
 
 /// FILETIME units (100 ns) from 1601-01-01 to 1970-01-01.
 const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
+/// The same, in milliseconds.
+const UNIX_EPOCH_MS: i64 = 11_644_473_600_000;
 
+// provenance-begin: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") civil_from_days, days_from_civil (LicenseRef-PublicDomain)
 /// (year, month, day) for days since 1970-01-01 (Howard Hinnant's civil_from_days).
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
@@ -165,9 +200,10 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
     era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
+// provenance-end
 
 /// The MS-DOS date and time (two-second steps, 1980 to 2107) of a FILETIME, clamped to that range.
-fn dos_date_time(filetime: u64) -> (u16, u16) {
+pub(super) fn dos_date_time(filetime: u64) -> (u16, u16) {
     let secs = (filetime as i64 - UNIX_EPOCH_FILETIME).div_euclid(10_000_000);
     let (y, m, d) = civil_from_days(secs.div_euclid(86400));
     let rem = secs.rem_euclid(86400);
@@ -337,4 +373,102 @@ mod tests {
         assert_eq!(shift_filetime(ft, -300), ft - 5 * 36_000_000_000); // UTC-5
         assert_eq!(shift_filetime(shift_filetime(ft, -330), 330), ft);
     }
+}
+
+// provenance: wine-informed dlls/ntdll/time.c RtlTimeFieldsToTime
+/// A SYSTEMTIME's fields (year, month, day of week, day, hour, minute, second, ms) as the
+/// FILETIME they name, or None when one is out of range (Wine: RtlTimeFieldsToTime fails, so
+/// SystemTimeToFileTime is ERROR_INVALID_PARAMETER).
+fn checked_filetime(f: [u16; 8]) -> Option<u64> {
+    let [y, m, _, d, hh, mm, ss, ms] = f.map(i64::from);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in_month = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1601..=30827).contains(&y)
+        || !(1..=days_in_month).contains(&d)
+        || hh > 23
+        || mm > 59
+        || ss > 59
+        || ms > 999
+    {
+        return None;
+    }
+    // Days from 1970-01-01 (the civil-from-days algorithm), then 100 ns units from 1601. The
+    // fields are range-checked above, so none of this overflows; checked all the same.
+    let y2 = if m <= 2 { y.checked_sub(1)? } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2.rem_euclid(400);
+    let mp = m.checked_add(9)?.rem_euclid(12);
+    let doy = mp
+        .checked_mul(153)?
+        .checked_add(2)?
+        .checked_div(5)?
+        .checked_add(d)?
+        .checked_sub(1)?;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(yoe.checked_mul(365)?)?
+        .checked_add(yoe.checked_div(4)?)?
+        .checked_sub(yoe.checked_div(100)?)?
+        .checked_add(doy)?
+        .checked_sub(719_468)?;
+    let secs = days
+        .checked_mul(86400)?
+        .checked_add(hh.checked_mul(3600)?)?
+        .checked_add(mm.checked_mul(60)?)?
+        .checked_add(ss)?;
+    let ms_total = secs.checked_mul(1000)?.checked_add(ms)?;
+    let ft = ms_total
+        .checked_mul(10_000)?
+        .checked_add(116_444_736_000_000_000)?;
+    u64::try_from(ft).ok()
+}
+
+/// Set the clock to `ft` (UTC): the host's clock isn't the program's to change, so as Wine's
+/// NtSetSystemTime does, only a time within half a second of now is accepted (a no-op);
+/// any other is ERROR_PRIVILEGE_NOT_HELD.
+// provenance: wine-informed dlls/ntdll/unix/sync.c NtSetSystemTime
+fn set_system_time(ft: u64) -> bool {
+    let (ms, _) = host::wall_clock();
+    let now = ((ms / 1000.0 + 11_644_473_600.0) * 1e7) as i64;
+    let diff = (ft as i64).saturating_sub(now);
+    if diff.unsigned_abs() < 5_000_000 {
+        return true;
+    }
+    super::set_last_error(1314); // ERROR_PRIVILEGE_NOT_HELD
+    false
+}
+
+fn read_system_time(ctx: &Context, at: u32) -> [u16; 8] {
+    std::array::from_fn(|i| {
+        ctx.memory
+            .read::<u16>(at.wrapping_add(2u32.wrapping_mul(i as u32)))
+    })
+}
+
+// provenance: wine-informed dlls/kernelbase/time.c SetLocalTime
+// Wine: dlls/kernelbase/file.c SetLocalTime
+#[win32_derive::dllexport]
+pub fn SetLocalTime(ctx: &mut Context, lpSystemTime: u32) -> bool {
+    let Some(local) = checked_filetime(read_system_time(ctx, lpSystemTime)) else {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    };
+    set_system_time(shift_filetime(local, host::wall_clock().1.saturating_neg()))
+}
+
+// provenance: wine-informed dlls/kernelbase/time.c SetSystemTime
+// Wine: dlls/kernelbase/file.c SetSystemTime
+#[win32_derive::dllexport]
+pub fn SetSystemTime(ctx: &mut Context, lpSystemTime: u32) -> bool {
+    let Some(ft) = checked_filetime(read_system_time(ctx, lpSystemTime)) else {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    };
+    set_system_time(ft)
 }

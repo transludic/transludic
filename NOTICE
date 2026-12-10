@@ -1,14 +1,14 @@
-Utsushi
-https://github.com/utsushiapp/utsushi
+Transludic
+https://github.com/transludic/transludic
 
-Utsushi is a modified version of Theseus, by Evan Martin and the Theseus
+Transludic is a modified version of Theseus, by Evan Martin and the Theseus
 contributors (https://github.com/evmar/theseus), licensed under the Apache
 License, Version 2.0 (LICENSE).
 
-Utsushi began as a fork of Theseus, and its history before the fork is
-Theseus's history (the repository keeps it). Since the fork, files of
-Theseus in this repository have been modified, and files have been added;
-"git log" on a file shows what changed in it and when.
+Transludic (earlier named Utsushi) began as a fork of Theseus, and its
+history before the fork is Theseus's history (the repository keeps it).
+Since the fork, files of Theseus in this repository have been modified, and
+files have been added; "git log" on a file shows what changed in it and when.
 
 The project's own code, original and modified, is under the Apache License
 2.0. The files listed below contain code or data derived from other projects
@@ -22,22 +22,32 @@ and the files that only follow another project's documented behaviour.
 
 Wine (https://www.winehq.org), version 12.0-rc1:
 GNU Lesser General Public License 2.1 or later (LICENSES/LGPL-2.1-or-later.txt).
-Copyright lines of the Wine files each one derives from are at its top.
-  win32/winapi/src/d3dx9_27/: fx.rs, values.rs, preshader.rs, shader.rs,
-    pixel.rs, math.rs, effect.rs (ports); image.rs, surface.rs, texture.rs
-    (in part); image_test_data.rs, surface_test_data.rs, shader_test_data.rs,
-    math_tests.rs, shader_tests.rs (Wine's test data); image_tests.rs,
-    surface_tests.rs, texture_tests.rs (Wine's case tables, in part)
-  win32/winapi/src/d3d9/: stateblock.rs, stateblock_tests.rs (ports); ffp.rs,
-    ffp_wgsl.rs, mod.rs, edge_tests.rs (in part)
-  win32/winapi/src/d3d8/mod.rs, d3d6/d3d.rs, dsound.rs, kernel32/vista.rs
-    (in part)
-  win32/winapi/src/kernel32/file.rs (when present): the FindFirstFile
-    pattern-matching functions fixup_mask and match_filename_part, adapted
-    from Wine's dlls/kernelbase/file.c and dlls/ntdll/unix/file.c
-  win32/winapi/src/user32/text.rs (port)
-  win32/winapi/src/kernel32/format_msg.rs, gdi32/font.rs, gdi32/text.rs,
-    win32/winapi/src/dplayx.rs (in part)
+The shipped files below contain code ported from Wine (in whole or in part; PROVENANCE.d/
+names the functions and their Wine sources, and each file's Wine copyright lines are at its
+top). Their source, and the rest of this project's, is at https://github.com/transludic/transludic.
+Constants, ABI values, default tables and the expected values of tests taken from Wine are
+facts, not licensed code; tests ported from Wine are not shipped and carry their attribution
+in their comments.
+  win32/winapi/src/: bitmap_format.rs, dplayx.rs, dsound.rs, dsound8.rs, imagehlp.rs,
+    msacm32_adpcm_wine.rs (when present), netapi32.rs, rpcrt4.rs, shlwapi.rs, urlmon.rs, wing32.rs,
+    wintrust.rs
+  win32/winapi/src/d3d6/: d3d.rs
+  win32/winapi/src/d3d8/: mod.rs, translate.rs
+  win32/winapi/src/d3d9/: backend.rs, ffp.rs, ffp_wgsl.rs, mod.rs, stateblock.rs
+  win32/winapi/src/d3dim/: caps.rs (when present), d3d.rs (when present), device.rs (when present),
+    execbuf.rs (when present), light.rs (when present), material.rs (when present), mod.rs (when
+    present), texture.rs (when present), vertex.rs (when present), viewport.rs (when present)
+  win32/winapi/src/d3dx9_27/: ctab.rs, dxt.rs, effect.rs, fx.rs, image.rs, math.rs, pixel.rs,
+    preshader.rs, shader.rs, surface.rs, texture.rs, values.rs
+  win32/winapi/src/ddraw/: flip_chain.rs
+  win32/winapi/src/gdi32/: font.rs, palette.rs, stretch_wine.rs, text.rs
+  win32/winapi/src/kernel32/: console_wine.rs (when present), file.rs, format_msg.rs,
+    memstatus_wine.rs, sort.rs, vista.rs
+  win32/winapi/src/msvcrt/: cxx_eh.rs, locale_wine.rs, msvcr71.rs, rtti.rs, startup.rs, stdio.rs,
+    strftime.rs, string.rs, time.rs
+  win32/winapi/src/opengl32/: pixelformat.rs (when present)
+  win32/winapi/src/user32/: text.rs
+  win32/winapi/src/winmm/: errtext_wine.rs (when present), mmio_wine.rs (when present)
 
 bcdec (Sergii Kudlai) and stb_dxt (Sean Barrett), as Wine carries them:
 MIT (LICENSES/MIT.txt), with Wine's tweak under the LGPL.
@@ -72,6 +82,8 @@ Shaders in web/scalers.ts, each with its notice beside it:
   FSR 1 EASU/RCAS (via libretro glsl-shaders): MIT, Copyright (c) 2021
     Advanced Micro Devices, Inc.
   crt-lottes: public domain (Timothy Lottes)
+  sharp bilinear (SHARP): after libretro's sharp-bilinear-simple (rsn8887, based
+    on TheMaister), public domain
 
 coi-serviceworker v0.1.7 (Guido Zuidhof and contributors): MIT
 (LICENSES/MIT.txt), unmodified and minified.
@@ -83,8 +95,26 @@ dlls/glu32/project.c: SGI Free Software License B, version 2.0
   win32/winapi/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (inverse)
     Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
 
+OpenGL prototypes and enum values in win32/winapi/src/opengl32/compat.rs and
+opengl32_ext/mod.rs, generated from the Khronos GL headers: MIT (LICENSES/MIT.txt).
+
+  win32/winapi/src/msvcrt/undname.rs: a port of LLVM's Microsoft demangler
+(llvm/lib/Demangle/MicrosoftDemangle.cpp, MicrosoftDemangleNodes.cpp), part of the LLVM
+Project, under the Apache License v2.0 with LLVM Exceptions (LICENSE, LICENSES/LLVM-exception.txt;
+https://llvm.org/LICENSE.txt). It replaced a port of Wine's undname.c.
+
 rustc-hash's FxHash (MIT OR Apache-2.0, used under Apache-2.0).
   win32/winapi/src/fxhash.rs
 
 The Rust port of musl's libm: MIT (its LICENSE.txt).
   third_party/libm
+
+Mesa (https://mesa3d.org): MIT (LICENSES/MIT.txt). When present (glcov2-fixes):
+  win32/winapi/src/opengl32/lighting.rs, texenv.rs (in part)
+
+Howard Hinnant's civil-date algorithms (days_from_civil, civil_from_days), from
+"chrono-Compatible Low-Level Date Algorithms"
+(https://howardhinnant.github.io/date_algorithms.html), which says of them
+"Consider these donated to the public domain." In part:
+  dos/src/flat/bios.rs, win32/winapi/src/kernel32/time.rs, kernel32/extra.rs,
+  kernel32/wide.rs, win32/winapi/src/msvcrt/time.rs

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SPDX-License-Identifier: Apache-2.0
 //! wing32's tests. Every expected value is Wine 12's: deusex-web's tools/wine_probe.py ran
 //! tools/wineprobe/wing32.c under Wine 12.0-rc1 (its builtin wing32 and gdi32) and recorded
 //! wing32_wine_probe.txt, which these tests read: a line per case, `<name> <key>=<value>...` or
@@ -464,7 +464,7 @@ fn halftone_palette_and_brush() {
     );
 }
 
-// provenance: wine-data dlls/wing32/tests/wing32.c test_WinGGetDIBPointer (LGPL-2.1-or-later)
+// provenance: wine-data dlls/wing32/tests/wing32.c test_WinGGetDIBPointer
 /// Wine's dlls/wing32/tests/wing32.c test_WinGGetDIBPointer: a 1x1 24-bit DIB from
 /// WinGCreateBitmap; WinGGetDIBPointer(NULL, NULL) is NULL, of the bitmap (with or without a
 /// BITMAPINFO) not NULL.

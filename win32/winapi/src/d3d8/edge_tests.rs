@@ -1,7 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+// validate_shaders restates Wine's test data (found by the provenance review, issue 628 follow-
+// up); the rest is this project's.
+// Wine 12.0-rc1 dlls/d3d8/tests/device.c:
+//   Copyright (C) 2006 Vitaliy Margolen
+//   Copyright (C) 2006 Chris Robinson
+//   Copyright (C) 2006 Louis Lenders
+//   Copyright 2006-2007 Henri Verbeet
+//   Copyright 2006-2007, 2011-2013 Stefan Dösinger for CodeWeavers
+//   Copyright 2013 Henri Verbeet for CodeWeavers
+// Wine 12.0-rc1 dlls/d3d8/d3d8_main.c:
+//   Copyright 2005 Oliver Stieber
 //! d3d8 on the d3d9 device, method by method: what d3d8 does differently from d3d9 (Wine's
 //! dlls/d3d8/device.c, checked by its tests/device.c and tests/stateblock.c), through the
 //! IDirect3D8/IDirect3DDevice8 methods themselves. Each test runs in a process of its own
 //! (d3d9's device is global state).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use super::translate::caps;
 use super::*;
@@ -1308,6 +1321,7 @@ fn refusals_are_flagged() {
         assert!(faked("GetFrontBuffer"));
     });
 }
+// provenance: wine-data dlls/d3d8/tests/device.c test_validate_vs/test_validate_ps (from line 5037); dlls/d3d8/d3d8_main.c message strings (borderline: see plans/PROVENANCE_INVENTORY.md)
 
 /// ValidateVertexShader/ValidatePixelShader: the version against d3d8's and the caps'; the
 /// message only when asked. Wine: d3d8_main.c; tests/device.c test_validate_vs, test_validate_ps.

@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// civil, asctime follow Wine (found by the provenance review, issue 628 follow-up); the rest is
+// this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/msvcrt/time.c:
+//   Copyright 1996,1998 Marcus Meissner
+//   Copyright 1996 Jukka Iivonen
+//   Copyright 1997,2000 Uwe Bonnes
+//   Copyright 2000 Jon Griffiths
+//   Copyright 2004 Hans Leidekker
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Time: time_t values, struct tm (in the thread's block, as msvcrt returns it), asctime's
 //! text, clock(). Local time is UTC shifted by the host's current offset (no DST rules).
 
@@ -13,6 +25,7 @@ fn now() -> (i64, i64) {
     ((ms / 1000.0).floor() as i64, tz_minutes as i64 * 60)
 }
 
+// provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") civil_from_days (LicenseRef-PublicDomain)
 /// Days since 1970-01-01 -> (year, month 1-12, day 1-31) (Howard Hinnant's civil_from_days).
 fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -118,6 +131,8 @@ pub fn localtime(ctx: &mut Context, t: u32) -> u32 {
     to_tm(ctx, t + local_offset())
 }
 
+// provenance: wine-port dlls/msvcrt/time.c asctime_buf (lines 1610-1638) (LGPL-2.1-or-later)
+// Wine: dlls/msvcrt/time.c asctime, asctime_buf
 /// "Thu Jan 01 00:00:00 1970\n" in the thread's buffer.
 #[win32_derive::dllexport(cdecl)]
 pub fn asctime(ctx: &mut Context, tm: u32) -> u32 {
@@ -210,4 +225,46 @@ pub fn _wctime(ctx: &mut Context, t: u32) -> u32 {
     ctx.memory
         .write::<u16>(buf.wrapping_add((n as u32).wrapping_mul(2)), 0);
     buf
+}
+
+/// "mm/dd/yy" or "hh:mm:ss" (with its NUL) for `t`, seconds since 1970 already shifted for
+/// local time: two digits each, the year's last two.
+pub(super) fn date_time_text(t: i64, date: bool) -> Vec<u8> {
+    let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    let text = if date {
+        let (y, m, d) = civil(days);
+        format!("{m:02}/{d:02}/{:02}\0", y.rem_euclid(100))
+    } else {
+        format!(
+            "{:02}:{:02}:{:02}\0",
+            secs.div_euclid(3600),
+            secs.div_euclid(60).rem_euclid(60),
+            secs.rem_euclid(60)
+        )
+    };
+    text.into_bytes()
+}
+
+fn write_now(ctx: &mut Context, buf: u32, date: bool) -> u32 {
+    let (t, offset) = now();
+    let text = date_time_text(t.saturating_add(offset), date);
+    if !crate::guest::write_bytes(&mut ctx.memory, buf, &text) {
+        crate::guest::bad_pointer(if date { "_strdate" } else { "_strtime" }, buf);
+    }
+    buf
+}
+
+/// _strdate: today's local date as "mm/dd/yy" into a 9-byte buffer, which it returns.
+// Wine: dlls/msvcrt/time.c _strdate (GetLocalTime's month, day and year % 100). Microsoft's
+// d3dx9_27 imports it.
+#[win32_derive::dllexport(cdecl)]
+pub fn _strdate(ctx: &mut Context, date: u32) -> u32 {
+    write_now(ctx, date, true)
+}
+
+/// _strtime: the local time as "hh:mm:ss" (24-hour) into a 9-byte buffer, which it returns.
+// Wine: dlls/msvcrt/time.c _strtime (GetLocalTime's hour, minute and second).
+#[win32_derive::dllexport(cdecl)]
+pub fn _strtime(ctx: &mut Context, time: u32) -> u32 {
+    write_now(ctx, time, false)
 }

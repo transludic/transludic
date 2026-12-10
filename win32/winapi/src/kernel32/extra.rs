@@ -2,6 +2,7 @@
 //! while starting up: critical sections, interlocked operations, locale queries, path and
 //! drive queries, and system information. (Critical sections and interlocked operations are in
 //! sync.rs.)
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -110,19 +111,26 @@ pub fn SetConsoleCtrlHandler(_ctx: &mut Context, _HandlerRoutine: u32, _Add: boo
     true
 }
 
+/// GetConsoleMode/SetConsoleMode: there is no console, so no handle is one (Wine 12, no console:
+/// ERROR_INVALID_HANDLE, *mode untouched; tools/wineprobe/kernel32_push_missing.c).
+// provenance: wine-informed dlls/kernelbase/console.c GetConsoleMode
+// Wine: dlls/kernelbase/console.c GetConsoleMode
 #[win32_derive::dllexport]
 pub fn GetConsoleMode(_ctx: &mut Context, _hConsoleHandle: u32, _lpMode: u32) -> bool {
-    false // not a console
-}
-
-#[win32_derive::dllexport]
-pub fn SetConsoleMode(_ctx: &mut Context, _hConsoleHandle: u32, _dwMode: u32) -> bool {
+    super::set_last_error(6); // ERROR_INVALID_HANDLE
     false
 }
 
-// ---- locale: US English, code page 1252
+// Wine: dlls/kernelbase/console.c SetConsoleMode
+#[win32_derive::dllexport]
+pub fn SetConsoleMode(_ctx: &mut Context, _hConsoleHandle: u32, _dwMode: u32) -> bool {
+    super::set_last_error(6); // ERROR_INVALID_HANDLE
+    false
+}
 
-const LCID_EN_US: u32 = 0x409;
+// ---- locale: US English (the default locale, locale.rs), code page 1252
+
+const LCID_EN_US: u32 = super::locale::LCID_DEFAULT;
 
 #[win32_derive::dllexport]
 pub fn IsValidCodePage(_ctx: &mut Context, CodePage: u32) -> bool {
@@ -144,90 +152,6 @@ pub fn GetUserDefaultLangID(_ctx: &mut Context) -> u16 {
     LCID_EN_US as u16
 }
 
-#[win32_derive::dllexport]
-pub fn IsValidLocale(_ctx: &mut Context, Locale: u32, _dwFlags: u32) -> bool {
-    Locale & 0xffff == LCID_EN_US
-}
-
-#[win32_derive::dllexport(stub)]
-pub fn EnumSystemLocalesA(_ctx: &mut Context, _lpLocaleEnumProc: u32, _dwFlags: u32) -> bool {
-    // Only reached for setlocale() with a named locale; report none.
-    log::warn!("EnumSystemLocalesA: no locales enumerated");
-    true
-}
-
-fn locale_info(lctype: u32) -> Option<&'static str> {
-    Some(match lctype & 0x0fff_ffff {
-        0x01 => "0409",                    // LOCALE_ILANGUAGE
-        0x02 => "English (United States)", // LOCALE_SLANGUAGE
-        0x03 => "ENU",                     // LOCALE_SABBREVLANGNAME
-        0x05 => "1",                       // LOCALE_ICOUNTRY
-        0x06 => "United States",           // LOCALE_SCOUNTRY
-        0x07 => "USA",                     // LOCALE_SABBREVCTRYNAME
-        0x09 => "0409",                    // LOCALE_IDEFAULTLANGUAGE
-        0x0a => "1",                       // LOCALE_IDEFAULTCOUNTRY
-        0x0b => "437",                     // LOCALE_IDEFAULTCODEPAGE (OEM)
-        0x0c => ",",                       // LOCALE_SLIST
-        0x0e => ".",                       // LOCALE_SDECIMAL
-        0x0f => ",",                       // LOCALE_STHOUSAND
-        0x10 => "3;0",                     // LOCALE_SGROUPING
-        0x11 => "2",                       // LOCALE_IDIGITS
-        0x14 => "$",                       // LOCALE_SCURRENCY
-        0x15 => "USD",                     // LOCALE_SINTLSYMBOL
-        0x16 => ".",                       // LOCALE_SMONDECIMALSEP
-        0x17 => ",",                       // LOCALE_SMONTHOUSANDSEP
-        0x18 => "3;0",                     // LOCALE_SMONGROUPING
-        0x19 => "2",                       // LOCALE_ICURRDIGITS
-        0x1b => "0",                       // LOCALE_ICURRENCY
-        0x1c => "0",                       // LOCALE_INEGCURR
-        0x1d => "/",                       // LOCALE_SDATE
-        0x1e => ":",                       // LOCALE_STIME
-        0x1f => "M/d/yyyy",                // LOCALE_SSHORTDATE
-        0x20 => "dddd, MMMM dd, yyyy",     // LOCALE_SLONGDATE
-        0x28 => "AM",                      // LOCALE_S1159
-        0x29 => "PM",                      // LOCALE_S2359
-        0x50 => "",                        // LOCALE_SPOSITIVESIGN
-        0x51 => "-",                       // LOCALE_SNEGATIVESIGN
-        0x1001 => "English",               // LOCALE_SENGLANGUAGE
-        0x1002 => "United States",         // LOCALE_SENGCOUNTRY
-        0x1004 => "1252",                  // LOCALE_IDEFAULTANSICODEPAGE
-        _ => return None,
-    })
-}
-
-fn get_locale_info(ctx: &mut Context, lctype: u32, buf: u32, size: u32, wide: bool) -> u32 {
-    match locale_info(lctype) {
-        Some(s) => put_str(ctx, buf, size, s, wide),
-        None => {
-            log::warn!("GetLocaleInfo({lctype:#x}): unknown");
-            set_last_error(87); // ERROR_INVALID_PARAMETER
-            0
-        }
-    }
-}
-
-#[win32_derive::dllexport]
-pub fn GetLocaleInfoA(
-    ctx: &mut Context,
-    _Locale: u32,
-    LCType: u32,
-    lpLCData: u32,
-    cchData: u32,
-) -> u32 {
-    get_locale_info(ctx, LCType, lpLCData, cchData, false)
-}
-
-#[win32_derive::dllexport]
-pub fn GetLocaleInfoW(
-    ctx: &mut Context,
-    _Locale: u32,
-    LCType: u32,
-    lpLCData: u32,
-    cchData: u32,
-) -> u32 {
-    get_locale_info(ctx, LCType, lpLCData, cchData, true)
-}
-
 // ---- heap extras
 
 #[win32_derive::dllexport]
@@ -237,7 +161,9 @@ pub fn HeapValidate(_ctx: &mut Context, _hHeap: u32, _dwFlags: u32, _lpMem: u32)
 
 #[win32_derive::dllexport]
 pub fn HeapCompact(_ctx: &mut Context, _hHeap: u32, _dwFlags: u32) -> u32 {
-    0x10_0000
+    // Wine: dlls/kernelbase/memory.c HeapCompact (RtlCompactHeap): 0, the last error left
+    // alone (recorded under Wine: tools/wineprobe/kernel32_k32cov.c).
+    0
 }
 
 #[win32_derive::dllexport]
@@ -291,6 +217,11 @@ fn get_full_path_name(
     file_part: u32,
     wide: bool,
 ) -> u32 {
+    // Wine: dlls/ntdll/path.c RtlGetFullPathName_UEx: a NULL or empty name is 0, with nothing
+    // stored and the last error unchanged (kernel32 tests path.c 1996-2031, 2059-2102).
+    if name.is_empty() {
+        return 0;
+    }
     let full = full_path(name);
     log::debug!("GetFullPathName({name:?}) = {full:?}");
     let len = full.encode_utf16().count() as u32;
@@ -311,6 +242,7 @@ fn get_full_path_name(
     len
 }
 
+// Wine: dlls/kernelbase/file.c GetFullPathNameA
 #[win32_derive::dllexport]
 pub fn GetFullPathNameA(
     ctx: &mut Context,
@@ -319,10 +251,14 @@ pub fn GetFullPathNameA(
     lpBuffer: u32,
     lpFilePart: u32,
 ) -> u32 {
+    if lpFileName.addr == 0 {
+        return 0; // see get_full_path_name
+    }
     let name = ctx.memory.read_str(lpFileName.addr);
     get_full_path_name(ctx, &name, nBufferLength, lpBuffer, lpFilePart, false)
 }
 
+// Wine: dlls/kernelbase/file.c GetFullPathNameW
 #[win32_derive::dllexport]
 pub fn GetFullPathNameW(
     ctx: &mut Context,
@@ -331,18 +267,66 @@ pub fn GetFullPathNameW(
     lpBuffer: u32,
     lpFilePart: u32,
 ) -> u32 {
+    if lpFileName.addr == 0 {
+        return 0; // see get_full_path_name
+    }
     let name = ctx.memory.read_wstr(lpFileName.addr).to_string_lossy();
     get_full_path_name(ctx, &name, nBufferLength, lpBuffer, lpFilePart, true)
 }
 
-/// The drive a root path names (null: the current drive, C:): the CD-ROM (file::cdrom) or not.
+/// The drive a root path names (null: the current directory's): the CD-ROM (file::cdrom) or not.
 fn is_cdrom(root: Option<String>) -> bool {
-    let letter = root.as_deref().and_then(super::file::drive_letter);
+    let Some(root) = root else {
+        return current_dir_on_cdrom();
+    };
+    let letter = super::file::drive_letter(&root);
     super::file::cdrom().is_some_and(|cd| letter == Some(cd.letter))
 }
 
+/// Whether the current directory is on the CD-ROM. (Its root is a directory of C:, so the
+/// current directory reads as a C: path there: compared as host paths.)
+fn current_dir_on_cdrom() -> bool {
+    let cur = super::resolve_real(&super::file::current_dir_win());
+    super::file::cdrom().is_some_and(|cd| {
+        cur.starts_with(super::resolve_real(&format!("{}:\\", cd.letter as char)))
+    })
+}
+
+/// GetDriveType. Wine: dlls/kernelbase/volume.c GetDriveTypeW opens the root as a directory
+/// (NULL: the current directory's root): one that doesn't open is DRIVE_NO_ROOT_DIR, unless the
+/// mount manager calls its drive a CD-ROM (a drive without a disc). So a drive that doesn't
+/// exist, "C?", "C" (relative names, normally missing) and "" are DRIVE_NO_ROOT_DIR (kernel32
+/// tests drive.c 30-135); a directory that exists has its drive's type.
+// provenance: wine-informed dlls/kernelbase/volume.c GetDriveTypeW, open_device_root
 fn drive_type(root: Option<String>) -> u32 {
-    if is_cdrom(root) { 5 } else { 3 } // DRIVE_CDROM, DRIVE_FIXED
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_CDROM: u32 = 5;
+    // NULL: the current directory's drive (a current directory on the CD-ROM is a CD-ROM).
+    let Some(root) = root else {
+        return if current_dir_on_cdrom() {
+            DRIVE_CDROM
+        } else {
+            DRIVE_FIXED
+        };
+    };
+    let root = strip_device_prefix(&root).to_string();
+    if root.is_empty() {
+        return DRIVE_NO_ROOT_DIR;
+    }
+    let full = full_path(&root);
+    if is_cdrom(Some(full.clone())) {
+        return DRIVE_CDROM;
+    }
+    if super::file::drive_letter(&full) != Some(b'C') {
+        return DRIVE_NO_ROOT_DIR;
+    }
+    let path = super::resolve_path(&full);
+    if host::fs::is_dir(&path) || super::file::is_merged_dir(&path) {
+        DRIVE_FIXED
+    } else {
+        DRIVE_NO_ROOT_DIR
+    }
 }
 
 #[win32_derive::dllexport]
@@ -431,6 +415,55 @@ pub fn GetVolumeInformationA(
     true
 }
 
+/// The root a GetDiskFreeSpace(Ex) call names, checked as far as a hosted tree allows: NULL
+/// is the current drive; "" and a drive that doesn't exist (not C: or the CD-ROM's) are FALSE
+/// with ERROR_PATH_NOT_FOUND, as Wine's open_device_root fails them (kernel32 tests drive.c
+/// 145-185). The \\?\ and \\.\ prefixes name the same path. A directory that doesn't exist
+/// on a drive that does still reports the drive's space: Windows and Wine fail it
+/// (ERROR_FILE_NOT_FOUND, or ERROR_PATH_NOT_FOUND without its parent), but a hosted game tree
+/// may lack the empty directories a game asks about (the Deus Ex demo's save directory), so
+/// this differs, reported.
+// provenance: wine-informed dlls/kernelbase/volume.c GetDiskFreeSpaceW, GetDiskFreeSpaceExW
+fn disk_root_opens(ctx: &Context, root: u32, wide: bool) -> bool {
+    if root == 0 {
+        return true;
+    }
+    let name = if wide {
+        ctx.memory.read_wstr(root).to_string_lossy()
+    } else {
+        ctx.memory.read_str(root).to_string()
+    };
+    let name = strip_device_prefix(&name);
+    if name.is_empty() {
+        set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return false;
+    }
+    let full = full_path(name);
+    let letter = super::file::drive_letter(&full);
+    let cd = super::file::cdrom().map(|cd| cd.letter);
+    if letter != Some(b'C') && letter != cd {
+        set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return false;
+    }
+    if drive_type(Some(full)) == 1 {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "GetDiskFreeSpace(Ex) of a directory missing from the tree: the drive's space (Windows: ERROR_FILE_NOT_FOUND)"
+        );
+    }
+    true
+}
+
+/// `name` without a \\?\ or \\.\ prefix (Win32 and device namespace forms of the same path).
+fn strip_device_prefix(name: &str) -> &str {
+    name.strip_prefix("\\\\?\\")
+        .or_else(|| name.strip_prefix("\\\\.\\"))
+        .or_else(|| name.strip_prefix("//?/"))
+        .or_else(|| name.strip_prefix("//./"))
+        .unwrap_or(name)
+}
+
 fn disk_free(ctx: &mut Context, spc: u32, bps: u32, free: u32, total: u32) -> bool {
     // Just under 2 GB free and total (0x7fff8000 bytes), what Windows 95 OSR2 reports for large
     // disks: 65535 clusters of 32 KB, as on the largest FAT16 drive. Programs multiplying these
@@ -445,15 +478,19 @@ fn disk_free(ctx: &mut Context, spc: u32, bps: u32, free: u32, total: u32) -> bo
     true
 }
 
+// Wine: dlls/kernelbase/volume.c GetDiskFreeSpaceA
 #[win32_derive::dllexport]
 pub fn GetDiskFreeSpaceA(
     ctx: &mut Context,
-    _lpRootPathName: u32,
+    lpRootPathName: u32,
     lpSectorsPerCluster: u32,
     lpBytesPerSector: u32,
     lpNumberOfFreeClusters: u32,
     lpTotalNumberOfClusters: u32,
 ) -> bool {
+    if !disk_root_opens(ctx, lpRootPathName, false) {
+        return false;
+    }
     disk_free(
         ctx,
         lpSectorsPerCluster,
@@ -463,15 +500,19 @@ pub fn GetDiskFreeSpaceA(
     )
 }
 
+// Wine: dlls/kernelbase/volume.c GetDiskFreeSpaceW
 #[win32_derive::dllexport]
 pub fn GetDiskFreeSpaceW(
     ctx: &mut Context,
-    _lpRootPathName: u32,
+    lpRootPathName: u32,
     lpSectorsPerCluster: u32,
     lpBytesPerSector: u32,
     lpNumberOfFreeClusters: u32,
     lpTotalNumberOfClusters: u32,
 ) -> bool {
+    if !disk_root_opens(ctx, lpRootPathName, true) {
+        return false;
+    }
     disk_free(
         ctx,
         lpSectorsPerCluster,
@@ -506,32 +547,79 @@ pub fn GetSystemInfo(ctx: &mut Context, lpSystemInfo: u32) {
     ctx.memory.write::<u16>(p + 34, 0x0303); // wProcessorRevision
 }
 
+/// GlobalMemoryStatus. Wine: dlls/kernel32/heap.c GlobalMemoryStatus: GlobalMemoryStatusEx's
+/// figures as DWORDs (at most MAXDWORD; the total page file at most 0xfff7ffff); for a
+/// program without IMAGE_FILE_LARGE_ADDRESS_AWARE the physical and virtual ones at most
+/// MAXLONG; the free page file cut so that it and the free physical memory stay below 2 GB;
+/// for a program built for Windows before 4.0 the page file ones at most MAXLONG.
+///
+/// Deliberately not GlobalMemoryStatusEx's figures (faked): those (twice the guest memory,
+/// page file four times it) clamp to MAXLONG free physical memory and MAXDWORD free page
+/// file, and Halo Trial's hardware check refuses that and exits (issue 457). Main's figures
+/// for it stand: 256 MB of physical memory (192 MB free), a 512 MB page file (384 MB free).
 #[win32_derive::dllexport]
 pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
-    let vals = [
-        32u32,       // dwLength
-        10,          // dwMemoryLoad
-        256 << 20,   // dwTotalPhys
-        192 << 20,   // dwAvailPhys
-        512 << 20,   // dwTotalPageFile
-        384 << 20,   // dwAvailPageFile
-        0x7ffe_0000, // dwTotalVirtual
-        0x6000_0000, // dwAvailVirtual
-    ];
-    for (i, v) in vals.iter().enumerate() {
-        ctx.memory.write::<u32>(lpBuffer + 4 * i as u32, *v);
+    crate::faked::faked!(
+        "kernel32",
+        "GlobalMemoryStatus: 256 MB of memory and a 512 MB page file, not GlobalMemoryStatusEx's figures"
+    );
+    let (_, [_, _, _, _, tv, av]) = super::memory_status();
+    let (tp, ap, tpf, apf): (u64, u64, u64, u64) = (256 << 20, 192 << 20, 512 << 20, 384 << 20);
+    let load = tp
+        .wrapping_sub(ap)
+        .checked_div(tp.checked_div(100).unwrap_or(0))
+        .unwrap_or(0) as u32;
+    // Wine clamps to MAXDWORD (the total page file to 0xfff7ffff) only when GetVersionExW
+    // reports major version 5 or later, or a Win9x platform; otherwise the DWORDs are the
+    // 64-bit figures truncated (osversion.rs: the per-title version decides it).
+    let os = super::osversion::reported(super::osversion::pe_os_version(ctx));
+    let clamp = os.major >= 5 || os.platform == 1;
+    // The program's PE header (RtlImageNtHeader(GetModuleHandleW(0))).
+    let base = super::lock().image_base;
+    let rd16 = |ctx: &Context, a: u32| Ptr::<u16>::new(a).read(&ctx.memory);
+    let nt = Ptr::<u32>::new(base.wrapping_add(0x3c))
+        .read(&ctx.memory)
+        .map(|off| base.wrapping_add(off));
+    let characteristics = nt.and_then(|nt| rd16(ctx, nt.wrapping_add(0x16)));
+    let os_major = nt.and_then(|nt| rd16(ctx, nt.wrapping_add(0x18 + 0x28)));
+    let subsys_major = nt.and_then(|nt| rd16(ctx, nt.wrapping_add(0x18 + 0x30)));
+    const LARGE_ADDRESS_AWARE: u16 = 0x20;
+    let laa = characteristics.is_some_and(|c| c & LARGE_ADDRESS_AWARE != 0);
+    let old_binary = subsys_major.is_some_and(|v| v < 4) || os_major.is_some_and(|v| v < 4);
+    let [tp, ap, tpf, apf, tv, av] = super::memstatus_wine::memory_status_dwords(
+        [tp, ap, tpf, apf, tv, av],
+        clamp,
+        laa,
+        old_binary,
+    );
+    let vals = [32u32, load, tp, ap, tpf, apf, tv, av];
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &bytes) {
+        crate::guest::bad_pointer("GlobalMemoryStatus", lpBuffer);
     }
 }
 
+/// GetVersionExW. Wine: dlls/kernelbase/version.c GetVersionExW: dwOSVersionInfoSize must be
+/// sizeof(OSVERSIONINFOW) (276) or sizeof(OSVERSIONINFOEXW) (284), else FALSE with the last
+/// error left alone; the fields are the reported version's (osversion.rs: one source with
+/// GetVersion and GetVersionExA), wReserved untouched (recorded under Wine:
+/// tools/wineprobe/kernel32_k32cov.c).
 #[win32_derive::dllexport]
 pub fn GetVersionExW(ctx: &mut Context, lpVersionInformation: u32) -> bool {
-    // OSVERSIONINFOW: size, major, minor, build, platform, szCSDVersion[128]. Matches
-    // GetVersionExA (NT 6.0).
     let p = lpVersionInformation;
-    for (i, v) in [6u32, 0, 0, 2].iter().enumerate() {
-        ctx.memory.write::<u32>(p + 4 + 4 * i as u32, *v);
+    let Some(size) = Ptr::<u32>::new(p).read(&ctx.memory) else {
+        crate::guest::bad_pointer("GetVersionExW", p);
+        return false;
+    };
+    if size != 276 && size != 284 {
+        return false;
     }
-    ctx.memory.write::<u16>(p + 20, 0);
+    let pe = super::osversion::pe_os_version(ctx);
+    let out = super::osversion::info_bytes(&super::osversion::reported(pe), true, size == 284);
+    if !crate::guest::write_bytes(&mut ctx.memory, p.wrapping_add(4), &out) {
+        crate::guest::bad_pointer("GetVersionExW", p);
+        return false;
+    }
     true
 }
 
@@ -582,6 +670,8 @@ pub fn GlobalAddAtomW(_ctx: &mut Context, _lpString: u32) -> u16 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+// provenance: other-LicenseRef-PublicDomain Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms" (howardhinnant.github.io/date_algorithms.html: "Consider these donated to the public domain.") days_from_civil (LicenseRef-PublicDomain)
+
 /// FILETIME (100 ns units since 1601) for a SYSTEMTIME.
 #[win32_derive::dllexport]
 pub fn SystemTimeToFileTime(ctx: &mut Context, lpSystemTime: u32, lpFileTime: u32) -> bool {
@@ -613,9 +703,12 @@ pub fn LocalFileTimeToFileTime(ctx: &mut Context, lpLocalFileTime: u32, lpFileTi
     true
 }
 
-/// 16 GB free of 32 GB, for every drive.
+/// The disk GetDiskFreeSpace describes (disk_free: 65535 clusters of 32 KB, all free), in
+/// bytes: on NT GetDiskFreeSpace's total is at least GetDiskFreeSpaceEx's (kernel32 tests
+/// drive.c 196-206), so the two report the same disk.
 fn disk_free_ex(ctx: &mut Context, caller: u32, total: u32, free: u32) -> bool {
-    for (p, v) in [(caller, 16u64 << 30), (total, 32 << 30), (free, 16 << 30)] {
+    const BYTES: u64 = 0xffff * 64 * 512; // 0x7fff8000
+    for (p, v) in [(caller, BYTES), (total, BYTES), (free, BYTES)] {
         if p != 0 {
             ctx.memory.write::<u64>(p, v);
         }
@@ -623,14 +716,18 @@ fn disk_free_ex(ctx: &mut Context, caller: u32, total: u32, free: u32) -> bool {
     true
 }
 
+// Wine: dlls/kernelbase/volume.c GetDiskFreeSpaceExA
 #[win32_derive::dllexport]
 pub fn GetDiskFreeSpaceExA(
     ctx: &mut Context,
-    _lpDirectoryName: u32,
+    lpDirectoryName: u32,
     lpFreeBytesAvailableToCaller: u32,
     lpTotalNumberOfBytes: u32,
     lpTotalNumberOfFreeBytes: u32,
 ) -> bool {
+    if !disk_root_opens(ctx, lpDirectoryName, false) {
+        return false;
+    }
     disk_free_ex(
         ctx,
         lpFreeBytesAvailableToCaller,
@@ -640,14 +737,18 @@ pub fn GetDiskFreeSpaceExA(
 }
 
 /// The Deus Ex demo's save screen (DeusEx.dll) asks for the save directory's free space in KB.
+// Wine: dlls/kernelbase/volume.c GetDiskFreeSpaceExW
 #[win32_derive::dllexport]
 pub fn GetDiskFreeSpaceExW(
     ctx: &mut Context,
-    _lpDirectoryName: u32,
+    lpDirectoryName: u32,
     lpFreeBytesAvailableToCaller: u32,
     lpTotalNumberOfBytes: u32,
     lpTotalNumberOfFreeBytes: u32,
 ) -> bool {
+    if !disk_root_opens(ctx, lpDirectoryName, true) {
+        return false;
+    }
     disk_free_ex(
         ctx,
         lpFreeBytesAvailableToCaller,
@@ -657,8 +758,28 @@ pub fn GetDiskFreeSpaceExW(
 }
 
 /// One processor: every thread runs on it.
+// provenance: wine-informed dlls/kernelbase/thread.c SetThreadAffinityMask, server/thread.c
+// Wine: dlls/kernel32/thread.c SetThreadAffinityMask
 #[win32_derive::dllexport]
-pub fn SetThreadAffinityMask(_ctx: &mut Context, _hThread: u32, _dwThreadAffinityMask: u32) -> u32 {
+pub fn SetThreadAffinityMask(ctx: &mut Context, hThread: u32, dwThreadAffinityMask: u32) -> u32 {
+    // One processor (GetProcessAffinityMask: mask 1), so every thread's mask is 1 and that is
+    // the previous mask returned. Wine (server set_thread_info): all ones means all the
+    // process's processors; 0, or a processor outside the process's mask, is
+    // ERROR_INVALID_PARAMETER (kernel32 tests thread.c test_thread_processor 911-925). A handle that isn't a thread is
+    // ERROR_INVALID_HANDLE.
+    if super::thread::thread_id_of(ctx, crate::HANDLE::from_raw(hThread)).is_none() {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
+    let mask = if dwThreadAffinityMask == u32::MAX {
+        1
+    } else {
+        dwThreadAffinityMask
+    };
+    if mask == 0 || mask & !1 != 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
     1
 }
 
@@ -770,8 +891,16 @@ pub fn OpenEventA(
     0
 }
 
+/// DisableThreadLibraryCalls. Wine: dlls/kernelbase/loader.c DisableThreadLibraryCalls
+/// (LdrDisableThreadCalloutsForDll): a module that isn't loaded (NULL included) is
+/// ERROR_MOD_NOT_FOUND; a loaded one is TRUE (winapi calls no DLL's thread notifications to
+/// begin with).
 #[win32_derive::dllexport]
-pub fn DisableThreadLibraryCalls(_ctx: &mut Context, _hLibModule: u32) -> bool {
+pub fn DisableThreadLibraryCalls(_ctx: &mut Context, hLibModule: u32) -> bool {
+    if hLibModule == 0 || !super::module_known(hLibModule) {
+        set_last_error(126); // ERROR_MOD_NOT_FOUND
+        return false;
+    }
     true
 }
 
@@ -851,17 +980,66 @@ pub fn SetThreadLocale(_ctx: &mut Context, Locale: u32) -> bool {
     true
 }
 
-/// There is no win.ini: every value is the default (Smacker reads its settings with this).
+/// GetProfileIntA. Wine: dlls/kernel32/profile.c GetProfileIntA: GetPrivateProfileIntA of
+/// win.ini.
 #[win32_derive::dllexport]
-pub fn GetProfileIntA(_ctx: &mut Context, _lpAppName: u32, _lpKeyName: u32, nDefault: i32) -> i32 {
-    nDefault
+pub fn GetProfileIntA(ctx: &mut Context, lpAppName: u32, lpKeyName: u32, nDefault: i32) -> i32 {
+    private_profile_int(ctx, lpAppName, lpKeyName, nDefault, "win.ini")
+}
+
+/// GetPrivateProfileIntW of one value. A NULL section or key makes Wine's
+/// GetPrivateProfileStringW list the section names or a section's keys (profile.c 1370-1380)
+/// and parse the first; here that list isn't built: the default (faked).
+fn private_profile_int(ctx: &Context, app: u32, key: u32, default: i32, file: &str) -> i32 {
+    if app == 0 || key == 0 {
+        crate::faked::faked!(
+            "kernel32",
+            "GetPrivateProfileIntA/GetProfileIntA with a NULL section or key: the default, not Wine's parse of the first listed name"
+        );
+        return default;
+    }
+    let (app, key) = (ctx.memory.read_str(app), ctx.memory.read_str(key));
+    profile_int(profile_value(file, &app, &key).as_deref(), default)
 }
 
 /// An INI file's value: `[app]` sections and `key=value` lines, case-insensitive (a missing
 /// file or key: None). The file name is a guest path (a bare name means the Windows directory
 /// on Windows; here, the current directory).
+///
+/// The last error is what Wine's PROFILE_Open leaves (dlls/kernel32/profile.c): its
+/// CreateFileW(OPEN_EXISTING) clears it when the file opens, and a missing file leaves
+/// ERROR_FILE_NOT_FOUND, or ERROR_PATH_NOT_FOUND without its directory. Windows always has a
+/// win.ini; here a missing one reads as that file without the key (the error cleared), counted
+/// as faked. Wine first looks up HKLM\\...\\IniFileMapping, which can redirect a file's section to
+/// the registry; there are no such mappings here (faked).
 fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
-    let data = host::fs::read(super::resolve_path(file)).ok()?;
+    crate::faked::faked!(
+        "kernel32",
+        "GetPrivateProfile*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
+    );
+    let data = match host::fs::read(super::resolve_path(file)) {
+        Ok(d) => {
+            set_last_error(0);
+            d
+        }
+        Err(_) if file.eq_ignore_ascii_case("win.ini") => {
+            crate::faked::faked!(
+                "kernel32",
+                "GetProfile*/GetPrivateProfile*(win.ini): there is no win.ini, read as one without the key"
+            );
+            set_last_error(0);
+            return None;
+        }
+        Err(_) => {
+            // CreateFileW's error: ERROR_PATH_NOT_FOUND when the directory is missing too.
+            let path = super::resolve_path(file);
+            let dir_ok = std::path::Path::new(&path)
+                .parent()
+                .is_none_or(|d| d.as_os_str().is_empty() || host::fs::is_dir(d));
+            set_last_error(if dir_ok { 2 } else { 3 });
+            return None;
+        }
+    };
     let text = String::from_utf8_lossy(&data);
     let mut in_app = false;
     for line in text.lines() {
@@ -878,8 +1056,66 @@ fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Wine: dlls/kernel32/profile.c PROFILE_CopyEntry: the value copied into a buffer of `len`
+/// units (at most len - 1 and a terminator), without a pair of matching surrounding quotes
+/// (' or "): the opening one is skipped, the closing one dropped when the copy kept it.
+pub(crate) fn profile_copy_entry(value: &str, len: usize) -> String {
+    let units: Vec<char> = value.chars().collect();
+    let mut v: &[char] = &units;
+    let mut quoted = false;
+    if let [q @ ('\'' | '"'), _, ..] = v
+        && v.last() == Some(q)
+    {
+        quoted = true;
+        v = v.get(1..).unwrap_or(&[]);
+    }
+    let n = v.len().min(len.saturating_sub(1));
+    let mut out: Vec<char> = v.get(..n).unwrap_or(v).to_vec();
+    if quoted && len >= v.len() {
+        out.pop();
+    }
+    out.into_iter().collect()
+}
+
+/// GetPrivateProfileIntW's number. Wine: dlls/kernel32/profile.c GetPrivateProfileIntW: no
+/// value or an empty one is the default; otherwise RtlUnicodeStringToInteger base 0
+/// (dlls/ntdll/rtlstr.c): leading characters up to ' ' skipped, one sign, a 0b/0o/0x prefix,
+/// then digits of the base until the first that isn't one (no digits: 0), wrapping in 32 bits.
+pub(crate) fn profile_int(value: Option<&str>, default: i32) -> i32 {
+    // Wine reads the value into a WCHAR buffer[30] (PROFILE_CopyEntry).
+    let Some(v) = value
+        .map(|v| profile_copy_entry(v, 30))
+        .filter(|v| !v.is_empty())
+    else {
+        return default;
+    };
+    let mut s = v.trim_start_matches(|c: char| c <= ' ');
+    let minus = s.starts_with('-');
+    s = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('+'))
+        .unwrap_or(s);
+    let mut base = 10;
+    for (p, b) in [("0b", 2), ("0o", 8), ("0x", 16)] {
+        if let Some(rest) = s.strip_prefix(p) {
+            s = rest;
+            base = b;
+            break;
+        }
+    }
+    let mut total: u32 = 0;
+    for c in s.chars() {
+        match c.to_digit(36).filter(|&d| d < base) {
+            Some(d) => total = total.wrapping_mul(base).wrapping_add(d),
+            None => break,
+        }
+    }
+    (if minus { total.wrapping_neg() } else { total }) as i32
+}
+
 /// GetPrivateProfileStringA for one value (enumerating sections or keys with a null name gives
 /// an empty list).
+// Wine: dlls/kernel32/profile.c GetPrivateProfileStringA
 #[win32_derive::dllexport]
 pub fn GetPrivateProfileStringA(
     ctx: &mut Context,
@@ -890,10 +1126,54 @@ pub fn GetPrivateProfileStringA(
     nSize: u32,
     lpFileName: u32,
 ) -> u32 {
+    let file = ctx.memory.read_str(lpFileName);
+    private_profile_string(
+        ctx,
+        lpAppName,
+        lpKeyName,
+        lpDefault,
+        lpReturnedString,
+        nSize,
+        &file,
+    )
+}
+
+/// GetProfileStringA. Wine: dlls/kernel32/profile.c GetProfileStringA: GetPrivateProfileStringA
+/// of win.ini.
+// provenance: wine-informed dlls/kernel32/profile.c GetProfileStringA
+#[win32_derive::dllexport]
+pub fn GetProfileStringA(
+    ctx: &mut Context,
+    lpAppName: u32,
+    lpKeyName: u32,
+    lpDefault: u32,
+    lpReturnedString: u32,
+    nSize: u32,
+) -> u32 {
+    private_profile_string(
+        ctx,
+        lpAppName,
+        lpKeyName,
+        lpDefault,
+        lpReturnedString,
+        nSize,
+        "win.ini",
+    )
+}
+
+fn private_profile_string(
+    ctx: &mut Context,
+    lpAppName: u32,
+    lpKeyName: u32,
+    lpDefault: u32,
+    lpReturnedString: u32,
+    nSize: u32,
+    file: &str,
+) -> u32 {
     if nSize == 0 {
         return 0;
     }
-    let file = ctx.memory.read_str(lpFileName);
+    let file = file.to_string();
     let value = if lpAppName != 0 && lpKeyName != 0 {
         let (app, key) = (
             ctx.memory.read_str(lpAppName),
@@ -914,16 +1194,22 @@ pub fn GetPrivateProfileStringA(
             String::new()
         }
     });
-    let n = value.len().min(nSize as usize - 1);
+    let n = value.len().min((nSize as usize).saturating_sub(1));
     // Wine: dlls/kernel32/profile.c GetPrivateProfileStringA stores the string (a bad pointer
     // faults: guest::bad_pointer, 0).
-    if !crate::guest::write_cstr(&mut ctx.memory, lpReturnedString, &value.as_bytes()[..n]) {
+    if !crate::guest::write_cstr(
+        &mut ctx.memory,
+        lpReturnedString,
+        value.as_bytes().get(..n).unwrap_or(&[]),
+    ) {
         crate::guest::bad_pointer("GetPrivateProfileStringA", lpReturnedString);
         return 0;
     }
     n as u32
 }
 
+/// GetPrivateProfileIntA. Wine: dlls/kernel32/profile.c GetPrivateProfileIntA
+/// (GetPrivateProfileIntW): the value read as `profile_int` reads it.
 #[win32_derive::dllexport]
 pub fn GetPrivateProfileIntA(
     ctx: &mut Context,
@@ -933,19 +1219,7 @@ pub fn GetPrivateProfileIntA(
     lpFileName: u32,
 ) -> i32 {
     let file = ctx.memory.read_str(lpFileName);
-    let (app, key) = (
-        ctx.memory.read_str(lpAppName),
-        ctx.memory.read_str(lpKeyName),
-    );
-    profile_value(&file, &app, &key)
-        .and_then(|v| {
-            let digits: String = v
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '-')
-                .collect();
-            digits.parse().ok()
-        })
-        .unwrap_or(nDefault)
+    private_profile_int(ctx, lpAppName, lpKeyName, nDefault, &file)
 }
 
 /// Other programs aren't run: a failure (ERROR_FILE_NOT_FOUND, below 32).
@@ -963,6 +1237,7 @@ pub fn DebugBreak(_ctx: &mut Context) -> u32 {
 }
 
 /// There is no console input: no events.
+// Wine: dlls/kernelbase/console.c ReadConsoleInputA
 #[win32_derive::dllexport]
 pub fn ReadConsoleInputA(
     ctx: &mut Context,
@@ -974,6 +1249,7 @@ pub fn ReadConsoleInputA(
     if lpNumberOfEventsRead != 0 {
         ctx.memory.write::<u32>(lpNumberOfEventsRead, 0);
     }
+    super::set_last_error(6); // ERROR_INVALID_HANDLE (Wine 12, no console)
     false
 }
 

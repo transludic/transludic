@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 use crate::stub;
@@ -43,10 +44,22 @@ mod registry {
             } else {
                 host::fs::read(&path)
             };
-            let text = String::from_utf8_lossy(
-                &data.unwrap_or_else(|e| panic!("THESEUS_REGISTRY {path}: {e}")),
-            )
-            .into_owned();
+            // An unreadable file is a configuration error, reported loudly but not a crash: the
+            // first registry read can be the CRT's first GetVersion (osversion.rs), before the
+            // program's own code (issue 0611). The run goes on with every key missing.
+            let data = match data {
+                Ok(d) => d,
+                Err(e) => {
+                    log::error!("THESEUS_REGISTRY {path}: {e}: every key reads as missing");
+                    crate::faked::faked!(
+                        kind: "refused",
+                        "advapi32",
+                        "THESEUS_REGISTRY can't be read: an empty registry"
+                    );
+                    return r;
+                }
+            };
+            let text = String::from_utf8_lossy(&data).into_owned();
             r.parse(&text);
             log::info!("registry: {} keys from {path}", r.keys.len());
         }
@@ -118,7 +131,7 @@ mod registry {
     }
 
     fn with<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
-        let mut guard = REGISTRY.lock().unwrap();
+        let mut guard = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         f(guard.get_or_insert_with(load))
     }
 
@@ -130,6 +143,11 @@ mod registry {
             0x8000_0003 => "hku",
             _ => return None,
         })
+    }
+
+    /// Whether `key` is a root or an open key.
+    pub fn valid(key: HKEY) -> bool {
+        with(|r| r.path(key).is_some())
     }
 
     /// Open `sub` under `parent`: a handle if the key, or a key below it, has values.
@@ -251,6 +269,41 @@ mod registry {
             assert_eq!(r.value(7, "HEX"), Some((4, 0x1fu32.to_le_bytes().to_vec())));
         }
     }
+}
+
+/// A REG_SZ/REG_EXPAND_SZ value from the registry file (THESEUS_REGISTRY), for winapi's own
+/// configuration read the way Wine reads its own (e.g. HKCU\Software\Wine\Version): `None`
+/// when the key or value is missing or isn't a string.
+pub(crate) fn registry_string(root: HKEY, key: &str, name: &str) -> Option<String> {
+    let h = registry::open(root, key)?;
+    let v = registry::value(h, name);
+    registry::close(h);
+    let (ty, data) = v?;
+    if ty != 1 && ty != 2 {
+        return None;
+    }
+    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+    Some(String::from_utf8_lossy(data.get(..end)?).into_owned())
+}
+
+/// For other DLLs (faultrep): RegCreateKey of `sub` under `root`, RegSetValueEx of `name`
+/// (type `ty`, `data`), RegCloseKey; the error RegCreateKey gave, or 0.
+pub(crate) fn create_and_set(root: HKEY, sub: &str, name: &str, ty: u32, data: Vec<u8>) -> u32 {
+    let Some((h, _)) = registry::create(root, sub) else {
+        return 6; // ERROR_INVALID_HANDLE, as RegCreateKeyExA
+    };
+    registry::set_value(h, name, ty, data);
+    registry::close(h);
+    0
+}
+
+/// A value of the key `sub` under `root`, if both exist (for other DLLs' tests).
+#[cfg(test)]
+pub(crate) fn value_of(root: HKEY, sub: &str, name: &str) -> Option<(u32, Vec<u8>)> {
+    let h = registry::open(root, sub)?;
+    let v = registry::value(h, name);
+    registry::close(h);
+    v
 }
 
 #[win32_derive::dllexport]
@@ -380,15 +433,17 @@ pub fn RegQueryValueA(
     ERROR_FILE_NOT_FOUND
 }
 
-/// There is no registry: no key exists (as RegOpenKeyExW). Reporting success without a key had
-/// Red Alert go on to read values through unimplemented calls (RegQueryValueA, RegEnumKeyExA).
+/// RegOpenKeyExA. Keys exist where the registry file (THESEUS_REGISTRY) has values below them;
+/// reporting success without a key had Red Alert go on to read values through unimplemented
+/// calls (RegQueryValueA, RegEnumKeyExA).
+// provenance: wine-informed dlls/kernelbase/registry.c RegOpenKeyExA
 #[win32_derive::dllexport]
 pub fn RegOpenKeyExA(
     ctx: &mut Context,
     hKey: HKEY,
     lpSubKey: u32, /* STR */
     _ulOptions: u32,
-    _samDesired: u32, /* REG_SAM_FLAGS */
+    samDesired: u32, /* REG_SAM_FLAGS */
     phkResult: HKEY,
 ) -> u32 /* WIN32_ERROR */ {
     let sub = if lpSubKey == 0 {
@@ -396,13 +451,36 @@ pub fn RegOpenKeyExA(
     } else {
         ctx.memory.read_str(lpSubKey)
     };
-    match registry::open(hKey, &sub) {
-        Some(h) => {
-            ctx.memory.write::<u32>(phkResult, h);
-            0
-        }
-        None => ERROR_FILE_NOT_FOUND,
+    // Wine: a root key with no subkey is itself.
+    if sub.is_empty() && (0x8000_0000..=0x8000_0006).contains(&hKey) {
+        ctx.memory.write::<u32>(phkResult, hKey);
+        return 0;
     }
+    // Wine: Win95 ignores the access mask (!is_version_nt(): MAXIMUM_ALLOWED).
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let nt = crate::kernel32::osversion::rtl_version().platform == 2; // VER_PLATFORM_WIN32_NT
+    let access = if nt { samDesired } else { MAXIMUM_ALLOWED };
+    // Wine 12 (tools/wineprobe/advapi32_regopen.c): the server looks the key up before it checks
+    // the access, so a bad handle is ERROR_INVALID_HANDLE and a missing key
+    // ERROR_FILE_NOT_FOUND whatever the access; an existing key opened with no access (or only
+    // the KEY_WOW64_* view bits) is ERROR_ACCESS_DENIED (issues 0635, 0743). *retkey is NULL on
+    // failure.
+    if !registry::valid(hKey) {
+        ctx.memory.write::<u32>(phkResult, 0);
+        return 6; // ERROR_INVALID_HANDLE
+    }
+    let Some(h) = registry::open(hKey, &sub) else {
+        ctx.memory.write::<u32>(phkResult, 0);
+        return ERROR_FILE_NOT_FOUND;
+    };
+    const KEY_WOW64_MASK: u32 = 0x0300;
+    if access & !KEY_WOW64_MASK == 0 {
+        registry::close(h);
+        ctx.memory.write::<u32>(phkResult, 0);
+        return 5; // ERROR_ACCESS_DENIED
+    }
+    ctx.memory.write::<u32>(phkResult, h);
+    0
 }
 
 #[win32_derive::dllexport]
@@ -420,6 +498,30 @@ pub fn RegQueryValueExA(
     } else {
         ctx.memory.read_str(lpValueName)
     };
+    // provenance: wine-informed dlls/kernelbase/registry.c RegQueryValueExA
+    // Data without a count, or a reserved pointer, is ERROR_INVALID_PARAMETER; *type is
+    // REG_NONE and (without data) *count 0 before the lookup, so a missing value leaves
+    // them so (issue 0636).
+    if (lpData != 0 && lpcbData == 0) || _lpReserved != 0 {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    // provenance: wine-informed dlls/kernelbase/registry.c get_special_root_hkey (RegQueryValueExA)
+    // Wine: get_special_root_hkey(NULL) fails before anything is stored: ERROR_INVALID_HANDLE
+    // with *type and *count untouched (a NULL key, as RegOpenKeyExA's failure leaves).
+    if hKey == 0 {
+        return 6; // ERROR_INVALID_HANDLE
+    }
+    if lpType != 0 {
+        ctx.memory.write::<u32>(lpType, 0); // REG_NONE
+    }
+    if lpData == 0 && lpcbData != 0 {
+        ctx.memory.write::<u32>(lpcbData, 0);
+    }
+    // provenance: wine-informed dlls/kernelbase/registry.c RegQueryValueExA (NtQueryValueKey on an unopened key)
+    // Wine: any other key that isn't open fails in NtQueryValueKey, after the stores above.
+    if !registry::valid(hKey) {
+        return 6; // ERROR_INVALID_HANDLE
+    }
     let Some((ty, data)) = registry::value(hKey, &name) else {
         return ERROR_FILE_NOT_FOUND;
     };
@@ -667,9 +769,21 @@ pub fn RegSetValueExA(
     }
 }
 
+/// RegOpenKeyA: RegOpenKeyExA with MAXIMUM_ALLOWED (issue 0742: access 0 refused every
+/// subkey); no key pointer is ERROR_INVALID_PARAMETER, and no name is the key itself (any
+/// handle, unchecked).
+// provenance: wine-informed dlls/advapi32/registry.c RegOpenKeyA
+// Wine: dlls/advapi32/registry.c RegOpenKeyA
 #[win32_derive::dllexport]
 pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY) -> u32 {
-    RegOpenKeyExA(ctx, hKey, lpSubKey, 0, 0, phkResult)
+    if phkResult == 0 {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    if lpSubKey == 0 || ctx.memory.read::<u8>(lpSubKey) == 0 {
+        ctx.memory.write::<u32>(phkResult, hKey);
+        return 0;
+    }
+    RegOpenKeyExA(ctx, hKey, lpSubKey, 0, 0x0200_0000, phkResult) // MAXIMUM_ALLOWED
 }
 
 // Security: tokens, SIDs, ACLs and security descriptors, as far as a program checking whether its
@@ -919,6 +1033,28 @@ pub fn SystemFunction036(ctx: &mut Context, RandomBuffer: u32, RandomBufferLengt
 #[cfg(test)]
 mod random_tests {
     use super::*;
+
+    /// Issue 0611: an unreadable THESEUS_REGISTRY isn't a crash at the first registry read (the
+    /// CRT's first GetVersion): the program goes on with every key missing.
+    #[test]
+    fn unreadable_registry_file() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::unreadable_registry_file"),
+            || {
+                // Safety: this test runs alone in its own process; nothing else reads the
+                // environment concurrently.
+                unsafe { std::env::set_var("THESEUS_REGISTRY", "/nonexistent-dir/registry.txt") };
+                let mut ctx = crate::test_util::context();
+                let v = crate::kernel32::GetVersion(&mut ctx);
+                assert_eq!(v & 0xff, 6, "the default version, NT 6.0");
+                assert_eq!(
+                    registry_string(0x8000_0001, "Software\\Wine", "Version"),
+                    None
+                );
+                assert_eq!(registry::open(0x8000_0002, "Software"), None);
+            },
+        );
+    }
 
     /// Wine's GetUserNameA: the size with the NUL either way; too small or no buffer is
     /// ERROR_INSUFFICIENT_BUFFER.

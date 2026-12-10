@@ -1,3 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// ffp_ps_key follows Wine (found by the provenance review, issue 628 follow-up); the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/wined3d/utils.c:
+//   Copyright 2002-2004 Jason Edmeades
+//   Copyright 2003-2004 Raphael Junqueira
+//   Copyright 2004 Christian Costa
+//   Copyright 2005 Oliver Stieber
+//   Copyright 2006-2008 Henri Verbeet
+//   Copyright 2007-2008 Stefan Dösinger for CodeWeavers
+//   Copyright 2009-2010 Henri Verbeet for CodeWeavers
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! The Direct3D 9 device's GL backend: GLES 3.0 natively (EGL, as opengl32's renderer) and
 //! WebGL2 in the browser (opengl32/remote.rs records the same calls for the page). It reuses
 //! opengl32's `Renderer` for the context, the frame framebuffer the window shows, and the
@@ -14,6 +28,7 @@
 //! - **Threads**: natively the EGL context is current on the thread that made the device; GL
 //!   work asked for on another thread (Hitman presents from a loading thread) is skipped and
 //!   counted.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use super::format::{self, GlFormat};
 use super::pipeline::{self, PipelineKey, ViewKey};
@@ -121,7 +136,9 @@ pub mod rs {
     pub const STENCILMASK: usize = 58;
     pub const STENCILWRITEMASK: usize = 59;
     pub const TEXTUREFACTOR: usize = 60;
+    pub const CLIPPING: usize = 136;
     pub const LIGHTING: usize = 137;
+    pub const CLIPPLANEENABLE: usize = 152;
     pub const AMBIENT: usize = 139;
     pub const FOGVERTEXMODE: usize = 140;
     pub const COLORVERTEX: usize = 141;
@@ -135,6 +152,9 @@ pub mod rs {
     pub const POINTSIZE_MIN: usize = 155;
     pub const POINTSIZE_MAX: usize = 166;
     pub const COLORWRITEENABLE: usize = 168;
+    pub const COLORWRITEENABLE1: usize = 190;
+    pub const COLORWRITEENABLE2: usize = 191;
+    pub const COLORWRITEENABLE3: usize = 192;
     pub const BLENDOP: usize = 171;
     pub const SCISSORTESTENABLE: usize = 174;
     pub const SLOPESCALEDEPTHBIAS: usize = 175;
@@ -179,6 +199,7 @@ pub mod ss {
     pub const MINFILTER: usize = 6;
     pub const MIPFILTER: usize = 7;
     pub const MAXMIPLEVEL: usize = 9;
+    pub const MAXANISOTROPY: usize = 10;
 }
 
 /// The arguments of a draw.
@@ -995,7 +1016,8 @@ impl Backend {
                 Some(Kind::VolumeTexture) => (TEXTURE_3D, o.children.len() as u32),
                 _ => (TEXTURE_2D, 1),
             };
-            let levels = levels.max(1);
+            // AUTOGENMIPMAP: the generated chain under the one level the program sees.
+            let levels = levels.max(o.gen_levels).max(1);
             // DXT as S3TC blocks: textures and cube textures whose top level is whole blocks
             // (WebGL, like Direct3D 9, wants level 0 in multiples of 4; levels below may be
             // smaller and are one block each). Volume textures and standalone surfaces (which
@@ -1065,7 +1087,7 @@ impl Backend {
                 if o.data != 0
                     && let Some(so) = st.objects.get_mut(&owner)
                 {
-                    so.dirty = true;
+                    super::mark_dirty(so);
                     so.dirty_rows = None;
                 }
             } else {
@@ -1073,7 +1095,7 @@ impl Backend {
                     if let Some(co) = st.objects.get_mut(c)
                         && co.data != 0
                     {
-                        co.dirty = true;
+                        super::mark_dirty(co);
                         co.dirty_rows = None;
                     }
                 }
@@ -1106,11 +1128,13 @@ impl Backend {
                 &self.palette
             };
             let gl = &self.r.gl;
+            // A cube's children: each face's levels in turn, as many as the program sees (one
+            // for an AUTOGENMIPMAP cube, whose texture has the generated chain).
             let (target, level) = match t.target {
-                TEXTURE_CUBE_MAP => (
-                    TEXTURE_CUBE_MAP_POSITIVE_X + i as u32 / t.levels,
-                    i as u32 % t.levels,
-                ),
+                TEXTURE_CUBE_MAP => {
+                    let (level, face) = super::wgpu::child_place(i as u32, parts.len() as u32 / 6);
+                    (TEXTURE_CUBE_MAP_POSITIVE_X + face, level)
+                }
                 tg => (tg, i as u32),
             };
             unsafe {
@@ -1781,6 +1805,7 @@ impl Backend {
         glsl::FragCommon { alpha_func, fog }
     }
 
+    // provenance: wine-port dlls/wined3d/utils.c is_invalid_op (lines 5496-5515) and wined3d_ffp_get_fs_settings (lines 6100-6180) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     pub(super) fn ffp_ps_key(st: &State) -> ffp::PsKey {
         let mut k = ffp::PsKey::default();
         let mut n = 0;
@@ -2831,6 +2856,28 @@ pub fn color_fill(
         true
     })
     .unwrap_or(false)
+}
+
+// provenance: wine-informed dlls/wined3d/texture.c wined3d_texture_gl_generate_mipmaps
+/// An AUTOGENMIPMAP texture's levels below 0, generated from it (glGenerateMipmap: a box
+/// filter, as wined3d's GL path).
+// Wine: dlls/wined3d/texture.c wined3d_texture_gl_generate_mipmaps (glGenerateMipmap)
+pub fn gen_mips(ctx: &Context, st: &mut State, tex: u32) {
+    with(ctx, |b| {
+        let Some(t) = b.texture(ctx, st, tex) else {
+            return;
+        };
+        if t.levels < 2 || t.gl.convert == format::Convert::Blocks {
+            return;
+        }
+        let (target, name) = (t.target, t.tex);
+        let gl = b.gl();
+        unsafe {
+            gl.active_texture(TEXTURE0 + UPLOAD_UNIT);
+            gl.bind_texture(target, Some(name));
+            gl.generate_mipmap(target);
+        }
+    });
 }
 
 /// IDirect3DDevice9::StretchRect between GL-backed surfaces.

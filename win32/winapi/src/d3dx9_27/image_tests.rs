@@ -1,10 +1,7 @@
-// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
-// Case tables taken from Wine's tests, row for row. See NOTICE and doc/LICENSING.md.
+// SPDX-License-Identifier: Apache-2.0
+// Case tables taken from Wine's tests, row for row.
 // Wine 12.0-rc1 dlls/d3dx9_36/tests/surface.c:
 //   Copyright 2009 Tony Wasserka
-// The parts derived from Wine are under the GNU Lesser General Public License,
-// version 2.1 or (at your option) any later version, as Wine is
-// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 
 //! Image files through D3DXGetImageInfoFromFileInMemory and D3DXLoadSurfaceFromFileInMemory:
 //! Wine's checks (dlls/d3dx9_36/tests/surface.c test_D3DXGetImageInfo, test_dds_header_handling,
@@ -188,9 +185,10 @@ fn check_pf(ctx: &mut Context, pf: [u32; 7], want: Result<u32, u32>) {
             (fourcc, a) = (x, x);
         }
     }
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXGetImageInfo check_dds_pixel_format list (lines 706-1140)
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_dds_header_handling, pixel formats] (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_dds_header_handling, pixel formats]
 /// test_D3DXGetImageInfo's check_dds_pixel_format list (the L6V5U5 one Wine fails is left
 /// out) and ATI1/ATI2, which d3dx9 refuses.
 #[test]
@@ -259,7 +257,7 @@ fn dds_pixel_formats() {
     });
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_dds_header_handling] (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_dds_header_handling]
 /// test_dds_header_handling: the file sizes DDS headers need (pitch and linear size ignored,
 /// mip levels counted, uint32 overflow as Wine), and the resource type rules.
 #[test]
@@ -446,7 +444,7 @@ fn tga(
     v
 }
 
-// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_tga_header_handling] (LGPL-2.1-or-later)
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_tga_header_handling]
 /// test_tga_header_handling: the header kinds, and what sizes and fields are validated.
 #[test]
 fn tga_header_handling() {
@@ -543,6 +541,7 @@ fn tga_header_handling() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXGetImageInfo (lines 706-1140)
 /// test_D3DXGetImageInfo: the arguments and each embedded image's D3DXIMAGE_INFO.
 #[test]
 fn get_image_info() {
@@ -698,6 +697,7 @@ fn load_file(
     )
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXLoadSurface D3DXLoadSurfaceFromFileInMemory part (lines 2495-3860)
 /// test_D3DXLoadSurface's D3DXLoadSurfaceFromFileInMemory checks: the arguments, BMP, indexed
 /// DDS and PNG pixels, 16-bit PNGs.
 #[test]
@@ -826,6 +826,7 @@ fn load_surface_from_file() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_load_surface_from_tga (lines 1842-2290)
 /// test_load_surface_from_tga: colour-mapped, true colour and grey TGAs, plain and RLE, in all
 /// four orientations; a byte short fails; RLE packets can't cross rows.
 #[test]
@@ -930,6 +931,7 @@ fn load_surface_from_tga() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/d3dx9_test_images.h (jpg images); expected D3DXIMAGE_INFO as in tests/surface.c (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// JPEG pixels: a grey 2x2 into L8 and a colour one into X8R8G8B8 decode to Wine's format;
 /// the colours are zune-jpeg's (see image.rs), checked for size and opaque alpha only.
 #[test]

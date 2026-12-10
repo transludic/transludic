@@ -1,4 +1,5 @@
 //! ntdll.dll: the native API functions programs (and Wine's tests) look up by name.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
@@ -121,4 +122,58 @@ mod tests {
         );
         assert_eq!(ctx.memory.read::<u32>(used), 0);
     }
+}
+
+/// RtlInitUnicodeString: UNICODE_STRING { Length u16, MaximumLength u16, Buffer u32 } over a
+/// NUL-terminated string (NULL: all zero), its length in bytes capped at 0xfffc.
+// provenance: wine-informed dlls/ntdll/rtlstr.c RtlInitUnicodeString
+// Wine: dlls/ntdll/rtlstr.c RtlInitUnicodeString
+#[win32_derive::dllexport]
+pub fn RtlInitUnicodeString(ctx: &mut Context, target: u32, source: u32) {
+    let (len, max) = if source != 0 {
+        let mut n = 0u32;
+        while ctx
+            .memory
+            .read::<u16>(source.wrapping_add(n.wrapping_mul(2)))
+            != 0
+            && n < 0x7ffe
+        {
+            n = n.wrapping_add(1);
+        }
+        let len = n.wrapping_mul(2).min(0xfffc);
+        (len, len.wrapping_add(2))
+    } else {
+        (0, 0)
+    };
+    ctx.memory.write::<u16>(target, len as u16);
+    ctx.memory.write::<u16>(target.wrapping_add(2), max as u16);
+    ctx.memory.write::<u32>(target.wrapping_add(4), source);
+}
+
+/// RtlInitAnsiString: ANSI_STRING over a NUL-terminated string, its length capped at 0xfffe.
+// provenance: wine-informed dlls/ntdll/rtlstr.c RtlInitAnsiString
+// Wine: dlls/ntdll/rtlstr.c RtlInitAnsiString
+#[win32_derive::dllexport]
+pub fn RtlInitAnsiString(ctx: &mut Context, target: u32, source: u32) {
+    let (len, max) = if source != 0 {
+        let mut n = 0u32;
+        while ctx.memory.read::<u8>(source.wrapping_add(n)) != 0 && n < 0xfffe {
+            n = n.wrapping_add(1);
+        }
+        (n, n.wrapping_add(1))
+    } else {
+        (0, 0)
+    };
+    ctx.memory.write::<u16>(target, len as u16);
+    ctx.memory.write::<u16>(target.wrapping_add(2), max as u16);
+    ctx.memory.write::<u32>(target.wrapping_add(4), source);
+}
+
+/// NtQuerySystemTime: the time as a FILETIME (GetSystemTimeAsFileTime's).
+// provenance: wine-informed dlls/ntdll/unix/sync.c NtQuerySystemTime
+// Wine: dlls/ntdll/unix/sync.c NtQuerySystemTime
+#[win32_derive::dllexport]
+pub fn NtQuerySystemTime(ctx: &mut Context, time: u32) -> u32 {
+    crate::kernel32::GetSystemTimeAsFileTime(ctx, time);
+    STATUS_SUCCESS
 }

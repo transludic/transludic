@@ -10,6 +10,7 @@
 //! (translated or fixed-function, ffp.rs): vertex shaders write `d3d_c0`, `d3d_c1` (colors),
 //! `d3d_t0`..`d3d_t7` (texture coordinates) and `d3d_fog`, and leave positions in Direct3D's
 //! clip space for `POSITION_FIXUP` to map to GL's.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use super::shader::{self, Dst, Ins, Shader, Src, Stage, op, reg, srcmod};
 use std::fmt::Write;
@@ -71,6 +72,7 @@ uniform vec4 u_fogcolor;
 uniform vec4 u_fogparam;
 ";
 
+// provenance: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_generate_fog_code (7662-7690), shader_glsl_generate_alpha_test (7692-7718) (borderline: see plans/PROVENANCE_INVENTORY.md)
 pub fn frag_epilogue(out: &mut String, f: FragCommon, c: &str) {
     if f.fog != 0 {
         let factor = match f.fog {
@@ -132,6 +134,12 @@ pub struct PsKey {
     /// none): one- and two-channel float formats, and L8/A8/A8L8 stored as R8/RG8.
     pub fixups: [u8; 16],
     pub common: FragCommon,
+    /// Shader model 3 (WebGPU, wgsl.rs): the semantics the vertex shader passes in the extra
+    /// interpolators (`wgsl::sm3_links`), for a ps_3_0 to find its inputs by.
+    pub links: [u16; 3],
+    /// User clip planes (WebGPU, wgsl.rs): the clip distance interpolators the vertex stage
+    /// passes (`clip_vec4s`), whose negative components the pixel stage discards.
+    pub clip: u8,
 }
 
 pub struct Translated {
@@ -628,6 +636,7 @@ impl Gen<'_> {
                 self.texm_regs[row] = dn;
                 self.texm_row += 1;
             }
+            // provenance-begin: wine-informed dlls/wined3d/glsl_shader.c shader_glsl_texm3x2depth (6608-6623), shader_glsl_texkill (6897-6924) (borderline: see plans/PROVENANCE_INVENTORY.md)
             op::TEXM3X2TEX | op::TEXM3X2DEPTH => {
                 let s = self.src(&i.src[0]);
                 out.push(format!("texm.y = dot({}.xyz, ({s}).xyz);", tc(dn)));
@@ -682,6 +691,7 @@ impl Gen<'_> {
                     "gl_FragDepth = r{dn}.y == 0.0 ? 1.0 : clamp(r{dn}.x / r{dn}.y, 0.0, 1.0);"
                 ));
             }
+            // provenance-end
             _ => return None,
         }
         Some(out)

@@ -41,6 +41,11 @@ pub fn mappings() -> std::sync::MutexGuard<'static, Mappings> {
     MAPPINGS.lock().unwrap()
 }
 
+/// The program's image base, or `None` before init_state (unit tests without a process).
+pub fn image_base() -> Option<u32> {
+    STATE.lock().ok()?.as_ref().map(|s| s.image_base)
+}
+
 pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
     let mut state = STATE.lock().unwrap();
     *state = Some(State {
@@ -51,7 +56,10 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         command_line: Default::default(),
         environ: Default::default(),
         next_thread_id: 2,
-        tls_used: 0,
+        // Slot 0 is reserved: ntdll marks it used at startup (Wine: dlls/ntdll/loader.c
+        // LdrInitializeThunk, RtlSetBits(peb->TlsBitmap, 0, 1)), so TlsAlloc never returns 0 and
+        // TlsGetValue(0) stays NULL (kernel32 tests thread.c test_reserved_tls).
+        tls_used: 1,
         tebs: Vec::new(),
         names: HashMap::default(),
         static_tls: Vec::new(),

@@ -18,6 +18,7 @@
 //! holding the turn.
 //!
 //! The program's first thread holds the turn from the start.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex};

@@ -5,6 +5,7 @@
 //! Only one window is shown on the host: the first top-level window created gets the host
 //! window (see window.rs; GetDC, painting and input all go to it). The others exist for the
 //! application's bookkeeping.
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use std::collections::BTreeMap;
 
@@ -188,8 +189,14 @@ pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32
     if wndproc == 0 {
         return super::DefWindowProcW(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l);
     }
-    let f: Cont = ctx.indirect32(wndproc);
-    ctx.call_guest(f, &[hwnd, msg, w, l])
+    // (A procedure address that isn't code, set by the program: Windows faults calling it;
+    // here 0, logged, not a host panic.)
+    let Some(f) = ctx.try_indirect32(wndproc) else {
+        crate::guest::bad_pointer("window procedure", wndproc);
+        return 0;
+    };
+    let f: Cont = f;
+    super::message::in_window_proc(|| ctx.call_guest(f, &[hwnd, msg, w, l]))
 }
 
 /// SendMessage: run the window's procedure on this message now.
@@ -799,9 +806,12 @@ pub fn take_host_window(ctx: &mut Context, hwnd: u32) {
     super::paint::invalidate_all(hwnd);
 }
 
+// provenance: wine-informed dlls/user32/win.c IsZoomed (LGPL-2.1-or-later)
+/// Wine: dlls/user32/win.c IsZoomed: WS_MAXIMIZE in the window's style.
 #[win32_derive::dllexport]
-pub fn IsZoomed(_ctx: &mut Context, _hWnd: HWND) -> bool {
-    false
+pub fn IsZoomed(_ctx: &mut Context, hWnd: HWND) -> bool {
+    const WS_MAXIMIZE: u32 = 0x0100_0000;
+    get_window_long(hWnd, -16) & WS_MAXIMIZE != 0
 }
 
 #[win32_derive::dllexport]
@@ -845,14 +855,24 @@ pub fn AdjustWindowRect(_ctx: &mut Context, _lpRect: u32, _dwStyle: u32, _bMenu:
     true // windows have no frame: the client area is the whole window
 }
 
+/// AdjustWindowRectEx: the rect unchanged. Windows here have no non-client area (no frame,
+/// caption or menu bar: GetClientRect is the whole window), so the window a program sizes from
+/// its client rect must be that rect (faked: Wine's dlls/win32u/defwnd.c adjust_window_rect
+/// grows it by the frame, caption and menu bar, whose areas Wine's windows have).
 #[win32_derive::dllexport]
 pub fn AdjustWindowRectEx(
     _ctx: &mut Context,
     _lpRect: u32,
-    _dwStyle: u32,
-    _bMenu: bool,
-    _dwExStyle: u32,
+    dwStyle: u32,
+    bMenu: bool,
+    dwExStyle: u32,
 ) -> bool {
+    if dwStyle & 0x00c4_0000 != 0 || bMenu || dwExStyle & 0x2_0201 != 0 {
+        crate::faked::faked!(
+            "user32",
+            "AdjustWindowRect(Ex): no non-client frame here, the rect is unchanged"
+        );
+    }
     true
 }
 
@@ -866,11 +886,6 @@ pub fn SetActiveWindow(ctx: &mut Context, hWnd: HWND) -> HWND {
 #[win32_derive::dllexport]
 pub fn SetForegroundWindow(_ctx: &mut Context, _hWnd: HWND) -> bool {
     true
-}
-
-#[win32_derive::dllexport]
-pub fn GetMessageTime(_ctx: &mut Context) -> u32 {
-    host::host().time()
 }
 
 #[win32_derive::dllexport]
@@ -1265,7 +1280,9 @@ pub(crate) fn send_to_window(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: 
     }
     let proc_ = state().wndclass.borrow().as_ref().map(|c| c.wndproc);
     match proc_ {
-        Some(p) if legacy_host_window() == Some(hwnd) => ctx.call_guest(p, &[hwnd, msg, w, l]),
+        Some(p) if legacy_host_window() == Some(hwnd) => {
+            super::message::in_window_proc(|| ctx.call_guest(p, &[hwnd, msg, w, l]))
+        }
         _ => 0,
     }
 }

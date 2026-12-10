@@ -1,3 +1,4 @@
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
 use crate::{Ptr, kernel32, stub};
@@ -154,9 +155,11 @@ pub fn GetStartupInfoA(ctx: &mut Context, lpStartupInfo: Ptr<STARTUPINFOA>) {
 }
 
 #[win32_derive::dllexport]
-pub fn GetVersion(_ctx: &mut Context) -> u32 {
-    // Win95, version 4.0.
-    (1 << 31) | 0x4
+pub fn GetVersion(ctx: &mut Context) -> u32 {
+    // Wine: dlls/kernelbase/version.c GetVersion: built from GetVersionExW's answer, so the
+    // two agree (osversion.rs; issue 0441: this answered Win95 while GetVersionEx said NT 6.0).
+    let pe = super::osversion::pe_os_version(ctx);
+    super::osversion::get_version_number(&super::osversion::reported(pe))
 }
 
 #[repr(C)]
@@ -178,27 +181,81 @@ pub fn GetVersionExA(ctx: &mut Context, lpVersionInformation: Ptr<OSVERSIONINFO>
         crate::guest::bad_pointer("GetVersionExA", lpVersionInformation.addr);
         return false;
     };
-    if size < std::mem::size_of::<OSVERSIONINFO>() as u32 {
-        log::error!("GetVersionExA undersized buffer");
+    // Wine: sizeof(OSVERSIONINFOA) (148) or sizeof(OSVERSIONINFOEXA) (156) only, else
+    // ERROR_INSUFFICIENT_BUFFER.
+    if size != 148 && size != 156 {
+        super::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return false;
     }
 
-    let info = OSVERSIONINFO {
-        dwMajorVersion: 6, // ? pulled from debugger
-        dwPlatformId: 2,   /* VER_PLATFORM_WIN32_NT */
-        ..Default::default()
-    };
-    if lpVersionInformation.write(&mut ctx.memory, info).is_none() {
+    // Wine stores the fields after dwOSVersionInfoSize (it is left as the program set it):
+    // GetVersionExW's (osversion.rs), szCSDVersion converted to the ANSI code page.
+    let pe = super::osversion::pe_os_version(ctx);
+    let out = super::osversion::info_bytes(&super::osversion::reported(pe), false, size == 156);
+    let at = lpVersionInformation.addr.wrapping_add(4);
+    if !crate::guest::write_bytes(&mut ctx.memory, at, &out) {
         crate::guest::bad_pointer("GetVersionExA", lpVersionInformation.addr);
         return false;
     }
     true
 }
 
+/// The top-level exception filter SetUnhandledExceptionFilter installed (0: none).
+pub static TOP_FILTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// UnhandledExceptionFilter. Wine: dlls/kernelbase/debug.c UnhandledExceptionFilter, for a
+/// process without a debugger (no debug port, never BeingDebugged here): CONTROL_C_EXIT ends
+/// the process; otherwise the top-level filter runs unless the record has
+/// EXCEPTION_NESTED_CALL, and its answer stands unless it is EXCEPTION_CONTINUE_SEARCH. Then,
+/// with SEM_NOGPFAULTERRORBOX set (as winetest sets it), the answer is
+/// EXCEPTION_EXECUTE_HANDLER (EXCEPTION_CONTINUE_SEARCH for a nested call). Without it Wine
+/// starts the AeDebug debugger (winedbg in a default prefix), which reports the crash. There is
+/// no debugger here: the answer is EXCEPTION_CONTINUE_SEARCH, so the exception reaches seh.rs's
+/// unhandled-exception report instead of a CRT filter's silent _exit (a "differs" fake).
+/// (Wine's first step, making a write-faulted resource page writable (check_resource_write),
+/// has no counterpart: guest memory has no page protection.)
 #[win32_derive::dllexport]
-pub fn UnhandledExceptionFilter(_ctx: &mut Context, _ExceptionInfo: Ptr<()>) -> i32 {
-    // "The process is being debugged, so the exception should be passed (as second chance) to the application's debugger."
-    0 // EXCEPTION_CONTINUE_SEARCH
+pub fn UnhandledExceptionFilter(ctx: &mut Context, ExceptionInfo: Ptr<()>) -> i32 {
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
+    const EXCEPTION_NESTED_CALL: u32 = 0x10;
+    const CONTROL_C_EXIT: u32 = 0xc000_013a;
+    let rec = Ptr::<u32>::new(ExceptionInfo.addr).read(&ctx.memory);
+    let code = rec.and_then(|r| Ptr::<u32>::new(r).read(&ctx.memory));
+    let flags = rec.and_then(|r| Ptr::<u32>::new(r.wrapping_add(4)).read(&ctx.memory));
+    let (Some(code), Some(flags)) = (code, flags) else {
+        crate::guest::bad_pointer("UnhandledExceptionFilter", ExceptionInfo.addr);
+        return EXCEPTION_CONTINUE_SEARCH;
+    };
+    if code == CONTROL_C_EXIT {
+        let me = super::GetCurrentProcess(ctx);
+        super::TerminateProcess(ctx, me, 1);
+    }
+    let nested = flags & EXCEPTION_NESTED_CALL != 0;
+    let filter = TOP_FILTER.load(std::sync::atomic::Ordering::Acquire);
+    if filter != 0 && !nested {
+        let f = ctx.indirect32(filter);
+        let ret = ctx.call_guest(f, &[ExceptionInfo.addr]) as i32;
+        if ret != EXCEPTION_CONTINUE_SEARCH {
+            return ret;
+        }
+    }
+    const SEM_NOGPFAULTERRORBOX: u32 = 0x2;
+    let mode = super::ERROR_MODE.load(std::sync::atomic::Ordering::Relaxed);
+    if mode & SEM_NOGPFAULTERRORBOX == 0 {
+        log::warn!("UnhandledExceptionFilter: code {code:#x}: no debugger; continuing the search");
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "UnhandledExceptionFilter: no AeDebug debugger: EXCEPTION_CONTINUE_SEARCH (the crash is reported)"
+        );
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if nested {
+        EXCEPTION_CONTINUE_SEARCH
+    } else {
+        EXCEPTION_EXECUTE_HANDLER
+    }
 }
 
 /// Windows' allocation granularity: VirtualAlloc hands out whole 64 KiB units. Allocators rely
@@ -434,6 +491,11 @@ mod tests {
 
 #[win32_derive::dllexport]
 pub fn OutputDebugStringA(ctx: &mut Context, lpOutputString: Ptr<u8>) {
+    // Wine: dlls/kernelbase/debug.c OutputDebugStringA: NULL is an empty string; the last
+    // error is left alone (debugger.c:2428-2436). No debugger listens: it is logged.
+    if lpOutputString.addr == 0 {
+        return;
+    }
     log::debug!(
         "OutputDebugString: {}",
         ctx.memory.read_str(lpOutputString.addr).trim_end()
@@ -442,6 +504,10 @@ pub fn OutputDebugStringA(ctx: &mut Context, lpOutputString: Ptr<u8>) {
 
 #[win32_derive::dllexport]
 pub fn OutputDebugStringW(ctx: &mut Context, lpOutputString: Ptr<u16>) {
+    // Wine: dlls/kernelbase/debug.c OutputDebugStringW: NULL is accepted (debugger.c:2438-2440).
+    if lpOutputString.addr == 0 {
+        return;
+    }
     let text = ctx.memory.read_wstr(lpOutputString.addr).to_string_lossy();
     log::debug!("OutputDebugString: {}", text.trim_end());
 }
@@ -473,6 +539,32 @@ pub fn lstrcpyW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> 
     };
     if !crate::guest::write_bytes(&mut ctx.memory, lpString1.addr, &src) {
         return fail();
+    }
+    lpString1.addr
+}
+
+/// lstrcatW: the source appended to the destination's string; the destination. Wine:
+/// dlls/kernel32/virtual.c lstrcatW: wcscat under __TRY; a fault (NULL, a string without a
+/// terminator in memory) is NULL with ERROR_INVALID_PARAMETER.
+#[win32_derive::dllexport]
+pub fn lstrcatW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> u32 /* WSTR */ {
+    let wlen = |ctx: &Context, addr: u32| -> Option<u32> {
+        if addr == 0 {
+            return None;
+        }
+        let units = ctx.memory.bytes.get(runtime::fold(addr) as usize..)?;
+        units.chunks_exact(2).position(|c| c == [0, 0]).map(|n| n as u32)
+    };
+    let Some(dst_len) = wlen(ctx, lpString1.addr) else {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    };
+    let Some(end) = dst_len.checked_mul(2).and_then(|n| lpString1.addr.checked_add(n)) else {
+        kernel32::set_last_error(87);
+        return 0;
+    };
+    if lstrcpyW(ctx, Ptr::new(end), lpString2) == 0 {
+        return 0; // (lstrcpyW set ERROR_INVALID_PARAMETER)
     }
     lpString1.addr
 }

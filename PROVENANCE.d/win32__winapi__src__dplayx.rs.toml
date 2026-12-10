@@ -1,0 +1,12 @@
+# win32/winapi/src/dplayx.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/dplayx.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["IID_IUNKNOWN", "CreateAddress", "EnumAddress", "create_compound", "conn_size", "write_conn", "com_objects", "enumerations_find_no_providers", "lobby_methods_unlobbied (part)"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/dplayx/dplobby.c", "wine-12.0-rc1 dlls/dplayx/dplay.c", "wine-12.0-rc1 dlls/dplayx/dpclassfactory.c", "wine-12.0-rc1 dlls/dplayx/dplayx_global.c"]
+introduced_by = ["b364c9d5"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; judgement: lean b (DPL_CreateCompoundAddress etc. branch for branch)"

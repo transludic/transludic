@@ -5,12 +5,14 @@
 //! functions up) keep their per-thread data in it.
 // Wine: dlls/kernelbase/thread.c FlsAlloc, FlsFree, FlsGetValue, FlsSetValue;
 // dlls/ntdll/thread.c RtlFlsAlloc, RtlFlsFree, RtlFlsGetValue, RtlFlsSetValue, RtlProcessFlsData
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
 
 use crate::fxhash::FxHashMap as HashMap;
 use crate::kernel32::set_last_error;
 
+// provenance-begin: wine-informed dlls/ntdll/thread.c RtlFlsAlloc/RtlFlsFree/RtlFlsGetValue/RtlFlsSetValue/RtlProcessFlsData (lines 467-680) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Indexes run from 1 (0 is never handed out) to below this, as Wine's.
 const MAX_FLS_DATA_COUNT: u32 = 0xff0;
 const FLS_OUT_OF_INDEXES: u32 = 0xffff_ffff;
@@ -87,6 +89,7 @@ impl Fls {
         calls
     }
 }
+// provenance-end
 
 static FLS: std::sync::Mutex<Option<Fls>> = std::sync::Mutex::new(None);
 

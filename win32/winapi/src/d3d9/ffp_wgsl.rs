@@ -47,6 +47,9 @@ pub mod vs {
     pub const L_ATT: u32 = 93;
     pub const L_SPOT: u32 = 101;
     pub const LIT_SIZE: u32 = 109;
+    /// User clip planes (eye space), after the lights: a block with clip planes is this long.
+    pub const CLIP: u32 = 109;
+    pub const CLIP_SIZE: u32 = 115;
 }
 
 /// The pixel block: wgsl.rs's header (alpha reference, fog color, fog parameters), the texture
@@ -69,6 +72,7 @@ pub struct Inputs {
     pub kinds: [u8; 16],
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_mcs (lines 9001-9015) (LGPL-2.1-or-later)
 fn mcs(src: u8, material: &str) -> String {
     match src {
         1 => "diffuse_in".to_string(),
@@ -97,8 +101,11 @@ fn mat4(n: u32) -> String {
 pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     let mut s = String::new();
     s.push_str(wgsl::BINDINGS);
-    s.push_str(wgsl::VOUT);
+    // No user clipping of pretransformed (XYZRHW) vertices.
+    let clip = if k.rhw { 0 } else { k.clip };
+    s.push_str(&wgsl::vout(0, wgsl::clip_vec4s(clip), false));
     s.push_str(wgsl::FIXUP);
+    // provenance: wine-port dlls/wined3d/glsl_shader.c (lines 9268-9271) (LGPL-2.1-or-later)
     s.push_str("fn ffp_normalize(n: vec3f) -> vec3f { let l = dot(n, n); return select(n * inverseSqrt(l), n, l == 0.0); }\n");
     s.push_str(wgsl::DID);
     s.push_str(
@@ -179,11 +186,16 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         let _ = writeln!(
             s,
             "    var ec_pos = {} * vec4f(a_pos.xyz, 1.0);
-    o.pos = d3d_fixup({} * ec_pos, {pf});
-    ec_pos = ec_pos / ec_pos.w;",
+    o.pos = d3d_fixup({} * ec_pos, {pf});",
             mat4(vs::WV),
             mat4(vs::PROJ)
         );
+        // User clip planes: world-space planes carried to eye space on the CPU (the inverse
+        // transpose of the view), against the eye position, as wined3d's fixed function does.
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
+        // (gl_ClipDistance[i] = dot(ec_pos, clip_planes[i]))
+        s.push_str(&wgsl::clip_distances(clip, "ec_pos", |n| c(vs::CLIP + n)));
+        s.push_str("    ec_pos = ec_pos / ec_pos.w;\n");
     }
     s.push_str("    var normal = vec3f(0.0);\n");
     if k.normal && !k.rhw {
@@ -198,6 +210,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
             s.push_str("    normal = ffp_normalize(normal);\n");
         }
     }
+    // provenance-begin: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_vertex_lighting + _footer (lines 9017-9162) (LGPL-2.1-or-later)
     if k.lighting && !k.rhw {
         let (dm, sm, am, em) = (
             mcs(k.mcs[0], &c(vs::MAT_DIFFUSE)),
@@ -295,8 +308,10 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         s.push_str("    let color0 = diffuse_in;\n    let color1 = specular_in;\n");
     }
     s.push_str("    o.c0 = saturate(color0);\n    o.c1 = saturate(color1);\n");
+    // provenance: wine-port dlls/wined3d/glsl_shader.c texgen switch (lines 9367-9411) (LGPL-2.1-or-later)
     for i in 0..8 {
         let tg = k.texgen[i];
+    // provenance-end
         let set = (tg & 15) as usize;
         let coord = match tg >> 4 {
             1 => "vec4f(normal, 1.0)".to_string(),
@@ -333,6 +348,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
             let _ = writeln!(s, "    o.t{i} = {coord};");
         }
     }
+    // provenance-begin: wine-informed dlls/wined3d/glsl_shader.c fog switch (lines 9413-9450) (borderline: see plans/PROVENANCE_INVENTORY.md)
     let fog = c(vs::FOG);
     let depth = if k.range_fog {
         "length(ec_pos.xyz)"
@@ -358,8 +374,11 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         }
         _ => s.push_str("    o.fog = 1.0;\n"),
     }
+    // provenance-end
     s.push_str("    return o;\n}\n");
-    let size = if k.lighting && !k.rhw {
+    let size = if clip != 0 {
+        vs::CLIP_SIZE
+    } else if k.lighting && !k.rhw {
         vs::LIT_SIZE
     } else {
         vs::UNLIT_SIZE
@@ -371,6 +390,7 @@ fn p(n: u32) -> String {
     format!("D[pb + {n}u]")
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_get_ffp_fragment_op_arg (lines 9464-9555) (LGPL-2.1-or-later)
 fn arg(a: u8, stage: usize, out: &mut String, n: usize) -> String {
     let mut v = match a & ta::SELECTMASK {
         ta::DIFFUSE => "d3d_c0".to_string(),
@@ -393,6 +413,7 @@ fn arg(a: u8, stage: usize, out: &mut String, n: usize) -> String {
     v
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_ffp_fragment_op (lines 9557-9701) (LGPL-2.1-or-later)
 /// One stage's color (`mask` ".xyz") or alpha (".w") or both (""): writes `ret` or `temp_reg`.
 fn op(out: &mut String, stage: usize, mask: &str, temp: bool, o: u8, args: [u8; 3]) {
     let d = if temp { "temp_reg" } else { "ret" };
@@ -477,11 +498,12 @@ pub fn samplers(k: &PsKey) -> u16 {
     m
 }
 
+// provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_fragment_shader (lines 9704-10069) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The fixed-function fragment shader for a key.
 pub fn fragment(k: &PsKey) -> String {
     let mut s = String::from("diagnostic(off, derivative_uniformity);\n");
     s.push_str(wgsl::BINDINGS);
-    s.push_str(wgsl::VOUT);
+    s.push_str(&wgsl::vout(0, k.clip as usize, false));
     let n = (k.count as usize).min(8);
     let mut types = [0u8; 16];
     let mut fixups = [0u8; 16];
@@ -493,6 +515,7 @@ pub fn fragment(k: &PsKey) -> String {
     s.push_str(
         "@fragment\nfn main(vin: VOut) -> @location(0) vec4f {\n    let pb = HD[vin.did].y;\n",
     );
+    s.push_str(&wgsl::clip_discard(k.clip));
     s.push_str(wgsl::PS_INPUTS);
     s.push_str("    var ret = d3d_c0;\n    var temp_reg = vec4f(0.0);\n    var arg0 = vec4f(0.0);\n    var arg1 = vec4f(0.0);\n    var arg2 = vec4f(0.0);\n");
     for (i, st) in k.stages[..n].iter().enumerate() {
@@ -569,6 +592,40 @@ mod tests {
         if let Ok(dir) = envvar::var("THESEUS_WGSL_OUT") {
             std::fs::write(format!("{dir}/{name}.wgsl"), s).unwrap();
         }
+    }
+
+    /// Fixed-function user clip planes: distances from the eye position against the block's
+    /// eye-space planes, a longer block; the fragment stage discards. Pretransformed vertices
+    /// aren't clipped.
+    #[test]
+    fn ffp_clip_planes() {
+        let k = VsKey {
+            clip: 0b11,
+            ..Default::default()
+        };
+        let (v, size) = vertex(&k, &Inputs::default());
+        crate::d3d9::wgsl::tests::validate(&v);
+        assert_eq!(size, vs::CLIP_SIZE);
+        assert!(
+            v.contains(
+                "o.cd0 = vec4f(dot(D[vb + 109u], ec_pos), dot(D[vb + 110u], ec_pos), 1.0, 1.0);"
+            ),
+            "{v}"
+        );
+        let rhw = VsKey { rhw: true, ..k };
+        let (v, size) = vertex(&rhw, &Inputs::default());
+        crate::d3d9::wgsl::tests::validate(&v);
+        assert!(!v.contains("cd0"));
+        assert_ne!(size, vs::CLIP_SIZE);
+        let f = fragment(&PsKey {
+            clip: 1,
+            ..Default::default()
+        });
+        crate::d3d9::wgsl::tests::validate(&f);
+        assert!(
+            f.contains("if (any(vin.cd0 < vec4f(0.0))) { discard; }"),
+            "{f}"
+        );
     }
 
     #[test]

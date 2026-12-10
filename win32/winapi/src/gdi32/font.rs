@@ -9,6 +9,7 @@
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 //! Fonts: the faces we provide, matching a LOGFONT to one, its text metrics and glyphs.
 //!
@@ -336,6 +337,7 @@ static TAHOMA: Face = face(
     true,
 );
 
+// provenance: wine-data loader/wine.inf.in FontSubstitutes; dlls/win32u/font.c default font replacement lists (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Face names that stand for another (Wine's FontSubstitutes, loader/wine.inf.in, for code page
 /// 1252, and its font replacements: the faces Windows has that we don't are Liberation's, as in
 /// win32u/font.c's default lists). Compared without case.
@@ -975,6 +977,7 @@ pub struct Realized {
     pub tm: TextMetric,
 }
 
+// provenance-begin: wine-data/fact Wine fonts/ (tahoma.ttf etc., LGPL) and Liberation (OFL) font files (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// The font-unit values TEXTMETRIC is made from, per face file (head, hhea and OS/2), so
 /// metrics, matching and enumeration read no font file: units per em, usWinAscent,
 /// |usWinDescent|, hhea ascender, descender and line gap, xAvgCharWidth, the bounding box's
@@ -1370,7 +1373,9 @@ pub fn metrics(face: &Face) -> Metrics {
             ..Default::default()
         })
 }
+// provenance-end
 
+// provenance-begin: wine-data fonts/Makefile.in sfnt2fon invocations; Wine's .fon strike headers (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// A bitmap-only face's size, as the FNT header Wine builds for it.
 ///
 /// Wine registers MS Sans Serif, System, Courier, Small Fonts and Fixedsys from .fon files.
@@ -1460,6 +1465,7 @@ static STRIKES: &[(&str, &[Strike])] = &[
     // vgafix.fon: -d 128 15,1252,8 (sfnt2fon gives Fixedsys an internal leading of 3)
     ("fixedsys.ttf", &[strike(15, 12, 3, 8, 8, 400, 128, 0x30)]),
 ];
+// provenance-end
 
 /// A face's strikes: empty for a scalable (outline) face.
 pub fn strikes(face: &Face) -> &'static [Strike] {
@@ -1481,6 +1487,7 @@ pub fn is_bitmap(face: &Face) -> bool {
     !strikes(face).is_empty()
 }
 
+// provenance: wine-port dlls/win32u/font.c find_best_matching_face (bitmap size choice) and select_font 'Windows uses integer scaling factors for bitmap fonts' block (lines 4466-4501) (LGPL-2.1-or-later)
 /// The strike a LOGFONT height gets, and its integer scale.
 /// - The strike: Wine: dlls/win32u/font.c find_best_matching_face. A positive height is compared
 ///   with the strike's height, a negative one with its height less its internal leading. It
@@ -1666,6 +1673,7 @@ impl Realized {
         (tm, scale_x)
     }
 
+    // provenance: wine-port dlls/win32u/freetype.c freetype_set_bitmap_text_metrics (lines 3210-3270) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// Wine: dlls/win32u/freetype.c freetype_set_bitmap_text_metrics, from the strike's FNT
     /// header (see Strike).
     fn bitmap_text_metrics(&self, s: &Strike) -> TextMetric {
@@ -3101,6 +3109,7 @@ mod tests {
         }
     }
 
+    // provenance: wine-data dlls/gdi32/tests/font.c test_height_selection (LGPL-2.1-or-later)
     /// Wine's gdi32 font.c test_height_selection: Tahoma's tmHeight, tmAscent, tmDescent,
     /// tmInternalLeading (within one where Windows' isn't exact) and tmExternalLeading.
     #[test]
@@ -3278,6 +3287,7 @@ mod tests {
         }
     }
 
+    // provenance-begin: wine-data dlls/gdi32/tests/font.c test_bitmap_font_metrics, test_stock_fonts, test_fake_bold_font (LGPL-2.1-or-later)
     /// The strike a height gets and its scale (Wine: font.c find_best_matching_face and
     /// select_font): the largest at or below the request, else the smallest above; a negative
     /// height is the strike's height less its internal leading.
@@ -3427,6 +3437,7 @@ mod tests {
         assert_eq!((x2.tm.height, x2.tm.ascent, x2.tm.descent), (26, 22, 4));
         assert_eq!(x2.advances(&['A' as u32]), vec![16]);
     }
+    // provenance-end
 
     /// OUT_TT_ONLY_PRECIS takes no bitmap face (Wine: font_SelectFont's can_use_bitmap).
     #[test]
@@ -3438,6 +3449,7 @@ mod tests {
         assert_ne!(r.face.family, "MS Sans Serif");
     }
 
+    // provenance: wine-data/fact fonts/*.fon via sfnt2fon (Wine's FNT char tables) (borderline: see plans/PROVENANCE_INVENTORY.md)
     /// The strike rows against the .ttf files sfnt2fon builds the .fon files from: a strike of
     /// that size whose EBLC ascender is the row's, the widest advance over 0x20..=0xff (code
     /// page 1252) the row's maximum width, and MS Sans Serif's "A" as Wine's FNT tables have

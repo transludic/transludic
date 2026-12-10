@@ -1,0 +1,12 @@
+# win32/winapi/src/d3d6/d3d.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3d6/d3d.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["fixup_modulate", "map_blend", "set_render_state"]
+licence = "LGPL-2.1-or-later"
+upstream = ["dlls/ddraw/device.c [fixup_texture_alpha_op]", "dlls/ddraw/device.c [d3d_device3_SetRenderState D3DRENDERSTATE_TEXTUREMAPBLEND]", "dlls/ddraw/device.c d3d_device7_SetRenderState TEXTUREMAG/TEXTUREMIN/TEXTUREADDRESS (lines 2568-2645)"]
+introduced_by = ["21598fdd"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"

@@ -7,6 +7,7 @@
 //! completion routine is queued at once; on Windows it would be queued once the read finished.
 //! Either way it only runs in a later alertable wait, which is what programs rely on (Halo reads
 //! its maps with ReadFileEx and waits with SleepEx(…, TRUE)).
+// provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use crate::{HANDLE, kernel32::set_last_error};
 use runtime::Context;
@@ -67,6 +68,8 @@ fn overlapped_offset(ctx: &Context, overlapped: u32) -> u64 {
     (hi << 32) | lo
 }
 
+// provenance: wine-informed dlls/kernelbase/file.c ReadFileEx
+// Wine: dlls/kernelbase/file.c ReadFileEx (NtReadFile: the handle must grant FILE_READ_DATA)
 #[win32_derive::dllexport]
 pub fn ReadFileEx(
     ctx: &mut Context,
@@ -93,6 +96,10 @@ pub fn ReadFileEx(
         set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
     };
+    // As ReadFile: a handle without read access is ERROR_ACCESS_DENIED (issue 0745).
+    if !super::file::file_access_allows(hFile.to_raw(), false) {
+        return false; // (its error set)
+    }
     if let Err(err) = file.seek(SeekFrom::Start(offset)) {
         log::warn!("ReadFileEx({hFile:?}): seek to {offset:#x}: {err}");
         return false;

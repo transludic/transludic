@@ -1,3 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// open follows Wine (found by the provenance review, issue 628 follow-up); the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/msvcrt/file.c:
+//   Copyright 1996,1998 Marcus Meissner
+//   Copyright 1996 Jukka Iivonen
+//   Copyright 1997,2000 Uwe Bonnes
+//   Copyright 2000 Jon Griffiths
+//   Copyright 2004 Eric Pouech
+//   Copyright 2004 Juan Lang
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! stdio and low-level I/O. FILE structures live in guest memory (the _iob array for the
 //! first 20, as msvcrt has them) and carry the descriptor and EOF/error flags; descriptors map
 //! to kernel32 file handles, so paths resolve as CreateFile's do. Streams are unbuffered:
@@ -394,6 +407,7 @@ fn file_read(ctx: &mut Context, file: u32, dst: u32, count: u32) -> u32 {
 /// Everything is written through at once: nothing to flush.
 pub(super) fn flush_all(_ctx: &mut Context) {}
 
+// provenance: wine-port dlls/msvcrt/file.c msvcrt_get_flags (lines 1687-1760) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// msvcrt's fopen modes: r w a, +, b t (else _fmode's default).
 fn open(ctx: &mut Context, path: &str, mode: &str) -> Option<(i32, u32)> {
     let mode = mode.trim_start_matches(' ');
@@ -1009,6 +1023,7 @@ fn stat_path(path: &str) -> Option<(u64, bool)> {
     Some((f.seek(SeekFrom::End(0)).ok()?, false))
 }
 
+// provenance: wine-informed dlls/msvcrt/file.c _wstat64
 /// What _stat and _stat64 report: (size, st_mode, drive number), or None for ENOENT.
 // Wine: dlls/msvcrt/file.c _wstat64: trailing blanks are dropped; "X:" alone and (msvcrt before
 // msvcr140) a trailing '\' or '/' not after ':' are ENOENT; mode is read for all, write unless
@@ -1113,6 +1128,7 @@ pub fn _findfirst64(ctx: &mut Context, pattern: u32, buf: u32) -> i64 {
         .to_raw() as i64
 }
 
+// Wine: dlls/msvcrt/dir.c _findnext64
 #[win32_derive::dllexport(cdecl)]
 pub fn _findnext64(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
     let entry = {
@@ -1127,6 +1143,7 @@ pub fn _findnext64(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
             name: e.name.clone(),
             size: e.size,
             is_dir: e.is_dir,
+            times: e.times,
         });
         find.index += 1;
         e
@@ -1160,7 +1177,8 @@ pub fn _findclose(ctx: &mut Context, handle: u32) -> i32 {
 #[win32_derive::dllexport(cdecl)]
 pub fn remove(ctx: &mut Context, path: u32) -> i32 {
     let name = ctx.memory.read_str(path);
-    match host::fs::remove_file(&kernel32::resolve_path(&name)) {
+    // Wine: dlls/msvcrt/file.c remove -> DeleteFileW (a read-only file is EACCES).
+    match kernel32::delete_file(&kernel32::resolve_path(&name)) {
         Ok(()) => 0,
         Err(e) => {
             set_errno(ctx, io_errno(&e));
@@ -1181,7 +1199,11 @@ pub fn rename(ctx: &mut Context, from: u32, to: u32) -> i32 {
         return -1;
     }
     match host::fs::rename(&from, &to) {
-        Ok(()) => 0,
+        Ok(()) => {
+            // Wine: MoveFileExW: read-only marks go with the file (kernel32 READ_ONLY).
+            kernel32::rename_read_only(&from, &to);
+            0
+        }
         Err(e) => {
             set_errno(ctx, io_errno(&e));
             -1
@@ -1648,6 +1670,7 @@ pub fn _findnext(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
                     name: e.name.clone(),
                     size: e.size,
                     is_dir: e.is_dir,
+                    times: e.times,
                 });
                 find.index = find.index.wrapping_add(1);
                 e

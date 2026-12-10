@@ -1,11 +1,9 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
-// provenance: wine-data dlls/d3dx9_36/tests/shader.c (LGPL-2.1-or-later)
-// Wine's shader test case tables, in this project's tests. See NOTICE and doc/LICENSING.md.
+// SPDX-License-Identifier: Apache-2.0
+// provenance: wine-data dlls/d3dx9_36/tests/shader.c
+// Wine's shader test case tables, in this project's tests.
 // Wine 12.0-rc1 dlls/d3dx9_36/tests/shader.c:
 //   Copyright 2008 Luis Busquets
 //   Copyright 2011 Travis Athougies
-// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
-// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
 
 //! shader.rs against Wine's dlls/d3dx9_36/tests/shader.c (wine-12.0-rc1): test_get_shader_size,
 //! test_get_shader_version, test_find_shader_comment, test_get_shader_constant_table_ex,
@@ -14,8 +12,9 @@
 //! test_shader_semantics, with Wine's blobs (shader_test_data.rs, generated from shader.c).
 //! The profile choice and the assembler refusal are checked here too.
 
+use super::ctab::ID3DXConstantTable as T;
 use super::image_tests::big_context;
-use super::shader::{ID3DXConstantTable as T, pixel_profile, vertex_profile};
+use super::shader::{pixel_profile, vertex_profile};
 use super::shader_test_data::*;
 use super::*;
 use crate::d3d9::{self, IDirect3DDevice9 as D};
@@ -103,6 +102,7 @@ fn check_desc(ctx: &mut Context, t: u32, got: [u32; 12], e: &Desc, what: &str) {
     let _ = t;
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/shader.c test_get_shader_size/test_get_shader_version/test_find_shader_comment (lines 462-600)
 #[test]
 fn size_version_comment() {
     in_own_process(concat!(module_path!(), "::size_version_comment"), || {
@@ -156,6 +156,7 @@ fn size_version_comment() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/shader.c test_get_shader_constant_table_ex (lines 601-867)
 /// test_get_shader_constant_table_ex.
 #[test]
 fn constant_table_ex() {
@@ -244,6 +245,7 @@ fn constant_table_ex() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/shader.c test_constant_tables/test_get_sampler_index (lines 868-2048)
 /// test_constant_tables and test_get_sampler_index.
 #[test]
 fn constant_tables() {
@@ -290,6 +292,7 @@ fn constant_tables() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/shader.c test_get_shader_constant_variables (lines 2049-~2200)
 /// test_get_shader_constant_variables.
 #[test]
 fn constant_variables() {
@@ -351,6 +354,7 @@ fn constant_variables() {
     });
 }
 
+// provenance-begin: wine-data dlls/d3dx9_36/tests/shader.c registerset_clear/registerset_compare/registerset_compare_all/registerset_apply (lines 6083-6233)
 /// registerset_clear: every constant register 0xdededede.
 fn clear(c: &mut Context) {
     put_words(c, FILL, &[0xdede_dede; 1024]);
@@ -466,7 +470,9 @@ fn apply(c: &mut Context, t: u32, k: u32, index: u32, count: u32, ty: u32) -> u3
         _ => T::SetMatrixTransposePointerArray(c, t, DEV, k, INP, count),
     }
 }
+// provenance-end
 
+// provenance: wine-data dlls/d3dx9_36/tests/shader.c test_registerset (lines 6234-6538)
 /// test_registerset: each registerset_data table's descs, then every Set* row (at its min
 /// and max count) against the registers Wine's test expects.
 #[test]
@@ -527,6 +533,7 @@ fn registerset() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/shader.c test_registerset_defaults (lines 6539-6633)
 /// test_registerset_defaults: SetDefaults writes each table's default values.
 #[test]
 fn registerset_defaults() {
@@ -563,6 +570,7 @@ fn registerset_defaults() {
     });
 }
 
+// provenance: wine-data dlls/d3dx9_36/tests/shader.c test_shader_semantics (lines 6634-~6720)
 /// test_shader_semantics.
 #[test]
 fn semantics() {
@@ -608,6 +616,7 @@ fn semantics() {
     });
 }
 
+// provenance: wine-informed dlls/d3dx9_36/shader.c D3DXGetPixelShaderProfile/D3DXGetVertexShaderProfile (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// D3DXGet{Pixel,Vertex}ShaderProfile: Wine's choice for each caps case, and the export on
 /// winapi's device (shader model 3).
 #[test]
