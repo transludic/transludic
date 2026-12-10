@@ -308,27 +308,6 @@ pub fn _waccess(ctx: &mut Context, path: u32, mode: i32) -> i32 {
     access(ctx, true, path, mode)
 }
 
-/// Run a host file-system operation on the path at `path`: 0, or -1 with errno.
-fn fs_op(
-    ctx: &mut Context,
-    wide: bool,
-    path: u32,
-    op: fn(&std::path::Path) -> std::io::Result<()>,
-) -> i32 {
-    if path == 0 {
-        set_oserr(ctx, 2);
-        return -1;
-    }
-    let p = kernel32::resolve_path(&path_of(ctx, path, wide));
-    match op(&p) {
-        Ok(()) => 0,
-        Err(e) => {
-            set_ioerr(ctx, &e);
-            -1
-        }
-    }
-}
-
 /// Deletes a file.
 // Wine: dlls/msvcrt/file.c _wunlink: DeleteFileW, else msvcrt_set_errno(GetLastError()) (a
 // directory is ERROR_ACCESS_DENIED: EACCES).
@@ -368,7 +347,18 @@ pub fn _wunlink(ctx: &mut Context, path: u32) -> i32 {
 // Wine: dlls/msvcrt/dir.c _rmdir/_wrmdir: RemoveDirectoryW, else msvcrt_set_errno(GetLastError()).
 #[win32_derive::dllexport(cdecl)]
 pub fn _rmdir(ctx: &mut Context, path: u32) -> i32 {
-    fs_op(ctx, false, path, host::fs::remove_dir)
+    if path == 0 {
+        set_oserr(ctx, 2);
+        return -1;
+    }
+    // Through kernel32's RemoveDirectory (THESEUS_OVERLAY's directories are whited out).
+    match kernel32::remove_dir_guest(&path_of(ctx, path, false)) {
+        Ok(_) => 0,
+        Err(e) => {
+            set_ioerr(ctx, &e);
+            -1
+        }
+    }
 }
 
 /// Changes the current directory.

@@ -446,7 +446,13 @@ fn open(ctx: &mut Context, path: &str, mode: &str) -> Option<(i32, u32)> {
             _ => {}
         }
     }
-    let host_path = kernel32::resolve_path(path);
+    // A change to a file THESEUS_OVERLAY supplies goes to a real copy, never the shared
+    // overlay ("w" replaces it; "a" and "+" keep its contents).
+    let host_path = if mode.starts_with(['r', 'R']) && !plus {
+        kernel32::resolve_path(path)
+    } else {
+        kernel32::resolve_for_write(path, !mode.starts_with(['w', 'W']))
+    };
     match opts.open(&host_path) {
         Ok(file) => {
             let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
@@ -1236,9 +1242,8 @@ pub fn _getcwd(ctx: &mut Context, buf: u32, size: i32) -> u32 {
 
 #[win32_derive::dllexport(cdecl)]
 pub fn _mkdir(ctx: &mut Context, path: u32) -> i32 {
-    let p = kernel32::resolve_path(&ctx.memory.read_str(path));
-    match host::fs::create_dir(&p) {
-        Ok(()) => 0,
+    match kernel32::create_dir_guest(&ctx.memory.read_str(path)) {
+        Ok(_) => 0,
         Err(e) => {
             set_errno(ctx, io_errno(&e));
             -1
@@ -1318,7 +1323,7 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     // gives a read-only descriptor (tools/wineprobe/msvcrt_batch3): the host file is cut first,
     // then opened for reading.
     if oflag & 3 == 0 && oflag & O_TRUNC != 0 && oflag & O_CREAT == 0 {
-        let p = kernel32::resolve_path(path);
+        let p = kernel32::resolve_for_write(path, false);
         let cut = host::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
@@ -1363,7 +1368,13 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
         super::data_export(ctx, "_fmode")
             .map_or(true, |a| ctx.memory.read::<i32>(a) & O_BINARY == 0)
     };
-    match opts.open(kernel32::resolve_path(path)) {
+    // A change to an overlaid file goes to a real copy (kernel32 resolve_for_write).
+    let host_path = if oflag & 3 != 0 || oflag & O_TRUNC != 0 {
+        kernel32::resolve_for_write(path, oflag & O_TRUNC == 0)
+    } else {
+        kernel32::resolve_path(path)
+    };
+    match opts.open(host_path) {
         Ok(file) => {
             let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
             let fd = new_fd(Target::File(h), text, oflag & O_APPEND != 0);

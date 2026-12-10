@@ -93,7 +93,12 @@ pub(super) fn is(root: &Path, real: &Path) -> bool {
     let Some(k) = key(root, real) else {
         return false;
     };
-    with_list(root, |l| l.keys.contains(&k))
+    // It, or a directory above it, whited out (a removed directory hides all it had).
+    with_list(root, |l| {
+        l.keys.iter().any(|w| {
+            k == *w || k.strip_prefix(w.as_str()).is_some_and(|r| r.starts_with('/'))
+        })
+    })
 }
 
 /// White `real` (under `root`) out, saving the list: under the list's lock (two threads'

@@ -137,6 +137,71 @@ pub(crate) struct FileSite {
     pub overlay: Option<std::path::PathBuf>,
 }
 
+/// The host path to open guest file `path` at to change it (write, truncate, replace): never
+/// the shared THESEUS_OVERLAY's copy, which every user of the overlay reads (copy-up on write,
+/// as a union filesystem does). A file the overlay supplies gets a real copy first: the
+/// overlay's contents when `keep` (an open that keeps them: OPEN_EXISTING/OPEN_ALWAYS for
+/// writing, fopen "a" or "r+"), else an empty file (it is about to be truncated or replaced);
+/// its real directories are made, and a whiteout masks the overlay's copy from then on.
+pub(crate) fn resolve_for_write(path: &str, keep: bool) -> std::path::PathBuf {
+    let site = resolve_site(path);
+    let root = initial_cwd();
+    let Some(ov) = site.overlay else {
+        // (A file made in a directory only the overlay has: its real directories first.)
+        make_real_parents(root, &site.real);
+        return redirect(&site.real).unwrap_or(site.real);
+    };
+    make_real_parents(root, &site.real);
+    let copied = if keep {
+        host::fs::copy(&ov, &site.real)
+    } else {
+        host::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&site.real)
+            .map(|_| ())
+    };
+    match copied {
+        Ok(()) => super::whiteout::add(root, &site.real),
+        // The real path is still returned: the write never reaches the overlay (the overlay's
+        // copy keeps shadowing it, so the program won't see its change: reported).
+        Err(e) => {
+            log::error!("copy-up {} -> {}: {e}", ov.display(), site.real.display());
+            crate::faked::faked!(
+                "kernel32",
+                "THESEUS_OVERLAY copy-up failed: a write to an overlaid file isn't seen"
+            );
+        }
+    }
+    site.real
+}
+
+/// Make the real tree's directories above `real` (under `root`) that exist only in the
+/// overlay, so a file or directory can be made there (a directory missing from both layers
+/// stays missing: ERROR_PATH_NOT_FOUND as on Windows).
+pub(crate) fn make_real_parents(root: &std::path::Path, real: &std::path::Path) {
+    let Some(ov) = overlay() else {
+        return;
+    };
+    let Some(parent) = real.parent() else {
+        return;
+    };
+    let Ok(rel) = parent.strip_prefix(root) else {
+        return;
+    };
+    let mut dir = root.to_path_buf();
+    for comp in rel.components() {
+        dir.push(comp);
+        if host::fs::is_dir(&dir) {
+            continue;
+        }
+        if overlay_dir(ov, root, &dir).is_none() || host::fs::create_dir(&dir).is_err() {
+            return;
+        }
+    }
+}
+
 /// The `FileSite` of guest path `path`.
 pub(crate) fn resolve_site(path: &str) -> FileSite {
     let real = resolve_real(path);
@@ -314,8 +379,8 @@ fn list_dir(
         .and_then(|d| host::fs::read_dir(&d).ok())
         .unwrap_or_default()
     {
-        // A file the program deleted (whiteout.rs): not listed from the overlay.
-        if !o.is_dir && super::whiteout::is(initial_cwd(), &dir.join(&o.name)) {
+        // A file or directory the program deleted (whiteout.rs): not listed from the overlay.
+        if super::whiteout::is(initial_cwd(), &dir.join(&o.name)) {
             continue;
         }
         match entries
@@ -370,8 +435,22 @@ fn overlay_dir(
     root: &std::path::Path,
     real: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
+    // A directory the program removed (or removed and made again) has no overlay part.
+    if super::whiteout::is(root, real) {
+        return None;
+    }
     let path = in_overlay(ov, real.strip_prefix(root).ok()?)?;
     host::fs::is_dir(&path).then_some(path)
+}
+
+/// The merged view's entries of the directory `real` (see `list_dir`).
+pub(super) fn merged_entries(real: &std::path::Path) -> Vec<host::fs::DirEntry> {
+    list_dir(real, overlay().map(|ov| (ov, initial_cwd())))
+}
+
+/// The overlay's directory at `real`'s path, if the merged view has one (see `overlay_dir`).
+pub(super) fn overlay_dir_of(real: &std::path::Path) -> Option<std::path::PathBuf> {
+    overlay_dir(overlay()?, initial_cwd(), real)
 }
 
 /// Whether `real` (a path resolve_real gave) is a directory in the merged view: in the real
@@ -768,7 +847,24 @@ pub(super) fn create_file(
     // Before resolving the name and opening: a missing file recorded below was missing as of
     // this generation (see `missing`).
     let generation = host::fs::generation();
-    let path = resolve_path(name);
+    // A change to a file THESEUS_OVERLAY supplies goes to a real copy (copy-up), never the
+    // shared overlay: writing, CREATE_ALWAYS or TRUNCATE_EXISTING (CREATE_NEW fails on it).
+    let replaces = matches!(
+        dwCreationDisposition,
+        CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING
+    );
+    let creates = !matches!(dwCreationDisposition, CreationDisposition::OPEN_EXISTING);
+    let path = if (write || replaces)
+        && !matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
+    {
+        resolve_for_write(name, !replaces)
+    } else {
+        // A file made in a directory only the overlay has: its real directories first.
+        if creates {
+            make_real_parents(initial_cwd(), &resolve_real(name));
+        }
+        resolve_path(name)
+    };
     let read = access_grants(dwDesiredAccess, false);
     let mut opts = host::fs::OpenOptions::new();
     opts.read(read || !write);
