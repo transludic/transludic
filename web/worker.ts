@@ -103,7 +103,7 @@ async function run(start: StartMessage) {
     exports = await loadModule(
       async () => (source = await (start.split ? (await wasmResponse(name)).arrayBuffer() : wasmResponse(name))),
       (s) => exe.default({ module_or_path: s, memory }),
-      (text) => console.warn(text),
+      (text) => (console.warn(text), diag("wasm fetched again", { text })),
     );
   } finally {
     Object.assign(WebAssembly, { instantiateStreaming, instantiate });
