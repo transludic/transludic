@@ -319,3 +319,28 @@ fn int21_57_closed_handle_3d_mode_3() {
         assert!(!cf(&c));
     });
 }
+
+/// A Shift, Ctrl, Alt or lock key changes the shift state (0040:0017h) but puts no keystroke
+/// in the BIOS buffer (IBM PC AT Technical Reference, BIOS keyboard routine; RBIL INT 16/AH=00h;
+/// issue 1152): Shift+A gives one key, 'A', so int 21h 07h doesn't see 00h then 2Ah first.
+#[test]
+fn modifier_keys_not_buffered() {
+    run(|| {
+        let mut c = ctx();
+        {
+            let st = &mut *state();
+            for scan in [0x2a, 0x1d, 0x38, 0x3a] {
+                crate::flat::hw::key_event(st, &mut c.memory, scan, false, false);
+            }
+            assert!(st.bios_keys.is_empty(), "{:?}", st.bios_keys);
+            for scan in [0x1d, 0x38, 0x3a] {
+                crate::flat::hw::key_event(st, &mut c.memory, scan, false, true);
+            }
+            crate::flat::hw::key_event(st, &mut c.memory, 0x1e, false, false);
+        }
+        assert_eq!(c.memory.read::<u8>(0x417) & 2, 2, "left Shift down");
+        call(&mut c, 0x0700);
+        assert_eq!(c.cpu.regs.get_al(), b'A');
+        assert!(state().bios_keys.is_empty());
+    });
+}
