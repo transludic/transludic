@@ -426,7 +426,7 @@ fn summarize(layout_path: &str, index: usize, opts: &Options, ctx: &Ctx) -> anyh
         .map(|d| d.VirtualAddress);
     let mut state = State::default();
     state.layout = Some((layout, index));
-    state.module = crate::exe::load_exe_at(&mut state.mem, buf, None, Some(base));
+    state.module = crate::exe::load_exe_at(&mut state.mem, buf, None, Some(base))?;
     state.apply_layout()?;
     state.init_imports(None);
 

@@ -120,6 +120,10 @@ impl LE {
         if page_size == 0 || entry.0 == 0 || entry.0 > object_count {
             bail!("LE: bad header");
         }
+        // The stack's object, like the entry's, must exist (0 is taken as the first).
+        if stack.0 > object_count {
+            bail!("LE: stack object {} of {object_count}", stack.0);
+        }
 
         // Each object's pages, and the logical page numbers fixups are indexed by.
         let mut objects = Vec::new();
