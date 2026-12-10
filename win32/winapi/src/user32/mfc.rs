@@ -141,8 +141,8 @@ const SIF_RETURNPREV: u32 = 0x1000;
 /// page is within 0..=the range's size; the position within min..=the last full page's start.
 fn set_scroll(s: &mut [i32; 4], mask: u32, min: i32, max: i32, page: i32, pos: i32) -> i32 {
     let [old_min, old_max, old_page, old_pos] = *s;
-    let range_ok =
-        i64::from(max) - i64::from(min) >= 0 && i64::from(max) - i64::from(min) < 0x8000_0000;
+    let width = i64::from(max).saturating_sub(i64::from(min));
+    let range_ok = (0..0x8000_0000).contains(&width);
     let (lo, hi) = match (mask & SIF_RANGE != 0, range_ok) {
         (false, _) => (old_min, old_max),
         (true, true) => (min, max),
@@ -150,9 +150,13 @@ fn set_scroll(s: &mut [i32; 4], mask: u32, min: i32, max: i32, page: i32, pos: i
     };
     let want_page = if mask & SIF_PAGE != 0 { page } else { old_page };
     let want_pos = if mask & SIF_POS != 0 { pos } else { old_pos };
-    let span = i64::from(hi) - i64::from(lo) + 1;
+    let span = i64::from(hi)
+        .saturating_sub(i64::from(lo))
+        .saturating_add(1);
     let new_page = i32::try_from(i64::from(want_page).max(0).min(span)).unwrap_or(i32::MAX);
-    let last = i64::from(hi) - i64::from(new_page.max(1)) + 1;
+    let last = i64::from(hi)
+        .saturating_sub(i64::from(new_page.max(1)))
+        .saturating_add(1);
     let new_pos = i32::try_from(i64::from(want_pos).min(last).max(i64::from(lo))).unwrap_or(lo);
     *s = [lo, hi, new_page, new_pos];
     if mask & SIF_RETURNPREV != 0 {
@@ -192,7 +196,7 @@ pub fn SetScrollRange(
     _bRedraw: bool,
 ) -> bool {
     const ERROR_INVALID_SCROLLBAR_RANGE: u32 = 1448;
-    if i64::from(nMaxPos) - i64::from(nMinPos) > i64::from(i32::MAX) {
+    if i64::from(nMaxPos).saturating_sub(i64::from(nMinPos)) > i64::from(i32::MAX) {
         crate::kernel32::set_last_error(ERROR_INVALID_SCROLLBAR_RANGE);
         return false;
     }
