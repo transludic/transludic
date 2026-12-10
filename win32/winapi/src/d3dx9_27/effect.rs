@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use runtime::Context;
 
 use super::fx::{self, Effect, Op};
-use super::values::Fail;
+use super::values::{Fail, RawStop};
 use crate::{
     com::{self, com_methods, note},
     d3d9, kernel32,
@@ -357,7 +357,7 @@ fn capture_device(ops: &[Op]) -> Vec<Op> {
                 s,
                 t,
                 st.sampler_states
-                    .get(d3d9::sampler_index(s))
+                    .get(d3d9::sampler_index(s).unwrap_or(usize::MAX))
                     .and_then(|a| a.get(t as usize))
                     .copied()
                     .unwrap_or(0),
@@ -2133,26 +2133,52 @@ pub mod ID3DXEffect {
         bytes: u32,
     ) -> u32 {
         note("ID3DXEffect::SetRawValue");
+        // Wine: dlls/d3dx9_36/effect.c d3dx_effect_SetRawValue (null data refused); Microsoft's
+        // behaviour beyond it (Wine: E_NOTIMPL for most classes) from its d3dx9_27.
         if data == 0 {
             return D3DERR_INVALIDCALL;
         }
-        // Wine: d3dx_effect_SetRawValue checks byte_offset + bytes against the parameter before
-        // reading `bytes` of data (set_raw_value's D3DERR_INVALIDCALL here, before the read;
-        // it read first, and panicked past the memory); data past the guest memory faults
-        // (guest::bad_pointer).
-        let fits = resolve_param(ctx, this, parameter)
-            .and_then(|(e, p)| with(e, |o| o.fx.params.get(p).map(|q| q.bytes)).flatten())
-            .is_some_and(|size| {
-                byte_offset
-                    .checked_add(bytes)
-                    .is_some_and(|end| end <= size)
-            });
-        if !fits {
+        // Microsoft's d3dx9_27 writes past the parameter's end on into the values after it
+        // (set_raw_value; tools/wineprobe/d3dx9_effect_raw.ms-d3dx9_27.txt): only an unknown
+        // parameter, an object or a typed struct is refused before the read. Data past the
+        // guest memory faults (guest::bad_pointer), all `bytes` of it as Microsoft reads them,
+        // when any byte lands; only those (raw_room) are copied, never a guest-sized buffer.
+        // When none lands (an offset past the parameter), nothing is read: S_OK whatever
+        // `data` is (whether Microsoft reads it then isn't probed).
+        let (room, stop) = match on_param(ctx, this, parameter, |fx, p| {
+            fx.raw_room(p, byte_offset, bytes as usize)
+        }) {
+            Ok(r) => r,
+            Err(f) => return hr(Err(f)),
+        };
+        if room != 0 && crate::guest::user_bytes(&ctx.memory, data, bytes as usize).is_none() {
+            crate::guest::bad_pointer("ID3DXEffect::SetRawValue", data);
             return D3DERR_INVALIDCALL;
         }
-        let Some(src) =
-            crate::guest::user_bytes(&ctx.memory, data, bytes as usize).map(|b| b.to_vec())
-        else {
+        match stop {
+            None => {}
+            Some(RawStop::Object) => crate::faked::faked!(
+                "d3dx9",
+                "ID3DXEffect::SetRawValue reached an object parameter: the rest dropped (Microsoft writes on into its own storage)"
+            ),
+            Some(RawStop::Struct) => crate::faked::faked!(
+                "d3dx9",
+                "ID3DXEffect::SetRawValue reached a struct parameter: the rest dropped (Microsoft's storage order isn't ours there: rb's excess goes to w)"
+            ),
+            Some(RawStop::Gap) => crate::faked::faked!(
+                "d3dx9",
+                "ID3DXEffect::SetRawValue reached storage that isn't the next value: the rest dropped"
+            ),
+            Some(RawStop::End) => crate::faked::faked!(
+                "d3dx9",
+                "ID3DXEffect::SetRawValue past the last parameter: the rest dropped (Microsoft writes on into its first)"
+            ),
+        }
+        let src = if room == 0 {
+            Vec::new()
+        } else if let Some(b) = crate::guest::user_bytes(&ctx.memory, data, room) {
+            b.to_vec()
+        } else {
             crate::guest::bad_pointer("ID3DXEffect::SetRawValue", data);
             return D3DERR_INVALIDCALL;
         };

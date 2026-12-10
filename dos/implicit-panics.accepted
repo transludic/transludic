@@ -204,13 +204,7 @@ flat/dpmi.rs::map_absent::arith::physasu64+sizeasu64 1  # baseline
 flat/dpmi.rs::map_absent::slice::ctx.memory.bytes[linasusize..(lin+size)asusize] 1  # addr/lin and size come from the heap arena, which hands out ranges inside memory
 flat/dpmi.rs::real_mode_call::arith::(rm.ip-vofs) 1  # baseline
 flat/dpmi.rs::real_mode_call::arith::at+28 1  # baseline
-flat/dpmi.rs::real_mode_call::arith::atasusize+0x32 2  # baseline
-flat/dpmi.rs::real_mode_call::arith::regsasusize+0x32 2  # baseline
 flat/dpmi.rs::real_mode_call::arith::vofs+0xff 1  # baseline
-flat/dpmi.rs::real_mode_call::index::state().callbacks[i] 1  # baseline
-flat/dpmi.rs::real_mode_call::slice-api::.copy_from_slice(&bytes) 2  # bounds checked just before (both call structures within memory)
-flat/dpmi.rs::real_mode_call::slice::ctx.memory.bytes[atasusize..atasusize+0x32] 2  # bounds checked just before (both call structures within memory)
-flat/dpmi.rs::real_mode_call::slice::ctx.memory.bytes[regsasusize..regsasusize+0x32] 2  # bounds checked just before (both call structures within memory)
 flat/dpmi.rs::simulate_rm_int::arith::rm.dsasu32*16 1  # baseline
 flat/dpmi.rs::simulate_rm_int::arith::rm.esasu32*16 1  # baseline
 flat/files.rs::Files::add::arith::i+5 1  # baseline
@@ -294,10 +288,8 @@ flat/int21.rs::services::arith::dta+0x16 1  # baseline
 flat/int21.rs::services::arith::dta+0x18 1  # baseline
 flat/int21.rs::services::arith::dta+0x1a 1  # baseline
 flat/int21.rs::services::arith::state().heap.largest_alloc()/16 1  # baseline
-flat/int21.rs::services::index::ctx.memory.bytes[at] 1  # baseline
 flat/int21.rs::services::index::state().pm_vectors[alasusize] 2  # baseline
 flat/int21.rs::services::slice-api::.copy_from_slice(&cwd) 1  # guarded: get/get_mut, n clamped to memory, the DTA checked; a real-mode program's memory holds every seg:ofs (REAL_MEMORY)
-flat/int21.rs::services::slice::ctx.memory.bytes[at..at+nasusize] 2  # guarded: get/get_mut, n clamped to memory, the DTA checked; a real-mode program's memory holds every seg:ofs (REAL_MEMORY)
 flat/int21.rs::services::slice::field[..name.len()] 1  # guarded: get/get_mut, n clamped to memory, the DTA checked; a real-mode program's memory holds every seg:ofs (REAL_MEMORY)
 flat/int21.rs::services::slice::name.as_bytes()[..name.len().min(12)] 1  # guarded: get/get_mut, n clamped to memory, the DTA checked; a real-mode program's memory holds every seg:ofs (REAL_MEMORY)
 flat/mod.rs::bios_vector::arith::0xfe00+nasu16 1  # baseline
@@ -455,7 +447,6 @@ flat/sb.rs::SoundBlaster::pump::div::(pos%len.max(1))/unit 1  # unit is 1 or 2
 flat/sb.rs::SoundBlaster::pump::index::f[i*2+1] 1  # baseline
 flat/sb.rs::SoundBlaster::pump::index::f[i*2] 1  # baseline
 flat/sb.rs::SoundBlaster::pump::index::f[i] 1  # baseline
-flat/sb.rs::SoundBlaster::pump::index::memory.bytes[(addr+pos%len.max(1))asusize] 1  # baseline
 flat/sb.rs::SoundBlaster::pump::index::self.dma.ch[c] 4  # baseline
 flat/sb.rs::SoundBlaster::pump::slice-api::.chunks_exact(frame) 1  # frame is 2 or 4 bytes
 flat/sb.rs::SoundBlaster::send::unwrap::self.stream.as_ref().unwrap() 1  # the stream is created just before when missing

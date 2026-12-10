@@ -342,7 +342,7 @@ fn fs_op(
 // Microsoft's d3dx9_27 imports it.
 #[win32_derive::dllexport(cdecl)]
 pub fn _tempnam(ctx: &mut Context, dir: u32, prefix: u32) -> u32 {
-    let tmp = super::startup::getenv_bytes(ctx, b"TMP");
+    let tmp = super::environ::getenv_bytes(ctx, b"TMP");
     let tmp = if tmp == 0 {
         kernel32::temp_dir().to_string()
     } else {
@@ -404,7 +404,7 @@ pub fn _unlink(ctx: &mut Context, path: u32) -> i32 {
         if host::fs::is_dir(p) {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         } else {
-            host::fs::remove_file(p)
+            kernel32::delete_file(p)
         }
     })
 }
@@ -416,7 +416,7 @@ pub fn _wunlink(ctx: &mut Context, path: u32) -> i32 {
         if host::fs::is_dir(p) {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         } else {
-            host::fs::remove_file(p)
+            kernel32::delete_file(p)
         }
     })
 }
@@ -443,7 +443,9 @@ pub fn _chdir(ctx: &mut Context, path: u32) -> i32 {
         set_oserr(ctx, 2);
         return -1;
     }
-    match host::fs::set_current_dir(&p) {
+    // Through kernel32 (its CURRENT_DIR), so GetCurrentDirectory, _getcwd and relative paths
+    // see the change (Wine: msvcrt _chdir calls SetCurrentDirectoryW).
+    match kernel32::change_dir(&p) {
         Ok(()) => 0,
         Err(e) => {
             set_ioerr(ctx, &e);
