@@ -226,3 +226,45 @@ pub fn _wctime(ctx: &mut Context, t: u32) -> u32 {
         .write::<u16>(buf.wrapping_add((n as u32).wrapping_mul(2)), 0);
     buf
 }
+
+/// "mm/dd/yy" or "hh:mm:ss" (with its NUL) for `t`, seconds since 1970 already shifted for
+/// local time: two digits each, the year's last two.
+pub(super) fn date_time_text(t: i64, date: bool) -> Vec<u8> {
+    let (days, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    let text = if date {
+        let (y, m, d) = civil(days);
+        format!("{m:02}/{d:02}/{:02}\0", y.rem_euclid(100))
+    } else {
+        format!(
+            "{:02}:{:02}:{:02}\0",
+            secs.div_euclid(3600),
+            secs.div_euclid(60).rem_euclid(60),
+            secs.rem_euclid(60)
+        )
+    };
+    text.into_bytes()
+}
+
+fn write_now(ctx: &mut Context, buf: u32, date: bool) -> u32 {
+    let (t, offset) = now();
+    let text = date_time_text(t.saturating_add(offset), date);
+    if !crate::guest::write_bytes(&mut ctx.memory, buf, &text) {
+        crate::guest::bad_pointer(if date { "_strdate" } else { "_strtime" }, buf);
+    }
+    buf
+}
+
+/// _strdate: today's local date as "mm/dd/yy" into a 9-byte buffer, which it returns.
+// Wine: dlls/msvcrt/time.c _strdate (GetLocalTime's month, day and year % 100). Microsoft's
+// d3dx9_27 imports it.
+#[win32_derive::dllexport(cdecl)]
+pub fn _strdate(ctx: &mut Context, date: u32) -> u32 {
+    write_now(ctx, date, true)
+}
+
+/// _strtime: the local time as "hh:mm:ss" (24-hour) into a 9-byte buffer, which it returns.
+// Wine: dlls/msvcrt/time.c _strtime (GetLocalTime's hour, minute and second).
+#[win32_derive::dllexport(cdecl)]
+pub fn _strtime(ctx: &mut Context, time: u32) -> u32 {
+    write_now(ctx, time, false)
+}
