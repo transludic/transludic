@@ -13,7 +13,9 @@ fn v(s: &[&str]) -> Vec<String> {
 /// module they still go to d3dx9_27.
 #[test]
 fn shipped_d3dx9_keeps_its_name() {
-    for aliased in ["d3dx9_26", "d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_41"] {
+    for aliased in [
+        "d3dx9_26", "d3dx9_29", "d3dx9_30", "d3dx9_31", "d3dx9_34", "d3dx9_35", "d3dx9_41",
+    ] {
         assert_eq!(winapi_dll_in(aliased, &v(&[aliased]), &[]), aliased);
         assert_eq!(winapi_dll_in(aliased, &v(&["zlib1"]), &[]), "d3dx9_27");
         assert_eq!(winapi_dll_in(aliased, &[], &[]), "d3dx9_27");

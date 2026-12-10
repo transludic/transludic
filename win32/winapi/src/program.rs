@@ -62,6 +62,18 @@ fn stem(name: &str) -> String {
 
 /// The translated module with this file name, if the program has one; else a DLL with this stem
 /// (a name with a dot of its own, as tc's stems may have).
+/// Tests: make `mods` the program's modules, none loaded yet.
+#[cfg(test)]
+pub(crate) fn set_modules_for_tests(mods: &[&'static ModuleData]) {
+    *MODULES.lock().unwrap() = mods
+        .iter()
+        .map(|&data| Module {
+            data,
+            state: InitState::NotLoaded,
+        })
+        .collect();
+}
+
 pub fn find_by_name(name: &str) -> Option<&'static ModuleData> {
     let want = normalize(name);
     let mods = MODULES.lock().unwrap();

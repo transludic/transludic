@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 static VERSION: AtomicU32 = AtomicU32::new(0);
 
 /// The SDK version this program's d3dx9 import has: 26 when its modules import d3dx9_26 and no
-/// other d3dx9_NN this module serves, else 27 (d3dx9_27, and 29/30/31/41, which behave as 27
+/// other d3dx9_NN this module serves, else 27 (d3dx9_27, and 29/30/31/34/35/41, which behave as 27
 /// for everything the version selects here).
 pub fn version(mem: &runtime::Memory) -> u32 {
     let v = VERSION.load(Ordering::Relaxed);
