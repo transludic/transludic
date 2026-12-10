@@ -842,7 +842,7 @@ fn check_primary_format(ctx: &Context, buffer: u32, at: u32, fmt: &WAVEFORMATEX)
         || ch == 0
         || fmt.nSamplesPerSec == 0
         || fmt.nAvgBytesPerSec == 0
-        || u32::from(fmt.nBlockAlign) != ch * bits / 8
+        || u32::from(fmt.nBlockAlign) != ch.saturating_mul(bits) / 8
     {
         return Err(DSERR_INVALIDPARAM);
     }
