@@ -607,24 +607,113 @@ pub fn ConvertDefaultLocale(_ctx: &mut Context, Locale: u32) -> u32 {
     }
 }
 
+/// EnumResourceLanguagesA: calls `lpEnumFunc(module, lpType, lpName, language, lParam)` for
+/// each language of the resource, in directory order, until one returns FALSE; the result is
+/// the last call's. No such type is ERROR_RESOURCE_TYPE_NOT_FOUND, no such name
+/// ERROR_RESOURCE_NAME_NOT_FOUND (FALSE, no call). A NULL module is the exe; "#123" names id 123.
+// Wine: dlls/kernelbase/loader.c EnumResourceLanguagesExA/ExW (get_res_nameW, the ret of the
+// last callback, SetLastError of LdrFindResourceDirectory_U's status)
 #[win32_derive::dllexport]
 pub fn EnumResourceLanguagesA(
-    _ctx: &mut Context,
-    a0: u32,
-    a1: u32,
-    a2: u32,
-    a3: u32,
-    a4: u32,
+    ctx: &mut Context,
+    hModule: u32,
+    lpType: u32,
+    lpName: u32,
+    lpEnumFunc: u32,
+    lParam: u32,
 ) -> u32 {
-    crate::unimplemented_call!(
-        "kernel32!EnumResourceLanguagesA",
-        0x0u32,
-        a0,
-        a1,
-        a2,
-        a3,
-        a4
-    )
+    let module = if hModule == 0 {
+        super::lock().image_base
+    } else {
+        hModule
+    };
+    let type_units = res_name_units(ctx, lpType);
+    let name_units = res_name_units(ctx, lpName);
+    let langs = {
+        let state = super::lock();
+        state.resource_languages_in(
+            ctx,
+            module,
+            res_name(lpType, &type_units),
+            res_name(lpName, &name_units),
+        )
+    };
+    let langs = match langs {
+        Ok(l) => l,
+        Err(code) => {
+            super::set_last_error(code);
+            return 0;
+        }
+    };
+    let mut ret = 0;
+    for lang in langs {
+        let f = ctx.indirect32(lpEnumFunc);
+        ret = ctx.call_guest(f, &[module, lpType, lpName, lang, lParam]);
+        if ret == 0 {
+            break;
+        }
+    }
+    ret
+}
+
+/// A resource type or name argument's text (UTF-16, from the ANSI code page), empty for an id
+/// (MAKEINTRESOURCE).
+fn res_name_units(ctx: &Context, arg: u32) -> Vec<u16> {
+    let mut units = Vec::new();
+    if arg >> 16 == 0 {
+        return units;
+    }
+    let mut at = arg;
+    while let Some(&b) = crate::guest::bytes(&ctx.memory, at, 1).and_then(|s| s.first()) {
+        if b == 0 {
+            break;
+        }
+        units.push(super::nls::cp1252_to_unicode(b));
+        at = at.wrapping_add(1);
+    }
+    units
+}
+
+/// A resource type or name argument: an id, "#<number>" as that id, else the name.
+// Wine: dlls/kernelbase/loader.c get_res_nameW: "#" then RtlUnicodeStringToInteger base 10
+// (leading characters up to ' ' skipped, one sign, digits up to the first non-digit: "#abc" is
+// id 0); a failure or a value above 0xFFFF is STATUS_INVALID_PARAMETER, ERROR_INVALID_PARAMETER.
+fn res_name(arg: u32, units: &[u16]) -> Result<exe::ResourceName<'_>, u32> {
+    if arg >> 16 == 0 {
+        return Ok(exe::ResourceName::Id(arg));
+    }
+    let Some(rest) = units.strip_prefix(&[u16::from(b'#')]) else {
+        return Ok(exe::ResourceName::Name(widestring::U16Str::from_slice(
+            units,
+        )));
+    };
+    let mut s = rest;
+    while let Some((&c, tail)) = s.split_first()
+        && c <= u16::from(b' ')
+    {
+        s = tail;
+    }
+    let mut minus = false;
+    if let Some((&c, tail)) = s.split_first()
+        && (c == u16::from(b'+') || c == u16::from(b'-'))
+    {
+        minus = c == u16::from(b'-');
+        s = tail;
+    }
+    let mut value: u32 = 0;
+    for &c in s {
+        let Some(d) = char::from_u32(u32::from(c)).and_then(|c| c.to_digit(10)) else {
+            break;
+        };
+        value = value.wrapping_mul(10).wrapping_add(d);
+    }
+    if minus {
+        value = value.wrapping_neg();
+    }
+    if value >> 16 != 0 {
+        return Err(87); // ERROR_INVALID_PARAMETER
+    }
+    Ok(exe::ResourceName::Id(value))
 }
 
 #[cfg(test)]

@@ -48,6 +48,38 @@ impl State {
         let span = exe::find_resource(section, typ, name)?;
         Some(&ctx.memory[data.base + span.start..data.base + span.end])
     }
+
+    /// The languages of a resource in module `hmodule` (as find_resource_in picks the module),
+    /// or the Win32 error for a type or name it lacks (exe::resource_languages).
+    pub fn resource_languages_in(
+        &self,
+        ctx: &Context,
+        hmodule: HMODULE,
+        typ: Result<exe::ResourceName, u32>,
+        name: Result<exe::ResourceName, u32>,
+    ) -> Result<Vec<u32>, u32> {
+        let range = if hmodule == 0 || hmodule == self.image_base {
+            self.resources.clone()
+        } else {
+            match crate::program::find_by_base(hmodule) {
+                Some(data) => data.resources.clone(),
+                None => self.resources.clone(),
+            }
+        };
+        // No resource directory: LdrFindResourceDirectory_U's STATUS_RESOURCE_DATA_NOT_FOUND,
+        // ERROR_RESOURCE_DATA_NOT_FOUND (Wine: dlls/kernelbase/loader.c EnumResourceLanguagesExW
+        // looks the module's directory up first).
+        let Some(section) = ctx
+            .memory
+            .bytes
+            .get(range.start as usize..range.end as usize)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(1812);
+        };
+        // Then the names (a bad "#number": ERROR_INVALID_PARAMETER), then the lookup.
+        exe::resource_languages(section, typ?, name?)
+    }
 }
 
 #[win32_derive::dllexport]
