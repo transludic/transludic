@@ -19,6 +19,8 @@ mod string;
 mod structure;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_tcdos;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
 
@@ -147,8 +149,9 @@ fn instr_name(instr: &iced_x86::Instruction) -> String {
 /// bases matter (DOS/4GW's PSP and environment selectors), kept only in ctx (never in function
 /// locals), and accessed through Context methods so function mode syncs around them.
 thread_local! {
-    /// The instruction generated last was `mov ss, ...` (flat DOS stack switches).
-    static PREV_MOV_SS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The address after the instruction generated last, when it was `mov ss, ...` (flat DOS
+    /// stack switches): only the instruction there pairs with it (issue 891).
+    static PREV_MOV_SS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 static FLAT_DOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -220,12 +223,23 @@ pub fn set_reg(r: iced_x86::Register, expr: String) -> String {
 impl<'a> CodeGen<'a> {
     /// Code generate a memory address reference.
     pub fn gen_addr_offset(&self, instr: &iced_x86::Instruction) -> String {
+        self.addr_offset(instr, true)
+    }
+
+    /// The effective address of the memory operand without any segment base: what lea computes
+    /// (Intel SDM LEA: "the segment register is ignored"; issue 892).
+    pub fn gen_effective_addr(&self, instr: &iced_x86::Instruction) -> String {
+        self.addr_offset(instr, false)
+    }
+
+    /// gen_addr_offset; `seg`: add a flat program's non-zero segment base (es/fs/gs).
+    fn addr_offset(&self, instr: &iced_x86::Instruction, seg: bool) -> String {
         use iced_x86::Register::*;
         if long_mode() {
-            return self.gen_addr_offset64(instr);
+            return self.gen_addr_offset64(instr, seg);
         }
         let mut expr = Vec::new();
-        if !self.module.segment_addressed() {
+        if seg && !self.module.segment_addressed() {
             // 16-bit segments handled in gen_addr(), not here
             match instr.memory_segment() {
                 // A flat DOS program's ds/ss/cs have base 0; es, fs and gs may hold other
@@ -286,7 +300,7 @@ impl<'a> CodeGen<'a> {
 
     /// 64-bit code: the effective address as the guest computes it, a u64 (u32 under an
     /// address-size override). RIP-relative operands are constants: iced resolves them.
-    fn gen_addr_offset64(&self, instr: &iced_x86::Instruction) -> String {
+    fn gen_addr_offset64(&self, instr: &iced_x86::Instruction, seg: bool) -> String {
         use iced_x86::Register::*;
         if instr.is_ip_rel_memory_operand() {
             return format!("{:#x}u64", instr.ip_rel_memory_address());
@@ -295,6 +309,7 @@ impl<'a> CodeGen<'a> {
         let ty = if a32 { "u32" } else { "u64" };
         let mut expr = Vec::new();
         match instr.memory_segment() {
+            _ if !seg => {}
             CS | DS | ES | SS | None => {}
             GS => expr.push(format!("(ctx.cpu64.regs.gs_base as {ty})")),
             r => unsupported(format_args!("segment {r:?} in {instr}")),
@@ -587,6 +602,9 @@ pub struct CodeGen<'a> {
     fpu_fallbacks: BTreeMap<&'static str, usize>,
     /// Instructions emitted as translation gaps (gen_instr_caught).
     gaps: usize,
+    /// The address of the last instruction gen_instr_caught emitted as a gap (cmp_cond must
+    /// not regenerate it, issue 881).
+    last_gap: Option<u32>,
     /// Statically-known jump targets with no discovered block; each gets a
     /// panicking stub function so the output still compiles and runs.
     unknown: std::collections::BTreeSet<u32>,
@@ -662,6 +680,7 @@ impl<'a> CodeGen<'a> {
             abi_trust,
             fpu_fallbacks: Default::default(),
             gaps: 0,
+            last_gap: None,
             unknown: Default::default(),
             layout: state.layout.as_ref(),
             builtin_addrs: match (&state.layout, &state.module) {
@@ -812,6 +831,7 @@ impl<'a> CodeGen<'a> {
         let what = format!("{} {}: {msg}", instr.ip, instr.iced);
         log::warn!("translation gap: {what}");
         self.gaps += 1;
+        self.last_gap = Some(instr.ip.to_addr());
         Err(what)
     }
 
@@ -841,10 +861,10 @@ impl<'a> CodeGen<'a> {
         let is_reg = |n: u32, r: iced_x86::Register| {
             x.op_count() == 2 && x.op_kind(n) == iced_x86::OpKind::Register && x.op_register(n) == r
         };
-        let after_mov_ss = PREV_MOV_SS.with(|p| p.replace(false));
+        let after_mov_ss = PREV_MOV_SS.with(|p| p.replace(None)) == Some(x.ip32());
         if self.module.is_flat_dos() && x.mnemonic() == iced_x86::Mnemonic::Mov {
             if is_reg(0, iced_x86::Register::SS) {
-                PREV_MOV_SS.with(|p| p.set(true));
+                PREV_MOV_SS.with(|p| p.set(Some(x.next_ip32())));
             } else if after_mov_ss
                 && is_reg(0, iced_x86::Register::ESP)
                 && x.op_kind(1) == iced_x86::OpKind::Register
@@ -1128,7 +1148,16 @@ regs.esp = {stack_pointer:#x};
             log::warn!("funcs.map: {e}");
         }
         if self.module.is_flat_dos() {
-            func::find_flag_readers(&part, blocks);
+            let taken: std::collections::HashSet<u32> = match &self.module {
+                Module::Windows(m) => m
+                    .reloc_pointers
+                    .iter()
+                    .chain(&m.reloc_entries)
+                    .copied()
+                    .collect(),
+                Module::DOS(_) => Default::default(),
+            };
+            func::find_flag_readers(&part, blocks, &taken);
         }
         // Register masks (regmask.rs); TC_REGMASK=0 for full spills. Not combined with frame
         // lifting or --abi-trust, which have their own spill rules.

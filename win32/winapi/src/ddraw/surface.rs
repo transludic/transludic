@@ -185,8 +185,8 @@ pub fn get_surface_desc(ctx: &mut Context, this: u32, out: u32) -> DD {
 /// Wine: dlls/ddraw/surface.c surface_lock and surface_validate_lock_desc: the description
 /// (NULL, or a dwSize other than DDSURFACEDESC's or DDSURFACEDESC2's, is DDERR_INVALIDPARAMS)
 /// gets lpSurface cleared first; a rectangle outside the surface (negative, inverted, or past
-/// its size) is DDERR_INVALIDPARAMS; a surface already locked is DDERR_SURFACEBUSY (wined3d's
-/// map); then the surface's description, by size, with lpSurface at the rectangle's first
+/// its size) is DDERR_INVALIDPARAMS; a surface already locked, or with its GetDC DC out, is
+/// DDERR_SURFACEBUSY (wined3d's map); then the surface's description, by size, with lpSurface at the rectangle's first
 /// pixel. IDirectDrawSurface .. 3 get it as a DDSURFACEDESC (ddraw_surface_lock_ddsd).
 pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> DD {
     if out == 0 {
@@ -246,7 +246,10 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
         None
     };
     let mut sb = s.borrow_mut();
-    if sb.locked {
+    // Locked, or its GetDC DC out (Wine: wined3d_texture_get_dc maps the surface until
+    // ReleaseDC, so surface_lock's map fails: test_getdc, ddraw1.c:11752-11755). A Lock before
+    // GetDC stays allowed.
+    if sb.locked || crate::ddraw::ddraw::dc_out(sb.addr) {
         return DD::ERR_SURFACEBUSY;
     }
     sb.locked = true;
@@ -1199,17 +1202,22 @@ pub fn blt(
         }
         None => None,
     };
-    // wined3d_resource_check_box_dimensions: rectangles must lie in their surfaces.
+    // wined3d_resource_check_box_dimensions: rectangles must lie in their surfaces. With a
+    // clipper Wine checks each clipped piece instead (ddraw_surface_blt_clipped blits piece by
+    // piece), so a destination rectangle past the surface is clipped, not refused (issue 0923).
     let inside = |r: &RECT, w: u32, h: u32| {
         r.left >= 0 && r.top >= 0 && r.right as u32 <= w && r.bottom as u32 <= h
     };
-    if !inside(&drect, dw, dh) {
-        return DD::ERR_INVALIDRECT;
-    }
-    if let (Some(s), Some(r)) = (&src_s, &srect) {
-        let (w, h) = (s.borrow().width, s.borrow().height);
-        if !inside(r, w, h) {
+    let src_size = src_s.as_ref().map(|s| (s.borrow().width, s.borrow().height));
+    let clipped = dst.borrow().clipper.is_some();
+    if !clipped {
+        if !inside(&drect, dw, dh) {
             return DD::ERR_INVALIDRECT;
+        }
+        if let (Some((w, h)), Some(r)) = (src_size, &srect) {
+            if !inside(r, w, h) {
+                return DD::ERR_INVALIDRECT;
+            }
         }
     }
     if dst.borrow().locked || src_s.as_ref().is_some_and(|s| s.borrow().locked) {
@@ -1246,6 +1254,11 @@ pub fn blt(
     };
     let pieces = clip.unwrap_or_else(|| vec![drect]);
     for piece in pieces {
+        // Wine: dlls/ddraw/surface.c ddraw_surface_blt_clipped (each piece through
+        // ddraw_surface_blt, the first failure ends the Blt).
+        if clipped && !inside(&piece, dw, dh) {
+            return DD::ERR_INVALIDRECT;
+        }
         if flags & DDBLT_COLORFILL != 0 {
             fill_rect(ctx, &dst, piece, fill);
             continue;
@@ -1275,6 +1288,9 @@ pub fn blt(
                 .bottom
                 .saturating_sub((span(piece.bottom, drect.bottom) * sy) as i32),
         };
+        if clipped && src_size.is_some_and(|(w, h)| !inside(&sub, w, h)) {
+            return DD::ERR_INVALIDRECT;
+        }
         if let Err(e) = stretch(ctx, s, sub, &dst, piece, src_key, dst_key, ddfx) {
             return e;
         }
@@ -1562,18 +1578,22 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
     if target != 0 {
         // An override swaps the front buffer's pixels with that surface's only (Wine: the
         // src_impl branch, one ddraw_texture_rename_to each way).
+        // The memory's owner goes with it (issue 0924: a program's DDSD_LPSURFACE memory
+        // moved to a surface that would free it).
         if let (Some(front), Some(other)) = (chain.first(), chain.get(stop)) {
-            let (a, b) = (front.borrow().pixels, other.borrow().pixels);
-            front.borrow_mut().pixels = b;
-            other.borrow_mut().pixels = a;
+            let a = FlipMemory::of(&front.borrow());
+            let b = FlipMemory::of(&other.borrow());
+            b.put(&mut front.borrow_mut());
+            a.put(&mut other.borrow_mut());
         }
     } else {
         // Rotate the pixels: front <- chain[1] <- ... <- chain[stop] <- old front (Wine's
         // ddraw_texture_rename_to walk around the ring).
         let ring = chain.get(..=stop).unwrap_or(&chain);
-        let pixels: Vec<Option<u32>> = ring.iter().map(|c| c.borrow().pixels).collect();
-        for (c, p) in ring.iter().zip(pixels.iter().cycle().skip(1)) {
-            c.borrow_mut().pixels = *p;
+        // Each memory block moves with whether it is the program's (issue 0924).
+        let memory: Vec<FlipMemory> = ring.iter().map(|c| FlipMemory::of(&c.borrow())).collect();
+        for (c, m) in ring.iter().zip(memory.iter().cycle().skip(1)) {
+            m.put(&mut c.borrow_mut());
         }
     }
     s.borrow_mut().present(&mut ctx.memory);
@@ -1738,4 +1758,33 @@ pub fn set_gamma_ramp(ctx: &mut Context, this: u32, ramp: u32) -> DD {
     );
     s.borrow_mut().gamma = Some(words);
     DD::OK
+}
+
+/// What a flip moves between surfaces with their pixels: the memory block, whether it is the
+/// program's (issue 0924), and the pitch and lpSurface that describe it, so GetSurfaceDesc
+/// after a flip reports the memory the surface now has.
+#[derive(Clone, Copy)]
+struct FlipMemory {
+    pixels: Option<u32>,
+    user_memory: bool,
+    pitch: u32,
+    lp_surface: u32,
+}
+
+impl FlipMemory {
+    fn of(s: &crate::ddraw::Surface) -> Self {
+        Self {
+            pixels: s.pixels,
+            user_memory: s.user_memory,
+            pitch: s.desc.lPitch_dwLinearSize,
+            lp_surface: s.desc.lpSurface,
+        }
+    }
+
+    fn put(&self, s: &mut crate::ddraw::Surface) {
+        s.pixels = self.pixels;
+        s.user_memory = self.user_memory;
+        s.desc.lPitch_dwLinearSize = self.pitch;
+        s.desc.lpSurface = self.lp_surface;
+    }
 }

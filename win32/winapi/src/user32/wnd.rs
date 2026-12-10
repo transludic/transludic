@@ -287,6 +287,34 @@ pub fn class_windows() -> bool {
 }
 
 /// RegisterClassA/W's WNDCLASS (10 dwords at `p`) as a WNDCLASSEX (register_class_ex).
+/// The class's menu name kept as RegisterClass found it: an ordinal as is, a string copied (in
+/// the class's character set) to memory of its own, so a program freeing or reusing its buffer
+/// doesn't change it. Wine: dlls/user32/class.c CLASS_SetMenuNameA/W (a heap copy). An
+/// unreadable name is kept as no menu.
+fn copy_menu_name(ctx: &mut Context, name: u32, wide: bool) -> u32 {
+    if name < 0x1_0000 {
+        return name;
+    }
+    let Some(text) = super::guest_text(ctx, name, !wide) else {
+        return 0;
+    };
+    let mut bytes: Vec<u8> = if wide {
+        text.iter().flat_map(|c| c.to_le_bytes()).collect()
+    } else {
+        text.iter().map(|&c| crate::kernel32::unicode_to_cp1252(c).unwrap_or(b'?')).collect()
+    };
+    bytes.extend_from_slice(if wide { &[0, 0] } else { &[0] });
+    let Ok(len) = u32::try_from(bytes.len()) else { return 0 };
+    // (A full heap: no menu name, as an unreadable one.)
+    let Some(copy) = crate::kernel32::lock().process_heap.try_alloc(&mut ctx.memory, len) else {
+        return 0;
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, copy, &bytes) {
+        return 0;
+    }
+    copy
+}
+
 pub fn register_class(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     let fields: [u32; 10] = ctx.memory.read(p);
     let ex = crate::kernel32::lock()
@@ -357,6 +385,7 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     let Some(atom) = user_atom(&spelled) else {
         return 0;
     };
+    let menu_name = copy_menu_name(ctx, r(36), wide);
     let mut ws = state().windows.borrow_mut();
     let class = ClassInfo {
         name,
@@ -369,7 +398,7 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
         hicon: r(24),
         hcursor: r(28),
         hbr_background: r(32),
-        menu_name: r(36),
+        menu_name,
         hicon_sm: r(44),
         // (Wine only warns past 40 bytes, dlls/win32u/class.c; bounded here all the same.)
         extra: vec![0; class_extra_len(r(12))],
@@ -507,10 +536,10 @@ pub fn create_window_ex(
 ) -> Option<HWND> {
     let key = class_key(ctx, class, wide);
     let atom = find_class(ctx, &key)?;
-    let (wndproc, wnd_extra, unicode) = {
+    let (wndproc, wnd_extra, unicode, class_menu) = {
         let ws = state().windows.borrow();
         let c = ws.classes.iter().find(|c| c.atom == atom).unwrap();
-        (c.wndproc, window_extra_len(c.wnd_extra), c.unicode)
+        (c.wndproc, window_extra_len(c.wnd_extra), c.unicode, c.menu_name)
     };
     // (A class whose procedure is the builtin DefDlgProc: the window takes the CreateWindowEx
     // call's kind, as Wine's builtin winproc gives a window of either kind.)
@@ -519,6 +548,25 @@ pub fn create_window_ex(
         Some(_) => (super::dialog::def_dlg_proc_addr(ctx, wide), wide),
         None => (wndproc, unicode),
     };
+    // The window's menu: a window that isn't a child (WS_POPUP | WS_CHILD counts as not one)
+    // without hMenu gets its class's menu; a child's hMenu is its id. Wine: dlls/user32/win.c
+    // WIN_CreateWindowEx (LoadMenuW of lpszMenuName) and dlls/win32u/window.c
+    // NtUserCreateWindowEx (set_window_menu, which fails the creation for a handle that isn't a
+    // menu; GWLP_ID for a child).
+    let has_menu = style & (WS_CHILD | WS_POPUP) != WS_CHILD;
+    let menu = if has_menu && menu == 0 && class_menu != 0 {
+        if unicode {
+            super::LoadMenuW(ctx, hinstance, class_menu)
+        } else {
+            super::LoadMenuA(ctx, hinstance, class_menu)
+        }
+    } else {
+        menu
+    };
+    if has_menu && menu != 0 && !super::menu::is_menu(menu) {
+        crate::kernel32::set_last_error(1401); // ERROR_INVALID_MENU_HANDLE
+        return Some(HWND::null());
+    }
     let title = if name == 0 {
         String::new()
     } else {
@@ -545,7 +593,7 @@ pub fn create_window_ex(
                 style,
                 ex_style,
                 parent,
-                id: if top_level { 0 } else { menu },
+                id: menu,
                 hinstance,
                 userdata: 0,
                 extra: vec![0; wnd_extra],
@@ -597,6 +645,11 @@ pub fn create_window_ex(
     if !ok {
         log::warn!("CreateWindowEx: creation refused by the window procedure");
         state().windows.borrow_mut().windows.remove(&hwnd);
+        // The window's menu goes with it (Wine: the failed creation's NtUserDestroyWindow,
+        // destroy_window's NtUserDestroyMenu).
+        if has_menu && menu != 0 {
+            super::DestroyMenu(ctx, menu);
+        }
         super::dialog::forget(hwnd);
         host_window_gone(ctx, hwnd);
         return Some(HWND::null());
@@ -631,6 +684,15 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     }
     send_message(ctx, hwnd, WM_DESTROY, 0, 0);
     send_message(ctx, hwnd, WM_NCDESTROY, 0, 0);
+    // A window that isn't a child destroys its menu (Wine: dlls/win32u/window.c destroy_window,
+    // NtUserDestroyMenu of a top-level window's menu).
+    let menu = with_window(hWnd, |w| (w.style & (WS_CHILD | WS_POPUP) != WS_CHILD).then_some(w.id))
+        .flatten()
+        .filter(|&m| m != 0 && super::menu::is_menu(m));
+    if let Some(m) = menu {
+        super::DestroyMenu(ctx, m);
+    }
+    super::menu::set_host_menu(hwnd, 0);
     let mut ws = state().windows.borrow_mut();
     ws.windows.remove(&hwnd);
     ws.props.retain(|(h, _), _| *h != hwnd);
@@ -657,7 +719,7 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     true
 }
 
-fn with_window<R>(hwnd: HWND, f: impl FnOnce(&mut WndInfo) -> R) -> Option<R> {
+pub(crate) fn with_window<R>(hwnd: HWND, f: impl FnOnce(&mut WndInfo) -> R) -> Option<R> {
     state()
         .windows
         .borrow_mut()
@@ -1056,11 +1118,6 @@ pub fn ClipCursor(_ctx: &mut Context, _lpRect: u32) -> bool {
     true
 }
 
-#[win32_derive::dllexport]
-pub fn GetMenu(_ctx: &mut Context, _hWnd: HWND) -> u32 {
-    0
-}
-
 /// Wine: dlls/user32/message.c RegisterWindowMessageW (win32u NtUserRegisterWindowMessage).
 #[win32_derive::dllexport]
 pub fn RegisterWindowMessageW(ctx: &mut Context, lpString: Ptr<u16>) -> u32 {
@@ -1447,6 +1504,12 @@ pub fn FindWindowExW(
         lpszWindow,
         true,
     )
+}
+
+/// Whether `hwnd` is a dialog: Wine's DIALOG_get_info(hwnd, FALSE) finds its DIALOGINFO,
+/// which create_dialog and DefDlgProc make (dialog::has_info).
+pub(crate) fn is_dialog(_ctx: &mut Context, hwnd: u32) -> bool {
+    super::dialog::has_info(hwnd)
 }
 
 /// A modeless dialog (CreateDialogParam) without its template's controls: a hidden "#32770"
