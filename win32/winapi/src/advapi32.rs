@@ -721,7 +721,7 @@ fn query_value(
         let unterminated = last.is_some_and(|l| l.iter().any(|&b| b != 0));
         if unterminated && data.len().saturating_add(unit) <= room {
             let end = lpData.wrapping_add(data.len() as u32);
-            crate::guest::write_bytes(&mut ctx.memory, end, &[0u8, 0][..unit]);
+            crate::guest::write_bytes(&mut ctx.memory, end, if wide { &[0u8, 0] } else { &[0u8] });
         }
     }
     0
@@ -769,8 +769,8 @@ pub fn RegSetValueExW(
                 b.get(1).copied()?,
             ]))
         };
-        let n = count / 2;
-        if n != 0 && at(n - 1).is_some_and(|u| u != 0) && at(n) == Some(0) {
+        let n = count >> 1;
+        if n != 0 && at(n.wrapping_sub(1)).is_some_and(|u| u != 0) && at(n) == Some(0) {
             count = count.saturating_add(2);
         }
     }
@@ -1019,7 +1019,7 @@ pub fn RegSetValueExA(
             crate::guest::bytes(&ctx.memory, lpData.wrapping_add(i), 1)
                 .and_then(|b| b.first().copied())
         };
-        if at(count - 1).is_some_and(|b| b != 0) && at(count) == Some(0) {
+        if at(count.wrapping_sub(1)).is_some_and(|b| b != 0) && at(count) == Some(0) {
             count = count.saturating_add(1);
         }
     }
