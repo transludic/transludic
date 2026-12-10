@@ -140,10 +140,6 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/gdi32/palette.rs (when present) | `TABLE_8`, `CreateHalftonePalette`, `AnimatePalette`, `GetNearestPaletteIndex` (port; comes with wing-fixes) | dlls/win32u/dib.c |
 | win32/winapi/src/gdi32/stretch_wine.rs (when present) | (port; comes with wing-fixes) | dlls/gdi32/dc.c, dlls/win32u/bitblt.c, dlls/win32u/dibdrv/bitblt.c, dlls/win32u/dibdrv/primitives.c |
 | win32/winapi/src/kernel32/file.rs (when present) | `fixup_mask`, `is_wildcard`, `match_filename_part`, `dos_match` (port; comes with reviewfix-fixes) | dlls/kernelbase/file.c, dlls/ntdll/unix/file.c |
-| win32/winapi/src/kernel32/nls_jamo.bin (when present) | (data; comes with k32cov2-fixes) | nls/sortdefault.nls |
-| win32/winapi/src/kernel32/nls_sortexp.bin (when present) | (data; comes with k32cov2-fixes) | nls/sortdefault.nls |
-| win32/winapi/src/kernel32/nls_sortkeys.bin (when present) | (data; comes with k32cov2-fixes) | nls/sortdefault.nls |
-| win32/winapi/src/kernel32/sort.rs (when present) | `compare_string`, `append_*_weights`, `compare_sortkeys` (port; comes with k32cov2-fixes) | dlls/kernelbase/locale.c |
 | win32/winapi/src/msvcrt/cxx_eh.rs (when present) | (port; comes with crtcxx-fixes) | dlls/msvcrt/cpp.c, dlls/msvcrt/cppexcept.h, dlls/msvcrt/except.c, dlls/msvcrt/except_i386.c |
 | win32/winapi/src/msvcrt/locale.rs (when present) | (data; comes with crtcov8-fixes) | dlls/msvcrt/locale.c |
 | win32/winapi/src/msvcrt/msvcr71.rs (when present) | (port; comes with crtcov7-fixes) | dlls/msvcrt/except.c, dlls/msvcrt/locale.c, dlls/msvcrt/math.c, dlls/msvcrt/thread.c |
