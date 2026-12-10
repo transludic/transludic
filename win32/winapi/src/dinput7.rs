@@ -148,6 +148,7 @@ pub mod IDirectInput7 {
     }
 
     /// ULONG ()
+    // Wine: dlls/dinput/dinput.c dinput7_AddRef
     #[win32_derive::dllexport]
     pub fn AddRef(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectInput7::AddRef");
