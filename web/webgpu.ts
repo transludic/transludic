@@ -925,25 +925,33 @@ export class WebGPUPlayer {
 
   /** Set the pass state last set again (a new pass starts with none). */
   private restore() {
-    const s = this.shadow, pass = this.pass, t = this.targets;
+    const s = this.shadow, pass = this.pass;
     if (s.pipeline && !s.pipeline.__bad && !s.pipeline.__pending) { pass.setPipeline(s.pipeline); this.commands++; }
     this.passGroups = [];
     s.vbs.forEach((v, k) => { if (v) { pass.setVertexBuffer(k, v[0], v[1]); this.used.add(v[0]); this.commands++; } });
     if (s.ib) { pass.setIndexBuffer(s.ib[0], s.ib[1], s.ib[2]); this.used.add(s.ib[0]); this.commands++; }
-    if (s.viewport) {
-      const v = s.viewport;
-      const x = Math.min(v[0]!, t.w), y = Math.min(v[1]!, t.h);
-      pass.setViewport(x, y, Math.min(v[2]!, t.w - x), Math.min(v[3]!, t.h - y), v[4], v[5]);
-      this.commands++;
-    }
-    if (s.scissor) {
-      const c = s.scissor;
-      const x = Math.min(c[0]!, t.w), y = Math.min(c[1]!, t.h);
-      pass.setScissorRect(x, y, Math.min(c[2]!, t.w - x), Math.min(c[3]!, t.h - y));
-      this.commands++;
-    }
+    if (s.viewport) this.setViewport(s.viewport);
+    if (s.scissor) this.setScissor(s.scissor);
     if (s.stencilRef !== undefined) { pass.setStencilReference(s.stencilRef); this.commands++; }
     if (s.blend) { pass.setBlendConstant(s.blend); this.commands++; }
+  }
+
+  /** The program's viewport, clamped to the current target: the shadow may come from a larger
+   * one, and WebGPU refuses a viewport or scissor outside the attachment (the whole command buffer
+   * then fails). */
+  private setViewport(v: number[]) {
+    const t = this.targets;
+    const x = Math.min(v[0]!, t.w), y = Math.min(v[1]!, t.h);
+    this.pass.setViewport(x, y, Math.min(v[2]!, t.w - x), Math.min(v[3]!, t.h - y), v[4], v[5]);
+    this.commands++;
+  }
+
+  /** The program's scissor, clamped to the current target (setViewport). */
+  private setScissor(c: number[]) {
+    const t = this.targets;
+    const x = Math.min(c[0]!, t.w), y = Math.min(c[1]!, t.h);
+    this.pass.setScissorRect(x, y, Math.min(c[2]!, t.w - x), Math.min(c[3]!, t.h - y));
+    this.commands++;
   }
 
   private endPass() {
@@ -1021,7 +1029,8 @@ export class WebGPUPlayer {
     this.endPass();
     this.flushWrites();
     if (this.auxCount) {
-      this.queue.writeBuffer(this.aux, 0, this.auxData, 0, this.auxCount * 4);
+      // (Offset and size of a typed array are in its elements, floats here: issue 953.)
+      this.queue.writeBuffer(this.aux, 0, this.auxData, 0, this.auxCount);
       this.commands++;
       this.auxCount = 0;
     }
@@ -1094,20 +1103,18 @@ export class WebGPUPlayer {
     pass.setPipeline(pl);
     pass.setBindGroup(0, pl.__group);
     pass.setViewport(0, 0, t.w, t.h, 0, 1);
-    pass.setScissorRect(x, y, w, h);
+    this.setScissor([x, y, w, h]);
     if (flags & 4) pass.setStencilReference(s);
     pass.draw(3, 1, 0, k);
-    this.commands += 6;
+    this.commands += 5;
     // Back to the program's state.
     const sh = this.shadow;
     if (sh.pipeline && !sh.pipeline.__bad && !sh.pipeline.__pending) { pass.setPipeline(sh.pipeline); this.commands++; }
     // Its group 0 replaced the program's: they go back at the next draw.
     this.passGroups = [];
-    const v = sh.viewport ?? [0, 0, t.w, t.h, 0, 1];
-    pass.setViewport(v[0], v[1], v[2], v[3], v[4], v[5]);
-    const c = sh.scissor ?? [0, 0, t.w, t.h];
-    pass.setScissorRect(c[0], c[1], c[2], c[3]);
-    this.commands += 2;
+    // Clamped as restore() does (issue 959): the shadow may be a larger target's.
+    this.setViewport(sh.viewport ?? [0, 0, t.w, t.h, 0, 1]);
+    this.setScissor(sh.scissor ?? [0, 0, t.w, t.h]);
     if (flags & 4 && sh.stencilRef !== undefined) { pass.setStencilReference(sh.stencilRef); this.commands++; }
   }
 
