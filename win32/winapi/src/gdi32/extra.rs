@@ -52,6 +52,7 @@ pub(crate) fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
         usize::try_from(size.max(4)).unwrap_or(usize::MAX),
         0,
     ) {
+        kernel32::lock().process_heap.free(&mut ctx.memory, pixels);
         kernel32::set_last_error(8);
         return HBITMAP::null();
     }
