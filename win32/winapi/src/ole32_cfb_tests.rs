@@ -209,3 +209,44 @@ fn microsoft_written_file_round_trips() {
         );
     }
 }
+
+/// A one-stream file (4 bytes, so in the mini stream) and the offset of its root entry.
+fn tiny_file() -> (Vec<u8>, usize) {
+    let mut c = Compound::new();
+    let mut s = Entry::new(w("t"), Kind::Stream);
+    s.data = b"tiny".to_vec();
+    c.add(0, s);
+    let b = c.serialize();
+    let root = 512 * (1 + u32_at(&b, 0x30).unwrap() as usize);
+    (b, root)
+}
+
+fn tiny_data(c: &Compound) -> Vec<u8> {
+    let i = c.find(0, &w("t")).unwrap();
+    c.get(i).unwrap().data.clone()
+}
+
+#[test]
+fn v3_root_size_high_dword_is_ignored() {
+    // [MS-CFB] 2.6.3: in a version 3 file the size's high 32 bits may be garbage, the root
+    // entry's included.
+    let (mut b, root) = tiny_file();
+    assert_eq!(u16_at(&b, 0x1a), Some(3));
+    b[root + 0x7c..root + 0x80].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    let c = parse(&b).expect("parses");
+    assert_eq!(tiny_data(&c), b"tiny");
+}
+
+#[test]
+fn root_size_not_a_multiple_of_64() {
+    // The mini stream is the root entry's stream, of the root's size: a size that ends inside
+    // the last mini sector still holds the streams within it.
+    let (mut b, root) = tiny_file();
+    assert_eq!(u32_at(&b, root + 0x78), Some(64));
+    b[root + 0x78..root + 0x7c].copy_from_slice(&4u32.to_le_bytes());
+    let c = parse(&b).expect("parses");
+    assert_eq!(tiny_data(&c), b"tiny");
+    // Short of the stream's own bytes: corrupt.
+    b[root + 0x78..root + 0x7c].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(parse(&b).unwrap_err(), Bad::Corrupt);
+}
