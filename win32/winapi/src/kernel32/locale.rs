@@ -40,14 +40,17 @@ fn by_lcid_exact(lcid: u32) -> Option<&'static Locale> {
 
 /// The locale an LCID names.
 // provenance: wine-informed dlls/kernelbase/locale.c NlsValidateLocale
-// Wine: dlls/kernelbase/locale.c NlsValidateLocale: LOCALE_NEUTRAL, LOCALE_USER_DEFAULT and
-// LOCALE_SYSTEM_DEFAULT are the user's/system's locale; a neutral language (SUBLANG_NEUTRAL) is
+// Wine: dlls/kernelbase/locale.c NlsValidateLocale: LOCALE_NEUTRAL, LOCALE_USER_DEFAULT,
+// LOCALE_SYSTEM_DEFAULT and LOCALE_CUSTOM_DEFAULT/UNSPECIFIED/UI_DEFAULT are the user's/system's
+// (UI) locale; a neutral language (SUBLANG_NEUTRAL) is
 // its default sublanguage's locale (recorded: GetLocaleInfo of 0x07 is de-DE's, of 0x09
 // en-US's); an LCID Wine doesn't know fails. Locales Wine knows but kernel32 doesn't carry fail
 // too, with a faked mark.
 pub fn by_lcid(lcid: u32) -> Option<&'static Locale> {
     let lcid = match lcid {
-        0 | 0x400 | 0x800 => LCID_DEFAULT,
+        // LOCALE_NEUTRAL, USER_DEFAULT, SYSTEM_DEFAULT, CUSTOM_DEFAULT, CUSTOM_UNSPECIFIED and
+        // CUSTOM_UI_DEFAULT: the one user/system/UI locale here (issue 1131).
+        0 | 0x400 | 0x800 | 0xc00 | 0x1000 | 0x1400 => LCID_DEFAULT,
         l => l,
     };
     if let Some(l) = by_lcid_exact(lcid) {

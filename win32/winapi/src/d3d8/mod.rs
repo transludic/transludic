@@ -38,6 +38,8 @@
 
 #[cfg(test)]
 mod edge_tests;
+#[cfg(test)]
+mod edge_tests_gdi_window;
 mod ifaces;
 pub mod translate;
 
