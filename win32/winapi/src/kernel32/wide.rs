@@ -563,8 +563,16 @@ pub fn GetFileInformationByHandle(
     info.fill(0);
     let mut put =
         |offset: usize, value: u32| info[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    // Wine: a regular file is FILE_ATTRIBUTE_ARCHIVE (tools/wineprobe/kernel32_k32cov.c).
-    put(0, FILE_ATTRIBUTE_ARCHIVE); // dwFileAttributes; then three FILETIMEs
+    // Wine: a regular file is FILE_ATTRIBUTE_ARCHIVE (tools/wineprobe/kernel32_k32cov.c); a
+    // directory (opened with FILE_FLAG_BACKUP_SEMANTICS) FILE_ATTRIBUTE_DIRECTORY, size 0
+    // (kernel32 tests file.c test_CreateFileA 1436-1442).
+    let dir = super::file::handle_path(hFile.to_raw()).is_some_and(|p| host::fs::is_dir(&p));
+    let (attrs, len) = if dir {
+        (FILE_ATTRIBUTE_DIRECTORY, 0)
+    } else {
+        (FILE_ATTRIBUTE_ARCHIVE, len)
+    };
+    put(0, attrs); // dwFileAttributes; then three FILETIMEs
     put(32, (len >> 32) as u32); // nFileSizeHigh (after dwVolumeSerialNumber)
     put(36, len as u32);
     put(40, 1); // nNumberOfLinks

@@ -786,3 +786,115 @@ fn copying_from_an_overlay_directory_is_refused() {
         },
     );
 }
+
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+fn open_flags(
+    ctx: &mut runtime::Context,
+    name: &str,
+    access: u32,
+    disp: CreationDisposition,
+    flags: u32,
+) -> crate::HANDLE {
+    put_a(ctx, 0x2000, format!("{name}\0").as_bytes());
+    CreateFileA(
+        ctx,
+        Ptr::new(0x2000),
+        access,
+        3,
+        Ptr::new(0),
+        Ok(disp),
+        flags,
+        0,
+    )
+}
+
+// provenance: clean (expected values: Wine's kernel32 tests file.c test_CreateFile, the
+// directory loop 4572-4601, Windows' results: a directory opened without
+// FILE_FLAG_BACKUP_SEMANTICS is ERROR_ACCESS_DENIED for dispositions 1-5, GENERIC_READ with
+// TRUNCATE_EXISTING ERROR_INVALID_PARAMETER; Wine is todo_wine for CREATE_NEW)
+/// Issues 1275 and 1276: a real directory, and one only the overlay has, never open as a file
+/// without FILE_FLAG_BACKUP_SEMANTICS: CREATE_NEW too is ERROR_ACCESS_DENIED, never
+/// ERROR_FILE_EXISTS; the directories stay as they were.
+#[test]
+fn directories_never_open_as_files() {
+    in_own_process(
+        concat!(module_path!(), "::directories_never_open_as_files"),
+        || {
+            let root = tree("dirfile", &[], &[("Dir/x.sav", b"x")]);
+            std::fs::create_dir(root.join("Save/Real")).unwrap();
+            std::fs::write(root.join("Save/Real/y.sav"), b"y").unwrap();
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            for name in ["Save\\Real", "Save\\Dir"] {
+                // CREATE_NEW 1 .. TRUNCATE_EXISTING 5
+                for i in 1..=5u32 {
+                    for access in [0x8000_0000, GENERIC_WRITE] {
+                        let want = if access == 0x8000_0000 && i == 5 {
+                            87
+                        } else {
+                            5
+                        };
+                        let Ok(disp) = CreationDisposition::try_from(i) else {
+                            panic!("disposition {i}");
+                        };
+                        set_last_error(0xdeadbeef);
+                        let h = open_flags(&mut ctx, name, access, disp, 0);
+                        assert!(h.is_invalid(), "{name} {i} {access:#x}");
+                        assert_eq!(last_error(), want, "{name} {i} {access:#x}");
+                    }
+                }
+            }
+            assert!(root.join("Save/Real").is_dir());
+            assert_eq!(guest_bytes("Save\\Real\\y.sav").unwrap(), b"y");
+            assert!(!root.join("Save/Dir").exists());
+            assert_eq!(guest_bytes("Save\\Dir\\x.sav").unwrap(), b"x");
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine's kernel32 tests file.c test_CreateFileA 1423-1445,
+// a directory opened GENERIC_READ, OPEN_EXISTING with FILE_FLAG_BACKUP_SEMANTICS: a handle, last
+// error 0, FILE_ATTRIBUTE_DIRECTORY from GetFileInformationByHandle; test_CreateFileW 1706-1710,
+// GENERIC_READ|GENERIC_WRITE, OPEN_ALWAYS of an existing directory with the flag opens it)
+/// Issue 1275: with FILE_FLAG_BACKUP_SEMANTICS a directory opens, a real one and one only the
+/// overlay has alike, and opening it makes nothing in the real tree (no copy-up).
+#[test]
+fn backup_semantics_opens_directories() {
+    in_own_process(
+        concat!(module_path!(), "::backup_semantics_opens_directories"),
+        || {
+            let root = tree("dirhandle", &[], &[("Dir/x.sav", b"x")]);
+            std::fs::create_dir(root.join("Save/Real")).unwrap();
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            for name in ["Save\\Real", "Save\\Dir"] {
+                set_last_error(0xdeadbeef);
+                let h = open_flags(
+                    &mut ctx,
+                    name,
+                    0x8000_0000,
+                    CreationDisposition::OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                );
+                assert!(!h.is_invalid(), "{name}: {}", last_error());
+                assert_eq!(last_error(), 0, "{name}");
+                assert!(GetFileInformationByHandle(&mut ctx, h, Ptr::new(0x3000)));
+                assert_ne!(ctx.memory.read::<u32>(0x3000) & 0x10, 0, "{name}"); // DIRECTORY
+                assert!(CloseHandle(&mut ctx, h));
+                let h = open_flags(
+                    &mut ctx,
+                    name,
+                    GENERIC_RW,
+                    CreationDisposition::OPEN_ALWAYS,
+                    0x80 | FILE_FLAG_BACKUP_SEMANTICS,
+                );
+                assert!(!h.is_invalid(), "{name}: {}", last_error());
+                assert!(CloseHandle(&mut ctx, h));
+            }
+            assert!(root.join("Save/Real").is_dir());
+            assert!(!root.join("Save/Dir").exists());
+            assert_eq!(guest_bytes("Save\\Dir\\x.sav").unwrap(), b"x");
+        },
+    );
+}
