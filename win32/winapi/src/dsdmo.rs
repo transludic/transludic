@@ -406,10 +406,11 @@ fn vtable(ctx: &mut Context, vt: &mut u32, methods: &[&str]) -> u32 {
     if *vt == 0 {
         let addr = crate::kernel32::lock()
             .process_heap
-            .alloc(&mut ctx.memory, 4 * methods.len() as u32);
+            .alloc(&mut ctx.memory, (methods.len() as u32).saturating_mul(4));
         for (i, name) in methods.iter().enumerate() {
             let m = crate::kernel32::lookup_export(DLL, name).unwrap_or(0);
-            ctx.memory.write::<u32>(addr + 4 * i as u32, m);
+            ctx.memory
+                .write::<u32>(addr.wrapping_add((i as u32).wrapping_mul(4)), m);
         }
         *vt = addr;
     }
@@ -461,11 +462,11 @@ fn new_obj(ctx: &mut Context, class: usize, from: Option<&Obj>) -> Result<[u32; 
     else {
         return Err(E_OUTOFMEMORY);
     };
-    let ifaces = [base, base + 4, base + 8];
+    let ifaces = [base, base.wrapping_add(4), base.wrapping_add(8)];
     for (i, t) in ifaces.iter().zip(tables) {
         ctx.memory.write::<u32>(*i, t);
     }
-    let fields = CLASSES[class].fields;
+    let fields = class_at(class).fields;
     objs().push(Obj {
         ifaces,
         class,
@@ -526,15 +527,16 @@ fn query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
             Some(0)
         } else if iid == IID_IMEDIAOBJECTINPLACE {
             Some(1)
-        } else if iid == CLASSES[o.class].iid {
+        } else if iid == class_at(o.class).iid {
             Some(2)
         } else {
             None
         };
-        i.map(|i| {
+        let iface = i.and_then(|i| o.ifaces.get(i).copied());
+        if iface.is_some() {
             o.refs = o.refs.saturating_add(1);
-            o.ifaces[i]
-        })
+        }
+        iface
     })
     .flatten();
     if crate::Ptr::<u32>::new(ppv)
@@ -578,10 +580,13 @@ fn release(ctx: &mut Context, this: u32) -> u32 {
         else {
             return 0;
         };
-        let o = &mut all[at];
+        let Some(o) = all.get_mut(at) else {
+            return 0;
+        };
         o.refs = o.refs.saturating_sub(1);
         if o.refs == 0 {
-            (0, Some(all.swap_remove(at).ifaces[0]))
+            let [base, ..] = all.swap_remove(at).ifaces;
+            (0, Some(base))
         } else {
             (o.refs, None)
         }
@@ -594,11 +599,37 @@ fn release(ctx: &mut Context, this: u32) -> u32 {
     refs
 }
 
+/// CLASSES[i], or the first class for an index past them (never: objects hold valid ones).
+fn class_at(i: usize) -> &'static Class {
+    let [first, ..] = &CLASSES;
+    CLASSES.get(i).unwrap_or(first)
+}
+
+/// The little-endian u16 at `o` in `b`, 0 past its end.
+fn u16_at(b: &[u8], o: usize) -> u16 {
+    b.get(o..o.wrapping_add(2))
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map_or(0, u16::from_le_bytes)
+}
+
+/// The little-endian u32 at `o` in `b`, 0 past its end.
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    b.get(o..o.wrapping_add(4))
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// Stores `v` little-endian at `o` in `b` (nothing past its end).
+fn put_u32(b: &mut [u8], o: usize, v: u32) {
+    for (d, s) in b.iter_mut().skip(o).zip(v.to_le_bytes()) {
+        *d = s;
+    }
+}
+
 /// A guest DMO_MEDIA_TYPE's 72 bytes and its format block, if they're readable.
 fn read_media_type(ctx: &Context, at: u32) -> Option<Vec<u8>> {
     let head = crate::Ptr::<[u8; DMT_SIZE]>::new(at).read(&ctx.memory)?;
-    let word = |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]);
-    let (cb, pb) = (word(64), word(68));
+    let (cb, pb) = (u32_at(&head, 64), u32_at(&head, 68));
     let mut v = head.to_vec();
     if cb >= 16 {
         let format = crate::guest::bytes(&ctx.memory, pb, cb.min(0x1000) as usize)?;
@@ -611,7 +642,10 @@ fn read_media_type(ctx: &Context, at: u32) -> Option<Vec<u8>> {
 /// subtype, a WAVEFORMATEX of 8- or 16-bit PCM or 32-bit float, mono or stereo (dsdmo.c
 /// test_media_types; Waves reverb not 8-bit, documented).
 fn accepts(class: usize, mt: &[u8]) -> bool {
-    let g = |o: usize| <[u8; 16]>::try_from(&mt[o..o + 16]).ok();
+    let g = |o: usize| {
+        mt.get(o..o.wrapping_add(16))
+            .and_then(|b| <[u8; 16]>::try_from(b).ok())
+    };
     if g(0) != Some(MEDIATYPE_AUDIO)
         || !matches!(g(16), Some(MEDIASUBTYPE_PCM | MEDIASUBTYPE_IEEE_FLOAT))
         || g(44) != Some(FORMAT_WAVEFORMATEX)
@@ -619,26 +653,20 @@ fn accepts(class: usize, mt: &[u8]) -> bool {
     {
         return false;
     }
-    let w = &mt[DMT_SIZE..];
-    let half = |o: usize| u16::from_le_bytes([w[o], w[o + 1]]);
-    let (tag, channels, rate, bits) = (
-        half(0),
-        half(2),
-        u32::from_le_bytes([w[4], w[5], w[6], w[7]]),
-        half(14),
-    );
+    let w = mt.get(DMT_SIZE..).unwrap_or(&[]);
+    let (tag, channels, rate, bits) = (u16_at(w, 0), u16_at(w, 2), u32_at(w, 4), u16_at(w, 14));
     let sample = matches!((tag, bits), (1, 16) | (3, 32))
-        || (tag == 1 && bits == 8 && CLASSES[class].eight_bit);
+        || (tag == 1 && bits == 8 && class_at(class).eight_bit);
     sample && (1..=2).contains(&channels) && rate != 0
 }
 
 /// The fields of a format that must agree between input and output: tag, channels, rate and
 /// bits per sample.
 fn same_format(a: &[u8], b: &[u8]) -> bool {
-    let key = |m: &[u8]| {
-        let w = &m[DMT_SIZE..];
-        [&w[0..8], &w[14..16]].concat()
-    };
+    fn key(m: &[u8]) -> (Option<&[u8]>, Option<&[u8]>) {
+        let w = m.get(DMT_SIZE..).unwrap_or(&[]);
+        (w.get(0..8), w.get(14..16))
+    }
     key(a) == key(b)
 }
 
@@ -709,7 +737,7 @@ fn current_type(ctx: &mut Context, this: u32, output: bool, stream: u32, pmt: u3
     let Some(t) = t else {
         return DMO_E_TYPE_NOT_SET;
     };
-    let format = &t[DMT_SIZE..];
+    let (head, format) = t.split_at_checked(DMT_SIZE).unwrap_or((&[], &[]));
     let pb = if format.is_empty() {
         0
     } else {
@@ -718,13 +746,15 @@ fn current_type(ctx: &mut Context, this: u32, output: bool, stream: u32, pmt: u3
             return E_OUTOFMEMORY;
         }
         if let Some(dst) = crate::guest::bytes_mut(&mut ctx.memory, pb, format.len()) {
-            dst.copy_from_slice(format);
+            for (d, s) in dst.iter_mut().zip(format) {
+                *d = *s;
+            }
         }
         pb
     };
-    let mut head: [u8; DMT_SIZE] = t[..DMT_SIZE].try_into().unwrap_or([0; DMT_SIZE]);
-    head[60..64].copy_from_slice(&0u32.to_le_bytes()); // pUnk: not kept
-    head[68..72].copy_from_slice(&pb.to_le_bytes());
+    let mut head: [u8; DMT_SIZE] = head.try_into().unwrap_or([0; DMT_SIZE]);
+    put_u32(&mut head, 60, 0); // pUnk: not kept
+    put_u32(&mut head, 68, pb);
     if crate::Ptr::<[u8; DMT_SIZE]>::new(pmt)
         .write(&mut ctx.memory, head)
         .is_none()
@@ -748,12 +778,13 @@ fn not_provided(method: &str) -> u32 {
 /// Set/GetAllParameters: the class's whole parameter structure, validated against the ranges
 /// on the way in (E_INVALIDARG: Windows, where dsdmo.c marks Wine todo_wine).
 fn set_params(ctx: &mut Context, this: u32, p: u32) -> u32 {
-    let Some(fields) = with(this, |o| CLASSES[o.class].fields) else {
+    let Some(fields) = with(this, |o| class_at(o.class).fields) else {
         return E_POINTER;
     };
     let mut v = Vec::with_capacity(fields.len());
     for (i, f) in fields.iter().enumerate() {
-        let Some(bits) = crate::Ptr::<u32>::new(p.wrapping_add(4 * i as u32)).read(&ctx.memory)
+        let Some(bits) =
+            crate::Ptr::<u32>::new(p.wrapping_add((i as u32).wrapping_mul(4))).read(&ctx.memory)
         else {
             return E_POINTER;
         };
@@ -774,7 +805,7 @@ fn get_params(ctx: &mut Context, this: u32, p: u32) -> u32 {
         return E_POINTER;
     }
     for (i, bits) in params.iter().enumerate() {
-        if crate::Ptr::<u32>::new(p.wrapping_add(4 * i as u32))
+        if crate::Ptr::<u32>::new(p.wrapping_add((i as u32).wrapping_mul(4)))
             .write(&mut ctx.memory, *bits)
             .is_none()
         {
