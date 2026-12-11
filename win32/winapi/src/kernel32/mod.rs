@@ -32,7 +32,7 @@ pub(crate) mod ms_sort_table;
 pub(crate) mod ms_sort;
 mod nls;
 pub mod osversion;
-mod pipe;
+pub(crate) mod pipe;
 mod process;
 mod resource;
 mod seh;
