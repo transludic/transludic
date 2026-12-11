@@ -137,11 +137,17 @@ fn ensure_std(ctx: &mut Context) {
     iob(ctx);
 }
 
-fn new_fd(target: Target, text: bool, append: bool) -> i32 {
+/// A descriptor for `target`: the lowest free one (Wine: dlls/msvcrt/file.c msvcrt_alloc_fd,
+/// fdstart), 0-2 included once closed; the standard ones are set up first.
+fn new_fd(ctx: &mut Context, target: Target, text: bool, append: bool) -> i32 {
+    ensure_std(ctx);
+    let handle = target_handle(&target);
     let mut st = state();
-    let fd = (3..)
-        .find(|&i| st.fds.get(i).is_none_or(|f| f.is_none()))
-        .unwrap();
+    let fd = st
+        .fds
+        .iter()
+        .position(|f| f.is_none())
+        .unwrap_or(st.fds.len());
     st.fds_set(
         fd as i32,
         Fd {
@@ -152,14 +158,26 @@ fn new_fd(target: Target, text: bool, append: bool) -> i32 {
             access: 3,
         },
     );
+    drop(st);
+    set_std_handle(ctx, fd as i32, handle);
     fd as i32
 }
 
 /// A free FILE: one of _iob's, else a new one.
+/// A free FILE: the first _iob entry not in use, then the extra ones, then a new one. The search
+/// starts at _iob[0] (issue 1316): fclose(stdout) then fopen gives stdout's entry back, with
+/// descriptor 1 (Microsoft's msvcrt 6.00 and msvcr71 7.10 and Wine: "fopen iob=1 fileno=1",
+/// tools/wineprobe/msvcrt_iob_controlfp).
+// Wine: dlls/msvcrt/file.c msvcrt_alloc_fp (from 0, or from 3 for _MSVCR_VER >= 140).
 fn new_file(ctx: &mut Context) -> u32 {
     let base = iob(ctx);
     let size = file_size(ctx);
-    for i in 3..IOB_ENTRIES {
+    let first = if super::version::msvcr_ver() >= 140 {
+        3
+    } else {
+        0
+    };
+    for i in first..IOB_ENTRIES {
         let f = base + size * i;
         if !in_use(ctx, f) {
             return f;
@@ -328,12 +346,31 @@ fn fd_seek(fd: i32, pos: SeekFrom) -> Result<u64, i32> {
     r.map_err(|_| EINVAL)
 }
 
-fn fd_close(fd: i32) -> bool {
-    let Some(f) = state()
-        .fds
-        .get_mut(fd.max(0) as usize)
-        .and_then(|f| f.take())
-    else {
+/// Point kernel32's standard handle for descriptor 0, 1 or 2 at `handle` (0: none).
+// Wine: dlls/msvcrt/file.c msvcrt_set_fd and msvcrt_free_fd (SetStdHandle for fd < 3).
+fn set_std_handle(ctx: &mut Context, fd: i32, handle: u32) {
+    let which = match fd {
+        0 => -10i32,
+        1 => -11,
+        2 => -12,
+        _ => return,
+    };
+    kernel32::SetStdHandle(ctx, which as u32, handle);
+}
+
+/// The handle kernel32 knows a descriptor's target by (the console's are GetStdHandle's values).
+fn target_handle(target: &Target) -> u32 {
+    match *target {
+        Target::Console(i) => 0xF11E_0001u32.wrapping_add(u32::from(i)),
+        Target::File(h) => h,
+    }
+}
+
+fn fd_close(ctx: &mut Context, fd: i32) -> bool {
+    let Ok(i) = usize::try_from(fd) else {
+        return false;
+    };
+    let Some(f) = state().fds.get_mut(i).and_then(|f| f.take()) else {
         return false;
     };
     // The OS handle goes with the descriptor unless DuplicateHandle made another reference to
@@ -343,6 +380,7 @@ fn fd_close(fd: i32) -> bool {
     {
         kernel32::lock().objects.remove(crate::HANDLE::from_raw(h));
     }
+    set_std_handle(ctx, fd, 0);
     true
 }
 
@@ -466,7 +504,7 @@ fn open(ctx: &mut Context, path: &str, mode: &str) -> Option<(i32, u32)> {
     match opts.open(&host_path) {
         Ok(file) => {
             let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
-            let fd = new_fd(Target::File(h), text, append);
+            let fd = new_fd(ctx, Target::File(h), text, append);
             Some((fd, stream))
         }
         Err(e) => {
@@ -513,10 +551,13 @@ fn reopen(ctx: &mut Context, path: String, mode: String, file: u32) -> u32 {
         return 0;
     }
     // Wine: _wfreopen fcloses the stream first, which leaves a stream not in use alone: its kept
-    // _file may be another stream's descriptor by now (crtcov13 review round 2).
-    let fd = file_fd(ctx, file);
-    if in_use(ctx, file) && fd > 2 {
-        fd_close(fd);
+    // _file may be another stream's descriptor by now (crtcov13 review round 2). A stream in use
+    // has its descriptor closed whatever its number, so the new file takes the lowest free one:
+    // freopen of stdout keeps descriptor 1 (issue 0912; Microsoft's msvcrt 6.00 and msvcr71 7.10
+    // and Wine: tools/wineprobe/msvcrt_retro_minor2).
+    if in_use(ctx, file) {
+        let fd = file_fd(ctx, file);
+        fd_close(ctx, fd);
     }
     super::state().pushback.remove(&file);
     set_flags(ctx, file, 0);
@@ -526,12 +567,15 @@ fn reopen(ctx: &mut Context, path: String, mode: String, file: u32) -> u32 {
     }
 }
 
+// Wine: dlls/msvcrt/file.c freopen (_wfreopen: the stream is closed, its descriptor with it,
+// then opened again on the lowest free descriptor).
 #[win32_derive::dllexport(cdecl)]
 pub fn freopen(ctx: &mut Context, path: u32, mode: u32, file: u32) -> u32 {
     let (path, mode) = (ctx.memory.read_str(path), ctx.memory.read_str(mode));
     reopen(ctx, path, mode, file)
 }
 
+// Wine: dlls/msvcrt/file.c _wfreopen (as freopen).
 #[win32_derive::dllexport(cdecl)]
 pub fn _wfreopen(ctx: &mut Context, path: u32, mode: u32, file: u32) -> u32 {
     let (path, mode) = (read_wide(ctx, path), read_wide(ctx, mode));
@@ -576,7 +620,7 @@ pub fn fclose(ctx: &mut Context, file: u32) -> i32 {
     // _file keeps the closed descriptor (Microsoft natively and Wine 12: "after fclose file=3
     // flag=0", tools/wineprobe/msvcrt_iob_unused); the cleared flags mark the entry free.
     set_flags(ctx, file, 0);
-    if !fd_close(fd) || err { -1 } else { 0 }
+    if !fd_close(ctx, fd) || err { -1 } else { 0 }
 }
 
 #[win32_derive::dllexport(cdecl)]
@@ -645,9 +689,11 @@ pub fn putc(ctx: &mut Context, c: i32, file: u32) -> i32 {
     fputc(ctx, c, file)
 }
 
+// Wine: dlls/msvcrt/file.c fgetc (the next byte of the stream, EOF at its end or on an error).
+// The byte is read into the thread block's own scratch slot, past _wasctime's text (issue 0910).
 #[win32_derive::dllexport(cdecl)]
 pub fn fgetc(ctx: &mut Context, file: u32) -> i32 {
-    let tmp = super::tls(ctx) + super::Tls::SIZE - 4;
+    let tmp = super::tls(ctx).wrapping_add(super::Tls::SCRATCH);
     if file_read(ctx, file, tmp, 1) == 1 {
         ctx.memory.read::<u8>(tmp) as i32
     } else {
@@ -1008,9 +1054,11 @@ pub fn _write(ctx: &mut Context, fd: i32, buf: u32, count: u32) -> i32 {
     }
 }
 
+// Wine: dlls/msvcrt/file.c _close (-1 with EBADF for a descriptor not open, negative ones
+// included; msvcrt_free_fd clears the standard handle of descriptor 0-2).
 #[win32_derive::dllexport(cdecl)]
 pub fn _close(ctx: &mut Context, fd: i32) -> i32 {
-    if fd_close(fd) {
+    if fd_close(ctx, fd) {
         0
     } else {
         set_errno(ctx, EBADF);
@@ -1429,7 +1477,7 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     match opts.open(kernel32::resolve_path(path)) {
         Ok(file) => {
             let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
-            let fd = new_fd(Target::File(h), text, oflag & O_APPEND != 0);
+            let fd = new_fd(ctx, Target::File(h), text, oflag & O_APPEND != 0);
             let access = match oflag & 3 {
                 0 => 1,
                 O_WRONLY => 2,
@@ -1646,7 +1694,7 @@ pub fn _open_osfhandle(ctx: &mut Context, handle: u32, flags: i32) -> i32 {
             return -1;
         }
     };
-    new_fd(target, flags & O_TEXT != 0, flags & O_APPEND != 0)
+    new_fd(ctx, target, flags & O_TEXT != 0, flags & O_APPEND != 0)
 }
 
 /// _filbuf: the next character of an empty stream buffer (EOF at the end). Streams here are
@@ -1664,9 +1712,12 @@ pub fn _flsbuf(ctx: &mut Context, c: i32, file: u32) -> i32 {
     fputc(ctx, c, file)
 }
 
-/// struct _stat (32-bit): st_dev, st_ino, st_mode, st_nlink, st_uid, st_gid, st_rdev, st_size,
-/// st_atime, st_mtime, st_ctime (see stat_info).
-// Wine: dlls/msvcrt/file.c _stat (_stat64 converted): -1 with ENOENT for no such path.
+/// struct _stat: st_dev, st_ino, st_mode, st_nlink, st_uid, st_gid, st_rdev, st_size (32 bits),
+/// st_atime, st_mtime, st_ctime (see stat_info). In a 32-bit program _stat32 (4-byte times, 36
+/// bytes); in a 64-bit one _stat64i32 (8-byte times from offset 24, 48 bytes; issue 1297).
+// Wine: dlls/msvcrt/file.c _stat (_stat64 converted): -1 with ENOENT for no such path;
+// dlls/msvcrt/msvcrt.spec maps _stat to _stat64i32 with -arch=win64 (include/msvcrt/sys/stat.h
+// struct _stat64i32).
 #[win32_derive::dllexport(cdecl)]
 pub fn _stat(ctx: &mut Context, path: u32, buf: u32) -> i32 {
     let name = ctx.memory.read_str(path);
@@ -1674,7 +1725,8 @@ pub fn _stat(ctx: &mut Context, path: u32, buf: u32) -> i32 {
         set_errno(ctx, ENOENT);
         return -1;
     };
-    for i in 0..36u32 {
+    let len: u32 = if ctx.cpu.long_mode() { 48 } else { 36 };
+    for i in 0..len {
         ctx.memory.write::<u8>(buf.wrapping_add(i), 0);
     }
     ctx.memory.write::<u32>(buf, drive);
@@ -1688,31 +1740,43 @@ pub fn _stat(ctx: &mut Context, path: u32, buf: u32) -> i32 {
     0
 }
 
-/// struct _finddata_t (32-bit): attrib, time_create, time_access, time_write, size, name[260].
+/// struct _finddata_t: attrib, time_create, time_access, time_write, size (32 bits), name[260].
+/// In a 32-bit program _finddata32_t (4-byte times: size at 16, name at 20, 280 bytes); in a
+/// 64-bit one _finddata64i32_t (8-byte times from offset 8: size at 32, name at 36, 296 bytes;
+/// issue 1297).
 fn write_find32(ctx: &mut Context, buf: u32, e: &kernel32::FindEntry) {
     crate::faked::faked!(
         "msvcrt",
         "_stat/_findfirst times are 0 (host files carry no times)"
     );
-    for i in 0..280u32 {
+    let (size_at, len) = if ctx.cpu.long_mode() {
+        (32u32, 296u32)
+    } else {
+        (16, 280)
+    };
+    for i in 0..len {
         ctx.memory.write::<u8>(buf.wrapping_add(i), 0);
     }
     ctx.memory
         .write::<u32>(buf, if e.is_dir { 0x10 } else { 0x20 });
     ctx.memory.write::<u32>(
-        buf.wrapping_add(16),
+        buf.wrapping_add(size_at),
         u32::try_from(e.size).unwrap_or(u32::MAX),
     );
+    let name_at = size_at.wrapping_add(4);
     for (i, &c) in e.name.as_bytes().iter().take(259).enumerate() {
         ctx.memory
-            .write::<u8>(buf.wrapping_add(20).wrapping_add(i as u32), c);
+            .write::<u8>(buf.wrapping_add(name_at).wrapping_add(i as u32), c);
     }
 }
 
-/// _findfirst: the first match of a pattern, and a handle for _findnext; -1 with ENOENT.
-// Wine: dlls/msvcrt/dir.c _findfirst (FindFirstFileA, msvcrt_fttofd for the entry).
+/// _findfirst: the first match of a pattern, and a handle for _findnext; -1 with ENOENT. The
+/// handle is an intptr_t: 64 bits in a 64-bit program.
+// Wine: dlls/msvcrt/dir.c _findfirst (FindFirstFileA, msvcrt_fttofd for the entry) fills a
+// struct _finddata_t, which include/msvcrt/corecrt_io.h makes _finddata64i32_t on win64 (no
+// _USE_32BIT_TIME_T there: corecrt.h); issue 1297.
 #[win32_derive::dllexport(cdecl)]
-pub fn _findfirst(ctx: &mut Context, pattern: u32, buf: u32) -> i32 {
+pub fn _findfirst(ctx: &mut Context, pattern: u32, buf: u32) -> i64 {
     let pattern = ctx.memory.read_str(pattern);
     let entries = kernel32::find_entries(&pattern);
     let Some(first) = entries.first() else {
@@ -1726,11 +1790,12 @@ pub fn _findfirst(ctx: &mut Context, pattern: u32, buf: u32) -> i32 {
             entries,
             index: 1,
         }))
-        .to_raw() as i32
+        .to_raw() as i64
 }
 
 /// _findnext: the next match; -1 with ENOENT after the last.
-// Wine: dlls/msvcrt/dir.c _findnext (FindNextFileA).
+// Wine: dlls/msvcrt/dir.c _findnext (FindNextFileA), its struct _finddata_t _finddata64i32_t on
+// win64 as _findfirst's (issue 1297).
 #[win32_derive::dllexport(cdecl)]
 pub fn _findnext(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
     let entry = {

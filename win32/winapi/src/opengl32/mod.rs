@@ -12,12 +12,15 @@ use std::sync::Mutex;
 
 mod compat;
 mod contexts;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod copytex_tests;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod egl;
 mod front;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod glcov_tests;
 mod imm;
+mod legacy;
 mod lighting;
 pub(crate) mod list;
 pub(crate) mod pack;
@@ -29,6 +32,7 @@ mod texenv;
 pub use compat::*;
 pub use front::*;
 pub use imm::*;
+pub use legacy::*;
 pub use lighting::*;
 pub use pixelformat::*;
 use render::Renderer;
@@ -1137,6 +1141,18 @@ pub fn glTexImage1D(
     if !list::outside_begin_end() {
         return;
     }
+    // The checks of 3.8.1 (Mesa: main/teximage.c texture_error_check): a target other than
+    // GL_TEXTURE_1D or GL_PROXY_TEXTURE_1D is GL_INVALID_ENUM; a negative level, a border
+    // other than 0 or 1, a width that isn't 2^n + 2 * border GL_INVALID_VALUE.
+    let (target, level, width, border) = (a0, a1, a3, a4);
+    if target != 0x0de0 && target != 0x8063 {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    // (The border is checked before it's doubled.)
+    let inner = width.wrapping_sub(border.wrapping_mul(2));
+    if level < 0 || !(0..=1).contains(&border) || inner < 0 || (inner as u32).count_ones() > 1 {
+        return list::error(list::GL_INVALID_VALUE);
+    }
     // No 1D textures on either front end: registered, never silent.
     crate::faked::faked!("opengl32", "glTexImage1D: no 1D textures, nothing uploaded");
 }
@@ -1148,18 +1164,21 @@ pub fn glTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
         crate::gl::exports::glTexParameteriv(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glTexParameteriv(c, a0, a1, a2)) {
+    // GL_TEXTURE_BORDER_COLOR has four values: the GL 1.x front has no borders (registered);
+    // every other parameter has one, set as glTexParameteri sets it (which compiles it with
+    // its value, 5.4). Mesa: main/texparam.c _mesa_TexParameteriv.
+    if a1 == 0x1004 {
+        if list::save(move |c| glTexParameteriv(c, a0, a1, 0)) || !list::outside_begin_end() {
+            return;
+        }
+        crate::faked::faked!(
+            "opengl32",
+            "glTexParameteriv/fv GL_TEXTURE_BORDER_COLOR ignored on the GL 1.x front"
+        );
         return;
     }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "glTexParameteriv/fv ignored on the GL 1.x front"
-    );
+    let v = _ctx.memory.read::<i32>(a2);
+    glTexParameteri(_ctx, a0, a1, v);
 }
 
 #[win32_derive::dllexport]
@@ -1180,67 +1199,6 @@ pub fn glTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     crate::faked::faked!(
         "opengl32",
         "glTexParameteriv/fv ignored on the GL 1.x front"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glTexGeni(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexGeni(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    if list::save(move |c| glTexGeni(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "texture coordinate generation (glTexGen*) ignored on the GL 1.x front (GL 1.1 spec 2.10.4)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glTexGenf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexGenf(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    if list::save(move |c| glTexGenf(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "texture coordinate generation (glTexGen*) ignored on the GL 1.x front (GL 1.1 spec 2.10.4)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glTexGenfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexGenfv(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glTexGenfv(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "texture coordinate generation (glTexGen*) ignored on the GL 1.x front (GL 1.1 spec 2.10.4)"
     );
 }
 
@@ -1860,22 +1818,6 @@ pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {
 }
 
 #[win32_derive::dllexport]
-pub fn glClipPlane(_ctx: &mut Context, a0: u32, a1: u32) {
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glClipPlane(c, a0, a1)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "user clip planes (glClipPlane): ignored, nothing is clipped (GL 1.1 spec 2.11)"
-    );
-}
-
-#[win32_derive::dllexport]
 pub fn glLockArraysEXT(_ctx: &mut Context, a0: i32, a1: i32) {
     if crate::gl::active() {
         // compat:
@@ -1992,6 +1934,10 @@ pub fn glPrioritizeTextures(_ctx: &mut Context, a0: i32, a1: u32, a2: u32) {
     if !list::outside_begin_end() {
         return;
     }
+    // A negative n is GL_INVALID_VALUE (Mesa: main/texobj.c _mesa_PrioritizeTextures).
+    if a0 < 0 {
+        return list::error(list::GL_INVALID_VALUE);
+    }
     // GL 1.x front: nothing to do; priorities are a hint (Mesa: main/texobj.c _mesa_PrioritizeTextures only stores them).
 }
 
@@ -2039,18 +1985,6 @@ pub fn glLogicOp(_ctx: &mut Context, a0: u32) {
     }
     // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
     crate::faked::faked!("opengl32", "glLogicOp: logic ops ignored (GLES has none)");
-}
-
-#[win32_derive::dllexport]
-pub fn glLineStipple(_ctx: &mut Context, a0: i32, a1: u32) {
-    if list::save(move |c| glLineStipple(c, a0, a1)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!("opengl32", "glLineStipple: lines drawn solid");
 }
 
 /// Layer planes, font lists and glDebugEntry as Wine has them (dlls/opengl32/wgl.c; Wine's

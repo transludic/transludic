@@ -2769,7 +2769,7 @@ fn check_format(
 
 // provenance: wine-informed dlls/wined3d/directx.c wined3d_get_device_caps
 /// D3DCAPS9 (304 bytes) of a shader model 3 card, written at `caps`.
-fn device_caps(ctx: &mut Context, caps: u32) {
+pub(crate) fn device_caps(ctx: &mut Context, caps: u32) {
     let mut c = [0u32; 76];
     let f = |v: f32| v.to_bits();
     c[0] = 1; // DeviceType: D3DDEVTYPE_HAL
@@ -8753,6 +8753,8 @@ mod edge_tests_ddcov;
 mod edge_tests_format_refusals;
 #[cfg(test)]
 mod edge_tests_scene;
+#[cfg(test)]
+mod ffp_fog_z_tests;
 #[cfg(test)]
 mod edge_tests_review;
 #[cfg(test)]
