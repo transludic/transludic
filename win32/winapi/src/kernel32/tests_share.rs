@@ -312,3 +312,134 @@ fn duplicate_keeps_the_share_until_the_last_close() {
         },
     );
 }
+
+fn open_flags(
+    ctx: &mut runtime::Context,
+    name: &str,
+    access: u32,
+    share: u32,
+    disp: CreationDisposition,
+    flags: u32,
+) -> crate::HANDLE {
+    put_a(ctx, 0x2000, format!("{name}\0").as_bytes());
+    set_last_error(0xdead_beef);
+    CreateFileA(
+        ctx,
+        Ptr::new(0x2000),
+        access,
+        share,
+        Ptr::new(0),
+        Ok(disp),
+        flags,
+        0,
+    )
+}
+
+const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+/// FILE_FLAG_DELETE_ON_CLOSE asks for DELETE access too (Wine: dlls/kernelbase/file.c
+/// CreateFileW `access |= DELETE`), so it is refused beside a handle that doesn't share
+/// FILE_SHARE_DELETE, and while it is open, an open that doesn't share DELETE is refused
+/// (review of k32share-fixes 327ba69d, item 1).
+#[test]
+fn delete_on_close_asks_for_delete_access() {
+    in_own_process(
+        concat!(module_path!(), "::delete_on_close_asks_for_delete_access"),
+        || {
+            let root = tree("doc");
+            let mut ctx = setup();
+            let rw = FILE_SHARE_READ | FILE_SHARE_WRITE;
+            let all = rw | FILE_SHARE_DELETE;
+            let h = open(
+                &mut ctx,
+                "share.dat",
+                GENERIC_READ,
+                rw,
+                CreationDisposition::OPEN_EXISTING,
+            );
+            assert!(!h.is_invalid());
+            let h2 = open_flags(
+                &mut ctx,
+                "share.dat",
+                GENERIC_READ,
+                all,
+                CreationDisposition::OPEN_EXISTING,
+                FILE_FLAG_DELETE_ON_CLOSE,
+            );
+            assert!(
+                h2.is_invalid(),
+                "delete-on-close beside a no-delete-share handle"
+            );
+            assert_eq!(last_error(), ERROR_SHARING_VIOLATION);
+            assert!(CloseHandle(&mut ctx, h));
+
+            let h = open_flags(
+                &mut ctx,
+                "share.dat",
+                GENERIC_READ,
+                all,
+                CreationDisposition::OPEN_EXISTING,
+                FILE_FLAG_DELETE_ON_CLOSE,
+            );
+            assert!(!h.is_invalid());
+            let h2 = open(
+                &mut ctx,
+                "share.dat",
+                GENERIC_READ,
+                rw,
+                CreationDisposition::OPEN_EXISTING,
+            );
+            assert!(
+                h2.is_invalid(),
+                "no-delete-share open beside delete-on-close"
+            );
+            assert_eq!(last_error(), ERROR_SHARING_VIOLATION);
+            assert!(CloseHandle(&mut ctx, h));
+            std::env::set_current_dir(std::env::temp_dir()).unwrap();
+            let _ = std::fs::remove_dir_all(root);
+        },
+    );
+}
+
+/// Parameter errors come before the share check: TRUNCATE_EXISTING without GENERIC_WRITE is
+/// ERROR_INVALID_PARAMETER and an empty name ERROR_PATH_NOT_FOUND, though an exclusive handle
+/// is open (review of k32share-fixes 327ba69d, item 2).
+#[test]
+fn parameter_errors_come_before_sharing() {
+    in_own_process(
+        concat!(module_path!(), "::parameter_errors_come_before_sharing"),
+        || {
+            let root = tree("order");
+            let mut ctx = setup();
+            let h = open(
+                &mut ctx,
+                "share.dat",
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                CreationDisposition::OPEN_EXISTING,
+            );
+            assert!(!h.is_invalid());
+            let h2 = open(
+                &mut ctx,
+                "share.dat",
+                GENERIC_READ,
+                7,
+                CreationDisposition::TRUNCATE_EXISTING,
+            );
+            assert!(h2.is_invalid());
+            assert_eq!(last_error(), 87); // ERROR_INVALID_PARAMETER
+            let h2 = open(
+                &mut ctx,
+                "",
+                GENERIC_READ,
+                7,
+                CreationDisposition::OPEN_EXISTING,
+            );
+            assert!(h2.is_invalid());
+            assert_eq!(last_error(), 3); // ERROR_PATH_NOT_FOUND
+            assert!(CloseHandle(&mut ctx, h));
+            std::env::set_current_dir(std::env::temp_dir()).unwrap();
+            let _ = std::fs::remove_dir_all(root);
+        },
+    );
+}
