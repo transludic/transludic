@@ -92,6 +92,8 @@ pub mod msvfw32;
 pub mod netapi32;
 pub mod ntdll;
 pub mod ole32;
+/// The compound file format (structured storage's container), from [MS-CFB].
+pub mod ole32_cfb;
 mod ole32_inproc;
 #[cfg(test)]
 mod ole32_inproc_tests;
