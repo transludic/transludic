@@ -992,7 +992,16 @@ pub fn CreateStreamOnHGlobal(
     fDeleteOnRelease: bool,
     ppstm: u32,
 ) -> u32 {
-    crate::ole32_stg::create_stream_on_hglobal(ctx, hGlobal, fDeleteOnRelease, ppstm)
+    let hr = crate::ole32_stg::create_stream_on_hglobal(ctx, hGlobal, fDeleteOnRelease, ppstm);
+    if hr == crate::com::REGDB_E_CLASSNOTREG {
+        // A layout without "dynamic ole32_stg" can't make the object (Wine would).
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "CreateStreamOnHGlobal: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
+        );
+    }
+    hr
 }
 
 // Wine: dlls/combase/hglobalstream.c GetHGlobalFromStream (not an HGLOBAL stream, or NULL
@@ -1014,7 +1023,17 @@ pub fn CreateILockBytesOnHGlobal(
     fDeleteOnRelease: bool,
     pplkbyt: u32,
 ) -> u32 {
-    crate::ole32_stg::create_ilockbytes_on_hglobal(ctx, hGlobal, fDeleteOnRelease, pplkbyt)
+    let hr =
+        crate::ole32_stg::create_ilockbytes_on_hglobal(ctx, hGlobal, fDeleteOnRelease, pplkbyt);
+    if hr == crate::com::REGDB_E_CLASSNOTREG {
+        // A layout without "dynamic ole32_stg" can't make the object (Wine would).
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "CreateILockBytesOnHGlobal: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
+        );
+    }
+    hr
 }
 
 // Wine: dlls/coml2/memlockbytes.c GetHGlobalFromILockBytes: ours, its HGLOBAL (0: E_INVALIDARG);

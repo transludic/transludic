@@ -336,6 +336,10 @@ fn refused_without_the_opt_in() {
                 0x8004_0154
             );
             assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+            // Never silent: each refusal is counted as faked.
+            let faked = crate::faked::snapshot_json();
+            assert!(faked.contains("CreateStreamOnHGlobal: no"), "{faked}");
+            assert!(faked.contains("CreateILockBytesOnHGlobal: no"), "{faked}");
         },
     );
 }
