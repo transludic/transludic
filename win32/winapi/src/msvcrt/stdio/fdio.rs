@@ -211,11 +211,16 @@ pub fn _fstat(ctx: &mut Context, fd: i32, buf: u32) -> i32 {
 pub(in crate::msvcrt) fn pioinfo_var(ctx: &mut Context) -> u32 {
     ensure_std(ctx);
     let ps = ptr_size(ctx);
-    let table = block(ctx, "__pioinfo", PIOINFO_BLOCKS * ps, |ctx, a| {
-        for i in 0..PIOINFO_BLOCKS * ps {
-            ctx.memory.write::<u8>(a.wrapping_add(i), 0);
-        }
-    });
+    let table = block(
+        ctx,
+        "__pioinfo",
+        PIOINFO_BLOCKS.wrapping_mul(ps),
+        |ctx, a| {
+            for i in 0..PIOINFO_BLOCKS * ps {
+                ctx.memory.write::<u8>(a.wrapping_add(i), 0);
+            }
+        },
+    );
     let n = i32::try_from(state().fds.len()).unwrap_or(0);
     pioinfo_block(ctx, table, 0);
     for fd in 0..n {
@@ -227,7 +232,7 @@ pub(in crate::msvcrt) fn pioinfo_var(ctx: &mut Context) -> u32 {
 /// Block `index` of the table, allocated (all entries unused) the first time.
 fn pioinfo_block(ctx: &mut Context, table: u32, index: u32) -> u32 {
     let ps = ptr_size(ctx);
-    let slot = table.wrapping_add(index * ps);
+    let slot = table.wrapping_add(index.wrapping_mul(ps));
     let have = if ps == 8 {
         ctx.memory.read::<u64>(slot) as u32
     } else {
@@ -237,9 +242,9 @@ fn pioinfo_block(ctx: &mut Context, table: u32, index: u32) -> u32 {
         return have;
     }
     let size = ioinfo_size(ctx);
-    let b = galloc(ctx, size * PIOINFO_PER_BLOCK);
+    let b = galloc(ctx, size.wrapping_mul(PIOINFO_PER_BLOCK));
     for e in 0..PIOINFO_PER_BLOCK {
-        let at = b.wrapping_add(e * size);
+        let at = b.wrapping_add(e.wrapping_mul(size));
         for i in 0..size {
             ctx.memory.write::<u8>(at.wrapping_add(i), 0);
         }
@@ -263,7 +268,8 @@ fn write_entry(ctx: &mut Context, at: u32, handle: u32, wxflag: u8) {
         ctx.memory.write::<u32>(at, handle);
     }
     ctx.memory.write::<u8>(at.wrapping_add(ps), wxflag);
-    ctx.memory.write::<u8>(at.wrapping_add(ps + 1), b'\n');
+    ctx.memory
+        .write::<u8>(at.wrapping_add(ps.wrapping_add(1)), b'\n');
 }
 
 /// Bring descriptor `fd`'s __pioinfo entry up to date, once a program has imported the table.
@@ -295,12 +301,17 @@ pub(in crate::msvcrt) fn pioinfo_sync(ctx: &mut Context, fd: i32) {
         }
         None => (u32::MAX, 0),
     };
-    let b = pioinfo_block(ctx, table, fdu / PIOINFO_PER_BLOCK);
-    let at = b.wrapping_add((fdu % PIOINFO_PER_BLOCK) * ioinfo_size(ctx));
+    let b = pioinfo_block(ctx, table, fdu.checked_div(PIOINFO_PER_BLOCK).unwrap_or(0));
+    let at = b.wrapping_add(
+        fdu.checked_rem(PIOINFO_PER_BLOCK)
+            .unwrap_or(0)
+            .wrapping_mul(ioinfo_size(ctx)),
+    );
     write_entry(ctx, at, handle, wxflag);
 }
 
 /// setbuf: setvbuf with _IOFBF and BUFSIZ (512) for a buffer, _IONBF for NULL (C99 7.19.5.5).
+// Wine: dlls/msvcrt/file.c setbuf (setvbuf with _IOFBF/BUFSIZ or _IONBF: the same result).
 #[win32_derive::dllexport(cdecl)]
 pub fn setbuf(ctx: &mut Context, file: u32, buf: u32) {
     let mode = if buf == 0 { 4 } else { 0 };
@@ -310,6 +321,7 @@ pub fn setbuf(ctx: &mut Context, file: u32, buf: u32) {
 /// _getw: the next int (4 bytes, little-endian) of a stream; EOF when fewer are left, with the
 /// stream's end-of-file flag set (Microsoft's documentation; 6.00 and 7.10: "_getw short=ffffffff
 /// feof=1").
+// Wine: dlls/msvcrt/file.c _getw (four _fgetc_nolock bytes; EOF and _IOEOF on a short read).
 #[win32_derive::dllexport(cdecl)]
 pub fn _getw(ctx: &mut Context, file: u32) -> i32 {
     let mut v = 0u32;
@@ -318,7 +330,7 @@ pub fn _getw(ctx: &mut Context, file: u32) -> i32 {
         if c < 0 {
             return EOF;
         }
-        v |= (c as u32 & 0xff) << (8 * i);
+        v |= (c as u32 & 0xff).wrapping_shl(8u32.wrapping_mul(i));
     }
     v as i32
 }
@@ -327,7 +339,9 @@ pub fn _getw(ctx: &mut Context, file: u32) -> i32 {
 fn open_streams(ctx: &mut Context) -> Vec<u32> {
     let base = iob(ctx);
     let size = file_size(ctx);
-    let mut v: Vec<u32> = (0..IOB_ENTRIES).map(|i| base + size * i).collect();
+    let mut v: Vec<u32> = (0..IOB_ENTRIES)
+        .map(|i| base.wrapping_add(size.wrapping_mul(i)))
+        .collect();
     v.extend(state().extra_files.clone());
     v.retain(|&f| in_use(ctx, f));
     v
@@ -348,13 +362,13 @@ pub fn _flushall(ctx: &mut Context) -> i32 {
 pub fn _fcloseall(ctx: &mut Context) -> i32 {
     let base = iob(ctx);
     let size = file_size(ctx);
-    let mut closed = 0;
+    let mut closed: i32 = 0;
     for f in open_streams(ctx) {
-        if f >= base && f < base + 3 * size {
+        if f >= base && f < base.wrapping_add(size.wrapping_mul(3)) {
             continue;
         }
         if fclose(ctx, f) == 0 {
-            closed += 1;
+            closed = closed.saturating_add(1);
         }
     }
     closed
@@ -385,7 +399,11 @@ pub fn _mktemp(ctx: &mut Context, template: u32) -> u32 {
     let start = name.len().saturating_sub(6);
     let id = kernel32::GetCurrentThreadId(ctx) % 100_000;
     let digits = format!("{id:05}");
-    for (slot, d) in name.iter_mut().skip(start + 1).zip(digits.bytes()) {
+    for (slot, d) in name
+        .iter_mut()
+        .skip(start.saturating_add(1))
+        .zip(digits.bytes())
+    {
         *slot = d;
     }
     for letter in b'a'..=b'z' {
@@ -412,7 +430,11 @@ fn base32(mut n: u32) -> String {
     let mut s = Vec::new();
     while n != 0 {
         let d = (n % 32) as u8;
-        s.push(if d < 10 { b'0' + d } else { b'a' + d - 10 });
+        s.push(if d < 10 {
+            b'0'.wrapping_add(d)
+        } else {
+            (b'a' - 10).wrapping_add(d)
+        });
         n /= 32;
     }
     s.reverse();
@@ -429,10 +451,10 @@ pub fn tmpnam(ctx: &mut Context, s: u32) -> u32 {
     let prefix = format!("\\s{}.", base32(kernel32::GetCurrentProcessId(ctx)));
     let name = loop {
         let n = TMPNAM_UNIQUE.load(Ordering::Relaxed);
-        if n + 1 >= TMP_MAX {
+        if n.saturating_add(1) >= TMP_MAX {
             return 0;
         }
-        TMPNAM_UNIQUE.store(n + 1, Ordering::Relaxed);
+        TMPNAM_UNIQUE.store(n.saturating_add(1), Ordering::Relaxed);
         let name = format!("{prefix}{}", base32(n));
         if !exists(&name) {
             break name;
@@ -452,14 +474,16 @@ pub fn tmpnam(ctx: &mut Context, s: u32) -> u32 {
 /// fgetws (C99 7.24.3.2): up to n - 1 wide characters through fgetwc, ending after a '\n',
 /// then a terminating 0; NULL when the end comes before any character (Microsoft's 6.00 and
 /// 7.10: "fgetws at eof=NULL"; in binary mode n = 3 gives "ab").
+// Wine: dlls/msvcrt/file.c fgetws (the msvcrt behaviour reference: NULL at end before any
+// character, stops after L'\n'); written from the standard, not from Wine's code.
 #[win32_derive::dllexport(cdecl)]
 pub fn fgetws(ctx: &mut Context, s: u32, n: i32, file: u32) -> u32 {
     if s == 0 || n <= 0 {
         return 0;
     }
     let mut at = s;
-    let mut got = 0;
-    while got + 1 < n {
+    let mut got: i32 = 0;
+    while got.saturating_add(1) < n {
         let c = fgetwc(ctx, file);
         if c == 0xffff {
             if got == 0 {
@@ -469,7 +493,7 @@ pub fn fgetws(ctx: &mut Context, s: u32, n: i32, file: u32) -> u32 {
         }
         ctx.memory.write::<u16>(at, c as u16);
         at = at.wrapping_add(2);
-        got += 1;
+        got = got.saturating_add(1);
         if c == u32::from(b'\n') {
             break;
         }
@@ -481,6 +505,8 @@ pub fn fgetws(ctx: &mut Context, s: u32, n: i32, file: u32) -> u32 {
 /// fputws (C99 7.24.3.3): each wide character through fputwc (one byte per character in text
 /// mode, "\n" as "\r\n"; two bytes in binary mode). 0 on success (Microsoft's 6.00 and 7.10),
 /// EOF when a character can't be written.
+// Wine: dlls/msvcrt/file.c fputws (the msvcrt behaviour reference: text mode through fputwc's
+// translation); written from the standard, not from Wine's code.
 #[win32_derive::dllexport(cdecl)]
 pub fn fputws(ctx: &mut Context, s: u32, file: u32) -> i32 {
     if s == 0 {

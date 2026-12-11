@@ -728,6 +728,8 @@ pub fn fread(ctx: &mut Context, buf: u32, size: u32, count: u32, file: u32) -> u
     file_read(ctx, file, buf, total) / size
 }
 
+// Wine: dlls/msvcrt/file.c fwrite (_fwrite_nolock: size * count bytes, the count of whole items
+// written).
 #[win32_derive::dllexport(cdecl)]
 pub fn fwrite(ctx: &mut Context, buf: u32, size: u32, count: u32, file: u32) -> u32 {
     let total = size.saturating_mul(count);
