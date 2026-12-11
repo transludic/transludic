@@ -801,6 +801,30 @@ pub fn system(ctx: &mut Context, cmd: u32) -> i32 {
     -1
 }
 
+/// _spawnvp: run a program found on PATH with an argument vector. No process can be started
+/// here (kernel32's CreateProcess runs none), so every call fails as a missing program does:
+/// -1 with ENOENT (Microsoft's msvcrt 6.00 and msvcr71 7.10, natively: "_spawnvp(missing)=-1
+/// errno=2", also for mode 99; tools/wineprobe/msvcrt_file_misc. Wine checks the mode first:
+/// EINVAL for 99).
+// Wine: dlls/msvcrt/process.c _spawnvp (_spawnvpe with no environment: msvcrt_search_executable,
+// then msvcrt_spawn's CreateProcess).
+#[win32_derive::dllexport(cdecl)]
+pub fn _spawnvp(ctx: &mut Context, _mode: i32, name: u32, _argv: u32) -> i32 {
+    let name = if name == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(name)
+    };
+    log::warn!("_spawnvp({name:?}): no other programs");
+    crate::faked::faked!(
+        kind: "differs",
+        "msvcrt",
+        "_spawnvp: no process creation: -1 with ENOENT, as for a missing program"
+    );
+    super::set_errno(ctx, super::ENOENT);
+    -1
+}
+
 /// _beginthreadex: CreateThread with the program's start routine (already __stdcall
 /// unsigned (void *), so it needs no trampoline here); 0 and EINVAL for no routine.
 // Wine: dlls/msvcrt/thread.c _beginthreadex (MSVCRT_CHECK_PMT(start_address), then CreateThread

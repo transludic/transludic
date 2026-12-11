@@ -88,7 +88,12 @@ pub(crate) fn upgrade_device(ctx: &mut Context, ds: u32) -> u32 {
 // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface
 fn buffer_query(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
     const IID_IDIRECTSOUNDBUFFER8: u128 = 0x6825a449_7524_4d82_920f_50e36ab3ab1e;
-    if ppv != 0 && riid != 0 && guid(ctx, riid) == IID_IDIRECTSOUNDBUFFER8 {
+    // Wine: primary.c PrimaryBufferImpl_QueryInterface: not the primary buffer (dsound.rs).
+    if ppv != 0
+        && riid != 0
+        && guid(ctx, riid) == IID_IDIRECTSOUNDBUFFER8
+        && !dsound::is_primary(this)
+    {
         dsound::IDirectSoundBuffer::AddRef(ctx, this);
         ctx.memory.write::<u32>(ppv, this);
         return S_OK;
@@ -2191,3 +2196,7 @@ mod dsound8_orient_tests;
 #[cfg(test)]
 #[path = "dsound8_capture_cf_tests.rs"]
 mod dsound8_capture_cf_tests;
+
+#[cfg(test)]
+#[path = "dsound8_primary_qi_tests.rs"]
+mod dsound8_primary_qi_tests;

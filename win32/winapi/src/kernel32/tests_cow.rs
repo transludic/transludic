@@ -707,6 +707,86 @@ fn every_writer_refuses_an_overlay_directory_name() {
     );
 }
 
+fn put_w(ctx: &mut runtime::Context, addr: u32, s: &str) {
+    for (i, u) in s.encode_utf16().chain([0]).enumerate() {
+        ctx.memory.write::<u16>(addr + 2 * i as u32, u);
+    }
+}
+
+// provenance: clean (expected values: Wine's kernel32 tests file.c test_MoveFileA and
+// test_move_file 6572-6575: a file moved onto a directory with MOVEFILE_REPLACE_EXISTING is
+// ERROR_ACCESS_DENIED; without it an existing target is ERROR_ALREADY_EXISTS)
+/// Issue 1272: MoveFile(Ex) onto the name of a directory only the overlay has is refused as
+/// onto a real directory (183 without MOVEFILE_REPLACE_EXISTING, 5 with it): no real file
+/// masking the overlay's directory, the source left where it was.
+#[test]
+fn moving_onto_an_overlay_directory_is_refused() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::moving_onto_an_overlay_directory_is_refused"
+        ),
+        || {
+            let root = tree("movedir", &[("src.sav", b"src")], &[("Dir/x.sav", b"x")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_w(&mut ctx, 0x2000, "Save\\src.sav");
+            put_w(&mut ctx, 0x2400, "Save\\Dir");
+            set_last_error(0xdeadbeef);
+            assert!(!MoveFileW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2400)));
+            assert_eq!(last_error(), 183);
+            set_last_error(0xdeadbeef);
+            assert!(!MoveFileExW(
+                &mut ctx,
+                Ptr::new(0x2000),
+                Ptr::new(0x2400),
+                1
+            ));
+            assert_eq!(last_error(), 5);
+            assert!(!root.join("Save/Dir").exists());
+            assert_eq!(guest_bytes("Save\\src.sav").unwrap(), b"src");
+            assert_eq!(guest_bytes("Save\\Dir\\x.sav").unwrap(), b"x");
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine's kernelbase copy_file opens the source with
+// CreateFileW(GENERIC_READ, OPEN_EXISTING) and no FILE_FLAG_BACKUP_SEMANTICS; a directory opened
+// so is ERROR_ACCESS_DENIED, kernel32 tests file.c test_CreateFile directory loop 4572-4601)
+/// Issue 1273: CopyFile whose source is a directory only the overlay has: ERROR_ACCESS_DENIED,
+/// as for a real directory, and nothing made at the destination.
+#[test]
+fn copying_from_an_overlay_directory_is_refused() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::copying_from_an_overlay_directory_is_refused"
+        ),
+        || {
+            let root = tree("copydir", &[], &[("Dir/x.sav", b"x")]);
+            std::fs::create_dir(root.join("Save/Real")).unwrap();
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2400, b"Save\\out.sav\0");
+            for src in [&b"Save\\Real\0"[..], b"Save\\Dir\0"] {
+                put_a(&mut ctx, 0x2000, src);
+                for fail_if_exists in [false, true] {
+                    set_last_error(0xdeadbeef);
+                    assert!(!CopyFileA(
+                        &mut ctx,
+                        Ptr::new(0x2000),
+                        Ptr::new(0x2400),
+                        fail_if_exists
+                    ));
+                    assert_eq!(last_error(), 5, "{src:?}");
+                }
+            }
+            assert!(!root.join("Save/out.sav").exists());
+            assert!(!root.join("Save/Dir").exists());
+        },
+    );
+}
+
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 fn open_flags(
