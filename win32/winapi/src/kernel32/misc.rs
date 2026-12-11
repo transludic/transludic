@@ -321,17 +321,21 @@ pub fn VirtualAlloc(
     }
     let addr = if lpAddress.addr != 0 {
         let inside = kernel32::mappings().find(lpAddress.addr).is_some();
+        // A commit inside a reservation must stay inside it (vprot::commit), checked before
+        // anything is allocated.
+        if inside && _flAllocationType & super::vprot::MEM_COMMIT != 0 {
+            if let Err(e) = super::vprot::commit(lpAddress.addr, dwSize, flProtect) {
+                kernel32::set_last_error(e);
+                return 0;
+            }
+        }
         let addr = virtual_alloc_at(
             &mut ctx.memory,
             &mut kernel32::mappings(),
             lpAddress.addr,
             dwSize,
         );
-        if inside {
-            if _flAllocationType & super::vprot::MEM_COMMIT != 0 {
-                super::vprot::commit(lpAddress.addr, dwSize, flProtect);
-            }
-        } else if addr != 0 {
+        if !inside && addr != 0 {
             // A new reservation from the 64 KiB boundary through the last page asked for.
             let end = u64::from(lpAddress.addr)
                 .saturating_add(u64::from(dwSize.max(1)))
@@ -453,7 +457,8 @@ fn virtual_alloc(mem: &mut runtime::Memory, k: &mut runtime::Mappings, dwSize: u
 }
 
 // Wine: dlls/kernelbase/memory.c VirtualFree (NtFreeVirtualMemory: MEM_DECOMMIT keeps the
-// pages reserved, MEM_RELEASE frees the whole region).
+// pages reserved, MEM_RELEASE frees the whole region, any other type is
+// STATUS_INVALID_PARAMETER: ERROR_INVALID_PARAMETER with nothing freed).
 #[win32_derive::dllexport]
 pub fn VirtualFree(
     _ctx: &mut Context,
@@ -461,11 +466,19 @@ pub fn VirtualFree(
     _dwSize: u32,
     dwFreeType: u32, /* VIRTUAL_FREE_TYPE */
 ) -> bool {
+    const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
-    if dwFreeType & MEM_RELEASE == 0 {
-        // MEM_DECOMMIT: the memory stays usable here; VirtualQuery reports the pages reserved.
-        super::vprot::decommit(lpAddress.addr, _dwSize);
+    if dwFreeType == MEM_DECOMMIT {
+        // The memory stays usable here; VirtualQuery reports the pages reserved.
+        if let Err(e) = super::vprot::decommit(lpAddress.addr, _dwSize) {
+            kernel32::set_last_error(e);
+            return false;
+        }
         return true;
+    }
+    if dwFreeType != MEM_RELEASE {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
     }
     // MEM_RELEASE frees a whole allocation, given its base address.
     let released = kernel32::mappings().remove(lpAddress.addr, "VirtualAlloc");

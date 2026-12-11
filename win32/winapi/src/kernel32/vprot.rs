@@ -37,15 +37,17 @@ fn regions() -> std::sync::MutexGuard<'static, BTreeMap<u32, Region>> {
 /// Whether VirtualAlloc and VirtualProtect accept `prot` for private memory: exactly one of
 /// PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_EXECUTE, PAGE_EXECUTE_READ and
 /// PAGE_EXECUTE_READWRITE (the write-copy ones are for file mappings), with PAGE_GUARD,
-/// PAGE_NOCACHE or PAGE_WRITECOMBINE. Anything else: ERROR_INVALID_PARAMETER.
+/// PAGE_NOCACHE or PAGE_WRITECOMBINE. Anything else in the low byte: ERROR_INVALID_PARAMETER.
+/// The bits above the low byte (PAGE_TARGETS_INVALID 0x40000000, ...) are not checked.
+// Wine: dlls/ntdll/unix/virtual.c get_vprot_flags (switches on protect & 0xff only)
 pub fn valid_protection(prot: u32) -> bool {
-    matches!(prot & 0xff, 0x01 | 0x02 | 0x04 | 0x10 | 0x20 | 0x40) && prot & !0x7ff == 0
+    matches!(prot & 0xff, 0x01 | 0x02 | 0x04 | 0x10 | 0x20 | 0x40)
 }
 
 /// Whether VirtualProtect accepts `prot` for mapped memory (the image): one base protection,
 /// the write-copy ones included.
 pub fn valid_mapped_protection(prot: u32) -> bool {
-    valid_protection(prot) || matches!(prot & 0xff, 0x08 | 0x80) && prot & !0x7ff == 0
+    valid_protection(prot) || matches!(prot & 0xff, 0x08 | 0x80)
 }
 
 /// The pages from `addr` (rounded down) through `addr + size` (rounded up), as page indexes
@@ -84,38 +86,53 @@ pub fn reserved(base: u32, size: u32, alloc_type: u32, prot: u32) {
 }
 
 /// VirtualAlloc(MEM_COMMIT) at `addr` inside a reservation: those pages are committed with
-/// `prot`. Outside one (memory VirtualAlloc didn't hand out): nothing to record.
-pub fn commit(addr: u32, size: u32, prot: u32) {
+/// `prot`; a range running past the reservation commits nothing and is ERROR_INVALID_ADDRESS
+/// (487). Outside one (memory VirtualAlloc didn't hand out): nothing to record.
+// Wine: dlls/ntdll/unix/virtual.c NtAllocateVirtualMemory (a commit must lie in one view:
+// STATUS_CONFLICTING_ADDRESSES otherwise)
+pub fn commit(addr: u32, size: u32, prot: u32) -> Result<(), u32> {
     let mut r = regions();
     let Some(base) = region_of(&r, addr) else {
-        return;
+        return Ok(());
     };
-    if let Some(region) = r.get_mut(&base) {
-        let span = page_span(base, region.pages.len(), addr, size.max(1));
-        if let Some(pages) = span.and_then(|s| region.pages.get_mut(s)) {
+    let Some(region) = r.get_mut(&base) else {
+        return Ok(());
+    };
+    let span = page_span(base, region.pages.len(), addr, size.max(1));
+    match span.and_then(|s| region.pages.get_mut(s)) {
+        Some(pages) => {
             pages.fill(prot as u16);
+            Ok(())
         }
+        None => Err(487),
     }
 }
 
 /// VirtualFree(MEM_DECOMMIT): the pages go back to reserved; a size of 0 at the base
-/// decommits the whole reservation.
-pub fn decommit(addr: u32, size: u32) {
+/// decommits the whole reservation, a size of 0 elsewhere is STATUS_FREE_VM_NOT_AT_BASE
+/// (ERROR_INVALID_ADDRESS, 487) and changes nothing.
+// Wine: dlls/ntdll/unix/virtual.c NtFreeVirtualMemory
+pub fn decommit(addr: u32, size: u32) -> Result<(), u32> {
     let mut r = regions();
     let Some(base) = region_of(&r, addr) else {
-        return;
+        return Ok(());
     };
-    if let Some(region) = r.get_mut(&base) {
-        let len = region.pages.len();
-        let span = if size == 0 && addr == base {
-            Some(0..len)
-        } else {
-            page_span(base, len, addr, size)
-        };
-        if let Some(pages) = span.and_then(|s| region.pages.get_mut(s)) {
-            pages.fill(0);
+    let Some(region) = r.get_mut(&base) else {
+        return Ok(());
+    };
+    let len = region.pages.len();
+    let span = if size == 0 {
+        if addr != base {
+            return Err(487);
         }
+        Some(0..len)
+    } else {
+        page_span(base, len, addr, size)
+    };
+    if let Some(pages) = span.and_then(|s| region.pages.get_mut(s)) {
+        pages.fill(0);
     }
+    Ok(())
 }
 
 /// VirtualFree(MEM_RELEASE) of the reservation at `base`.
@@ -187,7 +204,7 @@ mod tests {
         let ok: Vec<u32> = (0..=0xf0).filter(|&p| valid_protection(p)).collect();
         assert_eq!(ok, [0x01, 0x02, 0x04, 0x10, 0x20, 0x40]);
         assert!(valid_protection(0x104)); // PAGE_READWRITE | PAGE_GUARD
-        assert!(!valid_protection(0x800 | 0x04));
+        assert!(valid_protection(0x4000_0004)); // PAGE_TARGETS_INVALID: high bits not checked
         assert!(valid_mapped_protection(0x08) && valid_mapped_protection(0x80));
         assert!(!valid_mapped_protection(0x0c) && !valid_mapped_protection(0));
     }
@@ -205,16 +222,17 @@ mod tests {
             (base + 0x1000, base, 0x01)
         );
         assert_eq!((q.size, q.state, q.protect), (0x3000, MEM_RESERVE, 0));
-        commit(base + 0x1000, 0x1001, 0x04);
+        assert_eq!(commit(base + 0x1000, 0x1001, 0x04), Ok(()));
         let q = query(base + 0x1000).unwrap();
         assert_eq!((q.size, q.state, q.protect), (0x2000, MEM_COMMIT, 0x04));
         assert_eq!(protect(base + 0x1000, 0x1000, 0x02), Some(Ok(0x04)));
         assert_eq!(query(base + 0x1000).unwrap().size, 0x1000);
         assert_eq!(protect(base, 0x2000, 0x02), Some(Err(487)));
         assert_eq!(protect(base + 0x3000, 0x2000, 0x02), Some(Err(487)));
-        decommit(base + 0x2000, 0x1000);
+        assert_eq!(decommit(base + 0x2000, 0x1000), Ok(()));
         assert_eq!(query(base + 0x2000).unwrap().state, MEM_RESERVE);
-        decommit(base, 0);
+        assert_eq!(decommit(base + 0x1000, 0), Err(487));
+        assert_eq!(decommit(base, 0), Ok(()));
         assert_eq!(query(base + 0x1000).unwrap().state, MEM_RESERVE);
         assert_eq!(query(base + 0x4000), None);
         released(base);

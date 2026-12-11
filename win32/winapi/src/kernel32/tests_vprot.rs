@@ -118,3 +118,81 @@ fn virtual_protect_records_protections() {
         },
     );
 }
+
+// provenance: clean (expected values: Wine 12 dlls/kernelbase/memory.c VirtualProtectEx
+// 568-569: Win9x accepts a NULL old protection; dlls/ntdll/unix/virtual.c get_vprot_flags
+// checks only the low byte)
+/// Under a Win9x version (THESEUS_WINVER=win98) VirtualProtect with a NULL lpflOldProtect
+/// succeeds and changes the protection; bits above the low byte (PAGE_TARGETS_INVALID) are
+/// accepted by VirtualAlloc and VirtualProtect.
+#[test]
+fn virtual_protect_win9x_null_old_and_high_bits() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::virtual_protect_win9x_null_old_and_high_bits"
+        ),
+        || {
+            // Safety: this test runs alone in its own process; nothing else reads the
+            // environment concurrently.
+            unsafe { std::env::set_var("THESEUS_WINVER", "win98") };
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            init_state(0x40_0000, 0..0);
+            assert_ne!(GetVersion(&mut ctx) & 0x8000_0000, 0);
+            let base = VirtualAlloc(&mut ctx, Ptr::new(0), 0x1000, 0x3000, 0x4000_0004);
+            assert_ne!(base, 0);
+            assert!(VirtualProtect(&mut ctx, base, 0x1000, 0x02, 0));
+            assert_eq!(query(&mut ctx, base)[5], 0x02);
+            assert!(VirtualProtect(&mut ctx, base, 0x1000, 0x4000_0004, OLD));
+            assert_eq!(ctx.memory.read::<u32>(OLD), 0x02);
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine 12 dlls/ntdll/unix/virtual.c NtFreeVirtualMemory
+// and NtAllocateVirtualMemory; status to Win32 error: dlls/ntdll/error.h)
+/// VirtualFree: a free type other than MEM_DECOMMIT or MEM_RELEASE (0, both, other bits) is
+/// ERROR_INVALID_PARAMETER and leaves the pages committed; MEM_DECOMMIT of size 0 away from
+/// the base is ERROR_INVALID_ADDRESS (STATUS_FREE_VM_NOT_AT_BASE) and changes nothing.
+/// VirtualAlloc(MEM_COMMIT) running past its reservation fails with ERROR_INVALID_ADDRESS and
+/// commits nothing.
+#[test]
+fn virtual_free_types_and_commit_past_reservation() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::virtual_free_types_and_commit_past_reservation"
+        ),
+        || {
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            init_state(0x40_0000, 0..0);
+            let base = VirtualAlloc(&mut ctx, Ptr::new(0), 0x2000, 0x3000, 0x04);
+            assert_ne!(base, 0);
+            for ty in [0, 0xc000, 0x4001, 0x1000] {
+                set_last_error(0xdeadbeef);
+                assert!(
+                    !VirtualFree(&mut ctx, Ptr::new(base), 0x1000, ty),
+                    "{ty:#x}"
+                );
+                assert_eq!(last_error(), 87, "{ty:#x}");
+                assert_eq!(query(&mut ctx, base)[4], 0x1000, "{ty:#x}");
+            }
+            set_last_error(0xdeadbeef);
+            assert!(!VirtualFree(&mut ctx, Ptr::new(base + 0x1000), 0, 0x4000));
+            assert_eq!(last_error(), 487);
+            assert_eq!(query(&mut ctx, base + 0x1000)[4], 0x1000);
+
+            let r = VirtualAlloc(&mut ctx, Ptr::new(0), 0x2000, 0x2000, 0x04);
+            assert_ne!(r, 0);
+            set_last_error(0xdeadbeef);
+            assert_eq!(
+                VirtualAlloc(&mut ctx, Ptr::new(r + 0x1000), 0x2000, 0x1000, 0x04),
+                0
+            );
+            assert_eq!(last_error(), 487);
+            assert_eq!(query(&mut ctx, r + 0x1000)[4], 0x2000);
+        },
+    );
+}

@@ -100,7 +100,9 @@ pub fn VirtualProtect(
     lpflOldProtect: u32,
 ) -> bool {
     let old_ptr = crate::Ptr::<u32>::new(lpflOldProtect);
-    if !old_ptr.valid(&ctx.memory) {
+    // Win9x accepts a NULL lpflOldProtect (Wine: VirtualProtectEx, GetVersion() & 0x80000000).
+    let no_old = lpflOldProtect == 0 && super::GetVersion(ctx) & 0x8000_0000 != 0;
+    if !no_old && !old_ptr.valid(&ctx.memory) {
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
     }
@@ -123,8 +125,10 @@ pub fn VirtualProtect(
         }
         None => PAGE_EXECUTE_READWRITE,
     };
-    // (Checked valid above.)
-    let _ = old_ptr.write(&mut ctx.memory, old);
+    // (Checked valid above, or NULL on Win9x.)
+    if !no_old {
+        let _ = old_ptr.write(&mut ctx.memory, old);
+    }
     crate::interp::note_protection(lpAddress, dwSize, flNewProtect);
     true
 }
