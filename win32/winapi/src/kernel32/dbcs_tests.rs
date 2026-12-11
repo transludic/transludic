@@ -6,8 +6,8 @@
 //! ERROR_INVALID_PARAMETER).
 
 use crate::{
-    kernel32::{last_error, set_last_error},
     kernel32::{IsDBCSLeadByte, IsDBCSLeadByteEx},
+    kernel32::{last_error, set_last_error},
     test_util::{context, context_of, in_own_process},
 };
 

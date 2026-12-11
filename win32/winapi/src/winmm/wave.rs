@@ -544,11 +544,14 @@ pub fn waveOutReset(ctx: &mut Context, hwo: u32) -> u32 {
         return MMSYSERR_INVALHANDLE;
     }
     drain_reset_blocks(ctx);
-    let Some((reset, notify, closed, paused)) = state()
-        .wave
-        .as_ref()
-        .map(|w| (w.reset.clone(), w.notify, w.closed.clone(), w.paused.clone()))
-    else {
+    let Some((reset, notify, closed, paused)) = state().wave.as_ref().map(|w| {
+        (
+            w.reset.clone(),
+            w.notify,
+            w.closed.clone(),
+            w.paused.clone(),
+        )
+    }) else {
         return MMSYSERR_INVALHANDLE;
     };
     // Wine: WINMM_Reset stops the device; the next waveOutWrite starts it again, so a pause

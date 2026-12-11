@@ -139,60 +139,62 @@ fn png_cur() -> Vec<u8> {
 /// ERROR_PATH_NOT_FOUND (kernelbase CreateFileW).
 #[test]
 fn load_cursor_from_file_wine_cases() {
-    in_own_process(concat!(module_path!(), "::load_cursor_from_file_wine_cases"), || {
-        let dir = std::env::temp_dir().join(format!("uicov-curfile2-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_current_dir(&dir).unwrap();
-        let mut ctx = context_of(0x20_0000);
-        let ctx = &mut ctx;
-        crate::kernel32::init_state(0, 0..0);
+    in_own_process(
+        concat!(module_path!(), "::load_cursor_from_file_wine_cases"),
+        || {
+            let dir = std::env::temp_dir().join(format!("uicov-curfile2-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_current_dir(&dir).unwrap();
+            let mut ctx = context_of(0x20_0000);
+            let ctx = &mut ctx;
+            crate::kernel32::init_state(0, 0..0);
 
-        std::fs::write("png.cur", png_cur()).unwrap();
-        assert_eq!(load_a(ctx, "png.cur"), (false, 0));
-        // The PNG cut after its IHDR (no image data): load_png fails.
-        let mut bad = png_cur()[..22 + 8 + 25].to_vec();
-        bad[14..18].copy_from_slice(&(8u32 + 25).to_le_bytes());
-        std::fs::write("badpng.cur", bad).unwrap();
-        assert_eq!(load_a(ctx, "badpng.cur").0, true);
-        // A bad chunk CRC alone: libpng (load_png) only warns; it loads.
-        let mut crc = png_cur();
-        let n = crc.len();
-        crc[n - 1] ^= 0xff; // IEND's CRC
-        std::fs::write("crc.cur", crc).unwrap();
-        assert_eq!(load_a(ctx, "crc.cur"), (false, 0));
-        // An IHDR claiming 20000x20000 RGBA in a small file: no cursor (and no 1.6 GB buffer).
-        let mut huge = png_cur();
-        huge[22 + 16..22 + 20].copy_from_slice(&20000u32.to_be_bytes());
-        huge[22 + 20..22 + 24].copy_from_slice(&20000u32.to_be_bytes());
-        std::fs::write("huge.cur", huge).unwrap();
-        assert_eq!(load_a(ctx, "huge.cur").0, true);
-        // A DIB whose header is there but whose colour image is cut off: create_icon_frame's
-        // "truncated file".
-        let c = cur();
-        std::fs::write("cut.cur", &c[..22 + 48 + 64]).unwrap();
-        let mut cut = c[..22 + 48 + 64].to_vec();
-        cut[14..18].copy_from_slice(&((48 + 64) as u32).to_le_bytes());
-        std::fs::write("cut.cur", &cut).unwrap();
-        assert_eq!(load_a(ctx, "cut.cur"), (true, 0));
+            std::fs::write("png.cur", png_cur()).unwrap();
+            assert_eq!(load_a(ctx, "png.cur"), (false, 0));
+            // The PNG cut after its IHDR (no image data): load_png fails.
+            let mut bad = png_cur()[..22 + 8 + 25].to_vec();
+            bad[14..18].copy_from_slice(&(8u32 + 25).to_le_bytes());
+            std::fs::write("badpng.cur", bad).unwrap();
+            assert_eq!(load_a(ctx, "badpng.cur").0, true);
+            // A bad chunk CRC alone: libpng (load_png) only warns; it loads.
+            let mut crc = png_cur();
+            let n = crc.len();
+            crc[n - 1] ^= 0xff; // IEND's CRC
+            std::fs::write("crc.cur", crc).unwrap();
+            assert_eq!(load_a(ctx, "crc.cur"), (false, 0));
+            // An IHDR claiming 20000x20000 RGBA in a small file: no cursor (and no 1.6 GB buffer).
+            let mut huge = png_cur();
+            huge[22 + 16..22 + 20].copy_from_slice(&20000u32.to_be_bytes());
+            huge[22 + 20..22 + 24].copy_from_slice(&20000u32.to_be_bytes());
+            std::fs::write("huge.cur", huge).unwrap();
+            assert_eq!(load_a(ctx, "huge.cur").0, true);
+            // A DIB whose header is there but whose colour image is cut off: create_icon_frame's
+            // "truncated file".
+            let c = cur();
+            std::fs::write("cut.cur", &c[..22 + 48 + 64]).unwrap();
+            let mut cut = c[..22 + 48 + 64].to_vec();
+            cut[14..18].copy_from_slice(&((48 + 64) as u32).to_le_bytes());
+            std::fs::write("cut.cur", &cut).unwrap();
+            assert_eq!(load_a(ctx, "cut.cur"), (true, 0));
 
-        let mut c = cur();
-        c[38..42].copy_from_slice(&1u32.to_le_bytes()); // BI_RLE8
-        std::fs::write("rle.cur", &c).unwrap();
-        assert_eq!(load_a(ctx, "rle.cur"), (true, 0));
+            let mut c = cur();
+            c[38..42].copy_from_slice(&1u32.to_le_bytes()); // BI_RLE8
+            std::fs::write("rle.cur", &c).unwrap();
+            assert_eq!(load_a(ctx, "rle.cur"), (true, 0));
 
-        let mut a = ani();
-        a[12..16].copy_from_slice(b"xxxx"); // no "anih" chunk
-        std::fs::write("noanih.ani", &a).unwrap();
-        assert_eq!(load_a(ctx, "noanih.ani"), (true, 0));
-        let mut a = ani();
-        a[20 + 32..20 + 36].copy_from_slice(&0u32.to_le_bytes()); // flags without ANI_FLAG_ICON
-        std::fs::write("rawani.ani", &a).unwrap();
-        assert_eq!(load_a(ctx, "rawani.ani"), (true, 0));
+            let mut a = ani();
+            a[12..16].copy_from_slice(b"xxxx"); // no "anih" chunk
+            std::fs::write("noanih.ani", &a).unwrap();
+            assert_eq!(load_a(ctx, "noanih.ani"), (true, 0));
+            let mut a = ani();
+            a[20 + 32..20 + 36].copy_from_slice(&0u32.to_le_bytes()); // flags without ANI_FLAG_ICON
+            std::fs::write("rawani.ani", &a).unwrap();
+            assert_eq!(load_a(ctx, "rawani.ani"), (true, 0));
 
-        assert_eq!(load_a(ctx, ""), (true, 3));
-        set_last_error(0xdead_beef);
-        assert_eq!(LoadCursorFromFileA(ctx, 0), 0);
-        assert_eq!(last_error(), 3);
-    });
+            assert_eq!(load_a(ctx, ""), (true, 3));
+            set_last_error(0xdead_beef);
+            assert_eq!(LoadCursorFromFileA(ctx, 0), 0);
+            assert_eq!(last_error(), 3);
+        },
+    );
 }
-

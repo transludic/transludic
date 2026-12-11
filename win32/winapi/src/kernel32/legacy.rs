@@ -314,7 +314,10 @@ pub fn WritePrivateProfileStringA(
         if let Some(dir) = path.parent()
             && !host::fs::is_dir(dir)
         {
-            log::info!("WritePrivateProfileStringA({file}): making {}", super::WINDOWS_DIR);
+            log::info!(
+                "WritePrivateProfileStringA({file}): making {}",
+                super::WINDOWS_DIR
+            );
             if let Err(e) = host::fs::create_dir(dir) {
                 log::warn!("WritePrivateProfileStringA({file}): {}: {e}", dir.display());
             }

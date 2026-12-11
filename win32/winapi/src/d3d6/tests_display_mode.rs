@@ -12,13 +12,19 @@ fn set_display_mode_sets_user32s() {
         || {
             let mut ctx = context();
             crate::user32::create_host_window("t", 640, 480);
-            assert_eq!(IDirectDraw::SetDisplayMode(&mut ctx, 0, 800, 600, 16), DD_OK);
+            assert_eq!(
+                IDirectDraw::SetDisplayMode(&mut ctx, 0, 800, 600, 16),
+                DD_OK
+            );
             assert_eq!(crate::user32::display_mode(), (800, 600, 16));
             assert_eq!(crate::user32::GetSystemMetrics(&mut ctx, 0), 800);
             assert_eq!(crate::user32::GetSystemMetrics(&mut ctx, 1), 600);
             // RestoreDisplayMode: the registry's mode again (Wine: wined3d_restore_display_modes).
             assert_eq!(IDirectDraw::RestoreDisplayMode(&mut ctx, 0), DD_OK);
-            assert_eq!(crate::user32::display_mode(), crate::user32::registry_mode());
+            assert_eq!(
+                crate::user32::display_mode(),
+                crate::user32::registry_mode()
+            );
         },
     );
 }
@@ -60,9 +66,9 @@ fn last_release_restores_the_registry_mode() {
                 crate::user32::GetSystemMetrics(&mut ctx, 0) as u32,
                 crate::user32::registry_mode().0
             );
-         },
-     );
- }
+        },
+    );
+}
 
 /// A zero width or height is DD_OK doing nothing (Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode,
 /// "Need for Speed Porsche Unleashed expects DD_OK here"): user32's mode and SM_CXSCREEN stay.

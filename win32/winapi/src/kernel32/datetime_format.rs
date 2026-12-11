@@ -55,7 +55,20 @@ fn normalize_date(t: SystemTime) -> Option<SystemTime> {
     if !(1601..=30827).contains(&y) || !(1..=12).contains(&m) {
         return None;
     }
-    let days_in = [31, if leap(y) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let days_in = [
+        31,
+        if leap(y) { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     let mi = m.checked_sub(1)? as usize;
     if d < 1 || d > *days_in.get(mi)? {
         return None;
@@ -128,21 +141,31 @@ fn push_info(out: &mut Vec<u16>, loc: &'static super::locale_data::Locale, lctyp
 /// Wine: dlls/kernelbase/locale.c get_date_format (the picture letters y, M, d, g and quotes;
 /// era names (g) are empty in the carried Gregorian locales).
 // provenance: wine-informed dlls/kernelbase/locale.c get_date_format
-fn date_format(loc: &'static super::locale_data::Locale, flags: u32, time: Option<SystemTime>, format: Option<Vec<u16>>) -> Result<Vec<u16>, u32> {
+fn date_format(
+    loc: &'static super::locale_data::Locale,
+    flags: u32,
+    time: Option<SystemTime>,
+    format: Option<Vec<u16>>,
+) -> Result<Vec<u16>, u32> {
     let override_ = flags & LOCALE_NOUSEROVERRIDE != 0;
     let format = match format {
         None => {
-            let lctype = match flags & (DATE_SHORTDATE | DATE_LONGDATE | DATE_YEARMONTH | DATE_MONTHDAY) {
-                0 | DATE_SHORTDATE => LOCALE_SSHORTDATE,
-                DATE_LONGDATE => LOCALE_SLONGDATE,
-                DATE_YEARMONTH => LOCALE_SYEARMONTH,
-                DATE_MONTHDAY => LOCALE_SMONTHDAY,
-                _ => return Err(ERROR_INVALID_FLAGS),
-            };
-            info_w(loc, lctype).map(|s| s.encode_utf16().collect::<Vec<u16>>()).unwrap_or_default()
+            let lctype =
+                match flags & (DATE_SHORTDATE | DATE_LONGDATE | DATE_YEARMONTH | DATE_MONTHDAY) {
+                    0 | DATE_SHORTDATE => LOCALE_SSHORTDATE,
+                    DATE_LONGDATE => LOCALE_SLONGDATE,
+                    DATE_YEARMONTH => LOCALE_SYEARMONTH,
+                    DATE_MONTHDAY => LOCALE_SMONTHDAY,
+                    _ => return Err(ERROR_INVALID_FLAGS),
+                };
+            info_w(loc, lctype)
+                .map(|s| s.encode_utf16().collect::<Vec<u16>>())
+                .unwrap_or_default()
         }
         Some(f) => {
-            if override_ || flags & (DATE_SHORTDATE | DATE_LONGDATE | DATE_YEARMONTH | DATE_MONTHDAY) != 0 {
+            if override_
+                || flags & (DATE_SHORTDATE | DATE_LONGDATE | DATE_YEARMONTH | DATE_MONTHDAY) != 0
+            {
                 return Err(ERROR_INVALID_FLAGS);
             }
             f
@@ -152,7 +175,12 @@ fn date_format(loc: &'static super::locale_data::Locale, flags: u32, time: Optio
         Some(t) => normalize_date(t).ok_or(ERROR_INVALID_PARAMETER)?,
         None => super::wide::system_time(true),
     };
-    let (year, month, dow, day) = (u32::from(t[0]), u32::from(t[1]), u32::from(t[2]), u32::from(t[3]));
+    let (year, month, dow, day) = (
+        u32::from(t[0]),
+        u32::from(t[1]),
+        u32::from(t[2]),
+        u32::from(t[3]),
+    );
     let mut out = Vec::new();
     let mut p = &format[..];
     while let Some(&first) = p.first() {
@@ -161,9 +189,28 @@ fn date_format(loc: &'static super::locale_data::Locale, flags: u32, time: Optio
             '\'' => quoted(p, count, &mut out),
             'y' => push_num(&mut out, if count <= 2 { year % 100 } else { year }, 2),
             'M' if count <= 2 => push_num(&mut out, month, count),
-            'M' => push_info(&mut out, loc, (if count == 3 { LOCALE_SABBREVMONTHNAME1 } else { LOCALE_SMONTHNAME1 }).wrapping_add(month).wrapping_sub(1)),
+            'M' => push_info(
+                &mut out,
+                loc,
+                (if count == 3 {
+                    LOCALE_SABBREVMONTHNAME1
+                } else {
+                    LOCALE_SMONTHNAME1
+                })
+                .wrapping_add(month)
+                .wrapping_sub(1),
+            ),
             'd' if count <= 2 => push_num(&mut out, day, count),
-            'd' => push_info(&mut out, loc, (if count == 3 { LOCALE_SABBREVDAYNAME1 } else { LOCALE_SDAYNAME1 }).wrapping_add(dow.wrapping_add(6) % 7)),
+            'd' => push_info(
+                &mut out,
+                loc,
+                (if count == 3 {
+                    LOCALE_SABBREVDAYNAME1
+                } else {
+                    LOCALE_SDAYNAME1
+                })
+                .wrapping_add(dow.wrapping_add(6) % 7),
+            ),
             'g' => {}
             _ => out.push(first),
         }
@@ -175,9 +222,16 @@ fn date_format(loc: &'static super::locale_data::Locale, flags: u32, time: Optio
 /// Wine: dlls/kernelbase/locale.c get_time_format (H, h, m, s, t, quotes; the TIME_* flags drop
 /// minutes/seconds/markers with the separator before them).
 // provenance: wine-informed dlls/kernelbase/locale.c get_time_format
-fn time_format(loc: &'static super::locale_data::Locale, flags: u32, time: Option<SystemTime>, format: Option<Vec<u16>>) -> Result<Vec<u16>, u32> {
+fn time_format(
+    loc: &'static super::locale_data::Locale,
+    flags: u32,
+    time: Option<SystemTime>,
+    format: Option<Vec<u16>>,
+) -> Result<Vec<u16>, u32> {
     let format = match format {
-        None => info_w(loc, LOCALE_STIMEFORMAT).map(|s| s.encode_utf16().collect::<Vec<u16>>()).unwrap_or_default(),
+        None => info_w(loc, LOCALE_STIMEFORMAT)
+            .map(|s| s.encode_utf16().collect::<Vec<u16>>())
+            .unwrap_or_default(),
         Some(_) if flags & LOCALE_NOUSEROVERRIDE != 0 => return Err(ERROR_INVALID_FLAGS),
         Some(f) => f,
     };
@@ -206,7 +260,13 @@ fn time_format(loc: &'static super::locale_data::Locale, flags: u32, time: Optio
                 None
             }
             'H' => Some(hour),
-            'h' => Some(if flags & TIME_FORCE24HOURFORMAT != 0 { hour } else if hour % 12 == 0 { 12 } else { hour % 12 }),
+            'h' => Some(if flags & TIME_FORCE24HOURFORMAT != 0 {
+                hour
+            } else if hour % 12 == 0 {
+                12
+            } else {
+                hour % 12
+            }),
             'm' if flags & TIME_NOMINUTESORSECONDS != 0 => {
                 out.truncate(last);
                 skip = true;
@@ -225,10 +285,22 @@ fn time_format(loc: &'static super::locale_data::Locale, flags: u32, time: Optio
                 None
             }
             't' => {
-                let marker = info_w(loc, if hour < 12 { LOCALE_S1159 } else { LOCALE_S2359 }).unwrap_or("");
+                let marker = info_w(
+                    loc,
+                    if hour < 12 {
+                        LOCALE_S1159
+                    } else {
+                        LOCALE_S2359
+                    },
+                )
+                .unwrap_or("");
                 let units: Vec<u16> = marker.encode_utf16().collect();
                 // "t" is the marker's first character, "tt" all of it.
-                out.extend(if count > 1 { &units[..] } else { units.get(..1).unwrap_or(&[]) });
+                out.extend(if count > 1 {
+                    &units[..]
+                } else {
+                    units.get(..1).unwrap_or(&[])
+                });
                 skip = false;
                 None
             }
@@ -254,7 +326,9 @@ fn read_format(ctx: &Context, addr: u32, ansi: bool) -> Result<Option<Vec<u16>>,
     if addr == 0 {
         return Ok(None);
     }
-    crate::user32::guest_text(ctx, addr, ansi).map(Some).ok_or(())
+    crate::user32::guest_text(ctx, addr, ansi)
+        .map(Some)
+        .ok_or(())
 }
 
 /// Writes `text` + NUL (as A or W) into the buffer: the length with the NUL; with `len` 0 only
@@ -275,9 +349,17 @@ fn answer(ctx: &mut Context, text: &[u16], buf: u32, len: i32, ansi: bool) -> i3
         units.push(0);
     }
     let bytes: Vec<u8> = if ansi {
-        units.iter().take(fit).map(|&c| super::unicode_to_cp1252(c).unwrap_or(b'?')).collect()
+        units
+            .iter()
+            .take(fit)
+            .map(|&c| super::unicode_to_cp1252(c).unwrap_or(b'?'))
+            .collect()
     } else {
-        units.iter().take(fit).flat_map(|c| c.to_le_bytes()).collect()
+        units
+            .iter()
+            .take(fit)
+            .flat_map(|c| c.to_le_bytes())
+            .collect()
     };
     if !crate::guest::write_bytes(&mut ctx.memory, buf, &bytes) {
         super::set_last_error(998); // ERROR_NOACCESS
@@ -324,7 +406,11 @@ fn get_format(
         crate::guest::bad_pointer("GetDate/TimeFormat(lpFormat)", lpFormat);
         return 0;
     };
-    let result = if date { date_format(loc, flags, time, format) } else { time_format(loc, flags, time, format) };
+    let result = if date {
+        date_format(loc, flags, time, format)
+    } else {
+        time_format(loc, flags, time, format)
+    };
     match result {
         Ok(text) => answer(ctx, &text, buf, len, ansi),
         Err(e) => {
@@ -337,25 +423,65 @@ fn get_format(
 /// GetDateFormatA. Wine: dlls/kernelbase/locale.c GetDateFormatA -> GetDateFormatW ->
 /// get_date_format.
 #[win32_derive::dllexport]
-pub fn GetDateFormatA(ctx: &mut Context, Locale: u32, dwFlags: u32, lpDate: u32, lpFormat: u32, lpDateStr: u32, cchDate: i32) -> i32 {
-    get_format(ctx, true, true, Locale, dwFlags, lpDate, lpFormat, lpDateStr, cchDate)
+pub fn GetDateFormatA(
+    ctx: &mut Context,
+    Locale: u32,
+    dwFlags: u32,
+    lpDate: u32,
+    lpFormat: u32,
+    lpDateStr: u32,
+    cchDate: i32,
+) -> i32 {
+    get_format(
+        ctx, true, true, Locale, dwFlags, lpDate, lpFormat, lpDateStr, cchDate,
+    )
 }
 
 /// GetDateFormatW. Wine: dlls/kernelbase/locale.c GetDateFormatW.
 #[win32_derive::dllexport]
-pub fn GetDateFormatW(ctx: &mut Context, Locale: u32, dwFlags: u32, lpDate: u32, lpFormat: u32, lpDateStr: u32, cchDate: i32) -> i32 {
-    get_format(ctx, true, false, Locale, dwFlags, lpDate, lpFormat, lpDateStr, cchDate)
+pub fn GetDateFormatW(
+    ctx: &mut Context,
+    Locale: u32,
+    dwFlags: u32,
+    lpDate: u32,
+    lpFormat: u32,
+    lpDateStr: u32,
+    cchDate: i32,
+) -> i32 {
+    get_format(
+        ctx, true, false, Locale, dwFlags, lpDate, lpFormat, lpDateStr, cchDate,
+    )
 }
 
 /// GetTimeFormatA. Wine: dlls/kernelbase/locale.c GetTimeFormatA -> GetTimeFormatW ->
 /// get_time_format.
 #[win32_derive::dllexport]
-pub fn GetTimeFormatA(ctx: &mut Context, Locale: u32, dwFlags: u32, lpTime: u32, lpFormat: u32, lpTimeStr: u32, cchTime: i32) -> i32 {
-    get_format(ctx, false, true, Locale, dwFlags, lpTime, lpFormat, lpTimeStr, cchTime)
+pub fn GetTimeFormatA(
+    ctx: &mut Context,
+    Locale: u32,
+    dwFlags: u32,
+    lpTime: u32,
+    lpFormat: u32,
+    lpTimeStr: u32,
+    cchTime: i32,
+) -> i32 {
+    get_format(
+        ctx, false, true, Locale, dwFlags, lpTime, lpFormat, lpTimeStr, cchTime,
+    )
 }
 
 /// GetTimeFormatW. Wine: dlls/kernelbase/locale.c GetTimeFormatW.
 #[win32_derive::dllexport]
-pub fn GetTimeFormatW(ctx: &mut Context, Locale: u32, dwFlags: u32, lpTime: u32, lpFormat: u32, lpTimeStr: u32, cchTime: i32) -> i32 {
-    get_format(ctx, false, false, Locale, dwFlags, lpTime, lpFormat, lpTimeStr, cchTime)
+pub fn GetTimeFormatW(
+    ctx: &mut Context,
+    Locale: u32,
+    dwFlags: u32,
+    lpTime: u32,
+    lpFormat: u32,
+    lpTimeStr: u32,
+    cchTime: i32,
+) -> i32 {
+    get_format(
+        ctx, false, false, Locale, dwFlags, lpTime, lpFormat, lpTimeStr, cchTime,
+    )
 }

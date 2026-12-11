@@ -38,15 +38,21 @@ mod ddraw;
 #[cfg(test)]
 mod edge_tests;
 #[cfg(test)]
-mod tests_display_mode;
+mod edge_tests_review;
 #[cfg(test)]
-mod tests_focus_window;
+mod tests_batch_a;
+#[cfg(test)]
+mod tests_create_caps;
+#[cfg(test)]
+mod tests_detach_implicit;
+#[cfg(test)]
+mod tests_device3_states;
 #[cfg(test)]
 mod tests_device_target;
 #[cfg(test)]
-mod edge_tests_review;
+mod tests_display_mode;
 #[cfg(test)]
-mod tests_create_caps;
+mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_flip_chain;
 #[cfg(test)]
@@ -54,17 +60,11 @@ mod tests_flip_review;
 #[cfg(test)]
 mod tests_flip_rotate;
 #[cfg(test)]
-mod tests_device3_states;
-#[cfg(test)]
-mod tests_batch_a;
-#[cfg(test)]
-mod tests_detach_implicit;
-#[cfg(test)]
-mod tests_faked_stubs;
-#[cfg(test)]
-mod tests_viewports;
+mod tests_focus_window;
 #[cfg(test)]
 mod tests_texture_load;
+#[cfg(test)]
+mod tests_viewports;
 
 pub use d3d::*;
 pub use ddraw::*;
@@ -945,8 +945,7 @@ fn check_flip_caps(flags: u32, caps: u32, caps2: u32, back_count: u32) -> Result
         });
     }
     if caps & DDSCAPS_PRIMARYSURFACE != 0
-        && (caps & DDSCAPS_TEXTURE != 0
-            || caps & DDSCAPS_COMPLEX != 0 && caps & DDSCAPS_FLIP == 0)
+        && (caps & DDSCAPS_TEXTURE != 0 || caps & DDSCAPS_COMPLEX != 0 && caps & DDSCAPS_FLIP == 0)
     {
         return Err(DDERR_INVALIDCAPS);
     }
@@ -971,8 +970,7 @@ fn check_flip_caps(flags: u32, caps: u32, caps2: u32, back_count: u32) -> Result
         return Err(DDERR_INVALIDPARAMS);
     }
     if managed
-        && (caps & DDSCAPS_TEXTURE == 0
-            || caps & (DDSCAPS_VIDEOMEMORY | DDSCAPS_SYSTEMMEMORY) != 0)
+        && (caps & DDSCAPS_TEXTURE == 0 || caps & (DDSCAPS_VIDEOMEMORY | DDSCAPS_SYSTEMMEMORY) != 0)
     {
         return Err(DDERR_INVALIDCAPS);
     }
@@ -1000,7 +998,11 @@ fn make_flip_chain(ctx: &mut Context, front: u32, count: u32) {
         & !(DDSCAPS_VISIBLE | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER);
     let mut prev = front;
     for i in 0..count {
-        let caps = if i == 0 { base | DDSCAPS_BACKBUFFER } else { base };
+        let caps = if i == 0 {
+            base | DDSCAPS_BACKBUFFER
+        } else {
+            base
+        };
         let back = new_surface_as(ctx, caps, f.caps2, f.width, f.height, f.format, usage);
         let mut st = lock();
         if let Some(b) = st.surfaces.get_mut(&back) {
@@ -1764,11 +1766,7 @@ fn screen_objects() -> Vec<u32> {
             chain.push(b);
         }
     }
-    chain
-        .into_iter()
-        .filter_map(surf)
-        .map(|s| s.obj)
-        .collect()
+    chain.into_iter().filter_map(surf).map(|s| s.obj).collect()
 }
 
 // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_set_palette (LGPL-2.1-or-later)
@@ -1915,8 +1913,14 @@ pub fn blt(
     };
     let sbpp = d3d9::format_block(s.format).1;
     let dbpp = d3d9::format_block(d.format).1;
-    let (sw, sh) = (sr[2].saturating_sub(sr[0]).max(0), sr[3].saturating_sub(sr[1]).max(0));
-    let (dw, dh) = (dr[2].saturating_sub(dr[0]).max(0), dr[3].saturating_sub(dr[1]).max(0));
+    let (sw, sh) = (
+        sr[2].saturating_sub(sr[0]).max(0),
+        sr[3].saturating_sub(sr[1]).max(0),
+    );
+    let (dw, dh) = (
+        dr[2].saturating_sub(dr[0]).max(0),
+        dr[3].saturating_sub(dr[1]).max(0),
+    );
     if sw == 0 || sh == 0 {
         return DD_OK;
     }
@@ -1945,20 +1949,32 @@ pub fn blt(
     let (x0, x1) = span(dr[0], dw, d.width);
     for y in y0..y1 {
         let dy = i64::from(dr[1]).saturating_add(y);
-        let sy = i64::from(sr[1])
-            .saturating_add(y.saturating_mul(i64::from(sh)).checked_div(i64::from(dh)).unwrap_or(0));
+        let sy = i64::from(sr[1]).saturating_add(
+            y.saturating_mul(i64::from(sh))
+                .checked_div(i64::from(dh))
+                .unwrap_or(0),
+        );
         if sy < 0 || sy >= i64::from(s.height) {
             continue;
         }
         for x in x0..x1 {
             let dx = i64::from(dr[0]).saturating_add(x);
-            let sx = i64::from(sr[0])
-                .saturating_add(x.saturating_mul(i64::from(sw)).checked_div(i64::from(dw)).unwrap_or(0));
+            let sx = i64::from(sr[0]).saturating_add(
+                x.saturating_mul(i64::from(sw))
+                    .checked_div(i64::from(dw))
+                    .unwrap_or(0),
+            );
             if sx < 0 || sx >= i64::from(s.width) {
                 continue;
             }
             let row = (sy as u32).wrapping_mul(spitch);
-            let v = read(ctx, sdata.wrapping_add(row).wrapping_add((sx as u32).wrapping_mul(sbpp)), sbpp);
+            let v = read(
+                ctx,
+                sdata
+                    .wrapping_add(row)
+                    .wrapping_add((sx as u32).wrapping_mul(sbpp)),
+                sbpp,
+            );
             if let Some([lo, hi]) = key
                 && v >= lo
                 && v <= hi

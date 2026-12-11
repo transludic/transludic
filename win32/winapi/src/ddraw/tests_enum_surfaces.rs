@@ -183,7 +183,11 @@ fn can_be_created_primary_beside_a_live_one() {
                 IDirectDraw::EnumSurfaces(ctx, dd, CANBECREATED | MATCH, DESC, 0, CALLBACK_3),
                 DD::OK
             );
-            assert_eq!(seen.borrow().n, 1, "Wine: one callback for the trial primary");
+            assert_eq!(
+                seen.borrow().n,
+                1,
+                "Wine: one callback for the trial primary"
+            );
             assert!(
                 window.borrow().ddraw_primary,
                 "the live primary keeps the window"

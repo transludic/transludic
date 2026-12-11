@@ -2,9 +2,9 @@ use std::sync::{Mutex, MutexGuard};
 
 mod time;
 pub use time::*;
-mod wave;
 #[cfg(test)]
 mod pause_tests;
+mod wave;
 pub use wave::*;
 mod misc;
 pub use misc::*;
