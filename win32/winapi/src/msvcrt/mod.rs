@@ -39,6 +39,8 @@ mod environ_tests;
 #[cfg(test)]
 mod finite_tests;
 mod heap;
+#[cfg(test)]
+mod iob_controlfp_tests;
 mod locale;
 mod locale_cp1252;
 #[cfg(test)]
