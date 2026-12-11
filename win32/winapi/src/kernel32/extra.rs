@@ -174,39 +174,44 @@ pub fn HeapWalk(_ctx: &mut Context, _hHeap: u32, _lpEntry: u32) -> bool {
 
 // ---- paths and drives
 
-/// Absolute, normalized Windows path for `name` (relative to the current directory).
+/// Absolute, normalized Windows path for `name` (relative to the current directory), as
+/// GetFullPathName gives it: the guest path model's text (kernel32/cwd.rs), so it names the file
+/// resolve_path opens. "\\?\" and "\\.\" device names and UNC names keep their prefix ("\\?\",
+/// "\\.\", "\\server\share"), ".." stopping there (Wine: dlls/ntdll/path.c get_full_path_helper,
+/// RtlPathTypeLocalDevice / RtlPathTypeUncAbsolute, and collapse_path).
 pub(crate) fn full_path(name: &str) -> String {
-    let name = name.replace('/', "\\");
-    let joined = if name.len() >= 2 && name.as_bytes()[1] == b':' {
-        // "C:dir" (no backslash after the colon) is relative to the drive's current directory:
-        // C:'s is the current directory (the Dark Engine asks for "C:." for its install path).
-        let cur = current_dir_win();
-        if !name[2..].starts_with('\\') && name[..2].eq_ignore_ascii_case(&cur[..2]) {
-            format!("{}\\{}", cur.trim_end_matches('\\'), &name[2..])
+    let s = name.replace('/', "\\");
+    if let Some(rest) = s.strip_prefix("\\\\") {
+        // The prefix kept: "\\?\" / "\\.\" (4 characters), or "\\server\share".
+        let (prefix, tail) = if rest.starts_with("?\\") || rest.starts_with(".\\") {
+            s.split_at_checked(4).unwrap_or((&s, ""))
         } else {
-            name
-        }
-    } else if name.starts_with('\\') {
-        format!("C:{name}")
-    } else {
-        format!("{}\\{name}", current_dir_win().trim_end_matches('\\'))
-    };
-    let (drive, rest) = joined.split_at(2);
-    let mut parts: Vec<&str> = Vec::new();
-    for p in rest.split('\\') {
-        match p {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
+            let mut seps = rest.match_indices('\\').map(|(i, _)| i.saturating_add(2));
+            let end = seps.nth(1).unwrap_or(s.len());
+            s.split_at_checked(end).unwrap_or((&s, ""))
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for p in tail.split('\\') {
+            match p {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                p => parts.push(p),
             }
-            p => parts.push(p),
         }
+        let mut out = prefix.trim_end_matches('\\').to_string();
+        // "\\?\" keeps its separator; "\\server\share" gets one only before more.
+        if prefix.len() == 4 || !parts.is_empty() {
+            out.push('\\');
+        }
+        out.push_str(&parts.join("\\"));
+        if s.ends_with('\\') && !parts.is_empty() {
+            out.push('\\');
+        }
+        return out;
     }
-    let mut out = format!("{drive}\\{}", parts.join("\\"));
-    if joined.ends_with('\\') && !parts.is_empty() {
-        out.push('\\');
-    }
-    out
+    super::cwd::guest_path(&s).text()
 }
 
 fn get_full_path_name(
@@ -286,10 +291,8 @@ fn is_cdrom(root: Option<String>) -> bool {
 /// Whether the current directory is on the CD-ROM. (Its root is a directory of C:, so the
 /// current directory reads as a C: path there: compared as host paths.)
 fn current_dir_on_cdrom() -> bool {
-    let cur = super::resolve_real(&super::file::current_dir_win());
-    super::file::cdrom().is_some_and(|cd| {
-        cur.starts_with(super::resolve_real(&format!("{}:\\", cd.letter as char)))
-    })
+    let cur = super::cwd::current_drive();
+    super::file::cdrom().is_some_and(|cd| cur == cd.letter)
 }
 
 /// GetDriveType. Wine: dlls/kernelbase/volume.c GetDriveTypeW opens the root as a directory
@@ -872,8 +875,11 @@ pub fn ReadProcessMemory(
     true
 }
 
-/// No named events exist outside the process; one created by this process isn't found by
-/// name either (ERROR_FILE_NOT_FOUND), which reads as "no other instance running".
+/// OpenEventA: a named event this process made (names are case-sensitive), with one more
+/// reference; a name another kind of object has is ERROR_INVALID_HANDLE, an unknown one
+/// ERROR_FILE_NOT_FOUND, NULL ERROR_INVALID_PARAMETER (issue 1085; kernel32 tests sync.c
+/// 640-675). There are no other processes, so no events of theirs.
+// Wine: dlls/kernelbase/sync.c OpenEventA, OpenEventW (get_open_object_attributes, NtOpenEvent)
 #[win32_derive::dllexport]
 pub fn OpenEventA(
     ctx: &mut Context,
@@ -881,14 +887,46 @@ pub fn OpenEventA(
     _bInheritHandle: bool,
     lpName: u32,
 ) -> u32 {
-    let name = if lpName == 0 {
-        String::new()
-    } else {
-        ctx.memory.read_str(lpName)
+    let name = (lpName != 0).then(|| ctx.memory.read_str(lpName).to_string());
+    open_event(name)
+}
+
+// Wine: dlls/kernelbase/sync.c OpenEventW
+#[win32_derive::dllexport]
+pub fn OpenEventW(
+    ctx: &mut Context,
+    _dwDesiredAccess: u32,
+    _bInheritHandle: bool,
+    lpName: u32,
+) -> u32 {
+    let name = (lpName != 0).then(|| ctx.memory.read_wstr(lpName).to_string_lossy());
+    open_event(name)
+}
+
+fn open_event(name: Option<String>) -> u32 {
+    let Some(name) = name else {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
     };
-    log::debug!("OpenEventA({name:?}): not found");
-    set_last_error(2);
-    0
+    let mut k = super::lock();
+    let Some(&h) = k.names.get(&name) else {
+        drop(k);
+        set_last_error(2); // ERROR_FILE_NOT_FOUND
+        return 0;
+    };
+    match k.objects.get_mut(h) {
+        Some(obj @ super::Object::Event(_)) => {
+            if let Some(refs) = obj.refs() {
+                *refs = refs.wrapping_add(1);
+            }
+            h.to_raw()
+        }
+        _ => {
+            drop(k);
+            set_last_error(6); // ERROR_INVALID_HANDLE (another kind of object)
+            0
+        }
+    }
 }
 
 /// DisableThreadLibraryCalls. Wine: dlls/kernelbase/loader.c DisableThreadLibraryCalls
@@ -998,7 +1036,11 @@ fn private_profile_int(ctx: &Context, app: u32, key: u32, default: i32, file: &s
         );
         return default;
     }
-    let (app, key) = (ctx.memory.read_str(app), ctx.memory.read_str(key));
+    // (Decoded as the file is: the same code page as GetPrivateProfileStringA's names.)
+    let (app, key) = (
+        ansi_text(&cstr_bytes(ctx, app)),
+        ansi_text(&cstr_bytes(ctx, key)),
+    );
     profile_int(profile_value(file, &app, &key).as_deref(), default)
 }
 
@@ -1021,6 +1063,12 @@ pub(crate) fn ini_file_mapped(file: &str) -> bool {
 /// as faked. Wine first looks up HKLM\\...\\IniFileMapping, which can redirect a file's section to
 /// the registry; there are no such mappings here (faked).
 fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
+    profile_lookup(file, app, key).ok().flatten()
+}
+
+/// `profile_value`, telling a file that didn't open (Err) from one without the key (Ok(None)):
+/// GetPrivateProfileString copies the default differently in the two cases.
+fn profile_lookup(file: &str, app: &str, key: &str) -> Result<Option<String>, ()> {
     if ini_file_mapped(file) {
         crate::faked::faked!(
             "kernel32",
@@ -1038,7 +1086,7 @@ fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
                 "GetProfile*/GetPrivateProfile*(win.ini): there is no win.ini, read as one without the key"
             );
             set_last_error(0);
-            return None;
+            return Ok(None);
         }
         Err(_) => {
             // CreateFileW's error: ERROR_PATH_NOT_FOUND when the directory is missing too.
@@ -1047,10 +1095,16 @@ fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
                 .parent()
                 .is_none_or(|d| d.as_os_str().is_empty() || host::fs::is_dir(d));
             set_last_error(if dir_ok { 2 } else { 3 });
-            return None;
+            return Err(());
         }
     };
-    let text = String::from_utf8_lossy(&data);
+    // The file's ANSI code page (Windows-1252), so an A caller gets the file's bytes back
+    // (issue 1089; Wine converts with the ANSI code page both ways). A UTF-8 file with its BOM
+    // is decoded as UTF-8, as Wine's PROFILE_Load detects it.
+    let text: String = match data.strip_prefix(b"\xef\xbb\xbf") {
+        Some(utf8) => String::from_utf8_lossy(utf8).into_owned(),
+        None => ansi_text(&data),
+    };
     let mut in_app = false;
     for line in text.lines() {
         let line = line.trim();
@@ -1060,10 +1114,10 @@ fn profile_value(file: &str, app: &str, key: &str) -> Option<String> {
             && let Some((k, v)) = line.split_once('=')
             && k.trim().eq_ignore_ascii_case(key)
         {
-            return Some(v.trim().to_string());
+            return Ok(Some(v.trim().to_string()));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Wine: dlls/kernel32/profile.c PROFILE_CopyEntry: the value copied into a buffer of `len`
@@ -1184,12 +1238,13 @@ fn private_profile_string(
         return 0;
     }
     let file = file.to_string();
-    let value = if lpAppName != 0 && lpKeyName != 0 {
+    let found = if lpAppName != 0 && lpKeyName != 0 {
+        // (Decoded as the file is: the same code page.)
         let (app, key) = (
-            ctx.memory.read_str(lpAppName),
-            ctx.memory.read_str(lpKeyName),
+            ansi_text(&cstr_bytes(ctx, lpAppName)),
+            ansi_text(&cstr_bytes(ctx, lpKeyName)),
         );
-        let v = profile_value(&file, &app, &key);
+        let v = profile_lookup(&file, &app, &key);
         log::debug!("GetPrivateProfileString({file}, [{app}] {key}) = {v:?}");
         v
     } else {
@@ -1197,25 +1252,63 @@ fn private_profile_string(
         ctx.memory.write::<u16>(lpReturnedString, 0);
         return 0;
     };
-    let value = value.unwrap_or_else(|| {
-        if lpDefault != 0 {
-            ctx.memory.read_str(lpDefault)
-        } else {
-            String::new()
-        }
-    });
-    let n = value.len().min((nSize as usize).saturating_sub(1));
+    // The default, decoded as the file is, without trailing spaces (the first character
+    // stays) (issue 1088).
+    let mut default: String = ansi_text(&cstr_bytes(ctx, lpDefault));
+    while default.len() > 1 && default.ends_with(' ') {
+        default.pop();
+    }
+    let len = nSize as usize;
+    let out = match found {
+        // An opened file: the value, or the default, through PROFILE_CopyEntry (a pair of
+        // surrounding quotes dropped).
+        Ok(v) => profile_copy_entry(v.as_deref().unwrap_or(&default), len),
+        // A file that didn't open: the default as lstrcpyn copies it.
+        Err(()) => default.chars().take(len.saturating_sub(1)).collect(),
+    };
+    // Back to the ANSI code page (a character it lacks, from a UTF-8 file, is '?').
+    let mut bytes: Vec<u8> = out
+        .encode_utf16()
+        .map(|u| super::nls::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .collect();
+    // At most nSize - 1 bytes and the NUL: a character outside the BMP is two UTF-16 units and
+    // so two '?' bytes, which can outgrow the characters counted above. Wine:
+    // dlls/kernel32/profile.c GetPrivateProfileStringA converts with WideCharToMultiByte into
+    // len - 1 bytes (review of 4cb25af6).
+    bytes.truncate(len.saturating_sub(1));
     // Wine: dlls/kernel32/profile.c GetPrivateProfileStringA stores the string (a bad pointer
     // faults: guest::bad_pointer, 0).
-    if !crate::guest::write_cstr(
-        &mut ctx.memory,
-        lpReturnedString,
-        value.as_bytes().get(..n).unwrap_or(&[]),
-    ) {
+    if !crate::guest::write_cstr(&mut ctx.memory, lpReturnedString, &bytes) {
         crate::guest::bad_pointer("GetPrivateProfileStringA", lpReturnedString);
         return 0;
     }
-    n as u32
+    bytes.len() as u32
+}
+
+/// `bytes` in the ANSI code page (Windows-1252) as text.
+fn ansi_text(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .iter()
+        .map(|&b| super::nls::cp1252_to_unicode(b))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// The bytes of the NUL-terminated string at `addr` (none for NULL, or where memory ends).
+fn cstr_bytes(ctx: &Context, addr: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    if addr == 0 {
+        return out;
+    }
+    let mut at = addr;
+    while let Some(&b) = crate::guest::bytes(&ctx.memory, at, 1).and_then(|s| s.first()) {
+        if b == 0 {
+            break;
+        }
+        out.push(b);
+        at = at.wrapping_add(1);
+    }
+    out
 }
 
 /// GetPrivateProfileIntA. Wine: dlls/kernel32/profile.c GetPrivateProfileIntA

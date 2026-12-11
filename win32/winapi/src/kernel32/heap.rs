@@ -154,6 +154,11 @@ pub fn HeapSize(
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return u32::MAX;
     };
+    // A pointer that isn't a block of the heap: the same (its header isn't read).
+    if !heap.owns(lpMem.addr) {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return u32::MAX;
+    }
     heap.size(&mut ctx.memory, lpMem.addr)
 }
 
@@ -189,6 +194,13 @@ fn heap_realloc(
     addr: u32,
     bytes: u32,
 ) -> u32 {
+    // Wine: dlls/ntdll/heap.c RtlReAllocateHeap -> unsafe_block_from_ptr: a pointer that isn't
+    // a block of the heap is NULL with ERROR_INVALID_PARAMETER (issue 1074; its header was read
+    // and its bytes copied, past guest memory for a stray pointer).
+    if !heap.owns(addr) {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
     let old_size = heap.size(mem, addr);
     if flags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY) {
         // The block must not move (msvcrt's _expand): a shrink keeps it where it is, with its
@@ -214,8 +226,14 @@ fn heap_realloc(
         return 0;
     };
     let n = old_size.min(bytes) as usize;
-    mem.bytes
-        .copy_within(addr as usize..addr as usize + n, new_addr as usize);
+    if !crate::guest::copy(mem, new_addr, addr, n) {
+        // (A header claiming more than guest memory holds: a corrupt block, failed, the new
+        // block freed and the old one left as it was.)
+        log::error!("HeapReAlloc: block {addr:#x}+{n:#x} isn't guest memory");
+        heap.free(mem, new_addr);
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
     if flags.contains(HEAP_FLAGS::ZERO_MEMORY)
         && bytes > old_size
         && !crate::guest::fill(

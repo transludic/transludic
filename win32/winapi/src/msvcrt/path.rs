@@ -445,7 +445,7 @@ pub fn _chdir(ctx: &mut Context, path: u32) -> i32 {
     }
     // Through kernel32 (its CURRENT_DIR), so GetCurrentDirectory, _getcwd and relative paths
     // see the change (Wine: msvcrt _chdir calls SetCurrentDirectoryW).
-    match kernel32::change_dir(&p) {
+    match kernel32::set_current_dir(&name) {
         Ok(()) => 0,
         Err(e) => {
             set_ioerr(ctx, &e);
