@@ -441,7 +441,12 @@ impl Renderer {
                 glow::PixelUnpackData::Slice(Some(rgba)),
             );
             let k = self.scale as i32;
-            gl.viewport(0, 0, self.width as i32 * k, self.height as i32 * k);
+            gl.viewport(
+                0,
+                0,
+                (self.width as i32).saturating_mul(k),
+                (self.height as i32).saturating_mul(k),
+            );
             t
         };
         // Forget what the last draw set: this one changes the matrix, texture and environment.

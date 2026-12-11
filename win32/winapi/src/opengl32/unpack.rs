@@ -171,7 +171,7 @@ pub fn layout(
     if width == 0 || height == 0 {
         return Some((first, row, 0));
     }
-    let last_row = (height as usize - 1).checked_mul(row)?;
+    let last_row = (height as usize).saturating_sub(1).checked_mul(row)?;
     let total = first
         .checked_add(last_row)?
         .checked_add((width as usize).checked_mul(gsize)?)?;
@@ -215,7 +215,7 @@ fn half(h: u16) -> f32 {
         0 => man * 2f32.powi(-24),
         31 if man == 0.0 => f32::INFINITY,
         31 => f32::NAN,
-        _ => (1.0 + man / 1024.0) * 2f32.powi(exp - 15),
+        _ => (1.0 + man / 1024.0) * 2f32.powi(exp.saturating_sub(15)),
     }
 }
 
@@ -249,9 +249,14 @@ pub fn unpack(
                     let total: u32 = bits.iter().sum();
                     let mut below = 0;
                     for (&ci, &n) in comps.iter().zip(bits) {
-                        let shift = if rev { below } else { total - below - n };
-                        below += n;
-                        let max = (1u32 << n) - 1;
+                        let shift = if rev {
+                            below
+                        } else {
+                            total.saturating_sub(below).saturating_sub(n)
+                        };
+                        below = below.saturating_add(n);
+                        // n < 32 for every packed type; 32 would mean all bits.
+                        let max = 1u32.checked_shl(n).unwrap_or(0).wrapping_sub(1);
                         if let Some(c) = v.get_mut(ci) {
                             *c = ((x >> shift) & max) as f32 / max as f32;
                         }
