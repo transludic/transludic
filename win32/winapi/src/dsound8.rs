@@ -830,10 +830,14 @@ fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u
 /// Take `buffer`'s effects out of FX.
 fn take_fx(buffer: u32) -> Vec<Filter> {
     let mut fx = FX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    match fx.iter().position(|(b, _)| *b == buffer) {
-        Some(i) => fx.swap_remove(i).1,
-        None => Vec::new(),
-    }
+    let mut taken = Vec::new();
+    fx.retain_mut(|(b, filters)| {
+        if *b == buffer {
+            taken = std::mem::take(filters);
+        }
+        *b != buffer
+    });
+    taken
 }
 
 /// Release `buffer`'s effects (SetFX removing them, or the buffer going). Called without
@@ -902,7 +906,9 @@ fn set_fx(ctx: &mut Context, this: u32, count: u32, descs: u32, codes: u32) -> u
     ctx.memory.write::<u32>(dmt.wrapping_add(64), format_len); // cbFormat
     ctx.memory.write::<u32>(dmt.wrapping_add(68), pb_format);
     if let Some(dst) = crate::guest::bytes_mut(&mut ctx.memory, pb_format, format.len()) {
-        dst.copy_from_slice(&format);
+        for (d, s) in dst.iter_mut().zip(&format) {
+            *d = *s;
+        }
     }
 
     let mut hr = S_OK;
