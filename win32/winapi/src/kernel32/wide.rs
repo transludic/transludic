@@ -63,11 +63,39 @@ pub fn GetCurrentDirectoryW(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
-    ok_or_error(
-        super::file::set_current_dir(&name),
-        "SetCurrentDirectoryW",
-        &name,
-    )
+    set_current_directory(&name, "SetCurrentDirectoryW")
+}
+
+/// The error for a host path that isn't there: ERROR_PATH_NOT_FOUND when its directory is
+/// missing too, else ERROR_FILE_NOT_FOUND (Wine: NtCreateFile/NtOpenFile's
+/// STATUS_OBJECT_PATH_NOT_FOUND and STATUS_OBJECT_NAME_NOT_FOUND).
+pub(crate) fn not_found_code(path: &std::path::Path) -> u32 {
+    let parent_missing = path
+        .parent()
+        .is_some_and(|p| !p.as_os_str().is_empty() && !super::file::is_merged_dir(p));
+    if parent_missing { 3 } else { 2 }
+}
+
+/// SetCurrentDirectory's result, with the last error Wine's RtlSetCurrentDirectory_U gives a
+/// failure (dlls/ntdll/path.c: NtOpenFile of the directory): a missing directory
+/// ERROR_FILE_NOT_FOUND, one under a missing directory ERROR_PATH_NOT_FOUND (kernel32 tests
+/// directory.c 535-542), a file ERROR_DIRECTORY (STATUS_NOT_A_DIRECTORY).
+pub(crate) fn set_current_directory(name: &str, what: &str) -> bool {
+    match super::file::set_current_dir(name) {
+        Ok(()) => {
+            log::debug!("{what}({name:?})");
+            true
+        }
+        Err(err) => {
+            log::warn!("{what}({name:?}): {err}");
+            set_last_error(match err.kind() {
+                std::io::ErrorKind::NotFound => not_found_code(&resolve_path(name)),
+                std::io::ErrorKind::NotADirectory => 267, // ERROR_DIRECTORY
+                _ => io_error_code(&err),
+            });
+            false
+        }
+    }
 }
 
 pub(crate) fn file_attributes(name: &str) -> u32 {
@@ -81,10 +109,7 @@ pub(crate) fn file_attributes(name: &str) -> u32 {
         if super::file::is_merged_dir(&path) {
             return FILE_ATTRIBUTE_DIRECTORY;
         }
-        let parent_missing = path
-            .parent()
-            .is_some_and(|p| !p.as_os_str().is_empty() && !super::file::is_merged_dir(p));
-        set_last_error(if parent_missing { 3 } else { 2 });
+        set_last_error(not_found_code(&path));
         return INVALID_FILE_ATTRIBUTES;
     }
     if host::fs::is_dir(&path) {
@@ -695,14 +720,8 @@ pub fn CreateDirectoryA(
     lpPathName: Ptr<u8>,
     _lpSecurityAttributes: u32,
 ) -> bool {
-    let name = ctx.memory.read_str(lpPathName.addr);
-    match create_dir_guest(&name) {
-        Ok(path) => {
-            super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
-            true
-        }
-        Err(e) => ok_or_error(Err::<(), _>(e), "CreateDirectoryA", &name),
-    }
+    let name = (lpPathName.addr != 0).then(|| ctx.memory.read_str(lpPathName.addr).to_string());
+    create_directory(name.as_deref(), "CreateDirectoryA")
 }
 
 // Wine: dlls/kernelbase/file.c CreateDirectoryW
@@ -712,13 +731,43 @@ pub fn CreateDirectoryW(
     lpPathName: Ptr<u16>,
     _lpSecurityAttributes: u32,
 ) -> bool {
-    let name = wstr(ctx, lpPathName);
-    match create_dir_guest(&name) {
+    let name = (lpPathName.addr != 0).then(|| wstr(ctx, lpPathName));
+    create_directory(name.as_deref(), "CreateDirectoryW")
+}
+
+/// CreateDirectory of `name` (None: NULL), with Wine's errors (dlls/kernelbase/file.c
+/// CreateDirectoryW, kernel32 tests directory.c 185-250): a NULL or empty name doesn't convert
+/// to an NT path (ERROR_PATH_NOT_FOUND); a name with a character no file name may hold ('*',
+/// '?', '<', '>', '|', '"') is STATUS_OBJECT_NAME_INVALID (ERROR_INVALID_NAME), and nothing is
+/// made; a missing parent ERROR_PATH_NOT_FOUND; an existing name ERROR_ALREADY_EXISTS.
+fn create_directory(name: Option<&str>, what: &str) -> bool {
+    let name = name.unwrap_or_default();
+    if name.is_empty() {
+        set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return false;
+    }
+    let bare = ["\\\\?\\", "\\\\.\\"]
+        .iter()
+        .find_map(|p| name.strip_prefix(*p))
+        .unwrap_or(name);
+    if bare.contains(['*', '?', '<', '>', '|', '"']) {
+        log::warn!("{what}({name:?}): not a valid name");
+        set_last_error(123); // ERROR_INVALID_NAME
+        return false;
+    }
+    match create_dir_guest(name) {
         Ok(path) => {
             super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
             true
         }
-        Err(e) => ok_or_error(Err::<(), _>(e), "CreateDirectoryW", &name),
+        Err(err) => {
+            log::warn!("{what}({name:?}): {err}");
+            set_last_error(match err.kind() {
+                std::io::ErrorKind::NotFound => 3, // ERROR_PATH_NOT_FOUND: the parent
+                _ => io_error_code(&err),
+            });
+            false
+        }
     }
 }
 

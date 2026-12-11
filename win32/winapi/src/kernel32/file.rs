@@ -1565,16 +1565,7 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    match set_current_dir(&name) {
-        Ok(()) => {
-            log::debug!("SetCurrentDirectoryA({name:?})");
-            true
-        }
-        Err(err) => {
-            log::warn!("SetCurrentDirectoryA({name:?}): {err}");
-            false
-        }
-    }
+    super::wide::set_current_directory(&name, "SetCurrentDirectoryA")
 }
 
 /// State of an in-progress FindFirstFile/FindNextFile iteration.
