@@ -30,6 +30,14 @@ struct Apartments {
     /// Holds on the multithreaded apartment without a thread in it (Wine's
     /// CoIncrementMTAUsage, which a DirectSound device takes while it exists).
     mta_usage: u32,
+    /// The multithreaded apartment's id: 0 for the first, a fresh one for each later one (Wine
+    /// makes a new apartment, with a new oxid), so a class registered in an MTA that ended is
+    /// never found by the next (issue 1342).
+    mta_id: u64,
+    /// Apartments that ended, by id, whose registered class objects are still to be revoked
+    /// (ole32_inproc::revoke_apartment needs a Context, which mta_usage has not): done by the
+    /// next CoInitialize(Ex), CoUninitialize or thread exit.
+    ended: Vec<u64>,
 }
 
 impl Apartments {
@@ -69,8 +77,22 @@ impl Apartments {
         self.threads.remove(&thread);
         if mta {
             self.mta_threads = self.mta_threads.saturating_sub(1);
-        } else if self.main_sta == Some(thread) {
-            self.main_sta = None;
+            self.mta_maybe_ended();
+        } else {
+            if self.main_sta == Some(thread) {
+                self.main_sta = None;
+            }
+            self.ended.push(u64::from(thread) + 1);
+        }
+    }
+
+    /// The MTA ended when it has neither a thread nor a hold left: its id goes to `ended`, and
+    /// the next MTA gets a fresh one (above u32 + 1, past every STA's thread id + 1).
+    // Wine: dlls/combase/apartment.c apartment_release (refs 0: apartment_revoke_all_classes)
+    fn mta_maybe_ended(&mut self) {
+        if self.mta_threads == 0 && self.mta_usage == 0 {
+            self.ended.push(self.mta_id);
+            self.mta_id = self.mta_id.max(1 << 32).saturating_add(1);
         }
     }
 
@@ -92,14 +114,14 @@ impl Apartments {
 }
 
 impl Apartments {
-    /// The apartment `thread` is in, as an id: 0 the multithreaded one (the thread's own, or
+    /// The apartment `thread` is in, as an id: `mta_id` the multithreaded one (the thread's own, or
     /// implicitly while the process has one), else its single-threaded one; None outside any.
     // Wine: dlls/combase/apartment.c apartment_get_current_or_mta (an apartment's oxid)
     fn apartment_id(&self, thread: u32) -> Option<u64> {
         match self.threads.get(&thread) {
-            Some((true, _)) => Some(0),
+            Some((true, _)) => Some(self.mta_id),
             Some((false, _)) => Some(u64::from(thread) + 1),
-            None if self.mta_threads > 0 || self.mta_usage > 0 => Some(0),
+            None if self.mta_threads > 0 || self.mta_usage > 0 => Some(self.mta_id),
             None => None,
         }
     }
@@ -122,10 +144,11 @@ fn apartments<R>(f: impl FnOnce(&mut Apartments) -> R) -> R {
 // Wine: dlls/combase/combase.c CoIncrementMTAUsage / CoDecrementMTAUsage (the MTA's refcount)
 pub(crate) fn mta_usage(hold: bool) {
     apartments(|a| {
-        a.mta_usage = if hold {
-            a.mta_usage.saturating_add(1)
-        } else {
-            a.mta_usage.saturating_sub(1)
+        if hold {
+            a.mta_usage = a.mta_usage.saturating_add(1);
+        } else if a.mta_usage > 0 {
+            a.mta_usage -= 1;
+            a.mta_maybe_ended();
         }
     });
 }
@@ -134,28 +157,38 @@ pub(crate) fn mta_usage(hold: bool) {
 // Wine: dlls/ole32/compobj.c CoInitialize
 #[win32_derive::dllexport]
 pub fn CoInitialize(ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
+    revoke_ended(ctx);
     apartments(|a| a.enter(ctx.thread_id, COINIT_APARTMENTTHREADED))
 }
 
 // Wine: dlls/combase/combase.c CoUninitialize (leave_apartment)
 #[win32_derive::dllexport]
 pub fn CoUninitialize(ctx: &mut Context) {
-    // The apartment that ends takes its registered class objects with it (issue 1342).
-    // Wine: dlls/combase/apartment.c apartment_release -> apartment_revoke_all_classes
-    let ended = apartments(|a| {
-        let before = a.threads.get(&ctx.thread_id).map(|&(mta, _)| mta);
-        a.leave(ctx.thread_id);
-        match before {
-            Some(false) if !a.threads.contains_key(&ctx.thread_id) => {
-                Some(u64::from(ctx.thread_id) + 1)
-            }
-            Some(true) if a.mta_threads == 0 && a.mta_usage == 0 => Some(0),
-            _ => None,
-        }
-    });
-    if let Some(apartment) = ended {
+    apartments(|a| a.leave(ctx.thread_id));
+    revoke_ended(ctx);
+}
+
+/// The apartments that ended (Apartments::ended) take their registered class objects with
+/// them (issue 1342), outside the apartments' lock: Release calls back into the program.
+// Wine: dlls/combase/apartment.c apartment_release -> apartment_revoke_all_classes
+fn revoke_ended(ctx: &mut Context) {
+    let ended = apartments(|a| std::mem::take(&mut a.ended));
+    for apartment in ended {
         crate::ole32_inproc::revoke_apartment(ctx, apartment);
     }
+}
+
+/// A thread exits (kernel32 exit_thread): it leaves its apartment however many
+/// CoInitialize(Ex) calls it made, and an apartment that ends with it is revoked.
+// Wine: dlls/combase/combase.c DllMain DLL_THREAD_DETACH, com_cleanup_tlsdata (apartment_release)
+pub(crate) fn thread_exiting(ctx: &mut Context) {
+    apartments(|a| {
+        if let Some((_, inits)) = a.threads.get_mut(&ctx.thread_id) {
+            *inits = 1;
+        }
+        a.leave(ctx.thread_id);
+    });
+    revoke_ended(ctx);
 }
 
 /// CoRegisterClassObject: `pUnk` serves `rclsid` to this apartment's CoGetClassObject and
@@ -792,6 +825,7 @@ pub fn OleRun(ctx: &mut Context, pUnknown: u32) -> u32 {
 // Wine: dlls/combase/combase.c CoInitializeEx
 #[win32_derive::dllexport]
 pub fn CoInitializeEx(ctx: &mut Context, _pvReserved: u32, dwCoInit: u32) -> u32 {
+    revoke_ended(ctx);
     apartments(|a| a.enter(ctx.thread_id, dwCoInit))
 }
 

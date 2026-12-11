@@ -195,3 +195,61 @@ fn register_errors_as_wine() {
         CoUninitialize(&mut ctx);
     });
 }
+
+const COINIT_MULTITHREADED: u32 = 0;
+
+/// A multithreaded apartment that ends through its last CoDecrementMTAUsage-style hold
+/// (a DirectSound device going, dsound_device.rs) takes its classes with it, as Wine's
+/// apartment_release -> apartment_revoke_all_classes: the next MTA doesn't find them, and the
+/// object is released (review of issue 1342, finding a).
+#[test]
+fn mta_ended_by_usage_revokes() {
+    in_own_process(
+        concat!(module_path!(), "::mta_ended_by_usage_revokes"),
+        || {
+            let (mut ctx, calls) = setup();
+            assert_eq!(CoInitializeEx(&mut ctx, 0, COINIT_MULTITHREADED), S_OK);
+            assert_eq!(
+                register(&mut ctx, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE),
+                S_OK
+            );
+            crate::ole32::mta_usage(true);
+            CoUninitialize(&mut ctx);
+            assert_eq!(
+                calls.borrow().len(),
+                1,
+                "the MTA lives on: still registered"
+            );
+            crate::ole32::mta_usage(false);
+            assert_eq!(CoInitializeEx(&mut ctx, 0, COINIT_MULTITHREADED), S_OK);
+            assert_eq!(get(&mut ctx), REGDB_E_CLASSNOTREG);
+            assert_eq!(*calls.borrow(), [CALLBACK_1, CALLBACK_1], "released");
+            CoUninitialize(&mut ctx);
+        },
+    );
+}
+
+/// A thread that exits inside its apartment without CoUninitialize ends it (Wine: DLL_THREAD_DETACH,
+/// com_cleanup_tlsdata -> apartment_release): its classes are revoked and released, and a later
+/// thread with the same id starts afresh (review of issue 1342, finding b).
+#[test]
+fn thread_exit_revokes() {
+    in_own_process(concat!(module_path!(), "::thread_exit_revokes"), || {
+        let (mut ctx, calls) = setup();
+        assert_eq!(CoInitializeEx(&mut ctx, 0, COINIT_APARTMENTTHREADED), S_OK);
+        assert_eq!(
+            CoInitializeEx(&mut ctx, 0, COINIT_APARTMENTTHREADED),
+            1 /* S_FALSE */
+        );
+        assert_eq!(
+            register(&mut ctx, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE),
+            S_OK
+        );
+        crate::ole32::thread_exiting(&mut ctx);
+        assert_eq!(*calls.borrow(), [CALLBACK_1, CALLBACK_1], "released");
+        // The same thread id again: a new apartment, without the old registrations.
+        assert_eq!(CoInitializeEx(&mut ctx, 0, COINIT_APARTMENTTHREADED), S_OK);
+        assert_eq!(get(&mut ctx), REGDB_E_CLASSNOTREG);
+        CoUninitialize(&mut ctx);
+    });
+}
