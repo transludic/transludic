@@ -71,10 +71,10 @@ struct Out<'a> {
 
 impl Out<'_> {
     fn name(&self, i: usize) -> Vec<u8> {
-        let p = self
-            .ctx
-            .memory
-            .read::<u32>(self.td.wrapping_add((i as u32).wrapping_mul(4)));
+        // str[i] at the pointer size's stride (issue 0914: 8 bytes in 64-bit programs).
+        let ps = super::ptr_size(self.ctx);
+        let at = super::locale::td::str(ps, i as u32);
+        let p = self.ctx.memory.read::<u32>(self.td.wrapping_add(at));
         self.ctx.memory.read_cstr(p).to_vec()
     }
 

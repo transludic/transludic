@@ -1,0 +1,12 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"Z:\\home\\mattmacy\\.cache\\dxw-wine-probe-native\\msvcrt_stale_file.msvcr71\\msvcr71.dll" at 7C340000: native (Microsoft 7.10.3052.4, sha256 8094af5ee310714caebccaeee7769ffb08048503ba478b879edfef5f1a24fefe)
+fclose(f)=0 file=3 flag=0
+stale fputc=-1 errno=0 flag=20
+fopen(b) same slot=1 fd same=1 flag=80
+stale_b.txt="b"
+fopen(d) same slot=1
+fputc(d)=100 errno=0
+stale_d.txt="d"
+fopen(f) same slot=1
+stale_f.txt=""
+done
