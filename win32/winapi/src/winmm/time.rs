@@ -48,7 +48,11 @@ const MAX_TIMERS: usize = 16;
 // provenance: wine-informed dlls/kernel32/sync.c timeBeginPeriod, timeEndPeriod
 fn time_period(uPeriod: u32) -> u32 {
     const TIMERR_NOCANDO: u32 = 97;
-    if (1..=65535).contains(&uPeriod) { TIMERR_NOERROR } else { TIMERR_NOCANDO }
+    if (1..=65535).contains(&uPeriod) {
+        TIMERR_NOERROR
+    } else {
+        TIMERR_NOCANDO
+    }
 }
 
 // Wine: dlls/kernel32/sync.c timeBeginPeriod
@@ -57,7 +61,6 @@ pub fn timeBeginPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
     time_period(uPeriod)
 }
 
-// Wine: dlls/kernel32/sync.c timeEndPeriod
 // Wine: dlls/kernel32/sync.c timeEndPeriod
 #[win32_derive::dllexport]
 pub fn timeEndPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
@@ -214,9 +217,11 @@ pub fn has_audio_timers() -> bool {
 
 /// Run the callbacks of timers that are due. Called where the program waits for or polls its
 /// messages, so callbacks run between its tasks as they would beside them on another thread.
-pub fn run_timers(ctx: &mut Context) {
+/// False if this thread couldn't run them (inside a callback, or another thread's pass holds
+/// them).
+pub fn run_timers(ctx: &mut Context) -> bool {
     let now = host::host().time();
-    run(ctx, |t| now.wrapping_sub(t.next) as i32 >= 0, now);
+    run(ctx, |t| now.wrapping_sub(t.next) as i32 >= 0, now)
 }
 
 /// Milliseconds from `now` until the next timer is due (0 if one is due), if any timer is set
@@ -283,13 +288,35 @@ pub fn thread_exiting(thread_id: u32) {
     let _ = RUNNING.compare_exchange(thread_id.max(1), 0, Ordering::AcqRel, Ordering::Relaxed);
 }
 
-fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
+/// What a tick does, by the timer's TIME_CALLBACK_EVENT_* bits.
+#[derive(Debug, PartialEq, Eq)]
+enum TickAction {
+    Call,
+    SetEvent,
+    PulseEvent,
+    Nothing,
+}
+
+// Wine: dlls/winmm/time.c TIME_MMSysTimeCallback (switch on wFlags & (EVENT_SET|EVENT_PULSE):
+// EVENT_SET, EVENT_PULSE, TIME_CALLBACK_FUNCTION (0); 0x30 matches no case)
+// provenance: wine-informed dlls/winmm/time.c TIME_MMSysTimeCallback
+fn tick_action(event: u32) -> TickAction {
+    match event & 0x30 {
+        0 => TickAction::Call,
+        0x10 => TickAction::SetEvent,
+        0x20 => TickAction::PulseEvent,
+        _ => TickAction::Nothing,
+    }
+}
+
+/// False if the timers couldn't be run here (see run_timers).
+fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
     if in_timer() {
-        return; // no nesting: a callback that pumps messages doesn't run timers again
+        return false; // no nesting: a callback that pumps messages doesn't run timers again
     }
     // Nor beside another thread's pass (see RUNNING).
     let Some(_pass) = Pass::take(ctx.thread_id.max(1)) else {
-        return;
+        return false;
     };
     // The due timers' ids. One-shot timers stay in the list until just before their call, so
     // a callback earlier in this pass can still kill them (timeKillEvent), as it can kill a
@@ -301,6 +328,13 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
         for t in state.timers.iter_mut().filter(|t| pick(t)) {
             due.push(t.id);
             if !t.periodic {
+                continue;
+            }
+            // Run before it was due (the mixer's audio pass): the next tick is a period from
+            // now. Advancing `next` by a period on every early run put it ever further ahead,
+            // and the program's timer stalled once the mixer stopped calling (issue 0940).
+            if (now.wrapping_sub(t.next) as i32) < 0 {
+                t.next = now.wrapping_add(t.period);
                 continue;
             }
             // Ticks missed while the program was busy are dropped, not run in a burst; those
@@ -343,14 +377,23 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
             call
         };
         RUNS.fetch_add(1, Ordering::Relaxed);
-        match event {
-            0x10 => {
+        match tick_action(event) {
+            TickAction::SetEvent => {
                 crate::kernel32::SetEvent(ctx, crate::HANDLE::from_raw(callback));
             }
-            0x20 => {
+            TickAction::PulseEvent => {
                 crate::kernel32::PulseEvent(ctx, crate::HANDLE::from_raw(callback));
             }
-            _ => {
+            TickAction::Nothing => {
+                // Both TIME_CALLBACK_EVENT_SET and _PULSE: no case of Wine's switch matches,
+                // so nothing fires (lpTimeProc is a handle, never code). Issue 0939.
+                crate::faked::faked!(
+                    kind: "flag",
+                    "winmm",
+                    "timeSetEvent with TIME_CALLBACK_EVENT_SET|EVENT_PULSE: the tick does nothing (as Wine)"
+                );
+            }
+            TickAction::Call => {
                 // The callback is called from inside some API call: keep that caller's registers.
                 let (regs, flags) = (ctx.cpu.regs.clone(), ctx.cpu.flags);
                 CURRENT.set(Some(id));
@@ -367,6 +410,7 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
             publish(&state.timers);
         }
     }
+    true
 }
 
 /// timeGetDevCaps: TIMECAPS {wPeriodMin, wPeriodMax} in ms.
@@ -380,6 +424,27 @@ pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
     ctx.memory.write::<u32>(ptc, MIN_DELAY);
     ctx.memory.write::<u32>(ptc + 4, MAX_DELAY);
     TIMERR_NOERROR
+}
+
+/// Tests: another thread's pass holds the timers (`thread_id` in RUNNING), and a one-shot timer
+/// is due now, so `run_timers` here runs nothing.
+#[cfg(test)]
+pub(crate) fn hold_pass_with_a_due_timer(thread_id: u32, callback: u32) {
+    RUNNING.store(thread_id, Ordering::Release);
+    let mut state = state();
+    state.next_timer_id += 1;
+    let id = state.next_timer_id;
+    state.timers.push(Timer {
+        id,
+        period: 1,
+        next: host::host().time(),
+        periodic: false,
+        callback,
+        user_data: 0,
+        audio: false,
+        event: 0,
+    });
+    publish(&state.timers);
 }
 
 #[cfg(test)]
@@ -566,3 +631,7 @@ mod tests {
         ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
     }
 }
+
+#[cfg(test)]
+#[path = "timer_fix_tests.rs"]
+mod timer_fix_tests;

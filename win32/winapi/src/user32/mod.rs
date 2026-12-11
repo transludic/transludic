@@ -16,20 +16,27 @@ pub(crate) mod fullscreen;
 #[cfg(test)]
 mod tests_fullscreen;
 mod input;
+#[cfg(test)]
+mod keystate_tests;
 mod legacy;
 mod menu;
 #[cfg(test)]
 mod menu_tests;
 #[cfg(test)]
 mod menu_review_tests;
+#[cfg(test)]
+mod menu_track_tests;
 mod message;
 mod misc;
 mod msgbox_ex;
+mod oem;
 pub(crate) mod paint;
 mod rect;
 mod resource;
 pub(crate) mod script;
 mod text;
+#[cfg(test)]
+mod tlj_basics_tests;
 mod window;
 #[cfg(test)]
 mod tests_thread_quit;
@@ -59,6 +66,7 @@ pub use menu::*;
 pub use message::*;
 pub use misc::*;
 pub use msgbox_ex::*;
+pub use oem::*;
 pub use rect::*;
 pub use resource::*;
 pub use text::*;
@@ -81,6 +89,8 @@ pub struct State {
     message_queue: RefCell<MessageQueue>,
     pub input: RefCell<Input>,
     pub windows: RefCell<Windows>,
+    /// Live Direct3D devices and the window each presents to (window.rs set_device_window).
+    pub devices_3d: RefCell<std::collections::BTreeMap<u32, u32>>,
 }
 
 // TODO: reuse locking pattern from kernel32
@@ -97,6 +107,7 @@ pub fn state() -> &'static State {
         message_queue: Default::default(),
         input: Default::default(),
         windows: Default::default(),
+        devices_3d: Default::default(),
     })
 }
 

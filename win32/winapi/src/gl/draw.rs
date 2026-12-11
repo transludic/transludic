@@ -130,12 +130,16 @@ fn alpha_code(st: &GlState) -> u8 {
     if !st.alpha_test || st.alpha_func == 0x0207 {
         0
     } else {
-        (st.alpha_func - 0x0200 + 1) as u8
+        // (glAlphaFunc keeps it in GL_NEVER..GL_ALWAYS.)
+        (st.alpha_func.wrapping_sub(0x0200).wrapping_add(1) & 0xff) as u8
     }
 }
 
 /// The element sequence of a primitive mode as a WebGPU topology and the vertices (as indices
 /// into `e`) in list order when GL's mode has no WebGPU equivalent.
+/// The most vertices one draw takes (larger ones are skipped and reported).
+const MAX_DRAW_VERTICES: u32 = 1 << 22;
+
 fn topology(mode: u32, n: usize) -> (u8, Option<Vec<u32>>) {
     let n32 = n as u32;
     match mode {
@@ -182,6 +186,11 @@ fn topology(mode: u32, n: usize) -> (u8, Option<Vec<u32>>) {
 
 impl Front {
     pub fn draw_arrays(&mut self, mem: &runtime::Memory, mode: u32, first: u32, count: u32) {
+        // Mesa: main/draw_validate.c _mesa_validate_DrawArrays: first or count < 0 is
+        // GL_INVALID_VALUE.
+        if (count as i32) < 0 || (first as i32) < 0 {
+            return self.set_error(0x0501);
+        }
         if count == 0 {
             return;
         }
@@ -196,6 +205,10 @@ impl Front {
         ty: u32,
         ptr: u32,
     ) {
+        // Mesa: _mesa_validate_DrawElements: count < 0 is GL_INVALID_VALUE.
+        if (count as i32) < 0 {
+            return self.set_error(0x0501);
+        }
         if count == 0 {
             return;
         }
@@ -204,17 +217,28 @@ impl Front {
             e::UNSIGNED_SHORT => 2,
             _ => 4,
         };
-        let n = (count * size) as usize;
+        // (count < 2^31 here; times 4 it can still pass 2^32: more than guest memory holds.)
+        let Some(n) = count.checked_mul(size).map(|n| n as usize) else {
+            return crate::guest::bad_pointer("glDrawElements", ptr);
+        };
         let bytes: Vec<u8> = if self.st.element_buffer != 0 {
             match self.buffers.get(&self.st.element_buffer) {
-                Some(b) => match b.data.get(ptr as usize..ptr as usize + n) {
+                Some(b) => match (ptr as usize)
+                    .checked_add(n)
+                    .and_then(|end| b.data.get(ptr as usize..end))
+                {
                     Some(s) => s.to_vec(),
                     None => return,
                 },
                 None => return,
             }
         } else {
-            mem[ptr..][..n].to_vec()
+            // A client index array past guest memory (Windows: an access violation in the
+            // driver): nothing drawn, reported (issue 0867).
+            match crate::guest::user_bytes(mem, ptr, n) {
+                Some(b) => b.to_vec(),
+                None => return crate::guest::bad_pointer("glDrawElements", ptr),
+            }
         };
         let idx: Vec<u32> = match size {
             1 => bytes.iter().map(|&b| b as u32).collect(),
@@ -577,21 +601,35 @@ impl Front {
         if self.st.cull && self.st.cull_face == 0x0408 && mode >= e::TRIANGLES {
             return; // FRONT_AND_BACK culls every polygon
         }
+        // A count past the vertex cap is skipped before anything is sized by it (the element
+        // order below is up to 6/4 of it).
+        if count > MAX_DRAW_VERTICES {
+            self.warn(format!("draw of {count} vertices skipped"));
+            return;
+        }
         // Elements in draw order, and the topology.
         let (topo, order) = topology(mode, count as usize);
         let elems: Option<Vec<u32>> = match (&indices, &order) {
-            (Some(ix), Some(o)) => Some(o.iter().map(|&i| ix[i as usize]).collect()),
+            (Some(ix), Some(o)) => Some(
+                o.iter()
+                    .map(|&i| ix.get(i as usize).copied().unwrap_or(0))
+                    .collect(),
+            ),
             (Some(ix), None) => Some(ix.clone()),
-            (None, Some(o)) => Some(o.iter().map(|&i| first + i).collect()),
+            (None, Some(o)) => Some(o.iter().map(|&i| first.wrapping_add(i)).collect()),
             (None, None) => None,
         };
         let (vmin, vmax) = match &elems {
             Some(e) if !e.is_empty() => (*e.iter().min().unwrap(), *e.iter().max().unwrap()),
             Some(_) => return,
-            None => (first, first + count - 1),
+            None => match first.checked_add(count.saturating_sub(1)) {
+                Some(last) => (first, last),
+                None => return crate::guest::bad_pointer("glDrawArrays", first),
+            },
         };
-        let nverts = vmax - vmin + 1;
-        if nverts > 1 << 22 {
+        // (In u64: indices spanning 0..=0xffffffff are 1 << 32 vertices.)
+        let nverts = u64::from(vmax.saturating_sub(vmin)).saturating_add(1);
+        if nverts > u64::from(MAX_DRAW_VERTICES) {
             self.warn(format!("draw over {nverts} vertices skipped"));
             return;
         }
@@ -818,19 +856,37 @@ impl Front {
                             return;
                         }
                         out.reserve(nverts as usize * 16);
+                        // An element past the buffer's data or past guest memory reads as
+                        // zeros (issue 0867); offsets in u64, so nothing wraps. A client
+                        // array is checked once, its whole span, and reported once.
+                        let zeros = direct_f.map_or(16, |f| f.1 as usize).min(16);
+                        let at = |v: u32| {
+                            u64::from(a.ptr)
+                                .saturating_add(u64::from(v).saturating_mul(u64::from(stride)))
+                        };
+                        let span_end = at(vmax).saturating_add(es as u64);
+                        let client_ok = host.is_some()
+                            || (u32::try_from(span_end).is_ok()
+                                && crate::guest::user_bytes(
+                                    mem,
+                                    at(vmin) as u32,
+                                    span_end.saturating_sub(at(vmin)) as usize,
+                                )
+                                .is_some());
+                        if !client_ok {
+                            crate::guest::bad_pointer("a client vertex array", a.ptr);
+                        }
                         for v in vmin..=vmax {
-                            let at = a.ptr as usize + (v * stride) as usize;
-                            let el: &[u8] = match host {
-                                Some(h) => match h.get(at..at + es) {
-                                    Some(x) => x,
-                                    None => {
-                                        out.extend_from_slice(
-                                            &[0; 16][..direct_f.map_or(16, |f| f.1 as usize)],
-                                        );
-                                        continue;
-                                    }
-                                },
-                                None => &mem[at as u32..][..es],
+                            let el: Option<&[u8]> = match (host, usize::try_from(at(v))) {
+                                (Some(h), Ok(o)) => o.checked_add(es).and_then(|e| h.get(o..e)),
+                                (None, Ok(_)) if client_ok => {
+                                    crate::guest::user_bytes(mem, at(v) as u32, es)
+                                }
+                                _ => None,
+                            };
+                            let Some(el) = el else {
+                                out.resize(out.len().saturating_add(zeros), 0);
+                                continue;
                             };
                             match direct_f {
                                 Some(_) => out.extend_from_slice(el),
