@@ -1,5 +1,5 @@
-//! GetCPInfoExA/W, GetLogicalDriveStringsW and GetVolumeNameForVolumeMountPointA/W, ported from
-//! Wine 12's kernel32 tests (third_party/wine/wine-12.0-rc1/dlls/kernel32/tests): codepage.c
+//! GetCPInfoExA/W, GetLogicalDriveStringsW and GetVolumeNameForVolumeMountPointA/W. Expected
+//! values: Wine 12's kernel32 tests (third_party/wine/wine-12.0-rc1/dlls/kernel32/tests): codepage.c
 //! test_thread_codepage (1157-1182), locale.c test_GetCPInfo (5058-5100) and volume.c
 //! test_GetVolumeNameForVolumeMountPointA/W (256-346) and test_GetLogicalDriveStringsW
 //! (383-420). Expected values are Wine's `ok()` conditions.
