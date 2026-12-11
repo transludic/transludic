@@ -4651,68 +4651,92 @@ mod tests {
         assert_eq!((size & 0xffff, size >> 16), (ext[0] as u32, ext[1] as u32));
     }
 
+    /// A fresh directory made the current one (C:\\ to kernel32), holding copies of the named
+    /// fonts from Wine's dlls/gdi32/tests; for a test in its own process.
+    fn own_font_root(fonts: &[&str]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("theseus-fontroot-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let tests = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
+        );
+        for f in fonts {
+            std::fs::copy(format!("{tests}{f}"), root.join(f)).unwrap();
+        }
+        std::env::set_current_dir(&root).unwrap();
+        root
+    }
+
     /// Wine's gdi32 font.c test_AddFontMemResource (bad arguments are ERROR_INVALID_PARAMETER;
     /// wine_test.ttf adds one face, enumerated as Wine does) and test_long_names
     /// (AddFontResourceExA by path; the family's name is its first 31 characters;
     /// RemoveFontResourceExA by the same path, once).
     #[test]
     fn font_resources_as_wine() {
-        let mut ctx = context();
-        font::use_wine_fonts();
-        let tests = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
-        );
-        for (ptr, size, count) in [(0, 0, 0), (0, 10, 0), (0, 0, OUT), (0, 10, OUT)] {
-            crate::kernel32::set_last_error(0xdead_beef);
-            assert_eq!(AddFontMemResourceEx(&mut ctx, ptr, size, 0, count), 0);
-            assert_eq!(
-                crate::kernel32::GetLastError(&mut ctx),
-                ERROR_INVALID_PARAMETER
-            );
-        }
-        let data = std::fs::read(format!("{tests}wine_test.ttf")).unwrap();
-        guest::write_bytes(&mut ctx.memory, BUF, &data);
-        ctx.memory.write::<u32>(OUT, 0xdead_beef);
-        crate::kernel32::set_last_error(0xdead_beef);
-        assert_eq!(
-            AddFontMemResourceEx(&mut ctx, BUF, 10, 0, OUT),
-            0,
-            "10 bytes aren't a font"
-        );
-        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 0xdead_beef);
-        assert_eq!(read_ints(&ctx.memory, OUT, 1)[0] as u32, 0xdead_beef);
-        let h = AddFontMemResourceEx(&mut ctx, BUF, data.len() as u32, 0, OUT);
-        assert_ne!(h, 0);
-        assert_eq!(read_ints(&ctx.memory, OUT, 1)[0], 1);
-        assert!(
-            families().iter().any(|(n, _)| n == "wine_test"),
-            "enumerated (todo_wine)"
-        );
-        let hdc = glyph_dc(&mut ctx, "wine_test", 20, 0, false);
-        assert_eq!(GetTextFaceA(&mut ctx, hdc, 32, OUT), 9);
-        assert_eq!(guest::bytes(&ctx.memory, OUT, 10).unwrap(), b"wine_test\0");
-        assert!(RemoveFontMemResourceEx(&mut ctx, h));
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::font_resources_as_wine"),
+            || {
+                // C:\ is a fresh directory holding copies of Wine's test fonts: a path can't climb
+                // above C:\ (as on Windows), so the fonts are reached inside it.
+                own_font_root(&["wine_longname.ttf"]);
+                let mut ctx = context();
+                font::use_wine_fonts();
+                let tests = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
+                );
+                for (ptr, size, count) in [(0, 0, 0), (0, 10, 0), (0, 0, OUT), (0, 10, OUT)] {
+                    crate::kernel32::set_last_error(0xdead_beef);
+                    assert_eq!(AddFontMemResourceEx(&mut ctx, ptr, size, 0, count), 0);
+                    assert_eq!(
+                        crate::kernel32::GetLastError(&mut ctx),
+                        ERROR_INVALID_PARAMETER
+                    );
+                }
+                let data = std::fs::read(format!("{tests}wine_test.ttf")).unwrap();
+                guest::write_bytes(&mut ctx.memory, BUF, &data);
+                ctx.memory.write::<u32>(OUT, 0xdead_beef);
+                crate::kernel32::set_last_error(0xdead_beef);
+                assert_eq!(
+                    AddFontMemResourceEx(&mut ctx, BUF, 10, 0, OUT),
+                    0,
+                    "10 bytes aren't a font"
+                );
+                assert_eq!(crate::kernel32::GetLastError(&mut ctx), 0xdead_beef);
+                assert_eq!(read_ints(&ctx.memory, OUT, 1)[0] as u32, 0xdead_beef);
+                let h = AddFontMemResourceEx(&mut ctx, BUF, data.len() as u32, 0, OUT);
+                assert_ne!(h, 0);
+                assert_eq!(read_ints(&ctx.memory, OUT, 1)[0], 1);
+                assert!(
+                    families().iter().any(|(n, _)| n == "wine_test"),
+                    "enumerated (todo_wine)"
+                );
+                let hdc = glyph_dc(&mut ctx, "wine_test", 20, 0, false);
+                assert_eq!(GetTextFaceA(&mut ctx, hdc, 32, OUT), 9);
+                assert_eq!(guest::bytes(&ctx.memory, OUT, 10).unwrap(), b"wine_test\0");
+                assert!(RemoveFontMemResourceEx(&mut ctx, h));
 
-        // A relative path, from the current directory (the crate's).
-        let path = b"..\\..\\..\\wine\\wine-12.0-rc1\\dlls\\gdi32\\tests\\wine_longname.ttf\0";
-        guest::write_bytes(&mut ctx.memory, STR, path);
-        assert_eq!(
-            AddFontResourceExA(&mut ctx, STR, 0x10 /* FR_PRIVATE */, 0),
-            1
+                // A relative path, from the current directory (C:\\).
+                let path = b"wine_longname.ttf\0";
+                guest::write_bytes(&mut ctx.memory, STR, path);
+                assert_eq!(
+                    AddFontResourceExA(&mut ctx, STR, 0x10 /* FR_PRIVATE */, 0),
+                    1
+                );
+                let names: Vec<String> = families().into_iter().map(|(n, _)| n).collect();
+                assert!(
+                    names.iter().any(|n| n == "wine_3_this_is_a_very_long_name"),
+                    "{names:?}"
+                );
+                let hdc = glyph_dc(&mut ctx, "wine_3_this_is_a_very_long_name", 20, 0, false);
+                assert_eq!(GetTextFaceA(&mut ctx, hdc, 32, OUT), 31);
+                assert!(RemoveFontResourceExA(&mut ctx, STR, 0x10, 0));
+                assert!(!RemoveFontResourceExA(&mut ctx, STR, 0x10, 0));
+                assert!(!families().iter().any(|(n, _)| n.starts_with("wine_3")));
+                guest::write_bytes(&mut ctx.memory, STR, b"no_such_font.ttf\0");
+                assert_eq!(AddFontResourceA(&mut ctx, STR), 0);
+            },
         );
-        let names: Vec<String> = families().into_iter().map(|(n, _)| n).collect();
-        assert!(
-            names.iter().any(|n| n == "wine_3_this_is_a_very_long_name"),
-            "{names:?}"
-        );
-        let hdc = glyph_dc(&mut ctx, "wine_3_this_is_a_very_long_name", 20, 0, false);
-        assert_eq!(GetTextFaceA(&mut ctx, hdc, 32, OUT), 31);
-        assert!(RemoveFontResourceExA(&mut ctx, STR, 0x10, 0));
-        assert!(!RemoveFontResourceExA(&mut ctx, STR, 0x10, 0));
-        assert!(!families().iter().any(|(n, _)| n.starts_with("wine_3")));
-        guest::write_bytes(&mut ctx.memory, STR, b"no_such_font.ttf\0");
-        assert_eq!(AddFontResourceA(&mut ctx, STR), 0);
     }
 
     /// Wine's gdi32 font.c test_text_metrics' NEWTEXTMETRIC checks: tmHeight is
@@ -4842,33 +4866,38 @@ mod tests {
     /// NTM_BOLD and by the weight for synthesised bold.
     #[test]
     fn font_weight_as_wine() {
-        let mut ctx = context();
-        font::use_wine_fonts();
-        let path = b"..\\..\\..\\wine\\wine-12.0-rc1\\dlls\\gdi32\\tests\\wine_heavy.ttf\0";
-        guest::write_bytes(&mut ctx.memory, STR, path);
-        assert_eq!(AddFontResourceExA(&mut ctx, STR, 0, 0), 1);
-        let (_, faces) = families()
-            .into_iter()
-            .find(|(n, _)| n == "wine_heavy")
-            .unwrap();
-        let e = enum_entry("wine_heavy", faces[0], None, 0, None);
-        assert_eq!(e.ntm_flags & (NTM_REGULAR | NTM_BOLD), NTM_REGULAR);
-        assert_eq!(e.tm.weight, 700);
-        let max_width = |ctx: &mut Context, weight: i32| {
-            let name: Vec<u16> = "wine_heavy".encode_utf16().collect();
-            guest::write_bytes(
-                &mut ctx.memory,
-                LF,
-                &logfont_w([90, 0, 0, 0, weight], [0, 0, 0, 1, 0, 0, 0, 0], &name),
-            );
-            let hdc = gdi32::lock().new_memory_dc(dib(32, 4, 4, false));
-            let f = CreateFontIndirectW(ctx, LF);
-            gdi32::SelectObject(ctx, hdc, f);
-            assert!(GetTextMetricsW(ctx, hdc, OUT));
-            read_ints(&ctx.memory, OUT, 7)[6]
-        };
-        assert_eq!(max_width(&mut ctx, 400), max_width(&mut ctx, 700));
-        assert!(RemoveFontResourceExA(&mut ctx, STR, 0, 0));
+        crate::test_util::in_own_process(concat!(module_path!(), "::font_weight_as_wine"), || {
+            // C:\ is a fresh directory holding copies of Wine's test fonts: a path can't climb
+            // above C:\ (as on Windows), so the fonts are reached inside it.
+            own_font_root(&["wine_heavy.ttf"]);
+            let mut ctx = context();
+            font::use_wine_fonts();
+            let path = b"wine_heavy.ttf\0";
+            guest::write_bytes(&mut ctx.memory, STR, path);
+            assert_eq!(AddFontResourceExA(&mut ctx, STR, 0, 0), 1);
+            let (_, faces) = families()
+                .into_iter()
+                .find(|(n, _)| n == "wine_heavy")
+                .unwrap();
+            let e = enum_entry("wine_heavy", faces[0], None, 0, None);
+            assert_eq!(e.ntm_flags & (NTM_REGULAR | NTM_BOLD), NTM_REGULAR);
+            assert_eq!(e.tm.weight, 700);
+            let max_width = |ctx: &mut Context, weight: i32| {
+                let name: Vec<u16> = "wine_heavy".encode_utf16().collect();
+                guest::write_bytes(
+                    &mut ctx.memory,
+                    LF,
+                    &logfont_w([90, 0, 0, 0, weight], [0, 0, 0, 1, 0, 0, 0, 0], &name),
+                );
+                let hdc = gdi32::lock().new_memory_dc(dib(32, 4, 4, false));
+                let f = CreateFontIndirectW(ctx, LF);
+                gdi32::SelectObject(ctx, hdc, f);
+                assert!(GetTextMetricsW(ctx, hdc, OUT));
+                read_ints(&ctx.memory, OUT, 7)[6]
+            };
+            assert_eq!(max_width(&mut ctx, 400), max_width(&mut ctx, 700));
+            assert!(RemoveFontResourceExA(&mut ctx, STR, 0, 0));
+        });
     }
 
     /// Wine's gdi32 font.c test_SetTextJustification (MM_TEXT part): breaks share the extra
@@ -4935,92 +4964,92 @@ mod tests {
     /// was added, once for each add; a hidden .fot's file is added FR_PRIVATE.
     #[test]
     fn scalable_font_resource_as_wine() {
-        let mut ctx = context();
-        font::use_wine_fonts();
-        let dir = std::env::temp_dir().join(format!("theseus-fot-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let tests = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
-        );
-        std::fs::copy(format!("{tests}wine_vdmx.ttf"), dir.join("wine_vdmx.ttf")).unwrap();
-        // DOS paths to `dir`, relative to the current directory (as the guest sees it).
-        let up = "..\\".repeat(std::env::current_dir().unwrap().components().count() - 1);
-        let dos = |name: &str| {
-            let rel: Vec<String> = dir
-                .components()
-                .skip(1)
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect();
-            format!("{up}{}\\{name}", rel.join("\\"))
-        };
-        let (fot, ttf, dpath) = (
-            dos("x.fot"),
-            dos("wine_vdmx.ttf"),
-            dos("").trim_end_matches('\\').to_string(),
-        );
-        const FOT: u32 = 0x5000;
-        const TTF: u32 = 0x5400;
-        const DIR: u32 = 0x5800;
-        const NAME: u32 = 0x5c00;
-        for (at, v) in [(FOT, &fot), (TTF, &ttf), (DIR, &dpath)] {
-            guest::write_bytes(&mut ctx.memory, at, format!("{v}\0").as_bytes());
-        }
-        let installed = || families().iter().any(|(n, _)| n == "wine_vdmx");
-        std::fs::write(dir.join("x.fot"), b"").unwrap();
-        for (file, path) in [(TTF, 0), (TTF, NAME)] {
-            guest::write_bytes(&mut ctx.memory, NAME, b"\0");
-            crate::kernel32::set_last_error(0xdead_beef);
-            assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, file, path));
-            assert_eq!(crate::kernel32::GetLastError(&mut ctx), ERROR_FILE_EXISTS);
-        }
-        guest::write_bytes(&mut ctx.memory, NAME, b"wine_vdmx.ttf\0");
-        crate::kernel32::set_last_error(0xdead_beef);
-        assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, NAME, DIR));
-        assert_eq!(crate::kernel32::GetLastError(&mut ctx), ERROR_FILE_EXISTS);
-        guest::write_bytes(&mut ctx.memory, NAME, b"random file name\0");
-        crate::kernel32::set_last_error(0xdead_beef);
-        assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, NAME, DIR));
-        assert_eq!(
-            crate::kernel32::GetLastError(&mut ctx),
-            ERROR_INVALID_PARAMETER
-        );
-        crate::kernel32::set_last_error(0xdead_beef);
-        assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, 0, TTF));
-        assert_eq!(
-            crate::kernel32::GetLastError(&mut ctx),
-            ERROR_INVALID_PARAMETER
-        );
-        std::fs::remove_file(dir.join("x.fot")).unwrap();
-        assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::scalable_font_resource_as_wine"),
+            || {
+                let mut ctx = context();
+                font::use_wine_fonts();
+                // C:\\ is a fresh directory (a path can't climb above C:\\, as on Windows); the font
+                // goes in its "fonts" directory.
+                let root = own_font_root(&[]);
+                let dir = root.join("fonts");
+                std::fs::create_dir_all(&dir).unwrap();
+                let tests = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
+                );
+                std::fs::copy(format!("{tests}wine_vdmx.ttf"), dir.join("wine_vdmx.ttf")).unwrap();
+                // DOS paths to `dir`, relative to the current directory (C:\\).
+                let dos = |name: &str| format!("fonts\\{name}");
+                let (fot, ttf, dpath) = (
+                    dos("x.fot"),
+                    dos("wine_vdmx.ttf"),
+                    dos("").trim_end_matches('\\').to_string(),
+                );
+                const FOT: u32 = 0x5000;
+                const TTF: u32 = 0x5400;
+                const DIR: u32 = 0x5800;
+                const NAME: u32 = 0x5c00;
+                for (at, v) in [(FOT, &fot), (TTF, &ttf), (DIR, &dpath)] {
+                    guest::write_bytes(&mut ctx.memory, at, format!("{v}\0").as_bytes());
+                }
+                let installed = || families().iter().any(|(n, _)| n == "wine_vdmx");
+                std::fs::write(dir.join("x.fot"), b"").unwrap();
+                for (file, path) in [(TTF, 0), (TTF, NAME)] {
+                    guest::write_bytes(&mut ctx.memory, NAME, b"\0");
+                    crate::kernel32::set_last_error(0xdead_beef);
+                    assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, file, path));
+                    assert_eq!(crate::kernel32::GetLastError(&mut ctx), ERROR_FILE_EXISTS);
+                }
+                guest::write_bytes(&mut ctx.memory, NAME, b"wine_vdmx.ttf\0");
+                crate::kernel32::set_last_error(0xdead_beef);
+                assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, NAME, DIR));
+                assert_eq!(crate::kernel32::GetLastError(&mut ctx), ERROR_FILE_EXISTS);
+                guest::write_bytes(&mut ctx.memory, NAME, b"random file name\0");
+                crate::kernel32::set_last_error(0xdead_beef);
+                assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, NAME, DIR));
+                assert_eq!(
+                    crate::kernel32::GetLastError(&mut ctx),
+                    ERROR_INVALID_PARAMETER
+                );
+                crate::kernel32::set_last_error(0xdead_beef);
+                assert!(!CreateScalableFontResourceA(&mut ctx, 0, FOT, 0, TTF));
+                assert_eq!(
+                    crate::kernel32::GetLastError(&mut ctx),
+                    ERROR_INVALID_PARAMETER
+                );
+                std::fs::remove_file(dir.join("x.fot")).unwrap();
+                assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
 
-        // A public .fot.
-        assert!(CreateScalableFontResourceA(&mut ctx, 0, FOT, TTF, 0));
-        assert!(!installed());
-        assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
-        assert!(installed());
-        assert!(
-            !RemoveFontResourceExA(&mut ctx, FOT, FR_PRIVATE, 0),
-            "not matching flags"
-        );
-        assert!(RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
-        assert!(!installed());
-        assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
-        for _ in 0..5 {
-            assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
-        }
-        for _ in 0..5 {
-            assert!(RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
-        }
-        assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
-        std::fs::remove_file(dir.join("x.fot")).unwrap();
+                // A public .fot.
+                assert!(CreateScalableFontResourceA(&mut ctx, 0, FOT, TTF, 0));
+                assert!(!installed());
+                assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
+                assert!(installed());
+                assert!(
+                    !RemoveFontResourceExA(&mut ctx, FOT, FR_PRIVATE, 0),
+                    "not matching flags"
+                );
+                assert!(RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+                assert!(!installed());
+                assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+                for _ in 0..5 {
+                    assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
+                }
+                for _ in 0..5 {
+                    assert!(RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+                }
+                assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+                std::fs::remove_file(dir.join("x.fot")).unwrap();
 
-        // A hidden one: its file is added FR_PRIVATE (and enumerated, as in Wine: todo_wine).
-        assert!(CreateScalableFontResourceA(&mut ctx, 1, FOT, TTF, 0));
-        assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
-        assert!(RemoveFontResourceExA(&mut ctx, FOT, FR_PRIVATE, 0));
-        assert!(!installed());
-        assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
-        std::fs::remove_dir_all(&dir).unwrap();
+                // A hidden one: its file is added FR_PRIVATE (and enumerated, as in Wine: todo_wine).
+                assert!(CreateScalableFontResourceA(&mut ctx, 1, FOT, TTF, 0));
+                assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
+                assert!(RemoveFontResourceExA(&mut ctx, FOT, FR_PRIVATE, 0));
+                assert!(!installed());
+                assert!(!RemoveFontResourceExA(&mut ctx, FOT, 0, 0));
+                std::fs::remove_dir_all(&dir).unwrap();
+            },
+        );
     }
 }

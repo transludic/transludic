@@ -83,6 +83,12 @@ pub fn thread_alive(id: u32) -> bool {
             .contains(&id)
 }
 
+/// Tests: the host fails to start the next threads (as the web does with its worker pool used
+/// up).
+#[cfg(test)]
+pub(super) static FAIL_SPAWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 const CREATE_SUSPENDED: u32 = 4;
 const STILL_ACTIVE: u32 = 259;
 
@@ -120,6 +126,24 @@ impl kernel32::State {
             ctx.funcs,
         ));
         self.init_thread(&mut new_ctx, teb(ctx).Peb);
+        // What init_thread mapped, for a spawn that fails (the body owns new_ctx by then).
+        let teb_addr = new_ctx.cpu.regs.fs_base;
+        let stack = teb(&mut new_ctx).Tib.StackLimit;
+        // In long mode the TLS array is ThreadLocalStoragePointer of the TEB64 (gs:[0x58]), of
+        // 8-byte pointers; otherwise the TEB's (fs:[0x2c]), of 4-byte ones.
+        #[cfg(feature = "x64")]
+        let teb64 = new_ctx
+            .cpu
+            .long_mode()
+            .then(|| new_ctx.cpu64.regs.gs_base as u32);
+        #[cfg(not(feature = "x64"))]
+        let teb64: Option<u32> = None;
+        let tls_array = (!self.static_tls.is_empty())
+            .then(|| match teb64 {
+                Some(t) => new_ctx.memory.read::<u64>(t.wrapping_add(0x58)) as u32,
+                None => new_ctx.memory.read::<u32>(teb_addr.wrapping_add(0x2c)),
+            })
+            .filter(|&a| a != 0);
         let ticket = crate::gil::thread_created();
         let body = Box::new(move || {
             crate::gil::thread_body(ticket, || {
@@ -140,10 +164,53 @@ impl kernel32::State {
                 end_thread(ctx, code);
             })
         });
-        if let Err(err) = host::spawn_thread(name.clone(), body) {
+        #[cfg(test)]
+        let spawned = if FAIL_SPAWN.load(std::sync::atomic::Ordering::Relaxed) {
+            Err("FAIL_SPAWN (test)".to_string())
+        } else {
+            host::spawn_thread(name.clone(), body)
+        };
+        #[cfg(not(test))]
+        let spawned = host::spawn_thread(name.clone(), body);
+        if let Err(err) = spawned {
+            // No thread: no handle (a waiter on it would wait forever) and no suspend count;
+            // NULL with ERROR_NOT_ENOUGH_MEMORY, as Windows and Wine fail CreateThread when the
+            // thread can't be made (issue 1078; Wine: NtCreateThreadEx's status, e.g.
+            // STATUS_NO_MEMORY).
             log::warn!("{name} not started: {err}");
             crate::gil::thread_failed(ticket);
             UNSTARTED.lock().unwrap().push(thread_id);
+            self.objects.remove(handle);
+            if suspended {
+                SUSPENDED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            // Its TEB, stack and static TLS copies go too (as end_thread's).
+            self.tebs.retain(|&t| t != teb_addr);
+            {
+                let mut m = kernel32::mappings();
+                m.remove(teb_addr, &format!("thread {thread_id} TEB"));
+                m.remove(stack, &format!("thread {thread_id} stack"));
+                if let Some(t) = teb64 {
+                    m.remove(t, &format!("thread {thread_id} TEB64"));
+                }
+            }
+            if let Some(array) = tls_array {
+                let wide = teb64.is_some();
+                for i in 0..self.static_tls.len() as u32 {
+                    let at = array.wrapping_add(if wide { 8u32 } else { 4u32 }.wrapping_mul(i));
+                    let block = if wide {
+                        ctx.memory.read::<u64>(at) as u32
+                    } else {
+                        ctx.memory.read::<u32>(at)
+                    };
+                    if block != 0 {
+                        self.process_heap.free(&mut ctx.memory, block);
+                    }
+                }
+                self.process_heap.free(&mut ctx.memory, array);
+            }
+            kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+            return (HANDLE::null(), 0);
         }
         (handle, thread_id)
     }
@@ -203,17 +270,46 @@ impl kernel32::State {
     /// The current thread's copies of the modules' static TLS, in the array that compiled
     /// `__declspec(thread)` accesses index: ThreadLocalStoragePointer, gs:[0x58] in 64-bit code
     /// and fs:[0x2c] in 32-bit code (MSVC's thread-safe statics read it too).
-    fn alloc_static_tls(&mut self, ctx: &mut Context) {
+    pub(super) fn alloc_static_tls(&mut self, ctx: &mut Context) {
         if self.static_tls.is_empty() {
             return;
         }
         let wide = ctx.cpu.long_mode();
-        let ptr = if wide { 8 } else { 4 };
+        let ptr: u32 = if wide { 8 } else { 4 };
         let n = self.static_tls.len() as u32;
-        let array = self.process_heap.alloc(&mut ctx.memory, ptr * n);
+        // A full heap or a malformed TLS directory is logged and the thread goes on without
+        // that block (issue 1082: Heap::alloc panicked, end < start underflowed).
+        let Some(array) = self
+            .process_heap
+            .try_alloc(&mut ctx.memory, ptr.saturating_mul(n))
+        else {
+            log::error!("static TLS: no room in the process heap for the {n}-entry array");
+            return;
+        };
+        // A slot whose block is skipped below reads as NULL, never as the heap's old bytes
+        // (Wine: dlls/ntdll/loader.c alloc_thread_tls allocates the array HEAP_ZERO_MEMORY).
+        if !crate::guest::fill(&mut ctx.memory, array, ptr.saturating_mul(n) as usize, 0) {
+            log::error!("static TLS: array {array:#x} isn't guest memory");
+        }
         for (i, t) in self.static_tls.iter().enumerate() {
-            let len = t.end - t.start;
-            let block = self.process_heap.alloc(&mut ctx.memory, len + t.zero_fill);
+            let Some(len) = t.end.checked_sub(t.start) else {
+                log::error!(
+                    "static TLS {i}: the template ends ({:#x}) before it starts ({:#x})",
+                    t.end,
+                    t.start
+                );
+                continue;
+            };
+            let Some(block) = len
+                .checked_add(t.zero_fill)
+                .and_then(|size| self.process_heap.try_alloc(&mut ctx.memory, size))
+            else {
+                log::error!(
+                    "static TLS {i}: no room in the process heap for {len:#x}+{:#x} bytes",
+                    t.zero_fill
+                );
+                continue;
+            };
             // The template is in a loaded image and the block is the heap's: a range outside
             // the guest memory is a loader or heap bug, logged (the copy left undone).
             if !crate::guest::copy(&mut ctx.memory, block, t.start, len as usize)
@@ -229,10 +325,11 @@ impl kernel32::State {
                     t.start
                 );
             }
+            let slot = array.wrapping_add(ptr.wrapping_mul(i as u32));
             if wide {
-                ctx.memory.write::<u64>(array + 8 * i as u32, block as u64);
+                ctx.memory.write::<u64>(slot, block as u64);
             } else {
-                ctx.memory.write::<u32>(array + 4 * i as u32, block);
+                ctx.memory.write::<u32>(slot, block);
             }
         }
         #[cfg(feature = "x64")]
@@ -356,6 +453,7 @@ fn end_thread(ctx: &mut Context, code: u32) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(ctx.thread_id);
     crate::user32::thread_exited(ctx.thread_id);
+    super::apc::drop_thread_apcs(ctx.thread_id);
     let teb_addr = ctx.cpu.regs.fs_base;
     {
         kernel32::lock().tebs.retain(|&t| t != teb_addr);
@@ -464,7 +562,10 @@ pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
 pub fn GetExitCodeThread(ctx: &mut Context, hThread: HANDLE, lpExitCode: Ptr<u32>) -> bool {
     let code = match kernel32::lock().objects.get(hThread) {
         Some(Object::Thread(t)) => t.exit_code.unwrap_or(STILL_ACTIVE),
-        _ => return false,
+        _ => {
+            kernel32::set_last_error(6); // ERROR_INVALID_HANDLE (Wine: set_ntstatus, 1081)
+            return false;
+        }
     };
     if lpExitCode.addr != 0 {
         ctx.memory.write::<u32>(lpExitCode.addr, code);
@@ -481,6 +582,13 @@ pub fn TlsAlloc(_ctx: &mut Context) -> u32 {
     let mut state = kernel32::lock();
     let index = state.tls_used.trailing_ones();
     if index >= TLS_SLOTS {
+        drop(state);
+        // Wine has 1024 expansion slots past the 64 (TlsExpansionSlots); there are none here.
+        crate::faked::faked!(
+            "kernel32",
+            "TlsAlloc: 64 slots only, no expansion slots (Wine: 1024 more)"
+        );
+        kernel32::set_last_error(259); // ERROR_NO_MORE_ITEMS (Wine: TlsAlloc, 1081)
         return TLS_OUT_OF_INDEXES;
     }
     state.tls_used |= 1 << index;
@@ -602,7 +710,10 @@ pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
             t.suspend = prev.saturating_sub(1);
             prev
         }
-        _ => return u32::MAX,
+        _ => {
+            kernel32::set_last_error(6); // ERROR_INVALID_HANDLE (Wine: set_ntstatus, 1081)
+            return u32::MAX;
+        }
     };
     if prev == 1 {
         SUSPENDED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -640,7 +751,10 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
             t.suspend += 1;
             (prev, t.id == ctx.thread_id)
         }
-        _ => return u32::MAX,
+        _ => {
+            kernel32::set_last_error(6); // ERROR_INVALID_HANDLE (Wine: set_ntstatus, 1081)
+            return u32::MAX;
+        }
     };
     if prev == 0 {
         SUSPENDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
