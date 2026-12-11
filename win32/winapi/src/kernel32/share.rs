@@ -1,0 +1,143 @@
+//! CreateFile share modes (issue 1387). Each file handle CreateFileA/W opens is recorded with
+//! its data access and its share mode, by the file's name (its real host path, lower case: names
+//! match whatever their case). A later open whose access an open handle doesn't share, or whose
+//! share mode doesn't allow that handle's access, fails with ERROR_SHARING_VIOLATION before
+//! anything is opened, created or truncated. The entry goes with the handle's last close.
+//!
+//! Wine: the share check is the server's (server/fd.c check_sharing); the rule is the one Wine's
+//! kernel32 tests file.c is_sharing_compatible (2538-2556) states: only FILE_READ_DATA,
+//! FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_EXECUTE and DELETE count, generic rights mapped
+//! (map_file_access), and an open with none of them shares everything.
+//!
+//! Not enforced: DeleteFile of a file open without FILE_SHARE_DELETE (Windows:
+//! ERROR_SHARING_VIOLATION; logged with faked!, wide.rs delete_file), MoveFile of an open file,
+//! opens that don't go through CreateFileA/W (msvcrt's _sopen opens host files itself, faked!
+//! there), and other processes.
+
+// provenance: wine-informed dlls/kernel32/tests/file.c is_sharing_compatible, server/fd.c check_sharing
+
+use std::sync::Mutex;
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const GENERIC_EXECUTE: u32 = 0x2000_0000;
+const GENERIC_ALL: u32 = 0x1000_0000;
+const FILE_READ_DATA: u32 = 0x1;
+const FILE_WRITE_DATA: u32 = 0x2;
+const FILE_APPEND_DATA: u32 = 0x4;
+const FILE_EXECUTE: u32 = 0x20;
+const DELETE: u32 = 0x1_0000;
+const FILE_SHARE_READ: u32 = 1;
+const FILE_SHARE_WRITE: u32 = 2;
+const FILE_SHARE_DELETE: u32 = 4;
+const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+struct Open {
+    handle: u32,
+    key: String,
+    access: u32,
+    share: u32,
+}
+
+static OPENS: Mutex<Vec<Open>> = Mutex::new(Vec::new());
+
+/// The data access that sharing compares (generic rights mapped as Wine's server maps them:
+/// FILE_GENERIC_READ/WRITE/EXECUTE, FILE_ALL_ACCESS).
+fn data_access(access: u32) -> u32 {
+    let mut a = access;
+    if access & GENERIC_READ != 0 {
+        a |= 0x12_0089; // FILE_GENERIC_READ
+    }
+    if access & GENERIC_WRITE != 0 {
+        a |= 0x12_0116; // FILE_GENERIC_WRITE
+    }
+    if access & GENERIC_EXECUTE != 0 {
+        a |= 0x12_00a0; // FILE_GENERIC_EXECUTE
+    }
+    if access & GENERIC_ALL != 0 {
+        a |= 0x1f_01ff; // FILE_ALL_ACCESS
+    }
+    a & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE | DELETE)
+}
+
+/// Whether an open with data access `access` is allowed by share mode `share` of another.
+fn allows(access: u32, share: u32) -> bool {
+    !(access & (FILE_READ_DATA | FILE_EXECUTE) != 0 && share & FILE_SHARE_READ == 0
+        || access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0 && share & FILE_SHARE_WRITE == 0
+        || access & DELETE != 0 && share & FILE_SHARE_DELETE == 0)
+}
+
+/// An open with neither data access shares everything (is_sharing_compatible).
+fn effective(access: u32, share: u32) -> (u32, u32) {
+    let a = data_access(access);
+    (a, if a == 0 { SHARE_ALL } else { share })
+}
+
+/// The name files are matched by: `name`'s real host path, lower case.
+pub(super) fn key(name: &str) -> String {
+    super::file::resolve_real(name)
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+/// Whether an open of `key` with `access` and `share` conflicts with an open handle. A handle
+/// whose object has gone without a CloseHandle (msvcrt's _close of an _open_osfhandle
+/// descriptor removes the object itself) no longer counts, and its entry goes.
+pub(super) fn conflicts(key: &str, access: u32, share: u32) -> bool {
+    let (a, s) = effective(access, share);
+    let against: Vec<u32> = {
+        let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
+        opens
+            .iter()
+            .filter(|o| o.key == key && (!allows(o.access, s) || !allows(a, o.share)))
+            .map(|o| o.handle)
+            .collect()
+    };
+    if against.is_empty() {
+        return false;
+    }
+    // (kernel32's lock is taken with OPENS released.)
+    let (live, gone): (Vec<u32>, Vec<u32>) = {
+        let k = super::lock();
+        against
+            .into_iter()
+            .partition(|&h| k.objects.get(crate::HANDLE::from_raw(h)).is_some())
+    };
+    for h in gone {
+        forget(h);
+    }
+    !live.is_empty()
+}
+
+/// Whether any handle is recorded (the common case of none skips the name's resolution).
+pub(super) fn any_open() -> bool {
+    !OPENS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// Record handle `handle`, opened on `key` with `access` and `share`.
+pub(super) fn add(handle: u32, key: String, access: u32, share: u32) {
+    let (access, share) = effective(access, share);
+    OPENS.lock().unwrap_or_else(|e| e.into_inner()).push(Open {
+        handle,
+        key,
+        access,
+        share,
+    });
+}
+
+/// Handle `handle`'s file closed (its last reference): its share entry goes.
+pub(crate) fn forget(handle: u32) {
+    let mut opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
+    if !opens.is_empty() {
+        opens.retain(|o| o.handle != handle);
+    }
+}
+
+/// Whether an open handle on `key` doesn't share FILE_SHARE_DELETE (a delete Windows refuses).
+pub(super) fn delete_unshared(key: &str) -> bool {
+    let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
+    !opens.is_empty()
+        && opens
+            .iter()
+            .any(|o| o.key == key && o.share & FILE_SHARE_DELETE == 0)
+}

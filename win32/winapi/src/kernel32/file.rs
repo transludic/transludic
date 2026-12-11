@@ -654,7 +654,7 @@ pub fn CreateFileA(
     ctx: &mut Context,
     lpFileName: Ptr<u8>,
     dwDesiredAccess: u32,
-    _dwShareMode: u32,
+    dwShareMode: u32,
     _lpSecurityAttributes: Ptr<()>,
     dwCreationDisposition: Result<CreationDisposition, u32>,
     dwFlagsAndAttributes: u32,
@@ -668,6 +668,7 @@ pub fn CreateFileA(
     create_file_with_attributes(
         &name,
         dwDesiredAccess,
+        dwShareMode,
         dwCreationDisposition,
         dwFlagsAndAttributes,
     )
@@ -682,7 +683,35 @@ pub fn CreateFileA(
 ///   that CREATE_NEW reports the collision first, ERROR_FILE_EXISTS.
 /// While no file is read-only and `attrs` doesn't ask for it, this is create_file itself (whose
 /// missing-file fast path a program retrying a missing file every frame relies on).
+///
+/// `share` is the open's share mode (share.rs, issue 1387): an open an open handle's access or
+/// share mode doesn't allow fails with ERROR_SHARING_VIOLATION before anything is opened, created
+/// or truncated (Wine: the server's check_sharing, inside NtCreateFile); CREATE_NEW reports an
+/// existing file first (ERROR_FILE_EXISTS, the name collision).
 pub(super) fn create_file_with_attributes(
+    name: &str,
+    access: u32,
+    share: u32,
+    disposition: CreationDisposition,
+    attrs: u32,
+) -> crate::HANDLE {
+    let sharing = !matches!(disposition, CreationDisposition::CREATE_NEW);
+    if sharing
+        && super::share::any_open()
+        && super::share::conflicts(&super::share::key(name), access, share)
+        && host::fs::exists(&resolve_path(name))
+    {
+        super::set_last_error(32); // ERROR_SHARING_VIOLATION
+        return crate::HANDLE::invalid();
+    }
+    let h = open_with_attributes(name, access, disposition, attrs);
+    if !h.is_invalid() && handle_path(h.to_raw()).is_some() {
+        super::share::add(h.to_raw(), super::share::key(name), access, share);
+    }
+    h
+}
+
+fn open_with_attributes(
     name: &str,
     access: u32,
     disposition: CreationDisposition,
@@ -1640,6 +1669,9 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
             .as_mut()
     {
         m.remove(&hObject.to_raw());
+    }
+    if lock().objects.get(hObject).is_none() {
+        super::share::forget(hObject.to_raw());
     }
     true
 }

@@ -40,6 +40,7 @@ pub(crate) mod pipe;
 mod process;
 mod resource;
 mod seh;
+mod share;
 mod state;
 mod strings;
 mod sync;

@@ -170,6 +170,15 @@ pub(crate) fn rename_read_only(src: &std::path::Path, dst: &std::path::Path) {
 /// `name` is a guest path; the answer is the host path the program saw deleted.
 pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
     let site = super::file::resolve_site(name);
+    // Windows refuses to delete a file an open handle doesn't share FILE_SHARE_DELETE with
+    // (ERROR_SHARING_VIOLATION); the host deletes it anyway (share.rs, issue 1387).
+    if super::share::delete_unshared(&super::share::key(name)) {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "DeleteFile of a file an open handle doesn't share FILE_SHARE_DELETE with: deleted (Windows: ERROR_SHARING_VIOLATION)"
+        );
+    }
     // A file THESEUS_OVERLAY supplies: the shared overlay is left as it is; a real copy under
     // it goes, and the path is whited out (whiteout.rs, issue 1091).
     if let Some(ov) = site.overlay {
@@ -456,7 +465,7 @@ pub fn CreateFileW(
     ctx: &mut Context,
     lpFileName: Ptr<u16>,
     dwDesiredAccess: u32,
-    _dwShareMode: u32,
+    dwShareMode: u32,
     _lpSecurityAttributes: Ptr<()>,
     dwCreationDisposition: Result<CreationDisposition, u32>,
     dwFlagsAndAttributes: u32,
@@ -470,6 +479,7 @@ pub fn CreateFileW(
     super::file::create_file_with_attributes(
         &name,
         dwDesiredAccess,
+        dwShareMode,
         dwCreationDisposition,
         dwFlagsAndAttributes,
     )
