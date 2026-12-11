@@ -34,7 +34,8 @@ fn own_ini_files_report_no_ini_file_mapping() {
             put_a(&mut ctx, 0x2000, b"Game\0");
             put_a(&mut ctx, 0x2100, b"Key\0");
             put_a(&mut ctx, 0x2200, b"Value\0");
-            put_a(&mut ctx, 0x2300, b"settings.ini\0");
+            // (".\\": a bare name is in the Windows directory, PROFILE_Open.)
+            put_a(&mut ctx, 0x2300, b".\\settings.ini\0");
             put_a(&mut ctx, 0x2400, b"\0");
             // (The file itself: main's WritePrivateProfileStringA doesn't write yet, issue 1134.)
             std::fs::write(dir.join("settings.ini"), b"[Game]\r\nKey=Value\r\n").unwrap();
