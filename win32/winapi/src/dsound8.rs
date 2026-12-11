@@ -705,12 +705,15 @@ pub mod IDirectSoundBuffer8 {
     #[win32_derive::dllexport]
     pub fn AcquireResources(
         _ctx: &mut Context,
-        _this: u32,
+        this: u32,
         _dwFlags: u32,
         _dwEffectsCount: u32,
         _pdwResultCodes: u32,
     ) -> u32 {
         note("IDirectSoundBuffer8::AcquireResources");
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_AcquireResources (DS_OK). A deferred
+        // buffer is in software from here on (dsound8.c test_AcquireResources 1904-1910).
+        dsound::place(this);
         S_OK
     }
 
@@ -2494,3 +2497,7 @@ mod dsound8_capture_cf_tests;
 #[cfg(test)]
 #[path = "dsound8_primary_qi_tests.rs"]
 mod dsound8_primary_qi_tests;
+
+#[cfg(test)]
+#[path = "dsound8_acquire_tests.rs"]
+mod dsound8_acquire_tests;

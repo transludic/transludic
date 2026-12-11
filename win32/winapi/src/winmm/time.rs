@@ -397,9 +397,19 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
                 // The callback is called from inside some API call: keep that caller's registers.
                 let (regs, flags) = (ctx.cpu.regs.clone(), ctx.cpu.flags);
                 CURRENT.set(Some(id));
+                // Windows runs the callback on its timer thread at THREAD_PRIORITY_TIME_CRITICAL
+                // (Wine: dlls/winmm/time.c TIME_MMTimeStart; tests/timer.c:189). Here it runs on
+                // the thread that pumped it, so that thread reports TIME_CRITICAL meanwhile
+                // (issue 1366).
+                let me = crate::HANDLE::from_raw(0xffff_fffe); // GetCurrentThread
+                let was = crate::kernel32::GetThreadPriority(ctx, me);
+                crate::kernel32::SetThreadPriority(ctx, me, THREAD_PRIORITY_TIME_CRITICAL);
                 let f = ctx.indirect32(callback);
                 // LPTIMECALLBACK(uTimerID, uMsg, dwUser, dw1, dw2)
                 ctx.call_guest(f, &[id, 0, user_data, 0, 0]);
+                if was != THREAD_PRIORITY_ERROR_RETURN {
+                    crate::kernel32::SetThreadPriority(ctx, me, was);
+                }
                 CURRENT.set(None);
                 (ctx.cpu.regs, ctx.cpu.flags) = (regs, flags);
             }
@@ -412,6 +422,9 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
     }
     true
 }
+
+const THREAD_PRIORITY_TIME_CRITICAL: u32 = 15;
+const THREAD_PRIORITY_ERROR_RETURN: u32 = 0x7fff_ffff;
 
 /// timeGetDevCaps: TIMECAPS {wPeriodMin, wPeriodMax} in ms.
 // Wine: dlls/kernel32/sync.c timeGetDevCaps: a NULL struct or one shorter than TIMECAPS is
@@ -635,3 +648,7 @@ mod tests {
 #[cfg(test)]
 #[path = "timer_fix_tests.rs"]
 mod timer_fix_tests;
+
+#[cfg(test)]
+#[path = "timer_priority_tests.rs"]
+mod timer_priority_tests;

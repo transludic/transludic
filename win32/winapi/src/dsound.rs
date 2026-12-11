@@ -523,6 +523,9 @@ struct Buffer {
     /// The format as the program gave it, as Wine's DSOUND_CopyFormat copies it, for GetFormat
     /// (issue 1340); empty when none was given (GetFormat describes `format` then).
     raw_format: Vec<u8>,
+    /// A DSBCAPS_LOCDEFER buffer has been placed (AcquireResources or Play): GetStatus reports
+    /// DSBSTATUS_LOCSOFTWARE only then (issue 1365; dsound8.c test_AcquireResources, Windows).
+    placed: bool,
 }
 
 impl Buffer {
@@ -2060,6 +2063,7 @@ pub mod IDirectSound {
                 size,
                 orig_rate: format.rate,
                 locks: Vec::new(),
+                placed: false,
                 raw_format,
                 format,
                 primary,
@@ -2193,6 +2197,7 @@ pub mod IDirectSound {
             format: original.format,
             orig_rate: original.orig_rate,
             locks: Vec::new(),
+            placed: false,
             raw_format: original.raw_format.clone(),
             primary: original.primary,
             caps_flags: original.caps_flags,
@@ -2720,9 +2725,10 @@ pub mod IDirectSoundBuffer {
                 status |= DSBSTATUS_LOOPING;
             }
         }
-        // A deferred buffer was placed in software. Wine: dlls/dsound/buffer.c
-        // IDirectSoundBufferImpl_GetStatus.
-        if buffer.caps_flags.contains(DSBCAPS_FLAGS::LOCDEFER) {
+        // A deferred buffer, once placed, is in software. Wine: dlls/dsound/buffer.c
+        // IDirectSoundBufferImpl_GetStatus reports it from creation (todo_wine at dsound8.c:1902);
+        // Windows only after AcquireResources or Play (issue 1365).
+        if buffer.caps_flags.contains(DSBCAPS_FLAGS::LOCDEFER) && buffer.placed {
             status |= DSBSTATUS_LOCSOFTWARE;
         }
         drop(state);
@@ -2953,6 +2959,7 @@ pub mod IDirectSoundBuffer {
         buffer.trace.polls = 0;
         buffer.trace.play_ms = host::host().time();
         buffer.plays_total = buffer.plays_total.saturating_add(1);
+        buffer.placed = true;
         if tracing() && buffer.size > 32 {
             let (size, rate, flags, was) = (
                 buffer.size,
@@ -3457,6 +3464,7 @@ mod tests {
             },
             orig_rate: rate,
             locks: Vec::new(),
+            placed: false,
             raw_format: Vec::new(),
             primary: false,
             caps_flags: DSBCAPS_FLAGS::empty(),
@@ -3983,6 +3991,13 @@ fn take_region(state: &mut State, this: u32, addr: u32, at: u32) -> bool {
         }
     }
     false
+}
+
+/// IDirectSoundBuffer8::AcquireResources places a DSBCAPS_LOCDEFER buffer (issue 1365).
+pub(crate) fn place(buffer: u32) {
+    if let Some(b) = lock().buffers.get_mut(&buffer) {
+        b.placed = true;
+    }
 }
 
 /// Whether part of the buffer is locked (Lock without its Unlock; an unknown one: no).
