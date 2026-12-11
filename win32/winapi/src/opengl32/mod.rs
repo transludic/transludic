@@ -28,6 +28,8 @@ mod front;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod glcov_tests;
 mod imm;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod index_tests;
 mod legacy;
 mod lighting;
 pub(crate) mod list;
@@ -39,6 +41,8 @@ pub(crate) mod render;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod switch_tests;
 mod texenv;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod texfloat_tests;
 pub(crate) mod unpack;
 pub use compat::*;
 pub use front::*;
