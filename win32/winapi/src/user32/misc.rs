@@ -6,6 +6,11 @@ use crate::{Ptr, RECT, stub};
 
 #[win32_derive::dllexport]
 pub fn GetSystemMetrics(_ctx: &mut Context, nIndex: u32 /* SYSTEM_METRICS_INDEX */) -> i32 {
+    system_metric(nIndex)
+}
+
+/// GetSystemMetrics' value for `nIndex` (no Context needed: the non-client frame uses it).
+pub(crate) fn system_metric(nIndex: u32) -> i32 {
     // These were dumped from a win2k VM running at 640x480.
     // See retrowin32's exe/cpp/metrics.cc.
     const METRICS: [i32; 100] = [

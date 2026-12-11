@@ -115,8 +115,7 @@ pub fn set_window_pos_notified(
 }
 
 /// DefWindowProc's WM_WINDOWPOSCHANGED: WM_MOVE unless SWP_NOCLIENTMOVE, WM_SIZE
-/// (SIZE_RESTORED, the client size) unless SWP_NOCLIENTSIZE. Windows here have no frame: the
-/// client area is the window. Wine: dlls/win32u/defwnd.c handle_window_pos_changed.
+/// (SIZE_RESTORED, the client size) unless SWP_NOCLIENTSIZE. Wine: dlls/win32u/defwnd.c handle_window_pos_changed.
 pub fn window_pos_changed(ctx: &mut Context, hwnd: u32, winpos: u32) {
     let Some(v) = crate::Ptr::<[u32; 7]>::new(winpos).read(&ctx.memory) else {
         crate::guest::bad_pointer("DefWindowProc(WM_WINDOWPOSCHANGED)", winpos);
@@ -131,7 +130,9 @@ pub fn window_pos_changed(ctx: &mut Context, hwnd: u32, winpos: u32) {
         super::wnd::send_to_window(ctx, hwnd, WM_MOVE, 0, l);
     }
     if flags & SWP_NOCLIENTSIZE == 0 {
-        let (w, h) = (rect_size(r).0 as u32, rect_size(r).1 as u32);
+        // The client area's size (the window less its frame; the legacy host's whole window).
+        let (w, h) = super::wnd::client_size(hwnd).unwrap_or(rect_size(r));
+        let (w, h) = (w as u32, h as u32);
         super::wnd::send_to_window(ctx, hwnd, WM_SIZE, 0, (h & 0xffff) << 16 | (w & 0xffff));
     }
 }
