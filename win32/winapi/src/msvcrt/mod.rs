@@ -37,6 +37,8 @@ mod environ;
 #[cfg(test)]
 mod environ_tests;
 #[cfg(test)]
+mod file_exports_tests;
+#[cfg(test)]
 mod finite_tests;
 mod heap;
 #[cfg(test)]
@@ -152,6 +154,7 @@ pub const DATA_EXPORTS: &[&str] = &[
     "_sys_nerr",
     "_sys_errlist",
     "_iob",
+    "__pioinfo",
     "_adjust_fdiv",
     "__mb_cur_max",
     "_pctype",
@@ -403,6 +406,8 @@ pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
         // messages 0.._sys_nerr.
         "_sys_errlist" => string::errlist_block(ctx),
         "_iob" => stdio::iob(ctx),
+        // Wine: dlls/msvcrt/file.c MSVCRT___pioinfo (see stdio::pioinfo_var).
+        "__pioinfo" => stdio::pioinfo_var(ctx),
         // The C locale's character class table, indexed -1 (EOF)..255.
         // Wine: dlls/msvcrt/locale.c MSVCRT__pctype (the C locale's pctype: ctype.c MSVCRT__ctype + 1).
         "_pctype" => {

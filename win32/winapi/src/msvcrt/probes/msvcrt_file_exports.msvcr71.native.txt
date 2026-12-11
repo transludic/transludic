@@ -1,0 +1,56 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"Z:\\home\\mattmacy\\.cache\\dxw-wine-probe-native\\msvcrt_file_exports.msvcr71\\msvcr71.dll" at 7C340000: native (Microsoft 7.10.3052.4, sha256 8094af5ee310714caebccaeee7769ffb08048503ba478b879edfef5f1a24fefe)
+_open=3 _dup=4
+_dup(-1)=-1 errno=9
+_dup(99)=-1 errno=9
+_dup2(fd,10)=0
+_dup2(fd,fd)=0
+_dup2(55,11)=-1 errno=9
+_dup2(fd,-1)=-1 errno=9
+_read(10)=11 68 65 6c 6c 6f 0a 77 6f 72 6c 64 64 1a 7a 7a 00
+dup shares the offset: tell(fd2)=15
+_setmode(fd,BINARY)=4000
+_setmode(fd,TEXT) old=8000
+_setmode(fd,0x1234)=-1 errno=22
+_setmode(77)=-1 errno=9
+binary _read=15
+_fstat(file)=0 size=15 mode=100666 nlink=1 dev=0 rdev=0
+_fstat(99)=-1 errno=9
+_pipe=0 fds=3,4
+_write(pipe)=5
+_read(pipe)=5 [pipe!]
+__pioinfo export=yes
+pioinfo[0] handle_is_std=1 wxflag=89
+pioinfo[1] handle_is_std=1 wxflag=89
+pioinfo[2] handle_is_std=1 wxflag=89
+pioinfo[pipe 0] handle_matches=1 wxflag=09 pipech=0a
+pioinfo[pipe 1] handle_matches=1 wxflag=09 pipech=0a
+_read(pipe after writer closed)=0
+_read(text pipe)=4 61 0d 0a 62 62 1a 63 00
+_read(text pipe) again=0
+setbuf(NULL) flushes each write: tell=1
+_getw=41424344
+_getw=45
+_getw at eof=ffffffff feof=1
+_getw short=ffffffff feof=1
+_flushall=6 (3 open + std)
+_fcloseall=3
+fputs after _fcloseall=-1
+pid=00212 tid=00216
+_mktemp=fe+6
+_mktemp suffix=a00216
+_mktemp second=b00216
+_mktemp(4 X)=NULL errno=0
+_mktemp("")=NULL errno=0
+tmpnam(NULL) starts=\ len=5
+tmpnam(NULL)=\s6k.
+tmpnam(buf) is buf=1 \s6k.1
+tmpnam again=\s6k.2
+fputws(text)=0
+text fputws wrote 6 bytes: 61 62 0d 0a 63 64
+fgetws(text)=ok 0061 0062 000a
+fgetws(text) 2=ok 0063 0064
+fgetws at eof=NULL
+fputws(binary)=0
+binary fputws wrote 10 bytes: 61 00 62 00 0a 00 63 00 64 00
+fgetws(binary, n=3)=ok 0061 0062
