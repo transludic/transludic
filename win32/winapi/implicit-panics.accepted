@@ -2634,8 +2634,6 @@ opengl32/render.rs::Renderer::bind_read::arith::h*k 1
 opengl32/render.rs::Renderer::bind_read::arith::w*k 1
 opengl32/render.rs::Renderer::new::arith::height*scale 1
 opengl32/render.rs::Renderer::new::arith::width*scale 1
-opengl32/render.rs::Renderer::present::arith::self.height*k 1
-opengl32/render.rs::Renderer::present::arith::self.width*k 1
 opengl32/render.rs::Renderer::read_frame_late::arith::(self.width*self.height*4) 2
 opengl32/render.rs::Renderer::read_frame_late::arith::(w*h*4) 1
 opengl32/render.rs::Renderer::resize::arith::height*scale 1
