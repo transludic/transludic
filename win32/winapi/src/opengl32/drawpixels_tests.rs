@@ -406,3 +406,88 @@ fn list_copies_pixels() {
         assert_eq!(pixel(32, 32), [0, 255, 0, 255]);
     });
 }
+
+/// Desktop GL takes GL_HALF_FLOAT with every colour format (Mesa main/glformats.c
+/// _mesa_error_check_format_and_type; the narrower list is GL_HALF_FLOAT_OES on GLES).
+/// Review round 1 (b): GREEN, BLUE, BGR and BGRA were refused.
+#[test]
+fn half_float_takes_every_colour_format() {
+    const GL_GREEN: u32 = 0x1904;
+    const GL_BLUE: u32 = 0x1905;
+    for f in [GL_GREEN, GL_BLUE, GL_BGR, GL_BGRA, GL_RGBA, GL_RGB] {
+        assert_eq!(unpack::check(f, unpack::HALF_FLOAT), None, "{f:#x}");
+    }
+}
+
+/// GL 1.1 spec 3.6.4: pixel rectangles are not polygons, so face culling and polygon offset
+/// don't apply (Mesa state_tracker/st_cb_drawpixels.c draws with its own rasterizer state).
+/// Review round 1 (a): with glCullFace(GL_FRONT_AND_BACK) nothing was drawn.
+#[test]
+fn not_culled() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::not_culled"), || {
+        const GL_CULL_FACE: u32 = 0x0b44;
+        const GL_POLYGON_OFFSET_FILL: u32 = 0x8037;
+        const GL_FRONT_AND_BACK: u32 = 0x0408;
+        let Some(mut ctx) = setup() else { return };
+        let ctx = &mut ctx;
+        clear(ctx);
+        glEnable(ctx, GL_CULL_FACE);
+        glCullFace(ctx, GL_FRONT_AND_BACK);
+        glEnable(ctx, GL_POLYGON_OFFSET_FILL);
+        ctx.memory.write::<[u8; 4]>(SCRATCH, [0, 255, 0, 255]);
+        glRasterPos2f(ctx, 0., 0.);
+        glDrawPixels(ctx, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, SCRATCH);
+        assert_eq!(glGetError(ctx), 0);
+        assert_eq!(pixel(32, 32), [0, 255, 0, 255]);
+        // The program's culling is still on afterwards (glIsEnabled from the front's state).
+        assert_eq!(glIsEnabled(ctx, GL_CULL_FACE), 1);
+    });
+}
+
+/// GL 1.1 table 6.20: the unpack state reads back with glGetIntegerv (review round 1 (c):
+/// swap bytes, row length and the skips read 0).
+#[test]
+fn unpack_state_queries() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::unpack_state_queries"), || {
+        let Some(mut ctx) = setup() else { return };
+        let ctx = &mut ctx;
+        const GL_UNPACK_SKIP_ROWS: u32 = 0x0cf3;
+        let out = SCRATCH + 0x100;
+        for (p, v) in [
+            (GL_UNPACK_SWAP_BYTES, 1),
+            (GL_UNPACK_ROW_LENGTH, 7),
+            (GL_UNPACK_SKIP_ROWS, 3),
+            (GL_UNPACK_SKIP_PIXELS, 2),
+        ] {
+            glPixelStorei(ctx, p, v);
+            ctx.memory.write::<i32>(out, -1);
+            glGetIntegerv(ctx, p, out);
+            assert_eq!(ctx.memory.read::<i32>(out), v, "{p:#x}");
+        }
+    });
+}
+
+/// Mesa main/drawpix.c _mesa_DrawPixels: a NULL pointer with no unpack buffer bound draws
+/// nothing, without an error (review round 1 (d): guest page 0 was drawn). A rectangle wider
+/// or taller than GL_MAX_TEXTURE_SIZE is refused with a faked! (review round 1 (e)): nothing
+/// drawn, no error, no allocation of its full size.
+#[test]
+fn null_and_oversized() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::null_and_oversized"), || {
+        let Some(mut ctx) = setup() else { return };
+        let ctx = &mut ctx;
+        clear(ctx);
+        ctx.memory.write::<[u8; 4]>(0, [0, 255, 0, 255]);
+        glRasterPos2f(ctx, 0., 0.);
+        glDrawPixels(ctx, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+        assert_eq!(glGetError(ctx), 0);
+        assert_eq!(pixel(32, 32), [0, 0, 0, 0]);
+        ctx.memory.write::<[u8; 4]>(SCRATCH, [0, 255, 0, 255]);
+        // 4096 rows of one pixel: taller than GL_MAX_TEXTURE_SIZE (2048).
+        glPixelStorei(ctx, GL_UNPACK_ROW_LENGTH, 1);
+        glRasterPos2f(ctx, -1., -1.);
+        glDrawPixels(ctx, 1, 4096, GL_RGBA, GL_UNSIGNED_BYTE, SCRATCH);
+        assert_eq!(glGetError(ctx), 0);
+        assert_eq!(pixel(0, 0), [0, 0, 0, 0]);
+    });
+}
