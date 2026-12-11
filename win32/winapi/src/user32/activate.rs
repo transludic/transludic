@@ -14,10 +14,11 @@ use runtime::Context;
 
 use super::{
     DESKTOP_HWND, HWND, state,
-    wnd::{focus_window, is_window, send_to_window, set_focus_window},
+    wnd::{focus_window, is_window, send_to_window, set_focus_window_ex},
 };
 
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_MINIMIZE: u32 = 0x2000_0000;
@@ -161,9 +162,11 @@ fn set_other_thread_active(thread: u32, hwnd: u32) {
 /// thread owning the active window changes, each top-level window of the old thread gets
 /// WM_ACTIVATEAPP(FALSE, the new thread) and each of the new one's WM_ACTIVATEAPP(TRUE, the old
 /// thread); the new one gets WM_QUERYNEWPALETTE, WM_NCACTIVATE and WM_ACTIVATE, then (`focus`)
-/// the focus unless it already holds it. `quiet`: the state changes without the messages (the
-/// host window's show, for which ShowWindow posts its own activation messages). None: the
-/// window can't be activated by this thread (Wine's server refuses another thread's window).
+/// the focus unless it already holds it. `quiet`: the new window's own messages (its
+/// WM_QUERYNEWPALETTE, WM_ACTIVATEAPP, WM_NCACTIVATE, WM_ACTIVATE and WM_SETFOCUS) aren't sent:
+/// the host window's show, for which ShowWindow posts its own activation messages; the old
+/// window's still are. None: the window can't be activated by this thread (Wine's server
+/// refuses another thread's window, STATUS_ACCESS_DENIED).
 pub(crate) fn set_active_window(
     ctx: &mut Context,
     hwnd: u32,
@@ -178,15 +181,19 @@ pub(crate) fn set_active_window(
         return Some(hwnd);
     }
     // (The WH_CBT HCBT_ACTIVATE hook isn't called: SetWindowsHookEx(WH_CBT) isn't kept.)
-    if !quiet && is_window(previous) {
+    if is_window(previous) {
         send_to_window(ctx, previous, WM_NCACTIVATE, 0, hwnd);
         let iconic = style_vis(previous).is_some_and(|(s, _)| s & WS_MINIMIZE != 0);
         let wparam = WA_INACTIVE | if iconic { 0x20 << 16 } else { 0 };
         send_to_window(ctx, previous, WM_ACTIVATE, wparam, hwnd);
     }
     // server/queue.c set_active_window: 0 or a window of this thread's input.
-    if hwnd != 0 && (!is_table_window(hwnd) || window_thread(hwnd) != thread) {
+    if hwnd != 0 && !is_table_window(hwnd) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return None;
+    }
+    if hwnd != 0 && window_thread(hwnd) != thread {
+        crate::kernel32::set_last_error(ERROR_ACCESS_DENIED);
         return None;
     }
     let previous = state()
@@ -201,16 +208,7 @@ pub(crate) fn set_active_window(
     if previous == hwnd {
         return Some(previous);
     }
-    if quiet {
-        if focus && hwnd != 0 {
-            let f = focus_window();
-            if f == 0 || root_of(f) != hwnd {
-                state().windows.borrow_mut().focus = Some(hwnd);
-            }
-        }
-        return Some(previous);
-    }
-    if hwnd != 0 {
+    if hwnd != 0 && !quiet {
         // (A nonzero answer would broadcast WM_PALETTEISCHANGING: there are no palettes to
         // realize here, and no other program's windows to tell.)
         send_to_window(ctx, hwnd, WM_QUERYNEWPALETTE, 0, 0);
@@ -240,13 +238,13 @@ pub(crate) fn set_active_window(
         }
         if new_thread != 0 {
             for &w in &list {
-                if is_table_window(w) && window_thread(w) == new_thread {
+                if is_table_window(w) && window_thread(w) == new_thread && !(quiet && w == hwnd) {
                     send_to_window(ctx, w, WM_ACTIVATEAPP, 1, old_thread);
                 }
             }
         }
     }
-    if is_window(hwnd) {
+    if !quiet && is_window(hwnd) {
         let fg = (hwnd == foreground_window()) as u32;
         send_to_window(ctx, hwnd, WM_NCACTIVATE, fg, previous);
         let iconic = style_vis(hwnd).is_some_and(|(s, _)| s & WS_MINIMIZE != 0);
@@ -262,9 +260,18 @@ pub(crate) fn set_active_window(
     }
     // Now the focus, if the window is still the active one.
     if focus && recorded_active(thread) == Some(hwnd) {
-        let f = focus_window();
-        if f == 0 || hwnd == 0 || root_of(f) != hwnd {
-            set_focus_window(ctx, hwnd);
+        if state().windows.borrow().focus.is_none() {
+            // Nothing has had the focus yet (GetFocus reports the host window meanwhile, but
+            // it was never told): no WM_KILLFOCUS.
+            state().windows.borrow_mut().focus = Some(hwnd);
+            if !quiet && hwnd != 0 && is_window(hwnd) {
+                send_to_window(ctx, hwnd, super::wnd::WM_SETFOCUS, 0, 0);
+            }
+        } else {
+            let f = focus_window();
+            if f == 0 || hwnd == 0 || root_of(f) != hwnd {
+                set_focus_window_ex(ctx, hwnd, !quiet);
+            }
         }
     }
     Some(previous)
@@ -288,6 +295,11 @@ pub(crate) fn set_foreground_window(
         if hwnd != 0 && is_window(hwnd) {
             return true; // the legacy host window: always the foreground one
         }
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    // server/window.c make_window_foreground: a child window can't be (is_child).
+    if !desktop && style_vis(hwnd).is_some_and(|(s, _)| s & (WS_POPUP | WS_CHILD) == WS_CHILD) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
     }
@@ -324,6 +336,24 @@ pub(crate) fn set_foreground_window(
     ret
 }
 
+/// Whether top-level window `w` is owned, directly or through its owners, by `owner`.
+fn owned_by(w: u32, owner: u32) -> bool {
+    let ws = state().windows.borrow();
+    let mut h = w;
+    for _ in 0..64 {
+        match ws.windows.get(&h) {
+            Some(i) if i.style & WS_CHILD == 0 && i.parent != 0 && i.parent != DESKTOP_HWND => {
+                if i.parent == owner {
+                    return true;
+                }
+                h = i.parent;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Wine: dlls/win32u/window.c activate_other_window: `hwnd` (the active window) is hidden or
 /// destroyed; activate its owner, else the next window that can be, else none.
 pub(crate) fn activate_other_window(ctx: &mut Context, hwnd: u32) {
@@ -343,9 +373,11 @@ pub(crate) fn activate_other_window(ctx: &mut Context, hwnd: u32) {
         }
     }
     if to == 0 {
+        // (Wine destroys a window's owned windows before activate_other_window runs: never
+        // candidates.)
         to = top_level_windows()
             .into_iter()
-            .find(|&w| w != hwnd && can_activate_window(w))
+            .find(|&w| w != hwnd && !owned_by(w, hwnd) && can_activate_window(w))
             .unwrap_or(0);
     }
     let fg = foreground_window();
@@ -382,18 +414,21 @@ pub(crate) fn set_active(ctx: &mut Context, hwnd: u32) -> u32 {
 }
 
 /// A shown top-level window is activated (Wine: set_window_pos without SWP_NOACTIVATE calls
-/// set_foreground_window for a window that isn't a child or minimized). The host window's is
-/// quiet: ShowWindow posts it WM_ACTIVATEAPP, WM_ACTIVATE and WM_SETFOCUS itself, which programs
-/// wait for.
-pub(crate) fn activate_shown(ctx: &mut Context, hwnd: u32) {
+/// set_foreground_window for a window that isn't a child or minimized). `from_show`
+/// (ShowWindow): the host window's activation is quiet, its own messages left to ShowWindow,
+/// which posts it WM_ACTIVATEAPP, WM_ACTIVATE and WM_SETFOCUS (programs wait for them). True when
+/// that quiet activation happened (this call made the host window the active one).
+pub(crate) fn activate_shown(ctx: &mut Context, hwnd: u32, from_show: bool) -> bool {
     let Some((style, _)) = style_vis(hwnd) else {
-        return;
+        return false;
     };
     if style & (WS_CHILD | WS_POPUP) == WS_CHILD || style & WS_MINIMIZE != 0 {
-        return;
+        return false;
     }
-    let quiet = host_window() == hwnd;
+    let quiet = from_show && host_window() == hwnd;
+    let before = recorded_active(ctx.thread_id);
     set_foreground_window(ctx, hwnd, false, quiet);
+    quiet && before != Some(hwnd) && recorded_active(ctx.thread_id) == Some(hwnd)
 }
 
 /// The window is going (DestroyWindow, before WM_DESTROY) or hidden (ShowWindow(SW_HIDE)):

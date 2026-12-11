@@ -64,9 +64,46 @@ fn wndproc(calls: &Calls) {
             ) {
                 calls.borrow_mut().push([a[0], a[1], a[2], a[3]]);
             }
+            if a[1] == WM_NCACTIVATE && a[2] == 0 {
+                let shown = IsWindowVisible(ctx, HWND::from_raw(a[0]));
+                DEACTIVATED_SHOWN.with(|d| d.borrow_mut().push((a[0], shown)));
+            }
             ctx.cpu.regs.eax = (a[1] == WM_NCCREATE) as u32;
+            if a[1] == WM_CREATE && REFUSE_CREATE.with(|r| r.get()) {
+                // WM_CREATE activates the window, then refuses its creation.
+                SetActiveWindow(ctx, HWND::from_raw(a[0]));
+                ctx.cpu.regs.eax = u32::MAX;
+            }
         }))
     });
+}
+
+thread_local! {
+    /// Each WM_NCACTIVATE(FALSE): the window, and whether it was visible then.
+    static DEACTIVATED_SHOWN: std::cell::RefCell<Vec<(u32, bool)>> = Default::default();
+    /// WM_CREATE activates the window and answers -1.
+    static REFUSE_CREATE: std::cell::Cell<bool> = Default::default();
+}
+
+const WM_CREATE: u32 = 0x0001;
+const WM_SHOWWINDOW: u32 = 0x0018;
+const PM_REMOVE: u32 = 1;
+const MSGP: u32 = 0x1_0800;
+const WS_CHILD_POPUP_OWNED: u32 = WS_POPUP | WS_VISIBLE;
+
+/// Every posted message taken: (hwnd, message) of the activation ones.
+fn posted(ctx: &mut Context) -> Vec<[u32; 2]> {
+    let mut out = vec![];
+    for _ in 0..100 {
+        if !PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE) {
+            break;
+        }
+        let m: [u32; 2] = ctx.memory.read(MSGP);
+        if matches!(m[1], WM_ACTIVATEAPP | WM_ACTIVATE | WM_SETFOCUS | WM_SHOWWINDOW) {
+            out.push(m);
+        }
+    }
+    out
 }
 
 fn cstr(ctx: &mut Context, at: u32, s: &str) -> u32 {
@@ -354,5 +391,161 @@ fn other_thread_foreground() {
         );
         assert_eq!(GetForegroundWindow(ctx).to_raw(), fg);
         assert!(GetActiveWindow(ctx).is_null());
+    });
+}
+
+/// Review round 1 (a): ShowWindow of a shown window that isn't minimized or maximized with
+/// SW_SHOWNORMAL, SW_RESTORE or SW_SHOWDEFAULT, and an unknown command, do nothing (Wine:
+/// dlls/win32u/window.c show_window `goto done`): an active modeless window stays active.
+#[test]
+fn show_shown_window_keeps_activation() {
+    in_own_process(concat!(module_path!(), "::show_shown_window_keeps_activation"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WineTestActivate");
+        let main = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0);
+        let dlg = create(ctx, WS_CHILD_POPUP_OWNED, main);
+        check(ctx, dlg, dlg, dlg);
+        for cmd in [1, 9, 10, 5, 12, 99] {
+            ShowWindow(ctx, HWND::from_raw(main), cmd);
+            check(ctx, dlg, dlg, dlg);
+        }
+        // SW_SHOWMAXIMIZED of one not maximized yet activates it.
+        ShowWindow(ctx, HWND::from_raw(main), 3);
+        assert_eq!(GetActiveWindow(ctx).to_raw(), main);
+    });
+}
+
+/// Review round 1 (b): SW_HIDE hides the window first, then activates another (Wine:
+/// show_window: set_window_pos(SWP_HIDEWINDOW), then activate_other_window): the window is
+/// already invisible when it is deactivated; the focus goes to the parent (none here).
+#[test]
+fn hide_then_activate_other() {
+    in_own_process(concat!(module_path!(), "::hide_then_activate_other"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WineTestActivate");
+        let main = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0);
+        let pop = create(ctx, WS_CHILD_POPUP_OWNED, main);
+        check(ctx, pop, pop, pop);
+        DEACTIVATED_SHOWN.with(|d| d.borrow_mut().clear());
+        ShowWindow(ctx, HWND::from_raw(pop), 0);
+        let d = DEACTIVATED_SHOWN.with(|d| d.borrow().clone());
+        assert_eq!(d, [(pop, false)], "hidden before it is deactivated");
+        check(ctx, main, main, main);
+    });
+}
+
+/// Review round 1 (c): a child window can't be the foreground one (Wine: server/window.c
+/// make_window_foreground refuses is_child): FALSE, ERROR_INVALID_WINDOW_HANDLE, unchanged.
+#[test]
+fn foreground_child_refused() {
+    in_own_process(concat!(module_path!(), "::foreground_child_refused"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WineTestActivate");
+        let main = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0);
+        let child = create(ctx, WS_CHILD | WS_VISIBLE, main);
+        check(ctx, main, main, main);
+        set_last_error(DEADBEEF);
+        assert!(!SetForegroundWindow(ctx, HWND::from_raw(child)));
+        assert_eq!(last_error(), ERROR_INVALID_WINDOW_HANDLE);
+        check(ctx, main, main, main);
+    });
+}
+
+/// Review round 1 (d) and (e): ShowWindow activating the host window still sends the old
+/// active window its WM_NCACTIVATE(FALSE)/WM_ACTIVATE(WA_INACTIVE) and the old focus its
+/// WM_KILLFOCUS; only the host's own activation messages are posted instead of sent, once, by
+/// the call that activated it (none for SW_HIDE or a show that doesn't activate).
+/// SetWindowPos activating the host sends them (it posts nothing).
+#[test]
+fn host_show_activation() {
+    in_own_process(concat!(module_path!(), "::host_show_activation"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WineTestActivate");
+        // (The host window: the first top-level one, shown.)
+        let host = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0);
+        let other = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0);
+        check(ctx, other, other, other);
+        posted(ctx);
+        calls.borrow_mut().clear();
+        ShowWindow(ctx, HWND::from_raw(host), 3); // SW_SHOWMAXIMIZED: activates
+        check(ctx, host, host, host);
+        let got = calls.borrow().clone();
+        assert!(got.contains(&[other, WM_NCACTIVATE, 0, host]), "{got:x?}");
+        assert!(got.contains(&[other, WM_ACTIVATE, 0, host]), "{got:x?}");
+        assert!(got.contains(&[other, WM_KILLFOCUS, host, 0]), "{got:x?}");
+        assert!(got.iter().all(|m| m[0] != host), "the host's are posted: {got:x?}");
+        let p = posted(ctx);
+        for m in [WM_ACTIVATEAPP, WM_ACTIVATE, WM_SETFOCUS] {
+            assert_eq!(p.iter().filter(|x| **x == [host, m]).count(), 1, "{p:x?}");
+        }
+        // Already active: nothing posted again; SW_HIDE posts no activation.
+        ShowWindow(ctx, HWND::from_raw(host), 1);
+        ShowWindow(ctx, HWND::from_raw(host), 0);
+        let p = posted(ctx);
+        assert!(
+            p.iter().all(|m| m[1] != WM_ACTIVATE && m[1] != WM_ACTIVATEAPP),
+            "{p:x?}"
+        );
+        // SetWindowPos (no SWP_NOACTIVATE) activating the hidden host: sent, not posted.
+        check(ctx, other, other, other);
+        calls.borrow_mut().clear();
+        SetWindowPos(ctx, HWND::from_raw(host), 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let got = calls.borrow().clone();
+        assert!(got.contains(&[host, WM_ACTIVATE, 1, other]), "{got:x?}");
+        assert!(posted(ctx).iter().all(|m| m[1] != WM_ACTIVATE), "nothing posted");
+    });
+}
+
+/// Review round 1 (f): a window activated in WM_CREATE whose creation is refused is
+/// destroyed: another window is activated, the dead handle isn't left active.
+#[test]
+fn refused_creation_leaves_activation() {
+    in_own_process(concat!(module_path!(), "::refused_creation_leaves_activation"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WineTestActivate");
+        let main = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0);
+        check(ctx, main, main, main);
+        REFUSE_CREATE.with(|r| r.set(true));
+        let dead = create(ctx, WS_OVERLAPPEDWINDOW, 0);
+        REFUSE_CREATE.with(|r| r.set(false));
+        assert_eq!(dead, 0, "refused");
+        check(ctx, main, main, main);
+    });
+}
+
+/// Review round 1 (g): the window activated after a destroyed one is never a window it owns
+/// (Wine destroys owned windows before activate_other_window).
+#[test]
+fn activate_other_skips_owned() {
+    in_own_process(concat!(module_path!(), "::activate_other_skips_owned"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let calls = Calls::default();
+        wndproc(&calls);
+        register(ctx, "WineTestActivate");
+        let main = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0);
+        let b = create(ctx, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0);
+        let owned = create(ctx, WS_CHILD_POPUP_OWNED, b);
+        check(ctx, owned, owned, owned);
+        SetActiveWindow(ctx, HWND::from_raw(b));
+        check(ctx, b, b, b);
+        // `owned` is the newest window, but b owns it.
+        DestroyWindow(ctx, HWND::from_raw(b));
+        assert_eq!(GetActiveWindow(ctx).to_raw(), main);
     });
 }

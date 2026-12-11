@@ -595,7 +595,10 @@ pub fn create_window_ex(
     ctx.cpu.regs.esp = saved_esp;
     if !ok {
         log::warn!("CreateWindowEx: creation refused by the window procedure");
+        // (WM_CREATE may have activated it: Wine destroys it, so another is activated.)
+        super::activate::leaving(ctx, hwnd);
         state().windows.borrow_mut().windows.remove(&hwnd);
+        super::activate::forget(hwnd);
         // The window's menu goes with it (Wine: the failed creation's NtUserDestroyWindow,
         // destroy_window's NtUserDestroyMenu).
         if has_menu && menu != 0 {
@@ -624,7 +627,7 @@ pub fn create_window_ex(
     if style & WS_VISIBLE != 0 {
         super::paint::invalidate_all(hwnd);
         if top_level && is_window(hwnd) {
-            super::activate::activate_shown(ctx, hwnd);
+            super::activate::activate_shown(ctx, hwnd, false);
         }
     }
     Some(HWND::from_raw(hwnd))
@@ -1465,7 +1468,7 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_DISABLED: u32 = 0x0800_0000;
 const WS_MINIMIZE: u32 = 0x2000_0000;
-const WM_SETFOCUS: u32 = 0x0007;
+pub(crate) const WM_SETFOCUS: u32 = 0x0007;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_ENABLE: u32 = 0x000a;
 const WM_CANCELMODE: u32 = 0x001f;
@@ -1665,6 +1668,12 @@ pub fn SetFocus(ctx: &mut Context, hWnd: HWND) -> HWND {
 /// Wine: dlls/win32u/input.c set_focus_window: the focus moves to `hwnd` (0: none) without
 /// checks; the old focus window gets WM_KILLFOCUS, the new one WM_SETFOCUS; the old one.
 pub(crate) fn set_focus_window(ctx: &mut Context, hwnd: u32) -> u32 {
+    set_focus_window_ex(ctx, hwnd, true)
+}
+
+/// set_focus_window; `notify_new` false: the new focus window's WM_SETFOCUS isn't sent (the
+/// host window's quiet activation, for which ShowWindow posts it).
+pub(crate) fn set_focus_window_ex(ctx: &mut Context, hwnd: u32, notify_new: bool) -> u32 {
     let previous = focus_window();
     if previous == hwnd {
         return previous;
@@ -1674,7 +1683,7 @@ pub(crate) fn set_focus_window(ctx: &mut Context, hwnd: u32) -> u32 {
         send_to_window(ctx, previous, WM_KILLFOCUS, hwnd, 0);
     }
     // (The old focus window's procedure may have moved the focus elsewhere meanwhile.)
-    if hwnd != 0 && focus_window() == hwnd && is_window(hwnd) {
+    if notify_new && hwnd != 0 && focus_window() == hwnd && is_window(hwnd) {
         send_to_window(ctx, hwnd, WM_SETFOCUS, previous, 0);
     }
     previous
