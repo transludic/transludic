@@ -408,10 +408,13 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
 include!(concat!(env!("OUT_DIR"), "/extern_builtins.rs"));
 
 /// After every builtin (the dllexport wrapper's end): THESEUS_UCSNAP's sampling of real states
-/// for the differential test (ucdiff.rs); one relaxed load when off.
+/// for the differential test (ucdiff.rs); one relaxed load when off. Also where a thread that
+/// another one terminated stops (one more load when none was).
 #[inline(always)]
 pub fn ucsnap(ctx: &mut runtime::Context, return_addr: u32) {
     kernel32::flush_last_error(ctx);
+    // A thread another one terminated (TerminateThread) runs none of its code again.
+    kernel32::stop_if_terminated();
     #[cfg(target_os = "linux")]
     if ucdiff::SNAP_ON.load(std::sync::atomic::Ordering::Relaxed) {
         ucdiff::snap(ctx, return_addr);

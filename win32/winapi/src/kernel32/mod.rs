@@ -121,4 +121,6 @@ mod tests_retro2;
 #[cfg(test)]
 mod tests_drives;
 #[cfg(test)]
+mod tests_terminate;
+#[cfg(test)]
 mod sort_locale_tests;
