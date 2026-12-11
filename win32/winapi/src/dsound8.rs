@@ -1400,11 +1400,17 @@ pub mod IDirectSound3DListener {
         dwApply: u32,
     ) -> u32 {
         note("IDirectSound3DListener::SetOrientation");
-        // Front and top at 0 degrees (parallel) are refused; Wine's AngleBetweenVectorsDeg is
-        // acos of the normalised dot product, so a zero vector (NaN) gets through, as there.
+        // Front and top at 0 degrees (parallel) are refused. Wine's AngleBetweenVectorsRad
+        // answers 0 for a zero-length vector, so that is refused too (ds3d.c:1378-1388). A NaN
+        // length is refused as well: Wine's tests expect DSERR_INVALIDPARAM for (0,0,NaN)/(0,NaN,0)
+        // and all-NaN (ds3d.c:1390-1392), and the listener keeps its orientation (1398-1403).
         let (front, top) = (vec(xFront, yFront, zFront), vec(xTop, yTop, zTop));
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let cos = dot(front, top) / (dot(front, front).sqrt() * dot(top, top).sqrt());
+        let (lf, lt) = (dot(front, front).sqrt(), dot(top, top).sqrt());
+        if lf == 0.0 || lt == 0.0 || lf.is_nan() || lt.is_nan() {
+            return DSERR_INVALIDPARAM;
+        }
+        let cos = dot(front, top) / (lf * lt);
         if cos.clamp(-1.0, 1.0).acos().to_degrees() == 0.0 {
             return DSERR_INVALIDPARAM;
         }
@@ -1631,21 +1637,14 @@ const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
 const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
 pub(crate) const CLSID_DIRECTSOUNDFULLDUPLEX: u128 = 0xfea4300c_7959_4147_b26a_2377b9e7a91d;
 // provenance: wine-data/fact dlls/dsound/dsound_main.c DSOUND_CF (lines 702-710)
-/// The classes Wine's dsound also serves, which winapi has no objects for.
-const UNSERVED_CLASSES: [(u128, &str); 3] = [
-    (
-        0xb0210780_89cd_11d0_af08_00a0c925cd16,
-        "CLSID_DirectSoundCapture",
-    ),
-    (
-        0xe4bcac13_7f99_4908_9a8e_74e3bf24b6e1,
-        "CLSID_DirectSoundCapture8",
-    ),
-    (
-        0x11ab3ec0_25ec_11d1_a4d8_00c04fc28aca,
-        "CLSID_DirectSoundPrivate",
-    ),
-];
+/// The classes Wine's dsound also serves, which winapi has no class object for.
+const UNSERVED_CLASSES: [(u128, &str); 1] = [(
+    0x11ab3ec0_25ec_11d1_a4d8_00c04fc28aca,
+    "CLSID_DirectSoundPrivate",
+)];
+const CLSID_DIRECTSOUNDCAPTURE: u128 = 0xb0210780_89cd_11d0_af08_00a0c925cd16;
+const CLSID_DIRECTSOUNDCAPTURE8: u128 = 0xe4bcac13_7f99_4908_9a8e_74e3bf24b6e1;
+const REGDB_E_CLASSNOTREG: u32 = 0x8004_0154;
 const IID_IUNKNOWN: u128 = 0x00000000_0000_0000_c000_000000000046;
 const IID_ICLASSFACTORY: u128 = 0x00000001_0000_0000_c000_000000000046;
 const IID_IDIRECTSOUND: u128 = 0x279afa83_4981_11ce_a521_0020af0be560;
@@ -1664,13 +1663,14 @@ fn guid(ctx: &Context, addr: u32) -> u128 {
     data1 << 96 | data2 << 80 | data3 << 64 | data4
 }
 
-/// The class objects, made on first use: (DirectSound's, DirectSound8's, DirectSoundFullDuplex's). Static, as Wine's
-/// DSOUND_CF array: AddRef and Release don't count.
-static FACTORIES: Mutex<(u32, u32, u32)> = Mutex::new((0, 0, 0));
+/// The class objects, made on first use: DirectSound's, DirectSound8's, DirectSoundFullDuplex's,
+/// DirectSoundCapture's and DirectSoundCapture8's. Static, as Wine's DSOUND_CF array: AddRef and
+/// Release don't count.
+static FACTORIES: Mutex<[u32; 5]> = Mutex::new([0; 5]);
 
 // provenance: wine-informed dlls/dsound/dsound_main.c DllGetClassObject (lines 729-759), DSOUND_CF (lines 702-710) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// DllGetClassObject: the class object of DirectSound or DirectSound8, as IClassFactory or
-/// IUnknown, and full duplex's. Capture and the private property set have none here (Wine has):
+/// IUnknown, and full duplex's and capture's. The private property set has none here (Wine has):
 /// CLASS_E_CLASSNOTAVAILABLE, faked.
 // Wine: dlls/dsound/dsound_main.c DllGetClassObject
 pub fn get_class_object(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> u32 {
@@ -1687,6 +1687,8 @@ pub fn get_class_object(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> 
         CLSID_DIRECTSOUND => 0,
         CLSID_DIRECTSOUND8 => 1,
         CLSID_DIRECTSOUNDFULLDUPLEX => 2,
+        CLSID_DIRECTSOUNDCAPTURE => 3,
+        CLSID_DIRECTSOUNDCAPTURE8 => 4,
         _ => {
             if let Some((_, name)) = UNSERVED_CLASSES.iter().find(|(c, _)| *c == clsid) {
                 crate::faked::hit_dyn(
@@ -1699,16 +1701,14 @@ pub fn get_class_object(ctx: &mut Context, rclsid: u32, riid: u32, ppv: u32) -> 
         }
     };
     let made = *FACTORIES.lock().unwrap_or_else(|e| e.into_inner());
-    let have = [made.0, made.1, made.2].get(slot).copied().unwrap_or(0);
+    let have = made.get(slot).copied().unwrap_or(0);
     let obj = if have != 0 {
         have
     } else {
         let f = IClassFactory::new(ctx);
         let mut made = FACTORIES.lock().unwrap_or_else(|e| e.into_inner());
-        match slot {
-            0 => made.0 = f,
-            1 => made.1 = f,
-            _ => made.2 = f,
+        if let Some(s) = made.get_mut(slot) {
+            *s = f;
         }
         f
     };
@@ -1792,11 +1792,25 @@ pub mod IClassFactory {
         }
         ctx.memory.write::<u32>(ppvObject, 0);
         let made = *FACTORIES.lock().unwrap_or_else(|e| e.into_inner());
-        if made.2 == this {
+        if made[2] == this {
             return FullDuplex::create(ctx, riid, ppvObject);
         }
-        let ds8 = made.1 == this;
         let iid = guid(ctx, riid);
+        if made[3] == this || made[4] == this {
+            // Wine: DSOUND_CaptureCreate(8) makes an uninitialized capture object for
+            // IUnknown or IDirectSoundCapture(8), E_NOINTERFACE for anything else
+            // (tests/propset.c:211-214). winapi has no capture object: the class answers
+            // REGDB_E_CLASSNOTREG, which Wine's tests/capture.c:198 also takes.
+            if iid != IID_IUNKNOWN && iid != IID_IDIRECTSOUNDCAPTURE {
+                return E_NOINTERFACE;
+            }
+            crate::faked::faked!(
+                "dsound",
+                "DirectSoundCapture class: no capture object (REGDB_E_CLASSNOTREG)"
+            );
+            return REGDB_E_CLASSNOTREG;
+        }
+        let ds8 = made[1] == this;
         let ok =
             iid == IID_IUNKNOWN || iid == IID_IDIRECTSOUND || (ds8 && iid == IID_IDIRECTSOUND8);
         if !ok {
@@ -1856,7 +1870,7 @@ mod class_object_tests {
         assert_eq!(get_class_object(&mut ctx, clsid, iid, out), E_NOINTERFACE);
         assert_eq!(ctx.memory.read::<u32>(out), 0);
         write_guid(&mut ctx, iid, IID_IUNKNOWN);
-        write_guid(&mut ctx, clsid, UNSERVED_CLASSES[2].0);
+        write_guid(&mut ctx, clsid, UNSERVED_CLASSES[0].0);
         assert_eq!(
             get_class_object(&mut ctx, clsid, iid, out),
             CLASS_E_CLASSNOTAVAILABLE
@@ -2169,3 +2183,11 @@ pub mod FullDuplex {
 #[cfg(test)]
 #[path = "dsound8_fix_tests.rs"]
 mod dsound8_fix_tests;
+
+#[cfg(test)]
+#[path = "dsound8_orient_tests.rs"]
+mod dsound8_orient_tests;
+
+#[cfg(test)]
+#[path = "dsound8_capture_cf_tests.rs"]
+mod dsound8_capture_cf_tests;

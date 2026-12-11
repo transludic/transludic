@@ -24,6 +24,10 @@ use runtime::Context;
 use super::{EBADF, EILSEQ, EINVAL, ENOENT, block, galloc, io_errno, ptr_size, set_errno, state};
 use crate::kernel32::{self, Object};
 
+/// kernel32 errors a pipe end gives (winerror.h).
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_BROKEN_PIPE: u32 = 109;
+
 const IOB_ENTRIES: u32 = 20;
 /// FILE._flag bits.
 const IOREAD: u32 = 0x1;
@@ -53,6 +57,8 @@ enum Target {
     Console(u8),
     /// A kernel32 file handle.
     File(u32),
+    /// A kernel32 pipe end (CreatePipe's, given to _open_osfhandle).
+    Pipe(u32),
 }
 
 fn file_size(ctx: &Context) -> u32 {
@@ -163,7 +169,6 @@ fn new_fd(ctx: &mut Context, target: Target, text: bool, append: bool) -> i32 {
     fd as i32
 }
 
-/// A free FILE: one of _iob's, else a new one.
 /// A free FILE: the first _iob entry not in use, then the extra ones, then a new one. The search
 /// starts at _iob[0] (issue 1316): fclose(stdout) then fopen gives stdout's entry back, with
 /// descriptor 1 (Microsoft's msvcrt 6.00 and msvcr71 7.10 and Wine: "fopen iob=1 fileno=1",
@@ -248,6 +253,15 @@ fn fd_write(ctx: &mut Context, fd: i32, data: &[u8]) -> Result<usize, i32> {
         .unwrap_or(Err(std::io::ErrorKind::NotFound.into()))
         .map(|()| data.len())
         .map_err(|e| io_errno(&e)),
+        // Wine: dlls/msvcrt/file.c _write (WriteFile; a read end's ERROR_ACCESS_DENIED is
+        // EBADF, and msvcrt_set_errno maps ERROR_NO_DATA, no reader left, to EINVAL).
+        Target::Pipe(h) => {
+            match kernel32::pipe::pipe_write_bytes(crate::HANDLE::from_raw(h), bytes) {
+                Some(Ok(())) => Ok(data.len()),
+                Some(Err(ERROR_ACCESS_DENIED)) | None => Err(EBADF),
+                Some(Err(_)) => Err(EINVAL),
+            }
+        }
     }
 }
 
@@ -261,12 +275,14 @@ fn fd_read(ctx: &mut Context, fd: i32, dst: u32, count: u32) -> Result<u32, i32>
     let Some((target, text, _)) = fd_info(fd) else {
         return Err(EBADF);
     };
-    let Target::File(h) = target else {
-        return Ok(0); // no console input
-    };
     if count == 0 || state().fd(fd).is_some_and(|f| f.at_eof) {
         return Ok(0);
     }
+    let h = match target {
+        Target::Pipe(h) => return pipe_read(ctx, fd, h, dst, count, text),
+        Target::File(h) => h,
+        Target::Console(_) => return Ok(0), // no console input
+    };
     let buf = &mut ctx.memory[dst..][..count as usize];
     let raw = with_file(h, |file| read_full(file, buf))
         .unwrap_or(Ok(0))
@@ -318,6 +334,49 @@ fn fd_read(ctx: &mut Context, fd: i32, dst: u32, count: u32) -> Result<u32, i32>
     Ok(kept as u32)
 }
 
+/// _read from a pipe end: what the pipe holds (waiting for a writer while it's empty), 0 once
+/// it's empty with no writer left.
+// Wine: dlls/msvcrt/file.c read (ERROR_BROKEN_PIPE is the end of the file). Text mode turns "\r\n" into "\n" and ends at Ctrl-Z.
+fn pipe_read(
+    ctx: &mut Context,
+    fd: i32,
+    h: u32,
+    dst: u32,
+    count: u32,
+    text: bool,
+) -> Result<u32, i32> {
+    let bytes = match kernel32::pipe::pipe_read_bytes(crate::HANDLE::from_raw(h), count) {
+        Some(Ok(bytes)) => bytes,
+        Some(Err(ERROR_BROKEN_PIPE)) => return Ok(0),
+        // Wine: ERROR_ACCESS_DENIED (a write end) is EBADF.
+        Some(Err(_)) | None => return Err(EBADF),
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    if text {
+        // A "\r" that ends what the pipe held stays: Wine reads one more byte to look (and
+        // keeps it in the descriptor's lookahead), which this doesn't.
+        for (i, &c) in bytes.iter().enumerate() {
+            if c == 0x1a {
+                // Wine: WX_ATEOF, so later reads give 0.
+                if let Some(f) = state().fd(fd) {
+                    f.at_eof = true;
+                }
+                break;
+            }
+            if c == b'\r' && bytes.get(i.wrapping_add(1)) == Some(&b'\n') {
+                continue;
+            }
+            out.push(c);
+        }
+    } else {
+        out = bytes;
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, dst, &out) {
+        return Err(EINVAL);
+    }
+    Ok(out.len() as u32)
+}
+
 fn read_full(file: &mut host::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
@@ -362,7 +421,7 @@ fn set_std_handle(ctx: &mut Context, fd: i32, handle: u32) {
 fn target_handle(target: &Target) -> u32 {
     match *target {
         Target::Console(i) => 0xF11E_0001u32.wrapping_add(u32::from(i)),
-        Target::File(h) => h,
+        Target::File(h) | Target::Pipe(h) => h,
     }
 }
 
@@ -373,12 +432,19 @@ fn fd_close(ctx: &mut Context, fd: i32) -> bool {
     let Some(f) = state().fds.get_mut(i).and_then(|f| f.take()) else {
         return false;
     };
-    // The OS handle goes with the descriptor unless DuplicateHandle made another reference to
-    // it (the same value: kernel32's count, review of 4cb25af6).
-    if let Target::File(h) = f.target
-        && !kernel32::take_duplicate(h)
-    {
-        kernel32::lock().objects.remove(crate::HANDLE::from_raw(h));
+    match f.target {
+        // The OS handle goes with the descriptor unless DuplicateHandle made another reference
+        // to it (the same value: kernel32's count, review of 4cb25af6).
+        Target::File(h) => {
+            if !kernel32::take_duplicate(h) {
+                kernel32::lock().objects.remove(crate::HANDLE::from_raw(h));
+            }
+        }
+        // Wine: dlls/msvcrt/file.c _close (CloseHandle: a duplicated pipe end stays open).
+        Target::Pipe(h) => {
+            kernel32::CloseHandle(ctx, crate::HANDLE::from_raw(h));
+        }
+        Target::Console(_) => {}
     }
     set_std_handle(ctx, fd, 0);
     true
@@ -500,7 +566,25 @@ fn open(ctx: &mut Context, path: &str, mode: &str) -> Option<(i32, u32)> {
             _ => {}
         }
     }
-    let host_path = kernel32::resolve_path(path);
+    // A change to a file THESEUS_OVERLAY supplies goes to a real copy, never the shared
+    // overlay ("w" replaces it; "a" and "+" keep its contents).
+    let host_path = if mode.starts_with(['r', 'R']) && !plus {
+        // A directory only the overlay has: EACCES, as _open gives (issue 1268).
+        if kernel32::overlay_only_dir(path) {
+            super::path::set_oserr(ctx, 5);
+            return None;
+        }
+        kernel32::resolve_path(path)
+    } else {
+        match kernel32::resolve_for_write(path, !mode.starts_with(['w', 'W'])) {
+            Ok(p) => p,
+            Err(code) => {
+                // A directory only the overlay has (issue 1268): EACCES.
+                super::path::set_oserr(ctx, code);
+                return None;
+            }
+        }
+    };
     match opts.open(&host_path) {
         Ok(file) => {
             let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
@@ -1345,11 +1429,11 @@ pub fn _getcwd(ctx: &mut Context, buf: u32, size: i32) -> u32 {
     buf
 }
 
+// Wine: dlls/msvcrt/dir.c _mkdir (_wmkdir: CreateDirectoryW, errno from the Win32 error).
 #[win32_derive::dllexport(cdecl)]
 pub fn _mkdir(ctx: &mut Context, path: u32) -> i32 {
-    let p = kernel32::resolve_path(&ctx.memory.read_str(path));
-    match host::fs::create_dir(&p) {
-        Ok(()) => 0,
+    match kernel32::create_dir_guest(&ctx.memory.read_str(path)) {
+        Ok(_) => 0,
         Err(e) => {
             set_errno(ctx, io_errno(&e));
             -1
@@ -1425,20 +1509,6 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     if !matches!(shflag, 0x10 | 0x20 | 0x30 | 0x40 | 0x80) {
         return -1;
     }
-    // Wine: _O_RDONLY|_O_TRUNC is TRUNCATE_EXISTING with GENERIC_READ, which truncates and
-    // gives a read-only descriptor (tools/wineprobe/msvcrt_batch3): the host file is cut first,
-    // then opened for reading.
-    if oflag & 3 == 0 && oflag & O_TRUNC != 0 && oflag & O_CREAT == 0 {
-        let p = kernel32::resolve_path(path);
-        let cut = host::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&p);
-        if let Err(e) = cut {
-            super::path::set_oserr(ctx, kernel32::io_error_code(&e));
-            return -1;
-        }
-    }
     let mut opts = host::fs::OpenOptions::new();
     match oflag & 3 {
         0 => opts.read(true),
@@ -1448,12 +1518,55 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
         // reads and writes on it fail (Fd::access).
         _ => opts.read(true),
     };
-    if oflag & O_CREAT != 0 {
-        if oflag & O_EXCL != 0 {
-            opts.write(true).create_new(true);
-        } else {
-            opts.write(true).create(true);
+    // A change to an overlaid file goes to a real copy (kernel32 resolve_for_write), but only
+    // when nothing after it can fail on the file being there: _O_CREAT|_O_EXCL (CREATE_NEW in
+    // Wine's _wsopen_dispatch) fails EEXIST on an existing file whatever _O_TRUNC says, so it
+    // never copies up; _O_RDONLY|_O_CREAT (OPEN_ALWAYS with GENERIC_READ) opens an existing
+    // file for reading as it is and only creates a missing one, in real directories, as
+    // CreateFile does.
+    let excl = oflag & O_CREAT != 0 && oflag & O_EXCL != 0;
+    // Whether the open empties the file: _O_TRUNC with write access or _O_CREAT, and
+    // _O_RDONLY|_O_TRUNC (below); access mode 3 with _O_TRUNC alone keeps the bytes.
+    let truncates = oflag & O_TRUNC != 0 && (oflag & 3 != 3 || oflag & O_CREAT != 0);
+    // A directory only the overlay has is EACCES for every open (issue 1268; kernel32
+    // overlay_only_dir), never a real file made to mask it.
+    let resolved = if excl {
+        kernel32::resolve_for_create(path)
+    } else if oflag & 3 != 0 || oflag & O_TRUNC != 0 {
+        kernel32::resolve_for_write(path, !truncates)
+    } else if oflag & O_CREAT != 0 {
+        kernel32::resolve_for_create(path)
+    } else if kernel32::overlay_only_dir(path) {
+        Err(5)
+    } else {
+        Ok(kernel32::resolve_path(path))
+    };
+    let host_path = match resolved {
+        Ok(p) => p,
+        Err(code) => {
+            super::path::set_oserr(ctx, code);
+            return -1;
         }
+    };
+    // Microsoft: _O_RDONLY|_O_TRUNC is TRUNCATE_EXISTING with GENERIC_READ, which succeeds,
+    // empties the file and gives a read-only descriptor (native msvcrt 6.00 and msvcr71,
+    // probes/msvcrt_stdio_ms*.native.txt: "_open(RDONLY|TRUNC)>2=1 errno=0", size 0 after; Wine's
+    // tools/wineprobe/msvcrt_batch3 agrees). The host file is cut first, then opened for
+    // reading; a missing file fails as TRUNCATE_EXISTING does (ENOENT).
+    if oflag & 3 == 0 && oflag & O_TRUNC != 0 && oflag & O_CREAT == 0 {
+        let cut = host::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&host_path);
+        if let Err(e) = cut {
+            super::path::set_oserr(ctx, kernel32::io_error_code(&e));
+            return -1;
+        }
+    }
+    if excl {
+        opts.write(true).create_new(true);
+    } else if oflag & O_CREAT != 0 && (oflag & 3 != 0 || !host::fs::exists(&host_path)) {
+        opts.write(true).create(true);
     }
     if oflag & O_TRUNC != 0 && (oflag & 3 != 0 || oflag & O_CREAT != 0) {
         opts.write(true).truncate(true);
@@ -1474,7 +1587,7 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
         super::data_export(ctx, "_fmode")
             .map_or(true, |a| ctx.memory.read::<i32>(a) & O_BINARY == 0)
     };
-    match opts.open(kernel32::resolve_path(path)) {
+    match opts.open(host_path) {
         Ok(file) => {
             let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
             let fd = new_fd(ctx, Target::File(h), text, oflag & O_APPEND != 0);
@@ -1657,7 +1770,7 @@ pub fn _chsize(ctx: &mut Context, fd: i32, size: i32) -> i32 {
 pub fn _get_osfhandle(ctx: &mut Context, fd: i32) -> u32 {
     ensure_std(ctx);
     match fd_info(fd) {
-        Some((Target::File(h), _, _)) => h,
+        Some((Target::File(h) | Target::Pipe(h), _, _)) => h,
         Some((Target::Console(n), _, _)) => {
             // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE: -10, -11, -12.
             let which = (-10i32).wrapping_sub(i32::from(n)) as u32;
@@ -1688,6 +1801,9 @@ pub fn _open_osfhandle(ctx: &mut Context, handle: u32, flags: i32) -> i32 {
         {
             Target::File(h)
         }
+        // GetFileType FILE_TYPE_PIPE: WX_PIPE (issue 1321; Wine's conformance file.c
+        // test__open_osfhandle, which ran on into a fault when this was -1).
+        h if kernel32::pipe::is_pipe(crate::HANDLE::from_raw(h)) => Target::Pipe(h),
         // GetFileType fails with ERROR_INVALID_HANDLE: msvcrt_set_errno gives EBADF.
         _ => {
             super::path::set_oserr(ctx, 6);

@@ -413,3 +413,82 @@ fn set_palette_null_sends_the_display_change() {
         },
     );
 }
+
+/// Wine's ddraw1.c test_window_style (ddraw2/4/7 the same): exclusive fullscreen puts a
+/// WS_OVERLAPPEDWINDOW window over the mode and keeps its style (a foreground one is shown and
+/// made topmost). Its client rect is the window
+/// rect here, as on Wine (whose row is todo_wine), not smaller as on Windows: windows here have
+/// no non-client frame (issue 1337, conformance known_regressions; user32's to fix).
+#[test]
+fn exclusive_fullscreen_keeps_style_client_is_window() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::exclusive_fullscreen_keeps_style_client_is_window"
+        ),
+        || {
+            let mut ctx = context_of(0x20_0000);
+            let ctx = &mut ctx;
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
+            unsafe {
+                IDirectDraw::VTABLE = 0x8100;
+                IDirectDrawSurface::VTABLE = 0x8110;
+            }
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(|ctx: &mut Context, _addr, a| {
+                    ctx.cpu.regs.eax = u32::from(a[1] == 0x81); // WM_NCCREATE
+                }))
+            });
+            // A table window (RegisterClassExA), as Wine's CreateWindowA("static", ...).
+            let name = 0x1_0400;
+            crate::guest::write_bytes(&mut ctx.memory, name, b"ddstyle\0");
+            let wcx: [u32; 12] = [48, 0x3, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 6, 0, name, 0];
+            ctx.memory.write(0x1_0900, wcx);
+            let _ = crate::user32::RegisterClassExA(ctx, 0x1_0900);
+            const WS_OVERLAPPEDWINDOW: u32 = 0x00cf_0000;
+            let h = crate::user32::CreateWindowExA(
+                ctx,
+                0,
+                crate::Ptr::new(name),
+                crate::Ptr::new(0),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                crate::FromABIParam::from_abi(100u32),
+                crate::FromABIParam::from_abi(100u32),
+                crate::user32::HWND::null(),
+                0,
+                0x40_0000,
+                crate::Ptr::new(0),
+            );
+            assert!(!h.is_null());
+            let registry = crate::user32::registry_mode();
+            let fullscreen = crate::RECT::from_size(registry.0, registry.1);
+
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd = ctx.memory.read::<u32>(OUT);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, h.to_raw(), DDSCL_EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            // The window is the foreground one: shown and topmost, its style otherwise kept
+            // (ddraw7.c:2928/2931, after SetForegroundWindow(window); todo_wine on Wine).
+            assert_eq!(
+                crate::user32::GetWindowLongA(ctx, h, -16),
+                WS_OVERLAPPEDWINDOW | 0x1000_0000 // WS_VISIBLE
+            );
+            assert_eq!(crate::user32::GetWindowLongA(ctx, h, -20), 0x8); // WS_EX_TOPMOST
+            // ddraw1.c:2715: the window rect is the mode's.
+            assert_eq!(rect(h.to_raw()), fullscreen);
+            // ddraw1.c:2718: the client rect is the whole window (Wine's result, issue 1337).
+            let r = 0x2300;
+            assert!(crate::user32::GetClientRect(ctx, h, crate::Ptr::new(r)));
+            assert_eq!(ctx.memory.read::<crate::RECT>(r), fullscreen);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, h.to_raw(), DDSCL_NORMAL),
+                DD::OK
+            );
+        },
+    );
+}

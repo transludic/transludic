@@ -59,6 +59,8 @@ mod msvcr71;
 mod musl;
 mod musl_data;
 mod path;
+#[cfg(test)]
+mod pipe_fd_tests;
 pub(crate) mod printf;
 mod qsort;
 #[cfg(test)]

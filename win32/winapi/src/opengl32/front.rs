@@ -974,8 +974,48 @@ pub fn alignment(pack: bool) -> u32 {
 /// frames at the new size.
 fn follow_window_size() {
     if let Some((w, h)) = crate::user32::host_window_size() {
-        GL.with_borrow_mut(|g| g.as_mut().map(|g| g.r.resize(w, h)));
+        resize(w, h);
     }
+}
+
+/// Draw at a new window size. The viewport and scissor box are the program's, in its pixels:
+/// a window's resize leaves them as they were (GL sets them to the window's size only when a
+/// context is first made current: Mesa main/context.c _mesa_make_current, FirstTimeCurrent),
+/// so the GLES ones are set again at the new scale (issue 0876: they kept the old one until
+/// the program set them again). The core profile sets its own after each present
+/// (opengl32_core after_present), and the compatibility front isn't drawn by this one.
+// Mesa: mesa/main/context.c _mesa_make_current
+pub fn resize(w: u32, h: u32) {
+    let ours = !crate::gl::active() && !crate::opengl32_core::active();
+    with(|g| {
+        let window = [0, 0, g.r.width as i32, g.r.height as i32];
+        if !g.r.resize(w, h) || !ours {
+            return;
+        }
+        let [x, y, w, h] = *g.viewport.get_or_insert(window);
+        g.r.viewport(x, y, w, h);
+        let [x, y, w, h] = *g.shadow.scissor.get_or_insert(window);
+        g.r.scissor(x, y, w, h);
+    });
+}
+
+/// wglMakeCurrent of the core profile (opengl32_core), which draws through the same GLES
+/// context: what this context has pending is drawn first, in order and with its state.
+pub fn lend_to_core() {
+    with(|g| {
+        g.flush();
+        g.r.lend();
+    });
+}
+
+/// wglMakeCurrent of a GL 1.x context: if the core profile drew since `lend_to_core`, set the
+/// GLES bindings and the state the front mirrors again (issue 0874).
+pub fn reclaim_from_core() {
+    with(|g| {
+        if g.r.reclaim() {
+            g.apply_gles();
+        }
+    });
 }
 
 // ---- Entry points.
@@ -2736,7 +2776,16 @@ pub fn glTexSubImage2D(
 /// (x, y) becomes the bound texture's image at `level`, as glTexImage2D would define it. A
 /// target other than GL_TEXTURE_2D is GL_INVALID_ENUM; a bad level, internal format, border or
 /// size GL_INVALID_VALUE (Mesa: main/teximage.c copytexture_error_check). Compiled into lists.
-pub(super) fn copy_tex_image_2d(target: u32, level: i32, internal: i32, x: i32, y: i32, w: i32, h: i32, border: i32) {
+pub(super) fn copy_tex_image_2d(
+    target: u32,
+    level: i32,
+    internal: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    border: i32,
+) {
     if list::save(move |_| copy_tex_image_2d(target, level, internal, x, y, w, h, border)) {
         return;
     }
@@ -2750,11 +2799,21 @@ pub(super) fn copy_tex_image_2d(target: u32, level: i32, internal: i32, x: i32, 
     let Some(base) = Base::of(internal) else {
         return list::error(list::GL_INVALID_VALUE);
     };
-    if !(0..MAX_LEVELS).contains(&level) || !(0..=1).contains(&border) || !size_ok(w) || !size_ok(h) {
+    if !(0..MAX_LEVELS).contains(&level) || !(0..=1).contains(&border) || !size_ok(w) || !size_ok(h)
+    {
         return list::error(list::GL_INVALID_VALUE);
     }
     let rgba = read_framebuffer(x, y, w, h);
-    define_level(level, Level { w, h, border, internal, base });
+    define_level(
+        level,
+        Level {
+            w,
+            h,
+            border,
+            internal,
+            base,
+        },
+    );
     upload_bytes(level, None, w, h, GL_RGBA, 1, Some(&rgba));
 }
 
@@ -2763,7 +2822,16 @@ pub(super) fn copy_tex_image_2d(target: u32, level: i32, internal: i32, x: i32, 
 /// A target other than GL_TEXTURE_2D is GL_INVALID_ENUM; an image never defined
 /// GL_INVALID_OPERATION; a negative size or a rectangle outside the image GL_INVALID_VALUE
 /// (Mesa: main/teximage.c copytexsubimage_error_check). Compiled into lists.
-pub(super) fn copy_tex_sub_image_2d(target: u32, level: i32, xoff: i32, yoff: i32, x: i32, y: i32, w: i32, h: i32) {
+pub(super) fn copy_tex_sub_image_2d(
+    target: u32,
+    level: i32,
+    xoff: i32,
+    yoff: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
     if list::save(move |_| copy_tex_sub_image_2d(target, level, xoff, yoff, x, y, w, h)) {
         return;
     }
@@ -2781,7 +2849,9 @@ pub(super) fn copy_tex_sub_image_2d(target: u32, level: i32, xoff: i32, yoff: i3
     };
     // Offsets count from the border's corner (3.8.2: -b <= xoffset, xoffset + w <= w_t - b).
     let fits = |off: i32, n: i32, size: i32| {
-        n >= 0 && off >= l.border.wrapping_neg() && off.saturating_add(n) <= size.saturating_sub(l.border)
+        n >= 0
+            && off >= l.border.wrapping_neg()
+            && off.saturating_add(n) <= size.saturating_sub(l.border)
     };
     if !fits(xoff, w, l.w) || !fits(yoff, h, l.h) {
         return list::error(list::GL_INVALID_VALUE);
@@ -2806,9 +2876,12 @@ fn read_framebuffer(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
         let Some(c) = super::pack::clip(x.into(), y.into(), w.into(), h.into(), fb) else {
             return;
         };
-        let (Ok(cx), Ok(cy), Ok(cw), Ok(ch)) =
-            (i32::try_from(c.x), i32::try_from(c.y), i32::try_from(c.w), i32::try_from(c.h))
-        else {
+        let (Ok(cx), Ok(cy), Ok(cw), Ok(ch)) = (
+            i32::try_from(c.x),
+            i32::try_from(c.y),
+            i32::try_from(c.w),
+            i32::try_from(c.h),
+        ) else {
             return;
         };
         let row = c.w.saturating_mul(4).max(1);
@@ -2819,7 +2892,11 @@ fn read_framebuffer(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
             let Some(src) = part.get(lo..lo.saturating_add(row)) else {
                 break;
             };
-            let at = c.dy.saturating_add(r).saturating_mul(uw).saturating_add(c.dx).saturating_mul(4);
+            let at =
+                c.dy.saturating_add(r)
+                    .saturating_mul(uw)
+                    .saturating_add(c.dx)
+                    .saturating_mul(4);
             if let Some(dst) = rgba.get_mut(at..) {
                 dst.iter_mut().zip(src).for_each(|(d, &s)| *d = s);
             }

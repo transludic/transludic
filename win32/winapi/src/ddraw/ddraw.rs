@@ -1418,6 +1418,10 @@ fn surface_bitmap(
     // test_palette_gdi). Its bits are the surface's: DeleteObject of it must leave them.
     bmp.dib = true;
     bmp.foreign_bits = true;
+    // Its rows a pitch apart, a SetSurfaceDesc pitch wider than the row included (Wine:
+    // dlls/wined3d/texture.c wined3d_texture_create_dc, desc.Pitch = row_pitch, which
+    // dlls/win32u/dib.c NtGdiDdDDICreateDCFromMemory makes the DIB's bmWidthBytes; issue 1330).
+    bmp.pitch = Some(surface.stride());
     match surface.bytes_per_pixel {
         1 => {
             bmp.bit_count = 8;
@@ -1826,15 +1830,7 @@ pub fn ddraw_release(this: u32) -> u32 {
             let restore = dd.restore_mode;
             *slot = None;
             drop(slot);
-            if let Some(window) = exclusive {
-                user32::update_ex_style(window, 0, 0x8); // WS_EX_TOPMOST
-                // Wine: ddraw_destroy -> SetCooperativeLevel(NULL, DDSCL_NORMAL) ->
-                // wined3d_device_release_focus_window: the program's window procedure goes back.
-                super::focus_window::release(window);
-            }
-            if restore && user32::set_mode(None) {
-                DISPLAY_CHANGE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+            destroy_teardown(exclusive, restore);
         }
         return left;
     }
@@ -1850,8 +1846,32 @@ pub fn ddraw_release(this: u32) -> u32 {
     let r = dd.refs.at_mut(iface);
     *r = r.saturating_sub(1);
     let left = *r;
+    let gone = dd.refs.iter().all(|&r| r == 0);
+    let exclusive = (dd.cooperative_level & 0x10 != 0).then_some(dd.dest_window); // DDSCL_EXCLUSIVE
+    let restore = dd.restore_mode;
     replaced.retain(|dd| dd.refs.iter().any(|&r| r != 0));
+    drop(replaced);
+    if gone {
+        // A replaced object is torn down like the current one (issue 1332): Wine's ddraw_destroy
+        // runs for every object.
+        destroy_teardown(exclusive, restore);
+    }
     left
+}
+
+/// A destroyed DirectDraw object's teardown (Wine: dlls/ddraw/ddraw.c ddraw_destroy:
+/// SetCooperativeLevel(NULL, DDSCL_NORMAL) drops the exclusive window's topmost and releases its
+/// focus window, and RestoreDisplayMode puts the registry mode back when the object changed it).
+fn destroy_teardown(exclusive: Option<u32>, restore: bool) {
+    if let Some(window) = exclusive {
+        user32::update_ex_style(window, 0, 0x8); // WS_EX_TOPMOST
+        // Wine: ddraw_destroy -> SetCooperativeLevel(NULL, DDSCL_NORMAL) ->
+        // wined3d_device_release_focus_window: the program's window procedure goes back.
+        super::focus_window::release(window);
+    }
+    if restore && user32::set_mode(None) {
+        DISPLAY_CHANGE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// IDirectDraw*::Release's export: ddraw_release, then the WM_DISPLAYCHANGE of a display mode

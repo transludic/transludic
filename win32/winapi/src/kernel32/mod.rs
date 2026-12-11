@@ -35,7 +35,7 @@ pub(crate) mod ms_sort_table;
 pub(crate) mod ms_sort;
 mod nls;
 pub mod osversion;
-mod pipe;
+pub(crate) mod pipe;
 mod process;
 mod resource;
 mod seh;
@@ -104,6 +104,8 @@ mod tests_tlj_review;
 mod tests_whiteout;
 #[cfg(test)]
 mod tests_whiteout2;
+#[cfg(test)]
+mod tests_cow;
 #[cfg(test)]
 mod wine_ported_tests;
 #[cfg(test)]

@@ -1141,6 +1141,24 @@ pub mod IDirectDrawSurface4 {
         {
             return DDERR_CANNOTATTACHSURFACE;
         }
+        // A Z buffer of another size than the surface can't be attached: Windows' answer
+        // (Wine's tests/ddraw4.c test_surface_attachment, 32x32 and 128x128 depth buffers on a
+        // 64x64 target: DDERR_CANNOTATTACHSURFACE, todo_wine; Wine attaches them).
+        if x.caps & DDSCAPS_ZBUFFER != 0 && (x.width, x.height) != (t.width, t.height) {
+            crate::faked::faked!(
+                kind: "differs",
+                "d3d6",
+                "AddAttachedSurface: a Z buffer of another size than the surface refused (Windows' answer; Wine attaches it)"
+            );
+            log::warn!(
+                "d3d6: AddAttachedSurface: {}x{} Z buffer on a {}x{} surface refused (DDERR_CANNOTATTACHSURFACE)",
+                x.width,
+                x.height,
+                t.width,
+                t.height
+            );
+            return DDERR_CANNOTATTACHSURFACE;
+        }
         // Already attached somewhere (Wine: ddraw_surface_attach_surface's next_attached /
         // first_attached check): attached to a surface, holding attachments of its own, or
         // made with another surface (a chain's buffers, mip levels).
