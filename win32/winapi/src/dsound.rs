@@ -515,9 +515,14 @@ struct Buffer {
     events: Vec<u32>,
     /// The rate it was created with: SetFrequency(DSBFREQUENCY_ORIGINAL) goes back to it.
     orig_rate: u32,
-    /// Bytes handed out by Lock and not yet given back by Unlock: SetFX refuses a locked buffer.
-    // Wine: dlls/dsound/buffer.c (lockedbytes: Lock adds, Unlock subtracts; SetFX checks it)
-    locked_bytes: u32,
+    /// The regions Lock handed out and Unlock hasn't taken back, as (offset, bytes): Lock
+    /// refuses one overlapping them, Unlock takes them by start pointer, SetFX refuses a buffer
+    /// whose samples have one (issue 1338). Windows' tests/dsound.c test_lock; Wine keeps only
+    /// a byte count (buffer.c lockedbytes). Empty for the primary buffer, which has no samples.
+    locks: Vec<(u32, u32)>,
+    /// The format as the program gave it, as Wine's DSOUND_CopyFormat copies it, for GetFormat
+    /// (issue 1340); empty when none was given (GetFormat describes `format` then).
+    raw_format: Vec<u8>,
 }
 
 impl Buffer {
@@ -830,7 +835,12 @@ fn lock() -> Lock {
 /// channels x bytes) or an extensible one with more valid bits than bits DSERR_INVALIDPARAM; more
 /// than two channels without WAVE_FORMAT_EXTENSIBLE DSERR_ALLOCATED.
 // Wine: dlls/dsound/primary.c primarybuffer_SetFormat (tests/dsound.c:1297-1546)
-fn check_primary_format(ctx: &Context, buffer: u32, at: u32, fmt: &WAVEFORMATEX) -> Result<(), u32> {
+fn check_primary_format(
+    ctx: &Context,
+    buffer: u32,
+    at: u32,
+    fmt: &WAVEFORMATEX,
+) -> Result<(), u32> {
     const DSERR_ALLOCATED: u32 = make_dserror(10);
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
     if device::priolevel_of_primary(buffer) == Some(device::DSSCL_NORMAL) {
@@ -1102,16 +1112,38 @@ fn signal_events(events: Vec<u32>) {
     }
 }
 
+/// Whether a waiting thread has something to mix for: a playing buffer with position
+/// notifications (DSBCAPS_CTRLPOSITIONNOTIFY), whose events only come as it is mixed.
+/// False before DirectSound is used at all (no state yet): waits never need it then.
+fn notify_pending() -> bool {
+    let Ok(state) = STATE.lock() else {
+        return false;
+    };
+    state.as_ref().is_some_and(|state| {
+        state.buffers.values().any(|b| {
+            b.playing
+                && b.caps_flags.contains(DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY)
+                && !b.notifies.is_empty()
+        })
+    })
+}
+
 /// A thread's kernel32 wait calls this as it runs its winmm timers (kernel32 event.rs
 /// wait_handles_held), so a buffer with position notifications keeps playing while the
-/// program's only thread waits for them (issue 1341). Nothing yet: the mixing comes with the
-/// dsound side of that fix.
-pub(crate) fn wait_pump(_ctx: &mut Context) {}
+/// program's only thread waits for them (issue 1341): Windows' mixer thread mixes on and
+/// signals them meanwhile (Wine: dlls/dsound/mixer.c DSOUND_mixthread -> DSOUND_CheckEvent).
+/// Mixed as a buffer method does (no timer callbacks: the wait runs those itself).
+pub(crate) fn wait_pump(ctx: &mut Context) {
+    if notify_pending() {
+        pump_from_app(ctx);
+    }
+}
 
-/// Milliseconds until a waiting thread should call `wait_pump` again, or None: nothing to mix
-/// for a waiter, and the wait wakes only as it did before (issue 1341). Always None yet.
+/// Milliseconds until a waiting thread should call `wait_pump` again: 10 (Wine's mixer period,
+/// dsound_private.h DS_TIME_DEL) while a buffer waits to be mixed for its
+/// notifications, else None and the wait wakes only as it did before (issue 1341).
 pub(crate) fn next_mix_in() -> Option<u32> {
-    None
+    notify_pending().then_some(10)
 }
 
 /// Top the host's output queue up to `target_queue_bytes`.
@@ -1973,6 +2005,11 @@ pub mod IDirectSound {
         } else {
             None
         };
+        // Wine: dlls/dsound/buffer.c secondarybuffer_create (dsb->pwfx = DSOUND_CopyFormat).
+        let raw_format = match &wave {
+            Some(fmt) if !primary => copy_format(&ctx.memory, desc.lpwfxFormat, fmt),
+            _ => Vec::new(),
+        };
         let addr = IDirectSoundBuffer::new(ctx);
 
         let format = if let Some(fmt) = wave {
@@ -2022,7 +2059,8 @@ pub mod IDirectSound {
                 addr: data,
                 size,
                 orig_rate: format.rate,
-                locked_bytes: 0,
+                locks: Vec::new(),
+                raw_format,
                 format,
                 primary,
                 caps_flags: desc.dwFlags,
@@ -2154,7 +2192,8 @@ pub mod IDirectSound {
             size: original.size,
             format: original.format,
             orig_rate: original.orig_rate,
-            locked_bytes: 0,
+            locks: Vec::new(),
+            raw_format: original.raw_format.clone(),
             primary: original.primary,
             caps_flags: original.caps_flags,
             playing: false,
@@ -2320,6 +2359,12 @@ pub mod IDirectSoundBuffer {
                 Some(this)
             }
             Some("IID_IKsPropertySet") => crate::dsound_propset::for_buffer(ctx, this),
+            // Wine: primary.c PrimaryBufferImpl_QueryInterface: the primary buffer has no
+            // IDirectSoundBuffer8 (tests/dsound8.c:504, :1002-1005), Wine's answer, not a fake.
+            Some("IID_IDirectSoundBuffer8") if is_primary(this) => {
+                ctx.memory.write::<u32>(ppv, 0);
+                return 0x8000_4002; // E_NOINTERFACE
+            }
             // Wine: buffer.c hands a secondary CTRL3D buffer its IDirectSound3DBuffer;
             // primary.c hands the primary buffer the device's IDirectSound3DListener.
             Some("IID_IDirectSound3DBuffer") => {
@@ -2544,36 +2589,58 @@ pub mod IDirectSoundBuffer {
         dwSizeAllocated: u32,
         lpdwSizeWritten: u32,
     ) -> u32 {
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetFormat and primary.c
+        // PrimaryBufferImpl_GetFormat: the copy SetFormat/CreateSoundBuffer kept (issue 1340),
+        // sizeof(WAVEFORMATEX) + cbSize bytes. A NULL format reports that size (and needs
+        // lpdwSizeWritten); too small a buffer is DSERR_INVALIDPARAM, a secondary buffer copying
+        // what fits and the primary writing 0.
         let state = lock();
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
         };
-        let format = buffer.format;
+        let primary = buffer.primary;
+        let bytes = if buffer.raw_format.is_empty() {
+            let format = buffer.format;
+            let block_align = format.frame_bytes() as u16;
+            let wfx = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM,
+                nChannels: format.channels as u16,
+                nSamplesPerSec: format.rate,
+                nAvgBytesPerSec: format.rate.saturating_mul(u32::from(block_align)),
+                nBlockAlign: block_align,
+                wBitsPerSample: format.bits as u16,
+                cbSize: 0,
+            };
+            zerocopy::IntoBytes::as_bytes(&wfx).to_vec()
+        } else {
+            buffer.raw_format.clone()
+        };
         drop(state);
 
-        let size = std::mem::size_of::<WAVEFORMATEX>() as u32;
-        if lpwfxFormat != 0 {
-            if dwSizeAllocated < size {
+        let size = bytes.len() as u32;
+        if lpwfxFormat == 0 {
+            if lpdwSizeWritten == 0 {
                 return DSERR_INVALIDPARAM;
             }
-            let block_align = format.frame_bytes() as u16;
-            ctx.memory.write(
-                lpwfxFormat,
-                WAVEFORMATEX {
-                    wFormatTag: WAVE_FORMAT_PCM,
-                    nChannels: format.channels as u16,
-                    nSamplesPerSec: format.rate,
-                    nAvgBytesPerSec: format.rate * block_align as u32,
-                    nBlockAlign: block_align,
-                    wBitsPerSample: format.bits as u16,
-                    cbSize: 0,
-                },
-            );
+            ctx.memory.write::<u32>(lpdwSizeWritten, size);
+            return DS_OK;
+        }
+        let (n, hr) = if dwSizeAllocated >= size {
+            (size, DS_OK)
+        } else if primary {
+            (0, DSERR_INVALIDPARAM)
+        } else {
+            (dwSizeAllocated, DSERR_INVALIDPARAM)
+        };
+        let n = n as usize;
+        for (i, b) in bytes.iter().take(n).enumerate() {
+            ctx.memory
+                .write::<u8>(lpwfxFormat.wrapping_add(i as u32), *b);
         }
         if lpdwSizeWritten != 0 {
-            ctx.memory.write::<u32>(lpdwSizeWritten, size);
+            ctx.memory.write::<u32>(lpdwSizeWritten, n as u32);
         }
-        DS_OK
+        hr
     }
 
     // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetVolume (DSBCAPS_CTRLVOLUME or
@@ -2703,11 +2770,16 @@ pub mod IDirectSoundBuffer {
         crate::winmm::mark_audio_timer();
         note_thread(ctx, 0);
         // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Lock. Both first-region pointers
-        // are required; the results start out null and 0.
-        if ppvAudioPtr1 == 0 || pdwAudioBytes1 == 0 {
+        // are required; the results start out null and 0. Windows (tests/dsound.c:1920/1928,
+        // todo_wine) nulls *ppvAudioPtr1 before refusing a missing pdwAudioBytes1, and leaves
+        // the second pair alone.
+        if ppvAudioPtr1 == 0 {
             return DSERR_INVALIDPARAM;
         }
         ctx.memory.write::<u32>(ppvAudioPtr1, 0);
+        if pdwAudioBytes1 == 0 {
+            return DSERR_INVALIDPARAM;
+        }
         ctx.memory.write::<u32>(pdwAudioBytes1, 0);
         if ppvAudioPtr2 != 0 {
             ctx.memory.write::<u32>(ppvAudioPtr2, 0);
@@ -2739,6 +2811,13 @@ pub mod IDirectSoundBuffer {
         if offset >= size || len > size {
             return DSERR_INVALIDPARAM;
         }
+        if len == 0 {
+            crate::faked::faked!(
+                kind: "differs",
+                "dsound",
+                "IDirectSoundBuffer::Lock(0 bytes): DS_OK as Wine (Windows: DSERR_INVALIDPARAM, dsound.c:1912); Galaxy (Deus Ex) needs it"
+            );
+        }
         // The first region always points at the cursor, even when empty (Galaxy, Deus Ex's
         // sound library, locks 0 bytes and mixes into the pointer it gets: a null one had it
         // write over low memory, the stack included). The second is non-null only when the
@@ -2747,8 +2826,35 @@ pub mod IDirectSoundBuffer {
         let len2 = len.saturating_sub(len1);
         let ptr1 = buffer.addr.wrapping_add(offset);
         let ptr2 = if len2 == 0 { 0 } else { buffer.addr };
-        if let Some(b) = state.buffers.get_mut(&this) {
-            b.locked_bytes = b.locked_bytes.saturating_add(len1).saturating_add(len2);
+        // Windows refuses a lock overlapping a region still locked (tests/dsound.c:1944/1951,
+        // todo_wine: Wine takes it). A wrapping lock is two regions, unlocked one at a time.
+        // Divergence: Windows refuses a zero-length Lock (dsound.c:1912); Galaxy (above) needs
+        // it, so it is taken as under Wine, kept as an empty region (once per offset) so its
+        // Unlock is fine too, overlapping nothing.
+        let new = [(offset, len1), (0, len2)];
+        let overlaps = |(a, n): (u32, u32), (b, m): (u32, u32)| {
+            n != 0 && m != 0 && a < b.saturating_add(m) && b < a.saturating_add(n)
+        };
+        // Issue 1270: a duplicate's regions count too (Wine: lockedbytes on the shared buffer).
+        let addr = buffer.addr;
+        if state
+            .buffers
+            .iter()
+            .filter(|&(&k, b)| k == this || (addr != 0 && b.addr == addr))
+            .flat_map(|(_, b)| b.locks.iter())
+            .any(|&held| new.iter().any(|&r| overlaps(held, r)))
+        {
+            return DSERR_INVALIDPARAM;
+        }
+        // The wrap's second region is locked only when the caller can see it: Wine counts
+        // lockedbytes through a non-NULL audiobytes2 (buffer.c IDirectSoundBufferImpl_Lock).
+        let second = ppvAudioPtr2 != 0 || pdwAudioBytes2 != 0;
+        if let Some(b) = state.buffers.get_mut(&this).filter(|b| b.addr != 0) {
+            for (i, r) in new.into_iter().enumerate() {
+                if (i == 0 || (second && r.1 != 0)) && !(r.1 == 0 && b.locks.contains(&r)) {
+                    b.locks.push(r);
+                }
+            }
         }
         drop(state);
 
@@ -2801,11 +2907,26 @@ pub mod IDirectSoundBuffer {
         // already visible to the mixer. What's noted is how much they wrote, for the mixer
         // thread (see `Buffer::fresh_frames`).
         let mut state = lock();
+        let mut hr = DS_OK;
+        // Windows (tests/dsound.c:1945-1983, partly todo_wine) takes each non-null pointer in
+        // turn as the start of a locked region, sizes ignored, and stops at the first that isn't
+        // one with DSERR_INVALIDPARAM (one before it stays unlocked). The primary buffer keeps no
+        // regions (Lock), so its Unlock is taken as before.
+        let addr = state.buffers.get(&this).map_or(0, |b| b.addr);
+        if addr != 0 {
+            for p in [pvAudioPtr1, pvAudioPtr2] {
+                if p == 0 {
+                    continue;
+                }
+                if !take_region(&mut state, this, addr, p.wrapping_sub(addr)) {
+                    hr = DSERR_INVALIDPARAM;
+                    break;
+                }
+            }
+        }
         if let Some(buffer) = state.buffers.get_mut(&this) {
-            buffer.locked_bytes = buffer
-                .locked_bytes
-                .saturating_sub(dwAudioBytes1)
-                .saturating_sub(dwAudioBytes2);
+            // What follows is the mixer's estimate of what was written, whatever the regions
+            // say (see `Buffer::fresh_frames`).
             let bytes = dwAudioBytes1.saturating_add(dwAudioBytes2).min(buffer.size);
             if bytes != 0 {
                 let frames = buffer.frame_count();
@@ -2816,7 +2937,7 @@ pub mod IDirectSoundBuffer {
                 }
             }
         }
-        DS_OK
+        hr
     }
 
     // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Play
@@ -2957,6 +3078,9 @@ pub mod IDirectSoundBuffer {
             return DSERR_INVALIDPARAM;
         };
         buffer.format = WaveFormat::from_wave(&fmt);
+        // Wine: dlls/dsound/primary.c primarybuffer_SetFormat (primary_pwfx =
+        // DSOUND_CopyFormat(passed_fmt)), returned by PrimaryBufferImpl_GetFormat.
+        buffer.raw_format = copy_format(&ctx.memory, pcfxFormat, &fmt);
         DS_OK
     }
 
@@ -3337,7 +3461,8 @@ mod tests {
                 rate,
             },
             orig_rate: rate,
-            locked_bytes: 0,
+            locks: Vec::new(),
+            raw_format: Vec::new(),
             primary: false,
             caps_flags: DSBCAPS_FLAGS::empty(),
             playing: true,
@@ -3729,8 +3854,21 @@ mod dsound_primary_format_tests;
 mod dsound_fix_tests;
 
 #[cfg(test)]
+#[path = "dsound_lock_regions_tests.rs"]
+mod dsound_lock_regions_tests;
+
+#[cfg(test)]
+#[path = "dsound_getformat_tests.rs"]
+mod dsound_getformat_tests;
+
+#[cfg(test)]
 #[path = "dsound_waitpump_tests.rs"]
 mod dsound_waitpump_tests;
+
+/// Whether `buffer` is the primary buffer.
+pub(crate) fn is_primary(buffer: u32) -> bool {
+    lock().buffers.get(&buffer).is_some_and(|b| b.primary)
+}
 
 /// Whether `buffer` is a live buffer created with `flags`.
 pub(crate) fn has_caps(buffer: u32, flags: DSBCAPS_FLAGS) -> bool {
@@ -3740,17 +3878,101 @@ pub(crate) fn has_caps(buffer: u32, flags: DSBCAPS_FLAGS) -> bool {
         .is_some_and(|b| b.caps_flags.contains(flags))
 }
 
+/// A copy of the program's format at `addr` (`fmt` is its header), as Wine keeps it: PCM as a
+/// PCMWAVEFORMAT with cbSize 0, anything else with its cbSize bytes after the header; the block
+/// size of PCM (plain or WAVE_FORMAT_EXTENSIBLE's KSDATAFORMAT_SUBTYPE_PCM) worked out from the
+/// channels and bits. Unreadable extra bytes: the header alone, cbSize 0.
+// Wine: dlls/dsound/primary.c DSOUND_CopyFormat
+fn copy_format(mem: &Memory, addr: u32, fmt: &WAVEFORMATEX) -> Vec<u8> {
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
+    /// KSDATAFORMAT_SUBTYPE_PCM {00000001-0000-0010-8000-00aa00389b71}, at offset 24.
+    const SUBTYPE_PCM: [u8; 16] = [
+        1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+    ];
+    let header = std::mem::size_of::<WAVEFORMATEX>();
+    let tag = fmt.wFormatTag;
+    let extra = if tag == WAVE_FORMAT_PCM {
+        0
+    } else {
+        usize::from(fmt.cbSize)
+    };
+    let mut v = crate::guest::bytes(mem, addr, header.saturating_add(extra))
+        .map(<[u8]>::to_vec)
+        .unwrap_or_else(|| {
+            let mut v = zerocopy::IntoBytes::as_bytes(fmt).to_vec();
+            v.truncate(header);
+            v
+        });
+    if v.len() == header {
+        // No extra bytes kept: cbSize 0 (offset 16).
+        if let Some(cb) = v.get_mut(16..18) {
+            cb.fill(0);
+        }
+    }
+    let pcm = tag == WAVE_FORMAT_PCM
+        || (tag == WAVE_FORMAT_EXTENSIBLE && v.get(24..40) == Some(&SUBTYPE_PCM[..]));
+    if pcm {
+        let align = u32::from(fmt.nChannels).saturating_mul(u32::from(fmt.wBitsPerSample)) >> 3;
+        if let Some([lo, hi]) = v
+            .get_mut(12..14)
+            .and_then(|a| <&mut [u8; 2]>::try_from(a).ok())
+        {
+            [*lo, *hi] = (align as u16).to_le_bytes();
+        }
+    }
+    v
+}
+
 /// Whether the buffer is playing (an unknown one: no).
 pub(crate) fn is_playing(buffer: u32) -> bool {
     lock().buffers.get(&buffer).is_some_and(|b| b.playing)
 }
 
-/// Whether part of the buffer is locked (Lock without its Unlock; an unknown one: no).
-pub(crate) fn is_locked(buffer: u32) -> bool {
-    lock()
+/// Unlock's region starting at `at`, among the buffers over `addr` (issue 1270: a duplicate's
+/// too, `this`'s own first), a real region before an empty one (Galaxy's zero-length locks
+/// stay out of the way): removed, true; none, false.
+fn take_region(state: &mut State, this: u32, addr: u32, at: u32) -> bool {
+    let mut keys: Vec<u32> = state
         .buffers
-        .get(&buffer)
-        .is_some_and(|b| b.locked_bytes > 0)
+        .iter()
+        .filter(|(_, b)| b.addr == addr)
+        .map(|(&k, _)| k)
+        .collect();
+    keys.sort_by_key(|&k| k != this);
+    for nonempty in [true, false] {
+        let pred = |&(s, n): &(u32, u32)| s == at && (n != 0) == nonempty;
+        for k in &keys {
+            let Some(b) = state.buffers.get_mut(k) else {
+                continue;
+            };
+            if b.locks.iter().any(pred) {
+                let mut taken = false;
+                b.locks.retain(|r| {
+                    let take = !taken && pred(r);
+                    taken |= take;
+                    !take
+                });
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether part of the buffer is locked (Lock without its Unlock; an unknown one: no).
+/// Issue 1270: a duplicate shares its original's samples, so a region locked on any buffer over
+/// the same memory counts, an empty one never (Wine: buffer.c lockedbytes lives on the shared
+/// buffer).
+pub(crate) fn is_locked(buffer: u32) -> bool {
+    let state = lock();
+    let Some(addr) = state.buffers.get(&buffer).map(|b| b.addr) else {
+        return false;
+    };
+    addr != 0
+        && state
+            .buffers
+            .values()
+            .any(|b| b.addr == addr && b.locks.iter().any(|&(_, n)| n != 0))
 }
 
 /// A plain live test buffer (64 bytes, mono 16-bit, no caps) at `addr`, for other modules'
@@ -3758,6 +3980,14 @@ pub(crate) fn is_locked(buffer: u32) -> bool {
 #[cfg(test)]
 pub(crate) fn insert_test_buffer(addr: u32) {
     insert_test_buffer_with(addr, DSBCAPS_FLAGS::empty(), false);
+}
+
+/// Make the test buffer at `addr` the primary one.
+#[cfg(test)]
+pub(crate) fn set_test_primary(addr: u32) {
+    if let Some(b) = lock().buffers.get_mut(&addr) {
+        b.primary = true;
+    }
 }
 
 /// A plain live test buffer at `addr` with `caps` and playing or not.

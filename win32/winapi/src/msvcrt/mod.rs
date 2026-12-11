@@ -43,6 +43,8 @@ mod fd_review_tests;
 #[cfg(test)]
 mod file_exports_tests;
 #[cfg(test)]
+mod file_misc_tests;
+#[cfg(test)]
 mod finite_tests;
 mod heap;
 #[cfg(test)]

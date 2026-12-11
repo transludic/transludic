@@ -1,0 +1,22 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"C:\\windows\\system32\\msvcr71.dll" at 7AC60000: builtin
+3: _open=fd errno=0 size=5 read=-1 errno=9 write=-1 errno=9 size_after=5
+3|TRUNC: _open=fd errno=0 size=0 read=-1 errno=9 write=-1 errno=9 size_after=0
+3|CREAT: _open=fd errno=0 size=5 read=-1 errno=9 write=-1 errno=9 size_after=5
+3|CREAT missing: _open=fd errno=0 size=0 read=-1 errno=9 write=-1 errno=9 size_after=0
+3|CREAT|TRUNC: _open=fd errno=0 size=0 read=-1 errno=9 write=-1 errno=9 size_after=0
+3|TRUNC missing: _open=-1 errno=2 size=-1
+RDWR|TRUNC: _open=fd errno=0 size=0 read=0 errno=0 write=2 errno=0 size_after=2
+_getmaxstdio initial=512
+_setmaxstdio(512)=512 errno=0 _getmaxstdio=512
+_setmaxstdio(2048)=2048 errno=0 _getmaxstdio=2048
+_setmaxstdio(2049)=-1 errno=0 _getmaxstdio=2048
+_setmaxstdio(1000)=1000 errno=0 _getmaxstdio=1000
+_setmaxstdio(20)=20 errno=0 _getmaxstdio=20
+_setmaxstdio(19)=-1 errno=0 _getmaxstdio=20
+_setmaxstdio(0)=-1 errno=0 _getmaxstdio=20
+_setmaxstdio(-1)=-1 errno=0 _getmaxstdio=20
+_setmaxstdio(512)=512 errno=0 _getmaxstdio=512
+exports: _get_fmode=no _set_fmode=no fopen_s=no _wfopen_s=no
+_spawnvp(missing)=-1 errno=2
+_spawnvp(mode 99, missing)=-1 errno=22

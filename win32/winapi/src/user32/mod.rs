@@ -12,6 +12,9 @@ mod dialog;
 mod dialog_wine_tests;
 mod display;
 mod extra;
+pub(crate) mod fullscreen;
+#[cfg(test)]
+mod tests_fullscreen;
 mod mfc;
 pub use mfc::*;
 pub(crate) mod guestmem;

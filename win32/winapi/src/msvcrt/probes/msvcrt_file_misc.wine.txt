@@ -1,0 +1,32 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7A9F0000: builtin
+3: _open=fd errno=0 size=5 read=-1 errno=9 write=-1 errno=9 size_after=5
+3|TRUNC: _open=fd errno=0 size=0 read=-1 errno=9 write=-1 errno=9 size_after=0
+3|CREAT: _open=fd errno=0 size=5 read=-1 errno=9 write=-1 errno=9 size_after=5
+3|CREAT missing: _open=fd errno=0 size=0 read=-1 errno=9 write=-1 errno=9 size_after=0
+3|CREAT|TRUNC: _open=fd errno=0 size=0 read=-1 errno=9 write=-1 errno=9 size_after=0
+3|TRUNC missing: _open=-1 errno=2 size=-1
+RDWR|TRUNC: _open=fd errno=0 size=0 read=0 errno=0 write=2 errno=0 size_after=2
+_getmaxstdio initial=512
+_setmaxstdio(512)=512 errno=0 _getmaxstdio=512
+_setmaxstdio(2048)=2048 errno=0 _getmaxstdio=2048
+_setmaxstdio(2049)=-1 errno=0 _getmaxstdio=2048
+_setmaxstdio(1000)=1000 errno=0 _getmaxstdio=1000
+_setmaxstdio(20)=20 errno=0 _getmaxstdio=20
+_setmaxstdio(19)=-1 errno=0 _getmaxstdio=20
+_setmaxstdio(0)=-1 errno=0 _getmaxstdio=20
+_setmaxstdio(-1)=-1 errno=0 _getmaxstdio=20
+_setmaxstdio(512)=512 errno=0 _getmaxstdio=512
+exports: _get_fmode=yes _set_fmode=yes fopen_s=yes _wfopen_s=yes
+_get_fmode=0 mode=0x4000 errno=0
+_set_fmode(BINARY)=0 errno=0 mode=0x8000 *__p__fmode=0x8000
+_set_fmode(0x1234)=22 errno=22 mode=0x8000
+_set_fmode(0)=22 errno=22 mode=0x8000
+_set_fmode(TEXT)=0 errno=0 mode=0x4000
+fopen_s(r)=0 errno=0 file=set getc=a
+fopen_s(missing)=2 errno=2 file=NULL
+fopen_s(bad mode)=22 errno=22 file=NULL
+_wfopen_s(r)=0 errno=0 file=set getc=a
+_wfopen_s(missing)=2 errno=2 file=NULL
+_spawnvp(missing)=-1 errno=2
+_spawnvp(mode 99, missing)=-1 errno=22

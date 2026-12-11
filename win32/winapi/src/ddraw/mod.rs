@@ -10,12 +10,17 @@ mod ddraw1;
 mod ddraw2;
 mod ddraw7;
 mod flip_chain;
+pub mod focus_window;
 pub mod methods;
 pub mod palette;
 pub mod surface;
 mod surface1;
 mod surface7;
 pub mod types;
+#[cfg(test)]
+mod tests_display_mode;
+#[cfg(test)]
+mod tests_focus_window;
 #[cfg(test)]
 mod tests_raster;
 #[cfg(test)]
@@ -28,6 +33,8 @@ mod wine_probe_tests;
 mod wine_probe_tests_enum;
 #[cfg(test)]
 mod tests_review_fixes;
+#[cfg(test)]
+mod tests_replaced_teardown;
 #[cfg(test)]
 mod tests_getdc;
 #[cfg(test)]

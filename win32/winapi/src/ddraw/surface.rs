@@ -74,25 +74,85 @@ pub fn get_flip_status(this: u32, flags: u32) -> DD {
     }
 }
 
-/// Wine: dlls/ddraw/surface.c ddraw_surface7_IsLost: DDERR_SURFACELOST for a lost surface; none
-/// is lost here (nothing takes the display away from the program).
+/// Whether a surface can be lost (Wine: dlls/ddraw/ddraw_private.h ddraw_surface_can_be_lost:
+/// one not in system memory, or a primary or Z buffer whatever its memory; a system-memory
+/// texture's sysmem fallback doesn't arise here).
+fn can_be_lost(s: &Surface) -> bool {
+    !caps_has(s, DDSCAPS::SYSTEMMEMORY) || caps_has(s, DDSCAPS::PRIMARYSURFACE | DDSCAPS::ZBUFFER)
+}
+
+/// After a display mode change (DirectDraw::mode_changed), every surface that can be lost is
+/// lost; the change is then accounted for. Wine: dlls/ddraw/ddraw.c ddraw_update_lost_surfaces
+/// (called by surface creation and Restore).
+pub fn update_lost_surfaces() {
+    let changed = state()
+        .ddraw
+        .borrow_mut()
+        .as_mut()
+        .is_some_and(|dd| std::mem::take(&mut dd.mode_changed));
+    if !changed {
+        return;
+    }
+    for s in state().surf.borrow().values() {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            s.is_lost = can_be_lost(&s);
+        }
+    }
+}
+
+/// Wine: dlls/ddraw/surface.c ddraw_surface7_IsLost: DDERR_SURFACELOST for a lost surface
+/// (ddraw_surface_is_lost: it can be lost, and the mode changed since, or it was marked lost and
+/// not restored). Blt, Lock and Flip of a lost surface still work here (faked: Wine's return
+/// DDERR_SURFACELOST).
 pub fn is_lost(this: u32) -> DD {
-    let _ = surf!("IsLost", this);
-    DD::OK
+    let (s, _) = surf!("IsLost", this);
+    let s = s.borrow();
+    let mode_changed = state()
+        .ddraw
+        .borrow()
+        .as_ref()
+        .is_some_and(|dd| dd.mode_changed);
+    if can_be_lost(&s) && (mode_changed || s.is_lost) {
+        crate::faked::faked!(
+            "ddraw",
+            "a lost surface (display mode changed) still takes Blt, Lock and Flip (Wine: DDERR_SURFACELOST)"
+        );
+        DD::ERR_SURFACELOST
+    } else {
+        DD::OK
+    }
 }
 
 /// Wine: dlls/ddraw/surface.c ddraw_surface7_Restore: a primary whose size no longer matches
-/// the display mode is DDERR_WRONGMODE; otherwise DD_OK (nothing is lost here).
+/// the display mode, or whose format (bytes per pixel here) doesn't, is DDERR_WRONGMODE (it
+/// keeps its size: no resize); otherwise a surface that
+/// can be lost is restored with its flip chain (is_lost cleared), DD_OK.
 pub fn restore(this: u32) -> DD {
     let (s, _) = surf!("Restore", this);
-    let s = s.borrow();
-    if caps_has(&s, DDSCAPS::PRIMARYSURFACE) {
-        let mode = state().ddraw.borrow().as_ref().map(|dd| dd.display_mode());
-        if let Some((w, h, _)) = mode {
-            if (w, h) != (s.desc.dwWidth, s.desc.dwHeight) {
-                return DD::ERR_WRONGMODE;
+    {
+        let s = s.borrow();
+        if caps_has(&s, DDSCAPS::PRIMARYSURFACE) {
+            let mode = state().ddraw.borrow().as_ref().map(|dd| dd.display_mode());
+            if let Some((w, h, bytes)) = mode {
+                if (w, h) != (s.desc.dwWidth, s.desc.dwHeight) || bytes != s.bytes_per_pixel {
+                    return DD::ERR_WRONGMODE;
+                }
             }
         }
+        if !can_be_lost(&s) {
+            return DD::OK;
+        }
+    }
+    update_lost_surfaces();
+    // The surface and its flip chain (Wine: the complex_array attachments, a ring).
+    let mut next = Some(s.clone());
+    for _ in 0..64 {
+        let Some(cur) = next.take() else { break };
+        let Ok(mut c) = cur.try_borrow_mut() else {
+            break;
+        };
+        c.is_lost = false;
+        next = c.attached.clone().filter(|a| !Rc::ptr_eq(a, &s));
     }
     DD::OK
 }
@@ -371,11 +431,20 @@ pub fn get_palette(ctx: &mut Context, this: u32, out: u32) -> DD {
     }
 }
 
-/// Wine: dlls/ddraw/surface.c ddraw_surface_set_palette: a surface that isn't palette-indexed
+/// set_palette (below), then the WM_DISPLAYCHANGE of a DirectDraw object whose last reference it
+/// dropped (a palette's or surface's holder reference; ddraw::send_pending_display_change).
+pub fn set_palette(ctx: &mut Context, this: u32, palette: u32) -> DD {
+    let hr = set_palette_inner(ctx, this, palette);
+    crate::ddraw::ddraw::send_pending_display_change(ctx);
+    hr
+}
+
+/// Wine: dlls/ddraw/surface.c ddraw_surface_set_palette: a DDPCAPS_ALPHA palette on a surface
+/// that isn't a texture is DDERR_INVALIDSURFACETYPE; a surface that isn't palette-indexed
 /// is DDERR_INVALIDPIXELFORMAT; the new palette gets a reference and the old one loses the
 /// surface's; a primary's palette is the screen's (DDPCAPS_PRIMARYSURFACE moves to it) and the
 /// screen is shown with it.
-pub fn set_palette(ctx: &mut Context, this: u32, palette: u32) -> DD {
+fn set_palette_inner(ctx: &mut Context, this: u32, palette: u32) -> DD {
     let (s, _) = surf!("SetPalette", this);
     let new = if palette == 0 {
         None
@@ -390,6 +459,13 @@ pub fn set_palette(ctx: &mut Context, this: u32, palette: u32) -> DD {
             }
         }
     };
+    if let Some(p) = &new {
+        if p.borrow().flags & crate::ddraw::palette::DDPCAPS_ALPHA != 0
+            && !caps_has(&s.borrow(), DDSCAPS::TEXTURE)
+        {
+            return DD::ERR_INVALIDSURFACETYPE;
+        }
+    }
     const DDPF_PALETTEINDEXED: u32 = 0x1 | 0x1000 | 0x8 | 0x20;
     if s.borrow().desc.ddpfPixelFormat.dwFlags & DDPF_PALETTEINDEXED == 0 {
         return DD::ERR_INVALIDPIXELFORMAT;
@@ -1741,13 +1817,21 @@ pub(super) fn set_complex_next(s: &SurfRc, next: Option<&SurfRc>) {
     s.borrow_mut().flip_next = link;
 }
 
+/// delete_attached_surface (below), then the WM_DISPLAYCHANGE of a DirectDraw object whose last
+/// reference it dropped (a surface's holder reference; ddraw::send_pending_display_change).
+pub fn delete_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
+    let hr = delete_attached_surface_inner(ctx, this, attach);
+    crate::ddraw::ddraw::send_pending_display_change(ctx);
+    hr
+}
+
 /// IDirectDrawSurface*::DeleteAttachedSurface. Wine: dlls/ddraw/surface.c
 /// ddraw_surface_delete_attached_surface: NULL is DDERR_CANNOTDETACHSURFACE; a surface a flip
 /// chain can take goes the flip branch (not this one's next: DDERR_SURFACENOTATTACHED, as the
 /// probe recorded under Wine 12); any other not attached to this one is
 /// DDERR_CANNOTDETACHSURFACE, one attached through another interface DDERR_SURFACENOTATTACHED.
 /// Detached, it loses the reference the attachment held.
-pub fn delete_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
+fn delete_attached_surface_inner(ctx: &mut Context, this: u32, attach: u32) -> DD {
     let (s, _) = surf!("DeleteAttachedSurface", this);
     let Some((a, _)) = surface_of(attach) else {
         return DD::ERR_CANNOTDETACHSURFACE;

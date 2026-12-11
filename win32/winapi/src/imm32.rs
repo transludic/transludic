@@ -420,6 +420,7 @@ mod wine_tests {
             extra: vec![],
             rect: crate::RECT::default(),
             visible: false,
+            style_hidden: false,
         };
         crate::user32::state()
             .windows
