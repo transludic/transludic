@@ -310,7 +310,9 @@ pub fn LockWindowUpdate(_ctx: &mut Context, hWndLock: HWND) -> bool {
         return true;
     }
     crate::faked::faked!("user32", "LockWindowUpdate: the locked window still paints");
-    LOCKED.compare_exchange(0, hwnd, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    LOCKED
+        .compare_exchange(0, hwnd, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
 }
 
 #[win32_derive::dllexport]

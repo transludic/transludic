@@ -67,7 +67,10 @@ pub fn glCopyTexImage2D(
     }
     if crate::opengl32_core::active() {
         // Known gap: the core front has no copy from the framebuffer; registered, never silent.
-        crate::faked::faked!("opengl32", "glCopyTexImage2D on the core front: nothing copied");
+        crate::faked::faked!(
+            "opengl32",
+            "glCopyTexImage2D on the core front: nothing copied"
+        );
         return;
     }
     let i = |a: u32| a as i32;
@@ -114,7 +117,10 @@ pub fn glCopyTexSubImage2D(
     }
     if crate::opengl32_core::active() {
         // Known gap: the core front has no copy from the framebuffer; registered, never silent.
-        crate::faked::faked!("opengl32", "glCopyTexSubImage2D on the core front: nothing copied");
+        crate::faked::faked!(
+            "opengl32",
+            "glCopyTexSubImage2D on the core front: nothing copied"
+        );
         return;
     }
     let i = |a: u32| a as i32;

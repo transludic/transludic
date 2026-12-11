@@ -103,7 +103,9 @@ fn window_stations() {
         // :228-247: "" creates the default station; its name is "Service-0x<luid>$"; "" opens it.
         let w2 = CreateWindowStationA(ctx, name, 0, WINSTA_ALL_ACCESS, 0);
         assert_ne!(w2, 0);
-        assert!(GetUserObjectInformationA(ctx, w2, UOI_NAME, buf, 29, needed));
+        assert!(GetUserObjectInformationA(
+            ctx, w2, UOI_NAME, buf, 29, needed
+        ));
         let got = read(ctx, buf);
         assert!(got.starts_with("Service-0x") && got.ends_with('$'), "{got}");
         let w3 = OpenWindowStationA(ctx, name, true, WINSTA_ALL_ACCESS);
@@ -114,7 +116,9 @@ fn window_stations() {
         // :249-255: so does NULL.
         let w2 = CreateWindowStationA(ctx, 0, 0, WINSTA_ALL_ACCESS, 0);
         assert_ne!(w2, 0);
-        assert!(GetUserObjectInformationA(ctx, w2, UOI_NAME, buf, 29, needed));
+        assert!(GetUserObjectInformationA(
+            ctx, w2, UOI_NAME, buf, 29, needed
+        ));
         assert_eq!(read(ctx, buf), got);
         assert!(CloseWindowStation(ctx, w2));
 
@@ -131,11 +135,15 @@ fn window_stations() {
         // short buffer is ERROR_INSUFFICIENT_BUFFER with the size needed in UTF-16 bytes, NUL
         // included.
         let cur = w3_type_handle(ctx);
-        assert!(GetUserObjectInformationA(ctx, cur, UOI_TYPE, buf, 64, needed));
+        assert!(GetUserObjectInformationA(
+            ctx, cur, UOI_TYPE, buf, 64, needed
+        ));
         assert_eq!(read(ctx, buf), "WindowStation");
         assert_eq!(ctx.memory.read::<u32>(needed), 14);
         set_last_error(0);
-        assert!(!GetUserObjectInformationA(ctx, cur, UOI_TYPE, buf, 4, needed));
+        assert!(!GetUserObjectInformationA(
+            ctx, cur, UOI_TYPE, buf, 4, needed
+        ));
         assert_eq!(last_error(), ERROR_INSUFFICIENT_BUFFER);
         assert_eq!(ctx.memory.read::<u32>(needed), 28);
     });

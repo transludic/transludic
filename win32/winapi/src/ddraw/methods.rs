@@ -8,10 +8,10 @@ use runtime::Context;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::ddraw::{
-    ddraw::{ddraw_iface_of, surface_addref, surface_iface, DdIface, SurfIface},
+    DD,
+    ddraw::{DdIface, SurfIface, ddraw_iface_of, surface_addref, surface_iface},
     state,
     types::*,
-    DD,
 };
 
 /// DDSCL_ flags (Wine include/ddraw.h).

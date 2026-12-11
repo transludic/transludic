@@ -60,7 +60,13 @@ fn with<R>(f: impl FnOnce(&mut Stations) -> R) -> R {
     let s = guard.get_or_insert_with(|| {
         let mut stations = BTreeMap::new();
         // The handle count starts at 2, so closing every handle never destroys WinSta0.
-        stations.insert(0, Station { name: "WinSta0".encode_utf16().collect(), handles: 2 });
+        stations.insert(
+            0,
+            Station {
+                name: "WinSta0".encode_utf16().collect(),
+                handles: 2,
+            },
+        );
         Stations {
             stations,
             handles: BTreeMap::from([(FIRST_HANDLE, 0)]),
@@ -85,7 +91,10 @@ fn same_name(a: &[u16], b: &[u16]) -> bool {
 
 impl Stations {
     fn find(&self, name: &[u16]) -> Option<u32> {
-        self.stations.iter().find(|(_, s)| same_name(&s.name, name)).map(|(&id, _)| id)
+        self.stations
+            .iter()
+            .find(|(_, s)| same_name(&s.name, name))
+            .map(|(&id, _)| id)
     }
 
     fn open_handle(&mut self, id: u32) -> u32 {
@@ -102,7 +111,11 @@ impl Stations {
 /// The name a call is given: NULL or "" is the default station's (as Wine's
 /// get_winstation_default_name). Err(error) for a name the call refuses.
 fn station_name(ctx: &Context, addr: u32, ansi: bool) -> Result<Vec<u16>, u32> {
-    let name = if addr == 0 { Vec::new() } else { super::guest_text(ctx, addr, ansi).unwrap_or_default() };
+    let name = if addr == 0 {
+        Vec::new()
+    } else {
+        super::guest_text(ctx, addr, ansi).unwrap_or_default()
+    };
     // Wine: NtUserCreateWindowStation, and MultiByteToWideChar into a MAX_PATH buffer for the
     // A calls: ERROR_FILENAME_EXCED_RANGE.
     if name.len() >= MAX_PATH {
@@ -168,13 +181,25 @@ fn open(ctx: &Context, addr: u32, ansi: bool) -> u32 {
 /// (NtUserCreateWindowStation): a NULL or empty name is the default station's; an existing
 /// station is opened (ERROR_ALREADY_EXISTS) unless CWF_CREATE_ONLY.
 #[win32_derive::dllexport]
-pub fn CreateWindowStationA(ctx: &mut Context, lpwinsta: u32, dwFlags: u32, _dwDesiredAccess: u32, _lpsa: u32) -> u32 {
+pub fn CreateWindowStationA(
+    ctx: &mut Context,
+    lpwinsta: u32,
+    dwFlags: u32,
+    _dwDesiredAccess: u32,
+    _lpsa: u32,
+) -> u32 {
     create(ctx, lpwinsta, true, dwFlags)
 }
 
 /// Wine: dlls/user32/winstation.c CreateWindowStationW.
 #[win32_derive::dllexport]
-pub fn CreateWindowStationW(ctx: &mut Context, lpwinsta: u32, dwFlags: u32, _dwDesiredAccess: u32, _lpsa: u32) -> u32 {
+pub fn CreateWindowStationW(
+    ctx: &mut Context,
+    lpwinsta: u32,
+    dwFlags: u32,
+    _dwDesiredAccess: u32,
+    _lpsa: u32,
+) -> u32 {
     create(ctx, lpwinsta, false, dwFlags)
 }
 
@@ -182,13 +207,23 @@ pub fn CreateWindowStationW(ctx: &mut Context, lpwinsta: u32, dwFlags: u32, _dwD
 /// (NtUserOpenWindowStation): a new handle to a station by name; ERROR_FILE_NOT_FOUND when there's
 /// none.
 #[win32_derive::dllexport]
-pub fn OpenWindowStationA(ctx: &mut Context, lpszWinSta: u32, _fInherit: bool, _dwDesiredAccess: u32) -> u32 {
+pub fn OpenWindowStationA(
+    ctx: &mut Context,
+    lpszWinSta: u32,
+    _fInherit: bool,
+    _dwDesiredAccess: u32,
+) -> u32 {
     open(ctx, lpszWinSta, true)
 }
 
 /// Wine: dlls/user32/winstation.c OpenWindowStationW.
 #[win32_derive::dllexport]
-pub fn OpenWindowStationW(ctx: &mut Context, lpszWinSta: u32, _fInherit: bool, _dwDesiredAccess: u32) -> u32 {
+pub fn OpenWindowStationW(
+    ctx: &mut Context,
+    lpszWinSta: u32,
+    _fInherit: bool,
+    _dwDesiredAccess: u32,
+) -> u32 {
     open(ctx, lpszWinSta, false)
 }
 
@@ -254,7 +289,11 @@ fn object_text(handle: u32, index: u32) -> Result<Vec<u16>, u32> {
     with(|s| {
         let id = s.handles.get(&handle).ok_or(ERROR_INVALID_HANDLE)?;
         let mut text = match index {
-            UOI_NAME => s.stations.get(id).map(|st| st.name.clone()).unwrap_or_default(),
+            UOI_NAME => s
+                .stations
+                .get(id)
+                .map(|st| st.name.clone())
+                .unwrap_or_default(),
             _ => "WindowStation".encode_utf16().collect(),
         };
         text.push(0);
@@ -264,7 +303,13 @@ fn object_text(handle: u32, index: u32) -> Result<Vec<u16>, u32> {
 
 /// UOI_FLAGS: a USEROBJECTFLAGS (fInherit, fReserved, dwFlags); WinSta0 is the visible one
 /// (WSF_VISIBLE).
-fn object_flags(ctx: &mut Context, handle: u32, pvInfo: u32, nLength: u32, lpnLengthNeeded: u32) -> bool {
+fn object_flags(
+    ctx: &mut Context,
+    handle: u32,
+    pvInfo: u32,
+    nLength: u32,
+    lpnLengthNeeded: u32,
+) -> bool {
     let Some(visible) = with(|s| s.handles.get(&handle).map(|&id| id == 0)) else {
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
@@ -304,9 +349,16 @@ pub fn GetUserObjectInformationA(
                     return false;
                 }
             };
-            let ansi: Vec<u8> = text.iter().map(|&c| crate::kernel32::unicode_to_cp1252(c).unwrap_or(b'?')).collect();
+            let ansi: Vec<u8> = text
+                .iter()
+                .map(|&c| crate::kernel32::unicode_to_cp1252(c).unwrap_or(b'?'))
+                .collect();
             if lpnLengthNeeded != 0 {
-                let needed = if ansi.len() as u32 > nLength { (text.len() as u32).saturating_mul(2) } else { ansi.len() as u32 };
+                let needed = if ansi.len() as u32 > nLength {
+                    (text.len() as u32).saturating_mul(2)
+                } else {
+                    ansi.len() as u32
+                };
                 put(ctx, lpnLengthNeeded, &needed.to_le_bytes());
             }
             if ansi.len() as u32 > nLength {
