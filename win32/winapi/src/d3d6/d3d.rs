@@ -378,6 +378,27 @@ fn apply_viewport(vp: u32) {
 }
 
 /// D3DTRANSFORMSTATETYPE (DirectX 6: WORLD 1, VIEW 2, PROJECTION 3) as d3d9's.
+/// D3DLIGHTSTATE_AMBIENT 2, FOGMODE 4, FOGSTART 5, FOGEND 6, FOGDENSITY 7, COLORVERTEX 8:
+/// the render states they stand for (AMBIENT, FOGVERTEXMODE, FOGSTART, FOGEND, FOGDENSITY,
+/// COLORVERTEX). Wine: dlls/ddraw/device.c d3d_device3_SetLightState.
+fn light_state_render_state(t: u32) -> Option<usize> {
+    Some(match t {
+        2 => 139,
+        4 => 140,
+        5 => 36,
+        6 => 37,
+        7 => 38,
+        8 => 141,
+        _ => return None,
+    })
+}
+
+/// The device's viewport (x, y, width, height), as d3d9 keeps it.
+fn clip_status_viewport() -> (u32, u32, u32, u32) {
+    let v = d3d9::lock().viewport;
+    (v[0], v[1], v[2], v[3])
+}
+
 fn transform_state(s: u32) -> u32 {
     match s {
         1 => 256,
@@ -1092,16 +1113,29 @@ pub mod IDirect3DDevice3 {
         DD_OK
     }
 
+    // Wine: dlls/ddraw/device.c d3d_device3_GetLightState
     /// HRESULT (D3DLIGHTSTATETYPE dwLightStateType; LPDWORD lpdwLightState)
     #[win32_derive::dllexport]
     pub fn GetLightState(
         ctx: &mut Context,
         _this: u32,
-        _dwLightStateType: u32,
+        dwLightStateType: u32,
         lpdwLightState: u32,
     ) -> u32 {
         note("IDirect3DDevice3::GetLightState");
-        out_ptr(ctx, lpdwLightState, 0);
+        // A type outside MATERIAL..=COLORVERTEX, or no out pointer: DDERR_INVALIDPARAMS.
+        if !(1..=8).contains(&dwLightStateType) || lpdwLightState == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let v = match dwLightStateType {
+            1 => lock().light_material,
+            3 => 2, // D3DCOLOR_RGB: the only colour model
+            t => {
+                let rs = light_state_render_state(t).unwrap_or(0);
+                d3d9::lock().render_states.get(rs).copied().unwrap_or(0)
+            }
+        };
+        out_ptr(ctx, lpdwLightState, v);
         DD_OK
     }
 
@@ -1115,23 +1149,45 @@ pub mod IDirect3DDevice3 {
         dwLightState: u32,
     ) -> u32 {
         note("IDirect3DDevice3::SetLightState");
-        // D3DLIGHTSTATE_AMBIENT 2, FOGMODE 4, FOGSTART 5, FOGEND 6, FOGDENSITY 7,
-        // COLORVERTEX 8 onto d3d9's render states (Wine's d3d_device3_SetLightState).
-        let rs = match dwLightStateType {
-            2 => Some(139),
-            4 => Some(140),
-            5 => Some(36),
-            6 => Some(37),
-            7 => Some(38),
-            8 => Some(141),
-            _ => None,
-        };
-        // (The render-state table is filled when the device is set up; before that there is
-        // nothing to record into.)
-        if let Some(rs) = rs
-            && let Some(v) = d3d9::lock().render_states.get_mut(rs)
-        {
-            *v = dwLightState;
+        match dwLightStateType {
+            // MATERIAL: a handle CreateMaterial made (GetHandle's), or 0.
+            1 => {
+                let mut st = lock();
+                let m = match dwLightState {
+                    0 => None,
+                    h => match st.materials.get(&h) {
+                        Some(m) => Some(*m),
+                        None => return DDERR_INVALIDPARAMS,
+                    },
+                };
+                st.light_material = dwLightState;
+                drop(st);
+                // Wine: dlls/ddraw/material.c material_activate: the material's diffuse,
+                // ambient, specular, emissive and power become the device's material
+                // (D3DMATERIAL's dwords 1..=17, D3DMATERIAL9's order).
+                if let Some(m) = m {
+                    let mut d = d3d9::lock();
+                    for (dst, v) in d.material.iter_mut().zip(m.iter().skip(1).take(17)) {
+                        *dst = f32::from_bits(*v);
+                    }
+                }
+            }
+            // COLORMODEL: D3DCOLOR_MONO (1, an ERR in Wine) and D3DCOLOR_RGB (2) change nothing.
+            3 => {
+                if !(1..=2).contains(&dwLightState) {
+                    return DDERR_INVALIDPARAMS;
+                }
+            }
+            t => {
+                let Some(rs) = light_state_render_state(t) else {
+                    return DDERR_INVALIDPARAMS;
+                };
+                // (The render-state table is filled when the device is set up; before that
+                // there is nothing to record into.)
+                if let Some(v) = d3d9::lock().render_states.get_mut(rs) {
+                    *v = dwLightState;
+                }
+            }
         }
         DD_OK
     }
@@ -1149,6 +1205,10 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn GetTransform(ctx: &mut Context, _this: u32, state: u32, matrix: u32) -> u32 {
         note("IDirect3DDevice3::GetTransform");
+        // Wine: dlls/ddraw/device.c d3d_device3_GetTransform: no matrix is DDERR_INVALIDPARAMS.
+        if matrix == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
         let m = d3d9::lock()
             .transforms
             .get(&transform_state(state))
@@ -1231,6 +1291,8 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn SetClipStatus(_ctx: &mut Context, _this: u32, _clip_status: u32) -> u32 {
         note("IDirect3DDevice3::SetClipStatus");
+        // Wine: dlls/ddraw/device.c d3d_device7_SetClipStatus: a FIXME stub returning D3D_OK.
+        crate::faked::faked!("d3d6", "SetClipStatus: ignored (as Wine)");
         DD_OK
     }
 
@@ -1238,7 +1300,30 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn GetClipStatus(ctx: &mut Context, _this: u32, clip_status: u32) -> u32 {
         note("IDirect3DDevice3::GetClipStatus");
-        ctx.memory[clip_status..][..24].fill(0);
+        // Wine: dlls/ddraw/device.c d3d_device7_GetClipStatus (a stub there too): the
+        // viewport's extents, z 0, dwFlags D3DCLIPSTATUS_EXTENTS2, dwStatus 0.
+        crate::faked::faked!(
+            "d3d6",
+            "GetClipStatus: the viewport's extents, not the clip status of what was drawn (as Wine)"
+        );
+        let (x, y, w, h) = clip_status_viewport();
+        let v: [u32; 8] = [
+            2, // D3DCLIPSTATUS_EXTENTS2
+            0,
+            (x as f32).to_bits(),
+            (x as f32 + w as f32).to_bits(),
+            (y as f32).to_bits(),
+            (y as f32 + h as f32).to_bits(),
+            0f32.to_bits(),
+            0f32.to_bits(),
+        ];
+        if !crate::guest::write_bytes(
+            &mut ctx.memory,
+            clip_status,
+            &v.iter().flat_map(|d| d.to_le_bytes()).collect::<Vec<u8>>(),
+        ) {
+            crate::guest::bad_pointer("IDirect3DDevice3::GetClipStatus", clip_status);
+        }
         DD_OK
     }
 
