@@ -134,6 +134,9 @@ fn chain_frees_its_objects_after_a_flip() {
             assert_eq!(IDirectDrawSurface4::Flip(ctx, front, 0, 0), DD_OK);
             let objs = [front, back].map(|s| surf(s).map_or(0, |x| x.obj));
             assert_eq!(objs, [back, front], "the flip swapped the objects");
+            // The device holds a reference on its render target (Wine: d3d_device_init,
+            // d3d_device_set_render_target): its last Release drops it, as here.
+            set_device_target(ctx, 0);
             assert_eq!(surface_release(ctx, front), 0);
             assert!(surf(front).is_none() && surf(back).is_none());
             let d = d3d9::lock();

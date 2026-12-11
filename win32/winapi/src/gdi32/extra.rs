@@ -23,13 +23,44 @@ pub fn CreatePatternBrush(_ctx: &mut Context, _hbm: HBITMAP) -> HGDIOBJ {
         .add(Object::Brush(Brush(COLORREF::from_rgb(0x80, 0x80, 0x80))))
 }
 
-fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
-    let pixels = kernel32::lock()
+/// A w x h bitmap of 32-bit pixels on the process heap; NULL when its size overflows
+/// (ERROR_INVALID_PARAMETER) or the heap can't hold it (ERROR_NOT_ENOUGH_MEMORY). Wine:
+/// dlls/win32u/bitmap.c NtGdiCreateBitmap's stride * height overflow check and calloc failure
+/// (issue 1005: w * h * 4 wrapped in 32 bits, a 4-byte block for a huge bitmap).
+pub(crate) fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
+    let size = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|n| n.checked_mul(4))
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n < 0x8000_0000);
+    let Some(size) = size else {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    };
+    let Some(pixels) = kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, (w * h * 4).max(4));
-    gdi32::lock()
+        .try_alloc(&mut ctx.memory, size.max(4))
+    else {
+        kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return HBITMAP::null();
+    };
+    // A new bitmap is black (Wine: dlls/win32u/bitmap.c NtGdiCreateBitmap callocs its bits):
+    // the block may be a deleted bitmap's, picture and all.
+    if !crate::guest::fill(
+        &mut ctx.memory,
+        pixels,
+        usize::try_from(size.max(4)).unwrap_or(usize::MAX),
+        0,
+    ) {
+        kernel32::lock().process_heap.free(&mut ctx.memory, pixels);
+        kernel32::set_last_error(8);
+        return HBITMAP::null();
+    }
+    let h = gdi32::lock()
         .new_bitmap_handle(Bitmap::new_simple(w, h, pixels))
-        .0
+        .0;
+    gdi32::note_heap_pixels(h, pixels); // (freed by DeleteObject: issue 1007)
+    h
 }
 
 /// Device bitmaps, kept as 32-bit RGBA whatever their depth. Initial bits of a 24- or 32-bit
@@ -45,7 +76,17 @@ pub fn CreateBitmap(
     nBitCount: u32,
     lpBits: u32,
 ) -> HBITMAP {
-    let (w, h) = (nWidth.max(1) as u32, nHeight.max(1) as u32);
+    // Wine: dlls/gdi32/objects.c CreateBitmap: a 0 width or height is the default 1x1 bitmap;
+    // dlls/win32u/bitmap.c NtGdiCreateBitmap: past 0x7ffffff is ERROR_INVALID_PARAMETER, a
+    // negative size is taken as its magnitude. (gdi32 tests bitmap.c test_bitmap.)
+    if nWidth == 0 || nHeight == 0 {
+        return gdi32::default_bitmap();
+    }
+    if nWidth > 0x7ff_ffff || nHeight > 0x7ff_ffff {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    }
+    let (w, h) = (nWidth.unsigned_abs(), nHeight.unsigned_abs());
     let hbm = new_bitmap(ctx, w, h);
     if lpBits != 0 {
         let dst = match gdi32::lock().objects.get(hbm) {
@@ -174,7 +215,11 @@ pub fn CreateDIBSection(
         }
     }
     if usage != 0 {
-        log::warn!("CreateDIBSection: palette usage {usage}");
+        // (Issue 1015: logged only as a warning.)
+        crate::faked::faked!(
+            "gdi32",
+            "CreateDIBSection(DIB_PAL_COLORS): the color table's WORD indices read as RGBQUADs"
+        );
     }
     let Some((mut bitmap, _)) = ctx
         .memory
@@ -227,16 +272,79 @@ pub fn CreateDIBSection(
     gdi32::lock().new_bitmap_handle(bitmap).0
 }
 
+/// Whether a ternary raster operation reads the source. Wine: dlls/win32u/bitblt.c
+/// rop_uses_src.
+pub(crate) fn rop_uses_src(rop: u32) -> bool {
+    rop.wrapping_shr(2) & 0x33_0000 != rop & 0x33_0000
+}
+
+/// PatBlt. Wine: dlls/win32u/bitblt.c NtGdiPatBlt: a rop that reads the source is FALSE, an
+/// unknown DC FALSE; the rectangle (a negative width or height extends left or up) is clipped
+/// to the bitmap. BLACKNESS, WHITENESS and DSTINVERT are drawn into a 32-bit bitmap
+/// (device units: the mapping mode isn't applied); the rops that use the brush, and other
+/// bitmaps, draw nothing (faked: DCs have no brush here). Issues 1000 and 1015.
 #[win32_derive::dllexport]
-pub fn PatBlt(
-    _ctx: &mut Context,
-    _hdc: HDC,
-    _x: i32,
-    _y: i32,
-    _w: i32,
-    _h: i32,
-    _rop: u32,
-) -> bool {
+pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool {
+    // (The ternary rop's index, NOMIRRORBITMAP and the operation codes aside: Wine's
+    // `(rop >> 16) & 0xff` after `rop & ~NOMIRRORBITMAP`.)
+    const BLACKNESS: u32 = 0x00;
+    const WHITENESS: u32 = 0xff;
+    const DSTINVERT: u32 = 0x55;
+    if rop_uses_src(rop) {
+        return false;
+    }
+    let Some(bmp) = gdi32::lock().dcs.get(hdc).map(|dc| dc.bitmap.1.clone()) else {
+        return false;
+    };
+    let rop = rop.wrapping_shr(16) & 0xff;
+    let simple32 = bmp.bit_count == 32 && bmp.palette.is_empty();
+    if !matches!(rop, BLACKNESS | WHITENESS | DSTINVERT) || !simple32 {
+        crate::faked::faked!(
+            "gdi32",
+            "PatBlt with the brush, or into a bitmap that isn't 32-bit: nothing drawn"
+        );
+        return true;
+    }
+    // The rectangle, normalised and clipped to the bitmap.
+    let (x0, x1) = (i64::from(x), i64::from(x).saturating_add(i64::from(w)));
+    let (y0, y1) = (i64::from(y), i64::from(y).saturating_add(i64::from(h)));
+    let (bw, bh) = (i64::from(bmp.width), i64::from(bmp.height));
+    let (left, right) = (x0.min(x1).max(0).min(bw), x0.max(x1).max(0).min(bw));
+    let (top, bottom) = (y0.min(y1).max(0).min(bh), y0.max(y1).max(0).min(bh));
+    let stride = usize::try_from(bmp.stride()).unwrap_or(0);
+    let Some(pixels) = crate::guest::bytes_mut(&mut ctx.memory, bmp.pixels, bmp.pixels_len())
+    else {
+        return true;
+    };
+    // A DIB section's whole 32-bit value is set or inverted (B, G, R, X); a host surface's
+    // R, G, B with its alpha kept opaque.
+    let all4 = bmp.bgrx;
+    for row in top..bottom {
+        // (A bottom-up DIB's first row in memory is its last on screen.)
+        let row = if bmp.is_bottom_up {
+            bh.saturating_sub(row).saturating_sub(1)
+        } else {
+            row
+        };
+        let at = usize::try_from(row).unwrap_or(0).saturating_mul(stride);
+        let (l, r) = (
+            usize::try_from(left).unwrap_or(0).saturating_mul(4),
+            usize::try_from(right).unwrap_or(0).saturating_mul(4),
+        );
+        let Some(line) = pixels.get_mut(at.saturating_add(l)..at.saturating_add(r)) else {
+            continue;
+        };
+        for px in line.chunks_exact_mut(4) {
+            for (i, b) in px.iter_mut().enumerate() {
+                *b = match (i == 3 && !all4, rop) {
+                    (true, _) => 0xff,
+                    (false, BLACKNESS) => 0,
+                    (false, WHITENESS) => 0xff,
+                    _ => !*b,
+                };
+            }
+        }
+    }
     true
 }
 

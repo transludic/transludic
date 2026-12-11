@@ -309,27 +309,6 @@ pub fn _waccess(ctx: &mut Context, path: u32, mode: i32) -> i32 {
     access(ctx, true, path, mode)
 }
 
-/// Run a host file-system operation on the path at `path`: 0, or -1 with errno.
-fn fs_op(
-    ctx: &mut Context,
-    wide: bool,
-    path: u32,
-    op: fn(&std::path::Path) -> std::io::Result<()>,
-) -> i32 {
-    if path == 0 {
-        set_oserr(ctx, 2);
-        return -1;
-    }
-    let p = kernel32::resolve_path(&path_of(ctx, path, wide));
-    match op(&p) {
-        Ok(()) => 0,
-        Err(e) => {
-            set_ioerr(ctx, &e);
-            -1
-        }
-    }
-}
-
 /// _tempnam: a unique file name in a malloc'd block, NULL when none can be made. The directory,
 /// as Microsoft documents it: TMP when that names a directory; else `dir` when that does; else,
 /// when `dir` is NULL, the current directory; and NULL when neither TMP nor `dir` exists.
@@ -400,32 +379,52 @@ pub fn _tempnam(ctx: &mut Context, dir: u32, prefix: u32) -> u32 {
 // directory is ERROR_ACCESS_DENIED: EACCES).
 #[win32_derive::dllexport(cdecl)]
 pub fn _unlink(ctx: &mut Context, path: u32) -> i32 {
-    fs_op(ctx, false, path, |p| {
-        if host::fs::is_dir(p) {
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-        } else {
-            kernel32::delete_file(p)
+    unlink(ctx, false, path)
+}
+
+/// _unlink/_wunlink: through kernel32's DeleteFile (`delete_file`), a directory EACCES.
+fn unlink(ctx: &mut Context, wide: bool, path: u32) -> i32 {
+    if path == 0 {
+        set_oserr(ctx, 2);
+        return -1;
+    }
+    let name = path_of(ctx, path, wide);
+    let r = if host::fs::is_dir(&kernel32::resolve_path(&name)) {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    } else {
+        kernel32::delete_file(&name).map(|_| ())
+    };
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            set_ioerr(ctx, &e);
+            -1
         }
-    })
+    }
 }
 
 // Wine: dlls/msvcrt/file.c _wunlink
 #[win32_derive::dllexport(cdecl)]
 pub fn _wunlink(ctx: &mut Context, path: u32) -> i32 {
-    fs_op(ctx, true, path, |p| {
-        if host::fs::is_dir(p) {
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-        } else {
-            kernel32::delete_file(p)
-        }
-    })
+    unlink(ctx, true, path)
 }
 
 /// Removes an empty directory.
 // Wine: dlls/msvcrt/dir.c _rmdir/_wrmdir: RemoveDirectoryW, else msvcrt_set_errno(GetLastError()).
 #[win32_derive::dllexport(cdecl)]
 pub fn _rmdir(ctx: &mut Context, path: u32) -> i32 {
-    fs_op(ctx, false, path, host::fs::remove_dir)
+    if path == 0 {
+        set_oserr(ctx, 2);
+        return -1;
+    }
+    // Through kernel32's RemoveDirectory (THESEUS_OVERLAY's directories are whited out).
+    match kernel32::remove_dir_guest(&path_of(ctx, path, false)) {
+        Ok(_) => 0,
+        Err(e) => {
+            set_ioerr(ctx, &e);
+            -1
+        }
+    }
 }
 
 /// Changes the current directory.
@@ -445,7 +444,7 @@ pub fn _chdir(ctx: &mut Context, path: u32) -> i32 {
     }
     // Through kernel32 (its CURRENT_DIR), so GetCurrentDirectory, _getcwd and relative paths
     // see the change (Wine: msvcrt _chdir calls SetCurrentDirectoryW).
-    match kernel32::change_dir(&p) {
+    match kernel32::set_current_dir(&name) {
         Ok(()) => 0,
         Err(e) => {
             set_ioerr(ctx, &e);

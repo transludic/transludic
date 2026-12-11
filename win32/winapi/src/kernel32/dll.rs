@@ -33,6 +33,11 @@ pub trait DLLs: Send {
         None
     }
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32;
+    /// The module whose export is at `addr` (GetModuleHandleEx(FROM_ADDRESS) of a builtin
+    /// function's address), if known.
+    fn module_of_address(&self, _addr: u32) -> Option<HMODULE> {
+        None
+    }
 }
 
 /// Default implementation of DLLs.
@@ -97,6 +102,11 @@ impl DLLs for Exports {
     fn module_name(&self, hmodule: HMODULE) -> Option<String> {
         let index = hmodule.checked_sub(MODULE_HANDLE_BASE)?;
         self.modules.get(usize::try_from(index).ok()?).cloned()
+    }
+
+    fn module_of_address(&self, addr: u32) -> Option<HMODULE> {
+        let (dll, _, _) = self.functions.iter().find(|(_, _, a)| *a == addr)?;
+        self.module_handle(dll)
     }
 
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32 {

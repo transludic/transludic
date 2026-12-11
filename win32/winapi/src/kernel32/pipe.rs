@@ -102,10 +102,30 @@ pub fn CreatePipe(
 /// ReadFile on a pipe end: Some(result) when `h` is one.
 // provenance: wine-informed dlls/ntdll/unix/file.c NtReadFile (pipes: server/named_pipe.c)
 pub(crate) fn pipe_read(ctx: &mut Context, h: HANDLE, buf: u32, n: u32, read: u32) -> Option<bool> {
+    let bytes = match pipe_read_bytes(h, n)? {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            super::set_last_error(e);
+            return Some(false);
+        }
+    };
+    if !crate::guest::write_bytes(&mut ctx.memory, buf, &bytes) {
+        crate::guest::bad_pointer("ReadFile", buf);
+        return Some(false);
+    }
+    if read != 0 {
+        ctx.memory.write::<u32>(read, bytes.len() as u32);
+    }
+    Some(true)
+}
+
+/// Up to `n` bytes from a pipe's read end, waiting while it's empty and a writer is open: None
+/// when `h` isn't a pipe end, Err(ERROR_ACCESS_DENIED) for a write end, Err(ERROR_BROKEN_PIPE)
+/// when it's empty with every write end closed. ReadFile's body, for the C runtime's _read.
+pub(crate) fn pipe_read_bytes(h: HANDLE, n: u32) -> Option<Result<Vec<u8>, u32>> {
     let (pipe, write) = end(h)?;
     if write {
-        super::set_last_error(ERROR_ACCESS_DENIED);
-        return Some(false);
+        return Some(Err(ERROR_ACCESS_DENIED));
     }
     let got = crate::gil::wait_until(
         None,
@@ -130,18 +150,7 @@ pub(crate) fn pipe_read(ctx: &mut Context, h: HANDLE, buf: u32, n: u32, read: u3
         || None,
     )
     .flatten();
-    let Some(bytes) = got else {
-        super::set_last_error(ERROR_BROKEN_PIPE);
-        return Some(false);
-    };
-    if !crate::guest::write_bytes(&mut ctx.memory, buf, &bytes) {
-        crate::guest::bad_pointer("ReadFile", buf);
-        return Some(false);
-    }
-    if read != 0 {
-        ctx.memory.write::<u32>(read, bytes.len() as u32);
-    }
-    Some(true)
+    Some(got.ok_or(ERROR_BROKEN_PIPE))
 }
 
 /// WriteFile on a pipe end: Some(result) when `h` is one.
@@ -166,20 +175,38 @@ pub(crate) fn pipe_write(
         crate::guest::bad_pointer("WriteFile", buf);
         return Some(false);
     };
-    {
-        let mut b = guard(&pipe);
-        if b.readers == 0 {
-            drop(b);
-            super::set_last_error(ERROR_NO_DATA);
-            return Some(false);
-        }
-        b.data.extend(bytes);
+    if let Err(e) = write_to(&pipe, &bytes) {
+        super::set_last_error(e);
+        return Some(false);
     }
-    crate::gil::signal();
     if written != 0 {
         ctx.memory.write::<u32>(written, n);
     }
     Some(true)
+}
+
+/// Append to a pipe's buffer: Err(ERROR_NO_DATA) once every read end is closed.
+fn write_to(pipe: &Arc<Mutex<PipeBuf>>, bytes: &[u8]) -> Result<(), u32> {
+    {
+        let mut b = guard(pipe);
+        if b.readers == 0 {
+            return Err(ERROR_NO_DATA);
+        }
+        b.data.extend(bytes);
+    }
+    crate::gil::signal();
+    Ok(())
+}
+
+/// `bytes` into a pipe's write end: None when `h` isn't a pipe end, Err(ERROR_ACCESS_DENIED)
+/// for a read end, Err(ERROR_NO_DATA) once every read end is closed. WriteFile's body, for the
+/// C runtime's _write.
+pub(crate) fn pipe_write_bytes(h: HANDLE, bytes: &[u8]) -> Option<Result<(), u32>> {
+    let (pipe, write) = end(h)?;
+    if !write {
+        return Some(Err(ERROR_ACCESS_DENIED));
+    }
+    Some(write_to(&pipe, bytes))
 }
 
 /// PeekNamedPipe: copy what's buffered without taking it; the totals where asked. An anonymous

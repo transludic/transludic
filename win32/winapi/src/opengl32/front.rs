@@ -118,6 +118,8 @@ pub struct Gl {
     unpack_align: u32,
     /// The state the program reads back (glIsEnabled, glGet*), as it last set it.
     shadow: Shadow,
+    /// GL 1.1 state the front keeps for queries or does on the CPU (legacy.rs).
+    legacy: Box<super::legacy::Legacy>,
 }
 
 /// GL 1.x state kept for reads (the page's WebGL state can't be read without a round trip),
@@ -438,6 +440,8 @@ pub struct CtxState {
     pack_align: u32,
     unpack_align: u32,
     shadow: Shadow,
+    /// GL 1.1 state the front keeps for queries or does on the CPU (legacy.rs).
+    legacy: Box<super::legacy::Legacy>,
 }
 
 impl Default for CtxState {
@@ -472,6 +476,7 @@ impl Default for CtxState {
             pack_align: 4,
             unpack_align: 4,
             shadow: Shadow::default(),
+            legacy: Box::default(),
         }
     }
 }
@@ -526,6 +531,7 @@ impl Gl {
             pack_align,
             unpack_align,
             shadow,
+            legacy,
         } = CtxState::default();
         Gl {
             r,
@@ -563,6 +569,7 @@ impl Gl {
             pack_align,
             unpack_align,
             shadow,
+            legacy,
         }
     }
 
@@ -599,6 +606,7 @@ impl Gl {
         std::mem::swap(&mut self.pack_align, &mut c.pack_align);
         std::mem::swap(&mut self.unpack_align, &mut c.unpack_align);
         std::mem::swap(&mut self.shadow, &mut c.shadow);
+        std::mem::swap(&mut self.legacy, &mut c.legacy);
         self.apply_gles();
     }
 
@@ -612,6 +620,11 @@ impl Gl {
 
     pub fn flush(&mut self) {
         if self.pending.is_empty() {
+            return;
+        }
+        if !self.legacy.rasterizes() {
+            // GL_SELECT / GL_FEEDBACK: no fragments (GL 1.1 5.2, 5.3).
+            self.pending.clear();
             return;
         }
         let mut mvp = self.matrices.mvp();
@@ -915,10 +928,11 @@ pub fn fog(pname: u32, v: &[f32]) {
     change(|g| match pname {
         GL_FOG_MODE => match x as u32 {
             m @ (0x2601 | 0x0800 | 0x0801) => g.fog.mode = m,
-            m => log::warn!("glFog(GL_FOG_MODE, {m:#x}): GL_INVALID_ENUM, ignored"),
+            _ => list::error(list::GL_INVALID_ENUM),
         },
         // A negative density is GL_INVALID_VALUE (Mesa leaves the state).
         GL_FOG_DENSITY if x >= 0. => g.fog.density = x,
+        GL_FOG_DENSITY => list::error(list::GL_INVALID_VALUE),
         GL_FOG_START => g.fog.start = x,
         GL_FOG_END => g.fog.end = x,
         GL_FOG_COLOR => {
@@ -931,7 +945,8 @@ pub fn fog(pname: u32, v: &[f32]) {
             "opengl32",
             "glFog GL_FOG_INDEX / GL_FOG_COORDINATE source ignored: fog from fragment depth"
         ),
-        _ => log::warn!("glFog({pname:#x}): ignored"),
+        // Mesa: main/fog.c _mesa_Fogfv, an unknown name.
+        _ => list::error(list::GL_INVALID_ENUM),
     });
 }
 
@@ -959,8 +974,48 @@ pub fn alignment(pack: bool) -> u32 {
 /// frames at the new size.
 fn follow_window_size() {
     if let Some((w, h)) = crate::user32::host_window_size() {
-        GL.with_borrow_mut(|g| g.as_mut().map(|g| g.r.resize(w, h)));
+        resize(w, h);
     }
+}
+
+/// Draw at a new window size. The viewport and scissor box are the program's, in its pixels:
+/// a window's resize leaves them as they were (GL sets them to the window's size only when a
+/// context is first made current: Mesa main/context.c _mesa_make_current, FirstTimeCurrent),
+/// so the GLES ones are set again at the new scale (issue 0876: they kept the old one until
+/// the program set them again). The core profile sets its own after each present
+/// (opengl32_core after_present), and the compatibility front isn't drawn by this one.
+// Mesa: mesa/main/context.c _mesa_make_current
+pub fn resize(w: u32, h: u32) {
+    let ours = !crate::gl::active() && !crate::opengl32_core::active();
+    with(|g| {
+        let window = [0, 0, g.r.width as i32, g.r.height as i32];
+        if !g.r.resize(w, h) || !ours {
+            return;
+        }
+        let [x, y, w, h] = *g.viewport.get_or_insert(window);
+        g.r.viewport(x, y, w, h);
+        let [x, y, w, h] = *g.shadow.scissor.get_or_insert(window);
+        g.r.scissor(x, y, w, h);
+    });
+}
+
+/// wglMakeCurrent of the core profile (opengl32_core), which draws through the same GLES
+/// context: what this context has pending is drawn first, in order and with its state.
+pub fn lend_to_core() {
+    with(|g| {
+        g.flush();
+        g.r.lend();
+    });
+}
+
+/// wglMakeCurrent of a GL 1.x context: if the core profile drew since `lend_to_core`, set the
+/// GLES bindings and the state the front mirrors again (issue 0874).
+pub fn reclaim_from_core() {
+    with(|g| {
+        if g.r.reclaim() {
+            g.apply_gles();
+        }
+    });
 }
 
 // ---- Entry points.
@@ -1435,6 +1490,13 @@ fn set_cap(cap: u32, on: bool) {
             }
             g.r.set_cap(c, on)
         }
+        // Evaluator maps and GL_AUTO_NORMAL: evaluated on the CPU (legacy.rs).
+        c if super::legacy::EVAL_CAPS.iter().any(|r| r.contains(&c)) => {
+            g.shadow.caps.retain(|&x| x != c);
+            if on {
+                g.shadow.caps.push(c);
+            }
+        }
         c if UNDRAWN_CAPS.iter().any(|r| r.contains(&c)) => {
             // Kept for glIsEnabled; drawing ignores it: registered, never silent.
             g.shadow.caps.retain(|&x| x != c);
@@ -1442,7 +1504,7 @@ fn set_cap(cap: u32, on: bool) {
                 g.shadow.caps.push(c);
                 crate::faked::faked!(
                     "opengl32",
-                    "glEnable of a GL 1.x capability the GL 1.x front doesn't draw (lighting, clip planes, texgen, stipple, smoothing, logic op, evaluators, 1D textures): kept for glIsEnabled only"
+                    "glEnable of a GL 1.x capability the GL 1.x front doesn't draw (lighting, clip planes, texgen, stipple, smoothing, logic op, 1D textures): kept for glIsEnabled only"
                 );
             }
         }
@@ -1453,9 +1515,9 @@ fn set_cap(cap: u32, on: bool) {
 
 /// GL 1.1 capabilities (glEnable's table, GL 1.1 spec 6.2) the GL 1.x front keeps but doesn't
 /// draw: point/line/polygon smoothing and stipple, lighting and its lights, color material,
-/// normalize, clip planes, texture generation, logic ops, evaluator maps and auto normals,
-/// 1D textures, point and line polygon offset.
-const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 16] = [
+/// normalize, clip planes, texture generation, logic ops, 1D textures, point and line polygon
+/// offset. (Evaluator maps and auto normals are legacy.rs's EVAL_CAPS.)
+const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 13] = [
     0x0b10..=0x0b10, // GL_POINT_SMOOTH
     0x0b20..=0x0b20, // GL_LINE_SMOOTH
     0x0b24..=0x0b24, // GL_LINE_STIPPLE
@@ -1465,9 +1527,6 @@ const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 16] = [
     0x0ba1..=0x0ba1, // GL_NORMALIZE
     0x0bf1..=0x0bf2, // GL_INDEX_LOGIC_OP, GL_COLOR_LOGIC_OP
     0x0c60..=0x0c63, // GL_TEXTURE_GEN_S..Q
-    0x0d80..=0x0d80, // GL_AUTO_NORMAL
-    0x0d90..=0x0d98, // GL_MAP1_*
-    0x0db0..=0x0db8, // GL_MAP2_*
     0x0de0..=0x0de0, // GL_TEXTURE_1D
     0x2a01..=0x2a02, // GL_POLYGON_OFFSET_POINT, GL_POLYGON_OFFSET_LINE
     0x3000..=0x3005, // GL_CLIP_PLANE0..5
@@ -1576,7 +1635,7 @@ pub fn get_is_normalized(pname: u32) -> bool {
     // GL_COLOR_CLEAR_VALUE, GL_DEPTH_CLEAR_VALUE, GL_ALPHA_TEST_REF (Mesa: TYPE_FLOATN)
     matches!(
         pname,
-        0x0b00 | 0x0b02 | 0x0b04 | 0x0b70 | 0x0c22 | 0x0b73 | 0x0bc2
+        0x0b00 | 0x0b02 | 0x0b04 | 0x0b70 | 0x0c22 | 0x0b73 | 0x0bc2 | 0x0b80 | 0x0b66
     )
 }
 
@@ -1678,6 +1737,8 @@ const MAX_ATTRIB_STACK_DEPTH: usize = 16;
 /// attribute column of tables 6.5-6.27).
 #[derive(Clone)]
 struct Saved {
+    /// legacy.rs's state, its groups put back by Legacy::restore_groups.
+    legacy: Box<super::legacy::Legacy>,
     fog: Fog,
     texturing: bool,
     bound: u32,
@@ -1739,6 +1800,7 @@ fn cap_group(cap: u32) -> u32 {
 impl Gl {
     fn save(&self) -> Saved {
         Saved {
+            legacy: self.legacy.clone(),
             fog: self.fog,
             texturing: self.texturing,
             bound: self.bound,
@@ -1768,6 +1830,7 @@ impl Gl {
         use bits::*;
         let all = mask == !0;
         let on = |b: u32| all || mask & b != 0;
+        self.legacy.restore_groups(mask, &s.legacy);
         let d = &mut self.shadow;
         if on(CURRENT) {
             (self.color, self.tc, self.normal, self.index, self.edge) =
@@ -1991,6 +2054,9 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
     if let Some(v) = super::lighting::query(pname) {
         return Some(v);
     }
+    if let Some(v) = super::legacy::legacy_query(pname) {
+        return Some(v);
+    }
     let b = |x: bool| if x { 1. } else { 0. };
     let f = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
     GL.with_borrow_mut(|g| {
@@ -2067,6 +2133,13 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
             0x0b91 => vec![s.clear_stencil as f64],         // GL_STENCIL_CLEAR_VALUE
             0x0b46 => vec![s.front_face as f64],            // GL_FRONT_FACE
             0x0b21 => vec![s.line_width as f64],            // GL_LINE_WIDTH
+            // Fog (table 6.8): GL_FOG_INDEX (color index mode only) is 0.
+            0x0b61 => vec![0.],
+            0x0b62 => vec![g.fog.density as f64], // GL_FOG_DENSITY
+            0x0b63 => vec![g.fog.start as f64],   // GL_FOG_START
+            0x0b64 => vec![g.fog.end as f64],     // GL_FOG_END
+            0x0b65 => vec![g.fog.mode as f64],    // GL_FOG_MODE
+            0x0b66 => f(&g.fog.color),            // GL_FOG_COLOR
             // GL_PERSPECTIVE_CORRECTION_HINT .. GL_FOG_HINT
             t @ 0x0c50..=0x0c54 => {
                 let mode = s
@@ -2144,6 +2217,62 @@ pub fn apply_snapshot(mask: u32, s: Snapshot) {
 /// The current context's lighting state (lighting.rs).
 pub fn lighting<R: Default>(f: impl FnOnce(&mut super::lighting::Lighting) -> R) -> R {
     with(|g| f(&mut g.shadow.lighting))
+}
+
+/// Draw what's batched (glRenderMode, legacy.rs: before the mode changes).
+pub fn flush_batch() {
+    change(|g| g.flush());
+}
+
+/// The current context's legacy.rs state.
+pub fn legacy<R: Default>(f: impl FnOnce(&mut super::legacy::Legacy) -> R) -> R {
+    with(|g| f(&mut g.legacy))
+}
+
+/// glPixelStorei's GL_UNPACK_ALIGNMENT and GL_PACK_ALIGNMENT.
+pub fn aligns() -> (u32, u32) {
+    with(|g| (g.unpack_align, g.pack_align))
+}
+
+/// An evaluator's glBegin and glEnd (glEvalMesh, legacy.rs): as glBegin/glEnd, never compiled
+/// into a list (the glEvalMesh is). False when a glBegin is already open.
+pub fn eval_begin(mode: u32) -> bool {
+    if !list::begin(true) {
+        return false;
+    }
+    with(|g| g.immediate = Some((mode, Vec::new())));
+    true
+}
+
+pub fn eval_end() {
+    if list::begin(false) {
+        with(|g| {
+            if let Some((mode, vs)) = g.immediate.take() {
+                g.add(mode, &vs);
+            }
+        });
+    }
+}
+
+/// A vertex an evaluator made (glEvalCoord, GL 1.1 spec 5.1): the attributes it evaluated
+/// stand in for the current ones for this vertex only; the current ones keep their values
+/// (Mesa: vbo/vbo_exec_eval.c vbo_exec_EvalCoord1f restores them). Never compiled into a list.
+pub fn eval_vertex(
+    pos: [f32; 4],
+    color: Option<[f32; 4]>,
+    tc: Option<[f32; 4]>,
+    normal: Option<[f32; 3]>,
+    index: Option<f32>,
+) {
+    with(|g| {
+        let saved = (g.color, g.tc, g.normal, g.index);
+        g.color = color.unwrap_or(g.color);
+        g.tc = tc.unwrap_or(g.tc);
+        g.normal = normal.unwrap_or(g.normal);
+        g.index = index.unwrap_or(g.index);
+        g.vertex(pos[0], pos[1], pos[2], pos[3]);
+        (g.color, g.tc, g.normal, g.index) = saved;
+    })
 }
 
 /// The current modelview matrix (column-major).
@@ -2441,6 +2570,7 @@ const GL_PROXY_TEXTURE_1D: u32 = 0x8063;
 const GL_TEXTURE_1D: u32 = 0x0de0;
 /// glGetIntegerv(GL_MAX_TEXTURE_SIZE) (mod.rs), and its number of mipmap levels.
 const MAX_TEXTURE_SIZE: i32 = 2048;
+const GL_RGBA: u32 = 0x1908;
 const MAX_LEVELS: i32 = 12;
 
 /// A texture image as glTexImage2D specified it (GL 1.1 spec 3.8.1, table 6.15): width and
@@ -2640,6 +2770,139 @@ pub fn glTexSubImage2D(
     }
 
     upload(ctx, level, Some((x, y)), w, h, format, ty, pixels);
+}
+
+/// glCopyTexImage2D on the GL 1.x front (GL 1.1 spec 3.8.2): the framebuffer's rectangle at
+/// (x, y) becomes the bound texture's image at `level`, as glTexImage2D would define it. A
+/// target other than GL_TEXTURE_2D is GL_INVALID_ENUM; a bad level, internal format, border or
+/// size GL_INVALID_VALUE (Mesa: main/teximage.c copytexture_error_check). Compiled into lists.
+pub(super) fn copy_tex_image_2d(
+    target: u32,
+    level: i32,
+    internal: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    border: i32,
+) {
+    if list::save(move |_| copy_tex_image_2d(target, level, internal, x, y, w, h, border)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    if target != GL_TEXTURE_2D {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    let size_ok = |n: i32| (0..=MAX_TEXTURE_SIZE.saturating_add(2)).contains(&n);
+    let Some(base) = Base::of(internal) else {
+        return list::error(list::GL_INVALID_VALUE);
+    };
+    if !(0..MAX_LEVELS).contains(&level) || !(0..=1).contains(&border) || !size_ok(w) || !size_ok(h)
+    {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    let rgba = read_framebuffer(x, y, w, h);
+    define_level(
+        level,
+        Level {
+            w,
+            h,
+            border,
+            internal,
+            base,
+        },
+    );
+    upload_bytes(level, None, w, h, GL_RGBA, 1, Some(&rgba));
+}
+
+/// glCopyTexSubImage2D on the GL 1.x front (GL 1.1 spec 3.8.2): the framebuffer's rectangle at
+/// (x, y) replaces the texels at (xoffset, yoffset) of the bound texture's image at `level`.
+/// A target other than GL_TEXTURE_2D is GL_INVALID_ENUM; an image never defined
+/// GL_INVALID_OPERATION; a negative size or a rectangle outside the image GL_INVALID_VALUE
+/// (Mesa: main/teximage.c copytexsubimage_error_check). Compiled into lists.
+pub(super) fn copy_tex_sub_image_2d(
+    target: u32,
+    level: i32,
+    xoff: i32,
+    yoff: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    if list::save(move |_| copy_tex_sub_image_2d(target, level, xoff, yoff, x, y, w, h)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    if target != GL_TEXTURE_2D {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    if !(0..MAX_LEVELS).contains(&level) {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    let Some(l) = with(|g| g.levels.get(&(g.bound, level)).copied()) else {
+        return list::error(list::GL_INVALID_OPERATION);
+    };
+    // Offsets count from the border's corner (3.8.2: -b <= xoffset, xoffset + w <= w_t - b).
+    let fits = |off: i32, n: i32, size: i32| {
+        n >= 0
+            && off >= l.border.wrapping_neg()
+            && off.saturating_add(n) <= size.saturating_sub(l.border)
+    };
+    if !fits(xoff, w, l.w) || !fits(yoff, h, l.h) {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    if w == 0 || h == 0 {
+        return;
+    }
+    let rgba = read_framebuffer(x, y, w, h);
+    let at = (xoff.saturating_add(l.border), yoff.saturating_add(l.border));
+    upload_bytes(level, Some(at), w, h, GL_RGBA, 1, Some(&rgba));
+}
+
+/// The framebuffer's w x h rectangle at (x, y) as RGBA8 rows, bottom row first (GL's order, and
+/// a texture's): the pixels outside the framebuffer, undefined in GL (3.8.2), are zero. The
+/// sizes are at most MAX_TEXTURE_SIZE + 2 (checked by the callers).
+fn read_framebuffer(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+    let (uw, uh) = (w.max(0) as usize, h.max(0) as usize);
+    let mut rgba = vec![0u8; uw.saturating_mul(uh).saturating_mul(4)];
+    with(|g| {
+        g.flush();
+        let fb = (i64::from(g.r.width), i64::from(g.r.height));
+        let Some(c) = super::pack::clip(x.into(), y.into(), w.into(), h.into(), fb) else {
+            return;
+        };
+        let (Ok(cx), Ok(cy), Ok(cw), Ok(ch)) = (
+            i32::try_from(c.x),
+            i32::try_from(c.y),
+            i32::try_from(c.w),
+            i32::try_from(c.h),
+        ) else {
+            return;
+        };
+        let row = c.w.saturating_mul(4).max(1);
+        let mut part = vec![0u8; row.saturating_mul(c.h)];
+        g.r.read_rect(cx, cy, cw, ch, &mut part);
+        for r in 0..c.h {
+            let lo = r.saturating_mul(row);
+            let Some(src) = part.get(lo..lo.saturating_add(row)) else {
+                break;
+            };
+            let at =
+                c.dy.saturating_add(r)
+                    .saturating_mul(uw)
+                    .saturating_add(c.dx)
+                    .saturating_mul(4);
+            if let Some(dst) = rgba.get_mut(at..) {
+                dst.iter_mut().zip(src).for_each(|(d, &s)| *d = s);
+            }
+        }
+    });
+    rgba
 }
 
 // Mesa: mesa/main/texparam.c _mesa_TexParameteri
@@ -3060,6 +3323,11 @@ pub fn glCullFace(_ctx: &mut Context, mode: u32) {
     if !list::outside_begin_end() {
         return;
     }
+    // GL_FRONT, GL_BACK or GL_FRONT_AND_BACK, else GL_INVALID_ENUM (Mesa: main/polygon.c
+    // _mesa_CullFace).
+    if !matches!(mode, 0x0404 | 0x0405 | 0x0408) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
     change(|g| unsafe {
         g.shadow.cull_mode = mode;
         g.r.gl.cull_face(mode)
@@ -3132,7 +3400,12 @@ pub fn glClear(_ctx: &mut Context, mask: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    change(|g| unsafe { g.r.gl.clear(mask) });
+    // Only GL_RENDER clears (Mesa: main/clear.c _mesa_Clear, RenderMode != GL_RENDER returns).
+    change(|g| {
+        if g.legacy.rasterizes() {
+            unsafe { g.r.gl.clear(mask) }
+        }
+    });
 }
 
 #[cfg(test)]

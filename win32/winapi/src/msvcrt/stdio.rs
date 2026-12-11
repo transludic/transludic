@@ -21,10 +21,12 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use runtime::Context;
 
-use super::{
-    EBADF, EILSEQ, EINVAL, ENOENT, block, errno_value, galloc, io_errno, ptr_size, set_errno, state,
-};
+use super::{EBADF, EILSEQ, EINVAL, ENOENT, block, galloc, io_errno, ptr_size, set_errno, state};
 use crate::kernel32::{self, Object};
+
+/// kernel32 errors a pipe end gives (winerror.h).
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_BROKEN_PIPE: u32 = 109;
 
 const IOB_ENTRIES: u32 = 20;
 /// FILE._flag bits.
@@ -55,6 +57,8 @@ enum Target {
     Console(u8),
     /// A kernel32 file handle.
     File(u32),
+    /// A kernel32 pipe end (CreatePipe's, given to _open_osfhandle).
+    Pipe(u32),
 }
 
 fn file_size(ctx: &Context) -> u32 {
@@ -78,6 +82,12 @@ fn set_flags(ctx: &mut Context, file: u32, f: u32) {
 fn file_fd(ctx: &Context, file: u32) -> i32 {
     ctx.memory.read::<i32>(fd_at(ctx, file))
 }
+/// Whether a FILE is open: _IOREAD, _IOWRT or _IORW set. Other bits don't count: a closed or
+/// never-opened stream keeps _IOERR from a write to it, and fclose keeps its _file (Microsoft's
+/// inuse(); Wine: dlls/msvcrt/file.c _fclose_nolock's test).
+fn in_use(ctx: &Context, file: u32) -> bool {
+    flags(ctx, file) & (IOREAD | IOWRT | IORW) != 0
+}
 
 /// The _iob array: stdin, stdout, stderr and 17 free FILEs.
 pub(super) fn iob(ctx: &mut Context) -> u32 {
@@ -98,10 +108,9 @@ pub(super) fn iob(ctx: &mut Context) -> u32 {
             let file = iob + size * i as u32;
             init_file(ctx, file, flag, i as i32);
         }
-        for i in 3..IOB_ENTRIES {
-            ctx.memory
-                .write::<i32>(iob + size * i + 3 * ptr_size(ctx) + 4, -1);
-        }
+        // The other entries stay zero, _file included (issue 0821: Microsoft's msvcrt.dll 6.00
+        // and msvcr71 7.10, run natively, and Wine 12 all show iob[3..] file=0 flag=0:
+        // tools/wineprobe/msvcrt_stdio_ms). A free entry is one with no flags (new_file).
     })
 }
 
@@ -134,11 +143,17 @@ fn ensure_std(ctx: &mut Context) {
     iob(ctx);
 }
 
-fn new_fd(target: Target, text: bool, append: bool) -> i32 {
+/// A descriptor for `target`: the lowest free one (Wine: dlls/msvcrt/file.c msvcrt_alloc_fd,
+/// fdstart), 0-2 included once closed; the standard ones are set up first.
+fn new_fd(ctx: &mut Context, target: Target, text: bool, append: bool) -> i32 {
+    ensure_std(ctx);
+    let handle = target_handle(&target);
     let mut st = state();
-    let fd = (3..)
-        .find(|&i| st.fds.get(i).is_none_or(|f| f.is_none()))
-        .unwrap();
+    let fd = st
+        .fds
+        .iter()
+        .position(|f| f.is_none())
+        .unwrap_or(st.fds.len());
     st.fds_set(
         fd as i32,
         Fd {
@@ -149,22 +164,33 @@ fn new_fd(target: Target, text: bool, append: bool) -> i32 {
             access: 3,
         },
     );
+    drop(st);
+    set_std_handle(ctx, fd as i32, handle);
     fd as i32
 }
 
-/// A free FILE: one of _iob's, else a new one.
+/// A free FILE: the first _iob entry not in use, then the extra ones, then a new one. The search
+/// starts at _iob[0] (issue 1316): fclose(stdout) then fopen gives stdout's entry back, with
+/// descriptor 1 (Microsoft's msvcrt 6.00 and msvcr71 7.10 and Wine: "fopen iob=1 fileno=1",
+/// tools/wineprobe/msvcrt_iob_controlfp).
+// Wine: dlls/msvcrt/file.c msvcrt_alloc_fp (from 0, or from 3 for _MSVCR_VER >= 140).
 fn new_file(ctx: &mut Context) -> u32 {
     let base = iob(ctx);
     let size = file_size(ctx);
-    for i in 3..IOB_ENTRIES {
+    let first = if super::version::msvcr_ver() >= 140 {
+        3
+    } else {
+        0
+    };
+    for i in first..IOB_ENTRIES {
         let f = base + size * i;
-        if flags(ctx, f) == 0 {
+        if !in_use(ctx, f) {
             return f;
         }
     }
     let extra = state().extra_files.clone();
     for f in extra {
-        if flags(ctx, f) == 0 {
+        if !in_use(ctx, f) {
             return f;
         }
     }
@@ -227,6 +253,15 @@ fn fd_write(ctx: &mut Context, fd: i32, data: &[u8]) -> Result<usize, i32> {
         .unwrap_or(Err(std::io::ErrorKind::NotFound.into()))
         .map(|()| data.len())
         .map_err(|e| io_errno(&e)),
+        // Wine: dlls/msvcrt/file.c _write (WriteFile; a read end's ERROR_ACCESS_DENIED is
+        // EBADF, and msvcrt_set_errno maps ERROR_NO_DATA, no reader left, to EINVAL).
+        Target::Pipe(h) => {
+            match kernel32::pipe::pipe_write_bytes(crate::HANDLE::from_raw(h), bytes) {
+                Some(Ok(())) => Ok(data.len()),
+                Some(Err(ERROR_ACCESS_DENIED)) | None => Err(EBADF),
+                Some(Err(_)) => Err(EINVAL),
+            }
+        }
     }
 }
 
@@ -240,12 +275,14 @@ fn fd_read(ctx: &mut Context, fd: i32, dst: u32, count: u32) -> Result<u32, i32>
     let Some((target, text, _)) = fd_info(fd) else {
         return Err(EBADF);
     };
-    let Target::File(h) = target else {
-        return Ok(0); // no console input
-    };
     if count == 0 || state().fd(fd).is_some_and(|f| f.at_eof) {
         return Ok(0);
     }
+    let h = match target {
+        Target::Pipe(h) => return pipe_read(ctx, fd, h, dst, count, text),
+        Target::File(h) => h,
+        Target::Console(_) => return Ok(0), // no console input
+    };
     let buf = &mut ctx.memory[dst..][..count as usize];
     let raw = with_file(h, |file| read_full(file, buf))
         .unwrap_or(Ok(0))
@@ -297,6 +334,49 @@ fn fd_read(ctx: &mut Context, fd: i32, dst: u32, count: u32) -> Result<u32, i32>
     Ok(kept as u32)
 }
 
+/// _read from a pipe end: what the pipe holds (waiting for a writer while it's empty), 0 once
+/// it's empty with no writer left.
+// Wine: dlls/msvcrt/file.c read (ERROR_BROKEN_PIPE is the end of the file). Text mode turns "\r\n" into "\n" and ends at Ctrl-Z.
+fn pipe_read(
+    ctx: &mut Context,
+    fd: i32,
+    h: u32,
+    dst: u32,
+    count: u32,
+    text: bool,
+) -> Result<u32, i32> {
+    let bytes = match kernel32::pipe::pipe_read_bytes(crate::HANDLE::from_raw(h), count) {
+        Some(Ok(bytes)) => bytes,
+        Some(Err(ERROR_BROKEN_PIPE)) => return Ok(0),
+        // Wine: ERROR_ACCESS_DENIED (a write end) is EBADF.
+        Some(Err(_)) | None => return Err(EBADF),
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    if text {
+        // A "\r" that ends what the pipe held stays: Wine reads one more byte to look (and
+        // keeps it in the descriptor's lookahead), which this doesn't.
+        for (i, &c) in bytes.iter().enumerate() {
+            if c == 0x1a {
+                // Wine: WX_ATEOF, so later reads give 0.
+                if let Some(f) = state().fd(fd) {
+                    f.at_eof = true;
+                }
+                break;
+            }
+            if c == b'\r' && bytes.get(i.wrapping_add(1)) == Some(&b'\n') {
+                continue;
+            }
+            out.push(c);
+        }
+    } else {
+        out = bytes;
+    }
+    if !crate::guest::write_bytes(&mut ctx.memory, dst, &out) {
+        return Err(EINVAL);
+    }
+    Ok(out.len() as u32)
+}
+
 fn read_full(file: &mut host::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
@@ -325,17 +405,48 @@ fn fd_seek(fd: i32, pos: SeekFrom) -> Result<u64, i32> {
     r.map_err(|_| EINVAL)
 }
 
-fn fd_close(fd: i32) -> bool {
-    let Some(f) = state()
-        .fds
-        .get_mut(fd.max(0) as usize)
-        .and_then(|f| f.take())
-    else {
+/// Point kernel32's standard handle for descriptor 0, 1 or 2 at `handle` (0: none).
+// Wine: dlls/msvcrt/file.c msvcrt_set_fd and msvcrt_free_fd (SetStdHandle for fd < 3).
+fn set_std_handle(ctx: &mut Context, fd: i32, handle: u32) {
+    let which = match fd {
+        0 => -10i32,
+        1 => -11,
+        2 => -12,
+        _ => return,
+    };
+    kernel32::SetStdHandle(ctx, which as u32, handle);
+}
+
+/// The handle kernel32 knows a descriptor's target by (the console's are GetStdHandle's values).
+fn target_handle(target: &Target) -> u32 {
+    match *target {
+        Target::Console(i) => 0xF11E_0001u32.wrapping_add(u32::from(i)),
+        Target::File(h) | Target::Pipe(h) => h,
+    }
+}
+
+fn fd_close(ctx: &mut Context, fd: i32) -> bool {
+    let Ok(i) = usize::try_from(fd) else {
         return false;
     };
-    if let Target::File(h) = f.target {
-        kernel32::lock().objects.remove(crate::HANDLE::from_raw(h));
+    let Some(f) = state().fds.get_mut(i).and_then(|f| f.take()) else {
+        return false;
+    };
+    match f.target {
+        // The OS handle goes with the descriptor unless DuplicateHandle made another reference
+        // to it (the same value: kernel32's count, review of 4cb25af6).
+        Target::File(h) => {
+            if !kernel32::take_duplicate(h) {
+                kernel32::lock().objects.remove(crate::HANDLE::from_raw(h));
+            }
+        }
+        // Wine: dlls/msvcrt/file.c _close (CloseHandle: a duplicated pipe end stays open).
+        Target::Pipe(h) => {
+            kernel32::CloseHandle(ctx, crate::HANDLE::from_raw(h));
+        }
+        Target::Console(_) => {}
     }
+    set_std_handle(ctx, fd, 0);
     true
 }
 
@@ -361,6 +472,13 @@ fn file_write(ctx: &mut Context, file: u32, data: &[u8]) -> usize {
     if file == 0 {
         return 0;
     }
+    // A stream that isn't open: nothing written, _IOERR set, errno untouched (Microsoft's
+    // msvcrt.dll 6.00 and msvcr71 7.10 natively: "unused fputc=-1 errno=0 flag=20",
+    // tools/wineprobe/msvcrt_iob_unused).
+    if !in_use(ctx, file) {
+        set_flags(ctx, file, IOERR);
+        return 0;
+    }
     let fd = file_fd(ctx, file);
     match fd_write(ctx, fd, data) {
         Ok(n) => n,
@@ -375,6 +493,12 @@ fn file_write(ctx: &mut Context, file: u32, data: &[u8]) -> usize {
 
 /// Read into guest memory through a FILE, setting its EOF and error flags.
 fn file_read(ctx: &mut Context, file: u32, dst: u32, count: u32) -> u32 {
+    // A stream that isn't open reads nothing, flags and errno untouched (Microsoft's _filbuf
+    // returns EOF for a stream not in use: msvcrt.dll 6.00 and msvcr71 7.10 natively, "unused
+    // fgetc=-1 errno=0 flag=0", tools/wineprobe/msvcrt_iob_unused). Its _file 0 is not stdin.
+    if !in_use(ctx, file) {
+        return 0;
+    }
     let fd = file_fd(ctx, file);
     let mut total = 0;
     // ungetc's bytes come first (Wine: they sit in the stream buffer ahead of _ptr).
@@ -442,11 +566,29 @@ fn open(ctx: &mut Context, path: &str, mode: &str) -> Option<(i32, u32)> {
             _ => {}
         }
     }
-    let host_path = kernel32::resolve_path(path);
+    // A change to a file THESEUS_OVERLAY supplies goes to a real copy, never the shared
+    // overlay ("w" replaces it; "a" and "+" keep its contents).
+    let host_path = if mode.starts_with(['r', 'R']) && !plus {
+        // A directory only the overlay has: EACCES, as _open gives (issue 1268).
+        if kernel32::overlay_only_dir(path) {
+            super::path::set_oserr(ctx, 5);
+            return None;
+        }
+        kernel32::resolve_path(path)
+    } else {
+        match kernel32::resolve_for_write(path, !mode.starts_with(['w', 'W'])) {
+            Ok(p) => p,
+            Err(code) => {
+                // A directory only the overlay has (issue 1268): EACCES.
+                super::path::set_oserr(ctx, code);
+                return None;
+            }
+        }
+    };
     match opts.open(&host_path) {
         Ok(file) => {
             let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
-            let fd = new_fd(Target::File(h), text, append);
+            let fd = new_fd(ctx, Target::File(h), text, append);
             Some((fd, stream))
         }
         Err(e) => {
@@ -492,9 +634,14 @@ fn reopen(ctx: &mut Context, path: String, mode: String, file: u32) -> u32 {
     if file == 0 {
         return 0;
     }
-    let fd = file_fd(ctx, file);
-    if fd > 2 {
-        fd_close(fd);
+    // Wine: _wfreopen fcloses the stream first, which leaves a stream not in use alone: its kept
+    // _file may be another stream's descriptor by now (crtcov13 review round 2). A stream in use
+    // has its descriptor closed whatever its number, so the new file takes the lowest free one:
+    // freopen of stdout keeps descriptor 1 (issue 0912; Microsoft's msvcrt 6.00 and msvcr71 7.10
+    // and Wine: tools/wineprobe/msvcrt_retro_minor2).
+    if in_use(ctx, file) {
+        let fd = file_fd(ctx, file);
+        fd_close(ctx, fd);
     }
     super::state().pushback.remove(&file);
     set_flags(ctx, file, 0);
@@ -504,12 +651,15 @@ fn reopen(ctx: &mut Context, path: String, mode: String, file: u32) -> u32 {
     }
 }
 
+// Wine: dlls/msvcrt/file.c freopen (_wfreopen: the stream is closed, its descriptor with it,
+// then opened again on the lowest free descriptor).
 #[win32_derive::dllexport(cdecl)]
 pub fn freopen(ctx: &mut Context, path: u32, mode: u32, file: u32) -> u32 {
     let (path, mode) = (ctx.memory.read_str(path), ctx.memory.read_str(mode));
     reopen(ctx, path, mode, file)
 }
 
+// Wine: dlls/msvcrt/file.c _wfreopen (as freopen).
 #[win32_derive::dllexport(cdecl)]
 pub fn _wfreopen(ctx: &mut Context, path: u32, mode: u32, file: u32) -> u32 {
     let (path, mode) = (read_wide(ctx, path), read_wide(ctx, mode));
@@ -535,20 +685,26 @@ pub fn _fdopen(ctx: &mut Context, fd: i32, mode: u32) -> u32 {
 }
 
 // Wine: dlls/msvcrt/file.c fclose (_fclose_nolock: the stream buffer, and with it ungetc's
-// bytes, is released; EOF and EINVAL for a closed stream).
+// bytes, is released; NULL is EOF and EINVAL; a stream not in use gets _flag 0 and EOF, errno
+// untouched, and its descriptor stays: "stale fclose=-1 errno=0 flag=0",
+// tools/wineprobe/msvcrt_stale_file).
 #[win32_derive::dllexport(cdecl)]
 pub fn fclose(ctx: &mut Context, file: u32) -> i32 {
-    if file == 0 || flags(ctx, file) == 0 {
+    if file == 0 {
         set_errno(ctx, EINVAL);
+        return -1;
+    }
+    if !in_use(ctx, file) {
+        set_flags(ctx, file, 0);
         return -1;
     }
     let fd = file_fd(ctx, file);
     let err = flags(ctx, file) & IOERR != 0;
     super::state().pushback.remove(&file);
+    // _file keeps the closed descriptor (Microsoft natively and Wine 12: "after fclose file=3
+    // flag=0", tools/wineprobe/msvcrt_iob_unused); the cleared flags mark the entry free.
     set_flags(ctx, file, 0);
-    let at = fd_at(ctx, file);
-    ctx.memory.write::<i32>(at, -1);
-    if !fd_close(fd) || err { -1 } else { 0 }
+    if !fd_close(ctx, fd) || err { -1 } else { 0 }
 }
 
 #[win32_derive::dllexport(cdecl)]
@@ -617,9 +773,11 @@ pub fn putc(ctx: &mut Context, c: i32, file: u32) -> i32 {
     fputc(ctx, c, file)
 }
 
+// Wine: dlls/msvcrt/file.c fgetc (the next byte of the stream, EOF at its end or on an error).
+// The byte is read into the thread block's own scratch slot, past _wasctime's text (issue 0910).
 #[win32_derive::dllexport(cdecl)]
 pub fn fgetc(ctx: &mut Context, file: u32) -> i32 {
-    let tmp = super::tls(ctx) + super::Tls::SIZE - 4;
+    let tmp = super::tls(ctx).wrapping_add(super::Tls::SCRATCH);
     if file_read(ctx, file, tmp, 1) == 1 {
         ctx.memory.read::<u8>(tmp) as i32
     } else {
@@ -671,6 +829,12 @@ pub fn clearerr(ctx: &mut Context, file: u32) {
 }
 
 fn seek_file(ctx: &mut Context, file: u32, pos: SeekFrom) -> i32 {
+    // A stream that isn't open: -1 and EINVAL (Microsoft natively: "unused fseek=-1 errno=22",
+    // tools/wineprobe/msvcrt_iob_unused; Wine 12 gives 0).
+    if !in_use(ctx, file) {
+        set_errno(ctx, EINVAL);
+        return -1;
+    }
     let fd = file_fd(ctx, file);
     match fd_seek(fd, pos) {
         Ok(_) => {
@@ -725,6 +889,11 @@ pub fn fseek(ctx: &mut Context, file: u32, offset: i32, origin: i32) -> i32 {
 }
 
 fn tell(ctx: &mut Context, file: u32) -> i64 {
+    // A stream that isn't open is at 0 (Microsoft natively and Wine 12: "unused ftell=0
+    // errno=0", tools/wineprobe/msvcrt_iob_unused), not wherever descriptor 0 is.
+    if !in_use(ctx, file) {
+        return 0;
+    }
     let fd = file_fd(ctx, file);
     match fd_seek(fd, SeekFrom::Current(0)) {
         Ok(p) => p as i64,
@@ -921,12 +1090,18 @@ pub fn fgetpos(ctx: &mut Context, file: u32, pos: u32) -> i32 {
     0
 }
 
+// Wine: dlls/msvcrt/file.c fsetpos (_fseeki64 to *pos, SEEK_SET)
 #[win32_derive::dllexport(cdecl)]
 pub fn fsetpos(ctx: &mut Context, file: u32, pos: u32) -> i32 {
     let p = ctx.memory.read::<i64>(pos);
     match whence(p, 0) {
         Some(pos) => seek_file(ctx, file, pos),
-        None => -1,
+        // A negative position: -1 and EINVAL (issue 0835: Microsoft 6.00/7.10 natively and Wine
+        // 12, fsetpos(-5)=-1 errno=22: tools/wineprobe/msvcrt_stdio_ms).
+        None => {
+            set_errno(ctx, EINVAL);
+            -1
+        }
     }
 }
 
@@ -963,9 +1138,11 @@ pub fn _write(ctx: &mut Context, fd: i32, buf: u32, count: u32) -> i32 {
     }
 }
 
+// Wine: dlls/msvcrt/file.c _close (-1 with EBADF for a descriptor not open, negative ones
+// included; msvcrt_free_fd clears the standard handle of descriptor 0-2).
 #[win32_derive::dllexport(cdecl)]
 pub fn _close(ctx: &mut Context, fd: i32) -> i32 {
-    if fd_close(fd) {
+    if fd_close(ctx, fd) {
         0
     } else {
         set_errno(ctx, EBADF);
@@ -1160,26 +1337,43 @@ pub fn _findnext64(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
     }
 }
 
+/// _findclose: close a _findfirst handle (only a find handle: another kernel32 object with that
+/// value is left alone). Microsoft's msvcrt.dll 6.00 and msvcr71 7.10 (run natively under Wine
+/// 12: tools/wineprobe/msvcrt_stdio_ms) give 0 with errno untouched for a find handle already
+/// closed (issue 0824; Wine 12 the same: its FindClose of the stale handle succeeds), and -1 with
+/// EINVAL when FindClose fails, -1 among them (Microsoft's runtime sets EINVAL on any failure;
+/// Wine: EBADF from ERROR_INVALID_HANDLE).
+// Wine: dlls/msvcrt/dir.c _findclose (FindClose; on failure msvcrt_set_errno, -1)
 #[win32_derive::dllexport(cdecl)]
 pub fn _findclose(ctx: &mut Context, handle: u32) -> i32 {
-    match kernel32::lock()
-        .objects
-        .remove(crate::HANDLE::from_raw(handle))
-    {
-        Some(_) => 0,
-        None => {
-            set_errno(ctx, EINVAL);
-            -1
+    let h = crate::HANDLE::from_raw(handle);
+    let closed = {
+        let mut k = kernel32::lock();
+        match k.objects.get_mut(h) {
+            Some(Object::FindHandle(_)) => {
+                k.objects.remove(h);
+                true
+            }
+            _ => false,
         }
+    };
+    if closed {
+        state().closed_finds.insert(handle);
+        return 0;
     }
+    if state().closed_finds.contains(&handle) {
+        return 0;
+    }
+    set_errno(ctx, EINVAL);
+    -1
 }
 
 #[win32_derive::dllexport(cdecl)]
 pub fn remove(ctx: &mut Context, path: u32) -> i32 {
     let name = ctx.memory.read_str(path);
     // Wine: dlls/msvcrt/file.c remove -> DeleteFileW (a read-only file is EACCES).
-    match kernel32::delete_file(&kernel32::resolve_path(&name)) {
-        Ok(()) => 0,
+    match kernel32::delete_file(&name) {
+        Ok(_) => 0,
         Err(e) => {
             set_errno(ctx, io_errno(&e));
             -1
@@ -1190,21 +1384,25 @@ pub fn remove(ctx: &mut Context, path: u32) -> i32 {
 /// Windows doesn't replace an existing file.
 #[win32_derive::dllexport(cdecl)]
 pub fn rename(ctx: &mut Context, from: u32, to: u32) -> i32 {
-    let (from, to) = (
-        kernel32::resolve_path(&ctx.memory.read_str(from)),
-        kernel32::resolve_path(&ctx.memory.read_str(to)),
-    );
-    if host::fs::exists(&to) {
-        set_errno(ctx, super::EEXIST);
-        return -1;
-    }
-    match host::fs::rename(&from, &to) {
-        Ok(()) => {
-            // Wine: MoveFileExW: read-only marks go with the file (kernel32 READ_ONLY).
-            kernel32::rename_read_only(&from, &to);
-            0
+    let (from, to) = (ctx.memory.read_str(from), ctx.memory.read_str(to));
+    // Through kernel32's rename, which keeps THESEUS_OVERLAY's shared copies untouched and
+    // moves the read-only marks (Wine: dlls/msvcrt/file.c _wrename -> MoveFileExW).
+    match kernel32::move_guest(&from, &to, false) {
+        Ok(_) => 0,
+        Err(kernel32::MoveError::Exists) => {
+            set_errno(ctx, super::EEXIST);
+            -1
         }
-        Err(e) => {
+        Err(kernel32::MoveError::ReadOnly) => {
+            set_errno(ctx, super::EACCES);
+            -1
+        }
+        Err(kernel32::MoveError::PathNotFound) => {
+            // ERROR_PATH_NOT_FOUND: ENOENT, as msvcrt's _dosmaperr maps it.
+            super::path::set_oserr(ctx, 3);
+            -1
+        }
+        Err(kernel32::MoveError::Io(e)) => {
             set_errno(ctx, io_errno(&e));
             -1
         }
@@ -1231,11 +1429,11 @@ pub fn _getcwd(ctx: &mut Context, buf: u32, size: i32) -> u32 {
     buf
 }
 
+// Wine: dlls/msvcrt/dir.c _mkdir (_wmkdir: CreateDirectoryW, errno from the Win32 error).
 #[win32_derive::dllexport(cdecl)]
 pub fn _mkdir(ctx: &mut Context, path: u32) -> i32 {
-    let p = kernel32::resolve_path(&ctx.memory.read_str(path));
-    match host::fs::create_dir(&p) {
-        Ok(()) => 0,
+    match kernel32::create_dir_guest(&ctx.memory.read_str(path)) {
+        Ok(_) => 0,
         Err(e) => {
             set_errno(ctx, io_errno(&e));
             -1
@@ -1311,20 +1509,6 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     if !matches!(shflag, 0x10 | 0x20 | 0x30 | 0x40 | 0x80) {
         return -1;
     }
-    // Wine: _O_RDONLY|_O_TRUNC is TRUNCATE_EXISTING with GENERIC_READ, which truncates and
-    // gives a read-only descriptor (tools/wineprobe/msvcrt_batch3): the host file is cut first,
-    // then opened for reading.
-    if oflag & 3 == 0 && oflag & O_TRUNC != 0 && oflag & O_CREAT == 0 {
-        let p = kernel32::resolve_path(path);
-        let cut = host::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&p);
-        if let Err(e) = cut {
-            super::path::set_oserr(ctx, kernel32::io_error_code(&e));
-            return -1;
-        }
-    }
     let mut opts = host::fs::OpenOptions::new();
     match oflag & 3 {
         0 => opts.read(true),
@@ -1334,12 +1518,55 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
         // reads and writes on it fail (Fd::access).
         _ => opts.read(true),
     };
-    if oflag & O_CREAT != 0 {
-        if oflag & O_EXCL != 0 {
-            opts.write(true).create_new(true);
-        } else {
-            opts.write(true).create(true);
+    // A change to an overlaid file goes to a real copy (kernel32 resolve_for_write), but only
+    // when nothing after it can fail on the file being there: _O_CREAT|_O_EXCL (CREATE_NEW in
+    // Wine's _wsopen_dispatch) fails EEXIST on an existing file whatever _O_TRUNC says, so it
+    // never copies up; _O_RDONLY|_O_CREAT (OPEN_ALWAYS with GENERIC_READ) opens an existing
+    // file for reading as it is and only creates a missing one, in real directories, as
+    // CreateFile does.
+    let excl = oflag & O_CREAT != 0 && oflag & O_EXCL != 0;
+    // Whether the open empties the file: _O_TRUNC with write access or _O_CREAT, and
+    // _O_RDONLY|_O_TRUNC (below); access mode 3 with _O_TRUNC alone keeps the bytes.
+    let truncates = oflag & O_TRUNC != 0 && (oflag & 3 != 3 || oflag & O_CREAT != 0);
+    // A directory only the overlay has is EACCES for every open (issue 1268; kernel32
+    // overlay_only_dir), never a real file made to mask it.
+    let resolved = if excl {
+        kernel32::resolve_for_create(path)
+    } else if oflag & 3 != 0 || oflag & O_TRUNC != 0 {
+        kernel32::resolve_for_write(path, !truncates)
+    } else if oflag & O_CREAT != 0 {
+        kernel32::resolve_for_create(path)
+    } else if kernel32::overlay_only_dir(path) {
+        Err(5)
+    } else {
+        Ok(kernel32::resolve_path(path))
+    };
+    let host_path = match resolved {
+        Ok(p) => p,
+        Err(code) => {
+            super::path::set_oserr(ctx, code);
+            return -1;
         }
+    };
+    // Microsoft: _O_RDONLY|_O_TRUNC is TRUNCATE_EXISTING with GENERIC_READ, which succeeds,
+    // empties the file and gives a read-only descriptor (native msvcrt 6.00 and msvcr71,
+    // probes/msvcrt_stdio_ms*.native.txt: "_open(RDONLY|TRUNC)>2=1 errno=0", size 0 after; Wine's
+    // tools/wineprobe/msvcrt_batch3 agrees). The host file is cut first, then opened for
+    // reading; a missing file fails as TRUNCATE_EXISTING does (ENOENT).
+    if oflag & 3 == 0 && oflag & O_TRUNC != 0 && oflag & O_CREAT == 0 {
+        let cut = host::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&host_path);
+        if let Err(e) = cut {
+            super::path::set_oserr(ctx, kernel32::io_error_code(&e));
+            return -1;
+        }
+    }
+    if excl {
+        opts.write(true).create_new(true);
+    } else if oflag & O_CREAT != 0 && (oflag & 3 != 0 || !host::fs::exists(&host_path)) {
+        opts.write(true).create(true);
     }
     if oflag & O_TRUNC != 0 && (oflag & 3 != 0 || oflag & O_CREAT != 0) {
         opts.write(true).truncate(true);
@@ -1360,10 +1587,10 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
         super::data_export(ctx, "_fmode")
             .map_or(true, |a| ctx.memory.read::<i32>(a) & O_BINARY == 0)
     };
-    match opts.open(kernel32::resolve_path(path)) {
+    match opts.open(host_path) {
         Ok(file) => {
             let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
-            let fd = new_fd(Target::File(h), text, oflag & O_APPEND != 0);
+            let fd = new_fd(ctx, Target::File(h), text, oflag & O_APPEND != 0);
             let access = match oflag & 3 {
                 0 => 1,
                 O_WRONLY => 2,
@@ -1510,14 +1737,19 @@ pub fn _lseeki64(ctx: &mut Context, fd: i32, offset_lo: u32, offset_hi: u32, ori
 // the size, the position restored).
 #[win32_derive::dllexport(cdecl)]
 pub fn _chsize(ctx: &mut Context, fd: i32, size: i32) -> i32 {
+    // The descriptor is checked before the size (Microsoft natively: "_chsize(99, -1)=-1
+    // errno=9", tools/wineprobe/msvcrt_iob_unused; Wine 12 checks the size first: EINVAL).
+    let Some((Target::File(h), _, _)) = fd_info(fd) else {
+        // Microsoft's msvcrt.dll 6.00 and msvcr71 7.10 (run natively: tools/wineprobe/
+        // msvcrt_stdio_ms) give -1 and EBADF for a descriptor that isn't open, whatever errno
+        // was (issue 1191). Wine's _chsize_s returns *_errno() without setting it (0 when errno
+        // was 0); Microsoft's behaviour wins.
+        set_errno(ctx, EBADF);
+        return -1;
+    };
     let Ok(size) = u64::try_from(size) else {
         set_errno(ctx, EINVAL);
         return -1;
-    };
-    let Some((Target::File(h), _, _)) = fd_info(fd) else {
-        // Wine's _chsize_s returns *_errno() for an unknown descriptor without setting it, so
-        // _chsize gives 0 when errno was 0 (recorded: _chsize(99)=0 errno=0) and -1 otherwise.
-        return if errno_value(ctx) == 0 { 0 } else { -1 };
     };
     match with_file(h, |f| f.set_len(size)) {
         Some(Ok(())) => 0,
@@ -1538,7 +1770,7 @@ pub fn _chsize(ctx: &mut Context, fd: i32, size: i32) -> i32 {
 pub fn _get_osfhandle(ctx: &mut Context, fd: i32) -> u32 {
     ensure_std(ctx);
     match fd_info(fd) {
-        Some((Target::File(h), _, _)) => h,
+        Some((Target::File(h) | Target::Pipe(h), _, _)) => h,
         Some((Target::Console(n), _, _)) => {
             // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE: -10, -11, -12.
             let which = (-10i32).wrapping_sub(i32::from(n)) as u32;
@@ -1569,13 +1801,16 @@ pub fn _open_osfhandle(ctx: &mut Context, handle: u32, flags: i32) -> i32 {
         {
             Target::File(h)
         }
+        // GetFileType FILE_TYPE_PIPE: WX_PIPE (issue 1321; Wine's conformance file.c
+        // test__open_osfhandle, which ran on into a fault when this was -1).
+        h if kernel32::pipe::is_pipe(crate::HANDLE::from_raw(h)) => Target::Pipe(h),
         // GetFileType fails with ERROR_INVALID_HANDLE: msvcrt_set_errno gives EBADF.
         _ => {
             super::path::set_oserr(ctx, 6);
             return -1;
         }
     };
-    new_fd(target, flags & O_TEXT != 0, flags & O_APPEND != 0)
+    new_fd(ctx, target, flags & O_TEXT != 0, flags & O_APPEND != 0)
 }
 
 /// _filbuf: the next character of an empty stream buffer (EOF at the end). Streams here are
@@ -1593,9 +1828,12 @@ pub fn _flsbuf(ctx: &mut Context, c: i32, file: u32) -> i32 {
     fputc(ctx, c, file)
 }
 
-/// struct _stat (32-bit): st_dev, st_ino, st_mode, st_nlink, st_uid, st_gid, st_rdev, st_size,
-/// st_atime, st_mtime, st_ctime (see stat_info).
-// Wine: dlls/msvcrt/file.c _stat (_stat64 converted): -1 with ENOENT for no such path.
+/// struct _stat: st_dev, st_ino, st_mode, st_nlink, st_uid, st_gid, st_rdev, st_size (32 bits),
+/// st_atime, st_mtime, st_ctime (see stat_info). In a 32-bit program _stat32 (4-byte times, 36
+/// bytes); in a 64-bit one _stat64i32 (8-byte times from offset 24, 48 bytes; issue 1297).
+// Wine: dlls/msvcrt/file.c _stat (_stat64 converted): -1 with ENOENT for no such path;
+// dlls/msvcrt/msvcrt.spec maps _stat to _stat64i32 with -arch=win64 (include/msvcrt/sys/stat.h
+// struct _stat64i32).
 #[win32_derive::dllexport(cdecl)]
 pub fn _stat(ctx: &mut Context, path: u32, buf: u32) -> i32 {
     let name = ctx.memory.read_str(path);
@@ -1603,7 +1841,8 @@ pub fn _stat(ctx: &mut Context, path: u32, buf: u32) -> i32 {
         set_errno(ctx, ENOENT);
         return -1;
     };
-    for i in 0..36u32 {
+    let len: u32 = if ctx.cpu.long_mode() { 48 } else { 36 };
+    for i in 0..len {
         ctx.memory.write::<u8>(buf.wrapping_add(i), 0);
     }
     ctx.memory.write::<u32>(buf, drive);
@@ -1617,31 +1856,43 @@ pub fn _stat(ctx: &mut Context, path: u32, buf: u32) -> i32 {
     0
 }
 
-/// struct _finddata_t (32-bit): attrib, time_create, time_access, time_write, size, name[260].
+/// struct _finddata_t: attrib, time_create, time_access, time_write, size (32 bits), name[260].
+/// In a 32-bit program _finddata32_t (4-byte times: size at 16, name at 20, 280 bytes); in a
+/// 64-bit one _finddata64i32_t (8-byte times from offset 8: size at 32, name at 36, 296 bytes;
+/// issue 1297).
 fn write_find32(ctx: &mut Context, buf: u32, e: &kernel32::FindEntry) {
     crate::faked::faked!(
         "msvcrt",
         "_stat/_findfirst times are 0 (host files carry no times)"
     );
-    for i in 0..280u32 {
+    let (size_at, len) = if ctx.cpu.long_mode() {
+        (32u32, 296u32)
+    } else {
+        (16, 280)
+    };
+    for i in 0..len {
         ctx.memory.write::<u8>(buf.wrapping_add(i), 0);
     }
     ctx.memory
         .write::<u32>(buf, if e.is_dir { 0x10 } else { 0x20 });
     ctx.memory.write::<u32>(
-        buf.wrapping_add(16),
+        buf.wrapping_add(size_at),
         u32::try_from(e.size).unwrap_or(u32::MAX),
     );
+    let name_at = size_at.wrapping_add(4);
     for (i, &c) in e.name.as_bytes().iter().take(259).enumerate() {
         ctx.memory
-            .write::<u8>(buf.wrapping_add(20).wrapping_add(i as u32), c);
+            .write::<u8>(buf.wrapping_add(name_at).wrapping_add(i as u32), c);
     }
 }
 
-/// _findfirst: the first match of a pattern, and a handle for _findnext; -1 with ENOENT.
-// Wine: dlls/msvcrt/dir.c _findfirst (FindFirstFileA, msvcrt_fttofd for the entry).
+/// _findfirst: the first match of a pattern, and a handle for _findnext; -1 with ENOENT. The
+/// handle is an intptr_t: 64 bits in a 64-bit program.
+// Wine: dlls/msvcrt/dir.c _findfirst (FindFirstFileA, msvcrt_fttofd for the entry) fills a
+// struct _finddata_t, which include/msvcrt/corecrt_io.h makes _finddata64i32_t on win64 (no
+// _USE_32BIT_TIME_T there: corecrt.h); issue 1297.
 #[win32_derive::dllexport(cdecl)]
-pub fn _findfirst(ctx: &mut Context, pattern: u32, buf: u32) -> i32 {
+pub fn _findfirst(ctx: &mut Context, pattern: u32, buf: u32) -> i64 {
     let pattern = ctx.memory.read_str(pattern);
     let entries = kernel32::find_entries(&pattern);
     let Some(first) = entries.first() else {
@@ -1655,11 +1906,12 @@ pub fn _findfirst(ctx: &mut Context, pattern: u32, buf: u32) -> i32 {
             entries,
             index: 1,
         }))
-        .to_raw() as i32
+        .to_raw() as i64
 }
 
 /// _findnext: the next match; -1 with ENOENT after the last.
-// Wine: dlls/msvcrt/dir.c _findnext (FindNextFileA).
+// Wine: dlls/msvcrt/dir.c _findnext (FindNextFileA), its struct _finddata_t _finddata64i32_t on
+// win64 as _findfirst's (issue 1297).
 #[win32_derive::dllexport(cdecl)]
 pub fn _findnext(ctx: &mut Context, handle: u32, buf: u32) -> i32 {
     let entry = {

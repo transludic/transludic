@@ -1,0 +1,369 @@
+# wine: wine-12.0-rc1
+# ddraw: build_module Loaded L"C:\\windows\\system32\\ddraw.dll" at 7AC60000: builtin
+dd.SetCooperativeLevel 0
+dd.AddRef 2
+dd.Release 1
+dd.QI.d3d1 0
+dd.ref_after_d3d1 2
+dd.QI.d3d2 0
+dd.ref_after_d3d2 3
+d3d1.AddRef 4
+d3d1.Release 3
+d3d2.AddRef 4
+d3d2.Release 3
+d3d1.Initialize 0x88760005
+d3d1.QI.dd 0
+d3d1.QI.dd.same 1
+d3d2.QI.d3d1 0
+d3d2.QI.d3d1.same 1
+d3d1.enum ramp Ramp Emulation hal(size 172 flags 0 model 0 pow2 0) hel(size 172 flags 0x7ff model 1 pow2 3)
+d3d1.enum rgb RGB Emulation hal(size 172 flags 0 model 0 pow2 0) hel(size 172 flags 0x7ff model 2 pow2 3)
+d3d1.enum hal Direct3D HAL hal(size 172 flags 0x7ff model 2 pow2 3) hel(size 172 flags 0x7ff model 0 pow2 0)
+d3d1.EnumDevices 0
+d3d2.enum ramp Ramp Emulation hal(size 204 flags 0 model 0 pow2 0) hel(size 204 flags 0x7ff model 1 pow2 3)
+d3d2.enum rgb RGB Emulation hal(size 204 flags 0 model 0 pow2 0) hel(size 204 flags 0x7ff model 2 pow2 3)
+d3d2.enum hal Direct3D HAL hal(size 204 flags 0x7ff model 2 pow2 3) hel(size 204 flags 0x7ff model 0 pow2 0)
+d3d2.EnumDevices 0
+d3d2.EnumDevices.null 0x80070057
+d3d2.FindDevice.badsize 0x80070057
+d3d2.FindDevice 0 hw 204 sw 204
+d3d2.FindDevice.ramp 0
+d3d2.FindDevice.ref 0x887600ff
+d3d1.FindDevice.mmx 0x887600ff
+d3d2.FindDevice.mmx 0
+d3d1.FindDevice.v1size 0 hw 172
+d3d2.FindDevice.v2size 0 hw 204
+d3d2.FindDevice.badresult 0x80070057
+d3d1.CreateMaterial 0
+m1.QI.m2 0
+m1.QI.m3 0
+m1.QI.unk 0
+m1.QI.unk.is_m3 1
+m1.Release.unk 3
+m1.QI.d3d 0x80004002
+m1.QI.d3d.out 1
+m1.AddRef 4
+m3.Release 3
+m1.Initialize 0
+m1.Reserve 0x80004001
+m1.Unreserve 0x80004001
+m1.GetHandle 0
+m2.GetHandle 0
+m.handles 1 1
+m2.SetMaterial 0
+m1.GetMaterial.size8 0 0x50 0x3f000000 0xaaaaaaaa
+m1.GetMaterial 0 0x50 0x3f000000 0x40000000 0x7 0x3 0xaaaaaaaa
+m1.SetMaterial.size12 0
+m1.GetMaterial.after12 0 0xc 0x3e800000 0x3f400000 0 0
+d3d2.CreateLight 0
+d3d2.CreateLight.outer 0x80040110
+light.QI.light 0x80004002
+light.QI.unk 0x80004002
+light.Initialize 0
+light.SetLight.type0 0x80070057
+light.SetLight.type5 0x80070057
+light.SetLight.v1 0
+light.GetLight.after_v1 0 size 76 type 1 flags 0x1
+light.SetLight.v2 0
+light.GetLight.size8 0 0x50 0x1 0xaaaaaaaa
+light.GetLight.after_v2 0 size 80 flags 0x2
+d3d1.CreateViewport 0
+d3d1.CreateViewport.outer 0x80040110
+vp.QI.vp3 0
+vp.QI.vp3.same 1
+vp.Release.vp3 1
+vp.QI.d3d 0x80004002
+vp.Initialize 0x88760005
+vp.GetViewport.unset 0x88760305
+vp.SetViewport.nodevice 0x88760306
+vp.SetViewport.badsize 0x80070057
+vp.SetViewport.null 0x80070057
+vp.SetBackground.bad 0x80070057
+vp.SetBackground 0
+vp.GetBackground 0 1 1
+vp.LightElements 0x80004001
+vp.AddLight 0
+vp.AddLight.again 0x887602ef
+light.ref_in_vp 2
+vp.NextLight.head 0
+vp.NextLight.head.same 1
+vp.NextLight.next 0x80070057
+vp.NextLight.next.null 1
+vp.NextLight.bad 0x80070057
+vp.DeleteLight 0
+vp.DeleteLight.again 0x80070057
+vp.Clear.nodevice 0
+light.Release 0
+m2.Release 2
+m1.Release 1
+vp.Release 0
+d3d1.Release.final 2
+d3d2.Release.final 1
+rt.AddAttachedSurface.z 0
+rt.ref_before 1
+d3d2.CreateDevice.sysmem_hal 0x887602eb
+d3d2.CreateDevice.z_target 0x88760064
+d3d2.CreateDevice 0
+rt.ref_after_device 2
+dev.AddRef 2
+dev.Release 1
+dev.QI.dev1 0
+dev.QI.dev3 0x80004002
+dev.QI.surface 0x80004002
+dev.GetCaps.size0 0x80070057
+dev.GetCaps.v2 0 size 204 flags 0x7ff model 2 maxvc 2048
+dev.GetCaps.size100 0x80070057
+dev2.texfmt flags 0x1001 caps 0x1000 pf(flags 0x40 bits 16 r 0x7c00 g 0x3e0 b 0x1f a 0)
+dev2.texfmt flags 0x1001 caps 0x1000 pf(flags 0x41 bits 16 r 0x7c00 g 0x3e0 b 0x1f a 0x8000)
+dev2.texfmt flags 0x1001 caps 0x1000 pf(flags 0x41 bits 16 r 0xf00 g 0xf0 b 0xf a 0xf000)
+dev2.texfmt flags 0x1001 caps 0x1000 pf(flags 0x40 bits 16 r 0xf800 g 0x7e0 b 0x1f a 0)
+dev2.texfmt flags 0x1001 caps 0x1000 pf(flags 0x40 bits 32 r 0xff0000 g 0xff00 b 0xff a 0)
+dev2.texfmt flags 0x1001 caps 0x1000 pf(flags 0x41 bits 32 r 0xff0000 g 0xff00 b 0xff a 0xff000000)
+dev.EnumTextureFormats 0
+dev.GetStats.null 0x80070057
+dev.GetStats 0 24 0
+dev.rs.TEXTUREMAPBLEND 0 0x2
+dev.rs.TEXTUREHANDLE 0 0
+dev.rs.ZENABLE 0 0x1
+dev.rs.SPECULARENABLE 0 0x1
+dev.rs.COLORKEYENABLE 0 0
+dev.rs.LIGHTING 0 0xffffffff
+dev.rs.CULLMODE 0 0x3
+dev.rs.TEXTUREPERSPECTIVE 0 0
+dev.rs.ZFUNC 0 0x4
+dev.rs.SHADEMODE 0 0x2
+dev.rs.DITHERENABLE 0 0
+dev.SetRenderState.BORDERCOLOR 0x80004001
+dev.SetRenderState.STIPPLE 0x80004001
+dev.SetRenderState.256 0x80070057
+dev.SetRenderState.LIGHTING 0
+dev.rs.LIGHTING.after 0 0xffffffff
+dev.SetRenderState.TEXTUREMAPBLEND 0
+dev.rs.TEXTUREMAPBLEND.after 0 0x8
+dev.SetRenderState.TEXTUREHANDLE.bad 0x80070057
+dev.GetRenderState.null 0x80070057
+dev.ls.MATERIAL 0 0
+dev.ls.AMBIENT 0 0
+dev.ls.COLORMODEL 0 0x2
+dev.ls.FOGMODE 0 0
+dev.ls.COLORVERTEX 0 0x1
+dev.ls.0 0x80070057 0xdead
+dev.ls.9 0x80070057 0xdead
+dev.SetLightState.COLORMODEL.mono 0
+dev.SetLightState.COLORMODEL.bad 0x80070057
+dev.SetLightState.MATERIAL.bad 0x80070057
+dev.SetLightState.AMBIENT 0
+dev.ls.AMBIENT.after 0 0x102030
+d3d2.CreateMaterial 0
+dev.SetLightState.MATERIAL 0
+dev.ls.MATERIAL.after 0 0x2
+dev.ls.MATERIAL.is_handle 1
+dev.SetTransform.proj 0
+dev.GetTransform.proj 0 0x40000000 0x40400000 0x40800000 0x40a00000
+dev.SetTransform.null 0x80070057
+dev.MultiplyTransform.world 0
+dev.MultiplyTransform.world2 0
+dev.GetTransform.world 0 0x41600000 0x3f800000
+dev.MultiplyTransform.proj 0
+dev.GetTransform.proj2 0 0x40800000 0x41e00000 0x40a00000
+dev.EndScene.outside 0x887602f9
+dev.BeginScene 0
+dev.BeginScene.again 0x887602f8
+dev.EndScene 0
+d3d2.CreateViewport 0
+d3d2.CreateViewport.b 0
+dev.GetCurrentViewport.none 0x88760307
+dev.SetCurrentViewport.notadded 0x80070057
+dev.SetCurrentViewport.null 0x80070057
+dev.AddViewport 0
+vp.ref_after_add 2
+dev.AddViewport.b 0
+dev.NextViewport.head 0
+dev.NextViewport.head.is_b 1
+dev.NextViewport.tail 0
+dev.NextViewport.tail.is_a 1
+dev.NextViewport.next 0
+dev.NextViewport.next.null 1
+dev.NextViewport.bad 0x80070057
+vp.ref_after_next 2
+dev.SetCurrentViewport 0
+vp.ref_after_current 3
+dev.GetCurrentViewport 0
+dev.GetCurrentViewport.same 1
+vp.ref_after_getcurrent 4
+vp.SetViewport2.toowide 0x80070057
+vp.SetViewport2 0
+vp.GetViewport.from2 0 44 8 4 32 16 0x41000000 0x40000000 0x40000000 0x40400000 0 0x3f800000
+dev.GetTransform.proj_vp 0 0x40800000 0x41e00000
+vp.SetViewport 0
+vp.GetViewport 0 2 40 0x41a00000 0x40a00000 0x3f800000 0x40000000 0 0x3f800000
+vp.GetViewport2.from1 0 2 6 40 20 0xbf800000 0x40000000 0x40000000 0x40800000 0 0x3f800000
+vp.GetViewport.size8 0 0x2c 0x2 0xaaaaaaaa
+vp.TransformVertices.noflags 0x80070057
+vp.TransformVertices.unclipped 0 off 0 out0 0x42000000 0x418a0000 0x3f000000 0x3f800000 1 4 out1 0x42f40000 0x41800000 0x3f000000 0x3f800000
+vp.TransformVertices.clipped 0 off 0 h0 0 0x3f000000 0xbe800000 0x3f000000 h1 0x2 0x40a00000 out1 0x40a00000 0 0x3f000000 0x3f800000
+vp.TransformVertices.badsize 0x80070057
+vp.Clear.norects 0
+vp.Clear 0
+dev.GetClipStatus 0 0x2 0 0x40000000 0x42280000 0x40c00000 0x41d00000 0 0
+dev.SetClipStatus 0
+tex.ref_before 1
+tex.QI.tex2 0
+tex.ref_after_qi 2
+tex2.QI.tex2 0
+t2.QI.surface 0
+t2.QI.surface.same 1
+t2.AddRef 3
+t2.Release 2
+dev.SwapTextureHandles.nohandles 0x80070057
+t2.GetHandle 0
+t2b.GetHandle 0
+t2.handles.distinct 1 nonzero 1
+dev.SetRenderState.TEXTUREHANDLE 0
+dev.rs.TEXTUREHANDLE.is_th 1
+dev.SwapTextureHandles 0
+t2.handle_after_swap.is_th2 1
+dev.rs.TEXTUREHANDLE.after_swap.is_th2 0
+t2.PaletteChanged 0
+t2.Load.self 0
+t2.Load 0
+dev.SetRenderState.TEXTUREHANDLE.0 0
+dev.GetRenderTarget 0
+dev.GetRenderTarget.same 1
+dev.SetRenderTarget.tex 0x88760064
+dev.SetRenderTarget.same 0
+dev.GetDirect3D 0
+dev.GetDirect3D.same 1
+dev.Begin.badtype 0x80070057
+dev.BeginIndexed.badtype 0x80070057
+dev.Vertex.null 0x80070057
+dev.Index 0
+dev.DrawPrimitive.badtype 0x80070057
+dev.DrawPrimitive.zero 0
+dev.DeleteViewport.b 0
+dev.DeleteViewport.b.again 0x80070057
+vp_b.Release 0
+t2.Release.final 1
+t2b.Release.final 1
+tex.Release 0
+tex2.Release 0
+mat.Release 0
+dev.Release.final 0
+vp.Release.final 0
+rt.ref_after_device_release 1
+rt1.ref_before 1
+rt1.QI.hal 0
+rt1.ref_after_device 2
+dev1.AddRef 3
+dev1.Release 2
+rt1.QI.rgb 0
+rt1.QI.rgb.same 1
+dev1.Release.again 2
+rt1.QI.ramp 0x80070057
+dev1.QI.surface 0
+dev1.QI.surface.same 1
+dev1.QI.dev2 0x80070057
+dev1.Initialize 0
+dev1.CreateMatrix.null 0x80070057
+dev1.CreateMatrix 0
+dev1.CreateMatrix.2 0
+dev1.matrix_handles.distinct 1
+dev1.GetMatrix.new 0 0 0
+dev1.SetMatrix 0
+dev1.SetMatrix.bad 0x80070057
+dev1.SetMatrix.null 0x80070057
+dev1.DeleteMatrix 0
+dev1.DeleteMatrix.again 0x80070057
+dev1.GetMatrix.deleted 0x80070057
+dev1.CreateMatrix.reuse 0
+dev1.matrix_handle.reused 1
+dev1.Pick 0
+dev1.GetPickRecords 0
+dev1.texfmt flags 0x1001 caps 0x1000 pf(flags 0x40 bits 16 r 0x7c00 g 0x3e0 b 0x1f a 0)
+dev1.texfmt flags 0x1001 caps 0x1000 pf(flags 0x41 bits 16 r 0x7c00 g 0x3e0 b 0x1f a 0x8000)
+dev1.texfmt flags 0x1001 caps 0x1000 pf(flags 0x41 bits 16 r 0xf00 g 0xf0 b 0xf a 0xf000)
+dev1.texfmt flags 0x1001 caps 0x1000 pf(flags 0x40 bits 16 r 0xf800 g 0x7e0 b 0x1f a 0)
+dev1.texfmt flags 0x1001 caps 0x1000 pf(flags 0x40 bits 32 r 0xff0000 g 0xff00 b 0xff a 0)
+dev1.texfmt flags 0x1001 caps 0x1000 pf(flags 0x41 bits 32 r 0xff0000 g 0xff00 b 0xff a 0xff000000)
+dev1.EnumTextureFormats 0
+dev1.BeginScene 0
+dev1.EndScene 0
+dev1.CreateExecuteBuffer.outer 0x80040110
+dev1.CreateExecuteBuffer 0
+eb.QI.eb 0
+eb.QI.eb.same 1
+eb.Release.qi 1
+eb.QI.dev 0x80004002
+eb.Initialize 0
+eb.Lock 0 size 20 flags 0x5 caps 0 bufsize 1024 data 1
+eb.Lock.again 0
+eb.Unlock 0
+eb.Unlock.again 0
+eb.SetExecuteData.badsize 0x80070057
+eb.SetExecuteData 0
+eb.GetExecuteData 0 48 0 3 96 32 0
+eb.Validate 0x80004001
+eb.Optimize 0x80004001
+dev1.CreateExecuteBuffer.lpdata 0
+eb2.Lock 0 flags 0x5 bufsize 64 same 1
+eb2.Release 0
+dev1.CreateExecuteBuffer.noflags 0
+eb3.Lock 0 flags 0x4 bufsize 0 data 0
+eb3.Release 0
+dev1.CreateViewport 0
+dev1.AddViewport 0
+dev1.Execute.null 0x80070057
+vp1.SetViewport.toowide_v1device 0 0
+eb.Release 0
+dev1.DeleteViewport 0
+vp1.Release 0
+dev1.Release.final 1
+rt1.ref_end 1
+rt1.Release 0
+render.QI.hal 0
+render.SetViewport 0
+render.SetBackground 0
+eb.copy.Execute 0
+eb.copy 0 0xb904 0x200 0x200 0x200 0x200 0x4c45
+eb.copy.flat.Execute 0
+eb.copy.flat 0 0xf800 0x200 0x200 0x200 0x200 0xf800
+eb.transform.Execute 0
+eb.transform 0 0xdfe4 0x200 0x57f5 0x200 0x200 0xd7e5
+eb.transform.scaled.Execute 0
+eb.transform.scaled 0 0x200 0x7ff0 0x200 0xffe0 0x200 0x200
+eb.light.nolights.Execute 0
+eb.light.nolights 0 0x8 0x200 0x8 0x200 0x200 0x8
+render.AddLight 0
+eb.light.dir.Execute 0
+eb.light.dir 0 0x8408 0x200 0x8408 0x200 0x200 0x8408
+eb.light.side.Execute 0
+eb.light.side 0 0x8 0x200 0x8 0x200 0x200 0x8
+eb.light.point.Execute 0
+eb.light.point 0 0x5ae8 0x200 0x5ae8 0x200 0x200 0x5ae8
+dp.tl.DrawPrimitive 0
+dp.tl 0 0xb904 0x200 0x200 0x200 0x200 0x4c45
+dp.lv.DrawPrimitive 0
+dp.lv 0 0xdfe4 0x200 0x57f5 0x200 0x200 0xd7e5
+dp.v.DrawPrimitive 0
+dp.v 0 0x8 0x200 0x8 0x200 0x200 0x8
+dp.begin.Begin 0
+dp.begin.End 0
+dp.begin 0 0xb904 0x200 0x200 0x200 0x200 0x4c45
+d3d3.dd_ref_before 1
+d3d3.QI 0
+d3d3.dd_ref_after 2
+d3d3.AddRef 3
+d3d3.Release 2
+d3d3.QI.d3d1 0
+d3d3.QI.dd 0
+d3d3.QI.dd.same 1
+d3d3.CreateMaterial.outer 0x80040110
+d3d3.CreateMaterial 0
+d3d3.m3.Release 0
+d3d3.CreateViewport 0
+d3d3.vp.Release 0
+d3d3.EnumDevices.null 0x80070057
+d3d3.EvictManagedTextures 0
+d3d3.Release.final 1
+d3d3.dd_ref_end 1
+dd.Release.final 0
