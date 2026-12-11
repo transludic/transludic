@@ -943,6 +943,7 @@ mod tests {
             bitfields: false,
             dib: true,
             foreign_bits: false,
+            pitch: None,
         };
         guest::bytes_mut(&mut ctx.memory, PIXELS, (w * h * 4) as usize)
             .unwrap()
