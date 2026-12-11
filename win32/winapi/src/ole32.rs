@@ -389,6 +389,11 @@ pub fn CoCreateInstance(
                 return hr;
             }
         },
+        // DirectSound's standard effects (dsdmo.rs), the DMOs IDirectSoundBuffer8::SetFX makes.
+        // Wine: dlls/dsdmo/tests/dsdmo.c makes each through CoCreateInstance (in-process servers).
+        _ if crate::dsdmo::is_class(ctx, rclsid) => {
+            return crate::dsdmo::create_instance(ctx, rclsid, pUnkOuter, riid, ppv);
+        }
         // Wine: dlls/dxdiagn/dxdiag_main.c DXDiagCF_CreateInstance -> DXDiag_CreateDXDiagProvider
         CLSID_DXDIAGPROVIDER => match crate::dxdiagn::create(ctx, riid) {
             Ok(obj) => obj,

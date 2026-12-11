@@ -623,7 +623,12 @@ fn window_tree() {
             0,
         );
         assert_eq!(GetLastActivePopup(ctx, w(owner)).to_raw(), p2);
+        // Destroying the active popup activates its owner (Wine: dlls/win32u/window.c
+        // activate_other_window), which becomes the last active popup; once that is gone too,
+        // the owner is activated: itself.
         DestroyWindow(ctx, w(p2));
+        assert_eq!(GetLastActivePopup(ctx, w(owner)).to_raw(), p1);
+        DestroyWindow(ctx, w(p1));
         assert_eq!(
             GetLastActivePopup(ctx, w(owner)).to_raw(),
             owner,
