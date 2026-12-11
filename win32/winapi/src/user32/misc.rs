@@ -4,6 +4,7 @@ use runtime::Context;
 use super::*;
 use crate::{Ptr, RECT, stub};
 
+// Wine: dlls/win32u/sysparams.c get_system_metrics (the values: system_metric's table)
 #[win32_derive::dllexport]
 pub fn GetSystemMetrics(_ctx: &mut Context, nIndex: u32 /* SYSTEM_METRICS_INDEX */) -> i32 {
     system_metric(nIndex)

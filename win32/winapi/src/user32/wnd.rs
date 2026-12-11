@@ -1209,17 +1209,17 @@ const WS_EX_LEFTSCROLLBAR: u32 = 0x4000;
 // the other border, caption, menu, client edge).
 pub(crate) fn adjust_window_rect(rect: RECT, style: u32, menu: bool, ex_style: u32) -> RECT {
     use super::misc::system_metric as m;
-    let mut adjust = 0;
+    let mut adjust: i32 = 0;
     if ex_style & (WS_EX_STATICEDGE | WS_EX_DLGMODALFRAME) == WS_EX_STATICEDGE {
         adjust = 1;
     } else if ex_style & WS_EX_DLGMODALFRAME != 0 || style & (WS_THICKFRAME | WS_DLGFRAME) != 0 {
         adjust = 2;
     }
     if style & WS_THICKFRAME != 0 {
-        adjust += m(32).wrapping_sub(m(7)); // SM_CXFRAME - SM_CXDLGFRAME: iBorderWidth
+        adjust = adjust.wrapping_add(m(32).wrapping_sub(m(7))); // SM_CXFRAME - SM_CXDLGFRAME: iBorderWidth
     }
     if style & (WS_BORDER | WS_DLGFRAME) != 0 || ex_style & WS_EX_DLGMODALFRAME != 0 {
-        adjust += 1;
+        adjust = adjust.wrapping_add(1);
     }
     let mut r = RECT {
         left: rect.left.wrapping_sub(adjust),
