@@ -57,6 +57,9 @@ struct Global {
     size: u32,
     delete_on_release: bool,
     refs: u32,
+    /// The handle was a moveable block when wrapped: once GlobalFree forgets it, the caller freed
+    /// it under us, and the block is no longer ours to touch (Wine: GlobalLock returns NULL).
+    moveable: bool,
 }
 
 struct Stream {
@@ -114,6 +117,7 @@ fn new_global(ctx: &mut Context, hglobal: u32, delete_on_release: bool) -> Optio
         return None;
     }
     let size = kernel32::GlobalSize(ctx, hglobal);
+    let moveable = kernel32::is_moveable(hglobal);
     Some(state(|s| {
         s.next_global = s.next_global.wrapping_add(1);
         let id = s.next_global;
@@ -124,6 +128,7 @@ fn new_global(ctx: &mut Context, hglobal: u32, delete_on_release: bool) -> Optio
                 size,
                 delete_on_release,
                 refs: 1,
+                moveable,
             },
         );
         id
@@ -141,6 +146,13 @@ fn drop_new_global(ctx: &mut Context, id: u32, callers: u32) {
 
 fn global_info(id: u32) -> Option<(u32, u32)> {
     state(|s| s.globals.get(&id).map(|g| (g.hglobal, g.size)))
+}
+
+/// The HGLOBAL, unless the caller freed it (a moveable handle GlobalFree has forgotten): where
+/// Wine's GlobalLock of the stale handle returns NULL.
+fn live_hglobal(id: u32) -> Option<u32> {
+    let (h, moveable) = state(|s| s.globals.get(&id).map(|g| (g.hglobal, g.moveable)))?;
+    (!moveable || kernel32::is_moveable(h)).then_some(h)
 }
 
 /// Drop a reference to the HGLOBAL record; the last frees the HGLOBAL when asked to.
@@ -167,6 +179,9 @@ fn resize_global(ctx: &mut Context, id: u32, size: u32) -> bool {
     if old == size {
         return true;
     }
+    if live_hglobal(id).is_none() {
+        return false;
+    }
     let nh = kernel32::GlobalReAlloc(ctx, h, size, kernel32::GMEM::MOVEABLE);
     if nh == 0 {
         return false;
@@ -180,27 +195,32 @@ fn resize_global(ctx: &mut Context, id: u32, size: u32) -> bool {
     true
 }
 
-/// Copy `len` bytes at `off` of the HGLOBAL to guest `dst`.
-fn read_global(ctx: &mut Context, id: u32, off: u32, dst: u32, len: u32) {
-    let Some((h, _)) = global_info(id) else {
-        return;
+/// Copy `len` bytes at `off` of the HGLOBAL to guest `dst`; false (nothing copied) when the
+/// caller freed the HGLOBAL.
+fn read_global(ctx: &mut Context, id: u32, off: u32, dst: u32, len: u32) -> bool {
+    let Some(h) = live_hglobal(id) else {
+        return false;
     };
     let p = kernel32::GlobalLock(ctx, h);
     if len > 0 {
         crate::guest::copy(&mut ctx.memory, dst, p.wrapping_add(off), len as usize);
     }
     kernel32::GlobalUnlock(ctx, h);
+    true
 }
 
-fn write_global(ctx: &mut Context, id: u32, off: u32, src: u32, len: u32) {
-    let Some((h, _)) = global_info(id) else {
-        return;
+/// Copy `len` bytes of guest `src` to `off` of the HGLOBAL; false (nothing copied) when the
+/// caller freed the HGLOBAL.
+fn write_global(ctx: &mut Context, id: u32, off: u32, src: u32, len: u32) -> bool {
+    let Some(h) = live_hglobal(id) else {
+        return false;
     };
     let p = kernel32::GlobalLock(ctx, h);
     if len > 0 {
         crate::guest::copy(&mut ctx.memory, p.wrapping_add(off), src, len as usize);
     }
     kernel32::GlobalUnlock(ctx, h);
+    true
 }
 
 /// Zero a STATSTG and fill its type and size (Wine: stream_Stat, HGLOBALLockBytesImpl_Stat).
@@ -430,7 +450,12 @@ pub mod IStream {
         };
         let size = global_info(g).map_or(0, |i| i.1);
         let len = size.saturating_sub(pos).min(cb);
-        read_global(ctx, g, pos, pv, len);
+        // A freed HGLOBAL: S_OK, nothing read (Wine: GlobalLock NULL).
+        let len = if read_global(ctx, g, pos, pv, len) {
+            len
+        } else {
+            0
+        };
         set_pos(this, pos.wrapping_add(len));
         put32(ctx, pcbRead, len);
         0
@@ -448,12 +473,19 @@ pub mod IStream {
             return 0;
         }
         put32(ctx, pcbWritten, 0);
-        let end = pos.wrapping_add(cb);
+        // An end past 4 GB can't be grown to (Wine's 32-bit sum wraps and writes below the
+        // block; GlobalReAlloc of that size fails on Windows): E_OUTOFMEMORY, nothing written.
+        let Some(end) = pos.checked_add(cb) else {
+            return E_OUTOFMEMORY;
+        };
         let size = global_info(g).map_or(0, |i| i.1);
         if end > size && !resize_global(ctx, g, end) {
             return E_OUTOFMEMORY;
         }
-        write_global(ctx, g, pos, pv, cb);
+        // A freed HGLOBAL that needed no growth: S_OK, nothing written (Wine: GlobalLock NULL).
+        if !write_global(ctx, g, pos, pv, cb) {
+            return 0;
+        }
         set_pos(this, end);
         put32(ctx, pcbWritten, cb);
         0
@@ -527,7 +559,7 @@ pub mod IStream {
         };
         let size = global_info(g).map_or(0, |i| i.1);
         let want = if cb_hi != 0 { u32::MAX } else { cb_lo };
-        let len = size.saturating_sub(pos).min(want);
+        let mut len = size.saturating_sub(pos).min(want);
         let mut hr = 0;
         let mut written = 0u32;
         if len > 0 {
@@ -539,14 +571,18 @@ pub mod IStream {
             let Some(tmp) = tmp else {
                 return E_OUTOFMEMORY;
             };
-            read_global(ctx, g, pos, tmp, len);
-            set_pos(this, pos.wrapping_add(len));
-            let pw = kernel32::lock().process_heap.alloc(&mut ctx.memory, 4);
-            hr = stream_write(ctx, pstm, tmp, len, pw);
-            if hr & 0x8000_0000 == 0 {
-                written = ctx.memory.read::<u32>(pw);
+            if read_global(ctx, g, pos, tmp, len) {
+                set_pos(this, pos.wrapping_add(len));
+                let pw = kernel32::lock().process_heap.alloc(&mut ctx.memory, 4);
+                hr = stream_write(ctx, pstm, tmp, len, pw);
+                if hr & 0x8000_0000 == 0 {
+                    written = ctx.memory.read::<u32>(pw);
+                }
+                kernel32::lock().process_heap.free(&mut ctx.memory, pw);
+            } else {
+                // A freed HGLOBAL reads nothing (Wine: its Read loop ends at once).
+                len = 0;
             }
-            kernel32::lock().process_heap.free(&mut ctx.memory, pw);
             kernel32::lock().process_heap.free(&mut ctx.memory, tmp);
         }
         put64(ctx, pcbRead, len as u64);
@@ -724,7 +760,11 @@ pub mod ILockBytes {
             return E_FAIL;
         }
         let len = size.saturating_sub(off_lo).min(cb);
-        read_global(ctx, g, off_lo, pv, len);
+        let len = if read_global(ctx, g, off_lo, pv, len) {
+            len
+        } else {
+            0
+        };
         put32(ctx, pcbRead, len);
         if len == cb { 0 } else { STG_E_READFAULT }
     }
@@ -747,12 +787,18 @@ pub mod ILockBytes {
         if cb == 0 {
             return 0;
         }
-        let end = off_lo.wrapping_add(cb);
+        // An end past 4 GB can't be grown to: STG_E_MEDIUMFULL, nothing written (as a failed
+        // grow; Wine's 32-bit sum wraps).
+        let Some(end) = off_lo.checked_add(cb) else {
+            return STG_E_MEDIUMFULL;
+        };
         let size = global_info(g).map_or(0, |i| i.1);
         if end > size && !resize_global(ctx, g, end) {
             return STG_E_MEDIUMFULL;
         }
-        write_global(ctx, g, off_lo, pv, cb);
+        if !write_global(ctx, g, off_lo, pv, cb) {
+            return STG_E_MEDIUMFULL;
+        }
         put32(ctx, pcbWritten, cb);
         0
     }
