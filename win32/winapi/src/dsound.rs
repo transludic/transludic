@@ -2359,6 +2359,12 @@ pub mod IDirectSoundBuffer {
                 Some(this)
             }
             Some("IID_IKsPropertySet") => crate::dsound_propset::for_buffer(ctx, this),
+            // Wine: primary.c PrimaryBufferImpl_QueryInterface: the primary buffer has no
+            // IDirectSoundBuffer8 (tests/dsound8.c:504, :1002-1005), Wine's answer, not a fake.
+            Some("IID_IDirectSoundBuffer8") if is_primary(this) => {
+                ctx.memory.write::<u32>(ppv, 0);
+                return 0x8000_4002; // E_NOINTERFACE
+            }
             // Wine: buffer.c hands a secondary CTRL3D buffer its IDirectSound3DBuffer;
             // primary.c hands the primary buffer the device's IDirectSound3DListener.
             Some("IID_IDirectSound3DBuffer") => {
@@ -3859,6 +3865,11 @@ mod dsound_getformat_tests;
 #[path = "dsound_waitpump_tests.rs"]
 mod dsound_waitpump_tests;
 
+/// Whether `buffer` is the primary buffer.
+pub(crate) fn is_primary(buffer: u32) -> bool {
+    lock().buffers.get(&buffer).is_some_and(|b| b.primary)
+}
+
 /// Whether `buffer` is a live buffer created with `flags`.
 pub(crate) fn has_caps(buffer: u32, flags: DSBCAPS_FLAGS) -> bool {
     lock()
@@ -3969,6 +3980,14 @@ pub(crate) fn is_locked(buffer: u32) -> bool {
 #[cfg(test)]
 pub(crate) fn insert_test_buffer(addr: u32) {
     insert_test_buffer_with(addr, DSBCAPS_FLAGS::empty(), false);
+}
+
+/// Make the test buffer at `addr` the primary one.
+#[cfg(test)]
+pub(crate) fn set_test_primary(addr: u32) {
+    if let Some(b) = lock().buffers.get_mut(&addr) {
+        b.primary = true;
+    }
 }
 
 /// A plain live test buffer at `addr` with `caps` and playing or not.
