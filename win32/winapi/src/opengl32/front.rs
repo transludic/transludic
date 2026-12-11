@@ -6,7 +6,7 @@
 #![allow(non_snake_case)]
 
 use super::list;
-use super::render::{Draw, Renderer, Vertex};
+use super::render::{ColorBuffer, Draw, Renderer, Vertex};
 use super::texenv::TexEnv;
 use super::unpack::Store as Unpack;
 use crate::Context;
@@ -155,6 +155,9 @@ struct Shadow {
     clear_color: [f32; 4],
     clear_depth: f64,
     scissor: Option<[i32; 4]>,
+    /// glDrawBuffer, glReadBuffer: the enums as given (issue 1339).
+    draw_buffer: u32,
+    read_buffer: u32,
 }
 
 const GL_ALWAYS: u32 = 0x0207;
@@ -162,6 +165,14 @@ const GL_KEEP: u32 = 0x1e00;
 const GL_CCW: u32 = 0x0901;
 const GL_DONT_CARE: u32 = 0x1100;
 const GL_FRONT_AND_BACK: u32 = 0x0408;
+const GL_FRONT_LEFT: u32 = 0x0400;
+const GL_FRONT_RIGHT: u32 = 0x0401;
+const GL_BACK_LEFT: u32 = 0x0402;
+const GL_BACK_RIGHT: u32 = 0x0403;
+const GL_FRONT: u32 = 0x0404;
+const GL_BACK: u32 = 0x0405;
+const GL_LEFT: u32 = 0x0406;
+const GL_RIGHT: u32 = 0x0407;
 
 impl Default for Shadow {
     fn default() -> Self {
@@ -184,6 +195,10 @@ impl Default for Shadow {
             clear_color: [0.; 4],
             clear_depth: 1.,
             scissor: None,
+            // GL 1.1 tables 6.19, 6.21: GL_BACK for a double-buffered window (every format
+            // is, pixelformat.rs).
+            draw_buffer: GL_BACK,
+            read_buffer: GL_BACK,
         }
     }
 }
@@ -831,7 +846,10 @@ pub fn swap_buffers(ctx: &mut Context) {
     crate::idle::progress(crate::idle::Progress::Frame);
     stats(None);
     fps_log();
-    with(|g| g.flush());
+    with(|g| {
+        g.flush();
+        g.r.swap();
+    });
     crate::opengl32_core::before_present(ctx);
     present(ctx);
     crate::opengl32_core::after_present();
@@ -891,6 +909,9 @@ pub fn read_pixels(
         );
         log::warn!("glReadPixels: format {format:#x} type {ty:#x} not supported");
         return;
+    }
+    if read_none() {
+        return list::error(list::GL_INVALID_OPERATION);
     }
     // Only the part inside the window is read and written (pack::clip): the program's size
     // can't make this allocate more than the framebuffer.
@@ -1675,6 +1696,101 @@ pub fn stencil_mask(mask: u32) {
     });
 }
 
+/// Which of a double-buffered, non-stereo window's colour buffers (front left, back left) an
+/// enum names, as Mesa's draw_buffer_enum_to_bitmask & supported_buffer_bitmask: Err(GL error)
+/// for one naming no colour buffer (GL_INVALID_ENUM) or only buffers the window lacks (the
+/// right ones, GL_AUX0-3, colour attachments: GL_INVALID_OPERATION).
+/// Mesa: main/buffers.c draw_buffer_enum_to_bitmask, read_buffer_enum_to_index,
+/// supported_buffer_bitmask.
+fn window_buffers(b: u32) -> Result<(bool, bool), u32> {
+    const GL_AUX0: u32 = 0x0409;
+    const GL_AUX3: u32 = 0x040c;
+    const GL_COLOR_ATTACHMENT0: u32 = 0x8ce0;
+    const GL_COLOR_ATTACHMENT31: u32 = 0x8cff;
+    Ok(match b {
+        GL_FRONT | GL_FRONT_LEFT => (true, false),
+        GL_BACK | GL_BACK_LEFT => (false, true),
+        GL_LEFT | GL_FRONT_AND_BACK => (true, true),
+        GL_RIGHT | GL_FRONT_RIGHT | GL_BACK_RIGHT => return Err(list::GL_INVALID_OPERATION),
+        GL_AUX0..=GL_AUX3 | GL_COLOR_ATTACHMENT0..=GL_COLOR_ATTACHMENT31 => {
+            return Err(list::GL_INVALID_OPERATION);
+        }
+        _ => return Err(list::GL_INVALID_ENUM),
+    })
+}
+
+/// The buffer draws go to for a glDrawBuffer enum already checked by `window_buffers`.
+fn draw_target(b: u32) -> ColorBuffer {
+    match window_buffers(b) {
+        Ok((true, false)) => ColorBuffer::Front,
+        Ok((_, true)) => ColorBuffer::Back,
+        _ => ColorBuffer::None,
+    }
+}
+
+/// The buffer reads come from for a glReadBuffer enum: the front for GL_LEFT and
+/// GL_FRONT_AND_BACK too (Mesa read_buffer_enum_to_index: BUFFER_FRONT_LEFT).
+fn read_target(b: u32) -> ColorBuffer {
+    match window_buffers(b) {
+        Ok((true, _)) => ColorBuffer::Front,
+        Ok((false, true)) => ColorBuffer::Back,
+        _ => ColorBuffer::None,
+    }
+}
+
+/// glDrawBuffer (GL 1.1 spec 4.2.1): GL_NONE, or the window's front and/or back buffer.
+/// Mesa: main/buffers.c draw_buffer (the errors: `window_buffers`).
+pub fn draw_buffer(b: u32) {
+    if b != 0 {
+        match window_buffers(b) {
+            Err(e) => return list::error(e),
+            Ok((true, true)) => {
+                // Known gap: Mesa writes both buffers; one draw here goes to one framebuffer.
+                crate::faked::faked!(
+                    "opengl32",
+                    "glDrawBuffer(GL_FRONT_AND_BACK/GL_LEFT) on the GL 1.x front draws into the back buffer only"
+                );
+            }
+            Ok((true, false)) => {
+                // Known gap: the window shows the front buffer as of the last SwapBuffers.
+                crate::faked::faked!(
+                    "opengl32",
+                    "glDrawBuffer(GL_FRONT) on the GL 1.x front: front-buffer drawing reaches the screen only at the next SwapBuffers"
+                );
+            }
+            Ok(_) => {}
+        }
+    }
+    change(|g| {
+        g.shadow.draw_buffer = b;
+        let read = read_target(g.shadow.read_buffer);
+        g.r.set_buffers(draw_target(b), read);
+    });
+}
+
+/// glReadBuffer (GL 1.1 spec 4.3.2): the buffer glReadPixels and glCopyTexImage read. GL_NONE
+/// is accepted (GL 3.0+, Mesa); reads then fail (`read_none`).
+/// Mesa: main/buffers.c read_buffer (the errors: `window_buffers`).
+pub fn read_buffer(b: u32) {
+    if b != 0 {
+        if let Err(e) = window_buffers(b) {
+            return list::error(e);
+        }
+    }
+    change(|g| {
+        g.shadow.read_buffer = b;
+        let draw = draw_target(g.shadow.draw_buffer);
+        g.r.set_buffers(draw, read_target(b));
+    });
+}
+
+/// Whether the read buffer is GL_NONE: glReadPixels of a colour format and glCopyTexImage2D
+/// are then GL_INVALID_OPERATION (Mesa: main/readpix.c "no readbuffer", main/teximage.c
+/// copytexture_error_check "missing readbuffer", _mesa_source_buffer_exists).
+fn read_none() -> bool {
+    with(|g| g.shadow.read_buffer == 0)
+}
+
 /// glClearStencil (GL 1.5 4.2.3).
 pub fn clear_stencil(s: i32) {
     change(|g| {
@@ -1857,6 +1973,7 @@ mod bits {
     pub const CURRENT: u32 = 0x1;
     pub const LINE: u32 = 0x4;
     pub const POLYGON: u32 = 0x8;
+    pub const PIXEL_MODE: u32 = 0x20;
     pub const LIGHTING: u32 = 0x40;
     pub const FOG: u32 = 0x80;
     pub const DEPTH_BUFFER: u32 = 0x100;
@@ -1976,6 +2093,10 @@ impl Gl {
             (self.alpha_func, self.alpha_ref) = (s.alpha_func, s.alpha_ref);
             (d.blend, d.color_mask, d.clear_color) =
                 (s.shadow.blend, s.shadow.color_mask, s.shadow.clear_color);
+            d.draw_buffer = s.shadow.draw_buffer;
+        }
+        if on(PIXEL_MODE) {
+            d.read_buffer = s.shadow.read_buffer;
         }
         if on(HINT) {
             d.hints = s.shadow.hints.clone();
@@ -2022,6 +2143,8 @@ impl Gl {
             .scissor
             .unwrap_or([0, 0, self.r.width as i32, self.r.height as i32]);
         self.r.scissor(x, y, w, h);
+        self.r
+            .set_buffers(draw_target(s.draw_buffer), read_target(s.read_buffer));
         let gl = &self.r.gl;
         let m = s.color_mask;
         unsafe {
@@ -2177,13 +2300,15 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
                 v.iter().map(|&x| x as f64).collect()
             }
             0x0b70 => g.depth_range.to_vec(),
-            0x0be1 => vec![s.blend.0 as f64],    // GL_BLEND_SRC
-            0x0be0 => vec![s.blend.1 as f64],    // GL_BLEND_DST
-            0x0b74 => vec![s.depth_func as f64], // GL_DEPTH_FUNC
-            0x0b45 => vec![s.cull_mode as f64],  // GL_CULL_FACE_MODE
-            0x8038 => vec![s.offset.0 as f64],   // GL_POLYGON_OFFSET_FACTOR
-            0x2a00 => vec![s.offset.1 as f64],   // GL_POLYGON_OFFSET_UNITS
-            0x0c22 => f(&s.clear_color),         // GL_COLOR_CLEAR_VALUE
+            0x0be1 => vec![s.blend.0 as f64],     // GL_BLEND_SRC
+            0x0be0 => vec![s.blend.1 as f64],     // GL_BLEND_DST
+            0x0b74 => vec![s.depth_func as f64],  // GL_DEPTH_FUNC
+            0x0b45 => vec![s.cull_mode as f64],   // GL_CULL_FACE_MODE
+            0x8038 => vec![s.offset.0 as f64],    // GL_POLYGON_OFFSET_FACTOR
+            0x2a00 => vec![s.offset.1 as f64],    // GL_POLYGON_OFFSET_UNITS
+            0x0c22 => f(&s.clear_color),          // GL_COLOR_CLEAR_VALUE
+            0x0c01 => vec![s.draw_buffer as f64], // GL_DRAW_BUFFER
+            0x0c02 => vec![s.read_buffer as f64], // GL_READ_BUFFER
             // The unpack state (table 6.20; the alignments are answered in mod.rs).
             0x0cf0 => vec![b(g.unpack.swap_bytes)], // GL_UNPACK_SWAP_BYTES
             0x0cf2 => vec![f64::from(g.unpack.row_length)], // GL_UNPACK_ROW_LENGTH
@@ -2892,12 +3017,22 @@ pub(super) fn copy_tex_image_2d(
         return list::error(list::GL_INVALID_ENUM);
     }
     let size_ok = |n: i32| (0..=MAX_TEXTURE_SIZE.saturating_add(2)).contains(&n);
+    if !(0..MAX_LEVELS).contains(&level) || !(0..=1).contains(&border) {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    // GL 1.1 spec 3.8.2: "internalformat may not be specified as 1, 2, 3, or 4" (unlike
+    // glTexImage2D). Mesa: main/teximage.c copytexture_error_check, after level and border.
+    if (1..=4).contains(&internal) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
     let Some(base) = Base::of(internal) else {
         return list::error(list::GL_INVALID_VALUE);
     };
-    if !(0..MAX_LEVELS).contains(&level) || !(0..=1).contains(&border) || !size_ok(w) || !size_ok(h)
-    {
+    if !size_ok(w) || !size_ok(h) {
         return list::error(list::GL_INVALID_VALUE);
+    }
+    if read_none() {
+        return list::error(list::GL_INVALID_OPERATION);
     }
     let rgba = read_framebuffer(x, y, w, h);
     define_level(
@@ -2951,6 +3086,9 @@ pub(super) fn copy_tex_sub_image_2d(
     };
     if !fits(xoff, w, l.w) || !fits(yoff, h, l.h) {
         return list::error(list::GL_INVALID_VALUE);
+    }
+    if read_none() {
+        return list::error(list::GL_INVALID_OPERATION);
     }
     if w == 0 || h == 0 {
         return;

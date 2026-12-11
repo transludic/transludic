@@ -144,6 +144,12 @@ fn copy_errors() {
         assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
         glCopyTexSubImage2D(ctx, GL_TEXTURE_1D, 0, 0, 0, 0, 0, 1, 1);
         assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+        // GL 1.1 spec 3.8.2: "internalformat may not be specified as 1, 2, 3, or 4" (piglit
+        // texturing/copyteximage.c; Mesa main/teximage.c copytexture_error_check).
+        for format in 1..=4 {
+            glCopyTexImage2D(ctx, GL_TEXTURE_2D, 0, format, 0, 0, 4, 4, 0);
+            assert_eq!(glGetError(ctx), GL_INVALID_ENUM, "internalformat {format}");
+        }
         assert_eq!(level_size(ctx), (4, 4));
         assert_eq!(texel(ctx), [255, 0, 0, 255]);
     });
