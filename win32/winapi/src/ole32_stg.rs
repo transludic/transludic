@@ -19,6 +19,10 @@ use crate::{
 
 pub const DLL: &str = "ole32_stg";
 
+// IStorage, its IStream and IEnumSTATSTG over a compound file (StgCreateDocfile and the rest).
+pub mod storage;
+pub use storage::{IEnumSTATSTG, IStorage, StgStream};
+
 pub const E_INVALIDARG: u32 = 0x8007_0057;
 pub const E_NOINTERFACE: u32 = 0x8000_4002;
 pub const E_OUTOFMEMORY: u32 = 0x8007_000e;
@@ -318,6 +322,8 @@ pub fn hglobal_of_lockbytes(obj: u32) -> Option<u32> {
 pub fn stream_write(ctx: &mut Context, stm: u32, pv: u32, cb: u32, pcb: u32) -> u32 {
     if state(|s| s.streams.contains_key(&stm)) {
         IStream::Write(ctx, stm, pv, cb, pcb)
+    } else if storage::is_stream(stm) {
+        StgStream::Write(ctx, stm, pv, cb, pcb)
     } else {
         crate::ole32::guest_method(ctx, stm, 4, &[pv, cb, pcb]).unwrap_or(E_FAIL)
     }
@@ -327,6 +333,8 @@ pub fn stream_write(ctx: &mut Context, stm: u32, pv: u32, cb: u32, pcb: u32) -> 
 pub fn stream_read(ctx: &mut Context, stm: u32, pv: u32, cb: u32, pcb: u32) -> u32 {
     if state(|s| s.streams.contains_key(&stm)) {
         IStream::Read(ctx, stm, pv, cb, pcb)
+    } else if storage::is_stream(stm) {
+        StgStream::Read(ctx, stm, pv, cb, pcb)
     } else {
         crate::ole32::guest_method(ctx, stm, 3, &[pv, cb, pcb]).unwrap_or(E_FAIL)
     }
