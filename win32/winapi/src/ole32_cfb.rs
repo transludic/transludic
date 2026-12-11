@@ -87,7 +87,7 @@ fn u64_at(b: &[u8], o: usize) -> Option<u64> {
 
 /// Whether `b` starts with the compound file signature ([MS-CFB] 2.2 Header Signature).
 pub fn is_compound(b: &[u8]) -> bool {
-    b.len() >= 512 && b[..8] == SIGNATURE
+    b.len() >= 512 && b.get(..8) == Some(&SIGNATURE[..])
 }
 
 /// [MS-CFB] 2.6.4: names compare by length first, then code unit by code unit upper-cased.
@@ -122,7 +122,7 @@ impl Reader<'_> {
         if off >= self.b.len() {
             return None;
         }
-        Some(&self.b[off..end.min(self.b.len())])
+        self.b.get(off..end.min(self.b.len()))
     }
 
     /// The sectors of a chain from `start`, None on a loop or a bad link.
@@ -194,11 +194,11 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
     let mut hops = 0usize;
     while difat_sect != ENDOFCHAIN && difat_sect != FREESECT && fat_sects.len() < n_fat {
         hops += 1;
-        if hops > b.len() / ssz + 1 {
+        if hops > (b.len() >> shift) + 1 {
             return None;
         }
         let sec = r.sector(difat_sect)?;
-        let per = ssz / 4 - 1;
+        let per = (ssz >> 2).saturating_sub(1);
         for i in 0..per {
             let s = u32_at(sec, 4 * i)?;
             if s != FREESECT {
@@ -208,18 +208,18 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
         difat_sect = u32_at(sec, 4 * per)?;
     }
     fat_sects.truncate(n_fat);
-    let mut fat = Vec::with_capacity(n_fat * ssz / 4);
+    let mut fat = Vec::new();
     for &s in &fat_sects {
         let sec = r.sector(s)?;
-        fat.extend((0..ssz / 4).map(|i| u32_at(sec, 4 * i).unwrap_or(FREESECT)));
+        fat.extend((0..ssz >> 2).map(|i| u32_at(sec, 4 * i).unwrap_or(FREESECT)));
     }
     r.fat = fat;
     // The directory.
     let dir = r.read_chain(dir_start, None)?;
-    let n_dir = dir.len() / 128;
+    let n_dir = dir.len() >> 7;
     let raw = |i: usize| dir.get(i * 128..i * 128 + 128);
     let root = raw(0)?;
-    if root[0x42] != Kind::Root as u8 {
+    if root.get(0x42) != Some(&(Kind::Root as u8)) {
         return None;
     }
     // The mini FAT and the mini stream (the root entry's stream).
@@ -228,7 +228,7 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
     } else {
         Vec::new()
     };
-    let minifat: Vec<u32> = (0..minifat_bytes.len() / 4)
+    let minifat: Vec<u32> = (0..minifat_bytes.len() >> 2)
         .filter_map(|i| u32_at(&minifat_bytes, 4 * i))
         .collect();
     let root_start = u32_at(root, 0x74)?;
@@ -241,9 +241,9 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
     let read_entry = |i: usize| -> Option<(Entry, u32, u32, u32)> {
         let e = raw(i)?;
         let nlen = (u16_at(e, 0x40)? as usize).min(64);
-        let units = nlen.saturating_sub(2) / 2;
+        let units = nlen.saturating_sub(2) >> 1;
         let name: Vec<u16> = (0..units).filter_map(|k| u16_at(e, 2 * k)).collect();
-        let kind = match e[0x42] {
+        let kind = match *e.get(0x42)? {
             1 => Kind::Storage,
             2 => Kind::Stream,
             5 => Kind::Root,
@@ -301,7 +301,7 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
             if *seen.get(iu)? {
                 return None; // a cycle or a shared node
             }
-            seen[iu] = true;
+            *seen.get_mut(iu)? = true;
             let (en, left, right, sub) = read_entry(iu)?;
             if en.kind == Kind::Root {
                 return None;
@@ -309,7 +309,7 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
             let is_storage = en.kind == Kind::Storage;
             let idx = out.entries.len();
             out.entries.push(Some(en));
-            out.entries[parent].as_mut()?.children.push(idx);
+            out.entries.get_mut(parent)?.as_mut()?.children.push(idx);
             if is_storage {
                 work.push((idx, sub));
             }
@@ -370,7 +370,7 @@ impl Compound {
     /// The file's bytes, version 3 (512-byte sectors).
     pub fn serialize(&self) -> Vec<u8> {
         const SSZ: usize = 512;
-        const PER: usize = SSZ / 4;
+        const PER: usize = 128;
         // Directory order: depth first from the root; each entry's new index.
         let mut order: Vec<usize> = Vec::new();
         let mut stack = vec![0usize];
@@ -385,7 +385,7 @@ impl Compound {
         }
         let mut newidx = vec![NOSTREAM; self.entries.len()];
         for (n, &i) in order.iter().enumerate() {
-            newidx[i] = n as u32;
+            set(&mut newidx, i, n as u32);
         }
         // Mini stream: small streams packed in 64-byte mini sectors.
         let mut ministream: Vec<u8> = Vec::new();
@@ -399,7 +399,7 @@ impl Compound {
                 continue;
             }
             if e.data.len() < MINI_CUTOFF {
-                let first = (ministream.len() / MINI_SECTOR) as u32;
+                let first = (ministream.len() >> 6) as u32;
                 let count = e.data.len().div_ceil(MINI_SECTOR);
                 for k in 0..count {
                     minifat.push(if k + 1 == count {
@@ -410,7 +410,7 @@ impl Compound {
                 }
                 ministream.extend_from_slice(&e.data);
                 ministream.resize(ministream.len().div_ceil(MINI_SECTOR) * MINI_SECTOR, 0);
-                start[n] = first;
+                set(&mut start, n, first);
             } else {
                 big.push((n, &e.data));
             }
@@ -438,10 +438,10 @@ impl Compound {
         let fat_first = 0usize;
         let difat_first = n_fat;
         for k in 0..n_fat {
-            fat[fat_first + k] = FATSECT;
+            set(&mut fat, fat_first + k, FATSECT);
         }
         for k in 0..n_difat {
-            fat[difat_first + k] = DIFSECT;
+            set(&mut fat, difat_first + k, DIFSECT);
         }
         let mut next = n_fat + n_difat;
         let mut alloc_chain = |count: usize, fat: &mut Vec<u32>| -> u32 {
@@ -450,11 +450,12 @@ impl Compound {
             }
             let first = next;
             for k in 0..count {
-                fat[first + k] = if k + 1 == count {
+                let v = if k + 1 == count {
                     ENDOFCHAIN
                 } else {
                     (first + k + 1) as u32
                 };
+                set(fat, first + k, v);
             }
             next += count;
             first as u32
@@ -467,12 +468,12 @@ impl Compound {
             big_start.push((*n, alloc_chain(sectors(d.len()), &mut fat)));
         }
         for (n, s) in big_start {
-            start[n] = s;
+            set(&mut start, n, s);
         }
         let mut out = vec![0u8; SSZ * (1 + total)];
         let sec = |s: usize| SSZ * (1 + s);
         // Header ([MS-CFB] 2.2).
-        out[..8].copy_from_slice(&SIGNATURE);
+        put(&mut out, 0, &SIGNATURE);
         let put16 =
             |o: &mut Vec<u8>, at: usize, v: u16| o[at..at + 2].copy_from_slice(&v.to_le_bytes());
         let put32 =
@@ -541,12 +542,12 @@ impl Compound {
         let write_run = |o: &mut Vec<u8>, first: u32, d: &[u8]| {
             if first != ENDOFCHAIN {
                 let base = sec(first as usize);
-                o[base..base + d.len()].copy_from_slice(d);
+                put(o, base, d);
             }
         };
         write_run(&mut out, mini_start, &ministream);
         for (n, d) in &big {
-            write_run(&mut out, start[*n], d);
+            write_run(&mut out, start.get(*n).copied().unwrap_or(ENDOFCHAIN), d);
         }
         // Directory: each storage's children as a balanced red-black tree.
         let mut links = vec![(NOSTREAM, NOSTREAM, NOSTREAM, 1u8); order.len()]; // left, right, child, color
@@ -564,7 +565,10 @@ impl Compound {
             });
             let ids: Vec<u32> = kids.iter().map(|&c| newidx[c]).collect();
             let depth = usize::BITS - ids.len().leading_zeros(); // levels of a balanced tree
-            links[n].2 = build_tree(&ids, 0, depth as usize, &mut links);
+            let root = build_tree(&ids, 0, depth as usize, &mut links);
+            if let Some(l) = links.get_mut(n) {
+                l.2 = root;
+            }
         }
         let dir_base = sec(dir_start as usize);
         for k in order.len()..dir_secs * 4 {
@@ -582,18 +586,28 @@ impl Compound {
                 put16(&mut out, o + 2 * k, *c);
             }
             put16(&mut out, o + 0x40, (2 * name.len() + 2) as u16);
-            out[o + 0x42] = e.kind as u8;
-            out[o + 0x43] = if n == 0 { 1 } else { links[n].3 };
-            put32(&mut out, o + 0x44, links[n].0);
-            put32(&mut out, o + 0x48, links[n].1);
-            put32(&mut out, o + 0x4c, links[n].2);
-            out[o + 0x50..o + 0x60].copy_from_slice(&e.clsid);
+            let l = links
+                .get(n)
+                .copied()
+                .unwrap_or((NOSTREAM, NOSTREAM, NOSTREAM, 1));
+            put(
+                &mut out,
+                o + 0x42,
+                &[e.kind as u8, if n == 0 { 1 } else { l.3 }],
+            );
+            put32(&mut out, o + 0x44, l.0);
+            put32(&mut out, o + 0x48, l.1);
+            put32(&mut out, o + 0x4c, l.2);
+            put(&mut out, o + 0x50, &e.clsid);
             put32(&mut out, o + 0x60, e.state_bits);
-            out[o + 0x64..o + 0x6c].copy_from_slice(&e.ctime.to_le_bytes());
-            out[o + 0x6c..o + 0x74].copy_from_slice(&e.mtime.to_le_bytes());
+            put(&mut out, o + 0x64, &e.ctime.to_le_bytes());
+            put(&mut out, o + 0x6c, &e.mtime.to_le_bytes());
             let (st, size) = match e.kind {
                 Kind::Root => (mini_start, ministream.len() as u64),
-                Kind::Stream => (start[n], e.data.len() as u64),
+                Kind::Stream => (
+                    start.get(n).copied().unwrap_or(ENDOFCHAIN),
+                    e.data.len() as u64,
+                ),
                 Kind::Storage => (0, 0),
             };
             let st = if e.kind == Kind::Stream && e.data.is_empty() {
@@ -602,7 +616,7 @@ impl Compound {
                 st
             };
             put32(&mut out, o + 0x74, st);
-            out[o + 0x78..o + 0x80].copy_from_slice(&size.to_le_bytes());
+            put(&mut out, o + 0x78, &size.to_le_bytes());
         }
         out
     }
@@ -614,6 +628,18 @@ impl Default for Compound {
     }
 }
 
+fn set(v: &mut [u32], i: usize, x: u32) {
+    if let Some(p) = v.get_mut(i) {
+        *p = x;
+    }
+}
+
+fn put(o: &mut [u8], at: usize, v: &[u8]) {
+    if let Some(d) = at.checked_add(v.len()).and_then(|end| o.get_mut(at..end)) {
+        d.copy_from_slice(v);
+    }
+}
+
 /// A balanced tree of the sorted `ids` (directory indexes); its root. Nodes on the deepest level
 /// of a tree with more than one level are red, the rest black: every path has the same number of
 /// black nodes and no red node has a red child ([MS-CFB] 2.6.4).
@@ -621,10 +647,12 @@ fn build_tree(ids: &[u32], level: usize, depth: usize, links: &mut [(u32, u32, u
     if ids.is_empty() {
         return NOSTREAM;
     }
-    let mid = ids.len() / 2;
-    let id = ids[mid];
-    let left = build_tree(&ids[..mid], level + 1, depth, links);
-    let right = build_tree(&ids[mid + 1..], level + 1, depth, links);
+    let (lo, hi) = ids.split_at(ids.len() >> 1);
+    let Some((&id, hi)) = hi.split_first() else {
+        return NOSTREAM;
+    };
+    let left = build_tree(lo, level + 1, depth, links);
+    let right = build_tree(hi, level + 1, depth, links);
     if let Some(l) = links.get_mut(id as usize) {
         l.0 = left;
         l.1 = right;

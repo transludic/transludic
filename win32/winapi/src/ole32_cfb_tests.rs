@@ -176,6 +176,10 @@ fn malformed_input_is_an_error() {
             let _ = parse(&b);
         }
     }
+    // A header FAT count of 0xffffffff: an error, not an allocation of it.
+    let mut b = good.clone();
+    b[0x2c..0x30].copy_from_slice(&[0xff; 4]);
+    assert!(parse(&b).is_err());
     // A FAT loop: the directory chain pointing at itself.
     let mut b = good.clone();
     let dir = u32_at(&b, 0x30).unwrap() as usize;
