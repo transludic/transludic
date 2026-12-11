@@ -24,25 +24,27 @@ mod batch6_tests;
 #[cfg(test)]
 mod batch7_tests;
 #[cfg(test)]
-mod finite_tests;
-#[cfg(test)]
-mod d3dx_imports_tests;
-#[cfg(test)]
 mod batch8_tests;
 #[cfg(test)]
 mod batch9_tests;
-#[cfg(test)]
-mod locale_named_tests;
 mod cxx;
 mod cxx_eh;
 #[cfg(test)]
 mod cxx_eh_tests;
+#[cfg(test)]
+mod d3dx_imports_tests;
 mod environ;
 #[cfg(test)]
 mod environ_tests;
+#[cfg(test)]
+mod finite_tests;
 mod heap;
 mod locale;
 mod locale_cp1252;
+#[cfg(test)]
+mod locale_named_tests;
+#[cfg(test)]
+mod locale_tests;
 mod locale_wine;
 mod math;
 mod mblen;
@@ -65,6 +67,8 @@ mod startup;
 mod startup_mutant_tests;
 mod stdio;
 #[cfg(test)]
+mod stdio_ms_tests;
+#[cfg(test)]
 mod stdio_mutant_tests;
 mod strftime;
 mod strftime_ms;
@@ -72,12 +76,14 @@ mod string;
 #[cfg(test)]
 mod tests;
 mod time;
+#[cfg(test)]
+mod time_tests;
+#[cfg(all(test, feature = "x64"))]
+mod time_x64_tests;
+mod tz;
 mod undname;
 #[cfg(test)]
 mod undname_tests;
-#[cfg(test)]
-mod time_tests;
-mod tz;
 pub mod version;
 mod wide;
 
@@ -184,6 +190,8 @@ struct State {
     ms_tzname: Option<[Vec<u8>; 2]>,
     /// Whether the time functions have run their one _tzset (tz::tz_init).
     tz_init_done: bool,
+    /// The _findfirst handles _findclose has closed (a second _findclose of one is 0).
+    closed_finds: std::collections::HashSet<u32>,
     /// _controlfp's control word.
     control_word: u32,
     /// File descriptors (lowio): index = fd.

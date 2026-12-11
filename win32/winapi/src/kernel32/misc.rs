@@ -91,10 +91,14 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
     true
 }
 
+// Wine: dlls/kernelbase/process.c SetEnvironmentVariableA (the name and value converted from
+// the ANSI code page)
 #[win32_derive::dllexport]
 pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpName.addr).to_string();
-    let value = (lpValue.addr != 0).then(|| ctx.memory.read_str(lpValue.addr).to_string());
+    // ANSI bytes decoded as the code page (issue 1129; GetEnvironmentVariableA encodes back).
+    let value =
+        (lpValue.addr != 0).then(|| super::env::from_ansi(ctx.memory.read_cstr(lpValue.addr)));
     super::env_set(&name, value);
     true
 }
@@ -108,6 +112,10 @@ pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u3
         crate::kernel32::exit_thread(ctx, dwExitCode);
     }
     log::warn!("TerminateThread({hThread:?}, {dwExitCode}): another thread isn't stopped");
+    crate::faked::faked!(
+        "kernel32",
+        "TerminateThread of another thread: TRUE, but the thread keeps running (threads take turns here)"
+    );
     true
 }
 
@@ -265,16 +273,22 @@ const GRANULARITY: u32 = 0x1_0000;
 
 /// A free, GRANULARITY-aligned range of `size` bytes (rounded up to whole units), from 64 KiB
 /// up as on Windows.
-fn find_aligned(mappings: &runtime::Mappings, size: u32) -> u32 {
-    let up = |a: u32| (a + GRANULARITY - 1) & !(GRANULARITY - 1);
-    let mut start = GRANULARITY;
+/// The lowest GRANULARITY-aligned address with `size` free bytes after it, if there is one
+/// below 4 GB (computed in 64 bits: a mapping ending at the top doesn't wrap, issue 1128).
+fn find_aligned(mappings: &runtime::Mappings, size: u64) -> Option<u32> {
+    let g = u64::from(GRANULARITY);
+    let up = |a: u64| a.div_ceil(g).saturating_mul(g);
+    let mut start = g;
     for m in mappings.vec() {
-        if m.addr >= start && m.addr - start >= size {
+        let addr = u64::from(m.addr);
+        if addr >= start && addr.saturating_sub(start) >= size {
             break;
         }
-        start = start.max(up(m.addr + m.size));
+        start = start.max(up(addr.saturating_add(u64::from(m.size))));
     }
-    start
+    u32::try_from(start)
+        .ok()
+        .filter(|&s| u64::from(s).saturating_add(size) <= 1 << 32)
 }
 
 // Wine: dlls/kernelbase/memory.c VirtualAlloc (NtAllocateVirtualMemory: a reservation at an
@@ -293,6 +307,12 @@ pub fn VirtualAlloc(
         "VirtualAlloc({:#x}, {dwSize:#x}, type {_flAllocationType:#x}, protect {flProtect:#x})",
         lpAddress.addr
     );
+    // A new allocation of 0 bytes: NULL with ERROR_INVALID_PARAMETER (kernel32 tests
+    // virtual.c 369-373). (At an address, a 0-byte commit of what is there keeps succeeding.)
+    if lpAddress.addr == 0 && dwSize == 0 {
+        kernel32::set_last_error(87);
+        return 0;
+    }
     let addr = if lpAddress.addr != 0 {
         virtual_alloc_at(
             &mut ctx.memory,
@@ -372,23 +392,36 @@ fn virtual_alloc_at(
 /// 256 MB and commits a few MB of it; the clear made the whole 256 MB resident, on wasm for
 /// good).
 fn virtual_alloc(mem: &mut runtime::Memory, k: &mut runtime::Mappings, dwSize: u32) -> u32 {
-    let size = (dwSize.max(1) + GRANULARITY - 1) & !(GRANULARITY - 1);
-    let addr = find_aligned(k, size);
-    let end = addr as usize + dwSize as usize;
-    if end > mem.bytes.len() {
+    // In 64 bits: a size near 4 GB rounds past 32 bits, which wrapped to a 0-byte reservation
+    // that "succeeded" (issue 1128). Wine: NtAllocateVirtualMemory's STATUS_NO_MEMORY,
+    // ERROR_NOT_ENOUGH_MEMORY.
+    let g = u64::from(GRANULARITY);
+    let size = u64::from(dwSize.max(1)).div_ceil(g).saturating_mul(g);
+    let fail = || {
         log::warn!("VirtualAlloc({dwSize:#x}): out of guest memory");
-        return 0;
+        kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        0
+    };
+    let Some(addr) = find_aligned(k, size) else {
+        return fail();
+    };
+    let end = u64::from(addr).saturating_add(u64::from(dwSize));
+    let (Ok(size32), Ok(end)) = (u32::try_from(size), usize::try_from(end)) else {
+        return fail();
+    };
+    if end > mem.bytes.len() {
+        return fail();
     }
     let clean_from = k.never_mapped_from() as usize;
     k.reserve(runtime::Mapping {
         desc: "VirtualAlloc".into(),
         addr,
-        size,
+        size: size32,
         section: false,
     });
     let used_end = end.min(clean_from);
-    if used_end > addr as usize {
-        mem.bytes[addr as usize..used_end].fill(0);
+    if let Some(bytes) = mem.bytes.get_mut(addr as usize..used_end) {
+        bytes.fill(0);
     }
     addr
 }
@@ -553,13 +586,19 @@ pub fn lstrcatW(ctx: &mut Context, lpString1: Ptr<u16>, lpString2: Ptr<u16>) -> 
             return None;
         }
         let units = ctx.memory.bytes.get(runtime::fold(addr) as usize..)?;
-        units.chunks_exact(2).position(|c| c == [0, 0]).map(|n| n as u32)
+        units
+            .chunks_exact(2)
+            .position(|c| c == [0, 0])
+            .map(|n| n as u32)
     };
     let Some(dst_len) = wlen(ctx, lpString1.addr) else {
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     };
-    let Some(end) = dst_len.checked_mul(2).and_then(|n| lpString1.addr.checked_add(n)) else {
+    let Some(end) = dst_len
+        .checked_mul(2)
+        .and_then(|n| lpString1.addr.checked_add(n))
+    else {
         kernel32::set_last_error(87);
         return 0;
     };

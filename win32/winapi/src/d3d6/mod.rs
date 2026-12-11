@@ -52,6 +52,8 @@ mod tests_device3_states;
 #[cfg(test)]
 mod tests_batch_a;
 #[cfg(test)]
+mod tests_detach_implicit;
+#[cfg(test)]
 mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_viewports;
