@@ -1985,7 +1985,6 @@ kernel32/event.rs::try_claim::arith::sem.count-=1 1
 kernel32/extra.rs::GetComputerNameW::arith::name.len()asu32+1 2
 kernel32/extra.rs::GetLogicalDriveStringsA::arith::b'A'+i 1
 kernel32/extra.rs::GetLogicalDriveStringsA::arith::out.len()asu32+1 2
-kernel32/extra.rs::GetLogicalDrives::arith::(cd.letter-b'A') 1
 kernel32/extra.rs::GetSystemInfo::arith::p+12 1
 kernel32/extra.rs::GetSystemInfo::arith::p+16 1
 kernel32/extra.rs::GetSystemInfo::arith::p+20 1
