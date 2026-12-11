@@ -39,12 +39,12 @@ const WGL_CONTEXT_MINOR_VERSION_ARB: u32 = 0x2092;
 const WGL_CONTEXT_PROFILE_MASK_ARB: u32 = 0x9126;
 const WGL_CONTEXT_CORE_PROFILE_BIT_ARB: u32 = 1;
 
-const GREEN: [u8; 4] = [0, 255, 0, 255];
-const RED: [u8; 4] = [255, 0, 0, 255];
+pub(super) const GREEN: [u8; 4] = [0, 255, 0, 255];
+pub(super) const RED: [u8; 4] = [255, 0, 0, 255];
 
 /// The test's GL front on a 64x64 window, its guest memory and process heap (a memory DC
 /// allocates its pixels there), or None without EGL.
-fn setup() -> Option<Context> {
+pub(super) fn setup() -> Option<Context> {
     crate::kernel32::init_state(0, 0..0);
     let glc = match super::egl::create() {
         Ok(g) => g,
@@ -61,14 +61,14 @@ fn setup() -> Option<Context> {
 }
 
 /// A memory DC with a pixel format, for wglCreateContext/wglMakeCurrent.
-fn memory_dc(ctx: &mut Context) -> u32 {
+pub(super) fn memory_dc(ctx: &mut Context) -> u32 {
     let dc = crate::gdi32::CreateCompatibleDC(ctx, crate::gdi32::HDC::null()).to_raw();
     assert!(wglSetPixelFormat(ctx, dc, 1, 0));
     dc
 }
 
 /// The 1x1 RGBA image `px` into the bound texture (from guest memory at SCRATCH).
-fn tex_image(ctx: &mut Context, px: [u8; 4]) {
+pub(super) fn tex_image(ctx: &mut Context, px: [u8; 4]) {
     ctx.memory.write::<[u8; 4]>(SCRATCH, px);
     glTexImage2D(
         ctx,
@@ -87,7 +87,7 @@ fn tex_image(ctx: &mut Context, px: [u8; 4]) {
 /// GL 1.x: clear to black and draw a full-viewport quad textured with the bound texture (in
 /// white under GL_MODULATE, the initial environment: the texel itself); the pixel at the
 /// window's center.
-fn draw_textured(ctx: &mut Context) -> [u8; 4] {
+pub(super) fn draw_textured(ctx: &mut Context) -> [u8; 4] {
     glClearColor(ctx, 0., 0., 0., 0.);
     glClear(ctx, GL_COLOR_BUFFER_BIT);
     glEnable(ctx, GL_TEXTURE_2D);
@@ -128,7 +128,7 @@ fn core_shader(ctx: &mut Context, kind: u32, at: u32, src: &str) -> u32 {
 /// The core profile: draw a red triangle covering its framebuffer `fb` (a 1x1 texture), with
 /// its own program, vertex array and buffer, texture on unit 0 and a 1x1 viewport: every GLES
 /// binding the GL 1.x front's draws rely on is changed.
-fn core_draws(ctx: &mut Context) {
+pub(super) fn core_draws(ctx: &mut Context) {
     use crate::opengl32_core as core;
     glGenTextures(ctx, 1, SCRATCH);
     let tex = ctx.memory.read::<u32>(SCRATCH);

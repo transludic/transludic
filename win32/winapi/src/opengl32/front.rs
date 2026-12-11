@@ -1112,12 +1112,13 @@ pub fn resize(w: u32, h: u32) {
 }
 
 /// wglMakeCurrent of the core profile (opengl32_core), which draws through the same GLES
-/// context: what this context has pending is drawn first, in order and with its state.
-pub fn lend_to_core() {
+/// context: what this context has pending is drawn first, in order and with its state. True
+/// if the context came from the front (Renderer::lend).
+pub fn lend_to_core() -> bool {
     with(|g| {
         g.flush();
-        g.r.lend();
-    });
+        g.r.lend()
+    })
 }
 
 /// wglMakeCurrent of a GL 1.x context: if the core profile drew since `lend_to_core`, set the

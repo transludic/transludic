@@ -15,6 +15,8 @@ mod contexts;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod copytex_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
+mod core_switch_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
 mod drawbuffer_core_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod drawbuffer_tests;
@@ -822,9 +824,7 @@ pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
     } else if hglrc != crate::opengl32_core::HGLRC_CORE {
         other_thread("wglMakeCurrent", hglrc);
     }
-    if hglrc == crate::opengl32_core::HGLRC_CORE && !crate::opengl32_core::active() {
-        front::lend_to_core();
-    }
+    // Takes the shared GLES context from the GL 1.x front (front::lend_to_core) if it had it.
     crate::opengl32_core::make_current(hglrc);
     // The compatibility front's one handle; GL 1.x front handles count from the same number.
     crate::gl::make_current(!gl1() && hglrc == HGLRC);

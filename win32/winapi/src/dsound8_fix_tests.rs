@@ -146,14 +146,7 @@ fn set_fx_removes_all_and_refuses_effects() {
                 IDirectSoundBuffer8::SetFX(&mut ctx, fx, 0, 0, codes),
                 E_INVALIDARG
             );
-            // Effects asked for: refused, each code DSFXR_UNKNOWN (5).
-            ctx.memory.write::<[u32; 2]>(codes, [0xdead, 0xdead]);
-            assert_eq!(
-                IDirectSoundBuffer8::SetFX(&mut ctx, fx, 2, desc, codes),
-                CONTROLUNAVAIL
-            );
-            assert_eq!(ctx.memory.read::<[u32; 2]>(codes), [5, 5]);
-            assert!(crate::faked::snapshot_json().contains("SetFX"));
+            // Effects asked for: dsound_setfx_tests (each made through CoCreateInstance).
         },
     );
 }

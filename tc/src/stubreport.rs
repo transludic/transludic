@@ -1507,8 +1507,7 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
     let mut com: BTreeMap<&str, Vec<String>> = BTreeMap::new(); // iface dll -> evidence
     for &(dll, factory, ifaces) in FACTORIES {
         // DirectInputCreateA: dinput7's object when the layout opts in, else dinput's.
-        if factory == "DirectInputCreateA" && (ifaces == "dinput7") != dinput7_opted_in(&dynamic)
-        {
+        if factory == "DirectInputCreateA" && (ifaces == "dinput7") != dinput7_opted_in(&dynamic) {
             continue;
         }
         let mut why = Vec::new();

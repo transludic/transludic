@@ -42,7 +42,12 @@ fn dinput7_devices_are_classified_as_dinput8s() {
         .find(|(i, _, _)| i == "IDirectInputDevice8")
         .expect("dinput7's devices listed");
     assert_eq!(*owner, "dinput8");
-    for m in ["GetCapabilities", "SetDataFormat", "Acquire", "GetDeviceState"] {
+    for m in [
+        "GetCapabilities",
+        "SetDataFormat",
+        "Acquire",
+        "GetDeviceState",
+    ] {
         assert!(methods.iter().any(|x| x == m), "{m} in {methods:?}");
         assert!(
             !matches!(
