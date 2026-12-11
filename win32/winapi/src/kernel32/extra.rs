@@ -344,6 +344,7 @@ pub fn GetDriveTypeW(ctx: &mut Context, lpRootPathName: u32) -> u32 {
     drive_type(root)
 }
 
+// Wine: dlls/kernelbase/volume.c GetLogicalDrives (the mount manager's drive letters)
 #[win32_derive::dllexport]
 pub fn GetLogicalDrives(_ctx: &mut Context) -> u32 {
     logical_drives_mask()
@@ -383,12 +384,17 @@ pub fn GetLogicalDriveStringsW(ctx: &mut Context, nBufferLength: u32, lpBuffer: 
     let mut units: Vec<u16> = Vec::new();
     for i in 0..26u8 {
         if mask & (1 << i) != 0 {
-            units.extend_from_slice(&[u16::from(b'A' + i), u16::from(b':'), u16::from(b'\\'), 0]);
+            units.extend_from_slice(&[
+                u16::from(b'A'.saturating_add(i)),
+                u16::from(b':'),
+                u16::from(b'\\'),
+                0,
+            ]);
         }
     }
     let count = units.len() as u32;
-    if count + 1 > nBufferLength {
-        return count + 1;
+    if count.saturating_add(1) > nBufferLength {
+        return count.saturating_add(1);
     }
     units.push(0);
     let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
@@ -430,8 +436,8 @@ fn volume_name_for_mount_point(path: &str, size: u32) -> Result<String, u32> {
         [l, b':', b'\\'] if l.is_ascii_alphabetic() => l.to_ascii_uppercase(),
         _ => return Err(ERROR_FILE_NOT_FOUND),
     };
-    let index = letter - b'A';
-    if logical_drives_mask() & (1 << index) == 0 {
+    let index = u32::from(letter.saturating_sub(b'A'));
+    if logical_drives_mask() & 1u32.checked_shl(index).unwrap_or(0) == 0 {
         return Err(ERROR_FILE_NOT_FOUND);
     }
     Ok(format!(
@@ -442,13 +448,17 @@ fn volume_name_for_mount_point(path: &str, size: u32) -> Result<String, u32> {
 
 /// GetLogicalDrives without a Context: C: and the CD-ROM's letter (file::cdrom).
 fn logical_drives_mask() -> u32 {
-    let cd = super::file::cdrom().map_or(0, |cd| 1 << (cd.letter - b'A'));
+    let cd = super::file::cdrom().map_or(0, |cd| {
+        1u32.checked_shl(u32::from(cd.letter.saturating_sub(b'A')))
+            .unwrap_or(0)
+    });
     1 << 2 | cd // C:
 }
 
 /// GetVolumeNameForVolumeMountPointW: volume_name_for_mount_point's name, NUL-terminated (50
 /// WCHARs). A NULL path or volume buffer crashes on Windows XP (volume.c:273-279); here it is
 /// ERROR_INVALID_PARAMETER.
+// Wine: dlls/kernelbase/volume.c GetVolumeNameForVolumeMountPointW
 #[win32_derive::dllexport]
 pub fn GetVolumeNameForVolumeMountPointW(
     ctx: &mut Context,
