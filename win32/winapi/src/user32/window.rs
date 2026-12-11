@@ -254,7 +254,10 @@ pub(crate) fn dump_frame<'a>(
         super::script::EXIT_AFTER_FRAMES.load(Ordering::Relaxed),
         n.saturating_add(1),
     ) {
-        log::info!("THESEUS_EXIT_AFTER_FRAMES: {} frames presented, exiting", n.saturating_add(1));
+        log::info!(
+            "THESEUS_EXIT_AFTER_FRAMES: {} frames presented, exiting",
+            n.saturating_add(1)
+        );
         std::process::exit(0);
     }
     crate::interp::cold_report();
@@ -500,10 +503,54 @@ pub fn ShowWindow(
     hWnd: HWND,
     _nCmdShow: u32, /* SHOW_WINDOW_CMD */
 ) -> bool {
+    const WS_MINIMIZE: u32 = 0x2000_0000;
+    const WS_MAXIMIZE: u32 = 0x0100_0000;
+    // The window's state before (None: not a table window), and its GA_PARENT: a child's
+    // parent, else none (the desktop).
+    let before = super::wnd::with_window(hWnd, |w| {
+        let parent = if w.style & 0x4000_0000 != 0 {
+            w.parent
+        } else {
+            0
+        };
+        (w.visible, w.style, parent)
+    });
     let was_visible = super::set_visible(hWnd, _nCmdShow);
     super::wnd::min_max_for_show(hWnd, _nCmdShow);
     if _nCmdShow != 0 {
         super::take_host_window(_ctx, hWnd.to_raw());
+    }
+    // Wine: dlls/win32u/window.c show_window. SW_HIDE: once hidden, the active window has
+    // another activated (activate_other_window) and the focus goes back to the parent.
+    let mut activated_host = false;
+    if let Some((visible, style, parent)) = before {
+        let min_max = style & (WS_MINIMIZE | WS_MAXIMIZE) != 0;
+        if _nCmdShow == 0 {
+            if visible {
+                super::activate::leaving(_ctx, hWnd.to_raw());
+                if super::wnd::focus_window() == hWnd.to_raw() {
+                    let parent = if parent == DESKTOP_HWND { 0 } else { parent };
+                    super::wnd::SetFocus(_ctx, HWND::from_raw(parent));
+                }
+            }
+        } else {
+            // Nothing to do (`goto done`): SW_SHOW of a shown window; SW_SHOWNORMAL, SW_RESTORE
+            // or SW_SHOWDEFAULT of a shown one neither minimized nor maximized; SW_SHOWMAXIMIZED
+            // of a shown maximized one; an unknown command. SW_SHOWNOACTIVATE (4), SW_MINIMIZE
+            // (6), SW_SHOWMINNOACTIVE (7), SW_SHOWNA (8) and SW_FORCEMINIMIZE (11) don't
+            // activate; the rest activate a top-level window (set_window_pos).
+            let done = match _nCmdShow {
+                5 => visible,
+                1 | 9 | 10 => visible && !min_max,
+                3 => visible && style & WS_MAXIMIZE != 0,
+                4 | 6 | 7 | 8 | 11 => true,
+                2 => false,
+                _ => true,
+            };
+            if !done {
+                activated_host = super::activate::activate_shown(_ctx, hWnd.to_raw(), true);
+            }
+        }
     }
     let is_host = state()
         .window
@@ -513,13 +560,18 @@ pub fn ShowWindow(
     if !is_host {
         return was_visible;
     }
-    // The window comes up focused; games often wait for activation before
-    // running their main loop.
     use super::message::{WM, post_message};
-    post_message(hWnd, WM::SHOWWINDOW as u32, 1, 0);
-    post_message(hWnd, WM::ACTIVATEAPP as u32, 1, 0);
-    post_message(hWnd, WM::ACTIVATE as u32, 1, 0); // WA_ACTIVE
-    post_message(hWnd, WM::SETFOCUS as u32, 0, 0);
+    if _nCmdShow != 0 {
+        post_message(hWnd, WM::SHOWWINDOW as u32, 1, 0);
+    }
+    // The legacy host window (no table window) comes up focused each time; a table window's
+    // activation by this call gets them posted in place of the sent ones (activate_shown's
+    // quiet activation). Games often wait for activation before running their main loop.
+    if (before.is_none() && _nCmdShow != 0) || activated_host {
+        post_message(hWnd, WM::ACTIVATEAPP as u32, 1, 0);
+        post_message(hWnd, WM::ACTIVATE as u32, 1, 0); // WA_ACTIVE
+        post_message(hWnd, WM::SETFOCUS as u32, 0, 0);
+    }
     true
 }
 
@@ -1248,10 +1300,17 @@ pub fn SetWindowPos(
     if !set_window_pos(ctx, hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags) {
         return false;
     }
+    const SWP_HIDEWINDOW: u32 = 0x80;
     if uFlags & SWP_SHOWWINDOW != 0 {
         let cmd = if uFlags & SWP_NOACTIVATE != 0 { 8 } else { 5 }; // SW_SHOWNA, SW_SHOW
         super::set_visible(hWnd, cmd);
         super::take_host_window(ctx, hWnd.to_raw());
+    }
+    // Wine: dlls/win32u/window.c set_window_pos: without SWP_NOACTIVATE (or SWP_HIDEWINDOW), a
+    // top-level window that isn't minimized is made the foreground one (a child's
+    // WM_CHILDACTIVATE isn't sent).
+    if uFlags & (SWP_NOACTIVATE | SWP_HIDEWINDOW) == 0 {
+        super::activate::activate_shown(ctx, hWnd.to_raw(), false);
     }
     true
 }

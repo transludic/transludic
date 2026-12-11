@@ -863,6 +863,7 @@ pub(crate) fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u
             &name,
             0x4000_0000, /* GENERIC_WRITE */
             super::CreationDisposition::CREATE_NEW,
+            0x80, // FILE_ATTRIBUTE_NORMAL
         );
         if !h.is_invalid() {
             super::event::close(h);

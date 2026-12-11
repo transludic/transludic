@@ -41,9 +41,23 @@ fn console_more_as_wine() {
         // FillConsoleOutputAttribute: NULL count refused; a fill wraps and is cut at the end.
         assert!(!FillConsoleOutputAttribute(ctx, out, 0x1e, 5, at(0, 0), 0));
         assert_eq!(super::super::GetLastError(ctx), ERROR_INVALID_ACCESS);
-        assert!(FillConsoleOutputAttribute(ctx, out, 0x1e, 100, at(70, 0), n));
+        assert!(FillConsoleOutputAttribute(
+            ctx,
+            out,
+            0x1e,
+            100,
+            at(70, 0),
+            n
+        ));
         assert_eq!(rd(ctx, n), 100);
-        assert!(FillConsoleOutputAttribute(ctx, out, 0x1e, 100, at(70, 149), n));
+        assert!(FillConsoleOutputAttribute(
+            ctx,
+            out,
+            0x1e,
+            100,
+            at(70, 149),
+            n
+        ));
         assert_eq!(rd(ctx, n), 10, "cut at the buffer's end");
         assert!(FillConsoleOutputAttribute(ctx, out, 0x1e, 5, at(0, 150), n));
         assert_eq!(rd(ctx, n), 0, "a row past the buffer");
@@ -53,21 +67,56 @@ fn console_more_as_wine() {
         for (i, b) in b"hello".iter().enumerate() {
             ctx.memory.write::<u8>(text + i as u32, *b);
         }
-        assert!(WriteConsoleOutputCharacterA(ctx, out, text, 5, at(78, 0), n));
+        assert!(WriteConsoleOutputCharacterA(
+            ctx,
+            out,
+            text,
+            5,
+            at(78, 0),
+            n
+        ));
         assert_eq!(rd(ctx, n), 5);
-        assert!(WriteConsoleOutputCharacterA(ctx, out, text, 5, at(77, 149), n));
+        assert!(WriteConsoleOutputCharacterA(
+            ctx,
+            out,
+            text,
+            5,
+            at(77, 149),
+            n
+        ));
         assert_eq!(rd(ctx, n), 3);
         // conhost.c write_output: a start column past the row (or negative, as unsigned) writes
         // nothing.
-        assert!(WriteConsoleOutputCharacterA(ctx, out, text, 5, at(80, 0), n));
+        assert!(WriteConsoleOutputCharacterA(
+            ctx,
+            out,
+            text,
+            5,
+            at(80, 0),
+            n
+        ));
         assert_eq!(rd(ctx, n), 0);
-        assert!(WriteConsoleOutputCharacterA(ctx, out, text, 5, at(-1, 1), n));
+        assert!(WriteConsoleOutputCharacterA(
+            ctx,
+            out,
+            text,
+            5,
+            at(-1, 1),
+            n
+        ));
         assert_eq!(rd(ctx, n), 0);
         assert!(WriteConsoleOutputCharacterA(ctx, out, 0, 0, at(0, 0), n));
         assert_eq!(rd(ctx, n), 0);
         assert!(!WriteConsoleOutputCharacterA(ctx, out, 0, 5, at(0, 0), n));
         assert_eq!(super::super::GetLastError(ctx), ERROR_INVALID_ACCESS);
-        assert!(!WriteConsoleOutputCharacterA(ctx, out, text, 5, at(0, 0), 0));
+        assert!(!WriteConsoleOutputCharacterA(
+            ctx,
+            out,
+            text,
+            5,
+            at(0, 0),
+            0
+        ));
         assert_eq!(super::super::GetLastError(ctx), ERROR_INVALID_ACCESS);
 
         // WriteConsoleW: the count asked.
@@ -85,10 +134,16 @@ fn console_more_as_wine() {
         // No console input here: reads fail with ERROR_INVALID_HANDLE and a count of 0.
         ctx.memory.write::<u32>(n, 7);
         assert!(!ReadConsoleW(ctx, stdin, text, 4, n, 0));
-        assert_eq!((rd(ctx, n), super::super::GetLastError(ctx)), (0, ERROR_INVALID_HANDLE));
+        assert_eq!(
+            (rd(ctx, n), super::super::GetLastError(ctx)),
+            (0, ERROR_INVALID_HANDLE)
+        );
         ctx.memory.write::<u32>(n, 7);
         assert!(!ReadConsoleInputW(ctx, stdin, text, 1, n));
-        assert_eq!((rd(ctx, n), super::super::GetLastError(ctx)), (0, ERROR_INVALID_HANDLE));
+        assert_eq!(
+            (rd(ctx, n), super::super::GetLastError(ctx)),
+            (0, ERROR_INVALID_HANDLE)
+        );
         assert!(FreeConsole(ctx));
     });
 }

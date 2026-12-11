@@ -16,35 +16,35 @@ pub mod palette;
 pub mod surface;
 mod surface1;
 mod surface7;
-pub mod types;
+#[cfg(test)]
+mod tests_dc_pitch;
 #[cfg(test)]
 mod tests_display_mode;
 #[cfg(test)]
+mod tests_enum_surfaces;
+#[cfg(test)]
 mod tests_focus_window;
 #[cfg(test)]
+mod tests_getdc;
+#[cfg(test)]
+mod tests_getdc_lock;
+#[cfg(test)]
 mod tests_raster;
+#[cfg(test)]
+mod tests_replaced_teardown;
+#[cfg(test)]
+mod tests_review_fixes;
 #[cfg(test)]
 mod tests_scanline_ifaces;
 #[cfg(test)]
 mod tests_two_objects;
 #[cfg(test)]
+mod tests_vidmem;
+pub mod types;
+#[cfg(test)]
 mod wine_probe_tests;
 #[cfg(test)]
 mod wine_probe_tests_enum;
-#[cfg(test)]
-mod tests_review_fixes;
-#[cfg(test)]
-mod tests_replaced_teardown;
-#[cfg(test)]
-mod tests_getdc;
-#[cfg(test)]
-mod tests_enum_surfaces;
-#[cfg(test)]
-mod tests_getdc_lock;
-#[cfg(test)]
-mod tests_vidmem;
-#[cfg(test)]
-mod tests_dc_pitch;
 
 pub use clipper::IDirectDrawClipper;
 pub use ddraw::*;

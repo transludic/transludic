@@ -1,8 +1,11 @@
+#[cfg(test)]
+mod accel_tests;
+mod activate;
+#[cfg(test)]
+mod activate_tests;
 mod caret;
 #[cfg(test)]
 mod caret_tests;
-#[cfg(test)]
-mod accel_tests;
 mod cursor_file;
 #[cfg(test)]
 mod cursor_file_tests;
@@ -13,9 +16,9 @@ mod dialog_wine_tests;
 mod display;
 mod extra;
 pub(crate) mod fullscreen;
+mod mfc;
 #[cfg(test)]
 mod tests_fullscreen;
-mod mfc;
 pub use mfc::*;
 pub(crate) mod guestmem;
 mod input;
@@ -24,9 +27,9 @@ mod keystate_tests;
 mod legacy;
 mod menu;
 #[cfg(test)]
-mod menu_tests;
-#[cfg(test)]
 mod menu_review_tests;
+#[cfg(test)]
+mod menu_tests;
 #[cfg(test)]
 mod menu_track_tests;
 mod message;
@@ -37,18 +40,14 @@ pub(crate) mod paint;
 mod rect;
 mod resource;
 pub(crate) mod script;
-mod text;
 #[cfg(test)]
-mod tlj_basics_tests;
-mod window;
+mod tests_dialog_keys;
 #[cfg(test)]
-mod tests_wsprintf_bounds;
+mod tests_dialog_proc;
 #[cfg(test)]
 mod tests_guest_ptrs;
 #[cfg(test)]
-mod tests_sys_color_brush;
-#[cfg(test)]
-mod tests_thread_quit;
+mod tests_mfc;
 #[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
@@ -56,13 +55,17 @@ mod tests_retro_minor;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
-mod tests_mfc;
+mod tests_sys_color_brush;
 #[cfg(test)]
-mod tests_dialog_keys;
-#[cfg(test)]
-mod tests_dialog_proc;
+mod tests_thread_quit;
 #[cfg(test)]
 mod tests_wndproc_guard;
+#[cfg(test)]
+mod tests_wsprintf_bounds;
+mod text;
+#[cfg(test)]
+mod tlj_basics_tests;
+mod window;
 #[cfg(test)]
 mod wine_tests;
 mod winstation;
@@ -76,13 +79,13 @@ use std::{
 };
 
 pub use caret::*;
+pub use cursor_file::*;
 pub use dde::*;
 pub use dialog::*;
 pub use display::*;
 pub use extra::*;
 pub use input::*;
 pub use legacy::*;
-pub use cursor_file::*;
 pub use menu::*;
 pub use message::*;
 pub use misc::*;

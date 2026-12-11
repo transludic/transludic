@@ -15,6 +15,12 @@ mod contexts;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod copytex_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
+mod core_switch_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod drawbuffer_core_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod drawbuffer_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
 mod drawpixels_tests;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod egl;
@@ -22,6 +28,8 @@ mod front;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod glcov_tests;
 mod imm;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod index_tests;
 mod legacy;
 mod lighting;
 pub(crate) mod list;
@@ -33,6 +41,8 @@ pub(crate) mod render;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod switch_tests;
 mod texenv;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod texfloat_tests;
 pub(crate) mod unpack;
 pub use compat::*;
 pub use front::*;
@@ -818,9 +828,7 @@ pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
     } else if hglrc != crate::opengl32_core::HGLRC_CORE {
         other_thread("wglMakeCurrent", hglrc);
     }
-    if hglrc == crate::opengl32_core::HGLRC_CORE && !crate::opengl32_core::active() {
-        front::lend_to_core();
-    }
+    // Takes the shared GLES context from the GL 1.x front (front::lend_to_core) if it had it.
     crate::opengl32_core::make_current(hglrc);
     // The compatibility front's one handle; GL 1.x front handles count from the same number.
     crate::gl::make_current(!gl1() && hglrc == HGLRC);
@@ -1786,6 +1794,7 @@ pub fn glGetTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     );
 }
 
+// Mesa: main/buffers.c _mesa_ReadBuffer (front.rs read_buffer)
 #[win32_derive::dllexport]
 pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1799,13 +1808,10 @@ pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "glReadBuffer/glDrawBuffer ignored on the GL 1.x front: always the back buffer"
-    );
+    front::read_buffer(a0);
 }
 
+// Mesa: main/buffers.c _mesa_DrawBuffer (front.rs draw_buffer)
 #[win32_derive::dllexport]
 pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1819,11 +1825,7 @@ pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "glReadBuffer/glDrawBuffer ignored on the GL 1.x front: always the back buffer"
-    );
+    front::draw_buffer(a0);
 }
 
 #[win32_derive::dllexport]

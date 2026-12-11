@@ -121,7 +121,9 @@ fn set_initial_bits(ctx: &mut Context, dst: u32, w: u32, h: u32, bpp: u32, bits:
     let mut out = Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(4));
     for y in 0..h as usize {
         for x in 0..w as usize {
-            let at = y.saturating_mul(stride).saturating_add(x.saturating_mul(bytes_pp));
+            let at = y
+                .saturating_mul(stride)
+                .saturating_add(x.saturating_mul(bytes_pp));
             let px = src.get(at..at.saturating_add(bytes_pp)).unwrap_or_default();
             if let [b, g, r, rest @ ..] = px {
                 out.extend_from_slice(&[*r, *g, *b, rest.first().copied().unwrap_or(0)]);

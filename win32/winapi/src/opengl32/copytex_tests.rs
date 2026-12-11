@@ -88,31 +88,34 @@ fn level_size(ctx: &mut Context) -> (i32, i32) {
 /// from the framebuffer as it is then (5.4: the command is compiled, not its result).
 #[test]
 fn copies_from_the_framebuffer() {
-    crate::test_util::in_own_process(concat!(module_path!(), "::copies_from_the_framebuffer"), || {
-        let Some(mut ctx) = setup() else {
-            return;
-        };
-        let ctx = &mut ctx;
-        bind(ctx);
-        clear(ctx, [1., 0., 0., 1.]);
-        glCopyTexImage2D(ctx, GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 4, 4, 0);
-        assert_eq!(glGetError(ctx), GL_NO_ERROR);
-        assert_eq!(level_size(ctx), (4, 4));
-        assert_eq!(texel(ctx), [255, 0, 0, 255]);
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::copies_from_the_framebuffer"),
+        || {
+            let Some(mut ctx) = setup() else {
+                return;
+            };
+            let ctx = &mut ctx;
+            bind(ctx);
+            clear(ctx, [1., 0., 0., 1.]);
+            glCopyTexImage2D(ctx, GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 4, 4, 0);
+            assert_eq!(glGetError(ctx), GL_NO_ERROR);
+            assert_eq!(level_size(ctx), (4, 4));
+            assert_eq!(texel(ctx), [255, 0, 0, 255]);
 
-        clear(ctx, [0., 1., 0., 1.]);
-        glCopyTexSubImage2D(ctx, GL_TEXTURE_2D, 0, 0, 0, 8, 8, 4, 4);
-        assert_eq!(glGetError(ctx), GL_NO_ERROR);
-        assert_eq!(texel(ctx), [0, 255, 0, 255]);
+            clear(ctx, [0., 1., 0., 1.]);
+            glCopyTexSubImage2D(ctx, GL_TEXTURE_2D, 0, 0, 0, 8, 8, 4, 4);
+            assert_eq!(glGetError(ctx), GL_NO_ERROR);
+            assert_eq!(texel(ctx), [0, 255, 0, 255]);
 
-        glNewList(ctx, 1, GL_COMPILE);
-        glCopyTexSubImage2D(ctx, GL_TEXTURE_2D, 0, 0, 0, 8, 8, 4, 4);
-        glEndList(ctx);
-        clear(ctx, [0., 0., 1., 1.]);
-        glCallList(ctx, 1);
-        assert_eq!(glGetError(ctx), GL_NO_ERROR);
-        assert_eq!(texel(ctx), [0, 0, 255, 255]);
-    });
+            glNewList(ctx, 1, GL_COMPILE);
+            glCopyTexSubImage2D(ctx, GL_TEXTURE_2D, 0, 0, 0, 8, 8, 4, 4);
+            glEndList(ctx);
+            clear(ctx, [0., 0., 1., 1.]);
+            glCallList(ctx, 1);
+            assert_eq!(glGetError(ctx), GL_NO_ERROR);
+            assert_eq!(texel(ctx), [0, 0, 255, 255]);
+        },
+    );
 }
 
 /// 3.8.2 (and 3.8.1's rules for the image they define): a target other than GL_TEXTURE_2D is
@@ -144,6 +147,12 @@ fn copy_errors() {
         assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
         glCopyTexSubImage2D(ctx, GL_TEXTURE_1D, 0, 0, 0, 0, 0, 1, 1);
         assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
+        // GL 1.1 spec 3.8.2: "internalformat may not be specified as 1, 2, 3, or 4" (piglit
+        // texturing/copyteximage.c; Mesa main/teximage.c copytexture_error_check).
+        for format in 1..=4 {
+            glCopyTexImage2D(ctx, GL_TEXTURE_2D, 0, format, 0, 0, 4, 4, 0);
+            assert_eq!(glGetError(ctx), GL_INVALID_ENUM, "internalformat {format}");
+        }
         assert_eq!(level_size(ctx), (4, 4));
         assert_eq!(texel(ctx), [255, 0, 0, 255]);
     });

@@ -45,8 +45,8 @@ pub(crate) fn initial_cwd() -> &'static std::path::Path {
     CWD.get_or_init(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
 }
 
-pub use super::cwd::{change_dir, set_current_dir};
 pub(crate) use super::cwd::current_dir_win;
+pub use super::cwd::{change_dir, set_current_dir};
 
 /// THESEUS_CWD=<Windows path>: the program's current directory at start (a launcher's working
 /// directory, e.g. C:\WC2R\x86), instead of C:\ (the host's cwd).
@@ -126,17 +126,63 @@ pub(crate) struct FileSite {
 /// Err(5), ERROR_ACCESS_DENIED: `path` is a directory only the overlay has (see
 /// overlay_only_dir), never a real file made to mask it.
 pub(crate) fn resolve_for_write(path: &str, keep: bool) -> Result<std::path::PathBuf, u32> {
+    resolve_for_write_undo(path, keep).map(|(p, _)| p)
+}
+
+/// What resolve_for_write made for a write open (a real copy, its real directories, a whiteout),
+/// so an open that then fails can take it back (issue 1274): `undo` removes only what this call
+/// made, never a file, directory or whiteout that was there before.
+#[must_use]
+pub(crate) struct CopyUp {
+    root: std::path::PathBuf,
+    dirs: Vec<std::path::PathBuf>,
+    /// The real copy, when this call made it (no real file was there).
+    file: Option<std::path::PathBuf>,
+    /// The whiteout this call added.
+    whiteout: Option<std::path::PathBuf>,
+}
+
+impl CopyUp {
+    pub(crate) fn undo(self) {
+        if let Some(f) = &self.file
+            && let Err(e) = host::fs::remove_file(f)
+        {
+            log::warn!("copy-up undo: {}: {e}", f.display());
+        }
+        if let Some(w) = &self.whiteout {
+            super::whiteout::remove(&self.root, w);
+        }
+        for d in self.dirs.iter().rev() {
+            if let Err(e) = host::fs::remove_dir(d) {
+                log::warn!("copy-up undo: {}: {e}", d.display());
+            }
+        }
+    }
+}
+
+/// resolve_for_write, with what it made (see CopyUp).
+pub(crate) fn resolve_for_write_undo(
+    path: &str,
+    keep: bool,
+) -> Result<(std::path::PathBuf, CopyUp), u32> {
     if overlay_only_dir(path) {
         return Err(5);
     }
     let site = resolve_site(path);
     let root = initial_cwd();
+    let mut made = CopyUp {
+        root: root.to_path_buf(),
+        dirs: Vec::new(),
+        file: None,
+        whiteout: None,
+    };
     let Some(ov) = site.overlay else {
         // (A file made in a directory only the overlay has: its real directories first.)
-        make_real_parents(root, &site.real);
-        return Ok(redirect(&site.real).unwrap_or(site.real));
+        made.dirs = make_real_parents_made(root, &site.real);
+        return Ok((redirect(&site.real).unwrap_or(site.real), made));
     };
-    make_real_parents(root, &site.real);
+    made.dirs = make_real_parents_made(root, &site.real);
+    let had_real = host::fs::exists(&site.real);
     // A handle opened earlier still reads the overlay's copy, so it won't see this change
     // (on Windows every handle sees one file): reported.
     if FILE_PATHS
@@ -163,7 +209,15 @@ pub(crate) fn resolve_for_write(path: &str, keep: bool) -> Result<std::path::Pat
             .map(|_| ())
     };
     match copied {
-        Ok(()) => super::whiteout::add(root, &site.real),
+        Ok(()) => {
+            if !had_real {
+                made.file = Some(site.real.clone());
+            }
+            if !super::whiteout::is(root, &site.real) {
+                made.whiteout = Some(site.real.clone());
+            }
+            super::whiteout::add(root, &site.real);
+        }
         // The real path is still returned: the write never reaches the overlay (the overlay's
         // copy keeps shadowing it, so the program won't see its change: reported).
         Err(e) => {
@@ -174,7 +228,7 @@ pub(crate) fn resolve_for_write(path: &str, keep: bool) -> Result<std::path::Pat
             );
         }
     }
-    Ok(site.real)
+    Ok((site.real, made))
 }
 
 /// Whether guest `path` names a directory only THESEUS_OVERLAY has (no real file or directory
@@ -211,14 +265,23 @@ pub(crate) fn resolve_for_create(path: &str) -> Result<std::path::PathBuf, u32> 
 /// overlay, so a file or directory can be made there (a directory missing from both layers
 /// stays missing: ERROR_PATH_NOT_FOUND as on Windows).
 pub(crate) fn make_real_parents(root: &std::path::Path, real: &std::path::Path) {
+    make_real_parents_made(root, real);
+}
+
+/// make_real_parents, answering the directories it made, outermost first.
+fn make_real_parents_made(
+    root: &std::path::Path,
+    real: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    let mut made = Vec::new();
     let Some(ov) = overlay() else {
-        return;
+        return made;
     };
     let Some(parent) = real.parent() else {
-        return;
+        return made;
     };
     let Ok(rel) = parent.strip_prefix(root) else {
-        return;
+        return made;
     };
     let mut dir = root.to_path_buf();
     for comp in rel.components() {
@@ -227,9 +290,11 @@ pub(crate) fn make_real_parents(root: &std::path::Path, real: &std::path::Path) 
             continue;
         }
         if overlay_dir(ov, root, &dir).is_none() || host::fs::create_dir(&dir).is_err() {
-            return;
+            return made;
         }
+        made.push(dir.clone());
     }
+    made
 }
 
 /// The `FileSite` of guest path `path`.
@@ -629,10 +694,10 @@ pub(super) fn create_file_with_attributes(
     let read_only = attrs & FILE_ATTRIBUTE_READONLY != 0;
     // TRUNCATE_EXISTING without GENERIC_WRITE: create_file's ERROR_INVALID_PARAMETER comes
     // before the read-only check's ERROR_ACCESS_DENIED (a parameter error is found first).
-    let bad_truncate = matches!(disposition, CreationDisposition::TRUNCATE_EXISTING)
-        && access & 0x4000_0000 == 0;
+    let bad_truncate =
+        matches!(disposition, CreationDisposition::TRUNCATE_EXISTING) && access & 0x4000_0000 == 0;
     if bad_truncate || !read_only && !super::wide::any_read_only() {
-        return create_file(name, access, disposition);
+        return create_file(name, access, disposition, attrs);
     }
     let path = resolve_path(name);
     let marked = super::wide::read_only_attr(&path) != 0;
@@ -649,7 +714,7 @@ pub(super) fn create_file_with_attributes(
     }
     let existed = host::fs::exists(&path);
     let replaces = matches!(disposition, CreationDisposition::CREATE_ALWAYS);
-    let h = create_file(name, access, disposition);
+    let h = create_file(name, access, disposition, attrs);
     if !h.is_invalid() && (!existed || replaces) {
         // Resolved again: create_file may have copied an overlaid file up to the real tree,
         // and the mark belongs on that copy, never on the shared overlay's.
@@ -845,6 +910,7 @@ pub(super) fn create_file(
     name: &str,
     dwDesiredAccess: u32,
     dwCreationDisposition: CreationDisposition,
+    dwFlagsAndAttributes: u32,
 ) -> crate::HANDLE {
     // An empty name isn't a file (it would resolve to the current directory, whose reads fail
     // forever): the Dark Engine opens "" for an unset path and reads until it gets data.
@@ -886,17 +952,27 @@ pub(super) fn create_file(
         CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING
     );
     let creates = !matches!(dwCreationDisposition, CreationDisposition::OPEN_EXISTING);
-    // A directory only the overlay has isn't a file, for any disposition or access:
-    // ERROR_ACCESS_DENIED (see overlay_only_dir; TRUNCATE_EXISTING without GENERIC_WRITE was
-    // refused above, 87, as Windows orders them), never a real file masking it (issue 1268).
-    if overlay_only_dir(name) {
-        super::set_last_error(5); // ERROR_ACCESS_DENIED
-        return crate::HANDLE::invalid();
+    // A directory at the name, a real one or one only the overlay has, is never opened, made
+    // or copied up as a file (issues 1268, 1275, 1276; TRUNCATE_EXISTING without GENERIC_WRITE
+    // was refused above, 87, as Windows orders them).
+    let real = resolve_real(name);
+    if is_merged_dir(&real) {
+        return open_directory(
+            &real,
+            dwDesiredAccess,
+            dwCreationDisposition,
+            dwFlagsAndAttributes,
+        );
     }
+    // (A copy-up is taken back if the open then fails: issue 1274.)
+    let mut copy_up = None;
     let resolved = if (write || replaces)
         && !matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
     {
-        resolve_for_write(name, !replaces)
+        resolve_for_write_undo(name, !replaces).map(|(p, made)| {
+            copy_up = Some(made);
+            p
+        })
     } else if creates {
         // A file made in a directory only the overlay has: its real directories first.
         resolve_for_create(name)
@@ -948,13 +1024,20 @@ pub(super) fn create_file(
         CreationDisposition::OPEN_ALWAYS | CreationDisposition::CREATE_ALWAYS
     );
     let existed = opens_or_creates && host::fs::exists(&path);
-    match opts.open(&path) {
+    let opened = opts.open(&path);
+    #[cfg(test)]
+    let opened = if FAIL_NEXT_OPEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        Err(std::io::Error::other("injected (fail_next_open)"))
+    } else {
+        opened
+    };
+    match opened {
         Ok(file) => {
             // provenance: wine-informed dlls/kernelbase/file.c CreateFileW
             // Success sets the last error: ERROR_ALREADY_EXISTS when OPEN_ALWAYS or
             // CREATE_ALWAYS found the file, else 0 (issue 0633).
             super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
-            let handle = lock().objects.add(Object::File(file));
+            let handle = add_file_handle(file, &path, dwDesiredAccess);
             {
                 use super::change::*;
                 let truncated = matches!(
@@ -972,16 +1055,6 @@ pub(super) fn create_file(
                     );
                 }
             }
-            FILE_PATHS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(Default::default)
-                .insert(handle.to_raw(), path.clone());
-            FILE_ACCESS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(Default::default)
-                .insert(handle.to_raw(), dwDesiredAccess);
             log::debug!("CreateFile({name:?}) = {handle:?}");
             if write && echoed(name) {
                 ECHO.lock().unwrap().push(handle.to_raw());
@@ -989,6 +1062,9 @@ pub(super) fn create_file(
             handle
         }
         Err(err) => {
+            if let Some(made) = copy_up {
+                made.undo();
+            }
             if first_failure(&path) {
                 log::warn!("CreateFile({name:?} => {path:?}): {err}");
             } else {
@@ -1015,6 +1091,103 @@ pub(super) fn create_file(
             if plain_open && err.kind() == std::io::ErrorKind::NotFound {
                 missing(name, Some((code, generation)));
             }
+            crate::HANDLE::invalid()
+        }
+    }
+}
+
+/// A handle to host file `file`, opened at `path` with `access` (handle_path, FILE_ACCESS).
+fn add_file_handle(file: host::fs::File, path: &std::path::Path, access: u32) -> crate::HANDLE {
+    let handle = lock().objects.add(Object::File(file));
+    FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(handle.to_raw(), path.to_path_buf());
+    FILE_ACCESS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(handle.to_raw(), access);
+    handle
+}
+
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+/// Tests: create_file's next host open fails (after its copy-up), as a host error would.
+#[cfg(test)]
+static FAIL_NEXT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(super) fn fail_next_open() {
+    FAIL_NEXT_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+// provenance: wine-informed dlls/kernelbase/file.c CreateFileW
+/// CreateFile of a directory (`real`, resolve_real's path; a directory in the real tree or only
+/// in THESEUS_OVERLAY). Without FILE_FLAG_BACKUP_SEMANTICS it is ERROR_ACCESS_DENIED for every
+/// disposition (Wine's kernel32 tests file.c test_CreateFile, the directory loop 4572-4601,
+/// Windows' results: CREATE_NEW too, never ERROR_FILE_EXISTS). With it, OPEN_EXISTING and
+/// OPEN_ALWAYS open the directory for any access (test_CreateFileA 1423-1445,
+/// test_CreateFileW 1706-1710), the last error 0, or ERROR_ALREADY_EXISTS for OPEN_ALWAYS as
+/// kernelbase's CreateFileW sets it for an opened file; nothing is made or copied up.
+fn open_directory(
+    real: &std::path::Path,
+    access: u32,
+    disposition: CreationDisposition,
+    flags: u32,
+) -> crate::HANDLE {
+    if flags & FILE_FLAG_BACKUP_SEMANTICS == 0 {
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return crate::HANDLE::invalid();
+    }
+    match disposition {
+        CreationDisposition::OPEN_EXISTING | CreationDisposition::OPEN_ALWAYS => {}
+        // ntdll's tests file.c 222-246 accept a name collision or access denied for these on
+        // a directory (FILE_CREATE, FILE_OVERWRITE(_IF)): the collision, ERROR_FILE_EXISTS,
+        // for CREATE_NEW; ERROR_ACCESS_DENIED for the others. Which Windows gives is unchecked.
+        CreationDisposition::CREATE_NEW => {
+            crate::faked::faked!(
+                "kernel32",
+                "CreateFile(FILE_FLAG_BACKUP_SEMANTICS, CREATE_NEW) of a directory: ERROR_FILE_EXISTS unverified"
+            );
+            super::set_last_error(80); // ERROR_FILE_EXISTS
+            return crate::HANDLE::invalid();
+        }
+        CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING => {
+            crate::faked::faked!(
+                "kernel32",
+                "CreateFile(FILE_FLAG_BACKUP_SEMANTICS, CREATE_ALWAYS/TRUNCATE_EXISTING) of a directory: ERROR_ACCESS_DENIED unverified"
+            );
+            super::set_last_error(5); // ERROR_ACCESS_DENIED
+            return crate::HANDLE::invalid();
+        }
+    }
+    // The host directory: the real one, else the overlay's.
+    let dir = if host::fs::is_dir(real) {
+        Some(real.to_path_buf())
+    } else {
+        overlay_dir_of(real)
+    };
+    let opened = dir
+        .as_ref()
+        .map(|d| (d, host::fs::OpenOptions::new().read(true).open(d)));
+    match opened {
+        Some((dir, Ok(file))) => {
+            let opened_always = matches!(disposition, CreationDisposition::OPEN_ALWAYS);
+            super::set_last_error(if opened_always { 183 } else { 0 });
+            add_file_handle(file, dir, access)
+        }
+        other => {
+            if let Some((dir, Err(e))) = other {
+                log::warn!("CreateFile of directory {}: {e}", dir.display());
+            }
+            // (The browser's file store has no directories to open.)
+            crate::faked::faked!(
+                "kernel32",
+                "CreateFile(FILE_FLAG_BACKUP_SEMANTICS) of a directory the host can't open: ERROR_ACCESS_DENIED"
+            );
+            super::set_last_error(5); // ERROR_ACCESS_DENIED
             crate::HANDLE::invalid()
         }
     }
@@ -1565,16 +1738,7 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    match set_current_dir(&name) {
-        Ok(()) => {
-            log::debug!("SetCurrentDirectoryA({name:?})");
-            true
-        }
-        Err(err) => {
-            log::warn!("SetCurrentDirectoryA({name:?}): {err}");
-            false
-        }
-    }
+    super::wide::set_current_directory(&name, "SetCurrentDirectoryA")
 }
 
 /// State of an in-progress FindFirstFile/FindNextFile iteration.
@@ -1885,9 +2049,10 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         Some(0) => ("/", pattern.get(1..).unwrap_or("")),
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
         // "D:*.*": the drive's current directory, "*.*" (issues 1245, 1249).
-        None if drive_letter(&pattern).is_some() => {
-            (pattern.get(..2).unwrap_or(""), pattern.get(2..).unwrap_or(""))
-        }
+        None if drive_letter(&pattern).is_some() => (
+            pattern.get(..2).unwrap_or(""),
+            pattern.get(2..).unwrap_or(""),
+        ),
         None => (".", &pattern[..]),
     };
     // A directory other than a drive's root lists "." and ".." first, as Windows (and Wine:

@@ -83,6 +83,13 @@ pub struct Windows {
     /// The window CreateWindowEx is creating and its name, decoded as the call gave it (A or
     /// W): DefWindowProc's WM_NCCREATE takes it, whichever of A/W the procedure is.
     pub creating_title: Option<(u32, Vec<u16>)>,
+    /// Each window's creating thread (activate.rs window_thread; absent: the main thread).
+    pub threads: BTreeMap<u32, u32>,
+    /// Each thread's active window (0: none), once one was activated (activate.rs).
+    pub active: BTreeMap<u32, u32>,
+    /// The foreground thread (Some(0): none, the desktop has it); None until a window is first
+    /// activated, when the main thread's active window is the foreground one.
+    pub foreground: Option<u32>,
 }
 
 const WS_CHILD: u32 = 0x4000_0000;
@@ -305,12 +312,19 @@ fn copy_menu_name(ctx: &mut Context, name: u32, wide: bool) -> u32 {
     let mut bytes: Vec<u8> = if wide {
         text.iter().flat_map(|c| c.to_le_bytes()).collect()
     } else {
-        text.iter().map(|&c| crate::kernel32::unicode_to_cp1252(c).unwrap_or(b'?')).collect()
+        text.iter()
+            .map(|&c| crate::kernel32::unicode_to_cp1252(c).unwrap_or(b'?'))
+            .collect()
     };
     bytes.extend_from_slice(if wide { &[0, 0] } else { &[0] });
-    let Ok(len) = u32::try_from(bytes.len()) else { return 0 };
+    let Ok(len) = u32::try_from(bytes.len()) else {
+        return 0;
+    };
     // (A full heap: no menu name, as an unreadable one.)
-    let Some(copy) = crate::kernel32::lock().process_heap.try_alloc(&mut ctx.memory, len) else {
+    let Some(copy) = crate::kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, len)
+    else {
         return 0;
     };
     if !crate::guest::write_bytes(&mut ctx.memory, copy, &bytes) {
@@ -543,7 +557,12 @@ pub fn create_window_ex(
     let (wndproc, wnd_extra, unicode, class_menu) = {
         let ws = state().windows.borrow();
         let c = ws.classes.iter().find(|c| c.atom == atom).unwrap();
-        (c.wndproc, window_extra_len(c.wnd_extra), c.unicode, c.menu_name)
+        (
+            c.wndproc,
+            window_extra_len(c.wnd_extra),
+            c.unicode,
+            c.menu_name,
+        )
     };
     // (A class whose procedure is the builtin DefDlgProc: the window takes the CreateWindowEx
     // call's kind, as Wine's builtin winproc gives a window of either kind.)
@@ -614,9 +633,11 @@ pub fn create_window_ex(
         hwnd
     };
     log::info!("CreateWindowEx({key:?}, {title:?}, {w}x{h}, style {style:#x}) = {hwnd:#x}");
-    if top_level && style & WS_VISIBLE != 0 {
-        note_activated(hwnd);
-    }
+    state()
+        .windows
+        .borrow_mut()
+        .threads
+        .insert(hwnd, ctx.thread_id);
     if top_level && state().window.borrow().is_none() {
         state().create_host_window(HWND::from_raw(hwnd), &title, x, y, w as u32, h as u32);
     } else if top_level && style & WS_VISIBLE != 0 {
@@ -649,7 +670,10 @@ pub fn create_window_ex(
     ctx.cpu.regs.esp = saved_esp;
     if !ok {
         log::warn!("CreateWindowEx: creation refused by the window procedure");
+        // (WM_CREATE may have activated it: Wine destroys it, so another is activated.)
+        super::activate::leaving(ctx, hwnd);
         state().windows.borrow_mut().windows.remove(&hwnd);
+        super::activate::forget(hwnd);
         // The window's menu goes with it (Wine: the failed creation's NtUserDestroyWindow,
         // destroy_window's NtUserDestroyMenu).
         if has_menu && menu != 0 {
@@ -674,9 +698,13 @@ pub fn create_window_ex(
         (y as u32) << 16 | (x as u32 & 0xffff),
     );
     // Created visible: shown, so painted (Wine: dlls/user32/win.c WIN_CreateWindowEx shows a
-    // WS_VISIBLE window, which exposes it).
+    // WS_VISIBLE window, which exposes it), and a top-level one activated (its show is a
+    // set_window_pos without SWP_NOACTIVATE).
     if style & WS_VISIBLE != 0 {
         super::paint::invalidate_all(hwnd);
+        if top_level && is_window(hwnd) {
+            super::activate::activate_shown(ctx, hwnd, false);
+        }
     }
     Some(HWND::from_raw(hwnd))
 }
@@ -687,13 +715,18 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     if !state().windows.borrow().windows.contains_key(&hwnd) {
         return false;
     }
+    // The active window being destroyed: another is activated first (Wine: dlls/win32u/window.c
+    // send_destroy_message, activate_other_window).
+    super::activate::leaving(ctx, hwnd);
     send_message(ctx, hwnd, WM_DESTROY, 0, 0);
     send_message(ctx, hwnd, WM_NCDESTROY, 0, 0);
     // A window that isn't a child destroys its menu (Wine: dlls/win32u/window.c destroy_window,
     // NtUserDestroyMenu of a top-level window's menu).
-    let menu = with_window(hWnd, |w| (w.style & (WS_CHILD | WS_POPUP) != WS_CHILD).then_some(w.id))
-        .flatten()
-        .filter(|&m| m != 0 && super::menu::is_menu(m));
+    let menu = with_window(hWnd, |w| {
+        (w.style & (WS_CHILD | WS_POPUP) != WS_CHILD).then_some(w.id)
+    })
+    .flatten()
+    .filter(|&m| m != 0 && super::menu::is_menu(m));
     if let Some(m) = menu {
         super::DestroyMenu(ctx, m);
     }
@@ -713,6 +746,7 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     ws.last_active.remove(&hwnd);
     ws.texts.remove(&hwnd);
     drop(ws);
+    super::activate::forget(hwnd);
     super::paint::forget(hwnd);
     // Its timers go too (Wine: server/queue.c queue_cleanup_window frees the window's timers;
     // issue 1017: they kept firing for the dead window).
@@ -962,16 +996,11 @@ pub fn IsWindowVisible(_ctx: &mut Context, hWnd: HWND) -> bool {
 
 /// ShowWindow's bookkeeping (window.rs posts the activation messages).
 pub fn set_visible(hwnd: HWND, cmd: u32) -> bool {
+    // (Activation is the caller's: activate.rs activate_shown.)
     let r = with_window(hwnd, |w| {
         w.style_hidden = false;
         (std::mem::replace(&mut w.visible, cmd != 0), w.style)
     });
-    // SW_SHOWNOACTIVATE (4), SW_SHOWMINNOACTIVE (7) and SW_SHOWNA (8) show without activating.
-    if let Some((_, style)) = r {
-        if style & WS_CHILD == 0 && !matches!(cmd, 0 | 4 | 7 | 8) {
-            note_activated(hwnd.to_raw());
-        }
-    }
     // Shown: its whole area is exposed, so invalidated and erased (Wine: show_window,
     // set_window_pos with SWP_SHOWWINDOW; server/window.c expose_window).
     if r.is_some_and(|(was, _)| !was) && cmd != 0 {
@@ -980,20 +1009,6 @@ pub fn set_visible(hwnd: HWND, cmd: u32) -> bool {
         super::paint::expose_in_parent(hwnd.to_raw());
     }
     r.is_some_and(|(was, _)| was)
-}
-
-/// A top-level window was activated (shown, or created visible): it is its own and each of its
-/// owners' last active popup. Wine: server/window.c make_window_active.
-fn note_activated(hwnd: u32) {
-    let mut ws = state().windows.borrow_mut();
-    let mut owner = hwnd;
-    for _ in 0..64 {
-        ws.last_active.insert(owner, hwnd);
-        match ws.windows.get(&owner) {
-            Some(w) if w.style & WS_CHILD == 0 && w.parent != 0 => owner = w.parent,
-            _ => break,
-        }
-    }
 }
 
 /// Wine: dlls/win32u/window.c get_last_active_popup (server/window.c get_window_info: the last
@@ -1123,7 +1138,9 @@ pub(crate) fn top_level_windows() -> Vec<u32> {
 
 /// Set and clear bits of a table window's extended style (the legacy host window keeps none).
 pub(crate) fn update_ex_style(hwnd: u32, set: u32, clear: u32) {
-    with_window(HWND::from_raw(hwnd), |w| w.ex_style = (w.ex_style & !clear) | set);
+    with_window(HWND::from_raw(hwnd), |w| {
+        w.ex_style = (w.ex_style & !clear) | set
+    });
 }
 
 /// A known window's procedure (GetWindowLongPtr(GWLP_WNDPROC)); None for a window user32 doesn't
@@ -1136,7 +1153,9 @@ pub(crate) fn window_proc(hwnd: u32) -> Option<u32> {
 /// W procedure (IsWindowUnicode): Wine's wined3d_register_window and restore_wndproc subclass
 /// with SetWindowLongPtrW or A as the window already is (dlls/wined3d/wined3d_main.c).
 pub(crate) fn replace_window_proc(hwnd: u32, wndproc: u32) -> Option<u32> {
-    with_window(HWND::from_raw(hwnd), |w| std::mem::replace(&mut w.wndproc, wndproc))
+    with_window(HWND::from_raw(hwnd), |w| {
+        std::mem::replace(&mut w.wndproc, wndproc)
+    })
 }
 
 /// A known window's rect (None for an unknown hWnd).
@@ -1176,16 +1195,18 @@ pub fn AdjustWindowRectEx(
     true
 }
 
+/// Wine: dlls/win32u/input.c NtUserSetActiveWindow (activate.rs set_active): the previous
+/// active window of the calling thread; 0 for an invalid window (ERROR_INVALID_WINDOW_HANDLE).
 #[win32_derive::dllexport]
 pub fn SetActiveWindow(ctx: &mut Context, hWnd: HWND) -> HWND {
-    let prev = GetFocus(ctx);
-    let _ = hWnd;
-    prev
+    HWND::from_raw(super::activate::set_active(ctx, hWnd.to_raw()))
 }
 
+/// Wine: dlls/win32u/input.c NtUserSetForegroundWindow (activate.rs set_foreground_window):
+/// FALSE with ERROR_INVALID_WINDOW_HANDLE for a handle that isn't a window.
 #[win32_derive::dllexport]
-pub fn SetForegroundWindow(_ctx: &mut Context, _hWnd: HWND) -> bool {
-    true
+pub fn SetForegroundWindow(ctx: &mut Context, hWnd: HWND) -> bool {
+    super::activate::set_foreground_window(ctx, hWnd.to_raw(), false, false)
 }
 
 #[win32_derive::dllexport]
@@ -1679,7 +1700,7 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_DISABLED: u32 = 0x0800_0000;
 const WS_MINIMIZE: u32 = 0x2000_0000;
-const WM_SETFOCUS: u32 = 0x0007;
+pub(crate) const WM_SETFOCUS: u32 = 0x0007;
 const WM_KILLFOCUS: u32 = 0x0008;
 const WM_ENABLE: u32 = 0x000a;
 const WM_CANCELMODE: u32 = 0x001f;
@@ -1823,7 +1844,7 @@ fn style_of(hwnd: u32) -> u32 {
 
 /// The focus window: SetFocus's, else (never set) the host window, which ShowWindow brings up
 /// focused.
-fn focus_window() -> u32 {
+pub(crate) fn focus_window() -> u32 {
     let focus = state().windows.borrow().focus;
     focus.unwrap_or_else(|| {
         state()
@@ -1844,8 +1865,8 @@ pub fn GetFocus(_ctx: &mut Context) -> HWND {
 /// ERROR_INVALID_WINDOW_HANDLE; the focus window already is 0 (unchanged); a disabled or
 /// minimized window, or one under a disabled or minimized ancestor, can't take it (0). The old
 /// focus window gets WM_KILLFOCUS (wParam: the new one), the new one WM_SETFOCUS (wParam: the
-/// old one); the result is the old one. Activating the new focus window's top-level window
-/// (NtUserSetActiveWindow) isn't done: the host window is always the active one here.
+/// old one); the result is the old one. The new focus window's top-level window is activated
+/// first when it isn't the active one (and made the foreground one when nothing is active).
 #[win32_derive::dllexport]
 pub fn SetFocus(ctx: &mut Context, hWnd: HWND) -> HWND {
     let hwnd = hWnd.to_raw();
@@ -1877,18 +1898,56 @@ pub fn SetFocus(ctx: &mut Context, hWnd: HWND) -> HWND {
             }
             top = parent;
         }
+        // Activate the top-level window if needed (legacy host window: always active).
+        if state().windows.borrow().windows.contains_key(&top) {
+            let active = state()
+                .windows
+                .borrow()
+                .active
+                .get(&ctx.thread_id)
+                .copied()
+                .unwrap_or(0);
+            if active == 0 && !super::activate::set_foreground_window(ctx, top, false, false) {
+                return HWND::null();
+            }
+            let active = super::activate::active_window(ctx.thread_id);
+            if top != active {
+                if super::activate::set_active_window(ctx, top, false, false, 0, false).is_none()
+                    || !is_window(hwnd)
+                    || super::activate::active_window(ctx.thread_id) != top
+                {
+                    return HWND::null();
+                }
+            }
+        }
     } else if previous == 0 {
         return HWND::null(); // nothing to do
+    }
+    HWND::from_raw(set_focus_window(ctx, hwnd))
+}
+
+/// Wine: dlls/win32u/input.c set_focus_window: the focus moves to `hwnd` (0: none) without
+/// checks; the old focus window gets WM_KILLFOCUS, the new one WM_SETFOCUS; the old one.
+pub(crate) fn set_focus_window(ctx: &mut Context, hwnd: u32) -> u32 {
+    set_focus_window_ex(ctx, hwnd, true)
+}
+
+/// set_focus_window; `notify_new` false: the new focus window's WM_SETFOCUS isn't sent (the
+/// host window's quiet activation, for which ShowWindow posts it).
+pub(crate) fn set_focus_window_ex(ctx: &mut Context, hwnd: u32, notify_new: bool) -> u32 {
+    let previous = focus_window();
+    if previous == hwnd {
+        return previous;
     }
     state().windows.borrow_mut().focus = Some(hwnd);
     if previous != 0 {
         send_to_window(ctx, previous, WM_KILLFOCUS, hwnd, 0);
     }
     // (The old focus window's procedure may have moved the focus elsewhere meanwhile.)
-    if hwnd != 0 && focus_window() == hwnd && is_window(hwnd) {
+    if notify_new && hwnd != 0 && focus_window() == hwnd && is_window(hwnd) {
         send_to_window(ctx, hwnd, WM_SETFOCUS, previous, 0);
     }
-    HWND::from_raw(previous)
+    previous
 }
 
 /// Wine: dlls/win32u/input.c set_capture_window (server/queue.c set_capture_window: a handle

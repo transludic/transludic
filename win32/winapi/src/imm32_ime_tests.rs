@@ -32,7 +32,11 @@ fn window(hwnd: u32) {
         visible: false,
         style_hidden: false,
     };
-    crate::user32::state().windows.borrow_mut().windows.insert(hwnd, info);
+    crate::user32::state()
+        .windows
+        .borrow_mut()
+        .windows
+        .insert(hwnd, info);
 }
 
 fn rd(ctx: &Context, addr: u32) -> u32 {
@@ -58,7 +62,11 @@ fn ime_path_without_an_ime() {
         let p = ImmLockIMC(ctx, himc);
         assert_ne!(p, 0);
         assert_eq!(rd(ctx, p + 4), 0, "fOpen");
-        assert_eq!((rd(ctx, p + 24), rd(ctx, p + 28)), (0, 0), "conversion, sentence");
+        assert_eq!(
+            (rd(ctx, p + 24), rd(ctx, p + 28)),
+            (0, 0),
+            "conversion, sentence"
+        );
         for i in 0..4 {
             assert_eq!(rd(ctx, p + 152 + 32 * i), !0, "cfCandForm[{i}].dwIndex");
         }

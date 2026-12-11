@@ -26,9 +26,11 @@ fn setup() -> Context {
 fn read_back(ctx: &mut Context, hbm: HBITMAP, w: i32, h: i32) -> Vec<u32> {
     let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
     assert!(!gdi32::SelectObject(ctx, dc, hbm.into()).is_null());
-    ctx.memory.write::<[u32; 3]>(INFO, [40, w as u32, (-h) as u32]);
+    ctx.memory
+        .write::<[u32; 3]>(INFO, [40, w as u32, (-h) as u32]);
     ctx.memory.write::<[u16; 2]>(INFO + 12, [1, 32]);
-    ctx.memory.write::<[u32; 6]>(INFO + 16, [0, (w * h * 4) as u32, 0, 0, 0, 0]);
+    ctx.memory
+        .write::<[u32; 6]>(INFO + 16, [0, (w * h * 4) as u32, 0, 0, 0, 0]);
     crate::guest::fill(&mut ctx.memory, OUT, (w * h * 4) as usize, 0xaa);
     let n = gdi32::GetDIBits(ctx, dc, hbm, 0, h as u32, OUT, INFO, 0);
     assert_eq!(n, h, "GetDIBits lines");
@@ -40,13 +42,18 @@ fn read_back(ctx: &mut Context, hbm: HBITMAP, w: i32, h: i32) -> Vec<u32> {
 #[test]
 fn create_bitmap_32_bit_initial_bits_read_back() {
     crate::test_util::in_own_process(
-        concat!(module_path!(), "::create_bitmap_32_bit_initial_bits_read_back"),
+        concat!(
+            module_path!(),
+            "::create_bitmap_32_bit_initial_bits_read_back"
+        ),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
             // opengl.c: CreateBitmap(4, 4, 1, bpp, pixels) with every byte 0xcd; distinct pixels
             // here so rows and channels can't swap unseen.
-            let px: Vec<u32> = (0..16u32).map(|i| 0x0011_2233u32.wrapping_mul(i + 1)).collect();
+            let px: Vec<u32> = (0..16u32)
+                .map(|i| 0x0011_2233u32.wrapping_mul(i + 1))
+                .collect();
             for (i, v) in px.iter().enumerate() {
                 ctx.memory.write::<u32>(BITS_IN + 4 * i as u32, *v);
             }
@@ -61,7 +68,10 @@ fn create_bitmap_32_bit_initial_bits_read_back() {
 #[test]
 fn create_bitmap_24_bit_rows_are_word_aligned() {
     crate::test_util::in_own_process(
-        concat!(module_path!(), "::create_bitmap_24_bit_rows_are_word_aligned"),
+        concat!(
+            module_path!(),
+            "::create_bitmap_24_bit_rows_are_word_aligned"
+        ),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
@@ -71,7 +81,11 @@ fn create_bitmap_24_bit_rows_are_word_aligned() {
                 [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xee],
                 [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0xee],
             ];
-            assert!(crate::guest::write_bytes(&mut ctx.memory, BITS_IN, rows.as_flattened()));
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                BITS_IN,
+                rows.as_flattened()
+            ));
             let hbm = CreateBitmap(ctx, 3, 2, 1, 24, BITS_IN);
             assert!(!hbm.is_null());
             // B, G, R in memory: 0x00RRGGBB.
@@ -84,7 +98,10 @@ fn create_bitmap_24_bit_rows_are_word_aligned() {
 #[test]
 fn create_bitmap_other_depths_report_ignored_bits() {
     crate::test_util::in_own_process(
-        concat!(module_path!(), "::create_bitmap_other_depths_report_ignored_bits"),
+        concat!(
+            module_path!(),
+            "::create_bitmap_other_depths_report_ignored_bits"
+        ),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
@@ -92,8 +109,10 @@ fn create_bitmap_other_depths_report_ignored_bits() {
             let hbm = CreateBitmap(ctx, 8, 8, 1, 1, BITS_IN);
             assert!(!hbm.is_null());
             assert!(
-                crate::faked::snapshot().iter().any(|(_, area, what, _)| *area == "gdi32"
-                    && what.starts_with("CreateBitmap: initial bits")),
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, what, _)| *area == "gdi32"
+                        && what.starts_with("CreateBitmap: initial bits")),
                 "the ignored 1-bit bits are reported"
             );
             // No bits: nothing to report, a zeroed bitmap.
