@@ -27,6 +27,7 @@ const ALL_OBJECTS: u32 = 0x5220;
 const IID_MEDIAOBJECT: u32 = 0x5230;
 const IID_OTHER: u32 = 0x5240;
 const COOKIE: u32 = 0x5250;
+const ECHO_CLSID: u32 = 0x5260;
 /// Two DSEFFECTDESCs (32 bytes each), the result codes, GetObjectInPath's out-pointer.
 const DESCS: u32 = 0x5300;
 const CODES: u32 = 0x5340;
@@ -42,7 +43,9 @@ const DSERR_CONTROLUNAVAIL: u32 = 0x8878_001e;
 const DSERR_OBJECTNOTFOUND: u32 = 0x8878_1161;
 const DSFXR_PRESENT: u32 = 0;
 const DSFXR_LOCSOFTWARE: u32 = 2;
+const DSFXR_FAILED: u32 = 4;
 const DSFXR_UNKNOWN: u32 = 5;
+const E_OUTOFMEMORY: u32 = 0x8007_000e;
 const GUID_ALL_OBJECTS: [u8; 16] = [
     0xe5, 0x4d, 0x11, 0xaa, 0x62, 0xc2, 0x69, 0x41, 0xa1, 0xc8, 0x23, 0xd6, 0x98, 0xcc, 0x73, 0xb5,
 ];
@@ -69,6 +72,8 @@ struct Dmo {
     input: Option<Vec<u8>>,
     output: Option<Vec<u8>>,
     discontinuities: u32,
+    /// Set: CreateInstance fails with this HRESULT (or, with S_OK, hands back NULL).
+    create: Option<u32>,
 }
 
 fn media_type(ctx: &Context, at: u32) -> Vec<u8> {
@@ -116,6 +121,14 @@ fn with_dmo(
             [0x34u8, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         );
         ctx.memory.write(NULL_CLSID, [0u8; 16]);
+        // GUID_DSFX_STANDARD_ECHO {EF3E932C-D40B-4F51-8CCF-3F98F1B29D5D} (dsound.h).
+        ctx.memory.write(
+            ECHO_CLSID,
+            [
+                0x2c, 0x93, 0x3e, 0xef, 0x0b, 0xd4, 0x51, 0x4f, 0x8c, 0xcf, 0x3f, 0x98, 0xf1, 0xb2,
+                0x9d, 0x5du8,
+            ],
+        );
         ctx.memory.write(ALL_OBJECTS, GUID_ALL_OBJECTS);
         ctx.memory.write(IID_MEDIAOBJECT, IID_IMEDIAOBJECT);
         ctx.memory.write(IID_OTHER, [0x66u8; 16]);
@@ -131,6 +144,10 @@ fn with_dmo(
                     (FACTORY, CALLBACK_3) => {
                         ctx.memory.write::<u32>(args[2], FACTORY);
                         OK
+                    }
+                    (FACTORY, CALLBACK_4) if d.create.is_some() => {
+                        ctx.memory.write::<u32>(args[3], 0);
+                        d.create.unwrap_or(OK)
                     }
                     (FACTORY, CALLBACK_4) => {
                         assert_eq!(args[1], 0, "outer");
@@ -416,6 +433,53 @@ fn release_releases_effects() {
             assert_eq!(dmo.borrow().refs, 1);
             assert_eq!(IDirectSoundBuffer::Release(ctx, THIS), 0);
             assert_eq!(dmo.borrow().refs, 0);
+        },
+    );
+}
+
+/// A standard effect (dsound8.c:1659-1667: Windows and Wine make GUID_DSFX_STANDARD_*) isn't
+/// provided here: REGDB_E_CLASSNOTREG, DSFXR_UNKNOWN, and a hard dsound faked! entry.
+#[test]
+fn standard_effect_is_a_hard_fake() {
+    with_dmo(
+        concat!(module_path!(), "::standard_effect_is_a_hard_fake"),
+        8,
+        FX,
+        |ctx, _dmo| {
+            assert_eq!(
+                set_fx(ctx, &[ECHO_CLSID]),
+                (REGDB_E_CLASSNOTREG, [DSFXR_UNKNOWN, 0xdead_beef])
+            );
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|s| s.0 == "faked" && s.2.contains("standard DirectSound effects")),
+                "{:?}",
+                crate::faked::snapshot()
+            );
+        },
+    );
+}
+
+/// A class that is registered but fails to make its object: DSFXR_FAILED (Wine: dlls/dsound/
+/// buffer.c IDirectSoundBufferImpl_SetFX keeps DSFXR_UNKNOWN for REGDB_E_CLASSNOTREG only).
+#[test]
+fn failed_creation_is_failed() {
+    with_dmo(
+        concat!(module_path!(), "::failed_creation_is_failed"),
+        8,
+        FX,
+        |ctx, dmo| {
+            dmo.borrow_mut().create = Some(E_OUTOFMEMORY);
+            assert_eq!(
+                set_fx(ctx, &[TEST_CLSID]),
+                (E_OUTOFMEMORY, [DSFXR_FAILED, 0xdead_beef])
+            );
+            // No object for a success: a failure too, and FAILED.
+            dmo.borrow_mut().create = Some(OK);
+            let (hr, codes) = set_fx(ctx, &[TEST_CLSID]);
+            assert_ne!(hr & 0x8000_0000, 0, "{hr:#x}");
+            assert_eq!(codes, [DSFXR_FAILED, 0xdead_beef]);
         },
     );
 }
