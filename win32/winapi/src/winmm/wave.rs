@@ -391,7 +391,8 @@ impl Blocks {
                 if addr != 0 {
                     // Program bytes: the stream share scaled by the block's sizes (8-bit
                     // doubles, 24/32-bit, float and multichannel shrink). out_len > consumed.
-                    partial = (u64::from(consumed) * u64::from(len))
+                    partial = u64::from(consumed)
+                        .saturating_mul(u64::from(len))
                         .checked_div(u64::from(out_len))
                         .map_or(0, |p| p as u32);
                 }
