@@ -1054,7 +1054,7 @@ pub fn GetHGlobalFromILockBytes(ctx: &mut Context, plkbyt: u32, phglobal: u32) -
         .process_heap
         .alloc(&mut ctx.memory, 72 + 4);
     let hr = guest_method(ctx, plkbyt, 9, &[st, 1]).unwrap_or(0x8000_4005);
-    let size = ctx.memory.read::<u32>(st + 8);
+    let size = ctx.memory.read::<u32>(st.wrapping_add(8));
     let mut out = hr;
     if hr == 0 {
         let h = crate::kernel32::GlobalAlloc(ctx, crate::kernel32::GMEM::MOVEABLE, size);
@@ -1063,7 +1063,8 @@ pub fn GetHGlobalFromILockBytes(ctx: &mut Context, plkbyt: u32, phglobal: u32) -
         } else {
             crate::guest::write_user(&mut ctx.memory, phglobal, &h.to_le_bytes());
             let p = crate::kernel32::GlobalLock(ctx, h);
-            out = guest_method(ctx, plkbyt, 3, &[0, 0, p, size, st + 72]).unwrap_or(0x8000_4005);
+            out = guest_method(ctx, plkbyt, 3, &[0, 0, p, size, st.wrapping_add(72)])
+                .unwrap_or(0x8000_4005);
             crate::kernel32::GlobalUnlock(ctx, h);
         }
     }
