@@ -354,7 +354,13 @@ fn read_write_past_guest_memory() {
             set_errno0(&mut c);
             assert_eq!(_write(&mut c, fd, C, u32::MAX), -1);
             assert_eq!(errno(&mut c), EINVAL);
+            // A count of 0 reads no memory (issue 1359).
+            assert_eq!(_write(&mut c, fd, 0xffff_fff0, 0), 0);
             assert_eq!(_close(&mut c, fd), 0);
+            // A closed descriptor is EBADF before the buffer is looked at (issue 1359).
+            set_errno0(&mut c);
+            assert_eq!(_write(&mut c, fd, C, u32::MAX), -1);
+            assert_eq!(errno(&mut c), EBADF);
             assert_eq!(std::fs::metadata("fe_w2.txt").unwrap().len(), 0);
         },
     );
