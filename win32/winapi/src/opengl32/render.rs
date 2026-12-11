@@ -167,8 +167,26 @@ pub struct Renderer {
     /// At a scale above 1: a framebuffer of the program's size and its color storage, made
     /// when first needed, which frames are downsampled into to be read back (`bind_read`).
     small: Option<(Framebuffer, Renderbuffer)>,
+    /// The front colour buffer (glDrawBuffer/glReadBuffer GL_FRONT, issue 1339): a framebuffer
+    /// with colour storage of its own and the back buffer's depth/stencil (the window has one),
+    /// made when a program first selects GL_FRONT. `fbo` is the back buffer. Until then
+    /// SwapBuffers copies nothing and frames are shown from `fbo`; once made, SwapBuffers
+    /// copies the back buffer into it (`swap`) and frames are shown from it.
+    front: Option<(Framebuffer, Renderbuffer)>,
+    /// The buffers glDrawBuffer and glReadBuffer select (`set_buffers`).
+    draw: ColorBuffer,
+    read: ColorBuffer,
     #[cfg(not(target_family = "wasm"))]
     readback: Readback,
+}
+
+/// A window colour buffer that draws or reads go to (GL 1.1 spec 4.2.1, 4.3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorBuffer {
+    Back,
+    Front,
+    /// GL_NONE: colour writes are discarded (no read comes here: the front end refuses them).
+    None,
 }
 
 /// Natively, frames are read back a frame late (see Renderer::read_frame_late).
@@ -315,6 +333,9 @@ impl Renderer {
                 storage,
                 fbo,
                 small: None,
+                front: None,
+                draw: ColorBuffer::Back,
+                read: ColorBuffer::Back,
                 #[cfg(not(target_family = "wasm"))]
                 readback,
             })
@@ -603,6 +624,9 @@ impl Renderer {
             if let Some((_, rb)) = self.small {
                 size(&self.gl, rb, glow::RGBA8, width, height);
             }
+            if let Some((_, rb)) = self.front {
+                size(&self.gl, rb, glow::RGBA8, w, h);
+            }
         }
         #[cfg(target_family = "wasm")]
         self.gl.resize_canvas(w, h, scale);
@@ -636,6 +660,8 @@ impl Renderer {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
             gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
             gl.read_buffer(glow::COLOR_ATTACHMENT0);
+            // The program's draw and read buffers (glDrawBuffer, glReadBuffer).
+            self.bind_buffers();
             // GL 1.1 has neither (the front never sets them): their initial values.
             gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
             gl.blend_color(0., 0., 0., 0.);
@@ -696,14 +722,16 @@ impl Renderer {
     #[cfg(target_family = "wasm")]
     pub fn present(&self) {
         let k = self.scale;
-        self.gl.present(self.fbo, self.width * k, self.height * k);
+        self.gl
+            .present(self.shown(), self.width * k, self.height * k);
     }
 
     /// Have reads read the frame at the program's size: at a scale above 1, a copy of it
     /// downsampled with linear filtering (an average of 2x2 pixels at scale 2), so the program
     /// gets the pixels it asked for (glReadPixels: Deus Ex's `shot`). `done_reading` goes back
     /// to drawing.
-    fn bind_read(&mut self) -> Result<(), String> {
+    fn bind_read(&mut self, src: Framebuffer) -> Result<(), String> {
+        unsafe { self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(src)) };
         if self.scale == 1 {
             return Ok(());
         }
@@ -717,7 +745,7 @@ impl Renderer {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb));
                     let (format, attachment) = (glow::RGBA8, glow::COLOR_ATTACHMENT0);
                     let rb = attach(gl, attachment, format, self.width, self.height)?;
-                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fbo));
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(src));
                     self.small = Some((fb, rb));
                     fb
                 }
@@ -737,8 +765,118 @@ impl Renderer {
     }
 
     fn done_reading(&self) {
-        if self.scale != 1 {
-            unsafe { self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo)) };
+        self.bind_buffers();
+    }
+
+    /// The framebuffer of a colour buffer (GL_NONE: the back buffer's, drawn with no colour
+    /// output).
+    fn framebuffer(&self, b: ColorBuffer) -> Framebuffer {
+        match (b, self.front) {
+            (ColorBuffer::Front, Some((fb, _))) => fb,
+            _ => self.fbo,
+        }
+    }
+
+    /// The framebuffer frames are shown from: the front buffer once there is one (see
+    /// `front`), and while the core profile has the context (it draws and swaps the back
+    /// buffer, its framebuffer 0), the back buffer.
+    fn shown(&self) -> Framebuffer {
+        match self.front {
+            Some((fb, _)) if !self.lent => fb,
+            _ => self.fbo,
+        }
+    }
+
+    /// Bind the program's draw and read buffers: draws, clears and glDrawPixels go to the draw
+    /// framebuffer, glReadPixels and glCopyTexImage2D read the read framebuffer.
+    fn bind_buffers(&self) {
+        let gl = &self.gl;
+        let out = match self.draw {
+            ColorBuffer::None => glow::NONE,
+            _ => glow::COLOR_ATTACHMENT0,
+        };
+        unsafe {
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.framebuffer(self.draw)));
+            gl.draw_buffers(&[out]);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.framebuffer(self.read)));
+        }
+    }
+
+    /// glDrawBuffer/glReadBuffer (GL 1.1 spec 4.2.1, 4.3.2): the buffers draws go to and reads
+    /// come from. The front buffer is made on first use (`front`).
+    /// Mesa: main/buffers.c _mesa_drawbuffers, _mesa_readbuffer.
+    pub fn set_buffers(&mut self, draw: ColorBuffer, read: ColorBuffer) {
+        if (draw, read) == (self.draw, self.read) {
+            return;
+        }
+        let wants_front = draw == ColorBuffer::Front || read == ColorBuffer::Front;
+        if wants_front && self.front.is_none() {
+            if let Err(e) = self.make_front() {
+                log::error!("OpenGL: front buffer: {e}");
+            }
+        }
+        (self.draw, self.read) = (draw, read);
+        self.bind_buffers();
+    }
+
+    /// Make the front buffer (`front`), holding what the back buffer holds now: until it is
+    /// made SwapBuffers keeps no copy, and the frame shown is the back buffer's.
+    fn make_front(&mut self) -> Result<(), String> {
+        let gl = &self.gl;
+        let k = self.scale;
+        let (w, h) = (self.width * k, self.height * k);
+        let depth = self
+            .storage
+            .iter()
+            .find(|&&(f, _)| f == glow::DEPTH24_STENCIL8)
+            .map(|&(_, rb)| rb);
+        unsafe {
+            let fb = gl.create_framebuffer()?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb));
+            let rb = attach(gl, glow::COLOR_ATTACHMENT0, glow::RGBA8, w, h)?;
+            gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_STENCIL_ATTACHMENT,
+                glow::RENDERBUFFER,
+                depth,
+            );
+            self.front = Some((fb, rb));
+            self.copy_back_to(fb);
+        }
+        Ok(())
+    }
+
+    /// Copy the back buffer's colour into `dst` (unscissored: a blit is clipped only by the
+    /// scissor test), then bind the program's buffers again.
+    fn copy_back_to(&self, dst: Framebuffer) {
+        let gl = &self.gl;
+        let k = self.scale as i32;
+        let (w, h) = (
+            (self.width as i32).saturating_mul(k),
+            (self.height as i32).saturating_mul(k),
+        );
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(dst));
+            if self.scissor {
+                gl.disable(glow::SCISSOR_TEST);
+            }
+            let (mask, filter) = (glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, mask, filter);
+            if self.scissor {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+        }
+        self.bind_buffers();
+    }
+
+    /// SwapBuffers: the back buffer's colour is copied to the front buffer, if there is one,
+    /// and the back buffer keeps it (Windows leaves the back buffer undefined after a swap;
+    /// piglit gl-1.0/swapbuffers-behavior accepts a copy). While the core profile has the
+    /// context nothing is copied: frames are shown from the back buffer (`shown`).
+    pub fn swap(&mut self) {
+        if let (Some((fb, _)), false) = (self.front, self.lent) {
+            self.copy_back_to(fb);
         }
     }
 
@@ -749,15 +887,16 @@ impl Renderer {
     /// latency).
     #[cfg(not(target_family = "wasm"))]
     pub fn read_frame_late(&mut self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        let shown = self.shown();
         if self.readback.sync {
             out.resize((self.width * self.height * 4) as usize, 0);
-            self.read_rect(0, 0, self.width as i32, self.height as i32, out);
+            self.read_rect_of(shown, 0, 0, self.width as i32, self.height as i32, out);
             return Some((self.width, self.height));
         }
         // The window shows frames at the program's size (its pixels are in guest memory, see
         // user32): drawn at a higher scale, they are downsampled first. (The browser's canvas
         // shows them whole.)
-        if let Err(e) = self.bind_read() {
+        if let Err(e) = self.bind_read(shown) {
             log::error!("OpenGL: {e}");
         }
         let gl = &self.gl;
@@ -807,7 +946,21 @@ impl Renderer {
     /// A rectangle of what is drawn so far, in the program's pixels, as RGBA rows, bottom row
     /// first.
     pub fn read_rect(&mut self, x: i32, y: i32, width: i32, height: i32, out: &mut [u8]) {
-        if let Err(e) = self.bind_read() {
+        let src = self.framebuffer(self.read);
+        self.read_rect_of(src, x, y, width, height, out);
+    }
+
+    /// `read_rect` of the framebuffer `src`.
+    fn read_rect_of(
+        &mut self,
+        src: Framebuffer,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        out: &mut [u8],
+    ) {
+        if let Err(e) = self.bind_read(src) {
             log::error!("OpenGL: {e}");
         }
         unsafe {
