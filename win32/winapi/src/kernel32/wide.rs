@@ -318,13 +318,17 @@ pub(crate) fn move_guest(
     // What the program sees at the target: the overlay's copy or a redirect's substitute,
     // and the real file even when a redirect names a substitute that doesn't exist.
     let dst_seen = resolve_path(to);
-    if host::fs::exists(&dst_seen) || host::fs::exists(&dst.real) {
+    // A directory only the overlay has is there too, as a real one would be: refused below as
+    // one (183 without replace, ERROR_ACCESS_DENIED with it), never a real file masking it
+    // (issue 1272).
+    let overlay_dir = super::file::overlay_only_dir(to);
+    if overlay_dir || host::fs::exists(&dst_seen) || host::fs::exists(&dst.real) {
         if !replace {
             return Err(MoveError::Exists);
         }
         // Replacing a directory: ERROR_ACCESS_DENIED (Wine: server/fd.c 2906).
         // (The real target counts too, as delete_file checks it.)
-        if host::fs::is_dir(&dst_seen) || host::fs::is_dir(&dst.real) {
+        if overlay_dir || host::fs::is_dir(&dst_seen) || host::fs::is_dir(&dst.real) {
             return Err(MoveError::ReadOnly);
         }
         // A read-only target isn't replaced: ERROR_ACCESS_DENIED (Windows; Wine's
@@ -900,6 +904,13 @@ pub fn GetSystemTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
 /// success sets the last error to 0.
 fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
     let (src, dst) = (resolve_path(from), resolve_path(to));
+    // Wine's copy_file opens the source with CreateFileW(GENERIC_READ, OPEN_EXISTING), no
+    // FILE_FLAG_BACKUP_SEMANTICS: a directory, also one only the overlay has (issue 1273), is
+    // ERROR_ACCESS_DENIED (kernel32 tests file.c test_CreateFile directory loop 4572-4601).
+    if super::file::overlay_only_dir(from) {
+        set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
     if !host::fs::exists(&src) || host::fs::is_dir(&src) {
         set_last_error(if host::fs::is_dir(&src) { 5 } else { 2 }); // ACCESS_DENIED, FILE_NOT_FOUND
         return false;
