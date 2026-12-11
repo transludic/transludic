@@ -20,7 +20,7 @@ const MMSYSERR_INVALPARAM: u32 = 11;
 const WAVERR_BADFORMAT: u32 = 32;
 const WAVE_MAPPER: u32 = 0xffff_ffff;
 const WAVE_FORMAT_QUERY: u32 = 0x1;
-const WAVE_FORMAT_PCM: u16 = 1;
+const WAVE_FORMAT_DIRECT: u32 = 0x8;
 const CALLBACK_TYPEMASK: u32 = 0x0007_0000;
 
 pub struct State {
@@ -228,7 +228,7 @@ fn thread_proc(
     stream: host::AudioStream,
     receiver: std::sync::mpsc::Receiver<u32>,
     notify: Notify,
-    bits: u16,
+    layout: wave_format::Layout,
     shared: Shared,
 ) {
     let mut blocks = Blocks::default();
@@ -306,41 +306,17 @@ fn thread_proc(
                 }
             };
             let block_len = buf.len() as u32;
-            let out_len = if bits == 8 {
-                block_len.saturating_mul(2)
-            } else {
-                block_len
-            };
+            // The samples as the signed 16-bit ones the stream takes (Wine's mapper converts
+            // too: msacm32's PCM converter, e.g. cvtU8S16 in pcmconverter.c).
+            let mut samples = layout.to_s16(buf);
+            let out_len = samples.len() as u32;
             let volume = shared.volume.load(std::sync::atomic::Ordering::Relaxed);
             if volume != u32::MAX {
                 // waveOutSetVolume's volume, as Wine sets the stream's channel volumes (left
                 // the low word, right the high, each of 0xffff).
-                let mut samples: Vec<u8> = if bits == 8 {
-                    buf.iter()
-                        .flat_map(|&b| {
-                            ((i16::from(b ^ 0x80) as i8 as i16).wrapping_shl(8)).to_le_bytes()
-                        })
-                        .collect()
-                } else {
-                    buf.to_vec()
-                };
                 scale(&mut samples, volume, shared.channels);
-                stream.put_data(&samples);
-            } else if bits == 8 {
-                // Unsigned 8-bit samples as the signed 16-bit ones the stream takes (Wine's
-                // mapper converts too: msacm32's PCM converter, cvtU8S16 in pcmconverter.c).
-                let wide: Vec<u8> = buf
-                    .iter()
-                    .flat_map(|&b| {
-                        (i16::from(b ^ 0x80) as i8 as i16)
-                            .wrapping_shl(8)
-                            .to_le_bytes()
-                    })
-                    .collect();
-                stream.put_data(&wide);
-            } else {
-                stream.put_data(buf);
             }
+            stream.put_data(&samples);
             blocks.push(addr, block_len, out_len);
         }
 
@@ -466,29 +442,33 @@ pub fn waveOutOpen(
         crate::guest::bad_pointer("waveOutOpen", pwfx);
         return fail(ctx, MMSYSERR_INVALPARAM);
     };
-    if fmt.wFormatTag != WAVE_FORMAT_PCM {
-        // Wine's mapper finds an ACM codec for some (ADPCM...); there are none here.
-        crate::faked::faked!("winmm", "waveOutOpen: a non-PCM format: WAVERR_BADFORMAT");
-        return fail(ctx, WAVERR_BADFORMAT);
-    }
     if fmt.nSamplesPerSec == 0 {
         return fail(ctx, MMSYSERR_INVALPARAM);
     }
-    // Wine rounds the sample size up to whole bytes ("Fixing bad wBitsPerSample").
-    let bits = fmt.wBitsPerSample.div_ceil(8).saturating_mul(8);
-    if !(bits == 8 || bits == 16) || !(1..=2).contains(&fmt.nChannels) {
-        crate::faked::faked!(
-            "winmm",
-            "waveOutOpen: PCM other than 8/16-bit mono/stereo: WAVERR_BADFORMAT"
-        );
-        return fail(ctx, WAVERR_BADFORMAT);
-    }
+    // A WAVEFORMATEXTENSIBLE's tail, past the 18 bytes of WAVEFORMATEX, when cbSize covers it.
+    let ext = if fmt.wFormatTag == 0xfffe && fmt.cbSize >= 22 {
+        let tail = pwfx.wrapping_add(18);
+        let Some(ext) = crate::Ptr::<wave_format::Extensible>::new(tail).read(&ctx.memory) else {
+            crate::guest::bad_pointer("waveOutOpen", tail);
+            return fail(ctx, MMSYSERR_INVALPARAM);
+        };
+        Some(ext)
+    } else {
+        None
+    };
+    // 8/16/24/32-bit PCM and 32-bit float, plain or extensible, any channels (Windows' rules:
+    // wave_format::classify); the mixer thread makes 16-bit mono or stereo of them.
+    let layout = match wave_format::classify(&fmt, ext.as_ref(), fdwOpen & WAVE_FORMAT_DIRECT != 0)
+    {
+        Ok(layout) => layout,
+        Err(e) => return fail(ctx, e),
+    };
     if query {
         return MMSYSERR_NOERROR;
     }
 
     let stream = host::host().create_audio_stream(host::AudioSpec {
-        channels: fmt.nChannels as u32,
+        channels: u32::from(layout.out_channels()),
         sample_rate: fmt.nSamplesPerSec,
     });
     stream.resume();
@@ -500,7 +480,7 @@ pub fn waveOutOpen(
         reset: std::sync::Arc::default(),
         closed: std::sync::Arc::default(),
         paused: std::sync::Arc::default(),
-        channels: fmt.nChannels,
+        channels: layout.out_channels(),
         position: std::sync::Arc::new(Position {
             played: Default::default(),
             sample_rate: fmt.nSamplesPerSec,
@@ -525,7 +505,7 @@ pub fn waveOutOpen(
     });
 
     kernel32::lock().create_thread(ctx, "winmm thread".to_string(), false, move |ctx| {
-        thread_proc(ctx, stream, receiver, notify, bits, shared)
+        thread_proc(ctx, stream, receiver, notify, layout, shared)
     });
 
     let hwo = HWO;
@@ -1344,3 +1324,10 @@ mod wave_flags_tests;
 #[cfg(test)]
 #[path = "blocks_tests.rs"]
 mod blocks_tests;
+
+#[path = "wave_format.rs"]
+mod wave_format;
+
+#[cfg(test)]
+#[path = "wave_format_tests.rs"]
+mod wave_format_tests;
