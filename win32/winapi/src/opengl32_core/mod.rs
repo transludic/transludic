@@ -332,8 +332,15 @@ const WGL_EXTENSIONS: &str = "WGL_ARB_extensions_string WGL_EXT_extensions_strin
     WGL_EXT_swap_control";
 
 /// wglMakeCurrent (opengl32): the core front is current with its context.
+/// Made current after the GL 1.x front had the shared GLES context, the front's pending draws
+/// go first and this context's state is set again (render.rs `lend`, state.rs `retake`; issue
+/// 1327). SDL calls this directly too, but SDL_GL_MakeCurrent of a GL 1.x context reclaims
+/// nothing (issue 1362), so there only the first switch to the core is covered.
 pub fn make_current(hglrc: u32) {
     let core = hglrc == HGLRC_CORE && CORE.with_borrow(|c| c.is_some());
+    if core && !ACTIVE.get() && crate::opengl32::lend_to_core() {
+        with(|c, r| c.retake(r));
+    }
     ACTIVE.set(core);
 }
 
@@ -541,11 +548,14 @@ pub mod shared {
     }
 
     pub fn clear_stencil(s: i32) {
-        with(|_, r| unsafe { r.gl.clear_stencil(s) });
+        with(|c, r| {
+            c.clear_stencil = s;
+            unsafe { r.gl.clear_stencil(s) }
+        });
     }
 
     /// Capabilities GLES has (the rest are kept for glIsEnabled only).
-    const GLES_CAPS: [u32; 10] = [
+    pub(crate) const GLES_CAPS: [u32; 10] = [
         0x0be2, 0x0b44, 0x0b71, 0x0bd0, 0x8037, 0x809e, 0x80a0, 0x0c11, 0x0b90, 0x8c89,
     ];
 
@@ -621,7 +631,10 @@ pub mod shared {
     }
 
     pub fn polygon_offset(f: f32, u: f32) {
-        with(|_, r| unsafe { r.gl.polygon_offset(f, u) });
+        with(|c, r| {
+            c.polygon_offset = [f, u];
+            unsafe { r.gl.polygon_offset(f, u) }
+        });
     }
 
     pub fn depth_range(n: f64, f: f64) {
@@ -629,19 +642,49 @@ pub mod shared {
     }
 
     pub fn stencil_func(f: u32, re: i32, m: u32) {
-        with(|_, r| unsafe { r.gl.stencil_func_separate(0x408, f, re, m) });
+        stencil_func_separate(0x408, f, re, m);
     }
 
     pub fn stencil_op(a: u32, b: u32, d: u32) {
-        with(|_, r| unsafe { r.gl.stencil_op_separate(0x408, a, b, d) });
+        stencil_op_separate(0x408, a, b, d);
     }
 
     pub fn stencil_mask(m: u32) {
-        with(|_, r| unsafe { r.gl.stencil_mask_separate(0x408, m) });
+        stencil_mask_separate(0x408, m);
+    }
+
+    pub fn stencil_func_separate(face: u32, f: u32, re: i32, m: u32) {
+        with(|c, r| {
+            for st in c.stencil_faces(face) {
+                (st.func, st.reference, st.value_mask) = (f, re, m);
+            }
+            unsafe { r.gl.stencil_func_separate(face, f, re, m) }
+        });
+    }
+
+    pub fn stencil_op_separate(face: u32, a: u32, b: u32, d: u32) {
+        with(|c, r| {
+            for st in c.stencil_faces(face) {
+                st.ops = [a, b, d];
+            }
+            unsafe { r.gl.stencil_op_separate(face, a, b, d) }
+        });
+    }
+
+    pub fn stencil_mask_separate(face: u32, m: u32) {
+        with(|c, r| {
+            for st in c.stencil_faces(face) {
+                st.write_mask = m;
+            }
+            unsafe { r.gl.stencil_mask_separate(face, m) }
+        });
     }
 
     pub fn line_width(w: f32) {
-        with(|_, r| unsafe { r.gl.line_width(w) });
+        with(|c, r| {
+            c.line_width = w;
+            unsafe { r.gl.line_width(w) }
+        });
     }
 
     pub fn viewport(x: i32, y: i32, w: i32, h: i32) {
@@ -3046,22 +3089,25 @@ pub fn glBlendFuncSeparate(_ctx: &mut Context, s: u32, d: u32, sa: u32, da: u32)
 
 #[win32_derive::dllexport]
 pub fn glBlendColor(_ctx: &mut Context, r_: f32, g: f32, b: f32, a: f32) {
-    with(|_, r| unsafe { r.gl.blend_color(r_, g, b, a) });
+    with(|c, r| {
+        c.blend_color = [r_, g, b, a];
+        unsafe { r.gl.blend_color(r_, g, b, a) }
+    });
 }
 
 #[win32_derive::dllexport]
 pub fn glStencilFuncSeparate(_ctx: &mut Context, face: u32, f: u32, re: i32, m: u32) {
-    with(|_, r| unsafe { r.gl.stencil_func_separate(face, f, re, m) });
+    shared::stencil_func_separate(face, f, re, m);
 }
 
 #[win32_derive::dllexport]
 pub fn glStencilOpSeparate(_ctx: &mut Context, face: u32, a: u32, b: u32, d: u32) {
-    with(|_, r| unsafe { r.gl.stencil_op_separate(face, a, b, d) });
+    shared::stencil_op_separate(face, a, b, d);
 }
 
 #[win32_derive::dllexport]
 pub fn glStencilMaskSeparate(_ctx: &mut Context, face: u32, m: u32) {
-    with(|_, r| unsafe { r.gl.stencil_mask_separate(face, m) });
+    shared::stencil_mask_separate(face, m);
 }
 
 #[win32_derive::dllexport]
