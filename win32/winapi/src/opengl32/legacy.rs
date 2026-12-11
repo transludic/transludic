@@ -256,10 +256,10 @@ pub(super) fn legacy_query(pname: u32) -> Option<Vec<f64>> {
             0x8085 => vec![l.index_array.0 as f64],             // GL_INDEX_ARRAY_TYPE
             0x8086 => vec![l.index_array.1 as f64],             // GL_INDEX_ARRAY_STRIDE
             // GL_PIXEL_MAP_I_TO_I_SIZE .. GL_PIXEL_MAP_A_TO_A_SIZE
-            p @ 0x0cb0..=0x0cb9 => vec![l.pixel_maps[(p - 0x0cb0) as usize].len() as f64],
+            p @ 0x0cb0..=0x0cb9 => vec![l.pixel_maps.get(p.wrapping_sub(0x0cb0) as usize)?.len() as f64],
             p => {
                 let i = TRANSFER.iter().position(|&(n, _)| n == p)?;
-                vec![l.transfer[i] as f64]
+                vec![*l.transfer.get(i)? as f64]
             }
         })
     })
@@ -326,8 +326,8 @@ pub fn glPixelTransferf(_ctx: &mut Context, pname: u32, param: f32) {
         0x0d12 | 0x0d13 => param.round(),
         _ => param,
     };
-    with(|l| l.transfer[i] = v);
-    if v != TRANSFER[i].1 {
+    with(|l| l.transfer.get_mut(i).map(|t| *t = v));
+    if TRANSFER.get(i).is_some_and(|&(_, init)| v != init) {
         crate::faked::faked!(
             "opengl32",
             "glPixelTransfer: scale, bias, index shift/offset and pixel maps kept for glGet, not applied to pixel transfers"
@@ -366,7 +366,7 @@ fn pixel_map(map: u32, values: Vec<f32>) {
     } else {
         values.into_iter().map(|x| x.clamp(0., 1.)).collect()
     };
-    with(|l| l.pixel_maps[(map - GL_PIXEL_MAP_I_TO_I) as usize] = v);
+    with(|l| l.pixel_maps.get_mut(map.wrapping_sub(GL_PIXEL_MAP_I_TO_I) as usize).map(|m| *m = v));
 }
 
 /// The pixel map's values read from the program, `size` entries of T as floats: unsigned
@@ -394,7 +394,7 @@ pub fn glPixelMapfv(ctx: &mut Context, map: u32, size: i32, values: u32) {
     if other_front("glPixelMapfv") {
         return;
     }
-    let v = read_map(map, size, 0., |i| ctx.memory.read::<f32>(values.wrapping_add(4 * i)) as f64);
+    let v = read_map(map, size, 0., |i| ctx.memory.read::<f32>(values.wrapping_add(i.wrapping_mul(4))) as f64);
     pixel_map_cmd(map, size, v);
 }
 
@@ -404,7 +404,7 @@ pub fn glPixelMapuiv(ctx: &mut Context, map: u32, size: i32, values: u32) {
     if other_front("glPixelMapuiv") {
         return;
     }
-    let v = read_map(map, size, u32::MAX as f64, |i| ctx.memory.read::<u32>(values.wrapping_add(4 * i)) as f64);
+    let v = read_map(map, size, u32::MAX as f64, |i| ctx.memory.read::<u32>(values.wrapping_add(i.wrapping_mul(4))) as f64);
     pixel_map_cmd(map, size, v);
 }
 
@@ -414,7 +414,7 @@ pub fn glPixelMapusv(ctx: &mut Context, map: u32, size: i32, values: u32) {
     if other_front("glPixelMapusv") {
         return;
     }
-    let v = read_map(map, size, u16::MAX as f64, |i| ctx.memory.read::<u16>(values.wrapping_add(2 * i)) as f64);
+    let v = read_map(map, size, u16::MAX as f64, |i| ctx.memory.read::<u16>(values.wrapping_add(i.wrapping_mul(2))) as f64);
     pixel_map_cmd(map, size, v);
 }
 
@@ -449,7 +449,7 @@ fn get_pixel_map(map: u32) -> Option<Vec<f32>> {
         list::error(GL_INVALID_ENUM);
         return None;
     }
-    Some(with(|l| l.pixel_maps[(map - GL_PIXEL_MAP_I_TO_I) as usize].clone()))
+    with(|l| l.pixel_maps.get(map.wrapping_sub(GL_PIXEL_MAP_I_TO_I) as usize).cloned())
 }
 
 /// Mesa: main/pixel.c _mesa_GetnPixelMapfvARB.
@@ -459,7 +459,7 @@ pub fn glGetPixelMapfv(ctx: &mut Context, map: u32, values: u32) {
         return;
     }
     for (i, x) in get_pixel_map(map).unwrap_or_default().into_iter().enumerate() {
-        ctx.memory.write::<f32>(values.wrapping_add(4 * i as u32), x);
+        ctx.memory.write::<f32>(values.wrapping_add((i as u32).wrapping_mul(4)), x);
     }
 }
 
@@ -477,7 +477,7 @@ pub fn glGetPixelMapuiv(ctx: &mut Context, map: u32, values: u32) {
         } else {
             (x.clamp(0., 1.) as f64 * u32::MAX as f64) as u32
         };
-        ctx.memory.write::<u32>(values.wrapping_add(4 * i as u32), v);
+        ctx.memory.write::<u32>(values.wrapping_add((i as u32).wrapping_mul(4)), v);
     }
 }
 
@@ -495,7 +495,7 @@ pub fn glGetPixelMapusv(ctx: &mut Context, map: u32, values: u32) {
         } else {
             (x.clamp(0., 1.) * 65535.).round() as u16
         };
-        ctx.memory.write::<u16>(values.wrapping_add(2 * i as u32), v);
+        ctx.memory.write::<u16>(values.wrapping_add((i as u32).wrapping_mul(2)), v);
     }
 }
 
@@ -516,13 +516,16 @@ pub fn glPolygonStipple(ctx: &mut Context, mask: u32) {
         return;
     }
     let stride = stipple_stride(front::aligns().0);
-    let pat: Vec<u8> = (0..32u32)
-        .flat_map(|row| (0..4u32).map(move |b| (row, b)))
-        .map(|(row, b)| ctx.memory.read::<u8>(mask.wrapping_add(row * stride + b)))
-        .collect();
+    let mut pat = [0u8; 128];
+    for (row, bytes) in pat.chunks_exact_mut(4).enumerate() {
+        for (b, x) in bytes.iter_mut().enumerate() {
+            let at = (row as u32).wrapping_mul(stride).wrapping_add(b as u32);
+            *x = ctx.memory.read::<u8>(mask.wrapping_add(at));
+        }
+    }
     let set = move || {
         if list::outside_begin_end() {
-            with(|l| l.stipple.copy_from_slice(&pat));
+            with(|l| l.stipple = pat);
         }
     };
     let s2 = set.clone();
@@ -541,9 +544,11 @@ pub fn glGetPolygonStipple(ctx: &mut Context, mask: u32) {
     }
     let stride = stipple_stride(front::aligns().1);
     let pat = with(|l| l.stipple.to_vec());
-    for (i, &b) in pat.iter().enumerate() {
-        let (row, col) = (i as u32 / 4, i as u32 % 4);
-        ctx.memory.write::<u8>(mask.wrapping_add(row * stride + col), b);
+    for (row, bytes) in pat.chunks_exact(4).enumerate() {
+        for (col, &b) in bytes.iter().enumerate() {
+            let at = (row as u32).wrapping_mul(stride).wrapping_add(col as u32);
+            ctx.memory.write::<u8>(mask.wrapping_add(at), b);
+        }
     }
 }
 
@@ -572,23 +577,23 @@ pub fn glLineStipple(_ctx: &mut Context, factor: i32, pattern: u32) {
 
 /// The inverse of a column-major matrix (None when singular).
 fn invert(m: [f64; 16]) -> Option<[f64; 16]> {
-    let a = |r: usize, c: usize| m[c * 4 + r];
+    let a = |r: usize, c: usize| m.get(c.wrapping_mul(4).wrapping_add(r)).copied().unwrap_or(0.);
+    // The i-th of 0..4 without `skip`.
+    let pick = |skip: usize, i: usize| if i < skip { i } else { i.wrapping_add(1) };
     let mut inv = [0f64; 16];
-    // The adjugate by cofactors, column-major.
-    for r in 0..4 {
-        for c in 0..4 {
-            let rows: Vec<usize> = (0..4).filter(|&x| x != c).collect();
-            let cols: Vec<usize> = (0..4).filter(|&x| x != r).collect();
-            let d = |i: usize, j: usize| a(rows[i], cols[j]);
+    // The adjugate by cofactors, column-major: inv[c * 4 + r].
+    for (c, col) in inv.chunks_exact_mut(4).enumerate() {
+        for (r, x) in col.iter_mut().enumerate() {
+            let d = |i: usize, j: usize| a(pick(c, i), pick(r, j));
             let minor = d(0, 0) * (d(1, 1) * d(2, 2) - d(1, 2) * d(2, 1))
                 - d(0, 1) * (d(1, 0) * d(2, 2) - d(1, 2) * d(2, 0))
                 + d(0, 2) * (d(1, 0) * d(2, 1) - d(1, 1) * d(2, 0));
-            let sign = if (r + c) % 2 == 0 { 1. } else { -1. };
-            inv[c * 4 + r] = sign * minor;
+            let sign = if (r ^ c) & 1 == 0 { 1. } else { -1. };
+            *x = sign * minor;
         }
     }
     // inv holds the adjugate: det is row 0 of m times column 0 of it.
-    let det: f64 = (0..4).map(|k| a(0, k) * inv[k]).sum();
+    let det: f64 = inv.iter().take(4).enumerate().map(|(k, x)| a(0, k) * x).sum();
     if det == 0. {
         return None;
     }
@@ -602,7 +607,7 @@ fn to_eye(p: [f64; 4]) -> [f64; 4] {
     let Some(inv) = invert(m) else {
         return p;
     };
-    std::array::from_fn(|c| (0..4).map(|r| p[r] * inv[c * 4 + r]).sum())
+    std::array::from_fn(|c| p.iter().zip(inv.iter().skip(c.wrapping_mul(4))).map(|(x, y)| x * y).sum())
 }
 
 /// glClipPlane: the plane is stored in eye coordinates (2.11; Mesa: main/clip.c
@@ -613,7 +618,7 @@ pub fn glClipPlane(ctx: &mut Context, plane: u32, equation: u32) {
     if other_front("glClipPlane") {
         return;
     }
-    let eq: [f64; 4] = std::array::from_fn(|i| ctx.memory.read::<f64>(equation.wrapping_add(8 * i as u32)));
+    let eq: [f64; 4] = std::array::from_fn(|i| ctx.memory.read::<f64>(equation.wrapping_add((i as u32).wrapping_mul(8))));
     if list::save(move |_| clip_plane(plane, eq)) {
         return;
     }
@@ -629,7 +634,7 @@ fn clip_plane(plane: u32, eq: [f64; 4]) {
         return list::error(GL_INVALID_ENUM);
     }
     let e = to_eye(eq);
-    with(|l| l.clip[i as usize] = e);
+    with(|l| l.clip.get_mut(i as usize).map(|c| *c = e));
     // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
     crate::faked::faked!(
         "opengl32",
@@ -647,9 +652,9 @@ pub fn glGetClipPlane(ctx: &mut Context, plane: u32, equation: u32) {
     if i >= MAX_CLIP_PLANES {
         return list::error(GL_INVALID_ENUM);
     }
-    let e = with(|l| l.clip[i as usize]);
+    let e = with(|l| l.clip.get(i as usize).copied()).unwrap_or_default();
     for (k, x) in e.iter().enumerate() {
-        ctx.memory.write::<f64>(equation.wrapping_add(8 * k as u32), *x);
+        ctx.memory.write::<f64>(equation.wrapping_add((k as u32).wrapping_mul(8)), *x);
     }
 }
 
@@ -665,7 +670,7 @@ fn tex_gen(coord: u32, pname: u32, v: [f64; 4], vector: bool) {
     if !(GL_S..=GL_Q).contains(&coord) {
         return list::error(GL_INVALID_ENUM);
     }
-    let i = (coord - GL_S) as usize;
+    let i = coord.wrapping_sub(GL_S) as usize;
     match pname {
         GL_TEXTURE_GEN_MODE => {
             let mode = v[0] as u32;
@@ -677,12 +682,14 @@ fn tex_gen(coord: u32, pname: u32, v: [f64; 4], vector: bool) {
             if !ok || v[0] != mode as f64 {
                 return list::error(GL_INVALID_ENUM);
             }
-            with(|l| l.texgen[i].mode = mode);
+            with(|l| l.texgen.get_mut(i).map(|t| t.mode = mode));
         }
-        GL_OBJECT_PLANE if vector => with(|l| l.texgen[i].object = v),
+        GL_OBJECT_PLANE if vector => {
+            with(|l| l.texgen.get_mut(i).map(|t| t.object = v));
+        }
         GL_EYE_PLANE if vector => {
             let e = to_eye(v);
-            with(|l| l.texgen[i].eye = e);
+            with(|l| l.texgen.get_mut(i).map(|t| t.eye = e));
         }
         _ => return list::error(GL_INVALID_ENUM),
     }
@@ -755,7 +762,7 @@ pub fn glTexGenfv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
     }
     let n = gen_count(pname);
     let v = std::array::from_fn(|i| {
-        if (i as u32) < n { ctx.memory.read::<f32>(params.wrapping_add(4 * i as u32)) as f64 } else { 0. }
+        if (i as u32) < n { ctx.memory.read::<f32>(params.wrapping_add((i as u32).wrapping_mul(4))) as f64 } else { 0. }
     });
     tex_gen_cmd(coord, pname, v, true);
 }
@@ -773,7 +780,7 @@ pub fn glTexGeniv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
     }
     let n = gen_count(pname);
     let v = std::array::from_fn(|i| {
-        if (i as u32) < n { ctx.memory.read::<i32>(params.wrapping_add(4 * i as u32)) as f64 } else { 0. }
+        if (i as u32) < n { ctx.memory.read::<i32>(params.wrapping_add((i as u32).wrapping_mul(4))) as f64 } else { 0. }
     });
     tex_gen_cmd(coord, pname, v, true);
 }
@@ -786,7 +793,7 @@ pub fn glTexGendv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
     }
     let n = gen_count(pname);
     let v = std::array::from_fn(|i| {
-        if (i as u32) < n { ctx.memory.read::<f64>(params.wrapping_add(8 * i as u32)) } else { 0. }
+        if (i as u32) < n { ctx.memory.read::<f64>(params.wrapping_add((i as u32).wrapping_mul(8))) } else { 0. }
     });
     tex_gen_cmd(coord, pname, v, true);
 }
@@ -800,7 +807,7 @@ fn get_tex_gen(coord: u32, pname: u32) -> Option<Vec<f64>> {
         list::error(GL_INVALID_ENUM);
         return None;
     }
-    let t = with(|l| Some(l.texgen[(coord - GL_S) as usize]))?;
+    let t = with(|l| l.texgen.get(coord.wrapping_sub(GL_S) as usize).copied())?;
     Some(match pname {
         GL_TEXTURE_GEN_MODE => vec![t.mode as f64],
         GL_OBJECT_PLANE => t.object.to_vec(),
@@ -819,7 +826,7 @@ pub fn glGetTexGendv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
         return;
     }
     for (i, x) in get_tex_gen(coord, pname).unwrap_or_default().into_iter().enumerate() {
-        ctx.memory.write::<f64>(params.wrapping_add(8 * i as u32), x);
+        ctx.memory.write::<f64>(params.wrapping_add((i as u32).wrapping_mul(8)), x);
     }
 }
 
@@ -830,7 +837,7 @@ pub fn glGetTexGenfv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
         return;
     }
     for (i, x) in get_tex_gen(coord, pname).unwrap_or_default().into_iter().enumerate() {
-        ctx.memory.write::<f32>(params.wrapping_add(4 * i as u32), x as f32);
+        ctx.memory.write::<f32>(params.wrapping_add((i as u32).wrapping_mul(4)), x as f32);
     }
 }
 
@@ -841,7 +848,7 @@ pub fn glGetTexGeniv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
         return;
     }
     for (i, x) in get_tex_gen(coord, pname).unwrap_or_default().into_iter().enumerate() {
-        ctx.memory.write::<i32>(params.wrapping_add(4 * i as u32), x.round() as i32);
+        ctx.memory.write::<i32>(params.wrapping_add((i as u32).wrapping_mul(4)), x.round() as i32);
     }
 }
 
@@ -915,7 +922,7 @@ fn read_map_points(
         return Err(GL_INVALID_VALUE);
     }
     let (vo, size) = (if two { vorder } else { 1 }, if double { 8 } else { 4 });
-    let mut pts = Vec::with_capacity((uorder * vo * k) as usize);
+    let mut pts = Vec::with_capacity(uorder.wrapping_mul(vo).wrapping_mul(k) as usize);
     for j in 0..vo {
         for i in 0..uorder {
             // (Guest strides: wrapping, as the guest's own pointer arithmetic would.)
@@ -1059,7 +1066,7 @@ pub fn glGetMapdv(ctx: &mut Context, target: u32, query: u32, v: u32) {
         return;
     }
     for (i, x) in get_map(target, query).unwrap_or_default().into_iter().enumerate() {
-        ctx.memory.write::<f64>(v.wrapping_add(8 * i as u32), x);
+        ctx.memory.write::<f64>(v.wrapping_add((i as u32).wrapping_mul(8)), x);
     }
 }
 
@@ -1070,7 +1077,7 @@ pub fn glGetMapfv(ctx: &mut Context, target: u32, query: u32, v: u32) {
         return;
     }
     for (i, x) in get_map(target, query).unwrap_or_default().into_iter().enumerate() {
-        ctx.memory.write::<f32>(v.wrapping_add(4 * i as u32), x as f32);
+        ctx.memory.write::<f32>(v.wrapping_add((i as u32).wrapping_mul(4)), x as f32);
     }
 }
 
@@ -1082,7 +1089,7 @@ pub fn glGetMapiv(ctx: &mut Context, target: u32, query: u32, v: u32) {
         return;
     }
     for (i, x) in get_map(target, query).unwrap_or_default().into_iter().enumerate() {
-        ctx.memory.write::<i32>(v.wrapping_add(4 * i as u32), x.round() as i32);
+        ctx.memory.write::<i32>(v.wrapping_add((i as u32).wrapping_mul(4)), x.round() as i32);
     }
 }
 
@@ -1139,17 +1146,20 @@ pub fn glMapGrid2d(_ctx: &mut Context, un: i32, u1: f64, u2: f64, vn: i32, v1: f
 
 /// The Bernstein polynomials of degree n at t (5.1), and their derivatives in t.
 fn bernstein(n: usize, t: f64) -> (Vec<f64>, Vec<f64>) {
-    let binom = |n: usize, i: usize| -> f64 { (0..i).fold(1., |a, k| a * (n - k) as f64 / (k + 1) as f64) };
+    let binom = |n: usize, i: usize| -> f64 { (0..i).fold(1., |a, k| a * n.saturating_sub(k) as f64 / k.saturating_add(1) as f64) };
     let b = |n: usize, i: isize| -> f64 {
         if i < 0 || i as usize > n {
             return 0.;
         }
         let i = i as usize;
-        binom(n, i) * t.powi(i as i32) * (1. - t).powi((n - i) as i32)
+        binom(n, i) * t.powi(i as i32) * (1. - t).powi(n.saturating_sub(i) as i32)
     };
     let val = (0..=n).map(|i| b(n, i as isize)).collect();
     let der = (0..=n)
-        .map(|i| if n == 0 { 0. } else { n as f64 * (b(n - 1, i as isize - 1) - b(n - 1, i as isize)) })
+        .map(|i| {
+            let (m, i) = (n.saturating_sub(1), i as isize);
+            if n == 0 { 0. } else { n as f64 * (b(m, i.wrapping_sub(1)) - b(m, i)) }
+        })
         .collect();
     (val, der)
 }
@@ -1160,17 +1170,20 @@ fn eval_map(m: &Map, k: usize, u: f32, v: f32) -> (Vec<f64>, Vec<f64>, Vec<f64>)
     let sv = (m.v[1] - m.v[0]) as f64;
     let tu = (u - m.u[0]) as f64 / su;
     let tv = (v - m.v[0]) as f64 / sv;
-    let (bu, du) = bernstein(m.order[0] as usize - 1, tu);
-    let (bv, dv) = bernstein(m.order[1] as usize - 1, tv);
+    let (bu, du) = bernstein((m.order[0] as usize).saturating_sub(1), tu);
+    let (bv, dv) = bernstein((m.order[1] as usize).saturating_sub(1), tv);
     let (mut val, mut pu, mut pv) = (vec![0.; k], vec![0.; k], vec![0.; k]);
-    for j in 0..m.order[1] as usize {
-        for i in 0..m.order[0] as usize {
-            let at = (j * m.order[0] as usize + i) * k;
-            for c in 0..k {
-                let p = m.points.get(at + c).copied().unwrap_or(0.) as f64;
-                val[c] += bu[i] * bv[j] * p;
-                pu[c] += du[i] / su * bv[j] * p;
-                pv[c] += bu[i] * dv[j] / sv * p;
+    // bu, du have order[0] entries, bv, dv order[1]; control point (i, j) starts at
+    // (j * order[0] + i) * k.
+    for (j, (&bvj, &dvj)) in bv.iter().zip(&dv).enumerate() {
+        for (i, (&bui, &dui)) in bu.iter().zip(&du).enumerate() {
+            let at = j.wrapping_mul(m.order[0] as usize).wrapping_add(i).wrapping_mul(k);
+            let sums = val.iter_mut().zip(pu.iter_mut()).zip(pv.iter_mut());
+            for (c, ((val, pu), pv)) in sums.enumerate() {
+                let p = m.points.get(at.wrapping_add(c)).copied().unwrap_or(0.) as f64;
+                *val += bui * bvj * p;
+                *pu += dui / su * bvj * p;
+                *pv += bui * dvj / sv * p;
             }
         }
     }
@@ -1185,7 +1198,7 @@ fn eval_coord(two: bool, u: f32, v: f32) {
     let base = if two { GL_MAP2_COLOR_4 } else { GL_MAP1_COLOR_4 };
     let maps = with(|l| Some(if two { l.maps2.clone() } else { l.maps1.clone() })).unwrap_or_default();
     let get = |i: u32| -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
-        let t = base + i;
+        let t = base.wrapping_add(i);
         if !front::is_enabled(t) {
             return None;
         }
@@ -1195,19 +1208,24 @@ fn eval_coord(two: bool, u: f32, v: f32) {
             None => (map_default(i as usize).iter().map(|&x| x as f64).collect(), vec![0.; k], vec![0.; k]),
         })
     };
-    let v4 = |x: &[f64], fill: [f32; 4]| -> [f32; 4] { std::array::from_fn(|i| x.get(i).map_or(fill[i], |&y| y as f32)) };
+    let v4 = |x: &[f64], fill: [f32; 4]| -> [f32; 4] {
+        let mut out = fill;
+        out.iter_mut().zip(x).for_each(|(o, &y)| *o = y as f32);
+        out
+    };
     let vertex = get(8).map(|(p, du, dv)| (v4(&p, [0., 0., 0., 1.]), du, dv, 4)).or_else(|| get(7).map(|(p, du, dv)| (v4(&p, [0., 0., 0., 1.]), du, dv, 3)));
     let Some((pos, du, dv, n)) = vertex else {
         return;
     };
     let color = get(0).map(|(c, _, _)| v4(&c, [0., 0., 0., 1.]));
-    let index = get(1).map(|(x, _, _)| x[0] as f32);
+    let index = get(1).and_then(|(x, _, _)| x.first().map(|&y| y as f32));
     let tc = (3..=6).rev().find_map(|i| get(i)).map(|(t, _, _)| v4(&t, [0., 0., 0., 1.]));
-    let mut normal = get(2).map(|(x, _, _)| [x[0] as f32, x[1] as f32, x[2] as f32]);
+    let mut normal = get(2).and_then(|(x, _, _)| Some([*x.first()? as f32, *x.get(1)? as f32, *x.get(2)? as f32]));
     if two && front::is_enabled(GL_AUTO_NORMAL) {
         // m = dp/du x dp/dv; for a 4-component vertex, of the projected point (up to w^2).
         let p: [f64; 4] = pos.map(|x| x as f64);
-        let d = |x: &[f64], c: usize| if n == 4 { x[c] * p[3] - x[3] * p[c] } else { x[c] };
+        let at = |x: &[f64], c: usize| x.get(c).copied().unwrap_or(0.);
+        let d = |x: &[f64], c: usize| if n == 4 { at(x, c) * p[3] - at(x, 3) * at(&p, c) } else { at(x, c) };
         let (a, b) = ([d(&du, 0), d(&du, 1), d(&du, 2)], [d(&dv, 0), d(&dv, 1), d(&dv, 2)]);
         let m = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
         let len = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
@@ -1380,7 +1398,7 @@ fn eval_mesh2(mode: u32, i1: i32, i2: i32, j1: i32, j2: i32) {
                 if front::eval_begin(GL_QUAD_STRIP) {
                     for i in i1..=i2 {
                         eval_point2(i, j);
-                        eval_point2(i, j + 1);
+                        eval_point2(i, j.wrapping_add(1));
                     }
                     front::eval_end();
                 }
@@ -1699,7 +1717,7 @@ pub fn glAreTexturesResident(ctx: &mut Context, n: i32, textures: u32, _residenc
         return 0;
     }
     for i in 0..n as u32 {
-        let t = ctx.memory.read::<u32>(textures.wrapping_add(4 * i));
+        let t = ctx.memory.read::<u32>(textures.wrapping_add(i.wrapping_mul(4)));
         if t == 0 || !front::is_texture(t) {
             list::error(GL_INVALID_VALUE);
             return 0;
