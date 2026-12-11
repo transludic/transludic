@@ -1,8 +1,8 @@
 //! tlj-first worklist (k32tlj3): the error codes of SetCurrentDirectory, CreateDirectory and
 //! GetVolumeInformation's root check, as Wine's kernel32 tests (directory.c, volume.c) expect
-//! them. Expected values are those tests' (attribution: ported from Wine's
-//! dlls/kernel32/tests/directory.c and volume.c). A topic module of its own, so new tests don't
-//! append to the shared test files.
+//! them. Expected values are those tests' (Wine's dlls/kernel32/tests/directory.c and
+//! volume.c). A topic module of its own, so new tests don't append to the shared test files.
+// provenance: wine-data dlls/kernel32/tests/directory.c, dlls/kernel32/tests/volume.c (test expectations)
 
 use super::*;
 use crate::Ptr;
