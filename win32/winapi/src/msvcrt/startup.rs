@@ -158,18 +158,23 @@ pub fn __setusermatherr(_ctx: &mut Context, handler: u32) {
 
 /// The initial control word, as msvcrt reports it: every exception masked (_EM_DENORMAL too),
 /// round to nearest, and for 32-bit code the x87's 53-bit precision (_PC_53).
+// Wine: dlls/msvcrt/math.c _controlfp (_control87(new, mask & ~_EM_DENORMAL): _controlfp never
+// changes _EM_DENORMAL). A word of 0 is a value like any other (issue 0919): Microsoft's msvcrt
+// 6.00 and msvcr71 7.10 give _controlfp(0, ~0) = 0x80000 and 0x80000 after it
+// (tools/wineprobe/msvcrt_retro_minor).
 #[win32_derive::dllexport(cdecl)]
 pub fn _controlfp(ctx: &mut Context, new: u32, mask: u32) -> u32 {
+    const EM_DENORMAL: u32 = 0x80000;
     let mut st = state();
-    if st.control_word == 0 {
-        st.control_word = if ctx.cpu.long_mode() {
-            0x8001f
-        } else {
-            0x9001f
-        };
-    }
-    st.control_word = (st.control_word & !mask) | (new & mask);
-    st.control_word
+    let word = st.control_word.unwrap_or(if ctx.cpu.long_mode() {
+        0x8001f
+    } else {
+        0x9001f
+    });
+    let mask = mask & !EM_DENORMAL;
+    let word = (word & !mask) | (new & mask);
+    st.control_word = Some(word);
+    word
 }
 
 // Wine: dlls/msvcrt/math.c _clearfp (the x87 status word's exception flags, plus SSE's, before
@@ -544,7 +549,7 @@ pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
         f => {
             state().signals.insert(sig, SIG_DFL);
             if sig == SIGFPE {
-                call_cdecl(ctx, f, &[sig as u32, 0x8d]); // _FPE_EXPLICITGEN
+                call_cdecl(ctx, f, &[sig as u32, 0x8c]); // _FPE_EXPLICITGEN (issue 0916)
             } else {
                 call_cdecl(ctx, f, &[sig as u32]);
             }
