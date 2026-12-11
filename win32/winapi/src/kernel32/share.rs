@@ -10,8 +10,9 @@
 //! (map_file_access), and an open with none of them shares everything.
 //!
 //! Not enforced: DeleteFile of a file open without FILE_SHARE_DELETE (Windows:
-//! ERROR_SHARING_VIOLATION; logged with faked!, wide.rs delete_file), MoveFile of an open file,
-//! opens that don't go through CreateFileA/W (msvcrt's _sopen opens host files itself, faked!
+//! ERROR_SHARING_VIOLATION; logged with faked!, wide.rs delete_file), MoveFile of one (faked!,
+//! wide.rs move_file), file mappings (faked!, vista.rs create_file_mapping), opens that don't go
+//! through CreateFileA/W (msvcrt's _sopen opens host files itself, faked!
 //! there), and other processes.
 
 // provenance: wine-informed dlls/kernel32/tests/file.c is_sharing_compatible, server/fd.c check_sharing
@@ -133,11 +134,28 @@ pub(crate) fn forget(handle: u32) {
     }
 }
 
-/// Whether an open handle on `key` doesn't share FILE_SHARE_DELETE (a delete Windows refuses).
+/// Whether a live handle open on `key` doesn't share FILE_SHARE_DELETE (a delete or rename
+/// Windows refuses).
 pub(super) fn delete_unshared(key: &str) -> bool {
-    let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-    !opens.is_empty()
-        && opens
+    let holders: Vec<u32> = {
+        let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
+        if opens.is_empty() {
+            return false;
+        }
+        opens
             .iter()
-            .any(|o| o.key == key && o.share & FILE_SHARE_DELETE == 0)
+            .filter(|o| o.key == key && o.share & FILE_SHARE_DELETE == 0)
+            .map(|o| o.handle)
+            .collect()
+    };
+    let k = super::lock();
+    holders
+        .iter()
+        .any(|&h| k.objects.get(crate::HANDLE::from_raw(h)).is_some())
+}
+
+/// Whether `handle` is a CreateFile handle share.rs records.
+pub(super) fn recorded(handle: u32) -> bool {
+    let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
+    !opens.is_empty() && opens.iter().any(|o| o.handle == handle)
 }

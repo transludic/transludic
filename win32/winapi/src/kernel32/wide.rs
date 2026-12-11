@@ -830,6 +830,15 @@ pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
 
 /// MoveFile/MoveFileEx: rename, replacing an existing target only when asked to.
 fn move_file(from: &str, to: &str, replace: bool) -> bool {
+    // Windows refuses to rename a file an open handle doesn't share FILE_SHARE_DELETE with
+    // (ERROR_SHARING_VIOLATION); the host renames it anyway (share.rs, issue 1387).
+    if super::share::delete_unshared(&super::share::key(from)) {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "MoveFile of a file an open handle doesn't share FILE_SHARE_DELETE with: moved (Windows: ERROR_SHARING_VIOLATION)"
+        );
+    }
     let kind = if host::fs::is_dir(&resolve_real(from)) {
         super::change::FILE_NOTIFY_CHANGE_DIR_NAME
     } else {
