@@ -130,6 +130,15 @@ fn new_global(ctx: &mut Context, hglobal: u32, delete_on_release: bool) -> Optio
     }))
 }
 
+/// Undo new_global after a refused creation: the record goes, and the HGLOBAL too when
+/// new_global allocated it (the caller passed NULL), never the caller's own.
+fn drop_new_global(ctx: &mut Context, id: u32, callers: u32) {
+    let made = state(|s| s.globals.remove(&id)).map(|g| g.hglobal);
+    if let (Some(h), 0) = (made, callers) {
+        kernel32::GlobalFree(ctx, crate::Ptr::new(h));
+    }
+}
+
 fn global_info(id: u32) -> Option<(u32, u32)> {
     state(|s| s.globals.get(&id).map(|g| (g.hglobal, g.size)))
 }
@@ -196,10 +205,9 @@ fn write_global(ctx: &mut Context, id: u32, off: u32, src: u32, len: u32) {
 
 /// Zero a STATSTG and fill its type and size (Wine: stream_Stat, HGLOBALLockBytesImpl_Stat).
 fn write_statstg(ctx: &mut Context, p: u32, ty: u32, size: u32) {
-    let mut st = [0u8; 72];
-    st[4..8].copy_from_slice(&ty.to_le_bytes());
-    st[8..12].copy_from_slice(&size.to_le_bytes());
-    crate::guest::write_user(&mut ctx.memory, p, &st);
+    crate::guest::write_user(&mut ctx.memory, p, &[0u8; 72]);
+    put32(ctx, p.wrapping_add(4), ty);
+    put64(ctx, p.wrapping_add(8), size as u64);
 }
 
 // ---- the creating calls (ole32's exports call these) ----
@@ -240,8 +248,7 @@ pub fn create_stream_on_hglobal(ctx: &mut Context, hglobal: u32, delete: bool, p
             0
         }
         Err(hr) => {
-            // The record goes, never the caller's HGLOBAL.
-            state(|s| s.globals.remove(&global));
+            drop_new_global(ctx, global, hglobal);
             put32(ctx, ppstm, 0);
             hr
         }
@@ -290,7 +297,7 @@ pub fn create_ilockbytes_on_hglobal(
             0
         }
         Err(hr) => {
-            state(|s| s.globals.remove(&global));
+            drop_new_global(ctx, global, hglobal);
             put32(ctx, pplkbyt, 0);
             hr
         }

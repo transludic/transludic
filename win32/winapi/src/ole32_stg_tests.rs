@@ -100,7 +100,7 @@ fn stream_on_hglobal_read_write_seek() {
             assert_eq!(IStream::Write(&mut ctx, s, BUF, 5, OUT + 4), 0);
             assert_eq!(ctx.memory.read::<u32>(OUT + 4), 5);
             assert_eq!(IStream::Stat(&mut ctx, s, STAT, 1), 0);
-            assert_eq!(ctx.memory.read::<u64>(STAT + 8), 12);
+            assert_eq!(ctx.memory.read::<u64>(STAT + 8), 9); // at position 4 of an empty stream
             assert_eq!(IStream::Write(&mut ctx, s, BUF, 0, OUT + 4), 0);
             assert_eq!(ctx.memory.read::<u32>(OUT + 4), 0);
             // Region locks: STG_E_INVALIDFUNCTION; unlock S_OK.
@@ -309,4 +309,33 @@ fn string_from_guid2() {
         assert_eq!(w, want);
         assert_eq!(ole32::StringFromGUID2(&mut ctx, IIDS, BUF, 38), 0);
     });
+}
+
+#[test]
+fn refused_without_the_opt_in() {
+    in_own_process(
+        concat!(module_path!(), "::refused_without_the_opt_in"),
+        || {
+            let mut ctx = setup();
+            // A program translated without "dynamic ole32_stg": no vtable, no method addresses. The
+            // creating calls refuse (REGDB_E_CLASSNOTREG, counted by com::try_new_object), *out NULL;
+            // Wine would make the object.
+            unsafe {
+                *std::ptr::addr_of_mut!(IStream::VTABLE) = 0;
+                *std::ptr::addr_of_mut!(ILockBytes::VTABLE) = 0;
+            }
+            ctx.memory.write::<u32>(OUT, 0xdead);
+            assert_eq!(
+                ole32::CreateStreamOnHGlobal(&mut ctx, 0, true, OUT),
+                0x8004_0154
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+            ctx.memory.write::<u32>(OUT, 0xdead);
+            assert_eq!(
+                ole32::CreateILockBytesOnHGlobal(&mut ctx, 0, true, OUT),
+                0x8004_0154
+            );
+            assert_eq!(ctx.memory.read::<u32>(OUT), 0);
+        },
+    );
 }
