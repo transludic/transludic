@@ -3508,6 +3508,7 @@ mod tests {
             bitfields: false,
             dib: true,
             foreign_bits: false,
+            pitch: None,
         }
     }
 

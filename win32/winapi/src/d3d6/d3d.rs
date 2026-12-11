@@ -107,7 +107,7 @@ fn enum_formats(ctx: &mut Context, formats: &[u32], cb: u32, context: u32) {
 }
 
 /// The number of primitives `n` vertices (or indices) make.
-fn prim_count(prim: u32, n: u32) -> u32 {
+pub(crate) fn prim_count(prim: u32, n: u32) -> u32 {
     match prim {
         1 => n,                       // POINTLIST
         2 => n / 2,                   // LINELIST
@@ -119,7 +119,7 @@ fn prim_count(prim: u32, n: u32) -> u32 {
 }
 
 /// Draw from guest memory: `verts` of `fvf`, optionally indexed by 16-bit `indices`.
-fn draw(
+pub(crate) fn draw(
     ctx: &mut Context,
     prim: u32,
     fvf: u32,
@@ -170,7 +170,7 @@ fn set_stage(stage: u32, ty: usize, v: u32) {
 // provenance: wine-port dlls/ddraw/device.c [fixup_texture_alpha_op] (LGPL-2.1-or-later)
 /// D3DTBLEND_MODULATE takes the texture's alpha when it has one, the diffuse's otherwise
 /// (Wine's fixup_texture_alpha_op): stage 0's alpha op follows the bound texture.
-fn fixup_modulate() {
+pub(crate) fn fixup_modulate() {
     if lock().map_blend != Some(TBLEND_MODULATE) {
         return;
     }
@@ -185,7 +185,7 @@ fn fixup_modulate() {
 
 // provenance: wine-port dlls/ddraw/device.c [d3d_device3_SetRenderState D3DRENDERSTATE_TEXTUREMAPBLEND] (LGPL-2.1-or-later)
 /// D3DRENDERSTATE_TEXTUREMAPBLEND on stage 0 (Wine's d3d_device3_SetRenderState).
-fn map_blend(v: u32) {
+pub(crate) fn map_blend(v: u32) {
     lock().map_blend = Some(v);
     // D3DTOP: DISABLE 1, SELECTARG1 2, SELECTARG2 3, MODULATE 4, ADD 7, BLENDTEXTUREALPHA 13;
     // D3DTA: CURRENT 1, TEXTURE 2.
@@ -237,7 +237,7 @@ fn map_blend(v: u32) {
 
 // provenance: wine-informed dlls/ddraw/device.c d3d_device3_SetTexture (lines 4722-4750) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Bind a texture (by its IDirect3DTexture2 or surface) to a stage.
-fn set_texture(stage: u32, tex2: u32) {
+pub(crate) fn set_texture(stage: u32, tex2: u32) {
     let surface = surface_of(tex2);
     let tex = surf(surface).map_or(0, |s| if s.tex != 0 { s.tex } else { s.obj });
     {
@@ -255,7 +255,7 @@ fn set_texture(stage: u32, tex2: u32) {
 
 // provenance: wine-data dlls/ddraw/device.c d3d_device7_SetRenderState TEXTUREMAG/TEXTUREMIN/TEXTUREADDRESS (lines 2568-2645) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IDirect3DDevice3::SetRenderState, DirectX 6's states onto d3d9's (Wine's ddraw device.c).
-fn set_render_state(state: u32, v: u32) {
+pub(crate) fn set_render_state(state: u32, v: u32) {
     match state {
         1 => {
             // TEXTUREHANDLE: the handle is the texture's IDirect3DTexture2 (GetHandle).
@@ -301,7 +301,7 @@ fn set_render_state(state: u32, v: u32) {
     }
 }
 
-fn render_state(state: u32) -> u32 {
+pub(crate) fn render_state(state: u32) -> u32 {
     match state {
         1 => lock().texture_handle,
         21 => lock().map_blend.unwrap_or(TBLEND_MODULATE),
@@ -314,7 +314,7 @@ fn render_state(state: u32) -> u32 {
 }
 
 /// IDirect3DDevice3::SetTextureStageState: DirectX 6's states 13-21 are d3d9's sampler states.
-fn set_stage_state(stage: u32, ty: u32, v: u32) {
+pub(crate) fn set_stage_state(stage: u32, ty: u32, v: u32) {
     match ty {
         12 => {
             set_sampler(stage, 1, v);
@@ -344,7 +344,7 @@ fn set_stage_state(stage: u32, ty: u32, v: u32) {
     }
 }
 
-fn stage_state(stage: u32, ty: u32) -> u32 {
+pub(crate) fn stage_state(stage: u32, ty: u32) -> u32 {
     let st = d3d9::lock();
     let samp = |t: usize| st.sampler_states.get(stage as usize).map_or(0, |s| s[t]);
     match ty {
@@ -647,18 +647,18 @@ pub mod IDirect3D3 {
         desc: u32,
         buffer: u32,
         _flags: u32,
-        _outer: u32,
+        outer: u32,
     ) -> u32 {
         note("IDirect3D3::CreateVertexBuffer");
         // Wine: dlls/ddraw/ddraw.c d3d3_CreateVertexBuffer: aggregation is CLASS_E_NOAGGREGATION,
-        // a NULL buffer or description DDERR_INVALIDPARAMS; d3d_vertex_buffer_create makes
-        // stride * count bytes, and a size wined3d can't make fails (DDERR_INVALIDPARAMS here
-        // for one past 64 MB, or that wraps: issue 1036).
+        // a NULL buffer or description DDERR_INVALIDPARAMS, before anything is made;
+        // d3d_vertex_buffer_create makes stride * count bytes, and a size wined3d can't make
+        // fails (DDERR_INVALIDPARAMS here for one past 64 MB, or that wraps: issue 1036).
         // provenance: wine-informed dlls/ddraw/ddraw.c d3d3_CreateVertexBuffer
-        if _outer != 0 {
+        if outer != 0 {
             return CLASS_E_NOAGGREGATION;
         }
-        if buffer == 0 {
+        if buffer == 0 || desc == 0 {
             return DDERR_INVALIDPARAMS;
         }
         // D3DVERTEXBUFFERDESC { dwSize, dwCaps, dwFVF, dwNumVertices }.
@@ -674,7 +674,15 @@ pub mod IDirect3D3 {
             );
             return DDERR_INVALIDPARAMS;
         };
-        let data = heap_alloc(ctx, size);
+        let Some(data) = kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, size.max(4))
+        else {
+            return DDERR_OUTOFMEMORY;
+        };
+        if let Some(m) = crate::guest::bytes_mut(&mut ctx.memory, data, size as usize) {
+            m.fill(0);
+        }
         let vb = IDirect3DVertexBuffer::new(ctx);
         lock().vbs.insert(
             vb,

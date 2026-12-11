@@ -283,6 +283,10 @@ pub fn surface_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32
         _ => None,
     };
     let Some(want) = want else {
+        // IDirect3DTexture(2) and version 1 devices: d3dim's, through the bridge.
+        if let Some(hr) = crate::d3dim::bridge::surface_qi(ctx, this, riid, out) {
+            return crate::d3dim::bridge::to_dd(hr);
+        }
         if name != Some("IID_IDirectDrawColorControl") {
             crate::faked::qi_refused(&ctx.memory, "ddraw", iface.name(), riid);
         }
@@ -387,7 +391,10 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
             attached.primary = None;
             next = Some(attached.addr);
         }
+        let gone_addr = surface.addr;
         drop(surface);
+        // Its Direct3D side (GPU copy, texture interfaces, a version 1 device) goes too.
+        crate::d3dim::bridge::released(ctx, gone_addr);
         crate::ddraw::surface::drop_private_data(ctx, private);
         // A cube map's other faces (each with its mip chain) go with the root.
         for f in faces {
@@ -1412,6 +1419,10 @@ fn surface_bitmap(
     // test_palette_gdi). Its bits are the surface's: DeleteObject of it must leave them.
     bmp.dib = true;
     bmp.foreign_bits = true;
+    // Its rows a pitch apart, a SetSurfaceDesc pitch wider than the row included (Wine:
+    // dlls/wined3d/texture.c wined3d_texture_create_dc, desc.Pitch = row_pitch, which
+    // dlls/win32u/dib.c NtGdiDdDDICreateDCFromMemory makes the DIB's bmWidthBytes; issue 1330).
+    bmp.pitch = Some(surface.stride());
     match surface.bytes_per_pixel {
         1 => {
             bmp.bit_count = 8;
@@ -1450,6 +1461,8 @@ fn surface_bitmap(
 /// DDERR_DCALREADYCREATED; the 8-bit palette applied to the DC: the surface's, else the
 /// primary's).
 pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
+    // GDI reads and writes the pixels: GL's copy first if it is newer (d3dim bridge).
+    crate::d3dim::bridge::before_cpu_read(ctx, this);
     if lphdc == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
@@ -1502,7 +1515,10 @@ pub fn release_dc(ctx: &mut Context, this: u32, hdc: gdi32::HDC) -> DD {
         return DD::D3DERR_INVALIDCALL;
     }
     dcs.remove(at);
+    drop(dcs);
     gdi32::lock().release_dc(hdc);
+    // GDI wrote the pixels: GL's copy is stale (d3dim bridge).
+    crate::d3dim::bridge::after_cpu_write(this);
     let surfaces = state().surf.borrow_mut();
     if let Some(surface) = surfaces.get(&this) {
         surface.borrow_mut().unlock(&mut ctx.memory);
@@ -1695,13 +1711,20 @@ fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: 
     };
 
     let mut ddraw = state().ddraw.borrow_mut();
-    if ddraw.is_some() {
-        // One DirectDraw object at a time: a program that made one before, released or not,
-        // gets a new one in its place. Wine keeps each.
+    if let Some(old) = ddraw.take() {
+        // One current DirectDraw object: a program that makes another while one is alive gets
+        // the new one as the current object, and the old one's interfaces keep working for
+        // their own calls (Wine's ddraw2 test_multiple_devices creates surfaces on the first
+        // object after making a second). What goes through `ddraw_iface` (d3dim's IDirect3D*,
+        // GetDDInterface, GetSurfaceFromDC) is the current object's. Wine keeps each object
+        // whole.
         crate::faked::faked!(
             "ddraw",
-            "a second DirectDraw object replaces the first (one object at a time)"
+            "a second live DirectDraw object becomes current: the first keeps its own interfaces, reference counts and settings, but Direct3D (IDirect3D*, its references and QueryInterface), surfaces' GetDDInterface and GetSurfaceFromDC answer for the current object"
         );
+        if old.refs.iter().any(|&r| r != 0) {
+            state().replaced.borrow_mut().push(old);
+        }
     }
     static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut dd = DirectDraw {
@@ -1758,12 +1781,8 @@ pub fn ddraw_iface(ctx: &mut Context, iface: DdIface) -> Option<u32> {
 
 /// Which interface of the live DirectDraw object `this` is.
 pub fn ddraw_iface_of(this: u32) -> Option<DdIface> {
-    let dd = state().ddraw.borrow();
-    let i = dd
-        .as_ref()?
-        .ifaces
-        .iter()
-        .position(|&a| a != 0 && a == this)?;
+    let dd = state().get_ddraw(this)?;
+    let i = dd.ifaces.iter().position(|&a| a != 0 && a == this)?;
     [DdIface::V1, DdIface::V2, DdIface::V4, DdIface::V7]
         .get(i)
         .copied()
@@ -1776,8 +1795,9 @@ pub fn ddraw_addref(this: u32) -> u32 {
         log::warn!("IDirectDraw::AddRef({this:#x}): not a live DirectDraw object");
         return 0;
     };
-    let mut dd = state().ddraw.borrow_mut();
-    let Some(dd) = dd.as_mut() else { return 0 };
+    let Some(mut dd) = state().get_ddraw(this) else {
+        return 0;
+    };
     let r = dd.refs.at_mut(iface);
     *r = r.saturating_add(1);
     *r
@@ -1793,13 +1813,28 @@ pub fn ddraw_release(this: u32) -> u32 {
         return 0;
     };
     let mut slot = state().ddraw.borrow_mut();
-    let Some(dd) = slot.as_mut() else { return 0 };
+    if let Some(dd) = slot.as_mut().filter(|dd| dd.ifaces.contains(&this)) {
+        let r = dd.refs.at_mut(iface);
+        *r = r.saturating_sub(1);
+        let left = *r;
+        if dd.refs.iter().all(|&r| r == 0) {
+            *slot = None;
+        }
+        return left;
+    }
+    drop(slot);
+    // A replaced object (see `create`).
+    let mut replaced = state().replaced.borrow_mut();
+    let Some(k) = replaced.iter().position(|dd| dd.ifaces.contains(&this)) else {
+        return 0;
+    };
+    let Some(dd) = replaced.get_mut(k) else {
+        return 0;
+    };
     let r = dd.refs.at_mut(iface);
     *r = r.saturating_sub(1);
     let left = *r;
-    if dd.refs.iter().all(|&r| r == 0) {
-        *slot = None;
-    }
+    replaced.retain(|dd| dd.refs.iter().any(|&r| r != 0));
     left
 }
 
@@ -1923,6 +1958,10 @@ pub fn ddraw_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32) 
         _ => None,
     };
     let Some(want) = want else {
+        // Direct3D 3/5 (IID_IDirect3D, IID_IDirect3D2): d3dim's, through the bridge.
+        if let Some(hr) = crate::d3dim::bridge::ddraw_qi(ctx, this, riid, out) {
+            return crate::d3dim::bridge::to_dd(hr);
+        }
         crate::faked::qi_refused(&ctx.memory, "ddraw", "IDirectDraw", riid);
         clear(ctx);
         return DD::E_NOINTERFACE;
@@ -1932,11 +1971,9 @@ pub fn ddraw_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32) 
         clear(ctx);
         return DD::ERR_INVALIDOBJECT;
     }
-    let have = state()
-        .ddraw
-        .borrow()
-        .as_ref()
-        .map_or(0, |dd| dd.ifaces.at(want));
+    // The interface of the object `this` belongs to (a replaced one's own, not the current
+    // object's: see `create`).
+    let have = state().get_ddraw(this).map_or(0, |dd| dd.ifaces.at(want));
     let addr = if have != 0 {
         have
     } else {
@@ -1944,9 +1981,11 @@ pub fn ddraw_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32) 
             clear(ctx);
             return DD::E_NOINTERFACE;
         };
-        if let Some(dd) = state().ddraw.borrow_mut().as_mut() {
-            dd.ifaces.set(want, addr);
-        }
+        let Some(mut dd) = state().get_ddraw(this) else {
+            clear(ctx);
+            return DD::ERR_INVALIDOBJECT;
+        };
+        dd.ifaces.set(want, addr);
         addr
     };
     ddraw_addref(addr);

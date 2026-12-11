@@ -109,4 +109,6 @@ mod tests_get_pixel;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
+mod tests_ddraw_dc_pitch;
+#[cfg(test)]
 mod font_language_tests;
