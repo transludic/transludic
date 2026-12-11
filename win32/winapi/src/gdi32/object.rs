@@ -102,7 +102,11 @@ pub(crate) fn bitmap_object(
     }
     let bpp = bitmap.bit_count as u32;
     let row_bits = bitmap.width.saturating_mul(bpp);
-    let stride = if bitmap.dib {
+    // A DirectDraw surface's DC: its pitch (Wine: dlls/win32u/dib.c
+    // NtGdiDdDDICreateDCFromMemory, bmWidthBytes = desc->Pitch; issue 1330).
+    let stride = if let Some(pitch) = bitmap.pitch {
+        pitch
+    } else if bitmap.dib {
         (row_bits.saturating_add(31) >> 5).saturating_mul(4)
     } else {
         (row_bits.saturating_add(15) >> 4).saturating_mul(2)
@@ -243,6 +247,7 @@ pub(crate) fn default_bitmap() -> HGDIOBJ {
             bitfields: false,
             dib: false,
             foreign_bits: false,
+            pitch: None,
         };
         let h = gdi32::lock().new_bitmap_handle(bitmap).0;
         stock().insert(h.to_raw());

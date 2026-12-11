@@ -112,6 +112,10 @@ pub struct Bitmap {
     /// Its bits belong to someone else (a DirectDraw surface's GetDC): DeleteObject leaves them,
     /// as a DIB section over a caller's section isn't freed with it.
     pub foreign_bits: bool,
+    /// The bytes from one row to the next when they aren't the width's DIB stride: a
+    /// DirectDraw surface's pitch (Wine: dlls/win32u/dib.c NtGdiDdDDICreateDCFromMemory,
+    /// bmWidthBytes = desc->Pitch; issue 1330). None: derived from the width.
+    pub pitch: Option<u32>,
 }
 
 /// BI_RGB's 16-bit layout. Wine: dlls/win32u/dibdrv/dc.c bit_fields_555
@@ -179,6 +183,7 @@ impl Bitmap {
             bitfields: false,
             dib: false,
             foreign_bits: false,
+            pitch: None,
         }
     }
 
@@ -187,12 +192,22 @@ impl Bitmap {
     }
 
     pub fn stride(&self) -> u32 {
-        // Bitmap row stride is padded out to 4 bytes per row.
-        (((self.width * self.bit_count as u32) + 31) & !31) / 8
+        match self.pitch {
+            Some(pitch) => pitch,
+            // Bitmap row stride is padded out to 4 bytes per row.
+            None => {
+                (self
+                    .width
+                    .saturating_mul(u32::from(self.bit_count))
+                    .saturating_add(31)
+                    & !31)
+                    >> 3
+            }
+        }
     }
 
     pub fn pixels_len(&self) -> usize {
-        (self.height * self.stride()) as usize
+        self.height.saturating_mul(self.stride()) as usize
     }
 
     pub fn pixels_range(&self) -> std::ops::Range<usize> {
@@ -287,6 +302,7 @@ impl Bitmap {
             bitfields: false,
             dib: false,
             foreign_bits: false,
+            pitch: None,
         };
         Some((bitmap, pixels))
     }
@@ -345,6 +361,7 @@ impl Bitmap {
             bitfields: false,
             dib: false,
             foreign_bits: false,
+            pitch: None,
         };
         Some((bitmap, pixels))
     }

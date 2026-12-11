@@ -34,6 +34,8 @@ mod tests_enum_surfaces;
 mod tests_getdc_lock;
 #[cfg(test)]
 mod tests_vidmem;
+#[cfg(test)]
+mod tests_dc_pitch;
 
 pub use clipper::IDirectDrawClipper;
 pub use ddraw::*;
