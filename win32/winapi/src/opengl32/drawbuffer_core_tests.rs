@@ -17,6 +17,9 @@ const GL_UNSIGNED_BYTE: u32 = 0x1401;
 const GL_NONE: u32 = 0;
 const GL_FRONT: u32 = 0x0404;
 const GL_BACK: u32 = 0x0405;
+const GL_TEXTURE_2D: u32 = 0x0de1;
+const GL_FRAMEBUFFER: u32 = 0x8d40;
+const GL_COLOR_ATTACHMENT0: u32 = 0x8ce0;
 const WGL_CONTEXT_MAJOR_VERSION_ARB: u32 = 0x2091;
 const WGL_CONTEXT_MINOR_VERSION_ARB: u32 = 0x2092;
 const WGL_CONTEXT_PROFILE_MASK_ARB: u32 = 0x9126;
@@ -166,6 +169,62 @@ fn core_draws_after_gl1_draw_none() {
                 GREEN,
                 "the core profile's clear of framebuffer 0"
             );
+        },
+    );
+}
+
+/// The core profile binds a framebuffer of its own, wglMakeCurrent(NULL), then the core
+/// context is made current again and clears: the clear lands in its framebuffer, which is
+/// still bound (the bindings are the context's state, kept across wglMakeCurrent; Wine wgl.c
+/// wglMakeCurrent switches contexts, never their state). Before the fix the second
+/// make-current bound the shared back framebuffer for drawing behind the core's back, and the
+/// clear went there.
+#[test]
+fn core_keeps_its_framebuffer_across_make_current_null() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::core_keeps_its_framebuffer_across_make_current_null"
+        ),
+        || {
+            let Some(mut ctx) = setup() else { return };
+            let ctx = &mut ctx;
+            let (hdc, _gl1, core) = contexts(ctx);
+            assert!(wglMakeCurrent(ctx, hdc, core));
+            use crate::opengl32_core as c;
+            glGenTextures(ctx, 1, SCRATCH);
+            let tex = ctx.memory.read::<u32>(SCRATCH);
+            glBindTexture(ctx, GL_TEXTURE_2D, tex);
+            ctx.memory.write::<[u8; 4]>(SCRATCH, RED);
+            glTexImage2D(
+                ctx,
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as i32,
+                1,
+                1,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                SCRATCH,
+            );
+            c::glGenFramebuffers(ctx, 1, SCRATCH);
+            let fb = ctx.memory.read::<u32>(SCRATCH);
+            c::glBindFramebuffer(ctx, GL_FRAMEBUFFER, fb);
+            c::glFramebufferTexture2D(
+                ctx,
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                tex,
+                0,
+            );
+            assert_eq!(read(ctx), RED, "the core's framebuffer (setup)");
+
+            assert!(wglMakeCurrent(ctx, 0, 0));
+            assert!(wglMakeCurrent(ctx, hdc, core));
+            clear(ctx, [0., 1., 0., 1.]);
+            assert_eq!(read(ctx), GREEN, "the clear, in the core's own framebuffer");
         },
     );
 }
