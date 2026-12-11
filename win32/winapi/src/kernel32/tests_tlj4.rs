@@ -1,6 +1,7 @@
 //! tlj-first worklist (k32tlj4): heap and block alignment as Wine's kernel32 heap tests check
-//! it (attribution: ported from Wine's dlls/kernel32/tests/heap.c test_HeapCreate, 207-236 and
-//! 331-361). A topic module of its own, so new tests don't append to the shared test files.
+//! it (Wine's dlls/kernel32/tests/heap.c test_HeapCreate, 207-236 and 331-361). A topic module
+//! of its own, so new tests don't append to the shared test files.
+// provenance: wine-data dlls/kernel32/tests/heap.c test_HeapCreate (test expectations)
 
 use super::*;
 use crate::Ptr;
