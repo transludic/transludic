@@ -97,6 +97,7 @@ pub mod ole32_cfb;
 mod ole32_inproc;
 #[cfg(test)]
 mod ole32_inproc_tests;
+pub mod ole32_stg;
 pub mod oleacc;
 pub mod oleaut32;
 pub mod opengl32;
@@ -333,6 +334,10 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ),
     // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
     ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
+    // IStream and ILockBytes on an HGLOBAL (ole32's CreateStreamOnHGlobal,
+    // CreateILockBytesOnHGlobal; ole32_stg.rs), opt-in with "dynamic ole32_stg".
+    ("ole32_stg", ole32_stg::IStream::EXPORTS),
+    ("ole32_stg", ole32_stg::ILockBytes::EXPORTS),
     // WinG (wing32.rs), which programs load by name (Smacker's SMACKW32.DLL does), opt-in with
     // "dynamic wing32": a separate DLL name, so no other program's builtins renumber.
     ("wing32", wing32::EXPORTS),
