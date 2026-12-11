@@ -68,11 +68,7 @@ impl Window {
         if self.pixels.is_none() {
             return;
         }
-        // A DirectDraw primary is the screen (exclusive full screen): the window's GDI pixels
-        // (a background erased white, an empty GetDC/ReleaseDC) would flash over its frames.
-        // StarCraft: Storm's GetDC/ReleaseDC and paints showed white frames between the game's;
-        // in the browser the Dark Engine's (d3d6) black ones between its GL frames.
-        if self.ddraw_primary {
+        if self.gdi_hidden() {
             return;
         }
         if crate::d3d6::lock_trace() {
@@ -83,6 +79,29 @@ impl Window {
             );
         }
         self.show_pixels(ctx);
+    }
+
+    /// Whether the window's GDI pixels stay off the screen.
+    /// - A DirectDraw primary is the screen (exclusive full screen): the window's GDI pixels (a
+    ///   background erased white, an empty GetDC/ReleaseDC) would flash over its frames.
+    ///   StarCraft: Storm's GetDC/ReleaseDC and paints showed white frames between the game's;
+    ///   in the browser the Dark Engine's (d3d6) black ones between its GL frames.
+    /// - A live Direct3D 9 device presents to this window or one of its children (its root is
+    ///   this window): its frames cover the host window's client area, as Wine's client
+    ///   surfaces cover the window's GDI surface (dlls/win32u/window.c, the GL/Vulkan drawable
+    ///   over it), so what GDI draws there isn't shown over them. Released, GDI shows again.
+    /// (In the browser, the page decides: once it has swapped the window's canvas for the GL
+    /// one, it doesn't draw GDI frames on it; issue 1143, web/host.ts render.)
+    pub fn gdi_hidden(&self) -> bool {
+        if self.ddraw_primary {
+            return true;
+        }
+        let host = self.hwnd.to_raw();
+        state()
+            .devices_3d
+            .borrow()
+            .values()
+            .any(|&w| w == 0 || super::wnd::root_window(w) == host)
     }
 
     /// Show the window's pixels: GDI's, or a frame rendered elsewhere (present_rgba_bottom_up,
@@ -113,6 +132,21 @@ pub fn create_host_window(title: &str, width: u32, height: u32) -> HWND {
         state().create_host_window(hwnd, title, 0, 0, width, height);
     }
     hwnd
+}
+
+/// Live Direct3D device `device` presents to `window` (0: the host window), or (None) was
+/// released (see Window::gdi_hidden). Each device keeps its own entry: releasing one (a caps
+/// probe) leaves the others' windows as they are.
+pub fn set_device_window(device: u32, window: Option<u32>) {
+    let mut devices = state().devices_3d.borrow_mut();
+    match window {
+        Some(w) => {
+            devices.insert(device, w);
+        }
+        None => {
+            devices.remove(&device);
+        }
+    }
 }
 
 /// A DirectDraw primary surface shows on the host window (see Window::flush).

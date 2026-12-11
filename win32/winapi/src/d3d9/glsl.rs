@@ -274,10 +274,10 @@ impl Gen<'_> {
                 if self.defis.iter().any(|d| d.0 == n) {
                     format!("vec4(vi_d{n})")
                 } else {
-                    format!("vec4(vi[{n}])")
+                    format!("vec4({}[{n}])", self.int_bool().0)
                 }
             }
-            reg::CONSTBOOL => format!("vec4(float(vb[{n}]))"),
+            reg::CONSTBOOL => format!("vec4(float({}[{n}]))", self.int_bool().1),
             reg::LOOP => "vec4(float(aL))".to_string(),
             reg::MISCTYPE => {
                 if n == 0 {
@@ -697,13 +697,24 @@ impl Gen<'_> {
         Some(out)
     }
 
+    /// The integer and boolean constant arrays' uniform names: the stage's own, since GL links
+    /// a uniform both stages declare as one (issue 1055; Wine: dlls/wined3d/glsl_shader.c
+    /// names them per stage, vs_i/ps_i and vs_b/ps_b).
+    fn int_bool(&self) -> (&'static str, &'static str) {
+        if self.stage == Stage::Pixel {
+            ("pi", "pb")
+        } else {
+            ("vi", "vb")
+        }
+    }
+
     /// Flow control (shader model 2 and 3): statements, and the indent change.
     fn flow(&mut self, i: &Ins) -> Option<(String, i32, i32)> {
         let src = |g: &mut Self, k: usize| g.src(&i.src[k]);
         Some(match i.op {
             op::IF => {
                 let n = i.src[0].reg.num;
-                (format!("if (vb[{n}]) {{"), 0, 1)
+                (format!("if ({}[{n}]) {{", self.int_bool().1), 0, 1)
             }
             op::IFC => {
                 let (a, b) = (src(self, 0), src(self, 1));
@@ -720,8 +731,9 @@ impl Gen<'_> {
                 let n = i.src[0].reg.num;
                 (
                     format!(
-                        "for (int rep{0} = 0; rep{0} < vi[{n}].x; rep{0}++) {{",
-                        self.indent
+                        "for (int rep{0} = 0; rep{0} < {vi}[{n}].x; rep{0}++) {{",
+                        self.indent,
+                        vi = self.int_bool().0
                     ),
                     0,
                     1,
@@ -731,8 +743,9 @@ impl Gen<'_> {
                 let n = i.src[1].reg.num;
                 (
                     format!(
-                        "{{ aL = vi[{n}].y; for (int lp{0} = 0; lp{0} < vi[{n}].x; lp{0}++, aL += vi[{n}].z) {{",
-                        self.indent
+                        "{{ aL = {vi}[{n}].y; for (int lp{0} = 0; lp{0} < {vi}[{n}].x; lp{0}++, aL += {vi}[{n}].z) {{",
+                        self.indent,
+                        vi = self.int_bool().0
                     ),
                     0,
                     1,
@@ -895,7 +908,8 @@ fn new_gen(sh: &Shader, vs_key: VsKey, ps_key: PsKey) -> Gen<'_> {
 fn globals(g: &Gen, arr: &str, consts: usize) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "uniform vec4 {arr}[{consts}];");
-    let _ = writeln!(s, "uniform ivec4 vi[16];\nuniform bool vb[16];");
+    let (vi, vb) = g.int_bool();
+    let _ = writeln!(s, "uniform ivec4 {vi}[16];\nuniform bool {vb}[16];");
     for (n, _) in &g.defs {
         let _ = writeln!(s, "vec4 {arr}_d{n};");
     }
