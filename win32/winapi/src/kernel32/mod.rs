@@ -113,6 +113,8 @@ mod tests_retro;
 #[cfg(test)]
 mod tests_retro2;
 #[cfg(test)]
+mod tests_share;
+#[cfg(test)]
 mod tests_sweep;
 #[cfg(test)]
 mod tests_sweep2;
