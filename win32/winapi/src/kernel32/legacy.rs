@@ -13,34 +13,59 @@ use crate::Ptr;
 
 const LMEM_ZEROINIT: u32 = 0x40;
 const LMEM_MODIFY: u32 = 0x80;
+const LMEM_DISCARDABLE: u32 = 0x0F00;
 
-/// LocalReAlloc: LMEM_MODIFY only changes flags (of fixed memory: nothing); otherwise the block
-/// moves as HeapReAlloc's would.
+/// LocalReAlloc: LMEM_MODIFY only changes flags (of fixed memory: nothing); otherwise as
+/// GlobalReAlloc, with LMEM_MOVEABLE, LMEM_ZEROINIT and LMEM_DISCARDABLE passed on (a fixed or
+/// locked block without LMEM_MOVEABLE stays in place) and hMem 0 ERROR_INVALID_HANDLE (Wine:
+/// dlls/kernelbase/memory.c LocalReAlloc, issue 1133).
+// Wine: dlls/kernelbase/memory.c LocalReAlloc
 #[win32_derive::dllexport]
 pub fn LocalReAlloc(ctx: &mut Context, hMem: u32, uBytes: u32, uFlags: u32) -> u32 {
+    const LMEM_MOVEABLE: u32 = 0x2;
+    // NULL isn't a block, LMEM_MODIFY or not.
+    if hMem == 0 {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    }
     if uFlags & LMEM_MODIFY != 0 {
         return hMem;
     }
-    if hMem == 0 {
-        return 0;
+    let mut flags = super::GMEM::empty();
+    if uFlags & LMEM_ZEROINIT != 0 {
+        flags |= super::GMEM::ZEROINIT;
     }
-    let flags = if uFlags & LMEM_ZEROINIT != 0 {
-        super::GMEM::ZEROINIT
-    } else {
-        super::GMEM::empty()
-    };
+    if uFlags & LMEM_MOVEABLE != 0 {
+        flags |= super::GMEM::MOVEABLE;
+    }
+    // Wine: dlls/kernelbase/memory.c LocalReAlloc: LMEM_DISCARDABLE (0x0F00) without
+    // LMEM_MODIFY is ERROR_INVALID_PARAMETER (issue 1250: it was dropped).
+    if uFlags & LMEM_DISCARDABLE != 0 {
+        flags |= super::GMEM::DISCARDABLE;
+    }
     super::GlobalReAlloc(ctx, hMem, uBytes, flags)
 }
 
+// Wine: dlls/kernel32/heap.c GlobalSize -> LocalSize
 #[win32_derive::dllexport]
 pub fn GlobalSize(ctx: &mut Context, hMem: u32) -> u32 {
     if hMem == 0 {
         return 0;
     }
-    lock().process_heap.size(&mut ctx.memory, hMem)
+    let k = lock();
+    // Not a block of the heap: 0 with ERROR_INVALID_HANDLE (Wine: dlls/kernel32/heap.c
+    // LocalSize, HeapValidate first), before its header is read (GlobalSize(2) read addr-4).
+    if !k.process_heap.owns(hMem) {
+        drop(k);
+        super::set_last_error(6);
+        return 0;
+    }
+    k.process_heap.size(&mut ctx.memory, hMem)
 }
 
-/// GlobalFlags: fixed, unlocked, not discarded.
+/// GlobalFlags: fixed, unlocked, not discarded: 0 (every block here is fixed; Wine returns 0
+/// for a fixed block's pointer).
+// Wine: dlls/kernel32/heap.c GlobalFlags
 #[win32_derive::dllexport]
 pub fn GlobalFlags(_ctx: &mut Context, _hMem: u32) -> u32 {
     0
@@ -236,17 +261,239 @@ pub fn GlobalGetAtomNameA(ctx: &mut Context, nAtom: u16, lpBuffer: u32, nSize: i
     n as u32
 }
 
-// ---- Private profiles: no .ini files exist; reads return the defaults, writes succeed.
+// ---- Private profiles: written to the .ini file (GetPrivateProfileString reads it back).
 
+/// WritePrivateProfileStringA: sets `lpKeyName` in section `lpAppName` of the file to
+/// `lpString` (its leading spaces dropped), deletes the key for a NULL string and the whole
+/// section for a NULL key; a file or section that doesn't exist yet is made. All three NULL is
+/// the documented flush: FALSE, as Wine returns. A NULL file name is win.ini. The file is
+/// kept as bytes, one per character (the ANSI code page, as the A reader reads it).
+/// (issue 1134: writes were dropped.)
+// provenance: wine-informed dlls/kernel32/profile.c WritePrivateProfileStringW, PROFILE_SetString
+// Wine: dlls/kernel32/profile.c WritePrivateProfileStringA
 #[win32_derive::dllexport]
 pub fn WritePrivateProfileStringA(
-    _ctx: &mut Context,
-    _lpAppName: u32,
-    _lpKeyName: u32,
-    _lpString: u32,
-    _lpFileName: u32,
+    ctx: &mut Context,
+    lpAppName: u32,
+    lpKeyName: u32,
+    lpString: u32,
+    lpFileName: u32,
 ) -> bool {
-    true
+    if lpAppName == 0 && lpKeyName == 0 && lpString == 0 {
+        return false;
+    }
+    let text = |p: u32| ctx.memory.read_cstr(p).to_vec();
+    let file = if lpFileName == 0 {
+        "win.ini".to_string()
+    } else {
+        ctx.memory.read_str(lpFileName).to_string()
+    };
+    // Only a file Windows maps to the registry by default is written differently here (strict
+    // mode must not stop every game that saves its own .ini: review of bbad2084).
+    if super::ini_file_mapped(&file) {
+        crate::faked::faked!(
+            "kernel32",
+            "WritePrivateProfileString*: no IniFileMapping registry redirection (Wine's get_mapped_section_key)"
+        );
+    }
+    // A bare name is in the Windows directory (Wine: PROFILE_Open); "" opens nothing.
+    let Some(guest) = super::profile_file(&file) else {
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    };
+    // A directory only the overlay has isn't a profile, whatever the call would change
+    // (deleting a key or section too): ERROR_ACCESS_DENIED (issue 1268).
+    if super::file::overlay_only_dir(&guest) {
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
+    let path = super::resolve_path(&guest);
+    if guest != file {
+        // Windows always has its Windows directory: made here the first time a program writes
+        // a bare-named profile into it.
+        if let Some(dir) = path.parent()
+            && !host::fs::is_dir(dir)
+        {
+            log::info!("WritePrivateProfileStringA({file}): making {}", super::WINDOWS_DIR);
+            if let Err(e) = host::fs::create_dir(dir) {
+                log::warn!("WritePrivateProfileStringA({file}): {}: {e}", dir.display());
+            }
+        }
+    }
+    let old = match host::fs::read(&path) {
+        Ok(d) => d,
+        Err(_) => {
+            // The directory as the merged view has it: one only THESEUS_OVERLAY has counts
+            // (the write below makes its real directories).
+            let dir_ok = path
+                .parent()
+                .is_none_or(|d| d.as_os_str().is_empty() || host::fs::is_dir(d))
+                || super::file::resolve_real(&guest)
+                    .parent()
+                    .is_some_and(super::file::is_merged_dir);
+            if !dir_ok {
+                super::set_last_error(3); // ERROR_PATH_NOT_FOUND
+                return false;
+            }
+            Vec::new()
+        }
+    };
+    // Wine: dlls/kernel32/profile.c WritePrivateProfileStringW 1693-1697: once the file opens
+    // (PROFILE_Open's errors first), a NULL section (with a key or string) is
+    // ERROR_FILE_NOT_FOUND, nothing written.
+    if lpAppName == 0 {
+        super::set_last_error(2); // ERROR_FILE_NOT_FOUND
+        return false;
+    }
+    let mut app = text(lpAppName);
+    let mut key = (lpKeyName != 0).then(|| text(lpKeyName));
+    let mut value = (lpString != 0).then(|| text(lpString));
+    // A UTF-8 file (its BOM, as Wine's PROFILE_Load detects it) stays one: the BOM kept and the
+    // ANSI (Windows-1252) names and value written as UTF-8, as the reader decodes such a file
+    // (Wine's PROFILE_Save writes the encoding it loaded).
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    let new = match old.strip_prefix(BOM) {
+        Some(body) => {
+            let utf8 = |b: &mut Vec<u8>| *b = super::ansi_text(b).into_bytes();
+            utf8(&mut app);
+            if let Some(k) = key.as_mut() {
+                utf8(k);
+            }
+            if let Some(v) = value.as_mut() {
+                utf8(v);
+            }
+            let mut new = BOM.to_vec();
+            new.extend(profile_edit(body, &app, key.as_deref(), value.as_deref()));
+            new
+        }
+        None => profile_edit(&old, &app, key.as_deref(), value.as_deref()),
+    };
+    if new == old {
+        return true;
+    }
+    // Never into the shared THESEUS_OVERLAY: a profile it supplies is written to a real copy
+    // (copy-up; the new contents replace it whole).
+    let path = match super::resolve_for_write(&guest, false) {
+        Ok(p) => p,
+        Err(code) => {
+            super::set_last_error(code); // a directory only the overlay has (issue 1268)
+            return false;
+        }
+    };
+    let written = host::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &new));
+    match written {
+        Ok(()) => {
+            super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_LAST_WRITE);
+            true
+        }
+        Err(e) => {
+            log::warn!("WritePrivateProfileStringA({file}): {e}");
+            super::set_last_error(5); // ERROR_ACCESS_DENIED
+            false
+        }
+    }
+}
+
+/// `ini` with `key` of section `app` set to `value` (None: the key deleted; `key` None: the
+/// section deleted). Names match case-insensitively; lines end in CRLF.
+fn profile_edit(ini: &[u8], app: &[u8], key: Option<&[u8]>, value: Option<&[u8]>) -> Vec<u8> {
+    fn trim(b: &[u8]) -> &[u8] {
+        b.trim_ascii()
+    }
+    let section_of = |line: &[u8]| -> Option<Vec<u8>> {
+        let l = trim(line);
+        let inner = l.strip_prefix(b"[")?.strip_suffix(b"]")?;
+        Some(trim(inner).to_vec())
+    };
+    let mut lines: Vec<Vec<u8>> = ini
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l).to_vec())
+        .collect();
+    if lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    // The section's header line and the end of its lines.
+    let start = lines
+        .iter()
+        .position(|l| section_of(l).is_some_and(|s| s.eq_ignore_ascii_case(trim(app))));
+    let end = |start: usize, lines: &[Vec<u8>]| {
+        lines
+            .iter()
+            .enumerate()
+            .skip(start.saturating_add(1))
+            .find(|(_, l)| section_of(l).is_some())
+            .map_or(lines.len(), |(i, _)| i)
+    };
+    match (start, key) {
+        (None, None) => {}
+        (Some(s), None) => {
+            let e = end(s, &lines);
+            let mut i = 0usize;
+            lines.retain(|_| {
+                let keep = !(s..e).contains(&i);
+                i = i.wrapping_add(1);
+                keep
+            });
+        }
+        (start, Some(key)) => {
+            let found = start.and_then(|s| {
+                let e = end(s, &lines);
+                (s.saturating_add(1)..e).find(|&i| {
+                    lines.get(i).is_some_and(|l| {
+                        let name = l.split(|&b| b == b'=').next().unwrap_or(&[]);
+                        l.contains(&b'=') && trim(name).eq_ignore_ascii_case(trim(key))
+                    })
+                })
+            });
+            match (value, found, start) {
+                (None, Some(i), _) => {
+                    lines.remove(i);
+                }
+                (None, None, _) => {}
+                (Some(v), found, start) => {
+                    let mut line = trim(key).to_vec();
+                    line.push(b'=');
+                    line.extend_from_slice(v.trim_ascii_start());
+                    match (found, start) {
+                        (Some(i), _) => {
+                            if let Some(l) = lines.get_mut(i) {
+                                *l = line;
+                            }
+                        }
+                        (None, Some(s)) => {
+                            // After the section's last non-blank line.
+                            let e = end(s, &lines);
+                            let at = (s.saturating_add(1)..e)
+                                .rev()
+                                .find(|&i| lines.get(i).is_some_and(|l| !trim(l).is_empty()))
+                                .map_or(s.saturating_add(1), |i| i.saturating_add(1));
+                            lines.insert(at, line);
+                        }
+                        (None, None) => {
+                            // Straight after the last line, no blank line between (Wine's
+                            // test_WritePrivateProfileString check_file_data).
+                            let mut header = b"[".to_vec();
+                            header.extend_from_slice(trim(app));
+                            header.push(b']');
+                            lines.push(header);
+                            lines.push(line);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for l in lines {
+        out.extend_from_slice(&l);
+        out.extend_from_slice(b"\r\n");
+    }
+    out
 }
 
 // ---- The console window id Tech 4 opens for its log: output goes to the log.
@@ -289,6 +536,13 @@ pub fn SetProcessWorkingSetSize(
     _dwMinimumWorkingSetSize: u32,
     _dwMaximumWorkingSetSize: u32,
 ) -> bool {
+    // There is no working set to size; succeeding without the work is a difference, reported
+    // (issue 1134).
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "SetProcessWorkingSetSize: accepted without effect (no working set here)"
+    );
     true
 }
 
@@ -353,24 +607,113 @@ pub fn ConvertDefaultLocale(_ctx: &mut Context, Locale: u32) -> u32 {
     }
 }
 
+/// EnumResourceLanguagesA: calls `lpEnumFunc(module, lpType, lpName, language, lParam)` for
+/// each language of the resource, in directory order, until one returns FALSE; the result is
+/// the last call's. No such type is ERROR_RESOURCE_TYPE_NOT_FOUND, no such name
+/// ERROR_RESOURCE_NAME_NOT_FOUND (FALSE, no call). A NULL module is the exe; "#123" names id 123.
+// Wine: dlls/kernelbase/loader.c EnumResourceLanguagesExA/ExW (get_res_nameW, the ret of the
+// last callback, SetLastError of LdrFindResourceDirectory_U's status)
 #[win32_derive::dllexport]
 pub fn EnumResourceLanguagesA(
-    _ctx: &mut Context,
-    a0: u32,
-    a1: u32,
-    a2: u32,
-    a3: u32,
-    a4: u32,
+    ctx: &mut Context,
+    hModule: u32,
+    lpType: u32,
+    lpName: u32,
+    lpEnumFunc: u32,
+    lParam: u32,
 ) -> u32 {
-    crate::unimplemented_call!(
-        "kernel32!EnumResourceLanguagesA",
-        0x0u32,
-        a0,
-        a1,
-        a2,
-        a3,
-        a4
-    )
+    let module = if hModule == 0 {
+        super::lock().image_base
+    } else {
+        hModule
+    };
+    let type_units = res_name_units(ctx, lpType);
+    let name_units = res_name_units(ctx, lpName);
+    let langs = {
+        let state = super::lock();
+        state.resource_languages_in(
+            ctx,
+            module,
+            res_name(lpType, &type_units),
+            res_name(lpName, &name_units),
+        )
+    };
+    let langs = match langs {
+        Ok(l) => l,
+        Err(code) => {
+            super::set_last_error(code);
+            return 0;
+        }
+    };
+    let mut ret = 0;
+    for lang in langs {
+        let f = ctx.indirect32(lpEnumFunc);
+        ret = ctx.call_guest(f, &[module, lpType, lpName, lang, lParam]);
+        if ret == 0 {
+            break;
+        }
+    }
+    ret
+}
+
+/// A resource type or name argument's text (UTF-16, from the ANSI code page), empty for an id
+/// (MAKEINTRESOURCE).
+fn res_name_units(ctx: &Context, arg: u32) -> Vec<u16> {
+    let mut units = Vec::new();
+    if arg >> 16 == 0 {
+        return units;
+    }
+    let mut at = arg;
+    while let Some(&b) = crate::guest::bytes(&ctx.memory, at, 1).and_then(|s| s.first()) {
+        if b == 0 {
+            break;
+        }
+        units.push(super::nls::cp1252_to_unicode(b));
+        at = at.wrapping_add(1);
+    }
+    units
+}
+
+/// A resource type or name argument: an id, "#<number>" as that id, else the name.
+// Wine: dlls/kernelbase/loader.c get_res_nameW: "#" then RtlUnicodeStringToInteger base 10
+// (leading characters up to ' ' skipped, one sign, digits up to the first non-digit: "#abc" is
+// id 0); a failure or a value above 0xFFFF is STATUS_INVALID_PARAMETER, ERROR_INVALID_PARAMETER.
+fn res_name(arg: u32, units: &[u16]) -> Result<exe::ResourceName<'_>, u32> {
+    if arg >> 16 == 0 {
+        return Ok(exe::ResourceName::Id(arg));
+    }
+    let Some(rest) = units.strip_prefix(&[u16::from(b'#')]) else {
+        return Ok(exe::ResourceName::Name(widestring::U16Str::from_slice(
+            units,
+        )));
+    };
+    let mut s = rest;
+    while let Some((&c, tail)) = s.split_first()
+        && c <= u16::from(b' ')
+    {
+        s = tail;
+    }
+    let mut minus = false;
+    if let Some((&c, tail)) = s.split_first()
+        && (c == u16::from(b'+') || c == u16::from(b'-'))
+    {
+        minus = c == u16::from(b'-');
+        s = tail;
+    }
+    let mut value: u32 = 0;
+    for &c in s {
+        let Some(d) = char::from_u32(u32::from(c)).and_then(|c| c.to_digit(10)) else {
+            break;
+        };
+        value = value.wrapping_mul(10).wrapping_add(d);
+    }
+    if minus {
+        value = value.wrapping_neg();
+    }
+    if value >> 16 != 0 {
+        return Err(87); // ERROR_INVALID_PARAMETER
+    }
+    Ok(exe::ResourceName::Id(value))
 }
 
 #[cfg(test)]

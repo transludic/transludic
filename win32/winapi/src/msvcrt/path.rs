@@ -1,5 +1,5 @@
-//! Paths and directories: _splitpath/_makepath, _fullpath, _access, _unlink, _tempnam, _rmdir,
-//! _chdir.
+//! Paths and directories: _splitpath/_makepath, _fullpath, _access, _searchenv, _unlink,
+//! _tempnam, _rmdir, _chdir.
 //! Files are kernel32's (paths resolve as CreateFile's do); OS errors become errno and _doserrno
 //! as msvcrt maps them.
 
@@ -309,25 +309,82 @@ pub fn _waccess(ctx: &mut Context, path: u32, mode: i32) -> i32 {
     access(ctx, true, path, mode)
 }
 
-/// Run a host file-system operation on the path at `path`: 0, or -1 with errno.
-fn fs_op(
-    ctx: &mut Context,
-    wide: bool,
-    path: u32,
-    op: fn(&std::path::Path) -> std::io::Result<()>,
-) -> i32 {
-    if path == 0 {
-        set_oserr(ctx, 2);
-        return -1;
+/// Whether a file or directory of this (guest) path exists, without touching errno.
+fn exists(path: &[u16]) -> bool {
+    !path.is_empty() && host::fs::exists(&kernel32::resolve_path(&String::from_utf16_lossy(path)))
+}
+
+/// _searchenv/_wsearchenv: the full path of `file` in the current directory, else the first
+/// directory of the `env` variable's ';'-separated list that holds it (that entry joined with
+/// a backslash and the name, so a relative entry gives a relative result), else "" with
+/// ENOENT. `buf` is MAX_PATH characters. Microsoft's 6.00 and 7.10 (msvcrt_dir_exports probe):
+/// empty entries are skipped, double quotes in an entry are dropped, an entry already ending in
+/// a slash or backslash gets none, a directory counts as found, and the current directory's
+/// failed _access leaves its errno (ENOENT) set even when a listed directory has the file.
+// Wine: dlls/msvcrt/dir.c _searchenv (_searchenv_s with MAX_PATH): the same search, with an
+// entry or result of MAX_PATH or more skipped; NULL file or buf is EINVAL. Wine restores errno
+// after each _access, so a file found through the list leaves errno 0: Microsoft wins.
+fn searchenv(ctx: &mut Context, wide: bool, file: u32, env: u32, buf: u32) {
+    const ENOENT: i32 = 2;
+    if file == 0 || buf == 0 {
+        set_errno(ctx, EINVAL);
+        return;
     }
-    let p = kernel32::resolve_path(&path_of(ctx, path, wide));
-    match op(&p) {
-        Ok(()) => 0,
-        Err(e) => {
-            set_ioerr(ctx, &e);
-            -1
+    let name = text(ctx, file, wide);
+    put(ctx, buf, &[], wide);
+    if !name.is_empty() && access(ctx, wide, file, 0) == 0 {
+        fullpath(ctx, wide, buf, file, MAX_PATH);
+        return;
+    }
+    if name.is_empty() {
+        // GetFileAttributes("") fails: _access's ENOENT.
+        set_oserr(ctx, 3);
+    }
+    let value = if wide {
+        super::_wgetenv(ctx, env)
+    } else {
+        super::getenv(ctx, env)
+    };
+    if value == 0 {
+        set_errno(ctx, ENOENT);
+        return;
+    }
+    let list = text(ctx, value, wide);
+    let max = MAX_PATH as usize;
+    for entry in list.split(|&c| c == u16::from(b';')) {
+        let mut path: Vec<u16> = entry
+            .iter()
+            .copied()
+            .filter(|&c| c != u16::from(b'"'))
+            .collect();
+        if path.is_empty() || path.len() >= max {
+            continue;
+        }
+        if !matches!(path.last(), Some(&c) if c == u16::from(b'/') || c == u16::from(b'\\')) {
+            path.push(u16::from(b'\\'));
+        }
+        if path.len().saturating_add(name.len()) >= max {
+            continue;
+        }
+        path.extend_from_slice(&name);
+        if exists(&path) {
+            put(ctx, buf, &path, wide);
+            return;
         }
     }
+    set_errno(ctx, ENOENT);
+}
+
+// Wine: dlls/msvcrt/dir.c _searchenv
+#[win32_derive::dllexport(cdecl)]
+pub fn _searchenv(ctx: &mut Context, file: u32, env: u32, buf: u32) {
+    searchenv(ctx, false, file, env, buf);
+}
+
+// Wine: dlls/msvcrt/dir.c _wsearchenv
+#[win32_derive::dllexport(cdecl)]
+pub fn _wsearchenv(ctx: &mut Context, file: u32, env: u32, buf: u32) {
+    searchenv(ctx, true, file, env, buf);
 }
 
 /// _tempnam: a unique file name in a malloc'd block, NULL when none can be made. The directory,
@@ -400,32 +457,52 @@ pub fn _tempnam(ctx: &mut Context, dir: u32, prefix: u32) -> u32 {
 // directory is ERROR_ACCESS_DENIED: EACCES).
 #[win32_derive::dllexport(cdecl)]
 pub fn _unlink(ctx: &mut Context, path: u32) -> i32 {
-    fs_op(ctx, false, path, |p| {
-        if host::fs::is_dir(p) {
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-        } else {
-            kernel32::delete_file(p)
+    unlink(ctx, false, path)
+}
+
+/// _unlink/_wunlink: through kernel32's DeleteFile (`delete_file`), a directory EACCES.
+fn unlink(ctx: &mut Context, wide: bool, path: u32) -> i32 {
+    if path == 0 {
+        set_oserr(ctx, 2);
+        return -1;
+    }
+    let name = path_of(ctx, path, wide);
+    let r = if host::fs::is_dir(&kernel32::resolve_path(&name)) {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    } else {
+        kernel32::delete_file(&name).map(|_| ())
+    };
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            set_ioerr(ctx, &e);
+            -1
         }
-    })
+    }
 }
 
 // Wine: dlls/msvcrt/file.c _wunlink
 #[win32_derive::dllexport(cdecl)]
 pub fn _wunlink(ctx: &mut Context, path: u32) -> i32 {
-    fs_op(ctx, true, path, |p| {
-        if host::fs::is_dir(p) {
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-        } else {
-            kernel32::delete_file(p)
-        }
-    })
+    unlink(ctx, true, path)
 }
 
 /// Removes an empty directory.
 // Wine: dlls/msvcrt/dir.c _rmdir/_wrmdir: RemoveDirectoryW, else msvcrt_set_errno(GetLastError()).
 #[win32_derive::dllexport(cdecl)]
 pub fn _rmdir(ctx: &mut Context, path: u32) -> i32 {
-    fs_op(ctx, false, path, host::fs::remove_dir)
+    if path == 0 {
+        set_oserr(ctx, 2);
+        return -1;
+    }
+    // Through kernel32's RemoveDirectory (THESEUS_OVERLAY's directories are whited out).
+    match kernel32::remove_dir_guest(&path_of(ctx, path, false)) {
+        Ok(_) => 0,
+        Err(e) => {
+            set_ioerr(ctx, &e);
+            -1
+        }
+    }
 }
 
 /// Changes the current directory.
@@ -445,7 +522,7 @@ pub fn _chdir(ctx: &mut Context, path: u32) -> i32 {
     }
     // Through kernel32 (its CURRENT_DIR), so GetCurrentDirectory, _getcwd and relative paths
     // see the change (Wine: msvcrt _chdir calls SetCurrentDirectoryW).
-    match kernel32::change_dir(&p) {
+    match kernel32::set_current_dir(&name) {
         Ok(()) => 0,
         Err(e) => {
             set_ioerr(ctx, &e);

@@ -96,5 +96,21 @@ mod palette;
 pub use palette::*;
 mod stretch_wine;
 pub use stretch_wine::*;
+mod regions;
+pub use regions::*;
+mod refusals;
+pub use refusals::*;
+mod clip;
+pub use clip::*;
+#[cfg(test)]
+mod tests_gdifix;
+#[cfg(test)]
+mod tests_get_pixel;
+#[cfg(test)]
+mod tests_strict_gate;
+#[cfg(test)]
+mod tests_ddraw_dc_pitch;
 #[cfg(test)]
 mod font_language_tests;
+#[cfg(test)]
+mod tests_memory_dib;

@@ -30,6 +30,7 @@ fn window(hwnd: u32) {
         extra: vec![],
         rect: crate::RECT::default(),
         visible: false,
+        style_hidden: false,
     };
     crate::user32::state().windows.borrow_mut().windows.insert(hwnd, info);
 }
@@ -65,7 +66,11 @@ fn ime_path_without_an_ime() {
         assert_ne!(comp, 0);
         let c = ImmLockIMCC(ctx, comp);
         assert_eq!(rd(ctx, c), 96, "COMPOSITIONSTRING.dwSize");
-        assert!(ImmUnlockIMCC(ctx, comp));
+        // The last unlock of a GMEM_MOVEABLE block: FALSE, NO_ERROR (Wine: imm32 tests
+        // imm32.c 2396-2400; kernel32 GlobalUnlock).
+        crate::kernel32::set_last_error(0xdeadbeef);
+        assert!(!ImmUnlockIMCC(ctx, comp));
+        assert_eq!(crate::kernel32::last_error(), 0);
         let (cand, guide) = (rd(ctx, p + 284), rd(ctx, p + 288));
         let (cand, guide) = (ImmLockIMCC(ctx, cand), ImmLockIMCC(ctx, guide));
         assert_eq!(rd(ctx, cand), 144, "CANDIDATEINFO.dwSize");

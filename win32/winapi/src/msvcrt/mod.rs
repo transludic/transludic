@@ -24,27 +24,40 @@ mod batch6_tests;
 #[cfg(test)]
 mod batch7_tests;
 #[cfg(test)]
-mod finite_tests;
-#[cfg(test)]
-mod d3dx_imports_tests;
-#[cfg(test)]
 mod batch8_tests;
 #[cfg(test)]
 mod batch9_tests;
-#[cfg(test)]
-mod locale_named_tests;
 mod cxx;
 mod cxx_eh;
 #[cfg(test)]
 mod cxx_eh_tests;
+#[cfg(test)]
+mod d3dx_imports_tests;
+#[cfg(test)]
+mod dir_exports_tests;
 mod environ;
 #[cfg(test)]
 mod environ_tests;
+#[cfg(test)]
+mod fd_review_tests;
+#[cfg(test)]
+mod file_exports_tests;
+#[cfg(test)]
+mod file_misc_tests;
+#[cfg(test)]
+mod finite_tests;
 mod heap;
+#[cfg(test)]
+mod iob_controlfp_tests;
 mod locale;
 mod locale_cp1252;
+#[cfg(test)]
+mod locale_named_tests;
+#[cfg(test)]
+mod locale_tests;
 mod locale_wine;
 mod math;
+mod mbcp;
 mod mblen;
 #[cfg(test)]
 mod misc_mutant_tests;
@@ -55,15 +68,23 @@ mod msvcr71;
 mod musl;
 mod musl_data;
 mod path;
+#[cfg(test)]
+mod pipe_fd_tests;
 pub(crate) mod printf;
 mod qsort;
+#[cfg(test)]
+mod retro_minor_tests;
 mod rtti;
 mod scanf;
 mod setjmp;
 mod startup;
 #[cfg(test)]
 mod startup_mutant_tests;
+#[cfg(all(test, feature = "x64"))]
+mod stat_x64_tests;
 mod stdio;
+#[cfg(test)]
+mod stdio_ms_tests;
 #[cfg(test)]
 mod stdio_mutant_tests;
 mod strftime;
@@ -72,12 +93,14 @@ mod string;
 #[cfg(test)]
 mod tests;
 mod time;
+#[cfg(test)]
+mod time_tests;
+#[cfg(all(test, feature = "x64"))]
+mod time_x64_tests;
+mod tz;
 mod undname;
 #[cfg(test)]
 mod undname_tests;
-#[cfg(test)]
-mod time_tests;
-mod tz;
 pub mod version;
 mod wide;
 
@@ -87,6 +110,7 @@ pub use environ::*;
 pub use heap::*;
 pub use locale::*;
 pub use math::*;
+pub use mbcp::*;
 pub use mblen::*;
 pub use ms::*;
 pub use msvcr71::*;
@@ -138,6 +162,7 @@ pub const DATA_EXPORTS: &[&str] = &[
     "_sys_nerr",
     "_sys_errlist",
     "_iob",
+    "__pioinfo",
     "_adjust_fdiv",
     "__mb_cur_max",
     "_pctype",
@@ -184,14 +209,18 @@ struct State {
     ms_tzname: Option<[Vec<u8>; 2]>,
     /// Whether the time functions have run their one _tzset (tz::tz_init).
     tz_init_done: bool,
-    /// _controlfp's control word.
-    control_word: u32,
+    /// The _findfirst handles _findclose has closed (a second _findclose of one is 0).
+    closed_finds: std::collections::HashSet<u32>,
+    /// _controlfp's control word; None until the first call sets the default.
+    control_word: Option<u32>,
     /// File descriptors (lowio): index = fd.
     fds: Vec<Option<stdio::Fd>>,
     /// FILE structures in use beyond the _iob array (fopen'ed after its 20 are taken).
     extra_files: Vec<u32>,
     /// ungetc's pushed-back bytes, by FILE address, the next one to read last.
     pushback: HashMap<u32, Vec<u8>>,
+    /// _setmbcp's multibyte code page: 0 for a single-byte one (mbcp.rs).
+    mbcp: u32,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -271,7 +300,9 @@ impl Tls {
     const STRERROR: u32 = 80;
     /// _wasctime/_wctime's 26 wide characters.
     const WASCTIME: u32 = 192;
-    const SIZE: u32 = 244;
+    /// fgetc's byte, past _wasctime's 52 bytes (issue 0910: it was at 240, inside them).
+    const SCRATCH: u32 = 244;
+    const SIZE: u32 = 248;
 }
 
 fn tls(ctx: &mut Context) -> u32 {
@@ -385,6 +416,8 @@ pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
         // messages 0.._sys_nerr.
         "_sys_errlist" => string::errlist_block(ctx),
         "_iob" => stdio::iob(ctx),
+        // Wine: dlls/msvcrt/file.c MSVCRT___pioinfo (see stdio::pioinfo_var).
+        "__pioinfo" => stdio::pioinfo_var(ctx),
         // The C locale's character class table, indexed -1 (EOF)..255.
         // Wine: dlls/msvcrt/locale.c MSVCRT__pctype (the C locale's pctype: ctype.c MSVCRT__ctype + 1).
         "_pctype" => {

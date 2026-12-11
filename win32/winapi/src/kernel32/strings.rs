@@ -39,11 +39,12 @@ pub fn lstrcpyA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> u3
     // Wine: dlls/kernel32/virtual.c lstrcpyA: strcpy under __TRY; a fault is NULL with
     // ERROR_INVALID_PARAMETER.
     // (a NULL source faults in strlen too: the same answer)
-    let bytes = ctx.memory.read_cstr(lpString2.addr).to_vec();
-    if lpString1.addr == 0
-        || lpString2.addr == 0
-        || !crate::guest::write_cstr(&mut ctx.memory, lpString1.addr, &bytes)
-    {
+    // (a source without a terminator before the end of memory faults too: issue 1130)
+    let Some(bytes) = crate::guest::cstr(&ctx.memory, lpString2.addr).map(<[u8]>::to_vec) else {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    };
+    if lpString1.addr == 0 || !crate::guest::write_cstr(&mut ctx.memory, lpString1.addr, &bytes) {
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
@@ -54,14 +55,16 @@ pub fn lstrcpyA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> u3
 pub fn lstrcatA(ctx: &mut Context, lpString1: Ptr<u8>, lpString2: Ptr<u8>) -> u32 {
     // Wine: dlls/kernel32/virtual.c lstrcatA: strcat under __TRY; a fault is NULL with
     // ERROR_INVALID_PARAMETER.
-    let dst_len = ctx.memory.read_cstr(lpString1.addr).len() as u32;
-    let bytes = ctx.memory.read_cstr(lpString2.addr).to_vec();
+    // (a NULL or unterminated string faults in strcat: the same answer, issue 1130)
+    let (Some(dst_len), Some(bytes)) = (
+        crate::guest::cstr(&ctx.memory, lpString1.addr).map(|d| d.len() as u32),
+        crate::guest::cstr(&ctx.memory, lpString2.addr).map(<[u8]>::to_vec),
+    ) else {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    };
     let end = lpString1.addr.checked_add(dst_len);
-    // (a NULL source faults in strcat too: the same answer)
-    if lpString1.addr == 0
-        || lpString2.addr == 0
-        || !end.is_some_and(|end| crate::guest::write_cstr(&mut ctx.memory, end, &bytes))
-    {
+    if !end.is_some_and(|end| crate::guest::write_cstr(&mut ctx.memory, end, &bytes)) {
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }

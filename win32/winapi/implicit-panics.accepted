@@ -23,11 +23,8 @@ advapi32.rs::registry::open::arith::r.next+=1 1
 advapi32.rs::sid_len::arith::8+4*count 1
 bitmap_format.rs::BITMAPCOREHEADER::stride::arith::(((self.bcWidth*self.bcBitCount)asusize)+31) 1
 bitmap_format.rs::BITMAPINFOHEADER::stride::arith::((self.biWidthasusize*self.biBitCountasusize)+31) 1
-bitmap_format.rs::Bitmap::pixels_len::arith::(self.height*self.stride()) 1
 bitmap_format.rs::Bitmap::pixels_mut::index::memory.bytes[self.pixels_range()] 1
 bitmap_format.rs::Bitmap::pixels_range::arith::self.pixelsasusize+self.pixels_len() 1
-bitmap_format.rs::Bitmap::stride::arith::(((self.width*self.bit_countasu32)+31)&!31)/8 1
-bitmap_format.rs::Bitmap::stride::arith::((self.width*self.bit_countasu32)+31) 1
 bot.rs::Bot::hello::arith::host::vclock::elapsed_ns()/1_000_000 1
 bot.rs::Bot::new::unwrap::s.try_clone().unwrap() 1
 bot.rs::Bot::reconnect::unwrap::s.try_clone().unwrap() 1
@@ -137,7 +134,6 @@ d3d6/d3d.rs::IDirect3D3::EnumDevices::guest-mem::ctx.memory[guid..][..16] 1
 d3d6/d3d.rs::IDirect3DDevice3::AddViewport::arith::v.refs+=1 1
 d3d6/d3d.rs::IDirect3DDevice3::ComputeSphereVisibility::arith::ret+4*i 1
 d3d6/d3d.rs::IDirect3DDevice3::DrawPrimitiveVB::arith::b.data+start_vertex*b.stride 1
-d3d6/d3d.rs::IDirect3DDevice3::GetClipStatus::guest-mem::ctx.memory[clip_status..][..24] 1
 d3d6/d3d.rs::IDirect3DDevice3::GetStats::arith::stats+4 1
 d3d6/d3d.rs::IDirect3DDevice3::GetStats::guest-mem::ctx.memory[stats+4..][..20] 1
 d3d6/d3d.rs::IDirect3DDevice3::MultiplyTransform::arith::k*4+c 1
@@ -657,11 +653,9 @@ d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantF::index::st.vs_const_f[(r
 d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantI::arith::(reg_idx+i) 1
 d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantI::arith::data+16*i 1
 d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantI::index::st.vs_const_i[(reg_idx+i)asusize] 1
-d3d9/mod.rs::IDirect3DIndexBuffer9::Lock::arith::data+OffsetToLock 1
 d3d9/mod.rs::IDirect3DSwapChain9::GetPresentParameters::arith::4*i 1
 d3d9/mod.rs::IDirect3DSwapChain9::GetPresentParameters::arith::4*i+4 1
 d3d9/mod.rs::IDirect3DSwapChain9::GetPresentParameters::slice::o.blob[4*i..4*i+4] 1
-d3d9/mod.rs::IDirect3DVertexBuffer9::Lock::arith::data+OffsetToLock 1
 d3d9/mod.rs::addref::arith::o.refs+=1 1
 d3d9/mod.rs::create_implicit::unwrap::state.objects.get_mut(&this).unwrap() 1
 d3d9/mod.rs::create_texture::arith::o.size*=d 1
@@ -681,9 +675,6 @@ d3d9/mod.rs::image_size::arith::width.div_ceil(block).max(1)*bytes 1
 d3d9/mod.rs::level::arith::(face*levels+level) 1
 d3d9/mod.rs::level::div::o.children.len()asu32/faces 1
 d3d9/mod.rs::level_count::div::o.children.len()asu32/faces 1
-d3d9/mod.rs::lock_box::div::bits+=front*slice+top/block*pitch+left/block*bytes 1
-d3d9/mod.rs::lock_box::div::left/block 1
-d3d9/mod.rs::lock_box::div::top/block 1
 d3d9/mod.rs::memstat::arith::e.0+=1 1
 d3d9/mod.rs::memstat::arith::e.1+=o.sizeasu64 1
 d3d9/mod.rs::memstat::arith::e.2+=1 1
@@ -1010,7 +1001,7 @@ d3dx9_27/effect.rs::ID3DXEffect::GetParameterElement::index::o.fx.params[p] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetParameterElement::index::q.members[index] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetPass::index::e.fx.techniques[t] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetPassByName::index::e.fx.techniques[t] 1
-d3dx9_27/effect.rs::ID3DXEffect::GetPassDesc::index::o.fx.objects[id] 2
+d3dx9_27/effect.rs::ID3DXEffect::GetPassDesc::index::o.fx.objects[id] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetPassDesc::index::o.fx.techniques[t].passes[p] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetValue::index::fx.params[p] 1
 d3dx9_27/effect.rs::ID3DXEffect::GetValue::unwrap::c.try_into().unwrap() 1
@@ -1384,7 +1375,6 @@ dsound.rs::Buffer::positions::arith::framesasu32-1 1
 dsound.rs::Buffer::positions::arith::play*frame_bytes 1
 dsound.rs::Buffer::positions::arith::readasu32*frame_bytes 1
 dsound.rs::IDirectSoundBuffer::AddRef::arith::buffer.refs+=1 1
-dsound.rs::IDirectSoundBuffer::GetFormat::arith::format.rate*block_alignasu32 1
 dsound.rs::IDirectSoundBuffer::Lock::arith::b.trace.locks+=1 1
 dsound.rs::IDirectSoundBuffer::Play::arith::buffer.trace.plays+=1 1
 dsound.rs::IDirectSoundBuffer::Play::unwrap::state.buffers.get_mut(&this).unwrap() 1
@@ -1429,19 +1419,9 @@ dsound.rs::trace_report::unwrap::state.buffers.get_mut(&id).unwrap() 1
 faked.rs::hit::explicit::panic!("{msg}") 1  # strict mode (THESEUS_STRICT=1, off by default): failing at the first faked feature is the point; crash.rs reports it as kind "unsupported"
 fxhash.rs::FxHasher::write::slice::w[..rest.len()] 1
 fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
-gdi32/bitmap.rs::CreateCompatibleBitmap::arith::w*h*4 1
-gdi32/extra.rs::new_bitmap::arith::(w*h*4) 1
 gdi32/misc.rs::GetSystemPaletteEntries::arith::addr+=1 1
 gdi32/misc.rs::GetSystemPaletteEntries::arith::iStart+cEntries 1
-gdi32/object.rs::CreatePalette::arith::plpal+2 1
-gdi32/object.rs::CreatePalette::arith::plpal+4+i*4 1
-gdi32/object.rs::GetPaletteEntries::arith::n+=1 1
-gdi32/object.rs::GetPaletteEntries::arith::pPalEntries+iasu32*4 1
 gdi32/object.rs::Object::unwrap_brush::explicit::panic!() 1
-gdi32/object.rs::SelectPalette::unwrap::SELECTED_PALETTES.lock().unwrap() 1
-gdi32/object.rs::SetPaletteEntries::arith::(iStart+i) 1
-gdi32/object.rs::SetPaletteEntries::arith::n+=1 1
-gdi32/object.rs::SetPaletteEntries::arith::pPalEntries+i*4 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::(i*257) 1
 gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::ramp+2*(c*256+i) 1
 gil.rs::acquire::unwrap::SIGNALED.wait_while(signals,|s|*s==seen).unwrap() 1
@@ -1481,7 +1461,6 @@ gl/arb.rs::Parser::src::index::c[3] 1 # OpenGL front end / WebGPU layer (Prey, l
 gl/arb.rs::Parser::src::index::o.swizzle[kasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/arb.rs::Parser::state_matrix::arith::16+idx.unwrap_or(0)asu8 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/arb.rs::Parser::state_matrix::arith::TEXTURE0+idx.unwrap_or(0)asu8 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/arb.rs::Parser::state_matrix::arith::b.trim().parse::<u8>().unwrap_or(3)+1-first 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/arb.rs::Parser::state_matrix::arith::r+4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/arb.rs::Parser::state_matrix::arith::r+e 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/arb.rs::Parser::state_matrix::str-slice::s[r+4..s[r..].find(']').map_or(s.len(),|e|r+e)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -1540,11 +1519,7 @@ gl/draw.rs::Front::draw::arith::12+4*u 1 # OpenGL front end / WebGPU layer (Prey
 gl/draw.rs::Front::draw::arith::2*t.0 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::arith::2*t.0+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::arith::8+uasu32 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/draw.rs::Front::draw::arith::a.ptrasusize+(v*stride)asusize 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/draw.rs::Front::draw::arith::at+es 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::arith::feeds.iter().map(|(_,f)|matchf{Feed::Bytes(b,_,_)=>b.len()+4,_=>0,}).sum::<usize>()+elems.as_ref().map_or(0,|e|e.len()*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/draw.rs::Front::draw::arith::first+count-1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/draw.rs::Front::draw::arith::first+i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::arith::nvertsasusize*16 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::arith::off+4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::arith::ptr-s.1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -1556,12 +1531,9 @@ gl/draw.rs::Front::draw::arith::s.draws+=1 1 # OpenGL front end / WebGPU layer (
 gl/draw.rs::Front::draw::arith::s.pipelines+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::arith::scratch_need+8192 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::arith::self.draws+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/draw.rs::Front::draw::arith::vmax-vmin+1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::div::(out.len()/nvertsasusize) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::explicit::unreachable!() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/draw.rs::Front::draw::slice::mem[atasu32..][..es] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::index::f.units[u] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/draw.rs::Front::draw::index::ix[iasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::index::k.texgen[u][c] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::index::pb[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::index::self.dummies[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -1571,16 +1543,12 @@ gl/draw.rs::Front::draw::index::self.st.texcoord[u] 1 # OpenGL front end / WebGP
 gl/draw.rs::Front::draw::index::self.st.units[u] 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::index::unit.texgen[c] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::index::vb[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/draw.rs::Front::draw::slice::[0;16][..direct_f.map_or(16,|f|f.1asusize)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::slice::verts[vasusize][off..off+4] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::unwrap::direct_format(&a).unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::unwrap::e.iter().max().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::unwrap::e.iter().min().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::unwrap::imm.unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw::unwrap::unit.matrix.last().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/draw.rs::Front::draw_elements::arith::(count*size) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/draw.rs::Front::draw_elements::arith::ptrasusize+n 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/draw.rs::Front::draw_elements::slice::mem[ptr..][..n] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length; was: OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw_elements::index::c[0] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw_elements::index::c[1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::draw_elements::unwrap::c.try_into().unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -1627,7 +1595,6 @@ gl/draw.rs::Front::room::arith::self.core.scratch.len()+scratch+4096 1 # OpenGL 
 gl/draw.rs::Front::unit_texture::arith::key[6]-1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::unit_texture::index::["repeat","mirror-repeat","clamp-to-edge"][kasusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::Front::unit_texture::index::self.st.units[u].bound[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/draw.rs::alpha_code::arith::(st.alpha_func-0x0200+1) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::component::arith::2*k 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::component::arith::2*k+1 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/draw.rs::component::arith::4*k 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -1665,7 +1632,6 @@ gl/exports.rs::glDeleteProgramsARB::arith::programs+4*i 1 # OpenGL front end / W
 gl/exports.rs::glDeleteTextures::arith::textures+4*i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glDisableVertexAttribArrayARB::index::f.st.generic[indexasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glEnableVertexAttribArrayARB::index::f.st.generic[indexasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::glGenTextures::arith::textures+4*iasu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glMultiTexCoord2fARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glMultiTexCoord2fvARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::glMultiTexCoord3fARB::index::f.st.units[unit_of(target)] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -1715,10 +1681,6 @@ gl/exports.rs::tex_env::index::env.op_rgb[(pname-0x8590)asusize] 1 # OpenGL fron
 gl/exports.rs::tex_env::index::env.src_alpha[(pname-0x8588)asusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::tex_env::index::env.src_rgb[(pname-0x8580)asusize] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::tex_env::index::f.st.units[u] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::tex_env::index::v[0] 5 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::tex_env::index::v[1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::tex_env::index::v[2] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/exports.rs::tex_env::index::v[3] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::tex_gen::arith::j*4+i 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::tex_gen::index::f.st.units[u].texgen[c] 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/exports.rs::tex_gen::index::inv[j*4+i] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -1744,8 +1706,6 @@ gl/ffp.rs::vertex::index::k.texgen[u][c] 1 # OpenGL front end / WebGPU layer (Pr
 gl/mod.rs::Front::bind_texture::index::self.st.units[self.st.active].bound[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::bound_name::arith::(t-e::CUBE_POSITIVE_X) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::bound_name::index::self.st.units[self.st.active].bound[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::buffer_sub_data::arith::(offset+size) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::buffer_sub_data::arith::offset+size 2 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::clear::arith::(x+w) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::clear::arith::(y+h) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::clear::arith::x1-x0 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -1764,9 +1724,6 @@ gl/mod.rs::Front::define_level::arith::w.div_ceil(4)*ifk==1{8}else{16} 1 # OpenG
 gl/mod.rs::Front::define_level::index::t.defined[face] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::define_level::unwrap::self.textures.get_mut(&name).unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::define_level::unwrap::t.gpu.unwrap() 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::gen_names::arith::self.next_name+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::get_buffer_sub_data::arith::(offset+size) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
-gl/mod.rs::Front::get_buffer_sub_data::slice::b.data[(offsetasusize).min(end)..end] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::gpu_buffer::arith::(b.data.len()asu32).div_ceil(4)*4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::gpu_buffer::arith::(z.div_ceil(4)*4) 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/mod.rs::Front::gpu_buffer::arith::s.hazard_submits+=1 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
@@ -2024,7 +1981,6 @@ kernel32/event.rs::Timer::check::div::now.wrapping_sub(due)/self.period 1 # Win3
 kernel32/event.rs::add_ref::arith::*refs+=1 1
 kernel32/event.rs::close::arith::*refs-=1 1
 kernel32/event.rs::named::arith::*refs+=1 1
-kernel32/event.rs::read_handles::arith::handles.addr+4*i 1
 kernel32/event.rs::thread_ended::arith::t.refs-=1 1
 kernel32/event.rs::try_claim::arith::m.count+=1 1
 kernel32/event.rs::try_claim::arith::sem.count-=1 1
@@ -2061,10 +2017,6 @@ kernel32/extra.rs::SystemTimeToFileTime::arith::y2-era*400 1
 kernel32/extra.rs::SystemTimeToFileTime::arith::yoe*365+yoe/4-yoe/100+doy 1
 kernel32/extra.rs::SystemTimeToFileTime::arith::yoe/100 1
 kernel32/extra.rs::SystemTimeToFileTime::arith::yoe/4 1
-kernel32/extra.rs::full_path::index::name.as_bytes()[1] 1
-kernel32/extra.rs::full_path::str-slice::cur[..2] 1
-kernel32/extra.rs::full_path::str-slice::name[..2] 1
-kernel32/extra.rs::full_path::str-slice::name[2..] 2
 kernel32/extra.rs::get_full_path_name::arith::buf+(full[..i+1].encode_utf16().count()asu32)*unit 1
 kernel32/extra.rs::get_full_path_name::arith::i+1 1
 kernel32/extra.rs::get_full_path_name::arith::len+1 2
@@ -2098,20 +2050,10 @@ kernel32/file.rs::find_entries::str-slice::pattern[pos+1..] 1
 kernel32/file.rs::first_failure::unwrap::SEEN.lock().unwrap() 1
 kernel32/file.rs::missing::unwrap::MISSING.lock().unwrap() 1
 kernel32/file.rs::redirect::index::PATH_REDIRECTS.lock().unwrap()[i] 1
-kernel32/file.rs::resolve_real::index::path.as_bytes()[1] 1
-kernel32/file.rs::resolve_real::str-slice::path[..] 1
-kernel32/file.rs::resolve_real::str-slice::path[2..] 2
 kernel32/file.rs::wildcard_match::arith::n+=1 2
 kernel32/file.rs::wildcard_match::arith::p+=1 3
 kernel32/file.rs::wildcard_match::arith::star_n+1 1
-kernel32/heap.rs::heap_realloc::arith::addrasusize+n 1
 kernel32/misc.rs::GetComputerNameA::arith::name.len()+1 1
-kernel32/misc.rs::find_aligned::arith::(a+GRANULARITY-1) 1
-kernel32/misc.rs::find_aligned::arith::m.addr+m.size 1
-kernel32/misc.rs::find_aligned::arith::m.addr-start 1
-kernel32/misc.rs::virtual_alloc::arith::(dwSize.max(1)+GRANULARITY-1) 1
-kernel32/misc.rs::virtual_alloc::arith::addrasusize+dwSizeasusize 1
-kernel32/misc.rs::virtual_alloc::slice::mem.bytes[addrasusize..used_end] 1
 kernel32/misc.rs::virtual_alloc_at::arith::(addrasu64+dwSize.max(1)asu64+0xfff) 1
 kernel32/misc.rs::virtual_alloc_at::arith::(clean_from-folded) 1
 kernel32/misc.rs::virtual_alloc_at::arith::(end-baseasu64) 1
@@ -2226,11 +2168,6 @@ kernel32/thread.rs::init_static_tls::arith::d+4 1
 kernel32/thread.rs::init_static_tls::arith::d+8 2
 kernel32/thread.rs::init_static_tls::arith::pe+24 1
 kernel32/thread.rs::init_static_tls::arith::pe+24+ifwide{112}else{96}+9*8 1
-kernel32/thread.rs::kernel32::alloc_static_tls::arith::array+4*iasu32 1
-kernel32/thread.rs::kernel32::alloc_static_tls::arith::array+8*iasu32 1
-kernel32/thread.rs::kernel32::alloc_static_tls::arith::len+t.zero_fill 1
-kernel32/thread.rs::kernel32::alloc_static_tls::arith::ptr*n 1
-kernel32/thread.rs::kernel32::alloc_static_tls::arith::t.end-t.start 1
 kernel32/thread.rs::kernel32::create_thread::arith::self.next_thread_id+=1 1
 kernel32/thread.rs::kernel32::create_thread::unwrap::UNSTARTED.lock().unwrap() 1
 kernel32/thread.rs::kernel32::init_thread::arith::stack_addr+stack_size 1
@@ -2241,7 +2178,6 @@ kernel32/time.rs::DosDateTimeToFileTime::arith::1980+(date>>9) 1
 kernel32/time.rs::DosDateTimeToFileTime::arith::days*86400+(time>>11)*3600+(time>>5&63)*60+(time&31)*2 1
 kernel32/time.rs::GetTickCount::arith::(crate::idle::clock_ns()/1_000_000) 1
 kernel32/time.rs::QueryPerformanceCounter::arith::crate::idle::clock_ns()/1_000_000 1
-kernel32/time.rs::Sleep::clamp::.clamp(1,left) 1
 kernel32/time.rs::civil_from_days::arith::(153*mp+2)/5 1
 kernel32/time.rs::civil_from_days::arith::(5*doy+2)/153 1
 kernel32/time.rs::civil_from_days::arith::(doe-doe/1460+doe/36524-doe/146_096)/365 1
@@ -2275,16 +2211,11 @@ kernel32/time.rs::vbench_after_sleep::arith::(now-start) 1
 kernel32/time.rs::vbench_after_sleep::arith::(wall-wall0) 1
 kernel32/time.rs::vbench_after_sleep::arith::VB_TICKS.load(std::sync::atomic::Ordering::Relaxed)-ticks0 1
 kernel32/time.rs::vbench_after_sleep::unwrap::VB_STARTED.lock().unwrap() 1
-kernel32/vista.rs::GetFileAttributesExW::guest-mem::ctx.memory[lpFileInformation..][..36] 2
-kernel32/vista.rs::GetFileAttributesExW::slice::bytes[..36] 1
 kernel32/vista.rs::GetProcessTimes::arith::host::host().time()asu64*10_000 1
-kernel32/vista.rs::GetStartupInfoW::guest-mem::ctx.memory[lpStartupInfo..][..68] 1
 kernel32/vista.rs::GetTempPathA::arith::s.len()+1 1
 kernel32/vista.rs::GetTempPathA::arith::s.len()asu32+1 1
-kernel32/vista.rs::LocalAlloc::slice::ctx.memory[ptr..][..uBytesasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 kernel32/vista.rs::MapViewOfFile::arith::addr+offsetasu32 1
 kernel32/vista.rs::MapViewOfFile::arith::total+=n 1
-kernel32/vista.rs::MapViewOfFile::slice::ctx.memory[addr..][..lenasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 kernel32/vista.rs::MapViewOfFile::slice::buf[total..] 1
 kernel32/vista.rs::MapViewOfFile::unwrap::VIEWS.lock().unwrap() 1
 kernel32/vista.rs::SizeofResource::unwrap::RESOURCE_SIZES.lock().unwrap() 1
@@ -2376,7 +2307,6 @@ msvcrt/heap.rs::alloc::arith::p-4 1
 msvcrt/heap.rs::alloc::arith::p-8 1
 msvcrt/heap.rs::realloc::arith::pasusize+n 1
 msvcrt/heap.rs::release::arith::p-8 1
-msvcrt/heap.rs::size_of::arith::p-4 1
 msvcrt/math.rs::math_error::arith::d+16 2
 msvcrt/math.rs::math_error::arith::d+8 1
 msvcrt/math.rs::math_error::arith::e+2*ps.max(4) 1
@@ -2529,15 +2459,12 @@ msvcrt/stdio.rs::_getcwd::arith::buf+bytes.len()asu32 1
 msvcrt/stdio.rs::_getcwd::arith::p+bytes.len()asu32 1
 msvcrt/stdio.rs::_getcwd::slice::ctx.memory[buf..][..bytes.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/stdio.rs::_getcwd::slice::ctx.memory[p..][..bytes.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-msvcrt/stdio.rs::_write::slice::ctx.memory[buf..][..countasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/stdio.rs::fd_at::arith::file+3*ptr_size(ctx)+4 1
 msvcrt/stdio.rs::fd_read::arith::i+1 2
 msvcrt/stdio.rs::fd_read::arith::kept+=1 2
-msvcrt/stdio.rs::fd_read::slice::ctx.memory[dst..][..countasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/stdio.rs::fd_read::index::buf[i+1] 1
 msvcrt/stdio.rs::fd_read::index::buf[i] 1
 msvcrt/stdio.rs::fd_read::index::buf[kept] 2
-msvcrt/stdio.rs::fgetc::arith::super::tls(ctx)+super::Tls::SIZE-4 1
 msvcrt/stdio.rs::fgets::arith::buf+i 2
 msvcrt/stdio.rs::fgets::arith::buf+i-1 1
 msvcrt/stdio.rs::fgets::arith::i+=1 1
@@ -2550,11 +2477,8 @@ msvcrt/stdio.rs::file_size::arith::4*ptr_size(ctx)+16 1
 msvcrt/stdio.rs::flag_at::arith::file+3*ptr_size(ctx) 1
 msvcrt/stdio.rs::fread::div::file_read(ctx,file,buf,total)/size 1
 msvcrt/stdio.rs::fwrite::div::file_write(ctx,file,&data)asu32/size 1
-msvcrt/stdio.rs::fwrite::slice::ctx.memory[buf..][..totalasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-msvcrt/stdio.rs::iob::arith::iob+size*i+3*ptr_size(ctx)+4 1
 msvcrt/stdio.rs::iob::arith::iob+size*iasu32 1
 msvcrt/stdio.rs::iob::arith::size*IOB_ENTRIES 1
-msvcrt/stdio.rs::new_fd::unwrap::(3..).find(|&i|st.fds.get(i).is_none_or(|f|f.is_none())).unwrap() 1
 msvcrt/stdio.rs::new_file::arith::base+size*i 1
 msvcrt/stdio.rs::open::str-slice::mode[1..] 1
 msvcrt/stdio.rs::puts::arith::iob(ctx)+file_size(ctx) 1
@@ -2648,8 +2572,6 @@ msvcrt/time.rs::civil::arith::yoe+era*400+(m<=2)asi64 1
 msvcrt/time.rs::civil::arith::yoe/100 1
 msvcrt/time.rs::civil::arith::yoe/4 1
 msvcrt/time.rs::civil::arith::z-era*146_097 1
-msvcrt/time.rs::clock::arith::((now-start)/1_000_000) 1
-msvcrt/time.rs::clock::arith::(now-start) 1
 msvcrt/time.rs::now::arith::tz_minutesasi64*60 1
 ole32.rs::CoCreateGuid::arith::pguid+4*i 1
 ole32.rs::StringFromGUID2::arith::lpsz+2*iasu32 1
@@ -2712,8 +2634,6 @@ opengl32/render.rs::Renderer::bind_read::arith::h*k 1
 opengl32/render.rs::Renderer::bind_read::arith::w*k 1
 opengl32/render.rs::Renderer::new::arith::height*scale 1
 opengl32/render.rs::Renderer::new::arith::width*scale 1
-opengl32/render.rs::Renderer::present::arith::self.height*k 1
-opengl32/render.rs::Renderer::present::arith::self.width*k 1
 opengl32/render.rs::Renderer::read_frame_late::arith::(self.width*self.height*4) 2
 opengl32/render.rs::Renderer::read_frame_late::arith::(w*h*4) 1
 opengl32/render.rs::Renderer::resize::arith::height*scale 1
@@ -2838,7 +2758,6 @@ opengl32_core/mod.rs::blit::arith::s[0]*ks 1
 opengl32_core/mod.rs::blit::arith::s[1]*ks 1
 opengl32_core/mod.rs::blit::arith::s[2]*ks 1
 opengl32_core/mod.rs::blit::arith::s[3]*ks 1
-opengl32_core/mod.rs::create_context::unwrap::g.as_ref().unwrap() 1
 opengl32_core/mod.rs::glGetActiveUniformBlockiv::arith::b.0.len()asi32+1 1
 opengl32_core/mod.rs::glGetProgramiv::arith::b.0.len()asi32+1 1
 opengl32_core/mod.rs::glGetProgramiv::arith::k.len()asi32+1 1
@@ -2864,13 +2783,10 @@ opengl32_core/mod.rs::shared::tex_sub_image::arith::(rowsasusize-1)*stride+swasu
 opengl32_core/mod.rs::shared::tex_sub_image::arith::(rowsasusize-1)*stride+wasusize*bpp 2
 opengl32_core/mod.rs::shared::tex_sub_image::arith::2*buf.len() 1
 opengl32_core/mod.rs::shared::tex_sub_image::arith::2*perasusize*stride 1
-opengl32_core/mod.rs::shared::tex_sub_image::arith::at+lenasu32 2
 opengl32_core/mod.rs::shared::tex_sub_image::arith::gcd-unit 1
 opengl32_core/mod.rs::shared::tex_sub_image::arith::h-y0 1
 opengl32_core/mod.rs::shared::tex_sub_image::arith::hasusize*stride 1
 opengl32_core/mod.rs::shared::tex_sub_image::arith::perasusize*stride 2
-opengl32_core/mod.rs::shared::tex_sub_image::arith::pixels+((unit*su)asusize*stride)asu32 1
-opengl32_core/mod.rs::shared::tex_sub_image::arith::pixels+(y0asusize*stride)asu32 1
 opengl32_core/mod.rs::shared::tex_sub_image::arith::sh-y0 1
 opengl32_core/mod.rs::shared::tex_sub_image::arith::suasusize*stride 1
 opengl32_core/mod.rs::shared::tex_sub_image::arith::sy+unit*du 1
@@ -2924,7 +2840,6 @@ opengl32_core/state.rs::Core::map::arith::b.map_mem+offset 1
 opengl32_core/state.rs::Core::map::arith::offsetasusize+lenasusize 1
 opengl32_core/state.rs::Core::materialize::arith::32-(w.max(h)asu32).leading_zeros()asi32 1
 opengl32_core/state.rs::Core::materialize::arith::self.deferred-=1 1
-opengl32_core/state.rs::Core::name::arith::self.next+=1 1
 opengl32_core/state.rs::Core::plain_rows::arith::(w.max(0)asusize*bpp).div_ceil(align.max(1))*align.max(1) 1
 opengl32_core/state.rs::Core::plain_rows::arith::ch*size 1
 opengl32_core/state.rs::Core::prepare::arith::b.offset+a.offset 1
@@ -2935,7 +2850,6 @@ opengl32_core/state.rs::Core::prepare::index::v.emitted[i] 3
 opengl32_core/state.rs::Core::prepare::unwrap::self.vaos.get_mut(&self.vao).unwrap() 1
 opengl32_core/state.rs::Core::read_pixels::arith::(w.max(0)*h.max(0)*4) 1
 opengl32_core/state.rs::Core::read_pixels_in::arith::(hasusize-1)*stride+wasusize*bpp 1
-opengl32_core/state.rs::Core::read_pixels_in::arith::pixels+needasu32 1
 opengl32_core/state.rs::Core::set_unit::arith::TEXTURE0+unit 1
 opengl32_core/state.rs::Core::store_rect::arith::(b-a) 1
 opengl32_core/state.rs::Core::store_rect::arith::a+1 1
@@ -3212,11 +3126,6 @@ trace.rs::note_message::arith::3+3*n 1
 trace.rs::note_message::index::LAST_MESSAGES[1+3*n] 1
 trace.rs::note_message::index::LAST_MESSAGES[2+3*n] 1
 trace.rs::note_message::index::LAST_MESSAGES[3+3*n] 1
-user32/display.rs::EnumDisplayDevicesW::arith::at+2*iasu32 1
-user32/display.rs::EnumDisplayDevicesW::arith::lpDisplayDevice+324 1
-user32/display.rs::EnumDisplayDevicesW::arith::lpDisplayDevice+4 2
-user32/display.rs::EnumDisplayDevicesW::arith::lpDisplayDevice+68 1
-user32/display.rs::EnumDisplayDevicesW::guest-mem::ctx.memory[lpDisplayDevice+4..][..836] 1
 user32/display.rs::EnumDisplayMonitors::arith::rect+4*iasu32 1
 user32/display.rs::GetMonitorInfoW::arith::lpmi+4+4*iasu32 1
 user32/display.rs::GetMonitorInfoW::arith::lpmi+40+2*iasu32 1
@@ -3297,31 +3206,16 @@ user32/misc.rs::SetTimer::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::ShowCursor::arith::mouse.show_count+=ifbShow{1}else{-1} 1
 user32/misc.rs::due_timers::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::now_ms::arith::(crate::idle::clock_ns()/1_000_000) 1
-user32/misc.rs::wsprintfA::arith::dst+iasu32 1
-user32/misc.rs::wsprintfA::arith::sp+2*slot 1
-user32/misc.rs::wsprintfA::arith::sp+3*slot 1
-user32/misc.rs::wsprintfA::arith::sp+slot 1
-user32/misc.rs::wsprintfW::arith::dst+2*iasu32 1
-user32/misc.rs::wsprintfW::arith::sp+2*slot 1
-user32/misc.rs::wsprintfW::arith::sp+3*slot 1
-user32/misc.rs::wsprintfW::arith::sp+slot 1
-user32/misc.rs::wvsprintfA::arith::lpOutput+iasu32 1
 user32/rect.rs::OffsetRect::arith::rect.bottom+=dy 1
 user32/rect.rs::OffsetRect::arith::rect.left+=dx 1
 user32/rect.rs::OffsetRect::arith::rect.right+=dx 1
 user32/rect.rs::OffsetRect::arith::rect.top+=dy 1
 user32/resource.rs::LoadStringA::arith::cchBufferMaxasusize-1 1
-user32/resource.rs::LoadStringA::index::c[0] 1
-user32/resource.rs::LoadStringA::index::c[1] 1
 user32/resource.rs::LoadStringA::slice::text[..n] 1
 user32/resource.rs::LoadStringW::arith::bytes.as_ptr()asusize-ctx.memory.as_ptr()asusize 1
 user32/resource.rs::LoadStringW::arith::bytes.len()/2 1
 user32/resource.rs::LoadStringW::arith::cchBufferMaxasusize-1 1
-user32/resource.rs::LoadStringW::arith::lpBuffer.addr+nasu32*2 1
-user32/resource.rs::LoadStringW::arith::n*2 2
-user32/resource.rs::LoadStringW::slice::ctx.memory[lpBuffer.addr..][..n*2] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-user32/resource.rs::LoadStringW::slice-api::.copy_from_slice(&buf) 1
-user32/resource.rs::LoadStringW::slice::bytes[..n*2] 1
+user32/resource.rs::LoadStringW::arith::n*2 1
 user32/resource.rs::find_string::arith::(uID>>4)+1 1
 user32/resource.rs::find_string::arith::lenasusize*2 1
 user32/script.rs::due_events::arith::120*n 1
@@ -3340,8 +3234,6 @@ user32/script.rs::key::str-slice::f[1..] 1
 user32/script.rs::pixel_wanted::unwrap::PIXEL_WANT.lock().unwrap() 1
 user32/script.rs::push::unwrap::SCRIPT.lock().unwrap() 1
 user32/script.rs::take_snap::guest-mem::mem[0x400000..0x700000] 1
-user32/window.rs::SetWindowPos::arith::old.bottom-old.top 1
-user32/window.rs::SetWindowPos::arith::old.right-old.left 1
 user32/window.rs::Window::ensure_pixels::arith::self.width*self.height*4 1
 user32/window.rs::Window::show_pixels::arith::(self.height*stride) 1
 user32/window.rs::Window::show_pixels::arith::self.width*4 1
@@ -3360,10 +3252,6 @@ user32/window.rs::present_rgba_bottom_up::arith::pixels+y*4*window.width 1
 user32/window.rs::present_rgba_bottom_up::slice::ctx.memory[dst..][..stride] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 user32/window.rs::present_rgba_bottom_up::slice-api::.copy_from_slice(src) 1
 user32/window.rs::present_rgba_bottom_up::slice::rgba[(height-1-y)asusize*4*widthasusize..][..stride] 1
-user32/wnd.rs::GetWindowPlacement::arith::lpwndpl+28 1
-user32/wnd.rs::GetWindowPlacement::arith::lpwndpl+4 1
-user32/wnd.rs::GetWindowPlacement::arith::lpwndpl+8 1
-user32/wnd.rs::GetWindowPlacement::guest-mem::ctx.memory[lpwndpl+4..][..40] 1
 user32/wnd.rs::SystemParametersInfoW::arith::pvParam+4*i 1
 user32/wnd.rs::SystemParametersInfoW::arith::pvParam+4*iasu32 1
 user32/wnd.rs::create_dialog::arith::ws.next_hwnd.max(0x1_0010)+4 1

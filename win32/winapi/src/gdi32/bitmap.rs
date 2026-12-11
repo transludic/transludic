@@ -60,6 +60,11 @@ pub fn StretchBlt(
     hSrc: i32,
     rop: u32, /* ROP_CODE */
 ) -> bool {
+    // Wine: dlls/win32u/bitblt.c NtGdiStretchBlt: a rop that doesn't read the source is a
+    // PatBlt of the destination, whatever hdcSrc is (NULL included; issue 1000).
+    if !gdi32::rop_uses_src(rop) {
+        return gdi32::PatBlt(ctx, hdcDest, xDest, yDest, wDest, hDest, rop);
+    }
     let state = gdi32::lock();
     // Wine: dlls/gdi32/painting.c StretchBlt / win32u bitblt.c NtGdiStretchBlt: an unknown DC
     // is FALSE.
@@ -103,13 +108,6 @@ pub fn StretchBlt(
     if cols.is_empty() || rows.is_empty() {
         return true;
     }
-    // The source is copied first: it may be the destination bitmap itself (a blit within one
-    // DC, or two DCs holding the same bitmap).
-    let src_pixels = crate::guest::bytes(&ctx.memory, bmp_src.pixels, bmp_src.pixels_len())
-        .map(<[u8]>::to_vec)
-        .unwrap_or_default();
-    let src_w = usize::try_from(bmp_src.width).unwrap_or(0);
-    let mut row = vec![0u8; src_w.saturating_mul(4)];
     let stored = |bmp: &Bitmap, y: u32| {
         if bmp.is_bottom_up {
             bmp.height.saturating_sub(y).saturating_sub(1)
@@ -117,22 +115,63 @@ pub fn StretchBlt(
             y
         }
     };
+    // Only the source columns and rows the plan reads are copied and decoded (issue 1006: the
+    // whole source bitmap was copied, and full-width rows decoded, at every call).
+    let span = |s: &[super::stretch_wine::Span]| {
+        let lo = s.iter().map(|c| c.first.min(c.last)).min().unwrap_or(0);
+        let hi = s.iter().map(|c| c.first.max(c.last)).max().unwrap_or(0);
+        (lo, hi)
+    };
+    let (x_lo, x_hi) = span(cols);
+    let (y_lo, y_hi) = span(rows);
+    let x_hi = x_hi.min(bmp_src.width.saturating_sub(1));
+    // The stored rows those are (a bottom-up bitmap keeps them in reverse).
+    let (s0, s1) = (stored(&bmp_src, y_lo), stored(&bmp_src, y_hi));
+    let (row_lo, row_hi) = (s0.min(s1), s0.max(s1));
+    let src_stride = usize::try_from(bmp_src.stride()).unwrap_or(0);
+    // The source is copied first: it may be the destination bitmap itself (a blit within one
+    // DC, or two DCs holding the same bitmap).
+    let first_byte = usize::try_from(row_lo)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(src_stride);
+    let n_rows = usize::try_from(row_hi.saturating_sub(row_lo))
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+    let src_pixels = u32::try_from(first_byte)
+        .ok()
+        .and_then(|off| bmp_src.pixels.checked_add(off))
+        .and_then(|at| {
+            let len = n_rows
+                .saturating_mul(src_stride)
+                .min(bmp_src.pixels_len().saturating_sub(first_byte));
+            crate::guest::bytes(&ctx.memory, at, len)
+        })
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
+    let width = usize::try_from(x_hi.saturating_sub(x_lo))
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut row = vec![0u8; width.saturating_mul(4)];
     // A 32-bit DIB source keeps its fourth byte: Wine copies whole 32-bit pixels between
     // 32-bit DIBs (convert_to_8888 of a same-format source is a copy), where any other source
     // depth converts with that byte 0.
     let raw32 = bmp_src.bit_count == 32 && bmp_src.bgrx && bmp_src.palette.is_empty();
-    let src_stride = usize::try_from(bmp_src.stride()).unwrap_or(0);
-    // A source row as RGBA (cached: a stretch reads one row for several destination rows);
-    // with raw32, the A slot holds the source's X byte.
+    // A source row's columns x_lo..=x_hi as RGBA (cached: a stretch reads one row for several
+    // destination rows); with raw32, the A slot holds the source's X byte.
     let mut cached: Option<u32> = None;
     let mut read_row = |y: u32, row: &mut Vec<u8>| {
         if cached != Some(y) {
-            let at = stored(&bmp_src, y);
-            bmp_src.read_pixels(&src_pixels, at, 0, bmp_src.width, row);
+            let at = stored(&bmp_src, y).saturating_sub(row_lo);
+            bmp_src.read_pixels(&src_pixels, at, x_lo, x_hi.saturating_add(1), row);
             if raw32 {
                 let start = usize::try_from(at)
                     .unwrap_or(usize::MAX)
-                    .saturating_mul(src_stride);
+                    .saturating_mul(src_stride)
+                    .saturating_add(
+                        usize::try_from(x_lo)
+                            .unwrap_or(usize::MAX)
+                            .saturating_mul(4),
+                    );
                 let src_row = src_pixels.get(start..).unwrap_or_default();
                 for (d, s) in row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
                     if let (Some(a), Some(x)) = (d.get_mut(3), s.get(3)) {
@@ -150,7 +189,9 @@ pub fn StretchBlt(
         for (n, sy) in run_rows(r, plan.combine).into_iter().enumerate() {
             read_row(sy, &mut row);
             let px = |x: u32| {
-                let i = usize::try_from(x).unwrap_or(usize::MAX).saturating_mul(4);
+                let i = usize::try_from(x.wrapping_sub(x_lo))
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(4);
                 row.get(i..i.saturating_add(4))
                     .and_then(|b| <[u8; 4]>::try_from(b).ok())
                     .unwrap_or_default()
@@ -201,13 +242,18 @@ pub type HBITMAP = HANDLE;
 
 #[win32_derive::dllexport]
 pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) -> HBITMAP {
-    let w = cx as u32;
-    let h = cy as u32;
-    let pixels = kernel32::lock()
-        .process_heap
-        .alloc(&mut ctx.memory, w * h * 4);
-    let bitmap = Bitmap::new_simple(w, h, pixels);
-    gdi32::lock().new_bitmap_handle(bitmap).0
+    // Wine: dlls/gdi32/objects.c CreateCompatibleBitmap: a 0 width or height is the default
+    // bitmap; then dlls/win32u/bitmap.c NtGdiCreateCompatibleBitmap -> NtGdiCreateBitmap: past
+    // 0x7ffffff is ERROR_INVALID_PARAMETER, a negative size is its magnitude, and a size that
+    // overflows is refused (new_bitmap; issue 1005: cx * cy * 4 wrapped here too).
+    if cx == 0 || cy == 0 {
+        return gdi32::default_bitmap();
+    }
+    if cx > 0x7ff_ffff || cy > 0x7ff_ffff {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    }
+    gdi32::new_bitmap(ctx, cx.unsigned_abs(), cy.unsigned_abs())
 }
 
 #[win32_derive::dllexport]
@@ -295,6 +341,33 @@ pub fn SetDIBitsToDevice(
             row
         };
         bmp_src.read_pixels(&pixels_src, row, xSrc, xSrc.saturating_add(w), dst);
+        if bmp_dst.bgrx {
+            // A DIB section's pixels are B, G, R, X (issue 1001: read_pixels' R, G, B, A went in
+            // as they were, red and blue swapped). A 32-bit BI_RGB source's X byte is copied as
+            // it is, as StretchBlt does; otherwise it is 0 (Wine's rgb_to_pixel).
+            // (read_pixels makes A 0xff: the source's own byte 3 is read here.)
+            let raw32 = bmp_src.bit_count == 32 && bmp_src.bgrx && bmp_src.palette.is_empty();
+            let src_row = (row as usize)
+                .saturating_mul(bmp_src.stride() as usize)
+                .saturating_add((xSrc as usize).saturating_mul(4));
+            for (i, px) in dst.chunks_exact_mut(4).enumerate() {
+                if let [r, _, b, a] = px {
+                    std::mem::swap(r, b);
+                    *a = if raw32 {
+                        pixels_src
+                            .get(
+                                src_row
+                                    .saturating_add(i.saturating_mul(4))
+                                    .saturating_add(3),
+                            )
+                            .copied()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
     }
     cLines
 }

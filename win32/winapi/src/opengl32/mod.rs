@@ -757,6 +757,28 @@ fn create_renderer() -> Result<Renderer, String> {
 pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
     // Wine: wgl.c wglDeleteContext: ERROR_INVALID_HANDLE for a handle that isn't a context;
     // the current context is released first.
+    if !gl1() && hglrc == HGLRC {
+        // The compatibility front's contexts (gl/) share this one handle: once none is live
+        // it isn't a context, and the next wglCreateContext is a new one.
+        if !crate::gl::delete_context() {
+            crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+            return false;
+        }
+        if crate::gl::active() {
+            if crate::gl::live() {
+                // (Wine releases a deleted context that's current; with one handle for every
+                // compat context we can't tell whether the current one was deleted.)
+                crate::faked::faked!(
+                    "gl",
+                    "wglDeleteContext of a compat context while another is live: the current one stays current"
+                );
+            } else {
+                crate::gl::make_current(false);
+                STATE.lock().unwrap_or_else(|e| e.into_inner()).dc = 0;
+            }
+        }
+        return true;
+    }
     if !gl1() || hglrc == crate::opengl32_core::HGLRC_CORE {
         other_thread("wglDeleteContext", hglrc);
         return true;
@@ -795,6 +817,10 @@ pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
                 return false;
             }
         }
+    } else if hglrc == HGLRC && !crate::gl::live() {
+        // The compat handle once every compat context is deleted.
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
     } else if hglrc != crate::opengl32_core::HGLRC_CORE {
         other_thread("wglMakeCurrent", hglrc);
     }

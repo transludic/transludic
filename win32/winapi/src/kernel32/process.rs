@@ -7,10 +7,15 @@ use crate::{
     kernel32::{self, HANDLE, Object, lock, teb},
 };
 
+// provenance: wine-informed dlls/kernel32/process.c ExitProcess (LGPL-2.1-or-later)
+/// Wine: dlls/kernel32/process.c ExitProcess (the process ends with `uExitCode`; the logging
+/// before it is ours).
 #[win32_derive::dllexport]
 pub fn ExitProcess(_ctx: &mut Context, uExitCode: u32) -> u32 {
     // Not a crash (the web build traps here): reported, so a run that ends is told apart.
     crate::crash::report_exit(uExitCode);
+    // Direct3D 3/5's upload and read-back counts (d3dim bridge), when it ran.
+    crate::d3dim::bridge::log_counters();
     std::process::exit(uExitCode as i32);
 }
 
@@ -242,6 +247,7 @@ pub fn ThunkConnect32(
 /// A duplicate is the same handle, counted once more: threads, events, mutexes and semaphores
 /// live until it is closed as often as it was opened (other objects go at the first close).
 /// Programs duplicate their thread handle to keep one past the call.
+// Wine: dlls/kernelbase/process.c DuplicateHandle
 #[win32_derive::dllexport]
 pub fn DuplicateHandle(
     ctx: &mut Context,
@@ -251,13 +257,66 @@ pub fn DuplicateHandle(
     lpTargetHandle: u32,
     _dwDesiredAccess: u32,
     _bInheritHandle: bool,
-    _dwOptions: u32,
+    dwOptions: u32,
 ) -> bool {
-    if lpTargetHandle != 0 {
-        ctx.memory.write::<u32>(lpTargetHandle, hSourceHandle);
+    // Wine: dlls/kernelbase/process.c DuplicateHandle -> NtDuplicateObject: a source that isn't
+    // a handle is ERROR_INVALID_HANDLE; DUPLICATE_CLOSE_SOURCE closes the source (issue 1077).
+    // Handles here name their objects directly, so a duplicate is the same handle with one
+    // more reference: closing one leaves the other open, for the objects that count references
+    // (events, mutexes, semaphores, timers, threads, mappings). Files have one handle, which
+    // the duplicate aliases: reported below. Searches aren't kernel handles: refused.
+    const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+    const CURRENT_THREAD: u32 = 0xffff_fffe;
+    let src = hSourceHandle;
+    let (target, counted) = if src == CURRENT_PROCESS_HANDLE {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "DuplicateHandle(GetCurrentProcess()): the pseudo-handle itself, not a real process handle"
+        );
+        (src, false)
+    } else if src == CURRENT_THREAD {
+        // The current thread's own handle (Windows and Wine give a real one).
+        (ctx.thread_handle, true)
+    } else if (0xF11E_0001..=0xF11E_0003).contains(&src) {
+        (src, false) // the standard handles: no object, always open
+    } else {
+        let mut k = lock();
+        match k.objects.get_mut(crate::HANDLE::from_raw(src)) {
+            // A FindFirstFile handle isn't a kernel object on Windows or Wine (kernelbase's is a
+            // heap pointer FindNextFile checks for FIND_FIRST_MAGIC): NtDuplicateObject refuses
+            // it, ERROR_INVALID_HANDLE (review of 4a2e02bb).
+            None | Some(Object::FindHandle(_)) => {
+                drop(k);
+                kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+                return false;
+            }
+            Some(o) => (src, o.refs().is_some()),
+        }
+    };
+    if lpTargetHandle != 0
+        && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &target.to_le_bytes())
+    {
+        crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
+        return false;
     }
-    // Both must be closed before the object goes.
-    kernel32::add_ref(crate::HANDLE::from_raw(hSourceHandle));
+    if !counted && src != CURRENT_PROCESS_HANDLE && !(0xF11E_0001..=0xF11E_0003).contains(&src) {
+        // The duplicate is the same handle value (Windows gives a new one): counted, so the
+        // file stays open until each copy is closed.
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "DuplicateHandle of a file handle: the duplicate has the source's value (each still needs its own CloseHandle)"
+        );
+        if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
+            super::file::note_duplicate(src);
+        }
+    }
+    // DUPLICATE_CLOSE_SOURCE: the source's reference becomes the duplicate's, so the count stays
+    // (the same handle). Otherwise both must be closed before the object goes.
+    if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 || src == CURRENT_THREAD {
+        kernel32::add_ref(crate::HANDLE::from_raw(target));
+    }
     true
 }
 
@@ -355,6 +414,10 @@ pub fn CreateProcessA(
         s(lpApplicationName),
         s(lpCommandLine)
     );
+    crate::faked::faked!(
+        "kernel32",
+        "CreateProcess: no other programs run; ERROR_FILE_NOT_FOUND"
+    );
     kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
     false
 }
@@ -384,6 +447,10 @@ pub fn CreateProcessW(
         "CreateProcess({:?}, {:?}): no other programs",
         s(lpApplicationName),
         s(lpCommandLine)
+    );
+    crate::faked::faked!(
+        "kernel32",
+        "CreateProcess: no other programs run; ERROR_FILE_NOT_FOUND"
     );
     kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
     false
@@ -431,4 +498,33 @@ mod wow64_tests {
         assert_eq!(ctx.memory.read::<u32>(0x2000), 0);
         assert!(!IsWow64Process(&mut ctx, 0x1234, 0x2000));
     }
+}
+
+/// GetProcessVersion: the subsystem version the program's PE header asks for, minor in the low
+/// word and major in the high (0 and the current process's id are this process; there is no
+/// other: 0 with ERROR_INVALID_PARAMETER, as OpenProcess of an unknown id fails).
+// Wine: dlls/kernelbase/process.c GetProcessVersion (ProcessImageInformation's
+// Major/MinorSubsystemVersion)
+#[win32_derive::dllexport]
+pub fn GetProcessVersion(ctx: &mut Context, ProcessId: u32) -> u32 {
+    if ProcessId != 0 && ProcessId != super::GetCurrentProcessId(ctx) {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    let read16 = |ctx: &Context, addr: u32| crate::Ptr::<u16>::new(addr).read(&ctx.memory);
+    let version = (|| {
+        let base = kernel32::lock().image_base;
+        let e_lfanew = crate::guest::bytes(&ctx.memory, base.wrapping_add(0x3c), 4)?;
+        let nt = base.wrapping_add(u32::from_le_bytes(e_lfanew.try_into().ok()?));
+        // The optional header (after the 4-byte signature and 20-byte file header):
+        // MajorSubsystemVersion at 0x30, MinorSubsystemVersion at 0x32.
+        let opt = nt.wrapping_add(0x18);
+        let major = read16(ctx, opt.wrapping_add(0x30))?;
+        let minor = read16(ctx, opt.wrapping_add(0x32))?;
+        Some(u32::from(major) << 16 | u32::from(minor))
+    })();
+    version.unwrap_or_else(|| {
+        kernel32::set_last_error(87);
+        0
+    })
 }

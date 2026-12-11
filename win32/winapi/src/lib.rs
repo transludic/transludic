@@ -47,6 +47,7 @@ pub mod d3d6;
 pub mod d3d8;
 pub mod d3d9;
 pub mod d3d9_validator;
+pub mod d3dim;
 pub mod d3dx9_27;
 mod data_imports;
 pub mod ddraw;
@@ -107,6 +108,7 @@ mod ptr;
 mod rect;
 pub mod region;
 mod resample;
+pub(crate) mod reserved;
 pub mod rpcrt4;
 pub mod sdl2;
 pub mod setupapi;
@@ -222,6 +224,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
             "GetPixelFormat",
             "SetPixelFormat",
             "SwapBuffers",
+            // Smacker (smackw32.dll) looks these up by name (strict import gate, StarCraft).
+            "CreateDIBSection",
+            "SetDIBColorTable",
         ],
     ),
     // DirectSound's COM methods, for programs that create its objects through
@@ -289,6 +294,22 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("d3d6", d3d6::IDirect3DVertexBuffer::EXPORTS),
     ("d3d6", d3d6::IDirect3DMaterial3::EXPORTS),
     ("d3d6", d3d6::IDirect3DLight::EXPORTS),
+    // Direct3D 3 and 5 on crate::ddraw's surfaces (d3dim.rs): their COM methods under the
+    // pseudo-DLL "d3dim", which a layout opts into with "dynamic d3dim" (a DLL name of its own,
+    // so no other program's builtins renumber).
+    ("d3dim", d3dim::IDirect3D::EXPORTS),
+    ("d3dim", d3dim::IDirect3D2::EXPORTS),
+    ("d3dim", d3dim::IDirect3D3::EXPORTS),
+    ("d3dim", d3dim::IDirect3DDevice::EXPORTS),
+    ("d3dim", d3dim::IDirect3DDevice2::EXPORTS),
+    ("d3dim", d3dim::IDirect3DExecuteBuffer::EXPORTS),
+    ("d3dim", d3dim::IDirect3DViewport3::EXPORTS),
+    ("d3dim", d3dim::IDirect3DMaterial::EXPORTS),
+    ("d3dim", d3dim::IDirect3DMaterial2::EXPORTS),
+    ("d3dim", d3dim::IDirect3DMaterial3::EXPORTS),
+    ("d3dim", d3dim::IDirect3DLight::EXPORTS),
+    ("d3dim", d3dim::IDirect3DTexture::EXPORTS),
+    ("d3dim", d3dim::IDirect3DTexture2::EXPORTS),
     // dsound's class objects (DllGetClassObject; dsound8.rs), under the opt-in "dsound8" and
     // last, so no program's builtins renumber.
     ("dsound8", dsound8::IClassFactory::EXPORTS),
@@ -375,6 +396,11 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // IDirectInput7 (dinput7.rs; DirectInputCreateEx's object), under the opt-in pseudo-DLL
     // "dinput7" ("dynamic dinput7"), last, so no program's builtins renumber.
     ("dinput7", dinput7::IDirectInput7::EXPORTS),
+    // The exclusive-mode window procedure SetCooperativeLevel(DDSCL_EXCLUSIVE) subclasses the
+    // window with (ddraw/focus_window.rs; not a Windows export: it gives the procedure an
+    // address). ddraw's importers renumber (tc sorts by name); d3d6's layouts gain it too.
+    ("ddraw", &["DDrawWindowProc"]),
+    ("d3d6", &["DDrawWindowProc"]),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
@@ -698,7 +724,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
             .to_raw(),
         1,
         memory,
-        exe.blocks,
+        // The single exe's blocks with the reserved builtins (reserved.rs), as program::run's.
+        Box::leak(reserved::with_reserved(exe.blocks.to_vec()).into_boxed_slice()),
         exe.funcs,
     );
     runtime::interrupt::set_max_depth(crate::program::max_call_depth());

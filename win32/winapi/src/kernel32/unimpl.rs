@@ -27,8 +27,16 @@ pub fn CreateToolhelp32Snapshot(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
     crate::unimplemented_call!("kernel32!CreateToolhelp32Snapshot", 0xffffffffu32, a0, a1)
 }
 
+/// DeactivateActCtx: there are no activation contexts to deactivate; TRUE, reported (issue
+/// 1134).
+// Wine: dlls/kernelbase/loader.c DeactivateActCtx (RtlDeactivateActivationContext)
 #[win32_derive::dllexport]
 pub fn DeactivateActCtx(_ctx: &mut Context, _a0: u32, _a1: u32) -> u32 {
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "DeactivateActCtx: no activation contexts; TRUE"
+    );
     0x1
 }
 
