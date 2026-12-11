@@ -2628,6 +2628,9 @@ fn upload(
     ty: u32,
     pixels: u32,
 ) {
+    if format == super::unpack::COLOR_INDEX {
+        return upload_index(ctx, level, offset, w, h, ty, pixels);
+    }
     let Some(bpp) = format_bytes(format, ty) else {
         log::warn!("OpenGL: texture format {format:#x}/{ty:#x} not supported");
         return;
@@ -2657,6 +2660,69 @@ fn upload(
         return;
     }
     upload_bytes(level, offset, w, h, format, align, data);
+}
+
+/// A GL_COLOR_INDEX image of a type `upload_index` takes.
+fn index_type(format: u32, ty: u32) -> bool {
+    use super::unpack;
+    format == unpack::COLOR_INDEX
+        && ty != unpack::HALF_FLOAT
+        && unpack::check(unpack::COLOR_INDEX, ty).is_none()
+}
+
+/// glTexImage2D/glTexSubImage2D of a GL_COLOR_INDEX image (GL 1.1 spec 3.8.1: unpacked as
+/// glDrawPixels' colour indices, 3.6.3, then converted to RGBA by the index maps). The indices
+/// are unpacked when a list compiles the command and converted when it runs, with the pixel
+/// transfer state of that time (5.4; Mesa main/dlist.c save_TexImage2D keeps the unpacked
+/// image, and main/teximage.c converts it at execution).
+fn upload_index(
+    ctx: &Context,
+    level: i32,
+    offset: Option<(i32, i32)>,
+    w: i32,
+    h: i32,
+    ty: u32,
+    pixels: u32,
+) {
+    use super::unpack;
+    const RGBA: u32 = 0x1908;
+    // GL_BITMAP, or an integer or float type (GL_INVALID_ENUM otherwise, as Mesa's
+    // _mesa_error_check_format_and_type for GL_COLOR_INDEX).
+    if !index_type(unpack::COLOR_INDEX, ty) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    let (Ok(uw), Ok(uh)) = (u32::try_from(w), u32::try_from(h)) else {
+        return list::error(list::GL_INVALID_VALUE);
+    };
+    let (align, store) = unpack_store();
+    let indexes = match pixels {
+        0 => None,
+        p => {
+            let Some(len) = unpack::index_bytes(uw, uh, ty, align, &store) else {
+                return list::error(list::GL_INVALID_VALUE);
+            };
+            let Some(b) = crate::guest::bytes(&ctx.memory, p, len) else {
+                return crate::guest::bad_pointer("glTexImage2D", p);
+            };
+            let Some(v) = unpack::indexes(b, uw, uh, ty, align, &store) else {
+                return list::error(list::GL_INVALID_VALUE);
+            };
+            Some(std::rc::Rc::<[u32]>::from(v))
+        }
+    };
+    let run = move || {
+        let rgba = indexes.as_deref().map(super::legacy::index_rgba);
+        // The RGBA rows are packed: alignment 1.
+        upload_bytes(level, offset, w, h, RGBA, 1, rgba.as_deref());
+    };
+    if list::compiling() {
+        let saved = run.clone();
+        if !list::save(move |_| saved()) {
+            run();
+        }
+        return;
+    }
+    run();
 }
 
 /// glTexImage2D's and glTexSubImage2D's upload of `data`, outside glBegin/glEnd.
@@ -2770,7 +2836,7 @@ pub fn glTexImage2D(
         with(|g| g.proxy.insert(level, l));
         return;
     }
-    if format_bytes(format, ty).is_some() {
+    if format_bytes(format, ty).is_some() || index_type(format, ty) {
         define_level(
             level,
             Level {
