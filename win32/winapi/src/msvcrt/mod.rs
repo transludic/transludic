@@ -37,6 +37,8 @@ mod environ;
 #[cfg(test)]
 mod environ_tests;
 #[cfg(test)]
+mod fd_review_tests;
+#[cfg(test)]
 mod file_exports_tests;
 #[cfg(test)]
 mod finite_tests;

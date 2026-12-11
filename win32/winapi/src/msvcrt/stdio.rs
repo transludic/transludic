@@ -1751,11 +1751,10 @@ pub fn _get_osfhandle(ctx: &mut Context, fd: i32) -> u32 {
     ensure_std(ctx);
     match fd_info(fd) {
         Some((Target::File(h) | Target::Pipe(h), _, _)) => h,
-        Some((Target::Console(n), _, _)) => {
-            // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE: -10, -11, -12.
-            let which = (-10i32).wrapping_sub(i32::from(n)) as u32;
-            kernel32::GetStdHandle(ctx, which)
-        }
+        // The console's own handle, fixed: not GetStdHandle's value now, which a _dup2 onto
+        // descriptor 0, 1 or 2 changes under a saved duplicate (review of 3af6b4e4; Wine keeps
+        // each descriptor's handle in its ioinfo entry).
+        Some((target @ Target::Console(_), _, _)) => target_handle(&target),
         None => {
             set_errno(ctx, EBADF);
             u32::MAX

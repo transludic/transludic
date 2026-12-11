@@ -25,6 +25,10 @@ const WX_TEXT: u8 = 0x80;
 const S_IFIFO: u16 = 0x1000;
 const S_IFCHR: u16 = 0x2000;
 const EOF: i32 = -1;
+/// msvcr80's wide text modes (Microsoft's fcntl.h).
+const O_WTEXT: i32 = 0x10000;
+const O_U16TEXT: i32 = 0x20000;
+const O_U8TEXT: i32 = 0x40000;
 
 /// ioinfo's size: handle, wxflag, pipech (lookahead), padding, lockinitflag and a
 /// CRITICAL_SECTION: 36 bytes in 32-bit code (Microsoft's 6.00 and 7.10: the probe reads entries
@@ -59,7 +63,8 @@ fn free_fd() -> i32 {
 /// 0 on success, not `nd` (Microsoft's 6.00 and 7.10: "_dup2(fd,10)=0").
 // Wine: dlls/msvcrt/file.c _dup2: EBADF for a target outside 0..MSVCRT_MAX_FILES or a source not
 // open; the source's flags are copied; the handle is DuplicateHandle's, so both descriptors
-// share the file position as Windows' duplicates do.
+// share the file position as Windows' duplicates do. Wine closes `nd` only after the duplicate
+// succeeds; Microsoft closes it first (below).
 #[win32_derive::dllexport(cdecl)]
 pub fn _dup2(ctx: &mut Context, od: i32, nd: i32) -> i32 {
     ensure_std(ctx);
@@ -74,6 +79,10 @@ pub fn _dup2(ctx: &mut Context, od: i32, nd: i32) -> i32 {
     if od == nd {
         return 0;
     }
+    // `nd` closes before the duplicate is made, as in Microsoft's 6.00 and 7.10: when
+    // DuplicateHandle then fails, `nd` stays closed (tools/wineprobe/msvcrt_fd_review: "_dup2(closed
+    // src, open dst)=-1 errno=9 dst_handle=none"; Wine duplicates first and keeps it: Microsoft
+    // wins, issue 1346).
     if state().fd(nd).is_some() {
         fd_close(ctx, nd);
     }
@@ -104,7 +113,7 @@ pub fn _dup(ctx: &mut Context, od: i32) -> i32 {
 }
 
 /// _pipe: a pipe's read end in pfds[0] and write end in pfds[1]. `textmode` takes _O_BINARY or
-/// _O_TEXT (default: text, _fmode's default); _O_NOINHERIT has nothing to apply to here.
+/// _O_TEXT (neither: _fmode's mode); _O_NOINHERIT has nothing to apply to here.
 // Wine: dlls/msvcrt/file.c _pipe: EINVAL for a NULL array; CreatePipe; both descriptors
 // WX_PIPE with split_oflags' mode.
 #[win32_derive::dllexport(cdecl)]
@@ -120,7 +129,15 @@ pub fn _pipe(ctx: &mut Context, pfds: u32, psize: u32, textmode: i32) -> i32 {
     }
     let r = ctx.memory.read::<u32>(handles);
     let w = ctx.memory.read::<u32>(handles.wrapping_add(4));
-    let text = textmode & O_BINARY == 0;
+    // Neither mode given: _fmode's, as _sopen does (review of 3af6b4e4).
+    let text = if textmode & O_BINARY != 0 {
+        false
+    } else if textmode & O_TEXT != 0 {
+        true
+    } else {
+        crate::msvcrt::data_export(ctx, "_fmode")
+            .map_or(true, |a| ctx.memory.read::<i32>(a) & O_BINARY == 0)
+    };
     let rfd = new_fd(ctx, Target::Pipe(r), text, false);
     let wfd = new_fd(ctx, Target::Pipe(w), text, false);
     ctx.memory.write::<i32>(pfds, rfd);
@@ -135,6 +152,17 @@ pub fn _pipe(ctx: &mut Context, pfds: u32, psize: u32, textmode: i32) -> i32 {
 pub fn _setmode(ctx: &mut Context, fd: i32, mode: i32) -> i32 {
     ensure_std(ctx);
     if mode != O_TEXT && mode != O_BINARY {
+        if crate::msvcrt::version::msvcr_ver() >= 80
+            && matches!(mode, O_WTEXT | O_U16TEXT | O_U8TEXT)
+        {
+            // msvcr80 added the wide text modes (Wine: _setmode accepts them for
+            // _MSVCR_VER >= 80); no descriptor here translates UTF-16 or UTF-8 text.
+            crate::faked::faked!(
+                kind: "refused",
+                "msvcrt",
+                "_setmode _O_WTEXT/_O_U16TEXT/_O_U8TEXT (msvcr80+): refused with EINVAL, no wide text descriptors"
+            );
+        }
         set_errno(ctx, EINVAL);
         return -1;
     }
@@ -210,6 +238,16 @@ pub fn _fstat(ctx: &mut Context, fd: i32, buf: u32) -> i32 {
 // WX_APPEND | WX_TTY | WX_TEXT; lookahead '\n').
 pub(in crate::msvcrt) fn pioinfo_var(ctx: &mut Context) -> u32 {
     ensure_std(ctx);
+    if crate::msvcrt::version::msvcr_ver() >= 80 {
+        // Wine's _MSVCR_VER >= 80 ioinfo carries more fields after the critical section (the
+        // unicode text mode, a second lookahead, startpos, DBCS state): entries are farther
+        // apart than these 6.00/7.10 ones (review of 3af6b4e4; no native msvcr80 probe yet).
+        crate::faked::faked!(
+            kind: "differs",
+            "msvcrt",
+            "__pioinfo for msvcr80+: entries keep msvcrt 6.00/msvcr71's 36/56-byte layout, not the larger msvcr80 ioinfo"
+        );
+    }
     let ps = ptr_size(ctx);
     let table = block(
         ctx,
@@ -379,6 +417,15 @@ fn exists(name: &str) -> bool {
     stat_path(name).is_some()
 }
 
+/// A guest name's bytes as the path functions see them (Memory::read_str's decoding: UTF-8 when
+/// valid, else one char per byte).
+fn guest_name(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
 /// _mktemp: a template's last six 'X's become a letter and the five low decimal digits of an id,
 /// the letter the first of 'a'..'z' giving a name no file has. NULL for a template without six
 /// trailing 'X's (errno unchanged) or when all 26 names exist. The id is the thread's
@@ -391,7 +438,8 @@ pub fn _mktemp(ctx: &mut Context, template: u32) -> u32 {
     if template == 0 {
         return 0;
     }
-    let mut name = ctx.memory.read_str(template).into_bytes();
+    // The template's own bytes (a CP1252 byte stays one byte; review of 3af6b4e4).
+    let mut name = ctx.memory.read_cstr(template).to_vec();
     let xs = name.iter().rev().take_while(|&&c| c == b'X').count();
     if xs < 6 {
         return 0;
@@ -410,8 +458,7 @@ pub fn _mktemp(ctx: &mut Context, template: u32) -> u32 {
         if let Some(first) = name.get_mut(start) {
             *first = letter;
         }
-        let s = String::from_utf8_lossy(&name).into_owned();
-        if !exists(&s) {
+        if !exists(&guest_name(&name)) {
             for (i, &c) in name.iter().enumerate().skip(start) {
                 ctx.memory.write::<u8>(template.wrapping_add(i as u32), c);
             }
