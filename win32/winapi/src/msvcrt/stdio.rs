@@ -1162,9 +1162,20 @@ pub fn _read(ctx: &mut Context, fd: i32, buf: u32, count: u32) -> i32 {
 // Wine: dlls/msvcrt/file.c _write
 #[win32_derive::dllexport(cdecl)]
 pub fn _write(ctx: &mut Context, fd: i32, buf: u32, count: u32) -> i32 {
-    // As fd_read: a buffer past guest memory is EINVAL with nothing written (issue 1345).
-    let Some(data) = crate::guest::bytes(&ctx.memory, buf, count as usize).map(<[u8]>::to_vec)
-    else {
+    // A descriptor that can't be written is EBADF whatever the buffer (issue 1359).
+    ensure_std(ctx);
+    if state().fd(fd).is_some_and(|f| f.access & 2 == 0) || fd_info(fd).is_none() {
+        set_errno(ctx, EBADF);
+        return -1;
+    }
+    // As fd_read: a buffer past guest memory is EINVAL with nothing written (issue 1345); a
+    // count of 0 touches no memory, so any pointer gives 0.
+    let data = if count == 0 {
+        Some(Vec::new())
+    } else {
+        crate::guest::bytes(&ctx.memory, buf, count as usize).map(<[u8]>::to_vec)
+    };
+    let Some(data) = data else {
         crate::guest::bad_pointer("_write", buf);
         set_errno(ctx, EINVAL);
         return -1;
