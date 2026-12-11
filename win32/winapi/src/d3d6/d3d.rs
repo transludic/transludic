@@ -628,6 +628,12 @@ pub mod IDirect3D3 {
         let dev = {
             let have = lock().device;
             if have != 0 {
+                // Wine makes a new device each time, holding its own target; ours is one
+                // device, whose target (and the reference on it) moves to this surface.
+                crate::faked::faked!(
+                    "d3d6",
+                    "IDirect3D3::CreateDevice again: the one device is handed out again, its render target reference moved to the new surface"
+                );
                 obj_addref(have);
                 have
             } else {
@@ -645,6 +651,8 @@ pub mod IDirect3D3 {
             st.depth_stencil = z;
             st.device = dev;
         }
+        // Wine: dlls/ddraw/device.c d3d_device_init: the device holds a reference on its target.
+        set_device_target(ctx, target);
         {
             let mut st = lock();
             // Wine: dlls/ddraw/device.c d3d_device_create (device->target is the surface).
@@ -850,9 +858,20 @@ pub mod IDirect3DDevice3 {
 
     /// ULONG ()
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
+    // Wine: dlls/ddraw/device.c d3d_device_inner_Release: the last reference releases the
+    // render target (rt_iface).
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirect3DDevice3::Release");
-        obj_release(this)
+        let left = obj_release(this);
+        if left == 0 {
+            set_device_target(ctx, 0);
+            // The next CreateDevice makes a new device, as Wine's does.
+            let mut st = lock();
+            if st.device == this {
+                st.device = 0;
+            }
+        }
+        left
     }
 
     /// HRESULT (D3DDEVICEDESC *hal_desc; D3DDEVICEDESC *hel_desc)
@@ -998,7 +1017,9 @@ pub mod IDirect3DDevice3 {
 
     /// HRESULT (IDirectDrawSurface4 *surface; DWORD flags)
     #[win32_derive::dllexport]
-    pub fn SetRenderTarget(_ctx: &mut Context, _this: u32, surface: u32, _flags: u32) -> u32 {
+    // Wine: dlls/ddraw/device.c d3d_device3_SetRenderTarget, d3d_device_set_render_target (a
+    // reference on the new target, the old one released)
+    pub fn SetRenderTarget(ctx: &mut Context, _this: u32, surface: u32, _flags: u32) -> u32 {
         note("IDirect3DDevice3::SetRenderTarget");
         let target = surface_of(surface);
         let Some(s) = surf(target) else {
@@ -1013,9 +1034,12 @@ pub mod IDirect3DDevice3 {
             .map_or(0, |x| x.obj);
         // Wine: dlls/ddraw/device.c d3d_device3_SetRenderTarget (target_public).
         lock().rt_surface = target;
-        let mut st = d3d9::lock();
-        st.render_targets[0] = s.obj;
-        st.depth_stencil = z;
+        {
+            let mut st = d3d9::lock();
+            st.render_targets[0] = s.obj;
+            st.depth_stencil = z;
+        }
+        set_device_target(ctx, target);
         DD_OK
     }
 
@@ -1023,6 +1047,10 @@ pub mod IDirect3DDevice3 {
     #[win32_derive::dllexport]
     pub fn GetRenderTarget(ctx: &mut Context, _this: u32, surface: u32) -> u32 {
         note("IDirect3DDevice3::GetRenderTarget");
+        // Wine: dlls/ddraw/device.c d3d_device3_GetRenderTarget: no out is DDERR_INVALIDPARAMS.
+        if surface == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
         // The surface, not d3d9's render target object: after a Flip the back buffer's object
         // is the old front buffer's, and the program still draws into the back buffer
         // (Wine: dlls/ddraw/device.c d3d_device3_GetRenderTarget returns target_public).
