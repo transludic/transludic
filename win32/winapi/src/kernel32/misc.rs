@@ -313,15 +313,41 @@ pub fn VirtualAlloc(
         kernel32::set_last_error(87);
         return 0;
     }
+    // One base protection, no write-copy (virtual.c test_VirtualAlloc_protection, 3773-3774):
+    // ERROR_INVALID_PARAMETER.
+    if !super::vprot::valid_protection(flProtect) {
+        kernel32::set_last_error(87);
+        return 0;
+    }
     let addr = if lpAddress.addr != 0 {
-        virtual_alloc_at(
+        let inside = kernel32::mappings().find(lpAddress.addr).is_some();
+        let addr = virtual_alloc_at(
             &mut ctx.memory,
             &mut kernel32::mappings(),
             lpAddress.addr,
             dwSize,
-        )
+        );
+        if inside {
+            if _flAllocationType & super::vprot::MEM_COMMIT != 0 {
+                super::vprot::commit(lpAddress.addr, dwSize, flProtect);
+            }
+        } else if addr != 0 {
+            // A new reservation from the 64 KiB boundary through the last page asked for.
+            let end = u64::from(lpAddress.addr)
+                .saturating_add(u64::from(dwSize.max(1)))
+                .saturating_add(0xfff)
+                & !0xfff;
+            let size = u32::try_from(end.saturating_sub(u64::from(addr))).unwrap_or(u32::MAX);
+            super::vprot::reserved(addr, size, _flAllocationType, flProtect);
+        }
+        addr
     } else {
-        virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize)
+        let addr = virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize);
+        if addr != 0 {
+            // The allocation is its pages; the rest of the 64 KiB unit isn't part of it.
+            super::vprot::reserved(addr, dwSize, _flAllocationType, flProtect);
+        }
+        addr
     };
     // Executable memory: code made at run time, which the interpreter may run.
     let (at, len) = protected_range(lpAddress.addr, dwSize, addr);
@@ -435,10 +461,16 @@ pub fn VirtualFree(
 ) -> bool {
     const MEM_RELEASE: u32 = 0x8000;
     if dwFreeType & MEM_RELEASE == 0 {
-        return true; // MEM_DECOMMIT: memory stays committed
+        // MEM_DECOMMIT: the memory stays usable here; VirtualQuery reports the pages reserved.
+        super::vprot::decommit(lpAddress.addr, _dwSize);
+        return true;
     }
     // MEM_RELEASE frees a whole allocation, given its base address.
-    kernel32::mappings().remove(lpAddress.addr, "VirtualAlloc")
+    let released = kernel32::mappings().remove(lpAddress.addr, "VirtualAlloc");
+    if released {
+        super::vprot::released(lpAddress.addr);
+    }
+    released
 }
 
 #[cfg(test)]

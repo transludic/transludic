@@ -11,11 +11,33 @@ use runtime::Context;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const ERROR_BAD_LENGTH: u32 = 24;
 
-/// VirtualQuery: every address is in a committed read/write/execute page of its own.
+/// VirtualQuery: inside a VirtualAlloc allocation, what was asked for (vprot.rs: its base and
+/// protection, the run of pages in the same state and protection, MEM_PRIVATE); anywhere else,
+/// a committed read/write/execute page of its own.
 /// MEMORY_BASIC_INFORMATION is 28 bytes in 32-bit code and 48 in 64-bit code.
+// Wine: dlls/kernelbase/memory.c VirtualQueryEx, ntdll/unix/virtual.c get_basic_memory_info
 #[win32_derive::dllexport]
 pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: u32) -> u32 {
     let base = lpAddress & !0xfff;
+    let (alloc_base, alloc_prot, region, state, protect, kind) =
+        match super::vprot::query(lpAddress) {
+            Some(i) => (
+                i.alloc_base,
+                i.alloc_prot,
+                i.size,
+                i.state,
+                i.protect,
+                super::vprot::MEM_PRIVATE,
+            ),
+            None => (
+                base,
+                PAGE_EXECUTE_READWRITE,
+                0x1000,
+                super::vprot::MEM_COMMIT,
+                PAGE_EXECUTE_READWRITE,
+                super::vprot::MEM_PRIVATE,
+            ),
+        };
     let (size, fields): (u32, &[(u32, u32)]) = if ctx.cpu.long_mode() {
         // BaseAddress, AllocationBase (u64), AllocationProtect, RegionSize (u64), State,
         // Protect, Type.
@@ -23,12 +45,12 @@ pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: 
             48,
             &[
                 (0, base),
-                (8, base),
-                (16, PAGE_EXECUTE_READWRITE),
-                (24, 0x1000),
-                (32, 0x1000),
-                (36, PAGE_EXECUTE_READWRITE),
-                (40, 0x2_0000),
+                (8, alloc_base),
+                (16, alloc_prot),
+                (24, region),
+                (32, state),
+                (36, protect),
+                (40, kind),
             ],
         )
     } else {
@@ -36,12 +58,12 @@ pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: 
             28,
             &[
                 (0, base),
-                (4, base),
-                (8, PAGE_EXECUTE_READWRITE),
-                (12, 0x1000),
-                (16, 0x1000),
-                (20, PAGE_EXECUTE_READWRITE),
-                (24, 0x2_0000),
+                (4, alloc_base),
+                (8, alloc_prot),
+                (12, region),
+                (16, state),
+                (20, protect),
+                (24, kind),
             ],
         )
     };
@@ -63,6 +85,12 @@ pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: 
     size
 }
 
+/// VirtualProtect: the old protection must have somewhere to go (NULL or a bad pointer:
+/// ERROR_NOACCESS), the new one is one base protection (else ERROR_INVALID_PARAMETER). Inside
+/// a VirtualAlloc allocation the pages' protection is recorded (vprot.rs; a page not committed:
+/// ERROR_INVALID_ADDRESS) and the one before returned; elsewhere it was read/write/execute.
+// Wine: dlls/kernelbase/memory.c VirtualProtectEx; expected values virtual.c 3546-3556 and the
+// test_VirtualProtect table
 #[win32_derive::dllexport]
 pub fn VirtualProtect(
     ctx: &mut Context,
@@ -71,10 +99,32 @@ pub fn VirtualProtect(
     flNewProtect: u32,
     lpflOldProtect: u32,
 ) -> bool {
-    if lpflOldProtect != 0 {
-        ctx.memory
-            .write::<u32>(lpflOldProtect, PAGE_EXECUTE_READWRITE);
+    let old_ptr = crate::Ptr::<u32>::new(lpflOldProtect);
+    if !old_ptr.valid(&ctx.memory) {
+        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+        return false;
     }
+    // The write-copy ones only outside VirtualAlloc's memory (the image's pages are mapped).
+    let private = super::vprot::query(lpAddress).is_some();
+    let valid = if private {
+        super::vprot::valid_protection(flNewProtect)
+    } else {
+        super::vprot::valid_mapped_protection(flNewProtect)
+    };
+    if !valid {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let old = match super::vprot::protect(lpAddress, dwSize, flNewProtect) {
+        Some(Ok(old)) => old,
+        Some(Err(e)) => {
+            crate::kernel32::set_last_error(e);
+            return false;
+        }
+        None => PAGE_EXECUTE_READWRITE,
+    };
+    // (Checked valid above.)
+    let _ = old_ptr.write(&mut ctx.memory, old);
     crate::interp::note_protection(lpAddress, dwSize, flNewProtect);
     true
 }

@@ -1,0 +1,120 @@
+//! VirtualAlloc, VirtualProtect and VirtualQuery protections (vprot.rs), ported from Wine's
+//! dlls/kernel32/tests/virtual.c (test_VirtualAlloc_protection, test_VirtualProtect 3546-3556).
+//! A topic module of its own, so new tests don't append to the shared test files.
+
+use super::*;
+use crate::Ptr;
+use crate::test_util::{context, in_own_process};
+
+const INFO: u32 = 0x3000;
+const OLD: u32 = 0x3100;
+
+/// VirtualQuery's 32-bit MEMORY_BASIC_INFORMATION at INFO: BaseAddress, AllocationBase,
+/// AllocationProtect, RegionSize, State, Protect, Type.
+fn query(ctx: &mut runtime::Context, addr: u32) -> [u32; 7] {
+    assert_eq!(VirtualQuery(ctx, addr, INFO, 28), 28);
+    std::array::from_fn(|i| ctx.memory.read::<u32>(INFO + 4 * i as u32))
+}
+
+// provenance: clean (expected values: Wine 12 dlls/kernel32/tests/virtual.c
+// test_VirtualAlloc_protection 3743-3775)
+/// Each protection VirtualAlloc(MEM_COMMIT) accepts reads back from VirtualQuery as the page's
+/// and the allocation's protection, one page, committed and private; a commit again at the base
+/// succeeds; the others fail with ERROR_INVALID_PARAMETER.
+#[test]
+fn virtual_alloc_protections_read_back() {
+    in_own_process(
+        concat!(module_path!(), "::virtual_alloc_protections_read_back"),
+        || {
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            init_state(0x40_0000, 0..0);
+            for prot in (0..=0xf).chain((0x10..=0xf0).step_by(0x10)) {
+                set_last_error(0xdeadbeef);
+                let base = VirtualAlloc(&mut ctx, Ptr::new(0), 0x1000, 0x1000, prot);
+                if matches!(prot, 0x01 | 0x02 | 0x04 | 0x10 | 0x20 | 0x40) {
+                    assert_ne!(base, 0, "{prot:#x}");
+                    let q = query(&mut ctx, base);
+                    assert_eq!(
+                        q,
+                        [base, base, prot, 0x1000, 0x1000, prot, 0x2_0000],
+                        "{prot:#x}"
+                    );
+                    assert_eq!(
+                        VirtualAlloc(&mut ctx, Ptr::new(base), 0x1000, 0x1000, prot),
+                        base
+                    );
+                    assert!(VirtualFree(&mut ctx, Ptr::new(base), 0, 0x8000));
+                } else {
+                    assert_eq!(base, 0, "{prot:#x}");
+                    assert_eq!(last_error(), 87, "{prot:#x}");
+                }
+            }
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine 12 dlls/kernel32/tests/virtual.c test_VirtualProtect
+// 3546-3556 and its prot_set/prot_get table)
+/// VirtualProtect with no place for the old protection fails with ERROR_NOACCESS; on a
+/// PAGE_NOACCESS page it returns PAGE_NOACCESS as the old one; a new one is read back and
+/// returned by the next call; write-copy and mixed protections fail with
+/// ERROR_INVALID_PARAMETER. Reserved pages: MEM_RESERVE, and protecting one fails with
+/// ERROR_INVALID_ADDRESS until it is committed; MEM_DECOMMIT makes it reserved again.
+#[test]
+fn virtual_protect_records_protections() {
+    in_own_process(
+        concat!(module_path!(), "::virtual_protect_records_protections"),
+        || {
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            init_state(0x40_0000, 0..0);
+            let base = VirtualAlloc(&mut ctx, Ptr::new(0), 0x1000, 0x3000, 0x01);
+            assert_ne!(base, 0);
+            set_last_error(0xdeadbeef);
+            assert!(!VirtualProtect(&mut ctx, base, 0x1000, 0x02, 0));
+            assert_eq!(last_error(), 998);
+            assert!(VirtualProtect(&mut ctx, base, 0x1000, 0x01, OLD));
+            assert_eq!(ctx.memory.read::<u32>(OLD), 0x01);
+            for prot in [0x02, 0x04, 0x10, 0x20, 0x40] {
+                assert!(VirtualProtect(&mut ctx, base, 0x1000, prot, OLD));
+                assert_eq!(ctx.memory.read::<u32>(OLD), 0x01);
+                let q = query(&mut ctx, base);
+                assert_eq!(q, [base, base, 0x01, 0x1000, 0x1000, prot, 0x2_0000]);
+                assert!(VirtualProtect(&mut ctx, base, 0x1000, 0x01, OLD));
+                assert_eq!(ctx.memory.read::<u32>(OLD), prot);
+            }
+            for prot in [0, 0x03, 0x08, 0x0c, 0x30, 0x80, 0xc0] {
+                set_last_error(0xdeadbeef);
+                assert!(
+                    !VirtualProtect(&mut ctx, base, 0x1000, prot, OLD),
+                    "{prot:#x}"
+                );
+                assert_eq!(last_error(), 87, "{prot:#x}");
+            }
+
+            let r = VirtualAlloc(&mut ctx, Ptr::new(0), 0x3000, 0x2000, 0x04);
+            assert_ne!(r, 0);
+            assert_eq!(
+                query(&mut ctx, r + 0x1000),
+                [r + 0x1000, r, 0x04, 0x2000, 0x2000, 0, 0x2_0000]
+            );
+            set_last_error(0xdeadbeef);
+            assert!(!VirtualProtect(&mut ctx, r, 0x1000, 0x02, OLD));
+            assert_eq!(last_error(), 487);
+            assert_eq!(
+                VirtualAlloc(&mut ctx, Ptr::new(r + 0x1000), 0x1000, 0x1000, 0x02),
+                r + 0x1000
+            );
+            assert_eq!(
+                query(&mut ctx, r),
+                [r, r, 0x04, 0x1000, 0x2000, 0, 0x2_0000]
+            );
+            assert_eq!(query(&mut ctx, r + 0x1000)[3..6], [0x1000, 0x1000, 0x02]);
+            assert!(VirtualProtect(&mut ctx, r + 0x1000, 0x1000, 0x04, OLD));
+            assert_eq!(ctx.memory.read::<u32>(OLD), 0x02);
+            assert!(VirtualFree(&mut ctx, Ptr::new(r + 0x1000), 0x1000, 0x4000));
+            assert_eq!(query(&mut ctx, r + 0x1000)[4], 0x2000);
+        },
+    );
+}

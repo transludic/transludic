@@ -45,6 +45,7 @@ mod sync;
 mod system;
 mod thread;
 mod time;
+pub(crate) mod vprot;
 mod verify_version_wine;
 mod vista;
 mod wide;
@@ -120,5 +121,7 @@ mod tests_minor_review2;
 mod tests_retro2;
 #[cfg(test)]
 mod tests_drives;
+#[cfg(test)]
+mod tests_vprot;
 #[cfg(test)]
 mod sort_locale_tests;
