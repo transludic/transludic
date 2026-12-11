@@ -100,10 +100,15 @@ impl Layout {
         let mut out = Vec::with_capacity(self.out_len(buf.len() as u32) as usize);
         let size = self.sample_bytes();
         // (frame and size are nonzero: a layout has channels and whole-byte samples.)
-        for f in buf.chunks(frame) {
-            for s in f.chunks(size).take(keep) {
-                out.extend_from_slice(&sample_s16(self.sample, s).to_le_bytes());
+        let mut rest = buf;
+        while let Some((f, more)) = rest.split_at_checked(frame) {
+            for c in 0..keep {
+                let at = c.saturating_mul(size);
+                if let Some(s) = f.get(at..at.saturating_add(size)) {
+                    out.extend_from_slice(&sample_s16(self.sample, s).to_le_bytes());
+                }
             }
+            rest = more;
         }
         out
     }
@@ -185,12 +190,12 @@ pub fn classify(
         return Err(WAVERR_BADFORMAT);
     }
     if extensible {
-        let align = (u32::from(fmt.nChannels) * u32::from(bits)) >> 3;
+        let align = u32::from(fmt.nChannels).saturating_mul(u32::from(bits)) >> 3;
         if u32::from(fmt.nBlockAlign) != align {
             return Err(WAVERR_BADFORMAT);
         }
         if u64::from(fmt.nAvgBytesPerSec)
-            != u64::from(fmt.nBlockAlign) * u64::from(fmt.nSamplesPerSec)
+            != u64::from(fmt.nBlockAlign).saturating_mul(u64::from(fmt.nSamplesPerSec))
         {
             return Err(if direct {
                 MMSYSERR_INVALPARAM
