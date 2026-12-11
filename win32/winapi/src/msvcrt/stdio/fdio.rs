@@ -216,7 +216,7 @@ pub(in crate::msvcrt) fn pioinfo_var(ctx: &mut Context) -> u32 {
         "__pioinfo",
         PIOINFO_BLOCKS.wrapping_mul(ps),
         |ctx, a| {
-            for i in 0..PIOINFO_BLOCKS * ps {
+            for i in 0..PIOINFO_BLOCKS.wrapping_mul(ps) {
                 ctx.memory.write::<u8>(a.wrapping_add(i), 0);
             }
         },
