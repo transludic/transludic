@@ -1,4 +1,4 @@
-//! VirtualAlloc, VirtualProtect and VirtualQuery protections (vprot.rs), ported from Wine's
+//! VirtualAlloc, VirtualProtect and VirtualQuery protections (vprot.rs). Expected values: Wine 12
 //! dlls/kernel32/tests/virtual.c (test_VirtualAlloc_protection, test_VirtualProtect 3546-3556).
 //! A topic module of its own, so new tests don't append to the shared test files.
 

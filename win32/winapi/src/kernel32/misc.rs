@@ -452,6 +452,8 @@ fn virtual_alloc(mem: &mut runtime::Memory, k: &mut runtime::Mappings, dwSize: u
     addr
 }
 
+// Wine: dlls/kernelbase/memory.c VirtualFree (NtFreeVirtualMemory: MEM_DECOMMIT keeps the
+// pages reserved, MEM_RELEASE frees the whole region).
 #[win32_derive::dllexport]
 pub fn VirtualFree(
     _ctx: &mut Context,
