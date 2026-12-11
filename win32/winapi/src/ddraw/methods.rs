@@ -8,10 +8,10 @@ use runtime::Context;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::ddraw::{
-    DD,
-    ddraw::{DdIface, SurfIface, ddraw_iface_of, surface_addref, surface_iface},
+    ddraw::{ddraw_iface_of, surface_addref, surface_iface, DdIface, SurfIface},
     state,
     types::*,
+    DD,
 };
 
 /// DDSCL_ flags (Wine include/ddraw.h).
@@ -255,12 +255,19 @@ pub fn get_fourcc_codes(ctx: &mut Context, this: u32, count: u32, _codes: u32) -
     DD::OK
 }
 
-/// The primary surface (the GDI surface), if any.
-fn primary_surface() -> Option<std::rc::Rc<std::cell::RefCell<crate::ddraw::Surface>>> {
+/// The primary surface (the GDI surface) of the DirectDraw object `this` is an interface of, if
+/// any (Wine keeps it per object: ddraw->gdi_surface). Another live object's primary is not
+/// this one's: with two objects alive, either answer could come first from the map (issue 1278).
+fn primary_surface(this: u32) -> Option<std::rc::Rc<std::cell::RefCell<crate::ddraw::Surface>>> {
+    let generation = state().get_ddraw(this)?.generation;
     let surfaces = state().surf.borrow();
     surfaces
         .values()
-        .find(|s| s.borrow().desc.ddsCaps.dwCaps.bits() & DDSCAPS::PRIMARYSURFACE.bits() != 0)
+        .find(|s| {
+            let s = s.borrow();
+            s.ddraw_generation == generation
+                && s.desc.ddsCaps.dwCaps.bits() & DDSCAPS::PRIMARYSURFACE.bits() != 0
+        })
         .cloned()
 }
 
@@ -271,7 +278,8 @@ pub fn get_gdi_surface(ctx: &mut Context, this: u32, out: u32) -> DD {
     let Some(iface) = ddraw_iface_of(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
-    let found = primary_surface().and_then(|s| surface_iface(ctx, &s, surface_version(iface).0));
+    let found =
+        primary_surface(this).and_then(|s| surface_iface(ctx, &s, surface_version(iface).0));
     let addr = found.unwrap_or(0);
     if let Some(a) = found {
         surface_addref(a);
@@ -291,7 +299,7 @@ pub fn flip_to_gdi_surface(this: u32) -> DD {
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
-    if primary_surface().is_none() {
+    if primary_surface(this).is_none() {
         return DD::ERR_NOTFOUND;
     }
     DD::OK
