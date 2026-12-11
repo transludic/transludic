@@ -652,7 +652,7 @@ pub mod IDirectSoundBuffer8 {
     /// the buffer's effects (issue 1252). One failing: its HRESULT (the first), its code
     /// DSFXR_UNKNOWN for an unregistered class or a rejected type and DSFXR_FAILED otherwise,
     /// those made DSFXR_PRESENT, and the buffer is left with no effects. The standard effects
-    /// (GUID_DSFX_STANDARD_*) aren't provided yet: unregistered, logged with a hard faked!.
+    /// (GUID_DSFX_STANDARD_*, GUID_DSFX_WAVES_REVERB) are dsdmo.rs's objects.
     /// Removing every effect (no count, no descriptions, no result codes) is DS_OK. A count
     /// without descriptions, or descriptions or codes without a count, is E_INVALIDARG; a buffer
     /// made without DSBCAPS_CTRLFX DSERR_CONTROLUNAVAIL; a playing or locked one
@@ -797,74 +797,6 @@ const DSFXR_LOCSOFTWARE: u32 = 2;
 const DSFXR_FAILED: u32 = 4;
 const DSFXR_UNKNOWN: u32 = 5;
 
-/// The effects Windows ships (dsound.h GUID_DSFX_STANDARD_*, GUID_DSFX_WAVES_REVERB), as GUID
-/// bytes: gargle, chorus, flanger, echo, distortion, compressor, parameq, I3DL2 reverb, Waves
-/// reverb.
-const STANDARD_DSFX: [[u8; 16]; 9] = [
-    dsfx_guid(
-        0xdafd8210,
-        0x5711,
-        0x4b91,
-        [0x9f, 0xe3, 0xf7, 0x5b, 0x7a, 0xe2, 0x79, 0xbf],
-    ),
-    dsfx_guid(
-        0xefe6629c,
-        0x81f7,
-        0x4281,
-        [0xbd, 0x91, 0xc9, 0xd6, 0x04, 0xa9, 0x5a, 0xf6],
-    ),
-    dsfx_guid(
-        0xefca3d92,
-        0xdfd8,
-        0x4672,
-        [0xa6, 0x03, 0x74, 0x20, 0x89, 0x4b, 0xad, 0x98],
-    ),
-    dsfx_guid(
-        0xef3e932c,
-        0xd40b,
-        0x4f51,
-        [0x8c, 0xcf, 0x3f, 0x98, 0xf1, 0xb2, 0x9d, 0x5d],
-    ),
-    dsfx_guid(
-        0xef114c90,
-        0xcd1d,
-        0x484e,
-        [0x96, 0xe5, 0x09, 0xcf, 0xaf, 0x91, 0x2a, 0x21],
-    ),
-    dsfx_guid(
-        0xef011f79,
-        0x4000,
-        0x406d,
-        [0x87, 0xaf, 0xbf, 0xfb, 0x3f, 0xc3, 0x9d, 0x57],
-    ),
-    dsfx_guid(
-        0x120ced89,
-        0x3bf4,
-        0x4173,
-        [0xa1, 0x32, 0x3c, 0xb4, 0x06, 0xcf, 0x32, 0x31],
-    ),
-    dsfx_guid(
-        0xef985e71,
-        0xd5c7,
-        0x42d4,
-        [0xba, 0x4d, 0x2d, 0x07, 0x3e, 0x2e, 0x96, 0xf4],
-    ),
-    dsfx_guid(
-        0x87fc0268,
-        0x9a55,
-        0x4360,
-        [0x95, 0xaa, 0x00, 0x4a, 0x1d, 0x9d, 0xe2, 0x6c],
-    ),
-];
-
-/// A GUID's in-memory bytes.
-const fn dsfx_guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
-    let (a, b, c) = (d1.to_le_bytes(), d2.to_le_bytes(), d3.to_le_bytes());
-    [
-        a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d4[0], d4[1], d4[2], d4[3], d4[4], d4[5],
-        d4[6], d4[7],
-    ]
-}
 /// More effects than any chain needs: E_OUTOFMEMORY, as Wine's malloc of the filter array
 /// failing would answer (a guest count is otherwise unbounded).
 const MAX_EFFECTS: u32 = 4096;
@@ -894,6 +826,10 @@ fn read_guid(ctx: &Context, addr: u32) -> Option<[u8; 16]> {
 /// Call method `slot` of the guest COM object `obj` with `args` after `this`; None if its vtable
 /// entry isn't code.
 fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
+    // A standard effect (dsdmo.rs) is called directly.
+    if let Some(hr) = crate::dsdmo::call_media_object(ctx, obj, slot, args) {
+        return Some(hr);
+    }
     let vtable = crate::Ptr::<u32>::new(obj).read(&ctx.memory)?;
     let method =
         crate::Ptr::<u32>::new(vtable.wrapping_add(slot.wrapping_mul(4))).read(&ctx.memory)?;
@@ -1023,12 +959,6 @@ fn set_fx(ctx: &mut Context, this: u32, count: u32, descs: u32, codes: u32) -> u
             hr2 = E_UNEXPECTED;
         } else if hr2 == REGDB_E_CLASSNOTREG {
             failed_code = DSFXR_UNKNOWN;
-            if STANDARD_DSFX.contains(&clsid) {
-                crate::faked::faked!(
-                    "dsound",
-                    "SetFX: the standard DirectSound effects (GUID_DSFX_STANDARD_*, GUID_DSFX_WAVES_REVERB) aren't provided; SetFX fails with REGDB_E_CLASSNOTREG"
-                );
-            }
         }
         if hr2 & 0x8000_0000 != 0 {
             if hr == S_OK {
