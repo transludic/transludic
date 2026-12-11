@@ -40,36 +40,13 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
 /// The host directory that maps to the root of the C: drive: the process's
 /// initial current directory. Captured on first use, before any chdir.
-fn initial_cwd() -> &'static std::path::Path {
+pub(crate) fn initial_cwd() -> &'static std::path::Path {
     static CWD: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     CWD.get_or_init(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
 }
 
-/// The current directory as the program named it (resolve_real's path, under the C: root), set
-/// by `change_dir`. The host's own current directory is the same directory with symlinks
-/// resolved, which can leave the C: root: Jedi Knight's tree has c/jedidemo -> .., so
-/// C:\jedidemo's host cwd was the directory above c/, relative paths lost the overlay
-/// (resolve_path compares them with the C: root) and GetCurrentDirectory said C:\.
-static CURRENT_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
-
-/// The current directory under the C: root (see CURRENT_DIR).
-fn current_dir() -> std::path::PathBuf {
-    let cur = CURRENT_DIR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    cur.unwrap_or_else(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
-}
-
-/// Make `path` (a path resolve_real gave) the current directory, on the host too. Every change
-/// of the current directory goes through here (SetCurrentDirectory, msvcrt's _chdir), or
-/// GetCurrentDirectory and relative paths keep the old one.
-pub fn change_dir(path: &std::path::Path) -> std::io::Result<()> {
-    initial_cwd();
-    host::fs::set_current_dir(path)?;
-    *CURRENT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
-    Ok(())
-}
+pub use super::cwd::{change_dir, set_current_dir};
+pub(crate) use super::cwd::current_dir_win;
 
 /// THESEUS_CWD=<Windows path>: the program's current directory at start (a launcher's working
 /// directory, e.g. C:\WC2R\x86), instead of C:\ (the host's cwd).
@@ -77,8 +54,7 @@ pub fn set_startup_dir() {
     let Some(dir) = host::env_var("THESEUS_CWD") else {
         return;
     };
-    initial_cwd();
-    if let Err(err) = change_dir(&resolve_real(&dir)) {
+    if let Err(err) = set_current_dir(&dir) {
         log::warn!("THESEUS_CWD={dir}: {err}");
     }
 }
@@ -120,13 +96,39 @@ pub fn drive_letter(path: &str) -> Option<u8> {
 /// A file THESEUS_OVERLAY shadows resolves to the overlay's copy (see `overlay`); failing
 /// that, to where a registered redirect sends it (see `add_path_redirect`).
 pub fn resolve_path(path: &str) -> std::path::PathBuf {
-    let real = resolve_real(path);
-    if let Some(ov) = overlay()
-        && let Some(shadowed) = shadow(ov, initial_cwd(), &real)
-    {
-        return shadowed;
+    let site = resolve_site(path);
+    match site.overlay {
+        Some(shadowed) => shadowed,
+        // A deleted (whited-out) file is the real tree's: no redirect brings it back.
+        None if site.whited_out => site.real,
+        None => redirect(&site.real).unwrap_or(site.real),
     }
-    redirect(&real).unwrap_or(real)
+}
+
+/// Where a guest file is: `real`, its path in the real (writable) tree, and `overlay`, the
+/// THESEUS_OVERLAY copy that shadows it, if any (none for a whited-out path: whiteout.rs).
+/// Writers that must not touch the shared overlay (delete, rename) decide by this, never by
+/// where a host path happens to lie: a guest path can name the overlay's directory itself
+/// (review of a6a0f567).
+pub(crate) struct FileSite {
+    pub real: std::path::PathBuf,
+    pub overlay: Option<std::path::PathBuf>,
+    /// The path is whited out (deleted while the overlay supplied it).
+    pub whited_out: bool,
+}
+
+/// The `FileSite` of guest path `path`.
+pub(crate) fn resolve_site(path: &str) -> FileSite {
+    let real = resolve_real(path);
+    let whited_out = overlay().is_some() && super::whiteout::is(initial_cwd(), &real);
+    let overlay = overlay()
+        .filter(|_| !whited_out)
+        .and_then(|ov| shadow(ov, initial_cwd(), &real));
+    FileSite {
+        real,
+        overlay,
+        whited_out,
+    }
 }
 
 /// A path redirect (see `add_path_redirect`): the host path to use in place of the resolved
@@ -172,32 +174,18 @@ fn redirect(real: &std::path::Path) -> Option<std::path::PathBuf> {
 
 /// resolve_path in the real tree only, without THESEUS_OVERLAY: for directories, which the
 /// overlay never replaces (the current directory, a directory to list).
+///
+/// The name is parsed as a guest path first (kernel32/cwd.rs): its drive, then its components
+/// with "." and ".." applied as text, ".." at a drive's root staying there as on Windows. Only
+/// then is it matched on the host, from that drive's host root, so no name reaches a host path
+/// above it (issue 1090; reviews of 4a2e02bb and 7093c47e).
 pub fn resolve_real(path: &str) -> std::path::PathBuf {
-    let mut path = path.replace('\\', "/");
-    // The CD-ROM's root is a directory of C:.
-    if let Some(cd) = cdrom().filter(|cd| drive_letter(&path) == Some(cd.letter)) {
-        path = format!("/{}/{}", cd.dir, path[2..].trim_start_matches('/'));
-    }
-    // Strip any drive prefix; the initial cwd acts as the root of C:.
-    let path = if path.len() >= 2 && path.as_bytes()[1] == b':' {
-        &path[2..]
-    } else {
-        &path[..]
-    };
-    let mut result = if path.starts_with('/') {
-        initial_cwd().to_path_buf()
-    } else {
-        // Absolute base so that ".." components resolve properly.
-        current_dir()
-    };
-    'component: for comp in path.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp == ".." {
-            result.pop();
-            continue;
-        }
+    super::cwd::guest_path(path).host()
+}
+
+/// `comps` (no "." or "..") from `result`, matching names case-insensitively.
+pub(crate) fn walk(mut result: std::path::PathBuf, comps: &[String]) -> std::path::PathBuf {
+    'component: for comp in comps {
         let direct = result.join(comp);
         if host::fs::exists(&direct) {
             result = direct;
@@ -214,6 +202,33 @@ pub fn resolve_real(path: &str) -> std::path::PathBuf {
         result = direct; // may not exist, e.g. a file about to be created
     }
     result
+}
+
+/// The CD-ROM's root on the host (THESEUS_CDROM's directory of C:), if there is a CD-ROM. Cached
+/// once it exists (a directory made later is found then).
+pub(crate) fn cd_root_real() -> Option<std::path::PathBuf> {
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let cd = cdrom()?;
+    if let Some(root) = ROOT.get() {
+        return Some(root.clone());
+    }
+    let comps: Vec<String> = cd
+        .dir
+        .split(['/', '\\'])
+        .filter(|c| !c.is_empty() && *c != ".")
+        .map(str::to_string)
+        .collect();
+    let root = walk(initial_cwd().to_path_buf(), &comps);
+    if host::fs::is_dir(&root) {
+        let _ = ROOT.set(root.clone());
+    }
+    Some(root)
+}
+
+/// Whether a guest path is on the CD-ROM's drive: named with its letter, or without one while
+/// the current drive is the CD-ROM's (the drive the program named, never a host-path guess).
+pub(crate) fn on_cd_drive(path: &str) -> bool {
+    cdrom().is_some_and(|cd| super::cwd::guest_path(path).letter == cd.letter)
 }
 
 /// The overlay's file standing in for `real` (a path under the C: root `root`), if the overlay
@@ -254,11 +269,19 @@ fn list_dir(
     overlay: Option<(&std::path::Path, &std::path::Path)>,
 ) -> Vec<host::fs::DirEntry> {
     let mut entries = host::fs::read_dir(dir).unwrap_or_default();
+    // The whiteout list isn't the program's file.
+    if dir == initial_cwd() {
+        entries.retain(|e| !e.name.starts_with(super::whiteout::FILE));
+    }
     let ov_dir = overlay.and_then(|(ov, root)| overlay_dir(ov, root, dir));
     for o in ov_dir
         .and_then(|d| host::fs::read_dir(&d).ok())
         .unwrap_or_default()
     {
+        // A file the program deleted (whiteout.rs): not listed from the overlay.
+        if !o.is_dir && super::whiteout::is(initial_cwd(), &dir.join(&o.name)) {
+            continue;
+        }
         match entries
             .iter_mut()
             .find(|e| e.name.eq_ignore_ascii_case(&o.name))
@@ -269,6 +292,11 @@ fn list_dir(
         }
     }
     entries
+}
+
+/// The C: root (the directory the program started in), for whiteout.rs.
+pub(super) fn c_root() -> &'static std::path::Path {
+    initial_cwd()
 }
 
 /// THESEUS_OVERLAY=<host dir>: a directory that shadows the guest filesystem. A path that
@@ -1207,8 +1235,35 @@ pub fn FlushFileBuffers(_ctx: &mut Context, hFile: crate::HANDLE) -> bool {
 // Wine: dlls/kernelbase/process.c CloseHandle (NtClose)
 #[win32_derive::dllexport]
 pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
-    // Also called for handles we don't track (stdio etc.); succeed regardless.
-    super::close(hObject);
+    // Wine: CloseHandle turns STD_INPUT/OUTPUT/ERROR_HANDLE (-10, -11, -12) into the standard
+    // handle, which it clears; NtClose succeeds for the pseudo-handles -1 to -6 (the current
+    // process and thread among them) and fails anything that isn't a handle with
+    // STATUS_INVALID_HANDLE, ERROR_INVALID_HANDLE (issue 1145; kernel32 tests actctx.c
+    // 2333-2335). The standard handles here have no object and are always open.
+    let mut hObject = hObject;
+    if let Some(i) = std_slot(hObject.to_raw()) {
+        let mut std = STD_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = std.get_mut(i) {
+            hObject = crate::HANDLE::from_raw(std::mem::take(slot));
+        }
+    }
+    let raw = hObject.to_raw();
+    // advapi32's process token (OpenProcessToken) lives outside the objects too (Halo closes it).
+    if raw >= !5
+        || matches!(raw, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE)
+        || raw == crate::advapi32::TOKEN_HANDLE
+    {
+        return true;
+    }
+    // A duplicate of a file (DuplicateHandle: the same handle, see note_duplicate) closes
+    // without closing the file until the last one (the MS CRT's _dup/_dup2 close both).
+    if take_duplicate(raw) {
+        return true;
+    }
+    if !super::close(hObject) {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
     ECHO.lock().unwrap().retain(|&h| h != hObject.to_raw());
     // The handle's access goes with its object (a duplicate keeps the object open).
     if lock().objects.get(hObject).is_none()
@@ -1230,14 +1285,44 @@ pub fn CloseHandle(_ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     true
 }
 
+/// Extra references DuplicateHandle made to objects without a count of their own (files;
+/// searches are refused): the duplicate is the same handle value, so each needs a CloseHandle of its own
+/// before the object closes (review of issue 1145).
+static DUPLICATES: std::sync::Mutex<Vec<(HANDLE, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// DuplicateHandle made another reference to `raw` (an object without its own count).
+pub(super) fn note_duplicate(raw: HANDLE) {
+    let mut d = DUPLICATES.lock().unwrap_or_else(|e| e.into_inner());
+    match d.iter_mut().find(|(h, _)| *h == raw) {
+        Some((_, n)) => *n = n.saturating_add(1),
+        None => d.push((raw, 1)),
+    }
+}
+
+/// A close of `raw` (CloseHandle, the CRT's _close) that only drops a duplicate's
+/// reference (true), or the last one (false: close the object).
+pub(crate) fn take_duplicate(raw: HANDLE) -> bool {
+    let mut d = DUPLICATES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(i) = d.iter().position(|(h, _)| *h == raw) else {
+        return false;
+    };
+    let left = d.get_mut(i).map(|(_, n)| {
+        *n = n.saturating_sub(1);
+        *n
+    });
+    if left == Some(0) {
+        d.retain(|(h, _)| *h != raw);
+    }
+    true
+}
+
 // Wine: dlls/kernelbase/file.c DeleteFileA -> DeleteFileW: FALSE with the last error set
 // (ERROR_FILE_NOT_FOUND for a missing file; kernel32 path.c test_GetTempFileNameA checks it).
 #[win32_derive::dllexport]
 pub fn DeleteFileA(ctx: &mut Context, lpFileName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpFileName.addr);
-    let path = resolve_path(&name);
-    match super::wide::delete_file(&path) {
-        Ok(()) => {
+    match super::wide::delete_file(&name) {
+        Ok(path) => {
             super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
             true
         }
@@ -1290,33 +1375,17 @@ pub fn GetCurrentDirectoryA(ctx: &mut Context, nBufferLength: u32, lpBuffer: Ptr
     bytes.len() as u32
 }
 
-/// The current directory as a Windows path (the initial host cwd is C:\).
-pub(crate) fn current_dir_win() -> String {
-    let cur = current_dir();
-    let rel = cur
-        .strip_prefix(initial_cwd())
-        .unwrap_or(std::path::Path::new(""))
-        .to_string_lossy()
-        .replace('/', "\\");
-    if rel.is_empty() {
-        "C:\\".to_string()
-    } else {
-        format!("C:\\{rel}")
-    }
-}
-
 // Wine: dlls/kernelbase/file.c SetCurrentDirectoryA
 #[win32_derive::dllexport]
 pub fn SetCurrentDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    let path = resolve_real(&name);
-    match change_dir(&path) {
+    match set_current_dir(&name) {
         Ok(()) => {
-            log::debug!("SetCurrentDirectoryA({name:?} => {path:?})");
+            log::debug!("SetCurrentDirectoryA({name:?})");
             true
         }
         Err(err) => {
-            log::warn!("SetCurrentDirectoryA({name:?} => {path:?}): {err}");
+            log::warn!("SetCurrentDirectoryA({name:?}): {err}");
             false
         }
     }
@@ -1626,15 +1695,32 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
     let (dir, file_pattern) = match pattern.rfind('/') {
         // "C:\name": the root's entries ("C:" alone is the drive's current directory).
         Some(2) if pattern.as_bytes()[1] == b':' => (&pattern[..3], &pattern[3..]),
+        // "\name": the current drive's root ("" would be the current directory).
+        Some(0) => ("/", pattern.get(1..).unwrap_or("")),
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
+        // "D:*.*": the drive's current directory, "*.*" (issues 1245, 1249).
+        None if drive_letter(&pattern).is_some() => {
+            (pattern.get(..2).unwrap_or(""), pattern.get(2..).unwrap_or(""))
+        }
         None => (".", &pattern[..]),
     };
     // A directory other than a drive's root lists "." and ".." first, as Windows (and Wine:
     // dlls/ntdll/unix/file.c read_directory_data, which passes them on from the host's
     // directory, and dlls/kernelbase/file.c FindFirstFileExW, which keeps them).
-    let root = dir.len() <= 3 && (dir == "/" || dir.as_bytes().get(1) == Some(&b':'));
     let dir_name = dir.to_string();
-    let dir = resolve_real(dir);
+    // C:'s root only when named as one ("C:\", "\"): C:\ is the program's install directory,
+    // never a drive's root on Windows, so a listing of it through a relative pattern ("*" with
+    // the current directory there, "..\*") keeps "." and ".." as Windows would give them for
+    // that directory (programs skip the first two entries) (issue 1090, review). "C:a\*" is
+    // C:'s current directory's "a", not a root. The CD-ROM's root is one however it is reached
+    // ("D:\*", or "*.*" with the current directory there, or "..\*" from D:\DATA) (review of
+    // 4cb25af6).
+    let named_root = dir == "/"
+        || (dir.len() == 3 && dir.as_bytes().get(1) == Some(&b':') && dir.ends_with('/'));
+    let guest = super::cwd::guest_path(dir);
+    let on_cd = cdrom().is_some_and(|cd| guest.letter == cd.letter);
+    let root = named_root || (on_cd && guest.comps.is_empty());
+    let dir = guest.host();
     let mut entries = Vec::new();
     for entry in list_dir(&dir, overlay().map(|ov| (ov, initial_cwd()))) {
         if !dos_match(file_pattern, &entry.name) {
@@ -1721,6 +1807,8 @@ pub fn FindNextFileA(
 pub fn FindClose(_ctx: &mut Context, hFindFile: crate::HANDLE) -> bool {
     let mut kernel32 = lock();
     if let Some(Object::FindHandle(_)) = kernel32.objects.get(hFindFile) {
+        // (A search handle is never duplicated: DuplicateHandle refuses it, as Wine's isn't a
+        // kernel handle.)
         kernel32.objects.remove(hFindFile);
         return true;
     }

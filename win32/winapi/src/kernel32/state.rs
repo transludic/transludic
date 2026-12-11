@@ -54,6 +54,7 @@ pub fn start_ns() -> Option<u64> {
 }
 
 pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
+    super::heap::moveable_reset(); // (a new process heap: no moveable blocks)
     let mut state = STATE.lock().unwrap();
     *state = Some(State {
         image_base,

@@ -48,6 +48,8 @@ mod tests_flip_review;
 #[cfg(test)]
 mod tests_flip_rotate;
 #[cfg(test)]
+mod tests_detach_implicit;
+#[cfg(test)]
 mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_viewports;
@@ -73,8 +75,9 @@ pub const DD_OK: u32 = 0;
 pub const DDERR_GENERIC: u32 = 0x8000_4005;
 pub const DDERR_INVALIDPARAMS: u32 = 0x8007_0057;
 pub const DDERR_UNSUPPORTED: u32 = 0x8000_4001;
-pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
+pub const DDERR_OUTOFMEMORY: u32 = 0x8007_000e;
 pub const CLASS_E_NOAGGREGATION: u32 = 0x8004_0110;
+pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
 pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
 pub const DDERR_NOTLOCKED: u32 = 0x8876_0248;
 /// MAKE_DDHRESULT(585) (Wine: include/ddraw.h).
@@ -622,7 +625,7 @@ pub fn to_argb(format: u32, v: u32) -> u32 {
 /// The d3d9 device state, initialized once a surface the GPU draws into exists (DirectDraw
 /// creates its render targets before any Direct3D device): Direct3D's defaults, sized to the
 /// display mode, and the GL backend.
-fn ensure_device(ctx: &Context, width: u32, height: u32) {
+pub(crate) fn ensure_device(ctx: &Context, width: u32, height: u32) {
     let mut st6 = lock();
     if st6.device_ready {
         return;
@@ -698,6 +701,40 @@ fn new_surface_as(
         },
     );
     this
+}
+
+/// A surface whose pixels the GPU holds for another DirectDraw's surface (d3dim's bridge onto
+/// crate::ddraw): a d3d9 object and its Surf, as `new_surface` makes, but with no
+/// IDirectDrawSurface4 of its own (the program never sees it; its key is a heap word, which
+/// d3d9::free releases with it). `caps` decides where its pixels live (surface_usage).
+pub(crate) fn new_mirror(ctx: &mut Context, caps: u32, w: u32, h: u32, format: u32) -> u32 {
+    let this = heap_alloc(ctx, 4);
+    let usage = surface_usage(caps, format);
+    let kind = if caps & DDSCAPS_TEXTURE != 0 {
+        Kind::Texture
+    } else {
+        Kind::Surface
+    };
+    put_object(this, kind, d3d9::surface(w, h, format, usage, 0, 0));
+    lock().surfaces.insert(
+        this,
+        Surf {
+            refs: 1,
+            caps,
+            width: w,
+            height: h,
+            format,
+            obj: this,
+            tex: if kind == Kind::Texture { this } else { 0 },
+            ..Default::default()
+        },
+    );
+    this
+}
+
+/// Free a `new_mirror` surface.
+pub(crate) fn free_mirror(ctx: &mut Context, this: u32) {
+    free_surface(ctx, this);
 }
 
 /// CreateSurface from a DDSURFACEDESC2 (or DDSURFACEDESC: the fields used are at the same
@@ -1082,7 +1119,7 @@ pub fn surface_release(ctx: &mut Context, this: u32) -> u32 {
 
 /// Free a surface with what it made (a chain's back buffer, a texture's levels); attached
 /// surfaces it doesn't own lose the reference the attachment held.
-fn free_surface(ctx: &mut Context, this: u32) {
+pub(crate) fn free_surface(ctx: &mut Context, this: u32) {
     let Some(s) = lock().surfaces.remove(&this) else {
         return;
     };
@@ -1240,7 +1277,7 @@ fn is_gl(obj: u32) -> bool {
 /// The guest copy of a surface's pixels, current: read back from GL if GL drew since (also
 /// for a write-only lock: Unlock uploads the whole surface, which must keep what GL drew).
 /// Returns (data, pitch).
-fn guest_pixels(ctx: &mut Context, this: u32) -> Option<(u32, u32)> {
+pub(crate) fn guest_pixels(ctx: &mut Context, this: u32) -> Option<(u32, u32)> {
     let s = surf(this)?;
     let (data, o) = d3d9::object_data(ctx, s.obj)?;
     if s.gl_newer && is_gl(s.obj) {
@@ -1267,7 +1304,7 @@ fn guest_pixels(ctx: &mut Context, this: u32) -> Option<(u32, u32)> {
 }
 
 /// The guest copy was written: GL takes it at the surface's next use.
-fn mark_written(this: u32) {
+pub(crate) fn mark_written(this: u32) {
     shadow_stale(this);
     let obj = surf(this).map_or(this, |s| s.obj);
     if let Some(o) = d3d9::lock().objects.get_mut(&obj) {
@@ -1277,7 +1314,7 @@ fn mark_written(this: u32) {
 }
 
 /// GL drew into the surface whose object is `obj`.
-fn mark_gl(obj: u32) {
+pub(crate) fn mark_gl(obj: u32) {
     let mut st = lock();
     for s in st.surfaces.values_mut() {
         if s.obj == obj {

@@ -3,6 +3,9 @@ mod change;
 mod comm;
 mod console;
 mod console_wine;
+mod cp1252_bestfit;
+pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
+mod cwd;
 mod datetime_format;
 #[cfg(test)]
 mod datetime_format_tests;
@@ -45,6 +48,7 @@ mod time;
 mod verify_version_wine;
 mod vista;
 mod wide;
+mod whiteout;
 
 pub use apc::*;
 pub use change::*;
@@ -89,8 +93,30 @@ mod tests_ini_mapping;
 #[cfg(test)]
 mod tests_push25;
 #[cfg(test)]
+mod tests_sweep;
+#[cfg(test)]
+mod tests_sweep2;
+#[cfg(test)]
+mod tests_sweep3;
+#[cfg(test)]
 mod tests_tlj_review;
 #[cfg(test)]
+mod tests_whiteout;
+#[cfg(test)]
+mod tests_whiteout2;
+#[cfg(test)]
 mod wine_ported_tests;
+#[cfg(test)]
+mod tests_retro;
+#[cfg(test)]
+mod tests_minor;
+#[cfg(test)]
+mod tests_minor_review;
+#[cfg(test)]
+mod tests_minor_review2;
+#[cfg(test)]
+mod tests_retro2;
+#[cfg(test)]
+mod tests_drives;
 #[cfg(test)]
 mod sort_locale_tests;

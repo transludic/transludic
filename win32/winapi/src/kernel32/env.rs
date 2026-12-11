@@ -45,6 +45,11 @@ fn environment_copy(ctx: &mut Context, wide: bool) -> u32 {
 /// the THESEUS_ENV_ configuration ones the host passes (env_get) aren't enumerable here.
 #[win32_derive::dllexport]
 pub fn GetEnvironmentStrings(ctx: &mut Context) -> u32 {
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "GetEnvironmentStrings(A/W): THESEUS_ENV_ variables (GetEnvironmentVariable finds them) aren't listed"
+    );
     environment_copy(ctx, false)
 }
 
@@ -52,6 +57,11 @@ pub fn GetEnvironmentStrings(ctx: &mut Context) -> u32 {
 /// the environment on the process heap (the UCRT needs one: it has no ANSI fallback).
 #[win32_derive::dllexport]
 pub fn GetEnvironmentStringsW(ctx: &mut Context) -> u32 {
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "GetEnvironmentStrings(A/W): THESEUS_ENV_ variables (GetEnvironmentVariable finds them) aren't listed"
+    );
     environment_copy(ctx, true)
 }
 
@@ -61,6 +71,23 @@ pub fn GetEnvironmentStringsW(ctx: &mut Context) -> u32 {
 /// keeps the name as the program spelled it, and a value of None is a variable it deleted.
 type Vars = std::collections::BTreeMap<String, (String, Option<String>)>;
 static SET_VARS: std::sync::Mutex<Option<Vars>> = std::sync::Mutex::new(None);
+
+/// `s` in the ANSI code page (Windows-1252), '?' for what it lacks (Wine: WideCharToMultiByte
+/// with CP_ACP, its default character).
+pub(super) fn to_ansi(s: &str) -> Vec<u8> {
+    s.encode_utf16()
+        .map(|u| super::nls::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .collect()
+}
+
+/// The ANSI code page's `bytes` as text (Wine: MultiByteToWideChar with CP_ACP).
+pub(super) fn from_ansi(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .iter()
+        .map(|&b| super::nls::cp1252_to_unicode(b))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
 
 pub fn env_get(name: &str) -> Option<String> {
     let key = name.to_ascii_uppercase();
@@ -95,7 +122,9 @@ pub fn GetEnvironmentVariableA(
         crate::kernel32::set_last_error(203); // ERROR_ENVVAR_NOT_FOUND
         return 0;
     };
-    let b = value.as_bytes();
+    // The ANSI code page's bytes (issue 1129: not UTF-8), sized by them.
+    let ansi = to_ansi(&value);
+    let b = ansi.as_slice();
     if b.len() as u32 >= nSize {
         return b.len() as u32 + 1; // the size needed, with the terminator
     }

@@ -216,8 +216,23 @@ impl Parser {
         let rest = s
             .strip_prefix("state.matrix.")
             .ok_or_else(|| format!("unsupported state binding {s}"))?;
-        let mut parts: Vec<&str> = rest.split('.').collect();
-        let (base, idx) = indexed(parts.remove(0));
+        // Split on the dots outside brackets: `row[0..3]` is one part (issue 0865).
+        let mut parts: Vec<&str> = Vec::new();
+        let (mut depth, mut start) = (0u32, 0usize);
+        for (i, ch) in rest.char_indices() {
+            match ch {
+                '[' => depth = depth.saturating_add(1),
+                ']' => depth = depth.saturating_sub(1),
+                '.' if depth == 0 => {
+                    parts.extend(rest.get(start..i));
+                    start = i.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+        parts.extend(rest.get(start..));
+        let mut parts = parts.into_iter();
+        let (base, idx) = indexed(parts.next().unwrap_or(""));
         let which = match base {
             "modelview" => MODELVIEW,
             "projection" => PROJECTION,
@@ -229,12 +244,14 @@ impl Parser {
         };
         let mut modifier = 0;
         let (mut first, mut count) = (0u8, 4u8);
-        for p in parts {
-            let (p, i) = indexed(p);
+        for part in parts {
+            let (p, i) = indexed(part);
             match p {
                 "inverse" => modifier = 1,
                 "transpose" => modifier = 2,
                 "invtrans" => modifier = 3,
+                // row[a..b] (rows a to b), read below.
+                "row" if part.contains("..") => {}
                 "row" => {
                     first = i.unwrap_or(0) as u8;
                     count = 1;
@@ -247,7 +264,11 @@ impl Parser {
             let inner = &s[r + 4..s[r..].find(']').map_or(s.len(), |e| r + e)];
             if let Some((a, b)) = inner.split_once("..") {
                 first = a.trim().parse().unwrap_or(0);
-                count = b.trim().parse::<u8>().unwrap_or(3) + 1 - first;
+                let last = b.trim().parse::<u8>().unwrap_or(3);
+                count = match last.checked_add(1).and_then(|n| n.checked_sub(first)) {
+                    Some(n) if n > 0 && last < 4 => n,
+                    _ => return Err(format!("bad row range in {s}")),
+                };
             }
         }
         Ok((StateMatrix { which, modifier }, first, count))
@@ -1006,6 +1027,43 @@ END";
         // RSQ's operand is replicated.
         let rsq = p.shader.ins.iter().find(|i| i.op == op::RSQ).unwrap();
         assert_eq!(rsq.src[0].swizzle, [0; 4]);
+    }
+
+    /// ARB_vertex_program's `state.matrix.<name>.row[a..b]` binding is rows a to b (issue
+    /// 0865: the range split on its dots and failed to parse); a reversed or out-of-range
+    /// range is an error.
+    #[test]
+    fn state_matrix_row_range() {
+        let vp = "!!ARBvp1.0
+PARAM mvp[4] = { state.matrix.mvp.row[0..3] };
+PARAM t[2] = { state.matrix.texture[1].transpose.row[1..2] };
+DP4 result.position.x, vertex.position, mvp[0];
+DP4 result.position.y, vertex.position, t[1];
+END";
+        let p = parse(vp).unwrap();
+        let mvp = |r| {
+            Const::Matrix(
+                StateMatrix {
+                    which: MVP,
+                    modifier: 0,
+                },
+                r,
+            )
+        };
+        assert!(p.consts.contains(&mvp(0)));
+        let t = Const::Matrix(
+            StateMatrix {
+                which: TEXTURE0 + 1,
+                modifier: 2,
+            },
+            2,
+        );
+        assert!(p.consts.contains(&t));
+        let bad = "!!ARBvp1.0
+PARAM m[2] = { state.matrix.mvp.row[3..1] };
+MOV result.position, m[0];
+END";
+        assert!(parse(bad).is_err());
     }
 
     const FP: &str = "!!ARBfp1.0

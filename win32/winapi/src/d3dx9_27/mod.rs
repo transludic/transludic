@@ -24,11 +24,21 @@ mod buffer_oom_tests;
 pub mod compile;
 pub mod ctab;
 mod dxt;
+#[cfg(test)]
+mod dxt2_tests;
 mod effect;
+#[cfg(test)]
+mod effect_clone_test_data;
+#[cfg(test)]
+mod effect_clone_tests;
 #[cfg(test)]
 mod effect_consts_test_data;
 #[cfg(test)]
 mod effect_consts_tests;
+#[cfg(test)]
+mod effect_misc_test_data;
+#[cfg(test)]
+mod effect_misc_tests;
 #[cfg(test)]
 mod effect_pres_tests;
 #[cfg(test)]
