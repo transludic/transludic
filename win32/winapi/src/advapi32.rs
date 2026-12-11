@@ -1193,7 +1193,7 @@ pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
 // memory with their real layouts, since programs size and copy them.
 
 /// The process token (OpenProcessToken) and its duplicates: one pseudo handle.
-const TOKEN_HANDLE: u32 = 0x7ec0_0001;
+pub(crate) const TOKEN_HANDLE: u32 = 0x7ec0_0001;
 
 #[win32_derive::dllexport]
 pub fn OpenThreadToken(
