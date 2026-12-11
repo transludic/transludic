@@ -1744,6 +1744,7 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn Clear(ctx: &mut Context, this: u32, count: u32, rects: u32, flags: u32) -> u32 {
         note("IDirect3DViewport3::Clear");
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_Clear (early-outs in clear_refused).
         if let Some(hr) = clear_refused(this, count, rects) {
             return hr;
         }
@@ -1867,6 +1868,7 @@ pub mod IDirect3DViewport3 {
         stencil: u32,
     ) -> u32 {
         note("IDirect3DViewport3::Clear2");
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_Clear2 (early-outs in clear_refused).
         if let Some(hr) = clear_refused(this, count, rects) {
             return hr;
         }
