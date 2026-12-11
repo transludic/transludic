@@ -177,6 +177,10 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
         return None;
     }
     let n_fat = u32_at(b, 0x2c)? as usize;
+    // More FAT sectors than the file has sectors: corrupt ([MS-CFB] 2.2 Number of FAT Sectors).
+    if n_fat > (b.len() >> shift).saturating_add(1) {
+        return None;
+    }
     let dir_start = u32_at(b, 0x30)?;
     let minifat_start = u32_at(b, 0x3c)?;
     let n_minifat = u32_at(b, 0x40)? as usize;
@@ -187,25 +191,25 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
         fat: Vec::new(),
     };
     // The FAT's sectors: 109 in the header, then the DIFAT chain.
-    let mut fat_sects: Vec<u32> = (0..109)
-        .filter_map(|i| u32_at(b, 0x4c + 4 * i))
+    let mut fat_sects: Vec<u32> = (0..109usize)
+        .filter_map(|i| u32_at(b, 0x4c_usize.wrapping_add(i.wrapping_mul(4))))
         .filter(|&s| s != FREESECT)
         .collect();
     let mut hops = 0usize;
     while difat_sect != ENDOFCHAIN && difat_sect != FREESECT && fat_sects.len() < n_fat {
-        hops += 1;
-        if hops > (b.len() >> shift) + 1 {
+        hops = hops.saturating_add(1);
+        if hops > (b.len() >> shift).saturating_add(1) {
             return None;
         }
         let sec = r.sector(difat_sect)?;
         let per = (ssz >> 2).saturating_sub(1);
         for i in 0..per {
-            let s = u32_at(sec, 4 * i)?;
+            let s = u32_at(sec, i.wrapping_mul(4))?;
             if s != FREESECT {
                 fat_sects.push(s);
             }
         }
-        difat_sect = u32_at(sec, 4 * per)?;
+        difat_sect = u32_at(sec, per.wrapping_mul(4))?;
     }
     fat_sects.truncate(n_fat);
     let mut fat = Vec::new();
@@ -217,7 +221,7 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
     // The directory.
     let dir = r.read_chain(dir_start, None)?;
     let n_dir = dir.len() >> 7;
-    let raw = |i: usize| dir.get(i * 128..i * 128 + 128);
+    let raw = |i: usize| dir.get(i.wrapping_mul(128)..i.wrapping_mul(128).wrapping_add(128));
     let root = raw(0)?;
     if root.get(0x42) != Some(&(Kind::Root as u8)) {
         return None;
@@ -242,7 +246,9 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
         let e = raw(i)?;
         let nlen = (u16_at(e, 0x40)? as usize).min(64);
         let units = nlen.saturating_sub(2) >> 1;
-        let name: Vec<u16> = (0..units).filter_map(|k| u16_at(e, 2 * k)).collect();
+        let name: Vec<u16> = (0..units)
+            .filter_map(|k| u16_at(e, k.wrapping_mul(2)))
+            .collect();
         let kind = match *e.get(0x42)? {
             1 => Kind::Storage,
             2 => Kind::Stream,
@@ -250,7 +256,7 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
             _ => return None,
         };
         let mut en = Entry::new(name, kind);
-        en.clsid.copy_from_slice(e.get(0x50..0x60)?);
+        en.clsid = e.get(0x50..0x60)?.try_into().ok()?;
         en.state_bits = u32_at(e, 0x60)?;
         en.ctime = u64_at(e, 0x64)?;
         en.mtime = u64_at(e, 0x6c)?;
@@ -402,28 +408,41 @@ impl Compound {
                 let first = (ministream.len() >> 6) as u32;
                 let count = e.data.len().div_ceil(MINI_SECTOR);
                 for k in 0..count {
-                    minifat.push(if k + 1 == count {
+                    minifat.push(if k.wrapping_add(1) == count {
                         ENDOFCHAIN
                     } else {
-                        first + k as u32 + 1
+                        first.wrapping_add(k as u32).wrapping_add(1)
                     });
                 }
                 ministream.extend_from_slice(&e.data);
-                ministream.resize(ministream.len().div_ceil(MINI_SECTOR) * MINI_SECTOR, 0);
+                ministream.resize(
+                    ministream
+                        .len()
+                        .div_ceil(MINI_SECTOR)
+                        .saturating_mul(MINI_SECTOR),
+                    0,
+                );
                 set(&mut start, n, first);
             } else {
                 big.push((n, &e.data));
             }
         }
         let sectors = |len: usize| len.div_ceil(SSZ);
-        let dir_secs = (order.len() * 128).div_ceil(SSZ).max(1);
-        let minifat_secs = sectors(minifat.len() * 4);
+        let dir_secs = order.len().saturating_mul(128).div_ceil(SSZ).max(1);
+        let minifat_secs = sectors(minifat.len().saturating_mul(4));
         let mini_secs = sectors(ministream.len());
-        let data_secs: usize = mini_secs + big.iter().map(|b| sectors(b.1.len())).sum::<usize>();
+        let data_secs: usize = big
+            .iter()
+            .map(|b| sectors(b.1.len()))
+            .fold(mini_secs, usize::saturating_add);
         // FAT and DIFAT sizes: grow until they cover every sector including themselves.
         let (mut n_fat, mut n_difat) = (1usize, 0usize);
         loop {
-            let total = dir_secs + minifat_secs + data_secs + n_fat + n_difat;
+            let total = dir_secs
+                .saturating_add(minifat_secs)
+                .saturating_add(data_secs)
+                .saturating_add(n_fat)
+                .saturating_add(n_difat);
             let need_fat = total.div_ceil(PER);
             let need_difat = need_fat.saturating_sub(109).div_ceil(PER - 1);
             if need_fat <= n_fat && need_difat <= n_difat {
@@ -433,7 +452,7 @@ impl Compound {
             n_difat = need_difat.max(n_difat);
         }
         let total = dir_secs + minifat_secs + data_secs + n_fat + n_difat;
-        let mut fat = vec![FREESECT; n_fat * PER];
+        let mut fat = vec![FREESECT; n_fat.saturating_mul(PER)];
         // The FAT's own sectors first, then the DIFAT's, then the chains.
         let fat_first = 0usize;
         let difat_first = n_fat;
@@ -441,9 +460,9 @@ impl Compound {
             set(&mut fat, fat_first + k, FATSECT);
         }
         for k in 0..n_difat {
-            set(&mut fat, difat_first + k, DIFSECT);
+            set(&mut fat, difat_first.wrapping_add(k), DIFSECT);
         }
-        let mut next = n_fat + n_difat;
+        let mut next = n_fat.saturating_add(n_difat);
         let mut alloc_chain = |count: usize, fat: &mut Vec<u32>| -> u32 {
             if count == 0 {
                 return ENDOFCHAIN;
@@ -453,11 +472,11 @@ impl Compound {
                 let v = if k + 1 == count {
                     ENDOFCHAIN
                 } else {
-                    (first + k + 1) as u32
+                    first.wrapping_add(k).wrapping_add(1) as u32
                 };
-                set(fat, first + k, v);
+                set(fat, first.wrapping_add(k), v);
             }
-            next += count;
+            next = next.saturating_add(count);
             first as u32
         };
         let dir_start = alloc_chain(dir_secs, &mut fat);
@@ -470,14 +489,12 @@ impl Compound {
         for (n, s) in big_start {
             set(&mut start, n, s);
         }
-        let mut out = vec![0u8; SSZ * (1 + total)];
-        let sec = |s: usize| SSZ * (1 + s);
+        let mut out = vec![0u8; SSZ.saturating_mul(total.saturating_add(1))];
+        let sec = |s: usize| SSZ.wrapping_mul(s.wrapping_add(1));
         // Header ([MS-CFB] 2.2).
         put(&mut out, 0, &SIGNATURE);
-        let put16 =
-            |o: &mut Vec<u8>, at: usize, v: u16| o[at..at + 2].copy_from_slice(&v.to_le_bytes());
-        let put32 =
-            |o: &mut Vec<u8>, at: usize, v: u32| o[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        let put16 = |o: &mut Vec<u8>, at: usize, v: u16| put(o, at, &v.to_le_bytes());
+        let put32 = |o: &mut Vec<u8>, at: usize, v: u32| put(o, at, &v.to_le_bytes());
         put16(&mut out, 0x18, 0x3e);
         put16(&mut out, 0x1a, 3);
         put16(&mut out, 0x1c, 0xfffe);
@@ -504,33 +521,33 @@ impl Compound {
             } else {
                 FREESECT
             };
-            put32(&mut out, 0x4c + 4 * k, v);
+            put32(&mut out, 0x4c_usize.wrapping_add(k.wrapping_mul(4)), v);
         }
         for d in 0..n_difat {
-            let base = sec(difat_first + d);
+            let base = sec(difat_first.wrapping_add(d));
             for k in 0..PER - 1 {
-                let f = 109 + d * (PER - 1) + k;
+                let f = d.wrapping_mul(PER - 1).wrapping_add(109).wrapping_add(k);
                 let v = if f < n_fat {
                     (fat_first + f) as u32
                 } else {
                     FREESECT
                 };
-                put32(&mut out, base + 4 * k, v);
+                put32(&mut out, base.wrapping_add(k.wrapping_mul(4)), v);
             }
-            let link = if d + 1 < n_difat {
-                (difat_first + d + 1) as u32
+            let link = if d.wrapping_add(1) < n_difat {
+                difat_first.wrapping_add(d).wrapping_add(1) as u32
             } else {
                 ENDOFCHAIN
             };
-            put32(&mut out, base + 4 * (PER - 1), link);
+            put32(&mut out, base.wrapping_add((PER - 1).wrapping_mul(4)), link);
         }
         for (k, v) in fat.iter().enumerate() {
-            put32(&mut out, sec(fat_first) + 4 * k, *v);
+            put32(&mut out, sec(fat_first).wrapping_add(k.wrapping_mul(4)), *v);
         }
         // Mini FAT, padded with free entries.
         if minifat_start != ENDOFCHAIN {
             let base = sec(minifat_start as usize);
-            for k in 0..minifat_secs * PER {
+            for k in 0..minifat_secs.saturating_mul(PER) {
                 put32(
                     &mut out,
                     base + 4 * k,
@@ -563,45 +580,52 @@ impl Compound {
                 (Some(x), Some(y)) => name_cmp(&x.name, &y.name),
                 _ => std::cmp::Ordering::Equal,
             });
-            let ids: Vec<u32> = kids.iter().map(|&c| newidx[c]).collect();
-            let depth = usize::BITS - ids.len().leading_zeros(); // levels of a balanced tree
+            let ids: Vec<u32> = kids
+                .iter()
+                .map(|&c| newidx.get(c).copied().unwrap_or(NOSTREAM))
+                .collect();
+            let depth = usize::BITS.saturating_sub(ids.len().leading_zeros()); // levels of a balanced tree
             let root = build_tree(&ids, 0, depth as usize, &mut links);
             if let Some(l) = links.get_mut(n) {
                 l.2 = root;
             }
         }
         let dir_base = sec(dir_start as usize);
-        for k in order.len()..dir_secs * 4 {
+        for k in order.len()..dir_secs.saturating_mul(4) {
             // Unused entries: empty, siblings and child NOSTREAM ([MS-CFB] 2.6.3).
-            let o = dir_base + 128 * k;
-            put32(&mut out, o + 0x44, NOSTREAM);
-            put32(&mut out, o + 0x48, NOSTREAM);
-            put32(&mut out, o + 0x4c, NOSTREAM);
+            let o = dir_base.wrapping_add(k.wrapping_mul(128));
+            put32(&mut out, o.wrapping_add(0x44), NOSTREAM);
+            put32(&mut out, o.wrapping_add(0x48), NOSTREAM);
+            put32(&mut out, o.wrapping_add(0x4c), NOSTREAM);
         }
         for (n, &i) in order.iter().enumerate() {
             let Some(e) = self.get(i) else { continue };
-            let o = dir_base + 128 * n;
+            let o = dir_base.wrapping_add(n.wrapping_mul(128));
             let name: Vec<u16> = e.name.iter().copied().take(31).collect();
             for (k, c) in name.iter().enumerate() {
-                put16(&mut out, o + 2 * k, *c);
+                put16(&mut out, o.wrapping_add(k.wrapping_mul(2)), *c);
             }
-            put16(&mut out, o + 0x40, (2 * name.len() + 2) as u16);
+            put16(
+                &mut out,
+                o.wrapping_add(0x40),
+                name.len().wrapping_mul(2).wrapping_add(2) as u16,
+            );
             let l = links
                 .get(n)
                 .copied()
                 .unwrap_or((NOSTREAM, NOSTREAM, NOSTREAM, 1));
             put(
                 &mut out,
-                o + 0x42,
+                o.wrapping_add(0x42),
                 &[e.kind as u8, if n == 0 { 1 } else { l.3 }],
             );
             put32(&mut out, o + 0x44, l.0);
             put32(&mut out, o + 0x48, l.1);
             put32(&mut out, o + 0x4c, l.2);
-            put(&mut out, o + 0x50, &e.clsid);
-            put32(&mut out, o + 0x60, e.state_bits);
-            put(&mut out, o + 0x64, &e.ctime.to_le_bytes());
-            put(&mut out, o + 0x6c, &e.mtime.to_le_bytes());
+            put(&mut out, o.wrapping_add(0x50), &e.clsid);
+            put32(&mut out, o.wrapping_add(0x60), e.state_bits);
+            put(&mut out, o.wrapping_add(0x64), &e.ctime.to_le_bytes());
+            put(&mut out, o.wrapping_add(0x6c), &e.mtime.to_le_bytes());
             let (st, size) = match e.kind {
                 Kind::Root => (mini_start, ministream.len() as u64),
                 Kind::Stream => (
@@ -615,8 +639,8 @@ impl Compound {
             } else {
                 st
             };
-            put32(&mut out, o + 0x74, st);
-            put(&mut out, o + 0x78, &size.to_le_bytes());
+            put32(&mut out, o.wrapping_add(0x74), st);
+            put(&mut out, o.wrapping_add(0x78), &size.to_le_bytes());
         }
         out
     }
@@ -636,7 +660,9 @@ fn set(v: &mut [u32], i: usize, x: u32) {
 
 fn put(o: &mut [u8], at: usize, v: &[u8]) {
     if let Some(d) = at.checked_add(v.len()).and_then(|end| o.get_mut(at..end)) {
-        d.copy_from_slice(v);
+        for (a, b) in d.iter_mut().zip(v) {
+            *a = *b;
+        }
     }
 }
 
@@ -647,16 +673,16 @@ fn build_tree(ids: &[u32], level: usize, depth: usize, links: &mut [(u32, u32, u
     if ids.is_empty() {
         return NOSTREAM;
     }
-    let (lo, hi) = ids.split_at(ids.len() >> 1);
+    let (lo, hi) = ids.split_at_checked(ids.len() >> 1).unwrap_or((ids, &[]));
     let Some((&id, hi)) = hi.split_first() else {
         return NOSTREAM;
     };
-    let left = build_tree(lo, level + 1, depth, links);
-    let right = build_tree(hi, level + 1, depth, links);
+    let left = build_tree(lo, level.saturating_add(1), depth, links);
+    let right = build_tree(hi, level.saturating_add(1), depth, links);
     if let Some(l) = links.get_mut(id as usize) {
         l.0 = left;
         l.1 = right;
-        l.3 = if level + 1 == depth && level > 0 {
+        l.3 = if level.saturating_add(1) == depth && level > 0 {
             0
         } else {
             1
