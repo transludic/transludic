@@ -6,11 +6,15 @@
 #[cfg(target_family = "wasm")]
 pub use super::remote::Gl;
 #[cfg(target_family = "wasm")]
-use super::remote::{Framebuffer, Renderbuffer, Texture, UniformLocation};
+use super::remote::{
+    Buffer, Framebuffer, Program, Renderbuffer, Texture, UniformLocation, VertexArray,
+};
 #[cfg(not(target_family = "wasm"))]
 pub use glow::Context as Gl;
 #[cfg(not(target_family = "wasm"))]
-use glow::{Buffer, Framebuffer, HasContext, Renderbuffer, Texture, UniformLocation};
+use glow::{
+    Buffer, Framebuffer, HasContext, Program, Renderbuffer, Texture, UniformLocation, VertexArray,
+};
 use std::collections::HashMap;
 
 /// A share group's textures: guest name -> GL texture and the highest mip level uploaded.
@@ -144,6 +148,13 @@ pub struct Renderer {
     textured: Option<i32>,
     /// The texture bound now.
     bound: Option<Texture>,
+    /// The program, vertex array and vertex buffer every draw uses (`new`).
+    program: Program,
+    vao: VertexArray,
+    vbo: Buffer,
+    /// Whether the core profile (opengl32_core) drew through this GLES context since the GL 1.x
+    /// front last set its bindings (`lend`, `reclaim`).
+    lent: bool,
     /// The color and depth/stencil storage (format, buffer) of the offscreen framebuffer frames
     /// are drawn into (`fbo`), of the window's size times `scale`. Natively frames are read back
     /// from it; in the browser the page copies each finished one to its canvas, so the canvas
@@ -266,6 +277,10 @@ impl Renderer {
                 storage.push((format, attach(&gl, attachment, format, w, h)?));
             }
             gl.viewport(0, 0, w as i32, h as i32);
+            // The initial scissor box is the window (GL 1.1 spec 4.1.2); GLES's is the size of
+            // the surface the context was made with (none here, or the canvas before
+            // resize_canvas), not this framebuffer's (issue 1328).
+            gl.scissor(0, 0, w as i32, h as i32);
             #[cfg(target_family = "wasm")]
             gl.resize_canvas(w, h, scale);
             #[cfg(not(target_family = "wasm"))]
@@ -290,6 +305,10 @@ impl Renderer {
                 last: None,
                 textured: None,
                 bound: None,
+                program,
+                vao,
+                vbo,
+                lent: false,
                 storage,
                 fbo,
                 small: None,
@@ -453,10 +472,11 @@ impl Renderer {
     }
 
     /// Follow a change of the window's size (the program changed resolution): resize what
-    /// is drawn into. The program sets its own viewport.
-    pub fn resize(&mut self, width: u32, height: u32) {
+    /// is drawn into; true if it changed. The program's viewport and scissor box stay as it
+    /// set them (front.rs follow_window_size gives them the new scale).
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
         if (width, height) == (self.width, self.height) || width == 0 || height == 0 {
-            return;
+            return false;
         }
         let scale = scale_for(width, height);
         log::info!(
@@ -476,6 +496,53 @@ impl Renderer {
         #[cfg(target_family = "wasm")]
         self.gl.resize_canvas(w, h, scale);
         (self.width, self.height, self.scale) = (width, height, scale);
+        true
+    }
+
+    /// The core profile (opengl32_core) is made current: it draws through this GLES context
+    /// with its own programs, vertex arrays, buffers, texture units, samplers and framebuffers.
+    pub fn lend(&mut self) {
+        self.lent = true;
+    }
+
+    /// A GL 1.x context is made current: if the core profile drew since `lend`, bind again what
+    /// the front's draws assume (`new`) and forget what the last draw set, so the next one sets
+    /// it all (issue 0874); true if it did. The front sets the state it mirrors itself
+    /// (front.rs apply_gles).
+    pub fn reclaim(&mut self) -> bool {
+        if !std::mem::take(&mut self.lent) {
+            return false;
+        }
+        let gl = &self.gl;
+        unsafe {
+            gl.use_program(Some(self.program));
+            gl.bind_vertex_array(Some(self.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_sampler(0, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+            gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+            gl.read_buffer(glow::COLOR_ATTACHMENT0);
+            // GL 1.1 has neither (the front never sets them): their initial values.
+            gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
+            gl.blend_color(0., 0., 0., 0.);
+            // Capabilities the core profile can enable (opengl32_core GLES_CAPS) that the front
+            // never sets: their initial value, off (GL 1.1 has none of them; Mesa keeps each
+            // per context and starts them FALSE: main/multisample.c _mesa_init_multisample for
+            // the two sample-coverage ones, ctx->RasterDiscard of the zeroed context,
+            // main/enable.c _mesa_set_enable).
+            // Left on, rasterizer discard drops every GL 1.x draw and clear. The core profile
+            // has no glSampleCoverage, so the coverage value is still its initial one.
+            gl.disable(glow::RASTERIZER_DISCARD);
+            gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE);
+            gl.disable(glow::SAMPLE_COVERAGE);
+        }
+        self.last = None;
+        self.textured = None;
+        self.bound = None;
+        true
     }
 
     /// The framebuffer frames are drawn into (the core profile's framebuffer 0).
