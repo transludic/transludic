@@ -40,6 +40,8 @@ pub(crate) mod render;
 mod switch_tests;
 mod texenv;
 pub(crate) mod unpack;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod zsread_tests;
 pub use compat::*;
 pub use front::*;
 pub use imm::*;
