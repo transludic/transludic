@@ -636,8 +636,16 @@ impl Renderer {
 
     /// The core profile (opengl32_core) is made current: it draws through this GLES context
     /// with its own programs, vertex arrays, buffers, texture units, samplers and framebuffers.
+    /// The program's glDrawBuffer(GL_NONE) is per-framebuffer GLES state on `fbo`, which is
+    /// also the core profile's framebuffer 0: put it back to colour attachment 0 (the core
+    /// context's own initial GL_BACK, GL 3.3 core 4.2.1), as `reclaim` sets it again for the
+    /// front.
     pub fn lend(&mut self) {
         self.lent = true;
+        unsafe {
+            self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+            self.gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+        }
     }
 
     /// A GL 1.x context is made current: if the core profile drew since `lend`, bind again what
@@ -721,9 +729,22 @@ impl Renderer {
     /// In the browser: the frame is done, and the page shows it.
     #[cfg(target_family = "wasm")]
     pub fn present(&self) {
+        self.present_with(|fb, w, h| self.gl.present(fb, w, h));
+    }
+
+    /// `present` through `show` (the page's Present op, web/webgl.ts case 48, which leaves the
+    /// shown framebuffer bound for drawing): then the program's draw and read buffers are bound
+    /// again, or the next frame would draw into the front buffer once there is one.
+    pub(super) fn present_with(&self, show: impl FnOnce(Framebuffer, u32, u32)) {
         let k = self.scale;
-        self.gl
-            .present(self.shown(), self.width * k, self.height * k);
+        show(
+            self.shown(),
+            self.width.saturating_mul(k),
+            self.height.saturating_mul(k),
+        );
+        if !self.lent {
+            self.bind_buffers();
+        }
     }
 
     /// Have reads read the frame at the program's size: at a scale above 1, a copy of it
@@ -765,7 +786,13 @@ impl Renderer {
     }
 
     fn done_reading(&self) {
-        self.bind_buffers();
+        if !self.lent {
+            self.bind_buffers();
+        } else if self.scale != 1 {
+            // The core profile's framebuffer 0 is the back buffer: drawing there again (it
+            // binds its own framebuffers afterwards: opengl32_core after_present).
+            unsafe { self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo)) };
+        }
     }
 
     /// The framebuffer of a colour buffer (GL_NONE: the back buffer's, drawn with no colour
@@ -945,8 +972,15 @@ impl Renderer {
 
     /// A rectangle of what is drawn so far, in the program's pixels, as RGBA rows, bottom row
     /// first.
+    ///
+    /// While the core profile has the context, its framebuffer 0: the back buffer, whatever
+    /// the GL 1.x program's glReadBuffer.
     pub fn read_rect(&mut self, x: i32, y: i32, width: i32, height: i32, out: &mut [u8]) {
-        let src = self.framebuffer(self.read);
+        let src = if self.lent {
+            self.fbo
+        } else {
+            self.framebuffer(self.read)
+        };
         self.read_rect_of(src, x, y, width, height, out);
     }
 

@@ -15,6 +15,8 @@ mod contexts;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod copytex_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
+mod drawbuffer_core_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
 mod drawbuffer_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod drawpixels_tests;
