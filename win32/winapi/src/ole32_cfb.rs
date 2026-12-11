@@ -215,7 +215,7 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
     let mut fat = Vec::new();
     for &s in &fat_sects {
         let sec = r.sector(s)?;
-        fat.extend((0..ssz >> 2).map(|i| u32_at(sec, 4 * i).unwrap_or(FREESECT)));
+        fat.extend((0..ssz >> 2).map(|i| u32_at(sec, i.wrapping_mul(4)).unwrap_or(FREESECT)));
     }
     r.fat = fat;
     // The directory.
@@ -451,7 +451,11 @@ impl Compound {
             n_fat = need_fat.max(n_fat);
             n_difat = need_difat.max(n_difat);
         }
-        let total = dir_secs + minifat_secs + data_secs + n_fat + n_difat;
+        let total = dir_secs
+            .saturating_add(minifat_secs)
+            .saturating_add(data_secs)
+            .saturating_add(n_fat)
+            .saturating_add(n_difat);
         let mut fat = vec![FREESECT; n_fat.saturating_mul(PER)];
         // The FAT's own sectors first, then the DIFAT's, then the chains.
         let fat_first = 0usize;
@@ -469,7 +473,7 @@ impl Compound {
             }
             let first = next;
             for k in 0..count {
-                let v = if k + 1 == count {
+                let v = if k.wrapping_add(1) == count {
                     ENDOFCHAIN
                 } else {
                     first.wrapping_add(k).wrapping_add(1) as u32
@@ -550,7 +554,7 @@ impl Compound {
             for k in 0..minifat_secs.saturating_mul(PER) {
                 put32(
                     &mut out,
-                    base + 4 * k,
+                    base.wrapping_add(k.wrapping_mul(4)),
                     minifat.get(k).copied().unwrap_or(FREESECT),
                 );
             }
@@ -619,9 +623,9 @@ impl Compound {
                 o.wrapping_add(0x42),
                 &[e.kind as u8, if n == 0 { 1 } else { l.3 }],
             );
-            put32(&mut out, o + 0x44, l.0);
-            put32(&mut out, o + 0x48, l.1);
-            put32(&mut out, o + 0x4c, l.2);
+            put32(&mut out, o.wrapping_add(0x44), l.0);
+            put32(&mut out, o.wrapping_add(0x48), l.1);
+            put32(&mut out, o.wrapping_add(0x4c), l.2);
             put(&mut out, o.wrapping_add(0x50), &e.clsid);
             put32(&mut out, o.wrapping_add(0x60), e.state_bits);
             put(&mut out, o.wrapping_add(0x64), &e.ctime.to_le_bytes());
