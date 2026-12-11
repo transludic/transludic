@@ -2998,11 +2998,18 @@ pub(super) fn copy_tex_image_2d(
         return list::error(list::GL_INVALID_ENUM);
     }
     let size_ok = |n: i32| (0..=MAX_TEXTURE_SIZE.saturating_add(2)).contains(&n);
+    if !(0..MAX_LEVELS).contains(&level) || !(0..=1).contains(&border) {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    // GL 1.1 spec 3.8.2: "internalformat may not be specified as 1, 2, 3, or 4" (unlike
+    // glTexImage2D). Mesa: main/teximage.c copytexture_error_check, after level and border.
+    if (1..=4).contains(&internal) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
     let Some(base) = Base::of(internal) else {
         return list::error(list::GL_INVALID_VALUE);
     };
-    if !(0..MAX_LEVELS).contains(&level) || !(0..=1).contains(&border) || !size_ok(w) || !size_ok(h)
-    {
+    if !size_ok(w) || !size_ok(h) {
         return list::error(list::GL_INVALID_VALUE);
     }
     if read_none() {
