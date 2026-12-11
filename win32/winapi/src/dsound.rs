@@ -1102,6 +1102,18 @@ fn signal_events(events: Vec<u32>) {
     }
 }
 
+/// A thread's kernel32 wait calls this as it runs its winmm timers (kernel32 event.rs
+/// wait_handles_held), so a buffer with position notifications keeps playing while the
+/// program's only thread waits for them (issue 1341). Nothing yet: the mixing comes with the
+/// dsound side of that fix.
+pub(crate) fn wait_pump(_ctx: &mut Context) {}
+
+/// Milliseconds until a waiting thread should call `wait_pump` again, or None: nothing to mix
+/// for a waiter, and the wait wakes only as it did before (issue 1341). Always None yet.
+pub(crate) fn next_mix_in() -> Option<u32> {
+    None
+}
+
 /// Top the host's output queue up to `target_queue_bytes`.
 ///
 /// Cheap and safe to call as often as you like: with a full queue it does
@@ -3715,6 +3727,10 @@ mod dsound_primary_format_tests;
 #[cfg(test)]
 #[path = "dsound_fix_tests.rs"]
 mod dsound_fix_tests;
+
+#[cfg(test)]
+#[path = "dsound_waitpump_tests.rs"]
+mod dsound_waitpump_tests;
 
 /// Whether `buffer` is a live buffer created with `flags`.
 pub(crate) fn has_caps(buffer: u32, flags: DSBCAPS_FLAGS) -> bool {
