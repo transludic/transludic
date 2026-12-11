@@ -208,11 +208,19 @@ pub fn zs_supported(ty: u32) -> bool {
 pub fn depth_bytes(ty: u32, d: f32) -> Vec<u8> {
     match ty {
         e::UNSIGNED_BYTE => vec![(d * 255.0) as i32 as u8],
-        e::BYTE => vec![(((255.0 * d) as i32).saturating_sub(1) / 2) as i8 as u8],
+        e::BYTE => vec![
+            (((255.0 * d) as i32)
+                .saturating_sub(1)
+                .checked_div(2)
+                .unwrap_or(0)) as i8 as u8,
+        ],
         e::UNSIGNED_SHORT => ((d * 65535.0).round_ties_even() as u16)
             .to_le_bytes()
             .to_vec(),
-        e::SHORT => ((((65535.0 * d) as i32).saturating_sub(1) / 2) as i16)
+        e::SHORT => ((((65535.0 * d) as i32)
+            .saturating_sub(1)
+            .checked_div(2)
+            .unwrap_or(0)) as i16)
             .to_le_bytes()
             .to_vec(),
         e::UNSIGNED_INT => ((f64::from(d) * 4294967295.0) as u32)
