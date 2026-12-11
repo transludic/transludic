@@ -825,6 +825,50 @@ fn lock() -> Lock {
     LockedState::from(&STATE)
 }
 
+/// What the primary buffer's SetFormat refuses: below DSSCL_PRIORITY DSERR_PRIOLEVELNEEDED; an
+/// inconsistent format (bits not whole bytes, no channels, rate or byte rate, a block that isn't
+/// channels x bytes) or an extensible one with more valid bits than bits DSERR_INVALIDPARAM; more
+/// than two channels without WAVE_FORMAT_EXTENSIBLE DSERR_ALLOCATED.
+// Wine: dlls/dsound/primary.c primarybuffer_SetFormat (tests/dsound.c:1297-1546)
+fn check_primary_format(ctx: &Context, buffer: u32, at: u32, fmt: &WAVEFORMATEX) -> Result<(), u32> {
+    const DSERR_ALLOCATED: u32 = make_dserror(10);
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
+    if device::priolevel_of_primary(buffer) == Some(device::DSSCL_NORMAL) {
+        return Err(DSERR_PRIOLEVELNEEDED);
+    }
+    let (ch, bits) = (u32::from(fmt.nChannels), u32::from(fmt.wBitsPerSample));
+    if bits < 8
+        || bits % 8 != 0
+        || ch == 0
+        || fmt.nSamplesPerSec == 0
+        || fmt.nAvgBytesPerSec == 0
+        || Some(u32::from(fmt.nBlockAlign)) != ch.saturating_mul(bits).checked_div(8)
+    {
+        return Err(DSERR_INVALIDPARAM);
+    }
+    if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE {
+        // WAVEFORMATEXTENSIBLE.Samples.wValidBitsPerSample, just after the WAVEFORMATEX.
+        let valid = crate::Ptr::<u16>::new(at.wrapping_add(18))
+            .read(&ctx.memory)
+            .unwrap_or(0);
+        if u32::from(valid) > bits {
+            return Err(DSERR_INVALIDPARAM);
+        }
+    }
+    if ch > 2 && fmt.wFormatTag != WAVE_FORMAT_EXTENSIBLE {
+        return Err(DSERR_ALLOCATED);
+    }
+    Ok(())
+}
+
+/// Whether `obj` is an IDirectSound8 (made by DirectSoundCreate8: its vtable is IDirectSound8's).
+// Wine: dlls/dsound/dsound.c IDirectSoundImpl has_ds8
+fn has_ds8(ctx: &Context, obj: u32) -> bool {
+    let ds8_vtable = unsafe { *std::ptr::addr_of!(crate::dsound8::IDirectSound8::VTABLE) };
+    ds8_vtable != 0
+        && crate::guest::bytes(&ctx.memory, obj, 4).is_some_and(|b| b == ds8_vtable.to_le_bytes())
+}
+
 /// The 3D parameters of `buffer` (a CTRL3D buffer), or None.
 pub(crate) fn get_3d(buffer: u32) -> Option<Params3d> {
     let state = lock();
@@ -1583,7 +1627,7 @@ pub fn ordinal2(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> u32 {
 // dsound_main.c GetDeviceID, get_mmdevice
 #[win32_derive::dllexport]
 pub fn DirectSoundCaptureCreate(ctx: &mut Context, lpGuid: u32, ppDSC: u32, pUnkOuter: u32) -> u32 {
-    capture_create(ctx, lpGuid, ppDSC, pUnkOuter)
+    capture_create(ctx, lpGuid, ppDSC, pUnkOuter, false)
 }
 
 /// DirectSoundCaptureCreate8: as DirectSoundCaptureCreate.
@@ -1595,18 +1639,29 @@ pub fn DirectSoundCaptureCreate8(
     ppDSC8: u32,
     pUnkOuter: u32,
 ) -> u32 {
-    capture_create(ctx, lpGuid, ppDSC8, pUnkOuter)
+    capture_create(ctx, lpGuid, ppDSC8, pUnkOuter, true)
 }
 
-fn capture_create(ctx: &mut Context, lpGuid: u32, pp: u32, pUnkOuter: u32) -> u32 {
+/// `clear_on_aggregation`: DirectSoundCaptureCreate8 sets *pp to NULL when refusing an outer
+/// object; DirectSoundCaptureCreate leaves it as it was (Wine: capture.c, tests/capture.c:745-748).
+fn capture_create(
+    ctx: &mut Context,
+    lpGuid: u32,
+    pp: u32,
+    pUnkOuter: u32,
+    clear_on_aggregation: bool,
+) -> u32 {
     const DSERR_NOAGGREGATION: u32 = 0x8004_0110;
     if pp == 0 {
         return DSERR_INVALIDPARAM;
     }
-    ctx.memory.write::<u32>(pp, 0);
     if pUnkOuter != 0 {
+        if clear_on_aggregation {
+            ctx.memory.write::<u32>(pp, 0);
+        }
         return DSERR_NOAGGREGATION;
     }
+    ctx.memory.write::<u32>(pp, 0);
     crate::faked::faked!(
         "dsound",
         "no capture device: DirectSoundCaptureCreate fails"
@@ -1772,12 +1827,7 @@ pub mod IDirectSound {
             }
             Some("IID_IDirectSound") => {}
             Some("IID_IDirectSound8") => {
-                let ds8_vtable =
-                    unsafe { *std::ptr::addr_of!(crate::dsound8::IDirectSound8::VTABLE) };
-                let has_ds8 = ds8_vtable != 0
-                    && crate::guest::bytes(&ctx.memory, this, 4)
-                        .is_some_and(|b| b == ds8_vtable.to_le_bytes());
-                if !has_ds8 {
+                if !has_ds8(ctx, this) {
                     ctx.memory.write::<u32>(ppv, 0);
                     return E_NOINTERFACE;
                 }
@@ -1842,6 +1892,22 @@ pub mod IDirectSound {
         match check_desc(ctx, &desc) {
             Err(hr) => return hr,
             Ok(()) => {}
+        }
+        // Wine: dlls/dsound/dsound.c DirectSoundDevice_CreateSoundBuffer (from8): through
+        // IDirectSound8, a 3D secondary buffer must be mono and can't have CTRLPAN (issue 1254;
+        // tests/ds3d8.c:635, 643).
+        // (A LOCHARDWARE one is refused first, below, as Wine refuses it before these checks.)
+        if !desc.dwFlags.contains(DSBCAPS_FLAGS::PRIMARYBUFFER)
+            && !desc.dwFlags.contains(DSBCAPS_FLAGS::LOCHARDWARE)
+            && desc.dwFlags.contains(DSBCAPS_FLAGS::CTRL3D)
+            && has_ds8(ctx, this)
+        {
+            let channels = crate::Ptr::<WAVEFORMATEX>::new(desc.lpwfxFormat)
+                .read(&ctx.memory)
+                .map_or(0, |f| f.nChannels);
+            if channels != 1 || desc.dwFlags.contains(DSBCAPS_FLAGS::CTRLPAN) {
+                return DSERR_INVALIDPARAM;
+            }
         }
         // A device has one primary buffer: asked for again, the same one, AddRef'd.
         if desc.dwFlags.contains(DSBCAPS_FLAGS::PRIMARYBUFFER) {
@@ -2870,6 +2936,14 @@ pub mod IDirectSoundBuffer {
         if !buffer.primary {
             return DSERR_INVALIDCALL;
         }
+        drop(state);
+        if let Err(hr) = check_primary_format(ctx, this, pcfxFormat, &fmt) {
+            return hr;
+        }
+        let mut state = lock();
+        let Some(buffer) = state.buffers.get_mut(&this) else {
+            return DSERR_INVALIDPARAM;
+        };
         buffer.format = WaveFormat::from_wave(&fmt);
         DS_OK
     }
@@ -3625,6 +3699,18 @@ mod edge_tests;
 #[cfg(test)]
 #[path = "dsound_device_tests.rs"]
 mod dsound_device_tests;
+
+#[cfg(test)]
+#[path = "dsound_ds8_3d_tests.rs"]
+mod dsound_ds8_3d_tests;
+
+#[cfg(test)]
+#[path = "dsound_mta_tests.rs"]
+mod dsound_mta_tests;
+
+#[cfg(test)]
+#[path = "dsound_primary_format_tests.rs"]
+mod dsound_primary_format_tests;
 
 #[cfg(test)]
 #[path = "dsound_fix_tests.rs"]

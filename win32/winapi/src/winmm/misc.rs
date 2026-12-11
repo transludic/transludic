@@ -17,6 +17,11 @@ pub fn PlaySoundW(
     if stops(pszSound, fdwSound) {
         return true;
     }
+    if fdwSound & SND_ASYNC != 0 {
+        // Issue 1255: Wine answers an asynchronous request TRUE once its thread starts.
+        crate::faked::faked!("winmm", "PlaySoundW: SND_ASYNC sound not played (TRUE)");
+        return true;
+    }
     crate::faked::faked!("winmm", "PlaySoundW: no sound played (FALSE)");
     false
 }
@@ -24,6 +29,13 @@ pub fn PlaySoundW(
 /// SND_PURGE (mmsystem.h 0x40): stop the sounds playing. Microsoft's current docs call it
 /// unsupported; TRUE for it is Wine's behaviour (playsound.c MULTIMEDIA_PlaySound).
 const SND_PURGE: u32 = 0x40;
+
+/// SND_ASYNC (mmsystem.h 0x1): play on another thread and return at once. Wine's
+/// MULTIMEDIA_PlaySound starts proc_PlaySound on a new thread and returns TRUE without waiting to
+/// learn whether the sound opens (a missing sound fails later, on that thread); a synchronous
+/// request returns proc_PlaySound's result (FALSE for a sound it can't open).
+// Wine: dlls/winmm/playsound.c MULTIMEDIA_PlaySound (fdwSound & SND_ASYNC: CreateThread, TRUE)
+const SND_ASYNC: u32 = 0x1;
 
 /// A PlaySound call that only stops sound (no sound named, or SND_PURGE): TRUE, as nothing plays.
 // Wine: dlls/winmm/playsound.c MULTIMEDIA_PlaySound (a NULL sound or SND_PURGE: stop, TRUE)
@@ -78,6 +90,11 @@ pub fn auxGetVolume(_ctx: &mut Context, _uDeviceID: u32, _lpdwVolume: u32) -> u3
 pub fn PlaySoundA(_ctx: &mut Context, pszSound: u32, _hmod: HMODULE, fdwSound: u32) -> bool {
     // As PlaySoundW (issue 0944: it reported success silently).
     if stops(pszSound, fdwSound) {
+        return true;
+    }
+    if fdwSound & SND_ASYNC != 0 {
+        // As PlaySoundW (issue 1255).
+        crate::faked::faked!("winmm", "PlaySoundA: SND_ASYNC sound not played (TRUE)");
         return true;
     }
     crate::faked::faked!("winmm", "PlaySoundA: no sound played (FALSE)");
