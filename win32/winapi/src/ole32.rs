@@ -1244,6 +1244,36 @@ pub fn ReadClassStg(ctx: &mut Context, pstg: u32, pclsid: u32) -> u32 {
     hr
 }
 
+// Wine: dlls/ole32/storage32.c WriteFmtUserTypeStg (the "\1CompObj" stream:
+// ole32_stg/storage.rs; Wine doesn't check the storage, which would fault: E_INVALIDARG here)
+#[win32_derive::dllexport]
+pub fn WriteFmtUserTypeStg(ctx: &mut Context, pstg: u32, cf: u32, lpszUserType: u32) -> u32 {
+    if pstg == 0 {
+        return 0x8007_0057;
+    }
+    crate::ole32_stg::storage::write_fmt_user_type_stg(ctx, pstg, cf, lpszUserType)
+}
+
+// Wine: dlls/ole32/storage32.c ReadFmtUserTypeStg (ole32_stg/storage.rs; a NULL storage
+// E_INVALIDARG here, Wine would fault)
+#[win32_derive::dllexport]
+pub fn ReadFmtUserTypeStg(ctx: &mut Context, pstg: u32, pcf: u32, lplpszUserType: u32) -> u32 {
+    if pstg == 0 {
+        return 0x8007_0057;
+    }
+    crate::ole32_stg::storage::read_fmt_user_type_stg(ctx, pstg, pcf, lplpszUserType)
+}
+
+// Wine: dlls/ole32/storage32.c SetConvertStg (the "\1Ole" stream's convert flag;
+// ole32_stg/storage.rs; a NULL storage E_INVALIDARG here, Wine would fault)
+#[win32_derive::dllexport]
+pub fn SetConvertStg(ctx: &mut Context, pStg: u32, fConvert: bool) -> u32 {
+    if pStg == 0 {
+        return 0x8007_0057;
+    }
+    crate::ole32_stg::storage::set_convert_stg(ctx, pStg, fConvert)
+}
+
 // Wine: dlls/coml2/storage32.c ReadClassStm (NULL arguments E_INVALIDARG; *pclsid = CLSID_NULL,
 // then IStream::Read; a failure is its error, a short read STG_E_READFAULT)
 #[win32_derive::dllexport]

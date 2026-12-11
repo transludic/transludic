@@ -1056,6 +1056,244 @@ pub fn storage_stat(ctx: &mut Context, stg: u32, pstatstg: u32, flag: u32) -> u3
     }
 }
 
+// ---- the CompObj and Ole streams ----
+
+const COMPOBJ: &str = "\u{1}CompObj";
+const OLE: &str = "\u{1}Ole";
+
+/// A string as STREAM_WriteString stores it: its length with the NUL, then the ANSI bytes
+/// (Wine converts with CP_ACP; here a unit above 0xff is '?', faked!); none: length 0.
+fn put_ansi(out: &mut Vec<u8>, s: Option<&[u16]>) {
+    let Some(s) = s else {
+        out.extend_from_slice(&0u32.to_le_bytes());
+        return;
+    };
+    if s.iter().any(|&c| c > 0xff) {
+        crate::faked::faked!(
+            kind: "flag",
+            "ole32",
+            "WriteFmtUserTypeStg: a character outside Latin-1 is stored as '?' (Wine: CP_ACP)"
+        );
+    }
+    let b: Vec<u8> = s
+        .iter()
+        .map(|&c| u8::try_from(c).unwrap_or(b'?'))
+        .chain(std::iter::once(0))
+        .collect();
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(&b);
+}
+
+/// Replace (or create) the stream `name` of one of our storages with `data`. A direct read-only
+/// storage refuses (Wine's IStorage_CreateStream with STGM_WRITE: STG_E_ACCESSDENIED).
+fn put_stream(stg: u32, name: &str, data: Vec<u8>) -> u32 {
+    let name: Vec<u16> = name.encode_utf16().collect();
+    state(|s| {
+        let st = stg_of(s, stg)?;
+        if !transacted(s, st.doc) && access(st.mode) == STGM_READ {
+            return Err(STG_E_ACCESSDENIED);
+        }
+        let d = s.doc(st.doc, st.generation).ok_or(STG_E_REVERTED)?;
+        if let Some(x) = d.cfb.find(st.entry, &name) {
+            d.cfb.remove(st.entry, x);
+        }
+        let mut e = Entry::new(name, Kind::Stream);
+        e.data = data;
+        d.cfb.add(st.entry, e).ok_or(STG_E_REVERTED)?;
+        touch(s, st.doc);
+        Ok(())
+    })
+    .err()
+    .unwrap_or(0)
+}
+
+/// The data of stream `name` of one of our storages (STG_E_FILENOTFOUND when there's none).
+fn get_stream(stg: u32, name: &str) -> Result<Vec<u8>, u32> {
+    let name: Vec<u16> = name.encode_utf16().collect();
+    state(|s| {
+        let st = stg_of(s, stg)?;
+        let d = s.doc(st.doc, st.generation).ok_or(STG_E_REVERTED)?;
+        d.cfb
+            .find(st.entry, &name)
+            .and_then(|i| d.cfb.get(i))
+            .filter(|e| e.kind == Kind::Stream)
+            .map(|e| e.data.clone())
+            .ok_or(STG_E_FILENOTFOUND)
+    })
+}
+
+fn foreign_storage() -> u32 {
+    crate::faked::faked!(
+        kind: "refused",
+        "ole32",
+        "WriteFmtUserTypeStg/ReadFmtUserTypeStg/SetConvertStg on a program's own IStorage: STG_E_INVALIDFUNCTION"
+    );
+    STG_E_INVALIDFUNCTION
+}
+
+// Wine: dlls/ole32/storage32.c WriteFmtUserTypeStg -> STORAGE_WriteCompObj ("\1CompObj",
+// STGM_CREATE: 12 fixed bytes, the storage's CLSID (Stat), the user type, the clipboard format's
+// name (cf 0: none), the ProgID (ProgIDFromCLSID), 16 fixed bytes)
+pub fn write_fmt_user_type_stg(ctx: &mut Context, pstg: u32, cf: u32, user_type: u32) -> u32 {
+    if !is_storage(pstg) {
+        return foreign_storage();
+    }
+    let clsid = state(|s| {
+        let st = stg_of(s, pstg).ok()?;
+        s.docs.get(&st.doc)?.cfb.get(st.entry).map(|e| e.clsid)
+    })
+    .unwrap_or([0; 16]);
+    let user = if user_type != 0 {
+        wstr(ctx, user_type)
+    } else {
+        None
+    };
+    // GetClipboardFormatNameW: a predefined format (below 0xc000) has no name (an empty
+    // string); a registered one's name isn't known here.
+    let clip: Option<Vec<u16>> = if cf == 0 {
+        None
+    } else {
+        if cf >= 0xc000 {
+            crate::faked::faked!(
+                kind: "flag",
+                "ole32",
+                "WriteFmtUserTypeStg: a registered clipboard format's name isn't known (stored empty)"
+            );
+        }
+        Some(Vec::new())
+    };
+    if clsid != [0; 16] {
+        crate::faked::faked!(
+            kind: "flag",
+            "ole32",
+            "WriteFmtUserTypeStg: no ProgIDFromCLSID (the ProgID is stored empty)"
+        );
+    }
+    let mut out = vec![
+        0x01, 0x00, 0xfe, 0xff, 0x03, 0x0a, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+    ];
+    out.extend_from_slice(&clsid);
+    put_ansi(&mut out, user.as_deref());
+    put_ansi(&mut out, clip.as_deref());
+    put_ansi(&mut out, None);
+    out.extend_from_slice(&[0xf4, 0x39, 0xb2, 0x71]);
+    out.extend_from_slice(&[0; 12]);
+    put_stream(pstg, COMPOBJ, out)
+}
+
+// Wine: dlls/ole32/storage32.c ReadFmtUserTypeStg (open "\1CompObj" (its error); 12 bytes and
+// the CLSID (a short read: S_OK, nothing returned; ReadClassStm STG_E_READFAULT), three strings
+// (a short one E_OUTOFMEMORY), 16 bytes; *pcf RegisterClipboardFormatW(the format name),
+// *lplpszUserType the user type in CoTaskMem)
+pub fn read_fmt_user_type_stg(ctx: &mut Context, pstg: u32, pcf: u32, pp_user: u32) -> u32 {
+    if !is_storage(pstg) {
+        return foreign_storage();
+    }
+    let data = match get_stream(pstg, COMPOBJ) {
+        Ok(d) => d,
+        Err(hr) => return hr,
+    };
+    if data.len() < 12 {
+        return 0;
+    }
+    if data.len() < 28 {
+        return super::STG_E_READFAULT;
+    }
+    let mut at = 28usize;
+    let mut strings: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..3 {
+        let Some(len) = data
+            .get(at..at.saturating_add(4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)
+        else {
+            return E_OUTOFMEMORY;
+        };
+        at = at.saturating_add(4);
+        let end = at.saturating_add(len as usize);
+        let Some(s) = data.get(at..end) else {
+            return E_OUTOFMEMORY;
+        };
+        strings.push(s.to_vec());
+        at = end;
+    }
+    if data.len() < at.saturating_add(16) {
+        return 0;
+    }
+    let to_w = |b: &[u8]| -> Vec<u16> {
+        b.iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| u16::from(c))
+            .collect()
+    };
+    if pcf != 0 {
+        // RegisterClipboardFormatW of an empty name is 0; a named format isn't registered here.
+        let name = strings.get(1).map(|b| to_w(b)).unwrap_or_default();
+        if !name.is_empty() {
+            crate::faked::faked!(
+                kind: "flag",
+                "ole32",
+                "ReadFmtUserTypeStg: a named clipboard format isn't registered (*pcf = 0)"
+            );
+        }
+        crate::guest::write_user(&mut ctx.memory, pcf, &0u16.to_le_bytes());
+    }
+    if pp_user != 0 {
+        let user = strings.first().map(|b| to_w(b)).unwrap_or_default();
+        let p = task_wstr(ctx, &user);
+        put32(ctx, pp_user, p);
+    }
+    0
+}
+
+// Wine: dlls/ole32/storage32.c SetConvertStg ("\1Ole" opened READWRITE (an error other than
+// STG_E_FILENOTFOUND is returned); missing: STORAGE_CreateOleStream, 20 bytes {0x02000001,
+// flags, 0, 0, 0}; present: OleStream_Convert (4) in its flags set or cleared)
+pub fn set_convert_stg(_ctx: &mut Context, pstg: u32, convert: bool) -> u32 {
+    if !is_storage(pstg) {
+        return foreign_storage();
+    }
+    const OLESTREAM_CONVERT: u32 = 4;
+    let flags = if convert { OLESTREAM_CONVERT } else { 0 };
+    // OpenStream(READWRITE) on a direct read-only storage: STG_E_INVALIDFLAG.
+    let read_only =
+        state(|s| stg_of(s, pstg).map(|st| !transacted(s, st.doc) && access(st.mode) == STGM_READ));
+    match read_only {
+        Ok(true) => return STG_E_INVALIDFLAG,
+        Err(hr) => return hr,
+        Ok(false) => {}
+    }
+    match get_stream(pstg, OLE) {
+        Err(STG_E_FILENOTFOUND) => {
+            let mut d = Vec::with_capacity(20);
+            for v in [0x0200_0001u32, flags, 0, 0, 0] {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            put_stream(pstg, OLE, d)
+        }
+        Err(hr) => hr,
+        Ok(mut d) => {
+            let old = d
+                .get(4..8)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map_or(0, u32::from_le_bytes);
+            if (old ^ flags) & OLESTREAM_CONVERT == 0 {
+                return 0;
+            }
+            let new = old ^ OLESTREAM_CONVERT;
+            if d.len() < 8 {
+                d.resize(8, 0);
+            }
+            if let Some(b) = d.get_mut(4..8) {
+                for (a, v) in b.iter_mut().zip(new.to_le_bytes()) {
+                    *a = v;
+                }
+            }
+            put_stream(pstg, OLE, d)
+        }
+    }
+}
+
 // ---- tree helpers ----
 
 /// Copy entry `src` of `from` (and everything under it) into storage `dst_parent` of `to` as
@@ -2411,8 +2649,12 @@ pub mod IEnumSTATSTG {
         let mut n = 0u32;
         let mut pos = en.pos;
         while n < celt {
-            let Some(e) = v.get(pos) else { break };
             let p = rgelt.wrapping_add(n.wrapping_mul(72));
+            let Some(e) = v.get(pos) else {
+                // Wine zeroes the STATSTG it found nothing for.
+                crate::guest::write_user(&mut ctx.memory, p, &[0u8; 72]);
+                break;
+            };
             write_statstg(ctx, p, e, None, 0);
             n = n.wrapping_add(1);
             pos = pos.saturating_add(1);

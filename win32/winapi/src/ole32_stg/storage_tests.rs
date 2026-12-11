@@ -713,3 +713,68 @@ fn storage_refused_without_the_opt_in() {
         },
     );
 }
+
+#[test]
+fn fmtusertypestg_and_convert() {
+    in_own_process(
+        concat!(module_path!(), "::fmtusertypestg_and_convert"),
+        || {
+            let mut ctx = setup("fmt");
+            // Wine: storage32.c test_fmtusertypestg: WriteFmtUserTypeStg makes "\1CompObj" (twice:
+            // replaced), and the enumeration's last Next zeroes its STATSTG.
+            let stg = create(&mut ctx, STGM_CREATE | RW_EX);
+            put_w(&mut ctx, BUF + 0x300, "S.O.M.E. U.S.E.R. T.Y.P.E.");
+            for _ in 0..2 {
+                assert_eq!(ole32::WriteFmtUserTypeStg(&mut ctx, stg, 0, BUF + 0x300), 0);
+                assert_eq!(IStorage::EnumElements(&mut ctx, stg, 0, 0, 0, OUT), 0);
+                let en = rd(&ctx, OUT);
+                crate::guest::write_bytes(&mut ctx.memory, STAT, &[0xad; 72]);
+                assert_eq!(IEnumSTATSTG::Next(&mut ctx, en, 1, STAT, COUNT), 0);
+                assert_eq!(
+                    super::wstr(&ctx, rd(&ctx, STAT)).unwrap(),
+                    "\u{1}CompObj".encode_utf16().collect::<Vec<_>>()
+                );
+                crate::guest::write_bytes(&mut ctx.memory, STAT, &[0xad; 72]);
+                assert_eq!(IEnumSTATSTG::Next(&mut ctx, en, 1, STAT, COUNT), S_FALSE);
+                assert_eq!(rd(&ctx, COUNT), 0);
+                assert_eq!(
+                    crate::guest::bytes(&ctx.memory, STAT, 72).unwrap(),
+                    &[0u8; 72]
+                );
+                assert_eq!(IEnumSTATSTG::Release(&mut ctx, en), 0);
+            }
+            // Read back: the user type, no clipboard format.
+            ctx.memory.write::<u32>(OUT, 0xffff_ffff);
+            assert_eq!(ole32::ReadFmtUserTypeStg(&mut ctx, stg, OUT, OUT2), 0);
+            assert_eq!(ctx.memory.read::<u16>(OUT), 0);
+            assert_eq!(
+                super::wstr(&ctx, rd(&ctx, OUT2)).unwrap(),
+                "S.O.M.E. U.S.E.R. T.Y.P.E."
+                    .encode_utf16()
+                    .collect::<Vec<_>>()
+            );
+            // Wine: storage32.c test_convert: "\1Ole" made with the flag, then cleared.
+            assert_eq!(ole32::SetConvertStg(&mut ctx, stg, true), 0);
+            assert_eq!(ole32::SetConvertStg(&mut ctx, stg, true), 0);
+            put_w(&mut ctx, SNAME2, "\u{1}Ole");
+            assert_eq!(
+                IStorage::OpenStream(&mut ctx, stg, SNAME2, 0, RW_EX, 0, OUT),
+                0
+            );
+            let stm = rd(&ctx, OUT);
+            let d = read_all(&mut ctx, stm);
+            assert_eq!(d.len(), 20);
+            assert_eq!(&d[..8], &[1, 0, 0, 2, 4, 0, 0, 0]);
+            assert_eq!(StgStream::Release(&mut ctx, stm), 0);
+            assert_eq!(ole32::SetConvertStg(&mut ctx, stg, false), 0);
+            assert_eq!(
+                IStorage::OpenStream(&mut ctx, stg, SNAME2, 0, RW_EX, 0, OUT),
+                0
+            );
+            let stm = rd(&ctx, OUT);
+            assert_eq!(&read_all(&mut ctx, stm)[4..8], &[0, 0, 0, 0]);
+            assert_eq!(StgStream::Release(&mut ctx, stm), 0);
+            assert_eq!(IStorage::Release(&mut ctx, stg), 0);
+        },
+    );
+}
