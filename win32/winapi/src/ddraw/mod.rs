@@ -29,6 +29,8 @@ mod wine_probe_tests_enum;
 #[cfg(test)]
 mod tests_review_fixes;
 #[cfg(test)]
+mod tests_replaced_teardown;
+#[cfg(test)]
 mod tests_getdc;
 #[cfg(test)]
 mod tests_enum_surfaces;
