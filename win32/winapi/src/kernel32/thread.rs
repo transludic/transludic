@@ -83,6 +83,82 @@ pub fn thread_alive(id: u32) -> bool {
             .contains(&id)
 }
 
+/// Threads that TerminateThread ended from another thread and that haven't stopped yet (their
+/// ids). Threads take turns (gil.rs), so the target isn't running when it's terminated: the
+/// caller does what others can see at once (`terminate_other`), and the target stops for good
+/// at its next resume point (`stop_if_terminated`), running no more of its code.
+static TERMINATED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// TERMINATED's length: none, the common case, costs one load per resume point.
+static TERMINATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// TerminateThread of another thread `handle` (id `tid`), not the first one: it ends now as far
+/// as the other threads can see. Its handle is signalled with `code` (GetExitCodeThread), the
+/// mutexes it owned are abandoned, its messages and APCs go, and a suspended one is let go so
+/// that it reaches `stop_if_terminated`. No code of its own runs: no DLL/TLS detach, no
+/// fiber-local callbacks, no COM teardown, and its stack and TEB stay mapped (MS docs:
+/// TerminateThread doesn't notify DLLs or free the initial stack).
+// provenance: wine-informed server/thread.c DECL_HANDLER(terminate_thread), kill_thread
+pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
+    let was_suspended = match kernel32::lock().objects.get_mut(handle) {
+        Some(Object::Thread(t)) => std::mem::replace(&mut t.suspend, 0) > 0,
+        _ => false,
+    };
+    if was_suspended {
+        SUSPENDED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Before thread_ended signals: a waiting target wakes and finds itself here.
+    TERMINATED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(tid);
+    TERMINATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ENDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(tid);
+    crate::user32::thread_exited(tid);
+    super::apc::drop_thread_apcs(tid);
+    kernel32::thread_ended(handle, tid, code);
+}
+
+/// Tests: whether thread `tid` was terminated and hasn't stopped yet.
+#[cfg(test)]
+pub(super) fn terminated_pending(tid: u32) -> bool {
+    TERMINATED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&tid)
+}
+
+/// The calling thread was terminated by another (`terminate_other`): stop it for good, here.
+/// Called, with the turn held and no lock, where a thread resumes: at the top of each pass of
+/// a wait (gil::wait_until), at a builtin's return (crate::ucsnap), before a new thread's
+/// entry point, and before a thread's own end (which mustn't signal it twice). A thread
+/// preempted inside its own code (a spin hand-over) stops at its next builtin's return.
+pub fn stop_if_terminated() {
+    if TERMINATIONS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(tid) = crate::crash::thread_id() else {
+        return;
+    };
+    {
+        let mut t = TERMINATED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = t.len();
+        t.retain(|&x| x != tid);
+        if t.len() == before {
+            return;
+        }
+    }
+    TERMINATIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    log::info!("thread {tid}: stopped (TerminateThread from another thread)");
+    crate::winmm::thread_exiting(tid);
+    crate::gil::thread_gone();
+    host::exit_thread()
+}
+
 /// Tests: the host fails to start the next threads (as the web does with its worker pool used
 /// up).
 #[cfg(test)]
@@ -159,6 +235,8 @@ impl kernel32::State {
                         || None,
                     );
                 }
+                // Terminated before it ever ran (TerminateThread of a new or suspended thread).
+                stop_if_terminated();
                 proc(ctx);
                 let code = return_value(ctx);
                 end_thread(ctx, code);
@@ -444,6 +522,8 @@ fn return_value(ctx: &Context) -> u32 {
 /// and it hands over its turn for good. Returns only to `create_thread`'s body, which then
 /// returns through gil::thread_body.
 fn end_thread(ctx: &mut Context, code: u32) {
+    // Terminated by another thread already (it was signalled then): just stop.
+    stop_if_terminated();
     // Its fiber-local values' callbacks (Wine: LdrShutdownThread's RtlProcessFlsData).
     super::fls::fls_thread_ended(ctx);
     // Gone: messages posted to it are refused, and those it never read dropped (Wine: the
@@ -474,6 +554,8 @@ fn end_thread(ctx: &mut Context, code: u32) {
 /// ExitThread: end the calling thread here, deep in its stack. The first thread's ends the
 /// process.
 pub fn exit_thread(ctx: &mut Context, code: u32) -> ! {
+    // Terminated by another thread already: its teardown isn't run again.
+    stop_if_terminated();
     if ctx.thread_id == 1 {
         log::warn!("ExitThread({code}) on the first thread: exiting the process");
         crate::crash::report_exit(code);
@@ -724,7 +806,7 @@ pub fn ResumeThread(_ctx: &mut Context, hThread: HANDLE) -> u32 {
 }
 
 /// Threads with a suspend count above 0: none, the common case, costs one load per hand-over.
-static SUSPENDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(super) static SUSPENDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Whether the calling thread is suspended (gil.rs holds it when it takes the turn back).
 pub fn self_suspended() -> bool {
@@ -747,6 +829,12 @@ pub fn self_suspended() -> bool {
 #[win32_derive::dllexport]
 pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
     let (prev, own) = match kernel32::lock().objects.get_mut(hThread) {
+        // An ended thread can't be suspended (Wine: server/thread.c suspend_thread handler,
+        // STATUS_ACCESS_DENIED; Wine's thread.c:609-610).
+        Some(Object::Thread(t)) if t.exit_code.is_some() => {
+            kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
+            return u32::MAX;
+        }
         Some(Object::Thread(t)) => {
             let prev = t.suspend;
             t.suspend += 1;

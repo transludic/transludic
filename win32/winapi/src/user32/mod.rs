@@ -1,5 +1,8 @@
 #[cfg(test)]
 mod accel_tests;
+mod activate;
+#[cfg(test)]
+mod activate_tests;
 mod caret;
 #[cfg(test)]
 mod caret_tests;
