@@ -1,5 +1,5 @@
 //! A surface over the program's memory with a pitch wider than its rows: GDI drawing through its
-//! DC steps rows by that pitch (issue 1330). Ported from Wine's test_user_memory_getdc
+//! DC steps rows by that pitch (issue 1330). Checks from Wine's test_user_memory_getdc
 //! (dlls/ddraw/tests/ddraw7.c:8490-8587; ddraw2.c and ddraw4.c have it too): a 16x16 array
 //! described as a 4x8 surface with a 64-byte pitch, BLACKNESS over the surface and WHITENESS
 //! on its 2x2 middle leave every byte outside the 4x8 rectangle as it was. Wine's DC is
