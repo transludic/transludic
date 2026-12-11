@@ -56,6 +56,7 @@ pub mod dinput7;
 pub mod dinput8;
 mod dllexport;
 pub mod dplayx;
+pub mod dsdmo;
 pub mod dsound;
 pub mod dsound8;
 pub mod dsound_propset;
@@ -270,6 +271,12 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("dsound8", dsound8::IDirectSound3DBuffer::EXPORTS),
     ("dsound8", dsound8::IDirectSound3DListener::EXPORTS),
     ("dsound8", dsound8::IDirectSoundNotify::EXPORTS),
+    // DirectSound's standard effects (dsdmo.rs), the DMOs SetFX makes: under "dsdmo" (a layout
+    // opts in with "dynamic dsdmo"), a DLL name of its own so no program's builtins renumber.
+    ("dsdmo", dsdmo::IMediaObject::EXPORTS),
+    ("dsdmo", dsdmo::IMediaObjectInPlace::EXPORTS),
+    ("dsdmo", dsdmo::IDirectSoundFX::EXPORTS),
+    ("dsdmo", dsdmo::IDirectSoundFXI3DL2Reverb::EXPORTS),
     // The factories, for programs that load d3d9.dll or dinput8.dll by name and look them up
     // (Halo; layouts opt in with "dynamic d3d9", "dynamic dinput8"). A program that imports
     // these DLLs imports the factory too, so its builtins keep their numbering. DirectSoundCreate8
