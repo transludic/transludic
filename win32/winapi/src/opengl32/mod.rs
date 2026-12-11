@@ -27,6 +27,8 @@ mod front;
 mod glcov_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod index_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod texfloat_tests;
 mod imm;
 mod legacy;
 mod lighting;
