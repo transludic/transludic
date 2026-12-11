@@ -3126,6 +3126,7 @@ pub fn glBlendFuncSeparate(_ctx: &mut Context, s: u32, d: u32, sa: u32, da: u32)
     shared::blend_func_separate(s, d, sa, da);
 }
 
+// Mesa: src/mesa/main/blend.c _mesa_BlendColor (the colour is context state)
 #[win32_derive::dllexport]
 pub fn glBlendColor(_ctx: &mut Context, r_: f32, g: f32, b: f32, a: f32) {
     with(|c, r| {
@@ -3134,16 +3135,19 @@ pub fn glBlendColor(_ctx: &mut Context, r_: f32, g: f32, b: f32, a: f32) {
     });
 }
 
+// Mesa: src/mesa/main/stencil.c _mesa_StencilFuncSeparate (per-face context state)
 #[win32_derive::dllexport]
 pub fn glStencilFuncSeparate(_ctx: &mut Context, face: u32, f: u32, re: i32, m: u32) {
     shared::stencil_func_separate(face, f, re, m);
 }
 
+// Mesa: src/mesa/main/stencil.c _mesa_StencilOpSeparate (per-face context state)
 #[win32_derive::dllexport]
 pub fn glStencilOpSeparate(_ctx: &mut Context, face: u32, a: u32, b: u32, d: u32) {
     shared::stencil_op_separate(face, a, b, d);
 }
 
+// Mesa: src/mesa/main/stencil.c _mesa_StencilMaskSeparate (per-face context state)
 #[win32_derive::dllexport]
 pub fn glStencilMaskSeparate(_ctx: &mut Context, face: u32, m: u32) {
     shared::stencil_mask_separate(face, m);
