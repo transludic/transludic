@@ -950,12 +950,14 @@ pub fn wcsftime(ctx: &mut Context, out: u32, max: u32, format: u32, tm: u32) -> 
 }
 
 /// Milliseconds since the process started.
+// Wine: dlls/msvcrt/time.c clock (the time since init_time, which runs when msvcrt loads; issue
+// 0918: not since clock's first call). Here the start is kernel32's init_state, the process's.
 #[win32_derive::dllexport(cdecl)]
 pub fn clock(_ctx: &mut Context) -> i32 {
     static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let now = host::host().time_ns();
-    let start = *START.get_or_init(|| now);
-    ((now - start) / 1_000_000) as i32
+    let start = crate::kernel32::start_ns().unwrap_or_else(|| *START.get_or_init(|| now));
+    now.saturating_sub(start).wrapping_div(1_000_000) as i32
 }
 
 /// _wctime: ctime as UTF-16, in the thread's buffer (26 characters); through ctime, _wctime64 in a

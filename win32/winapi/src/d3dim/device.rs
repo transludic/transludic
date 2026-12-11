@@ -1,0 +1,1935 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// provenance-file: wine-port dlls/ddraw/device.c d3d_device1_*/d3d_device2_*/d3d_device3_* and d3d_device_create (LGPL-2.1-or-later)
+// A port of Wine 12.0-rc1 code (see NOTICE and doc/LICENSING.md):
+// dlls/ddraw/device.c:
+//   Copyright (c) 1998-2004 Lionel Ulmer
+//   Copyright (c) 2002-2005 Christian Costa
+//   Copyright (c) 2006-2009, 2011-2013 Stefan Dösinger
+//   Copyright (c) 2008 Alexander Dorofeyev
+// Distributed under the GNU Lesser General Public License, version 2.1 or (at your
+// option) any later version, as Wine is: LICENSES/LGPL-2.1-or-later.txt.
+
+//! IDirect3DDevice (Direct3D 3: execute buffers) and IDirect3DDevice2 (Direct3D 5:
+//! DrawPrimitive): one device object (Wine: dlls/ddraw/device.c, struct d3d_device), drawn by
+//! the Direct3D 9 device into the GPU copy (bridge.rs) of its ddraw render target.
+
+use super::bridge::{self, Kind};
+use super::*;
+use crate::com::com_methods;
+use crate::ddraw::ddraw::{SurfIface, release_surface, surface_addref, surface_iface, surface_of};
+
+/// D3DVERTEXTYPE's FVFs (Wine: D3DFVF_VERTEX, D3DFVF_LVERTEX, D3DFVF_TLVERTEX).
+pub const FVF_VERTEX: u32 = 0x112;
+pub const FVF_LVERTEX: u32 = 0x1e2;
+pub const FVF_TLVERTEX: u32 = 0x1c4;
+
+/// D3DRENDERSTATE_ numbers the device handles itself.
+const RS_TEXTUREHANDLE: u32 = 1;
+const RS_TEXTUREMAPBLEND: u32 = 21;
+const RS_ZENABLE: u32 = 7;
+const RS_SPECULARENABLE: u32 = 29;
+const RS_COLORKEYENABLE: u32 = 41;
+const RS_BORDERCOLOR: u32 = 43;
+const RS_LIGHTING: u32 = 137;
+const RS_NORMALIZENORMALS: u32 = 143;
+const RS_LOCALVIEWER: u32 = 142;
+const RS_STIPPLEPATTERN00: u32 = 64;
+const RS_STIPPLEPATTERN31: u32 = 95;
+/// D3DSTATE_OVERRIDE_BIAS.
+const OVERRIDE_BIAS: u32 = 256;
+/// D3DTBLEND_MODULATE.
+const TBLEND_MODULATE: u32 = 2;
+/// D3DDP_DONOTLIGHT.
+const DP_DONOTLIGHT: u32 = 0x10;
+/// The d3d9 transform states (WORLDMATRIX(0), VIEW, PROJECTION).
+pub const TS_WORLD: u32 = 256;
+pub const TS_VIEW: u32 = 2;
+pub const TS_PROJECTION: u32 = 3;
+
+fn fvf_of_vertex_type(t: u32) -> Option<u32> {
+    match t {
+        1 => Some(FVF_VERTEX),
+        2 => Some(FVF_LVERTEX),
+        3 => Some(FVF_TLVERTEX),
+        _ => None,
+    }
+}
+
+/// The device behind an interface pointer (id).
+fn dev_of(this: u32) -> Option<u32> {
+    match obj(this)? {
+        Obj::Device(id, _) => Some(id),
+        _ => None,
+    }
+}
+
+fn device(id: u32) -> Option<Device> {
+    lock().devices.get(&id).cloned()
+}
+
+/// Wine's d3d9 transform state for a D3DTRANSFORMSTATETYPE (wined3d_transform_state_from_ddraw).
+fn transform_state(s: u32) -> u32 {
+    match s {
+        1 => TS_WORLD,
+        4..=6 => TS_WORLD.wrapping_add(s.wrapping_sub(3)),
+        s => s,
+    }
+}
+
+pub fn set_transform9(state: u32, m: &[f32; 16]) {
+    crate::d3d9::lock().transforms.insert(state, *m);
+}
+
+fn transform9(state: u32) -> [f32; 16] {
+    crate::d3d9::lock()
+        .transforms
+        .get(&state)
+        .copied()
+        .unwrap_or(IDENTITY)
+}
+
+// provenance: wine-port dlls/ddraw/device.c IDirect3DDevice7_SetLight (LGPL-2.1-or-later)
+/// A light slot of the device (Wine: IDirect3DDevice7_SetLight).
+pub fn set_light(index: u32, l7: &[u32; 26]) {
+    let mut st = crate::d3d9::lock();
+    let on = st.lights.get(&index).is_some_and(|l| l.1);
+    st.lights.insert(index, (*l7, on));
+}
+
+// provenance: wine-port dlls/ddraw/device.c IDirect3DDevice7_LightEnable (LGPL-2.1-or-later)
+/// Wine: IDirect3DDevice7_LightEnable.
+pub fn light_enable(index: u32, on: bool) {
+    let mut st = crate::d3d9::lock();
+    let e = st.lights.entry(index).or_insert(([0; 26], false));
+    e.1 = on;
+}
+
+fn read_matrix(ctx: &Context, at: u32) -> Option<[f32; 16]> {
+    rd_words::<16>(ctx, at).map(|w| w.map(f32::from_bits))
+}
+
+fn write_matrix(ctx: &mut Context, at: u32, m: &[f32; 16]) -> bool {
+    wr_words(ctx, at, &m.map(f32::to_bits))
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device_update_depth_stencil (LGPL-2.1-or-later)
+/// Wine: d3d_device_update_depth_stencil: the Z-buffer attached to the render target (an
+/// explicitly attached one, as GetAttachedSurface(DDSCAPS_ZBUFFER) finds it), or none.
+fn find_depth(target: u32) -> u32 {
+    let Some((s, _)) = surface_of(target) else {
+        return 0;
+    };
+    let s = s.borrow();
+    let z = |x: &crate::ddraw::ddraw::Surface| x.desc.ddsCaps.dwCaps.bits() & DDSCAPS_ZBUFFER != 0;
+    if let Some(e) = s.explicit.iter().find(|e| z(&e.borrow())) {
+        return e.borrow().addr;
+    }
+    match &s.attached {
+        Some(a) if z(&a.borrow()) => a.borrow().addr,
+        _ => 0,
+    }
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device_update_depth_stencil (LGPL-2.1-or-later)
+/// The render target or its depth buffer changed: rebind (Wine: d3d_device_update_depth_stencil;
+/// ZENABLE follows whether there is one at device creation only).
+pub fn target_changed(ctx: &mut Context, addr: u32) {
+    let ids: Vec<u32> = lock()
+        .devices
+        .iter()
+        .filter(|(_, d)| d.target == addr)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        let ds = find_depth(addr);
+        if let Some(d) = lock().devices.get_mut(&id) {
+            d.target_ds = ds;
+        }
+        bind_targets(ctx, id);
+    }
+}
+
+/// Flip moved GPU copies between surfaces: the device's targets are the surfaces' copies now.
+pub fn rebind_targets(ctx: &mut Context) {
+    let applied = lock().applied;
+    if applied != 0 {
+        bind_targets(ctx, applied);
+    }
+}
+
+/// Point the Direct3D 9 device at device `id`'s render target and depth buffer (their GPU
+/// copies, current: Wine's d3d_device_sync_rendertarget), and remember it as applied.
+fn bind_targets(ctx: &mut Context, id: u32) -> Option<(u32, u32)> {
+    let d = device(id)?;
+    let rt = bridge::before_gpu_use(ctx, d.target, Kind::RenderTarget)?;
+    let ds = if d.target_ds != 0 {
+        bridge::before_gpu_use(ctx, d.target_ds, Kind::Depth).map_or(0, |m| m.key)
+    } else {
+        0
+    };
+    {
+        let mut st = crate::d3d9::lock();
+        st.render_targets = [rt.key, 0, 0, 0];
+        st.depth_stencil = ds;
+    }
+    lock().applied = id;
+    Some((rt.key, ds))
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device_sync_surfaces (LGPL-2.1-or-later)
+/// Bind the device's textures (their GPU copies, uploaded if the program wrote them since;
+/// Wine: d3d_device_sync_surfaces) before a draw.
+fn bind_textures(ctx: &mut Context, d: &Device) {
+    for (stage, &addr) in d.textures.iter().enumerate() {
+        // No texture, or (on a hardware device) a surface made without DDSCAPS_TEXTURE: the
+        // stage samples nothing (Wine: such a surface's wined3d texture has no shader-resource
+        // binding; ddraw2.c test_texture_wrong_caps draws the diffuse colour).
+        let usable = addr != 0
+            && (!d.hardware
+                || surface_of(addr).is_some_and(|(s, _)| {
+                    s.borrow().desc.ddsCaps.dwCaps.bits() & DDSCAPS_TEXTURE != 0
+                }));
+        if !usable {
+            crate::d3d6::set_texture(stage as u32, 0);
+            continue;
+        }
+        let Some(m) = bridge::before_gpu_use(ctx, addr, Kind::Texture) else {
+            crate::d3d6::set_texture(stage as u32, 0);
+            continue;
+        };
+        if m.format == crate::d3d9::fmt::P8 {
+            // A palettized texture is looked up through its own palette (the d3d9 device has
+            // one current texture palette).
+            if let Some(p) = surface_of(addr).and_then(|(s, _)| s.borrow().palette.clone()) {
+                let mut e = [[0u8; 4]; 256];
+                for (o, x) in e.iter_mut().zip(p.borrow().entries.iter()) {
+                    *o = [x.peRed, x.peGreen, x.peBlue, 0xff];
+                }
+                crate::d3d9::backend::set_palette(&e);
+            }
+        }
+        crate::d3d6::set_texture(stage as u32, m.key);
+        if stage == 0
+            && crate::d3d9::lock()
+                .render_states
+                .get(RS_COLORKEYENABLE as usize)
+                .copied()
+                .unwrap_or(0)
+                != 0
+            && surface_of(addr).is_some_and(|(s, _)| s.borrow().src_color_key.is_some())
+        {
+            crate::faked::faked!(
+                "d3dim",
+                "COLORKEYENABLE with a color-keyed texture: the keyed texels are drawn (Wine discards them)"
+            );
+        }
+    }
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_DrawPrimitive (LGPL-2.1-or-later)
+/// Wine: d3d_device3_DrawPrimitive's setup_lighting + d3d_device7_DrawPrimitive (and the
+/// indexed one): `verts` of `fvf` in guest memory.
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    ctx: &mut Context,
+    id: u32,
+    prim: u32,
+    fvf: u32,
+    verts: u32,
+    count: u32,
+    indices: Option<(u32, u32)>,
+    flags: u32,
+) -> u32 {
+    if count == 0 || indices.is_some_and(|(_, n)| n == 0) {
+        return D3D_OK;
+    }
+    let Some(d) = device(id) else {
+        return DDERR_INVALIDPARAMS;
+    };
+    let lighting = d.material != 0 && fvf & 0x10 != 0 && flags & DP_DONOTLIGHT == 0;
+    if let Some(r) = crate::d3d9::lock()
+        .render_states
+        .get_mut(RS_LIGHTING as usize)
+    {
+        *r = lighting as u32;
+    }
+    if bind_targets(ctx, id).is_none() {
+        return D3D_OK;
+    }
+    bind_textures(ctx, &d);
+    crate::d3d6::draw(ctx, prim, fvf, verts, count, indices);
+    bridge::after_gpu_write(d.target);
+    D3D_OK
+}
+
+/// Draw `count` vertices of `fvf` at guest address `verts` (execute buffers).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_guest(
+    ctx: &mut Context,
+    id: u32,
+    prim: u32,
+    fvf: u32,
+    verts: u32,
+    count: u32,
+    indices: Option<(u32, u32)>,
+    flags: u32,
+) -> u32 {
+    draw(ctx, id, prim, fvf, verts, count, indices, flags)
+}
+
+/// Draw vertices held on the host (Begin/Vertex/End, execute buffers' processed vertices).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_host(
+    ctx: &mut Context,
+    id: u32,
+    prim: u32,
+    fvf: u32,
+    verts: &[u8],
+    count: u32,
+    indices: Option<&[u16]>,
+    flags: u32,
+) -> u32 {
+    let vlen = verts.len() as u32;
+    let ilen = indices.map_or(0, |i| (i.len() as u32).wrapping_mul(2));
+    let at = heap_alloc(ctx, vlen.saturating_add(ilen).max(4));
+    crate::guest::write_bytes(&mut ctx.memory, at, verts);
+    let idx = indices.map(|i| {
+        let bytes: Vec<u8> = i.iter().flat_map(|x| x.to_le_bytes()).collect();
+        crate::guest::write_bytes(&mut ctx.memory, at.wrapping_add(vlen), &bytes);
+        (at.wrapping_add(vlen), i.len() as u32)
+    });
+    let hr = draw(ctx, id, prim, fvf, at, count, idx, flags);
+    heap_free(ctx, at);
+    hr
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device7_Clear (LGPL-2.1-or-later)
+/// Clear through the device (Wine: d3d_device7_Clear; the viewports' Clear and Clear2 call it):
+/// `count` D3DRECTs at `rects`.
+#[allow(clippy::too_many_arguments)]
+pub fn clear(
+    ctx: &mut Context,
+    id: u32,
+    count: u32,
+    rects: u32,
+    flags: u32,
+    color: u32,
+    z: f32,
+    stencil: u32,
+) -> u32 {
+    let count = if rects == 0 { 0 } else { count };
+    let r: Vec<[i32; 4]> = (0..count)
+        .filter_map(|i| rd_words::<4>(ctx, rects.wrapping_add(16u32.wrapping_mul(i))))
+        .map(|w| w.map(|x| x as i32))
+        .collect();
+    let Some(d) = device(id) else {
+        return DDERR_INVALIDPARAMS;
+    };
+    if bind_targets(ctx, id).is_none() {
+        return D3D_OK;
+    }
+    let mut st = crate::d3d9::lock();
+    let rt = st.render_targets[0];
+    crate::d3d9::backend::clear(ctx, &mut st, &r, flags, color, z, stencil);
+    drop(st);
+    crate::d3d6::mark_gl(rt);
+    bridge::after_gpu_write(d.target);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device_create (LGPL-2.1-or-later)
+/// Wine: d3d_device_create + d3d_device_init.
+fn create(
+    ctx: &mut Context,
+    guid: &[u8; 16],
+    target_this: u32,
+    version: u32,
+    outer: u32,
+) -> Result<u32, u32> {
+    let Some((s, _)) = surface_of(target_this) else {
+        return Err(DDERR_INVALIDPARAMS);
+    };
+    let (addr, caps, palettized, has_palette, w, h) = {
+        let s = s.borrow();
+        let pf = &s.desc.ddpfPixelFormat;
+        (
+            s.addr,
+            s.desc.ddsCaps.dwCaps.bits(),
+            pf.dwFlags & DDPF_PALETTEINDEXED8 != 0,
+            s.palette.is_some(),
+            s.width,
+            s.height,
+        )
+    };
+    if caps & DDSCAPS_3DDEVICE == 0 || caps & DDSCAPS_ZBUFFER != 0 {
+        return Err(DDERR_INVALIDCAPS);
+    }
+    if palettized && !has_palette {
+        return Err(DDERR_NOPALETTEATTACHED);
+    }
+    let hardware = *guid == super::guid("IID_IDirect3DTnLHalDevice")
+        || *guid == super::guid("IID_IDirect3DHALDevice");
+    if hardware && caps & DDSCAPS_VIDEOMEMORY == 0 {
+        return Err(D3DERR_SURFACENOTINVIDMEM);
+    }
+    // A palettized target (with its palette) can't be drawn to: wined3d makes no render
+    // target view of P8, and d3d_device_init passes the failure on (ddraw2.c test_rt_caps).
+    if palettized {
+        return Err(DDERR_INVALIDPIXELFORMAT);
+    }
+    // The interfaces: the id is IDirect3DDevice's.
+    let iface1 = unsafe {
+        new_iface(
+            ctx,
+            &mut *std::ptr::addr_of_mut!(IDirect3DDevice::VTABLE),
+            IDirect3DDevice::EXPORTS,
+        )
+    }
+    .ok_or(DDERR_OUTOFMEMORY)?;
+    let iface2 = if version >= 2 {
+        let p = unsafe {
+            new_iface(
+                ctx,
+                &mut *std::ptr::addr_of_mut!(IDirect3DDevice2::VTABLE),
+                IDirect3DDevice2::EXPORTS,
+            )
+        };
+        match p {
+            Some(p) => p,
+            None => {
+                heap_free(ctx, iface1);
+                return Err(DDERR_OUTOFMEMORY);
+            }
+        }
+    } else {
+        0
+    };
+    let id = iface1;
+    crate::d3d6::ensure_device(ctx, w, h);
+    let ds = find_depth(addr);
+    let d = Device {
+        version,
+        iface1,
+        iface2,
+        refs: 1,
+        outer,
+        target: addr,
+        rt_iface: target_this,
+        target_ds: ds,
+        hardware,
+        legacy_projection: IDENTITY,
+        legacy_clipspace: IDENTITY,
+        ..Default::default()
+    };
+    {
+        let mut st = lock();
+        st.devices.insert(id, d);
+        st.objs.insert(iface1, Obj::Device(id, 1));
+        if iface2 != 0 {
+            st.objs.insert(iface2, Obj::Device(id, 2));
+        }
+    }
+    if version != 1 {
+        surface_addref(target_this);
+    }
+    // A fresh state block (Wine: wined3d_stateblock_create(WINED3D_SBT_PRIMARY)), the viewport
+    // the render target's size (device_reset_viewport_state).
+    {
+        let mut st = crate::d3d9::lock();
+        crate::d3d9::reset_states(&mut st, ds != 0, w, h);
+        st.viewport = [0, 0, w, h, 0f32.to_bits(), 1f32.to_bits()];
+        st.textures.clear();
+        let mut set = |rs: u32, v: u32| {
+            if let Some(r) = st.render_states.get_mut(rs as usize) {
+                *r = v;
+            }
+        };
+        set(RS_ZENABLE, (ds != 0) as u32);
+        if version == 1 {
+            // "Color keying is initially enabled for version 1 devices."
+            set(RS_COLORKEYENABLE, 1);
+        } else if version == 2 {
+            set(RS_SPECULARENABLE, 1);
+        }
+        set(RS_NORMALIZENORMALS, 1);
+    }
+    set_render_state(ctx, id, RS_TEXTUREMAPBLEND, TBLEND_MODULATE);
+    bind_targets(ctx, id);
+    log::info!(
+        "d3dim: Direct3D {} device on {addr:#x} ({w}x{h}, Z {ds:#x}, {})",
+        if version == 1 { 3 } else { 5 },
+        if hardware { "HAL" } else { "emulation" }
+    );
+    Ok(id)
+}
+
+// provenance: wine-port dlls/ddraw/device.c ddraw_surface7_QueryInterface (LGPL-2.1-or-later)
+/// Surface QueryInterface with a device GUID (Wine: ddraw_surface7_QueryInterface): the
+/// surface's version 1 device (made on first use, aggregated by the surface) with a reference.
+pub fn create_v1(ctx: &mut Context, this: u32, guid: &[u8; 16], out: u32) -> u32 {
+    let Some((s, _)) = surface_of(this) else {
+        out_ptr(ctx, out, 0);
+        return E_NOINTERFACE;
+    };
+    let addr = s.borrow().addr;
+    let have = lock().surface_device.get(&addr).copied();
+    let id = match have {
+        Some(id) => id,
+        None => {
+            // The outer unknown is the surface's IDirectDrawSurface.
+            let Some(outer) = surface_iface(ctx, &s, SurfIface::V1) else {
+                out_ptr(ctx, out, 0);
+                return E_NOINTERFACE;
+            };
+            match create(ctx, guid, outer, 1, outer) {
+                Ok(id) => {
+                    lock().surface_device.insert(addr, id);
+                    id
+                }
+                Err(hr) => {
+                    out_ptr(ctx, out, 0);
+                    return hr;
+                }
+            }
+        }
+    };
+    let iface1 = device(id).map_or(0, |d| d.iface1);
+    addref(iface1);
+    out_ptr(ctx, out, iface1);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d2_CreateDevice (LGPL-2.1-or-later)
+/// IDirect3D2::CreateDevice (Wine: d3d2_CreateDevice).
+pub fn create_v2(ctx: &mut Context, guid: &[u8; 16], surface: u32, out: u32) -> u32 {
+    match create(ctx, guid, surface, 2, 0) {
+        Ok(id) => {
+            let p = device(id).map_or(0, |d| d.iface2);
+            out_ptr(ctx, out, p);
+            D3D_OK
+        }
+        Err(hr) => {
+            out_ptr(ctx, out, 0);
+            hr
+        }
+    }
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device (LGPL-2.1-or-later)
+/// Wine: d3d_device{1,2}_AddRef -> IUnknown_AddRef(outer_unknown): the surface's count for a
+/// version 1 device, the device's own otherwise.
+fn addref(this: u32) -> u32 {
+    let Some(id) = dev_of(this) else { return 0 };
+    let Some(d) = device(id) else { return 0 };
+    if d.outer != 0 {
+        return surface_addref(d.outer);
+    }
+    let mut st = lock();
+    let Some(d) = st.devices.get_mut(&id) else {
+        return 0;
+    };
+    d.refs = d.refs.saturating_add(1);
+    d.refs
+}
+
+fn release(ctx: &mut Context, this: u32) -> u32 {
+    let Some(id) = dev_of(this) else { return 0 };
+    let Some(d) = device(id) else { return 0 };
+    if d.outer != 0 {
+        return release_surface(ctx, d.outer);
+    }
+    let left = {
+        let mut st = lock();
+        let Some(d) = st.devices.get_mut(&id) else {
+            return 0;
+        };
+        d.refs = d.refs.saturating_sub(1);
+        d.refs
+    };
+    if left == 0 {
+        destroy(ctx, id);
+    }
+    left
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device_inner_Release (LGPL-2.1-or-later)
+/// Wine: d3d_device_inner_Release at 0: viewports deleted, the render target released (version
+/// 2+), the interfaces freed.
+fn destroy(ctx: &mut Context, id: u32) {
+    let Some(d) = device(id) else { return };
+    for vp in d.viewports.clone() {
+        delete_viewport(ctx, id, vp);
+    }
+    {
+        let mut st = lock();
+        st.devices.remove(&id);
+        st.objs.remove(&d.iface1);
+        st.objs.remove(&d.iface2);
+        st.surface_device.retain(|_, v| *v != id);
+        if st.applied == id {
+            st.applied = 0;
+        }
+    }
+    if d.version != 1 && d.rt_iface != 0 {
+        release_surface(ctx, d.rt_iface);
+    }
+    for p in [d.iface1, d.iface2] {
+        if p != 0 {
+            heap_free(ctx, p);
+        }
+    }
+}
+
+// provenance: wine-port dlls/ddraw/device.c ddraw_surface_cleanup (LGPL-2.1-or-later)
+/// A version 1 device's surface died: the device goes with it (Wine: ddraw_surface_cleanup
+/// releases surface->device1's inner unknown).
+pub fn surface_released(ctx: &mut Context, addr: u32) {
+    let id = lock().surface_device.remove(&addr);
+    if let Some(id) = id {
+        destroy(ctx, id);
+    }
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device_inner_QueryInterface (LGPL-2.1-or-later)
+/// Wine: d3d_device_inner_QueryInterface: IUnknown answers IDirect3DDevice7 (this module has no
+/// IDirect3DDevice7: answered with the version's own interface, logged as faked);
+/// IDirect3DDevice2 for version 2+; IDirect3DDevice.
+fn qi(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
+    let Some(id) = dev_of(this) else {
+        out_ptr(ctx, out, 0);
+        return E_NOINTERFACE;
+    };
+    let Some(d) = device(id) else {
+        out_ptr(ctx, out, 0);
+        return E_NOINTERFACE;
+    };
+    if d.outer != 0 {
+        // Aggregated: the surface's QueryInterface (Wine: IUnknown_QueryInterface(outer)).
+        return crate::ddraw::ddraw::surface_query_interface(ctx, d.outer, riid, out) as u32;
+    }
+    if riid == 0 {
+        out_ptr(ctx, out, 0);
+        return DDERR_INVALIDPARAMS;
+    }
+    let p = match guid_name_at(ctx, riid) {
+        Some("IID_IUnknown") => {
+            crate::faked::faked!(
+                "d3dim",
+                "IDirect3DDevice2::QueryInterface(IID_IUnknown) answers IDirect3DDevice2 (Wine: IDirect3DDevice7)"
+            );
+            d.iface2
+        }
+        Some("IID_IDirect3DDevice2") if d.version >= 2 => d.iface2,
+        Some("IID_IDirect3DDevice") => d.iface1,
+        _ => 0,
+    };
+    if p == 0 {
+        crate::faked::qi_refused(&ctx.memory, "d3dim", "IDirect3DDevice", riid);
+        out_ptr(ctx, out, 0);
+        return E_NOINTERFACE;
+    }
+    addref(p);
+    out_ptr(ctx, out, p);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_GetCaps (LGPL-2.1-or-later)
+/// Wine: d3d_device3_GetCaps: both descriptions by their dwSize (V1, V2 or V3 sizes only).
+fn get_caps(ctx: &mut Context, hw: u32, hel: u32) -> u32 {
+    let Some(hs) = (hw != 0).then(|| rd(ctx, hw)).flatten() else {
+        return DDERR_INVALIDPARAMS;
+    };
+    if !super::caps::desc_size_ok(hs) {
+        return DDERR_INVALIDPARAMS;
+    }
+    let Some(ls) = (hel != 0).then(|| rd(ctx, hel)).flatten() else {
+        return DDERR_INVALIDPARAMS;
+    };
+    if !super::caps::desc_size_ok(ls) {
+        return DDERR_INVALIDPARAMS;
+    }
+    let d = super::caps::device_desc(ctx);
+    // DD_STRUCT_COPY_BYSIZE: dwSize bytes, dwSize kept.
+    let mut copy = |at: u32, size: u32| {
+        let mut x = d;
+        x[0] = size;
+        wr_by_size(ctx, at, &x, size);
+    };
+    copy(hw, hs);
+    copy(hel, ls);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device2_SwapTextureHandles (LGPL-2.1-or-later)
+/// Wine: d3d_device2_SwapTextureHandles: both surfaces need a handle (E_INVALIDARG); the
+/// bound texture handle is set again when it was one of them.
+fn swap_texture_handles(ctx: &mut Context, id: u32, t1: u32, t2: u32) -> u32 {
+    let (Some(a), Some(b)) = (
+        super::texture::surface_of_texture(t1),
+        super::texture::surface_of_texture(t2),
+    ) else {
+        return E_INVALIDARG;
+    };
+    if super::texture::handle_of(a) == 0 || super::texture::handle_of(b) == 0 {
+        return E_INVALIDARG;
+    }
+    let h = get_render_state(id, RS_TEXTUREHANDLE);
+    super::texture::swap_handles(a, b);
+    if h == super::texture::handle_of(a) || h == super::texture::handle_of(b) {
+        return set_render_state(ctx, id, RS_TEXTUREHANDLE, h);
+    }
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_GetStats (LGPL-2.1-or-later)
+/// Wine: d3d_device3_GetStats: zeros (a FIXME stub in Wine too).
+fn get_stats(ctx: &mut Context, stats: u32) -> u32 {
+    if stats == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    crate::faked::faked!(
+        "d3dim",
+        "IDirect3DDevice::GetStats: all counts 0 (a stub in Wine too)"
+    );
+    // D3DSTATS { dwSize, dwTrianglesDrawn, dwLinesDrawn, dwPointsDrawn, dwSpansDrawn,
+    // dwVerticesProcessed }: dwSize kept.
+    wr_words(ctx, stats.wrapping_add(4), &[0; 5]);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_AddViewport (LGPL-2.1-or-later)
+/// Wine: d3d_device3_AddViewport: the viewport takes the device; a reference is added.
+fn add_viewport(id: u32, vp: u32) -> u32 {
+    if !super::viewport::is_viewport(vp) {
+        return DDERR_INVALIDPARAMS;
+    }
+    super::viewport::addref(vp);
+    let mut st = lock();
+    if let Some(d) = st.devices.get_mut(&id) {
+        d.viewports.insert(0, vp);
+    }
+    if let Some(v) = st.viewports.get_mut(&vp) {
+        v.active_device = id;
+    }
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_DeleteViewport (LGPL-2.1-or-later)
+/// Wine: d3d_device3_DeleteViewport.
+fn delete_viewport(ctx: &mut Context, id: u32, vp: u32) -> u32 {
+    if vp == 0 || !super::viewport::is_viewport(vp) {
+        return DDERR_INVALIDPARAMS;
+    }
+    let was_current = {
+        let mut st = lock();
+        if st.viewports.get(&vp).is_none_or(|v| v.active_device != id) {
+            return DDERR_INVALIDPARAMS;
+        }
+        let cur = st
+            .devices
+            .get(&id)
+            .is_some_and(|d| d.current_viewport == vp);
+        if cur {
+            super::viewport::deactivate(&mut st, vp);
+            if let Some(d) = st.devices.get_mut(&id) {
+                d.current_viewport = 0;
+            }
+        }
+        if let Some(v) = st.viewports.get_mut(&vp) {
+            v.active_device = 0;
+        }
+        if let Some(d) = st.devices.get_mut(&id) {
+            d.viewports.retain(|&x| x != vp);
+        }
+        cur
+    };
+    if was_current {
+        super::viewport::release(ctx, vp);
+    }
+    super::viewport::release(ctx, vp);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_NextViewport (LGPL-2.1-or-later)
+/// Wine: d3d_device3_NextViewport: D3DNEXT_NEXT 1, HEAD 2, TAIL 4; no reference added.
+fn next_viewport(ctx: &mut Context, id: u32, vp: u32, out: u32, flags: u32) -> u32 {
+    if vp == 0 {
+        out_ptr(ctx, out, 0);
+        return DDERR_INVALIDPARAMS;
+    }
+    let list = device(id).map(|d| d.viewports).unwrap_or_default();
+    let next = match flags {
+        1 => list
+            .iter()
+            .position(|&v| v == vp)
+            .and_then(|i| list.get(i.saturating_add(1)).copied()),
+        2 => list.first().copied(),
+        4 => list.last().copied(),
+        _ => {
+            out_ptr(ctx, out, 0);
+            return DDERR_INVALIDPARAMS;
+        }
+    };
+    out_ptr(ctx, out, next.unwrap_or(0));
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device (LGPL-2.1-or-later)
+/// Wine: d3d_device{1,2}_GetDirect3D: the DirectDraw object's IDirect3D (1) or IDirect3D2 (2).
+fn get_direct3d(ctx: &mut Context, out: u32, version: u32) -> u32 {
+    if out == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    super::d3d::query(ctx, version, out)
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_SetCurrentViewport (LGPL-2.1-or-later)
+/// Wine: d3d_device3_SetCurrentViewport.
+fn set_current_viewport(ctx: &mut Context, id: u32, vp: u32) -> u32 {
+    if vp == 0 || !super::viewport::is_viewport(vp) {
+        return DDERR_INVALIDPARAMS;
+    }
+    let old = {
+        let st = lock();
+        let Some(d) = st.devices.get(&id) else {
+            return DDERR_INVALIDPARAMS;
+        };
+        if d.current_viewport == vp {
+            return D3D_OK;
+        }
+        if st.viewports.get(&vp).is_none_or(|v| v.active_device != id) {
+            return DDERR_INVALIDPARAMS;
+        }
+        d.current_viewport
+    };
+    super::viewport::addref(vp);
+    if old != 0 {
+        super::viewport::deactivate(&mut lock(), old);
+        super::viewport::release(ctx, old);
+    }
+    let mut st = lock();
+    if let Some(d) = st.devices.get_mut(&id) {
+        d.current_viewport = vp;
+    }
+    super::viewport::activate(&mut st, vp, false);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_GetCurrentViewport (LGPL-2.1-or-later)
+/// Wine: d3d_device3_GetCurrentViewport: a reference added.
+fn get_current_viewport(ctx: &mut Context, id: u32, out: u32) -> u32 {
+    let cur = device(id).map_or(0, |d| d.current_viewport);
+    if cur == 0 {
+        return D3DERR_NOCURRENTVIEWPORT;
+    }
+    super::viewport::addref(cur);
+    out_ptr(ctx, out, cur);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device2_SetRenderTarget (LGPL-2.1-or-later)
+/// Wine: d3d_device2_SetRenderTarget + d3d_device_set_render_target.
+fn set_render_target(ctx: &mut Context, id: u32, target: u32) -> u32 {
+    let Some(d) = device(id) else {
+        return DDERR_INVALIDPARAMS;
+    };
+    let Some((s, _)) = surface_of(target) else {
+        return DDERR_INVALIDPARAMS;
+    };
+    let (addr, caps, bad_palette) = {
+        let s = s.borrow();
+        let pal = s.desc.ddpfPixelFormat.dwFlags & DDPF_PALETTEINDEXED8 != 0 && s.palette.is_none();
+        (s.addr, s.desc.ddsCaps.dwCaps.bits(), pal)
+    };
+    if bad_palette || caps & DDSCAPS_3DDEVICE == 0 {
+        return DDERR_INVALIDCAPS;
+    }
+    let swap_rt = |ctx: &mut Context, target_addr: u32, ds: u32| {
+        surface_addref(target);
+        if d.rt_iface != 0 {
+            release_surface(ctx, d.rt_iface);
+        }
+        if let Some(x) = lock().devices.get_mut(&id) {
+            x.rt_iface = target;
+            x.target = target_addr;
+            x.target_ds = ds;
+        }
+    };
+    if caps & DDSCAPS_ZBUFFER != 0 {
+        // Wine keeps the depth buffer as rt_iface without a reference added, target NULL.
+        if d.rt_iface != 0 {
+            release_surface(ctx, d.rt_iface);
+        }
+        if let Some(x) = lock().devices.get_mut(&id) {
+            x.rt_iface = target;
+            x.target = 0;
+            x.target_ds = 0;
+        }
+        return DDERR_INVALIDPIXELFORMAT;
+    }
+    if d.hardware && caps & DDSCAPS_VIDEOMEMORY == 0 {
+        swap_rt(ctx, 0, 0);
+        return D3D_OK;
+    }
+    if d.rt_iface == target {
+        return D3D_OK;
+    }
+    swap_rt(ctx, addr, find_depth(addr));
+    bind_targets(ctx, id);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device2_GetRenderTarget (LGPL-2.1-or-later)
+/// Wine: d3d_device2_GetRenderTarget: the render target's IDirectDrawSurface, a reference added.
+fn get_render_target(ctx: &mut Context, id: u32, out: u32) -> u32 {
+    if out == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    let rt = device(id).map_or(0, |d| d.rt_iface);
+    let Some((s, _)) = surface_of(rt) else {
+        out_ptr(ctx, out, 0);
+        return DDERR_INVALIDPARAMS;
+    };
+    let Some(p) = surface_iface(ctx, &s, SurfIface::V1) else {
+        return E_NOINTERFACE;
+    };
+    surface_addref(p);
+    out_ptr(ctx, out, p);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_SetRenderState (LGPL-2.1-or-later)
+/// Wine: d3d_device3_SetRenderState (with d3d_device7_SetRenderState for the rest).
+pub fn set_render_state(ctx: &mut Context, id: u32, state: u32, value: u32) -> u32 {
+    let _ = ctx;
+    if state >= OVERRIDE_BIAS {
+        return DDERR_INVALIDPARAMS;
+    }
+    match state {
+        RS_TEXTUREHANDLE => {
+            if value == 0 {
+                if let Some(d) = lock().devices.get_mut(&id) {
+                    d.textures[0] = 0;
+                    d.texture_handle = 0;
+                }
+                crate::d3d9::lock().textures.remove(&0);
+                return D3D_OK;
+            }
+            let Some(addr) = super::texture::by_handle(value) else {
+                return DDERR_INVALIDPARAMS;
+            };
+            if let Some(d) = lock().devices.get_mut(&id) {
+                d.textures[0] = addr;
+                d.texture_handle = value;
+            }
+            D3D_OK
+        }
+        RS_TEXTUREMAPBLEND => {
+            let same = device(id).is_some_and(|d| d.texture_map_blend == value);
+            if same {
+                return D3D_OK;
+            }
+            if let Some(d) = lock().devices.get_mut(&id) {
+                d.legacy_blending = true;
+                d.texture_map_blend = value;
+            }
+            // d3d6's TEXTUREMAPBLEND is Wine's d3d_device3_SetRenderState arm (stage 0's states,
+            // and the MODULATE alpha fixup at each texture change).
+            crate::d3d6::map_blend(value);
+            D3D_OK
+        }
+        RS_LIGHTING | RS_NORMALIZENORMALS | RS_LOCALVIEWER => D3D_OK,
+        RS_BORDERCOLOR => 0x8000_4001, // E_NOTIMPL, as Wine
+        s if (RS_STIPPLEPATTERN00..=RS_STIPPLEPATTERN31).contains(&s) => 0x8000_4001,
+        _ => {
+            crate::d3d6::set_render_state(state, value);
+            D3D_OK
+        }
+    }
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_GetRenderState (LGPL-2.1-or-later)
+/// Wine: d3d_device3_GetRenderState.
+fn get_render_state(id: u32, state: u32) -> u32 {
+    match state {
+        RS_TEXTUREHANDLE => {
+            let addr = device(id).map_or(0, |d| d.textures[0]);
+            if addr == 0 {
+                0
+            } else {
+                super::texture::handle_of(addr)
+            }
+        }
+        RS_TEXTUREMAPBLEND => device(id).map_or(0, |d| d.texture_map_blend),
+        RS_LIGHTING | RS_NORMALIZENORMALS | RS_LOCALVIEWER => 0xffff_ffff,
+        _ => crate::d3d6::render_state(state),
+    }
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_SetLightState (LGPL-2.1-or-later)
+/// D3DLIGHTSTATE_ -> D3DRENDERSTATE_ (Wine: d3d_device3_SetLightState's table).
+fn light_render_state(state: u32) -> Option<u32> {
+    match state {
+        2 => Some(139), // AMBIENT
+        4 => Some(140), // FOGVERTEXMODE
+        5 => Some(36),  // FOGSTART
+        6 => Some(37),  // FOGEND
+        7 => Some(38),  // FOGDENSITY
+        8 => Some(141), // COLORVERTEX
+        _ => None,
+    }
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_SetLightState (LGPL-2.1-or-later)
+/// Wine: d3d_device3_SetLightState.
+fn set_light_state(ctx: &mut Context, id: u32, state: u32, value: u32) -> u32 {
+    if state == 0 || state > 8 {
+        return DDERR_INVALIDPARAMS;
+    }
+    match state {
+        1 => {
+            // MATERIAL: activated now (material_activate copies it).
+            if value != 0 {
+                let Some(m) = super::material::by_handle(value) else {
+                    return DDERR_INVALIDPARAMS;
+                };
+                let mut mat = [0f32; 17];
+                for (o, w) in mat.iter_mut().zip(m.iter().skip(1)) {
+                    *o = f32::from_bits(*w);
+                }
+                crate::d3d9::lock().material = mat;
+            }
+            if let Some(d) = lock().devices.get_mut(&id) {
+                d.material = value;
+            }
+            D3D_OK
+        }
+        3 => match value {
+            D3DCOLOR_MONO | D3DCOLOR_RGB => D3D_OK,
+            _ => DDERR_INVALIDPARAMS,
+        },
+        s => match light_render_state(s) {
+            Some(rs) => set_render_state(ctx, id, rs, value),
+            None => DDERR_INVALIDPARAMS,
+        },
+    }
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_GetLightState (LGPL-2.1-or-later)
+/// Wine: d3d_device3_GetLightState.
+fn get_light_state(ctx: &mut Context, id: u32, state: u32, out: u32) -> u32 {
+    if state == 0 || state > 8 || out == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    let v = match state {
+        1 => device(id).map_or(0, |d| d.material),
+        3 => D3DCOLOR_RGB,
+        s => match light_render_state(s) {
+            Some(rs) => get_render_state(id, rs),
+            None => return DDERR_INVALIDPARAMS,
+        },
+    };
+    out_ptr(ctx, out, v);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_SetTransform (LGPL-2.1-or-later)
+/// Wine: d3d_device3_SetTransform: the projection is kept (legacy_projection) and set with the
+/// viewport's clip-space transform on top.
+fn set_transform(ctx: &mut Context, id: u32, state: u32, matrix: u32) -> u32 {
+    if matrix == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    let Some(m) = read_matrix(ctx, matrix) else {
+        crate::guest::bad_pointer("IDirect3DDevice2::SetTransform", matrix);
+        return DDERR_INVALIDPARAMS;
+    };
+    if state == 3 {
+        let mut st = lock();
+        let Some(d) = st.devices.get_mut(&id) else {
+            return DDERR_INVALIDPARAMS;
+        };
+        let proj = multiply_matrix(&d.legacy_clipspace, &m);
+        d.legacy_projection = m;
+        set_transform9(TS_PROJECTION, &proj);
+        return D3D_OK;
+    }
+    set_transform9(transform_state(state), &m);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_GetTransform (LGPL-2.1-or-later)
+/// Wine: d3d_device3_GetTransform.
+fn get_transform(ctx: &mut Context, id: u32, state: u32, matrix: u32) -> u32 {
+    if matrix == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    let m = if state == 3 {
+        device(id).map_or(IDENTITY, |d| d.legacy_projection)
+    } else {
+        transform9(transform_state(state))
+    };
+    write_matrix(ctx, matrix, &m);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_MultiplyTransform (LGPL-2.1-or-later)
+/// Wine: d3d_device3_MultiplyTransform (and wined3d_stateblock_multiply_transform: the matrix
+/// times the current one).
+fn multiply_transform(ctx: &mut Context, id: u32, state: u32, matrix: u32) -> u32 {
+    let Some(m) = read_matrix(ctx, matrix) else {
+        crate::guest::bad_pointer("IDirect3DDevice2::MultiplyTransform", matrix);
+        return DDERR_INVALIDPARAMS;
+    };
+    if state == 3 {
+        let mut st = lock();
+        let Some(d) = st.devices.get_mut(&id) else {
+            return DDERR_INVALIDPARAMS;
+        };
+        let tmp = multiply_matrix(&d.legacy_projection, &m);
+        let proj = multiply_matrix(&d.legacy_clipspace, &tmp);
+        d.legacy_projection = tmp;
+        set_transform9(TS_PROJECTION, &proj);
+        return D3D_OK;
+    }
+    let s = transform_state(state);
+    // wined3d: multiply_matrix(&new, mat, &old) -> mat x old in D3D terms.
+    let new = multiply_matrix(&transform9(s), &m);
+    set_transform9(s, &new);
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device7_BeginScene (LGPL-2.1-or-later)
+/// Wine: d3d_device7_BeginScene / EndScene.
+fn begin_scene(id: u32) -> u32 {
+    let mut st = lock();
+    let Some(d) = st.devices.get_mut(&id) else {
+        return DDERR_INVALIDPARAMS;
+    };
+    if d.in_scene {
+        return D3DERR_SCENE_IN_SCENE;
+    }
+    d.in_scene = true;
+    D3D_OK
+}
+
+fn end_scene(id: u32) -> u32 {
+    let mut st = lock();
+    let Some(d) = st.devices.get_mut(&id) else {
+        return DDERR_INVALIDPARAMS;
+    };
+    if !d.in_scene {
+        return D3DERR_SCENE_NOT_IN_SCENE;
+    }
+    d.in_scene = false;
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device7_GetClipStatus (LGPL-2.1-or-later)
+/// Wine: d3d_device7_GetClipStatus: the viewport as the 2D extents, flags EXTENTS2 (a stub in
+/// Wine; SetClipStatus too: kept but not used).
+fn get_clip_status(ctx: &mut Context, out: u32) -> u32 {
+    if out == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    let vp = crate::d3d9::lock().viewport;
+    let f = |v: u32| (v as f32).to_bits();
+    wr_words(
+        ctx,
+        out,
+        &[
+            2,
+            0,
+            f(vp[0]),
+            f(vp[0].wrapping_add(vp[2])),
+            f(vp[1]),
+            f(vp[1].wrapping_add(vp[3])),
+            0f32.to_bits(),
+            0f32.to_bits(),
+        ],
+    );
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device2_Begin (LGPL-2.1-or-later)
+/// Wine: d3d_device2_Begin -> d3d_device3_Begin.
+fn begin(id: u32, prim: u32, vertex_type: u32, flags: u32) -> u32 {
+    let Some(fvf) = fvf_of_vertex_type(vertex_type) else {
+        return DDERR_INVALIDPARAMS;
+    };
+    let (_, stride) = crate::d3d9::backend::fvf_elements(fvf);
+    if let Some(d) = lock().devices.get_mut(&id) {
+        d.begin = Some(Begin {
+            prim,
+            vertex_type,
+            fvf,
+            stride,
+            flags,
+            ..Default::default()
+        });
+    }
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_Vertex (LGPL-2.1-or-later)
+/// Wine: d3d_device3_Vertex: one vertex of the open primitive copied.
+fn vertex(ctx: &mut Context, id: u32, v: u32) -> u32 {
+    if v == 0 {
+        return DDERR_INVALIDPARAMS;
+    }
+    let stride = device(id).and_then(|d| d.begin).map_or(0, |b| b.stride);
+    let Some(bytes) = crate::guest::bytes(&ctx.memory, v, stride as usize).map(|b| b.to_vec())
+    else {
+        crate::guest::bad_pointer("IDirect3DDevice2::Vertex", v);
+        return DDERR_INVALIDPARAMS;
+    };
+    if let Some(b) = lock().devices.get_mut(&id).and_then(|d| d.begin.as_mut()) {
+        b.vertices.extend_from_slice(&bytes);
+    }
+    D3D_OK
+}
+
+// provenance: wine-port dlls/ddraw/device.c d3d_device3_End (LGPL-2.1-or-later)
+/// Wine: d3d_device3_End: DrawPrimitive of what Vertex gave (the open primitive stays as in
+/// Wine, its vertices dropped at the next Begin).
+fn end(ctx: &mut Context, id: u32) -> u32 {
+    let Some(b) = device(id).and_then(|d| d.begin) else {
+        return D3D_OK;
+    };
+    let count = if b.stride == 0 {
+        0
+    } else {
+        (b.vertices.len() as u32).checked_div(b.stride).unwrap_or(0)
+    };
+    draw_host(ctx, id, b.prim, b.fvf, &b.vertices, count, None, b.flags)
+}
+
+/// IDirect3DDevice2 (Direct3D 5): 33 methods.
+pub mod IDirect3DDevice2 {
+    use super::*;
+
+    com_methods!(
+        "IDirect3DDevice2",
+        [
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "GetCaps",
+            "SwapTextureHandles",
+            "GetStats",
+            "AddViewport",
+            "DeleteViewport",
+            "NextViewport",
+            "EnumTextureFormats",
+            "BeginScene",
+            "EndScene",
+            "GetDirect3D",
+            "SetCurrentViewport",
+            "GetCurrentViewport",
+            "SetRenderTarget",
+            "GetRenderTarget",
+            "Begin",
+            "BeginIndexed",
+            "Vertex",
+            "Index",
+            "End",
+            "GetRenderState",
+            "SetRenderState",
+            "GetLightState",
+            "SetLightState",
+            "SetTransform",
+            "GetTransform",
+            "MultiplyTransform",
+            "DrawPrimitive",
+            "DrawIndexedPrimitive",
+            "SetClipStatus",
+            "GetClipStatus",
+        ]
+    );
+
+    pub static mut VTABLE: u32 = 0;
+
+    fn id(this: u32) -> u32 {
+        dev_of(this).unwrap_or(0)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_QueryInterface.
+    #[win32_derive::dllexport]
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        note("IDirect3DDevice2::QueryInterface");
+        qi(ctx, this, riid, ppvObject)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_AddRef.
+    #[win32_derive::dllexport]
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
+        note("IDirect3DDevice2::AddRef");
+        addref(this)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_Release.
+    #[win32_derive::dllexport]
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        note("IDirect3DDevice2::Release");
+        release(ctx, this)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetCaps.
+    #[win32_derive::dllexport]
+    pub fn GetCaps(ctx: &mut Context, _this: u32, hw: u32, hel: u32) -> u32 {
+        note("IDirect3DDevice2::GetCaps");
+        get_caps(ctx, hw, hel)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_SwapTextureHandles.
+    #[win32_derive::dllexport]
+    pub fn SwapTextureHandles(ctx: &mut Context, this: u32, t1: u32, t2: u32) -> u32 {
+        note("IDirect3DDevice2::SwapTextureHandles");
+        swap_texture_handles(ctx, id(this), t1, t2)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetStats.
+    #[win32_derive::dllexport]
+    pub fn GetStats(ctx: &mut Context, _this: u32, stats: u32) -> u32 {
+        note("IDirect3DDevice2::GetStats");
+        get_stats(ctx, stats)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_AddViewport.
+    #[win32_derive::dllexport]
+    pub fn AddViewport(_ctx: &mut Context, this: u32, viewport: u32) -> u32 {
+        note("IDirect3DDevice2::AddViewport");
+        add_viewport(id(this), viewport)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_DeleteViewport.
+    #[win32_derive::dllexport]
+    pub fn DeleteViewport(ctx: &mut Context, this: u32, viewport: u32) -> u32 {
+        note("IDirect3DDevice2::DeleteViewport");
+        delete_viewport(ctx, id(this), viewport)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_NextViewport.
+    #[win32_derive::dllexport]
+    pub fn NextViewport(ctx: &mut Context, this: u32, viewport: u32, next: u32, flags: u32) -> u32 {
+        note("IDirect3DDevice2::NextViewport");
+        next_viewport(ctx, id(this), viewport, next, flags)
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device2_EnumTextureFormats (LGPL-2.1-or-later)
+    /// Wine: d3d_device2_EnumTextureFormats.
+    #[win32_derive::dllexport]
+    pub fn EnumTextureFormats(ctx: &mut Context, _this: u32, cb: u32, context: u32) -> u32 {
+        note("IDirect3DDevice2::EnumTextureFormats");
+        super::caps::enum_texture_formats(ctx, cb, context)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_BeginScene.
+    #[win32_derive::dllexport]
+    pub fn BeginScene(_ctx: &mut Context, this: u32) -> u32 {
+        note("IDirect3DDevice2::BeginScene");
+        begin_scene(id(this))
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_EndScene.
+    #[win32_derive::dllexport]
+    pub fn EndScene(_ctx: &mut Context, this: u32) -> u32 {
+        note("IDirect3DDevice2::EndScene");
+        end_scene(id(this))
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetDirect3D.
+    #[win32_derive::dllexport]
+    pub fn GetDirect3D(ctx: &mut Context, _this: u32, d3d: u32) -> u32 {
+        note("IDirect3DDevice2::GetDirect3D");
+        get_direct3d(ctx, d3d, 2)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_SetCurrentViewport.
+    #[win32_derive::dllexport]
+    pub fn SetCurrentViewport(ctx: &mut Context, this: u32, viewport: u32) -> u32 {
+        note("IDirect3DDevice2::SetCurrentViewport");
+        set_current_viewport(ctx, id(this), viewport)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetCurrentViewport.
+    #[win32_derive::dllexport]
+    pub fn GetCurrentViewport(ctx: &mut Context, this: u32, viewport: u32) -> u32 {
+        note("IDirect3DDevice2::GetCurrentViewport");
+        get_current_viewport(ctx, id(this), viewport)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_SetRenderTarget.
+    #[win32_derive::dllexport]
+    pub fn SetRenderTarget(ctx: &mut Context, this: u32, surface: u32, _flags: u32) -> u32 {
+        note("IDirect3DDevice2::SetRenderTarget");
+        set_render_target(ctx, id(this), surface)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetRenderTarget.
+    #[win32_derive::dllexport]
+    pub fn GetRenderTarget(ctx: &mut Context, this: u32, surface: u32) -> u32 {
+        note("IDirect3DDevice2::GetRenderTarget");
+        get_render_target(ctx, id(this), surface)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_Begin.
+    #[win32_derive::dllexport]
+    pub fn Begin(_ctx: &mut Context, this: u32, prim: u32, vertex_type: u32, flags: u32) -> u32 {
+        note("IDirect3DDevice2::Begin");
+        begin(id(this), prim, vertex_type, flags)
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device3_BeginIndexed (LGPL-2.1-or-later)
+    /// Wine: d3d_device3_BeginIndexed: a FIXME stub answering D3D_OK (after checking the vertex
+    /// type).
+    #[win32_derive::dllexport]
+    pub fn BeginIndexed(
+        _ctx: &mut Context,
+        this: u32,
+        _prim: u32,
+        vertex_type: u32,
+        _vertices: u32,
+        _count: u32,
+        _flags: u32,
+    ) -> u32 {
+        note("IDirect3DDevice2::BeginIndexed");
+        let _ = id(this);
+        if fvf_of_vertex_type(vertex_type).is_none() {
+            return DDERR_INVALIDPARAMS;
+        }
+        crate::faked::faked!(
+            "d3dim",
+            "IDirect3DDevice2::BeginIndexed: nothing is drawn (a stub in Wine too)"
+        );
+        D3D_OK
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_Vertex.
+    #[win32_derive::dllexport]
+    pub fn Vertex(ctx: &mut Context, this: u32, vertex: u32) -> u32 {
+        note("IDirect3DDevice2::Vertex");
+        super::vertex(ctx, id(this), vertex)
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device3_Index (LGPL-2.1-or-later)
+    /// Wine: d3d_device3_Index: a FIXME stub answering D3D_OK.
+    #[win32_derive::dllexport]
+    pub fn Index(_ctx: &mut Context, this: u32, _index: u32) -> u32 {
+        note("IDirect3DDevice2::Index");
+        let _ = id(this);
+        crate::faked::faked!(
+            "d3dim",
+            "IDirect3DDevice2::Index: ignored (a stub in Wine too)"
+        );
+        D3D_OK
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_End.
+    #[win32_derive::dllexport]
+    pub fn End(ctx: &mut Context, this: u32, _flags: u32) -> u32 {
+        note("IDirect3DDevice2::End");
+        end(ctx, id(this))
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device2_GetRenderState (LGPL-2.1-or-later)
+    /// Wine: d3d_device2_GetRenderState -> d3d_device3_GetRenderState.
+    #[win32_derive::dllexport]
+    pub fn GetRenderState(ctx: &mut Context, this: u32, state: u32, value: u32) -> u32 {
+        note("IDirect3DDevice2::GetRenderState");
+        if value == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let v = get_render_state(id(this), state);
+        out_ptr(ctx, value, v);
+        D3D_OK
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_SetRenderState.
+    #[win32_derive::dllexport]
+    pub fn SetRenderState(ctx: &mut Context, this: u32, state: u32, value: u32) -> u32 {
+        note("IDirect3DDevice2::SetRenderState");
+        set_render_state(ctx, id(this), state, value)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetLightState.
+    #[win32_derive::dllexport]
+    pub fn GetLightState(ctx: &mut Context, this: u32, state: u32, value: u32) -> u32 {
+        note("IDirect3DDevice2::GetLightState");
+        get_light_state(ctx, id(this), state, value)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_SetLightState.
+    #[win32_derive::dllexport]
+    pub fn SetLightState(ctx: &mut Context, this: u32, state: u32, value: u32) -> u32 {
+        note("IDirect3DDevice2::SetLightState");
+        set_light_state(ctx, id(this), state, value)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_SetTransform.
+    #[win32_derive::dllexport]
+    pub fn SetTransform(ctx: &mut Context, this: u32, state: u32, matrix: u32) -> u32 {
+        note("IDirect3DDevice2::SetTransform");
+        set_transform(ctx, id(this), state, matrix)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetTransform.
+    #[win32_derive::dllexport]
+    pub fn GetTransform(ctx: &mut Context, this: u32, state: u32, matrix: u32) -> u32 {
+        note("IDirect3DDevice2::GetTransform");
+        get_transform(ctx, id(this), state, matrix)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_MultiplyTransform.
+    #[win32_derive::dllexport]
+    pub fn MultiplyTransform(ctx: &mut Context, this: u32, state: u32, matrix: u32) -> u32 {
+        note("IDirect3DDevice2::MultiplyTransform");
+        multiply_transform(ctx, id(this), state, matrix)
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device2_DrawPrimitive (LGPL-2.1-or-later)
+    /// Wine: d3d_device2_DrawPrimitive.
+    #[win32_derive::dllexport]
+    pub fn DrawPrimitive(
+        ctx: &mut Context,
+        this: u32,
+        prim: u32,
+        vertex_type: u32,
+        vertices: u32,
+        count: u32,
+        flags: u32,
+    ) -> u32 {
+        note("IDirect3DDevice2::DrawPrimitive");
+        let Some(fvf) = fvf_of_vertex_type(vertex_type) else {
+            return DDERR_INVALIDPARAMS;
+        };
+        draw(ctx, id(this), prim, fvf, vertices, count, None, flags)
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device2_DrawIndexedPrimitive (LGPL-2.1-or-later)
+    /// Wine: d3d_device2_DrawIndexedPrimitive.
+    #[win32_derive::dllexport]
+    pub fn DrawIndexedPrimitive(
+        ctx: &mut Context,
+        this: u32,
+        prim: u32,
+        vertex_type: u32,
+        vertices: u32,
+        vertex_count: u32,
+        indices: u32,
+        index_count: u32,
+        flags: u32,
+    ) -> u32 {
+        note("IDirect3DDevice2::DrawIndexedPrimitive");
+        let Some(fvf) = fvf_of_vertex_type(vertex_type) else {
+            return DDERR_INVALIDPARAMS;
+        };
+        if vertex_count == 0 {
+            return D3D_OK;
+        }
+        draw(
+            ctx,
+            id(this),
+            prim,
+            fvf,
+            vertices,
+            vertex_count,
+            Some((indices, index_count)),
+            flags,
+        )
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device7_SetClipStatus (LGPL-2.1-or-later)
+    /// Wine: d3d_device7_SetClipStatus: a FIXME stub answering D3D_OK.
+    #[win32_derive::dllexport]
+    pub fn SetClipStatus(_ctx: &mut Context, this: u32, _status: u32) -> u32 {
+        note("IDirect3DDevice2::SetClipStatus");
+        let _ = id(this);
+        crate::faked::faked!(
+            "d3dim",
+            "IDirect3DDevice2::SetClipStatus: ignored (a stub in Wine too)"
+        );
+        D3D_OK
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device2_GetClipStatus.
+    #[win32_derive::dllexport]
+    pub fn GetClipStatus(ctx: &mut Context, _this: u32, status: u32) -> u32 {
+        note("IDirect3DDevice2::GetClipStatus");
+        get_clip_status(ctx, status)
+    }
+}
+
+/// IDirect3DDevice (Direct3D 3): 22 methods.
+pub mod IDirect3DDevice {
+    use super::*;
+
+    com_methods!(
+        "IDirect3DDevice",
+        [
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "Initialize",
+            "GetCaps",
+            "SwapTextureHandles",
+            "CreateExecuteBuffer",
+            "GetStats",
+            "Execute",
+            "AddViewport",
+            "DeleteViewport",
+            "NextViewport",
+            "Pick",
+            "GetPickRecords",
+            "EnumTextureFormats",
+            "CreateMatrix",
+            "SetMatrix",
+            "GetMatrix",
+            "DeleteMatrix",
+            "BeginScene",
+            "EndScene",
+            "GetDirect3D",
+        ]
+    );
+
+    pub static mut VTABLE: u32 = 0;
+
+    fn id(this: u32) -> u32 {
+        dev_of(this).unwrap_or(0)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device1_QueryInterface.
+    #[win32_derive::dllexport]
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
+        note("IDirect3DDevice::QueryInterface");
+        qi(ctx, this, riid, ppvObject)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device1_AddRef.
+    #[win32_derive::dllexport]
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
+        note("IDirect3DDevice::AddRef");
+        addref(this)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device1_Release.
+    #[win32_derive::dllexport]
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        note("IDirect3DDevice::Release");
+        release(ctx, this)
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device1_Initialize (LGPL-2.1-or-later)
+    /// Wine: d3d_device1_Initialize: a no-op answering D3D_OK.
+    #[win32_derive::dllexport]
+    pub fn Initialize(_ctx: &mut Context, this: u32, _d3d: u32, _guid: u32, _desc: u32) -> u32 {
+        note("IDirect3DDevice::Initialize");
+        let _ = id(this);
+        D3D_OK
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device1_GetCaps.
+    #[win32_derive::dllexport]
+    pub fn GetCaps(ctx: &mut Context, _this: u32, hw: u32, hel: u32) -> u32 {
+        note("IDirect3DDevice::GetCaps");
+        get_caps(ctx, hw, hel)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device1_SwapTextureHandles.
+    #[win32_derive::dllexport]
+    pub fn SwapTextureHandles(ctx: &mut Context, this: u32, t1: u32, t2: u32) -> u32 {
+        note("IDirect3DDevice::SwapTextureHandles");
+        swap_texture_handles(ctx, id(this), t1, t2)
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device1_CreateExecuteBuffer (LGPL-2.1-or-later)
+    /// Wine: d3d_device1_CreateExecuteBuffer.
+    #[win32_derive::dllexport]
+    pub fn CreateExecuteBuffer(
+        ctx: &mut Context,
+        this: u32,
+        desc: u32,
+        buffer: u32,
+        outer: u32,
+    ) -> u32 {
+        note("IDirect3DDevice::CreateExecuteBuffer");
+        if outer != 0 {
+            return CLASS_E_NOAGGREGATION;
+        }
+        match super::execbuf::create(ctx, id(this), desc) {
+            Ok(b) => {
+                out_ptr(ctx, buffer, b);
+                D3D_OK
+            }
+            Err(hr) => hr,
+        }
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device1_GetStats.
+    #[win32_derive::dllexport]
+    pub fn GetStats(ctx: &mut Context, _this: u32, stats: u32) -> u32 {
+        note("IDirect3DDevice::GetStats");
+        get_stats(ctx, stats)
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device1_Execute (LGPL-2.1-or-later)
+    /// Wine: d3d_device1_Execute: the viewport made current, then the buffer executed.
+    #[win32_derive::dllexport]
+    pub fn Execute(ctx: &mut Context, this: u32, buffer: u32, viewport: u32, _flags: u32) -> u32 {
+        note("IDirect3DDevice::Execute");
+        if !super::execbuf::is_buffer(buffer) {
+            return DDERR_INVALIDPARAMS;
+        }
+        let hr = set_current_viewport(ctx, id(this), viewport);
+        if hr != D3D_OK {
+            return hr;
+        }
+        super::execbuf::execute(ctx, buffer, id(this))
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device1_AddViewport.
+    #[win32_derive::dllexport]
+    pub fn AddViewport(_ctx: &mut Context, this: u32, viewport: u32) -> u32 {
+        note("IDirect3DDevice::AddViewport");
+        add_viewport(id(this), viewport)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device1_DeleteViewport.
+    #[win32_derive::dllexport]
+    pub fn DeleteViewport(ctx: &mut Context, this: u32, viewport: u32) -> u32 {
+        note("IDirect3DDevice::DeleteViewport");
+        delete_viewport(ctx, id(this), viewport)
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device1_NextViewport.
+    #[win32_derive::dllexport]
+    pub fn NextViewport(ctx: &mut Context, this: u32, viewport: u32, next: u32, flags: u32) -> u32 {
+        note("IDirect3DDevice::NextViewport");
+        next_viewport(ctx, id(this), viewport, next, flags)
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device1_Pick (LGPL-2.1-or-later)
+    /// Wine: d3d_device1_Pick: a FIXME stub answering D3D_OK.
+    #[win32_derive::dllexport]
+    pub fn Pick(
+        _ctx: &mut Context,
+        this: u32,
+        _buffer: u32,
+        _viewport: u32,
+        _flags: u32,
+        _rect: u32,
+    ) -> u32 {
+        note("IDirect3DDevice::Pick");
+        let _ = id(this);
+        crate::faked::faked!(
+            "d3dim",
+            "IDirect3DDevice::Pick: picks nothing (a stub in Wine too)"
+        );
+        D3D_OK
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device1_GetPickRecords (LGPL-2.1-or-later)
+    /// Wine: d3d_device1_GetPickRecords: a FIXME stub answering D3D_OK, writing nothing.
+    #[win32_derive::dllexport]
+    pub fn GetPickRecords(_ctx: &mut Context, this: u32, _count: u32, _records: u32) -> u32 {
+        note("IDirect3DDevice::GetPickRecords");
+        let _ = id(this);
+        crate::faked::faked!(
+            "d3dim",
+            "IDirect3DDevice::GetPickRecords: writes nothing (a stub in Wine too)"
+        );
+        D3D_OK
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device1_EnumTextureFormats (LGPL-2.1-or-later)
+    /// Wine: d3d_device1_EnumTextureFormats -> d3d_device2_EnumTextureFormats.
+    #[win32_derive::dllexport]
+    pub fn EnumTextureFormats(ctx: &mut Context, _this: u32, cb: u32, context: u32) -> u32 {
+        note("IDirect3DDevice::EnumTextureFormats");
+        super::caps::enum_texture_formats(ctx, cb, context)
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device1_CreateMatrix (LGPL-2.1-or-later)
+    /// Wine: d3d_device1_CreateMatrix: a zero matrix in the global handle table.
+    #[win32_derive::dllexport]
+    pub fn CreateMatrix(ctx: &mut Context, _this: u32, handle: u32) -> u32 {
+        note("IDirect3DDevice::CreateMatrix");
+        if handle == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let h = {
+            let mut st = lock();
+            st.next_matrix = st.next_matrix.wrapping_add(1);
+            let m = st.next_matrix;
+            st.matrices.insert(m, [0.0; 16]);
+            alloc_handle(&mut st, Handle::Matrix(m))
+        };
+        out_ptr(ctx, handle, h);
+        D3D_OK
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device1_SetMatrix (LGPL-2.1-or-later)
+    /// Wine: d3d_device1_SetMatrix: the device's world/view/projection follow their handles.
+    #[win32_derive::dllexport]
+    pub fn SetMatrix(ctx: &mut Context, this: u32, handle: u32, matrix: u32) -> u32 {
+        note("IDirect3DDevice::SetMatrix");
+        if matrix == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let Some(m) = read_matrix(ctx, matrix) else {
+            crate::guest::bad_pointer("IDirect3DDevice::SetMatrix", matrix);
+            return DDERR_INVALIDPARAMS;
+        };
+        let d = device(id(this)).unwrap_or_default();
+        {
+            let mut st = lock();
+            let Some(Handle::Matrix(k)) = get_handle(&st, handle) else {
+                return DDERR_INVALIDPARAMS;
+            };
+            st.matrices.insert(k, m);
+        }
+        if handle == d.world {
+            set_transform9(TS_WORLD, &m);
+        }
+        if handle == d.view {
+            set_transform9(TS_VIEW, &m);
+        }
+        if handle == d.proj {
+            set_transform9(TS_PROJECTION, &m);
+        }
+        D3D_OK
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device1_GetMatrix (LGPL-2.1-or-later)
+    /// Wine: d3d_device1_GetMatrix.
+    #[win32_derive::dllexport]
+    pub fn GetMatrix(ctx: &mut Context, _this: u32, handle: u32, matrix: u32) -> u32 {
+        note("IDirect3DDevice::GetMatrix");
+        if matrix == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let m = {
+            let st = lock();
+            match get_handle(&st, handle) {
+                Some(Handle::Matrix(k)) => st.matrices.get(&k).copied(),
+                _ => None,
+            }
+        };
+        let Some(m) = m else {
+            return DDERR_INVALIDPARAMS;
+        };
+        write_matrix(ctx, matrix, &m);
+        D3D_OK
+    }
+
+    // provenance: wine-port dlls/ddraw/device.c d3d_device1_DeleteMatrix (LGPL-2.1-or-later)
+    /// Wine: d3d_device1_DeleteMatrix.
+    #[win32_derive::dllexport]
+    pub fn DeleteMatrix(_ctx: &mut Context, _this: u32, handle: u32) -> u32 {
+        note("IDirect3DDevice::DeleteMatrix");
+        let mut st = lock();
+        match free_handle(&mut st, handle, |h| matches!(h, Handle::Matrix(_))) {
+            Some(Handle::Matrix(k)) => {
+                st.matrices.remove(&k);
+                D3D_OK
+            }
+            _ => DDERR_INVALIDPARAMS,
+        }
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device1_BeginScene.
+    #[win32_derive::dllexport]
+    pub fn BeginScene(_ctx: &mut Context, this: u32) -> u32 {
+        note("IDirect3DDevice::BeginScene");
+        begin_scene(id(this))
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device1_EndScene.
+    #[win32_derive::dllexport]
+    pub fn EndScene(_ctx: &mut Context, this: u32) -> u32 {
+        note("IDirect3DDevice::EndScene");
+        end_scene(id(this))
+    }
+
+    /// Wine: dlls/ddraw/device.c d3d_device1_GetDirect3D.
+    #[win32_derive::dllexport]
+    pub fn GetDirect3D(ctx: &mut Context, _this: u32, d3d: u32) -> u32 {
+        note("IDirect3DDevice::GetDirect3D");
+        get_direct3d(ctx, d3d, 1)
+    }
+}
+
+/// For execute buffers: the device's render state set/get and transform matrix handles.
+pub fn exec_set_render_state(ctx: &mut Context, id: u32, state: u32, value: u32) -> u32 {
+    set_render_state(ctx, id, state, value)
+}
+
+pub fn exec_set_light_state(ctx: &mut Context, id: u32, state: u32, value: u32) -> u32 {
+    set_light_state(ctx, id, state, value)
+}
+
+// provenance: wine-port dlls/ddraw/executebuffer.c d3d_execute_buffer_execute (LGPL-2.1-or-later)
+/// D3DOP_STATETRANSFORM: a transform takes a matrix handle (Wine: executebuffer.c: the
+/// device's world/view/proj handles, and the matrix set through IDirect3DDevice7_SetTransform).
+pub fn exec_set_transform_handle(id: u32, state: u32, handle: u32) -> bool {
+    let m = {
+        let st = lock();
+        match get_handle(&st, handle) {
+            Some(Handle::Matrix(k)) => st.matrices.get(&k).copied(),
+            _ => None,
+        }
+    };
+    let Some(m) = m else { return false };
+    let mut st = lock();
+    let Some(d) = st.devices.get_mut(&id) else {
+        return false;
+    };
+    match state {
+        1 => {
+            d.world = handle;
+            set_transform9(TS_WORLD, &m);
+        }
+        2 => {
+            d.view = handle;
+            set_transform9(TS_VIEW, &m);
+        }
+        3 => {
+            d.proj = handle;
+            set_transform9(TS_PROJECTION, &m);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The matrix behind a handle (D3DOP_MATRIXLOAD / MATRIXMULTIPLY).
+pub fn matrix(handle: u32) -> Option<[f32; 16]> {
+    let st = lock();
+    match get_handle(&st, handle)? {
+        Handle::Matrix(k) => st.matrices.get(&k).copied(),
+        _ => None,
+    }
+}
+
+pub fn set_matrix(handle: u32, m: [f32; 16]) -> bool {
+    let mut st = lock();
+    match get_handle(&st, handle) {
+        Some(Handle::Matrix(k)) => {
+            st.matrices.insert(k, m);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The device's world x view x projection (Wine's executebuffer.c computes it with the
+/// projection from the state block).
+pub fn world_view_proj() -> [f32; 16] {
+    let m = multiply_matrix(&transform9(TS_VIEW), &transform9(TS_WORLD));
+    multiply_matrix(&transform9(TS_PROJECTION), &m)
+}
+
+/// The device's state Wine's execute buffers read (its current viewport's D3DVIEWPORT, material).
+pub fn current(id: u32) -> Option<Device> {
+    device(id)
+}
