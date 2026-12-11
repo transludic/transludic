@@ -162,19 +162,44 @@ pub fn __setusermatherr(_ctx: &mut Context, handler: u32) {
 // changes _EM_DENORMAL). A word of 0 is a value like any other (issue 0919): Microsoft's msvcrt
 // 6.00 and msvcr71 7.10 give _controlfp(0, ~0) = 0x80000 and 0x80000 after it
 // (tools/wineprobe/msvcrt_retro_minor).
+//
+// Only the bits the FPU has are kept (issue 1317). In 32-bit code Microsoft's msvcrt 6.00 and
+// msvcr71 7.10 return the word asked for, undefined bits included, but keep only the x87's:
+// _MCW_EM, _MCW_IC, _MCW_RC and _MCW_PC, with _PC_24 for the invalid 0x30000, and no _MCW_DN
+// (_controlfp(~0, ~0) = 0xffffffff, then 0xe031f: tools/wineprobe/msvcrt_iob_controlfp). Wine
+// returns the kept word and its msvcrt.dll keeps _MCW_DN too; Microsoft's behaviour is followed.
+// In 64-bit code (no Microsoft runtime to probe), Wine's _setfp_sse: only _MCW_EM, _MCW_RC and
+// _MCW_DN change, and the kept word is returned (_controlfp(_PC_24, _MCW_PC) = 0x8001f).
 #[win32_derive::dllexport(cdecl)]
 pub fn _controlfp(ctx: &mut Context, new: u32, mask: u32) -> u32 {
     const EM_DENORMAL: u32 = 0x80000;
+    const MCW_EM: u32 = 0x8001f;
+    const MCW_IC: u32 = 0x40000;
+    const MCW_RC: u32 = 0x300;
+    const MCW_PC: u32 = 0x30000;
+    const PC_24: u32 = 0x20000;
+    const MCW_DN: u32 = 0x300_0000;
+    let long_mode = ctx.cpu.long_mode();
     let mut st = state();
-    let word = st.control_word.unwrap_or(if ctx.cpu.long_mode() {
-        0x8001f
+    let word = st
+        .control_word
+        .unwrap_or(if long_mode { 0x8001f } else { 0x9001f });
+    let mut mask = mask & !EM_DENORMAL;
+    if long_mode {
+        mask &= MCW_EM | MCW_RC | MCW_DN;
+    }
+    let asked = (word & !mask) | (new & mask);
+    let kept = if long_mode {
+        asked
     } else {
-        0x9001f
-    });
-    let mask = mask & !EM_DENORMAL;
-    let word = (word & !mask) | (new & mask);
-    st.control_word = Some(word);
-    word
+        let pc = match asked & MCW_PC {
+            MCW_PC => PC_24,
+            pc => pc,
+        };
+        (asked & (MCW_EM | MCW_IC | MCW_RC)) | pc
+    };
+    st.control_word = Some(kept);
+    asked
 }
 
 // Wine: dlls/msvcrt/math.c _clearfp (the x87 status word's exception flags, plus SSE's, before

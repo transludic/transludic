@@ -164,10 +164,20 @@ fn new_fd(ctx: &mut Context, target: Target, text: bool, append: bool) -> i32 {
 }
 
 /// A free FILE: one of _iob's, else a new one.
+/// A free FILE: the first _iob entry not in use, then the extra ones, then a new one. The search
+/// starts at _iob[0] (issue 1316): fclose(stdout) then fopen gives stdout's entry back, with
+/// descriptor 1 (Microsoft's msvcrt 6.00 and msvcr71 7.10 and Wine: "fopen iob=1 fileno=1",
+/// tools/wineprobe/msvcrt_iob_controlfp).
+// Wine: dlls/msvcrt/file.c msvcrt_alloc_fp (from 0, or from 3 for _MSVCR_VER >= 140).
 fn new_file(ctx: &mut Context) -> u32 {
     let base = iob(ctx);
     let size = file_size(ctx);
-    for i in 3..IOB_ENTRIES {
+    let first = if super::version::msvcr_ver() >= 140 {
+        3
+    } else {
+        0
+    };
+    for i in first..IOB_ENTRIES {
         let f = base + size * i;
         if !in_use(ctx, f) {
             return f;
