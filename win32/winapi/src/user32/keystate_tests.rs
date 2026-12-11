@@ -36,7 +36,11 @@ fn set_keyboard_state() {
         crate::kernel32::set_last_error(0);
         assert!(!SetKeyboardState(ctx, 0));
         assert_eq!(crate::kernel32::last_error(), 998);
-        assert_eq!(GetKeyState(ctx, b'C' as u32) as u16, 0xff81, "the state kept");
+        assert_eq!(
+            GetKeyState(ctx, b'C' as u32) as u16,
+            0xff81,
+            "the state kept"
+        );
 
         // Cleared again.
         ctx.memory.write::<u8>(set + b'C' as u32, 0);

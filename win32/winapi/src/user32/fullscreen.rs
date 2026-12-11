@@ -65,7 +65,15 @@ pub fn set_window_pos_notified(
     let write = |ctx: &mut Context, v: [u32; 7]| ctx.memory.write::<[u32; 7]>(wp, v);
     write(
         ctx,
-        [hwnd, insert_after, x as u32, y as u32, cx as u32, cy as u32, flags],
+        [
+            hwnd,
+            insert_after,
+            x as u32,
+            y as u32,
+            cx as u32,
+            cy as u32,
+            flags,
+        ],
     );
     super::wnd::send_to_window(ctx, hwnd, WM_WINDOWPOSCHANGING, 0, wp);
     let [_, after, nx, ny, ncx, ncy, nflags] = ctx.memory.read::<[u32; 7]>(wp);

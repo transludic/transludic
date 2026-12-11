@@ -523,6 +523,9 @@ struct Buffer {
     /// The format as the program gave it, as Wine's DSOUND_CopyFormat copies it, for GetFormat
     /// (issue 1340); empty when none was given (GetFormat describes `format` then).
     raw_format: Vec<u8>,
+    /// A DSBCAPS_LOCDEFER buffer has been placed (AcquireResources or Play): GetStatus reports
+    /// DSBSTATUS_LOCSOFTWARE only then (issue 1365; dsound8.c test_AcquireResources, Windows).
+    placed: bool,
 }
 
 impl Buffer {
@@ -955,8 +958,8 @@ pub(crate) fn commit_3d() {
     state.update_all_3d();
 }
 
-/// Report the buffer capabilities asked for that the mixer doesn't have: effects (SetFX refuses
-/// them). Notifications at positions (DSBCAPS_CTRLPOSITIONNOTIFY) are the mixer's own, as is 3D
+/// Report the buffer capabilities asked for that the mixer doesn't have: effects (SetFX takes
+/// them, but the mixer doesn't run them yet). Notifications at positions (DSBCAPS_CTRLPOSITIONNOTIFY) are the mixer's own, as is 3D
 /// (CTRL3D, MUTE3DATMAXDISTANCE): dsound8.rs's DS3D and `update_3d` (issue 0938: notifications
 /// were still listed as ignored).
 fn report_faked_caps(flags: DSBCAPS_FLAGS) {
@@ -2060,6 +2063,7 @@ pub mod IDirectSound {
                 size,
                 orig_rate: format.rate,
                 locks: Vec::new(),
+                placed: false,
                 raw_format,
                 format,
                 primary,
@@ -2193,6 +2197,7 @@ pub mod IDirectSound {
             format: original.format,
             orig_rate: original.orig_rate,
             locks: Vec::new(),
+            placed: false,
             raw_format: original.raw_format.clone(),
             primary: original.primary,
             caps_flags: original.caps_flags,
@@ -2452,6 +2457,10 @@ pub mod IDirectSoundBuffer {
             }
         }
         destroy(ctx, &mut state, this);
+        drop(state);
+        // The buffer's effects go with it (Wine: buffer.c secondarybuffer_destroy releases each
+        // filter's IMediaObject), outside the lock: their Release is the program's code.
+        crate::dsound8::release_fx(ctx, this);
         0
     }
 
@@ -2508,6 +2517,8 @@ pub mod IDirectSoundBuffer {
             && !crate::dsound8::IDirectSoundNotify::holds(this)
         {
             destroy(ctx, &mut state, this);
+            drop(state);
+            crate::dsound8::release_fx(ctx, this);
         }
     }
 
@@ -2599,22 +2610,7 @@ pub mod IDirectSoundBuffer {
             return DSERR_INVALIDPARAM;
         };
         let primary = buffer.primary;
-        let bytes = if buffer.raw_format.is_empty() {
-            let format = buffer.format;
-            let block_align = format.frame_bytes() as u16;
-            let wfx = WAVEFORMATEX {
-                wFormatTag: WAVE_FORMAT_PCM,
-                nChannels: format.channels as u16,
-                nSamplesPerSec: format.rate,
-                nAvgBytesPerSec: format.rate.saturating_mul(u32::from(block_align)),
-                nBlockAlign: block_align,
-                wBitsPerSample: format.bits as u16,
-                cbSize: 0,
-            };
-            zerocopy::IntoBytes::as_bytes(&wfx).to_vec()
-        } else {
-            buffer.raw_format.clone()
-        };
+        let bytes = format_bytes(buffer);
         drop(state);
 
         let size = bytes.len() as u32;
@@ -2729,9 +2725,10 @@ pub mod IDirectSoundBuffer {
                 status |= DSBSTATUS_LOOPING;
             }
         }
-        // A deferred buffer was placed in software. Wine: dlls/dsound/buffer.c
-        // IDirectSoundBufferImpl_GetStatus.
-        if buffer.caps_flags.contains(DSBCAPS_FLAGS::LOCDEFER) {
+        // A deferred buffer, once placed, is in software. Wine: dlls/dsound/buffer.c
+        // IDirectSoundBufferImpl_GetStatus reports it from creation (todo_wine at dsound8.c:1902);
+        // Windows only after AcquireResources or Play (issue 1365).
+        if buffer.caps_flags.contains(DSBCAPS_FLAGS::LOCDEFER) && buffer.placed {
             status |= DSBSTATUS_LOCSOFTWARE;
         }
         drop(state);
@@ -2943,7 +2940,7 @@ pub mod IDirectSoundBuffer {
     // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Play
     #[win32_derive::dllexport]
     pub fn Play(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         this: u32,
         _dwReserved1: u32,
         _dwPriority: u32,
@@ -2962,6 +2959,7 @@ pub mod IDirectSoundBuffer {
         buffer.trace.polls = 0;
         buffer.trace.play_ms = host::host().time();
         buffer.plays_total = buffer.plays_total.saturating_add(1);
+        buffer.placed = true;
         if tracing() && buffer.size > 32 {
             let (size, rate, flags, was) = (
                 buffer.size,
@@ -2995,6 +2993,10 @@ pub mod IDirectSoundBuffer {
         if buffer.cursor >= buffer.frame_count() {
             buffer.cursor = 0.0;
         }
+        drop(state);
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Play: IMediaObject::Discontinuity(0)
+        // on each effect, every Play (dsound8.c test_effects counts one per Play).
+        crate::dsound8::fx_discontinuity(ctx, this);
         DS_OK
     }
 
@@ -3462,6 +3464,7 @@ mod tests {
             },
             orig_rate: rate,
             locks: Vec::new(),
+            placed: false,
             raw_format: Vec::new(),
             primary: false,
             caps_flags: DSBCAPS_FLAGS::empty(),
@@ -3862,6 +3865,10 @@ mod dsound_lock_regions_tests;
 mod dsound_getformat_tests;
 
 #[cfg(test)]
+#[path = "dsound_setfx_tests.rs"]
+mod dsound_setfx_tests;
+
+#[cfg(test)]
 #[path = "dsound_waitpump_tests.rs"]
 mod dsound_waitpump_tests;
 
@@ -3923,6 +3930,33 @@ fn copy_format(mem: &Memory, addr: u32, fmt: &WAVEFORMATEX) -> Vec<u8> {
     v
 }
 
+/// The buffer's format as GetFormat reports it: the copy CreateSoundBuffer/SetFormat kept, or
+/// one made from the format it plays at (sizeof(WAVEFORMATEX) + cbSize bytes).
+// Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetFormat (the buffer's pwfx)
+fn format_bytes(buffer: &Buffer) -> Vec<u8> {
+    if !buffer.raw_format.is_empty() {
+        return buffer.raw_format.clone();
+    }
+    let format = buffer.format;
+    let block_align = format.frame_bytes() as u16;
+    let wfx = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM,
+        nChannels: format.channels as u16,
+        nSamplesPerSec: format.rate,
+        nAvgBytesPerSec: format.rate.saturating_mul(u32::from(block_align)),
+        nBlockAlign: block_align,
+        wBitsPerSample: format.bits as u16,
+        cbSize: 0,
+    };
+    zerocopy::IntoBytes::as_bytes(&wfx).to_vec()
+}
+
+/// `buffer`'s format bytes (format_bytes); an unknown buffer: None. SetFX hands them to each
+/// effect as its media type.
+pub(crate) fn buffer_format(buffer: u32) -> Option<Vec<u8>> {
+    lock().buffers.get(&buffer).map(format_bytes)
+}
+
 /// Whether the buffer is playing (an unknown one: no).
 pub(crate) fn is_playing(buffer: u32) -> bool {
     lock().buffers.get(&buffer).is_some_and(|b| b.playing)
@@ -3959,20 +3993,29 @@ fn take_region(state: &mut State, this: u32, addr: u32, at: u32) -> bool {
     false
 }
 
+/// IDirectSoundBuffer8::AcquireResources places a DSBCAPS_LOCDEFER buffer (issue 1365).
+pub(crate) fn place(buffer: u32) {
+    if let Some(b) = lock().buffers.get_mut(&buffer) {
+        b.placed = true;
+    }
+}
+
 /// Whether part of the buffer is locked (Lock without its Unlock; an unknown one: no).
 /// Issue 1270: a duplicate shares its original's samples, so a region locked on any buffer over
 /// the same memory counts, an empty one never (Wine: buffer.c lockedbytes lives on the shared
 /// buffer).
 pub(crate) fn is_locked(buffer: u32) -> bool {
     let state = lock();
-    let Some(addr) = state.buffers.get(&buffer).map(|b| b.addr) else {
+    let Some(this) = state.buffers.get(&buffer) else {
         return false;
     };
-    addr != 0
-        && state
-            .buffers
-            .values()
-            .any(|b| b.addr == addr && b.locks.iter().any(|&(_, n)| n != 0))
+    let held = |b: &Buffer| b.locks.iter().any(|&(_, n)| n != 0);
+    held(this)
+        || (this.addr != 0
+            && state
+                .buffers
+                .values()
+                .any(|b| b.addr == this.addr && held(b)))
 }
 
 /// A plain live test buffer (64 bytes, mono 16-bit, no caps) at `addr`, for other modules'

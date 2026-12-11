@@ -1295,7 +1295,9 @@ pub fn blt(
     let inside = |r: &RECT, w: u32, h: u32| {
         r.left >= 0 && r.top >= 0 && r.right as u32 <= w && r.bottom as u32 <= h
     };
-    let src_size = src_s.as_ref().map(|s| (s.borrow().width, s.borrow().height));
+    let src_size = src_s
+        .as_ref()
+        .map(|s| (s.borrow().width, s.borrow().height));
     let clipped = dst.borrow().clipper.is_some();
     if !clipped {
         if !inside(&drect, dw, dh) {

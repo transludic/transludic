@@ -146,6 +146,9 @@ fn stubs_and_query() {
 fn disassemble_effect() {
     let mut ctx = big_context();
     ctx.memory.write::<u32>(OUT, 0x1234);
-    assert_eq!(D3DXDisassembleEffect(&mut ctx, 0x5000, 1, OUT), D3DXERR_INVALIDDATA);
+    assert_eq!(
+        D3DXDisassembleEffect(&mut ctx, 0x5000, 1, OUT),
+        D3DXERR_INVALIDDATA
+    );
     assert_eq!(ctx.memory.read::<u32>(OUT), 0x1234);
 }

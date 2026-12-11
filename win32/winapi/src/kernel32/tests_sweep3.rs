@@ -66,7 +66,10 @@ fn set_value_faked_is_soft() {
         let key = create_w(&mut ctx, "Software\\Sweep3\\Soft");
         put_w(&mut ctx, 0x1_2200, "V");
         let n = put_w(&mut ctx, 0x1_2300, "x");
-        assert_eq!(RegSetValueExW(&mut ctx, key, 0x1_2200, 0, 1, 0x1_2300, n), 0);
+        assert_eq!(
+            RegSetValueExW(&mut ctx, key, 0x1_2200, 0, 1, 0x1_2300, n),
+            0
+        );
         let kinds: Vec<&str> = crate::faked::snapshot()
             .iter()
             .filter(|(_, _, what, n)| what.starts_with("RegSetValueEx") && *n > 0)
@@ -89,7 +92,10 @@ fn undefined_cp1252_bytes_round_trip() {
             let key = create_w(&mut ctx, "Software\\Sweep3\\Bytes");
             put(&mut ctx, 0x1_2200, b"V\0");
             put(&mut ctx, 0x1_2300, b"\x81\x8d\x8f\x90\x9d\0");
-            assert_eq!(RegSetValueExA(&mut ctx, key, 0x1_2200, 0, 1, 0x1_2300, 6), 0);
+            assert_eq!(
+                RegSetValueExA(&mut ctx, key, 0x1_2200, 0, 1, 0x1_2300, 6),
+                0
+            );
             assert_eq!(query_a(&mut ctx, key, b"V"), (0, 6));
             assert_eq!(read_bytes(&ctx, 0x1_6000, 6), b"\x81\x8d\x8f\x90\x9d\0");
         },
@@ -110,7 +116,10 @@ fn names_fold_per_unit_upcase() {
             for name in ["key", "\u{3a3}", "I"] {
                 put_w(&mut ctx, 0x1_2200, name);
                 let n = put_w(&mut ctx, 0x1_2300, "x");
-                assert_eq!(RegSetValueExW(&mut ctx, key, 0x1_2200, 0, 1, 0x1_2300, n), 0);
+                assert_eq!(
+                    RegSetValueExW(&mut ctx, key, 0x1_2200, 0, 1, 0x1_2300, n),
+                    0
+                );
             }
             assert_eq!(query_w(&mut ctx, key, "KEY"), 0);
             assert_eq!(query_w(&mut ctx, key, "\u{212a}ey"), 2);
@@ -178,7 +187,10 @@ fn query_a_best_fits() {
         let key = create_w(&mut ctx, "Software\\Sweep3\\BestFit");
         put_w(&mut ctx, 0x1_2200, "City");
         let n = put_w(&mut ctx, 0x1_2300, "\u{141}\u{f3}d\u{17a}");
-        assert_eq!(RegSetValueExW(&mut ctx, key, 0x1_2200, 0, 1, 0x1_2300, n), 0);
+        assert_eq!(
+            RegSetValueExW(&mut ctx, key, 0x1_2200, 0, 1, 0x1_2300, n),
+            0
+        );
         assert_eq!(query_a(&mut ctx, key, b"City"), (0, 5));
         assert_eq!(read_bytes(&ctx, 0x1_6000, 5), b"L\xf3dz\0");
     });

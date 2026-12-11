@@ -56,7 +56,8 @@ fn convert(ctx: &mut Context, call: &str, s: u32, d: u32, len: u32, table: &[u8;
     if s == 0 || d == 0 {
         return false;
     }
-    let Some(src) = crate::guest::user_bytes(&ctx.memory, s, len as usize).map(|b| b.to_vec()) else {
+    let Some(src) = crate::guest::user_bytes(&ctx.memory, s, len as usize).map(|b| b.to_vec())
+    else {
         crate::guest::bad_pointer(call, s);
         return false;
     };
@@ -76,7 +77,9 @@ fn convert(ctx: &mut Context, call: &str, s: u32, d: u32, len: u32, table: &[u8;
 fn len_with_nul(ctx: &Context, call: &str, s: u32) -> Option<u32> {
     let mut n = 0u32;
     loop {
-        let Some(&c) = crate::guest::user_bytes(&ctx.memory, s.wrapping_add(n), 1).and_then(|b| b.first()) else {
+        let Some(&c) =
+            crate::guest::user_bytes(&ctx.memory, s.wrapping_add(n), 1).and_then(|b| b.first())
+        else {
             crate::guest::bad_pointer(call, s.wrapping_add(n));
             return None;
         };
@@ -91,7 +94,14 @@ fn len_with_nul(ctx: &Context, call: &str, s: u32) -> Option<u32> {
 /// `len` bytes converted ANSI -> Unicode -> OEM with code page 437's best fit (WideCharToMultiByte), TRUE.
 #[win32_derive::dllexport]
 pub fn CharToOemBuffA(ctx: &mut Context, lpszSrc: u32, lpszDst: u32, cchDstLength: u32) -> bool {
-    convert(ctx, "CharToOemBuffA", lpszSrc, lpszDst, cchDstLength, &ANSI_TO_OEM)
+    convert(
+        ctx,
+        "CharToOemBuffA",
+        lpszSrc,
+        lpszDst,
+        cchDstLength,
+        &ANSI_TO_OEM,
+    )
 }
 
 /// Wine: dlls/user32/lstr.c CharToOemA: CharToOemBuffA over the string and its NUL.
@@ -109,7 +119,14 @@ pub fn CharToOemA(ctx: &mut Context, pSrc: u32, pDst: u32) -> bool {
 /// Wine: dlls/user32/lstr.c OemToCharBuffA: OEM -> Unicode -> ANSI, as CharToOemBuffA.
 #[win32_derive::dllexport]
 pub fn OemToCharBuffA(ctx: &mut Context, lpszSrc: u32, lpszDst: u32, cchDstLength: u32) -> bool {
-    convert(ctx, "OemToCharBuffA", lpszSrc, lpszDst, cchDstLength, &OEM_TO_ANSI)
+    convert(
+        ctx,
+        "OemToCharBuffA",
+        lpszSrc,
+        lpszDst,
+        cchDstLength,
+        &OEM_TO_ANSI,
+    )
 }
 
 /// Wine: dlls/user32/lstr.c OemToCharA: OemToCharBuffA over the string and its NUL.

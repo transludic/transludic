@@ -57,7 +57,10 @@ fn obj(s: u32) -> u32 {
 /// GetAttachedSurface(DDSCAPS_FLIP).
 fn next(ctx: &mut Context, s: u32) -> u32 {
     ctx.memory.write::<u32>(CAPS, DDSCAPS_FLIP);
-    assert_eq!(IDirectDrawSurface4::GetAttachedSurface(ctx, s, CAPS, OUT), DD_OK);
+    assert_eq!(
+        IDirectDrawSurface4::GetAttachedSurface(ctx, s, CAPS, OUT),
+        DD_OK
+    );
     ctx.memory.read::<u32>(OUT)
 }
 
@@ -68,8 +71,14 @@ fn flip_chain_as_wine(kind: u32) {
     // ddraw1.c:5484-5497: no back buffer count, a count without DDSCAPS_FLIP, DDSCAPS_FLIP
     // without DDSCAPS_COMPLEX.
     assert_eq!(create(ctx, base, None), Err(DDERR_INVALIDCAPS));
-    assert_eq!(create(ctx, base & !DDSCAPS_FLIP, Some(3)), Err(DDERR_INVALIDCAPS));
-    assert_eq!(create(ctx, base & !DDSCAPS_COMPLEX, Some(3)), Err(DDERR_INVALIDCAPS));
+    assert_eq!(
+        create(ctx, base & !DDSCAPS_FLIP, Some(3)),
+        Err(DDERR_INVALIDCAPS)
+    );
+    assert_eq!(
+        create(ctx, base & !DDSCAPS_COMPLEX, Some(3)),
+        Err(DDERR_INVALIDCAPS)
+    );
     let front = create(ctx, base, Some(3)).expect("a flipping chain");
 
     // ddraw1.c:5520-5544: the front, three back buffers (the first one DDSCAPS_BACKBUFFER), and
@@ -92,8 +101,14 @@ fn flip_chain_as_wine(kind: u32) {
     // ddraw1.c:5552-5565: a surface not in the chain, the front itself, and a back buffer are
     // no flips.
     let other = create(ctx, DDSCAPS_OFFSCREENPLAIN, None).expect("an offscreen surface");
-    assert_eq!(IDirectDrawSurface4::Flip(ctx, front, other, 0), DDERR_NOTFLIPPABLE);
-    assert_eq!(IDirectDrawSurface4::Flip(ctx, front, front, 0), DDERR_NOTFLIPPABLE);
+    assert_eq!(
+        IDirectDrawSurface4::Flip(ctx, front, other, 0),
+        DDERR_NOTFLIPPABLE
+    );
+    assert_eq!(
+        IDirectDrawSurface4::Flip(ctx, front, front, 0),
+        DDERR_NOTFLIPPABLE
+    );
     for b in [b1, b2, b3] {
         assert_eq!(IDirectDrawSurface4::Flip(ctx, b, 0, 0), DDERR_NOTFLIPPABLE);
     }
@@ -112,16 +127,18 @@ fn flip_chain_as_wine(kind: u32) {
 
 #[test]
 fn primary_flip_chain_as_wine() {
-    in_own_process(concat!(module_path!(), "::primary_flip_chain_as_wine"), || {
-        flip_chain_as_wine(DDSCAPS_PRIMARYSURFACE)
-    });
+    in_own_process(
+        concat!(module_path!(), "::primary_flip_chain_as_wine"),
+        || flip_chain_as_wine(DDSCAPS_PRIMARYSURFACE),
+    );
 }
 
 #[test]
 fn offscreen_flip_chain_as_wine() {
-    in_own_process(concat!(module_path!(), "::offscreen_flip_chain_as_wine"), || {
-        flip_chain_as_wine(DDSCAPS_OFFSCREENPLAIN)
-    });
+    in_own_process(
+        concat!(module_path!(), "::offscreen_flip_chain_as_wine"),
+        || flip_chain_as_wine(DDSCAPS_OFFSCREENPLAIN),
+    );
 }
 
 /// A flippable texture is made, as Windows makes one (ddraw1.c:5498-5500's todo_wine_if: Wine
@@ -131,32 +148,41 @@ fn offscreen_flip_chain_as_wine() {
 /// DDSCAPS_COMPLEX are refused (Wine: dlls/ddraw/surface.c ddraw_surface_create).
 #[test]
 fn flip_caps_refused_as_wine() {
-    in_own_process(concat!(module_path!(), "::flip_caps_refused_as_wine"), || {
-        let mut ctx = setup();
-        let ctx = &mut ctx;
-        let tex = DDSCAPS_COMPLEX | DDSCAPS_FLIP | DDSCAPS_TEXTURE;
-        let front = create(ctx, tex, Some(3)).expect("a flippable texture");
-        assert_eq!(flip_chain(front).len(), 3);
-        let primary = DDSCAPS_PRIMARYSURFACE | DDSCAPS_COMPLEX;
-        assert_eq!(create(ctx, primary, None), Err(DDERR_INVALIDCAPS));
-        assert_eq!(
-            create(ctx, tex | DDSCAPS_MIPMAP, Some(1)),
-            Err(DDERR_INVALIDCAPS)
-        );
-        let texture_primary = DDSCAPS_PRIMARYSURFACE | DDSCAPS_TEXTURE;
-        assert_eq!(create(ctx, texture_primary, None), Err(DDERR_INVALIDCAPS));
-        let complex = DDSCAPS_COMPLEX | DDSCAPS_TEXTURE;
-        assert_eq!(create(ctx, complex, None), Err(DDERR_INVALIDCAPS));
-        // DDSD_MIPMAPCOUNT on a mipmapped texture without DDSCAPS_COMPLEX.
-        ctx.memory[DESC..][..108].fill(0);
-        ctx.memory.write::<[u32; 4]>(
-            DESC,
-            [108, DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_MIPMAPCOUNT, 64, 64],
-        );
-        ctx.memory.write::<u32>(DESC + 24, 2);
-        ctx.memory.write::<u32>(DESC + 104, DDSCAPS_TEXTURE | DDSCAPS_MIPMAP);
-        assert_eq!(create_surface(ctx, DESC), Err(DDERR_INVALIDCAPS));
-    });
+    in_own_process(
+        concat!(module_path!(), "::flip_caps_refused_as_wine"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let tex = DDSCAPS_COMPLEX | DDSCAPS_FLIP | DDSCAPS_TEXTURE;
+            let front = create(ctx, tex, Some(3)).expect("a flippable texture");
+            assert_eq!(flip_chain(front).len(), 3);
+            let primary = DDSCAPS_PRIMARYSURFACE | DDSCAPS_COMPLEX;
+            assert_eq!(create(ctx, primary, None), Err(DDERR_INVALIDCAPS));
+            assert_eq!(
+                create(ctx, tex | DDSCAPS_MIPMAP, Some(1)),
+                Err(DDERR_INVALIDCAPS)
+            );
+            let texture_primary = DDSCAPS_PRIMARYSURFACE | DDSCAPS_TEXTURE;
+            assert_eq!(create(ctx, texture_primary, None), Err(DDERR_INVALIDCAPS));
+            let complex = DDSCAPS_COMPLEX | DDSCAPS_TEXTURE;
+            assert_eq!(create(ctx, complex, None), Err(DDERR_INVALIDCAPS));
+            // DDSD_MIPMAPCOUNT on a mipmapped texture without DDSCAPS_COMPLEX.
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory.write::<[u32; 4]>(
+                DESC,
+                [
+                    108,
+                    DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_MIPMAPCOUNT,
+                    64,
+                    64,
+                ],
+            );
+            ctx.memory.write::<u32>(DESC + 24, 2);
+            ctx.memory
+                .write::<u32>(DESC + 104, DDSCAPS_TEXTURE | DDSCAPS_MIPMAP);
+            assert_eq!(create_surface(ctx, DESC), Err(DDERR_INVALIDCAPS));
+        },
+    );
 }
 
 /// The chain Thief asks for (caps COMPLEX | FLIP | PRIMARYSURFACE | VIDEOMEMORY, one back
@@ -171,7 +197,10 @@ fn one_back_buffer_chain_as_thief_asks() {
             let ctx = &mut ctx;
             let front = create(ctx, 0x4218, Some(1)).expect("Thief's primary");
             let back = next(ctx, front);
-            assert_eq!(surf(front).map(|s| s.attached.first().copied()), Some(Some(back)));
+            assert_eq!(
+                surf(front).map(|s| s.attached.first().copied()),
+                Some(Some(back))
+            );
             assert_eq!(next(ctx, back), front);
             assert_eq!(caps_and_count(ctx, front).1, 1);
             let (o_front, o_back) = (obj(front), obj(back));

@@ -30,7 +30,11 @@ fn longer_interfaces_are_refused() {
     ] {
         iid(ctx, riid, name);
         ctx.memory.write::<u32>(ppv, 0xdead_beef);
-        assert_eq!(IDirectInput::QueryInterface(ctx, this, riid, ppv), E_NOINTERFACE, "{name}");
+        assert_eq!(
+            IDirectInput::QueryInterface(ctx, this, riid, ppv),
+            E_NOINTERFACE,
+            "{name}"
+        );
         assert_eq!(ctx.memory.read::<u32>(ppv), 0, "{name}");
     }
     for name in ["IID_IDirectInputDevice7A", "IID_IDirectInputDevice7W"] {
@@ -48,6 +52,9 @@ fn longer_interfaces_are_refused() {
     assert_eq!(IDirectInput::QueryInterface(ctx, this, riid, ppv), DI_OK);
     assert_eq!(ctx.memory.read::<u32>(ppv), this);
     iid(ctx, riid, "IID_IDirectInputDevice2A");
-    assert_eq!(IDirectInputDevice::QueryInterface(ctx, this, riid, ppv), DI_OK);
+    assert_eq!(
+        IDirectInputDevice::QueryInterface(ctx, this, riid, ppv),
+        DI_OK
+    );
     assert_eq!(ctx.memory.read::<u32>(ppv), this);
 }

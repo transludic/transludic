@@ -138,7 +138,10 @@ fn ole_run_as_wine() {
 /// REG_SZ data as the registry keeps it: UTF-16 with its NUL (what RegSetValueExW stores and
 /// registry_string reads).
 fn sz(s: &str) -> Vec<u8> {
-    s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+    s.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
 }
 
 /// A ProgID is looked up under HKEY_CLASSES_ROOT\<progid>\CLSID (Wine's compobj.c
@@ -199,9 +202,17 @@ fn clsid_from_string_progid_as_wine() {
                 ),
                 0
             );
-            assert_eq!(clsid(ctx, Some(&game), 0xcc), (0, other_bytes), "HKCU over HKLM");
+            assert_eq!(
+                clsid(ctx, Some(&game), 0xcc),
+                (0, other_bytes),
+                "HKCU over HKLM"
+            );
             let game2: Vec<u16> = "Game.Object2".encode_utf16().collect();
-            assert_eq!(clsid(ctx, Some(&game2), 0xcc), (0, other_bytes), "HKCR over HKLM");
+            assert_eq!(
+                clsid(ctx, Some(&game2), 0xcc),
+                (0, other_bytes),
+                "HKCR over HKLM"
+            );
         },
     );
 }

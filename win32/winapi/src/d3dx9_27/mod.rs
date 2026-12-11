@@ -62,11 +62,11 @@ mod math;
 mod math_tests;
 pub mod mesh;
 #[cfg(test)]
+mod mesh_attrsort_oom_tests;
+#[cfg(test)]
 mod mesh_tests;
 #[cfg(test)]
 mod mesh_wrap_tests;
-#[cfg(test)]
-mod mesh_attrsort_oom_tests;
 #[cfg(test)]
 mod oom_tests;
 mod pixel;
@@ -77,11 +77,11 @@ pub mod render;
 mod render_tests;
 pub mod sdk;
 #[cfg(test)]
+mod sdk_shipped_tests;
+#[cfg(test)]
 mod sdk_tests;
 #[cfg(test)]
 mod sdk_version_tests;
-#[cfg(test)]
-mod sdk_shipped_tests;
 pub mod shader;
 #[cfg(test)]
 mod shader_test_data;

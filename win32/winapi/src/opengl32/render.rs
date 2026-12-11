@@ -639,17 +639,21 @@ impl Renderer {
     /// The program's glDrawBuffer(GL_NONE) is per-framebuffer GLES state on `fbo`, which is
     /// also the core profile's framebuffer 0: put it back to colour attachment 0 (the core
     /// context's own initial GL_BACK, GL 3.3 core 4.2.1), as `reclaim` sets it again for the
-    /// front. Only when the context comes from the GL 1.x front: lent already (the core made
-    /// current again, e.g. after wglMakeCurrent(NULL), which reclaims nothing), the GLES state
-    /// is the core's own, and its cached bindings must stay true.
-    pub fn lend(&mut self) {
+    /// front. Only when the context comes from the GL 1.x front, which is when this returns
+    /// true (the caller then sets the core's state again, opengl32_core state.rs `retake`):
+    /// lent already (the core made current again, e.g. after wglMakeCurrent(NULL), which
+    /// reclaims nothing), the GLES state is the core's own, and its cached bindings must stay
+    /// true.
+    pub fn lend(&mut self) -> bool {
         if std::mem::replace(&mut self.lent, true) {
-            return;
+            return false;
         }
         unsafe {
-            self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+            self.gl
+                .bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
             self.gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
         }
+        true
     }
 
     /// A GL 1.x context is made current: if the core profile drew since `lend`, bind again what
