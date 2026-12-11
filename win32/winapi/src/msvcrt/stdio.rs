@@ -24,6 +24,10 @@ use runtime::Context;
 use super::{EBADF, EILSEQ, EINVAL, ENOENT, block, galloc, io_errno, ptr_size, set_errno, state};
 use crate::kernel32::{self, Object};
 
+mod fdio;
+pub(super) use fdio::pioinfo_var;
+pub use fdio::*;
+
 /// kernel32 errors a pipe end gives (winerror.h).
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
@@ -166,6 +170,7 @@ fn new_fd(ctx: &mut Context, target: Target, text: bool, append: bool) -> i32 {
     );
     drop(st);
     set_std_handle(ctx, fd as i32, handle);
+    fdio::pioinfo_sync(ctx, fd as i32);
     fd as i32
 }
 
@@ -354,7 +359,14 @@ fn pipe_read(
     let mut out = Vec::with_capacity(bytes.len());
     if text {
         // A "\r" that ends what the pipe held stays: Wine reads one more byte to look (and
-        // keeps it in the descriptor's lookahead), which this doesn't.
+        // keeps it in the descriptor's lookahead), which this doesn't (issue 1335).
+        if bytes.last() == Some(&b'\r') {
+            crate::faked::faked!(
+                kind: "differs",
+                "msvcrt",
+                "_read of a text-mode pipe: a CR ending the data read stays CR (Wine looks at the next byte for LF)"
+            );
+        }
         for (i, &c) in bytes.iter().enumerate() {
             if c == 0x1a {
                 // Wine: WX_ATEOF, so later reads give 0.
@@ -367,6 +379,12 @@ fn pipe_read(
                 continue;
             }
             out.push(c);
+        }
+        // The raw bytes go into the buffer first and are translated in place, so what follows
+        // the count is what was read there (Microsoft's 6.00 and 7.10: "_read(text pipe)=4 61
+        // 0d 0a 62 62 1a 63", tools/wineprobe/msvcrt_file_exports).
+        if !crate::guest::write_bytes(&mut ctx.memory, dst, &bytes) {
+            return Err(EINVAL);
         }
     } else {
         out = bytes;
@@ -447,6 +465,7 @@ fn fd_close(ctx: &mut Context, fd: i32) -> bool {
         Target::Console(_) => {}
     }
     set_std_handle(ctx, fd, 0);
+    fdio::pioinfo_sync(ctx, fd);
     true
 }
 
@@ -727,13 +746,21 @@ pub fn fread(ctx: &mut Context, buf: u32, size: u32, count: u32, file: u32) -> u
     file_read(ctx, file, buf, total) / size
 }
 
+// Wine: dlls/msvcrt/file.c fwrite (_fwrite_nolock: size * count bytes, the count of whole items
+// written).
 #[win32_derive::dllexport(cdecl)]
 pub fn fwrite(ctx: &mut Context, buf: u32, size: u32, count: u32, file: u32) -> u32 {
     let total = size.saturating_mul(count);
     if total == 0 {
         return 0;
     }
-    let data = ctx.memory[buf..][..total as usize].to_vec();
+    // A size * count past guest memory (Wine's file.c test passes a failed conversion's
+    // length) faults in Microsoft's and Wine's memcpy: nothing is written here.
+    let Some(data) = crate::guest::bytes(&ctx.memory, buf, total as usize).map(<[u8]>::to_vec)
+    else {
+        crate::guest::bad_pointer("fwrite", buf);
+        return 0;
+    };
     file_write(ctx, file, &data) as u32 / size
 }
 
@@ -1771,11 +1798,10 @@ pub fn _get_osfhandle(ctx: &mut Context, fd: i32) -> u32 {
     ensure_std(ctx);
     match fd_info(fd) {
         Some((Target::File(h) | Target::Pipe(h), _, _)) => h,
-        Some((Target::Console(n), _, _)) => {
-            // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE: -10, -11, -12.
-            let which = (-10i32).wrapping_sub(i32::from(n)) as u32;
-            kernel32::GetStdHandle(ctx, which)
-        }
+        // The console's own handle, fixed: not GetStdHandle's value now, which a _dup2 onto
+        // descriptor 0, 1 or 2 changes under a saved duplicate (review of 3af6b4e4; Wine keeps
+        // each descriptor's handle in its ioinfo entry).
+        Some((target @ Target::Console(_), _, _)) => target_handle(&target),
         None => {
             set_errno(ctx, EBADF);
             u32::MAX

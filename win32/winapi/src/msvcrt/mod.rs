@@ -33,9 +33,15 @@ mod cxx_eh;
 mod cxx_eh_tests;
 #[cfg(test)]
 mod d3dx_imports_tests;
+#[cfg(test)]
+mod dir_exports_tests;
 mod environ;
 #[cfg(test)]
 mod environ_tests;
+#[cfg(test)]
+mod fd_review_tests;
+#[cfg(test)]
+mod file_exports_tests;
 #[cfg(test)]
 mod finite_tests;
 mod heap;
@@ -49,6 +55,7 @@ mod locale_named_tests;
 mod locale_tests;
 mod locale_wine;
 mod math;
+mod mbcp;
 mod mblen;
 #[cfg(test)]
 mod misc_mutant_tests;
@@ -101,6 +108,7 @@ pub use environ::*;
 pub use heap::*;
 pub use locale::*;
 pub use math::*;
+pub use mbcp::*;
 pub use mblen::*;
 pub use ms::*;
 pub use msvcr71::*;
@@ -152,6 +160,7 @@ pub const DATA_EXPORTS: &[&str] = &[
     "_sys_nerr",
     "_sys_errlist",
     "_iob",
+    "__pioinfo",
     "_adjust_fdiv",
     "__mb_cur_max",
     "_pctype",
@@ -208,6 +217,8 @@ struct State {
     extra_files: Vec<u32>,
     /// ungetc's pushed-back bytes, by FILE address, the next one to read last.
     pushback: HashMap<u32, Vec<u8>>,
+    /// _setmbcp's multibyte code page: 0 for a single-byte one (mbcp.rs).
+    mbcp: u32,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
@@ -403,6 +414,8 @@ pub fn data_export(ctx: &mut Context, name: &str) -> Option<u32> {
         // messages 0.._sys_nerr.
         "_sys_errlist" => string::errlist_block(ctx),
         "_iob" => stdio::iob(ctx),
+        // Wine: dlls/msvcrt/file.c MSVCRT___pioinfo (see stdio::pioinfo_var).
+        "__pioinfo" => stdio::pioinfo_var(ctx),
         // The C locale's character class table, indexed -1 (EOF)..255.
         // Wine: dlls/msvcrt/locale.c MSVCRT__pctype (the C locale's pctype: ctype.c MSVCRT__ctype + 1).
         "_pctype" => {

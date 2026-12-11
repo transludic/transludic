@@ -26,12 +26,22 @@ pub fn GetSystemMetrics(_ctx: &mut Context, nIndex: u32 /* SYSTEM_METRICS_INDEX 
             "GetSystemMetrics(SM_CXSCREEN/SM_CYSCREEN): the screen isn't the desktop window's size"
         );
     }
+    // The other metrics that follow the screen's size keep the table's offsets from 640x480
+    // (issue 1030: the virtual screen, maximized and max-track sizes stayed 640x480's, so SDL,
+    // clamping to the virtual screen, kept itself to 640x480).
+    let dx = (w as i32).wrapping_sub(640);
+    let dy = (h as i32).wrapping_sub(480);
+    let table = |i: u32| METRICS.get(i as usize).copied().unwrap_or(0);
     match nIndex {
         0 | 16 => w as i32, // SM_CXSCREEN, SM_CXFULLSCREEN
         1 | 17 => h as i32, // SM_CYSCREEN, SM_CYFULLSCREEN
+        // SM_CXMAXTRACK, SM_CXMAXIMIZED, SM_CXVIRTUALSCREEN
+        59 | 61 | 78 => table(nIndex).wrapping_add(dx),
+        // SM_CYMAXTRACK, SM_CYMAXIMIZED, SM_CYVIRTUALSCREEN
+        60 | 62 | 79 => table(nIndex).wrapping_add(dy),
         // An index past the table (SM_CMONITORS 80 is in it; SM_REMOTESESSION 0x1000 and
         // SM_SHUTTINGDOWN 0x2000 aren't) is one Windows 2000 doesn't know: 0, as there.
-        _ => METRICS.get(nIndex as usize).copied().unwrap_or(0),
+        _ => table(nIndex),
     }
 }
 
@@ -47,7 +57,10 @@ pub fn ShowCursor(_ctx: &mut Context, bShow: bool) -> i32 {
     mouse.show_count
 }
 
-#[win32_derive::dllexport(stub)]
+/// Wine: dlls/user32/cursoricon.c CreateCursor (a cursor from the planes). Cursors aren't drawn
+/// here: a handle of its own that nothing shows (faked), as LoadCursorA's. Strict import gate
+/// (StarCraft's storm.dll): it was a stub returning NULL.
+#[win32_derive::dllexport]
 pub fn CreateCursor(
     _ctx: &mut Context,
     _hInst: HINSTANCE,
@@ -58,7 +71,10 @@ pub fn CreateCursor(
     _pvANDPlane: Ptr<u8>,
     _pvXORPlane: Ptr<u8>,
 ) -> HCURSOR {
-    stub!(0)
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    crate::faked::faked!("user32", "CreateCursor: a handle whose cursor isn't drawn");
+    // (Above LoadCursorA's 0xc_0000 | id range.)
+    0xd_0000 | (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff)
 }
 
 // provenance: wine-informed dlls/user32/winhelp.c WinHelpA
@@ -109,7 +125,7 @@ pub(super) fn due_timers(
     let mut out = Vec::new();
     for t in timers.iter_mut() {
         if now.wrapping_sub(t.due) as i32 >= 0 && !queued(t.hwnd, t.id) {
-            t.due = now.wrapping_add(t.elapse.max(10));
+            t.due = now.wrapping_add(t.elapse);
             out.push((t.hwnd, t.id, t.proc_, now));
         }
     }
@@ -126,6 +142,14 @@ pub(super) fn next_timer_in() -> Option<u32> {
         .iter()
         .map(|t| (t.due.wrapping_sub(now) as i32).max(0) as u32)
         .min()
+}
+
+/// Drop every timer of window `hwnd` (DestroyWindow).
+pub(super) fn kill_window_timers(hwnd: u32) {
+    TIMERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|t| t.hwnd != hwnd);
 }
 
 #[win32_derive::dllexport]
@@ -147,14 +171,28 @@ pub fn MessageBoxA(
 ) -> u32 /* MESSAGEBOX_RESULT */ {
     // We have no dialogs, but the C runtime reports fatal errors this way, so
     // the text is worth surfacing.
-    let read = |ptr: Ptr<u8>| {
-        if ptr.addr == 0 {
-            String::new()
+    // (An unreadable string: Windows faults converting it; 0 here, issue 1022.)
+    let read = |addr: u32| {
+        if addr == 0 {
+            Some(String::new())
         } else {
-            ctx.memory.read_str(ptr.addr)
+            super::guestmem::str_a(&ctx.memory, addr)
         }
     };
-    let (caption, text) = (read(lpCaption), read(lpText));
+    let (caption, text) = (read(lpCaption.addr), read(lpText.addr));
+    let (Some(caption), Some(text)) = (caption.clone(), text.clone()) else {
+        let bad = if text.is_none() {
+            lpText.addr
+        } else {
+            lpCaption.addr
+        };
+        crate::guest::bad_pointer("MessageBoxA", bad);
+        // (The readable part still reports a fatal error: crash.rs.)
+        if let Some(text) = text {
+            crate::crash::report_fatal("", &text);
+        }
+        return 0;
+    };
     log::warn!("MessageBox: {caption} / {text}");
     // Programs show fatal errors this way (UE1's appError, the C runtime's): a failure for
     // test runs (crash.rs).
@@ -204,12 +242,13 @@ pub(crate) fn message_box_answer(ty: u32) -> u32 {
         .unwrap_or(IDOK)
 }
 
-/// No other program's windows exist, so a lookup by class or title (typically "is another copy
-/// of me, or a companion program, running?", before the program makes its own window) finds
-/// nothing.
+/// The program's own top-level window of that class and title (wnd.rs find_window). No other
+/// program's windows exist, so a lookup for one (typically "is another copy of me, or a
+/// companion program, running?", before the program makes its own window) finds nothing.
+// Wine: dlls/user32/win.c FindWindowA (FindWindowExA from the desktop)
 #[win32_derive::dllexport]
-pub fn FindWindowA(_ctx: &mut Context, _lpClassName: u32, _lpWindowName: u32) -> HWND {
-    HWND::null()
+pub fn FindWindowA(ctx: &mut Context, lpClassName: u32, lpWindowName: u32) -> HWND {
+    super::find_window(ctx, 0, 0, lpClassName, lpWindowName, false)
 }
 
 #[win32_derive::dllexport]
@@ -230,14 +269,28 @@ pub fn MessageBoxW(
     lpCaption: Ptr<u16>, /* WSTR */
     _uType: u32,         /* MESSAGEBOX_STYLE */
 ) -> u32 /* MESSAGEBOX_RESULT */ {
-    let read = |ptr: Ptr<u16>| {
-        if ptr.addr == 0 {
-            String::new()
+    // (An unreadable string: Windows faults converting it; 0 here, issue 1022.)
+    let read = |addr: u32| {
+        if addr == 0 {
+            Some(String::new())
         } else {
-            ctx.memory.read_wstr(ptr.addr).to_string_lossy()
+            super::guestmem::str_w(&ctx.memory, addr)
         }
     };
-    let (caption, text) = (read(lpCaption), read(lpText));
+    let (caption, text) = (read(lpCaption.addr), read(lpText.addr));
+    let (Some(caption), Some(text)) = (caption.clone(), text.clone()) else {
+        let bad = if text.is_none() {
+            lpText.addr
+        } else {
+            lpCaption.addr
+        };
+        crate::guest::bad_pointer("MessageBoxW", bad);
+        // (The readable part still reports a fatal error: crash.rs.)
+        if let Some(text) = text {
+            crate::crash::report_fatal("", &text);
+        }
+        return 0;
+    };
     log::warn!("MessageBoxW: {caption} / {text}");
     crate::crash::report_fatal(&caption, &text);
     message_box_answer(_uType)
@@ -251,8 +304,14 @@ pub fn SetTimer(
     uElapse: u32,
     lpTimerFunc: Ptr<()>, /* TIMERPROC */
 ) -> u32 {
-    let mut timers = TIMERS.lock().unwrap();
     let hwnd = hWnd.to_raw();
+    // Wine: dlls/win32u/message.c NtUserSetTimer (the server's set_win_timer): a handle that
+    // isn't a window is 0 with ERROR_INVALID_WINDOW_HANDLE.
+    if hwnd != 0 && !super::wnd::is_window(hwnd) {
+        crate::kernel32::set_last_error(1400);
+        return 0;
+    }
+    let mut timers = TIMERS.lock().unwrap();
     // Without a window, the id is the system's choice, unless nIDEvent is a timer of this kind
     // already: that one is replaced (its elapse and callback), as Windows and Wine do.
     let id = if hwnd == 0 && nIDEvent != 0 && timers.iter().any(|t| t.hwnd == 0 && t.id == nIDEvent)
@@ -265,15 +324,20 @@ pub fn SetTimer(
     } else {
         nIDEvent
     };
+    // Wine: dlls/win32u/message.c NtUserSetTimer: the elapse is clamped to
+    // USER_TIMER_MINIMUM..=USER_TIMER_MAXIMUM (issue 1018: INFINITE wrapped the due time to
+    // the past, and the timer fired at every look); the result is the timer's id (the
+    // server's reply), TRUE if that is 0.
+    let elapse = uElapse.clamp(0xa, 0x7fff_ffff);
     timers.retain(|t| !(t.hwnd == hwnd && t.id == id));
     timers.push(UserTimer {
         hwnd,
         id,
-        elapse: uElapse,
+        elapse,
         proc_: lpTimerFunc.addr,
-        due: now_ms().wrapping_add(uElapse.max(10)),
+        due: now_ms().wrapping_add(elapse),
     });
-    if hwnd == 0 { id } else { 1 }
+    if id == 0 { 1 } else { id }
 }
 
 /// Documented maximum output of wsprintf, including the nul.
@@ -321,14 +385,14 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
         if !is(i, b'%') {
             out.push(at(i));
             i = i.wrapping_add(1);
-            maxlen = maxlen.wrapping_sub(1);
+            maxlen = maxlen.saturating_sub(1);
             continue;
         }
         i = i.wrapping_add(1);
         if is(i, b'%') {
             out.push(b'%' as u16);
             i = i.wrapping_add(1);
-            maxlen = maxlen.wrapping_sub(1);
+            maxlen = maxlen.saturating_sub(1);
             continue;
         }
         // WPRINTF_ParseFormatA/W: [-][#][0][width][.precision][l|h|w|I64|I32|I]type
@@ -456,11 +520,15 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
             i = i.wrapping_add(1); // (an unknown type character is printed as a normal one)
         }
         let mut next = |n: u32| {
-            let v = if n == 8 {
-                ctx.memory.read::<u64>(arg_addr)
-            } else {
-                ctx.memory.read::<u32>(arg_addr) as u64
-            };
+            // (An unreadable argument list reads as 0: Windows faults there, issue 1022.)
+            let v = crate::guest::user_bytes(&ctx.memory, arg_addr, if n == 8 { 8 } else { 4 })
+                .map_or(0, |b| {
+                    let mut w = [0u8; 8];
+                    for (d, s) in w.iter_mut().zip(b) {
+                        *d = *s;
+                    }
+                    u64::from_le_bytes(w)
+                });
             arg_addr = arg_addr.wrapping_add(n.max(slot));
             v
         };
@@ -509,16 +577,20 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
             }
             Ty::Str | Ty::WStr => {
                 let null: Vec<u16> = "(null)".encode_utf16().collect();
+                // (An unreadable string: Windows faults in its strlen; empty here, issue 1022.)
+                let read = if ty == Ty::WStr {
+                    super::guestmem::wstr(&ctx.memory, ptr)
+                } else {
+                    super::guestmem::cstr(&ctx.memory, ptr)
+                        .map(|s| s.iter().map(|&b| b as u16).collect::<Vec<u16>>())
+                };
                 let src: Vec<u16> = if ptr == 0 {
                     null
-                } else if ty == Ty::WStr {
-                    ctx.memory.read_wstr(ptr).into_vec()
+                } else if let Some(src) = read {
+                    src
                 } else {
-                    ctx.memory
-                        .read_cstr(ptr)
-                        .iter()
-                        .map(|&b| b as u16)
-                        .collect()
+                    crate::guest::bad_pointer("wsprintf(%s)", ptr);
+                    Vec::new()
                 };
                 let n = if precision == 0 {
                     src.len()
@@ -582,16 +654,21 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
         if flags & LEFTALIGN == 0 {
             for _ in precision..width {
                 out.push(b' ' as u16);
-                maxlen = maxlen.wrapping_sub(1);
+                maxlen = maxlen.saturating_sub(1);
             }
         }
         match ty {
             Ty::Hexa | Ty::Signed | Ty::Unsigned => {
-                if ty == Ty::Hexa && flags & PREFIX_HEX != 0 && maxlen > 3 {
-                    out.push(b'0' as u16);
-                    out.push(if flags & UPPER_HEX != 0 { b'X' } else { b'x' } as u16);
-                    maxlen = maxlen.wrapping_sub(2);
-                    len = len.wrapping_sub(2);
+                if ty == Ty::Hexa && flags & PREFIX_HEX != 0 {
+                    if maxlen > 3 {
+                        out.push(b'0' as u16);
+                        out.push(if flags & UPPER_HEX != 0 { b'X' } else { b'x' } as u16);
+                        maxlen = maxlen.saturating_sub(2);
+                    }
+                    // (Without room for the "0x", Wine leaves its 2 in len and copies two bytes
+                    // past the digits. Here they come off either way: only the digits are
+                    // copied, and maxlen isn't charged for units never written; issue 1020.)
+                    len = len.saturating_sub(2);
                 }
                 let sign = usize::from(ty != Ty::Unsigned && body.first() == Some(&(b'-' as u16)));
                 if sign == 1 {
@@ -599,7 +676,7 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
                 }
                 for _ in len..precision {
                     out.push(b'0' as u16);
-                    maxlen = maxlen.wrapping_sub(1);
+                    maxlen = maxlen.saturating_sub(1);
                 }
                 out.extend_from_slice(body.get(sign..len as usize).unwrap_or(&[]));
             }
@@ -608,17 +685,20 @@ fn wsprintf_core(ctx: &Context, fmt: &[u16], mut arg_addr: u32, wide: bool) -> (
         if flags & LEFTALIGN != 0 {
             for _ in precision..width {
                 out.push(b' ' as u16);
-                maxlen = maxlen.wrapping_sub(1);
+                maxlen = maxlen.saturating_sub(1);
             }
         }
-        maxlen = maxlen.wrapping_sub(len);
+        maxlen = maxlen.saturating_sub(len);
     }
+    // (maxlen only goes down, saturating at 0 (issue 1020: it wrapped below zero, and the next
+    // width was then bounded by ~4e9 instead of 1023). The result never counts more units than
+    // are stored.)
+    out.truncate(WSPRINTF_MAX_LEN - 1);
     let ret = if maxlen > 1 {
         out.len() as i32
     } else {
         WSPRINTF_MAX_LEN as i32
     };
-    out.truncate(WSPRINTF_MAX_LEN - 1);
     (out, ret)
 }
 
@@ -637,57 +717,89 @@ fn varargs_sp(ctx: &Context) -> u32 {
     }
 }
 
+/// wsprintf's format at `fmt`, as UTF-16 units (bytes for the A versions); None when it isn't
+/// readable (issue 1022: Windows faults reading it).
+fn wsprintf_format(ctx: &Context, fmt: u32, wide: bool) -> Option<Vec<u16>> {
+    if wide {
+        super::guestmem::wstr(&ctx.memory, fmt)
+    } else {
+        super::guestmem::cstr(&ctx.memory, fmt)
+            .map(|s| s.iter().map(|&b| b as u16).collect::<Vec<u16>>())
+    }
+}
+
+/// wsprintf's output and its NUL to `dst` (units of 2 bytes if `wide`); false, nothing written,
+/// when they don't fit in guest memory (issue 1022).
+fn wsprintf_store(ctx: &mut Context, dst: u32, out: &[u16], wide: bool) -> bool {
+    let bytes: Vec<u8> = if wide {
+        out.iter()
+            .chain([&0])
+            .flat_map(|u| u.to_le_bytes())
+            .collect()
+    } else {
+        out.iter().map(|&u| u as u8).chain([0]).collect()
+    };
+    crate::guest::write_user(&mut ctx.memory, dst, &bytes)
+}
+
+/// wsprintfA/W and wvsprintfA: format `fmt` with the arguments at `args` into `dst`. An
+/// unreadable format or an output buffer that isn't guest memory fails (0, ERROR_NOACCESS).
+fn wsprintf_to(ctx: &mut Context, name: &str, dst: u32, fmt: u32, args: u32, wide: bool) -> i32 {
+    let Some(format) = wsprintf_format(ctx, fmt, wide) else {
+        crate::guest::bad_pointer(name, fmt);
+        return 0;
+    };
+    let (out, ret) = wsprintf_core(ctx, &format, args, wide);
+    if !wsprintf_store(ctx, dst, &out, wide) {
+        crate::guest::bad_pointer(name, dst);
+        return 0;
+    }
+    ret
+}
+
 #[win32_derive::dllexport]
 pub fn wsprintfW(ctx: &mut Context) -> i32 {
     // Wine: dlls/user32/wsprintf.c wsprintfW (wvsnprintfW, ported as wsprintf_core).
     // Cdecl varargs: declared with no args so the wrapper leaves the caller's stack alone.
     // [sp] = return addr, [sp+slot] = dst, [sp+2*slot] = fmt, [sp+3*slot...] = args.
     let (sp, slot) = (varargs_sp(ctx), varargs_slot(ctx));
-    let dst = ctx.memory.read::<u32>(sp + slot);
+    let dst = ctx.memory.read::<u32>(sp.wrapping_add(slot));
     let fmt = ctx
         .memory
-        .read_wstr(ctx.memory.read::<u32>(sp + 2 * slot))
-        .into_vec();
-    let (out, ret) = wsprintf_core(ctx, &fmt, sp + 3 * slot, true);
-    for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
-        ctx.memory.write::<u16>(dst + 2 * i as u32, *u);
-    }
-    ret
+        .read::<u32>(sp.wrapping_add(slot.wrapping_mul(2)));
+    wsprintf_to(
+        ctx,
+        "wsprintfW",
+        dst,
+        fmt,
+        sp.wrapping_add(slot.wrapping_mul(3)),
+        true,
+    )
 }
 
 #[win32_derive::dllexport]
 pub fn wsprintfA(ctx: &mut Context) -> i32 {
     // Wine: dlls/user32/wsprintf.c wsprintfA (wvsnprintfA, ported as wsprintf_core).
     let (sp, slot) = (varargs_sp(ctx), varargs_slot(ctx));
-    let dst = ctx.memory.read::<u32>(sp + slot);
-    let fmt: Vec<u16> = ctx
+    let dst = ctx.memory.read::<u32>(sp.wrapping_add(slot));
+    let fmt = ctx
         .memory
-        .read_cstr(ctx.memory.read::<u32>(sp + 2 * slot))
-        .iter()
-        .map(|&b| b as u16)
-        .collect();
-    let (out, ret) = wsprintf_core(ctx, &fmt, sp + 3 * slot, false);
-    for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
-        ctx.memory.write::<u8>(dst + i as u32, *u as u8);
-    }
-    ret
+        .read::<u32>(sp.wrapping_add(slot.wrapping_mul(2)));
+    wsprintf_to(
+        ctx,
+        "wsprintfA",
+        dst,
+        fmt,
+        sp.wrapping_add(slot.wrapping_mul(3)),
+        false,
+    )
 }
 
 /// wvsprintfA: wsprintfA with its arguments in a va_list.
 #[win32_derive::dllexport]
 pub fn wvsprintfA(ctx: &mut Context, lpOutput: u32, lpFmt: u32, arglist: u32) -> i32 {
     // Wine: dlls/user32/wsprintf.c wvsprintfA.
-    let fmt: Vec<u16> = ctx
-        .memory
-        .read_cstr(lpFmt)
-        .iter()
-        .map(|&b| b as u16)
-        .collect();
-    let (out, ret) = wsprintf_core(ctx, &fmt, arglist, false);
-    for (i, u) in out.iter().chain(std::iter::once(&0)).enumerate() {
-        ctx.memory.write::<u8>(lpOutput + i as u32, *u as u8);
-    }
-    ret
+    wsprintf_to(ctx, "wvsprintfA", lpOutput, lpFmt, arglist, false)
 }
 
 #[win32_derive::dllexport]
@@ -781,6 +893,7 @@ pub fn SetSysColors(
 /// Window chrome isn't drawn here.
 #[win32_derive::dllexport]
 pub fn DrawFocusRect(_ctx: &mut Context, _hDC: u32, _lprc: u32) -> bool {
+    crate::faked::faked!("user32", "DrawFocusRect: nothing drawn"); // (issue 1031)
     true
 }
 
@@ -808,7 +921,10 @@ pub fn DefMDIChildProcA(
     wParam: u32,
     lParam: u32,
 ) -> u32 {
-    DefWindowProcW(ctx, hWnd, msg, wParam, lParam)
+    // Wine: dlls/user32/mdi.c DefMDIChildProcA ends in DefWindowProcA: an ANSI child's text
+    // messages are ANSI (issue 1016: it went to DefWindowProcW, WM_GETTEXT wrote UTF-16 into
+    // an ANSI buffer).
+    super::DefWindowProcA(ctx, hWnd, msg, wParam, lParam)
 }
 
 #[win32_derive::dllexport]

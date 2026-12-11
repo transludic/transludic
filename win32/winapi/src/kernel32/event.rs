@@ -299,6 +299,7 @@ fn wait_handles_held(
             }
             if timers && ms != 0 && !std::mem::take(&mut first) {
                 crate::winmm::run_timers(ctx);
+                crate::dsound::wait_pump(ctx);
             }
             let mut k = lock();
             if all {
@@ -347,6 +348,11 @@ fn wait_handles_held(
                 .then(|| crate::winmm::next_timer_in(now))
                 .flatten()
                 .map(|ms| ms as u32);
+            // And when dsound has a buffer to mix for its position notifications (issue 1341).
+            let winmm = [winmm, timers.then(crate::dsound::next_mix_in).flatten()]
+                .into_iter()
+                .flatten()
+                .min();
             // Waitable timers among the handles: wake when the first is due.
             let k = lock();
             let due = handles

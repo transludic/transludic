@@ -59,7 +59,12 @@ pub fn LoadImageA(
     let res_name = if is_intresource(name.addr) {
         exe::ResourceName::Id(name.addr)
     } else {
-        wide = widestring::U16String::from_str(&ctx.memory.read_str(name.addr).to_string());
+        // (An unreadable name: Windows faults reading it; NULL here, issue 1022.)
+        let Some(s) = super::guestmem::str_a(&ctx.memory, name.addr) else {
+            crate::guest::bad_pointer("LoadImageA", name.addr);
+            return HANDLE::null();
+        };
+        wide = widestring::U16String::from_str(&s);
         exe::ResourceName::Name(&wide)
     };
     let found = kernel32::lock().find_resource_in(
@@ -123,17 +128,19 @@ pub type HMENU = u32;
 
 /// The module's RT_ACCELERATOR resource (its address is the handle; TranslateAccelerator doesn't
 /// translate yet), or null with ERROR_RESOURCE_NAME_NOT_FOUND.
+// Wine: dlls/user32/resource.c LoadAcceleratorsA (LoadAcceleratorsW of the resource).
 #[win32_derive::dllexport]
 pub fn LoadAcceleratorsA(ctx: &mut Context, hInstance: HINSTANCE, lpTableName: u32) -> HACCEL {
     let name_s;
     let name = if lpTableName >> 16 == 0 {
         exe::ResourceName::Id(lpTableName)
     } else {
-        name_s = ctx
-            .memory
-            .read_str(lpTableName)
-            .encode_utf16()
-            .collect::<Vec<u16>>();
+        // (An unreadable name: Windows faults reading it; NULL here, issue 1022.)
+        let Some(s) = super::guestmem::str_a(&ctx.memory, lpTableName) else {
+            crate::guest::bad_pointer("LoadAcceleratorsA", lpTableName);
+            return 0;
+        };
+        name_s = s.encode_utf16().collect::<Vec<u16>>();
         exe::ResourceName::Name(crate::kernel32::memory_wstr(&name_s))
     };
     let at = kernel32::find_resource_addr(ctx, hInstance, name, exe::ResourceName::Id(9));
@@ -207,7 +214,7 @@ pub fn LoadStringW(
     let Some(bytes) = find_string(ctx, hInstance, uID & 0xffff) else {
         // No such string: 0, and an empty string in the buffer (as LoadStringA).
         if cchBufferMax > 0 {
-            ctx.memory.write::<u16>(lpBuffer.addr, 0);
+            let _ = crate::guest::write_user(&mut ctx.memory, lpBuffer.addr, &[0, 0]);
         }
         return 0;
     };
@@ -216,14 +223,21 @@ pub fn LoadStringW(
         // 0: lpBuffer receives a read-only pointer to the string in the resource (not
         // terminated), and the result is its length.
         let at = bytes.as_ptr() as usize - ctx.memory.as_ptr() as usize;
-        ctx.memory.write::<u32>(lpBuffer.addr, at as u32);
+        if !crate::guest::write_user(&mut ctx.memory, lpBuffer.addr, &(at as u32).to_le_bytes()) {
+            crate::guest::bad_pointer("LoadStringW", lpBuffer.addr);
+            return 0;
+        }
         return chars as i32;
     }
     // Truncated to the buffer, which always gets a terminator.
     let n = chars.min(cchBufferMax as usize - 1);
-    let buf = bytes[..n * 2].to_vec();
-    ctx.memory[lpBuffer.addr..][..n * 2].copy_from_slice(&buf);
-    ctx.memory.write::<u16>(lpBuffer.addr + n as u32 * 2, 0);
+    // (The units and the terminator, stored only if the buffer is guest memory: issue 1022.)
+    let mut buf = bytes.get(..n * 2).unwrap_or_default().to_vec();
+    buf.extend_from_slice(&[0, 0]);
+    if !crate::guest::write_user(&mut ctx.memory, lpBuffer.addr, &buf) {
+        crate::guest::bad_pointer("LoadStringW", lpBuffer.addr);
+        return 0;
+    }
     n as i32
 }
 
@@ -252,8 +266,12 @@ pub fn LoadStringA(
     };
     let text: Vec<u8> = bytes
         .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .map(|u| if u < 0x100 { u as u8 } else { b'?' })
+        .filter_map(|c| <[u8; 2]>::try_from(c).ok())
+        .map(u16::from_le_bytes)
+        // To the ANSI code page, 1252, '?' for what it lacks (Wine: LoadStringA's
+        // RtlUnicodeToMultiByteN; issue 1029: Latin-1 was assumed, so U+2019 and U+2026
+        // became '?' and U+0080..U+009F went out as they were).
+        .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
         .collect();
     if cchBufferMax <= 0 {
         return 0; // (a read-only pointer to the resource would be returned for W only)
