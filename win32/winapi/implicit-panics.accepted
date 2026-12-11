@@ -1791,7 +1791,6 @@ heap.rs::FreeList::alloc::arith::(size-4-requested) 1
 heap.rs::FreeList::alloc::arith::addr+4 2
 heap.rs::FreeList::alloc::arith::addr+size 1
 heap.rs::FreeList::alloc::arith::free.addr+=size 1
-heap.rs::FreeList::alloc::arith::free.size-=size 1
 heap.rs::FreeList::alloc::index::self.nodes[i] 1
 heap.rs::FreeList::free::arith::addr-4 1
 heap.rs::FreeList::new::arith::(size-(start-addr)) 1
@@ -1810,7 +1809,6 @@ heap.rs::FreeNode::range::arith::self.addr+self.size 1
 heap.rs::Heap::alloc::explicit::panic!("heap{:#x}({})outofmemoryfor{size:#x}bytes",self.addr,self.desc) 1
 heap.rs::Heap::alloc_big::arith::(block-4-requested) 1
 heap.rs::Heap::alloc_big::arith::header+4 2
-heap.rs::Heap::alloc_big::arith::start+4 1
 heap.rs::Heap::alloc_big::arith::start+range_size 2
 heap.rs::Heap::big_blocks::arith::r.end-r.start 1
 heap.rs::Heap::new::arith::addr+size 1
