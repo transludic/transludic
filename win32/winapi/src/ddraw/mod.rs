@@ -24,6 +24,8 @@ mod tests_focus_window;
 #[cfg(test)]
 mod tests_raster;
 #[cfg(test)]
+mod tests_two_objects;
+#[cfg(test)]
 mod wine_probe_tests;
 #[cfg(test)]
 mod wine_probe_tests_enum;
@@ -90,6 +92,12 @@ impl std::fmt::Debug for GUID {
 #[derive(Default)]
 pub struct State {
     pub ddraw: RefCell<Option<DirectDraw>>,
+    /// Earlier DirectDraw objects a later DirectDrawCreate replaced while they were still
+    /// referenced: their interfaces stay callable with their own settings (get_ddraw, AddRef,
+    /// Release, QueryInterface). What goes through `ddraw_iface` (d3dim's IDirect3D*, a
+    /// surface's GetDDInterface, GetSurfaceFromDC) answers for the current object (faked! in
+    /// `create`).
+    pub replaced: RefCell<Vec<DirectDraw>>,
     pub surf: RefCell<HashMap<u32, Rc<RefCell<Surface>>>>,
     pub palette: RefCell<HashMap<u32, Rc<RefCell<Palette>>>>,
     pub clipper: RefCell<HashMap<u32, clipper::Clipper>>,
@@ -99,12 +107,19 @@ impl State {
     /// The live DirectDraw object `ptr` is an interface of, or None (a released or unknown
     /// object: callers answer DDERR_INVALIDOBJECT).
     pub fn get_ddraw(&self, ptr: u32) -> Option<RefMut<'_, DirectDraw>> {
+        if ptr == 0 {
+            return None;
+        }
         RefMut::filter_map(self.ddraw.borrow_mut(), |ddraw| {
-            ddraw
-                .as_mut()
-                .filter(|dd| ptr != 0 && dd.ifaces.contains(&ptr))
+            ddraw.as_mut().filter(|dd| dd.ifaces.contains(&ptr))
         })
         .ok()
+        .or_else(|| {
+            RefMut::filter_map(self.replaced.borrow_mut(), |r| {
+                r.iter_mut().find(|dd| dd.ifaces.contains(&ptr))
+            })
+            .ok()
+        })
     }
 }
 

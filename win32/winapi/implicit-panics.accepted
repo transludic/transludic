@@ -2322,7 +2322,6 @@ msvcrt/heap.rs::alloc::arith::p-4 1
 msvcrt/heap.rs::alloc::arith::p-8 1
 msvcrt/heap.rs::realloc::arith::pasusize+n 1
 msvcrt/heap.rs::release::arith::p-8 1
-msvcrt/heap.rs::size_of::arith::p-4 1
 msvcrt/math.rs::math_error::arith::d+16 2
 msvcrt/math.rs::math_error::arith::d+8 1
 msvcrt/math.rs::math_error::arith::e+2*ps.max(4) 1
@@ -2483,7 +2482,6 @@ msvcrt/stdio.rs::fd_read::slice::ctx.memory[dst..][..countasusize] 1 # burn-down
 msvcrt/stdio.rs::fd_read::index::buf[i+1] 1
 msvcrt/stdio.rs::fd_read::index::buf[i] 1
 msvcrt/stdio.rs::fd_read::index::buf[kept] 2
-msvcrt/stdio.rs::fgetc::arith::super::tls(ctx)+super::Tls::SIZE-4 1
 msvcrt/stdio.rs::fgets::arith::buf+i 2
 msvcrt/stdio.rs::fgets::arith::buf+i-1 1
 msvcrt/stdio.rs::fgets::arith::i+=1 1
@@ -2499,7 +2497,6 @@ msvcrt/stdio.rs::fwrite::div::file_write(ctx,file,&data)asu32/size 1
 msvcrt/stdio.rs::fwrite::slice::ctx.memory[buf..][..totalasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/stdio.rs::iob::arith::iob+size*iasu32 1
 msvcrt/stdio.rs::iob::arith::size*IOB_ENTRIES 1
-msvcrt/stdio.rs::new_fd::unwrap::(3..).find(|&i|st.fds.get(i).is_none_or(|f|f.is_none())).unwrap() 1
 msvcrt/stdio.rs::new_file::arith::base+size*i 1
 msvcrt/stdio.rs::open::str-slice::mode[1..] 1
 msvcrt/stdio.rs::puts::arith::iob(ctx)+file_size(ctx) 1
@@ -2593,8 +2590,6 @@ msvcrt/time.rs::civil::arith::yoe+era*400+(m<=2)asi64 1
 msvcrt/time.rs::civil::arith::yoe/100 1
 msvcrt/time.rs::civil::arith::yoe/4 1
 msvcrt/time.rs::civil::arith::z-era*146_097 1
-msvcrt/time.rs::clock::arith::((now-start)/1_000_000) 1
-msvcrt/time.rs::clock::arith::(now-start) 1
 msvcrt/time.rs::now::arith::tz_minutesasi64*60 1
 ole32.rs::CoCreateGuid::arith::pguid+4*i 1
 ole32.rs::StringFromGUID2::arith::lpsz+2*iasu32 1
