@@ -1068,7 +1068,8 @@ mod tests {
             );
             put(&mut ctx, 1, 1, 11025, 8);
             assert_eq!(waveOutOpen(&mut ctx, 0, 0, fmt, 0, 0, WAVE_FORMAT_QUERY), 0);
-            put(&mut ctx, 1, 2, 44100, 24);
+            // Plain WAVEFORMATEX of more than two channels (wave.c validate_fmt: BADFORMAT).
+            put(&mut ctx, 1, 3, 44100, 16);
             assert_eq!(
                 waveOutOpen(&mut ctx, phwo, 0, fmt, 0, 0, 0),
                 WAVERR_BADFORMAT
