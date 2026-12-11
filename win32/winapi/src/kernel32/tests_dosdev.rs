@@ -126,3 +126,26 @@ fn list_buffer_sizes() {
     assert_eq!(QueryDosDeviceW(&mut ctx, 0, BUF, 3), 0);
     assert_eq!(GetLastError(&mut ctx), ERROR_INSUFFICIENT_BUFFER);
 }
+
+/// An output buffer in the null page is an access violation on Windows and Wine (the target is
+/// written unguarded): here ERROR_NOACCESS (guest::bad_pointer), page 0 untouched.
+#[test]
+fn null_page_target_is_refused() {
+    let mut ctx = context();
+    put_a(&mut ctx, NAME, "C:");
+    let page0 = |ctx: &runtime::Context| {
+        (0..0x100u32)
+            .map(|i| ctx.memory.read::<u8>(i))
+            .collect::<Vec<u8>>()
+    };
+    let before = page0(&ctx);
+    for buf in [0u32, 0x10] {
+        set_last_error(0xdeadbeef);
+        assert_eq!(QueryDosDeviceA(&mut ctx, NAME, buf, 100), 0, "{buf:#x}");
+        assert_eq!(GetLastError(&mut ctx), 998);
+        set_last_error(0xdeadbeef);
+        assert_eq!(QueryDosDeviceW(&mut ctx, 0, buf, 100), 0, "{buf:#x}");
+        assert_eq!(GetLastError(&mut ctx), 998);
+    }
+    assert_eq!(page0(&ctx), before);
+}

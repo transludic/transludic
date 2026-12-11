@@ -83,7 +83,7 @@ fn store(
 ) -> u32 {
     match result {
         Ok(bytes) => {
-            if !crate::guest::write_bytes(&mut ctx.memory, addr, &bytes) {
+            if !crate::guest::write_user(&mut ctx.memory, addr, &bytes) {
                 crate::guest::bad_pointer(call, addr);
                 return 0;
             }
