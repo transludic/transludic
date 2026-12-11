@@ -215,7 +215,7 @@ impl Heap {
             }
         };
         runtime::note_guest_top(start + range_size);
-        let header = start + LARGE_HEADER_AT;
+        let header = start.wrapping_add(LARGE_HEADER_AT);
         mem.write::<u32>(header, block | (block - 4 - requested));
         self.big
             .borrow_mut()
@@ -422,17 +422,18 @@ impl FreeList {
         };
         let free = &mut self.nodes[i];
         let gap = pad(free.addr);
-        let addr = free.addr + gap;
-        let rest = free.size - gap - size;
+        // (The fit check above: gap + size <= free.size.)
+        let addr = free.addr.wrapping_add(gap);
+        let rest = free.size.saturating_sub(gap).saturating_sub(size);
         if gap > 0 {
             // The pad stays a free block (a multiple of 8, as blocks are) before this one, and
             // what follows the block, if anything, is one after it.
             free.size = gap;
             if rest > 0 {
                 self.nodes.insert(
-                    i + 1,
+                    i.saturating_add(1),
                     FreeNode {
-                        addr: addr + size,
+                        addr: addr.wrapping_add(size),
                         size: rest,
                     },
                 );
