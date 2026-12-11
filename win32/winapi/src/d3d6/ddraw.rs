@@ -257,7 +257,13 @@ fn set_cooperative_level_inner(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 
         return DD_OK;
     }
     let new = exclusive.then_some(hwnd);
-    let old = std::mem::replace(&mut lock().exclusive_window, new);
+    let old = {
+        let mut st = lock();
+        if new.is_some() {
+            st.device_lost = false; // Wine: ddraw_set_cooperative_level, NOT_RESTORED
+        }
+        std::mem::replace(&mut st.exclusive_window, new)
+    };
     if let Some(old) = old.filter(|_| old != new) {
         crate::ddraw::focus_window::release(old);
     }
@@ -271,22 +277,41 @@ fn set_cooperative_level_inner(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 
 /// wined3d_swapchain_activate, through device_process_message; issue 1239). Deactivated, the
 /// registry's mode comes back (wined3d_restore_display_modes: WM_DISPLAYCHANGE on a change; the
 /// program's SetDisplayMode stays to be restored by RestoreDisplayMode or the last Release) and
-/// a shown window is minimized (ShowWindow(SW_MINIMIZE)); activated, the program's mode is
-/// applied again (WINED3D_RESTORE_MODE_ON_ACTIVATE). Not for another window than d3d6's
-/// exclusive one.
+/// a shown window is minimized (ShowWindow(SW_MINIMIZE)); activated after that (only then: the
+/// web host's Activate sends WM_ACTIVATEAPP(TRUE) on every focus return), a minimized window is
+/// restored and the program's last SetDisplayMode mode is applied again
+/// (WINED3D_RESTORE_MODE_ON_ACTIVATE; Wine applies the swapchain's mode, ddraw's
+/// DirectDraw::swapchain_mode). Not for another window than d3d6's exclusive one.
 pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
-    let (exclusive, mode) = {
-        let st = lock();
-        (st.exclusive_window == Some(window), st.mode)
+    let (proceed, mode) = {
+        let mut st = lock();
+        let exclusive = st.exclusive_window == Some(window);
+        let proceed = exclusive
+            && if activate {
+                std::mem::take(&mut st.device_lost)
+            } else {
+                st.device_lost = true;
+                true
+            };
+        (proceed, st.mode)
     };
-    if !exclusive {
+    if !proceed {
         return;
     }
     crate::faked::faked!(
         "ddraw",
-        "d3d6: exclusive-mode WM_ACTIVATEAPP: no window refit to the mode, no device loss, no screensaver switch"
+        "d3d6: exclusive-mode WM_ACTIVATEAPP: no window refit to the mode, no device loss (TestCooperativeLevel stays DD_OK), no screensaver switch; activation sets the last SetDisplayMode's mode, not the swapchain's"
     );
     if activate {
+        let hwnd = crate::user32::HWND::from_raw(window);
+        if crate::user32::IsIconic(ctx, hwnd) {
+            crate::faked::faked!(
+                kind: "differs",
+                "ddraw",
+                "d3d6: exclusive window's WM_ACTIVATEAPP(TRUE) restores it from minimized (Windows: the user's taskbar click; the web host has no taskbar)"
+            );
+            crate::user32::ShowWindow(ctx, hwnd, 9); // SW_RESTORE
+        }
         if let Some(mode) = mode {
             if crate::user32::set_mode(Some(mode)) {
                 crate::user32::broadcast_display_change(ctx);

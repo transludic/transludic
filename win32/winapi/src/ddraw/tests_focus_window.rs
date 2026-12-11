@@ -224,3 +224,102 @@ fn activate_app_restores_and_reapplies_the_mode() {
         },
     );
 }
+
+/// An exclusive DirectDraw at 800x600x32 on the test window, the window activated (issue 1385).
+fn exclusive_at_800() -> (Context, u32, u32) {
+    let (mut ctx, w, _log) = setup("ddraw");
+    let dd = create(&mut ctx);
+    assert_eq!(
+        IDirectDraw::SetDisplayMode(&mut ctx, dd, 800, 600, 32),
+        DD::OK
+    );
+    assert_eq!(
+        IDirectDraw::SetCooperativeLevel(&mut ctx, dd, w, EXCLUSIVE_FULLSCREEN),
+        DD::OK
+    );
+    assert_eq!(crate::user32::GetForegroundWindow(&mut ctx).to_raw(), w);
+    (ctx, dd, w)
+}
+
+/// The web host's Activate posts WM_ACTIVATEAPP(TRUE) on every focus return, with no
+/// WM_ACTIVATEAPP(FALSE) before it (round-1 review (a)). On Windows the exclusive program's
+/// activation follows a loss of it (Wine: device_parent_activate moves DDRAW_DEVICE_STATE_LOST
+/// to NOT_RESTORED only), so an activation with no deactivation before it neither sets ddraw's
+/// mode again nor refits the window.
+#[test]
+fn activate_app_without_deactivation_changes_nothing() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::activate_app_without_deactivation_changes_nothing"
+        ),
+        || {
+            let (mut ctx, dd, w) = exclusive_at_800();
+            let ctx = &mut ctx;
+            let other = (1024, 768, 32);
+            crate::user32::set_mode(Some(other));
+            DDrawWindowProc(ctx, w, 0x001c, 1, 0); // WM_ACTIVATEAPP(TRUE), no FALSE before
+            assert_eq!(crate::user32::display_mode(), other);
+            // A real loss and return still apply ddraw's mode (ddraw1.c:3305).
+            DDrawWindowProc(ctx, w, 0x001c, 0, 0);
+            DDrawWindowProc(ctx, w, 0x001c, 1, 0);
+            assert_eq!(crate::user32::display_mode(), (800, 600, 32));
+            // A second activation is the host's again: nothing.
+            crate::user32::set_mode(Some(other));
+            DDrawWindowProc(ctx, w, 0x001c, 1, 0);
+            assert_eq!(crate::user32::display_mode(), other);
+            assert_eq!(IDirectDraw::Release(ctx, dd), 0);
+        },
+    );
+}
+
+/// Deactivation minimizes the exclusive window (ShowWindow(SW_MINIMIZE)); on Windows the user
+/// restores it from the taskbar, which the web host doesn't have: its activation restores it
+/// (round-1 review (b); Wine's test does ShowWindow(SW_RESTORE), ddraw1.c:3293).
+#[test]
+fn activate_app_restores_a_minimized_window() {
+    in_own_process(
+        concat!(module_path!(), "::activate_app_restores_a_minimized_window"),
+        || {
+            let (mut ctx, dd, w) = exclusive_at_800();
+            let ctx = &mut ctx;
+            DDrawWindowProc(ctx, w, 0x001c, 0, 0);
+            assert!(crate::user32::IsIconic(ctx, HWND::from_raw(w)));
+            DDrawWindowProc(ctx, w, 0x001c, 1, 0);
+            assert!(!crate::user32::IsIconic(ctx, HWND::from_raw(w)));
+            assert!(crate::user32::IsWindowVisible(ctx, HWND::from_raw(w)));
+            assert_eq!(IDirectDraw::Release(ctx, dd), 0);
+        },
+    );
+}
+
+/// TestCooperativeLevel while the device is lost after a deactivation (round-1 review (c); Wine:
+/// dlls/ddraw/ddraw.c ddraw7_TestCooperativeLevel, DDERR_NOEXCLUSIVEMODE while device_state is
+/// DDRAW_DEVICE_STATE_LOST, which device_parent_activate(FALSE) sets and (TRUE) clears, as does
+/// an exclusive SetCooperativeLevel, ddraw_set_cooperative_level).
+#[test]
+fn test_cooperative_level_is_noexclusivemode_while_lost() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::test_cooperative_level_is_noexclusivemode_while_lost"
+        ),
+        || {
+            let (mut ctx, dd, w) = exclusive_at_800();
+            let ctx = &mut ctx;
+            assert_eq!(methods::test_cooperative_level(dd), DD::OK);
+            DDrawWindowProc(ctx, w, 0x001c, 0, 0);
+            assert_eq!(methods::test_cooperative_level(dd), DD::ERR_NOEXCLUSIVEMODE);
+            DDrawWindowProc(ctx, w, 0x001c, 1, 0);
+            assert_eq!(methods::test_cooperative_level(dd), DD::OK);
+
+            DDrawWindowProc(ctx, w, 0x001c, 0, 0);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, w, EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            assert_eq!(methods::test_cooperative_level(dd), DD::OK);
+            assert_eq!(IDirectDraw::Release(ctx, dd), 0);
+        },
+    );
+}

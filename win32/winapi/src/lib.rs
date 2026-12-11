@@ -934,11 +934,19 @@ pub(crate) mod test_util {
             // A bounded wait: a child that hangs (a guest callback popping the wrong number
             // of arguments loops forever) ends itself and fails the test instead of holding a
             // build slot.
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_secs(300));
-                eprintln!("in_own_process: test still running after 300 s, aborting");
-                std::process::abort();
-            });
+            // THESEUS_OWN_PROCESS_TIMEOUT: the limit in seconds (300; 0 for none), for a
+            // loaded host.
+            let secs = envvar::var("THESEUS_OWN_PROCESS_TIMEOUT")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(300);
+            if secs != 0 {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    eprintln!("in_own_process: test still running after {secs} s, aborting");
+                    std::process::abort();
+                });
+            }
             f();
             return String::new();
         }

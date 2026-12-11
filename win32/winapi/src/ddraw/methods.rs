@@ -307,11 +307,15 @@ pub fn flip_to_gdi_surface(this: u32) -> DD {
     DD::OK
 }
 
-/// Wine: dlls/ddraw/ddraw.c ddraw7_TestCooperativeLevel: DDERR_NOEXCLUSIVEMODE when the
-/// device is lost; it never is here (nothing takes the display away).
+/// Wine: dlls/ddraw/ddraw.c ddraw7_TestCooperativeLevel: DDERR_NOEXCLUSIVEMODE while the
+/// device is lost (DDRAW_DEVICE_STATE_LOST: the exclusive window's WM_ACTIVATEAPP(FALSE) until
+/// its WM_ACTIVATEAPP(TRUE) or an exclusive SetCooperativeLevel; DirectDraw::device_lost).
 pub fn test_cooperative_level(this: u32) -> DD {
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
+    }
+    if state().get_ddraw(this).is_some_and(|dd| dd.device_lost) {
+        return DD::ERR_NOEXCLUSIVEMODE;
     }
     DD::OK
 }
@@ -1178,6 +1182,13 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
     if was_exclusive && (window != old_window || !exclusive) {
         super::focus_window::release(old_window);
     }
+    if exclusive {
+        // Wine: an exclusive SetCooperativeLevel on another window than the global
+        // exclusive_window (NULL after a deactivation) makes device_state NOT_RESTORED.
+        if let Some(mut dd) = state().get_ddraw(this) {
+            dd.device_lost = false;
+        }
+    }
     if exclusive && (window != old_window || !was_exclusive) {
         super::focus_window::acquire(ctx, window, "ddraw");
     }
@@ -1185,15 +1196,20 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
 }
 
 /// The exclusive window's WM_ACTIVATEAPP, from ddraw's window procedure (Wine:
-/// dlls/wined3d/wined3d_main.c device_process_message -> dlls/wined3d/swapchain.c
-/// wined3d_swapchain_activate, with ddraw's WINED3D_RESTORE_MODE_ON_ACTIVATE and
+/// dlls/wined3d/device.c device_process_message -> dlls/wined3d/swapchain.c
+/// wined3d_swapchain_activate, and dlls/ddraw/ddraw.c device_parent_activate; with ddraw's
+/// WINED3D_RESTORE_MODE_ON_ACTIVATE and
 /// WINED3D_FOCUS_MESSAGES; issue 1239; tests/ddraw1.c test_coop_level_mode_set,
 /// exclusive_focus_loss_messages and exclusive_focus_restore_messages).
-/// - Activated: the window takes the swapchain mode's size (SetWindowPos(NULL, 0, 0, w, h,
-///   SWP_NOACTIVATE | SWP_NOZORDER)), then that mode is set again; a change refits the window and
+/// - Activated, only after a deactivation (DirectDraw::device_lost; the web host's Activate sends
+///   WM_ACTIVATEAPP(TRUE) on every focus return, Windows only after a loss): a minimized window
+///   is restored (the web host has no taskbar to do it), the window takes the swapchain mode's
+///   size (SetWindowPos(NULL, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER)), then that mode is set
+///   again; a change refits the window and
 ///   is broadcast as for SetDisplayMode, and the surfaces are lost
 ///   (device_parent_activate(TRUE) only moves LOST to NOT_RESTORED).
-/// - Deactivated: the registry's mode comes back (wined3d_restore_display_modes: the window
+/// - Deactivated: the device is lost (TestCooperativeLevel is DDERR_NOEXCLUSIVEMODE), the
+///   registry's mode comes back (wined3d_restore_display_modes: the window
 ///   refitted, WM_DISPLAYCHANGE; DDRAW_RESTORE_MODE stays, so RestoreDisplayMode or the last
 ///   Release still restore), the surfaces are lost (device_parent_activate(FALSE)), and a shown
 ///   window is minimized (ShowWindow(SW_MINIMIZE)); nothing of the object is touched after that,
@@ -1201,12 +1217,30 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
 /// A window no DirectDraw object holds exclusively is left alone.
 pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
     use crate::user32::fullscreen::{SWP_NOACTIVATE, SWP_NOZORDER, set_window_pos_notified};
-    let Some(swapchain_mode) = with_exclusive_owner(window, |dd| {
-        if !activate {
+    // Wine: device_parent_activate: LOST on deactivation; activation moves LOST on.
+    let Some(owner) = with_exclusive_owner(window, |dd| {
+        if activate {
+            if !std::mem::take(&mut dd.device_lost) {
+                return None;
+            }
+            if let Some((_, _, bpp)) = dd.swapchain_mode {
+                dd.bytes_per_pixel = bpp >> 3;
+            }
+        } else {
+            dd.device_lost = true;
             dd.mode_changed = true;
+            dd.bytes_per_pixel = 4; // the registry mode's 32 bits, as RestoreDisplayMode
         }
-        dd.swapchain_mode
+        Some(dd.swapchain_mode)
     }) else {
+        return;
+    };
+    let Some(swapchain_mode) = owner else {
+        crate::faked::faked!(
+            kind: "differs",
+            "ddraw",
+            "exclusive window's WM_ACTIVATEAPP(TRUE) with no deactivation before it (the web host's focus return) does nothing (Wine reapplies the mode on every one)"
+        );
         return;
     };
     crate::faked::faked!(
@@ -1214,6 +1248,15 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
         "exclusive-mode WM_ACTIVATEAPP: no screensaver switch, and a lost device is only a mode change (surfaces lost, Restore works)"
     );
     if activate {
+        let hwnd = crate::user32::HWND::from_raw(window);
+        if crate::user32::IsIconic(ctx, hwnd) {
+            crate::faked::faked!(
+                kind: "differs",
+                "ddraw",
+                "exclusive window's WM_ACTIVATEAPP(TRUE) restores it from minimized (Windows: the user's taskbar click; the web host has no taskbar)"
+            );
+            crate::user32::ShowWindow(ctx, hwnd, 9); // SW_RESTORE
+        }
         let (w, h, _) = swapchain_mode.unwrap_or_else(crate::user32::display_mode);
         let (w, h) = (
             i32::try_from(w).unwrap_or(i32::MAX),

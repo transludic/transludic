@@ -135,7 +135,8 @@ pub fn window_proc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: 
     if e.active {
         match msg {
             WM_DESTROY => release(hwnd),
-            // Wine: device_process_message -> wined3d_swapchain_activate: on activation the
+            // Wine: dlls/wined3d/device.c device_process_message -> dlls/wined3d/swapchain.c
+            // wined3d_swapchain_activate (and dlls/ddraw/ddraw.c device_parent_activate): on activation the
             // window is refitted and ddraw's mode reapplied; on deactivation the registry's mode
             // comes back, the device is lost and the window minimized (issue 1239).
             WM_ACTIVATEAPP => match e.dll {
