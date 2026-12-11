@@ -76,9 +76,12 @@ fn effective(access: u32, share: u32) -> (u32, u32) {
 
 /// The name files are matched by: `name`'s real host path, lower case.
 pub(super) fn key(name: &str) -> String {
-    super::file::resolve_real(name)
-        .to_string_lossy()
-        .to_lowercase()
+    key_of(&super::file::resolve_real(name))
+}
+
+/// The name a file at real host path `real` is matched by.
+pub(super) fn key_of(real: &std::path::Path) -> String {
+    real.to_string_lossy().to_lowercase()
 }
 
 /// Whether an open of `key` with `access` and `share` conflicts with an open handle. A handle
@@ -110,11 +113,6 @@ pub(super) fn conflicts(key: &str, access: u32, share: u32) -> bool {
     !live.is_empty()
 }
 
-/// Whether any handle is recorded (the common case of none skips the name's resolution).
-pub(super) fn any_open() -> bool {
-    !OPENS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-}
-
 /// Record handle `handle`, opened on `key` with `access` and `share`.
 pub(super) fn add(handle: u32, key: String, access: u32, share: u32) {
     let (access, share) = effective(access, share);
@@ -134,14 +132,15 @@ pub(crate) fn forget(handle: u32) {
     }
 }
 
-/// Whether a live handle open on `key` doesn't share FILE_SHARE_DELETE (a delete or rename
+/// Whether a live handle open on guest file `name` doesn't share FILE_SHARE_DELETE (a delete or rename
 /// Windows refuses).
-pub(super) fn delete_unshared(key: &str) -> bool {
+pub(super) fn delete_unshared(name: &str) -> bool {
     let holders: Vec<u32> = {
         let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
         if opens.is_empty() {
             return false;
         }
+        let key = key(name);
         opens
             .iter()
             .filter(|o| o.key == key && o.share & FILE_SHARE_DELETE == 0)

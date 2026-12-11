@@ -172,7 +172,7 @@ pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
     let site = super::file::resolve_site(name);
     // Windows refuses to delete a file an open handle doesn't share FILE_SHARE_DELETE with
     // (ERROR_SHARING_VIOLATION); the host deletes it anyway (share.rs, issue 1387).
-    if super::share::delete_unshared(&super::share::key(name)) {
+    if super::share::delete_unshared(name) {
         crate::faked::faked!(
             kind: "differs",
             "kernel32",
@@ -832,7 +832,7 @@ pub fn DeleteFileW(ctx: &mut Context, lpFileName: Ptr<u16>) -> bool {
 fn move_file(from: &str, to: &str, replace: bool) -> bool {
     // Windows refuses to rename a file an open handle doesn't share FILE_SHARE_DELETE with
     // (ERROR_SHARING_VIOLATION); the host renames it anyway (share.rs, issue 1387).
-    if super::share::delete_unshared(&super::share::key(from)) {
+    if super::share::delete_unshared(from) {
         crate::faked::faked!(
             kind: "differs",
             "kernel32",

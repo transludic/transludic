@@ -684,36 +684,11 @@ pub fn CreateFileA(
 /// While no file is read-only and `attrs` doesn't ask for it, this is create_file itself (whose
 /// missing-file fast path a program retrying a missing file every frame relies on).
 ///
-/// `share` is the open's share mode (share.rs, issue 1387): an open an open handle's access or
-/// share mode doesn't allow fails with ERROR_SHARING_VIOLATION before anything is opened, created
-/// or truncated (Wine: the server's check_sharing, inside NtCreateFile); CREATE_NEW reports an
-/// existing file first (ERROR_FILE_EXISTS, the name collision).
+/// `share` is the open's share mode, checked in create_file (share.rs, issue 1387).
 pub(super) fn create_file_with_attributes(
     name: &str,
     access: u32,
     share: u32,
-    disposition: CreationDisposition,
-    attrs: u32,
-) -> crate::HANDLE {
-    let sharing = !matches!(disposition, CreationDisposition::CREATE_NEW);
-    if sharing
-        && super::share::any_open()
-        && super::share::conflicts(&super::share::key(name), access, share)
-        && host::fs::exists(&resolve_path(name))
-    {
-        super::set_last_error(32); // ERROR_SHARING_VIOLATION
-        return crate::HANDLE::invalid();
-    }
-    let h = open_with_attributes(name, access, disposition, attrs);
-    if !h.is_invalid() && handle_path(h.to_raw()).is_some() {
-        super::share::add(h.to_raw(), super::share::key(name), access, share);
-    }
-    h
-}
-
-fn open_with_attributes(
-    name: &str,
-    access: u32,
     disposition: CreationDisposition,
     attrs: u32,
 ) -> crate::HANDLE {
@@ -726,7 +701,7 @@ fn open_with_attributes(
     let bad_truncate =
         matches!(disposition, CreationDisposition::TRUNCATE_EXISTING) && access & 0x4000_0000 == 0;
     if bad_truncate || !read_only && !super::wide::any_read_only() {
-        return create_file(name, access, disposition, attrs);
+        return create_file(name, access, disposition, attrs, Some(share));
     }
     let path = resolve_path(name);
     let marked = super::wide::read_only_attr(&path) != 0;
@@ -743,7 +718,7 @@ fn open_with_attributes(
     }
     let existed = host::fs::exists(&path);
     let replaces = matches!(disposition, CreationDisposition::CREATE_ALWAYS);
-    let h = create_file(name, access, disposition, attrs);
+    let h = create_file(name, access, disposition, attrs, Some(share));
     if !h.is_invalid() && (!existed || replaces) {
         // Resolved again: create_file may have copied an overlaid file up to the real tree,
         // and the mark belongs on that copy, never on the shared overlay's.
@@ -935,11 +910,15 @@ fn access_grants(access: u32, write: bool) -> bool {
     access & (rights | GENERIC_ALL) != 0
 }
 
+///
+/// `share`: CreateFileA/W's share mode, checked against the file's open handles and recorded
+/// with the new one (share.rs, issue 1387); None for kernel32's own opens (GetTempFileName's).
 pub(super) fn create_file(
     name: &str,
     dwDesiredAccess: u32,
     dwCreationDisposition: CreationDisposition,
     dwFlagsAndAttributes: u32,
+    share: Option<u32>,
 ) -> crate::HANDLE {
     // An empty name isn't a file (it would resolve to the current directory, whose reads fail
     // forever): the Dark Engine opens "" for an unset path and reads until it gets data.
@@ -992,6 +971,25 @@ pub(super) fn create_file(
             dwCreationDisposition,
             dwFlagsAndAttributes,
         );
+    }
+    // Share modes (share.rs, issue 1387): after the parameter checks, the missing-file fast
+    // path and the directory case, before anything is copied up, created or truncated (Wine:
+    // the server's check_sharing, inside NtCreateFile). CREATE_NEW reports an existing file
+    // first (ERROR_FILE_EXISTS, the name collision). FILE_FLAG_DELETE_ON_CLOSE asks for DELETE
+    // too (Wine: dlls/kernelbase/file.c CreateFileW `access |= DELETE`).
+    let share_access = if dwFlagsAndAttributes & 0x0400_0000 != 0 {
+        dwDesiredAccess | 0x1_0000 // FILE_FLAG_DELETE_ON_CLOSE: DELETE
+    } else {
+        dwDesiredAccess
+    };
+    let share_key = share.map(|_| super::share::key_of(&real));
+    if let (Some(share), Some(key)) = (share, &share_key)
+        && !matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
+        && super::share::conflicts(key, share_access, share)
+        && host::fs::exists(&resolve_path(name))
+    {
+        super::set_last_error(32); // ERROR_SHARING_VIOLATION
+        return crate::HANDLE::invalid();
     }
     // (A copy-up is taken back if the open then fails: issue 1274.)
     let mut copy_up = None;
@@ -1067,6 +1065,9 @@ pub(super) fn create_file(
             // CREATE_ALWAYS found the file, else 0 (issue 0633).
             super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
             let handle = add_file_handle(file, &path, dwDesiredAccess);
+            if let (Some(share), Some(key)) = (share, share_key) {
+                super::share::add(handle.to_raw(), key, share_access, share);
+            }
             {
                 use super::change::*;
                 let truncated = matches!(
