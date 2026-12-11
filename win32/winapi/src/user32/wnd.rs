@@ -637,6 +637,20 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     true
 }
 
+/// The root of `hwnd`: its ancestor that isn't a child window (Wine: dlls/win32u/window.c
+/// NtUserGetAncestor GA_ROOT: parents followed while WS_CHILD); a window not in the table is
+/// its own root. Bounded: a parent loop stops after 64 steps.
+pub fn root_window(hwnd: u32) -> u32 {
+    let mut h = hwnd;
+    for _ in 0..64 {
+        match with_window(HWND::from_raw(h), |w| (w.style, w.parent)) {
+            Some((style, parent)) if style & WS_CHILD != 0 && parent != 0 => h = parent,
+            _ => break,
+        }
+    }
+    h
+}
+
 pub(crate) fn with_window<R>(hwnd: HWND, f: impl FnOnce(&mut WndInfo) -> R) -> Option<R> {
     state()
         .windows

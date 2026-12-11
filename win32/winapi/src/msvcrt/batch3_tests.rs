@@ -102,7 +102,9 @@ fn lowio_descriptors() {
         wine(&format!("_chsize(-1)={r} errno={}", errno(&mut ctx)));
         set_errno0(&mut ctx);
         let r = _chsize(&mut ctx, 99, 1);
-        wine(&format!("_chsize(99)={r} errno={}", errno(&mut ctx)));
+        // Microsoft's answer (issue 1191), not Wine's 0/errno 0: msvcrt.dll 6.00 and msvcr71 7.10
+        // run natively (probes/msvcrt_stdio_ms.native.txt "_chsize(99) errno 0=-1 errno=9").
+        assert_eq!((r, errno(&mut ctx)), (-1, 9), "_chsize(99)");
         set_errno0(&mut ctx);
         let r = _tell(&mut ctx, 99);
         wine(&format!("_tell(99)={r} errno={}", errno(&mut ctx)));
@@ -570,13 +572,18 @@ fn handles_flags_stat_paths() {
             } else {
                 -2
             };
-            // Microsoft wins over the Wine probe ("_open(RDONLY|TRUNC)>2=1 errno=0 doserrno=0
-            // size=0"): the CRT's CreateFile(TRUNCATE_EXISTING, GENERIC_READ) is
-            // ERROR_INVALID_PARAMETER on Windows (Wine's kernel32 tests file.c test_CreateFile
-            // rows 22, 23; todo_wine), so the open fails EINVAL and the file keeps its bytes.
-            assert_eq!((fd, e, dos, size), (-1, 22, 87, -2), "_open(RDONLY|TRUNC)");
-            assert_eq!(std::fs::read("probe3r.txt").unwrap(), b"abc");
+            wine(&format!(
+                "_open(RDONLY|TRUNC)>2={} errno={e} doserrno={dos} size={size}",
+                (fd > 2) as i32
+            ));
+            set_errno0(&mut ctx);
             let x = put(&mut ctx, B, b"x");
+            let r = _write(&mut ctx, fd, x, 1);
+            wine(&format!(
+                "_write(RDONLY|TRUNC)={r} errno={}",
+                errno(&mut ctx)
+            ));
+            _close(&mut ctx, fd);
             std::fs::write("probe3r.txt", b"abc").unwrap();
             let fd = _open(&mut ctx, name, 3, 0);
             set_errno0(&mut ctx);

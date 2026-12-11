@@ -609,12 +609,12 @@ fn overlay_directory_names_are_not_files() {
 
 // provenance: clean (expected values: the directory loop of Wine's kernel32 tests file.c
 // test_CreateFile, 4572-4601: a directory is never opened or made as a file, ERROR_ACCESS_DENIED,
-// errno EACCES through the CRT; test_CreateFile rows 22, 23 for TRUNCATE_EXISTING without
-// GENERIC_WRITE, ERROR_INVALID_PARAMETER, errno EINVAL)
+// errno EACCES through the CRT; _O_RDONLY|_O_TRUNC from native msvcrt 6.00 and msvcr71,
+// probes/msvcrt_stdio_ms*.native.txt: opens, errno 0, size 0 after)
 /// Review 2 of k32cow, items 2 and 3: every writer refuses a directory only the overlay has
 /// (_open with _O_CREAT, fopen "w"/"a", WritePrivateProfileString, CopyFile's destination), no
-/// real file masking it; _open(_O_RDONLY|_O_TRUNC) of an overlay file is EINVAL with nothing
-/// copied up.
+/// real file masking it; _open(_O_RDONLY|_O_TRUNC) of an overlay file empties a real copy,
+/// never the overlay's.
 #[test]
 fn every_writer_refuses_an_overlay_directory_name() {
     in_own_process(
@@ -675,14 +675,20 @@ fn every_writer_refuses_an_overlay_directory_name() {
             assert_eq!(last_error(), 5);
             assert!(!root.join("Save/Dir").exists());
             assert_eq!(guest_bytes("Save\\Dir\\x.sav").unwrap(), b"x");
-            // _O_RDONLY|_O_TRUNC and access mode 3 with _O_TRUNC: EINVAL, nothing copied up.
+            // _O_RDONLY|_O_TRUNC of an overlay file: as Microsoft's msvcrt does to a real one
+            // (probes/msvcrt_stdio_ms*.native.txt), it opens with errno 0 and the file is
+            // empty after; the emptying is a real copy, the overlay's copy keeps its bytes.
             put_a(&mut ctx, 0x2000, b"Save\\t.sav\0");
-            for oflag in [0x200, 0x3 | 0x200] {
-                assert_eq!(crate::msvcrt::_open(&mut ctx, 0x2000, oflag, 0x180), -1);
-                assert_eq!(errno(&mut ctx), 22, "{oflag:#x}"); // EINVAL
-                assert!(!root.join("Save/t.sav").exists());
-                assert_eq!(guest_bytes("Save\\t.sav").unwrap(), b"overlay");
-            }
+            let at = crate::msvcrt::_errno(&mut ctx);
+            ctx.memory.write::<i32>(at, 0);
+            let fd = crate::msvcrt::_open(&mut ctx, 0x2000, 0x200, 0x180);
+            assert!(fd > 2);
+            assert_eq!(errno(&mut ctx), 0);
+            assert_eq!(crate::msvcrt::_read(&mut ctx, fd, 0x3000, 16), 0);
+            assert_eq!(crate::msvcrt::_close(&mut ctx, fd), 0);
+            assert_eq!(std::fs::read(root.join("Save/t.sav")).unwrap(), b"");
+            assert_eq!(guest_bytes("Save\\t.sav").unwrap(), b"");
+            assert_eq!(std::fs::read(root.join("ov/Save/t.sav")).unwrap(), b"overlay");
         },
     );
 }
