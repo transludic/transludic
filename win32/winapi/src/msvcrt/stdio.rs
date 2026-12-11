@@ -1570,9 +1570,9 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     // file for reading as it is and only creates a missing one, in real directories, as
     // CreateFile does.
     let excl = oflag & O_CREAT != 0 && oflag & O_EXCL != 0;
-    // Whether the open empties the file: _O_TRUNC with write access or _O_CREAT, and
-    // _O_RDONLY|_O_TRUNC (below); access mode 3 with _O_TRUNC alone keeps the bytes.
-    let truncates = oflag & O_TRUNC != 0 && (oflag & 3 != 3 || oflag & O_CREAT != 0);
+    // Whether the open empties the file: _O_TRUNC in any access mode (with write access or
+    // _O_CREAT, and _O_RDONLY|_O_TRUNC below); access mode 3 was refused above (issue 1324).
+    let truncates = oflag & O_TRUNC != 0;
     // A directory only the overlay has is EACCES for every open (issue 1268; kernel32
     // overlay_only_dir), never a real file made to mask it.
     let resolved = if excl {
