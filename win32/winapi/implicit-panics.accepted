@@ -2480,7 +2480,6 @@ msvcrt/stdio.rs::file_size::arith::4*ptr_size(ctx)+16 1
 msvcrt/stdio.rs::flag_at::arith::file+3*ptr_size(ctx) 1
 msvcrt/stdio.rs::fread::div::file_read(ctx,file,buf,total)/size 1
 msvcrt/stdio.rs::fwrite::div::file_write(ctx,file,&data)asu32/size 1
-msvcrt/stdio.rs::fwrite::slice::ctx.memory[buf..][..totalasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/stdio.rs::iob::arith::iob+size*iasu32 1
 msvcrt/stdio.rs::iob::arith::size*IOB_ENTRIES 1
 msvcrt/stdio.rs::new_file::arith::base+size*i 1
