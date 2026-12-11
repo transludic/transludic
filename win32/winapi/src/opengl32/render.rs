@@ -155,6 +155,8 @@ pub struct Renderer {
     /// Whether the core profile (opengl32_core) drew through this GLES context since the GL 1.x
     /// front last set its bindings (`lend`, `reclaim`).
     lent: bool,
+    /// glDrawPixels' image (`draw_pixels`), made on first use; never a guest texture name.
+    pixels: Option<Texture>,
     /// The color and depth/stencil storage (format, buffer) of the offscreen framebuffer frames
     /// are drawn into (`fbo`), of the window's size times `scale`. Natively frames are read back
     /// from it; in the browser the page copies each finished one to its canvas, so the canvas
@@ -309,6 +311,7 @@ impl Renderer {
                 vao,
                 vbo,
                 lent: false,
+                pixels: None,
                 storage,
                 fbo,
                 small: None,
@@ -319,8 +322,13 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, d: &Draw, vertices: &[Vertex]) {
-        let gl = &self.gl;
         let tex = d.texture.and_then(|t| self.textures.get(&t)).map(|t| t.0);
+        self.draw_with(d, tex, vertices);
+    }
+
+    /// `draw` with the GL texture `tex` (None: untextured).
+    fn draw_with(&mut self, d: &Draw, tex: Option<Texture>, vertices: &[Vertex]) {
+        let gl = &self.gl;
         unsafe {
             // The program, vertex buffer and attributes are set once (new) and never change.
             let last = self.last.as_ref();
@@ -360,6 +368,104 @@ impl Renderer {
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
             gl.draw_arrays(glow::TRIANGLES, 0, vertices.len() as i32);
         }
+    }
+
+    /// glDrawPixels' fragments (GL 1.1 spec 3.6.4): the width x height RGBA8 image `rgba`
+    /// (bottom row first) drawn as a rectangle from window position (x0, y0) to (x1, y1) (the
+    /// raster position and that plus the zoomed size; x1 < x0 or y1 < y0 mirrors it), at window
+    /// depth `z` in [0, 1] (`depth_range`: GLES's glDepthRange, low and high), through the
+    /// per-fragment operations as set (scissor, alpha test, stencil, depth, blending). The
+    /// colour is the image's (GL_REPLACE), never textured or fogged. The viewport is the
+    /// window's during the draw; the caller sets its own again. Mesa: state_tracker
+    /// st_cb_drawpixels.c draws a textured quad the same way.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_pixels(
+        &mut self,
+        rgba: &[u8],
+        w: i32,
+        h: i32,
+        [x0, y0, x1, y1]: [f32; 4],
+        z: f32,
+        depth_range: [f32; 2],
+        alpha: (u32, f32),
+    ) {
+        let (fw, fh) = (self.width.max(1) as f32, self.height.max(1) as f32);
+        let ndc = |v: f32, size: f32| v * 2.0 / size - 1.0;
+        let [lo, hi] = depth_range;
+        // GLES maps clip z in [-1, 1] to [lo, hi]: the z that lands on `z`.
+        let zc = if hi > lo {
+            ((z - lo) * 2.0 / (hi - lo) - 1.0).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let (ax, ay, bx, by) = (ndc(x0, fw), ndc(y0, fh), ndc(x1, fw), ndc(y1, fh));
+        let v = |x: f32, y: f32, u: f32, t: f32| -> Vertex { [x, y, zc, 1., u, t, 1., 1., 1., 1.] };
+        let quad = [
+            v(ax, ay, 0., 0.),
+            v(bx, ay, 1., 0.),
+            v(bx, by, 1., 1.),
+            v(ax, ay, 0., 0.),
+            v(bx, by, 1., 1.),
+            v(ax, by, 0., 1.),
+        ];
+        let gl = &self.gl;
+        let tex = unsafe {
+            let t = match self.pixels {
+                Some(t) => t,
+                None => {
+                    let Ok(t) = gl.create_texture() else { return };
+                    gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                    for (p, v) in [
+                        (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+                        (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+                        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                    ] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+                    }
+                    self.pixels = Some(t);
+                    t
+                }
+            };
+            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                w,
+                h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(rgba)),
+            );
+            let k = self.scale as i32;
+            gl.viewport(0, 0, self.width as i32 * k, self.height as i32 * k);
+            t
+        };
+        // Forget what the last draw set: this one changes the matrix, texture and environment.
+        self.last = None;
+        self.textured = None;
+        self.bound = None;
+        let mut mvp = [0.; 16];
+        for i in [0, 5, 10, 15] {
+            if let Some(m) = mvp.get_mut(i) {
+                *m = 1.;
+            }
+        }
+        let d = Draw {
+            mvp,
+            texture: None,
+            env: 2, // GL_REPLACE on an RGBA image (Draw::env)
+            alpha_func: alpha.0,
+            alpha_ref: alpha.1,
+            fog: [0.; 16],
+        };
+        self.draw_with(&d, Some(tex), &quad);
+        self.last = None;
+        self.textured = None;
+        self.bound = None;
     }
 
     /// The GL texture for a guest texture name, created on first use and left bound.

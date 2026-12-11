@@ -8,6 +8,7 @@
 use super::list;
 use super::render::{Draw, Renderer, Vertex};
 use super::texenv::TexEnv;
+use super::unpack::Store as Unpack;
 use crate::Context;
 #[cfg(not(target_family = "wasm"))]
 use glow::HasContext;
@@ -94,7 +95,7 @@ pub struct Gl {
     /// glPushAttrib's saved state, with each push's mask.
     attribs: Vec<(u32, Box<Saved>)>,
     /// glPushClientAttrib's: the mask, the arrays and the pixel-store alignments.
-    client_attribs: Vec<(u32, [Array; 3], [u32; 2])>,
+    client_attribs: Vec<(u32, [Array; 3], [u32; 2], Unpack)>,
     /// Between glBegin and glEnd: the mode and the vertices so far.
     immediate: Option<(u32, Vec<Vertex>)>,
     vertex_array: Array,
@@ -116,6 +117,8 @@ pub struct Gl {
     /// program's pixel data for glReadPixels and texture uploads.
     pack_align: u32,
     unpack_align: u32,
+    /// glPixelStorei's other unpack state (glDrawPixels, unpack.rs).
+    unpack: Unpack,
     /// The state the program reads back (glIsEnabled, glGet*), as it last set it.
     shadow: Shadow,
     /// GL 1.1 state the front keeps for queries or does on the CPU (legacy.rs).
@@ -430,7 +433,7 @@ pub struct CtxState {
     depth_range: [f64; 2],
     raster: Raster,
     attribs: Vec<(u32, Box<Saved>)>,
-    client_attribs: Vec<(u32, [Array; 3], [u32; 2])>,
+    client_attribs: Vec<(u32, [Array; 3], [u32; 2], Unpack)>,
     immediate: Option<(u32, Vec<Vertex>)>,
     vertex_array: Array,
     color_array: Array,
@@ -439,6 +442,7 @@ pub struct CtxState {
     proxy: std::collections::HashMap<i32, Level>,
     pack_align: u32,
     unpack_align: u32,
+    unpack: Unpack,
     shadow: Shadow,
     /// GL 1.1 state the front keeps for queries or does on the CPU (legacy.rs).
     legacy: Box<super::legacy::Legacy>,
@@ -475,6 +479,7 @@ impl Default for CtxState {
             proxy: Default::default(),
             pack_align: 4,
             unpack_align: 4,
+            unpack: Unpack::default(),
             shadow: Shadow::default(),
             legacy: Box::default(),
         }
@@ -530,6 +535,7 @@ impl Gl {
             proxy,
             pack_align,
             unpack_align,
+            unpack,
             shadow,
             legacy,
         } = CtxState::default();
@@ -568,6 +574,7 @@ impl Gl {
             proxy,
             pack_align,
             unpack_align,
+            unpack,
             shadow,
             legacy,
         }
@@ -605,6 +612,7 @@ impl Gl {
         std::mem::swap(&mut self.proxy, &mut c.proxy);
         std::mem::swap(&mut self.pack_align, &mut c.pack_align);
         std::mem::swap(&mut self.unpack_align, &mut c.unpack_align);
+        std::mem::swap(&mut self.unpack, &mut c.unpack);
         std::mem::swap(&mut self.shadow, &mut c.shadow);
         std::mem::swap(&mut self.legacy, &mut c.legacy);
         self.apply_gles();
@@ -950,15 +958,84 @@ pub fn fog(pname: u32, v: &[f32]) {
     });
 }
 
-/// glPixelStorei: the row alignments of pixel data read back and uploaded.
+/// glPixelStorei: the row alignments of pixel data read back and uploaded, and the unpack
+/// state glDrawPixels reads (GL 1.1 table 3.1: byte swapping, row length, skipped rows and
+/// pixels). A negative row length or skip is GL_INVALID_VALUE (Mesa: main/pixelstore.c
+/// pixel_storei).
 pub fn pixel_store(pname: u32, value: i32) {
+    const GL_UNPACK_SWAP_BYTES: u32 = 0x0cf0;
+    const GL_UNPACK_ROW_LENGTH: u32 = 0x0cf2;
+    const GL_UNPACK_SKIP_ROWS: u32 = 0x0cf3;
+    const GL_UNPACK_SKIP_PIXELS: u32 = 0x0cf4;
     const GL_UNPACK_ALIGNMENT: u32 = 0x0cf5;
     const GL_PACK_ALIGNMENT: u32 = 0x0d05;
     let v = value.max(1) as u32;
+    if matches!(
+        pname,
+        GL_UNPACK_ROW_LENGTH | GL_UNPACK_SKIP_ROWS | GL_UNPACK_SKIP_PIXELS
+    ) && value < 0
+    {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    let n = value.max(0) as u32;
+    if pname != GL_UNPACK_ALIGNMENT && pname != GL_PACK_ALIGNMENT && value != 0 {
+        crate::faked::faked!(
+            "opengl32",
+            "glPixelStorei: unpack swap/row length/skips honoured by glDrawPixels only; texture uploads and glReadPixels ignore them (and the pack ones)"
+        );
+    }
     with(|g| match pname {
         GL_PACK_ALIGNMENT => g.pack_align = v,
         GL_UNPACK_ALIGNMENT => g.unpack_align = v,
+        GL_UNPACK_SWAP_BYTES => g.unpack.swap_bytes = value != 0,
+        GL_UNPACK_ROW_LENGTH => g.unpack.row_length = n,
+        GL_UNPACK_SKIP_ROWS => g.unpack.skip_rows = n,
+        GL_UNPACK_SKIP_PIXELS => g.unpack.skip_pixels = n,
         _ => {}
+    });
+}
+
+/// glDrawPixels' unpack state: the alignment and the rest (`pixel_store`).
+pub fn unpack_store() -> (u32, Unpack) {
+    with(|g| (g.unpack_align, g.unpack))
+}
+
+/// glDrawPixels' drawing (GL 1.1 spec 3.6.4): the width x height RGBA8 image `rgba` (unpack.rs)
+/// at the current raster position, zoomed by glPixelZoom, through the per-fragment operations.
+/// Nothing is drawn while the raster position is invalid (2.12) or outside GL_RENDER mode.
+/// Mesa: main/drawpix.c _mesa_DrawPixels (the raster position rounded to whole pixels, as
+/// SGI's OpenGL), state_tracker/st_cb_drawpixels.c.
+pub fn draw_pixels(width: i32, height: i32, rgba: &[u8]) {
+    with(|g| {
+        g.flush();
+        if !g.raster.valid || width <= 0 || height <= 0 {
+            return;
+        }
+        if !g.legacy.rasterizes() {
+            crate::faked::faked!(
+                "opengl32",
+                "glDrawPixels in GL_FEEDBACK/GL_SELECT mode: no GL_DRAW_PIXEL_TOKEN fed back"
+            );
+            return;
+        }
+        if g.texturing || g.fog.enabled {
+            crate::faked::faked!(
+                "opengl32",
+                "glDrawPixels with texturing or fog on: fragments drawn untextured and unfogged (GL 1.1 3.6.4 textures them with the raster position's coordinates)"
+            );
+        }
+        let [zx, zy] = g.legacy.zoom();
+        let [rx, ry, rz, _] = g.raster.pos;
+        let (x, y) = (rx.round(), ry.round());
+        let rect = [x, y, x + zx * width as f32, y + zy * height as f32];
+        let [n, f] = g.depth_range;
+        let range = [n.min(f) as f32, n.max(f) as f32];
+        let alpha = (if g.alpha_test { g.alpha_func } else { 0 }, g.alpha_ref);
+        g.r.draw_pixels(rgba, width, height, rect, rz, range, alpha);
+        let [vx, vy, vw, vh] = g
+            .viewport
+            .unwrap_or([0, 0, g.r.width as i32, g.r.height as i32]);
+        g.r.viewport(vx, vy, vw, vh);
     });
 }
 
@@ -1989,16 +2066,16 @@ pub fn push_client_attrib(mask: u32) {
         }
         let arrays = [g.vertex_array, g.color_array, g.uv_array];
         g.client_attribs
-            .push((mask, arrays, [g.pack_align, g.unpack_align]));
+            .push((mask, arrays, [g.pack_align, g.unpack_align], g.unpack));
     });
 }
 
 /// glPopClientAttrib: an empty stack is GL_STACK_UNDERFLOW.
 pub fn pop_client_attrib() {
     change(|g| match g.client_attribs.pop() {
-        Some((mask, [v, c, t], [pack, unpack])) => {
+        Some((mask, [v, c, t], [pack, unpack], store)) => {
             if mask & 0x1 != 0 {
-                (g.pack_align, g.unpack_align) = (pack, unpack);
+                (g.pack_align, g.unpack_align, g.unpack) = (pack, unpack, store);
             }
             if mask & 0x2 != 0 {
                 (g.vertex_array, g.color_array, g.uv_array) = (v, c, t);
