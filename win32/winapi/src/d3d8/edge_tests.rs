@@ -52,7 +52,7 @@ const H: u32 = 16;
 const D3DFMT_A8R8G8B8: u32 = 21;
 const D3DFMT_D24S8: u32 = 75;
 
-fn setup() -> Context {
+pub(super) fn setup() -> Context {
     let ctx = context();
     kernel32::init_state(0, 0..0);
     kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
@@ -101,7 +101,7 @@ fn present_params() -> [u32; 13] {
 }
 
 /// Direct3DCreate8 and a device: (IDirect3D8, IDirect3DDevice8).
-fn device(ctx: &mut Context) -> (u32, u32) {
+pub(super) fn device(ctx: &mut Context) -> (u32, u32) {
     let d3d = Direct3DCreate8(ctx, 220);
     assert_ne!(d3d, 0);
     ctx.memory.write(A, present_params());

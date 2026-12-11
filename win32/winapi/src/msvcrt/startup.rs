@@ -612,6 +612,11 @@ pub fn _beginthread(ctx: &mut Context, start: u32, _stack_size: u32, arg: u32) -
         ctx.cpu.regs.eax = 0;
     });
     drop(lock);
+    // Wine: a failed CreateThread is -1 with msvcrt_set_errno (issue 1078).
+    if handle.is_null() {
+        super::set_oserr(ctx, kernel32::last_error());
+        return u32::MAX;
+    }
     handle.to_raw()
 }
 
@@ -785,7 +790,7 @@ pub fn _beginthreadex(
         super::set_errno(ctx, EINVAL);
         return 0;
     }
-    kernel32::CreateThread(
+    let h = kernel32::CreateThread(
         ctx,
         crate::Ptr::new(security),
         stack_size,
@@ -793,8 +798,11 @@ pub fn _beginthreadex(
         crate::Ptr::new(arg),
         flags,
         crate::Ptr::new(id),
-    )
-    .to_raw()
+    );
+    if h.is_null() {
+        super::set_oserr(ctx, kernel32::last_error());
+    }
+    h.to_raw()
 }
 
 /// _endthreadex: end the calling thread with `code`.

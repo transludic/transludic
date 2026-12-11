@@ -657,11 +657,9 @@ d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantF::index::st.vs_const_f[(r
 d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantI::arith::(reg_idx+i) 1
 d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantI::arith::data+16*i 1
 d3d9/mod.rs::IDirect3DDevice9::SetVertexShaderConstantI::index::st.vs_const_i[(reg_idx+i)asusize] 1
-d3d9/mod.rs::IDirect3DIndexBuffer9::Lock::arith::data+OffsetToLock 1
 d3d9/mod.rs::IDirect3DSwapChain9::GetPresentParameters::arith::4*i 1
 d3d9/mod.rs::IDirect3DSwapChain9::GetPresentParameters::arith::4*i+4 1
 d3d9/mod.rs::IDirect3DSwapChain9::GetPresentParameters::slice::o.blob[4*i..4*i+4] 1
-d3d9/mod.rs::IDirect3DVertexBuffer9::Lock::arith::data+OffsetToLock 1
 d3d9/mod.rs::addref::arith::o.refs+=1 1
 d3d9/mod.rs::create_implicit::unwrap::state.objects.get_mut(&this).unwrap() 1
 d3d9/mod.rs::create_texture::arith::o.size*=d 1
@@ -681,9 +679,6 @@ d3d9/mod.rs::image_size::arith::width.div_ceil(block).max(1)*bytes 1
 d3d9/mod.rs::level::arith::(face*levels+level) 1
 d3d9/mod.rs::level::div::o.children.len()asu32/faces 1
 d3d9/mod.rs::level_count::div::o.children.len()asu32/faces 1
-d3d9/mod.rs::lock_box::div::bits+=front*slice+top/block*pitch+left/block*bytes 1
-d3d9/mod.rs::lock_box::div::left/block 1
-d3d9/mod.rs::lock_box::div::top/block 1
 d3d9/mod.rs::memstat::arith::e.0+=1 1
 d3d9/mod.rs::memstat::arith::e.1+=o.sizeasu64 1
 d3d9/mod.rs::memstat::arith::e.2+=1 1
@@ -2001,7 +1996,6 @@ kernel32/event.rs::Timer::check::div::now.wrapping_sub(due)/self.period 1 # Win3
 kernel32/event.rs::add_ref::arith::*refs+=1 1
 kernel32/event.rs::close::arith::*refs-=1 1
 kernel32/event.rs::named::arith::*refs+=1 1
-kernel32/event.rs::read_handles::arith::handles.addr+4*i 1
 kernel32/event.rs::thread_ended::arith::t.refs-=1 1
 kernel32/event.rs::try_claim::arith::m.count+=1 1
 kernel32/event.rs::try_claim::arith::sem.count-=1 1
@@ -2038,10 +2032,6 @@ kernel32/extra.rs::SystemTimeToFileTime::arith::y2-era*400 1
 kernel32/extra.rs::SystemTimeToFileTime::arith::yoe*365+yoe/4-yoe/100+doy 1
 kernel32/extra.rs::SystemTimeToFileTime::arith::yoe/100 1
 kernel32/extra.rs::SystemTimeToFileTime::arith::yoe/4 1
-kernel32/extra.rs::full_path::index::name.as_bytes()[1] 1
-kernel32/extra.rs::full_path::str-slice::cur[..2] 1
-kernel32/extra.rs::full_path::str-slice::name[..2] 1
-kernel32/extra.rs::full_path::str-slice::name[2..] 2
 kernel32/extra.rs::get_full_path_name::arith::buf+(full[..i+1].encode_utf16().count()asu32)*unit 1
 kernel32/extra.rs::get_full_path_name::arith::i+1 1
 kernel32/extra.rs::get_full_path_name::arith::len+1 2
@@ -2075,20 +2065,10 @@ kernel32/file.rs::find_entries::str-slice::pattern[pos+1..] 1
 kernel32/file.rs::first_failure::unwrap::SEEN.lock().unwrap() 1
 kernel32/file.rs::missing::unwrap::MISSING.lock().unwrap() 1
 kernel32/file.rs::redirect::index::PATH_REDIRECTS.lock().unwrap()[i] 1
-kernel32/file.rs::resolve_real::index::path.as_bytes()[1] 1
-kernel32/file.rs::resolve_real::str-slice::path[..] 1
-kernel32/file.rs::resolve_real::str-slice::path[2..] 2
 kernel32/file.rs::wildcard_match::arith::n+=1 2
 kernel32/file.rs::wildcard_match::arith::p+=1 3
 kernel32/file.rs::wildcard_match::arith::star_n+1 1
-kernel32/heap.rs::heap_realloc::arith::addrasusize+n 1
 kernel32/misc.rs::GetComputerNameA::arith::name.len()+1 1
-kernel32/misc.rs::find_aligned::arith::(a+GRANULARITY-1) 1
-kernel32/misc.rs::find_aligned::arith::m.addr+m.size 1
-kernel32/misc.rs::find_aligned::arith::m.addr-start 1
-kernel32/misc.rs::virtual_alloc::arith::(dwSize.max(1)+GRANULARITY-1) 1
-kernel32/misc.rs::virtual_alloc::arith::addrasusize+dwSizeasusize 1
-kernel32/misc.rs::virtual_alloc::slice::mem.bytes[addrasusize..used_end] 1
 kernel32/misc.rs::virtual_alloc_at::arith::(addrasu64+dwSize.max(1)asu64+0xfff) 1
 kernel32/misc.rs::virtual_alloc_at::arith::(clean_from-folded) 1
 kernel32/misc.rs::virtual_alloc_at::arith::(end-baseasu64) 1
@@ -2203,11 +2183,6 @@ kernel32/thread.rs::init_static_tls::arith::d+4 1
 kernel32/thread.rs::init_static_tls::arith::d+8 2
 kernel32/thread.rs::init_static_tls::arith::pe+24 1
 kernel32/thread.rs::init_static_tls::arith::pe+24+ifwide{112}else{96}+9*8 1
-kernel32/thread.rs::kernel32::alloc_static_tls::arith::array+4*iasu32 1
-kernel32/thread.rs::kernel32::alloc_static_tls::arith::array+8*iasu32 1
-kernel32/thread.rs::kernel32::alloc_static_tls::arith::len+t.zero_fill 1
-kernel32/thread.rs::kernel32::alloc_static_tls::arith::ptr*n 1
-kernel32/thread.rs::kernel32::alloc_static_tls::arith::t.end-t.start 1
 kernel32/thread.rs::kernel32::create_thread::arith::self.next_thread_id+=1 1
 kernel32/thread.rs::kernel32::create_thread::unwrap::UNSTARTED.lock().unwrap() 1
 kernel32/thread.rs::kernel32::init_thread::arith::stack_addr+stack_size 1
@@ -2218,7 +2193,6 @@ kernel32/time.rs::DosDateTimeToFileTime::arith::1980+(date>>9) 1
 kernel32/time.rs::DosDateTimeToFileTime::arith::days*86400+(time>>11)*3600+(time>>5&63)*60+(time&31)*2 1
 kernel32/time.rs::GetTickCount::arith::(crate::idle::clock_ns()/1_000_000) 1
 kernel32/time.rs::QueryPerformanceCounter::arith::crate::idle::clock_ns()/1_000_000 1
-kernel32/time.rs::Sleep::clamp::.clamp(1,left) 1
 kernel32/time.rs::civil_from_days::arith::(153*mp+2)/5 1
 kernel32/time.rs::civil_from_days::arith::(5*doy+2)/153 1
 kernel32/time.rs::civil_from_days::arith::(doe-doe/1460+doe/36524-doe/146_096)/365 1
@@ -2252,16 +2226,11 @@ kernel32/time.rs::vbench_after_sleep::arith::(now-start) 1
 kernel32/time.rs::vbench_after_sleep::arith::(wall-wall0) 1
 kernel32/time.rs::vbench_after_sleep::arith::VB_TICKS.load(std::sync::atomic::Ordering::Relaxed)-ticks0 1
 kernel32/time.rs::vbench_after_sleep::unwrap::VB_STARTED.lock().unwrap() 1
-kernel32/vista.rs::GetFileAttributesExW::guest-mem::ctx.memory[lpFileInformation..][..36] 2
-kernel32/vista.rs::GetFileAttributesExW::slice::bytes[..36] 1
 kernel32/vista.rs::GetProcessTimes::arith::host::host().time()asu64*10_000 1
-kernel32/vista.rs::GetStartupInfoW::guest-mem::ctx.memory[lpStartupInfo..][..68] 1
 kernel32/vista.rs::GetTempPathA::arith::s.len()+1 1
 kernel32/vista.rs::GetTempPathA::arith::s.len()asu32+1 1
-kernel32/vista.rs::LocalAlloc::slice::ctx.memory[ptr..][..uBytesasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 kernel32/vista.rs::MapViewOfFile::arith::addr+offsetasu32 1
 kernel32/vista.rs::MapViewOfFile::arith::total+=n 1
-kernel32/vista.rs::MapViewOfFile::slice::ctx.memory[addr..][..lenasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 kernel32/vista.rs::MapViewOfFile::slice::buf[total..] 1
 kernel32/vista.rs::MapViewOfFile::unwrap::VIEWS.lock().unwrap() 1
 kernel32/vista.rs::SizeofResource::unwrap::RESOURCE_SIZES.lock().unwrap() 1
@@ -2528,7 +2497,6 @@ msvcrt/stdio.rs::flag_at::arith::file+3*ptr_size(ctx) 1
 msvcrt/stdio.rs::fread::div::file_read(ctx,file,buf,total)/size 1
 msvcrt/stdio.rs::fwrite::div::file_write(ctx,file,&data)asu32/size 1
 msvcrt/stdio.rs::fwrite::slice::ctx.memory[buf..][..totalasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-msvcrt/stdio.rs::iob::arith::iob+size*i+3*ptr_size(ctx)+4 1
 msvcrt/stdio.rs::iob::arith::iob+size*iasu32 1
 msvcrt/stdio.rs::iob::arith::size*IOB_ENTRIES 1
 msvcrt/stdio.rs::new_fd::unwrap::(3..).find(|&i|st.fds.get(i).is_none_or(|f|f.is_none())).unwrap() 1
