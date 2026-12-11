@@ -41,6 +41,8 @@ pub(crate) mod render;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod switch_tests;
 mod texenv;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod texfloat_tests;
 pub(crate) mod unpack;
 pub use compat::*;
 pub use front::*;
