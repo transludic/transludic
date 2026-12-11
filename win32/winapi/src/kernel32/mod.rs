@@ -105,6 +105,8 @@ mod tests_whiteout;
 #[cfg(test)]
 mod tests_whiteout2;
 #[cfg(test)]
+mod tests_cow;
+#[cfg(test)]
 mod wine_ported_tests;
 #[cfg(test)]
 mod tests_retro;

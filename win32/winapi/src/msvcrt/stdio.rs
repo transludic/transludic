@@ -500,7 +500,25 @@ fn open(ctx: &mut Context, path: &str, mode: &str) -> Option<(i32, u32)> {
             _ => {}
         }
     }
-    let host_path = kernel32::resolve_path(path);
+    // A change to a file THESEUS_OVERLAY supplies goes to a real copy, never the shared
+    // overlay ("w" replaces it; "a" and "+" keep its contents).
+    let host_path = if mode.starts_with(['r', 'R']) && !plus {
+        // A directory only the overlay has: EACCES, as _open gives (issue 1268).
+        if kernel32::overlay_only_dir(path) {
+            super::path::set_oserr(ctx, 5);
+            return None;
+        }
+        kernel32::resolve_path(path)
+    } else {
+        match kernel32::resolve_for_write(path, !mode.starts_with(['w', 'W'])) {
+            Ok(p) => p,
+            Err(code) => {
+                // A directory only the overlay has (issue 1268): EACCES.
+                super::path::set_oserr(ctx, code);
+                return None;
+            }
+        }
+    };
     match opts.open(&host_path) {
         Ok(file) => {
             let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
@@ -1345,11 +1363,11 @@ pub fn _getcwd(ctx: &mut Context, buf: u32, size: i32) -> u32 {
     buf
 }
 
+// Wine: dlls/msvcrt/dir.c _mkdir (_wmkdir: CreateDirectoryW, errno from the Win32 error).
 #[win32_derive::dllexport(cdecl)]
 pub fn _mkdir(ctx: &mut Context, path: u32) -> i32 {
-    let p = kernel32::resolve_path(&ctx.memory.read_str(path));
-    match host::fs::create_dir(&p) {
-        Ok(()) => 0,
+    match kernel32::create_dir_guest(&ctx.memory.read_str(path)) {
+        Ok(_) => 0,
         Err(e) => {
             set_errno(ctx, io_errno(&e));
             -1
@@ -1425,20 +1443,6 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     if !matches!(shflag, 0x10 | 0x20 | 0x30 | 0x40 | 0x80) {
         return -1;
     }
-    // Wine: _O_RDONLY|_O_TRUNC is TRUNCATE_EXISTING with GENERIC_READ, which truncates and
-    // gives a read-only descriptor (tools/wineprobe/msvcrt_batch3): the host file is cut first,
-    // then opened for reading.
-    if oflag & 3 == 0 && oflag & O_TRUNC != 0 && oflag & O_CREAT == 0 {
-        let p = kernel32::resolve_path(path);
-        let cut = host::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&p);
-        if let Err(e) = cut {
-            super::path::set_oserr(ctx, kernel32::io_error_code(&e));
-            return -1;
-        }
-    }
     let mut opts = host::fs::OpenOptions::new();
     match oflag & 3 {
         0 => opts.read(true),
@@ -1448,12 +1452,55 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
         // reads and writes on it fail (Fd::access).
         _ => opts.read(true),
     };
-    if oflag & O_CREAT != 0 {
-        if oflag & O_EXCL != 0 {
-            opts.write(true).create_new(true);
-        } else {
-            opts.write(true).create(true);
+    // A change to an overlaid file goes to a real copy (kernel32 resolve_for_write), but only
+    // when nothing after it can fail on the file being there: _O_CREAT|_O_EXCL (CREATE_NEW in
+    // Wine's _wsopen_dispatch) fails EEXIST on an existing file whatever _O_TRUNC says, so it
+    // never copies up; _O_RDONLY|_O_CREAT (OPEN_ALWAYS with GENERIC_READ) opens an existing
+    // file for reading as it is and only creates a missing one, in real directories, as
+    // CreateFile does.
+    let excl = oflag & O_CREAT != 0 && oflag & O_EXCL != 0;
+    // Whether the open empties the file: _O_TRUNC with write access or _O_CREAT, and
+    // _O_RDONLY|_O_TRUNC (below); access mode 3 with _O_TRUNC alone keeps the bytes.
+    let truncates = oflag & O_TRUNC != 0 && (oflag & 3 != 3 || oflag & O_CREAT != 0);
+    // A directory only the overlay has is EACCES for every open (issue 1268; kernel32
+    // overlay_only_dir), never a real file made to mask it.
+    let resolved = if excl {
+        kernel32::resolve_for_create(path)
+    } else if oflag & 3 != 0 || oflag & O_TRUNC != 0 {
+        kernel32::resolve_for_write(path, !truncates)
+    } else if oflag & O_CREAT != 0 {
+        kernel32::resolve_for_create(path)
+    } else if kernel32::overlay_only_dir(path) {
+        Err(5)
+    } else {
+        Ok(kernel32::resolve_path(path))
+    };
+    let host_path = match resolved {
+        Ok(p) => p,
+        Err(code) => {
+            super::path::set_oserr(ctx, code);
+            return -1;
         }
+    };
+    // Microsoft: _O_RDONLY|_O_TRUNC is TRUNCATE_EXISTING with GENERIC_READ, which succeeds,
+    // empties the file and gives a read-only descriptor (native msvcrt 6.00 and msvcr71,
+    // probes/msvcrt_stdio_ms*.native.txt: "_open(RDONLY|TRUNC)>2=1 errno=0", size 0 after; Wine's
+    // tools/wineprobe/msvcrt_batch3 agrees). The host file is cut first, then opened for
+    // reading; a missing file fails as TRUNCATE_EXISTING does (ENOENT).
+    if oflag & 3 == 0 && oflag & O_TRUNC != 0 && oflag & O_CREAT == 0 {
+        let cut = host::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&host_path);
+        if let Err(e) = cut {
+            super::path::set_oserr(ctx, kernel32::io_error_code(&e));
+            return -1;
+        }
+    }
+    if excl {
+        opts.write(true).create_new(true);
+    } else if oflag & O_CREAT != 0 && (oflag & 3 != 0 || !host::fs::exists(&host_path)) {
+        opts.write(true).create(true);
     }
     if oflag & O_TRUNC != 0 && (oflag & 3 != 0 || oflag & O_CREAT != 0) {
         opts.write(true).truncate(true);
@@ -1474,7 +1521,7 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
         super::data_export(ctx, "_fmode")
             .map_or(true, |a| ctx.memory.read::<i32>(a) & O_BINARY == 0)
     };
-    match opts.open(kernel32::resolve_path(path)) {
+    match opts.open(host_path) {
         Ok(file) => {
             let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
             let fd = new_fd(ctx, Target::File(h), text, oflag & O_APPEND != 0);
