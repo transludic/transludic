@@ -500,10 +500,37 @@ pub fn ShowWindow(
     hWnd: HWND,
     _nCmdShow: u32, /* SHOW_WINDOW_CMD */
 ) -> bool {
+    // Hiding the active window activates another (Wine: show_window, activate_other_window),
+    // and the focus leaves it for its parent.
+    if _nCmdShow == 0 && super::wnd::is_window(hWnd.to_raw()) {
+        let shown = super::wnd::with_window(hWnd, |w| {
+            // GA_PARENT: a child's parent, else the desktop (no focus).
+            let parent = if w.style & 0x4000_0000 != 0 {
+                w.parent
+            } else {
+                0
+            };
+            w.visible.then_some(parent)
+        })
+        .flatten();
+        if let Some(parent) = shown {
+            super::activate::leaving(_ctx, hWnd.to_raw());
+            if super::wnd::focus_window() == hWnd.to_raw() {
+                let parent = if parent == DESKTOP_HWND { 0 } else { parent };
+                super::wnd::SetFocus(_ctx, HWND::from_raw(parent));
+            }
+        }
+    }
     let was_visible = super::set_visible(hWnd, _nCmdShow);
     super::wnd::min_max_for_show(hWnd, _nCmdShow);
     if _nCmdShow != 0 {
         super::take_host_window(_ctx, hWnd.to_raw());
+    }
+    // Wine: show_window: SW_SHOW of a shown window does nothing; SW_SHOWNOACTIVATE (4),
+    // SW_MINIMIZE (6), SW_SHOWMINNOACTIVE (7), SW_SHOWNA (8) and SW_FORCEMINIMIZE (11) show
+    // without activating; the rest activate a top-level window (set_window_pos).
+    if !matches!(_nCmdShow, 0 | 4 | 6 | 7 | 8 | 11) && !(_nCmdShow == 5 && was_visible) {
+        super::activate::activate_shown(_ctx, hWnd.to_raw());
     }
     let is_host = state()
         .window
@@ -1241,10 +1268,17 @@ pub fn SetWindowPos(
     if !set_window_pos(ctx, hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags) {
         return false;
     }
+    const SWP_HIDEWINDOW: u32 = 0x80;
     if uFlags & SWP_SHOWWINDOW != 0 {
         let cmd = if uFlags & SWP_NOACTIVATE != 0 { 8 } else { 5 }; // SW_SHOWNA, SW_SHOW
         super::set_visible(hWnd, cmd);
         super::take_host_window(ctx, hWnd.to_raw());
+    }
+    // Wine: dlls/win32u/window.c set_window_pos: without SWP_NOACTIVATE (or SWP_HIDEWINDOW), a
+    // top-level window that isn't minimized is made the foreground one (a child's
+    // WM_CHILDACTIVATE isn't sent).
+    if uFlags & (SWP_NOACTIVATE | SWP_HIDEWINDOW) == 0 {
+        super::activate::activate_shown(ctx, hWnd.to_raw());
     }
     true
 }
