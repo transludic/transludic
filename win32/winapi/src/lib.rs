@@ -223,6 +223,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
             "GetPixelFormat",
             "SetPixelFormat",
             "SwapBuffers",
+            // Smacker (smackw32.dll) looks these up by name (strict import gate, StarCraft).
+            "CreateDIBSection",
+            "SetDIBColorTable",
         ],
     ),
     // DirectSound's COM methods, for programs that create its objects through

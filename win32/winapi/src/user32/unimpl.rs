@@ -28,11 +28,6 @@ pub fn CreateIconIndirect(_ctx: &mut Context, a0: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn DefDlgProcA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("user32!DefDlgProcA", 0x0u32, a0, a1, a2, a3)
-}
-
-#[win32_derive::dllexport]
 pub fn DestroyAcceleratorTable(_ctx: &mut Context, _a0: u32) -> u32 {
     0x1
 }
@@ -65,11 +60,6 @@ pub fn EnumThreadWindows(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn EnumWindows(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("user32!EnumWindows", 0x0u32, a0, a1)
-}
-
-#[win32_derive::dllexport]
 pub fn FlashWindowEx(_ctx: &mut Context, _a0: u32) -> u32 {
     0x0
 }
@@ -82,11 +72,6 @@ pub fn GetClipCursor(_ctx: &mut Context, a0: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn GetClipboardSequenceNumber(_ctx: &mut Context) -> u32 {
     0x0
-}
-
-#[win32_derive::dllexport]
-pub fn GetDlgItemTextA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetDlgItemTextA", 0x0u32, a0, a1, a2, a3)
 }
 
 #[win32_derive::dllexport]
@@ -120,16 +105,6 @@ pub fn GetRawInputDeviceList(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u
 }
 
 #[win32_derive::dllexport]
-pub fn GetUpdateRgn(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetUpdateRgn", 0x0u32, a0, a1, a2)
-}
-
-#[win32_derive::dllexport]
-pub fn IsDialogMessageA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("user32!IsDialogMessageA", 0x0u32, a0, a1)
-}
-
-#[win32_derive::dllexport]
 pub fn RegisterDeviceNotificationW(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("user32!RegisterDeviceNotificationW", 0x0u32, a0, a1, a2)
 }
@@ -140,11 +115,6 @@ pub fn RegisterRawInputDevices(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) ->
 }
 
 #[win32_derive::dllexport]
-pub fn SetDlgItemTextA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("user32!SetDlgItemTextA", 0x0u32, a0, a1, a2)
-}
-
-#[win32_derive::dllexport]
 pub fn SetLayeredWindowAttributes(
     _ctx: &mut Context,
     _a0: u32,
@@ -152,6 +122,11 @@ pub fn SetLayeredWindowAttributes(
     _a2: u32,
     _a3: u32,
 ) -> u32 {
+    // (Issue 1031: unlogged.)
+    crate::faked::faked!(
+        "user32",
+        "SetLayeredWindowAttributes: no transparency (TRUE)"
+    );
     0x1
 }
 
@@ -167,6 +142,11 @@ pub fn ToUnicode(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32
 
 #[win32_derive::dllexport]
 pub fn TrackMouseEvent(_ctx: &mut Context, _a0: u32) -> u32 {
+    // (Issue 1031: unlogged.)
+    crate::faked::faked!(
+        "user32",
+        "TrackMouseEvent: no WM_MOUSELEAVE or WM_MOUSEHOVER is sent (TRUE)"
+    );
     0x1
 }
 

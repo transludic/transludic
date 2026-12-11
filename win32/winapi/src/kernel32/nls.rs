@@ -338,6 +338,11 @@ fn map_remove_ignored(flags: u32, src: &[u16]) -> Vec<u16> {
     out
 }
 
+/// `s` uppercased as LCMapStringW(LCMAP_UPPERCASE) does (user32's CharUpperA).
+pub(crate) fn uppercase_w(s: &[u16]) -> Vec<u16> {
+    casemap_string(case_table(false), s)
+}
+
 /// What LCMapStringW gives for `src` (no SORTKEY): Ok((units, count)) where `count` is the
 /// return value and `units` what is stored (the caller stores at most `dstlen` of them and
 /// fails with ERROR_INSUFFICIENT_BUFFER when `dstlen` is non-zero and less than `count`).

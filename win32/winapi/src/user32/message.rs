@@ -1177,6 +1177,27 @@ fn read_thread_message(thread_id: u32) -> MSG {
     })
 }
 
+/// Window `hwnd` is destroyed: the messages posted to it go, as its timers do (Wine:
+/// server/queue.c queue_cleanup_window -> cleanup_msg_queue's per-window removal).
+pub(crate) fn drop_window_messages(hwnd: u32) {
+    state()
+        .message_queue
+        .borrow_mut()
+        .messages
+        .retain(|m| m.hwnd.to_raw() != hwnd);
+    thread_messages().retain(|(_, m)| m.hwnd.to_raw() != hwnd);
+}
+
+/// Thread `thread_id` has ended: the messages posted to it, and a quit it never read, go.
+pub fn thread_exited(thread_id: u32) {
+    let mut queue = thread_messages();
+    queue.retain(|(id, _)| *id != thread_id);
+    THREAD_QUIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(id, _)| *id != thread_id);
+}
+
 /// A message posted to `thread_id` in the range (0, 0 = any), taken if `remove`; None if none.
 fn peek_thread_message(thread_id: u32, min: u32, max: u32, remove: bool) -> Option<MSG> {
     let mut queue = thread_messages();
@@ -1280,6 +1301,13 @@ pub fn PostThreadMessageA(
             );
         }
         return true;
+    }
+    // Wine: dlls/win32u/message.c NtUserPostThreadMessage -> server send_message: an id that
+    // isn't a thread (never was, or has exited) is FALSE with ERROR_INVALID_THREAD_ID
+    // (get_thread_from_id's STATUS_INVALID_CID). Issue 1028: they were queued for good.
+    if !crate::kernel32::thread_alive(idThread) {
+        crate::kernel32::set_last_error(1444); // ERROR_INVALID_THREAD_ID
+        return false;
     }
     log::debug!("PostThreadMessage({idThread}, {Msg:#x}, {wParam:#x}, {lParam:#x})");
     let msg = MSG {
@@ -1545,6 +1573,7 @@ pub fn SendMessageW(
     super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
 }
 
+/// Wine: dlls/user32/message.c SendMessageA (the message to the window procedure, its result).
 #[win32_derive::dllexport]
 pub fn SendMessageA(
     ctx: &mut Context,
@@ -1555,8 +1584,11 @@ pub fn SendMessageA(
 ) -> u32 {
     // EM_REPLACESEL into an edit control: text a program shows in its own log window (id Tech 4's
     // console), to the log.
-    if (Msg == 0xc2 || Msg == 0x0c) && lParam != 0 {
-        let text = ctx.memory.read_str(lParam as u32);
+    // (Only a readable string is logged: issue 1022. The message goes on either way.)
+    if let Some(text) = ((Msg == 0xc2 || Msg == 0x0c) && lParam != 0)
+        .then(|| super::guestmem::str_a(&ctx.memory, lParam as u32))
+        .flatten()
+    {
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             log::info!("edit: {}", line.trim_end());
         }

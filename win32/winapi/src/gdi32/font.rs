@@ -501,6 +501,14 @@ struct AddedFace {
 
 static ADDED: Mutex<Vec<AddedFace>> = Mutex::new(Vec::new());
 
+/// A number for an added face's file key, never reused (issue 1012: the list's length was
+/// used, which repeats after RemoveFontResource, so a re-added file's key named the removed
+/// one's cached data).
+fn next_added_key() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn added() -> std::sync::MutexGuard<'static, Vec<AddedFace>> {
     ADDED
         .lock()
@@ -584,7 +592,9 @@ fn pitch_and_family(f: &ttf_parser::Face) -> (bool, u8) {
 /// AddFontToList (every face of a collection; a .fon's bitmap faces).
 pub fn add_font_file(path: &str, data: Vec<u8>, private: bool) -> u32 {
     {
-        // The same file again: its faces' reference counts go up.
+        // The same file again: its faces' reference counts go up, and the count is the faces
+        // it added the first time (Wine: each FNT of a .fon is a face; issue 1010: a .fon's
+        // name-weight-slant groups were counted instead, 1 where the first add said 3).
         let mut list = added();
         let mut n = 0u32;
         for a in list
@@ -592,7 +602,8 @@ pub fn add_font_file(path: &str, data: Vec<u8>, private: bool) -> u32 {
             .filter(|a| a.path.eq_ignore_ascii_case(path))
         {
             a.refcount = a.refcount.saturating_add(1);
-            n = n.saturating_add(1);
+            let faces = u32::try_from(a.strikes.len()).unwrap_or(u32::MAX).max(1);
+            n = n.saturating_add(faces);
         }
         if n != 0 {
             return n;
@@ -620,7 +631,8 @@ pub fn add_font_file(path: &str, data: Vec<u8>, private: bool) -> u32 {
             .any(|s| s.platform_id == ttf_parser::PlatformId::Windows && s.encoding_id == 0)
     });
     let mut list = added();
-    let file: &'static str = Box::leak(format!("<added {}>{path}", list.len()).into_boxed_str());
+    let file: &'static str =
+        Box::leak(format!("<added {}>{path}", next_added_key()).into_boxed_str());
     let face: &'static Face = Box::leak(Box::new(Face {
         family: Box::leak(family.into_boxed_str()),
         file,
@@ -699,7 +711,7 @@ fn add_fon_file(path: &str, data: &[u8], private: bool) -> u32 {
         let pitch = first.map_or(0, |s| s.pitch_and_family);
         let mut list = added();
         let file: &'static str =
-            Box::leak(format!("<added {}>{path}", list.len()).into_boxed_str());
+            Box::leak(format!("<added {}>{path}", next_added_key()).into_boxed_str());
         let face: &'static Face = Box::leak(Box::new(Face {
             family: Box::leak(name.into_boxed_str()),
             file,
@@ -840,7 +852,24 @@ pub fn remove_font_file(path: &str, private: bool) -> bool {
         a.refcount = a.refcount.saturating_sub(1);
         matched = true;
     }
+    // A face gone for good takes its file's bytes with it (realised fonts hold their own Arc;
+    // the review of issue 1012: every add/remove/re-add kept another copy).
+    let gone: Vec<&'static str> = list
+        .iter()
+        .filter(|a| a.refcount == 0)
+        .map(|a| a.face.file)
+        .collect();
     list.retain(|a| a.refcount != 0);
+    drop(list);
+    if let Some(files) = FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        for f in gone {
+            files.remove(f);
+        }
+    }
     matched
 }
 
@@ -850,6 +879,16 @@ pub fn remove_font_file(path: &str, private: bool) -> bool {
 const FONTS_DIR: &str = "C:\\windows\\Fonts";
 
 static FILES: Mutex<Option<HashMap<&'static str, Option<Arc<Vec<u8>>>>>> = Mutex::new(None);
+
+/// Whether `file`'s bytes are held (tests: a removed face's are dropped).
+#[cfg(test)]
+pub(crate) fn file_cached(file: &str) -> bool {
+    FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|f| f.contains_key(file))
+}
 
 #[cfg(test)]
 pub(crate) static TEST_FONTS_DIR: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
@@ -1585,7 +1624,7 @@ impl Realized {
     }
 
     /// `face` realised for `lf`, with its metrics `m`.
-    fn with_face(
+    pub(crate) fn with_face(
         lf: &LogFont,
         face: &'static Face,
         fake_bold: bool,

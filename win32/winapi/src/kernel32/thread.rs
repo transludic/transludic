@@ -64,6 +64,25 @@ pub fn unstarted(id: u32) -> bool {
     UNSTARTED.lock().unwrap().contains(&id)
 }
 
+/// The threads that have ended (their ids aren't reused: next_thread_id only grows).
+static ENDED: std::sync::Mutex<std::collections::BTreeSet<u32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether `id` names a thread of the process that hasn't ended: the first thread, or one
+/// create_thread made (an unstarted one included) that hasn't exited. (user32's
+/// PostThreadMessage: issue 1028.)
+pub fn thread_alive(id: u32) -> bool {
+    if id == 1 {
+        return true;
+    }
+    id >= 2
+        && id < kernel32::lock().next_thread_id
+        && !ENDED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&id)
+}
+
 /// Tests: the host fails to start the next threads (as the web does with its worker pool used
 /// up).
 #[cfg(test)]
@@ -427,6 +446,13 @@ fn return_value(ctx: &Context) -> u32 {
 fn end_thread(ctx: &mut Context, code: u32) {
     // Its fiber-local values' callbacks (Wine: LdrShutdownThread's RtlProcessFlsData).
     super::fls::fls_thread_ended(ctx);
+    // Gone: messages posted to it are refused, and those it never read dropped (Wine: the
+    // server frees a thread's queue with it; issue 1028).
+    ENDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(ctx.thread_id);
+    crate::user32::thread_exited(ctx.thread_id);
     super::apc::drop_thread_apcs(ctx.thread_id);
     let teb_addr = ctx.cpu.regs.fs_base;
     {
