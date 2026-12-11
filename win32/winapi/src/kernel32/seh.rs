@@ -292,7 +292,7 @@ pub fn RtlUnwind(
             ctx.memory.write::<u32>(base + o, 0);
         }
         ctx.memory.write::<u32>(base, STATUS_UNWIND);
-        ctx.memory.write::<u32>(base + 12, ret);
+        ctx.memory.write::<u32>(base.wrapping_add(12), ret);
         ctx.cpu.regs.esp = base;
         base
     };
@@ -304,7 +304,8 @@ pub fn RtlUnwind(
     // A CONTEXT and a dispatcher context for the handlers, below everything in use.
     let ctx_addr = (ctx.cpu.regs.esp - 0x40 - CONTEXT_SIZE - 16) & !0xf;
     write_context(ctx, ctx_addr, ret, saved.esp.wrapping_add(20));
-    ctx.memory.write::<u32>(ctx_addr + CTX_EAX, ReturnValue);
+    ctx.memory
+        .write::<u32>(ctx_addr.wrapping_add(CTX_EAX), ReturnValue);
     ctx.cpu.regs.esp = ctx_addr;
     let mut frame = chain_head(ctx);
     while !is_chain_end(frame) && frame != TargetFrame {
@@ -327,7 +328,7 @@ pub fn RtlUnwind(
     // called with, and the CONTEXT's Eax, which starts as ReturnValue and which handlers may
     // change (Wine's ntdll test_unwind: a handler's `context->Eax += 1` is what it returns).
     let mut regs = saved;
-    regs.eax = ctx.memory.read::<u32>(ctx_addr + CTX_EAX);
+    regs.eax = ctx.memory.read::<u32>(ctx_addr.wrapping_add(CTX_EAX));
     ctx.cpu.regs = regs;
 }
 
