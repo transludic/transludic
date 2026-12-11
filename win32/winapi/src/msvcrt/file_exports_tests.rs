@@ -326,6 +326,40 @@ fn fwrite_past_guest_memory() {
     );
 }
 
+/// _read, fread and _write with a buffer running past guest memory fail without a host panic:
+/// -1 with EINVAL from _read/_write, 0 from fread, and nothing written (issue 1345).
+#[test]
+fn read_write_past_guest_memory() {
+    in_own_process(
+        concat!(module_path!(), "::read_write_past_guest_memory"),
+        || {
+            in_temp_dir("fdread");
+            std::fs::write("fe_r.txt", b"abcdef").unwrap();
+            let mut c = ctx();
+            let name = put(&mut c, A, b"fe_r.txt");
+            let fd = _open(&mut c, name, 0x8000, 0); // _O_RDONLY | _O_BINARY
+            assert!(fd >= 0);
+            set_errno0(&mut c);
+            assert_eq!(_read(&mut c, fd, C, u32::MAX), -1);
+            assert_eq!(errno(&mut c), EINVAL);
+            assert_eq!(_close(&mut c, fd), 0);
+            let mode = put(&mut c, B, b"rb");
+            let f = fopen(&mut c, name, mode);
+            assert_ne!(f, 0);
+            assert_eq!(fread(&mut c, C, 1, u32::MAX, f), 0);
+            fclose(&mut c, f);
+            let wname = put(&mut c, A, b"fe_w2.txt");
+            let fd = _open(&mut c, wname, 0x8301, 0x180); // _O_WRONLY|_O_CREAT|_O_TRUNC|_O_BINARY
+            assert!(fd >= 0);
+            set_errno0(&mut c);
+            assert_eq!(_write(&mut c, fd, C, u32::MAX), -1);
+            assert_eq!(errno(&mut c), EINVAL);
+            assert_eq!(_close(&mut c, fd), 0);
+            assert_eq!(std::fs::metadata("fe_w2.txt").unwrap().len(), 0);
+        },
+    );
+}
+
 #[test]
 fn tmpnam_names() {
     in_own_process(concat!(module_path!(), "::tmpnam_names"), || {

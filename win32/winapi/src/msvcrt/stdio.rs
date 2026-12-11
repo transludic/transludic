@@ -290,7 +290,13 @@ fn fd_read(ctx: &mut Context, fd: i32, dst: u32, count: u32) -> Result<u32, i32>
         Target::File(h) => h,
         Target::Console(_) => return Ok(0), // no console input
     };
-    let buf = &mut ctx.memory[dst..][..count as usize];
+    // A buffer running past guest memory makes ReadFile fail with ERROR_NOACCESS, which the
+    // CRT's error mapping turns into EINVAL (as pipe_read does): nothing is read, no host panic
+    // (issue 1345).
+    let Some(buf) = crate::guest::bytes_mut(&mut ctx.memory, dst, count as usize) else {
+        crate::guest::bad_pointer("_read", dst);
+        return Err(EINVAL);
+    };
     let raw = with_file(h, |file| read_full(file, buf))
         .unwrap_or(Ok(0))
         .map_err(|e| io_errno(&e))?;
@@ -1164,9 +1170,16 @@ pub fn _read(ctx: &mut Context, fd: i32, buf: u32, count: u32) -> i32 {
     }
 }
 
+// Wine: dlls/msvcrt/file.c _write
 #[win32_derive::dllexport(cdecl)]
 pub fn _write(ctx: &mut Context, fd: i32, buf: u32, count: u32) -> i32 {
-    let data = ctx.memory[buf..][..count as usize].to_vec();
+    // As fd_read: a buffer past guest memory is EINVAL with nothing written (issue 1345).
+    let Some(data) = crate::guest::bytes(&ctx.memory, buf, count as usize).map(<[u8]>::to_vec)
+    else {
+        crate::guest::bad_pointer("_write", buf);
+        set_errno(ctx, EINVAL);
+        return -1;
+    };
     match fd_write(ctx, fd, &data) {
         Ok(n) => n as i32,
         Err(e) => {
