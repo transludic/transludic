@@ -2530,6 +2530,7 @@ const GL_PROXY_TEXTURE_1D: u32 = 0x8063;
 const GL_TEXTURE_1D: u32 = 0x0de0;
 /// glGetIntegerv(GL_MAX_TEXTURE_SIZE) (mod.rs), and its number of mipmap levels.
 const MAX_TEXTURE_SIZE: i32 = 2048;
+const GL_RGBA: u32 = 0x1908;
 const MAX_LEVELS: i32 = 12;
 
 /// A texture image as glTexImage2D specified it (GL 1.1 spec 3.8.1, table 6.15): width and
@@ -2729,6 +2730,98 @@ pub fn glTexSubImage2D(
     }
 
     upload(ctx, level, Some((x, y)), w, h, format, ty, pixels);
+}
+
+/// glCopyTexImage2D on the GL 1.x front (GL 1.1 spec 3.8.2): the framebuffer's rectangle at
+/// (x, y) becomes the bound texture's image at `level`, as glTexImage2D would define it. A
+/// target other than GL_TEXTURE_2D is GL_INVALID_ENUM; a bad level, internal format, border or
+/// size GL_INVALID_VALUE (Mesa: main/teximage.c copytexture_error_check). Compiled into lists.
+pub(super) fn copy_tex_image_2d(target: u32, level: i32, internal: i32, x: i32, y: i32, w: i32, h: i32, border: i32) {
+    if list::save(move |_| copy_tex_image_2d(target, level, internal, x, y, w, h, border)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    if target != GL_TEXTURE_2D {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    let size_ok = |n: i32| (0..=MAX_TEXTURE_SIZE.saturating_add(2)).contains(&n);
+    let Some(base) = Base::of(internal) else {
+        return list::error(list::GL_INVALID_VALUE);
+    };
+    if !(0..MAX_LEVELS).contains(&level) || !(0..=1).contains(&border) || !size_ok(w) || !size_ok(h) {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    let rgba = read_framebuffer(x, y, w, h);
+    define_level(level, Level { w, h, border, internal, base });
+    upload_bytes(level, None, w, h, GL_RGBA, 1, Some(&rgba));
+}
+
+/// glCopyTexSubImage2D on the GL 1.x front (GL 1.1 spec 3.8.2): the framebuffer's rectangle at
+/// (x, y) replaces the texels at (xoffset, yoffset) of the bound texture's image at `level`.
+/// A target other than GL_TEXTURE_2D is GL_INVALID_ENUM; an image never defined
+/// GL_INVALID_OPERATION; a negative size or a rectangle outside the image GL_INVALID_VALUE
+/// (Mesa: main/teximage.c copytexsubimage_error_check). Compiled into lists.
+pub(super) fn copy_tex_sub_image_2d(target: u32, level: i32, xoff: i32, yoff: i32, x: i32, y: i32, w: i32, h: i32) {
+    if list::save(move |_| copy_tex_sub_image_2d(target, level, xoff, yoff, x, y, w, h)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    if target != GL_TEXTURE_2D {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    if !(0..MAX_LEVELS).contains(&level) {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    let Some(l) = with(|g| g.levels.get(&(g.bound, level)).copied()) else {
+        return list::error(list::GL_INVALID_OPERATION);
+    };
+    // Offsets count from the border's corner (3.8.2: -b <= xoffset, xoffset + w <= w_t - b).
+    let fits = |off: i32, n: i32, size: i32| {
+        n >= 0 && off >= l.border.wrapping_neg() && off.saturating_add(n) <= size.saturating_sub(l.border)
+    };
+    if !fits(xoff, w, l.w) || !fits(yoff, h, l.h) {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    if w == 0 || h == 0 {
+        return;
+    }
+    let rgba = read_framebuffer(x, y, w, h);
+    let at = (xoff.saturating_add(l.border), yoff.saturating_add(l.border));
+    upload_bytes(level, Some(at), w, h, GL_RGBA, 1, Some(&rgba));
+}
+
+/// The framebuffer's w x h rectangle at (x, y) as RGBA8 rows, bottom row first (GL's order, and
+/// a texture's): the pixels outside the framebuffer, undefined in GL (3.8.2), are zero. The
+/// sizes are at most MAX_TEXTURE_SIZE + 2 (checked by the callers).
+fn read_framebuffer(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+    let (uw, uh) = (w.max(0) as usize, h.max(0) as usize);
+    let mut rgba = vec![0u8; uw.saturating_mul(uh).saturating_mul(4)];
+    with(|g| {
+        g.flush();
+        let fb = (i64::from(g.r.width), i64::from(g.r.height));
+        let Some(c) = super::pack::clip(x.into(), y.into(), w.into(), h.into(), fb) else {
+            return;
+        };
+        let (Ok(cx), Ok(cy), Ok(cw), Ok(ch)) =
+            (i32::try_from(c.x), i32::try_from(c.y), i32::try_from(c.w), i32::try_from(c.h))
+        else {
+            return;
+        };
+        let row = c.w.saturating_mul(4).max(1);
+        let mut part = vec![0u8; row.saturating_mul(c.h)];
+        g.r.read_rect(cx, cy, cw, ch, &mut part);
+        for (r, src) in part.chunks_exact(row).enumerate() {
+            let at = c.dy.saturating_add(r).saturating_mul(uw).saturating_add(c.dx).saturating_mul(4);
+            if let Some(dst) = rgba.get_mut(at..) {
+                dst.iter_mut().zip(src).for_each(|(d, &s)| *d = s);
+            }
+        }
+    });
+    rgba
 }
 
 // Mesa: mesa/main/texparam.c _mesa_TexParameteri

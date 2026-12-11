@@ -49,6 +49,7 @@ pub fn glCopyTexImage1D(
     );
 }
 
+/// Mesa: main/teximage.c _mesa_CopyTexImage2D: the compat front (gl/), or the GL 1.x front (front.rs).
 #[win32_derive::dllexport]
 pub fn glCopyTexImage2D(
     ctx: &mut Context,
@@ -61,7 +62,16 @@ pub fn glCopyTexImage2D(
     a6: u32,
     a7: u32,
 ) {
-    crate::gl::exports::glCopyTexImage2D(ctx, a0, a1, a2, a3, a4, a5, a6, a7)
+    if crate::gl::active() {
+        return crate::gl::exports::glCopyTexImage2D(ctx, a0, a1, a2, a3, a4, a5, a6, a7);
+    }
+    if crate::opengl32_core::active() {
+        // Known gap: the core front has no copy from the framebuffer; registered, never silent.
+        crate::faked::faked!("opengl32", "glCopyTexImage2D on the core front: nothing copied");
+        return;
+    }
+    let i = |a: u32| a as i32;
+    super::front::copy_tex_image_2d(a0, i(a1), i(a2), i(a3), i(a4), i(a5), i(a6), i(a7));
 }
 
 #[win32_derive::dllexport]
@@ -86,6 +96,7 @@ pub fn glCopyTexSubImage1D(
     );
 }
 
+/// Mesa: main/teximage.c _mesa_CopyTexSubImage2D: the compat front (gl/), or the GL 1.x front (front.rs).
 #[win32_derive::dllexport]
 pub fn glCopyTexSubImage2D(
     ctx: &mut Context,
@@ -98,7 +109,16 @@ pub fn glCopyTexSubImage2D(
     a6: u32,
     a7: u32,
 ) {
-    crate::gl::exports::glCopyTexSubImage2D(ctx, a0, a1, a2, a3, a4, a5, a6, a7)
+    if crate::gl::active() {
+        return crate::gl::exports::glCopyTexSubImage2D(ctx, a0, a1, a2, a3, a4, a5, a6, a7);
+    }
+    if crate::opengl32_core::active() {
+        // Known gap: the core front has no copy from the framebuffer; registered, never silent.
+        crate::faked::faked!("opengl32", "glCopyTexSubImage2D on the core front: nothing copied");
+        return;
+    }
+    let i = |a: u32| a as i32;
+    super::front::copy_tex_sub_image_2d(a0, i(a1), i(a2), i(a3), i(a4), i(a5), i(a6), i(a7));
 }
 
 #[win32_derive::dllexport]

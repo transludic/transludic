@@ -12,6 +12,8 @@ use std::sync::Mutex;
 
 mod compat;
 mod contexts;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod copytex_tests;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod egl;
 mod front;
