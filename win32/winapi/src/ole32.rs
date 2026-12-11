@@ -91,6 +91,25 @@ impl Apartments {
     }
 }
 
+impl Apartments {
+    /// The apartment `thread` is in, as an id: 0 the multithreaded one (the thread's own, or
+    /// implicitly while the process has one), else its single-threaded one; None outside any.
+    // Wine: dlls/combase/apartment.c apartment_get_current_or_mta (an apartment's oxid)
+    fn apartment_id(&self, thread: u32) -> Option<u64> {
+        match self.threads.get(&thread) {
+            Some((true, _)) => Some(0),
+            Some((false, _)) => Some(u64::from(thread) + 1),
+            None if self.mta_threads > 0 || self.mta_usage > 0 => Some(0),
+            None => None,
+        }
+    }
+}
+
+/// The calling thread's apartment id (Apartments::apartment_id), for registered class objects.
+pub(crate) fn apartment_id(thread: u32) -> Option<u64> {
+    apartments(|a| a.apartment_id(thread))
+}
+
 static APARTMENTS: std::sync::Mutex<Option<Apartments>> = std::sync::Mutex::new(None);
 
 fn apartments<R>(f: impl FnOnce(&mut Apartments) -> R) -> R {
@@ -121,7 +140,64 @@ pub fn CoInitialize(ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
 // Wine: dlls/combase/combase.c CoUninitialize (leave_apartment)
 #[win32_derive::dllexport]
 pub fn CoUninitialize(ctx: &mut Context) {
-    apartments(|a| a.leave(ctx.thread_id));
+    // The apartment that ends takes its registered class objects with it (issue 1342).
+    // Wine: dlls/combase/apartment.c apartment_release -> apartment_revoke_all_classes
+    let ended = apartments(|a| {
+        let before = a.threads.get(&ctx.thread_id).map(|&(mta, _)| mta);
+        a.leave(ctx.thread_id);
+        match before {
+            Some(false) if !a.threads.contains_key(&ctx.thread_id) => {
+                Some(u64::from(ctx.thread_id) + 1)
+            }
+            Some(true) if a.mta_threads == 0 && a.mta_usage == 0 => Some(0),
+            _ => None,
+        }
+    });
+    if let Some(apartment) = ended {
+        crate::ole32_inproc::revoke_apartment(ctx, apartment);
+    }
+}
+
+/// CoRegisterClassObject: `pUnk` serves `rclsid` to this apartment's CoGetClassObject and
+/// CoCreateInstance until CoRevokeClassObject or the apartment's end (ole32_inproc.rs).
+// Wine: dlls/combase/combase.c CoRegisterClassObject (NULL cookie or object E_INVALIDARG; outside
+// any apartment CO_E_NOTINITIALIZED; *cookie = 0 before the rest)
+#[win32_derive::dllexport]
+pub fn CoRegisterClassObject(
+    ctx: &mut Context,
+    rclsid: u32,
+    pUnk: u32,
+    dwClsContext: u32,
+    flags: u32,
+    lpdwRegister: u32,
+) -> u32 {
+    if lpdwRegister == 0 || pUnk == 0 {
+        return E_INVALIDARG;
+    }
+    let Some(apartment) = apartment_id(ctx.thread_id) else {
+        return CO_E_NOTINITIALIZED;
+    };
+    ctx.memory.write::<u32>(lpdwRegister, 0);
+    crate::ole32_inproc::register_class(
+        ctx,
+        rclsid,
+        pUnk,
+        dwClsContext,
+        flags,
+        lpdwRegister,
+        apartment,
+    )
+}
+
+/// CoRevokeClassObject: the registration CoRegisterClassObject's cookie names ends.
+// Wine: dlls/combase/combase.c CoRevokeClassObject (outside any apartment CO_E_NOTINITIALIZED;
+// another apartment's cookie RPC_E_WRONG_THREAD; an unknown one E_INVALIDARG)
+#[win32_derive::dllexport]
+pub fn CoRevokeClassObject(ctx: &mut Context, dwRegister: u32) -> u32 {
+    let Some(apartment) = apartment_id(ctx.thread_id) else {
+        return CO_E_NOTINITIALIZED;
+    };
+    crate::ole32_inproc::revoke_class(ctx, dwRegister, apartment)
 }
 
 /// CoGetApartmentType: the calling thread's apartment.
@@ -220,6 +296,23 @@ pub fn CoCreateInstance(
         );
     }
     let clsid = read_guid(ctx, rclsid);
+    // A class object the program registered comes first (issue 1342).
+    // Wine: dlls/combase/combase.c CoCreateInstanceEx -> com_get_class_object
+    // (com_get_registered_class_object before any server).
+    let apartment = apartment_id(ctx.thread_id);
+    if crate::ole32_inproc::is_registered(ctx, rclsid, apartment, dwClsContext)
+        && let Some(hr) = crate::ole32_inproc::create_instance(
+            ctx,
+            rclsid,
+            pUnkOuter,
+            dwClsContext,
+            riid,
+            ppv,
+            apartment,
+        )
+    {
+        return hr;
+    }
     let obj = match clsid {
         // provenance: wine-informed dlls/dsound/dsound_main.c DSCF_CreateInstance
         // Wine: CoCreateInstanceEx -> dsound's DSCF_CreateInstance: an outer unknown
@@ -315,6 +408,7 @@ pub fn CoCreateInstance(
                 dwClsContext,
                 riid,
                 ppv,
+                apartment,
             ) {
                 return hr;
             }
@@ -378,6 +472,18 @@ pub fn CoGetClassObject(
         return E_INVALIDARG;
     }
     ctx.memory.write::<u32>(ppv, 0);
+    // A class object the program registered comes first (issue 1342).
+    // Wine: com_get_class_object (com_get_registered_class_object before any server)
+    if let Some(hr) = crate::ole32_inproc::registered_class_object(
+        ctx,
+        rclsid,
+        apartment_id(ctx.thread_id),
+        dwClsContext,
+        riid,
+        ppv,
+    ) {
+        return hr;
+    }
     let clsid = read_guid(ctx, rclsid);
     if DSOUND_CLASSES.contains(&clsid) {
         return crate::dsound8::get_class_object(ctx, rclsid, riid, ppv);
