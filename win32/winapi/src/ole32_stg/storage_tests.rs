@@ -330,14 +330,16 @@ fn open_storage() {
             let stg = open(&mut ctx, m).unwrap();
             assert_eq!(IStorage::Release(&mut ctx, stg), 0, "mode {m:#x}");
         }
-        // The root's Stat: its name is the file's, the open mode.
+        // The root's Stat: its name is the file's full path, the open mode.
         let stg = open(&mut ctx, r).unwrap();
         assert_eq!(IStorage::Stat(&mut ctx, stg, STAT, 0), 0);
         let pname = rd(&ctx, STAT);
         assert_ne!(pname, 0);
         assert_eq!(
             super::wstr(&ctx, pname).unwrap(),
-            "winetest.stg".encode_utf16().collect::<Vec<_>>()
+            crate::kernel32::full_path("winetest.stg")
+                .encode_utf16()
+                .collect::<Vec<_>>()
         );
         assert_eq!(rd(&ctx, STAT + 4), 1); // STGTY_STORAGE
         assert_eq!(rd(&ctx, STAT + 40), r);
@@ -775,6 +777,97 @@ fn fmtusertypestg_and_convert() {
             assert_eq!(&read_all(&mut ctx, stm)[4..8], &[0, 0, 0, 0]);
             assert_eq!(StgStream::Release(&mut ctx, stm), 0);
             assert_eq!(IStorage::Release(&mut ctx, stg), 0);
+        },
+    );
+}
+
+#[test]
+fn root_mode_name_and_short_headers() {
+    in_own_process(
+        concat!(module_path!(), "::root_mode_name_and_short_headers"),
+        || {
+            let mut ctx = setup("rootstat");
+            // Wine: StorageImpl_Construct keeps openFlags & ~STGM_CREATE; FileLockBytesImpl_Construct
+            // keeps GetFullPathNameW's name.
+            let stg = create(&mut ctx, STGM_CREATE | RW_EX);
+            assert_eq!(IStorage::Stat(&mut ctx, stg, STAT, 0), 0);
+            assert_eq!(rd(&ctx, STAT + 40), RW_EX);
+            let name = String::from_utf16_lossy(&wstr(&ctx, rd(&ctx, STAT)).unwrap());
+            assert_eq!(name, crate::kernel32::full_path("winetest.stg"));
+            assert!(
+                name.ends_with("\\winetest.stg") && name.len() > 12,
+                "{name}"
+            );
+            assert_eq!(IStorage::Release(&mut ctx, stg), 0);
+
+            // StgIsStorageILockBytes ignores ReadAt's HRESULT: 8 bytes and the signature S_OK,
+            // else S_FALSE (Wine: storage32.c StgIsStorageILockBytes).
+            assert_eq!(ole32::CreateILockBytesOnHGlobal(&mut ctx, 0, true, OUT), 0);
+            let ilb = rd(&ctx, OUT);
+            crate::guest::write_bytes(&mut ctx.memory, BUF, &SIGNATURE[..4]);
+            assert_eq!(ILockBytes::WriteAt(&mut ctx, ilb, 0, 0, BUF, 4, 0), 0);
+            assert_eq!(ole32::StgIsStorageILockBytes(&mut ctx, ilb), S_FALSE);
+            // A short header on the ILockBytes: its ReadAt's failure (ours: STG_E_READFAULT).
+            assert_eq!(
+                ole32::StgOpenStorageOnILockBytes(
+                    &mut ctx,
+                    ilb,
+                    0,
+                    STGM_READ | STGM_SHARE_EXCLUSIVE,
+                    0,
+                    0,
+                    OUT2
+                ),
+                crate::ole32_stg::STG_E_READFAULT
+            );
+            crate::guest::write_bytes(&mut ctx.memory, BUF, &SIGNATURE);
+            assert_eq!(ILockBytes::WriteAt(&mut ctx, ilb, 0, 0, BUF, 8, 0), 0);
+            assert_eq!(ole32::StgIsStorageILockBytes(&mut ctx, ilb), 0);
+            assert_eq!(ILockBytes::Release(&mut ctx, ilb), 0);
+        },
+    );
+}
+
+#[test]
+fn move_element_onto_itself_is_refused() {
+    in_own_process(
+        concat!(module_path!(), "::move_element_onto_itself_is_refused"),
+        || {
+            let mut ctx = setup("moveself");
+            let a = create(&mut ctx, STGM_CREATE | RW_EX);
+            let stm = new_stream(&mut ctx, a, SNAME);
+            write(&mut ctx, stm, b"keep");
+            assert_eq!(StgStream::Release(&mut ctx, stm), 0);
+            // Onto itself: refused, the stream kept.
+            assert_eq!(
+                IStorage::MoveElementTo(&mut ctx, a, SNAME, a, SNAME, 0),
+                STG_E_ACCESSDENIED
+            );
+            assert_eq!(
+                IStorage::OpenStream(&mut ctx, a, SNAME, 0, RW_EX, 0, OUT),
+                0
+            );
+            let stm = rd(&ctx, OUT);
+            assert_eq!(read_all(&mut ctx, stm), b"keep");
+            assert_eq!(StgStream::Release(&mut ctx, stm), 0);
+            // A storage into its own subtree: refused, the storage kept.
+            assert_eq!(
+                IStorage::CreateStorage(&mut ctx, a, SNAME2, RW_EX, 0, 0, OUT),
+                0
+            );
+            let sub = rd(&ctx, OUT);
+            assert_eq!(
+                IStorage::MoveElementTo(&mut ctx, a, SNAME2, sub, SNAME, 0),
+                STG_E_ACCESSDENIED
+            );
+            assert_eq!(IStorage::Release(&mut ctx, sub), 0);
+            assert_eq!(
+                IStorage::OpenStorage(&mut ctx, a, SNAME2, 0, RW_EX, 0, 0, OUT),
+                0
+            );
+            let sub = rd(&ctx, OUT);
+            assert_eq!(IStorage::Release(&mut ctx, sub), 0);
+            assert_eq!(IStorage::Release(&mut ctx, a), 0);
         },
     );
 }

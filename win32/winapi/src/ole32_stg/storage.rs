@@ -362,6 +362,25 @@ fn lb_read(ctx: &mut Context, lb: u32, len: u64) -> Result<Vec<u8>, u32> {
     Ok(data)
 }
 
+/// An ILockBytes docfile's bytes. Shorter than a header: Wine's StorageImpl_LoadFileHeader reads
+/// the 512 header bytes with ReadAt, so the ILockBytes's own failure is the error (ours, short:
+/// STG_E_READFAULT), and a short read it calls a success STG_E_FILEALREADYEXISTS.
+fn lb_read_doc(ctx: &mut Context, lb: u32) -> Result<Vec<u8>, u32> {
+    let n = lb_size(ctx, lb)?;
+    if n >= 512 {
+        return lb_read(ctx, lb, n);
+    }
+    let p = alloc(ctx, 516, None).ok_or(STG_E_INSUFFICIENTMEMORY)?;
+    put32(ctx, p.wrapping_add(512), 0);
+    let hr = lb_call(ctx, lb, 3, &[0, 0, p, 512, p.wrapping_add(512)]);
+    free(ctx, p);
+    Err(if hr & 0x8000_0000 != 0 {
+        hr
+    } else {
+        STG_E_FILEALREADYEXISTS
+    })
+}
+
 fn file_read(ctx: &mut Context, h: u32) -> Result<Vec<u8>, u32> {
     let handle = crate::HANDLE::from_raw(h);
     let size = kernel32::GetFileSize(ctx, handle, Ptr::new(0));
@@ -488,7 +507,7 @@ fn reload(ctx: &mut Context, doc: u32) -> u32 {
     };
     let bytes = match io {
         Io::File(h) => file_read(ctx, h),
-        Io::Lock(lb) => lb_size(ctx, lb).and_then(|n| lb_read(ctx, lb, n)),
+        Io::Lock(lb) => lb_read_doc(ctx, lb),
     };
     match bytes.and_then(|b| parse(&b)) {
         Ok(c) => state(|s| {
@@ -634,7 +653,8 @@ fn open_root(
             doc,
             generation: 0,
             entry: 0,
-            mode,
+            // Wine: StorageImpl_Construct keeps openFlags & ~STGM_CREATE (Stat's grfMode).
+            mode: mode & !STGM_CREATE,
             root: true,
             refs: 1,
         },
@@ -687,6 +707,14 @@ fn file_modes(mode: u32) -> (u32, u32) {
 }
 
 /// GetTempPathW + GetTempFileNameW(path, "STO", 0): the new (created, empty) file's name.
+/// The full path of a file name (Wine: FileLockBytesImpl_Construct keeps GetFullPathNameW's), so
+/// Stat's name, a priority reopen and STGM_DELETEONRELEASE don't depend on a later directory.
+fn full_name(name: &[u16]) -> Vec<u16> {
+    kernel32::full_path(&String::from_utf16_lossy(name))
+        .encode_utf16()
+        .collect()
+}
+
 fn temp_name(ctx: &mut Context) -> Option<Vec<u16>> {
     let p = alloc(ctx, 2 * 260 * 2 + 8, None)?;
     let path = p;
@@ -788,7 +816,7 @@ pub fn stg_create_docfile(
     };
     let backing = Backing::File {
         handle: h,
-        name,
+        name: full_name(&name),
         delete: mode & STGM_DELETEONRELEASE != 0,
     };
     open_root(ctx, backing, Compound::new(), mode, true, ppstgOpen)
@@ -909,7 +937,7 @@ pub fn stg_open_storage(
     };
     let backing = Backing::File {
         handle: h,
-        name,
+        name: full_name(&name),
         delete: false,
     };
     open_root(ctx, backing, cfb, mode, false, ppstgOpen)
@@ -966,10 +994,7 @@ pub fn stg_open_storage_on_ilockbytes(
         return com::REGDB_E_CLASSNOTREG;
     }
     put32(ctx, ppstgOpen, 0);
-    let cfb = match lb_size(ctx, plkbyt)
-        .and_then(|n| lb_read(ctx, plkbyt, n))
-        .and_then(|b| parse(&b))
-    {
+    let cfb = match lb_read_doc(ctx, plkbyt).and_then(|b| parse(&b)) {
         Ok(c) => c,
         Err(hr) => return hr,
     };
@@ -1018,20 +1043,18 @@ pub fn stg_is_storage_file(ctx: &mut Context, fn_: u32) -> u32 {
     }
 }
 
-// Wine: dlls/ole32/storage32.c StgIsStorageILockBytes (ReadAt(0, 8): a failure is its error;
-// the signature S_OK, else S_FALSE)
+// Wine: dlls/ole32/storage32.c StgIsStorageILockBytes (ReadAt(0, 8), its HRESULT ignored: 8 bytes
+// read and the signature S_OK, else S_FALSE)
 pub fn stg_is_storage_ilockbytes(ctx: &mut Context, plkbyt: u32) -> u32 {
     let Some(p) = alloc(ctx, 12, None) else {
         return E_OUTOFMEMORY;
     };
     put32(ctx, p.wrapping_add(8), 0);
-    let hr = lb_call(ctx, plkbyt, 3, &[0, 0, p, 8, p.wrapping_add(8)]);
+    lb_call(ctx, plkbyt, 3, &[0, 0, p, 8, p.wrapping_add(8)]);
+    let read = ctx.memory.read::<u32>(p.wrapping_add(8));
     let head = crate::guest::bytes(&ctx.memory, p, 8).map(|b| b.to_vec());
     free(ctx, p);
-    if hr & 0x8000_0000 != 0 {
-        return hr;
-    }
-    if head.as_deref() == Some(&SIGNATURE[..]) {
+    if read == 8 && head.as_deref() == Some(&SIGNATURE[..]) {
         0
     } else {
         S_FALSE
@@ -1350,6 +1373,24 @@ fn sorted_children(c: &Compound, entry: usize) -> Vec<usize> {
 
 /// A storage object's state, or STG_E_REVERTED when its docfile was reverted or closed or its
 /// entry destroyed.
+/// Whether entry `x` is `top` or lies under it.
+fn within(c: &Compound, top: usize, x: usize) -> bool {
+    let mut stack = vec![top];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(e) = stack.pop() {
+        if e == x {
+            return true;
+        }
+        if !seen.insert(e) {
+            continue; // (a tree has no cycles; guarded anyway)
+        }
+        if let Some(en) = c.get(e) {
+            stack.extend_from_slice(&en.children);
+        }
+    }
+    false
+}
+
 fn stg_of(s: &mut State, this: u32) -> Result<Stg, u32> {
     let st = s.stgs.get(&this).copied().ok_or(E_INVALIDARG)?;
     let d = s.doc(st.doc, st.generation).ok_or(STG_E_REVERTED)?;
@@ -1882,6 +1923,13 @@ pub mod IStorage {
                 .cfb
                 .clone();
             let i = from.find(src.entry, &name).ok_or(STG_E_FILENOTFOUND)?;
+            // The destination is the element itself, or lies under it: copying would replace
+            // (or nest into) the source, and the move would then destroy it.
+            if src.doc == dst.doc
+                && (within(&from, i, dst.entry) || from.find(dst.entry, &new_name) == Some(i))
+            {
+                return Err(STG_E_ACCESSDENIED);
+            }
             {
                 let to = &mut s.doc(dst.doc, dst.generation).ok_or(STG_E_REVERTED)?.cfb;
                 copy_entry(&from, i, to, dst.entry, &new_name).ok_or(STG_E_INSUFFICIENTMEMORY)?;
