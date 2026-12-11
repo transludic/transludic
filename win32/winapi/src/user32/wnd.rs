@@ -305,12 +305,19 @@ fn copy_menu_name(ctx: &mut Context, name: u32, wide: bool) -> u32 {
     let mut bytes: Vec<u8> = if wide {
         text.iter().flat_map(|c| c.to_le_bytes()).collect()
     } else {
-        text.iter().map(|&c| crate::kernel32::unicode_to_cp1252(c).unwrap_or(b'?')).collect()
+        text.iter()
+            .map(|&c| crate::kernel32::unicode_to_cp1252(c).unwrap_or(b'?'))
+            .collect()
     };
     bytes.extend_from_slice(if wide { &[0, 0] } else { &[0] });
-    let Ok(len) = u32::try_from(bytes.len()) else { return 0 };
+    let Ok(len) = u32::try_from(bytes.len()) else {
+        return 0;
+    };
     // (A full heap: no menu name, as an unreadable one.)
-    let Some(copy) = crate::kernel32::lock().process_heap.try_alloc(&mut ctx.memory, len) else {
+    let Some(copy) = crate::kernel32::lock()
+        .process_heap
+        .try_alloc(&mut ctx.memory, len)
+    else {
         return 0;
     };
     if !crate::guest::write_bytes(&mut ctx.memory, copy, &bytes) {
@@ -543,7 +550,12 @@ pub fn create_window_ex(
     let (wndproc, wnd_extra, unicode, class_menu) = {
         let ws = state().windows.borrow();
         let c = ws.classes.iter().find(|c| c.atom == atom).unwrap();
-        (c.wndproc, window_extra_len(c.wnd_extra), c.unicode, c.menu_name)
+        (
+            c.wndproc,
+            window_extra_len(c.wnd_extra),
+            c.unicode,
+            c.menu_name,
+        )
     };
     // (A class whose procedure is the builtin DefDlgProc: the window takes the CreateWindowEx
     // call's kind, as Wine's builtin winproc gives a window of either kind.)
@@ -691,9 +703,11 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     send_message(ctx, hwnd, WM_NCDESTROY, 0, 0);
     // A window that isn't a child destroys its menu (Wine: dlls/win32u/window.c destroy_window,
     // NtUserDestroyMenu of a top-level window's menu).
-    let menu = with_window(hWnd, |w| (w.style & (WS_CHILD | WS_POPUP) != WS_CHILD).then_some(w.id))
-        .flatten()
-        .filter(|&m| m != 0 && super::menu::is_menu(m));
+    let menu = with_window(hWnd, |w| {
+        (w.style & (WS_CHILD | WS_POPUP) != WS_CHILD).then_some(w.id)
+    })
+    .flatten()
+    .filter(|&m| m != 0 && super::menu::is_menu(m));
     if let Some(m) = menu {
         super::DestroyMenu(ctx, m);
     }
@@ -1123,7 +1137,9 @@ pub(crate) fn top_level_windows() -> Vec<u32> {
 
 /// Set and clear bits of a table window's extended style (the legacy host window keeps none).
 pub(crate) fn update_ex_style(hwnd: u32, set: u32, clear: u32) {
-    with_window(HWND::from_raw(hwnd), |w| w.ex_style = (w.ex_style & !clear) | set);
+    with_window(HWND::from_raw(hwnd), |w| {
+        w.ex_style = (w.ex_style & !clear) | set
+    });
 }
 
 /// A known window's procedure (GetWindowLongPtr(GWLP_WNDPROC)); None for a window user32 doesn't
@@ -1136,7 +1152,9 @@ pub(crate) fn window_proc(hwnd: u32) -> Option<u32> {
 /// W procedure (IsWindowUnicode): Wine's wined3d_register_window and restore_wndproc subclass
 /// with SetWindowLongPtrW or A as the window already is (dlls/wined3d/wined3d_main.c).
 pub(crate) fn replace_window_proc(hwnd: u32, wndproc: u32) -> Option<u32> {
-    with_window(HWND::from_raw(hwnd), |w| std::mem::replace(&mut w.wndproc, wndproc))
+    with_window(HWND::from_raw(hwnd), |w| {
+        std::mem::replace(&mut w.wndproc, wndproc)
+    })
 }
 
 /// A known window's rect (None for an unknown hWnd).

@@ -32,9 +32,16 @@ fn viewport_and_vb_qi_add_a_reference() {
                     ..Default::default()
                 },
             );
-            for iid in ["IID_IDirect3DViewport3", "IID_IDirect3DViewport2", "IID_IUnknown"] {
+            for iid in [
+                "IID_IDirect3DViewport3",
+                "IID_IDirect3DViewport2",
+                "IID_IUnknown",
+            ] {
                 guid(&mut ctx, riid, iid);
-                assert_eq!(IDirect3DViewport3::QueryInterface(&mut ctx, vp, riid, out), DD_OK);
+                assert_eq!(
+                    IDirect3DViewport3::QueryInterface(&mut ctx, vp, riid, out),
+                    DD_OK
+                );
                 assert_eq!(ctx.memory.read::<u32>(out), vp);
             }
             assert_eq!(lock().viewports[&vp].refs, 4);
@@ -48,7 +55,10 @@ fn viewport_and_vb_qi_add_a_reference() {
 
             for iid in ["IID_IDirect3DVertexBuffer", "IID_IUnknown"] {
                 guid(&mut ctx, riid, iid);
-                assert_eq!(IDirect3DVertexBuffer::QueryInterface(&mut ctx, vb, riid, out), DD_OK);
+                assert_eq!(
+                    IDirect3DVertexBuffer::QueryInterface(&mut ctx, vb, riid, out),
+                    DD_OK
+                );
                 assert_eq!(ctx.memory.read::<u32>(out), vb);
             }
             assert_eq!(lock().vbs[&vb].refs, 3);
@@ -75,10 +85,17 @@ fn device3_qi_answers_its_interfaces_only() {
             for iid in ["IID_IDirect3DDevice3", "IID_IUnknown"] {
                 guid(&mut ctx, riid, iid);
                 ctx.memory.write::<u32>(out, 0);
-                assert_eq!(IDirect3DDevice3::QueryInterface(&mut ctx, dev, riid, out), DD_OK);
+                assert_eq!(
+                    IDirect3DDevice3::QueryInterface(&mut ctx, dev, riid, out),
+                    DD_OK
+                );
                 assert_eq!(ctx.memory.read::<u32>(out), dev);
             }
-            for iid in ["IID_IDirectDraw", "IID_IDirect3DTexture2", "IID_IDirect3DDevice2"] {
+            for iid in [
+                "IID_IDirectDraw",
+                "IID_IDirect3DTexture2",
+                "IID_IDirect3DDevice2",
+            ] {
                 guid(&mut ctx, riid, iid);
                 ctx.memory.write::<u32>(out, 0xdead);
                 assert_eq!(
@@ -109,12 +126,14 @@ fn create_vertex_buffer_checks_its_size() {
             unsafe { IDirect3DVertexBuffer::VTABLE = 0x8200 };
             let (desc, out) = (0x3000, 0x3100);
             // D3DVERTEXBUFFERDESC { dwSize, dwCaps, dwFVF (XYZ: 12 bytes), dwNumVertices }.
-            ctx.memory.write::<[u32; 4]>(desc, [16, 0, 0x2, 0x4000_0000]);
+            ctx.memory
+                .write::<[u32; 4]>(desc, [16, 0, 0x2, 0x4000_0000]);
             assert_eq!(
                 IDirect3D3::CreateVertexBuffer(&mut ctx, 0, desc, out, 0, 0),
                 DDERR_INVALIDPARAMS
             );
-            ctx.memory.write::<[u32; 4]>(desc, [16, 0, 0x2, 0x0100_0000]);
+            ctx.memory
+                .write::<[u32; 4]>(desc, [16, 0, 0x2, 0x0100_0000]);
             assert_eq!(
                 IDirect3D3::CreateVertexBuffer(&mut ctx, 0, desc, out, 0, 0),
                 DDERR_INVALIDPARAMS
@@ -130,7 +149,10 @@ fn create_vertex_buffer_checks_its_size() {
                 IDirect3D3::CreateVertexBuffer(&mut ctx, 0, desc, 0, 0, 0),
                 DDERR_INVALIDPARAMS
             );
-            assert_eq!(IDirect3D3::CreateVertexBuffer(&mut ctx, 0, desc, out, 0, 0), DD_OK);
+            assert_eq!(
+                IDirect3D3::CreateVertexBuffer(&mut ctx, 0, desc, out, 0, 0),
+                DD_OK
+            );
             let vb = ctx.memory.read::<u32>(out);
             assert_eq!(lock().vbs[&vb].count, 4);
         },
@@ -153,7 +175,11 @@ fn find_device_writes_the_callers_version() {
             for (size, desc) in [(364u32, 172u32), (428, 204), (524, 252)] {
                 ctx.memory[fdr..][..600].fill(0xaa);
                 ctx.memory.write::<u32>(fdr, size);
-                assert_eq!(IDirect3D3::FindDevice(&mut ctx, 0, fds, fdr), DD_OK, "{size}");
+                assert_eq!(
+                    IDirect3D3::FindDevice(&mut ctx, 0, fds, fdr),
+                    DD_OK,
+                    "{size}"
+                );
                 assert_eq!(ctx.memory.read::<u32>(fdr + 20), 252);
                 assert_eq!(ctx.memory.read::<u32>(fdr + 20 + desc), 252);
                 assert!(
@@ -162,15 +188,27 @@ fn find_device_writes_the_callers_version() {
                 );
             }
             ctx.memory.write::<u32>(fdr, 100);
-            assert_eq!(IDirect3D3::FindDevice(&mut ctx, 0, fds, fdr), DDERR_INVALIDPARAMS);
+            assert_eq!(
+                IDirect3D3::FindDevice(&mut ctx, 0, fds, fdr),
+                DDERR_INVALIDPARAMS
+            );
             ctx.memory.write::<u32>(fdr, 524);
             ctx.memory.write::<u32>(fds, 0);
-            assert_eq!(IDirect3D3::FindDevice(&mut ctx, 0, fds, fdr), DDERR_INVALIDPARAMS);
-            assert_eq!(IDirect3D3::FindDevice(&mut ctx, 0, 0, fdr), DDERR_INVALIDPARAMS);
+            assert_eq!(
+                IDirect3D3::FindDevice(&mut ctx, 0, fds, fdr),
+                DDERR_INVALIDPARAMS
+            );
+            assert_eq!(
+                IDirect3D3::FindDevice(&mut ctx, 0, 0, fdr),
+                DDERR_INVALIDPARAMS
+            );
             ctx.memory.write::<u32>(fds, 92);
             ctx.memory.write::<u32>(fds + 4, 2); // D3DFDS_GUID
             guid(&mut ctx, fds + 16, "IID_IDirect3DTexture2");
-            assert_eq!(IDirect3D3::FindDevice(&mut ctx, 0, fds, fdr), DDERR_NOTFOUND);
+            assert_eq!(
+                IDirect3D3::FindDevice(&mut ctx, 0, fds, fdr),
+                DDERR_NOTFOUND
+            );
             ctx.memory[fds + 16..][..16].copy_from_slice(&IID_HAL_DEVICE);
             assert_eq!(IDirect3D3::FindDevice(&mut ctx, 0, fds, fdr), DD_OK);
         },
@@ -185,10 +223,16 @@ fn clear_rects_stop_at_the_memory() {
     let end = ctx.memory.bytes.len() as u32;
     let near_end = end - 64;
     let before = faked_count("guest", "bad guest pointer");
-    assert_eq!(crate::guest::rect_count_in_memory(&ctx.memory, near_end, u32::MAX), 4);
+    assert_eq!(
+        crate::guest::rect_count_in_memory(&ctx.memory, near_end, u32::MAX),
+        4
+    );
     // The rects dropped are a bad pointer, logged.
     assert!(faked_count("guest", "bad guest pointer") > before);
-    assert_eq!(crate::guest::rect_count_in_memory(&ctx.memory, near_end, 2), 2);
+    assert_eq!(
+        crate::guest::rect_count_in_memory(&ctx.memory, near_end, 2),
+        2
+    );
     assert_eq!(crate::guest::rect_count_in_memory(&ctx.memory, 0, 9), 0);
 }
 
@@ -229,7 +273,8 @@ fn blt_walks_only_the_inside_of_the_surface() {
             ctx.memory[ddata..][..32].fill(0);
             ctx.memory[sdata..][..32].fill(0x11);
             // The destination from (2, 2) to near i32::MAX: only (2..4, 2..4) is inside.
-            ctx.memory.write::<[i32; 4]>(rect, [2, 2, i32::MAX - 1, i32::MAX - 1]);
+            ctx.memory
+                .write::<[i32; 4]>(rect, [2, 2, i32::MAX - 1, i32::MAX - 1]);
             let start = std::time::Instant::now();
             assert_eq!(blt(&mut ctx, dst, rect, src, 0, 0, 0, false), DD_OK);
             assert!(start.elapsed().as_secs() < 5, "walked the whole rectangle");

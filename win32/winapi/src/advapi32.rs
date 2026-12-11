@@ -405,10 +405,7 @@ const ERROR_NO_MORE_ITEMS: u32 = 259;
 // Wine: server/unicode.c memicmp_strW compares registry names case-insensitively (through
 // its lowercase table: the same equality classes as RtlUpcaseUnicodeChar's)
 fn fold(s: &str) -> String {
-    let units: Vec<u16> = s
-        .encode_utf16()
-        .map(crate::kernel32::upcase_unit)
-        .collect();
+    let units: Vec<u16> = s.encode_utf16().map(crate::kernel32::upcase_unit).collect();
     String::from_utf16_lossy(&units)
 }
 

@@ -116,7 +116,11 @@ pub fn D3DXGetShaderSize(ctx: &mut Context, byte_code: u32) -> u32 {
 }
 
 /// Wine's D3DXFindShaderComment: Ok(Some((data, size))) for D3D_OK, Ok(None) for S_FALSE.
-pub(super) fn find_comment(ctx: &Context, byte_code: u32, fourcc: u32) -> Result<Option<(u32, u32)>, u32> {
+pub(super) fn find_comment(
+    ctx: &Context,
+    byte_code: u32,
+    fourcc: u32,
+) -> Result<Option<(u32, u32)>, u32> {
     if byte_code == 0 {
         return Err(D3DERR_INVALIDCALL);
     }

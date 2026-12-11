@@ -12,8 +12,6 @@ mod datetime_format_tests;
 mod dbcs;
 #[cfg(test)]
 mod dbcs_tests;
-#[cfg(test)]
-mod lstrcatw_tests;
 mod dll;
 mod env;
 mod event;
@@ -29,10 +27,12 @@ mod lfile;
 mod load_module;
 mod locale;
 mod locale_data;
+#[cfg(test)]
+mod lstrcatw_tests;
 mod memstatus_wine;
 mod misc;
-pub(crate) mod ms_sort_table;
 pub(crate) mod ms_sort;
+pub(crate) mod ms_sort_table;
 mod nls;
 pub mod osversion;
 pub(crate) mod pipe;
@@ -47,8 +47,8 @@ mod thread;
 mod time;
 mod verify_version_wine;
 mod vista;
-mod wide;
 mod whiteout;
+mod wide;
 
 pub use apc::*;
 pub use change::*;
@@ -89,27 +89,13 @@ pub use unimpl::*;
 #[cfg(test)]
 mod locale_tests;
 #[cfg(test)]
-mod tests_ini_mapping;
-#[cfg(test)]
-mod tests_push25;
-#[cfg(test)]
-mod tests_sweep;
-#[cfg(test)]
-mod tests_sweep2;
-#[cfg(test)]
-mod tests_sweep3;
-#[cfg(test)]
-mod tests_tlj_review;
-#[cfg(test)]
-mod tests_whiteout;
-#[cfg(test)]
-mod tests_whiteout2;
+mod sort_locale_tests;
 #[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
-mod wine_ported_tests;
+mod tests_drives;
 #[cfg(test)]
-mod tests_retro;
+mod tests_ini_mapping;
 #[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
@@ -117,10 +103,24 @@ mod tests_minor_review;
 #[cfg(test)]
 mod tests_minor_review2;
 #[cfg(test)]
+mod tests_push25;
+#[cfg(test)]
+mod tests_retro;
+#[cfg(test)]
 mod tests_retro2;
 #[cfg(test)]
-mod tests_drives;
+mod tests_sweep;
+#[cfg(test)]
+mod tests_sweep2;
+#[cfg(test)]
+mod tests_sweep3;
 #[cfg(test)]
 mod tests_terminate;
 #[cfg(test)]
-mod sort_locale_tests;
+mod tests_tlj_review;
+#[cfg(test)]
+mod tests_whiteout;
+#[cfg(test)]
+mod tests_whiteout2;
+#[cfg(test)]
+mod wine_ported_tests;

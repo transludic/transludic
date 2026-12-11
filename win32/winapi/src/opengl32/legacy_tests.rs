@@ -7,7 +7,7 @@
 use super::super::front::{GL, Gl};
 use super::super::render::Renderer;
 use super::super::*;
-use super::{bernstein, eval_map, Map};
+use super::{Map, bernstein, eval_map};
 
 const SCRATCH: u32 = 0x4000;
 const DATA: u32 = 0x5000;
@@ -48,12 +48,16 @@ fn run(name: &str, f: impl FnOnce(&mut Context)) {
 
 fn floats(ctx: &mut Context, pname: u32, n: u32) -> Vec<f32> {
     glGetFloatv(ctx, pname, SCRATCH);
-    (0..n).map(|i| ctx.memory.read::<f32>(SCRATCH + 4 * i)).collect()
+    (0..n)
+        .map(|i| ctx.memory.read::<f32>(SCRATCH + 4 * i))
+        .collect()
 }
 
 fn ints(ctx: &mut Context, pname: u32, n: u32) -> Vec<i32> {
     glGetIntegerv(ctx, pname, SCRATCH);
-    (0..n).map(|i| ctx.memory.read::<i32>(SCRATCH + 4 * i)).collect()
+    (0..n)
+        .map(|i| ctx.memory.read::<i32>(SCRATCH + 4 * i))
+        .collect()
 }
 
 fn doubles(ctx: &Context, at: u32, n: u32) -> Vec<f64> {
@@ -91,24 +95,27 @@ fn clear_black(ctx: &mut Context) {
 /// GL_INDEX_CLEAR_VALUE starts 0; GL_INDEX_WRITEMASK starts all ones (4.2.3, table 6.21).
 #[test]
 fn clear_accum_clear_index_and_index_mask() {
-    run(concat!(module_path!(), "::clear_accum_clear_index_and_index_mask"), |ctx| {
-        assert_eq!(floats(ctx, 0x0b80, 4), [0.; 4]);
-        glClearAccum(ctx, 2., -3., 0.5, 0.25);
-        assert_eq!(floats(ctx, 0x0b80, 4), [1., -1., 0.5, 0.25]);
-        assert_eq!(floats(ctx, 0x0c20, 1), [0.]);
-        glClearIndex(ctx, 3.5);
-        assert_eq!(floats(ctx, 0x0c20, 1), [3.5]);
-        assert_eq!(ints(ctx, 0x0c21, 1), [-1]);
-        glIndexMask(ctx, 0xf0);
-        assert_eq!(ints(ctx, 0x0c21, 1), [0xf0]);
-        assert_eq!(err(ctx), GL_NO_ERROR);
-        // Between glBegin and glEnd: GL_INVALID_OPERATION, the value kept (2.6.3).
-        glBegin(ctx, GL_TRIANGLES);
-        glClearAccum(ctx, 0., 0., 0., 0.);
-        glEnd(ctx);
-        assert_eq!(err(ctx), GL_INVALID_OPERATION);
-        assert_eq!(floats(ctx, 0x0b80, 4), [1., -1., 0.5, 0.25]);
-    });
+    run(
+        concat!(module_path!(), "::clear_accum_clear_index_and_index_mask"),
+        |ctx| {
+            assert_eq!(floats(ctx, 0x0b80, 4), [0.; 4]);
+            glClearAccum(ctx, 2., -3., 0.5, 0.25);
+            assert_eq!(floats(ctx, 0x0b80, 4), [1., -1., 0.5, 0.25]);
+            assert_eq!(floats(ctx, 0x0c20, 1), [0.]);
+            glClearIndex(ctx, 3.5);
+            assert_eq!(floats(ctx, 0x0c20, 1), [3.5]);
+            assert_eq!(ints(ctx, 0x0c21, 1), [-1]);
+            glIndexMask(ctx, 0xf0);
+            assert_eq!(ints(ctx, 0x0c21, 1), [0xf0]);
+            assert_eq!(err(ctx), GL_NO_ERROR);
+            // Between glBegin and glEnd: GL_INVALID_OPERATION, the value kept (2.6.3).
+            glBegin(ctx, GL_TRIANGLES);
+            glClearAccum(ctx, 0., 0., 0., 0.);
+            glEnd(ctx);
+            assert_eq!(err(ctx), GL_INVALID_OPERATION);
+            assert_eq!(floats(ctx, 0x0b80, 4), [1., -1., 0.5, 0.25]);
+        },
+    );
 }
 
 /// 3.6.3, tables 3.2 and 6.17: scales start 1, biases 0; each pixel map has one entry, 0.
@@ -117,69 +124,84 @@ fn clear_accum_clear_index_and_index_mask() {
 /// A map from indices of a size that isn't a power of two is GL_INVALID_VALUE.
 #[test]
 fn pixel_transfer_and_pixel_maps() {
-    run(concat!(module_path!(), "::pixel_transfer_and_pixel_maps"), |ctx| {
-        const GL_RED_SCALE: u32 = 0x0d14;
-        const GL_RED_BIAS: u32 = 0x0d15;
-        const GL_MAP_COLOR: u32 = 0x0d10;
-        const R_TO_R: u32 = 0x0c76;
-        const I_TO_I: u32 = 0x0c70;
-        assert_eq!(floats(ctx, GL_RED_SCALE, 1), [1.]);
-        assert_eq!(floats(ctx, GL_RED_BIAS, 1), [0.]);
-        glPixelTransferf(ctx, GL_RED_SCALE, 2.);
-        glPixelTransferf(ctx, GL_MAP_COLOR, 5.);
-        assert_eq!(floats(ctx, GL_RED_SCALE, 1), [2.]);
-        assert_eq!(ints(ctx, GL_MAP_COLOR, 1), [1]);
-        assert_eq!(err(ctx), GL_NO_ERROR);
-        glPixelTransferf(ctx, 0x1234, 1.);
-        assert_eq!(err(ctx), GL_INVALID_ENUM);
+    run(
+        concat!(module_path!(), "::pixel_transfer_and_pixel_maps"),
+        |ctx| {
+            const GL_RED_SCALE: u32 = 0x0d14;
+            const GL_RED_BIAS: u32 = 0x0d15;
+            const GL_MAP_COLOR: u32 = 0x0d10;
+            const R_TO_R: u32 = 0x0c76;
+            const I_TO_I: u32 = 0x0c70;
+            assert_eq!(floats(ctx, GL_RED_SCALE, 1), [1.]);
+            assert_eq!(floats(ctx, GL_RED_BIAS, 1), [0.]);
+            glPixelTransferf(ctx, GL_RED_SCALE, 2.);
+            glPixelTransferf(ctx, GL_MAP_COLOR, 5.);
+            assert_eq!(floats(ctx, GL_RED_SCALE, 1), [2.]);
+            assert_eq!(ints(ctx, GL_MAP_COLOR, 1), [1]);
+            assert_eq!(err(ctx), GL_NO_ERROR);
+            glPixelTransferf(ctx, 0x1234, 1.);
+            assert_eq!(err(ctx), GL_INVALID_ENUM);
 
-        assert_eq!(ints(ctx, 0x0cb6, 1), [1]); // GL_PIXEL_MAP_R_TO_R_SIZE
-        glGetPixelMapusv(ctx, R_TO_R, SCRATCH);
-        assert_eq!(ctx.memory.read::<u16>(SCRATCH), 0);
-        put(ctx, DATA, &[0.5f32, 2.0]);
-        glPixelMapfv(ctx, R_TO_R, 2, DATA);
-        assert_eq!(err(ctx), GL_NO_ERROR);
-        assert_eq!(ints(ctx, 0x0cb6, 1), [2]);
-        glGetPixelMapusv(ctx, R_TO_R, SCRATCH);
-        assert_eq!(
-            [ctx.memory.read::<u16>(SCRATCH), ctx.memory.read::<u16>(SCRATCH + 2)],
-            [32768, 65535]
-        );
-        put(ctx, DATA, &[7.0f32, 300.0]);
-        glPixelMapfv(ctx, I_TO_I, 2, DATA);
-        glGetPixelMapusv(ctx, I_TO_I, SCRATCH);
-        assert_eq!(
-            [ctx.memory.read::<u16>(SCRATCH), ctx.memory.read::<u16>(SCRATCH + 2)],
-            [7, 300]
-        );
-        glPixelMapfv(ctx, I_TO_I, 3, DATA);
-        assert_eq!(err(ctx), GL_INVALID_VALUE);
-        glGetPixelMapusv(ctx, 0x1234, SCRATCH);
-        assert_eq!(err(ctx), GL_INVALID_ENUM);
-    });
+            assert_eq!(ints(ctx, 0x0cb6, 1), [1]); // GL_PIXEL_MAP_R_TO_R_SIZE
+            glGetPixelMapusv(ctx, R_TO_R, SCRATCH);
+            assert_eq!(ctx.memory.read::<u16>(SCRATCH), 0);
+            put(ctx, DATA, &[0.5f32, 2.0]);
+            glPixelMapfv(ctx, R_TO_R, 2, DATA);
+            assert_eq!(err(ctx), GL_NO_ERROR);
+            assert_eq!(ints(ctx, 0x0cb6, 1), [2]);
+            glGetPixelMapusv(ctx, R_TO_R, SCRATCH);
+            assert_eq!(
+                [
+                    ctx.memory.read::<u16>(SCRATCH),
+                    ctx.memory.read::<u16>(SCRATCH + 2)
+                ],
+                [32768, 65535]
+            );
+            put(ctx, DATA, &[7.0f32, 300.0]);
+            glPixelMapfv(ctx, I_TO_I, 2, DATA);
+            glGetPixelMapusv(ctx, I_TO_I, SCRATCH);
+            assert_eq!(
+                [
+                    ctx.memory.read::<u16>(SCRATCH),
+                    ctx.memory.read::<u16>(SCRATCH + 2)
+                ],
+                [7, 300]
+            );
+            glPixelMapfv(ctx, I_TO_I, 3, DATA);
+            assert_eq!(err(ctx), GL_INVALID_VALUE);
+            glGetPixelMapusv(ctx, 0x1234, SCRATCH);
+            assert_eq!(err(ctx), GL_INVALID_ENUM);
+        },
+    );
 }
 
 /// 3.5.2 and table 6.13: the stipple starts all ones; glGetPolygonStipple returns the pattern
 /// set, packed with GL_PACK_ALIGNMENT (an 8-byte alignment pads each 4-byte row to 8).
 #[test]
 fn polygon_stipple_round_trip() {
-    run(concat!(module_path!(), "::polygon_stipple_round_trip"), |ctx| {
-        glGetPolygonStipple(ctx, SCRATCH);
-        assert!((0..128).all(|i| ctx.memory.read::<u8>(SCRATCH + i) == 0xff));
-        let pat: Vec<u8> = (0..128u32).map(|i| (i * 7) as u8).collect();
-        put(ctx, DATA, &pat);
-        glPolygonStipple(ctx, DATA);
-        glGetPolygonStipple(ctx, SCRATCH);
-        assert!((0..128).all(|i| ctx.memory.read::<u8>(SCRATCH + i) == pat[i as usize]));
-        glPixelStorei(ctx, 0x0d05, 8); // GL_PACK_ALIGNMENT
-        glGetPolygonStipple(ctx, SCRATCH);
-        for row in 0..32 {
-            for b in 0..4 {
-                assert_eq!(ctx.memory.read::<u8>(SCRATCH + row * 8 + b), pat[(row * 4 + b) as usize]);
+    run(
+        concat!(module_path!(), "::polygon_stipple_round_trip"),
+        |ctx| {
+            glGetPolygonStipple(ctx, SCRATCH);
+            assert!((0..128).all(|i| ctx.memory.read::<u8>(SCRATCH + i) == 0xff));
+            let pat: Vec<u8> = (0..128u32).map(|i| (i * 7) as u8).collect();
+            put(ctx, DATA, &pat);
+            glPolygonStipple(ctx, DATA);
+            glGetPolygonStipple(ctx, SCRATCH);
+            assert!((0..128).all(|i| ctx.memory.read::<u8>(SCRATCH + i) == pat[i as usize]));
+            glPixelStorei(ctx, 0x0d05, 8); // GL_PACK_ALIGNMENT
+            glGetPolygonStipple(ctx, SCRATCH);
+            for row in 0..32 {
+                for b in 0..4 {
+                    assert_eq!(
+                        ctx.memory.read::<u8>(SCRATCH + row * 8 + b),
+                        pat[(row * 4 + b) as usize]
+                    );
+                }
             }
-        }
-        assert_eq!(err(ctx), GL_NO_ERROR);
-    });
+            assert_eq!(err(ctx), GL_NO_ERROR);
+        },
+    );
 }
 
 /// 2.11 and table 6.7: a clip plane starts (0, 0, 0, 0) and is stored in eye coordinates,
@@ -187,22 +209,25 @@ fn polygon_stipple_round_trip() {
 /// eye space. A plane past GL_CLIP_PLANE5 (GL_MAX_CLIP_PLANES is at least 6) is GL_INVALID_ENUM.
 #[test]
 fn clip_plane_in_eye_coordinates() {
-    run(concat!(module_path!(), "::clip_plane_in_eye_coordinates"), |ctx| {
-        glGetClipPlane(ctx, 0x3001, SCRATCH);
-        assert_eq!(doubles(ctx, SCRATCH, 4), [0.; 4]);
-        put(ctx, DATA, &[1.0f64, 2., 3., 4.]);
-        glClipPlane(ctx, 0x3001, DATA);
-        glGetClipPlane(ctx, 0x3001, SCRATCH);
-        assert_eq!(doubles(ctx, SCRATCH, 4), [1., 2., 3., 4.]);
-        glTranslatef(ctx, 1., 0., 0.);
-        put(ctx, DATA, &[1.0f64, 0., 0., 0.]);
-        glClipPlane(ctx, 0x3000, DATA);
-        glGetClipPlane(ctx, 0x3000, SCRATCH);
-        assert_eq!(doubles(ctx, SCRATCH, 4), [1., 0., 0., -1.]);
-        assert_eq!(err(ctx), GL_NO_ERROR);
-        glGetClipPlane(ctx, 0x3006, SCRATCH);
-        assert_eq!(err(ctx), GL_INVALID_ENUM);
-    });
+    run(
+        concat!(module_path!(), "::clip_plane_in_eye_coordinates"),
+        |ctx| {
+            glGetClipPlane(ctx, 0x3001, SCRATCH);
+            assert_eq!(doubles(ctx, SCRATCH, 4), [0.; 4]);
+            put(ctx, DATA, &[1.0f64, 2., 3., 4.]);
+            glClipPlane(ctx, 0x3001, DATA);
+            glGetClipPlane(ctx, 0x3001, SCRATCH);
+            assert_eq!(doubles(ctx, SCRATCH, 4), [1., 2., 3., 4.]);
+            glTranslatef(ctx, 1., 0., 0.);
+            put(ctx, DATA, &[1.0f64, 0., 0., 0.]);
+            glClipPlane(ctx, 0x3000, DATA);
+            glGetClipPlane(ctx, 0x3000, SCRATCH);
+            assert_eq!(doubles(ctx, SCRATCH, 4), [1., 0., 0., -1.]);
+            assert_eq!(err(ctx), GL_NO_ERROR);
+            glGetClipPlane(ctx, 0x3006, SCRATCH);
+            assert_eq!(err(ctx), GL_INVALID_ENUM);
+        },
+    );
 }
 
 /// 2.10.4 and table 6.14: GL_TEXTURE_GEN_MODE starts GL_EYE_LINEAR; s's object and eye planes
@@ -260,7 +285,13 @@ fn evaluator_state() {
         glGetMapiv(ctx, MAP1_VERTEX_4, ORDER, SCRATCH);
         assert_eq!(ctx.memory.read::<i32>(SCRATCH), 1);
         glGetMapfv(ctx, MAP1_VERTEX_4, DOMAIN, SCRATCH);
-        assert_eq!([ctx.memory.read::<f32>(SCRATCH), ctx.memory.read::<f32>(SCRATCH + 4)], [0., 1.]);
+        assert_eq!(
+            [
+                ctx.memory.read::<f32>(SCRATCH),
+                ctx.memory.read::<f32>(SCRATCH + 4)
+            ],
+            [0., 1.]
+        );
         glGetMapdv(ctx, MAP1_VERTEX_4, COEFF, SCRATCH);
         assert_eq!(doubles(ctx, SCRATCH, 4), [0., 0., 0., 1.]);
         glGetMapdv(ctx, MAP2_COLOR_4, COEFF, SCRATCH);
@@ -317,7 +348,12 @@ fn bernstein_evaluation() {
     let (b, d) = bernstein(2, 0.5);
     assert_eq!(b, [0.25, 0.5, 0.25]);
     assert_eq!(d, [-1., 0., 1.]);
-    let m = Map { u: [0., 2.], v: [0., 1.], order: [3, 1], points: vec![0., 1., 0.] };
+    let m = Map {
+        u: [0., 2.],
+        v: [0., 1.],
+        order: [3, 1],
+        points: vec![0., 1., 0.],
+    };
     let (v, du, _) = eval_map(&m, 1, 1., 0.);
     assert_eq!((v[0], du[0]), (0.5, 0.));
     let (v, du, _) = eval_map(&m, 1, 0., 0.);
@@ -336,7 +372,11 @@ fn evaluators_draw() {
         const MAP2_COLOR_4: u32 = 0x0db0;
         const MAP2_VERTEX_3: u32 = 0x0db7;
         // Corners (u, v) = (0, 0), (1, 0), (0, 1), (1, 1) at the viewport's corners.
-        put(ctx, DATA, &[-1.0f64, -1., 0., 1., -1., 0., -1., 1., 0., 1., 1., 0.]);
+        put(
+            ctx,
+            DATA,
+            &[-1.0f64, -1., 0., 1., -1., 0., -1., 1., 0., 1., 1., 0.],
+        );
         glMap2d(ctx, MAP2_VERTEX_3, 0., 1., 3, 2, 0., 1., 6, 2, DATA);
         put(ctx, DATA + 0x100, &[0.0f64, 1., 0., 1.]);
         glMap2d(ctx, MAP2_COLOR_4, 0., 1., 4, 1, 0., 1., 4, 1, DATA + 0x100);
@@ -386,44 +426,47 @@ fn evaluators_draw() {
 /// GL_INVALID_OPERATION. glPassThrough is ignored outside GL_FEEDBACK (5.3).
 #[test]
 fn render_mode_and_name_stack() {
-    run(concat!(module_path!(), "::render_mode_and_name_stack"), |ctx| {
-        const GL_RENDER: u32 = 0x1c00;
-        const GL_SELECT: u32 = 0x1c02;
-        const DEPTH: u32 = 0x0d70;
-        assert_eq!(ints(ctx, 0x0c40, 1), [GL_RENDER as i32]);
-        glInitNames(ctx);
-        glPopName(ctx);
-        glPassThrough(ctx, 1.);
-        assert_eq!(err(ctx), GL_NO_ERROR);
-        assert_eq!(glRenderMode(ctx, GL_RENDER), 0);
-        assert_eq!(glRenderMode(ctx, GL_SELECT), 0);
-        assert_eq!(err(ctx), GL_INVALID_OPERATION);
-        assert_eq!(ints(ctx, 0x0c40, 1), [GL_RENDER as i32]);
-        glSelectBuffer(ctx, 64, SCRATCH + 0x100);
-        glRenderMode(ctx, GL_SELECT);
-        assert_eq!(ints(ctx, 0x0c40, 1), [GL_SELECT as i32]);
-        glInitNames(ctx);
-        glPopName(ctx);
-        assert_eq!(err(ctx), GL_STACK_UNDERFLOW);
-        glLoadName(ctx, 3);
-        assert_eq!(err(ctx), GL_INVALID_OPERATION);
-        glPushName(ctx, 5);
-        assert_eq!(ints(ctx, DEPTH, 1), [1]);
-        glPopName(ctx);
-        assert_eq!(ints(ctx, DEPTH, 1), [0]);
-        glPushName(ctx, 5);
-        glInitNames(ctx);
-        assert_eq!(ints(ctx, DEPTH, 1), [0]);
-        assert_eq!(err(ctx), GL_NO_ERROR);
-        glBegin(ctx, GL_TRIANGLES);
-        assert_eq!(glRenderMode(ctx, GL_RENDER), 0);
-        glEnd(ctx);
-        assert_eq!(err(ctx), GL_INVALID_OPERATION);
-        glRenderMode(ctx, GL_RENDER);
-        assert_eq!(ints(ctx, 0x0c40, 1), [GL_RENDER as i32]);
-        glRenderMode(ctx, 0x1234);
-        assert_eq!(err(ctx), GL_INVALID_ENUM);
-    });
+    run(
+        concat!(module_path!(), "::render_mode_and_name_stack"),
+        |ctx| {
+            const GL_RENDER: u32 = 0x1c00;
+            const GL_SELECT: u32 = 0x1c02;
+            const DEPTH: u32 = 0x0d70;
+            assert_eq!(ints(ctx, 0x0c40, 1), [GL_RENDER as i32]);
+            glInitNames(ctx);
+            glPopName(ctx);
+            glPassThrough(ctx, 1.);
+            assert_eq!(err(ctx), GL_NO_ERROR);
+            assert_eq!(glRenderMode(ctx, GL_RENDER), 0);
+            assert_eq!(glRenderMode(ctx, GL_SELECT), 0);
+            assert_eq!(err(ctx), GL_INVALID_OPERATION);
+            assert_eq!(ints(ctx, 0x0c40, 1), [GL_RENDER as i32]);
+            glSelectBuffer(ctx, 64, SCRATCH + 0x100);
+            glRenderMode(ctx, GL_SELECT);
+            assert_eq!(ints(ctx, 0x0c40, 1), [GL_SELECT as i32]);
+            glInitNames(ctx);
+            glPopName(ctx);
+            assert_eq!(err(ctx), GL_STACK_UNDERFLOW);
+            glLoadName(ctx, 3);
+            assert_eq!(err(ctx), GL_INVALID_OPERATION);
+            glPushName(ctx, 5);
+            assert_eq!(ints(ctx, DEPTH, 1), [1]);
+            glPopName(ctx);
+            assert_eq!(ints(ctx, DEPTH, 1), [0]);
+            glPushName(ctx, 5);
+            glInitNames(ctx);
+            assert_eq!(ints(ctx, DEPTH, 1), [0]);
+            assert_eq!(err(ctx), GL_NO_ERROR);
+            glBegin(ctx, GL_TRIANGLES);
+            assert_eq!(glRenderMode(ctx, GL_RENDER), 0);
+            glEnd(ctx);
+            assert_eq!(err(ctx), GL_INVALID_OPERATION);
+            glRenderMode(ctx, GL_RENDER);
+            assert_eq!(ints(ctx, 0x0c40, 1), [GL_RENDER as i32]);
+            glRenderMode(ctx, 0x1234);
+            assert_eq!(err(ctx), GL_INVALID_ENUM);
+        },
+    );
 }
 
 /// 2.8, table 6.6: GL_INDEX_ARRAY_TYPE starts GL_FLOAT, its stride 0; glIndexPointer refuses
@@ -432,37 +475,43 @@ fn render_mode_and_name_stack() {
 /// GL_C4UB_V2F draws its colors.
 #[test]
 fn index_pointer_and_interleaved_arrays() {
-    run(concat!(module_path!(), "::index_pointer_and_interleaved_arrays"), |ctx| {
-        assert_eq!(ints(ctx, 0x8085, 1), [GL_FLOAT as i32]);
-        assert_eq!(ints(ctx, 0x8086, 1), [0]);
-        glIndexPointer(ctx, GL_SHORT, 6, DATA);
-        assert_eq!(ints(ctx, 0x8085, 1), [GL_SHORT as i32]);
-        assert_eq!(ints(ctx, 0x8086, 1), [6]);
-        glIndexPointer(ctx, 0x1234, 0, DATA);
-        assert_eq!(err(ctx), GL_INVALID_ENUM);
-        glIndexPointer(ctx, GL_FLOAT, -1, DATA);
-        assert_eq!(err(ctx), GL_INVALID_VALUE);
+    run(
+        concat!(module_path!(), "::index_pointer_and_interleaved_arrays"),
+        |ctx| {
+            assert_eq!(ints(ctx, 0x8085, 1), [GL_FLOAT as i32]);
+            assert_eq!(ints(ctx, 0x8086, 1), [0]);
+            glIndexPointer(ctx, GL_SHORT, 6, DATA);
+            assert_eq!(ints(ctx, 0x8085, 1), [GL_SHORT as i32]);
+            assert_eq!(ints(ctx, 0x8086, 1), [6]);
+            glIndexPointer(ctx, 0x1234, 0, DATA);
+            assert_eq!(err(ctx), GL_INVALID_ENUM);
+            glIndexPointer(ctx, GL_FLOAT, -1, DATA);
+            assert_eq!(err(ctx), GL_INVALID_VALUE);
 
-        // GL_C4UB_V2F: 4 color bytes then 2 floats, 12 bytes a vertex.
-        for (i, (x, y)) in [(-1.0f32, -1.0f32), (3., -1.), (-1., 3.)].iter().enumerate() {
-            let at = DATA + 12 * i as u32;
-            put(ctx, at, &[0u8, 255, 0, 255]);
-            put(ctx, at + 4, &[*x, *y]);
-        }
-        glEnableClientState(ctx, 0x8078); // GL_TEXTURE_COORD_ARRAY, disabled by the format
-        glInterleavedArrays(ctx, 0x2a22, 0, DATA);
-        assert!(glIsEnabled(ctx, 0x8074) != 0); // GL_VERTEX_ARRAY
-        assert!(glIsEnabled(ctx, 0x8076) != 0); // GL_COLOR_ARRAY
-        assert!(glIsEnabled(ctx, 0x8078) == 0);
-        clear_black(ctx);
-        glDrawArrays(ctx, GL_TRIANGLES, 0, 3);
-        assert_eq!(center(), [0, 255, 0, 255]);
-        assert_eq!(err(ctx), GL_NO_ERROR);
-        glInterleavedArrays(ctx, 0x1234, 0, DATA);
-        assert_eq!(err(ctx), GL_INVALID_ENUM);
-        glInterleavedArrays(ctx, 0x2a20, -4, DATA);
-        assert_eq!(err(ctx), GL_INVALID_VALUE);
-    });
+            // GL_C4UB_V2F: 4 color bytes then 2 floats, 12 bytes a vertex.
+            for (i, (x, y)) in [(-1.0f32, -1.0f32), (3., -1.), (-1., 3.)]
+                .iter()
+                .enumerate()
+            {
+                let at = DATA + 12 * i as u32;
+                put(ctx, at, &[0u8, 255, 0, 255]);
+                put(ctx, at + 4, &[*x, *y]);
+            }
+            glEnableClientState(ctx, 0x8078); // GL_TEXTURE_COORD_ARRAY, disabled by the format
+            glInterleavedArrays(ctx, 0x2a22, 0, DATA);
+            assert!(glIsEnabled(ctx, 0x8074) != 0); // GL_VERTEX_ARRAY
+            assert!(glIsEnabled(ctx, 0x8076) != 0); // GL_COLOR_ARRAY
+            assert!(glIsEnabled(ctx, 0x8078) == 0);
+            clear_black(ctx);
+            glDrawArrays(ctx, GL_TRIANGLES, 0, 3);
+            assert_eq!(center(), [0, 255, 0, 255]);
+            assert_eq!(err(ctx), GL_NO_ERROR);
+            glInterleavedArrays(ctx, 0x1234, 0, DATA);
+            assert_eq!(err(ctx), GL_INVALID_ENUM);
+            glInterleavedArrays(ctx, 0x2a20, -4, DATA);
+            assert_eq!(err(ctx), GL_INVALID_VALUE);
+        },
+    );
 }
 
 /// 3.8.8: textures are resident, so glAreTexturesResident answers GL_TRUE and leaves
@@ -470,23 +519,26 @@ fn index_pointer_and_interleaved_arrays() {
 /// negative n, for glPrioritizeTextures too.
 #[test]
 fn texture_residency_and_priorities() {
-    run(concat!(module_path!(), "::texture_residency_and_priorities"), |ctx| {
-        glBindTexture(ctx, GL_TEXTURE_2D, 3);
-        put(ctx, DATA, &[3u32, 9]);
-        ctx.memory.write::<u8>(SCRATCH, 0x55);
-        assert_eq!(glAreTexturesResident(ctx, 1, DATA, SCRATCH), 1);
-        assert_eq!(ctx.memory.read::<u8>(SCRATCH), 0x55);
-        assert_eq!(err(ctx), GL_NO_ERROR);
-        assert_eq!(glAreTexturesResident(ctx, 2, DATA, SCRATCH), 0);
-        assert_eq!(err(ctx), GL_INVALID_VALUE);
-        assert_eq!(glAreTexturesResident(ctx, -1, DATA, SCRATCH), 0);
-        assert_eq!(err(ctx), GL_INVALID_VALUE);
-        put(ctx, DATA + 0x10, &[0.5f32]);
-        glPrioritizeTextures(ctx, 1, DATA, DATA + 0x10);
-        assert_eq!(err(ctx), GL_NO_ERROR);
-        glPrioritizeTextures(ctx, -1, DATA, DATA + 0x10);
-        assert_eq!(err(ctx), GL_INVALID_VALUE);
-    });
+    run(
+        concat!(module_path!(), "::texture_residency_and_priorities"),
+        |ctx| {
+            glBindTexture(ctx, GL_TEXTURE_2D, 3);
+            put(ctx, DATA, &[3u32, 9]);
+            ctx.memory.write::<u8>(SCRATCH, 0x55);
+            assert_eq!(glAreTexturesResident(ctx, 1, DATA, SCRATCH), 1);
+            assert_eq!(ctx.memory.read::<u8>(SCRATCH), 0x55);
+            assert_eq!(err(ctx), GL_NO_ERROR);
+            assert_eq!(glAreTexturesResident(ctx, 2, DATA, SCRATCH), 0);
+            assert_eq!(err(ctx), GL_INVALID_VALUE);
+            assert_eq!(glAreTexturesResident(ctx, -1, DATA, SCRATCH), 0);
+            assert_eq!(err(ctx), GL_INVALID_VALUE);
+            put(ctx, DATA + 0x10, &[0.5f32]);
+            glPrioritizeTextures(ctx, 1, DATA, DATA + 0x10);
+            assert_eq!(err(ctx), GL_NO_ERROR);
+            glPrioritizeTextures(ctx, -1, DATA, DATA + 0x10);
+            assert_eq!(err(ctx), GL_INVALID_VALUE);
+        },
+    );
 }
 
 /// glCullFace (3.5.1, table 6.12): GL_CULL_FACE_MODE starts GL_BACK; another mode than
@@ -529,39 +581,105 @@ fn cull_face_and_fogiv() {
 /// glTexGeni's refusals are in tex_gen_state.
 #[test]
 fn tex_image_1d_tex_parameteriv_line_stipple() {
-    run(concat!(module_path!(), "::tex_image_1d_tex_parameteriv_line_stipple"), |ctx| {
-        const GL_TEXTURE_1D: u32 = 0x0de0;
-        const GL_RGBA: u32 = 0x1908;
-        const GL_UNSIGNED_BYTE: u32 = 0x1401;
-        glTexImage1D(ctx, GL_TEXTURE_1D, 0, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, DATA);
-        assert_eq!(err(ctx), GL_NO_ERROR);
-        glTexImage1D(ctx, GL_TEXTURE_2D, 0, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, DATA);
-        assert_eq!(err(ctx), GL_INVALID_ENUM);
-        glTexImage1D(ctx, GL_TEXTURE_1D, -1, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, DATA);
-        assert_eq!(err(ctx), GL_INVALID_VALUE);
-        glTexImage1D(ctx, GL_TEXTURE_1D, 0, 4, 3, 0, GL_RGBA, GL_UNSIGNED_BYTE, DATA);
-        assert_eq!(err(ctx), GL_INVALID_VALUE);
-        glTexImage1D(ctx, GL_TEXTURE_1D, 0, 4, 6, 1, GL_RGBA, GL_UNSIGNED_BYTE, DATA);
-        assert_eq!(err(ctx), GL_NO_ERROR);
-        glTexImage1D(ctx, GL_TEXTURE_1D, 0, 4, 4, 2, GL_RGBA, GL_UNSIGNED_BYTE, DATA);
-        assert_eq!(err(ctx), GL_INVALID_VALUE);
+    run(
+        concat!(
+            module_path!(),
+            "::tex_image_1d_tex_parameteriv_line_stipple"
+        ),
+        |ctx| {
+            const GL_TEXTURE_1D: u32 = 0x0de0;
+            const GL_RGBA: u32 = 0x1908;
+            const GL_UNSIGNED_BYTE: u32 = 0x1401;
+            glTexImage1D(
+                ctx,
+                GL_TEXTURE_1D,
+                0,
+                4,
+                4,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                DATA,
+            );
+            assert_eq!(err(ctx), GL_NO_ERROR);
+            glTexImage1D(
+                ctx,
+                GL_TEXTURE_2D,
+                0,
+                4,
+                4,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                DATA,
+            );
+            assert_eq!(err(ctx), GL_INVALID_ENUM);
+            glTexImage1D(
+                ctx,
+                GL_TEXTURE_1D,
+                -1,
+                4,
+                4,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                DATA,
+            );
+            assert_eq!(err(ctx), GL_INVALID_VALUE);
+            glTexImage1D(
+                ctx,
+                GL_TEXTURE_1D,
+                0,
+                4,
+                3,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                DATA,
+            );
+            assert_eq!(err(ctx), GL_INVALID_VALUE);
+            glTexImage1D(
+                ctx,
+                GL_TEXTURE_1D,
+                0,
+                4,
+                6,
+                1,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                DATA,
+            );
+            assert_eq!(err(ctx), GL_NO_ERROR);
+            glTexImage1D(
+                ctx,
+                GL_TEXTURE_1D,
+                0,
+                4,
+                4,
+                2,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                DATA,
+            );
+            assert_eq!(err(ctx), GL_INVALID_VALUE);
 
-        glBindTexture(ctx, GL_TEXTURE_2D, 1);
-        put(ctx, DATA, &[0x2600i32]); // GL_NEAREST
-        glTexParameteriv(ctx, GL_TEXTURE_2D, 0x2800, DATA); // GL_TEXTURE_MAG_FILTER
-        put(ctx, DATA, &[0i32, 0, 0, 0]);
-        glTexParameteriv(ctx, GL_TEXTURE_2D, 0x1004, DATA); // GL_TEXTURE_BORDER_COLOR
-        assert_eq!(err(ctx), GL_NO_ERROR);
+            glBindTexture(ctx, GL_TEXTURE_2D, 1);
+            put(ctx, DATA, &[0x2600i32]); // GL_NEAREST
+            glTexParameteriv(ctx, GL_TEXTURE_2D, 0x2800, DATA); // GL_TEXTURE_MAG_FILTER
+            put(ctx, DATA, &[0i32, 0, 0, 0]);
+            glTexParameteriv(ctx, GL_TEXTURE_2D, 0x1004, DATA); // GL_TEXTURE_BORDER_COLOR
+            assert_eq!(err(ctx), GL_NO_ERROR);
 
-        assert_eq!(ints(ctx, 0x0b26, 1), [1]);
-        assert_eq!(ints(ctx, 0x0b25, 1), [0xffff]);
-        glLineStipple(ctx, 0, 0x0f0f);
-        assert_eq!(ints(ctx, 0x0b26, 1), [1]);
-        assert_eq!(ints(ctx, 0x0b25, 1), [0x0f0f]);
-        glLineStipple(ctx, 300, 0x1234);
-        assert_eq!(ints(ctx, 0x0b26, 1), [256]);
-        assert_eq!(err(ctx), GL_NO_ERROR);
-    });
+            assert_eq!(ints(ctx, 0x0b26, 1), [1]);
+            assert_eq!(ints(ctx, 0x0b25, 1), [0xffff]);
+            glLineStipple(ctx, 0, 0x0f0f);
+            assert_eq!(ints(ctx, 0x0b26, 1), [1]);
+            assert_eq!(ints(ctx, 0x0b25, 1), [0x0f0f]);
+            glLineStipple(ctx, 300, 0x1234);
+            assert_eq!(ints(ctx, 0x0b26, 1), [256]);
+            assert_eq!(err(ctx), GL_NO_ERROR);
+        },
+    );
 }
 
 /// Review round 1 of top20gl1 (issue-free: found before merge): the attribute stack carries
@@ -574,75 +692,109 @@ mod review1 {
     /// table 6.12: the clip planes are TRANSFORM_BIT state; table 6.25 (GL_MAP*, grids) EVAL_BIT.
     #[test]
     fn push_pop_attrib_restores_legacy_state() {
-        run(concat!(module_path!(), "::push_pop_attrib_restores_legacy_state"), |ctx| {
-            const LINE_BIT: u32 = 0x4;
-            const TRANSFORM_BIT: u32 = 0x1000;
-            const PATTERN: u32 = 0x0b25;
-            const REPEAT: u32 = 0x0b26;
-            const CLIP_PLANE0: u32 = 0x3000;
-            glLineStipple(ctx, 3, 0xf0f0);
-            glPushAttrib(ctx, LINE_BIT);
-            glLineStipple(ctx, 1, 0x00ff);
-            assert_eq!(ints(ctx, PATTERN, 1), [0x00ff]);
-            glPopAttrib(ctx);
-            assert_eq!(ints(ctx, PATTERN, 1), [0xf0f0]);
-            assert_eq!(ints(ctx, REPEAT, 1), [3]);
-            // A group not pushed isn't restored.
-            glPushAttrib(ctx, TRANSFORM_BIT);
-            glLineStipple(ctx, 2, 0x1234);
-            put(ctx, DATA, &[1f64, 0., 0., 0.]);
-            glClipPlane(ctx, CLIP_PLANE0, DATA);
-            glPopAttrib(ctx);
-            assert_eq!(ints(ctx, PATTERN, 1), [0x1234]);
-            glGetClipPlane(ctx, CLIP_PLANE0, SCRATCH);
-            assert_eq!(doubles(ctx, SCRATCH, 4), [0., 0., 0., 0.]);
-            assert_eq!(err(ctx), GL_NO_ERROR);
-        });
+        run(
+            concat!(module_path!(), "::push_pop_attrib_restores_legacy_state"),
+            |ctx| {
+                const LINE_BIT: u32 = 0x4;
+                const TRANSFORM_BIT: u32 = 0x1000;
+                const PATTERN: u32 = 0x0b25;
+                const REPEAT: u32 = 0x0b26;
+                const CLIP_PLANE0: u32 = 0x3000;
+                glLineStipple(ctx, 3, 0xf0f0);
+                glPushAttrib(ctx, LINE_BIT);
+                glLineStipple(ctx, 1, 0x00ff);
+                assert_eq!(ints(ctx, PATTERN, 1), [0x00ff]);
+                glPopAttrib(ctx);
+                assert_eq!(ints(ctx, PATTERN, 1), [0xf0f0]);
+                assert_eq!(ints(ctx, REPEAT, 1), [3]);
+                // A group not pushed isn't restored.
+                glPushAttrib(ctx, TRANSFORM_BIT);
+                glLineStipple(ctx, 2, 0x1234);
+                put(ctx, DATA, &[1f64, 0., 0., 0.]);
+                glClipPlane(ctx, CLIP_PLANE0, DATA);
+                glPopAttrib(ctx);
+                assert_eq!(ints(ctx, PATTERN, 1), [0x1234]);
+                glGetClipPlane(ctx, CLIP_PLANE0, SCRATCH);
+                assert_eq!(doubles(ctx, SCRATCH, 4), [0., 0., 0., 0.]);
+                assert_eq!(err(ctx), GL_NO_ERROR);
+            },
+        );
     }
 
     /// 5.2: in selection mode "no fragments are rendered into the framebuffer".
     #[test]
     fn select_mode_draws_nothing() {
-        run(concat!(module_path!(), "::select_mode_draws_nothing"), |ctx| {
-            const GL_RENDER: u32 = 0x1c00;
-            const GL_SELECT: u32 = 0x1c02;
-            clear_black(ctx);
-            glSelectBuffer(ctx, 64, SCRATCH + 0x100);
-            glRenderMode(ctx, GL_SELECT);
-            glColor3f(ctx, 1., 1., 1.);
-            glBegin(ctx, GL_QUADS);
-            for (x, y) in [(-1f32, -1f32), (1., -1.), (1., 1.), (-1., 1.)] {
-                glVertex2f(ctx, x, y);
-            }
-            glEnd(ctx);
-            assert_eq!(center(), [0, 0, 0, 255], "nothing drawn in GL_SELECT");
-            // Nor cleared (Mesa: main/clear.c _mesa_Clear).
-            glClearColor(ctx, 0., 0., 1., 1.);
-            glClear(ctx, GL_COLOR_BUFFER_BIT);
-            assert_eq!(center(), [0, 0, 0, 255], "no clear in GL_SELECT");
-            glRenderMode(ctx, GL_RENDER);
-            glBegin(ctx, GL_QUADS);
-            for (x, y) in [(-1f32, -1f32), (1., -1.), (1., 1.), (-1., 1.)] {
-                glVertex2f(ctx, x, y);
-            }
-            glEnd(ctx);
-            assert_eq!(center(), [255, 255, 255, 255], "GL_RENDER draws again");
-        });
+        run(
+            concat!(module_path!(), "::select_mode_draws_nothing"),
+            |ctx| {
+                const GL_RENDER: u32 = 0x1c00;
+                const GL_SELECT: u32 = 0x1c02;
+                clear_black(ctx);
+                glSelectBuffer(ctx, 64, SCRATCH + 0x100);
+                glRenderMode(ctx, GL_SELECT);
+                glColor3f(ctx, 1., 1., 1.);
+                glBegin(ctx, GL_QUADS);
+                for (x, y) in [(-1f32, -1f32), (1., -1.), (1., 1.), (-1., 1.)] {
+                    glVertex2f(ctx, x, y);
+                }
+                glEnd(ctx);
+                assert_eq!(center(), [0, 0, 0, 255], "nothing drawn in GL_SELECT");
+                // Nor cleared (Mesa: main/clear.c _mesa_Clear).
+                glClearColor(ctx, 0., 0., 1., 1.);
+                glClear(ctx, GL_COLOR_BUFFER_BIT);
+                assert_eq!(center(), [0, 0, 0, 255], "no clear in GL_SELECT");
+                glRenderMode(ctx, GL_RENDER);
+                glBegin(ctx, GL_QUADS);
+                for (x, y) in [(-1f32, -1f32), (1., -1.), (1., 1.), (-1., 1.)] {
+                    glVertex2f(ctx, x, y);
+                }
+                glEnd(ctx);
+                assert_eq!(center(), [255, 255, 255, 255], "GL_RENDER draws again");
+            },
+        );
     }
 
     /// Guest strides and borders at the i32 extremes: errors or reads, never an overflow panic.
     #[test]
     fn extreme_strides_and_borders_do_not_overflow() {
-        run(concat!(module_path!(), "::extreme_strides_and_borders_do_not_overflow"), |ctx| {
-            const GL_MAP2_VERTEX_3: u32 = 0x0db7;
-            const GL_TEXTURE_1D: u32 = 0x0de0;
-            const GL_RGBA: u32 = 0x1908;
-            const GL_UNSIGNED_BYTE: u32 = 0x1401;
-            glMap2f(ctx, GL_MAP2_VERTEX_3, 0., 1., i32::MAX, 8, 0., 1., i32::MAX, 8, DATA);
-            assert_eq!(err(ctx), GL_NO_ERROR);
-            glTexImage1D(ctx, GL_TEXTURE_1D, 0, GL_RGBA as i32, 4, i32::MAX, GL_RGBA, GL_UNSIGNED_BYTE, 0);
-            assert_eq!(err(ctx), GL_INVALID_VALUE);
-        });
+        run(
+            concat!(
+                module_path!(),
+                "::extreme_strides_and_borders_do_not_overflow"
+            ),
+            |ctx| {
+                const GL_MAP2_VERTEX_3: u32 = 0x0db7;
+                const GL_TEXTURE_1D: u32 = 0x0de0;
+                const GL_RGBA: u32 = 0x1908;
+                const GL_UNSIGNED_BYTE: u32 = 0x1401;
+                glMap2f(
+                    ctx,
+                    GL_MAP2_VERTEX_3,
+                    0.,
+                    1.,
+                    i32::MAX,
+                    8,
+                    0.,
+                    1.,
+                    i32::MAX,
+                    8,
+                    DATA,
+                );
+                assert_eq!(err(ctx), GL_NO_ERROR);
+                glTexImage1D(
+                    ctx,
+                    GL_TEXTURE_1D,
+                    0,
+                    GL_RGBA as i32,
+                    4,
+                    i32::MAX,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    0,
+                );
+                assert_eq!(err(ctx), GL_INVALID_VALUE);
+            },
+        );
     }
 
     /// On the compatibility front (gl/), glTexGeniv reaches its texgen state as glTexGeni,
