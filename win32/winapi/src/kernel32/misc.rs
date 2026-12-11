@@ -392,13 +392,25 @@ fn virtual_alloc_at(
 /// 256 MB and commits a few MB of it; the clear made the whole 256 MB resident, on wasm for
 /// good).
 fn virtual_alloc(mem: &mut runtime::Memory, k: &mut runtime::Mappings, dwSize: u32) -> u32 {
+    reserve_aligned(mem, k, dwSize, "VirtualAlloc")
+}
+
+/// A new GRANULARITY-aligned reservation of `dwSize` bytes mapped as `desc`, reading as zeros
+/// (VirtualAlloc's; also HeapCreate's, whose heaps start on 64 KiB boundaries as Windows'
+/// do), or 0 with ERROR_NOT_ENOUGH_MEMORY when the guest memory is full.
+pub(crate) fn reserve_aligned(
+    mem: &mut runtime::Memory,
+    k: &mut runtime::Mappings,
+    dwSize: u32,
+    desc: &str,
+) -> u32 {
     // In 64 bits: a size near 4 GB rounds past 32 bits, which wrapped to a 0-byte reservation
     // that "succeeded" (issue 1128). Wine: NtAllocateVirtualMemory's STATUS_NO_MEMORY,
     // ERROR_NOT_ENOUGH_MEMORY.
     let g = u64::from(GRANULARITY);
     let size = u64::from(dwSize.max(1)).div_ceil(g).saturating_mul(g);
     let fail = || {
-        log::warn!("VirtualAlloc({dwSize:#x}): out of guest memory");
+        log::warn!("{desc}({dwSize:#x}): out of guest memory");
         kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
         0
     };
@@ -414,7 +426,7 @@ fn virtual_alloc(mem: &mut runtime::Memory, k: &mut runtime::Mappings, dwSize: u
     }
     let clean_from = k.never_mapped_from() as usize;
     k.reserve(runtime::Mapping {
-        desc: "VirtualAlloc".into(),
+        desc: desc.into(),
         addr,
         size: size32,
         section: false,
