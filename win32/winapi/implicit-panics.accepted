@@ -1375,7 +1375,6 @@ dsound.rs::Buffer::positions::arith::framesasu32-1 1
 dsound.rs::Buffer::positions::arith::play*frame_bytes 1
 dsound.rs::Buffer::positions::arith::readasu32*frame_bytes 1
 dsound.rs::IDirectSoundBuffer::AddRef::arith::buffer.refs+=1 1
-dsound.rs::IDirectSoundBuffer::GetFormat::arith::format.rate*block_alignasu32 1
 dsound.rs::IDirectSoundBuffer::Lock::arith::b.trace.locks+=1 1
 dsound.rs::IDirectSoundBuffer::Play::arith::buffer.trace.plays+=1 1
 dsound.rs::IDirectSoundBuffer::Play::unwrap::state.buffers.get_mut(&this).unwrap() 1
