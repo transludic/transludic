@@ -585,7 +585,9 @@ fn release(ctx: &mut Context, this: u32) -> u32 {
         };
         o.refs = o.refs.saturating_sub(1);
         if o.refs == 0 {
-            let [base, ..] = all.swap_remove(at).ifaces;
+            let ifaces = o.ifaces;
+            all.retain(|o| o.ifaces != ifaces);
+            let [base, ..] = ifaces;
             (0, Some(base))
         } else {
             (o.refs, None)
