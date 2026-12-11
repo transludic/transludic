@@ -45,8 +45,8 @@ pub(crate) fn initial_cwd() -> &'static std::path::Path {
     CWD.get_or_init(|| host::fs::current_dir().unwrap_or_else(|_| ".".into()))
 }
 
-pub use super::cwd::{change_dir, set_current_dir};
 pub(crate) use super::cwd::current_dir_win;
+pub use super::cwd::{change_dir, set_current_dir};
 
 /// THESEUS_CWD=<Windows path>: the program's current directory at start (a launcher's working
 /// directory, e.g. C:\WC2R\x86), instead of C:\ (the host's cwd).
@@ -694,8 +694,8 @@ pub(super) fn create_file_with_attributes(
     let read_only = attrs & FILE_ATTRIBUTE_READONLY != 0;
     // TRUNCATE_EXISTING without GENERIC_WRITE: create_file's ERROR_INVALID_PARAMETER comes
     // before the read-only check's ERROR_ACCESS_DENIED (a parameter error is found first).
-    let bad_truncate = matches!(disposition, CreationDisposition::TRUNCATE_EXISTING)
-        && access & 0x4000_0000 == 0;
+    let bad_truncate =
+        matches!(disposition, CreationDisposition::TRUNCATE_EXISTING) && access & 0x4000_0000 == 0;
     if bad_truncate || !read_only && !super::wide::any_read_only() {
         return create_file(name, access, disposition, attrs);
     }
@@ -2058,9 +2058,10 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         Some(0) => ("/", pattern.get(1..).unwrap_or("")),
         Some(pos) => (&pattern[..pos], &pattern[pos + 1..]),
         // "D:*.*": the drive's current directory, "*.*" (issues 1245, 1249).
-        None if drive_letter(&pattern).is_some() => {
-            (pattern.get(..2).unwrap_or(""), pattern.get(2..).unwrap_or(""))
-        }
+        None if drive_letter(&pattern).is_some() => (
+            pattern.get(..2).unwrap_or(""),
+            pattern.get(2..).unwrap_or(""),
+        ),
         None => (".", &pattern[..]),
     };
     // A directory other than a drive's root lists "." and ".." first, as Windows (and Wine:

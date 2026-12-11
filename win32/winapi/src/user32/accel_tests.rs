@@ -48,7 +48,8 @@ fn cstr(ctx: &mut Context, at: u32, s: &str) -> u32 {
 }
 
 fn translate(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> i32 {
-    ctx.memory.write::<[u32; 7]>(MSGP, [hwnd, msg, w, l, 0, 0, 0]);
+    ctx.memory
+        .write::<[u32; 7]>(MSGP, [hwnd, msg, w, l, 0, 0, 0]);
     TranslateAcceleratorA(ctx, HWND::from_raw(hwnd), TABLE, Ptr::new(MSGP))
 }
 
@@ -60,7 +61,10 @@ fn translate_accelerator() {
         let calls = Calls::default();
         wndproc(&calls);
         let name = cstr(ctx, STR + 0x400, "AccelTest");
-        ctx.memory.write::<[u32; 12]>(WCX, [48, 0x3, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 0, 0, name, 0]);
+        ctx.memory.write::<[u32; 12]>(
+            WCX,
+            [48, 0x3, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 0, 0, name, 0],
+        );
         assert_ne!(RegisterClassExA(ctx, WCX), 0);
         let class = cstr(ctx, STR + 0x500, "AccelTest");
         let hwnd = CreateWindowExA(
@@ -81,17 +85,39 @@ fn translate_accelerator() {
         .to_raw();
         assert_ne!(hwnd, 0);
         // FVIRTKEY|FCONTROL 'S' -> 100; the character 'x' -> 101; FVIRTKEY VK_F1 -> 102 (last).
-        let table: [u16; 12] = [0x09, b'S' as u16, 100, 0, 0x00, b'x' as u16, 101, 0, 0x81, 0x70, 102, 0];
+        let table: [u16; 12] = [
+            0x09,
+            b'S' as u16,
+            100,
+            0,
+            0x00,
+            b'x' as u16,
+            101,
+            0,
+            0x81,
+            0x70,
+            102,
+            0,
+        ];
         ctx.memory.write::<[u16; 12]>(TABLE, table);
 
         let commands = |calls: &Calls| -> Vec<u32> {
-            calls.borrow().iter().filter(|c| c[1] == WM_COMMAND).map(|c| c[2]).collect()
+            calls
+                .borrow()
+                .iter()
+                .filter(|c| c[1] == WM_COMMAND)
+                .map(|c| c[2])
+                .collect()
         };
         calls.borrow_mut().clear();
         assert_eq!(translate(ctx, hwnd, WM_KEYDOWN, 0x70, 0), 1);
         assert_eq!(commands(&calls), [0x10000 | 102]);
         calls.borrow_mut().clear();
-        assert_eq!(translate(ctx, hwnd, WM_KEYDOWN, b'S' as u32, 0), 0, "Ctrl isn't down");
+        assert_eq!(
+            translate(ctx, hwnd, WM_KEYDOWN, b'S' as u32, 0),
+            0,
+            "Ctrl isn't down"
+        );
         assert_eq!(translate(ctx, hwnd, WM_CHAR, b'x' as u32, 0), 1);
         assert_eq!(commands(&calls), [0x10000 | 101]);
         calls.borrow_mut().clear();

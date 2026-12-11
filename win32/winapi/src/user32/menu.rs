@@ -737,7 +737,12 @@ pub fn GetMenu(ctx: &mut Context, hWnd: HWND) -> HMENU {
         if !super::wnd::is_window(hWnd.to_raw()) {
             return 0;
         }
-        return HOST_MENUS.lock().unwrap_or_else(|e| e.into_inner()).get(&hWnd.to_raw()).copied().unwrap_or(0);
+        return HOST_MENUS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&hWnd.to_raw())
+            .copied()
+            .unwrap_or(0);
     }
     super::GetWindowLongA(ctx, hWnd, -12)
 }
@@ -783,7 +788,10 @@ pub fn SetMenu(ctx: &mut Context, hWnd: HWND, hMenu: HMENU) -> bool {
         return false;
     }
     if super::wnd::with_window(hWnd, |_| ()).is_none() {
-        HOST_MENUS.lock().unwrap_or_else(|e| e.into_inner()).insert(hWnd.to_raw(), hMenu);
+        HOST_MENUS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hWnd.to_raw(), hMenu);
         return true;
     }
     super::SetWindowLongA(ctx, hWnd, -12, hMenu);
@@ -917,7 +925,11 @@ fn load_menu_template(data: &[u8]) -> HMENU {
 /// value wrapping as a ULONG (a minus negates it); a value with a high word is None
 /// (ERROR_INVALID_PARAMETER).
 fn res_id(digits: &[u16]) -> Option<u32> {
-    let mut it = digits.iter().copied().skip_while(|&c| c <= u16::from(b' ')).peekable();
+    let mut it = digits
+        .iter()
+        .copied()
+        .skip_while(|&c| c <= u16::from(b' '))
+        .peekable();
     let mut negative = false;
     if let Some(&c) = it.peek() {
         if c == u16::from(b'-') || c == u16::from(b'+') {
@@ -927,7 +939,9 @@ fn res_id(digits: &[u16]) -> Option<u32> {
     }
     let mut value = 0u32;
     for c in it {
-        let Some(d) = char::from_u32(u32::from(c)).and_then(|ch| ch.to_digit(10)) else { break };
+        let Some(d) = char::from_u32(u32::from(c)).and_then(|ch| ch.to_digit(10)) else {
+            break;
+        };
         value = value.wrapping_mul(10).wrapping_add(d);
     }
     if negative {

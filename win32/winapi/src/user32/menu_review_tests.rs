@@ -60,7 +60,10 @@ fn menu_at_creation() {
         let top = create(ctx, class, 0x8000_0000, 0, m);
         assert!(!top.is_null());
         assert_eq!(GetMenu(ctx, top), m);
-        assert!(create(ctx, class, 0x8000_0000, 0, 0x1234).is_null(), "not a menu");
+        assert!(
+            create(ctx, class, 0x8000_0000, 0, 0x1234).is_null(),
+            "not a menu"
+        );
         let child = create(ctx, class, 0x4000_0000, top.to_raw(), 77);
         assert!(!child.is_null());
         assert_eq!(GetWindowLongA(ctx, child, -12), 77);
@@ -83,7 +86,11 @@ fn host_window_menu() {
         assert_eq!(last_error(), 1401);
         assert_eq!(super::menu::host_create_menu(0x8000_0000, m), Ok(m));
         assert_eq!(super::menu::host_create_menu(0, m), Ok(m), "overlapped");
-        assert_eq!(super::menu::host_create_menu(0x4000_0000, 0x1234), Ok(0), "a child: its id");
+        assert_eq!(
+            super::menu::host_create_menu(0x4000_0000, 0x1234),
+            Ok(0),
+            "a child: its id"
+        );
         assert_eq!(super::menu::host_create_menu(0x8000_0000, 0), Ok(0));
     });
 }
@@ -91,16 +98,19 @@ fn host_window_menu() {
 /// dlls/win32u/window.c destroy_window: a top-level window's menu is destroyed with it.
 #[test]
 fn menu_destroyed_with_window() {
-    in_own_process(concat!(module_path!(), "::menu_destroyed_with_window"), || {
-        let mut ctx = context();
-        let ctx = &mut ctx;
-        let class = cstr(ctx, STR, "static");
-        let m = CreateMenu(ctx);
-        let top = create(ctx, class, 0x8000_0000, 0, m);
-        assert!(!top.is_null());
-        assert!(DestroyWindow(ctx, top));
-        assert!(!IsMenu(ctx, m));
-    });
+    in_own_process(
+        concat!(module_path!(), "::menu_destroyed_with_window"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let class = cstr(ctx, STR, "static");
+            let m = CreateMenu(ctx);
+            let top = create(ctx, class, 0x8000_0000, 0, m);
+            assert!(!top.is_null());
+            assert!(DestroyWindow(ctx, top));
+            assert!(!IsMenu(ctx, m));
+        },
+    );
 }
 
 /// dlls/user32/class.c CLASS_SetMenuNameA: RegisterClass copies lpszMenuName; the program's
@@ -114,7 +124,12 @@ fn class_menu_name_copied() {
         let menu_name = cstr(ctx, STR + 0x100, "MYMENU");
         let name = cstr(ctx, STR + 0x200, "MenuNameClass");
         let wcx = STR + 0x300;
-        ctx.memory.write::<[u32; 12]>(wcx, [48, 0, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 0, menu_name, name, 0]);
+        ctx.memory.write::<[u32; 12]>(
+            wcx,
+            [
+                48, 0, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 0, menu_name, name, 0,
+            ],
+        );
         assert_ne!(RegisterClassExA(ctx, wcx), 0);
         cstr(ctx, menu_name, "OTHER!");
         ON_CALLBACK.with(|c| {
@@ -128,10 +143,16 @@ fn class_menu_name_copied() {
         assert!(!hwnd.is_null());
         let copy = GetClassLongA(ctx, hwnd, -8);
         assert_ne!(copy, menu_name);
-        assert_eq!(crate::guest::bytes(&ctx.memory, copy, 7), Some(&b"MYMENU\0"[..]));
+        assert_eq!(
+            crate::guest::bytes(&ctx.memory, copy, 7),
+            Some(&b"MYMENU\0"[..])
+        );
 
         let name2 = cstr(ctx, STR + 0x500, "OrdinalMenuClass");
-        ctx.memory.write::<[u32; 12]>(wcx, [48, 0, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 0, 7, name2, 0]);
+        ctx.memory.write::<[u32; 12]>(
+            wcx,
+            [48, 0, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 0, 7, name2, 0],
+        );
         assert_ne!(RegisterClassExA(ctx, wcx), 0);
         let class2 = cstr(ctx, STR + 0x600, "OrdinalMenuClass");
         let hwnd2 = create(ctx, class2, 0x8000_0000, 0, 0);
@@ -143,27 +164,30 @@ fn class_menu_name_copied() {
 /// SWP_NOACTIVATE): no WM_SHOWWINDOW and no WM_ACTIVATE reach it.
 #[test]
 fn end_dialog_hides_quietly() {
-    in_own_process(concat!(module_path!(), "::end_dialog_hides_quietly"), || {
-        let mut ctx = context();
-        let ctx = &mut ctx;
-        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u32>::new()));
-        let s2 = seen.clone();
-        ON_CALLBACK.with(|c| {
-            *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
-                s2.borrow_mut().push(a[1]);
-                ctx.cpu.regs.eax = 1;
-            }))
-        });
-        let dlg = CreateDialogParamA(ctx, 0x40_0000, 0, HWND::null(), CALLBACK_4, 0);
-        assert!(!dlg.is_null());
-        ShowWindow(ctx, dlg, 5);
-        seen.borrow_mut().clear();
-        assert!(EndDialog(ctx, dlg, 1));
-        assert!(!IsWindowVisible(ctx, dlg));
-        let msgs = seen.borrow();
-        assert!(!msgs.contains(&0x18), "WM_SHOWWINDOW: {msgs:x?}");
-        assert!(!msgs.contains(&0x06), "WM_ACTIVATE: {msgs:x?}");
-    });
+    in_own_process(
+        concat!(module_path!(), "::end_dialog_hides_quietly"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u32>::new()));
+            let s2 = seen.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+                    s2.borrow_mut().push(a[1]);
+                    ctx.cpu.regs.eax = 1;
+                }))
+            });
+            let dlg = CreateDialogParamA(ctx, 0x40_0000, 0, HWND::null(), CALLBACK_4, 0);
+            assert!(!dlg.is_null());
+            ShowWindow(ctx, dlg, 5);
+            seen.borrow_mut().clear();
+            assert!(EndDialog(ctx, dlg, 1));
+            assert!(!IsWindowVisible(ctx, dlg));
+            let msgs = seen.borrow();
+            assert!(!msgs.contains(&0x18), "WM_SHOWWINDOW: {msgs:x?}");
+            assert!(!msgs.contains(&0x06), "WM_ACTIVATE: {msgs:x?}");
+        },
+    );
 }
 
 /// dlls/kernelbase/loader.c get_res_nameW with RtlUnicodeStringToInteger (base 10): "#5",

@@ -104,17 +104,23 @@ fn set_window_pos_sends_changing_and_changed() {
             assert_eq!(wp[..6], [hwnd, 0, 0, 0, 640, 480]);
             assert_ne!(wp[6] & 0x1000, 0, "SWP_NOCLIENTMOVE: the position stayed");
             assert_eq!(wp[6] & 0x0800, 0, "the size changed: no SWP_NOCLIENTSIZE");
-            assert_eq!(get_rect(HWND::from_raw(hwnd)), Some(crate::RECT::from_size(640, 480)));
+            assert_eq!(
+                get_rect(HWND::from_raw(hwnd)),
+                Some(crate::RECT::from_size(640, 480))
+            );
             // DefWindowProc's WM_WINDOWPOSCHANGED: WM_SIZE (SIZE_RESTORED, 640x480); no WM_MOVE.
             log.borrow_mut().clear();
             assert_eq!(
-                DefWindowProcA(ctx, HWND::from_raw(hwnd), Err(WM_WINDOWPOSCHANGED), 0, changed),
+                DefWindowProcA(
+                    ctx,
+                    HWND::from_raw(hwnd),
+                    Err(WM_WINDOWPOSCHANGED),
+                    0,
+                    changed
+                ),
                 0
             );
-            assert_eq!(
-                *log.borrow(),
-                [[hwnd, WM_SIZE, 0, (480 << 16) | 640]]
-            );
+            assert_eq!(*log.borrow(), [[hwnd, WM_SIZE, 0, (480 << 16) | 640]]);
         },
     );
 }
@@ -150,10 +156,7 @@ fn mode_change_sends_display_change() {
 #[test]
 fn style_bits_follow_visibility_and_topmost() {
     in_own_process(
-        concat!(
-            module_path!(),
-            "::style_bits_follow_visibility_and_topmost"
-        ),
+        concat!(module_path!(), "::style_bits_follow_visibility_and_topmost"),
         || {
             let (mut ctx, _log) = setup();
             let ctx = &mut ctx;

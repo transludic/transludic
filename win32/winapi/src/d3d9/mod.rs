@@ -4822,9 +4822,13 @@ pub mod IDirect3DDevice9 {
         }
         // Only the rects that are in guest memory (issue 1037: a count from the program was
         // collected whole, however large; Windows would fault reading past the memory).
-        let r: Vec<[i32; 4]> = (0..crate::guest::rect_count_in_memory(&ctx.memory, rects, rect_count))
-            .map(|i| ctx.memory.read::<[i32; 4]>(rects.wrapping_add(i.wrapping_mul(16))))
-            .collect();
+        let r: Vec<[i32; 4]> =
+            (0..crate::guest::rect_count_in_memory(&ctx.memory, rects, rect_count))
+                .map(|i| {
+                    ctx.memory
+                        .read::<[i32; 4]>(rects.wrapping_add(i.wrapping_mul(16)))
+                })
+                .collect();
         let mut st = lock();
         backend::clear(ctx, &mut st, &r, flags, color, z, stencil);
         flag_autogen_rts(&mut st);
@@ -8768,11 +8772,11 @@ mod edge_tests_ddcov;
 #[cfg(test)]
 mod edge_tests_format_refusals;
 #[cfg(test)]
+mod edge_tests_review;
+#[cfg(test)]
 mod edge_tests_scene;
 #[cfg(test)]
 mod ffp_fog_z_tests;
-#[cfg(test)]
-mod edge_tests_review;
 #[cfg(test)]
 mod stateblock_tests;
 

@@ -861,11 +861,7 @@ impl<'a> Demangler<'a> {
         let ni = self.named(name);
         let qn = self.demangle_name_scope_chain(ni)?;
         let vsn = self.variable(Some(qn), None);
-        if self.consume(b'8') {
-            Some(vsn)
-        } else {
-            None
-        }
+        if self.consume(b'8') { Some(vsn) } else { None }
     }
 
     // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleRttiBaseClassDescriptorNode

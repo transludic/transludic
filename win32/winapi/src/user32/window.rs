@@ -254,7 +254,10 @@ pub(crate) fn dump_frame<'a>(
         super::script::EXIT_AFTER_FRAMES.load(Ordering::Relaxed),
         n.saturating_add(1),
     ) {
-        log::info!("THESEUS_EXIT_AFTER_FRAMES: {} frames presented, exiting", n.saturating_add(1));
+        log::info!(
+            "THESEUS_EXIT_AFTER_FRAMES: {} frames presented, exiting",
+            n.saturating_add(1)
+        );
         std::process::exit(0);
     }
     crate::interp::cold_report();

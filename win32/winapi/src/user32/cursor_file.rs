@@ -32,7 +32,9 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 /// cursoricon.c create_icon_frame (PNG_SIGN: load_png; the header checks).
 fn image_loads(b: &[u8]) -> bool {
     const PNG_SIGN: u32 = 0x474e_5089;
-    let Some(size) = u32_at(b, 0) else { return false };
+    let Some(size) = u32_at(b, 0) else {
+        return false;
+    };
     if size == PNG_SIGN {
         return png_loads(b);
     }
@@ -45,9 +47,8 @@ fn image_loads(b: &[u8]) -> bool {
     }
     // The header with its colour table, then the colour image (half the height: the other half
     // is the mask) must be inside the bytes there are (create_icon_frame's "truncated file").
-    dib_sizes(b, size, compression).is_some_and(|(info, color)| {
-        info.checked_add(color).is_some_and(|n| n <= b.len() as u64)
-    })
+    dib_sizes(b, size, compression)
+        .is_some_and(|(info, color)| info.checked_add(color).is_some_and(|n| n <= b.len() as u64))
 }
 
 /// (bitmap_info_size, the colour image's size) of a DIB header: Wine's bitmap_info_size,
@@ -55,7 +56,11 @@ fn image_loads(b: &[u8]) -> bool {
 fn dib_sizes(b: &[u8], size: u32, compression: u32) -> Option<(u64, u64)> {
     let (width, height, bpp, info) = if size == 12 {
         let bpp = u16_at(b, 10)?;
-        let colors: u64 = if bpp <= 8 { 1u64.checked_shl(u32::from(bpp))? } else { 0 };
+        let colors: u64 = if bpp <= 8 {
+            1u64.checked_shl(u32::from(bpp))?
+        } else {
+            0
+        };
         let w = i64::from(u16_at(b, 4)?);
         let h = i64::from(u16_at(b, 6)?);
         (w, h, bpp, 12u64.checked_add(colors.checked_mul(3)?)?)
@@ -91,10 +96,15 @@ const MAX_PNG_DECODED: usize = 16 << 20;
 fn png_loads(b: &[u8]) -> bool {
     let mut d = png::Decoder::new(std::io::Cursor::new(b));
     d.ignore_checksums(true);
-    let Ok(mut r) = d.read_info() else { return false };
+    let Ok(mut r) = d.read_info() else {
+        return false;
+    };
     let n = r.output_buffer_size();
     if n > MAX_PNG_DECODED {
-        crate::faked::faked!("user32", "LoadCursorFromFile: a PNG image over 16 MB decoded isn't loaded (no cursor)");
+        crate::faked::faked!(
+            "user32",
+            "LoadCursorFromFile: a PNG image over 16 MB decoded isn't loaded (no cursor)"
+        );
         return false;
     }
     let mut buf = Vec::new();
@@ -150,8 +160,12 @@ fn ani_first_frame(b: &[u8]) -> Option<&[u8]> {
     if u32_at(anih, 32)? & ANI_FLAG_ICON == 0 {
         return None;
     }
-    let fram = chunks(body).find(|(id, d)| *id == b"LIST" && d.get(..4) == Some(b"fram"))?.1;
-    chunks(fram.get(4..)?).find(|(id, _)| *id == b"icon").map(|(_, d)| d)
+    let fram = chunks(body)
+        .find(|(id, d)| *id == b"LIST" && d.get(..4) == Some(b"fram"))?
+        .1;
+    chunks(fram.get(4..)?)
+        .find(|(id, _)| *id == b"icon")
+        .map(|(_, d)| d)
 }
 
 /// Larger files aren't cursors anyone ships; they aren't read whole into memory (on wasm32 that
@@ -172,7 +186,10 @@ fn load_cursor_from_file(name: &str) -> HCURSOR {
         return 0;
     }
     if len > MAX_CURSOR_FILE {
-        crate::faked::faked!("user32", "LoadCursorFromFile: a file over 16 MB isn't read (no cursor)");
+        crate::faked::faked!(
+            "user32",
+            "LoadCursorFromFile: a file over 16 MB isn't read (no cursor)"
+        );
         crate::kernel32::set_last_error(ERROR_SUCCESS);
         return 0;
     }
@@ -208,7 +225,9 @@ fn load_cursor_from_file(name: &str) -> HCURSOR {
 /// (no entries, an image outside the file, a RIFF that isn't ACON): NULL; a cursor: its handle.
 #[win32_derive::dllexport]
 pub fn LoadCursorFromFileA(ctx: &mut Context, lpFileName: u32) -> HCURSOR {
-    let Some(name) = super::guest_text(ctx, lpFileName, true).filter(|n| lpFileName != 0 && !n.is_empty()) else {
+    let Some(name) =
+        super::guest_text(ctx, lpFileName, true).filter(|n| lpFileName != 0 && !n.is_empty())
+    else {
         crate::kernel32::set_last_error(ERROR_PATH_NOT_FOUND);
         return 0;
     };
@@ -218,7 +237,9 @@ pub fn LoadCursorFromFileA(ctx: &mut Context, lpFileName: u32) -> HCURSOR {
 /// Wine: dlls/user32/cursoricon.c LoadCursorFromFileW (as LoadCursorFromFileA).
 #[win32_derive::dllexport]
 pub fn LoadCursorFromFileW(ctx: &mut Context, lpFileName: u32) -> HCURSOR {
-    let Some(name) = super::guest_text(ctx, lpFileName, false).filter(|n| lpFileName != 0 && !n.is_empty()) else {
+    let Some(name) =
+        super::guest_text(ctx, lpFileName, false).filter(|n| lpFileName != 0 && !n.is_empty())
+    else {
         crate::kernel32::set_last_error(ERROR_PATH_NOT_FOUND);
         return 0;
     };

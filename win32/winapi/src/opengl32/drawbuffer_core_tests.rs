@@ -5,7 +5,7 @@
 //! GL 3.3 core 4.2.1 and 4.3.1), and showing a frame changes neither (WGL SwapBuffers); never
 //! from this implementation's output. Each test runs in a process of its own.
 
-use super::front::{Gl, GL};
+use super::front::{GL, Gl};
 use super::render::Renderer;
 use super::*;
 use glow::HasContext;
