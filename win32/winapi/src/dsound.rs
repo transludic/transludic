@@ -3848,7 +3848,7 @@ fn copy_format(mem: &Memory, addr: u32, fmt: &WAVEFORMATEX) -> Vec<u8> {
     };
     let start = addr as usize;
     let mut v = start
-        .checked_add(header + extra)
+        .checked_add(header.saturating_add(extra))
         .and_then(|end| mem.bytes.get(start..end))
         .map(<[u8]>::to_vec)
         .unwrap_or_else(|| {
