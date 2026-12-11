@@ -308,13 +308,26 @@ fn create_file_of(ctx: &mut Context, path: u32, mode: u32) -> u32 {
         };
         (OPEN_EXISTING, access)
     };
+    // Wine: an existing file is looked for along the search path (SearchPathA: the program's
+    // directory, the current one, the system ones), as OpenFile does.
+    let mut found = 0;
+    if mode & MMIO_CREATE == 0 {
+        const MAX_PATH: u32 = 260;
+        found = alloc(ctx, MAX_PATH);
+        let n = kernel32::SearchPathA(ctx, 0, path, 0, MAX_PATH, found, 0);
+        if n == 0 || n >= MAX_PATH {
+            free(ctx, found);
+            return HFILE_ERROR;
+        }
+    }
+    let path = if found != 0 { found } else { path };
     let sharing = match mode & 0x70 {
         0x10 => 0,
         0x20 => 1,
         0x30 => 2,
         _ => 3,
     };
-    kernel32::CreateFileA(
+    let h = kernel32::CreateFileA(
         ctx,
         crate::Ptr::new(path),
         access,
@@ -324,7 +337,11 @@ fn create_file_of(ctx: &mut Context, path: u32, mode: u32) -> u32 {
         0x80,
         0,
     )
-    .to_raw()
+    .to_raw();
+    if found != 0 {
+        free(ctx, found);
+    }
+    h
 }
 
 fn dos_proc(ctx: &mut Context, mi: u32, msg: u32, p1: u32, p2: u32) -> u32 {
@@ -656,24 +673,62 @@ fn destroy(ctx: &mut Context, h: u32) {
 
 // ---- open
 
+/// The longest full name MMIO_PARSE and MMIO_EXIST hand back (MMIOINFO's 128-byte name, NUL
+/// included).
+const PARSE_MAX: usize = 127;
+
+/// MMIO_PARSE / MMIO_EXIST: whether `name` (ANSI) resolves, and its full path. Windows, where
+/// Wine's tests mark Wine todo (dlls/winmm/tests/mmio.c test_mmioOpen_create): a full path past
+/// 127 characters fails with MMIOERR_OUTOFMEMORY (the path comes back cut to 127 characters for
+/// mmioOpenW), and MMIO_EXIST of a missing file sets MMIOERR_FILENOTFOUND; both in the
+/// MMIOINFO's wErrorRet.
+// Wine: dlls/winmm/mmio.c MMIO_Open (GetFullPathNameA, GetFileAttributesA)
+fn parse(ctx: &mut Context, name: u32, refinfo: u32, flags: u32) -> (bool, Vec<u8>) {
+    const MAX_PATH: u32 = 260;
+    if name == 0 {
+        return (false, Vec::new());
+    }
+    let buf = alloc(ctx, MAX_PATH);
+    let n = kernel32::GetFullPathNameA(ctx, crate::Ptr::new(name), MAX_PATH, buf, 0);
+    let mut ok = n != 0 && n < MAX_PATH;
+    let full = if ok {
+        crate::guest::bytes(&ctx.memory, buf, n as usize)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut err = 0;
+    if ok && full.len() > PARSE_MAX {
+        ok = false;
+        err = MMIOERR_OUTOFMEMORY;
+    }
+    if ok
+        && flags & MMIO_EXIST != 0
+        && kernel32::GetFileAttributesA(ctx, crate::Ptr::new(buf)) == u32::MAX
+    {
+        ok = false;
+        err = MMIOERR_FILENOTFOUND;
+    }
+    free(ctx, buf);
+    if err != 0 && refinfo != 0 {
+        set(ctx, refinfo, info::ERROR_RET, err);
+    }
+    (ok, full)
+}
+
 /// MMIO_Open. `name` is the file name's guest address (ANSI), 0 for none.
 fn open(ctx: &mut Context, name: u32, refinfo: u32, flags: u32) -> u32 {
     if flags & (MMIO_PARSE | MMIO_EXIST) != 0 {
-        const MAX_PATH: u32 = 260;
-        if name == 0 {
-            return 0;
-        }
-        let buf = alloc(ctx, MAX_PATH);
-        let n = kernel32::GetFullPathNameA(ctx, crate::Ptr::new(name), MAX_PATH, buf, 0);
-        let mut ok = n != 0 && n < MAX_PATH;
-        if ok && flags & MMIO_EXIST != 0 {
-            ok = kernel32::GetFileAttributesA(ctx, crate::Ptr::new(buf)) != u32::MAX;
-        }
+        let (ok, full) = parse(ctx, name, refinfo, flags);
         if ok {
-            let len = n.saturating_add(1);
-            copy(ctx, name, buf, len);
+            let len = full.len() as u32;
+            let buf = alloc(ctx, len.saturating_add(1));
+            crate::guest::write_bytes(&mut ctx.memory, buf, &full);
+            wr(ctx, buf.wrapping_add(len), 0);
+            copy(ctx, name, buf, len.saturating_add(1));
+            free(ctx, buf);
         }
-        free(ctx, buf);
         return u32::from(ok);
     }
 
@@ -825,10 +880,30 @@ pub fn mmioOpenW(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, dwOpenFlag
     let a = alloc(ctx, len);
     crate::guest::write_bytes(&mut ctx.memory, a, &narrow);
     wr(ctx, a.wrapping_add(narrow.len() as u32), 0);
-    // As in Wine, an MMIO_PARSE result isn't converted back into the caller's W name.
-    let r = open(ctx, a, lpmmioinfo, dwOpenFlags);
+    if dwOpenFlags & (MMIO_PARSE | MMIO_EXIST) == 0 {
+        let r = open(ctx, a, lpmmioinfo, dwOpenFlags);
+        free(ctx, a);
+        return r;
+    }
+    // Windows converts the full name back into the caller's W buffer, also when it was too long
+    // (cut to 127 characters); Wine doesn't (dlls/winmm/tests/mmio.c marks it todo_wine).
+    let (ok, full) = parse(ctx, a, lpmmioinfo, dwOpenFlags);
     free(ctx, a);
-    r
+    if ok || full.len() > PARSE_MAX {
+        let text = String::from_utf8_lossy(full.get(..PARSE_MAX.min(full.len())).unwrap_or(&[]))
+            .into_owned();
+        let mut at = szFilename;
+        for c in text.encode_utf16().chain([0]) {
+            if crate::Ptr::<u16>::new(at)
+                .write(&mut ctx.memory, c)
+                .is_none()
+            {
+                break;
+            }
+            at = at.wrapping_add(2);
+        }
+    }
+    u32::from(ok)
 }
 
 /// mmioClose: flush, the procedure's close, the buffer released.
@@ -1343,3 +1418,7 @@ pub fn mmioRenameA(
 #[cfg(test)]
 #[path = "mmio_tests.rs"]
 mod mmio_tests;
+
+#[cfg(test)]
+#[path = "mmio_parse_tests.rs"]
+mod mmio_parse_tests;
