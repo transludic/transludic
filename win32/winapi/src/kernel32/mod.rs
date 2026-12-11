@@ -117,6 +117,8 @@ mod tests_sweep2;
 #[cfg(test)]
 mod tests_sweep3;
 #[cfg(test)]
+mod tests_tlj3;
+#[cfg(test)]
 mod tests_tlj_review;
 #[cfg(test)]
 mod tests_whiteout;

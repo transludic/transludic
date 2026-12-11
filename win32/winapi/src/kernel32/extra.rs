@@ -512,8 +512,37 @@ pub fn GetVolumeNameForVolumeMountPointA(
     }
 }
 
+/// Why GetVolumeInformation refuses `root` (None: NULL), if it does. Wine: dlls/kernelbase/
+/// volume.c GetVolumeInformationW: NULL is "\"; the root's full NT path ("\??\C:\") must
+/// hold exactly one backslash after the drive, at its end. Otherwise ERROR_DIR_NOT_ROOT when
+/// the name, past its drive and leading backslashes, still holds one (a subdirectory named with
+/// a trailing '\'), else ERROR_INVALID_NAME ("C:\WINDOWS", or a bare "C:" whose current
+/// directory isn't the root) (kernel32 tests volume.c 446-566).
+fn volume_root_error(root: Option<&str>) -> Option<u32> {
+    const ERROR_INVALID_NAME: u32 = 123;
+    const ERROR_DIR_NOT_ROOT: u32 = 144;
+    let name = root.unwrap_or("\\");
+    let full = full_path(strip_device_prefix(name));
+    if let [d, b':', b'\\'] = full.as_bytes()
+        && d.is_ascii_alphabetic()
+    {
+        return None;
+    }
+    let mut rest = name;
+    if rest.as_bytes().get(1) == Some(&b':') {
+        rest = rest.get(2..).unwrap_or("");
+    }
+    let rest = rest.trim_start_matches('\\');
+    Some(if rest.contains('\\') {
+        ERROR_DIR_NOT_ROOT
+    } else {
+        ERROR_INVALID_NAME
+    })
+}
+
 /// Volume label, serial number, longest file name component, flags and file system: the
 /// CD-ROM's label (file::cdrom) on a CDFS volume, otherwise an unlabelled NTFS volume.
+// Wine: dlls/kernelbase/volume.c GetVolumeInformationA/W (the root check: volume_root_error)
 #[win32_derive::dllexport]
 pub fn GetVolumeInformationA(
     ctx: &mut Context,
@@ -527,6 +556,10 @@ pub fn GetVolumeInformationA(
     nFileSystemNameSize: u32,
 ) -> bool {
     let root = (lpRootPathName != 0).then(|| ctx.memory.read_str(lpRootPathName));
+    if let Some(err) = volume_root_error(root.as_deref()) {
+        set_last_error(err);
+        return false;
+    }
     let (label, serial, max_len, flags, fs) = match super::file::cdrom() {
         Some(cd) if is_cdrom(root) => (cd.label.as_str(), 0x1996_1108, 110, 0x8_0004, "CDFS"),
         _ => ("", 0x1234_5678, 255, 0x0000_00ff, "NTFS"),
