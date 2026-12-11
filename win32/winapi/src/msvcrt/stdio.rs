@@ -363,7 +363,7 @@ fn pipe_read(
                 }
                 break;
             }
-            if c == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            if c == b'\r' && bytes.get(i.wrapping_add(1)) == Some(&b'\n') {
                 continue;
             }
             out.push(c);
