@@ -28,6 +28,8 @@ mod front;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod glcov_tests;
 mod imm;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod index_tests;
 mod legacy;
 mod lighting;
 pub(crate) mod list;
