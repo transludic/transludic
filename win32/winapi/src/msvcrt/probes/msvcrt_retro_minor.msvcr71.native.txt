@@ -1,0 +1,17 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"Z:\\home\\mattmacy\\.cache\\dxw-wine-probe-native\\msvcrt_retro_minor.msvcr71\\msvcr71.dll" at 7C340000: native (Microsoft 7.10.3052.4, sha256 8094af5ee310714caebccaeee7769ffb08048503ba478b879edfef5f1a24fefe)
+clock after 300ms>=250=1
+raise(SIGFPE) sig=8 code=8c
+_controlfp(0, RC|PC|IC)=8001f then=8001f (initial 9001f)
+_controlfp(0, ~0)=80000 then=80000
+_wctime after fgetc same=1
+undname ?f@C@@G3AEXXZ=[thunk]:private: virtual void __thiscall C::f`adjustor{4}' (void)
+undname ?f@C@@H3AEXXZ=[thunk]:private: virtual void __thiscall C::f`adjustor{4}' (void)
+undname ?f@C@@O3AEXXZ=[thunk]:protected: virtual void __thiscall C::f`adjustor{4}' (void)
+undname ?f@C@@W3AEXXZ=[thunk]:public: virtual void __thiscall C::f`adjustor{4}' (void)
+undname ?f@C@@EAEXXZ=private: virtual void __thiscall C::f(void)
+strtol("12", 1)=0 errno=0 end=start
+strtol("12", 37)=0 errno=0 end=start
+strtol("12", -1)=0 errno=0 end=start
+strtol("z", 36)=35 errno=0 end=moved
+strtol(NULL) next
