@@ -322,8 +322,8 @@ pub fn indexes(
             let start = (s.skip_rows as usize).checked_add(j)?.checked_mul(row)?;
             for i in 0..w {
                 let bit = skip.checked_add(i)?;
-                let byte = *data.get(start.checked_add(bit / 8)?)?;
-                out.push(u32::from(byte.wrapping_shl((bit % 8) as u32) >> 7));
+                let byte = *data.get(start.checked_add(bit >> 3)?)?;
+                out.push(u32::from(byte.wrapping_shl((bit & 7) as u32) >> 7));
             }
         }
         return Some(out);
