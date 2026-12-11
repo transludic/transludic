@@ -1112,16 +1112,38 @@ fn signal_events(events: Vec<u32>) {
     }
 }
 
+/// Whether a waiting thread has something to mix for: a playing buffer with position
+/// notifications (DSBCAPS_CTRLPOSITIONNOTIFY), whose events only come as it is mixed.
+/// False before DirectSound is used at all (no state yet): waits never need it then.
+fn notify_pending() -> bool {
+    let Ok(state) = STATE.lock() else {
+        return false;
+    };
+    state.as_ref().is_some_and(|state| {
+        state.buffers.values().any(|b| {
+            b.playing
+                && b.caps_flags.contains(DSBCAPS_FLAGS::CTRLPOSITIONNOTIFY)
+                && !b.notifies.is_empty()
+        })
+    })
+}
+
 /// A thread's kernel32 wait calls this as it runs its winmm timers (kernel32 event.rs
 /// wait_handles_held), so a buffer with position notifications keeps playing while the
-/// program's only thread waits for them (issue 1341). Nothing yet: the mixing comes with the
-/// dsound side of that fix.
-pub(crate) fn wait_pump(_ctx: &mut Context) {}
+/// program's only thread waits for them (issue 1341): Windows' mixer thread mixes on and
+/// signals them meanwhile (Wine: dlls/dsound/mixer.c DSOUND_mixthread -> DSOUND_CheckEvent).
+/// Mixed as a buffer method does (no timer callbacks: the wait runs those itself).
+pub(crate) fn wait_pump(ctx: &mut Context) {
+    if notify_pending() {
+        pump_from_app(ctx);
+    }
+}
 
-/// Milliseconds until a waiting thread should call `wait_pump` again, or None: nothing to mix
-/// for a waiter, and the wait wakes only as it did before (issue 1341). Always None yet.
+/// Milliseconds until a waiting thread should call `wait_pump` again: 10 (Wine's mixer period,
+/// dsound_private.h DS_TIME_DEL) while a buffer waits to be mixed for its
+/// notifications, else None and the wait wakes only as it did before (issue 1341).
 pub(crate) fn next_mix_in() -> Option<u32> {
-    None
+    notify_pending().then_some(10)
 }
 
 /// Top the host's output queue up to `target_queue_bytes`.
@@ -3895,9 +3917,6 @@ pub(crate) fn is_playing(buffer: u32) -> bool {
     lock().buffers.get(&buffer).is_some_and(|b| b.playing)
 }
 
-/// Whether part of the buffer is locked (Lock without its Unlock; an unknown one: no).
-/// Issue 1270: a duplicate shares its original's samples, so a region locked on any buffer over
-/// the same memory counts (Wine: buffer.c lockedbytes lives on the shared buffer).
 /// Unlock's region starting at `at`, among the buffers over `addr` (issue 1270: a duplicate's
 /// too, `this`'s own first), a real region before an empty one (Galaxy's zero-length locks
 /// stay out of the way): removed, true; none, false.
@@ -3929,6 +3948,10 @@ fn take_region(state: &mut State, this: u32, addr: u32, at: u32) -> bool {
     false
 }
 
+/// Whether part of the buffer is locked (Lock without its Unlock; an unknown one: no).
+/// Issue 1270: a duplicate shares its original's samples, so a region locked on any buffer over
+/// the same memory counts, an empty one never (Wine: buffer.c lockedbytes lives on the shared
+/// buffer).
 pub(crate) fn is_locked(buffer: u32) -> bool {
     let state = lock();
     let Some(addr) = state.buffers.get(&buffer).map(|b| b.addr) else {
