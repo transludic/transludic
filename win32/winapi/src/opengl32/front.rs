@@ -2814,7 +2814,11 @@ fn read_framebuffer(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
         let row = c.w.saturating_mul(4).max(1);
         let mut part = vec![0u8; row.saturating_mul(c.h)];
         g.r.read_rect(cx, cy, cw, ch, &mut part);
-        for (r, src) in part.chunks_exact(row).enumerate() {
+        for r in 0..c.h {
+            let lo = r.saturating_mul(row);
+            let Some(src) = part.get(lo..lo.saturating_add(row)) else {
+                break;
+            };
             let at = c.dy.saturating_add(r).saturating_mul(uw).saturating_add(c.dx).saturating_mul(4);
             if let Some(dst) = rgba.get_mut(at..) {
                 dst.iter_mut().zip(src).for_each(|(d, &s)| *d = s);
