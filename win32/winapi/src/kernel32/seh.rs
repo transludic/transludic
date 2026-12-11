@@ -334,8 +334,8 @@ pub fn RtlUnwind(
 
 #[cfg(test)]
 mod tests {
-    // provenance: clean (test expectations ported from Wine's dlls/ntdll/tests/exception.c
-    // test_unwind and unwind_handler, i386; attribution only)
+    // provenance: wine-data dlls/ntdll/tests/exception.c test_unwind, unwind_handler (i386 test
+    // expectations)
     use super::*;
     use crate::test_util::{CALLBACK_C, ON_CALLBACK, RET, STACK, context, push_call};
     use std::{cell::RefCell, rc::Rc};
