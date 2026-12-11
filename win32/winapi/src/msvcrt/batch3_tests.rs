@@ -584,19 +584,8 @@ fn handles_flags_stat_paths() {
                 errno(&mut ctx)
             ));
             _close(&mut ctx, fd);
-            std::fs::write("probe3r.txt", b"abc").unwrap();
-            let fd = _open(&mut ctx, name, 3, 0);
-            set_errno0(&mut ctx);
-            let r = _read(&mut ctx, fd, BUF, 3);
-            wine(&format!(
-                "_open(mode 3)>2={} _read={r} errno={}",
-                (fd > 2) as i32,
-                errno(&mut ctx)
-            ));
-            set_errno0(&mut ctx);
-            let r = _write(&mut ctx, fd, x, 1);
-            wine(&format!("_write(mode 3)={r} errno={}", errno(&mut ctx)));
-            _close(&mut ctx, fd);
+            // Access mode 3: Wine opens it with no access ("_open(mode 3)>2=1"); Microsoft's
+            // runtimes refuse it with EINVAL, which winapi follows (file_misc_tests, issue 1324).
 
             std::fs::create_dir_all("probe3_dir").unwrap();
             let st = 0x5800;
