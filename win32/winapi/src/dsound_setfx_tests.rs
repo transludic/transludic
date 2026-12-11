@@ -437,12 +437,53 @@ fn release_releases_effects() {
     );
 }
 
-/// A standard effect (dsound8.c:1659-1667: Windows and Wine make GUID_DSFX_STANDARD_*) isn't
-/// provided here: REGDB_E_CLASSNOTREG, DSFXR_UNKNOWN, and a hard dsound faked! entry.
+/// GUID_DSFX_STANDARD_PARAMEQ (dsound8.c:1664-1700): SetFX makes dsdmo's object (DS_OK,
+/// DSFXR_LOCSOFTWARE); GetObjectInPath hands it out as IMediaObject, by GUID_All_Objects or its
+/// class, not as GUID_NULL (E_NOINTERFACE, NULL); index 1 isn't there. Removing the effects
+/// releases it.
 #[test]
-fn standard_effect_is_a_hard_fake() {
+fn standard_param_eq_is_made() {
     with_dmo(
-        concat!(module_path!(), "::standard_effect_is_a_hard_fake"),
+        concat!(module_path!(), "::standard_param_eq_is_made"),
+        8,
+        FX,
+        |ctx, _dmo| {
+            // SAFETY: test setup, before any object is made ("dynamic dsdmo").
+            unsafe {
+                *std::ptr::addr_of_mut!(crate::dsdmo::IMediaObject::VTABLE) = 0x8000;
+                *std::ptr::addr_of_mut!(crate::dsdmo::IMediaObjectInPlace::VTABLE) = 0x8100;
+                *std::ptr::addr_of_mut!(crate::dsdmo::IDirectSoundFX::VTABLE) = 0x8200;
+                *std::ptr::addr_of_mut!(crate::dsdmo::IDirectSoundFXI3DL2Reverb::VTABLE) = 0x8300;
+            }
+            ctx.memory.write(ECHO_CLSID, crate::dsdmo::CLASSES[6].clsid);
+            assert_eq!(
+                set_fx(ctx, &[ECHO_CLSID]),
+                (OK, [DSFXR_LOCSOFTWARE, 0xdead_beef])
+            );
+            assert_eq!(object(ctx, ALL_OBJECTS, 0, NULL_CLSID), (E_NOINTERFACE, 0));
+            let (hr, dmo) = object(ctx, ALL_OBJECTS, 0, IID_MEDIAOBJECT);
+            assert_eq!(hr, OK);
+            assert!(crate::dsdmo::is_ours(dmo));
+            assert_eq!(crate::dsdmo::IMediaObject::Release(ctx, dmo), 1);
+            let (hr, dmo2) = object(ctx, ECHO_CLSID, 0, IID_MEDIAOBJECT);
+            assert_eq!((hr, dmo2), (OK, dmo));
+            assert_eq!(crate::dsdmo::IMediaObject::Release(ctx, dmo2), 1);
+            assert_eq!(
+                object(ctx, ALL_OBJECTS, 1, IID_MEDIAOBJECT),
+                (DSERR_OBJECTNOTFOUND, 0xdead_beef)
+            );
+            assert_eq!(SetFX(ctx, THIS, 0, 0, 0), OK);
+            assert!(!crate::dsdmo::is_ours(dmo));
+        },
+    );
+}
+
+/// A layout without "dynamic dsdmo" can't make the standard effects: REGDB_E_CLASSNOTREG,
+/// DSFXR_UNKNOWN, logged (com::can_make, issue 302).
+#[test]
+fn standard_effect_without_layout_is_logged() {
+    with_dmo(
+        concat!(module_path!(), "::standard_effect_without_layout_is_logged"),
         8,
         FX,
         |ctx, _dmo| {
@@ -453,7 +494,7 @@ fn standard_effect_is_a_hard_fake() {
             assert!(
                 crate::faked::snapshot()
                     .iter()
-                    .any(|s| s.0 == "faked" && s.2.contains("standard DirectSound effects")),
+                    .any(|s| s.2.contains("dynamic dsdmo")),
                 "{:?}",
                 crate::faked::snapshot()
             );
