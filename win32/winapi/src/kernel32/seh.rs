@@ -274,14 +274,25 @@ pub fn RtlUnwind(
     // The callers (_global_unwind2, __CxxFrameHandler) continue right after the call, which is
     // where TargetIp points.
     let saved = ctx.cpu.regs;
+    // Wine's RtlUnwind captures the caller's CONTEXT: Eip is where RtlUnwind returns to, Esp
+    // the stack pointer after it returns (stdcall, 4 arguments), and Eax the return value
+    // (`context->Eax = retval`). A call from translated code has a marker at [esp] and the
+    // real return address in eip_context (as the dllexport wrapper's trace has it).
+    let ret = match ctx.memory.read::<u32>(saved.esp) {
+        runtime::RETURN_FROM_X86_ADDR32 => saved.eip_context,
+        r => r,
+    };
     let record = if ExceptionRecord != 0 {
         ExceptionRecord
     } else {
+        // Wine: code STATUS_UNWIND, flags 0, no nested record or parameters, and the address
+        // the CONTEXT's Eip.
         let base = (ctx.cpu.regs.esp - 0x40 - RECORD_SIZE) & !0xf;
         for o in (0..RECORD_SIZE).step_by(4) {
             ctx.memory.write::<u32>(base + o, 0);
         }
         ctx.memory.write::<u32>(base, STATUS_UNWIND);
+        ctx.memory.write::<u32>(base.wrapping_add(12), ret);
         ctx.cpu.regs.esp = base;
         base
     };
@@ -292,7 +303,9 @@ pub fn RtlUnwind(
     ctx.memory.write::<u32>(record + 4, flags);
     // A CONTEXT and a dispatcher context for the handlers, below everything in use.
     let ctx_addr = (ctx.cpu.regs.esp - 0x40 - CONTEXT_SIZE - 16) & !0xf;
-    write_context(ctx, ctx_addr, 0, saved.esp);
+    write_context(ctx, ctx_addr, ret, saved.esp.wrapping_add(20));
+    ctx.memory
+        .write::<u32>(ctx_addr.wrapping_add(CTX_EAX), ReturnValue);
     ctx.cpu.regs.esp = ctx_addr;
     let mut frame = chain_head(ctx);
     while !is_chain_end(frame) && frame != TargetFrame {
@@ -311,9 +324,212 @@ pub fn RtlUnwind(
         frame = next;
     }
     // provenance: wine-informed dlls/ntdll/signal_i386.c RtlUnwind
-    // Wine's RtlUnwind resumes the caller with the registers it was called with, except
-    // eax = ReturnValue (`context->Eax = retval`, then NtContinue).
+    // Wine's RtlUnwind resumes the caller through NtContinue(context): the registers it was
+    // called with, and the CONTEXT's Eax, which starts as ReturnValue and which handlers may
+    // change (Wine's ntdll test_unwind: a handler's `context->Eax += 1` is what it returns).
     let mut regs = saved;
-    regs.eax = ReturnValue;
+    regs.eax = ctx.memory.read::<u32>(ctx_addr.wrapping_add(CTX_EAX));
     ctx.cpu.regs = regs;
+}
+
+#[cfg(test)]
+mod tests {
+    // provenance: wine-data dlls/ntdll/tests/exception.c test_unwind, unwind_handler (i386 test
+    // expectations)
+    use super::*;
+    use crate::test_util::{CALLBACK_C, ON_CALLBACK, RET, STACK, context, push_call};
+    use std::{cell::RefCell, rc::Rc};
+
+    const FS: u32 = 0x5000;
+    const FRAME2: u32 = 0x5100; // frames[0]: the newer one, the chain's head
+    const FRAME1: u32 = 0x5108; // frames[1]
+
+    /// What each unwind handler saw: (frame, code, flags, ExceptionAddress, context Eip,
+    /// context Eax, context Esp). Like Wine's unwind_handler, it adds 1 to the CONTEXT's Eax and returns
+    /// ExceptionContinueSearch.
+    fn unwind_handlers() -> Rc<RefCell<Vec<[u32; 7]>>> {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        ON_CALLBACK.with(|c| {
+            *c.borrow_mut() = Some(Box::new(move |ctx, _, a| {
+                let (rec, frame, cx) = (a[0], a[1], a[2]);
+                let m = &ctx.memory;
+                s.borrow_mut().push([
+                    frame,
+                    m.read::<u32>(rec),
+                    m.read::<u32>(rec + 4),
+                    m.read::<u32>(rec + 12),
+                    m.read::<u32>(cx + CTX_EIP),
+                    m.read::<u32>(cx + CTX_EAX),
+                    m.read::<u32>(cx + CTX_ESP),
+                ]);
+                let eax = m.read::<u32>(cx + CTX_EAX);
+                ctx.memory.write::<u32>(cx + CTX_EAX, eax.wrapping_add(1));
+                ctx.cpu.regs.eax = 1; // ExceptionContinueSearch
+            }))
+        });
+        seen
+    }
+
+    /// RtlUnwind called as the guest would: its arguments and a return address (RET) on the
+    /// stack. The eax it leaves.
+    fn rtl_unwind(ctx: &mut Context, target: u32, record: u32, retval: u32) -> u32 {
+        let esp = ctx.cpu.regs.esp;
+        push_call(ctx, &[target, RET, record, retval]);
+        ctx.cpu.regs.eax = 0x1234_5678;
+        RtlUnwind(ctx, target, RET, record, retval);
+        assert_eq!(
+            ctx.cpu.regs.esp,
+            esp - 20,
+            "registers restored as at the call"
+        );
+        ctx.cpu.regs.esp = esp;
+        ctx.cpu.regs.eax
+    }
+
+    fn two_frames() -> Context {
+        let mut ctx = context();
+        ctx.cpu.regs.fs_base = FS;
+        // frame1 above the original chain end, frame2 above frame1 (Wine test_unwind).
+        ctx.memory.write::<u32>(FRAME1, 0xffff_ffff);
+        ctx.memory.write::<u32>(FRAME1 + 4, CALLBACK_C);
+        ctx.memory.write::<u32>(FRAME2, FRAME1);
+        ctx.memory.write::<u32>(FRAME2 + 4, CALLBACK_C);
+        ctx.memory.write::<u32>(FS, FRAME2);
+        ctx
+    }
+
+    /// Wine test_unwind: unwinding to the current frame calls nothing and returns the value;
+    /// unwinding to frame1 calls frame2's handler with STATUS_UNWIND, a CONTEXT whose Eip is
+    /// where RtlUnwind returns to and whose Eax is the return value, and RtlUnwind returns
+    /// the handler's edited Eax (0xDEAD0001), leaving frame1 at the head.
+    #[test]
+    fn rtl_unwind_as_wine_test_unwind() {
+        let mut ctx = two_frames();
+        let seen = unwind_handlers();
+
+        assert_eq!(rtl_unwind(&mut ctx, FRAME2, 0, 0xDEAD_0000), 0xDEAD_0000);
+        assert_eq!(ctx.memory.read::<u32>(FS), FRAME2);
+        assert!(seen.borrow().is_empty(), "no handler below the target");
+
+        assert_eq!(rtl_unwind(&mut ctx, FRAME1, 0, 0xDEAD_0000), 0xDEAD_0001);
+        assert_eq!(ctx.memory.read::<u32>(FS), FRAME1);
+        assert_eq!(
+            *seen.borrow(),
+            vec![[
+                FRAME2,
+                STATUS_UNWIND,
+                EH_UNWINDING,
+                RET,
+                RET,
+                0xDEAD_0000,
+                STACK, // after RtlUnwind returns
+            ]]
+        );
+        ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+    }
+
+    /// A NULL target frame unwinds the whole chain with EH_EXIT_UNWIND (Wine __regs_RtlUnwind:
+    /// `EH_UNWINDING | (pEndFrame ? 0 : EH_EXIT_UNWIND)`), each handler seeing the Eax the
+    /// previous one left; a caller's record is used as given, its flags or-ed.
+    #[test]
+    fn rtl_unwind_exit_unwind_with_record() {
+        let mut ctx = two_frames();
+        let seen = unwind_handlers();
+        let rec = 0x5200;
+        for o in (0..RECORD_SIZE).step_by(4) {
+            ctx.memory.write::<u32>(rec + o, 0);
+        }
+        ctx.memory.write::<u32>(rec, CXX_EXCEPTION);
+        ctx.memory.write::<u32>(rec + 4, EXCEPTION_NONCONTINUABLE);
+        ctx.memory.write::<u32>(rec + 12, 0x4242);
+
+        assert_eq!(rtl_unwind(&mut ctx, 0, rec, 7), 9);
+        assert_eq!(ctx.memory.read::<u32>(FS), 0xffff_ffff);
+        let flags = EXCEPTION_NONCONTINUABLE | EH_UNWINDING | EH_EXIT_UNWIND;
+        assert_eq!(
+            *seen.borrow(),
+            vec![
+                [FRAME2, CXX_EXCEPTION, flags, 0x4242, RET, 7, STACK],
+                [FRAME1, CXX_EXCEPTION, flags, 0x4242, RET, 8, STACK],
+            ]
+        );
+        assert_eq!(ctx.memory.read::<u32>(rec + 4), flags);
+        ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+    }
+
+    /// RaiseException as Wine's kernelbase debug.c has it (and deusex-web's
+    /// tools/wineprobe/kernel32_seh.wine.txt): only EXCEPTION_NONCONTINUABLE of
+    /// the flags is kept; the parameters are copied only when there's a count and a pointer
+    /// (`if (count && args)`), at most EXCEPTION_MAXIMUM_PARAMETERS (15); the first handler
+    /// is called with (record, frame, context, dispatcher) and the CONTEXT resumes at the
+    /// caller.
+    #[test]
+    fn raise_exception_record_as_wine() {
+        let args_at = 0x5400u32;
+        for (count, pargs, want_n) in [
+            (20, args_at, 15),
+            (3, args_at, 3),
+            (3, 0, 0),
+            (0, args_at, 0),
+        ] {
+            let mut ctx = two_frames();
+            for i in 0..20u32 {
+                ctx.memory.write::<u32>(args_at + 4 * i, 0x100 + i);
+            }
+            let esp = ctx.cpu.regs.esp;
+            push_call(&mut ctx, &[0xE000_0001, 0xffff_fffe, count, pargs]);
+            ctx.memory
+                .write::<u32>(ctx.cpu.regs.esp, runtime::RETURN_FROM_X86_ADDR32);
+            ctx.cpu.regs.eip_context = 0x4321;
+            RaiseException_stdcall(&mut ctx);
+            assert_eq!(ctx.redirect, CALLBACK_C, "the head frame's handler is next");
+            let sp = ctx.cpu.regs.esp;
+            let m = &ctx.memory;
+            assert_eq!(m.read::<u32>(sp), SEH_AFTER_HANDLER);
+            let (rec, frame, cx) = (
+                m.read::<u32>(sp + 4),
+                m.read::<u32>(sp + 8),
+                m.read::<u32>(sp + 12),
+            );
+            assert_eq!(frame, FRAME2);
+            assert_eq!(
+                [
+                    m.read::<u32>(rec),
+                    m.read::<u32>(rec + 4),
+                    m.read::<u32>(rec + 8),
+                    m.read::<u32>(rec + 12)
+                ],
+                // Flags 0xfffffffe keep nothing (Wine probe tools/wineprobe/kernel32_seh:
+                // "raise flags fffffffe: ... flags 0").
+                [0xE000_0001, 0, 0, 0x4321]
+            );
+            assert_eq!(
+                m.read::<u32>(rec + 16),
+                want_n,
+                "count {count}, args {pargs:#x}"
+            );
+            for i in 0..15u32 {
+                let want = if i < want_n { 0x100 + i } else { 0 };
+                assert_eq!(m.read::<u32>(rec + 20 + 4 * i), want, "parameter {i}");
+            }
+            assert_eq!(
+                m.read::<u32>(cx + CTX_EIP),
+                0x4321,
+                "the CONTEXT resumes at the caller"
+            );
+            assert_eq!(
+                m.read::<u32>(cx + CTX_ESP),
+                esp,
+                "with its arguments popped"
+            );
+            // The dispatcher's own frame heads the chain while the handler runs.
+            let head = m.read::<u32>(FS);
+            assert_eq!(
+                [m.read::<u32>(head), m.read::<u32>(head + 4)],
+                [FRAME2, SEH_NESTED_HANDLER]
+            );
+            assert!(sp < esp - 0x40, "the record is below the caller's stack");
+        }
+    }
 }
