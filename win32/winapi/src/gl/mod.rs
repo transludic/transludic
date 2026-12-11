@@ -280,6 +280,12 @@ pub struct Front {
     buffers: HashMap<u32, Buffer>,
     programs: HashMap<u32, Prog>,
     next_name: u32,
+    /// Names the program bound without generating them (glBindTexture, glBindBufferARB,
+    /// glBindProgramARB of its own number): in use, so glGen* skips them (issue 0868; Mesa:
+    /// main/hash.c _mesa_HashFindFreeKeyBlock never returns a name in use).
+    bound_names: std::collections::HashSet<u32>,
+    /// Live compat contexts (wglCreateContext less wglDeleteContext).
+    contexts: u32,
     /// The versions glProgramStringARB hands out, unique for the front end's life: a program
     /// deleted and specified again under its name never meets its old modules.
     prog_versions: u32,
@@ -323,9 +329,47 @@ pub fn create(w: u32, h: u32) {
     let mut f = FRONT.lock().unwrap();
     match f.as_mut() {
         None => *f = Some(Front::new(w, h)),
-        Some(f) if f.size() != (w, h) => f.reset(w, h),
-        Some(_) => {}
+        // A new context once the old ones are deleted shares nothing (issue 0872: at the same
+        // size the old one's state and objects carried over, and each restart leaked them).
+        // While one is live there's still one front end: a second context shares it.
+        Some(f) if f.contexts == 0 => f.reset(w, h),
+        Some(f) => {
+            crate::faked::faked!(
+                "gl",
+                "a second live compat context shares the first's state and objects (one front end)"
+            );
+            // At another size only what's drawn into follows: the live context keeps its
+            // objects and state.
+            if f.size() != (w, h) {
+                f.resize_targets(w, h);
+            }
+        }
     }
+    if let Some(f) = f.as_mut() {
+        f.contexts = f.contexts.saturating_add(1);
+    }
+}
+
+/// wglDeleteContext of a compat context: when none is left, the next wglCreateContext starts
+/// afresh (create).
+/// False when no compat context is live (the handle isn't a context any more).
+pub fn delete_context() -> bool {
+    match FRONT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        Some(f) if f.contexts > 0 => {
+            f.contexts = f.contexts.saturating_sub(1);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether a compat context is live (created and not yet deleted).
+pub fn live() -> bool {
+    FRONT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|f| f.contexts > 0)
 }
 
 /// wglMakeCurrent: the compatibility front end is current on this thread with its context.
@@ -348,6 +392,11 @@ fn tex_json(w: u32, h: u32, d: u32, levels: u32, format: &str, usage: u32, label
         r#"{{"w":{w},"h":{h},"d":{d},"levels":{levels},"format":"{format}","dim":"2d","usage":{usage},"label":"{label}"}}"#
     )
 }
+
+/// The last mip level of a GL_MAX_TEXTURE_SIZE (4096) texture.
+pub const MAX_LEVEL: u32 = 12;
+/// The last mip level of a GL_MAX_3D_TEXTURE_SIZE (256) texture.
+pub const MAX_LEVEL_3D: u32 = 8;
 
 impl Front {
     /// The back buffer, depth-stencil buffer and present target at w x h: (texture, view) each.
@@ -423,6 +472,8 @@ impl Front {
             buffers: HashMap::new(),
             programs: HashMap::new(),
             next_name: 1,
+            bound_names: Default::default(),
+            contexts: 0,
             prog_versions: 0,
             modules: HashMap::new(),
             pipelines: HashMap::new(),
@@ -442,20 +493,49 @@ impl Front {
         self.core.warn_once(m);
     }
 
+    /// A mip level past the last a GL_MAX_TEXTURE_SIZE (4096) texture has: GL_INVALID_VALUE
+    /// (Mesa: main/teximage.c _mesa_legal_texture_level, level >= MaxTextureLevels), so the
+    /// level shifts below never overflow.
+    pub fn bad_level(&mut self, target: u32, level: u32) -> bool {
+        // A 3D texture's last level is GL_MAX_3D_TEXTURE_SIZE's (256): 8.
+        let max = if target == e::TEXTURE_3D {
+            MAX_LEVEL_3D
+        } else {
+            MAX_LEVEL
+        };
+        if level > max {
+            self.set_error(0x0501); // GL_INVALID_VALUE
+            return true;
+        }
+        false
+    }
+
     pub fn set_error(&mut self, e: u32) {
         if self.error == 0 {
             self.error = e;
         }
     }
 
-    pub fn gen_names(&mut self, n: usize) -> Vec<u32> {
-        (0..n)
-            .map(|_| {
-                let k = self.next_name;
-                self.next_name += 1;
-                k
-            })
-            .collect()
+    /// A glGen* name: an unused one (not an object, nor a name bound without glGen*).
+    pub fn gen_name(&mut self) -> u32 {
+        loop {
+            let k = self.next_name;
+            self.next_name = self.next_name.wrapping_add(1).max(1);
+            let used = self.textures.contains_key(&k)
+                || self.buffers.contains_key(&k)
+                || self.programs.contains_key(&k)
+                || self.bound_names.contains(&k);
+            if !used {
+                return k;
+            }
+        }
+    }
+
+    /// A name the program binds: in use from now on (gen_name).
+    pub fn note_bound(&mut self, name: u32) {
+        if name != 0 && name >= self.next_name {
+            self.bound_names.insert(name);
+        }
     }
 
     // ---- Textures.
@@ -480,6 +560,7 @@ impl Front {
             _ => 0,
         };
         self.st.units[self.st.active].bound[slot] = name;
+        self.note_bound(name);
         if name != 0 {
             let t = self.textures.entry(name).or_insert_with(Texture::new);
             if t.target == 0 {
@@ -744,6 +825,9 @@ impl Front {
         ty: u32,
         pixels: u32,
     ) {
+        if self.bad_level(target, level) {
+            return;
+        }
         if w == 0 || h == 0 {
             return;
         }
@@ -778,6 +862,9 @@ impl Front {
         ty: u32,
         pixels: u32,
     ) {
+        if self.bad_level(target, level) {
+            return;
+        }
         let (name, face) = self.bound_name(target);
         let Some(t) = self.textures.get(&name) else {
             return;
@@ -835,6 +922,9 @@ impl Front {
         size: u32,
         data: u32,
     ) {
+        if self.bad_level(target, level) {
+            return;
+        }
         let (kind, conv) = match internal {
             e::DXT1_RGB | e::DXT1_RGBA => (1u8, Convert::Dxt1),
             e::DXT3 => (2, Convert::Dxt3),
@@ -903,6 +993,9 @@ impl Front {
         w: u32,
         h: u32,
     ) {
+        if self.bad_level(target, level) {
+            return;
+        }
         if let Some(internal) = internal {
             self.define_level(target, level, internal, Storage::Rgba8, w, h, 1, None);
             // The whole level is copied.
@@ -1009,8 +1102,16 @@ impl Front {
         let Some(b) = self.buffers.get_mut(&name) else {
             return;
         };
-        let end = (offset + size) as usize;
-        if end > b.data.len() || data == 0 {
+        // A range past the buffer (or offset + size past 2^32): GL_INVALID_VALUE (ARB_vertex_
+        // buffer_object; Mesa: main/bufferobj.c buffer_object_subdata_range_good).
+        let Some(end) = offset
+            .checked_add(size)
+            .map(|e| e as usize)
+            .filter(|&e| e <= b.data.len())
+        else {
+            return self.set_error(0x0501);
+        };
+        if data == 0 {
             return;
         }
         // (As glBufferData: client data past the guest memory, nothing written.)
@@ -1026,8 +1127,8 @@ impl Front {
             }
         }
         b.dirty = Some(match b.dirty {
-            Some((a, z)) => (a.min(offset), z.max(offset + size)),
-            None => (offset, offset + size),
+            Some((a, z)) => (a.min(offset), z.max(end as u32)),
+            None => (offset, end as u32),
         });
     }
 
@@ -1113,9 +1214,21 @@ impl Front {
         out: u32,
     ) {
         let name = self.st.buffer_binding(target);
-        if let Some(b) = self.buffers.get(&name) {
-            let end = ((offset + size) as usize).min(b.data.len());
-            let src = &b.data[(offset as usize).min(end)..end];
+        let range = self.buffers.get(&name).map(|b| {
+            offset
+                .checked_add(size)
+                .map(|e| e as usize)
+                .filter(|&e| e <= b.data.len())
+        });
+        // A range past the buffer: GL_INVALID_VALUE, nothing written (Mesa:
+        // buffer_object_subdata_range_good).
+        if let Some(None) = range {
+            return self.set_error(0x0501);
+        }
+        if let (Some(b), Some(Some(end))) = (self.buffers.get(&name), range) {
+            let Some(src) = b.data.get(offset as usize..end) else {
+                return;
+            };
             // Mesa copies into the client's memory with memcpy, which faults past the guest
             // memory: here nothing is written (guest::bad_pointer).
             if !crate::guest::write_user(mem, out, src) {
@@ -1379,6 +1492,21 @@ impl Front {
         (self.w, self.h)
     }
 
+    /// A second live context at another size: what's drawn into follows the new size; the
+    /// objects and state carry on (they're the live context's too).
+    fn resize_targets(&mut self, w: u32, h: u32) {
+        self.core.flush_run();
+        for (t, v) in [self.back, self.depth, self.present] {
+            self.core.emit(Op::Destroy, &[v]);
+            self.core.emit(Op::Destroy, &[t]);
+        }
+        self.core.rec.call(Op::Canvas, &[w, h, 1]);
+        [self.back, self.depth, self.present] = Front::targets(&mut self.core, w, h);
+        self.core.cur.targets = None;
+        (self.w, self.h) = (w, h);
+        log::info!("OpenGL (compat on WebGPU): a second live context, drawn into at {w}x{h}");
+    }
+
     /// A new context at w x h (id Tech 4 makes one for a throwaway window first, then the real
     /// one; vid_restart and resolution changes make another): it shares nothing with the old,
     /// so the old one's objects go. The recorder (its handles and its double buffer, which the
@@ -1413,6 +1541,7 @@ impl Front {
         (self.w, self.h) = (w, h);
         self.st = GlState::new(w, h);
         self.next_name = 1;
+        self.bound_names.clear();
         self.error = 0;
         self.prog_error = (-1, String::new());
         self.imm = None;

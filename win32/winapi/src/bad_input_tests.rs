@@ -449,7 +449,8 @@ fn winmm_bad_headers_and_buffers() {
                     waveOutPrepareHeader(&mut ctx, 1, pwh, size),
                     MMSYSERR_INVALPARAM
                 );
-                assert_eq!(waveOutWrite(&mut ctx, 1, pwh, size), MMSYSERR_INVALPARAM);
+                // No device open: the handle is checked before the header (Wine: waveOutWrite).
+                assert_eq!(waveOutWrite(&mut ctx, 1, pwh, size), 5);
             }
             // provenance: wine-informed dlls/winmm/waveform.c waveOutPrepareHeader
             // An unaligned header is read, not refused as a bad pointer: with no device open it

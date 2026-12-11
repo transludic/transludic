@@ -504,6 +504,99 @@ pub fn GetMenuState(_ctx: &mut Context, hMenu: HMENU, uId: u32, uFlags: u32) -> 
     .unwrap_or(u32::MAX)
 }
 
+const ERROR_MENU_ITEM_NOT_FOUND: u32 = 1456;
+
+/// Wine: dlls/user32/menu.c SetMenuItemBitmaps: no such item fails (win32u/menu.c
+/// get_menu_item_info: ERROR_MENU_ITEM_NOT_FOUND); otherwise TRUE. Its MF_USECHECKBITMAPS
+/// (0x200, the same bit as MFT_RADIOCHECK) is masked off by set_menu_item_info's
+/// MENUITEMINFO_STATE_MASK, so the item's state is unchanged. The bitmaps themselves aren't
+/// kept (faked: menus aren't drawn here, so nothing would show them).
+#[win32_derive::dllexport]
+pub fn SetMenuItemBitmaps(
+    _ctx: &mut Context,
+    hMenu: HMENU,
+    uPosition: u32,
+    uFlags: u32,
+    hBitmapUnchecked: u32,
+    hBitmapChecked: u32,
+) -> bool {
+    if with_menus(|m| find_item(m, hMenu, uPosition, uFlags, 0)).is_none() {
+        crate::kernel32::set_last_error(ERROR_MENU_ITEM_NOT_FOUND);
+        return false;
+    }
+    if hBitmapUnchecked != 0 || hBitmapChecked != 0 {
+        crate::faked::faked!(
+            "user32",
+            "SetMenuItemBitmaps: the check-mark bitmaps aren't kept (menus aren't drawn)"
+        );
+    }
+    true
+}
+
+const TPM_NONOTIFY: u32 = 0x80;
+const TPM_RETURNCMD: u32 = 0x100;
+const WM_SETCURSOR: u32 = 0x0020;
+const WM_INITMENU: u32 = 0x0116;
+const WM_INITMENUPOPUP: u32 = 0x0117;
+const WM_MENUSELECT: u32 = 0x011f;
+const WM_UNINITMENUPOPUP: u32 = 0x0125;
+const WM_ENTERMENULOOP: u32 = 0x0211;
+const WM_EXITMENULOOP: u32 = 0x0212;
+const HTCAPTION: u32 = 2;
+const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+
+/// Wine: dlls/win32u/menu.c NtUserTrackPopupMenuEx, with the popup dismissed at once:
+/// - A handle that isn't a menu fails (ERROR_INVALID_MENU_HANDLE), and so does an owner that
+///   isn't a window (init_popup: ERROR_INVALID_WINDOW_HANDLE). Neither sends a message.
+/// - init_tracking sends WM_ENTERMENULOOP(TRUE), WM_SETCURSOR(owner, HTCAPTION) and
+///   WM_INITMENU, then WM_INITMENUPOPUP.
+/// - track_menu's end for a dismissed popup sends WM_UNINITMENUPOPUP (its menu window is gone,
+///   so NtUserTrackPopupMenuEx's own WM_UNINITMENUPOPUP doesn't fire) and then
+///   WM_MENUSELECT(MAKEWPARAM(0, 0xffff), 0). It clears the last error and returns TRUE, or the
+///   command (0) under TPM_RETURNCMD.
+/// - exit_tracking sends WM_EXITMENULOOP(TRUE).
+///
+/// TPM_NONOTIFY leaves out WM_ENTERMENULOOP, WM_INITMENU, WM_INITMENUPOPUP and
+/// WM_UNINITMENUPOPUP. Faked: the popup isn't shown or tracked, so the user can never pick an
+/// item, and there is no ERROR_POPUP_ALREADY_ACTIVE. The fake is kind "differs", which strict
+/// mode accepts, since every call takes this path.
+pub(crate) fn track_popup_menu(ctx: &mut Context, hmenu: u32, flags: u32, hwnd: u32) -> u32 {
+    if !is_menu(hmenu) {
+        crate::kernel32::set_last_error(ERROR_INVALID_MENU_HANDLE);
+        return 0;
+    }
+    if !super::wnd::is_window(hwnd) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    let notify = flags & TPM_NONOTIFY == 0;
+    // send_to_window: the legacy host window has no WndInfo but gets messages too.
+    let send = super::wnd::send_to_window;
+    if notify {
+        send(ctx, hwnd, WM_ENTERMENULOOP, 1, 0);
+    }
+    send(ctx, hwnd, WM_SETCURSOR, hwnd, HTCAPTION);
+    if notify {
+        send(ctx, hwnd, WM_INITMENU, hmenu, 0);
+        send(ctx, hwnd, WM_INITMENUPOPUP, hmenu, 0);
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "user32",
+        "TrackPopupMenu: the menu isn't shown; it is dismissed at once (no command)"
+    );
+    if is_menu(hmenu) && super::wnd::is_window(hwnd) {
+        if notify {
+            // MAKELPARAM(0, IS_SYSTEM_MENU): a popup is never the system menu.
+            send(ctx, hwnd, WM_UNINITMENUPOPUP, hmenu, 0);
+        }
+        send(ctx, hwnd, WM_MENUSELECT, 0xffff_0000, 0);
+    }
+    send(ctx, hwnd, WM_EXITMENULOOP, 1, 0);
+    crate::kernel32::set_last_error(0);
+    u32::from(flags & TPM_RETURNCMD == 0)
+}
+
 /// Wine: dlls/win32u/menu.c get_sub_menu: the popup at a position, else 0.
 #[win32_derive::dllexport]
 pub fn GetSubMenu(_ctx: &mut Context, hMenu: HMENU, nPos: i32) -> HMENU {
@@ -707,6 +800,17 @@ pub fn DrawMenuBar(ctx: &mut Context, hWnd: HWND) -> bool {
     }
     let _ = ctx;
     true
+}
+
+/// The default check mark's size: MAKELONG(SM_CXMENUCHECK, SM_CYMENUCHECK). Wine:
+/// dlls/user32/menu.c GetMenuCheckMarkDimensions.
+#[win32_derive::dllexport]
+pub fn GetMenuCheckMarkDimensions(ctx: &mut Context) -> u32 {
+    const SM_CXMENUCHECK: u32 = 71;
+    const SM_CYMENUCHECK: u32 = 72;
+    let cx = super::GetSystemMetrics(ctx, SM_CXMENUCHECK) as u32 & 0xffff;
+    let cy = super::GetSystemMetrics(ctx, SM_CYMENUCHECK) as u32 & 0xffff;
+    cx | (cy << 16)
 }
 
 /// GetMenuItemRect: menus aren't laid out or drawn here, so an item has no rect: FALSE

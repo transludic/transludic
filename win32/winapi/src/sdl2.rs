@@ -635,8 +635,15 @@ pub fn SDL_GL_MakeCurrent(_ctx: &mut Context, window: u32, context: u32) -> i32 
     0
 }
 
+// Wine: none (SDL2 isn't a Wine DLL). SDL_GL_DeleteContext as SDL2's documentation gives it:
+// the context is deleted (the WGL backend's wglDeleteContext).
+// provenance: clean (SDL2 API documentation, SDL_GL_DeleteContext)
 #[win32_derive::dllexport]
-pub fn SDL_GL_DeleteContext(_ctx: &mut Context, context: u32) {}
+pub fn SDL_GL_DeleteContext(ctx: &mut Context, context: u32) {
+    if context != 0 {
+        crate::opengl32::wglDeleteContext(ctx, context);
+    }
+}
 
 #[win32_derive::dllexport]
 pub fn SDL_GL_SetSwapInterval(_ctx: &mut Context, interval: i32) -> i32 {

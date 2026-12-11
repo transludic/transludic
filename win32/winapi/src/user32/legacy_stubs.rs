@@ -46,11 +46,6 @@ pub fn GetDCEx(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
 }
 
 #[win32_derive::dllexport]
-pub fn GetMenuCheckMarkDimensions(_ctx: &mut Context) -> u32 {
-    crate::unimplemented_call!("user32!GetMenuCheckMarkDimensions", 0x000d000du32)
-}
-
-#[win32_derive::dllexport]
 pub fn GetNextDlgTabItem(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("user32!GetNextDlgTabItem", 0x0u32, a0, a1, a2)
 }
@@ -101,11 +96,6 @@ pub fn InsertMenuItemA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -
 #[win32_derive::dllexport]
 pub fn ReuseDDElParam(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
     crate::unimplemented_call!("user32!ReuseDDElParam", a4, a0, a1, a2, a3, a4)
-}
-
-#[win32_derive::dllexport]
-pub fn SetMenuItemBitmaps(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) -> u32 {
-    crate::unimplemented_call!("user32!SetMenuItemBitmaps", 0x0u32, a0, a1, a2, a3, a4)
 }
 
 #[win32_derive::dllexport]

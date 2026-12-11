@@ -125,6 +125,11 @@ fn case_table(lower: bool) -> usize {
     }
 }
 
+/// RtlUpcaseUnicodeChar: `ch` through the upper-case table (l_intl.nls's, nls_casemap.bin).
+pub(crate) fn upcase_unit(ch: u16) -> u16 {
+    casemap(case_table(false), ch)
+}
+
 /// Wine: dlls/kernelbase/locale.c casemap.
 fn casemap(table: usize, ch: u16) -> u16 {
     let t = |i: usize| word(CASEMAP, table.wrapping_add(i)) as usize;
@@ -561,6 +566,11 @@ pub(crate) fn cp1252_to_unicode(b: u8) -> u16 {
 pub(crate) fn unicode_to_cp1252(u: u16) -> Option<u8> {
     match u {
         0..=0x7f | 0xa0..=0xff => Some(u as u8),
+        // The five bytes 1252 leaves undefined (0x81, 0x8d, 0x8f, 0x90, 0x9d) are U+0081...
+        // both ways in Windows' table (cp1252_to_unicode).
+        0x80..=0x9f if CP1252_HIGH.get(usize::from(u.wrapping_sub(0x80))) == Some(&0) => {
+            Some(u as u8)
+        }
         _ => CP1252_HIGH
             .iter()
             .position(|&c| c == u && c != 0)
