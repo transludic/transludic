@@ -2795,16 +2795,23 @@ pub mod IDirectSoundBuffer {
         let overlaps = |(a, n): (u32, u32), (b, m): (u32, u32)| {
             n != 0 && m != 0 && a < b.saturating_add(m) && b < a.saturating_add(n)
         };
-        if buffer
-            .locks
+        // Issue 1270: a duplicate's regions count too (Wine: lockedbytes on the shared buffer).
+        let addr = buffer.addr;
+        if state
+            .buffers
             .iter()
+            .filter(|&(&k, b)| k == this || (addr != 0 && b.addr == addr))
+            .flat_map(|(_, b)| b.locks.iter())
             .any(|&held| new.iter().any(|&r| overlaps(held, r)))
         {
             return DSERR_INVALIDPARAM;
         }
+        // The wrap's second region is locked only when the caller can see it: Wine counts
+        // lockedbytes through a non-NULL audiobytes2 (buffer.c IDirectSoundBufferImpl_Lock).
+        let second = ppvAudioPtr2 != 0 || pdwAudioBytes2 != 0;
         if let Some(b) = state.buffers.get_mut(&this).filter(|b| b.addr != 0) {
             for (i, r) in new.into_iter().enumerate() {
-                if (i == 0 || r.1 != 0) && !(r.1 == 0 && b.locks.contains(&r)) {
+                if (i == 0 || (second && r.1 != 0)) && !(r.1 == 0 && b.locks.contains(&r)) {
                     b.locks.push(r);
                 }
             }
@@ -2861,29 +2868,23 @@ pub mod IDirectSoundBuffer {
         // thread (see `Buffer::fresh_frames`).
         let mut state = lock();
         let mut hr = DS_OK;
-        if let Some(buffer) = state.buffers.get_mut(&this) {
-            // Windows (tests/dsound.c:1945-1983, partly todo_wine) takes each non-null pointer in
-            // turn as the start of a locked region, sizes ignored, and stops at the first that
-            // isn't one with DSERR_INVALIDPARAM (one before it stays unlocked). The primary buffer
-            // keeps no regions (Lock), so its Unlock is taken as before.
-            if buffer.addr != 0 {
-                for p in [pvAudioPtr1, pvAudioPtr2] {
-                    if p == 0 {
-                        continue;
-                    }
-                    let at = p.wrapping_sub(buffer.addr);
-                    let mut taken = false;
-                    buffer.locks.retain(|&(start, _)| {
-                        let take = !taken && start == at;
-                        taken |= take;
-                        !take
-                    });
-                    if !taken {
-                        hr = DSERR_INVALIDPARAM;
-                        break;
-                    }
+        // Windows (tests/dsound.c:1945-1983, partly todo_wine) takes each non-null pointer in
+        // turn as the start of a locked region, sizes ignored, and stops at the first that isn't
+        // one with DSERR_INVALIDPARAM (one before it stays unlocked). The primary buffer keeps no
+        // regions (Lock), so its Unlock is taken as before.
+        let addr = state.buffers.get(&this).map_or(0, |b| b.addr);
+        if addr != 0 {
+            for p in [pvAudioPtr1, pvAudioPtr2] {
+                if p == 0 {
+                    continue;
+                }
+                if !take_region(&mut state, this, addr, p.wrapping_sub(addr)) {
+                    hr = DSERR_INVALIDPARAM;
+                    break;
                 }
             }
+        }
+        if let Some(buffer) = state.buffers.get_mut(&this) {
             // What follows is the mixer's estimate of what was written, whatever the regions
             // say (see `Buffer::fresh_frames`).
             let bytes = dwAudioBytes1.saturating_add(dwAudioBytes2).min(buffer.size);
@@ -3846,10 +3847,7 @@ fn copy_format(mem: &Memory, addr: u32, fmt: &WAVEFORMATEX) -> Vec<u8> {
     } else {
         usize::from(fmt.cbSize)
     };
-    let start = addr as usize;
-    let mut v = start
-        .checked_add(header.saturating_add(extra))
-        .and_then(|end| mem.bytes.get(start..end))
+    let mut v = crate::guest::bytes(mem, addr, header.saturating_add(extra))
         .map(<[u8]>::to_vec)
         .unwrap_or_else(|| {
             let mut v = zerocopy::IntoBytes::as_bytes(fmt).to_vec();
@@ -3884,6 +3882,37 @@ pub(crate) fn is_playing(buffer: u32) -> bool {
 /// Whether part of the buffer is locked (Lock without its Unlock; an unknown one: no).
 /// Issue 1270: a duplicate shares its original's samples, so a region locked on any buffer over
 /// the same memory counts (Wine: buffer.c lockedbytes lives on the shared buffer).
+/// Unlock's region starting at `at`, among the buffers over `addr` (issue 1270: a duplicate's
+/// too, `this`'s own first), a real region before an empty one (Galaxy's zero-length locks
+/// stay out of the way): removed, true; none, false.
+fn take_region(state: &mut State, this: u32, addr: u32, at: u32) -> bool {
+    let mut keys: Vec<u32> = state
+        .buffers
+        .iter()
+        .filter(|(_, b)| b.addr == addr)
+        .map(|(&k, _)| k)
+        .collect();
+    keys.sort_by_key(|&k| k != this);
+    for nonempty in [true, false] {
+        let pred = |&(s, n): &(u32, u32)| s == at && (n != 0) == nonempty;
+        for k in &keys {
+            let Some(b) = state.buffers.get_mut(k) else {
+                continue;
+            };
+            if b.locks.iter().any(pred) {
+                let mut taken = false;
+                b.locks.retain(|r| {
+                    let take = !taken && pred(r);
+                    taken |= take;
+                    !take
+                });
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn is_locked(buffer: u32) -> bool {
     let state = lock();
     let Some(addr) = state.buffers.get(&buffer).map(|b| b.addr) else {
@@ -3893,7 +3922,7 @@ pub(crate) fn is_locked(buffer: u32) -> bool {
         && state
             .buffers
             .values()
-            .any(|b| b.addr == addr && !b.locks.is_empty())
+            .any(|b| b.addr == addr && b.locks.iter().any(|&(_, n)| n != 0))
 }
 
 /// A plain live test buffer (64 bytes, mono 16-bit, no caps) at `addr`, for other modules'

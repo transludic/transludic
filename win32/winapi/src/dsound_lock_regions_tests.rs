@@ -233,3 +233,60 @@ fn duplicate_shares_locked_state() {
         },
     );
 }
+
+/// Review of 1338 (a): a wrapping Lock with both second out-pointers NULL hands out only the
+/// first region, so only that one is locked (Wine counts lockedbytes through a non-NULL
+/// audiobytes2): after its Unlock the whole buffer locks again.
+#[test]
+fn wrap_without_second_pointers_locks_first_only() {
+    with_buffer(
+        concat!(
+            module_path!(),
+            "::wrap_without_second_pointers_locks_first_only"
+        ),
+        |c| {
+            lock_one(c, 0, 24000, 48000, NONE, OK, 24000, 24000, -3, -3);
+            unlock_one(c, 0, 24000, 24000, -1, 0, OK);
+            assert!(!is_locked(THIS));
+            lock_one(c, 0, 0, 0, ENTIRE, OK, 0, 48000, -1, 0);
+            unlock_one(c, 0, 0, 48000, -1, 0, OK);
+        },
+    );
+}
+
+/// Review of 1338 (b): Galaxy's empty region at an offset doesn't take the Unlock meant for a
+/// real region starting there, and an empty region alone isn't "locked" (SetFX).
+#[test]
+fn empty_region_never_shadows_a_real_one() {
+    with_buffer(
+        concat!(module_path!(), "::empty_region_never_shadows_a_real_one"),
+        |c| {
+            lock_one(c, 0, 24000, 0, NONE, OK, 24000, 0, -1, 0);
+            assert!(!is_locked(THIS), "an empty region locks nothing");
+            lock_one(c, 0, 24000, 100, NONE, OK, 24000, 100, -1, 0);
+            unlock_one(c, 0, 24000, 100, -1, 0, OK);
+            assert!(!is_locked(THIS), "the real region was the one unlocked");
+            lock_one(c, 0, 24000, 100, NONE, OK, 24000, 100, -1, 0);
+            unlock_one(c, 0, 24000, 100, -1, 0, OK);
+        },
+    );
+}
+
+/// Review of 1270 (d): a duplicate shares the original's regions for Lock's overlap check and
+/// for Unlock too (Wine: lockedbytes on the shared buffer).
+#[test]
+fn duplicate_shares_regions() {
+    with_buffer(concat!(module_path!(), "::duplicate_shares_regions"), |c| {
+        let dup = THIS + 0x10;
+        lock().buffers.insert(dup, buffer(48000, 1, 16));
+        lock_one(c, 0, 0, 100, NONE, OK, 0, 100, -1, 0);
+        let (pp, ps) = (0x2000u32, 0x2004u32);
+        let hr = IDirectSoundBuffer::Lock(c, dup, 50, 100, pp, ps, 0, 0, NONE);
+        assert_eq!(hr, INVAL, "overlaps the original's region");
+        let hr = IDirectSoundBuffer::Unlock(c, dup, DATA, 100, 0, 0);
+        assert_eq!(hr, OK, "the duplicate unlocks the shared region");
+        assert!(!is_locked(THIS));
+        assert!(!is_locked(dup));
+        lock().buffers.remove(&dup);
+    });
+}
