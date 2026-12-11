@@ -176,7 +176,7 @@ fn depth_as_float_with_scale_and_bias() {
             glClear(ctx, GL_DEPTH_BUFFER_BIT);
             glReadPixels(ctx, 0, 0, 1, 1, GL_DEPTH_COMPONENT, e::FLOAT, SCRATCH);
             // 0.25 * (2^24 - 1) = 4194303.75 rounds to 4194304.
-            let want = 4194304f32 * (1.0 / 16777215.0);
+            let want = (4194304f64 * (1.0 / 16777215.0)) as f32;
             assert_eq!(ctx.memory.read::<f32>(SCRATCH), want);
             glClearDepth(ctx, 1.);
             glClear(ctx, GL_DEPTH_BUFFER_BIT);
@@ -198,6 +198,38 @@ fn depth_as_float_with_scale_and_bias() {
                 ctx.memory.read::<u32>(SCRATCH),
                 (0.75f64 * 4294967295.0) as u32
             );
+            assert_eq!(glGetError(ctx), 0);
+        },
+    );
+}
+
+/// Mesa's _mesa_unpack_float_z_row turns a 24-bit unorm into float in double (z * (1.0 /
+/// 0xffffff), cast once). k = 0xc0c0bf: in double that is 0.75294111..., which
+/// FLOAT_TO_UBYTE takes to 191; a product formed in f32 lands one ulp higher and gives 192.
+#[test]
+fn depth_z24_to_float_in_double() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::depth_z24_to_float_in_double"),
+        || {
+            let Some(mut ctx) = setup() else { return };
+            let ctx = &mut ctx;
+            let k = 12632255u32;
+            glClearDepth(ctx, f64::from(k) / 16777215.);
+            glClear(ctx, GL_DEPTH_BUFFER_BIT);
+            glReadPixels(
+                ctx,
+                0,
+                0,
+                1,
+                1,
+                GL_DEPTH_COMPONENT,
+                e::UNSIGNED_BYTE,
+                SCRATCH,
+            );
+            assert_eq!(ctx.memory.read::<u8>(SCRATCH), 191);
+            glReadPixels(ctx, 0, 0, 1, 1, GL_DEPTH_COMPONENT, e::FLOAT, SCRATCH);
+            let want = (f64::from(k) * (1.0 / 16777215.0)) as f32;
+            assert_eq!(ctx.memory.read::<f32>(SCRATCH), want);
             assert_eq!(glGetError(ctx), 0);
         },
     );

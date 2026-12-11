@@ -999,8 +999,9 @@ fn read_depth_stencil(
                 if ty == super::pack::e::UNSIGNED_INT && scale_bias.is_none() {
                     return ((n << 8) | (n >> 16)).to_le_bytes().to_vec();
                 }
-                // Mesa: _mesa_unpack_float_z_row of a 24-bit unorm, z * (1 / 0xffffff).
-                let mut d = n as f32 * (1.0 / 16777215.0);
+                // Mesa: _mesa_unpack_float_z_row of a 24-bit unorm, z * (1.0 / 0xffffff)
+                // formed in double and cast to float once.
+                let mut d = (f64::from(n) * (1.0 / 16777215.0)) as f32;
                 if let Some((scale, bias)) = scale_bias {
                     d = (d * scale + bias).clamp(0., 1.);
                 }
