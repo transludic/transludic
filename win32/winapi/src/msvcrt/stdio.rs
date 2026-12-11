@@ -1240,8 +1240,8 @@ pub fn _findclose(ctx: &mut Context, handle: u32) -> i32 {
 pub fn remove(ctx: &mut Context, path: u32) -> i32 {
     let name = ctx.memory.read_str(path);
     // Wine: dlls/msvcrt/file.c remove -> DeleteFileW (a read-only file is EACCES).
-    match kernel32::delete_file(&kernel32::resolve_path(&name)) {
-        Ok(()) => 0,
+    match kernel32::delete_file(&name) {
+        Ok(_) => 0,
         Err(e) => {
             set_errno(ctx, io_errno(&e));
             -1
@@ -1252,21 +1252,25 @@ pub fn remove(ctx: &mut Context, path: u32) -> i32 {
 /// Windows doesn't replace an existing file.
 #[win32_derive::dllexport(cdecl)]
 pub fn rename(ctx: &mut Context, from: u32, to: u32) -> i32 {
-    let (from, to) = (
-        kernel32::resolve_path(&ctx.memory.read_str(from)),
-        kernel32::resolve_path(&ctx.memory.read_str(to)),
-    );
-    if host::fs::exists(&to) {
-        set_errno(ctx, super::EEXIST);
-        return -1;
-    }
-    match host::fs::rename(&from, &to) {
-        Ok(()) => {
-            // Wine: MoveFileExW: read-only marks go with the file (kernel32 READ_ONLY).
-            kernel32::rename_read_only(&from, &to);
-            0
+    let (from, to) = (ctx.memory.read_str(from), ctx.memory.read_str(to));
+    // Through kernel32's rename, which keeps THESEUS_OVERLAY's shared copies untouched and
+    // moves the read-only marks (Wine: dlls/msvcrt/file.c _wrename -> MoveFileExW).
+    match kernel32::move_guest(&from, &to, false) {
+        Ok(_) => 0,
+        Err(kernel32::MoveError::Exists) => {
+            set_errno(ctx, super::EEXIST);
+            -1
         }
-        Err(e) => {
+        Err(kernel32::MoveError::ReadOnly) => {
+            set_errno(ctx, super::EACCES);
+            -1
+        }
+        Err(kernel32::MoveError::PathNotFound) => {
+            // ERROR_PATH_NOT_FOUND: ENOENT, as msvcrt's _dosmaperr maps it.
+            super::path::set_oserr(ctx, 3);
+            -1
+        }
+        Err(kernel32::MoveError::Io(e)) => {
             set_errno(ctx, io_errno(&e));
             -1
         }

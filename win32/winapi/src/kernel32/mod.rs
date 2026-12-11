@@ -48,6 +48,7 @@ mod time;
 mod verify_version_wine;
 mod vista;
 mod wide;
+mod whiteout;
 
 pub use apc::*;
 pub use change::*;
@@ -99,6 +100,10 @@ mod tests_sweep2;
 mod tests_sweep3;
 #[cfg(test)]
 mod tests_tlj_review;
+#[cfg(test)]
+mod tests_whiteout;
+#[cfg(test)]
+mod tests_whiteout2;
 #[cfg(test)]
 mod wine_ported_tests;
 #[cfg(test)]
