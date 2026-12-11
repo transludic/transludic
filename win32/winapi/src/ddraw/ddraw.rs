@@ -1419,6 +1419,10 @@ fn surface_bitmap(
     // test_palette_gdi). Its bits are the surface's: DeleteObject of it must leave them.
     bmp.dib = true;
     bmp.foreign_bits = true;
+    // Its rows a pitch apart, a SetSurfaceDesc pitch wider than the row included (Wine:
+    // dlls/wined3d/texture.c wined3d_texture_create_dc, desc.Pitch = row_pitch, which
+    // dlls/win32u/dib.c NtGdiDdDDICreateDCFromMemory makes the DIB's bmWidthBytes; issue 1330).
+    bmp.pitch = Some(surface.stride());
     match surface.bytes_per_pixel {
         1 => {
             bmp.bit_count = 8;
