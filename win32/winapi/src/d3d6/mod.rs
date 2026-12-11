@@ -50,6 +50,8 @@ mod tests_flip_rotate;
 #[cfg(test)]
 mod tests_device3_states;
 #[cfg(test)]
+mod tests_batch_a;
+#[cfg(test)]
 mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_viewports;
@@ -78,6 +80,12 @@ pub const DDERR_UNSUPPORTED: u32 = 0x8000_4001;
 pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
 pub const CLASS_E_NOAGGREGATION: u32 = 0x8004_0110;
 pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
+
+/// MAKE_DDHRESULT(774) (Wine: include/d3d.h).
+pub const D3DERR_VIEWPORTHASNODEVICE: u32 = 0x8876_0306;
+
+/// D3DVERTEXBUFFERDESC dwCaps: the buffer was optimized (Wine: include/d3dtypes.h).
+pub const D3DVBCAPS_OPTIMIZED: u32 = 0x8000_0000;
 pub const DDERR_NOTLOCKED: u32 = 0x8876_0248;
 /// MAKE_DDHRESULT(585) (Wine: include/ddraw.h).
 pub const DDERR_CANTCREATEDC: u32 = 0x8876_0249;
@@ -266,6 +274,9 @@ pub struct Viewport {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Vb {
     pub refs: u32,
+    /// The creation description's dwCaps (D3DVBCAPS_*), plus D3DVBCAPS_OPTIMIZED once
+    /// Optimize ran: what GetVertexBufferDesc reports (Wine: buffer->Caps).
+    pub caps: u32,
     pub fvf: u32,
     pub count: u32,
     pub stride: u32,

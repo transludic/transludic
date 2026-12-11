@@ -19,6 +19,8 @@ pub mod types;
 #[cfg(test)]
 mod tests_raster;
 #[cfg(test)]
+mod tests_scanline_ifaces;
+#[cfg(test)]
 mod wine_probe_tests;
 #[cfg(test)]
 mod wine_probe_tests_enum;
