@@ -126,17 +126,63 @@ pub(crate) struct FileSite {
 /// Err(5), ERROR_ACCESS_DENIED: `path` is a directory only the overlay has (see
 /// overlay_only_dir), never a real file made to mask it.
 pub(crate) fn resolve_for_write(path: &str, keep: bool) -> Result<std::path::PathBuf, u32> {
+    resolve_for_write_undo(path, keep).map(|(p, _)| p)
+}
+
+/// What resolve_for_write made for a write open (a real copy, its real directories, a whiteout),
+/// so an open that then fails can take it back (issue 1274): `undo` removes only what this call
+/// made, never a file, directory or whiteout that was there before.
+#[must_use]
+pub(crate) struct CopyUp {
+    root: std::path::PathBuf,
+    dirs: Vec<std::path::PathBuf>,
+    /// The real copy, when this call made it (no real file was there).
+    file: Option<std::path::PathBuf>,
+    /// The whiteout this call added.
+    whiteout: Option<std::path::PathBuf>,
+}
+
+impl CopyUp {
+    pub(crate) fn undo(self) {
+        if let Some(f) = &self.file
+            && let Err(e) = host::fs::remove_file(f)
+        {
+            log::warn!("copy-up undo: {}: {e}", f.display());
+        }
+        if let Some(w) = &self.whiteout {
+            super::whiteout::remove(&self.root, w);
+        }
+        for d in self.dirs.iter().rev() {
+            if let Err(e) = host::fs::remove_dir(d) {
+                log::warn!("copy-up undo: {}: {e}", d.display());
+            }
+        }
+    }
+}
+
+/// resolve_for_write, with what it made (see CopyUp).
+pub(crate) fn resolve_for_write_undo(
+    path: &str,
+    keep: bool,
+) -> Result<(std::path::PathBuf, CopyUp), u32> {
     if overlay_only_dir(path) {
         return Err(5);
     }
     let site = resolve_site(path);
     let root = initial_cwd();
+    let mut made = CopyUp {
+        root: root.to_path_buf(),
+        dirs: Vec::new(),
+        file: None,
+        whiteout: None,
+    };
     let Some(ov) = site.overlay else {
         // (A file made in a directory only the overlay has: its real directories first.)
-        make_real_parents(root, &site.real);
-        return Ok(redirect(&site.real).unwrap_or(site.real));
+        made.dirs = make_real_parents_made(root, &site.real);
+        return Ok((redirect(&site.real).unwrap_or(site.real), made));
     };
-    make_real_parents(root, &site.real);
+    made.dirs = make_real_parents_made(root, &site.real);
+    let had_real = host::fs::exists(&site.real);
     // A handle opened earlier still reads the overlay's copy, so it won't see this change
     // (on Windows every handle sees one file): reported.
     if FILE_PATHS
@@ -163,7 +209,15 @@ pub(crate) fn resolve_for_write(path: &str, keep: bool) -> Result<std::path::Pat
             .map(|_| ())
     };
     match copied {
-        Ok(()) => super::whiteout::add(root, &site.real),
+        Ok(()) => {
+            if !had_real {
+                made.file = Some(site.real.clone());
+            }
+            if !super::whiteout::is(root, &site.real) {
+                made.whiteout = Some(site.real.clone());
+            }
+            super::whiteout::add(root, &site.real);
+        }
         // The real path is still returned: the write never reaches the overlay (the overlay's
         // copy keeps shadowing it, so the program won't see its change: reported).
         Err(e) => {
@@ -174,7 +228,7 @@ pub(crate) fn resolve_for_write(path: &str, keep: bool) -> Result<std::path::Pat
             );
         }
     }
-    Ok(site.real)
+    Ok((site.real, made))
 }
 
 /// Whether guest `path` names a directory only THESEUS_OVERLAY has (no real file or directory
@@ -211,14 +265,23 @@ pub(crate) fn resolve_for_create(path: &str) -> Result<std::path::PathBuf, u32> 
 /// overlay, so a file or directory can be made there (a directory missing from both layers
 /// stays missing: ERROR_PATH_NOT_FOUND as on Windows).
 pub(crate) fn make_real_parents(root: &std::path::Path, real: &std::path::Path) {
+    make_real_parents_made(root, real);
+}
+
+/// make_real_parents, answering the directories it made, outermost first.
+fn make_real_parents_made(
+    root: &std::path::Path,
+    real: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    let mut made = Vec::new();
     let Some(ov) = overlay() else {
-        return;
+        return made;
     };
     let Some(parent) = real.parent() else {
-        return;
+        return made;
     };
     let Ok(rel) = parent.strip_prefix(root) else {
-        return;
+        return made;
     };
     let mut dir = root.to_path_buf();
     for comp in rel.components() {
@@ -227,9 +290,11 @@ pub(crate) fn make_real_parents(root: &std::path::Path, real: &std::path::Path) 
             continue;
         }
         if overlay_dir(ov, root, &dir).is_none() || host::fs::create_dir(&dir).is_err() {
-            return;
+            return made;
         }
+        made.push(dir.clone());
     }
+    made
 }
 
 /// The `FileSite` of guest path `path`.
@@ -899,10 +964,15 @@ pub(super) fn create_file(
             dwFlagsAndAttributes,
         );
     }
+    // (A copy-up is taken back if the open then fails: issue 1274.)
+    let mut copy_up = None;
     let resolved = if (write || replaces)
         && !matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
     {
-        resolve_for_write(name, !replaces)
+        resolve_for_write_undo(name, !replaces).map(|(p, made)| {
+            copy_up = Some(made);
+            p
+        })
     } else if creates {
         // A file made in a directory only the overlay has: its real directories first.
         resolve_for_create(name)
@@ -954,7 +1024,14 @@ pub(super) fn create_file(
         CreationDisposition::OPEN_ALWAYS | CreationDisposition::CREATE_ALWAYS
     );
     let existed = opens_or_creates && host::fs::exists(&path);
-    match opts.open(&path) {
+    let opened = opts.open(&path);
+    #[cfg(test)]
+    let opened = if FAIL_NEXT_OPEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        Err(std::io::Error::other("injected (fail_next_open)"))
+    } else {
+        opened
+    };
+    match opened {
         Ok(file) => {
             // provenance: wine-informed dlls/kernelbase/file.c CreateFileW
             // Success sets the last error: ERROR_ALREADY_EXISTS when OPEN_ALWAYS or
@@ -985,6 +1062,9 @@ pub(super) fn create_file(
             handle
         }
         Err(err) => {
+            if let Some(made) = copy_up {
+                made.undo();
+            }
             if first_failure(&path) {
                 log::warn!("CreateFile({name:?} => {path:?}): {err}");
             } else {
@@ -1033,6 +1113,15 @@ fn add_file_handle(file: host::fs::File, path: &std::path::Path, access: u32) ->
 }
 
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+/// Tests: create_file's next host open fails (after its copy-up), as a host error would.
+#[cfg(test)]
+static FAIL_NEXT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(super) fn fail_next_open() {
+    FAIL_NEXT_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 // provenance: wine-informed dlls/kernelbase/file.c CreateFileW
 /// CreateFile of a directory (`real`, resolve_real's path; a directory in the real tree or only
