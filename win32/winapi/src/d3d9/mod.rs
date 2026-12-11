@@ -523,6 +523,20 @@ fn reset_blockers(st: &State) -> usize {
         .count()
 }
 
+/// A fullscreen device (Windowed FALSE) sets the display mode to its back buffer's on Windows
+/// (Wine: dlls/wined3d/swapchain.c wined3d_swapchain_state_set_fullscreen, through
+/// wined3d_output_set_display_mode). Here the mode stays user32's (user32::display_mode, as
+/// DirectDraw's SetDisplayMode sets it): Direct3D 8 and 9 titles keep today's canvas.
+fn note_fullscreen_mode(windowed: u32) {
+    if windowed == 0 {
+        crate::faked::faked!(
+            kind: "differs",
+            "d3d9",
+            "a fullscreen CreateDevice/Reset doesn't change user32's display mode (Wine: wined3d_swapchain_state_set_fullscreen sets it)"
+        );
+    }
+}
+
 /// Reset with resources Wine's Reset refuses (`reset_blockers`): it goes on here (they are made
 /// again from their guest copies or empty); logged as a divergence from Wine's D3DERR_INVALIDCALL.
 fn note_reset_blockers(st: &State) {
@@ -3320,6 +3334,7 @@ pub mod IDirect3D9 {
             pp[9],
             pp[10]
         );
+        note_fullscreen_mode(pp[8]);
         let device = create(ctx, Kind::Device, Object::default());
         let backbuffer = create_implicit(
             ctx,
@@ -3831,6 +3846,7 @@ pub mod IDirect3DDevice9 {
             pp[2],
             pp[8]
         );
+        note_fullscreen_mode(pp[8]);
         ctx.memory.write(pPresentationParameters, pp);
         // A device made without an automatic depth buffer gets one when the Reset asks for it.
         // Wine: dlls/wined3d/device.c wined3d_device_reset (auto_depth_stencil_view created when

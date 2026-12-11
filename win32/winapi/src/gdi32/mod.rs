@@ -112,3 +112,5 @@ mod tests_strict_gate;
 mod tests_ddraw_dc_pitch;
 #[cfg(test)]
 mod font_language_tests;
+#[cfg(test)]
+mod tests_memory_dib;

@@ -21,12 +21,137 @@ fn modes() -> Vec<(u32, u32)> {
     modes
 }
 
+/// The display mode ChangeDisplaySettings set (width, height, bits per pixel); None: the
+/// registry's (`screen()`, 32 bits). State only (ddmode step 1): the canvas doesn't follow it yet.
+static MODE: std::sync::Mutex<Option<(u32, u32, u32)>> = std::sync::Mutex::new(None);
+
+/// The current display mode: (width, height, bits per pixel).
+pub fn display_mode() -> (u32, u32, u32) {
+    let set = *MODE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.unwrap_or_else(|| {
+        let (w, h) = crate::user32::screen();
+        (w, h, 32)
+    })
+}
+
+/// The registry's mode: `screen()` at 32 bits per pixel.
+pub fn registry_mode() -> (u32, u32, u32) {
+    let (w, h) = crate::user32::screen();
+    (w, h, 32)
+}
+
+/// Whether (width, height, bits per pixel) is a mode the display has (EnumDisplaySettings'
+/// sizes; 8, 16 or 32 bits).
+pub fn mode_supported(mode: (u32, u32, u32)) -> bool {
+    modes().contains(&(mode.0, mode.1)) && matches!(mode.2, 8 | 16 | 32)
+}
+
+/// Make `mode` the display mode (None: the registry's); whether the mode changed. The caller
+/// sends WM_DISPLAYCHANGE (broadcast_display_change) once its windows are where the mode puts
+/// them, as Wine's DirectDraw device window is resized before the program sees the message.
+pub fn set_mode(mode: Option<(u32, u32, u32)>) -> bool {
+    let before = display_mode();
+    *MODE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = mode.filter(|m| *m != registry_mode());
+    display_mode() != before
+}
+
+/// WM_DISPLAYCHANGE (bits per pixel, MAKELPARAM(width, height) of the current mode) to every
+/// top-level window. Wine: dlls/win32u/sysparams.c display_mode_changed(TRUE):
+/// send_message_timeout(HWND_BROADCAST, WM_DISPLAYCHANGE, ...). Wine sends it after every
+/// applied change; here only after one that changed the mode (set_mode's answer), so a program
+/// restoring the mode it already has gets no message.
+pub fn broadcast_display_change(ctx: &mut Context) {
+    const WM_DISPLAYCHANGE: u32 = 0x7e;
+    let (w, h, bpp) = display_mode();
+    let lparam = (h & 0xffff) << 16 | (w & 0xffff);
+    for hwnd in super::wnd::top_level_windows() {
+        super::wnd::send_to_window(ctx, hwnd, WM_DISPLAYCHANGE, bpp, lparam);
+    }
+}
+
+const DM_BITSPERPEL: u32 = 0x0004_0000;
+const DM_PELSWIDTH: u32 = 0x0008_0000;
+const DM_PELSHEIGHT: u32 = 0x0010_0000;
+const CDS_TEST: u32 = 0x2;
+const CDS_NORESET: u32 = 0x1000_0000;
+const DISP_CHANGE_SUCCESSFUL: i32 = 0;
+const DISP_CHANGE_BADMODE: i32 = -2;
+
+/// ChangeDisplaySettings(Ex)A/W's work. `name_units`: dmDeviceName's size (32 A, 64 W).
+// Wine: dlls/win32u/sysparams.c NtUserChangeDisplaySettings: no devmode (or one naming no
+// field) is the registry mode; a field left out (or 0) keeps the current value; a mode the
+// adapter lacks is DISP_CHANGE_BADMODE; CDS_TEST and CDS_NORESET change nothing.
+fn change_display_settings(ctx: &mut Context, devmode: u32, name_units: u32, flags: u32) -> i32 {
+    let target = if devmode == 0 {
+        None
+    } else {
+        let fields = devmode.wrapping_add(name_units); // dmSpecVersion
+        let tail = fields.wrapping_add(38).wrapping_add(name_units); // dmLogPixels
+        let Some(dm_fields) = crate::Ptr::<u32>::new(fields.wrapping_add(8)).read(&ctx.memory)
+        else {
+            crate::guest::bad_pointer("ChangeDisplaySettings", devmode);
+            return DISP_CHANGE_BADMODE;
+        };
+        let field = |ctx: &Context, flag: u32, ofs: u32| -> u32 {
+            if dm_fields & flag == 0 {
+                0
+            } else {
+                crate::Ptr::<u32>::new(tail.wrapping_add(ofs))
+                    .read(&ctx.memory)
+                    .unwrap_or(0)
+            }
+        };
+        let (bpp, w, h) = (
+            field(ctx, DM_BITSPERPEL, 2),
+            field(ctx, DM_PELSWIDTH, 6),
+            field(ctx, DM_PELSHEIGHT, 10),
+        );
+        if (bpp, w, h) == (0, 0, 0) {
+            None
+        } else {
+            let (cw, ch, cb) = display_mode();
+            let mode = (
+                if w == 0 { cw } else { w },
+                if h == 0 { ch } else { h },
+                if bpp == 0 { cb } else { bpp },
+            );
+            if !mode_supported(mode) {
+                return DISP_CHANGE_BADMODE;
+            }
+            Some(mode)
+        }
+    };
+    if flags & (CDS_TEST | CDS_NORESET) != 0 {
+        return DISP_CHANGE_SUCCESSFUL;
+    }
+    let set = target.filter(|m| *m != registry_mode());
+    if set_mode(target) {
+        broadcast_display_change(ctx);
+    }
+    if set.is_some() {
+        // Wine changes the screen; here the canvas doesn't follow yet (ddmode step 1).
+        crate::faked::faked!(
+            "user32",
+            "ChangeDisplaySettings: the mode is recorded (EnumDisplaySettings reports it) but the screen isn't resized"
+        );
+    }
+    DISP_CHANGE_SUCCESSFUL
+}
+
 /// Fill a DEVMODE: `name_units` is the byte size of a 32-character name (32 for A, 64 for W).
 fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units: u32) -> bool {
+    let mut bpp = 32;
     let (w, h) = match mode {
-        // The current mode follows THESEUS_SCREEN (user32::screen); SDL reads it as the desktop.
+        // The current mode: ChangeDisplaySettings' if one is set, else THESEUS_SCREEN
+        // (user32::screen); SDL reads it as the desktop.
         ENUM_CURRENT_SETTINGS => {
-            let current = crate::user32::screen();
+            let (cw, ch, cb) = display_mode();
+            bpp = cb;
+            let current = (cw, ch);
             if current != crate::user32::desktop_size() {
                 // As GetSystemMetrics: the current mode isn't the desktop window's size yet.
                 crate::faked::faked!(
@@ -49,7 +174,7 @@ fn enum_display_settings(ctx: &mut Context, mode: u32, devmode: u32, name_units:
     ctx.memory
         .write::<u32>(fields + 8, 0x0004_0000 | 0x0008_0000 | 0x0010_0000); // BITSPERPEL|PELSWIDTH|PELSHEIGHT
     let tail = fields + 38 + name_units; // after dmFormName: dmLogPixels
-    ctx.memory.write::<u32>(tail + 2, 32); // dmBitsPerPel
+    ctx.memory.write::<u32>(tail + 2, bpp); // dmBitsPerPel
     ctx.memory.write::<u32>(tail + 6, w);
     ctx.memory.write::<u32>(tail + 10, h);
     ctx.memory.write::<u32>(tail + 18, 60); // dmDisplayFrequency
@@ -67,13 +192,15 @@ pub fn EnumDisplaySettingsW(ctx: &mut Context, device: u32, mode: u32, devmode: 
 }
 
 #[win32_derive::dllexport]
-pub fn ChangeDisplaySettingsA(_ctx: &mut Context, devmode: u32, flags: u32) -> i32 {
-    0 // DISP_CHANGE_SUCCESSFUL
+// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsA (ChangeDisplaySettingsExA)
+pub fn ChangeDisplaySettingsA(ctx: &mut Context, devmode: u32, flags: u32) -> i32 {
+    change_display_settings(ctx, devmode, 32, flags)
 }
 
 #[win32_derive::dllexport]
-pub fn ChangeDisplaySettingsW(_ctx: &mut Context, devmode: u32, flags: u32) -> i32 {
-    0
+// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsW (ChangeDisplaySettingsExW)
+pub fn ChangeDisplaySettingsW(ctx: &mut Context, devmode: u32, flags: u32) -> i32 {
+    change_display_settings(ctx, devmode, 64, flags)
 }
 
 // One monitor (SDL2's display enumeration): HMONITOR 1, the size of the current mode.
@@ -310,46 +437,38 @@ pub fn EnumDisplayDevicesA(
     true
 }
 
-/// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsExA (to ...ExW): the window is the
-/// display here, so a mode change changes nothing and succeeds (faked: Wine switches the mode).
+/// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsExA (to ...ExW): the mode is recorded
+/// (change_display_settings); the screen isn't resized yet (faked).
 #[win32_derive::dllexport]
 pub fn ChangeDisplaySettingsExA(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _lpszDeviceName: u32,
     lpDevMode: u32,
     _hwnd: u32,
-    _dwflags: u32,
+    dwflags: u32,
     _lParam: u32,
 ) -> i32 {
-    if lpDevMode != 0 {
-        crate::faked::faked!(
-            "user32",
-            "ChangeDisplaySettingsEx: the display mode isn't changed"
-        );
-    }
-    0 // DISP_CHANGE_SUCCESSFUL
+    change_display_settings(ctx, lpDevMode, 32, dwflags)
 }
 
 /// Wine: dlls/user32/sysparams.c ChangeDisplaySettingsExW (win32u
-/// NtUserChangeDisplaySettings): the window is the display here, so a mode change changes
-/// nothing and succeeds (faked: Wine switches the mode).
+/// NtUserChangeDisplaySettings): the mode is recorded (change_display_settings); the screen
+/// isn't resized yet (faked).
 #[win32_derive::dllexport]
 pub fn ChangeDisplaySettingsExW(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _lpszDeviceName: u32,
     lpDevMode: u32,
     _hwnd: u32,
-    _dwflags: u32,
+    dwflags: u32,
     _lParam: u32,
 ) -> i32 {
-    if lpDevMode != 0 {
-        crate::faked::faked!(
-            "user32",
-            "ChangeDisplaySettingsEx: the display mode isn't changed"
-        );
-    }
-    0 // DISP_CHANGE_SUCCESSFUL
+    change_display_settings(ctx, lpDevMode, 64, dwflags)
 }
+
+#[cfg(test)]
+#[path = "display_mode_tests.rs"]
+mod mode_tests;
 
 #[cfg(test)]
 mod tests {

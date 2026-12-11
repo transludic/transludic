@@ -38,6 +38,10 @@ mod ddraw;
 #[cfg(test)]
 mod edge_tests;
 #[cfg(test)]
+mod tests_display_mode;
+#[cfg(test)]
+mod tests_focus_window;
+#[cfg(test)]
 mod tests_device_target;
 #[cfg(test)]
 mod edge_tests_review;
@@ -318,6 +322,10 @@ pub struct State {
     pub lights: HashMap<u32, [u32; 20]>,
     /// The display mode (width, height, bits per pixel), once set.
     pub mode: Option<(u32, u32, u32)>,
+    /// The window of DDSCL_EXCLUSIVE, while the object is in exclusive mode (Wine:
+    /// ddraw->dest_window with DDSCL_EXCLUSIVE in cooperative_level): its procedure is ddraw's
+    /// (crate::ddraw::focus_window).
+    pub exclusive_window: Option<u32>,
     /// The primary surface and the back buffer of its flipping chain.
     pub primary: u32,
     /// The palette attached to the primary surface (SetPalette): an 8-bit mode's screen

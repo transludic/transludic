@@ -50,6 +50,10 @@ pub struct WndInfo {
     pub extra: Vec<u8>,
     pub rect: RECT,
     pub visible: bool,
+    /// Hidden only by SetWindowLong(GWL_STYLE) clearing WS_VISIBLE (a fullscreen program's
+    /// WS_POPUP restyle), not by ShowWindow or SetWindowPos: it keeps the host window
+    /// (take_host_window), as a style change is no hand-over of the screen.
+    pub style_hidden: bool,
 }
 
 #[derive(Default)]
@@ -604,6 +608,7 @@ pub fn create_window_ex(
                     bottom: y + h,
                 },
                 visible: style & WS_VISIBLE != 0,
+                style_hidden: false,
             },
         );
         hwnd
@@ -782,7 +787,10 @@ fn get_window_long(hwnd: HWND, index: i32) -> u32 {
         GWL_HINSTANCE => w.hinstance,
         GWL_HWNDPARENT => w.parent,
         GWL_ID => w.id,
-        GWL_STYLE => w.style,
+        // WS_VISIBLE is whether the window is shown (ShowWindow, SWP_SHOWWINDOW/HIDEWINDOW keep
+        // `visible`), as Windows' style bit (Wine: dlls/win32u/window.c, show_window and
+        // set_window_pos update WS_VISIBLE in the style).
+        GWL_STYLE => (w.style & !WS_VISIBLE) | if w.visible { WS_VISIBLE } else { 0 },
         GWL_EXSTYLE => w.ex_style,
         GWL_USERDATA => w.userdata,
         i if i >= 0 && (i as usize + 4) <= w.extra.len() => {
@@ -802,6 +810,23 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
             // Wine: dlls/win32u/window.c set_window_long (WINPROC_AllocProc(newval, ansi)):
             // the new procedure is A or W as the function that set it.
             w.unicode = wide;
+        }
+        if index == GWL_STYLE {
+            // WS_VISIBLE is the window's shown state (see get_window_long): setting the style
+            // sets it, and the old style returned has it (Wine: dlls/win32u/window.c
+            // set_window_long, GWL_STYLE: the new style, WS_VISIBLE included, replaces the old).
+            let old = (w.style & !WS_VISIBLE) | if w.visible { WS_VISIBLE } else { 0 };
+            if w.visible && value & WS_VISIBLE == 0 {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "user32",
+                    "SetWindowLong(GWL_STYLE) hiding a window: no WM_STYLECHANGING/WM_STYLECHANGED, and the host window stays with it"
+                );
+            }
+            w.style_hidden = (w.visible || w.style_hidden) && value & WS_VISIBLE == 0;
+            w.visible = value & WS_VISIBLE != 0;
+            w.style = value;
+            return old;
         }
         let slot = match index {
             GWL_WNDPROC => &mut w.wndproc,
@@ -938,6 +963,7 @@ pub fn IsWindowVisible(_ctx: &mut Context, hWnd: HWND) -> bool {
 /// ShowWindow's bookkeeping (window.rs posts the activation messages).
 pub fn set_visible(hwnd: HWND, cmd: u32) -> bool {
     let r = with_window(hwnd, |w| {
+        w.style_hidden = false;
         (std::mem::replace(&mut w.visible, cmd != 0), w.style)
     });
     // SW_SHOWNOACTIVATE (4), SW_SHOWMINNOACTIVE (7) and SW_SHOWNA (8) show without activating.
@@ -1001,7 +1027,7 @@ pub fn take_host_window(ctx: &mut Context, hwnd: u32) {
         .borrow()
         .windows
         .get(&old)
-        .is_some_and(|w| w.visible);
+        .is_some_and(|w| w.visible || w.style_hidden);
     if !top_level || old == hwnd || old_shown {
         return;
     }
@@ -1076,6 +1102,41 @@ pub fn GetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
 /// MoveWindow/SetWindowPos bookkeeping.
 pub fn set_rect(hwnd: HWND, rect: RECT) {
     with_window(hwnd, |w| w.rect = rect);
+}
+
+/// The program's top-level windows (no WS_CHILD), and the legacy host window: where a
+/// broadcast (HWND_BROADCAST) goes, in handle order.
+pub(crate) fn top_level_windows() -> Vec<u32> {
+    let mut out: Vec<u32> = state()
+        .windows
+        .borrow()
+        .windows
+        .iter()
+        .filter(|(_, w)| w.style & WS_CHILD == 0)
+        .map(|(&h, _)| h)
+        .collect();
+    if let Some(h) = legacy_host_window() {
+        out.insert(0, h);
+    }
+    out
+}
+
+/// Set and clear bits of a table window's extended style (the legacy host window keeps none).
+pub(crate) fn update_ex_style(hwnd: u32, set: u32, clear: u32) {
+    with_window(HWND::from_raw(hwnd), |w| w.ex_style = (w.ex_style & !clear) | set);
+}
+
+/// A known window's procedure (GetWindowLongPtr(GWLP_WNDPROC)); None for a window user32 doesn't
+/// keep (window.rs's single host window without THESEUS_CLASS_WINDOWS).
+pub(crate) fn window_proc(hwnd: u32) -> Option<u32> {
+    with_window(HWND::from_raw(hwnd), |w| w.wndproc)
+}
+
+/// Replace a known window's procedure, returning the old one, without changing whether it is a
+/// W procedure (IsWindowUnicode): Wine's wined3d_register_window and restore_wndproc subclass
+/// with SetWindowLongPtrW or A as the window already is (dlls/wined3d/wined3d_main.c).
+pub(crate) fn replace_window_proc(hwnd: u32, wndproc: u32) -> Option<u32> {
+    with_window(HWND::from_raw(hwnd), |w| std::mem::replace(&mut w.wndproc, wndproc))
 }
 
 /// A known window's rect (None for an unknown hWnd).
@@ -1594,6 +1655,7 @@ pub fn create_dialog(
                 extra,
                 rect: RECT::default(),
                 visible: false,
+                style_hidden: false,
             },
         );
         hwnd

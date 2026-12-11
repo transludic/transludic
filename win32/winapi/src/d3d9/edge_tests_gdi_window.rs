@@ -60,6 +60,7 @@ fn table_window(hwnd: u32, parent: u32) {
             extra: vec![],
             rect: crate::RECT::default(),
             visible: true,
+            style_hidden: false,
         },
     );
 }
