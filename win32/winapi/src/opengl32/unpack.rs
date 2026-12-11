@@ -116,10 +116,8 @@ pub fn check(format: u32, ty: u32) -> Option<u32> {
         {
             Some(INVALID_OPERATION)
         }
-        // Mesa: HALF_FLOAT takes RGBA, RGB, LUMINANCE(_ALPHA), ALPHA, RG and RED.
-        HALF_FLOAT if matches!(format, e::GREEN | e::BLUE | e::BGR | e::BGRA) => {
-            Some(INVALID_OPERATION)
-        }
+        // GL_HALF_FLOAT takes every colour format on desktop GL (the narrower list is GLES's
+        // GL_HALF_FLOAT_OES).
         _ => None,
     }
 }

@@ -1052,7 +1052,21 @@ pub fn draw_pixels(width: i32, height: i32, rgba: &[u8]) {
         let [n, f] = g.depth_range;
         let range = [n.min(f) as f32, n.max(f) as f32];
         let alpha = (if g.alpha_test { g.alpha_func } else { 0 }, g.alpha_ref);
+        // Pixel rectangles are not polygons: never culled or offset (GL 1.1 3.6.4; Mesa
+        // st_cb_drawpixels.c draws with its own rasterizer state). Off around the quad, then
+        // back as the program set them.
+        const POLYGON_CAPS: [u32; 2] = [0x0b44, 0x8037]; // GL_CULL_FACE, GL_POLYGON_OFFSET_FILL
+        let on: Vec<u32> = POLYGON_CAPS
+            .into_iter()
+            .filter(|c| g.shadow.caps.contains(c))
+            .collect();
+        for &c in &on {
+            unsafe { g.r.gl.disable(c) };
+        }
         g.r.draw_pixels(rgba, width, height, rect, rz, range, alpha);
+        for &c in &on {
+            unsafe { g.r.gl.enable(c) };
+        }
         let [vx, vy, vw, vh] = g
             .viewport
             .unwrap_or([0, 0, g.r.width as i32, g.r.height as i32]);
@@ -2295,7 +2309,12 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
             0x0c22 => f(&s.clear_color),          // GL_COLOR_CLEAR_VALUE
             0x0c01 => vec![s.draw_buffer as f64], // GL_DRAW_BUFFER
             0x0c02 => vec![s.read_buffer as f64], // GL_READ_BUFFER
-            0x0b73 => vec![s.clear_depth],        // GL_DEPTH_CLEAR_VALUE
+            // The unpack state (table 6.20; the alignments are answered in mod.rs).
+            0x0cf0 => vec![b(g.unpack.swap_bytes)], // GL_UNPACK_SWAP_BYTES
+            0x0cf2 => vec![f64::from(g.unpack.row_length)], // GL_UNPACK_ROW_LENGTH
+            0x0cf3 => vec![f64::from(g.unpack.skip_rows)], // GL_UNPACK_SKIP_ROWS
+            0x0cf4 => vec![f64::from(g.unpack.skip_pixels)], // GL_UNPACK_SKIP_PIXELS
+            0x0b73 => vec![s.clear_depth],          // GL_DEPTH_CLEAR_VALUE
             0x0c10 => {
                 // GL_SCISSOR_BOX, initially the window (4.1.2)
                 let v = s
@@ -2771,7 +2790,7 @@ const GL_PROXY_TEXTURE_2D: u32 = 0x8064;
 const GL_PROXY_TEXTURE_1D: u32 = 0x8063;
 const GL_TEXTURE_1D: u32 = 0x0de0;
 /// glGetIntegerv(GL_MAX_TEXTURE_SIZE) (mod.rs), and its number of mipmap levels.
-const MAX_TEXTURE_SIZE: i32 = 2048;
+pub(super) const MAX_TEXTURE_SIZE: i32 = 2048;
 const GL_RGBA: u32 = 0x1908;
 const MAX_LEVELS: i32 = 12;
 

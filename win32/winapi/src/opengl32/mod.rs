@@ -1981,6 +1981,20 @@ fn draw_pixels_image(
     if !unpack::supported(format, ty) {
         return None;
     }
+    // A NULL pointer with no unpack buffer (the front has none) draws nothing, without an
+    // error (Mesa: main/drawpix.c _mesa_DrawPixels).
+    if pixels == 0 {
+        return None;
+    }
+    if width > front::MAX_TEXTURE_SIZE || height > front::MAX_TEXTURE_SIZE {
+        // Known gap: the rectangle is drawn as one GLES texture, at most GL_MAX_TEXTURE_SIZE
+        // (2048) on a side; Mesa draws any size in tiles (st_cb_drawpixels.c).
+        crate::faked::faked!(
+            "opengl32",
+            "glDrawPixels wider or taller than 2048 pixels on the GL 1.x front: nothing is drawn"
+        );
+        return None;
+    }
     let (align, store) = front::unpack_store();
     let (w, h) = (width as u32, height as u32);
     let Some((_, _, total)) = unpack::layout(w, h, format, ty, align, &store) else {
