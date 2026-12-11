@@ -46,7 +46,15 @@ fn with<R>(obj: u32, f: impl FnOnce(&mut Device, bool) -> R) -> Option<R> {
 /// CoCreateInstance (false).
 pub(crate) fn register(obj: u32, initialized: bool) {
     let mut all = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    for d in all.iter().filter(|d| d.obj == obj || d.unk == obj) {
+        if d.initialized {
+            crate::ole32::mta_usage(false);
+        }
+    }
     all.retain(|d| d.obj != obj && d.unk != obj);
+    if initialized {
+        crate::ole32::mta_usage(true);
+    }
     all.push(Device {
         obj,
         refs: 1,
@@ -68,9 +76,15 @@ pub(crate) fn initialized(obj: u32) -> bool {
     with(obj, |d, _| d.initialized).unwrap_or(true)
 }
 
-/// Initialize: false if it already was.
+/// Initialize: false if it already was. A device made holds the multithreaded apartment until it
+/// goes (Wine: dsound.c DirectSoundDevice_Initialize CoIncrementMTAUsage, DirectSoundDevice_Release
+/// CoDecrementMTAUsage), so other threads see an implicit MTA (tests/dsound.c:2183-2193).
 pub(crate) fn initialize(obj: u32) -> bool {
-    with(obj, |d, _| !std::mem::replace(&mut d.initialized, true)).unwrap_or(false)
+    let made = with(obj, |d, _| !std::mem::replace(&mut d.initialized, true)).unwrap_or(false);
+    if made {
+        crate::ole32::mta_usage(true);
+    }
+    made
 }
 
 pub(crate) fn priolevel(obj: u32) -> u32 {
@@ -84,6 +98,14 @@ pub(crate) fn set_priolevel(obj: u32, level: u32) {
 /// The device's primary buffer, 0 for none yet.
 pub(crate) fn primary(obj: u32) -> u32 {
     with(obj, |d, _| d.primary).unwrap_or(0)
+}
+
+/// The cooperative level of the device whose primary buffer `buffer` is (None: not known).
+pub(crate) fn priolevel_of_primary(buffer: u32) -> Option<u32> {
+    let all = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter()
+        .find(|d| d.primary == buffer && buffer != 0)
+        .map(|d| d.priolevel)
 }
 
 pub(crate) fn set_primary(obj: u32, buffer: u32) {
@@ -126,6 +148,13 @@ pub(crate) fn release(obj: u32) -> u32 {
     let r = if is_unk { &mut d.unk_refs } else { &mut d.refs };
     *r = r.saturating_sub(1);
     let left = *r;
+    let gone = all
+        .iter()
+        .filter(|d| d.refs == 0 && d.unk_refs == 0 && d.initialized)
+        .count();
+    for _ in 0..gone {
+        crate::ole32::mta_usage(false);
+    }
     all.retain(|d| d.refs != 0 || d.unk_refs != 0);
     left
 }

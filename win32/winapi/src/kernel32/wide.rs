@@ -166,6 +166,45 @@ pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
     Ok(path)
 }
 
+/// CreateDirectory of guest path `name` over THESEUS_OVERLAY: a directory the merged view
+/// already has (in either layer) is ERROR_ALREADY_EXISTS; its real parents are made (they may
+/// exist only in the overlay). The answer is the real directory made.
+pub(crate) fn create_dir_guest(name: &str) -> std::io::Result<std::path::PathBuf> {
+    let site = super::file::resolve_site(name);
+    if host::fs::exists(&site.real)
+        || site.overlay.is_some()
+        || super::file::overlay_dir_of(&site.real).is_some()
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    super::file::make_real_parents(super::file::c_root(), &site.real);
+    host::fs::create_dir(&site.real)?;
+    Ok(site.real)
+}
+
+/// RemoveDirectory of guest path `name` over THESEUS_OVERLAY: the merged view's directory must
+/// be empty (ERROR_DIR_NOT_EMPTY); its real directory goes and, when the overlay has one too,
+/// the path is whited out (whiteout.rs), hiding all the overlay has under it. The shared
+/// overlay is never touched.
+pub(crate) fn remove_dir_guest(name: &str) -> std::io::Result<std::path::PathBuf> {
+    let real = resolve_real(name);
+    if super::file::overlay_dir_of(&real).is_none() {
+        host::fs::remove_dir(&real)?;
+        return Ok(real);
+    }
+    if super::file::merged_entries(&real)
+        .iter()
+        .any(|e| e.name != "." && e.name != "..")
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::DirectoryNotEmpty));
+    }
+    if host::fs::is_dir(&real) {
+        host::fs::remove_dir(&real)?;
+    }
+    super::whiteout::add(super::file::c_root(), &real);
+    Ok(real)
+}
+
 /// Copy `from` to a new `to` with the host's default mode: never the shared overlay's
 /// read-only mode (std::fs::copy carries it over, and a later write would be refused).
 pub(crate) fn copy_writable(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
@@ -297,6 +336,8 @@ pub(crate) fn move_guest(
     }
     let src_seen = match src.overlay {
         Some(ov) => {
+            // (The target may be in a directory only the overlay has.)
+            super::file::make_real_parents(super::file::c_root(), &dst.real);
             copy_writable(&ov, &dst.real).map_err(MoveError::Io)?;
             remove_if_there(&src.real).map_err(MoveError::Io)?;
             super::whiteout::add(super::file::c_root(), &src.real);
@@ -651,12 +692,13 @@ pub fn CreateDirectoryA(
     _lpSecurityAttributes: u32,
 ) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    let path = resolve_path(&name);
-    let ok = ok_or_error(host::fs::create_dir(&path), "CreateDirectoryA", &name);
-    if ok {
-        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
+    match create_dir_guest(&name) {
+        Ok(path) => {
+            super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
+            true
+        }
+        Err(e) => ok_or_error(Err::<(), _>(e), "CreateDirectoryA", &name),
     }
-    ok
 }
 
 // Wine: dlls/kernelbase/file.c CreateDirectoryW
@@ -667,36 +709,39 @@ pub fn CreateDirectoryW(
     _lpSecurityAttributes: u32,
 ) -> bool {
     let name = wstr(ctx, lpPathName);
-    let path = resolve_path(&name);
-    let ok = ok_or_error(host::fs::create_dir(&path), "CreateDirectoryW", &name);
-    if ok {
-        super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
+    match create_dir_guest(&name) {
+        Ok(path) => {
+            super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_DIR_NAME);
+            true
+        }
+        Err(e) => ok_or_error(Err::<(), _>(e), "CreateDirectoryW", &name),
     }
-    ok
 }
 
 // Wine: dlls/kernelbase/file.c RemoveDirectoryA
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryA(ctx: &mut Context, lpPathName: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpPathName.addr);
-    let path = resolve_path(&name);
-    let ok = ok_or_error(host::fs::remove_dir(&path), "RemoveDirectoryA", &name);
-    if ok {
-        super::change::removed_dir(&path);
+    match remove_dir_guest(&name) {
+        Ok(path) => {
+            super::change::removed_dir(&path);
+            true
+        }
+        Err(e) => ok_or_error(Err::<(), _>(e), "RemoveDirectoryA", &name),
     }
-    ok
 }
 
 // Wine: dlls/kernelbase/file.c RemoveDirectoryW
 #[win32_derive::dllexport]
 pub fn RemoveDirectoryW(ctx: &mut Context, lpPathName: Ptr<u16>) -> bool {
     let name = wstr(ctx, lpPathName);
-    let path = resolve_path(&name);
-    let ok = ok_or_error(host::fs::remove_dir(&path), "RemoveDirectoryW", &name);
-    if ok {
-        super::change::removed_dir(&path);
+    match remove_dir_guest(&name) {
+        Ok(path) => {
+            super::change::removed_dir(&path);
+            true
+        }
+        Err(e) => ok_or_error(Err::<(), _>(e), "RemoveDirectoryW", &name),
     }
-    ok
 }
 
 // Wine: dlls/kernelbase/file.c DeleteFileW
@@ -873,6 +918,15 @@ fn copy_file(what: &str, from: &str, to: &str, fail_if_exists: bool) -> bool {
         set_last_error(5); // ERROR_ACCESS_DENIED
         return false;
     }
+    // Never into the shared THESEUS_OVERLAY: an overlaid destination is replaced in the real
+    // tree (copy-up, its overlay copy masked).
+    let dst = match super::file::resolve_for_write(to, false) {
+        Ok(p) => p,
+        Err(code) => {
+            set_last_error(code); // a directory only the overlay has (issue 1268)
+            return false;
+        }
+    };
     let ok = ok_or_error(host::fs::copy(&src, &dst), what, from);
     if ok {
         set_read_only(&dst, read_only_attr(&src) != 0);

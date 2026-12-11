@@ -145,6 +145,7 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
         bitfields: false,
         dib: false,
         foreign_bits: false,
+        pitch: None,
     };
     let new_hdc = gdi32::lock().new_memory_dc(bitmap);
     if hdc.is_null() {

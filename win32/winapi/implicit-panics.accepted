@@ -23,11 +23,8 @@ advapi32.rs::registry::open::arith::r.next+=1 1
 advapi32.rs::sid_len::arith::8+4*count 1
 bitmap_format.rs::BITMAPCOREHEADER::stride::arith::(((self.bcWidth*self.bcBitCount)asusize)+31) 1
 bitmap_format.rs::BITMAPINFOHEADER::stride::arith::((self.biWidthasusize*self.biBitCountasusize)+31) 1
-bitmap_format.rs::Bitmap::pixels_len::arith::(self.height*self.stride()) 1
 bitmap_format.rs::Bitmap::pixels_mut::index::memory.bytes[self.pixels_range()] 1
 bitmap_format.rs::Bitmap::pixels_range::arith::self.pixelsasusize+self.pixels_len() 1
-bitmap_format.rs::Bitmap::stride::arith::(((self.width*self.bit_countasu32)+31)&!31)/8 1
-bitmap_format.rs::Bitmap::stride::arith::((self.width*self.bit_countasu32)+31) 1
 bot.rs::Bot::hello::arith::host::vclock::elapsed_ns()/1_000_000 1
 bot.rs::Bot::new::unwrap::s.try_clone().unwrap() 1
 bot.rs::Bot::reconnect::unwrap::s.try_clone().unwrap() 1
@@ -137,7 +134,6 @@ d3d6/d3d.rs::IDirect3D3::EnumDevices::guest-mem::ctx.memory[guid..][..16] 1
 d3d6/d3d.rs::IDirect3DDevice3::AddViewport::arith::v.refs+=1 1
 d3d6/d3d.rs::IDirect3DDevice3::ComputeSphereVisibility::arith::ret+4*i 1
 d3d6/d3d.rs::IDirect3DDevice3::DrawPrimitiveVB::arith::b.data+start_vertex*b.stride 1
-d3d6/d3d.rs::IDirect3DDevice3::GetClipStatus::guest-mem::ctx.memory[clip_status..][..24] 1
 d3d6/d3d.rs::IDirect3DDevice3::GetStats::arith::stats+4 1
 d3d6/d3d.rs::IDirect3DDevice3::GetStats::guest-mem::ctx.memory[stats+4..][..20] 1
 d3d6/d3d.rs::IDirect3DDevice3::MultiplyTransform::arith::k*4+c 1

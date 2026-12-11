@@ -28,6 +28,8 @@ pub(crate) mod pixelformat;
 #[cfg(target_family = "wasm")]
 pub(crate) mod remote;
 pub(crate) mod render;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod switch_tests;
 mod texenv;
 pub use compat::*;
 pub use front::*;
@@ -813,6 +815,9 @@ pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
     } else if hglrc != crate::opengl32_core::HGLRC_CORE {
         other_thread("wglMakeCurrent", hglrc);
     }
+    if hglrc == crate::opengl32_core::HGLRC_CORE && !crate::opengl32_core::active() {
+        front::lend_to_core();
+    }
     crate::opengl32_core::make_current(hglrc);
     // The compatibility front's one handle; GL 1.x front handles count from the same number.
     crate::gl::make_current(!gl1() && hglrc == HGLRC);
@@ -821,6 +826,7 @@ pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
             contexts::release();
         } else {
             contexts::make_current(hglrc);
+            front::reclaim_from_core();
         }
     } else if gl1() {
         // A core context replaces the GL 1.x one.
