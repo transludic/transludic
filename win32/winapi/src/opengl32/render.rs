@@ -528,6 +528,16 @@ impl Renderer {
             // GL 1.1 has neither (the front never sets them): their initial values.
             gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
             gl.blend_color(0., 0., 0., 0.);
+            // Capabilities the core profile can enable (opengl32_core GLES_CAPS) that the front
+            // never sets: their initial value, off (GL 1.1 has none of them; Mesa keeps each
+            // per context and starts them FALSE: main/multisample.c _mesa_init_multisample for
+            // the two sample-coverage ones, ctx->RasterDiscard of the zeroed context,
+            // main/enable.c _mesa_set_enable).
+            // Left on, rasterizer discard drops every GL 1.x draw and clear. The core profile
+            // has no glSampleCoverage, so the coverage value is still its initial one.
+            gl.disable(glow::RASTERIZER_DISCARD);
+            gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE);
+            gl.disable(glow::SAMPLE_COVERAGE);
         }
         self.last = None;
         self.textured = None;

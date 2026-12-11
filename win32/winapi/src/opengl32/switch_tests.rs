@@ -244,6 +244,76 @@ fn gl1_after_core() {
     });
 }
 
+const GL_RASTERIZER_DISCARD: u32 = 0x8c89;
+const GL_SAMPLE_ALPHA_TO_COVERAGE: u32 = 0x809e;
+const GL_SAMPLE_COVERAGE: u32 = 0x80a0;
+
+/// The core profile enables rasterizer discard (and the two sample-coverage capabilities),
+/// then GL 1.x context A is made current again and draws: A's quad lands in the window, since
+/// those capabilities are the core context's state, not A's (GL 1.1 spec 2.1; Mesa starts
+/// RasterDiscard and the sample-coverage enables FALSE in every context). Before the
+/// fix the shared GLES context kept discarding and A's clear and quad drew nothing.
+#[test]
+fn gl1_after_core_discard() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::gl1_after_core_discard"), || {
+        let Some(mut ctx) = setup() else { return };
+        let ctx = &mut ctx;
+        let hdc = memory_dc(ctx);
+        let a = wglCreateContext(ctx, hdc);
+        assert!(wglMakeCurrent(ctx, hdc, a));
+        glBindTexture(ctx, GL_TEXTURE_2D, 1);
+        glTexParameteri(ctx, GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(ctx, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        tex_image(ctx, GREEN);
+        assert_eq!(draw_textured(ctx), GREEN);
+        // The window black again, so the quad after the switch is what makes it green.
+        glClear(ctx, GL_COLOR_BUFFER_BIT);
+
+        let attribs = 0x6000;
+        for (i, v) in [
+            WGL_CONTEXT_MAJOR_VERSION_ARB,
+            3,
+            WGL_CONTEXT_MINOR_VERSION_ARB,
+            3,
+            WGL_CONTEXT_PROFILE_MASK_ARB,
+            WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ctx.memory.write::<u32>(attribs + 4 * i as u32, v);
+        }
+        let core = crate::opengl32_core::wglCreateContextAttribsARB(ctx, hdc, 0, attribs);
+        assert_eq!(core, crate::opengl32_core::HGLRC_CORE);
+        assert!(wglMakeCurrent(ctx, hdc, core));
+        for cap in [
+            GL_RASTERIZER_DISCARD,
+            GL_SAMPLE_ALPHA_TO_COVERAGE,
+            GL_SAMPLE_COVERAGE,
+        ] {
+            glEnable(ctx, cap);
+        }
+
+        assert!(wglMakeCurrent(ctx, hdc, a));
+        let mut px = [0u8; 4];
+        GL.with_borrow_mut(|g| {
+            let g = g.as_mut().unwrap();
+            g.flush();
+            g.r.read_rect(32, 32, 1, 1, &mut px)
+        });
+        assert_eq!(px, [0, 0, 0, 0], "A's clear before the switch");
+        assert_eq!(draw_textured(ctx), GREEN);
+        // A never enabled them: the GLES context A draws through has them off too.
+        GL.with_borrow(|g| unsafe {
+            let gl = &g.as_ref().unwrap().r.gl;
+            assert!(!gl.is_enabled(glow::RASTERIZER_DISCARD));
+            assert!(!gl.is_enabled(glow::SAMPLE_ALPHA_TO_COVERAGE));
+            assert!(!gl.is_enabled(glow::SAMPLE_COVERAGE));
+        });
+    });
+}
+
 fn gles_box(pname: u32) -> [i32; 4] {
     let mut v = [0i32; 4];
     GL.with_borrow(|g| unsafe {
