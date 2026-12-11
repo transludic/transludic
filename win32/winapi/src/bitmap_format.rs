@@ -137,9 +137,15 @@ pub(crate) fn field(pixel: u32, mask: u32) -> u8 {
     // (shift + len <= 32, so shift + len - 8 is in -8..=24.)
     let v = match (shift.saturating_add(len)).checked_sub(8) {
         Some(down) => pixel.checked_shr(down).unwrap_or(0),
-        None => pixel.checked_shl(8u32.saturating_sub(shift.saturating_add(len))).unwrap_or(0),
+        None => pixel
+            .checked_shl(8u32.saturating_sub(shift.saturating_add(len)))
+            .unwrap_or(0),
     };
-    let keep = if len >= 8 { 0xff } else { 0xffu32.checked_shl(8u32.saturating_sub(len)).unwrap_or(0) & 0xff };
+    let keep = if len >= 8 {
+        0xff
+    } else {
+        0xffu32.checked_shl(8u32.saturating_sub(len)).unwrap_or(0) & 0xff
+    };
     let v = v & keep;
     (v | v.checked_shr(len).unwrap_or(0)) as u8
 }

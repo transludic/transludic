@@ -388,7 +388,11 @@ fn get_dibits_bitfields_wide_and_narrow_fields_as_wine() {
                 ctx.memory.write::<u32>(bits, pixel);
                 header(ctx, INFO, 1, 1, 24, 0);
                 assert!(crate::guest::fill(&mut ctx.memory, DATA, 8, 0xaa));
-                assert_eq!(GetDIBits(ctx, dc, hbm, 0, 1, DATA, INFO, 0), 1, "{masks:x?}");
+                assert_eq!(
+                    GetDIBits(ctx, dc, hbm, 0, 1, DATA, INFO, 0),
+                    1,
+                    "{masks:x?}"
+                );
                 assert_eq!(ctx.memory.read::<[u8; 3]>(DATA), bgr, "{masks:x?}");
             }
         },

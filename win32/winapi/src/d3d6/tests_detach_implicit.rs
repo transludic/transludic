@@ -15,8 +15,10 @@ fn create_mip(ctx: &mut Context, levels: u32) -> u32 {
     let flags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_MIPMAPCOUNT;
     ctx.memory.write::<[u32; 4]>(DESC, [108, flags, 8, 8]);
     ctx.memory.write::<u32>(DESC + 24, levels);
-    ctx.memory
-        .write::<u32>(DESC + 104, DDSCAPS_TEXTURE | DDSCAPS_MIPMAP | DDSCAPS_COMPLEX);
+    ctx.memory.write::<u32>(
+        DESC + 104,
+        DDSCAPS_TEXTURE | DDSCAPS_MIPMAP | DDSCAPS_COMPLEX,
+    );
     create_surface(ctx, DESC).expect("mipmapped texture")
 }
 

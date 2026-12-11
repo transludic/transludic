@@ -134,8 +134,8 @@ pub(crate) fn bitmap_object(
     // A DirectDraw surface's DC: every 16-bit format is BI_BITFIELDS with its masks (Wine:
     // dlls/win32u/dib.c NtGdiDdDDICreateDCFromMemory's format table, X1R5G5B5 included;
     // ddraw1.c test_getdc:11660). A CreateDIBSection one: only masks other than 5-5-5.
-    let bitfields = bpp == 16
-        && (bitmap.foreign_bits || bitmap.masks != crate::bitmap_format::MASKS_555);
+    let bitfields =
+        bpp == 16 && (bitmap.foreign_bits || bitmap.masks != crate::bitmap_format::MASKS_555);
     put(&mut v, if bitfields { 3 } else { 0 }); // biCompression: BI_BITFIELDS or BI_RGB
     // biSizeImage: a DirectDraw surface's DC (bits it doesn't own) reports 0, as Wine's
     // ddraw7.c test_getdc (14369) has it; a CreateDIBSection one its bits' size.

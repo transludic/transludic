@@ -6,7 +6,9 @@
 //! NtGdiDdDDICreateDCFromMemory's (dlls/win32u/dib.c), whose bmWidthBytes is the pitch. (The
 //! DC's pitch is ddraw's tests_dc_pitch; this is the drawing: PatBlt through BitBlt's NULL source.)
 
-use crate::ddraw::{DD, DirectDrawCreate, IDirectDraw, IDirectDrawPalette, IDirectDrawSurface, IDirectDrawSurface7};
+use crate::ddraw::{
+    DD, DirectDrawCreate, IDirectDraw, IDirectDrawPalette, IDirectDrawSurface, IDirectDrawSurface7,
+};
 use crate::test_util::{context, in_own_process};
 use runtime::Context;
 
@@ -58,7 +60,10 @@ fn set_desc(ctx: &mut Context, s7: u32, flags: u32, height: u32, width: u32, pit
     wr(ctx, DESC + 12, width);
     wr(ctx, DESC + 16, pitch);
     wr(ctx, DESC + 36, DATA);
-    assert_eq!(IDirectDrawSurface7::SetSurfaceDesc(ctx, s7, DESC, 0), DD::OK);
+    assert_eq!(
+        IDirectDrawSurface7::SetSurfaceDesc(ctx, s7, DESC, 0),
+        DD::OK
+    );
 }
 
 #[test]
@@ -81,8 +86,7 @@ fn user_memory_dc_steps_rows_by_the_pitch() {
             fill(ctx, DESC, 108, 0);
             ctx.memory
                 .write::<[u32; 4]>(DESC, [108, 0x1 | 0x2 | 0x4 | 0x1000, 16, 16]);
-            ctx.memory
-                .write::<[u32; 4]>(DESC + 72, [32, 0x40, 0, 32]);
+            ctx.memory.write::<[u32; 4]>(DESC + 72, [32, 0x40, 0, 32]);
             ctx.memory
                 .write::<[u32; 3]>(DESC + 88, [0xff_0000, 0xff00, 0xff]);
             wr(ctx, DESC + 104, 0x40 | 0x800); // OFFSCREENPLAIN | SYSTEMMEMORY
@@ -104,8 +108,12 @@ fn user_memory_dc_steps_rows_by_the_pitch() {
             assert_eq!(IDirectDrawSurface7::GetDC(ctx, s7, OUT), DD::OK);
             let dc = crate::gdi32::HDC::from_raw(rd(ctx, OUT));
             let null = crate::gdi32::HDC::from_raw(0);
-            assert!(crate::gdi32::BitBlt(ctx, dc, 0, 0, 16, 8, null, 0, 0, WHITENESS));
-            assert!(crate::gdi32::BitBlt(ctx, dc, 0, 8, 16, 8, null, 0, 0, BLACKNESS));
+            assert!(crate::gdi32::BitBlt(
+                ctx, dc, 0, 0, 16, 8, null, 0, 0, WHITENESS
+            ));
+            assert!(crate::gdi32::BitBlt(
+                ctx, dc, 0, 8, 16, 8, null, 0, 0, BLACKNESS
+            ));
             assert_eq!(IDirectDrawSurface7::ReleaseDC(ctx, s7, dc.to_raw()), DD::OK);
             assert_eq!(data(ctx, 0, 0), 0xffff_ffff);
             assert_eq!(data(ctx, 15, 15), 0);
@@ -126,8 +134,12 @@ fn user_memory_dc_steps_rows_by_the_pitch() {
             let bitmap = crate::gdi32::GetCurrentObject(ctx, dc, 7);
             assert_eq!(crate::gdi32::GetObjectA(ctx, bitmap, 84, DS), 84);
             assert_eq!(rd(ctx, DS + 12), 64, "bmWidthBytes");
-            assert!(crate::gdi32::BitBlt(ctx, dc, 0, 0, 4, 8, null, 0, 0, BLACKNESS));
-            assert!(crate::gdi32::BitBlt(ctx, dc, 1, 1, 2, 2, null, 0, 0, WHITENESS));
+            assert!(crate::gdi32::BitBlt(
+                ctx, dc, 0, 0, 4, 8, null, 0, 0, BLACKNESS
+            ));
+            assert!(crate::gdi32::BitBlt(
+                ctx, dc, 1, 1, 2, 2, null, 0, 0, WHITENESS
+            ));
             assert_eq!(IDirectDrawSurface7::ReleaseDC(ctx, s7, dc.to_raw()), DD::OK);
             for y in 0..4 {
                 for x in 0..4 {

@@ -55,7 +55,8 @@ pub fn set_mode(mode: Option<(u32, u32, u32)>) -> bool {
     let before = display_mode();
     *MODE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = mode.filter(|m| *m != registry_mode());
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        mode.filter(|m| *m != registry_mode());
     display_mode() != before
 }
 

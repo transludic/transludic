@@ -32,8 +32,16 @@ fn callback_runs_time_critical() {
             });
             run(&mut ctx, |t| t.id == id, 0);
             ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
-            assert_eq!(seen.get(), Some(THREAD_PRIORITY_TIME_CRITICAL), "timer.c:189");
-            assert_eq!(crate::kernel32::GetThreadPriority(&mut ctx, me), 0, "restored");
+            assert_eq!(
+                seen.get(),
+                Some(THREAD_PRIORITY_TIME_CRITICAL),
+                "timer.c:189"
+            );
+            assert_eq!(
+                crate::kernel32::GetThreadPriority(&mut ctx, me),
+                0,
+                "restored"
+            );
         },
     );
 }

@@ -24,7 +24,10 @@ fn fill_past_64k() {
     let mut big = vec![0u8; 65536 * 2 + 100];
     assert!(host::random_bytes(&mut big));
     for part in big.chunks(65536) {
-        assert!(part.iter().rev().take(64).any(|&x| x != 0), "a chunk left zero");
+        assert!(
+            part.iter().rev().take(64).any(|&x| x != 0),
+            "a chunk left zero"
+        );
     }
     assert!(host::random_bytes(&mut []));
 }

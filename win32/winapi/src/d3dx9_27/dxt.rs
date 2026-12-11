@@ -706,7 +706,7 @@ pub(super) fn encode(kind: u32, block: &Block) -> Vec<u8> {
             out.extend_from_slice(&compress_color_block(&b));
             out
         }
-    // provenance-end
+        // provenance-end
         _ => {
             let mut out = compress_alpha_block(block.map(|p| p[3])).to_vec();
             let opaque = block.map(|p| [p[0], p[1], p[2], 255]);
