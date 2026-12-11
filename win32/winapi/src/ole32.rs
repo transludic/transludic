@@ -270,12 +270,12 @@ pub fn ReleaseStgMedium(ctx: &mut Context, pmedium: u32) {
         );
         return;
     };
-    let word = |i: usize| {
-        m.get(i..i + 4)
+    let word = |at: std::ops::Range<usize>| {
+        m.get(at)
             .and_then(|b| <[u8; 4]>::try_from(b).ok())
             .map_or(0, u32::from_le_bytes)
     };
-    let (tymed, handle, unk) = (word(0), word(4), word(8));
+    let (tymed, handle, unk) = (word(0..4), word(4..8), word(8..12));
     let mine = unk == 0 && handle != 0;
     match tymed {
         TYMED_HGLOBAL if mine => {
