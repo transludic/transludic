@@ -955,8 +955,8 @@ pub(crate) fn commit_3d() {
     state.update_all_3d();
 }
 
-/// Report the buffer capabilities asked for that the mixer doesn't have: effects (SetFX refuses
-/// them). Notifications at positions (DSBCAPS_CTRLPOSITIONNOTIFY) are the mixer's own, as is 3D
+/// Report the buffer capabilities asked for that the mixer doesn't have: effects (SetFX takes
+/// them, but the mixer doesn't run them yet). Notifications at positions (DSBCAPS_CTRLPOSITIONNOTIFY) are the mixer's own, as is 3D
 /// (CTRL3D, MUTE3DATMAXDISTANCE): dsound8.rs's DS3D and `update_3d` (issue 0938: notifications
 /// were still listed as ignored).
 fn report_faked_caps(flags: DSBCAPS_FLAGS) {
@@ -2424,6 +2424,10 @@ pub mod IDirectSoundBuffer {
             }
         }
         destroy(ctx, &mut state, this);
+        drop(state);
+        // The buffer's effects go with it (Wine: buffer.c secondarybuffer_destroy releases each
+        // filter's IMediaObject), outside the lock: their Release is the program's code.
+        crate::dsound8::release_fx(ctx, this);
         0
     }
 
@@ -2480,6 +2484,8 @@ pub mod IDirectSoundBuffer {
             && !crate::dsound8::IDirectSoundNotify::holds(this)
         {
             destroy(ctx, &mut state, this);
+            drop(state);
+            crate::dsound8::release_fx(ctx, this);
         }
     }
 
@@ -2571,22 +2577,7 @@ pub mod IDirectSoundBuffer {
             return DSERR_INVALIDPARAM;
         };
         let primary = buffer.primary;
-        let bytes = if buffer.raw_format.is_empty() {
-            let format = buffer.format;
-            let block_align = format.frame_bytes() as u16;
-            let wfx = WAVEFORMATEX {
-                wFormatTag: WAVE_FORMAT_PCM,
-                nChannels: format.channels as u16,
-                nSamplesPerSec: format.rate,
-                nAvgBytesPerSec: format.rate.saturating_mul(u32::from(block_align)),
-                nBlockAlign: block_align,
-                wBitsPerSample: format.bits as u16,
-                cbSize: 0,
-            };
-            zerocopy::IntoBytes::as_bytes(&wfx).to_vec()
-        } else {
-            buffer.raw_format.clone()
-        };
+        let bytes = format_bytes(buffer);
         drop(state);
 
         let size = bytes.len() as u32;
@@ -2915,7 +2906,7 @@ pub mod IDirectSoundBuffer {
     // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Play
     #[win32_derive::dllexport]
     pub fn Play(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         this: u32,
         _dwReserved1: u32,
         _dwPriority: u32,
@@ -2967,6 +2958,10 @@ pub mod IDirectSoundBuffer {
         if buffer.cursor >= buffer.frame_count() {
             buffer.cursor = 0.0;
         }
+        drop(state);
+        // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Play: IMediaObject::Discontinuity(0)
+        // on each effect, every Play (dsound8.c test_effects counts one per Play).
+        crate::dsound8::fx_discontinuity(ctx, this);
         DS_OK
     }
 
@@ -3834,6 +3829,10 @@ mod dsound_lock_regions_tests;
 mod dsound_getformat_tests;
 
 #[cfg(test)]
+#[path = "dsound_setfx_tests.rs"]
+mod dsound_setfx_tests;
+
+#[cfg(test)]
 #[path = "dsound_waitpump_tests.rs"]
 mod dsound_waitpump_tests;
 
@@ -3888,6 +3887,33 @@ fn copy_format(mem: &Memory, addr: u32, fmt: &WAVEFORMATEX) -> Vec<u8> {
         }
     }
     v
+}
+
+/// The buffer's format as GetFormat reports it: the copy CreateSoundBuffer/SetFormat kept, or
+/// one made from the format it plays at (sizeof(WAVEFORMATEX) + cbSize bytes).
+// Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetFormat (the buffer's pwfx)
+fn format_bytes(buffer: &Buffer) -> Vec<u8> {
+    if !buffer.raw_format.is_empty() {
+        return buffer.raw_format.clone();
+    }
+    let format = buffer.format;
+    let block_align = format.frame_bytes() as u16;
+    let wfx = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM,
+        nChannels: format.channels as u16,
+        nSamplesPerSec: format.rate,
+        nAvgBytesPerSec: format.rate.saturating_mul(u32::from(block_align)),
+        nBlockAlign: block_align,
+        wBitsPerSample: format.bits as u16,
+        cbSize: 0,
+    };
+    zerocopy::IntoBytes::as_bytes(&wfx).to_vec()
+}
+
+/// `buffer`'s format bytes (format_bytes); an unknown buffer: None. SetFX hands them to each
+/// effect as its media type.
+pub(crate) fn buffer_format(buffer: u32) -> Option<Vec<u8>> {
+    lock().buffers.get(&buffer).map(format_bytes)
 }
 
 /// Whether the buffer is playing (an unknown one: no).

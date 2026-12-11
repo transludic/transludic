@@ -37,7 +37,6 @@ use crate::{
 pub(crate) const DLL: &str = "dsound8";
 
 const S_OK: u32 = 0;
-const E_NOTIMPL: u32 = 0x8000_4001;
 const E_NOINTERFACE: u32 = 0x8000_4002;
 
 /// The vtable of `iface` (built on first use through its `new`).
@@ -642,17 +641,24 @@ pub mod IDirectSoundBuffer8 {
 
     /// HRESULT (DWORD dwEffectsCount; LPDSEFFECTDESC pDSFXDesc; LPDWORD pdwResultCodes)
     ///
-    /// The mixer has no DMO effects. Removing every effect (no count, no descriptions, no result
-    /// codes) is DS_OK on a DSBCAPS_CTRLFX buffer that isn't playing: there are none to remove.
-    /// Asking for effects is refused, each result code DSFXR_UNKNOWN (faked: DirectSound applies
-    /// them). A count without descriptions, or descriptions or codes without a count, is
-    /// E_INVALIDARG; a buffer made without DSBCAPS_CTRLFX DSERR_CONTROLUNAVAIL; a playing or
-    /// locked one DSERR_INVALIDCALL. Issue 0935: it answered S_OK for everything, the result codes
-    /// unwritten.
+    /// Each effect is the DMO CoCreateInstance makes of its class (one the program registered
+    /// with CoRegisterClassObject, or an in-process server), told the buffer's format as both
+    /// its input and output type. All made: DS_OK, each code DSFXR_LOCSOFTWARE, and they replace
+    /// the buffer's effects (issue 1252). One failing: its HRESULT (the first), its code
+    /// DSFXR_UNKNOWN, those made DSFXR_PRESENT, and the buffer is left with no effects.
+    /// Removing every effect (no count, no descriptions, no result codes) is DS_OK. A count
+    /// without descriptions, or descriptions or codes without a count, is E_INVALIDARG; a buffer
+    /// made without DSBCAPS_CTRLFX DSERR_CONTROLUNAVAIL; a playing or locked one
+    /// DSERR_INVALIDCALL, the codes left as they were. The mixer doesn't run the effects yet
+    /// (faked).
     // Microsoft: IDirectSoundBuffer8::SetFX ("To remove all effects, set dwEffectsCount to 0 and
     // pDSFXDesc and pdwResultCodes to NULL"; DSERR_INVALIDCALL while playing or locked;
     // DSERR_CONTROLUNAVAIL without DSBCAPS_CTRLFX). Wine: dlls/dsound/buffer.c
-    // IDirectSoundBufferImpl_SetFX agrees on the codes.
+    // IDirectSoundBufferImpl_SetFX: CoCreateInstance(guidDSFXClass, CLSCTX_INPROC_SERVER,
+    // IID_IMediaObject), SetInputType then SetOutputType with the buffer's format. Where Wine's
+    // test_effects marks Windows todo_wine, Windows is followed: codes untouched on
+    // DSERR_INVALIDCALL (dsound8.c:1643, 1652), DSFXR_UNKNOWN for a rejected type (1836), and a
+    // failed SetFX leaves no effects (1708).
     // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFX
     #[win32_derive::dllexport]
     pub fn SetFX(
@@ -662,7 +668,6 @@ pub mod IDirectSoundBuffer8 {
         pDSFXDesc: u32,
         pdwResultCodes: u32,
     ) -> u32 {
-        const DSFXR_UNKNOWN: u32 = 5;
         const E_INVALIDARG: u32 = 0x8007_0057;
         const DSERR_CONTROLUNAVAIL: u32 = 0x8878_001e;
         const DSERR_INVALIDCALL: u32 = 0x8878_0032;
@@ -683,25 +688,10 @@ pub mod IDirectSoundBuffer8 {
             return DSERR_INVALIDCALL;
         }
         if remove_all {
+            release_fx(ctx, this);
             return S_OK;
         }
-        if pdwResultCodes != 0 {
-            for i in 0..dwEffectsCount.min(4096) {
-                let at = pdwResultCodes.wrapping_add(i.wrapping_mul(4));
-                if crate::Ptr::<u32>::new(at)
-                    .write(&mut ctx.memory, DSFXR_UNKNOWN)
-                    .is_none()
-                {
-                    crate::guest::bad_pointer("IDirectSoundBuffer8::SetFX", at);
-                    return E_INVALIDARG;
-                }
-            }
-        }
-        crate::faked::faked!(
-            "dsound",
-            "IDirectSoundBuffer8::SetFX: no DMO effects: DSERR_CONTROLUNAVAIL"
-        );
-        DSERR_CONTROLUNAVAIL
+        super::set_fx(ctx, this, dwEffectsCount, pDSFXDesc, pdwResultCodes)
     }
 
     /// HRESULT (DWORD dwFlags; DWORD dwEffectsCount; LPDWORD pdwResultCodes)
@@ -718,18 +708,276 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (REFGUID rguidObject; DWORD dwIndex; REFGUID rguidInterface; LPVOID *ppObject)
+    ///
+    /// The dwIndex'th of the buffer's effects of class rguidObject (GUID_All_Objects: any), as
+    /// rguidInterface (its QueryInterface). No out-pointer: E_INVALIDARG; no such effect:
+    /// DSERR_OBJECTNOTFOUND, *ppObject untouched.
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetObjectInPath; dsound8.c test_effects
+    // 1669-1700.
+    // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_GetObjectInPath
     #[win32_derive::dllexport]
     pub fn GetObjectInPath(
-        _ctx: &mut Context,
-        _this: u32,
-        _rguidObject: u32,
-        _dwIndex: u32,
-        _rguidInterface: u32,
-        _ppObject: u32,
+        ctx: &mut Context,
+        this: u32,
+        rguidObject: u32,
+        dwIndex: u32,
+        rguidInterface: u32,
+        ppObject: u32,
     ) -> u32 {
+        const E_INVALIDARG: u32 = 0x8007_0057;
         note("IDirectSoundBuffer8::GetObjectInPath");
-        E_NOTIMPL
+        if ppObject == 0 {
+            return E_INVALIDARG;
+        }
+        let Some(clsid) = super::read_guid(ctx, rguidObject) else {
+            crate::guest::bad_pointer("IDirectSoundBuffer8::GetObjectInPath", rguidObject);
+            return E_INVALIDARG;
+        };
+        let obj = {
+            let fx = super::FX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            super::filters_of(&fx, this).and_then(|filters| {
+                filters
+                    .iter()
+                    .filter(|f| clsid == super::GUID_ALL_OBJECTS || f.clsid == clsid)
+                    .nth(dwIndex as usize)
+                    .map(|f| f.obj)
+            })
+        };
+        match obj {
+            Some(obj) => super::call_method(ctx, obj, 0, &[rguidInterface, ppObject])
+                .unwrap_or(super::E_UNEXPECTED),
+            None => super::DSERR_OBJECTNOTFOUND,
+        }
     }
+}
+
+const E_UNEXPECTED: u32 = 0x8000_ffff;
+const DSERR_OBJECTNOTFOUND: u32 = 0x8878_1161;
+/// GUID_All_Objects {aa114de5-c262-4169-a1c8-23d698cc73b5} (dsound.h).
+const GUID_ALL_OBJECTS: [u8; 16] = [
+    0xe5, 0x4d, 0x11, 0xaa, 0x62, 0xc2, 0x69, 0x41, 0xa1, 0xc8, 0x23, 0xd6, 0x98, 0xcc, 0x73, 0xb5,
+];
+/// IID_IMediaObject {d8ad0f58-5494-4102-97c5-ec798e59bcf4} (mediaobj.h).
+const IID_IMEDIAOBJECT: [u8; 16] = [
+    0x58, 0x0f, 0xad, 0xd8, 0x94, 0x54, 0x02, 0x41, 0x97, 0xc5, 0xec, 0x79, 0x8e, 0x59, 0xbc, 0xf4,
+];
+/// MEDIATYPE_Audio, KSDATAFORMAT_TYPE_AUDIO {73647561-0000-0010-8000-00aa00389b71}.
+const MEDIATYPE_AUDIO: [u8; 16] = [
+    0x61, 0x75, 0x64, 0x73, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+];
+/// MEDIASUBTYPE_PCM, KSDATAFORMAT_SUBTYPE_PCM {00000001-0000-0010-8000-00aa00389b71}.
+const MEDIASUBTYPE_PCM: [u8; 16] = [
+    1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+];
+/// FORMAT_WaveFormatEx {05589f81-c356-11ce-bf01-00aa0055595a} (uuids.h).
+const FORMAT_WAVEFORMATEX: [u8; 16] = [
+    0x81, 0x9f, 0x58, 0x05, 0x56, 0xc3, 0xce, 0x11, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a,
+];
+/// sizeof(DSEFFECTDESC): dwSize, dwFlags, guidDSFXClass (at 8), dwReserved1, dwReserved2.
+const DSEFFECTDESC_SIZE: u32 = 32;
+/// IMediaObject's vtable slots (mediaobj.h): SetInputType, SetOutputType, Discontinuity.
+const SLOT_SET_INPUT_TYPE: u32 = 8;
+const SLOT_SET_OUTPUT_TYPE: u32 = 9;
+const SLOT_DISCONTINUITY: u32 = 17;
+/// Codes SetFX reports per effect (dsound.h DSFXR_*).
+const DSFXR_PRESENT: u32 = 0;
+const DSFXR_LOCSOFTWARE: u32 = 2;
+const DSFXR_UNKNOWN: u32 = 5;
+/// More effects than any chain needs: E_OUTOFMEMORY, as Wine's malloc of the filter array
+/// failing would answer (a guest count is otherwise unbounded).
+const MAX_EFFECTS: u32 = 4096;
+
+/// One of a buffer's effects: its class and the DMO (an IMediaObject the buffer holds a
+/// reference to).
+struct Filter {
+    clsid: [u8; 16],
+    obj: u32,
+}
+
+/// Each buffer's effects, in SetFX's order (Wine: the buffer's filters array).
+static FX: Mutex<Vec<(u32, Vec<Filter>)>> = Mutex::new(Vec::new());
+
+/// `buffer`'s effects in FX's list.
+fn filters_of(fx: &[(u32, Vec<Filter>)], buffer: u32) -> Option<&[Filter]> {
+    fx.iter()
+        .find(|(b, _)| *b == buffer)
+        .map(|(_, f)| f.as_slice())
+}
+
+/// The 16 bytes of a guest GUID; None when unreadable (or in the null page).
+fn read_guid(ctx: &Context, addr: u32) -> Option<[u8; 16]> {
+    crate::Ptr::<[u8; 16]>::new(addr).read(&ctx.memory)
+}
+
+/// Call method `slot` of the guest COM object `obj` with `args` after `this`; None if its vtable
+/// entry isn't code.
+fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
+    let vtable = crate::Ptr::<u32>::new(obj).read(&ctx.memory)?;
+    let method =
+        crate::Ptr::<u32>::new(vtable.wrapping_add(slot.wrapping_mul(4))).read(&ctx.memory)?;
+    let f = ctx.try_indirect32(method)?;
+    let all: Vec<u32> = std::iter::once(obj).chain(args.iter().copied()).collect();
+    Some(ctx.call_guest(f, &all))
+}
+
+/// Take `buffer`'s effects out of FX.
+fn take_fx(buffer: u32) -> Vec<Filter> {
+    let mut fx = FX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match fx.iter().position(|(b, _)| *b == buffer) {
+        Some(i) => fx.swap_remove(i).1,
+        None => Vec::new(),
+    }
+}
+
+/// Release `buffer`'s effects (SetFX removing them, or the buffer going). Called without
+/// dsound's lock: Release is the program's code.
+// Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFX (dwEffectsCount 0) and
+// secondarybuffer_destroy: IMediaObject_Release of each filter.
+pub(crate) fn release_fx(ctx: &mut Context, buffer: u32) {
+    for f in take_fx(buffer) {
+        call_method(ctx, f.obj, 2, &[]);
+    }
+}
+
+/// Play: IMediaObject::Discontinuity(0) on each of `buffer`'s effects.
+// Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Play
+pub(crate) fn fx_discontinuity(ctx: &mut Context, buffer: u32) {
+    let objs: Vec<u32> = {
+        let fx = FX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        filters_of(&fx, buffer)
+            .map(|f| f.iter().map(|f| f.obj).collect())
+            .unwrap_or_default()
+    };
+    for obj in objs {
+        call_method(ctx, obj, SLOT_DISCONTINUITY, &[0]);
+    }
+}
+
+/// SetFX's work once its arguments are checked (`count` > 0, `descs` non-NULL): see
+/// IDirectSoundBuffer8::SetFX.
+// provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFX
+fn set_fx(ctx: &mut Context, this: u32, count: u32, descs: u32, codes: u32) -> u32 {
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    const E_OUTOFMEMORY: u32 = 0x8007_000e;
+    const CLSCTX_INPROC_SERVER: u32 = 1;
+    /// sizeof(DMO_MEDIA_TYPE) on x86 (mediaobj.h).
+    const DMT_SIZE: u32 = 72;
+    if count > MAX_EFFECTS {
+        return E_OUTOFMEMORY;
+    }
+    let Some(format) = dsound::buffer_format(this) else {
+        return E_INVALIDARG;
+    };
+    // Guest scratch: IID_IMediaObject at 0, CoCreateInstance's out-pointer at 16, the
+    // DMO_MEDIA_TYPE at 24, the format after it.
+    let format_len = format.len() as u32;
+    let Some(scratch) = crate::kernel32::lock().process_heap.try_alloc(
+        &mut ctx.memory,
+        DMT_SIZE.saturating_add(24).saturating_add(format_len),
+    ) else {
+        return E_OUTOFMEMORY;
+    };
+    let (iid, out, dmt) = (scratch, scratch.wrapping_add(16), scratch.wrapping_add(24));
+    let pb_format = dmt.wrapping_add(DMT_SIZE);
+    // nBlockAlign is at offset 12 of the WAVEFORMATEX.
+    let block_align = format
+        .get(12..14)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map_or(0, |b| u32::from(u16::from_le_bytes(b)));
+    ctx.memory.write(iid, IID_IMEDIAOBJECT);
+    ctx.memory.write(dmt, MEDIATYPE_AUDIO);
+    ctx.memory.write(dmt.wrapping_add(16), MEDIASUBTYPE_PCM);
+    ctx.memory.write::<u32>(dmt.wrapping_add(32), 1); // bFixedSizeSamples
+    ctx.memory.write::<u32>(dmt.wrapping_add(36), 0); // bTemporalCompression
+    ctx.memory.write::<u32>(dmt.wrapping_add(40), block_align); // lSampleSize
+    ctx.memory.write(dmt.wrapping_add(44), FORMAT_WAVEFORMATEX);
+    ctx.memory.write::<u32>(dmt.wrapping_add(60), 0); // pUnk
+    ctx.memory.write::<u32>(dmt.wrapping_add(64), format_len); // cbFormat
+    ctx.memory.write::<u32>(dmt.wrapping_add(68), pb_format);
+    if let Some(dst) = crate::guest::bytes_mut(&mut ctx.memory, pb_format, format.len()) {
+        dst.copy_from_slice(&format);
+    }
+
+    let mut hr = S_OK;
+    let mut made: Vec<Filter> = Vec::new();
+    let mut results: Vec<u32> = Vec::new();
+    for i in 0..count {
+        let rclsid = descs
+            .wrapping_add(i.wrapping_mul(DSEFFECTDESC_SIZE))
+            .wrapping_add(8);
+        let Some(clsid) = read_guid(ctx, rclsid) else {
+            crate::guest::bad_pointer("IDirectSoundBuffer8::SetFX", rclsid);
+            if hr == S_OK {
+                hr = E_INVALIDARG;
+            }
+            results.push(DSFXR_UNKNOWN);
+            continue;
+        };
+        ctx.memory.write::<u32>(out, 0);
+        let mut hr2 =
+            crate::ole32::CoCreateInstance(ctx, rclsid, 0, CLSCTX_INPROC_SERVER, iid, out);
+        let obj = ctx.memory.read::<u32>(out);
+        if hr2 & 0x8000_0000 == 0 && obj != 0 {
+            hr2 = call_method(ctx, obj, SLOT_SET_INPUT_TYPE, &[0, dmt, 0]).unwrap_or(E_UNEXPECTED);
+            if hr2 & 0x8000_0000 == 0 {
+                hr2 = call_method(ctx, obj, SLOT_SET_OUTPUT_TYPE, &[0, dmt, 0])
+                    .unwrap_or(E_UNEXPECTED);
+            }
+            if hr2 & 0x8000_0000 != 0 {
+                call_method(ctx, obj, 2, &[]);
+            }
+        } else if hr2 & 0x8000_0000 == 0 {
+            hr2 = E_UNEXPECTED;
+        }
+        if hr2 & 0x8000_0000 != 0 {
+            if hr == S_OK {
+                hr = hr2;
+            }
+            results.push(DSFXR_UNKNOWN);
+        } else {
+            made.push(Filter { clsid, obj });
+            results.push(DSFXR_LOCSOFTWARE);
+        }
+    }
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, scratch);
+
+    // The old effects go either way: a failed SetFX leaves none (dsound8.c:1708, Windows).
+    release_fx(ctx, this);
+    if hr != S_OK {
+        for f in made {
+            call_method(ctx, f.obj, 2, &[]);
+        }
+        for r in &mut results {
+            if *r == DSFXR_LOCSOFTWARE {
+                *r = DSFXR_PRESENT;
+            }
+        }
+    } else {
+        crate::faked::faked!(
+            "dsound",
+            "IDirectSoundBuffer8::SetFX: effects accepted but the mixer doesn't run them"
+        );
+        FX.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((this, made));
+    }
+    if codes != 0 {
+        for (i, r) in results.iter().enumerate() {
+            let at = codes.wrapping_add((i as u32).wrapping_mul(4));
+            if crate::Ptr::<u32>::new(at)
+                .write(&mut ctx.memory, *r)
+                .is_none()
+            {
+                crate::guest::bad_pointer("IDirectSoundBuffer8::SetFX", at);
+                break;
+            }
+        }
+    }
+    hr
 }
 
 /// IDirectSound3DBuffer: 21 methods. Each object stands for the buffer it was asked of
