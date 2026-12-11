@@ -82,7 +82,7 @@ pub fn HeapAlloc(ctx: &mut Context, hHeap: HANDLE, dwFlags: HEAP_FLAGS, dwBytes:
 
 #[win32_derive::dllexport]
 pub fn HeapCreate(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     _flOptions: u32, /* HEAP_FLAGS */
     dwInitialSize: u32,
     _dwMaximumSize: u32,
@@ -90,9 +90,21 @@ pub fn HeapCreate(
     // Currently none of the flags will affect behavior, but we might need to revisit this
     // with exceptions or threads support...
     // The heap grows as needed (heap.rs), so its first segment needn't be large.
-    let size = dwInitialSize.max(1 << 20);
-    let heap = Heap::create("HeapCreate", size, 4 << 20);
-    let addr = heap.addr;
+    // Wine: dlls/ntdll/heap.c RtlCreateHeap reserves the heap's first subheap with
+    // NtAllocateVirtualMemory, so a heap (its handle) starts on a 64 KiB boundary (kernel32
+    // tests heap.c 211-216: "wrong heap alignment"); kernelbase HeapCreate: a failure is NULL
+    // with ERROR_NOT_ENOUGH_MEMORY (reserve_aligned's).
+    let size = runtime::round_to_page(dwInitialSize.max(1 << 20));
+    let addr = super::misc::reserve_aligned(
+        &mut ctx.memory,
+        &mut kernel32::mappings(),
+        size,
+        "HeapCreate",
+    );
+    if addr == 0 {
+        return 0;
+    }
+    let heap = Heap::at("HeapCreate", addr, size, 4 << 20);
     kernel32::lock().heaps.insert(addr, heap);
     addr
 }
@@ -352,6 +364,12 @@ pub(crate) fn moveable_alloc(p: u32) {
 /// Forget every moveable block (a new process state: init_state).
 pub(crate) fn moveable_reset() {
     moveable().clear();
+}
+
+/// `p` is a live moveable block's handle (GlobalFree forgets it): how ole32's HGLOBAL streams
+/// see a handle the caller freed under them (Wine: GlobalLock of it is NULL).
+pub(crate) fn is_moveable(p: u32) -> bool {
+    moveable().contains_key(&p)
 }
 
 /// `p` was freed (or reused for a fixed block): no longer a moveable block.

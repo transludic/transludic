@@ -389,6 +389,11 @@ pub fn CoCreateInstance(
                 return hr;
             }
         },
+        // DirectSound's standard effects (dsdmo.rs), the DMOs IDirectSoundBuffer8::SetFX makes.
+        // Wine: dlls/dsdmo/tests/dsdmo.c makes each through CoCreateInstance (in-process servers).
+        _ if crate::dsdmo::is_class(ctx, rclsid) => {
+            return crate::dsdmo::create_instance(ctx, rclsid, pUnkOuter, riid, ppv);
+        }
         // Wine: dlls/dxdiagn/dxdiag_main.c DXDiagCF_CreateInstance -> DXDiag_CreateDXDiagProvider
         CLSID_DXDIAGPROVIDER => match crate::dxdiagn::create(ctx, riid) {
             Ok(obj) => obj,
@@ -748,7 +753,7 @@ const IID_IRUNNABLEOBJECT: [u8; 16] = [0x26, 0x01, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0,
 /// Call method `slot` of the guest COM object `obj` (stdcall, `obj` first); None when its
 /// vtable or the method can't be read, or the method isn't code (where Windows and Wine fault
 /// in the call: faked).
-fn guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
+pub(crate) fn guest_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
     let r = try_guest_method(ctx, obj, slot, args);
     if r.is_none() {
         crate::faked::faked!(
@@ -963,6 +968,8 @@ pub fn PropVariantClear(ctx: &mut Context, pvar: u32) -> u32 {
 
 /// StringFromGUID2: "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" as UTF-16; its length with the NUL
 /// (39), or 0 if `cchMax` is too small.
+// Wine: dlls/combase/combase.c StringFromGUID2 (uppercase hex; cmax < CHARS_IN_GUID: 0, nothing
+// written)
 #[win32_derive::dllexport]
 pub fn StringFromGUID2(ctx: &mut Context, rguid: u32, lpsz: u32, cchMax: i32) -> i32 {
     let g: [u8; 16] = ctx.memory.read(rguid);
@@ -980,6 +987,132 @@ pub fn StringFromGUID2(ctx: &mut Context, rguid: u32, lpsz: u32, cchMax: i32) ->
         ctx.memory.write::<u16>(lpsz + 2 * i as u32, c);
     }
     s.len() as i32 + 1
+}
+
+// Wine: dlls/combase/hglobalstream.c CreateStreamOnHGlobal (the stream: ole32_stg.rs)
+#[win32_derive::dllexport]
+pub fn CreateStreamOnHGlobal(
+    ctx: &mut Context,
+    hGlobal: u32,
+    fDeleteOnRelease: bool,
+    ppstm: u32,
+) -> u32 {
+    let hr = crate::ole32_stg::create_stream_on_hglobal(ctx, hGlobal, fDeleteOnRelease, ppstm);
+    if hr == crate::com::REGDB_E_CLASSNOTREG {
+        // A layout without "dynamic ole32_stg" can't make the object (Wine would).
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "CreateStreamOnHGlobal: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
+        );
+    }
+    hr
+}
+
+// Wine: dlls/combase/hglobalstream.c GetHGlobalFromStream (not an HGLOBAL stream, or NULL
+// arguments: E_INVALIDARG, *phglobal = 0 when it can be written)
+#[win32_derive::dllexport]
+pub fn GetHGlobalFromStream(ctx: &mut Context, pstm: u32, phglobal: u32) -> u32 {
+    let r = crate::ole32_stg::get_hglobal_from_stream(ctx, pstm, phglobal);
+    if phglobal != 0 {
+        crate::guest::write_user(&mut ctx.memory, phglobal, &r.unwrap_or(0).to_le_bytes());
+    }
+    r.err().unwrap_or(0)
+}
+
+// Wine: dlls/coml2/memlockbytes.c CreateILockBytesOnHGlobal (the object: ole32_stg.rs)
+#[win32_derive::dllexport]
+pub fn CreateILockBytesOnHGlobal(
+    ctx: &mut Context,
+    hGlobal: u32,
+    fDeleteOnRelease: bool,
+    pplkbyt: u32,
+) -> u32 {
+    let hr =
+        crate::ole32_stg::create_ilockbytes_on_hglobal(ctx, hGlobal, fDeleteOnRelease, pplkbyt);
+    if hr == crate::com::REGDB_E_CLASSNOTREG {
+        // A layout without "dynamic ole32_stg" can't make the object (Wine would).
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "CreateILockBytesOnHGlobal: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
+        );
+    }
+    hr
+}
+
+// Wine: dlls/coml2/memlockbytes.c GetHGlobalFromILockBytes: ours, its HGLOBAL (0: E_INVALIDARG);
+// another ILockBytes, a new GMEM_MOVEABLE | GMEM_SHARE HGLOBAL of its Stat size filled by ReadAt.
+#[win32_derive::dllexport]
+pub fn GetHGlobalFromILockBytes(ctx: &mut Context, plkbyt: u32, phglobal: u32) -> u32 {
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    if phglobal == 0 {
+        return E_INVALIDARG;
+    }
+    crate::guest::write_user(&mut ctx.memory, phglobal, &0u32.to_le_bytes());
+    if let Some(h) = crate::ole32_stg::hglobal_of_lockbytes(plkbyt) {
+        crate::guest::write_user(&mut ctx.memory, phglobal, &h.to_le_bytes());
+        return if h == 0 { E_INVALIDARG } else { 0 };
+    }
+    // ILockBytes::Stat (slot 9, STATFLAG_NONAME) then ReadAt (slot 3) of the whole.
+    let st = crate::kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, 72 + 4);
+    let hr = guest_method(ctx, plkbyt, 9, &[st, 1]).unwrap_or(0x8000_4005);
+    let size = ctx.memory.read::<u32>(st.wrapping_add(8));
+    let mut out = hr;
+    if hr == 0 {
+        let h = crate::kernel32::GlobalAlloc(ctx, crate::kernel32::GMEM::MOVEABLE, size);
+        if h == 0 {
+            out = E_INVALIDARG;
+        } else {
+            crate::guest::write_user(&mut ctx.memory, phglobal, &h.to_le_bytes());
+            let p = crate::kernel32::GlobalLock(ctx, h);
+            out = guest_method(ctx, plkbyt, 3, &[0, 0, p, size, st.wrapping_add(72)])
+                .unwrap_or(0x8000_4005);
+            crate::kernel32::GlobalUnlock(ctx, h);
+        }
+    }
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, st);
+    out
+}
+
+// Wine: dlls/coml2/storage32.c WriteClassStm (NULL arguments E_INVALIDARG; IStream::Write of the
+// 16 bytes)
+#[win32_derive::dllexport]
+pub fn WriteClassStm(ctx: &mut Context, pStm: u32, rclsid: u32) -> u32 {
+    if pStm == 0 || rclsid == 0 {
+        return 0x8007_0057;
+    }
+    crate::ole32_stg::stream_write(ctx, pStm, rclsid, 16, 0)
+}
+
+// Wine: dlls/coml2/storage32.c ReadClassStm (NULL arguments E_INVALIDARG; *pclsid = CLSID_NULL,
+// then IStream::Read; a failure is its error, a short read STG_E_READFAULT)
+#[win32_derive::dllexport]
+pub fn ReadClassStm(ctx: &mut Context, pStm: u32, pclsid: u32) -> u32 {
+    if pStm == 0 || pclsid == 0 {
+        return 0x8007_0057;
+    }
+    crate::guest::write_user(&mut ctx.memory, pclsid, &[0; 16]);
+    let pn = crate::kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, 4);
+    ctx.memory.write::<u32>(pn, 0);
+    let hr = crate::ole32_stg::stream_read(ctx, pStm, pclsid, 16, pn);
+    let n = ctx.memory.read::<u32>(pn);
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, pn);
+    if hr & 0x8000_0000 != 0 {
+        hr
+    } else if n != 16 {
+        0x8003_001e // STG_E_READFAULT
+    } else {
+        0
+    }
 }
 
 /// CoSetProxyBlanket: no proxies are handed out (CoCreateInstance makes local objects only).

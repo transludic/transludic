@@ -346,7 +346,7 @@ pub fn glPixelTransferf(_ctx: &mut Context, pname: u32, param: f32) {
     if TRANSFER.get(i).is_some_and(|&(_, init)| v != init) {
         crate::faked::faked!(
             "opengl32",
-            "glPixelTransfer: scale, bias, index shift/offset and pixel maps kept for glGet, not applied to pixel transfers"
+            "glPixelTransfer: scale, bias and maps kept for glGet, not applied to pixel transfers (index shift/offset and the I_TO_RGBA maps apply only to colour-index textures)"
         );
     }
 }
@@ -458,6 +458,48 @@ fn pixel_map(map: u32, values: Vec<f32>) {
             .get_mut(map.wrapping_sub(GL_PIXEL_MAP_I_TO_I) as usize)
             .map(|m| *m = v)
     });
+}
+
+/// Colour indices as RGBA8 pixels (GL 1.1 spec 3.6.3): each index is shifted by
+/// GL_INDEX_SHIFT bits (left if positive) and GL_INDEX_OFFSET added ("Arithmetic on Indices"),
+/// then converted by the GL_PIXEL_MAP_I_TO_R, _G, _B and _A maps, the index ANDed with each
+/// map's size - 1 ("Index Lookup", which an RGBA destination always does, GL_MAP_COLOR or not).
+/// Mesa: main/pixeltransfer.c _mesa_shift_and_offset_ci and _mesa_map_ci_to_rgba.
+pub fn index_rgba(indexes: &[u32]) -> Vec<u8> {
+    with(|l| {
+        let transfer = |pname: u32| {
+            TRANSFER
+                .iter()
+                .position(|&(n, _)| n == pname)
+                .and_then(|i| l.transfer.get(i))
+                .copied()
+                .unwrap_or(0.)
+        };
+        // Both are integers (glPixelTransfer rounds them).
+        let (shift, offset) = (transfer(0x0d12) as i32, transfer(0x0d13) as i32);
+        let maps: Vec<&[f32]> = (0x0c72..=0x0c75u32)
+            .map(|m| {
+                l.pixel_maps
+                    .get(m.wrapping_sub(GL_PIXEL_MAP_I_TO_I) as usize)
+                    .map_or(&[][..], |v| v.as_slice())
+            })
+            .collect();
+        let mut out = Vec::with_capacity(indexes.len().saturating_mul(4));
+        for &ci in indexes {
+            let ci = match shift {
+                s if s > 0 => ci.checked_shl(s.unsigned_abs()).unwrap_or(0),
+                s if s < 0 => ci.checked_shr(s.unsigned_abs()).unwrap_or(0),
+                _ => ci,
+            }
+            .wrapping_add(offset as u32);
+            for m in &maps {
+                let mask = (m.len() as u32).wrapping_sub(1);
+                let c = m.get((ci & mask) as usize).copied().unwrap_or(0.);
+                out.push((c.clamp(0., 1.) * 255.).round() as u8);
+            }
+        }
+        out
+    })
 }
 
 /// The pixel map's values read from the program, `size` entries of T as floats: unsigned

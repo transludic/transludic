@@ -288,3 +288,104 @@ pub fn unpack(
     }
     Some(out)
 }
+
+/// A GL_COLOR_INDEX rectangle's indices, one per pixel, row by row (GL 1.1 spec 3.6.3,
+/// "Unpacking"): integer types give their element's value (signed ones as two's complement,
+/// as Mesa's extract_uint_indexes casts them to GLuint), GL_FLOAT its value truncated, and
+/// GL_BITMAP one bit per pixel, the first pixel in each byte's most significant bit (the
+/// initial GL_UNPACK_LSB_FIRST, FALSE), rows of ceil(row length / 8) bytes padded to the
+/// alignment and GL_UNPACK_SKIP_PIXELS counted in bits. None for another type, or when the
+/// rectangle runs past `data`.
+/// Mesa: main/pack.c _mesa_unpack_color_index (extract_uint_indexes), main/image.c
+/// _mesa_image_address (the bitmap addressing).
+pub fn indexes(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    ty: u32,
+    align: u32,
+    s: &Store,
+) -> Option<Vec<u32>> {
+    let (w, h) = (width as usize, height as usize);
+    let mut out = Vec::with_capacity(w.checked_mul(h)?);
+    let row_len = if s.row_length > 0 {
+        s.row_length
+    } else {
+        width
+    } as usize;
+    let a = align.max(1) as usize;
+    if ty == BITMAP {
+        // a * ceil(row_len / (8a)) bytes per row.
+        let row = row_len.div_ceil(8).checked_next_multiple_of(a)?;
+        let skip = s.skip_pixels as usize;
+        for j in 0..h {
+            let start = (s.skip_rows as usize).checked_add(j)?.checked_mul(row)?;
+            for i in 0..w {
+                let bit = skip.checked_add(i)?;
+                let byte = *data.get(start.checked_add(bit >> 3)?)?;
+                out.push(u32::from(byte.wrapping_shl((bit & 7) as u32) >> 7));
+            }
+        }
+        return Some(out);
+    }
+    let size = plain(ty).filter(|_| ty != HALF_FLOAT)?;
+    let n = row_len.checked_mul(size)?;
+    // GL 1.1 3.6.3: rows are padded to the alignment unless an element is at least that big.
+    let row = if size >= a {
+        n
+    } else {
+        n.checked_next_multiple_of(a)?
+    };
+    for j in 0..h {
+        let start = (s.skip_rows as usize)
+            .checked_add(j)?
+            .checked_mul(row)?
+            .checked_add((s.skip_pixels as usize).checked_mul(size)?)?;
+        let line = data.get(start..start.checked_add(w.checked_mul(size)?)?)?;
+        let mut rest = line;
+        while let Some((g, tail)) = rest.split_at_checked(size) {
+            rest = tail;
+            let x = element(g, size, s.swap_bytes);
+            out.push(match ty {
+                e::BYTE => x as u8 as i8 as u32,
+                e::SHORT => x as u16 as i16 as u32,
+                // Saturating where C's cast is undefined (negative or past u32).
+                e::FLOAT => f32::from_bits(x) as u32,
+                _ => x,
+            });
+        }
+    }
+    Some(out)
+}
+
+/// The bytes `indexes` reads from its first byte, or None past usize or for a type it doesn't
+/// take.
+pub fn index_bytes(width: u32, height: u32, ty: u32, align: u32, s: &Store) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return Some(0);
+    }
+    let row_len = if s.row_length > 0 {
+        s.row_length
+    } else {
+        width
+    } as usize;
+    let a = align.max(1) as usize;
+    let last = (s.skip_rows as usize).checked_add((height as usize).saturating_sub(1))?;
+    if ty == BITMAP {
+        let row = row_len.div_ceil(8).checked_next_multiple_of(a)?;
+        let bits = (s.skip_pixels as usize).checked_add(width as usize)?;
+        return last.checked_mul(row)?.checked_add(bits.div_ceil(8));
+    }
+    let size = plain(ty).filter(|_| ty != HALF_FLOAT)?;
+    let n = row_len.checked_mul(size)?;
+    let row = if size >= a {
+        n
+    } else {
+        n.checked_next_multiple_of(a)?
+    };
+    last.checked_mul(row)?.checked_add(
+        (s.skip_pixels as usize)
+            .checked_add(width as usize)?
+            .checked_mul(size)?,
+    )
+}

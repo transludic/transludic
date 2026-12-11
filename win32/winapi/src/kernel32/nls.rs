@@ -26,6 +26,43 @@ pub const CP_MACCP: u32 = 2;
 pub const CP_THREAD_ACP: u32 = 3;
 pub const CP_UTF7: u32 = 65000;
 
+/// The header of the code page table a code page number names (Wine: dlls/kernelbase/locale.c
+/// get_codepage_table): CP_ACP and CP_THREAD_ACP are 1252, CP_OEMCP 437, CP_MACCP 10000.
+/// UnicodeDefaultChar is the table's UniDefaultChar: 0x3f in Wine's nls/c_437, c_850, c_1252
+/// and c_10000.nls headers, 0xfffd for UTF-7 and UTF-8 (utf7_cpinfo, utf8_cpinfo).
+struct CpTable {
+    code_page: u32,
+    max_char_size: u32,
+    unicode_default_char: u16,
+}
+
+fn cp_table(code_page: u32) -> Option<CpTable> {
+    let (code_page, max_char_size, unicode_default_char) = match code_page {
+        CP_UTF7 => (CP_UTF7, 5, 0xfffd),
+        CP_UTF8 => (CP_UTF8, 4, 0xfffd),
+        CP_ACP | CP_THREAD_ACP => (1252, 1, 0x3f),
+        CP_OEMCP => (437, 1, 0x3f),
+        CP_MACCP => (10000, 1, 0x3f),
+        437 | 850 | 1252 | 10000 => (code_page, 1, 0x3f),
+        _ => {
+            if code_page != 42 {
+                // Wine loads c_<cp>.nls for any code page it ships (the double-byte ones
+                // included, with lead bytes); winapi knows only these single-byte ones.
+                crate::faked::faked!(
+                    "kernel32",
+                    "GetCPInfo: a code page other than 437, 850, 1252, 10000, UTF-7, UTF-8 is reported as missing"
+                );
+            }
+            return None;
+        }
+    };
+    Some(CpTable {
+        code_page,
+        max_char_size,
+        unicode_default_char,
+    })
+}
+
 /// GetCPInfo. Wine: dlls/kernelbase/locale.c GetCPInfo and get_codepage_table: no CPINFO or a
 /// code page without a table (CP_SYMBOL, an unknown number) is ERROR_INVALID_PARAMETER;
 /// UTF-7 and UTF-8 have no table but answer MaxCharSize 5 and 4 (utf7_cpinfo, utf8_cpinfo);
@@ -34,23 +71,11 @@ pub const CP_UTF7: u32 = 65000;
 /// bytes.
 #[win32_derive::dllexport]
 pub fn GetCPInfo(ctx: &mut Context, CodePage: u32, lpCPInfo: Ptr<CPINFO>) -> bool {
-    let max = match CodePage {
-        CP_UTF7 => 5,
-        CP_UTF8 => 4,
-        CP_ACP | CP_OEMCP | CP_MACCP | CP_THREAD_ACP | 437 | 850 | 1252 | 10000 => 1,
-        _ => {
-            if CodePage != 42 {
-                // Wine loads c_<cp>.nls for any code page it ships (the double-byte ones
-                // included, with lead bytes); winapi knows only these single-byte ones.
-                crate::faked::faked!(
-                    "kernel32",
-                    "GetCPInfo: a code page other than 437, 850, 1252, 10000, UTF-7, UTF-8 is reported as missing"
-                );
-            }
-            super::set_last_error(ERROR_INVALID_PARAMETER);
-            return false;
-        }
+    let Some(table) = cp_table(CodePage) else {
+        super::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
     };
+    let max = table.max_char_size;
     if lpCPInfo.addr == 0 {
         super::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
@@ -69,6 +94,79 @@ pub fn GetCPInfo(ctx: &mut Context, CodePage: u32, lpCPInfo: Ptr<CPINFO>) -> boo
         bytes.get(..18).unwrap_or(bytes),
     ) {
         crate::guest::bad_pointer("GetCPInfo", lpCPInfo.addr);
+        return false;
+    }
+    true
+}
+
+/// The name GetCPInfoEx reports for a code page: Wine's dlls/kernelbase/locale.c codepage_names
+/// entries for the code pages cp_table knows.
+fn cp_name(code_page: u32) -> &'static str {
+    match code_page {
+        437 => "OEM United States",
+        850 => "OEM Multilingual Latin 1",
+        1252 => "ANSI Latin 1",
+        10000 => "Mac Roman",
+        CP_UTF7 => "65000 (UTF-7)",
+        CP_UTF8 => "65001 (UTF-8)",
+        _ => "",
+    }
+}
+
+/// CPINFOEX up to its CodePageName (24 bytes): GetCPInfo's fields, UnicodeDefaultChar at 18
+/// and CodePage at 20. None, with ERROR_INVALID_PARAMETER, for a NULL CPINFOEX or a code page
+/// cp_table doesn't know.
+fn cpinfoex_head(CodePage: u32, lpCPInfoEx: u32) -> Option<(Vec<u8>, u32)> {
+    let table = match cp_table(CodePage) {
+        Some(table) if lpCPInfoEx != 0 => table,
+        _ => {
+            super::set_last_error(ERROR_INVALID_PARAMETER);
+            return None;
+        }
+    };
+    let mut head = Vec::with_capacity(24);
+    head.extend_from_slice(&table.max_char_size.to_le_bytes());
+    head.extend_from_slice(&[b'?', 0]);
+    head.extend_from_slice(&[0; 12]);
+    head.extend_from_slice(&table.unicode_default_char.to_le_bytes());
+    head.extend_from_slice(&table.code_page.to_le_bytes());
+    Some((head, table.code_page))
+}
+
+/// GetCPInfoExW. Wine: dlls/kernelbase/locale.c GetCPInfoExW: GetCPInfo's fields, the table's
+/// UnicodeDefaultChar and CodePage (CP_ACP and the other aliases resolved), then the
+/// NUL-terminated CodePageName (WCHAR[MAX_PATH] at 24); the rest of the name buffer is left
+/// as it was. dwFlags is reserved and Wine ignores it.
+#[win32_derive::dllexport]
+pub fn GetCPInfoExW(ctx: &mut Context, CodePage: u32, dwFlags: u32, lpCPInfoEx: u32) -> bool {
+    let _ = dwFlags;
+    let Some((mut out, cp)) = cpinfoex_head(CodePage, lpCPInfoEx) else {
+        return false;
+    };
+    for unit in cp_name(cp).encode_utf16().chain([0]) {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    if !crate::guest::write_user(&mut ctx.memory, lpCPInfoEx, &out) {
+        crate::guest::bad_pointer("GetCPInfoExW", lpCPInfoEx);
+        return false;
+    }
+    true
+}
+
+/// GetCPInfoExA. Wine: dlls/kernel32/locale.c GetCPInfoExA: GetCPInfoExW's result with the
+/// name converted to the ANSI code page (CHAR[MAX_PATH] at 24). The names are ASCII. Wine
+/// copies the whole 284-byte CPINFOEXA from the W result, so the bytes after the name's NUL
+/// hold the wide name's leftovers; here they are left as they were.
+#[win32_derive::dllexport]
+pub fn GetCPInfoExA(ctx: &mut Context, CodePage: u32, dwFlags: u32, lpCPInfoEx: u32) -> bool {
+    let _ = dwFlags;
+    let Some((mut out, cp)) = cpinfoex_head(CodePage, lpCPInfoEx) else {
+        return false;
+    };
+    out.extend_from_slice(cp_name(cp).as_bytes());
+    out.push(0);
+    if !crate::guest::write_user(&mut ctx.memory, lpCPInfoEx, &out) {
+        crate::guest::bad_pointer("GetCPInfoExA", lpCPInfoEx);
         return false;
     }
     true
