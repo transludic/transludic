@@ -824,7 +824,7 @@ impl Renderer {
     fn make_front(&mut self) -> Result<(), String> {
         let gl = &self.gl;
         let k = self.scale;
-        let (w, h) = (self.width * k, self.height * k);
+        let (w, h) = (self.width.saturating_mul(k), self.height.saturating_mul(k));
         let depth = self
             .storage
             .iter()
