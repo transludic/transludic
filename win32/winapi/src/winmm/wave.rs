@@ -389,11 +389,11 @@ impl Blocks {
                 }
             } else {
                 if addr != 0 {
-                    partial = if out_len == len {
-                        consumed
-                    } else {
-                        consumed >> 1
-                    };
+                    // Program bytes: the stream share scaled by the block's sizes (8-bit
+                    // doubles, 24/32-bit, float and multichannel shrink). out_len > consumed.
+                    partial = (u64::from(consumed) * u64::from(len))
+                        .checked_div(u64::from(out_len))
+                        .map_or(0, |p| p as u32);
                 }
                 break;
             }
@@ -442,7 +442,9 @@ pub fn waveOutOpen(
         crate::guest::bad_pointer("waveOutOpen", pwfx);
         return fail(ctx, MMSYSERR_INVALPARAM);
     };
-    if fmt.nSamplesPerSec == 0 {
+    // Only plain PCM: other tags take the format's verdict (WAVERR_BADFORMAT).
+    // Wine: dlls/winmm/waveform.c WINMM_OpenDevice (inside wFormatTag == WAVE_FORMAT_PCM)
+    if fmt.wFormatTag == 1 && fmt.nSamplesPerSec == 0 {
         return fail(ctx, MMSYSERR_INVALPARAM);
     }
     // A WAVEFORMATEXTENSIBLE's tail, past the 18 bytes of WAVEFORMATEX, when cbSize covers it.
@@ -1332,3 +1334,7 @@ mod wave_format;
 #[cfg(test)]
 #[path = "wave_format_tests.rs"]
 mod wave_format_tests;
+
+#[cfg(test)]
+#[path = "wave_review_tests.rs"]
+mod wave_review_tests;
