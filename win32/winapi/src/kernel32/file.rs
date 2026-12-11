@@ -632,7 +632,7 @@ pub(super) fn create_file_with_attributes(
     let bad_truncate = matches!(disposition, CreationDisposition::TRUNCATE_EXISTING)
         && access & 0x4000_0000 == 0;
     if bad_truncate || !read_only && !super::wide::any_read_only() {
-        return create_file(name, access, disposition);
+        return create_file(name, access, disposition, attrs);
     }
     let path = resolve_path(name);
     let marked = super::wide::read_only_attr(&path) != 0;
@@ -649,7 +649,7 @@ pub(super) fn create_file_with_attributes(
     }
     let existed = host::fs::exists(&path);
     let replaces = matches!(disposition, CreationDisposition::CREATE_ALWAYS);
-    let h = create_file(name, access, disposition);
+    let h = create_file(name, access, disposition, attrs);
     if !h.is_invalid() && (!existed || replaces) {
         // Resolved again: create_file may have copied an overlaid file up to the real tree,
         // and the mark belongs on that copy, never on the shared overlay's.
@@ -845,6 +845,7 @@ pub(super) fn create_file(
     name: &str,
     dwDesiredAccess: u32,
     dwCreationDisposition: CreationDisposition,
+    dwFlagsAndAttributes: u32,
 ) -> crate::HANDLE {
     // An empty name isn't a file (it would resolve to the current directory, whose reads fail
     // forever): the Dark Engine opens "" for an unset path and reads until it gets data.
@@ -886,12 +887,17 @@ pub(super) fn create_file(
         CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING
     );
     let creates = !matches!(dwCreationDisposition, CreationDisposition::OPEN_EXISTING);
-    // A directory only the overlay has isn't a file, for any disposition or access:
-    // ERROR_ACCESS_DENIED (see overlay_only_dir; TRUNCATE_EXISTING without GENERIC_WRITE was
-    // refused above, 87, as Windows orders them), never a real file masking it (issue 1268).
-    if overlay_only_dir(name) {
-        super::set_last_error(5); // ERROR_ACCESS_DENIED
-        return crate::HANDLE::invalid();
+    // A directory at the name, a real one or one only the overlay has, is never opened, made
+    // or copied up as a file (issues 1268, 1275, 1276; TRUNCATE_EXISTING without GENERIC_WRITE
+    // was refused above, 87, as Windows orders them).
+    let real = resolve_real(name);
+    if is_merged_dir(&real) {
+        return open_directory(
+            &real,
+            dwDesiredAccess,
+            dwCreationDisposition,
+            dwFlagsAndAttributes,
+        );
     }
     let resolved = if (write || replaces)
         && !matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
@@ -954,7 +960,7 @@ pub(super) fn create_file(
             // Success sets the last error: ERROR_ALREADY_EXISTS when OPEN_ALWAYS or
             // CREATE_ALWAYS found the file, else 0 (issue 0633).
             super::set_last_error(if opens_or_creates && existed { 183 } else { 0 });
-            let handle = lock().objects.add(Object::File(file));
+            let handle = add_file_handle(file, &path, dwDesiredAccess);
             {
                 use super::change::*;
                 let truncated = matches!(
@@ -972,16 +978,6 @@ pub(super) fn create_file(
                     );
                 }
             }
-            FILE_PATHS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(Default::default)
-                .insert(handle.to_raw(), path.clone());
-            FILE_ACCESS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(Default::default)
-                .insert(handle.to_raw(), dwDesiredAccess);
             log::debug!("CreateFile({name:?}) = {handle:?}");
             if write && echoed(name) {
                 ECHO.lock().unwrap().push(handle.to_raw());
@@ -1015,6 +1011,94 @@ pub(super) fn create_file(
             if plain_open && err.kind() == std::io::ErrorKind::NotFound {
                 missing(name, Some((code, generation)));
             }
+            crate::HANDLE::invalid()
+        }
+    }
+}
+
+/// A handle to host file `file`, opened at `path` with `access` (handle_path, FILE_ACCESS).
+fn add_file_handle(file: host::fs::File, path: &std::path::Path, access: u32) -> crate::HANDLE {
+    let handle = lock().objects.add(Object::File(file));
+    FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(handle.to_raw(), path.to_path_buf());
+    FILE_ACCESS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(handle.to_raw(), access);
+    handle
+}
+
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+// provenance: wine-informed dlls/kernelbase/file.c CreateFileW
+/// CreateFile of a directory (`real`, resolve_real's path; a directory in the real tree or only
+/// in THESEUS_OVERLAY). Without FILE_FLAG_BACKUP_SEMANTICS it is ERROR_ACCESS_DENIED for every
+/// disposition (Wine's kernel32 tests file.c test_CreateFile, the directory loop 4572-4601,
+/// Windows' results: CREATE_NEW too, never ERROR_FILE_EXISTS). With it, OPEN_EXISTING and
+/// OPEN_ALWAYS open the directory for any access (test_CreateFileA 1423-1445,
+/// test_CreateFileW 1706-1710), the last error 0, or ERROR_ALREADY_EXISTS for OPEN_ALWAYS as
+/// kernelbase's CreateFileW sets it for an opened file; nothing is made or copied up.
+fn open_directory(
+    real: &std::path::Path,
+    access: u32,
+    disposition: CreationDisposition,
+    flags: u32,
+) -> crate::HANDLE {
+    if flags & FILE_FLAG_BACKUP_SEMANTICS == 0 {
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return crate::HANDLE::invalid();
+    }
+    match disposition {
+        CreationDisposition::OPEN_EXISTING | CreationDisposition::OPEN_ALWAYS => {}
+        // ntdll's tests file.c 222-246 accept a name collision or access denied for these on
+        // a directory (FILE_CREATE, FILE_OVERWRITE(_IF)): the collision, ERROR_FILE_EXISTS,
+        // for CREATE_NEW; ERROR_ACCESS_DENIED for the others. Which Windows gives is unchecked.
+        CreationDisposition::CREATE_NEW => {
+            crate::faked::faked!(
+                "kernel32",
+                "CreateFile(FILE_FLAG_BACKUP_SEMANTICS, CREATE_NEW) of a directory: ERROR_FILE_EXISTS unverified"
+            );
+            super::set_last_error(80); // ERROR_FILE_EXISTS
+            return crate::HANDLE::invalid();
+        }
+        CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING => {
+            crate::faked::faked!(
+                "kernel32",
+                "CreateFile(FILE_FLAG_BACKUP_SEMANTICS, CREATE_ALWAYS/TRUNCATE_EXISTING) of a directory: ERROR_ACCESS_DENIED unverified"
+            );
+            super::set_last_error(5); // ERROR_ACCESS_DENIED
+            return crate::HANDLE::invalid();
+        }
+    }
+    // The host directory: the real one, else the overlay's.
+    let dir = if host::fs::is_dir(real) {
+        Some(real.to_path_buf())
+    } else {
+        overlay_dir_of(real)
+    };
+    let opened = dir
+        .as_ref()
+        .map(|d| (d, host::fs::OpenOptions::new().read(true).open(d)));
+    match opened {
+        Some((dir, Ok(file))) => {
+            let opened_always = matches!(disposition, CreationDisposition::OPEN_ALWAYS);
+            super::set_last_error(if opened_always { 183 } else { 0 });
+            add_file_handle(file, dir, access)
+        }
+        other => {
+            if let Some((dir, Err(e))) = other {
+                log::warn!("CreateFile of directory {}: {e}", dir.display());
+            }
+            // (The browser's file store has no directories to open.)
+            crate::faked::faked!(
+                "kernel32",
+                "CreateFile(FILE_FLAG_BACKUP_SEMANTICS) of a directory the host can't open: ERROR_ACCESS_DENIED"
+            );
+            super::set_last_error(5); // ERROR_ACCESS_DENIED
             crate::HANDLE::invalid()
         }
     }
