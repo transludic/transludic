@@ -108,6 +108,16 @@ pub fn name_cmp(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
     })
 }
 
+/// A directory entry's stream size: a v3 file's high dword may be garbage, so it's masked
+/// ([MS-CFB] 2.6.3), for the root entry as for streams; None when it doesn't fit a usize (wasm32).
+fn entry_size(e: &[u8], ssz: usize) -> Option<usize> {
+    let mut size = u64_at(e, 0x78)?;
+    if ssz == 512 {
+        size &= 0xffff_ffff;
+    }
+    usize::try_from(size).ok()
+}
+
 struct Reader<'a> {
     b: &'a [u8],
     ssz: usize,
@@ -233,10 +243,10 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
         Vec::new()
     };
     let minifat: Vec<u32> = (0..minifat_bytes.len() >> 2)
-        .filter_map(|i| u32_at(&minifat_bytes, 4 * i))
+        .filter_map(|i| u32_at(&minifat_bytes, i.wrapping_mul(4)))
         .collect();
     let root_start = u32_at(root, 0x74)?;
-    let root_size = u64_at(root, 0x78)? as usize;
+    let root_size = entry_size(root, ssz)?;
     let ministream = if root_size > 0 {
         r.read_chain(root_start, Some(root_size))?
     } else {
@@ -262,17 +272,17 @@ fn parse_inner(b: &[u8]) -> Option<Compound> {
         en.mtime = u64_at(e, 0x6c)?;
         if kind == Kind::Stream {
             let start = u32_at(e, 0x74)?;
-            let mut size = u64_at(e, 0x78)? as usize;
-            if ssz == 512 {
-                size &= 0xffff_ffff; // v3: the high part may be garbage ([MS-CFB] 2.6.3)
-            }
+            let size = entry_size(e, ssz)?;
             en.data = if size == 0 {
                 Vec::new()
             } else if size < MINI_CUTOFF {
                 let mut v = Vec::with_capacity(size);
                 for s in r.chain(start, &minifat)? {
                     let o = (s as usize).checked_mul(MINI_SECTOR)?;
-                    v.extend_from_slice(ministream.get(o..o.checked_add(MINI_SECTOR)?)?);
+                    // The mini stream's last mini sector may be short (the root's size need
+                    // not be a multiple of 64): what's there.
+                    let end = o.checked_add(MINI_SECTOR)?.min(ministream.len());
+                    v.extend_from_slice(ministream.get(o..end)?);
                     if v.len() >= size {
                         break;
                     }
