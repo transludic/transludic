@@ -104,7 +104,9 @@ pub(super) fn is(root: &Path, real: &Path) -> bool {
     // It, or a directory above it, whited out (a removed directory hides all it had).
     with_list(root, |l| {
         l.keys.iter().any(|w| {
-            k == *w || k.strip_prefix(w.as_str()).is_some_and(|r| r.starts_with('/'))
+            k == *w
+                || k.strip_prefix(w.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
         })
     })
 }
@@ -121,26 +123,46 @@ pub(super) fn add(root: &Path, real: &Path) {
             return;
         }
         l.keys.push(k);
-        if l.unreadable {
-            return; // (reported at load)
-        }
-        let text = l.keys.join("\n") + "\n";
-        let tmp = root.join(format!("{FILE}.tmp"));
-        let saved = host::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
-            .and_then(|()| host::fs::rename(&tmp, &list_path(root)));
-        if let Err(e) = saved {
-            log::error!("whiteouts: {}: {e}", list_path(root).display());
-            crate::faked::faked!(
-                "kernel32",
-                "whiteouts: the list couldn't be saved, so deletions of overlay files last only this run"
-            );
+        save(root, l);
+    })
+}
+
+/// Take `real`'s whiteout (under `root`) back, saving the list as `add` does: for a copy-up
+/// whose open failed (issue 1274), never to undelete a file.
+pub(super) fn remove(root: &Path, real: &Path) {
+    let Some(k) = key(root, real) else {
+        return;
+    };
+    with_list(root, |l| {
+        let before = l.keys.len();
+        l.keys.retain(|w| *w != k);
+        if l.keys.len() != before {
+            save(root, l);
         }
     })
+}
+
+/// Save the list (under its lock): to a temporary file renamed over it.
+fn save(root: &Path, l: &List) {
+    if l.unreadable {
+        return; // (reported at load)
+    }
+    let text = l.keys.join("\n") + "\n";
+    let tmp = root.join(format!("{FILE}.tmp"));
+    let saved = host::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+        .and_then(|()| host::fs::rename(&tmp, &list_path(root)));
+    if let Err(e) = saved {
+        log::error!("whiteouts: {}: {e}", list_path(root).display());
+        crate::faked::faked!(
+            "kernel32",
+            "whiteouts: the list couldn't be saved, so deletions of overlay files last only this run"
+        );
+    }
 }
 
 /// Tests: forget the loaded list (as a new process would).

@@ -898,3 +898,62 @@ fn backup_semantics_opens_directories() {
         },
     );
 }
+
+// provenance: clean (expected behaviour: a CreateFile that fails changes nothing; the copy-up
+// is the emulation's own, with no Windows counterpart)
+/// Issue 1274: a write open of an overlay file whose host open fails after the copy-up leaves
+/// nothing behind: no real copy, no real directories made for it, no whiteout (the overlay's
+/// copy is still what the program reads, also after a restart).
+#[test]
+fn a_failed_open_takes_its_copy_up_back() {
+    in_own_process(
+        concat!(module_path!(), "::a_failed_open_takes_its_copy_up_back"),
+        || {
+            let root = tree(
+                "undo",
+                &[],
+                &[("e.sav", b"overlay"), ("Deep/d.sav", b"deep")],
+            );
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            for (name, access, disp) in [
+                (
+                    "Save\\Deep\\d.sav",
+                    GENERIC_WRITE,
+                    CreationDisposition::OPEN_EXISTING,
+                ),
+                (
+                    "Save\\e.sav",
+                    GENERIC_RW,
+                    CreationDisposition::TRUNCATE_EXISTING,
+                ),
+                (
+                    "Save\\e.sav",
+                    GENERIC_WRITE,
+                    CreationDisposition::CREATE_ALWAYS,
+                ),
+            ] {
+                super::file::fail_next_open();
+                let h = open(&mut ctx, name, access, disp);
+                assert!(h.is_invalid(), "{name}");
+            }
+            assert!(!root.join("Save/Deep").exists());
+            assert!(!root.join("Save/e.sav").exists());
+            super::whiteout::reload();
+            assert_eq!(guest_bytes("Save\\e.sav").unwrap(), b"overlay");
+            assert_eq!(guest_bytes("Save\\Deep\\d.sav").unwrap(), b"deep");
+            // Without the injected failure the same open copies up as before.
+            let h = open(
+                &mut ctx,
+                "Save\\Deep\\d.sav",
+                GENERIC_WRITE,
+                CreationDisposition::OPEN_EXISTING,
+            );
+            assert!(!h.is_invalid());
+            assert_eq!(
+                std::fs::read(root.join("Save/Deep/d.sav")).unwrap(),
+                b"deep"
+            );
+        },
+    );
+}
