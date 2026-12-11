@@ -70,7 +70,7 @@ fn setup() -> runtime::Context {
 }
 
 // Wine: dlls/kernel32/tests/file.c map_file_access, is_sharing_compatible (2530-2556): the
-// expected outcome of each pair of opens (ported from Wine's tests).
+// expected outcome of each pair of opens (test expectations from Wine's tests: attribution only).
 fn map_file_access(mut access: u32) -> u32 {
     if access & GENERIC_READ != 0 {
         access |= 0x12_0089; // FILE_GENERIC_READ
