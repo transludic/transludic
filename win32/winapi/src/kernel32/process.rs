@@ -409,6 +409,10 @@ pub fn CreateProcessA(
         s(lpApplicationName),
         s(lpCommandLine)
     );
+    crate::faked::faked!(
+        "kernel32",
+        "CreateProcess: no other programs run; ERROR_FILE_NOT_FOUND"
+    );
     kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
     false
 }
@@ -438,6 +442,10 @@ pub fn CreateProcessW(
         "CreateProcess({:?}, {:?}): no other programs",
         s(lpApplicationName),
         s(lpCommandLine)
+    );
+    crate::faked::faked!(
+        "kernel32",
+        "CreateProcess: no other programs run; ERROR_FILE_NOT_FOUND"
     );
     kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
     false

@@ -91,10 +91,14 @@ pub fn GetComputerNameA(ctx: &mut Context, lpBuffer: Ptr<u8>, nSize: Ptr<u32>) -
     true
 }
 
+// Wine: dlls/kernelbase/process.c SetEnvironmentVariableA (the name and value converted from
+// the ANSI code page)
 #[win32_derive::dllexport]
 pub fn SetEnvironmentVariableA(ctx: &mut Context, lpName: Ptr<u8>, lpValue: Ptr<u8>) -> bool {
     let name = ctx.memory.read_str(lpName.addr).to_string();
-    let value = (lpValue.addr != 0).then(|| ctx.memory.read_str(lpValue.addr).to_string());
+    // ANSI bytes decoded as the code page (issue 1129; GetEnvironmentVariableA encodes back).
+    let value =
+        (lpValue.addr != 0).then(|| super::env::from_ansi(ctx.memory.read_cstr(lpValue.addr)));
     super::env_set(&name, value);
     true
 }
@@ -108,6 +112,10 @@ pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u3
         crate::kernel32::exit_thread(ctx, dwExitCode);
     }
     log::warn!("TerminateThread({hThread:?}, {dwExitCode}): another thread isn't stopped");
+    crate::faked::faked!(
+        "kernel32",
+        "TerminateThread of another thread: TRUE, but the thread keeps running (threads take turns here)"
+    );
     true
 }
 

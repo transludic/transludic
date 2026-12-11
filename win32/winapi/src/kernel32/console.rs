@@ -239,7 +239,9 @@ pub fn SetConsoleCursorInfo(ctx: &mut Context, hConsoleOutput: u32, lpInfo: u32)
     with_console(ctx, hConsoleOutput, Kind::Output, |c| {
         let size = console_wine::cursor_size(size).ok_or(ERROR_INVALID_PARAMETER)?;
         c.cursor_size = size;
-        c.cursor_visible = visible != 0;
+        // Wine passes bVisible to condrv's cursor_visible, a short: only the low 16 bits count
+        // (issue 1135: {25, 0x10000} hides the cursor).
+        c.cursor_visible = visible as u16 != 0;
         Ok(())
     })
     .is_some()
@@ -316,7 +318,9 @@ pub fn FillConsoleOutputCharacterA(
         let n = console_wine::fill_output(c, x, y, nLength, ch).unwrap_or_else(|| {
             // Wine answers success with no count (the probe saw whatever its reply buffer
             // held); 0 here.
+            // A deliberate difference (issue 1136): soft, never a strict-mode stop.
             crate::faked::faked!(
+                kind: "differs",
                 "kernel32",
                 "FillConsoleOutputCharacterA past the buffer's last row: 0 written (Wine reports an unset count)"
             );

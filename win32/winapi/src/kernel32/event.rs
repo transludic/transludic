@@ -71,6 +71,10 @@ pub struct Mutex {
     owner: u32,
     count: u32,
     refs: u32,
+    /// Its owner ended without releasing it: the next wait to take it says so,
+    /// WAIT_ABANDONED_0 + its index for a wait on any, exactly WAIT_ABANDONED_0 for a wait on
+    /// all (Wine: server/mutex.c, server/thread.c end_wait; issue 1080).
+    abandoned: bool,
 }
 
 pub struct Semaphore {
@@ -158,6 +162,7 @@ const INFINITE: u32 = u32::MAX;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_TOO_MANY_POSTS: u32 = 298;
 const ERROR_NOT_OWNER: u32 = 288;
+const WAIT_ABANDONED_0: u32 = 0x80;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -199,6 +204,15 @@ fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
         }
         _ => return None,
     })
+}
+
+/// After a claim of `obj`: whether it was a mutex its owner abandoned (cleared: only the first
+/// wait to take it is told).
+fn take_abandoned(obj: &mut Object) -> bool {
+    match obj {
+        Object::Mutex(m) => std::mem::take(&mut m.abandoned),
+        _ => false,
+    }
 }
 
 /// The deadline for a wait of `ms` (None: infinite).
@@ -295,18 +309,33 @@ fn wait_handles_held(
                         Some(true) => {}
                     }
                 }
+                // An abandoned mutex among them: exactly WAIT_ABANDONED_0, whichever it was (Wine:
+                // server/thread.c check_wait gives a wait-all STATUS_WAIT_0 and end_wait adds
+                // STATUS_ABANDONED_WAIT_0 if any was abandoned).
+                let mut abandoned = false;
                 for &h in handles {
                     // (All of them were found just above.)
                     if let Some(o) = k.objects.get_mut(h) {
                         try_claim(o, tid, true);
+                        abandoned |= take_abandoned(o);
                     }
                 }
-                return Some(Ok(WAIT_OBJECT_0));
+                return Some(Ok(if abandoned {
+                    WAIT_ABANDONED_0
+                } else {
+                    WAIT_OBJECT_0
+                }));
             }
             for (i, &h) in handles.iter().enumerate() {
-                match k.objects.get_mut(h).and_then(|o| try_claim(o, tid, true)) {
+                let Some(o) = k.objects.get_mut(h) else {
+                    return Some(Err(h));
+                };
+                match try_claim(o, tid, true) {
                     None => return Some(Err(h)),
-                    Some(true) => return Some(Ok(WAIT_OBJECT_0 + i as u32)),
+                    Some(true) if take_abandoned(o) => {
+                        return Some(Ok(WAIT_ABANDONED_0.wrapping_add(i as u32)));
+                    }
+                    Some(true) => return Some(Ok(WAIT_OBJECT_0.wrapping_add(i as u32))),
                     Some(false) => {}
                 }
             }
@@ -490,12 +519,18 @@ fn is_timer(o: &Object) -> bool {
     matches!(o, Object::Timer(_))
 }
 
+/// An object's name: NULL and "" are unnamed (Wine: server/object.c create_object_with_name
+/// makes an unnamed object for a zero-length name, issue 1079).
 fn name_a(ctx: &Context, name: Ptr<u8>) -> Option<String> {
-    (name.addr != 0).then(|| ctx.memory.read_str(name.addr).to_string())
+    (name.addr != 0)
+        .then(|| ctx.memory.read_str(name.addr).to_string())
+        .filter(|n| !n.is_empty())
 }
 
 fn name_w(ctx: &Context, name: Ptr<u16>) -> Option<String> {
-    (name.addr != 0).then(|| ctx.memory.read_wstr(name.addr).to_string_lossy())
+    (name.addr != 0)
+        .then(|| ctx.memory.read_wstr(name.addr).to_string_lossy())
+        .filter(|n| !n.is_empty())
 }
 
 fn new_event(manual_reset: bool, signaled: bool) -> Object {
@@ -589,6 +624,7 @@ fn new_mutex(owner: u32) -> Object {
         owner,
         count: (owner != 0) as u32,
         refs: 1,
+        abandoned: false,
     })
 }
 
@@ -742,6 +778,7 @@ pub fn thread_ended(handle: HANDLE, tid: u32, code: u32) {
             if m.owner == tid {
                 m.owner = 0;
                 m.count = 0;
+                m.abandoned = true;
             }
         }
     }
@@ -770,7 +807,7 @@ pub fn CreateWaitableTimerA(
     bManualReset: bool,
     lpTimerName: u32,
 ) -> HANDLE {
-    let name = (lpTimerName != 0).then(|| ctx.memory.read_str(lpTimerName));
+    let name = name_a(ctx, Ptr::new(lpTimerName));
     named(name, is_timer, || {
         Object::Timer(Timer {
             manual_reset: bManualReset,

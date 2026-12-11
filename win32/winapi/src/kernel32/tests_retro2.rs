@@ -77,7 +77,7 @@ fn private_profile_string_stays_inside_the_buffer() {
             ini.extend("\u{1F600}b".as_bytes());
             ini.extend(b"\r\n");
             std::fs::write(dir.join("u.ini"), ini).unwrap();
-            put_a(&mut ctx, 0x2000, b"u.ini\0");
+            put_a(&mut ctx, 0x2000, b".\\u.ini\0");
             put_a(&mut ctx, 0x2100, b"s\0");
             put_a(&mut ctx, 0x2200, b"k\0");
             put_a(&mut ctx, 0x2300, b"\0");
@@ -385,7 +385,7 @@ fn private_profile_int_names_are_cp1252() {
             let dir = own_dir("iniint");
             init_state(0x40_0000, 0..0);
             std::fs::write(dir.join("i.ini"), b"[caf\xe9]\r\nprix\x80=42\r\n").unwrap();
-            put_a(&mut ctx, 0x2000, b"i.ini\0");
+            put_a(&mut ctx, 0x2000, b".\\i.ini\0");
             put_a(&mut ctx, 0x2100, b"caf\xe9\0");
             put_a(&mut ctx, 0x2200, b"prix\x80\0");
             assert_eq!(
