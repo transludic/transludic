@@ -147,7 +147,7 @@ pub(crate) fn mta_usage(hold: bool) {
         if hold {
             a.mta_usage = a.mta_usage.saturating_add(1);
         } else if a.mta_usage > 0 {
-            a.mta_usage -= 1;
+            a.mta_usage = a.mta_usage.saturating_sub(1);
             a.mta_maybe_ended();
         }
     });
