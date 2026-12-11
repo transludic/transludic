@@ -3955,16 +3955,19 @@ fn take_region(state: &mut State, this: u32, addr: u32, at: u32) -> bool {
     false
 }
 
+/// `buffer` or a duplicate sharing its samples has a region locked.
 pub(crate) fn is_locked(buffer: u32) -> bool {
     let state = lock();
-    let Some(addr) = state.buffers.get(&buffer).map(|b| b.addr) else {
+    let Some(this) = state.buffers.get(&buffer) else {
         return false;
     };
-    addr != 0
-        && state
-            .buffers
-            .values()
-            .any(|b| b.addr == addr && b.locks.iter().any(|&(_, n)| n != 0))
+    let held = |b: &Buffer| b.locks.iter().any(|&(_, n)| n != 0);
+    held(this)
+        || (this.addr != 0
+            && state
+                .buffers
+                .values()
+                .any(|b| b.addr == this.addr && held(b)))
 }
 
 /// A plain live test buffer (64 bytes, mono 16-bit, no caps) at `addr`, for other modules'
