@@ -354,6 +354,12 @@ pub(crate) fn moveable_reset() {
     moveable().clear();
 }
 
+/// `p` is a live moveable block's handle (GlobalFree forgets it): how ole32's HGLOBAL streams
+/// see a handle the caller freed under them (Wine: GlobalLock of it is NULL).
+pub(crate) fn is_moveable(p: u32) -> bool {
+    moveable().contains_key(&p)
+}
+
 /// `p` was freed (or reused for a fixed block): no longer a moveable block.
 pub(crate) fn moveable_free(p: u32) {
     moveable().remove(&p);

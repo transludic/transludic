@@ -343,3 +343,79 @@ fn refused_without_the_opt_in() {
         },
     );
 }
+
+#[test]
+fn freed_hglobal() {
+    in_own_process(concat!(module_path!(), "::freed_hglobal"), || {
+        let mut ctx = setup();
+        // Wine: hglobalstream.c test_freed_hglobal.
+        let text = b"this is a test string\0";
+        let n = text.len() as u32;
+        let cap = n + 8; // sizeof(buffer)
+        let h = crate::kernel32::GlobalAlloc(&mut ctx, crate::kernel32::GMEM::MOVEABLE, n);
+        assert_ne!(h, 0);
+        crate::guest::write_bytes(&mut ctx.memory, h, text);
+        let s = new_stream(&mut ctx, h, false);
+        assert_eq!(IStream::Read(&mut ctx, s, BUF, cap, OUT + 4), 0);
+        assert_eq!(ctx.memory.read::<u32>(OUT + 4), n);
+        assert_eq!(
+            crate::guest::bytes(&ctx.memory, BUF, n as usize),
+            Some(&text[..])
+        );
+        crate::kernel32::GlobalFree(&mut ctx, crate::Ptr::new(h));
+        // Read: S_OK, nothing read, the buffer untouched.
+        crate::guest::write_bytes(&mut ctx.memory, BUF, &[0; 32]);
+        ctx.memory.write::<u32>(OUT + 4, u32::MAX);
+        assert_eq!(IStream::Seek(&mut ctx, s, 0, 0, 0, 0), 0);
+        assert_eq!(IStream::Read(&mut ctx, s, BUF, cap, OUT + 4), 0);
+        assert_eq!(ctx.memory.read::<u32>(OUT + 4), 0);
+        assert_eq!(ctx.memory.read::<u8>(BUF), 0);
+        // SetSize and a growing Write: E_OUTOFMEMORY, nothing written.
+        assert_eq!(IStream::SetSize(&mut ctx, s, cap, 0), E_OUTOFMEMORY);
+        assert_eq!(IStream::Seek(&mut ctx, s, n, 0, 0, 0), 0);
+        ctx.memory.write::<u32>(OUT + 4, u32::MAX);
+        assert_eq!(
+            IStream::Write(&mut ctx, s, BUF, cap, OUT + 4),
+            E_OUTOFMEMORY
+        );
+        assert_eq!(ctx.memory.read::<u32>(OUT + 4), 0);
+        IStream::Release(&mut ctx, s);
+    });
+}
+
+#[test]
+fn write_past_4gb_writes_nothing() {
+    in_own_process(
+        concat!(module_path!(), "::write_past_4gb_writes_nothing"),
+        || {
+            // Not a Wine expectation (Wine's 32-bit end wraps and copies below the block): an
+            // end past 4 GB can't be grown to, so it fails as a failed grow, writing nothing.
+            let mut ctx = setup();
+            crate::guest::write_bytes(&mut ctx.memory, BUF, &[0x5a; 16]);
+            // IStream: a position of 0xfffffffe (two forward seeks), then 16 bytes.
+            let s = new_stream(&mut ctx, 0, true);
+            assert_eq!(IStream::Write(&mut ctx, s, BUF, 4, 0), 0);
+            assert_eq!(IStream::Seek(&mut ctx, s, 0x7fff_ffff, 0, 0, 0), 0);
+            assert_eq!(IStream::Seek(&mut ctx, s, 0x7fff_ffff, 0, 1, 0), 0);
+            assert_eq!(pos(&mut ctx, s), 0xffff_fffe);
+            ctx.memory.write::<u32>(OUT + 4, u32::MAX);
+            assert_eq!(IStream::Write(&mut ctx, s, BUF, 16, OUT + 4), E_OUTOFMEMORY);
+            assert_eq!(ctx.memory.read::<u32>(OUT + 4), 0);
+            assert_eq!(pos(&mut ctx, s), 0xffff_fffe);
+            assert_eq!(IStream::Stat(&mut ctx, s, STAT, 1), 0);
+            assert_eq!(ctx.memory.read::<u64>(STAT + 8), 4);
+            IStream::Release(&mut ctx, s);
+            // ILockBytes: an offset of 0xfffffff8 and 16 bytes: STG_E_MEDIUMFULL, size unchanged.
+            assert_eq!(ole32::CreateILockBytesOnHGlobal(&mut ctx, 0, true, OUT), 0);
+            let lb = ctx.memory.read::<u32>(OUT);
+            assert_eq!(ILockBytes::WriteAt(&mut ctx, lb, 0, 0, BUF, 4, 0), 0);
+            ctx.memory.write::<u32>(OUT + 4, u32::MAX);
+            assert_eq!(
+                ILockBytes::WriteAt(&mut ctx, lb, 0xffff_fff8, 0, BUF, 16, OUT + 4),
+                STG_E_MEDIUMFULL
+            );
+            assert_eq!(ILockBytes::Stat(&mut ctx, lb, STAT, 1), 0);
+            assert_eq!(ctx.memory.read::<u64>(STAT + 8), 4);
+        },
+    );
+}
