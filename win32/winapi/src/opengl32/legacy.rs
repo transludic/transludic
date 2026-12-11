@@ -109,6 +109,8 @@ pub struct Legacy {
     index_clear: f32,
     index_mask: u32,
     transfer: [f32; 14],
+    /// glPixelZoom's x and y factors (table 6.17, PIXEL_MODE_BIT).
+    zoom: [f32; 2],
     pixel_maps: [Vec<f32>; 10],
     stipple: [u8; 128],
     clip: [[f64; 4]; MAX_CLIP_PLANES as usize],
@@ -131,6 +133,11 @@ pub struct Legacy {
 impl Legacy {
     /// Whether primitives reach the framebuffer: GL_SELECT and GL_FEEDBACK produce no
     /// fragments (GL 1.1 5.2, 5.3).
+    /// glPixelZoom's factors.
+    pub(super) fn zoom(&self) -> [f32; 2] {
+        self.zoom
+    }
+
     pub(super) fn rasterizes(&self) -> bool {
         self.render_mode == GL_RENDER
     }
@@ -158,6 +165,7 @@ impl Legacy {
         }
         if on(PIXEL_MODE) {
             self.transfer = s.transfer;
+            self.zoom = s.zoom;
             self.pixel_maps = s.pixel_maps.clone();
         }
         if on(ACCUM_BUFFER) {
@@ -188,6 +196,7 @@ impl Default for Legacy {
             index_clear: 0.,
             index_mask: !0,
             transfer: TRANSFER.map(|(_, v)| v),
+            zoom: [1.; 2],
             // Each map has one entry, 0 (table 6.17).
             pixel_maps: std::array::from_fn(|_| vec![0.]),
             stipple: [0xff; 128],
@@ -256,6 +265,10 @@ pub(super) fn legacy_query(pname: u32) -> Option<Vec<f64>> {
             0x8085 => vec![l.index_array.0 as f64],             // GL_INDEX_ARRAY_TYPE
             0x8086 => vec![l.index_array.1 as f64],             // GL_INDEX_ARRAY_STRIDE
             // GL_PIXEL_MAP_I_TO_I_SIZE .. GL_PIXEL_MAP_A_TO_A_SIZE
+            0x0d16 | 0x0d17 => {
+                let [x, y] = l.zoom; // GL_ZOOM_X, GL_ZOOM_Y
+                vec![if pname == 0x0d16 { x } else { y } as f64]
+            }
             p @ 0x0cb0..=0x0cb9 => vec![l.pixel_maps.get(p.wrapping_sub(0x0cb0) as usize)?.len() as f64],
             p => {
                 let i = TRANSFER.iter().position(|&(n, _)| n == p)?;
@@ -333,6 +346,20 @@ pub fn glPixelTransferf(_ctx: &mut Context, pname: u32, param: f32) {
             "glPixelTransfer: scale, bias, index shift/offset and pixel maps kept for glGet, not applied to pixel transfers"
         );
     }
+}
+
+/// glPixelZoom (GL 1.1 spec 3.6.4): the factors glDrawPixels and glCopyPixels scale their
+/// rectangles by; any value, negative ones mirroring. Compiled into lists. Mesa: main/pixel.c
+/// _mesa_PixelZoom.
+#[win32_derive::dllexport]
+pub fn glPixelZoom(_ctx: &mut Context, xfactor: f32, yfactor: f32) {
+    if other_front("glPixelZoom") || list::save(move |c| glPixelZoom(c, xfactor, yfactor)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    with(|l| l.zoom = [xfactor, yfactor]);
 }
 
 /// Mesa: main/pixel.c _mesa_PixelTransferi.

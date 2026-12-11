@@ -147,16 +147,6 @@ pub fn glGetTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     );
 }
 
-#[win32_derive::dllexport]
-pub fn glPixelZoom(_ctx: &mut Context, a0: f32, a1: f32) {
-    crate::unimplemented_call!(
-        "opengl32!glPixelZoom",
-        0u32,
-        a0.to_bits() as u32,
-        a1.to_bits() as u32
-    );
-}
-
 // Unimplemented (reported when called; a whole stub, so NULL from wglGetProcAddress); the
 // reference to implement it from is Mesa: mesa/main/teximage.c _mesa_TexSubImage1D
 #[win32_derive::dllexport]
