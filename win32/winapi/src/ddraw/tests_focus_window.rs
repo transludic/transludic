@@ -43,7 +43,14 @@ fn setup(dll: &str) -> (Context, u32, Log) {
     let l = log.clone();
     ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, addr, a| {
-            l.borrow_mut().push((addr, a[0], a[1]));
+            // HOOK (a five-argument callback) stands for ddraw's procedure, which takes four:
+            // messages user32 sends the subclassed window (SetCooperativeLevel's activation)
+            // must not pop a fifth. Only the program's procedure is logged.
+            if addr == HOOK {
+                ctx.cpu.regs.esp -= 4;
+            } else {
+                l.borrow_mut().push((addr, a[0], a[1]));
+            }
             ctx.cpu.regs.eax = u32::from(a[1] == 0x81); // WM_NCCREATE
         }))
     });
@@ -161,6 +168,7 @@ fn window_proc_forwards_and_lets_go_on_destroy() {
             log.borrow_mut().clear();
             DDrawWindowProc(ctx, w, 0x0400, 1, 2); // WM_USER
             DDrawWindowProc(ctx, w, 0x001c, 1, 0); // WM_ACTIVATEAPP
+            // (The activation's refit sends the window HOOK's messages, not logged.)
             assert_eq!(
                 *log.borrow(),
                 [(TEST_PROC, w, 0x0400), (TEST_PROC, w, 0x001c)]
@@ -173,6 +181,46 @@ fn window_proc_forwards_and_lets_go_on_destroy() {
             assert_eq!(set_proc(ctx, w, OTHER), TEST_PROC);
             assert_eq!(IDirectDraw::Release(ctx, dd), 0);
             assert_eq!(proc_of(ctx, w), OTHER);
+        },
+    );
+}
+
+/// The exclusive window's WM_ACTIVATEAPP (issue 1239; Wine: wined3d_swapchain_activate, expected
+/// values from tests/ddraw1.c test_coop_level_mode_set 3283-3305): losing activation puts the
+/// registry's mode back and minimizes the window; regaining it applies ddraw's mode again (the
+/// one SetCooperativeLevel or the exclusive primary last saw), not the mode current at the loss.
+#[test]
+fn activate_app_restores_and_reapplies_the_mode() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::activate_app_restores_and_reapplies_the_mode"
+        ),
+        || {
+            let (mut ctx, w, _log) = setup("ddraw");
+            let ctx = &mut ctx;
+            let registry = crate::user32::registry_mode();
+            let ddraw_mode = (800, 600, 32);
+            assert_ne!(registry, ddraw_mode);
+            let dd = create(ctx);
+            assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 800, 600, 32), DD::OK);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, w, EXCLUSIVE_FULLSCREEN),
+                DD::OK
+            );
+            // Exclusive mode activated the window (ddrawmodes.c:708, issue 1385).
+            assert_eq!(crate::user32::GetForegroundWindow(ctx).to_raw(), w);
+            // Another mode is current when activation goes (ChangeDisplaySettings, 3267).
+            crate::user32::set_mode(Some((1024, 768, 32)));
+
+            DDrawWindowProc(ctx, w, 0x001c, 0, 0); // WM_ACTIVATEAPP(FALSE)
+            assert_eq!(crate::user32::display_mode(), registry); // ddraw1.c:3290
+            assert!(crate::user32::IsIconic(ctx, HWND::from_raw(w)));
+
+            DDrawWindowProc(ctx, w, 0x001c, 1, 0); // WM_ACTIVATEAPP(TRUE)
+            assert_eq!(crate::user32::display_mode(), ddraw_mode); // ddraw1.c:3305
+            assert_eq!(IDirectDraw::Release(ctx, dd), 0);
+            assert_eq!(crate::user32::display_mode(), registry);
         },
     );
 }

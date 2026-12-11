@@ -34,7 +34,13 @@ fn exclusive_mode_subclasses_the_window_as_wine() {
             crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
             crate::kernel32::register_export(DLL, crate::ddraw::focus_window::EXPORT, HOOK);
             ON_CALLBACK.with(|c| {
-                *c.borrow_mut() = Some(Box::new(|ctx: &mut runtime::Context, _addr, a| {
+                *c.borrow_mut() = Some(Box::new(|ctx: &mut runtime::Context, addr, a| {
+                    // HOOK (a five-argument callback) stands for ddraw's procedure, which takes
+                    // four: messages user32 sends the subclassed window (SetCooperativeLevel's
+                    // activation) must not pop a fifth.
+                    if addr == HOOK {
+                        ctx.cpu.regs.esp -= 4;
+                    }
                     ctx.cpu.regs.eax = u32::from(a[1] == 0x81); // WM_NCCREATE
                 }))
             });

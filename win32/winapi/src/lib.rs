@@ -931,6 +931,14 @@ pub(crate) mod test_util {
         const VAR: &str = "THESEUS_OWN_PROCESS_TEST";
         let test = test.strip_prefix("winapi::").unwrap_or(test);
         if envvar::var(VAR).as_deref() == Ok(test) {
+            // A bounded wait: a child that hangs (a guest callback popping the wrong number
+            // of arguments loops forever) ends itself and fails the test instead of holding a
+            // build slot.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(300));
+                eprintln!("in_own_process: test still running after 300 s, aborting");
+                std::process::abort();
+            });
             f();
             return String::new();
         }
