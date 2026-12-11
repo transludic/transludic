@@ -231,6 +231,10 @@ pub(crate) fn stock_font(state: &mut State, i: u32) -> HGDIOBJ {
             .objects
             .add(Object::Font(Box::new(stock_logfont(i))))
             .to_raw();
+        // A system object however it is reached (GetStockObject, or a DC's default font that
+        // SelectObject or GetCurrentObject hands back): DeleteObject keeps it (Wine:
+        // dlls/win32u/gdiobj.c make_gdi_object_system; issue 0999).
+        super::make_stock(HGDIOBJ::from_raw(*slot));
     }
     HGDIOBJ::from_raw(*slot)
 }
@@ -330,6 +334,30 @@ fn read_w(mem: &Memory, addr: u32, count: usize) -> Vec<u32> {
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([byte(c, 0), byte(c, 1)]) as u32)
         .collect()
+}
+
+/// The characters of the string at `addr` up to its NUL (not included), at most `max`, read one
+/// at a time: a string near the end of a mapping reads as far as it goes (issue 1011: a fixed
+/// `max`-character read failed whole there, and the string read as empty).
+fn read_upto(mem: &Memory, addr: u32, max: u32, wide: bool) -> Vec<u32> {
+    let unit = if wide { 2u32 } else { 1 };
+    let mut out = Vec::new();
+    for i in 0..max {
+        let at = addr.wrapping_add(i.wrapping_mul(unit));
+        let Some(b) = guest::bytes(mem, at, unit as usize) else {
+            break;
+        };
+        let c = if wide {
+            u32::from(u16::from_le_bytes([byte(b, 0), byte(b, 1)]))
+        } else {
+            u32::from(crate::kernel32::cp1252_to_unicode(byte(b, 0)))
+        };
+        if c == 0 {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// A guest string of `len` bytes Windows would fault reading (unmapped): logged, and the caller
@@ -1816,15 +1844,9 @@ fn read_str(mem: &Memory, addr: u32, wide: bool) -> Option<String> {
     if addr == 0 {
         return None;
     }
-    let chars = if wide {
-        read_w(mem, addr, 1024)
-    } else {
-        read_a(mem, addr, 1024)
-    };
     Some(
-        chars
+        read_upto(mem, addr, 1024, wide)
             .into_iter()
-            .take_while(|&c| c != 0)
             .map(|c| char::from_u32(c).unwrap_or('\u{fffd}'))
             .collect(),
     )
@@ -1885,14 +1907,12 @@ fn add_font_resource(name: Option<String>, flags: u32) -> i32 {
     let Some(name) = name.filter(|n| !n.is_empty()) else {
         return 0;
     };
-    let n = add_font_file_named(&name, flags);
-    if n != 0 {
-        return n;
-    }
+    // A .fot names its TrueType file: that is added. Checked first, so the .fot itself isn't
+    // tried as a font, which logged a false "not added" refusal (issue 1013).
     let Some((target, hidden)) =
         font_resource_file(&name).and_then(|(_, d)| super::fon::fot_target(&d))
     else {
-        return 0;
+        return add_font_file_named(&name, flags);
     };
     let flags = if hidden {
         flags | FR_PRIVATE | FR_NOT_ENUM
@@ -2534,7 +2554,8 @@ pub(crate) fn ext_text_out(
                 dc.pos = crate::POINT { x, y };
             }
         }
-        _ => {
+        0 => {
+            // TA_LEFT.
             if align & TA_UPDATECP != 0 {
                 dc.pos = crate::POINT {
                     x: x.saturating_add(width),
@@ -2542,11 +2563,15 @@ pub(crate) fn ext_text_out(
                 };
             }
         }
+        // (Wine: font.c NtGdiExtTextOutW's switch has no case for the other value, 4: the
+        // point stays and the position doesn't move; issue 1014.)
+        _ => {}
     }
     match align & TA_BASELINE {
         TA_BASELINE => {}
         TA_BOTTOM => y = y.saturating_sub(tm.descent),
-        _ => y = y.saturating_add(tm.ascent),
+        0 => y = y.saturating_add(tm.ascent), // TA_TOP
+        _ => {}                               // (16: no case in Wine's switch either.)
     }
     let (text_rgb, bk_rgb, bk_mode, hwnd) = (
         colorref_rgb(dc.text_color),
@@ -2948,6 +2973,7 @@ pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
         Some(Object::Palette(_)) => OBJ_PAL,
         Some(Object::Font(_)) => OBJ_FONT,
         Some(Object::Bitmap(_)) => OBJ_BITMAP,
+        Some(Object::Region(_)) => 8, // OBJ_REGION
         None => {
             crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
             0
@@ -3064,7 +3090,9 @@ fn enum_entry(
         ..Default::default()
     };
     lf.charset = charset;
-    let r = Realized::new(&lf);
+    // The enumerated face itself, not the one find_face would pick for its family (issue 1009:
+    // a family's bold or italic face was enumerated with the regular face's metrics).
+    let r = Realized::with_face(&lf, face, false, false, font::metrics(face));
     let big = &r.tm;
     let cell_height = big.height;
     let mut tm = big.clone();
@@ -3150,10 +3178,15 @@ fn bitmap_enum_entry(
 ) -> EnumEntry {
     let lf = LogFont {
         height: s.height,
+        weight: face.weight as i32,
+        italic: face.italic as u8,
         face_name: face.family.to_string(),
         ..Default::default()
     };
-    let mut tm = Realized::new(&lf).tm.clone();
+    // This face's strike, not the family's regular face's (issue 1009).
+    let mut tm = Realized::with_face(&lf, face, false, false, font::metrics(face))
+        .tm
+        .clone();
     tm.charset = charset;
     let bold = tm.weight > font::FW_NORMAL as i32;
     let name: Vec<u16> = subst.unwrap_or(family).encode_utf16().collect();
@@ -3185,6 +3218,10 @@ fn bitmap_enum_entry(
         font_type: RASTER_FONTTYPE,
     }
 }
+
+#[cfg(test)]
+#[path = "tests_enum_faces.rs"]
+mod tests_enum_faces;
 
 fn wide_field(s: &str, chars: usize) -> Vec<u8> {
     let mut v: Vec<u8> = s
@@ -3387,10 +3424,9 @@ fn family_logfont(name: Option<String>) -> Result<Option<LogFont>, i32> {
 
 fn read_cstr_w(ctx: &Context, addr: u32) -> Option<String> {
     (addr != 0).then(|| {
-        let chars: Vec<u16> = read_w(&ctx.memory, addr, 64)
+        let chars: Vec<u16> = read_upto(&ctx.memory, addr, 64, true)
             .into_iter()
             .map(|c| c as u16)
-            .take_while(|&c| c != 0)
             .collect();
         String::from_utf16_lossy(&chars)
     })
@@ -3398,9 +3434,8 @@ fn read_cstr_w(ctx: &Context, addr: u32) -> Option<String> {
 
 fn read_cstr_a(ctx: &Context, addr: u32) -> Option<String> {
     (addr != 0).then(|| {
-        read_a(&ctx.memory, addr, 64)
+        read_upto(&ctx.memory, addr, 64, false)
             .into_iter()
-            .take_while(|&c| c != 0)
             .filter_map(char::from_u32)
             .collect()
     })
@@ -3473,6 +3508,7 @@ mod tests {
             bitfields: false,
             dib: true,
             foreign_bits: false,
+            pitch: None,
         }
     }
 

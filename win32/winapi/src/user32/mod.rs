@@ -12,6 +12,9 @@ mod dialog;
 mod dialog_wine_tests;
 mod display;
 mod extra;
+mod mfc;
+pub use mfc::*;
+pub(crate) mod guestmem;
 mod input;
 #[cfg(test)]
 mod keystate_tests;
@@ -36,7 +39,25 @@ mod text;
 mod tlj_basics_tests;
 mod window;
 #[cfg(test)]
+mod tests_wsprintf_bounds;
+#[cfg(test)]
+mod tests_guest_ptrs;
+#[cfg(test)]
+mod tests_sys_color_brush;
+#[cfg(test)]
 mod tests_thread_quit;
+#[cfg(test)]
+mod tests_retro_fixes;
+#[cfg(test)]
+mod tests_retro_minor;
+#[cfg(test)]
+mod tests_strict_gate;
+#[cfg(test)]
+mod tests_mfc;
+#[cfg(test)]
+mod tests_dialog_keys;
+#[cfg(test)]
+mod tests_dialog_proc;
 #[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]

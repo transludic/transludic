@@ -38,6 +38,8 @@ mod ddraw;
 #[cfg(test)]
 mod edge_tests;
 #[cfg(test)]
+mod tests_device_target;
+#[cfg(test)]
 mod edge_tests_review;
 #[cfg(test)]
 mod tests_create_caps;
@@ -47,6 +49,10 @@ mod tests_flip_chain;
 mod tests_flip_review;
 #[cfg(test)]
 mod tests_flip_rotate;
+#[cfg(test)]
+mod tests_device3_states;
+#[cfg(test)]
+mod tests_batch_a;
 #[cfg(test)]
 mod tests_detach_implicit;
 #[cfg(test)]
@@ -79,6 +85,12 @@ pub const DDERR_OUTOFMEMORY: u32 = 0x8007_000e;
 pub const CLASS_E_NOAGGREGATION: u32 = 0x8004_0110;
 pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
 pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
+
+/// MAKE_DDHRESULT(774) (Wine: include/d3d.h).
+pub const D3DERR_VIEWPORTHASNODEVICE: u32 = 0x8876_0306;
+
+/// D3DVERTEXBUFFERDESC dwCaps: the buffer was optimized (Wine: include/d3dtypes.h).
+pub const D3DVBCAPS_OPTIMIZED: u32 = 0x8000_0000;
 pub const DDERR_NOTLOCKED: u32 = 0x8876_0248;
 /// MAKE_DDHRESULT(585) (Wine: include/ddraw.h).
 pub const DDERR_CANTCREATEDC: u32 = 0x8876_0249;
@@ -267,6 +279,9 @@ pub struct Viewport {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Vb {
     pub refs: u32,
+    /// The creation description's dwCaps (D3DVBCAPS_*), plus D3DVBCAPS_OPTIMIZED once
+    /// Optimize ran: what GetVertexBufferDesc reports (Wine: buffer->Caps).
+    pub caps: u32,
     pub fvf: u32,
     pub count: u32,
     pub stride: u32,
@@ -281,6 +296,10 @@ pub struct State {
     pub ddraw4: u32,
     pub d3d3: u32,
     pub device: u32,
+    /// The surface interface the device renders to, holding a reference on it (Wine:
+    /// d3d_device's rt_iface, AddRef'd by d3d_device_init and SetRenderTarget, released when
+    /// replaced or with the device); 0 for none.
+    pub device_target: u32,
     pub refs: HashMap<u32, u32>,
     pub surfaces: HashMap<u32, Surf>,
     /// IDirect3DTexture2 and IDirectDrawGammaControl interface pointers, to their surface.
@@ -293,6 +312,8 @@ pub struct State {
     pub clippers: HashMap<u32, u32>,
     /// IDirect3DMaterial3 pointers (their handles too), to their D3DMATERIAL (20 dwords).
     pub materials: HashMap<u32, [u32; 20]>,
+    /// IDirect3DDevice3's D3DLIGHTSTATE_MATERIAL (a material handle, 0 for none).
+    pub light_material: u32,
     /// IDirect3DLight pointers, to their D3DLIGHT2 (20 dwords; kept only).
     pub lights: HashMap<u32, [u32; 20]>,
     /// The display mode (width, height, bits per pixel), once set.
@@ -789,7 +810,13 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
         if host::env_var("THESEUS_D3D6_GDI_OVER").is_none_or(|v| v == "0") {
             crate::user32::set_ddraw_primary();
         }
-        caps |= DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER;
+        // Wine: dlls/ddraw/ddraw.c ddraw_surface_create: DDSCAPS_FRONTBUFFER only on a flipping
+        // chain's front (DDSCAPS_FLIP); a lone primary has none (surface.c: "DDSCAPS_FRONTBUFFER
+        // is not actually set if there aren't any backbuffers").
+        caps |= DDSCAPS_VISIBLE;
+        if caps & DDSCAPS_FLIP != 0 {
+            caps |= DDSCAPS_FRONTBUFFER;
+        }
         let primary = new_surface(ctx, caps, caps2, w, h, format);
         lock().primary = primary;
         if caps & DDSCAPS_FLIP != 0 {
@@ -1087,6 +1114,23 @@ fn root_of(st: &State, this: u32) -> u32 {
     match st.surfaces.get(&this) {
         Some(s) if s.root != 0 => s.root,
         _ => this,
+    }
+}
+
+/// The device's render target becomes `target` (a surface interface; 0 for none): a reference
+/// on the new one, then the old one's released (Wine: dlls/ddraw/device.c
+/// d3d_device_set_render_target, IUnknown_AddRef(rt_iface) then IUnknown_Release(old)).
+pub(crate) fn set_device_target(ctx: &mut Context, target: u32) {
+    let old = lock().device_target;
+    if old == target {
+        return;
+    }
+    if target != 0 {
+        surface_addref(target);
+    }
+    lock().device_target = target;
+    if old != 0 {
+        surface_release(ctx, old);
     }
 }
 

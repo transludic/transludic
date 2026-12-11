@@ -33,6 +33,8 @@ mod cxx_eh;
 mod cxx_eh_tests;
 #[cfg(test)]
 mod d3dx_imports_tests;
+#[cfg(test)]
+mod dir_exports_tests;
 mod environ;
 #[cfg(test)]
 mod environ_tests;
@@ -55,6 +57,7 @@ mod locale_named_tests;
 mod locale_tests;
 mod locale_wine;
 mod math;
+mod mbcp;
 mod mblen;
 #[cfg(test)]
 mod misc_mutant_tests;
@@ -107,6 +110,7 @@ pub use environ::*;
 pub use heap::*;
 pub use locale::*;
 pub use math::*;
+pub use mbcp::*;
 pub use mblen::*;
 pub use ms::*;
 pub use msvcr71::*;
@@ -215,6 +219,8 @@ struct State {
     extra_files: Vec<u32>,
     /// ungetc's pushed-back bytes, by FILE address, the next one to read last.
     pushback: HashMap<u32, Vec<u8>>,
+    /// _setmbcp's multibyte code page: 0 for a single-byte one (mbcp.rs).
+    mbcp: u32,
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));

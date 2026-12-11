@@ -301,6 +301,12 @@ pub fn WritePrivateProfileStringA(
         super::set_last_error(5); // ERROR_ACCESS_DENIED
         return false;
     };
+    // A directory only the overlay has isn't a profile, whatever the call would change
+    // (deleting a key or section too): ERROR_ACCESS_DENIED (issue 1268).
+    if super::file::overlay_only_dir(&guest) {
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
     let path = super::resolve_path(&guest);
     if guest != file {
         // Windows always has its Windows directory: made here the first time a program writes
@@ -317,9 +323,14 @@ pub fn WritePrivateProfileStringA(
     let old = match host::fs::read(&path) {
         Ok(d) => d,
         Err(_) => {
+            // The directory as the merged view has it: one only THESEUS_OVERLAY has counts
+            // (the write below makes its real directories).
             let dir_ok = path
                 .parent()
-                .is_none_or(|d| d.as_os_str().is_empty() || host::fs::is_dir(d));
+                .is_none_or(|d| d.as_os_str().is_empty() || host::fs::is_dir(d))
+                || super::file::resolve_real(&guest)
+                    .parent()
+                    .is_some_and(super::file::is_merged_dir);
             if !dir_ok {
                 super::set_last_error(3); // ERROR_PATH_NOT_FOUND
                 return false;
@@ -360,6 +371,15 @@ pub fn WritePrivateProfileStringA(
     if new == old {
         return true;
     }
+    // Never into the shared THESEUS_OVERLAY: a profile it supplies is written to a real copy
+    // (copy-up; the new contents replace it whole).
+    let path = match super::resolve_for_write(&guest, false) {
+        Ok(p) => p,
+        Err(code) => {
+            super::set_last_error(code); // a directory only the overlay has (issue 1268)
+            return false;
+        }
+    };
     let written = host::fs::OpenOptions::new()
         .write(true)
         .create(true)

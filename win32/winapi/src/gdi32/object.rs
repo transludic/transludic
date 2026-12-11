@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use runtime::Context;
 
-use crate::gdi32::{self, Bitmap, COLORREF, HDC, HGDIOBJ, HPEN};
+use crate::gdi32::{self, Bitmap, COLORREF, HBITMAP, HDC, HGDIOBJ, HPEN};
 
 #[derive(Debug, Clone)]
 pub struct Brush(pub COLORREF);
@@ -60,6 +60,8 @@ pub enum Object {
     /// A logical palette: its PALETTEENTRYs (red, green, blue, flags; little-endian u32s). It
     /// only holds colors: an 8-bit game's screen palette is DirectDraw's.
     Palette(Vec<u32>),
+    /// A region (regions.rs).
+    Region(crate::region::Region),
 }
 
 impl Object {
@@ -102,7 +104,11 @@ pub(crate) fn bitmap_object(
     }
     let bpp = bitmap.bit_count as u32;
     let row_bits = bitmap.width.saturating_mul(bpp);
-    let stride = if bitmap.dib {
+    // A DirectDraw surface's DC: its pitch (Wine: dlls/win32u/dib.c
+    // NtGdiDdDDICreateDCFromMemory, bmWidthBytes = desc->Pitch; issue 1330).
+    let stride = if let Some(pitch) = bitmap.pitch {
+        pitch
+    } else if bitmap.dib {
         (row_bits.saturating_add(31) >> 5).saturating_mul(4)
     } else {
         (row_bits.saturating_add(15) >> 4).saturating_mul(2)
@@ -192,7 +198,7 @@ pub fn GetObjectW(ctx: &mut Context, handle: HGDIOBJ, c: i32, pv: u32) -> u32 {
     get_object(ctx, handle, c.max(0) as u32, pv, false)
 }
 
-#[derive(Debug, win32_derive::ABIEnum)]
+#[derive(Debug, Clone, Copy, win32_derive::ABIEnum)]
 pub enum GetStockObjectArg {
     WHITE_BRUSH = 0,
     LTGRAY_BRUSH = 1,
@@ -226,6 +232,41 @@ fn stock() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u32>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Make `h` a system object, which DeleteObject keeps (Wine: dlls/win32u/gdiobj.c
+/// make_gdi_object_system): user32's GetSysColorBrush brushes.
+pub(crate) fn make_stock(h: HGDIOBJ) {
+    stock().insert(h.to_raw());
+}
+
+/// Bitmaps whose pixels are a block of the process heap (CreateBitmap, CreateCompatibleBitmap,
+/// CreateDIBitmap): (handle, block), freed with the bitmap (issue 1007: DeleteObject freed only a
+/// DIB section's bits, so each deleted bitmap leaked its pixels).
+static HEAP_PIXELS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn note_heap_pixels(h: HBITMAP, pixels: u32) {
+    HEAP_PIXELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((h.to_raw(), pixels));
+}
+
+/// The heap block of `h`'s pixels, if note_heap_pixels recorded one; forgotten.
+fn take_heap_pixels(h: HGDIOBJ) -> Option<u32> {
+    let mut list = HEAP_PIXELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let raw = h.to_raw();
+    let mut found = None;
+    list.retain(|&(b, p)| {
+        let this = found.is_none() && b == raw;
+        if this {
+            found = Some(p);
+        }
+        !this
+    });
+    found
+}
+
 /// The default bitmap (Wine's stock object STOCK_LAST + 1, DEFAULT_BITMAP: 1x1 monochrome),
 /// one handle, a stock object.
 pub(crate) fn default_bitmap() -> HGDIOBJ {
@@ -243,6 +284,7 @@ pub(crate) fn default_bitmap() -> HGDIOBJ {
             bitfields: false,
             dib: false,
             foreign_bits: false,
+            pitch: None,
         };
         let h = gdi32::lock().new_bitmap_handle(bitmap).0;
         stock().insert(h.to_raw());
@@ -296,6 +338,12 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
         const MEM_RELEASE: u32 = 0x8000;
         crate::kernel32::VirtualFree(ctx, crate::Ptr::new(bits), 0, MEM_RELEASE);
     }
+    // A device bitmap's pixels (Wine: dlls/win32u/bitmap.c BITMAP_DeleteObject frees bmBits).
+    if let Some(block) = take_heap_pixels(ho) {
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, block);
+    }
     true
 }
 
@@ -303,9 +351,22 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
 pub fn GetStockObject(ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOBJ {
     // Wine: dlls/gdi32/objects.c GetStockObject: the system objects, which DeleteObject keeps
     // (win32u gdiobj.c make_gdi_object_system).
+    // One handle per stock object, made on first use (issue 1004: each call made a new brush or
+    // pen, a leak per frame for programs that ask every frame).
+    static MADE: std::sync::Mutex<[u32; 20]> = std::sync::Mutex::new([0; 20]);
+    let slot = i.as_ref().ok().map(|&i| i as usize);
+    let mut made = MADE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&h) = slot.and_then(|s| made.get(s)).filter(|&&h| h != 0) {
+        return HGDIOBJ::from_raw(h);
+    }
     let h = stock_object(ctx, i);
     if !h.is_null() {
         stock().insert(h.to_raw());
+        if let Some(m) = slot.and_then(|s| made.get_mut(s)) {
+            *m = h.to_raw();
+        }
     }
     h
 }
@@ -373,6 +434,7 @@ pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         Object::Font(_) => HGDIOBJ::null(), // select_font, above
         // SelectPalette selects palettes.
         Object::Palette(_) => HGDIOBJ::null(),
+        Object::Region(r) => super::select_region(hdc, r),
     }
 }
 
@@ -397,18 +459,41 @@ pub(crate) fn default_palette() -> HGDIOBJ {
     HGDIOBJ::from_raw(raw)
 }
 
-/// LOGPALETTE: palVersion (0x300), palNumEntries, then the entries.
+/// The PALETTEENTRYs at `addr`, `n` of them; None when they aren't guest memory.
+fn guest_entries(ctx: &Context, addr: u32, n: u32) -> Option<Vec<u32>> {
+    let len = usize::try_from(n).ok()?.checked_mul(4)?;
+    let b = crate::guest::user_bytes(&ctx.memory, addr, len)?;
+    Some(
+        b.chunks_exact(4)
+            .filter_map(|c| <[u8; 4]>::try_from(c).ok())
+            .map(u32::from_le_bytes)
+            .collect(),
+    )
+}
+
+/// LOGPALETTE: palVersion (0x300), palNumEntries, then the entries. Wine: dlls/gdi32/objects.c
+/// CreatePalette (NULL is NULL) and dlls/win32u/palette.c NtGdiCreatePaletteInternal. An
+/// unreadable LOGPALETTE fails (issue 1008: it was read unchecked).
 #[win32_derive::dllexport]
 pub fn CreatePalette(ctx: &mut Context, plpal: u32) -> HGDIOBJ {
-    let n = ctx.memory.read::<u16>(plpal + 2) as u32;
-    let entries = (0..n)
-        .map(|i| ctx.memory.read::<u32>(plpal + 4 + i * 4))
-        .collect();
+    if plpal == 0 {
+        return HGDIOBJ::null();
+    }
+    let entries = crate::guest::user_bytes(&ctx.memory, plpal, 4)
+        .and_then(|h| h.get(2..4))
+        .and_then(|n| <[u8; 2]>::try_from(n).ok())
+        .map(|n| u32::from(u16::from_le_bytes(n)))
+        .and_then(|n| guest_entries(ctx, plpal.checked_add(4)?, n));
+    let Some(entries) = entries else {
+        crate::guest::bad_pointer("CreatePalette", plpal);
+        return HGDIOBJ::null();
+    };
     gdi32::lock().objects.add(Object::Palette(entries))
 }
 
-/// Entries `iStart..iStart + cEntries` into `pPalEntries`; with a null buffer, how many the
-/// palette has. 0 on failure.
+/// Wine: dlls/win32u/palette.c get_palette_entries: a count of 0 is the palette's size
+/// (whatever the buffer); else the count clipped to the palette, copied when there's a buffer
+/// (none from a start past the end). Issue 1008: the arithmetic was unchecked.
 #[win32_derive::dllexport]
 pub fn GetPaletteEntries(
     ctx: &mut Context,
@@ -421,18 +506,30 @@ pub fn GetPaletteEntries(
     let Some(Object::Palette(entries)) = state.objects.get(hpal) else {
         return 0;
     };
+    let n = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    if cEntries == 0 {
+        return n;
+    }
+    let count = cEntries.min(n.saturating_sub(iStart));
     if pPalEntries == 0 {
-        return entries.len() as u32;
+        return count;
     }
-    let got = entries.iter().skip(iStart as usize).take(cEntries as usize);
-    let mut n = 0;
-    for (i, e) in got.enumerate() {
-        ctx.memory.write::<u32>(pPalEntries + i as u32 * 4, *e);
-        n += 1;
+    let out: Vec<u8> = entries
+        .iter()
+        .skip(iStart as usize)
+        .take(count as usize)
+        .flat_map(|e| e.to_le_bytes())
+        .collect();
+    drop(state);
+    if !crate::guest::write_user(&mut ctx.memory, pPalEntries, &out) {
+        crate::guest::bad_pointer("GetPaletteEntries", pPalEntries);
+        return 0;
     }
-    n
+    count
 }
 
+/// Wine: dlls/win32u/palette.c set_palette_entries: the default palette is 0, a start past the
+/// end 0, the count clipped to the palette.
 #[win32_derive::dllexport]
 pub fn SetPaletteEntries(
     ctx: &mut Context,
@@ -441,37 +538,67 @@ pub fn SetPaletteEntries(
     cEntries: u32,
     pPalEntries: u32,
 ) -> u32 {
+    if hpal == default_palette() {
+        return 0;
+    }
+    let n = match gdi32::lock().objects.get(hpal) {
+        Some(Object::Palette(entries)) => u32::try_from(entries.len()).unwrap_or(u32::MAX),
+        _ => return 0,
+    };
+    if iStart >= n {
+        return 0;
+    }
+    let count = cEntries.min(n.saturating_sub(iStart));
+    let Some(new) = guest_entries(ctx, pPalEntries, count) else {
+        crate::guest::bad_pointer("SetPaletteEntries", pPalEntries);
+        return 0;
+    };
     let mut state = gdi32::lock();
     let Some(Object::Palette(entries)) = state.objects.get_mut(hpal) else {
         return 0;
     };
-    let mut n = 0;
-    for i in 0..cEntries {
-        let Some(e) = entries.get_mut((iStart + i) as usize) else {
-            break;
-        };
-        *e = ctx.memory.read::<u32>(pPalEntries + i * 4);
-        n += 1;
+    for (e, v) in entries.iter_mut().skip(iStart as usize).zip(new) {
+        *e = v;
     }
-    n
+    count
 }
 
-/// The DC's previous palette (the default palette at first), or null if `hpal` isn't one.
+/// The DC's previous palette (the default palette at first), or null if `hpal` isn't one or
+/// `hdc` isn't a DC. Wine: dlls/win32u/palette.c NtUserSelectPalette (issue 1003: an unknown
+/// DC took an entry; the entries outlived their DCs).
 #[win32_derive::dllexport]
 pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: bool) -> HGDIOBJ {
-    if !matches!(gdi32::lock().objects.get(hpal), Some(Object::Palette(_))) {
-        return HGDIOBJ::null();
+    {
+        let gdi = gdi32::lock();
+        if !matches!(gdi.objects.get(hpal), Some(Object::Palette(_))) || gdi.dcs.get(hdc).is_none()
+        {
+            return HGDIOBJ::null();
+        }
     }
     let default = default_palette();
-    let mut selected = SELECTED_PALETTES.lock().unwrap();
-    let prev = match selected.iter_mut().find(|(dc, _)| *dc == hdc) {
-        Some((_, p)) => std::mem::replace(p, hpal),
-        None => {
-            selected.push((hdc, hpal));
-            default
+    let mut selected = SELECTED_PALETTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut prev = default;
+    selected.retain(|&(dc, pal)| {
+        if dc == hdc {
+            prev = pal;
         }
-    };
+        dc != hdc
+    });
+    // (The default palette needs no entry: it is what a DC without one has.)
+    if hpal != default {
+        selected.push((hdc, hpal));
+    }
     prev
+}
+
+/// DC `hdc` is gone (DeleteDC, ReleaseDC): its palette is no longer selected.
+pub(crate) fn forget_dc_palette(hdc: HDC) {
+    SELECTED_PALETTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(dc, _)| *dc != hdc);
 }
 
 /// How many entries of the selected palette changed the system palette: none (the screen's

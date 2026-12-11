@@ -19,6 +19,8 @@ pub mod types;
 #[cfg(test)]
 mod tests_raster;
 #[cfg(test)]
+mod tests_scanline_ifaces;
+#[cfg(test)]
 mod tests_two_objects;
 #[cfg(test)]
 mod wine_probe_tests;
@@ -34,6 +36,8 @@ mod tests_enum_surfaces;
 mod tests_getdc_lock;
 #[cfg(test)]
 mod tests_vidmem;
+#[cfg(test)]
+mod tests_dc_pitch;
 
 pub use clipper::IDirectDrawClipper;
 pub use ddraw::*;

@@ -22,14 +22,89 @@ pub fn SetParent(_ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HW
     HWND::from_raw(old)
 }
 
+/// Wine: dlls/user32/win.c enum_windows over NtUserBuildHwndList: `proc(hwnd, lParam)` for
+/// each window of the list until it returns FALSE; the result is the last call's, starting
+/// TRUE for EnumWindows and FALSE for EnumChildWindows (an empty list). The list is made first:
+/// the callback may create or destroy windows; one destroyed meanwhile is passed over.
+fn enum_windows(ctx: &mut Context, list: Vec<u32>, func: u32, lparam: u32, children: bool) -> bool {
+    let mut ret = !children;
+    for h in list {
+        if !super::wnd::is_window(h) {
+            continue;
+        }
+        // (A NULL or untranslated callback: Windows faults calling it; FALSE here, logged.)
+        let Some(f) = ctx.try_indirect32(func) else {
+            crate::guest::bad_pointer("EnumWindows/EnumChildWindows callback", func);
+            return false;
+        };
+        ret = ctx.call_guest(f, &[h, lparam]) != 0;
+        if !ret {
+            break;
+        }
+    }
+    ret
+}
+
+/// Wine: dlls/user32/win.c EnumChildWindows (every descendant, depth first, each level in
+/// z-order: wnd.rs children). Issue 1031: TRUE
+/// without a callback.
 #[win32_derive::dllexport]
-pub fn EnumChildWindows(
-    _ctx: &mut Context,
-    _hWndParent: HWND,
-    _lpEnumFunc: u32,
-    _lParam: u32,
-) -> bool {
-    true
+pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lParam: u32) -> bool {
+    let parent = hWndParent.to_raw();
+    let parent = if parent == super::DESKTOP_HWND {
+        0
+    } else {
+        parent
+    };
+    let mut list = Vec::new();
+    let mut stack: Vec<u32> = super::wnd::children(parent).into_iter().rev().collect();
+    while let Some(h) = stack.pop() {
+        if list.len() >= 0x1_0000 || list.contains(&h) {
+            break;
+        }
+        list.push(h);
+        stack.extend(super::wnd::children(h).into_iter().rev());
+    }
+    enum_windows(ctx, list, lpEnumFunc, lParam, true)
+}
+
+/// Wine: dlls/user32/win.c EnumWindows: the top-level windows (the desktop's children, top
+/// first), the
+/// legacy host window among them. Strict import gate (StarCraft): it was unimplemented.
+#[win32_derive::dllexport]
+pub fn EnumWindows(ctx: &mut Context, lpEnumFunc: u32, lParam: u32) -> bool {
+    let mut list = Vec::new();
+    let host = super::wnd::LEGACY_HOST_HWND;
+    if super::wnd::is_window(host) && !state().windows.borrow().windows.contains_key(&host) {
+        list.push(host);
+    }
+    list.extend(super::wnd::children(0));
+    enum_windows(ctx, list, lpEnumFunc, lParam, false)
+}
+
+/// Wine: dlls/win32u/dce.c NtUserGetUpdateRgn: the window's update region into `hRgn` (here its
+/// bounding rectangle: the update area is kept as one, paint.rs) and its type; ERROR for a
+/// window or region that isn't one.
+#[win32_derive::dllexport]
+pub fn GetUpdateRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bErase: bool) -> i32 {
+    let hrgn = crate::gdi32::HRGN::from_raw(hRgn);
+    if crate::gdi32::GetObjectType(ctx, hrgn) != 8 {
+        return crate::gdi32::RGN_ERROR; // (not a region)
+    }
+    let Some((rect, pending)) = super::paint::get_update_rect(ctx, hWnd.to_raw(), bErase) else {
+        return crate::gdi32::RGN_ERROR;
+    };
+    let (l, t, r, b) = if pending {
+        (rect.left, rect.top, rect.right, rect.bottom)
+    } else {
+        (0, 0, 0, 0)
+    };
+    crate::gdi32::SetRectRgn(ctx, hrgn, l, t, r, b);
+    if pending && rect.left < rect.right && rect.top < rect.bottom {
+        crate::gdi32::SIMPLEREGION
+    } else {
+        crate::gdi32::NULLREGION
+    }
 }
 
 #[win32_derive::dllexport]

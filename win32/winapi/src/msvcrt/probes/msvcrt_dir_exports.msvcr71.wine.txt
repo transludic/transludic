@@ -1,0 +1,42 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"C:\\windows\\system32\\msvcr71.dll" at 7AFB0000: builtin
+_getmbcp initial=1252
+_setmbcp(1252)=0 errno=0 _getmbcp=1252 lead81=0 lead83=0 leadE0=0 leadA1=0
+_setmbcp(932)=0 errno=0 _getmbcp=932 lead81=1 lead83=1 leadE0=1 leadA1=0
+_setmbcp(936)=0 errno=0 _getmbcp=936 lead81=1 lead83=1 leadE0=1 leadA1=1
+_setmbcp(949)=0 errno=0 _getmbcp=949 lead81=1 lead83=1 leadE0=1 leadA1=1
+_setmbcp(950)=0 errno=0 _getmbcp=950 lead81=1 lead83=1 leadE0=1 leadA1=1
+_setmbcp(437)=0 errno=0 _getmbcp=437 lead81=0 lead83=0 leadE0=0 leadA1=0
+_setmbcp(1250)=0 errno=0 _getmbcp=1250 lead81=0 lead83=0 leadE0=0 leadA1=0
+_setmbcp(12345)=-1 errno=22 _getmbcp=1250 lead81=0 lead83=0 leadE0=0 leadA1=0
+_setmbcp(65001)=0 errno=0 _getmbcp=65001 lead81=0 lead83=0 leadE0=0 leadA1=0
+_setmbcp(-1)=-1 errno=22 _getmbcp=65001 lead81=0 lead83=0 leadE0=0 leadA1=0
+_setmbcp(-2)=0 errno=0 _getmbcp=437 lead81=0 lead83=0 leadE0=0 leadA1=0
+_setmbcp(-3)=0 errno=0 _getmbcp=1252 lead81=0 lead83=0 leadE0=0 leadA1=0
+_setmbcp(-4)=0 errno=0 _getmbcp=20127 lead81=0 lead83=0 leadE0=0 leadA1=0
+_setmbcp(0)=0 errno=0 _getmbcp=20127 lead81=0 lead83=0 leadE0=0 leadA1=0
+_setmbcp(1252)=0 errno=0 _getmbcp=1252 lead81=0 lead83=0 leadE0=0 leadA1=0
+_searchenv(fail,SE_PATH)="" errno=2
+_searchenv(1.dat,SE_PATH)="<cwd>\se_test\dir1\1.dat" errno=0
+_searchenv(2.dat,SE_PATH)="<cwd>\se_test\dir1\2.dat" errno=0
+_searchenv(3.dat,SE_PATH)="<cwd>\se_test\dir2\3.dat" errno=0
+_searchenv(se_cwd.dat,SE_PATH)="<cwd>\se_cwd.dat" errno=0
+_searchenv(1.dat,SE_UNSET)="" errno=2
+_searchenv(se_cwd.dat,SE_UNSET)="<cwd>\se_cwd.dat" errno=0
+_searchenv(dir1\1.dat,SE_PATH)="" errno=2
+_searchenv(se_test\dir2\3.dat,SE_PATH)="<cwd>\se_test\dir2\3.dat" errno=0
+_searchenv(,SE_PATH)="<cwd>\se_test\dir1\" errno=0
+_searchenv(se_test,SE_PATH)="<cwd>\se_test" errno=0
+_wsearchenv(fail,SE_PATH)="" errno=2
+_wsearchenv(1.dat,SE_PATH)="<cwd>\se_test\dir1\1.dat" errno=0
+_wsearchenv(3.dat,SE_PATH)="<cwd>\se_test\dir2\3.dat" errno=0
+_wsearchenv(se_cwd.dat,SE_PATH)="<cwd>\se_cwd.dat" errno=0
+_wsearchenv(1.dat,SE_UNSET)="" errno=2
+_searchenv(1.dat,SE_PATH)="<cwd>\se_test\dir1\1.dat" errno=0
+_searchenv(3.dat,SE_PATH)="<cwd>\se_test\dir2\3.dat" errno=0
+_wsearchenv(3.dat,SE_PATH)="<cwd>\se_test\dir2\3.dat" errno=0
+_searchenv(3.dat,SE_PATH)="<cwd>\se_test\dir2\3.dat" errno=0
+_searchenv(1.dat,SE_PATH)="<cwd>\se_test\dir2\1.dat" errno=0
+_searchenv(3.dat,SE_PATH)="se_test\dir2\3.dat" errno=0
+_searchenv(3.dat,SE_PATH)="" errno=2
+done

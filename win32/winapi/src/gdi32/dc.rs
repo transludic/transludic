@@ -30,6 +30,8 @@ impl State {
     pub fn release_dc(&mut self, hdc: HDC) {
         let mut hwnd = 0;
         if let Some(dc) = self.dcs.remove(hdc) {
+            super::forget_dc_palette(hdc);
+            super::forget_dc_levels(hdc);
             hwnd = dc.hwnd;
             if !dc.own_bitmap.is_null() {
                 self.objects.remove(dc.own_bitmap);
@@ -145,6 +147,7 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
         bitfields: false,
         dib: false,
         foreign_bits: false,
+        pitch: None,
     };
     let new_hdc = gdi32::lock().new_memory_dc(bitmap);
     if hdc.is_null() {
@@ -162,9 +165,20 @@ pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
 /// ours are all cached).
 #[win32_derive::dllexport]
 pub fn DeleteDC(_ctx: &mut Context, hdc: HDC) -> bool {
-    if gdi32::lock().dcs.remove(hdc).is_none() {
+    let mut gdi = gdi32::lock();
+    let Some(dc) = gdi.dcs.remove(hdc) else {
+        drop(gdi);
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
+    };
+    // A memory DC's own 1x1 bitmap (Wine's is the stock DEFAULT_BITMAP, never freed) goes with
+    // it, as release_dc's does, unless another DC has it selected (issue 1002: each
+    // CreateCompatibleDC/DeleteDC pair left one).
+    super::forget_dc_palette(hdc); // (issue 1003)
+    super::forget_dc_levels(hdc);
+    let own = dc.own_bitmap;
+    if !own.is_null() && !gdi.dcs.iter().any(|(_, d)| d.bitmap.0 == own) {
+        gdi.objects.remove(own);
     }
     true
 }
@@ -251,9 +265,9 @@ pub fn SetROP2(_ctx: &mut Context, hdc: HDC, rop2: Result<R2, u32>) -> i32 {
 /// One pixel (R, G, B, A bytes) of a line in ROP2 mode `rop2`. The mode's number less one is
 /// its truth table over pen bit P and destination bit D (bit 2P+D): Wine's table of the 16
 /// ROP2s (dlls/win32u/dibdrv/objects.c, the comment above rop2_and_array, and
-/// calc_and_xor_masks). The alpha byte stays opaque, as COLORREF::to_pixel's.
+/// calc_and_xor_masks), applied to all four bytes, as to a 32-bit DIB's whole pixel value.
 // provenance: wine-data dlls/win32u/dibdrv/objects.c rop2_and_array, rop2_xor_array (the ROP2 truth table) (LGPL-2.1-or-later)
-fn rop2_pixel(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+fn rop2_pixel_32(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
     let t = (rop2 as u32).wrapping_sub(1) & 0xf;
     let bit = |p: u8, d: u8| -> u8 {
         let mut v = 0u8;
@@ -271,9 +285,15 @@ fn rop2_pixel(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
         }
         v
     };
-    let [pr, pg, pb, _] = pen;
-    let [dr, dg, db, _] = dst;
-    [bit(pr, dr), bit(pg, dg), bit(pb, db), 0xff]
+    let [pr, pg, pb, pa] = pen;
+    let [dr, dg, db, da] = dst;
+    [bit(pr, dr), bit(pg, dg), bit(pb, db), bit(pa, da)]
+}
+
+/// rop2_pixel_32 with the alpha byte kept opaque (a host surface's pixels, R, G, B, A).
+fn rop2_pixel(rop2: R2, pen: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    let [r, g, b, _] = rop2_pixel_32(rop2, pen, dst);
+    [r, g, b, 0xff]
 }
 
 /// The first `i` in `a..b` where `pred` holds, `b` if none: `pred` is false, then true, over the
@@ -412,6 +432,16 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
 
     // Every ROP2 mix, as Wine's dibdrv applies it (rop2_pixel); R2_NOP leaves the pixels.
     let (pen, rop2) = (dc.pen.1.0.to_pixel(), dc.rop2);
+    // A DIB section's pixels are B, G, R, X, the pen's X byte 0 (Wine: dibdrv rgb_to_pixel), and
+    // the mix applies to all 32 bits (issue 1001: the pen went in as R, G, B, A, red and blue
+    // swapped).
+    let bgrx = bitmap.bgrx;
+    let pen = if bgrx {
+        let [r, g, b, _] = pen;
+        [b, g, r, 0]
+    } else {
+        pen
+    };
     let from = dc.pos;
     dc.pos = POINT { x, y };
     // (Like Windows, the end point itself isn't drawn; points outside the bitmap are clipped.)
@@ -431,7 +461,11 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
             .and_then(|p| p.get_mut(..4))
             .and_then(|d| <&mut [u8; 4]>::try_from(d).ok())
         {
-            *dst = rop2_pixel(rop2, pen, *dst);
+            *dst = if bgrx {
+                rop2_pixel_32(rop2, pen, *dst)
+            } else {
+                rop2_pixel(rop2, pen, *dst)
+            };
         }
     });
     true
@@ -453,14 +487,64 @@ pub fn MoveToEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lppt: Ptr<POINT>) -
 }
 
 #[win32_derive::dllexport]
-pub fn SetLayout(_ctx: &mut Context, _hdc: HDC, _l: u32 /* DC_LAYOUT */) -> u32 {
+pub fn SetLayout(_ctx: &mut Context, _hdc: HDC, l: u32 /* DC_LAYOUT */) -> u32 {
+    const LAYOUT_RTL: u32 = 1;
+    if l & LAYOUT_RTL != 0 {
+        // (Issue 1015: ignored silently.)
+        crate::faked::faked!("gdi32", "SetLayout(LAYOUT_RTL): drawing isn't mirrored");
+    }
     0 // the previous layout: left to right
 }
 
+// provenance: wine-informed dlls/win32u/painting.c NtGdiSetPixel, dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel
+/// Wine: dlls/win32u/painting.c NtGdiSetPixel (an unknown DC is CLR_INVALID) and
+/// dlls/win32u/dibdrv/graphics.c dibdrv_SetPixel: the pixel set with the DC's ROP2 when it is
+/// inside the bitmap, and the color set returned either way. Drawn into a 32-bit top-down
+/// bitmap in device units (as LineTo); other bitmaps draw nothing (faked). Issue 1015: it drew
+/// nothing, logged only as a warning.
 #[win32_derive::dllexport]
-pub fn SetPixel(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _color: COLORREF) -> COLORREF {
-    log::warn!("SetPixel: not drawn");
-    _color
+pub fn SetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32, color: COLORREF) -> COLORREF {
+    let state = gdi32::lock();
+    let Some(dc) = state.dcs.get(hdc) else {
+        return COLORREF(0xffff_ffff); // CLR_INVALID
+    };
+    let (bitmap, rop2) = (dc.bitmap().clone(), dc.rop2);
+    drop(state);
+    let [r, g, b] = color.to_rgb();
+    let set = COLORREF::from_rgb(r, g, b);
+    if !bitmap.is_simple() {
+        crate::faked::faked!(
+            "gdi32",
+            "SetPixel into a bitmap that isn't 32-bit top-down: nothing drawn"
+        );
+        return set;
+    }
+    let (Ok(px), Ok(py)) = (u32::try_from(x), u32::try_from(y)) else {
+        return set;
+    };
+    if px >= bitmap.width || py >= bitmap.height {
+        return set;
+    }
+    let at = u64::from(py)
+        .saturating_mul(u64::from(bitmap.stride()))
+        .saturating_add(u64::from(px).saturating_mul(4));
+    let Some(addr) = u32::try_from(at)
+        .ok()
+        .and_then(|at| bitmap.pixels.checked_add(at))
+    else {
+        return set;
+    };
+    let Some(dst) = crate::guest::bytes_mut(&mut ctx.memory, addr, 4)
+        .and_then(|d| <&mut [u8; 4]>::try_from(d).ok())
+    else {
+        return set;
+    };
+    *dst = if bitmap.bgrx {
+        rop2_pixel_32(rop2, [b, g, r, 0], *dst)
+    } else {
+        rop2_pixel(rop2, [r, g, b, 0xff], *dst)
+    };
+    set
 }
 
 #[cfg(test)]

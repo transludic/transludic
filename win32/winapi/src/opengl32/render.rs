@@ -6,11 +6,15 @@
 #[cfg(target_family = "wasm")]
 pub use super::remote::Gl;
 #[cfg(target_family = "wasm")]
-use super::remote::{Framebuffer, Renderbuffer, Texture, UniformLocation};
+use super::remote::{
+    Buffer, Framebuffer, Program, Renderbuffer, Texture, UniformLocation, VertexArray,
+};
 #[cfg(not(target_family = "wasm"))]
 pub use glow::Context as Gl;
 #[cfg(not(target_family = "wasm"))]
-use glow::{Buffer, Framebuffer, HasContext, Renderbuffer, Texture, UniformLocation};
+use glow::{
+    Buffer, Framebuffer, HasContext, Program, Renderbuffer, Texture, UniformLocation, VertexArray,
+};
 use std::collections::HashMap;
 
 /// A share group's textures: guest name -> GL texture and the highest mip level uploaded.
@@ -144,6 +148,15 @@ pub struct Renderer {
     textured: Option<i32>,
     /// The texture bound now.
     bound: Option<Texture>,
+    /// The program, vertex array and vertex buffer every draw uses (`new`).
+    program: Program,
+    vao: VertexArray,
+    vbo: Buffer,
+    /// Whether the core profile (opengl32_core) drew through this GLES context since the GL 1.x
+    /// front last set its bindings (`lend`, `reclaim`).
+    lent: bool,
+    /// glDrawPixels' image (`draw_pixels`), made on first use; never a guest texture name.
+    pixels: Option<Texture>,
     /// The color and depth/stencil storage (format, buffer) of the offscreen framebuffer frames
     /// are drawn into (`fbo`), of the window's size times `scale`. Natively frames are read back
     /// from it; in the browser the page copies each finished one to its canvas, so the canvas
@@ -266,6 +279,10 @@ impl Renderer {
                 storage.push((format, attach(&gl, attachment, format, w, h)?));
             }
             gl.viewport(0, 0, w as i32, h as i32);
+            // The initial scissor box is the window (GL 1.1 spec 4.1.2); GLES's is the size of
+            // the surface the context was made with (none here, or the canvas before
+            // resize_canvas), not this framebuffer's (issue 1328).
+            gl.scissor(0, 0, w as i32, h as i32);
             #[cfg(target_family = "wasm")]
             gl.resize_canvas(w, h, scale);
             #[cfg(not(target_family = "wasm"))]
@@ -290,6 +307,11 @@ impl Renderer {
                 last: None,
                 textured: None,
                 bound: None,
+                program,
+                vao,
+                vbo,
+                lent: false,
+                pixels: None,
                 storage,
                 fbo,
                 small: None,
@@ -300,8 +322,13 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, d: &Draw, vertices: &[Vertex]) {
-        let gl = &self.gl;
         let tex = d.texture.and_then(|t| self.textures.get(&t)).map(|t| t.0);
+        self.draw_with(d, tex, vertices);
+    }
+
+    /// `draw` with the GL texture `tex` (None: untextured).
+    fn draw_with(&mut self, d: &Draw, tex: Option<Texture>, vertices: &[Vertex]) {
+        let gl = &self.gl;
         unsafe {
             // The program, vertex buffer and attributes are set once (new) and never change.
             let last = self.last.as_ref();
@@ -341,6 +368,109 @@ impl Renderer {
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
             gl.draw_arrays(glow::TRIANGLES, 0, vertices.len() as i32);
         }
+    }
+
+    /// glDrawPixels' fragments (GL 1.1 spec 3.6.4): the width x height RGBA8 image `rgba`
+    /// (bottom row first) drawn as a rectangle from window position (x0, y0) to (x1, y1) (the
+    /// raster position and that plus the zoomed size; x1 < x0 or y1 < y0 mirrors it), at window
+    /// depth `z` in [0, 1] (`depth_range`: GLES's glDepthRange, low and high), through the
+    /// per-fragment operations as set (scissor, alpha test, stencil, depth, blending). The
+    /// colour is the image's (GL_REPLACE), never textured or fogged. The viewport is the
+    /// window's during the draw; the caller sets its own again. Mesa: state_tracker
+    /// st_cb_drawpixels.c draws a textured quad the same way.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_pixels(
+        &mut self,
+        rgba: &[u8],
+        w: i32,
+        h: i32,
+        [x0, y0, x1, y1]: [f32; 4],
+        z: f32,
+        depth_range: [f32; 2],
+        alpha: (u32, f32),
+    ) {
+        let (fw, fh) = (self.width.max(1) as f32, self.height.max(1) as f32);
+        let ndc = |v: f32, size: f32| v * 2.0 / size - 1.0;
+        let [lo, hi] = depth_range;
+        // GLES maps clip z in [-1, 1] to [lo, hi]: the z that lands on `z`.
+        let zc = if hi > lo {
+            ((z - lo) * 2.0 / (hi - lo) - 1.0).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let (ax, ay, bx, by) = (ndc(x0, fw), ndc(y0, fh), ndc(x1, fw), ndc(y1, fh));
+        let v = |x: f32, y: f32, u: f32, t: f32| -> Vertex { [x, y, zc, 1., u, t, 1., 1., 1., 1.] };
+        let quad = [
+            v(ax, ay, 0., 0.),
+            v(bx, ay, 1., 0.),
+            v(bx, by, 1., 1.),
+            v(ax, ay, 0., 0.),
+            v(bx, by, 1., 1.),
+            v(ax, by, 0., 1.),
+        ];
+        let gl = &self.gl;
+        let tex = unsafe {
+            let t = match self.pixels {
+                Some(t) => t,
+                None => {
+                    let Ok(t) = gl.create_texture() else { return };
+                    gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                    for (p, v) in [
+                        (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+                        (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+                        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                    ] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+                    }
+                    self.pixels = Some(t);
+                    t
+                }
+            };
+            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                w,
+                h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(rgba)),
+            );
+            let k = self.scale as i32;
+            gl.viewport(
+                0,
+                0,
+                (self.width as i32).saturating_mul(k),
+                (self.height as i32).saturating_mul(k),
+            );
+            t
+        };
+        // Forget what the last draw set: this one changes the matrix, texture and environment.
+        self.last = None;
+        self.textured = None;
+        self.bound = None;
+        let mut mvp = [0.; 16];
+        for i in [0, 5, 10, 15] {
+            if let Some(m) = mvp.get_mut(i) {
+                *m = 1.;
+            }
+        }
+        let d = Draw {
+            mvp,
+            texture: None,
+            env: 2, // GL_REPLACE on an RGBA image (Draw::env)
+            alpha_func: alpha.0,
+            alpha_ref: alpha.1,
+            fog: [0.; 16],
+        };
+        self.draw_with(&d, Some(tex), &quad);
+        self.last = None;
+        self.textured = None;
+        self.bound = None;
     }
 
     /// The GL texture for a guest texture name, created on first use and left bound.
@@ -453,10 +583,11 @@ impl Renderer {
     }
 
     /// Follow a change of the window's size (the program changed resolution): resize what
-    /// is drawn into. The program sets its own viewport.
-    pub fn resize(&mut self, width: u32, height: u32) {
+    /// is drawn into; true if it changed. The program's viewport and scissor box stay as it
+    /// set them (front.rs follow_window_size gives them the new scale).
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
         if (width, height) == (self.width, self.height) || width == 0 || height == 0 {
-            return;
+            return false;
         }
         let scale = scale_for(width, height);
         log::info!(
@@ -476,6 +607,53 @@ impl Renderer {
         #[cfg(target_family = "wasm")]
         self.gl.resize_canvas(w, h, scale);
         (self.width, self.height, self.scale) = (width, height, scale);
+        true
+    }
+
+    /// The core profile (opengl32_core) is made current: it draws through this GLES context
+    /// with its own programs, vertex arrays, buffers, texture units, samplers and framebuffers.
+    pub fn lend(&mut self) {
+        self.lent = true;
+    }
+
+    /// A GL 1.x context is made current: if the core profile drew since `lend`, bind again what
+    /// the front's draws assume (`new`) and forget what the last draw set, so the next one sets
+    /// it all (issue 0874); true if it did. The front sets the state it mirrors itself
+    /// (front.rs apply_gles).
+    pub fn reclaim(&mut self) -> bool {
+        if !std::mem::take(&mut self.lent) {
+            return false;
+        }
+        let gl = &self.gl;
+        unsafe {
+            gl.use_program(Some(self.program));
+            gl.bind_vertex_array(Some(self.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_sampler(0, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+            gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+            gl.read_buffer(glow::COLOR_ATTACHMENT0);
+            // GL 1.1 has neither (the front never sets them): their initial values.
+            gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
+            gl.blend_color(0., 0., 0., 0.);
+            // Capabilities the core profile can enable (opengl32_core GLES_CAPS) that the front
+            // never sets: their initial value, off (GL 1.1 has none of them; Mesa keeps each
+            // per context and starts them FALSE: main/multisample.c _mesa_init_multisample for
+            // the two sample-coverage ones, ctx->RasterDiscard of the zeroed context,
+            // main/enable.c _mesa_set_enable).
+            // Left on, rasterizer discard drops every GL 1.x draw and clear. The core profile
+            // has no glSampleCoverage, so the coverage value is still its initial one.
+            gl.disable(glow::RASTERIZER_DISCARD);
+            gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE);
+            gl.disable(glow::SAMPLE_COVERAGE);
+        }
+        self.last = None;
+        self.textured = None;
+        self.bound = None;
+        true
     }
 
     /// The framebuffer frames are drawn into (the core profile's framebuffer 0).
