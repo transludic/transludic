@@ -723,7 +723,7 @@ pub mod ILockBytes {
         if off_lo > size {
             return E_FAIL;
         }
-        let len = (size - off_lo).min(cb);
+        let len = size.saturating_sub(off_lo).min(cb);
         read_global(ctx, g, off_lo, pv, len);
         put32(ctx, pcbRead, len);
         if len == cb { 0 } else { STG_E_READFAULT }
