@@ -245,6 +245,16 @@ fn alloc(ctx: &mut Context, n: u32) -> u32 {
     })
 }
 
+/// `bytes` and a NUL in a new block of at least `min` bytes (the caller frees it).
+fn put_cstr(ctx: &mut Context, bytes: &[u8], min: u32) -> u32 {
+    let len = bytes.len() as u32;
+    let buf = alloc(ctx, len.saturating_add(1).max(min));
+    // One NUL byte: a u32 ran 3 bytes past the block (review of 1381).
+    crate::guest::write_bytes(&mut ctx.memory, buf, bytes);
+    crate::guest::write_bytes(&mut ctx.memory, buf.wrapping_add(len), &[0]);
+    buf
+}
+
 fn free(ctx: &mut Context, addr: u32) {
     if addr != 0 {
         with_state(|s| {
@@ -310,14 +320,18 @@ fn create_file_of(ctx: &mut Context, path: u32, mode: u32) -> u32 {
     };
     // Wine: an existing file is looked for along the search path (SearchPathA: the program's
     // directory, the current one, the system ones), as OpenFile does.
+    // kernel32's search itself, not SearchPathA's ANSI result (a byte per UTF-16 unit, so a name
+    // outside Latin-1 wouldn't open again); the found path goes to CreateFileA as UTF-8, as
+    // mmioOpenW narrowed the name (review of 1381).
     let mut found = 0;
     if mode & MMIO_CREATE == 0 {
-        const MAX_PATH: u32 = 260;
-        found = alloc(ctx, MAX_PATH);
-        let n = kernel32::SearchPathA(ctx, 0, path, 0, MAX_PATH, found, 0);
-        if n == 0 || n >= MAX_PATH {
-            free(ctx, found);
-            return HFILE_ERROR;
+        const MAX_PATH: usize = 260;
+        let name = ctx.memory.read_str(path);
+        match kernel32::search_path(None, &name, None) {
+            Some(full) if !name.trim_start_matches(' ').is_empty() && full.len() < MAX_PATH => {
+                found = put_cstr(ctx, full.as_bytes(), 0);
+            }
+            _ => return HFILE_ERROR,
         }
     }
     let path = if found != 0 { found } else { path };
@@ -723,9 +737,7 @@ fn open(ctx: &mut Context, name: u32, refinfo: u32, flags: u32) -> u32 {
         let (ok, full) = parse(ctx, name, refinfo, flags);
         if ok {
             let len = full.len() as u32;
-            let buf = alloc(ctx, len.saturating_add(1));
-            crate::guest::write_bytes(&mut ctx.memory, buf, &full);
-            wr(ctx, buf.wrapping_add(len), 0);
+            let buf = put_cstr(ctx, &full, 0);
             copy(ctx, name, buf, len.saturating_add(1));
             free(ctx, buf);
         }
@@ -876,10 +888,7 @@ pub fn mmioOpenW(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, dwOpenFlag
         at = at.wrapping_add(2);
     }
     let narrow: Vec<u8> = String::from_utf16_lossy(&wide).into_bytes();
-    let len = (narrow.len() as u32).saturating_add(1).max(260);
-    let a = alloc(ctx, len);
-    crate::guest::write_bytes(&mut ctx.memory, a, &narrow);
-    wr(ctx, a.wrapping_add(narrow.len() as u32), 0);
+    let a = put_cstr(ctx, &narrow, 260);
     if dwOpenFlags & (MMIO_PARSE | MMIO_EXIST) == 0 {
         let r = open(ctx, a, lpmmioinfo, dwOpenFlags);
         free(ctx, a);
@@ -890,10 +899,10 @@ pub fn mmioOpenW(ctx: &mut Context, szFilename: u32, lpmmioinfo: u32, dwOpenFlag
     let (ok, full) = parse(ctx, a, lpmmioinfo, dwOpenFlags);
     free(ctx, a);
     if ok || full.len() > PARSE_MAX {
-        let text = String::from_utf8_lossy(full.get(..PARSE_MAX.min(full.len())).unwrap_or(&[]))
-            .into_owned();
+        // kernel32's ANSI path is a byte per UTF-16 unit (GetFullPathNameA): widened back.
+        let units = full.get(..PARSE_MAX.min(full.len())).unwrap_or(&[]);
         let mut at = szFilename;
-        for c in text.encode_utf16().chain([0]) {
+        for c in units.iter().map(|&b| u16::from(b)).chain([0]) {
             if crate::Ptr::<u16>::new(at)
                 .write(&mut ctx.memory, c)
                 .is_none()
@@ -1422,3 +1431,7 @@ mod mmio_tests;
 #[cfg(test)]
 #[path = "mmio_parse_tests.rs"]
 mod mmio_parse_tests;
+
+#[cfg(test)]
+#[path = "mmio_review_tests.rs"]
+mod mmio_review_tests;
