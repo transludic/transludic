@@ -684,13 +684,19 @@ impl MessageQueue {
     }
 }
 
+// Wine: dlls/user32/message.c DispatchMessageA (an A message to the window procedure)
 #[win32_derive::dllexport]
 pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
-    DispatchMessageW(ctx, lpMsg)
+    dispatch_message(ctx, lpMsg, false)
 }
 
+// Wine: dlls/user32/message.c DispatchMessageW
 #[win32_derive::dllexport]
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
+    dispatch_message(ctx, lpMsg, true)
+}
+
+fn dispatch_message(ctx: &mut Context, lpMsg: Ptr<MSG>, wide: bool) -> u32 {
     // Wine: dlls/user32/message.c DispatchMessageW reads *msg (a bad pointer faults:
     // guest::bad_pointer).
     let Some(msg) = lpMsg.read(&ctx.memory) else {
@@ -726,7 +732,11 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     let ret = if hwnd == 0 {
         0
     } else if state().windows.borrow().windows.contains_key(&hwnd) {
-        super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
+        // (The message's kind for the window procedure only: a TIMERPROC or the legacy
+        // class procedure above and below never see it.)
+        super::wnd::send_kind(wide, || {
+            super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
+        })
     } else if let Some(wndproc) = wndclass {
         // (An unknown window goes to the registered class's procedure, as it did before: the
         // single-window path's window isn't in the table.) Its result is DispatchMessage's.
@@ -1370,8 +1380,14 @@ fn accelerators(ctx: &Context, table: u32) -> Vec<(u16, u16, u16)> {
     let mut out = Vec::new();
     let mut at = table;
     while table != 0 && out.len() < 0x1000 {
-        let Some(b) = crate::guest::bytes(&ctx.memory, at, 8) else { break };
-        let w = |i: usize| b.get(i..i.saturating_add(2)).and_then(|c| c.try_into().ok()).map_or(0, u16::from_le_bytes);
+        let Some(b) = crate::guest::bytes(&ctx.memory, at, 8) else {
+            break;
+        };
+        let w = |i: usize| {
+            b.get(i..i.saturating_add(2))
+                .and_then(|c| c.try_into().ok())
+                .map_or(0, u16::from_le_bytes)
+        };
         let (flags, key, cmd) = (w(0), w(2), w(4));
         out.push((flags & 0x7f, key, cmd));
         if flags & 0x80 != 0 {
@@ -1397,9 +1413,21 @@ const FALT: u16 = 0x10;
 /// WM_INITMENU/WM_INITMENUPOPUP is sent and no menu item's state (nor capture or a disabled
 /// window, which Wine checks only for menu commands) holds the command back, reported.
 // provenance: wine-informed dlls/win32u/menu.c translate_accelerator, NtUserTranslateAccelerator
-fn translate_accelerator(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: u32, ansi: bool) -> i32 {
-    let Some(b) = crate::guest::bytes(&ctx.memory, msg, 16) else { return 0 };
-    let d = |i: usize| b.get(i..i.saturating_add(4)).and_then(|c| c.try_into().ok()).map_or(0, u32::from_le_bytes);
+fn translate_accelerator(
+    ctx: &mut Context,
+    hwnd: HWND,
+    table: HACCEL,
+    msg: u32,
+    ansi: bool,
+) -> i32 {
+    let Some(b) = crate::guest::bytes(&ctx.memory, msg, 16) else {
+        return 0;
+    };
+    let d = |i: usize| {
+        b.get(i..i.saturating_add(4))
+            .and_then(|c| c.try_into().ok())
+            .map_or(0, u32::from_le_bytes)
+    };
     let (message, mut wparam, lparam) = (d(4), d(8), d(12));
     const WM_KEYDOWN: u32 = 0x100;
     const WM_CHAR: u32 = 0x102;
@@ -1440,7 +1468,10 @@ fn translate_accelerator(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: u32,
         }
         // (Wine checks capture, a disabled window and the item's state only for a command found
         // in the window's or system menu; there are no menus here, so it is always sent.)
-        crate::faked::faked!("user32", "TranslateAccelerator: no menu, no WM_INITMENU and no menu item state check");
+        crate::faked::faked!(
+            "user32",
+            "TranslateAccelerator: no menu, no WM_INITMENU and no menu item state check"
+        );
         const WM_COMMAND: u32 = 0x111;
         super::send_message(ctx, hwnd.to_raw(), WM_COMMAND, 0x10000 | u32::from(cmd), 0);
         return 1;
@@ -1562,6 +1593,7 @@ pub fn PostMessageA(
     post_window_message(ctx, hWnd, Msg, wParam, lParam)
 }
 
+// Wine: dlls/user32/message.c SendMessageW (a W message to the window procedure)
 #[win32_derive::dllexport]
 pub fn SendMessageW(
     ctx: &mut Context,
@@ -1570,7 +1602,9 @@ pub fn SendMessageW(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> u32 {
-    super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    super::wnd::send_kind(true, || {
+        super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    })
 }
 
 /// Wine: dlls/user32/message.c SendMessageA (the message to the window procedure, its result).
@@ -1593,7 +1627,9 @@ pub fn SendMessageA(
             log::info!("edit: {}", line.trim_end());
         }
     }
-    super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    super::wnd::send_kind(false, || {
+        super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    })
 }
 
 #[cfg(test)]

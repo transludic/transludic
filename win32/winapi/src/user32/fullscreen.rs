@@ -1,0 +1,142 @@
+//! A window moved with the messages Windows sends (WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED,
+//! and DefWindowProc's WM_MOVE and WM_SIZE), for the windows DirectDraw puts over the display
+//! mode (ddmode: scratchpad ddc5/ddmode-design.md). A program's own SetWindowPos still sends
+//! none of them (window.rs SetWindowPos).
+// provenance-default: wine-informed (Wine cites per function)
+
+use runtime::Context;
+
+use crate::{RECT, user32::HWND};
+
+const WM_MOVE: u32 = 0x0003;
+const WM_SIZE: u32 = 0x0005;
+const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+pub const SWP_NOSIZE: u32 = 0x0001;
+pub const SWP_NOMOVE: u32 = 0x0002;
+pub const SWP_NOZORDER: u32 = 0x0004;
+pub const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_NOCLIENTSIZE: u32 = 0x0800;
+const SWP_NOCLIENTMOVE: u32 = 0x1000;
+
+/// A window's rect: a table window's, or the legacy host window's (its position and size).
+pub fn window_rect(hwnd: u32) -> Option<RECT> {
+    if let Some(r) = super::get_rect(HWND::from_raw(hwnd)) {
+        return Some(r);
+    }
+    let host = super::state().window.borrow().clone()?;
+    let w = host.borrow();
+    if w.hwnd.to_raw() != hwnd {
+        return None;
+    }
+    let (cw, ch) = w.guest_size.unwrap_or((w.width, w.height));
+    Some(RECT {
+        left: w.x,
+        top: w.y,
+        right: w.x.wrapping_add(cw as i32),
+        bottom: w.y.wrapping_add(ch as i32),
+    })
+}
+
+/// SetWindowPos with its messages: WM_WINDOWPOSCHANGING (the procedure may change the WINDOWPOS
+/// it points at; its position and size are used), the move, then WM_WINDOWPOSCHANGED (with
+/// SWP_NOCLIENTMOVE/NOCLIENTSIZE when the position/size stayed, as DefWindowProc's WM_MOVE and
+/// WM_SIZE read them). The WINDOWPOS lives on the guest stack; no user32 or host borrow is held
+/// while a procedure runs, so it may call back into user32 or DirectDraw.
+// Wine: dlls/win32u/window.c NtUserSetWindowPos -> set_window_pos: WM_WINDOWPOSCHANGING
+// (SWP_NOSENDCHANGING not given), the move, WM_WINDOWPOSCHANGED.
+#[allow(clippy::too_many_arguments)]
+pub fn set_window_pos_notified(
+    ctx: &mut Context,
+    hwnd: u32,
+    insert_after: u32,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> bool {
+    let Some(old) = window_rect(hwnd) else {
+        return false;
+    };
+    let saved_esp = ctx.cpu.regs.esp;
+    let wp = (saved_esp.wrapping_sub(0x40)) & !0xf;
+    ctx.cpu.regs.esp = wp;
+    let write = |ctx: &mut Context, v: [u32; 7]| ctx.memory.write::<[u32; 7]>(wp, v);
+    write(
+        ctx,
+        [
+            hwnd,
+            insert_after,
+            x as u32,
+            y as u32,
+            cx as u32,
+            cy as u32,
+            flags,
+        ],
+    );
+    super::wnd::send_to_window(ctx, hwnd, WM_WINDOWPOSCHANGING, 0, wp);
+    let [_, after, nx, ny, ncx, ncy, nflags] = ctx.memory.read::<[u32; 7]>(wp);
+    let (nx, ny, ncx, ncy) = (nx as i32, ny as i32, ncx as i32, ncy as i32);
+    let (px, py) = if nflags & SWP_NOMOVE != 0 {
+        (old.left, old.top)
+    } else {
+        (nx, ny)
+    };
+    let (pw, ph) = if nflags & SWP_NOSIZE != 0 {
+        rect_size(old)
+    } else {
+        (ncx, ncy)
+    };
+    super::SetWindowPos(ctx, HWND::from_raw(hwnd), after, px, py, pw, ph, nflags);
+    let now = window_rect(hwnd).unwrap_or(old);
+    let mut changed = nflags;
+    if (now.left, now.top) == (old.left, old.top) {
+        changed |= SWP_NOCLIENTMOVE;
+    }
+    if rect_size(now) == rect_size(old) {
+        changed |= SWP_NOCLIENTSIZE;
+    }
+    write(
+        ctx,
+        [
+            hwnd,
+            after,
+            now.left as u32,
+            now.top as u32,
+            rect_size(now).0 as u32,
+            rect_size(now).1 as u32,
+            changed,
+        ],
+    );
+    super::wnd::send_to_window(ctx, hwnd, WM_WINDOWPOSCHANGED, 0, wp);
+    ctx.cpu.regs.esp = saved_esp;
+    true
+}
+
+/// DefWindowProc's WM_WINDOWPOSCHANGED: WM_MOVE unless SWP_NOCLIENTMOVE, WM_SIZE
+/// (SIZE_RESTORED, the client size) unless SWP_NOCLIENTSIZE. Windows here have no frame: the
+/// client area is the window. Wine: dlls/win32u/defwnd.c handle_window_pos_changed.
+pub fn window_pos_changed(ctx: &mut Context, hwnd: u32, winpos: u32) {
+    let Some(v) = crate::Ptr::<[u32; 7]>::new(winpos).read(&ctx.memory) else {
+        crate::guest::bad_pointer("DefWindowProc(WM_WINDOWPOSCHANGED)", winpos);
+        return;
+    };
+    let Some(r) = window_rect(hwnd) else {
+        return;
+    };
+    let flags = v[6];
+    if flags & SWP_NOCLIENTMOVE == 0 {
+        let l = ((r.top as u32) & 0xffff) << 16 | ((r.left as u32) & 0xffff);
+        super::wnd::send_to_window(ctx, hwnd, WM_MOVE, 0, l);
+    }
+    if flags & SWP_NOCLIENTSIZE == 0 {
+        let (w, h) = (rect_size(r).0 as u32, rect_size(r).1 as u32);
+        super::wnd::send_to_window(ctx, hwnd, WM_SIZE, 0, (h & 0xffff) << 16 | (w & 0xffff));
+    }
+}
+
+/// A rectangle's width and height (wrapping, as Win32's LONG arithmetic on a bad rectangle).
+fn rect_size(r: crate::RECT) -> (i32, i32) {
+    (r.right.wrapping_sub(r.left), r.bottom.wrapping_sub(r.top))
+}

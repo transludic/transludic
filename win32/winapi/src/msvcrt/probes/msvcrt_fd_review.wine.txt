@@ -1,0 +1,8 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7AAA0000: builtin
+_dup2(closed src, open dst)=-1 errno=9 dst_handle=kept _write(dst)=1 errno=0
+_pipe(0) under _fmode=BINARY: 0 setmode(rd,TEXT) old=0x8000 setmode(wr,TEXT) old=0x8000
+_pipe(0) under _fmode=TEXT: 0 setmode(rd,BINARY) old=0x4000
+_mktemp(e9 template)=tmpl bytes: e9 61 62 61 len=9 nul_at_9=1
+dup of fd 1 after _dup2(f,1): _get_osfhandle(saved) is f's=0 same type as fd 1's=0
+GetStdHandle(STD_OUTPUT) after restore=old

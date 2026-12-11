@@ -1038,12 +1038,19 @@ pub fn isleadbyte(_ctx: &mut Context, _c: i32) -> i32 {
     0
 }
 
-/// The C locale (code page 0 to _setmbcp) has no lead bytes.
+/// _M1 (4) when the low byte of `c` leads a two-byte character in _setmbcp's code page (none in a
+/// single-byte one, the C locale's start).
 // Wine: dlls/msvcrt/mbcs.c _ismbblead (_ismbblead_l): mbctype[c + 1] & _M1, which only a
-// multibyte code page (_setmbcp(932) and the like) sets.
+// multibyte code page (_setmbcp(932) and the like) sets. Microsoft's 6.00 and 7.10: 0x81, 0x83
+// and 0xE0 lead in 932, 936, 949 and 950, 0xA1 in all but 932 (msvcrt_dir_exports probe).
 #[win32_derive::dllexport(cdecl)]
-pub fn _ismbblead(_ctx: &mut Context, _c: u32) -> i32 {
-    0
+pub fn _ismbblead(_ctx: &mut Context, c: u32) -> i32 {
+    // _M1 (mbctype.h), the flag Wine returns (mbctype[c + 1] & _M1).
+    if super::mbcp::is_lead_byte(c as u8) {
+        4
+    } else {
+        0
+    }
 }
 
 /// strcmp, as _mbscmp is in a single-byte code page.

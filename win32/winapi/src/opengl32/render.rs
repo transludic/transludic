@@ -155,6 +155,8 @@ pub struct Renderer {
     /// Whether the core profile (opengl32_core) drew through this GLES context since the GL 1.x
     /// front last set its bindings (`lend`, `reclaim`).
     lent: bool,
+    /// glDrawPixels' image (`draw_pixels`), made on first use; never a guest texture name.
+    pixels: Option<Texture>,
     /// The color and depth/stencil storage (format, buffer) of the offscreen framebuffer frames
     /// are drawn into (`fbo`), of the window's size times `scale`. Natively frames are read back
     /// from it; in the browser the page copies each finished one to its canvas, so the canvas
@@ -165,8 +167,26 @@ pub struct Renderer {
     /// At a scale above 1: a framebuffer of the program's size and its color storage, made
     /// when first needed, which frames are downsampled into to be read back (`bind_read`).
     small: Option<(Framebuffer, Renderbuffer)>,
+    /// The front colour buffer (glDrawBuffer/glReadBuffer GL_FRONT, issue 1339): a framebuffer
+    /// with colour storage of its own and the back buffer's depth/stencil (the window has one),
+    /// made when a program first selects GL_FRONT. `fbo` is the back buffer. Until then
+    /// SwapBuffers copies nothing and frames are shown from `fbo`; once made, SwapBuffers
+    /// copies the back buffer into it (`swap`) and frames are shown from it.
+    front: Option<(Framebuffer, Renderbuffer)>,
+    /// The buffers glDrawBuffer and glReadBuffer select (`set_buffers`).
+    draw: ColorBuffer,
+    read: ColorBuffer,
     #[cfg(not(target_family = "wasm"))]
     readback: Readback,
+}
+
+/// A window colour buffer that draws or reads go to (GL 1.1 spec 4.2.1, 4.3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorBuffer {
+    Back,
+    Front,
+    /// GL_NONE: colour writes are discarded (no read comes here: the front end refuses them).
+    None,
 }
 
 /// Natively, frames are read back a frame late (see Renderer::read_frame_late).
@@ -309,9 +329,13 @@ impl Renderer {
                 vao,
                 vbo,
                 lent: false,
+                pixels: None,
                 storage,
                 fbo,
                 small: None,
+                front: None,
+                draw: ColorBuffer::Back,
+                read: ColorBuffer::Back,
                 #[cfg(not(target_family = "wasm"))]
                 readback,
             })
@@ -319,8 +343,13 @@ impl Renderer {
     }
 
     pub fn draw(&mut self, d: &Draw, vertices: &[Vertex]) {
-        let gl = &self.gl;
         let tex = d.texture.and_then(|t| self.textures.get(&t)).map(|t| t.0);
+        self.draw_with(d, tex, vertices);
+    }
+
+    /// `draw` with the GL texture `tex` (None: untextured).
+    fn draw_with(&mut self, d: &Draw, tex: Option<Texture>, vertices: &[Vertex]) {
+        let gl = &self.gl;
         unsafe {
             // The program, vertex buffer and attributes are set once (new) and never change.
             let last = self.last.as_ref();
@@ -360,6 +389,109 @@ impl Renderer {
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
             gl.draw_arrays(glow::TRIANGLES, 0, vertices.len() as i32);
         }
+    }
+
+    /// glDrawPixels' fragments (GL 1.1 spec 3.6.4): the width x height RGBA8 image `rgba`
+    /// (bottom row first) drawn as a rectangle from window position (x0, y0) to (x1, y1) (the
+    /// raster position and that plus the zoomed size; x1 < x0 or y1 < y0 mirrors it), at window
+    /// depth `z` in [0, 1] (`depth_range`: GLES's glDepthRange, low and high), through the
+    /// per-fragment operations as set (scissor, alpha test, stencil, depth, blending). The
+    /// colour is the image's (GL_REPLACE), never textured or fogged. The viewport is the
+    /// window's during the draw; the caller sets its own again. Mesa: state_tracker
+    /// st_cb_drawpixels.c draws a textured quad the same way.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_pixels(
+        &mut self,
+        rgba: &[u8],
+        w: i32,
+        h: i32,
+        [x0, y0, x1, y1]: [f32; 4],
+        z: f32,
+        depth_range: [f32; 2],
+        alpha: (u32, f32),
+    ) {
+        let (fw, fh) = (self.width.max(1) as f32, self.height.max(1) as f32);
+        let ndc = |v: f32, size: f32| v * 2.0 / size - 1.0;
+        let [lo, hi] = depth_range;
+        // GLES maps clip z in [-1, 1] to [lo, hi]: the z that lands on `z`.
+        let zc = if hi > lo {
+            ((z - lo) * 2.0 / (hi - lo) - 1.0).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let (ax, ay, bx, by) = (ndc(x0, fw), ndc(y0, fh), ndc(x1, fw), ndc(y1, fh));
+        let v = |x: f32, y: f32, u: f32, t: f32| -> Vertex { [x, y, zc, 1., u, t, 1., 1., 1., 1.] };
+        let quad = [
+            v(ax, ay, 0., 0.),
+            v(bx, ay, 1., 0.),
+            v(bx, by, 1., 1.),
+            v(ax, ay, 0., 0.),
+            v(bx, by, 1., 1.),
+            v(ax, by, 0., 1.),
+        ];
+        let gl = &self.gl;
+        let tex = unsafe {
+            let t = match self.pixels {
+                Some(t) => t,
+                None => {
+                    let Ok(t) = gl.create_texture() else { return };
+                    gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                    for (p, v) in [
+                        (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+                        (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+                        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                    ] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+                    }
+                    self.pixels = Some(t);
+                    t
+                }
+            };
+            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                w,
+                h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(rgba)),
+            );
+            let k = self.scale as i32;
+            gl.viewport(
+                0,
+                0,
+                (self.width as i32).saturating_mul(k),
+                (self.height as i32).saturating_mul(k),
+            );
+            t
+        };
+        // Forget what the last draw set: this one changes the matrix, texture and environment.
+        self.last = None;
+        self.textured = None;
+        self.bound = None;
+        let mut mvp = [0.; 16];
+        for i in [0, 5, 10, 15] {
+            if let Some(m) = mvp.get_mut(i) {
+                *m = 1.;
+            }
+        }
+        let d = Draw {
+            mvp,
+            texture: None,
+            env: 2, // GL_REPLACE on an RGBA image (Draw::env)
+            alpha_func: alpha.0,
+            alpha_ref: alpha.1,
+            fog: [0.; 16],
+        };
+        self.draw_with(&d, Some(tex), &quad);
+        self.last = None;
+        self.textured = None;
+        self.bound = None;
     }
 
     /// The GL texture for a guest texture name, created on first use and left bound.
@@ -492,6 +624,9 @@ impl Renderer {
             if let Some((_, rb)) = self.small {
                 size(&self.gl, rb, glow::RGBA8, width, height);
             }
+            if let Some((_, rb)) = self.front {
+                size(&self.gl, rb, glow::RGBA8, w, h);
+            }
         }
         #[cfg(target_family = "wasm")]
         self.gl.resize_canvas(w, h, scale);
@@ -501,8 +636,24 @@ impl Renderer {
 
     /// The core profile (opengl32_core) is made current: it draws through this GLES context
     /// with its own programs, vertex arrays, buffers, texture units, samplers and framebuffers.
-    pub fn lend(&mut self) {
-        self.lent = true;
+    /// The program's glDrawBuffer(GL_NONE) is per-framebuffer GLES state on `fbo`, which is
+    /// also the core profile's framebuffer 0: put it back to colour attachment 0 (the core
+    /// context's own initial GL_BACK, GL 3.3 core 4.2.1), as `reclaim` sets it again for the
+    /// front. Only when the context comes from the GL 1.x front, which is when this returns
+    /// true (the caller then sets the core's state again, opengl32_core state.rs `retake`):
+    /// lent already (the core made current again, e.g. after wglMakeCurrent(NULL), which
+    /// reclaims nothing), the GLES state is the core's own, and its cached bindings must stay
+    /// true.
+    pub fn lend(&mut self) -> bool {
+        if std::mem::replace(&mut self.lent, true) {
+            return false;
+        }
+        unsafe {
+            self.gl
+                .bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+            self.gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
+        }
+        true
     }
 
     /// A GL 1.x context is made current: if the core profile drew since `lend`, bind again what
@@ -525,6 +676,8 @@ impl Renderer {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
             gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
             gl.read_buffer(glow::COLOR_ATTACHMENT0);
+            // The program's draw and read buffers (glDrawBuffer, glReadBuffer).
+            self.bind_buffers();
             // GL 1.1 has neither (the front never sets them): their initial values.
             gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
             gl.blend_color(0., 0., 0., 0.);
@@ -584,15 +737,30 @@ impl Renderer {
     /// In the browser: the frame is done, and the page shows it.
     #[cfg(target_family = "wasm")]
     pub fn present(&self) {
+        self.present_with(|fb, w, h| self.gl.present(fb, w, h));
+    }
+
+    /// `present` through `show` (the page's Present op, web/webgl.ts case 48, which leaves the
+    /// shown framebuffer bound for drawing): then the program's draw and read buffers are bound
+    /// again, or the next frame would draw into the front buffer once there is one.
+    pub(super) fn present_with(&self, show: impl FnOnce(Framebuffer, u32, u32)) {
         let k = self.scale;
-        self.gl.present(self.fbo, self.width * k, self.height * k);
+        show(
+            self.shown(),
+            self.width.saturating_mul(k),
+            self.height.saturating_mul(k),
+        );
+        if !self.lent {
+            self.bind_buffers();
+        }
     }
 
     /// Have reads read the frame at the program's size: at a scale above 1, a copy of it
     /// downsampled with linear filtering (an average of 2x2 pixels at scale 2), so the program
     /// gets the pixels it asked for (glReadPixels: Deus Ex's `shot`). `done_reading` goes back
     /// to drawing.
-    fn bind_read(&mut self) -> Result<(), String> {
+    fn bind_read(&mut self, src: Framebuffer) -> Result<(), String> {
+        unsafe { self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(src)) };
         if self.scale == 1 {
             return Ok(());
         }
@@ -606,7 +774,7 @@ impl Renderer {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb));
                     let (format, attachment) = (glow::RGBA8, glow::COLOR_ATTACHMENT0);
                     let rb = attach(gl, attachment, format, self.width, self.height)?;
-                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fbo));
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(src));
                     self.small = Some((fb, rb));
                     fb
                 }
@@ -626,8 +794,124 @@ impl Renderer {
     }
 
     fn done_reading(&self) {
-        if self.scale != 1 {
+        if !self.lent {
+            self.bind_buffers();
+        } else if self.scale != 1 {
+            // The core profile's framebuffer 0 is the back buffer: drawing there again (it
+            // binds its own framebuffers afterwards: opengl32_core after_present).
             unsafe { self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo)) };
+        }
+    }
+
+    /// The framebuffer of a colour buffer (GL_NONE: the back buffer's, drawn with no colour
+    /// output).
+    fn framebuffer(&self, b: ColorBuffer) -> Framebuffer {
+        match (b, self.front) {
+            (ColorBuffer::Front, Some((fb, _))) => fb,
+            _ => self.fbo,
+        }
+    }
+
+    /// The framebuffer frames are shown from: the front buffer once there is one (see
+    /// `front`), and while the core profile has the context (it draws and swaps the back
+    /// buffer, its framebuffer 0), the back buffer.
+    fn shown(&self) -> Framebuffer {
+        match self.front {
+            Some((fb, _)) if !self.lent => fb,
+            _ => self.fbo,
+        }
+    }
+
+    /// Bind the program's draw and read buffers: draws, clears and glDrawPixels go to the draw
+    /// framebuffer, glReadPixels and glCopyTexImage2D read the read framebuffer.
+    fn bind_buffers(&self) {
+        let gl = &self.gl;
+        let out = match self.draw {
+            ColorBuffer::None => glow::NONE,
+            _ => glow::COLOR_ATTACHMENT0,
+        };
+        unsafe {
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.framebuffer(self.draw)));
+            gl.draw_buffers(&[out]);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.framebuffer(self.read)));
+        }
+    }
+
+    /// glDrawBuffer/glReadBuffer (GL 1.1 spec 4.2.1, 4.3.2): the buffers draws go to and reads
+    /// come from. The front buffer is made on first use (`front`).
+    /// Mesa: main/buffers.c _mesa_drawbuffers, _mesa_readbuffer.
+    pub fn set_buffers(&mut self, draw: ColorBuffer, read: ColorBuffer) {
+        if (draw, read) == (self.draw, self.read) {
+            return;
+        }
+        let wants_front = draw == ColorBuffer::Front || read == ColorBuffer::Front;
+        if wants_front && self.front.is_none() {
+            if let Err(e) = self.make_front() {
+                log::error!("OpenGL: front buffer: {e}");
+            }
+        }
+        (self.draw, self.read) = (draw, read);
+        self.bind_buffers();
+    }
+
+    /// Make the front buffer (`front`), holding what the back buffer holds now: until it is
+    /// made SwapBuffers keeps no copy, and the frame shown is the back buffer's.
+    fn make_front(&mut self) -> Result<(), String> {
+        let gl = &self.gl;
+        let k = self.scale;
+        let (w, h) = (self.width.saturating_mul(k), self.height.saturating_mul(k));
+        let depth = self
+            .storage
+            .iter()
+            .find(|&&(f, _)| f == glow::DEPTH24_STENCIL8)
+            .map(|&(_, rb)| rb);
+        unsafe {
+            let fb = gl.create_framebuffer()?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb));
+            let rb = attach(gl, glow::COLOR_ATTACHMENT0, glow::RGBA8, w, h)?;
+            gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_STENCIL_ATTACHMENT,
+                glow::RENDERBUFFER,
+                depth,
+            );
+            self.front = Some((fb, rb));
+            self.copy_back_to(fb);
+        }
+        Ok(())
+    }
+
+    /// Copy the back buffer's colour into `dst` (unscissored: a blit is clipped only by the
+    /// scissor test), then bind the program's buffers again.
+    fn copy_back_to(&self, dst: Framebuffer) {
+        let gl = &self.gl;
+        let k = self.scale as i32;
+        let (w, h) = (
+            (self.width as i32).saturating_mul(k),
+            (self.height as i32).saturating_mul(k),
+        );
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fbo));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(dst));
+            if self.scissor {
+                gl.disable(glow::SCISSOR_TEST);
+            }
+            let (mask, filter) = (glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, mask, filter);
+            if self.scissor {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+        }
+        self.bind_buffers();
+    }
+
+    /// SwapBuffers: the back buffer's colour is copied to the front buffer, if there is one,
+    /// and the back buffer keeps it (Windows leaves the back buffer undefined after a swap;
+    /// piglit gl-1.0/swapbuffers-behavior accepts a copy). While the core profile has the
+    /// context nothing is copied: frames are shown from the back buffer (`shown`).
+    pub fn swap(&mut self) {
+        if let (Some((fb, _)), false) = (self.front, self.lent) {
+            self.copy_back_to(fb);
         }
     }
 
@@ -638,15 +922,16 @@ impl Renderer {
     /// latency).
     #[cfg(not(target_family = "wasm"))]
     pub fn read_frame_late(&mut self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        let shown = self.shown();
         if self.readback.sync {
             out.resize((self.width * self.height * 4) as usize, 0);
-            self.read_rect(0, 0, self.width as i32, self.height as i32, out);
+            self.read_rect_of(shown, 0, 0, self.width as i32, self.height as i32, out);
             return Some((self.width, self.height));
         }
         // The window shows frames at the program's size (its pixels are in guest memory, see
         // user32): drawn at a higher scale, they are downsampled first. (The browser's canvas
         // shows them whole.)
-        if let Err(e) = self.bind_read() {
+        if let Err(e) = self.bind_read(shown) {
             log::error!("OpenGL: {e}");
         }
         let gl = &self.gl;
@@ -695,8 +980,29 @@ impl Renderer {
 
     /// A rectangle of what is drawn so far, in the program's pixels, as RGBA rows, bottom row
     /// first.
+    ///
+    /// While the core profile has the context, its framebuffer 0: the back buffer, whatever
+    /// the GL 1.x program's glReadBuffer.
     pub fn read_rect(&mut self, x: i32, y: i32, width: i32, height: i32, out: &mut [u8]) {
-        if let Err(e) = self.bind_read() {
+        let src = if self.lent {
+            self.fbo
+        } else {
+            self.framebuffer(self.read)
+        };
+        self.read_rect_of(src, x, y, width, height, out);
+    }
+
+    /// `read_rect` of the framebuffer `src`.
+    fn read_rect_of(
+        &mut self,
+        src: Framebuffer,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        out: &mut [u8],
+    ) {
+        if let Err(e) = self.bind_read(src) {
             log::error!("OpenGL: {e}");
         }
         unsafe {

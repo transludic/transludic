@@ -433,7 +433,8 @@ pub fn GlobalReAlloc(ctx: &mut Context, hMem: u32, dwBytes: u32, uFlags: GMEM) -
         p = heap_realloc(&state.process_heap, &mut ctx.memory, flags, hMem, dwBytes);
     }
     drop(state);
-    if p != 0 && p != hMem
+    if p != 0
+        && p != hMem
         && let Some(n) = locks
     {
         // Windows keeps a moveable block's handle and moves only its memory; here the handle

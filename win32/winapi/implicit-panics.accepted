@@ -1375,7 +1375,6 @@ dsound.rs::Buffer::positions::arith::framesasu32-1 1
 dsound.rs::Buffer::positions::arith::play*frame_bytes 1
 dsound.rs::Buffer::positions::arith::readasu32*frame_bytes 1
 dsound.rs::IDirectSoundBuffer::AddRef::arith::buffer.refs+=1 1
-dsound.rs::IDirectSoundBuffer::GetFormat::arith::format.rate*block_alignasu32 1
 dsound.rs::IDirectSoundBuffer::Lock::arith::b.trace.locks+=1 1
 dsound.rs::IDirectSoundBuffer::Play::arith::buffer.trace.plays+=1 1
 dsound.rs::IDirectSoundBuffer::Play::unwrap::state.buffers.get_mut(&this).unwrap() 1
@@ -2460,11 +2459,9 @@ msvcrt/stdio.rs::_getcwd::arith::buf+bytes.len()asu32 1
 msvcrt/stdio.rs::_getcwd::arith::p+bytes.len()asu32 1
 msvcrt/stdio.rs::_getcwd::slice::ctx.memory[buf..][..bytes.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/stdio.rs::_getcwd::slice::ctx.memory[p..][..bytes.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
-msvcrt/stdio.rs::_write::slice::ctx.memory[buf..][..countasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/stdio.rs::fd_at::arith::file+3*ptr_size(ctx)+4 1
 msvcrt/stdio.rs::fd_read::arith::i+1 2
 msvcrt/stdio.rs::fd_read::arith::kept+=1 2
-msvcrt/stdio.rs::fd_read::slice::ctx.memory[dst..][..countasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/stdio.rs::fd_read::index::buf[i+1] 1
 msvcrt/stdio.rs::fd_read::index::buf[i] 1
 msvcrt/stdio.rs::fd_read::index::buf[kept] 2
@@ -2480,7 +2477,6 @@ msvcrt/stdio.rs::file_size::arith::4*ptr_size(ctx)+16 1
 msvcrt/stdio.rs::flag_at::arith::file+3*ptr_size(ctx) 1
 msvcrt/stdio.rs::fread::div::file_read(ctx,file,buf,total)/size 1
 msvcrt/stdio.rs::fwrite::div::file_write(ctx,file,&data)asu32/size 1
-msvcrt/stdio.rs::fwrite::slice::ctx.memory[buf..][..totalasusize] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 msvcrt/stdio.rs::iob::arith::iob+size*iasu32 1
 msvcrt/stdio.rs::iob::arith::size*IOB_ENTRIES 1
 msvcrt/stdio.rs::new_file::arith::base+size*i 1
@@ -2638,8 +2634,6 @@ opengl32/render.rs::Renderer::bind_read::arith::h*k 1
 opengl32/render.rs::Renderer::bind_read::arith::w*k 1
 opengl32/render.rs::Renderer::new::arith::height*scale 1
 opengl32/render.rs::Renderer::new::arith::width*scale 1
-opengl32/render.rs::Renderer::present::arith::self.height*k 1
-opengl32/render.rs::Renderer::present::arith::self.width*k 1
 opengl32/render.rs::Renderer::read_frame_late::arith::(self.width*self.height*4) 2
 opengl32/render.rs::Renderer::read_frame_late::arith::(w*h*4) 1
 opengl32/render.rs::Renderer::resize::arith::height*scale 1

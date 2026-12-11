@@ -38,11 +38,21 @@ mod ddraw;
 #[cfg(test)]
 mod edge_tests;
 #[cfg(test)]
-mod tests_device_target;
-#[cfg(test)]
 mod edge_tests_review;
 #[cfg(test)]
+mod tests_batch_a;
+#[cfg(test)]
 mod tests_create_caps;
+#[cfg(test)]
+mod tests_detach_implicit;
+#[cfg(test)]
+mod tests_device3_states;
+#[cfg(test)]
+mod tests_device_target;
+#[cfg(test)]
+mod tests_display_mode;
+#[cfg(test)]
+mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_flip_chain;
 #[cfg(test)]
@@ -50,15 +60,11 @@ mod tests_flip_review;
 #[cfg(test)]
 mod tests_flip_rotate;
 #[cfg(test)]
-mod tests_device3_states;
-#[cfg(test)]
-mod tests_detach_implicit;
-#[cfg(test)]
-mod tests_faked_stubs;
-#[cfg(test)]
-mod tests_viewports;
+mod tests_focus_window;
 #[cfg(test)]
 mod tests_texture_load;
+#[cfg(test)]
+mod tests_viewports;
 
 pub use d3d::*;
 pub use ddraw::*;
@@ -83,6 +89,12 @@ pub const DDERR_OUTOFMEMORY: u32 = 0x8007_000e;
 pub const CLASS_E_NOAGGREGATION: u32 = 0x8004_0110;
 pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
 pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
+
+/// MAKE_DDHRESULT(774) (Wine: include/d3d.h).
+pub const D3DERR_VIEWPORTHASNODEVICE: u32 = 0x8876_0306;
+
+/// D3DVERTEXBUFFERDESC dwCaps: the buffer was optimized (Wine: include/d3dtypes.h).
+pub const D3DVBCAPS_OPTIMIZED: u32 = 0x8000_0000;
 pub const DDERR_NOTLOCKED: u32 = 0x8876_0248;
 /// MAKE_DDHRESULT(585) (Wine: include/ddraw.h).
 pub const DDERR_CANTCREATEDC: u32 = 0x8876_0249;
@@ -271,6 +283,9 @@ pub struct Viewport {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Vb {
     pub refs: u32,
+    /// The creation description's dwCaps (D3DVBCAPS_*), plus D3DVBCAPS_OPTIMIZED once
+    /// Optimize ran: what GetVertexBufferDesc reports (Wine: buffer->Caps).
+    pub caps: u32,
     pub fvf: u32,
     pub count: u32,
     pub stride: u32,
@@ -307,6 +322,10 @@ pub struct State {
     pub lights: HashMap<u32, [u32; 20]>,
     /// The display mode (width, height, bits per pixel), once set.
     pub mode: Option<(u32, u32, u32)>,
+    /// The window of DDSCL_EXCLUSIVE, while the object is in exclusive mode (Wine:
+    /// ddraw->dest_window with DDSCL_EXCLUSIVE in cooperative_level): its procedure is ddraw's
+    /// (crate::ddraw::focus_window).
+    pub exclusive_window: Option<u32>,
     /// The primary surface and the back buffer of its flipping chain.
     pub primary: u32,
     /// The palette attached to the primary surface (SetPalette): an 8-bit mode's screen
@@ -926,8 +945,7 @@ fn check_flip_caps(flags: u32, caps: u32, caps2: u32, back_count: u32) -> Result
         });
     }
     if caps & DDSCAPS_PRIMARYSURFACE != 0
-        && (caps & DDSCAPS_TEXTURE != 0
-            || caps & DDSCAPS_COMPLEX != 0 && caps & DDSCAPS_FLIP == 0)
+        && (caps & DDSCAPS_TEXTURE != 0 || caps & DDSCAPS_COMPLEX != 0 && caps & DDSCAPS_FLIP == 0)
     {
         return Err(DDERR_INVALIDCAPS);
     }
@@ -952,8 +970,7 @@ fn check_flip_caps(flags: u32, caps: u32, caps2: u32, back_count: u32) -> Result
         return Err(DDERR_INVALIDPARAMS);
     }
     if managed
-        && (caps & DDSCAPS_TEXTURE == 0
-            || caps & (DDSCAPS_VIDEOMEMORY | DDSCAPS_SYSTEMMEMORY) != 0)
+        && (caps & DDSCAPS_TEXTURE == 0 || caps & (DDSCAPS_VIDEOMEMORY | DDSCAPS_SYSTEMMEMORY) != 0)
     {
         return Err(DDERR_INVALIDCAPS);
     }
@@ -981,7 +998,11 @@ fn make_flip_chain(ctx: &mut Context, front: u32, count: u32) {
         & !(DDSCAPS_VISIBLE | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER);
     let mut prev = front;
     for i in 0..count {
-        let caps = if i == 0 { base | DDSCAPS_BACKBUFFER } else { base };
+        let caps = if i == 0 {
+            base | DDSCAPS_BACKBUFFER
+        } else {
+            base
+        };
         let back = new_surface_as(ctx, caps, f.caps2, f.width, f.height, f.format, usage);
         let mut st = lock();
         if let Some(b) = st.surfaces.get_mut(&back) {
@@ -1745,11 +1766,7 @@ fn screen_objects() -> Vec<u32> {
             chain.push(b);
         }
     }
-    chain
-        .into_iter()
-        .filter_map(surf)
-        .map(|s| s.obj)
-        .collect()
+    chain.into_iter().filter_map(surf).map(|s| s.obj).collect()
 }
 
 // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_set_palette (LGPL-2.1-or-later)
@@ -1896,8 +1913,14 @@ pub fn blt(
     };
     let sbpp = d3d9::format_block(s.format).1;
     let dbpp = d3d9::format_block(d.format).1;
-    let (sw, sh) = (sr[2].saturating_sub(sr[0]).max(0), sr[3].saturating_sub(sr[1]).max(0));
-    let (dw, dh) = (dr[2].saturating_sub(dr[0]).max(0), dr[3].saturating_sub(dr[1]).max(0));
+    let (sw, sh) = (
+        sr[2].saturating_sub(sr[0]).max(0),
+        sr[3].saturating_sub(sr[1]).max(0),
+    );
+    let (dw, dh) = (
+        dr[2].saturating_sub(dr[0]).max(0),
+        dr[3].saturating_sub(dr[1]).max(0),
+    );
     if sw == 0 || sh == 0 {
         return DD_OK;
     }
@@ -1926,20 +1949,32 @@ pub fn blt(
     let (x0, x1) = span(dr[0], dw, d.width);
     for y in y0..y1 {
         let dy = i64::from(dr[1]).saturating_add(y);
-        let sy = i64::from(sr[1])
-            .saturating_add(y.saturating_mul(i64::from(sh)).checked_div(i64::from(dh)).unwrap_or(0));
+        let sy = i64::from(sr[1]).saturating_add(
+            y.saturating_mul(i64::from(sh))
+                .checked_div(i64::from(dh))
+                .unwrap_or(0),
+        );
         if sy < 0 || sy >= i64::from(s.height) {
             continue;
         }
         for x in x0..x1 {
             let dx = i64::from(dr[0]).saturating_add(x);
-            let sx = i64::from(sr[0])
-                .saturating_add(x.saturating_mul(i64::from(sw)).checked_div(i64::from(dw)).unwrap_or(0));
+            let sx = i64::from(sr[0]).saturating_add(
+                x.saturating_mul(i64::from(sw))
+                    .checked_div(i64::from(dw))
+                    .unwrap_or(0),
+            );
             if sx < 0 || sx >= i64::from(s.width) {
                 continue;
             }
             let row = (sy as u32).wrapping_mul(spitch);
-            let v = read(ctx, sdata.wrapping_add(row).wrapping_add((sx as u32).wrapping_mul(sbpp)), sbpp);
+            let v = read(
+                ctx,
+                sdata
+                    .wrapping_add(row)
+                    .wrapping_add((sx as u32).wrapping_mul(sbpp)),
+                sbpp,
+            );
             if let Some([lo, hi]) = key
                 && v >= lo
                 && v <= hi

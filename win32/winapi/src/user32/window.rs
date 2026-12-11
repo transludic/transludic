@@ -254,7 +254,10 @@ pub(crate) fn dump_frame<'a>(
         super::script::EXIT_AFTER_FRAMES.load(Ordering::Relaxed),
         n.saturating_add(1),
     ) {
-        log::info!("THESEUS_EXIT_AFTER_FRAMES: {} frames presented, exiting", n.saturating_add(1));
+        log::info!(
+            "THESEUS_EXIT_AFTER_FRAMES: {} frames presented, exiting",
+            n.saturating_add(1)
+        );
         std::process::exit(0);
     }
     crate::interp::cold_report();
@@ -846,6 +849,13 @@ pub fn DefWindowProcW(
         // WM_ERASEBKGND: Wine: dlls/win32u/defwnd.c default_window_proc fills the clip box with
         // the class background brush, TRUE if there is one.
         Err(0x14) => return erase_background(_ctx, _hWnd) as u32,
+        // WM_WINDOWPOSCHANGED: WM_MOVE and WM_SIZE (Wine: dlls/win32u/defwnd.c
+        // handle_window_pos_changed). WM_WINDOWPOSCHANGING and WM_DISPLAYCHANGE: nothing.
+        Err(0x47) => {
+            super::fullscreen::window_pos_changed(_ctx, _hWnd.to_raw(), _lParam);
+            return 0;
+        }
+        Err(0x46 | 0x7e) => return 0,
         // Predefined controls' messages (WM_SETREDRAW, the edit control's EM_*: Unreal's log
         // window appends to one): the controls are empty here.
         Err(0x0b | 0xb0..=0xda) => return 0,
@@ -1334,8 +1344,19 @@ fn set_window_pos(
     const SWP_NOZORDER: u32 = 0x4;
     const SWP_SHOWWINDOW: u32 = 0x40;
     const SWP_HIDEWINDOW: u32 = 0x80;
+    const WS_EX_TOPMOST: u32 = 0x8;
     if uFlags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) == SWP_HIDEWINDOW {
         super::set_visible(hWnd, 0); // SW_HIDE
+    }
+    // HWND_TOPMOST (-1) and HWND_NOTOPMOST (-2) set and clear WS_EX_TOPMOST (Wine:
+    // dlls/win32u/window.c set_window_pos -> the server's z-order update keeps the bit); the
+    // order itself isn't kept.
+    if uFlags & SWP_NOZORDER == 0 {
+        match _hWndInsertAfter {
+            0xffff_ffff => super::wnd::update_ex_style(hWnd.to_raw(), WS_EX_TOPMOST, 0),
+            0xffff_fffe => super::wnd::update_ex_style(hWnd.to_raw(), 0, WS_EX_TOPMOST),
+            _ => {}
+        }
     }
     if uFlags & SWP_NOZORDER == 0 && _hWndInsertAfter != 0 {
         crate::faked::faked!("user32", "SetWindowPos: the z-order isn't kept");

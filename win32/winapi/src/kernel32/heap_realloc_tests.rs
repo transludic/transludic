@@ -31,7 +31,10 @@ fn heap_realloc_null_and_live_block() {
             let b = HeapReAlloc(&mut ctx, heap, flags, Ptr::new(a), 0x100);
             assert_ne!(b, 0);
             assert!(ctx.memory[b..][..0x10].iter().all(|&x| x == 0x5a));
-            assert_eq!(kernel32::lock().process_heap.size(&mut ctx.memory, b), 0x100);
+            assert_eq!(
+                kernel32::lock().process_heap.size(&mut ctx.memory, b),
+                0x100
+            );
             let c = HeapReAlloc(&mut ctx, heap, flags, Ptr::new(b), 0);
             assert_ne!(c, 0);
             assert_eq!(kernel32::lock().process_heap.size(&mut ctx.memory, c), 0);

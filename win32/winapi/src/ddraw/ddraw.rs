@@ -95,6 +95,10 @@ pub struct DirectDraw {
     pub dest_window: u32,
     /// SetDisplayMode changed the mode (Wine: DDRAW_RESTORE_MODE).
     pub restore_mode: bool,
+    /// The display mode changed since the surfaces were last marked lost (Wine:
+    /// DDRAW_DEVICE_STATE_NOT_RESTORED): the next CreateSurface or Restore marks every surface
+    /// that can be lost as lost (surface::update_lost_surfaces).
+    pub mode_changed: bool,
     /// IDirectDraw::SetCooperativeLevel was used (Wine: DDRAW_SCL_DDRAW1).
     pub scl_ddraw1: bool,
     pub bytes_per_pixel: u32,
@@ -115,24 +119,12 @@ impl DirectDraw {
         self.window = user32::state().window.borrow().clone();
     }
 
-    /// The display mode as (width, height, bytes per pixel): the window's size (the window is
-    /// the display), which before SetCooperativeLevel is the host window's, or the desktop's
-    /// (640x480, as user32's GetSystemMetrics) before there is one. `bytes_per_pixel` starts as
-    /// 4 (32 bpp) until SetDisplayMode changes it.
+    /// The display mode as (width, height, bytes per pixel): user32's (ChangeDisplaySettings'
+    /// or SetDisplayMode's, else the registry's, THESEUS_SCREEN), not the window's size. Wine:
+    /// dlls/ddraw/ddraw.c ddraw7_GetDisplayMode (wined3d_output_get_display_mode).
     pub fn display_mode(&self) -> (u32, u32, u32) {
-        let size = |w: &Rc<RefCell<user32::Window>>| {
-            let w = w.borrow();
-            (w.width, w.height)
-        };
-        let (width, height) = match &self.window {
-            Some(window) => size(window),
-            None => user32::state()
-                .window
-                .borrow()
-                .as_ref()
-                .map_or((640, 480), size),
-        };
-        (width, height, self.bytes_per_pixel)
+        let (width, height, bpp) = user32::display_mode();
+        (width, height, bpp >> 3)
     }
 }
 
@@ -497,6 +489,9 @@ pub fn create_surface_chain(
     if outer != 0 {
         return Err(DD::CLASS_E_NOAGGREGATION);
     }
+    // Wine: dlls/ddraw/surface.c ddraw_surface_create: ddraw_update_lost_surfaces before the
+    // new surface joins the list (the surfaces made before a mode change are lost).
+    crate::ddraw::surface::update_lost_surfaces();
     let Some((coop, mode)) = state()
         .get_ddraw(this)
         .map(|dd| (dd.cooperative_level, dd.display_mode()))
@@ -989,6 +984,7 @@ impl DirectDraw {
             holder: None,
             user_memory: false,
             locked: false,
+            is_lost: false,
             lod: 0,
             priority: 0,
             private: Default::default(),
@@ -1079,6 +1075,9 @@ pub struct Surface {
     pub user_memory: bool,
     /// Between Lock and Unlock.
     pub locked: bool,
+    /// Lost to a display mode change until Restore (Wine: surface->is_lost; see
+    /// DirectDraw::mode_changed and surface::is_lost).
+    pub is_lost: bool,
     /// SetLOD's and SetPriority's values (managed textures).
     pub lod: u32,
     pub priority: u32,
@@ -1709,6 +1708,7 @@ fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: 
     let Some(addr) = new_ddraw_iface(ctx, iface) else {
         return DD::ERR_GENERIC;
     };
+    clear_pending_display_change();
 
     let mut ddraw = state().ddraw.borrow_mut();
     if let Some(old) = ddraw.take() {
@@ -1803,10 +1803,18 @@ pub fn ddraw_addref(this: u32) -> u32 {
     *r
 }
 
+/// The last DirectDraw release restored the display mode; its WM_DISPLAYCHANGE waits for the
+/// export that destroyed the object (send_pending_display_change), since it runs window
+/// procedures and a release through a surface or palette holder runs inside their bookkeeping.
+/// No window is resized (Wine: ddraw_destroy's SetCooperativeLevel(NULL, DDSCL_NORMAL) leaves no
+/// swapchain window, so device_parent_mode_changed has "Nothing to resize").
+static DISPLAY_CHANGE_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// IDirectDraw*::Release. Wine: dlls/ddraw/ddraw.c ddraw1_Release .. ddraw7_Release: the
 /// interface's count drops; when every interface's count is 0 the object is destroyed
-/// (ddraw_destroy, which also leaves exclusive mode and restores the display mode: there is
-/// no mode to restore here, the window is the display).
+/// (ddraw_destroy: SetCooperativeLevel(NULL, DDSCL_NORMAL), which drops the exclusive window's
+/// WS_EX_TOPMOST, then RestoreDisplayMode: the registry's mode is current again).
 pub fn ddraw_release(this: u32) -> u32 {
     let Some(iface) = ddraw_iface_of(this) else {
         log::warn!("IDirectDraw::Release({this:#x}): not a live DirectDraw object");
@@ -1818,7 +1826,11 @@ pub fn ddraw_release(this: u32) -> u32 {
         *r = r.saturating_sub(1);
         let left = *r;
         if dd.refs.iter().all(|&r| r == 0) {
+            let exclusive = (dd.cooperative_level & 0x10 != 0).then_some(dd.dest_window); // DDSCL_EXCLUSIVE
+            let restore = dd.restore_mode;
             *slot = None;
+            drop(slot);
+            destroy_teardown(exclusive, restore);
         }
         return left;
     }
@@ -1834,7 +1846,63 @@ pub fn ddraw_release(this: u32) -> u32 {
     let r = dd.refs.at_mut(iface);
     *r = r.saturating_sub(1);
     let left = *r;
+    let gone = dd.refs.iter().all(|&r| r == 0);
+    let exclusive = (dd.cooperative_level & 0x10 != 0).then_some(dd.dest_window); // DDSCL_EXCLUSIVE
+    let restore = dd.restore_mode;
     replaced.retain(|dd| dd.refs.iter().any(|&r| r != 0));
+    drop(replaced);
+    if gone {
+        // A replaced object is torn down like the current one (issue 1332): Wine's ddraw_destroy
+        // runs for every object.
+        destroy_teardown(exclusive, restore);
+    }
+    left
+}
+
+/// A destroyed DirectDraw object's teardown (Wine: dlls/ddraw/ddraw.c ddraw_destroy:
+/// SetCooperativeLevel(NULL, DDSCL_NORMAL) drops the exclusive window's topmost and releases its
+/// focus window, and RestoreDisplayMode puts the registry mode back when the object changed it).
+fn destroy_teardown(exclusive: Option<u32>, restore: bool) {
+    if let Some(window) = exclusive {
+        user32::update_ex_style(window, 0, 0x8); // WS_EX_TOPMOST
+        // Wine: ddraw_destroy -> SetCooperativeLevel(NULL, DDSCL_NORMAL) ->
+        // wined3d_device_release_focus_window: the program's window procedure goes back.
+        super::focus_window::release(window);
+    }
+    if restore && user32::set_mode(None) {
+        DISPLAY_CHANGE_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// IDirectDraw*::Release's export: ddraw_release, then the WM_DISPLAYCHANGE of a display mode
+/// the destroyed object restored (Wine: ddraw_destroy's RestoreDisplayMode).
+pub fn release_notify(ctx: &mut Context, this: u32) -> u32 {
+    let left = ddraw_release(this);
+    send_pending_display_change(ctx);
+    left
+}
+
+/// The WM_DISPLAYCHANGE of a display mode the last DirectDraw release restored, sent from the
+/// Release export that destroyed the object (Wine: ddraw_destroy's RestoreDisplayMode, within the
+/// Release), once that export's bookkeeping is done: IDirectDraw*::Release, and the surface and
+/// palette Releases whose holder reference was the object's last.
+pub fn send_pending_display_change(ctx: &mut Context) {
+    if DISPLAY_CHANGE_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        user32::broadcast_display_change(ctx);
+    }
+}
+
+/// A new DirectDraw object: a display change a destroyed one left unsent (a release inside
+/// another call's bookkeeping) is dropped, so it never fires on the new object's calls.
+pub fn clear_pending_display_change() {
+    DISPLAY_CHANGE_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// IDirectDrawSurface*::Release's and IDirectDrawGammaControl::Release's export: release_surface,
+/// then the WM_DISPLAYCHANGE if the surface's holder reference destroyed the DirectDraw object.
+pub fn release_surface_notify(ctx: &mut Context, this: u32) -> u32 {
+    let left = release_surface(ctx, this);
+    send_pending_display_change(ctx);
     left
 }
 
@@ -1890,6 +1958,14 @@ pub fn class_create_clipper(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) 
     let hr = crate::ddraw::IDirectDrawClipper::QueryInterface(ctx, c, riid, ppv);
     crate::ddraw::IDirectDrawClipper::Release(ctx, c);
     hr as u32
+}
+
+/// ddraw's exclusive-mode window procedure (focus_window.rs; Wine: dlls/wined3d/wined3d_main.c
+/// wined3d_wndproc). Not a ddraw.dll export on Windows: the builtin gives the procedure an
+/// address the program can see and call.
+#[win32_derive::dllexport]
+pub fn DDrawWindowProc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: u32) -> u32 {
+    super::focus_window::window_proc(ctx, hwnd, msg, wparam, lparam)
 }
 
 /// ddraw.dll's GetSurfaceFromDC. Wine: dlls/ddraw/main.c GetSurfaceFromDC: a NULL `surface`

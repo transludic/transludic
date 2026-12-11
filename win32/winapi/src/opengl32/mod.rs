@@ -14,6 +14,14 @@ mod compat;
 mod contexts;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod copytex_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod core_switch_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod drawbuffer_core_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod drawbuffer_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod drawpixels_tests;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod egl;
 mod front;
@@ -31,6 +39,7 @@ pub(crate) mod render;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod switch_tests;
 mod texenv;
+pub(crate) mod unpack;
 pub use compat::*;
 pub use front::*;
 pub use imm::*;
@@ -815,9 +824,7 @@ pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
     } else if hglrc != crate::opengl32_core::HGLRC_CORE {
         other_thread("wglMakeCurrent", hglrc);
     }
-    if hglrc == crate::opengl32_core::HGLRC_CORE && !crate::opengl32_core::active() {
-        front::lend_to_core();
-    }
+    // Takes the shared GLES context from the GL 1.x front (front::lend_to_core) if it had it.
     crate::opengl32_core::make_current(hglrc);
     // The compatibility front's one handle; GL 1.x front handles count from the same number.
     crate::gl::make_current(!gl1() && hglrc == HGLRC);
@@ -1783,6 +1790,7 @@ pub fn glGetTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     );
 }
 
+// Mesa: main/buffers.c _mesa_ReadBuffer (front.rs read_buffer)
 #[win32_derive::dllexport]
 pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1796,13 +1804,10 @@ pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "glReadBuffer/glDrawBuffer ignored on the GL 1.x front: always the back buffer"
-    );
+    front::read_buffer(a0);
 }
 
+// Mesa: main/buffers.c _mesa_DrawBuffer (front.rs draw_buffer)
 #[win32_derive::dllexport]
 pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1816,11 +1821,7 @@ pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "glReadBuffer/glDrawBuffer ignored on the GL 1.x front: always the back buffer"
-    );
+    front::draw_buffer(a0);
 }
 
 #[win32_derive::dllexport]
@@ -1956,8 +1957,8 @@ pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32,
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap, as glDrawPixels: no raster position, so the bitmap is neither drawn nor
-    // advances it (GL 1.1 spec 3.7 "Bitmaps"). Registered, never silent.
+    // Known gap: the bitmap is neither drawn nor advances the raster position (GL 1.1 spec
+    // 3.7 "Bitmaps"). Registered, never silent.
     let _ = (a0, a1, a2, a3, a4, a5, a6);
     crate::faked::faked!(
         "opengl32",
@@ -1965,20 +1966,98 @@ pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32,
     );
 }
 
+/// glDrawPixels (GL 1.1 spec 3.6.4) on the GL 1.x front: the program's rectangle unpacked
+/// (unpack.rs) and drawn at the raster position (front::draw_pixels). Errors in Mesa's order
+/// (main/drawpix.c _mesa_DrawPixels): a negative size GL_INVALID_VALUE, then the format/type
+/// check (unpack::check). A list copies the pixels when compiled (GL 1.1 spec 5.4) and checks
+/// them when run, as Mesa's save_DrawPixels does (main/dlist.c).
+// Mesa: mesa/main/drawpix.c _mesa_DrawPixels
 #[win32_derive::dllexport]
-pub fn glDrawPixels(_ctx: &mut Context, a0: i32, a1: i32, a2: u32, a3: u32, a4: u32) {
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glDrawPixels(c, a0, a1, a2, a3, a4)) {
+pub fn glDrawPixels(ctx: &mut Context, width: i32, height: i32, format: u32, ty: u32, pixels: u32) {
+    if crate::gl::active() || crate::opengl32_core::active() {
+        crate::faked::faked!(
+            "opengl32",
+            "glDrawPixels on the compatibility or core front: nothing is drawn (GL 1.1 spec 3.6.4)"
+        );
         return;
     }
+    let image = draw_pixels_image(ctx, width, height, format, ty, pixels);
+    if list::compiling() {
+        let image: Option<std::rc::Rc<[u8]>> = image.map(|b| b.into());
+        let saved = image.clone();
+        if list::save(move |_| draw_pixels_run(width, height, format, ty, saved.as_deref())) {
+            return;
+        }
+        return draw_pixels_run(width, height, format, ty, image.as_deref());
+    }
+    draw_pixels_run(width, height, format, ty, image.as_deref());
+}
+
+/// glDrawPixels' rectangle as RGBA8, read with the current unpack state; None when there is
+/// nothing to draw (an error, a format the front doesn't draw, or memory past the end).
+fn draw_pixels_image(
+    ctx: &Context,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) -> Option<Vec<u8>> {
+    if width <= 0 || height <= 0 || unpack::check(format, ty).is_some() {
+        return None;
+    }
+    if !unpack::supported(format, ty) {
+        return None;
+    }
+    // A NULL pointer with no unpack buffer (the front has none) draws nothing, without an
+    // error (Mesa: main/drawpix.c _mesa_DrawPixels).
+    if pixels == 0 {
+        return None;
+    }
+    if width > front::MAX_TEXTURE_SIZE || height > front::MAX_TEXTURE_SIZE {
+        // Known gap: the rectangle is drawn as one GLES texture, at most GL_MAX_TEXTURE_SIZE
+        // (2048) on a side; Mesa draws any size in tiles (st_cb_drawpixels.c).
+        crate::faked::faked!(
+            "opengl32",
+            "glDrawPixels wider or taller than 2048 pixels on the GL 1.x front: nothing is drawn"
+        );
+        return None;
+    }
+    let (align, store) = front::unpack_store();
+    let (w, h) = (width as u32, height as u32);
+    let Some((_, _, total)) = unpack::layout(w, h, format, ty, align, &store) else {
+        list::error(list::GL_INVALID_VALUE);
+        return None;
+    };
+    let Some(data) = crate::guest::bytes(&ctx.memory, pixels, total) else {
+        crate::guest::bad_pointer("glDrawPixels", pixels);
+        return None;
+    };
+    unpack::unpack(data, w, h, format, ty, align, &store)
+}
+
+/// glDrawPixels run (now or from a list): the errors, then the drawing.
+fn draw_pixels_run(width: i32, height: i32, format: u32, ty: u32, image: Option<&[u8]>) {
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "pixel drawing (glDrawPixels): nothing is drawn at the raster position (GL 1.1 spec 3.6)"
-    );
+    if width < 0 || height < 0 {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    if let Some(e) = unpack::check(format, ty) {
+        return list::error(e);
+    }
+    if !unpack::supported(format, ty) {
+        // Known gap: colour index, stencil and depth rectangles (registered, never silent).
+        crate::faked::faked!(
+            "opengl32",
+            "glDrawPixels of GL_COLOR_INDEX, GL_STENCIL_INDEX or GL_DEPTH_COMPONENT: nothing is drawn"
+        );
+        return;
+    }
+    if let Some(rgba) = image {
+        front::draw_pixels(width, height, rgba);
+    }
 }
 
 #[win32_derive::dllexport]

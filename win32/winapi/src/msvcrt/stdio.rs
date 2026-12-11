@@ -24,6 +24,12 @@ use runtime::Context;
 use super::{EBADF, EILSEQ, EINVAL, ENOENT, block, galloc, io_errno, ptr_size, set_errno, state};
 use crate::kernel32::{self, Object};
 
+mod fdio;
+pub(super) use fdio::pioinfo_var;
+pub use fdio::*;
+mod fileextra;
+pub use fileextra::*;
+
 /// kernel32 errors a pipe end gives (winerror.h).
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
@@ -45,9 +51,9 @@ pub(super) struct Fd {
     append: bool,
     /// A Ctrl-Z or the end was reached in text mode: reads give 0 until a seek.
     at_eof: bool,
-    /// What _open asked for (1 read, 2 write, 3 both, 0 neither: mode 3, no case in Wine's
-    /// access switch): reading or writing without it fails with EBADF, as the GENERIC_READ/WRITE
-    /// handle's ReadFile/WriteFile does under Wine (tools/wineprobe/msvcrt_batch3).
+    /// What _open asked for (1 read, 2 write, 3 both; access mode 3 is refused, issue 1324):
+    /// reading or writing without it fails with EBADF, as the GENERIC_READ/WRITE handle's
+    /// ReadFile/WriteFile does (tools/wineprobe/msvcrt_batch3).
     access: u8,
 }
 
@@ -166,6 +172,7 @@ fn new_fd(ctx: &mut Context, target: Target, text: bool, append: bool) -> i32 {
     );
     drop(st);
     set_std_handle(ctx, fd as i32, handle);
+    fdio::pioinfo_sync(ctx, fd as i32);
     fd as i32
 }
 
@@ -283,7 +290,13 @@ fn fd_read(ctx: &mut Context, fd: i32, dst: u32, count: u32) -> Result<u32, i32>
         Target::File(h) => h,
         Target::Console(_) => return Ok(0), // no console input
     };
-    let buf = &mut ctx.memory[dst..][..count as usize];
+    // A buffer running past guest memory makes ReadFile fail with ERROR_NOACCESS, which the
+    // CRT's error mapping turns into EINVAL (as pipe_read does): nothing is read, no host panic
+    // (issue 1345).
+    let Some(buf) = crate::guest::bytes_mut(&mut ctx.memory, dst, count as usize) else {
+        crate::guest::bad_pointer("_read", dst);
+        return Err(EINVAL);
+    };
     let raw = with_file(h, |file| read_full(file, buf))
         .unwrap_or(Ok(0))
         .map_err(|e| io_errno(&e))?;
@@ -354,7 +367,14 @@ fn pipe_read(
     let mut out = Vec::with_capacity(bytes.len());
     if text {
         // A "\r" that ends what the pipe held stays: Wine reads one more byte to look (and
-        // keeps it in the descriptor's lookahead), which this doesn't.
+        // keeps it in the descriptor's lookahead), which this doesn't (issue 1335).
+        if bytes.last() == Some(&b'\r') {
+            crate::faked::faked!(
+                kind: "differs",
+                "msvcrt",
+                "_read of a text-mode pipe: a CR ending the data read stays CR (Wine looks at the next byte for LF)"
+            );
+        }
         for (i, &c) in bytes.iter().enumerate() {
             if c == 0x1a {
                 // Wine: WX_ATEOF, so later reads give 0.
@@ -367,6 +387,12 @@ fn pipe_read(
                 continue;
             }
             out.push(c);
+        }
+        // The raw bytes go into the buffer first and are translated in place, so what follows
+        // the count is what was read there (Microsoft's 6.00 and 7.10: "_read(text pipe)=4 61
+        // 0d 0a 62 62 1a 63", tools/wineprobe/msvcrt_file_exports).
+        if !crate::guest::write_bytes(&mut ctx.memory, dst, &bytes) {
+            return Err(EINVAL);
         }
     } else {
         out = bytes;
@@ -447,6 +473,7 @@ fn fd_close(ctx: &mut Context, fd: i32) -> bool {
         Target::Console(_) => {}
     }
     set_std_handle(ctx, fd, 0);
+    fdio::pioinfo_sync(ctx, fd);
     true
 }
 
@@ -559,6 +586,15 @@ fn open(ctx: &mut Context, path: &str, mode: &str) -> Option<(i32, u32)> {
         .map(|a| ctx.memory.read::<i32>(a))
         .unwrap_or(O_TEXT);
     let mut text = fmode & O_BINARY == 0;
+    if mode.contains("ccs=") {
+        // Wine: dlls/msvcrt/file.c msvcrt_get_flags (ccs=UNICODE, UTF-8, UTF-16LE: a BOM and
+        // wide text translation).
+        crate::faked::faked!(
+            kind: "flag",
+            "msvcrt",
+            "fopen ccs= ignored: opened as plain text (no BOM, no UTF-16/UTF-8 translation; issue 1352)"
+        );
+    }
     for c in mode[1..].split(',').next().unwrap_or("").chars() {
         match c {
             'b' | 'B' => text = false,
@@ -727,13 +763,21 @@ pub fn fread(ctx: &mut Context, buf: u32, size: u32, count: u32, file: u32) -> u
     file_read(ctx, file, buf, total) / size
 }
 
+// Wine: dlls/msvcrt/file.c fwrite (_fwrite_nolock: size * count bytes, the count of whole items
+// written).
 #[win32_derive::dllexport(cdecl)]
 pub fn fwrite(ctx: &mut Context, buf: u32, size: u32, count: u32, file: u32) -> u32 {
     let total = size.saturating_mul(count);
     if total == 0 {
         return 0;
     }
-    let data = ctx.memory[buf..][..total as usize].to_vec();
+    // A size * count past guest memory (Wine's file.c test passes a failed conversion's
+    // length) faults in Microsoft's and Wine's memcpy: nothing is written here.
+    let Some(data) = crate::guest::bytes(&ctx.memory, buf, total as usize).map(<[u8]>::to_vec)
+    else {
+        crate::guest::bad_pointer("fwrite", buf);
+        return 0;
+    };
     file_write(ctx, file, &data) as u32 / size
 }
 
@@ -1126,9 +1170,27 @@ pub fn _read(ctx: &mut Context, fd: i32, buf: u32, count: u32) -> i32 {
     }
 }
 
+// Wine: dlls/msvcrt/file.c _write
 #[win32_derive::dllexport(cdecl)]
 pub fn _write(ctx: &mut Context, fd: i32, buf: u32, count: u32) -> i32 {
-    let data = ctx.memory[buf..][..count as usize].to_vec();
+    // A descriptor that can't be written is EBADF whatever the buffer (issue 1359).
+    ensure_std(ctx);
+    if state().fd(fd).is_some_and(|f| f.access & 2 == 0) || fd_info(fd).is_none() {
+        set_errno(ctx, EBADF);
+        return -1;
+    }
+    // As fd_read: a buffer past guest memory is EINVAL with nothing written (issue 1345); a
+    // count of 0 touches no memory, so any pointer gives 0.
+    let data = if count == 0 {
+        Some(Vec::new())
+    } else {
+        crate::guest::bytes(&ctx.memory, buf, count as usize).map(<[u8]>::to_vec)
+    };
+    let Some(data) = data else {
+        crate::guest::bad_pointer("_write", buf);
+        set_errno(ctx, EINVAL);
+        return -1;
+    };
     match fd_write(ctx, fd, &data) {
         Ok(n) => n as i32,
         Err(e) => {
@@ -1471,6 +1533,15 @@ const O_U8TEXT: i32 = 0x4_0000;
 // msvcrt_set_errno. The share flags become CreateFileW's sharing, which kernel32's host files
 // don't enforce (a faked site when a program asks to deny access).
 fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> i32 {
+    // Access mode 3 (_O_WRONLY|_O_RDWR) is no access mode: Microsoft's msvcrt 6.00 and msvcr71
+    // 7.10 refuse it with EINVAL before touching the file, whatever _O_CREAT and _O_TRUNC say
+    // (tools/wineprobe/msvcrt_file_misc: "3|TRUNC: _open=-1 errno=22 size=5", "3|CREAT missing:
+    // _open=-1 errno=22 size=-1"). Wine opens it with no access (and truncates): Microsoft
+    // wins (issue 1324).
+    if oflag & 3 == 3 {
+        set_errno(ctx, EINVAL);
+        return -1;
+    }
     // Wine: file.c _wsopen_dispatch maps these to CreateFileW flags and attributes; host
     // files have neither, so each one we can't honour is a faked site.
     if oflag & O_TEMPORARY != 0 {
@@ -1513,10 +1584,8 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     match oflag & 3 {
         0 => opts.read(true),
         O_WRONLY => opts.write(true),
-        O_RDWR => opts.read(true).write(true),
-        // Access mode 3 matches no case in Wine's switch: the file opens with no access, and
-        // reads and writes on it fail (Fd::access).
-        _ => opts.read(true),
+        // O_RDWR; access mode 3 was refused above.
+        _ => opts.read(true).write(true),
     };
     // A change to an overlaid file goes to a real copy (kernel32 resolve_for_write), but only
     // when nothing after it can fail on the file being there: _O_CREAT|_O_EXCL (CREATE_NEW in
@@ -1525,9 +1594,9 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     // file for reading as it is and only creates a missing one, in real directories, as
     // CreateFile does.
     let excl = oflag & O_CREAT != 0 && oflag & O_EXCL != 0;
-    // Whether the open empties the file: _O_TRUNC with write access or _O_CREAT, and
-    // _O_RDONLY|_O_TRUNC (below); access mode 3 with _O_TRUNC alone keeps the bytes.
-    let truncates = oflag & O_TRUNC != 0 && (oflag & 3 != 3 || oflag & O_CREAT != 0);
+    // Whether the open empties the file: _O_TRUNC in any access mode (with write access or
+    // _O_CREAT, and _O_RDONLY|_O_TRUNC below); access mode 3 was refused above (issue 1324).
+    let truncates = oflag & O_TRUNC != 0;
     // A directory only the overlay has is EACCES for every open (issue 1268; kernel32
     // overlay_only_dir), never a real file made to mask it.
     let resolved = if excl {
@@ -1771,11 +1840,10 @@ pub fn _get_osfhandle(ctx: &mut Context, fd: i32) -> u32 {
     ensure_std(ctx);
     match fd_info(fd) {
         Some((Target::File(h) | Target::Pipe(h), _, _)) => h,
-        Some((Target::Console(n), _, _)) => {
-            // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE: -10, -11, -12.
-            let which = (-10i32).wrapping_sub(i32::from(n)) as u32;
-            kernel32::GetStdHandle(ctx, which)
-        }
+        // The console's own handle, fixed: not GetStdHandle's value now, which a _dup2 onto
+        // descriptor 0, 1 or 2 changes under a saved duplicate (review of 3af6b4e4; Wine keeps
+        // each descriptor's handle in its ioinfo entry).
+        Some((target @ Target::Console(_), _, _)) => target_handle(&target),
         None => {
             set_errno(ctx, EBADF);
             u32::MAX

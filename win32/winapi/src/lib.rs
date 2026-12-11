@@ -108,6 +108,7 @@ mod ptr;
 mod rect;
 pub mod region;
 mod resample;
+pub(crate) mod reserved;
 pub mod rpcrt4;
 pub mod sdl2;
 pub mod setupapi;
@@ -129,10 +130,10 @@ pub mod user32;
 pub mod uxtheme;
 pub mod version;
 pub mod webgpu;
+pub mod wing32;
 pub mod wininet;
 pub mod winmm;
 pub mod winspool;
-pub mod wing32;
 pub mod wintrust;
 pub mod ws2_32;
 pub mod wsock32;
@@ -395,6 +396,11 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // IDirectInput7 (dinput7.rs; DirectInputCreateEx's object), under the opt-in pseudo-DLL
     // "dinput7" ("dynamic dinput7"), last, so no program's builtins renumber.
     ("dinput7", dinput7::IDirectInput7::EXPORTS),
+    // The exclusive-mode window procedure SetCooperativeLevel(DDSCL_EXCLUSIVE) subclasses the
+    // window with (ddraw/focus_window.rs; not a Windows export: it gives the procedure an
+    // address). ddraw's importers renumber (tc sorts by name); d3d6's layouts gain it too.
+    ("ddraw", &["DDrawWindowProc"]),
+    ("d3d6", &["DDrawWindowProc"]),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
@@ -718,7 +724,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
             .to_raw(),
         1,
         memory,
-        exe.blocks,
+        // The single exe's blocks with the reserved builtins (reserved.rs), as program::run's.
+        Box::leak(reserved::with_reserved(exe.blocks.to_vec()).into_boxed_slice()),
         exe.funcs,
     );
     runtime::interrupt::set_max_depth(crate::program::max_call_depth());

@@ -67,7 +67,10 @@ pub fn glCopyTexImage2D(
     }
     if crate::opengl32_core::active() {
         // Known gap: the core front has no copy from the framebuffer; registered, never silent.
-        crate::faked::faked!("opengl32", "glCopyTexImage2D on the core front: nothing copied");
+        crate::faked::faked!(
+            "opengl32",
+            "glCopyTexImage2D on the core front: nothing copied"
+        );
         return;
     }
     let i = |a: u32| a as i32;
@@ -114,7 +117,10 @@ pub fn glCopyTexSubImage2D(
     }
     if crate::opengl32_core::active() {
         // Known gap: the core front has no copy from the framebuffer; registered, never silent.
-        crate::faked::faked!("opengl32", "glCopyTexSubImage2D on the core front: nothing copied");
+        crate::faked::faked!(
+            "opengl32",
+            "glCopyTexSubImage2D on the core front: nothing copied"
+        );
         return;
     }
     let i = |a: u32| a as i32;
@@ -144,16 +150,6 @@ pub fn glGetTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
         a0 as u32,
         a1 as u32,
         a2 as u32
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glPixelZoom(_ctx: &mut Context, a0: f32, a1: f32) {
-    crate::unimplemented_call!(
-        "opengl32!glPixelZoom",
-        0u32,
-        a0.to_bits() as u32,
-        a1.to_bits() as u32
     );
 }
 

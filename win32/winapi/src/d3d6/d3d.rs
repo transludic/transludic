@@ -691,7 +691,8 @@ pub mod IDirect3D3 {
             return DDERR_INVALIDPARAMS;
         }
         // D3DVERTEXBUFFERDESC { dwSize, dwCaps, dwFVF, dwNumVertices }.
-        let Some([_, _, fvf, count]) = crate::Ptr::<[u32; 4]>::new(desc).read(&ctx.memory) else {
+        let Some([_, caps, fvf, count]) = crate::Ptr::<[u32; 4]>::new(desc).read(&ctx.memory)
+        else {
             return DDERR_INVALIDPARAMS;
         };
         let (_, stride) = backend::fvf_elements(fvf);
@@ -717,6 +718,7 @@ pub mod IDirect3D3 {
             vb,
             Vb {
                 refs: 1,
+                caps,
                 fvf,
                 count,
                 stride,
@@ -1522,6 +1524,23 @@ pub mod IDirect3DDevice3 {
     }
 }
 
+/// Clear's and Clear2's refusals before any clearing: no rects (a NULL array or a count of 0)
+/// clears nothing and is D3D_OK; a viewport no device has (AddViewport) is
+/// D3DERR_VIEWPORTHASNODEVICE. None: go on and clear.
+// Wine: dlls/ddraw/viewport.c d3d_viewport_Clear and d3d_viewport_Clear2 ("ignoring clear",
+// then "Trying to clear a viewport not attached to a device"); tests: ddraw4.c test_clear
+// (Clear2 with 0 rects or NULL leaves the earlier clear's colour).
+// provenance: wine-informed dlls/ddraw/viewport.c d3d_viewport_Clear2
+fn clear_refused(vp: u32, count: u32, rects: u32) -> Option<u32> {
+    if rects == 0 || count == 0 {
+        return Some(DD_OK);
+    }
+    if !lock().device_viewports.contains(&vp) {
+        return Some(D3DERR_VIEWPORTHASNODEVICE);
+    }
+    None
+}
+
 /// The viewport's clear: its rectangle (or `rects`) in the device's render target.
 #[allow(clippy::too_many_arguments)]
 fn clear(
@@ -1753,6 +1772,10 @@ pub mod IDirect3DViewport3 {
     #[win32_derive::dllexport]
     pub fn Clear(ctx: &mut Context, this: u32, count: u32, rects: u32, flags: u32) -> u32 {
         note("IDirect3DViewport3::Clear");
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_Clear (early-outs in clear_refused).
+        if let Some(hr) = clear_refused(this, count, rects) {
+            return hr;
+        }
         // The background material's diffuse color (black without one).
         let color = {
             let st = lock();
@@ -1873,6 +1896,10 @@ pub mod IDirect3DViewport3 {
         stencil: u32,
     ) -> u32 {
         note("IDirect3DViewport3::Clear2");
+        // Wine: dlls/ddraw/viewport.c d3d_viewport_Clear2 (early-outs in clear_refused).
+        if let Some(hr) = clear_refused(this, count, rects) {
+            return hr;
+        }
         clear(
             ctx,
             this,
@@ -2188,17 +2215,37 @@ pub mod IDirect3DVertexBuffer {
     #[win32_derive::dllexport]
     pub fn GetVertexBufferDesc(ctx: &mut Context, this: u32, desc: u32) -> u32 {
         note("IDirect3DVertexBuffer::GetVertexBufferDesc");
+        // Wine: dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_GetVertexBufferDesc: a NULL
+        // description is DDERR_INVALIDPARAMS; dwCaps (the creation caps, OPTIMIZED after
+        // Optimize), dwFVF and dwNumVertices are filled and dwSize is left as it was
+        // (dlls/ddraw/tests/ddraw4.c test_vb_desc: "ok(!desc.dwSize)" after a memset).
+        // provenance: wine-informed dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_GetVertexBufferDesc
+        if desc == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
         let Some(v) = lock().vbs.get(&this).copied() else {
             return DDERR_INVALIDOBJECT;
         };
-        ctx.memory.write::<[u32; 4]>(desc, [16, 0, v.fvf, v.count]);
+        if crate::Ptr::<[u32; 3]>::new(desc.wrapping_add(4))
+            .write(&mut ctx.memory, [v.caps, v.fvf, v.count])
+            .is_none()
+        {
+            return DDERR_INVALIDPARAMS;
+        }
         DD_OK
     }
 
     /// HRESULT (IDirect3DDevice3 *device; DWORD flags)
     #[win32_derive::dllexport]
-    pub fn Optimize(_ctx: &mut Context, _this: u32, _device: u32, _flags: u32) -> u32 {
+    // Wine: dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_Optimize: a stub that marks the
+    // buffer D3DVBCAPS_OPTIMIZED (GetVertexBufferDesc reports it) and returns DD_OK, whatever
+    // the device and flags.
+    // provenance: wine-informed dlls/ddraw/vertexbuffer.c d3d_vertex_buffer7_Optimize
+    pub fn Optimize(_ctx: &mut Context, this: u32, _device: u32, _flags: u32) -> u32 {
         note("IDirect3DVertexBuffer::Optimize");
+        if let Some(v) = lock().vbs.get_mut(&this) {
+            v.caps |= D3DVBCAPS_OPTIMIZED;
+        }
         DD_OK
     }
 }

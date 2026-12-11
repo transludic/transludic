@@ -62,8 +62,8 @@ pub mod IDirectDraw7 {
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_Release
     #[win32_derive::dllexport]
-    pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
-        crate::ddraw::ddraw::ddraw_release(this)
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        crate::ddraw::ddraw::release_notify(ctx, this)
     }
 
     // Wine: dlls/ddraw/ddraw.c ddraw7_Compact

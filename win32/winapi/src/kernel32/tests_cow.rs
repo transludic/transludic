@@ -439,7 +439,11 @@ fn crt_exclusive_create_of_an_overlay_file_changes_nothing() {
             "::crt_exclusive_create_of_an_overlay_file_changes_nothing"
         ),
         || {
-            let root = tree("excl", &[], &[("e.sav", b"overlay"), ("Deep/d.sav", b"overlay")]);
+            let root = tree(
+                "excl",
+                &[],
+                &[("e.sav", b"overlay"), ("Deep/d.sav", b"overlay")],
+            );
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             // A process heap in the 64 KB test memory (mappings place nothing below 64 KB).
@@ -658,7 +662,9 @@ fn every_writer_refuses_an_overlay_directory_name() {
             assert_eq!(last_error(), 5);
             // Deleting a key (NULL string) or a whole section (NULL key) is refused the same.
             set_last_error(0xdeadbeef);
-            assert!(!WritePrivateProfileStringA(&mut ctx, 0x2200, 0x2300, 0, 0x2500));
+            assert!(!WritePrivateProfileStringA(
+                &mut ctx, 0x2200, 0x2300, 0, 0x2500
+            ));
             assert_eq!(last_error(), 5);
             set_last_error(0xdeadbeef);
             assert!(!WritePrivateProfileStringA(&mut ctx, 0x2200, 0, 0, 0x2500));
@@ -671,7 +677,12 @@ fn every_writer_refuses_an_overlay_directory_name() {
             assert_eq!(errno(&mut ctx), 13);
             put_a(&mut ctx, 0x2600, b"Save\\src.sav\0");
             set_last_error(0xdeadbeef);
-            assert!(!CopyFileA(&mut ctx, Ptr::new(0x2600), Ptr::new(0x2000), false));
+            assert!(!CopyFileA(
+                &mut ctx,
+                Ptr::new(0x2600),
+                Ptr::new(0x2000),
+                false
+            ));
             assert_eq!(last_error(), 5);
             assert!(!root.join("Save/Dir").exists());
             assert_eq!(guest_bytes("Save\\Dir\\x.sav").unwrap(), b"x");
@@ -688,7 +699,261 @@ fn every_writer_refuses_an_overlay_directory_name() {
             assert_eq!(crate::msvcrt::_close(&mut ctx, fd), 0);
             assert_eq!(std::fs::read(root.join("Save/t.sav")).unwrap(), b"");
             assert_eq!(guest_bytes("Save\\t.sav").unwrap(), b"");
-            assert_eq!(std::fs::read(root.join("ov/Save/t.sav")).unwrap(), b"overlay");
+            assert_eq!(
+                std::fs::read(root.join("ov/Save/t.sav")).unwrap(),
+                b"overlay"
+            );
+        },
+    );
+}
+
+fn put_w(ctx: &mut runtime::Context, addr: u32, s: &str) {
+    for (i, u) in s.encode_utf16().chain([0]).enumerate() {
+        ctx.memory.write::<u16>(addr + 2 * i as u32, u);
+    }
+}
+
+// provenance: clean (expected values: Wine's kernel32 tests file.c test_MoveFileA and
+// test_move_file 6572-6575: a file moved onto a directory with MOVEFILE_REPLACE_EXISTING is
+// ERROR_ACCESS_DENIED; without it an existing target is ERROR_ALREADY_EXISTS)
+/// Issue 1272: MoveFile(Ex) onto the name of a directory only the overlay has is refused as
+/// onto a real directory (183 without MOVEFILE_REPLACE_EXISTING, 5 with it): no real file
+/// masking the overlay's directory, the source left where it was.
+#[test]
+fn moving_onto_an_overlay_directory_is_refused() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::moving_onto_an_overlay_directory_is_refused"
+        ),
+        || {
+            let root = tree("movedir", &[("src.sav", b"src")], &[("Dir/x.sav", b"x")]);
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_w(&mut ctx, 0x2000, "Save\\src.sav");
+            put_w(&mut ctx, 0x2400, "Save\\Dir");
+            set_last_error(0xdeadbeef);
+            assert!(!MoveFileW(&mut ctx, Ptr::new(0x2000), Ptr::new(0x2400)));
+            assert_eq!(last_error(), 183);
+            set_last_error(0xdeadbeef);
+            assert!(!MoveFileExW(
+                &mut ctx,
+                Ptr::new(0x2000),
+                Ptr::new(0x2400),
+                1
+            ));
+            assert_eq!(last_error(), 5);
+            assert!(!root.join("Save/Dir").exists());
+            assert_eq!(guest_bytes("Save\\src.sav").unwrap(), b"src");
+            assert_eq!(guest_bytes("Save\\Dir\\x.sav").unwrap(), b"x");
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine's kernelbase copy_file opens the source with
+// CreateFileW(GENERIC_READ, OPEN_EXISTING) and no FILE_FLAG_BACKUP_SEMANTICS; a directory opened
+// so is ERROR_ACCESS_DENIED, kernel32 tests file.c test_CreateFile directory loop 4572-4601)
+/// Issue 1273: CopyFile whose source is a directory only the overlay has: ERROR_ACCESS_DENIED,
+/// as for a real directory, and nothing made at the destination.
+#[test]
+fn copying_from_an_overlay_directory_is_refused() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::copying_from_an_overlay_directory_is_refused"
+        ),
+        || {
+            let root = tree("copydir", &[], &[("Dir/x.sav", b"x")]);
+            std::fs::create_dir(root.join("Save/Real")).unwrap();
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            put_a(&mut ctx, 0x2400, b"Save\\out.sav\0");
+            for src in [&b"Save\\Real\0"[..], b"Save\\Dir\0"] {
+                put_a(&mut ctx, 0x2000, src);
+                for fail_if_exists in [false, true] {
+                    set_last_error(0xdeadbeef);
+                    assert!(!CopyFileA(
+                        &mut ctx,
+                        Ptr::new(0x2000),
+                        Ptr::new(0x2400),
+                        fail_if_exists
+                    ));
+                    assert_eq!(last_error(), 5, "{src:?}");
+                }
+            }
+            assert!(!root.join("Save/out.sav").exists());
+            assert!(!root.join("Save/Dir").exists());
+        },
+    );
+}
+
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+fn open_flags(
+    ctx: &mut runtime::Context,
+    name: &str,
+    access: u32,
+    disp: CreationDisposition,
+    flags: u32,
+) -> crate::HANDLE {
+    put_a(ctx, 0x2000, format!("{name}\0").as_bytes());
+    CreateFileA(
+        ctx,
+        Ptr::new(0x2000),
+        access,
+        3,
+        Ptr::new(0),
+        Ok(disp),
+        flags,
+        0,
+    )
+}
+
+// provenance: clean (expected values: Wine's kernel32 tests file.c test_CreateFile, the
+// directory loop 4572-4601, Windows' results: a directory opened without
+// FILE_FLAG_BACKUP_SEMANTICS is ERROR_ACCESS_DENIED for dispositions 1-5, GENERIC_READ with
+// TRUNCATE_EXISTING ERROR_INVALID_PARAMETER; Wine is todo_wine for CREATE_NEW)
+/// Issues 1275 and 1276: a real directory, and one only the overlay has, never open as a file
+/// without FILE_FLAG_BACKUP_SEMANTICS: CREATE_NEW too is ERROR_ACCESS_DENIED, never
+/// ERROR_FILE_EXISTS; the directories stay as they were.
+#[test]
+fn directories_never_open_as_files() {
+    in_own_process(
+        concat!(module_path!(), "::directories_never_open_as_files"),
+        || {
+            let root = tree("dirfile", &[], &[("Dir/x.sav", b"x")]);
+            std::fs::create_dir(root.join("Save/Real")).unwrap();
+            std::fs::write(root.join("Save/Real/y.sav"), b"y").unwrap();
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            for name in ["Save\\Real", "Save\\Dir"] {
+                // CREATE_NEW 1 .. TRUNCATE_EXISTING 5
+                for i in 1..=5u32 {
+                    for access in [0x8000_0000, GENERIC_WRITE] {
+                        let want = if access == 0x8000_0000 && i == 5 {
+                            87
+                        } else {
+                            5
+                        };
+                        let Ok(disp) = CreationDisposition::try_from(i) else {
+                            panic!("disposition {i}");
+                        };
+                        set_last_error(0xdeadbeef);
+                        let h = open_flags(&mut ctx, name, access, disp, 0);
+                        assert!(h.is_invalid(), "{name} {i} {access:#x}");
+                        assert_eq!(last_error(), want, "{name} {i} {access:#x}");
+                    }
+                }
+            }
+            assert!(root.join("Save/Real").is_dir());
+            assert_eq!(guest_bytes("Save\\Real\\y.sav").unwrap(), b"y");
+            assert!(!root.join("Save/Dir").exists());
+            assert_eq!(guest_bytes("Save\\Dir\\x.sav").unwrap(), b"x");
+        },
+    );
+}
+
+// provenance: clean (expected values: Wine's kernel32 tests file.c test_CreateFileA 1423-1445,
+// a directory opened GENERIC_READ, OPEN_EXISTING with FILE_FLAG_BACKUP_SEMANTICS: a handle, last
+// error 0, FILE_ATTRIBUTE_DIRECTORY from GetFileInformationByHandle; test_CreateFileW 1706-1710,
+// GENERIC_READ|GENERIC_WRITE, OPEN_ALWAYS of an existing directory with the flag opens it)
+/// Issue 1275: with FILE_FLAG_BACKUP_SEMANTICS a directory opens, a real one and one only the
+/// overlay has alike, and opening it makes nothing in the real tree (no copy-up).
+#[test]
+fn backup_semantics_opens_directories() {
+    in_own_process(
+        concat!(module_path!(), "::backup_semantics_opens_directories"),
+        || {
+            let root = tree("dirhandle", &[], &[("Dir/x.sav", b"x")]);
+            std::fs::create_dir(root.join("Save/Real")).unwrap();
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            for name in ["Save\\Real", "Save\\Dir"] {
+                set_last_error(0xdeadbeef);
+                let h = open_flags(
+                    &mut ctx,
+                    name,
+                    0x8000_0000,
+                    CreationDisposition::OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                );
+                assert!(!h.is_invalid(), "{name}: {}", last_error());
+                assert_eq!(last_error(), 0, "{name}");
+                assert!(GetFileInformationByHandle(&mut ctx, h, Ptr::new(0x3000)));
+                assert_ne!(ctx.memory.read::<u32>(0x3000) & 0x10, 0, "{name}"); // DIRECTORY
+                assert!(CloseHandle(&mut ctx, h));
+                let h = open_flags(
+                    &mut ctx,
+                    name,
+                    GENERIC_RW,
+                    CreationDisposition::OPEN_ALWAYS,
+                    0x80 | FILE_FLAG_BACKUP_SEMANTICS,
+                );
+                assert!(!h.is_invalid(), "{name}: {}", last_error());
+                assert!(CloseHandle(&mut ctx, h));
+            }
+            assert!(root.join("Save/Real").is_dir());
+            assert!(!root.join("Save/Dir").exists());
+            assert_eq!(guest_bytes("Save\\Dir\\x.sav").unwrap(), b"x");
+        },
+    );
+}
+
+// provenance: clean (expected behaviour: a CreateFile that fails changes nothing; the copy-up
+// is the emulation's own, with no Windows counterpart)
+/// Issue 1274: a write open of an overlay file whose host open fails after the copy-up leaves
+/// nothing behind: no real copy, no real directories made for it, no whiteout (the overlay's
+/// copy is still what the program reads, also after a restart).
+#[test]
+fn a_failed_open_takes_its_copy_up_back() {
+    in_own_process(
+        concat!(module_path!(), "::a_failed_open_takes_its_copy_up_back"),
+        || {
+            let root = tree(
+                "undo",
+                &[],
+                &[("e.sav", b"overlay"), ("Deep/d.sav", b"deep")],
+            );
+            let mut ctx = context();
+            init_state(0x40_0000, 0..0);
+            for (name, access, disp) in [
+                (
+                    "Save\\Deep\\d.sav",
+                    GENERIC_WRITE,
+                    CreationDisposition::OPEN_EXISTING,
+                ),
+                (
+                    "Save\\e.sav",
+                    GENERIC_RW,
+                    CreationDisposition::TRUNCATE_EXISTING,
+                ),
+                (
+                    "Save\\e.sav",
+                    GENERIC_WRITE,
+                    CreationDisposition::CREATE_ALWAYS,
+                ),
+            ] {
+                super::file::fail_next_open();
+                let h = open(&mut ctx, name, access, disp);
+                assert!(h.is_invalid(), "{name}");
+            }
+            assert!(!root.join("Save/Deep").exists());
+            assert!(!root.join("Save/e.sav").exists());
+            super::whiteout::reload();
+            assert_eq!(guest_bytes("Save\\e.sav").unwrap(), b"overlay");
+            assert_eq!(guest_bytes("Save\\Deep\\d.sav").unwrap(), b"deep");
+            // Without the injected failure the same open copies up as before.
+            let h = open(
+                &mut ctx,
+                "Save\\Deep\\d.sav",
+                GENERIC_WRITE,
+                CreationDisposition::OPEN_EXISTING,
+            );
+            assert!(!h.is_invalid());
+            assert_eq!(
+                std::fs::read(root.join("Save/Deep/d.sav")).unwrap(),
+                b"deep"
+            );
         },
     );
 }
