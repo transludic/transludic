@@ -13,6 +13,7 @@ mod dbcs;
 #[cfg(test)]
 mod dbcs_tests;
 mod dll;
+mod dosdev;
 mod env;
 mod event;
 mod expand_env_wine;
@@ -57,6 +58,7 @@ pub use console::*;
 pub use datetime_format::*;
 pub use dbcs::*;
 pub use dll::*;
+pub use dosdev::*;
 pub use env::*;
 pub use event::*;
 pub use extra::*;
@@ -92,6 +94,8 @@ mod locale_tests;
 mod sort_locale_tests;
 #[cfg(test)]
 mod tests_cow;
+#[cfg(test)]
+mod tests_dosdev;
 #[cfg(test)]
 mod tests_drives;
 #[cfg(test)]
