@@ -88,8 +88,8 @@ fn re_added_font_has_a_new_key() {
 #[test]
 fn fot_add_logs_no_refusal() {
     crate::test_util::in_own_process(concat!(module_path!(), "::fot_add_logs_no_refusal"), || {
-        let mut ctx = crate::test_util::context();
-        font::use_wine_fonts();
+        // The files sit in the (guest) current directory: a guest path can't name a host
+        // directory above C:'s root (kernel32's drive model, issue 1090), as the temp dir is.
         let dir = std::env::temp_dir().join(format!("theseus-fot1013-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let tests = concat!(
@@ -97,27 +97,13 @@ fn fot_add_logs_no_refusal() {
             "/../../../wine/wine-12.0-rc1/dlls/gdi32/tests/"
         );
         std::fs::copy(format!("{tests}wine_vdmx.ttf"), dir.join("wine_vdmx.ttf")).unwrap();
-        let up = "..\\".repeat(std::env::current_dir().unwrap().components().count() - 1);
-        let dos = |name: &str| {
-            let rel: Vec<String> = dir
-                .components()
-                .skip(1)
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect();
-            format!("{up}{}\\{name}", rel.join("\\"))
-        };
+        std::env::set_current_dir(&dir).unwrap();
+        let mut ctx = crate::test_util::context();
+        font::use_wine_fonts();
         const FOT: u32 = 0x5000;
         const TTF: u32 = 0x5400;
-        guest::write_bytes(
-            &mut ctx.memory,
-            FOT,
-            format!("{}\0", dos("y.fot")).as_bytes(),
-        );
-        guest::write_bytes(
-            &mut ctx.memory,
-            TTF,
-            format!("{}\0", dos("wine_vdmx.ttf")).as_bytes(),
-        );
+        guest::write_bytes(&mut ctx.memory, FOT, b"y.fot\0");
+        guest::write_bytes(&mut ctx.memory, TTF, b"wine_vdmx.ttf\0");
         assert!(CreateScalableFontResourceA(&mut ctx, 0, FOT, TTF, 0));
         assert_ne!(AddFontResourceExA(&mut ctx, FOT, 0, 0), 0);
         let refused = crate::faked::snapshot()
