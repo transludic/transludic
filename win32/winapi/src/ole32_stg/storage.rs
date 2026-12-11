@@ -706,7 +706,6 @@ fn file_modes(mode: u32) -> (u32, u32) {
     (acc, shr)
 }
 
-/// GetTempPathW + GetTempFileNameW(path, "STO", 0): the new (created, empty) file's name.
 /// The full path of a file name (Wine: FileLockBytesImpl_Construct keeps GetFullPathNameW's), so
 /// Stat's name, a priority reopen and STGM_DELETEONRELEASE don't depend on a later directory.
 fn full_name(name: &[u16]) -> Vec<u16> {
@@ -715,6 +714,7 @@ fn full_name(name: &[u16]) -> Vec<u16> {
         .collect()
 }
 
+/// GetTempPathW + GetTempFileNameW(path, "STO", 0): the new (created, empty) file's name.
 fn temp_name(ctx: &mut Context) -> Option<Vec<u16>> {
     let p = alloc(ctx, 2 * 260 * 2 + 8, None)?;
     let path = p;
@@ -1113,7 +1113,7 @@ fn put_stream(stg: u32, name: &str, data: Vec<u8>) -> u32 {
     let name: Vec<u16> = name.encode_utf16().collect();
     state(|s| {
         let st = stg_of(s, stg)?;
-        if !transacted(s, st.doc) && access(st.mode) == STGM_READ {
+        if !st.own_tx() && access(st.mode) == STGM_READ {
             return Err(STG_E_ACCESSDENIED);
         }
         let d = s.doc(st.doc, st.generation).ok_or(STG_E_REVERTED)?;
@@ -1280,7 +1280,7 @@ pub fn set_convert_stg(_ctx: &mut Context, pstg: u32, convert: bool) -> u32 {
     let flags = if convert { OLESTREAM_CONVERT } else { 0 };
     // OpenStream(READWRITE) on a direct read-only storage: STG_E_INVALIDFLAG.
     let read_only =
-        state(|s| stg_of(s, pstg).map(|st| !transacted(s, st.doc) && access(st.mode) == STGM_READ));
+        state(|s| stg_of(s, pstg).map(|st| !st.own_tx() && access(st.mode) == STGM_READ));
     match read_only {
         Ok(true) => return STG_E_INVALIDFLAG,
         Err(hr) => return hr,
@@ -1328,6 +1328,7 @@ fn copy_entry(
     to: &mut Compound,
     dst_parent: usize,
     name: &[u16],
+    skip_streams: bool,
 ) -> Option<()> {
     let e = from.get(src)?.clone();
     let existing = to.find(dst_parent, name);
@@ -1355,8 +1356,13 @@ fn copy_entry(
         d.state_bits = e.state_bits;
     }
     for c in e.children {
-        let cname = from.get(c)?.name.clone();
-        copy_entry(from, c, to, dst, &cname)?;
+        let ce = from.get(c)?;
+        // IID_IStream excluded: at every depth (Wine passes skip_stream down).
+        if skip_streams && ce.kind == Kind::Stream {
+            continue;
+        }
+        let cname = ce.name.clone();
+        copy_entry(from, c, to, dst, &cname, skip_streams)?;
     }
     Some(())
 }
@@ -1371,8 +1377,6 @@ fn sorted_children(c: &Compound, entry: usize) -> Vec<usize> {
     v
 }
 
-/// A storage object's state, or STG_E_REVERTED when its docfile was reverted or closed or its
-/// entry destroyed.
 /// Whether entry `x` is `top` or lies under it.
 fn within(c: &Compound, top: usize, x: usize) -> bool {
     let mut stack = vec![top];
@@ -1391,6 +1395,8 @@ fn within(c: &Compound, top: usize, x: usize) -> bool {
     false
 }
 
+/// A storage object's state, or STG_E_REVERTED when its docfile was reverted or closed or its
+/// entry destroyed.
 fn stg_of(s: &mut State, this: u32) -> Result<Stg, u32> {
     let st = s.stgs.get(&this).copied().ok_or(E_INVALIDARG)?;
     let d = s.doc(st.doc, st.generation).ok_or(STG_E_REVERTED)?;
@@ -1491,6 +1497,24 @@ pub mod IStorage {
                     flush(ctx, st.doc);
                 }
                 close_doc(ctx, st.doc);
+            } else {
+                // Wine reverts what's open under a released substorage (test_parent_free:
+                // STG_E_REVERTED, and the name reopens); here it stays usable.
+                let orphans = state(|s| {
+                    let Some(d) = s.docs.get(&st.doc) else {
+                        return false;
+                    };
+                    let under = |doc: u32, e: usize| doc == st.doc && within(&d.cfb, st.entry, e);
+                    s.stms.values().any(|m| under(m.doc, m.entry))
+                        || s.stgs.values().any(|g| under(g.doc, g.entry))
+                });
+                if orphans {
+                    crate::faked::faked!(
+                        kind: "differs",
+                        "ole32",
+                        "IStorage::Release of a substorage: what's open under it stays usable (Wine: STG_E_REVERTED)"
+                    );
+                }
             }
             kernel32::lock().process_heap.free(&mut ctx.memory, this);
         }
@@ -1535,7 +1559,7 @@ pub mod IStorage {
             if grfMode & (STGM_DELETEONRELEASE | STGM_TRANSACTED) != 0 {
                 return Err(STG_E_INVALIDFUNCTION);
             }
-            if !transacted(s, st.doc) && st.entry_mode_denies(grfMode) {
+            if !st.own_tx() && st.entry_mode_denies(grfMode) {
                 return Err(STG_E_ACCESSDENIED);
             }
             if st.mode & STGM_SIMPLE != 0 && create(grfMode) == STGM_CREATE {
@@ -1614,7 +1638,7 @@ pub mod IStorage {
         };
         let found = state(|s| {
             let st = stg_of(s, this)?;
-            if !transacted(s, st.doc) && access(grfMode) > access(st.mode) {
+            if !st.own_tx() && access(grfMode) > access(st.mode) {
                 return Err(STG_E_INVALIDFLAG);
             }
             let d = s.doc(st.doc, st.generation).ok_or(STG_E_REVERTED)?;
@@ -1678,7 +1702,7 @@ pub mod IStorage {
         }
         let made = state(|s| {
             let st = stg_of(s, this)?;
-            let tx = transacted(s, st.doc);
+            let tx = st.own_tx();
             if !tx && access(grfMode) > access(st.mode) {
                 return Err(STG_E_ACCESSDENIED);
             }
@@ -1751,7 +1775,7 @@ pub mod IStorage {
         };
         let found = state(|s| {
             let st = stg_of(s, this)?;
-            if !transacted(s, st.doc) && access(grfMode) > access(st.mode) {
+            if !st.own_tx() && access(grfMode) > access(st.mode) {
                 return Err(STG_E_ACCESSDENIED);
             }
             let d = s.doc(st.doc, st.generation).ok_or(STG_E_REVERTED)?;
@@ -1860,6 +1884,28 @@ pub mod IStorage {
                 .ok_or(STG_E_REVERTED)?
                 .cfb
                 .clone();
+            let skipped = |e: &Entry| {
+                (e.kind == Kind::Stream && skip_streams)
+                    || (e.kind != Kind::Stream && skip_storages)
+                    || excluded
+                        .iter()
+                        .any(|n| cfb::name_cmp(n, &e.name) == std::cmp::Ordering::Equal)
+            };
+            // Into itself or its own subtree: STG_E_ACCESSDENIED, unless the child holding the
+            // destination is excluded (Wine: test_copyto_recursive).
+            if src.doc == dst.doc
+                && (dst.entry == src.entry
+                    || sorted_children(&from, src.entry).into_iter().any(|c| {
+                        within(&from, c, dst.entry) && from.get(c).is_some_and(|e| !skipped(e))
+                    }))
+            {
+                return Err(STG_E_ACCESSDENIED);
+            }
+            // A direct read-only destination: STG_E_ACCESSDENIED, nothing copied (Wine: its
+            // SetClass fails, then the first copy).
+            if !dst.own_tx() && access(dst.mode) == STGM_READ {
+                return Err(STG_E_ACCESSDENIED);
+            }
             let to = &mut s.doc(dst.doc, dst.generation).ok_or(STG_E_REVERTED)?.cfb;
             let root = from.get(src.entry).ok_or(STG_E_REVERTED)?;
             if let Some(d) = to.get_mut(dst.entry) {
@@ -1867,16 +1913,12 @@ pub mod IStorage {
             }
             for c in sorted_children(&from, src.entry) {
                 let Some(e) = from.get(c) else { continue };
-                if (e.kind == Kind::Stream && skip_streams)
-                    || (e.kind != Kind::Stream && skip_storages)
-                    || excluded
-                        .iter()
-                        .any(|n| cfb::name_cmp(n, &e.name) == std::cmp::Ordering::Equal)
-                {
+                if skipped(e) {
                     continue;
                 }
                 let name = e.name.clone();
-                copy_entry(&from, c, to, dst.entry, &name).ok_or(STG_E_INSUFFICIENTMEMORY)?;
+                copy_entry(&from, c, to, dst.entry, &name, skip_streams)
+                    .ok_or(STG_E_INSUFFICIENTMEMORY)?;
             }
             touch(s, dst.doc);
             Ok(())
@@ -1932,7 +1974,8 @@ pub mod IStorage {
             }
             {
                 let to = &mut s.doc(dst.doc, dst.generation).ok_or(STG_E_REVERTED)?.cfb;
-                copy_entry(&from, i, to, dst.entry, &new_name).ok_or(STG_E_INSUFFICIENTMEMORY)?;
+                copy_entry(&from, i, to, dst.entry, &new_name, false)
+                    .ok_or(STG_E_INSUFFICIENTMEMORY)?;
             }
             touch(s, dst.doc);
             if grfFlags & STGMOVE_COPY == 0 {
@@ -2049,7 +2092,7 @@ pub mod IStorage {
         let name = wstr(ctx, pwcsName).unwrap_or_default();
         state(|s| {
             let st = stg_of(s, this)?;
-            if !transacted(s, st.doc) && access(st.mode) == STGM_READ {
+            if !st.own_tx() && access(st.mode) == STGM_READ {
                 return Err(STG_E_ACCESSDENIED);
             }
             let d = s.doc(st.doc, st.generation).ok_or(STG_E_REVERTED)?;
@@ -2101,51 +2144,22 @@ pub mod IStorage {
     }
 
     // Wine: dlls/ole32/storage32.c StorageBaseImpl_SetElementTimes (a FIXME there: S_OK, nothing
-    // set). Here the named element's creation and modification times are set (NULL: kept).
+    // set), as here.
     #[win32_derive::dllexport]
     pub fn SetElementTimes(
-        ctx: &mut Context,
-        this: u32,
-        pwcsName: u32,
-        pctime: u32,
+        _ctx: &mut Context,
+        _this: u32,
+        _pwcsName: u32,
+        _pctime: u32,
         _patime: u32,
-        pmtime: u32,
+        _pmtime: u32,
     ) -> u32 {
-        let name = if pwcsName != 0 {
-            wstr(ctx, pwcsName)
-        } else {
-            None
-        };
-        let ctime = if pctime != 0 {
-            get64(ctx, pctime)
-        } else {
-            None
-        };
-        let mtime = if pmtime != 0 {
-            get64(ctx, pmtime)
-        } else {
-            None
-        };
-        state(|s| {
-            let st = stg_of(s, this)?;
-            let d = s.doc(st.doc, st.generation).ok_or(STG_E_REVERTED)?;
-            let i = match &name {
-                Some(n) => d.cfb.find(st.entry, n).ok_or(STG_E_FILENOTFOUND)?,
-                None => st.entry,
-            };
-            if let Some(e) = d.cfb.get_mut(i) {
-                if let Some(t) = ctime {
-                    e.ctime = t;
-                }
-                if let Some(t) = mtime {
-                    e.mtime = t;
-                }
-            }
-            touch(s, st.doc);
-            Ok(())
-        })
-        .err()
-        .unwrap_or(0)
+        crate::faked::faked!(
+            kind: "stub",
+            "ole32",
+            "IStorage::SetElementTimes: S_OK, no time set (as Wine)"
+        );
+        0
     }
 
     // Wine: dlls/ole32/storage32.c StorageBaseImpl_SetClass (reverted; the entry's CLSID)
@@ -2215,6 +2229,12 @@ pub mod IStorage {
 
 impl Stg {
     /// A direct parent refuses a stream: it's read-only, or the stream wants more access.
+    /// Opened STGM_TRANSACTED itself: its access checks are skipped (Wine checks the storage's own
+    /// openFlags, not its docfile's: test_readonly's READ substorage under a transacted root).
+    fn own_tx(&self) -> bool {
+        self.mode & STGM_TRANSACTED != 0
+    }
+
     fn entry_mode_denies(&self, grfMode: u32) -> bool {
         access(self.mode) == STGM_READ || access(grfMode) > access(self.mode)
     }
@@ -2616,6 +2636,8 @@ pub mod IEnumSTATSTG {
         state(|s| {
             let en = s.enms.get(&this).copied().ok_or(E_INVALIDARG)?;
             let d = s.doc(en.doc, en.generation).ok_or(STG_E_REVERTED)?;
+            // Its storage destroyed: reverted (Wine: test_substorage_enum).
+            d.cfb.get(en.entry).ok_or(STG_E_REVERTED)?;
             let v = sorted_children(&d.cfb, en.entry)
                 .into_iter()
                 .filter_map(|i| d.cfb.get(i).cloned())
