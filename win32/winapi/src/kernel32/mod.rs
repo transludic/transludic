@@ -95,6 +95,8 @@ mod sort_locale_tests;
 #[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
+mod tests_cpvol;
+#[cfg(test)]
 mod tests_dosdev;
 #[cfg(test)]
 mod tests_drives;
