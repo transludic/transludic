@@ -684,13 +684,19 @@ impl MessageQueue {
     }
 }
 
+// Wine: dlls/user32/message.c DispatchMessageA (an A message to the window procedure)
 #[win32_derive::dllexport]
 pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
-    DispatchMessageW(ctx, lpMsg)
+    dispatch_message(ctx, lpMsg, false)
 }
 
+// Wine: dlls/user32/message.c DispatchMessageW
 #[win32_derive::dllexport]
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
+    dispatch_message(ctx, lpMsg, true)
+}
+
+fn dispatch_message(ctx: &mut Context, lpMsg: Ptr<MSG>, wide: bool) -> u32 {
     // Wine: dlls/user32/message.c DispatchMessageW reads *msg (a bad pointer faults:
     // guest::bad_pointer).
     let Some(msg) = lpMsg.read(&ctx.memory) else {
@@ -726,7 +732,11 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     let ret = if hwnd == 0 {
         0
     } else if state().windows.borrow().windows.contains_key(&hwnd) {
-        super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
+        // (The message's kind for the window procedure only: a TIMERPROC or the legacy
+        // class procedure above and below never see it.)
+        super::wnd::send_kind(wide, || {
+            super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
+        })
     } else if let Some(wndproc) = wndclass {
         // (An unknown window goes to the registered class's procedure, as it did before: the
         // single-window path's window isn't in the table.) Its result is DispatchMessage's.
@@ -1562,6 +1572,7 @@ pub fn PostMessageA(
     post_window_message(ctx, hWnd, Msg, wParam, lParam)
 }
 
+// Wine: dlls/user32/message.c SendMessageW (a W message to the window procedure)
 #[win32_derive::dllexport]
 pub fn SendMessageW(
     ctx: &mut Context,
@@ -1570,7 +1581,9 @@ pub fn SendMessageW(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> u32 {
-    super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    super::wnd::send_kind(true, || {
+        super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    })
 }
 
 /// Wine: dlls/user32/message.c SendMessageA (the message to the window procedure, its result).
@@ -1593,7 +1606,9 @@ pub fn SendMessageA(
             log::info!("edit: {}", line.trim_end());
         }
     }
-    super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    super::wnd::send_kind(false, || {
+        super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    })
 }
 
 #[cfg(test)]
