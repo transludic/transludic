@@ -346,7 +346,7 @@ pub fn glPixelTransferf(_ctx: &mut Context, pname: u32, param: f32) {
     if TRANSFER.get(i).is_some_and(|&(_, init)| v != init) {
         crate::faked::faked!(
             "opengl32",
-            "glPixelTransfer: scale, bias and maps kept for glGet, not applied to pixel transfers (index shift/offset and the I_TO_RGBA maps apply only to colour-index textures)"
+            "glPixelTransfer: colour scale, bias and maps kept for glGet, not applied to pixel transfers (index shift/offset and the I_TO_RGBA maps apply only to colour-index textures; depth scale/bias and stencil shift/offset and the S_TO_S map apply only to depth/stencil glReadPixels)"
         );
     }
 }
