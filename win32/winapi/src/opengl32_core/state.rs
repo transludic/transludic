@@ -300,6 +300,28 @@ pub struct Prog {
     flip_sent: Option<bool>,
 }
 
+/// One face's stencil state (GL 3.3 core 4.1.4, initial values in table 6.21): function,
+/// reference, value mask, the stencil-fail, depth-fail and depth-pass operations, write mask.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Stencil {
+    pub func: u32,
+    pub reference: i32,
+    pub value_mask: u32,
+    pub ops: [u32; 3],
+    pub write_mask: u32,
+}
+
+impl Stencil {
+    /// ALWAYS, 0, all ones, KEEP KEEP KEEP, all ones.
+    pub const INITIAL: Stencil = Stencil {
+        func: 0x0207,
+        reference: 0,
+        value_mask: !0,
+        ops: [0x1e00; 3],
+        write_mask: !0,
+    };
+}
+
 pub struct Core {
     next: u32,
     pub buffers: HashMap<u32, Buf>,
@@ -338,6 +360,14 @@ pub struct Core {
     pub color_mask: [bool; 4],
     pub cull_face: u32,
     pub front_face: u32,
+    /// Front and back stencil state, glClearStencil, glPolygonOffset (factor, units),
+    /// glLineWidth and glBlendColor as the program set them: kept to set them again after the
+    /// GL 1.x front drew (`retake`).
+    pub stencil: [Stencil; 2],
+    pub clear_stencil: i32,
+    pub polygon_offset: [f32; 2],
+    pub line_width: f32,
+    pub blend_color: [f32; 4],
     /// glDepthRange as the program set it. Near > far, which WebGL refuses, is given to the
     /// backend the right way round, with clip-space z negated by the vertex shaders
     /// (glsl::FLIP_DEPTH_UNIFORM): that maps depth the same way.
@@ -550,6 +580,11 @@ impl Core {
             color_mask: [true; 4],
             cull_face: 0x0405,
             front_face: 0x0901,
+            stencil: [Stencil::INITIAL; 2],
+            clear_stencil: 0,
+            polygon_offset: [0.; 2],
+            line_width: 1.,
+            blend_color: [0.; 4],
             depth_range: [0., 1.],
             flip_depth: false,
             strings: HashMap::new(),
@@ -2023,6 +2058,85 @@ impl Core {
         unsafe { r.gl.bind_framebuffer(FRAMEBUFFER, Some(r.frame_fbo())) };
         self.be_draw_fb = Some(0);
         self.be_read_fb = Some(0);
+    }
+
+    /// The stencil state of the faces a glStencil*Separate face names (FRONT, BACK or
+    /// FRONT_AND_BACK; others name none, and GLES reports them).
+    pub fn stencil_faces(&mut self, face: u32) -> impl Iterator<Item = &mut Stencil> {
+        self.stencil
+            .iter_mut()
+            .zip([0x0404, 0x0405])
+            .filter(move |&(_, f)| face == f || face == 0x0408)
+            .map(|(st, _)| st)
+    }
+
+    /// The core profile is made current after the GL 1.x front drew on the shared GLES context
+    /// (render.rs `lend` took it from the front): the front's draws bound their own program,
+    /// vertex array, framebuffer, unit-0 texture and sampler, unpack alignment and viewport,
+    /// and its apply_gles set its capabilities, blending, depth, stencil, masks, faces, offset
+    /// and clear values. Those are each context's own state (GL 3.3 core 2.1, a command
+    /// changes the current context's state only; Wine wgl.c wglMakeCurrent switches contexts,
+    /// never their state; Mesa main/context.c _mesa_make_current binds the new context's
+    /// whole state): forget what the backend had bound, so the next draw binds it all again,
+    /// and set the rest again from this context's copy (issue 1327).
+    pub fn retake(&mut self, r: &mut Renderer) {
+        self.be_program = None;
+        self.be_vao = None;
+        self.be_unit = None;
+        self.be_draw_fb = None;
+        self.be_read_fb = None;
+        self.be_viewport_default = None;
+        for cap in super::shared::GLES_CAPS {
+            r.set_cap(cap, self.caps.contains(&cap));
+        }
+        let gl = &r.gl;
+        let mut units: Vec<((u32, u32), u32)> =
+            self.unit_tex.iter().map(|(&k, &n)| (k, n)).collect();
+        units.sort_unstable();
+        unsafe {
+            // The front's draws and uploads bind TEXTURE_2D on unit 0.
+            if !self.unit_tex.contains_key(&(0, TEXTURE_2D)) {
+                self.set_unit(gl, 0);
+                gl.bind_texture(TEXTURE_2D, None);
+            }
+            for ((unit, target), name) in units {
+                if let Some(be) = self.textures.get(&name).map(|t| t.be) {
+                    self.set_unit(gl, unit);
+                    gl.bind_texture(target, Some(be));
+                }
+            }
+            for (&unit, &name) in &self.unit_sampler {
+                gl.bind_sampler(unit, self.sampler(name));
+            }
+            gl.pixel_store_i32(UNPACK_ALIGNMENT, 1);
+            let [s, d, sa, da, eq_rgb, eq_alpha] = self.blend;
+            gl.blend_func_separate(s, d, sa, da);
+            gl.blend_equation_separate(eq_rgb, eq_alpha);
+            let [cr, cg, cb, ca] = self.blend_color;
+            gl.blend_color(cr, cg, cb, ca);
+            gl.depth_func(self.depth_func);
+            gl.depth_mask(self.depth_mask);
+            let [mr, mg, mb, ma] = self.color_mask;
+            gl.color_mask(mr, mg, mb, ma);
+            gl.cull_face(self.cull_face);
+            gl.front_face(self.front_face);
+            let [factor, units] = self.polygon_offset;
+            gl.polygon_offset(factor, units);
+            gl.line_width(self.line_width);
+            let [n, f] = self.depth_range;
+            gl.depth_range_f32(n.min(f), n.max(f));
+            let [cr, cg, cb, ca] = self.clear_color;
+            gl.clear_color(cr, cg, cb, ca);
+            gl.clear_depth_f32(self.clear_depth);
+            gl.clear_stencil(self.clear_stencil);
+            let [front, back] = self.stencil;
+            for (face, st) in [(0x0404, front), (0x0405, back)] {
+                gl.stencil_func_separate(face, st.func, st.reference, st.value_mask);
+                let [sfail, dpfail, dppass] = st.ops;
+                gl.stencil_op_separate(face, sfail, dpfail, dppass);
+                gl.stencil_mask_separate(face, st.write_mask);
+            }
+        }
     }
 
     /// After SwapBuffers: the page (or the read back) may have changed bindings.
