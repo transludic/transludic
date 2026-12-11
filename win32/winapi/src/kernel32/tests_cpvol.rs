@@ -160,3 +160,53 @@ fn volume_name_for_volume_mount_point() {
     let wname = ctx.memory.read_wstr(BUF).to_string_lossy();
     assert_eq!(wname, name, "the A and W names of C: agree");
 }
+
+/// Output buffers in the null page (NULL, 0x10) are an access violation on Windows and Wine
+/// (each writes the buffer unguarded: dlls/kernelbase/volume.c GetLogicalDriveStringsW,
+/// GetVolumeNameForVolumeMountPointW, dlls/kernelbase/locale.c GetCPInfoExW): here the call
+/// fails with ERROR_NOACCESS (guest::bad_pointer) and page 0 is left untouched.
+#[test]
+fn null_page_output_buffers_are_refused() {
+    let mut ctx = context();
+    put_w(&mut ctx, PATH, "C:\\");
+    put_a(&mut ctx, PATH + 0x100, b"C:\\\0");
+    let page0 = |ctx: &runtime::Context| {
+        (0..0x100u32)
+            .map(|i| ctx.memory.read::<u8>(i))
+            .collect::<Vec<u8>>()
+    };
+    let before = page0(&ctx);
+    for buf in [0u32, 0x10] {
+        // NULL CPINFOEX / volume-name buffers are ERROR_INVALID_PARAMETER (checked first).
+        let refused = if buf == 0 {
+            ERROR_INVALID_PARAMETER
+        } else {
+            998
+        };
+        set_last_error(0xdeadbeef);
+        assert_eq!(GetLogicalDriveStringsW(&mut ctx, 100, buf), 0, "{buf:#x}");
+        assert_eq!(last_error(), 998);
+        set_last_error(0xdeadbeef);
+        assert_eq!(GetLogicalDriveStringsA(&mut ctx, 100, buf), 0, "{buf:#x}");
+        assert_eq!(last_error(), 998);
+        set_last_error(0xdeadbeef);
+        assert!(!GetCPInfoExW(&mut ctx, 0, 0, buf), "{buf:#x}");
+        assert_eq!(last_error(), refused);
+        set_last_error(0xdeadbeef);
+        assert!(!GetCPInfoExA(&mut ctx, 0, 0, buf), "{buf:#x}");
+        assert_eq!(last_error(), refused);
+        set_last_error(0xdeadbeef);
+        assert!(
+            !GetVolumeNameForVolumeMountPointW(&mut ctx, PATH, buf, 50),
+            "{buf:#x}"
+        );
+        assert_eq!(last_error(), refused);
+        set_last_error(0xdeadbeef);
+        assert!(
+            !GetVolumeNameForVolumeMountPointA(&mut ctx, PATH + 0x100, buf, 50),
+            "{buf:#x}"
+        );
+        assert_eq!(last_error(), refused);
+    }
+    assert_eq!(page0(&ctx), before);
+}

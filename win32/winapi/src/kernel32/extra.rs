@@ -367,7 +367,7 @@ pub fn GetLogicalDriveStringsA(ctx: &mut Context, nBufferLength: u32, lpBuffer: 
     out.push(0);
     // Wine: dlls/kernelbase/volume.c GetLogicalDriveStringsW stores the list (a bad pointer
     // faults: guest::bad_pointer, 0 as its failure).
-    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &out) {
+    if !crate::guest::write_user(&mut ctx.memory, lpBuffer, &out) {
         crate::guest::bad_pointer("GetLogicalDriveStringsA", lpBuffer);
         return 0;
     }
@@ -398,7 +398,7 @@ pub fn GetLogicalDriveStringsW(ctx: &mut Context, nBufferLength: u32, lpBuffer: 
     }
     units.push(0);
     let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &bytes) {
+    if !crate::guest::write_user(&mut ctx.memory, lpBuffer, &bytes) {
         crate::guest::bad_pointer("GetLogicalDriveStringsW", lpBuffer);
         return 0;
     }
@@ -478,7 +478,7 @@ pub fn GetVolumeNameForVolumeMountPointW(
                 .chain([0])
                 .flat_map(|u| u.to_le_bytes())
                 .collect();
-            if !crate::guest::write_bytes(&mut ctx.memory, lpszVolumeName, &bytes) {
+            if !crate::guest::write_user(&mut ctx.memory, lpszVolumeName, &bytes) {
                 crate::guest::bad_pointer("GetVolumeNameForVolumeMountPointW", lpszVolumeName);
                 return false;
             }
@@ -509,7 +509,7 @@ pub fn GetVolumeNameForVolumeMountPointA(
         Ok(name) => {
             let mut bytes = name.into_bytes();
             bytes.push(0);
-            if !crate::guest::write_bytes(&mut ctx.memory, lpszVolumeName, &bytes) {
+            if !crate::guest::write_user(&mut ctx.memory, lpszVolumeName, &bytes) {
                 crate::guest::bad_pointer("GetVolumeNameForVolumeMountPointA", lpszVolumeName);
                 return false;
             }

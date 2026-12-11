@@ -146,7 +146,7 @@ pub fn GetCPInfoExW(ctx: &mut Context, CodePage: u32, dwFlags: u32, lpCPInfoEx: 
     for unit in cp_name(cp).encode_utf16().chain([0]) {
         out.extend_from_slice(&unit.to_le_bytes());
     }
-    if !crate::guest::write_bytes(&mut ctx.memory, lpCPInfoEx, &out) {
+    if !crate::guest::write_user(&mut ctx.memory, lpCPInfoEx, &out) {
         crate::guest::bad_pointer("GetCPInfoExW", lpCPInfoEx);
         return false;
     }
@@ -165,7 +165,7 @@ pub fn GetCPInfoExA(ctx: &mut Context, CodePage: u32, dwFlags: u32, lpCPInfoEx: 
     };
     out.extend_from_slice(cp_name(cp).as_bytes());
     out.push(0);
-    if !crate::guest::write_bytes(&mut ctx.memory, lpCPInfoEx, &out) {
+    if !crate::guest::write_user(&mut ctx.memory, lpCPInfoEx, &out) {
         crate::guest::bad_pointer("GetCPInfoExA", lpCPInfoEx);
         return false;
     }
