@@ -2713,7 +2713,10 @@ pub mod IDirectSoundBuffer {
         if lpdwStatus == 0 {
             return DSERR_INVALIDPARAM;
         }
-        pump_from_app(ctx);
+        // The status is read before the pump: the pump mixes up to THESEUS_AUDIO_MS ahead, so a
+        // short one-shot just played would otherwise read as stopped at once, where DirectSound
+        // says playing until its mixer has played it (dsound.c:1108, issue 1394; Wine: buffer.c
+        // GetStatus reports STATE_STARTING as playing). The next call sees the pump's result.
         let state = lock();
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
@@ -2732,6 +2735,7 @@ pub mod IDirectSoundBuffer {
             status |= DSBSTATUS_LOCSOFTWARE;
         }
         drop(state);
+        pump_from_app(ctx);
         ctx.memory.write::<u32>(lpdwStatus, status);
         DS_OK
     }
@@ -2849,6 +2853,12 @@ pub mod IDirectSoundBuffer {
         if let Some(b) = state.buffers.get_mut(&this).filter(|b| b.addr != 0) {
             for (i, r) in new.into_iter().enumerate() {
                 if (i == 0 || (second && r.1 != 0)) && !(r.1 == 0 && b.locks.contains(&r)) {
+                    // A real region supersedes an empty one left at the same start (a lock
+                    // Windows would have refused), so a later Unlock there isn't taken by it
+                    // once the real one is gone (dsound.c:1961, issue 1394).
+                    if r.1 != 0 {
+                        b.locks.retain(|&(s, n)| n != 0 || s != r.0);
+                    }
                     b.locks.push(r);
                 }
             }
@@ -3859,6 +3869,10 @@ mod dsound_fix_tests;
 #[cfg(test)]
 #[path = "dsound_lock_regions_tests.rs"]
 mod dsound_lock_regions_tests;
+
+#[cfg(test)]
+#[path = "dsound_stale_tests.rs"]
+mod dsound_stale_tests;
 
 #[cfg(test)]
 #[path = "dsound_getformat_tests.rs"]
