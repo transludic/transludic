@@ -346,8 +346,7 @@ pub fn GetDriveTypeW(ctx: &mut Context, lpRootPathName: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn GetLogicalDrives(_ctx: &mut Context) -> u32 {
-    let cd = super::file::cdrom().map_or(0, |cd| 1 << (cd.letter - b'A'));
-    1 << 2 | cd // C:
+    logical_drives_mask()
 }
 
 /// "C:\\\0D:\\\0\0" for GetLogicalDrives' drives; the length without the last terminator, or the
@@ -372,6 +371,145 @@ pub fn GetLogicalDriveStringsA(ctx: &mut Context, nBufferLength: u32, lpBuffer: 
         return 0;
     }
     out.len().saturating_sub(1) as u32
+}
+
+/// GetLogicalDriveStringsW. Wine: dlls/kernelbase/volume.c GetLogicalDriveStringsW: "C:\\" and
+/// the other GetLogicalDrives drives, each NUL-terminated, then a final NUL; the count of WCHARs
+/// without that final NUL, or the size needed (with it) when nBufferLength is too small, the
+/// buffer then untouched.
+#[win32_derive::dllexport]
+pub fn GetLogicalDriveStringsW(ctx: &mut Context, nBufferLength: u32, lpBuffer: u32) -> u32 {
+    let mask = GetLogicalDrives(ctx);
+    let mut units: Vec<u16> = Vec::new();
+    for i in 0..26u8 {
+        if mask & (1 << i) != 0 {
+            units.extend_from_slice(&[u16::from(b'A' + i), u16::from(b':'), u16::from(b'\\'), 0]);
+        }
+    }
+    let count = units.len() as u32;
+    if count + 1 > nBufferLength {
+        return count + 1;
+    }
+    units.push(0);
+    let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &bytes) {
+        crate::guest::bad_pointer("GetLogicalDriveStringsW", lpBuffer);
+        return 0;
+    }
+    count
+}
+
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INVALID_NAME: u32 = 123;
+const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+const ERROR_NOT_A_REPARSE_POINT: u32 = 4390;
+
+/// The volume GUID path of a mount point ("C:\\"). Wine: dlls/kernelbase/volume.c
+/// GetVolumeNameForVolumeMountPointW: a path not ending in '\\' is ERROR_INVALID_NAME, a buffer
+/// under 50 WCHARs ERROR_FILENAME_EXCED_RANGE, a path longer than 3 (a mounted folder)
+/// ERROR_NOT_A_REPARSE_POINT, a drive the mount manager doesn't know ERROR_FILE_NOT_FOUND.
+/// Wine's mount manager gives each drive a GUID of its own; winapi has no mount manager, so
+/// each drive of GetLogicalDrives gets a fixed GUID whose last byte is its letter.
+fn volume_name_for_mount_point(path: &str, size: u32) -> Result<String, u32> {
+    if !path.ends_with('\\') {
+        return Err(ERROR_INVALID_NAME);
+    }
+    if size < 50 {
+        return Err(ERROR_FILENAME_EXCED_RANGE);
+    }
+    if path.chars().count() > 3 {
+        crate::faked::faked!(
+            "kernel32",
+            "GetVolumeNameForVolumeMountPoint: mounted folders are not supported (ERROR_NOT_A_REPARSE_POINT), as in Wine"
+        );
+        return Err(ERROR_NOT_A_REPARSE_POINT);
+    }
+    let bytes = path.as_bytes();
+    let letter = match bytes {
+        [l, b':', b'\\'] if l.is_ascii_alphabetic() => l.to_ascii_uppercase(),
+        _ => return Err(ERROR_FILE_NOT_FOUND),
+    };
+    let index = letter - b'A';
+    if logical_drives_mask() & (1 << index) == 0 {
+        return Err(ERROR_FILE_NOT_FOUND);
+    }
+    Ok(format!(
+        "\\\\?\\Volume{{6a1c3f40-9b1e-11ef-8000-0000000000{:02x}}}\\",
+        letter
+    ))
+}
+
+/// GetLogicalDrives without a Context: C: and the CD-ROM's letter (file::cdrom).
+fn logical_drives_mask() -> u32 {
+    let cd = super::file::cdrom().map_or(0, |cd| 1 << (cd.letter - b'A'));
+    1 << 2 | cd // C:
+}
+
+/// GetVolumeNameForVolumeMountPointW: volume_name_for_mount_point's name, NUL-terminated (50
+/// WCHARs). A NULL path or volume buffer crashes on Windows XP (volume.c:273-279); here it is
+/// ERROR_INVALID_PARAMETER.
+#[win32_derive::dllexport]
+pub fn GetVolumeNameForVolumeMountPointW(
+    ctx: &mut Context,
+    lpszVolumeMountPoint: u32,
+    lpszVolumeName: u32,
+    cchBufferLength: u32,
+) -> bool {
+    if lpszVolumeMountPoint == 0 || lpszVolumeName == 0 {
+        super::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let path = ctx.memory.read_wstr(lpszVolumeMountPoint).to_string_lossy();
+    match volume_name_for_mount_point(&path, cchBufferLength) {
+        Ok(name) => {
+            let bytes: Vec<u8> = name
+                .encode_utf16()
+                .chain([0])
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            if !crate::guest::write_bytes(&mut ctx.memory, lpszVolumeName, &bytes) {
+                crate::guest::bad_pointer("GetVolumeNameForVolumeMountPointW", lpszVolumeName);
+                return false;
+            }
+            true
+        }
+        Err(code) => {
+            super::set_last_error(code);
+            false
+        }
+    }
+}
+
+/// GetVolumeNameForVolumeMountPointA. Wine: dlls/kernel32/volume.c: the W call with
+/// min(50, cchBufferLength) as the size, the name converted back to the file code page.
+#[win32_derive::dllexport]
+pub fn GetVolumeNameForVolumeMountPointA(
+    ctx: &mut Context,
+    lpszVolumeMountPoint: u32,
+    lpszVolumeName: u32,
+    cchBufferLength: u32,
+) -> bool {
+    if lpszVolumeMountPoint == 0 || lpszVolumeName == 0 {
+        super::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let path = ctx.memory.read_str(lpszVolumeMountPoint);
+    match volume_name_for_mount_point(&path, cchBufferLength.min(50)) {
+        Ok(name) => {
+            let mut bytes = name.into_bytes();
+            bytes.push(0);
+            if !crate::guest::write_bytes(&mut ctx.memory, lpszVolumeName, &bytes) {
+                crate::guest::bad_pointer("GetVolumeNameForVolumeMountPointA", lpszVolumeName);
+                return false;
+            }
+            true
+        }
+        Err(code) => {
+            super::set_last_error(code);
+            false
+        }
+    }
 }
 
 /// Volume label, serial number, longest file name component, flags and file system: the
