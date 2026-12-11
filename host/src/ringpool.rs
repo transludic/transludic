@@ -51,7 +51,10 @@ mod tests {
         pool.retire(a);
         assert!(pool.take(released).is_none(), "closed, still the page's");
         a.store(1, Ordering::Release);
-        assert!(std::ptr::eq(pool.take(released).unwrap(), a), "released: reused");
+        assert!(
+            std::ptr::eq(pool.take(released).unwrap(), a),
+            "released: reused"
+        );
         assert!(pool.take(released).is_none(), "taken once");
     }
 

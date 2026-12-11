@@ -317,7 +317,7 @@ void main() {
     // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader texgen switch (lines 9367-9411) (LGPL-2.1-or-later)
     for i in 0..8 {
         let tg = k.texgen[i];
-    // provenance-end
+        // provenance-end
         let set = (tg & 15) as usize;
         let coord = match tg >> 4 {
             1 => "vec4(normal, 1.0)".to_string(),

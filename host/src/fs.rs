@@ -153,7 +153,8 @@ fn mem_write_at(data: &mut Vec<u8>, pos: u64, buf: &[u8]) -> Result<usize> {
         .ok_or_else(disk_full)?;
     let start = end - buf.len();
     if data.len() < end {
-        data.try_reserve(end - data.len()).map_err(|_| disk_full())?;
+        data.try_reserve(end - data.len())
+            .map_err(|_| disk_full())?;
         data.resize(end, 0);
     }
     data.get_mut(start..end)
@@ -172,7 +173,8 @@ fn mem_set_len(data: &mut Vec<u8>, len: u64) -> Result<()> {
         .and_then(|len| usize::try_from(len).ok())
         .ok_or_else(disk_full)?;
     if len > data.len() {
-        data.try_reserve(len - data.len()).map_err(|_| disk_full())?;
+        data.try_reserve(len - data.len())
+            .map_err(|_| disk_full())?;
     }
     data.resize(len, 0);
     Ok(())

@@ -52,7 +52,10 @@ fn set_desc(ctx: &mut Context, s7: u32, flags: u32, height: u32, width: u32, pit
     wr(ctx, DESC + 12, width);
     wr(ctx, DESC + 16, pitch);
     wr(ctx, DESC + 36, DATA);
-    assert_eq!(IDirectDrawSurface7::SetSurfaceDesc(ctx, s7, DESC, 0), DD::OK);
+    assert_eq!(
+        IDirectDrawSurface7::SetSurfaceDesc(ctx, s7, DESC, 0),
+        DD::OK
+    );
 }
 
 #[test]
@@ -73,8 +76,7 @@ fn user_memory_dc_has_the_pitch() {
             fill(ctx, DESC, 108, 0);
             ctx.memory
                 .write::<[u32; 4]>(DESC, [108, 0x1 | 0x2 | 0x4 | 0x1000, 16, 16]);
-            ctx.memory
-                .write::<[u32; 4]>(DESC + 72, [32, 0x40, 0, 32]);
+            ctx.memory.write::<[u32; 4]>(DESC + 72, [32, 0x40, 0, 32]);
             ctx.memory
                 .write::<[u32; 3]>(DESC + 88, [0xff_0000, 0xff00, 0xff]);
             wr(ctx, DESC + 104, 0x40 | 0x800); // OFFSCREENPLAIN | SYSTEMMEMORY
@@ -92,14 +94,24 @@ fn user_memory_dc_has_the_pitch() {
                 // ddraw7.c:8526-8530: the array as its memory, 16 pixels a row: 64 bytes.
                 (DDSD_LPSURFACE, 0, 0, 0, 64),
                 // 8547-8553: 4x8 with a 64-byte pitch: 64, not the 16 of a 4-pixel row.
-                (DDSD_LPSURFACE | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PITCH, 8, 4, 64, 64),
+                (
+                    DDSD_LPSURFACE | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PITCH,
+                    8,
+                    4,
+                    64,
+                    64,
+                ),
             ] {
                 set_desc(ctx, s7, flags, height, width, pitch);
                 assert_eq!(IDirectDrawSurface7::GetDC(ctx, s7, OUT), DD::OK);
                 let dc = crate::gdi32::HDC::from_raw(rd(ctx, OUT));
                 let bitmap = crate::gdi32::GetCurrentObject(ctx, dc, 7);
                 assert_eq!(crate::gdi32::GetObjectA(ctx, bitmap, 84, DS), 84);
-                assert_eq!(rd(ctx, DS + 4), if width == 0 { 16 } else { width }, "bmWidth");
+                assert_eq!(
+                    rd(ctx, DS + 4),
+                    if width == 0 { 16 } else { width },
+                    "bmWidth"
+                );
                 assert_eq!(rd(ctx, DS + 12), want, "bmWidthBytes");
                 assert_eq!(rd(ctx, DS + 20), DATA, "bmBits");
                 assert_eq!(IDirectDrawSurface7::ReleaseDC(ctx, s7, dc.to_raw()), DD::OK);

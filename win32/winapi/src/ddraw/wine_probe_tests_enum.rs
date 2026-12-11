@@ -58,8 +58,16 @@ const ENVIRONMENT: &[(&str, &[&str], &str)] = &[
         "Xvfb can't change mode: Wine answers E_NOTIMPL from the X driver for every real mode",
     ),
     ("dd1.SetDisplayMode", &[], "as dd1.SetDisplayMode.nocoop"),
-    ("dd1.SetDisplayMode.after", &[], "as dd1.SetDisplayMode.nocoop"),
-    ("dd1.SetDisplayMode.badbpp", &[], "as dd1.SetDisplayMode.nocoop"),
+    (
+        "dd1.SetDisplayMode.after",
+        &[],
+        "as dd1.SetDisplayMode.nocoop",
+    ),
+    (
+        "dd1.SetDisplayMode.badbpp",
+        &[],
+        "as dd1.SetDisplayMode.nocoop",
+    ),
     ("dd1.SetDisplayMode.32", &[], "as dd1.SetDisplayMode.nocoop"),
 ];
 
@@ -137,7 +145,9 @@ impl Rec {
         // Every line Wine printed is answered here, so a probe line can't be left unchecked.
         for label in wine.keys() {
             if !self.0.iter().any(|(l, _)| l == label) {
-                bad.push(format!("{label}: Wine printed it, the test doesn't make the call"));
+                bad.push(format!(
+                    "{label}: Wine printed it, the test doesn't make the call"
+                ));
             }
         }
         assert!(bad.is_empty(), "differs from Wine:\n{}", bad.join("\n"));
@@ -266,7 +276,10 @@ fn ddraw_enumerations_as_wine() {
                 format!("some {} primary_null_guid {}", b(s.n > 0), b(s.null_guid))
             };
             r.pv("DirectDrawEnumerateA", hr, s(&seen));
-            r.p("DirectDrawEnumerateA.nullcb", DirectDrawEnumerateA(ctx, 0, 0));
+            r.p(
+                "DirectDrawEnumerateA.nullcb",
+                DirectDrawEnumerateA(ctx, 0, 0),
+            );
             fresh(&seen, OK);
             let hr = DirectDrawEnumerateExA(ctx, CALLBACK_5, 0, 0);
             r.pv("DirectDrawEnumerateExA", hr, s(&seen));
@@ -332,7 +345,12 @@ fn ddraw_enumerations_as_wine() {
             let hr = IDirectDraw7::EnumDisplayModes(ctx, dd7, 0, 0, 0, CALLBACK_2);
             let m7 = {
                 let s = seen.borrow();
-                format!("many {} x16 {} x32 {}", b(s.n > 1), b(s.has[1]), b(s.has[2]))
+                format!(
+                    "many {} x16 {} x32 {}",
+                    b(s.n > 1),
+                    b(s.has[1]),
+                    b(s.has[2])
+                )
             };
             r.pv("dd7.EnumDisplayModes", hr, m7);
 
@@ -427,7 +445,11 @@ fn ddraw_enumerations_as_wine() {
             };
             r.s(
                 "dd1.GetScanLine",
-                if what == "vblank" { "ok-in-range" } else { what },
+                if what == "vblank" {
+                    "ok-in-range"
+                } else {
+                    what
+                },
             );
             wr(ctx, LINE, 0xdead);
             let hr = IDirectDraw7::GetScanLine(ctx, dd7, LINE);

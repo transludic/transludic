@@ -649,7 +649,8 @@ impl Renderer {
             return false;
         }
         unsafe {
-            self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+            self.gl
+                .bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
             self.gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
         }
         true

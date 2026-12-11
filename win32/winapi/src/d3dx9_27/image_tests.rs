@@ -185,7 +185,7 @@ fn check_pf(ctx: &mut Context, pf: [u32; 7], want: Result<u32, u32>) {
             (fourcc, a) = (x, x);
         }
     }
-// provenance: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXGetImageInfo check_dds_pixel_format list (lines 706-1140)
+    // provenance: wine-data dlls/d3dx9_36/tests/surface.c test_D3DXGetImageInfo check_dds_pixel_format list (lines 706-1140)
 }
 
 // provenance: wine-data dlls/d3dx9_36/tests/surface.c [test_dds_header_handling, pixel formats]

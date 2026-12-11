@@ -37,7 +37,8 @@ fn clear_without_depth_stencil_as_wine() {
             let c = &mut ctx;
             let rect = 0x2000;
             for i in 0..4 {
-                c.memory.write::<u32>(rect + 4 * i, [0, 0, 8, 8][i as usize]);
+                c.memory
+                    .write::<u32>(rect + 4 * i, [0, 0, 8, 8][i as usize]);
             }
             assert_eq!(lock().depth_stencil, 0);
             for flags in [2, 4, 6, 7] {

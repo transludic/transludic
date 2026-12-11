@@ -21,7 +21,10 @@ fn status(ctx: &mut Context, buffer: u32) -> u32 {
 #[test]
 fn deferred_buffer_is_placed_by_acquire_resources() {
     in_own_process(
-        concat!(module_path!(), "::deferred_buffer_is_placed_by_acquire_resources"),
+        concat!(
+            module_path!(),
+            "::deferred_buffer_is_placed_by_acquire_resources"
+        ),
         || {
             let mut ctx = context();
             let deferred = 0x3100;
@@ -49,10 +52,7 @@ fn deferred_buffer_is_placed_by_play() {
                 dsound::IDirectSoundBuffer::Play(&mut ctx, deferred, 0, 0, 0),
                 S_OK
             );
-            assert_eq!(
-                dsound::IDirectSoundBuffer::Stop(&mut ctx, deferred),
-                S_OK
-            );
+            assert_eq!(dsound::IDirectSoundBuffer::Stop(&mut ctx, deferred), S_OK);
             assert_eq!(status(&mut ctx, deferred), LOCSOFTWARE);
             // Not deferred: no location bit either way.
             assert_eq!(

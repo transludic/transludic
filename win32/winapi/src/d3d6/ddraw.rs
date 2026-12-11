@@ -199,7 +199,11 @@ fn ddraw_release(ctx: &mut Context, this: u32) -> u32 {
         let mut st = lock();
         let refs = |p: u32| st.refs.get(&p).copied().unwrap_or(0);
         let last = left == 0 && refs(st.ddraw1) == 0 && refs(st.ddraw4) == 0;
-        let exclusive = if last { st.exclusive_window.take() } else { None };
+        let exclusive = if last {
+            st.exclusive_window.take()
+        } else {
+            None
+        };
         (last, exclusive, st.mode.is_some())
     };
     if let Some(window) = exclusive {
