@@ -163,8 +163,12 @@ const SYSTEM_CLASSES: &[&str] = &[
     "syslistview32",
     "systabcontrol32",
     "tooltips_class32",
-    // Builtin classes user32 doesn't model yet, as DefWindowProc stand-ins (issue 1549): user32's
-    // own (Wine: dlls/win32u/class.c builtin_classes) and comctl32's other controls.
+];
+
+/// Builtin classes user32 doesn't model yet, registered as DefWindowProc stand-ins (issue 1549):
+/// user32's own (Wine: dlls/win32u/class.c builtin_classes) and comctl32's other controls. Their
+/// controls' messages do nothing, so registering one is logged (faked!).
+const STAND_IN_CLASSES: &[&str] = &[
     "combolbox",
     "message",
     "ime",
@@ -185,8 +189,18 @@ const SYSTEM_CLASSES: &[&str] = &[
 
 fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
     let Err(name) = key else { return };
-    if !SYSTEM_CLASSES.contains(&name.as_str()) || find_class_registered(key).is_some() {
+    let stand_in = STAND_IN_CLASSES.contains(&name.as_str());
+    if !(stand_in || SYSTEM_CLASSES.contains(&name.as_str()))
+        || find_class_registered(key).is_some()
+    {
         return;
+    }
+    if stand_in {
+        crate::faked::faked!(
+            "user32",
+            "a builtin class user32 doesn't model (ComboLBox, Message, IME, comctl32's statusbar, toolbar, updown, ...): a DefWindowProc stand-in, the control's messages do nothing"
+        );
+        log::warn!("CreateWindowEx: class {name:?} is a DefWindowProc stand-in");
     }
     // DefWindowProc, as the program has it: W, else A (a program importing only one has only
     // that one; Prey's engine imports DefWindowProcA); 0 (call_wndproc's DefWindowProc) with
