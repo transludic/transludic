@@ -1,4 +1,4 @@
-//! Logical brushes, UnrealizeObject and GetNearestColor. Ported from Wine's
+//! Logical brushes, UnrealizeObject and GetNearestColor. Checks from Wine's
 //! dlls/gdi32/tests/brush.c (test_solid_brush, test_hatch_brush, test_pattern_brush) and
 //! gdiobj.c (UnrealizeObject(NULL)); GetNearestColor's expected values are Wine's
 //! dlls/win32u/dibdrv (make_rgb_colorref, rgb_to_pixel_* then pixel_to_colorref_*) on them.
