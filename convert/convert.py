@@ -784,8 +784,8 @@ def credits(r, site):
 </head><body>
 <h1>Credits</h1>
 <p>This build of {title} was made on this computer with
-<a href="https://github.com/utsushiapp/utsushi">Utsushi</a> (Apache-2.0), which began as a fork of Evan Martin's
-<a href="https://github.com/evmar/theseus">Theseus</a>. Utsushi translated the game's own program into WebAssembly;
+<a href="https://github.com/transludic/transludic">Transludic</a> (Apache-2.0), which began as a fork of Evan Martin's
+<a href="https://github.com/evmar/theseus">Theseus</a>. Transludic translated the game's own program into WebAssembly;
 its runtime and web page are Apache-2.0 too, with the third-party notices kept in its source.</p>
 <p>The game and its files belong to their publisher and are under the game's own licence. This build is for the
 personal use of the person who owns the game.</p>

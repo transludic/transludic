@@ -13,10 +13,7 @@ fn put_a(ctx: &mut runtime::Context, addr: u32, s: &[u8]) {
 
 /// A fresh C: root of the test's own (the host's current directory before kernel32 starts).
 fn own_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("winapi-k32minor-r2-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_current_dir(&dir).unwrap();
-    dir
+    super::test_tmpdir::fresh_dir(&format!("winapi-k32minor-r2-{tag}"))
 }
 
 // provenance: clean (expected values: Wine 12 server/thread.c check_wait gives a wait-all
