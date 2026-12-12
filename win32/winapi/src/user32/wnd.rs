@@ -759,11 +759,13 @@ pub fn create_window_ex(
                 hinstance,
                 userdata: 0,
                 extra: vec![0; wnd_extra],
+                // Wine: dlls/win32u/window.c create_window: a negative size is 0, and right
+                // and bottom stop at 0x7fffffff ("check for wraparound"; win.c 7043-7092).
                 rect: RECT {
                     left: x,
                     top: y,
-                    right: x + w,
-                    bottom: y + h,
+                    right: x.saturating_add(w.max(0)),
+                    bottom: y.saturating_add(h.max(0)),
                 },
                 visible: style & WS_VISIBLE != 0,
                 style_hidden: false,
@@ -827,11 +829,13 @@ pub fn create_window_ex(
     let _ = with_window(HWND::from_raw(hwnd), |wi| {
         wi.id = menu;
         wi.ex_style = ex_style;
+        // The size as the CBT hook left it, clamped as at the first rect above (Wine:
+        // create_window clamps cx/cy after HCBT_CREATEWND, then checks for wraparound).
         wi.rect = RECT {
             left: x,
             top: y,
-            right: x.wrapping_add(w),
-            bottom: y.wrapping_add(h),
+            right: x.saturating_add(w.max(0)),
+            bottom: y.saturating_add(h.max(0)),
         };
     });
     // Its client area: the window less the style's frame (Wine: dlls/win32u/window.c
