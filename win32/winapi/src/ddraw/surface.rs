@@ -1535,7 +1535,9 @@ fn depth_fill_value(dst: &SurfRc, fill: u32) -> u32 {
     let d = dst.borrow();
     let zmask = d.desc.ddpfPixelFormat.dwGBitMask;
     let full = match d.bytes_per_pixel {
-        0..=3 => (1u32 << (8 * d.bytes_per_pixel)).wrapping_sub(1),
+        0..=3 => 1u32
+            .checked_shl(d.bytes_per_pixel.saturating_mul(8))
+            .map_or(u32::MAX, |v| v.wrapping_sub(1)),
         _ => u32::MAX,
     };
     fill & if zmask == 0 { full } else { zmask }

@@ -141,6 +141,14 @@ pub enum CreateMode {
 impl DirectDraw {
     pub fn set_cooperative_level(&mut self, _hwnd: HWND, flags: u32) {
         self.cooperative_level = flags;
+        // Wine: ddraw_set_cooperative_level: DDSCL_EXCLUSIVE makes this exclusive_ddraw; another
+        // level clears it if it was this one.
+        let exclusive = &super::state().exclusive;
+        if flags & crate::ddraw::methods::DDSCL_EXCLUSIVE != 0 {
+            exclusive.set(Some(self.generation));
+        } else if exclusive.get() == Some(self.generation) {
+            exclusive.set(None);
+        }
         // Before the program has a host window (Halo asks for DDSCL_NORMAL with no window, to
         // read the video memory), there is none to keep: the display stays the desktop's.
         self.window = user32::state().window.borrow().clone();
