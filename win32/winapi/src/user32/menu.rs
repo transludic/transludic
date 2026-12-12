@@ -67,6 +67,12 @@ struct Item {
 struct Menu {
     popup: bool,
     items: Vec<Item>,
+    /// MENUINFO's dwStyle, cyMax, hbrBack, dwContextHelpID and dwMenuData (Get/SetMenuInfo).
+    style: u32,
+    cy_max: u32,
+    hbr_back: u32,
+    help_id: u32,
+    menu_data: u32,
 }
 
 #[derive(Default)]
@@ -159,7 +165,7 @@ fn create_menu(popup: bool) -> HMENU {
             h,
             Menu {
                 popup,
-                items: Vec::new(),
+                ..Menu::default()
             },
         );
         h
@@ -873,6 +879,144 @@ pub fn SetMenuItemInfoW(
     lpmii: u32,
 ) -> bool {
     set_menu_item_info(ctx, hmenu, item, fByPositon, lpmii, true)
+}
+
+const MIM_MAXHEIGHT: u32 = 0x1;
+const MIM_BACKGROUND: u32 = 0x2;
+const MIM_HELPID: u32 = 0x4;
+const MIM_MENUDATA: u32 = 0x8;
+const MIM_STYLE: u32 = 0x10;
+const MIM_APPLYTOSUBMENUS: u32 = 0x8000_0000;
+/// sizeof(MENUINFO): cbSize, fMask, dwStyle, cyMax, hbrBack, dwContextHelpID, dwMenuData.
+const MENUINFO_SIZE: u32 = 28;
+
+/// win32u/menu.c set_menu_info: the fields fMask names; MIM_APPLYTOSUBMENUS sets them on every
+/// popup below too. FALSE: no such menu.
+fn set_menu_info(m: &mut Menus, h: u32, f: &[u32; 6], depth: u32) -> bool {
+    let [mask, style, cy_max, hbr_back, help_id, menu_data] = *f;
+    let Some(menu) = m.menus.get_mut(&h) else {
+        return false;
+    };
+    if mask & MIM_BACKGROUND != 0 {
+        menu.hbr_back = hbr_back;
+    }
+    if mask & MIM_HELPID != 0 {
+        menu.help_id = help_id;
+    }
+    if mask & MIM_MAXHEIGHT != 0 {
+        menu.cy_max = cy_max;
+    }
+    if mask & MIM_MENUDATA != 0 {
+        menu.menu_data = menu_data;
+    }
+    if mask & MIM_STYLE != 0 {
+        menu.style = style;
+    }
+    if mask & MIM_APPLYTOSUBMENUS != 0 && depth < MAX_MENU_DEPTH {
+        let subs: Vec<u32> = menu
+            .items
+            .iter()
+            .filter(|i| i.f_type & MF_POPUP != 0)
+            .map(|i| i.submenu)
+            .collect();
+        for s in subs {
+            set_menu_info(m, s, f, depth + 1);
+        }
+    }
+    true
+}
+
+// provenance: wine-informed dlls/user32/menu.c SetMenuInfo, dlls/win32u/menu.c NtUserThunkedMenuInfo (LGPL-2.1-or-later)
+/// Wine: dlls/user32/menu.c SetMenuInfo: no MENUINFO or a cbSize other than 28 is
+/// ERROR_INVALID_PARAMETER; no such menu ERROR_INVALID_MENU_HANDLE (NtUserThunkedMenuInfo).
+/// Menus aren't drawn here, so the style, background and height are only kept.
+#[win32_derive::dllexport]
+pub fn SetMenuInfo(ctx: &mut Context, hmenu: HMENU, lpcmi: u32) -> bool {
+    let Some(words) = (lpcmi != 0)
+        .then(|| crate::guest::user_bytes(&ctx.memory, lpcmi, MENUINFO_SIZE as usize))
+        .flatten()
+        .map(|b| {
+            let mut w = [0u32; 7];
+            for (i, v) in w.iter_mut().enumerate() {
+                *v = u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+            }
+            w
+        })
+        .filter(|w| w[0] == MENUINFO_SIZE)
+    else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    let f = [words[1], words[2], words[3], words[4], words[5], words[6]];
+    if !with_menus(|m| set_menu_info(m, hmenu, &f, 0)) {
+        crate::kernel32::set_last_error(ERROR_INVALID_MENU_HANDLE);
+        return false;
+    }
+    true
+}
+
+// provenance: wine-informed dlls/win32u/menu.c get_menu_info (LGPL-2.1-or-later)
+/// Wine: dlls/win32u/menu.c get_menu_info: no MENUINFO, a cbSize other than 28 or no such
+/// menu is ERROR_INVALID_PARAMETER; else the fields fMask names are filled in.
+#[win32_derive::dllexport]
+pub fn GetMenuInfo(ctx: &mut Context, hmenu: HMENU, lpcmi: u32) -> bool {
+    let head = (lpcmi != 0)
+        .then(|| crate::guest::user_bytes(&ctx.memory, lpcmi, 8))
+        .flatten()
+        .map(|b| {
+            (
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            )
+        });
+    let vals = head.filter(|h| h.0 == MENUINFO_SIZE).and_then(|(_, mask)| {
+        with_menus(|m| {
+            m.menus.get(&hmenu).map(|menu| {
+                (
+                    mask,
+                    [
+                        menu.style,
+                        menu.cy_max,
+                        menu.hbr_back,
+                        menu.help_id,
+                        menu.menu_data,
+                    ],
+                )
+            })
+        })
+    });
+    let Some((mask, v)) = vals else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    let bits = [
+        MIM_STYLE,
+        MIM_MAXHEIGHT,
+        MIM_BACKGROUND,
+        MIM_HELPID,
+        MIM_MENUDATA,
+    ];
+    for (i, (bit, val)) in bits.iter().zip(v).enumerate() {
+        if mask & bit != 0 {
+            ctx.memory.write::<u32>(lpcmi + 8 + 4 * i as u32, val);
+        }
+    }
+    true
+}
+
+// provenance: wine-informed dlls/user32/menu.c GetMenuContextHelpId (LGPL-2.1-or-later)
+/// Wine: dlls/user32/menu.c GetMenuContextHelpId: GetMenuInfo's MIM_HELPID, 0 on failure.
+#[win32_derive::dllexport]
+pub fn GetMenuContextHelpId(_ctx: &mut Context, hmenu: HMENU) -> u32 {
+    with_menus(|m| m.menus.get(&hmenu).map_or(0, |menu| menu.help_id))
+}
+
+// provenance: wine-informed dlls/win32u/menu.c NtUserSetMenuContextHelpId (LGPL-2.1-or-later)
+/// Wine: dlls/win32u/menu.c NtUserSetMenuContextHelpId: FALSE (no error set) for no such menu.
+#[win32_derive::dllexport]
+pub fn SetMenuContextHelpId(_ctx: &mut Context, hmenu: HMENU, id: u32) -> bool {
+    let f = [MIM_HELPID, 0, 0, 0, id, 0];
+    with_menus(|m| set_menu_info(m, hmenu, &f, 0))
 }
 
 /// win32u/menu.c NtUserThunkedMenuItemInfo(NtUserInsertMenuItem): insert_menu_item then
