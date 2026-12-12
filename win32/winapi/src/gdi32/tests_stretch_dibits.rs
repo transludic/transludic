@@ -1,6 +1,6 @@
 //! StretchDIBits (bitmap.rs), expected values recorded under Wine 12 by
 //! tools/wineprobe/gdi32_stretchdibits.c (deusex-web; output gdi32_stretchdibits.wine.txt): the
-//! return values of Wine's dlls/gdi32/tests/dib.c draw_graphics StretchDIBits block (ported from
+//! return values of Wine's dlls/gdi32/tests/dib.c draw_graphics StretchDIBits block (from
 //! its checks at lines 2602-2628, offsets scaled to a 16x16 destination), the pixels a SRCCOPY
 //! draws (copy, stretch, BLACKONWHITE shrink, 1-high destination, destination off the bitmap,
 //! source partly off the image, mirrored, viewport origin, 8- and 24-bit sources), and the
