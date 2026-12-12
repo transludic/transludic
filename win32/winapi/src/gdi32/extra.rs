@@ -34,8 +34,9 @@ pub(crate) fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
 /// A w x h device bitmap of `bpp` (1, 4, 8, 16, 24 or 32) bits a pixel, black. 32 bits: our
 /// RGBA surface layout (as new_bitmap). Other depths keep Windows' layout, rows top-down
 /// (Wine: NtGdiCreateBitmap keeps the requested depth, its bits get_dib_stride rows, which
-/// GetBitmapBits hands out get_bitmap_stride wide; issue 1483). A 1-bit one is monochrome:
-/// no colour table (black and white; blits from it take the destination DC's colours).
+/// GetBitmapBits hands out get_bitmap_stride wide; issue 1483). One of 1, 4 or 8 bits has
+/// Wine's default colour table (palette.rs default_color_table); blits from a 1-bit one take
+/// the destination DC's colours (ddb_bits.rs blit_source).
 pub(crate) fn new_bitmap_of(ctx: &mut Context, w: u32, h: u32, bpp: u8) -> HBITMAP {
     // Wine: get_dib_stride, rows padded to 4 bytes.
     let stride = u64::from(w)
@@ -74,6 +75,7 @@ pub(crate) fn new_bitmap_of(ctx: &mut Context, w: u32, h: u32, bpp: u8) -> HBITM
     if bpp != 32 {
         bitmap.bit_count = bpp;
         bitmap.bgrx = true;
+        bitmap.palette = super::palette::default_color_table(bpp);
     }
     let h = gdi32::lock().new_bitmap_handle(bitmap).0;
     gdi32::note_heap_pixels(h, pixels); // (freed by DeleteObject: issue 1007)

@@ -40,12 +40,12 @@ fn row_addr(bmp: &Bitmap, y: u32) -> Option<u32> {
     bmp.pixels.checked_add(stored.checked_mul(bmp.stride())?)
 }
 
-/// Swaps bytes 0 and 2 of each whole 4-byte pixel, and sets the fourth: RGBA to and from BGRX.
-fn swap_rb(px: &mut [u8], fourth: u8) {
+/// Swaps bytes 0 and 2 of each whole 4-byte pixel, RGBA to and from BGRA; the fourth byte is
+/// kept (Wine's NtGdiGetBitmapBits/NtGdiSetBitmapBits copy the bits raw, alpha included).
+fn swap_rb(px: &mut [u8]) {
     for p in px.chunks_exact_mut(4) {
-        if let [a, _, c, d] = p {
+        if let [a, _, c, _] = p {
             std::mem::swap(a, c);
-            *d = fourth;
         }
     }
 }
@@ -75,8 +75,7 @@ pub fn GetBitmapBits(ctx: &mut Context, hbit: HBITMAP, cb: i32, lpvBits: u32) ->
             .map(<[u8]>::to_vec)
             .unwrap_or_else(|| vec![0; n as usize]);
         if is_rgba(&bmp) {
-            // (Wine's dibdrv writes 32-bit pixels with a zero X byte.)
-            swap_rb(&mut row, 0);
+            swap_rb(&mut row);
         }
         out.extend_from_slice(&row);
         left = left.saturating_sub(n);
@@ -134,7 +133,7 @@ pub(crate) fn set_bitmap_bits(ctx: &mut Context, hbm: HBITMAP, cb: i32, bits: u3
         };
         let mut row = row.get(..n).unwrap_or_default().to_vec();
         if is_rgba(&bmp) {
-            swap_rb(&mut row, 0xff);
+            swap_rb(&mut row);
         }
         if let Some(at) = row_addr(&bmp, y) {
             crate::guest::write_bytes(&mut ctx.memory, at, &row);
@@ -143,12 +142,20 @@ pub(crate) fn set_bitmap_bits(ctx: &mut Context, hbm: HBITMAP, cb: i32, bits: u3
     count as i32
 }
 
-/// The bitmap a blit reads from `src`: a 1-bit one without a colour table takes the
+/// The bitmap a blit reads from `src`: a 1-bit device bitmap (not a DIB section) takes the
 /// destination DC's text (0 bits) and background (1 bits) colours. Wine: dlls/win32u/bitblt.c
 /// nulldrv_StretchBlt with get_mono_dc_colors (PALETTEINDEX and DIBINDEX colours are taken as
 /// RGB here).
 pub(crate) fn blit_source(src: Arc<Bitmap>, text: u32, bk: u32) -> Arc<Bitmap> {
-    if src.bit_count != 1 || !src.palette.is_empty() {
+    // Monochrome as Wine's LoadBitmap makes one (user32 cursoricon.c is_dib_monochrome: a
+    // black-then-white table; another 1-bit resource becomes a colour bitmap): CreateBitmap's
+    // default table, a resource's black and white one, or none.
+    let mono = match &*src.palette {
+        [] => true,
+        [black, white] => black.to_rgb() == [0; 3] && white.to_rgb() == [0xff; 3],
+        _ => false,
+    };
+    if src.bit_count != 1 || src.dib || !mono {
         return src;
     }
     let rgb = |c: u32| {
