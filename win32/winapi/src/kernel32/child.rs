@@ -198,6 +198,8 @@ pub(crate) struct Started {
     pub tid: u32,
 }
 
+const DEBUG_PROCESS: u32 = 0x1;
+const DEBUG_ONLY_THIS_PROCESS: u32 = 0x2;
 const CREATE_SUSPENDED: u32 = 0x4;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
@@ -254,6 +256,13 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         .env(PARENT_PID_VAR, std::process::id().to_string())
         .stdin(std::process::Stdio::null());
     pass_environment(&mut cmd, req.environment.as_deref());
+    if req.flags & (DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS) != 0 {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "CreateProcess DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS: the child runs with no debugger attached (WaitForDebugEvent gets no events)"
+        );
+    }
     if req.flags & CREATE_SUSPENDED != 0 {
         crate::faked::faked!(
             kind: "differs",
