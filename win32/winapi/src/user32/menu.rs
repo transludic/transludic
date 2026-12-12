@@ -137,7 +137,9 @@ fn menu_depth(m: &Menus, h: u32, depth: u32) -> u32 {
             if sub_depth > MAX_MENU_DEPTH {
                 break;
             }
-            if item.f_type & MF_POPUP != 0 && m.menus.contains_key(&item.submenu) {
+            // (Wine follows hSubMenu, not MF_POPUP: the item being set has its submenu stored
+            // before it gets MF_POPUP, and a loop through it must count.)
+            if item.submenu != 0 && m.menus.contains_key(&item.submenu) {
                 sub_depth = sub_depth.max(menu_depth(m, item.submenu, depth));
             }
         }
