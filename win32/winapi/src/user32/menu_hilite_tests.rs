@@ -229,3 +229,32 @@ fn track_popup_menu_ex() {
         assert_eq!(last_error(), 0);
     });
 }
+
+// provenance: wine-data dlls/user32/tests/menu.c test_menu_add_string (LGPL-2.1-or-later)
+/// Wine: dlls/user32/tests/menu.c test_menu_add_string (3241) and dlls/user32/menu.c
+/// MENU_mnu2mnuii / win32u/menu.c is_menu (issue 1434): MF_POPUP with an id that isn't a menu
+/// still succeeds but IsMenu sets ERROR_INVALID_MENU_HANDLE; without MF_POPUP the id isn't
+/// checked and the last error stays; IsMenu itself sets it for a non-menu.
+#[test]
+fn popup_id_not_a_menu() {
+    in_own_process(concat!(module_path!(), "::popup_id_not_a_menu"), || {
+        let mut ctx = context();
+        let ctx = &mut ctx;
+        let menu = CreatePopupMenu(ctx);
+        let t = s(ctx, STR, "x");
+        set_last_error(0xdeadbeef);
+        assert!(AppendMenuA(ctx, menu, MF_STRING, 0xdeadbeef, t));
+        assert_eq!(last_error(), 0xdeadbeef);
+        assert!(
+            AppendMenuA(ctx, menu, MF_POPUP | MF_STRING, 0xdeadbeef, t),
+            "3241"
+        );
+        assert_eq!(last_error(), ERROR_INVALID_MENU_HANDLE);
+        set_last_error(0xdeadbeef);
+        assert!(!IsMenu(ctx, 0x1234));
+        assert_eq!(last_error(), ERROR_INVALID_MENU_HANDLE);
+        set_last_error(0xdeadbeef);
+        assert!(IsMenu(ctx, menu));
+        assert_eq!(last_error(), 0xdeadbeef);
+    });
+}
