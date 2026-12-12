@@ -152,7 +152,7 @@ pub fn FillRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
         return 0;
     };
     let hbr = if hbr <= COLOR_MAX + 1 {
-        super::GetSysColorBrush(ctx, hbr as i32 - 1)
+        super::GetSysColorBrush(ctx, (hbr as i32).wrapping_sub(1))
     } else {
         hbr
     };
