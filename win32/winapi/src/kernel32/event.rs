@@ -521,6 +521,186 @@ fn named(
     h
 }
 
+// Object-type access masks (winnt.h: MUTANT_ALL_ACCESS, SEMAPHORE_ALL_ACCESS, TIMER_ALL_ACCESS).
+const MUTANT_ALL_ACCESS: u32 = 0x001f_0001;
+const SEMAPHORE_ALL_ACCESS: u32 = 0x001f_0003;
+const TIMER_ALL_ACCESS: u32 = 0x001f_0003;
+const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const GENERIC_ALL_BITS: u32 = 0xf000_0000;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+
+/// Open*'s access check (Windows' behaviour, sync.c test_mutex 324-349: of the 32 single bits
+/// Windows refuses 0x0de0fffe for a mutex): no access, or a bit the object type doesn't define
+/// (not its ALL_ACCESS bits, GENERIC_* or MAXIMUM_ALLOWED), is ERROR_ACCESS_DENIED;
+/// ACCESS_SYSTEM_SECURITY needs a privilege a process doesn't hold by default,
+/// ERROR_PRIVILEGE_NOT_HELD. Wine (server/handle.c) accepts more of these bits (todo_wine).
+fn open_access_error(access: u32, all_access: u32) -> Option<u32> {
+    if access & ACCESS_SYSTEM_SECURITY != 0 {
+        return Some(ERROR_PRIVILEGE_NOT_HELD);
+    }
+    if access == 0 || access & !(all_access | GENERIC_ALL_BITS | MAXIMUM_ALLOWED) != 0 {
+        return Some(ERROR_ACCESS_DENIED);
+    }
+    None
+}
+
+/// OpenMutex/OpenSemaphore/OpenWaitableTimer: the named object this process made (names are
+/// case-sensitive) with one more reference. NULL is ERROR_INVALID_PARAMETER, an unknown name
+/// ERROR_FILE_NOT_FOUND, an object of another type ERROR_INVALID_HANDLE, a refused access
+/// `open_access_error`. There are no other processes, so no objects of theirs.
+// Wine: dlls/kernelbase/sync.c OpenMutexW, OpenSemaphoreW, OpenWaitableTimerW
+// (get_open_object_attributes: NULL name is ERROR_INVALID_PARAMETER; NtOpen*: STATUS_OBJECT_
+// NAME_NOT_FOUND is ERROR_FILE_NOT_FOUND, STATUS_OBJECT_TYPE_MISMATCH ERROR_INVALID_HANDLE)
+fn open_named(
+    name: Option<String>,
+    access: u32,
+    all_access: u32,
+    same_kind: fn(&Object) -> bool,
+) -> HANDLE {
+    let Some(name) = name else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return HANDLE::null();
+    };
+    let mut k = lock();
+    let Some(&h) = k.names.get(&name) else {
+        drop(k);
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return HANDLE::null();
+    };
+    let err = match k.objects.get_mut(h) {
+        Some(obj) if same_kind(obj) => match open_access_error(access, all_access) {
+            Some(e) => e,
+            None => {
+                if let Some(refs) = obj.refs() {
+                    *refs = refs.wrapping_add(1);
+                }
+                drop(k);
+                if access & (GENERIC_ALL_BITS | MAXIMUM_ALLOWED) == 0 && access != all_access {
+                    crate::faked::faked!(
+                        kind: "differs",
+                        "kernel32",
+                        "Open{Mutex,Semaphore,WaitableTimer}: the handle is the object's own, \
+                         with all access (per-handle access rights aren't kept)"
+                    );
+                }
+                return h;
+            }
+        },
+        _ => ERROR_INVALID_HANDLE,
+    };
+    drop(k);
+    set_last_error(err);
+    HANDLE::null()
+}
+
+/// A name argument of an Open* function: NULL is None; "" is a name (no object has it).
+fn open_name_a(ctx: &Context, name: Ptr<u8>) -> Option<String> {
+    (name.addr != 0).then(|| ctx.memory.read_str(name.addr).to_string())
+}
+
+fn open_name_w(ctx: &Context, name: Ptr<u16>) -> Option<String> {
+    (name.addr != 0).then(|| ctx.memory.read_wstr(name.addr).to_string_lossy())
+}
+
+// Wine: dlls/kernelbase/sync.c OpenMutexA (OpenMutexW)
+#[win32_derive::dllexport]
+pub fn OpenMutexA(
+    ctx: &mut Context,
+    dwDesiredAccess: u32,
+    _bInheritHandle: bool,
+    lpName: Ptr<u8>,
+) -> HANDLE {
+    open_named(
+        open_name_a(ctx, lpName),
+        dwDesiredAccess,
+        MUTANT_ALL_ACCESS,
+        is_mutex,
+    )
+}
+
+// Wine: dlls/kernelbase/sync.c OpenMutexW
+#[win32_derive::dllexport]
+pub fn OpenMutexW(
+    ctx: &mut Context,
+    dwDesiredAccess: u32,
+    _bInheritHandle: bool,
+    lpName: Ptr<u16>,
+) -> HANDLE {
+    open_named(
+        open_name_w(ctx, lpName),
+        dwDesiredAccess,
+        MUTANT_ALL_ACCESS,
+        is_mutex,
+    )
+}
+
+// Wine: dlls/kernelbase/sync.c OpenSemaphoreA (OpenSemaphoreW)
+#[win32_derive::dllexport]
+pub fn OpenSemaphoreA(
+    ctx: &mut Context,
+    dwDesiredAccess: u32,
+    _bInheritHandle: bool,
+    lpName: Ptr<u8>,
+) -> HANDLE {
+    open_named(
+        open_name_a(ctx, lpName),
+        dwDesiredAccess,
+        SEMAPHORE_ALL_ACCESS,
+        is_semaphore,
+    )
+}
+
+// Wine: dlls/kernelbase/sync.c OpenSemaphoreW
+#[win32_derive::dllexport]
+pub fn OpenSemaphoreW(
+    ctx: &mut Context,
+    dwDesiredAccess: u32,
+    _bInheritHandle: bool,
+    lpName: Ptr<u16>,
+) -> HANDLE {
+    open_named(
+        open_name_w(ctx, lpName),
+        dwDesiredAccess,
+        SEMAPHORE_ALL_ACCESS,
+        is_semaphore,
+    )
+}
+
+// Wine: dlls/kernel32/sync.c OpenWaitableTimerA (kernelbase OpenWaitableTimerW)
+#[win32_derive::dllexport]
+pub fn OpenWaitableTimerA(
+    ctx: &mut Context,
+    dwDesiredAccess: u32,
+    _bInheritHandle: bool,
+    lpTimerName: Ptr<u8>,
+) -> HANDLE {
+    open_named(
+        open_name_a(ctx, lpTimerName),
+        dwDesiredAccess,
+        TIMER_ALL_ACCESS,
+        is_timer,
+    )
+}
+
+// Wine: dlls/kernelbase/sync.c OpenWaitableTimerW
+#[win32_derive::dllexport]
+pub fn OpenWaitableTimerW(
+    ctx: &mut Context,
+    dwDesiredAccess: u32,
+    _bInheritHandle: bool,
+    lpTimerName: Ptr<u16>,
+) -> HANDLE {
+    open_named(
+        open_name_w(ctx, lpTimerName),
+        dwDesiredAccess,
+        TIMER_ALL_ACCESS,
+        is_timer,
+    )
+}
+
 fn is_event(o: &Object) -> bool {
     matches!(o, Object::Event(_))
 }
