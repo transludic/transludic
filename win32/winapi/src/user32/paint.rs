@@ -148,14 +148,13 @@ fn is_legacy_host(hwnd: u32) -> bool {
         && !state().windows.borrow().windows.contains_key(&hwnd)
 }
 
-/// The client area's size: a table window's rect (no non-client area here), or the host
-/// window's.
+/// The client area's size: a table window's client rect (its window rect less its frame,
+/// wnd::recalc_client), or the host window's. Update regions are in client coordinates and
+/// clipped to it (Wine: server/window.c redraw_window crops to the client for the client's
+/// update region; the frame is non-client).
 pub(crate) fn client_size(hwnd: u32) -> Option<(i32, i32)> {
-    if let Some(r) = state().windows.borrow().windows.get(&hwnd).map(|w| w.rect) {
-        return Some((
-            r.right.wrapping_sub(r.left).max(0),
-            r.bottom.wrapping_sub(r.top).max(0),
-        ));
+    if state().windows.borrow().windows.contains_key(&hwnd) {
+        return super::wnd::client_size(hwnd);
     }
     if is_legacy_host(hwnd) {
         let window = state().window.borrow();

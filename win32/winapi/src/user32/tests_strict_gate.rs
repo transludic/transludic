@@ -210,15 +210,18 @@ fn window_dc_clip_box() {
             crate::gdi32::SIMPLEREGION
         );
         assert_eq!(ctx.memory.read::<[i32; 4]>(out), [0, 0, 16, 16]);
+        // A display mode sizes the canvas, not the window: its client area (GetClientRect, the
+        // window DC's clip box) stays the window's 16x16, as Windows leaves a window a
+        // non-exclusive mode change doesn't move (issue 1337).
         resize_host_window(ctx, 80, 60);
         assert!(GetClientRect(ctx, top, Ptr::new(out + 0x10)));
-        assert_eq!(ctx.memory.read::<[i32; 4]>(out + 0x10), [0, 0, 80, 60]);
+        assert_eq!(ctx.memory.read::<[i32; 4]>(out + 0x10), [0, 0, 16, 16]);
         assert_eq!(
             crate::gdi32::GetClipBox(ctx, dc, Ptr::new(out)),
             crate::gdi32::SIMPLEREGION
         );
-        assert_eq!(ctx.memory.read::<[i32; 4]>(out), [0, 0, 80, 60]);
-        assert!(crate::gdi32::PtVisible(ctx, dc, 70, 50));
+        assert_eq!(ctx.memory.read::<[i32; 4]>(out), [0, 0, 16, 16]);
+        assert!(crate::gdi32::PtVisible(ctx, dc, 10, 10));
 
         let empty = CreateWindowExA(
             ctx,
