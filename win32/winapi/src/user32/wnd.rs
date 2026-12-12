@@ -59,6 +59,9 @@ pub struct WndInfo {
     /// WS_POPUP restyle), not by ShowWindow or SetWindowPos: it keeps the host window
     /// (take_host_window), as a style change is no hand-over of the screen.
     pub style_hidden: bool,
+    /// The thread that created it: its windows go when it ends (Wine: the window's thread,
+    /// destroy_thread_windows).
+    pub tid: u32,
 }
 
 #[derive(Default)]
@@ -610,6 +613,45 @@ fn parent_and_owner(hwnd_parent: u32, style: u32) -> Option<(u32, u32)> {
     Some((0, top_level_owner(hwnd_parent)))
 }
 
+/// The WH_CBT hooks' HCBT_CREATEWND for a window just made: wParam the window, lParam a
+/// CBT_CREATEWND {lpcs, hwndInsertAfter = HWND_TOP} (on the guest stack) whose CREATESTRUCT
+/// holds `cs` (CREATESTRUCT order). The CREATESTRUCT as the hooks left it, which creation goes
+/// on from; None: a hook refused it. Wine: dlls/win32u/window.c NtUserCreateWindowEx (before
+/// WM_NCCREATE; a nonzero result frees the window and returns 0, with no last error set).
+fn cbt_create(ctx: &mut Context, hwnd: u32, wide: bool, cs: [u32; 12]) -> Option<[u32; 12]> {
+    const WH_CBT: i32 = 5;
+    const HCBT_CREATEWND: i32 = 3;
+    if super::hooks::first_is_unicode(ctx, WH_CBT).is_some_and(|u| u != wide) {
+        // (Wine converts the CREATESTRUCT's strings for a hook of the other character set.)
+        crate::faked::faked!(
+            "user32",
+            "HCBT_CREATEWND: the CREATESTRUCT's strings aren't converted for a hook of the other character set"
+        );
+    }
+    let saved_esp = ctx.cpu.regs.esp;
+    let at = saved_esp.wrapping_sub(0x40) & !0xf;
+    for (i, v) in cs.iter().enumerate() {
+        ctx.memory
+            .write::<u32>(at.wrapping_add(4u32.wrapping_mul(i as u32)), *v);
+    }
+    let cbtc = at.wrapping_add(0x30);
+    ctx.memory.write::<u32>(cbtc, at);
+    ctx.memory.write::<u32>(cbtc.wrapping_add(4), 0); // HWND_TOP
+    ctx.cpu.regs.esp = at;
+    let r = super::hooks::call_hooks(ctx, WH_CBT, HCBT_CREATEWND, hwnd, cbtc);
+    ctx.cpu.regs.esp = saved_esp;
+    if r != 0 {
+        return None;
+    }
+    let mut out = cs;
+    for (i, v) in out.iter_mut().enumerate() {
+        *v = ctx
+            .memory
+            .read::<u32>(at.wrapping_add(4u32.wrapping_mul(i as u32)));
+    }
+    Some(out)
+}
+
 /// CreateWindowEx for a class registered with RegisterClassEx. Returns None for classes
 /// only window.rs knows (RegisterClass), which keep the old single-window path.
 pub fn create_window_ex(
@@ -706,10 +748,73 @@ pub fn create_window_ex(
                 },
                 visible: style & WS_VISIBLE != 0,
                 style_hidden: false,
+                tid: ctx.thread_id,
             },
         );
         hwnd
     };
+    let Some(cs) = cbt_create(
+        ctx,
+        hwnd,
+        wide,
+        [
+            param, hinstance, menu, parent, h as u32, w as u32, y as u32, x as u32, style, name,
+            class, ex_style,
+        ],
+    ) else {
+        // (Wine: free_window_handle only; the caller's hMenu is untouched.)
+        log::warn!("CreateWindowEx: creation refused by a WH_CBT hook");
+        state().windows.borrow_mut().windows.remove(&hwnd);
+        return Some(HWND::null());
+    };
+    // A hook that destroyed the window: Wine's get_win_ptr after the hook fails, NULL.
+    if !is_window(hwnd) {
+        log::warn!("CreateWindowEx: the window was destroyed by a WH_CBT hook");
+        return Some(HWND::null());
+    }
+    // Creation goes on from the hooks' CREATESTRUCT (Wine: create_window's cs after
+    // call_hooks): the rect from cs.x/y/cx/cy, the menu (set_window_menu, or a child's id)
+    // and ex style from it, and WM_NCCREATE/WM_CREATE get it. Its class, parent and style
+    // aren't applied, as in Wine (the window already has them).
+    let [
+        param,
+        hinstance,
+        cs_menu,
+        _,
+        h,
+        w,
+        y,
+        x,
+        cs_style,
+        cs_name,
+        _,
+        ex_style,
+    ] = cs;
+    let [h, w, y, x] = [h as i32, w as i32, y as i32, x as i32];
+    if cs_menu != menu && has_menu && cs_menu != 0 && !super::menu::is_menu(cs_menu) {
+        state().windows.borrow_mut().windows.remove(&hwnd);
+        crate::kernel32::set_last_error(1401); // ERROR_INVALID_MENU_HANDLE
+        return Some(HWND::null());
+    }
+    let menu = cs_menu;
+    let title = if cs_name == name {
+        title
+    } else if cs_name == 0 {
+        String::new()
+    } else {
+        name_text(ctx, cs_name, wide)
+    };
+    let name = cs_name;
+    let _ = with_window(HWND::from_raw(hwnd), |wi| {
+        wi.id = menu;
+        wi.ex_style = ex_style;
+        wi.rect = RECT {
+            left: x,
+            top: y,
+            right: x.wrapping_add(w),
+            bottom: y.wrapping_add(h),
+        };
+    });
     // Its client area: the window less the style's frame (Wine: dlls/win32u/window.c
     // create_window sends WM_NCCALCSIZE before WM_CREATE).
     recalc_client(hwnd);
@@ -741,8 +846,8 @@ pub fn create_window_ex(
     let cs = (saved_esp - 0x40) & !0xf;
     ctx.cpu.regs.esp = cs;
     for (i, v) in [
-        param, hinstance, menu, parent, h as u32, w as u32, y as u32, x as u32, style, name, class,
-        ex_style,
+        param, hinstance, menu, parent, h as u32, w as u32, y as u32, x as u32, cs_style, name,
+        class, ex_style,
     ]
     .iter()
     .enumerate()
@@ -810,7 +915,28 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
         crate::kernel32::set_last_error(ERROR_ACCESS_DENIED);
         return false;
     }
+    if !cbt_destroy_allowed(ctx, h) {
+        return false;
+    }
     destroy_window_tree(ctx, h, 0)
+}
+
+/// The WH_CBT hooks' HCBT_DESTROYWND (wParam the window): false when one refused it. Wine:
+/// dlls/win32u/window.c user_destroy_window (DestroyWindow then returns FALSE, no last error).
+fn cbt_destroy_allowed(ctx: &mut Context, hwnd: u32) -> bool {
+    const WH_CBT: i32 = 5;
+    const HCBT_DESTROYWND: i32 = 4;
+    super::hooks::call_hooks(ctx, WH_CBT, HCBT_DESTROYWND, hwnd, 0) == 0
+}
+
+/// A thread ended: the windows it made are freed, with no messages (Wine: dlls/win32u/window.c
+/// destroy_thread_windows), and the hooks it installed are removed (server/hook.c
+/// remove_thread_hooks).
+pub(crate) fn thread_ended(ctx: &mut Context, tid: u32) {
+    super::hooks::thread_ended(tid);
+    for hwnd in windows_with(tid, |w| w.tid) {
+        forget_window(ctx, hwnd);
+    }
 }
 
 /// The windows whose `key` (parent or owner) is `hwnd`.
@@ -838,7 +964,8 @@ fn destroy_window_tree(ctx: &mut Context, hwnd: u32, depth: u32) -> bool {
     let top_level = with_window(HWND::from_raw(hwnd), |w| w.parent == 0).unwrap_or(false);
     if top_level {
         for owned in windows_with(hwnd, |w| if w.parent == 0 { w.owner } else { 0 }) {
-            if owned != hwnd {
+            // (Wine: user_destroy_window of each owned window, its HCBT_DESTROYWND included.)
+            if owned != hwnd && cbt_destroy_allowed(ctx, owned) {
                 destroy_window_tree(ctx, owned, depth.saturating_add(1));
             }
         }
@@ -879,6 +1006,12 @@ fn free_window(ctx: &mut Context, hwnd: u32, depth: u32) {
         }
     }
     send_message(ctx, hwnd, WM_NCDESTROY, 0, 0);
+    forget_window(ctx, hwnd);
+}
+
+/// Forget `hwnd`: its menu (for a window that isn't a child), properties, text, capture and
+/// focus, and the window itself.
+fn forget_window(ctx: &mut Context, hwnd: u32) {
     // A window that isn't a child destroys its menu (Wine: dlls/win32u/window.c destroy_window,
     // NtUserDestroyMenu of a top-level window's menu).
     let menu = with_window(HWND::from_raw(hwnd), |w| {
@@ -2082,10 +2215,30 @@ pub fn create_dialog(
                 rect: RECT::default(),
                 visible: false,
                 style_hidden: false,
+                tid: ctx.thread_id,
             },
         );
         hwnd
     };
+    // (Wine creates a dialog with CreateWindowEx, so its hooks see HCBT_CREATEWND: class
+    // "#32770" as its atom, WS_POPUP, no name, at 0,0 of size 0.)
+    let cs = [param, 0, 0, parent, 0, 0, 0, 0, WS_POPUP, 0, atom as u32, 0];
+    let Some(hooked) = cbt_create(ctx, hwnd, false, cs) else {
+        log::warn!("CreateDialogParam: creation refused by a WH_CBT hook");
+        state().windows.borrow_mut().windows.remove(&hwnd);
+        return HWND::null();
+    };
+    // A hook that destroyed the dialog: NULL (Wine: create_window's get_win_ptr fails).
+    if !is_window(hwnd) {
+        log::warn!("CreateDialogParam: the dialog was destroyed by a WH_CBT hook");
+        return HWND::null();
+    }
+    if hooked != cs {
+        crate::faked::faked!(
+            "user32",
+            "CreateDialogParam: a WH_CBT hook's HCBT_CREATEWND CREATESTRUCT changes aren't applied"
+        );
+    }
     super::dialog::init_info(hwnd, default_id);
     log::info!("CreateDialogParam: dialog {hwnd:#x} (no controls)");
     // (Wine: only with a dialog procedure. wParam: the first tab-stop control, none here.)
