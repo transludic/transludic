@@ -156,7 +156,7 @@ impl Module {
         }
     }
 
-    fn code_memory(&self) -> std::ops::Range<u32> {
+    pub fn code_memory(&self) -> std::ops::Range<u32> {
         match self {
             Module::DOS(m) => m.code_memory.clone(),
             Module::Windows(m) => m.code_memory.clone(),
