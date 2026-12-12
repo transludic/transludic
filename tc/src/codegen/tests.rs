@@ -371,16 +371,16 @@ fn real_mode_port_io_sizes() {
     assert!(in16.contains("set_ax(input)"), "{in16}");
     let out8 = gen16(&[0xee]); // out dx,al
     assert!(
-        out8.starts_with("dos::out(ctx, ") && out8.contains("get_al()"),
+        out8.starts_with("::dos::out(ctx, ") && out8.contains("get_al()"),
         "{out8}"
     );
     let out16 = gen16(&[0xef]); // out dx,ax
     assert!(
-        out16.starts_with("dos::out16(ctx, ") && out16.contains("get_ax()"),
+        out16.starts_with("::dos::out16(ctx, ") && out16.contains("get_ax()"),
         "{out16}"
     );
     let out16i = gen16(&[0xe7, 0x40]); // out 40h,ax
-    assert_eq!(out16i, "dos::out16(ctx, 0x40u16, ctx.cpu.regs.get_ax());");
+    assert_eq!(out16i, "::dos::out16(ctx, 0x40u16, ctx.cpu.regs.get_ax());");
     let in8i = gen16(&[0xe4, 0x60]); // in al,60h
     assert!(in8i.contains("dos::in_(ctx, 0x60"), "{in8i}");
 }
