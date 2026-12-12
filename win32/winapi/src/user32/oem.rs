@@ -50,8 +50,8 @@ const OEM_TO_ANSI: [u8; 256] = [
 
 /// Each of `len` bytes at `s` mapped through `table` into `d` (the same buffer is allowed). An
 /// unreadable or unwritable range: FALSE after guest::bad_pointer (ERROR_NOACCESS), as Windows'
-/// access violation inside the call.
-#[track_caller]
+/// access violation inside the call. (No #[track_caller]: the source's and the destination's
+/// bad_pointer sites stay apart.)
 fn convert(ctx: &mut Context, call: &str, s: u32, d: u32, len: u32, table: &[u8; 256]) -> bool {
     if s == 0 || d == 0 {
         return false;

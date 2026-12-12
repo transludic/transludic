@@ -534,6 +534,9 @@ fn end_thread(ctx: &mut Context, code: u32) {
         .insert(ctx.thread_id);
     crate::user32::thread_exited(ctx.thread_id);
     super::apc::drop_thread_apcs(ctx.thread_id);
+    // Its windows and hooks (Wine: user32's thread detach, win32u destroy_thread_windows).
+    let tid = ctx.thread_id;
+    crate::user32::thread_ended(ctx, tid);
     let teb_addr = ctx.cpu.regs.fs_base;
     {
         kernel32::lock().tebs.retain(|&t| t != teb_addr);
