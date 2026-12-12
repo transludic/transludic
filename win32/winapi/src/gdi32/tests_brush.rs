@@ -217,8 +217,11 @@ fn nearest_color_every_depth() {
             assert_eq!(near(ctx, dc, 0x00ff_0708), 0x00ff_0408);
 
             // 8 bits, two entries: the nearer one; DIBINDEX picks an entry, black past the table.
+            // The table is 256 entries, those past biClrUsed black (bitmapinfo_from_user_bitmapinfo
+            // pads to 1 << biBitCount), so black itself is an exact match.
             let dc = dib_dc(ctx, 8, 0, &[0x0030_2010, 0x00f0_e0d0]);
-            assert_eq!(near(ctx, dc, 0x0000_0000), 0x0010_2030);
+            assert_eq!(near(ctx, dc, 0x0000_0000), 0);
+            assert_eq!(near(ctx, dc, 0x0012_2232), 0x0010_2030);
             assert_eq!(near(ctx, dc, 0x00ff_ffff), 0x00d0_e0f0);
             assert_eq!(near(ctx, dc, 0x10ff_0001), 0x00d0_e0f0);
             assert_eq!(near(ctx, dc, 0x10ff_0005), 0);
