@@ -145,13 +145,14 @@ fn menu_depth(m: &Menus, h: u32, depth: u32) -> u32 {
     sub_depth
 }
 
-/// Whether the item at `at` is a popup whose hierarchy is too deep (or loops): win32u/menu.c
-/// set_menu_item_info's menu_depth(submenu) > MAXMENUDEPTH check.
+/// Whether the submenu just stored at `at` makes the hierarchy too deep (or loops): win32u/menu.c
+/// set_menu_item_info's menu_depth(submenu) > MAXMENUDEPTH check, which runs before the item
+/// gets MF_POPUP (so the item's type isn't consulted here).
 fn too_deep(m: &Menus, at: (u32, usize)) -> bool {
     m.menus
         .get(&at.0)
         .and_then(|menu| menu.items.get(at.1))
-        .filter(|i| i.f_type & MF_POPUP != 0)
+        .filter(|i| i.submenu != 0)
         .is_some_and(|i| menu_depth(m, i.submenu, 0) > MAX_MENU_DEPTH)
 }
 
