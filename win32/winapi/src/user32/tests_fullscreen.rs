@@ -108,7 +108,9 @@ fn set_window_pos_sends_changing_and_changed() {
                 get_rect(HWND::from_raw(hwnd)),
                 Some(crate::RECT::from_size(640, 480))
             );
-            // DefWindowProc's WM_WINDOWPOSCHANGED: WM_SIZE (SIZE_RESTORED, 640x480); no WM_MOVE.
+            // DefWindowProc's WM_WINDOWPOSCHANGED: WM_SIZE (SIZE_RESTORED, the client size: 640x480
+            // less WS_OVERLAPPEDWINDOW's frame, 4 each side and a 19 caption: 632x453); no WM_MOVE
+            // (issue 1337; Wine: dlls/win32u/defwnd.c handle_window_pos_changed).
             log.borrow_mut().clear();
             assert_eq!(
                 DefWindowProcA(
@@ -120,7 +122,7 @@ fn set_window_pos_sends_changing_and_changed() {
                 ),
                 0
             );
-            assert_eq!(*log.borrow(), [[hwnd, WM_SIZE, 0, (480 << 16) | 640]]);
+            assert_eq!(*log.borrow(), [[hwnd, WM_SIZE, 0, (453 << 16) | 632]]);
         },
     );
 }

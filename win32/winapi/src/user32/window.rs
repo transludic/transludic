@@ -26,10 +26,28 @@ pub struct Window {
     /// The size the program gave the window when it can't be the host's (0 wide or high): what
     /// GetClientRect reports, while the host keeps its last size. None: the host's size.
     pub guest_size: Option<(u32, u32)>,
+    /// A display mode sized the canvas (DirectDraw's or Direct3D's SetDisplayMode): until the mode
+    /// is restored, window sizing keeps the canvas at the window's size rather than its client
+    /// area (see canvas_size).
+    pub mode_canvas: bool,
 }
 
 impl Window {
+    /// The canvas takes a display mode's size (the screen is the window): window sizing then
+    /// keeps the canvas the window's size until the mode is restored (set_mode(None)).
     pub fn resize(&mut self, ctx: &mut Context, width: u32, height: u32) {
+        self.mode_canvas = true;
+        self.fit(ctx, width, height);
+    }
+
+    /// Whether the canvas is a display mode's: a mode sized it, or a DirectDraw primary shows on
+    /// it.
+    pub fn mode_pinned(&self) -> bool {
+        self.mode_canvas || self.ddraw_primary
+    }
+
+    /// The canvas takes the window's size (its client area, or under a mode the window's).
+    pub fn fit(&mut self, ctx: &mut Context, width: u32, height: u32) {
         self.guest_size = None;
         self.width = width;
         self.height = height;
@@ -171,6 +189,9 @@ pub fn resize_host_window(ctx: &mut Context, width: u32, height: u32) {
         let mut w = w.borrow_mut();
         if (w.width, w.height) != (width, height) {
             w.resize(ctx, width, height);
+        } else {
+            // The canvas already has the mode's size: still pinned to it (review r1 (3)).
+            w.mode_canvas = true;
         }
     }
 }
@@ -389,6 +410,7 @@ impl State {
             surface: None,
             ddraw_primary: false,
             guest_size: None,
+            mode_canvas: false,
         }));
         *self.window.borrow_mut() = Some(window.clone());
         self.message_queue.borrow_mut().window = Some(window);
@@ -517,6 +539,16 @@ pub fn ShowWindow(
     });
     let was_visible = super::set_visible(hWnd, _nCmdShow);
     super::wnd::min_max_for_show(hWnd, _nCmdShow);
+    // A minimized or restored window's client area is recomputed (empty while minimized), and
+    // the host canvas follows it (Wine: dlls/win32u/window.c NtUserMinMaximize ->
+    // set_window_pos with SWP_FRAMECHANGED -> calc_ncsize; review r1 (4)).
+    let after = super::wnd::with_window(hWnd, |w| w.style);
+    if let (Some((_, old, _)), Some(new)) = (before, after)
+        && (old ^ new) & (WS_MINIMIZE | WS_MAXIMIZE) != 0
+    {
+        super::wnd::recalc_client(hWnd.to_raw());
+        resize_host_to_client(_ctx, hWnd);
+    }
     if _nCmdShow != 0 {
         super::take_host_window(_ctx, hWnd.to_raw());
     }
@@ -605,6 +637,9 @@ pub fn MoveWindow(
             bottom: Y.wrapping_add(nHeight),
         },
     );
+    // MoveWindow sizes: the client area is recomputed (Wine: NtUserMoveWindow -> set_window_pos
+    // without SWP_NOSIZE -> calc_ncsize).
+    super::wnd::recalc_client(_hWnd.to_raw());
     let Some(window) = window.as_ref().filter(|w| w.borrow().hwnd == _hWnd) else {
         drop(window);
         repaint(_hWnd);
@@ -853,6 +888,22 @@ pub fn DefWindowProcW(
         // handle_window_pos_changed). WM_WINDOWPOSCHANGING and WM_DISPLAYCHANGE: nothing.
         Err(0x47) => {
             super::fullscreen::window_pos_changed(_ctx, _hWnd.to_raw(), _lParam);
+            return 0;
+        }
+        // WM_NCCALCSIZE: the window rect at lParam (NCCALCSIZE_PARAMS' rgrc[0] with wParam TRUE)
+        // becomes the client rect; 0 (Wine: dlls/win32u/defwnd.c default_window_proc ->
+        // handle_nc_calc_size, which ignores a NULL rect).
+        Err(0x83) => {
+            let p = Ptr::<RECT>::new(_lParam);
+            if _lParam != 0 {
+                match p.read(&_ctx.memory) {
+                    Some(r) => {
+                        let c = super::wnd::nc_calc_size(_hWnd.to_raw(), r);
+                        let _ = p.write(&mut _ctx.memory, c);
+                    }
+                    None => crate::guest::bad_pointer("DefWindowProc(WM_NCCALCSIZE)", _lParam),
+                }
+            }
             return 0;
         }
         Err(0x46 | 0x7e) => return 0,
@@ -1242,22 +1293,16 @@ pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
     lpRect.write(&mut ctx.memory, rect).is_some()
 }
 
-/// GetClientRect's rectangle: the desktop's; another window's own size; the host window's
-/// (its guest size, or the host's, which follows a DirectDraw display-mode change); 640x480
-/// before there is one. Window DCs' visible area (gdi32 GetClipBox) uses it too.
+/// GetClientRect's rectangle: the desktop's; a known window's client area (its window rect less
+/// its frame, the host window's too); the legacy host window's (its guest size, or the canvas,
+/// which follows a DirectDraw display-mode change); 640x480 before there is one. Window DCs' visible area (gdi32 GetClipBox) uses it too.
 pub(crate) fn client_rect_of(hWnd: HWND) -> RECT {
-    let host = state().window.borrow().as_ref().map(|w| w.borrow().hwnd);
     if hWnd.to_raw() == DESKTOP_HWND {
         desktop_rect()
-    } else if let Some(r) = super::get_rect(hWnd).filter(|_| host != Some(hWnd)) {
-        // Another window of the program: its own size (no frame here: the client area is the
-        // whole window). Wine: dlls/win32u/window.c get_client_rect.
-        RECT {
-            left: 0,
-            top: 0,
-            right: r.right.wrapping_sub(r.left).max(0),
-            bottom: r.bottom.wrapping_sub(r.top).max(0),
-        }
+    } else if let Some((w, h)) = super::wnd::client_size(hWnd.to_raw()) {
+        // A window of the program's, the host window too: its client area, the window less its
+        // frame (wnd::recalc_client). Wine: dlls/win32u/window.c get_client_rect.
+        RECT::from_size(w as u32, h as u32)
     } else {
         let window = state().window.borrow();
         match window.as_ref() {
@@ -1361,11 +1406,20 @@ fn set_window_pos(
     if uFlags & SWP_NOZORDER == 0 && _hWndInsertAfter != 0 {
         crate::faked::faked!("user32", "SetWindowPos: the z-order isn't kept");
     }
+    // Wine: dlls/win32u/window.c calc_ncsize: the client area is recomputed when the window is
+    // sized or SWP_FRAMECHANGED is given (a style change takes effect then).
+    const SWP_FRAMECHANGED: u32 = 0x20;
+    let recalc = uFlags & (SWP_FRAMECHANGED | SWP_NOSIZE) != SWP_NOSIZE;
     if uFlags & (SWP_NOSIZE | SWP_NOMOVE) == SWP_NOSIZE | SWP_NOMOVE {
+        if recalc {
+            super::wnd::recalc_client(hWnd.to_raw());
+            resize_host_to_client(ctx, hWnd);
+        }
         return true;
     }
     // Every known window keeps its rect (GetWindowRect), the host window's or not.
-    if let Some(old) = super::get_rect(hWnd) {
+    let known = super::get_rect(hWnd);
+    if let Some(old) = known {
         let (x, y) = if uFlags & SWP_NOMOVE != 0 {
             (old.left, old.top)
         } else {
@@ -1389,6 +1443,9 @@ fn set_window_pos(
                 bottom: y.wrapping_add(h),
             },
         );
+        if recalc {
+            super::wnd::recalc_client(hWnd.to_raw());
+        }
     }
     let state = state();
     let window = state.window.borrow();
@@ -1396,30 +1453,62 @@ fn set_window_pos(
         return true;
     };
     let mut window = window.borrow_mut();
-    let (x, y) = if uFlags & SWP_NOMOVE != 0 {
-        (window.x, window.y)
+    // A table window's rect was set above (its size kept by SWP_NOSIZE: the window's, frame
+    // included, not the canvas's, which is its client area; review r1 (1)). The legacy host
+    // (no table entry, no frame) takes its size from the canvas.
+    let (x, y, w, h) = if known.is_some()
+        && let Some(r) = super::get_rect(hWnd)
+    {
+        (
+            r.left,
+            r.top,
+            r.right.wrapping_sub(r.left),
+            r.bottom.wrapping_sub(r.top),
+        )
     } else {
-        (X, Y)
+        let (x, y) = if uFlags & SWP_NOMOVE != 0 {
+            (window.x, window.y)
+        } else {
+            (X, Y)
+        };
+        let (w, h) = if uFlags & SWP_NOSIZE != 0 {
+            // (The program's size: a 0x0 it gave stays 0x0.)
+            window.guest_size.unwrap_or((window.width, window.height))
+        } else {
+            (cx as u32, cy as u32)
+        };
+        let (x, y, w, h) = window_pos(x, y, w as i32, h as i32);
+        super::set_rect(
+            hWnd,
+            RECT {
+                left: x,
+                top: y,
+                right: x.wrapping_add(w),
+                bottom: y.wrapping_add(h),
+            },
+        );
+        (x, y, w, h)
     };
-    let (w, h) = if uFlags & SWP_NOSIZE != 0 {
-        // (The program's size: a 0x0 it gave stays 0x0.)
-        window.guest_size.unwrap_or((window.width, window.height))
-    } else {
-        (cx as u32, cy as u32)
-    };
-    let (x, y, w, h) = window_pos(x, y, w as i32, h as i32);
-    super::set_rect(
-        hWnd,
-        RECT {
-            left: x,
-            top: y,
-            right: x.wrapping_add(w),
-            bottom: y.wrapping_add(h),
-        },
-    );
     (window.x, window.y) = (x, y);
     host_size(ctx, &mut window, w as u32, h as u32);
     true
+}
+
+/// SWP_FRAMECHANGED without a move or size: the host canvas follows the new client area.
+fn resize_host_to_client(ctx: &mut Context, hwnd: HWND) {
+    let Some(r) = super::get_rect(hwnd) else {
+        return;
+    };
+    let window = state().window.borrow();
+    let Some(window) = window.as_ref().filter(|w| w.borrow().hwnd == hwnd) else {
+        return;
+    };
+    let mut window = window.borrow_mut();
+    let (w, h) = (
+        r.right.wrapping_sub(r.left).max(0) as u32,
+        r.bottom.wrapping_sub(r.top).max(0) as u32,
+    );
+    host_size(ctx, &mut window, w, h);
 }
 
 /// Wine: dlls/win32u/window.c SetWindowPos's checks (NtUserMoveWindow goes there too): the
@@ -1438,6 +1527,7 @@ fn window_pos(x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
 /// program's is what GetClientRect reports (Halo moves its window to 0x0 while changing video
 /// modes).
 fn host_size(ctx: &mut Context, window: &mut Window, w: u32, h: u32) {
+    let (w, h) = canvas_size(window, w, h);
     if w == 0 || h == 0 {
         log::warn!(
             "window size {w}x{h}: the host window stays {}x{}",
@@ -1446,10 +1536,35 @@ fn host_size(ctx: &mut Context, window: &mut Window, w: u32, h: u32) {
         );
         window.guest_size = Some((w, h));
     } else if (w, h) != (window.width, window.height) {
-        window.resize(ctx, w, h);
+        window.fit(ctx, w, h);
     } else {
         window.guest_size = None;
     }
+}
+
+/// The host canvas for a host window sized `w`x`h`: its client area (the window less its frame,
+/// wnd::client_size), or, while a display mode's canvas is up (Window::mode_pinned) or
+/// DirectDraw's exclusive window is being fit to the mode (fullscreen::covering_mode), the
+/// window's size, as before the frame existed: the hosted canvas shows the game's surface, not
+/// a frame around a smaller client area (faked, differs: logged once per window).
+pub(crate) fn canvas_size(window: &Window, w: u32, h: u32) -> (u32, u32) {
+    let hwnd = window.hwnd.to_raw();
+    let Some((cw, ch)) = super::wnd::client_size(hwnd) else {
+        return (w, h);
+    };
+    let (cw, ch) = (cw as u32, ch as u32);
+    if !window.mode_pinned() && !super::fullscreen::covering_mode() {
+        return (cw, ch);
+    }
+    if (cw, ch) != (w, h) && state().windows.borrow_mut().canvas_differs.insert(hwnd) {
+        log::info!("host window {hwnd:#x}: canvas {w}x{h} (the display mode's), client {cw}x{ch}");
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "under a display mode the host canvas is the window's size, not its client area (the frame isn't shown)"
+        );
+    }
+    (w, h)
 }
 
 /// Not kept; logged (a program's own error and log windows say what went wrong this way).
@@ -1617,9 +1732,11 @@ pub fn SetWindowTextW(ctx: &mut Context, hWnd: HWND, lpString: Ptr<u16>) -> bool
     text_message(ctx, hWnd, 0x000c, 0, lpString.addr, false) != 0
 }
 
-/// MsgWaitForMultipleObjects with MWMO_* flags: MWMO_WAITALL (1) waits for all the handles,
-/// MWMO_ALERTABLE (2) also ends the wait for queued APCs (they run, WAIT_IO_COMPLETION), as
-/// Wine's. MWMO_INPUTAVAILABLE changes nothing here: input is reported either way.
+/// MsgWaitForMultipleObjects with MWMO_* flags: MWMO_WAITALL (1) waits for all the handles
+/// and queue input, MWMO_ALERTABLE (2) also ends the wait for queued APCs (they run,
+/// WAIT_IO_COMPLETION), MWMO_INPUTAVAILABLE (4) also counts input already waiting (the wake
+/// bits), not only new input (the changed bits), as Wine's.
+// Wine: dlls/win32u/message.c NtUserMsgWaitForMultipleObjectsEx
 #[win32_derive::dllexport]
 pub fn MsgWaitForMultipleObjectsEx(
     ctx: &mut Context,
@@ -1629,30 +1746,12 @@ pub fn MsgWaitForMultipleObjectsEx(
     dwWakeMask: u32,
     dwFlags: u32,
 ) -> u32 {
-    const MWMO_WAITALL: u32 = 1;
-    const MWMO_ALERTABLE: u32 = 2;
-    let alertable = dwFlags & MWMO_ALERTABLE != 0;
-    if alertable && crate::kernel32::run_apcs(ctx) {
-        return crate::kernel32::WAIT_IO_COMPLETION;
-    }
-    let r = MsgWaitForMultipleObjects(
-        ctx,
-        nCount,
-        pHandles,
-        dwFlags & MWMO_WAITALL != 0,
-        dwMilliseconds,
-        dwWakeMask,
-    );
-    if r == nCount && alertable && crate::kernel32::run_apcs(ctx) {
-        return crate::kernel32::WAIT_IO_COMPLETION;
-    }
-    r
+    msg_wait(ctx, nCount, pHandles, dwMilliseconds, dwWakeMask, dwFlags)
 }
 
-/// SDL_WaitEventTimeout's wait for input, and StarCraft's for its network provider's thread.
-/// A handle already signalled (or signalled during a short sleep) is reported; otherwise it
-/// reports input, so the caller pumps its queue (PeekMessage hands over the turn and runs the
-/// timers).
+/// Wine: dlls/user32/message.c MsgWaitForMultipleObjects: MsgWaitForMultipleObjectsEx with
+/// MWMO_WAITALL for `fWaitAll`. SDL_WaitEventTimeout waits for input this way, and StarCraft
+/// for its network provider's thread.
 #[win32_derive::dllexport]
 pub fn MsgWaitForMultipleObjects(
     ctx: &mut Context,
@@ -1660,34 +1759,133 @@ pub fn MsgWaitForMultipleObjects(
     pHandles: Ptr<u32>,
     fWaitAll: bool,
     dwMilliseconds: u32,
-    _dwWakeMask: u32,
+    dwWakeMask: u32,
 ) -> u32 {
-    // The handles are looked at (without waiting) before and after the sleep: a program that
-    // waits for another thread this way (StarCraft's network providers signal an event when
-    // they've started) has to see it signalled.
-    let handles = crate::kernel32::read_handles(ctx, nCount, pHandles);
-    let signalled = |ctx: &mut Context| {
-        if handles.is_empty() {
-            return None;
-        }
-        match crate::kernel32::wait_handles(ctx, &handles, fWaitAll, 0) {
-            crate::kernel32::WAIT_TIMEOUT | crate::kernel32::WAIT_FAILED => None,
-            r => Some(r),
-        }
+    let flags = if fWaitAll { MWMO_WAITALL } else { 0 };
+    msg_wait(ctx, nCount, pHandles, dwMilliseconds, dwWakeMask, flags)
+}
+
+const MWMO_WAITALL: u32 = 1;
+const MWMO_ALERTABLE: u32 = 2;
+const MWMO_INPUTAVAILABLE: u32 = 4;
+
+fn msg_wait(
+    ctx: &mut Context,
+    nCount: u32,
+    pHandles: Ptr<u32>,
+    dwMilliseconds: u32,
+    mask: u32,
+    flags: u32,
+) -> u32 {
+    use crate::kernel32::{WAIT_FAILED, WAIT_TIMEOUT};
+    const INFINITE: u32 = 0xffff_ffff;
+    const MAXIMUM_WAIT_OBJECTS: u32 = 64;
+    if nCount > MAXIMUM_WAIT_OBJECTS - 1 {
+        crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return WAIT_FAILED;
+    }
+    let alertable = flags & MWMO_ALERTABLE != 0;
+    let wait_all = flags & MWMO_WAITALL != 0;
+    // Wine: wait_objects(..., wake_mask, changed_mask): the queue's wake bits count only with
+    // MWMO_INPUTAVAILABLE, its changed bits always (server/queue.c get_queue_status).
+    let wake_mask = if flags & MWMO_INPUTAVAILABLE != 0 {
+        mask
+    } else {
+        0
     };
-    if let Some(r) = signalled(ctx) {
-        return r;
+    runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
+    // Wine: win32u/message.c normalize_std_handle: STD_INPUT/OUTPUT/ERROR_HANDLE stand for the
+    // process's standard handles.
+    let handles: Vec<crate::HANDLE> = crate::kernel32::read_handles(ctx, nCount, pHandles)
+        .into_iter()
+        .map(|h| match h.to_raw() {
+            n @ 0xffff_fff4..=0xffff_fff6 => {
+                crate::HANDLE::from_raw(crate::kernel32::GetStdHandle(ctx, n))
+            }
+            _ => h,
+        })
+        .collect();
+    // The handles waited on, with their index in the caller's list. One that isn't an object
+    // the wait can wait on (a console or file handle) is never signalled here, where Wine waits
+    // on it: a fallback, so a caller's loop still waits rather than failing every call.
+    let objects: Vec<(u32, crate::HANDLE)> = (0u32..)
+        .zip(handles.iter().copied())
+        .filter(|&(_, h)| {
+            let ok = crate::kernel32::waitable(h);
+            if !ok {
+                crate::faked::faked!(
+                    "user32",
+                    "MsgWaitForMultipleObjects: a handle that isn't a waitable object is never signalled"
+                );
+            }
+            ok
+        })
+        .collect();
+    let waitable: Vec<crate::HANDLE> = objects.iter().map(|&(_, h)| h).collect();
+    let all_waitable = objects.len() == handles.len();
+    // An index into `waitable` back to the caller's list.
+    let index = |r: u32| -> u32 {
+        // (WAIT_OBJECT_0 is 0: r is the index.)
+        objects.get(r as usize).map_or(r, |&(n, _)| n)
+    };
+    let start = host::host().time();
+    loop {
+        let (wake, changed) = super::message::queue_bits(ctx);
+        let input = wake & wake_mask != 0 || changed & mask != 0;
+        if wait_all {
+            // Wine: the queue is the last handle of a wait for all of them: it ends when every
+            // handle is signalled and input is there, and only then takes the objects (an
+            // auto-reset event is reset).
+            if input && all_waitable {
+                match crate::kernel32::wait_handles(ctx, &waitable, true, 0) {
+                    WAIT_TIMEOUT => {}
+                    r => return r,
+                }
+            }
+        } else {
+            // A signalled handle comes before the queue (Wine: the queue is the last handle).
+            if !waitable.is_empty() {
+                match crate::kernel32::wait_handles(ctx, &waitable, false, 0) {
+                    WAIT_TIMEOUT => {}
+                    r => return index(r),
+                }
+            }
+            if input {
+                return nCount; // WAIT_OBJECT_0 + nCount: the queue
+            }
+        }
+        // Queued APCs only when nothing is ready (Wine's wait: the objects first; msg.c
+        // test_MsgWaitForMultipleObjects: "even with MWMO_ALERTABLE window events are
+        // preferred").
+        if alertable && crate::kernel32::run_apcs(ctx) {
+            return crate::kernel32::WAIT_IO_COMPLETION;
+        }
+        let waited = host::host().time().wrapping_sub(start);
+        if dwMilliseconds != INFINITE && waited >= dwMilliseconds {
+            // A poll that finds nothing lets other threads and timer callbacks run, as the
+            // Sleep(0) of a message loop's would.
+            crate::kernel32::Sleep(ctx, 0);
+            return WAIT_TIMEOUT;
+        }
+        // Meanwhile winapi's periodic work goes on (timer callbacks, the audio mixer), as a
+        // message loop's would, and other threads run; input is looked for again at least
+        // every 10 ms.
+        if ctx.thread_id == super::message::MAIN_THREAD_ID {
+            super::message::pump_work(ctx);
+        }
+        let left = if dwMilliseconds == INFINITE {
+            10
+        } else {
+            dwMilliseconds.saturating_sub(waited).min(10)
+        };
+        if !wait_all && !waitable.is_empty() {
+            // Blocked on the handles meanwhile, so a signalled one ends the wait at once.
+            match crate::kernel32::wait_handles(ctx, &waitable, false, left) {
+                WAIT_TIMEOUT => {}
+                r => return index(r),
+            }
+        } else {
+            crate::kernel32::Sleep(ctx, left);
+        }
     }
-    crate::kernel32::Sleep(ctx, dwMilliseconds.min(1));
-    if let Some(r) = signalled(ctx) {
-        return r;
-    }
-    // (Wine waits up to dwMilliseconds for input or a handle and returns WAIT_TIMEOUT; here
-    // input is reported after at most 1 ms, so a caller pacing frames by the timeout spins.
-    // Issue 1032: unlogged.)
-    crate::faked::faked!(
-        "user32",
-        "MsgWaitForMultipleObjects: input reported after 1 ms instead of waiting out the timeout"
-    );
-    nCount // WAIT_OBJECT_0 + nCount: input is available
 }

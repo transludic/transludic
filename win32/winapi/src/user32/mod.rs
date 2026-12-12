@@ -35,8 +35,12 @@ mod menu_track_tests;
 mod message;
 mod misc;
 mod msgbox_ex;
+#[cfg(test)]
+mod ncframe_tests;
 mod oem;
 pub(crate) mod paint;
+#[cfg(test)]
+mod queue_status_tests;
 mod rect;
 mod resource;
 pub(crate) mod script;
@@ -48,6 +52,8 @@ mod tests_dialog_proc;
 mod tests_guest_ptrs;
 #[cfg(test)]
 mod tests_mfc;
+#[cfg(test)]
+mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
