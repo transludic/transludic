@@ -28,9 +28,23 @@ pub fn CreatePatternBrush(_ctx: &mut Context, hbm: HBITMAP) -> HGDIOBJ {
 /// dlls/win32u/bitmap.c NtGdiCreateBitmap's stride * height overflow check and calloc failure
 /// (issue 1005: w * h * 4 wrapped in 32 bits, a 4-byte block for a huge bitmap).
 pub(crate) fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
-    let size = u64::from(w)
-        .checked_mul(u64::from(h))
-        .and_then(|n| n.checked_mul(4))
+    new_bitmap_of(ctx, w, h, 32)
+}
+
+/// A w x h device bitmap of `bpp` (1, 4, 8, 16, 24 or 32) bits a pixel, black. 32 bits: our
+/// RGBA surface layout (as new_bitmap). Other depths keep Windows' layout, rows top-down
+/// (Wine: NtGdiCreateBitmap keeps the requested depth, its bits get_dib_stride rows, which
+/// GetBitmapBits hands out get_bitmap_stride wide; issue 1483). A 1-bit one is monochrome:
+/// no colour table (black and white; blits from it take the destination DC's colours).
+pub(crate) fn new_bitmap_of(ctx: &mut Context, w: u32, h: u32, bpp: u8) -> HBITMAP {
+    // Wine: get_dib_stride, rows padded to 4 bytes.
+    let stride = u64::from(w)
+        .saturating_mul(u64::from(bpp))
+        .saturating_add(31)
+        >> 5;
+    let size = stride
+        .checked_mul(4)
+        .and_then(|n| n.checked_mul(u64::from(h)))
         .and_then(|n| u32::try_from(n).ok())
         .filter(|&n| n < 0x8000_0000);
     let Some(size) = size else {
@@ -56,23 +70,26 @@ pub(crate) fn new_bitmap(ctx: &mut Context, w: u32, h: u32) -> HBITMAP {
         kernel32::set_last_error(8);
         return HBITMAP::null();
     }
-    let h = gdi32::lock()
-        .new_bitmap_handle(Bitmap::new_simple(w, h, pixels))
-        .0;
+    let mut bitmap = Bitmap::new_simple(w, h, pixels);
+    if bpp != 32 {
+        bitmap.bit_count = bpp;
+        bitmap.bgrx = true;
+    }
+    let h = gdi32::lock().new_bitmap_handle(bitmap).0;
     gdi32::note_heap_pixels(h, pixels); // (freed by DeleteObject: issue 1007)
     h
 }
 
-/// Device bitmaps, kept as 32-bit RGBA whatever their depth. Initial bits of a 24- or 32-bit
-/// bitmap are converted in (Wine: dlls/win32u/bitmap.c NtGdiCreateBitmap sets them with
-/// NtGdiSetBitmapBits, rows top-down, each get_bitmap_stride bytes: a multiple of 2); other
-/// depths' initial bits are ignored (faked!), so they start zeroed.
+/// Device bitmaps of the depth asked for (1, 4, 8, 16, 24 or 32 bits; 32 in our RGBA layout).
+/// Initial bits are set as SetBitmapBits sets them (ddb_bits.rs). Wine: dlls/gdi32/objects.c
+/// CreateBitmap and dlls/win32u/bitmap.c NtGdiCreateBitmap (issue 1483: every depth was made
+/// 32-bit, so GetObject described 1-bit bitmaps as 32-bit and bitmap.c aborted).
 #[win32_derive::dllexport]
 pub fn CreateBitmap(
     ctx: &mut Context,
     nWidth: i32,
     nHeight: i32,
-    _nPlanes: u32,
+    nPlanes: u32,
     nBitCount: u32,
     lpBits: u32,
 ) -> HBITMAP {
@@ -86,51 +103,34 @@ pub fn CreateBitmap(
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return HBITMAP::null();
     }
+    // NtGdiCreateBitmap: one plane only; a depth Windows doesn't have rounds up to the next
+    // of 1, 4, 8, 16, 24, 32, past 32 is ERROR_INVALID_PARAMETER.
+    let bpp: u8 = match nBitCount {
+        1 => 1,
+        0..=4 => 4,
+        5..=8 => 8,
+        9..=16 => 16,
+        17..=24 => 24,
+        25..=32 => 32,
+        _ => 0,
+    };
+    if nPlanes != 1 || bpp == 0 {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    }
     let (w, h) = (nWidth.unsigned_abs(), nHeight.unsigned_abs());
-    let hbm = new_bitmap(ctx, w, h);
-    if lpBits != 0 {
-        let dst = match gdi32::lock().objects.get(hbm) {
-            Some(Object::Bitmap(b)) => b.pixels,
-            _ => return hbm,
-        };
-        set_initial_bits(ctx, dst, w, h, nBitCount, lpBits);
+    let hbm = new_bitmap_of(ctx, w, h, bpp);
+    if lpBits != 0 && !hbm.is_null() {
+        // NtGdiCreateBitmap: NtGdiSetBitmapBits(height * bmWidthBytes).
+        let count = super::ddb_bits::bitmap_stride(w, bpp).saturating_mul(h);
+        super::ddb_bits::set_bitmap_bits(
+            ctx,
+            hbm,
+            i32::try_from(count).unwrap_or(i32::MAX),
+            lpBits,
+        );
     }
     hbm
-}
-
-/// CreateBitmap's `bits` (`bpp` bits a pixel, Windows' B,G,R order) into the new bitmap's RGBA
-/// pixels at `dst`.
-fn set_initial_bits(ctx: &mut Context, dst: u32, w: u32, h: u32, bpp: u32, bits: u32) {
-    if bpp != 24 && bpp != 32 {
-        crate::faked::faked!(
-            "gdi32",
-            "CreateBitmap: initial bits of a bitmap that isn't 24 or 32 bits are ignored (zeroed)"
-        );
-        return;
-    }
-    let bytes_pp: usize = if bpp == 24 { 3 } else { 4 };
-    // Wine: get_bitmap_stride, ((width * bpp + 15) >> 3) & ~1.
-    let stride = ((w as usize).saturating_mul(bpp as usize).saturating_add(15) >> 3) & !1;
-    let Some(src) = stride
-        .checked_mul(h as usize)
-        .and_then(|n| crate::guest::bytes(&ctx.memory, bits, n))
-        .map(<[u8]>::to_vec)
-    else {
-        return crate::guest::bad_pointer("CreateBitmap", bits);
-    };
-    let mut out = Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(4));
-    for y in 0..h as usize {
-        for x in 0..w as usize {
-            let at = y
-                .saturating_mul(stride)
-                .saturating_add(x.saturating_mul(bytes_pp));
-            let px = src.get(at..at.saturating_add(bytes_pp)).unwrap_or_default();
-            if let [b, g, r, rest @ ..] = px {
-                out.extend_from_slice(&[*r, *g, *b, rest.first().copied().unwrap_or(0)]);
-            }
-        }
-    }
-    crate::guest::write_bytes(&mut ctx.memory, dst, &out);
 }
 
 #[win32_derive::dllexport]
