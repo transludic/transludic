@@ -38,7 +38,13 @@ mod menu;
 #[cfg(test)]
 mod menu_hilite_tests;
 #[cfg(test)]
+mod menu_info_tests;
+#[cfg(test)]
+mod menu_iteminfo_tests;
+#[cfg(test)]
 mod menu_review_tests;
+#[cfg(test)]
+mod menu_sysmenu_tests;
 #[cfg(test)]
 mod menu_tests;
 #[cfg(test)]

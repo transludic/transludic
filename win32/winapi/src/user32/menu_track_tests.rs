@@ -266,3 +266,45 @@ fn set_menu_item_bitmaps() {
         assert_eq!(GetMenuState(ctx, menu, 7, 0), before);
     });
 }
+
+/// Wine's test_menu_trackagain (menu.c 3575-3578): TrackPopupMenu of the same menu from the
+/// owner's WM_ENTERMENULOOP fails with ERROR_POPUP_ALREADY_ACTIVE (NtUserTrackPopupMenuEx:
+/// the menu's popup window exists) instead of recursing; the outer call goes on, and once it
+/// returns the menu can be tracked again.
+#[test]
+fn track_again_from_entermenuloop() {
+    in_own_process(
+        concat!(module_path!(), "::track_again_from_entermenuloop"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let (hwnd, _log) = window(ctx);
+            let menu = CreatePopupMenu(ctx);
+            let text = cstr(ctx, STR, "item");
+            assert!(AppendMenuA(ctx, menu, 0, 1, text));
+            let inner: Rc<RefCell<Vec<(u32, u32)>>> = Rc::new(RefCell::new(Vec::new()));
+            let got = inner.clone();
+            // (A depth bound, so the old code's recursion ends and the assert reports it.)
+            let depth = Rc::new(std::cell::Cell::new(0u32));
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _addr, a| {
+                    ctx.cpu.regs.eax = 0;
+                    if a[1] == 0x0211 && depth.get() < 3 {
+                        depth.set(depth.get() + 1);
+                        set_last_error(0xdeadbeef);
+                        let r = TrackPopupMenu(ctx, menu, 0, 100, 100, 0, HWND::from_raw(a[0]), 0);
+                        got.borrow_mut().push((r, last_error()));
+                        depth.set(depth.get() - 1);
+                        ctx.cpu.regs.eax = 0;
+                    }
+                }))
+            });
+            assert_eq!(TrackPopupMenu(ctx, menu, 0, 100, 100, 0, hwnd, 0), 1);
+            assert_eq!(*inner.borrow(), [(0, 1446)]);
+            // Not active any more: a second top-level call nests once more, refused again.
+            assert_eq!(TrackPopupMenu(ctx, menu, 0, 100, 100, 0, hwnd, 0), 1);
+            assert_eq!(inner.borrow().len(), 2);
+            assert_eq!(inner.borrow()[1], (0, 1446));
+        },
+    );
+}
