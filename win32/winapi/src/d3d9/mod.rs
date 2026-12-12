@@ -8750,10 +8750,14 @@ pub mod IDirect3DQuery9 {
                 *d = s;
             }
             // wined3d keeps an occlusion count as 64 bits and copies min(size, 8) bytes of it
-            // (device.c:6723 reads both dwords); other queries their d3d9 data size.
-            let size = match lock().objects.get(&this).map_or(0, |o| o.format) {
-                9 => 8,
-                _ => GetDataSize(ctx, this),
+            // (device.c:6723 reads both dwords); other queries their d3d9 data size. (The
+            // format is read and the lock released first: GetDataSize takes the lock itself,
+            // and a match on `lock()...` holds its guard through the arms: issue 1422's hang.)
+            let format = lock().objects.get(&this).map_or(0, |o| o.format);
+            let size = if format == 9 {
+                8
+            } else {
+                GetDataSize(ctx, this)
             };
             let n = (dwSize as usize).min(size as usize);
             if !crate::guest::write_user(&mut ctx.memory, pData, out.get(..n).unwrap_or(&[])) {
