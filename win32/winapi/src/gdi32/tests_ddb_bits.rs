@@ -285,3 +285,43 @@ fn device_bitmaps_read_through_the_default_colour_tables() {
         },
     );
 }
+
+/// AlphaBlend with AC_SRC_ALPHA from a CreateBitmap(32, bits) source takes the alpha its bits
+/// gave: a 0-alpha pixel leaves the destination, a 0xff one replaces it (issue 1497; Wine's
+/// NtGdiCreateBitmap stores the bits raw).
+#[test]
+fn alpha_blend_reads_a_device_bitmaps_alpha() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::alpha_blend_reads_a_device_bitmaps_alpha"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let px = [0u8, 0, 0, 0, 0x30, 0x20, 0x10, 0xff];
+            assert!(crate::guest::write_bytes(&mut ctx.memory, BITS_IN, &px));
+            let hbm = gdi32::CreateBitmap(ctx, 2, 1, 1, 32, BITS_IN);
+            let src = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            gdi32::SelectObject(ctx, src, hbm.into());
+            // A 2 x 1 top-down 32-bit BI_RGB DIB section, both pixels 0x112233.
+            let mut bi = Vec::new();
+            for v in [40u32, 2, (-1i32) as u32] {
+                bi.extend_from_slice(&v.to_le_bytes());
+            }
+            bi.extend_from_slice(&1u16.to_le_bytes());
+            bi.extend_from_slice(&32u16.to_le_bytes());
+            bi.extend_from_slice(&[0; 24]);
+            assert!(crate::guest::write_bytes(&mut ctx.memory, BI, &bi));
+            let dst = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let dib = gdi32::CreateDIBSection(ctx, dst, Ptr::new(BI), 0, Ptr::new(BITS_OUT), 0, 0);
+            gdi32::SelectObject(ctx, dst, dib);
+            let bits = ctx.memory.read::<u32>(BITS_OUT);
+            ctx.memory.write::<[u32; 2]>(bits, [0x0011_2233; 2]);
+            // AC_SRC_OVER, SourceConstantAlpha 255, AC_SRC_ALPHA.
+            let ftn = (255 << 16) | (1 << 24);
+            assert!(crate::msimg32::AlphaBlend(
+                ctx, dst, 0, 0, 2, 1, src, 0, 0, 2, 1, ftn
+            ));
+            let got = ctx.memory.read::<[u32; 2]>(bits).map(|v| v & 0xff_ffff);
+            assert_eq!(got, [0x0011_2233, 0x0010_2030]);
+        },
+    );
+}
