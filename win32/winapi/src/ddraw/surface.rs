@@ -1351,6 +1351,11 @@ pub fn blt(
     if filling && clip.is_none() {
         let r = [drect.left, drect.top, drect.right, drect.bottom];
         if crate::d3dim::bridge::gpu_fill(ctx, this, Some(r), fill, flags & DDBLT_DEPTHFILL != 0) {
+            if flags & DDBLT_DEPTHFILL != 0 {
+                // The guest copy too, so a Lock reads the fill without a read-back of the GL
+                // depth mirror (issue 1452).
+                fill_rect(ctx, &dst, drect, depth_fill_value(&dst, fill));
+            }
             if !crate::d3dim::bridge::present_from_gpu(ctx, this) {
                 dst.borrow_mut().present(&mut ctx.memory);
             }
@@ -1388,6 +1393,7 @@ pub fn blt(
             continue;
         }
         if flags & DDBLT_DEPTHFILL != 0 {
+            fill_rect(ctx, &dst, piece, depth_fill_value(&dst, fill));
             continue;
         }
         let (Some(s), Some(sr)) = (&src_s, &srect) else {
@@ -1513,6 +1519,21 @@ fn px(row: &[u8], i: usize, bpp: usize) -> u32 {
         *d = *s;
     }
     u32::from_le_bytes(b)
+}
+
+/// The value a DDBLT_DEPTHFILL of `fill` (DDBLTFX dwFillDepth) stores in a Z buffer: its
+/// dwZBitMask bits (all of the pixel's bits when the mask is 0). Wine: dlls/ddraw/surface.c
+/// ddraw_surface_clear -> utils.c wined3d_colour_from_ddraw_colour (colour_to_float over
+/// dwZBitMask), then a depth clear (wined3d_device_context_clear_sysmem_texture for system
+/// memory); ddraw/tests ddraw1.c test_sysmem_depth_fill reads 0xffff / 0x8000 back from D16.
+fn depth_fill_value(dst: &SurfRc, fill: u32) -> u32 {
+    let d = dst.borrow();
+    let zmask = d.desc.ddpfPixelFormat.dwGBitMask;
+    let full = match d.bytes_per_pixel {
+        0..=3 => (1u32 << (8 * d.bytes_per_pixel)).wrapping_sub(1),
+        _ => u32::MAX,
+    };
+    fill & if zmask == 0 { full } else { zmask }
 }
 
 /// A colour fill of `rect` with the raw pixel value `color`. Wine: dlls/ddraw/surface.c
