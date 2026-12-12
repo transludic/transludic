@@ -147,7 +147,9 @@ impl Vga {
         match mode {
             0x13 => {
                 // Chain 4 again: the planes (if mode X had them on) back into plain memory.
-                runtime::vga_planar::set_active(false, &mut memory.bytes[0xa0000..0xb0000]);
+                if let Some(window) = memory.bytes.get_mut(0xa0000..0xb0000) {
+                    runtime::vga_planar::set_active(false, window);
+                }
                 self.seq[4] = 0x0e; // chain 4
                 self.seq[2] = 0x0f;
                 runtime::vga_planar::set_seq(2, 0x0f);
@@ -322,7 +324,9 @@ impl Vga {
                         .into(),
                 );
             }
-            runtime::vga_planar::set_active(v & 8 == 0, &mut memory.bytes[0xa0000..0xb0000]);
+            if let Some(window) = memory.bytes.get_mut(0xa0000..0xb0000) {
+                runtime::vga_planar::set_active(v & 8 == 0, window);
+            }
         }
     }
 
@@ -385,11 +389,11 @@ impl Vga {
     // provenance: clean IBM VGA Technical Reference (CRT Controller and Attribute Controller registers)
     pub fn compose_planar(&mut self) -> (u32, u32) {
         let c = |i: usize| self.crtc.get(i).copied().unwrap_or(0) as u32;
-        let width = ((c(0x01) + 1) * 4).clamp(8, 1024);
+        let width = (c(0x01).saturating_add(1).saturating_mul(4)).clamp(8, 1024);
         let lines = c(0x12) | ((c(0x07) & 2) << 7) | ((c(0x07) & 0x40) << 3);
-        let lines = lines + 1;
-        let per_row = ((c(0x09) & 0x1f) + 1) << (c(0x09) >> 7);
-        let height = (lines / per_row.max(1)).clamp(1, 1024);
+        let lines = lines.saturating_add(1);
+        let per_row = (c(0x09) & 0x1f).wrapping_add(1).wrapping_shl(c(0x09) >> 7);
+        let height = lines.checked_div(per_row).unwrap_or(lines).clamp(1, 1024);
         let line_compare = c(0x18) | ((c(0x07) & 0x10) << 4) | ((c(0x09) & 0x40) << 3);
         let shift = if c(0x14) & 0x40 != 0 {
             2
@@ -399,16 +403,18 @@ impl Vga {
         } else {
             0
         };
-        let stride = c(0x13) * 2;
+        let stride = c(0x13).wrapping_mul(2);
         let start = (c(0x0c) << 8) | c(0x0d);
         let pan_reg = self.attr.get(0x13).copied().unwrap_or(0) as u32 & 0x0f;
-        let pan = if pan_reg < 8 { pan_reg / 2 } else { 0 };
+        let pan = if pan_reg < 8 { pan_reg >> 1 } else { 0 };
         let pan_resets = self.attr.get(0x10).copied().unwrap_or(0) & 0x20 != 0;
         runtime::vga_planar::snapshot(&mut self.planar_planes);
         let planes = &self.planar_planes;
         let size = runtime::vga_planar::PLANE_SIZE as u32;
+        const PLANE_MASK: u32 = runtime::vga_planar::PLANE_SIZE as u32 - 1;
         self.planar_frame.clear();
-        self.planar_frame.resize((width * height) as usize, 0);
+        self.planar_frame
+            .resize(width.saturating_mul(height) as usize, 0);
         let mut split_row = None;
         for row in 0..height {
             let scan = row.saturating_mul(per_row);
@@ -417,18 +423,21 @@ impl Vga {
             }
             let (base, pan) = match split_row {
                 Some(r) => (
-                    (row - r).wrapping_mul(stride),
+                    row.wrapping_sub(r).wrapping_mul(stride),
                     if pan_resets { 0 } else { pan },
                 ),
                 None => (start.wrapping_add(row.wrapping_mul(stride)), pan),
             };
-            let out = row * width;
+            let out = row.wrapping_mul(width);
             for x in 0..width {
-                let px = x + pan;
-                let addr = (base.wrapping_add(px / 4) << shift) % size;
-                let plane = (px & 3) * size;
-                let v = planes.get((plane + addr) as usize).copied().unwrap_or(0);
-                if let Some(o) = self.planar_frame.get_mut((out + x) as usize) {
+                let px = x.wrapping_add(pan);
+                let addr = base.wrapping_add(px >> 2).wrapping_shl(shift) & PLANE_MASK;
+                let plane = (px & 3).wrapping_mul(size);
+                let v = planes
+                    .get(plane.wrapping_add(addr) as usize)
+                    .copied()
+                    .unwrap_or(0);
+                if let Some(o) = self.planar_frame.get_mut(out.wrapping_add(x) as usize) {
                     *o = v;
                 }
             }
