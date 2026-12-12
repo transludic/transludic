@@ -148,15 +148,3 @@ pub fn RectInRegion(ctx: &mut Context, hrgn: HRGN, lprect: Ptr<RECT>) -> bool {
     }
     r.rects.iter().any(overlaps) || (r.contains(left, top) && overlaps(&r.bounds()))
 }
-
-/// SelectObject of a region: SelectClipRgn's answer (the region's type) without clipping
-/// (faked: drawing here isn't clipped). Wine: dlls/gdi32/objects.c SelectObject ->
-/// NtGdiExtSelectClipRgn(RGN_COPY).
-pub(crate) fn select_region(hdc: HDC, r: &Region) -> HGDIOBJ {
-    let _ = hdc;
-    crate::faked::faked!(
-        "gdi32",
-        "SelectObject of a region (SelectClipRgn): drawing isn't clipped"
-    );
-    HGDIOBJ::from_raw(region_type(r) as u32)
-}
