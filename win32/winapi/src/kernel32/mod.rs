@@ -139,6 +139,8 @@ mod tests_tlj_review;
 #[cfg(test)]
 mod tests_vprot;
 #[cfg(test)]
+mod tests_vq;
+#[cfg(test)]
 mod tests_whiteout;
 #[cfg(test)]
 mod tests_whiteout2;
