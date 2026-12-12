@@ -84,6 +84,24 @@ fn call_profile_on() -> bool {
     std::env::var_os("TC_CALL_PROFILE").is_some()
 }
 
+/// Whether a flat DOS function loads ds (mov ds,r/m; pop ds; lds): Watcom's startup points ds
+/// at the environment's selector to scan it (Intel SDM: ds is the default segment of every
+/// access not through esp/ebp), so that function's ds-relative accesses must add the base.
+pub(super) fn loads_ds(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
+    f.blocks
+        .iter()
+        .filter_map(|a| blocks.get(a).and_then(instrs))
+        .flatten()
+        .any(|i| {
+            let i = &i.iced;
+            i.mnemonic() == Mnemonic::Lds
+                || matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Pop)
+                    && i.op_count() >= 1
+                    && i.op0_kind() == iced_x86::OpKind::Register
+                    && i.op0_register() == iced_x86::Register::DS
+        })
+}
+
 fn instrs(block: &Block) -> Option<&[Instr]> {
     match &block.ty {
         BlockType::Instrs(i) => Some(i),
@@ -2136,6 +2154,8 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         ret_depths: &HashMap<u32, usize>,
     ) -> bool {
+        self.ds_moves
+            .set(self.module.is_flat_dos() && loads_ds(f, blocks));
         self.ebp_frame.set(
             self.fold_low
                 && !part.split.contains_key(&f.entry)
