@@ -114,7 +114,14 @@ pub(crate) fn set_bitmap_bits(ctx: &mut Context, hbm: HBITMAP, cb: i32, bits: u3
         return 0;
     };
     let bpp = u32::from(bmp.bit_count).max(1);
-    for (y, row) in (0u32..).zip(src.chunks(stride.max(1) as usize)) {
+    let step = stride.max(1) as usize;
+    let rows = (0u32..).map_while(|y| {
+        let at = (y as usize).checked_mul(step)?;
+        src.get(at..at.saturating_add(step).min(src.len()))
+            .filter(|r| !r.is_empty())
+            .map(|r| (y, r))
+    });
+    for (y, row) in rows {
         // A partial row: only the bytes of its whole pixels (whole bytes of them below 8 bits).
         let n = if row.len() == stride as usize {
             row.len()
