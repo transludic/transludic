@@ -80,6 +80,8 @@ mod tests_thread_quit;
 #[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]
+mod tests_wndproc_kind;
+#[cfg(test)]
 mod tests_wsprintf_bounds;
 mod text;
 #[cfg(test)]
