@@ -22,6 +22,7 @@
 
 pub(crate) mod bios;
 mod dpmi;
+mod exc;
 pub(crate) mod files;
 mod fm;
 pub(crate) mod hw;
@@ -80,6 +81,9 @@ pub fn state() -> RefMut<'static, State> {
 pub struct State {
     /// Protected-mode interrupt vectors (selector, offset).
     pub pm_vectors: Vec<(u16, u32)>,
+    /// Processor exception handlers (selector, offset) set with DPMI 0203h, exceptions
+    /// 00h-1Fh; None: the host's default (exc.rs).
+    pub exc_handlers: [Option<(u16, u32)>; 32],
     pub dos_mem: dpmi::Arena,
     pub heap: dpmi::Arena,
     pub selectors: dpmi::Selectors,
@@ -118,6 +122,7 @@ impl State {
     fn new() -> Self {
         let heap_end = heap_end();
         State {
+            exc_handlers: [None; 32],
             pm_vectors: (0..256)
                 .map(|n| {
                     (
@@ -468,6 +473,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
         port_in: hw::port_in,
         port_out: hw::port_out,
     });
+    runtime::set_divide_error_hook(exc::divide_error);
 
     let mut blocks: Vec<(u32, runtime::ContFn)> = exe.blocks.to_vec();
     blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));

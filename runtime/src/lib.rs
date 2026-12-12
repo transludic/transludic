@@ -5,6 +5,7 @@ mod codemap;
 mod cold;
 mod coverage;
 mod exe;
+mod fault;
 mod flags;
 mod fpu;
 mod hooks;
@@ -50,6 +51,7 @@ pub use exe::{
 };
 #[cfg(feature = "x64")]
 pub use exe::{register_data_import, take_data_imports};
+pub use fault::{DivideErrorHook, default_divide_error, set_divide_error_hook};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{
     FPU, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,

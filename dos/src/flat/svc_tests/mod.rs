@@ -20,6 +20,7 @@ use super::{SEL_DATA, State, state};
 
 mod bios;
 mod dpmi;
+mod exc;
 mod int21;
 mod ports;
 mod real;
