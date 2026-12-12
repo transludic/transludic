@@ -108,6 +108,8 @@ mod tests_cpvol;
 #[cfg(test)]
 mod tests_dosdev;
 #[cfg(test)]
+mod tests_dots;
+#[cfg(test)]
 mod tests_drives;
 #[cfg(test)]
 mod tests_gsize;

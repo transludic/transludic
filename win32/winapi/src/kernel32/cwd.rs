@@ -149,6 +149,8 @@ pub(crate) fn guest_path(name: &str) -> GuestPath {
 
 fn parse(name: &str, cwd: &Cwd) -> GuestPath {
     let s = name.replace('\\', "/");
+    // A "\\?\" name is taken literally: its trailing dots and spaces stay (issue 1484).
+    let literal = s.starts_with("//?/");
     let s = strip_device_prefix(&s);
     let (letter, rest, named) = match super::file::drive_letter(s) {
         Some(l) => (l, s.get(2..).unwrap_or(""), true),
@@ -189,18 +191,41 @@ fn parse(name: &str, cwd: &Cwd) -> GuestPath {
                 && dir.get(2..).is_some_and(|r| r.starts_with('/'))
             {
                 g.shown = dir.as_bytes().first().copied().unwrap_or(letter);
-                push_comps(&mut g, dir.get(2..).unwrap_or(""), false);
+                push_comps(&mut g, dir.get(2..).unwrap_or(""), false, false);
             }
         }
     }
-    push_comps(&mut g, rest, host_cwd);
+    push_comps(&mut g, rest, host_cwd, literal);
     g
 }
 
+// provenance: wine-informed dlls/ntdll/path.c collapse_path
+/// Component `comp` as Windows names it: a component a separator follows loses one trailing
+/// '.', the last one every trailing '.' and ' ' ("." and ".." stay). Wine: dlls/ntdll/path.c
+/// collapse_path; kernel32 tests directory.c 252-345 (issue 1484).
+fn trim_component(comp: &str, last: bool) -> &str {
+    match comp {
+        "." | ".." => comp,
+        _ if last => comp.trim_end_matches(['.', ' ']),
+        _ => comp.strip_suffix('.').unwrap_or(comp),
+    }
+}
+
 /// Apply `rest`'s components to `g`: ".." drops the last one (at the root it stays there; from a
-/// legacy host current directory, `host_cwd`, it pops that host directory).
-fn push_comps(g: &mut GuestPath, rest: &str, host_cwd: bool) {
-    for comp in rest.split('/') {
+/// legacy host current directory, `host_cwd`, it pops that host directory). Trailing dots and
+/// spaces go as on Windows (trim_component), unless the name is `literal` ("\\?\").
+fn push_comps(g: &mut GuestPath, rest: &str, host_cwd: bool, literal: bool) {
+    let last = rest.split('/').count().saturating_sub(1);
+    for (i, raw) in rest.split('/').enumerate() {
+        let comp = if literal {
+            raw
+        } else {
+            trim_component(raw, i == last)
+        };
+        if comp.is_empty() && !raw.is_empty() {
+            // Only dots and spaces: the name ends at the directory before it ("x\ " is "x\").
+            g.trailing = true;
+        }
         match comp {
             "" | "." => {}
             ".." => {
