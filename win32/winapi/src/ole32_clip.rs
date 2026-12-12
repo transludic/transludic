@@ -305,14 +305,16 @@ fn enum_formats(ctx: &mut Context, data: u32) -> Result<Vec<FormatEtc>, u32> {
 /// Put the source's formats on the open clipboard: a promise (NULL data) per format at its first
 /// use, then "Ole Private Data" listing them all.
 // Wine: dlls/ole32/clipboard.c set_clipboard_formats (the ole_priv_data layout: a header, an
-// entry per format and one zeroed pad entry; first_use marks a format's first entry)
+// entry per format and a zeroed pad entry, sized sizeof(ole_priv_data) -- which holds one entry --
+// plus an entry per format plus the pad, so one more zeroed entry trails; first_use marks a
+// format's first entry)
 fn set_clipboard_formats(ctx: &mut Context, data: u32) -> u32 {
     let fmts = match enum_formats(ctx, data) {
         Ok(f) => f,
         Err(hr) => return hr,
     };
     let count = fmts.len() as u32;
-    let needed = PRIV_HEADER + PRIV_ENTRY * (count + 1);
+    let needed = PRIV_HEADER + PRIV_ENTRY * (count + 2);
     let mut priv_data = Vec::with_capacity(needed as usize);
     for v in [0, needed, 1, count, 0, 0] {
         priv_data.extend_from_slice(&u32::to_le_bytes(v));
@@ -328,7 +330,7 @@ fn set_clipboard_formats(ctx: &mut Context, data: u32) -> u32 {
         }
         listed.push((*f, first_use));
     }
-    priv_data.extend_from_slice(&[0u8; PRIV_ENTRY as usize]);
+    priv_data.extend_from_slice(&[0u8; 2 * PRIV_ENTRY as usize]);
     clip(|c| c.formats = listed);
     let h = global_with(ctx, &priv_data);
     if h == 0 {
@@ -378,13 +380,21 @@ fn render_formats(ctx: &mut Context, data: u32) {
     }
     let (fe, med) = (scratch, scratch.wrapping_add(20));
     for f in fmts {
-        // (Wine's render_format prefers ISTORAGE, then ISTREAM, then HGLOBAL.)
-        if f.tymed & (TYMED_ISTORAGE | TYMED_ISTREAM) != 0 || f.tymed & TYMED_HGLOBAL == 0 {
+        // Wine's render_format prefers ISTORAGE, then ISTREAM, then HGLOBAL; all three end as an
+        // HGLOBAL on the clipboard, so a format with HGLOBAL in its mask renders through that.
+        if f.tymed & TYMED_HGLOBAL == 0 {
             crate::faked::faked!(
                 "ole32",
                 "OleSetClipboard: a format offered on a medium other than TYMED_HGLOBAL isn't rendered (stays a delayed-rendering promise)"
             );
             continue;
+        }
+        if f.tymed & (TYMED_ISTORAGE | TYMED_ISTREAM) != 0 {
+            crate::faked::faked!(
+                kind: "differs",
+                "ole32",
+                "OleSetClipboard: a format offered on HGLOBAL and a stream or storage is rendered through GetData(TYMED_HGLOBAL) (Wine asks for the storage or stream first)"
+            );
         }
         let want = FormatEtc {
             tymed: TYMED_HGLOBAL,
@@ -616,6 +626,7 @@ fn get_data_from_clipboard(ctx: &mut Context, fmt: FormatEtc, med: u32) -> u32 {
         return hr;
     }
     put32(ctx, med, TYMED_ISTREAM);
+    put32(ctx, med.wrapping_add(8), 0);
     S_OK
 }
 

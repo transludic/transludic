@@ -128,6 +128,8 @@ fn sources(ctx: &mut Context, formats: Vec<(u32, u32, u32)>) -> Rc<RefCell<Log>>
                         crate::kernel32::GlobalUnlock(ctx, h);
                         ctx.memory.write::<[u32; 3]>(a[2], [TYMED_HGLOBAL, h, 0]);
                     } else {
+                        // A failing GetData may leave junk in pUnkForRelease.
+                        ctx.memory.write::<u32>(a[2] + 8, 0xbad0_0bad);
                         ctx.cpu.regs.eax = DV_E_FORMATETC;
                     }
                 }
@@ -230,7 +232,9 @@ fn ole_set_clipboard() {
         open(ctx);
         let p = crate::user32::GetClipboardData(ctx, cf_ole_private_data());
         let words = global_words(ctx, p);
-        let size = 24 + 32 * 4;
+        // Wine sizes it sizeof(ole_priv_data) (which has one entry) + an entry per format + a
+        // pad entry: 24 + 32 * (count + 2).
+        let size = 24 + 32 * 5;
         assert_eq!(words.len(), size / 4);
         assert_eq!(words[..6], [0, size as u32, 1, 3, 0, 0]);
         assert_eq!(words[6..14], [1, 0, 1, LINDEX_ALL, TYMED_HGLOBAL, 1, 0, 0]);
@@ -239,7 +243,7 @@ fn ole_set_clipboard() {
             [cf_stream, 0, 1, LINDEX_ALL, TYMED_ISTREAM, 1, 0, 0]
         );
         assert_eq!(words[22..30], [1, 0, 1, LINDEX_ALL, TYMED_ISTREAM, 0, 0, 0]);
-        assert!(words[30..].iter().all(|&w| w == 0), "the pad entry");
+        assert!(words[30..].iter().all(|&w| w == 0), "the two pad entries");
         let d = crate::user32::GetClipboardData(ctx, cf_dataobject());
         assert!(crate::kernel32::GlobalSize(ctx, d) >= 4);
         let owner = crate::user32::GetClipboardOwner(ctx).to_raw();
@@ -449,6 +453,57 @@ fn snapshot_get_data() {
         assert_eq!(log.borrow().refs(DATA2), 2);
         OleUninitialize(ctx);
     });
+}
+
+/// A format offered on TYMED_HGLOBAL and a stream is rendered through its HGLOBAL (Wine renders
+/// such a format on WM_RENDERFORMAT, so it survives the flush).
+#[test]
+fn hglobal_or_stream_rendered() {
+    in_own_process(
+        concat!(module_path!(), "::hglobal_or_stream_rendered"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let log = sources(ctx, vec![(1, 0, TYMED_HGLOBAL | TYMED_ISTREAM)]);
+            assert_eq!(OleInitialize(ctx, 0), S_OK);
+            assert_eq!(OleSetClipboard(ctx, DATA1), S_OK);
+            assert_eq!(*log.borrow().get_data, [(DATA1, 1, TYMED_HGLOBAL)]);
+            assert_eq!(OleFlushClipboard(ctx), S_OK);
+            open(ctx);
+            let t = crate::user32::GetClipboardData(ctx, 1);
+            assert_eq!(global_bytes(ctx, t), b"data1\0");
+            close(ctx);
+            assert!(faked_hit("rendered through GetData(TYMED_HGLOBAL)"));
+            OleUninitialize(ctx);
+        },
+    );
+}
+
+/// The snapshot's GetData falling back to the clipboard for a stream writes the whole STGMEDIUM:
+/// pUnkForRelease is NULL whatever the source's failed GetData left there.
+// Wine: dlls/ole32/clipboard.c get_stgmed_for_stream
+#[test]
+fn stream_fallback_clears_unk_for_release() {
+    in_own_process(
+        concat!(module_path!(), "::stream_fallback_clears_unk_for_release"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            sources(ctx, vec![(1, 0, TYMED_HGLOBAL)]);
+            assert_eq!(OleInitialize(ctx, 0), S_OK);
+            assert_eq!(OleSetClipboard(ctx, DATA1), S_OK);
+            let s = snapshot(ctx);
+            // The source only serves HGLOBAL; the clipboard's CF_TEXT comes as a stream.
+            let f = fmt(ctx, FMT, 1, 1, LINDEX_ALL, TYMED_ISTREAM);
+            assert_eq!(IDataObject::GetData(ctx, s, f, MED), S_OK);
+            let [tymed, stm, unk_rel] = ctx.memory.read::<[u32; 3]>(MED);
+            assert_eq!(tymed, TYMED_ISTREAM);
+            assert_ne!(stm, 0);
+            assert_eq!(unk_rel, 0);
+            assert_eq!(IDataObject::Release(ctx, s), 0);
+            OleUninitialize(ctx);
+        },
+    );
 }
 
 /// A program emptying the clipboard takes OLE's source off it (Wine: WM_DESTROYCLIPBOARD); here
