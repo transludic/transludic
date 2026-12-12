@@ -28,7 +28,8 @@ fn clear(ctx: &mut Context, at: u32, len: u32) {
 fn setup() -> Context {
     let ctx = context();
     crate::kernel32::init_state(0, 0..0);
-    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+    // Lock allocates each surface's pixels: two 63x63 32-bit ones need ~0x7e00 (issue 1496).
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x40_0000);
     crate::user32::create_host_window("t", 640, 480);
     unsafe {
         IDirectDraw::VTABLE = 0x8100;
