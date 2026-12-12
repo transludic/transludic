@@ -197,3 +197,91 @@ fn mono_source_takes_destination_colours() {
         },
     );
 }
+
+/// 32-bit device bitmaps keep their fourth byte both ways: Wine's NtGdiSetBitmapBits and
+/// NtGdiGetBitmapBits copy the bytes raw, so an alpha channel set through CreateBitmap reaches
+/// AlphaBlend (AC_SRC_ALPHA) and GetBitmapBits. Review of gdibmp-fixes bd7c7e94, item 1.
+#[test]
+fn bitmap_bits_keep_the_fourth_byte() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::bitmap_bits_keep_the_fourth_byte"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let px = [0x10u8, 0x20, 0x30, 0x80, 0x40, 0x50, 0x60, 0xc0];
+            assert!(crate::guest::write_bytes(&mut ctx.memory, BITS_IN, &px));
+            let hbm = gdi32::CreateBitmap(ctx, 2, 1, 1, 32, BITS_IN);
+            assert_eq!(gdi32::GetBitmapBits(ctx, hbm, 8, BUF), 8);
+            assert_eq!(buf(ctx, 8), px);
+            let px2 = [1u8, 2, 3, 0x7f, 4, 5, 6, 0];
+            assert!(crate::guest::write_bytes(&mut ctx.memory, BITS_IN, &px2));
+            assert_eq!(gdi32::SetBitmapBits(ctx, hbm, 8, BITS_IN), 8);
+            assert_eq!(gdi32::GetBitmapBits(ctx, hbm, 8, BUF), 8);
+            assert_eq!(buf(ctx, 8), px2);
+        },
+    );
+}
+
+/// 1-, 4- and 8-bit device bitmaps read through Wine's default colour tables
+/// (dlls/win32u/dib.c get_default_color_table): a mono DDB's 1 bits are white to GetPixel, and
+/// a 4- or 8-bit DDB source blits in table_4 / table_8 colours rather than black. Review of
+/// gdibmp-fixes bd7c7e94, item 2.
+#[test]
+fn device_bitmaps_read_through_the_default_colour_tables() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::device_bitmaps_read_through_the_default_colour_tables"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            // Mono 8 x 1, bits 1111 0000: GetPixel white, then black.
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                BITS_IN,
+                &[0xf0, 0]
+            ));
+            let mono = gdi32::CreateBitmap(ctx, 8, 1, 1, 1, BITS_IN);
+            let mdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            gdi32::SelectObject(ctx, mdc, mono.into());
+            assert_eq!(gdi32::GetPixel(ctx, mdc, 0, 0), 0x00ff_ffff);
+            assert_eq!(gdi32::GetPixel(ctx, mdc, 4, 0), 0);
+            // An 8 x 1 top-down 32-bit BI_RGB DIB section to blit into.
+            let mut bi = Vec::new();
+            for v in [40u32, 8, (-1i32) as u32] {
+                bi.extend_from_slice(&v.to_le_bytes());
+            }
+            bi.extend_from_slice(&1u16.to_le_bytes());
+            bi.extend_from_slice(&32u16.to_le_bytes());
+            bi.extend_from_slice(&[0; 24]);
+            assert!(crate::guest::write_bytes(&mut ctx.memory, BI, &bi));
+            let dst = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            let dib = gdi32::CreateDIBSection(ctx, dst, Ptr::new(BI), 0, Ptr::new(BITS_OUT), 0, 0);
+            gdi32::SelectObject(ctx, dst, dib);
+            let bits = ctx.memory.read::<u32>(BITS_OUT);
+            let src = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            // 4 bits, 2 x 1: indexes 9 (table_4: pure red) and 15 (white).
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                BITS_IN,
+                &[0x9f, 0]
+            ));
+            let b4 = gdi32::CreateBitmap(ctx, 2, 1, 1, 4, BITS_IN);
+            gdi32::SelectObject(ctx, src, b4.into());
+            assert!(gdi32::BitBlt(ctx, dst, 0, 0, 2, 1, src, 0, 0, SRCCOPY));
+            let px = |ctx: &Context, i: u32| ctx.memory.read::<u32>(bits + 4 * i) & 0xff_ffff;
+            assert_eq!((px(ctx, 0), px(ctx, 1)), (0x00ff_0000, 0x00ff_ffff));
+            // 8 bits, 2 x 1: indexes 9 (table_8: RGB a6 ca f0, "cream") and 255 (white).
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                BITS_IN,
+                &[9, 255, 0, 0]
+            ));
+            let b8 = gdi32::CreateBitmap(ctx, 2, 1, 1, 8, BITS_IN);
+            gdi32::SelectObject(ctx, src, b8.into());
+            assert!(gdi32::BitBlt(ctx, dst, 0, 0, 2, 1, src, 0, 0, SRCCOPY));
+            assert_eq!((px(ctx, 0), px(ctx, 1)), (0x00a6_caf0, 0x00ff_ffff));
+        },
+    );
+}
