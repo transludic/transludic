@@ -559,7 +559,10 @@ fn priv_entry(ctx: &mut Context, cf: u32) -> Option<FormatEtc> {
     let size = kernel32::GlobalSize(ctx, h);
     let p = kernel32::GlobalLock(ctx, h);
     let count = rd32(ctx, p.wrapping_add(12)).unwrap_or(0);
-    let fits = size.saturating_sub(PRIV_HEADER) / PRIV_ENTRY;
+    let fits = size
+        .saturating_sub(PRIV_HEADER)
+        .checked_div(PRIV_ENTRY)
+        .unwrap_or(0);
     let found = (0..count.min(fits))
         .filter_map(|i| {
             FormatEtc::read(
