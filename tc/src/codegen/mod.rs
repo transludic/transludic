@@ -20,6 +20,8 @@ mod structure;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_farptr;
+#[cfg(test)]
 mod tests_tcdos;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
