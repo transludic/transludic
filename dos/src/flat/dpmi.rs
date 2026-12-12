@@ -538,7 +538,7 @@ pub fn int31(ctx: &mut Context) {
             if let Some(slot) = slot
                 && ax == 0x0202
             {
-                let (sel, ofs) = slot.unwrap_or((SEL_CODE, super::DEFAULT_HANDLER));
+                let (sel, ofs) = slot.unwrap_or((SEL_CODE, super::DEFAULT_EXCEPTION));
                 ctx.cpu.regs.set_cx(sel);
                 ctx.cpu.regs.edx = ofs;
             } else if slot.is_some() {
@@ -553,7 +553,7 @@ pub fn int31(ctx: &mut Context) {
                     );
                 }
                 // The default 0202h gave, set back: the host's again.
-                let handler = (ofs != super::DEFAULT_HANDLER).then_some((sel, ofs));
+                let handler = (ofs != super::DEFAULT_EXCEPTION).then_some((sel, ofs));
                 if let Some(h) = state().exc_handlers.get_mut(n) {
                     *h = handler;
                 }

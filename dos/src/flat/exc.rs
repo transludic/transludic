@@ -31,15 +31,21 @@ const SS: u32 = 20;
 const IF: u32 = 0x200;
 
 /// runtime's divide-error hook: the program's exception 00h handler, if it set one; the
-/// runtime's default (panic on zero, truncate on overflow) if not. DPMI 0.9 reflects an
-/// unhandled exception 0 to the real-mode int 0 handler, which no program here has (DOS's
-/// would end the program).
+/// runtime's default (panic on zero, truncate on overflow) if not, or if the handler chained to
+/// the host's default (DEFAULT_EXCEPTION, the handler 0202h gives; issue 1535). What a real
+/// DPMI host's default does with an unhandled exception 0 (reflect it as an interrupt to the
+/// program's protected-mode int 0 vector, or to real mode, or end the program) isn't modelled:
+/// no spec text for it has been checked here yet (issue 1535).
 pub fn divide_error(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
     let handler = state().exc_handlers.first().copied().flatten();
-    match handler {
-        Some((_, handler)) => Some(deliver(ctx, handler, ip, 0)),
-        None => runtime::default_divide_error(ctx, ip, next, zero),
+    if let Some((_, handler)) = handler {
+        state().exc_unhandled = false;
+        let eip = deliver(ctx, handler, ip, 0);
+        if !std::mem::take(&mut state().exc_unhandled) {
+            return Some(eip);
+        }
     }
+    runtime::default_divide_error(ctx, ip, next, zero)
 }
 
 /// Run exception handler `handler` for a fault at `ip` with `err` as its error code; returns

@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::flat::dpmi::{CALLBACKS, callback_address, int31};
-use crate::flat::{DEFAULT_HANDLER, SEL_CODE};
+use crate::flat::{DEFAULT_EXCEPTION, SEL_CODE};
 
 fn call(c: &mut Context, ax: u16) {
     c.cpu.regs.set_ax(ax);
@@ -229,7 +229,7 @@ fn int31_0202_0203_0204_0205_pm_vectors() {
         assert!(!cf(&c));
         assert_eq!(
             (c.cpu.regs.get_cx(), c.cpu.regs.edx),
-            (SEL_CODE, DEFAULT_HANDLER)
+            (SEL_CODE, DEFAULT_EXCEPTION)
         );
         call(&mut c, 0x0203);
         assert!(!cf(&c));

@@ -7,11 +7,12 @@
 use super::*;
 use crate::flat::dpmi::int31;
 use crate::flat::exc::divide_error;
-use crate::flat::{DEFAULT_HANDLER, SEL_CODE};
-use runtime::{Cont, ContFn, RETURN_FROM_X86_ADDR32};
+use crate::flat::{DEFAULT_EXCEPTION, SEL_CODE, default_exception};
+use runtime::{Cont, ContFn, FuncFn, Memory, RETURN_FROM_X86_ADDR32};
 
 const EMULATE: u32 = 0x40_0100;
 const REDIRECT: u32 = 0x40_0200;
+const CHAIN: u32 = 0x40_0300;
 /// Where the handlers record what they saw: esp, then the frame's eight dwords.
 const SEEN: u32 = 0x3700;
 
@@ -51,9 +52,19 @@ fn redirect(ctx: &mut Context) -> Cont {
     ctx.indirect32(ret)
 }
 
-static BLOCKS: [(u32, ContFn); 3] = [
+/// A translated handler that doesn't handle it: it jumps to the previous handler (0202h's,
+/// the host's default) as translated code jumps, through dispatch, the frame still on the stack.
+fn chain(ctx: &mut Context, _entry: u32) -> u32 {
+    record(ctx);
+    ctx.dispatch(DEFAULT_EXCEPTION)
+}
+
+static FUNCS: [(u32, FuncFn); 1] = [(CHAIN, chain)];
+
+static BLOCKS: [(u32, ContFn); 4] = [
     (EMULATE, emulate),
     (REDIRECT, redirect),
+    (DEFAULT_EXCEPTION, default_exception),
     (RETURN_FROM_X86_ADDR32, Context::return_from_x86),
 ];
 
@@ -78,7 +89,7 @@ fn get_handler(c: &mut Context, n: u8) -> (u16, u32) {
 fn int31_0202_0203_exception_handlers() {
     run(|| {
         let mut c = ctx();
-        assert_eq!(get_handler(&mut c, 0), (SEL_CODE, DEFAULT_HANDLER));
+        assert_eq!(get_handler(&mut c, 0), (SEL_CODE, DEFAULT_EXCEPTION));
         assert!(!cf(&c));
         set_handler(&mut c, 0, SEL_CODE, EMULATE);
         assert!(!cf(&c));
@@ -86,7 +97,7 @@ fn int31_0202_0203_exception_handlers() {
         set_handler(&mut c, 0x0e, SEL_CODE, REDIRECT);
         assert_eq!(get_handler(&mut c, 0x0e), (SEL_CODE, REDIRECT));
         assert_eq!(state().exc_handlers[0x0e], Some((SEL_CODE, REDIRECT)));
-        set_handler(&mut c, 0, SEL_CODE, DEFAULT_HANDLER);
+        set_handler(&mut c, 0, SEL_CODE, DEFAULT_EXCEPTION);
         assert_eq!(state().exc_handlers[0], None, "the default again");
         for ax in [0x0202, 0x0203] {
             c.cpu.regs.set_ax(ax);
@@ -166,5 +177,39 @@ fn divide_error_without_a_handler() {
             divide_error(&mut c, 0x1000, 0x1002, true)
         }));
         assert!(zero.is_err());
+    });
+}
+
+/// A handler that chains to the host's default (issue 1535): the divide error takes the
+/// no-handler path (overflow: None, the caller truncates; zero: a panic) with the program's
+/// stack and flags back, instead of resuming at the faulting instruction (which faulted again,
+/// forever).
+#[test]
+fn divide_error_chained_to_the_default() {
+    run(|| {
+        let mut c = Context::new(CPU::default(), 0, 1, Memory::leak_new(MEM), &BLOCKS, &FUNCS);
+        c.set_sreg(0, SEL_DATA);
+        c.set_sreg(3, SEL_DATA);
+        let (sel, ofs) = get_handler(&mut c, 0);
+        assert_eq!((sel, ofs), (SEL_CODE, DEFAULT_EXCEPTION));
+        set_handler(&mut c, 0, SEL_CODE, CHAIN);
+        c.cpu.regs.ss = SEL_DATA;
+        c.cpu.regs.esp = 0x0030_0000;
+        c.cpu.flags = Flags::CF;
+        runtime::dos::set_if(true);
+        assert_eq!(divide_error(&mut c, 0x1000, 0x1002, false), None);
+        assert_eq!(
+            c.memory.read::<u32>(SEEN + 4 + 12),
+            0x1000,
+            "the handler ran"
+        );
+        assert_eq!(c.cpu.regs.esp, 0x0030_0000);
+        assert_eq!(c.cpu.regs.ss, SEL_DATA);
+        assert!(cf(&c), "flags from the frame");
+        assert!(runtime::dos::interrupts_enabled(), "IF from the frame");
+        let zero = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            divide_error(&mut c, 0x1000, 0x1002, true)
+        }));
+        assert!(zero.is_err(), "a zero divisor nobody handles still panics");
     });
 }
