@@ -859,6 +859,10 @@ pub fn DefWindowProcW(
         // Predefined controls' messages (WM_SETREDRAW, the edit control's EM_*: Unreal's log
         // window appends to one): the controls are empty here.
         Err(0x0b | 0xb0..=0xda) => return 0,
+        // SBM_GETSCROLLINFO: the scroll bar control's state (mfc.rs).
+        Err(0xea) => {
+            return super::mfc::scroll_bar_get_info(_ctx, _hWnd, _lParam).unwrap_or(0);
+        }
         Err(n) => {
             log::warn!("DefWindowProc: unhandled message type {:x}", n);
             return 0;

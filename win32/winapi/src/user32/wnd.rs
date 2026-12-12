@@ -2422,7 +2422,7 @@ pub fn UnregisterClassW(ctx: &mut Context, lpClassName: u32, _hInstance: u32) ->
 
 /// A window's class name, as registered (Wine: dlls/win32u/class.c NtUserGetClassName reads
 /// the class's name; ours is its atom's in the user atom table).
-fn class_name_of(hwnd: u32) -> Option<String> {
+pub(crate) fn class_name_of(hwnd: u32) -> Option<String> {
     let ws = state().windows.borrow();
     let atom = ws.windows.get(&hwnd)?.class;
     let spelled = atom
