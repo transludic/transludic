@@ -263,7 +263,10 @@ fn monitor_info(ctx: &mut Context, call: &str, hMonitor: u32, lpmi: u32, size: u
         crate::guest::bad_pointer(call, lpmi);
         return false;
     };
-    dst.copy_from_slice(&out);
+    // Same length (out was resized to size); zip writes it without a length check that panics.
+    for (d, s) in dst.iter_mut().zip(&out) {
+        *d = *s;
+    }
     true
 }
 

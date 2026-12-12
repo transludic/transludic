@@ -34,6 +34,8 @@ mod menu_tests;
 mod menu_track_tests;
 mod message;
 mod misc;
+#[cfg(test)]
+mod monitorinfo_tests;
 mod msgbox_ex;
 #[cfg(test)]
 mod ncframe_tests;
@@ -43,6 +45,8 @@ mod rect;
 mod resource;
 pub(crate) mod script;
 #[cfg(test)]
+mod scrollinfo_tests;
+#[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
 mod tests_dialog_proc;
@@ -51,13 +55,9 @@ mod tests_guest_ptrs;
 #[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
-mod tests_monitorinfo;
-#[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;
-#[cfg(test)]
-mod tests_scrollinfo;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
@@ -65,14 +65,14 @@ mod tests_sys_color_brush;
 #[cfg(test)]
 mod tests_thread_quit;
 #[cfg(test)]
-mod tests_tljgaps;
-#[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]
 mod tests_wsprintf_bounds;
 mod text;
 #[cfg(test)]
 mod tlj_basics_tests;
+#[cfg(test)]
+mod tljgaps_tests;
 mod window;
 #[cfg(test)]
 mod wine_tests;
