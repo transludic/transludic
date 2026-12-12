@@ -327,7 +327,8 @@ fn read_mii(ctx: &Context, p: u32, call: &str) -> Option<(Mii, u32)> {
         None
     } else {
         crate::guest::user_bytes(&ctx.memory, p, 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .and_then(|b| b.first_chunk::<4>())
+            .map(|&c| u32::from_le_bytes(c))
     };
     let Some(size) = size.filter(|&s| s == MII_SIZE || s == MII_SIZE_OLD) else {
         if p != 0 && crate::guest::user_bytes(&ctx.memory, p, 4).is_none() {
@@ -341,11 +342,9 @@ fn read_mii(ctx: &Context, p: u32, call: &str) -> Option<(Mii, u32)> {
         return None;
     };
     let mut w = [0u32; 11];
-    for (i, v) in w.iter_mut().enumerate() {
-        let at = 4 + 4 * i;
-        if let Some(c) = b.get(at..at + 4) {
-            *v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        }
+    let words = b.get(4..).unwrap_or_default().as_chunks::<4>().0;
+    for (v, &c) in w.iter_mut().zip(words) {
+        *v = u32::from_le_bytes(c);
     }
     Some((Mii::from_words(&w), size))
 }
@@ -529,13 +528,13 @@ fn insert(hmenu: u32, pos: u32, flags: u32, mii: &Mii, text: Option<Vec<u16>>) -
             return false;
         };
         let mut index = index.min(menu.items.len());
-        while index > 0
+        while let Some(prev) = index.checked_sub(1)
             && menu
                 .items
-                .get(index - 1)
+                .get(prev)
                 .is_some_and(|i| (1..=6).contains(&(i.bmp_item as i32)))
         {
-            index -= 1;
+            index = prev;
         }
         menu.items.insert(index, Item::default());
         if !set_item_info(m, (target, index), mii, text) {
@@ -749,7 +748,11 @@ fn get_menu_item_info(ctx: &mut Context, h: u32, id: u32, bypos: bool, p: u32, w
                         return false;
                     }
                     // A substring copied: its length (cch - 1); else the string's.
-                    mii.cch = if mii.cch <= len + 1 { mii.cch - 1 } else { len };
+                    mii.cch = if mii.cch <= len.saturating_add(1) {
+                        mii.cch.saturating_sub(1)
+                    } else {
+                        len
+                    };
                 } else {
                     mii.cch = len;
                 }
@@ -925,7 +928,7 @@ fn set_menu_info(m: &mut Menus, h: u32, f: &[u32; 6], depth: u32) -> bool {
             .map(|i| i.submenu)
             .collect();
         for s in subs {
-            set_menu_info(m, s, f, depth + 1);
+            set_menu_info(m, s, f, depth.saturating_add(1));
         }
     }
     true
@@ -942,8 +945,8 @@ pub fn SetMenuInfo(ctx: &mut Context, hmenu: HMENU, lpcmi: u32) -> bool {
         .flatten()
         .map(|b| {
             let mut w = [0u32; 7];
-            for (i, v) in w.iter_mut().enumerate() {
-                *v = u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
+            for (v, &c) in w.iter_mut().zip(b.as_chunks::<4>().0) {
+                *v = u32::from_le_bytes(c);
             }
             w
         })
@@ -968,12 +971,8 @@ pub fn GetMenuInfo(ctx: &mut Context, hmenu: HMENU, lpcmi: u32) -> bool {
     let head = (lpcmi != 0)
         .then(|| crate::guest::user_bytes(&ctx.memory, lpcmi, 8))
         .flatten()
-        .map(|b| {
-            (
-                u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-            )
-        });
+        .and_then(|b| b.as_chunks::<4>().0.first_chunk::<2>())
+        .map(|&[size, mask]| (u32::from_le_bytes(size), u32::from_le_bytes(mask)));
     let vals = head.filter(|h| h.0 == MENUINFO_SIZE).and_then(|(_, mask)| {
         with_menus(|m| {
             m.menus.get(&hmenu).map(|menu| {
@@ -1001,9 +1000,18 @@ pub fn GetMenuInfo(ctx: &mut Context, hmenu: HMENU, lpcmi: u32) -> bool {
         MIM_HELPID,
         MIM_MENUDATA,
     ];
-    for (i, (bit, val)) in bits.iter().zip(v).enumerate() {
-        if mask & bit != 0 {
-            ctx.memory.write::<u32>(lpcmi + 8 + 4 * i as u32, val);
+    // MENUINFO: cbSize, fMask, then dwStyle, cyMax, hbrBack, dwContextHelpID, dwMenuData.
+    let offsets = [8u32, 12, 16, 20, 24];
+    for ((bit, val), off) in bits.iter().zip(v).zip(offsets) {
+        if mask & bit != 0
+            && !crate::guest::write_user(
+                &mut ctx.memory,
+                lpcmi.wrapping_add(off),
+                &val.to_le_bytes(),
+            )
+        {
+            crate::guest::bad_pointer("GetMenuInfo", lpcmi);
+            return false;
         }
     }
     true
