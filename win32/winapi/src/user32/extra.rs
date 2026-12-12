@@ -376,6 +376,32 @@ pub fn IsClipboardFormatAvailable(_ctx: &mut Context, format: u32) -> bool {
     format != 0 && with_clipboard(|c| c.formats.iter().any(|(f, _)| *f == format))
 }
 
+/// Wine: dlls/win32u/clipboard.c NtUserEnumClipboardFormats, server/clipboard.c
+/// enum_clipboard_formats: not open by this thread is 0 with ERROR_CLIPBOARD_NOT_OPEN; else the
+/// format after `format` in the order they were set (the first for 0), 0 past the last or for a
+/// format the clipboard hasn't, with ERROR_SUCCESS. (Wine also lists the formats it would
+/// synthesize; none are synthesized here, see GetClipboardData.)
+// provenance: wine-informed dlls/win32u/clipboard.c NtUserEnumClipboardFormats
+#[win32_derive::dllexport]
+pub fn EnumClipboardFormats(ctx: &mut Context, format: u32) -> u32 {
+    with_clipboard(|c| {
+        if c.open_here(ctx.thread_id).is_none() {
+            crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
+            return 0;
+        }
+        let next = if format == 0 {
+            c.formats.first()
+        } else {
+            c.formats
+                .iter()
+                .position(|(f, _)| *f == format)
+                .and_then(|i| c.formats.get(i.saturating_add(1)))
+        };
+        crate::kernel32::set_last_error(0);
+        next.map_or(0, |(f, _)| *f)
+    })
+}
+
 /// Wine: dlls/win32u/clipboard.c NtUserGetClipboardOwner (server get_clipboard_info).
 #[win32_derive::dllexport]
 pub fn GetClipboardOwner(_ctx: &mut Context) -> HWND {
