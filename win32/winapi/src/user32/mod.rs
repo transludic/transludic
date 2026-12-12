@@ -62,6 +62,8 @@ mod scrollinfo_tests;
 #[cfg(test)]
 mod tests_cbt_review;
 #[cfg(test)]
+mod tests_create_size;
+#[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
 mod tests_dialog_proc;
