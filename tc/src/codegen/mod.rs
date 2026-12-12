@@ -26,6 +26,8 @@ mod tests_farptr;
 #[cfg(test)]
 mod tests_outs;
 #[cfg(test)]
+mod tests_outs16;
+#[cfg(test)]
 mod tests_tcdos;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
