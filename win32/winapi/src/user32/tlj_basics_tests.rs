@@ -53,7 +53,8 @@ fn tlj_basics() {
 
         // LockWindowUpdate (Wine dlls/win32u/dce.c NtUserLockWindowUpdate): one window at a time;
         // NULL unlocks; a handle that isn't a window takes the lock too (Wine doesn't check it).
-        let class = put(ctx, 0x3000, b"static\0");
+        // (At 0x1_3000: a class name below 0x10000 is an atom, and atom 0x3000 isn't a class.)
+        let class = put(ctx, 0x1_3000, b"static\0");
         let mk = |ctx: &mut Context| {
             CreateWindowExA(
                 ctx,
