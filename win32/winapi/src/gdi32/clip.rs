@@ -7,14 +7,14 @@
 use runtime::Context;
 
 use crate::{
-    Ptr, RECT,
+    POINT, Ptr, RECT,
     gdi32::{self, HDC},
 };
 
 /// The visible area of `hdc` (device units), None for an unknown DC: a memory DC's bitmap; a
 /// window DC's client area (GetClientRect's); a display DC's (GetDC(NULL), CreateDC("DISPLAY"))
 /// screen. (Wine: the DC's vis_rect, set by the window or the device.)
-fn vis_rect(hdc: HDC) -> Option<RECT> {
+pub(crate) fn vis_rect(hdc: HDC) -> Option<RECT> {
     let (hwnd, display, w, h) = {
         let gdi = gdi32::lock();
         let dc = gdi.dcs.get(hdc)?;
@@ -41,51 +41,132 @@ fn vis_rect(hdc: HDC) -> Option<RECT> {
     Some(full(w, h))
 }
 
-/// Wine: dlls/win32u/clipping.c NtGdiGetAppClipBox: with no clip region, the DC's visible
-/// rectangle and SIMPLEREGION. When it is empty: a window DC's visible region gives NULLREGION
-/// (NtGdiGetRgnBox), another DC's empty vis_rect ERROR; ERROR for an unknown DC. (The mapping
-/// mode isn't applied: device units.)
+/// Logical point `p` of `hdc` in device units (None for an unknown DC).
+fn to_device(hdc: HDC, p: POINT) -> Option<POINT> {
+    Some(gdi32::lock().dcs.get(hdc)?.mapping.lp_to_dp(p))
+}
+
+/// Wine: dlls/win32u/clipping.c NtGdiGetAppClipBox: ERROR for an unknown DC. With a clip
+/// region (clip_region.rs) its bounding box and type; without one the DC's visible rectangle
+/// and SIMPLEREGION (ERROR when it is empty, but NULLREGION for a window DC: its visible
+/// region's NtGdiGetRgnBox). Either way NULLREGION when that box misses the visible rectangle.
+/// The box is returned in logical units (dp_to_lp).
 #[win32_derive::dllexport]
 pub fn GetClipBox(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> i32 {
-    let Some(r) = vis_rect(hdc) else {
+    let Some(v) = vis_rect(hdc) else {
         return gdi32::RGN_ERROR;
     };
+    let (mut r, mut kind) = match gdi32::dc_clip(hdc) {
+        Some(clip) => (clip.bounds(), gdi32::region_type(&clip)),
+        None if v.left >= v.right || v.top >= v.bottom => {
+            let window_dc = gdi32::lock()
+                .dcs
+                .get(hdc)
+                .is_some_and(|dc| dc.hwnd != 0 && !dc.display);
+            let kind = if window_dc {
+                gdi32::NULLREGION
+            } else {
+                gdi32::RGN_ERROR
+            };
+            (v, kind)
+        }
+        None => (v, gdi32::SIMPLEREGION),
+    };
+    if kind != gdi32::RGN_ERROR && v.left < v.right && v.top < v.bottom {
+        // intersect_rect with the device rectangle.
+        let i = RECT {
+            left: r.left.max(v.left),
+            top: r.top.max(v.top),
+            right: r.right.min(v.right),
+            bottom: r.bottom.min(v.bottom),
+        };
+        // (Wine keeps the crossed rectangle intersect_rect leaves when they miss.)
+        if i.left >= i.right || i.top >= i.bottom {
+            kind = gdi32::NULLREGION;
+        }
+        r = i;
+    }
+    let mapping = gdi32::lock().dcs.get(hdc).map(|dc| dc.mapping.clone());
+    if let Some(m) = mapping {
+        let a = m.dp_to_lp(POINT {
+            x: r.left,
+            y: r.top,
+        });
+        let b = m.dp_to_lp(POINT {
+            x: r.right,
+            y: r.bottom,
+        });
+        if let (Some(a), Some(b)) = (a, b) {
+            r = RECT {
+                left: a.x,
+                top: a.y,
+                right: b.x,
+                bottom: b.y,
+            };
+        }
+    }
     if lprect.write(&mut ctx.memory, r).is_none() {
         crate::guest::bad_pointer("GetClipBox", lprect.addr);
         return gdi32::RGN_ERROR;
     }
-    if r.left >= r.right || r.top >= r.bottom {
-        let window_dc = gdi32::lock()
-            .dcs
-            .get(hdc)
-            .is_some_and(|dc| dc.hwnd != 0 && !dc.display);
-        if window_dc {
-            gdi32::NULLREGION
-        } else {
-            gdi32::RGN_ERROR
-        }
-    } else {
-        gdi32::SIMPLEREGION
-    }
+    kind
 }
 
-/// Wine: dlls/win32u/clipping.c NtGdiPtVisible: whether the point is in the visible area.
+/// Wine: dlls/win32u/clipping.c NtGdiPtVisible: the point (logical units) in the visible area
+/// and, with a clip region, in it.
 #[win32_derive::dllexport]
 pub fn PtVisible(_ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
-    vis_rect(hdc).is_some_and(|r| r.left <= x && x < r.right && r.top <= y && y < r.bottom)
+    let Some(p) = to_device(hdc, POINT { x, y }) else {
+        return false;
+    };
+    let in_vis = vis_rect(hdc)
+        .is_some_and(|r| r.left <= p.x && p.x < r.right && r.top <= p.y && p.y < r.bottom);
+    in_vis && gdi32::dc_clip(hdc).is_none_or(|c| c.contains(p.x, p.y))
 }
 
-/// Wine: dlls/win32u/clipping.c NtGdiRectVisible: whether the rectangle (put in order) overlaps
-/// the visible area.
+/// Wine: dlls/win32u/clipping.c NtGdiRectVisible: whether the rectangle (logical units, put
+/// in order) overlaps the visible area and, with a clip region, the region (RectInRegion).
 #[win32_derive::dllexport]
 pub fn RectVisible(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> bool {
     let (Some(v), Some(r)) = (vis_rect(hdc), lprect.read(&ctx.memory)) else {
         return false;
     };
+    let (Some(a), Some(b)) = (
+        to_device(
+            hdc,
+            POINT {
+                x: r.left,
+                y: r.top,
+            },
+        ),
+        to_device(
+            hdc,
+            POINT {
+                x: r.right,
+                y: r.bottom,
+            },
+        ),
+    ) else {
+        return false;
+    };
     // (Put in order; an empty rectangle is never visible: Wine's intersect_rect.)
-    let (l, rt) = (r.left.min(r.right), r.left.max(r.right));
-    let (t, b) = (r.top.min(r.bottom), r.top.max(r.bottom));
-    l < rt && t < b && l < v.right && v.left < rt && t < v.bottom && v.top < b
+    let (l, rt) = (a.x.min(b.x), a.x.max(b.x));
+    let (t, bt) = (a.y.min(b.y), a.y.max(b.y));
+    let in_vis = l < rt && t < bt && l < v.right && v.left < rt && t < v.bottom && v.top < bt;
+    in_vis
+        && gdi32::dc_clip(hdc).is_none_or(|c| {
+            !c.combine(
+                &crate::region::Region::from_rect_ordered(RECT {
+                    left: l,
+                    top: t,
+                    right: rt,
+                    bottom: bt,
+                }),
+                crate::region::RgnOp::And,
+            )
+            .rects
+            .is_empty()
+        })
 }
 
 /// SaveDC levels by DC (Wine: dc->attr->save_level).
@@ -100,10 +181,12 @@ fn levels() -> std::sync::MutexGuard<'static, Vec<(HDC, i32)>> {
 /// A deleted or released DC's save level goes with it.
 pub(crate) fn forget_dc_levels(hdc: HDC) {
     levels().retain(|(h, _)| *h != hdc);
+    gdi32::forget_dc_clip(hdc);
 }
 
-/// Wine: dlls/win32u/dc.c NtGdiSaveDC: the new save level (0 for an unknown DC). The state
-/// itself isn't kept (faked: RestoreDC doesn't bring the DC's objects or attributes back).
+/// Wine: dlls/win32u/dc.c NtGdiSaveDC: the new save level (0 for an unknown DC). Of the state
+/// only the clip region is kept (faked: RestoreDC doesn't bring the DC's objects or attributes
+/// back).
 #[win32_derive::dllexport]
 pub fn SaveDC(_ctx: &mut Context, hdc: HDC) -> i32 {
     if gdi32::lock().dcs.get(hdc).is_none() {
@@ -111,8 +194,9 @@ pub fn SaveDC(_ctx: &mut Context, hdc: HDC) -> i32 {
     }
     crate::faked::faked!(
         "gdi32",
-        "SaveDC/RestoreDC: the levels are counted, the DC's state isn't saved or restored"
+        "SaveDC/RestoreDC: the levels are counted and the clip region kept; the DC's other state isn't saved or restored"
     );
+    gdi32::save_clip(hdc);
     let mut l = levels();
     match l.iter_mut().find(|(h, _)| *h == hdc) {
         Some((_, n)) => {
@@ -128,7 +212,8 @@ pub fn SaveDC(_ctx: &mut Context, hdc: HDC) -> i32 {
 
 /// Wine: dlls/win32u/dc.c NtGdiRestoreDC: FALSE for an unknown DC, a level of 0 or one past
 /// the saved ones (a negative level counts back from the latest); else the level becomes the
-/// one before it. (The state isn't restored: SaveDC.)
+/// one before it, and the clip region saved with that level comes back. (The rest of the state
+/// isn't restored: SaveDC.)
 #[win32_derive::dllexport]
 pub fn RestoreDC(_ctx: &mut Context, hdc: HDC, level: i32) -> bool {
     if gdi32::lock().dcs.get(hdc).is_none() {
@@ -148,6 +233,8 @@ pub fn RestoreDC(_ctx: &mut Context, hdc: HDC, level: i32) -> bool {
     if to > 0 {
         l.push((hdc, to));
     }
+    drop(l);
+    gdi32::restore_clip(hdc, usize::try_from(to).unwrap_or(0));
     true
 }
 

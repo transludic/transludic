@@ -252,11 +252,18 @@ fn update_of(hwnd: u32) -> Update {
 }
 
 fn set_update(hwnd: u32, u: Update) {
-    let mut ws = state().windows.borrow_mut();
-    if u == Update::default() {
-        ws.updates.remove(&hwnd);
-    } else {
-        ws.updates.insert(hwnd, u);
+    let was = {
+        let mut ws = state().windows.borrow_mut();
+        let was = ws.updates.get(&hwnd).is_some_and(Update::needs_repaint);
+        if u == Update::default() {
+            ws.updates.remove(&hwnd);
+        } else {
+            ws.updates.insert(hwnd, u);
+        }
+        was
+    };
+    if !was && u.needs_repaint() {
+        super::message::paint_needed();
     }
 }
 
@@ -522,25 +529,38 @@ pub fn is_self_or_descendant(ancestor: u32, h: u32) -> bool {
     false
 }
 
+/// Whether a visible window needs painting, as window_to_repaint finds it, without taking
+/// its internal paint (GetQueueStatus and MsgWaitForMultipleObjects only look: Wine's wake bit
+/// is the queue's paint count, the internal paint is cleared when WM_PAINT is fetched).
+pub fn has_window_to_repaint() -> bool {
+    !state().windows.borrow().updates.is_empty()
+        && top_levels().into_iter().any(|h| find_repaint(h).is_some())
+}
+
+/// The first visible window needing paint at or under `h`, parents before their children
+/// (server/window.c find_child_to_repaint).
+fn find_repaint(h: u32) -> Option<u32> {
+    if !is_visible(h) {
+        return None;
+    }
+    if update_of(h).needs_repaint() {
+        return Some(h);
+    }
+    if style_of(h) & WS_MINIMIZE != 0 {
+        return None;
+    }
+    children_of(h)
+        .into_iter()
+        .find_map(|(c, _)| find_repaint(c))
+}
+
 /// window_to_repaint, and with a parent only a window that is it or one of its descendants
 /// (find_window_to_repaint: otherwise none, a child isn't repainted before its parent).
 pub fn window_to_repaint_in(parent: Option<u32>) -> Option<u32> {
-    fn find(h: u32) -> Option<u32> {
-        if !is_visible(h) {
-            return None;
-        }
-        if update_of(h).needs_repaint() {
-            return Some(h);
-        }
-        if style_of(h) & WS_MINIMIZE != 0 {
-            return None;
-        }
-        children_of(h).into_iter().find_map(|(c, _)| find(c))
-    }
     if state().windows.borrow().updates.is_empty() {
         return None;
     }
-    let h = top_levels().into_iter().find_map(find)?;
+    let h = top_levels().into_iter().find_map(find_repaint)?;
     if parent.is_some_and(|parent| !is_self_or_descendant(parent, h)) {
         return None;
     }

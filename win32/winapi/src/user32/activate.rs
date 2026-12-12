@@ -106,9 +106,8 @@ fn root_of(hwnd: u32) -> u32 {
     for _ in 0..64 {
         let ws = state().windows.borrow();
         match ws.windows.get(&h) {
-            Some(w) if w.style & WS_CHILD != 0 && w.parent != 0 && w.parent != DESKTOP_HWND => {
-                h = w.parent
-            }
+            // (A tree child's parent; a top-level window has none: its owner is `owner`.)
+            Some(w) if w.parent != 0 && w.parent != DESKTOP_HWND => h = w.parent,
             _ => break,
         }
     }
@@ -124,7 +123,7 @@ fn top_level_windows() -> Vec<u32> {
         .windows
         .iter()
         .rev()
-        .filter(|(_, w)| w.style & WS_CHILD == 0)
+        .filter(|(_, w)| w.parent == 0)
         .map(|(&h, _)| h)
         .collect()
 }
@@ -137,7 +136,7 @@ fn note_activated(hwnd: u32) {
     for _ in 0..64 {
         ws.last_active.insert(owner, hwnd);
         match ws.windows.get(&owner) {
-            Some(w) if w.style & WS_CHILD == 0 && w.parent != 0 => owner = w.parent,
+            Some(w) if w.parent == 0 && w.owner != 0 => owner = w.owner,
             _ => break,
         }
     }
@@ -180,7 +179,7 @@ pub(crate) fn set_active_window(
     if previous == hwnd {
         return Some(hwnd);
     }
-    // (The WH_CBT HCBT_ACTIVATE hook isn't called: SetWindowsHookEx(WH_CBT) isn't kept.)
+    // (The WH_CBT hooks' HCBT_ACTIVATE isn't called: SetWindowsHookEx(WH_CBT) reports it.)
     if is_window(previous) {
         send_to_window(ctx, previous, WM_NCACTIVATE, 0, hwnd);
         let iconic = style_vis(previous).is_some_and(|(s, _)| s & WS_MINIMIZE != 0);
@@ -342,11 +341,11 @@ fn owned_by(w: u32, owner: u32) -> bool {
     let mut h = w;
     for _ in 0..64 {
         match ws.windows.get(&h) {
-            Some(i) if i.style & WS_CHILD == 0 && i.parent != 0 && i.parent != DESKTOP_HWND => {
-                if i.parent == owner {
+            Some(i) if i.parent == 0 && i.owner != 0 && i.owner != DESKTOP_HWND => {
+                if i.owner == owner {
                     return true;
                 }
-                h = i.parent;
+                h = i.owner;
             }
             _ => return false,
         }
@@ -364,7 +363,7 @@ pub(crate) fn activate_other_window(ctx: &mut Context, hwnd: u32) {
             .borrow()
             .windows
             .get(&hwnd)
-            .map_or(0, |w| w.parent);
+            .map_or(0, |w| w.owner);
         if style & WS_POPUP != 0 && owner != 0 && owner != DESKTOP_HWND {
             let root = root_of(owner);
             if can_activate_window(root) {

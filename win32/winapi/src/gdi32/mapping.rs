@@ -2,7 +2,9 @@
 //! coordinates (what a program draws at) to device coordinates (pixels), and LPtoDP/DPtoLP.
 //! Wine: dlls/gdi32/dc.c (the Set/Get/Offset/Scale functions) and dlls/win32u/mapping.c
 //! (set_map_mode, MAPPING_FixIsotropic, NtGdiScale*ExtEx, NtGdiTransformPoints), with
-//! DC_UpdateXforms' transform for GM_COMPATIBLE (no world transform).
+//! DC_UpdateXforms' world-to-viewport transform: the world transform (SetGraphicsMode,
+//! Get/Set/ModifyWorldTransform: dlls/win32u/mapping.c NtGdiModifyWorldTransform, dlls/win32u/dc.c
+//! NtGdiGetTransform, set_graphics_mode) followed by the window-to-viewport mapping.
 //!
 //! Drawing doesn't apply the mapping yet: a program that draws with a mapping other than the
 //! identity draws at its logical coordinates as if they were pixels (faked, reported once a
@@ -21,15 +23,105 @@ pub const MM_TWIPS: i32 = 6;
 pub const MM_ISOTROPIC: i32 = 7;
 pub const MM_ANISOTROPIC: i32 = 8;
 
-/// A DC's mapping (Wine's DC_ATTR map_mode, wnd_org/ext, vport_org/ext), MM_TEXT's identity by
-/// default (dlls/win32u/dc.c set_initial_dc_state).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub const GM_COMPATIBLE: i32 = 1;
+pub const GM_ADVANCED: i32 = 2;
+
+/// An XFORM (wingdi.h: six FLOATs, eM11 eM12 eM21 eM22 eDx eDy): x' = x * m11 + y * m21 + dx,
+/// y' = x * m12 + y * m22 + dy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Xform {
+    pub m11: f32,
+    pub m12: f32,
+    pub m21: f32,
+    pub m22: f32,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+impl Xform {
+    pub const IDENTITY: Xform = Xform {
+        m11: 1.0,
+        m12: 0.0,
+        m21: 0.0,
+        m22: 1.0,
+        dx: 0.0,
+        dy: 0.0,
+    };
+
+    /// `self` followed by `then` (Microsoft: CombineTransform; Wine: dlls/win32u/mapping.c
+    /// combine_transform, in FLOATs).
+    pub fn then(&self, then: &Xform) -> Xform {
+        let (a, b) = (self, then);
+        Xform {
+            m11: a.m11 * b.m11 + a.m12 * b.m21,
+            m12: a.m11 * b.m12 + a.m12 * b.m22,
+            m21: a.m21 * b.m11 + a.m22 * b.m21,
+            m22: a.m21 * b.m12 + a.m22 * b.m22,
+            dx: a.dx * b.m11 + a.dy * b.m21 + b.dx,
+            dy: a.dx * b.m12 + a.dy * b.m22 + b.dy,
+        }
+    }
+
+    /// The inverse; None when the determinant is within 1e-12 of 0 (Wine: dlls/win32u/dc.c
+    /// DC_InvertXform: the determinant in double, the results stored as FLOATs).
+    pub fn invert(&self) -> Option<Xform> {
+        let det = f64::from(self.m11 * self.m22 - self.m12 * self.m21);
+        if det > -1e-12 && det < 1e-12 {
+            return None;
+        }
+        let m11 = (f64::from(self.m22) / det) as f32;
+        let m12 = (f64::from(-self.m12) / det) as f32;
+        let m21 = (f64::from(-self.m21) / det) as f32;
+        let m22 = (f64::from(self.m11) / det) as f32;
+        Some(Xform {
+            m11,
+            m12,
+            m21,
+            m22,
+            dx: -self.dx * m11 - self.dy * m21,
+            dy: -self.dx * m12 - self.dy * m22,
+        })
+    }
+
+    /// A point through the transform, rounded (Wine: NtGdiTransformPoints, GDI_ROUND of the
+    /// double sums).
+    fn apply(&self, p: POINT) -> POINT {
+        let (x, y) = (f64::from(p.x), f64::from(p.y));
+        POINT {
+            x: round(x * f64::from(self.m11) + y * f64::from(self.m21) + f64::from(self.dx)),
+            y: round(x * f64::from(self.m12) + y * f64::from(self.m22) + f64::from(self.dy)),
+        }
+    }
+
+    /// The XFORM's bytes as a program reads them.
+    fn to_words(self) -> [f32; 6] {
+        [self.m11, self.m12, self.m21, self.m22, self.dx, self.dy]
+    }
+
+    fn from_words([m11, m12, m21, m22, dx, dy]: [f32; 6]) -> Xform {
+        Xform {
+            m11,
+            m12,
+            m21,
+            m22,
+            dx,
+            dy,
+        }
+    }
+}
+
+/// A DC's mapping (Wine's DC_ATTR map_mode, wnd_org/ext, vport_org/ext, graphics_mode and the
+/// DC's xformWorld2Wnd), MM_TEXT's identity in GM_COMPATIBLE by default (dlls/win32u/dc.c
+/// set_initial_dc_state).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mapping {
     pub mode: i32,
     pub wnd_org: (i32, i32),
     pub wnd_ext: (i32, i32),
     pub vport_org: (i32, i32),
     pub vport_ext: (i32, i32),
+    pub graphics_mode: i32,
+    pub world: Xform,
 }
 
 impl Default for Mapping {
@@ -40,6 +132,8 @@ impl Default for Mapping {
             wnd_ext: (1, 1),
             vport_org: (0, 0),
             vport_ext: (1, 1),
+            graphics_mode: GM_COMPATIBLE,
+            world: Xform::IDENTITY,
         }
     }
 }
@@ -99,6 +193,7 @@ impl Mapping {
         *self
             == Mapping {
                 mode: self.mode,
+                graphics_mode: self.graphics_mode,
                 ..Mapping::default()
             }
     }
@@ -163,39 +258,36 @@ impl Mapping {
         }
     }
 
-    /// DC_UpdateXforms' world-to-viewport transform (GM_COMPATIBLE: the identity world
-    /// transform): (scale x, scale y, dx, dy).
-    fn xform(&self) -> (f64, f64, f64, f64) {
+    /// Wine: dlls/win32u/dc.c construct_window_to_viewport (doubles stored as FLOATs; no
+    /// right-to-left layout here).
+    fn wnd_to_vport(&self) -> Xform {
         let sx = self.vport_ext.0 as f64 / self.wnd_ext.0 as f64;
         let sy = self.vport_ext.1 as f64 / self.wnd_ext.1 as f64;
-        (
-            sx,
-            sy,
-            self.vport_org.0 as f64 - sx * self.wnd_org.0 as f64,
-            self.vport_org.1 as f64 - sy * self.wnd_org.1 as f64,
-        )
+        Xform {
+            m11: sx as f32,
+            m12: 0.0,
+            m21: 0.0,
+            m22: sy as f32,
+            dx: (self.vport_org.0 as f64 - sx * self.wnd_org.0 as f64) as f32,
+            dy: (self.vport_org.1 as f64 - sy * self.wnd_org.1 as f64) as f32,
+        }
     }
 
-    /// Wine: dlls/win32u/mapping.c lp_to_dp.
+    /// Wine: dlls/win32u/dc.c DC_UpdateXforms: xformWorld2Vport, the world transform followed
+    /// by the window-to-viewport one.
+    pub fn world_to_vport(&self) -> Xform {
+        self.world.then(&self.wnd_to_vport())
+    }
+
+    /// Wine: dlls/win32u/mapping.c lp_to_dp (NtGdiTransformPoints(NtGdiLPtoDP)).
     pub fn lp_to_dp(&self, p: POINT) -> POINT {
-        let (sx, sy, dx, dy) = self.xform();
-        POINT {
-            x: round(p.x as f64 * sx + dx),
-            y: round(p.y as f64 * sy + dy),
-        }
+        self.world_to_vport().apply(p)
     }
 
     /// Wine: dlls/win32u/mapping.c NtGdiTransformPoints(NtGdiDPtoLP): the inverse transform;
     /// None when it can't be inverted (vport2WorldValid false).
     pub fn dp_to_lp(&self, p: POINT) -> Option<POINT> {
-        let (sx, sy, dx, dy) = self.xform();
-        if sx == 0.0 || sy == 0.0 || !sx.is_finite() || !sy.is_finite() {
-            return None;
-        }
-        Some(POINT {
-            x: round((p.x as f64 - dx) / sx),
-            y: round((p.y as f64 - dy) / sy),
-        })
+        Some(self.world_to_vport().invert()?.apply(p))
     }
 }
 
@@ -488,8 +580,114 @@ pub fn DPtoLP(ctx: &mut Context, hdc: HDC, lppt: u32, c: i32) -> bool {
     transform(ctx, hdc, lppt, c, false)
 }
 
-/// Wine's dlls/gdi32/tests/mapping.c checks: test_world_transform's GM_COMPATIBLE half (no world
-/// transform here: SetWorldTransform/SetGraphicsMode aren't implemented), test_isotropic_mapping
+const MWT_IDENTITY: u32 = 1;
+const MWT_LEFTMULTIPLY: u32 = 2;
+const MWT_RIGHTMULTIPLY: u32 = 3;
+const MWT_SET: u32 = 4;
+
+// Wine: dlls/gdi32/dc.c GetGraphicsMode (the DC's graphics_mode; 0 for an invalid DC)
+#[win32_derive::dllexport]
+pub fn GetGraphicsMode(_ctx: &mut Context, hdc: HDC) -> i32 {
+    with_mapping(hdc, |m| m.graphics_mode).unwrap_or(0)
+}
+
+// Wine: dlls/gdi32/dc.c SetGraphicsMode (NtGdiGetAndSetDCDword(NtGdiSetGraphicsMode): the
+// previous mode, or 0) -> dlls/win32u/dc.c set_graphics_mode (the same mode again is TRUE; a
+// mode outside GM_COMPATIBLE..=GM_ADVANCED is FALSE; the world transform is kept either way)
+#[win32_derive::dllexport]
+pub fn SetGraphicsMode(_ctx: &mut Context, hdc: HDC, iMode: i32) -> i32 {
+    with_mapping(hdc, |m| {
+        let prev = m.graphics_mode;
+        if iMode == prev {
+            return prev;
+        }
+        if !(GM_COMPATIBLE..=GM_ADVANCED).contains(&iMode) {
+            return 0;
+        }
+        m.graphics_mode = iMode;
+        prev
+    })
+    .unwrap_or(0)
+}
+
+// Wine: dlls/gdi32/dc.c GetWorldTransform -> dlls/win32u/dc.c NtGdiGetTransform(0x203): the
+// DC's world transform (xformWorld2Wnd); FALSE for an invalid DC.
+#[win32_derive::dllexport]
+pub fn GetWorldTransform(ctx: &mut Context, hdc: HDC, lpxf: u32) -> bool {
+    let Some(world) = with_mapping(hdc, |m| m.world) else {
+        return false;
+    };
+    if crate::guest::bytes(&ctx.memory, lpxf, 24).is_none() {
+        crate::guest::bad_pointer("GetWorldTransform", lpxf);
+        return false;
+    }
+    ctx.memory.write::<[f32; 6]>(lpxf, world.to_words());
+    true
+}
+
+/// Wine: dlls/win32u/mapping.c NtGdiModifyWorldTransform: MWT_IDENTITY resets the world
+/// transform; MWT_LEFTMULTIPLY puts `xf` before it, MWT_RIGHTMULTIPLY after it (in any graphics
+/// mode); MWT_SET replaces it only in GM_ADVANCED and with eM11 * eM22 != eM12 * eM21. FALSE for
+/// a NULL transform (but MWT_IDENTITY's), an unknown mode, or an invalid DC (dlls/gdi32/dc.c
+/// get_dc_attr, checked first).
+fn modify_world(ctx: &mut Context, hdc: HDC, lpxf: u32, mode: u32, who: &str) -> bool {
+    if with_mapping(hdc, |_| ()).is_none() {
+        return false;
+    }
+    if lpxf == 0 && mode != MWT_IDENTITY {
+        return false;
+    }
+    let xf = if lpxf == 0 {
+        Xform::IDENTITY
+    } else if crate::guest::bytes(&ctx.memory, lpxf, 24).is_none() {
+        crate::guest::bad_pointer(who, lpxf);
+        return false;
+    } else {
+        Xform::from_words(ctx.memory.read::<[f32; 6]>(lpxf))
+    };
+    with_mapping(hdc, |m| match mode {
+        MWT_IDENTITY => {
+            m.world = Xform::IDENTITY;
+            true
+        }
+        MWT_LEFTMULTIPLY => {
+            m.world = xf.then(&m.world);
+            true
+        }
+        MWT_RIGHTMULTIPLY => {
+            m.world = m.world.then(&xf);
+            true
+        }
+        MWT_SET => {
+            let ok = m.graphics_mode == GM_ADVANCED && xf.m11 * xf.m22 != xf.m12 * xf.m21;
+            if ok {
+                m.world = xf;
+            }
+            ok
+        }
+        _ => false,
+    })
+    .unwrap_or(false)
+}
+
+// Wine: dlls/gdi32/dc.c ModifyWorldTransform -> NtGdiModifyWorldTransform (modify_world)
+#[win32_derive::dllexport]
+pub fn ModifyWorldTransform(ctx: &mut Context, hdc: HDC, lpxf: u32, mode: u32) -> bool {
+    modify_world(ctx, hdc, lpxf, mode, "ModifyWorldTransform")
+}
+
+// Wine: dlls/gdi32/dc.c SetWorldTransform -> NtGdiModifyWorldTransform(MWT_SET) (modify_world)
+#[win32_derive::dllexport]
+pub fn SetWorldTransform(ctx: &mut Context, hdc: HDC, lpxf: u32) -> bool {
+    modify_world(ctx, hdc, lpxf, MWT_SET, "SetWorldTransform")
+}
+
+#[cfg(test)]
+#[path = "tests_world_transform.rs"]
+mod tests_world_transform;
+
+/// Wine's dlls/gdi32/tests/mapping.c checks: test_world_transform's GM_COMPATIBLE half (the GM_ADVANCED
+/// half: tests_world_transform.rs), test_isotropic_mapping
 /// (test_SetWindowExt/test_SetViewportExt) and the Scale/Offset functions' rules
 /// (dlls/win32u/mapping.c, dlls/gdi32/dc.c). Expected values come from the Wine tests, in terms of
 /// GetDeviceCaps as there.

@@ -1243,7 +1243,7 @@ fn hooks_set_and_unhook() {
                 assert!(UnhookWindowsHookEx(ctx, h), "{id}");
             }
         }
-        // (A hook is never called here, so CallNextHookEx has no next hook: 0.)
+        // (Outside a hook, CallNextHookEx has no next hook: 0.)
         assert_eq!(CallNextHookEx(ctx, 0, 0, 0, 0), 0);
     });
 }
