@@ -110,7 +110,7 @@ fn call_from(ctx: &mut Context, chain: Vec<u32>, mut at: usize, code: i32, w: u3
         if let Some(hook) = installed(h) {
             break hook;
         }
-        at += 1;
+        at = at.saturating_add(1);
     };
     if CALLS.with(|c| c.borrow().len()) >= MAX_DEPTH {
         log::warn!(
@@ -155,7 +155,7 @@ pub(super) fn call_next(ctx: &mut Context, code: i32, w: u32, l: u32) -> u32 {
     else {
         return 0;
     };
-    call_from(ctx, chain, at + 1, code, w, l)
+    call_from(ctx, chain, at.saturating_add(1), code, w, l)
 }
 
 /// The hook this thread is in, for tests that tell hooks with one procedure apart.

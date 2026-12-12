@@ -623,13 +623,14 @@ fn cbt_create_allowed(ctx: &mut Context, hwnd: u32, wide: bool, cs: [u32; 12]) -
         );
     }
     let saved_esp = ctx.cpu.regs.esp;
-    let at = (saved_esp - 0x40) & !0xf;
+    let at = saved_esp.wrapping_sub(0x40) & !0xf;
     for (i, v) in cs.iter().enumerate() {
-        ctx.memory.write::<u32>(at + 4 * i as u32, *v);
+        ctx.memory
+            .write::<u32>(at.wrapping_add(4u32.wrapping_mul(i as u32)), *v);
     }
-    let cbtc = at + 0x30;
+    let cbtc = at.wrapping_add(0x30);
     ctx.memory.write::<u32>(cbtc, at);
-    ctx.memory.write::<u32>(cbtc + 4, 0); // HWND_TOP
+    ctx.memory.write::<u32>(cbtc.wrapping_add(4), 0); // HWND_TOP
     ctx.cpu.regs.esp = at;
     let r = super::hooks::call_hooks(ctx, WH_CBT, HCBT_CREATEWND, hwnd, cbtc);
     ctx.cpu.regs.esp = saved_esp;
