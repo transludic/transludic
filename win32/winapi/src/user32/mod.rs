@@ -49,6 +49,8 @@ mod tests_guest_ptrs;
 #[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
+mod tests_monitorinfo;
+#[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
 mod tests_retro_minor;
@@ -60,6 +62,8 @@ mod tests_strict_gate;
 mod tests_sys_color_brush;
 #[cfg(test)]
 mod tests_thread_quit;
+#[cfg(test)]
+mod tests_tljgaps;
 #[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]

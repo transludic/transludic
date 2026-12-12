@@ -2082,6 +2082,73 @@ pub(crate) fn children(parent: u32) -> Vec<u32> {
     list
 }
 
+const CWP_SKIPINVISIBLE: u32 = 0x1;
+const CWP_SKIPDISABLED: u32 = 0x2;
+const CWP_SKIPTRANSPARENT: u32 = 0x4;
+const WS_EX_TRANSPARENT: u32 = 0x20;
+
+/// The child of `parent` at (x, y), in its client coordinates: NULL for a point outside the
+/// client area or a parent that isn't a window; else the first child in z-order whose rect has
+/// the point and that `flags` doesn't skip, or `parent`. Wine: dlls/win32u/window.c
+/// NtUserChildWindowFromPointEx.
+fn child_window_from_point(parent: u32, x: i32, y: i32, flags: u32) -> u32 {
+    let inside = |r: &RECT| r.left <= x && x < r.right && r.top <= y && y < r.bottom;
+    if !is_window(parent) && parent != super::DESKTOP_HWND {
+        return 0;
+    }
+    if !inside(&super::client_rect_of(HWND::from_raw(parent))) {
+        return 0;
+    }
+    let ws = state().windows.borrow();
+    for h in children(parent) {
+        let Some(w) = ws.windows.get(&h) else {
+            continue;
+        };
+        if !inside(&w.rect) {
+            continue;
+        }
+        // (WS_VISIBLE is the window's shown state: get_window_long.)
+        if flags & CWP_SKIPINVISIBLE != 0 && !w.visible {
+            continue;
+        }
+        if flags & CWP_SKIPDISABLED != 0 && w.style & WS_DISABLED != 0 {
+            continue;
+        }
+        if flags & CWP_SKIPTRANSPARENT != 0 && w.ex_style & WS_EX_TRANSPARENT != 0 {
+            continue;
+        }
+        return h;
+    }
+    parent
+}
+
+/// Wine: dlls/win32u/window.c NtUserChildWindowFromPointEx (POINT by value: x, y).
+#[win32_derive::dllexport]
+pub fn ChildWindowFromPointEx(
+    _ctx: &mut Context,
+    hwndParent: u32,
+    x: i32,
+    y: i32,
+    flags: u32,
+) -> u32 {
+    child_window_from_point(hwndParent, x, y, flags)
+}
+
+/// Wine: dlls/user32/win.c ChildWindowFromPoint: ChildWindowFromPointEx with CWP_ALL.
+#[win32_derive::dllexport]
+pub fn ChildWindowFromPoint(_ctx: &mut Context, hWndParent: u32, x: i32, y: i32) -> u32 {
+    child_window_from_point(hWndParent, x, y, 0)
+}
+
+/// Wine: dlls/win32u/window.c NtUserRealChildWindowFromPoint: ChildWindowFromPointEx with
+/// CWP_SKIPTRANSPARENT | CWP_SKIPINVISIBLE. (Windows also skips group boxes and HTTRANSPARENT
+/// children: Wine's user32/tests/win.c test_child_window_from_point todo_wine rows; Wine
+/// doesn't, nor do we.)
+#[win32_derive::dllexport]
+pub fn RealChildWindowFromPoint(_ctx: &mut Context, hwndParent: u32, x: i32, y: i32) -> u32 {
+    child_window_from_point(hwndParent, x, y, CWP_SKIPTRANSPARENT | CWP_SKIPINVISIBLE)
+}
+
 const GW_HWNDFIRST: u32 = 0;
 const GW_HWNDLAST: u32 = 1;
 const GW_HWNDNEXT: u32 = 2;

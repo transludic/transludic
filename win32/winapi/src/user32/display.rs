@@ -227,27 +227,68 @@ pub fn MonitorFromRect(_ctx: &mut Context, lprc: u32, dwFlags: u32) -> u32 {
     HMONITOR
 }
 
-/// MONITORINFO (40 bytes) or MONITORINFOEXW (+ szDevice[32]), by its cbSize.
-#[win32_derive::dllexport]
-pub fn GetMonitorInfoW(ctx: &mut Context, hMonitor: u32, lpmi: u32) -> bool {
+/// The one monitor's MONITORINFO into `lpmi` (`size` bytes, its cbSize: 40, or MONITORINFOEXA's
+/// 72 or MONITORINFOEXW's 104 with szDevice after the rest, ANSI or UTF-16): rcMonitor, rcWork,
+/// MONITORINFOF_PRIMARY. The whole cbSize is checked writable first, so nothing is written to a
+/// bad pointer. Wine: dlls/win32u/sysparams.c get_monitor_info: another handle is FALSE,
+/// ERROR_INVALID_MONITOR_HANDLE.
+fn monitor_info(ctx: &mut Context, call: &str, hMonitor: u32, lpmi: u32, size: u32) -> bool {
+    const ERROR_INVALID_MONITOR_HANDLE: u32 = 1461;
     if hMonitor != HMONITOR {
+        crate::kernel32::set_last_error(ERROR_INVALID_MONITOR_HANDLE);
         return false;
     }
-    let size = ctx.memory.read::<u32>(lpmi);
     let (w, h) = monitor_rect();
-    for (i, v) in [0, 0, w, h, 0, 0, w, h, 1 /* MONITORINFOF_PRIMARY */]
-        .iter()
-        .enumerate()
-    {
-        ctx.memory.write::<u32>(lpmi + 4 + 4 * i as u32, *v);
+    let mut out: Vec<u8> = Vec::with_capacity(size as usize);
+    out.extend_from_slice(&size.to_le_bytes());
+    for v in [0, 0, w, h, 0, 0, w, h, 1 /* MONITORINFOF_PRIMARY */] {
+        out.extend_from_slice(&v.to_le_bytes());
     }
-    if size >= 40 + 64 {
-        let name: Vec<u16> = "\\\\.\\DISPLAY1\0".encode_utf16().collect();
-        for (i, c) in name.iter().enumerate() {
-            ctx.memory.write::<u16>(lpmi + 40 + 2 * i as u32, *c);
-        }
+    let name = "\\\\.\\DISPLAY1";
+    match size {
+        72 => out.extend_from_slice(name.as_bytes()),
+        104 => out.extend(name.encode_utf16().flat_map(u16::to_le_bytes)),
+        _ => {}
     }
+    // szDevice's rest is NULs.
+    out.resize(size as usize, 0);
+    let Some(dst) = crate::guest::user_bytes_mut(&mut ctx.memory, lpmi, size as usize) else {
+        crate::guest::bad_pointer(call, lpmi);
+        return false;
+    };
+    dst.copy_from_slice(&out);
     true
+}
+
+/// cbSize at `lpmi`, or None (reported) for a bad pointer.
+fn cb_size(ctx: &Context, call: &str, lpmi: u32) -> Option<u32> {
+    let size = crate::guest::user_bytes(&ctx.memory, lpmi, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes);
+    if size.is_none() {
+        crate::guest::bad_pointer(call, lpmi);
+    }
+    size
+}
+
+/// Wine: dlls/win32u/sysparams.c get_monitor_info: cbSize is MONITORINFO's (40) or
+/// MONITORINFOEXW's (104, with szDevice), else FALSE.
+#[win32_derive::dllexport]
+pub fn GetMonitorInfoW(ctx: &mut Context, hMonitor: u32, lpmi: u32) -> bool {
+    match cb_size(ctx, "GetMonitorInfoW", lpmi) {
+        Some(size @ (40 | 104)) => monitor_info(ctx, "GetMonitorInfoW", hMonitor, lpmi, size),
+        _ => false,
+    }
+}
+
+/// Wine: dlls/user32/sysparams.c GetMonitorInfoA: a MONITORINFO (40) as GetMonitorInfoW; a
+/// MONITORINFOEXA (72) with szDevice in ANSI; any other cbSize FALSE.
+#[win32_derive::dllexport]
+pub fn GetMonitorInfoA(ctx: &mut Context, hMonitor: u32, lpmi: u32) -> bool {
+    match cb_size(ctx, "GetMonitorInfoA", lpmi) {
+        Some(size @ (40 | 72)) => monitor_info(ctx, "GetMonitorInfoA", hMonitor, lpmi, size),
+        _ => false,
+    }
 }
 
 /// Calls the MONITORENUMPROC once, for the one monitor.
