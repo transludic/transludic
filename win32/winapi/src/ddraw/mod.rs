@@ -29,11 +29,15 @@ mod tests_display_mode;
 #[cfg(test)]
 mod tests_enum_surfaces;
 #[cfg(test)]
+mod tests_exclusive_mode;
+#[cfg(test)]
 mod tests_focus_window;
 #[cfg(test)]
 mod tests_getdc;
 #[cfg(test)]
 mod tests_getdc_lock;
+#[cfg(test)]
+mod tests_lock_desc_size;
 #[cfg(test)]
 mod tests_raster;
 #[cfg(test)]
