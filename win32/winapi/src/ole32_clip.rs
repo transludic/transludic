@@ -102,7 +102,7 @@ pub struct FormatEtc {
 
 impl FormatEtc {
     fn read(ctx: &Context, p: u32) -> Option<FormatEtc> {
-        let w = |i: u32| rd32(ctx, p.wrapping_add(4 * i));
+        let w = |i: u32| rd32(ctx, p.wrapping_add(i.wrapping_mul(4)));
         Some(FormatEtc {
             cf: w(0)? & 0xffff,
             ptd: w(1)?,
@@ -114,13 +114,9 @@ impl FormatEtc {
 
     fn bytes(&self) -> [u8; 20] {
         let mut b = [0u8; 20];
-        for (i, v) in [self.cf, self.ptd, self.aspect, self.lindex, self.tymed]
-            .iter()
-            .enumerate()
-        {
-            if let Some(d) = b.get_mut(4 * i..4 * i + 4) {
-                d.copy_from_slice(&v.to_le_bytes());
-            }
+        let words = [self.cf, self.ptd, self.aspect, self.lindex, self.tymed];
+        for (d, s) in b.iter_mut().zip(words.iter().flat_map(|v| v.to_le_bytes())) {
+            *d = s;
         }
         b
     }
@@ -314,7 +310,9 @@ fn set_clipboard_formats(ctx: &mut Context, data: u32) -> u32 {
         Err(hr) => return hr,
     };
     let count = fmts.len() as u32;
-    let needed = PRIV_HEADER + PRIV_ENTRY * (count + 2);
+    let needed = PRIV_ENTRY
+        .saturating_mul(count.saturating_add(2))
+        .saturating_add(PRIV_HEADER);
     let mut priv_data = Vec::with_capacity(needed as usize);
     for v in [0, needed, 1, count, 0, 0] {
         priv_data.extend_from_slice(&u32::to_le_bytes(v));
@@ -563,7 +561,12 @@ fn priv_entry(ctx: &mut Context, cf: u32) -> Option<FormatEtc> {
     let count = rd32(ctx, p.wrapping_add(12)).unwrap_or(0);
     let fits = size.saturating_sub(PRIV_HEADER) / PRIV_ENTRY;
     let found = (0..count.min(fits))
-        .filter_map(|i| FormatEtc::read(ctx, p.wrapping_add(PRIV_HEADER + PRIV_ENTRY * i)))
+        .filter_map(|i| {
+            FormatEtc::read(
+                ctx,
+                p.wrapping_add(PRIV_ENTRY.wrapping_mul(i).wrapping_add(PRIV_HEADER)),
+            )
+        })
         .find(|f| f.cf == cf);
     kernel32::GlobalUnlock(ctx, h);
     found
