@@ -117,7 +117,7 @@ pub fn serve_owed(ctx: &mut Context) {
             wait_refresh(ctx);
         }
     } else {
-        OWED.set(Some((esp, calls + 1)));
+        OWED.set(Some((esp, calls.saturating_add(1))));
         runtime::interrupt::request_after_return();
     }
 }
@@ -132,7 +132,7 @@ fn wait_refresh(ctx: &mut Context) {
                 // A refresh came since the last frame: show this one at it, no wait.
                 SEEN.set(Some(count));
             } else {
-                let deadline = start + MAX_WAIT_NS;
+                let deadline = start.saturating_add(MAX_WAIT_NS);
                 let next = wait(ctx, deadline, |now| {
                     let c = host::refresh_count().unwrap_or(count);
                     (c != count || now >= deadline).then_some(c)
@@ -143,7 +143,7 @@ fn wait_refresh(ctx: &mut Context) {
             }
         }
         None => {
-            let due = DUE_NS.get() + interval_ns();
+            let due = DUE_NS.get().saturating_add(interval_ns());
             if start >= due {
                 DUE_NS.set(start);
             } else {
@@ -154,7 +154,10 @@ fn wait_refresh(ctx: &mut Context) {
     }
     let waited = host::host().time_ns().saturating_sub(start);
     stats::count(Stat::Waits);
-    stats::add(Stat::WaitUs, (waited / 1000) as u32);
+    stats::add(
+        Stat::WaitUs,
+        waited.checked_div(1000).unwrap_or_default() as u32,
+    );
     WAITING.set(false);
 }
 
