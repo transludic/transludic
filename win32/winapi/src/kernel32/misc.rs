@@ -343,15 +343,57 @@ pub fn VirtualAlloc(
         kernel32::set_last_error(87);
         return 0;
     }
+    // One base protection, no write-copy (virtual.c test_VirtualAlloc_protection, 3773-3774):
+    // ERROR_INVALID_PARAMETER. A commit inside a mapped view (not VirtualAlloc's memory) may ask
+    // for write-copy (virtual.c 4371-4378). Wine: dlls/ntdll/unix/virtual.c
+    // allocate_virtual_memory (a new reservation refuses VPROT_WRITECOPY) and set_protection (a
+    // commit refuses it only in a valloc view).
+    let commit_in_view = lpAddress.addr != 0
+        && _flAllocationType & super::vprot::MEM_RESERVE == 0
+        && super::vprot::query(lpAddress.addr).is_none()
+        && kernel32::mappings().find(lpAddress.addr).is_some();
+    let valid = if commit_in_view {
+        super::vprot::valid_mapped_protection(flProtect)
+    } else {
+        super::vprot::valid_protection(flProtect)
+    };
+    if !valid {
+        kernel32::set_last_error(87);
+        return 0;
+    }
     let addr = if lpAddress.addr != 0 {
-        virtual_alloc_at(
+        let inside = kernel32::mappings().find(lpAddress.addr).is_some();
+        // A commit inside a reservation must stay inside it (vprot::commit), checked before
+        // anything is allocated.
+        if inside && _flAllocationType & super::vprot::MEM_COMMIT != 0 {
+            if let Err(e) = super::vprot::commit(lpAddress.addr, dwSize, flProtect) {
+                kernel32::set_last_error(e);
+                return 0;
+            }
+        }
+        let addr = virtual_alloc_at(
             &mut ctx.memory,
             &mut kernel32::mappings(),
             lpAddress.addr,
             dwSize,
-        )
+        );
+        if !inside && addr != 0 {
+            // A new reservation from the 64 KiB boundary through the last page asked for.
+            let end = u64::from(lpAddress.addr)
+                .saturating_add(u64::from(dwSize.max(1)))
+                .saturating_add(0xfff)
+                & !0xfff;
+            let size = u32::try_from(end.saturating_sub(u64::from(addr))).unwrap_or(u32::MAX);
+            super::vprot::reserved(addr, size, _flAllocationType, flProtect);
+        }
+        addr
     } else {
-        virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize)
+        let addr = virtual_alloc(&mut ctx.memory, &mut kernel32::mappings(), dwSize);
+        if addr != 0 {
+            // The allocation is its pages; the rest of the 64 KiB unit isn't part of it.
+            super::vprot::reserved(addr, dwSize, _flAllocationType, flProtect);
+        }
+        addr
     };
     // Executable memory: code made at run time, which the interpreter may run.
     let (at, len) = protected_range(lpAddress.addr, dwSize, addr);
@@ -468,6 +510,9 @@ pub(crate) fn reserve_aligned(
     addr
 }
 
+// Wine: dlls/kernelbase/memory.c VirtualFree (NtFreeVirtualMemory: MEM_DECOMMIT keeps the
+// pages reserved, MEM_RELEASE frees the whole region, any other type is
+// STATUS_INVALID_PARAMETER: ERROR_INVALID_PARAMETER with nothing freed).
 #[win32_derive::dllexport]
 pub fn VirtualFree(
     _ctx: &mut Context,
@@ -475,12 +520,26 @@ pub fn VirtualFree(
     _dwSize: u32,
     dwFreeType: u32, /* VIRTUAL_FREE_TYPE */
 ) -> bool {
+    const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
-    if dwFreeType & MEM_RELEASE == 0 {
-        return true; // MEM_DECOMMIT: memory stays committed
+    if dwFreeType == MEM_DECOMMIT {
+        // The memory stays usable here; VirtualQuery reports the pages reserved.
+        if let Err(e) = super::vprot::decommit(lpAddress.addr, _dwSize) {
+            kernel32::set_last_error(e);
+            return false;
+        }
+        return true;
+    }
+    if dwFreeType != MEM_RELEASE {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
     }
     // MEM_RELEASE frees a whole allocation, given its base address.
-    kernel32::mappings().remove(lpAddress.addr, "VirtualAlloc")
+    let released = kernel32::mappings().remove(lpAddress.addr, "VirtualAlloc");
+    if released {
+        super::vprot::released(lpAddress.addr);
+    }
+    released
 }
 
 #[cfg(test)]

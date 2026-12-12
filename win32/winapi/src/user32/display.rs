@@ -53,6 +53,13 @@ pub fn mode_supported(mode: (u32, u32, u32)) -> bool {
 /// them, as Wine's DirectDraw device window is resized before the program sees the message.
 pub fn set_mode(mode: Option<(u32, u32, u32)>) -> bool {
     let before = display_mode();
+    // The mode restored: the host canvas follows the window's client area again at its next
+    // sizing (Window::mode_canvas).
+    if mode.is_none() {
+        if let Some(w) = crate::user32::state().window.borrow().as_ref() {
+            w.borrow_mut().mode_canvas = false;
+        }
+    }
     *MODE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
