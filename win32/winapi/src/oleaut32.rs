@@ -199,7 +199,8 @@ pub fn ordinal12(
 // keeps the old data; memmove unless str is the string itself; terminated)
 #[win32_derive::dllexport]
 pub fn ordinal5(ctx: &mut Context, pbstr: u32, psz: u32, len: u32) -> u32 {
-    if len >= u32::MAX.wrapping_sub(6) / 2 {
+    // (UINT_MAX - sizeof(WCHAR) - sizeof(DWORD)) / sizeof(WCHAR)
+    if len >= 0x7fff_fffc {
         return 0;
     }
     let Some(old) = crate::guest::user_bytes(&ctx.memory, pbstr, 4)
