@@ -9,6 +9,8 @@ mod fon;
 pub mod font;
 mod text;
 pub use dc::*;
+#[cfg(test)]
+mod tests_dc_state;
 pub use text::*;
 mod extra;
 pub use extra::*;

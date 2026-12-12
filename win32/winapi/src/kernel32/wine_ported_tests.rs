@@ -1193,10 +1193,7 @@ fn output_debug_string() {
 /// A fresh directory of the test's own (in the host's temporary directory), made the current
 /// one: relative Windows names resolve in it.
 fn own_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("winapi-k32cov-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_current_dir(&dir).unwrap();
-    dir
+    super::test_tmpdir::fresh_dir(&format!("winapi-k32cov-{tag}"))
 }
 
 // ---- file.c test_CopyFileW (911-952)

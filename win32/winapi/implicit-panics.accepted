@@ -3210,7 +3210,7 @@ user32/rect.rs::OffsetRect::arith::rect.top+=dy 1
 user32/resource.rs::LoadStringA::arith::cchBufferMaxasusize-1 1
 user32/resource.rs::LoadStringA::slice::text[..n] 1
 user32/resource.rs::LoadStringW::arith::bytes.as_ptr()asusize-ctx.memory.as_ptr()asusize 1
-user32/resource.rs::LoadStringW::arith::bytes.len()/2 1
+user32/resource.rs::LoadStringW::arith::bytes.len()/2 2 # halving a byte count by the constant 2 cannot overflow or divide by zero
 user32/resource.rs::LoadStringW::arith::cchBufferMaxasusize-1 1
 user32/resource.rs::LoadStringW::arith::n*2 1
 user32/resource.rs::find_string::arith::(uID>>4)+1 1
