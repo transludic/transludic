@@ -44,6 +44,8 @@ mod texenv;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod texfloat_tests;
 pub(crate) mod unpack;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod zsread_tests;
 pub use compat::*;
 pub use front::*;
 pub use imm::*;

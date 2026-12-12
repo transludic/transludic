@@ -346,9 +346,66 @@ pub fn glPixelTransferf(_ctx: &mut Context, pname: u32, param: f32) {
     if TRANSFER.get(i).is_some_and(|&(_, init)| v != init) {
         crate::faked::faked!(
             "opengl32",
-            "glPixelTransfer: scale, bias and maps kept for glGet, not applied to pixel transfers (index shift/offset and the I_TO_RGBA maps apply only to colour-index textures)"
+            "glPixelTransfer: colour scale, bias and maps kept for glGet, not applied to pixel transfers (index shift/offset and the I_TO_RGBA maps apply only to colour-index textures; depth scale/bias and stencil shift/offset and the S_TO_S map apply only to depth/stencil glReadPixels)"
         );
     }
+}
+
+/// The pixel transfer glReadPixels of depth applies (GL 1.1 spec 4.3.2): d * GL_DEPTH_SCALE +
+/// GL_DEPTH_BIAS, clamped to [0, 1]; None when they are 1 and 0, which changes nothing. Mesa:
+/// main/pixeltransfer.c _mesa_scale_and_bias_depth.
+pub fn depth_scale_bias() -> Option<(f32, f32)> {
+    with(|l| {
+        let get = |pname: u32| {
+            TRANSFER
+                .iter()
+                .position(|&(n, _)| n == pname)
+                .and_then(|i| l.transfer.get(i))
+                .copied()
+        };
+        let (scale, bias) = (get(0x0d1e)?, get(0x0d1f)?);
+        (scale != 1. || bias != 0.).then_some((scale, bias))
+    })
+}
+
+/// Stencil indices read back (GL 1.1 spec 4.3.2) through the index arithmetic and, with
+/// GL_MAP_STENCIL, GL_PIXEL_MAP_S_TO_S (the index ANDed with the map's size - 1), kept to
+/// 8 bits as Mesa keeps them: main/pixeltransfer.c _mesa_apply_stencil_transfer_ops.
+pub fn stencil_transfer(s: &mut [u8]) {
+    with(|l| {
+        let get = |pname: u32| {
+            TRANSFER
+                .iter()
+                .position(|&(n, _)| n == pname)
+                .and_then(|i| l.transfer.get(i))
+                .copied()
+                .unwrap_or(0.)
+        };
+        // Both integers (glPixelTransfer rounds them).
+        let (map, shift, offset) = (get(0x0d11) != 0., get(0x0d12) as i32, get(0x0d13) as i32);
+        let s_to_s = l
+            .pixel_maps
+            .get(GL_PIXEL_MAP_S_TO_S.wrapping_sub(GL_PIXEL_MAP_I_TO_I) as usize)
+            .map_or(&[][..], |v| v.as_slice());
+        for v in s.iter_mut() {
+            let x = u32::from(*v);
+            let x = match shift {
+                n if n > 0 => x.checked_shl(n.unsigned_abs()).unwrap_or(0),
+                n if n < 0 => x.checked_shr(n.unsigned_abs()).unwrap_or(0),
+                _ => x,
+            }
+            .wrapping_add(offset as u32);
+            let mut b = x as u8;
+            if map {
+                let mask = (s_to_s.len() as u32).wrapping_sub(1);
+                b = s_to_s
+                    .get((u32::from(b) & mask) as usize)
+                    .copied()
+                    .unwrap_or(0.) as u8;
+            }
+            *v = b;
+        }
+    })
 }
 
 /// glPixelZoom (GL 1.1 spec 3.6.4): the factors glDrawPixels and glCopyPixels scale their

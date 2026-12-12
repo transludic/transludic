@@ -40,6 +40,7 @@ pub(crate) mod pipe;
 mod process;
 mod resource;
 mod seh;
+mod share;
 mod state;
 mod strings;
 mod sync;
@@ -114,6 +115,8 @@ mod tests_push25;
 mod tests_retro;
 #[cfg(test)]
 mod tests_retro2;
+#[cfg(test)]
+mod tests_share;
 #[cfg(test)]
 mod tests_sweep;
 #[cfg(test)]
