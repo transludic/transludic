@@ -29,7 +29,10 @@ fn write_past_the_largest_file_fails_without_allocating() {
     assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
     assert!(mem_write_at(&mut data, (1 << 32) + 4, &[1, 2]).is_err());
     assert!(mem_write_at(&mut data, 1 << 62, &[1]).is_err());
-    assert_eq!(data, [0; 16], "unchanged: nothing written at a wrapped offset");
+    assert_eq!(
+        data, [0; 16],
+        "unchanged: nothing written at a wrapped offset"
+    );
 }
 
 #[test]

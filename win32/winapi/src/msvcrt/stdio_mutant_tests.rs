@@ -294,10 +294,10 @@ fn lowio_error_paths() {
 
         set_errno(&mut ctx, 22);
         let r = _chsize(&mut ctx, 99, 0);
-        wine(&format!(
-            "_chsize(99) errno preset={r} errno={}",
-            errno(&mut ctx)
-        ));
+        // Microsoft's answer (issue 1191), not Wine's -1/errno 22: msvcrt.dll 6.00 and msvcr71
+        // 7.10 run natively give -1 with EBADF whatever errno was
+        // (probes/msvcrt_stdio_ms.native.txt "_chsize(99) errno preset=-1 errno=9").
+        assert_eq!((r, errno(&mut ctx)), (-1, 9), "_chsize(99) errno preset");
 
         set_errno0(&mut ctx);
         let (from, to) = (put(&mut ctx, A, b"m3.txt"), put(&mut ctx, B, b"m4.txt"));

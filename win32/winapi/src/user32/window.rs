@@ -68,11 +68,7 @@ impl Window {
         if self.pixels.is_none() {
             return;
         }
-        // A DirectDraw primary is the screen (exclusive full screen): the window's GDI pixels
-        // (a background erased white, an empty GetDC/ReleaseDC) would flash over its frames.
-        // StarCraft: Storm's GetDC/ReleaseDC and paints showed white frames between the game's;
-        // in the browser the Dark Engine's (d3d6) black ones between its GL frames.
-        if self.ddraw_primary {
+        if self.gdi_hidden() {
             return;
         }
         if crate::d3d6::lock_trace() {
@@ -83,6 +79,29 @@ impl Window {
             );
         }
         self.show_pixels(ctx);
+    }
+
+    /// Whether the window's GDI pixels stay off the screen.
+    /// - A DirectDraw primary is the screen (exclusive full screen): the window's GDI pixels (a
+    ///   background erased white, an empty GetDC/ReleaseDC) would flash over its frames.
+    ///   StarCraft: Storm's GetDC/ReleaseDC and paints showed white frames between the game's;
+    ///   in the browser the Dark Engine's (d3d6) black ones between its GL frames.
+    /// - A live Direct3D 9 device presents to this window or one of its children (its root is
+    ///   this window): its frames cover the host window's client area, as Wine's client
+    ///   surfaces cover the window's GDI surface (dlls/win32u/window.c, the GL/Vulkan drawable
+    ///   over it), so what GDI draws there isn't shown over them. Released, GDI shows again.
+    /// (In the browser, the page decides: once it has swapped the window's canvas for the GL
+    /// one, it doesn't draw GDI frames on it; issue 1143, web/host.ts render.)
+    pub fn gdi_hidden(&self) -> bool {
+        if self.ddraw_primary {
+            return true;
+        }
+        let host = self.hwnd.to_raw();
+        state()
+            .devices_3d
+            .borrow()
+            .values()
+            .any(|&w| w == 0 || super::wnd::root_window(w) == host)
     }
 
     /// Show the window's pixels: GDI's, or a frame rendered elsewhere (present_rgba_bottom_up,
@@ -113,6 +132,21 @@ pub fn create_host_window(title: &str, width: u32, height: u32) -> HWND {
         state().create_host_window(hwnd, title, 0, 0, width, height);
     }
     hwnd
+}
+
+/// Live Direct3D device `device` presents to `window` (0: the host window), or (None) was
+/// released (see Window::gdi_hidden). Each device keeps its own entry: releasing one (a caps
+/// probe) leaves the others' windows as they are.
+pub fn set_device_window(device: u32, window: Option<u32>) {
+    let mut devices = state().devices_3d.borrow_mut();
+    match window {
+        Some(w) => {
+            devices.insert(device, w);
+        }
+        None => {
+            devices.remove(&device);
+        }
+    }
 }
 
 /// A DirectDraw primary surface shows on the host window (see Window::flush).
@@ -220,7 +254,10 @@ pub(crate) fn dump_frame<'a>(
         super::script::EXIT_AFTER_FRAMES.load(Ordering::Relaxed),
         n.saturating_add(1),
     ) {
-        log::info!("THESEUS_EXIT_AFTER_FRAMES: {} frames presented, exiting", n.saturating_add(1));
+        log::info!(
+            "THESEUS_EXIT_AFTER_FRAMES: {} frames presented, exiting",
+            n.saturating_add(1)
+        );
         std::process::exit(0);
     }
     crate::interp::cold_report();
@@ -397,9 +434,10 @@ pub fn CreateWindowExA(
     let Ok(menu) = super::menu::host_create_menu(_dwStyle, _hMenu) else {
         return HWND::null();
     };
-    let name = ctx.memory.read_str(lpWindowName.addr);
+    // (An unreadable or NULL title is empty: issue 1022.)
+    let name = super::guestmem::str_a(&ctx.memory, lpWindowName.addr).unwrap_or_default();
     let hwnd = state().create_window(CreateWindowArgs {
-        name: name.into(),
+        name,
         x: X,
         y: Y,
         width: nWidth.value(),
@@ -445,9 +483,9 @@ pub fn CreateWindowExW(
     let Ok(menu) = super::menu::host_create_menu(_dwStyle, _hMenu) else {
         return HWND::null();
     };
-    let name = ctx.memory.read_wstr(lpWindowName.addr);
+    let name = super::guestmem::str_w(&ctx.memory, lpWindowName.addr).unwrap_or_default();
     let hwnd = state().create_window(CreateWindowArgs {
-        name: name.to_string_lossy(),
+        name,
         x: X,
         y: Y,
         width: nWidth.value(),
@@ -457,15 +495,62 @@ pub fn CreateWindowExW(
     hwnd
 }
 
+/// Wine: dlls/win32u/window.c NtUserShowWindow (show_window: visibility, then the minimized or
+/// maximized state, min_max_for_show).
 #[win32_derive::dllexport]
 pub fn ShowWindow(
     _ctx: &mut Context,
     hWnd: HWND,
     _nCmdShow: u32, /* SHOW_WINDOW_CMD */
 ) -> bool {
+    const WS_MINIMIZE: u32 = 0x2000_0000;
+    const WS_MAXIMIZE: u32 = 0x0100_0000;
+    // The window's state before (None: not a table window), and its GA_PARENT: a child's
+    // parent, else none (the desktop).
+    let before = super::wnd::with_window(hWnd, |w| {
+        let parent = if w.style & 0x4000_0000 != 0 {
+            w.parent
+        } else {
+            0
+        };
+        (w.visible, w.style, parent)
+    });
     let was_visible = super::set_visible(hWnd, _nCmdShow);
+    super::wnd::min_max_for_show(hWnd, _nCmdShow);
     if _nCmdShow != 0 {
         super::take_host_window(_ctx, hWnd.to_raw());
+    }
+    // Wine: dlls/win32u/window.c show_window. SW_HIDE: once hidden, the active window has
+    // another activated (activate_other_window) and the focus goes back to the parent.
+    let mut activated_host = false;
+    if let Some((visible, style, parent)) = before {
+        let min_max = style & (WS_MINIMIZE | WS_MAXIMIZE) != 0;
+        if _nCmdShow == 0 {
+            if visible {
+                super::activate::leaving(_ctx, hWnd.to_raw());
+                if super::wnd::focus_window() == hWnd.to_raw() {
+                    let parent = if parent == DESKTOP_HWND { 0 } else { parent };
+                    super::wnd::SetFocus(_ctx, HWND::from_raw(parent));
+                }
+            }
+        } else {
+            // Nothing to do (`goto done`): SW_SHOW of a shown window; SW_SHOWNORMAL, SW_RESTORE
+            // or SW_SHOWDEFAULT of a shown one neither minimized nor maximized; SW_SHOWMAXIMIZED
+            // of a shown maximized one; an unknown command. SW_SHOWNOACTIVATE (4), SW_MINIMIZE
+            // (6), SW_SHOWMINNOACTIVE (7), SW_SHOWNA (8) and SW_FORCEMINIMIZE (11) don't
+            // activate; the rest activate a top-level window (set_window_pos).
+            let done = match _nCmdShow {
+                5 => visible,
+                1 | 9 | 10 => visible && !min_max,
+                3 => visible && style & WS_MAXIMIZE != 0,
+                4 | 6 | 7 | 8 | 11 => true,
+                2 => false,
+                _ => true,
+            };
+            if !done {
+                activated_host = super::activate::activate_shown(_ctx, hWnd.to_raw(), true);
+            }
+        }
     }
     let is_host = state()
         .window
@@ -475,13 +560,18 @@ pub fn ShowWindow(
     if !is_host {
         return was_visible;
     }
-    // The window comes up focused; games often wait for activation before
-    // running their main loop.
     use super::message::{WM, post_message};
-    post_message(hWnd, WM::SHOWWINDOW as u32, 1, 0);
-    post_message(hWnd, WM::ACTIVATEAPP as u32, 1, 0);
-    post_message(hWnd, WM::ACTIVATE as u32, 1, 0); // WA_ACTIVE
-    post_message(hWnd, WM::SETFOCUS as u32, 0, 0);
+    if _nCmdShow != 0 {
+        post_message(hWnd, WM::SHOWWINDOW as u32, 1, 0);
+    }
+    // The legacy host window (no table window) comes up focused each time; a table window's
+    // activation by this call gets them posted in place of the sent ones (activate_shown's
+    // quiet activation). Games often wait for activation before running their main loop.
+    if (before.is_none() && _nCmdShow != 0) || activated_host {
+        post_message(hWnd, WM::ACTIVATEAPP as u32, 1, 0);
+        post_message(hWnd, WM::ACTIVATE as u32, 1, 0); // WA_ACTIVE
+        post_message(hWnd, WM::SETFOCUS as u32, 0, 0);
+    }
     true
 }
 
@@ -759,6 +849,13 @@ pub fn DefWindowProcW(
         // WM_ERASEBKGND: Wine: dlls/win32u/defwnd.c default_window_proc fills the clip box with
         // the class background brush, TRUE if there is one.
         Err(0x14) => return erase_background(_ctx, _hWnd) as u32,
+        // WM_WINDOWPOSCHANGED: WM_MOVE and WM_SIZE (Wine: dlls/win32u/defwnd.c
+        // handle_window_pos_changed). WM_WINDOWPOSCHANGING and WM_DISPLAYCHANGE: nothing.
+        Err(0x47) => {
+            super::fullscreen::window_pos_changed(_ctx, _hWnd.to_raw(), _lParam);
+            return 0;
+        }
+        Err(0x46 | 0x7e) => return 0,
         // Predefined controls' messages (WM_SETREDRAW, the edit control's EM_*: Unreal's log
         // window appends to one): the controls are empty here.
         Err(0x0b | 0xb0..=0xda) => return 0,
@@ -1021,9 +1118,15 @@ pub fn GetDC(ctx: &mut Context, hWnd: HWND) -> HDC {
         // No host window yet: a reference DC (nothing is shown).
         crate::faked::faked!(
             "user32",
-            "GetDC of a window before the host window: a memory DC"
+            "GetDC of a window before the host window: a display DC (the screen's area), not the window's"
         );
-        return gdi32::CreateCompatibleDC(ctx, HDC::null());
+        // (A display DC as GetDC(NULL)'s, so its visible area (GetClipBox) is the screen, not
+        // the 1x1 placeholder bitmap.)
+        let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+        if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
+            dc.display = true;
+        }
+        return hdc;
     };
     let mut window = window.borrow_mut();
 
@@ -1132,10 +1235,19 @@ pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
     HWND::from_raw(DESKTOP_HWND)
 }
 
+/// Wine: dlls/win32u/window.c get_client_rect (client_rect_of's rectangle).
 #[win32_derive::dllexport]
 pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
+    let rect = client_rect_of(hWnd);
+    lpRect.write(&mut ctx.memory, rect).is_some()
+}
+
+/// GetClientRect's rectangle: the desktop's; another window's own size; the host window's
+/// (its guest size, or the host's, which follows a DirectDraw display-mode change); 640x480
+/// before there is one. Window DCs' visible area (gdi32 GetClipBox) uses it too.
+pub(crate) fn client_rect_of(hWnd: HWND) -> RECT {
     let host = state().window.borrow().as_ref().map(|w| w.borrow().hwnd);
-    let rect = if hWnd.to_raw() == DESKTOP_HWND {
+    if hWnd.to_raw() == DESKTOP_HWND {
         desktop_rect()
     } else if let Some(r) = super::get_rect(hWnd).filter(|_| host != Some(hWnd)) {
         // Another window of the program: its own size (no frame here: the client area is the
@@ -1165,12 +1277,47 @@ pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
                 bottom: 480,
             },
         }
-    };
-    lpRect.write(&mut ctx.memory, rect).is_some()
+    }
 }
 
 #[win32_derive::dllexport]
 pub fn SetWindowPos(
+    ctx: &mut Context,
+    hWnd: HWND,
+    hWndInsertAfter: u32,
+    X: i32,
+    Y: i32,
+    cx: i32,
+    cy: i32,
+    uFlags: u32,
+) -> bool {
+    // Wine: dlls/win32u/window.c set_window_pos: SWP_SHOWWINDOW shows the window at its new
+    // rect, so all of it, newly exposed area included, is painted (the review of issue 1025:
+    // shown first, a hidden 0x0 window sized and shown in one call was never painted).
+    // SWP_NOACTIVATE shows without activating.
+    const SWP_NOACTIVATE: u32 = 0x10;
+    const SWP_SHOWWINDOW: u32 = 0x40;
+    if !set_window_pos(ctx, hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags) {
+        return false;
+    }
+    const SWP_HIDEWINDOW: u32 = 0x80;
+    if uFlags & SWP_SHOWWINDOW != 0 {
+        let cmd = if uFlags & SWP_NOACTIVATE != 0 { 8 } else { 5 }; // SW_SHOWNA, SW_SHOW
+        super::set_visible(hWnd, cmd);
+        super::take_host_window(ctx, hWnd.to_raw());
+    }
+    // Wine: dlls/win32u/window.c set_window_pos: without SWP_NOACTIVATE (or SWP_HIDEWINDOW), a
+    // top-level window that isn't minimized is made the foreground one (a child's
+    // WM_CHILDACTIVATE isn't sent).
+    if uFlags & (SWP_NOACTIVATE | SWP_HIDEWINDOW) == 0 {
+        super::activate::activate_shown(ctx, hWnd.to_raw(), false);
+    }
+    true
+}
+
+/// SetWindowPos but for SWP_SHOWWINDOW.
+#[allow(clippy::too_many_arguments)]
+fn set_window_pos(
     ctx: &mut Context,
     hWnd: HWND,
     _hWndInsertAfter: u32,
@@ -1191,6 +1338,29 @@ pub fn SetWindowPos(
         crate::kernel32::set_last_error(1400);
         return false;
     }
+    // Wine: dlls/win32u/window.c set_window_pos: SWP_HIDEWINDOW clears WS_VISIBLE, at the old
+    // rect (what it covered is exposed), with or without a move or size (issue 1025: it was
+    // ignored). SWP_SHOWWINDOW: SetWindowPos, once the rect is the new one.
+    const SWP_NOZORDER: u32 = 0x4;
+    const SWP_SHOWWINDOW: u32 = 0x40;
+    const SWP_HIDEWINDOW: u32 = 0x80;
+    const WS_EX_TOPMOST: u32 = 0x8;
+    if uFlags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) == SWP_HIDEWINDOW {
+        super::set_visible(hWnd, 0); // SW_HIDE
+    }
+    // HWND_TOPMOST (-1) and HWND_NOTOPMOST (-2) set and clear WS_EX_TOPMOST (Wine:
+    // dlls/win32u/window.c set_window_pos -> the server's z-order update keeps the bit); the
+    // order itself isn't kept.
+    if uFlags & SWP_NOZORDER == 0 {
+        match _hWndInsertAfter {
+            0xffff_ffff => super::wnd::update_ex_style(hWnd.to_raw(), WS_EX_TOPMOST, 0),
+            0xffff_fffe => super::wnd::update_ex_style(hWnd.to_raw(), 0, WS_EX_TOPMOST),
+            _ => {}
+        }
+    }
+    if uFlags & SWP_NOZORDER == 0 && _hWndInsertAfter != 0 {
+        crate::faked::faked!("user32", "SetWindowPos: the z-order isn't kept");
+    }
     if uFlags & (SWP_NOSIZE | SWP_NOMOVE) == SWP_NOSIZE | SWP_NOMOVE {
         return true;
     }
@@ -1202,7 +1372,10 @@ pub fn SetWindowPos(
             (X, Y)
         };
         let (w, h) = if uFlags & SWP_NOSIZE != 0 {
-            (old.right - old.left, old.bottom - old.top)
+            (
+                old.right.wrapping_sub(old.left),
+                old.bottom.wrapping_sub(old.top),
+            )
         } else {
             (cx, cy)
         };
@@ -1509,5 +1682,12 @@ pub fn MsgWaitForMultipleObjects(
     if let Some(r) = signalled(ctx) {
         return r;
     }
+    // (Wine waits up to dwMilliseconds for input or a handle and returns WAIT_TIMEOUT; here
+    // input is reported after at most 1 ms, so a caller pacing frames by the timeout spins.
+    // Issue 1032: unlogged.)
+    crate::faked::faked!(
+        "user32",
+        "MsgWaitForMultipleObjects: input reported after 1 ms instead of waiting out the timeout"
+    );
     nCount // WAIT_OBJECT_0 + nCount: input is available
 }

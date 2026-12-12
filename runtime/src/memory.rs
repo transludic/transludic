@@ -336,12 +336,13 @@ impl<'a> Memory<'a> {
         unsafe { std::ptr::write_unaligned(self.base().add(addr as usize) as *mut T, val) }
     }
 
-    /// Read the bytes of a NUL-terminated string, without the terminator.
+    /// Read the bytes of a NUL-terminated string, without the terminator. A string that runs
+    /// to the end of guest memory without one ends there (on Windows the read would fault
+    /// past the last page; the host mustn't panic: issue 1130).
     pub fn read_cstr(&self, addr: u32) -> &[u8] {
         self.check_access(addr);
-        let buf = &self.bytes[fold(addr) as usize..];
-        let nul = buf.iter().position(|&c| c == 0).unwrap();
-        &buf[..nul]
+        let buf = self.bytes.get(fold(addr) as usize..).unwrap_or(&[]);
+        buf.split(|&c| c == 0).next().unwrap_or(&[])
     }
 
     /// Read a NUL-terminated string as text, for paths, names and logging.

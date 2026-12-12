@@ -332,8 +332,15 @@ const WGL_EXTENSIONS: &str = "WGL_ARB_extensions_string WGL_EXT_extensions_strin
     WGL_EXT_swap_control";
 
 /// wglMakeCurrent (opengl32): the core front is current with its context.
+/// Made current after the GL 1.x front had the shared GLES context, the front's pending draws
+/// go first and this context's state is set again (render.rs `lend`, state.rs `retake`; issue
+/// 1327). SDL calls this directly too, but SDL_GL_MakeCurrent of a GL 1.x context reclaims
+/// nothing (issue 1362), so there only the first switch to the core is covered.
 pub fn make_current(hglrc: u32) {
     let core = hglrc == HGLRC_CORE && CORE.with_borrow(|c| c.is_some());
+    if core && !ACTIVE.get() && crate::opengl32::lend_to_core() {
+        with(|c, r| c.retake(r));
+    }
     ACTIVE.set(core);
 }
 
@@ -371,22 +378,34 @@ pub fn wglCreateContextAttribsARB(ctx: &mut Context, hdc: u32, share: u32, attri
 /// first, as SDL's WGL code does to find the extensions, is reused). Compatibility-profile
 /// requests get the core profile too. `hdc` is None for SDL's (its window has no Win32 DC).
 pub fn create_context(ctx: &mut Context, hdc: Option<u32>, major: u32, minor: u32) -> u32 {
-    let legacy = crate::opengl32::create_context(ctx, hdc);
-    if major < 3 || legacy == 0 {
-        return legacy;
-    }
+    // (Refused before the legacy context is made, so a refusal leaves nothing counted.)
     if (major, minor) > (4, 6) {
         log::warn!("OpenGL {major}.{minor}: only 4.6 is offered");
         return 0;
     }
-    crate::opengl32::GL.with_borrow(|g| {
-        let g = g.as_ref().unwrap();
+    let legacy = crate::opengl32::create_context(ctx, hdc);
+    if major < 3 || legacy == 0 {
+        return legacy;
+    }
+    let made = crate::opengl32::GL.with_borrow(|g| {
+        let Some(g) = g.as_ref() else {
+            return false;
+        };
         CORE.with_borrow_mut(|c| {
             if c.is_none() {
                 *c = Some(Core::new(&g.r));
             }
-        })
+        });
+        true
     });
+    if !made {
+        // The compatibility front made the context (gl::wanted): it has no core profile.
+        crate::faked::faked!(
+            "opengl32",
+            "a 3.0-4.6 context requested with the compat front: the compat context is returned"
+        );
+        return legacy;
+    }
     HGLRC_CORE
 }
 
@@ -541,11 +560,14 @@ pub mod shared {
     }
 
     pub fn clear_stencil(s: i32) {
-        with(|_, r| unsafe { r.gl.clear_stencil(s) });
+        with(|c, r| {
+            c.clear_stencil = s;
+            unsafe { r.gl.clear_stencil(s) }
+        });
     }
 
     /// Capabilities GLES has (the rest are kept for glIsEnabled only).
-    const GLES_CAPS: [u32; 10] = [
+    pub(crate) const GLES_CAPS: [u32; 10] = [
         0x0be2, 0x0b44, 0x0b71, 0x0bd0, 0x8037, 0x809e, 0x80a0, 0x0c11, 0x0b90, 0x8c89,
     ];
 
@@ -621,7 +643,10 @@ pub mod shared {
     }
 
     pub fn polygon_offset(f: f32, u: f32) {
-        with(|_, r| unsafe { r.gl.polygon_offset(f, u) });
+        with(|c, r| {
+            c.polygon_offset = [f, u];
+            unsafe { r.gl.polygon_offset(f, u) }
+        });
     }
 
     pub fn depth_range(n: f64, f: f64) {
@@ -629,19 +654,49 @@ pub mod shared {
     }
 
     pub fn stencil_func(f: u32, re: i32, m: u32) {
-        with(|_, r| unsafe { r.gl.stencil_func_separate(0x408, f, re, m) });
+        stencil_func_separate(0x408, f, re, m);
     }
 
     pub fn stencil_op(a: u32, b: u32, d: u32) {
-        with(|_, r| unsafe { r.gl.stencil_op_separate(0x408, a, b, d) });
+        stencil_op_separate(0x408, a, b, d);
     }
 
     pub fn stencil_mask(m: u32) {
-        with(|_, r| unsafe { r.gl.stencil_mask_separate(0x408, m) });
+        stencil_mask_separate(0x408, m);
+    }
+
+    pub fn stencil_func_separate(face: u32, f: u32, re: i32, m: u32) {
+        with(|c, r| {
+            for st in c.stencil_faces(face) {
+                (st.func, st.reference, st.value_mask) = (f, re, m);
+            }
+            unsafe { r.gl.stencil_func_separate(face, f, re, m) }
+        });
+    }
+
+    pub fn stencil_op_separate(face: u32, a: u32, b: u32, d: u32) {
+        with(|c, r| {
+            for st in c.stencil_faces(face) {
+                st.ops = [a, b, d];
+            }
+            unsafe { r.gl.stencil_op_separate(face, a, b, d) }
+        });
+    }
+
+    pub fn stencil_mask_separate(face: u32, m: u32) {
+        with(|c, r| {
+            for st in c.stencil_faces(face) {
+                st.write_mask = m;
+            }
+            unsafe { r.gl.stencil_mask_separate(face, m) }
+        });
     }
 
     pub fn line_width(w: f32) {
-        with(|_, r| unsafe { r.gl.line_width(w) });
+        with(|c, r| {
+            c.line_width = w;
+            unsafe { r.gl.line_width(w) }
+        });
     }
 
     pub fn viewport(x: i32, y: i32, w: i32, h: i32) {
@@ -928,9 +983,22 @@ pub mod shared {
                 while unit < gcd {
                     let units = per.min(gcd - unit);
                     let (rows, to) = (units * su, units * du);
-                    let at = pixels + ((unit * su) as usize * stride) as u32;
+                    let at = u64::from(pixels).saturating_add(
+                        (unit as u64)
+                            .saturating_mul(su as u64)
+                            .saturating_mul(stride as u64),
+                    );
                     let len = (rows as usize - 1) * stride + w as usize * bpp;
-                    let strip = &ctx.memory[at..at + len as u32];
+                    // Rows past guest memory, or past 4 GB (Windows: an access violation in
+                    // the driver): nothing more uploaded, reported (issue 0860).
+                    let strip = u32::try_from(at)
+                        .ok()
+                        .and_then(|at| crate::guest::user_bytes(&ctx.memory, at, len));
+                    let Some(strip) = strip else {
+                        // (The strip's address: the first row not in guest memory.)
+                        let at = u32::try_from(at).unwrap_or(u32::MAX);
+                        return crate::guest::bad_pointer("glTexImage2D", at);
+                    };
                     let Some(data) = c.unpack_from(strip, w, rows, 1, format, ty, ifmt) else {
                         return warn_once(format!(
                             "texture upload at {pixels:#x}: {w}x{h} failed at row {}",
@@ -1012,9 +1080,23 @@ pub mod shared {
                                 .then(|| c.unpack_from(&buf[..len], w, rows, 1, format, ty, ifmt))
                                 .flatten(),
                             None => {
-                                let at = pixels + (y0 as usize * stride) as u32;
-                                let strip = &ctx.memory[at..at + len as u32];
-                                c.unpack_from(strip, w, rows, 1, format, ty, ifmt)
+                                let at = u64::from(pixels)
+                                    .saturating_add((y0 as u64).saturating_mul(stride as u64));
+                                // (Issue 0860: rows past guest memory or 4 GB are reported,
+                                // not read.)
+                                match u32::try_from(at)
+                                    .ok()
+                                    .and_then(|at| crate::guest::user_bytes(&ctx.memory, at, len))
+                                {
+                                    Some(strip) => {
+                                        c.unpack_from(strip, w, rows, 1, format, ty, ifmt)
+                                    }
+                                    // Reported once, at the strip's address.
+                                    None => {
+                                        let at = u32::try_from(at).unwrap_or(u32::MAX);
+                                        return crate::guest::bad_pointer("glTexSubImage2D", at);
+                                    }
+                                }
                             }
                         };
                         let Some(data) = data else {
@@ -3044,24 +3126,31 @@ pub fn glBlendFuncSeparate(_ctx: &mut Context, s: u32, d: u32, sa: u32, da: u32)
     shared::blend_func_separate(s, d, sa, da);
 }
 
+// Mesa: src/mesa/main/blend.c _mesa_BlendColor (the colour is context state)
 #[win32_derive::dllexport]
 pub fn glBlendColor(_ctx: &mut Context, r_: f32, g: f32, b: f32, a: f32) {
-    with(|_, r| unsafe { r.gl.blend_color(r_, g, b, a) });
+    with(|c, r| {
+        c.blend_color = [r_, g, b, a];
+        unsafe { r.gl.blend_color(r_, g, b, a) }
+    });
 }
 
+// Mesa: src/mesa/main/stencil.c _mesa_StencilFuncSeparate (per-face context state)
 #[win32_derive::dllexport]
 pub fn glStencilFuncSeparate(_ctx: &mut Context, face: u32, f: u32, re: i32, m: u32) {
-    with(|_, r| unsafe { r.gl.stencil_func_separate(face, f, re, m) });
+    shared::stencil_func_separate(face, f, re, m);
 }
 
+// Mesa: src/mesa/main/stencil.c _mesa_StencilOpSeparate (per-face context state)
 #[win32_derive::dllexport]
 pub fn glStencilOpSeparate(_ctx: &mut Context, face: u32, a: u32, b: u32, d: u32) {
-    with(|_, r| unsafe { r.gl.stencil_op_separate(face, a, b, d) });
+    shared::stencil_op_separate(face, a, b, d);
 }
 
+// Mesa: src/mesa/main/stencil.c _mesa_StencilMaskSeparate (per-face context state)
 #[win32_derive::dllexport]
 pub fn glStencilMaskSeparate(_ctx: &mut Context, face: u32, m: u32) {
-    with(|_, r| unsafe { r.gl.stencil_mask_separate(face, m) });
+    shared::stencil_mask_separate(face, m);
 }
 
 #[win32_derive::dllexport]

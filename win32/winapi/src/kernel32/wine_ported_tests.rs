@@ -2017,7 +2017,8 @@ fn lstrcmp_a() {
 /// GetTempFileNameA made; a handle without GENERIC_WRITE fails WriteFile with
 /// ERROR_ACCESS_DENIED (issue 0612: CREATE_NEW and OPEN_ALWAYS open the host file writable for
 /// GENERIC_READ). Rows 22, 23 and 26 (TRUNCATE_EXISTING without GENERIC_WRITE) are todo_wine
-/// in Wine 12: left out. SetFileTime's access checks are todo_wine too.
+/// in Wine 12 but are Windows' results (ERROR_INVALID_PARAMETER): kept, Microsoft wins.
+/// SetFileTime's access checks are todo_wine too.
 #[test]
 fn create_file_access_and_write() {
     in_own_process(
@@ -2064,8 +2065,11 @@ fn create_file_access_and_write() {
                 (4, R, 0, false),
                 (4, W, 0, false),
                 (4, R | W, 0, false),
+                (5, 0, 87, false),
+                (5, R, 87, false),
                 (5, W, 0, false),
                 (5, R | W, 0, false),
+                (5, 2, 87, false), // FILE_WRITE_DATA
             ];
             for (i, &(disp, access, error, clean_up)) in td.iter().enumerate() {
                 set_last_error(0xdeadbeef);

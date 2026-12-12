@@ -40,7 +40,19 @@ mod edge_tests;
 #[cfg(test)]
 mod edge_tests_review;
 #[cfg(test)]
+mod tests_batch_a;
+#[cfg(test)]
 mod tests_create_caps;
+#[cfg(test)]
+mod tests_detach_implicit;
+#[cfg(test)]
+mod tests_device3_states;
+#[cfg(test)]
+mod tests_device_target;
+#[cfg(test)]
+mod tests_display_mode;
+#[cfg(test)]
+mod tests_faked_stubs;
 #[cfg(test)]
 mod tests_flip_chain;
 #[cfg(test)]
@@ -48,11 +60,11 @@ mod tests_flip_review;
 #[cfg(test)]
 mod tests_flip_rotate;
 #[cfg(test)]
-mod tests_faked_stubs;
-#[cfg(test)]
-mod tests_viewports;
+mod tests_focus_window;
 #[cfg(test)]
 mod tests_texture_load;
+#[cfg(test)]
+mod tests_viewports;
 
 pub use d3d::*;
 pub use ddraw::*;
@@ -73,9 +85,16 @@ pub const DD_OK: u32 = 0;
 pub const DDERR_GENERIC: u32 = 0x8000_4005;
 pub const DDERR_INVALIDPARAMS: u32 = 0x8007_0057;
 pub const DDERR_UNSUPPORTED: u32 = 0x8000_4001;
-pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
+pub const DDERR_OUTOFMEMORY: u32 = 0x8007_000e;
 pub const CLASS_E_NOAGGREGATION: u32 = 0x8004_0110;
+pub const DDERR_NOTFOUND: u32 = 0x8876_00ff;
 pub const DDERR_INVALIDOBJECT: u32 = 0x8876_0082;
+
+/// MAKE_DDHRESULT(774) (Wine: include/d3d.h).
+pub const D3DERR_VIEWPORTHASNODEVICE: u32 = 0x8876_0306;
+
+/// D3DVERTEXBUFFERDESC dwCaps: the buffer was optimized (Wine: include/d3dtypes.h).
+pub const D3DVBCAPS_OPTIMIZED: u32 = 0x8000_0000;
 pub const DDERR_NOTLOCKED: u32 = 0x8876_0248;
 /// MAKE_DDHRESULT(585) (Wine: include/ddraw.h).
 pub const DDERR_CANTCREATEDC: u32 = 0x8876_0249;
@@ -264,6 +283,9 @@ pub struct Viewport {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Vb {
     pub refs: u32,
+    /// The creation description's dwCaps (D3DVBCAPS_*), plus D3DVBCAPS_OPTIMIZED once
+    /// Optimize ran: what GetVertexBufferDesc reports (Wine: buffer->Caps).
+    pub caps: u32,
     pub fvf: u32,
     pub count: u32,
     pub stride: u32,
@@ -278,6 +300,10 @@ pub struct State {
     pub ddraw4: u32,
     pub d3d3: u32,
     pub device: u32,
+    /// The surface interface the device renders to, holding a reference on it (Wine:
+    /// d3d_device's rt_iface, AddRef'd by d3d_device_init and SetRenderTarget, released when
+    /// replaced or with the device); 0 for none.
+    pub device_target: u32,
     pub refs: HashMap<u32, u32>,
     pub surfaces: HashMap<u32, Surf>,
     /// IDirect3DTexture2 and IDirectDrawGammaControl interface pointers, to their surface.
@@ -290,10 +316,23 @@ pub struct State {
     pub clippers: HashMap<u32, u32>,
     /// IDirect3DMaterial3 pointers (their handles too), to their D3DMATERIAL (20 dwords).
     pub materials: HashMap<u32, [u32; 20]>,
+    /// IDirect3DDevice3's D3DLIGHTSTATE_MATERIAL (a material handle, 0 for none).
+    pub light_material: u32,
     /// IDirect3DLight pointers, to their D3DLIGHT2 (20 dwords; kept only).
     pub lights: HashMap<u32, [u32; 20]>,
     /// The display mode (width, height, bits per pixel), once set.
     pub mode: Option<(u32, u32, u32)>,
+    /// The window of DDSCL_EXCLUSIVE, while the object is in exclusive mode (Wine:
+    /// ddraw->dest_window with DDSCL_EXCLUSIVE in cooperative_level): its procedure is ddraw's
+    /// (crate::ddraw::focus_window).
+    pub exclusive_window: Option<u32>,
+    /// A SetCooperativeLevel is running (Wine: DDRAW_SCL_RECURSIVE): one the program makes from
+    /// a message it sends (WM_ACTIVATEAPP) returns DD_OK doing nothing.
+    pub scl_recursive: bool,
+    /// The exclusive window lost activation (Wine: DDRAW_DEVICE_STATE_LOST): only then does its
+    /// WM_ACTIVATEAPP(TRUE) set the mode again (activate_app). An exclusive SetCooperativeLevel
+    /// or the activation clears it.
+    pub device_lost: bool,
     /// The primary surface and the back buffer of its flipping chain.
     pub primary: u32,
     /// The palette attached to the primary surface (SetPalette): an 8-bit mode's screen
@@ -622,7 +661,7 @@ pub fn to_argb(format: u32, v: u32) -> u32 {
 /// The d3d9 device state, initialized once a surface the GPU draws into exists (DirectDraw
 /// creates its render targets before any Direct3D device): Direct3D's defaults, sized to the
 /// display mode, and the GL backend.
-fn ensure_device(ctx: &Context, width: u32, height: u32) {
+pub(crate) fn ensure_device(ctx: &Context, width: u32, height: u32) {
     let mut st6 = lock();
     if st6.device_ready {
         return;
@@ -700,6 +739,40 @@ fn new_surface_as(
     this
 }
 
+/// A surface whose pixels the GPU holds for another DirectDraw's surface (d3dim's bridge onto
+/// crate::ddraw): a d3d9 object and its Surf, as `new_surface` makes, but with no
+/// IDirectDrawSurface4 of its own (the program never sees it; its key is a heap word, which
+/// d3d9::free releases with it). `caps` decides where its pixels live (surface_usage).
+pub(crate) fn new_mirror(ctx: &mut Context, caps: u32, w: u32, h: u32, format: u32) -> u32 {
+    let this = heap_alloc(ctx, 4);
+    let usage = surface_usage(caps, format);
+    let kind = if caps & DDSCAPS_TEXTURE != 0 {
+        Kind::Texture
+    } else {
+        Kind::Surface
+    };
+    put_object(this, kind, d3d9::surface(w, h, format, usage, 0, 0));
+    lock().surfaces.insert(
+        this,
+        Surf {
+            refs: 1,
+            caps,
+            width: w,
+            height: h,
+            format,
+            obj: this,
+            tex: if kind == Kind::Texture { this } else { 0 },
+            ..Default::default()
+        },
+    );
+    this
+}
+
+/// Free a `new_mirror` surface.
+pub(crate) fn free_mirror(ctx: &mut Context, this: u32) {
+    free_surface(ctx, this);
+}
+
 /// CreateSurface from a DDSURFACEDESC2 (or DDSURFACEDESC: the fields used are at the same
 /// offsets, the caps too). Returns the surface or an error.
 pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
@@ -752,7 +825,13 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
         if host::env_var("THESEUS_D3D6_GDI_OVER").is_none_or(|v| v == "0") {
             crate::user32::set_ddraw_primary();
         }
-        caps |= DDSCAPS_VISIBLE | DDSCAPS_FRONTBUFFER;
+        // Wine: dlls/ddraw/ddraw.c ddraw_surface_create: DDSCAPS_FRONTBUFFER only on a flipping
+        // chain's front (DDSCAPS_FLIP); a lone primary has none (surface.c: "DDSCAPS_FRONTBUFFER
+        // is not actually set if there aren't any backbuffers").
+        caps |= DDSCAPS_VISIBLE;
+        if caps & DDSCAPS_FLIP != 0 {
+            caps |= DDSCAPS_FRONTBUFFER;
+        }
         let primary = new_surface(ctx, caps, caps2, w, h, format);
         lock().primary = primary;
         if caps & DDSCAPS_FLIP != 0 {
@@ -873,8 +952,7 @@ fn check_flip_caps(flags: u32, caps: u32, caps2: u32, back_count: u32) -> Result
         });
     }
     if caps & DDSCAPS_PRIMARYSURFACE != 0
-        && (caps & DDSCAPS_TEXTURE != 0
-            || caps & DDSCAPS_COMPLEX != 0 && caps & DDSCAPS_FLIP == 0)
+        && (caps & DDSCAPS_TEXTURE != 0 || caps & DDSCAPS_COMPLEX != 0 && caps & DDSCAPS_FLIP == 0)
     {
         return Err(DDERR_INVALIDCAPS);
     }
@@ -899,8 +977,7 @@ fn check_flip_caps(flags: u32, caps: u32, caps2: u32, back_count: u32) -> Result
         return Err(DDERR_INVALIDPARAMS);
     }
     if managed
-        && (caps & DDSCAPS_TEXTURE == 0
-            || caps & (DDSCAPS_VIDEOMEMORY | DDSCAPS_SYSTEMMEMORY) != 0)
+        && (caps & DDSCAPS_TEXTURE == 0 || caps & (DDSCAPS_VIDEOMEMORY | DDSCAPS_SYSTEMMEMORY) != 0)
     {
         return Err(DDERR_INVALIDCAPS);
     }
@@ -928,7 +1005,11 @@ fn make_flip_chain(ctx: &mut Context, front: u32, count: u32) {
         & !(DDSCAPS_VISIBLE | DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER);
     let mut prev = front;
     for i in 0..count {
-        let caps = if i == 0 { base | DDSCAPS_BACKBUFFER } else { base };
+        let caps = if i == 0 {
+            base | DDSCAPS_BACKBUFFER
+        } else {
+            base
+        };
         let back = new_surface_as(ctx, caps, f.caps2, f.width, f.height, f.format, usage);
         let mut st = lock();
         if let Some(b) = st.surfaces.get_mut(&back) {
@@ -1053,6 +1134,23 @@ fn root_of(st: &State, this: u32) -> u32 {
     }
 }
 
+/// The device's render target becomes `target` (a surface interface; 0 for none): a reference
+/// on the new one, then the old one's released (Wine: dlls/ddraw/device.c
+/// d3d_device_set_render_target, IUnknown_AddRef(rt_iface) then IUnknown_Release(old)).
+pub(crate) fn set_device_target(ctx: &mut Context, target: u32) {
+    let old = lock().device_target;
+    if old == target {
+        return;
+    }
+    if target != 0 {
+        surface_addref(target);
+    }
+    lock().device_target = target;
+    if old != 0 {
+        surface_release(ctx, old);
+    }
+}
+
 pub fn surface_addref(this: u32) -> u32 {
     let mut st = lock();
     let root = root_of(&st, this);
@@ -1082,7 +1180,7 @@ pub fn surface_release(ctx: &mut Context, this: u32) -> u32 {
 
 /// Free a surface with what it made (a chain's back buffer, a texture's levels); attached
 /// surfaces it doesn't own lose the reference the attachment held.
-fn free_surface(ctx: &mut Context, this: u32) {
+pub(crate) fn free_surface(ctx: &mut Context, this: u32) {
     let Some(s) = lock().surfaces.remove(&this) else {
         return;
     };
@@ -1240,7 +1338,7 @@ fn is_gl(obj: u32) -> bool {
 /// The guest copy of a surface's pixels, current: read back from GL if GL drew since (also
 /// for a write-only lock: Unlock uploads the whole surface, which must keep what GL drew).
 /// Returns (data, pitch).
-fn guest_pixels(ctx: &mut Context, this: u32) -> Option<(u32, u32)> {
+pub(crate) fn guest_pixels(ctx: &mut Context, this: u32) -> Option<(u32, u32)> {
     let s = surf(this)?;
     let (data, o) = d3d9::object_data(ctx, s.obj)?;
     if s.gl_newer && is_gl(s.obj) {
@@ -1267,7 +1365,7 @@ fn guest_pixels(ctx: &mut Context, this: u32) -> Option<(u32, u32)> {
 }
 
 /// The guest copy was written: GL takes it at the surface's next use.
-fn mark_written(this: u32) {
+pub(crate) fn mark_written(this: u32) {
     shadow_stale(this);
     let obj = surf(this).map_or(this, |s| s.obj);
     if let Some(o) = d3d9::lock().objects.get_mut(&obj) {
@@ -1277,7 +1375,7 @@ fn mark_written(this: u32) {
 }
 
 /// GL drew into the surface whose object is `obj`.
-fn mark_gl(obj: u32) {
+pub(crate) fn mark_gl(obj: u32) {
     let mut st = lock();
     for s in st.surfaces.values_mut() {
         if s.obj == obj {
@@ -1675,11 +1773,7 @@ fn screen_objects() -> Vec<u32> {
             chain.push(b);
         }
     }
-    chain
-        .into_iter()
-        .filter_map(surf)
-        .map(|s| s.obj)
-        .collect()
+    chain.into_iter().filter_map(surf).map(|s| s.obj).collect()
 }
 
 // provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_set_palette (LGPL-2.1-or-later)
@@ -1826,8 +1920,14 @@ pub fn blt(
     };
     let sbpp = d3d9::format_block(s.format).1;
     let dbpp = d3d9::format_block(d.format).1;
-    let (sw, sh) = (sr[2].saturating_sub(sr[0]).max(0), sr[3].saturating_sub(sr[1]).max(0));
-    let (dw, dh) = (dr[2].saturating_sub(dr[0]).max(0), dr[3].saturating_sub(dr[1]).max(0));
+    let (sw, sh) = (
+        sr[2].saturating_sub(sr[0]).max(0),
+        sr[3].saturating_sub(sr[1]).max(0),
+    );
+    let (dw, dh) = (
+        dr[2].saturating_sub(dr[0]).max(0),
+        dr[3].saturating_sub(dr[1]).max(0),
+    );
     if sw == 0 || sh == 0 {
         return DD_OK;
     }
@@ -1856,20 +1956,32 @@ pub fn blt(
     let (x0, x1) = span(dr[0], dw, d.width);
     for y in y0..y1 {
         let dy = i64::from(dr[1]).saturating_add(y);
-        let sy = i64::from(sr[1])
-            .saturating_add(y.saturating_mul(i64::from(sh)).checked_div(i64::from(dh)).unwrap_or(0));
+        let sy = i64::from(sr[1]).saturating_add(
+            y.saturating_mul(i64::from(sh))
+                .checked_div(i64::from(dh))
+                .unwrap_or(0),
+        );
         if sy < 0 || sy >= i64::from(s.height) {
             continue;
         }
         for x in x0..x1 {
             let dx = i64::from(dr[0]).saturating_add(x);
-            let sx = i64::from(sr[0])
-                .saturating_add(x.saturating_mul(i64::from(sw)).checked_div(i64::from(dw)).unwrap_or(0));
+            let sx = i64::from(sr[0]).saturating_add(
+                x.saturating_mul(i64::from(sw))
+                    .checked_div(i64::from(dw))
+                    .unwrap_or(0),
+            );
             if sx < 0 || sx >= i64::from(s.width) {
                 continue;
             }
             let row = (sy as u32).wrapping_mul(spitch);
-            let v = read(ctx, sdata.wrapping_add(row).wrapping_add((sx as u32).wrapping_mul(sbpp)), sbpp);
+            let v = read(
+                ctx,
+                sdata
+                    .wrapping_add(row)
+                    .wrapping_add((sx as u32).wrapping_mul(sbpp)),
+                sbpp,
+            );
             if let Some([lo, hi]) = key
                 && v >= lo
                 && v <= hi

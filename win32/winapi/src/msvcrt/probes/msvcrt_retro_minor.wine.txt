@@ -1,0 +1,18 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B070000: builtin
+clock after 300ms>=250=1
+raise(SIGFPE) sig=8 code=8c
+_controlfp(0, RC|PC|IC)=8001f then=8001f (initial 9001f)
+_controlfp(0, ~0)=80000 then=80000
+_wctime after fgetc same=1
+undname ?f@C@@G3AEXXZ=[thunk]:private: virtual void __thiscall C::f`adjustor{4}' (void)
+undname ?f@C@@H3AEXXZ=[thunk]:private: virtual void __thiscall C::f`adjustor{4}' (void)
+undname ?f@C@@O3AEXXZ=[thunk]:protected: virtual void __thiscall C::f`adjustor{4}' (void)
+undname ?f@C@@W3AEXXZ=[thunk]:public: virtual void __thiscall C::f`adjustor{4}' (void)
+undname ?f@C@@EAEXXZ=private: virtual void __thiscall C::f(void)
+strtol("12", 1)=0 errno=22 end=untouched
+strtol("12", 37)=0 errno=22 end=untouched
+strtol("12", -1)=0 errno=22 end=untouched
+strtol("z", 36)=35 errno=0 end=moved
+strtol(NULL) next
+strtol(NULL)=0 errno=22 end=untouched

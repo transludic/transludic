@@ -158,18 +158,48 @@ pub fn __setusermatherr(_ctx: &mut Context, handler: u32) {
 
 /// The initial control word, as msvcrt reports it: every exception masked (_EM_DENORMAL too),
 /// round to nearest, and for 32-bit code the x87's 53-bit precision (_PC_53).
+// Wine: dlls/msvcrt/math.c _controlfp (_control87(new, mask & ~_EM_DENORMAL): _controlfp never
+// changes _EM_DENORMAL). A word of 0 is a value like any other (issue 0919): Microsoft's msvcrt
+// 6.00 and msvcr71 7.10 give _controlfp(0, ~0) = 0x80000 and 0x80000 after it
+// (tools/wineprobe/msvcrt_retro_minor).
+//
+// Only the bits the FPU has are kept (issue 1317). In 32-bit code Microsoft's msvcrt 6.00 and
+// msvcr71 7.10 return the word asked for, undefined bits included, but keep only the x87's:
+// _MCW_EM, _MCW_IC, _MCW_RC and _MCW_PC, with _PC_24 for the invalid 0x30000, and no _MCW_DN
+// (_controlfp(~0, ~0) = 0xffffffff, then 0xe031f: tools/wineprobe/msvcrt_iob_controlfp). Wine
+// returns the kept word and its msvcrt.dll keeps _MCW_DN too; Microsoft's behaviour is followed.
+// In 64-bit code (no Microsoft runtime to probe), Wine's _setfp_sse: only _MCW_EM, _MCW_RC and
+// _MCW_DN change, and the kept word is returned (_controlfp(_PC_24, _MCW_PC) = 0x8001f).
 #[win32_derive::dllexport(cdecl)]
 pub fn _controlfp(ctx: &mut Context, new: u32, mask: u32) -> u32 {
+    const EM_DENORMAL: u32 = 0x80000;
+    const MCW_EM: u32 = 0x8001f;
+    const MCW_IC: u32 = 0x40000;
+    const MCW_RC: u32 = 0x300;
+    const MCW_PC: u32 = 0x30000;
+    const PC_24: u32 = 0x20000;
+    const MCW_DN: u32 = 0x300_0000;
+    let long_mode = ctx.cpu.long_mode();
     let mut st = state();
-    if st.control_word == 0 {
-        st.control_word = if ctx.cpu.long_mode() {
-            0x8001f
-        } else {
-            0x9001f
-        };
+    let word = st
+        .control_word
+        .unwrap_or(if long_mode { 0x8001f } else { 0x9001f });
+    let mut mask = mask & !EM_DENORMAL;
+    if long_mode {
+        mask &= MCW_EM | MCW_RC | MCW_DN;
     }
-    st.control_word = (st.control_word & !mask) | (new & mask);
-    st.control_word
+    let asked = (word & !mask) | (new & mask);
+    let kept = if long_mode {
+        asked
+    } else {
+        let pc = match asked & MCW_PC {
+            MCW_PC => PC_24,
+            pc => pc,
+        };
+        (asked & (MCW_EM | MCW_IC | MCW_RC)) | pc
+    };
+    st.control_word = Some(kept);
+    asked
 }
 
 // Wine: dlls/msvcrt/math.c _clearfp (the x87 status word's exception flags, plus SSE's, before
@@ -544,7 +574,7 @@ pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
         f => {
             state().signals.insert(sig, SIG_DFL);
             if sig == SIGFPE {
-                call_cdecl(ctx, f, &[sig as u32, 0x8d]); // _FPE_EXPLICITGEN
+                call_cdecl(ctx, f, &[sig as u32, 0x8c]); // _FPE_EXPLICITGEN (issue 0916)
             } else {
                 call_cdecl(ctx, f, &[sig as u32]);
             }
@@ -612,6 +642,11 @@ pub fn _beginthread(ctx: &mut Context, start: u32, _stack_size: u32, arg: u32) -
         ctx.cpu.regs.eax = 0;
     });
     drop(lock);
+    // Wine: a failed CreateThread is -1 with msvcrt_set_errno (issue 1078).
+    if handle.is_null() {
+        super::set_oserr(ctx, kernel32::last_error());
+        return u32::MAX;
+    }
     handle.to_raw()
 }
 
@@ -766,6 +801,30 @@ pub fn system(ctx: &mut Context, cmd: u32) -> i32 {
     -1
 }
 
+/// _spawnvp: run a program found on PATH with an argument vector. No process can be started
+/// here (kernel32's CreateProcess runs none), so every call fails as a missing program does:
+/// -1 with ENOENT (Microsoft's msvcrt 6.00 and msvcr71 7.10, natively: "_spawnvp(missing)=-1
+/// errno=2", also for mode 99; tools/wineprobe/msvcrt_file_misc. Wine checks the mode first:
+/// EINVAL for 99).
+// Wine: dlls/msvcrt/process.c _spawnvp (_spawnvpe with no environment: msvcrt_search_executable,
+// then msvcrt_spawn's CreateProcess).
+#[win32_derive::dllexport(cdecl)]
+pub fn _spawnvp(ctx: &mut Context, _mode: i32, name: u32, _argv: u32) -> i32 {
+    let name = if name == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(name)
+    };
+    log::warn!("_spawnvp({name:?}): no other programs");
+    crate::faked::faked!(
+        kind: "differs",
+        "msvcrt",
+        "_spawnvp: no process creation: -1 with ENOENT, as for a missing program"
+    );
+    super::set_errno(ctx, super::ENOENT);
+    -1
+}
+
 /// _beginthreadex: CreateThread with the program's start routine (already __stdcall
 /// unsigned (void *), so it needs no trampoline here); 0 and EINVAL for no routine.
 // Wine: dlls/msvcrt/thread.c _beginthreadex (MSVCRT_CHECK_PMT(start_address), then CreateThread
@@ -785,7 +844,7 @@ pub fn _beginthreadex(
         super::set_errno(ctx, EINVAL);
         return 0;
     }
-    kernel32::CreateThread(
+    let h = kernel32::CreateThread(
         ctx,
         crate::Ptr::new(security),
         stack_size,
@@ -793,8 +852,11 @@ pub fn _beginthreadex(
         crate::Ptr::new(arg),
         flags,
         crate::Ptr::new(id),
-    )
-    .to_raw()
+    );
+    if h.is_null() {
+        super::set_oserr(ctx, kernel32::last_error());
+    }
+    h.to_raw()
 }
 
 /// _endthreadex: end the calling thread with `code`.

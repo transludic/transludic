@@ -861,11 +861,7 @@ impl<'a> Demangler<'a> {
         let ni = self.named(name);
         let qn = self.demangle_name_scope_chain(ni)?;
         let vsn = self.variable(Some(qn), None);
-        if self.consume(b'8') {
-            Some(vsn)
-        } else {
-            None
-        }
+        if self.consume(b'8') { Some(vsn) } else { None }
     }
 
     // provenance: other-Apache-2.0-WITH-LLVM-exception llvm/lib/Demangle/MicrosoftDemangle.cpp demangleRttiBaseClassDescriptorNode
@@ -1377,8 +1373,10 @@ impl<'a> Demangler<'a> {
             b'D' => FC_PRIVATE | FC_STATIC | FC_FAR,
             b'E' => FC_PRIVATE | FC_VIRTUAL,
             b'F' => FC_PRIVATE | FC_VIRTUAL | FC_FAR,
-            b'G' => FC_PRIVATE | FC_STATIC_THIS_ADJUST,
-            b'H' => FC_PRIVATE | FC_STATIC_THIS_ADJUST | FC_FAR,
+            // Private adjustor thunks are virtual too (issue 0911: Microsoft's msvcrt 6.00 and
+            // msvcr71 7.10 print "[thunk]:private: virtual"; LLVM leaves FC_VIRTUAL out).
+            b'G' => FC_PRIVATE | FC_VIRTUAL | FC_STATIC_THIS_ADJUST,
+            b'H' => FC_PRIVATE | FC_VIRTUAL | FC_STATIC_THIS_ADJUST | FC_FAR,
             b'I' => FC_PROTECTED,
             b'J' => FC_PROTECTED | FC_FAR,
             b'K' => FC_PROTECTED | FC_STATIC,

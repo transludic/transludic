@@ -420,6 +420,7 @@ fn is_window_unicode() {
             extra: vec![],
             rect: crate::RECT::default(),
             visible: false,
+            style_hidden: false,
         };
         {
             let mut ws = state().windows.borrow_mut();

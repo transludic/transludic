@@ -127,7 +127,10 @@ fn flip_moves_user_memory_with_the_pixels() {
             wr(ctx, DESC + 12, 16);
             wr(ctx, DESC + 16, USER_PITCH);
             wr(ctx, DESC + 36, USER);
-            assert_eq!(IDirectDrawSurface7::SetSurfaceDesc(ctx, b7, DESC, 0), DD::OK);
+            assert_eq!(
+                IDirectDrawSurface7::SetSurfaceDesc(ctx, b7, DESC, 0),
+                DD::OK
+            );
             IDirectDrawSurface7::Release(ctx, b7);
             assert!(owners_agree(a) && owners_agree(b));
             // A flip around the ring, then one with an override.
@@ -197,7 +200,10 @@ fn overlay_color_key_flags_as_wine() {
 #[test]
 fn clipped_blt_clips_before_checking_as_wine() {
     in_own_process(
-        concat!(module_path!(), "::clipped_blt_clips_before_checking_as_wine"),
+        concat!(
+            module_path!(),
+            "::clipped_blt_clips_before_checking_as_wine"
+        ),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
@@ -242,7 +248,10 @@ fn clipped_blt_clips_before_checking_as_wine() {
 #[test]
 fn leaving_exclusive_restores_the_mode_as_wine() {
     in_own_process(
-        concat!(module_path!(), "::leaving_exclusive_restores_the_mode_as_wine"),
+        concat!(
+            module_path!(),
+            "::leaving_exclusive_restores_the_mode_as_wine"
+        ),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
@@ -283,7 +292,8 @@ fn offscreen_unlock_uploads_nothing() {
             let ctx = &mut ctx;
             let dd = new_ddraw(ctx, 8);
             let s = offscreen(ctx, dd);
-            let before = crate::ddraw::ddraw::TEXTURE_UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+            let before =
+                crate::ddraw::ddraw::TEXTURE_UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
             clear(ctx, DESC, 108);
             wr(ctx, DESC, 108);
             assert_eq!(IDirectDrawSurface::Lock(ctx, s, 0, DESC, 1, 0), DD::OK);
@@ -300,39 +310,45 @@ fn offscreen_unlock_uploads_nothing() {
 /// primary's interfaces the program asked for.
 #[test]
 fn palette_change_presents_once() {
-    in_own_process(concat!(module_path!(), "::palette_change_presents_once"), || {
-        let mut ctx = setup();
-        let ctx = &mut ctx;
-        let dd = new_ddraw(ctx, 0x10 | 0x1);
-        assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 8), DD::OK);
-        clear(ctx, DESC, 108);
-        wr(ctx, DESC, 108);
-        wr(ctx, DESC + 4, 0x1); // DDSD_CAPS
-        wr(ctx, DESC + 104, 0x200); // PRIMARYSURFACE
-        assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
-        let primary = rd(ctx, OUT);
-        clear(ctx, ENTRIES, 1024);
-        assert_eq!(
-            IDirectDraw::CreatePalette(ctx, dd, 0x4 | 0x40, ENTRIES, OUT, 0), // 8BIT | ALLOW256
-            DD::OK
-        );
-        let pal = rd(ctx, OUT);
-        assert_eq!(IDirectDrawSurface::SetPalette(ctx, primary, pal), DD::OK);
-        for iid in ["IID_IDirectDrawSurface2", "IID_IDirectDrawSurface7"] {
-            guid(ctx, IID, iid);
+    in_own_process(
+        concat!(module_path!(), "::palette_change_presents_once"),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_ddraw(ctx, 0x10 | 0x1);
+            assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 8), DD::OK);
+            clear(ctx, DESC, 108);
+            wr(ctx, DESC, 108);
+            wr(ctx, DESC + 4, 0x1); // DDSD_CAPS
+            wr(ctx, DESC + 104, 0x200); // PRIMARYSURFACE
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            let primary = rd(ctx, OUT);
+            clear(ctx, ENTRIES, 1024);
             assert_eq!(
-                IDirectDrawSurface::QueryInterface(ctx, primary, IID, OUT),
+                IDirectDraw::CreatePalette(ctx, dd, 0x4 | 0x40, ENTRIES, OUT, 0), // 8BIT | ALLOW256
                 DD::OK
             );
-        }
-        let before = crate::ddraw::ddraw::PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
-        wr(ctx, ENTRIES, 0x00ff_0000);
-        assert_eq!(
-            IDirectDrawPalette::SetEntries(ctx, pal, 0, 0, 1, ENTRIES),
-            DD::OK
-        );
-        assert_eq!(crate::ddraw::ddraw::PRESENTS.load(std::sync::atomic::Ordering::Relaxed) - before, 1);
-    });
+            let pal = rd(ctx, OUT);
+            assert_eq!(IDirectDrawSurface::SetPalette(ctx, primary, pal), DD::OK);
+            for iid in ["IID_IDirectDrawSurface2", "IID_IDirectDrawSurface7"] {
+                guid(ctx, IID, iid);
+                assert_eq!(
+                    IDirectDrawSurface::QueryInterface(ctx, primary, IID, OUT),
+                    DD::OK
+                );
+            }
+            let before = crate::ddraw::ddraw::PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+            wr(ctx, ENTRIES, 0x00ff_0000);
+            assert_eq!(
+                IDirectDrawPalette::SetEntries(ctx, pal, 0, 0, 1, ENTRIES),
+                DD::OK
+            );
+            assert_eq!(
+                crate::ddraw::ddraw::PRESENTS.load(std::sync::atomic::Ordering::Relaxed) - before,
+                1
+            );
+        },
+    );
 }
 
 /// Issue 0928: DirectDrawCreate with a NULL out pointer writes nothing (Wine's DDRAW_Create

@@ -31,23 +31,55 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
         vbench_after_sleep(ctx, 0);
         return;
     }
-    let end = host::host().time().wrapping_add(dwMilliseconds);
+    // INFINITE never returns (Wine: Sleep -> SleepEx -> NtDelayExecution with no timeout). The
+    // time left is counted from the start in unsigned milliseconds, so a wait of 2^31 ms or
+    // more isn't read as already over (issue 1127).
+    const INFINITE: u32 = 0xffff_ffff;
+    // Each wait at most this long, so a wait's own end time never wraps the 32-bit clock.
+    const CHUNK: u32 = 1 << 30;
+    let start = host::host().time();
     loop {
-        if timers {
-            crate::winmm::run_timers(ctx);
-        }
+        // Whether this thread could run the due timers (another thread's pass may hold them).
+        let ran = !timers || crate::winmm::run_timers(ctx);
         let now = host::host().time();
-        let left = end.wrapping_sub(now) as i32;
-        if left <= 0 {
-            break;
+        if dwMilliseconds == INFINITE {
+            // No deadline at all (a chain of long timed waits would let parked mode's idle
+            // turn advance the virtual clock to each deadline): woken only to run a due
+            // winmm timer, then waiting again.
+            let due = || {
+                timers
+                    .then(|| crate::winmm::next_timer_in(host::host().time()))
+                    .flatten()
+            };
+            // A due timer this thread couldn't run (another thread's pass holds them, or a
+            // callback is running): wait_until would return at once, so this loop would spin
+            // with the turn held. Sleep a millisecond instead (the turn handed over), as a timed
+            // Sleep's wait does (reviews of 4cb25af6 and 4a2e02bb). A timer that came due
+            // during a pass this thread ran is run at once on the next pass.
+            if !ran && due().is_some_and(|d| d <= 0) {
+                crate::gil::sleep(1);
+                continue;
+            }
+            crate::gil::wait_until(
+                None,
+                || due().is_some_and(|d| d <= 0).then_some(()),
+                || due().map(|d| d.max(0) as u32),
+            );
+            continue;
         }
+        let elapsed = now.wrapping_sub(start);
+        let left = if elapsed >= dwMilliseconds {
+            break;
+        } else {
+            dwMilliseconds.wrapping_sub(elapsed).min(CHUNK)
+        };
         let next = if timers {
             crate::winmm::next_timer_in(now)
         } else {
             None
         };
-        let wait = next.map_or(left, |due| due.clamp(1, left));
-        crate::gil::sleep(wait as u32);
+        let wait = next.map_or(left, |due| (due.max(1) as u32).min(left));
+        crate::gil::sleep(wait);
     }
     vbench_after_sleep(ctx, dwMilliseconds);
     crate::bot::tick();

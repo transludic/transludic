@@ -395,12 +395,6 @@ pub fn LockWindowUpdate(_ctx: &mut Context, hWndLock: HWND) -> bool {
         return true;
     }
     crate::faked::faked!("user32", "LockWindowUpdate: the locked window still paints");
-    if !super::wnd::is_window(hwnd) && hwnd != super::DESKTOP_HWND {
-        crate::faked::faked!(
-            "user32",
-            "LockWindowUpdate: a handle that is no window takes the lock, as Wine's does (Windows unverified)"
-        );
-    }
     LOCKED
         .compare_exchange(0, hwnd, Ordering::Relaxed, Ordering::Relaxed)
         .is_ok()
@@ -408,15 +402,49 @@ pub fn LockWindowUpdate(_ctx: &mut Context, hWndLock: HWND) -> bool {
 
 #[win32_derive::dllexport]
 pub fn WindowFromPoint(_ctx: &mut Context, _x: i32, _y: i32) -> u32 {
+    // (Issue 1031: unlogged.)
+    crate::faked::faked!("user32", "WindowFromPoint: no window found (NULL)");
     0
 }
 
-/// A brush of the system color.
+/// A brush of the system color. Wine: dlls/win32u/sysparams.c get_sys_color_brush: an index
+/// past the system colors is NULL; each color's brush is made once, a system object
+/// (make_gdi_object_system: DeleteObject keeps it), and the same handle is returned after
+/// (issue 1019: a new brush per call, and one for any index). A color SetSysColors changed gets
+/// a brush of its own the first time it is asked for (Wine's set_rgb_entry deletes the old
+/// one; here it is kept, a handle per change). COLOR_55AA_BRUSH (0x100), Wine's pattern brush,
+/// is NULL here, faked.
 #[win32_derive::dllexport]
 pub fn GetSysColorBrush(ctx: &mut Context, nIndex: i32) -> u32 {
+    const COLORS: usize = 31; // COLOR_MENUBAR + 1
+    const COLOR_55AA_BRUSH: i32 = 0x100;
+    static BRUSHES: std::sync::Mutex<[(u32, u32); COLORS]> =
+        std::sync::Mutex::new([(0, 0); COLORS]);
+    if nIndex == COLOR_55AA_BRUSH {
+        crate::faked::faked!(
+            "user32",
+            "GetSysColorBrush(COLOR_55AA_BRUSH): NULL, no pattern brush"
+        );
+        return 0;
+    }
+    let Some(i) = usize::try_from(nIndex).ok().filter(|&i| i < COLORS) else {
+        return 0;
+    };
     let c = super::GetSysColor(ctx, nIndex);
+    let mut brushes = BRUSHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(slot) = brushes.get_mut(i) else {
+        return 0;
+    };
+    if slot.1 != 0 && slot.0 == c {
+        return slot.1;
+    }
     let rgb = crate::gdi32::COLORREF::from_rgb(c as u8, (c >> 8) as u8, (c >> 16) as u8);
-    crate::gdi32::CreateSolidBrush(ctx, rgb).to_raw()
+    let brush = crate::gdi32::CreateSolidBrush(ctx, rgb);
+    crate::gdi32::make_stock(brush);
+    *slot = (c, brush.to_raw());
+    brush.to_raw()
 }
 
 /// RegisterClipboardFormatA: a format number per name (MFC registers its own at start-up), an
@@ -429,7 +457,12 @@ pub fn RegisterClipboardFormatA(ctx: &mut Context, lpszFormat: u32) -> u32 {
     let name = if lpszFormat == 0 {
         String::new()
     } else {
-        ctx.memory.read_str(lpszFormat).to_string()
+        // (An unreadable name: Windows faults converting it; issue 1022.)
+        let Some(name) = super::guestmem::str_a(&ctx.memory, lpszFormat) else {
+            crate::guest::bad_pointer("RegisterClipboardFormatA", lpszFormat);
+            return 0;
+        };
+        name
     };
     super::user_atom(&name).map_or(0, u32::from)
 }

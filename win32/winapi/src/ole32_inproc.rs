@@ -109,6 +109,177 @@ pub(crate) fn class_object(
     Some(ctx.call_guest(f, &[rclsid, riid, ppv]))
 }
 
+/// A class object the program registered with CoRegisterClassObject (issue 1342).
+struct Registered {
+    clsid: [u8; 16],
+    /// The apartment it was registered in (ole32::apartment_id).
+    apartment: u64,
+    clsctx: u32,
+    cookie: u32,
+    object: u32,
+}
+
+/// Registered class objects, oldest first, and the last cookie handed out.
+static REGISTERED: std::sync::Mutex<(Vec<Registered>, u32)> =
+    std::sync::Mutex::new((Vec::new(), 0));
+
+fn registered<R>(f: impl FnOnce(&mut (Vec<Registered>, u32)) -> R) -> R {
+    f(&mut REGISTERED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The first object registered for `clsid` in `apartment` with a context in `clsctx`, AddRef'd
+/// (IUnknown slot 1); 0 if none.
+// Wine: dlls/combase/combase.c com_get_registered_class_object
+fn registered_object(ctx: &mut Context, clsid: &[u8; 16], apartment: u64, clsctx: u32) -> u32 {
+    let object = registered(|(list, _)| {
+        list.iter()
+            .find(|r| r.apartment == apartment && r.clsctx & clsctx != 0 && &r.clsid == clsid)
+            .map_or(0, |r| r.object)
+    });
+    if object != 0 {
+        call_method(ctx, object, 1, &[]);
+    }
+    object
+}
+
+/// Whether a class object is registered for the class at `rclsid` in `apartment` with a
+/// context in `clsctx`.
+pub(crate) fn is_registered(
+    ctx: &Context,
+    rclsid: u32,
+    apartment: Option<u64>,
+    clsctx: u32,
+) -> bool {
+    let clsid: [u8; 16] = ctx.memory.read(rclsid);
+    apartment.is_some_and(|apt| {
+        registered(|(list, _)| {
+            list.iter()
+                .any(|r| r.apartment == apt && r.clsctx & clsctx != 0 && r.clsid == clsid)
+        })
+    })
+}
+
+/// REGCLS_MULTIPLEUSE: also an in-process server.
+const REGCLS_MULTIPLEUSE: u32 = 1;
+const CLSCTX_LOCAL_SERVER: u32 = 0x4;
+const CO_E_OBJISREG: u32 = 0x8004_01fb;
+const RPC_E_WRONG_THREAD: u32 = 0x8001_010e;
+const E_INVALIDARG: u32 = 0x8007_0057;
+
+/// CoRegisterClassObject in `apartment` (the caller checked the cookie and object pointers and
+/// the apartment, and zeroed *cookie): S_OK with the new cookie written; a class already
+/// registered there for an overlapping context CO_E_OBJISREG, or S_OK and no new entry with
+/// REGCLS_MULTIPLEUSE.
+// Wine: dlls/combase/combase.c CoRegisterClassObject. A CLSCTX_LOCAL_SERVER class isn't offered
+// to other processes (rpc_register_local_server): there are none.
+pub(crate) fn register_class(
+    ctx: &mut Context,
+    rclsid: u32,
+    object: u32,
+    clsctx: u32,
+    flags: u32,
+    cookie: u32,
+    apartment: u64,
+) -> u32 {
+    let clsctx = if flags & REGCLS_MULTIPLEUSE != 0 {
+        clsctx | CLSCTX_INPROC_SERVER
+    } else {
+        clsctx
+    };
+    let clsid: [u8; 16] = ctx.memory.read(rclsid);
+    let found = registered_object(ctx, &clsid, apartment, clsctx);
+    if found != 0 {
+        call_method(ctx, found, 2, &[]);
+        return if flags & REGCLS_MULTIPLEUSE != 0 {
+            0
+        } else {
+            CO_E_OBJISREG
+        };
+    }
+    if clsctx & CLSCTX_LOCAL_SERVER != 0 {
+        crate::faked::hit_dyn(
+            "differs",
+            "ole32",
+            "CoRegisterClassObject(CLSCTX_LOCAL_SERVER): not offered to other processes",
+        );
+    }
+    let id = registered(|(list, next)| {
+        *next = next.wrapping_add(1);
+        if *next == 0 {
+            *next = 1;
+        }
+        list.push(Registered {
+            clsid,
+            apartment,
+            clsctx,
+            cookie: *next,
+            object,
+        });
+        *next
+    });
+    call_method(ctx, object, 1, &[]);
+    ctx.memory.write::<u32>(cookie, id);
+    0
+}
+
+/// CoRevokeClassObject from `apartment`: S_OK and the object released; a cookie of another
+/// apartment RPC_E_WRONG_THREAD; an unknown one E_INVALIDARG.
+// Wine: dlls/combase/combase.c CoRevokeClassObject, com_revoke_class_object
+pub(crate) fn revoke_class(ctx: &mut Context, cookie: u32, apartment: u64) -> u32 {
+    let taken = registered(|(list, _)| {
+        let i = list.iter().position(|r| r.cookie == cookie)?;
+        if list.get(i)?.apartment != apartment {
+            return Some(Err(()));
+        }
+        Some(Ok(list.remove(i).object))
+    });
+    match taken {
+        None => E_INVALIDARG,
+        Some(Err(())) => RPC_E_WRONG_THREAD,
+        Some(Ok(object)) => {
+            call_method(ctx, object, 2, &[]);
+            0
+        }
+    }
+}
+
+/// An apartment ended: its classes are revoked, their objects released.
+// Wine: dlls/combase/apartment.c apartment_revoke_all_classes (from apartment_release)
+pub(crate) fn revoke_apartment(ctx: &mut Context, apartment: u64) {
+    let objects: Vec<u32> = registered(|(list, _)| {
+        let (gone, kept) = std::mem::take(list)
+            .into_iter()
+            .partition(|r| r.apartment == apartment);
+        *list = kept;
+        gone.into_iter().map(|r| r.object).collect()
+    });
+    for object in objects {
+        call_method(ctx, object, 2, &[]);
+    }
+}
+
+/// The class object of a class registered in `apartment` for a context in `clsctx`, as
+/// `riid` (its QueryInterface into *ppv): None when there is none.
+// Wine: dlls/combase/combase.c com_get_class_object (registered classes first:
+// IUnknown_QueryInterface(registered_obj, riid, obj), then its Release)
+pub(crate) fn registered_class_object(
+    ctx: &mut Context,
+    rclsid: u32,
+    apartment: Option<u64>,
+    clsctx: u32,
+    riid: u32,
+    ppv: u32,
+) -> Option<u32> {
+    let clsid: [u8; 16] = ctx.memory.read(rclsid);
+    let object = registered_object(ctx, &clsid, apartment?, clsctx);
+    if object == 0 {
+        return None;
+    }
+    let hr = call_method(ctx, object, 0, &[riid, ppv]).unwrap_or(E_UNEXPECTED);
+    call_method(ctx, object, 2, &[]);
+    Some(hr)
+}
+
 /// Call method `slot` of the guest COM object `obj` with `args` after `this`; None if its vtable
 /// entry isn't code.
 fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u32> {
@@ -121,8 +292,9 @@ fn call_method(ctx: &mut Context, obj: u32, slot: u32, args: &[u32]) -> Option<u
     Some(ctx.call_guest(f, &all))
 }
 
-/// CoCreateInstance of a registered in-process server: None when the class isn't one (see
-/// class_object); else the HRESULT, with *ppv the object (NULL on failure).
+/// CoCreateInstance of a class object the program registered in `apartment` (issue 1342) or a
+/// registered in-process server: None when the class is neither (see class_object); else the
+/// HRESULT, with *ppv the object (NULL on failure).
 // Wine: combase.c CoCreateInstanceEx: the class object as IClassFactory (FAILED: returned),
 // CreateInstance(outer, riid), the factory released either way; FAILED: returned, else the object
 // (return_multi_qi with the one interface asked for).
@@ -133,8 +305,10 @@ pub(crate) fn create_instance(
     clsctx: u32,
     riid: u32,
     ppv: u32,
+    apartment: Option<u64>,
 ) -> Option<u32> {
-    if clsctx & CLSCTX_INPROC_SERVER == 0 {
+    let mine = is_registered(ctx, rclsid, apartment, clsctx);
+    if !mine && clsctx & CLSCTX_INPROC_SERVER == 0 {
         return None;
     }
     // Guest scratch: the factory's slot, the created object's slot, IID_IClassFactory.
@@ -149,7 +323,18 @@ pub(crate) fn create_instance(
     ctx.memory.write::<u32>(scratch.wrapping_add(4), 0);
     ctx.memory
         .write::<[u8; 16]>(scratch.wrapping_add(8), IID_ICLASSFACTORY);
-    let hr = class_object(ctx, rclsid, clsctx, scratch.wrapping_add(8), scratch);
+    let hr = if mine {
+        registered_class_object(
+            ctx,
+            rclsid,
+            apartment,
+            clsctx,
+            scratch.wrapping_add(8),
+            scratch,
+        )
+    } else {
+        class_object(ctx, rclsid, clsctx, scratch.wrapping_add(8), scratch)
+    };
     let hr = match hr {
         None => {
             crate::kernel32::lock()
@@ -185,3 +370,7 @@ pub(crate) fn create_instance(
         .free(&mut ctx.memory, scratch);
     Some(hr)
 }
+
+#[cfg(test)]
+#[path = "ole32_regclass_tests.rs"]
+mod ole32_regclass_tests;

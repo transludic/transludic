@@ -117,6 +117,12 @@ impl Heap {
     pub fn create(desc: &str, size: u32, grow: u32) -> Self {
         let size = runtime::round_to_page(size.max(0x1000));
         let addr = crate::kernel32::mappings().alloc_heap(desc.into(), size);
+        Heap::at(desc, addr, size, grow)
+    }
+
+    /// A heap named `desc` over the `size` bytes already mapped at `addr` (HeapCreate's 64 KiB
+    /// aligned reservation), growing by segments of at least `grow` bytes.
+    pub fn at(desc: &str, addr: u32, size: u32, grow: u32) -> Self {
         Heap {
             grow,
             desc: desc.into(),
@@ -182,7 +188,8 @@ impl Heap {
         let block = requested.checked_add(4 + SLACK)? & !SLACK;
         // (Rounded up with a checked add: round_to_page wrapped a request near 4 GB to a 0-byte
         // range, handed out as a block.)
-        let range_size = block.checked_add(4)?.checked_add(0xfff)? & !0xfff;
+        // The data at start + 32 (its header just before), as a large block's (LARGE_ALIGN).
+        let range_size = block.checked_add(LARGE_HEADER_AT)?.checked_add(0xfff)? & !0xfff;
         let start = match pool_take(range_size, mem) {
             Some(addr) => addr,
             None => {
@@ -208,12 +215,26 @@ impl Heap {
             }
         };
         runtime::note_guest_top(start + range_size);
-        let header = start + 4;
+        let header = start.wrapping_add(LARGE_HEADER_AT);
         mem.write::<u32>(header, block | (block - 4 - requested));
         self.big
             .borrow_mut()
             .insert(header + 4, start..start + range_size);
         Some(header + 4)
+    }
+
+    /// Whether `addr` can be a block of this heap: a big block's address, or one whose header
+    /// (the 4 bytes before it) is in a segment. Checked before a block's header is trusted.
+    pub fn owns(&self, addr: u32) -> bool {
+        if self.big.borrow().contains_key(&addr) {
+            return true;
+        }
+        addr >= 4
+            && self
+                .segments
+                .borrow()
+                .iter()
+                .any(|r| r.contains(&addr.wrapping_sub(4)))
     }
 
     /// The size the block at `addr` was allocated with.
@@ -334,6 +355,14 @@ const BINNED: u32 = 1 << 31;
 /// requested size, so that HeapSize is exact.
 const ALIGN: u32 = 8;
 const SLACK: u32 = ALIGN - 1;
+/// Blocks from this size on (with their header) are large blocks: Wine's
+/// HEAP_MIN_LARGE_BLOCK_SIZE on 32-bit (dlls/ntdll/heap.c: 0x10000 * BLOCK_ALIGN - 0x1000),
+/// which Windows and Wine allocate on their own with a 32-byte header, so their data is aligned
+/// to 8 pointers and sits at 32 mod 64 (kernel32 tests heap.c 349-357).
+const LARGE_BLOCK: u32 = 0x7_f000;
+const LARGE_ALIGN: u32 = 32;
+/// Where a large block's 4-byte header goes, mod 64, for its data to be at 32 mod 64.
+const LARGE_HEADER_AT: u32 = LARGE_ALIGN - 4;
 
 impl FreeList {
     fn new(addr: u32, size: u32) -> Self {
@@ -364,7 +393,20 @@ impl FreeList {
             mem.write::<u32>(addr, header);
             return Some(addr + 4);
         }
-        let i = match self.nodes.iter().position(|f| f.size >= size) {
+        // A large block's data is 32-byte aligned, at 32 mod 64 (pad: the free bytes left before
+        // its header); others take the first fit as it is.
+        let pad = |a: u32| {
+            if size >= LARGE_BLOCK {
+                LARGE_HEADER_AT.wrapping_sub(a) & (2 * LARGE_ALIGN - 1)
+            } else {
+                0
+            }
+        };
+        let i = match self
+            .nodes
+            .iter()
+            .position(|f| f.size >= size.saturating_add(pad(f.addr)))
+        {
             Some(i) => i,
             None if !self.bins.is_empty() => {
                 for (_, addrs) in std::mem::take(&mut self.bins) {
@@ -379,11 +421,29 @@ impl FreeList {
             None => return None,
         };
         let free = &mut self.nodes[i];
-        let addr = free.addr;
-        free.size -= size;
-        free.addr += size;
-        if free.size == 0 {
-            self.nodes.remove(i);
+        let gap = pad(free.addr);
+        // (The fit check above: gap + size <= free.size.)
+        let addr = free.addr.wrapping_add(gap);
+        let rest = free.size.saturating_sub(gap).saturating_sub(size);
+        if gap > 0 {
+            // The pad stays a free block (a multiple of 8, as blocks are) before this one, and
+            // what follows the block, if anything, is one after it.
+            free.size = gap;
+            if rest > 0 {
+                self.nodes.insert(
+                    i.saturating_add(1),
+                    FreeNode {
+                        addr: addr.wrapping_add(size),
+                        size: rest,
+                    },
+                );
+            }
+        } else {
+            free.size = rest;
+            free.addr += size;
+            if free.size == 0 {
+                self.nodes.remove(i);
+            }
         }
         let end = addr + size;
         if end > self.top {
@@ -759,7 +819,12 @@ mod tests {
         while pool_stats().0 == before {
             blocks.push(b.alloc(&mut mem, 0x800));
         }
-        assert!(blocks.iter().any(|&x| (big - 8..big + BIG).contains(&x)));
+        // (The big block's range started LARGE_ALIGN bytes before its data.)
+        assert!(
+            blocks
+                .iter()
+                .any(|&x| (big - LARGE_ALIGN..big + BIG).contains(&x))
+        );
         assert_eq!(pool_stats().0, before - 0x2000);
         // Heap stats count big blocks as reserved and in use.
         let c = b.alloc(&mut mem, BIG);
