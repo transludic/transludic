@@ -116,6 +116,36 @@ struct Untracked {
 // protections: get_prot_flags of IMAGE_SCN_MEM_*; AllocationProtect PAGE_EXECUTE_WRITECOPY)
 fn untracked(mem: &runtime::Memory, addr: u32) -> Untracked {
     let page = addr & !0xfff;
+    let u = untracked_mapped(mem, addr);
+    // VirtualProtect's protections over the mapping's: the region is the run of pages from
+    // this one with the same protection, within the section (Wine: get_basic_memory_info
+    // walks the view's per-page vprot).
+    let set = PROTECT_SET.lock().unwrap_or_else(|e| e.into_inner());
+    if set.is_empty() {
+        return u;
+    }
+    let end = page.saturating_add(u.size);
+    let at = |p: u32| set.get(&p).copied().unwrap_or(u.protect);
+    let protect = at(page);
+    let mut next = page.saturating_add(0x1000);
+    while next < end && at(next) == protect {
+        next = next.saturating_add(0x1000);
+    }
+    Untracked {
+        size: next.saturating_sub(page),
+        protect,
+        ..u
+    }
+}
+
+/// The protections VirtualProtect set outside VirtualAlloc's memory, by page (Wine: set_vprot
+/// records them in the view; issue 1456).
+static PROTECT_SET: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// `untracked` as mapped, before VirtualProtect.
+fn untracked_mapped(mem: &runtime::Memory, addr: u32) -> Untracked {
+    let page = addr & !0xfff;
     if let Some(m) = crate::program::module_of(addr)
         && let Some((start, len, protect)) = image_section(mem, m.base, addr.wrapping_sub(m.base))
     {
@@ -227,7 +257,22 @@ pub fn VirtualProtect(
             return false;
         }
         // Not VirtualAlloc's: what VirtualQuery reports there (issue 1456).
-        None => untracked(&ctx.memory, lpAddress).protect,
+        None => {
+            let old = untracked(&ctx.memory, lpAddress).protect;
+            // Every page the range touches (Wine: VirtualProtectEx rounds it out to pages).
+            let first = lpAddress & !0xfff;
+            let end = lpAddress
+                .saturating_add(dwSize.max(1))
+                .saturating_add(0xfff)
+                & !0xfff;
+            let mut set = PROTECT_SET.lock().unwrap_or_else(|e| e.into_inner());
+            let mut page = first;
+            while page < end {
+                set.insert(page, flNewProtect);
+                page = page.saturating_add(0x1000);
+            }
+            old
+        }
     };
     // (Checked valid above, or NULL on Win9x.)
     if !no_old {
