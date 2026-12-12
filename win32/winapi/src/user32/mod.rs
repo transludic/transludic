@@ -27,6 +27,8 @@ mod keystate_tests;
 mod legacy;
 mod menu;
 #[cfg(test)]
+mod menu_hilite_tests;
+#[cfg(test)]
 mod menu_review_tests;
 #[cfg(test)]
 mod menu_tests;

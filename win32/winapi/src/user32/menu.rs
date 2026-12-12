@@ -644,6 +644,85 @@ pub fn EnableMenuItem(_ctx: &mut Context, hMenu: HMENU, uIDEnableItem: u32, uEna
     .unwrap_or(u32::MAX)
 }
 
+/// HiliteMenuItem. Wine: dlls/win32u/menu.c NtUserHiliteMenuItem (find_menu_item, then
+/// select_item); Windows, per dlls/user32/tests/menu.c test_menu_hilitemenuitem's todo_wine
+/// rows (Microsoft's behaviour wins): no window fails with ERROR_INVALID_WINDOW_HANDLE and no
+/// menu with ERROR_INVALID_MENU_HANDLE; otherwise TRUE, the item found (if any) getting
+/// MF_HILITE set by MF_HILITE and cleared without it. Wine's select_item, which leaves an
+/// unshown menu alone and moves the focus, isn't followed: menus aren't drawn here.
+#[win32_derive::dllexport]
+pub fn HiliteMenuItem(
+    _ctx: &mut Context,
+    hWnd: HWND,
+    hMenu: HMENU,
+    uIDHiliteItem: u32,
+    uHilite: u32,
+) -> bool {
+    const MF_HILITE: u32 = 0x80;
+    if !super::wnd::is_window(hWnd.to_raw()) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    if !is_menu(hMenu) {
+        crate::kernel32::set_last_error(ERROR_INVALID_MENU_HANDLE);
+        return false;
+    }
+    with_menus(|m| {
+        let at = find_item(m, hMenu, uIDHiliteItem, uHilite, 0)?;
+        let item = item_mut(m, at)?;
+        if uHilite & MF_HILITE != 0 {
+            item.f_state |= MF_HILITE;
+        } else {
+            item.f_state &= !MF_HILITE;
+        }
+        Some(())
+    });
+    true
+}
+
+/// CheckMenuRadioItem. Wine: dlls/user32/menu.c CheckMenuRadioItem, dlls/win32u/menu.c
+/// check_menu_radio_item: each item first..=last found (by command or position) on the same
+/// menu as the first one found; the checked one gets MFT_RADIOCHECK and MFS_CHECKED, the others
+/// lose MFS_CHECKED (keeping MFT_RADIOCHECK, as Windows does); separators are left alone. TRUE
+/// when the checked one was reached.
+#[win32_derive::dllexport]
+pub fn CheckMenuRadioItem(
+    _ctx: &mut Context,
+    hmenu: HMENU,
+    first: u32,
+    last: u32,
+    check: u32,
+    flags: u32,
+) -> bool {
+    with_menus(|m| {
+        let mut first_menu = None;
+        let mut done = false;
+        let mut i = first;
+        while i <= last {
+            if let Some(at) = find_item(m, hmenu, i, flags, 0) {
+                if *first_menu.get_or_insert(at.0) == at.0 {
+                    if let Some(item) = item_mut(m, at) {
+                        if item.f_type & MF_SEPARATOR == 0 {
+                            if i == check {
+                                item.f_type |= MFT_RADIOCHECK;
+                                item.f_state |= MF_CHECKED;
+                                done = true;
+                            } else {
+                                item.f_state &= !MF_CHECKED;
+                            }
+                        }
+                    }
+                }
+            }
+            if i == u32::MAX {
+                break;
+            }
+            i = i.wrapping_add(1);
+        }
+        done
+    })
+}
+
 /// GetMenuString's copy (win32u/menu.c get_menu_item_info, MIIM_STRING): with a buffer, at most
 /// cch - 1 characters and a NUL, and the length copied; without one (or cch 0), the text's
 /// length. 0 for no such item or no text.
