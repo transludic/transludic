@@ -4,7 +4,7 @@
 //! differently aligned surfaces, and the frame presenting reads (Surface::to_rgba).
 
 use super::*;
-use crate::test_util::{context, in_own_process};
+use crate::test_util::{context_of, in_own_process};
 use runtime::Context;
 
 const HWND: u32 = 1;
@@ -26,10 +26,11 @@ fn clear(ctx: &mut Context, at: u32, len: u32) {
 }
 
 fn setup() -> Context {
-    let ctx = context();
+    // 128 KiB of guest memory: the heap below holds two 63x63 32-bit surfaces (~0x7e00).
+    let ctx = context_of(0x2_0000);
     crate::kernel32::init_state(0, 0..0);
-    // Lock allocates each surface's pixels: two 63x63 32-bit ones need ~0x7e00 (issue 1496).
-    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x40_0000);
+    // Lock allocates each surface's pixels (issue 1496).
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x1_0000);
     crate::user32::create_host_window("t", 640, 480);
     unsafe {
         IDirectDraw::VTABLE = 0x8100;
