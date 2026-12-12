@@ -504,6 +504,10 @@ struct Buffer {
     /// the virtual time of its creation.
     plays_total: u32,
     created_ms: u64,
+    /// When a one-shot the mixer ran to its end is last heard (host ms): the mixer runs up to
+    /// THESEUS_AUDIO_MS ahead of the output, and DirectSound says playing until the sound is
+    /// played (dsound.c:1108, issue 1394). None once heard, stopped or played again.
+    heard_until: Option<u32>,
     /// A CTRL3D buffer's 3D parameters, and the amplitudes they give it (see `gains_3d`).
     ds3d: Option<Box<Buffer3d>>,
     gains3d: Option<(f32, f32)>,
@@ -666,6 +670,13 @@ impl Buffer {
     ///
     /// At a rate other than the host's, `filter` resamples it (resample.rs). Its frames for this
     /// chunk are decoded into `scratch` first: each output reads 32 or more of them.
+    /// Whether a one-shot the mixer ran to its end is still being heard at host time `now`.
+    fn still_heard(&self, now: u32) -> bool {
+        // Wrapping: host ms roll over.
+        self.heard_until
+            .is_some_and(|t| (t.wrapping_sub(now) as i32) > 0)
+    }
+
     fn mix(
         &mut self,
         mem: &Memory,
@@ -1039,6 +1050,12 @@ impl State {
     fn mix_chunk(&mut self, mem: &Memory, frames: usize, fresh_only: bool) {
         let mut mixed = [(0f32, 0f32); CHUNK_FRAMES];
         let mixed = &mut mixed[..frames];
+        // A one-shot that ends in this chunk is heard until the output queued before it and
+        // this chunk have played (at most: the chunk's frames past its end are silence).
+        let now = host::host().time();
+        let queued = u64::from(self.stream().queued_bytes() / HOST_FRAME_BYTES);
+        let tail_ms = (queued.saturating_add(frames as u64) * 1000).div_ceil(u64::from(HOST_RATE));
+        let heard_until = now.wrapping_add(u32::try_from(tail_ms).unwrap_or(u32::MAX).max(1));
         for buffer in self.buffers.values_mut() {
             if !buffer.playing || buffer.primary || buffer.size == 0 {
                 continue;
@@ -1068,6 +1085,9 @@ impl State {
                 .entry(rate)
                 .or_insert_with(|| Filter::new(rate, HOST_RATE));
             buffer.mix(mem, &mut mixed[..n], filter, &mut self.scratch);
+            if !buffer.playing {
+                buffer.heard_until = Some(heard_until);
+            }
         }
 
         let mut bytes = Vec::with_capacity(frames * HOST_FRAME_BYTES as usize);
@@ -2079,6 +2099,7 @@ pub mod IDirectSound {
                 trace: Trace::default(),
                 written: Written::default(),
                 plays_total: 0,
+                heard_until: None,
                 created_ms: vclock_ms(),
                 ds3d: desc
                     .dwFlags
@@ -2213,6 +2234,7 @@ pub mod IDirectSound {
             // The same samples: what was written to the original (and its hash).
             written: original.written,
             plays_total: 0,
+            heard_until: None,
             created_ms: vclock_ms(),
             ds3d: original.ds3d.clone(),
             gains3d: original.gains3d,
@@ -2713,16 +2735,13 @@ pub mod IDirectSoundBuffer {
         if lpdwStatus == 0 {
             return DSERR_INVALIDPARAM;
         }
-        // The status is read before the pump: the pump mixes up to THESEUS_AUDIO_MS ahead, so a
-        // short one-shot just played would otherwise read as stopped at once, where DirectSound
-        // says playing until its mixer has played it (dsound.c:1108, issue 1394; Wine: buffer.c
-        // GetStatus reports STATE_STARTING as playing). The next call sees the pump's result.
+        pump_from_app(ctx);
         let state = lock();
         let Some(buffer) = state.buffers.get(&this) else {
             return DSERR_INVALIDPARAM;
         };
         let mut status = 0;
-        if buffer.playing {
+        if buffer.playing || buffer.still_heard(host::host().time()) {
             status |= DSBSTATUS_PLAYING;
             if buffer.looping {
                 status |= DSBSTATUS_LOOPING;
@@ -2735,7 +2754,6 @@ pub mod IDirectSoundBuffer {
             status |= DSBSTATUS_LOCSOFTWARE;
         }
         drop(state);
-        pump_from_app(ctx);
         ctx.memory.write::<u32>(lpdwStatus, status);
         DS_OK
     }
@@ -2853,12 +2871,6 @@ pub mod IDirectSoundBuffer {
         if let Some(b) = state.buffers.get_mut(&this).filter(|b| b.addr != 0) {
             for (i, r) in new.into_iter().enumerate() {
                 if (i == 0 || (second && r.1 != 0)) && !(r.1 == 0 && b.locks.contains(&r)) {
-                    // A real region supersedes an empty one left at the same start (a lock
-                    // Windows would have refused), so a later Unlock there isn't taken by it
-                    // once the real one is gone (dsound.c:1961, issue 1394).
-                    if r.1 != 0 {
-                        b.locks.retain(|&(s, n)| n != 0 || s != r.0);
-                    }
                     b.locks.push(r);
                 }
             }
@@ -2921,11 +2933,11 @@ pub mod IDirectSoundBuffer {
         // regions (Lock), so its Unlock is taken as before.
         let addr = state.buffers.get(&this).map_or(0, |b| b.addr);
         if addr != 0 {
-            for p in [pvAudioPtr1, pvAudioPtr2] {
+            for (p, n) in [(pvAudioPtr1, dwAudioBytes1), (pvAudioPtr2, dwAudioBytes2)] {
                 if p == 0 {
                     continue;
                 }
-                if !take_region(&mut state, this, addr, p.wrapping_sub(addr)) {
+                if !take_region(&mut state, this, addr, p.wrapping_sub(addr), n) {
                     hr = DSERR_INVALIDPARAM;
                     break;
                 }
@@ -2969,6 +2981,7 @@ pub mod IDirectSoundBuffer {
         buffer.trace.polls = 0;
         buffer.trace.play_ms = host::host().time();
         buffer.plays_total = buffer.plays_total.saturating_add(1);
+        buffer.heard_until = None;
         buffer.placed = true;
         if tracing() && buffer.size > 32 {
             let (size, rate, flags, was) = (
@@ -3019,6 +3032,7 @@ pub mod IDirectSoundBuffer {
         // Stop leaves the cursor alone; a later Play resumes from here.
         let was_playing = buffer.playing;
         buffer.playing = false;
+        buffer.heard_until = None;
         buffer.trace.stops += 1;
         // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_Stop
         // Wine: buffer.c IDirectSoundBufferImpl_Stop -> DSOUND_CheckEvent(This, 0, 0): a buffer
@@ -3489,6 +3503,7 @@ mod tests {
             trace: Trace::default(),
             written: Written::default(),
             plays_total: 0,
+            heard_until: None,
             created_ms: 0,
             ds3d: None,
             gains3d: None,
@@ -3977,9 +3992,11 @@ pub(crate) fn is_playing(buffer: u32) -> bool {
 }
 
 /// Unlock's region starting at `at`, among the buffers over `addr` (issue 1270: a duplicate's
-/// too, `this`'s own first), a real region before an empty one (Galaxy's zero-length locks
-/// stay out of the way): removed, true; none, false.
-fn take_region(state: &mut State, this: u32, addr: u32, at: u32) -> bool {
+/// too, `this`'s own first): removed, true; none, false. Windows ignores the size for a real
+/// region. An empty one (Galaxy's zero-length Lock, which Windows refuses) is taken only by an
+/// Unlock of 0 bytes there, and by that one first, so a stale empty region never answers an
+/// Unlock meant for a real one (dsound.c:1961, issue 1394).
+fn take_region(state: &mut State, this: u32, addr: u32, at: u32, size: u32) -> bool {
     let mut keys: Vec<u32> = state
         .buffers
         .iter()
@@ -3987,7 +4004,8 @@ fn take_region(state: &mut State, this: u32, addr: u32, at: u32) -> bool {
         .map(|(&k, _)| k)
         .collect();
     keys.sort_by_key(|&k| k != this);
-    for nonempty in [true, false] {
+    let order: &[bool] = if size == 0 { &[false, true] } else { &[true] };
+    for &nonempty in order {
         let pred = |&(s, n): &(u32, u32)| s == at && (n != 0) == nonempty;
         for k in &keys {
             let Some(b) = state.buffers.get_mut(k) else {
