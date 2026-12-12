@@ -40,6 +40,7 @@ pub(crate) mod pipe;
 mod process;
 mod resource;
 mod seh;
+mod share;
 mod state;
 mod strings;
 mod sync;
@@ -101,6 +102,8 @@ mod tests_dosdev;
 #[cfg(test)]
 mod tests_drives;
 #[cfg(test)]
+mod tests_gsize;
+#[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
 mod tests_minor;
@@ -114,6 +117,8 @@ mod tests_push25;
 mod tests_retro;
 #[cfg(test)]
 mod tests_retro2;
+#[cfg(test)]
+mod tests_share;
 #[cfg(test)]
 mod tests_sweep;
 #[cfg(test)]

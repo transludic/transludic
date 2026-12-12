@@ -38,6 +38,9 @@ struct Apartments {
     /// (ole32_inproc::revoke_apartment needs a Context, which mta_usage has not): done by the
     /// next CoInitialize(Ex), CoUninitialize or thread exit.
     ended: Vec<u64>,
+    /// thread id -> its OleInitialize count (Wine's tlsdata->ole_inits), apart from `threads`'
+    /// CoInitialize count: CoUninitialize doesn't change it.
+    ole_inits: crate::fxhash::FxHashMap<u32, u32>,
 }
 
 impl Apartments {
@@ -187,8 +190,136 @@ pub(crate) fn thread_exiting(ctx: &mut Context) {
             *inits = 1;
         }
         a.leave(ctx.thread_id);
+        // Wine: com_cleanup_tlsdata frees the thread's tlsdata, ole_inits with it.
+        a.ole_inits.remove(&ctx.thread_id);
     });
     revoke_ended(ctx);
+}
+
+/// OleInitialize: CoInitializeEx(NULL, COINIT_APARTMENTTHREADED), then this thread's OLE count:
+/// S_OK for its first OleInitialize, S_FALSE after. When CoInitializeEx fails (the thread is in
+/// the multithreaded apartment: RPC_E_CHANGED_MODE) that is returned and nothing is counted.
+/// The count is the thread's own, apart from the apartment's: CoUninitialize doesn't undo it.
+// Wine: dlls/ole32/ole2.c OleInitialize (COM_CurrentInfo()->ole_inits). On the process's first,
+// Wine also starts the OLE clipboard, drag and drop and shared menus. None of those exist in
+// winapi yet (no OleSetClipboard, RegisterDragDrop or OleCreateMenuDescriptor), so there is
+// nothing to start; whichever lands first starts here.
+#[win32_derive::dllexport]
+pub fn OleInitialize(ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
+    let hr = CoInitializeEx(ctx, 0, COINIT_APARTMENTTHREADED);
+    if hr & 0x8000_0000 != 0 {
+        return hr;
+    }
+    apartments(|a| {
+        let inits = a.ole_inits.entry(ctx.thread_id).or_insert(0);
+        let first = *inits == 0;
+        *inits = inits.saturating_add(1);
+        if first { S_OK } else { S_FALSE }
+    })
+}
+
+/// OleUninitialize: undoes one OleInitialize of this thread and its CoInitializeEx. With none
+/// to undo (more OleUninitialize calls than OleInitialize ones, or after a failed
+/// OleInitialize) it does nothing, CoUninitialize included.
+// Wine: dlls/ole32/ole2.c OleUninitialize ("ole_inits is already 0": return)
+#[win32_derive::dllexport]
+pub fn OleUninitialize(ctx: &mut Context) {
+    let counted = apartments(|a| match a.ole_inits.get_mut(&ctx.thread_id) {
+        Some(inits) if *inits > 0 => {
+            *inits = inits.saturating_sub(1);
+            if *inits == 0 {
+                a.ole_inits.remove(&ctx.thread_id);
+            }
+            true
+        }
+        _ => false,
+    });
+    if !counted {
+        log::warn!("OleUninitialize: ole_inits is already 0");
+        return;
+    }
+    CoUninitialize(ctx);
+}
+
+/// ReleaseStgMedium: frees what a STGMEDIUM { tymed, handle, pUnkForRelease } holds.
+/// - HGLOBAL, GDI and FILE are freed only when there is no pUnkForRelease (then the data is the
+///   releaser's). A FILE's name string is always freed.
+/// - ISTREAM and ISTORAGE are always Released.
+/// - Then tymed becomes TYMED_NULL, and pUnkForRelease is Released and set to NULL.
+// Wine: dlls/ole32/ole2.c ReleaseStgMedium
+#[win32_derive::dllexport]
+pub fn ReleaseStgMedium(ctx: &mut Context, pmedium: u32) {
+    const RELEASE: u32 = 2;
+    const TYMED_HGLOBAL: u32 = 1;
+    const TYMED_FILE: u32 = 2;
+    const TYMED_ISTREAM: u32 = 4;
+    const TYMED_ISTORAGE: u32 = 8;
+    const TYMED_GDI: u32 = 16;
+    const TYMED_MFPICT: u32 = 32;
+    const TYMED_ENHMF: u32 = 64;
+    if pmedium == 0 {
+        return;
+    }
+    let Some(m) =
+        crate::guest::bytes(&ctx.memory, pmedium, 12).and_then(|b| <[u8; 12]>::try_from(b).ok())
+    else {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "ReleaseStgMedium on an unreadable STGMEDIUM: nothing done (Windows faults)"
+        );
+        return;
+    };
+    let word = |at: std::ops::Range<usize>| {
+        m.get(at)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_le_bytes)
+    };
+    let (tymed, handle, unk) = (word(0..4), word(4..8), word(8..12));
+    let mine = unk == 0 && handle != 0;
+    match tymed {
+        TYMED_HGLOBAL if mine => {
+            crate::kernel32::GlobalFree(ctx, crate::Ptr::new(handle));
+        }
+        TYMED_FILE if handle != 0 => {
+            if unk == 0 {
+                crate::kernel32::DeleteFileW(ctx, crate::Ptr::new(handle));
+            }
+            CoTaskMemFree(ctx, handle);
+        }
+        TYMED_ISTREAM | TYMED_ISTORAGE if handle != 0 => {
+            guest_method(ctx, handle, RELEASE, &[]);
+        }
+        TYMED_GDI if mine => {
+            crate::gdi32::DeleteObject(ctx, crate::gdi32::HGDIOBJ::from_raw(handle));
+        }
+        TYMED_MFPICT if mine => {
+            // Wine also DeleteMetaFile's the METAFILEPICT's hMF; gdi32 has no metafiles.
+            crate::faked::faked!(
+                kind: "differs",
+                "ole32",
+                "ReleaseStgMedium(TYMED_MFPICT): the METAFILEPICT is freed but its hMF isn't deleted (no metafiles in gdi32)"
+            );
+            crate::kernel32::GlobalFree(ctx, crate::Ptr::new(handle));
+        }
+        TYMED_ENHMF if mine => {
+            crate::faked::faked!(
+                kind: "differs",
+                "ole32",
+                "ReleaseStgMedium(TYMED_ENHMF): the enhanced metafile isn't deleted (no DeleteEnhMetaFile in gdi32)"
+            );
+        }
+        _ => {}
+    }
+    crate::guest::write_user(&mut ctx.memory, pmedium, &0u32.to_le_bytes());
+    if unk != 0 {
+        guest_method(ctx, unk, RELEASE, &[]);
+        crate::guest::write_user(
+            &mut ctx.memory,
+            pmedium.wrapping_add(8),
+            &0u32.to_le_bytes(),
+        );
+    }
 }
 
 /// CoRegisterClassObject: `pUnk` serves `rclsid` to this apartment's CoGetClassObject and
@@ -1089,6 +1220,196 @@ pub fn WriteClassStm(ctx: &mut Context, pStm: u32, rclsid: u32) -> u32 {
     crate::ole32_stg::stream_write(ctx, pStm, rclsid, 16, 0)
 }
 
+// Wine: dlls/ole32/storage32.c StgCreateDocfile (the storage: ole32_stg/storage.rs)
+#[win32_derive::dllexport]
+pub fn StgCreateDocfile(
+    ctx: &mut Context,
+    pwcsName: u32,
+    grfMode: u32,
+    reserved: u32,
+    ppstgOpen: u32,
+) -> u32 {
+    let hr =
+        crate::ole32_stg::storage::stg_create_docfile(ctx, pwcsName, grfMode, reserved, ppstgOpen);
+    if hr == crate::com::REGDB_E_CLASSNOTREG {
+        // A layout without "dynamic ole32_stg" can't make the storage (Wine would).
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "StgCreateDocfile: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
+        );
+    }
+    hr
+}
+
+// Wine: dlls/ole32/storage32.c StgOpenStorage (the storage: ole32_stg/storage.rs)
+#[win32_derive::dllexport]
+pub fn StgOpenStorage(
+    ctx: &mut Context,
+    pwcsName: u32,
+    pstgPriority: u32,
+    grfMode: u32,
+    snbExclude: u32,
+    reserved: u32,
+    ppstgOpen: u32,
+) -> u32 {
+    let hr = crate::ole32_stg::storage::stg_open_storage(
+        ctx,
+        pwcsName,
+        pstgPriority,
+        grfMode,
+        snbExclude,
+        reserved,
+        ppstgOpen,
+    );
+    if hr == crate::com::REGDB_E_CLASSNOTREG {
+        // A layout without "dynamic ole32_stg" can't make the storage (Wine would).
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "StgOpenStorage: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
+        );
+    }
+    hr
+}
+
+// Wine: dlls/ole32/storage32.c StgCreateDocfileOnILockBytes (ole32_stg/storage.rs)
+#[win32_derive::dllexport]
+pub fn StgCreateDocfileOnILockBytes(
+    ctx: &mut Context,
+    plkbyt: u32,
+    grfMode: u32,
+    reserved: u32,
+    ppstgOpen: u32,
+) -> u32 {
+    let hr = crate::ole32_stg::storage::stg_create_docfile_on_ilockbytes(
+        ctx, plkbyt, grfMode, reserved, ppstgOpen,
+    );
+    if hr == crate::com::REGDB_E_CLASSNOTREG {
+        // A layout without "dynamic ole32_stg" can't make the storage (Wine would).
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "StgCreateDocfileOnILockBytes: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
+        );
+    }
+    hr
+}
+
+// Wine: dlls/ole32/storage32.c StgOpenStorageOnILockBytes (ole32_stg/storage.rs)
+#[win32_derive::dllexport]
+pub fn StgOpenStorageOnILockBytes(
+    ctx: &mut Context,
+    plkbyt: u32,
+    pstgPriority: u32,
+    grfMode: u32,
+    snbExclude: u32,
+    reserved: u32,
+    ppstgOpen: u32,
+) -> u32 {
+    let hr = crate::ole32_stg::storage::stg_open_storage_on_ilockbytes(
+        ctx,
+        plkbyt,
+        pstgPriority,
+        grfMode,
+        snbExclude,
+        reserved,
+        ppstgOpen,
+    );
+    if hr == crate::com::REGDB_E_CLASSNOTREG {
+        // A layout without "dynamic ole32_stg" can't make the storage (Wine would).
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "StgOpenStorageOnILockBytes: no \"dynamic ole32_stg\" in the layout: REGDB_E_CLASSNOTREG"
+        );
+    }
+    hr
+}
+
+// Wine: dlls/coml2/storage32.c StgIsStorageFile (not opened STG_E_FILENOTFOUND; the signature
+// S_OK, else S_FALSE)
+#[win32_derive::dllexport]
+pub fn StgIsStorageFile(ctx: &mut Context, fn_: u32) -> u32 {
+    crate::ole32_stg::storage::stg_is_storage_file(ctx, fn_)
+}
+
+// Wine: dlls/ole32/storage32.c StgIsStorageILockBytes (ReadAt(0, 8); the signature S_OK, else
+// S_FALSE)
+#[win32_derive::dllexport]
+pub fn StgIsStorageILockBytes(ctx: &mut Context, plkbyt: u32) -> u32 {
+    crate::ole32_stg::storage::stg_is_storage_ilockbytes(ctx, plkbyt)
+}
+
+// Wine: dlls/coml2/storage32.c WriteClassStg (NULL storage E_INVALIDARG, NULL clsid
+// STG_E_INVALIDPOINTER; IStorage::SetClass)
+#[win32_derive::dllexport]
+pub fn WriteClassStg(ctx: &mut Context, pStg: u32, rclsid: u32) -> u32 {
+    if pStg == 0 {
+        return 0x8007_0057;
+    }
+    if rclsid == 0 {
+        return crate::ole32_stg::STG_E_INVALIDPOINTER;
+    }
+    crate::ole32_stg::storage::storage_set_class(ctx, pStg, rclsid)
+}
+
+// Wine: dlls/coml2/storage32.c ReadClassStg (NULL either E_INVALIDARG; IStorage::Stat with
+// STATFLAG_NONAME: its clsid on success, the error as it is)
+#[win32_derive::dllexport]
+pub fn ReadClassStg(ctx: &mut Context, pstg: u32, pclsid: u32) -> u32 {
+    if pstg == 0 || pclsid == 0 {
+        return 0x8007_0057;
+    }
+    let p = crate::kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, 72);
+    if p == 0 {
+        return 0x8007_000e;
+    }
+    let hr = crate::ole32_stg::storage::storage_stat(ctx, pstg, p, 1);
+    if hr & 0x8000_0000 == 0
+        && let Some(id) =
+            crate::guest::bytes(&ctx.memory, p.wrapping_add(48), 16).map(|b| b.to_vec())
+    {
+        crate::guest::write_user(&mut ctx.memory, pclsid, &id);
+    }
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, p);
+    hr
+}
+
+// Wine: dlls/ole32/storage32.c WriteFmtUserTypeStg (the "\1CompObj" stream:
+// ole32_stg/storage.rs; Wine doesn't check the storage, which would fault: E_INVALIDARG here)
+#[win32_derive::dllexport]
+pub fn WriteFmtUserTypeStg(ctx: &mut Context, pstg: u32, cf: u32, lpszUserType: u32) -> u32 {
+    if pstg == 0 {
+        return 0x8007_0057;
+    }
+    crate::ole32_stg::storage::write_fmt_user_type_stg(ctx, pstg, cf, lpszUserType)
+}
+
+// Wine: dlls/ole32/storage32.c ReadFmtUserTypeStg (ole32_stg/storage.rs; a NULL storage
+// E_INVALIDARG here, Wine would fault)
+#[win32_derive::dllexport]
+pub fn ReadFmtUserTypeStg(ctx: &mut Context, pstg: u32, pcf: u32, lplpszUserType: u32) -> u32 {
+    if pstg == 0 {
+        return 0x8007_0057;
+    }
+    crate::ole32_stg::storage::read_fmt_user_type_stg(ctx, pstg, pcf, lplpszUserType)
+}
+
+// Wine: dlls/ole32/storage32.c SetConvertStg (the "\1Ole" stream's convert flag;
+// ole32_stg/storage.rs; a NULL storage E_INVALIDARG here, Wine would fault)
+#[win32_derive::dllexport]
+pub fn SetConvertStg(ctx: &mut Context, pStg: u32, fConvert: bool) -> u32 {
+    if pStg == 0 {
+        return 0x8007_0057;
+    }
+    crate::ole32_stg::storage::set_convert_stg(ctx, pStg, fConvert)
+}
+
 // Wine: dlls/coml2/storage32.c ReadClassStm (NULL arguments E_INVALIDARG; *pclsid = CLSID_NULL,
 // then IStream::Read; a failure is its error, a short read STG_E_READFAULT)
 #[win32_derive::dllexport]
@@ -1140,6 +1461,10 @@ mod run_tests;
 #[cfg(test)]
 #[path = "ole32_propvariant_tests.rs"]
 mod propvariant_tests;
+
+#[cfg(test)]
+#[path = "ole32_ole2_tests.rs"]
+mod ole2_tests;
 
 #[cfg(test)]
 mod tests {

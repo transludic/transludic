@@ -864,6 +864,7 @@ pub(crate) fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u
             0x4000_0000, /* GENERIC_WRITE */
             super::CreationDisposition::CREATE_NEW,
             0x80, // FILE_ATTRIBUTE_NORMAL
+            None,
         );
         if !h.is_invalid() {
             super::event::close(h);
@@ -1166,6 +1167,16 @@ fn create_file_mapping(
     dwMaximumSizeLow: u32,
     name: Option<String>,
 ) -> HANDLE {
+    if super::share::recorded(hFile.to_raw()) {
+        // Wine: server/fd.c check_sharing: a mapped file refuses a later open that doesn't share
+        // writing with a writable mapping, CREATE_ALWAYS over it (ERROR_USER_MAPPED_FILE), and
+        // writes to an image mapping's file. share.rs tracks handles, not mappings.
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "CreateFileMapping of a file: later CreateFile opens aren't checked against the mapping (Windows: ERROR_SHARING_VIOLATION / ERROR_USER_MAPPED_FILE)"
+        );
+    }
     if hFile.to_raw() == u32::MAX {
         // Backed by the paging file: zeroed memory of the maximum size.
         let size = dwMaximumSizeLow;

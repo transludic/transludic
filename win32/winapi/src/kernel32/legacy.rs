@@ -53,9 +53,10 @@ pub fn GlobalSize(ctx: &mut Context, hMem: u32) -> u32 {
         return 0;
     }
     let k = lock();
-    // Not a block of the heap: 0 with ERROR_INVALID_HANDLE (Wine: dlls/kernel32/heap.c
-    // LocalSize, HeapValidate first), before its header is read (GlobalSize(2) read addr-4).
-    if !k.process_heap.owns(hMem) {
+    // Not a block of the heap, or one freed (GlobalFree, issue 1409): 0 with
+    // ERROR_INVALID_HANDLE (Wine: dlls/kernel32/heap.c LocalSize, HeapValidate first), before
+    // its header is read (GlobalSize(2) read addr-4).
+    if !k.process_heap.is_live(&ctx.memory, hMem) {
         drop(k);
         super::set_last_error(6);
         return 0;

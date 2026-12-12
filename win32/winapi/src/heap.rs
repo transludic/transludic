@@ -237,6 +237,26 @@ impl Heap {
                 .any(|r| r.contains(&addr.wrapping_sub(4)))
     }
 
+    /// Whether `addr` is a block of this heap that is allocated now: owned (`owns`), and neither
+    /// waiting in a bin nor inside a free range (a freed block's address, issue 1409).
+    pub fn is_live(&self, mem: &Memory, addr: u32) -> bool {
+        if self.big.borrow().contains_key(&addr) {
+            return true;
+        }
+        if !self.owns(addr) {
+            return false;
+        }
+        let at = addr.wrapping_sub(4);
+        if mem.read::<u32>(at) & BINNED != 0 {
+            return false;
+        }
+        let f = self.freelist.borrow();
+        let i = f.nodes.partition_point(|n| n.addr <= at);
+        !i.checked_sub(1)
+            .and_then(|j| f.nodes.get(j))
+            .is_some_and(|n| n.range().contains(&at))
+    }
+
     /// The size the block at `addr` was allocated with.
     #[allow(unused)]
     pub fn size(&self, mem: &mut Memory, addr: u32) -> u32 {

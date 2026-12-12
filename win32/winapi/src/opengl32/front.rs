@@ -901,11 +901,19 @@ pub fn read_pixels(
     if width == 0 || height == 0 {
         return;
     }
+    if matches!(
+        format,
+        super::unpack::DEPTH_COMPONENT | super::unpack::STENCIL_INDEX
+    ) && super::pack::zs_supported(ty)
+    {
+        return read_depth_stencil(ctx, x, y, width, height, format, ty, pixels);
+    }
     if !super::pack::supported(format, ty) {
-        // Depth, stencil, colour index and packed types: the program's buffer is left as it was.
+        // Colour index, GL_BITMAP stencil and packed types: the program's buffer is left as it
+        // was.
         crate::faked::faked!(
             "opengl32",
-            "glReadPixels of a depth/stencil/index format or a packed type: nothing written"
+            "glReadPixels of colour index, GL_BITMAP stencil or a packed type: nothing written"
         );
         log::warn!("glReadPixels: format {format:#x} type {ty:#x} not supported");
         return;
@@ -933,6 +941,77 @@ pub fn read_pixels(
     };
     // A row past the program's memory: Windows faults in the driver; here the call stops
     // there (guest::bad_pointer).
+    for (off, row) in rows {
+        let at = pixels.checked_add(off);
+        if !at.is_some_and(|at| crate::guest::write_bytes(&mut ctx.memory, at, &row)) {
+            return crate::guest::bad_pointer("glReadPixels", at.unwrap_or(pixels));
+        }
+    }
+}
+
+/// glReadPixels of GL_DEPTH_COMPONENT or GL_STENCIL_INDEX (GL 1.1 spec 4.3.2): the window's
+/// 24-bit depth or 8-bit stencil (render/zs.rs reads them as colour), whatever glReadBuffer
+/// selects (Mesa: main/framebuffer.c renderbuffer_exists reads the depth and stencil
+/// attachments), through the depth scale and bias or the stencil index arithmetic and map,
+/// then packed as Mesa packs them (pack.rs depth_bytes, stencil_bytes). Depth to
+/// GL_UNSIGNED_INT with no scale or bias is the 24 bits replicated into 32, as Mesa's
+/// main/readpix.c read_uint_depth_pixels reads a Z24 buffer (_mesa_unpack_uint_z_row).
+/// Mesa: main/readpix.c read_depth_pixels, read_stencil_pixels.
+#[allow(clippy::too_many_arguments)]
+fn read_depth_stencil(
+    ctx: &mut Context,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
+    let Some((zs, c, align)) = with(|g| {
+        let fb = (i64::from(g.r.width), i64::from(g.r.height));
+        let c = super::pack::clip(x.into(), y.into(), width.into(), height.into(), fb)?;
+        g.flush();
+        let (cx, cy) = (i32::try_from(c.x).ok()?, i32::try_from(c.y).ok()?);
+        let (cw, ch) = (i32::try_from(c.w).ok()?, i32::try_from(c.h).ok()?);
+        let zs = g.r.read_depth_stencil(cx, cy, cw, ch);
+        // The passes changed state the front mirrors: set it again.
+        g.apply_gles();
+        Some((zs?, c, g.pack_align as usize))
+    }) else {
+        return;
+    };
+    let packed: Vec<u8> = if format == super::unpack::STENCIL_INDEX {
+        let mut s: Vec<u8> = zs
+            .chunks_exact(4)
+            .filter_map(|p| p.get(3).copied())
+            .collect();
+        super::legacy::stencil_transfer(&mut s);
+        s.into_iter()
+            .flat_map(|v| super::pack::stencil_bytes(ty, v))
+            .collect()
+    } else {
+        let scale_bias = super::legacy::depth_scale_bias();
+        zs.chunks_exact(4)
+            .flat_map(|p| {
+                let &[r, g, b, _] = p else { return Vec::new() };
+                let n = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                if ty == super::pack::e::UNSIGNED_INT && scale_bias.is_none() {
+                    return ((n << 8) | (n >> 16)).to_le_bytes().to_vec();
+                }
+                // Mesa: _mesa_unpack_float_z_row of a 24-bit unorm, z * (1.0 / 0xffffff)
+                // formed in double and cast to float once.
+                let mut d = (f64::from(n) * (1.0 / 16777215.0)) as f32;
+                if let Some((scale, bias)) = scale_bias {
+                    d = (d * scale + bias).clamp(0., 1.);
+                }
+                super::pack::depth_bytes(ty, d)
+            })
+            .collect()
+    };
+    let Some(rows) = super::pack::place_single(&packed, c, width as usize, ty, align) else {
+        return;
+    };
     for (off, row) in rows {
         let at = pixels.checked_add(off);
         if !at.is_some_and(|at| crate::guest::write_bytes(&mut ctx.memory, at, &row)) {
