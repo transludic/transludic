@@ -150,3 +150,33 @@ fn added_styles() {
         }
     });
 }
+
+/// SetWindowLong(GWL_EXSTYLE) neither sets nor clears WS_EX_TOPMOST: only SetWindowPos does
+/// (Wine: dlls/win32u/window.c set_window_long; test: dlls/user32/tests/win.c test_shell_window,
+/// "SetWindowExStyle(hwnd1, WS_EX_TOPMOST)").
+#[test]
+fn exstyle_keeps_topmost() {
+    in_own_process(concat!(module_path!(), "::exstyle_keeps_topmost"), || {
+        let mut ctx = context_of(0x20_0000);
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
+        let ctx = &mut ctx;
+        crate::guest::write_bytes(&mut ctx.memory, CLASS, b"static\0");
+        const WS_EX_TOPMOST: u32 = 0x8;
+        let h = create(ctx, 0, WS_POPUP, HWND::null());
+        SetWindowLongA(ctx, h, GWL_EXSTYLE, WS_EX_TOPMOST);
+        assert_eq!(GetWindowLongA(ctx, h, GWL_EXSTYLE) & WS_EX_TOPMOST, 0);
+        // SWP_NOSIZE | SWP_NOMOVE to HWND_TOPMOST.
+        assert!(SetWindowPos(ctx, h, 0xffff_ffff, 0, 0, 0, 0, 0x3));
+        assert_eq!(
+            GetWindowLongA(ctx, h, GWL_EXSTYLE) & WS_EX_TOPMOST,
+            WS_EX_TOPMOST
+        );
+        SetWindowLongA(ctx, h, GWL_EXSTYLE, 0);
+        assert_eq!(
+            GetWindowLongA(ctx, h, GWL_EXSTYLE) & WS_EX_TOPMOST,
+            WS_EX_TOPMOST
+        );
+        assert!(DestroyWindow(ctx, h));
+    });
+}
