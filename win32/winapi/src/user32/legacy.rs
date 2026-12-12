@@ -269,6 +269,13 @@ fn set_windows_hook(
     const WH_CBT: i32 = 5;
     if id == WH_CBT {
         log::info!("{func}({id}): accepted");
+        // (Wine's win32u calls WH_CBT hooks for HCBT_ACTIVATE, HCBT_SETFOCUS, HCBT_MINMAX,
+        // HCBT_MOVESIZE, HCBT_CLICKSKIPPED, HCBT_KEYSKIPPED, HCBT_QS and HCBT_CREATEWND /
+        // DESTROYWND / SYSCOMMAND; only the last three are called here.)
+        crate::faked::faked!(
+            "user32",
+            "SetWindowsHookEx(WH_CBT): only HCBT_CREATEWND, HCBT_DESTROYWND and HCBT_SYSCOMMAND are delivered (no HCBT_ACTIVATE, SETFOCUS, MINMAX, MOVESIZE, CLICKSKIPPED, KEYSKIPPED, QS)"
+        );
     } else {
         log::info!("{func}({id}): accepted, not called");
         crate::faked::faked!(

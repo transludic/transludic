@@ -609,10 +609,10 @@ fn parent_and_owner(hwnd_parent: u32, style: u32) -> Option<(u32, u32)> {
 
 /// The WH_CBT hooks' HCBT_CREATEWND for a window just made: wParam the window, lParam a
 /// CBT_CREATEWND {lpcs, hwndInsertAfter = HWND_TOP} (on the guest stack) whose CREATESTRUCT
-/// holds `cs` (CREATESTRUCT order). false: a hook refused it. Wine: dlls/win32u/window.c
-/// NtUserCreateWindowEx (before WM_NCCREATE; a nonzero result frees the window and returns 0,
-/// with no last error set).
-fn cbt_create_allowed(ctx: &mut Context, hwnd: u32, wide: bool, cs: [u32; 12]) -> bool {
+/// holds `cs` (CREATESTRUCT order). The CREATESTRUCT as the hooks left it, which creation goes
+/// on from; None: a hook refused it. Wine: dlls/win32u/window.c NtUserCreateWindowEx (before
+/// WM_NCCREATE; a nonzero result frees the window and returns 0, with no last error set).
+fn cbt_create(ctx: &mut Context, hwnd: u32, wide: bool, cs: [u32; 12]) -> Option<[u32; 12]> {
     const WH_CBT: i32 = 5;
     const HCBT_CREATEWND: i32 = 3;
     if super::hooks::first_is_unicode(ctx, WH_CBT).is_some_and(|u| u != wide) {
@@ -634,7 +634,16 @@ fn cbt_create_allowed(ctx: &mut Context, hwnd: u32, wide: bool, cs: [u32; 12]) -
     ctx.cpu.regs.esp = at;
     let r = super::hooks::call_hooks(ctx, WH_CBT, HCBT_CREATEWND, hwnd, cbtc);
     ctx.cpu.regs.esp = saved_esp;
-    r == 0
+    if r != 0 {
+        return None;
+    }
+    let mut out = cs;
+    for (i, v) in out.iter_mut().enumerate() {
+        *v = ctx
+            .memory
+            .read::<u32>(at.wrapping_add(4u32.wrapping_mul(i as u32)));
+    }
+    Some(out)
 }
 
 /// CreateWindowEx for a class registered with RegisterClassEx. Returns None for classes
@@ -738,7 +747,7 @@ pub fn create_window_ex(
         );
         hwnd
     };
-    if !cbt_create_allowed(
+    let Some(cs) = cbt_create(
         ctx,
         hwnd,
         wide,
@@ -746,14 +755,60 @@ pub fn create_window_ex(
             param, hinstance, menu, parent, h as u32, w as u32, y as u32, x as u32, style, name,
             class, ex_style,
         ],
-    ) {
+    ) else {
+        // (Wine: free_window_handle only; the caller's hMenu is untouched.)
         log::warn!("CreateWindowEx: creation refused by a WH_CBT hook");
         state().windows.borrow_mut().windows.remove(&hwnd);
-        if has_menu && menu != 0 {
-            super::DestroyMenu(ctx, menu);
-        }
+        return Some(HWND::null());
+    };
+    // A hook that destroyed the window: Wine's get_win_ptr after the hook fails, NULL.
+    if !is_window(hwnd) {
+        log::warn!("CreateWindowEx: the window was destroyed by a WH_CBT hook");
         return Some(HWND::null());
     }
+    // Creation goes on from the hooks' CREATESTRUCT (Wine: create_window's cs after
+    // call_hooks): the rect from cs.x/y/cx/cy, the menu (set_window_menu, or a child's id)
+    // and ex style from it, and WM_NCCREATE/WM_CREATE get it. Its class, parent and style
+    // aren't applied, as in Wine (the window already has them).
+    let [
+        param,
+        hinstance,
+        cs_menu,
+        _,
+        h,
+        w,
+        y,
+        x,
+        cs_style,
+        cs_name,
+        _,
+        ex_style,
+    ] = cs;
+    let [h, w, y, x] = [h as i32, w as i32, y as i32, x as i32];
+    if cs_menu != menu && has_menu && cs_menu != 0 && !super::menu::is_menu(cs_menu) {
+        state().windows.borrow_mut().windows.remove(&hwnd);
+        crate::kernel32::set_last_error(1401); // ERROR_INVALID_MENU_HANDLE
+        return Some(HWND::null());
+    }
+    let menu = cs_menu;
+    let title = if cs_name == name {
+        title
+    } else if cs_name == 0 {
+        String::new()
+    } else {
+        name_text(ctx, cs_name, wide)
+    };
+    let name = cs_name;
+    let _ = with_window(HWND::from_raw(hwnd), |wi| {
+        wi.id = menu;
+        wi.ex_style = ex_style;
+        wi.rect = RECT {
+            left: x,
+            top: y,
+            right: x.wrapping_add(w),
+            bottom: y.wrapping_add(h),
+        };
+    });
     log::info!("CreateWindowEx({key:?}, {title:?}, {w}x{h}, style {style:#x}) = {hwnd:#x}");
     state()
         .windows
@@ -778,8 +833,8 @@ pub fn create_window_ex(
     let cs = (saved_esp - 0x40) & !0xf;
     ctx.cpu.regs.esp = cs;
     for (i, v) in [
-        param, hinstance, menu, parent, h as u32, w as u32, y as u32, x as u32, style, name, class,
-        ex_style,
+        param, hinstance, menu, parent, h as u32, w as u32, y as u32, x as u32, cs_style, name,
+        class, ex_style,
     ]
     .iter()
     .enumerate()
@@ -1947,15 +2002,22 @@ pub fn create_dialog(
     };
     // (Wine creates a dialog with CreateWindowEx, so its hooks see HCBT_CREATEWND: class
     // "#32770" as its atom, WS_POPUP, no name, at 0,0 of size 0.)
-    if !cbt_create_allowed(
-        ctx,
-        hwnd,
-        false,
-        [param, 0, 0, parent, 0, 0, 0, 0, WS_POPUP, 0, atom as u32, 0],
-    ) {
+    let cs = [param, 0, 0, parent, 0, 0, 0, 0, WS_POPUP, 0, atom as u32, 0];
+    let Some(hooked) = cbt_create(ctx, hwnd, false, cs) else {
         log::warn!("CreateDialogParam: creation refused by a WH_CBT hook");
         state().windows.borrow_mut().windows.remove(&hwnd);
         return HWND::null();
+    };
+    // A hook that destroyed the dialog: NULL (Wine: create_window's get_win_ptr fails).
+    if !is_window(hwnd) {
+        log::warn!("CreateDialogParam: the dialog was destroyed by a WH_CBT hook");
+        return HWND::null();
+    }
+    if hooked != cs {
+        crate::faked::faked!(
+            "user32",
+            "CreateDialogParam: a WH_CBT hook's HCBT_CREATEWND CREATESTRUCT changes aren't applied"
+        );
     }
     super::dialog::init_info(hwnd, default_id);
     log::info!("CreateDialogParam: dialog {hwnd:#x} (no controls)");

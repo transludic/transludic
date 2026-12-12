@@ -48,6 +48,8 @@ mod rect;
 mod resource;
 pub(crate) mod script;
 #[cfg(test)]
+mod tests_cbt_review;
+#[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
 mod tests_dialog_proc;
