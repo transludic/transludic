@@ -27,30 +27,3 @@ pub fn Rectangle(
     );
     true
 }
-
-/// Wine: dlls/win32u/dib.c NtGdiStretchDIBitsInternal (a DIB stretched onto the DC). Not done
-/// here: 0, the failure value (faked; programs fall back to SetDIBitsToDevice or DirectDraw).
-/// Strict import gate (StarCraft's smackw32.dll): it was unimplemented.
-#[win32_derive::dllexport]
-pub fn StretchDIBits(
-    _ctx: &mut Context,
-    _hdc: HDC,
-    _xDest: i32,
-    _yDest: i32,
-    _wDest: i32,
-    _hDest: i32,
-    _xSrc: i32,
-    _ySrc: i32,
-    _wSrc: i32,
-    _hSrc: i32,
-    _lpBits: u32,
-    _lpbmi: u32,
-    _iUsage: u32,
-    _rop: u32,
-) -> i32 {
-    crate::faked::faked!(
-        "gdi32",
-        "StretchDIBits: nothing drawn (0, the failure value)"
-    );
-    0
-}
