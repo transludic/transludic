@@ -17,6 +17,8 @@ pub mod surface;
 mod surface1;
 mod surface7;
 #[cfg(test)]
+mod tests_color_key;
+#[cfg(test)]
 mod tests_dc_pitch;
 #[cfg(test)]
 mod tests_display_mode;
