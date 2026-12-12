@@ -79,6 +79,11 @@ fn remove_directory_w_cwd_and_wildcards() {
             assert!(dir.join("TEMP").join("Please Remove Me").is_dir());
             assert!(SetCurrentDirectoryW(&mut ctx, Ptr::new(root)));
             assert!(RemoveDirectoryW(&mut ctx, Ptr::new(tmp)));
+            // path.c test_GetLongPathNameW 1335: a \\?\ path is no wildcard.
+            let pre = put_w(&mut ctx, 0x2300, "\\\\?\\C:\\TEMP\\Prefixed");
+            assert!(CreateDirectoryW(&mut ctx, Ptr::new(pre), 0));
+            assert!(RemoveDirectoryW(&mut ctx, Ptr::new(pre)));
+            assert!(!dir.join("TEMP").join("Prefixed").exists());
             for wild in ["C:\\TEMP\\Please Remove Me?", "C:\\TEMP\\Please Remove Me*"] {
                 let p = put_w(&mut ctx, 0x2200, wild);
                 set_last_error(0xdead_beef);

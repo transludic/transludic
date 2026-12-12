@@ -797,7 +797,10 @@ fn create_directory(name: Option<&str>, what: &str) -> bool {
 // STATUS_OBJECT_NAME_INVALID; the PEB's CurrentDirectory.Handle makes it
 // STATUS_SHARING_VIOLATION)
 fn remove_dir_refusal(name: &str) -> Option<u32> {
-    if name.contains(['?', '*']) {
+    // The \\?\ prefix (a path not to be normalised; path.c test_GetLongPathNameW removes one)
+    // isn't a wildcard.
+    let rest = name.strip_prefix("\\\\?\\").unwrap_or(name);
+    if rest.contains(['?', '*']) {
         return Some(123); // ERROR_INVALID_NAME
     }
     let target = resolve_real(name);
