@@ -286,7 +286,7 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
     let state = std::sync::Arc::new(std::sync::Mutex::new(ChildState {
         child: Some(child),
         pid,
-        tid: pid + 4,
+        tid: pid.wrapping_add(4),
         exit: None,
     }));
     let mut k = lock();
@@ -304,7 +304,7 @@ pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
         process: process.to_raw(),
         thread: thread.to_raw(),
         pid,
-        tid: pid + 4,
+        tid: pid.wrapping_add(4),
     })
 }
 
@@ -356,8 +356,11 @@ pub(crate) fn parse_environment(units: &[u16]) -> Vec<(String, String)> {
         .filter(|e| !e.is_empty())
         .filter_map(|e| {
             // "=C:=C:\dir": the name may start with '='.
-            let at = e.get(1..)?.find('=')? + 1;
-            Some((e.get(..at)?.to_string(), e.get(at + 1..)?.to_string()))
+            let at = e.get(1..)?.find('=')?.checked_add(1)?;
+            Some((
+                e.get(..at)?.to_string(),
+                e.get(at.checked_add(1)?..)?.to_string(),
+            ))
         })
         .collect()
 }

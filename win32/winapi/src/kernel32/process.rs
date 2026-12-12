@@ -332,6 +332,7 @@ pub fn GetProcessHeap(_ctx: &mut Context) -> HANDLE {
     lock().process_heap.addr
 }
 
+// Wine: dlls/kernelbase/process.c TerminateProcess (NULL: ERROR_INVALID_HANDLE)
 #[win32_derive::dllexport]
 pub fn TerminateProcess(ctx: &mut Context, hProcess: HANDLE, uExitCode: u32) -> bool {
     // The program's own process (the CRT's abort path, or the end of a fatal error box) exits
@@ -470,7 +471,8 @@ fn read_environment(ctx: &Context, block: u32, flags: u32) -> Option<Vec<(String
     let mut prev = 1u16;
     for i in 0..0x1_0000u32 {
         let u = if wide {
-            ctx.memory.read::<u16>(block.wrapping_add(2 * i))
+            ctx.memory
+                .read::<u16>(block.wrapping_add(i.wrapping_mul(2)))
         } else {
             super::nls::cp1252_to_unicode(ctx.memory.read::<u8>(block.wrapping_add(i)))
         };

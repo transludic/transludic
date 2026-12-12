@@ -41,6 +41,7 @@ fn put_str(ctx: &mut Context, buf: u32, size: u32, s: &str, wide: bool) -> u32 {
     need
 }
 
+// Wine: dlls/kernelbase/process.c GetCurrentProcessId (the TEB's ClientId.UniqueProcess)
 #[win32_derive::dllexport]
 pub fn GetCurrentProcessId(_ctx: &mut Context) -> u32 {
     current_process_id()
