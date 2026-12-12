@@ -67,5 +67,12 @@ fn builtin_classes_create() {
             assert_ne!(h.to_raw(), 1, "CreateWindowEx({name}): the host window");
             assert!(DestroyWindow(ctx, h));
         }
+        // No silent stand-in: registering one is logged.
+        assert!(
+            crate::faked::snapshot()
+                .iter()
+                .any(|s| s.2.contains("DefWindowProc stand-in") && s.3 > 0),
+            "the stand-in classes aren't logged as faked"
+        );
     });
 }
