@@ -233,3 +233,81 @@ fn keydest_uses_the_source_surfaces_key() {
         },
     );
 }
+
+/// The `iid` interface of surface `s` (QueryInterface through IDirectDrawSurface).
+fn query(ctx: &mut Context, s: u32, iid: &str) -> u32 {
+    const IID: u32 = 0x22a0;
+    let g = crate::iids::KNOWN
+        .iter()
+        .find(|(n, _, _)| *n == iid)
+        .map(|(_, g, _)| *g)
+        .unwrap_or_else(|| panic!("no IID {iid}"));
+    assert!(crate::guest::write_bytes(&mut ctx.memory, IID, &g));
+    assert_eq!(IDirectDrawSurface::QueryInterface(ctx, s, IID, OUT), DD::OK);
+    rd(ctx, OUT)
+}
+
+/// ddraw4.c:15976, ddraw7.c:15610 and ddraw1.c:13183 (Windows; todo_wine, Wine takes the
+/// source's key for every version): a DDBLT_KEYDEST Blt through IDirectDrawSurface4 or 7 takes
+/// the DESTINATION surface's DESTBLT key (0xff0000), so only pixels 0 and 1 change (issue 1494).
+#[test]
+fn keydest_through_v4_and_v7_uses_the_destinations_key() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::keydest_through_v4_and_v7_uses_the_destinations_key"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dd = new_ddraw(ctx);
+            let dst = surface32(ctx, dd, 6, true, None);
+            let src = surface32(ctx, dd, 6, true, None);
+            set_key(ctx, dst, DDCKEY_SRCBLT, Some(0x0000_ff00));
+            set_key(ctx, dst, DDCKEY_DESTBLT, Some(0x00ff_0000));
+            set_key(ctx, src, DDCKEY_SRCBLT, Some(0x0000_00ff));
+            set_key(ctx, src, DDCKEY_DESTBLT, Some(0x0000_00aa));
+            put(
+                ctx,
+                src,
+                &[
+                    0x0000_00ff,
+                    0x0000_00aa,
+                    0x00ff_0000,
+                    0x0000_ff00,
+                    0x0000_1100,
+                    0x0011_0000,
+                ],
+            );
+            let dst_px = [
+                0x00ff_0000,
+                0x00ff_0000,
+                0x0000_1100,
+                0x0000_1100,
+                0x0000_00aa,
+                0x0000_00aa,
+            ];
+            let want = [
+                0x0000_00ff,
+                0x0000_00aa,
+                0x0000_1100,
+                0x0000_1100,
+                0x0000_00aa,
+                0x0000_00aa,
+            ];
+            clear(ctx, FX, 100);
+            wr(ctx, FX, 100);
+            for iid in ["IID_IDirectDrawSurface4", "IID_IDirectDrawSurface7"] {
+                let (dst_n, src_n) = (query(ctx, dst, iid), query(ctx, src, iid));
+                put(ctx, dst, &dst_px);
+                let hr = if iid.ends_with('4') {
+                    IDirectDrawSurface4::Blt(ctx, dst_n, 0, src_n, 0, DDBLT_KEYDEST, FX)
+                } else {
+                    IDirectDrawSurface7::Blt(ctx, dst_n, 0, src_n, 0, DDBLT_KEYDEST, FX)
+                };
+                assert_eq!(hr, DD::OK);
+                assert_eq!(get(ctx, dst, 6), want, "KEYDEST through {iid}");
+            }
+        },
+    );
+}
