@@ -43,12 +43,12 @@ const MSGP: u32 = 0x1_0800;
 const WCX: u32 = 0x1_0900;
 const HANDLES: u32 = 0x1_0a00;
 
-fn makelong(lo: u32, hi: u32) -> u32 {
+pub(super) fn makelong(lo: u32, hi: u32) -> u32 {
     lo | hi << 16
 }
 
 /// A context with a process heap (1 MB at 1 MB) for the window's pixels.
-fn context() -> Context {
+pub(super) fn context() -> Context {
     let ctx = context_of(0x20_0000);
     crate::kernel32::init_state(0, 0..0);
     crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
@@ -57,7 +57,7 @@ fn context() -> Context {
 
 /// A shown popup window of a class whose procedure (CALLBACK_4) answers WM_NCCREATE with TRUE
 /// and the rest with 0; validated, its queue emptied.
-fn window(ctx: &mut Context) -> HWND {
+pub(super) fn window(ctx: &mut Context) -> HWND {
     ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(|ctx: &mut Context, _addr, a| {
             ctx.cpu.regs.eax = (a[1] == WM_NCCREATE) as u32;
@@ -89,12 +89,12 @@ fn window(ctx: &mut Context) -> HWND {
     hwnd
 }
 
-fn peek(ctx: &mut Context, flags: u32) -> Option<u32> {
+pub(super) fn peek(ctx: &mut Context, flags: u32) -> Option<u32> {
     PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, flags)
         .then(|| ctx.memory.read::<[u32; 7]>(MSGP)[1])
 }
 
-fn drain(ctx: &mut Context) {
+pub(super) fn drain(ctx: &mut Context) {
     for _ in 0..1000 {
         if peek(ctx, PM_REMOVE).is_none() {
             return;

@@ -372,6 +372,15 @@ pub fn WaitForSingleObjectEx(
     wait_handles_ex(ctx, &[hHandle], false, dwMilliseconds, bAlertable)
 }
 
+/// Whether `h` is an object wait_handles can wait on (an event, mutex, semaphore, waitable
+/// timer or thread); anything else makes the wait fail with WAIT_FAILED.
+pub(crate) fn waitable(h: HANDLE) -> bool {
+    lock()
+        .objects
+        .get_mut(h)
+        .is_some_and(|o| try_claim(o, 0, false).is_some())
+}
+
 pub(crate) fn read_handles(ctx: &Context, count: u32, handles: Ptr<u32>) -> Vec<HANDLE> {
     (0..count.min(64))
         .map(|i| HANDLE::from_raw(ctx.memory.read::<u32>(handles.addr + 4 * i)))

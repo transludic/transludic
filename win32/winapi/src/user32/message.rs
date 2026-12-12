@@ -61,9 +61,6 @@ pub struct MessageQueue {
     /// cleared by GetQueueStatus for the kinds it asks about and by PeekMessage/GetMessage for
     /// the kinds they look at).
     changed: u32,
-    /// Whether a window needed painting when the bits were last worked out: QS_PAINT's changed
-    /// bit is set when one starts to (Wine: server/queue.c inc_queue_paint_count).
-    paint_seen: bool,
 }
 
 /// A queued message and its QS_* kind: a posted message's is QS_POSTMESSAGE|QS_ALLPOSTMESSAGE
@@ -86,8 +83,13 @@ pub(crate) const QS_SENDMESSAGE: u32 = 0x0040;
 pub(crate) const QS_HOTKEY: u32 = 0x0080;
 pub(crate) const QS_ALLPOSTMESSAGE: u32 = 0x0100;
 pub(crate) const QS_RAWINPUT: u32 = 0x0400;
+pub(crate) const QS_TOUCH: u32 = 0x0800;
+pub(crate) const QS_POINTER: u32 = 0x1000;
 pub(crate) const QS_SMRESULT: u32 = 0x8000;
-pub(crate) const QS_INPUT: u32 = QS_KEY | QS_MOUSEMOVE | QS_MOUSEBUTTON | QS_RAWINPUT;
+// Wine: include/winuser.h QS_INPUT (with QS_TOUCH and QS_POINTER, so QS_ALLINPUT is 0x1cff:
+// a Win8+ SDK build passes them). No touch or pointer input arrives here.
+pub(crate) const QS_INPUT: u32 =
+    QS_KEY | QS_MOUSEMOVE | QS_MOUSEBUTTON | QS_RAWINPUT | QS_TOUCH | QS_POINTER;
 pub(crate) const QS_ALLINPUT: u32 =
     QS_INPUT | QS_POSTMESSAGE | QS_TIMER | QS_PAINT | QS_HOTKEY | QS_SENDMESSAGE;
 const QS_POSTED: u32 = QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
@@ -291,6 +293,17 @@ pub fn WaitMessage(_ctx: &mut Context) -> bool {
     true
 }
 
+/// A window started to need painting (its update region or internal paint went from none to
+/// some): QS_PAINT's changed bit is set, so a wait for it ends. Wine: server/window.c
+/// inc_window_paint_count -> server/queue.c inc_queue_paint_count -> set_queue_bits(QS_PAINT)
+/// on each window's 0 -> 1.
+pub(crate) fn paint_needed() {
+    match state().message_queue.try_borrow_mut() {
+        Ok(mut queue) => queue.changed |= QS_PAINT,
+        Err(_) => log::warn!("paint_needed: the message queue is in use; QS_PAINT not set"),
+    }
+}
+
 /// The calling thread's queue (wake bits, changed bits), after taking in pending input and due
 /// SetTimer timers. The main thread's queue has every kind; another thread's has only what was
 /// posted to it (PostThreadMessage, PostQuitMessage), and its changed bits are its wake bits
@@ -361,14 +374,10 @@ impl MessageQueue {
         if self.quit.is_some() {
             wake |= QS_POSTED;
         }
-        let paint = super::paint::window_to_repaint().is_some();
-        if paint {
+        // (QS_PAINT's changed bit is set when a window starts to need painting: paint_needed.)
+        if super::paint::has_window_to_repaint() {
             wake |= QS_PAINT;
-            if !self.paint_seen {
-                self.changed |= QS_PAINT;
-            }
         }
-        self.paint_seen = paint;
         (wake, self.changed)
     }
 
@@ -1518,8 +1527,14 @@ fn accelerators(ctx: &Context, table: u32) -> Vec<(u16, u16, u16)> {
     let mut out = Vec::new();
     let mut at = table;
     while table != 0 && out.len() < 0x1000 {
-        let Some(b) = crate::guest::bytes(&ctx.memory, at, 8) else { break };
-        let w = |i: usize| b.get(i..i.saturating_add(2)).and_then(|c| c.try_into().ok()).map_or(0, u16::from_le_bytes);
+        let Some(b) = crate::guest::bytes(&ctx.memory, at, 8) else {
+            break;
+        };
+        let w = |i: usize| {
+            b.get(i..i.saturating_add(2))
+                .and_then(|c| c.try_into().ok())
+                .map_or(0, u16::from_le_bytes)
+        };
         let (flags, key, cmd) = (w(0), w(2), w(4));
         out.push((flags & 0x7f, key, cmd));
         if flags & 0x80 != 0 {
@@ -1545,9 +1560,21 @@ const FALT: u16 = 0x10;
 /// WM_INITMENU/WM_INITMENUPOPUP is sent and no menu item's state (nor capture or a disabled
 /// window, which Wine checks only for menu commands) holds the command back, reported.
 // provenance: wine-informed dlls/win32u/menu.c translate_accelerator, NtUserTranslateAccelerator
-fn translate_accelerator(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: u32, ansi: bool) -> i32 {
-    let Some(b) = crate::guest::bytes(&ctx.memory, msg, 16) else { return 0 };
-    let d = |i: usize| b.get(i..i.saturating_add(4)).and_then(|c| c.try_into().ok()).map_or(0, u32::from_le_bytes);
+fn translate_accelerator(
+    ctx: &mut Context,
+    hwnd: HWND,
+    table: HACCEL,
+    msg: u32,
+    ansi: bool,
+) -> i32 {
+    let Some(b) = crate::guest::bytes(&ctx.memory, msg, 16) else {
+        return 0;
+    };
+    let d = |i: usize| {
+        b.get(i..i.saturating_add(4))
+            .and_then(|c| c.try_into().ok())
+            .map_or(0, u32::from_le_bytes)
+    };
     let (message, mut wparam, lparam) = (d(4), d(8), d(12));
     const WM_KEYDOWN: u32 = 0x100;
     const WM_CHAR: u32 = 0x102;
@@ -1588,7 +1615,10 @@ fn translate_accelerator(ctx: &mut Context, hwnd: HWND, table: HACCEL, msg: u32,
         }
         // (Wine checks capture, a disabled window and the item's state only for a command found
         // in the window's or system menu; there are no menus here, so it is always sent.)
-        crate::faked::faked!("user32", "TranslateAccelerator: no menu, no WM_INITMENU and no menu item state check");
+        crate::faked::faked!(
+            "user32",
+            "TranslateAccelerator: no menu, no WM_INITMENU and no menu item state check"
+        );
         const WM_COMMAND: u32 = 0x111;
         super::send_message(ctx, hwnd.to_raw(), WM_COMMAND, 0x10000 | u32::from(cmd), 0);
         return 1;

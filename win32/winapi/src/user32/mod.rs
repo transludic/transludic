@@ -1,8 +1,8 @@
+#[cfg(test)]
+mod accel_tests;
 mod caret;
 #[cfg(test)]
 mod caret_tests;
-#[cfg(test)]
-mod accel_tests;
 mod cursor_file;
 #[cfg(test)]
 mod cursor_file_tests;
@@ -18,27 +18,29 @@ mod keystate_tests;
 mod legacy;
 mod menu;
 #[cfg(test)]
-mod menu_tests;
-#[cfg(test)]
 mod menu_review_tests;
+#[cfg(test)]
+mod menu_tests;
 mod message;
 mod misc;
 mod msgbox_ex;
 mod oem;
 pub(crate) mod paint;
+#[cfg(test)]
+mod queue_status_tests;
 mod rect;
 mod resource;
 pub(crate) mod script;
-mod text;
 #[cfg(test)]
-mod tlj_basics_tests;
-mod window;
-#[cfg(test)]
-mod queue_status_tests;
+mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_thread_quit;
 #[cfg(test)]
 mod tests_wndproc_guard;
+mod text;
+#[cfg(test)]
+mod tlj_basics_tests;
+mod window;
 #[cfg(test)]
 mod wine_tests;
 mod winstation;
@@ -52,13 +54,13 @@ use std::{
 };
 
 pub use caret::*;
+pub use cursor_file::*;
 pub use dde::*;
 pub use dialog::*;
 pub use display::*;
 pub use extra::*;
 pub use input::*;
 pub use legacy::*;
-pub use cursor_file::*;
 pub use menu::*;
 pub use message::*;
 pub use misc::*;
