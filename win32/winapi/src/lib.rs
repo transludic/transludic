@@ -94,6 +94,7 @@ pub mod ntdll;
 pub mod ole32;
 /// The compound file format (structured storage's container), from [MS-CFB].
 pub mod ole32_cfb;
+pub mod ole32_clip;
 mod ole32_inproc;
 #[cfg(test)]
 mod ole32_inproc_tests;
@@ -343,6 +344,8 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("ole32_stg", ole32_stg::IStorage::EXPORTS),
     ("ole32_stg", ole32_stg::StgStream::EXPORTS),
     ("ole32_stg", ole32_stg::IEnumSTATSTG::EXPORTS),
+    // OleGetClipboard's IDataObject (ole32_clip.rs), opt-in with "dynamic ole32_clip".
+    ("ole32_clip", ole32_clip::IDataObject::EXPORTS),
     // WinG (wing32.rs), which programs load by name (Smacker's SMACKW32.DLL does), opt-in with
     // "dynamic wing32": a separate DLL name, so no other program's builtins renumber.
     ("wing32", wing32::EXPORTS),

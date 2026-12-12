@@ -164,7 +164,8 @@ fn tlj_basics() {
         assert!(!OemToCharA(ctx, src, 0xffff_fff0), "unwritable destination");
         assert_eq!(crate::kernel32::last_error(), 998);
 
-        // In place (source and destination the same buffer, as Wine's test does).
+        // In place: Microsoft's CharToOemA/CharToOemBuffA/OemToCharA/OemToCharBuffA docs: as ANSI
+        // functions the string can be translated in place, lpszDst the same address as lpszSrc.
         put(ctx, src, &[0xc0, 0xa9, b'x', 0]);
         assert!(CharToOemA(ctx, src, src));
         assert_eq!(get(ctx, src, 4), [b'A', b'c', b'x', 0]);
