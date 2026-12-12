@@ -428,16 +428,24 @@ fn draw_text(
             "DrawText DT_MODIFYSTRING: the string left as it was"
         );
     }
+    // Wine: DrawTextExW's invert_y: with the y axis pointing up (MM_HIENGLISH and the other
+    // metric modes), lines go down by subtracting, and the last line is the one below bottom.
+    let invert_y = gdi32::dc_y_inverted(hdc);
     let mut count = s.len();
     let mut start = 0usize;
     let mut max_width = 0;
     loop {
-        let next_y = y.saturating_add(if flags & DT_EDITCONTROL != 0 {
+        let step = if flags & DT_EDITCONTROL != 0 {
             lh.saturating_mul(2).saturating_sub(1)
         } else {
             lh
-        });
-        let last_line = flags & DT_NOCLIP == 0 && next_y > rect.3;
+        };
+        let last_line = flags & DT_NOCLIP == 0
+            && if invert_y {
+                y.saturating_sub(step) < rect.3
+            } else {
+                y.saturating_add(step) > rect.3
+            };
         let old_count = count;
         let rest = s.get(start..).unwrap_or_default();
         let line = next_line(hdc, rest, &mut count, width, flags, last_line, tabwidth, lh);
@@ -522,7 +530,11 @@ fn draw_text(
         } else if line.cx > max_width {
             max_width = line.cx;
         }
-        y = y.saturating_add(lh);
+        y = if invert_y {
+            y.saturating_sub(lh)
+        } else {
+            y.saturating_add(lh)
+        };
         if count == 0 || last_line {
             break;
         }
@@ -1105,6 +1117,7 @@ mod tests {
         let r = GetTabbedTextExtentW(&mut ctx, hdc, STR, 3, 1, RECT);
         assert_eq!(r & 0xffff, (100 + w(hdc, "b")) as u32);
     }
+
     /// Wine's text.c:103: in MM_HIENGLISH (y up) DT_CALCRECT lays lines downward, so the
     /// rectangle's bottom comes back negative and the height negative too.
     #[test]
