@@ -1,5 +1,6 @@
 mod apc;
 mod change;
+mod child;
 mod comm;
 mod console;
 mod console_wine;
@@ -56,6 +57,7 @@ mod wide;
 
 pub use apc::*;
 pub use change::*;
+pub use child::{PARENT_PID_VAR, PROCESS_ID_VAR, Spawner, set_spawner};
 pub use comm::*;
 pub use console::*;
 pub use datetime_format::*;
@@ -97,6 +99,8 @@ mod locale_tests;
 mod sort_locale_tests;
 #[cfg(test)]
 mod test_tmpdir;
+#[cfg(test)]
+mod tests_child;
 #[cfg(test)]
 mod tests_cow;
 #[cfg(test)]

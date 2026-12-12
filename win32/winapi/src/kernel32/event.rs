@@ -22,6 +22,8 @@ pub enum Object {
     FileMapping(crate::kernel32::FileMapping),
     /// An anonymous pipe's end (pipe.rs).
     Pipe(crate::kernel32::PipeEnd),
+    /// A child process's process or thread handle (child.rs).
+    Process(crate::kernel32::child::Process),
 }
 
 impl Object {
@@ -36,6 +38,7 @@ impl Object {
             Object::Timer(t) => Some(&mut t.refs),
             Object::FileMapping(m) => Some(&mut m.refs),
             Object::Pipe(p) => Some(&mut p.refs),
+            Object::Process(p) => Some(&mut p.refs),
             _ => None,
         }
     }
@@ -171,6 +174,8 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
     Some(match obj {
         Object::Thread(t) => t.exit_code.is_some(),
+        // A child process (or its thread): signalled once it has exited.
+        Object::Process(p) => p.exit_code().is_some(),
         Object::Event(e) => {
             let s = e.signaled;
             if s && claim && !e.manual_reset {
@@ -364,10 +369,9 @@ fn wait_handles_held(
                     _ => None,
                 })
                 .min();
-            match (winmm, due) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }
+            // A child process among them: polled every 10 ms (its exit wakes nothing here).
+            let child = crate::kernel32::child::any_child(&k, handles).then_some(10);
+            [winmm, due, child].into_iter().flatten().min()
         },
     );
     // The wait is over: give back its references before any APC runs (one may never return).
