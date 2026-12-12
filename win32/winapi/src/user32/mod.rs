@@ -24,6 +24,8 @@ mod tests_fullscreen;
 #[cfg(test)]
 mod window_tree_tests;
 pub use mfc::*;
+#[cfg(test)]
+mod fillrect_tests;
 pub(crate) mod guestmem;
 pub(crate) mod hooks;
 #[cfg(test)]
@@ -38,13 +40,21 @@ mod menu;
 #[cfg(test)]
 mod menu_hilite_tests;
 #[cfg(test)]
+mod menu_info_tests;
+#[cfg(test)]
+mod menu_iteminfo_tests;
+#[cfg(test)]
 mod menu_review_tests;
+#[cfg(test)]
+mod menu_sysmenu_tests;
 #[cfg(test)]
 mod menu_tests;
 #[cfg(test)]
 mod menu_track_tests;
 mod message;
 mod misc;
+#[cfg(test)]
+mod monitorinfo_tests;
 mod msgbox_ex;
 #[cfg(test)]
 mod ncframe_tests;
@@ -55,6 +65,8 @@ mod queue_status_tests;
 mod rect;
 mod resource;
 pub(crate) mod script;
+#[cfg(test)]
+mod scrollinfo_tests;
 #[cfg(test)]
 mod tests_cbt_review;
 #[cfg(test)]
@@ -80,10 +92,14 @@ mod tests_thread_quit;
 #[cfg(test)]
 mod tests_wndproc_guard;
 #[cfg(test)]
+mod tests_wndproc_kind;
+#[cfg(test)]
 mod tests_wsprintf_bounds;
 mod text;
 #[cfg(test)]
 mod tlj_basics_tests;
+#[cfg(test)]
+mod tljgaps_tests;
 mod window;
 #[cfg(test)]
 mod wine_tests;
