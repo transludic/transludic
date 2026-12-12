@@ -6,6 +6,8 @@ mod activate_tests;
 mod caret;
 #[cfg(test)]
 mod caret_tests;
+#[cfg(test)]
+mod charcase_tests;
 mod cursor_file;
 #[cfg(test)]
 mod cursor_file_tests;
@@ -19,8 +21,13 @@ pub(crate) mod fullscreen;
 mod mfc;
 #[cfg(test)]
 mod tests_fullscreen;
+#[cfg(test)]
+mod window_tree_tests;
 pub use mfc::*;
 pub(crate) mod guestmem;
+pub(crate) mod hooks;
+#[cfg(test)]
+mod hooks_tests;
 mod input;
 #[cfg(test)]
 mod keystate_tests;
@@ -39,9 +46,13 @@ mod msgbox_ex;
 mod ncframe_tests;
 mod oem;
 pub(crate) mod paint;
+#[cfg(test)]
+mod queue_status_tests;
 mod rect;
 mod resource;
 pub(crate) mod script;
+#[cfg(test)]
+mod tests_cbt_review;
 #[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
@@ -50,6 +61,8 @@ mod tests_dialog_proc;
 mod tests_guest_ptrs;
 #[cfg(test)]
 mod tests_mfc;
+#[cfg(test)]
+mod tests_msgwait_review;
 #[cfg(test)]
 mod tests_retro_fixes;
 #[cfg(test)]
