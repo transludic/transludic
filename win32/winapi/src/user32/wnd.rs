@@ -572,6 +572,7 @@ pub fn GetClassInfoExA(ctx: &mut Context, _hInstance: u32, lpszClass: u32, lpwcx
 
 const HWND_MESSAGE: u32 = 0xffff_fffd;
 const ERROR_TLW_WITH_WSCHILD: u32 = 1406;
+const ERROR_CANNOT_FIND_WND_CLASS: u32 = 1407;
 
 /// The top-level window a would-be owner stands for: itself, or for a child window its first
 /// ancestor that isn't a child (Wine: server/window.c create_window "owner must be a top-level
@@ -687,7 +688,18 @@ pub fn create_window_ex(
     wide: bool,
 ) -> Option<HWND> {
     let key = class_key(ctx, class, wide);
-    let atom = find_class(ctx, &key)?;
+    let Some(atom) = find_class(ctx, &key) else {
+        // A program on the single-window path (RegisterClass without THESEUS_CLASS_WINDOWS) has
+        // its one class kept by window.rs, which keeps no name: its CreateWindowEx goes there.
+        if state().windows.borrow().legacy_class {
+            return None;
+        }
+        // Windows: NULL with ERROR_CANNOT_FIND_WND_CLASS (Wine's win.c test_CreateWindow
+        // "invalid class" takes it or ERROR_CLASS_DOES_NOT_EXIST).
+        log::warn!("CreateWindowEx: class {key:?} isn't registered");
+        crate::kernel32::set_last_error(ERROR_CANNOT_FIND_WND_CLASS);
+        return Some(HWND::null());
+    };
     let (wndproc, wnd_extra, unicode, class_menu) = {
         let ws = state().windows.borrow();
         let c = ws.classes.iter().find(|c| c.atom == atom).unwrap();
