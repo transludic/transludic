@@ -750,6 +750,9 @@ pub fn create_window_ex(
     }
     // (WS_CHILD|WS_POPUP is top-level: Wine's (style & (WS_CHILD|WS_POPUP)) == WS_CHILD test.)
     let top_level = style & (WS_CHILD | WS_POPUP) != WS_CHILD;
+    // The CBT hook and the CREATESTRUCT see the ex style with its WS_EX_WINDOWEDGE fixed
+    // (Wine: NtUserCreateWindowEx's fix_exstyle before create_window_handle).
+    let ex_style = fix_exstyle(style, ex_style);
     let Some((tree_parent, owner)) = parent_and_owner(parent, style) else {
         return Some(HWND::null());
     };
@@ -840,7 +843,20 @@ pub fn create_window_ex(
     let name = cs_name;
     let _ = with_window(HWND::from_raw(hwnd), |wi| {
         wi.id = menu;
+        // The window's own styles, corrected after the hook (Wine: NtUserCreateWindowEx
+        // "Correct the window styles"): a top-level window gets WS_CLIPSIBLINGS, and WS_CAPTION
+        // unless it's WS_POPUP; a framed window that's neither child nor popup WS_EX_WINDOWEDGE.
+        // The CREATESTRUCT keeps the style as passed.
+        if wi.style & (WS_CHILD | WS_POPUP) != WS_CHILD {
+            wi.style |= WS_CLIPSIBLINGS;
+            if wi.style & WS_POPUP == 0 {
+                wi.style |= WS_CAPTION;
+            }
+        }
         wi.ex_style = ex_style;
+        if wi.style & (WS_DLGFRAME | WS_THICKFRAME) != 0 && wi.style & (WS_CHILD | WS_POPUP) == 0 {
+            wi.ex_style |= WS_EX_WINDOWEDGE;
+        }
         // The size as the CBT hook left it, clamped as at the first rect above (Wine:
         // create_window clamps cx/cy after HCBT_CREATEWND, then checks for wraparound).
         wi.rect = RECT {
@@ -1232,8 +1248,15 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
             }
             w.style_hidden = (w.visible || w.style_hidden) && value & WS_VISIBLE == 0;
             w.visible = value & WS_VISIBLE != 0;
-            w.style = value;
+            // Wine: set_window_long GWL_STYLE: a top-level window keeps WS_CLIPSIBLINGS, and the
+            // ex style's WS_EX_WINDOWEDGE follows the new style (fix_exstyle).
+            w.style = if w.parent == 0 { value | WS_CLIPSIBLINGS } else { value };
+            w.ex_style = fix_exstyle(w.style, w.ex_style);
             return old;
+        }
+        if index == GWL_EXSTYLE {
+            // Wine: set_window_long GWL_EXSTYLE: WS_EX_WINDOWEDGE follows the style (fix_exstyle).
+            return std::mem::replace(&mut w.ex_style, fix_exstyle(w.style, value));
         }
         let slot = match index {
             GWL_WNDPROC => &mut w.wndproc,
@@ -1551,6 +1574,21 @@ const WS_EX_TOOLWINDOW: u32 = 0x80;
 const WS_EX_CLIENTEDGE: u32 = 0x200;
 const WS_EX_STATICEDGE: u32 = 0x2_0000;
 const WS_EX_LEFTSCROLLBAR: u32 = 0x4000;
+const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+const WS_EX_WINDOWEDGE: u32 = 0x100;
+
+/// WS_EX_WINDOWEDGE follows the other styles: set with WS_EX_DLGMODALFRAME, or WS_DLGFRAME or
+/// WS_THICKFRAME without WS_EX_STATICEDGE; cleared otherwise.
+// Wine: dlls/win32u/window.c fix_exstyle.
+fn fix_exstyle(style: u32, ex_style: u32) -> u32 {
+    if ex_style & WS_EX_DLGMODALFRAME != 0
+        || (ex_style & WS_EX_STATICEDGE == 0 && style & (WS_DLGFRAME | WS_THICKFRAME) != 0)
+    {
+        ex_style | WS_EX_WINDOWEDGE
+    } else {
+        ex_style & !WS_EX_WINDOWEDGE
+    }
+}
 
 /// Grow a client rect to its window's rect: the frame, caption, menu bar and client edge the
 /// style has. The sizes are GetSystemMetrics' (SPI_GETNONCLIENTMETRICS' iBorderWidth is the
