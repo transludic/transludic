@@ -1,5 +1,6 @@
-/** The names of configuration variables (host::env_var) on the page. The project is now Utsushi,
- * so a setting THESEUS_X can also be given as UTSUSHI_X, e.g. `?env.UTSUSHI_TRACE=+`. The page
+/** The names of configuration variables (host::env_var) on the page. The project was renamed Utsushi
+ * (since renamed again, to Transludic; the prefix stays until the code rename), so a setting THESEUS_X can
+ * also be given as UTSUSHI_X, e.g. `?env.UTSUSHI_TRACE=+`. The page
  * keeps one spelling, the old one, for every variable it passes to the program: the program's
  * defaults and `?env.` overrides then share a name, so the last set still wins whichever
  * spelling each used, and the page's own checks of a name (THESEUS_CMDLINE for ?args,

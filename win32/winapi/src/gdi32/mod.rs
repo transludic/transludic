@@ -90,8 +90,6 @@ mod mapping;
 pub use mapping::*;
 mod dcobj;
 pub use dcobj::*;
-mod legacy_stubs;
-pub use legacy_stubs::*;
 mod unimpl;
 pub use unimpl::*;
 mod palette;
@@ -100,12 +98,21 @@ mod stretch_wine;
 pub use stretch_wine::*;
 mod regions;
 pub use regions::*;
+mod clip_region;
+pub use clip_region::*;
 mod refusals;
+#[cfg(test)]
+mod tests_clip_region;
 pub use refusals::*;
 mod clip;
 pub use clip::*;
+mod brush;
+pub use brush::*;
+pub(crate) mod fill;
 #[cfg(test)]
 mod font_language_tests;
+#[cfg(test)]
+mod tests_brush;
 #[cfg(test)]
 mod tests_ddraw_dc_pitch;
 #[cfg(test)]
@@ -114,5 +121,7 @@ mod tests_gdifix;
 mod tests_get_pixel;
 #[cfg(test)]
 mod tests_memory_dib;
+#[cfg(test)]
+mod tests_patblt;
 #[cfg(test)]
 mod tests_strict_gate;
