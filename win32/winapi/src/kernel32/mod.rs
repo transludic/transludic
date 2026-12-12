@@ -49,6 +49,7 @@ mod thread;
 mod time;
 mod verify_version_wine;
 mod vista;
+pub(crate) mod vprot;
 mod whiteout;
 mod wide;
 
@@ -102,6 +103,8 @@ mod tests_dosdev;
 #[cfg(test)]
 mod tests_drives;
 #[cfg(test)]
+mod tests_gsize;
+#[cfg(test)]
 mod tests_ini_mapping;
 #[cfg(test)]
 mod tests_minor;
@@ -131,6 +134,8 @@ mod tests_tlj3;
 mod tests_tlj4;
 #[cfg(test)]
 mod tests_tlj_review;
+#[cfg(test)]
+mod tests_vprot;
 #[cfg(test)]
 mod tests_whiteout;
 #[cfg(test)]

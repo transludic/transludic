@@ -3271,8 +3271,6 @@ user32/wnd.rs::set_window_long::arith::iasusize+4 1
 user32/wnd.rs::set_window_long::slice-api::.copy_from_slice(&value.to_le_bytes()) 1
 user32/wnd.rs::set_window_long::slice::w.extra[iasusize..iasusize+4] 1
 user32/wnd.rs::set_window_long::unwrap::r.try_into().unwrap() 1
-user32/wnd.rs::take_host_window::arith::(rect.bottom-rect.top) 1
-user32/wnd.rs::take_host_window::arith::(rect.right-rect.left) 1
 webgpu/native.rs::J::value::arith::*i+4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/native.rs::J::value::arith::*i+=1 11 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/native.rs::J::value::arith::*i+=4 3 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
