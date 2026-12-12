@@ -112,3 +112,53 @@ fn primary_palette_release_and_mode_change() {
         },
     );
 }
+
+/// Issue 1495 (review of the issue 1490 fix): Lock of the primary after SetDisplayMode changed
+/// the depth describes the memory it hands out, the surface's own 8-bit format and pitch, not
+/// the new mode's (GetSurfaceDesc reports the mode's; Windows and Wine fail the Lock of a lost
+/// surface with DDERR_SURFACELOST, which our faked path does not).
+#[test]
+fn lock_after_depth_change_describes_its_memory() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::lock_after_depth_change_describes_its_memory"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            // Lock allocates the 640x480 primary's pixels.
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x40_0000);
+            assert_eq!(DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd = rd(ctx, OUT);
+            assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 8), DD::OK);
+            assert_eq!(
+                IDirectDraw::SetCooperativeLevel(ctx, dd, HWND, 0x10 | 0x1), // EXCLUSIVE | FULLSCREEN
+                DD::OK
+            );
+            clear(ctx, DESC, 108);
+            wr(ctx, DESC, 108);
+            wr(ctx, DESC + 4, 0x1); // CAPS
+            wr(ctx, DESC + 104, 0x200); // PRIMARYSURFACE
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            let primary = rd(ctx, OUT);
+            let lock = |ctx: &mut Context| {
+                clear(ctx, DESC, 108);
+                wr(ctx, DESC, 108);
+                assert_eq!(
+                    IDirectDrawSurface::Lock(ctx, primary, 0, DESC, 0x1, 0), // DDLOCK_WAIT
+                    DD::OK
+                );
+                let got = (rd(ctx, DESC + 16), rd(ctx, DESC + 72 + 12));
+                assert_eq!(IDirectDrawSurface::Unlock(ctx, primary, 0), DD::OK);
+                got
+            };
+            let (pitch, bits) = lock(ctx);
+            assert_eq!(bits, 8);
+            assert!(pitch >= 640);
+            assert_eq!(IDirectDraw::SetDisplayMode(ctx, dd, 640, 480, 32), DD::OK);
+            assert_eq!(desc(ctx, primary), (640, 480, 32));
+            assert_eq!(lock(ctx), (pitch, 8));
+        },
+    );
+}
