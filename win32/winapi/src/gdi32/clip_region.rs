@@ -1,0 +1,288 @@
+//! A DC's clip region (Wine: dc->hClipRgn, device units): SelectClipRgn, ExtSelectClipRgn,
+//! IntersectClipRect, ExcludeClipRect, OffsetClipRgn, GetClipRgn, with SaveDC/RestoreDC
+//! keeping it. GetClipBox, PtVisible and RectVisible (clip.rs) see it. Drawing doesn't clip to
+//! it yet (faked where a clip region is set). The Longest Journey's MFC (CDC) reaches these.
+// provenance-default: wine-informed dlls/win32u/clipping.c, dlls/gdi32/dc.c, dlls/gdi32/objects.c
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use runtime::Context;
+
+use crate::{
+    POINT, Ptr, RECT,
+    gdi32::{self, HDC, HGDIOBJ, Object},
+    region::{Region, RgnOp},
+};
+
+/// ExtSelectClipRgn's modes (wingdi.h RGN_AND..RGN_COPY).
+const RGN_AND: i32 = 1;
+const RGN_DIFF: i32 = 4;
+const RGN_COPY: i32 = 5;
+
+/// One DC's clip region and the ones SaveDC kept (index n: the region when level n + 1 was
+/// saved).
+struct ClipState {
+    hdc: HDC,
+    clip: Option<Region>,
+    saved: Vec<Option<Region>>,
+}
+
+static CLIPS: Mutex<Vec<ClipState>> = Mutex::new(Vec::new());
+
+fn clips() -> MutexGuard<'static, Vec<ClipState>> {
+    CLIPS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `hdc`'s clip region (device units), None when it has none (it is clipped to its surface
+/// only).
+pub(crate) fn dc_clip(hdc: HDC) -> Option<Region> {
+    clips()
+        .iter()
+        .find(|c| c.hdc == hdc)
+        .and_then(|c| c.clip.clone())
+}
+
+fn set_clip(hdc: HDC, clip: Option<Region>) {
+    if clip.is_some() {
+        crate::faked::faked!(
+            "gdi32",
+            "clip region (SelectClipRgn, IntersectClipRect, ExcludeClipRect...): kept and reported, but drawing isn't clipped to it"
+        );
+    }
+    let mut all = clips();
+    match all.iter_mut().find(|c| c.hdc == hdc) {
+        Some(c) => c.clip = clip,
+        None if clip.is_some() => all.push(ClipState {
+            hdc,
+            clip,
+            saved: Vec::new(),
+        }),
+        None => {}
+    }
+}
+
+/// SaveDC: the clip region is kept with the new level.
+pub(crate) fn save_clip(hdc: HDC) {
+    let mut all = clips();
+    match all.iter_mut().find(|c| c.hdc == hdc) {
+        Some(c) => {
+            let cur = c.clip.clone();
+            c.saved.push(cur);
+        }
+        None => all.push(ClipState {
+            hdc,
+            clip: None,
+            saved: vec![None],
+        }),
+    }
+}
+
+/// RestoreDC back to `level` (0: none left): the clip region saved with level `level` + 1
+/// comes back. Wine: dlls/win32u/dc.c NtGdiRestoreDC (restore_dc_state's hClipRgn).
+pub(crate) fn restore_clip(hdc: HDC, level: usize) {
+    let mut all = clips();
+    if let Some(c) = all.iter_mut().find(|c| c.hdc == hdc) {
+        if let Some(clip) = c.saved.get(level).cloned() {
+            c.clip = clip;
+        }
+        c.saved.truncate(level);
+    }
+}
+
+/// A deleted or released DC's clip region goes with it.
+pub(crate) fn forget_dc_clip(hdc: HDC) {
+    clips().retain(|c| c.hdc != hdc);
+}
+
+/// The region a DC without a clip region starts from: its surface (Wine:
+/// create_default_clip_region, the device rectangle).
+fn default_clip(hdc: HDC) -> Region {
+    gdi32::vis_rect(hdc).map_or_else(Region::empty, Region::from_rect_ordered)
+}
+
+fn region_of(h: HGDIOBJ) -> Option<Region> {
+    match gdi32::lock().objects.get(h) {
+        Some(Object::Region(r)) => Some(r.clone()),
+        _ => None,
+    }
+}
+
+fn rgn_op(mode: i32) -> Option<RgnOp> {
+    Some(match mode {
+        RGN_AND => RgnOp::And,
+        2 => RgnOp::Or,
+        3 => RgnOp::Xor,
+        RGN_DIFF => RgnOp::Diff,
+        _ => return None,
+    })
+}
+
+/// SelectObject of a region (Wine: dlls/gdi32/objects.c SelectObject ->
+/// NtGdiExtSelectClipRgn(RGN_COPY)): it becomes the clip region; its type. (Called with the
+/// GDI state locked, so it only touches the clip table.)
+pub(crate) fn select_region(hdc: HDC, r: &Region) -> HGDIOBJ {
+    set_clip(hdc, Some(r.clone()));
+    HGDIOBJ::from_raw(gdi32::region_type(r) as u32)
+}
+
+/// Wine: dlls/win32u/clipping.c NtGdiExtSelectClipRgn: ERROR for an unknown DC. A NULL
+/// region with RGN_COPY removes the clip region (SIMPLEREGION); with another mode ERROR. Else
+/// RGN_COPY copies the region, other modes combine it with the clip region (the DC's surface
+/// when there is none); the result's type, or ERROR for a handle that isn't a region or an
+/// unknown mode, which leave the clip region alone. (No LAYOUT_RTL mirroring: SetLayout.)
+#[win32_derive::dllexport]
+pub fn ExtSelectClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, mode: i32) -> i32 {
+    if gdi32::lock().dcs.get(hdc).is_none() {
+        return gdi32::RGN_ERROR;
+    }
+    if hrgn.is_null() {
+        if mode != RGN_COPY {
+            return gdi32::RGN_ERROR;
+        }
+        set_clip(hdc, None);
+        return gdi32::SIMPLEREGION;
+    }
+    let Some(rgn) = region_of(hrgn) else {
+        return gdi32::RGN_ERROR;
+    };
+    let clip = if mode == RGN_COPY {
+        rgn
+    } else {
+        let Some(op) = rgn_op(mode) else {
+            return gdi32::RGN_ERROR;
+        };
+        dc_clip(hdc)
+            .unwrap_or_else(|| default_clip(hdc))
+            .combine(&rgn, op)
+    };
+    let kind = gdi32::region_type(&clip);
+    set_clip(hdc, Some(clip));
+    kind
+}
+
+/// Wine: dlls/gdi32/dc.c SelectClipRgn: ExtSelectClipRgn with RGN_COPY.
+#[win32_derive::dllexport]
+pub fn SelectClipRgn(ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ) -> i32 {
+    ExtSelectClipRgn(ctx, hdc, hrgn, RGN_COPY)
+}
+
+/// Wine: dlls/win32u/clipping.c get_clip_rect: the logical rectangle in device units, as a
+/// region (NtGdiCreateRectRgn puts it in order). None for an unknown DC.
+fn clip_rect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> Option<Region> {
+    let state = gdi32::lock();
+    let m = &state.dcs.get(hdc)?.mapping;
+    let a = m.lp_to_dp(POINT { x: left, y: top });
+    let b = m.lp_to_dp(POINT {
+        x: right,
+        y: bottom,
+    });
+    Some(Region::from_rect_ordered(RECT {
+        left: a.x,
+        top: a.y,
+        right: b.x,
+        bottom: b.y,
+    }))
+}
+
+/// Wine: dlls/win32u/clipping.c NtGdiIntersectClipRect: ERROR for an unknown DC; the
+/// rectangle (logical units) becomes the clip region when there is none (SIMPLEREGION), else
+/// is intersected with it; the result's type.
+#[win32_derive::dllexport]
+pub fn IntersectClipRect(
+    _ctx: &mut Context,
+    hdc: HDC,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> i32 {
+    let Some(rect) = clip_rect(hdc, left, top, right, bottom) else {
+        return gdi32::RGN_ERROR;
+    };
+    let (clip, kind) = match dc_clip(hdc) {
+        None => (rect, gdi32::SIMPLEREGION),
+        Some(c) => {
+            let c = c.combine(&rect, RgnOp::And);
+            let kind = gdi32::region_type(&c);
+            (c, kind)
+        }
+    };
+    set_clip(hdc, Some(clip));
+    kind
+}
+
+/// Wine: dlls/win32u/clipping.c NtGdiExcludeClipRect: ERROR for an unknown DC; the rectangle
+/// (logical units) taken out of the clip region (the DC's surface when there is none); the
+/// result's type.
+#[win32_derive::dllexport]
+pub fn ExcludeClipRect(
+    _ctx: &mut Context,
+    hdc: HDC,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> i32 {
+    let Some(rect) = clip_rect(hdc, left, top, right, bottom) else {
+        return gdi32::RGN_ERROR;
+    };
+    let clip = dc_clip(hdc)
+        .unwrap_or_else(|| default_clip(hdc))
+        .combine(&rect, RgnOp::Diff);
+    let kind = gdi32::region_type(&clip);
+    set_clip(hdc, Some(clip));
+    kind
+}
+
+/// Wine: dlls/win32u/clipping.c NtGdiOffsetClipRgn: ERROR for an unknown DC, NULLREGION when
+/// there is no clip region; else it moves by (x, y) logical units scaled to device ones
+/// (viewport / window extents); its type.
+#[win32_derive::dllexport]
+pub fn OffsetClipRgn(_ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> i32 {
+    let (vx, vy, wx, wy) = {
+        let state = gdi32::lock();
+        let Some(dc) = state.dcs.get(hdc) else {
+            return gdi32::RGN_ERROR;
+        };
+        let m = &dc.mapping;
+        (m.vport_ext.0, m.vport_ext.1, m.wnd_ext.0, m.wnd_ext.1)
+    };
+    let Some(clip) = dc_clip(hdc) else {
+        return gdi32::NULLREGION;
+    };
+    let clip = clip.offset(gdi32::muldiv(x, vx, wx), gdi32::muldiv(y, vy, wy));
+    let kind = gdi32::region_type(&clip);
+    set_clip(hdc, Some(clip));
+    kind
+}
+
+/// Wine: dlls/gdi32/dc.c GetClipRgn -> dlls/win32u/clipping.c NtGdiGetRandomRgn(1): -1 for an
+/// unknown DC or a handle that isn't a region, 0 when the DC has no clip region, else 1 with
+/// the clip region copied into `hrgn` (device units).
+#[win32_derive::dllexport]
+pub fn GetClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ) -> i32 {
+    if gdi32::lock().dcs.get(hdc).is_none() {
+        return -1;
+    }
+    let Some(clip) = dc_clip(hdc) else {
+        return 0;
+    };
+    match gdi32::lock().objects.get_mut(hrgn) {
+        Some(Object::Region(r)) => {
+            *r = clip;
+            1
+        }
+        _ => -1,
+    }
+}
+
+/// Wine: dlls/gdi32/objects.c CreateRectRgnIndirect: CreateRectRgn of the RECT. A RECT it
+/// can't read: NULL (Windows faults).
+#[win32_derive::dllexport]
+pub fn CreateRectRgnIndirect(ctx: &mut Context, lprect: Ptr<RECT>) -> HGDIOBJ {
+    let Some(r) = lprect.read(&ctx.memory) else {
+        crate::guest::bad_pointer("CreateRectRgnIndirect", lprect.addr);
+        return HGDIOBJ::null();
+    };
+    gdi32::CreateRectRgn(ctx, r.left, r.top, r.right, r.bottom)
+}
