@@ -9,6 +9,8 @@ mod fon;
 pub mod font;
 mod text;
 pub use dc::*;
+#[cfg(test)]
+mod tests_dc_state;
 pub use text::*;
 mod extra;
 pub use extra::*;
@@ -104,8 +106,6 @@ mod clip;
 pub use clip::*;
 #[cfg(test)]
 mod font_language_tests;
-#[cfg(test)]
-mod tests_dc_state;
 #[cfg(test)]
 mod tests_ddraw_dc_pitch;
 #[cfg(test)]
