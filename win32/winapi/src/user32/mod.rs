@@ -25,6 +25,9 @@ mod tests_fullscreen;
 mod window_tree_tests;
 pub use mfc::*;
 pub(crate) mod guestmem;
+pub(crate) mod hooks;
+#[cfg(test)]
+mod hooks_tests;
 mod input;
 #[cfg(test)]
 mod keystate_tests;
@@ -48,6 +51,8 @@ mod queue_status_tests;
 mod rect;
 mod resource;
 pub(crate) mod script;
+#[cfg(test)]
+mod tests_cbt_review;
 #[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]

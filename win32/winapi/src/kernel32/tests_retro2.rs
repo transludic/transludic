@@ -15,10 +15,7 @@ fn put_a(ctx: &mut runtime::Context, addr: u32, s: &[u8]) {
 
 /// A fresh current directory of the test's own.
 fn own_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("winapi-k32retro2-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_current_dir(&dir).unwrap();
-    dir
+    super::test_tmpdir::fresh_dir(&format!("winapi-k32retro2-{tag}"))
 }
 
 /// This process's CPU time (user + system) in clock ticks, from /proc/self/stat.

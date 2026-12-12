@@ -120,6 +120,7 @@ fn drag_accept_files_as_wine() {
                 rect: crate::RECT::default(),
                 visible: false,
                 style_hidden: false,
+                tid: 0,
             };
             crate::user32::state()
                 .windows

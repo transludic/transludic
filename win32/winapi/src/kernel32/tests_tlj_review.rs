@@ -21,10 +21,7 @@ fn put_w(ctx: &mut runtime::Context, addr: u32, s: &str) {
 
 /// A fresh directory of this process's, made the current one.
 fn own_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("winapi-k32tlj-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_current_dir(&dir).unwrap();
-    dir
+    super::test_tmpdir::fresh_dir(&format!("winapi-k32tlj-{tag}"))
 }
 
 fn create_a(
