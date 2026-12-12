@@ -136,7 +136,8 @@ pub fn CharLowerA(ctx: &mut Context, lpsz: u32) -> u32 {
     char_case_a(ctx, lpsz, true, "CharLowerA")
 }
 
-// provenance: wine-port dlls/kernelbase/string.c CharPrevExA (LGPL-2.1-or-later)
+// provenance: wine-informed dlls/kernelbase/string.c CharPrevExA (own structure: Wine walks
+// forward from lpStart with CharNextExA; this looks back from lpCurrentChar)
 /// CharPrevExA: the character before `lpCurrentChar`, searching back from it (it is taken not
 /// to be a double-byte character's trail byte): itself at or before `lpStart`; two bytes back
 /// when the byte two back leads a double-byte character in `CodePage`; else one byte back.
