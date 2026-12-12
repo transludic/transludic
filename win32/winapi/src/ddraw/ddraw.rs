@@ -439,6 +439,21 @@ pub fn release_surface(ctx: &mut Context, addr: u32) -> u32 {
     result.unwrap_or(0)
 }
 
+/// A new surface's row pitch: video-memory rows are aligned to 8 bytes, system-memory rows
+/// touch. Wine: dlls/ddraw/ddraw_private.h DDRAW_STRIDE_ALIGNMENT (8, the wined3d device's
+/// surface alignment; wined3d/utils.c wined3d_format_calculate_pitch); ddraw/tests ddraw1.c
+/// test_create_surface_pitch: a 63-pixel X8R8G8B8 surface has pitch 0x100 in video memory and
+/// 0xfc in system memory (issue 1457). Blits, locks, fills, GetDC, presenting and the d3dim
+/// copies all step rows by the pitch (Surface::stride).
+pub fn surface_pitch(width: u32, bytes_per_pixel: u32, video_memory: bool) -> u32 {
+    let row = width.saturating_mul(bytes_per_pixel);
+    if video_memory {
+        row.saturating_add(7) & !7
+    } else {
+        row
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SurfaceParams {
     iface: SurfIface,
@@ -708,10 +723,11 @@ pub fn create_surface_chain(
     let bytes_per_pixel = zbuffer_bytes(&desc.ddpfPixelFormat)
         .filter(|_| desc.ddpfPixelFormat.dwFlags & DDPF_ZBUFFER != 0)
         .unwrap_or(desc.ddpfPixelFormat.dwRGBBitCount.div_ceil(8));
-    // The pitch is the row's bytes: every blit and lock here assumes rows that touch. (Wine's
-    // wined3d aligns rows to DDRAW_PITCH_ALIGNMENT, 8 bytes; the same for the widths games use,
-    // multiples of 8 pixels.)
-    let pitch = desc.dwWidth.saturating_mul(bytes_per_pixel);
+    let pitch = surface_pitch(
+        desc.dwWidth,
+        bytes_per_pixel,
+        has(&desc, DDSCAPS::VIDEOMEMORY),
+    );
     if !desc.dwFlags.contains(DDSD::LPSURFACE) {
         desc.lPitch_dwLinearSize = pitch;
     }
@@ -916,7 +932,11 @@ impl LevelMaker {
             let mut d = r.desc.clone();
             d.dwWidth = w;
             d.dwHeight = h;
-            d.lPitch_dwLinearSize = w.saturating_mul(self.bytes_per_pixel);
+            d.lPitch_dwLinearSize = surface_pitch(
+                w,
+                self.bytes_per_pixel,
+                d.ddsCaps.dwCaps.contains(DDSCAPS::VIDEOMEMORY),
+            );
             d.dwFlags.remove(DDSD::LPSURFACE);
             d.lpSurface = 0;
             if d.ddsCaps.dwCaps.contains(DDSCAPS::MIPMAP) {
@@ -1227,10 +1247,8 @@ impl Surface {
         match self.pixels {
             Some(addr) => addr,
             None => {
-                let size = self
-                    .width
-                    .saturating_mul(self.height)
-                    .saturating_mul(self.bytes_per_pixel);
+                // Rows a pitch apart (surface_pitch).
+                let size = self.stride().saturating_mul(self.height);
                 let addr = kernel32::lock().process_heap.alloc(mem, size);
                 // scribble on pixels so we can see it
                 if let Some(px) = crate::guest::bytes_mut(mem, addr, size as usize) {
@@ -1263,12 +1281,8 @@ impl Surface {
         mem: &'a Memory,
         palette: &Option<Rc<RefCell<Palette>>>,
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
-        let addr = self.pixels?;
-        let size = self
-            .width
-            .saturating_mul(self.height)
-            .saturating_mul(self.bytes_per_pixel);
-        let pixels = crate::guest::bytes(mem, addr, size as usize)?;
+        let pixels = self.packed_pixels(mem)?;
+        let pixels: &[u8] = &pixels;
         Some(match self.bytes_per_pixel {
             1 => {
                 let palette = palette.as_ref()?;
@@ -1361,7 +1375,6 @@ impl Surface {
         if self.bytes_per_pixel != 1 {
             return self.to_rgba(mem, palette).map(Frame::Rgba);
         }
-        let addr = self.pixels?;
         let mut colors = [0u8; 1024];
         let palette = palette.as_ref()?.borrow();
         for (i, c) in colors.chunks_exact_mut(4).enumerate() {
@@ -1371,9 +1384,27 @@ impl Surface {
             }
         }
         drop(palette);
-        let pixels =
-            crate::guest::bytes(mem, addr, self.width.saturating_mul(self.height) as usize)?;
+        let pixels = self.packed_pixels(mem)?;
         Some(Frame::Indexed(pixels, colors))
+    }
+
+    /// The pixels with rows that touch (width * bytes per pixel each): borrowed when the pitch
+    /// is the row's bytes, else copied row by row (an aligned video-memory pitch, or a program's
+    /// own SetSurfaceDesc pitch).
+    fn packed_pixels<'a>(&self, mem: &'a Memory) -> Option<std::borrow::Cow<'a, [u8]>> {
+        let addr = self.pixels?;
+        let row = self.width.saturating_mul(self.bytes_per_pixel) as usize;
+        let stride = self.stride() as usize;
+        let height = self.height as usize;
+        if stride == row {
+            return crate::guest::bytes(mem, addr, row.saturating_mul(height)).map(Into::into);
+        }
+        let mut packed = Vec::with_capacity(row.saturating_mul(height));
+        for y in 0..height {
+            let at = (addr as usize).wrapping_add(y.wrapping_mul(stride));
+            packed.extend_from_slice(crate::guest::bytes(mem, at as u32, row)?);
+        }
+        Some(packed.into())
     }
 
     // App can write pixels to back buffer but attach palette to front buffer,
@@ -1459,7 +1490,7 @@ pub(crate) static TEXTURE_UPLOADS: std::sync::atomic::AtomicU64 =
 /// A surface's pixels for the host (Surface::frame).
 enum Frame<'a> {
     /// Palette indices, and the palette as R, G, B, 0xff.
-    Indexed(&'a [u8], [u8; 1024]),
+    Indexed(std::borrow::Cow<'a, [u8]>, [u8; 1024]),
     Rgba(std::borrow::Cow<'a, [u8]>),
 }
 
