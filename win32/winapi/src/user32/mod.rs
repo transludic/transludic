@@ -24,6 +24,8 @@ mod tests_fullscreen;
 #[cfg(test)]
 mod window_tree_tests;
 pub use mfc::*;
+#[cfg(test)]
+mod fillrect_tests;
 pub(crate) mod guestmem;
 pub(crate) mod hooks;
 #[cfg(test)]
@@ -38,7 +40,13 @@ mod menu;
 #[cfg(test)]
 mod menu_hilite_tests;
 #[cfg(test)]
+mod menu_info_tests;
+#[cfg(test)]
+mod menu_iteminfo_tests;
+#[cfg(test)]
 mod menu_review_tests;
+#[cfg(test)]
+mod menu_sysmenu_tests;
 #[cfg(test)]
 mod menu_tests;
 #[cfg(test)]
