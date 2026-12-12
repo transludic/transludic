@@ -74,6 +74,8 @@ mod tests_create_missing_class;
 #[cfg(test)]
 mod tests_create_size;
 #[cfg(test)]
+mod tests_create_styles;
+#[cfg(test)]
 mod tests_dialog_keys;
 #[cfg(test)]
 mod tests_dialog_proc;
