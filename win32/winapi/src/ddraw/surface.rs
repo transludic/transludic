@@ -326,7 +326,9 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
             .wrapping_mul(pitch)
             .wrapping_add((r.left as u32).wrapping_mul(bpp))
     });
-    let mut desc = sb.reported_desc();
+    // The surface's own description: its pixels keep `desc`'s format after a mode change,
+    // which only GetSurfaceDesc reports (issue 1495).
+    let mut desc = sb.desc.clone();
     drop(sb);
     desc.lpSurface = base.wrapping_add(offset);
     // Wine: DD_STRUCT_COPY_BYSIZE_ of the DDSURFACEDESC2, then for the older interfaces
@@ -1194,7 +1196,7 @@ pub fn blt(
     const SRCCOPY: u32 = 0x00cc_0020;
     const BLACKNESS: u32 = 0x0000_0042;
     const WHITENESS: u32 = 0x00ff_0062;
-    let (dst, _) = surf!("Blt", this);
+    let (dst, iface) = surf!("Blt", this);
     let src_s = if src != 0 {
         match surface_of(src) {
             Some((s, _)) => Some(s),
@@ -1336,10 +1338,20 @@ pub fn blt(
             low,
             high: fx_word(ctx, 88).unwrap_or(low),
         })
+    } else if flags & DDBLT_KEYDEST != 0 && iface.desc2() {
+        // Windows: through IDirectDrawSurface4 and 7 the key is the DESTINATION surface's
+        // (ddraw4.c:15976, ddraw7.c:15610, ddraw1.c:13183; todo_wine there, Wine takes the
+        // source's for every version; issue 1494). It has DDSD_CKDESTBLT (checked above).
+        Some(
+            dst.borrow()
+                .dst_color_key
+                .unwrap_or(crate::ddraw::ddraw::ColorKey { low: 0, high: 0 }),
+        )
     } else if flags & DDBLT_KEYDEST != 0 {
-        // Wine: dlls/wined3d/surface.c surface_cpu_blt "Destination color keys are taken from
-        // the source surface!" (its last DESTBLT key, 0 if it never had one). The destination
-        // only has to have DDSD_CKDESTBLT (checked above, ddraw_surface7_Blt).
+        // IDirectDrawSurface1-3, Windows and Wine: dlls/wined3d/surface.c surface_cpu_blt
+        // "Destination color keys are taken from the source surface!" (its last DESTBLT key, 0
+        // if it never had one). The destination only has to have DDSD_CKDESTBLT (checked above,
+        // ddraw_surface7_Blt).
         Some(src_dst_key(&src_s))
     } else {
         None

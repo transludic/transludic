@@ -1211,8 +1211,8 @@ pub struct Surface {
 }
 
 impl Surface {
-    /// The description GetSurfaceDesc and Lock hand out: `desc`, with the display format a
-    /// mode change gave a primary (see `mode_format`).
+    /// The description GetSurfaceDesc hands out: `desc`, with the display format a mode change
+    /// gave a primary (see `mode_format`). Lock hands out `desc`, the format of its pixels.
     pub fn reported_desc(&self) -> DDSURFACEDESC2 {
         let mut d = self.desc.clone();
         if let Some(pf) = &self.mode_format {
