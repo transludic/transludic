@@ -19,8 +19,10 @@ use runtime::{CPU, Context, Flags, Memory};
 use super::{SEL_DATA, State, state};
 
 mod bios;
+mod biossel;
 mod dpmi;
 mod int21;
+mod isrstack;
 mod ports;
 mod real;
 mod retro;

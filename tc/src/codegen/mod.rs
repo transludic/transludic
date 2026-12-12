@@ -20,6 +20,16 @@ mod structure;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_addr16;
+#[cfg(test)]
+mod tests_dsbase;
+#[cfg(test)]
+mod tests_farcall;
+#[cfg(test)]
+mod tests_farptr;
+#[cfg(test)]
+mod tests_outs;
+#[cfg(test)]
 mod tests_tcdos;
 
 use crate::{Block, BlockType, Instr, Module, State, memory::Memory, write_if_changed};
@@ -220,6 +230,17 @@ pub fn set_reg(r: iced_x86::Register, expr: String) -> String {
     }
 }
 
+/// An instruction whose memory operand uses 16-bit addressing (bx/bp/si/di, or a 16-bit
+/// displacement alone).
+fn addr16(instr: &iced_x86::Instruction) -> bool {
+    (0..instr.op_count()).any(|n| instr.op_kind(n) == iced_x86::OpKind::Memory)
+        && (instr.memory_base().size() == 2
+            || instr.memory_index().size() == 2
+            || instr.memory_base() == iced_x86::Register::None
+                && instr.memory_index() == iced_x86::Register::None
+                && instr.memory_displ_size() == 2)
+}
+
 impl<'a> CodeGen<'a> {
     /// Code generate a memory address reference.
     pub fn gen_addr_offset(&self, instr: &iced_x86::Instruction) -> String {
@@ -238,6 +259,9 @@ impl<'a> CodeGen<'a> {
         if long_mode() {
             return self.gen_addr_offset64(instr, seg);
         }
+        if self.module.is_flat_dos() && addr16(instr) {
+            return self.addr16_offset(instr, seg);
+        }
         let mut expr = Vec::new();
         if seg && !self.module.segment_addressed() {
             // 16-bit segments handled in gen_addr(), not here
@@ -248,6 +272,11 @@ impl<'a> CodeGen<'a> {
                     "ctx.seg_base({})",
                     sreg_index(instr.memory_segment()).unwrap()
                 )),
+                // ds has base 0 except in a function that loads another selector into it
+                // (Watcom's startup reads the environment with ds = its selector).
+                DS if self.module.is_flat_dos() && self.ds_moves.get() => {
+                    expr.push("ctx.seg_base(3)".to_string())
+                }
                 CS | DS | ES | GS | SS => {}
                 FS => expr.push(format!("ctx.cpu.regs.fs_base")),
                 None => {}
@@ -296,6 +325,42 @@ impl<'a> CodeGen<'a> {
             })
             .collect::<Vec<_>>()
             .join("")
+    }
+
+    /// 16-bit addressing (an 67h address-size prefix) in flat DOS 32-bit code. The offset is
+    /// base + index + displacement modulo 64 KB (Intel SDM Vol. 2, Table 2-1, 16-bit addressing
+    /// forms; Vol. 1, 3.7.5: the effective address wraps at 16 bits), and the segment's base
+    /// is added to it as for 32-bit addressing (addr_offset). The IHNM demo checks a VBE
+    /// mode's info block with `cmp byte ptr es:[bx],77h`.
+    fn addr16_offset(&self, instr: &iced_x86::Instruction, seg: bool) -> String {
+        use iced_x86::Register::*;
+        let mut parts = Vec::new();
+        for r in [instr.memory_base(), instr.memory_index()] {
+            if r != None {
+                parts.push(format!("({} as u32)", get_reg(r)));
+            }
+        }
+        let disp = instr.memory_displacement32() & 0xffff;
+        if disp != 0 || parts.is_empty() {
+            parts.push(format!("{disp:#x}u32"));
+        }
+        let sum = parts.iter().skip(1).fold(parts[0].clone(), |acc, p| {
+            format!("{acc}.wrapping_add({p})")
+        });
+        let off = format!("({sum} & 0xffff)");
+        let base = match instr.memory_segment() {
+            _ if !seg => Option::None,
+            ES | FS | GS => Some(format!(
+                "ctx.seg_base({})",
+                sreg_index(instr.memory_segment()).unwrap()
+            )),
+            DS if self.ds_moves.get() => Some("ctx.seg_base(3)".to_string()),
+            _ => Option::None,
+        };
+        match base {
+            Some(b) => format!("{off}.wrapping_add({b})"),
+            Option::None => off,
+        }
     }
 
     /// 64-bit code: the effective address as the guest computes it, a u64 (u32 under an
@@ -655,6 +720,10 @@ pub struct CodeGen<'a> {
     cold: BTreeSet<u32>,
     cur_cold: std::cell::Cell<bool>,
     cold_edges: std::cell::Cell<usize>,
+    /// A flat DOS program's function that loads ds (mov/pop/lds): its ds-relative accesses
+    /// add ds's selector base, which the rest of the program's code takes as 0 (see
+    /// func::loads_ds).
+    ds_moves: std::cell::Cell<bool>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -735,6 +804,7 @@ impl<'a> CodeGen<'a> {
             cold: Default::default(),
             cur_cold: Default::default(),
             cold_edges: Default::default(),
+            ds_moves: Default::default(),
         }
     }
 
@@ -847,8 +917,10 @@ impl<'a> CodeGen<'a> {
     fn gen_instr(&mut self, instr: &Instr) -> anyhow::Result<()> {
         // log::info!("gen: {:08x} {}", instr.iced.ip32(), instr.iced);
         self.line(format!("// {} {}", instr.ip, instr.iced));
-        // 16-bit addressing in flat 32-bit code only comes from data decoded as code.
+        // 16-bit addressing in flat 32-bit code only comes from data decoded as code, except in
+        // flat DOS programs, whose 32-bit code may use it (addr_offset: addr16_offset).
         if !self.module.segment_addressed()
+            && !self.module.is_flat_dos()
             && (0..instr.iced.op_count()).any(|n| instr.iced.op_kind(n) == iced_x86::OpKind::Memory)
             && (instr.iced.memory_base().size() == 2 || instr.iced.memory_index().size() == 2)
         {

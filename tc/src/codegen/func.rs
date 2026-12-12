@@ -84,6 +84,24 @@ fn call_profile_on() -> bool {
     std::env::var_os("TC_CALL_PROFILE").is_some()
 }
 
+/// Whether a flat DOS function loads ds (mov ds,r/m; pop ds; lds): Watcom's startup points ds
+/// at the environment's selector to scan it (Intel SDM: ds is the default segment of every
+/// access not through esp/ebp), so that function's ds-relative accesses must add the base.
+pub(super) fn loads_ds(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
+    f.blocks
+        .iter()
+        .filter_map(|a| blocks.get(a).and_then(instrs))
+        .flatten()
+        .any(|i| {
+            let i = &i.iced;
+            i.mnemonic() == Mnemonic::Lds
+                || matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Pop)
+                    && i.op_count() >= 1
+                    && i.op0_kind() == iced_x86::OpKind::Register
+                    && i.op0_register() == iced_x86::Register::DS
+        })
+}
+
 fn instrs(block: &Block) -> Option<&[Instr]> {
     match &block.ty {
         BlockType::Instrs(i) => Some(i),
@@ -2029,8 +2047,19 @@ impl<'a> CodeGen<'a> {
                     call = format!("match target {{ {arms}_ => {} }}", arm(&call, changes));
                     (reload, check) = (String::new(), String::new());
                 }
+                let far = last.iced.op0_kind() == OpKind::Memory
+                    && last.iced.memory_size() == iced_x86::MemorySize::SegPtr32;
                 let push = if long_mode() {
                     format!("push64(&mut regs, &mut mem, {next:#x})")
+                } else if far && self.module.is_flat_dos() {
+                    // `call fword ptr [m]` (m16:32) in a flat DOS program: Intel SDM CALL, far
+                    // call: CS then EIP, 4 bytes each, which the callee's retf or iretd pops
+                    // (X-COM's timer handler chains to the old int 08h vector with `pushfd;
+                    // call fword ptr [old]`; issue 1505). The offset is the target; CS stays the
+                    // flat code selector's, as every flat code segment has base 0.
+                    format!(
+                        "push32(&mut regs, &mut mem, ctx.get_sreg(1) as u32); push32(&mut regs, &mut mem, {next:#x})"
+                    )
                 } else {
                     format!("push32(&mut regs, &mut mem, {next:#x})")
                 };
@@ -2136,6 +2165,8 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         ret_depths: &HashMap<u32, usize>,
     ) -> bool {
+        self.ds_moves
+            .set(self.module.is_flat_dos() && loads_ds(f, blocks));
         self.ebp_frame.set(
             self.fold_low
                 && !part.split.contains_key(&f.entry)
