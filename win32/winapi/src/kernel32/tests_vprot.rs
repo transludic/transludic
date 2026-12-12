@@ -196,3 +196,37 @@ fn virtual_free_types_and_commit_past_reservation() {
         },
     );
 }
+
+// Wine: dlls/kernel32/tests/virtual.c 4371-4378 (VirtualAlloc(MEM_COMMIT) inside a mapped view
+// with each protection), ntdll/unix/virtual.c set_protection
+/// A commit inside a mapped view may ask for write-copy; a new private allocation may not
+/// (ERROR_INVALID_PARAMETER).
+#[test]
+fn virtual_alloc_write_copy_in_mapped_view() {
+    in_own_process(
+        concat!(module_path!(), "::virtual_alloc_write_copy_in_mapped_view"),
+        || {
+            let mut ctx = context();
+            ctx.memory = runtime::Memory::leak_new(0x40_0000);
+            init_state(0x40_0000, 0..0);
+            {
+                let mut m = mappings();
+                m.set_limit(0x40_0000);
+                assert!(m.reserve_at("null".into(), 0, 0x10000));
+            }
+            let paging = crate::HANDLE::invalid(); // INVALID_HANDLE_VALUE
+            let m = CreateFileMappingA(&mut ctx, paging, 0, 0x04, 0, 0x1000, 0); // PAGE_READWRITE
+            assert!(!m.is_null());
+            let view = MapViewOfFile(&mut ctx, m, 1, 0, 0, 0); // FILE_MAP_COPY
+            assert_ne!(view, 0, "error {}", last_error());
+            set_last_error(0xdeadbeef);
+            let p = VirtualAlloc(&mut ctx, Ptr::new(view), 0x1000, 0x1000, 0x08);
+            assert_eq!(p, view, "error {}", last_error());
+            set_last_error(0xdeadbeef);
+            assert_eq!(VirtualAlloc(&mut ctx, Ptr::new(0), 0x1000, 0x3000, 0x08), 0);
+            assert_eq!(last_error(), 87);
+            assert!(UnmapViewOfFile(&mut ctx, view));
+            assert!(CloseHandle(&mut ctx, m));
+        },
+    );
+}

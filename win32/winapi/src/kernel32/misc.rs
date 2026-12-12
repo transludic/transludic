@@ -314,8 +314,20 @@ pub fn VirtualAlloc(
         return 0;
     }
     // One base protection, no write-copy (virtual.c test_VirtualAlloc_protection, 3773-3774):
-    // ERROR_INVALID_PARAMETER.
-    if !super::vprot::valid_protection(flProtect) {
+    // ERROR_INVALID_PARAMETER. A commit inside a mapped view (not VirtualAlloc's memory) may ask
+    // for write-copy (virtual.c 4371-4378). Wine: dlls/ntdll/unix/virtual.c
+    // allocate_virtual_memory (a new reservation refuses VPROT_WRITECOPY) and set_protection (a
+    // commit refuses it only in a valloc view).
+    let commit_in_view = lpAddress.addr != 0
+        && _flAllocationType & super::vprot::MEM_RESERVE == 0
+        && super::vprot::query(lpAddress.addr).is_none()
+        && kernel32::mappings().find(lpAddress.addr).is_some();
+    let valid = if commit_in_view {
+        super::vprot::valid_mapped_protection(flProtect)
+    } else {
+        super::vprot::valid_protection(flProtect)
+    };
+    if !valid {
         kernel32::set_last_error(87);
         return 0;
     }
