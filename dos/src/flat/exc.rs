@@ -35,7 +35,7 @@ const IF: u32 = 0x200;
 /// the host's default (DEFAULT_EXCEPTION, the handler 0202h gives; issue 1535). What a real
 /// DPMI host's default does with an unhandled exception 0 (reflect it as an interrupt to the
 /// program's protected-mode int 0 vector, or to real mode, or end the program) isn't modelled:
-/// no spec text for it has been checked here yet (issue 1535).
+/// no spec text for it has been checked here yet (issue 1541).
 pub fn divide_error(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
     let handler = state().exc_handlers.first().copied().flatten();
     if let Some((_, handler)) = handler {
