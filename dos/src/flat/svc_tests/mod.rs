@@ -23,6 +23,7 @@ mod dpmi;
 mod int21;
 mod ports;
 mod real;
+mod real_setargv;
 mod retro;
 mod stubs;
 
