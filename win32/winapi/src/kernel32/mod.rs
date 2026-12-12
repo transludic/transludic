@@ -106,6 +106,8 @@ mod tests_dosdev;
 #[cfg(test)]
 mod tests_drives;
 #[cfg(test)]
+mod tests_format_sysmsg;
+#[cfg(test)]
 mod tests_gsize;
 #[cfg(test)]
 mod tests_ini_mapping;
