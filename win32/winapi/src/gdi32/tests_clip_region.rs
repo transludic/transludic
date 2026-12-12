@@ -1,4 +1,4 @@
-//! A DC's clip region. Ported from Wine's dlls/gdi32/tests/clipping.c (test_GetClipRgn,
+//! A DC's clip region. Checks from Wine's dlls/gdi32/tests/clipping.c (test_GetClipRgn,
 //! test_memory_dc_clipping) and dc.c (test_savedc_2), on memory DCs; the rest of the expected
 //! values are Wine's dlls/win32u/clipping.c results (NtGdiIntersectClipRect,
 //! NtGdiExcludeClipRect, NtGdiOffsetClipRgn, NtGdiGetAppClipBox).
