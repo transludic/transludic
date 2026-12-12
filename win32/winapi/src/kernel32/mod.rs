@@ -116,6 +116,8 @@ mod tests_minor_review;
 #[cfg(test)]
 mod tests_minor_review2;
 #[cfg(test)]
+mod tests_module_file_name;
+#[cfg(test)]
 mod tests_oem;
 #[cfg(test)]
 mod tests_push25;
