@@ -19,6 +19,8 @@ mod surface7;
 #[cfg(test)]
 mod tests_caps;
 #[cfg(test)]
+mod tests_clipper_vtable;
+#[cfg(test)]
 mod tests_color_key;
 #[cfg(test)]
 mod tests_dc_pitch;
