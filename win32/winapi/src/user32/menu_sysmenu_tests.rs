@@ -27,7 +27,16 @@ fn context() -> Context {
 }
 
 fn window(ctx: &mut Context, style: u32, class_style: u32) -> HWND {
-    crate::guest::write_bytes(&mut ctx.memory, STR, b"SysMenuClass\0");
+    // A class name per call: a second RegisterClassEx of one name fails (ERROR_CLASS_ALREADY_EXISTS).
+    thread_local!(static CALLS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) });
+    let n = CALLS.with(|c| {
+        let n = c.get();
+        c.set(n.wrapping_add(1));
+        n
+    });
+    let mut name = *b"SysMenuClass0\0";
+    name[12] = b'0' + n % 10;
+    crate::guest::write_bytes(&mut ctx.memory, STR, &name);
     let wcx = STR + 0x100;
     ctx.memory.write::<[u32; 12]>(
         wcx,
