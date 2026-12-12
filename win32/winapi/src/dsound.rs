@@ -2911,14 +2911,20 @@ pub mod IDirectSoundBuffer {
         // regions (Lock), so its Unlock is taken as before.
         let addr = state.buffers.get(&this).map_or(0, |b| b.addr);
         if addr != 0 {
-            for p in [pvAudioPtr1, pvAudioPtr2] {
+            for (p, n) in [(pvAudioPtr1, dwAudioBytes1), (pvAudioPtr2, dwAudioBytes2)] {
                 if p == 0 {
                     continue;
                 }
-                if !take_region(&mut state, this, addr, p.wrapping_sub(addr)) {
+                if !take_region(&mut state, this, addr, p.wrapping_sub(addr), n) {
                     hr = DSERR_INVALIDPARAM;
                     break;
                 }
+            }
+            // An empty region (Galaxy's zero-length Lock, which Windows refuses) lasts until the
+            // next Unlock: one it didn't answer leaves it stale, so it never answers a later
+            // Unlock meant for a real region (dsound.c:1961, issue 1394).
+            for b in state.buffers.values_mut().filter(|b| b.addr == addr) {
+                b.locks.retain(|r| r.1 != 0);
             }
         }
         if let Some(buffer) = state.buffers.get_mut(&this) {
@@ -3963,9 +3969,10 @@ pub(crate) fn is_playing(buffer: u32) -> bool {
 }
 
 /// Unlock's region starting at `at`, among the buffers over `addr` (issue 1270: a duplicate's
-/// too, `this`'s own first), a real region before an empty one (Galaxy's zero-length locks
-/// stay out of the way): removed, true; none, false.
-fn take_region(state: &mut State, this: u32, addr: u32, at: u32) -> bool {
+/// too, `this`'s own first): removed, true; none, false. Windows ignores the size for a real
+/// region; an Unlock of 0 bytes takes an empty region there (Galaxy's zero-length Lock) before
+/// a real one, any other a real one first.
+fn take_region(state: &mut State, this: u32, addr: u32, at: u32, size: u32) -> bool {
     let mut keys: Vec<u32> = state
         .buffers
         .iter()
@@ -3973,7 +3980,12 @@ fn take_region(state: &mut State, this: u32, addr: u32, at: u32) -> bool {
         .map(|(&k, _)| k)
         .collect();
     keys.sort_by_key(|&k| k != this);
-    for nonempty in [true, false] {
+    let order = if size == 0 {
+        [false, true]
+    } else {
+        [true, false]
+    };
+    for nonempty in order {
         let pred = |&(s, n): &(u32, u32)| s == at && (n != 0) == nonempty;
         for k in &keys {
             let Some(b) = state.buffers.get_mut(k) else {
