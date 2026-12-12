@@ -179,6 +179,29 @@ pub(crate) fn raise(
     call_handler(ctx, base, head)
 }
 
+const EXCEPTION_INT_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
+
+/// runtime's divide-error hook (Context::divide_error, issue 1526): a zero divisor raises
+/// EXCEPTION_INT_DIVIDE_BY_ZERO through the handler chain, the record's ExceptionAddress and the
+/// CONTEXT's Eip the faulting instruction (a fault, so ContinueExecution retries it), no
+/// parameters; the first handler runs next.
+// provenance: wine-informed dlls/ntdll/unix/signal_i386.c fpe_handler
+// Wine: TRAP_x86_DIVIDE -> EXCEPTION_INT_DIVIDE_BY_ZERO, ExceptionAddress = EIP. Wine raises the
+// same code for a quotient overflow (the same trap); we keep the translation's truncated
+// result for that instead (faked!, logged), so a game whose emulation overflows somewhere keeps
+// running as before rather than dying in its CRT's filter.
+pub fn seh_divide_error(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
+    if !zero {
+        crate::faked::faked!(
+            "kernel32",
+            "integer divide overflow: truncated, no EXCEPTION_INT_DIVIDE_BY_ZERO raised (issue 1526)"
+        );
+        return runtime::default_divide_error(ctx, ip, next, zero);
+    }
+    let esp = ctx.cpu.regs.esp;
+    Some(raise(ctx, EXCEPTION_INT_DIVIDE_BY_ZERO, 0, &[], ip, esp))
+}
+
 /// RaiseException (a raw builtin: it changes control flow through ctx.redirect). Called like
 /// any builtin, with a marker return address at [esp] and the real one in eip_context.
 pub fn RaiseException_stdcall(ctx: &mut Context) -> Cont {
@@ -331,6 +354,10 @@ pub fn RtlUnwind(
     regs.eax = ctx.memory.read::<u32>(ctx_addr.wrapping_add(CTX_EAX));
     ctx.cpu.regs = regs;
 }
+
+#[cfg(test)]
+#[path = "seh_divide_tests.rs"]
+mod tests_divide;
 
 #[cfg(test)]
 mod tests {
