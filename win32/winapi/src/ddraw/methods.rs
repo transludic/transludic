@@ -1479,6 +1479,12 @@ pub fn set_display_mode(
     let exclusive = (dd.cooperative_level & DDSCL_EXCLUSIVE != 0).then_some(dd.dest_window);
     let host = dd.window.clone();
     drop(dd);
+    // Wine: ddraw7_SetDisplayMode: the primary takes the new mode's format
+    // (ddrawformat_from_wined3dformat on ddraw->primary); see Surface::mode_format.
+    if let Some(primary) = primary_surface(this) {
+        let mut p = primary.borrow_mut();
+        p.mode_format = (p.bytes_per_pixel != bpp >> 3).then(|| crate::ddraw::pixel_format(bpp));
+    }
     let changed = crate::user32::set_mode(Some(mode));
     match exclusive {
         // The current mode again: no mode change, so no WM_DISPLAYCHANGE and no window move

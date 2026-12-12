@@ -1028,6 +1028,7 @@ impl DirectDraw {
             user_memory: false,
             locked: false,
             is_lost: false,
+            mode_format: None,
             lod: 0,
             priority: 0,
             private: Default::default(),
@@ -1138,6 +1139,11 @@ pub struct Surface {
     /// Lost to a display mode change until Restore (Wine: surface->is_lost; see
     /// DirectDraw::mode_changed and surface::is_lost).
     pub is_lost: bool,
+    /// The display format a SetDisplayMode gave this primary while it was alive (Wine:
+    /// ddraw7_SetDisplayMode rewrites ddraw->primary's ddpfPixelFormat after resizing the
+    /// swapchain to the new format). GetSurfaceDesc and Lock report it; the pixels here keep the
+    /// format they were made in (`desc`), since a lost surface still takes blits (faked).
+    pub mode_format: Option<DDPIXELFORMAT>,
     /// SetLOD's and SetPriority's values (managed textures).
     pub lod: u32,
     pub priority: u32,
@@ -1197,6 +1203,16 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// The description GetSurfaceDesc and Lock hand out: `desc`, with the display format a
+    /// mode change gave a primary (see `mode_format`).
+    pub fn reported_desc(&self) -> DDSURFACEDESC2 {
+        let mut d = self.desc.clone();
+        if let Some(pf) = &self.mode_format {
+            d.ddpfPixelFormat = pf.clone();
+        }
+        d
+    }
+
     /// The bytes from one row to the next: the description's pitch (SetSurfaceDesc may give one
     /// wider than the row, kept as Wine keeps it: dlls/wined3d/texture.c
     /// wined3d_texture_update_desc), else the row's bytes.

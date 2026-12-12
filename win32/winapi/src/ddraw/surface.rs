@@ -223,7 +223,7 @@ pub fn get_surface_desc(ctx: &mut Context, this: u32, out: u32) -> DD {
         return DD::ERR_INVALIDPARAMS;
     }
     let (s, iface) = surf!("GetSurfaceDesc", this);
-    let desc = s.borrow().desc.clone();
+    let desc = s.borrow().reported_desc();
     if iface.desc2() {
         if size != std::mem::size_of::<DDSURFACEDESC2>() as u32 {
             return DD::ERR_INVALIDPARAMS;
@@ -326,7 +326,7 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
             .wrapping_mul(pitch)
             .wrapping_add((r.left as u32).wrapping_mul(bpp))
     });
-    let mut desc = sb.desc.clone();
+    let mut desc = sb.reported_desc();
     drop(sb);
     desc.lpSurface = base.wrapping_add(offset);
     // Wine: DD_STRUCT_COPY_BYSIZE_ of the DDSURFACEDESC2, then for the older interfaces
