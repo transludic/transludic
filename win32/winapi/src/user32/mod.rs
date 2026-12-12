@@ -20,6 +20,8 @@ mod mfc;
 #[cfg(test)]
 mod tests_fullscreen;
 pub use mfc::*;
+#[cfg(test)]
+mod fillrect_tests;
 pub(crate) mod guestmem;
 mod input;
 #[cfg(test)]

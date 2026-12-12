@@ -7,6 +7,7 @@ use runtime::Context;
 
 use crate::{
     Ptr, RECT,
+    gdi32::{self, HDC},
     user32::{HWND, state},
 };
 
@@ -121,8 +122,41 @@ pub fn GetUpdateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, bErase: b
     pending
 }
 
+/// FillRect. Wine: dlls/user32/uitools.c FillRect: a brush handle up to COLOR_MAX + 1 is the
+/// brush of system color (handle - 1) (GetSysColorBrush; 0 gives NULL, so the DC's own brush
+/// fills, as uitools.c test_FillRect checks); the brush is selected, the rectangle PatBlt'd with
+/// PATCOPY (device units of the rectangle as given: right and bottom excluded), and the DC's
+/// brush selected back when the select worked. 1 in every case. An unreadable rectangle, which
+/// faults on Windows and in Wine, is 0 here (faked).
 #[win32_derive::dllexport]
-pub fn FillRect(_ctx: &mut Context, _hDC: u32, _lprc: u32, _hbr: u32) -> i32 {
+pub fn FillRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
+    const COLOR_MAX: u32 = 30; // COLOR_MENUBAR
+    const PATCOPY: u32 = 0x00f0_0021;
+    let Some(r) = lprc.read(&ctx.memory) else {
+        crate::faked::faked!(
+            "user32",
+            "FillRect with an unreadable rectangle: 0, not an access violation"
+        );
+        return 0;
+    };
+    let hbr = if hbr <= COLOR_MAX + 1 {
+        super::GetSysColorBrush(ctx, hbr as i32 - 1)
+    } else {
+        hbr
+    };
+    let prev = gdi32::SelectObject(ctx, hDC, gdi32::HGDIOBJ::from_raw(hbr));
+    gdi32::PatBlt(
+        ctx,
+        hDC,
+        r.left,
+        r.top,
+        r.right.wrapping_sub(r.left),
+        r.bottom.wrapping_sub(r.top),
+        PATCOPY,
+    );
+    if !prev.is_null() {
+        gdi32::SelectObject(ctx, hDC, prev);
+    }
     1
 }
 
