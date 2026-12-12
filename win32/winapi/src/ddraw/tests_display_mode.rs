@@ -481,10 +481,14 @@ fn exclusive_fullscreen_keeps_style_client_is_window() {
             assert_eq!(crate::user32::GetWindowLongA(ctx, h, -20), 0x8); // WS_EX_TOPMOST
             // ddraw1.c:2715: the window rect is the mode's.
             assert_eq!(rect(h.to_raw()), fullscreen);
-            // ddraw1.c:2718: the client rect is the whole window (Wine's result, issue 1337).
+            // ddraw1.c:2718: the client rect isn't the window rect: the WS_OVERLAPPEDWINDOW
+            // frame (4 each side, a 19 caption) is taken off it (issue 1337).
             let r = 0x2300;
             assert!(crate::user32::GetClientRect(ctx, h, crate::Ptr::new(r)));
-            assert_eq!(ctx.memory.read::<crate::RECT>(r), fullscreen);
+            assert_eq!(
+                ctx.memory.read::<crate::RECT>(r),
+                crate::RECT::from_size(registry.0 - 8, registry.1 - 27)
+            );
             assert_eq!(
                 IDirectDraw::SetCooperativeLevel(ctx, dd, h.to_raw(), DDSCL_NORMAL),
                 DD::OK
