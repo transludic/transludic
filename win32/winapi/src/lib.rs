@@ -346,6 +346,7 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("ole32_stg", ole32_stg::IEnumSTATSTG::EXPORTS),
     // OleGetClipboard's IDataObject (ole32_clip.rs), opt-in with "dynamic ole32_clip".
     ("ole32_clip", ole32_clip::IDataObject::EXPORTS),
+    ("ole32_clip", ole32_clip::IEnumFORMATETC::EXPORTS),
     // WinG (wing32.rs), which programs load by name (Smacker's SMACKW32.DLL does), opt-in with
     // "dynamic wing32": a separate DLL name, so no other program's builtins renumber.
     ("wing32", wing32::EXPORTS),

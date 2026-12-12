@@ -3,9 +3,14 @@
 //! dlls/oleaut32/tests/vartype.c test_SysStringByteLen, test_SysAllocString,
 //! test_SysAllocStringByteLen, and dlls/ole32/tests/errorinfo.c test_error_info (GetErrorInfo
 //! with nothing set: S_FALSE and NULL; reserved 0xdeadbeef: E_INVALIDARG).
+//! - SysReAllocStringLen (5) and SysStringLen (7): vartype.c test_SysReAllocStringLen and
+//!   test_SysStringLen.
+//! - VariantCopy (10): vartest.c test_VariantCopy (the type validation table, source == dest,
+//!   an invalid destination type, a BSTR copied into a new string) and Wine's VariantCopy
+//!   (VT_UNKNOWN/VT_DISPATCH AddRef'd).
 
 use super::*;
-use crate::test_util::{context, in_own_process};
+use crate::test_util::{CALLBACK_1, CALLBACK_3, ON_CALLBACK, context, in_own_process};
 
 fn setup() -> Context {
     let ctx = context();
@@ -150,5 +155,217 @@ fn variant_change_type_refused_ours() {
         crate::faked::snapshot()
             .iter()
             .any(|(_, area, what, _)| *area == "oleaut32" && what.starts_with("VariantChangeType"))
+    );
+}
+
+fn get_bstr(ctx: &Context, b: u32) -> Vec<u16> {
+    let n = ctx.memory.read::<u32>(b - 4) / 2;
+    (0..n).map(|i| ctx.memory.read::<u16>(b + 2 * i)).collect()
+}
+
+fn w(s: &str) -> Vec<u8> {
+    s.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+#[test]
+fn sys_string_len_as_wine() {
+    in_own_process(concat!(module_path!(), "::sys_string_len_as_wine"), || {
+        let mut ctx = setup();
+        assert_eq!(ordinal7(&mut ctx, 0), 0);
+        let s = ordinal4(&mut ctx, 0, 8);
+        assert_eq!(ordinal7(&mut ctx, s), 8);
+        let s = ordinal150(&mut ctx, 0, 7);
+        assert_eq!(ordinal7(&mut ctx, s), 3, "7 bytes: 3 whole characters");
+    });
+}
+
+#[test]
+fn sys_realloc_string_len_as_wine() {
+    in_own_process(
+        concat!(module_path!(), "::sys_realloc_string_len_as_wine"),
+        || {
+            let mut ctx = setup();
+            const PB: u32 = 0x1f00;
+            const SRC: u32 = 0x2000;
+            assert!(crate::guest::write_bytes(&mut ctx.memory, SRC, &w("Test")));
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                SRC + 0x40,
+                &w("x")
+            ));
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                SRC + 0x80,
+                &w("Larger")
+            ));
+            let s = ordinal4(&mut ctx, SRC, 4);
+            ctx.memory.write::<u32>(PB, s);
+            // Smaller: in place on Windows' heap; length 2 bytes, "x".
+            assert_eq!(ordinal5(&mut ctx, PB, SRC + 0x40, 1), 1);
+            let s = ctx.memory.read::<u32>(PB);
+            assert_eq!(ctx.memory.read::<u32>(s - 4), 2);
+            assert_eq!(get_bstr(&ctx, s), "x".encode_utf16().collect::<Vec<_>>());
+            assert_eq!(ctx.memory.read::<u16>(s + 2), 0);
+            // Larger.
+            assert_eq!(ordinal5(&mut ctx, PB, SRC + 0x80, 6), 1);
+            let s = ctx.memory.read::<u32>(PB);
+            assert_eq!(ctx.memory.read::<u32>(s - 4), 12);
+            assert_eq!(
+                get_bstr(&ctx, s),
+                "Larger".encode_utf16().collect::<Vec<_>>()
+            );
+            assert_eq!(ctx.memory.read::<u16>(s + 12), 0);
+            // Its own string as the source.
+            assert_eq!(ordinal5(&mut ctx, PB, s, 6), 1);
+            let s = ctx.memory.read::<u32>(PB);
+            assert_eq!(
+                get_bstr(&ctx, s),
+                "Larger".encode_utf16().collect::<Vec<_>>()
+            );
+            ordinal6(&mut ctx, s);
+
+            // NULL source: the old characters stay; shrinking reuses the memory and terminates.
+            let s = ordinal4(&mut ctx, SRC, 4);
+            ctx.memory.write::<u32>(PB, s);
+            assert_eq!(ordinal5(&mut ctx, PB, 0, 64), 1);
+            let s = ctx.memory.read::<u32>(PB);
+            assert_ne!(s, 0);
+            assert_eq!(
+                get_bstr(&ctx, s)[..4],
+                *"Test".encode_utf16().collect::<Vec<_>>()
+            );
+            assert!(crate::guest::fill(&mut ctx.memory, s, 128, 0xab));
+            assert_eq!(ordinal5(&mut ctx, PB, 0, 24), 1);
+            assert_eq!(ctx.memory.read::<u32>(PB), s, "the old string's memory");
+            assert_eq!(ctx.memory.read::<u16>(s + 48), 0, "terminated");
+            ordinal6(&mut ctx, s);
+
+            // NULL *pbstr: SysAllocStringLen.
+            ctx.memory.write::<u32>(PB, 0);
+            assert_eq!(ordinal5(&mut ctx, PB, SRC, 4), 1);
+            let s = ctx.memory.read::<u32>(PB);
+            assert_eq!(get_bstr(&ctx, s), "Test".encode_utf16().collect::<Vec<_>>());
+            // An overflowing length: FALSE, unchanged.
+            assert_eq!(ordinal5(&mut ctx, PB, SRC, 0x7fff_fffd), 0);
+            assert_eq!(ctx.memory.read::<u32>(PB), s);
+        },
+    );
+}
+
+const VT_EMPTY: u32 = 0;
+const VT_BSTR: u32 = 8;
+const VT_UNKNOWN: u32 = 13;
+const DISP_E_BADVARTYPE: u32 = 0x8002_0008;
+
+/// Wine's vartest.c IsValidVariantClearVT, the types VariantCopy accepts (with S_OK).
+fn valid_vt(vt: u32, extra: u32) -> bool {
+    if extra & 0x1000 != 0 || extra & 0x8000 != 0 {
+        return false; // VT_VECTOR, VT_RESERVED
+    }
+    if extra & 0x6000 != 0 && vt <= 1 {
+        return false; // VT_ARRAY/VT_BYREF of VT_EMPTY/VT_NULL
+    }
+    (vt < 24 || vt == 36) && vt != 15
+}
+
+#[test]
+fn variant_copy_as_wine() {
+    in_own_process(concat!(module_path!(), "::variant_copy_as_wine"), || {
+        let mut ctx = setup();
+        const SRC: u32 = 0x2000;
+        const DST: u32 = 0x2010;
+        // The validation table, with simple values (no BSTR, interface, array or record).
+        for extra in [0u32, 0x1000, 0x2000, 0x4000, 0x8000] {
+            for vt in 0..=72u32 {
+                if matches!(vt, 8 | 9 | 13 | 36) || extra == 0x2000 {
+                    continue;
+                }
+                ctx.memory
+                    .write::<[u32; 4]>(SRC, [vt | extra, 0, 0x1234, 0]);
+                ctx.memory.write::<[u32; 4]>(DST, [VT_EMPTY, 0, 0, 0]);
+                let hr = ordinal10(&mut ctx, DST, SRC);
+                let want = if valid_vt(vt, extra) {
+                    0
+                } else {
+                    DISP_E_BADVARTYPE
+                };
+                assert_eq!(hr, want, "vt {:#x}", vt | extra);
+                if hr == 0 {
+                    assert_eq!(ctx.memory.read::<[u32; 4]>(DST), [vt | extra, 0, 0x1234, 0]);
+                }
+            }
+        }
+        // Source == dest: S_OK, nothing done.
+        ctx.memory.write::<[u32; 4]>(SRC, [VT_BSTR, 0, 0x5000, 0]);
+        assert_eq!(ordinal10(&mut ctx, SRC, SRC), 0);
+        assert_eq!(ctx.memory.read::<[u32; 4]>(SRC), [VT_BSTR, 0, 0x5000, 0]);
+        // An invalid destination type: VariantClear fails first.
+        ctx.memory.write::<[u32; 4]>(SRC, [3, 0, 7, 0]);
+        ctx.memory.write::<[u32; 4]>(DST, [15, 0, 0, 0]);
+        assert_eq!(ordinal10(&mut ctx, DST, SRC), DISP_E_BADVARTYPE);
+        assert_eq!(ctx.memory.read::<u16>(DST), 15);
+
+        // A BSTR: a new string of the same bytes.
+        assert!(crate::guest::write_bytes(
+            &mut ctx.memory,
+            0x2100,
+            &w("Test")
+        ));
+        let b = ordinal2(&mut ctx, 0x2100);
+        ctx.memory.write::<[u32; 4]>(SRC, [VT_BSTR, 0, b, 0]);
+        ctx.memory.write::<[u32; 4]>(DST, [VT_EMPTY, 0, 0, 0]);
+        assert_eq!(ordinal10(&mut ctx, DST, SRC), 0);
+        let c = ctx.memory.read::<u32>(DST + 8);
+        assert_ne!(c, b);
+        assert_eq!(ordinal149(&mut ctx, c), 8);
+        assert_eq!(get_bstr(&ctx, c), get_bstr(&ctx, b));
+        // The destination's old BSTR is cleared (freed) before the copy is allocated: the copy
+        // reuses its block.
+        assert_eq!(ordinal10(&mut ctx, DST, SRC), 0);
+        assert_eq!(ctx.memory.read::<u32>(DST + 8), c);
+        // A NULL BSTR copies as an empty string (SysAllocStringByteLen(NULL, 0)).
+        ctx.memory.write::<[u32; 4]>(SRC, [VT_BSTR, 0, 0, 0]);
+        assert_eq!(ordinal10(&mut ctx, DST, SRC), 0);
+        let e = ctx.memory.read::<u32>(DST + 8);
+        assert_ne!(e, 0);
+        assert_eq!(ordinal149(&mut ctx, e), 0);
+    });
+}
+
+#[test]
+fn variant_copy_addrefs_interfaces() {
+    in_own_process(
+        concat!(module_path!(), "::variant_copy_addrefs_interfaces"),
+        || {
+            let mut ctx = setup();
+            const OBJ: u32 = 0x3000;
+            const VTBL: u32 = 0x3100;
+            ctx.memory.write::<u32>(OBJ, VTBL);
+            for (i, f) in [CALLBACK_3, CALLBACK_1, CALLBACK_1].iter().enumerate() {
+                ctx.memory.write::<u32>(VTBL + 4 * i as u32, *f);
+            }
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let s = seen.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, addr, a| {
+                    s.borrow_mut().push((addr, a[0]));
+                    ctx.cpu.regs.eax = 2;
+                }))
+            });
+            ctx.memory
+                .write::<[u32; 4]>(0x2000, [VT_UNKNOWN, 0, OBJ, 0]);
+            ctx.memory.write::<[u32; 4]>(0x2010, [VT_EMPTY, 0, 0, 0]);
+            assert_eq!(ordinal10(&mut ctx, 0x2010, 0x2000), 0);
+            assert_eq!(ctx.memory.read::<[u32; 4]>(0x2010), [VT_UNKNOWN, 0, OBJ, 0]);
+            assert_eq!(*seen.borrow(), [(CALLBACK_1, OBJ)], "AddRef'd once");
+            // NULL interface: copied, nothing called.
+            ctx.memory.write::<[u32; 4]>(0x2000, [VT_UNKNOWN, 0, 0, 0]);
+            ctx.memory.write::<[u32; 4]>(0x2010, [VT_EMPTY, 0, 0, 0]);
+            assert_eq!(ordinal10(&mut ctx, 0x2010, 0x2000), 0);
+            assert_eq!(seen.borrow().len(), 1);
+        },
     );
 }

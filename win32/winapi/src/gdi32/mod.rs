@@ -100,14 +100,22 @@ mod regions;
 pub use regions::*;
 mod clip_region;
 pub use clip_region::*;
+pub(crate) mod draw_clip;
 mod refusals;
+#[cfg(test)]
+mod tests_clip_draw;
 #[cfg(test)]
 mod tests_clip_region;
 pub use refusals::*;
 mod clip;
 pub use clip::*;
+mod brush;
+pub use brush::*;
+pub(crate) mod fill;
 #[cfg(test)]
 mod font_language_tests;
+#[cfg(test)]
+mod tests_brush;
 #[cfg(test)]
 mod tests_ddraw_dc_pitch;
 #[cfg(test)]
@@ -116,5 +124,7 @@ mod tests_gdifix;
 mod tests_get_pixel;
 #[cfg(test)]
 mod tests_memory_dib;
+#[cfg(test)]
+mod tests_patblt;
 #[cfg(test)]
 mod tests_strict_gate;

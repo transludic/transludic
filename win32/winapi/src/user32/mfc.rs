@@ -112,13 +112,17 @@ fn scroll_bar<R>(hwnd: HWND, bar: i32, f: impl FnOnce(&mut [i32; 4]) -> R) -> Op
     let i = match all.iter().position(|(k, _)| *k == key) {
         Some(i) => i,
         None => {
-            all.push((key, [0, 100, 0, 0]));
+            // A window's bars start at 0..100 (Wine: get_scroll_info_ptr's defaults); a scroll
+            // bar control's at 0..0 (create_scroll_bar callocs its state).
+            let max = if bar == SB_CTL { 0 } else { 100 };
+            all.push((key, [0, max, 0, 0]));
             all.len().saturating_sub(1)
         }
     };
     all.get_mut(i).map(|(_, s)| f(s))
 }
 
+const SB_CTL: i32 = 2;
 const SIF_RANGE: u32 = 0x1;
 const SIF_PAGE: u32 = 0x2;
 const SIF_POS: u32 = 0x4;
@@ -220,6 +224,97 @@ pub fn SetScrollInfo(ctx: &mut Context, hwnd: HWND, nBar: i32, lpsi: u32, _redra
         return 0;
     }
     scroll_bar(hwnd, nBar, |s| set_scroll(s, mask, w(2), w(3), w(4), w(5))).unwrap_or(0)
+}
+
+/// Whether `hwnd`'s window scroll bars (SB_HORZ, SB_VERT) have state: one of them was set, or
+/// the window has WS_HSCROLL or WS_VSCROLL (Wine: DefWindowProc's WM_NCCREATE sets both bars
+/// for those; a window whose procedure skips it has none on Wine, faked here as having it).
+fn has_window_scroll_info(hwnd: u32) -> bool {
+    const WS_HSCROLL: u32 = 0x0010_0000;
+    const WS_VSCROLL: u32 = 0x0020_0000;
+    let set = SCROLL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|((h, b), _)| *h == hwnd && (*b == 0 || *b == 1));
+    set || super::wnd::with_window(HWND::from_raw(hwnd), |w| {
+        w.style & (WS_HSCROLL | WS_VSCROLL) != 0
+    })
+    .unwrap_or(false)
+}
+
+/// Whether `hwnd` is a scroll bar control (class "ScrollBar"), whose state SB_CTL names.
+fn is_scroll_bar_control(hwnd: u32) -> bool {
+    super::wnd::class_name_of(hwnd).is_some_and(|c| c.eq_ignore_ascii_case("scrollbar"))
+}
+
+/// Wine: dlls/win32u/scroll.c get_scroll_info: FALSE for an invalid SCROLLINFO
+/// (validate_scroll_info) or a bar without state (get_scroll_info_ptr without alloc); else
+/// the fMask fields are filled (nTrackPos only in the 28-byte struct: the position, no drag
+/// going on here) and the result is whether fMask asked for any.
+fn get_scroll_info(ctx: &mut Context, hwnd: HWND, bar: i32, lpsi: u32) -> bool {
+    let Some(si) =
+        crate::guest::user_bytes(&ctx.memory, lpsi, 8).and_then(|b| <[u8; 8]>::try_from(b).ok())
+    else {
+        crate::guest::bad_pointer("GetScrollInfo", lpsi);
+        return false;
+    };
+    let cb = u32::from_le_bytes([si[0], si[1], si[2], si[3]]);
+    let mask = u32::from_le_bytes([si[4], si[5], si[6], si[7]]);
+    let all = SIF_RANGE | SIF_PAGE | SIF_POS | SIF_TRACKPOS;
+    if mask & !(all | SIF_DISABLENOSCROLL | SIF_RETURNPREV) != 0 || (cb != 28 && cb != 24) {
+        return false;
+    }
+    let h = hwnd.to_raw();
+    let exists = match bar {
+        0 | 1 => has_window_scroll_info(h),
+        SB_CTL => is_scroll_bar_control(h),
+        _ => false,
+    };
+    if !exists || !super::wnd::is_window(h) {
+        return false;
+    }
+    let Some([min, max, page, pos]) = scroll_bar(hwnd, bar, |s| *s) else {
+        return false;
+    };
+    let mut put = |field: u32, v: i32| {
+        // (Fields 2..=6: nMin, nMax, nPage, nPos, nTrackPos.)
+        ctx.memory
+            .write::<u32>(lpsi.wrapping_add(field.saturating_mul(4)), v as u32);
+    };
+    if mask & SIF_PAGE != 0 {
+        put(4, page);
+    }
+    if mask & SIF_POS != 0 {
+        put(5, pos);
+    }
+    if mask & SIF_TRACKPOS != 0 && cb == 28 {
+        put(6, pos);
+    }
+    if mask & SIF_RANGE != 0 {
+        put(2, min);
+        put(3, max);
+    }
+    mask & all != 0
+}
+
+/// Wine: dlls/user32/scroll.c GetScrollInfo: SB_CTL is asked of the window itself
+/// (SBM_GETSCROLLINFO; TRUE whatever it does), the window's bars of win32u's get_scroll_info.
+#[win32_derive::dllexport]
+pub fn GetScrollInfo(ctx: &mut Context, hwnd: HWND, nBar: i32, lpsi: u32) -> bool {
+    const SBM_GETSCROLLINFO: u32 = 0x00ea;
+    if nBar == SB_CTL {
+        super::wnd::send_message(ctx, hwnd.to_raw(), SBM_GETSCROLLINFO, 0, lpsi);
+        return true;
+    }
+    get_scroll_info(ctx, hwnd, nBar, lpsi)
+}
+
+/// The scroll bar control's SBM_GETSCROLLINFO (DefWindowProc of a "ScrollBar" window here;
+/// Wine: win32u/scroll.c scroll_bar_window_proc -> get_scroll_info(SB_CTL)); None for another
+/// window.
+pub(crate) fn scroll_bar_get_info(ctx: &mut Context, hwnd: HWND, lpsi: u32) -> Option<u32> {
+    is_scroll_bar_control(hwnd.to_raw()).then(|| get_scroll_info(ctx, hwnd, SB_CTL, lpsi) as u32)
 }
 
 /// Scroll bars aren't drawn here (faked: TRUE).
