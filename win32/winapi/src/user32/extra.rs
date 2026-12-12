@@ -10,6 +10,8 @@ use crate::{
     user32::{HWND, state},
 };
 
+// Wine: dlls/win32u/window.c NtUserSetParent: the old parent (the desktop for a top-level
+// window), 0 for a handle that isn't a window.
 #[win32_derive::dllexport]
 pub fn SetParent(_ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWND {
     let old = state()
