@@ -528,6 +528,7 @@ const TIMER_ALL_ACCESS: u32 = 0x001f_0003;
 const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const GENERIC_ALL_BITS: u32 = 0xf000_0000;
+const GENERIC_ALL: u32 = 0x1000_0000;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
@@ -578,7 +579,12 @@ fn open_named(
                     *refs = refs.wrapping_add(1);
                 }
                 drop(k);
-                if access & (GENERIC_ALL_BITS | MAXIMUM_ALLOWED) == 0 && access != all_access {
+                // Windows grants full access only for GENERIC_ALL, MAXIMUM_ALLOWED or every
+                // ALL_ACCESS bit; anything less (GENERIC_READ | GENERIC_WRITE has no SYNCHRONIZE:
+                // sync.c 320-323 expects the wait to fail) is where this handle does more.
+                if access & (GENERIC_ALL | MAXIMUM_ALLOWED) == 0
+                    && access & all_access != all_access
+                {
                     crate::faked::faked!(
                         kind: "differs",
                         "kernel32",
