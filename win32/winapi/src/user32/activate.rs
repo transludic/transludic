@@ -179,7 +179,7 @@ pub(crate) fn set_active_window(
     if previous == hwnd {
         return Some(hwnd);
     }
-    // (The WH_CBT HCBT_ACTIVATE hook isn't called: SetWindowsHookEx(WH_CBT) isn't kept.)
+    // (The WH_CBT hooks' HCBT_ACTIVATE isn't called: SetWindowsHookEx(WH_CBT) reports it.)
     if is_window(previous) {
         send_to_window(ctx, previous, WM_NCACTIVATE, 0, hwnd);
         let iconic = style_vis(previous).is_some_and(|(s, _)| s & WS_MINIMIZE != 0);

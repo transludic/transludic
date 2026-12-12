@@ -1,7 +1,7 @@
 //! Printing calls on a DC. No printer is installed, so no DC is a printer's (Wine's
 //! print-spooling path is never taken) and every DC is a display or memory one, whose driver
 //! (Wine's null driver under the DIB engine) does nothing: StartDoc 0 (no print job), EndDoc 0,
-//! StartPage 1, EndPage 0. A handle that isn't a DC is SP_ERROR.
+//! StartPage 1, EndPage 0, AbortDoc 0. A handle that isn't a DC is SP_ERROR.
 
 #![allow(non_snake_case)]
 
@@ -49,6 +49,29 @@ pub fn StartPage(_ctx: &mut Context, hdc: HDC) -> i32 {
 #[win32_derive::dllexport]
 pub fn EndPage(_ctx: &mut Context, hdc: HDC) -> i32 {
     on_dc(hdc, 0)
+}
+
+// provenance: wine-informed dlls/gdi32/dc.c AbortDoc
+// Wine: dlls/gdi32/dc.c AbortDoc (get_dc_attr fails: SP_ERROR; no print data: NtGdiAbortDoc),
+// dlls/win32u/printdrv.c NtGdiAbortDoc, dlls/win32u/driver.c nulldrv_AbortDoc (0)
+#[win32_derive::dllexport]
+pub fn AbortDoc(_ctx: &mut Context, hdc: HDC) -> i32 {
+    on_dc(hdc, 0)
+}
+
+/// SetAbortProc: TRUE on a DC, FALSE (ERROR_INVALID_HANDLE) otherwise. Wine keeps the proc in
+/// the DC for its print-spooling path, which calls it between pages; no DC here is a
+/// printer's, so it is never called and isn't kept.
+// provenance: wine-informed dlls/gdi32/dc.c SetAbortProc
+// Wine: dlls/gdi32/dc.c SetAbortProc (get_dc_attr fails: FALSE)
+#[win32_derive::dllexport]
+pub fn SetAbortProc(_ctx: &mut Context, hdc: HDC, _abrtprc: u32) -> bool {
+    if super::lock().dcs.get(hdc).is_some() {
+        true
+    } else {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE (get_dc_attr)
+        false
+    }
 }
 
 #[cfg(test)]

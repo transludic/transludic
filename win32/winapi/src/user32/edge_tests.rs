@@ -421,6 +421,7 @@ fn is_window_unicode() {
             rect: crate::RECT::default(),
             visible: false,
             style_hidden: false,
+            tid: 0,
         };
         {
             let mut ws = state().windows.borrow_mut();

@@ -2266,6 +2266,7 @@ fn released_window_dc_and_pixel_format_checks() {
                     rect: crate::RECT::default(),
                     visible: true,
                     style_hidden: false,
+                    tid: 0,
                 },
             );
             let h = crate::user32::HWND::from_raw(hwnd);

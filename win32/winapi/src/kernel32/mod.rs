@@ -95,6 +95,8 @@ mod locale_tests;
 #[cfg(test)]
 mod sort_locale_tests;
 #[cfg(test)]
+mod test_tmpdir;
+#[cfg(test)]
 mod tests_cow;
 #[cfg(test)]
 mod tests_cpvol;
