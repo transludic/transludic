@@ -69,6 +69,11 @@ pub struct DC {
     pub bitmap: (HBITMAP, Arc<Bitmap>),
     pub pen: (HPEN, Pen),
     rop2: R2,
+    /// SetPolyFillMode's mode (ALTERNATE or WINDING) and SetBrushOrgEx's brush origin. Nothing here
+    /// fills polygons or tiles hatched/pattern brushes yet, so they are only kept and answered.
+    /// Wine: dlls/win32u/dc.c set_initial_dc_state (ALTERNATE, 0,0).
+    pub(crate) poly_fill_mode: i32,
+    pub(crate) brush_org: POINT,
     pub(crate) pos: POINT,
     /// The selected font (null: the stock SYSTEM_FONT, a DC's default), and it realised
     /// (text.rs realize), dropped when another is selected.
@@ -107,6 +112,8 @@ impl DC {
             bitmap: (hbitmap, bitmap),
             pen: (HPEN::null(), Pen(COLORREF::default())),
             rop2: R2::COPYPEN,
+            poly_fill_mode: ALTERNATE,
+            brush_org: POINT::default(),
             pos: POINT::default(),
             font: HGDIOBJ::null(),
             realized: None,
@@ -260,6 +267,80 @@ pub fn SetROP2(_ctx: &mut Context, hdc: HDC, rop2: Result<R2, u32>) -> i32 {
         return 0;
     };
     std::mem::replace(&mut dc.rop2, rop2) as i32
+}
+
+/// Wine: dlls/gdi32/dc.c get_dc_attr: an unknown DC sets ERROR_INVALID_HANDLE.
+fn with_dc<T>(hdc: HDC, none: T, f: impl FnOnce(&mut DC) -> T) -> T {
+    let mut state = gdi32::lock();
+    match state.dcs.get_mut(hdc) {
+        Some(dc) => f(dc),
+        None => {
+            drop(state);
+            crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+            none
+        }
+    }
+}
+
+/// Wine: dlls/gdi32/dc.c GetROP2 (an unknown DC is 0).
+#[win32_derive::dllexport]
+pub fn GetROP2(_ctx: &mut Context, hdc: HDC) -> i32 {
+    with_dc(hdc, 0, |dc| dc.rop2 as i32)
+}
+
+pub const ALTERNATE: i32 = 1;
+pub const WINDING: i32 = 2;
+
+/// Wine: dlls/gdi32/dc.c GetPolyFillMode (an unknown DC is 0).
+#[win32_derive::dllexport]
+pub fn GetPolyFillMode(_ctx: &mut Context, hdc: HDC) -> i32 {
+    with_dc(hdc, 0, |dc| dc.poly_fill_mode)
+}
+
+/// Wine: dlls/gdi32/dc.c SetPolyFillMode: a mode outside 1..=POLYFILL_LAST (2) is 0 with
+/// ERROR_INVALID_PARAMETER; else the previous mode.
+#[win32_derive::dllexport]
+pub fn SetPolyFillMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
+    if !(ALTERNATE..=WINDING).contains(&mode) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    with_dc(hdc, 0, |dc| std::mem::replace(&mut dc.poly_fill_mode, mode))
+}
+
+/// Wine: dlls/gdi32/dc.c GetBrushOrgEx (an unknown DC is FALSE). A null or unwritable
+/// pointer is FALSE here, where Wine would fault.
+#[win32_derive::dllexport]
+pub fn GetBrushOrgEx(ctx: &mut Context, hdc: HDC, lppt: Ptr<POINT>) -> bool {
+    let Some(org) = with_dc(hdc, None, |dc| Some(dc.brush_org)) else {
+        return false;
+    };
+    lppt.addr != 0 && lppt.write(&mut ctx.memory, org).is_some()
+}
+
+/// Wine: dlls/gdi32/dc.c SetBrushOrgEx: the old origin to *oldorg when given, an unknown DC
+/// is FALSE.
+#[win32_derive::dllexport]
+pub fn SetBrushOrgEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, oldorg: Ptr<POINT>) -> bool {
+    let Some(old) = with_dc(hdc, None, |dc| {
+        Some(std::mem::replace(&mut dc.brush_org, POINT { x, y }))
+    }) else {
+        return false;
+    };
+    if oldorg.addr != 0 {
+        let _ = oldorg.write(&mut ctx.memory, old);
+    }
+    true
+}
+
+/// Wine: dlls/gdi32/dc.c GetCurrentPositionEx (an unknown DC is FALSE). A null or unwritable
+/// pointer is FALSE here, where Wine would fault.
+#[win32_derive::dllexport]
+pub fn GetCurrentPositionEx(ctx: &mut Context, hdc: HDC, lppt: Ptr<POINT>) -> bool {
+    let Some(pos) = with_dc(hdc, None, |dc| Some(dc.pos)) else {
+        return false;
+    };
+    lppt.addr != 0 && lppt.write(&mut ctx.memory, pos).is_some()
 }
 
 /// One pixel (R, G, B, A bytes) of a line in ROP2 mode `rop2`. The mode's number less one is
