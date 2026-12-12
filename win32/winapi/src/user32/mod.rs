@@ -45,6 +45,8 @@ mod menu_tests;
 mod menu_track_tests;
 mod message;
 mod misc;
+#[cfg(test)]
+mod monitorinfo_tests;
 mod msgbox_ex;
 #[cfg(test)]
 mod ncframe_tests;
@@ -55,6 +57,8 @@ mod queue_status_tests;
 mod rect;
 mod resource;
 pub(crate) mod script;
+#[cfg(test)]
+mod scrollinfo_tests;
 #[cfg(test)]
 mod tests_cbt_review;
 #[cfg(test)]
@@ -86,6 +90,8 @@ mod tests_wsprintf_bounds;
 mod text;
 #[cfg(test)]
 mod tlj_basics_tests;
+#[cfg(test)]
+mod tljgaps_tests;
 mod window;
 #[cfg(test)]
 mod wine_tests;
