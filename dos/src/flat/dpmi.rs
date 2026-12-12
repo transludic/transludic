@@ -19,7 +19,7 @@ pub struct Selectors {
 impl Selectors {
     const COUNT: usize = 8192;
     const FIRST: usize = 0x200 >> 3;
-    const FIXED: [u16; 4] = [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA];
+    const FIXED: [u16; 5] = [SEL_PSP, SEL_ENV, SEL_CODE, SEL_DATA, super::SEL_ISR_STACK];
 
     pub fn new() -> Self {
         let mut used = vec![false; Self::COUNT];
