@@ -436,6 +436,13 @@ pub fn CreateWindowExA(
     };
     // (An unreadable or NULL title is empty: issue 1022.)
     let name = super::guestmem::str_a(&ctx.memory, lpWindowName.addr).unwrap_or_default();
+    if super::hooks::first_is_unicode(ctx, 5).is_some() {
+        // (WH_CBT: the single-window path keeps no window record for a hook to look at.)
+        crate::faked::faked!(
+            "user32",
+            "CreateWindowEx: no HCBT_CREATEWND for a window of a RegisterClass class"
+        );
+    }
     let hwnd = state().create_window(CreateWindowArgs {
         name,
         x: X,
@@ -484,6 +491,13 @@ pub fn CreateWindowExW(
         return HWND::null();
     };
     let name = super::guestmem::str_w(&ctx.memory, lpWindowName.addr).unwrap_or_default();
+    if super::hooks::first_is_unicode(ctx, 5).is_some() {
+        // (WH_CBT: the single-window path keeps no window record for a hook to look at.)
+        crate::faked::faked!(
+            "user32",
+            "CreateWindowEx: no HCBT_CREATEWND for a window of a RegisterClass class"
+        );
+    }
     let hwnd = state().create_window(CreateWindowArgs {
         name,
         x: X,
@@ -856,6 +870,20 @@ pub fn DefWindowProcW(
             return 0;
         }
         Err(0x46 | 0x7e) => return 0,
+        // WM_SYSCOMMAND: Wine: dlls/win32u/defwnd.c handle_sys_command: the WH_CBT hooks'
+        // HCBT_SYSCOMMAND first (a nonzero result: 0, nothing done).
+        Err(0x112) => {
+            const WH_CBT: i32 = 5;
+            const HCBT_SYSCOMMAND: i32 = 8;
+            if super::hooks::call_hooks(_ctx, WH_CBT, HCBT_SYSCOMMAND, _wParam, _lParam) != 0 {
+                return 0;
+            }
+            crate::faked::faked!(
+                "user32",
+                "DefWindowProc(WM_SYSCOMMAND): the system command isn't carried out"
+            );
+            return 0;
+        }
         // Predefined controls' messages (WM_SETREDRAW, the edit control's EM_*: Unreal's log
         // window appends to one): the controls are empty here.
         Err(0x0b | 0xb0..=0xda) => return 0,

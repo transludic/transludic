@@ -25,6 +25,9 @@ mod tests_fullscreen;
 mod window_tree_tests;
 pub use mfc::*;
 pub(crate) mod guestmem;
+pub(crate) mod hooks;
+#[cfg(test)]
+mod hooks_tests;
 mod input;
 #[cfg(test)]
 mod keystate_tests;

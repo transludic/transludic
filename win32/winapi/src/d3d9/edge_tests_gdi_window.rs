@@ -62,6 +62,7 @@ fn table_window(hwnd: u32, parent: u32) {
             rect: crate::RECT::default(),
             visible: true,
             style_hidden: false,
+            tid: 0,
         },
     );
 }

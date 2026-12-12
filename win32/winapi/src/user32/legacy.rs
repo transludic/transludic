@@ -1,5 +1,5 @@
 //! user32 functions statically linked MFC and Win32 start-up code reach (Prey's engine, whose
-//! id Tech 4 tools link MFC): rectangle helpers, hooks (accepted, never called), redraws and
+//! id Tech 4 tools link MFC): rectangle helpers, hooks (installed: hooks.rs), redraws and
 //! window queries answered for the one window there is.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
@@ -211,20 +211,19 @@ pub fn InternalGetWindowIcon(_ctx: &mut Context, hwnd: HWND, iconType: u32) -> u
     0
 }
 
-/// The installed hooks' handles (SetWindowsHookEx; UnhookWindowsHookEx removes them).
-static HOOKS: std::sync::Mutex<(u32, std::collections::BTreeSet<u32>)> =
-    std::sync::Mutex::new((0, std::collections::BTreeSet::new()));
-
-fn hooks() -> std::sync::MutexGuard<'static, (u32, std::collections::BTreeSet<u32>)> {
-    HOOKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// Wine: dlls/win32u/hook.c NtUserSetWindowsHookEx and server/hook.c set_hook: the checks a
-/// hook must pass. Hooks are then accepted and never called (id Tech 4's win_notaskkeys
-/// low-level keyboard hook): faked.
-fn set_windows_hook(id: i32, proc_: u32, hmod: u32, tid: u32, cur: u32, func: &str) -> u32 {
+/// hook must pass. Then the hook joins its chain (hooks.rs). Only WH_CBT hooks are called so
+/// far; others are accepted and never called (id Tech 4's win_notaskkeys low-level keyboard
+/// hook): faked.
+fn set_windows_hook(
+    id: i32,
+    proc_: u32,
+    hmod: u32,
+    tid: u32,
+    cur: u32,
+    unicode: bool,
+    func: &str,
+) -> u32 {
     const WH_MINHOOK: i32 = -1;
     const WH_JOURNALRECORD: i32 = 0;
     const WH_JOURNALPLAYBACK: i32 = 1;
@@ -266,29 +265,24 @@ fn set_windows_hook(id: i32, proc_: u32, hmod: u32, tid: u32, cur: u32, func: &s
         // here, faked.)
         crate::faked::faked!("user32", "SetWindowsHookEx: the thread id isn't checked");
     }
-    log::info!("{func}({id}): accepted, not called");
-    crate::faked::faked!(
-        "user32",
-        "SetWindowsHookEx: the hook is accepted and never called"
-    );
-    let mut h = hooks();
-    // A handle no installed hook has (64K of them at most at once).
-    let mut handle = 0;
-    for _ in 0..=0x1_0000u32 {
-        h.0 = h.0.wrapping_add(1);
-        let candidate = 0x4800_0000 | (h.0 & 0xffff);
-        if !h.1.contains(&candidate) {
-            handle = candidate;
-            break;
+    const WH_CBT: i32 = 5;
+    if id == WH_CBT {
+        log::info!("{func}({id}): accepted");
+    } else {
+        log::info!("{func}({id}): accepted, not called");
+        crate::faked::faked!(
+            "user32",
+            "SetWindowsHookEx: a hook other than WH_CBT is accepted and never called"
+        );
+    }
+    match super::hooks::install(id, proc_, tid, cur, unicode) {
+        Some(handle) => handle,
+        // (64K hooks installed at once.)
+        None => {
+            crate::kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+            0
         }
     }
-    if handle == 0 {
-        drop(h);
-        crate::kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
-        return 0;
-    }
-    h.1.insert(handle);
-    handle
 }
 
 // Wine: dlls/user32/hook.c SetWindowsHookExA
@@ -306,6 +300,7 @@ pub fn SetWindowsHookExA(
         hmod,
         dwThreadId,
         ctx.thread_id,
+        false,
         "SetWindowsHookExA",
     )
 }
@@ -325,6 +320,7 @@ pub fn SetWindowsHookExW(
         hmod,
         dwThreadId,
         ctx.thread_id,
+        true,
         "SetWindowsHookExW",
     )
 }
@@ -333,25 +329,18 @@ pub fn SetWindowsHookExW(
 /// ERROR_INVALID_HOOK_HANDLE.
 #[win32_derive::dllexport]
 pub fn UnhookWindowsHookEx(_ctx: &mut Context, hhk: u32) -> bool {
-    if hooks().1.remove(&hhk) {
+    if super::hooks::remove(hhk) {
         return true;
     }
     crate::kernel32::set_last_error(1404); // ERROR_INVALID_HOOK_HANDLE
     false
 }
 
-/// Wine: dlls/user32/hook.c CallNextHookEx (win32u call_next_hook): the next hook's result, 0
-/// when there is none. Hooks are never called here (faked at SetWindowsHookEx), so there is
-/// never a next one.
+/// Wine: dlls/user32/hook.c CallNextHookEx (win32u NtUserCallNextHookEx): the next hook's
+/// result, 0 when there is none (hooks.rs call_next; the handle passed is ignored, as Wine's).
 #[win32_derive::dllexport]
-pub fn CallNextHookEx(
-    _ctx: &mut Context,
-    _hhk: u32,
-    _nCode: i32,
-    _wParam: u32,
-    _lParam: u32,
-) -> u32 {
-    0
+pub fn CallNextHookEx(ctx: &mut Context, _hhk: u32, nCode: i32, wParam: u32, lParam: u32) -> u32 {
+    super::hooks::call_next(ctx, nCode, wParam, lParam)
 }
 
 /// Wine: dlls/win32u/dce.c NtUserRedrawWindow (paint.rs redraw).

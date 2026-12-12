@@ -32,6 +32,7 @@ fn window(hwnd: u32) {
         rect: crate::RECT::default(),
         visible: false,
         style_hidden: false,
+        tid: 0,
     };
     crate::user32::state()
         .windows
