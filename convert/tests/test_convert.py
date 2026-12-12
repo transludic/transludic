@@ -428,7 +428,8 @@ class Credits(unittest.TestCase):
             r = plain_recipe()
             os.makedirs(os.path.join(site, convert.page_tree(r)))
             convert.credits(r, site)
-            page = open(os.path.join(site, "credits.html")).read()
+            with open(os.path.join(site, "credits.html")) as f:
+                page = f.read()
             self.assertIn('<a href="https://github.com/transludic/transludic">Transludic</a>', page)
             self.assertNotRegex(page, "(?i)utsushi")
 

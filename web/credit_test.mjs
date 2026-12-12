@@ -7,9 +7,12 @@
 // 2. Every site page (site/*.html): any link to github.com/evmar/theseus is an acknowledgement ("built
 //    on" / "fork of" just before it), never "by <a …theseus>"; the titles name Transludic, not Theseus.
 // 3. No site page (site/*.html) names the old project name (Utsushi, renamed Transludic on 2026-12-09) or
-//    links the old GitHub org utsushiapp, which is free for anyone to claim since the rename. (The
-//    generated credits pages have their own checks: the publisher's leakcheck, and convert's tests.)
-// (credits.html is written by the publisher's make_credits.py, which has its own test.)
+//    links the old GitHub org utsushiapp, which is free for anyone to claim since the rename; no page
+//    script (web/*.ts, web/site/*.ts, which build markup too) names that org. (The scripts keep the old
+//    name in code identifiers, the UTSUSHI_ variable prefix, until the code rename.)
+// (The credits pages are generated elsewhere, with their own checks: the hosted site's credits.html by
+// the publisher's make_credits.py, deusex-web publish/test_gates.py; a converted build's by
+// convert/convert.py credits(), convert/tests Credits.)
 // Run: third_party/node22/bin/node web/credit_test.mjs
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
@@ -57,4 +60,9 @@ for (const f of pages) {
   for (const m of html.matchAll(/.{0,40}(utsushiapp|utsushi).{0,40}/gi)) assert.fail(`${f}: names the old project or links the old org: "${m[0]}"`);
 }
 assert.ok(/<title>Transludic<\/title>/.test(readFileSync(join(site, "play.html"), "utf8")), "the game page's title");
+for (const dir of [import.meta.dirname, site])
+  for (const f of readdirSync(dir).filter((n) => n.endsWith(".ts"))) {
+    const m = /.{0,40}utsushiapp.{0,40}/i.exec(readFileSync(join(dir, f), "utf8"));
+    assert.ok(!m, `${f}: names the old GitHub org: "${m?.[0]}"`);
+  }
 console.log("credit: ok");
