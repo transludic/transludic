@@ -35,8 +35,8 @@
 //! - **Missing imports** panic when called, unless THESEUS_SOFT_IMPORTS gives their argument
 //!   size: then they fail softly (0, or the failure value THESEUS_SOFT_FAIL gives, and
 //!   ERROR_CALL_NOT_IMPLEMENTED) with a `THESEUS_MISSING` line, so the rest of a test still runs.
-//!   Under THESEUS_SOFT_IMPORTS, GetProcAddress of such a name in a module winapi has answers
-//!   with a soft stub too, not NULL (`SoftExports`).
+//!   Under THESEUS_SOFT_IMPORTS and THESEUS_SOFT_GPA, GetProcAddress of such a name in a module
+//!   winapi has answers with a soft stub too, not NULL (`SoftExports`).
 //! - **Data imports** (msvcrt's `_acmdln`, ...) are bound by winapi with its x64 feature
 //!   (pe-interp's default feature x64, which also gives the interpreter SSE and cpuid SSE2);
 //!   without it their slots stay 0 and the loader says so.
@@ -73,6 +73,11 @@ static ALIASES: OnceLock<Vec<(String, String)>> = OnceLock::new();
 /// arguments its callee pops and the value it returns, for those whose signature is known.
 /// Empty without THESEUS_SOFT_IMPORTS.
 static SOFT: OnceLock<std::collections::HashMap<String, (u32, u32)>> = OnceLock::new();
+
+/// THESEUS_SOFT_GPA set (to anything): GetProcAddress also answers a soft-list miss with a soft
+/// stub (`SoftExports`). Opt-in per test file: most Wine tests win_skip a NULL lookup and lose
+/// checks when they call a stub instead (issue 1405), so the harness sets it only where it helps.
+static SOFT_GPA: OnceLock<bool> = OnceLock::new();
 
 /// Stub index N's name and, when it fails softly, (bytes popped, failure value).
 fn stub_entry(n: usize) -> (String, Option<(u32, u32)>) {
@@ -153,6 +158,9 @@ impl SoftExports {
     /// A stub for `module!name`: the one it already has, or the next free one (None when the
     /// soft list doesn't know it or the pool is used up).
     fn soft_stub(module: &str, name: &str) -> Option<u32> {
+        if !SOFT_GPA.get().copied().unwrap_or(false) {
+            return None;
+        }
         let key = format!("{module}!{name}");
         SOFT.get()?.get(key.as_str())?;
         let mut missing = MISSING.lock().unwrap_or_else(|e| e.into_inner());
@@ -972,6 +980,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
     );
     builtins.sort_by_key(|(a, _)| *a);
     let _ = SOFT.set(soft_imports());
+    let _ = SOFT_GPA.set(envvar::var_os("THESEUS_SOFT_GPA").is_some());
     *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
     let _ = IMPORTED_DLLS.set(builtin_dlls);
     let _ = IMAGES.set(images);
@@ -1119,12 +1128,13 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{MISSING, SOFT, STUB_BASE, SoftExports, parse_u32, soft_line};
+    use super::{MISSING, SOFT, SOFT_GPA, STUB_BASE, SoftExports, parse_u32, soft_line};
     use winapi::kernel32::DLLs;
 
-    /// Issue 1405: under THESEUS_SOFT_IMPORTS a GetProcAddress miss on the soft list gets a stub
-    /// (the same one each time, after the static imports'); a name off the list, a module not
-    /// loaded and an export winapi has answer as before.
+    /// Issue 1405: under THESEUS_SOFT_IMPORTS and THESEUS_SOFT_GPA a GetProcAddress miss on the
+    /// soft list gets a stub (the same one each time, after the static imports'); a name off the
+    /// list, a module not loaded and an export winapi has answer as before. Without
+    /// THESEUS_SOFT_GPA the miss is NULL, as before. (Statics: one test sets them.)
     #[test]
     fn soft_get_proc_address() {
         let soft = [("ntdll!NtCreateFile".to_string(), (44, 0xc000_0002))];
@@ -1134,6 +1144,10 @@ mod tests {
         dlls.register_export("ntdll", "RtlGetVersion", 0xfafb_0010);
         let ntdll = dlls.load_library("ntdll.dll");
         assert_ne!(ntdll, 0);
+        // THESEUS_SOFT_GPA unset: NULL, and no stub taken.
+        assert_eq!(dlls.get_proc_address(ntdll, "NtCreateFile"), 0);
+        assert_eq!(MISSING.lock().unwrap().len(), 1);
+        assert!(SOFT_GPA.set(true).is_ok());
         assert_eq!(dlls.get_proc_address(ntdll, "RtlGetVersion"), 0xfafb_0010);
         assert_eq!(dlls.get_proc_address(ntdll, "NtCreateFile"), STUB_BASE + 1);
         assert_eq!(dlls.get_proc_address(ntdll, "NtCreateFile"), STUB_BASE + 1);
