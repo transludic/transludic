@@ -269,6 +269,23 @@ pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32
             super::dialog::def_dlg_proc(ctx, hwnd, msg, w, l, wide)
         });
     }
+    // The builtin DefWindowProcA/W at the program's import address as a window's procedure (a
+    // predefined class's, ensure_system_class): likewise run as the message's kind, else as
+    // the procedure's own (Wine: dlls/user32/winproc.c client_procs registers DefWindowProcA/W
+    // as a builtin pair, and a message reaches the procedure of its kind instead of being
+    // passed raw: SendMessageA's ANSI text to DefWindowProcW was read as UTF-16, and its
+    // WM_GETTEXT wrote UTF-16 past an ANSI buffer: issue 1422, Wine's edit.c test).
+    let def_w = ctx.try_proc_addr(super::DefWindowProcW_stdcall) == Some(wndproc);
+    if def_w || ctx.try_proc_addr(super::DefWindowProcA_stdcall) == Some(wndproc) {
+        let h = HWND::from_raw(hwnd);
+        return super::message::in_window_proc(|| {
+            if kind.unwrap_or(def_w) {
+                super::DefWindowProcW(ctx, h, msg.try_into(), w, l)
+            } else {
+                super::DefWindowProcA(ctx, h, msg.try_into(), w, l)
+            }
+        });
+    }
     // (A procedure address that isn't code, set by the program: Windows faults calling it;
     // here 0, logged, not a host panic.)
     let Some(f) = ctx.try_indirect32(wndproc) else {
