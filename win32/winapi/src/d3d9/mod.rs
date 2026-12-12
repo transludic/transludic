@@ -8789,6 +8789,8 @@ mod edge_tests_instancing;
 #[cfg(test)]
 mod edge_tests_locks;
 #[cfg(test)]
+mod edge_tests_query_lock;
+#[cfg(test)]
 mod edge_tests_surface_copy;
 #[cfg(test)]
 mod edge_tests_unlock_autogen;
