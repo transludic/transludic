@@ -336,7 +336,16 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, _flags: u32) -> D
     } else {
         let mut d1v = DDSURFACEDESC::from_desc2(&desc);
         d1v.dwSize = size;
-        let bytes = d1v.as_bytes().to_vec();
+        let mut bytes = d1v.as_bytes().to_vec();
+        // Windows fills a DDSURFACEDESC2-sized description whole even through IDirectDrawSurface
+        // 1-3 (ddraw/tests ddraw1.c test_surface_desc_size: dwTextureStage reads 0; Wine writes
+        // only the DDSURFACEDESC there, todo_wine): the DDSURFACEDESC2's dwCaps2..dwTextureStage
+        // follow (issue 1454).
+        if size == d2 {
+            if let Some(tail) = desc.as_bytes().get(d1 as usize..d2 as usize) {
+                bytes.extend_from_slice(tail);
+            }
+        }
         crate::guest::write_bytes(&mut ctx.memory, out, &bytes);
     }
     DD::OK
