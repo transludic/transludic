@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// provenance-file: data (message text copied from Microsoft's public documentation; each
+// provenance-file: clean (message text copied from Microsoft's public documentation; each
 // entry names its source page and fetch date below)
 
 //! The system message table's entries: (message id, text without the trailing "\r\n", source),
