@@ -1057,6 +1057,23 @@ impl ColorKey {
     pub fn matches(&self, pixel: u32) -> bool {
         (self.low..=self.high).contains(&pixel)
     }
+
+    /// The source-key test: the pixel masked to its colour channels, so an X (or A) byte
+    /// never stops a match. Wine: dlls/wined3d/surface.c surface_cpu_blt keymask
+    /// (0xff at 8 bpp, else the format's R|G|B masks; the key itself is not masked).
+    pub fn matches_masked(&self, pixel: u32, mask: u32) -> bool {
+        (self.low..=self.high).contains(&(pixel & mask))
+    }
+}
+
+/// The mask surface_cpu_blt applies to source pixels before the source colour-key test.
+/// Wine: dlls/wined3d/surface.c surface_cpu_blt (bpp == 1: 0xff; else get_color_masks R|G|B).
+pub fn color_key_mask(bytes_per_pixel: u32, pf: &DDPIXELFORMAT) -> u32 {
+    if bytes_per_pixel == 1 {
+        0xff
+    } else {
+        pf.dwRBitMask | pf.dwGBitMask | pf.dwBBitMask
+    }
 }
 
 pub struct Surface {
@@ -1138,8 +1155,11 @@ pub struct Surface {
     /// Pixel values that read as transparent when this surface is the source
     /// of a blit — how sprites get their transparent background.
     pub src_color_key: Option<ColorKey>,
-    /// Pixel values that may be overwritten when this surface is the
-    /// destination of a blit.
+    /// The last DESTBLT key set on this surface. Clearing the key (SetColorKey NULL) only
+    /// drops DDSD_CKDESTBLT from `desc` and keeps this value: a DDBLT_KEYDEST blit takes its
+    /// key from the *source* surface, still using it after it was cleared (Wine:
+    /// dlls/wined3d/cs.c wined3d_cs_exec_set_color_key keeps async.dst_blt_color_key;
+    /// ddraw/tests/ddraw1.c test_ck_operation "It uses the old key from the src surface").
     pub dst_color_key: Option<ColorKey>,
 
     /// The host texture a primary surface's own pixels are shown through (see `present`).

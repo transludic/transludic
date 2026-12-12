@@ -582,7 +582,7 @@ pub fn set_color_key(ctx: &mut Context, this: u32, flags: u32, key: u32) -> DD {
         }
         None => {
             match flags {
-                DDCKEY_DESTBLT => s.dst_color_key = None,
+                // DESTBLT keeps its value for later DDBLT_KEYDEST blits (see Surface::dst_color_key).
                 DDCKEY_SRCBLT => s.src_color_key = None,
                 _ => {}
             }
@@ -1328,7 +1328,10 @@ pub fn blt(
             high: fx_word(ctx, 88).unwrap_or(low),
         })
     } else if flags & DDBLT_KEYDEST != 0 {
-        dst.borrow().dst_color_key
+        // Wine: dlls/wined3d/surface.c surface_cpu_blt "Destination color keys are taken from
+        // the source surface!" (its last DESTBLT key, 0 if it never had one). The destination
+        // only has to have DDSD_CKDESTBLT (checked above, ddraw_surface7_Blt).
+        Some(src_dst_key(&src_s))
     } else {
         None
     };
@@ -1482,7 +1485,9 @@ pub fn blt_fast(
         None
     };
     let dst_key = if trans & DDBLTFAST_DESTCOLORKEY != 0 {
-        dst.borrow().dst_color_key
+        // Wine: ddraw_surface7_BltFast passes WINED3D_BLT_DST_CKEY; surface_cpu_blt takes the
+        // key from the source surface.
+        Some(src_dst_key(&Some(s.clone())))
     } else {
         None
     };
@@ -1545,6 +1550,14 @@ fn fill_rect(ctx: &mut Context, dst: &SurfRc, rect: RECT, color: u32) {
 /// destination key (only pixels in its range are written) and DDBLTFX_MIRRORLEFTRIGHT /
 /// MIRRORUPDOWN. Both surfaces must have the same format (wined3d converts; DDERR_UNSUPPORTED
 /// here, faked).
+/// The DESTBLT key a DDBLT_KEYDEST / DDBLTFAST_DESTCOLORKEY blit uses: the source surface's
+/// last one, or 0..0 when it never had one (wined3d's zero-initialised async.dst_blt_color_key).
+fn src_dst_key(src: &Option<SurfRc>) -> crate::ddraw::ddraw::ColorKey {
+    src.as_ref()
+        .and_then(|s| s.borrow().dst_color_key)
+        .unwrap_or(crate::ddraw::ddraw::ColorKey { low: 0, high: 0 })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stretch(
     ctx: &mut Context,
@@ -1590,6 +1603,7 @@ fn stretch(
         }
         (rows, bpp, s.desc.ddpfPixelFormat.clone())
     };
+    let key_mask = crate::ddraw::ddraw::color_key_mask(bpp as u32, &src_fmt);
     let mut d = dst.borrow_mut();
     if d.bytes_per_pixel as usize != bpp
         || d.desc.ddpfPixelFormat.dwRBitMask != src_fmt.dwRBitMask
@@ -1633,7 +1647,7 @@ fn stretch(
                 sx = sw.saturating_sub(1).saturating_sub(sx);
             }
             let v = px(srow, sx, bpp);
-            if src_key.is_some_and(|k| k.matches(v)) {
+            if src_key.is_some_and(|k| k.matches_masked(v, key_mask)) {
                 continue;
             }
             if let Some(k) = dst_key {
