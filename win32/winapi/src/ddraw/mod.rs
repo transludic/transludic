@@ -39,6 +39,8 @@ mod tests_getdc_lock;
 #[cfg(test)]
 mod tests_lock_desc_size;
 #[cfg(test)]
+mod tests_pitch;
+#[cfg(test)]
 mod tests_primary_palette;
 #[cfg(test)]
 mod tests_raster;
