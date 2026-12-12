@@ -1,0 +1,853 @@
+// provenance-default: wine-informed (behaviour and error codes from Wine's dlls/ole32/clipboard.c; own structure)
+//! The OLE clipboard: OleSetClipboard, OleGetClipboard, OleFlushClipboard and
+//! OleIsCurrentClipboard (the exports are in ole32.rs), over user32's clipboard. OleGetClipboard's
+//! IDataObject (Wine's "snapshot") is a pseudo-DLL of its own, "ole32_clip", so a layout opts in
+//! with "dynamic ole32_clip" and no ole32 importer's builtins renumber; without it OleGetClipboard
+//! is refused (REGDB_E_CLASSNOTREG, logged).
+//!
+//! Where this differs from Wine (each logged with faked!):
+//! - There is no clipboard window: user32 has no message-only windows (issue 1411). The clipboard
+//!   is opened with NULL, so GetClipboardOwner and the "DataObject" format's window are NULL.
+//! - So there is no WM_RENDERFORMAT either: OleSetClipboard renders each TYMED_HGLOBAL format at
+//!   once. Formats offered only on other media stay delayed-rendering promises (NULL data).
+//! - A program emptying the clipboard isn't seen as WM_DESTROYCLIPBOARD; the next OLE clipboard
+//!   call notices the "DataObject" format is gone and releases the source then.
+//! - No marshalled data object ("Wine Marshalled DataObject"): the snapshot reaches the source
+//!   directly, as Wine's in-process unmarshal does.
+//! - The snapshot's EnumFormatEtc and GetDataHere are refused (E_NOTIMPL) for now.
+
+#![allow(non_snake_case)]
+
+use runtime::Context;
+
+use crate::{
+    com::{self, com_methods},
+    kernel32,
+    ole32::guest_method,
+    user32::{self, HWND},
+};
+
+pub const DLL: &str = "ole32_clip";
+
+pub const S_OK: u32 = 0;
+pub const S_FALSE: u32 = 1;
+pub const E_NOTIMPL: u32 = 0x8000_4001;
+pub const E_NOINTERFACE: u32 = 0x8000_4002;
+pub const E_FAIL: u32 = 0x8000_4005;
+pub const E_INVALIDARG: u32 = 0x8007_0057;
+pub const E_OUTOFMEMORY: u32 = 0x8007_000e;
+pub const DV_E_FORMATETC: u32 = 0x8004_0064;
+pub const DV_E_TYMED: u32 = 0x8004_0069;
+pub const DV_E_CLIPFORMAT: u32 = 0x8004_006a;
+pub const DATA_S_SAMEFORMATETC: u32 = 0x0004_0130;
+pub const CLIPBRD_E_CANT_OPEN: u32 = 0x8004_01d0;
+pub const CLIPBRD_E_CANT_EMPTY: u32 = 0x8004_01d1;
+pub const CLIPBRD_E_CANT_SET: u32 = 0x8004_01d2;
+pub const CLIPBRD_E_CANT_CLOSE: u32 = 0x8004_01d4;
+pub const CO_E_NOTINITIALIZED: u32 = 0x8004_01f0;
+
+pub const TYMED_NULL: u32 = 0;
+pub const TYMED_HGLOBAL: u32 = 1;
+pub const TYMED_ISTREAM: u32 = 4;
+pub const TYMED_ISTORAGE: u32 = 8;
+pub const TYMED_GDI: u32 = 16;
+pub const TYMED_MFPICT: u32 = 32;
+pub const TYMED_ENHMF: u32 = 64;
+
+const DATADIR_GET: u32 = 1;
+const DVASPECT_CONTENT: u32 = 1;
+const CF_TEXT: u32 = 1;
+const CF_BITMAP: u32 = 2;
+const CF_METAFILEPICT: u32 = 3;
+const CF_OEMTEXT: u32 = 7;
+const CF_UNICODETEXT: u32 = 13;
+const CF_ENHMETAFILE: u32 = 14;
+const CF_HDROP: u32 = 15;
+
+/// IDataObject's vtable slots (objidl.idl).
+const ADDREF: u32 = 1;
+const RELEASE: u32 = 2;
+const GETDATA: u32 = 3;
+const ENUMFORMATETC: u32 = 8;
+/// IEnumFORMATETC::Next.
+const NEXT: u32 = 3;
+
+/// Formats taken from one EnumFormatEtc at most (a guard against an enumerator that never ends).
+const MAX_FORMATS: u32 = 1024;
+/// Wine's ole_priv_data header (unk1, size, unk2, count, unk3[2]) and entry (FORMATETC,
+/// first_use, unk[2]) sizes.
+const PRIV_HEADER: u32 = 24;
+const PRIV_ENTRY: u32 = 32;
+
+const IID_IUNKNOWN: [u8; 16] = guid(0x0000_0000);
+const IID_IDATAOBJECT: [u8; 16] = guid(0x0000_010e);
+
+/// An OLE GUID {d1-0000-0000-C000-000000000046} as stored.
+const fn guid(d1: u32) -> [u8; 16] {
+    let a = d1.to_le_bytes();
+    [
+        a[0], a[1], a[2], a[3], 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46,
+    ]
+}
+
+/// A FORMATETC: cfFormat (a WORD, padded), ptd, dwAspect, lindex, tymed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FormatEtc {
+    pub cf: u32,
+    pub ptd: u32,
+    pub aspect: u32,
+    pub lindex: u32,
+    pub tymed: u32,
+}
+
+impl FormatEtc {
+    fn read(ctx: &Context, p: u32) -> Option<FormatEtc> {
+        let w = |i: u32| rd32(ctx, p.wrapping_add(4 * i));
+        Some(FormatEtc {
+            cf: w(0)? & 0xffff,
+            ptd: w(1)?,
+            aspect: w(2)?,
+            lindex: w(3)?,
+            tymed: w(4)?,
+        })
+    }
+
+    fn bytes(&self) -> [u8; 20] {
+        let mut b = [0u8; 20];
+        for (i, v) in [self.cf, self.ptd, self.aspect, self.lindex, self.tymed]
+            .iter()
+            .enumerate()
+        {
+            if let Some(d) = b.get_mut(4 * i..4 * i + 4) {
+                d.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        b
+    }
+}
+
+struct Snapshot {
+    refs: u32,
+    /// The source data object, AddRef'd at the snapshot's first GetData (Wine: snapshot->data,
+    /// from get_current_dataobject).
+    data: u32,
+}
+
+#[derive(Default)]
+struct Clip {
+    /// The data object OleSetClipboard was given, AddRef'd (Wine: ole_clipbrd->src_data).
+    src: u32,
+    /// Its formats as enumerated, for OleSetClipboard's rendering.
+    formats: Vec<(FormatEtc, bool)>,
+    /// Bumped whenever the OLE clipboard changes: the latest snapshot is reused while it's
+    /// current (Wine compares GetClipboardSequenceNumber, which user32 doesn't count: issue 1411).
+    generation: u32,
+    latest: Option<(u32, u32)>,
+    snapshots: crate::fxhash::FxHashMap<u32, Snapshot>,
+}
+
+static CLIP: std::sync::Mutex<Option<Clip>> = std::sync::Mutex::new(None);
+
+fn clip<R>(f: impl FnOnce(&mut Clip) -> R) -> R {
+    let mut g = CLIP.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(Default::default))
+}
+
+fn rd32(ctx: &Context, addr: u32) -> Option<u32> {
+    crate::guest::bytes(&ctx.memory, addr, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+}
+
+fn put32(ctx: &mut Context, addr: u32, v: u32) {
+    if addr != 0 {
+        crate::guest::write_user(&mut ctx.memory, addr, &v.to_le_bytes());
+    }
+}
+
+fn alloc(ctx: &mut Context, size: u32) -> u32 {
+    let p = kernel32::lock().process_heap.alloc(&mut ctx.memory, size);
+    if p != 0 {
+        crate::guest::write_user(&mut ctx.memory, p, &vec![0u8; size as usize]);
+    }
+    p
+}
+
+fn free(ctx: &mut Context, p: u32) {
+    if p != 0 {
+        kernel32::lock().process_heap.free(&mut ctx.memory, p);
+    }
+}
+
+fn format_id(name: &str) -> u32 {
+    user32::user_atom(name).map_or(0, u32::from)
+}
+
+/// "Ole Private Data": the source's FORMATETCs (Wine: ole_private_data_clipboard_format).
+pub fn cf_ole_private_data() -> u32 {
+    format_id("Ole Private Data")
+}
+
+/// "DataObject": the OLE clipboard window's handle (Wine: dataobject_clipboard_format).
+pub fn cf_dataobject() -> u32 {
+    format_id("DataObject")
+}
+
+/// A copy of the HGLOBAL `src` (Wine: dup_global_mem); 0 when `src` is NULL or the copy can't
+/// be made.
+fn dup_global(ctx: &mut Context, src: u32) -> u32 {
+    if src == 0 {
+        return 0;
+    }
+    let size = kernel32::GlobalSize(ctx, src);
+    let dst = kernel32::GlobalAlloc(ctx, kernel32::GMEM::MOVEABLE, size);
+    if dst == 0 {
+        return 0;
+    }
+    let s = kernel32::GlobalLock(ctx, src);
+    let d = kernel32::GlobalLock(ctx, dst);
+    let bytes = crate::guest::bytes(&ctx.memory, s, size as usize).map(<[u8]>::to_vec);
+    if let Some(b) = bytes {
+        crate::guest::write_user(&mut ctx.memory, d, &b);
+    }
+    kernel32::GlobalUnlock(ctx, dst);
+    kernel32::GlobalUnlock(ctx, src);
+    dst
+}
+
+/// A new moveable HGLOBAL holding `bytes`; 0 when it can't be made.
+fn global_with(ctx: &mut Context, bytes: &[u8]) -> u32 {
+    let h = kernel32::GlobalAlloc(ctx, kernel32::GMEM::MOVEABLE, bytes.len() as u32);
+    if h != 0 {
+        let p = kernel32::GlobalLock(ctx, h);
+        crate::guest::write_user(&mut ctx.memory, p, bytes);
+        kernel32::GlobalUnlock(ctx, h);
+    }
+    h
+}
+
+fn global_free(ctx: &mut Context, h: u32) {
+    kernel32::GlobalFree(ctx, crate::Ptr::new(h));
+}
+
+fn open(ctx: &mut Context) -> bool {
+    user32::OpenClipboard(ctx, HWND::from_raw(0))
+}
+
+/// Whether OLE's source is gone from the clipboard: a program emptied it (Wine's clipboard window
+/// gets WM_DESTROYCLIPBOARD and releases the source then). Checked at each OLE clipboard call.
+fn drop_if_emptied(ctx: &mut Context) {
+    let cf = cf_dataobject();
+    let src = clip(|c| c.src);
+    if src == 0 || user32::IsClipboardFormatAvailable(ctx, cf) {
+        return;
+    }
+    crate::faked::faked!(
+        "ole32",
+        "OLE clipboard: no clipboard window, so a program emptying the clipboard is noticed at the next OLE clipboard call (Wine: WM_DESTROYCLIPBOARD)"
+    );
+    set_src(ctx, 0);
+}
+
+/// Release the current source and take `data` (AddRef'd) in its place.
+// Wine: dlls/ole32/clipboard.c set_src_dataobject (without the marshalling)
+fn set_src(ctx: &mut Context, data: u32) {
+    let old = clip(|c| {
+        c.formats.clear();
+        c.generation = c.generation.wrapping_add(1);
+        std::mem::replace(&mut c.src, 0)
+    });
+    if old != 0 {
+        guest_method(ctx, old, RELEASE, &[]);
+    }
+    if data != 0 {
+        guest_method(ctx, data, ADDREF, &[]);
+        clip(|c| c.src = data);
+    }
+}
+
+/// The source's DATADIR_GET formats: None with EnumFormatEtc's failure.
+fn enum_formats(ctx: &mut Context, data: u32) -> Result<Vec<FormatEtc>, u32> {
+    let out = alloc(ctx, 4 + 20);
+    if out == 0 {
+        return Err(E_OUTOFMEMORY);
+    }
+    let fe = out.wrapping_add(4);
+    let hr = guest_method(ctx, data, ENUMFORMATETC, &[DATADIR_GET, out]).unwrap_or(E_FAIL);
+    let en = rd32(ctx, out).unwrap_or(0);
+    let mut fmts = Vec::new();
+    if hr & 0x8000_0000 == 0 && en != 0 {
+        while (fmts.len() as u32) < MAX_FORMATS
+            && guest_method(ctx, en, NEXT, &[1, fe, 0]) == Some(S_OK)
+        {
+            let Some(mut f) = FormatEtc::read(ctx, fe) else {
+                break;
+            };
+            if f.ptd != 0 {
+                crate::faked::faked!(
+                    "ole32",
+                    "OleSetClipboard: a format's target device isn't kept (Ole Private Data lists it with none)"
+                );
+                crate::ole32::CoTaskMemFree(ctx, f.ptd);
+                f.ptd = 0;
+            }
+            fmts.push(f);
+        }
+        guest_method(ctx, en, RELEASE, &[]);
+    }
+    free(ctx, out);
+    if hr & 0x8000_0000 != 0 {
+        return Err(hr);
+    }
+    Ok(fmts)
+}
+
+/// Put the source's formats on the open clipboard: a promise (NULL data) per format at its first
+/// use, then "Ole Private Data" listing them all.
+// Wine: dlls/ole32/clipboard.c set_clipboard_formats (the ole_priv_data layout: a header, an
+// entry per format and one zeroed pad entry; first_use marks a format's first entry)
+fn set_clipboard_formats(ctx: &mut Context, data: u32) -> u32 {
+    let fmts = match enum_formats(ctx, data) {
+        Ok(f) => f,
+        Err(hr) => return hr,
+    };
+    let count = fmts.len() as u32;
+    let needed = PRIV_HEADER + PRIV_ENTRY * (count + 1);
+    let mut priv_data = Vec::with_capacity(needed as usize);
+    for v in [0, needed, 1, count, 0, 0] {
+        priv_data.extend_from_slice(&u32::to_le_bytes(v));
+    }
+    let mut listed = Vec::with_capacity(fmts.len());
+    for (i, f) in fmts.iter().enumerate() {
+        let first_use = !fmts.iter().take(i).any(|g| g.cf == f.cf);
+        priv_data.extend_from_slice(&f.bytes());
+        priv_data.extend_from_slice(&u32::to_le_bytes(first_use as u32));
+        priv_data.extend_from_slice(&[0u8; 8]);
+        if first_use {
+            user32::SetClipboardData(ctx, f.cf, 0);
+        }
+        listed.push((*f, first_use));
+    }
+    priv_data.extend_from_slice(&[0u8; PRIV_ENTRY as usize]);
+    clip(|c| c.formats = listed);
+    let h = global_with(ctx, &priv_data);
+    if h == 0 {
+        return E_OUTOFMEMORY;
+    }
+    if user32::SetClipboardData(ctx, cf_ole_private_data(), h) == 0 {
+        global_free(ctx, h);
+        return CLIPBRD_E_CANT_SET;
+    }
+    S_OK
+}
+
+/// "DataObject": the clipboard window's handle, NULL once flushed (Wine: set_dataobject_format).
+fn set_dataobject_format(ctx: &mut Context, hwnd: u32) -> u32 {
+    let h = global_with(ctx, &hwnd.to_le_bytes());
+    if h == 0 {
+        return E_OUTOFMEMORY;
+    }
+    if user32::SetClipboardData(ctx, cf_dataobject(), h) == 0 {
+        global_free(ctx, h);
+        return CLIPBRD_E_CANT_SET;
+    }
+    S_OK
+}
+
+/// Render the source's formats now, onto the open clipboard: each TYMED_HGLOBAL one is copied
+/// from the source's GetData (Wine: render_format's get_data_from_global, which Wine runs on
+/// WM_RENDERFORMAT). A format that fails, or is offered on another medium, stays a promise.
+fn render_formats(ctx: &mut Context, data: u32) {
+    let fmts: Vec<FormatEtc> = clip(|c| {
+        c.formats
+            .iter()
+            .filter(|(_, first)| *first)
+            .map(|(f, _)| *f)
+            .collect()
+    });
+    if fmts.is_empty() {
+        return;
+    }
+    crate::faked::faked!(
+        "ole32",
+        "OleSetClipboard: no clipboard window, so formats are rendered at once (Wine renders them on WM_RENDERFORMAT)"
+    );
+    let scratch = alloc(ctx, 20 + 12);
+    if scratch == 0 {
+        return;
+    }
+    let (fe, med) = (scratch, scratch.wrapping_add(20));
+    for f in fmts {
+        // (Wine's render_format prefers ISTORAGE, then ISTREAM, then HGLOBAL.)
+        if f.tymed & (TYMED_ISTORAGE | TYMED_ISTREAM) != 0 || f.tymed & TYMED_HGLOBAL == 0 {
+            crate::faked::faked!(
+                "ole32",
+                "OleSetClipboard: a format offered on a medium other than TYMED_HGLOBAL isn't rendered (stays a delayed-rendering promise)"
+            );
+            continue;
+        }
+        let want = FormatEtc {
+            tymed: TYMED_HGLOBAL,
+            ..f
+        };
+        crate::guest::write_user(&mut ctx.memory, fe, &want.bytes());
+        crate::guest::write_user(&mut ctx.memory, med, &[0u8; 12]);
+        let hr = guest_method(ctx, data, GETDATA, &[fe, med]).unwrap_or(E_FAIL);
+        if hr & 0x8000_0000 != 0 {
+            continue;
+        }
+        let h = rd32(ctx, med.wrapping_add(4)).unwrap_or(0);
+        let copy = dup_global(ctx, h);
+        crate::ole32::ReleaseStgMedium(ctx, med);
+        if copy != 0 && user32::SetClipboardData(ctx, f.cf, copy) == 0 {
+            global_free(ctx, copy);
+        }
+    }
+    free(ctx, scratch);
+}
+
+// Wine: dlls/ole32/clipboard.c OleSetClipboard (CO_E_NOTINITIALIZED without OleInitialize on
+// this thread; open, empty, take the source, list its formats, "DataObject", close; on failure
+// the source is dropped)
+pub fn ole_set_clipboard(ctx: &mut Context, data: u32) -> u32 {
+    if !crate::ole32::ole_initialized(ctx) {
+        return CO_E_NOTINITIALIZED;
+    }
+    if !open(ctx) {
+        return CLIPBRD_E_CANT_OPEN;
+    }
+    let mut hr = S_OK;
+    if !user32::EmptyClipboard(ctx) {
+        hr = CLIPBRD_E_CANT_EMPTY;
+    } else {
+        set_src(ctx, data);
+        if data != 0 {
+            hr = set_clipboard_formats(ctx, data);
+            if hr & 0x8000_0000 == 0 {
+                hr = set_dataobject_format(ctx, 0);
+            }
+            if hr & 0x8000_0000 == 0 {
+                render_formats(ctx, data);
+            }
+        }
+    }
+    if !user32::CloseClipboard(ctx) {
+        hr = CLIPBRD_E_CANT_CLOSE;
+    }
+    if hr & 0x8000_0000 != 0 {
+        set_src(ctx, 0);
+    }
+    hr
+}
+
+// Wine: dlls/ole32/clipboard.c OleGetClipboard (NULL out E_INVALIDARG; the latest snapshot while
+// the clipboard is unchanged, else a new one; works without OleInitialize)
+pub fn ole_get_clipboard(ctx: &mut Context, obj: u32) -> u32 {
+    if obj == 0 {
+        return E_INVALIDARG;
+    }
+    put32(ctx, obj, 0);
+    drop_if_emptied(ctx);
+    let latest = clip(|c| {
+        let generation = c.generation;
+        match c.latest {
+            Some((snap, g)) if g == generation => {
+                if let Some(s) = c.snapshots.get_mut(&snap) {
+                    s.refs = s.refs.saturating_add(1);
+                }
+                Some(snap)
+            }
+            _ => None,
+        }
+    });
+    let snap = match latest {
+        Some(s) => s,
+        None => {
+            let s = match com::try_new_object(
+                ctx,
+                DLL,
+                unsafe { &mut *std::ptr::addr_of_mut!(IDataObject::VTABLE) },
+                IDataObject::EXPORTS,
+            ) {
+                Ok(s) => s,
+                Err(hr) => return hr,
+            };
+            clip(|c| {
+                c.snapshots.insert(s, Snapshot { refs: 1, data: 0 });
+                c.latest = Some((s, c.generation));
+            });
+            s
+        }
+    };
+    put32(ctx, obj, snap);
+    S_OK
+}
+
+// Wine: dlls/ole32/clipboard.c OleFlushClipboard (E_FAIL without OleInitialize; nothing to do
+// without a source; else the formats are rendered, "DataObject" becomes NULL and the source is
+// released, the formats staying on the clipboard)
+pub fn ole_flush_clipboard(ctx: &mut Context) -> u32 {
+    if !crate::ole32::ole_initialized(ctx) {
+        return E_FAIL;
+    }
+    drop_if_emptied(ctx);
+    if clip(|c| c.src) == 0 {
+        return S_OK;
+    }
+    if !open(ctx) {
+        return CLIPBRD_E_CANT_OPEN;
+    }
+    // (The formats were rendered at OleSetClipboard: Wine's WM_RENDERALLFORMATS.)
+    let hr = set_dataobject_format(ctx, 0);
+    set_src(ctx, 0);
+    if !user32::CloseClipboard(ctx) {
+        return CLIPBRD_E_CANT_CLOSE;
+    }
+    hr
+}
+
+// Wine: dlls/ole32/clipboard.c OleIsCurrentClipboard (S_FALSE for NULL)
+pub fn ole_is_current_clipboard(ctx: &mut Context, data: u32) -> u32 {
+    drop_if_emptied(ctx);
+    if data != 0 && data == clip(|c| c.src) {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+/// OleUninitialize's last call in the process: the source is let go without its Release ("This
+/// reference is then leaked").
+// Wine: dlls/ole32/clipboard.c clipbrd_uninitialize (AddRef, then set_src_dataobject(NULL))
+pub fn uninitialize() {
+    clip(|c| {
+        c.src = 0;
+        c.formats.clear();
+        c.generation = c.generation.wrapping_add(1);
+    });
+}
+
+/// The type of medium the clipboard's data of a non-OLE format can be had on.
+// Wine: dlls/ole32/clipboard.c get_tymed_from_nonole_cf
+fn tymed_of_nonole_cf(cf: u32) -> u32 {
+    match cf {
+        0xc000.. | CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT | CF_HDROP => {
+            TYMED_ISTREAM | TYMED_HGLOBAL
+        }
+        CF_ENHMETAFILE => TYMED_ENHMF,
+        CF_METAFILEPICT => TYMED_MFPICT,
+        CF_BITMAP => TYMED_GDI,
+        _ => TYMED_NULL,
+    }
+}
+
+/// The first "Ole Private Data" entry for `cf` on the open clipboard (Wine: get_priv_data,
+/// find_format_in_list).
+fn priv_entry(ctx: &mut Context, cf: u32) -> Option<FormatEtc> {
+    let h = user32::GetClipboardData(ctx, cf_ole_private_data());
+    if h == 0 {
+        return None;
+    }
+    let size = kernel32::GlobalSize(ctx, h);
+    let p = kernel32::GlobalLock(ctx, h);
+    let count = rd32(ctx, p.wrapping_add(12)).unwrap_or(0);
+    let fits = size.saturating_sub(PRIV_HEADER) / PRIV_ENTRY;
+    let found = (0..count.min(fits))
+        .filter_map(|i| FormatEtc::read(ctx, p.wrapping_add(PRIV_HEADER + PRIV_ENTRY * i)))
+        .find(|f| f.cf == cf);
+    kernel32::GlobalUnlock(ctx, h);
+    found
+}
+
+/// The snapshot's GetData from the clipboard itself (no source, or the source failed).
+// Wine: dlls/ole32/clipboard.c snapshot_GetData (after the source), get_stgmed_for_global,
+// get_stgmed_for_stream
+fn get_data_from_clipboard(ctx: &mut Context, fmt: FormatEtc, med: u32) -> u32 {
+    if fmt.lindex != u32::MAX || !user32::IsClipboardFormatAvailable(ctx, fmt.cf) {
+        return DV_E_FORMATETC;
+    }
+    let mask = match priv_entry(ctx, fmt.cf) {
+        Some(entry) => {
+            // (Entries here never have a target device: td_equal(fmt->ptd, NULL).)
+            if fmt.ptd != entry.ptd {
+                return DV_E_FORMATETC;
+            }
+            let media = TYMED_ISTREAM | TYMED_HGLOBAL | TYMED_ISTORAGE;
+            let m = fmt.tymed & entry.tymed;
+            if m == 0 && entry.tymed & media != 0 {
+                fmt.tymed & media
+            } else {
+                m
+            }
+        }
+        None => fmt.tymed & tymed_of_nonole_cf(fmt.cf),
+    };
+    if mask == 0 {
+        return DV_E_TYMED;
+    }
+    let h = user32::GetClipboardData(ctx, fmt.cf);
+    if h == 0 {
+        return DV_E_FORMATETC;
+    }
+    if mask & (TYMED_HGLOBAL | TYMED_ISTREAM) == 0 {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "OleGetClipboard's IDataObject::GetData: only TYMED_HGLOBAL and TYMED_ISTREAM come from the clipboard (storage, metafile and bitmap media: E_FAIL)"
+        );
+        return E_FAIL;
+    }
+    let dup = dup_global(ctx, h);
+    if dup == 0 {
+        return E_OUTOFMEMORY;
+    }
+    if mask & TYMED_HGLOBAL != 0 {
+        crate::guest::write_user(
+            &mut ctx.memory,
+            med,
+            &[TYMED_HGLOBAL, dup, 0].map(u32::to_le_bytes).concat(),
+        );
+        return S_OK;
+    }
+    let out = med.wrapping_add(4);
+    let hr = crate::ole32_stg::create_stream_on_hglobal(ctx, dup, true, out);
+    if hr != S_OK {
+        global_free(ctx, dup);
+        return hr;
+    }
+    put32(ctx, med, TYMED_ISTREAM);
+    S_OK
+}
+
+pub mod IDataObject {
+    use super::*;
+
+    com_methods!(
+        "IDataObject",
+        [
+            "QueryInterface",
+            "AddRef",
+            "Release",
+            "GetData",
+            "GetDataHere",
+            "QueryGetData",
+            "GetCanonicalFormatEtc",
+            "SetData",
+            "EnumFormatEtc",
+            "DAdvise",
+            "DUnadvise",
+            "EnumDAdvise"
+        ]
+    );
+
+    pub static mut VTABLE: u32 = 0;
+
+    // Wine: dlls/ole32/clipboard.c snapshot_QueryInterface (NULL out E_INVALIDARG; IUnknown and
+    // IDataObject)
+    #[win32_derive::dllexport]
+    pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
+        if ppv == 0 {
+            return E_INVALIDARG;
+        }
+        put32(ctx, ppv, 0);
+        let iid =
+            crate::guest::bytes(&ctx.memory, riid, 16).and_then(|b| <[u8; 16]>::try_from(b).ok());
+        match iid {
+            Some(i) if i == IID_IUNKNOWN || i == IID_IDATAOBJECT => {
+                AddRef(ctx, this);
+                put32(ctx, ppv, this);
+                S_OK
+            }
+            _ => E_NOINTERFACE,
+        }
+    }
+
+    // Wine: dlls/ole32/clipboard.c snapshot_AddRef
+    #[win32_derive::dllexport]
+    pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
+        clip(|c| {
+            c.snapshots.get_mut(&this).map_or(0, |s| {
+                s.refs = s.refs.saturating_add(1);
+                s.refs
+            })
+        })
+    }
+
+    // Wine: dlls/ole32/clipboard.c snapshot_Release (the last one forgets the latest snapshot
+    // and releases the source it holds)
+    #[win32_derive::dllexport]
+    pub fn Release(ctx: &mut Context, this: u32) -> u32 {
+        let (refs, gone) = clip(|c| {
+            let Some(s) = c.snapshots.get_mut(&this) else {
+                return (0, None);
+            };
+            s.refs = s.refs.saturating_sub(1);
+            if s.refs > 0 {
+                return (s.refs, None);
+            }
+            if c.latest.is_some_and(|(l, _)| l == this) {
+                c.latest = None;
+            }
+            (0, c.snapshots.remove(&this).map(|s| s.data))
+        });
+        if let Some(data) = gone {
+            if data != 0 {
+                guest_method(ctx, data, RELEASE, &[]);
+            }
+            free(ctx, this);
+        }
+        refs
+    }
+
+    // Wine: dlls/ole32/clipboard.c snapshot_GetData (NULL arguments E_INVALIDARG; the medium is
+    // zeroed; the source's GetData when there is one and it succeeds, else the clipboard's data)
+    #[win32_derive::dllexport]
+    pub fn GetData(ctx: &mut Context, this: u32, pformatetcIn: u32, pmedium: u32) -> u32 {
+        if pformatetcIn == 0 || pmedium == 0 {
+            return E_INVALIDARG;
+        }
+        crate::guest::write_user(&mut ctx.memory, pmedium, &[0u8; 12]);
+        drop_if_emptied(ctx);
+        if !open(ctx) {
+            return CLIPBRD_E_CANT_OPEN;
+        }
+        // The source, as Wine's get_current_dataobject unmarshals it (AddRef'd, held).
+        let take = clip(|c| {
+            let src = c.src;
+            match c.snapshots.get_mut(&this) {
+                Some(s) if s.data == 0 && src != 0 => {
+                    s.data = src;
+                    (src, true)
+                }
+                Some(s) => (s.data, false),
+                None => (0, false),
+            }
+        });
+        let (data, new) = take;
+        if new {
+            guest_method(ctx, data, ADDREF, &[]);
+        }
+        let mut hr = E_FAIL;
+        if data != 0 {
+            hr = guest_method(ctx, data, GETDATA, &[pformatetcIn, pmedium]).unwrap_or(E_FAIL);
+        }
+        if data == 0 || hr & 0x8000_0000 != 0 {
+            hr = match FormatEtc::read(ctx, pformatetcIn) {
+                Some(fmt) => get_data_from_clipboard(ctx, fmt, pmedium),
+                None => E_INVALIDARG,
+            };
+        }
+        if !user32::CloseClipboard(ctx) {
+            hr = CLIPBRD_E_CANT_CLOSE;
+        }
+        hr
+    }
+
+    #[win32_derive::dllexport]
+    pub fn GetDataHere(_ctx: &mut Context, _this: u32, _pformatetc: u32, _pmedium: u32) -> u32 {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "OleGetClipboard's IDataObject::GetDataHere: not implemented yet (E_NOTIMPL; Wine fills the caller's medium)"
+        );
+        E_NOTIMPL
+    }
+
+    // Wine: dlls/ole32/clipboard.c snapshot_QueryGetData (NULL E_INVALIDARG; DVASPECT_CONTENT
+    // and lindex -1 only; whether the clipboard has the format)
+    #[win32_derive::dllexport]
+    pub fn QueryGetData(ctx: &mut Context, _this: u32, pformatetc: u32) -> u32 {
+        if pformatetc == 0 {
+            return E_INVALIDARG;
+        }
+        let Some(fmt) = FormatEtc::read(ctx, pformatetc) else {
+            return E_INVALIDARG;
+        };
+        if fmt.aspect != DVASPECT_CONTENT || fmt.lindex != u32::MAX {
+            return DV_E_FORMATETC;
+        }
+        drop_if_emptied(ctx);
+        if user32::IsClipboardFormatAvailable(ctx, fmt.cf) {
+            S_OK
+        } else {
+            DV_E_CLIPFORMAT
+        }
+    }
+
+    // Wine: dlls/ole32/clipboard.c snapshot_GetCanonicalFormatEtc (NULL E_INVALIDARG; the
+    // format is copied out; DATA_S_SAMEFORMATETC)
+    #[win32_derive::dllexport]
+    pub fn GetCanonicalFormatEtc(
+        ctx: &mut Context,
+        _this: u32,
+        pformatectIn: u32,
+        pformatetcOut: u32,
+    ) -> u32 {
+        if pformatectIn == 0 || pformatetcOut == 0 {
+            return E_INVALIDARG;
+        }
+        let bytes = crate::guest::bytes(&ctx.memory, pformatectIn, 20).map(<[u8]>::to_vec);
+        if let Some(b) = bytes {
+            crate::guest::write_user(&mut ctx.memory, pformatetcOut, &b);
+        }
+        DATA_S_SAMEFORMATETC
+    }
+
+    // Wine: dlls/ole32/clipboard.c snapshot_SetData ("The OLE Clipboard does not implement this
+    // method": E_NOTIMPL)
+    #[win32_derive::dllexport]
+    pub fn SetData(
+        _ctx: &mut Context,
+        _this: u32,
+        _pformatetc: u32,
+        _pmedium: u32,
+        _fRelease: u32,
+    ) -> u32 {
+        E_NOTIMPL
+    }
+
+    #[win32_derive::dllexport]
+    pub fn EnumFormatEtc(
+        ctx: &mut Context,
+        _this: u32,
+        _dwDirection: u32,
+        ppenumFormatEtc: u32,
+    ) -> u32 {
+        crate::faked::faked!(
+            kind: "refused",
+            "ole32",
+            "OleGetClipboard's IDataObject::EnumFormatEtc: not implemented yet (E_NOTIMPL; Wine enumerates Ole Private Data or the clipboard's formats)"
+        );
+        put32(ctx, ppenumFormatEtc, 0);
+        E_NOTIMPL
+    }
+
+    // Wine: dlls/ole32/clipboard.c snapshot_DAdvise (E_NOTIMPL)
+    #[win32_derive::dllexport]
+    pub fn DAdvise(
+        _ctx: &mut Context,
+        _this: u32,
+        _pformatetc: u32,
+        _advf: u32,
+        _pAdvSink: u32,
+        _pdwConnection: u32,
+    ) -> u32 {
+        E_NOTIMPL
+    }
+
+    // Wine: dlls/ole32/clipboard.c snapshot_DUnadvise (E_NOTIMPL)
+    #[win32_derive::dllexport]
+    pub fn DUnadvise(_ctx: &mut Context, _this: u32, _dwConnection: u32) -> u32 {
+        E_NOTIMPL
+    }
+
+    // Wine: dlls/ole32/clipboard.c snapshot_EnumDAdvise (E_NOTIMPL)
+    #[win32_derive::dllexport]
+    pub fn EnumDAdvise(_ctx: &mut Context, _this: u32, _ppenumAdvise: u32) -> u32 {
+        E_NOTIMPL
+    }
+}
+
+#[cfg(test)]
+#[path = "ole32_clip_tests.rs"]
+mod tests;

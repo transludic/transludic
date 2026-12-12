@@ -201,9 +201,9 @@ pub(crate) fn thread_exiting(ctx: &mut Context) {
 /// the multithreaded apartment: RPC_E_CHANGED_MODE) that is returned and nothing is counted.
 /// The count is the thread's own, apart from the apartment's: CoUninitialize doesn't undo it.
 // Wine: dlls/ole32/ole2.c OleInitialize (COM_CurrentInfo()->ole_inits). On the process's first,
-// Wine also starts the OLE clipboard, drag and drop and shared menus. None of those exist in
-// winapi yet (no OleSetClipboard, RegisterDragDrop or OleCreateMenuDescriptor), so there is
-// nothing to start; whichever lands first starts here.
+// Wine also starts the OLE clipboard, drag and drop and shared menus. The OLE clipboard
+// (ole32_clip.rs) needs no start (no clipboard window: issue 1411); drag and drop and shared
+// menus don't exist in winapi yet.
 #[win32_derive::dllexport]
 pub fn OleInitialize(ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
     let hr = CoInitializeEx(ctx, 0, COINIT_APARTMENTTHREADED);
@@ -238,7 +238,46 @@ pub fn OleUninitialize(ctx: &mut Context) {
         log::warn!("OleUninitialize: ole_inits is already 0");
         return;
     }
+    // Wine: OLE_moduleLockCount reaching 0, the process's last OleUninitialize: the OLE
+    // clipboard lets its source go (clipbrd_uninitialize).
+    if apartments(|a| a.ole_inits.is_empty()) {
+        crate::ole32_clip::uninitialize();
+    }
     CoUninitialize(ctx);
+}
+
+/// Whether this thread has called OleInitialize (Wine: COM_CurrentInfo()->ole_inits != 0).
+pub(crate) fn ole_initialized(ctx: &Context) -> bool {
+    apartments(|a| a.ole_inits.get(&ctx.thread_id).is_some_and(|&n| n > 0))
+}
+
+/// OleSetClipboard: puts `pDataObj`'s formats on the clipboard (NULL empties it). See
+/// ole32_clip.rs.
+// Wine: dlls/ole32/clipboard.c OleSetClipboard
+#[win32_derive::dllexport]
+pub fn OleSetClipboard(ctx: &mut Context, pDataObj: u32) -> u32 /* HRESULT */ {
+    crate::ole32_clip::ole_set_clipboard(ctx, pDataObj)
+}
+
+/// OleGetClipboard: an IDataObject over the clipboard. See ole32_clip.rs.
+// Wine: dlls/ole32/clipboard.c OleGetClipboard
+#[win32_derive::dllexport]
+pub fn OleGetClipboard(ctx: &mut Context, ppDataObj: u32) -> u32 /* HRESULT */ {
+    crate::ole32_clip::ole_get_clipboard(ctx, ppDataObj)
+}
+
+/// OleFlushClipboard: leaves the rendered formats on the clipboard and lets the source go.
+// Wine: dlls/ole32/clipboard.c OleFlushClipboard
+#[win32_derive::dllexport]
+pub fn OleFlushClipboard(ctx: &mut Context) -> u32 /* HRESULT */ {
+    crate::ole32_clip::ole_flush_clipboard(ctx)
+}
+
+/// OleIsCurrentClipboard: S_OK when `pDataObj` is the clipboard's source, else S_FALSE.
+// Wine: dlls/ole32/clipboard.c OleIsCurrentClipboard
+#[win32_derive::dllexport]
+pub fn OleIsCurrentClipboard(ctx: &mut Context, pDataObj: u32) -> u32 /* HRESULT */ {
+    crate::ole32_clip::ole_is_current_clipboard(ctx, pDataObj)
 }
 
 /// ReleaseStgMedium: frees what a STGMEDIUM { tymed, handle, pUnkForRelease } holds.
