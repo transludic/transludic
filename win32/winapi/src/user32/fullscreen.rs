@@ -38,6 +38,18 @@ pub fn window_rect(hwnd: u32) -> Option<RECT> {
     })
 }
 
+thread_local! {
+    static COVERING_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether DirectDraw's exclusive window is being fit to the display mode (the
+/// set_window_pos_notified calls: SetCooperativeLevel's, SetDisplayMode's and the restored
+/// mode's): the host canvas then takes the window's size, the mode's, not its client area, as
+/// the screen shows the primary there (window::canvas_size; review r1 (3)).
+pub(crate) fn covering_mode() -> bool {
+    COVERING_MODE.get()
+}
+
 /// SetWindowPos with its messages: WM_WINDOWPOSCHANGING (the procedure may change the WINDOWPOS
 /// it points at; its position and size are used), the move, then WM_WINDOWPOSCHANGED (with
 /// SWP_NOCLIENTMOVE/NOCLIENTSIZE when the position/size stayed, as DefWindowProc's WM_MOVE and
@@ -88,7 +100,9 @@ pub fn set_window_pos_notified(
     } else {
         (ncx, ncy)
     };
+    COVERING_MODE.set(true);
     super::SetWindowPos(ctx, HWND::from_raw(hwnd), after, px, py, pw, ph, nflags);
+    COVERING_MODE.set(false);
     let now = window_rect(hwnd).unwrap_or(old);
     let mut changed = nflags;
     if (now.left, now.top) == (old.left, old.top) {

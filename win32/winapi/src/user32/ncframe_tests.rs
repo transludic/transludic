@@ -385,6 +385,223 @@ fn mode_canvas_keeps_the_window_size() {
     );
 }
 
+fn window_rect(ctx: &mut Context, h: u32) -> [i32; 4] {
+    assert!(GetWindowRect(ctx, HWND::from_raw(h), Ptr::new(R)));
+    ctx.memory.read::<[i32; 4]>(R)
+}
+
+fn client_rect(ctx: &mut Context, h: u32) -> [i32; 4] {
+    assert!(GetClientRect(ctx, HWND::from_raw(h), Ptr::new(R)));
+    ctx.memory.read::<[i32; 4]>(R)
+}
+
+/// Review r1 (1): a move-only SetWindowPos (SWP_NOSIZE) of the framed host window keeps the
+/// window's size (Wine: dlls/win32u/window.c NtUserSetWindowPos: SWP_NOSIZE keeps the old
+/// rect's size), so its rect keeps the frame, and the client area and canvas keep theirs, with
+/// SWP_FRAMECHANGED (a recalc) too, move after move.
+#[test]
+fn move_only_keeps_the_window_size() {
+    in_own_process(
+        concat!(module_path!(), "::move_only_keeps_the_window_size"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            register(ctx, "NcFrameTest");
+            let h = create(
+                ctx,
+                0,
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                [0, 0, 648, 507],
+                0,
+            );
+            let hwnd = HWND::from_raw(h);
+            assert!(SetWindowPos(
+                ctx,
+                hwnd,
+                0,
+                10,
+                20,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER
+            ));
+            assert_eq!(window_rect(ctx, h), [10, 20, 658, 527]);
+            assert_eq!(client_rect(ctx, h), [0, 0, 640, 480]);
+            assert_eq!(crate::user32::host_window_size(), Some((640, 480)));
+            for (x, y) in [(30, 40), (50, 60)] {
+                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED;
+                assert!(SetWindowPos(ctx, hwnd, 0, x, y, 0, 0, flags));
+                assert_eq!(window_rect(ctx, h), [x, y, x + 648, y + 507]);
+                assert_eq!(client_rect(ctx, h), [0, 0, 640, 480]);
+                assert_eq!(crate::user32::host_window_size(), Some((640, 480)));
+            }
+        },
+    );
+}
+
+/// Review r1 (2): the legacy RegisterClass host (no class windows: Red Alert, StarCraft) has no
+/// frame (its client area is the whole window, as before issue 1337), so AdjustWindowRect(Ex)
+/// leaves the rect unchanged there (faked, differs: Wine grows it): a 640x480 client asked for
+/// is a 640x480 window, canvas and GetClientRect.
+#[test]
+fn legacy_host_has_no_frame() {
+    in_own_process(
+        concat!(module_path!(), "::legacy_host_has_no_frame"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            let name = cstr(ctx, STR + 0x400, "Legacy");
+            let wc: [u32; 10] = [0, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, 0, 0, name];
+            ctx.memory.write(WCX, wc);
+            RegisterClassA(ctx, Ptr::new(WCX));
+            ctx.memory.write(R, [0i32, 0, 640, 480]);
+            assert!(AdjustWindowRect(ctx, R, WS_OVERLAPPEDWINDOW, false));
+            assert_eq!(ctx.memory.read::<[i32; 4]>(R), [0, 0, 640, 480]);
+            assert!(AdjustWindowRectEx(
+                ctx,
+                R,
+                WS_OVERLAPPEDWINDOW,
+                false,
+                WS_EX_CLIENTEDGE
+            ));
+            assert_eq!(ctx.memory.read::<[i32; 4]>(R), [0, 0, 640, 480]);
+            let h = CreateWindowExA(
+                ctx,
+                0,
+                Ptr::new(name),
+                Ptr::new(0),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0,
+                0,
+                CW::from_abi(640),
+                CW::from_abi(480),
+                HWND::null(),
+                0,
+                0x40_0000,
+                Ptr::new(0),
+            )
+            .to_raw();
+            assert_eq!(crate::user32::host_window_size(), Some((640, 480)));
+            assert_eq!(client_rect(ctx, h), [0, 0, 640, 480]);
+            // Still unchanged once the legacy host is up.
+            ctx.memory.write(R, [0i32, 0, 320, 240]);
+            assert!(AdjustWindowRect(ctx, R, WS_OVERLAPPEDWINDOW, true));
+            assert_eq!(ctx.memory.read::<[i32; 4]>(R), [0, 0, 320, 240]);
+        },
+    );
+}
+
+/// Review r1 (3): exclusive DirectDraw on a captioned host window: the window covers the mode
+/// (Wine's ddraw1.c test_coop_level_mode_set: the window rect is the mode's; the client rect
+/// isn't, ddraw1.c:2718), and the canvas shows the mode, the screen (not the 632x453 client
+/// area under 640x480), before and after the primary is made.
+#[test]
+fn exclusive_ddraw_canvas_is_the_mode() {
+    in_own_process(
+        concat!(module_path!(), "::exclusive_ddraw_canvas_is_the_mode"),
+        || {
+            use crate::ddraw::{DD, IDirectDraw, IDirectDrawSurface};
+            const OUT: u32 = 0x2010;
+            const DESC: u32 = 0x2100;
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            unsafe {
+                IDirectDraw::VTABLE = 0x8100;
+                IDirectDrawSurface::VTABLE = 0x8110;
+            }
+            let calls = Calls::default();
+            wndproc(&calls);
+            register(ctx, "NcFrameTest");
+            let h = create(
+                ctx,
+                0,
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                [0, 0, 100, 100],
+                0,
+            );
+            assert_eq!(crate::user32::host_window_size(), Some((92, 73)));
+            let (mw, mh, _) = crate::user32::registry_mode();
+            assert_eq!(crate::ddraw::DirectDrawCreate(ctx, 0, OUT, 0), DD::OK);
+            let dd = ctx.memory.read::<u32>(OUT);
+            assert_eq!(IDirectDraw::SetCooperativeLevel(ctx, dd, h, 0x11), DD::OK);
+            assert_eq!(window_rect(ctx, h), [0, 0, mw as i32, mh as i32]);
+            assert_eq!(client_rect(ctx, h), [0, 0, mw as i32 - 8, mh as i32 - 27]);
+            assert_eq!(crate::user32::host_window_size(), Some((mw, mh)));
+            ctx.memory[DESC..][..108].fill(0);
+            ctx.memory.write::<[u32; 2]>(DESC, [108, 0x1]); // dwSize, DDSD_CAPS
+            ctx.memory.write::<u32>(DESC + 104, 0x200); // DDSCAPS_PRIMARYSURFACE
+            assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
+            assert_eq!(crate::user32::host_window_size(), Some((mw, mh)));
+        },
+    );
+}
+
+/// Review r1 (3): a display mode the canvas already has still pins it (Direct3D's
+/// SetDisplayMode through resize_host_window): a later frame change keeps the canvas the
+/// window's size.
+#[test]
+fn unchanged_mode_size_still_pins_the_canvas() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::unchanged_mode_size_still_pins_the_canvas"
+        ),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            register(ctx, "NcFrameTest");
+            let h = create(ctx, 0, WS_POPUP | WS_VISIBLE, [0, 0, 640, 480], 0);
+            let hwnd = HWND::from_raw(h);
+            assert_eq!(crate::user32::host_window_size(), Some((640, 480)));
+            crate::user32::resize_host_window(ctx, 640, 480);
+            SetWindowLongA(ctx, hwnd, -16, WS_CAPTION | WS_VISIBLE);
+            let flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED;
+            assert!(SetWindowPos(ctx, hwnd, 0, 0, 0, 0, 0, flags));
+            assert_eq!(client_rect(ctx, h), [0, 0, 634, 455]);
+            assert_eq!(crate::user32::host_window_size(), Some((640, 480)));
+        },
+    );
+}
+
+/// Review r1 (4): ShowWindow's minimize and restore recompute the client area (Wine:
+/// dlls/win32u/window.c NtUserMinMaximize -> set_window_pos with SWP_FRAMECHANGED): a window
+/// sized while minimized has its client area back, the new size less its frame, once
+/// restored, and the canvas with it.
+#[test]
+fn restore_recomputes_the_client_area() {
+    in_own_process(
+        concat!(module_path!(), "::restore_recomputes_the_client_area"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            register(ctx, "NcFrameTest");
+            let h = create(
+                ctx,
+                0,
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                [0, 0, 648, 507],
+                0,
+            );
+            let hwnd = HWND::from_raw(h);
+            ShowWindow(ctx, hwnd, 6); // SW_MINIMIZE
+            assert_eq!(client_rect(ctx, h), [0, 0, 0, 0]);
+            let flags = SWP_NOMOVE | SWP_NOZORDER;
+            assert!(SetWindowPos(ctx, hwnd, 0, 0, 0, 808, 627, flags));
+            ShowWindow(ctx, hwnd, 9); // SW_RESTORE
+            assert_eq!(client_rect(ctx, h), [0, 0, 800, 600]);
+            assert_eq!(crate::user32::host_window_size(), Some((800, 600)));
+        },
+    );
+}
+
 /// ClientToScreen and ScreenToClient of a framed window are each other's inverse.
 #[test]
 fn client_to_screen_round_trip() {

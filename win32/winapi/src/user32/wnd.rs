@@ -1359,6 +1359,17 @@ pub(crate) fn client_size(hwnd: u32) -> Option<(i32, i32)> {
     ))
 }
 
+/// Whether the window AdjustWindowRect(Ex) sizes is (or will be) the legacy host window: a
+/// class was registered by the legacy RegisterClass path (no class windows: Red Alert,
+/// StarCraft), and the host window is not a table window (or there is none yet).
+fn legacy_host_frameless() -> bool {
+    if !state().windows.borrow().legacy_class {
+        return false;
+    }
+    let host = state().window.borrow().as_ref().map(|w| w.borrow().hwnd);
+    host.is_none_or(|h| get_rect(h).is_none())
+}
+
 /// AdjustWindowRect(Ex)'s rect at `p`, grown by the frame (adjust_window_rect). A bad pointer:
 /// FALSE (Windows faults).
 fn adjust_guest_rect(ctx: &mut Context, p: u32, style: u32, menu: bool, ex_style: u32) -> bool {
@@ -1367,6 +1378,17 @@ fn adjust_guest_rect(ctx: &mut Context, p: u32, style: u32, menu: bool, ex_style
         crate::guest::bad_pointer("AdjustWindowRectEx", p);
         return false;
     };
+    if legacy_host_frameless() {
+        // The legacy RegisterClass host window has no frame (its client area is the whole
+        // window, canvas and GetClientRect): the rect a program sizes that window from is its
+        // client rect, unchanged (review r1 (2)).
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "AdjustWindowRect(Ex): the rect is unchanged for the legacy RegisterClass host window, which has no frame (Wine grows it by the frame)"
+        );
+        return true;
+    }
     ptr.write(
         &mut ctx.memory,
         adjust_window_rect(rect, style, menu, ex_style),
