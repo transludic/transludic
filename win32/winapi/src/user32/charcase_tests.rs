@@ -24,9 +24,11 @@ fn char_case_a_maps_cp1252_pairs() {
         assert_eq!(CharLowerA(&mut ctx, u as u32), l as u32, "lower {u:#x}");
         assert_eq!(CharUpperA(&mut ctx, l as u32), u as u32, "upper {l:#x}");
     }
-    // (0x81, 0x8d, 0x8f, 0x90 and 0x9d: undefined in 1252, U+0081 etc. both ways.)
+    // (0x81, 0x8d, 0x8f, 0x90 and 0x9d: undefined in 1252, U+0081 etc. both ways. 0x83 'ƒ'
+    // uppercases to U+0191, which has no 1252 byte: Wine's WideCharToMultiByte(CP_ACP, 0)
+    // best-fits it back to 0x83, and Windows leaves 0x83.)
     for b in [
-        b'1', b' ', 0xd7, 0xf7, 0x80, 0x81, 0x8d, 0x8f, 0x90, 0x9d, 0xdf, 0xb5,
+        b'1', b' ', 0xd7, 0xf7, 0x80, 0x81, 0x83, 0x8d, 0x8f, 0x90, 0x9d, 0xdf, 0xb5,
     ] {
         assert_eq!(CharLowerA(&mut ctx, b as u32), b as u32);
         assert_eq!(CharUpperA(&mut ctx, b as u32), b as u32);

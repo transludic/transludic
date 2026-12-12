@@ -84,10 +84,13 @@ pub fn EqualRect(ctx: &mut Context, lprc1: Ptr<RECT>, lprc2: Ptr<RECT>) -> bool 
 
 /// One ANSI (Windows-1252) byte through the default case map, as Wine's CharLowerBuffA and
 /// CharUpperBuffA convert it: MultiByteToWideChar(CP_ACP), LCMapStringW's case map, then
-/// WideCharToMultiByte(CP_ACP) (whose default character, '?', stands for a mapping with no byte).
+/// WideCharToMultiByte(CP_ACP, 0). A mapping with no exact cp1252 byte keeps the original byte:
+/// that flag-less conversion best-fits it back (0x83 'ƒ' -> U+0191 -> 0x83; Windows leaves 0x83
+/// too), where '?' would stand only for a character with no best fit, and no cp1252 letter's
+/// single-character case map is one.
 fn ansi_case(b: u8, lower: bool) -> u8 {
     let w = crate::kernel32::case_map(crate::kernel32::cp1252_to_unicode(b), lower);
-    crate::kernel32::unicode_to_cp1252(w).unwrap_or(b'?')
+    crate::kernel32::unicode_to_cp1252(w).unwrap_or(b)
 }
 
 /// CharLowerA/CharUpperA: one character (high word zero: IS_INTRESOURCE) mapped and returned,

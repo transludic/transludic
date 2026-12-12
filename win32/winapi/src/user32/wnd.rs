@@ -476,7 +476,10 @@ fn top_level_owner(owner: u32) -> u32 {
     let mut h = owner;
     for _ in 0..64 {
         match with_window(HWND::from_raw(h), |w| (w.style, w.parent)) {
-            Some((style, parent)) if style & WS_CHILD != 0 && parent != 0 => h = parent,
+            // (server/window.c is_child: WS_CHILD without WS_POPUP)
+            Some((style, parent)) if style & (WS_CHILD | WS_POPUP) == WS_CHILD && parent != 0 => {
+                h = parent
+            }
             _ => break,
         }
     }
@@ -485,12 +488,14 @@ fn top_level_owner(owner: u32) -> u32 {
 
 /// CreateWindowEx's hWndParent as the new window's (parent, owner). Wine: dlls/win32u/window.c
 /// NtUserCreateWindowEx and server/window.c create_window: a WS_CHILD window's hWndParent is
-/// its parent, and it has none it fails with ERROR_TLW_WITH_WSCHILD; any other window is
+/// its parent (WS_CHILD without WS_POPUP), and it has none it fails with
+/// ERROR_TLW_WITH_WSCHILD; any other window is
 /// top-level and hWndParent is its owner, made top-level. A handle that names no window fails
 /// with ERROR_INVALID_WINDOW_HANDLE (the legacy host window is one). None: creation fails.
 fn parent_and_owner(hwnd_parent: u32, style: u32) -> Option<(u32, u32)> {
     if hwnd_parent == 0 {
-        if style & WS_CHILD != 0 {
+        // Wine: window.c:5984 "WS_CHILD needs a parent, but WS_POPUP doesn't"
+        if style & (WS_CHILD | WS_POPUP) == WS_CHILD {
             crate::kernel32::set_last_error(ERROR_TLW_WITH_WSCHILD);
             return None;
         }
@@ -507,7 +512,9 @@ fn parent_and_owner(hwnd_parent: u32, style: u32) -> Option<(u32, u32)> {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return None;
     }
-    if style & WS_CHILD != 0 {
+    // Wine: window.c:5970: a window that isn't WS_CHILD alone (WS_CHILD|WS_POPUP included) is
+    // top-level, owned by hWndParent.
+    if style & (WS_CHILD | WS_POPUP) == WS_CHILD {
         let parent = if hwnd_parent == super::DESKTOP_HWND {
             0
         } else {
@@ -578,7 +585,8 @@ pub fn create_window_ex(
         w = 640;
         h = 480;
     }
-    let top_level = style & WS_CHILD == 0;
+    // (WS_CHILD|WS_POPUP is top-level: Wine's (style & (WS_CHILD|WS_POPUP)) == WS_CHILD test.)
+    let top_level = style & (WS_CHILD | WS_POPUP) != WS_CHILD;
     let Some((tree_parent, owner)) = parent_and_owner(parent, style) else {
         return Some(HWND::null());
     };
@@ -679,7 +687,15 @@ pub fn create_window_ex(
 
 #[win32_derive::dllexport]
 pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
-    destroy_window_tree(ctx, hWnd.to_raw(), 0)
+    // Wine: dlls/win32u/window.c user_destroy_window: a handle that is no window of this thread,
+    // or the desktop, fails with ERROR_ACCESS_DENIED.
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    let h = hWnd.to_raw();
+    if h == super::DESKTOP_HWND || !state().windows.borrow().windows.contains_key(&h) {
+        crate::kernel32::set_last_error(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    destroy_window_tree(ctx, h, 0)
 }
 
 /// The windows whose `key` (parent or owner) is `hwnd`.
@@ -700,10 +716,8 @@ fn windows_with(hwnd: u32, key: fn(&WndInfo) -> u32) -> Vec<u32> {
 /// one thread's here, so none is left to another thread. (`depth` bounds a window tree made
 /// cyclic by SetParent.)
 fn destroy_window_tree(ctx: &mut Context, hwnd: u32, depth: u32) -> bool {
+    // (DestroyWindow checked the window itself.)
     if depth > 64 || !state().windows.borrow().windows.contains_key(&hwnd) {
-        if depth == 0 {
-            crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        }
         return false;
     }
     let top_level = with_window(HWND::from_raw(hwnd), |w| w.parent == 0).unwrap_or(false);
@@ -808,7 +822,49 @@ fn get_window_long(hwnd: HWND, index: i32) -> u32 {
     .unwrap_or(0)
 }
 
+/// SetWindowLong(GWL_HWNDPARENT). Wine: dlls/win32u/window.c set_window_long: a top-level
+/// window's owner goes through set_window_owner (server/window.c set_window_owner: an owner that
+/// names no window, or that is the window itself or one it already owns, directly or not, is
+/// refused: 0, nothing changes, and no last error, since the client makes the request with
+/// wine_server_call, not wine_server_call_err; else the previous owner). A child's goes through NtUserSetParent, which here only relinks it
+/// and, as SetParent does, takes the desktop as 0.
+fn set_hwnd_parent(hwnd: HWND, value: u32) -> u32 {
+    let Some(parent) = with_window(hwnd, |w| w.parent) else {
+        return 0;
+    };
+    if parent != 0 {
+        let new = if value == super::DESKTOP_HWND {
+            0
+        } else {
+            value
+        };
+        return with_window(hwnd, |w| match std::mem::replace(&mut w.parent, new) {
+            0 => super::DESKTOP_HWND,
+            p => p,
+        })
+        .unwrap_or(0);
+    }
+    if value != 0 && value != super::DESKTOP_HWND && !is_window(value) {
+        return 0;
+    }
+    // "make sure owner is not a successor of window"
+    let mut ptr = value;
+    for _ in 0..64 {
+        if ptr == 0 {
+            break;
+        }
+        if ptr == hwnd.to_raw() {
+            return 0;
+        }
+        ptr = with_window(HWND::from_raw(ptr), |w| w.owner).unwrap_or(0);
+    }
+    with_window(hwnd, |w| std::mem::replace(&mut w.owner, value)).unwrap_or(0)
+}
+
 fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
+    if index == GWL_HWNDPARENT {
+        return set_hwnd_parent(hwnd, value);
+    }
     with_window(hwnd, |w| {
         if index == GWL_WNDPROC {
             // Wine: dlls/win32u/window.c set_window_long (WINPROC_AllocProc(newval, ansi)):
@@ -818,10 +874,6 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
         let slot = match index {
             GWL_WNDPROC => &mut w.wndproc,
             GWL_HINSTANCE => &mut w.hinstance,
-            // Wine: set_window_long_size: a top-level window's owner (set_window_owner), else
-            // its parent (NtUserSetParent, which here only relinks it).
-            GWL_HWNDPARENT if w.parent == 0 => &mut w.owner,
-            GWL_HWNDPARENT => &mut w.parent,
             GWL_ID => &mut w.id,
             GWL_STYLE => &mut w.style,
             GWL_EXSTYLE => &mut w.ex_style,
@@ -1727,10 +1779,8 @@ pub fn GetAncestor(ctx: &mut Context, hwnd: HWND, gaFlags: u32) -> HWND {
                 match with_window(HWND::from_raw(cur), |w| w.parent) {
                     Some(0) => return HWND::from_raw(cur),
                     Some(p) => cur = p,
-                    None if cur == h => {
-                        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-                        return HWND::null();
-                    }
+                    // Wine: list_window_parents: get_win_ptr fails, no last error.
+                    None if cur == h => return HWND::null(),
                     // A parent that is no window any more (destroyed under its child).
                     None => return HWND::from_raw(cur),
                 }

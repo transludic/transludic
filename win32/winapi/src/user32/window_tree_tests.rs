@@ -24,6 +24,7 @@ const GA_ROOT: u32 = 2;
 const GA_ROOTOWNER: u32 = 3;
 const GW_OWNER: u32 = 4;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_TLW_WITH_WSCHILD: u32 = 1406;
 const STR: u32 = 0x1_0000;
 const WCX: u32 = 0x1_0900;
@@ -198,12 +199,23 @@ fn parents_and_owners_as_wine() {
             let t = create(ctx, WS_POPUP, child);
             check_parents(ctx, t, [desktop, main, main, main, t, main]);
             assert!(DestroyWindow(ctx, HWND::from_raw(t)));
+
+            // A WS_CHILD popup, not owned, then owned: the same as WS_POPUP alone (Wine:
+            // NtUserCreateWindowEx tests (style & (WS_CHILD|WS_POPUP)) == WS_CHILD).
+            let t = create(ctx, WS_POPUP | WS_CHILD, 0);
+            assert_ne!(t, 0);
+            check_parents(ctx, t, [desktop, 0, 0, 0, t, t]);
+            assert!(DestroyWindow(ctx, HWND::from_raw(t)));
+            let t = create(ctx, WS_POPUP | WS_CHILD, main);
+            check_parents(ctx, t, [desktop, main, main, main, t, main]);
+            assert!(DestroyWindow(ctx, HWND::from_raw(t)));
         },
     );
 }
 
-/// GetAncestor of something that isn't a window (Wine: NtUserGetAncestor): GA_PARENT and
-/// GA_ROOT are 0 with ERROR_INVALID_WINDOW_HANDLE; GA_ROOTOWNER returns the handle as it is
+/// GetAncestor of something that isn't a window (Wine: NtUserGetAncestor): GA_PARENT is 0 with
+/// ERROR_INVALID_WINDOW_HANDLE; GA_ROOT is 0 with no last error (list_window_parents fails at
+/// get_win_ptr, which sets none); GA_ROOTOWNER returns the handle as it is
 /// (GetParent of it is 0); an unknown flag is 0.
 #[test]
 fn get_ancestor_of_a_non_window() {
@@ -213,10 +225,13 @@ fn get_ancestor_of_a_non_window() {
             let mut ctx = context();
             let ctx = &mut ctx;
             let bad = HWND::from_raw(0x1234_5678);
-            for flag in [GA_PARENT, GA_ROOT] {
+            for (flag, err) in [
+                (GA_PARENT, ERROR_INVALID_WINDOW_HANDLE),
+                (GA_ROOT, 0xdead_beef),
+            ] {
                 set_last_error(0xdead_beef);
                 assert_eq!(GetAncestor(ctx, bad, flag).to_raw(), 0, "{flag}");
-                assert_eq!(last_error(), ERROR_INVALID_WINDOW_HANDLE, "{flag}");
+                assert_eq!(last_error(), err, "{flag}");
             }
             assert_eq!(GetAncestor(ctx, bad, GA_ROOTOWNER), bad);
             assert_eq!(GetAncestor(ctx, bad, 4).to_raw(), 0);
@@ -278,9 +293,93 @@ fn destroy_window_takes_children_and_owned_windows() {
             for h in [main, child, grandchild, owned] {
                 assert!(!IsWindow(ctx, HWND::from_raw(h)), "{h:#x}");
             }
+            // Wine: dlls/win32u/window.c user_destroy_window: a stale handle, and the desktop,
+            // fail with ERROR_ACCESS_DENIED.
+            for h in [main, GetDesktopWindow(ctx).to_raw()] {
+                set_last_error(0xdead_beef);
+                assert!(!DestroyWindow(ctx, HWND::from_raw(h)), "{h:#x}");
+                assert_eq!(last_error(), ERROR_ACCESS_DENIED, "{h:#x}");
+            }
+        },
+    );
+}
+
+/// SetWindowLong(GWL_HWNDPARENT): Wine's test_parent_owner "parent changes". A child's parent
+/// changes (the desktop makes it top-level); a top-level window's owner changes, unless the new
+/// owner is the window itself, one it owns, or no window: then 0, nothing changes, and no last
+/// error (server set_window_owner, called with wine_server_call, which sets none).
+#[test]
+fn hwndparent_changes_as_wine() {
+    in_own_process(
+        concat!(module_path!(), "::hwndparent_changes_as_wine"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            register(ctx);
+            let desktop = GetDesktopWindow(ctx).to_raw();
+            let main = create(ctx, 0, 0);
+            let main2 = create(ctx, 0, 0);
+            let child = create(ctx, WS_CHILD, main);
+            let set = |ctx: &mut Context, t: u32, v: u32| {
+                SetWindowLongA(ctx, HWND::from_raw(t), GWL_HWNDPARENT, v)
+            };
+
+            // Not on the desktop.
+            assert_eq!(set(ctx, desktop, main2), 0);
+            check_parents(ctx, desktop, [0; 6]);
+
+            // A child window.
+            let t = create(ctx, WS_CHILD, main);
+            assert_eq!(set(ctx, t, main2), main);
+            check_parents(ctx, t, [main2, main2, main2, 0, main2, main2]);
+            assert_eq!(set(ctx, t, child), main2);
+            check_parents(ctx, t, [child, child, child, 0, main, main]);
+            assert_eq!(set(ctx, t, desktop), child);
+            check_parents(ctx, t, [desktop, 0, desktop, 0, t, desktop]);
+            // Now a child of the desktop: GWL_HWNDPARENT sets the owner. Itself is refused.
             set_last_error(0xdead_beef);
-            assert!(!DestroyWindow(ctx, HWND::from_raw(main)));
-            assert_eq!(last_error(), ERROR_INVALID_WINDOW_HANDLE);
+            assert_eq!(set(ctx, t, t), 0);
+            assert_eq!(last_error(), 0xdead_beef);
+            check_parents(ctx, t, [desktop, 0, desktop, 0, t, desktop]);
+            assert_eq!(set(ctx, t, child), 0);
+            check_parents(ctx, t, [desktop, child, desktop, child, t, desktop]);
+            assert_eq!(set(ctx, t, 0), child);
+            check_parents(ctx, t, [desktop, 0, desktop, 0, t, desktop]);
+            assert!(DestroyWindow(ctx, HWND::from_raw(t)));
+
+            // A top-level window, not owned.
+            let t = create(ctx, 0, 0);
+            assert_eq!(set(ctx, t, main2), 0);
+            check_parents(ctx, t, [desktop, main2, 0, main2, t, t]);
+            assert_eq!(set(ctx, t, child), main2);
+            check_parents(ctx, t, [desktop, child, 0, child, t, t]);
+            assert_eq!(set(ctx, t, 0), child);
+            check_parents(ctx, t, [desktop, 0, 0, 0, t, t]);
+            assert!(DestroyWindow(ctx, HWND::from_raw(t)));
+
+            // A popup, not owned.
+            let t = create(ctx, WS_POPUP, 0);
+            assert_eq!(set(ctx, t, main2), 0);
+            check_parents(ctx, t, [desktop, main2, main2, main2, t, main2]);
+            assert_eq!(set(ctx, t, child), main2);
+            check_parents(ctx, t, [desktop, child, child, child, t, main]);
+            assert_eq!(set(ctx, t, 0), child);
+            check_parents(ctx, t, [desktop, 0, 0, 0, t, t]);
+
+            // An owner cycle is refused (server set_window_owner: "make sure owner is not a
+            // successor of window"), as is an owner that names no window.
+            let owned = create(ctx, WS_POPUP, t);
+            set_last_error(0xdead_beef);
+            assert_eq!(set(ctx, t, owned), 0);
+            assert_eq!(last_error(), 0xdead_beef);
+            check_parents(ctx, t, [desktop, 0, 0, 0, t, t]);
+            set_last_error(0xdead_beef);
+            assert_eq!(set(ctx, t, 0x1234_5678), 0);
+            assert_eq!(last_error(), 0xdead_beef);
+            check_parents(ctx, t, [desktop, 0, 0, 0, t, t]);
+            assert!(DestroyWindow(ctx, HWND::from_raw(t)));
         },
     );
 }
