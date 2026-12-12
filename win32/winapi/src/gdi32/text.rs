@@ -2932,7 +2932,13 @@ const OBJ_MEMDC: u32 = 10;
 
 // Wine: dlls/gdi32/objects.c GetCurrentObject (an unknown DC or type: NULL)
 #[win32_derive::dllexport]
-pub fn GetCurrentObject(_ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
+pub fn GetCurrentObject(ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
+    // A new DC's brush (before the lock: GetStockObject takes it).
+    let white = if type_ == OBJ_BRUSH {
+        gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::WHITE_BRUSH))
+    } else {
+        HGDIOBJ::null()
+    };
     let state = &mut *gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return HGDIOBJ::null();
@@ -2948,8 +2954,10 @@ pub fn GetCurrentObject(_ctx: &mut Context, hdc: HDC, type_: u32) -> HGDIOBJ {
         }
         OBJ_BITMAP => dc.bitmap.0,
         OBJ_PEN => dc.pen.0,
+        OBJ_BRUSH if dc.brush.is_null() => white,
+        OBJ_BRUSH => dc.brush,
         _ => {
-            crate::faked::faked!("gdi32", "GetCurrentObject of a brush or palette: NULL");
+            crate::faked::faked!("gdi32", "GetCurrentObject of a palette: NULL");
             HGDIOBJ::null()
         }
     }

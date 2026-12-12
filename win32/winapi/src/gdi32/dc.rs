@@ -104,6 +104,9 @@ pub struct DC {
     /// SetStretchBltMode's mode, which StretchBlt shrinks by (Wine: dlls/win32u/dc.c
     /// set_initial_dc_state, BLACKONWHITE).
     pub stretch_mode: i32,
+    /// The selected brush; null is the stock WHITE_BRUSH, a new DC's (Wine: dlls/win32u/dc.c
+    /// set_initial_dc_state, GetStockObject(WHITE_BRUSH)). PatBlt fills with it (fill.rs).
+    pub(crate) brush: HGDIOBJ,
 }
 
 impl DC {
@@ -130,6 +133,7 @@ impl DC {
             display: false,
             miter_limit: 10.0,
             stretch_mode: super::BLACKONWHITE,
+            brush: HGDIOBJ::null(),
         }
     }
 
