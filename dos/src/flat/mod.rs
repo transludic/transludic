@@ -45,6 +45,13 @@ pub const SEL_CODE: u16 = 0x170;
 pub const SEL_DATA: u16 = 0x178;
 pub const SEL_PSP: u16 = 0x24;
 pub const SEL_ENV: u16 = 0x2c;
+/// The BIOS data area (real-mode segment 0040h, linear 400h) at selector 0040h, as DOS/4GW
+/// and Windows' DPMI host (its KERNEL exports the selector as __0040H) give it: code written
+/// for real mode that loads 40h into a segment register keeps reading the BIOS data area. The
+/// IHNM demo's retrace wait (4299fdh) loads DS=40h and reads the CRTC port at 40h:63h; with
+/// base 0 it read the IVT and spun on a port no device answers. Below the first selector DPMI
+/// 0000h hands out, so never allocated.
+pub const SEL_BIOS_DATA: u16 = 0x40;
 /// The host's locked stack for hardware interrupts (ISR_STACK): base 0 like SEL_DATA, but a
 /// selector of its own. DPMI 0.9 ("Hardware Interrupts"): the host switches to a locked stack
 /// it provides, so a handler sees an SS that isn't the program's. Watcom's stack check
@@ -229,6 +236,14 @@ pub fn bios_vector(n: u8) -> (u16, u16) {
 fn setup_real_mode(memory: &mut Memory, args: &str, exe_path: &str) {
     setup_bios(memory);
     setup_psp(memory, args, exe_path);
+}
+
+/// The bases of the fixed selectors that aren't flat: the PSP, the environment and the BIOS
+/// data area.
+pub(crate) fn set_fixed_bases() {
+    runtime::dos::set_seg_base(SEL_PSP, PSP);
+    runtime::dos::set_seg_base(SEL_ENV, ENV);
+    runtime::dos::set_seg_base(SEL_BIOS_DATA, 0x400);
 }
 
 /// The BIOS's part of real-mode memory, the same for both layers: the IVT and the BIOS data
@@ -468,8 +483,7 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     state().heap = dpmi::Arena::new(heap_start, heap_end, 0x1000, 0);
     log::info!("dos: image ends at {top:#x}; heap {heap_start:#x}-{heap_end:#x}");
 
-    runtime::dos::set_seg_base(SEL_PSP, PSP);
-    runtime::dos::set_seg_base(SEL_ENV, ENV);
+    set_fixed_bases();
     runtime::dos::set_hooks(runtime::dos::Hooks {
         int: interrupt,
         port_in: hw::port_in,
