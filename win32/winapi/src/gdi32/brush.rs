@@ -55,7 +55,7 @@ pub(crate) fn forget_logbrush(h: HGDIOBJ) {
 }
 
 /// `h`'s LOGBRUSH, if `h` is a brush.
-fn logbrush_of(h: HGDIOBJ) -> Option<LogBrush> {
+pub(crate) fn logbrush_of(h: HGDIOBJ) -> Option<LogBrush> {
     let color = match gdi32::lock().objects.get(h) {
         Some(Object::Brush(Brush(color))) => *color,
         _ => return None,
