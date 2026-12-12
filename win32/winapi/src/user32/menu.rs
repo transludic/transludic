@@ -1212,13 +1212,34 @@ const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 ///
 /// TPM_NONOTIFY leaves out WM_ENTERMENULOOP, WM_INITMENU, WM_INITMENUPOPUP and
 /// WM_UNINITMENUPOPUP. Faked: the popup isn't shown or tracked, so the user can never pick an
-/// item, and there is no ERROR_POPUP_ALREADY_ACTIVE. The fake is kind "differs", which strict
+/// item. The fake is kind "differs", which strict
 /// mode accepts, since every call takes this path.
 pub(crate) fn track_popup_menu(ctx: &mut Context, hmenu: u32, flags: u32, hwnd: u32) -> u32 {
+    const ERROR_POPUP_ALREADY_ACTIVE: u32 = 1446;
     if !is_menu(hmenu) {
         crate::kernel32::set_last_error(ERROR_INVALID_MENU_HANDLE);
         return 0;
     }
+    // A menu already being tracked (its popup window exists in Wine): FALSE with
+    // ERROR_POPUP_ALREADY_ACTIVE, as a TrackPopupMenu from the owner's WM_ENTERMENULOOP gets.
+    if !active_popups().insert(hmenu) {
+        crate::kernel32::set_last_error(ERROR_POPUP_ALREADY_ACTIVE);
+        return 0;
+    }
+    let r = track_active_popup(ctx, hmenu, flags, hwnd);
+    active_popups().remove(&hmenu);
+    r
+}
+
+/// The menus TrackPopupMenu is tracking now.
+static ACTIVE_POPUPS: Mutex<std::collections::BTreeSet<u32>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+fn active_popups() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u32>> {
+    ACTIVE_POPUPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn track_active_popup(ctx: &mut Context, hmenu: u32, flags: u32, hwnd: u32) -> u32 {
     if !super::wnd::is_window(hwnd) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
