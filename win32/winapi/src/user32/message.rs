@@ -845,13 +845,19 @@ impl MessageQueue {
     }
 }
 
+// Wine: dlls/user32/message.c DispatchMessageA (an A message to the window procedure)
 #[win32_derive::dllexport]
 pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
-    DispatchMessageW(ctx, lpMsg)
+    dispatch_message(ctx, lpMsg, false)
 }
 
+// Wine: dlls/user32/message.c DispatchMessageW
 #[win32_derive::dllexport]
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
+    dispatch_message(ctx, lpMsg, true)
+}
+
+fn dispatch_message(ctx: &mut Context, lpMsg: Ptr<MSG>, wide: bool) -> u32 {
     // Wine: dlls/user32/message.c DispatchMessageW reads *msg (a bad pointer faults:
     // guest::bad_pointer).
     let Some(msg) = lpMsg.read(&ctx.memory) else {
@@ -887,7 +893,11 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
     let ret = if hwnd == 0 {
         0
     } else if state().windows.borrow().windows.contains_key(&hwnd) {
-        super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
+        // (The message's kind for the window procedure only: a TIMERPROC or the legacy
+        // class procedure above and below never see it.)
+        super::wnd::send_kind(wide, || {
+            super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
+        })
     } else if let Some(wndproc) = wndclass {
         // (An unknown window goes to the registered class's procedure, as it did before: the
         // single-window path's window isn't in the table.) Its result is DispatchMessage's.
@@ -1362,6 +1372,27 @@ fn read_thread_message(thread_id: u32) -> MSG {
     })
 }
 
+/// Window `hwnd` is destroyed: the messages posted to it go, as its timers do (Wine:
+/// server/queue.c queue_cleanup_window -> cleanup_msg_queue's per-window removal).
+pub(crate) fn drop_window_messages(hwnd: u32) {
+    state()
+        .message_queue
+        .borrow_mut()
+        .messages
+        .retain(|m| m.msg.hwnd.to_raw() != hwnd);
+    thread_messages().retain(|(_, m)| m.hwnd.to_raw() != hwnd);
+}
+
+/// Thread `thread_id` has ended: the messages posted to it, and a quit it never read, go.
+pub fn thread_exited(thread_id: u32) {
+    let mut queue = thread_messages();
+    queue.retain(|(id, _)| *id != thread_id);
+    THREAD_QUIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(id, _)| *id != thread_id);
+}
+
 /// A message posted to `thread_id` in the range (0, 0 = any), taken if `remove`; None if none.
 fn peek_thread_message(thread_id: u32, min: u32, max: u32, remove: bool) -> Option<MSG> {
     let mut queue = thread_messages();
@@ -1465,6 +1496,13 @@ pub fn PostThreadMessageA(
             );
         }
         return true;
+    }
+    // Wine: dlls/win32u/message.c NtUserPostThreadMessage -> server send_message: an id that
+    // isn't a thread (never was, or has exited) is FALSE with ERROR_INVALID_THREAD_ID
+    // (get_thread_from_id's STATUS_INVALID_CID). Issue 1028: they were queued for good.
+    if !crate::kernel32::thread_alive(idThread) {
+        crate::kernel32::set_last_error(1444); // ERROR_INVALID_THREAD_ID
+        return false;
     }
     log::debug!("PostThreadMessage({idThread}, {Msg:#x}, {wParam:#x}, {lParam:#x})");
     let msg = MSG {
@@ -1740,6 +1778,7 @@ pub fn PostMessageA(
     post_window_message(ctx, hWnd, Msg, wParam, lParam)
 }
 
+// Wine: dlls/user32/message.c SendMessageW (a W message to the window procedure)
 #[win32_derive::dllexport]
 pub fn SendMessageW(
     ctx: &mut Context,
@@ -1748,9 +1787,12 @@ pub fn SendMessageW(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> u32 {
-    super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    super::wnd::send_kind(true, || {
+        super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    })
 }
 
+/// Wine: dlls/user32/message.c SendMessageA (the message to the window procedure, its result).
 #[win32_derive::dllexport]
 pub fn SendMessageA(
     ctx: &mut Context,
@@ -1761,13 +1803,18 @@ pub fn SendMessageA(
 ) -> u32 {
     // EM_REPLACESEL into an edit control: text a program shows in its own log window (id Tech 4's
     // console), to the log.
-    if (Msg == 0xc2 || Msg == 0x0c) && lParam != 0 {
-        let text = ctx.memory.read_str(lParam as u32);
+    // (Only a readable string is logged: issue 1022. The message goes on either way.)
+    if let Some(text) = ((Msg == 0xc2 || Msg == 0x0c) && lParam != 0)
+        .then(|| super::guestmem::str_a(&ctx.memory, lParam as u32))
+        .flatten()
+    {
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             log::info!("edit: {}", line.trim_end());
         }
     }
-    super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    super::wnd::send_kind(false, || {
+        super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    })
 }
 
 #[cfg(test)]

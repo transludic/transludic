@@ -255,12 +255,21 @@ pub fn get_fourcc_codes(ctx: &mut Context, this: u32, count: u32, _codes: u32) -
     DD::OK
 }
 
-/// The primary surface (the GDI surface), if any.
-fn primary_surface() -> Option<std::rc::Rc<std::cell::RefCell<crate::ddraw::Surface>>> {
+/// The primary surface (the GDI surface) of the DirectDraw object `this` is an interface of, if
+/// any (Wine keeps it per object: ddraw->gdi_surface). Another live object's primary is not
+/// this one's: with two objects alive, either answer could come first from the map (issue 1278).
+fn primary_surface(this: u32) -> Option<std::rc::Rc<std::cell::RefCell<crate::ddraw::Surface>>> {
+    let generation = state().get_ddraw(this)?.generation;
     let surfaces = state().surf.borrow();
+    // This object's newest one (Wine: ddraw->primary is the last primary created).
     surfaces
         .values()
-        .find(|s| s.borrow().desc.ddsCaps.dwCaps.bits() & DDSCAPS::PRIMARYSURFACE.bits() != 0)
+        .filter(|s| {
+            let s = s.borrow();
+            s.ddraw_generation == generation
+                && s.desc.ddsCaps.dwCaps.bits() & DDSCAPS::PRIMARYSURFACE.bits() != 0
+        })
+        .max_by_key(|s| s.borrow().serial)
         .cloned()
 }
 
@@ -271,7 +280,8 @@ pub fn get_gdi_surface(ctx: &mut Context, this: u32, out: u32) -> DD {
     let Some(iface) = ddraw_iface_of(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
-    let found = primary_surface().and_then(|s| surface_iface(ctx, &s, surface_version(iface).0));
+    let found =
+        primary_surface(this).and_then(|s| surface_iface(ctx, &s, surface_version(iface).0));
     let addr = found.unwrap_or(0);
     if let Some(a) = found {
         surface_addref(a);
@@ -291,26 +301,42 @@ pub fn flip_to_gdi_surface(this: u32) -> DD {
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
-    if primary_surface().is_none() {
+    if primary_surface(this).is_none() {
         return DD::ERR_NOTFOUND;
     }
     DD::OK
 }
 
-/// Wine: dlls/ddraw/ddraw.c ddraw7_TestCooperativeLevel: DDERR_NOEXCLUSIVEMODE when the
-/// device is lost; it never is here (nothing takes the display away).
+/// Wine: dlls/ddraw/ddraw.c ddraw7_TestCooperativeLevel: DDERR_NOEXCLUSIVEMODE while the
+/// device is lost (DDRAW_DEVICE_STATE_LOST: the exclusive window's WM_ACTIVATEAPP(FALSE) until
+/// its WM_ACTIVATEAPP(TRUE) or an exclusive SetCooperativeLevel; DirectDraw::device_lost).
 pub fn test_cooperative_level(this: u32) -> DD {
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
     }
+    if state().get_ddraw(this).is_some_and(|dd| dd.device_lost) {
+        return DD::ERR_NOEXCLUSIVEMODE;
+    }
     DD::OK
 }
 
-/// Wine: dlls/ddraw/ddraw.c ddraw7_RestoreAllSurfaces: Restore on every surface; none is ever
-/// lost here, so DD_OK.
+/// Wine: dlls/ddraw/ddraw.c ddraw7_RestoreAllSurfaces: EnumSurfaces(DDENUMSURFACES_ALL |
+/// DDENUMSURFACES_DOESEXIST) with restore_callback, Restore on every surface (each one's own
+/// result, such as a primary's DDERR_WRONGMODE, is dropped), DD_OK.
 pub fn restore_all_surfaces(this: u32) -> DD {
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
+    }
+    let mut surfaces: Vec<(u64, u32)> = state()
+        .surf
+        .borrow()
+        .values()
+        .filter_map(|s| s.try_borrow().ok().map(|s| (s.serial, s.addr)))
+        .collect();
+    surfaces.sort_unstable();
+    surfaces.dedup();
+    for (_, addr) in surfaces {
+        let _ = crate::ddraw::surface::restore(addr);
     }
     DD::OK
 }
@@ -1029,10 +1055,27 @@ const DDSCL_FPUPRESERVE: u32 = 0x1000;
 /// DDERR_INVALIDPARAMS. The program's one window is the display: Wine's device window (a
 /// window it makes for CREATEDEVICEWINDOW) isn't made (faked).
 pub fn set_cooperative_level(ctx: &mut Context, this: u32, hwnd: u32, flags: u32) -> DD {
+    // Wine: DDRAW_SCL_RECURSIVE: a call from inside one (the program's WM_ACTIVATEAPP handler
+    // during the window's activation, ddraw*.c test_coop_level_activateapp) is DD_OK doing
+    // nothing, and clears the flag as it leaves (Wine's `done:`).
+    if let Some(mut dd) = state().get_ddraw(this) {
+        if dd.scl_recursive {
+            dd.scl_recursive = false;
+            return DD::OK;
+        }
+        dd.scl_recursive = true;
+    }
+    let r = set_cooperative_level_inner(ctx, this, hwnd, flags);
+    if let Some(mut dd) = state().get_ddraw(this) {
+        dd.scl_recursive = false;
+    }
+    r
+}
+
+fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u32) -> DD {
     let Some(iface) = ddraw_iface_of(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
-    let _ = ctx;
     if flags & (DDSCL_SETFOCUSWINDOW | DDSCL_NORMAL | DDSCL_EXCLUSIVE) == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
@@ -1089,21 +1132,202 @@ pub fn set_cooperative_level(ctx: &mut Context, this: u32, hwnd: u32, flags: u32
     }
     let leaving_exclusive =
         flags & DDSCL_EXCLUSIVE == 0 && dd.cooperative_level & DDSCL_EXCLUSIVE != 0;
+    let old_window = dd.dest_window;
+    let was_exclusive = dd.cooperative_level & DDSCL_EXCLUSIVE != 0;
     dd.set_cooperative_level(crate::user32::HWND::from_raw(window), flags);
     dd.dest_window = window;
-    // Wine: dlls/ddraw/ddraw.c ddraw_set_cooperative_level: leaving exclusive mode through
-    // IDirectDraw2/4/7 (no IDirectDraw SetCooperativeLevel call yet) restores the display mode,
-    // as RestoreDisplayMode does (restore_display_mode, below; issue 0925: it was only
-    // forgotten, leaving the program's depth).
-    if leaving_exclusive && iface != DdIface::V1 && !dd.scl_ddraw1 && dd.restore_mode {
-        dd.restore_mode = false;
-        dd.bytes_per_pixel = 4;
-    }
+    // Wine: ddraw_create_swapchain, on every call, takes the current mode (d3d_mode).
+    dd.swapchain_mode = Some(crate::user32::display_mode());
+    // Wine: ddraw_set_cooperative_level(restore_mode_on_normal): leaving exclusive mode puts
+    // the registry's mode back, except through IDirectDraw (ddraw1_SetCooperativeLevel, and
+    // once any SetCooperativeLevel came through it: DDRAW_SCL_DDRAW1).
+    let restore = leaving_exclusive && iface != DdIface::V1 && !dd.scl_ddraw1;
     if iface == DdIface::V1 {
         dd.scl_ddraw1 = true;
     }
-    let _ = DDSCL_NOWINDOWCHANGES;
+    drop(dd);
+    if flags & DDSCL_EXCLUSIVE != 0 && window != 0 {
+        setup_fullscreen_window(ctx, window, flags & DDSCL_NOWINDOWCHANGES != 0);
+    } else if leaving_exclusive && flags & DDSCL_NOWINDOWCHANGES == 0 && old_window != 0 {
+        // Wine: going from exclusive to normal removes the topmost bit unless this call has
+        // DDSCL_NOWINDOWCHANGES: SetWindowPos(HWND_NOTOPMOST, SWP_NOMOVE | SWP_NOSIZE |
+        // SWP_NOACTIVATE).
+        use crate::user32::fullscreen::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+        crate::user32::SetWindowPos(
+            ctx,
+            crate::user32::HWND::from_raw(old_window),
+            0xffff_fffe, // HWND_NOTOPMOST
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    if restore {
+        // Wine restores the mode while the object is still exclusive (cooperative_level is
+        // stored last), so device_parent_mode_changed refits the window (test_coop_level_mode_set
+        // 3988-4004); here the level is already DDSCL_NORMAL and the window keeps its size.
+        crate::faked::faked!(
+            kind: "differs",
+            "ddraw",
+            "SetCooperativeLevel(DDSCL_NORMAL) leaving exclusive mode restores the mode without fitting the window to it"
+        );
+        restore_display_mode(ctx, this);
+    }
+    // Wine: ddraw_set_cooperative_level: wined3d_device_release_focus_window when leaving
+    // exclusive mode or changing its window, wined3d_device_acquire_focus_window when entering
+    // it or changing its window: the window's procedure is ddraw's while it is exclusive.
+    let exclusive = flags & DDSCL_EXCLUSIVE != 0;
+    if was_exclusive && (window != old_window || !exclusive) {
+        super::focus_window::release(old_window);
+    }
+    if exclusive {
+        // Wine: an exclusive SetCooperativeLevel on another window than the global
+        // exclusive_window (NULL after a deactivation) makes device_state NOT_RESTORED.
+        if let Some(mut dd) = state().get_ddraw(this) {
+            dd.device_lost = false;
+        }
+    }
+    if exclusive && (window != old_window || !was_exclusive) {
+        super::focus_window::acquire(ctx, window, "ddraw");
+    }
     DD::OK
+}
+
+/// The exclusive window's WM_ACTIVATEAPP, from ddraw's window procedure (Wine:
+/// dlls/wined3d/device.c device_process_message -> dlls/wined3d/swapchain.c
+/// wined3d_swapchain_activate, and dlls/ddraw/ddraw.c device_parent_activate; with ddraw's
+/// WINED3D_RESTORE_MODE_ON_ACTIVATE and
+/// WINED3D_FOCUS_MESSAGES; issue 1239; tests/ddraw1.c test_coop_level_mode_set,
+/// exclusive_focus_loss_messages and exclusive_focus_restore_messages).
+/// - Activated, only after a deactivation (DirectDraw::device_lost; the web host's Activate sends
+///   WM_ACTIVATEAPP(TRUE) on every focus return, Windows only after a loss): a minimized window
+///   is restored (the web host has no taskbar to do it), the window takes the swapchain mode's
+///   size (SetWindowPos(NULL, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER)), then that mode is set
+///   again; a change refits the window and
+///   is broadcast as for SetDisplayMode, and the surfaces are lost
+///   (device_parent_activate(TRUE) only moves LOST to NOT_RESTORED).
+/// - Deactivated: the device is lost (TestCooperativeLevel is DDERR_NOEXCLUSIVEMODE), the
+///   registry's mode comes back (wined3d_restore_display_modes: the window
+///   refitted, WM_DISPLAYCHANGE; DDRAW_RESTORE_MODE stays, so RestoreDisplayMode or the last
+///   Release still restore), the surfaces are lost (device_parent_activate(FALSE)), and a shown
+///   window is minimized (ShowWindow(SW_MINIMIZE)); nothing of the object is touched after that,
+///   as the program may release it there (Wine's comment: Deus Ex).
+/// A window no DirectDraw object holds exclusively is left alone.
+pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
+    use crate::user32::fullscreen::{SWP_NOACTIVATE, SWP_NOZORDER, set_window_pos_notified};
+    // Wine: device_parent_activate: LOST on deactivation; activation moves LOST on.
+    let Some(owner) = with_exclusive_owner(window, |dd| {
+        if activate {
+            if !std::mem::take(&mut dd.device_lost) {
+                return None;
+            }
+            if let Some((_, _, bpp)) = dd.swapchain_mode {
+                dd.bytes_per_pixel = bpp >> 3;
+            }
+        } else {
+            dd.device_lost = true;
+            dd.mode_changed = true;
+            dd.bytes_per_pixel = 4; // the registry mode's 32 bits, as RestoreDisplayMode
+        }
+        Some(dd.swapchain_mode)
+    }) else {
+        return;
+    };
+    let Some(swapchain_mode) = owner else {
+        crate::faked::faked!(
+            kind: "differs",
+            "ddraw",
+            "exclusive window's WM_ACTIVATEAPP(TRUE) with no deactivation before it (the web host's focus return) does nothing (Wine reapplies the mode on every one)"
+        );
+        return;
+    };
+    crate::faked::faked!(
+        "ddraw",
+        "exclusive-mode WM_ACTIVATEAPP: no screensaver switch, and a lost device is only a mode change (surfaces lost, Restore works)"
+    );
+    if activate {
+        let hwnd = crate::user32::HWND::from_raw(window);
+        if crate::user32::IsIconic(ctx, hwnd) {
+            crate::faked::faked!(
+                kind: "differs",
+                "ddraw",
+                "exclusive window's WM_ACTIVATEAPP(TRUE) restores it from minimized (Windows: the user's taskbar click; the web host has no taskbar)"
+            );
+            crate::user32::ShowWindow(ctx, hwnd, 9); // SW_RESTORE
+        }
+        let (w, h, _) = swapchain_mode.unwrap_or_else(crate::user32::display_mode);
+        let (w, h) = (
+            i32::try_from(w).unwrap_or(i32::MAX),
+            i32::try_from(h).unwrap_or(i32::MAX),
+        );
+        set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+        if let Some(mode) = swapchain_mode
+            && crate::user32::set_mode(Some(mode))
+        {
+            with_exclusive_owner(window, |dd| dd.mode_changed = true);
+            // Wine: device_parent_mode_changed on the WM_DISPLAYCHANGE (SetWindowPos(HWND_TOP,
+            // the desktop rect, SWP_SHOWWINDOW | SWP_NOACTIVATE)), before the program hears.
+            set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
+            crate::user32::broadcast_display_change(ctx);
+        }
+    } else {
+        if crate::user32::set_mode(None) {
+            fit_window_to_registry_mode(ctx, window);
+            crate::user32::broadcast_display_change(ctx);
+        }
+        let hwnd = crate::user32::HWND::from_raw(window);
+        if crate::user32::IsWindowVisible(ctx, hwnd) {
+            crate::user32::ShowWindow(ctx, hwnd, 6); // SW_MINIMIZE
+        }
+    }
+}
+
+/// `f` on the DirectDraw object (the current one or a replaced one) whose exclusive window
+/// `window` is, or None. The borrow ends before the return.
+fn with_exclusive_owner<R>(
+    window: u32,
+    f: impl FnOnce(&mut super::ddraw::DirectDraw) -> R,
+) -> Option<R> {
+    let owns = |dd: &super::ddraw::DirectDraw| {
+        dd.cooperative_level & DDSCL_EXCLUSIVE != 0 && dd.dest_window == window
+    };
+    let st = state();
+    {
+        let mut cur = st.ddraw.borrow_mut();
+        if let Some(dd) = cur.as_mut().filter(|dd| owns(dd)) {
+            return Some(f(dd));
+        }
+    }
+    st.replaced
+        .borrow_mut()
+        .iter_mut()
+        .find(|dd| owns(dd))
+        .map(f)
+}
+
+/// SetCooperativeLevel(EXCLUSIVE | FULLSCREEN)'s window setup: the window covers the display
+/// mode (SetWindowPos with its messages: WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_SIZE);
+/// unless DDSCL_NOWINDOWCHANGES, a foreground window is also shown and made topmost.
+/// Wine: dlls/wined3d/swapchain.c wined3d_swapchain_state_setup_fullscreen (SWP_SHOWWINDOW and
+/// HWND_TOPMOST, or SWP_NOZORDER with WINED3D_SWAPCHAIN_NO_WINDOW_CHANGES, which ddraw's
+/// ddraw_attach_d3d_device sets for DDSCL_NOWINDOWCHANGES or a window that isn't the
+/// foreground one). Windows keeps the window's style otherwise (Wine's tests/ddraw7.c
+/// test_window_style: style | WS_VISIBLE and exstyle | WS_EX_TOPMOST, todo_wine): Wine's
+/// fullscreen_style (WS_POPUP, no caption) isn't followed (Microsoft first).
+fn setup_fullscreen_window(ctx: &mut Context, window: u32, no_window_changes: bool) {
+    use crate::user32::fullscreen::{SWP_NOACTIVATE, SWP_NOZORDER, set_window_pos_notified};
+    let (w, h, _) = crate::user32::display_mode();
+    let foreground = crate::user32::GetForegroundWindow(ctx).to_raw() == window;
+    let changes = !no_window_changes && foreground;
+    let (after, swp) = if changes {
+        crate::user32::set_visible(crate::user32::HWND::from_raw(window), 8); // SW_SHOWNA
+        (0xffff_ffff, SWP_NOACTIVATE) // HWND_TOPMOST
+    } else {
+        (0, SWP_NOZORDER | SWP_NOACTIVATE)
+    };
+    set_window_pos_notified(ctx, window, after, 0, 0, w as i32, h as i32, swp);
 }
 
 /// IDirectDraw*::GetDisplayMode. Wine: dlls/ddraw/ddraw.c ddraw7_GetDisplayMode (ddraw1's
@@ -1177,22 +1401,89 @@ pub fn set_display_mode(
     if !matches!(bpp, 8 | 16 | 32) {
         return DD::ERR_UNSUPPORTED;
     }
+    let mode = (width, height, bpp);
+    if !crate::user32::mode_supported(mode) {
+        // Wine: wined3d_output_set_display_mode fails for a mode the output lacks
+        // (DDERR_UNSUPPORTED); the programs here were brought up on any size being made.
+        crate::faked::faked!(
+            kind: "differs",
+            "ddraw",
+            "SetDisplayMode of a size EnumDisplayModes doesn't list: set anyway (Wine: DDERR_UNSUPPORTED)"
+        );
+    }
     let Some(mut dd) = state().get_ddraw(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
-    if let Some(window) = dd.window.clone() {
-        window.borrow_mut().resize(ctx, width, height);
-    }
     dd.bytes_per_pixel = bpp >> 3;
     dd.restore_mode = true;
+    // Wine: device_state NOT_RESTORED: the surfaces are lost (surface::update_lost_surfaces).
+    // Wine's ddraw7_SetDisplayMode does this after any successful mode set, the current mode's
+    // too (its InterlockedCompareExchange is outside the success branch).
+    dd.mode_changed = true;
+    let exclusive = (dd.cooperative_level & DDSCL_EXCLUSIVE != 0).then_some(dd.dest_window);
+    let host = dd.window.clone();
+    drop(dd);
+    let changed = crate::user32::set_mode(Some(mode));
+    match exclusive {
+        // The current mode again: no mode change, so no WM_DISPLAYCHANGE and no window move
+        // (Wine: dlls/wined3d/directx.c wined3d_output_set_display_mode, "Skipping redundant
+        // mode setting call").
+        Some(window) if window != 0 && !changed => {}
+        // The exclusive window covers the new mode (Wine: dlls/ddraw/ddraw.c
+        // device_parent_mode_changed, on the WM_DISPLAYCHANGE: SetWindowPos(HWND_TOP, the
+        // desktop rect, SWP_SHOWWINDOW | SWP_NOACTIVATE)), before the program hears of the mode.
+        Some(window) if window != 0 => {
+            use crate::user32::fullscreen::{SWP_NOACTIVATE, set_window_pos_notified};
+            if host
+                .as_ref()
+                .is_none_or(|h| h.borrow().hwnd.to_raw() != window)
+            {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "ddraw",
+                    "SetDisplayMode: an exclusive window that isn't the host window is resized, the canvas keeps its size"
+                );
+            }
+            set_window_pos_notified(
+                ctx,
+                window,
+                0,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                SWP_NOACTIVATE,
+            );
+        }
+        // Not exclusive: Wine leaves the window be. Here the host window (the canvas the
+        // display shows on) still takes the mode's size, as it did before the mode was its own
+        // state (ddmode), so what the program shows doesn't change.
+        _ => {
+            if let Some(window) = host {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "ddraw",
+                    "SetDisplayMode without exclusive mode resizes the program's window to the mode (Wine leaves it)"
+                );
+                window.borrow_mut().resize(ctx, width, height);
+            }
+        }
+    }
+    if changed {
+        crate::user32::broadcast_display_change(ctx);
+    }
     DD::OK
 }
 
 /// IDirectDraw*::RestoreDisplayMode. Wine: dlls/ddraw/ddraw.c ddraw7_RestoreDisplayMode: DD_OK
-/// with nothing to restore (no SetDisplayMode since); else the desktop's mode comes back. The
-/// program's window stays its size here (it is the display); the depth goes back to the
-/// desktop's 32 bits.
-pub fn restore_display_mode(_ctx: &mut Context, this: u32) -> DD {
+/// with nothing to restore (no SetDisplayMode since); else the registry's mode comes back
+/// (WM_DISPLAYCHANGE to the top-level windows) and the surfaces are lost. An exclusive window
+/// first takes the registry mode's size, as for SetDisplayMode (Wine: device_parent_mode_changed;
+/// tests/ddraw1.c test_coop_level_mode_set: WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_SIZE,
+/// then WM_DISPLAYCHANGE, and the window rect is the registry's). When that window is the host
+/// window the canvas follows at once (the coordinator's waiver of ddmode design condition 2 for
+/// this one call, 12-10). The depth goes back to the desktop's 32 bits.
+pub fn restore_display_mode(ctx: &mut Context, this: u32) -> DD {
     let Some(mut dd) = state().get_ddraw(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
@@ -1201,5 +1492,30 @@ pub fn restore_display_mode(_ctx: &mut Context, this: u32) -> DD {
     }
     dd.restore_mode = false;
     dd.bytes_per_pixel = 4;
+    dd.mode_changed = true;
+    let exclusive = (dd.cooperative_level & DDSCL_EXCLUSIVE != 0)
+        .then_some(dd.dest_window)
+        .filter(|&w| w != 0);
+    drop(dd);
+    if crate::user32::set_mode(None) {
+        if let Some(window) = exclusive {
+            fit_window_to_registry_mode(ctx, window);
+        }
+        crate::user32::broadcast_display_change(ctx);
+    }
     DD::OK
+}
+
+/// The exclusive window covers the registry's mode again after it is restored (Wine:
+/// dlls/ddraw/ddraw.c device_parent_mode_changed: SetWindowPos(HWND_TOP, the desktop rect,
+/// SWP_SHOWWINDOW | SWP_NOACTIVATE), on the WM_DISPLAYCHANGE before the program's procedure).
+pub fn fit_window_to_registry_mode(ctx: &mut Context, window: u32) {
+    use crate::user32::fullscreen::{SWP_NOACTIVATE, set_window_pos_notified};
+    let (w, h, _) = crate::user32::registry_mode();
+    let (w, h) = (
+        i32::try_from(w).unwrap_or(i32::MAX),
+        i32::try_from(h).unwrap_or(i32::MAX),
+    );
+    // SWP_SHOWWINDOW (0x40), as Wine's: the window is shown too.
+    set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
 }

@@ -3,15 +3,17 @@ mod change;
 mod comm;
 mod console;
 mod console_wine;
+mod cp1252_bestfit;
+pub(crate) use cp1252_bestfit::unicode_to_cp1252_best_fit;
+mod cwd;
 mod datetime_format;
 #[cfg(test)]
 mod datetime_format_tests;
 mod dbcs;
 #[cfg(test)]
 mod dbcs_tests;
-#[cfg(test)]
-mod lstrcatw_tests;
 mod dll;
+mod dosdev;
 mod env;
 mod event;
 mod expand_env_wine;
@@ -26,16 +28,19 @@ mod lfile;
 mod load_module;
 mod locale;
 mod locale_data;
+#[cfg(test)]
+mod lstrcatw_tests;
 mod memstatus_wine;
 mod misc;
-pub(crate) mod ms_sort_table;
 pub(crate) mod ms_sort;
+pub(crate) mod ms_sort_table;
 mod nls;
 pub mod osversion;
-mod pipe;
+pub(crate) mod pipe;
 mod process;
 mod resource;
 mod seh;
+mod share;
 mod state;
 mod strings;
 mod sync;
@@ -44,6 +49,7 @@ mod thread;
 mod time;
 mod verify_version_wine;
 mod vista;
+mod whiteout;
 mod wide;
 
 pub use apc::*;
@@ -53,6 +59,7 @@ pub use console::*;
 pub use datetime_format::*;
 pub use dbcs::*;
 pub use dll::*;
+pub use dosdev::*;
 pub use env::*;
 pub use event::*;
 pub use extra::*;
@@ -70,7 +77,7 @@ pub use pipe::*;
 pub use process::*;
 pub use resource::*;
 pub use seh::*;
-pub use state::{Lock, State, init_state, lock, mappings};
+pub use state::{Lock, State, init_state, lock, mappings, start_ns};
 pub use strings::*;
 pub use sync::*;
 pub use system::*;
@@ -85,12 +92,50 @@ pub use unimpl::*;
 #[cfg(test)]
 mod locale_tests;
 #[cfg(test)]
+mod sort_locale_tests;
+#[cfg(test)]
+mod tests_cow;
+#[cfg(test)]
+mod tests_cpvol;
+#[cfg(test)]
+mod tests_dosdev;
+#[cfg(test)]
+mod tests_drives;
+#[cfg(test)]
+mod tests_gsize;
+#[cfg(test)]
 mod tests_ini_mapping;
+#[cfg(test)]
+mod tests_minor;
+#[cfg(test)]
+mod tests_minor_review;
+#[cfg(test)]
+mod tests_minor_review2;
 #[cfg(test)]
 mod tests_push25;
 #[cfg(test)]
+mod tests_retro;
+#[cfg(test)]
+mod tests_retro2;
+#[cfg(test)]
+mod tests_share;
+#[cfg(test)]
+mod tests_sweep;
+#[cfg(test)]
+mod tests_sweep2;
+#[cfg(test)]
+mod tests_sweep3;
+#[cfg(test)]
+mod tests_terminate;
+#[cfg(test)]
+mod tests_tlj3;
+#[cfg(test)]
+mod tests_tlj4;
+#[cfg(test)]
 mod tests_tlj_review;
 #[cfg(test)]
-mod wine_ported_tests;
+mod tests_whiteout;
 #[cfg(test)]
-mod sort_locale_tests;
+mod tests_whiteout2;
+#[cfg(test)]
+mod wine_ported_tests;

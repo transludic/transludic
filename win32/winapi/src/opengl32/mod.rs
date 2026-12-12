@@ -12,12 +12,25 @@ use std::sync::Mutex;
 
 mod compat;
 mod contexts;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod copytex_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod core_switch_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod drawbuffer_core_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod drawbuffer_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod drawpixels_tests;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod egl;
 mod front;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod glcov_tests;
 mod imm;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod index_tests;
+mod legacy;
 mod lighting;
 pub(crate) mod list;
 pub(crate) mod pack;
@@ -25,10 +38,18 @@ pub(crate) mod pixelformat;
 #[cfg(target_family = "wasm")]
 pub(crate) mod remote;
 pub(crate) mod render;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod switch_tests;
 mod texenv;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod texfloat_tests;
+pub(crate) mod unpack;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod zsread_tests;
 pub use compat::*;
 pub use front::*;
 pub use imm::*;
+pub use legacy::*;
 pub use lighting::*;
 pub use pixelformat::*;
 use render::Renderer;
@@ -742,6 +763,28 @@ fn create_renderer() -> Result<Renderer, String> {
 pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
     // Wine: wgl.c wglDeleteContext: ERROR_INVALID_HANDLE for a handle that isn't a context;
     // the current context is released first.
+    if !gl1() && hglrc == HGLRC {
+        // The compatibility front's contexts (gl/) share this one handle: once none is live
+        // it isn't a context, and the next wglCreateContext is a new one.
+        if !crate::gl::delete_context() {
+            crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+            return false;
+        }
+        if crate::gl::active() {
+            if crate::gl::live() {
+                // (Wine releases a deleted context that's current; with one handle for every
+                // compat context we can't tell whether the current one was deleted.)
+                crate::faked::faked!(
+                    "gl",
+                    "wglDeleteContext of a compat context while another is live: the current one stays current"
+                );
+            } else {
+                crate::gl::make_current(false);
+                STATE.lock().unwrap_or_else(|e| e.into_inner()).dc = 0;
+            }
+        }
+        return true;
+    }
     if !gl1() || hglrc == crate::opengl32_core::HGLRC_CORE {
         other_thread("wglDeleteContext", hglrc);
         return true;
@@ -780,9 +823,14 @@ pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
                 return false;
             }
         }
+    } else if hglrc == HGLRC && !crate::gl::live() {
+        // The compat handle once every compat context is deleted.
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
     } else if hglrc != crate::opengl32_core::HGLRC_CORE {
         other_thread("wglMakeCurrent", hglrc);
     }
+    // Takes the shared GLES context from the GL 1.x front (front::lend_to_core) if it had it.
     crate::opengl32_core::make_current(hglrc);
     // The compatibility front's one handle; GL 1.x front handles count from the same number.
     crate::gl::make_current(!gl1() && hglrc == HGLRC);
@@ -791,6 +839,7 @@ pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
             contexts::release();
         } else {
             contexts::make_current(hglrc);
+            front::reclaim_from_core();
         }
     } else if gl1() {
         // A core context replaces the GL 1.x one.
@@ -1111,6 +1160,18 @@ pub fn glTexImage1D(
     if !list::outside_begin_end() {
         return;
     }
+    // The checks of 3.8.1 (Mesa: main/teximage.c texture_error_check): a target other than
+    // GL_TEXTURE_1D or GL_PROXY_TEXTURE_1D is GL_INVALID_ENUM; a negative level, a border
+    // other than 0 or 1, a width that isn't 2^n + 2 * border GL_INVALID_VALUE.
+    let (target, level, width, border) = (a0, a1, a3, a4);
+    if target != 0x0de0 && target != 0x8063 {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    // (The border is checked before it's doubled.)
+    let inner = width.wrapping_sub(border.wrapping_mul(2));
+    if level < 0 || !(0..=1).contains(&border) || inner < 0 || (inner as u32).count_ones() > 1 {
+        return list::error(list::GL_INVALID_VALUE);
+    }
     // No 1D textures on either front end: registered, never silent.
     crate::faked::faked!("opengl32", "glTexImage1D: no 1D textures, nothing uploaded");
 }
@@ -1122,18 +1183,21 @@ pub fn glTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
         crate::gl::exports::glTexParameteriv(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glTexParameteriv(c, a0, a1, a2)) {
+    // GL_TEXTURE_BORDER_COLOR has four values: the GL 1.x front has no borders (registered);
+    // every other parameter has one, set as glTexParameteri sets it (which compiles it with
+    // its value, 5.4). Mesa: main/texparam.c _mesa_TexParameteriv.
+    if a1 == 0x1004 {
+        if list::save(move |c| glTexParameteriv(c, a0, a1, 0)) || !list::outside_begin_end() {
+            return;
+        }
+        crate::faked::faked!(
+            "opengl32",
+            "glTexParameteriv/fv GL_TEXTURE_BORDER_COLOR ignored on the GL 1.x front"
+        );
         return;
     }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "glTexParameteriv/fv ignored on the GL 1.x front"
-    );
+    let v = _ctx.memory.read::<i32>(a2);
+    glTexParameteri(_ctx, a0, a1, v);
 }
 
 #[win32_derive::dllexport]
@@ -1154,67 +1218,6 @@ pub fn glTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     crate::faked::faked!(
         "opengl32",
         "glTexParameteriv/fv ignored on the GL 1.x front"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glTexGeni(_ctx: &mut Context, a0: u32, a1: u32, a2: i32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexGeni(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    if list::save(move |c| glTexGeni(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "texture coordinate generation (glTexGen*) ignored on the GL 1.x front (GL 1.1 spec 2.10.4)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glTexGenf(_ctx: &mut Context, a0: u32, a1: u32, a2: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexGenf(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    if list::save(move |c| glTexGenf(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "texture coordinate generation (glTexGen*) ignored on the GL 1.x front (GL 1.1 spec 2.10.4)"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glTexGenfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexGenfv(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glTexGenfv(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "texture coordinate generation (glTexGen*) ignored on the GL 1.x front (GL 1.1 spec 2.10.4)"
     );
 }
 
@@ -1793,6 +1796,7 @@ pub fn glGetTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     );
 }
 
+// Mesa: main/buffers.c _mesa_ReadBuffer (front.rs read_buffer)
 #[win32_derive::dllexport]
 pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1806,13 +1810,10 @@ pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "glReadBuffer/glDrawBuffer ignored on the GL 1.x front: always the back buffer"
-    );
+    front::read_buffer(a0);
 }
 
+// Mesa: main/buffers.c _mesa_DrawBuffer (front.rs draw_buffer)
 #[win32_derive::dllexport]
 pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {
     if crate::gl::active() {
@@ -1826,27 +1827,7 @@ pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "glReadBuffer/glDrawBuffer ignored on the GL 1.x front: always the back buffer"
-    );
-}
-
-#[win32_derive::dllexport]
-pub fn glClipPlane(_ctx: &mut Context, a0: u32, a1: u32) {
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glClipPlane(c, a0, a1)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "user clip planes (glClipPlane): ignored, nothing is clipped (GL 1.1 spec 2.11)"
-    );
+    front::draw_buffer(a0);
 }
 
 #[win32_derive::dllexport]
@@ -1966,6 +1947,10 @@ pub fn glPrioritizeTextures(_ctx: &mut Context, a0: i32, a1: u32, a2: u32) {
     if !list::outside_begin_end() {
         return;
     }
+    // A negative n is GL_INVALID_VALUE (Mesa: main/texobj.c _mesa_PrioritizeTextures).
+    if a0 < 0 {
+        return list::error(list::GL_INVALID_VALUE);
+    }
     // GL 1.x front: nothing to do; priorities are a hint (Mesa: main/texobj.c _mesa_PrioritizeTextures only stores them).
 }
 
@@ -1978,8 +1963,8 @@ pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32,
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap, as glDrawPixels: no raster position, so the bitmap is neither drawn nor
-    // advances it (GL 1.1 spec 3.7 "Bitmaps"). Registered, never silent.
+    // Known gap: the bitmap is neither drawn nor advances the raster position (GL 1.1 spec
+    // 3.7 "Bitmaps"). Registered, never silent.
     let _ = (a0, a1, a2, a3, a4, a5, a6);
     crate::faked::faked!(
         "opengl32",
@@ -1987,20 +1972,98 @@ pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32,
     );
 }
 
+/// glDrawPixels (GL 1.1 spec 3.6.4) on the GL 1.x front: the program's rectangle unpacked
+/// (unpack.rs) and drawn at the raster position (front::draw_pixels). Errors in Mesa's order
+/// (main/drawpix.c _mesa_DrawPixels): a negative size GL_INVALID_VALUE, then the format/type
+/// check (unpack::check). A list copies the pixels when compiled (GL 1.1 spec 5.4) and checks
+/// them when run, as Mesa's save_DrawPixels does (main/dlist.c).
+// Mesa: mesa/main/drawpix.c _mesa_DrawPixels
 #[win32_derive::dllexport]
-pub fn glDrawPixels(_ctx: &mut Context, a0: i32, a1: i32, a2: u32, a3: u32, a4: u32) {
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glDrawPixels(c, a0, a1, a2, a3, a4)) {
+pub fn glDrawPixels(ctx: &mut Context, width: i32, height: i32, format: u32, ty: u32, pixels: u32) {
+    if crate::gl::active() || crate::opengl32_core::active() {
+        crate::faked::faked!(
+            "opengl32",
+            "glDrawPixels on the compatibility or core front: nothing is drawn (GL 1.1 spec 3.6.4)"
+        );
         return;
     }
+    let image = draw_pixels_image(ctx, width, height, format, ty, pixels);
+    if list::compiling() {
+        let image: Option<std::rc::Rc<[u8]>> = image.map(|b| b.into());
+        let saved = image.clone();
+        if list::save(move |_| draw_pixels_run(width, height, format, ty, saved.as_deref())) {
+            return;
+        }
+        return draw_pixels_run(width, height, format, ty, image.as_deref());
+    }
+    draw_pixels_run(width, height, format, ty, image.as_deref());
+}
+
+/// glDrawPixels' rectangle as RGBA8, read with the current unpack state; None when there is
+/// nothing to draw (an error, a format the front doesn't draw, or memory past the end).
+fn draw_pixels_image(
+    ctx: &Context,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) -> Option<Vec<u8>> {
+    if width <= 0 || height <= 0 || unpack::check(format, ty).is_some() {
+        return None;
+    }
+    if !unpack::supported(format, ty) {
+        return None;
+    }
+    // A NULL pointer with no unpack buffer (the front has none) draws nothing, without an
+    // error (Mesa: main/drawpix.c _mesa_DrawPixels).
+    if pixels == 0 {
+        return None;
+    }
+    if width > front::MAX_TEXTURE_SIZE || height > front::MAX_TEXTURE_SIZE {
+        // Known gap: the rectangle is drawn as one GLES texture, at most GL_MAX_TEXTURE_SIZE
+        // (2048) on a side; Mesa draws any size in tiles (st_cb_drawpixels.c).
+        crate::faked::faked!(
+            "opengl32",
+            "glDrawPixels wider or taller than 2048 pixels on the GL 1.x front: nothing is drawn"
+        );
+        return None;
+    }
+    let (align, store) = front::unpack_store();
+    let (w, h) = (width as u32, height as u32);
+    let Some((_, _, total)) = unpack::layout(w, h, format, ty, align, &store) else {
+        list::error(list::GL_INVALID_VALUE);
+        return None;
+    };
+    let Some(data) = crate::guest::bytes(&ctx.memory, pixels, total) else {
+        crate::guest::bad_pointer("glDrawPixels", pixels);
+        return None;
+    };
+    unpack::unpack(data, w, h, format, ty, align, &store)
+}
+
+/// glDrawPixels run (now or from a list): the errors, then the drawing.
+fn draw_pixels_run(width: i32, height: i32, format: u32, ty: u32, image: Option<&[u8]>) {
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "pixel drawing (glDrawPixels): nothing is drawn at the raster position (GL 1.1 spec 3.6)"
-    );
+    if width < 0 || height < 0 {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    if let Some(e) = unpack::check(format, ty) {
+        return list::error(e);
+    }
+    if !unpack::supported(format, ty) {
+        // Known gap: colour index, stencil and depth rectangles (registered, never silent).
+        crate::faked::faked!(
+            "opengl32",
+            "glDrawPixels of GL_COLOR_INDEX, GL_STENCIL_INDEX or GL_DEPTH_COMPONENT: nothing is drawn"
+        );
+        return;
+    }
+    if let Some(rgba) = image {
+        front::draw_pixels(width, height, rgba);
+    }
 }
 
 #[win32_derive::dllexport]
@@ -2013,18 +2076,6 @@ pub fn glLogicOp(_ctx: &mut Context, a0: u32) {
     }
     // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
     crate::faked::faked!("opengl32", "glLogicOp: logic ops ignored (GLES has none)");
-}
-
-#[win32_derive::dllexport]
-pub fn glLineStipple(_ctx: &mut Context, a0: i32, a1: u32) {
-    if list::save(move |c| glLineStipple(c, a0, a1)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!("opengl32", "glLineStipple: lines drawn solid");
 }
 
 /// Layer planes, font lists and glDebugEntry as Wine has them (dlls/opengl32/wgl.c; Wine's

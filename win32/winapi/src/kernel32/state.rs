@@ -28,6 +28,8 @@ pub struct State {
     pub static_tls: Vec<kernel32::TlsTemplate>,
     pub dlls: Box<dyn kernel32::DLLs>,
     pub objects: Handles<Object>,
+    /// host::time_ns at init_state: the process's start (msvcrt's clock counts from it).
+    pub start_ns: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -46,7 +48,13 @@ pub fn image_base() -> Option<u32> {
     STATE.lock().ok()?.as_ref().map(|s| s.image_base)
 }
 
+/// host::time_ns when the process started (init_state), or `None` before init_state.
+pub fn start_ns() -> Option<u64> {
+    STATE.lock().ok()?.as_ref().map(|s| s.start_ns)
+}
+
 pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
+    super::heap::moveable_reset(); // (a new process heap: no moveable blocks)
     let mut state = STATE.lock().unwrap();
     *state = Some(State {
         image_base,
@@ -65,6 +73,7 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         static_tls: Vec::new(),
         dlls: Box::new(kernel32::Exports::default()),
         objects: Handles::new(0x1000),
+        start_ns: host::host().time_ns(),
     });
 }
 

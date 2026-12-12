@@ -1,8 +1,6 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
-use crate::stub;
-
 pub type HKEY = u32;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -11,9 +9,10 @@ const ERROR_MORE_DATA: u32 = 234;
 /// A registry to read from, empty unless a program brings one: THESEUS_REGISTRY names a text
 /// file of values, one per line, tab-separated: `<key path>\t<value name>\t<type>\t<data>`,
 /// where the key path starts with HKLM, HKCU, HKCR or HKU, the type is sz, expand_sz or dword
-/// (decimal, or hex after 0x), and `#` starts a comment line. Keys are found case-insensitively;
-/// only the A functions (RegOpenKeyExA, RegQueryValueExA) read it. Without the file every key is
-/// missing, which some games depend on (Red Alert's Westwood Chat lookup).
+/// (decimal, or hex after 0x), and `#` starts a comment line; the file is UTF-8. Keys and value
+/// names are found case-insensitively (Unicode case folding). Text values are kept as UTF-16, as
+/// Windows keeps them; the A functions convert through the ANSI code page (Windows-1252). Without
+/// the file every key is missing, which some games depend on (Red Alert's Westwood Chat lookup).
 mod registry {
     use std::{collections::HashMap, sync::Mutex};
 
@@ -21,7 +20,7 @@ mod registry {
 
     #[derive(Default)]
     struct Registry {
-        /// Lowercase key path -> lowercase value name -> (REG_* type, data).
+        /// Folded key path -> folded value name (see fold) -> (REG_* type, data; text as UTF-16LE).
         keys: HashMap<String, HashMap<String, (u32, Vec<u8>)>>,
         /// Open handles: the key path each stands for.
         open: HashMap<HKEY, String>,
@@ -88,9 +87,16 @@ mod registry {
                     log::warn!("THESEUS_REGISTRY: bad line {line:?}");
                     continue;
                 };
+                // Text as Windows stores it: UTF-16 with its NUL (the file's UTF-8 decoded).
+                let wide = |t: &str| -> Vec<u8> {
+                    t.encode_utf16()
+                        .chain(std::iter::once(0))
+                        .flat_map(u16::to_le_bytes)
+                        .collect()
+                };
                 let (ty, bytes) = match ty {
-                    "sz" => (1, [data.as_bytes(), b"\0"].concat()),
-                    "expand_sz" => (2, [data.as_bytes(), b"\0"].concat()),
+                    "sz" => (1, wide(data)),
+                    "expand_sz" => (2, wide(data)),
                     "dword" => match parse_dword(data) {
                         Some(v) => (4, v.to_le_bytes().to_vec()),
                         None => {
@@ -104,9 +110,9 @@ mod registry {
                     }
                 };
                 self.keys
-                    .entry(key.to_ascii_lowercase())
+                    .entry(super::fold(key))
                     .or_default()
-                    .insert(name.to_ascii_lowercase(), (ty, bytes));
+                    .insert(super::fold(name), (ty, bytes));
             }
         }
 
@@ -120,11 +126,7 @@ mod registry {
 
         fn value(&self, key: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
             let path = self.path(key)?;
-            let v = self
-                .keys
-                .get(&path)?
-                .get(&name.to_ascii_lowercase())
-                .cloned();
+            let v = self.keys.get(&path)?.get(&super::fold(name)).cloned();
             log::debug!("registry: {path}\\{name}: {}", v.is_some());
             v
         }
@@ -137,10 +139,10 @@ mod registry {
 
     fn root(h: HKEY) -> Option<&'static str> {
         Some(match h {
-            0x8000_0000 => "hkcr",
-            0x8000_0001 => "hkcu",
-            0x8000_0002 => "hklm",
-            0x8000_0003 => "hku",
+            0x8000_0000 => "HKCR",
+            0x8000_0001 => "HKCU",
+            0x8000_0002 => "HKLM",
+            0x8000_0003 => "HKU",
             _ => return None,
         })
     }
@@ -154,7 +156,7 @@ mod registry {
     pub fn open(parent: HKEY, sub: &str) -> Option<HKEY> {
         with(|r| {
             let base = r.path(parent)?;
-            let sub = sub.trim_matches('\\').to_ascii_lowercase();
+            let sub = super::fold(sub.trim_matches('\\'));
             let path = if sub.is_empty() {
                 base
             } else {
@@ -178,7 +180,7 @@ mod registry {
     pub fn create(parent: HKEY, sub: &str) -> Option<(HKEY, bool)> {
         with(|r| {
             let base = r.path(parent)?;
-            let sub = sub.trim_matches('\\').to_ascii_lowercase();
+            let sub = super::fold(sub.trim_matches('\\'));
             let path = if sub.is_empty() {
                 base
             } else {
@@ -201,7 +203,7 @@ mod registry {
             let Some(base) = r.path(parent) else {
                 return false;
             };
-            let sub = sub.trim_matches('\\').to_ascii_lowercase();
+            let sub = super::fold(sub.trim_matches('\\'));
             let path = format!("{base}\\{sub}");
             let prefix = format!("{path}\\");
             if r.keys.keys().any(|k| k.starts_with(&prefix)) {
@@ -211,12 +213,32 @@ mod registry {
         })
     }
 
+    /// Delete a value of an opened key: None for an unknown handle, Some(false) for a value
+    /// it doesn't have.
+    pub fn delete_value(key: HKEY, name: &str) -> Option<bool> {
+        with(|r| {
+            let path = r.path(key)?;
+            Some(
+                r.keys
+                    .get_mut(&path)
+                    .is_some_and(|v| v.remove(&super::fold(name)).is_some()),
+            )
+        })
+    }
+
     /// Set a value of an opened key (in memory, see create); false for an unknown handle.
     pub fn set_value(key: HKEY, name: &str, ty: u32, data: Vec<u8>) -> bool {
         with(|r| {
             let Some(path) = r.path(key) else {
                 return false;
             };
+            // Less than Windows does: nothing outlives the run. Within the run the value reads
+            // back as on Windows, so a soft kind (strict runs go on: review of 7f4899d9).
+            crate::faked::faked!(
+                kind: "differs",
+                "advapi32",
+                "RegSetValueEx: the value is kept in memory for the run, not saved (Wine's registry keeps it)"
+            );
             log::debug!(
                 "registry: set {path}\\{name} (type {ty}, {} bytes)",
                 data.len()
@@ -224,7 +246,7 @@ mod registry {
             r.keys
                 .entry(path)
                 .or_default()
-                .insert(name.to_ascii_lowercase(), (ty, data));
+                .insert(super::fold(name), (ty, data));
             true
         })
     }
@@ -254,18 +276,19 @@ mod registry {
                 "HKLM\\Software\\Game\tJunk\tdword\tlots\n",
                 "HKLM\\Software\\Game\tNeg\tdword\t-1\n",
             ));
-            let game = &r.keys["hklm\\software\\game"];
-            assert_eq!(game["dec"], (4, 42u32.to_le_bytes().to_vec()));
-            assert_eq!(game["hex"], (4, 0x1fu32.to_le_bytes().to_vec()));
-            assert!(!game.contains_key("junk"));
-            assert!(!game.contains_key("neg"));
+            let game = &r.keys["HKLM\\SOFTWARE\\GAME"];
+            assert_eq!(game["DEC"], (4, 42u32.to_le_bytes().to_vec()));
+            assert_eq!(game["HEX"], (4, 0x1fu32.to_le_bytes().to_vec()));
+            assert!(!game.contains_key("JUNK"));
+            assert!(!game.contains_key("NEG"));
             // HKEY_LOCAL_MACHINE itself.
-            assert_eq!(
-                r.value(0x8000_0002, "rootvalue"),
-                Some((1, b"at the root\0".to_vec()))
-            );
+            let text: Vec<u8> = "at the root\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert_eq!(r.value(0x8000_0002, "rootvalue"), Some((1, text)));
             assert_eq!(r.value(0x8000_0001, "rootvalue"), None); // HKCU
-            r.open.insert(7, "hklm\\software\\game".into());
+            r.open.insert(7, "HKLM\\SOFTWARE\\GAME".into());
             assert_eq!(r.value(7, "HEX"), Some((4, 0x1fu32.to_le_bytes().to_vec())));
         }
     }
@@ -282,8 +305,18 @@ pub(crate) fn registry_string(root: HKEY, key: &str, name: &str) -> Option<Strin
     if ty != 1 && ty != 2 {
         return None;
     }
-    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
-    Some(String::from_utf8_lossy(data.get(..end)?).into_owned())
+    // UTF-16 up to its NUL.
+    let units: Vec<u16> = data
+        .chunks_exact(2)
+        .map(|c| {
+            u16::from_le_bytes([
+                c.first().copied().unwrap_or(0),
+                c.get(1).copied().unwrap_or(0),
+            ])
+        })
+        .take_while(|&u| u != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&units))
 }
 
 /// For other DLLs (faultrep): RegCreateKey of `sub` under `root`, RegSetValueEx of `name`
@@ -339,23 +372,102 @@ pub fn GetUserNameA(
     fits
 }
 
-#[win32_derive::dllexport(stub)]
+// Wine: dlls/kernelbase/registry.c RegCreateKeyExW
+#[win32_derive::dllexport]
 pub fn RegCreateKeyExW(
-    _ctx: &mut Context,
-    _hKey: HKEY,
-    _lpSubKey: u32, /* WSTR */
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32, /* WSTR */
     _Reserved: u32,
     _lpClass: u32,              /* WSTR */
     _dwOptions: u32,            /* REG_OPEN_CREATE_OPTIONS */
     _samDesired: u32,           /* REG_SAM_FLAGS */
     _lpSecurityAttributes: u32, /* SECURITY_ATTRIBUTES */
-    _phkResult: HKEY,
-    _lpdwDisposition: u32, /* REG_CREATE_KEY_DISPOSITION */
+    phkResult: HKEY,
+    lpdwDisposition: u32, /* REG_CREATE_KEY_DISPOSITION */
 ) -> u32 /* WIN32_ERROR */ {
-    stub!(0)
+    create_key(
+        ctx,
+        "RegCreateKeyExW",
+        hKey,
+        (lpSubKey, wide_arg),
+        _Reserved,
+        phkResult,
+        lpdwDisposition,
+    )
 }
 
 const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+/// A key or value name as Windows compares them: each UTF-16 unit upcased on its own through
+/// RtlUpcaseUnicodeChar's table (l_intl.nls, kernel32 nls upcase_unit): no final-sigma context,
+/// U+0131 and U+03C2 stay themselves, surrogate halves are unchanged.
+// Wine: server/unicode.c memicmp_strW compares registry names case-insensitively (through
+// its lowercase table: the same equality classes as RtlUpcaseUnicodeChar's)
+fn fold(s: &str) -> String {
+    let units: Vec<u16> = s.encode_utf16().map(crate::kernel32::upcase_unit).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// An A function's key or value name through the ANSI code page (Windows-1252), as Wine's
+/// RtlAnsiStringToUnicodeString converts it (so "\x80" and a W "\u{20ac}" are one name); empty
+/// for NULL or where guest memory ends.
+// Wine: dlls/kernelbase/registry.c RegOpenKeyExA/RegQueryValueExA (RtlAnsiStringToUnicodeString)
+fn ansi_arg(ctx: &Context, addr: u32) -> String {
+    let mut units = Vec::new();
+    let mut at = addr;
+    while addr != 0
+        && let Some(&b) = crate::guest::bytes(&ctx.memory, at, 1).and_then(|s| s.first())
+    {
+        if b == 0 {
+            break;
+        }
+        units.push(crate::kernel32::cp1252_to_unicode(b));
+        at = at.wrapping_add(1);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// A W function's key or value name; empty for NULL or where guest memory ends (read unit by
+/// unit, bounds-checked like `ansi_arg`: a bad pointer never panics the host).
+fn wide_arg(ctx: &Context, addr: u32) -> String {
+    let mut units = Vec::new();
+    let mut at = addr;
+    while addr != 0
+        && let Some(u) = crate::guest::bytes(&ctx.memory, at, 2)
+            .and_then(|s| Some(u16::from_le_bytes([*s.first()?, *s.get(1)?])))
+    {
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+        at = at.wrapping_add(2);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// ANSI (Windows-1252) text as the UTF-16LE bytes the registry keeps (RtlMultiByteToUnicodeN).
+fn ansi_to_wide(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .iter()
+        .flat_map(|&b| crate::kernel32::cp1252_to_unicode(b).to_le_bytes())
+        .collect()
+}
+
+/// Stored UTF-16LE text as ANSI bytes (RtlUnicodeToMultiByteN: a character Windows-1252 lacks is
+/// its best fit ("\u{141}" as "L"), else '?'; an odd last byte is no character).
+fn wide_to_ansi(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .chunks_exact(2)
+        .map(|c| {
+            u16::from_le_bytes([
+                c.first().copied().unwrap_or(0),
+                c.get(1).copied().unwrap_or(0),
+            ])
+        })
+        .map(crate::kernel32::unicode_to_cp1252_best_fit)
+        .collect()
+}
 
 /// Write `value` through `ptr` unless it is null (an optional out parameter).
 fn put(ctx: &mut Context, ptr: crate::Ptr<u32>, value: u32) {
@@ -437,6 +549,7 @@ pub fn RegQueryValueA(
 /// reporting success without a key had Red Alert go on to read values through unimplemented
 /// calls (RegQueryValueA, RegEnumKeyExA).
 // provenance: wine-informed dlls/kernelbase/registry.c RegOpenKeyExA
+// Wine: dlls/kernelbase/registry.c RegOpenKeyExA
 #[win32_derive::dllexport]
 pub fn RegOpenKeyExA(
     ctx: &mut Context,
@@ -446,43 +559,85 @@ pub fn RegOpenKeyExA(
     samDesired: u32, /* REG_SAM_FLAGS */
     phkResult: HKEY,
 ) -> u32 /* WIN32_ERROR */ {
-    let sub = if lpSubKey == 0 {
-        String::new()
-    } else {
-        ctx.memory.read_str(lpSubKey)
-    };
-    // Wine: a root key with no subkey is itself.
-    if sub.is_empty() && (0x8000_0000..=0x8000_0006).contains(&hKey) {
-        ctx.memory.write::<u32>(phkResult, hKey);
-        return 0;
+    let sub = ansi_arg(ctx, lpSubKey);
+    open_key(
+        ctx,
+        "RegOpenKeyExA",
+        hKey,
+        &sub,
+        samDesired,
+        phkResult,
+        true,
+    )
+}
+
+/// Store a key handle through a result pointer; false (logged) if it isn't guest memory the
+/// program may write (Wine's store would fault: guest::bad_pointer).
+fn store_key(ctx: &mut Context, call: &str, at: u32, h: HKEY) -> bool {
+    if crate::guest::write_user(&mut ctx.memory, at, &h.to_le_bytes()) {
+        return true;
     }
-    // Wine: Win95 ignores the access mask (!is_version_nt(): MAXIMUM_ALLOWED).
+    crate::guest::bad_pointer(call, at);
+    false
+}
+
+/// RegOpenKeyEx(A/W) once the subkey's name is read; `ansi`: the A function, where Win95
+/// ignores the access mask.
+// provenance: wine-informed dlls/kernelbase/registry.c RegOpenKeyExA/RegOpenKeyExW
+fn open_key(
+    ctx: &mut Context,
+    call: &str,
+    hKey: HKEY,
+    sub: &str,
+    samDesired: u32,
+    phkResult: u32,
+    ansi: bool,
+) -> u32 {
+    // Wine: a root key with no subkey is itself (given somewhere to store it).
+    if phkResult != 0 && sub.is_empty() && (0x8000_0000..=0x8000_0006).contains(&hKey) {
+        return if store_key(ctx, call, phkResult, hKey) {
+            0
+        } else {
+            crate::guest::ERROR_NOACCESS
+        };
+    }
+    // Wine: RegOpenKeyExW refuses a NULL result pointer (ERROR_INVALID_PARAMETER); the A
+    // function's NtOpenKeyEx stores through it (a fault: ERROR_NOACCESS, bad_pointer below).
+    if phkResult == 0 && !ansi {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    // Wine: Win95 ignores the access mask (!is_version_nt(): MAXIMUM_ALLOWED), in the A function.
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     let nt = crate::kernel32::osversion::rtl_version().platform == 2; // VER_PLATFORM_WIN32_NT
-    let access = if nt { samDesired } else { MAXIMUM_ALLOWED };
+    let access = if nt || !ansi {
+        samDesired
+    } else {
+        MAXIMUM_ALLOWED
+    };
     // Wine 12 (tools/wineprobe/advapi32_regopen.c): the server looks the key up before it checks
     // the access, so a bad handle is ERROR_INVALID_HANDLE and a missing key
     // ERROR_FILE_NOT_FOUND whatever the access; an existing key opened with no access (or only
     // the KEY_WOW64_* view bits) is ERROR_ACCESS_DENIED (issues 0635, 0743). *retkey is NULL on
     // failure.
+    if !store_key(ctx, call, phkResult, 0) {
+        return crate::guest::ERROR_NOACCESS;
+    }
     if !registry::valid(hKey) {
-        ctx.memory.write::<u32>(phkResult, 0);
         return 6; // ERROR_INVALID_HANDLE
     }
-    let Some(h) = registry::open(hKey, &sub) else {
-        ctx.memory.write::<u32>(phkResult, 0);
+    let Some(h) = registry::open(hKey, sub) else {
         return ERROR_FILE_NOT_FOUND;
     };
     const KEY_WOW64_MASK: u32 = 0x0300;
     if access & !KEY_WOW64_MASK == 0 {
         registry::close(h);
-        ctx.memory.write::<u32>(phkResult, 0);
         return 5; // ERROR_ACCESS_DENIED
     }
-    ctx.memory.write::<u32>(phkResult, h);
+    store_key(ctx, call, phkResult, h);
     0
 }
 
+// Wine: dlls/kernelbase/registry.c RegQueryValueExA
 #[win32_derive::dllexport]
 pub fn RegQueryValueExA(
     ctx: &mut Context,
@@ -493,15 +648,42 @@ pub fn RegQueryValueExA(
     lpData: u32,
     lpcbData: u32,
 ) -> u32 /* WIN32_ERROR */ {
-    let name = if lpValueName == 0 {
-        String::new()
+    let name = ansi_arg(ctx, lpValueName);
+    query_value(
+        ctx,
+        hKey,
+        &name,
+        _lpReserved,
+        lpType,
+        lpData,
+        lpcbData,
+        false,
+    )
+}
+
+/// Whether a value of type `ty` holds text (REG_SZ, REG_EXPAND_SZ, REG_MULTI_SZ): kept as
+/// UTF-16 and converted through the ANSI code page for the A functions, as Wine and Windows do.
+fn is_text(ty: u32) -> bool {
+    matches!(ty, 1 | 2 | 7)
+}
+
+/// RegQueryValueEx(A/W) once the value's name is read; `wide`: text values as UTF-16.
+#[allow(clippy::too_many_arguments)]
+fn query_value(
+    ctx: &mut Context,
+    hKey: HKEY,
+    name: &str,
+    _lpReserved: u32,
+    lpType: u32,
+    lpData: u32,
+    lpcbData: u32,
+    wide: bool,
+) -> u32 {
+    let call = if wide {
+        "RegQueryValueExW"
     } else {
-        ctx.memory.read_str(lpValueName)
+        "RegQueryValueExA"
     };
-    // provenance: wine-informed dlls/kernelbase/registry.c RegQueryValueExA
-    // Data without a count, or a reserved pointer, is ERROR_INVALID_PARAMETER; *type is
-    // REG_NONE and (without data) *count 0 before the lookup, so a missing value leaves
-    // them so (issue 0636).
     if (lpData != 0 && lpcbData == 0) || _lpReserved != 0 {
         return 87; // ERROR_INVALID_PARAMETER
     }
@@ -522,8 +704,15 @@ pub fn RegQueryValueExA(
     if !registry::valid(hKey) {
         return 6; // ERROR_INVALID_HANDLE
     }
-    let Some((ty, data)) = registry::value(hKey, &name) else {
+    let Some((ty, data)) = registry::value(hKey, name) else {
         return ERROR_FILE_NOT_FOUND;
+    };
+    // The A functions get text in the ANSI code page (Wine: RtlUnicodeToMultiByteN).
+    let text = is_text(ty);
+    let data: Vec<u8> = if !wide && text {
+        wide_to_ansi(&data)
+    } else {
+        data
     };
     if lpType != 0 {
         ctx.memory.write::<u32>(lpType, ty);
@@ -542,36 +731,82 @@ pub fn RegQueryValueExA(
     // Wine: dlls/kernelbase/registry.c RegQueryValueExA -> NtQueryValueKey, whose user-buffer check returns
     // STATUS_ACCESS_VIOLATION: ERROR_NOACCESS (guest::bad_pointer).
     if !crate::guest::write_bytes(&mut ctx.memory, lpData, &data) {
-        crate::guest::bad_pointer("RegQueryValueExA", lpData);
+        crate::guest::bad_pointer(call, lpData);
         return crate::guest::ERROR_NOACCESS;
+    }
+    // Text not ending in a NUL gets one where the buffer has room for it, uncounted (Wine:
+    // RegQueryValueExW "NT appends a \0" when total <= *count - sizeof(WCHAR) and the last
+    // WCHAR isn't 0; RegQueryValueExA when len < *count and the last byte isn't 0).
+    if text {
+        let unit = if wide { 2 } else { 1 };
+        let last = data.len().checked_sub(unit).and_then(|at| data.get(at..));
+        let unterminated = last.is_some_and(|l| l.iter().any(|&b| b != 0));
+        if unterminated && data.len().saturating_add(unit) <= room {
+            let end = lpData.wrapping_add(data.len() as u32);
+            crate::guest::write_bytes(&mut ctx.memory, end, if wide { &[0u8, 0] } else { &[0u8] });
+        }
     }
     0
 }
 
-#[win32_derive::dllexport(stub)]
+// Wine: dlls/kernelbase/registry.c RegQueryValueExW
+#[win32_derive::dllexport]
 pub fn RegQueryValueExW(
-    _ctx: &mut Context,
-    _hKey: HKEY,
-    _lpValueName: u32, /* WSTR */
-    _lpReserved: u32,
-    _lpType: u32, /* REG_VALUE_TYPE */
-    _lpData: u32,
-    _lpcbData: u32,
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpValueName: u32, /* WSTR */
+    lpReserved: u32,
+    lpType: u32, /* REG_VALUE_TYPE */
+    lpData: u32,
+    lpcbData: u32,
 ) -> u32 /* WIN32_ERROR */ {
-    stub!(ERROR_FILE_NOT_FOUND)
+    let name = wide_arg(ctx, lpValueName);
+    query_value(ctx, hKey, &name, lpReserved, lpType, lpData, lpcbData, true)
 }
 
-#[win32_derive::dllexport(stub)]
+// Wine: dlls/kernelbase/registry.c RegSetValueExW
+#[win32_derive::dllexport]
 pub fn RegSetValueExW(
-    _ctx: &mut Context,
-    _hKey: HKEY,
-    _lpValueName: u32, /* WSTR */
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpValueName: u32, /* WSTR */
     _Reserved: u32,
-    _dwType: u32, /* REG_VALUE_TYPE */
-    _lpData: u32,
-    _cbData: u32,
+    dwType: u32, /* REG_VALUE_TYPE */
+    lpData: u32,
+    cbData: u32,
 ) -> u32 /* WIN32_ERROR */ {
-    stub!(0)
+    let name = wide_arg(ctx, lpValueName);
+    // Wine: a data pointer in the first 64 KB, or none with a count, is ERROR_NOACCESS.
+    if (lpData != 0 && lpData >> 16 == 0) || (lpData == 0 && cbData != 0) {
+        return crate::guest::ERROR_NOACCESS;
+    }
+    let mut count = cbData;
+    // Wine: "if user forgot to count terminating null, add it (yes NT does this)": the last
+    // counted WCHAR isn't 0 and the one after it is.
+    if count != 0 && is_text(dwType) {
+        let at = |i: u32| -> Option<u16> {
+            let b = crate::guest::bytes(&ctx.memory, lpData.wrapping_add(i.wrapping_mul(2)), 2)?;
+            Some(u16::from_le_bytes([
+                b.first().copied()?,
+                b.get(1).copied()?,
+            ]))
+        };
+        let n = count >> 1;
+        if n != 0 && at(n.wrapping_sub(1)).is_some_and(|u| u != 0) && at(n) == Some(0) {
+            count = count.saturating_add(2);
+        }
+    }
+    // Stored as given: text stays UTF-16 (an odd count keeps its last byte, as Windows).
+    let Some(data) = crate::guest::bytes(&ctx.memory, lpData, count as usize).map(|d| d.to_vec())
+    else {
+        crate::guest::bad_pointer("RegSetValueExW", lpData);
+        return crate::guest::ERROR_NOACCESS;
+    };
+    if registry::set_value(hKey, &name, dwType, data) {
+        0
+    } else {
+        6 // ERROR_INVALID_HANDLE
+    }
 }
 
 #[win32_derive::dllexport]
@@ -745,17 +980,27 @@ pub fn CryptVerifySignatureA(
 #[path = "advapi32_crypt_tests.rs"]
 mod crypt_tests;
 
-/// There is no registry: no key exists.
+/// RegOpenKeyExW: RegOpenKeyExA's lookup (see open_key) with the name in UTF-16.
+// Wine: dlls/kernelbase/registry.c RegOpenKeyExW
 #[win32_derive::dllexport]
 pub fn RegOpenKeyExW(
-    _ctx: &mut Context,
-    _hKey: HKEY,
-    _lpSubKey: u32, /* WSTR */
+    ctx: &mut Context,
+    hKey: HKEY,
+    lpSubKey: u32, /* WSTR */
     _ulOptions: u32,
-    _samDesired: u32, /* REG_SAM_FLAGS */
-    _phkResult: u32,
+    samDesired: u32, /* REG_SAM_FLAGS */
+    phkResult: u32,
 ) -> u32 /* WIN32_ERROR */ {
-    ERROR_FILE_NOT_FOUND
+    let sub = wide_arg(ctx, lpSubKey);
+    open_key(
+        ctx,
+        "RegOpenKeyExW",
+        hKey,
+        &sub,
+        samDesired,
+        phkResult,
+        false,
+    )
 }
 
 // --- unimplemented (generated: Warcraft II Remastered's imports) ---
@@ -763,6 +1008,7 @@ pub fn RegOpenKeyExW(
 // nothing is right.
 
 /// RegCreateKeyExA: the key, created in memory if it doesn't exist (see registry::create).
+// Wine: dlls/kernelbase/registry.c RegCreateKeyExA
 #[win32_derive::dllexport]
 pub fn RegCreateKeyExA(
     ctx: &mut Context,
@@ -776,15 +1022,53 @@ pub fn RegCreateKeyExA(
     phkResult: u32,
     lpdwDisposition: u32,
 ) -> u32 /* WIN32_ERROR */ {
-    let sub = if lpSubKey == 0 {
-        String::new()
-    } else {
-        ctx.memory.read_str(lpSubKey)
-    };
+    create_key(
+        ctx,
+        "RegCreateKeyExA",
+        hKey,
+        (lpSubKey, ansi_arg),
+        _Reserved,
+        phkResult,
+        lpdwDisposition,
+    )
+}
+
+/// RegCreateKeyEx(A/W); `sub` is the subkey name's address and its reader, used only after
+/// the checks. Wine checks the result pointer (NULL: ERROR_BADKEY) and Reserved (not 0:
+/// ERROR_INVALID_PARAMETER) before the key, and NtCreateKey clears *key before the handle's
+/// check (an invalid one leaves it NULL).
+// Wine: dlls/kernelbase/registry.c RegCreateKeyExW/RegCreateKeyExA
+fn create_key(
+    ctx: &mut Context,
+    call: &str,
+    hKey: HKEY,
+    sub: (u32, fn(&Context, u32) -> String),
+    reserved: u32,
+    phkResult: u32,
+    lpdwDisposition: u32,
+) -> u32 {
+    if phkResult == 0 {
+        return 1010; // ERROR_BADKEY
+    }
+    if reserved != 0 {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    // A NULL key fails in get_special_root_hkey before NtCreateKey (nothing stored).
+    if hKey == 0 {
+        return 6; // ERROR_INVALID_HANDLE
+    }
+    // NtCreateKey clears *key first (a pointer it can't write faults).
+    if !store_key(ctx, call, phkResult, 0) {
+        return crate::guest::ERROR_NOACCESS;
+    }
+    if !registry::valid(hKey) {
+        return 6; // ERROR_INVALID_HANDLE
+    }
+    let sub = (sub.1)(ctx, sub.0);
     let Some((h, existed)) = registry::create(hKey, &sub) else {
         return 6; // ERROR_INVALID_HANDLE
     };
-    ctx.memory.write::<u32>(phkResult, h);
+    store_key(ctx, call, phkResult, h);
     if lpdwDisposition != 0 {
         // REG_OPENED_EXISTING_KEY or REG_CREATED_NEW_KEY
         ctx.memory
@@ -794,13 +1078,11 @@ pub fn RegCreateKeyExA(
 }
 
 /// Delete a key (in memory for the run, as created keys are; see registry::create).
+// Wine: dlls/advapi32/registry.c RegDeleteKeyA (RegDeleteKeyExA: a key with subkeys or none
+// is an error; here ERROR_FILE_NOT_FOUND)
 #[win32_derive::dllexport]
 pub fn RegDeleteKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32) -> u32 /* WIN32_ERROR */ {
-    let sub = if lpSubKey == 0 {
-        String::new()
-    } else {
-        ctx.memory.read_str(lpSubKey)
-    };
+    let sub = ansi_arg(ctx, lpSubKey);
     if registry::delete(hKey, &sub) {
         0
     } else {
@@ -808,9 +1090,17 @@ pub fn RegDeleteKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32) -> u32 /* WIN
     }
 }
 
+/// RegDeleteValueA: a value of an open key goes (in memory, as the key's values are kept);
+/// a value it doesn't have is ERROR_FILE_NOT_FOUND, a key that isn't open ERROR_INVALID_HANDLE.
+// Wine: dlls/kernelbase/registry.c RegDeleteValueA
 #[win32_derive::dllexport]
-pub fn RegDeleteValueA(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("advapi32!RegDeleteValueA", 0x2u32, a0, a1)
+pub fn RegDeleteValueA(ctx: &mut Context, hKey: HKEY, lpValueName: u32) -> u32 {
+    let name = ansi_arg(ctx, lpValueName);
+    match registry::delete_value(hKey, &name) {
+        None => 6, // ERROR_INVALID_HANDLE
+        Some(true) => 0,
+        Some(false) => ERROR_FILE_NOT_FOUND,
+    }
 }
 
 #[win32_derive::dllexport]
@@ -843,17 +1133,31 @@ pub fn RegSetValueExA(
     lpData: u32,
     cbData: u32,
 ) -> u32 /* WIN32_ERROR */ {
-    let name = if lpValueName == 0 {
-        String::new()
-    } else {
-        ctx.memory.read_str(lpValueName)
-    };
+    let name = ansi_arg(ctx, lpValueName);
+    let mut count = cbData;
+    // Wine (NT): "if user forgot to count terminating null, add it": the last counted byte isn't
+    // 0 and the next is.
+    if count != 0 && is_text(dwType) {
+        let at = |i: u32| {
+            crate::guest::bytes(&ctx.memory, lpData.wrapping_add(i), 1)
+                .and_then(|b| b.first().copied())
+        };
+        if at(count.wrapping_sub(1)).is_some_and(|b| b != 0) && at(count) == Some(0) {
+            count = count.saturating_add(1);
+        }
+    }
     // Wine: dlls/kernelbase/registry.c RegSetValueExA -> NtSetValueKey: data the process can't read is
     // STATUS_ACCESS_VIOLATION, ERROR_NOACCESS (guest::bad_pointer).
-    let Some(data) = crate::guest::bytes(&ctx.memory, lpData, cbData as usize).map(|d| d.to_vec())
+    let Some(data) = crate::guest::bytes(&ctx.memory, lpData, count as usize).map(|d| d.to_vec())
     else {
         crate::guest::bad_pointer("RegSetValueExA", lpData);
         return crate::guest::ERROR_NOACCESS;
+    };
+    // Text is kept as UTF-16, converted from the ANSI code page (Wine: RtlMultiByteToUnicodeN).
+    let data = if is_text(dwType) {
+        ansi_to_wide(&data)
+    } else {
+        data
     };
     if registry::set_value(hKey, &name, dwType, data) {
         0
@@ -886,7 +1190,7 @@ pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
 // memory with their real layouts, since programs size and copy them.
 
 /// The process token (OpenProcessToken) and its duplicates: one pseudo handle.
-const TOKEN_HANDLE: u32 = 0x7ec0_0001;
+pub(crate) const TOKEN_HANDLE: u32 = 0x7ec0_0001;
 
 #[win32_derive::dllexport]
 pub fn OpenThreadToken(

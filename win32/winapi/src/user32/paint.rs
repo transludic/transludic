@@ -142,12 +142,15 @@ fn host_hwnd() -> Option<u32> {
 
 /// A window of the program that keeps no record in the window table: the legacy host window.
 fn is_legacy_host(hwnd: u32) -> bool {
-    host_hwnd() == Some(hwnd) && !state().windows.borrow().windows.contains_key(&hwnd)
+    // (Handle 1 only: a destroyed table window the host still names isn't one; issue 1023.)
+    hwnd == super::wnd::LEGACY_HOST_HWND
+        && host_hwnd() == Some(hwnd)
+        && !state().windows.borrow().windows.contains_key(&hwnd)
 }
 
 /// The client area's size: a table window's rect (no non-client area here), or the host
 /// window's.
-fn client_size(hwnd: u32) -> Option<(i32, i32)> {
+pub(crate) fn client_size(hwnd: u32) -> Option<(i32, i32)> {
     if let Some(r) = state().windows.borrow().windows.get(&hwnd).map(|w| w.rect) {
         return Some((
             r.right.wrapping_sub(r.left).max(0),
@@ -181,6 +184,11 @@ fn is_visible(hwnd: u32) -> bool {
     let ws = state().windows.borrow();
     let mut h = hwnd;
     for _ in 0..64 {
+        // A child of the legacy host (shown) or of the desktop: visible as far as its parents
+        // go (issue 1026: the walk failed there, so such a child was never painted).
+        if h != hwnd && (h == super::DESKTOP_HWND || is_legacy_host(h)) {
+            return true;
+        }
         let Some(w) = ws.windows.get(&h) else {
             return false;
         };

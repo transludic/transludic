@@ -48,7 +48,11 @@ const MAX_TIMERS: usize = 16;
 // provenance: wine-informed dlls/kernel32/sync.c timeBeginPeriod, timeEndPeriod
 fn time_period(uPeriod: u32) -> u32 {
     const TIMERR_NOCANDO: u32 = 97;
-    if (1..=65535).contains(&uPeriod) { TIMERR_NOERROR } else { TIMERR_NOCANDO }
+    if (1..=65535).contains(&uPeriod) {
+        TIMERR_NOERROR
+    } else {
+        TIMERR_NOCANDO
+    }
 }
 
 // Wine: dlls/kernel32/sync.c timeBeginPeriod
@@ -213,9 +217,11 @@ pub fn has_audio_timers() -> bool {
 
 /// Run the callbacks of timers that are due. Called where the program waits for or polls its
 /// messages, so callbacks run between its tasks as they would beside them on another thread.
-pub fn run_timers(ctx: &mut Context) {
+/// False if this thread couldn't run them (inside a callback, or another thread's pass holds
+/// them).
+pub fn run_timers(ctx: &mut Context) -> bool {
     let now = host::host().time();
-    run(ctx, |t| now.wrapping_sub(t.next) as i32 >= 0, now);
+    run(ctx, |t| now.wrapping_sub(t.next) as i32 >= 0, now)
 }
 
 /// Milliseconds from `now` until the next timer is due (0 if one is due), if any timer is set
@@ -303,13 +309,14 @@ fn tick_action(event: u32) -> TickAction {
     }
 }
 
-fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
+/// False if the timers couldn't be run here (see run_timers).
+fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
     if in_timer() {
-        return; // no nesting: a callback that pumps messages doesn't run timers again
+        return false; // no nesting: a callback that pumps messages doesn't run timers again
     }
     // Nor beside another thread's pass (see RUNNING).
     let Some(_pass) = Pass::take(ctx.thread_id.max(1)) else {
-        return;
+        return false;
     };
     // The due timers' ids. One-shot timers stay in the list until just before their call, so
     // a callback earlier in this pass can still kill them (timeKillEvent), as it can kill a
@@ -390,9 +397,19 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
                 // The callback is called from inside some API call: keep that caller's registers.
                 let (regs, flags) = (ctx.cpu.regs.clone(), ctx.cpu.flags);
                 CURRENT.set(Some(id));
+                // Windows runs the callback on its timer thread at THREAD_PRIORITY_TIME_CRITICAL
+                // (Wine: dlls/winmm/time.c TIME_MMTimeStart; tests/timer.c:189). Here it runs on
+                // the thread that pumped it, so that thread reports TIME_CRITICAL meanwhile
+                // (issue 1366).
+                let me = crate::HANDLE::from_raw(0xffff_fffe); // GetCurrentThread
+                let was = crate::kernel32::GetThreadPriority(ctx, me);
+                crate::kernel32::SetThreadPriority(ctx, me, THREAD_PRIORITY_TIME_CRITICAL);
                 let f = ctx.indirect32(callback);
                 // LPTIMECALLBACK(uTimerID, uMsg, dwUser, dw1, dw2)
                 ctx.call_guest(f, &[id, 0, user_data, 0, 0]);
+                if was != THREAD_PRIORITY_ERROR_RETURN {
+                    crate::kernel32::SetThreadPriority(ctx, me, was);
+                }
                 CURRENT.set(None);
                 (ctx.cpu.regs, ctx.cpu.flags) = (regs, flags);
             }
@@ -403,7 +420,11 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) {
             publish(&state.timers);
         }
     }
+    true
 }
+
+const THREAD_PRIORITY_TIME_CRITICAL: u32 = 15;
+const THREAD_PRIORITY_ERROR_RETURN: u32 = 0x7fff_ffff;
 
 /// timeGetDevCaps: TIMECAPS {wPeriodMin, wPeriodMax} in ms.
 // Wine: dlls/kernel32/sync.c timeGetDevCaps: a NULL struct or one shorter than TIMECAPS is
@@ -416,6 +437,27 @@ pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
     ctx.memory.write::<u32>(ptc, MIN_DELAY);
     ctx.memory.write::<u32>(ptc + 4, MAX_DELAY);
     TIMERR_NOERROR
+}
+
+/// Tests: another thread's pass holds the timers (`thread_id` in RUNNING), and a one-shot timer
+/// is due now, so `run_timers` here runs nothing.
+#[cfg(test)]
+pub(crate) fn hold_pass_with_a_due_timer(thread_id: u32, callback: u32) {
+    RUNNING.store(thread_id, Ordering::Release);
+    let mut state = state();
+    state.next_timer_id += 1;
+    let id = state.next_timer_id;
+    state.timers.push(Timer {
+        id,
+        period: 1,
+        next: host::host().time(),
+        periodic: false,
+        callback,
+        user_data: 0,
+        audio: false,
+        event: 0,
+    });
+    publish(&state.timers);
 }
 
 #[cfg(test)]
@@ -606,3 +648,7 @@ mod tests {
 #[cfg(test)]
 #[path = "timer_fix_tests.rs"]
 mod timer_fix_tests;
+
+#[cfg(test)]
+#[path = "timer_priority_tests.rs"]
+mod timer_priority_tests;

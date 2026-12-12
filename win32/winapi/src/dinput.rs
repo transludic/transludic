@@ -484,7 +484,12 @@ pub mod IDirectInput {
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppv: u32) -> u32 {
         // IDirectInput2 and 7 add FindDevice and CreateDeviceEx past this vtable's 8 entries:
         // handing this object out for them would send those calls through garbage (issue 1109).
-        let longer = ["IDirectInput2A", "IDirectInput2W", "IDirectInput7A", "IDirectInput7W"];
+        let longer = [
+            "IDirectInput2A",
+            "IDirectInput2W",
+            "IDirectInput7A",
+            "IDirectInput7W",
+        ];
         if let Some(e) = refuse_longer_iface(ctx, "IDirectInput", riid, ppv, &longer) {
             return e;
         }

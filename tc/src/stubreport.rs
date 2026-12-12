@@ -1507,8 +1507,7 @@ pub fn run(layout_path: &str, opts: Options) -> anyhow::Result<()> {
     let mut com: BTreeMap<&str, Vec<String>> = BTreeMap::new(); // iface dll -> evidence
     for &(dll, factory, ifaces) in FACTORIES {
         // DirectInputCreateA: dinput7's object when the layout opts in, else dinput's.
-        if factory == "DirectInputCreateA" && (ifaces == "dinput7") != dinput7_opted_in(&dynamic)
-        {
+        if factory == "DirectInputCreateA" && (ifaces == "dinput7") != dinput7_opted_in(&dynamic) {
             continue;
         }
         let mut why = Vec::new();
@@ -2027,7 +2026,7 @@ mod tests {
         use winapi::stub_kind::*;
         // dllexport(stub): log-and-succeed.
         assert_eq!(
-            winapi::export_kind("advapi32::RegCreateKeyExW"),
+            winapi::export_kind("kernel32::RtlCaptureContext"),
             Some(EXPLICIT)
         );
         // An implemented function.
@@ -2039,7 +2038,7 @@ mod tests {
             .collect();
         let n = remove_stubs(&mut have);
         assert!(n > 50);
-        assert!(!have.contains("advapi32::RegCreateKeyExW"));
+        assert!(!have.contains("kernel32::RtlCaptureContext"));
         assert!(have.contains("kernel32::GetLastError"));
         // Sorted, for export_kind's binary search.
         assert!(winapi::EXPORT_KINDS.windows(2).all(|w| w[0].0 < w[1].0));

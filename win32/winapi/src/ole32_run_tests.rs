@@ -135,6 +135,15 @@ fn ole_run_as_wine() {
     });
 }
 
+/// REG_SZ data as the registry keeps it: UTF-16 with its NUL (what RegSetValueExW stores and
+/// registry_string reads).
+fn sz(s: &str) -> Vec<u8> {
+    s.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
 /// A ProgID is looked up under HKEY_CLASSES_ROOT\<progid>\CLSID (Wine's compobj.c
 /// test_CLSIDFromProgID: CLSIDFromString("StdFont") is S_OK and CLSID_StdFont, with StdFont
 /// registered as Wine registers it); an unregistered one is CO_E_CLASSSTRING, zeroed
@@ -146,7 +155,7 @@ fn clsid_from_string_progid_as_wine() {
         || {
             let mut ctx = context();
             let ctx = &mut ctx;
-            let value = [STDFONT.as_bytes(), b"\0"].concat();
+            let value = sz(STDFONT);
             assert_eq!(
                 crate::advapi32::create_and_set(0x8000_0000, "StdFont\\CLSID", "", 1, value),
                 0
@@ -157,7 +166,7 @@ fn clsid_from_string_progid_as_wine() {
             assert_eq!(clsid(ctx, Some(&missing), 0xcc), (0x8004_01f3, [0; 16]));
             // HKEY_CLASSES_ROOT is HKLM\Software\Classes too (Wine: combase.c
             // open_classes_key), where installers register their classes.
-            let value = [STDFONT.as_bytes(), b"\0"].concat();
+            let value = sz(STDFONT);
             assert_eq!(
                 crate::advapi32::create_and_set(
                     0x8000_0002,
@@ -179,10 +188,10 @@ fn clsid_from_string_progid_as_wine() {
                 (0x8000_0001u32, "Software\\Classes\\Game.Object\\CLSID"),
                 (0x8000_0000, "Game.Object2\\CLSID"),
             ] {
-                let value = [other.as_bytes(), b"\0"].concat();
+                let value = sz(other);
                 assert_eq!(crate::advapi32::create_and_set(root, key, "", 1, value), 0);
             }
-            let value = [STDFONT.as_bytes(), b"\0"].concat();
+            let value = sz(STDFONT);
             assert_eq!(
                 crate::advapi32::create_and_set(
                     0x8000_0002,
@@ -193,9 +202,17 @@ fn clsid_from_string_progid_as_wine() {
                 ),
                 0
             );
-            assert_eq!(clsid(ctx, Some(&game), 0xcc), (0, other_bytes), "HKCU over HKLM");
+            assert_eq!(
+                clsid(ctx, Some(&game), 0xcc),
+                (0, other_bytes),
+                "HKCU over HKLM"
+            );
             let game2: Vec<u16> = "Game.Object2".encode_utf16().collect();
-            assert_eq!(clsid(ctx, Some(&game2), 0xcc), (0, other_bytes), "HKCR over HKLM");
+            assert_eq!(
+                clsid(ctx, Some(&game2), 0xcc),
+                (0, other_bytes),
+                "HKCR over HKLM"
+            );
         },
     );
 }
@@ -212,7 +229,7 @@ fn clsid_from_string_bad_progids_ours() {
             let mut ctx = context();
             let ctx = &mut ctx;
             // "\CLSID" under HKCR would be found for an empty ProgID if it were looked up.
-            let value = [STDFONT.as_bytes(), b"\0"].concat();
+            let value = sz(STDFONT);
             crate::advapi32::create_and_set(0x8000_0000, "CLSID", "", 1, value);
             assert_eq!(clsid(ctx, Some(&[]), 0xcc), (0x8004_01f3, [0; 16]));
             let long = vec![u16::from(b'A'); 300];

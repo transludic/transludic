@@ -179,9 +179,13 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
             "    var ec_pos = vec4f(a_pos.xyz, 1.0);
     let w = select(1.0 / a_pos.w, 1.0, a_pos.w == 0.0);
     let scr = {sc};
-    let clip = vec4f((a_pos.x - scr.x) * scr.z - 1.0, (a_pos.y - scr.y) * scr.w + 1.0, a_pos.z, 1.0) * w;
-    o.pos = d3d_fixup(clip, {pf});"
+    var clip = vec4f((a_pos.x - scr.x) * scr.z - 1.0, (a_pos.y - scr.y) * scr.w + 1.0, a_pos.z, 1.0) * w;"
         );
+        // Without a depth test, z is clamped into the depth range (ffp.rs VsKey::rhw_flat_z).
+        if k.rhw_flat_z {
+            s.push_str("    clip.z = max(min(clip.z, clip.w), 0.0);\n");
+        }
+        let _ = writeln!(s, "    o.pos = d3d_fixup(clip, {pf});");
     } else {
         let _ = writeln!(
             s,
@@ -311,7 +315,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     // provenance: wine-port dlls/wined3d/glsl_shader.c texgen switch (lines 9367-9411) (LGPL-2.1-or-later)
     for i in 0..8 {
         let tg = k.texgen[i];
-    // provenance-end
+        // provenance-end
         let set = (tg & 15) as usize;
         let coord = match tg >> 4 {
             1 => "vec4f(normal, 1.0)".to_string(),

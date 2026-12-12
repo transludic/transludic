@@ -47,6 +47,7 @@ pub mod d3d6;
 pub mod d3d8;
 pub mod d3d9;
 pub mod d3d9_validator;
+pub mod d3dim;
 pub mod d3dx9_27;
 mod data_imports;
 pub mod ddraw;
@@ -55,6 +56,7 @@ pub mod dinput7;
 pub mod dinput8;
 mod dllexport;
 pub mod dplayx;
+pub mod dsdmo;
 pub mod dsound;
 pub mod dsound8;
 pub mod dsound_propset;
@@ -90,9 +92,12 @@ pub mod msvfw32;
 pub mod netapi32;
 pub mod ntdll;
 pub mod ole32;
+/// The compound file format (structured storage's container), from [MS-CFB].
+pub mod ole32_cfb;
 mod ole32_inproc;
 #[cfg(test)]
 mod ole32_inproc_tests;
+pub mod ole32_stg;
 pub mod oleacc;
 pub mod oleaut32;
 pub mod opengl32;
@@ -107,6 +112,7 @@ mod ptr;
 mod rect;
 pub mod region;
 mod resample;
+pub(crate) mod reserved;
 pub mod rpcrt4;
 pub mod sdl2;
 pub mod setupapi;
@@ -128,10 +134,10 @@ pub mod user32;
 pub mod uxtheme;
 pub mod version;
 pub mod webgpu;
+pub mod wing32;
 pub mod wininet;
 pub mod winmm;
 pub mod winspool;
-pub mod wing32;
 pub mod wintrust;
 pub mod ws2_32;
 pub mod wsock32;
@@ -222,6 +228,9 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
             "GetPixelFormat",
             "SetPixelFormat",
             "SwapBuffers",
+            // Smacker (smackw32.dll) looks these up by name (strict import gate, StarCraft).
+            "CreateDIBSection",
+            "SetDIBColorTable",
         ],
     ),
     // DirectSound's COM methods, for programs that create its objects through
@@ -265,6 +274,12 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("dsound8", dsound8::IDirectSound3DBuffer::EXPORTS),
     ("dsound8", dsound8::IDirectSound3DListener::EXPORTS),
     ("dsound8", dsound8::IDirectSoundNotify::EXPORTS),
+    // DirectSound's standard effects (dsdmo.rs), the DMOs SetFX makes: under "dsdmo" (a layout
+    // opts in with "dynamic dsdmo"), a DLL name of its own so no program's builtins renumber.
+    ("dsdmo", dsdmo::IMediaObject::EXPORTS),
+    ("dsdmo", dsdmo::IMediaObjectInPlace::EXPORTS),
+    ("dsdmo", dsdmo::IDirectSoundFX::EXPORTS),
+    ("dsdmo", dsdmo::IDirectSoundFXI3DL2Reverb::EXPORTS),
     // The factories, for programs that load d3d9.dll or dinput8.dll by name and look them up
     // (Halo; layouts opt in with "dynamic d3d9", "dynamic dinput8"). A program that imports
     // these DLLs imports the factory too, so its builtins keep their numbering. DirectSoundCreate8
@@ -289,6 +304,22 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("d3d6", d3d6::IDirect3DVertexBuffer::EXPORTS),
     ("d3d6", d3d6::IDirect3DMaterial3::EXPORTS),
     ("d3d6", d3d6::IDirect3DLight::EXPORTS),
+    // Direct3D 3 and 5 on crate::ddraw's surfaces (d3dim.rs): their COM methods under the
+    // pseudo-DLL "d3dim", which a layout opts into with "dynamic d3dim" (a DLL name of its own,
+    // so no other program's builtins renumber).
+    ("d3dim", d3dim::IDirect3D::EXPORTS),
+    ("d3dim", d3dim::IDirect3D2::EXPORTS),
+    ("d3dim", d3dim::IDirect3D3::EXPORTS),
+    ("d3dim", d3dim::IDirect3DDevice::EXPORTS),
+    ("d3dim", d3dim::IDirect3DDevice2::EXPORTS),
+    ("d3dim", d3dim::IDirect3DExecuteBuffer::EXPORTS),
+    ("d3dim", d3dim::IDirect3DViewport3::EXPORTS),
+    ("d3dim", d3dim::IDirect3DMaterial::EXPORTS),
+    ("d3dim", d3dim::IDirect3DMaterial2::EXPORTS),
+    ("d3dim", d3dim::IDirect3DMaterial3::EXPORTS),
+    ("d3dim", d3dim::IDirect3DLight::EXPORTS),
+    ("d3dim", d3dim::IDirect3DTexture::EXPORTS),
+    ("d3dim", d3dim::IDirect3DTexture2::EXPORTS),
     // dsound's class objects (DllGetClassObject; dsound8.rs), under the opt-in "dsound8" and
     // last, so no program's builtins renumber.
     ("dsound8", dsound8::IClassFactory::EXPORTS),
@@ -303,6 +334,15 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ),
     // DirectSound buffers' IKsPropertySet (no property sets), opt-in.
     ("dsound_propset", dsound_propset::IKsPropertySet::EXPORTS),
+    // IStream and ILockBytes on an HGLOBAL (ole32's CreateStreamOnHGlobal,
+    // CreateILockBytesOnHGlobal; ole32_stg.rs), opt-in with "dynamic ole32_stg".
+    ("ole32_stg", ole32_stg::IStream::EXPORTS),
+    ("ole32_stg", ole32_stg::ILockBytes::EXPORTS),
+    // IStorage, its IStream and IEnumSTATSTG (StgCreateDocfile, StgOpenStorage...;
+    // ole32_stg/storage.rs), the same opt-in.
+    ("ole32_stg", ole32_stg::IStorage::EXPORTS),
+    ("ole32_stg", ole32_stg::StgStream::EXPORTS),
+    ("ole32_stg", ole32_stg::IEnumSTATSTG::EXPORTS),
     // WinG (wing32.rs), which programs load by name (Smacker's SMACKW32.DLL does), opt-in with
     // "dynamic wing32": a separate DLL name, so no other program's builtins renumber.
     ("wing32", wing32::EXPORTS),
@@ -375,6 +415,11 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // IDirectInput7 (dinput7.rs; DirectInputCreateEx's object), under the opt-in pseudo-DLL
     // "dinput7" ("dynamic dinput7"), last, so no program's builtins renumber.
     ("dinput7", dinput7::IDirectInput7::EXPORTS),
+    // The exclusive-mode window procedure SetCooperativeLevel(DDSCL_EXCLUSIVE) subclasses the
+    // window with (ddraw/focus_window.rs; not a Windows export: it gives the procedure an
+    // address). ddraw's importers renumber (tc sorts by name); d3d6's layouts gain it too.
+    ("ddraw", &["DDrawWindowProc"]),
+    ("d3d6", &["DDrawWindowProc"]),
 ];
 
 // Out-of-tree builtin modules (doc/extern-builtins.md): `ext::<dll>` and EXTERN_EXPORTS, from
@@ -382,10 +427,13 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
 include!(concat!(env!("OUT_DIR"), "/extern_builtins.rs"));
 
 /// After every builtin (the dllexport wrapper's end): THESEUS_UCSNAP's sampling of real states
-/// for the differential test (ucdiff.rs); one relaxed load when off.
+/// for the differential test (ucdiff.rs); one relaxed load when off. Also where a thread that
+/// another one terminated stops (one more load when none was).
 #[inline(always)]
 pub fn ucsnap(ctx: &mut runtime::Context, return_addr: u32) {
     kernel32::flush_last_error(ctx);
+    // A thread another one terminated (TerminateThread) runs none of its code again.
+    kernel32::stop_if_terminated();
     #[cfg(target_os = "linux")]
     if ucdiff::SNAP_ON.load(std::sync::atomic::Ordering::Relaxed) {
         ucdiff::snap(ctx, return_addr);
@@ -698,7 +746,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
             .to_raw(),
         1,
         memory,
-        exe.blocks,
+        // The single exe's blocks with the reserved builtins (reserved.rs), as program::run's.
+        Box::leak(reserved::with_reserved(exe.blocks.to_vec()).into_boxed_slice()),
         exe.funcs,
     );
     runtime::interrupt::set_max_depth(crate::program::max_call_depth());
@@ -904,6 +953,22 @@ pub(crate) mod test_util {
         const VAR: &str = "THESEUS_OWN_PROCESS_TEST";
         let test = test.strip_prefix("winapi::").unwrap_or(test);
         if envvar::var(VAR).as_deref() == Ok(test) {
+            // A bounded wait: a child that hangs (a guest callback popping the wrong number
+            // of arguments loops forever) ends itself and fails the test instead of holding a
+            // build slot.
+            // THESEUS_OWN_PROCESS_TIMEOUT: the limit in seconds (300; 0 for none), for a
+            // loaded host.
+            let secs = envvar::var("THESEUS_OWN_PROCESS_TIMEOUT")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(300);
+            if secs != 0 {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(secs));
+                    eprintln!("in_own_process: test still running after {secs} s, aborting");
+                    std::process::abort();
+                });
+            }
             f();
             return String::new();
         }

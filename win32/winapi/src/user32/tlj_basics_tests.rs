@@ -94,19 +94,36 @@ fn tlj_basics() {
         let (src, dst) = (0x1000, 0x2000);
         let hello = b"Hello World\0";
         put(ctx, src, hello);
-        for (s, d, ok) in [(0, 0, false), (src, 0, false), (0, dst, false), (src, dst, true)] {
+        for (s, d, ok) in [
+            (0, 0, false),
+            (src, 0, false),
+            (0, dst, false),
+            (src, dst, true),
+        ] {
             put(ctx, dst, &[0; 16]);
             assert_eq!(CharToOemA(ctx, s, d), ok);
-            assert_eq!(get(ctx, dst, 12), if ok { hello.to_vec() } else { vec![0; 12] });
+            assert_eq!(
+                get(ctx, dst, 12),
+                if ok { hello.to_vec() } else { vec![0; 12] }
+            );
             put(ctx, dst, &[0; 16]);
             assert_eq!(CharToOemBuffA(ctx, s, d, 12), ok);
-            assert_eq!(get(ctx, dst, 12), if ok { hello.to_vec() } else { vec![0; 12] });
+            assert_eq!(
+                get(ctx, dst, 12),
+                if ok { hello.to_vec() } else { vec![0; 12] }
+            );
             put(ctx, dst, &[0; 16]);
             assert_eq!(OemToCharA(ctx, s, d), ok);
-            assert_eq!(get(ctx, dst, 12), if ok { hello.to_vec() } else { vec![0; 12] });
+            assert_eq!(
+                get(ctx, dst, 12),
+                if ok { hello.to_vec() } else { vec![0; 12] }
+            );
             put(ctx, dst, &[0; 16]);
             assert_eq!(OemToCharBuffA(ctx, s, d, 12), ok);
-            assert_eq!(get(ctx, dst, 12), if ok { hello.to_vec() } else { vec![0; 12] });
+            assert_eq!(
+                get(ctx, dst, 12),
+                if ok { hello.to_vec() } else { vec![0; 12] }
+            );
         }
         put(ctx, src, &[0xe9, 0xc7, b'a', 0]);
         assert!(CharToOemA(ctx, src, dst));
@@ -138,7 +155,10 @@ fn tlj_basics() {
         assert_eq!(get(ctx, dst, 8), [0x5a; 8], "dst unchanged");
         put(ctx, src, &[0xc0, 0]);
         crate::kernel32::set_last_error(0);
-        assert!(!CharToOemBuffA(ctx, src, 0xffff_fff0, 2), "unwritable destination");
+        assert!(
+            !CharToOemBuffA(ctx, src, 0xffff_fff0, 2),
+            "unwritable destination"
+        );
         assert_eq!(crate::kernel32::last_error(), 998);
         crate::kernel32::set_last_error(0);
         assert!(!OemToCharA(ctx, src, 0xffff_fff0), "unwritable destination");

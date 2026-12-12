@@ -27,7 +27,7 @@ pub enum Object {
 impl Object {
     /// Open handles to it (DuplicateHandle adds one, CloseHandle drops one); for objects
     /// handles don't count, None.
-    fn refs(&mut self) -> Option<&mut u32> {
+    pub(super) fn refs(&mut self) -> Option<&mut u32> {
         match self {
             Object::Thread(t) => Some(&mut t.refs),
             Object::Event(e) => Some(&mut e.refs),
@@ -71,6 +71,10 @@ pub struct Mutex {
     owner: u32,
     count: u32,
     refs: u32,
+    /// Its owner ended without releasing it: the next wait to take it says so,
+    /// WAIT_ABANDONED_0 + its index for a wait on any, exactly WAIT_ABANDONED_0 for a wait on
+    /// all (Wine: server/mutex.c, server/thread.c end_wait; issue 1080).
+    abandoned: bool,
 }
 
 pub struct Semaphore {
@@ -127,7 +131,16 @@ pub fn close(handle: HANDLE) -> bool {
                 }
             }
             let shared = match k.objects.remove(handle) {
-                Some(Object::FileMapping(m)) => m.shared_memory(),
+                Some(Object::FileMapping(m)) => {
+                    let (file, shared) = (m.file(), m.shared_memory());
+                    super::vista::release_mapped_file(&mut k.objects, file);
+                    shared
+                }
+                // A file a mapping was made of stays open for the mapping (issue 1084).
+                Some(file @ Object::File(_)) => {
+                    drop(super::vista::keep_mapped_file(&mut k.objects, handle, file));
+                    None
+                }
                 _ => None,
             };
             // Its name goes with it (a later object of that name is a new one).
@@ -149,6 +162,7 @@ const INFINITE: u32 = u32::MAX;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_TOO_MANY_POSTS: u32 = 298;
 const ERROR_NOT_OWNER: u32 = 288;
+const WAIT_ABANDONED_0: u32 = 0x80;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -190,6 +204,15 @@ fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
         }
         _ => return None,
     })
+}
+
+/// After a claim of `obj`: whether it was a mutex its owner abandoned (cleared: only the first
+/// wait to take it is told).
+fn take_abandoned(obj: &mut Object) -> bool {
+    match obj {
+        Object::Mutex(m) => std::mem::take(&mut m.abandoned),
+        _ => false,
+    }
 }
 
 /// The deadline for a wait of `ms` (None: infinite).
@@ -276,6 +299,7 @@ fn wait_handles_held(
             }
             if timers && ms != 0 && !std::mem::take(&mut first) {
                 crate::winmm::run_timers(ctx);
+                crate::dsound::wait_pump(ctx);
             }
             let mut k = lock();
             if all {
@@ -286,18 +310,33 @@ fn wait_handles_held(
                         Some(true) => {}
                     }
                 }
+                // An abandoned mutex among them: exactly WAIT_ABANDONED_0, whichever it was (Wine:
+                // server/thread.c check_wait gives a wait-all STATUS_WAIT_0 and end_wait adds
+                // STATUS_ABANDONED_WAIT_0 if any was abandoned).
+                let mut abandoned = false;
                 for &h in handles {
                     // (All of them were found just above.)
                     if let Some(o) = k.objects.get_mut(h) {
                         try_claim(o, tid, true);
+                        abandoned |= take_abandoned(o);
                     }
                 }
-                return Some(Ok(WAIT_OBJECT_0));
+                return Some(Ok(if abandoned {
+                    WAIT_ABANDONED_0
+                } else {
+                    WAIT_OBJECT_0
+                }));
             }
             for (i, &h) in handles.iter().enumerate() {
-                match k.objects.get_mut(h).and_then(|o| try_claim(o, tid, true)) {
+                let Some(o) = k.objects.get_mut(h) else {
+                    return Some(Err(h));
+                };
+                match try_claim(o, tid, true) {
                     None => return Some(Err(h)),
-                    Some(true) => return Some(Ok(WAIT_OBJECT_0 + i as u32)),
+                    Some(true) if take_abandoned(o) => {
+                        return Some(Ok(WAIT_ABANDONED_0.wrapping_add(i as u32)));
+                    }
+                    Some(true) => return Some(Ok(WAIT_OBJECT_0.wrapping_add(i as u32))),
                     Some(false) => {}
                 }
             }
@@ -309,6 +348,11 @@ fn wait_handles_held(
                 .then(|| crate::winmm::next_timer_in(now))
                 .flatten()
                 .map(|ms| ms as u32);
+            // And when dsound has a buffer to mix for its position notifications (issue 1341).
+            let winmm = [winmm, timers.then(crate::dsound::next_mix_in).flatten()]
+                .into_iter()
+                .flatten()
+                .min();
             // Waitable timers among the handles: wake when the first is due.
             let k = lock();
             let due = handles
@@ -383,10 +427,28 @@ pub(crate) fn waitable(h: HANDLE) -> bool {
 
 pub(crate) fn read_handles(ctx: &Context, count: u32, handles: Ptr<u32>) -> Vec<HANDLE> {
     (0..count.min(64))
-        .map(|i| HANDLE::from_raw(ctx.memory.read::<u32>(handles.addr + 4 * i)))
+        .map(|i| {
+            HANDLE::from_raw(
+                ctx.memory
+                    .read::<u32>(handles.addr.wrapping_add(i.wrapping_mul(4))),
+            )
+        })
         .collect()
 }
 
+/// WaitForMultipleObjects(Ex)'s count: 1 to MAXIMUM_WAIT_OBJECTS (64), else WAIT_FAILED with
+/// ERROR_INVALID_PARAMETER (issue 1075). Wine: dlls/kernelbase/sync.c WaitForMultipleObjectsEx
+/// refuses more than 64; ntdll NtWaitForMultipleObjects refuses 0 (STATUS_INVALID_PARAMETER_1).
+// provenance: wine-informed dlls/kernelbase/sync.c WaitForMultipleObjectsEx, dlls/ntdll/unix/sync.c NtWaitForMultipleObjects
+fn wait_count_ok(count: u32) -> bool {
+    if count == 0 || count > 64 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    true
+}
+
+// Wine: dlls/kernelbase/sync.c WaitForMultipleObjects
 #[win32_derive::dllexport]
 pub fn WaitForMultipleObjects(
     ctx: &mut Context,
@@ -395,10 +457,14 @@ pub fn WaitForMultipleObjects(
     bWaitAll: bool,
     dwMilliseconds: u32,
 ) -> u32 /* WAIT_EVENT */ {
+    if !wait_count_ok(nCount) {
+        return WAIT_FAILED;
+    }
     let handles = read_handles(ctx, nCount, lpHandles);
     wait_handles(ctx, &handles, bWaitAll, dwMilliseconds)
 }
 
+// Wine: dlls/kernelbase/sync.c WaitForMultipleObjectsEx
 #[win32_derive::dllexport]
 pub fn WaitForMultipleObjectsEx(
     ctx: &mut Context,
@@ -408,6 +474,9 @@ pub fn WaitForMultipleObjectsEx(
     dwMilliseconds: u32,
     bAlertable: bool,
 ) -> u32 /* WAIT_EVENT */ {
+    if !wait_count_ok(nCount) {
+        return WAIT_FAILED;
+    }
     let handles = read_handles(ctx, nCount, lpHandles);
     wait_handles_ex(ctx, &handles, bWaitAll, dwMilliseconds, bAlertable)
 }
@@ -465,12 +534,18 @@ fn is_timer(o: &Object) -> bool {
     matches!(o, Object::Timer(_))
 }
 
+/// An object's name: NULL and "" are unnamed (Wine: server/object.c create_object_with_name
+/// makes an unnamed object for a zero-length name, issue 1079).
 fn name_a(ctx: &Context, name: Ptr<u8>) -> Option<String> {
-    (name.addr != 0).then(|| ctx.memory.read_str(name.addr).to_string())
+    (name.addr != 0)
+        .then(|| ctx.memory.read_str(name.addr).to_string())
+        .filter(|n| !n.is_empty())
 }
 
 fn name_w(ctx: &Context, name: Ptr<u16>) -> Option<String> {
-    (name.addr != 0).then(|| ctx.memory.read_wstr(name.addr).to_string_lossy())
+    (name.addr != 0)
+        .then(|| ctx.memory.read_wstr(name.addr).to_string_lossy())
+        .filter(|n| !n.is_empty())
 }
 
 fn new_event(manual_reset: bool, signaled: bool) -> Object {
@@ -564,6 +639,7 @@ fn new_mutex(owner: u32) -> Object {
         owner,
         count: (owner != 0) as u32,
         refs: 1,
+        abandoned: false,
     })
 }
 
@@ -717,6 +793,7 @@ pub fn thread_ended(handle: HANDLE, tid: u32, code: u32) {
             if m.owner == tid {
                 m.owner = 0;
                 m.count = 0;
+                m.abandoned = true;
             }
         }
     }
@@ -745,7 +822,7 @@ pub fn CreateWaitableTimerA(
     bManualReset: bool,
     lpTimerName: u32,
 ) -> HANDLE {
-    let name = (lpTimerName != 0).then(|| ctx.memory.read_str(lpTimerName));
+    let name = name_a(ctx, Ptr::new(lpTimerName));
     named(name, is_timer, || {
         Object::Timer(Timer {
             manual_reset: bManualReset,
@@ -798,6 +875,10 @@ pub fn SetWaitableTimer(
             t.signaled = false;
             t.due = Some(host::host().time().wrapping_add(ms));
             t.period = lPeriod.max(0) as u32;
+            drop(k);
+            // A thread already waiting on the timer computed its wake time from the old due
+            // time (none, for a timer never set): wake it to recompute (issue 1076).
+            crate::gil::signal();
             true
         }
         _ => {
@@ -807,15 +888,25 @@ pub fn SetWaitableTimer(
     }
 }
 
+/// CancelWaitableTimer: the timer stops (its state stays). Wine: dlls/kernelbase/sync.c
+/// CancelWaitableTimer -> NtCancelTimer: a handle that isn't a timer is ERROR_INVALID_HANDLE
+/// (issue 1076).
+// Wine: dlls/kernelbase/sync.c CancelWaitableTimer
 #[win32_derive::dllexport]
 pub fn CancelWaitableTimer(_ctx: &mut Context, hTimer: HANDLE) -> bool {
     let mut k = lock();
     match k.objects.get_mut(hTimer) {
         Some(Object::Timer(t)) => {
             t.due = None;
+            drop(k);
+            crate::gil::signal(); // waiters recompute their wake time (see SetWaitableTimer)
             true
         }
-        _ => false,
+        _ => {
+            drop(k);
+            set_last_error(ERROR_INVALID_HANDLE);
+            false
+        }
     }
 }
 

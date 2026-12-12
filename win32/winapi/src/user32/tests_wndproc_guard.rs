@@ -19,7 +19,8 @@ fn bad_window_procedure_is_not_a_panic() {
             // WM_INITDIALOG goes to the procedure at once.
             let dlg = CreateDialogParamA(ctx, 0, 0, HWND::null(), 0x00de_ad00, 0);
             assert!(!dlg.is_null());
-            assert_eq!(SendMessageA(ctx, dlg, 0x0400, 1, 2), 0);
+            // (WM_USER + 0x10: 0x0400 is DM_GETDEFID, which DefDlgProc answers.)
+            assert_eq!(SendMessageA(ctx, dlg, 0x0410, 1, 2), 0);
         },
     );
 }

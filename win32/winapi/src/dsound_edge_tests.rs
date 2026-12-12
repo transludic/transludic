@@ -29,7 +29,9 @@ pub(super) fn buffer(size: u32, channels: u32, bits: u32) -> Buffer {
             rate: 22050,
         },
         orig_rate: 22050,
-        locked_bytes: 0,
+        locks: Vec::new(),
+        placed: false,
+        raw_format: Vec::new(),
         primary: false,
         notifies: Vec::new(),
         events: Vec::new(),
@@ -551,7 +553,7 @@ fn device_caps_match_wine() {
 
 // provenance: wine-informed dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCaps/_GetStatus; dsound.c DirectSoundDevice_DuplicateSoundBuffer (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// A buffer's GetCaps says it's in software (Wine ORs in DSBCAPS_LOCSOFTWARE), its GetStatus
-/// says so for a LOCDEFER buffer, and the primary buffer can't be duplicated (DSERR_INVALIDCALL,
+/// says so for a placed LOCDEFER buffer, and the primary buffer can't be duplicated (DSERR_INVALIDCALL,
 /// NULL out). Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCaps and _GetStatus,
 /// dsound.c DirectSoundDevice_DuplicateSoundBuffer.
 #[test]
@@ -564,6 +566,9 @@ fn buffers_are_software() {
 
         let mut b = buffer(32, 1, 16);
         b.caps_flags = DSBCAPS_FLAGS::from_bits_retain(0x300b0) | DSBCAPS_FLAGS::LOCDEFER;
+        // Placed (AcquireResources or Play): before that Windows reports no location (issue
+        // 1365, dsound8_acquire_tests).
+        b.placed = true;
         lock().buffers.insert(this, b);
         ctx.memory.write::<u32>(caps_at, 20);
         assert_eq!(IDirectSoundBuffer::GetCaps(&mut ctx, this, caps_at), DS_OK);

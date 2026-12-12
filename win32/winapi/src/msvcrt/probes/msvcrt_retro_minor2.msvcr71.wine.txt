@@ -1,0 +1,4 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"C:\\windows\\system32\\msvcr71.dll" at 7A8F0000: builtin
+freopen(stdout) ok=1 fileno=1
+_msize(NULL) next

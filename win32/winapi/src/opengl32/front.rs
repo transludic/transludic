@@ -6,8 +6,9 @@
 #![allow(non_snake_case)]
 
 use super::list;
-use super::render::{Draw, Renderer, Vertex};
+use super::render::{ColorBuffer, Draw, Renderer, Vertex};
 use super::texenv::TexEnv;
+use super::unpack::Store as Unpack;
 use crate::Context;
 #[cfg(not(target_family = "wasm"))]
 use glow::HasContext;
@@ -94,7 +95,7 @@ pub struct Gl {
     /// glPushAttrib's saved state, with each push's mask.
     attribs: Vec<(u32, Box<Saved>)>,
     /// glPushClientAttrib's: the mask, the arrays and the pixel-store alignments.
-    client_attribs: Vec<(u32, [Array; 3], [u32; 2])>,
+    client_attribs: Vec<(u32, [Array; 3], [u32; 2], Unpack)>,
     /// Between glBegin and glEnd: the mode and the vertices so far.
     immediate: Option<(u32, Vec<Vertex>)>,
     vertex_array: Array,
@@ -116,8 +117,12 @@ pub struct Gl {
     /// program's pixel data for glReadPixels and texture uploads.
     pack_align: u32,
     unpack_align: u32,
+    /// glPixelStorei's other unpack state (glDrawPixels, unpack.rs).
+    unpack: Unpack,
     /// The state the program reads back (glIsEnabled, glGet*), as it last set it.
     shadow: Shadow,
+    /// GL 1.1 state the front keeps for queries or does on the CPU (legacy.rs).
+    legacy: Box<super::legacy::Legacy>,
 }
 
 /// GL 1.x state kept for reads (the page's WebGL state can't be read without a round trip),
@@ -150,6 +155,9 @@ struct Shadow {
     clear_color: [f32; 4],
     clear_depth: f64,
     scissor: Option<[i32; 4]>,
+    /// glDrawBuffer, glReadBuffer: the enums as given (issue 1339).
+    draw_buffer: u32,
+    read_buffer: u32,
 }
 
 const GL_ALWAYS: u32 = 0x0207;
@@ -157,6 +165,14 @@ const GL_KEEP: u32 = 0x1e00;
 const GL_CCW: u32 = 0x0901;
 const GL_DONT_CARE: u32 = 0x1100;
 const GL_FRONT_AND_BACK: u32 = 0x0408;
+const GL_FRONT_LEFT: u32 = 0x0400;
+const GL_FRONT_RIGHT: u32 = 0x0401;
+const GL_BACK_LEFT: u32 = 0x0402;
+const GL_BACK_RIGHT: u32 = 0x0403;
+const GL_FRONT: u32 = 0x0404;
+const GL_BACK: u32 = 0x0405;
+const GL_LEFT: u32 = 0x0406;
+const GL_RIGHT: u32 = 0x0407;
 
 impl Default for Shadow {
     fn default() -> Self {
@@ -179,6 +195,10 @@ impl Default for Shadow {
             clear_color: [0.; 4],
             clear_depth: 1.,
             scissor: None,
+            // GL 1.1 tables 6.19, 6.21: GL_BACK for a double-buffered window (every format
+            // is, pixelformat.rs).
+            draw_buffer: GL_BACK,
+            read_buffer: GL_BACK,
         }
     }
 }
@@ -428,7 +448,7 @@ pub struct CtxState {
     depth_range: [f64; 2],
     raster: Raster,
     attribs: Vec<(u32, Box<Saved>)>,
-    client_attribs: Vec<(u32, [Array; 3], [u32; 2])>,
+    client_attribs: Vec<(u32, [Array; 3], [u32; 2], Unpack)>,
     immediate: Option<(u32, Vec<Vertex>)>,
     vertex_array: Array,
     color_array: Array,
@@ -437,7 +457,10 @@ pub struct CtxState {
     proxy: std::collections::HashMap<i32, Level>,
     pack_align: u32,
     unpack_align: u32,
+    unpack: Unpack,
     shadow: Shadow,
+    /// GL 1.1 state the front keeps for queries or does on the CPU (legacy.rs).
+    legacy: Box<super::legacy::Legacy>,
 }
 
 impl Default for CtxState {
@@ -471,7 +494,9 @@ impl Default for CtxState {
             proxy: Default::default(),
             pack_align: 4,
             unpack_align: 4,
+            unpack: Unpack::default(),
             shadow: Shadow::default(),
+            legacy: Box::default(),
         }
     }
 }
@@ -525,7 +550,9 @@ impl Gl {
             proxy,
             pack_align,
             unpack_align,
+            unpack,
             shadow,
+            legacy,
         } = CtxState::default();
         Gl {
             r,
@@ -562,7 +589,9 @@ impl Gl {
             proxy,
             pack_align,
             unpack_align,
+            unpack,
             shadow,
+            legacy,
         }
     }
 
@@ -598,7 +627,9 @@ impl Gl {
         std::mem::swap(&mut self.proxy, &mut c.proxy);
         std::mem::swap(&mut self.pack_align, &mut c.pack_align);
         std::mem::swap(&mut self.unpack_align, &mut c.unpack_align);
+        std::mem::swap(&mut self.unpack, &mut c.unpack);
         std::mem::swap(&mut self.shadow, &mut c.shadow);
+        std::mem::swap(&mut self.legacy, &mut c.legacy);
         self.apply_gles();
     }
 
@@ -612,6 +643,11 @@ impl Gl {
 
     pub fn flush(&mut self) {
         if self.pending.is_empty() {
+            return;
+        }
+        if !self.legacy.rasterizes() {
+            // GL_SELECT / GL_FEEDBACK: no fragments (GL 1.1 5.2, 5.3).
+            self.pending.clear();
             return;
         }
         let mut mvp = self.matrices.mvp();
@@ -810,7 +846,10 @@ pub fn swap_buffers(ctx: &mut Context) {
     crate::idle::progress(crate::idle::Progress::Frame);
     stats(None);
     fps_log();
-    with(|g| g.flush());
+    with(|g| {
+        g.flush();
+        g.r.swap();
+    });
     crate::opengl32_core::before_present(ctx);
     present(ctx);
     crate::opengl32_core::after_present();
@@ -862,14 +901,25 @@ pub fn read_pixels(
     if width == 0 || height == 0 {
         return;
     }
+    if matches!(
+        format,
+        super::unpack::DEPTH_COMPONENT | super::unpack::STENCIL_INDEX
+    ) && super::pack::zs_supported(ty)
+    {
+        return read_depth_stencil(ctx, x, y, width, height, format, ty, pixels);
+    }
     if !super::pack::supported(format, ty) {
-        // Depth, stencil, colour index and packed types: the program's buffer is left as it was.
+        // Colour index, GL_BITMAP stencil and packed types: the program's buffer is left as it
+        // was.
         crate::faked::faked!(
             "opengl32",
-            "glReadPixels of a depth/stencil/index format or a packed type: nothing written"
+            "glReadPixels of colour index, GL_BITMAP stencil or a packed type: nothing written"
         );
         log::warn!("glReadPixels: format {format:#x} type {ty:#x} not supported");
         return;
+    }
+    if read_none() {
+        return list::error(list::GL_INVALID_OPERATION);
     }
     // Only the part inside the window is read and written (pack::clip): the program's size
     // can't make this allocate more than the framebuffer.
@@ -899,6 +949,77 @@ pub fn read_pixels(
     }
 }
 
+/// glReadPixels of GL_DEPTH_COMPONENT or GL_STENCIL_INDEX (GL 1.1 spec 4.3.2): the window's
+/// 24-bit depth or 8-bit stencil (render/zs.rs reads them as colour), whatever glReadBuffer
+/// selects (Mesa: main/framebuffer.c renderbuffer_exists reads the depth and stencil
+/// attachments), through the depth scale and bias or the stencil index arithmetic and map,
+/// then packed as Mesa packs them (pack.rs depth_bytes, stencil_bytes). Depth to
+/// GL_UNSIGNED_INT with no scale or bias is the 24 bits replicated into 32, as Mesa's
+/// main/readpix.c read_uint_depth_pixels reads a Z24 buffer (_mesa_unpack_uint_z_row).
+/// Mesa: main/readpix.c read_depth_pixels, read_stencil_pixels.
+#[allow(clippy::too_many_arguments)]
+fn read_depth_stencil(
+    ctx: &mut Context,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
+    let Some((zs, c, align)) = with(|g| {
+        let fb = (i64::from(g.r.width), i64::from(g.r.height));
+        let c = super::pack::clip(x.into(), y.into(), width.into(), height.into(), fb)?;
+        g.flush();
+        let (cx, cy) = (i32::try_from(c.x).ok()?, i32::try_from(c.y).ok()?);
+        let (cw, ch) = (i32::try_from(c.w).ok()?, i32::try_from(c.h).ok()?);
+        let zs = g.r.read_depth_stencil(cx, cy, cw, ch);
+        // The passes changed state the front mirrors: set it again.
+        g.apply_gles();
+        Some((zs?, c, g.pack_align as usize))
+    }) else {
+        return;
+    };
+    let packed: Vec<u8> = if format == super::unpack::STENCIL_INDEX {
+        let mut s: Vec<u8> = zs
+            .chunks_exact(4)
+            .filter_map(|p| p.get(3).copied())
+            .collect();
+        super::legacy::stencil_transfer(&mut s);
+        s.into_iter()
+            .flat_map(|v| super::pack::stencil_bytes(ty, v))
+            .collect()
+    } else {
+        let scale_bias = super::legacy::depth_scale_bias();
+        zs.chunks_exact(4)
+            .flat_map(|p| {
+                let &[r, g, b, _] = p else { return Vec::new() };
+                let n = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                if ty == super::pack::e::UNSIGNED_INT && scale_bias.is_none() {
+                    return ((n << 8) | (n >> 16)).to_le_bytes().to_vec();
+                }
+                // Mesa: _mesa_unpack_float_z_row of a 24-bit unorm, z * (1.0 / 0xffffff)
+                // formed in double and cast to float once.
+                let mut d = (f64::from(n) * (1.0 / 16777215.0)) as f32;
+                if let Some((scale, bias)) = scale_bias {
+                    d = (d * scale + bias).clamp(0., 1.);
+                }
+                super::pack::depth_bytes(ty, d)
+            })
+            .collect()
+    };
+    let Some(rows) = super::pack::place_single(&packed, c, width as usize, ty, align) else {
+        return;
+    };
+    for (off, row) in rows {
+        let at = pixels.checked_add(off);
+        if !at.is_some_and(|at| crate::guest::write_bytes(&mut ctx.memory, at, &row)) {
+            return crate::guest::bad_pointer("glReadPixels", at.unwrap_or(pixels));
+        }
+    }
+}
+
 /// glFog{f,i}{,v}: `v` holds the parameter's values as floats (colours already normalized).
 /// GL_FOG_INDEX (colour-index mode) and GL_FOG_COORD_SRC other than fragment depth are
 /// faked-registry sites. Mesa: main/fog.c _mesa_Fogfv.
@@ -915,10 +1036,11 @@ pub fn fog(pname: u32, v: &[f32]) {
     change(|g| match pname {
         GL_FOG_MODE => match x as u32 {
             m @ (0x2601 | 0x0800 | 0x0801) => g.fog.mode = m,
-            m => log::warn!("glFog(GL_FOG_MODE, {m:#x}): GL_INVALID_ENUM, ignored"),
+            _ => list::error(list::GL_INVALID_ENUM),
         },
         // A negative density is GL_INVALID_VALUE (Mesa leaves the state).
         GL_FOG_DENSITY if x >= 0. => g.fog.density = x,
+        GL_FOG_DENSITY => list::error(list::GL_INVALID_VALUE),
         GL_FOG_START => g.fog.start = x,
         GL_FOG_END => g.fog.end = x,
         GL_FOG_COLOR => {
@@ -931,19 +1053,103 @@ pub fn fog(pname: u32, v: &[f32]) {
             "opengl32",
             "glFog GL_FOG_INDEX / GL_FOG_COORDINATE source ignored: fog from fragment depth"
         ),
-        _ => log::warn!("glFog({pname:#x}): ignored"),
+        // Mesa: main/fog.c _mesa_Fogfv, an unknown name.
+        _ => list::error(list::GL_INVALID_ENUM),
     });
 }
 
-/// glPixelStorei: the row alignments of pixel data read back and uploaded.
+/// glPixelStorei: the row alignments of pixel data read back and uploaded, and the unpack
+/// state glDrawPixels reads (GL 1.1 table 3.1: byte swapping, row length, skipped rows and
+/// pixels). A negative row length or skip is GL_INVALID_VALUE (Mesa: main/pixelstore.c
+/// pixel_storei).
 pub fn pixel_store(pname: u32, value: i32) {
+    const GL_UNPACK_SWAP_BYTES: u32 = 0x0cf0;
+    const GL_UNPACK_ROW_LENGTH: u32 = 0x0cf2;
+    const GL_UNPACK_SKIP_ROWS: u32 = 0x0cf3;
+    const GL_UNPACK_SKIP_PIXELS: u32 = 0x0cf4;
     const GL_UNPACK_ALIGNMENT: u32 = 0x0cf5;
     const GL_PACK_ALIGNMENT: u32 = 0x0d05;
     let v = value.max(1) as u32;
+    if matches!(
+        pname,
+        GL_UNPACK_ROW_LENGTH | GL_UNPACK_SKIP_ROWS | GL_UNPACK_SKIP_PIXELS
+    ) && value < 0
+    {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    let n = value.max(0) as u32;
+    if pname != GL_UNPACK_ALIGNMENT && pname != GL_PACK_ALIGNMENT && value != 0 {
+        crate::faked::faked!(
+            "opengl32",
+            "glPixelStorei: unpack swap/row length/skips honoured by glDrawPixels only; texture uploads and glReadPixels ignore them (and the pack ones)"
+        );
+    }
     with(|g| match pname {
         GL_PACK_ALIGNMENT => g.pack_align = v,
         GL_UNPACK_ALIGNMENT => g.unpack_align = v,
+        GL_UNPACK_SWAP_BYTES => g.unpack.swap_bytes = value != 0,
+        GL_UNPACK_ROW_LENGTH => g.unpack.row_length = n,
+        GL_UNPACK_SKIP_ROWS => g.unpack.skip_rows = n,
+        GL_UNPACK_SKIP_PIXELS => g.unpack.skip_pixels = n,
         _ => {}
+    });
+}
+
+/// glDrawPixels' unpack state: the alignment and the rest (`pixel_store`).
+pub fn unpack_store() -> (u32, Unpack) {
+    with(|g| (g.unpack_align, g.unpack))
+}
+
+/// glDrawPixels' drawing (GL 1.1 spec 3.6.4): the width x height RGBA8 image `rgba` (unpack.rs)
+/// at the current raster position, zoomed by glPixelZoom, through the per-fragment operations.
+/// Nothing is drawn while the raster position is invalid (2.12) or outside GL_RENDER mode.
+/// Mesa: main/drawpix.c _mesa_DrawPixels (the raster position rounded to whole pixels, as
+/// SGI's OpenGL), state_tracker/st_cb_drawpixels.c.
+pub fn draw_pixels(width: i32, height: i32, rgba: &[u8]) {
+    with(|g| {
+        g.flush();
+        if !g.raster.valid || width <= 0 || height <= 0 {
+            return;
+        }
+        if !g.legacy.rasterizes() {
+            crate::faked::faked!(
+                "opengl32",
+                "glDrawPixels in GL_FEEDBACK/GL_SELECT mode: no GL_DRAW_PIXEL_TOKEN fed back"
+            );
+            return;
+        }
+        if g.texturing || g.fog.enabled {
+            crate::faked::faked!(
+                "opengl32",
+                "glDrawPixels with texturing or fog on: fragments drawn untextured and unfogged (GL 1.1 3.6.4 textures them with the raster position's coordinates)"
+            );
+        }
+        let [zx, zy] = g.legacy.zoom();
+        let [rx, ry, rz, _] = g.raster.pos;
+        let (x, y) = (rx.round(), ry.round());
+        let rect = [x, y, x + zx * width as f32, y + zy * height as f32];
+        let [n, f] = g.depth_range;
+        let range = [n.min(f) as f32, n.max(f) as f32];
+        let alpha = (if g.alpha_test { g.alpha_func } else { 0 }, g.alpha_ref);
+        // Pixel rectangles are not polygons: never culled or offset (GL 1.1 3.6.4; Mesa
+        // st_cb_drawpixels.c draws with its own rasterizer state). Off around the quad, then
+        // back as the program set them.
+        const POLYGON_CAPS: [u32; 2] = [0x0b44, 0x8037]; // GL_CULL_FACE, GL_POLYGON_OFFSET_FILL
+        let on: Vec<u32> = POLYGON_CAPS
+            .into_iter()
+            .filter(|c| g.shadow.caps.contains(c))
+            .collect();
+        for &c in &on {
+            unsafe { g.r.gl.disable(c) };
+        }
+        g.r.draw_pixels(rgba, width, height, rect, rz, range, alpha);
+        for &c in &on {
+            unsafe { g.r.gl.enable(c) };
+        }
+        let [vx, vy, vw, vh] = g
+            .viewport
+            .unwrap_or([0, 0, g.r.width as i32, g.r.height as i32]);
+        g.r.viewport(vx, vy, vw, vh);
     });
 }
 
@@ -959,8 +1165,49 @@ pub fn alignment(pack: bool) -> u32 {
 /// frames at the new size.
 fn follow_window_size() {
     if let Some((w, h)) = crate::user32::host_window_size() {
-        GL.with_borrow_mut(|g| g.as_mut().map(|g| g.r.resize(w, h)));
+        resize(w, h);
     }
+}
+
+/// Draw at a new window size. The viewport and scissor box are the program's, in its pixels:
+/// a window's resize leaves them as they were (GL sets them to the window's size only when a
+/// context is first made current: Mesa main/context.c _mesa_make_current, FirstTimeCurrent),
+/// so the GLES ones are set again at the new scale (issue 0876: they kept the old one until
+/// the program set them again). The core profile sets its own after each present
+/// (opengl32_core after_present), and the compatibility front isn't drawn by this one.
+// Mesa: mesa/main/context.c _mesa_make_current
+pub fn resize(w: u32, h: u32) {
+    let ours = !crate::gl::active() && !crate::opengl32_core::active();
+    with(|g| {
+        let window = [0, 0, g.r.width as i32, g.r.height as i32];
+        if !g.r.resize(w, h) || !ours {
+            return;
+        }
+        let [x, y, w, h] = *g.viewport.get_or_insert(window);
+        g.r.viewport(x, y, w, h);
+        let [x, y, w, h] = *g.shadow.scissor.get_or_insert(window);
+        g.r.scissor(x, y, w, h);
+    });
+}
+
+/// wglMakeCurrent of the core profile (opengl32_core), which draws through the same GLES
+/// context: what this context has pending is drawn first, in order and with its state. True
+/// if the context came from the front (Renderer::lend).
+pub fn lend_to_core() -> bool {
+    with(|g| {
+        g.flush();
+        g.r.lend()
+    })
+}
+
+/// wglMakeCurrent of a GL 1.x context: if the core profile drew since `lend_to_core`, set the
+/// GLES bindings and the state the front mirrors again (issue 0874).
+pub fn reclaim_from_core() {
+    with(|g| {
+        if g.r.reclaim() {
+            g.apply_gles();
+        }
+    });
 }
 
 // ---- Entry points.
@@ -1435,6 +1682,13 @@ fn set_cap(cap: u32, on: bool) {
             }
             g.r.set_cap(c, on)
         }
+        // Evaluator maps and GL_AUTO_NORMAL: evaluated on the CPU (legacy.rs).
+        c if super::legacy::EVAL_CAPS.iter().any(|r| r.contains(&c)) => {
+            g.shadow.caps.retain(|&x| x != c);
+            if on {
+                g.shadow.caps.push(c);
+            }
+        }
         c if UNDRAWN_CAPS.iter().any(|r| r.contains(&c)) => {
             // Kept for glIsEnabled; drawing ignores it: registered, never silent.
             g.shadow.caps.retain(|&x| x != c);
@@ -1442,7 +1696,7 @@ fn set_cap(cap: u32, on: bool) {
                 g.shadow.caps.push(c);
                 crate::faked::faked!(
                     "opengl32",
-                    "glEnable of a GL 1.x capability the GL 1.x front doesn't draw (lighting, clip planes, texgen, stipple, smoothing, logic op, evaluators, 1D textures): kept for glIsEnabled only"
+                    "glEnable of a GL 1.x capability the GL 1.x front doesn't draw (lighting, clip planes, texgen, stipple, smoothing, logic op, 1D textures): kept for glIsEnabled only"
                 );
             }
         }
@@ -1453,9 +1707,9 @@ fn set_cap(cap: u32, on: bool) {
 
 /// GL 1.1 capabilities (glEnable's table, GL 1.1 spec 6.2) the GL 1.x front keeps but doesn't
 /// draw: point/line/polygon smoothing and stipple, lighting and its lights, color material,
-/// normalize, clip planes, texture generation, logic ops, evaluator maps and auto normals,
-/// 1D textures, point and line polygon offset.
-const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 16] = [
+/// normalize, clip planes, texture generation, logic ops, 1D textures, point and line polygon
+/// offset. (Evaluator maps and auto normals are legacy.rs's EVAL_CAPS.)
+const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 13] = [
     0x0b10..=0x0b10, // GL_POINT_SMOOTH
     0x0b20..=0x0b20, // GL_LINE_SMOOTH
     0x0b24..=0x0b24, // GL_LINE_STIPPLE
@@ -1465,9 +1719,6 @@ const UNDRAWN_CAPS: [std::ops::RangeInclusive<u32>; 16] = [
     0x0ba1..=0x0ba1, // GL_NORMALIZE
     0x0bf1..=0x0bf2, // GL_INDEX_LOGIC_OP, GL_COLOR_LOGIC_OP
     0x0c60..=0x0c63, // GL_TEXTURE_GEN_S..Q
-    0x0d80..=0x0d80, // GL_AUTO_NORMAL
-    0x0d90..=0x0d98, // GL_MAP1_*
-    0x0db0..=0x0db8, // GL_MAP2_*
     0x0de0..=0x0de0, // GL_TEXTURE_1D
     0x2a01..=0x2a02, // GL_POLYGON_OFFSET_POINT, GL_POLYGON_OFFSET_LINE
     0x3000..=0x3005, // GL_CLIP_PLANE0..5
@@ -1525,6 +1776,101 @@ pub fn stencil_mask(mask: u32) {
     });
 }
 
+/// Which of a double-buffered, non-stereo window's colour buffers (front left, back left) an
+/// enum names, as Mesa's draw_buffer_enum_to_bitmask & supported_buffer_bitmask: Err(GL error)
+/// for one naming no colour buffer (GL_INVALID_ENUM) or only buffers the window lacks (the
+/// right ones, GL_AUX0-3, colour attachments: GL_INVALID_OPERATION).
+/// Mesa: main/buffers.c draw_buffer_enum_to_bitmask, read_buffer_enum_to_index,
+/// supported_buffer_bitmask.
+fn window_buffers(b: u32) -> Result<(bool, bool), u32> {
+    const GL_AUX0: u32 = 0x0409;
+    const GL_AUX3: u32 = 0x040c;
+    const GL_COLOR_ATTACHMENT0: u32 = 0x8ce0;
+    const GL_COLOR_ATTACHMENT31: u32 = 0x8cff;
+    Ok(match b {
+        GL_FRONT | GL_FRONT_LEFT => (true, false),
+        GL_BACK | GL_BACK_LEFT => (false, true),
+        GL_LEFT | GL_FRONT_AND_BACK => (true, true),
+        GL_RIGHT | GL_FRONT_RIGHT | GL_BACK_RIGHT => return Err(list::GL_INVALID_OPERATION),
+        GL_AUX0..=GL_AUX3 | GL_COLOR_ATTACHMENT0..=GL_COLOR_ATTACHMENT31 => {
+            return Err(list::GL_INVALID_OPERATION);
+        }
+        _ => return Err(list::GL_INVALID_ENUM),
+    })
+}
+
+/// The buffer draws go to for a glDrawBuffer enum already checked by `window_buffers`.
+fn draw_target(b: u32) -> ColorBuffer {
+    match window_buffers(b) {
+        Ok((true, false)) => ColorBuffer::Front,
+        Ok((_, true)) => ColorBuffer::Back,
+        _ => ColorBuffer::None,
+    }
+}
+
+/// The buffer reads come from for a glReadBuffer enum: the front for GL_LEFT and
+/// GL_FRONT_AND_BACK too (Mesa read_buffer_enum_to_index: BUFFER_FRONT_LEFT).
+fn read_target(b: u32) -> ColorBuffer {
+    match window_buffers(b) {
+        Ok((true, _)) => ColorBuffer::Front,
+        Ok((false, true)) => ColorBuffer::Back,
+        _ => ColorBuffer::None,
+    }
+}
+
+/// glDrawBuffer (GL 1.1 spec 4.2.1): GL_NONE, or the window's front and/or back buffer.
+/// Mesa: main/buffers.c draw_buffer (the errors: `window_buffers`).
+pub fn draw_buffer(b: u32) {
+    if b != 0 {
+        match window_buffers(b) {
+            Err(e) => return list::error(e),
+            Ok((true, true)) => {
+                // Known gap: Mesa writes both buffers; one draw here goes to one framebuffer.
+                crate::faked::faked!(
+                    "opengl32",
+                    "glDrawBuffer(GL_FRONT_AND_BACK/GL_LEFT) on the GL 1.x front draws into the back buffer only"
+                );
+            }
+            Ok((true, false)) => {
+                // Known gap: the window shows the front buffer as of the last SwapBuffers.
+                crate::faked::faked!(
+                    "opengl32",
+                    "glDrawBuffer(GL_FRONT) on the GL 1.x front: front-buffer drawing reaches the screen only at the next SwapBuffers"
+                );
+            }
+            Ok(_) => {}
+        }
+    }
+    change(|g| {
+        g.shadow.draw_buffer = b;
+        let read = read_target(g.shadow.read_buffer);
+        g.r.set_buffers(draw_target(b), read);
+    });
+}
+
+/// glReadBuffer (GL 1.1 spec 4.3.2): the buffer glReadPixels and glCopyTexImage read. GL_NONE
+/// is accepted (GL 3.0+, Mesa); reads then fail (`read_none`).
+/// Mesa: main/buffers.c read_buffer (the errors: `window_buffers`).
+pub fn read_buffer(b: u32) {
+    if b != 0 {
+        if let Err(e) = window_buffers(b) {
+            return list::error(e);
+        }
+    }
+    change(|g| {
+        g.shadow.read_buffer = b;
+        let draw = draw_target(g.shadow.draw_buffer);
+        g.r.set_buffers(draw, read_target(b));
+    });
+}
+
+/// Whether the read buffer is GL_NONE: glReadPixels of a colour format and glCopyTexImage2D
+/// are then GL_INVALID_OPERATION (Mesa: main/readpix.c "no readbuffer", main/teximage.c
+/// copytexture_error_check "missing readbuffer", _mesa_source_buffer_exists).
+fn read_none() -> bool {
+    with(|g| g.shadow.read_buffer == 0)
+}
+
 /// glClearStencil (GL 1.5 4.2.3).
 pub fn clear_stencil(s: i32) {
     change(|g| {
@@ -1576,7 +1922,7 @@ pub fn get_is_normalized(pname: u32) -> bool {
     // GL_COLOR_CLEAR_VALUE, GL_DEPTH_CLEAR_VALUE, GL_ALPHA_TEST_REF (Mesa: TYPE_FLOATN)
     matches!(
         pname,
-        0x0b00 | 0x0b02 | 0x0b04 | 0x0b70 | 0x0c22 | 0x0b73 | 0x0bc2
+        0x0b00 | 0x0b02 | 0x0b04 | 0x0b70 | 0x0c22 | 0x0b73 | 0x0bc2 | 0x0b80 | 0x0b66
     )
 }
 
@@ -1678,6 +2024,8 @@ const MAX_ATTRIB_STACK_DEPTH: usize = 16;
 /// attribute column of tables 6.5-6.27).
 #[derive(Clone)]
 struct Saved {
+    /// legacy.rs's state, its groups put back by Legacy::restore_groups.
+    legacy: Box<super::legacy::Legacy>,
     fog: Fog,
     texturing: bool,
     bound: u32,
@@ -1705,6 +2053,7 @@ mod bits {
     pub const CURRENT: u32 = 0x1;
     pub const LINE: u32 = 0x4;
     pub const POLYGON: u32 = 0x8;
+    pub const PIXEL_MODE: u32 = 0x20;
     pub const LIGHTING: u32 = 0x40;
     pub const FOG: u32 = 0x80;
     pub const DEPTH_BUFFER: u32 = 0x100;
@@ -1739,6 +2088,7 @@ fn cap_group(cap: u32) -> u32 {
 impl Gl {
     fn save(&self) -> Saved {
         Saved {
+            legacy: self.legacy.clone(),
             fog: self.fog,
             texturing: self.texturing,
             bound: self.bound,
@@ -1768,6 +2118,7 @@ impl Gl {
         use bits::*;
         let all = mask == !0;
         let on = |b: u32| all || mask & b != 0;
+        self.legacy.restore_groups(mask, &s.legacy);
         let d = &mut self.shadow;
         if on(CURRENT) {
             (self.color, self.tc, self.normal, self.index, self.edge) =
@@ -1822,6 +2173,10 @@ impl Gl {
             (self.alpha_func, self.alpha_ref) = (s.alpha_func, s.alpha_ref);
             (d.blend, d.color_mask, d.clear_color) =
                 (s.shadow.blend, s.shadow.color_mask, s.shadow.clear_color);
+            d.draw_buffer = s.shadow.draw_buffer;
+        }
+        if on(PIXEL_MODE) {
+            d.read_buffer = s.shadow.read_buffer;
         }
         if on(HINT) {
             d.hints = s.shadow.hints.clone();
@@ -1868,6 +2223,8 @@ impl Gl {
             .scissor
             .unwrap_or([0, 0, self.r.width as i32, self.r.height as i32]);
         self.r.scissor(x, y, w, h);
+        self.r
+            .set_buffers(draw_target(s.draw_buffer), read_target(s.read_buffer));
         let gl = &self.r.gl;
         let m = s.color_mask;
         unsafe {
@@ -1926,16 +2283,16 @@ pub fn push_client_attrib(mask: u32) {
         }
         let arrays = [g.vertex_array, g.color_array, g.uv_array];
         g.client_attribs
-            .push((mask, arrays, [g.pack_align, g.unpack_align]));
+            .push((mask, arrays, [g.pack_align, g.unpack_align], g.unpack));
     });
 }
 
 /// glPopClientAttrib: an empty stack is GL_STACK_UNDERFLOW.
 pub fn pop_client_attrib() {
     change(|g| match g.client_attribs.pop() {
-        Some((mask, [v, c, t], [pack, unpack])) => {
+        Some((mask, [v, c, t], [pack, unpack], store)) => {
             if mask & 0x1 != 0 {
-                (g.pack_align, g.unpack_align) = (pack, unpack);
+                (g.pack_align, g.unpack_align, g.unpack) = (pack, unpack, store);
             }
             if mask & 0x2 != 0 {
                 (g.vertex_array, g.color_array, g.uv_array) = (v, c, t);
@@ -1991,6 +2348,9 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
     if let Some(v) = super::lighting::query(pname) {
         return Some(v);
     }
+    if let Some(v) = super::legacy::legacy_query(pname) {
+        return Some(v);
+    }
     let b = |x: bool| if x { 1. } else { 0. };
     let f = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
     GL.with_borrow_mut(|g| {
@@ -2020,14 +2380,21 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
                 v.iter().map(|&x| x as f64).collect()
             }
             0x0b70 => g.depth_range.to_vec(),
-            0x0be1 => vec![s.blend.0 as f64],    // GL_BLEND_SRC
-            0x0be0 => vec![s.blend.1 as f64],    // GL_BLEND_DST
-            0x0b74 => vec![s.depth_func as f64], // GL_DEPTH_FUNC
-            0x0b45 => vec![s.cull_mode as f64],  // GL_CULL_FACE_MODE
-            0x8038 => vec![s.offset.0 as f64],   // GL_POLYGON_OFFSET_FACTOR
-            0x2a00 => vec![s.offset.1 as f64],   // GL_POLYGON_OFFSET_UNITS
-            0x0c22 => f(&s.clear_color),         // GL_COLOR_CLEAR_VALUE
-            0x0b73 => vec![s.clear_depth],       // GL_DEPTH_CLEAR_VALUE
+            0x0be1 => vec![s.blend.0 as f64],     // GL_BLEND_SRC
+            0x0be0 => vec![s.blend.1 as f64],     // GL_BLEND_DST
+            0x0b74 => vec![s.depth_func as f64],  // GL_DEPTH_FUNC
+            0x0b45 => vec![s.cull_mode as f64],   // GL_CULL_FACE_MODE
+            0x8038 => vec![s.offset.0 as f64],    // GL_POLYGON_OFFSET_FACTOR
+            0x2a00 => vec![s.offset.1 as f64],    // GL_POLYGON_OFFSET_UNITS
+            0x0c22 => f(&s.clear_color),          // GL_COLOR_CLEAR_VALUE
+            0x0c01 => vec![s.draw_buffer as f64], // GL_DRAW_BUFFER
+            0x0c02 => vec![s.read_buffer as f64], // GL_READ_BUFFER
+            // The unpack state (table 6.20; the alignments are answered in mod.rs).
+            0x0cf0 => vec![b(g.unpack.swap_bytes)], // GL_UNPACK_SWAP_BYTES
+            0x0cf2 => vec![f64::from(g.unpack.row_length)], // GL_UNPACK_ROW_LENGTH
+            0x0cf3 => vec![f64::from(g.unpack.skip_rows)], // GL_UNPACK_SKIP_ROWS
+            0x0cf4 => vec![f64::from(g.unpack.skip_pixels)], // GL_UNPACK_SKIP_PIXELS
+            0x0b73 => vec![s.clear_depth],          // GL_DEPTH_CLEAR_VALUE
             0x0c10 => {
                 // GL_SCISSOR_BOX, initially the window (4.1.2)
                 let v = s
@@ -2067,6 +2434,13 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
             0x0b91 => vec![s.clear_stencil as f64],         // GL_STENCIL_CLEAR_VALUE
             0x0b46 => vec![s.front_face as f64],            // GL_FRONT_FACE
             0x0b21 => vec![s.line_width as f64],            // GL_LINE_WIDTH
+            // Fog (table 6.8): GL_FOG_INDEX (color index mode only) is 0.
+            0x0b61 => vec![0.],
+            0x0b62 => vec![g.fog.density as f64], // GL_FOG_DENSITY
+            0x0b63 => vec![g.fog.start as f64],   // GL_FOG_START
+            0x0b64 => vec![g.fog.end as f64],     // GL_FOG_END
+            0x0b65 => vec![g.fog.mode as f64],    // GL_FOG_MODE
+            0x0b66 => f(&g.fog.color),            // GL_FOG_COLOR
             // GL_PERSPECTIVE_CORRECTION_HINT .. GL_FOG_HINT
             t @ 0x0c50..=0x0c54 => {
                 let mode = s
@@ -2144,6 +2518,62 @@ pub fn apply_snapshot(mask: u32, s: Snapshot) {
 /// The current context's lighting state (lighting.rs).
 pub fn lighting<R: Default>(f: impl FnOnce(&mut super::lighting::Lighting) -> R) -> R {
     with(|g| f(&mut g.shadow.lighting))
+}
+
+/// Draw what's batched (glRenderMode, legacy.rs: before the mode changes).
+pub fn flush_batch() {
+    change(|g| g.flush());
+}
+
+/// The current context's legacy.rs state.
+pub fn legacy<R: Default>(f: impl FnOnce(&mut super::legacy::Legacy) -> R) -> R {
+    with(|g| f(&mut g.legacy))
+}
+
+/// glPixelStorei's GL_UNPACK_ALIGNMENT and GL_PACK_ALIGNMENT.
+pub fn aligns() -> (u32, u32) {
+    with(|g| (g.unpack_align, g.pack_align))
+}
+
+/// An evaluator's glBegin and glEnd (glEvalMesh, legacy.rs): as glBegin/glEnd, never compiled
+/// into a list (the glEvalMesh is). False when a glBegin is already open.
+pub fn eval_begin(mode: u32) -> bool {
+    if !list::begin(true) {
+        return false;
+    }
+    with(|g| g.immediate = Some((mode, Vec::new())));
+    true
+}
+
+pub fn eval_end() {
+    if list::begin(false) {
+        with(|g| {
+            if let Some((mode, vs)) = g.immediate.take() {
+                g.add(mode, &vs);
+            }
+        });
+    }
+}
+
+/// A vertex an evaluator made (glEvalCoord, GL 1.1 spec 5.1): the attributes it evaluated
+/// stand in for the current ones for this vertex only; the current ones keep their values
+/// (Mesa: vbo/vbo_exec_eval.c vbo_exec_EvalCoord1f restores them). Never compiled into a list.
+pub fn eval_vertex(
+    pos: [f32; 4],
+    color: Option<[f32; 4]>,
+    tc: Option<[f32; 4]>,
+    normal: Option<[f32; 3]>,
+    index: Option<f32>,
+) {
+    with(|g| {
+        let saved = (g.color, g.tc, g.normal, g.index);
+        g.color = color.unwrap_or(g.color);
+        g.tc = tc.unwrap_or(g.tc);
+        g.normal = normal.unwrap_or(g.normal);
+        g.index = index.unwrap_or(g.index);
+        g.vertex(pos[0], pos[1], pos[2], pos[3]);
+        (g.color, g.tc, g.normal, g.index) = saved;
+    })
 }
 
 /// The current modelview matrix (column-major).
@@ -2278,6 +2708,12 @@ fn upload(
     ty: u32,
     pixels: u32,
 ) {
+    if format == super::unpack::COLOR_INDEX {
+        return upload_index(ctx, level, offset, w, h, ty, pixels);
+    }
+    if converted_type(format, ty) {
+        return upload_converted(ctx, level, offset, w, h, format, ty, pixels);
+    }
     let Some(bpp) = format_bytes(format, ty) else {
         log::warn!("OpenGL: texture format {format:#x}/{ty:#x} not supported");
         return;
@@ -2307,6 +2743,145 @@ fn upload(
         return;
     }
     upload_bytes(level, offset, w, h, format, align, data);
+}
+
+/// A GL_COLOR_INDEX image of a type `upload_index` takes.
+fn index_type(format: u32, ty: u32) -> bool {
+    use super::unpack;
+    format == unpack::COLOR_INDEX
+        && ty != unpack::HALF_FLOAT
+        && unpack::check(unpack::COLOR_INDEX, ty).is_none()
+}
+
+/// glTexImage2D/glTexSubImage2D of a GL_COLOR_INDEX image (GL 1.1 spec 3.8.1: unpacked as
+/// glDrawPixels' colour indices, 3.6.3, then converted to RGBA by the index maps). The indices
+/// are unpacked when a list compiles the command and converted when it runs, with the pixel
+/// transfer state of that time (5.4; Mesa main/dlist.c save_TexImage2D keeps the unpacked
+/// image, and main/teximage.c converts it at execution).
+fn upload_index(
+    ctx: &Context,
+    level: i32,
+    offset: Option<(i32, i32)>,
+    w: i32,
+    h: i32,
+    ty: u32,
+    pixels: u32,
+) {
+    use super::unpack;
+    const RGBA: u32 = 0x1908;
+    // GL_BITMAP, or an integer or float type (GL_INVALID_ENUM otherwise, as Mesa's
+    // _mesa_error_check_format_and_type for GL_COLOR_INDEX).
+    if !index_type(unpack::COLOR_INDEX, ty) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    let (Ok(uw), Ok(uh)) = (u32::try_from(w), u32::try_from(h)) else {
+        return list::error(list::GL_INVALID_VALUE);
+    };
+    let (align, store) = unpack_store();
+    let indexes = match pixels {
+        0 => None,
+        p => {
+            let Some(len) = unpack::index_bytes(uw, uh, ty, align, &store) else {
+                return list::error(list::GL_INVALID_VALUE);
+            };
+            let Some(b) = crate::guest::bytes(&ctx.memory, p, len) else {
+                return crate::guest::bad_pointer("glTexImage2D", p);
+            };
+            let Some(v) = unpack::indexes(b, uw, uh, ty, align, &store) else {
+                return list::error(list::GL_INVALID_VALUE);
+            };
+            Some(std::rc::Rc::<[u32]>::from(v))
+        }
+    };
+    let run = move || {
+        let rgba = indexes.as_deref().map(super::legacy::index_rgba);
+        // The RGBA rows are packed: alignment 1.
+        upload_bytes(level, offset, w, h, RGBA, 1, rgba.as_deref());
+    };
+    if list::compiling() {
+        let saved = run.clone();
+        if !list::save(move |_| saved()) {
+            run();
+        }
+        return;
+    }
+    run();
+}
+
+/// A GL_RGBA, GL_RGB, GL_ALPHA, GL_LUMINANCE or GL_LUMINANCE_ALPHA image of a type other than
+/// GL_UNSIGNED_BYTE that `upload_converted` takes: a plain or packed type valid for the format.
+fn converted_type(format: u32, ty: u32) -> bool {
+    use super::unpack;
+    ty != GL_UNSIGNED_BYTE
+        && format_bytes(format, GL_UNSIGNED_BYTE).is_some()
+        && unpack::check(format, ty).is_none()
+        && unpack::supported(format, ty)
+}
+
+/// The components of an unpacked RGBA8 pixel that a `format` texel keeps, in order.
+fn texel_components(format: u32) -> &'static [usize] {
+    match format {
+        0x1907 => &[0, 1, 2], // GL_RGB
+        0x1906 => &[3],       // GL_ALPHA
+        0x1909 => &[0],       // GL_LUMINANCE (unpack puts L in R, G and B)
+        0x190a => &[0, 3],    // GL_LUMINANCE_ALPHA
+        _ => &[0, 1, 2, 3],   // GL_RGBA
+    }
+}
+
+/// glTexImage2D/glTexSubImage2D of a colour image of another type than GL_UNSIGNED_BYTE
+/// (GL_FLOAT, the other integer types, the packed types): the pixels are unpacked as
+/// glDrawPixels' (GL 1.1 spec 3.6.3, with the unpack state), converted to 8-bit components
+/// clamped to [0, 1] (3.8.1: the texture's components are fixed point) and uploaded as the
+/// same format of GL_UNSIGNED_BYTE. A compiled command keeps the converted image (5.4).
+/// Mesa: main/texstore.c texstore_rgba (_mesa_format_convert of the source to the texture's
+/// format). Mesa also applies the pixel transfer scale, bias and maps there
+/// (_mesa_apply_rgba_transfer_ops); here they are not, the gap legacy.rs registers for
+/// glPixelTransfer ("scale, bias and maps kept for glGet, not applied").
+fn upload_converted(
+    ctx: &Context,
+    level: i32,
+    offset: Option<(i32, i32)>,
+    w: i32,
+    h: i32,
+    format: u32,
+    ty: u32,
+    pixels: u32,
+) {
+    use super::unpack;
+    let (Ok(uw), Ok(uh)) = (u32::try_from(w), u32::try_from(h)) else {
+        return list::error(list::GL_INVALID_VALUE);
+    };
+    let (align, store) = unpack_store();
+    let data: Option<std::rc::Rc<[u8]>> = match pixels {
+        0 => None,
+        p => {
+            let Some((_, _, total)) = unpack::layout(uw, uh, format, ty, align, &store) else {
+                return list::error(list::GL_INVALID_VALUE);
+            };
+            let Some(b) = crate::guest::bytes(&ctx.memory, p, total) else {
+                return crate::guest::bad_pointer("glTexImage2D", p);
+            };
+            let Some(rgba) = unpack::unpack(b, uw, uh, format, ty, align, &store) else {
+                return list::error(list::GL_INVALID_VALUE);
+            };
+            let keep = texel_components(format);
+            let mut texels = Vec::with_capacity(rgba.len());
+            for px in rgba.chunks(4) {
+                texels.extend(keep.iter().filter_map(|&c| px.get(c)));
+            }
+            Some(texels.into())
+        }
+    };
+    // The converted rows are packed: alignment 1.
+    if list::compiling() {
+        let saved = data.clone();
+        if !list::save(move |_| upload_bytes(level, offset, w, h, format, 1, saved.as_deref())) {
+            upload_bytes(level, offset, w, h, format, 1, data.as_deref());
+        }
+        return;
+    }
+    upload_bytes(level, offset, w, h, format, 1, data.as_deref());
 }
 
 /// glTexImage2D's and glTexSubImage2D's upload of `data`, outside glBegin/glEnd.
@@ -2420,7 +2995,7 @@ pub fn glTexImage2D(
         with(|g| g.proxy.insert(level, l));
         return;
     }
-    if format_bytes(format, ty).is_some() {
+    if format_bytes(format, ty).is_some() || index_type(format, ty) || converted_type(format, ty) {
         define_level(
             level,
             Level {
@@ -2440,7 +3015,8 @@ const GL_PROXY_TEXTURE_2D: u32 = 0x8064;
 const GL_PROXY_TEXTURE_1D: u32 = 0x8063;
 const GL_TEXTURE_1D: u32 = 0x0de0;
 /// glGetIntegerv(GL_MAX_TEXTURE_SIZE) (mod.rs), and its number of mipmap levels.
-const MAX_TEXTURE_SIZE: i32 = 2048;
+pub(super) const MAX_TEXTURE_SIZE: i32 = 2048;
+const GL_RGBA: u32 = 0x1908;
 const MAX_LEVELS: i32 = 12;
 
 /// A texture image as glTexImage2D specified it (GL 1.1 spec 3.8.1, table 6.15): width and
@@ -2640,6 +3216,152 @@ pub fn glTexSubImage2D(
     }
 
     upload(ctx, level, Some((x, y)), w, h, format, ty, pixels);
+}
+
+/// glCopyTexImage2D on the GL 1.x front (GL 1.1 spec 3.8.2): the framebuffer's rectangle at
+/// (x, y) becomes the bound texture's image at `level`, as glTexImage2D would define it. A
+/// target other than GL_TEXTURE_2D is GL_INVALID_ENUM; a bad level, internal format, border or
+/// size GL_INVALID_VALUE (Mesa: main/teximage.c copytexture_error_check). Compiled into lists.
+pub(super) fn copy_tex_image_2d(
+    target: u32,
+    level: i32,
+    internal: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    border: i32,
+) {
+    if list::save(move |_| copy_tex_image_2d(target, level, internal, x, y, w, h, border)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    if target != GL_TEXTURE_2D {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    let size_ok = |n: i32| (0..=MAX_TEXTURE_SIZE.saturating_add(2)).contains(&n);
+    if !(0..MAX_LEVELS).contains(&level) || !(0..=1).contains(&border) {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    // GL 1.1 spec 3.8.2: "internalformat may not be specified as 1, 2, 3, or 4" (unlike
+    // glTexImage2D). Mesa: main/teximage.c copytexture_error_check, after level and border.
+    if (1..=4).contains(&internal) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    let Some(base) = Base::of(internal) else {
+        return list::error(list::GL_INVALID_VALUE);
+    };
+    if !size_ok(w) || !size_ok(h) {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    if read_none() {
+        return list::error(list::GL_INVALID_OPERATION);
+    }
+    let rgba = read_framebuffer(x, y, w, h);
+    define_level(
+        level,
+        Level {
+            w,
+            h,
+            border,
+            internal,
+            base,
+        },
+    );
+    upload_bytes(level, None, w, h, GL_RGBA, 1, Some(&rgba));
+}
+
+/// glCopyTexSubImage2D on the GL 1.x front (GL 1.1 spec 3.8.2): the framebuffer's rectangle at
+/// (x, y) replaces the texels at (xoffset, yoffset) of the bound texture's image at `level`.
+/// A target other than GL_TEXTURE_2D is GL_INVALID_ENUM; an image never defined
+/// GL_INVALID_OPERATION; a negative size or a rectangle outside the image GL_INVALID_VALUE
+/// (Mesa: main/teximage.c copytexsubimage_error_check). Compiled into lists.
+pub(super) fn copy_tex_sub_image_2d(
+    target: u32,
+    level: i32,
+    xoff: i32,
+    yoff: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    if list::save(move |_| copy_tex_sub_image_2d(target, level, xoff, yoff, x, y, w, h)) {
+        return;
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
+    if target != GL_TEXTURE_2D {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    if !(0..MAX_LEVELS).contains(&level) {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    let Some(l) = with(|g| g.levels.get(&(g.bound, level)).copied()) else {
+        return list::error(list::GL_INVALID_OPERATION);
+    };
+    // Offsets count from the border's corner (3.8.2: -b <= xoffset, xoffset + w <= w_t - b).
+    let fits = |off: i32, n: i32, size: i32| {
+        n >= 0
+            && off >= l.border.wrapping_neg()
+            && off.saturating_add(n) <= size.saturating_sub(l.border)
+    };
+    if !fits(xoff, w, l.w) || !fits(yoff, h, l.h) {
+        return list::error(list::GL_INVALID_VALUE);
+    }
+    if read_none() {
+        return list::error(list::GL_INVALID_OPERATION);
+    }
+    if w == 0 || h == 0 {
+        return;
+    }
+    let rgba = read_framebuffer(x, y, w, h);
+    let at = (xoff.saturating_add(l.border), yoff.saturating_add(l.border));
+    upload_bytes(level, Some(at), w, h, GL_RGBA, 1, Some(&rgba));
+}
+
+/// The framebuffer's w x h rectangle at (x, y) as RGBA8 rows, bottom row first (GL's order, and
+/// a texture's): the pixels outside the framebuffer, undefined in GL (3.8.2), are zero. The
+/// sizes are at most MAX_TEXTURE_SIZE + 2 (checked by the callers).
+fn read_framebuffer(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+    let (uw, uh) = (w.max(0) as usize, h.max(0) as usize);
+    let mut rgba = vec![0u8; uw.saturating_mul(uh).saturating_mul(4)];
+    with(|g| {
+        g.flush();
+        let fb = (i64::from(g.r.width), i64::from(g.r.height));
+        let Some(c) = super::pack::clip(x.into(), y.into(), w.into(), h.into(), fb) else {
+            return;
+        };
+        let (Ok(cx), Ok(cy), Ok(cw), Ok(ch)) = (
+            i32::try_from(c.x),
+            i32::try_from(c.y),
+            i32::try_from(c.w),
+            i32::try_from(c.h),
+        ) else {
+            return;
+        };
+        let row = c.w.saturating_mul(4).max(1);
+        let mut part = vec![0u8; row.saturating_mul(c.h)];
+        g.r.read_rect(cx, cy, cw, ch, &mut part);
+        for r in 0..c.h {
+            let lo = r.saturating_mul(row);
+            let Some(src) = part.get(lo..lo.saturating_add(row)) else {
+                break;
+            };
+            let at =
+                c.dy.saturating_add(r)
+                    .saturating_mul(uw)
+                    .saturating_add(c.dx)
+                    .saturating_mul(4);
+            if let Some(dst) = rgba.get_mut(at..) {
+                dst.iter_mut().zip(src).for_each(|(d, &s)| *d = s);
+            }
+        }
+    });
+    rgba
 }
 
 // Mesa: mesa/main/texparam.c _mesa_TexParameteri
@@ -3060,6 +3782,11 @@ pub fn glCullFace(_ctx: &mut Context, mode: u32) {
     if !list::outside_begin_end() {
         return;
     }
+    // GL_FRONT, GL_BACK or GL_FRONT_AND_BACK, else GL_INVALID_ENUM (Mesa: main/polygon.c
+    // _mesa_CullFace).
+    if !matches!(mode, 0x0404 | 0x0405 | 0x0408) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
     change(|g| unsafe {
         g.shadow.cull_mode = mode;
         g.r.gl.cull_face(mode)
@@ -3132,7 +3859,12 @@ pub fn glClear(_ctx: &mut Context, mask: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    change(|g| unsafe { g.r.gl.clear(mask) });
+    // Only GL_RENDER clears (Mesa: main/clear.c _mesa_Clear, RenderMode != GL_RENDER returns).
+    change(|g| {
+        if g.legacy.rasterizes() {
+            unsafe { g.r.gl.clear(mask) }
+        }
+    });
 }
 
 #[cfg(test)]

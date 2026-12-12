@@ -1,0 +1,19 @@
+# wine: wine-12.0-rc1
+# msvcr71: build_module Loaded L"Z:\\home\\mattmacy\\.cache\\dxw-wine-probe-native\\msvcrt_stdio_ms.msvcr71\\msvcr71.dll" at 7C340000: native (Microsoft 7.10.3052.4, sha256 8094af5ee310714caebccaeee7769ffb08048503ba478b879edfef5f1a24fefe)
+iob[3] file=0 flag=0
+iob[11] file=0 flag=0
+iob[19] file=0 flag=0
+fgetc(w stream)=-1 ferror=20 flag=22
+fgetc(w stream) again=-1 ferror=20 flag=22
+_open(RDONLY|TRUNC)>2=1 errno=0
+ms_t.txt after _open(RDONLY|TRUNC) size=0
+_open(RDONLY|TRUNC|CREAT)>2=1 errno=0
+_findfirst ok=1
+_findclose=0 errno=0
+_findclose(closed)=0 errno=0
+_findclose(-1)=-1 errno=22
+fsetpos(-5)=-1 errno=22
+fsetpos(3)=0 errno=0 tell=3
+_chsize(99) errno 0=-1 errno=9
+_chsize(99) errno preset=-1 errno=9
+done
