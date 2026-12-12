@@ -1,4 +1,4 @@
-//! The world transform (mapping.rs): checks ported from Wine's dlls/gdi32/tests/mapping.c
+//! The world transform (mapping.rs): checks from Wine's dlls/gdi32/tests/mapping.c
 //! test_world_transform (its GM_ADVANCED half: lines 135-271) and test_modify_world_transform
 //! (lines 386-430), expected values from those checks (in terms of GetDeviceCaps as there), plus
 //! CreateICA (dlls/gdi32/dc.c: CreateDCA).
