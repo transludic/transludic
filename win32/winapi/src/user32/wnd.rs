@@ -749,7 +749,7 @@ pub fn DestroyWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     if let Some(m) = menu {
         super::DestroyMenu(ctx, m);
     }
-    super::menu::set_host_menu(hwnd, 0);
+    super::menu::window_destroyed(ctx, hwnd);
     let mut ws = state().windows.borrow_mut();
     ws.windows.remove(&hwnd);
     ws.client.remove(&hwnd);

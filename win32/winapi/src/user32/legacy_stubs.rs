@@ -20,11 +20,6 @@ pub fn GetDCEx(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("user32!GetDCEx", 0x0u32, a0, a1, a2)
 }
 
-#[win32_derive::dllexport]
-pub fn GetSystemMenu(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {
-    crate::unimplemented_call!("user32!GetSystemMenu", 0x0u32, a0, a1)
-}
-
 // Wine: dlls/win32u/window.c NtUserSetWindowPlacement (not implemented here: unimplemented_call reports it)
 #[win32_derive::dllexport]
 pub fn SetWindowPlacement(_ctx: &mut Context, a0: u32, a1: u32) -> u32 {

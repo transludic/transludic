@@ -66,6 +66,8 @@ struct Item {
 #[derive(Default)]
 struct Menu {
     popup: bool,
+    /// MF_SYSMENU: a window's system menu or its popup (GetSystemMenu).
+    sys: bool,
     items: Vec<Item>,
     /// MENUINFO's dwStyle, cyMax, hbrBack, dwContextHelpID and dwMenuData (Get/SetMenuInfo).
     style: u32,
@@ -662,8 +664,10 @@ fn modify_menu(
         popup_id_is_menu(uFlags, uIDNewItem),
     );
     with_menus(|m| {
+        // No such item: FALSE, but SC_TASKLIST by command "exists" (Word 95's workaround in
+        // NtUserThunkedMenuItemInfo).
         let Some(at) = find_item(m, hMenu, uPosition, uFlags, 0) else {
-            return false;
+            return uPosition == SC_TASKLIST && uFlags & MF_BYPOSITION == 0;
         };
         set_item_info(m, at, &mii, text)
     })
@@ -1516,6 +1520,176 @@ pub(crate) fn set_host_menu(hwnd: u32, menu: u32) {
         m.remove(&hwnd);
     } else {
         m.insert(hwnd, menu);
+    }
+}
+
+const SC_SIZE: u32 = 0xf000;
+const SC_MOVE: u32 = 0xf010;
+const SC_MINIMIZE: u32 = 0xf020;
+const SC_MAXIMIZE: u32 = 0xf030;
+const SC_CLOSE: u32 = 0xf060;
+const SC_RESTORE: u32 = 0xf120;
+const HBMMENU_POPUP_CLOSE: u32 = 8;
+const HBMMENU_POPUP_RESTORE: u32 = 9;
+const HBMMENU_POPUP_MAXIMIZE: u32 = 10;
+const HBMMENU_POPUP_MINIMIZE: u32 = 11;
+const MNS_CHECKORBMP: u32 = 0x0400_0000;
+
+/// Each window's system menu (Wine's WND hSysMenu): the MF_SYSMENU menu whose one item is the
+/// popup GetSystemMenu returns.
+static SYS_MENUS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+
+fn sys_menus() -> std::sync::MutexGuard<'static, BTreeMap<u32, u32>> {
+    SYS_MENUS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// provenance: wine-data dlls/user32/user32.rc SYSMENU/SYSMENUMDI (fact: Windows' system menu
+// items and command ids), wine-informed dlls/win32u/menu.c copy_sys_popup (LGPL-2.1-or-later)
+/// win32u/menu.c copy_sys_popup: the default system popup (Windows' items: Restore, Move, Size,
+/// Minimize, Maximize, a separator, Close, whose accelerator is Ctrl+F4 for an MDI child),
+/// MF_SYSMENU, style MNS_CHECKORBMP, the HBMMENU_POPUP_* bitmaps on Close, Restore, Maximize
+/// and Minimize, Close the default item.
+fn copy_sys_popup(mdi: bool) -> u32 {
+    let popup = create_menu(true);
+    let close = if mdi {
+        "&Close\tCtrl+F4"
+    } else {
+        "&Close\tAlt+F4"
+    };
+    let items: [(u32, Option<&str>); 7] = [
+        (SC_RESTORE, Some("&Restore")),
+        (SC_MOVE, Some("&Move")),
+        (SC_SIZE, Some("&Size")),
+        (SC_MINIMIZE, Some("Mi&nimize")),
+        (SC_MAXIMIZE, Some("Ma&ximize")),
+        (0, None),
+        (SC_CLOSE, Some(close)),
+    ];
+    for (id, text) in items {
+        let flags = if text.is_none() { MF_SEPARATOR } else { 0 };
+        let text = text.map(|t| t.encode_utf16().collect());
+        let (mii, text) = mnu2mnuii(flags, id, 0, text, false);
+        insert(popup, u32::MAX, MF_BYPOSITION, &mii, text);
+    }
+    with_menus(|m| {
+        if let Some(menu) = m.menus.get_mut(&popup) {
+            menu.sys = true;
+            menu.style = MNS_CHECKORBMP;
+            for item in &mut menu.items {
+                item.bmp_item = match item.id {
+                    SC_CLOSE => HBMMENU_POPUP_CLOSE,
+                    SC_RESTORE => HBMMENU_POPUP_RESTORE,
+                    SC_MAXIMIZE => HBMMENU_POPUP_MAXIMIZE,
+                    SC_MINIMIZE => HBMMENU_POPUP_MINIMIZE,
+                    _ => item.bmp_item,
+                };
+                if item.id == SC_CLOSE {
+                    item.f_state |= MFS_DEFAULT;
+                }
+            }
+        }
+    });
+    popup
+}
+
+// provenance: wine-informed dlls/win32u/menu.c get_sys_menu (LGPL-2.1-or-later)
+/// win32u/menu.c get_sys_menu: an MF_SYSMENU menu holding the system popup (`popup`, else a
+/// fresh copy_sys_popup) as its one MF_SYSMENU | MF_POPUP item; a CS_NOCLOSE class loses
+/// Close.
+fn get_sys_menu(ctx: &mut Context, hwnd: HWND, popup: u32) -> u32 {
+    const GWL_EXSTYLE: i32 = -20;
+    const GCL_STYLE: i32 = -26;
+    const WS_EX_MDICHILD: u32 = 0x40;
+    const CS_NOCLOSE: u32 = 0x200;
+    let outer = create_menu(false);
+    let popup = if popup != 0 {
+        popup
+    } else {
+        copy_sys_popup(super::GetWindowLongA(ctx, hwnd, GWL_EXSTYLE) & WS_EX_MDICHILD != 0)
+    };
+    if super::GetClassLongA(ctx, hwnd, GCL_STYLE) & CS_NOCLOSE != 0 {
+        super::DeleteMenu(ctx, popup, SC_CLOSE, 0);
+    }
+    let mii = Mii {
+        mask: MIIM_STATE | MIIM_ID | MIIM_FTYPE | MIIM_SUBMENU,
+        f_type: MF_SYSMENU | MF_POPUP,
+        id: popup,
+        submenu: popup,
+        ..Mii::default()
+    };
+    insert(
+        outer,
+        u32::MAX,
+        MF_SYSMENU | MF_POPUP | MF_BYPOSITION,
+        &mii,
+        None,
+    );
+    with_menus(|m| {
+        if let Some(menu) = m.menus.get_mut(&outer) {
+            menu.sys = true;
+            if let Some(item) = menu.items.first_mut() {
+                item.f_type = MF_SYSMENU | MF_POPUP;
+                item.f_state = 0;
+            }
+        }
+        if let Some(menu) = m.menus.get_mut(&popup) {
+            menu.sys = true;
+        }
+    });
+    outer
+}
+
+// provenance: wine-informed dlls/win32u/menu.c NtUserGetSystemMenu (LGPL-2.1-or-later)
+/// Wine: dlls/win32u/menu.c NtUserGetSystemMenu: `bRevert` destroys the window's system menu;
+/// a window with WS_SYSMENU and none gets one (get_sys_menu); the result is its popup, or 0
+/// for a revert or no window.
+#[win32_derive::dllexport]
+pub fn GetSystemMenu(ctx: &mut Context, hWnd: HWND, bRevert: bool) -> HMENU {
+    const WS_SYSMENU: u32 = 0x0008_0000;
+    if super::wnd::with_window(hWnd, |_| ()).is_none() {
+        return 0;
+    }
+    let hwnd = hWnd.to_raw();
+    let mut sys = sys_menus().get(&hwnd).copied().unwrap_or(0);
+    if sys != 0 && bRevert {
+        DestroyMenu(ctx, sys);
+        sys_menus().remove(&hwnd);
+        sys = 0;
+    }
+    if sys == 0 && super::GetWindowLongA(ctx, hWnd, -16) & WS_SYSMENU != 0 {
+        sys = get_sys_menu(ctx, hWnd, 0);
+        sys_menus().insert(hwnd, sys);
+    }
+    if bRevert || sys == 0 {
+        return 0;
+    }
+    GetSubMenu(ctx, sys, 0)
+}
+
+// provenance: wine-informed dlls/win32u/menu.c NtUserSetSystemMenu (LGPL-2.1-or-later)
+/// Wine: dlls/win32u/menu.c NtUserSetSystemMenu: the window's system menu replaced by one
+/// holding `hMenu` (get_sys_menu); FALSE for no window.
+#[win32_derive::dllexport]
+pub fn SetSystemMenu(ctx: &mut Context, hWnd: HWND, hMenu: HMENU) -> bool {
+    if super::wnd::with_window(hWnd, |_| ()).is_none() {
+        return false;
+    }
+    let hwnd = hWnd.to_raw();
+    if let Some(old) = sys_menus().remove(&hwnd) {
+        DestroyMenu(ctx, old);
+    }
+    let sys = get_sys_menu(ctx, hWnd, hMenu);
+    sys_menus().insert(hwnd, sys);
+    true
+}
+
+/// A destroyed window's menus: the host menu entry dropped and its system menu destroyed
+/// (Wine: dlls/win32u/window.c free_window_handle, NtUserDestroyMenu of hSysMenu).
+pub(crate) fn window_destroyed(ctx: &mut Context, hwnd: u32) {
+    set_host_menu(hwnd, 0);
+    let sys = sys_menus().remove(&hwnd);
+    if let Some(sys) = sys {
+        DestroyMenu(ctx, sys);
     }
 }
 
