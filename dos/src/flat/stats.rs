@@ -94,5 +94,10 @@ pub fn log(now_ms: u32) {
         let v = c.swap(0, Ordering::Relaxed);
         line.push_str(&format!(" {name}={v}"));
     }
+    // Guest byte accesses the VGA planes took (mode X; runtime vga_planar), with the feature.
+    if runtime::vga_planar::HOOKED {
+        let (r, w) = runtime::vga_planar::take_counts();
+        line.push_str(&format!(" planar_rd={r} planar_wr={w}"));
+    }
     log::info!("{line}");
 }
