@@ -421,6 +421,18 @@ class Package(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(work, "site", "data", "t-index.json")))
 
 
+class Credits(unittest.TestCase):
+    def test_credits_name_transludic_not_the_old_org(self):
+        # The project was Utsushi until 2026-12-09; its old GitHub org (utsushiapp) is free to claim.
+        with tempfile.TemporaryDirectory() as site:
+            r = plain_recipe()
+            os.makedirs(os.path.join(site, convert.page_tree(r)))
+            convert.credits(r, site)
+            page = open(os.path.join(site, "credits.html")).read()
+            self.assertIn('<a href="https://github.com/transludic/transludic">Transludic</a>', page)
+            self.assertNotRegex(page, "(?i)utsushi")
+
+
 class RecipeFiles(unittest.TestCase):
     """Layout keyword lines and the recipe's own files: no links, nothing outside the recipe."""
 

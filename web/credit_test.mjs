@@ -6,8 +6,9 @@
 //    on Evan Martin's Theseus, linking evmar/theseus.
 // 2. Every site page (site/*.html): any link to github.com/evmar/theseus is an acknowledgement ("built
 //    on" / "fork of" just before it), never "by <a …theseus>"; the titles name Transludic, not Theseus.
-// 3. No shipped page names the old project name (Utsushi, renamed Transludic on 2026-12-09) or links
-//    the old GitHub org utsushiapp, which is free for anyone to claim since the rename.
+// 3. No site page (site/*.html) names the old project name (Utsushi, renamed Transludic on 2026-12-09) or
+//    links the old GitHub org utsushiapp, which is free for anyone to claim since the rename. (The
+//    generated credits pages have their own checks: the publisher's leakcheck, and convert's tests.)
 // (credits.html is written by the publisher's make_credits.py, which has its own test.)
 // Run: third_party/node22/bin/node web/credit_test.mjs
 import assert from "node:assert/strict";
