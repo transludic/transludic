@@ -705,15 +705,16 @@ fn services(ctx: &mut Context, ds: u32, es: u32, mut sim: Option<&mut SimSegs>) 
                 err(ctx, 9);
             }
         }
-        // Resize memory (selector es) to ebx paragraphs. The program's own block (es = the
-        // PSP or the flat selectors: Watcom's startup and heap pass its data selector) always
-        // fits; a block from 48h grows or shrinks in place, else fails with error 8 and ebx =
-        // the most it can have.
+        // Resize memory (selector es) to ebx paragraphs. The PSP (Watcom's startup shrinks the
+        // program's block) always fits; a block from 48h grows or shrinks in place, else fails
+        // with error 8 and ebx = the most it can have (RBIL INT 21/AH=4Ah).
         0x4a => {
             let sel = ctx.get_sreg(0);
             let paras = ctx.cpu.regs.ebx;
             log::debug!("dos: resize es={sel:x} to {paras:#x} paragraphs/pages");
-            if matches!(sel, SEL_PSP | super::SEL_DATA | super::SEL_CODE) {
+            if matches!(sel, super::SEL_DATA | super::SEL_CODE) {
+                resize_break(ctx, paras);
+            } else if sel == SEL_PSP {
                 ok(ctx);
             } else {
                 match dpmi::dos_resize(sel, paras) {
@@ -920,6 +921,42 @@ fn dump_on_open(ctx: &Context, path: &str) {
     }
     #[cfg(target_family = "wasm")]
     let _ = (ctx, path);
+}
+
+/// int 21h 4Ah on the program's flat block (es = its data or code selector): Watcom's DOS/4G
+/// sbrk passes the block's new size in 4 KB pages from linear 0 (its first call is the image's
+/// end). The break and DPMI 0501h's blocks share the extended memory below the VBE framebuffer
+/// (State::heap): the break may grow up to the lowest 0501h block (or the heap's end, which is
+/// below LFB_BASE and the guest's end), and 0501h then allocates only above the break. Past
+/// that: CF, AX = 08h (insufficient memory) and EBX = the most the block can have, in its
+/// pages (RBIL INT 21/AH=4Ah; DPMI 0.9 0501h), the break unchanged (issue 1510).
+fn resize_break(ctx: &mut Context, pages: u32) {
+    let mut st = state();
+    let limit = st.heap.ceiling().max(st.prog_top);
+    match pages.checked_mul(0x1000) {
+        Some(end) if end <= limit => {
+            // set_floor also gives the heap back on a shrink; an image reaching past the
+            // heap's first block needs nothing reserved.
+            let floored = st.heap.set_floor(end) || end <= st.prog_top;
+            drop(st);
+            if floored {
+                runtime::note_guest_top(end);
+                ok(ctx);
+            } else {
+                ctx.cpu.regs.ebx = limit / 0x1000;
+                err(ctx, 8);
+            }
+        }
+        _ => {
+            drop(st);
+            log::debug!(
+                "dos: break refused at {pages:#x} pages; at most {:#x}",
+                limit / 0x1000
+            );
+            ctx.cpu.regs.ebx = limit / 0x1000;
+            err(ctx, 8);
+        }
+    }
 }
 
 #[cfg(test)]

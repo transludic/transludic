@@ -80,7 +80,11 @@ impl Selectors {
 
 /// A first-fit allocator over an address range, in units of `align` bytes.
 pub struct Arena {
+    /// Where blocks may start: `base`, or above the program's break once that grew into the
+    /// range (`set_floor`).
     start: u32,
+    /// The range's own start.
+    base: u32,
     end: u32,
     align: u32,
     /// Free bytes kept before each block.
@@ -93,6 +97,7 @@ impl Arena {
     pub fn new(start: u32, end: u32, align: u32, guard: u32) -> Self {
         Arena {
             start,
+            base: start,
             end,
             align,
             guard,
@@ -213,7 +218,31 @@ impl Arena {
     }
 
     pub fn total(&self) -> u32 {
-        self.end - self.start
+        self.end - self.base
+    }
+
+    pub fn base(&self) -> u32 {
+        self.base
+    }
+
+    pub fn end(&self) -> u32 {
+        self.end
+    }
+
+    /// The highest address memory growing up from below the range (the program's break) may
+    /// reach: the first block, or the end.
+    pub fn ceiling(&self) -> u32 {
+        self.used.first().map_or(self.end, |&(a, _)| a)
+    }
+
+    /// Keep blocks at or above `addr` (clamped to the range): the program's break is `addr`.
+    /// False, and nothing changed, if a block is below it.
+    pub fn set_floor(&mut self, addr: u32) -> bool {
+        if addr > self.ceiling() {
+            return false;
+        }
+        self.start = addr.clamp(self.base, self.end);
+        true
     }
 }
 
