@@ -163,6 +163,24 @@ const SYSTEM_CLASSES: &[&str] = &[
     "syslistview32",
     "systabcontrol32",
     "tooltips_class32",
+    // Builtin classes user32 doesn't model yet, as DefWindowProc stand-ins (issue 1549): user32's
+    // own (Wine: dlls/win32u/class.c builtin_classes) and comctl32's other controls.
+    "combolbox",
+    "message",
+    "ime",
+    "msctls_statusbar32",
+    "toolbarwindow32",
+    "msctls_updown32",
+    "sysheader32",
+    "rebarwindow32",
+    "msctls_hotkey32",
+    "sysanimate32",
+    "sysdatetimepick32",
+    "sysmonthcal32",
+    "sysipaddress32",
+    "comboboxex32",
+    "syspager",
+    "nativefontctl",
 ];
 
 fn ensure_system_class(ctx: &mut Context, key: &Result<u16, String>) {
