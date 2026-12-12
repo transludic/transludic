@@ -45,6 +45,13 @@ pub const SEL_CODE: u16 = 0x170;
 pub const SEL_DATA: u16 = 0x178;
 pub const SEL_PSP: u16 = 0x24;
 pub const SEL_ENV: u16 = 0x2c;
+/// The host's locked stack for hardware interrupts (ISR_STACK): base 0 like SEL_DATA, but a
+/// selector of its own. DPMI 0.9 ("Hardware Interrupts"): the host switches to a locked stack
+/// it provides, so a handler sees an SS that isn't the program's. Watcom's stack check
+/// (__CHK) relies on that: it reports "Stack Overflow!" only when SS is the program's own and
+/// ESP is below the program's stack (X-COM's timer handler, issue 1503). Below the first
+/// selector DPMI 0000h hands out, so never allocated.
+pub const SEL_ISR_STACK: u16 = 0x180;
 
 /// Real-mode memory.
 const PSP: u32 = 0x1000;
@@ -661,7 +668,7 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u1
     // ESP may not point at a stack at all (Build's slopevlin walks ESP through a table).
     if hw && !(ISR_STACK.0..ISR_STACK.1).contains(&ctx.cpu.regs.esp) {
         ctx.cpu.regs.esp = ISR_STACK.1;
-        ctx.cpu.regs.ss = SEL_DATA;
+        ctx.cpu.regs.ss = SEL_ISR_STACK;
     }
     let esp = ctx.cpu.regs.esp;
     ctx.push32(saved_flags.bits() & !0x200 | runtime::dos::if_bit());

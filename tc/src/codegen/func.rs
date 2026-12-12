@@ -2047,8 +2047,19 @@ impl<'a> CodeGen<'a> {
                     call = format!("match target {{ {arms}_ => {} }}", arm(&call, changes));
                     (reload, check) = (String::new(), String::new());
                 }
+                let far = last.iced.op0_kind() == OpKind::Memory
+                    && last.iced.memory_size() == iced_x86::MemorySize::SegPtr32;
                 let push = if long_mode() {
                     format!("push64(&mut regs, &mut mem, {next:#x})")
+                } else if far && self.module.is_flat_dos() {
+                    // `call fword ptr [m]` (m16:32) in a flat DOS program: Intel SDM CALL, far
+                    // call: CS then EIP, 4 bytes each, which the callee's retf or iretd pops
+                    // (X-COM's timer handler chains to the old int 08h vector with `pushfd;
+                    // call fword ptr [old]`; issue 1505). The offset is the target; CS stays the
+                    // flat code selector's, as every flat code segment has base 0.
+                    format!(
+                        "push32(&mut regs, &mut mem, ctx.get_sreg(1) as u32); push32(&mut regs, &mut mem, {next:#x})"
+                    )
                 } else {
                     format!("push32(&mut regs, &mut mem, {next:#x})")
                 };

@@ -22,6 +22,8 @@ mod tests;
 #[cfg(test)]
 mod tests_dsbase;
 #[cfg(test)]
+mod tests_farcall;
+#[cfg(test)]
 mod tests_farptr;
 #[cfg(test)]
 mod tests_outs;
