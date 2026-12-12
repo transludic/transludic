@@ -1,0 +1,380 @@
+//! Child processes (issue 1459): CreateProcess runs another program as a second host process,
+//! started by the spawner the host registers (pe-interp: itself, on the program's file). Its
+//! process and thread handles are waitable (signalled when it exits), with its exit code.
+//!
+//! What a child shares with its parent here: the C: drive (the same host directory), the
+//! guest environment, the console (the host's stdout and stderr). Not shared: named objects
+//! (events, mutexes, file mappings), windows and handles, which live in each process's own
+//! kernel32 state (counted as faked when a child starts). With no spawner registered (the web
+//! build, translated games), CreateProcess fails with ERROR_FILE_NOT_FOUND as before.
+
+use crate::kernel32::{self, Object, lock};
+
+/// How the host starts a program: a command that runs the PE file at `exe` (a host path), or
+/// with None, the program this process runs (a test program re-running itself). None: it can't.
+pub type Spawner = fn(exe: Option<&std::path::Path>) -> Option<std::process::Command>;
+
+static SPAWNER: std::sync::OnceLock<Spawner> = std::sync::OnceLock::new();
+
+/// Register the host's spawner (once; pe-interp before the program starts).
+pub fn set_spawner(spawner: Spawner) {
+    let _ = SPAWNER.set(spawner);
+}
+
+/// The host process id of this process's parent, when it is a child (THESEUS_PARENT_PID): a
+/// child whose parent is gone exits (pe-interp's watchdog), so a harness that stops a test
+/// program never leaves its children running.
+pub const PARENT_PID_VAR: &str = "THESEUS_PARENT_PID";
+/// This process's id as its parent reported it (PROCESS_INFORMATION.dwProcessId).
+pub const PROCESS_ID_VAR: &str = "THESEUS_PROCESS_ID";
+
+/// A child's state, shared by its process and thread handles.
+pub struct ChildState {
+    child: Option<std::process::Child>,
+    /// The id CreateProcess reported (dwProcessId).
+    pub pid: u32,
+    pub tid: u32,
+    exit: Option<u32>,
+}
+
+impl ChildState {
+    /// Its exit code once it has exited, else None (STILL_ACTIVE).
+    pub fn exit_code(&mut self) -> Option<u32> {
+        if self.exit.is_none()
+            && let Some(child) = self.child.as_mut()
+        {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // A host signal (no exit code): as a process TerminateProcess ended with 1.
+                    self.exit = Some(status.code().map_or(1, |c| c as u32));
+                    self.child = None;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("child process {}: {e}", self.pid);
+                    self.exit = Some(1);
+                    self.child = None;
+                }
+            }
+        }
+        self.exit
+    }
+
+    /// TerminateProcess: it ends with `code` (one that has already exited keeps its own).
+    pub fn terminate(&mut self, code: u32) {
+        if self.exit_code().is_some() {
+            return;
+        }
+        if let Some(mut child) = self.child.take() {
+            // Our own child, through its handle.
+            if let Err(e) = child.kill() {
+                log::warn!("TerminateProcess({}): {e}", self.pid);
+            }
+            let _ = child.wait();
+        }
+        self.exit = Some(code);
+    }
+}
+
+/// A process or its first thread's handle.
+pub struct Process {
+    pub state: std::sync::Arc<std::sync::Mutex<ChildState>>,
+    pub thread: bool,
+    pub(super) refs: u32,
+}
+
+impl Process {
+    pub fn exit_code(&self) -> Option<u32> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .exit_code()
+    }
+}
+
+/// The child state behind process handle `h` (a thread handle of a child isn't one).
+pub(crate) fn child_of(
+    h: u32,
+    thread: bool,
+) -> Option<std::sync::Arc<std::sync::Mutex<ChildState>>> {
+    match lock().objects.get(crate::HANDLE::from_raw(h)) {
+        Some(Object::Process(p)) if p.thread == thread => Some(p.state.clone()),
+        _ => None,
+    }
+}
+
+/// The program `cmdline` (lpApplicationName NULL) names: its first word, or the quoted text;
+/// unquoted, a longer run of words that names an existing file wins, as on Windows ("C:\Program
+/// Files\x.exe" without quotes).
+// Wine: dlls/kernelbase/process.c get_file_name (the search for the module name)
+pub(crate) fn app_name(cmdline: &str, exists: &dyn Fn(&str) -> bool) -> String {
+    let s = cmdline.trim_start_matches([' ', '\t']);
+    if let Some(rest) = s.strip_prefix('"') {
+        return rest.split('"').next().unwrap_or_default().to_string();
+    }
+    let mut ends: Vec<usize> = s.match_indices([' ', '\t']).map(|(i, _)| i).collect();
+    ends.push(s.len());
+    for &end in &ends {
+        let name = s.get(..end).unwrap_or(s);
+        if exists(name) {
+            return name.to_string();
+        }
+    }
+    let first = ends.first().copied().unwrap_or(s.len());
+    s.get(..first).unwrap_or(s).to_string()
+}
+
+/// `name` with ".exe" when its file part has no extension (Windows' rule for programs).
+fn with_exe(name: &str) -> String {
+    let file = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    if file.contains('.') {
+        name.to_string()
+    } else {
+        format!("{name}.exe")
+    }
+}
+
+/// Where program `name` is, as a guest path: a name with a directory is that path; a bare
+/// name is looked for in the application's directory, the current directory, the system and
+/// Windows directories, as on Windows (PATH isn't searched).
+// Wine: dlls/kernelbase/process.c get_file_name, SearchPathW's order for executables
+pub(crate) fn find_program(name: &str, exists: &dyn Fn(&str) -> bool) -> Option<String> {
+    let name = with_exe(name);
+    if name.contains(['\\', '/', ':']) {
+        let full = super::extra::full_path(&name);
+        return exists(&full).then_some(full);
+    }
+    let app_dir = super::dll::module_path(0)
+        .and_then(|p| p.rfind('\\').and_then(|i| p.get(..i).map(str::to_string)));
+    let dirs = [
+        app_dir,
+        Some(super::cwd::current_dir_win()),
+        Some(super::wide::SYSTEM_DIR.to_string()),
+        Some(super::wide::WINDOWS_DIR.to_string()),
+    ];
+    dirs.into_iter().flatten().find_map(|d| {
+        let p = format!("{}\\{name}", d.trim_end_matches('\\'));
+        exists(&p).then_some(p)
+    })
+}
+
+fn guest_file_exists(guest: &str) -> bool {
+    let p = super::file::resolve_path(guest);
+    host::fs::exists(&p) && !host::fs::is_dir(&p)
+}
+
+/// Whether guest program path or name `name` is this process's own program (the exe's module
+/// path, or just its file name: the exe needn't be on the C: drive, e.g. a test program run
+/// from the build cache).
+fn is_own_program(name: &str) -> bool {
+    let Some(own) = super::dll::module_path(0) else {
+        return false;
+    };
+    let file = |p: &str| {
+        p.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(p)
+            .to_ascii_lowercase()
+    };
+    let full = super::extra::full_path(&with_exe(name));
+    full.eq_ignore_ascii_case(&own) || file(&with_exe(name)) == file(&own)
+}
+
+/// What a CreateProcess call asks for (the strings already read from guest memory).
+pub(crate) struct Request {
+    pub application: Option<String>,
+    pub command_line: Option<String>,
+    pub current_directory: Option<String>,
+    /// lpEnvironment's variables, when given.
+    pub environment: Option<Vec<(String, String)>>,
+    pub flags: u32,
+    pub startf_usestdhandles: bool,
+}
+
+pub(crate) struct Started {
+    pub process: u32,
+    pub thread: u32,
+    pub pid: u32,
+    pub tid: u32,
+}
+
+const CREATE_SUSPENDED: u32 = 0x4;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_DIRECTORY: u32 = 267;
+
+/// CreateProcess: start the child, or the Windows error it fails with.
+// Wine: dlls/kernelbase/process.c CreateProcessInternalW
+pub(crate) fn create_process(req: &Request) -> Result<Started, u32> {
+    // (Child ids count from this process's own.)
+    let _ = super::extra::current_process_id();
+    let Some(spawner) = SPAWNER.get() else {
+        crate::faked::faked!(
+            "kernel32",
+            "CreateProcess: this host runs no other programs; ERROR_FILE_NOT_FOUND"
+        );
+        return Err(ERROR_FILE_NOT_FOUND);
+    };
+    let command_line = req
+        .command_line
+        .clone()
+        .or_else(|| req.application.clone())
+        .unwrap_or_default();
+    let name = match &req.application {
+        Some(a) => a.clone(),
+        None => app_name(&command_line, &|n| {
+            find_program(n, &guest_file_exists).is_some() || is_own_program(n)
+        }),
+    };
+    if name.is_empty() {
+        return Err(ERROR_PATH_NOT_FOUND);
+    }
+    // A file found is run (pe-interp loads any exe); else the program's own name re-runs it.
+    let host_exe = match find_program(&name, &guest_file_exists) {
+        Some(p) => Some(super::file::resolve_path(&p)),
+        None if is_own_program(&name) => None,
+        None => return Err(ERROR_FILE_NOT_FOUND),
+    };
+    let cwd = match &req.current_directory {
+        Some(d) => {
+            let full = super::extra::full_path(d);
+            if !host::fs::is_dir(&super::file::resolve_real(&full)) {
+                return Err(ERROR_DIRECTORY);
+            }
+            full
+        }
+        None => super::cwd::current_dir_win(),
+    };
+    let Some(mut cmd) = spawner(host_exe.as_deref()) else {
+        return Err(ERROR_FILE_NOT_FOUND);
+    };
+    cmd.current_dir(super::file::initial_cwd())
+        .env("THESEUS_CMDLINE", &command_line)
+        .env("THESEUS_CWD", &cwd)
+        .env(PARENT_PID_VAR, std::process::id().to_string())
+        .stdin(std::process::Stdio::null());
+    pass_environment(&mut cmd, req.environment.as_deref());
+    if req.flags & CREATE_SUSPENDED != 0 {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "CreateProcess CREATE_SUSPENDED: the child starts running at once"
+        );
+    }
+    if req.startf_usestdhandles {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "CreateProcess STARTF_USESTDHANDLES: the child's standard handles are the host's stdin (none), stdout and stderr, not the parent's handles"
+        );
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "CreateProcess: a child shares no named objects, windows or handles with its parent (only the C: drive, environment and console)"
+    );
+    let pid = NEXT_ID.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
+    cmd.env(PROCESS_ID_VAR, pid.to_string());
+    let child = cmd.spawn().map_err(|e| {
+        log::warn!("CreateProcess({command_line:?}): {e}");
+        ERROR_FILE_NOT_FOUND
+    })?;
+    log::info!(
+        "CreateProcess({command_line:?}): host pid {}, process id {pid:#x}",
+        child.id()
+    );
+    let state = std::sync::Arc::new(std::sync::Mutex::new(ChildState {
+        child: Some(child),
+        pid,
+        tid: pid + 4,
+        exit: None,
+    }));
+    let mut k = lock();
+    let process = k.objects.add(Object::Process(Process {
+        state: state.clone(),
+        thread: false,
+        refs: 1,
+    }));
+    let thread = k.objects.add(Object::Process(Process {
+        state,
+        thread: true,
+        refs: 1,
+    }));
+    Ok(Started {
+        process: process.to_raw(),
+        thread: thread.to_raw(),
+        pid,
+        tid: pid + 4,
+    })
+}
+
+/// Child process ids (this process is 0x100, GetCurrentProcessId): distinct per child, as
+/// multiples of 4 like Windows' ids. A child's own children count from its own base.
+static NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The first id for this process's children: above its own.
+pub(crate) fn init_ids(own: u32) {
+    let _ = NEXT_ID.compare_exchange(
+        0,
+        own.wrapping_add(0x100),
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The child's guest environment: the parent's (its THESEUS_ENV_ variables and what the program
+/// set or deleted), or exactly `block`'s variables (lpEnvironment).
+fn pass_environment(cmd: &mut std::process::Command, block: Option<&[(String, String)]>) {
+    const PREFIX: &str = "THESEUS_ENV_";
+    match block {
+        Some(vars) => {
+            for (k, _) in std::env::vars_os() {
+                if k.to_string_lossy().starts_with(PREFIX) {
+                    cmd.env_remove(k);
+                }
+            }
+            for (name, value) in vars {
+                cmd.env(format!("{PREFIX}{name}"), value);
+            }
+        }
+        None => {
+            for (name, value) in super::env::set_vars() {
+                match value {
+                    Some(v) => cmd.env(format!("{PREFIX}{name}"), v),
+                    None => cmd.env_remove(format!("{PREFIX}{name}")),
+                };
+            }
+        }
+    }
+}
+
+/// An environment block's variables ("name=value\0...\0\0"; `units` its code units up to the
+/// double terminator). Entries starting with '=' (the per-drive directories) are kept.
+pub(crate) fn parse_environment(units: &[u16]) -> Vec<(String, String)> {
+    String::from_utf16_lossy(units)
+        .split('\0')
+        .filter(|e| !e.is_empty())
+        .filter_map(|e| {
+            // "=C:=C:\dir": the name may start with '='.
+            let at = e.get(1..)?.find('=')? + 1;
+            Some((e.get(..at)?.to_string(), e.get(at + 1..)?.to_string()))
+        })
+        .collect()
+}
+
+/// GetExitCodeProcess / GetExitCodeThread of a child's handle: its code, or STILL_ACTIVE.
+pub(crate) fn exit_code_or_active(state: &std::sync::Mutex<ChildState>) -> u32 {
+    const STILL_ACTIVE: u32 = 259;
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .exit_code()
+        .unwrap_or(STILL_ACTIVE)
+}
+
+/// Whether any of `handles` is a child process or thread (a wait on one polls it).
+pub(crate) fn any_child(k: &kernel32::State, handles: &[crate::HANDLE]) -> bool {
+    handles
+        .iter()
+        .any(|&h| matches!(k.objects.get(h), Some(Object::Process(_))))
+}
