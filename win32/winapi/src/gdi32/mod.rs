@@ -105,6 +105,8 @@ pub use clip::*;
 #[cfg(test)]
 mod font_language_tests;
 #[cfg(test)]
+mod tests_dc_state;
+#[cfg(test)]
 mod tests_ddraw_dc_pitch;
 #[cfg(test)]
 mod tests_gdifix;
