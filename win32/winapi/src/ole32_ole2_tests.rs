@@ -88,6 +88,7 @@ const UNK_VTBL: u32 = 0x3100;
 const STM: u32 = 0x3200;
 const STM_VTBL: u32 = 0x3300;
 
+const ERROR_NOACCESS: u32 = 998;
 const TYMED_NULL: u32 = 0;
 const TYMED_HGLOBAL: u32 = 1;
 const TYMED_ISTREAM: u32 = 4;
@@ -209,4 +210,49 @@ fn release_stg_medium_gdi() {
         assert_eq!(crate::gdi32::GetObjectType(ctx, brush), 0, "deleted");
         assert_eq!(ctx.memory.read::<u32>(MED), TYMED_NULL);
     });
+}
+
+/// A STGMEDIUM in the null page (Windows faults reading it) is neither freed nor Released: it
+/// fails as a bad pointer, every call (issue 1410).
+#[test]
+fn release_stg_medium_null_page() {
+    in_own_process(
+        concat!(module_path!(), "::release_stg_medium_null_page"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let seen = objects(ctx);
+            const LOW: u32 = 0x800;
+            ctx.memory.write::<[u32; 3]>(LOW, [TYMED_ISTREAM, STM, UNK]);
+            crate::kernel32::SetLastError(ctx, 0);
+            ReleaseStgMedium(ctx, LOW);
+            ReleaseStgMedium(ctx, LOW);
+            assert!(seen.borrow().is_empty(), "nothing Released");
+            assert_eq!(ctx.memory.read::<[u32; 3]>(LOW), [TYMED_ISTREAM, STM, UNK]);
+            assert_eq!(crate::kernel32::GetLastError(ctx), ERROR_NOACCESS);
+        },
+    );
+}
+
+/// TYMED_FILE whose lpszFileName is a bad pointer: no DeleteFileW or CoTaskMemFree of it (a bad
+/// pointer, ERROR_NOACCESS); the medium is still reset (issue 1410).
+#[test]
+fn release_stg_medium_file_bad_name() {
+    in_own_process(
+        concat!(module_path!(), "::release_stg_medium_file_bad_name"),
+        || {
+            let mut ctx = crate::test_util::context_with(0x40000);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x20000, 0x10000);
+            let ctx = &mut ctx;
+            const TYMED_FILE: u32 = 2;
+            for name in [0x10, 0xffff_fff0] {
+                medium(ctx, TYMED_FILE, name, 0);
+                crate::kernel32::SetLastError(ctx, 0);
+                ReleaseStgMedium(ctx, MED);
+                assert_eq!(crate::kernel32::GetLastError(ctx), ERROR_NOACCESS);
+                assert_eq!(ctx.memory.read::<[u32; 3]>(MED), [TYMED_NULL, name, 0]);
+            }
+        },
+    );
 }

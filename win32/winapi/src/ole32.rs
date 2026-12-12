@@ -299,14 +299,12 @@ pub fn ReleaseStgMedium(ctx: &mut Context, pmedium: u32) {
     if pmedium == 0 {
         return;
     }
-    let Some(m) =
-        crate::guest::bytes(&ctx.memory, pmedium, 12).and_then(|b| <[u8; 12]>::try_from(b).ok())
+    // A STGMEDIUM in the null page, or past guest memory, is a bad pointer (Windows faults):
+    // nothing is freed, Released or reset.
+    let Some(m) = crate::guest::user_bytes(&ctx.memory, pmedium, 12)
+        .and_then(|b| <[u8; 12]>::try_from(b).ok())
     else {
-        crate::faked::faked!(
-            kind: "refused",
-            "ole32",
-            "ReleaseStgMedium on an unreadable STGMEDIUM: nothing done (Windows faults)"
-        );
+        crate::guest::bad_pointer("ReleaseStgMedium", pmedium);
         return;
     };
     let word = |at: std::ops::Range<usize>| {
@@ -319,6 +317,10 @@ pub fn ReleaseStgMedium(ctx: &mut Context, pmedium: u32) {
     match tymed {
         TYMED_HGLOBAL if mine => {
             crate::kernel32::GlobalFree(ctx, crate::Ptr::new(handle));
+        }
+        // A bad lpszFileName (null page, past guest memory) is neither deleted nor freed.
+        TYMED_FILE if handle != 0 && crate::guest::user_bytes(&ctx.memory, handle, 2).is_none() => {
+            crate::guest::bad_pointer("ReleaseStgMedium", handle);
         }
         TYMED_FILE if handle != 0 => {
             if unk == 0 {
