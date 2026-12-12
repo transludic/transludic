@@ -27,7 +27,9 @@ impl Context {
 
     #[inline]
     pub fn push16(&mut self, x: u16) {
-        self.cpu.regs.esp -= 2;
+        // A 16-bit stack: SP wraps within the segment, ESP's high half stays (Intel SDM PUSH,
+        // StackAddrSize 16).
+        self.cpu.regs.set_sp(self.cpu.regs.get_sp().wrapping_sub(2));
         self.memory
             .write::<u16>(segofs(self.cpu.regs.ss, self.cpu.regs.get_sp()), x);
     }
@@ -135,7 +137,7 @@ impl Context {
         let x = self
             .memory
             .read::<u16>(segofs(self.cpu.regs.ss, self.cpu.regs.get_sp()));
-        self.cpu.regs.esp += 2;
+        self.cpu.regs.set_sp(self.cpu.regs.get_sp().wrapping_add(2));
         x
     }
 
