@@ -24,6 +24,8 @@ mod tests_fullscreen;
 #[cfg(test)]
 mod window_tree_tests;
 pub use mfc::*;
+#[cfg(test)]
+mod fillrect_tests;
 pub(crate) mod guestmem;
 pub(crate) mod hooks;
 #[cfg(test)]
