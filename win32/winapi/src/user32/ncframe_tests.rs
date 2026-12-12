@@ -624,3 +624,41 @@ fn client_to_screen_round_trip() {
         },
     );
 }
+
+/// Smoke (dxt, after review r2): Deus Ex validated its client rect each WM_PAINT while the
+/// update region was kept in window-rect size, so a hole was left, never emptied, and WM_PAINT
+/// repeated forever. Wine: dlls/win32u/dce.c NtUserRedrawWindow / server/window.c
+/// redraw_window: the update region of the client is in client coordinates, clipped to the
+/// client area; the frame is non-client (WM_NCPAINT), so validating the client rect empties it.
+#[test]
+fn update_region_is_the_client_area() {
+    in_own_process(
+        concat!(module_path!(), "::update_region_is_the_client_area"),
+        || {
+            let mut ctx = context();
+            let ctx = &mut ctx;
+            let calls = Calls::default();
+            wndproc(&calls);
+            register(ctx, "NcFrameTest");
+            let h = create(
+                ctx,
+                0,
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                [0, 0, 648, 507],
+                0,
+            );
+            let hwnd = HWND::from_raw(h);
+            let client = client_rect(ctx, h);
+            assert_eq!(client, [0, 0, 640, 480]);
+            assert!(InvalidateRect(ctx, hwnd, Ptr::new(0), false));
+            assert!(GetUpdateRect(ctx, hwnd, Ptr::new(R), false));
+            assert_eq!(ctx.memory.read::<[i32; 4]>(R), client);
+            ctx.memory.write::<[i32; 4]>(R, client);
+            assert!(ValidateRect(ctx, hwnd, Ptr::new(R)));
+            assert!(
+                !GetUpdateRect(ctx, hwnd, Ptr::new(0), false),
+                "validating the client rect leaves no update region"
+            );
+        },
+    );
+}
