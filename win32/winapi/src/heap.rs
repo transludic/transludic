@@ -252,7 +252,9 @@ impl Heap {
         }
         let f = self.freelist.borrow();
         let i = f.nodes.partition_point(|n| n.addr <= at);
-        !(i > 0 && f.nodes.get(i - 1).is_some_and(|n| n.range().contains(&at)))
+        !i.checked_sub(1)
+            .and_then(|j| f.nodes.get(j))
+            .is_some_and(|n| n.range().contains(&at))
     }
 
     /// The size the block at `addr` was allocated with.

@@ -2,7 +2,7 @@
 use super::*;
 use crate::test_util::{context, in_own_process};
 
-// Ported from Wine's dlls/kernel32/tests/heap.c test_GlobalAlloc 1379-1386 (GlobalSize of a
+// Wine: dlls/kernel32/tests/heap.c test_GlobalAlloc 1379-1386 (GlobalSize of a
 // moveable block after GlobalFree is 0), with the error from dlls/kernel32/heap.c LocalSize (a
 // handle that is no block: ERROR_INVALID_HANDLE).
 /// GlobalSize of a freed block, moveable or fixed, small (binned) or large (back in the free
