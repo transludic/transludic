@@ -943,7 +943,7 @@ fn resize_break(ctx: &mut Context, pages: u32) {
                 runtime::note_guest_top(end);
                 ok(ctx);
             } else {
-                ctx.cpu.regs.ebx = limit / 0x1000;
+                ctx.cpu.regs.ebx = limit >> 12;
                 err(ctx, 8);
             }
         }
@@ -951,9 +951,9 @@ fn resize_break(ctx: &mut Context, pages: u32) {
             drop(st);
             log::debug!(
                 "dos: break refused at {pages:#x} pages; at most {:#x}",
-                limit / 0x1000
+                limit >> 12
             );
-            ctx.cpu.regs.ebx = limit / 0x1000;
+            ctx.cpu.regs.ebx = limit >> 12;
             err(ctx, 8);
         }
     }

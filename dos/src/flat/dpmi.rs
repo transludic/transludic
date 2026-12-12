@@ -218,7 +218,7 @@ impl Arena {
     }
 
     pub fn total(&self) -> u32 {
-        self.end - self.base
+        self.end.saturating_sub(self.base)
     }
 
     pub fn base(&self) -> u32 {
@@ -241,7 +241,7 @@ impl Arena {
         if addr > self.ceiling() {
             return false;
         }
-        self.start = addr.clamp(self.base, self.end);
+        self.start = addr.max(self.base).min(self.end);
         true
     }
 }
