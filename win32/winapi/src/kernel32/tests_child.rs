@@ -215,3 +215,34 @@ fn app_name_from_the_command_line() {
         ]
     );
 }
+
+/// DEBUG_PROCESS and DEBUG_ONLY_THIS_PROCESS: the child starts without a debugger attached (no
+/// WaitForDebugEvent events), logged as a faked! difference (review of k32proc-fixes d667bd1d).
+#[test]
+fn debug_flags_are_logged() {
+    in_own_process(concat!(module_path!(), "::debug_flags_are_logged"), || {
+        let dir = super::test_tmpdir::fresh_dir("winapi-k32child-debug");
+        let mut ctx = context();
+        init_state(0x40_0000, 0..0);
+        std::fs::write(dir.join("prog.exe"), b"MZ").unwrap();
+        set_spawner(sh("exit 0"));
+        for flag in [0x1, 0x2] {
+            put_a(&mut ctx, 0x2000, "prog.exe");
+            assert!(CreateProcessA(
+                &mut ctx, 0, 0x2000, 0, 0, false, flag, 0, 0, 0, 0x3000
+            ));
+            let hp = ctx.memory.read::<u32>(0x3000);
+            assert_eq!(
+                WaitForSingleObject(&mut ctx, crate::HANDLE::from_raw(hp), 10_000),
+                0
+            );
+        }
+        let snap = crate::faked::snapshot();
+        assert!(
+            snap.iter()
+                .any(|s| s.2.contains("DEBUG_PROCESS") && s.2.contains("no debugger")),
+            "{snap:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
