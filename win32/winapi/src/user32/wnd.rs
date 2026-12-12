@@ -500,7 +500,9 @@ fn get_class_info_ex(ctx: &mut Context, name: u32, out: u32, wide: bool) -> u32 
     let Some((atom, vals)) = class_info(ctx, name, wide) else {
         return 0;
     };
-    for (i, v) in vals.iter().enumerate() {
+    // Every field but cbSize, which stays as the caller set it (Wine's NtUserGetClassInfoEx
+    // doesn't write it; class.c 461, 1162-1178).
+    for (i, v) in vals.iter().enumerate().skip(1) {
         ctx.memory
             .write::<u32>(out.wrapping_add((i as u32).wrapping_mul(4)), *v);
     }
