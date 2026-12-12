@@ -129,7 +129,8 @@ pub(crate) fn select_region(hdc: HDC, r: &Region) -> HGDIOBJ {
 /// region with RGN_COPY removes the clip region (SIMPLEREGION); with another mode ERROR. Else
 /// RGN_COPY copies the region, other modes combine it with the clip region (the DC's surface
 /// when there is none); the result's type, or ERROR for a handle that isn't a region or an
-/// unknown mode, which leave the clip region alone. (No LAYOUT_RTL mirroring: SetLayout.)
+/// unknown mode, which leave the clip region as it was (the default one if there was none).
+/// (No LAYOUT_RTL mirroring: SetLayout.)
 #[win32_derive::dllexport]
 pub fn ExtSelectClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, mode: i32) -> i32 {
     if gdi32::lock().dcs.get(hdc).is_none() {
@@ -142,6 +143,13 @@ pub fn ExtSelectClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, mode: i32) 
         set_clip(hdc, None);
         return gdi32::SIMPLEREGION;
     }
+    // create_default_clip_region runs before NtGdiCombineRgn can fail, so a DC without a
+    // clip region has the default one afterwards even when the call is ERROR (issue 1432).
+    let current = dc_clip(hdc).unwrap_or_else(|| {
+        let d = default_clip(hdc);
+        set_clip(hdc, Some(d.clone()));
+        d
+    });
     let Some(rgn) = region_of(hrgn) else {
         return gdi32::RGN_ERROR;
     };
@@ -151,9 +159,7 @@ pub fn ExtSelectClipRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, mode: i32) 
         let Some(op) = rgn_op(mode) else {
             return gdi32::RGN_ERROR;
         };
-        dc_clip(hdc)
-            .unwrap_or_else(|| default_clip(hdc))
-            .combine(&rgn, op)
+        current.combine(&rgn, op)
     };
     let kind = gdi32::region_type(&clip);
     set_clip(hdc, Some(clip));
