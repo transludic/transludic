@@ -1129,6 +1129,14 @@ fn class_info() {
             wc,
             [0x3, CALLBACK_4, 4, 8, 0x40_0000, 0x11, 0x22, 6, 0, name]
         );
+        // GetClassInfoEx leaves cbSize as the caller set it, whatever it is (Wine class.c
+        // 461, 1162-1178).
+        for size in [DEADBEEF, 0, 47, 49] {
+            ctx.memory.write::<u32>(out, size);
+            assert_eq!(GetClassInfoExA(ctx, 0x40_0000, name, out), atom as u32);
+            assert_eq!(ctx.memory.read::<u32>(out), size);
+            assert_eq!(ctx.memory.read::<u32>(out + 4), 0x3, "style");
+        }
         let dialog = cstr(ctx, STR + 0x100, "#32770");
         assert_ne!(GetClassInfoA(ctx, 0, dialog, out), 0, "the dialog class");
         let none = cstr(ctx, STR + 0x200, "WineTestNoSuchClass");
