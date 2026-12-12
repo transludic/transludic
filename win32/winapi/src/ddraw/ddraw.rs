@@ -121,6 +121,21 @@ pub struct DirectDraw {
     /// Which object this is (each DirectDrawCreate makes a new one): its surfaces carry it, and
     /// EnumSurfaces lists only this object's (Wine: ddraw->surface_list).
     pub generation: u64,
+    /// The driver DirectDrawCreate(Ex) was asked for (its GUID pointer).
+    pub create_mode: CreateMode,
+}
+
+/// DirectDrawCreate's driver: the default, DDCREATE_HARDWAREONLY ((GUID *)2) or
+/// DDCREATE_EMULATIONONLY ((GUID *)1). Wine: dlls/ddraw/main.c DDRAW_Create (EMULATIONONLY is
+/// WINED3D_DEVICE_TYPE_REF). What GetCaps reports for each follows Windows (ddraw/tests
+/// test_caps): a hardware-only object has no HEL surface caps, an emulation-only one no HAL
+/// caps, and puts its Z buffers in system memory, without 24-bit ones.
+#[derive(Default, Copy, Clone, PartialEq, Eq, Debug)]
+pub enum CreateMode {
+    #[default]
+    Default,
+    HardwareOnly,
+    EmulationOnly,
 }
 
 impl DirectDraw {
@@ -504,9 +519,9 @@ pub fn create_surface_chain(
     // Wine: dlls/ddraw/surface.c ddraw_surface_create: ddraw_update_lost_surfaces before the
     // new surface joins the list (the surfaces made before a mode change are lost).
     crate::ddraw::surface::update_lost_surfaces();
-    let Some((coop, mode)) = state()
+    let Some((coop, mode, create_mode)) = state()
         .get_ddraw(this)
-        .map(|dd| (dd.cooperative_level, dd.display_mode()))
+        .map(|dd| (dd.cooperative_level, dd.display_mode(), dd.create_mode))
     else {
         return Err(DD::ERR_INVALIDOBJECT);
     };
@@ -627,9 +642,21 @@ pub fn create_surface_chain(
         desc.dwFlags.insert(DDSD::MIPMAPCOUNT);
     }
     let supported = format_supported(&desc.ddpfPixelFormat);
+    // An emulation-only object's Z buffers live in system memory, and it has no 24-bit one
+    // (Windows, ddraw/tests ddraw1.c test_caps: 16 and 32 bits S_OK with SYSTEMMEMORY|ZBUFFER,
+    // 24 DDERR_INVALIDPIXELFORMAT; Wine's REF device todo's both). Other surfaces are placed
+    // as on a default object.
+    let emulated_z = create_mode == CreateMode::EmulationOnly
+        && desc.ddpfPixelFormat.dwFlags & DDPF_ZBUFFER != 0;
+    if emulated_z
+        && desc.ddpfPixelFormat.dwFlags & DDPF_STENCILBUFFER == 0
+        && desc.ddpfPixelFormat.dwRGBBitCount == 24
+    {
+        return Err(DD::ERR_INVALIDPIXELFORMAT);
+    }
     if caps(&desc) & vs == 0 {
         if caps2(&desc) & managed == 0 {
-            if supported {
+            if supported && !emulated_z {
                 desc.ddsCaps.dwCaps.insert(DDSCAPS::VIDEOMEMORY);
             } else {
                 desc.ddsCaps.dwCaps.insert(DDSCAPS::SYSTEMMEMORY);
@@ -1725,7 +1752,7 @@ pub const IID_IDIRECTDRAW7: GUID = GUID((
 /// is the default HAL), *out is cleared first, and aggregation is refused. The object is
 /// handed out as IDirectDraw (DirectDrawCreate) or IDirectDraw7 (DirectDrawCreateEx) with a
 /// reference of 1 on that interface.
-fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u32) -> DD {
+fn create(ctx: &mut Context, guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u32) -> DD {
     // Wine: dlls/ddraw/main.c DDRAW_Create writes *out = NULL first, so a NULL out pointer
     // faults there; here it is logged and refused (DDERR_INVALIDPARAMS) instead of writing the
     // new interface to address 0 (issue 0928).
@@ -1767,6 +1794,11 @@ fn create(ctx: &mut Context, _guid: u32, lplpDD: u32, iid: Option<GUID>, outer: 
         bytes_per_pixel: 4,
         initialized: true,
         generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        create_mode: match guid {
+            1 => CreateMode::EmulationOnly,
+            2 => CreateMode::HardwareOnly,
+            _ => CreateMode::Default,
+        },
         ..Default::default()
     };
     dd.ifaces.set(iface, addr);
