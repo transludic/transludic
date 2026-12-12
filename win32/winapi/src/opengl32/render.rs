@@ -17,6 +17,8 @@ use glow::{
 };
 use std::collections::HashMap;
 
+mod zs;
+
 /// A share group's textures: guest name -> GL texture and the highest mip level uploaded.
 pub type Textures = HashMap<u32, (Texture, i32)>;
 
@@ -176,6 +178,8 @@ pub struct Renderer {
     /// The buffers glDrawBuffer and glReadBuffer select (`set_buffers`).
     draw: ColorBuffer,
     read: ColorBuffer,
+    /// The program glReadPixels of depth and stencil draws with (zs.rs), made on first use.
+    zs_program: Option<zs::ZsProgram>,
     #[cfg(not(target_family = "wasm"))]
     readback: Readback,
 }
@@ -336,6 +340,7 @@ impl Renderer {
                 front: None,
                 draw: ColorBuffer::Back,
                 read: ColorBuffer::Back,
+                zs_program: None,
                 #[cfg(not(target_family = "wasm"))]
                 readback,
             })

@@ -194,6 +194,89 @@ pub fn place(
         .collect()
 }
 
+/// Whether glReadPixels can pack depth (GL_DEPTH_COMPONENT) or stencil (GL_STENCIL_INDEX) as
+/// `ty`: the byte, short, int and float types (GL_BITMAP stencil and packed types are not
+/// packed here).
+pub fn zs_supported(ty: u32) -> bool {
+    type_size(ty).is_some()
+}
+
+/// One depth value in [0, 1] as `ty`'s bytes, little-endian, converted as Mesa packs depth:
+/// main/pack.c _mesa_pack_depth_span with main/macros.h's FLOAT_TO_UBYTE, FLOAT_TO_BYTE,
+/// CLAMPED_FLOAT_TO_USHORT, FLOAT_TO_SHORT, FLOAT_TO_UINT and FLOAT_TO_INT (truncating, except
+/// the unsigned short's round-to-even).
+pub fn depth_bytes(ty: u32, d: f32) -> Vec<u8> {
+    match ty {
+        e::UNSIGNED_BYTE => vec![(d * 255.0) as i32 as u8],
+        e::BYTE => vec![
+            (((255.0 * d) as i32)
+                .saturating_sub(1)
+                .checked_div(2)
+                .unwrap_or(0)) as i8 as u8,
+        ],
+        e::UNSIGNED_SHORT => ((d * 65535.0).round_ties_even() as u16)
+            .to_le_bytes()
+            .to_vec(),
+        e::SHORT => ((((65535.0 * d) as i32)
+            .saturating_sub(1)
+            .checked_div(2)
+            .unwrap_or(0)) as i16)
+            .to_le_bytes()
+            .to_vec(),
+        e::UNSIGNED_INT => ((f64::from(d) * 4294967295.0) as u32)
+            .to_le_bytes()
+            .to_vec(),
+        e::INT => ((2147483647.0 * f64::from(d)) as i32)
+            .to_le_bytes()
+            .to_vec(),
+        _ => d.to_le_bytes().to_vec(), // FLOAT
+    }
+}
+
+/// One stencil index as `ty`'s bytes, little-endian: the value itself, GL_BYTE its low seven
+/// bits, GL_FLOAT as a float (Mesa: main/pack.c _mesa_pack_stencil_span).
+pub fn stencil_bytes(ty: u32, s: u8) -> Vec<u8> {
+    match ty {
+        e::UNSIGNED_BYTE => vec![s],
+        e::BYTE => vec![s & 0x7f],
+        e::UNSIGNED_SHORT | e::SHORT => u16::from(s).to_le_bytes().to_vec(),
+        e::UNSIGNED_INT | e::INT => u32::from(s).to_le_bytes().to_vec(),
+        _ => f32::from(s).to_le_bytes().to_vec(), // FLOAT
+    }
+}
+
+/// Single-component pixels already packed as `ty` (`packed`: the clipped part, c.w x c.h,
+/// rows bottom first) placed in the program's image of `width` pixels per row with `align`
+/// (rows padded only when the component is smaller than the alignment, GL 1.1 spec 3.6.4):
+/// each row's bytes and its offset from the image's start, as `place` does for colour.
+pub fn place_single(
+    packed: &[u8],
+    c: Clip,
+    width: usize,
+    ty: u32,
+    align: usize,
+) -> Option<Vec<(u32, Vec<u8>)>> {
+    let size = type_size(ty)?;
+    let row = c.w.checked_mul(size)?;
+    let n = width.checked_mul(size)?;
+    let stride = if size >= align.max(1) {
+        n
+    } else {
+        n.checked_next_multiple_of(align.max(1))?
+    };
+    (0..c.h)
+        .map(|i| {
+            let start = i.checked_mul(row)?;
+            let r = packed.get(start..start.checked_add(row)?)?;
+            let at =
+                c.dy.checked_add(i)?
+                    .checked_mul(stride)?
+                    .checked_add(c.dx.checked_mul(size)?)?;
+            Some((u32::try_from(at).ok()?, r.to_vec()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
