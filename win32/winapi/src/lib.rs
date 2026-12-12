@@ -338,6 +338,11 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // CreateILockBytesOnHGlobal; ole32_stg.rs), opt-in with "dynamic ole32_stg".
     ("ole32_stg", ole32_stg::IStream::EXPORTS),
     ("ole32_stg", ole32_stg::ILockBytes::EXPORTS),
+    // IStorage, its IStream and IEnumSTATSTG (StgCreateDocfile, StgOpenStorage...;
+    // ole32_stg/storage.rs), the same opt-in.
+    ("ole32_stg", ole32_stg::IStorage::EXPORTS),
+    ("ole32_stg", ole32_stg::StgStream::EXPORTS),
+    ("ole32_stg", ole32_stg::IEnumSTATSTG::EXPORTS),
     // WinG (wing32.rs), which programs load by name (Smacker's SMACKW32.DLL does), opt-in with
     // "dynamic wing32": a separate DLL name, so no other program's builtins renumber.
     ("wing32", wing32::EXPORTS),
