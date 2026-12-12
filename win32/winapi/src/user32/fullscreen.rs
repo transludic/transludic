@@ -38,6 +38,18 @@ pub fn window_rect(hwnd: u32) -> Option<RECT> {
     })
 }
 
+thread_local! {
+    static COVERING_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether DirectDraw's exclusive window is being fit to the display mode (the
+/// set_window_pos_notified calls: SetCooperativeLevel's, SetDisplayMode's and the restored
+/// mode's): the host canvas then takes the window's size, the mode's, not its client area, as
+/// the screen shows the primary there (window::canvas_size; review r1 (3)).
+pub(crate) fn covering_mode() -> bool {
+    COVERING_MODE.get()
+}
+
 /// SetWindowPos with its messages: WM_WINDOWPOSCHANGING (the procedure may change the WINDOWPOS
 /// it points at; its position and size are used), the move, then WM_WINDOWPOSCHANGED (with
 /// SWP_NOCLIENTMOVE/NOCLIENTSIZE when the position/size stayed, as DefWindowProc's WM_MOVE and
@@ -88,7 +100,9 @@ pub fn set_window_pos_notified(
     } else {
         (ncx, ncy)
     };
+    COVERING_MODE.set(true);
     super::SetWindowPos(ctx, HWND::from_raw(hwnd), after, px, py, pw, ph, nflags);
+    COVERING_MODE.set(false);
     let now = window_rect(hwnd).unwrap_or(old);
     let mut changed = nflags;
     if (now.left, now.top) == (old.left, old.top) {
@@ -115,8 +129,7 @@ pub fn set_window_pos_notified(
 }
 
 /// DefWindowProc's WM_WINDOWPOSCHANGED: WM_MOVE unless SWP_NOCLIENTMOVE, WM_SIZE
-/// (SIZE_RESTORED, the client size) unless SWP_NOCLIENTSIZE. Windows here have no frame: the
-/// client area is the window. Wine: dlls/win32u/defwnd.c handle_window_pos_changed.
+/// (SIZE_RESTORED, the client size) unless SWP_NOCLIENTSIZE. Wine: dlls/win32u/defwnd.c handle_window_pos_changed.
 pub fn window_pos_changed(ctx: &mut Context, hwnd: u32, winpos: u32) {
     let Some(v) = crate::Ptr::<[u32; 7]>::new(winpos).read(&ctx.memory) else {
         crate::guest::bad_pointer("DefWindowProc(WM_WINDOWPOSCHANGED)", winpos);
@@ -131,7 +144,9 @@ pub fn window_pos_changed(ctx: &mut Context, hwnd: u32, winpos: u32) {
         super::wnd::send_to_window(ctx, hwnd, WM_MOVE, 0, l);
     }
     if flags & SWP_NOCLIENTSIZE == 0 {
-        let (w, h) = (rect_size(r).0 as u32, rect_size(r).1 as u32);
+        // The client area's size (the window less its frame; the legacy host's whole window).
+        let (w, h) = super::wnd::client_size(hwnd).unwrap_or(rect_size(r));
+        let (w, h) = (w as u32, h as u32);
         super::wnd::send_to_window(ctx, hwnd, WM_SIZE, 0, (h & 0xffff) << 16 | (w & 0xffff));
     }
 }
