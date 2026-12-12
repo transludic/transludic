@@ -169,13 +169,22 @@ pub(crate) fn bitmap_object(
 }
 
 fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32, ansi: bool) -> u32 {
+    // Wine: dlls/win32u/brush.c BRUSH_GetObject (the whole LOGBRUSH's size for a NULL buffer).
+    if let Some((n, bytes)) = gdi32::brush_object(handle, if out == 0 { u32::MAX } else { count }) {
+        if out != 0 && !bytes.is_empty() && !crate::guest::write_bytes(&mut ctx.memory, out, &bytes)
+        {
+            return 0;
+        }
+        return n;
+    }
     let state = gdi32::lock();
-    // Bitmaps and fonts are described; other objects aren't yet (0, as for an invalid handle).
+    // Bitmaps, fonts and brushes are described; other objects aren't yet (0, as for an invalid
+    // handle).
     let (ret, bytes) = match state.objects.get(handle) {
         Some(Object::Bitmap(bitmap)) => bitmap_object(bitmap, count, out),
         Some(Object::Font(raw)) => gdi32::font_object(raw, count, out, ansi),
         _ => {
-            crate::faked::faked!("gdi32", "GetObject of a pen, brush or palette: 0");
+            crate::faked::faked!("gdi32", "GetObject of a pen or palette: 0");
             return 0;
         }
     };
@@ -332,6 +341,7 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
     // A DIB over memory it doesn't own (a DirectDraw surface's DC: Wine's
     // NtGdiDdDDICreateDCFromMemory bitmap, whose memory_dib_DeleteObject frees only the handle)
     // keeps its pixels; a DIB section's are released (Wine: dlls/win32u/dib.c DIB_DeleteObject).
+    gdi32::forget_logbrush(ho);
     let dib_bits = match state.objects.remove(ho) {
         Some(Object::Bitmap(b)) if b.dib && !b.foreign_bits && b.pixels != 0 => Some(b.pixels),
         _ => None,
@@ -364,9 +374,21 @@ pub fn GetStockObject(ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> H
     if let Some(&h) = slot.and_then(|s| made.get(s)).filter(|&&h| h != 0) {
         return HGDIOBJ::from_raw(h);
     }
+    let null_brush = matches!(i, Ok(GetStockObjectArg::NULL_BRUSH));
     let h = stock_object(ctx, i);
     if !h.is_null() {
         stock().insert(h.to_raw());
+        if null_brush {
+            // Wine: dlls/win32u/gdiobj.c init_gdi_objects (NULL_BRUSH: BS_NULL, colour 0).
+            gdi32::note_logbrush(
+                h,
+                gdi32::LogBrush {
+                    style: 1,
+                    color: 0,
+                    hatch: 0,
+                },
+            );
+        }
         if let Some(m) = slot.and_then(|s| made.get_mut(s)) {
             *m = h.to_raw();
         }
@@ -594,6 +616,26 @@ pub fn SelectPalette(_ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: b
         selected.push((hdc, hpal));
     }
     prev
+}
+
+/// Entry `index` of the palette `hdc` has selected (the default palette when none), entry 0
+/// past its end, as RGB. Wine: dlls/win32u/dibdrv/objects.c make_rgb_colorref's PALETTEINDEX
+/// case (get_palette_entries of dc->hPalette, then of entry 0).
+pub(crate) fn dc_palette_rgb(hdc: HDC, index: u16) -> u32 {
+    let hpal = SELECTED_PALETTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(dc, _)| *dc == hdc)
+        .map(|&(_, p)| p);
+    let hpal = hpal.unwrap_or_else(default_palette);
+    match gdi32::lock().objects.get(hpal) {
+        Some(Object::Palette(e)) => e
+            .get(usize::from(index))
+            .or(e.first())
+            .map_or(0, |&e| e & 0x00ff_ffff),
+        _ => 0,
+    }
 }
 
 /// DC `hdc` is gone (DeleteDC, ReleaseDC): its palette is no longer selected.

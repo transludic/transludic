@@ -102,8 +102,12 @@ mod refusals;
 pub use refusals::*;
 mod clip;
 pub use clip::*;
+mod brush;
+pub use brush::*;
 #[cfg(test)]
 mod font_language_tests;
+#[cfg(test)]
+mod tests_brush;
 #[cfg(test)]
 mod tests_ddraw_dc_pitch;
 #[cfg(test)]
