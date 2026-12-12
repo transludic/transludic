@@ -1416,6 +1416,19 @@ pub fn get_display_mode(ctx: &mut Context, this: u32, out: u32) -> DD {
     DD::OK
 }
 
+/// Whether a live DirectDraw object other than `this` one holds DDSCL_EXCLUSIVE (Wine:
+/// dlls/ddraw/ddraw.c exclusive_ddraw, set and cleared by ddraw_set_cooperative_level).
+fn another_object_exclusive(this: u32) -> bool {
+    let other_exclusive = |dd: &crate::ddraw::ddraw::DirectDraw| {
+        !dd.ifaces.contains(&this)
+            && dd.cooperative_level & DDSCL_EXCLUSIVE != 0
+            && dd.refs.iter().any(|&r| r != 0)
+    };
+    let st = state();
+    let current = st.ddraw.borrow().as_ref().is_some_and(other_exclusive);
+    current || st.replaced.borrow().iter().any(other_exclusive)
+}
+
 /// IDirectDraw*::SetDisplayMode. Wine: dlls/ddraw/ddraw.c ddraw7_SetDisplayMode: a zero width
 /// or height is DD_OK doing nothing; the bit depth names the format (8, 15, 16, 24, 32); a mode
 /// the output doesn't have fails (wined3d_output_set_display_mode, WINED3DERR_NOTAVAILABLE:
@@ -1432,6 +1445,11 @@ pub fn set_display_mode(
 ) -> DD {
     if ddraw_iface_of(this).is_none() {
         return DD::ERR_INVALIDOBJECT;
+    }
+    // Wine: ddraw7_SetDisplayMode: exclusive_ddraw && exclusive_ddraw != ddraw (before the
+    // zero-size check) -> DDERR_NOEXCLUSIVEMODE.
+    if another_object_exclusive(this) {
+        return DD::ERR_NOEXCLUSIVEMODE;
     }
     if width == 0 || height == 0 {
         return DD::OK;
@@ -1522,12 +1540,19 @@ pub fn set_display_mode(
 /// window the canvas follows at once (the coordinator's waiver of ddmode design condition 2 for
 /// this one call, 12-10). The depth goes back to the desktop's 32 bits.
 pub fn restore_display_mode(ctx: &mut Context, this: u32) -> DD {
+    let Some(restore) = state().get_ddraw(this).map(|dd| dd.restore_mode) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
+    if !restore {
+        return DD::OK;
+    }
+    // Wine: ddraw7_RestoreDisplayMode: exclusive_ddraw && exclusive_ddraw != ddraw.
+    if another_object_exclusive(this) {
+        return DD::ERR_NOEXCLUSIVEMODE;
+    }
     let Some(mut dd) = state().get_ddraw(this) else {
         return DD::ERR_INVALIDOBJECT;
     };
-    if !dd.restore_mode {
-        return DD::OK;
-    }
     dd.restore_mode = false;
     dd.bytes_per_pixel = 4;
     dd.mode_changed = true;
