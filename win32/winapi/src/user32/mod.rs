@@ -42,6 +42,8 @@ mod menu_track_tests;
 mod message;
 mod misc;
 mod msgbox_ex;
+#[cfg(test)]
+mod ncframe_tests;
 mod oem;
 pub(crate) mod paint;
 mod rect;

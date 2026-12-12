@@ -26,10 +26,28 @@ pub struct Window {
     /// The size the program gave the window when it can't be the host's (0 wide or high): what
     /// GetClientRect reports, while the host keeps its last size. None: the host's size.
     pub guest_size: Option<(u32, u32)>,
+    /// A display mode sized the canvas (DirectDraw's or Direct3D's SetDisplayMode): until the mode
+    /// is restored, window sizing keeps the canvas at the window's size rather than its client
+    /// area (see canvas_size).
+    pub mode_canvas: bool,
 }
 
 impl Window {
+    /// The canvas takes a display mode's size (the screen is the window): window sizing then
+    /// keeps the canvas the window's size until the mode is restored (set_mode(None)).
     pub fn resize(&mut self, ctx: &mut Context, width: u32, height: u32) {
+        self.mode_canvas = true;
+        self.fit(ctx, width, height);
+    }
+
+    /// Whether the canvas is a display mode's: a mode sized it, or a DirectDraw primary shows on
+    /// it.
+    pub fn mode_pinned(&self) -> bool {
+        self.mode_canvas || self.ddraw_primary
+    }
+
+    /// The canvas takes the window's size (its client area, or under a mode the window's).
+    pub fn fit(&mut self, ctx: &mut Context, width: u32, height: u32) {
         self.guest_size = None;
         self.width = width;
         self.height = height;
@@ -171,6 +189,9 @@ pub fn resize_host_window(ctx: &mut Context, width: u32, height: u32) {
         let mut w = w.borrow_mut();
         if (w.width, w.height) != (width, height) {
             w.resize(ctx, width, height);
+        } else {
+            // The canvas already has the mode's size: still pinned to it (review r1 (3)).
+            w.mode_canvas = true;
         }
     }
 }
@@ -389,6 +410,7 @@ impl State {
             surface: None,
             ddraw_primary: false,
             guest_size: None,
+            mode_canvas: false,
         }));
         *self.window.borrow_mut() = Some(window.clone());
         self.message_queue.borrow_mut().window = Some(window);
@@ -531,6 +553,16 @@ pub fn ShowWindow(
     });
     let was_visible = super::set_visible(hWnd, _nCmdShow);
     super::wnd::min_max_for_show(hWnd, _nCmdShow);
+    // A minimized or restored window's client area is recomputed (empty while minimized), and
+    // the host canvas follows it (Wine: dlls/win32u/window.c NtUserMinMaximize ->
+    // set_window_pos with SWP_FRAMECHANGED -> calc_ncsize; review r1 (4)).
+    let after = super::wnd::with_window(hWnd, |w| w.style);
+    if let (Some((_, old, _)), Some(new)) = (before, after)
+        && (old ^ new) & (WS_MINIMIZE | WS_MAXIMIZE) != 0
+    {
+        super::wnd::recalc_client(hWnd.to_raw());
+        resize_host_to_client(_ctx, hWnd);
+    }
     if _nCmdShow != 0 {
         super::take_host_window(_ctx, hWnd.to_raw());
     }
@@ -619,6 +651,9 @@ pub fn MoveWindow(
             bottom: Y.wrapping_add(nHeight),
         },
     );
+    // MoveWindow sizes: the client area is recomputed (Wine: NtUserMoveWindow -> set_window_pos
+    // without SWP_NOSIZE -> calc_ncsize).
+    super::wnd::recalc_client(_hWnd.to_raw());
     let Some(window) = window.as_ref().filter(|w| w.borrow().hwnd == _hWnd) else {
         drop(window);
         repaint(_hWnd);
@@ -867,6 +902,22 @@ pub fn DefWindowProcW(
         // handle_window_pos_changed). WM_WINDOWPOSCHANGING and WM_DISPLAYCHANGE: nothing.
         Err(0x47) => {
             super::fullscreen::window_pos_changed(_ctx, _hWnd.to_raw(), _lParam);
+            return 0;
+        }
+        // WM_NCCALCSIZE: the window rect at lParam (NCCALCSIZE_PARAMS' rgrc[0] with wParam TRUE)
+        // becomes the client rect; 0 (Wine: dlls/win32u/defwnd.c default_window_proc ->
+        // handle_nc_calc_size, which ignores a NULL rect).
+        Err(0x83) => {
+            let p = Ptr::<RECT>::new(_lParam);
+            if _lParam != 0 {
+                match p.read(&_ctx.memory) {
+                    Some(r) => {
+                        let c = super::wnd::nc_calc_size(_hWnd.to_raw(), r);
+                        let _ = p.write(&mut _ctx.memory, c);
+                    }
+                    None => crate::guest::bad_pointer("DefWindowProc(WM_NCCALCSIZE)", _lParam),
+                }
+            }
             return 0;
         }
         Err(0x46 | 0x7e) => return 0,
@@ -1270,22 +1321,16 @@ pub fn GetClientRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>) -> bool {
     lpRect.write(&mut ctx.memory, rect).is_some()
 }
 
-/// GetClientRect's rectangle: the desktop's; another window's own size; the host window's
-/// (its guest size, or the host's, which follows a DirectDraw display-mode change); 640x480
-/// before there is one. Window DCs' visible area (gdi32 GetClipBox) uses it too.
+/// GetClientRect's rectangle: the desktop's; a known window's client area (its window rect less
+/// its frame, the host window's too); the legacy host window's (its guest size, or the canvas,
+/// which follows a DirectDraw display-mode change); 640x480 before there is one. Window DCs' visible area (gdi32 GetClipBox) uses it too.
 pub(crate) fn client_rect_of(hWnd: HWND) -> RECT {
-    let host = state().window.borrow().as_ref().map(|w| w.borrow().hwnd);
     if hWnd.to_raw() == DESKTOP_HWND {
         desktop_rect()
-    } else if let Some(r) = super::get_rect(hWnd).filter(|_| host != Some(hWnd)) {
-        // Another window of the program: its own size (no frame here: the client area is the
-        // whole window). Wine: dlls/win32u/window.c get_client_rect.
-        RECT {
-            left: 0,
-            top: 0,
-            right: r.right.wrapping_sub(r.left).max(0),
-            bottom: r.bottom.wrapping_sub(r.top).max(0),
-        }
+    } else if let Some((w, h)) = super::wnd::client_size(hWnd.to_raw()) {
+        // A window of the program's, the host window too: its client area, the window less its
+        // frame (wnd::recalc_client). Wine: dlls/win32u/window.c get_client_rect.
+        RECT::from_size(w as u32, h as u32)
     } else {
         let window = state().window.borrow();
         match window.as_ref() {
@@ -1389,11 +1434,20 @@ fn set_window_pos(
     if uFlags & SWP_NOZORDER == 0 && _hWndInsertAfter != 0 {
         crate::faked::faked!("user32", "SetWindowPos: the z-order isn't kept");
     }
+    // Wine: dlls/win32u/window.c calc_ncsize: the client area is recomputed when the window is
+    // sized or SWP_FRAMECHANGED is given (a style change takes effect then).
+    const SWP_FRAMECHANGED: u32 = 0x20;
+    let recalc = uFlags & (SWP_FRAMECHANGED | SWP_NOSIZE) != SWP_NOSIZE;
     if uFlags & (SWP_NOSIZE | SWP_NOMOVE) == SWP_NOSIZE | SWP_NOMOVE {
+        if recalc {
+            super::wnd::recalc_client(hWnd.to_raw());
+            resize_host_to_client(ctx, hWnd);
+        }
         return true;
     }
     // Every known window keeps its rect (GetWindowRect), the host window's or not.
-    if let Some(old) = super::get_rect(hWnd) {
+    let known = super::get_rect(hWnd);
+    if let Some(old) = known {
         let (x, y) = if uFlags & SWP_NOMOVE != 0 {
             (old.left, old.top)
         } else {
@@ -1417,6 +1471,9 @@ fn set_window_pos(
                 bottom: y.wrapping_add(h),
             },
         );
+        if recalc {
+            super::wnd::recalc_client(hWnd.to_raw());
+        }
     }
     let state = state();
     let window = state.window.borrow();
@@ -1424,30 +1481,62 @@ fn set_window_pos(
         return true;
     };
     let mut window = window.borrow_mut();
-    let (x, y) = if uFlags & SWP_NOMOVE != 0 {
-        (window.x, window.y)
+    // A table window's rect was set above (its size kept by SWP_NOSIZE: the window's, frame
+    // included, not the canvas's, which is its client area; review r1 (1)). The legacy host
+    // (no table entry, no frame) takes its size from the canvas.
+    let (x, y, w, h) = if known.is_some()
+        && let Some(r) = super::get_rect(hWnd)
+    {
+        (
+            r.left,
+            r.top,
+            r.right.wrapping_sub(r.left),
+            r.bottom.wrapping_sub(r.top),
+        )
     } else {
-        (X, Y)
+        let (x, y) = if uFlags & SWP_NOMOVE != 0 {
+            (window.x, window.y)
+        } else {
+            (X, Y)
+        };
+        let (w, h) = if uFlags & SWP_NOSIZE != 0 {
+            // (The program's size: a 0x0 it gave stays 0x0.)
+            window.guest_size.unwrap_or((window.width, window.height))
+        } else {
+            (cx as u32, cy as u32)
+        };
+        let (x, y, w, h) = window_pos(x, y, w as i32, h as i32);
+        super::set_rect(
+            hWnd,
+            RECT {
+                left: x,
+                top: y,
+                right: x.wrapping_add(w),
+                bottom: y.wrapping_add(h),
+            },
+        );
+        (x, y, w, h)
     };
-    let (w, h) = if uFlags & SWP_NOSIZE != 0 {
-        // (The program's size: a 0x0 it gave stays 0x0.)
-        window.guest_size.unwrap_or((window.width, window.height))
-    } else {
-        (cx as u32, cy as u32)
-    };
-    let (x, y, w, h) = window_pos(x, y, w as i32, h as i32);
-    super::set_rect(
-        hWnd,
-        RECT {
-            left: x,
-            top: y,
-            right: x.wrapping_add(w),
-            bottom: y.wrapping_add(h),
-        },
-    );
     (window.x, window.y) = (x, y);
     host_size(ctx, &mut window, w as u32, h as u32);
     true
+}
+
+/// SWP_FRAMECHANGED without a move or size: the host canvas follows the new client area.
+fn resize_host_to_client(ctx: &mut Context, hwnd: HWND) {
+    let Some(r) = super::get_rect(hwnd) else {
+        return;
+    };
+    let window = state().window.borrow();
+    let Some(window) = window.as_ref().filter(|w| w.borrow().hwnd == hwnd) else {
+        return;
+    };
+    let mut window = window.borrow_mut();
+    let (w, h) = (
+        r.right.wrapping_sub(r.left).max(0) as u32,
+        r.bottom.wrapping_sub(r.top).max(0) as u32,
+    );
+    host_size(ctx, &mut window, w, h);
 }
 
 /// Wine: dlls/win32u/window.c SetWindowPos's checks (NtUserMoveWindow goes there too): the
@@ -1466,6 +1555,7 @@ fn window_pos(x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
 /// program's is what GetClientRect reports (Halo moves its window to 0x0 while changing video
 /// modes).
 fn host_size(ctx: &mut Context, window: &mut Window, w: u32, h: u32) {
+    let (w, h) = canvas_size(window, w, h);
     if w == 0 || h == 0 {
         log::warn!(
             "window size {w}x{h}: the host window stays {}x{}",
@@ -1474,10 +1564,35 @@ fn host_size(ctx: &mut Context, window: &mut Window, w: u32, h: u32) {
         );
         window.guest_size = Some((w, h));
     } else if (w, h) != (window.width, window.height) {
-        window.resize(ctx, w, h);
+        window.fit(ctx, w, h);
     } else {
         window.guest_size = None;
     }
+}
+
+/// The host canvas for a host window sized `w`x`h`: its client area (the window less its frame,
+/// wnd::client_size), or, while a display mode's canvas is up (Window::mode_pinned) or
+/// DirectDraw's exclusive window is being fit to the mode (fullscreen::covering_mode), the
+/// window's size, as before the frame existed: the hosted canvas shows the game's surface, not
+/// a frame around a smaller client area (faked, differs: logged once per window).
+pub(crate) fn canvas_size(window: &Window, w: u32, h: u32) -> (u32, u32) {
+    let hwnd = window.hwnd.to_raw();
+    let Some((cw, ch)) = super::wnd::client_size(hwnd) else {
+        return (w, h);
+    };
+    let (cw, ch) = (cw as u32, ch as u32);
+    if !window.mode_pinned() && !super::fullscreen::covering_mode() {
+        return (cw, ch);
+    }
+    if (cw, ch) != (w, h) && state().windows.borrow_mut().canvas_differs.insert(hwnd) {
+        log::info!("host window {hwnd:#x}: canvas {w}x{h} (the display mode's), client {cw}x{ch}");
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "under a display mode the host canvas is the window's size, not its client area (the frame isn't shown)"
+        );
+    }
+    (w, h)
 }
 
 /// Not kept; logged (a program's own error and log windows say what went wrong this way).

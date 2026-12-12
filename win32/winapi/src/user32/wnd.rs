@@ -91,6 +91,12 @@ pub struct Windows {
     /// The window CreateWindowEx is creating and its name, decoded as the call gave it (A or
     /// W): DefWindowProc's WM_NCCREATE takes it, whichever of A/W the procedure is.
     pub creating_title: Option<(u32, Vec<u16>)>,
+    /// Each window's client rect, relative to its window rect's top-left corner (recalc_client;
+    /// none: the whole window).
+    pub client: BTreeMap<u32, RECT>,
+    /// The host windows whose canvas was logged as kept at the window's size (not the client
+    /// area) under a display mode, once each.
+    pub canvas_differs: std::collections::BTreeSet<u32>,
     /// Each window's creating thread (activate.rs window_thread; absent: the main thread).
     pub threads: BTreeMap<u32, u32>,
     /// Each thread's active window (0: none), once one was activated (activate.rs).
@@ -809,14 +815,21 @@ pub fn create_window_ex(
             bottom: y.wrapping_add(h),
         };
     });
-    log::info!("CreateWindowEx({key:?}, {title:?}, {w}x{h}, style {style:#x}) = {hwnd:#x}");
+    // Its client area: the window less the style's frame (Wine: dlls/win32u/window.c
+    // create_window sends WM_NCCALCSIZE before WM_CREATE).
+    recalc_client(hwnd);
+    let (cw, ch) = client_size(hwnd).unwrap_or((w, h));
+    log::info!(
+        "CreateWindowEx({key:?}, {title:?}, {w}x{h} (client {cw}x{ch}), style {style:#x}) = {hwnd:#x}"
+    );
     state()
         .windows
         .borrow_mut()
         .threads
         .insert(hwnd, ctx.thread_id);
     if top_level && state().window.borrow().is_none() {
-        state().create_host_window(HWND::from_raw(hwnd), &title, x, y, w as u32, h as u32);
+        // The host canvas is the client area.
+        state().create_host_window(HWND::from_raw(hwnd), &title, x, y, cw as u32, ch as u32);
     } else if top_level && style & WS_VISIBLE != 0 {
         take_host_window(ctx, hwnd);
     }
@@ -849,7 +862,11 @@ pub fn create_window_ex(
         log::warn!("CreateWindowEx: creation refused by the window procedure");
         // (WM_CREATE may have activated it: Wine destroys it, so another is activated.)
         super::activate::leaving(ctx, hwnd);
-        state().windows.borrow_mut().windows.remove(&hwnd);
+        {
+            let mut ws = state().windows.borrow_mut();
+            ws.windows.remove(&hwnd);
+            ws.client.remove(&hwnd);
+        }
         super::activate::forget(hwnd);
         // The window's menu goes with it (Wine: the failed creation's NtUserDestroyWindow,
         // destroy_window's NtUserDestroyMenu).
@@ -860,12 +877,14 @@ pub fn create_window_ex(
         host_window_gone(ctx, hwnd);
         return Some(HWND::null());
     }
+    // WM_SIZE: the client area's size (Wine: dlls/win32u/window.c create_window).
+    let (cw, ch) = client_size(hwnd).unwrap_or((w, h));
     send_message(
         ctx,
         hwnd,
         WM_SIZE,
         0,
-        (h as u32) << 16 | (w as u32 & 0xffff),
+        (ch as u32) << 16 | (cw as u32 & 0xffff),
     );
     send_message(
         ctx,
@@ -1006,6 +1025,8 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     super::menu::set_host_menu(hwnd, 0);
     let mut ws = state().windows.borrow_mut();
     ws.windows.remove(&hwnd);
+    ws.client.remove(&hwnd);
+    ws.canvas_differs.remove(&hwnd);
     ws.props.retain(|(h, _), _| *h != hwnd);
     // A destroyed window loses the capture and the focus (Wine: dlls/win32u/window.c
     // destroy_window: release_capture, and the focus leaves it). The focus goes back to the
@@ -1366,11 +1387,14 @@ pub fn take_host_window(ctx: &mut Context, hwnd: u32) {
     let mut host = host.borrow_mut();
     host.hwnd = HWND::from_raw(hwnd);
     let (w, h) = (
-        (rect.right - rect.left).max(1) as u32,
-        (rect.bottom - rect.top).max(1) as u32,
+        rect.right.wrapping_sub(rect.left).max(1) as u32,
+        rect.bottom.wrapping_sub(rect.top).max(1) as u32,
     );
+    // The canvas: the new host's client area (or under a display mode its window's size).
+    let (w, h) = super::window::canvas_size(&host, w, h);
+    let (w, h) = (w.max(1), h.max(1));
     if (w, h) != (host.width, host.height) {
-        host.resize(ctx, w, h);
+        host.fit(ctx, w, h);
     }
     drop(host);
     // The host window now shows it: all of it is exposed.
@@ -1479,36 +1503,232 @@ pub fn get_rect(hwnd: HWND) -> Option<RECT> {
     with_window(hwnd, |w| w.rect)
 }
 
-#[win32_derive::dllexport]
-pub fn AdjustWindowRect(_ctx: &mut Context, _lpRect: u32, _dwStyle: u32, _bMenu: bool) -> bool {
-    // Windows have no frame: the client area is the whole window (as AdjustWindowRectEx;
-    // issue 1032: unlogged).
-    crate::faked::faked!(
-        "user32",
-        "AdjustWindowRect: the rect unchanged (windows have no frame, caption or menu bar)"
-    );
-    true
+// ---- the non-client frame (issue 1337)
+
+const WS_BORDER: u32 = 0x0080_0000;
+const WS_DLGFRAME: u32 = 0x0040_0000;
+const WS_CAPTION: u32 = 0x00c0_0000;
+const WS_THICKFRAME: u32 = 0x0004_0000;
+const WS_VSCROLL: u32 = 0x0020_0000;
+const WS_HSCROLL: u32 = 0x0010_0000;
+const WS_EX_DLGMODALFRAME: u32 = 0x1;
+const WS_EX_TOOLWINDOW: u32 = 0x80;
+const WS_EX_CLIENTEDGE: u32 = 0x200;
+const WS_EX_STATICEDGE: u32 = 0x2_0000;
+const WS_EX_LEFTSCROLLBAR: u32 = 0x4000;
+
+/// Grow a client rect to its window's rect: the frame, caption, menu bar and client edge the
+/// style has. The sizes are GetSystemMetrics' (SPI_GETNONCLIENTMETRICS' iBorderWidth is the
+/// thick frame's extra border, SM_CXFRAME less SM_CXDLGFRAME; SM_CYCAPTION, SM_CYSMCAPTION
+/// and SM_CYMENU are iCaptionHeight, iSmCaptionHeight and iMenuHeight plus one).
+// Wine: dlls/win32u/defwnd.c adjust_window_rect (the same rules: outer frame, resize border,
+// the other border, caption, menu, client edge).
+pub(crate) fn adjust_window_rect(rect: RECT, style: u32, menu: bool, ex_style: u32) -> RECT {
+    use super::misc::system_metric as m;
+    let mut adjust: i32 = 0;
+    if ex_style & (WS_EX_STATICEDGE | WS_EX_DLGMODALFRAME) == WS_EX_STATICEDGE {
+        adjust = 1;
+    } else if ex_style & WS_EX_DLGMODALFRAME != 0 || style & (WS_THICKFRAME | WS_DLGFRAME) != 0 {
+        adjust = 2;
+    }
+    if style & WS_THICKFRAME != 0 {
+        adjust = adjust.wrapping_add(m(32).wrapping_sub(m(7))); // SM_CXFRAME - SM_CXDLGFRAME: iBorderWidth
+    }
+    if style & (WS_BORDER | WS_DLGFRAME) != 0 || ex_style & WS_EX_DLGMODALFRAME != 0 {
+        adjust = adjust.wrapping_add(1);
+    }
+    let mut r = RECT {
+        left: rect.left.wrapping_sub(adjust),
+        top: rect.top.wrapping_sub(adjust),
+        right: rect.right.wrapping_add(adjust),
+        bottom: rect.bottom.wrapping_add(adjust),
+    };
+    if style & WS_CAPTION == WS_CAPTION {
+        // SM_CYSMCAPTION for a tool window, else SM_CYCAPTION
+        let caption = if ex_style & WS_EX_TOOLWINDOW != 0 {
+            m(51)
+        } else {
+            m(4)
+        };
+        r.top = r.top.wrapping_sub(caption);
+    }
+    if menu {
+        r.top = r.top.wrapping_sub(m(15)); // SM_CYMENU
+    }
+    if ex_style & WS_EX_CLIENTEDGE != 0 {
+        let (cx, cy) = (m(45), m(46)); // SM_CXEDGE, SM_CYEDGE
+        r = RECT {
+            left: r.left.wrapping_sub(cx),
+            top: r.top.wrapping_sub(cy),
+            right: r.right.wrapping_add(cx),
+            bottom: r.bottom.wrapping_add(cy),
+        };
+    }
+    r
 }
 
-/// AdjustWindowRectEx: the rect unchanged. Windows here have no non-client area (no frame,
-/// caption or menu bar: GetClientRect is the whole window), so the window a program sizes from
-/// its client rect must be that rect (faked: Wine's dlls/win32u/defwnd.c adjust_window_rect
-/// grows it by the frame, caption and menu bar, whose areas Wine's windows have).
+/// DefWindowProc's WM_NCCALCSIZE: a window rect (in its parent's coordinates) less the frame of
+/// `hwnd`'s style, menu bar, client edge and scroll bars, which is its client rect there. A
+/// minimized window's client area is empty. The menu bar is one line (SM_CYMENU).
+// Wine: dlls/win32u/defwnd.c handle_nc_calc_size (get_menu_bar_height lays the menu out; one
+// line of SM_CYMENU here).
+pub(crate) fn nc_calc_size(hwnd: u32, win_rect: RECT) -> RECT {
+    use super::misc::system_metric as m;
+    const WS_MINIMIZE: u32 = 0x2000_0000;
+    let Some((style, ex_style, id)) =
+        with_window(HWND::from_raw(hwnd), |w| (w.style, w.ex_style, w.id))
+    else {
+        return win_rect;
+    };
+    let mut r = win_rect;
+    if style & WS_MINIMIZE != 0 {
+        r.right = r.left;
+        r.bottom = r.top;
+        return r;
+    }
+    let frame = adjust_window_rect(RECT::default(), style, false, ex_style & !WS_EX_CLIENTEDGE);
+    r.left = r.left.wrapping_sub(frame.left);
+    r.top = r.top.wrapping_sub(frame.top);
+    r.right = r.right.wrapping_sub(frame.right);
+    r.bottom = r.bottom.wrapping_sub(frame.bottom);
+    // A top-level window's menu (its id field holds the HMENU).
+    if style & (WS_CHILD | WS_POPUP) != WS_CHILD && id != 0 {
+        r.top = r.top.wrapping_add(m(15)); // SM_CYMENU
+    }
+    if ex_style & WS_EX_CLIENTEDGE != 0 {
+        let (cx, cy) = (m(45), m(46));
+        if r.right.wrapping_sub(r.left) > cx.wrapping_mul(2)
+            && r.bottom.wrapping_sub(r.top) > cy.wrapping_mul(2)
+        {
+            r = RECT {
+                left: r.left.wrapping_add(cx),
+                top: r.top.wrapping_add(cy),
+                right: r.right.wrapping_sub(cx),
+                bottom: r.bottom.wrapping_sub(cy),
+            };
+        }
+    }
+    if style & WS_VSCROLL != 0 && r.right.wrapping_sub(r.left) >= m(2) {
+        if ex_style & WS_EX_LEFTSCROLLBAR != 0 {
+            r.left = r.left.wrapping_add(m(2)); // SM_CXVSCROLL
+        } else {
+            r.right = r.right.wrapping_sub(m(2));
+        }
+    }
+    if style & WS_HSCROLL != 0 && r.bottom.wrapping_sub(r.top) > m(3) {
+        r.bottom = r.bottom.wrapping_sub(m(3)); // SM_CYHSCROLL
+    }
+    if r.top > r.bottom {
+        r.bottom = r.top;
+    }
+    if r.left > r.right {
+        r.right = r.left;
+    }
+    r
+}
+
+/// Recompute `hwnd`'s client area from its window rect and current style (what Windows does
+/// with WM_NCCALCSIZE at creation and on a SetWindowPos that sizes the window or has
+/// SWP_FRAMECHANGED; Wine: dlls/win32u/window.c calc_ncsize). WM_NCCALCSIZE isn't sent to the
+/// window procedure: the client area is DefWindowProc's (faked).
+pub(crate) fn recalc_client(hwnd: u32) {
+    let Some(rect) = get_rect(HWND::from_raw(hwnd)) else {
+        return;
+    };
+    crate::faked::faked!(
+        "user32",
+        "WM_NCCALCSIZE isn't sent to the window procedure: the client area is DefWindowProc's (the style's frame)"
+    );
+    let c = nc_calc_size(hwnd, rect);
+    // Kept relative to the window's top-left corner, so a move keeps it.
+    let rel = RECT {
+        left: c.left.wrapping_sub(rect.left),
+        top: c.top.wrapping_sub(rect.top),
+        right: c.right.wrapping_sub(rect.left),
+        bottom: c.bottom.wrapping_sub(rect.top),
+    };
+    state().windows.borrow_mut().client.insert(hwnd, rel);
+}
+
+/// A known window's client rect in its parent's coordinates: its window rect less the frame
+/// computed when it was last sized (recalc_client), the whole window for one never computed.
+pub(crate) fn client_rect_in_parent(hwnd: u32) -> Option<RECT> {
+    let rect = get_rect(HWND::from_raw(hwnd))?;
+    let rel = state().windows.borrow().client.get(&hwnd).copied();
+    Some(match rel {
+        Some(c) => RECT {
+            left: rect.left.wrapping_add(c.left),
+            top: rect.top.wrapping_add(c.top),
+            right: rect.left.wrapping_add(c.right),
+            bottom: rect.top.wrapping_add(c.bottom),
+        },
+        None => rect,
+    })
+}
+
+/// A known window's client size (width, height), never negative.
+pub(crate) fn client_size(hwnd: u32) -> Option<(i32, i32)> {
+    let c = client_rect_in_parent(hwnd)?;
+    Some((
+        c.right.wrapping_sub(c.left).max(0),
+        c.bottom.wrapping_sub(c.top).max(0),
+    ))
+}
+
+/// Whether the window AdjustWindowRect(Ex) sizes is (or will be) the legacy host window: a
+/// class was registered by the legacy RegisterClass path (no class windows: Red Alert,
+/// StarCraft), and the host window is not a table window (or there is none yet).
+fn legacy_host_frameless() -> bool {
+    if !state().windows.borrow().legacy_class {
+        return false;
+    }
+    let host = state().window.borrow().as_ref().map(|w| w.borrow().hwnd);
+    host.is_none_or(|h| get_rect(h).is_none())
+}
+
+/// AdjustWindowRect(Ex)'s rect at `p`, grown by the frame (adjust_window_rect). A bad pointer:
+/// FALSE (Windows faults).
+fn adjust_guest_rect(ctx: &mut Context, p: u32, style: u32, menu: bool, ex_style: u32) -> bool {
+    let ptr = Ptr::<RECT>::new(p);
+    let Some(rect) = ptr.read(&ctx.memory).filter(|_| p != 0) else {
+        crate::guest::bad_pointer("AdjustWindowRectEx", p);
+        return false;
+    };
+    if legacy_host_frameless() {
+        // The legacy RegisterClass host window has no frame (its client area is the whole
+        // window, canvas and GetClientRect): the rect a program sizes that window from is its
+        // client rect, unchanged (review r1 (2)).
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "AdjustWindowRect(Ex): the rect is unchanged for the legacy RegisterClass host window, which has no frame (Wine grows it by the frame)"
+        );
+        return true;
+    }
+    ptr.write(
+        &mut ctx.memory,
+        adjust_window_rect(rect, style, menu, ex_style),
+    )
+    .is_some()
+}
+
+/// Wine: dlls/user32/sysparams.c AdjustWindowRect -> NtUserAdjustWindowRect(rect, style, menu,
+/// 0) -> dlls/win32u/defwnd.c adjust_window_rect.
+#[win32_derive::dllexport]
+pub fn AdjustWindowRect(ctx: &mut Context, lpRect: u32, dwStyle: u32, bMenu: bool) -> bool {
+    adjust_guest_rect(ctx, lpRect, dwStyle, bMenu, 0)
+}
+
+/// Wine: dlls/user32/sysparams.c AdjustWindowRectEx -> dlls/win32u/defwnd.c adjust_window_rect.
 #[win32_derive::dllexport]
 pub fn AdjustWindowRectEx(
-    _ctx: &mut Context,
-    _lpRect: u32,
+    ctx: &mut Context,
+    lpRect: u32,
     dwStyle: u32,
     bMenu: bool,
     dwExStyle: u32,
 ) -> bool {
-    if dwStyle & 0x00c4_0000 != 0 || bMenu || dwExStyle & 0x2_0201 != 0 {
-        crate::faked::faked!(
-            "user32",
-            "AdjustWindowRect(Ex): no non-client frame here, the rect is unchanged"
-        );
-    }
-    true
+    adjust_guest_rect(ctx, lpRect, dwStyle, bMenu, dwExStyle)
 }
 
 /// Wine: dlls/win32u/input.c NtUserSetActiveWindow (activate.rs set_active): the previous
