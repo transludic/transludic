@@ -760,8 +760,15 @@ impl Retrace {
         const STALL_NS: u64 = 2_000_000;
         let gap = host_ns.saturating_sub(self.last_ns.swap(host_ns, Ordering::Relaxed));
         let now = host_ns.saturating_sub(self.phase.load(Ordering::Relaxed));
-        let (frame, t) = (now / FRAME_NS, now % FRAME_NS);
-        let line = (t + self.reads.fetch_add(1, Ordering::Relaxed) * PULSE_NS) % LINE_NS;
+        let (frame, t) = (
+            now.checked_div(FRAME_NS).unwrap_or(0),
+            now.checked_rem(FRAME_NS).unwrap_or(0),
+        );
+        let pulses = self
+            .reads
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(PULSE_NS);
+        let line = t.wrapping_add(pulses).checked_rem(LINE_NS).unwrap_or(0);
         let last = self.last.load(Ordering::Relaxed);
         let missed = frame != (last & !(1 << 63)) && last >> 63 == 0;
         let (frame, v) = if t < RETRACE_NS {
