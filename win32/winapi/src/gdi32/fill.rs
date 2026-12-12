@@ -228,8 +228,9 @@ pub(crate) fn solid_rect(
 ) {
     let (bw, bh) = (i64::from(bmp.width), i64::from(bmp.height));
     let (x0, x1, y0, y1) = (i64::from(x0), i64::from(x1), i64::from(y0), i64::from(y1));
-    let (left, right) = (x0.min(x1).clamp(0, bw), x0.max(x1).clamp(0, bw));
-    let (top, bottom) = (y0.min(y1).clamp(0, bh), y0.max(y1).clamp(0, bh));
+    // max-then-min, not clamp: clamp panics if a bad header leaves the bound below 0.
+    let (left, right) = (x0.min(x1).max(0).min(bw), x0.max(x1).max(0).min(bw));
+    let (top, bottom) = (y0.min(y1).max(0).min(bh), y0.max(y1).max(0).min(bh));
     if left >= right || top >= bottom {
         return;
     }
@@ -282,7 +283,7 @@ fn get_px(line: &[u8], x: usize, bpp: u32) -> u32 {
         }
         _ => {
             let i = x.saturating_mul(4);
-            (0..4).fold(0, |v, k| v | byte(i.saturating_add(k)) << (8 * k))
+            u32::from_le_bytes([0, 1, 2, 3].map(|k| byte(i.saturating_add(k)) as u8))
         }
     }
 }
@@ -308,10 +309,10 @@ fn set_px(line: &mut [u8], x: usize, bpp: u32, v: u32) {
             put(x >> 1, keep, b);
         }
         _ => {
-            let n = (bpp / 8) as usize;
+            let n = (bpp >> 3) as usize;
             let at = x.saturating_mul(n);
-            for k in 0..n {
-                put(at.saturating_add(k), 0, v.wrapping_shr(8 * k as u32) as u8);
+            for (k, b) in v.to_le_bytes().into_iter().take(n).enumerate() {
+                put(at.saturating_add(k), 0, b);
             }
         }
     }
