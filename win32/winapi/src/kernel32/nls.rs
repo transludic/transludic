@@ -236,6 +236,12 @@ fn casemap(table: usize, ch: u16) -> u16 {
     ch.wrapping_add(d as u16)
 }
 
+/// One UTF-16 unit through the default case map, as LCMapStringW's LCMAP_LOWERCASE (`lower`)
+/// or LCMAP_UPPERCASE maps it (CharLowerBuffA/CharUpperBuffA in user32).
+pub(crate) fn case_map(ch: u16, lower: bool) -> u16 {
+    casemap(case_table(lower), ch)
+}
+
 /// Wine: dlls/kernelbase/locale.c casemap_high (a surrogate pair's code point, mapped; the
 /// caller passes a high and a low surrogate).
 fn casemap_high(table: usize, high: u16, low: u16) -> u32 {

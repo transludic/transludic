@@ -14,10 +14,7 @@ fn put_a(ctx: &mut runtime::Context, addr: u32, s: &[u8]) {
 
 /// A fresh current directory of the test's own.
 fn own_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("winapi-k32retro-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_current_dir(&dir).unwrap();
-    dir
+    super::test_tmpdir::fresh_dir(&format!("winapi-k32retro-{tag}"))
 }
 
 /// The mapping allocator over a test's `size` bytes of memory, with the low 64 KB taken as in a

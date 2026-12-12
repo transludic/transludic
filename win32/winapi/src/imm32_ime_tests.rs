@@ -24,6 +24,7 @@ fn window(hwnd: u32) {
         style: 0,
         ex_style: 0,
         parent: 0,
+        owner: 0,
         id: 0,
         hinstance: 0,
         userdata: 0,
@@ -31,6 +32,7 @@ fn window(hwnd: u32) {
         rect: crate::RECT::default(),
         visible: false,
         style_hidden: false,
+        tid: 0,
     };
     crate::user32::state()
         .windows

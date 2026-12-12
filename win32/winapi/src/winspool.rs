@@ -50,8 +50,9 @@ fn put_u32(ctx: &mut Context, addr: u32, v: u32) {
 
 /// OpenPrinterA/W: no printer is installed, so no name opens one.
 /// - A NULL handle pointer: FALSE, ERROR_INVALID_PARAMETER.
-/// - Any printer name: *phPrinter = NULL, FALSE, ERROR_INVALID_PRINTER_NAME (Wine's tests/info.c
-///   test_OpenPrinter); an empty name ERROR_INVALID_PARAMETER, as a Wine 12 run gives.
+/// - Any printer name, the empty one too: *phPrinter = NULL, FALSE, ERROR_INVALID_PRINTER_NAME
+///   (Wine's tests/info.c test_OpenPrinter; for the empty name its NT answer, where Wine 12
+///   itself gives ERROR_INVALID_PARAMETER).
 /// - NULL (the local print server): Windows and Wine hand out a server handle; here it is
 ///   refused as Windows 9x did (FALSE, ERROR_INVALID_PARAMETER, which Wine's test accepts),
 ///   faked: nothing could be done with it but close it.
@@ -204,7 +205,7 @@ mod wine_tests {
     /// 3735928559" (the last error untouched). An empty name: ERROR_INVALID_PRINTER_NAME, NT's
     /// answer as Wine's tests/info.c test_OpenPrinter records it (Wine 12 gives 87; Microsoft's
     /// behaviour is followed).
-    // provenance: clean tools/wineprobe/tlj_misc1.c (Wine 12 run outputs)
+    // provenance: clean tools/wineprobe/tlj_misc1.c (Wine 12 run outputs), except the empty name's 1801: wine-data dlls/winspool.drv/tests/info.c test_OpenPrinter (its NT note)
     #[test]
     fn open_printer_as_wine() {
         let mut ctx = crate::test_util::context();
@@ -217,6 +218,7 @@ mod wine_tests {
         assert_eq!(ctx.memory.read::<u32>(out), 0);
         crate::guest::write_bytes(&mut ctx.memory, 0x2200, b"\0");
         ctx.memory.write::<u32>(out, 0xdeadbeef);
+        crate::kernel32::set_last_error(0xdeadbeef);
         assert!(!super::OpenPrinterA(&mut ctx, 0x2200, out, 0));
         assert_eq!(crate::kernel32::GetLastError(&mut ctx), 1801);
         assert_eq!(ctx.memory.read::<u32>(out), 0);

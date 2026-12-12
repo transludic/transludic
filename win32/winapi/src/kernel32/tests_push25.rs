@@ -39,10 +39,7 @@ fn w(s: &str) -> Vec<u16> {
 }
 
 fn own_dir(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("winapi-k32cov-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_current_dir(&dir).unwrap();
-    dir
+    super::test_tmpdir::fresh_dir(&format!("winapi-k32cov-{tag}"))
 }
 
 // ---- push25: functions winapi lacked or stubbed, against Wine 12
