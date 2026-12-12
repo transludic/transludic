@@ -22,6 +22,7 @@ mod bios;
 mod dpmi;
 mod int21;
 mod isrstack;
+mod pace;
 mod ports;
 mod real;
 mod retro;

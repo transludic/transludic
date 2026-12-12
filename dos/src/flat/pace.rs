@@ -16,6 +16,18 @@
 //! not frames (Build interpolates what it draws between them), so it does the same work: fewer
 //! frames are drawn, not fewer ticks played. Duke's demos play out the same.
 //!
+//! The wait isn't where the frame is found (issue 1525): that is the program's first call after
+//! its frame copy, systematically inside the code that drew the frame, and every interrupt the
+//! wait delivers would find the program in that same state. X-COM's flip (402175) locks its timer
+//! handler's mouse read ([461390]) around the cursor it draws and the copy, so with every tick
+//! delivered there no click ever landed; on a real machine ticks come at any instruction. So the
+//! frame is presented at once and the wait is owed until the program has left the function it
+//! was in when the frame was found (its stack pointer above that call's), or for at most
+//! MAX_DEFER more returns (a main loop that copies the frame itself never leaves). It is checked
+//! each time the function the trampoline entered returns (runtime::interrupt::request_after_return);
+//! a program whose code never goes through the trampoline so (dispatcher-form code) waits at its
+//! next frame, as before.
+//!
 //! THESEUS_DOS_IDLE=0 turns it off (frames as before: presented 70 times a second from the
 //! video memory, the program never waits). THESEUS_DOS_FPS=N paces natively at N (default 60).
 
@@ -58,10 +70,18 @@ thread_local! {
     static DUE_NS: Cell<u64> = const { Cell::new(0) };
     /// Waiting now (a frame finished in an interrupt handler run meanwhile doesn't wait again).
     static WAITING: Cell<bool> = const { Cell::new(false) };
+    /// A wait owed (see the top): the program's ESP at the call where the frame was found, and
+    /// the calls deferred so far.
+    static OWED: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
 }
 
+/// The most returns a frame's wait is deferred for while the program stays in the function that
+/// finished the frame.
+const MAX_DEFER: u32 = 64;
+
 /// `n` frames finished since the program's last call (runtime::dos::take_frames): present the
-/// frame, then wait for the next refresh.
+/// frame, and owe the wait for the next refresh (serve_owed). A wait still owed from the frame
+/// before is waited now.
 pub fn frames_done(ctx: &mut Context, n: u32) {
     stats::add(Stat::Drawn, n);
     if !on() {
@@ -72,6 +92,38 @@ pub fn frames_done(ctx: &mut Context, n: u32) {
     if WAITING.get() || !runtime::dos::interrupts_enabled() || state().in_irq {
         return;
     }
+    if OWED.take().is_some() {
+        wait_refresh(ctx);
+    }
+    OWED.set(Some((ctx.cpu.regs.esp, 0)));
+    // Back once the function being entered returns, to see whether the program has left.
+    runtime::interrupt::request_after_return();
+}
+
+/// At the program's calls while a frame's wait is owed (serve_interrupts): wait once the program
+/// has left the function it was in when the frame was found, or after MAX_DEFER returns; until
+/// then, come back when the function being entered returns.
+pub fn serve_owed(ctx: &mut Context) {
+    let Some((esp, calls)) = OWED.get() else {
+        return;
+    };
+    if WAITING.get() || state().in_irq {
+        return;
+    }
+    // ESP at a call in that function is `esp` (+4 back in it after the call returned).
+    if ctx.cpu.regs.esp > esp.saturating_add(4) || calls >= MAX_DEFER {
+        OWED.set(None);
+        if runtime::dos::interrupts_enabled() {
+            wait_refresh(ctx);
+        }
+    } else {
+        OWED.set(Some((esp, calls + 1)));
+        runtime::interrupt::request_after_return();
+    }
+}
+
+/// Wait for the next refresh (at most MAX_WAIT_NS), delivering interrupts as they come due.
+fn wait_refresh(ctx: &mut Context) {
     WAITING.set(true);
     let start = host::host().time_ns();
     match host::refresh_count() {

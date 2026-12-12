@@ -203,6 +203,9 @@ impl Context {
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
         let ret = self.dispatch(pc);
         self.depth = depth;
+        if interrupt::take_after_return() {
+            interrupt::request();
+        }
         self.indirect32(ret)
     }
 
