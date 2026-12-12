@@ -23,6 +23,9 @@ struct Entry {
     proc_: u32,
     /// ddraw's procedure, as installed (Wine: wined3d_wndproc).
     hook: u32,
+    /// The DLL whose DirectDraw object owns the window (Wine: entry->device): "ddraw" or "d3d6",
+    /// whose activation handling WM_ACTIVATEAPP runs.
+    dll: &'static str,
     /// The device still owns the window (Wine: entry->device != NULL). An entry whose window got
     /// another procedure after ddraw's stays, inactive, when the device lets the window go: the
     /// hook (if the program still calls it) then only passes messages on.
@@ -49,9 +52,27 @@ fn find(window: u32) -> Option<Entry> {
 /// wined3d_device_acquire_focus_window: subclass `window` with `dll`'s DDrawWindowProc. A window
 /// already in the table keeps its procedure (Wine's wined3d_register_window returns early for an
 /// entry it has, even an inactive one: ddraw1.c test_wndproc, SetWindowLongPtr after the second
-/// DDSCL_EXCLUSIVE returns DefWindowProcA, not ddraw's procedure). Wine's SetWindowPos(window,
-/// 0, ..., SWP_NOSIZE | SWP_NOMOVE) and screensaver switch-off aren't done (faked).
-pub fn acquire(window: u32, dll: &str) {
+/// DDSCL_EXCLUSIVE returns DefWindowProcA, not ddraw's procedure). Then, whether or not the
+/// window was subclassed here, Wine's SetWindowPos(window, 0, 0, 0, 0, 0, SWP_NOSIZE |
+/// SWP_NOMOVE): without SWP_NOACTIVATE it activates the window and makes it the foreground one
+/// (tests/ddrawmodes.c:708 and :914, issue 1385). The screensaver switch-off isn't done (faked).
+pub fn acquire(ctx: &mut Context, window: u32, dll: &'static str) {
+    subclass(window, dll);
+    use crate::user32::fullscreen::{SWP_NOMOVE, SWP_NOSIZE};
+    crate::user32::SetWindowPos(
+        ctx,
+        crate::user32::HWND::from_raw(window),
+        0, // HWND_TOP
+        0,
+        0,
+        0,
+        0,
+        SWP_NOSIZE | SWP_NOMOVE,
+    );
+}
+
+/// acquire's wined3d_register_window part.
+fn subclass(window: u32, dll: &'static str) {
     // Entries whose window is gone (Wine keeps them; handles aren't reused there, ours could be).
     table().retain(|e| crate::user32::window_proc(e.window).is_some());
     if find(window).is_some() {
@@ -75,12 +96,13 @@ pub fn acquire(window: u32, dll: &str) {
     };
     crate::faked::faked!(
         "ddraw",
-        "SetCooperativeLevel(DDSCL_EXCLUSIVE): no SetWindowPos z-order touch or screensaver switch-off on taking the focus window"
+        "SetCooperativeLevel(DDSCL_EXCLUSIVE): no screensaver switch-off on taking the focus window"
     );
     table().push(Entry {
         window,
         proc_: old,
         hook,
+        dll,
         active: true,
     });
 }
@@ -113,14 +135,14 @@ pub fn window_proc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: 
     if e.active {
         match msg {
             WM_DESTROY => release(hwnd),
-            // Wine: wined3d_swapchain_activate refits the window and re-applies the mode on
-            // activation and, on deactivation, restores the desktop's mode, marks the device lost
-            // and minimizes the window (issue 1239). Here the display never leaves the program.
-            WM_ACTIVATEAPP => crate::faked::faked!(
-                kind: "differs",
-                "ddraw",
-                "exclusive-mode WM_ACTIVATEAPP: no window refit, mode switch or device loss (issue 1239)"
-            ),
+            // Wine: dlls/wined3d/device.c device_process_message -> dlls/wined3d/swapchain.c
+            // wined3d_swapchain_activate (and dlls/ddraw/ddraw.c device_parent_activate): on activation the
+            // window is refitted and ddraw's mode reapplied; on deactivation the registry's mode
+            // comes back, the device is lost and the window minimized (issue 1239).
+            WM_ACTIVATEAPP => match e.dll {
+                "d3d6" => crate::d3d6::activate_app(ctx, hwnd, wparam != 0),
+                _ => super::methods::activate_app(ctx, hwnd, wparam != 0),
+            },
             // WM_DISPLAYCHANGE (Wine: device_parent_mode_changed marks the surfaces for
             // restoring): SetDisplayMode marks them itself here (DirectDraw::mode_changed).
             _ => {}

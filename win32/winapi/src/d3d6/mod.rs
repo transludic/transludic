@@ -326,6 +326,13 @@ pub struct State {
     /// ddraw->dest_window with DDSCL_EXCLUSIVE in cooperative_level): its procedure is ddraw's
     /// (crate::ddraw::focus_window).
     pub exclusive_window: Option<u32>,
+    /// A SetCooperativeLevel is running (Wine: DDRAW_SCL_RECURSIVE): one the program makes from
+    /// a message it sends (WM_ACTIVATEAPP) returns DD_OK doing nothing.
+    pub scl_recursive: bool,
+    /// The exclusive window lost activation (Wine: DDRAW_DEVICE_STATE_LOST): only then does its
+    /// WM_ACTIVATEAPP(TRUE) set the mode again (activate_app). An exclusive SetCooperativeLevel
+    /// or the activation clears it.
+    pub device_lost: bool,
     /// The primary surface and the back buffer of its flipping chain.
     pub primary: u32,
     /// The palette attached to the primary surface (SetPalette): an 8-bit mode's screen
