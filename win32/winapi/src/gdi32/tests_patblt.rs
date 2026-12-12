@@ -183,8 +183,9 @@ fn pat_blt_palettized() {
     crate::test_util::in_own_process(concat!(module_path!(), "::pat_blt_palettized"), || {
         let mut ctx = setup();
         let ctx = &mut ctx;
-        // rgb_to_pixel_colortable: the nearest entry, (250, 0, 0) -> 1.
-        let table = [0x000000, 0xff0000, 0x00ff00, 0x0000ff];
+        // rgb_to_pixel_colortable: the nearest entry, (250, 0, 0) -> 1. The entries are
+        // COLORREFs (0x00bbggrr): dib() writes byte 16 as the RGBQUAD's blue.
+        let table = [0x000000, 0x0000ff, 0x00ff00, 0xff0000];
         let (dc, bits) = dib(ctx, 4, 1, 8, &table);
         let b = solid(ctx, 250, 0, 0);
         gdi32::SelectObject(ctx, dc, b);
