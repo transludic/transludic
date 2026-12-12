@@ -119,6 +119,21 @@ impl Module {
         self.is_dos()
     }
 
+    /// Whether this module's code can be translated in the requested mode: 64-bit code in
+    /// function mode only, real-mode (segment-addressed) code in block mode only. Function
+    /// mode has no 16-bit call path (16-bit pushes, seg:ofs targets) (issue 1502).
+    pub fn check_mode(&self, functions: bool) -> anyhow::Result<()> {
+        if self.bitness() == 64 && !functions {
+            anyhow::bail!("64-bit code is translated in function mode only (--functions)");
+        }
+        if self.segment_addressed() && functions {
+            anyhow::bail!(
+                "real-mode (16-bit) code is translated in block mode only: drop --functions"
+            );
+        }
+        Ok(())
+    }
+
     pub fn local_addr(&self, addr: u32) -> IP {
         match self {
             Module::DOS(m) => IP::Seg((m.load_segment, addr as u16).into()),
@@ -702,6 +717,7 @@ impl State {
         abi_trust: bool,
         out_dir: &str,
     ) -> anyhow::Result<()> {
+        self.module.check_mode(functions)?;
         self.dump_blocks();
         self.detect_smc();
         if REPORT_INDIRECT.load(std::sync::atomic::Ordering::Relaxed) {
