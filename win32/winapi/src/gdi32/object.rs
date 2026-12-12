@@ -425,9 +425,12 @@ fn stock_object(_ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOB
 }
 
 #[win32_derive::dllexport]
-pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
+pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     // Wine: dlls/gdi32/objects.c SelectObject: an unknown DC is NULL with ERROR_INVALID_HANDLE
     // (gdi32/dc.c get_dc_attr); an unknown object selects nothing (NULL).
+    // A new DC's brush, handed back by its first brush selection (before the lock: GetStockObject
+    // takes it).
+    let white = GetStockObject(ctx, Ok(GetStockObjectArg::WHITE_BRUSH));
     let state = &mut *gdi32::lock();
     if state.dcs.get(hdc).is_none() {
         crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
@@ -454,8 +457,11 @@ pub fn SelectObject(_ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
             dc.pen = (h, pen.clone());
             prev
         }
-        // Brushes don't affect anything drawn here.
-        Object::Brush(_) => HGDIOBJ::null(),
+        // Wine: dlls/win32u/brush.c NtGdiSelectBrush: the previous brush (PatBlt fills with it).
+        Object::Brush(_) => {
+            let prev = std::mem::replace(&mut dc.brush, h);
+            if prev.is_null() { white } else { prev }
+        }
         Object::Font(_) => HGDIOBJ::null(), // select_font, above
         // SelectPalette selects palettes.
         Object::Palette(_) => HGDIOBJ::null(),

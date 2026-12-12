@@ -104,6 +104,7 @@ mod clip;
 pub use clip::*;
 mod brush;
 pub use brush::*;
+pub(crate) mod fill;
 #[cfg(test)]
 mod font_language_tests;
 #[cfg(test)]
@@ -116,5 +117,7 @@ mod tests_gdifix;
 mod tests_get_pixel;
 #[cfg(test)]
 mod tests_memory_dib;
+#[cfg(test)]
+mod tests_patblt;
 #[cfg(test)]
 mod tests_strict_gate;
