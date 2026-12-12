@@ -1132,4 +1132,20 @@ mod tests {
         assert_eq!(h, -lh);
         assert_eq!(ctx.memory.read::<i32>(RECT + 12), -lh);
     }
+
+    /// Wine text.c DrawTextExW sets invert_y only in GM_COMPATIBLE (issue 1479): in GM_ADVANCED a
+    /// y-up mapping still lays lines out with a positive height.
+    #[test]
+    fn calcrect_y_up_mapping_advanced_mode_stays_positive() {
+        let mut ctx = context();
+        let hdc = dc(&mut ctx, 60, 40);
+        assert_ne!(gdi32::SetGraphicsMode(&mut ctx, hdc, gdi32::GM_ADVANCED), 0);
+        assert_ne!(gdi32::SetMapMode(&mut ctx, hdc, gdi32::MM_HIENGLISH), 0);
+        put_w(&mut ctx, "ab");
+        set_rect(&mut ctx, [0, 0, 1000, 0]);
+        let lh = gdi32::dc_text_metrics(hdc).unwrap().height;
+        let h = DrawTextW(&mut ctx, hdc, STR, 2, RECT, DT_CALCRECT | DT_NOCLIP);
+        assert_eq!(h, lh);
+        assert_eq!(ctx.memory.read::<i32>(RECT + 12), lh);
+    }
 }
