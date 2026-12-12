@@ -1053,8 +1053,11 @@ impl State {
         // A one-shot that ends in this chunk is heard until the output queued before it and
         // this chunk have played (at most: the chunk's frames past its end are silence).
         let now = host::host().time();
-        let queued = u64::from(self.stream().queued_bytes() / HOST_FRAME_BYTES);
-        let tail_ms = (queued.saturating_add(frames as u64) * 1000).div_ceil(u64::from(HOST_RATE));
+        let queued = u64::from(host_queued_frames(self));
+        let tail_ms = queued
+            .saturating_add(frames as u64)
+            .saturating_mul(1000)
+            .div_ceil(u64::from(HOST_RATE));
         let heard_until = now.wrapping_add(u32::try_from(tail_ms).unwrap_or(u32::MAX).max(1));
         for buffer in self.buffers.values_mut() {
             if !buffer.playing || buffer.primary || buffer.size == 0 {
