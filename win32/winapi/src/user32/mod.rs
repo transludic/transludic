@@ -32,7 +32,11 @@ mod input;
 #[cfg(test)]
 mod keystate_tests;
 mod legacy;
+#[cfg(test)]
+mod loadstring_tests;
 mod menu;
+#[cfg(test)]
+mod menu_hilite_tests;
 #[cfg(test)]
 mod menu_review_tests;
 #[cfg(test)]

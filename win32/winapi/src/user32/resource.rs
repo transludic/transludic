@@ -198,6 +198,45 @@ fn find_string(ctx: &Context, hInstance: HINSTANCE, uID: u32) -> Option<&[u8]> {
     None
 }
 
+/// user32.dll's own string table (its resources aren't in guest memory here): the strings
+/// dlls/user32/tests/resource.c test_LoadStringW reads from GetModuleHandle("user32.dll") on an
+/// English Windows (string_table_tests: Microsoft's values, which Wine's user32.rc matches).
+fn user32_builtin_string(hInstance: HINSTANCE, id: u32) -> Option<&'static str> {
+    if hInstance == 0 || kernel32::lock().dlls.module_handle("user32.dll") != Some(hInstance) {
+        return None;
+    }
+    Some(match id {
+        2 => "Error",
+        13 => "&More Windows...",
+        800 => "OK",
+        801 => "Cancel",
+        802 => "&Abort",
+        803 => "&Retry",
+        804 => "&Ignore",
+        805 => "&Yes",
+        806 => "&No",
+        807 => "&Close",
+        808 => "Help",
+        809 => "&Try Again",
+        810 => "&Continue",
+        _ => return None,
+    })
+}
+
+/// The string `uID` as UTF-16 little-endian bytes: the module's string table, else user32's
+/// builtin one. None (ERROR_RESOURCE_NAME_NOT_FOUND set: Wine: dlls/user32/resource.c
+/// LoadStringW's FindResourceW; test_LoadStringW's missing-resource rows) when neither has it.
+fn string_bytes(ctx: &Context, hInstance: HINSTANCE, uID: u32) -> Option<Vec<u8>> {
+    if let Some(b) = find_string(ctx, hInstance, uID) {
+        return Some(b.to_vec());
+    }
+    if let Some(s) = user32_builtin_string(hInstance, uID) {
+        return Some(s.encode_utf16().flat_map(u16::to_le_bytes).collect());
+    }
+    kernel32::set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+    None
+}
+
 #[win32_derive::dllexport]
 pub fn LoadStringW(
     ctx: &mut Context,
@@ -211,15 +250,15 @@ pub fn LoadStringW(
     if lpBuffer.addr == 0 {
         return 0;
     }
-    let Some(bytes) = find_string(ctx, hInstance, uID & 0xffff) else {
-        // No such string: 0, and an empty string in the buffer (as LoadStringA).
-        if cchBufferMax > 0 {
-            let _ = crate::guest::write_user(&mut ctx.memory, lpBuffer.addr, &[0, 0]);
-        }
-        return 0;
-    };
-    let chars = bytes.len() / 2;
     if cchBufferMax <= 0 {
+        let Some(bytes) = find_string(ctx, hInstance, uID & 0xffff) else {
+            // (No resource to point into: user32's builtin strings aren't in guest memory.)
+            if user32_builtin_string(hInstance, uID & 0xffff).is_none() {
+                kernel32::set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND);
+            }
+            return 0;
+        };
+        let chars = bytes.len() / 2;
         // 0: lpBuffer receives a read-only pointer to the string in the resource (not
         // terminated), and the result is its length.
         let at = bytes.as_ptr() as usize - ctx.memory.as_ptr() as usize;
@@ -229,6 +268,12 @@ pub fn LoadStringW(
         }
         return chars as i32;
     }
+    let Some(bytes) = string_bytes(ctx, hInstance, uID & 0xffff) else {
+        // No such string: 0, and an empty string in the buffer (as LoadStringA).
+        let _ = crate::guest::write_user(&mut ctx.memory, lpBuffer.addr, &[0, 0]);
+        return 0;
+    };
+    let chars = bytes.len() / 2;
     // Truncated to the buffer, which always gets a terminator.
     let n = chars.min(cchBufferMax as usize - 1);
     // (The units and the terminator, stored only if the buffer is guest memory: issue 1022.)
@@ -257,7 +302,7 @@ pub fn LoadStringA(
     if cchBufferMax == 0 {
         return -1;
     }
-    let Some(bytes) = find_string(ctx, hInstance, uID & 0xffff) else {
+    let Some(bytes) = string_bytes(ctx, hInstance, uID & 0xffff) else {
         // (An empty string in the buffer too: StarCraft prints it as it is.)
         if cchBufferMax > 0 {
             ctx.memory.write::<u8>(lpBuffer, 0);

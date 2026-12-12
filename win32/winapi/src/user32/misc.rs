@@ -922,6 +922,22 @@ pub fn TrackPopupMenu(
     super::menu::track_popup_menu(ctx, hMenu, uFlags, hWnd.to_raw())
 }
 
+/// Wine: dlls/win32u/menu.c NtUserTrackPopupMenuEx (TrackPopupMenuEx is exported as it): as
+/// TrackPopupMenu; the TPMPARAMS exclusion rectangle only places the popup, which isn't shown
+/// here (menu::track_popup_menu's fake).
+#[win32_derive::dllexport]
+pub fn TrackPopupMenuEx(
+    ctx: &mut Context,
+    hMenu: u32,
+    uFlags: u32,
+    _x: i32,
+    _y: i32,
+    hWnd: HWND,
+    _lptpm: u32,
+) -> u32 {
+    super::menu::track_popup_menu(ctx, hMenu, uFlags, hWnd.to_raw())
+}
+
 #[win32_derive::dllexport]
 pub fn DefMDIChildProcA(
     ctx: &mut Context,

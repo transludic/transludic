@@ -96,6 +96,20 @@ fn dismissed(hwnd: u32, menu: u32) -> Vec<(u32, u32, u32, u32)> {
     ]
 }
 
+/// An empty popup (win32u/menu.c track_menu returns FALSE before its loop; issue 1435): no
+/// WM_MENUSELECT, and NtUserTrackPopupMenuEx's WM_UNINITMENUPOPUP comes after exit_tracking's
+/// WM_EXITMENULOOP, the menu window being still there.
+fn dismissed_empty(hwnd: u32, menu: u32) -> Vec<(u32, u32, u32, u32)> {
+    vec![
+        (hwnd, 0x0211, 1, 0),
+        (hwnd, 0x0020, hwnd, 2),
+        (hwnd, 0x0116, menu, 0),
+        (hwnd, 0x0117, menu, 0),
+        (hwnd, 0x0212, 1, 0),
+        (hwnd, 0x0125, menu, 0),
+    ]
+}
+
 /// test_menu_trackpopupmenu: a NULL menu and a window handle as the menu fail with
 /// ERROR_INVALID_MENU_HANDLE, a NULL owner with ERROR_INVALID_WINDOW_HANDLE, all with no
 /// WM_INITMENUPOPUP/WM_ENTERMENULOOP/WM_INITMENU; a good call returns 0 (dismissed), clears
@@ -142,7 +156,14 @@ fn track_popup_menu_errors_and_notifications() {
                     0
                 );
                 assert_eq!(last_error(), 0);
-                assert_eq!(*log.borrow(), dismissed(hwnd.to_raw(), menu));
+                let want = if items { dismissed } else { dismissed_empty };
+                assert_eq!(*log.borrow(), want(hwnd.to_raw(), menu));
+                if !items {
+                    // test_emptypopup (3936): FALSE even without TPM_RETURNCMD.
+                    log.borrow_mut().clear();
+                    assert_eq!(TrackPopupMenu(ctx, menu, 0, 100, 100, 0, hwnd, 0), 0);
+                    assert_eq!(*log.borrow(), dismissed_empty(hwnd.to_raw(), menu));
+                }
             }
             // Without TPM_RETURNCMD, track_menu's end returns TRUE.
             log.borrow_mut().clear();
@@ -164,6 +185,9 @@ fn track_popup_menu_no_notify() {
             let (hwnd, log) = window(ctx);
             let h = hwnd.to_raw();
             let menu = CreatePopupMenu(ctx);
+            // An item: an empty popup takes track_menu's early FALSE (dismissed_empty).
+            let text = cstr(ctx, STR + 0x200, "item");
+            assert!(AppendMenuA(ctx, menu, 0, 1, text));
             assert_eq!(
                 TrackPopupMenu(ctx, menu, TPM_NONOTIFY | TPM_RETURNCMD, 0, 0, 0, hwnd, 0),
                 0
@@ -193,6 +217,9 @@ fn track_popup_menu_host_window_owner() {
             let host = HWND::from_raw(1);
             crate::user32::state().create_host_window(host, "track", 0, 0, 64, 64);
             let menu = CreatePopupMenu(ctx);
+            // An item: an empty popup takes track_menu's early FALSE (dismissed_empty).
+            let text = cstr(ctx, STR + 0x200, "item");
+            assert!(AppendMenuA(ctx, menu, 0, 1, text));
             log.borrow_mut().clear();
             assert_eq!(TrackPopupMenu(ctx, menu, 0, 0, 0, 0, host, 0), 1);
             assert_eq!(*log.borrow(), dismissed(1, menu));
@@ -200,7 +227,9 @@ fn track_popup_menu_host_window_owner() {
     );
 }
 
-/// dlls/user32/menu.c SetMenuItemBitmaps: no such item fails (get_menu_item_info:
+/// dlls/user32/menu.c SetMenuItemBitmaps: a handle that isn't a bitmap fails first with
+/// ERROR_INVALID_PARAMETER (win32u/menu.c NtUserSetMenuItemInfo's check; Wine's
+/// test_SetMenuItemBitmaps 4431-4432); no such item fails (get_menu_item_info:
 /// ERROR_MENU_ITEM_NOT_FOUND). Otherwise TRUE. The MF_USECHECKBITMAPS it adds is masked off
 /// by set_menu_item_info's MENUITEMINFO_STATE_MASK (menu.c), so the item's state, checked
 /// here, is unchanged.
@@ -212,19 +241,26 @@ fn set_menu_item_bitmaps() {
         let menu = CreatePopupMenu(ctx);
         let text = cstr(ctx, STR, "item");
         assert!(AppendMenuA(ctx, menu, MF_CHECKED, 7, text));
+        let bmp = crate::gdi32::CreateBitmap(ctx, 8, 8, 1, 1, 0).to_raw();
+        set_last_error(0xdeadbeef);
+        assert!(!SetMenuItemBitmaps(ctx, menu, 7, 0, 0x1234, 0));
+        assert_eq!(last_error(), 87);
+        set_last_error(0xdeadbeef);
+        assert!(!SetMenuItemBitmaps(ctx, menu, 7, 0, 0, 0x1234));
+        assert_eq!(last_error(), 87);
         set_last_error(0);
-        assert!(!SetMenuItemBitmaps(ctx, menu, 8, 0, 0x1234, 0));
+        assert!(!SetMenuItemBitmaps(ctx, menu, 8, 0, bmp, 0));
         assert_eq!(last_error(), 1456);
         set_last_error(0);
-        assert!(!SetMenuItemBitmaps(ctx, menu, 1, MF_BYPOSITION, 0x1234, 0));
+        assert!(!SetMenuItemBitmaps(ctx, menu, 1, MF_BYPOSITION, bmp, 0));
         assert_eq!(last_error(), 1456);
-        assert!(!SetMenuItemBitmaps(ctx, 0x77, 0, MF_BYPOSITION, 0x1234, 0));
+        assert!(!SetMenuItemBitmaps(ctx, 0x77, 0, MF_BYPOSITION, bmp, 0));
 
         let before = GetMenuState(ctx, menu, 7, 0);
         assert_eq!(before, MF_CHECKED);
-        assert!(SetMenuItemBitmaps(ctx, menu, 7, 0, 0x1234, 0));
+        assert!(SetMenuItemBitmaps(ctx, menu, 7, 0, bmp, 0));
         assert_eq!(GetMenuState(ctx, menu, 7, 0), before);
-        assert!(SetMenuItemBitmaps(ctx, menu, 0, MF_BYPOSITION, 0, 0x5678));
+        assert!(SetMenuItemBitmaps(ctx, menu, 0, MF_BYPOSITION, 0, bmp));
         assert_eq!(GetMenuState(ctx, menu, 7, 0), before);
         assert!(SetMenuItemBitmaps(ctx, menu, 7, 0, 0, 0));
         assert_eq!(GetMenuState(ctx, menu, 7, 0), before);
